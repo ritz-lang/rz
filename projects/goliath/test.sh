@@ -198,6 +198,12 @@ if [ $rc -eq 1 ] && grep -q '^copy 1: node 147: hash mismatch$' "$TMP/g2m.out"; 
 else
     fail "g2_mirror_check_finds: exit $rc, want 1: $(cat "$TMP/g2m.out")"
 fi
+# scrub rewrites the flipped copy from device 0, and the pool checks clean.
+expect g2_mirror_scrub  0    'repaired: device 1: 1 copies' -- "$G2" scrub "$TMP/m0.img" "$TMP/m1.img"
+expect g2_mirror_healed 0    ''                 -- "$G2" check "$TMP/m0.img" "$TMP/m1.img"
+expect g2_scrub_clean   0    '^scrub: [0-9]+ blocks' -- "$G2" scrub "$TMP/m0.img" "$TMP/m1.img"
+expect g2_scrub_sealed  0    '^scrub: [0-9]+ blocks' -- "$G2" scrub "$TMP/sealed.img" --key "$TMP/machine.key"
+expect g2_scrub_use     nonzero 'scrub takes' -- "$G2" scrub
 
 # salvage: list every state a label slot holds; export one read-only to a
 # new directory, with or without the scan, leaving the images as they were.

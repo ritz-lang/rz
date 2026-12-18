@@ -1,0 +1,110 @@
+# A Mirror(2) or single-device pool whose held states share some blocks and
+# differ in others, holding every kind of block a walk meets: the helper the
+# pool walk and scrub tests share.
+
+import ritzlib.gvec { Vec }
+import ritzlib.string { String, string_with_cap }
+import goliath.txg { Groups, HELD_STATES }
+import goliath.pool_mount { PoolDevices }
+import goliath.pool_space { PoolSpace }
+import goliath.file_data { file_write, file_unlink }
+import goliath.directory { ROOT_INO, root_create, dir_mkdir, create }
+import goliath.names { SipNames }
+import goliath.reaper { NothingHeld, reap }
+import goliath.zil_record { LogOp, Made }
+import goliath.zil { IntentLog, log_run, log_sync, log_commit, log_replay }
+import test.support.sim_labels { SimLabels }
+import test.support.file_volume { owner, at, bytes_of }
+import test.support.sim_pool { POOL_SECTORS, checks_clean, small_records }
+import test.support.gang_pool {
+    RECORD_128K, GANG_INO, records_128k, pool_write, fragmented_on, gang_edge
+}
+
+
+pub const DIR_A: u64 = 20
+pub const DIR_B: u64 = 21
+pub const INLINE_INO: u64 = 22
+pub const RECORDS_INO: u64 = 23
+pub const LOGGED_INO: u64 = 30
+pub const INLINE_LEN: i64 = 100
+pub const RECORDS_LEN: i64 = 3 * 4096 + 100      # four records of SMALL_RECORDS
+pub const FIRST_EMPTY_INO: u64 = 100
+pub const EMPTY_FILES: i64 = 200             # enough items for more than one leaf
+pub const EVERYTHING: i64 = 1000000
+
+fn names() -> SipNames
+    SipNames { k0: 0x0706050403020100, k1: 0x0F0E0D0C0B0A0908 }
+
+[[test_helper]]
+fn group(log: @&IntentLog, g: @&Groups<PoolDevices<SimLabels>, PoolSpace>)
+    match log_commit(log, g)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the group commits"
+
+[[test_helper]]
+pub fn written(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>, ino: u64, len: i64, seed: i64)
+    let data: Vec<u8> = bytes_of(len, seed)
+    match file_write(g, ino, 0, data[0..len], at(seed), small_records())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+
+# A pool on `devices` devices whose HELD_STATES held states share some
+# blocks and differ in others, the last committing no change, holding a
+# gang, a nested directory, an inline file, a file of several records and
+# a tree of more than one level, with a synced intent log tail no group
+# has committed.
+[[test_helper]]
+pub fn walked_pool(devices: i64) -> Groups<PoolDevices<SimLabels>, PoolSpace>
+    walked_pool_on(devices, POOL_SECTORS)
+
+# `walked_pool` on devices of `sectors` sectors each.
+[[test_helper]]
+pub fn walked_pool_on(devices: i64, sectors: i64) -> Groups<PoolDevices<SimLabels>, PoolSpace>
+    var g: Groups<PoolDevices<SimLabels>, PoolSpace> = fragmented_on(devices, sectors)
+    let gang: Vec<u8> = bytes_of(RECORD_128K, 3)
+    pool_write(@&g, GANG_INO, 0, @gang, records_128k())
+    assert gang_edge(@&g).hint.at.is_gang(), "the record is a gang"
+    for ino in 2..4
+        match file_unlink(@&g, ino as u64, at(4))
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "unlink"
+    let h: SipNames = names()
+    let id: [16]u8 = g.device().pool_id()
+    var log: IntentLog = match log_replay(@&g, @h, id)
+        Ok(r) => r.log
+        Err(_) =>
+            assert false, "the log opens"
+            return g
+    group(@&log, @&g)
+    match reap(@&g, @NothingHeld {}, EVERYTHING)
+        Ok(r) =>
+            assert r.finished == 2, "both fillers reaped"
+        Err(_) =>
+            assert false, "reap"
+    for _ in 0..HELD_STATES
+        group(@&log, @&g)
+    assert root_create(@&g, @owner(), at(5)).is_ok(), "the root"
+    assert dir_mkdir(@&g, @h, ROOT_INO, "a", DIR_A, @owner(), at(5)).is_ok(), "a"
+    assert dir_mkdir(@&g, @h, DIR_A, "b", DIR_B, @owner(), at(5)).is_ok(), "a/b"
+    assert create(@&g, @h, DIR_B, "inline", INLINE_INO, @owner(), at(5)).is_ok(), "a/b/inline"
+    written(@&g, INLINE_INO, INLINE_LEN, 5)
+    for i in 0..EMPTY_FILES
+        var name: String = string_with_cap(8)
+        format_into(@&name, "e{i}")
+        let ino: u64 = FIRST_EMPTY_INO + i as u64
+        assert create(@&g, @h, DIR_A, name.as_view(), ino, @owner(), at(5)).is_ok(), "a/eN"
+    group(@&log, @&g)
+    assert create(@&g, @h, DIR_B, "records", RECORDS_INO, @owner(), at(6)).is_ok(), "a/b/records"
+    written(@&g, RECORDS_INO, RECORDS_LEN, 6)
+    group(@&log, @&g)
+    written(@&g, INLINE_INO, INLINE_LEN, 7)
+    group(@&log, @&g)
+    group(@&log, @&g)
+    let made: LogOp = LogOp.FileCreate(Made { ino: LOGGED_INO, owner: owner(), at: at(8) })
+    assert log_run(@&log, @&g, @h, @made).is_ok(), "the logged create runs"
+    assert log_sync(@&log, @&g).is_ok(), "the log syncs"
+    checks_clean(g.device().all())
+    g

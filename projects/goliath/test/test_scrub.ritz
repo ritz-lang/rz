@@ -1,0 +1,585 @@
+# The scrub (scrub.ritz) on a single device, whose Meta chunk is Dup, and on
+# a Mirror(2): one flipped copy of a node, a file record, an intent log
+# block and a bitmap page is reported by its copy and block, rewritten by
+# the next commit, and a second scrub finds nothing; a record no copy of
+# which verifies is noted as damage, named by path, and the pool stays
+# mounted; a scrub stopped after every step and remounted continues from
+# its cursor and visits every block once; and a bitmap that lacks a block
+# the states reach is given it.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_from_vec }
+import goliath.format { BLOCK_SIZE }
+import goliath.ref { Edge, Laddr }
+import goliath.chunk_map { ChunkMap, device_index }
+import goliath.chunk_bitmap { ChunkBitmap, BlockRun, SpaceError }
+import goliath.tree_body { BranchEntry, decode_branch_body }
+import goliath.tree_block { VerifiedNode }
+import goliath.node { NodeView }
+import goliath.txg { Groups }
+import goliath.uberblock { Uberblock }
+import goliath.pool { POOL_TREE }
+import goliath.pool_read { node_verified }
+import goliath.pool_mount { PoolDevices }
+import goliath.pool_space { PoolSpace }
+import goliath.pool_finding { Finding }
+import goliath.pool_walk { Held, Reached, state_runs }
+import goliath.damage { Damage, damage_list }
+import goliath.file_records { extent_of }
+import goliath.pool_check { held_states }
+import goliath.volume { Volume, DamagedPath }
+import goliath.scrub { ScrubStep, ScrubTotals, ScrubError, scrub_step, scrub_pass, scrub_key }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { pool_sectors, opened, checks_clean, contents, damage_copy, findings }
+import test.support.file_volume { same }
+import test.support.walked_pool { INLINE_INO, RECORDS_INO, walked_pool_on }
+
+type Pool = Groups<PoolDevices<SimLabels>, PoolSpace>
+
+# Seeds of the flipped-copy test, on each device set.
+const SEEDS: i64 = 50
+
+# A budget that stops a pass of the walked pool many times in every state.
+const SMALL_BUDGET: i64 = 7
+
+# A budget of one visit: a scrub stopped after every block.
+const ONE_BLOCK: i64 = 1
+
+# Fewer steps than a pass of the walked pool takes a block at a time.
+const MANY_STEPS: i64 = 20
+
+# A budget no pass of the walked pool reaches.
+const WHOLE_PASS: i64 = 1000000
+
+# Bytes inside the hashed part of each kind of block.
+const NODE_DAMAGE: i64 = 40
+const RECORD_DAMAGE: i64 = 7
+const LOG_DAMAGE: i64 = 100
+
+# The records of RECORDS_INO.
+const RECORDS: u64 = 4
+
+# A walked pool on `devices` devices, closed: one chunk, Dup on one device.
+[[test_helper]]
+fn prepared(devices: i64) -> Vec<SimLabels>
+    walked_pool_on(devices, pool_sectors(devices)).close().close()
+
+# A second set of devices holding what `devs` holds.
+fn copied(devs: @Vec<SimLabels>) -> Vec<SimLabels>
+    var out: Vec<SimLabels> = vec_new<SimLabels>()
+    for i in 0..devs.len()
+        out.push(SimLabels { sim: devs[i].sim.copy() })
+    out
+
+# The blocks of each kind the pool on `devs` holds in its newest state.
+struct Targets
+    nodes: Vec<Edge>
+    records: Vec<Laddr>
+    logs: Vec<Laddr>
+    page: Laddr                 # the bitmap page of chunk 0 the newest table names
+    map: ChunkMap
+    inline: Vec<u8>             # the contents of INLINE_INO
+    records_data: Vec<u8>       # the contents of RECORDS_INO
+
+# Every node of the tree under `edge`, it first.
+[[test_helper]]
+fn nodes_under(g: @&Pool, edge: @Edge, out: @&Vec<Edge>)
+    out.push(*edge)
+    let node: VerifiedNode = match node_verified(g.device(), edge, None)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "the node verifies"
+            return
+    let view: NodeView = match node.view(POOL_TREE)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "the node opens"
+            return
+    if view.header.level == 0
+        return
+    let count: i64 = view.header.count as i64
+    match decode_branch_body(view.body, view.places, count)
+        Ok(children) =>
+            for i in 0..children.len()
+                let child: Edge = Edge { want: children[i].want, hint: children[i].hint }
+                nodes_under(g, @child, out)
+        Err(_) =>
+            assert false, "the branch decodes"
+
+[[test_helper]]
+fn targets_of(devs: Vec<SimLabels>) -> Targets
+    var g: Pool = opened(devs)
+    var nodes: Vec<Edge> = vec_new<Edge>()
+    let newest: Uberblock = g.device().newest()
+    nodes_under(@&g, @newest.root, @&nodes)
+    var records: Vec<Laddr> = vec_new<Laddr>()
+    for i in 0..RECORDS
+        match extent_of(@&g, RECORDS_INO, i)
+            Ok(found) =>
+                match found
+                    Some(e) => records.push(e.hint.at)
+                    None =>
+                        assert false, "the record is stored"
+            Err(_) =>
+                assert false, "the extent reads"
+    let map: ChunkMap = g.device().chunk_map()
+    var seen: Vec<Finding> = vec_new<Finding>()
+    var held: Held = Held.new()
+    state_runs<SimLabels>(g.device().all(), @map, 0, @newest, None, @&seen, @&held)
+    assert seen.len() == 0, "the newest state verifies"
+    var logs: Vec<Laddr> = vec_new<Laddr>()
+    for r in held.log_runs
+        logs.push(Laddr { block: r.start as u64 })
+    assert logs.len() >= 2, "the log has a block written and one reserved"
+    let start: i64 = g.space().chunk_start(0)
+    let space: @&PoolSpace = g.space()
+    let bm: @ChunkBitmap = @space.bitmaps[0]
+    let page: Laddr = Laddr { block: (start + bm.loaded_block(0)) as u64 }
+    let inline: Vec<u8> = contents(@&g, INLINE_INO)
+    let records_data: Vec<u8> = contents(@&g, RECORDS_INO)
+    Targets {
+        nodes: nodes,
+        records: records,
+        logs: logs,
+        page: page,
+        map: map,
+        inline: inline,
+        records_data: records_data,
+    }
+
+# A small deterministic generator, so a failing seed can be replayed.
+struct Draw
+    state: u64
+
+impl Draw
+    fn next(self: @&Draw, below: i64) -> i64
+        self.state = self.state *% 6364136223846793005 +% 1442695040888963407
+        ((self.state >> 33) % (below as u64)) as i64
+
+# True when `found` names copy `copy` of the block at `at` as faulted.
+fn names_copy(found: @Vec<Finding>, copy: i64, at: Laddr) -> bool
+    for i in 0..found.len()
+        let hit: bool = match found[i]
+            Finding.Unreadable(c, b, _) => c == copy and b.block == at.block
+            Finding.Node(c, b, _) => c == copy and b.block == at.block
+            Finding.Gang(c, b, _) => c == copy and b.block == at.block
+            Finding.Record(c, b) => c == copy and b.block == at.block
+            Finding.RecordUnreadable(c, b, _) => c == copy and b.block == at.block
+            Finding.LogBlock(c, b) => c == copy and b.block == at.block
+            _ => false
+        if hit
+            return true
+    false
+
+# True when `found` names copy `copy` of chunk 0's bitmap.
+fn names_bitmap(found: @Vec<Finding>, copy: i64) -> bool
+    for i in 0..found.len()
+        match found[i]
+            Finding.Bitmap(c, chunk, _) =>
+                if c == copy and chunk == 0
+                    return true
+            Finding.BitmapUnreadable(c, chunk, _) =>
+                if c == copy and chunk == 0
+                    return true
+            _ => pass
+    false
+
+[[test_helper]]
+fn passed(g: @&Pool, budget: i64) -> ScrubStep
+    match scrub_pass<SimLabels>(g, budget)
+        Ok(step) => step
+        Err(_) =>
+            assert false, "the scrub runs"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+fn commit(g: @&Pool)
+    match g.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit"
+
+# The device copy `copy` of the block at `at` is on.
+[[test_helper]]
+fn device_of(map: @ChunkMap, copy: i64, at: Laddr) -> i64
+    match map.place(copy, at)
+        Some(stripe) => device_index(stripe.device).unwrap_or(-1)
+        None =>
+            assert false, "the block has that copy"
+            -1
+
+# Flip one copy each of a node, a record, a log block and the bitmap page
+# of a mounted pool, by seed, as rot while it runs; scrub; commit; scrub
+# again and check.
+[[test_helper]]
+fn flip_and_scrub(base: @Vec<SimLabels>, t: @Targets, seed: i64)
+    var draw: Draw = Draw { state: seed as u64 + 1 }
+    let copies: i64 = t.map.max_copies()
+    var g: Pool = opened(copied(base))
+    let set: [SimLabels] = g.device().all()
+    let node: Laddr = t.nodes[draw.next(t.nodes.len())].hint.at
+    let record: Laddr = t.records[draw.next(t.records.len())]
+    let log: Laddr = t.logs[draw.next(t.logs.len() - 1)]
+    let node_copy: i64 = draw.next(copies)
+    let record_copy: i64 = draw.next(copies)
+    let log_copy: i64 = draw.next(copies)
+    let page_copy: i64 = draw.next(copies)
+    damage_copy(set, @t.map, node_copy, node, NODE_DAMAGE)
+    damage_copy(set, @t.map, record_copy, record, RECORD_DAMAGE)
+    damage_copy(set, @t.map, log_copy, log, LOG_DAMAGE)
+    damage_copy(set, @t.map, page_copy, t.page, draw.next(BLOCK_SIZE))
+    let first: ScrubStep = passed(@&g, SMALL_BUDGET)
+    assert names_copy(@first.findings, node_copy, node), "the node's copy is reported"
+    assert names_copy(@first.findings, record_copy, record), "the record's copy is reported"
+    assert names_copy(@first.findings, log_copy, log), "the log block's copy is reported"
+    assert names_bitmap(@first.findings, page_copy), "the bitmap's copy is reported"
+    var by_device: [2]i64 = [0; 2]
+    by_device[device_of(@t.map, node_copy, node)] += 1
+    by_device[device_of(@t.map, record_copy, record)] += 1
+    by_device[device_of(@t.map, log_copy, log)] += 1
+    assert first.totals.repaired[0] == by_device[0], "repairs on device 0"
+    assert first.totals.repaired[1] == by_device[1], "repairs on device 1"
+    assert first.totals.bitmaps == 1, "the bitmap is rewritten"
+    assert first.totals.lost == 0, "nothing is lost"
+    assert first.totals.damaged == 0, "nothing is damaged"
+    commit(@&g)
+    let second: ScrubStep = passed(@&g, SMALL_BUDGET)
+    for i in 0..second.findings.len()
+        eprintln("seed {seed}: {second.findings[i].message().as_view()}")
+    assert second.findings.len() == 0, "a second scrub finds nothing"
+    assert second.totals.is_clean(), "and repairs nothing"
+    same(@contents(@&g, INLINE_INO), @t.inline)
+    same(@contents(@&g, RECORDS_INO), @t.records_data)
+    commit(@&g)
+    let healed: Vec<SimLabels> = g.close().close()
+    checks_clean(span_from_vec<SimLabels>(@healed))
+
+[[test_helper]]
+fn flips_on(devices: i64)
+    let base: Vec<SimLabels> = prepared(devices)
+    let t: Targets = targets_of(copied(@base))
+    for seed in 0..SEEDS
+        flip_and_scrub(@base, @t, seed)
+
+[[test]]
+fn test_scrub_repairs_a_flipped_copy_of_each_kind_on_one_device() -> i32
+    flips_on(1)
+    0
+
+[[test]]
+fn test_scrub_repairs_a_flipped_copy_of_each_kind_on_a_mirror() -> i32
+    flips_on(2)
+    0
+
+[[test]]
+fn test_scrub_notes_a_record_no_copy_holds_as_damage_by_path() -> i32
+    let base: Vec<SimLabels> = prepared(2)
+    let t: Targets = targets_of(copied(@base))
+    var devs: Vec<SimLabels> = copied(@base)
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    let lost: Laddr = t.records[1]
+    damage_copy(set, @t.map, 0, lost, RECORD_DAMAGE)
+    damage_copy(set, @t.map, 1, lost, RECORD_DAMAGE)
+    var g: Pool = opened(devs)
+    let step: ScrubStep = passed(@&g, SMALL_BUDGET)
+    assert names_copy(@step.findings, 0, lost), "copy 0 is reported"
+    assert names_copy(@step.findings, 1, lost), "copy 1 is reported"
+    assert step.totals.damaged == 1, "one record is damaged, once"
+    assert step.totals.repaired_copies() == 0, "nothing to repair it from"
+    assert step.damaged.len() == 1, "the step names it"
+    assert step.damaged[0].ino == RECORDS_INO, "the file"
+    assert step.damaged[0].index == 1, "the record"
+    commit(@&g)
+    same(@contents(@&g, INLINE_INO), @t.inline)
+    let again: ScrubStep = passed(@&g, SMALL_BUDGET)
+    assert again.totals.damaged == 0, "a second scrub does not note it again"
+    var v: Volume<PoolDevices<SimLabels>, PoolSpace> = match Volume.open(g, 0)
+        Ok(opened_volume) => opened_volume
+        Err(_) =>
+            assert false, "the volume opens"
+            unreachable("the assert stops the test")
+    let report: Vec<DamagedPath> = match v.damage()
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the damage report"
+            unreachable("the assert stops the test")
+    assert report.len() == 1, "one damaged range"
+    match report[0].path
+        Some(p) =>
+            assert p.as_view().eq("/a/b/records"), "named by its path"
+        None =>
+            assert false, "the file has a path"
+    0
+
+# Each run (copy, first block) of `seen`, counted.
+struct Visits
+    copies: Vec<i64>
+    starts: Vec<i64>
+    counts: Vec<i64>
+
+impl Visits
+    fn add(self: @&Visits, copy: i64, start: i64)
+        for i in 0..self.starts.len()
+            if self.copies[i] == copy and self.starts[i] == start
+                self.counts.set(i, self.counts[i] + 1)
+                return
+        self.copies.push(copy)
+        self.starts.push(start)
+        self.counts.push(1)
+
+    fn count(self: @Visits, copy: i64, start: i64) -> i64
+        for i in 0..self.starts.len()
+            if self.copies[i] == copy and self.starts[i] == start
+                return self.counts[i]
+        0
+
+fn visits_of(reached: @Vec<Reached>) -> Visits
+    var out: Visits = Visits {
+        copies: vec_new<i64>(),
+        starts: vec_new<i64>(),
+        counts: vec_new<i64>(),
+    }
+    for r in *reached
+        match r
+            Reached.Run(copy, run) => out.add(copy, run.start)
+            Reached.Bitmap(_, _) => pass
+    out
+
+[[test_helper]]
+fn resumes_on(devices: i64)
+    var devs: Vec<SimLabels> = prepared(devices)
+    var g: Pool = opened(devs)
+    let began: u64 = g.device().newest().txg
+    let copies: i64 = g.device().chunk_map().max_copies()
+    var reached: Vec<Reached> = vec_new<Reached>()
+    var steps: i64 = 0
+    loop
+        let step: ScrubStep = match scrub_step<SimLabels>(@&g, ONE_BLOCK)
+            Ok(s) => s
+            Err(_) =>
+                assert false, "the step runs"
+                return
+        for r in step.reached
+            reached.push(r)
+        steps += 1
+        assert step.findings.len() == 0, "a whole pool has no fault"
+        commit(@&g)
+        if step.done
+            assert step.totals.restarts == 0, "no copy began again"
+            break
+        devs = g.close().close()
+        g = opened(devs)
+        let key: [17]u8 = scrub_key()
+        match g.get(@key)
+            Ok(found) =>
+                assert found.is_some(), "the cursor outlives the remount"
+            Err(_) =>
+                assert false, "the cursor reads"
+    assert steps > MANY_STEPS, "the pass stopped many times"
+    let seen: Visits = visits_of(@reached)
+    for i in 0..seen.counts.len()
+        assert seen.counts[i] == 1, "no block is visited twice"
+    var older: Vec<Edge> = vec_new<Edge>()
+    var nodes: Vec<Edge> = vec_new<Edge>()
+    let newest: Uberblock = g.device().newest()
+    nodes_under(@&g, @newest.root, @&nodes)
+    for e in nodes
+        if e.hint.written.raw <= began
+            older.push(e)
+    for i in 0..RECORDS
+        match extent_of(@&g, RECORDS_INO, i)
+            Ok(found) =>
+                match found
+                    Some(e) =>
+                        if e.hint.written.raw <= began
+                            older.push(e)
+                    None =>
+                        assert false, "the record is stored"
+            Err(_) =>
+                assert false, "the extent reads"
+    assert older.len() > RECORDS as i64, "most of the tree is older than the pass"
+    for c in 0..copies
+        for e in older
+            let block: i64 = e.hint.at.block as i64
+            assert seen.count(c, block) == 1, "each block older than the pass is visited"
+    let cursor_key: [17]u8 = scrub_key()
+    match g.get(@cursor_key)
+        Ok(found) =>
+            assert found.is_none(), "a finished pass leaves no cursor"
+        Err(_) =>
+            assert false, "the cursor reads"
+
+[[test]]
+fn test_scrub_continues_from_its_cursor_after_every_step_and_remount_on_one_device() -> i32
+    resumes_on(1)
+    0
+
+[[test]]
+fn test_scrub_continues_from_its_cursor_after_every_step_and_remount_on_a_mirror() -> i32
+    resumes_on(2)
+    0
+
+# A pool whose committed bitmap of chunk 0 lacks block `taken` of a record
+# the states reach, and holds `spare`, a block none reaches.
+[[test_helper]]
+fn bitmap_wrong(base: @Vec<SimLabels>, t: @Targets) -> Vec<SimLabels>
+    var g: Pool = opened(copied(base))
+    let start: i64 = g.space().chunk_start(0)
+    let taken: i64 = t.records[RECORDS as i64 - 1].block as i64 - start
+    var spare: i64 = -1
+    var lowest_free: i64 = -1
+    let space: @&PoolSpace = g.space()
+    let bm: @&ChunkBitmap = @&space.bitmaps[0]
+    let blocks: i64 = bm.block_count()
+    for b in 0..blocks
+        if not bm.is_allocated(b)
+            if lowest_free < 0
+                lowest_free = b
+            spare = b
+    assert lowest_free >= 0 and lowest_free < taken, "the commit allocates below the record"
+    assert spare > taken, "a free block above it"
+    assert bm.free(taken, 1).is_ok(), "the record's bit cleared"
+    assert bm.hold(spare, 1).is_ok(), "a free block's bit set"
+    commit(@&g)
+    g.close().close()
+
+[[test]]
+fn test_scrub_gives_a_bitmap_the_blocks_it_lacks_and_reports_one_it_leaks() -> i32
+    let base: Vec<SimLabels> = prepared(2)
+    let t: Targets = targets_of(copied(@base))
+    let wrong: Vec<SimLabels> = bitmap_wrong(@base, @t)
+    var g: Pool = opened(wrong)
+    let step: ScrubStep = passed(@&g, WHOLE_PASS)
+    var unrecorded: i64 = 0
+    var leaked: i64 = 0
+    for i in 0..step.findings.len()
+        match step.findings[i]
+            Finding.Bitmap(_, _, why) =>
+                match why
+                    SpaceError.Unrecorded(_) =>
+                        unrecorded += 1
+                    SpaceError.Leaked(_) =>
+                        leaked += 1
+                    _ =>
+                        assert false, "only the two blocks differ"
+            _ => pass
+    assert unrecorded + leaked >= 2, "each copy's bitmap is compared"
+    assert step.totals.bitmaps == 1, "the bitmap lacking a block is mended, once"
+    commit(@&g)
+    let start: i64 = g.space().chunk_start(0)
+    let taken: i64 = t.records[RECORDS as i64 - 1].block as i64 - start
+    let space: @&PoolSpace = g.space()
+    let bm: @ChunkBitmap = @space.bitmaps[0]
+    assert bm.is_allocated(taken), "the record's block is held again"
+    let again: ScrubStep = passed(@&g, WHOLE_PASS)
+    for i in 0..again.findings.len()
+        match again.findings[i]
+            Finding.Bitmap(_, _, why) =>
+                match why
+                    SpaceError.Leaked(_) => pass
+                    _ =>
+                        assert false, "only the leaked block is left"
+            _ =>
+                assert false, "only the bitmap differs"
+    assert again.totals.bitmaps == 0, "a leak is reported, not mended"
+    0
+
+[[test]]
+fn test_scrub_of_a_read_only_pool_is_refused() -> i32
+    var g: Pool = opened(prepared(1))
+    g.refuse_writes()
+    match scrub_step<SimLabels>(@&g, SMALL_BUDGET)
+        Ok(_) =>
+            assert false, "a read-only pool keeps no cursor"
+        Err(why) =>
+            match why
+                ScrubError.ReadOnly => pass
+                _ =>
+                    assert false, "ReadOnly"
+    0
+
+# A step writes its cursor into the tree, so it reserves that item's nodes
+# first: with no headroom it is refused and the pool holds no cursor.
+[[test]]
+fn test_scrub_step_with_no_headroom_is_refused_no_space_and_keeps_no_cursor() -> i32
+    var g: Pool = opened(prepared(1))
+    g.promise(g.headroom())
+    let key: [17]u8 = scrub_key()
+    match scrub_step<SimLabels>(@&g, SMALL_BUDGET)
+        Ok(_) =>
+            assert false, "a step with no room for its cursor is refused"
+        Err(why) =>
+            match why
+                ScrubError.NoSpace => pass
+                _ =>
+                    assert false, "NoSpace"
+    match g.get(@key)
+        Ok(found) =>
+            assert found.is_none(), "a refused step writes no cursor"
+        Err(_) =>
+            assert false, "the tree reads"
+    g.promise(0)
+    match scrub_step<SimLabels>(@&g, SMALL_BUDGET)
+        Ok(step) =>
+            assert not step.done, "a small budget leaves the pass part done"
+        Err(_) =>
+            assert false, "with room the step runs"
+    match g.get(@key)
+        Ok(found) =>
+            assert found.is_some(), "the step that ran keeps its cursor"
+        Err(_) =>
+            assert false, "the tree reads"
+    0
+
+[[test]]
+fn test_scrub_checks_the_copies_under_a_node_whose_copy_does_not_verify() -> i32
+    let base: Vec<SimLabels> = prepared(2)
+    let t: Targets = targets_of(copied(@base))
+    var g: Pool = opened(copied(@base))
+    let newest: Uberblock = g.device().newest()
+    let states: Vec<Uberblock> = held_states<SimLabels>(g.device().all(), @newest)
+    assert states.len() > 1, "older states hold the tree too"
+    for i in 0..states.len()
+        damage_copy(g.device().all(), @t.map, 0, states[i].root.hint.at, NODE_DAMAGE)
+    let record: Laddr = t.records[0]
+    damage_copy(g.device().all(), @t.map, 0, record, RECORD_DAMAGE)
+    let step: ScrubStep = passed(@&g, SMALL_BUDGET)
+    assert names_copy(@step.findings, 0, newest.root.hint.at), "the root's copy is reported"
+    assert names_copy(@step.findings, 0, record), "and the copy of a record below it"
+    commit(@&g)
+    let again: ScrubStep = passed(@&g, SMALL_BUDGET)
+    assert again.findings.len() == 0, "a second scrub finds nothing"
+    0
+
+[[test]]
+fn test_scrub_writes_every_page_of_a_bitmap_a_copy_of_which_does_not_load() -> i32
+    let base: Vec<SimLabels> = prepared(2)
+    var g: Pool = opened(copied(@base))
+    commit(@&g)
+    let map: ChunkMap = g.device().chunk_map()
+    let start: i64 = g.space().chunk_start(0)
+    let space: @&PoolSpace = g.space()
+    let bm: @ChunkBitmap = @space.bitmaps[0]
+    assert not bm.is_dirty(0), "a commit leaves no page to write"
+    let page: Laddr = Laddr { block: (start + bm.loaded_block(0)) as u64 }
+    damage_copy(g.device().all(), @map, 1, page, RECORD_DAMAGE)
+    let step: ScrubStep = passed(@&g, WHOLE_PASS)
+    assert names_bitmap(@step.findings, 1), "the page's copy is reported"
+    assert step.totals.bitmaps == 1, "one bitmap rewritten"
+    assert bm.is_dirty(0), "its page goes out with the next commit"
+    commit(@&g)
+    let again: ScrubStep = passed(@&g, WHOLE_PASS)
+    assert again.findings.len() == 0, "a second scrub finds nothing"
+    0
+
+[[test]]
+fn test_scrub_pool_space_renew_bitmap_marks_every_page_to_write() -> i32
+    var g: Pool = opened(prepared(2))
+    commit(@&g)
+    let space: @&PoolSpace = g.space()
+    let bm: @ChunkBitmap = @space.bitmaps[0]
+    assert not bm.is_dirty(0), "a commit leaves no page to write"
+    space.renew_bitmap(0)
+    for p in 0..bm.page_count()
+        assert bm.is_dirty(p), "each page is written at the next commit"
+    0
