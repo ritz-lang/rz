@@ -2,9 +2,13 @@
 #
 # An EditorWindow keeps an editor's frame on a display surface (the one
 # platform/desktop opens on the connection prism-session grants):
-# platform/window's Canvas draws it, and each frame is copied whole into an
-# idle buffer the display grants and committed with the band of rows that
-# changed since the last commit.
+# platform/window's Canvas draws it, and each frame is committed in an idle
+# buffer the display grants, with the band of rows that changed since the
+# last commit. The display rotates a few buffers, so each is behind by the
+# bands committed since it was last written: only those rows are copied into
+# it. The window's title names the current buffer, ` +` when it has
+# unsaved edits, and is sent only when that changes; without the keyboard
+# the cursor is drawn hollow.
 #
 # A key arrives as a key code with modifiers, and platform/native_keys
 # names the editor's keys for it. A pointer sample arrives in surface
@@ -21,6 +25,8 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms }
 
 import prism.term.display {
@@ -39,6 +45,17 @@ import platform.window { Band, Canvas, GridCell }
 # How long a window with nothing to do parks on the display.
 const IDLE_MS: i64 = 10
 const RGBA_BYTES: i64 = 4
+# The most display buffers whose stale rows are tracked; past it the record
+# starts again and each buffer is next copied whole.
+const MAX_TRACKED: i64 = 8
+# What the title says after the buffer's name, and in place of an empty one.
+const TITLE_TAIL: StrView = " - buddhafinger"
+const NO_NAME: StrView = "[No Name]"
+
+# The rows of a display buffer that are behind the frame.
+struct Behind
+    id: u32                     # the display's buffer id
+    rows: Option<Band>          # None: the buffer holds the frame
 
 # Why the window's loop ended.
 pub enum WindowEnd
@@ -53,13 +70,17 @@ pub struct EditorWindow<D: DisplayPort, F: FileStore>
     ed: Editor
     files: F
     due: Option<Band>           # the rows drawn and not yet committed
+    behind: Vec<Behind>         # each buffer written, and its rows drawn since
+    title_name: String          # the buffer name the title last sent says
+    title_dirty: bool           # and whether it said ` +`
     stale: bool                 # an event may have changed what the editor shows
     keyed_at: Instant           # when the last key arrived, for a pending mapping
     held: PointerButtons        # the buttons down at the last pointer sample
 
 impl<D: DisplayPort, F: FileStore> EditorWindow<D, F>
     # `ed` on `display`'s configured surface, drawn on `canvas`, which is
-    # resized to the surface. The whole frame is due at the first present.
+    # resized to the surface, under a title naming `ed`'s buffer. The whole
+    # frame is due at the first present.
     pub fn new(display: D, canvas: Canvas, ed: Editor, files: F) -> EditorWindow<D, F>
         var window = EditorWindow {
             display: display,
@@ -67,12 +88,16 @@ impl<D: DisplayPort, F: FileStore> EditorWindow<D, F>
             ed: ed,
             files: files,
             due: None,
+            behind: vec_new<Behind>(),
+            title_name: string_new(),
+            title_dirty: false,
             stale: true,
             keyed_at: Instant.now(),
             held: PointerButtons.none(),
         }
         let size = window.display.size()
         window.fit(size.width as i64, size.height as i64)
+        window.send_title()
         window
 
     # The editor, as the keys have left it.
@@ -95,7 +120,7 @@ impl<D: DisplayPort, F: FileStore> EditorWindow<D, F>
             DisplayEvent.Close =>
                 self.display.ack_close()
                 self.ed.close_request()
-            DisplayEvent.Focus(_) => pass
+            DisplayEvent.Focus(held) => self.canvas.set_focused(held)
             DisplayEvent.Pointer(p) =>
                 match p
                     PointerInput.Sample(at) => self.sample(at)
@@ -110,12 +135,13 @@ impl<D: DisplayPort, F: FileStore> EditorWindow<D, F>
                 Some(event) => self.handle(event)
                 None => return
 
-    # Draw the editor's frame when an event may have changed it, and commit
-    # what the display has not seen. Some(Lost) when the display is gone; a
-    # frame no buffer is free for stays due.
+    # Draw the editor's frame and title when an event may have changed them,
+    # and commit what the display has not seen. Some(Lost) when the display
+    # is gone; a frame no buffer is free for stays due.
     pub fn present(self: @&EditorWindow<D, F>) -> Option<WindowEnd>
         if self.stale
             self.stale = false
+            self.retitle()
             match self.canvas.paint(@&self.ed)
                 Some(band) => self.mark(band)
                 None => pass
@@ -125,8 +151,10 @@ impl<D: DisplayPort, F: FileStore> EditorWindow<D, F>
         let buffer: Buffer = match self.display.acquire()
             Some(b) => b
             None => return None
-        if not copy_frame(@self.canvas, @buffer)
+        let rows: Band = self.rows_behind(buffer.id())
+        if not copy_rows(@self.canvas, @buffer, rows)
             return None
+        self.caught_up(buffer.id())
         var damage: Vec<Rect> = vec_new<Rect>()
         let width: u32 = self.canvas.width() as u32
         damage.push(Rect.new(0, band.top as i32, width, band.height as u32))
@@ -155,16 +183,51 @@ impl<D: DisplayPort, F: FileStore> EditorWindow<D, F>
             self.display.wait(duration_ms(IDLE_MS))
 
     # The surface is `width` x `height`: the canvas fits it and all of it
-    # is due.
+    # is due, in every buffer.
     fn fit(self: @&EditorWindow<D, F>, width: i64, height: i64)
         self.canvas.resize(width, height)
         self.mark(Band { top: 0, height: self.canvas.height() })
 
-    # `band` is drawn and due, with whatever was due already.
+    # `band` is drawn: due, with whatever was due already, and behind in
+    # every buffer.
     fn mark(self: @&EditorWindow<D, F>, band: Band)
-        self.due = match self.due
-            Some(before) => Some(spanning(before, band))
-            None => Some(band)
+        self.due = widened(self.due, band)
+        for i in 0..self.behind.len()
+            self.behind[i].rows = widened(self.behind[i].rows, band)
+
+    # The rows buffer `id` lacks: the whole frame for a buffer not written.
+    fn rows_behind(self: @EditorWindow<D, F>, id: u32) -> Band
+        for i in 0..self.behind.len()
+            if self.behind[i].id == id
+                return match self.behind[i].rows
+                    Some(band) => band
+                    None => Band { top: 0, height: 0 }
+        Band { top: 0, height: self.canvas.height() }
+
+    # Buffer `id` holds the frame.
+    fn caught_up(self: @&EditorWindow<D, F>, id: u32)
+        for i in 0..self.behind.len()
+            if self.behind[i].id == id
+                self.behind[i].rows = None
+                return
+        if self.behind.len() >= MAX_TRACKED
+            self.behind.clear()
+        self.behind.push(Behind { id: id, rows: None })
+
+    # Send the title again when the current buffer's name or modified
+    # state is not the one it last said.
+    fn retitle(self: @&EditorWindow<D, F>)
+        let dirty: bool = self.ed.buf().is_dirty()
+        if dirty != self.title_dirty or not self.ed.path().eq(self.title_name.as_view())
+            self.send_title()
+
+    # Send the title for the current buffer's name and modified state.
+    fn send_title(self: @&EditorWindow<D, F>)
+        let name: StrView = self.ed.path()
+        self.title_name = string_from(name)
+        self.title_dirty = self.ed.buf().is_dirty()
+        let title: String = window_title(name, self.title_dirty)
+        self.display.set_title(title.as_view())
 
     # A press or repeat types its keys; a release types nothing.
     fn key(self: @&EditorWindow<D, F>, k: KeyInput)
@@ -221,6 +284,20 @@ fn holds(buttons: PointerButtons, button: Button) -> bool
         Button.Middle => buttons.middle
         Button.Right => buttons.right
 
+# `name` (NO_NAME when empty), ` +` when `dirty`, then TITLE_TAIL.
+fn window_title(name: StrView, dirty: bool) -> String
+    var title: String = string_from(if name.is_empty() then NO_NAME else name)
+    if dirty
+        title.push_str(" +")
+    title.push_str(TITLE_TAIL)
+    title
+
+# `band` together with `rows`, when there are any.
+fn widened(rows: Option<Band>, band: Band) -> Option<Band>
+    match rows
+        Some(before) => Some(spanning(before, band))
+        None => Some(band)
+
 # The band from the higher top of `a` and `b` to the lower bottom.
 fn spanning(a: Band, b: Band) -> Band
     let top: i64 = if a.top < b.top then a.top else b.top
@@ -229,11 +306,11 @@ fn spanning(a: Band, b: Band) -> Band
     let bottom: i64 = if a_end > b_end then a_end else b_end
     Band { top: top, height: bottom - top }
 
-# Copy the canvas into `buffer`: the part of the frame the buffer holds.
+# Copy the frame's `rows` into `buffer`, as far as the buffer holds them.
 # False, nothing written, when the buffer's geometry is not one its bytes
 # can hold: the server's word for its own memory is checked, by division so
 # no size it sends can overflow the check.
-fn copy_frame(canvas: @Canvas, buffer: @Buffer) -> bool
+fn copy_rows(canvas: @Canvas, buffer: @Buffer, rows: Band) -> bool
     let width: i64 = buffer.width()
     let height: i64 = buffer.height()
     let stride: i64 = buffer.stride()
@@ -246,8 +323,11 @@ fn copy_frame(canvas: @Canvas, buffer: @Buffer) -> bool
     let src_stride: i64 = canvas.width() * RGBA_BYTES
     let w: i64 = if width < canvas.width() then width else canvas.width()
     let h: i64 = if height < canvas.height() then height else canvas.height()
+    let below: i64 = rows.top + rows.height
+    let top: i64 = if rows.top > 0 then rows.top else 0
+    let bottom: i64 = if below < h then below else h
     let row: i64 = w * RGBA_BYTES
-    for y in 0..h
+    for y in top..bottom
         let target: Span<u8> = dst.slice(y * stride, y * stride + row)
         let _ = target.copy_from(src.slice(y * src_stride, y * src_stride + row))
     true

@@ -10,10 +10,13 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr, span_from_vec }
+import ritzlib.string { String }
 import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { buf_eq }
 
 import angelo.mono { Face, MonoFont }
 import angelo.pixel { opaque_rgb }
+import angelo.surface { row_bytes }
 import prism.protocol.event { KeyCode, Modifiers }
 
 import core.buffer { Buffer }
@@ -29,8 +32,8 @@ import platform.prism { EditorWindow, WindowEnd }
 import platform.raster { Palette }
 import platform.window { Band, Canvas, grid_for }
 import test.support.display {
-    FakeDisplay, close_request, configure, left_drag_to, pointer_enter, pointer_leave, pointer_up,
-    press, release, tap, wheel_at,
+    FakeDisplay, close_request, configure, focus, left_drag_to, pointer_enter, pointer_leave,
+    pointer_up, press, release, tap, wheel_at,
 }
 import test.support.font { repo_font }
 
@@ -66,8 +69,19 @@ impl FileStore for NoFiles
 
 # `ed` in a W x H window drawing in `face`.
 fn window(face: Face, ed: Editor) -> EditorWindow<FakeDisplay, NoFiles>
+    windowed(face, ed, FakeDisplay.new(W, H))
+
+# `ed` on `display`, drawing in `face`.
+fn windowed(face: Face, ed: Editor, display: FakeDisplay) -> EditorWindow<FakeDisplay, NoFiles>
     let canvas: Canvas = Canvas.new(face, Palette.dark(), 1, 1)
-    EditorWindow.new(FakeDisplay.new(W, H), canvas, ed, NoFiles { saves: 0 })
+    EditorWindow.new(display, canvas, ed, NoFiles { saves: 0 })
+
+# The events queued, then the frame they leave, the compositor done with it
+# at once.
+fn settle(win: @&EditorWindow<FakeDisplay, NoFiles>)
+    win.drain()
+    let _end = win.present()
+    win.display.release()
 
 fn line_of(ed: @Editor, l: i64) -> StrView
     strview_from_bytes(ed.buf().line(l))
@@ -353,6 +367,181 @@ fn test_window_a_buffer_too_small_for_its_size_is_not_written() -> i32
     win.display.shrink(16)
     assert win.present().is_none(), "no failure"
     assert win.display.commits() == 0, "nothing committed from a buffer that can't hold its rows"
+    0
+
+# ============================================================================
+# Focus
+# ============================================================================
+
+[[test]]
+fn test_window_losing_and_regaining_focus_repaints_only_the_caret_row() -> i32
+    var font: MonoFont = repo_font()
+    let face: Face = font.face(FACE_PX)
+    var win = window(face, editor_open("note.txt", "abc\ndef\nghi\n".as_bytes()))
+    win.display.push(tap(KeyCode.J))
+    settle(@&win)
+    let before: i64 = win.display.commits()
+    win.display.push(focus(false))
+    settle(@&win)
+    assert win.display.commits() == before + 1, "losing focus is a frame"
+    let row: i64 = face.cell_h()
+    assert win.display.damaged(before, row, W as i64, row), "the caret's row alone"
+    win.display.push(focus(true))
+    settle(@&win)
+    assert win.display.commits() == before + 2, "regaining it is a frame"
+    assert win.display.damaged(before + 1, row, W as i64, row), "the caret's row alone"
+    win.display.push(focus(true))
+    settle(@&win)
+    assert win.display.commits() == before + 2, "focus it already had changes nothing"
+    0
+
+# ============================================================================
+# The title
+# ============================================================================
+
+[[test_helper]]
+fn titled(win: @EditorWindow<FakeDisplay, NoFiles>, count: i64, last: StrView)
+    let titles: @Vec<String> = win.display.titles()
+    assert titles.len() == count
+    assert titles[count - 1].eq(last)
+
+[[test]]
+fn test_window_title_names_the_file_and_marks_it_modified() -> i32
+    var font: MonoFont = repo_font()
+    var win = window(font.face(FACE_PX), editor_open("note.txt", "abc\ndef\n".as_bytes()))
+    let _first = win.present()
+    win.display.release()
+    titled(@win, 1, "note.txt - buddhafinger")
+    win.display.push(tap(KeyCode.X))
+    settle(@&win)
+    titled(@win, 2, "note.txt + - buddhafinger")
+    win.display.push(tap(KeyCode.X))
+    settle(@&win)
+    win.display.push(tap(KeyCode.J))
+    settle(@&win)
+    titled(@win, 2, "note.txt + - buddhafinger")
+    win.display.push(press(KeyCode.Semicolon, Modifiers.none().with_shift()))
+    settle(@&win)
+    win.display.push(tap(KeyCode.W))
+    settle(@&win)
+    titled(@win, 2, "note.txt + - buddhafinger")
+    win.display.push(tap(KeyCode.Enter))
+    settle(@&win)
+    assert win.files.saves == 1, ":w saved"
+    titled(@win, 3, "note.txt - buddhafinger")
+    0
+
+[[test]]
+fn test_window_title_follows_a_buffer_switch() -> i32
+    var font: MonoFont = repo_font()
+    var win = window(font.face(FACE_PX), editor_open("note.txt", "abc\n".as_bytes()))
+    let _first = win.present()
+    win.display.release()
+    win.display.push(press(KeyCode.Semicolon, Modifiers.none().with_shift()))
+    settle(@&win)
+    win.display.push(tap(KeyCode.E))
+    settle(@&win)
+    win.display.push(tap(KeyCode.Space))
+    settle(@&win)
+    win.display.push(tap(KeyCode.O))
+    settle(@&win)
+    win.display.push(tap(KeyCode.Enter))
+    settle(@&win)
+    assert win.editor().path().eq("o"), ":e o"
+    titled(@win, 2, "o - buddhafinger")
+    0
+
+[[test]]
+fn test_window_title_of_a_new_buffer_says_no_name() -> i32
+    var font: MonoFont = repo_font()
+    var win = window(font.face(FACE_PX), editor_new())
+    let _first = win.present()
+    titled(@win, 1, "[No Name] - buddhafinger")
+    0
+
+# ============================================================================
+# Copying into the display's buffers
+# ============================================================================
+
+const SCRIBBLE: u8 = 0xA5
+
+# True when slot `k` of the window's display holds the canvas's frame, row
+# for row.
+fn slot_is_canvas(win: @EditorWindow<FakeDisplay, NoFiles>, k: i64) -> bool
+    let canvas: @Canvas = win.canvas()
+    let row: i64 = row_bytes(canvas.width())
+    let frame = canvas.pixels()
+    for y in 0..canvas.height()
+        let want = frame.slice(y * row, (y + 1) * row)
+        if not buf_eq(win.display.slot_row(k, y), want)
+            return false
+    true
+
+# True when every byte of row `y` of slot `k` is SCRIBBLE.
+fn row_untouched(win: @EditorWindow<FakeDisplay, NoFiles>, k: i64, y: i64) -> bool
+    for b in win.display.slot_row(k, y)
+        if b != SCRIBBLE
+            return false
+    true
+
+[[test]]
+fn test_window_an_edit_copies_only_its_damaged_rows() -> i32
+    var font: MonoFont = repo_font()
+    let face: Face = font.face(FACE_PX)
+    var win = window(face, editor_open("note.txt", "abc\ndef\nghi\n".as_bytes()))
+    win.display.push(tap(KeyCode.X))
+    settle(@&win)
+    win.display.scribble(0, SCRIBBLE)
+    win.display.push(tap(KeyCode.X))
+    settle(@&win)
+    let last: i64 = win.display.commits() - 1
+    let top: i64 = win.display.damage_top(last)
+    let bottom: i64 = top + win.display.damage_height(last)
+    assert bottom - top < H as i64, "not the whole surface"
+    for y in 0..H as i64
+        if y >= top and y < bottom
+            assert not row_untouched(@win, 0, y), "a damaged row is copied"
+        else
+            assert row_untouched(@win, 0, y), "no other row is"
+    0
+
+[[test_helper]]
+fn rotates_in_step(slots: i64)
+    var font: MonoFont = repo_font()
+    let face: Face = font.face(FACE_PX)
+    let text = "abc\ndef\nghi\njkl\n".as_bytes()
+    var win = windowed(face, editor_open("note.txt", text), FakeDisplay.with_slots(W, H, slots))
+    let _first = win.present()
+    win.display.release()
+    let keys: [6]KeyCode = [KeyCode.J, KeyCode.X, KeyCode.J, KeyCode.X, KeyCode.K, KeyCode.X]
+    for i in 0..6
+        let before: i64 = win.display.commits()
+        win.display.push(tap(keys[i]))
+        settle(@&win)
+        assert win.display.commits() == before + 1, "each key is a frame"
+        assert win.display.shown_slot() == (i + 1) % slots, "the slots in turn"
+        assert slot_is_canvas(@win, win.display.shown_slot()), "the slot holds the frame"
+
+[[test]]
+fn test_window_each_of_two_slots_catches_up_on_the_rows_it_missed() -> i32
+    rotates_in_step(2)
+    0
+
+[[test]]
+fn test_window_each_of_three_slots_catches_up_on_the_rows_it_missed() -> i32
+    rotates_in_step(3)
+    0
+
+[[test]]
+fn test_window_a_resize_copies_the_whole_frame() -> i32
+    var font: MonoFont = repo_font()
+    var win = window(font.face(FACE_PX), editor_open("note.txt", "abc\n".as_bytes()))
+    let _first = win.present()
+    win.display.release()
+    win.display.scribble(0, SCRIBBLE)
+    win.display.push(configure(W, H, 3))
+    settle(@&win)
+    assert slot_is_canvas(@win, 0), "every row"
     0
 
 # ============================================================================
