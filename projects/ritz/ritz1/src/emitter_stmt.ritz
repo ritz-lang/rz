@@ -264,10 +264,10 @@ fn emit_var_decl_at(s: *EmitterState, stmt: *Stmt)
     # By index: a local the initialiser declares can grow the locals array.
     let decl_idx: i32 = find_local_idx(s, stmt.var_name).unwrap_or(-1)
     if decl_idx >= 0
-        local_at(s, decl_idx).not_fn = NOT_FN_PENDING
+        local_at(s, decl_idx).fn_hold = FnHold.Pending
     decl_emit_init(s, stmt, @dt, var_type, alloca_reg, pre_init_reg, pre_emitted)
     if decl_idx >= 0
-        local_at(s, decl_idx).not_fn = 0   # binder_mark_decl decides it next
+        local_at(s, decl_idx).fn_hold = FnHold.Maybe   # binder_mark_decl decides it next
 
 fn decl_pre_emit_arms(s: *EmitterState, stmt: *Stmt, dt: *DeclTy, var_type_in: TypeKind, pre_init_reg: *i32, pre_emitted: *i32) -> TypeKind
     var var_type: TypeKind = var_type_in
@@ -449,7 +449,7 @@ fn emit_nd_sub_store(s: *EmitterState, stmt: *Stmt, dst: *NdIndexPtr)
     var vd: i32 = 0
     let vsh: *ArrayShape = nd_index_shape(s, v, @vd)
     if vsh != null and vd == vsh.rank - 1
-        if vsh.dims[vsh.rank - 1] != m or vsh.leaf_pointee != sh.leaf_pointee or array_elem_types_match(vsh.leaf_type, vsh.leaf_name, sh.leaf_type, leaf_sv) == 0
+        if vsh.dims[vsh.rank - 1] != m or vsh.leaf_pointee != sh.leaf_pointee or not array_elem_types_match(vsh.leaf_type, vsh.leaf_name, sh.leaf_type, leaf_sv)
             emit_ir_error_sv(s, v.span, "this row's type is not the multi-dimensional array's row type")
             return
         emit_local_array_copy(s, m, sh.leaf_type, leaf_sv, emit_nd_index_reg(s, v), dst.reg)
@@ -538,7 +538,7 @@ fn emit_through_index_assign(s: *EmitterState, stmt: *Stmt) -> bool
 # True when it emitted the store.
 fn emit_lent_whole_store(s: *EmitterState, stmt: *Stmt, slot: i32) -> bool
     let loc: *LocalVar = find_local_struct_name(s, stmt.assign_target)
-    if loc == null or lv_var_type(loc) != TypeKind.MutRef or lv_holds_lent_ptr(loc) == 0
+    if loc == null or lv_var_type(loc) != TypeKind.MutRef or not lv_holds_lent_ptr(loc)
         return false
     let pt: TypeKind = lv_pointee_type(loc)
     if pt == TypeKind.Struct and not lv_name(loc).is_empty()
@@ -948,7 +948,7 @@ fn store_name_is_emittable(s: *EmitterState, name_sv: StrView) -> bool
         return true
     if find_struct(s, name_sv) != null
         return true
-    is_enum_type(s.sym.mono.pctx, name_sv) == 1
+    is_enum_type(s.sym.mono.pctx, name_sv)
 
 # A store whose value type is not its destination's pointee type: reported at
 # the statement, naming the fn and the place.  The driver refuses to write the
@@ -1185,7 +1185,7 @@ fn emit_assign_to_expr(s: *EmitterState, stmt: *Stmt)
     var ei_sum: Expr
     var ei_deref: Expr
     # so is `b[i][j] = v` with `b: [N]**T`, a store to a `*T`.
-    if is_array_elem_index(s, target_expr) == 1 or is_ptr_ptr_elem_index(s, target_expr) == 1
+    if is_array_elem_index(s, target_expr) or is_ptr_ptr_elem_index(s, target_expr)
         elem_index_as_deref(s, target_expr, @ei_sum, @ei_deref)
         target_expr = @ei_deref
 
@@ -1343,7 +1343,7 @@ fn emit_struct_return(s: *EmitterState, stmt: *Stmt)
     var ret_val: *Expr = stmt.return_value
     var ret_th: ThroughIndex
     let ret_through: *LocalVar = index_through(s, ret_val)
-    if ret_through != null and lv_is_array_view(ret_through) == 1
+    if ret_through != null and lv_is_array_view(ret_through)
         index_through_fill(s, ret_val, through_spill(s, ret_through), @ret_th)
         ret_val = @ret_th.deref
     # A dereference (`*ptr`, `*(ptr + offset)`): the struct loaded from the
@@ -1968,7 +1968,7 @@ fn emit_for_len(s: *EmitterState, src: *ForIterSrc) -> i32
 # there's none); the struct arm below strides and stores by it.
 fn emit_index_assign_ptr_store(s: *EmitterState, stmt: *Stmt, base_ptr: i32, base_type: TypeKind, pointee: TypeKind, st_name: StrView)
     # a user enum pointee too (`p[i] = E.X`, `p: *E`).
-    if base_type != TypeKind.PtrPtr and pointee == TypeKind.Struct and is_elem_aggregate_name(s, st_name) == 1
+    if base_type != TypeKind.PtrPtr and pointee == TypeKind.Struct and is_elem_aggregate_name(s, st_name)
         emit_ptr_struct_elem_store(s, stmt.while_cond, stmt.assign_value, base_ptr, st_name)
         return
     emit_ptr_elem_store(s, stmt.while_cond, stmt.assign_value, base_ptr, base_type, pointee)
@@ -2011,7 +2011,7 @@ fn emit_call_base_index_store(s: *EmitterState, target: *Expr, value: *Expr) -> 
         if fd == null or fd.return_type != TypeKind.PtrPtr
             return false
         base_type = TypeKind.PtrPtr
-    if pointee == TypeKind.Struct and is_elem_aggregate_name(s, st_name) == 0
+    if pointee == TypeKind.Struct and not is_elem_aggregate_name(s, st_name)
         return false   # a user enum pointee is stored whole too
     let bptr: i32 = emit_index_base_ptr(s, target.left)
     if pointee == TypeKind.Struct
@@ -3008,7 +3008,7 @@ fn emit_global_scalar_elem_store(s: *EmitterState, stmt: *Stmt, get: TypeKind, g
         # `g[i] = @&x` into `[N]*T` is a `ptr` already.
         if not expr_is_ptr_valued(s, stmt.assign_value)
             gstore = reg_as_ptr(s, gval)
-    else if ty_int_in(get, 8, 32) == 1
+    else if ty_int_in(get, 8, 32)
         gstore = next_reg(s)
         format_into(s, "  %.{gstore} = trunc i64 %.{gval} to {gty}\n")
     else if array_elem_typed_scalar(get)

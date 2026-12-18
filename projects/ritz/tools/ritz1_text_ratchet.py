@@ -21,6 +21,10 @@ hand-written file under ritz1/src, what is left of the old form:
                  to `*u8` in a body; allocator buffers count too)
     u8_fields    a struct field whose type names `*u8`, a `fn(*u8, ..)` field
                  included (AGAST #5045: text, flags or an opaque handle)
+    i32_flags    a fn `-> i32` whose every value is a 0/1 (the literal, or a
+                 bool cast to i32), and a
+                 flag-named `i32` param, field or 0/1-initialised local
+                 (S-BOOL-2/3: a predicate returns bool, a flag is a bool)
 
 Each count may go down and may not go up: porting a file lowers its row (lower
 the baseline when you do).  A file with no baseline row is pinned at 0.  A
@@ -53,7 +57,18 @@ from standard_report import count_c_literals  # noqa: E402  (needs the path inse
 DEFAULT_SRC = _TOOLS.parent / "ritz1" / "src"
 DEFAULT_BASELINE = _TOOLS / "ritz1_text_baseline.json"
 GENERATED_MODULES = ("parser_gen", "tokens_gen")
-COLUMNS = ("c_literals", "emit_str", "malloc", "calloc", "realloc", "free", "u8_params", "u8_locals", "u8_fields")
+COLUMNS = (
+    "c_literals",
+    "emit_str",
+    "malloc",
+    "calloc",
+    "realloc",
+    "free",
+    "u8_params",
+    "u8_locals",
+    "u8_fields",
+    "i32_flags",
+)
 
 _FN_LINE = re.compile(r"^\s*(?:pub\s+)?fn\s")
 _EMIT_STR = re.compile(r"\bemit_str\(")
@@ -67,6 +82,42 @@ _U8_DECL = re.compile(r"(?:^|;)\s*(?:pub\s+)?(?:var|let)\s+\w+\s*:\s*\*u8\b")
 # A field: an indented `name: <type>` alone on its line (no `=`, no struct
 # literal's `{`), whose type names `*u8` anywhere: `p: *u8`, `f: fn(*u8) -> i32`.
 _U8_FIELD = re.compile(r"^\s+\w+\s*:\s*[^={]*\*u8\b[^={]*$")
+
+# What a flag is called: an `is_`/`has_`/`in_` question, or one of the words
+# ritz1 uses for a yes/no state.  A counter, index or register goes by another
+# name.
+_FLAG_NAME = r"(?:(?:is|has|in)_\w+|first|seen|ok|done|found|mute)"
+_FLAG_PARAM = re.compile(rf"[(,]\s*{_FLAG_NAME}\s*:\s*i32\b")
+_FLAG_FIELD = re.compile(rf"^\s+{_FLAG_NAME}\s*:\s*i32\s*$")
+_BIT = r"(?:0|1)"
+# A local holds a flag when it starts as a 0/1 literal, a bool cast to i32,
+# or an `if .. then 0|1 else 0|1`; one set from a call (a label or a register)
+# is not.
+_FLAG_LOCAL = re.compile(
+    rf"^\s*(?:var|let)\s+{_FLAG_NAME}\s*:\s*i32\s*=\s*"
+    rf"(?:{_BIT}|.*\bas\s+i32|if\s.*\bthen\s+{_BIT}\s+else\s+{_BIT})\s*$"
+)
+_FN_HEAD = re.compile(r"^(\s*)(?:pub\s+)?fn\s+(\w+)")
+_RETURN = re.compile(r"^\s*return\b\s*(.*?)\s*$")
+_ARM = re.compile(r"^.*=>\s*(.*)$")
+_IF_BIT = re.compile(rf"^if\s.*\bthen\s+{_BIT}\s+else\s+{_BIT}$")
+# A comparison or a logical operator (not a shift), or a call that answers a
+# yes/no question: what a cast to i32 turns from a bool into a 0/1.
+_BOOLISH = re.compile(
+    r"==|!=|<=|>=|(?<![<>-])[<>](?![<>=])|\b(?:and|or|not)\b"
+    r"|\.(?:eq|starts_with|ends_with|contains|is_some|is_none|is_ok|is_err)\("
+)
+_BOOL_CAST = re.compile(r"^(.*)\bas\s+i32$")
+
+
+def _is_bit_value(value: str) -> bool:
+    """`value` is a 0/1: the literal, an `if .. then 1 else 0`, or a bool
+    cast to i32 (`(a == b) as i32`)."""
+    value = value.strip()
+    if value in ("0", "1") or _IF_BIT.match(value):
+        return True
+    cast = _BOOL_CAST.match(value)
+    return cast is not None and _BOOLISH.search(cast.group(1)) is not None
 
 
 def _code(line: str) -> str:
@@ -94,8 +145,80 @@ def _code(line: str) -> str:
     return "".join(out)
 
 
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _is_bit_predicate(lines: list[str], head: int) -> bool:
+    """True when the fn whose header starts at `lines[head]` is `-> i32` and
+    every value it returns is a 0/1 (_is_bit_value)."""
+    depth, end, sig = 0, head, ""
+    while end < len(lines):
+        sig += lines[end]
+        depth += lines[end].count("(") - lines[end].count(")")
+        end += 1
+        if depth <= 0:
+            break
+    if not re.search(r"->\s*i32\s*$", sig):
+        return False
+    base = _indent(lines[head])
+    body: list[int] = []
+    for k in range(end, len(lines)):
+        if not lines[k].strip():
+            continue
+        if _indent(lines[k]) <= base:
+            break
+        body.append(k)
+    if not body:
+        return False
+    for k in body:
+        ret = _RETURN.match(lines[k])
+        if ret and not _is_bit_value(ret.group(1)):
+            return False
+    last = lines[body[-1]].strip()
+    if _RETURN.match(last):
+        return True
+    arm = _ARM.match(last)
+    if not _is_bit_value(arm.group(1) if arm else last):
+        return False
+    # A tail `match`: every arm beside the last must give 0 or 1 too.
+    at = _indent(lines[body[-1]])
+    for k in reversed(body):
+        if _indent(lines[k]) < at:
+            break
+        other = _ARM.match(lines[k].strip())
+        if _indent(lines[k]) == at and other and not _is_bit_value(other.group(1)):
+            return False
+    return True
+
+
+def count_i32_flags(text: str) -> int:
+    """The i32_flags column: 0/1 predicates and flag-named i32 declarations."""
+    lines = [_code(raw).rstrip() for raw in text.split("\n")]
+    n = 0
+    attr = ""
+    for i, line in enumerate(lines):
+        head = _FN_HEAD.match(line)
+        if head:
+            exempt = head.group(2) == "main" or attr in ("[[test]]", "[[test_helper]]")
+            if not exempt and _is_bit_predicate(lines, i):
+                n += 1
+            sig = line
+            j = i
+            while sig.count("(") > sig.count(")") and j + 1 < len(lines):
+                j += 1
+                sig += lines[j]
+            n += len(_FLAG_PARAM.findall(sig))
+        elif _FLAG_FIELD.match(line) or _FLAG_LOCAL.match(line):
+            n += 1
+        if line.strip():
+            attr = line.strip()
+    return n
+
+
 def count_file(text: str) -> dict[str, int]:
     out = dict.fromkeys(COLUMNS, 0)
+    out["i32_flags"] = count_i32_flags(text)
     for raw in text.split("\n"):
         out["c_literals"] += count_c_literals(raw)
         line = _code(raw)

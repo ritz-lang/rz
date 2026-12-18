@@ -193,7 +193,7 @@ struct OcHead
 
 struct OcState
     module: *Module      # the module any_drop was found for
-    has_drop: i32        # 1 when it has an `impl Drop`; -1 not yet known
+    has_drop: Option<bool>   # whether it has an `impl Drop`; None until known
     live: Vec<OcBind>
     scope_start: Vec<i32>
     scope_dead: Vec<i32>
@@ -209,9 +209,9 @@ struct OcState
     match_scrut: MatchScrut
     defer_stmts: Vec<*Stmt>
     cur_defer: *Stmt
-    in_ret: i32
+    in_ret: bool
     next_id: i32
-    mute: i32
+    mute_depth: i32
     # Payload bindings a non-owning match lent.
     lent: Vec<OcLent>
     # The hook stack: block kinds, and the saved state of the `if`s, arms,
@@ -244,7 +244,7 @@ fn oc() -> *OcState
     OC_STATE = o
     o.loop_base = 0 - 1
     o.match_scrut = MatchScrut.Untracked
-    o.has_drop = 0 - 1
+    o.has_drop = None
     o.body_pending = None
     o
 
@@ -384,21 +384,22 @@ fn oc_note_flush()
 
 # --- Move-only types ------------------------------------------------------------------
 
-# 1 when the module has an `impl Drop` at all; without one nothing is
+# True when the module has an `impl Drop` at all; without one nothing is
 # move-only, and the hooks skip their work.
-fn oc_any_drop(sm: *Sema) -> i32
+fn oc_any_drop(sm: *Sema) -> bool
     let o: *OcState = oc()
-    if o.module == sm.module and o.has_drop >= 0
-        return o.has_drop
+    if o.module == sm.module
+        match o.has_drop
+            Some(known) => return known
+            None => pass
     o.module = sm.module
-    o.has_drop = 0
+    var found: bool = false
     var ib: *ImplBlock = sm.module.impls
-    while ib != null
-        if ib.trait_name.ptr != null and ib.trait_name.eq("Drop")
-            o.has_drop = 1
-            return 1
+    while ib != null and not found
+        found = ib.trait_name.ptr != null and ib.trait_name.eq("Drop")
         ib = ib.next
-    0
+    o.has_drop = Some(found)
+    found
 
 # The struct `name` names: Sema's, or a nameless tuple's Sema made.
 fn oc_find_struct(sm: *Sema, name_sv: StrView) -> *StructDef
@@ -408,7 +409,7 @@ fn oc_find_struct(sm: *Sema, name_sv: StrView) -> *StructDef
     sema_find_struct(sm, name_sv)
 
 fn oc_move_only(sm: *Sema, name: StrView) -> bool
-    if name.ptr == null or name.len <= 0 or oc_any_drop(sm) == 0
+    if name.ptr == null or name.len <= 0 or not oc_any_drop(sm)
         return false
     # A nameless tuple's struct is Sema's own, outside the struct map.
     let t: *StructDef = sema_tuple_struct(name)
@@ -549,7 +550,7 @@ fn oc_pop_scope(sm: *Sema) -> i32
 # 1 when the move check should look at code at this point.
 fn oc_checking(sm: *Sema) -> bool
     let o: *OcState = oc()
-    if (o.live.len() as i32) == 0 and oc_any_drop(sm) == 0
+    if (o.live.len() as i32) == 0 and not oc_any_drop(sm)
         return false
     if oc_scope_is_dead(o) == 1
         return false
@@ -589,7 +590,7 @@ fn oc_var_index(sm: *Sema, name_sv: StrView) -> Option<i32>
 # it on Sema), or null.
 fn oc_local(sm: *Sema, name_sv: StrView) -> *LocalVar
     var env: RefEnv
-    var is_local: i32 = 0
+    var is_local: bool = false
     ref_local_in(ref_env_of(@env, null, sm), name_sv, @is_local)
 
 # The move-only struct a local holds (an `[N]T` / N-D array's element struct,
@@ -1026,16 +1027,16 @@ fn oc_buffer_value_struct(sm: *Sema, e: *Expr) -> OcBufElem
         return OcBufElem.Scalar
     OcBufElem.Struct(el.name)
 
-# 1 when `e`, an index, indexes a call's or method call's result.
-fn oc_call_base(e: *Expr) -> i32
+# True when `e`, an index, indexes a call's or method call's result.
+fn oc_call_base(e: *Expr) -> bool
     if e.left == null
-        return 0
-    (e.left.kind == ExprKind.Call or e.left.kind == ExprKind.Method) as i32
+        return false
+    e.left.kind == ExprKind.Call or e.left.kind == ExprKind.Method
 
 # The struct `e` holds by value, or None.  `p[i]` through a Vec or Span
 # holds its element (R9).
 fn oc_value_struct(sm: *Sema, e: *Expr) -> Option<StrView>
-    if e.kind == ExprKind.Index and (rs_through_kind(sm, e) != TypeKind.Void or oc_call_base(e) == 1)
+    if e.kind == ExprKind.Index and (rs_through_kind(sm, e) != TypeKind.Void or oc_call_base(e))
         match oc_buffer_value_struct(sm, e)
             OcBufElem.Struct(name) => return Some(name)
             OcBufElem.Scalar => return None
@@ -1082,7 +1083,7 @@ fn oc_lent_payload(sm: *Sema, e: *Expr) -> bool
 
 # Does the place `e` lie behind an `@T`, `@&T`, `*T` or `:&`?  ref_check's
 # ref_through, on Sema; ritz0's MoveChecker._through_reference.
-fn oc_through(sm: *Sema, e0: *Expr) -> i32
+fn oc_through(sm: *Sema, e0: *Expr) -> bool
     var env: RefEnv
     ref_env_of(@env, null, sm)
     var e: *Expr = e0
@@ -1094,34 +1095,34 @@ fn oc_through(sm: *Sema, e0: *Expr) -> i32
             next = e.operand
         else
             if e.kind != ExprKind.Ident
-                return 0
+                return false
             let sv: *SemaVar = sema_find_local(sm, e.ident)
             if sv == null
-                return 0
+                return false
             if oc_lent_payload(sm, e)
-                return 1
+                return true
             # an impl's `self:&` is a `*C` local the emitter
             # never marks lent; its field is behind the reference all the same.
             if sv.lent != null and sv.lent.is_self_borrow and e != e0
-                return 1
+                return true
             let loc: *LocalVar = oc_local(sm, e.ident)
             if loc == null
-                return 0
+                return false
             return lv_is_lent(loc)
-        let elem: i32 = (e.kind == ExprKind.Index and e.right != null
-                         and e.right.kind != ExprKind.Range) as i32
+        let elem: bool = (e.kind == ExprKind.Index and e.right != null
+                          and e.right.kind != ExprKind.Range)
         e = next
         match ref_ty_in(@env, e)
             Some(t) =>
                 if ref_is_pointer(t.kind)
-                    return 1
+                    return true
             None => pass
         # `v[i]` on a Vec, Span or String held by value is read
         # through a reference too (LANGUAGE_SPEC, "`[]` sees through one
         # level"): its buffer still holds, and drops, the element.
-        if elem == 1 and oc_by_value_buffer(sm, e)
-            return 1
-    0
+        if elem and oc_by_value_buffer(sm, e)
+            return true
+    false
 
 # 1 when `e` is a Vec, Span or String held by value: what `e[i]` sees into.
 fn oc_by_value_buffer(sm: *Sema, e: *Expr) -> bool
@@ -1134,14 +1135,14 @@ fn oc_by_value_buffer(sm: *Sema, e: *Expr) -> bool
 
 # `e` (`*r`, `r.f`, `p[i]`) names a move-only value behind a
 # reference.  Used by value it would have two owners.
-fn oc_moves_out(sm: *Sema, e: *Expr) -> i32
+fn oc_moves_out(sm: *Sema, e: *Expr) -> bool
     if e.kind == ExprKind.Ident
-        return 0
+        return false
     let name: StrView = match oc_value_struct(sm, e)
         Some(found) => found
-        None => return 0
+        None => return false
     if not oc_move_only(sm, name)
-        return 0
+        return false
     oc_through(sm, e)
 
 # The `a[i]` that the place `e` (`a[i]`, `a[i].f.g`) is, or is a field of,
@@ -1346,7 +1347,7 @@ fn oc_check_ref_receiver(sm: *Sema, e: *Expr)
         return
     if not oc_move_only(sm, name)
         return
-    if is_ptr or oc_through(sm, e.left) == 1
+    if is_ptr or oc_through(sm, e.left)
         let at: *Expr = own_start_of(e)
         oc_error_move_out(sm, at.span.line, at.span.col)
 
@@ -1368,7 +1369,7 @@ fn oc_note_unwrap(sm: *Sema, e: *Expr, rmv: *i32)
     let pay: StrView = tagged_enum_arg_in(sm.pctx, @sm.struct_map, sm.module, t.name, 0)
     if pay.ptr == null or pay.len <= 0 or not oc_move_only(sm, pay)
         return
-    if oc_through(sm, e.left) == 1 or ref_is_pointer(t.kind)
+    if oc_through(sm, e.left) or ref_is_pointer(t.kind)
         oc_error_move_out(sm, e.left.span.line, e.left.span.col)
         *rmv = 0
         return
@@ -1377,7 +1378,7 @@ fn oc_note_unwrap(sm: *Sema, e: *Expr, rmv: *i32)
 # A scrutinee moves into its match, unless a reference holds it, or it is an
 # array's element: that's a read.
 fn oc_scrutinee_mv(sm: *Sema, e: *Expr) -> bool
-    if oc_through(sm, e) == 1 or oc_element_root(sm, e) != null
+    if oc_through(sm, e) or oc_element_root(sm, e) != null
         return false
     true
 
@@ -1409,21 +1410,21 @@ fn oc_lent_name(sm: *Sema, e: *Expr, how: LentRead) -> StrView
     if loc == null or lv_name(loc).is_empty()
         return strview_empty()
     let p: *Param = v.lent
-    let arr: i32 = (lv_is_lent(loc) == 1 and lv_var_type(loc) == TypeKind.Array) as i32   # lent_array_ident
-    let referent: i32 = (lv_is_lent(loc) == 1 and lv_var_type(loc) == TypeKind.MutRef and lv_pointee_type(loc) == TypeKind.Struct) as i32
-    var ok: i32 = 0
+    let arr: bool = lv_is_lent(loc) and lv_var_type(loc) == TypeKind.Array   # lent_array_ident
+    let referent: bool = lv_is_lent(loc) and lv_var_type(loc) == TypeKind.MutRef and lv_pointee_type(loc) == TypeKind.Struct
+    var ok: bool = false
     match how
         Slot =>
-            ok = arr | referent
+            ok = arr or referent
             if p.is_self_borrow and lv_pointee_type(loc) == TypeKind.Struct and (lv_var_type(loc) == TypeKind.Ptr or lv_var_type(loc) == TypeKind.MutRef)
-                ok = 1   # lent_self_local
-        Value => ok = arr | referent
+                ok = true   # lent_self_local
+        Value => ok = arr or referent
         Addr =>
             # lent_struct_local: a `:&` param (an impl's `self:&` too) held as a
             # reference to a struct.
-            ok = ((lv_var_type(loc) == TypeKind.MutRef or lv_var_type(loc) == TypeKind.Ptr) and lv_pointee_type(loc) == TypeKind.Struct) as i32
+            ok = (lv_var_type(loc) == TypeKind.MutRef or lv_var_type(loc) == TypeKind.Ptr) and lv_pointee_type(loc) == TypeKind.Struct
         Deref => ok = arr
-    if ok == 0
+    if not ok
         return strview_empty()
     lv_name(loc)
 
@@ -1578,7 +1579,7 @@ fn oc_walk_member(sm: *Sema, e: *Expr, mv: i32)
         oc_error_move_from_drop(sm, line, col, e, dn)
         return
     # LARB R57: not while a loan of an overlapping place is live.
-    if ref_loan_move_conflict(sm, e) == 1
+    if ref_loan_move_conflict(sm, e)
         return
     if path < 0
         # Can't be tracked per path: the whole binding moves.
@@ -1597,7 +1598,7 @@ fn oc_walk(sm: *Sema, e: *Expr, mv: i32)
     if e == null
         return
     let k: ExprKind = e.kind
-    if mv == 1 and oc_moves_out(sm, e) == 1
+    if mv == 1 and oc_moves_out(sm, e)
         let at: *Expr = own_start_of(e)
         oc_error_move_out(sm, at.span.line, at.span.col)
         return
@@ -1628,7 +1629,7 @@ fn oc_walk(sm: *Sema, e: *Expr, mv: i32)
             if mv == 1
                 # LARB R57: a move conflicts with a live `@` of an
                 # overlapping place, as a mutable borrow does.
-                if ref_loan_move_conflict(sm, e) == 1
+                if ref_loan_move_conflict(sm, e)
                     return
                 view_life_note_move(sm, e)
                 b.moved = true
@@ -1698,7 +1699,7 @@ fn oc_walk(sm: *Sema, e: *Expr, mv: i32)
             # A literal owns its elements.
             var el: *Expr = e.args
             while el != null
-                if oc_moves_out(sm, el) == 1
+                if oc_moves_out(sm, el)
                     let eat: *Expr = own_start_of(el)
                     oc_error_move_out(sm, eat.span.line, eat.span.col)
                 else
@@ -1939,10 +1940,10 @@ fn oc_stmt_begin(sm: *Sema, stmt: *Stmt)
             oc_defer(sm, stmt)
         StmtKind.Break =>
             oc_check_jump_drop(sm, stmt)
-            oc_loop_jump(sm, 0)
+            oc_loop_jump(sm, false)
         StmtKind.Continue =>
             oc_check_jump_drop(sm, stmt)
-            oc_loop_jump(sm, 1)
+            oc_loop_jump(sm, true)
         StmtKind.Return =>
             oc_before_ret(sm)
             if oc_checking(sm)
@@ -2221,10 +2222,10 @@ fn oc_loop_exit(sm: *Sema, old: i32)
     o.loop_depth = depth - 1
     o.loop_base = old
 
-# Before a `break` (is_continue 0) / `continue` (1) leaves the loop body: the
+# Before a `break` / `continue` (is_continue) leaves the loop body: the
 # body's deferred statements run, and the (partly) moved outer bindings are
 # recorded.
-fn oc_loop_jump(sm: *Sema, is_continue: i32)
+fn oc_loop_jump(sm: *Sema, is_continue: bool)
     let o: *OcState = oc()
     if o.loop_base < 0
         return
@@ -2236,7 +2237,7 @@ fn oc_loop_jump(sm: *Sema, is_continue: i32)
         snap = oc_snapshot()
         oc_unwind(sm, dbase)
     var kind: LoopEventKind = LoopEventKind.Break
-    if is_continue == 1
+    if is_continue
         kind = LoopEventKind.Head
     var i: i32 = 0
     while i < o.loop_base and i < (o.live.len() as i32)
@@ -2528,8 +2529,8 @@ fn oc_merge_moved(after_then: @&OcSnap)
     oc_restore(after_then)
 
 # StmtKind.If, after both arms: settle the move state per ritz0.
-fn oc_if_merge(before: @OcSnap, after_then: @&OcSnap, then_dead: i32, has_else: i32, else_dead: i32)
-    if has_else == 0
+fn oc_if_merge(before: @OcSnap, after_then: @&OcSnap, then_dead: i32, has_else: bool, else_dead: i32)
+    if not has_else
         if then_dead == 1
             oc_restore(before)
         else
@@ -2554,38 +2555,38 @@ fn oc_arm_join(acc: @&OcSnap)
 
 # --- Matches ------------------------------------------------------------
 
-# 1 when `e` is a constructor that builds its enum where it stands.
-fn oc_scrutinee_builds(sm: *Sema, e: *Expr) -> i32
+# True when `e` is a constructor that builds its enum where it stands.
+fn oc_scrutinee_builds(sm: *Sema, e: *Expr) -> bool
     match e.kind
         ExprKind.Call =>
-            if is_variant_carrier(e.func_name) == 1 or is_variant_null(e.func_name) == 1
-                return 1
+            if is_variant_carrier(e.func_name) or is_variant_null(e.func_name)
+                return true
             let name: StrView = user_variant_ctor_enum(sm.pctx, e)
             if name.ptr != null
-                return 1
+                return true
             if e.call_type_suffix.len == 0 and sema_find_fn(sm, e.func_name) == null
                 if generic_enum_of_variant(sm.pctx, e.func_name).is_some()
-                    return 1
-            return 0
+                    return true
+            return false
         ExprKind.Method =>
             return rl_qualified_variant(sm, e)
         _ => pass
-    0
+    false
 
-# 1 when the move check just moved `e`, a match scrutinee, by value.
-fn oc_scrutinee_moved(sm: *Sema, e: *Expr) -> i32
+# True when the move check just moved `e`, a match scrutinee, by value.
+fn oc_scrutinee_moved(sm: *Sema, e: *Expr) -> bool
     if not oc_checking(sm)
-        return 0
+        return false
     let k: ExprKind = e.kind
     match k
         ExprKind.Ident =>
             let b: *OcBind = oc_lookup(sm, e.ident)
             if b != null and b.count == 0 and b.moved
-                return 1
-            return 0
+                return true
+            return false
         ExprKind.Call =>
             if oc_call_ret_type(sm, e).ptr != null
-                return 1
+                return true
             return oc_scrutinee_builds(sm, e)
         ExprKind.Method =>
             return oc_scrutinee_builds(sm, e)
@@ -2595,16 +2596,16 @@ fn oc_scrutinee_moved(sm: *Sema, e: *Expr) -> i32
         var dn: StrView = strview_empty()
         let f: *StructField = oc_member_path(sm, e, @b, @dn)
         if f != null and dn.ptr == null and oc_field_move_only(sm, f)
-            return 1
-    0
+            return true
+    false
 
 # does a match on `e` own nothing because something else owns
 # the value?  ritz0's MoveChecker._lent_scrutinee_type.
-fn oc_match_lent(sm: *Sema, e: *Expr) -> i32
+fn oc_match_lent(sm: *Sema, e: *Expr) -> bool
     if e.kind == ExprKind.Unary and (e.op == OpKind.Addr or e.op == OpKind.AddrMut)
-        return 1
-    if oc_through(sm, e) == 1 or oc_element_root(sm, e) != null
-        return 1
+        return true
+    if oc_through(sm, e) or oc_element_root(sm, e) != null
+        return true
     var r: *Expr = e
     while r != null and (r.kind == ExprKind.Member or (r.kind == ExprKind.Unary and r.op == OpKind.Deref))
         if r.kind == ExprKind.Member
@@ -2612,13 +2613,13 @@ fn oc_match_lent(sm: *Sema, e: *Expr) -> i32
         else
             r = r.operand
     if r == null or r.kind != ExprKind.Ident
-        return 0
+        return false
     let v: *SemaVar = sema_find_local(sm, r.ident)
     if v == null
-        return 0
+        return false
     let n: *RsNote = rs_note(sm, v)
     if n == null
-        return 0
+        return false
     n.caller_place
 
 # `x` of a tagged constructor `Some(x)` / `Ok(x)` / `Err(x)`, which builds
@@ -2626,7 +2627,7 @@ fn oc_match_lent(sm: *Sema, e: *Expr) -> i32
 fn oc_ctor_arg(e: *Expr) -> *Expr
     if e == null or e.kind != ExprKind.Call
         return null
-    if is_variant_carrier(e.func_name) == 0 and is_variant_null(e.func_name) == 0
+    if not is_variant_carrier(e.func_name) and not is_variant_null(e.func_name)
         return null
     let a: *Expr = e.args
     if a == null or a.next != null
@@ -2669,10 +2670,10 @@ fn oc_match_begin(sm: *Sema, scrut: *Expr)
         return
     # `@Some(x)` borrows a value only this match holds (emit_match's owned).
     var owned: *Expr = scrut
-    if typed != scrut and oc_scrutinee_builds(sm, typed) == 1
+    if typed != scrut and oc_scrutinee_builds(sm, typed)
         owned = typed
-    if oc_scrutinee_moved(sm, owned) == 0
-        if oc_match_lent(sm, owned) == 1
+    if not oc_scrutinee_moved(sm, owned)
+        if oc_match_lent(sm, owned)
             o.match_scrut = MatchScrut.Lent
         return
     oc_push_scope()
@@ -2820,15 +2821,15 @@ fn oc_unwind(sm: *Sema, dfrom: i32)
 # unreachable from it, so the moves don't stay.
 fn oc_before_ret(sm: *Sema)
     let o: *OcState = oc()
-    if o.in_ret == 1 or (o.defer_stmts.len() as i32) == 0
+    if o.in_ret or (o.defer_stmts.len() as i32) == 0
         return
     if oc_scope_is_dead(o) == 1
         return
-    o.in_ret = 1
+    o.in_ret = true
     let snap: OcSnap = oc_snapshot()
     oc_unwind(sm, 0)
     oc_restore(@snap)
-    o.in_ret = 0
+    o.in_ret = false
 
 fn oc_defer_error(sm: *Sema, d: *Stmt, msg: StrView)
     oc_error_at(sm, d.span.line, d.span.col)
@@ -2984,7 +2985,7 @@ fn oc_defer_refusal(sm: *Sema, d: *Stmt) -> bool
     if body == null
         oc_defer_error(sm, d, "`defer` needs a statement")
         return true
-    if d.defer_is_block == 0 and (body.kind == StmtKind.VarDecl or body.kind == StmtKind.TupleDecl)
+    if not d.defer_is_block and (body.kind == StmtKind.VarDecl or body.kind == StmtKind.TupleDecl)
         oc_defer_error(sm, d, "a deferred `let` or `var` would die at once")
         return true
     let exit: DeferExit = match oc_defer_leaves_stmts(body, 0)
@@ -3033,12 +3034,12 @@ fn oc_arm_bound(sm: *Sema, arm: *MatchArm)
 # The arm's value moves out (own_check_arm), and each `?` in it leaves the fn.
 # An expression arm of a match whose value is discarded (`discard` 1) reads
 # no `:&` referent.
-fn oc_arm_value(sm: *Sema, arm: *MatchArm, discard: i32)
+fn oc_arm_value(sm: *Sema, arm: *MatchArm, discard: bool)
     if arm.is_pass or arm.body == null
         return
     if oc_checking(sm)
         oc_walk(sm, arm.body, 1)
-    if discard == 0 or arm.is_block == 1
+    if not discard or arm.is_block
         oc_lent_walk(sm, arm.body, 1)
     oc_try_rets(sm, arm.body)
 
@@ -3103,7 +3104,7 @@ fn oc_replay_arms(sm: *Sema, scrut: *Expr, arms: *MatchArm)
                 oc_scrut_binding(sm, arm, scrut)
             IntLit | Wildcard | Bool | Str | Char => pass
         oc_replay_list(sm, arm.body_stmts)
-        oc_arm_value(sm, arm, 0)
+        oc_arm_value(sm, arm, false)
         oc_replay_expr(sm, arm.body)
         oc_arm_close(sm)
         sm.scope.truncate(mark as i64)
@@ -3177,9 +3178,9 @@ fn oc_replay_stmt(sm: *Sema, st: *Stmt)
             let then_dead: i32 = oc().last_pop_dead
             var after_then: OcSnap = oc_snapshot()
             var else_dead: i32 = 0
-            var has_else: i32 = 0
+            var has_else: bool = false
             if st.if_else != null
-                has_else = 1
+                has_else = true
                 oc_restore(@before)
                 oc_replay_block(sm, st.if_else)
                 else_dead = oc().last_pop_dead
@@ -3225,8 +3226,8 @@ fn oc_replay_stmt(sm: *Sema, st: *Stmt)
 # The hooks sema_walk calls
 # =============================================================================
 
-fn oc_muted() -> i32
-    (oc().mute > 0) as i32
+fn oc_muted() -> bool
+    oc().mute_depth > 0
 
 # The fn body begins, its params bound: the fn's outermost block, holding its
 # by-value move-only params, which the callee owns.
@@ -3244,8 +3245,8 @@ pub fn own_check_begin_fn(sm: *Sema, f: *FnDef)
     o.match_scrut = MatchScrut.Untracked
     o.defer_stmts.clear()
     o.cur_defer = null
-    o.in_ret = 0
-    o.mute = 0
+    o.in_ret = false
+    o.mute_depth = 0
     o.lent.clear()
     o.blocks.clear()
     o.saved.clear()
@@ -3277,7 +3278,7 @@ pub fn own_check_end_fn(sm: *Sema, f: *FnDef)
 # fn body (own_check_begin_fn's) and an `unsafe` block (own_check_unsafe).
 pub fn own_check_block_enter(sm: *Sema)
     let o: *OcState = oc()
-    if o.mute > 0
+    if o.mute_depth > 0
         return
     match o.body_pending
         Some(pending) =>
@@ -3291,7 +3292,7 @@ pub fn own_check_block_enter(sm: *Sema)
 # The statement list ends, with its bindings still in Sema's scope.
 pub fn own_check_block_leave(sm: *Sema)
     let o: *OcState = oc()
-    if o.mute > 0
+    if o.mute_depth > 0
         return
     match oc_block_pop(o)
         Some(kind) =>
@@ -3308,20 +3309,20 @@ pub fn own_check_block_leave(sm: *Sema)
 # The next statement list is an `unsafe` block's: no block of its own.
 pub fn own_check_unsafe()
     let o: *OcState = oc()
-    if o.mute == 0
+    if o.mute_depth == 0
         o.body_pending = Some(OcBlock.Unsafe)
 
 # A `defer` body: the walk visits it where it is written, the emitter only
 # at its exits; `delta` +1 before, -1 after.
 pub fn own_check_mute(delta: i32)
     let o: *OcState = oc()
-    o.mute = o.mute + delta
+    o.mute_depth = o.mute_depth + delta
 
 # Before a statement: its own expressions are checked (own_check_stmt on the
 # emitter), and a `defer` registers.  `fn_tail` is 1 for the value tail of a
 # fn that returns one: that is a move (own_check_tail).
 pub fn own_check_stmt(sm: *Sema, st: *Stmt, fn_tail: i32)
-    if oc_muted() == 1
+    if oc_muted()
         return
     if fn_tail == 1 and st.kind == StmtKind.Expr
         if oc_checking(sm)
@@ -3334,7 +3335,7 @@ pub fn own_check_stmt(sm: *Sema, st: *Stmt, fn_tail: i32)
 
 # After a statement and its nested lists.
 pub fn own_check_after(sm: *Sema, st: *Stmt)
-    if oc_muted() == 1
+    if oc_muted()
         return
     oc_stmt_end(sm, st)
 
@@ -3342,13 +3343,13 @@ pub fn own_check_after(sm: *Sema, st: *Stmt)
 # else-arm's (oc_if_merge).
 pub fn own_check_if_then(sm: *Sema, st: *Stmt)
     let o: *OcState = oc()
-    if o.mute > 0
+    if o.mute_depth > 0
         return
     o.snaps.push(oc_snapshot())
 
 pub fn own_check_if_else(sm: *Sema, st: *Stmt)
     let o: *OcState = oc()
-    if o.mute > 0
+    if o.mute_depth > 0
         return
     let then_dead: i32 = o.last_pop_dead
     oc_save(o, then_dead as i64)
@@ -3358,12 +3359,12 @@ pub fn own_check_if_else(sm: *Sema, st: *Stmt)
 
 pub fn own_check_if_end(sm: *Sema, st: *Stmt)
     let o: *OcState = oc()
-    if o.mute > 0
+    if o.mute_depth > 0
         return
     var else_dead: i32 = 0
-    var has_else: i32 = 0
+    var has_else: bool = false
     if st.if_else != null
-        has_else = 1
+        has_else = true
         else_dead = o.last_pop_dead
     var after_then: OcSnap = o.snaps.pop()
     let then_dead: i32 = oc_restore_saved(o) as i32
@@ -3373,29 +3374,29 @@ pub fn own_check_if_end(sm: *Sema, st: *Stmt)
 # Around a loop's body (`while`, `for`, `loop`).
 pub fn own_check_loop_enter(sm: *Sema)
     let o: *OcState = oc()
-    if o.mute > 0
+    if o.mute_depth > 0
         return
     oc_save(o, oc_loop_enter() as i64)
 
 pub fn own_check_loop_exit(sm: *Sema)
     let o: *OcState = oc()
-    if o.mute > 0
+    if o.mute_depth > 0
         return
     oc_loop_exit(sm, oc_restore_saved(o) as i32)
 
 # A match's (scrut != null) or an if-expression's arms.
 pub fn own_check_arms_begin(sm: *Sema, scrut: *Expr)
-    if oc_muted() == 1
+    if oc_muted()
         return
     oc_arms_open(sm, scrut)
 
 pub fn own_check_arm_begin(sm: *Sema)
-    if oc_muted() == 1
+    if oc_muted()
         return
     oc_arm_open(sm)
 
 pub fn own_check_arm_bound(sm: *Sema, arm: *MatchArm)
-    if oc_muted() == 1
+    if oc_muted()
         return
     oc_arm_bound(sm, arm)
 
@@ -3403,7 +3404,7 @@ pub fn own_check_arm_bound(sm: *Sema, arm: *MatchArm)
 # a move-only one is lent, as a non-owning match's payload is.  ritz0's twin
 # is MoveChecker._stmt_for.
 pub fn own_check_for_bound(sm: *Sema, st: *Stmt)
-    if oc_muted() == 1 or st.for_end != null
+    if oc_muted() or st.for_end != null
         return
     let vi: i32 = oc_var_index(sm, st.for_var).unwrap_or(-1)
     if vi < 0
@@ -3413,22 +3414,22 @@ pub fn own_check_for_bound(sm: *Sema, st: *Stmt)
 
 # the bare-name arm that just bound the enum scrutinee.
 pub fn own_check_arm_binds_scrut(sm: *Sema, arm: *MatchArm, scrut: *Expr)
-    if oc_muted() == 1
+    if oc_muted()
         return
     oc_scrut_binding(sm, arm, scrut)
 
-pub fn own_check_arm_value(sm: *Sema, arm: *MatchArm, discard: i32)
-    if oc_muted() == 1
+pub fn own_check_arm_value(sm: *Sema, arm: *MatchArm, discard: bool)
+    if oc_muted()
         return
     oc_arm_value(sm, arm, discard)
 
 pub fn own_check_arm_end(sm: *Sema)
-    if oc_muted() == 1
+    if oc_muted()
         return
     oc_arm_close(sm)
 
 pub fn own_check_arms_end(sm: *Sema, scrut: *Expr)
-    if oc_muted() == 1
+    if oc_muted()
         return
     oc_arms_close(sm, scrut)
 

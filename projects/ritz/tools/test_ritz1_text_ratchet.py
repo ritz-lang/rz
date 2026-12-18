@@ -134,14 +134,14 @@ def test_a_file_with_no_pin_is_pinned_at_zero():
 def test_update_writes_this_trees_counts_and_refuses_to_raise(tmp_path):
     src = tmp_path / "src"
     src.mkdir()
-    (src / "a.ritz").write_text('fn f() -> i32\n    emit_str(s, c"x")\n    0\n')
-    (src / "ported.ritz").write_text("fn g() -> i32\n    0\n")
+    (src / "a.ritz").write_text('fn f()\n    emit_str(s, c"x")\n')
+    (src / "ported.ritz").write_text("fn g() -> i64\n    0\n")
     (src / "parser_gen.ritz").write_text('emit_str(s, c"generated")\n')
     base = tmp_path / "base.json"
     assert rt.main(["--src", str(src), "--baseline", str(base), "--update"]) == 0
     files = json.loads(base.read_text())["files"]
     assert files == {"a": {**dict.fromkeys(rt.COLUMNS, 0), "c_literals": 1, "emit_str": 1}}
-    (src / "a.ritz").write_text('fn f() -> i32\n    emit_str(s, c"x")\n    emit_str(s, c"y")\n    0\n')
+    (src / "a.ritz").write_text('fn f()\n    emit_str(s, c"x")\n    emit_str(s, c"y")\n')
     assert rt.main(["--src", str(src), "--baseline", str(base)]) == 1
     assert rt.main(["--src", str(src), "--baseline", str(base), "--update"]) == 1
     assert json.loads(base.read_text())["files"] == files
@@ -319,3 +319,55 @@ def test_no_c_string_is_measured_back_into_a_spelling():
         if re.search(rf"\b{name}\(", "\n".join(rt._code(line) for line in p.read_text().splitlines()))
     ]
     assert found == []
+
+
+# S-BOOL-2/3: a predicate returns bool and a flag is a bool.  A fn `-> i32`
+# whose every value is the literal 0 or 1 is a predicate in C's clothes; a
+# flag-named i32 (`is_*`, `has_*`, `in_*`, `first`, `seen`, `ok`, `done`,
+# `found`, `mute`) is a flag.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "fn f(p: *Parser) -> i32\n    if p.error\n        return 0\n    g(p)\n    1\n",
+        "pub fn f(n: i64) -> i32\n    if n > 0\n        return 1\n    return 0\n",
+        "fn f(n: i64,\n      m: i64) -> i32\n    if n > m then 1 else 0\n",
+        "fn f(k: Kind) -> i32\n    match k\n        Kind.A => 1\n        _ => 0\n",
+        "fn f(a: i64, b: i64) -> i32\n    (a == b and b > 0) as i32\n",
+        "fn f(n: StrView) -> i32\n    if n.len == 0\n        return 0\n    n.starts_with(\"x\") as i32\n",
+        "fn f(a: i32, is_err: i32)\n    pass\n",
+        "    has_drop: i32        # 1 when it has an `impl Drop`\n",
+        "    var found: i32 = 0\n",
+        "    let in_tail: i32 = (a == 1) as i32\n",
+        "    let is_err: i32 = if ok then 0 else 1\n",
+    ],
+)
+def test_an_i32_flag_is_counted(text):
+    assert rt.count_file(text)["i32_flags"] == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "fn f(n: i64) -> i32\n    var c: i32 = 0\n    c += 1\n    c\n",
+        "fn f(n: i64) -> i32\n    if n > 0\n        return 1\n    return -1\n",
+        "fn f(n: i64) -> i32\n    if n > 0\n        return 0\n    g(n)\n",
+        "fn f(b: u64, k: u64) -> i32\n    ((b >> k) & 1) as i32\n",
+        "fn f(v: Vec<i64>) -> i32\n    (v.len() - 1) as i32\n",
+        "fn f(s: *EmitterState) -> i32\n    let ok: i32 = next_label(s)\n    ok\n",
+        "fn f(b: Bind) -> i32\n    match b\n        Bind.At(base) => base\n        Bind.Copy => 0\n",
+        "fn f(n: i64) -> bool\n    n > 0\n",
+        "[[test]]\nfn test_f() -> i32\n    assert true\n    0\n",
+        "pub fn main(args: Span<StrView>) -> i32\n    0\n",
+        "    var n: i32 = 0\n",
+        "    var found: i32 = -1\n",
+        "    let first: i32 = i + 2\n",
+        "    var is_local: bool = false\n",
+        "    in_idx_count: i64\n",
+    ],
+)
+def test_a_counter_a_register_or_a_bool_is_not_an_i32_flag(text):
+    assert rt.count_file(text)["i32_flags"] == 0
+
+
+def test_ritz1_has_no_i32_flag():
+    assert {name: row["i32_flags"] for name, row in rt.measure(rt.DEFAULT_SRC).items() if row["i32_flags"]} == {}

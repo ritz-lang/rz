@@ -576,9 +576,9 @@ struct OwnState
     loop_tbase: Vec<i32>
     # Label counter for the drops own_before_ret emits before each `ret`.
     ret_seq: i32
-    # -1 until known, then 1 when the module has an `impl
-    # Drop` at all (without one nothing is move-only).
-    has_drop: i32
+    # Whether the module has an `impl Drop` at all (without one nothing is
+    # move-only); None until known.
+    has_drop: Option<bool>
     # Call expressions own_walk found to yield a move-only temporary
     # nobody owns; emit_expr spills each one and moves it to `temps`.
     temp_exprs: Vec<*Expr>
@@ -612,7 +612,7 @@ struct OwnState
     scope_dstart: Vec<i32>
     loop_dstart: Vec<i32>
     # 1 while a `ret` runs them.
-    in_ret: i32
+    in_ret: bool
 
 # =============================================================================
 # Helpers
@@ -1668,7 +1668,7 @@ pub fn expr_is_ptr_valued(s: *EmitterState, e: *Expr) -> bool
 pub fn arm_value_is_ptr(s: *EmitterState, e: *Expr) -> bool
     if e != null and e.kind == ExprKind.Ident
         let loc: *LocalVar = find_local_struct_name(s, e.ident)
-        if loc != null and lv_is_lent(loc) == 1 and lv_var_type(loc) == TypeKind.MutRef and lv_pointee_type(loc) == TypeKind.Struct
+        if loc != null and lv_is_lent(loc) and lv_var_type(loc) == TypeKind.MutRef and lv_pointee_type(loc) == TypeKind.Struct
             return false
     ty_is_value_ptr(expr_slot_ty(e)) or expr_is_ptr_valued(s, e)
 
@@ -1717,7 +1717,7 @@ pub fn lent_scalar_ident(s: *EmitterState, e: *Expr) -> *LocalVar
         return null
     if lv_var_type(loc) == TypeKind.Bool
         return loc
-    if lv_is_lent(loc) == 1 and is_borrow_scalar_kind(lv_var_type(loc))
+    if lv_is_lent(loc) and is_borrow_scalar_kind(lv_var_type(loc))
         return loc
     return null
 
@@ -1727,7 +1727,7 @@ pub fn lent_array_ident(s: *EmitterState, e: *Expr) -> *LocalVar
     if e == null or e.kind != ExprKind.Ident
         return null
     let loc: *LocalVar = find_local_struct_name(s, e.ident)
-    if loc == null or lv_var_type(loc) != TypeKind.Array or lv_is_lent(loc) == 0
+    if loc == null or lv_var_type(loc) != TypeKind.Array or not lv_is_lent(loc)
         return null
     return loc
 
@@ -1828,14 +1828,14 @@ pub fn set_local_pointee_array(s: *EmitterState, name_sv: StrView, size: i32, el
     if size <= 0
         return
     let loc: *LocalVar = find_local_struct_name(s, name_sv)
-    if loc != null and (lv_pointee_type(loc) == TypeKind.Array or lv_var_type(loc) == TypeKind.PtrPtr or ref_to_ptr(loc) == 1)
+    if loc != null and (lv_pointee_type(loc) == TypeKind.Array or lv_var_type(loc) == TypeKind.PtrPtr or ref_to_ptr(loc))
         lv_set_pointee_array_size(loc, size)
         lv_set_pointee_array_elem_type(loc, elem)
 
-# 1 for a `**S`, `@*S` or `@&*S` local: `*q` is a `*S`.
-pub fn ptr_to_struct_ptr(loc: *LocalVar) -> i32
+# True for a `**S`, `@*S` or `@&*S` local: `*q` is a `*S`.
+pub fn ptr_to_struct_ptr(loc: *LocalVar) -> bool
     if lv_var_type(loc) == TypeKind.PtrPtr
-        return (lv_inner_pointee_type(loc) == (TypeKind.Struct as i32)) as i32
+        return lv_inner_pointee_type(loc) == (TypeKind.Struct as i32)
     ref_to_ptr(loc)
 
 # U, on the same local, for `*[N]*U`.
@@ -1849,7 +1849,7 @@ pub fn set_local_pointee_elem(s: *EmitterState, name_sv: StrView, pointee: TypeK
     if idx < 1
         return
     let view: *LocalVar = local_at(s, idx - 1)
-    if lv_is_array_view(view) == 1 and view.reg == loc.reg
+    if lv_is_array_view(view) and view.reg == loc.reg
         view_holds_pointers(view, pointee)
 
 # the `p#` view of a `*[N]*U` is a `**U`, bound as a `**U` param is:
@@ -1861,11 +1861,11 @@ fn view_holds_pointers(view: *LocalVar, pointee: TypeKind)
     lv_set_var_type(view, TypeKind.PtrPtr)
     lv_set_inner_pointee_type(view, (pointee as i32))
 
-# 1 for the view of a `*[N]*U` whose U wasn't recorded.  It's still a
+# True for the view of a `*[N]*U` whose U wasn't recorded.  It's still a
 # `*T` over pointers, which would read and store `*p[i]` at 8 bytes, so it isn't
 # used: `p[i]` keeps its located refusal.
-pub fn view_lacks_pointee(view: *LocalVar) -> i32
-    (lv_pointee_type(view) == TypeKind.Ptr and lv_var_type(view) != TypeKind.PtrPtr) as i32
+pub fn view_lacks_pointee(view: *LocalVar) -> bool
+    lv_pointee_type(view) == TypeKind.Ptr and lv_var_type(view) != TypeKind.PtrPtr
 
 # LARB R9: `p[i]` on a `*[N]T`, `@[N]T` or `@&[N]T` local is element i
 # at stride T, as a place: read, store, `+=`, `@`, `@&`, `.f`, a by-value copy.
@@ -1925,7 +1925,7 @@ pub fn elem_plane_ptr_shape(s: *EmitterState, e: *Expr) -> *ArrayShape
 pub fn deref_array_view(s: *EmitterState, d: *Expr, loc: *LocalVar) -> *LocalVar
     if lv_pointee_array_size(loc) <= 0
         return null
-    if ref_to_ptr(loc) == 0 and (lv_var_type(loc) != TypeKind.PtrPtr or lv_inner_pointee_type(loc) != (TypeKind.Array as i32))
+    if not ref_to_ptr(loc) and (lv_var_type(loc) != TypeKind.PtrPtr or lv_inner_pointee_type(loc) != (TypeKind.Array as i32))
         return null
     let en: StrView = array_ptr_elem_name(loc)
     unscoped_array_view(s, d, lv_pointee_array_elem_type(loc), en, lv_pointee_array_elem_pointee(loc))
@@ -1940,7 +1940,7 @@ pub fn unscoped_array_view(s: *EmitterState, root: *Expr, elem: TypeKind, name_s
     lv_mark_array_view(v)
     lv_set_array_view(v, root)
     view_holds_pointers(v, elem_pointee)
-    if view_lacks_pointee(v) == 1
+    if view_lacks_pointee(v)
         return null
     v
 
@@ -2143,7 +2143,7 @@ fn push_hex16(out: @&String, v: u64)
 # runner's `g_out` and a test's own) stay two symbols. A pub or extern var's
 # symbol is its name. A mangled result is freshly allocated.
 pub fn global_symbol(s: *EmitterState, g: *GlobalVarDef) -> StrView
-    if g.is_pub or g.is_extern == 1 or g.src_file.is_empty()
+    if g.is_pub or g.is_extern or g.src_file.is_empty()
         return g.name
     let tag: String = emitted_file_tag(s, file_abs(g.src_file))
     compile_join3(g.name, "__", tag.as_view())
@@ -2565,7 +2565,7 @@ pub fn emit_array_shape_llvm(s: *EmitterState, sh: *ArrayShape, from: i32)
 pub fn emit_array_elem_widen(s: *EmitterState, val: i32, t: TypeKind, ty: StrView) -> i32
     if ty_bits(t) == 64
         return val
-    if ty_is_ptr(t) == 1
+    if ty_is_ptr(t)
         return reg_as_i64(s, val)
     var op: StrView = "sext"
     if ty_bits(t) > 0 and not ty_is_signed(t)
@@ -2581,20 +2581,20 @@ pub fn emit_array_elem_widen(s: *EmitterState, val: i32, t: TypeKind, ty: StrVie
 pub fn emit_array_elem_narrow(s: *EmitterState, val: i32, t: TypeKind, ty: StrView) -> i32
     if t == TypeKind.Ptr or t == TypeKind.PtrPtr
         return reg_as_ptr(s, val)
-    if ty_int_in(t, 8, 32) == 0
+    if not ty_int_in(t, 8, 32)
         return val
     let narrow: i32 = next_reg(s)
     format_into(s, "  %.{narrow} = trunc i64 %.{val} to {ty}\n")
     return narrow
 
-# 1 when `f` is a `*S` field whose element `x.f[i]` is an S, a
+# True when `f` is a `*S` field whose element `x.f[i]` is an S, a
 # known struct.  The value, member, address and type paths each ask this, so
 # they agree on which fields they take.  A pointer to a Vec, Span or String
 # indexes through it: every one of them asks index_through first.
-pub fn ptr_field_struct_elem(s: *EmitterState, f: *StructField) -> i32
+pub fn ptr_field_struct_elem(s: *EmitterState, f: *StructField) -> bool
     if f == null or f.field_type != TypeKind.Ptr or ptr_field_elem_kind(f) != TypeKind.Struct
-        return 0
-    (find_struct(s, f.field_type_name) != null) as i32
+        return false
+    find_struct(s, f.field_type_name) != null
 
 # address of element `idx` (an i64 register) through the
 # pointer held in a struct field. `field_slot` points AT the field; the
@@ -2634,30 +2634,30 @@ pub fn is_float_type(t: TypeKind, name_sv: StrView) -> bool
 # `$`-bounded prefix of the suffix naming a concrete struct.  (Not the first
 # component alone: `Vec` there is the generic template.)
 fn tagged_enum_payload_struct(s: *EmitterState, name_sv: StrView) -> StrView
-    tagged_enum_payload_named(s, name_sv, 0)
+    tagged_enum_payload_named(s, name_sv, false)
 
-# 1 if `name` is a concrete (non-generic) struct or, when
-# allow_enum is 1, a non-generic user enum: a type a tagged-enum payload is
+# True if `name` is a concrete (non-generic) struct or, when
+# allow_enum, a non-generic user enum: a type a tagged-enum payload is
 # stored as by value (a user-enum payload is built as its aggregate).
-pub fn is_concrete_payload_type(s: *EmitterState, name_sv: StrView, allow_enum: i32) -> i32
+pub fn is_concrete_payload_type(s: *EmitterState, name_sv: StrView, allow_enum: bool) -> bool
     let st: *StructDef = find_struct(s, name_sv)
     if st != null
-        return (st.type_params == null) as i32
-    if allow_enum == 1 and user_enum_index(s.sym.mono.pctx, name_sv).is_some()
-        return 1
-    0
+        return st.type_params == null
+    if allow_enum and user_enum_index(s.sym.mono.pctx, name_sv).is_some()
+        return true
+    false
 
-# tagged_enum_payload_struct; with allow_enum 1 the carried type may also be
+# tagged_enum_payload_struct; with allow_enum the carried type may also be
 # a non-generic user enum (`Some(x)` over `Option<Opt>`).
-pub fn tagged_enum_payload_named(s: *EmitterState, name_sv: StrView, allow_enum: i32) -> StrView
+pub fn tagged_enum_payload_named(s: *EmitterState, name_sv: StrView, allow_enum: bool) -> StrView
     let dollar: i64 = name_sv.find_byte('$')
     let sfx: StrView = name_sv.skip(dollar + 1)
     if sfx.len <= 0
         return strview_empty()
     if dollar == 6 and name_sv.get(0) == 'O'   # "Option": the whole suffix
-        if allow_enum == 0 and find_struct(s, sfx) == null
+        if not allow_enum and find_struct(s, sfx) == null
             return strview_empty()
-        if allow_enum == 1 and is_concrete_payload_type(s, sfx, 1) == 0
+        if allow_enum and not is_concrete_payload_type(s, sfx, true)
             return strview_empty()
         return sfx
     var end: i64 = 0
@@ -2666,7 +2666,7 @@ pub fn tagged_enum_payload_named(s: *EmitterState, name_sv: StrView, allow_enum:
         while end < sfx.len and sfx.get(end) != '$'
             end = end + 1
         let head: StrView = sfx.take(end)
-        if is_concrete_payload_type(s, head, allow_enum) == 1
+        if is_concrete_payload_type(s, head, allow_enum)
             return head
     strview_empty()
 
@@ -2678,11 +2678,11 @@ pub fn tagged_enum_payload_named(s: *EmitterState, name_sv: StrView, allow_enum:
 # `Result$i32$Box$i64` -> `Box$i64`.  Returns the empty view when E is
 # not a struct, or for non-Result names; callers then keep the i64 binding.
 fn tagged_enum_err_payload_struct(s: *EmitterState, name_sv: StrView) -> StrView
-    tagged_enum_err_payload_named(s, name_sv, 0)
+    tagged_enum_err_payload_named(s, name_sv, false)
 
-# tagged_enum_err_payload_struct; with allow_enum 1, T and E may also be
+# tagged_enum_err_payload_struct; with allow_enum, T and E may also be
 # non-generic user enums (`Err(e)` over `Result<i64, ArgError>`).
-pub fn tagged_enum_err_payload_named(s: *EmitterState, name_sv: StrView, allow_enum: i32) -> StrView
+pub fn tagged_enum_err_payload_named(s: *EmitterState, name_sv: StrView, allow_enum: bool) -> StrView
     if name_sv.len <= 7 or not name_sv.starts_with("Result$")
         return strview_empty()
     let sfx: StrView = name_sv.skip(7)
@@ -2691,7 +2691,7 @@ pub fn tagged_enum_err_payload_named(s: *EmitterState, name_sv: StrView, allow_e
         let rest: StrView = sfx.skip(ok_st.len + 1)
         if rest.len <= 0
             return strview_empty()
-        if is_concrete_payload_type(s, rest, allow_enum) == 0
+        if not is_concrete_payload_type(s, rest, allow_enum)
             return strview_empty()
         return rest
     # Shortest `$`-bounded suffix first; never the whole suffix (that is T).
@@ -2699,7 +2699,7 @@ pub fn tagged_enum_err_payload_named(s: *EmitterState, name_sv: StrView, allow_e
     while start > 0
         if sfx.get(start - 1) == '$'
             let cand: StrView = sfx.skip(start)
-            if is_concrete_payload_type(s, cand, allow_enum) == 1
+            if is_concrete_payload_type(s, cand, allow_enum)
                 return cand
         start = start - 1
     strview_empty()
@@ -2795,7 +2795,7 @@ pub fn mangled_type_size_align(s: *EmitterState, name_sv: StrView, align: *i64) 
         if uei >= 0
             *align = user_enum_align(s.sym.mono.pctx, uei)   # 1 unless a repr enum
             return user_enum_size(s, uei)
-        if is_enum_type(s.sym.mono.pctx, name_sv) == 1
+        if is_enum_type(s.sym.mono.pctx, name_sv)
             return 1   # generic user enum: unmeasured, tag only
         return 0
     if st.type_params != null
@@ -3083,7 +3083,7 @@ pub fn tagged_enum_int_type_in(ctx: *ParseCtx, structs: *HashMapI64, m: *Module,
             t = TypeKind.I64
         else if c.eq("u64")
             t = TypeKind.U64
-    if ty_int_in(t, 8, 32) == 1
+    if ty_int_in(t, 8, 32)
         return t
     if ty_int_bits(t) == 64
         return t
@@ -3445,7 +3445,7 @@ pub fn is_module_item(s: *EmitterState, q: StrView, n: StrView) -> bool
         return false
     if is_const(s, q) or find_fn(s, q) != null
         return false
-    if is_enum_type(s.sym.mono.pctx, q) == 1 or find_struct(s, q) != null
+    if is_enum_type(s.sym.mono.pctx, q) or find_struct(s, q) != null
         return false
     if q.eq("Span") or q.eq("StrView")
         return false
@@ -3572,26 +3572,26 @@ pub fn nd_array_ident_shape(s: *EmitterState, e: *Expr) -> *ArrayShape
         return null
     return nd_array_name_shape(s, e.ident)
 
-# 1 when `name` is a user enum held as its own `%E` aggregate
+# True when `name` is a user enum held as its own `%E` aggregate
 # (`{ i8 }` for a fieldless one), the type unit_enum_expr_name answers;
 # Option$ / Result$ carriers are not.
-pub fn is_user_enum_name(ctx: *ParseCtx, name_sv: StrView) -> i32
+pub fn is_user_enum_name(ctx: *ParseCtx, name_sv: StrView) -> bool
     if name_sv.ptr == null or name_sv.len <= 0
-        return 0
+        return false
     if is_tagged_enum_type(name_sv)
-        return 0
+        return false
     is_enum_type(ctx, name_sv)
 
-# 1 when a `*T` / `[N]T` element named `name` is an aggregate
+# True when a `*T` / `[N]T` element named `name` is an aggregate
 # loaded and stored whole as its `%T` and strode by sizeof(T): a struct
 # find_struct knows, or a user enum.  The element paths gated on find_struct
 # alone, so an enum element took the scalar arms: `p[i] = E.X` through a
 # `*E` stored an i64 at an 8-byte stride.
-pub fn is_elem_aggregate_name(s: *EmitterState, name_sv: StrView) -> i32
+pub fn is_elem_aggregate_name(s: *EmitterState, name_sv: StrView) -> bool
     if name_sv.ptr == null or name_sv.len <= 0
-        return 0
+        return false
     if find_struct(s, name_sv) != null
-        return 1
+        return true
     is_user_enum_name(s.sym.mono.pctx, name_sv)
 
 # Emit `  %.dst = load <ty>, ptr %.ptr` for a destination the site has
@@ -3861,22 +3861,22 @@ pub fn fn_ptr_return_pointee(s: *EmitterState, fd: *FnDef, out: *StrView) -> Typ
     if rp != TypeKind.Void   # primitive_type_from_name's miss value
         return rp
     # a user enum pointee is named as a struct's is.
-    if is_elem_aggregate_name(s, fd.return_type_name) == 0
+    if not is_elem_aggregate_name(s, fd.return_type_name)
         return TypeKind.Void
     *out = fd.return_type_name
     TypeKind.Struct
 
-# 1 when `x` (past any `+ k`) is an array element `a[i]` or its
+# True when `x` (past any `+ k`) is an array element `a[i]` or its
 # address `@a[i]`, the roots ptr_levels_of resolves through an array's record.
-pub fn elem_rooted(x: *Expr) -> i32
+pub fn elem_rooted(x: *Expr) -> bool
     var b: *Expr = x
     while b != null and b.kind == ExprKind.Binary and (b.op == OpKind.Add or b.op == OpKind.Sub)
         b = b.left
     if b == null
-        return 0
+        return false
     if b.kind == ExprKind.Unary and (b.op == OpKind.Addr or b.op == OpKind.AddrMut)
         b = b.operand
-    (b != null and b.kind == ExprKind.Index) as i32
+    b != null and b.kind == ExprKind.Index
 
 # the float width (TypeKind.F32 / TypeKind.F64) of binop operand `x`,
 # or 0 when it is not a float.  An `f32` local can surface as TypeKind.Struct
@@ -3903,15 +3903,15 @@ pub fn float_method_result_ty(s: *EmitterState, e: *Expr) -> TypeKind
         return TypeKind.Void
     binop_operand_float_ty(s, e.left)
 
-# 1 when an impl (any, generic or not) is for the type named `name`.  Such a
+# True when an impl (any, generic or not) is for the type named `name`.  Such a
 # type beats a global of its name that can't be a receiver, `String.from(x)`
 # beside `var String: i32`, as in ritz0; a struct global (or a
 # `*S` one) still shadows it, as a local or param does.  monomorph's rewrite_static_ufcs_call hid this for the UFCS
 # table's types until LARB R66 deleted the table.
-pub fn global_is_receiver(g: *GlobalVarDef) -> i32
+pub fn global_is_receiver(g: *GlobalVarDef) -> bool
     if g.var_type == TypeKind.Struct
-        return 1
-    (g.var_type == TypeKind.Ptr and g.pointee_type == TypeKind.Struct) as i32
+        return true
+    g.var_type == TypeKind.Ptr and g.pointee_type == TypeKind.Struct
 
 pub fn impl_type_named(s: *EmitterState, name_sv: StrView) -> bool
     var ib: *ImplBlock = s.sym.module.impls
@@ -3953,7 +3953,7 @@ pub fn lent_ptr_local(s: *EmitterState, e: *Expr) -> *LocalVar
     if e == null or e.kind != ExprKind.Ident
         return null
     let loc: *LocalVar = find_local_struct_name(s, e.ident)
-    if loc == null or lv_holds_lent_ptr(loc) == 0
+    if loc == null or not lv_holds_lent_ptr(loc)
         return null
     return loc
 
