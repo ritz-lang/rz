@@ -16,6 +16,11 @@
 # there goes to the session as a request (wmd/launch), and the launcher goes
 # away. Its file rows come from the file index (index/host), walked a
 # bounded step each turn; Enter on a file asks the session to `open` it.
+# Ctrl+Enter on a file, or Enter on one no app is registered for, puts the
+# "Open with" chooser (open/chooser.ritz) up in the launcher's place, on a
+# surface of its own that holds the keyboard the same way; the app chosen
+# there goes to the session as `open --with APP PATH`, and Escape takes it
+# down.
 
 import ritzlib.cap { CapHandle }
 import ritzlib.fd { Fd, fd_stdin }
@@ -38,25 +43,27 @@ import index.host { IndexAnswer, IndexHost }
 import index.indexer { IndexConfig }
 import input.chords { ChordAction }
 import input.key_event { keycode }
+import iris.ui.app { Effect }
 import launcher.executables { Executables, PATH_DIR }
+import open.chooser { Chooser, ChooserMsg }
 import prismd.handles { read_granted }
-import protocol.event { KeyCode }
+import protocol.event { KeyCode, Modifiers }
 import term.control { ControlChannel, ControlPort }
 import term.display_link { FrameChannel, modifiers_from }
 import term.endpoint { EndpointChannel }
-import term.font { MONO_FONT_PATH, MonoFont, px_for }
+import term.font { Face, MONO_FONT_PATH, MonoFont, px_for }
 import types.rect { Rect }
 import wm.iris_panel { Panel, panel_pixels }
 import wm.launcher { Launcher, Msg }
 import wmd.desk { Chorded, Desk }
-import wmd.launch { LaunchAsk, launch_ask }
+import wmd.launch { LaunchAsk, chooser_ask, launch_ask }
 import wmd.placer { place_for }
 
-# The launcher's surface, physical pixels: room for the field and a page of
-# rows.
-const LAUNCHER_W: u32 = 640
-const LAUNCHER_H: u32 = 480
-const LAUNCHER_BUFFERS: u8 = 2
+# A panel's surface, the launcher's or the chooser's, physical pixels: room
+# for the field and a page of rows.
+const PANEL_W: u32 = 640
+const PANEL_H: u32 = 480
+const PANEL_BUFFERS: u8 = 2
 # How many 1 ms turns prismd gets to answer Connect.
 const HANDSHAKE_TRIES: i64 = 2000
 # The longest the loop parks idle, and while the file index walks.
@@ -73,7 +80,7 @@ const SCREEN_TRIES: i64 = 2000
 # The registered app a terminal chord launches.
 const TERMINAL_APP: StrView = "prismterm"
 
-# A buffer prismd granted the launcher's surface, mapped.
+# A buffer prismd granted the panel's surface, mapped.
 struct Mapped
     id: u32
     stride: i64
@@ -81,23 +88,26 @@ struct Mapped
     pixels: Span<u8>
 
 # The WM's state: its connection, the screen, the tiled panes, and the
-# launcher, whose surface exists while it is up.
+# launcher and the chooser, one up at a time on a surface that exists while
+# it is up.
 struct Wm
     client: DisplayClient
     channel: EndpointChannel
     control: ControlChannel
     area: Rect
     desk: Desk
-    font: MonoFont                  # the launcher's face views into it
+    font: MonoFont                  # the panels' face views into it
+    face: Face
     panel: Panel<Launcher, Msg>
+    chooser: Panel<Chooser, ChooserMsg>     # shown while it is the one up
     index: IndexHost                # the files the launcher finds
-    surface: Option<u32>            # the launcher's, while it is up
+    surface: Option<u32>            # the panel's, while one is up
     buffers: Vec<Mapped>            # that surface's buffers
     dirty: bool                     # it changed since the last commit
 
 impl Wm
     # Handle every frame prismd sent, walk the file index a step, then draw
-    # the launcher if it changed.
+    # the panel if it changed.
     fn turn(self: @&Wm)
         loop
             var frame: [MAX_CONTROL_MESSAGE]u8
@@ -121,7 +131,7 @@ impl Wm
         let answer: IndexAnswer = match self.index.turn(self.panel.app().file_search())
             Some(a) => a
             None => return
-        if self.surface.is_none()
+        if self.surface.is_none() or self.chooser.is_shown()
             return
         let found: i64 = answer.reply().count()
         print("prism-wm: launcher files for {self.panel.app().file_search().prefix()}: {found}\n")
@@ -140,16 +150,16 @@ impl Wm
                 self.tiled(self.desk.resized(self.area))
             CreateBuffer(b) => self.map(@b)
             Configure(c) =>
-                if self.is_launcher(c.surface)
+                if self.is_panel(c.surface)
                     self.send_ack(c.surface)
             Key(k) => self.key(@k)
             Close(surface) =>
-                if self.is_launcher(surface)
+                if self.is_panel(surface)
                     self.dismiss()
             _ => pass
 
-    # Whether `surface` is the launcher's, up now.
-    fn is_launcher(self: @Wm, surface: u32) -> bool
+    # Whether `surface` is the panel's, up now.
+    fn is_panel(self: @Wm, surface: u32) -> bool
         match self.surface
             Some(s) => s == surface
             None => false
@@ -216,20 +226,34 @@ impl Wm
     fn show(self: @&Wm)
         self.index.show()
         let _ = self.panel.send(Msg.Open)
+        self.raise("prism-launcher", "Run", "the launcher")
+
+    # Take the launcher down and put the chooser for `path` up in its place.
+    fn choose(self: @&Wm, path: StrView)
+        self.dismiss()
+        let chooser: Chooser = Chooser.new(self.panel.app().apps(), path)
+        self.chooser = Panel.new(chooser, self.face, PANEL_W as i64, PANEL_H as i64)
+        self.chooser.set_shown(true)
+        self.raise("prism-open-with", "Open with", "the chooser")
+
+    # A new surface for the panel about to be up, `named` in the log.
+    fn raise(self: @&Wm, app_id: StrView, title: StrView, named: StrView)
         var frame: [MAX_CONTROL_MESSAGE]u8
         let out: [u8] = @frame
         let spec: SurfaceSpec = SurfaceSpec.new(
-            "prism-launcher", "Run", Role.Toplevel, LAUNCHER_W, LAUNCHER_H,
-        ).with_buffers(LAUNCHER_BUFFERS)
+            app_id, title, Role.Toplevel, PANEL_W, PANEL_H,
+        ).with_buffers(PANEL_BUFFERS)
         match self.client.create_surface(out[0..MAX_CONTROL_MESSAGE], spec)
             Ok(created) =>
                 let _ = self.channel.send(out[0..created.frame_len()])
                 self.surface = Some(created.surface())
                 self.dirty = true
-                print("prism-wm: the launcher is up\n")
-            Err(_) => print("prism-wm: the launcher has no surface\n")
+                print("prism-wm: {named} is up\n")
+            Err(_) =>
+                self.chooser.set_shown(false)
+                print("prism-wm: {named} has no surface\n")
 
-    # Take the launcher down: its surface goes, and its buffers with it.
+    # Take the panel down: its surface goes, and its buffers with it.
     fn dismiss(self: @&Wm)
         let surface: u32 = match self.surface
             Some(s) => s
@@ -245,16 +269,18 @@ impl Wm
             let _ = mapped.shm.revoke()
         self.buffers.clear()
         self.surface = None
-        print("prism-wm: the launcher is down\n")
+        let named: StrView = if self.chooser.is_shown() then "the chooser" else "the launcher"
+        self.chooser.set_shown(false)
+        print("prism-wm: {named} is down\n")
 
-    # Map a buffer prismd granted the launcher's surface.
+    # Map a buffer prismd granted the panel's surface.
     fn map(self: @&Wm, grant: @CreateBuffer)
         if self.surface.is_none()
             return
         let rows: i64 = grant.stride as i64 * grant.height as i64
         if grant.bytes as i64 < rows or grant.handle == 0
             return
-        if grant.width < LAUNCHER_W or grant.height < LAUNCHER_H
+        if grant.width < PANEL_W or grant.height < PANEL_H
             return
         let shm: Shm = match Shm.from_handle(grant.handle as i64, grant.bytes as i64)
             Ok(s) => s
@@ -267,28 +293,38 @@ impl Wm
         })
         self.dirty = true
 
-    # One key while the launcher is up: what it asks for, done.
+    # One key while a panel is up, to the one that is: what it asks for,
+    # done.
     fn key(self: @&Wm, k: @Key)
         if self.surface.is_none() or not k.pressed or k.code > MAX_KEY_CODE
             return
         let code: KeyCode = match keycode(k.code as u16)
             Some(c) => c
             None => return
-        match launch_ask(self.panel.key(code, modifiers_from(k.mods)))
+        let mods: Modifiers = modifiers_from(k.mods)
+        if self.chooser.is_shown()
+            let effect: Effect = self.chooser.key(code, mods)
+            self.act(chooser_ask(effect, self.chooser.app().path()))
+        else
+            self.act(launch_ask(self.panel.key(code, mods)))
+
+    fn act(self: @&Wm, ask: LaunchAsk)
+        match ask
             LaunchAsk.Stay => self.dirty = true
             LaunchAsk.Dismiss => self.dismiss()
             LaunchAsk.Session(request) =>
                 self.ask_session(request)
                 self.dismiss()
+            LaunchAsk.Choose(path) => self.choose(path.as_view())
             LaunchAsk.Refused(e) =>
                 let why: String = e.describe()
-                print("prism-wm: the launcher's row cannot be sent: {why.as_view()}\n")
+                print("prism-wm: the chosen row cannot be sent: {why.as_view()}\n")
             LaunchAsk.Unsupported(action) =>
                 let asked: StrView = action.as_view()
-                print("prism-wm: the launcher asked `{asked}`, which needs a terminal\n")
+                print("prism-wm: the panel asked `{asked}`, which prism-wm has no answer for\n")
 
-    # Draw the launcher into an idle buffer and commit it, when it changed
-    # and prismd is not still showing the last frame.
+    # Draw the panel that is up into an idle buffer and commit it, when it
+    # changed and prismd is not still showing the last frame.
     fn draw(self: @&Wm)
         let surface: u32 = match self.surface
             Some(s) => s
@@ -298,7 +334,10 @@ impl Wm
         let target: Mapped = match idle_buffer(@self.client, @self.buffers)
             Some(m) => m
             None => return
-        copy_rows(panel_pixels(@&self.panel), target)
+        if self.chooser.is_shown()
+            copy_rows(panel_pixels(@&self.chooser), target)
+        else
+            copy_rows(panel_pixels(@&self.panel), target)
         var frame: [MAX_CONTROL_MESSAGE]u8
         let out: [u8] = @frame
         let whole: [0]Rect = []
@@ -354,8 +393,8 @@ fn idle_buffer(client: @DisplayClient, buffers: @Vec<Mapped>) -> Option<Mapped>
 
 # The panel's tight rows into `target`'s strided ones.
 fn copy_rows(pixels: Span<u8>, target: Mapped)
-    let row: i64 = LAUNCHER_W as i64 * BYTES_PER_PIXEL
-    for y in 0..LAUNCHER_H as i64
+    let row: i64 = PANEL_W as i64 * BYTES_PER_PIXEL
+    for y in 0..PANEL_H as i64
         let to: i64 = y * target.stride
         if to + row > target.pixels.len or (y + 1) * row > pixels.len
             return
@@ -449,8 +488,10 @@ pub fn main(args: Span<StrView>) -> i32
         Err(e) =>
             eprint("prism-wm: no face for the launcher: {e.describe()}\n")
             return EXIT_NO_FONT
-    let face = font.face(px_for(area.width as i64))
-    let launcher: Launcher = Launcher.new(session_apps(), listed_programs())
+    let face: Face = font.face(px_for(area.width as i64))
+    let apps: Registry = session_apps()
+    let chooser: Chooser = Chooser.new(@apps, "")
+    let launcher: Launcher = Launcher.new(apps, listed_programs())
     var wm: Wm = Wm {
         client: client,
         channel: channel,
@@ -458,7 +499,9 @@ pub fn main(args: Span<StrView>) -> i32
         area: area,
         desk: Desk.new(area),
         font: font,
-        panel: Panel.new(launcher, face, LAUNCHER_W as i64, LAUNCHER_H as i64),
+        face: face,
+        panel: Panel.new(launcher, face, PANEL_W as i64, PANEL_H as i64),
+        chooser: Panel.new(chooser, face, PANEL_W as i64, PANEL_H as i64),
         index: IndexHost.new(IndexConfig.defaults()),
         surface: None,
         buffers: vec_new<Mapped>(),
