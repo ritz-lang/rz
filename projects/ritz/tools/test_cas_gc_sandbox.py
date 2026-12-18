@@ -150,10 +150,15 @@ def test_parse_size_accepts_raw_bytes_and_binary_suffixes(text, want):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("text", ["", "3GBB", "lots", "-1", "1.2.3G"])
-def test_parse_size_rejects_junk(text):
-    with pytest.raises(ValueError):
-        cas.parse_size(text)
+def test_parse_size_rejects_junk():
+    """One table: each row is refused; the list names any that parsed."""
+    accepted = []
+    for text in ["", "3GBB", "lots", "-1", "1.2.3G"]:
+        try:
+            accepted.append((text, cas.parse_size(text)))
+        except ValueError:
+            pass
+    assert accepted == []
 
 
 @pytest.mark.unit

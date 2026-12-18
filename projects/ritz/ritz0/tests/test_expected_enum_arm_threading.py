@@ -221,3 +221,45 @@ def test_imported_enums_none_assigned_in_match_arm_is_options(tmp_path):
     assert result.returncode == 0, (
         f"imported None assigned in a match arm failed to compile:\n{result.stderr}"
     )
+
+
+# A typed `var` takes the same expectation a `let` does.
+# indium's init_modes.ritz, `var feed: Option<Fd> = match log` with a
+# `None` arm, built that `None` through the global map (Option$B here, the
+# later registration), and the arms would not merge:
+#
+#     `feed` is declared `Option$A` but its initialiser has no single value type
+VAR_MATCH_NONE_ARM = """\
+struct A
+    x: i32
+
+struct B
+    y: i32
+
+fn some_a(n: i32) -> Option<A>
+    Some(A { x: n })
+
+fn pick(n: i32) -> i32
+    var got: Option<A> = match n
+        1 => some_a(n)
+        _ => None
+    match got
+        Some(a) => a.x - 1
+        None => 7
+
+fn use_b(n: i32) -> Option<B>
+    if n == 1
+        return Some(B { y: 2 })
+    return None
+
+fn main() -> i32
+    pick(1)
+"""
+
+
+def test_var_match_initialiser_none_arm_uses_annotation(tmp_path):
+    """`var got: Option<A> = match .. _ => None` builds Option$A's `None`."""
+    result = _compile(tmp_path, VAR_MATCH_NONE_ARM)
+    assert result.returncode == 0, (
+        f"`None` arm of a typed var's match failed to compile:\n{result.stderr}"
+    )

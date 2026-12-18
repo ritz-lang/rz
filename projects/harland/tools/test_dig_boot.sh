@@ -103,7 +103,9 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-di
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
-printf '%s\n' "-- mode=shell" > "$WORK/esp/harland/cmdline"
+# services-log=console: svcd's netd's lines on the serial log, where the
+# session waits for its `[netd] configured` lease line.
+printf '%s\n' "-- mode=shell services-log=console" > "$WORK/esp/harland/cmdline"
 
 vars=()
 if [ -n "$OVMF_VARS" ]; then
