@@ -173,7 +173,7 @@ fn emit_call_arg(s: *EmitterState, arg: *Expr, p: *Param, callee: StrView, argno
         if place_addr != 0
             return place_addr
         # The Span cascade builds its Span from the local; it reads no value.
-        if param_is_span(p) == 1 and arg.kind == ExprKind.Ident
+        if param_is_span(p) and arg.kind == ExprKind.Ident
             let span_src: *LocalVar = find_local_struct_name(s, arg.ident)
             if span_src != null and lv_var_type(span_src) == TypeKind.Array
                 return 0
@@ -262,7 +262,7 @@ pub fn emit_store_into_slot(s: *EmitterState, e: *Expr, ty: TypeKind, name: StrV
 # initialiser, an assignment and a struct-literal field emitted
 # `store %Span$u8 <i64>` and clang rejected it.  Any other `e`: `reg`.
 pub fn coerce_array_to_span_impl(s: *EmitterState, e: *Expr, reg: i32, name: StrView) -> i32
-    if array_lit_addr_source(e) == 1
+    if array_lit_addr_source(e)
         return emit_span_of_array_lit(s, e, reg, name)
     let vec_local: i32 = emit_span_of_vec_local(s, e, reg, name)
     if vec_local != 0
@@ -318,12 +318,12 @@ fn emit_span_of_vec_local(s: *EmitterState, e: *Expr, reg: i32, span_ty: StrView
     emit_span_of_vec_ptr(s, vec_ty, vec_ptr, span_ty)
 
 # True for `@[a, b]` / `@&[a, b]`: an address-of over an array literal.
-fn array_lit_addr_source(e: *Expr) -> i32
+fn array_lit_addr_source(e: *Expr) -> bool
     if e == null or e.kind != ExprKind.Unary or e.operand == null
-        return 0
+        return false
     if e.op != OpKind.Addr and e.op != OpKind.AddrMut
-        return 0
-    (e.operand.kind == ExprKind.ArrayLit) as i32
+        return false
+    e.operand.kind == ExprKind.ArrayLit
 
 # `@[a, b]` into the `Span$T` slot `name`.  `reg` is the
 # literal's address, an i64 for `@` and a `ptr` for `@&`; build `{ &lit[0],
@@ -430,7 +430,7 @@ fn emit_array_arg_value(s: *EmitterState, arg: *Expr, p: *Param) -> i32
     let ptr_loc: *LocalVar = array_ptr_local(s, value)
     if p.param_array_shape != null
         emit_nd_array_value_into(s, slot, p.param_array_shape, value)
-    else if ptr_loc != null and lv_is_lent(ptr_loc) == 0
+    else if ptr_loc != null and not lv_is_lent(ptr_loc)
         emit_array_ptr_arg_copy(s, value, ptr_loc, slot, p)
     else
         emit_array_local_whole_assign(s, slot, p.param_array_size, p.param_array_elem_type, p.param_type_name, value)
@@ -578,7 +578,7 @@ fn try_emit_user_variant_ctor(s: *EmitterState, e: *Expr) -> i32
         None => pass
     match user_variant_ctor_ambiguous(s.sym.mono.pctx, e)
         Some(c) =>
-            return emit_ambiguous_variant_error(s, e.func_name, e.span, c.first, c.second)
+            return emit_ambiguous_variant_error(s, e.func_name, e.span, c.first_enum, c.second_enum)
         None => pass
     let en: StrView = user_variant_ctor_enum(s.sym.mono.pctx, e)
     if en.ptr == null
@@ -1373,10 +1373,10 @@ fn try_emit_call_builtin(s: *EmitterState, e: *Expr) -> Option<i32>
     # builds its own variant unless an Option / Result slot names the builtin.
     if users_variant_wins(s, e)
         return Some(try_emit_user_variant_ctor(s, e))
-    if is_variant_carrier(name) == 1
+    if is_variant_carrier(name)
         # Ok / Some = tag 0
         return Some(emit_variant_struct(s, 0, e))
-    if is_variant_null(name) == 1
+    if is_variant_null(name)
         # Err = tag 1 (None is the no-arg case, handled in emit_expr_ident)
         return Some(emit_variant_struct(s, 1, e))
     # User-enum payload variant `Holds(x)`.  Before the
@@ -1414,7 +1414,8 @@ fn try_emit_call_builtin(s: *EmitterState, e: *Expr) -> Option<i32>
         return Some(emit_needs_drop(s, e))
 
     if name.eq(UNREACHABLE)
-        return Some(emit_unreachable_call(s, e))
+        emit_unreachable_call(s, e)
+        return Some(0)   # register 0: it has no value
 
     if name.eq("__builtin_alloca")
         return Some(emit_builtin_alloca(s, e))
@@ -1518,7 +1519,7 @@ fn try_emit_indirect_call(s: *EmitterState, e: *Expr, c: *CallCallee) -> Option<
     c.icall_local = find_local(s, name).unwrap_or(-1)
     # a binding is not in scope in its own initialiser.
     if c.icall_local >= 0 and e.func_name.len > 0
-        if local_at(s, find_local_idx(s, name).unwrap_or(-1)).not_fn == NOT_FN_PENDING
+        if local_at(s, find_local_idx(s, name).unwrap_or(-1)).fn_hold == FnHold.Pending
             c.icall_local = -1
     c.icall_sig = null
     c.callee_val = -1
@@ -1527,7 +1528,7 @@ fn try_emit_indirect_call(s: *EmitterState, e: *Expr, c: *CallCallee) -> Option<
         # a local named like a fn is the local, so a call of one
         # that holds no fn value is an error, not a call of the fn or a jump
         # to the value.
-        let holds_no_fn: bool = lv != null and lv_fn_sig(lv) == null and lv.not_fn == 1
+        let holds_no_fn: bool = lv != null and lv_fn_sig(lv) == null and lv.fn_hold == FnHold.NoFn
         if holds_no_fn or (lv != null and local_is_array_or_array_ptr(s, lv, name))
             binder_call_refuse(emitter_error_file(), e.span.line, e.span.col, name)
             format_into(s, "  ; ERROR: a call of a local that holds no fn\n")
@@ -1806,7 +1807,7 @@ pub fn emit_expr_call(s: *EmitterState, e: *Expr) -> i32
     # true when fn_def came from the impl table, never mangled.
     var fn_from_impl: bool = false
     # a byval past 4 GiB is a clang verifier abort, unlocated.
-    if icall_sig != null and refuse_huge_fn_type_byval(s, icall_sig) == 1
+    if icall_sig != null and refuse_huge_fn_type_byval(s, icall_sig)
         return 0
     if icall_sig == null
         fn_def = find_fn(s, full_name)
@@ -1881,7 +1882,7 @@ pub fn emit_expr_call(s: *EmitterState, e: *Expr) -> i32
     if typed
         var tp: *Param = fn_def.params
         for j in 0..arg_count
-            if ty_is_ptr(tp.param_type) == 1
+            if ty_is_ptr(tp.param_type)
                 converted_regs[j] = reg_as_ptr(s, converted_regs[j])
             tp = tp.next
 
@@ -1911,7 +1912,7 @@ pub fn emit_expr_call(s: *EmitterState, e: *Expr) -> i32
     else
         call_result = next_reg(s)
         format_into(s, "  %.{call_result}")
-        if typed and ty_is_ptr(ret_type) == 1
+        if typed and ty_is_ptr(ret_type)
             format_into(s, " = call {call_cc}ptr ")
         else
             emit_call_ret_kw(s, fn_def, ret_type, ret_struct, call_cc)
@@ -2046,7 +2047,7 @@ fn try_emit_enum_unwrap(s: *EmitterState, e: *Expr, type_name: StrView, receiver
     # a user-enum payload (`Option<HotkeyAction>`) is its `%E`
     # aggregate as well, as `Some(x)` builds it: an i64 load gave
     # `match o.unwrap()` clang's `store %E <i64>` (prism's test_input).
-    var pay_name: StrView = tagged_enum_payload_named(s, type_name, 1)
+    var pay_name: StrView = tagged_enum_payload_named(s, type_name, true)
     if is_unit_arg(tagged_enum_arg(s, type_name, 0))
         pay_name = unit_type_name(s)   # `Result<(), E>`: `unwrap_or(())` selects a %unit
     if pay_name.ptr != null
@@ -2247,7 +2248,7 @@ fn span_param_arg(s: *EmitterState, arg: *Expr, p: *Param, reg: i32) -> i32
     if arg == null or arg.kind != ExprKind.Unary
         return reg
     # `@[a, b]` / `@&[a, b]` is the literal's temporary.
-    if array_lit_addr_source(arg) == 1
+    if array_lit_addr_source(arg)
         return emit_span_of_array_lit(s, arg, reg, span_ty)
     let vec_local: i32 = emit_span_of_vec_local(s, arg, reg, span_ty)
     if vec_local != 0
@@ -2352,7 +2353,7 @@ fn try_emit_static_method(s: *EmitterState, e: *Expr) -> Option<i32>
     if find_local_struct_name(s, type_sv) != null
         return None
     let static_glob: *GlobalVarDef = find_global(s, type_sv)
-    if static_glob != null and global_is_receiver(static_glob) != 0
+    if static_glob != null and global_is_receiver(static_glob)
         return None
     # Look for an impl block whose type_name matches the LHS ident.
     var found: StaticMethod = StaticMethod { def: null, ib: null }

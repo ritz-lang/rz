@@ -147,7 +147,7 @@ struct AlLocal
     pointee: TypeKind
     inner_pointee: i32
     inner_ref: InnerRef
-    is_param: i32
+    is_param: bool
     # -1 until a declaration is met, then 1 when every declaration of this
     # name is in a re-entered block and dies before a state boundary, 0 when
     # it must be a field; zalloc's 0 is the safe default.
@@ -347,7 +347,7 @@ fn al_type_unsupported(ty: TypeKind, pointee: TypeKind) -> bool
 
 fn al_local_of_param(a: *AlFn, p: *Param)
     let l: *AlLocal = al_local(a, p.name, p.name_span)
-    l.is_param = 1
+    l.is_param = true
     l.ty = p.param_type
     l.type_name = p.param_type_name
     l.pointee = p.param_pointee_type
@@ -732,7 +732,7 @@ fn al_is_field(a: *AlFn, name_sv: StrView) -> bool
     let l: *AlLocal = al_local_find(a, name_sv)
     if l == null
         return false
-    if l.is_param == 1
+    if l.is_param
         return true
     if a.npoints > 0 and l.poll_ok != 1
         return true
@@ -1569,19 +1569,19 @@ fn al_mentions_stmt(s: *Stmt, name: StrView) -> bool
 
 # Whether lowering `s` ends the state it starts in: it holds an `await`, or a
 # `break` / `continue` out of a loop that lowers it.
-fn al_splits_stmt(s: *Stmt) -> i32
+fn al_splits_stmt(s: *Stmt) -> bool
     if al_await_in_stmt(s) != null
-        return 1
+        return true
     let k: StmtKind = s.kind
     match k
         StmtKind.While =>
-            return (al_jump_in_stmts(s.while_body) != null) as i32
+            return al_jump_in_stmts(s.while_body) != null
         StmtKind.For =>
-            return (al_jump_in_stmts(s.for_body) != null) as i32
+            return al_jump_in_stmts(s.for_body) != null
         StmtKind.Loop =>
-            return (al_jump_in_stmts(s.while_body) != null) as i32
+            return al_jump_in_stmts(s.while_body) != null
         _ => pass
-    (al_jump_in_stmt(s) != null) as i32
+    al_jump_in_stmt(s) != null
 
 # Whether `s` uses `name` in a state other than the one before it.
 fn al_uses_across_stmt(s: *Stmt, name: StrView, split: i32) -> bool
@@ -1591,11 +1591,11 @@ fn al_uses_across_stmt(s: *Stmt, name: StrView, split: i32) -> bool
             # A defer body runs at exits, after any await on the way out.
             return al_mentions_stmts(s.while_body, name)
         StmtKind.While | StmtKind.For | StmtKind.Loop =>
-            if al_splits_stmt(s) == 1 or split == 1
+            if al_splits_stmt(s) or split == 1
                 return al_mentions_stmt(s, name)
             return false
         _ => pass
-    if al_splits_stmt(s) == 1
+    if al_splits_stmt(s)
         return al_mentions_stmt(s, name)
     if split == 1
         return al_mentions_stmt(s, name)
@@ -1611,7 +1611,7 @@ fn al_crosses_after(name: StrView, rest: *Stmt) -> bool
             return false   # a redeclaration shadows it; its own decl is checked
         if al_uses_across_stmt(cur, name, split)
             return true
-        if al_splits_stmt(cur) == 1
+        if al_splits_stmt(cur)
             split = 1
         cur = cur.next
     false
@@ -1769,10 +1769,10 @@ fn al_return_in_stmt(s: *Stmt) -> bool
         _ => pass
     false
 
-fn al_needs_expr(e: *Expr, lp: *AlLoop) -> i32
+fn al_needs_expr(e: *Expr, lp: *AlLoop) -> bool
     if al_await_in(e) != null
-        return 1
-    (lp != null and al_jump_in_expr(e) != null) as i32
+        return true
+    lp != null and al_jump_in_expr(e) != null
 
 # -- refusals ---------------------------------------------------------------
 
@@ -2060,7 +2060,7 @@ fn al_if_type(a: *AlFn, e: *Expr, l: *AlLocal) -> bool
         return false
     var arm: *MatchArm = then_arm
     while arm != null
-        if arm.body != null and al_untyped_int(arm.body) == 0 and al_value_type(a, arm.body, l)
+        if arm.body != null and not al_untyped_int(arm.body) and al_value_type(a, arm.body, l)
             return true
         arm = arm.next
     arm = then_arm
@@ -2240,7 +2240,7 @@ fn al_lower_arm(a: *AlFn, arm: *MatchArm, d: *AlDest, lp: *AlLoop)
 
 # Evaluate `e` into `d`.
 fn al_lower_value(a: *AlFn, e: *Expr, d: *AlDest, lp: *AlLoop)
-    if al_needs_expr(e, lp) == 0 and (e.kind != ExprKind.Match or not al_arms_need(a, e.args as *MatchArm, lp))
+    if not al_needs_expr(e, lp) and (e.kind != ExprKind.Match or not al_arms_need(a, e.args as *MatchArm, lp))
         al_deliver(a, al_rw_expr(a, e), d)
     else if e.kind == ExprKind.If
         let cond: *Expr = al_hoist(a, e.left)
@@ -2308,17 +2308,17 @@ fn al_lower_while(a: *AlFn, cond: *Expr, body: *Stmt, span: SrcSpan)
     a.cur = exit_b
 
 # `5` or `-5`: a literal that takes the other operand's type (LARB R21).
-fn al_untyped_int(e: *Expr) -> i32
+fn al_untyped_int(e: *Expr) -> bool
     var x: *Expr = e
     if x.kind == ExprKind.Unary and x.op == OpKind.Neg
         x = x.operand
-    (x.kind == ExprKind.IntLit and x.lit_kind == LitKind.Plain) as i32
+    x.kind == ExprKind.IntLit and x.lit_kind == LitKind.Plain
 
 # An awaiting `for`'s var's type, into `l`: its start's, unless that is a
 # bare literal (`0..n`) or untold; then its end's.  0 if neither tells.
 # ritz0's _CfgBuilder._for_type.
 fn al_for_type(a: *AlFn, s: *Stmt, l: *AlLocal) -> bool
-    if al_untyped_int(s.for_start) == 0 and al_infer(a, s.for_start, l)
+    if not al_untyped_int(s.for_start) and al_infer(a, s.for_start, l)
         return true
     al_infer(a, s.for_end, l)
 
@@ -2444,7 +2444,7 @@ fn al_rematch(arms: *MatchArm, scrut: *Expr, sel: i32, body: *Stmt, entries: **A
         let c: *MatchArm = al_copy_arm(cur)
         c.body = null
         c.is_pass = true
-        c.is_block = 1
+        c.is_block = true
         c.body_stmts = null
         if sel < 0
             let to: *AlBlock = *(entries + j)
@@ -2770,7 +2770,7 @@ fn al_future_struct(a: *AlFn, name_sv: StrView) -> *StructDef
         last = last.next
     var l: *AlLocal = a.locals
     while l != null
-        if l.is_param == 1
+        if l.is_param
             last.next = al_field_of(l)
             last = last.next
         l = l.next
@@ -2783,8 +2783,8 @@ fn al_future_struct(a: *AlFn, name_sv: StrView) -> *StructDef
             var best: *AlLocal = null
             var c: *AlLocal = a.locals
             while c != null
-                if c.is_param == 0 and c.poll_ok != 1 and (placed == null or al_less(placed.name, c.name) == 1)
-                    if best == null or al_less(c.name, best.name) == 1
+                if not c.is_param and c.poll_ok != 1 and (placed == null or al_less(placed.name, c.name))
+                    if best == null or al_less(c.name, best.name)
                         best = c
                 c = c.next
             if best == null
@@ -2899,7 +2899,7 @@ fn al_analyse(a: *AlFn) -> i32
         var errs: i32 = 0
         var l: *AlLocal = a.locals
         while l != null
-            if l.is_param == 1 and l.unsupported
+            if l.is_param and l.unsupported
                 diag_error_name(a.file, l.span, "ritz1 can't yet hold `", l.name, "`'s type in a future: an array, reference or fn type")
                 errs += 1
             l = l.next
@@ -3033,7 +3033,7 @@ fn al_push_type(m: @&String, s: *Stmt)
     if n.ptr != null
         m.push_span(Span<u8> { ptr: (n.ptr), len: (n.len) as i64 })
 
-fn al_bare_call_error(file: StrView, call: *Expr) -> i32
+fn al_bare_call_error(file: StrView, call: *Expr)
     var m: String = string_new()
     m.push_str("calling async fn `")
     m.push_span(Span<u8> { ptr: call.func_name.ptr, len: (call.func_name.len) as i64 })
@@ -3041,9 +3041,8 @@ fn al_bare_call_error(file: StrView, call: *Expr) -> i32
     m.push_span(Span<u8> { ptr: call.func_name.ptr, len: (call.func_name.len) as i64 })
     m.push_str("(...)`")
     diag_error_buf(file, call.span, @m)
-    1
 
-fn al_typed_let_error(file: StrView, s: *Stmt, call: *Expr) -> i32
+fn al_typed_let_error(file: StrView, s: *Stmt, call: *Expr)
     var m: String = string_new()
     m.push_str("`")
     m.push_span(Span<u8> { ptr: s.var_name.ptr, len: (s.var_name.len) as i64 })
@@ -3055,7 +3054,6 @@ fn al_typed_let_error(file: StrView, s: *Stmt, call: *Expr) -> i32
     m.push_span(Span<u8> { ptr: call.func_name.ptr, len: (call.func_name.len) as i64 })
     m.push_str("(...)`")
     diag_error_buf(file, s.span, @m)
-    1
 
 # The bare async calls of a statement list.  `value` is 1 when the list's
 # last statement is the value of its fn (a `-> T` fn's tail, or an arm of one).
@@ -3068,7 +3066,8 @@ fn al_bare_stmts(file: StrView, s: *Stmt, value: i32) -> i32
         match k
             StmtKind.Expr =>
                 if tail == 0 and al_call_of_async(cur.expr) != null
-                    errs += al_bare_call_error(file, cur.expr)
+                    al_bare_call_error(file, cur.expr)
+                    errs += 1
                 else if cur.expr != null and (cur.expr.kind == ExprKind.If or cur.expr.kind == ExprKind.Match)
                     errs += al_bare_arms(file, cur.expr.args as *MatchArm, tail)
             StmtKind.VarDecl =>
@@ -3079,7 +3078,8 @@ fn al_bare_stmts(file: StrView, s: *Stmt, value: i32) -> i32
                     let byval_future: i32 = (cur.var_declared_type == TypeKind.Struct and al_eq(cur.var_type_name, "Future")) as i32
                     if byval_future == 0
                         if cur.var_declared_type != TypeKind.Struct or not al_eq(cur.var_type_name, fut)
-                            errs += al_typed_let_error(file, cur, cur.var_init)
+                            al_typed_let_error(file, cur, cur.var_init)
+                            errs += 1
             StmtKind.If =>
                 errs += al_bare_stmts(file, cur.if_then, tail)
                 errs += al_bare_stmts(file, cur.if_else, tail)

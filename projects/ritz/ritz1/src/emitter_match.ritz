@@ -99,10 +99,14 @@ fn arm_name(arm: *MatchArm) -> StrView
 fn arm_inner_name(arm: *MatchArm) -> StrView
     arm.pattern_inner_name
 
-# The payload selector (variant_sel) `arm`'s variant occupies: 0 for the
-# carrier side (Ok / Some), 1 for the null side (Err / None).
+# The payload selectors (variant_sel) of a Result / Option: its carrier side
+# (Ok / Some) and its null side (Err / None).
+const CARRIER_SEL: i32 = 0
+const NULL_SEL: i32 = 1
+
+# The payload selector `arm`'s variant occupies.
 fn arm_payload_sel(arm: *MatchArm) -> i32
-    if variant_is_tag_one(arm_name(arm)) then 0 else 1
+    if variant_is_tag_one(arm_name(arm)) then CARRIER_SEL else NULL_SEL
 
 # Emit a check for the scrutinee being of a given variant against the
 # struct layout `{ i8 tag, [N x i8] payload }` (parity with
@@ -209,10 +213,10 @@ fn carrier_payload_struct(s: *EmitterState, arm: *MatchArm, enum_name: StrView) 
     if variant_is_tag_one(arm_name(arm))
         # a user-enum payload (`Some(x)` over Option<Opt>) binds
         # at %Opt too; it was loaded as an i64.
-        return tagged_enum_payload_named(s, enum_name, 1)
+        return tagged_enum_payload_named(s, enum_name, true)
     # `Err(e)` over Result<T, E> with a struct E binds at %E.
     if arm_name(arm).eq("Err")
-        return tagged_enum_err_payload_named(s, enum_name, 1)
+        return tagged_enum_err_payload_named(s, enum_name, true)
     no_name()
 
 # when `arm`'s payload is a pointer to a struct (`Some(v)` over
@@ -237,7 +241,7 @@ fn carrier_payload_ptr_struct(s: *EmitterState, arm: *MatchArm, enum_name: StrVi
         let uf_name: StrView = uf.field_type_name
         # A pointer to a user enum (`P(@Node)`) binds by its enum name too,
         # so `*p` loads `%Node`, not an i64.
-        if is_concrete_payload_type(s, uf_name, 1) == 0
+        if not is_concrete_payload_type(s, uf_name, true)
             return TypeKind.Void
         *out_name = uf_name
         return uf.field_type
@@ -254,14 +258,14 @@ fn carrier_payload_ptr_struct(s: *EmitterState, arm: *MatchArm, enum_name: StrVi
     if decl.len > 8 and decl.starts_with("ptr_ptr_")
         let inner: StrView = decl.skip(8)
         # A pointer to a user enum (`Option<*Node>`) binds by its name too.
-        if is_concrete_payload_type(s, inner, 1) == 0
+        if not is_concrete_payload_type(s, inner, true)
             return TypeKind.Void
         *out_name = inner
         return TypeKind.PtrPtr
     let rest: StrView = decl.skip(k as i64)
     # `Some(r)` over `Option<@Node>` binds `r` as `@Node`, not an i64: a
     # user-enum pointee is a concrete payload type as much as a struct.
-    if is_concrete_payload_type(s, rest, 1) == 0
+    if not is_concrete_payload_type(s, rest, true)
         return TypeKind.Void
     *out_name = rest
     if k == 7
@@ -413,7 +417,7 @@ fn variant_ctor_arm_type(s: *EmitterState, e: *Expr) -> StrView
     var is_ctor: bool = false
     match e.kind
         ExprKind.Call =>
-            is_ctor = is_variant_carrier(func_name_sv(e)) == 1 or is_variant_null(func_name_sv(e)) == 1
+            is_ctor = is_variant_carrier(func_name_sv(e)) or is_variant_null(func_name_sv(e))
         ExprKind.Ident =>
             # Unshadowed `None`, mirroring emit_expr_ident: not a user's,
             # which is typed as any of its enum's unit variants.
@@ -465,7 +469,7 @@ fn qualified_unit_variant_arm_type(ctx: *ParseCtx, e: *Expr) -> StrView
     if e.kind != ExprKind.Member or e.left == null or e.left.kind != ExprKind.Ident
         return no_name()
     let left: StrView = ident_sv(e.left)
-    if is_enum_type(ctx, left) == 0
+    if not is_enum_type(ctx, left)
         return no_name()
     if enum_variant_index(ctx, left, ident_sv(e)).is_none()
         return no_name()
@@ -694,11 +698,11 @@ fn payload_bool_kind(s: *EmitterState, arm: *MatchArm, enum_name: StrView) -> Bo
         # the local agree.
         let decl: StrView = tagged_payload(s, enum_name, arm_payload_sel(arm))
         let k: i32 = mangled_ref_prefix(decl)
-        if k > 0 and is_concrete_payload_type(s, decl.skip(k as i64), 1) == 1
+        if k > 0 and is_concrete_payload_type(s, decl.skip(k as i64), true)
             return BoolKind.Ptr
         if k > 0 and carrier_payload_ptr_primitive(s, arm, enum_name) != TypeKind.Void
             return BoolKind.Ptr
-        return bk_tagged_binding(enum_name, arm_payload_sel(arm))   # `ptr_T` too
+        return bk_tagged_binding(enum_name, arm_payload_sel(arm) == NULL_SEL)   # `ptr_T` too
     let uf: *StructField = user_enum_tuple_field(s.sym.mono.pctx, enum_name, user_arm_variant(s.sym.mono.pctx, enum_name, arm).unwrap_or(-1))
     if uf == null
         return BoolKind.Unsure
@@ -1204,7 +1208,7 @@ fn emit_pattern_test(s: *EmitterState, pat: *MatchArm, scrut_reg: i32, scrut_slo
             # First try the user-enum tracker so user-declared variants resolve
             # to their proper tag index; fall back to None/Err special-casing
             # for tagged enums; otherwise treat as a binding (*always).
-            if is_enum_match and is_enum_type(s.sym.mono.pctx, enum_name) == 1
+            if is_enum_match and is_enum_type(s.sym.mono.pctx, enum_name)
                 let user_idx: i32 = enum_variant_index(s.sym.mono.pctx, enum_name, arm_name(pat)).unwrap_or(-1)
                 if user_idx >= 0
                     cond_reg = emit_variant_tag_check_eq(s, scrut_slot, enum_name, user_idx)
@@ -1227,7 +1231,7 @@ fn emit_pattern_test(s: *EmitterState, pat: *MatchArm, scrut_reg: i32, scrut_slo
             # User-declared enum: look up the variant's tag index from the
             # parser's enum tracker (Shade.Light=0, Shade.Dark=1).  Falls back
             # to the binary Some/Ok-vs-None/Err mapping for tagged enums.
-            if is_enum_match and is_enum_type(s.sym.mono.pctx, enum_name) == 1
+            if is_enum_match and is_enum_type(s.sym.mono.pctx, enum_name)
                 let user_idx: i32 = enum_variant_index(s.sym.mono.pctx, enum_name, arm_name(pat)).unwrap_or(-1)
                 if user_idx >= 0
                     cond_reg = emit_variant_tag_check_eq(s, scrut_slot, enum_name, user_idx)
@@ -1388,7 +1392,7 @@ pub fn resolve_scrutinee_enum(s: *EmitterState, scr: *Expr) -> Option<StrView>
                 # Also recognize user-declared enums (Shade, etc.) via the
                 # parser's per-enum tracker.  The tag is field 0 and the
                 # payload field 2, as for Result/Option.
-                if is_tagged_enum_type(lt) or is_enum_type(s.sym.mono.pctx, lt) == 1
+                if is_tagged_enum_type(lt) or is_enum_type(s.sym.mono.pctx, lt)
                     return Some(lt)
         ExprKind.Method =>
             # `match Opt.Holds(40)`, a qualified variant ctor.
@@ -1403,7 +1407,7 @@ pub fn resolve_scrutinee_enum(s: *EmitterState, scr: *Expr) -> Option<StrView>
             let fd: *FnDef = find_call_fn(s, scr)
             if fd != null and fd.return_type == TypeKind.Struct and fd.return_type_name.len > 0
                 let rt: StrView = fd.return_type_name
-                if is_tagged_enum_type(rt) or is_enum_type(s.sym.mono.pctx, rt) == 1
+                if is_tagged_enum_type(rt) or is_enum_type(s.sym.mono.pctx, rt)
                     return Some(rt)
         ExprKind.Unary =>
             if scr.op == OpKind.Deref
@@ -1415,7 +1419,7 @@ pub fn resolve_scrutinee_enum(s: *EmitterState, scr: *Expr) -> Option<StrView>
                     if ploc != null and lv_var_type(ploc) == TypeKind.Ptr and lv_pointee_type(ploc) == TypeKind.Struct
                         if not lv_name(ploc).is_empty()
                             let lt: StrView = lv_name(ploc)
-                            if is_tagged_enum_type(lt) or is_enum_type(s.sym.mono.pctx, lt) == 1
+                            if is_tagged_enum_type(lt) or is_enum_type(s.sym.mono.pctx, lt)
                                 return Some(lt)
                         return None
                 let inner: Option<StrView> = resolve_scrutinee_enum(s, scr.operand)
@@ -1432,7 +1436,7 @@ pub fn resolve_scrutinee_enum(s: *EmitterState, scr: *Expr) -> Option<StrView>
             let fld: *StructField = resolve_member_chain_field(s, scr)
             if fld != null and fld.field_type == TypeKind.Struct and fld.field_type_name.len > 0
                 let ft: StrView = fld.field_type_name
-                if is_tagged_enum_type(ft) or is_enum_type(s.sym.mono.pctx, ft) == 1
+                if is_tagged_enum_type(ft) or is_enum_type(s.sym.mono.pctx, ft)
                     return Some(ft)
         # `match f()?`, whose Ok payload is an enum (an
         # `Option<T>` out of a `Result<Option<T>, E>`).  Matched as a scalar,
@@ -1440,9 +1444,9 @@ pub fn resolve_scrutinee_enum(s: *EmitterState, scr: *Expr) -> Option<StrView>
         ExprKind.Try =>
             let carrier: StrView = try_operand_carrier(s, scr.left)
             if carrier.len > 0
-                let pay: StrView = tagged_enum_payload_named(s, carrier, 1)
+                let pay: StrView = tagged_enum_payload_named(s, carrier, true)
                 if pay.ptr != null and pay.len > 0
-                    if is_tagged_enum_type(pay) or is_enum_type(s.sym.mono.pctx, pay) == 1
+                    if is_tagged_enum_type(pay) or is_enum_type(s.sym.mono.pctx, pay)
                         return Some(pay)
         ExprKind.Index =>
             let held: StrView = index_through_tagged_enum(s, scr)
@@ -1457,51 +1461,51 @@ pub fn resolve_scrutinee_enum(s: *EmitterState, scr: *Expr) -> Option<StrView>
         return Some(mem)
     None
 
-# 1 when `scr` is certainly no enum, so a bare name in an arm is a binding or a
+# True when `scr` is certainly no enum, so a bare name in an arm is a binding or a
 # const.  Anything this cannot prove stays open: see match_arms_enum.
-fn match_scrutinee_is_scalar(s: *EmitterState, scr: *Expr) -> i32
+fn match_scrutinee_is_scalar(s: *EmitterState, scr: *Expr) -> bool
     let k: ExprKind = scr.kind
     match k
         ExprKind.IntLit | ExprKind.CharLit | ExprKind.Binary =>
-            return 1
+            return true
         ExprKind.Unary =>
-            return (scr.op != OpKind.Deref) as i32
+            return scr.op != OpKind.Deref
         ExprKind.Cast =>
-            return (scr.type_kind != TypeKind.Struct) as i32
+            return scr.type_kind != TypeKind.Struct
         ExprKind.Ident =>
             let loc: *LocalVar = find_local_struct_name(s, scr.ident)
             if loc != null
-                return (lv_var_type(loc) != TypeKind.Struct) as i32
+                return lv_var_type(loc) != TypeKind.Struct
             let g: *GlobalVarDef = find_global(s, scr.ident)
             if g != null
-                return (g.var_type != TypeKind.Struct) as i32
+                return g.var_type != TypeKind.Struct
             # A struct- or enum-typed const is no scalar either: `match MODE` on
             # `const MODE: Mode` is the enum (§4.3).  An integer const is.
             let ce: *ConstEntry = find_const_entry(s, scr.ident)
             if ce != null
-                return (ce.const_type != TypeKind.Struct) as i32
-            return 0
+                return ce.const_type != TypeKind.Struct
+            return false
         ExprKind.Call =>
             let fd: *FnDef = find_call_fn(s, scr)
-            return (fd != null and fd.return_type != TypeKind.Struct) as i32
+            return fd != null and fd.return_type != TypeKind.Struct
         ExprKind.Member =>
             let fld: *StructField = resolve_member_chain_field(s, scr)
-            return (fld != null and fld.field_type != TypeKind.Struct) as i32
+            return fld != null and fld.field_type != TypeKind.Struct
         _ => pass
-    0
+    false
 
-# 1 when `scr` is a StrView, the one scrutinee a string arm
+# True when `scr` is a StrView, the one scrutinee a string arm
 # compares.  A `*u8` or a String is converted by the caller (§8.2).
-fn match_scrutinee_is_strview(s: *EmitterState, scr: *Expr) -> i32
+fn match_scrutinee_is_strview(s: *EmitterState, scr: *Expr) -> bool
     if scr.kind == ExprKind.StringLit
-        return 1
+        return true
     let name: StrView = match_scrutinee_type(s, scr)
-    (not unnamed(name) and name.eq("StrView")) as i32
+    not unnamed(name) and name.eq("StrView")
 
 # The struct `scr` is, or no_name().  No pattern tests a struct, so its arms
 # are `_` or a name (§8.2); a StrView is the one struct a pattern compares.
 fn match_scrutinee_struct(s: *EmitterState, scr: *Expr) -> StrView
-    if match_scrutinee_is_strview(s, scr) == 1
+    if match_scrutinee_is_strview(s, scr)
         return "StrView"
     var name: StrView = match_scrutinee_type(s, scr)
     if scr.kind == ExprKind.Unary and scr.op == OpKind.Deref
@@ -1518,7 +1522,7 @@ fn scrut_is_strview(s: *EmitterState) -> bool
 # The first arm that names a user enum's variant, for a scrutinee no rule above
 # could type, or null.  A scalar scrutinee keeps its bindings.
 fn match_arms_enum_arm(s: *EmitterState, scr: *Expr, arms: *MatchArm) -> *MatchArm
-    if match_scrutinee_is_scalar(s, scr) == 1
+    if match_scrutinee_is_scalar(s, scr)
         return null
     var arm: *MatchArm = arms
     while arm != null
@@ -1573,14 +1577,14 @@ fn match_refuse_ambiguous_arms(s: *EmitterState, scr: *Expr, arms: *MatchArm) ->
     eprints(": error: cannot tell which enum ")
     eprint_bytes(arm.pattern_name)
     eprints(" is of: ")
-    var seen: i32 = 0
+    var seen: bool = false
     for ei in 0..enum_count(s.sym.mono.pctx)
         if declared_enum_has_variant(s.sym.mono.pctx, ei, arm.pattern_name)
-            if seen > 0
+            if seen
                 eprints(", ")
             let ename: StrView = enum_name_at(s.sym.mono.pctx, ei)
             eprint_bytes(ename)
-            seen = seen + 1
+            seen = true
     eprints(" declare it, and ritz1 can't type the scrutinee; bind it to a typed local first\n")
     format_into(s, "  ; ERROR: a match's enum is ambiguous\n")
     s.diag.error_count = s.diag.error_count + 1
@@ -1594,14 +1598,14 @@ fn match_refuse_ambiguous_arms(s: *EmitterState, scr: *Expr, arms: *MatchArm) ->
 # an i64.  A type argument nothing gives (None's, Ok's E, Err's T) takes that
 # default too; no arm can read it.
 
-# 1 when `e` is a constructor that takes its enum from its context: a tagged one,
+# True when `e` is a constructor that takes its enum from its context: a tagged one,
 # or a user's bare unit variant, which is no place to take the address of.
-fn match_scrutinee_is_ctor(s: *EmitterState, e: *Expr) -> i32
-    if is_tagged_ctor(s, e) == 1
-        return 1
+fn match_scrutinee_is_ctor(s: *EmitterState, e: *Expr) -> bool
+    if is_tagged_ctor(s, e)
+        return true
     if generic_ctor_enum(s, e).is_some()
-        return 1
-    bare_unit_variant(s, e).is_some() as i32
+        return true
+    bare_unit_variant(s, e).is_some()
 
 var g_gctor_refused: *Expr = null   # the scrutinee generic_ctor_scrutinee_enum refused
 
@@ -1705,7 +1709,7 @@ fn resolve_match_enum(s: *EmitterState, scr: *Expr, arms: *MatchArm) -> Option<M
     if not unnamed(gn)
         return Some(MatchEnum { name: gn, from_arms: false })
     let name: StrView = match_scrutinee_type(s, scr)
-    if not unnamed(name) and (is_tagged_enum_type(name) or is_enum_type(s.sym.mono.pctx, name) == 1)
+    if not unnamed(name) and (is_tagged_enum_type(name) or is_enum_type(s.sym.mono.pctx, name))
         return Some(MatchEnum { name: name, from_arms: false })
     if unnamed(name)
         let ei: i32 = match_arms_enum(s, scr, arms).unwrap_or(-1)
@@ -2095,7 +2099,7 @@ fn match_report_unreachable(s: *EmitterState, arm: *MatchArm, cover: *MatchArm)
     s.diag.error_count = s.diag.error_count + 1
 
 # True when an arm was refused.  Asked once the arms cover the scrutinee (R6).
-fn match_check_reachable(s: *EmitterState, arms: *MatchArm, ei: i32, builtin: i32, is_bool: i32) -> bool
+fn match_check_reachable(s: *EmitterState, arms: *MatchArm, ei: i32, builtin: i32, is_bool: bool) -> bool
     # How many distinct values or variants close the match without a catch-all:
     # an integer never closes.
     var total: i32 = 0
@@ -2103,10 +2107,10 @@ fn match_check_reachable(s: *EmitterState, arms: *MatchArm, ei: i32, builtin: i3
         total = enum_variant_count(s.sym.mono.pctx, ei)
     else if builtin != 0
         total = 2
-    else if is_bool == 1
+    else if is_bool
         total = 2
     let is_enum: bool = ei >= 0 or builtin != 0
-    var seen: i32 = 0
+    var covered: i32 = 0
     var closer: *MatchArm = null
     var arm: *MatchArm = arms
     while arm != null
@@ -2138,11 +2142,11 @@ fn match_check_reachable(s: *EmitterState, arms: *MatchArm, ei: i32, builtin: i3
         while alt != null
             if is_enum
                 counts = counts + match_arm_is_variant(s, alt, ei, builtin)
-            else
-                counts = counts + (is_bool == 1 and alt.pattern_kind == PatKind.Bool) as i32
+            else if is_bool and alt.pattern_kind == PatKind.Bool
+                counts = counts + 1
             alt = alt.or_next
-        seen = seen + counts
-        if catch_all or (total > 0 and seen == total)
+        covered = covered + counts
+        if catch_all or (total > 0 and covered == total)
             closer = arm
         arm = arm.next
     false
@@ -2168,11 +2172,11 @@ fn match_check_coverage(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, enu
             builtin = MATCH_RESULT
             if name.get(0) == 'O'
                 builtin = MATCH_OPTION
-        else if match_scrutinee_is_scalar(s, scrutinee) == 0
+        else if not match_scrutinee_is_scalar(s, scrutinee)
             builtin = match_arms_builtin(arms)
-    var is_bool: i32 = 0
+    var is_bool: bool = false
     if ei < 0 and builtin == 0
-        is_bool = interp_is_bool(s, scrutinee) as i32
+        is_bool = interp_is_bool(s, scrutinee)
     # an or-pattern's alternatives bind nothing, ahead of every
     # other check of the arms, as on ritz0.
     if match_refuse_or_alternatives(s, arms, ei, builtin) > 0
@@ -2187,7 +2191,7 @@ fn match_check_coverage(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, enu
     # on a scalar no enum is in play, so a variant pattern (`Some(v)`,
     # `R(v)`, a qualified `C.G`, which is the one PatKind.Ident with no
     # pattern_span) tests nothing: `R(v)` took every value, as ritz0 dropped it.
-    let scalar: bool = ei < 0 and builtin == 0 and (is_str or match_scrutinee_is_scalar(s, scrutinee) == 1)
+    let scalar: bool = ei < 0 and builtin == 0 and (is_str or match_scrutinee_is_scalar(s, scrutinee))
     # a struct is tested by no pattern: only `_` or a name takes one.
     let on_struct: bool = not unnamed(s.fcx.match_scrut_struct) and not is_str
     # Each alternative of an or-pattern is judged as an arm's pattern is.
@@ -2234,7 +2238,7 @@ fn match_check_coverage(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, enu
             format_into(s, "  ; ERROR: literal pattern on an enum scrutinee\n")
             s.diag.error_count = s.diag.error_count + 1
             return
-        if pat.pattern_kind == PatKind.Bool and is_bool == 0
+        if pat.pattern_kind == PatKind.Bool and not is_bool
             match_err_prefix(pat.bool_span.line, pat.bool_span.col)
             eprints("a `true` or `false` pattern needs a bool scrutinee\n")
             format_into(s, "  ; ERROR: bool pattern on a non-bool scrutinee\n")
@@ -2248,7 +2252,7 @@ fn match_check_coverage(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, enu
         match_check_pair(s, arms, "Some", "None", line, col)
     else if builtin == MATCH_RESULT
         match_check_pair(s, arms, "Ok", "Err", line, col)
-    else if is_bool == 1
+    else if is_bool
         match_check_bool(s, arms, line, col)
     else
         match_check_scalar(s, arms, line, col)
@@ -2373,8 +2377,8 @@ fn emit_match_place_load(s: *EmitterState, slot: i32, enum_name: StrView) -> i32
 # when the stored value names no variant: that traps.  Anything else is
 # `unreachable`: coverage rules a miss out, and an untyped enum's index tag
 # names no variant only through memory corruption.
-fn emit_match_no_arm(s: *EmitterState, arms: *MatchArm, enum_name: StrView, is_enum: i32, scrut_slot: i32, span: SrcSpan)
-    if is_enum == 1 and scrut_slot != 0 and match_traps_no_variant(s, arms, enum_name)
+fn emit_match_no_arm(s: *EmitterState, arms: *MatchArm, enum_name: StrView, is_enum: bool, scrut_slot: i32, span: SrcSpan)
+    if is_enum and scrut_slot != 0 and match_traps_no_variant(s, arms, enum_name)
         emit_match_no_variant_trap(s, enum_name, scrut_slot, span.line, span.col)
     format_into(s, "  unreachable\n")
 
@@ -2418,7 +2422,7 @@ pub fn try_carrier_name(s: *EmitterState, inner: *Expr) -> StrView
 pub fn try_payload_struct(s: *EmitterState, e: *Expr) -> *StructDef
     if e == null or e.kind != ExprKind.Try or e.left == null
         return null
-    let pay_sv: StrView = tagged_enum_payload_named(s, try_carrier_name(s, e.left), 1)
+    let pay_sv: StrView = tagged_enum_payload_named(s, try_carrier_name(s, e.left), true)
     if unnamed(pay_sv)
         return null
     find_struct(s, pay_sv)
@@ -2510,7 +2514,7 @@ fn emit_match_arms(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span: Sr
         if try_carrier_refused_as(s, arms.try_span, enum_name, arms.try_ret, arms.try_ret_name)
             return 0
     # never the zero a constructor with no enum lowers to.
-    if not is_enum and is_tagged_ctor(s, typed) == 1
+    if not is_enum and is_tagged_ctor(s, typed)
         emit_ctor_type_error(s, typed)
         return 0
     if not is_enum and typed == g_gctor_refused   # reported
@@ -2524,7 +2528,7 @@ fn emit_match_arms(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span: Sr
     var from_place: bool = is_addr
     var is_ctor: bool = false
     if is_enum
-        is_ctor = match_scrutinee_is_ctor(s, typed) == 1
+        is_ctor = match_scrutinee_is_ctor(s, typed)
         if is_ctor
             from_place = false
         else if typed.kind == ExprKind.Index or (typed.kind == ExprKind.Ident and find_local_struct_name(s, ident_sv(typed)) == null)
@@ -2611,13 +2615,12 @@ fn emit_match_arms(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span: Sr
         arm = arm.next
         idx = idx + 1
 
-    let is_enum_i32: i32 = is_enum as i32
     if into != null
         # every arm stored its array; nothing to merge.  No arm
         # type leaks to an enclosing untyped `let` (it is the `[N]T` local).
         s.fcx.last_match_agg_name = strview_empty()
         s.fcx.last_match_float_ty = TypeKind.Void
-        emit_match_no_arm(s, arms, enum_name, is_enum_i32, scrut_slot, span)
+        emit_match_no_arm(s, arms, enum_name, is_enum, scrut_slot, span)
         begin_block(s, end_label)
         own_match_end(s, own_old)
         return 0
@@ -2646,11 +2649,11 @@ fn emit_match_arms(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span: Sr
         s.fcx.last_match_agg_name = strview_empty()
         s.fcx.last_match_float_ty = TypeKind.Void
         match_void_arms_settle(s, @result, wants_value)
-        emit_match_no_arm(s, arms, enum_name, is_enum_i32, scrut_slot, span)
+        emit_match_no_arm(s, arms, enum_name, is_enum, scrut_slot, span)
         begin_block(s, end_label)
         own_match_end(s, own_old)
         return 0
-    emit_match_no_arm(s, arms, enum_name, is_enum_i32, scrut_slot, span)
+    emit_match_no_arm(s, arms, enum_name, is_enum, scrut_slot, span)
 
     # End block with phi over all arm results: ( arm_result, arm_exit_label ).
     # A PHI must open its block, so the edge probe waits until after it.

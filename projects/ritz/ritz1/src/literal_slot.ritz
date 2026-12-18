@@ -39,9 +39,9 @@ import monomorph     # ArrayArg, array_arg_decode: a variant's array payload
 fn lit_report(sm: *Sema, e: *Expr) -> bool
     bool_sema_report_at(sm, e)
 
-fn lit_report_str(sm: *Sema, e: *Expr, is_string: i32)
+fn lit_report_str(sm: *Sema, e: *Expr, is_string: bool)
     if lit_report(sm, e)
-        if is_string == 1
+        if is_string
             eprints("a String is not a `*u8`: write `s.as_ptr()`\n")
         else
             eprints("a StrView is not a `*u8`: write `.ptr` if you know it is NUL-terminated\n")
@@ -66,9 +66,9 @@ fn lit_into_ptr(sm: *Sema, e: *Expr)
 # `e`, of the struct type `name`, lands in a `*u8` slot.
 fn lit_refuse_named(sm: *Sema, e: *Expr, name_sv: StrView)
     if name_sv.eq("String")
-        lit_report_str(sm, e, 1)
+        lit_report_str(sm, e, true)
     else if name_sv.eq("StrView") or name_sv.eq("Span$u8")
-        lit_report_str(sm, e, 0)
+        lit_report_str(sm, e, false)
 
 # A block's tail isn't emitted yet, so its own `let`s aren't in scope: a tail
 # naming one is read off the declaration.  1 if `e` is such a tail.
@@ -87,7 +87,7 @@ fn lit_block_local_into_ptr(sm: *Sema, stmts: *Stmt, e: *Expr) -> bool
         lit_refuse_named(sm, e, decl.var_type_name)
     else if decl.var_declared_type == TypeKind.Void and decl.var_init != null
         if decl.var_init.kind == ExprKind.StringLit
-            lit_report_str(sm, e, 0)
+            lit_report_str(sm, e, false)
         else
             var t: SemaTy
             if sema_expr_ty(sm, decl.var_init, @t) == TypeKind.Struct
@@ -156,13 +156,13 @@ pub fn lit_fits_check(sm: *Sema, e: *Expr, t: TypeKind)
         Some(n) => n
         None => return
     # The lexer wraps a literal above i64's range, so a plain one reads negative.
-    let wrapped: i32 = (e.kind == ExprKind.IntLit and v < 0) as i32
+    let wrapped: bool = e.kind == ExprKind.IntLit and v < 0
     # A negated one reads positive, below -2^63, which fits no type.
     # -2^63 itself negates back to i64::MIN, and fits as before.
-    let neg_wrapped: i32 = (e.kind == ExprKind.Unary and v > 0) as i32
+    let neg_wrapped: bool = e.kind == ExprKind.Unary and v > 0
     # 2^64 and past wrap mod 2^64, to anything: their source text says so.
     let over: *Expr = lit_overflowed(e)
-    var fits: i32 = 0
+    var fits: bool = false
     if over != null
         if lit_report(sm, e)
             eprint_char('`')
@@ -173,19 +173,19 @@ pub fn lit_fits_check(sm: *Sema, e: *Expr, t: TypeKind)
             eprints(ty_name(t))
             eprints("`\n")
         return
-    if neg_wrapped == 1
-        fits = 0
+    if neg_wrapped
+        fits = false
     else if width < 64
         fits = narrow_fits(v, t)
     else if ty_is_unsigned(t)
-        fits = (e.kind == ExprKind.IntLit or v == 0) as i32
+        fits = e.kind == ExprKind.IntLit or v == 0
     else
-        fits = 1 - wrapped
-    if fits == 0 and lit_report(sm, e)
+        fits = not wrapped
+    if not fits and lit_report(sm, e)
         eprint_char('`')
-        if wrapped == 1
+        if wrapped
             lit_eprint_u64(v as u64)
-        else if neg_wrapped == 1
+        else if neg_wrapped
             eprint_char('-')
             lit_eprint_u64(e.operand.int_val as u64)
         else
@@ -228,7 +228,7 @@ fn lit_block_local_into_float(sm: *Sema, stmts: *Stmt, e: *Expr, t: TypeKind, li
         float_slot_pointer_to(sm, e, pointee, t)
         return true
     var src: TypeKind = TypeKind.NarrowUnknown
-    if ty_bits(decl.var_declared_type) > 0 or ty_is_float(decl.var_declared_type) == 1
+    if ty_bits(decl.var_declared_type) > 0 or ty_is_float(decl.var_declared_type)
         src = decl.var_declared_type
     if line > 0
         float_slot_judge_at(sm, e, src, t, line, col)
@@ -236,8 +236,8 @@ fn lit_block_local_into_float(sm: *Sema, stmts: *Stmt, e: *Expr, t: TypeKind, li
         float_slot_judge(sm, e, src, t)
     true
 
-fn lit_is_float(t: TypeKind) -> i32
-    (t == TypeKind.F32 or t == TypeKind.F64) as i32
+fn lit_is_float(t: TypeKind) -> bool
+    t == TypeKind.F32 or t == TypeKind.F64
 
 fn lit_tail_block(sm: *Sema, stmts: *Stmt, t: TypeKind, pointee: TypeKind, fit: i32, line: i32, col: i32)
     var last: *Stmt = stmts
@@ -248,7 +248,7 @@ fn lit_tail_block(sm: *Sema, stmts: *Stmt, t: TypeKind, pointee: TypeKind, fit: 
     if last.kind == StmtKind.Expr and t == TypeKind.Ptr and pointee == TypeKind.U8
         if lit_block_local_into_ptr(sm, stmts, last.expr)
             return
-    if last.kind == StmtKind.Expr and fit == 1 and lit_is_float(t) == 1
+    if last.kind == StmtKind.Expr and fit == 1 and lit_is_float(t)
         if lit_block_local_into_float(sm, stmts, last.expr, t, line, col)
             return
     lit_tail_stmt(sm, last, t, pointee, fit, line, col)
@@ -294,7 +294,7 @@ fn lit_tail_arms(sm: *Sema, arms: *MatchArm, t: TypeKind, pointee: TypeKind, fit
             var local: bool = false
             if t == TypeKind.Ptr and pointee == TypeKind.U8
                 local = lit_block_local_into_ptr(sm, arm.body_stmts, arm.body)
-            else if fit == 1 and lit_is_float(t) == 1
+            else if fit == 1 and lit_is_float(t)
                 local = lit_block_local_into_float(sm, arm.body_stmts, arm.body, t, aline, acol)
             if not local
                 lit_tails(sm, arm.body, t, pointee, fit, aline, acol)
@@ -702,7 +702,7 @@ pub fn literal_globals(sm: *Sema)
         c = c.next
     var g: *GlobalVarDef = sm.module.globals
     while g != null
-        if g.is_extern == 0
+        if not g.is_extern
             literal_slot(sm, g.init_expr, g.var_type, g.pointee_type)
             if g.var_type == TypeKind.Array
                 literal_array(sm, g.init_expr, g.array_elem_type, g.array_elem_pointee)
@@ -717,17 +717,15 @@ pub fn literal_globals(sm: *Sema)
 # operand's width is the emitter's int_operand_shape, read off Sema's types:
 # what Sema can't type is 64 bits, and says nothing.
 
-fn lit_is_untyped(e: *Expr) -> i32
+fn lit_is_untyped(e: *Expr) -> bool
     if e == null
-        return 0
-    match lit_int_value(e)
-        Some(_) => 1
-        None => 0
+        return false
+    lit_int_value(e).is_some()
 
-fn lit_arith_op(op: OpKind) -> i32
+fn lit_arith_op(op: OpKind) -> bool
     if op == OpKind.Add or op == OpKind.Sub or op == OpKind.Mul or op == OpKind.Div or op == OpKind.Mod
-        return 1
-    (op == OpKind.BitAnd or op == OpKind.BitOr or op == OpKind.BitXor or op == OpKind.Shl or op == OpKind.Shr) as i32
+        return true
+    op == OpKind.BitAnd or op == OpKind.BitOr or op == OpKind.BitXor or op == OpKind.Shl or op == OpKind.Shr
 
 # The integer type of a non-operator `e`, as Sema types it.
 fn lit_leaf_type(sm: *Sema, e: *Expr) -> TypeKind
@@ -753,12 +751,12 @@ fn lit_int_shape(sm: *Sema, e: *Expr) -> IntShape
         return IntShape { bits: 64, unsigned: e.int_val < 0 }
     if e.kind == ExprKind.Unary and (e.op == OpKind.Neg or e.op == OpKind.BitNot)
         return lit_int_shape(sm, e.operand)
-    if e.kind == ExprKind.Binary and lit_arith_op(e.op) == 1
-        let lit_l: i32 = lit_is_untyped(e.left)
-        let lit_r: i32 = lit_is_untyped(e.right)
-        if lit_r == 1 and lit_l == 0
+    if e.kind == ExprKind.Binary and lit_arith_op(e.op)
+        let lit_l: bool = lit_is_untyped(e.left)
+        let lit_r: bool = lit_is_untyped(e.right)
+        if lit_r and not lit_l
             return lit_int_shape(sm, e.left)
-        if lit_l == 1 and lit_r == 0 and e.op != OpKind.Shl and e.op != OpKind.Shr
+        if lit_l and not lit_r and e.op != OpKind.Shl and e.op != OpKind.Shr
             return lit_int_shape(sm, e.right)
         return int_shape_join(e.op, lit_int_shape(sm, e.left), lit_int_shape(sm, e.right))
     if e.kind == ExprKind.Binary
@@ -775,15 +773,15 @@ fn lit_int_shape(sm: *Sema, e: *Expr) -> IntShape
 
 # Every binary operator: an untyped literal operand fits the other's type.
 pub fn literal_operand_check(sm: *Sema, e: *Expr)
-    if e.op == OpKind.Shl or e.op == OpKind.Shr or lit_arith_op(e.op) == 0
+    if e.op == OpKind.Shl or e.op == OpKind.Shr or not lit_arith_op(e.op)
         return
-    let lit_l: i32 = lit_is_untyped(e.left)
-    let lit_r: i32 = lit_is_untyped(e.right)
+    let lit_l: bool = lit_is_untyped(e.left)
+    let lit_r: bool = lit_is_untyped(e.right)
     if lit_l == lit_r
         return
     var lit: *Expr = e.right
     var other: *Expr = e.left
-    if lit_l == 1
+    if lit_l
         lit = e.left
         other = e.right
     let t: TypeKind = lit_int_shape(sm, other).narrow_kind()

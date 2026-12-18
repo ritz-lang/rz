@@ -324,7 +324,7 @@ pub fn own_init(s: *EmitterState)
     o.loop_base = -1
     o.loop_tbase = vec_new<i32>()
     o.ret_seq = 0
-    o.has_drop = 0 - 1
+    o.has_drop = None
     o.temp_exprs = vec_new<*Expr>()
     o.temp_last_reg = 0
     o.temp_last_slot = 0
@@ -338,7 +338,7 @@ pub fn own_init(s: *EmitterState)
     o.defers = vec_new<OwnDefer>()
     o.scope_dstart = vec_new<i32>()
     o.loop_dstart = vec_new<i32>()
-    o.in_ret = 0
+    o.in_ret = false
     s.own = o
 
 fn own_live_at(o: *OwnState, i: i32) -> *OwnBinding
@@ -487,18 +487,19 @@ pub fn own_fields_move_only_in(ctx: *ParseCtx, m: *Module, map: *HashMapI64, fie
     false
 
 # True when the module has an `impl Drop` at all; without one nothing is
-# move-only, and the hooks skip their work.  OwnState.has_drop caches it
-# (-1 until known).
+# move-only, and the hooks skip their work.  OwnState.has_drop caches it.
 fn own_any_drop(s: *EmitterState) -> bool
     let o: *OwnState = s.own
-    if o.has_drop < 0
-        o.has_drop = 0
-        var ib: *ImplBlock = s.sym.module.impls
-        while ib != null and o.has_drop == 0
-            if own_impl_is_drop(ib)
-                o.has_drop = 1
-            ib = ib.next
-    o.has_drop == 1
+    match o.has_drop
+        Some(known) => return known
+        None => pass
+    var found: bool = false
+    var ib: *ImplBlock = s.sym.module.impls
+    while ib != null and not found
+        found = own_impl_is_drop(ib)
+        ib = ib.next
+    o.has_drop = Some(found)
+    found
 
 pub fn own_type_is_move_only(s: *EmitterState, name: StrView) -> bool
     own_any_drop(s) and own_move_only_depth(s, name, 0)
@@ -1302,7 +1303,7 @@ pub fn own_begin_fn(s: *EmitterState, params: *Param)
     o.loop_depth = 0
     o.match_scrut = 0 - 1
     o.defers.clear()
-    o.in_ret = 0
+    o.in_ret = false
     own_push_scope(s)
     var p: *Param = params
     while p != null
@@ -1591,7 +1592,7 @@ pub fn array_lit_elem_shape(s: *EmitterState, e: *Expr) -> ArrayLitElem
         return ArrayLitElem { count: n, kind: TypeKind.I64, name: no_name() }
     # `@[1 as u8, ..]`: the cast names a scalar element type.
     let cast_to: TypeKind = e.args.type_kind
-    let scalar: bool = ty_is_int(cast_to) or cast_to == TypeKind.Bool or ty_is_float(cast_to) == 1
+    let scalar: bool = ty_is_int(cast_to) or cast_to == TypeKind.Bool or ty_is_float(cast_to)
     if e.args.kind == ExprKind.Cast and scalar
         return ArrayLitElem { count: n, kind: cast_to, name: no_name() }
     ArrayLitElem { count: 0, kind: TypeKind.Void, name: no_name() }
@@ -1699,7 +1700,7 @@ pub fn own_start_of(e: *Expr) -> *Expr
 # A scrutinee moves into its match, unless a reference holds it, or it is an
 # array's element: that's a read.
 fn own_scrutinee_mv(s: *EmitterState, e: *Expr) -> bool
-    ref_through(s, e) == 0 and own_element_root(s, e) == null
+    not ref_through(s, e) and own_element_root(s, e) == null
 
 # True for `.unwrap()` of a move-only Some/Ok payload, which consumes the
 # carrier, so its drop flag clears. own_check refuses a
@@ -1708,7 +1709,7 @@ fn own_scrutinee_mv(s: *EmitterState, e: *Expr) -> bool
 fn own_unwrap_consumes(s: *EmitterState, e: *Expr) -> bool
     if e.args != null or not own_ident(e).eq("unwrap")
         return false
-    if e.left == null or ref_through(s, e.left) == 1
+    if e.left == null or ref_through(s, e.left)
         return false
     let t: RefTy = match ref_ty_of(s, e.left)
         Some(found) => found
@@ -1904,7 +1905,7 @@ pub fn own_local_reach(loc: *LocalVar) -> OwnReach
         return OwnReach.Owned
     # A `:&` param (incl. a `self:&` impl receiver) holds the caller's
     # pointer.
-    if lv_is_lent(loc) == 1 or lv_holds_lent_ptr(loc) == 1
+    if lv_is_lent(loc) or lv_holds_lent_ptr(loc)
         return OwnReach.Ref
     if own_local_is_mut_self(loc)
         return OwnReach.Ref
@@ -2366,9 +2367,9 @@ pub fn own_scrutinee_moved(s: *EmitterState, e: *Expr) -> bool
             let b: *OwnBinding = own_lookup(s, own_ident(e))
             b != null and b.count == 0 and b.moved
         ExprKind.Call =>
-            not own_call_ret_type(s, e).is_empty() or match_scrutinee_builds(s, e) == 1
+            not own_call_ret_type(s, e).is_empty() or match_scrutinee_builds(s, e)
         ExprKind.Method =>
-            match_scrutinee_builds(s, e) == 1
+            match_scrutinee_builds(s, e)
         ExprKind.Member =>
             let mp: OwnMember = own_member_path(s, e)
             mp.fld != null and unnamed(mp.drop) and own_field_move_only(s, mp.fld, 0)
@@ -2580,13 +2581,13 @@ fn own_unwind_loop(s: *EmitterState, from: i32, dfrom: i32, tfrom: i32)
 # `ret` is unreachable from it, so the moves don't stay.
 pub fn own_before_ret(s: *EmitterState)
     let o: *OwnState = s.own
-    if o.in_ret != 0
+    if o.in_ret
         return
     if (o.live.len() as i32) == 0 and (o.temps.len() as i32) == 0 and (o.defers.len() as i32) == 0
         return
     if own_scope_is_dead(o)
         return
-    o.in_ret = 1
+    o.in_ret = true
     if (o.defers.len() as i32) == 0
         own_emit_ret_drops(s)
     else
@@ -2595,7 +2596,7 @@ pub fn own_before_ret(s: *EmitterState)
             own_emit_drop(s, own_temp_at(o, t))
             t -= 1
         own_unwind(s, 0, 0)
-    o.in_ret = 0
+    o.in_ret = false
 
 # A StmtKind.Defer is reached: register it with the innermost block.
 pub fn own_defer(s: *EmitterState, d: *Stmt, ret_type: TypeKind)

@@ -73,7 +73,6 @@ def _baseline(**over):
             "hand_fns_over_sloc_limit": 1,
             "hand_files_over_sloc_limit": 1,
             "ptr_len_param_pair": 916,
-            "i32_as_bool": 1689,
             "cstr_literal": 6763,
             "fixed_u8_buffer": 21,
             "cycle_sccs": 1,
@@ -139,7 +138,7 @@ def test_smell_totals_count_every_module_including_generated():
                 "hand",
                 smells={
                     "ptr_len_param_pair": 5,
-                    "i32_as_bool": 7,
+                    "i32_as_bool": 7,   # reported by ritz-metrics, not ratcheted
                     "cstr_literal": 9,
                     "fixed_u8_buffer": 2,
                 },
@@ -157,7 +156,9 @@ def test_smell_totals_count_every_module_including_generated():
     )
     m = summarise(data, cycle_sccs=1, cycle_module_names=["a", "b"])
     assert m["scalars"]["ptr_len_param_pair"] == 6
-    assert m["scalars"]["i32_as_bool"] == 8
+    # It matches every `var n: i32 = 0` counter, so it can never reach 0;
+    # ritz1_text_ratchet's i32_flags column holds the real flags at 0.
+    assert "i32_as_bool" not in m["scalars"]
     assert m["scalars"]["cstr_literal"] == 12
     assert m["scalars"]["fixed_u8_buffer"] == 2
     assert m["scalars"]["cycle_sccs"] == 1
@@ -343,8 +344,8 @@ def test_main_exit_0_on_improvement_without_touching_baseline(tmp_path):
 # the base's figures and this ticket's acceptance after --update.
 _LOWER_ROWS = (
     ("an improved scalar falls to the measured floor",
-     _baseline(scalars={"i32_as_bool": 1600}), None,
-     {("scalars", "i32_as_bool"): 1600, ("scalars", "cstr_literal"): 6763}, None),
+     _baseline(scalars={"ptr_len_param_pair": 900}), None,
+     {("scalars", "ptr_len_param_pair"): 900, ("scalars", "cstr_literal"): 6763}, None),
     ("under an acceptance the base falls by the improvement, so base + delta "
      "is the floor",
      _baseline(scalars={"cstr_literal": 6770}), {"scalars": {"cstr_literal": 10}},
@@ -355,8 +356,8 @@ _LOWER_ROWS = (
      {("long_fns",): {}, ("large_files",): {"hand": 3500},
       ("cycle_module_names",): ["a"]}, None),
     ("a raise is accepted and an improvement recorded in one run",
-     _baseline(scalars={"i32_as_bool": 1600, "cstr_literal": 6765}), None,
-     {("scalars", "i32_as_bool"): 1600, ("scalars", "cstr_literal"): 6763},
+     _baseline(scalars={"ptr_len_param_pair": 900, "cstr_literal": 6765}), None,
+     {("scalars", "ptr_len_param_pair"): 900, ("scalars", "cstr_literal"): 6763},
      {"cstr_literal": 2}),
 )
 

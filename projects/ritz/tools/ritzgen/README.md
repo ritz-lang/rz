@@ -43,6 +43,9 @@ MATCH = "match"          # An identifier token one rule reads as a keyword
 %memo
 expr term                # Rules whose result is cached per position
 
+%void
+note_item                # Action fns that return nothing
+
 %recovery
 item = FN PUB STRUCT ;   # tokens to resynchronise to after a failed rule
 
@@ -106,6 +109,26 @@ The lexer never sees a soft keyword: it is not emitted into the keyword
 table and it has no `TOK_` constant of its own. The base token must be
 declared in `%tokens` (or be a ritz1 token), and the host lexer must emit it
 for soft keyword text.
+
+## Actions that return nothing
+
+`%void` lists action functions that return nothing. An action calling one
+is emitted as a statement, and the rule reports progress: in a rule with no
+return type, `1` when the alternative consumed input; in a `-> bool` rule,
+`true`. Use it for an action that only records what was parsed, so the
+function need not invent a value for the parser to discard. A `*` or `+` over
+a `bool` rule stops when it returns `false`:
+
+```
+%void
+item_dispatch_fn
+
+%grammar
+module : item* ;
+item -> bool
+    : attrs fn_def { item_dispatch_fn(p, $2) }
+    ;
+```
 
 ## Packrat memoisation
 
