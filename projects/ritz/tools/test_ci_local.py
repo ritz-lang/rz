@@ -3158,3 +3158,137 @@ def test_the_ci_compiler_gate_step_stands_aside_under_ci_local():
                        capture_output=True, text=True, timeout=30, check=False)
     assert r.returncode == 0, r.stderr
     assert "ci_local" in r.stdout
+
+
+# --------------------------------------------------------------------------
+# --shard-plan: the gate's jobs as <= N balanced sets, by the
+# recorded job costs in tools/job_costs.toml (tools/shard_plan.py).  The
+# manifest is what a sharded gate runs, so a job it drops is a job no host
+# runs, and a job it lists twice runs twice.
+# --------------------------------------------------------------------------
+
+import shard_plan  # noqa: E402
+
+SHARD_COSTS = {"first": 10.0, "left": 40.0, "right": 30.0, "loner": 20.0}
+
+
+def _shard_manifest(capsys, argv):
+    assert ci_local.main(argv) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+@pytest.fixture
+def sharded(tmp_path, monkeypatch):
+    _needs_jobs(tmp_path, monkeypatch)
+    monkeypatch.setattr(shard_plan, "load", lambda path=None: dict(SHARD_COSTS))
+    monkeypatch.setattr(ci_local, "head_sha", lambda: "c0ffee")
+
+
+def test_shard_plan_covers_the_single_host_job_set_once(sharded, capsys):
+    """Each shard set, unioned, is the job set and order a single-host run
+    selects: none dropped, none twice; N=1 is exactly that run."""
+    def row(argv, n):
+        ran = ci_local.main(argv + ["--dry-run"]) == 0
+        order = list(dict.fromkeys(
+            m.group(1) for m in re.finditer(r"^\[(\w+)\] \S", capsys.readouterr().out,
+                                            re.M)
+            if m.group(1) in SHARD_COSTS))
+        m = _shard_manifest(capsys, argv + ["--shard-plan", str(n)])
+        flat = [j for s in m["shards"] for j in s["jobs"]]
+        assert ran and m["jobs"] == order, (m["jobs"], order)
+        assert sorted(flat) == sorted(order), flat
+        assert 1 <= len(m["shards"]) <= n and all(s["jobs"] for s in m["shards"])
+        for s in m["shards"]:
+            assert s["jobs"] == [j for j in order if j in s["jobs"]], s
+        if n == 1:
+            assert m["shards"][0]["jobs"] == order
+    assert_rows(row, [
+        ("one", (["--jobs"], 1)),
+        ("two", (["--jobs"], 2)),
+        ("more-than-jobs", (["--jobs"], 9)),
+        ("needs-pulled-in", (["--job", "left", "--job", "loner"], 2)),
+    ])
+
+
+def test_shard_plan_is_deterministic_and_names_its_inputs(sharded, capsys):
+    argv = ["--jobs", "--shard-plan", "2", "--tier", "spec", "--diff-base", "HEAD~3"]
+    m = _shard_manifest(capsys, argv)
+    assert _shard_manifest(capsys, argv) == m
+    assert (m["format"], m["sha"], m["diff_base"], m["tier"]) == \
+        (shard_plan.FORMAT, "c0ffee", "HEAD~3", "spec")
+    # LPT: left|right ~ 40|30, then loner onto right, first onto left.
+    assert [(s["jobs"], s["seconds"]) for s in m["shards"]] == \
+        [(["first", "left"], 50), (["right", "loner"], 50)]
+    # right needs first, which runs on the other shard.
+    assert [s["needs"] for s in m["shards"]] == [[], ["first"]]
+    assert m["needs"] == {"first": [], "left": ["first"], "right": ["first"],
+                          "loner": []}
+
+
+def test_shard_plan_refuses_fewer_than_one_shard(sharded, capsys):
+    with pytest.raises(SystemExit):
+        ci_local.main(["--jobs", "--shard-plan", "0"])
+
+
+def test_lpt_partition_is_within_one_job_of_optimal():
+    """On the recorded costs and a skewed fixture, the largest shard is at
+    most one job over the best partition (found by brute force), and an
+    unknown job costs as much as the longest known one."""
+    import itertools
+
+    def optimal(costs, n):
+        jobs = list(costs)
+        best = float("inf")
+        for assign in itertools.product(range(n), repeat=len(jobs) - 1):
+            loads = [0.0] * n
+            for job, k in zip(jobs, (0, *assign)):
+                loads[k] += costs[job]
+            best = min(best, max(loads))
+        return best
+
+    def row(costs, n):
+        sets = shard_plan.partition(list(costs), costs, n)
+        worst = max(sum(costs[j] for j in s) for s in sets)
+        opt = optimal(costs, n)
+        assert worst <= opt + min(costs.values()), (worst, opt, sets)
+    assert_rows(row, [
+        ("recorded-4", (shard_plan.load(), 4)),
+        ("recorded-3", (shard_plan.load(), 3)),
+        ("skewed-3", ({"a": 7.0, "b": 7.0, "c": 6.0, "d": 6.0, "e": 5.0,
+                       "f": 5.0, "g": 4.0, "h": 4.0}, 3)),
+    ])
+    assert shard_plan.cost_of("new-job", {"a": 3.0, "b": 9.0}) == 9.0
+
+
+def test_shard_plan_on_the_real_gate_jobs(capsys, monkeypatch):
+    """Every gate job has a recorded cost, and four shards of the real gate
+    each predict at most a third of the whole."""
+    monkeypatch.setattr(ci_local, "head_sha", lambda: "c0ffee")
+    costs = shard_plan.load()
+    assert set(ci_local.GATE_JOBS) <= set(costs), \
+        "no job_costs.toml entry: tools/shard_plan.py refresh <gate logs>"
+    argv = [a for j in ci_local.GATE_JOBS for a in ("--job", j)]
+    m = _shard_manifest(capsys, argv + ["--shard-plan", "4"])
+    total = sum(costs[j] for j in m["jobs"])
+    assert len(m["shards"]) == 4
+    assert max(s["seconds"] for s in m["shards"]) <= total / 3, m["shards"]
+
+
+def test_job_costs_come_from_each_jobs_section_in_a_gate_log():
+    """A job's cost is its section's first START to last END; a section
+    with a failed step is no measurement, one over budget is."""
+    log = "\n".join([
+        "[ci-local] job section: broken",
+        "[c] START 2026-12-17T18:00:00-08:00",
+        "[c] END 2026-12-17T18:00:05-08:00 5.0s rc=1",
+        "[ci-local] job section: fast",
+        "[a] START 2026-12-17T18:00:00-08:00",
+        "[a] END 2026-12-17T18:00:30-08:00 30.0s rc=0",
+        "[b] START 2026-12-17T18:00:30-08:00",
+        f"[b] END 2026-12-17T18:01:40-08:00 70.0s rc={ci_local.EXIT_BUDGET}",
+        "concurrent jobs wall time: 100.0s (broken, fast)",
+        "[z] START 2026-12-17T17:00:00-08:00",
+    ])
+    assert shard_plan.parse_runs(log) == {"fast": 100.0}
+    assert shard_plan.p50_costs({"x": log}, {"broken": 9.0, "fast": 1.0}) == \
+        {"broken": 9.0, "fast": 100.0}

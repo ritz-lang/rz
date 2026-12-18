@@ -178,6 +178,11 @@ enforced, so a stalled OVMF/QEMU guest ends as rc 124, not a hang. When
 steps that build their image, before the rest of their job (AGAST #5064):
 a change that breaks a boot goes red early instead of after the suite.
 
+`--shard-plan N` runs nothing: it prints the jobs this run would select as
+at most N sets for N hosts, balanced by each job's recorded cost
+(tools/job_costs.toml), as a JSON manifest whose format tools/shard_plan.py
+documents (AGAST #5644).  Jobs are never split.
+
 Exit code: 0 only if every step it ran exited 0. A step that exits 3
 (EXIT_SETUP: `rz build --all` saying a toolchain binary is missing, e.g.
 lld-link, or the harland boot missing QEMU/OVMF/GRUB-EFI, AGAST #1845)
@@ -219,6 +224,7 @@ import boot_pool
 import compiler_closure
 import likely_tests
 import ritz0_scope
+import shard_plan
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "main.yml"
@@ -1704,6 +1710,75 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
                    cas_log, cas_log_is_artifact, selected, args.tier)
 
 
+def select_jobs(args, available: list[str], needs: dict[str, list[str]],
+                log=None) -> list[str] | None:
+    """The jobs a run selects, in run order (a job after the jobs it needs);
+    None, said on stderr, when a --job names no job.  `log` takes the note
+    for each job pulled in by a `needs:` (default: stdout)."""
+    log = log or sys.stdout
+    if args.jobs:
+        selected = available
+    else:
+        wanted = args.job or list(DEFAULT_JOBS)
+        bad = [j for j in wanted if j not in available]
+        if bad:
+            print(f"unknown job {', '.join(repr(j) for j in bad)}; "
+                  f"available: {', '.join(available)}", file=sys.stderr)
+            return None
+        # a job runs with the jobs it needs, as on GitHub.
+        for job in wanted:
+            extra = [n for n in with_needs([job], needs)[1:] if n not in wanted]
+            if extra:
+                print(f"[ci-local] --job {job} needs {', '.join(extra)}: "
+                      f"running it too", file=log, flush=True)
+                wanted = wanted + extra
+        # Workflow order, not argv order: the same run whichever way it's typed.
+        selected = [j for j in available if j in wanted]
+    # After the jobs it needs: the toolchain job before the jobs it feeds.
+    return needs_order(selected, needs)
+
+
+def skips_name_steps(skip: list[str], steps: list[Step], selected: list[str]) -> bool:
+    """Whether every --skip names a step of the selected jobs; says which
+    do not on stderr.  A --skip that matches nothing would be a silent
+    no-op the day the step is renamed, and the gate would quietly pay for
+    it again."""
+    known = [s.name for s in steps if s.job in selected]
+    unknown = [n for n in skip if n not in known]
+    if unknown:
+        print(f"--skip names no step in {', '.join(selected)}: "
+              f"{', '.join(repr(n) for n in unknown)}; steps: "
+              f"{', '.join(repr(n) for n in known)}", file=sys.stderr)
+    return not unknown
+
+
+def head_sha() -> str:
+    """The commit under test: REPO_ROOT's HEAD."""
+    return subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+def print_shard_plan(args, selected: list[str], needs: dict[str, list[str]]) -> None:
+    """The shard manifest for `selected` on stdout (tools/shard_plan.py has
+    its format), and one line per shard on stderr."""
+    costs = shard_plan.load()
+    plan = shard_plan.manifest(selected, needs, costs, args.shard_plan,
+                               sha=head_sha(), diff_base=args.diff_base,
+                               tier=args.tier)
+    total = sum(s["seconds"] for s in plan["shards"])
+    for k, s in enumerate(plan["shards"]):
+        print(f"[ci-local] shard {k}: ~{s['seconds']}s of ~{total}s: "
+              f"{' '.join(s['jobs'])}", file=sys.stderr)
+    print(json.dumps(plan, indent=2))
+
+
+def _positive(text: str) -> int:
+    n = int(text)
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {n}")
+    return n
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--job", action="append", default=[],
@@ -1745,6 +1820,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--skip", action="append", default=[], metavar="STEP",
                    help="do not run the step with this exact name (repeatable); "
                         "an unknown name is an error")
+    p.add_argument("--shard-plan", metavar="N", type=_positive,
+                   help="print the selected jobs as at most N shards balanced "
+                        "by tools/job_costs.toml (a JSON manifest, its format "
+                        "in tools/shard_plan.py; AGAST #6735) and exit")
     p.add_argument("--job-child", metavar="SPEC", type=Path,
                    help=argparse.SUPPRESS)
     args = p.parse_args(argv)
@@ -1783,6 +1862,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"   [{s.workdir}] {s.name}{tag}")
         return 0
 
+    selected = select_jobs(args, available, needs,
+                           log=sys.stderr if args.shard_plan else sys.stdout)
+    if selected is None or not skips_name_steps(args.skip, steps, selected):
+        return 2
+    if args.shard_plan:
+        print_shard_plan(args, selected, needs)
+        return 0
+
     # A spec gate runs the packages its diff touched in full (SPEC_FULL_ENV).
     if args.tier == "spec":
         if args.diff_base:
@@ -1792,37 +1879,6 @@ def main(argv: list[str] | None = None) -> int:
                 s.env[SPEC_FULL_ENV] = ",".join(full)
         else:
             print("SPEC FULL: (no --diff-base: every package in full)", flush=True)
-
-    if args.jobs:
-        selected = available
-    else:
-        wanted = args.job or list(DEFAULT_JOBS)
-        bad = [j for j in wanted if j not in available]
-        if bad:
-            print(f"unknown job {', '.join(repr(j) for j in bad)}; "
-                  f"available: {', '.join(available)}", file=sys.stderr)
-            return 2
-        # a job runs with the jobs it needs, as on GitHub.
-        for job in wanted:
-            extra = [n for n in with_needs([job], needs)[1:] if n not in wanted]
-            if extra:
-                print(f"[ci-local] --job {job} needs {', '.join(extra)}: "
-                      f"running it too", flush=True)
-                wanted = wanted + extra
-        # Workflow order, not argv order: the same run whichever way it's typed.
-        selected = [j for j in available if j in wanted]
-    # After the jobs it needs: the toolchain job before the jobs it feeds.
-    selected = needs_order(selected, needs)
-
-    # A --skip that matches nothing would be a silent no-op the day the step
-    # is renamed, and the gate would quietly pay for it again.
-    known = [s.name for s in steps if s.job in selected]
-    unknown = [n for n in args.skip if n not in known]
-    if unknown:
-        print(f"--skip names no step in {', '.join(selected)}: "
-              f"{', '.join(repr(n) for n in unknown)}; steps: "
-              f"{', '.join(repr(n) for n in known)}", file=sys.stderr)
-        return 2
 
     # one hand-off directory for the run, outside every job's
     # checkout, where the toolchain job packs its build and the jobs that
