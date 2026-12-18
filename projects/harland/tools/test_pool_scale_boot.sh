@@ -3,9 +3,9 @@
 # on a guest of GUEST_MEM (2G) the persistent tree takes more MiB of files
 # than the guest has RAM and reads every byte back; the shipped image
 # refuses a write with EROFS; /tmp refuses a file past its cap with ENOSPC.
-# SCALE_MIB (3072) is what the checker asks for; a Goliath 2 pool tops out
-# at 3 GiB (goliath/src/pool.ritz LARGE_POOL_MAX), so it writes what fits,
-# and the boot passes only when that is more than GUEST_MEM.
+# SCALE_MIB (3072) is what the checker asks for; a Goliath 2 pool holds
+# less than its disk (labels, the metadata's second copy), so it writes
+# what fits, and the boot passes only when that is more than GUEST_MEM.
 #
 # One boot of the Indium image (the initramfs on the first virtio-blk disk)
 # with a blank raw storage disk of STORAGE_SIZE on the second, which the

@@ -1,8 +1,8 @@
-# Layout and round-trip tests for the chunk table block
+# Layout and round-trip tests for the chunk table run
 # (docs/GOLIATH2_FORMAT.md section 3, "The chunk table"). The offsets are
 # normative.
 
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import goliath.format { FormatError, BLOCK_SIZE, HASH_LEN, TAG_LEN, hash256_zero }
 import goliath.chunk {
     ChunkItem, ChunkUse, ProfileKind, ChunkState, Stripe, BitmapPage, CHUNK_ITEM_SIZE
@@ -10,7 +10,8 @@ import goliath.chunk {
 import goliath.chunk_table {
     ChunkTable, TableError, TABLE_MAGIC_OFF, TABLE_VERSION_OFF, TABLE_COUNT_OFF, TABLE_TXG_OFF,
     TABLE_HASH_OFF, TABLE_KEY_INDEX_OFF, TABLE_RESERVED_OFF, TABLE_COUNTER_OFF, TABLE_TAG_OFF,
-    TABLE_ITEMS_OFF, TABLE_VERSION, MAX_TABLE_CHUNKS, chunk_table_open
+    TABLE_ITEMS_OFF, TABLE_VERSION, MAX_TABLE_BLOCKS, MAX_TABLE_CHUNKS, chunk_table_open,
+    table_blocks
 }
 import goliath.pool_key { MachineKey, KeyTable, PoolKeys }
 import cryptosec.hash { hash_256 }
@@ -54,7 +55,59 @@ fn test_chunk_table_layout_is_normative() -> i32
     assert TABLE_TAG_OFF == 64, "tag"
     assert TABLE_ITEMS_OFF == 80, "items follow the tag"
     assert TABLE_VERSION == 2, "version 2 carries the key fields"
-    assert MAX_TABLE_CHUNKS == 11, "eleven 364-byte items fit a block"
+    assert table_blocks(11) == 1, "eleven 364-byte items fit a block"
+    assert table_blocks(12) == 2, "a twelfth takes a second"
+    assert MAX_TABLE_BLOCKS == 256, "a run of at most 1 MiB"
+    assert MAX_TABLE_CHUNKS == 2880, "what 256 blocks hold"
+    0
+
+# A table past one block is a run its count names, items crossing block
+# boundaries, and the run opens whole.
+[[test]]
+fn test_chunk_table_of_many_chunks_round_trips_as_a_run() -> i32
+    let table: ChunkTable = table_of(5, 80)
+    assert table.blocks() == 8, "80 items take eight blocks"
+    var run: Vec<u8> = vec_zeroed<u8>(8 * BLOCK_SIZE)
+    assert table.seal(run[0..run.len()], None).is_ok(), "seals"
+    match chunk_table_open(run[0..run.len()], 5, None)
+        Ok(got) =>
+            assert got.items.len() == 80, "every chunk"
+            assert got.items[11].stripes[0].block == 144 + 11 * 4096, "the item across a block edge"
+            assert got.items[79].stripes[0].block == 144 + 79 * 4096, "the last chunk"
+        Err(_) =>
+            assert false, "the run opens"
+    0
+
+# A run cut short or read long is not the table its count names, nor is a
+# run whose second block rotted.
+[[test]]
+fn test_chunk_table_refuses_a_run_of_the_wrong_length() -> i32
+    let table: ChunkTable = table_of(5, 12)
+    var run: Vec<u8> = vec_zeroed<u8>(3 * BLOCK_SIZE)
+    assert table.seal(run[0..BLOCK_SIZE], None).is_err(), "a block is too short for twelve"
+    assert table.seal(run[0..2 * BLOCK_SIZE], None).is_ok(), "two blocks hold twelve"
+    match chunk_table_open(run[0..BLOCK_SIZE], 5, None)
+        Ok(_) =>
+            assert false, "the first block alone is refused"
+        Err(_) => pass
+    match chunk_table_open(run[0..3 * BLOCK_SIZE], 5, None)
+        Ok(_) =>
+            assert false, "a run read long is refused"
+        Err(why) =>
+            match why
+                TableError.Length(n) =>
+                    assert n == 3, "names the run's blocks"
+                _ =>
+                    assert false, "Length"
+    run[BLOCK_SIZE + 20] = run[BLOCK_SIZE + 20] ^ 1
+    match chunk_table_open(run[0..2 * BLOCK_SIZE], 5, None)
+        Ok(_) =>
+            assert false, "a rotted second block is refused"
+        Err(why) =>
+            match why
+                TableError.Hash => pass
+                _ =>
+                    assert false, "the hash covers the whole run"
     0
 
 [[test]]
@@ -110,10 +163,10 @@ fn test_chunk_table_refuses_another_groups_table() -> i32
     0
 
 [[test]]
-fn test_chunk_table_refuses_more_chunks_than_a_block_holds() -> i32
+fn test_chunk_table_refuses_more_chunks_than_the_table_holds() -> i32
     let table: ChunkTable = table_of(1, MAX_TABLE_CHUNKS + 1)
-    var block: [4096]u8 = [0; 4096]
-    match table.seal(@block, None)
+    var block: Vec<u8> = vec_zeroed<u8>((MAX_TABLE_BLOCKS + 1) * BLOCK_SIZE)
+    match table.seal(block[0..block.len()], None)
         Ok(_) =>
             assert false, "one past the limit does not fit"
         Err(why) =>
@@ -206,12 +259,13 @@ fn test_chunk_table_refuses_a_reserved_field_or_an_old_version() -> i32
     0
 
 [[test]]
-fn test_chunk_table_fills_a_block_at_its_limit() -> i32
+fn test_chunk_table_fills_its_longest_run_at_its_limit() -> i32
     let table: ChunkTable = table_of(2, MAX_TABLE_CHUNKS)
-    var block: [4096]u8 = [0; 4096]
-    assert table.seal(@block, None).is_ok(), "the most chunks a block holds"
-    assert TABLE_ITEMS_OFF + MAX_TABLE_CHUNKS * CHUNK_ITEM_SIZE <= BLOCK_SIZE, "they fit"
-    match chunk_table_open(@block, 2, None)
+    let len: i64 = MAX_TABLE_BLOCKS * BLOCK_SIZE
+    var block: Vec<u8> = vec_zeroed<u8>(len)
+    assert table.seal(block[0..len], None).is_ok(), "the most chunks the table holds"
+    assert TABLE_ITEMS_OFF + MAX_TABLE_CHUNKS * CHUNK_ITEM_SIZE <= len, "they fit"
+    match chunk_table_open(block[0..len], 2, None)
         Ok(got) =>
             assert got.items.len() == MAX_TABLE_CHUNKS, "every chunk"
         Err(_) =>

@@ -16,7 +16,7 @@
 # the device, and of the first stripe of its chunk; the chunk map
 # (chunk_map) places the other copies. The chunk items live in the chunk
 # table block (chunk_table) that the uberblock's bootstrap entries name,
-# one entry per copy.
+# one entry per copy, a run of as many blocks as its items take.
 #
 # A pool formatted under a machine key (section 12) sets the encryption
 # feature bit in its labels. Its tree nodes, bitmap pages and chunk table
@@ -69,18 +69,13 @@ pub const LARGE_CHUNK_BLOCKS: i64 = 65536
 # A device with room for fewer large chunks than this takes small ones.
 const LARGE_CHUNKS_MIN: i64 = 4
 
-# The chunk table is one block: 14 chunks, small ones on a device under 1 GiB.
-# A pool covers the front of a bigger device only as far as the table reaches.
-const SMALL_POOL_MAX: i64 = 201326592       # 192 MiB: 12 small chunks, with room
-const LARGE_POOL_MIN: i64 = 1090519040      # 1040 MiB: where the pool gets large chunks
-const LARGE_POOL_MAX: i64 = 3221225472      # 3 GiB: 12 large chunks
+# The most bytes a pool covers: as many large chunks as the chunk table
+# holds. A pool covers the front of a bigger device.
+pub const POOL_MAX_BYTES: i64 = MAX_TABLE_CHUNKS * LARGE_CHUNK_BLOCKS * BLOCK_SIZE
 
 # The bytes of a device of `bytes` that a pool covers.
 pub fn pool_cover_bytes(bytes: i64) -> i64
-    if bytes >= LARGE_POOL_MIN
-        if bytes > LARGE_POOL_MAX then LARGE_POOL_MAX else bytes
-    else
-        if bytes > SMALL_POOL_MAX then SMALL_POOL_MAX else bytes
+    if bytes > POOL_MAX_BYTES then POOL_MAX_BYTES else bytes
 
 # The pool tree this stage writes.
 pub const POOL_TREE: TreeKind = TreeKind.Root
@@ -194,6 +189,55 @@ fn geometry(bytes: i64, devices: i64) -> Result<Geometry, PoolError>
 fn chunk_start(chunk_blocks: i64, chunk: i64) -> i64
     DATA_START + chunk * chunk_blocks
 
+# The chunk-sized regions between the front and end labels of a device of
+# `bytes`.
+fn regions_of(bytes: i64, chunk_blocks: i64) -> i64
+    match label_byte(bytes, FRONT_LABELS)
+        Some(end) => (end / BLOCK_SIZE - DATA_START) / chunk_blocks
+        None => 0
+
+# The chunks a pool whose chunks are `items`, of `chunk_blocks` blocks, adds
+# on `devices` devices of `bytes` each: a Data chunk for each region past
+# every one its chunks' stripes use, as many as the chunk table still
+# takes. None on a device no larger than the one it was formatted on.
+pub fn pool_growth(
+    items: [ChunkItem],
+    chunk_blocks: i64,
+    bytes: i64,
+    devices: i64,
+) -> Vec<ChunkItem>
+    var used: i64 = 0
+    for i in 0..items.len
+        let item: @ChunkItem = @items[i]
+        for s in 0..item.stripe_count as i64
+            let past: i64 = (item.stripes[s].block as i64 - DATA_START) / chunk_blocks + 1
+            if past > used
+                used = past
+    let regions: i64 = regions_of(bytes, chunk_blocks)
+    let geo: Geometry = Geometry { chunk_blocks: chunk_blocks, regions: regions, chunks: regions }
+    var added: Vec<ChunkItem> = vec_new<ChunkItem>()
+    var r: i64 = used
+    while r < regions and items.len + added.len() < MAX_TABLE_CHUNKS
+        added.push(chunk_item_at(@geo, r, ChunkUse.Data, devices))
+        r += 1
+    added
+
+# Write `label` to `dev`'s four label places for the device's size now: a
+# grown device's end labels move to its new end. The label keeps the size
+# the pool was laid out for.
+pub fn pool_relabel<D: LabelDevice>(dev: @&D, label: @PoolLabel) -> Result<(), PoolError>
+    let bytes: i64 = dev.byte_count()
+    var block: [4096]u8 = [0; 4096]
+    match label.seal(@block)
+        Ok(_) => pass
+        Err(why) => return Err(PoolError.Format(why))
+    for l in 0..LABEL_COUNT
+        let at: i64 = match label_byte(bytes, l)
+            Some(b) => b
+            None => return Err(PoolError.TooSmall(bytes))
+        pool_io(dev.write_at(at, @block))?
+    Ok(())
+
 # The profile a chunk of `purpose` takes on `devices` devices: Mirror on
 # more than one; on one, Dup for Meta and System when `room` holds a second
 # stripe, else Single.
@@ -274,7 +318,8 @@ fn pool_uberblock(
     opts: @FormatOptions,
     root: Edge,
     map: @ChunkMap,
-    table: Laddr,
+    table: @ChunkTable,
+    table_at: Laddr,
     keys: Option<Edge>,
     count: i64,
 ) -> Uberblock
@@ -302,8 +347,9 @@ fn pool_uberblock(
         hash: hash256_zero(),
         signature: signature,
         key_table: keys,
+        table_tail: 0,
     }
-    map.name_table(@&u, table)
+    map.name_table(@&u, table_at, table.blocks())
     u
 
 # Write device `d`'s four labels.
@@ -386,9 +432,8 @@ fn format_under<D: LabelDevice + NodeStore>(
     var bitmaps: Vec<ChunkBitmap> = vec_new<ChunkBitmap>()
     for _ in 0..geo.chunks
         bitmaps.push(space(ChunkBitmap.new(geo.chunk_blocks))?)
-    let table_at: Laddr = Laddr { block: alloc_blocks(@&bitmaps, @geo, 1)? }
-
     var table: ChunkTable = ChunkTable { txg: FIRST_TXG, items: format_items(@geo, devs.len) }
+    let table_at: Laddr = Laddr { block: alloc_blocks(@&bitmaps, @geo, table.blocks())? }
     var store: Striped<D> = Striped {
         devs: devs,
         map: ChunkMap.of(table.items[0..table.items.len()], geo.chunk_blocks),
@@ -429,10 +474,13 @@ fn format_under<D: LabelDevice + NodeStore>(
             let rel: i64 = space(bitmaps[c].commit_page(p, FIRST_TXG, item, @block, sealer))?
             let page_at: Laddr = Laddr { block: (start + rel) as u64 }
             store_step(map_write<D>(@store.map, devs, page_at, @block))?
-    table_step(table.seal(@block, lend(@&space_keys)))?
-    store_step(map_write<D>(@store.map, devs, table_at, @block))?
+    var encoded: Vec<u8> = vec_zeroed<u8>(table.blocks() * BLOCK_SIZE)
+    let run: [u8] = encoded[0..encoded.len()]
+    table_step(table.seal(run, lend(@&space_keys)))?
+    store_step(map_write<D>(@store.map, devs, table_at, run))?
 
-    let uber: Uberblock = pool_uberblock(opts, root, @store.map, table_at, key_edge, devs.len)
+    let map: @ChunkMap = @store.map
+    let uber: Uberblock = pool_uberblock(opts, root, map, @table, table_at, key_edge, devs.len)
     var ring: Ring = Ring.new()
     ring_step(ring_commit<D>(@&ring, devs, @uber))
 

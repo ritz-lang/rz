@@ -1,0 +1,219 @@
+# A pool on a disk grown past the one it was formatted on: its next mount
+# adds a chunk for each new region, and the grown pool commits, reopens
+# and checks clean, its chunk table a run of blocks once it outgrows one.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.span { span_from_vec }
+import goliath.ref { Edge, Laddr }
+import goliath.chunk_map { ChunkMap }
+import goliath.format { LABEL_COUNT }
+import goliath.chunk { ChunkItem, ChunkUse, ProfileKind }
+import goliath.label { PoolLabel, label_verify }
+import goliath.uberblock_ring { label_byte }
+import goliath.pool {
+    FormatOptions, SMALL_CHUNK_BLOCKS, DATA_START, format_map, pool_format_sealed, pool_growth,
+    pool_relabel
+}
+import goliath.pool_key { MachineKey }
+import goliath.pool_read { key_table_read }
+import goliath.pool_mount { PoolDevices, pool_open_sealed }
+import goliath.pool_space { PoolSpace }
+import goliath.txg { Groups }
+import goliath.uberblock_ring { LabelDevice, RingScan, ring_import }
+import goliath.uberblock { Uberblock }
+import goliath.file_data { file_create, file_write }
+import test.support.sim_labels { SimLabels, sim_labels }
+import test.support.file_volume { owner, at, bytes_of, same }
+import test.support.sim_pool {
+    formatted_on, pool_sectors, pool_options, opened, checks_clean, contents, small_records,
+    damage_copy
+}
+
+# The bytes copied at a time.
+const COPY_BYTES: i64 = 1024 * 1024
+
+# 224 MiB: thirteen 16 MiB regions past the labels, so one device holds
+# twelve chunks and the Dup copy, a table of two blocks.
+const TWO_BLOCK_SECTORS: i64 = 458752
+
+# `dev`'s bytes on a blank device of `sectors` sectors: the same disk, grown.
+[[test_helper]]
+fn grown(dev: @&SimLabels, sectors: i64) -> SimLabels
+    var big: SimLabels = sim_labels(sectors)
+    let bytes: i64 = dev.byte_count()
+    var buf: Vec<u8> = vec_zeroed<u8>(COPY_BYTES)
+    let view: [u8] = buf[0..COPY_BYTES]
+    for i in 0..bytes / COPY_BYTES
+        assert dev.read_at(i * COPY_BYTES, view).is_ok(), "the small disk reads"
+        assert big.write_at(i * COPY_BYTES, view).is_ok(), "the grown disk takes it"
+    assert big.flush().is_ok(), "flush"
+    big
+
+# A pool of `devices` devices formatted, then each device grown to `sectors`.
+[[test_helper]]
+fn grown_set(devices: i64, sectors: i64) -> Vec<SimLabels>
+    var small: Vec<SimLabels> = formatted_on(devices, pool_sectors(devices))
+    var devs: Vec<SimLabels> = vec_new<SimLabels>()
+    for d in 0..devices
+        devs.push(grown(@&small[d], sectors))
+    devs
+
+# Write file `ino` of `len` bytes and commit it.
+[[test_helper]]
+fn write_and_commit(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>, ino: u64, len: i64)
+    assert file_create(g, ino, @owner(), at(1)).is_ok(), "create"
+    let data: Vec<u8> = bytes_of(len, 3)
+    assert file_write(g, ino, 0, data[0..len], at(2), small_records()).is_ok(), "write"
+    assert g.commit().is_ok(), "commit"
+
+# The newest state on `devs`.
+[[test_helper]]
+fn newest(devs: @Vec<SimLabels>) -> Uberblock
+    let scan: RingScan = match ring_import<SimLabels>(span_from_vec<SimLabels>(devs), None)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the ring imports"
+            unreachable("the assert stops the test")
+    match scan.choice()
+        Ok(u) => u
+        Err(_) =>
+            assert false, "a state"
+            unreachable("the assert stops the test")
+
+# Four times the disk: one device keeps chunk 0 and its Dup copy and gains
+# six chunks (eight regions); a mirror's one chunk gains three (four).
+[[test]]
+fn test_pool_mount_adds_a_chunk_for_each_region_a_grown_disk_adds() -> i32
+    for devices in 1..3
+        let chunks: i64 = if devices == 1 then 7 else 4
+        var g = opened(grown_set(devices, 4 * pool_sectors(devices)))
+        assert g.space().total_blocks() == chunks * SMALL_CHUNK_BLOCKS, "the new regions are chunks"
+        write_and_commit(@&g, 2, 9000)
+        checks_clean(g.device().all())
+        let devs: Vec<SimLabels> = g.close().close()
+        var again = opened(devs)
+        assert again.space().total_blocks() == chunks * SMALL_CHUNK_BLOCKS, "the growth is kept"
+        let data: Vec<u8> = bytes_of(9000, 3)
+        same(@contents(@&again, 2), @data)
+    0
+
+# Twelve chunks outgrow one table block: the table is a run of two, which
+# the uberblock names, and the pool reopens and checks clean on it after
+# enough commits that the runs they replace come back whole.
+[[test]]
+fn test_pool_grown_past_one_table_block_commits_a_run_of_two() -> i32
+    var g = opened(grown_set(1, TWO_BLOCK_SECTORS))
+    assert g.space().chunks().len == 12, "twelve chunks"
+    write_and_commit(@&g, 2, 9000)
+    checks_clean(g.device().all())
+    let devs: Vec<SimLabels> = g.close().close()
+    assert newest(@devs).table_blocks() == 2, "the uberblock names a run of two"
+    var again = opened(devs)
+    assert again.space().total_blocks() == 12 * SMALL_CHUNK_BLOCKS, "every chunk"
+    for ino in 3..9
+        write_and_commit(@&again, ino as u64, 100)
+    checks_clean(again.device().all())
+    0
+
+# A disk no larger than the pool's adds nothing.
+[[test]]
+fn test_pool_mount_on_an_ungrown_disk_adds_no_chunk() -> i32
+    var g = opened(formatted_on(1, pool_sectors(1)))
+    assert g.space().chunks().len == 1, "the one chunk format made"
+    0
+
+# A sealed pool's key table is found before its chunk table opens, by the
+# layout the pool was formatted with: after the disk grows, the Dup copy is
+# still in the region it was formatted with, so it reads when copy 0 rots.
+[[test]]
+fn test_pool_grown_sealed_finds_the_key_tables_dup_copy_where_format_put_it() -> i32
+    let key: MachineKey = MachineKey.new([0x5A; 32])
+    var small: Vec<SimLabels> = vec_new<SimLabels>()
+    small.push(sim_labels(pool_sectors(1)))
+    let opts: FormatOptions = pool_options()
+    var salt: [16]u8 = [0; 16]
+    salt[0] = 1
+    let set: [SimLabels] = span_from_vec<SimLabels>(@small)
+    assert pool_format_sealed<SimLabels>(set, @opts, @key, salt).is_ok(), "format under the key"
+    var devs: Vec<SimLabels> = vec_new<SimLabels>()
+    devs.push(grown(@&small[0], 4 * pool_sectors(1)))
+    salt[0] = 2
+    var g = match pool_open_sealed<SimLabels>(devs, @key, salt)
+        Ok(o) => o
+        Err(_) =>
+            assert false, "the grown sealed pool mounts"
+            unreachable("the assert stops the test")
+    write_and_commit(@&g, 2, 100)
+    let back: Vec<SimLabels> = g.close().close()
+    let state: Uberblock = newest(@back)
+    let edge: Edge = match state.key_table
+        Some(e) => e
+        None =>
+            assert false, "a sealed state names its key table"
+            unreachable("the assert stops the test")
+    let layout: ChunkMap = match format_map(pool_sectors(1) * 512, 1)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "the formatted layout"
+            unreachable("the assert stops the test")
+    let table_at: Laddr = edge.hint.at
+    assert layout.copies(table_at) == 2, "the key table is in the Dup chunk"
+    let grown_set: [SimLabels] = span_from_vec<SimLabels>(@back)
+    damage_copy(grown_set, @layout, 0, table_at, 20)
+    assert key_table_read<SimLabels>(grown_set, @state).is_ok(), "the Dup copy reads"
+    0
+
+# The chunks a grown disk adds start past the Dup copy's region, one a
+# region, Data and Single on one device; none when the disk has not grown.
+[[test]]
+fn test_pool_growth_adds_data_chunks_past_every_region_in_use() -> i32
+    let chunk: i64 = SMALL_CHUNK_BLOCKS
+    let small: i64 = pool_sectors(1) * 512
+    var g = opened(formatted_on(1, pool_sectors(1)))
+    let items: [ChunkItem] = g.space().chunks()
+    assert pool_growth(items, chunk, small, 1).len() == 0, "the formatted size adds none"
+    let added: Vec<ChunkItem> = pool_growth(items, chunk, 4 * small, 1)
+    assert added.len() == 6, "regions 2 to 7"
+    assert added[0].stripes[0].block as i64 == DATA_START + 2 * chunk, "past the Dup region"
+    assert added[5].stripes[0].block as i64 == DATA_START + 7 * chunk, "the last region"
+    match added[0].purpose
+        ChunkUse.Data => pass
+        _ =>
+            assert false, "a Data chunk"
+    match added[0].profile
+        ProfileKind.Single => pass
+        _ =>
+            assert false, "Single on one device"
+    0
+
+# A label written for a grown device verifies at all four of the places
+# its size gives, and keeps the size the pool was laid out for.
+[[test]]
+fn test_pool_relabel_writes_the_labels_where_the_grown_size_puts_them() -> i32
+    var small: Vec<SimLabels> = formatted_on(1, pool_sectors(1))
+    var big: SimLabels = grown(@&small[0], 4 * pool_sectors(1))
+    var block: [4096]u8 = [0; 4096]
+    let label: PoolLabel = match label_byte(small[0].byte_count(), 0)
+        Some(at) =>
+            assert small[0].read_at(at, @block).is_ok(), "label 0 reads"
+            match label_verify(@block)
+                Some(l) => l
+                None =>
+                    assert false, "label 0 verifies"
+                    unreachable("the assert stops the test")
+        None =>
+            assert false, "label 0 has a place"
+            unreachable("the assert stops the test")
+    assert pool_relabel<SimLabels>(@&big, @label).is_ok(), "relabel"
+    for l in 0..LABEL_COUNT
+        match label_byte(big.byte_count(), l)
+            Some(at) =>
+                assert big.read_at(at, @block).is_ok(), "the label reads"
+                match label_verify(@block)
+                    Some(got) =>
+                        assert got.device_bytes == label.device_bytes, "the formatted size"
+                    None =>
+                        assert false, "every label verifies"
+            None =>
+                assert false, "every label has a place"
+    0

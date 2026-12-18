@@ -153,6 +153,20 @@ expect g2_import     0       'imported 0 files' -- "$G2" import "$TMP/g1.img" "$
 expect g2_import_chk 0       ''                 -- "$G2" check "$TMP/pool2.img"
 expect g2_import_bad nonzero 'image file'       -- "$G2" import "$TMP/no-such.g1" "$TMP/pool2.img"
 expect g2_import_use nonzero 'import takes'     -- "$G2" import "$TMP/g1.img"
+# A 20 GiB disk is a pool of 78 large chunks and a table of eight blocks;
+# a 512 MiB pool's 30 small chunks grow to 126 once its disk is 2 GiB and
+# a read-write mount (import) commits.
+expect g2_format_20g 0       ''                 -- "$G2" format "$TMP/big.img" --size 20G
+expect g2_check_20g  0       ''                 -- "$G2" check "$TMP/big.img"
+expect g2_chunks_20g 0       '^  chunk 77 use'  -- "$G2" dump "$TMP/big.img" --chunks
+"$G2" dump "$TMP/big.img" --chunks | grep -q '^  chunk 78 ' && fail "g2_chunks_20g: past 78 chunks"
+expect g2_format_512m 0      ''                 -- "$G2" format "$TMP/grow.img" --size 512M
+"$G2" dump "$TMP/grow.img" --chunks | grep -q '^  chunk 30 ' && fail "g2_grow: 512M past 30 chunks"
+truncate -s 2G "$TMP/grow.img"
+expect g2_grow_mount 0       'imported 0 files' -- "$G2" import "$TMP/g1.img" "$TMP/grow.img"
+expect g2_grow_chunks 0      '^  chunk 125 use' -- "$G2" dump "$TMP/grow.img" --chunks
+expect g2_grow_check 0       ''                 -- "$G2" check "$TMP/grow.img"
+rm -f "$TMP/big.img" "$TMP/grow.img"
 expect g2_cat_use    nonzero 'cat takes'        -- "$G2" cat "$TMP/pool.img"
 expect g2_rollback_rw nonzero 'nothing to roll back' -- "$G2" rollback "$TMP/pool2.img"
 expect g2_rollback_use nonzero 'rollback takes'   -- "$G2" rollback

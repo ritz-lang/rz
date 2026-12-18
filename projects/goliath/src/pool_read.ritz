@@ -7,13 +7,13 @@
 import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import goliath.format { FormatError, BLOCK_SIZE, NODE_SIZE }
+import goliath.format { FormatError, BLOCK_SIZE, NODE_SIZE, LABEL_COUNT }
 import goliath.ref { Edge, Laddr }
-import goliath.label { PoolLabel }
+import goliath.label { PoolLabel, label_verify }
 import goliath.pool_key { KeyTable, PoolKeys, Sealer, key_table_decode }
 import goliath.record { record_matches }
 import goliath.uberblock { Uberblock }
-import goliath.uberblock_ring { DeviceError, LabelDevice }
+import goliath.uberblock_ring { DeviceError, LabelDevice, label_byte }
 import goliath.tree { NodeStore, NodeFault, PlaceError, StoreError, place_read }
 import goliath.tree_block { VerifiedNode, node_verify }
 import goliath.chunk_map { ChunkMap, map_read }
@@ -43,17 +43,48 @@ pub fn space_sealer(keys: @Option<PoolKeys>) -> Option<@Sealer>
         Some(k) => Some(@k.space)
         None => None
 
+# The device size the first of `dev`'s labels that reads and verifies
+# records; None when none does.
+fn recorded_bytes<D: LabelDevice>(dev: @&D, block: [u8]) -> Option<i64>
+    let bytes: i64 = dev.byte_count()
+    for l in 0..LABEL_COUNT
+        let at: i64 = label_byte(bytes, l)?
+        match dev.read_at(at, block)
+            Ok(_) => pass
+            Err(_) => continue
+        match label_verify(block)
+            Some(label) => return Some(label.device_bytes as i64)
+            None => pass
+    None
+
+# The bytes the pool on `devs` was laid out for: the least device size its
+# labels record; the set's capacity when no label verifies.
+fn layout_bytes<D: LabelDevice>(devs: [D]) -> i64
+    var block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    var least: Option<i64> = None
+    for d in 0..devs.len
+        match recorded_bytes<D>(@&devs[d], block[0..BLOCK_SIZE])
+            Some(b) =>
+                let smaller: bool = match least
+                    Some(l) => b < l
+                    None => true
+                if smaller
+                    least = Some(b)
+            None => pass
+    least.unwrap_or(pool_capacity<D>(devs))
+
 # The key table state `uber` names, from the first of its copies that
 # hashes to its Edge. The chunk table that places copies opens only with
 # the keys this table holds, so the copies are found by the layout the
-# pool was formatted with (`format_map`).
+# pool was formatted with (`format_map`), for the size its labels record.
+# A grown device's chunks past it are Single, placed alike either way.
 pub fn key_table_read<D: LabelDevice>(devs: [D], uber: @Uberblock) -> Result<KeyTable, PoolError>
     let edge: Edge = match uber.key_table
         Some(e) => e
         None => return Err(PoolError.NoKeyTable)
     if edge.want.stored_len as i64 != BLOCK_SIZE
         return Err(PoolError.KeyTable(FormatError.BadLength(edge.want.stored_len)))
-    let map: ChunkMap = format_map(pool_capacity<D>(devs), devs.len)?
+    let map: ChunkMap = format_map(layout_bytes<D>(devs), devs.len)?
     let at: Laddr = edge.hint.at
     var block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
     if block.len() != BLOCK_SIZE
