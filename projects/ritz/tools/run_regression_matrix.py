@@ -149,6 +149,12 @@ NOT_TESTS = {
     "test_const_private_name_lib":
         "private consts imported by test_const_private_name.ritz, which "
         "declares its own consts of the same names",
+    "test_slice_into_generic_lib":
+        "generic fns over `[T]` imported by test_slice_into_generic.ritz, "
+        "which instantiates them with `v[a..b]` arguments",
+    "test_option_unwrap_or_generic_lib":
+        "a generic struct with Option- and Result-returning methods, imported "
+        "by test_option_unwrap_or_generic.ritz",
     "test_impl_attrs_lib":
         "target-gated impls and methods imported by test_impl_attrs.ritz, "
         "which checks the importer sees only the target's variants",
