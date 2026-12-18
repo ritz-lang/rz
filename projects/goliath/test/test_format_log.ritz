@@ -13,10 +13,14 @@ import goliath.inode { INLINE_MAX }
 import goliath.zil_block {
     LogHead, LogBlock, LogBlockError, KIND_LOG, LOG_OBJECT, LOG_HEAD_SIZE, LOG_HEAD_BLOCK_OFF,
     LOG_HEAD_SEQUENCE_OFF, LOG_HEAD_PREVIOUS_OFF, LOG_MAGIC_OFF, LOG_VERSION_OFF, LOG_FLAGS_OFF,
-    LOG_RESERVED_A_OFF, LOG_LENGTH_OFF, LOG_RESERVED_B_OFF, LOG_POOL_ID_OFF, LOG_SEQUENCE_OFF,
+    LOG_RESERVED_A_OFF, LOG_LENGTH_OFF, LOG_KEY_INDEX_OFF, LOG_POOL_ID_OFF, LOG_SEQUENCE_OFF,
     LOG_BATCH_OFF, LOG_NEXT_OFF, LOG_PREVIOUS_OFF, LOG_HASH_OFF, LOG_HEADER_SIZE, LOG_PAYLOAD_MAX,
+    LOG_FLAG_SEALED, LOG_SEAL_OVERHEAD, LOG_RECORDS_MAX, LOG_AAD_LEN, SealedPayload,
     log_head_key, log_head_decode, log_block_open
 }
+import cryptosec.hash { hash_256 }
+import goliath.ref { HASH_ALG_DEFAULT }
+import goliath.pool_key { MachineKey, KeyTable, KeyError, PoolKeys, Sealer }
 import goliath.zil_record {
     LogOp, LogEntry, LogRecord, LogRecords, LogKind, Made, Rooted, Named, Linked, Gone, Moved,
     Written, Resized, Dropped, Pointed, Attrs,
@@ -45,6 +49,7 @@ fn header(sequence: u64, ends_batch: bool) -> LogBlock
         previous: hash_of(3),
         hash: hash256_zero(),
         length: 0,
+        key_index: 0,
     }
 
 fn stamp() -> Stamp
@@ -123,7 +128,7 @@ fn test_log_layout_is_normative() -> i32
     assert LOG_FLAGS_OFF == 6, "flags"
     assert LOG_RESERVED_A_OFF == 7, "reserved byte"
     assert LOG_LENGTH_OFF == 8, "length"
-    assert LOG_RESERVED_B_OFF == 12, "reserved word"
+    assert LOG_KEY_INDEX_OFF == 12, "key index"
     assert LOG_POOL_ID_OFF == 16, "pool id"
     assert LOG_SEQUENCE_OFF == 32, "sequence"
     assert LOG_BATCH_OFF == 40, "batch"
@@ -132,11 +137,15 @@ fn test_log_layout_is_normative() -> i32
     assert LOG_HASH_OFF == 88, "hash"
     assert LOG_HEADER_SIZE == 120, "payload"
     assert LOG_PAYLOAD_MAX == 3976, "a block's payload"
+    assert LOG_FLAG_SEALED == 2, "the sealed flag"
+    assert LOG_SEAL_OVERHEAD == 24, "a counter and a tag"
+    assert LOG_RECORDS_MAX == 3952, "the records a block carries, sealed or not"
+    assert LOG_AAD_LEN == 88, "the header before its hash"
     assert RECORD_KIND_OFF == 0, "record kind"
     assert RECORD_LENGTH_OFF == 1, "record length"
     assert RECORD_TXG_OFF == 3, "record txg"
     assert RECORD_HEADER_SIZE == 11, "record body"
-    assert LOG_WRITE_MAX == 3929, "a write record fills a block"
+    assert LOG_WRITE_MAX == 3905, "a write record fills a block's records"
     assert LOG_NAME_MAX == 255, "a name's length is a byte"
     0
 
@@ -245,6 +254,155 @@ fn test_log_block_refuses_another_pools_block() -> i32
                     assert false, "Foreign"
         Ok(_) =>
             assert false, "another pool's block is refused"
+    0
+
+# A log key: the machine key's log writer under its first entry.
+fn log_key() -> Sealer
+    let master: MachineKey = MachineKey.new([0x5A; 32])
+    let empty: KeyTable = KeyTable.new()
+    match PoolKeys.new(@master, @empty, [0x11; 16])
+        Ok(k) => k.log
+        Err(_) => unreachable("an empty table takes an entry")
+
+# Block `sequence` with `records` sealed under `key`.
+[[test_helper]]
+fn sealed_under(sequence: u64, records: [u8], key: @&Sealer) -> Vec<u8>
+    var block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    let id: [16]u8 = pool()
+    let h: LogBlock = header(sequence, true)
+    match h.seal_under(@id, records, block[0..BLOCK_SIZE], key)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the block seals"
+    block
+
+# Fill in the hash of `block` as a writer would after changing it.
+[[test_helper]]
+fn rehash(block: @&Vec<u8>)
+    for i in 0..32
+        block.set(LOG_HASH_OFF + i, 0)
+    var digest: [32]u8 = [0; 32]
+    match hash_256(HASH_ALG_DEFAULT, block[0..BLOCK_SIZE], @digest)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the default hash"
+    for i in 0..32
+        block.set(LOG_HASH_OFF + i, digest[i])
+
+[[test]]
+fn test_log_block_sealed_round_trips_under_its_key() -> i32
+    var records: [40]u8 = [0x61; 40]
+    var key: Sealer = log_key()
+    let block: Vec<u8> = sealed_under(31, @records, @&key)
+    assert block.get(LOG_FLAGS_OFF) == 3, "the batch's last block, sealed"
+    assert block.get(LOG_KEY_INDEX_OFF) == 1, "the key index"
+    assert block.get(LOG_LENGTH_OFF) == 40 + 24, "the records, a counter and a tag"
+    assert block.get(LOG_HEADER_SIZE) == 1, "the first counter"
+    var clear: i64 = 0
+    for i in 0..40
+        if block.get(LOG_HEADER_SIZE + 8 + i) == 0x61
+            clear += 1
+    assert clear < 40, "ciphertext, not the records"
+    let id: [16]u8 = pool()
+    let h: LogBlock = match log_block_open(block[0..BLOCK_SIZE], @id)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "a sealed block's chain verifies without the key"
+            unreachable("asserted")
+    assert h.key_index == 1, "names its key"
+    assert h.ends_batch, "ends its batch"
+    let payload: [u8] = block[LOG_HEADER_SIZE..LOG_HEADER_SIZE + h.length]
+    let parts: SealedPayload = match h.sealed_parts(payload)
+        Some(p) => p
+        None =>
+            assert false, "a sealed payload"
+            unreachable("asserted")
+    assert parts.tag.counter == 1, "the counter"
+    var aad: [88]u8 = [0; 88]
+    match h.aad_into(@id, @aad)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the header encodes"
+    var plain: [40]u8 = [0; 40]
+    match key.open(@parts.tag, @aad, payload[parts.ct_from..parts.ct_to], @plain)
+        Ok(_) =>
+            for i in 0..40
+                assert plain[i] == 0x61, "the records back"
+        Err(_) =>
+            assert false, "the payload opens under its key"
+    var moved: LogBlock = h
+    moved.sequence = 32
+    var other: [88]u8 = [0; 88]
+    match moved.aad_into(@id, @other)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the header encodes"
+    match key.open(@parts.tag, @other, payload[parts.ct_from..parts.ct_to], @plain)
+        Ok(_) =>
+            assert false, "a payload moved to another place in the chain does not open"
+        Err(why) =>
+            match why
+                KeyError.Refused => pass
+                _ =>
+                    assert false, "Refused"
+    0
+
+[[test]]
+fn test_log_block_plain_has_no_sealed_parts() -> i32
+    var payload: [30]u8 = [1; 30]
+    let block: Vec<u8> = sealed(1, true, @payload)
+    let id: [16]u8 = pool()
+    match log_block_open(block[0..BLOCK_SIZE], @id)
+        Ok(h) =>
+            assert h.key_index == 0, "a plain block names no key"
+            assert h.sealed_parts(block[LOG_HEADER_SIZE..LOG_HEADER_SIZE + 30]).is_none(), "plain"
+        Err(_) =>
+            assert false, "opens"
+    0
+
+[[test]]
+fn test_log_block_refuses_a_key_index_and_the_sealed_flag_apart() -> i32
+    var records: [8]u8 = [2; 8]
+    var key: Sealer = log_key()
+    var unflagged: Vec<u8> = sealed_under(1, @records, @&key)
+    unflagged.set(LOG_FLAGS_OFF, 1)
+    rehash(@&unflagged)
+    var unkeyed: Vec<u8> = sealed_under(1, @records, @&key)
+    unkeyed.set(LOG_KEY_INDEX_OFF, 0)
+    rehash(@&unkeyed)
+    var short: [5]u8 = [3; 5]
+    var thin: Vec<u8> = sealed(1, true, @short)
+    thin.set(LOG_FLAGS_OFF, 3)
+    thin.set(LOG_KEY_INDEX_OFF, 1)
+    rehash(@&thin)
+    undecodable(@unflagged)
+    undecodable(@unkeyed)
+    undecodable(@thin)
+    0
+
+# `block` verifies and does not decode.
+[[test_helper]]
+fn undecodable(block: @Vec<u8>)
+    let id: [16]u8 = pool()
+    match log_block_open(block[0..BLOCK_SIZE], @id)
+        Ok(_) =>
+            assert false, "a key index without the flag, the flag without one, or no room for a tag"
+        Err(why) =>
+            match why
+                LogBlockError.Format(_) => pass
+                _ =>
+                    assert false, "a header that does not decode"
+
+[[test]]
+fn test_log_block_refuses_records_past_a_sealed_block() -> i32
+    var big: Vec<u8> = vec_zeroed<u8>(LOG_RECORDS_MAX + 1)
+    var block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    let id: [16]u8 = pool()
+    var key: Sealer = log_key()
+    let h: LogBlock = header(1, true)
+    assert h.seal_under(@id, big[0..big.len()], block[0..BLOCK_SIZE], @&key).is_err(), "too long"
+    let full: [u8] = big[0..LOG_RECORDS_MAX]
+    assert h.seal_under(@id, full, block[0..BLOCK_SIZE], @&key).is_ok(), "a full block"
     0
 
 [[test]]
@@ -463,7 +621,7 @@ fn test_log_record_refuses_a_name_too_long_and_a_write_too_big() -> i32
         data: data[0..LOG_WRITE_MAX],
     }
     let entry: LogEntry = LogEntry.Op(LogOp.Write(fits))
-    assert entry.size() == LOG_PAYLOAD_MAX, "the largest write fills a payload"
+    assert entry.size() == LOG_RECORDS_MAX, "the largest write fills a block's records"
     assert entry.encode(1, out[0..out.len()]).is_ok(), "the largest write"
     assert entry.encode(1, out[0..10]).is_err(), "a buffer too short"
     0

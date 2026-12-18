@@ -1,32 +1,85 @@
-# dataset_key: a dataset's master key in memory, and the check that tells
-# the right key from a wrong one (docs/GOLIATH2_PROPOSAL.md 6.16).
+# dataset_key: a dataset's master key in memory, and the dataset record
+# that tells the right key from a wrong one and names the salts its keys
+# are derived from (docs/GOLIATH2_PROPOSAL.md 6.16, docs/GOLIATH2_FORMAT.md
+# section 12, F6).
 #
-# A master key is 256 random bits. The pool never stores it; it stores the
-# key check, an HMAC-SHA256 under the key of a fixed label, so a load can
-# refuse a wrong key without anything on the device revealing the key.
+# A master key is 256 random bits. The pool never stores it. It stores the
+# dataset record, the value of the dataset item (LOG_OBJECT,
+# KIND_DATASET, 0), integers little-endian:
+#
+#   0    magic       u32         (GDS2)
+#   4    version     u16         (1)
+#   6    count       u16         (key table entries, at most DATASET_MAX_KEYS)
+#   8    family      u32         (the key family: the datasets sharing the key)
+#   12   generation  u32         (the master key generation)
+#   16   check       32 x u8     (HMAC-SHA256 under the key of KEY_CHECK_LABEL)
+#   48   entries     count x { key index u32, generation u32, salt 16 x u8 }
+#   ...  mac         32 x u8     (HMAC-SHA256 under the key of every byte before it)
+#
+# The check refuses a wrong key without the device revealing the key; the
+# MAC refuses a record a device writer changed. Each load of the key that
+# writes adds an entry with a fresh salt, at or above DATASET_INDEX_BIT,
+# and seals the dataset's file and log records under it (pool_key.ritz,
+# RecordKeys), so no (key, nonce) pair repeats across loads or mounts.
 
 import ritzlib.ct { ct_eq }
+import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_strview }
 import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.endian {
+    endian_read_u16_le, endian_read_u32_le, endian_write_u16_le, endian_write_u32_le
+}
 import cryptosec.hmac { hmac_sha256 }
+import goliath.format { FormatError }
+import goliath.pool_key {
+    KeyEntry, KeyError, KeyTable, RecordKeys, DATASET_INDEX_BIT, KEY_ENTRY_SIZE,
+    KEY_ENTRY_GENERATION_IN, KEY_ENTRY_SALT_IN, SALT_LEN
+}
 import goliath.record { link_key }
 import goliath.zil_block { LOG_OBJECT }
 
 pub const DATASET_KEY_LEN: i64 = 32
 
-# The bytes of a key check.
+# The bytes of a key check, and of a record's MAC.
 pub const KEY_CHECK_LEN: i64 = 32
+pub const RECORD_MAC_LEN: i64 = 32
 
-# The dataset-tree kind of the key check item, keyed (LOG_OBJECT, KIND_KEY_CHECK, 0).
-pub const KIND_KEY_CHECK: u8 = 9
+# The dataset-tree kind of the dataset record, keyed (LOG_OBJECT, KIND_DATASET, 0).
+pub const KIND_DATASET: u8 = 9
+
+pub const DATASET_MAGIC: u32 = 0x32534447
+pub const DATASET_VERSION: u16 = 1
+pub const DATASET_MAGIC_OFF: i64 = 0
+pub const DATASET_VERSION_OFF: i64 = 4
+pub const DATASET_COUNT_OFF: i64 = 6
+pub const DATASET_FAMILY_OFF: i64 = 8
+pub const DATASET_GENERATION_OFF: i64 = 12
+pub const DATASET_CHECK_OFF: i64 = 16
+pub const DATASET_ENTRIES_OFF: i64 = 48
+
+# The key table entries a record holds: one per load whose records are
+# still reached, so far more than the held states can name.
+pub const DATASET_MAX_KEYS: i64 = 64
+
+# The generation of a dataset's master key; rotation (a later card) raises it.
+pub const DATASET_KEY_GENERATION: u32 = 1
+
+# The key family of a dataset with no clones: the only family until clones
+# and shared datasets give a family to each.
+pub const DATASET_FAMILY: u32 = 1
 
 const KEY_CHECK_LABEL: StrView = "goliath2 dataset key check 1"
 
 # Why bytes are not a dataset key.
 pub enum DatasetKeyError
     Length(i64)             # the length given; a key is DATASET_KEY_LEN bytes
+
+# Why a key does not open a dataset record.
+pub enum RecordRefusal
+    WrongKey                # the key's check is not the record's
+    Forged                  # the key is right, and the record is not what it last wrote
 
 # A dataset's master key, wiped when it is dropped.
 pub struct DatasetKey
@@ -74,6 +127,148 @@ impl KeyCheck
     pub fn bytes(self: @KeyCheck) -> [u8]
         @self.mac
 
-# The dataset-tree key of the key check item.
-pub fn key_check_key() -> [17]u8
-    link_key(LOG_OBJECT, KIND_KEY_CHECK, 0)
+# The dataset-tree key of the dataset record.
+pub fn dataset_record_key() -> [17]u8
+    link_key(LOG_OBJECT, KIND_DATASET, 0)
+
+# A dataset's record: its key family and generation, its key's check, and
+# the salts its record keys are derived from. `mac` is the MAC it was
+# decoded with; `encode` writes a fresh one.
+pub struct DatasetRecord
+    family: u32
+    generation: u32
+    check: KeyCheck
+    table: KeyTable
+    mac: [32]u8
+
+impl DatasetRecord
+    # The record of a dataset newly given `key`: no entry yet.
+    pub fn new(key: @DatasetKey) -> DatasetRecord
+        DatasetRecord {
+            family: DATASET_FAMILY,
+            generation: DATASET_KEY_GENERATION,
+            check: key.check(),
+            table: KeyTable.new(),
+            mac: [0; 32],
+        }
+
+    # Ok when `key` is the record's key and the record carries its MAC under
+    # it: WrongKey, else Forged.
+    pub fn verify(self: @DatasetRecord, key: @DatasetKey) -> Result<(), RecordRefusal>
+        if not key.opens(@self.check)
+            return Err(RecordRefusal.WrongKey)
+        let bytes: Vec<u8> = self.body()
+        let want: [32]u8 = hmac_sha256(@key.bytes, bytes[0..bytes.len()])
+        if not ct_eq(strview_from_bytes(@want), strview_from_bytes(@self.mac))
+            return Err(RecordRefusal.Forged)
+        Ok(())
+
+    # Add an entry for a load of the key that writes, under `salt`, which the
+    # caller draws from the system's random source; its index. SaltReused
+    # when an entry holds that salt, TableFull past DATASET_MAX_KEYS.
+    pub fn add_load(self: @&DatasetRecord, salt: [16]u8) -> Result<u32, KeyError>
+        let fresh: [u8] = @salt
+        for i in 0..self.table.entries.len()
+            let held: [u8] = @self.table.entries[i].salt
+            if held.eq(@fresh)
+                return Err(KeyError.SaltReused)
+        if self.table.len() >= DATASET_MAX_KEYS
+            return Err(KeyError.TableFull)
+        self.table.add_above(DATASET_INDEX_BIT - 1, self.generation, salt)
+
+    # Keep only the entries `keep` names.
+    pub fn retain(self: @&DatasetRecord, keep: [u32])
+        self.table.retain(keep)
+
+    # The index of the newest entry; None before the first load.
+    pub fn newest(self: @DatasetRecord) -> Option<u32>
+        let n: i64 = self.table.len()
+        if n == 0 then None else Some(self.table.entries[n - 1].index)
+
+    # Record keys under `key` that open every entry.
+    pub fn readers(self: @DatasetRecord, key: @DatasetKey) -> Result<RecordKeys, KeyError>
+        RecordKeys.reader(@key.bytes, self.generation, @self.table)
+
+    # Record keys under `key` that seal under entry `index` and open every entry.
+    pub fn writers(
+        self: @DatasetRecord,
+        key: @DatasetKey,
+        index: u32,
+    ) -> Result<RecordKeys, KeyError>
+        RecordKeys.writer(@key.bytes, self.generation, @self.table, index)
+
+    # The record as the dataset item's value, its MAC under `key`.
+    pub fn encode(self: @DatasetRecord, key: @DatasetKey) -> Vec<u8>
+        var out: Vec<u8> = self.body()
+        let mac: [32]u8 = hmac_sha256(@key.bytes, out[0..out.len()])
+        for i in 0..RECORD_MAC_LEN
+            out.push(mac[i])
+        out
+
+    # Every byte the MAC covers.
+    fn body(self: @DatasetRecord) -> Vec<u8>
+        let count: i64 = self.table.len()
+        var out: Vec<u8> = vec_zeroed<u8>(DATASET_ENTRIES_OFF + count * KEY_ENTRY_SIZE)
+        self.body_into(out[0..out.len()])
+        out
+
+    # The bytes `body` gives, into `bytes`, exactly their length.
+    fn body_into(self: @DatasetRecord, bytes: [u8])
+        let count: i64 = self.table.len()
+        endian_write_u32_le(bytes, DATASET_MAGIC_OFF, DATASET_MAGIC)
+        endian_write_u16_le(bytes, DATASET_VERSION_OFF, DATASET_VERSION)
+        endian_write_u16_le(bytes, DATASET_COUNT_OFF, count as u16)
+        endian_write_u32_le(bytes, DATASET_FAMILY_OFF, self.family)
+        endian_write_u32_le(bytes, DATASET_GENERATION_OFF, self.generation)
+        for i in 0..KEY_CHECK_LEN
+            bytes[DATASET_CHECK_OFF + i] = self.check.mac[i]
+        for i in 0..count
+            let at: i64 = DATASET_ENTRIES_OFF + i * KEY_ENTRY_SIZE
+            let e: @KeyEntry = @self.table.entries[i]
+            endian_write_u32_le(bytes, at, e.index)
+            endian_write_u32_le(bytes, at + KEY_ENTRY_GENERATION_IN, e.generation)
+            for s in 0..SALT_LEN
+                bytes[at + KEY_ENTRY_SALT_IN + s] = e.salt[s]
+
+# The dataset record in `value`. Refuses a wrong magic or version, a
+# length that is not the count's, a count past DATASET_MAX_KEYS, and
+# indices below DATASET_INDEX_BIT or not strictly increasing. Its MAC is
+# kept for `verify`, which needs the key.
+pub fn dataset_record_decode(value: [u8]) -> Result<DatasetRecord, FormatError>
+    if value.len < DATASET_ENTRIES_OFF + RECORD_MAC_LEN
+        return Err(FormatError.Short)
+    if endian_read_u32_le(value, DATASET_MAGIC_OFF) != DATASET_MAGIC
+        return Err(FormatError.BadMagic)
+    let version: u16 = endian_read_u16_le(value, DATASET_VERSION_OFF)
+    if version != DATASET_VERSION
+        return Err(FormatError.BadVersion(version))
+    let count: u16 = endian_read_u16_le(value, DATASET_COUNT_OFF)
+    if count as i64 > DATASET_MAX_KEYS
+        return Err(FormatError.BadCount(count))
+    let end: i64 = DATASET_ENTRIES_OFF + count as i64 * KEY_ENTRY_SIZE
+    if value.len != end + RECORD_MAC_LEN
+        return Err(FormatError.BadLength(value.len as u32))
+    var record: DatasetRecord = DatasetRecord {
+        family: endian_read_u32_le(value, DATASET_FAMILY_OFF),
+        generation: endian_read_u32_le(value, DATASET_GENERATION_OFF),
+        check: KeyCheck { mac: [0; 32] },
+        table: KeyTable.new(),
+        mac: [0; 32],
+    }
+    for i in 0..KEY_CHECK_LEN
+        record.check.mac[i] = value[DATASET_CHECK_OFF + i]
+    for i in 0..RECORD_MAC_LEN
+        record.mac[i] = value[end + i]
+    var last: u32 = DATASET_INDEX_BIT - 1
+    for i in 0..count as i64
+        let at: i64 = DATASET_ENTRIES_OFF + i * KEY_ENTRY_SIZE
+        let index: u32 = endian_read_u32_le(value, at)
+        if index <= last
+            return Err(FormatError.BadKey)
+        last = index
+        var salt: [16]u8 = [0; 16]
+        for s in 0..SALT_LEN
+            salt[s] = value[at + KEY_ENTRY_SALT_IN + s]
+        let generation: u32 = endian_read_u32_le(value, at + KEY_ENTRY_GENERATION_IN)
+        record.table.entries.push(KeyEntry { index: index, generation: generation, salt: salt })
+    Ok(record)
