@@ -136,6 +136,17 @@ pub fn lagging<D: LabelDevice>(devs: [D], txg: u64) -> Vec<bool>
         out.push(behind)
     out
 
+# The txg of the newest state device `d`'s own labels hold; 0 when none
+# verifies or its labels do not read.
+pub fn own_txg<D: LabelDevice>(devs: [D], d: i64) -> u64
+    var scan: RingScan = RingScan.new()
+    match ring_scan<D>(@&devs[d], @&scan)
+        Ok(_) =>
+            match scan.choice()
+                Ok(newest) => newest.txg
+                Err(_) => 0
+        Err(_) => 0
+
 # A bitmap page's believed block and the copy it was loaded from.
 pub struct PageCopy
     from: i64
@@ -156,10 +167,39 @@ fn device_at<D: LabelDevice>(devs: [D], map: @ChunkMap, copy: i64, at: Laddr) ->
     let byte: i64 = block_byte(stripe.block, 1, devs[dev].byte_count())?
     Some(DeviceAt { dev: dev, byte: byte })
 
-# The buffers a resilver compares one block in.
+# What a resilver did: the blocks it read from an up-to-date copy and
+# compared, and the copies it wrote.
+pub struct Resilvered
+    examined: i64
+    copied: i64
+
+# Where to copy the block at `at` from for device `stale`: copy `from`,
+# or when that lies on `stale` itself, the first copy that does not.
+fn source_off<D: LabelDevice>(
+    devs: [D],
+    map: @ChunkMap,
+    stale: i64,
+    from: i64,
+    at: Laddr,
+) -> Option<DeviceAt>
+    match device_at<D>(devs, map, from, at)
+        Some(p) =>
+            if p.dev != stale
+                return Some(p)
+        None => pass
+    for c in 0..map.copies(at)
+        match device_at<D>(devs, map, c, at)
+            Some(p) =>
+                if p.dev != stale
+                    return Some(p)
+            None => pass
+    None
+
+# The buffers a resilver compares one block in, and its counts.
 struct BlockPair
     good: Vec<u8>
     held: Vec<u8>
+    counts: Resilvered
 
 # Rewrite each copy on device `stale` of the block at `at` that holds it
 # differently from copy `from`, or cannot read it. Nothing is written when
@@ -173,16 +213,15 @@ fn resilver_block<D: LabelDevice>(
     at: Laddr,
     pair: @&BlockPair,
 ) -> Result<(), DeviceError>
-    let source: DeviceAt = match device_at<D>(devs, map, from, at)
+    let source: DeviceAt = match source_off<D>(devs, map, stale, from, at)
         Some(p) => p
         None => return Ok(())
     let want: [u8] = pair.good[0..BLOCK_SIZE]
     if devs[source.dev].read_at(source.byte, want).is_err()
         return Ok(())
+    pair.counts.examined += 1
     let have: [u8] = pair.held[0..BLOCK_SIZE]
     for c in 0..map.copies(at)
-        if c == from
-            continue
         let target: DeviceAt = match device_at<D>(devs, map, c, at)
             Some(p) => p
             None => continue
@@ -191,32 +230,39 @@ fn resilver_block<D: LabelDevice>(
         if devs[stale].read_at(target.byte, have).is_ok() and have.eq(@want)
             continue
         devs[stale].write_at(target.byte, want)?
+        pair.counts.copied += 1
     Ok(())
 
-# Bring device `stale` up to `states` and to the bitmap `pages` believed:
-# each block a state holds and each page, as the copy it was read from holds
-# it; then flush it. The blocks are ones the states reach, so nothing else
-# is written there before the next commit frees them.
+# Bring device `stale`, which holds every block written up to group
+# `since`, up to `states` and to the bitmap `pages` believed: each block a
+# state holds written after `since`, each block no Place dates, and each
+# page, as the copy it was read from holds it; then flush it. The blocks are
+# ones the states reach, so nothing else is written there before the next
+# commit frees them. `since` 0 compares every block.
 pub fn resilver<D: LabelDevice>(
     devs: [D],
     map: @ChunkMap,
     stale: i64,
+    since: u64,
     states: [StateRuns],
     pages: [PageCopy],
-) -> Result<(), DeviceError>
+) -> Result<Resilvered, DeviceError>
     var pair: BlockPair = BlockPair {
         good: vec_zeroed<u8>(BLOCK_SIZE),
         held: vec_zeroed<u8>(BLOCK_SIZE),
+        counts: Resilvered { examined: 0, copied: 0 },
     }
     for s in 0..states.len
         let state: @StateRuns = @states[s]
         for r in 0..state.held.runs.len()
             let run: BlockRun = state.held.runs[r]
-            if state.keeps(run.start)
+            let written: u64 = state.held.written[r]
+            if state.keeps(run.start) or (written != 0 and written <= since)
                 continue
             for b in 0..run.count
                 let at: Laddr = Laddr { block: (run.start + b) as u64 }
                 resilver_block<D>(devs, map, stale, state.from, at, @&pair)?
     for page in pages
         resilver_block<D>(devs, map, stale, page.from, page.at, @&pair)?
-    devs[stale].flush()
+    devs[stale].flush()?
+    Ok(pair.counts)

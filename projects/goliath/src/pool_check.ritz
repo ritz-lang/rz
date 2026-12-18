@@ -28,9 +28,9 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import goliath.format { BLOCK_SIZE, LABEL_COUNT }
-import goliath.label { PoolLabel, label_verify }
+import goliath.label { PoolLabel, FEATURE_COMMIT_MARKERS, label_verify }
 import goliath.uberblock { Uberblock }
-import goliath.uberblock_ring { LabelDevice, label_byte, ring_import }
+import goliath.uberblock_ring { DeviceError, LabelDevice, label_byte, ring_import }
 import goliath.chunk_map { ChunkMap, table_of }
 import goliath.tree { NodeStore }
 import goliath.pool_key { MachineKey, PoolKeys, Sealer }
@@ -70,6 +70,7 @@ struct Opened
     uber: Uberblock             # the newest state
     label: PoolLabel            # the first label that verifies
     keys: Option<PoolKeys>      # the readers of a sealed pool
+    present: Vec<bool>          # per device: false for one that is offline
 
 fn check_under<D: LabelDevice + NodeStore>(
     devs: [D],
@@ -89,6 +90,10 @@ fn check_under<D: LabelDevice + NodeStore>(
         node_sealer(@opened.keys),
         space_sealer(@opened.keys),
     )
+    if devs.len > 1 and not opened.present[0]
+        walk.within(1, devs.len)
+    else if devs.len > 1 and not opened.present[devs.len - 1]
+        walk.within(0, devs.len - 1)
     let step: WalkStep = walk.finish()
     for i in 0..step.findings.len()
         findings.push(step.findings[i])
@@ -104,8 +109,18 @@ fn check_open<D: LabelDevice>(
 ) -> Result<Option<Opened>, PoolError>
     pool_devices<D>(devs)?
     var first: Option<PoolLabel> = None
+    var present: Vec<bool> = vec_new<bool>()
     for d in 0..devs.len
-        let found: Option<PoolLabel> = check_labels<D>(@&devs[d], d, findings)?
+        var here: bool = true
+        let found: Option<PoolLabel> = match check_labels<D>(@&devs[d], d, findings)
+            Ok(f) => f
+            Err(why) =>
+                if not offline(why) or devs.len == 1
+                    return Err(why)
+                findings.push(Finding.Absent(d))
+                here = false
+                None
+        present.push(here)
         if first.is_none()
             first = found
     let label: PoolLabel = match first
@@ -122,7 +137,12 @@ fn check_open<D: LabelDevice>(
         Err(why) =>
             findings.push(Finding.NoState(why))
             return Ok(None)
-    let written: i64 = LABEL_COUNT * devs.len
+    var written: i64 = 0
+    for d in 0..devs.len
+        if present[d]
+            written += LABEL_COUNT
+            if (label.incompat & FEATURE_COMMIT_MARKERS) != 0 and uber.markers[d] < uber.txg
+                findings.push(Finding.Behind(d, uber.markers[d], uber.txg))
     if scan.copies() < written
         findings.push(Finding.Copies(scan.copies(), written))
     if uber.bootstrap_count == 0
@@ -139,7 +159,16 @@ fn check_open<D: LabelDevice>(
                     findings.push(Finding.KeyTable(why))
                     return Ok(None)
         None => pass
-    Ok(Some(Opened { uber: uber, label: label, keys: keys }))
+    Ok(Some(Opened { uber: uber, label: label, keys: keys, present: present }))
+
+fn offline(why: PoolError) -> bool
+    match why
+        PoolError.Io(e) =>
+            match e
+                DeviceError.Offline => true
+                _ => false
+        _ => false
+
 
 # `newest` and the states before it whose blocks its space map holds,
 # newest first: as many of the HELD_STATES groups up to `newest` as the
