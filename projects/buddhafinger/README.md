@@ -222,12 +222,17 @@ the monorepo's `ritz1`, else the one on `$PATH`.
   `save_contract` (the cases every `FileStore` passes, generic over a disk
   fixture: Linux runs them in `test_save.ritz`, Harland in
   `bf-save-contract`).
-  `window` (`Canvas`: the editor's frame as a window's RGBA pixels, the
-  grid fitted to the window and rastered by `raster`, and the band of rows
-  each frame changed), `prism` (`EditorWindow`: an editor on a Prism
-  display surface, its keys typed as a terminal would send them and decoded
-  as the console decodes them, each frame committed with its damage, the
-  compositor's Close refused while an edit is unsaved) and `desktop` (the
+  `window` (`TextGrid`: the editor's frame rastered by `raster` into the
+  pixels of an Iris canvas, laid out a row taller than the canvas while
+  one window is open so that its status line can be shown below it, and
+  only the rows each frame changed marked), `editor_app` (`EditorApp`: the
+  editor as an Iris app, a column of the grid canvas, which has the
+  keyboard and Tab, and the status line as text), `iris_keys` and
+  `term_keys` (an iris.ui `Key` as the keys a terminal would send),
+  `prism` (`EditorWindow`: the app on a Prism display surface, its keys
+  named by prism's `iris_key`, the pointer, clipboard and focus driven on
+  the grid, each frame committed with its damaged bands, the compositor's
+  Close refused while an edit is unsaved) and `desktop` (the
   window opened on the display connection prism-session grants on stdin,
   with Harland's saves; nothing when stdin is a terminal).
 - `src/main.ritz`: the `buddhafinger` binary, `platform/linux`'s `run_editor`

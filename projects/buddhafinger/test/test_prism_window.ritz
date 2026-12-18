@@ -9,7 +9,7 @@ import ritzlib.fd { Pipe, pipe }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { span_from_ptr, span_from_vec }
+import ritzlib.span { Span, span_from_ptr, span_from_vec }
 import ritzlib.string { String }
 import ritzlib.strview { StrView, strview_from_bytes }
 import ritzlib.testlib { buf_eq }
@@ -28,9 +28,11 @@ import core.pointer { WHEEL_LINES }
 import core.screen { Size }
 import platform.harland { HarlandArgs, harland_args }
 import platform.desktop { run_granted_window }
-import platform.prism { EditorWindow, WindowEnd }
+import iris.ui.testui { BlockGlyphs }
+import platform.editor_app { EditorApp }
+import platform.prism { EditorWindow, WindowEnd, editor_theme }
 import platform.raster { Palette }
-import platform.window { Band, Canvas, grid_for }
+import platform.window { TextGrid, grid_for }
 import test.support.display {
     FakeDisplay, clipboard_ready, clipboard_send, close_request, configure, focus, left_drag_to,
     pointer_enter, pointer_leave, pointer_up, press, release, shift_tap, tap, wheel_at,
@@ -67,18 +69,21 @@ impl FileStore for NoFiles
     fn journal_remove(self: @&NoFiles, path: StrView) -> Result<(), JournalError>
         Ok(())
 
+# An editor with no files in a window on the fake display.
+type Win = EditorWindow<FakeDisplay, NoFiles, BlockGlyphs>
+
 # `ed` in a W x H window drawing in `face`.
-fn window(face: Face, ed: Editor) -> EditorWindow<FakeDisplay, NoFiles>
+fn window(face: Face, ed: Editor) -> Win
     windowed(face, ed, FakeDisplay.new(W, H))
 
 # `ed` on `display`, drawing in `face`.
-fn windowed(face: Face, ed: Editor, display: FakeDisplay) -> EditorWindow<FakeDisplay, NoFiles>
-    let canvas: Canvas = Canvas.new(face, Palette.dark(), 1, 1)
-    EditorWindow.new(display, canvas, ed, NoFiles { saves: 0 })
+fn windowed(face: Face, ed: Editor, display: FakeDisplay) -> Win
+    let app: EditorApp<NoFiles> = EditorApp.new(ed, NoFiles { saves: 0 }, face, Palette.dark())
+    EditorWindow.new(display, app, BlockGlyphs.new(), editor_theme(face, Palette.dark()))
 
 # The events queued, then the frame they leave, the compositor done with it
 # at once.
-fn settle(win: @&EditorWindow<FakeDisplay, NoFiles>)
+fn settle(win: @&Win)
     win.drain()
     let _end = win.present()
     win.display.release()
@@ -127,7 +132,7 @@ fn pixel_y(face: Face, row: i64) -> i64
     row * face.cell_h() + face.cell_h() / 2
 
 # Enter, the left button pressed and released at cell (row, col).
-fn click(win: @&EditorWindow<FakeDisplay, NoFiles>, face: Face, row: i64, col: i64)
+fn click_cell(win: @&Win, face: Face, row: i64, col: i64)
     win.display.push(pointer_enter())
     win.display.push(left_drag_to(pixel_x(face, col), pixel_y(face, row)))
     win.display.push(pointer_up(pixel_x(face, col), pixel_y(face, row)))
@@ -150,7 +155,7 @@ fn test_window_a_click_moves_the_caret_to_the_cell() -> i32
     let face: Face = font.face(FACE_PX)
     var win = window(face, editor_open("note.txt", "abc\ndef\nghi\njkl\n".as_bytes()))
     let _first = win.present()
-    click(@&win, face, 2, TEXT_COL + 1)
+    click_cell(@&win, face, 2, TEXT_COL + 1)
     assert at(win.editor(), 2, 1), "the `h` of ghi"
     assert win.editor().mode == Mode.Normal, "a click selects nothing"
     0
@@ -194,12 +199,13 @@ fn test_window_a_click_commits_the_rows_it_changed() -> i32
     var win = window(face, editor_open("note.txt", "abc\ndef\nghi\njkl\n".as_bytes()))
     let _first = win.present()
     win.display.release()
-    click(@&win, face, 2, TEXT_COL)
+    click_cell(@&win, face, 2, TEXT_COL)
     assert win.present().is_none(), "the display is there"
     assert win.display.commits() == 2, "a second commit"
     assert win.display.damage_top(1) == 0, "from the row the caret left"
-    assert win.display.damage_height(1) >= 3 * face.cell_h(), "to the row it went to"
-    assert win.display.damage_height(1) < H as i64, "not the whole surface"
+    assert win.display.damage_height(1) == face.cell_h(), "the row the caret left, apart"
+    let went_to: i64 = 3 * face.cell_h()
+    assert win.display.damage_bottom(1) >= went_to, "to the row it went to, and the status line"
     0
 
 [[test]]
@@ -243,7 +249,8 @@ fn test_canvas_cell_at_names_the_cell_under_a_pixel_and_none_past_the_grid() -> 
     var font: MonoFont = repo_font()
     let face: Face = font.face(FACE_PX)
     let width: i64 = 12 * face.cell_w() + 3
-    let canvas: Canvas = Canvas.new(face, Palette.dark(), width, 5 * face.cell_h() + 3)
+    var canvas: TextGrid = TextGrid.new(face, Palette.dark())
+    canvas.resize(width, 5 * face.cell_h() + 3)
     match canvas.cell_at(2 * face.cell_w(), 3 * face.cell_h() + face.cell_h() - 1)
         Some(cell) =>
             assert cell.row == 3 and cell.col == 2, "a cell's first column and last row of pixels"
@@ -263,7 +270,7 @@ fn test_canvas_cell_at_names_the_cell_under_a_pixel_and_none_past_the_grid() -> 
 [[test]]
 fn test_canvas_holds_a_size_from_the_display_to_its_bounds() -> i32
     var font: MonoFont = repo_font()
-    var canvas: Canvas = Canvas.new(font.face(FACE_PX), Palette.dark(), 1, 1)
+    var canvas: TextGrid = TextGrid.new(font.face(FACE_PX), Palette.dark())
     canvas.resize(1 << 40, 2)
     assert canvas.width() == 16384, "no wider than the widest frame"
     assert canvas.height() == 2, "the height as given"
@@ -338,11 +345,14 @@ fn test_window_configure_resizes_acks_and_redraws_everything() -> i32
     win.display.push(configure(600, 300, 7))
     win.drain()
     assert win.display.acked() == 7, "the Configure is acknowledged"
-    assert win.canvas().width() == 600 and win.canvas().height() == 300, "the frame fits the surface"
+    assert win.width() == 600 and win.height() == 300, "the frame fits the surface"
     let _second = win.present()
     assert win.display.damaged(1, 0, 600, 300), "all of the new surface"
-    let grid: Size = win.canvas().grid_size()
-    assert grid.rows as i64 == 300 / face.cell_h(), "the editor's rows fit"
+    let canvas: @TextGrid = win.app().grid()
+    assert canvas.width() == 600, "the grid canvas is as wide as the surface"
+    assert canvas.height() < 300, "the status line is below it"
+    let rows: i64 = canvas.grid_size().rows as i64
+    assert rows == canvas.height() / face.cell_h(), "the editor's rows fit"
     0
 
 [[test]]
@@ -400,7 +410,7 @@ fn test_window_losing_and_regaining_focus_repaints_only_the_caret_row() -> i32
 # ============================================================================
 
 [[test_helper]]
-fn titled(win: @EditorWindow<FakeDisplay, NoFiles>, count: i64, last: StrView)
+fn titled(win: @Win, count: i64, last: StrView)
     let titles: @Vec<String> = win.display.titles()
     assert titles.len() == count
     assert titles[count - 1].eq(last)
@@ -427,7 +437,7 @@ fn test_window_title_names_the_file_and_marks_it_modified() -> i32
     titled(@win, 2, "note.txt + - buddhafinger")
     win.display.push(tap(KeyCode.Enter))
     settle(@&win)
-    assert win.files.saves == 1, ":w saved"
+    assert win.app().files().saves == 1, ":w saved"
     titled(@win, 3, "note.txt - buddhafinger")
     0
 
@@ -465,20 +475,19 @@ fn test_window_title_of_a_new_buffer_says_no_name() -> i32
 
 const SCRIBBLE: u8 = 0xA5
 
-# True when slot `k` of the window's display holds the canvas's frame, row
+# True when slot `k` of the window's display holds the window's frame, row
 # for row.
-fn slot_is_canvas(win: @EditorWindow<FakeDisplay, NoFiles>, k: i64) -> bool
-    let canvas: @Canvas = win.canvas()
-    let row: i64 = row_bytes(canvas.width())
-    let frame = canvas.pixels()
-    for y in 0..canvas.height()
+fn slot_is_canvas(win: @Win, k: i64) -> bool
+    let row: i64 = row_bytes(win.width())
+    let frame: Span<u8> = win.frame()
+    for y in 0..win.height()
         let want = frame.slice(y * row, (y + 1) * row)
         if not buf_eq(win.display.slot_row(k, y), want)
             return false
     true
 
 # True when every byte of row `y` of slot `k` is SCRIBBLE.
-fn row_untouched(win: @EditorWindow<FakeDisplay, NoFiles>, k: i64, y: i64) -> bool
+fn row_untouched(win: @Win, k: i64, y: i64) -> bool
     for b in win.display.slot_row(k, y)
         if b != SCRIBBLE
             return false
@@ -604,7 +613,7 @@ fn test_run_granted_window_without_a_grant_leaves_the_editor_to_the_console() ->
 
 # `"+` typed (Shift+Quote, Shift+Equals): the clipboard register named
 # for the next command.
-fn name_clipboard(win: @&EditorWindow<FakeDisplay, NoFiles>)
+fn name_clipboard(win: @&Win)
     win.display.push(shift_tap(KeyCode.Quote))
     win.display.push(shift_tap(KeyCode.Equals))
 
