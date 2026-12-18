@@ -1,0 +1,145 @@
+# prismd/clipboard: who owns the selection, and in which mime types.
+#
+# prismd holds no clipboard bytes, only the connection whose Offer is the
+# selection and the types it listed. Only the client with the keyboard
+# focus may offer or receive (clip_holder), so a client in the background
+# can neither read the clipboard nor replace it. The owner's connection going clears it.
+# Each mime type's name is kept once, for prismd's life: the messages that
+# carry one wait in an outbox after the frame that named it is gone.
+
+import ritzlib.cap { CapHandle, ChannelPair, channel_create, CAP_RIGHT_RECV, CAP_RIGHT_SEND }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { close }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import api.display_protocol { ClipRefusal }
+
+# The most distinct mime types prismd keeps names for, across every offer.
+pub const MAX_KNOWN_MIMES: i64 = 64
+
+# Why an Offer was not taken.
+pub enum OfferRefusal
+    NotFocused                  # the offering client does not hold the keyboard focus
+    TooManyMimes                # it names a type past MAX_KNOWN_MIMES distinct ones
+
+# The owner a Receive goes to, and the mime type as prismd keeps it: the
+# view outlives the asker's frame, for the messages queued with it.
+pub struct ClipGrant
+    owner: u32
+    mime: StrView
+
+# The selection: its owner and the mime types it offered.
+pub struct Selection
+    owner: Option<u32>          # the owner's connection; None when empty
+    offered: Vec<i64>           # indexes into `known`
+    known: Vec<String>          # every mime type named so far; never shrinks
+
+impl Selection
+    # An empty clipboard.
+    pub fn new() -> Selection
+        Selection { owner: None, offered: vec_new<i64>(), known: vec_new<String>() }
+
+    # The owner's connection; None when the clipboard is empty.
+    pub fn owner(self: @Selection) -> Option<u32>
+        self.owner
+
+    # Make `conn`'s offer of `mimes` the selection, when `conn` holds the
+    # keyboard focus (`focused`). The owner it replaced, when that is
+    # another connection, to be told it lost the selection.
+    pub fn offer(
+        self: @&Selection, conn: u32, focused: Option<u32>, mimes: @Vec<StrView>
+    ) -> Result<Option<u32>, OfferRefusal>
+        if not holds(conn, focused)
+            return Err(OfferRefusal.NotFocused)
+        var offered: Vec<i64> = vec_new<i64>()
+        for m in mimes
+            match self.intern(m)
+                Some(i) => offered.push(i)
+                None => return Err(OfferRefusal.TooManyMimes)
+        let replaced: Option<u32> = match self.owner
+            Some(old) => if old == conn then None else Some(old)
+            None => None
+        self.offered = offered
+        self.owner = Some(conn)
+        Ok(replaced)
+
+    # The owner to ask for the selection as `mime`, for `conn` when it holds
+    # the keyboard focus (`focused`).
+    pub fn receive(
+        self: @Selection, conn: u32, focused: Option<u32>, mime: StrView
+    ) -> Result<ClipGrant, ClipRefusal>
+        if not holds(conn, focused)
+            return Err(ClipRefusal.NotFocused)
+        let owner: u32 = match self.owner
+            Some(o) => o
+            None => return Err(ClipRefusal.Empty)
+        for i in self.offered
+            if self.known[i].eq(mime)
+                return Ok(ClipGrant { owner: owner, mime: self.known[i].as_view() })
+        Err(ClipRefusal.NoSuchMime)
+
+    # Clear the selection when `conn` owns it, as its connection goes. True
+    # when it did.
+    pub fn forget(self: @&Selection, conn: u32) -> bool
+        match self.owner
+            Some(o) =>
+                if o != conn
+                    return false
+                self.owner = None
+                self.offered.clear()
+                true
+            None => false
+
+    # The index `mime` is kept under, added when new; None when the table
+    # is full.
+    fn intern(self: @&Selection, mime: StrView) -> Option<i64>
+        for i in 0..self.known.len()
+            if self.known[i].eq(mime)
+                return Some(i)
+        if self.known.len() >= MAX_KNOWN_MIMES
+            return None
+        self.known.push(string_from(mime))
+        Some(self.known.len() - 1)
+
+# The connection that may use the clipboard: the one holding the keyboard
+# focus (`focused`) when it is also the one the user last gave input to
+# (`chosen`: a key, a press, the WM's focus). A surface takes the focus when
+# it is made, so the focus alone is not the user's choice. None while the
+# secure layer is up (`secure`).
+pub fn clip_holder(focused: Option<u32>, chosen: Option<u32>, secure: bool) -> Option<u32>
+    if secure
+        return None
+    let f: u32 = focused?
+    let c: u32 = chosen?
+    if f == c then Some(f) else None
+
+fn holds(conn: u32, focused: Option<u32>) -> bool
+    match focused
+        Some(f) => f == conn
+        None => false
+
+# A transfer channel's ends, as they landed in each client's table.
+pub struct TransferEnds
+    owner: u64                  # send-only, for the owner to write on
+    asker: u64                  # receive-only, for the asker to read from
+
+# A new channel with one end granted to `owner_pid` to send on and the
+# other to `asker_pid` to receive on; prismd keeps neither.
+pub fn open_transfer(owner_pid: u32, asker_pid: u32) -> Result<TransferEnds, Errno>
+    let pair: ChannelPair = channel_create()?
+    defer close_ends(@pair)
+    let owner: CapHandle = pair.endpoint_a.grant(owner_pid, CAP_RIGHT_SEND)?
+    let asker: CapHandle = match pair.endpoint_b.grant(asker_pid, CAP_RIGHT_RECV)
+        Ok(h) => h
+        Err(e) =>
+            let _ = pair.endpoint_a.revoke()
+            return Err(e)
+    Ok(TransferEnds { owner: owner.packed(), asker: asker.packed() })
+
+fn close_ends(pair: @ChannelPair)
+    let _ = close(@pair.endpoint_a)
+    let _ = close(@pair.endpoint_b)

@@ -1,0 +1,166 @@
+# api/clipboard: copy and paste between Prism clients.
+#
+# The selection's bytes never pass through prismd (docs/ARCHITECTURE_V2.md,
+# "The clipboard"). A client copies with DisplayClient.offer and keeps the
+# bytes; it pastes with DisplayClient.request. prismd then hands the owner a
+# SendSelection, answered with clipboard_write, and the asker a
+# ReceiveReady, answered with clipboard_read: the two ends of one channel.
+#
+# On that channel the owner sends the bytes as MSG_CLIP_DATA messages, each
+# payload a run of them, then one empty MSG_CLIP_END, and closes its end.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.ipc { Message, MSG_MAX_PAYLOAD, close, recv_within, send }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms, sleep_ms }
+
+import api.display_protocol { ClipRefusal }
+
+# The mime type of plain text, the type every text widget offers.
+pub const MIME_TEXT: StrView = "text/plain;charset=utf-8"
+
+# The channel message types of a transfer.
+pub const MSG_CLIP_DATA: u32 = 0x5043
+pub const MSG_CLIP_END: u32 = 0x5045
+
+# The most bytes one transfer carries.
+pub const MAX_CLIP_BYTES: i64 = 16777216
+
+# How long either side waits on the other before calling it stalled.
+pub const CLIP_PATIENCE_MS: i64 = 2000
+
+# How long a whole transfer may take, however steadily the bytes trickle.
+pub const CLIP_DEADLINE_MS: i64 = 10000
+
+# Why a copy or paste failed.
+pub enum ClipError
+    Refused(ClipRefusal)        # prismd refused the Receive
+    TooLarge                    # the owner sent more than MAX_CLIP_BYTES
+    Stalled                     # the other side went quiet, or past CLIP_DEADLINE_MS
+    Broken                      # the owner closed its end before MSG_CLIP_END
+    Malformed(u32)              # a message of another type on the transfer channel
+    Channel(Errno)              # the channel refused a send or receive
+
+impl ClipError
+    # What went wrong, for a log line.
+    pub fn describe(self: ClipError) -> StrView
+        match self
+            Refused(_) => "prismd refused the paste"
+            TooLarge => "the selection is over 16 MiB"
+            Stalled => "the other side stopped answering"
+            Broken => "the owner closed before the end"
+            Malformed(_) => "a foreign message on the clipboard channel"
+            Channel(_) => "the clipboard channel failed"
+
+# A transfer being read: the bytes so far, until the end arrives.
+pub struct Incoming
+    bytes: String
+    done: bool
+
+impl Incoming
+    # Nothing read yet.
+    pub fn new() -> Incoming
+        Incoming { bytes: string_new(), done: false }
+
+    # Take one message of `len` payload bytes. Ok(true) once it is the end.
+    pub fn take(self: @&Incoming, msg: @Message, len: i64) -> Result<bool, ClipError>
+        if self.done
+            return Err(ClipError.Malformed(msg.msg_type()))
+        if msg.msg_type() == MSG_CLIP_END
+            self.done = true
+            return Ok(true)
+        if msg.msg_type() != MSG_CLIP_DATA
+            return Err(ClipError.Malformed(msg.msg_type()))
+        let n: i64 = if len < 0 then 0 else if len > MSG_MAX_PAYLOAD then MSG_MAX_PAYLOAD else len
+        if self.bytes.len() > MAX_CLIP_BYTES - n
+            return Err(ClipError.TooLarge)
+        let payload: [u8] = @msg.payload
+        if not self.bytes.push_bytes(payload[0..n])
+            return Err(ClipError.Channel(Errno.NoMem))
+        Ok(false)
+
+    # The bytes read; empty until the end arrived.
+    pub fn finish(self: Incoming) -> Result<String, ClipError>
+        if not self.done
+            return Err(ClipError.Broken)
+        Ok(self.bytes)
+
+# The messages that carry `data`, the end included.
+pub fn clip_messages(data: [u8]) -> Result<Vec<Message>, ClipError>
+    if data.len > MAX_CLIP_BYTES
+        return Err(ClipError.TooLarge)
+    var out: Vec<Message> = vec_new<Message>()
+    var at: i64 = 0
+    while at < data.len
+        let n: i64 = if data.len - at > MSG_MAX_PAYLOAD then MSG_MAX_PAYLOAD else data.len - at
+        var msg: Message = Message.new(MSG_CLIP_DATA)
+        for i in 0..n
+            msg.payload[i] = data[at + i]
+        msg.set_payload_len(n)
+        out.push(msg)
+        at += n
+    out.push(Message.new(MSG_CLIP_END))
+    Ok(out)
+
+# Answer a SendSelection: write `data` on its `channel`, then close it.
+pub fn clipboard_write(channel: u64, data: [u8]) -> Result<(), ClipError>
+    let end: CapHandle = CapHandle.from_packed(channel)
+    let sent: Result<(), ClipError> = write_all(@end, data)
+    let _ = close(@end)
+    sent
+
+# Answer a ReceiveReady: the selection's bytes, read from its `channel` to
+# the end. Closes the channel either way.
+pub fn clipboard_read(channel: u64) -> Result<String, ClipError>
+    let end: CapHandle = CapHandle.from_packed(channel)
+    let got: Result<String, ClipError> = read_all(@end)
+    let _ = close(@end)
+    got
+
+fn write_all(end: @CapHandle, data: [u8]) -> Result<(), ClipError>
+    let msgs: Vec<Message> = clip_messages(data)?
+    let start: Instant = Instant.now()
+    for i in 0..msgs.len()
+        if start.elapsed().as_millis() >= CLIP_DEADLINE_MS
+            return Err(ClipError.Stalled)
+        send_patiently(end, @msgs[i])?
+    Ok(())
+
+# Send `msg`, waiting out a full queue for at most CLIP_PATIENCE_MS.
+fn send_patiently(end: @CapHandle, msg: @Message) -> Result<(), ClipError>
+    let start: Instant = Instant.now()
+    loop
+        let e: Errno = match send(end, msg)
+            Ok(_) => return Ok(())
+            Err(e) => e
+        match e
+            Again => pass
+            _ => return Err(ClipError.Channel(e))
+        if start.elapsed().as_millis() >= CLIP_PATIENCE_MS
+            return Err(ClipError.Stalled)
+        sleep_ms(1)
+
+fn read_all(end: @CapHandle) -> Result<String, ClipError>
+    var incoming: Incoming = Incoming.new()
+    var msg: Message = Message.new(0)
+    let start: Instant = Instant.now()
+    loop
+        if start.elapsed().as_millis() >= CLIP_DEADLINE_MS
+            return Err(ClipError.Stalled)
+        match recv_within(end, @&msg, duration_ms(CLIP_PATIENCE_MS))
+            Ok(got) =>
+                if incoming.take(@msg, got.len())?
+                    return incoming.finish()
+            Err(e) => return Err(read_failure(e))
+
+# What a refused receive on the transfer channel means.
+pub fn read_failure(e: Errno) -> ClipError
+    match e
+        TimedOut => ClipError.Stalled
+        Pipe => ClipError.Broken
+        _ => ClipError.Channel(e)

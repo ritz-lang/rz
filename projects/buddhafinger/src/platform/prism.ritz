@@ -24,7 +24,7 @@
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.option { Option }
-import ritzlib.span { Span, span_from_vec }
+import ritzlib.span { Span, span_from_strview, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms }
@@ -36,6 +36,7 @@ import prism.term.display {
 import prism.types.rect { Rect }
 
 import core.editor { Editor, handle_key, handle_timeout }
+import core.registers { Register }
 import core.files { FileStore }
 import core.mappings { MAP_TIMEOUT_MS }
 import core.pointer { Button, PointerAt, PointerKind, handle_pointer }
@@ -76,6 +77,7 @@ pub struct EditorWindow<D: DisplayPort, F: FileStore>
     stale: bool                 # an event may have changed what the editor shows
     keyed_at: Instant           # when the last key arrived, for a pending mapping
     held: PointerButtons        # the buttons down at the last pointer sample
+    owns_clipboard: bool        # "+ is the selection, offered and not yet replaced
 
 impl<D: DisplayPort, F: FileStore> EditorWindow<D, F>
     # `ed` on `display`'s configured surface, drawn on `canvas`, which is
@@ -94,6 +96,7 @@ impl<D: DisplayPort, F: FileStore> EditorWindow<D, F>
             stale: true,
             keyed_at: Instant.now(),
             held: PointerButtons.none(),
+            owns_clipboard: false,
         }
         let size = window.display.size()
         window.fit(size.width as i64, size.height as i64)
@@ -120,13 +123,37 @@ impl<D: DisplayPort, F: FileStore> EditorWindow<D, F>
             DisplayEvent.Close =>
                 self.display.ack_close()
                 self.ed.close_request()
-            DisplayEvent.Focus(held) => self.canvas.set_focused(held)
+            DisplayEvent.Focus(held) =>
+                self.canvas.set_focused(held)
+                if held and not self.owns_clipboard
+                    self.display.request_text()
             DisplayEvent.Pointer(p) =>
                 match p
                     PointerInput.Sample(at) => self.sample(at)
                     PointerInput.Enter | PointerInput.Leave => pass
             DisplayEvent.FrameCallback(_) => pass
             DisplayEvent.BufferRelease(_) => pass
+            DisplayEvent.ClipboardSend(channel) => self.send_clipboard(channel)
+            DisplayEvent.ClipboardReady(channel) => self.take_clipboard(channel)
+            DisplayEvent.ClipboardRefused(_) => pass
+            DisplayEvent.ClipboardLost =>
+                self.owns_clipboard = false
+        if self.ed.take_clipboard_offer()
+            self.display.offer_text()
+            self.owns_clipboard = true
+
+    # Another program pastes: write it the clipboard register.
+    fn send_clipboard(self: @&EditorWindow<D, F>, channel: u64)
+        let reg: Register = self.ed.clipboard()
+        match self.display.send_text(channel, reg.view().as_strview())
+            Ok(_) => pass
+            Err(e) => eprint("buddhafinger: copy: {e.describe()}\n")
+
+    # What another program copied, asked for on focus, becomes "+.
+    fn take_clipboard(self: @&EditorWindow<D, F>, channel: u64)
+        match self.display.receive_text(channel)
+            Ok(text) => self.ed.set_clipboard(span_from_strview(text.as_view()))
+            Err(e) => eprint("buddhafinger: paste: {e.describe()}\n")
 
     # Apply every event the display has.
     pub fn drain(self: @&EditorWindow<D, F>)

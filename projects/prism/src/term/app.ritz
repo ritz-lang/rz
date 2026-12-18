@@ -14,7 +14,7 @@
 
 import ritzlib.keyflags { KeyTransition }
 import ritzlib.option { Option }
-import ritzlib.span { Span, span_from_vec }
+import ritzlib.span { Span, span_from_strview, span_from_vec }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
@@ -25,6 +25,7 @@ import term.control { ControlPort, RelayError }
 import term.display {
     Buffer, DisplayPort, DisplayEvent, KeyInput,
 }
+import protocol.event { KeyCode }
 import term.font { Face, ScreenFaces, px_for }
 import term.render { Paint, Renderer, Surface, Theme }
 import term.screen { Cells }
@@ -56,6 +57,7 @@ pub struct TermApp
     zoom: Zoom
     width: u32              # the surface's last size, for re-laying the grid on a zoom
     height: u32
+    copied: Option<String>  # the text this terminal offered, until another offer replaces it
 
 impl TermApp
     # A terminal for `terminal`, its grid `cols` by `rows` on a surface
@@ -72,6 +74,7 @@ impl TermApp
             zoom: Zoom.new(),
             width: width,
             height: 0,
+            copied: None,
         }
 
     # The face the terminal draws with.
@@ -231,6 +234,60 @@ pub fn relay<C: ControlPort>(app: @&TermApp, control: @&C) -> i64
             Err(e) => app.report_unsent(text, e)
     sent
 
+# The terminal's clipboard keys.
+enum ClipKey
+    Copy                    # Ctrl+Shift+C: the text on screen becomes the selection
+    Paste                   # Ctrl+Shift+V: the selection is typed into the pty
+
+# The clipboard key `key` presses, or None. Only the press acts; its
+# release and repeats are swallowed too, so the shell never sees them.
+fn clip_key(key: @KeyInput) -> Option<ClipKey>
+    if not key.mods.ctrl or not key.mods.shift or key.mods.alt or key.mods.meta
+        return None
+    match key.code
+        KeyCode.C => Some(ClipKey.Copy)
+        KeyCode.V => Some(ClipKey.Paste)
+        _ => None
+
+# Act on a clipboard key. True when the screen changed.
+fn clip_press<D: DisplayPort>(app: @&TermApp, display: @&D, key: @KeyInput, action: ClipKey) -> bool
+    if not key.pressed or key.repeat
+        return false
+    match action
+        ClipKey.Copy =>
+            app.copied = Some(app.cells.shown_text())
+            display.offer_text()
+            false
+        ClipKey.Paste =>
+            match @app.copied
+                Some(t) =>
+                    # The selection is this terminal's own: prismd would ask
+                    # this loop to write it while the same loop waits to read.
+                    app.cells.scroll(ScrollKey.Bottom)
+                    app.terminal.write(span_from_strview(t.as_view()))
+                None =>
+                    display.request_text()
+                    false
+
+# Write the copied text on `channel`, the empty text when there is none.
+fn clip_send<D: DisplayPort>(app: @TermApp, display: @&D, channel: u64)
+    let text: StrView = match @app.copied
+        Some(t) => t.as_view()
+        None => ""
+    match display.send_text(channel, text)
+        Ok(_) => pass
+        Err(e) => eprint("prismterm: copy: {e.describe()}\n")
+
+# Type the selection read from `channel` into the pty. True when it was.
+fn clip_paste<D: DisplayPort>(app: @&TermApp, display: @&D, channel: u64) -> bool
+    match display.receive_text(channel)
+        Ok(text) =>
+            app.cells.scroll(ScrollKey.Bottom)
+            app.terminal.write(span_from_strview(text.as_view()))
+        Err(e) =>
+            eprint("prismterm: paste: {e.describe()}\n")
+            false
+
 # What happened to the key: a release, the device's repeat, or a press.
 fn key_action(key: @KeyInput) -> KeyTransition
     if not key.pressed
@@ -270,11 +327,24 @@ pub fn handle<D: DisplayPort>(app: @&TermApp, display: @&D, event: DisplayEvent)
             app.configure(c.width, c.height)
             display.ack_configure(c.serial)
             true
-        DisplayEvent.Key(k) => app.key(k)
+        DisplayEvent.Key(k) =>
+            match clip_key(@k)
+                Some(action) => clip_press(app, display, @k, action)
+                None => app.key(k)
         DisplayEvent.Focus(_) => false
         DisplayEvent.Pointer(_) => false
         DisplayEvent.FrameCallback(_) => false
         DisplayEvent.BufferRelease(_) => false
+        DisplayEvent.ClipboardSend(channel) =>
+            clip_send(app, display, channel)
+            false
+        DisplayEvent.ClipboardReady(channel) => clip_paste(app, display, channel)
+        DisplayEvent.ClipboardRefused(_) =>
+            eprint("prismterm: paste refused\n")
+            false
+        DisplayEvent.ClipboardLost =>
+            app.copied = None
+            false
         DisplayEvent.Close =>
             app.running = false
             false
