@@ -100,6 +100,7 @@ The dispatch table gets a per-syscall flag, `SYS_LOCAL`. On the BSP every syscal
 | CapInfo, CapCheck, CapDerive | its own cap table |
 | Mmap, Munmap | its own PML4, and frames from its CPU's cache. Only the CPU the process is on loads that PML4 (§3) |
 | DebugPrint | `klog_lock` |
+| Poll (7) | it parks on its own wait set on its home, woken there by the CAS of §4 (a watched pty or pipe change, console input, its deadline on that CPU's tick). Its readiness check reads BSP-owned rows (pipes, ptys, the console's line discipline), so `poll_check` forwards that check alone, once per look, and comes home to park. A change on a pty it does not list wakes nothing (`waitset_pty_changed`) |
 | GetRandom (232) | its CPU's own CSPRNG state and the caller's own buffer (#5121) |
 | ClockGettime, every id but CLOCK_REALTIME | the TSC (`time_ns`), which every CPU already reads. The frequency word is published before APs run user code. CLOCK_REALTIME stays forwarded: it reads the wall-clock pair in the inventory above, and only the BSP writes that pair |
 | Smp (254) | the #4192 self-test barrier. Every CPU is spinning in that handler, the BSP included, so a forwarded call would never be served (the survey's point 1) |

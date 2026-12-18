@@ -950,6 +950,22 @@ spread_ok() {
     return 1
 }
 
+# pty_poll_ok NAME: pass only if indium's /test/pty_poll_test reported
+# PASS with an AP to home its poller on (syscall/runtime/poll.ritz): the
+# poller of pty B stayed parked on its home CPU, unwoken, through a flood
+# of writes on pty A, and pty B's line woke it there.
+pty_poll_ok() {
+    local want="the pty B poller slept on its home"
+    [ "$SMP_NCPUS" -ge 2 ] || want="one CPU, no AP to home a poller on"
+    if grep -aq "\[pty_poll_test\] PASS: .*$want" "$WORK/$1.log"; then
+        echo "PASS ($1): pty_poll_test: $want"
+        return 0
+    fi
+    grep -a "\[pty_poll_test\]" "$WORK/$1.log" | head -5
+    echo "FAIL ($1): pty_poll_test did not report PASS ($want)"
+    return 1
+}
+
 # tmp_ok NAME [rebooted]: pass only if indium's tmp_test passed:
 # TMPDIR=/tmp, /tmp a 01777 directory, and a file written, read, listed,
 # removed and renamed there. With `rebooted` (a second boot of the same
@@ -1278,6 +1294,7 @@ if [ "$MODE" = kvm ]; then
     persist_home_ok kvm || rc=1
     sys_ok kvm || rc=1
     spread_ok kvm || rc=1
+    pty_poll_ok kvm || rc=1
     stat_ok kvm || rc=1
     boot kvm-reboot "$WORK/esp-native" ",disable-legacy=on,queue-size=1024" \
         "${KVM_STORAGE[@]}" || rc=1
@@ -1310,6 +1327,7 @@ if [ "$BOOT_NATIVE" = 1 ]; then
     persist_home_ok native || rc=1
     sys_ok native || rc=1
     spread_ok native || rc=1
+    pty_poll_ok native || rc=1
     boot_tests_passed native || rc=1
     entropy_source_ok native || rc=1
     wall_clock native || rc=1

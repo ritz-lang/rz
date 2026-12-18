@@ -280,6 +280,12 @@ SYS_OK = r"[test] sys_test ... [sys_test] PASS: /sys proc, klog, stat, cpu, mem,
 # indium's spread_test: six busy loops homed over every started CPU, each
 # killed where it ran (harland docs/SMP_USER.md §5).
 SPREAD_OK = r"[test] spread_test ... [spread_test] PASS: 6 loops on 4 CPUs\nPASS (exit=0)\n"
+# indium's pty_poll_test: the pty B poller slept on its AP through pty A's
+# output (harland syscall/runtime/poll.ritz).
+PTY_POLL_OK = (r"[test] pty_poll_test ... [pty_poll_test] PASS: 400 writes on pty A, the pty B poller"
+               r" slept on its home\nPASS (exit=0)\n")
+PTY_POLL_ONE_CPU = (r"[test] pty_poll_test ... [pty_poll_test] PASS: one CPU, no AP to home a poller on"
+                    r"\nPASS (exit=0)\n")
 # The native boot's virtio-blk is modern-only and offers 1024-entry queues;
 # the driver must take the MMIO transport and cap the queue.
 BLK_MODERN = r"[virtio-blk] Device 0 initialized (64 MB, modern, queue 256)\n"
@@ -368,7 +374,7 @@ RING_DUMP_END = r"\n=== END RING BUFFER ===\n"
 # dump repeating it.
 RING_OK = (KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_START
            + KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_END)
-PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + SUITE_PASSED + INIT_EXIT
+PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + PTY_POLL_OK + SUITE_PASSED + INIT_EXIT
 
 
 @pytest.fixture
@@ -656,7 +662,7 @@ def test_busy_children_coarsely_paired_by_load_pass(tree):
     serial = (RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + TIMER_OK
               + BUSY_PAIRED_9
               + SCHED_OK
-              + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK
+              + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + PTY_POLL_OK
               + SUITE_PASSED + INIT_EXIT)
     r = _run(tree, serial)
     assert r.returncode == 0, r.stdout + r.stderr
@@ -799,9 +805,11 @@ def test_every_ap_must_see_the_unmap(tree, tlb, verdict):
 def test_one_cpu_must_say_it_has_no_ap_to_ping(tree, line, rc):
     """At -smp 1 there is no AP: the kernel says so, and silence fails. Nor
     does it run the SMP syscall-stack self-test (init_smp needs an AP)."""
-    r = _run(tree, PASSED.replace(SMP_OK, line), env_extra={"QEMU_SMP": "1"})
+    log = PASSED.replace(SMP_OK, line).replace(PTY_POLL_OK, PTY_POLL_ONE_CPU)
+    r = _run(tree, log, env_extra={"QEMU_SMP": "1"})
     assert r.returncode == rc, r.stdout + r.stderr
     assert "PASS (native): one CPU, no SMP syscall-stack self-test to run" in r.stdout
+    assert "PASS (native): pty_poll_test: one CPU, no AP to home a poller on" in r.stdout
     if rc == 0:
         assert "PASS (native): one CPU, no AP to ping over the mailbox" in r.stdout
         assert "PASS (native): one CPU, no AP for the owner unmap" in r.stdout
@@ -1423,6 +1431,15 @@ def test_boot_test_lines_repeated_by_the_ring_dump_count_once(tree):
     r = _run(tree, PASSED)
     assert r.returncode == 0, r.stdout + r.stderr
     assert f"PASS (native): {len(BOOT_TESTS)} kernel boot self-tests passed" in r.stdout
+
+
+@pytest.mark.integration
+def test_no_pty_poll_line_fails(tree):
+    """Every suite test passed, but pty_poll_test never said its poller
+    slept on its home CPU through another pty's output."""
+    r = _run(tree, PASSED.replace(PTY_POLL_OK, ""))
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "pty_poll_test did not report PASS" in r.stdout
 
 
 @pytest.mark.integration

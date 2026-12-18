@@ -26,24 +26,44 @@
 # both targets; it needs no change to the TtyAttrs ABI or to read(0); and
 # VTIME counts tenths of a second, too coarse for a 25 ms Escape timeout.
 #
-# The wait is tty_console_wait's: parked on the caller's wait set with a TSC
-# deadline (monotonic, no wall clock) and a console watch, so COM1 input or
-# the deadline (sched_tick, 100 Hz) ends it. A set with a pipe fd also
-# watches pipes (proc/waitset.ritz waitset_watch_pipes) from before its first
-# check: a pipe change ends the wait too, and the set is checked again, until
-# something is ready or the deadline passes.
+# Poll is SYS_LOCAL (docs/SMP_USER.md §2): it parks on its caller's home
+# CPU, not the BSP's run queue. Only its readiness check reads BSP-owned
+# rows (pipes, ptys, the console's line discipline), so on an AP the check
+# alone is forwarded: the caller moves to the BSP, sets its watches, fills
+# revents and moves back home (poll_check). Then it parks on its wait set
+# there (poll_park), with a TSC deadline (monotonic, no wall clock) and its
+# watches: console input, a change on a pipe when it lists one, a change on
+# one of the ptys it lists, and the deadline (every CPU's tick, or an early
+# one-shot) each wake it there through the state word's CAS and a kick
+# (SMP_USER.md §4), and it checks again, until something is ready or the
+# deadline passes. A change on a pty it does not list leaves it asleep.
+#
+# A watch is set before each check, so a change between the check and the
+# park fires it (proc/waitset.ritz waitset_fired), and the park's re-check
+# after it announces BLOCKED sees that: no wake is lost on either CPU.
 
 import ritzlib.option
+import io { disable_interrupts, enable_interrupts }
 import mm.uptr { uptr_check_write }
 import syscall.errno { Errno }
-import fs.syscall { is_fs_fd, is_null_fd, is_pty_fd, fs_pipe_end, fs_pty_end }
+import syscall.numbers { Syscall }
+import fs.syscall { is_fs_fd, is_null_fd, fs_pipe_end, fs_pty_end }
 import fs.pipe { PipeEnd, PipeSide, pipe_readable, pipe_writable }
 import tty.pty { PtyEnd, pty_readable, pty_writable }
-import tty.console { tty_console_readable, tty_console_wait }
+import tty.console { tty_console_readable }
+import arch.x86_64.percpu { cpu_index }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
-import proc.table { proc_current, proc_current_slot, proc_reap_pending }
+import proc.forwards { forwards_caller, forwards_note_late }
+import proc.sched { sched_block, sched_forward, sched_return_home }
+import proc.table {
+    BLOCK_WAIT, PROC_BSP_CPU, proc_block, proc_current, proc_current_slot,
+    proc_reap_pending, proc_unblock_current,
+}
 import proc.waitq { waitq_can_park }
-import proc.waitset { waitset_watch_pipes, waitset_watch_pty, waitset_disarm }
+import proc.waitset {
+    pty_bit, waitset_arm, waitset_disarm, waitset_fired, waitset_watch_console,
+    waitset_watch_pipes, waitset_watch_ptys,
+}
 
 # ritzlib.sys's PollFd.
 struct PollFd
@@ -99,6 +119,12 @@ pub fn fd_source_ok(fd: i32) -> bool
         Some(_) => true
         None => false
 
+# The pty the caller's `fd` is an end of, or None for another fd.
+pub fn fd_pty(fd: i32) -> Option<i32>
+    match fs_pty_end(fd)
+        Some(end) => Some(end.pty)
+        None => None
+
 # Whether a read of the caller's `fd`, a SOURCE_FD, would return now.
 pub fn fd_readable(fd: i32) -> bool
     (poll_revents(fd, POLLIN, false) & POLLIN) != 0
@@ -135,15 +161,17 @@ fn poll_has_pipe(fds: *PollFd, nfds: u64) -> bool
         i = i + 1
     false
 
-# Whether an entry is a pty fd: the wait then watches ptys.
-fn poll_has_pty(fds: *PollFd, nfds: u64) -> bool
+# The ptys the entries are ends of (pty_bit of each): the wait watches
+# those, and no other.
+fn poll_ptys(fds: *PollFd, nfds: u64) -> u64
+    var ptys: u64 = 0
     var i: u64 = 0
     while i < nfds
-        match fs_pty_end((fds + i).fd)
-            Some(_) => return true
+        match fd_pty((fds + i).fd)
+            Some(pty) => ptys = ptys | pty_bit(pty)
             None => pass
         i = i + 1
-    false
+    ptys
 
 # Write every entry's revents; how many are non-zero.
 fn poll_fill(fds: *PollFd, nfds: u64, console_readable: bool) -> i64
@@ -158,27 +186,63 @@ fn poll_fill(fds: *PollFd, nfds: u64, console_readable: bool) -> i64
         i = i + 1
     count
 
-# Whether an entry waits for console input: fd 0 asking POLLIN (and not a file).
-fn poll_wants_console(fds: *PollFd, nfds: u64) -> bool
-    var i: u64 = 0
-    while i < nfds
-        let e: *PollFd = fds + i
-        let redirected: bool = is_fs_fd(0) or is_pty_fd(0) or is_null_fd(0)
-        if e.fd == 0 and (e.events & POLLIN) != 0 and not redirected
-            match fs_pipe_end(0)
-                Some(_) => pass
-                None => return true
-        i = i + 1
-    false
+# What the poll watches between its checks: the console always (its input
+# may be a Ctrl-C for the caller), pipes when it lists one, and the ptys it
+# lists.
+struct PollWatch
+    slot: i32               # the caller's process slot
+    pipes: bool
+    ptys: u64               # pty_bit of each listed pty
 
-# poll's answer `count`, with the caller's pipe watch (if any) disarmed: a
-# stale `fired` would end a later wait early.
+# Set the watches, then fill every entry's revents: how many are non-zero.
+# The watches go first, so a change after the check fires them. On an AP
+# this runs on the BSP, which owns the rows it reads, and the caller goes
+# home after; on the BSP it runs in place.
+fn poll_check(fds: *PollFd, nfds: u64, watch: @PollWatch) -> i64
+    let forwarded: bool = cpu_index() != PROC_BSP_CPU
+    if forwarded
+        forwards_note_late(Syscall.Poll as u64, cpu_index(), forwards_caller())
+        sched_forward()
+    waitset_watch_console(watch.slot)
+    if watch.pipes
+        waitset_watch_pipes(watch.slot)
+    waitset_watch_ptys(watch.slot, watch.ptys)
+    let count: i64 = poll_fill(fds, nfds, tty_console_readable())
+    if forwarded
+        sched_return_home()
+    count
+
+# Park on the caller's wait set, on its home CPU, until a watch fires or
+# TSC `deadline` (None: none) passes. Returns at once if a watch fired
+# since the check (the eventcount re-check after the locked announce,
+# "sleep.announce", "sleep.recheck"), the deadline has passed, the caller
+# is marked to exit, or this CPU cannot park.
+fn poll_park(slot: i32, deadline: Option<u64>)
+    disable_interrupts()
+    if waitq_can_park() and not proc_reap_pending(proc_current())
+        var due: bool = false
+        match deadline
+            Some(t) =>
+                due = deadline_passed(t)
+                waitset_arm(slot, t)
+            None => pass
+        if not due
+            proc_block(BLOCK_WAIT, 0)
+            if waitset_fired(slot) or proc_reap_pending(proc_current())
+                proc_unblock_current()
+            # Until a watch or the deadline wakes it; returns with IF=0.
+            sched_block()
+    enable_interrupts()
+
+# poll's answer `count`, with the caller's watches disarmed: a stale fired
+# flag would end a later wait early.
 fn poll_done(slot: i32, count: i64) -> i64
     if slot >= 0
         waitset_disarm(slot)
     count
 
-# poll(fds, nfds, timeout_ms): the caller's page table is loaded.
+# poll(fds, nfds, timeout_ms): the caller's page table is loaded. Runs on
+# the caller's CPU (SYS_LOCAL); poll_check forwards the readiness check.
 pub fn sys_poll_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let fds: *PollFd = rdi as *PollFd
     let nfds: u64 = rsi
@@ -188,34 +252,24 @@ pub fn sys_poll_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         return Errno.Inval as i64
     if nfds > 0 and uptr_check_write(fds as *u8, nfds * sizeof(PollFd) as u64) != 0
         return Errno.Fault as i64
-    # Watch pipes and ptys before every check, so a change after it is not
-    # lost.
-    let watch: bool = poll_has_pipe(fds, nfds)
-    let watch_pty: bool = poll_has_pty(fds, nfds)
-    let slot: i32 = proc_current_slot()
-    if watch
-        waitset_watch_pipes(slot)
-    if watch_pty
-        waitset_watch_pty(slot)
-    var count: i64 = poll_fill(fds, nfds, tty_console_readable())
+    let watch: PollWatch = PollWatch {
+        slot: proc_current_slot(),
+        pipes: poll_has_pipe(fds, nfds),
+        ptys: poll_ptys(fds, nfds),
+    }
+    var count: i64 = poll_check(fds, nfds, @watch)
     if count > 0 or timeout_ms == 0
-        return poll_done(slot, count)
-    # Nothing ready: console input, a pipe or pty change, or the deadline can
-    # change that.
+        return poll_done(watch.slot, count)
     var deadline: Option<u64> = None
     if timeout_ms > 0
         deadline = Some(deadline_after_us(timeout_ms as u64 * US_PER_MS))
     while true
-        let readable: bool = tty_console_wait(poll_wants_console(fds, nfds), deadline)
-        if watch
-            waitset_watch_pipes(slot)
-        if watch_pty
-            waitset_watch_pty(slot)
-        count = poll_fill(fds, nfds, readable)
-        if count > 0 or (not watch and not watch_pty) or not waitq_can_park() or proc_reap_pending(proc_current())
-            return poll_done(slot, count)
+        poll_park(watch.slot, deadline)
+        count = poll_check(fds, nfds, @watch)
+        if count > 0 or not waitq_can_park() or proc_reap_pending(proc_current())
+            return poll_done(watch.slot, count)
         match deadline
             Some(t) =>
                 if deadline_passed(t)
-                    return poll_done(slot, count)
+                    return poll_done(watch.slot, count)
             None => pass
