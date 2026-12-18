@@ -17,6 +17,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -287,6 +288,48 @@ def test_crash_assert_and_timeout_are_attributed(package, tmp_path, monkeypatch)
     passed, failed, failures = _run_filtered(exe, monkeypatch, "hangs", 300)
     assert (passed, failed) == (0, 1), failures
     assert failures[0].startswith("hangs:") and "timeout" in failures[0]
+
+
+@pytest.mark.integration
+def test_the_case_deadline_is_cpu_time_with_a_wall_guard(
+        package, tmp_path, monkeypatch):
+    """AGAST #5706: a loaded host stretches a test's wall time, not its CPU
+    time, so the per-test deadline is the test's CPU time. A test that waits
+    longer than the deadline without computing passes; one that computes
+    past it times out; one that blocks forever is stopped by a wall-clock
+    guard at ten times the deadline."""
+    exe = _binary(package("""\
+        import ritzlib.time { sleep_ms }
+
+        [[test]]
+        fn waits() -> i32
+            sleep_ms(700)
+            0
+
+        [[test]]
+        fn spins() -> i32
+            loop
+                let x: i32 = 0
+
+        [[test]]
+        fn blocks() -> i32
+            sleep_ms(60000)
+            0
+        """), tmp_path)
+    passed, failed, failures = _run_filtered(exe, monkeypatch, "waits", 200)
+    assert (passed, failed) == (1, 0), failures
+
+    # Its CPU budget stops it, not the 2 s wall guard.
+    proc = _run(exe, "--json", "-t", "200", "-f", "spins")
+    [spins] = json.loads(proc.stdout)["tests"]
+    assert spins["status"] == "timeout", spins
+    assert spins["duration_ms"] < 2000, spins
+
+    started = time.monotonic()
+    passed, failed, failures = _run_filtered(exe, monkeypatch, "blocks", 200)
+    assert (passed, failed) == (0, 1), failures
+    assert failures[0].startswith("blocks:") and "timeout" in failures[0]
+    assert time.monotonic() - started < 30, "the wall guard stopped it"
 
 
 @pytest.mark.unit

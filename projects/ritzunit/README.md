@@ -23,7 +23,9 @@ Each test runs in a forked process for complete isolation: a crashing test canno
 - Attribute-based test tagging via naming conventions (`@slow`, `@ignore`, `@fast`)
 - JSON output for tooling integration
 - JUnit XML output for CI/CD systems
-- Configurable per-test timeouts
+- Per-test deadlines on the test's CPU time (`-t`), so a loaded host cannot
+  time out a passing test; a test that blocks is stopped by a wall-clock guard
+  at ten times the deadline
 - Shuffle mode with reproducible seeds
 - Fail-fast mode for quick feedback
 - Differential tests against a reference program, with named normalisers and honest skips
@@ -93,7 +95,7 @@ Options:
   -l, --list           List tests without running them
   -h, --help           Show this help message
   -f, --filter=EXPR    Filter tests by EXPR (glob, @attr, bool)
-  -t, --timeout=MS     Timeout per test in milliseconds (default: 5000)
+  -t, --timeout=MS     CPU time per test in milliseconds (default: 5000)
       --no-fork        Disable fork isolation (run tests in main process)
       --core           Let a crashing test dump core (default: it cannot)
   -j, --jobs=N         Run up to N tests at once, each in its own child (default: 1)

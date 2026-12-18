@@ -5,28 +5,22 @@
 # and a deadline. A crash, an overflow stop, a hang or an allocation past the
 # cap is an outcome the driver reports, never a dead run.
 #
-# The deadline is the child's CPU time, so whether an input times out is a
-# property of the input, not of how busy the host is: a campaign replays from
-# its seed however long the child waited for a CPU. A child that blocks uses
-# no CPU, so a wall-clock guard, many times the budget, stops that one.
+# The deadline is the child's CPU time (ritzunit.deadline), so whether an
+# input times out is a property of the input, not of how busy the host is: a
+# campaign replays from its seed however long the child waited for a CPU.
 
 import ritzlib.sys
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.gvec { Vec }
 import ritzlib.process {
-    fork, kill, try_wait_pid, wait_pid, cpu_time, ProcessResult, SigSet,
+    fork, kill, try_wait_pid, wait_pid, ProcessResult, SigSet,
     sigset_empty, sigset_of, set_dumpable, RlimitKind,
 }
-import ritzlib.time { now_unix_ms }
+import ritzunit.deadline { ChildDeadline }
 import ritzunit.wait_status { TestRunResult, result_from_process,
                              TEST_RESULT_SIGNAL }
 
 const CPU_SLACK_MS: i64 = 1000
-# The wall-clock guard, in multiples of the CPU budget. Generous on purpose:
-# a kill by the wall clock depends on the host's load, which no seed
-# reproduces.
-const WALL_GUARD_FACTOR: i64 = 10
-const MAX_WAIT_SLICE_MS: i64 = 1000
 
 # ============================================================================
 # One execution's outcome
@@ -124,12 +118,11 @@ fn classify(pr: ProcessResult, killed: i32) -> Outcome
         return Passed
     Failed(result.exit_code)
 
-# Wait for `pid` until it exits, uses up its CPU budget or outlives the
-# wall-clock guard; SIGKILL it at either deadline. SIGCHLD is blocked, so a
-# child that has exited is a pending signal and rt_sigtimedwait returns at
-# once.
+# Wait for `pid` until it exits or passes its deadline, and SIGKILL it
+# there. SIGCHLD is blocked, so a child that has exited is a pending signal
+# and rt_sigtimedwait returns at once.
 fn wait_child(iso: @Isolator, pid: i32) -> Outcome
-    let wall_deadline: i64 = now_unix_ms() + iso.timeout_ms * WALL_GUARD_FACTOR
+    let deadline: ChildDeadline = ChildDeadline.start(iso.timeout_ms)
     let mask: SigSet = sigset_of(SIGCHLD)
     loop
         match try_wait_pid(pid)
@@ -138,20 +131,9 @@ fn wait_child(iso: @Isolator, pid: i32) -> Outcome
                     Some(pr) => return classify(pr, 0)
                     None => pass
             Err(_) => return IsolateFailed
-        # The child is not reaped yet, so its clock is still readable.
-        let cpu_left: i64 = match cpu_time(pid)
-            Ok(used) => iso.timeout_ms - used.as_millis()
-            Err(_) => return IsolateFailed
-        let now: i64 = now_unix_ms()
-        if cpu_left <= 0 or now >= wall_deadline
-            return kill_at_deadline(pid)
-        # A child uses no more CPU than the wall time that passes, so its
-        # budget cannot run out before `cpu_left` from now.
-        var wait_ms: i64 = cpu_left
-        if wait_ms > wall_deadline - now
-            wait_ms = wall_deadline - now
-        if wait_ms > MAX_WAIT_SLICE_MS
-            wait_ms = MAX_WAIT_SLICE_MS
+        let wait_ms: i64 = match deadline.wait_ms(pid)
+            Some(ms) => ms
+            None => return kill_at_deadline(pid)
         # The number is unused: try_wait reaps the child. A refused wait
         # is another turn of that loop.
         match mask.timed_wait(Some(wait_ms))
