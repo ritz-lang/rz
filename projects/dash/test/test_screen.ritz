@@ -67,6 +67,24 @@ fn pair() -> View
     next.links[0].addrs.push(Ipv4Addr.from_octets([127, 0, 0, 1]))
     view_between(@prev, @next)
 
+# A sample of `ncpus` idle cpus, `cpu0` up, and pid 1.
+fn many_cpus(ncpus: i64) -> View
+    var stat = string_from("cpu  0 0 0 0\n")
+    for id in 0..ncpus
+        format_into(@&stat, "cpu{id} 0 0 0 100\n")
+    var sample = sampled(stat.as_view(), "MemTotal: 1000 kB\n", "")
+    add_proc(@&sample, "1 (init) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 1 1")
+    view_between(@sample, @sample)
+
+# Whether `grid`'s cells take the view's gauges in order, each exactly once.
+fn covers_every_cpu(grid: @GaugeGrid, ncpus: i64) -> bool
+    var next: i64 = 0
+    for k in 0..grid.cells.len()
+        if grid.cells[k].first != next or grid.cells[k].count < 1
+            return false
+        next += grid.cells[k].count
+    next == ncpus
+
 fn wide() -> Frame
     let view = pair()
     render(@view, Size { cols: 100, rows: 30 })
@@ -104,7 +122,7 @@ fn test_view_between_deltas_sort_and_resident_bytes() -> i32
     assert view.mem_used_kb == 600, "used"
     assert view.mem_total_kb == 1000, "total"
     assert view.gauges.len() == 3, "three cpus"
-    assert view.gauges[0].label.as_view().eq("cpu0"), "cpu0"
+    assert view.gauges[0].cpu == 0, "cpu0"
     assert view.gauges[0].milli == 0, "idle gauge"
     assert view.gauges[1].milli == 500, "half gauge"
     assert view.gauges[2].milli == 1000, "full gauge"
@@ -320,7 +338,7 @@ fn test_clipped_text_ends_in_three_dots() -> i32
     0
 
 # The live sample against what the kernel says elsewhere: pid 1's name from
-# /proc/1/comm, and a screen that shows each cpu, the first link and the
+# /proc/1/comm, and a screen whose gauges count each cpu once, the first link and the
 # memory total the sample has.
 [[test]]
 fn test_live_sample_draws_this_host() -> i32
@@ -343,9 +361,11 @@ fn test_live_sample_draws_this_host() -> i32
             assert init_named, "pid 1 command name"
             let view = view_between(@sample, @sample)
             let frame = render(@view, Size { cols: 160, rows: 60 })
-            for i in 0..sample.cpus.len()
-                let label = cpu_label(sample.cpus[i].id)
-                assert seen(@frame, label.as_view()), "each cpu is on the screen"
+            let grid = cpu_grid(@view, @frame)
+            assert covers_every_cpu(@grid, sample.cpus.len()), "each cpu is in one gauge"
+            for k in 0..grid.cells.len()
+                assert seen(@frame, grid.cells[k].label.as_view()), "each gauge is on the screen"
+            assert seen(@frame, "COMMAND"), "the process table is on the screen"
             # The pane draws links in order and stops at the body's last row,
             # and a container host has far more interfaces (docker, veths)
             # than fit there: the first link is the live-host claim.
@@ -354,4 +374,76 @@ fn test_live_sample_draws_this_host() -> i32
             var total = string_new()
             total.push_i64(sample.mem_total_kb)
             assert seen(@frame, total.as_view()), "the memory total is on the screen"
+    0
+
+# A host with a few cpus keeps one gauge per row, each labelled `cpuN`.
+[[test]]
+fn test_few_cpus_draw_one_gauge_per_row() -> i32
+    let view = many_cpus(4)
+    let frame = render(@view, Size { cols: 160, rows: 60 })
+    let grid = cpu_grid(@view, @frame)
+    assert grid.cells.len() == 4, "a gauge per cpu"
+    assert grid.rows == 4, "one column"
+    assert grid.cells[3].label.as_view().eq("cpu3"), "a cpu's own label"
+    assert grid.cells[3].row == 5, "the fourth gauge under the memory line"
+    assert grid.cells[3].col == 0, "in the first column"
+    assert body_rows(60) == 59, "a tall screen keeps its last row for the footer"
+    assert body_rows(5) == 5, "a short one has no footer"
+    0
+
+# More cpus than half the body's rows go side by side in columns, filled
+# top to bottom, and the process table keeps the other half.
+[[test]]
+fn test_many_cpus_share_rows_in_columns() -> i32
+    let view = many_cpus(16)
+    let frame = render(@view, Size { cols: 80, rows: 24 })
+    let grid = cpu_grid(@view, @frame)
+    assert grid.cells.len() == 16, "a gauge per cpu"
+    assert covers_every_cpu(@grid, 16), "every cpu in order"
+    assert grid.rows <= 21 / 2, "at most half the body"
+    assert grid.cells[1].col == 0, "cpu1 under cpu0"
+    assert grid.cells[15].col > 0, "the last cpu in a later column"
+    for k in 0..grid.cells.len()
+        assert seen(@frame, grid.cells[k].label.as_view()), "each cpu is on the screen"
+    match frame.find("cpu15 [")
+        None =>
+            assert false, "a column's gauge has its bar"
+        Some(_) => pass
+    assert seen(@frame, "COMMAND"), "the table heading"
+    assert seen(@frame, "init"), "a process row"
+    0
+
+# A 192-cpu host on a 160 by 60 screen: one row per cpu cannot fit, so
+# neighbouring cpus share an averaged gauge labelled with their range, every
+# cpu is in exactly one of them, and the process table keeps its half.
+[[test]]
+fn test_192_cpus_fold_into_ranges() -> i32
+    let view = many_cpus(192)
+    let frame = render(@view, Size { cols: 160, rows: 60 })
+    let grid = cpu_grid(@view, @frame)
+    assert covers_every_cpu(@grid, 192), "every cpu in one gauge"
+    assert grid.cells.len() < 192, "cpus share gauges"
+    assert grid.rows <= 57 / 2, "at most half the body"
+    assert grid.cells[0].label.as_view().eq("cpu0-2"), "a range label"
+    for k in 0..grid.cells.len()
+        assert seen(@frame, grid.cells[k].label.as_view()), "each gauge is on the screen"
+        assert grid.cells[k].col + grid.cells[k].width <= 80, "inside the left pane"
+    assert seen(@frame, "COMMAND"), "the table heading"
+    assert seen(@frame, "init"), "a process row"
+    let small = render(@view, Size { cols: 80, rows: 24 })
+    assert covers_every_cpu(@cpu_grid(@view, @small), 192), "an 80 by 24 screen counts every cpu"
+    assert seen(@small, "init"), "and keeps a process row"
+    0
+
+# A range gauge reads the average of its cpus.
+[[test]]
+fn test_a_range_gauge_averages_its_cpus() -> i32
+    var view = many_cpus(192)
+    view.gauges.set(0, Gauge { cpu: 0, milli: 1000 })
+    view.gauges.set(1, Gauge { cpu: 1, milli: 500 })
+    let frame = render(@view, Size { cols: 160, rows: 60 })
+    let grid = cpu_grid(@view, @frame)
+    assert grid.cells[0].count == 3, "three cpus"
+    assert grid.cells[0].milli == 500, "1000, 500 and 0 average to 500"
+    assert row_has(@frame, grid.cells[0].row, " 50.0%"), "the average is drawn"
     0
