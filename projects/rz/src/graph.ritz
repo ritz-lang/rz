@@ -11,16 +11,22 @@
 #
 # The resolver itself is src.deps (R6); this module only maps its absolute
 # dependency paths back onto the project set.
+#
+# `rz test --all` also orders by test needs: a `[test] needs` path that is a
+# workspace package makes the needing package's build wait for that one's, so
+# its tests find the binaries they run. That is not a build dependency, so
+# `rz build --all` does not wait on it.
 
 import ritzlib.fs { path_join, read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.path { path_absolute }
 import ritzlib.result { Result }
-import ritzlib.string { String }
+import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import ritzlib.toml { TomlDocument, toml_parse }
 import src.deps { Dependencies, Dependency, DepsError, parse_dependencies }
 import src.schedule { Edge }
+import src.test_discovery { declared_test_needs }
 
 # The workspace's projects and their dependency edges, in project order.
 pub struct WorkspaceGraph
@@ -42,29 +48,56 @@ fn index_of(dirs: @Vec<String>, path: StrView) -> i64
             return i
     -1
 
-# Parse one project's manifest and append its workspace dependency edges.
-fn add_project_edges(root: StrView, project: StrView, index: i64,
-                     dirs: @Vec<String>, out: @&Vec<Edge>) -> Result<(), DepsError>
-    let dir: String = path_join(root, project)
-    let path: String = path_join(dir.as_view(), "ritz.toml")
+# Which declared paths a graph is drawn from.
+enum EdgeSource
+    Dependencies        # `[dependencies]`: what a build waits for
+    TestNeeds           # `[test] needs`: what a package's tests run
+
+# One project's manifest, parsed.
+fn read_manifest(dir: StrView) -> Result<TomlDocument, DepsError>
+    let path: String = path_join(dir, "ritz.toml")
     let text: String = match read_file(path.as_view())
         Ok(t) => t
         Err(e) => return Err(DepsError.Read(path, e))
-    let doc: TomlDocument = match toml_parse(text.as_view())
-        Ok(d) => d
-        Err(e) => return Err(DepsError.BadManifest(path, e))
-    let deps: Dependencies = parse_dependencies(@doc, dir.as_view())?
-    for i in 0..deps.deps.len
-        let dep: @Dependency = @deps.deps[i]
-        let to: i64 = index_of(dirs, dep.path.as_view())
+    match toml_parse(text.as_view())
+        Ok(d) => Ok(d)
+        Err(e) => Err(DepsError.BadManifest(path, e))
+
+# The absolute directories `source` names in the manifest at `dir`.
+fn declared_paths(doc: @TomlDocument, dir: StrView,
+                  source: EdgeSource) -> Result<Vec<String>, DepsError>
+    var out: Vec<String> = vec_new<String>()
+    match source
+        EdgeSource.Dependencies =>
+            let deps: Dependencies = parse_dependencies(doc, dir)?
+            for i in 0..deps.deps.len
+                let dep: @Dependency = @deps.deps[i]
+                out.push(string_from(dep.path.as_view()))
+        EdgeSource.TestNeeds =>
+            let needs: Vec<String> = declared_test_needs(doc)
+            for i in 0..needs.len
+                let joined: String = path_join(dir, needs[i].as_view())
+                match path_absolute(joined.as_view())
+                    Ok(abs) => out.push(abs)
+                    Err(e) => return Err(DepsError.Path(e))
+    Ok(out)
+
+# Parse one project's manifest and append its workspace edges from `source`.
+fn add_project_edges(root: StrView, project: StrView, index: i64, dirs: @Vec<String>,
+                     source: EdgeSource, out: @&Vec<Edge>) -> Result<(), DepsError>
+    let dir: String = path_join(root, project)
+    let doc: TomlDocument = read_manifest(dir.as_view())?
+    let paths: Vec<String> = declared_paths(@doc, dir.as_view(), source)?
+    for i in 0..paths.len
+        let to: i64 = index_of(dirs, paths[i].as_view())
         if to >= 0 and to != index
             out.push(Edge { from: index, to: to })
     Ok(())
 
-# The dependency edges among `projects`, whose directories are under
+# The edges `source` draws among `projects`, whose directories are under
 # `projects_root`. A manifest that does not read or parse is the error.
-pub fn build_graph(projects_root: StrView,
-                   projects: @Vec<String>) -> Result<WorkspaceGraph, DepsError>
+fn graph_of(projects_root: StrView, projects: @Vec<String>,
+            source: EdgeSource) -> Result<WorkspaceGraph, DepsError>
     var dirs: Vec<String> = vec_new<String>()
     for i in 0..projects.len()
         let joined: String = path_join(projects_root, projects[i].as_view())
@@ -73,5 +106,19 @@ pub fn build_graph(projects_root: StrView,
             Err(e) => return Err(DepsError.Path(e))
     var edges: Vec<Edge> = vec_new<Edge>()
     for i in 0..projects.len()
-        add_project_edges(projects_root, projects[i].as_view(), i, @dirs, @&edges)?
+        add_project_edges(projects_root, projects[i].as_view(), i, @dirs, source, @&edges)?
     Ok(WorkspaceGraph { edges: edges })
+
+# The `[dependencies]` edges among `projects`, under `projects_root`: what
+# each package's build waits for. A manifest that does not read or parse is
+# the error.
+pub fn build_graph(projects_root: StrView,
+                   projects: @Vec<String>) -> Result<WorkspaceGraph, DepsError>
+    graph_of(projects_root, projects, EdgeSource.Dependencies)
+
+# The `[test] needs` edges among `projects`, under `projects_root`: the
+# builds each package's tests wait for. A manifest that does not read or
+# parse is the error.
+pub fn test_need_graph(projects_root: StrView,
+                       projects: @Vec<String>) -> Result<WorkspaceGraph, DepsError>
+    graph_of(projects_root, projects, EdgeSource.TestNeeds)

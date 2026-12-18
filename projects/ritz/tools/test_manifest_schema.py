@@ -106,6 +106,12 @@ def test_every_test_sources_dir_exists():
             manifest.spec_test_files(f.parent, manifest.load(f))
         except manifest.SpecTestError as e:
             missing.append(f"{f.relative_to(REPO)}: {e}")
+        # And each `[test] needs` entry is a package, so its tests' build
+        # of it cannot fail on a typo.
+        for need in manifest.test_needs(f.parent, manifest.load(f)):
+            if not (need / "ritz.toml").is_file():
+                missing.append(f"{f.relative_to(REPO)}: [test] needs "
+                               f"{need}, which is not a package")
     assert not missing, "\n".join(missing)
 
 
@@ -121,9 +127,11 @@ def _spec_package(tmp_path: Path, spec: str) -> tuple[Path, dict]:
     return tmp_path, manifest.load(tmp_path / "ritz.toml")
 
 
-def test_spec_test_files_selects_the_listed_test_files(tmp_path):
+def test_test_table_spec_files_and_needs(tmp_path):
     """`[test] spec`: the listed files in discovery order, None without a
-    list, and a listed file that is not a test (renamed, deleted) names it."""
+    list, and a listed file that is not a test (renamed, deleted) names it.
+    `[test] needs`: each path against the package, in order; none without a
+    list; a string instead of a list is refused."""
     def row(spec: str, want) -> None:
         pkg, config = _spec_package(tmp_path / str(len(list(tmp_path.iterdir()))), spec)
         if isinstance(want, str):
@@ -142,6 +150,15 @@ def test_spec_test_files_selects_the_listed_test_files(tmp_path):
     ])
     err = _error(PKG + '[test]\nspec = "test/a.ritz"\n')
     assert "'test.spec' must be a string list" in str(err)
+
+    app = tmp_path / "app"
+    app.mkdir()
+    config = {"package": {"name": "app"}, "test": {"needs": ["../tool", "../lib/x"]}}
+    assert manifest.test_needs(app, config) == [(tmp_path / "tool").resolve(),
+                                                (tmp_path / "lib" / "x").resolve()]
+    assert manifest.test_needs(app, {"package": {"name": "app"}}) == []
+    err = _error(PKG + '[test]\nneeds = "../tool"\n')
+    assert "'test.needs' must be a string list" in str(err)
 
 
 @pytest.mark.parametrize("name", sorted(manifest.SCHEMAS))

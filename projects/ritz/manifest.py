@@ -346,6 +346,13 @@ PACKAGE_SCHEMA = Table(
             "There is no `[[test]]` array: a test is a `[[test]]` function, "
             "not a manifest entry.",
             {
+                "needs": Value(STRING_LIST, "Workspace packages whose "
+                               "binaries the tests run, as paths relative to "
+                               "the package. `rz test` builds each before the "
+                               "package's tests; `rz test --all` makes the "
+                               "package's build wait for theirs. Not a build "
+                               "dependency: nothing is imported from them.",
+                               (f"{MANIFEST_PY}::test_needs",)),
                 "sources": Value(STRING_LIST, "Extra directories searched "
                                  "(recursively) for `[[test]]` modules.",
                                  (f"{MANIFEST_PY}::_declared_test_source_files",)),
@@ -1381,6 +1388,15 @@ class SpecTestError(Exception):
         self.rel = rel
         super().__init__(f"[test] spec lists `{rel}`, which is not one of "
                          f"this package's test files")
+
+
+def test_needs(pkg_dir: Path, config: dict) -> list[Path]:
+    """The `[test] needs` package directories, resolved, in order: the
+    workspace packages whose binaries the package's tests run, built before
+    them."""
+    test_cfg = config.get("test")
+    listed = test_cfg.get("needs", []) if isinstance(test_cfg, dict) else []
+    return [(pkg_dir / rel).resolve() for rel in listed]
 
 
 def spec_test_files(pkg_dir: Path, config: dict) -> list[Path] | None:
