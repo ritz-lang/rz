@@ -44,6 +44,7 @@ LOCAL_MODULES = {
     "ci_local",
     "boot_pool",  # tools/boot_pool.py, the N-wide boot pool
     "boot_costs",  # tools/boot_costs.py, the pool's longest-first costs
+    "shard_plan",  # tools/shard_plan.py, the gate's job shards
     "case_table",  # tools/case_table.py, a matrix's rows in one test
     "test_ritz1_kind_match",  # tools/, its kind-ladder scanner
     "lx_gate",  # projects/harland/tools/lx_gate.py, the lx suites' boot keys
