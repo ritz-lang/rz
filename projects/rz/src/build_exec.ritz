@@ -35,12 +35,14 @@ import src.build_proc { as_strings, which }
 import src.build_prov { Prov, ProvMemo }
 import src.build_tools { ensure_tool }
 import src.closure_cache { ClosureQuery, discover_closure, recall, union_of_closures }
+import src.import_resolver { ImportQuery }
 import src.paths { relative_to }
 import src.build_step {
     Artifacts, HOSTED_OBJ_FLAGS, StepError, archive_with_ar, artifact_paths, link_hosted,
     link_hosted_shared, module_list
 }
 import src.runtime_shim { ensure_runtime_object }
+import src.source_snapshot { SourceSnapshot, check_unmoved, snapshot_target }
 
 # `src` relative to the package, for the rebuild line.
 fn source_label(ctx: @BuildContext, src: StrView) -> StrView
@@ -230,7 +232,7 @@ fn run_shared_link(ctx: @BuildContext, linked: StrView, runtime_obj: StrView,
 # Link `objects` to `bin_path` and write its provenance. A failed link
 # removes the partial binary and the scratch directory.
 fn link_and_publish(ctx: @BuildContext, name: StrView, bin_path: StrView,
-                    modules: @Vec<String>, provenance: Option<Prov>,
+                    sources: @SourceSnapshot, provenance: Option<Prov>,
                     runtime_obj: StrView, objects: @Vec<String>,
                     libs: @Vec<String>, scratch: StrView,
                     env: Span<StrView>) -> Result<(), BuildFailure>
@@ -276,16 +278,16 @@ fn link_and_publish(ctx: @BuildContext, name: StrView, bin_path: StrView,
             return Err(BuildFailure { setup: false, import_failed: false })
     match provenance
         Some(record) =>
-            write_binary_manifest(ctx, bin_path, @record, modules, binary_sha.as_view())
+            write_binary_manifest(ctx, bin_path, @record, sources, binary_sha.as_view())
         None => pass
     remove_scratch(scratch)
     Ok(())
 
 # True when the hosted binary at `bin_path` is the one this build would
 # link: its manifest names its bytes and is the record the package's
-# provenance and `modules` give now.
+# provenance and `sources` give now.
 fn hosted_is_current(ctx: @BuildContext, bin_path: StrView, memo: @&ProvMemo,
-                     modules: @Vec<String>, env: Span<StrView>) -> bool
+                     sources: @SourceSnapshot, env: Span<StrView>) -> bool
     if not ctx.use_cache
         return false
     let prov: Prov = match memo.get(ctx, env)
@@ -296,9 +298,9 @@ fn hosted_is_current(ctx: @BuildContext, bin_path: StrView, memo: @&ProvMemo,
     let recorded: Recorded = match read_recorded(bin_path)
         Some(r) => r
         None => return false
-    match render_binary_manifest(ctx, @prov, modules, recorded.binary_sha.as_view())
-        Some(expected) => recorded.proves(expected.as_view())
-        None => false
+    let expected: String = render_binary_manifest(ctx, @prov, sources,
+                                                  recorded.binary_sha.as_view())
+    recorded.proves(expected.as_view())
 
 # Build one [[bin]]. A freestanding target goes to build_free. A hosted one
 # is reused when its manifest proves it current against its recorded import
@@ -326,11 +328,15 @@ pub fn build_bin(ctx: @BuildContext, bin: @BinaryTarget,
     # rld, whose progress goes to stderr ahead of the target's line.
     match recall(ctx, @query, env)
         Some(recalled) =>
-            if hosted_is_current(ctx, bin_path.as_view(), memo, @recalled, env)
-                return Ok(Built { path: bin_path, reused: true })
+            match SourceSnapshot.take(@recalled)
+                Ok(held) =>
+                    if hosted_is_current(ctx, bin_path.as_view(), memo, @held, env)
+                        return Ok(Built { path: bin_path, reused: true })
+                Err(_) => pass
         None => pass
     let modules: Vec<String> = discover_closure(ctx, @query, hammer.as_view(), env)?
-    if hosted_is_current(ctx, bin_path.as_view(), memo, @modules, env)
+    let sources: SourceSnapshot = snapshot_target(bin.name(), hammer.as_view(), @modules)?
+    if hosted_is_current(ctx, bin_path.as_view(), memo, @sources, env)
         return Ok(Built { path: bin_path, reused: true })
     print_stamped(hammer.as_view())
     print_stage("compile", bin.name())
@@ -341,7 +347,13 @@ pub fn build_bin(ctx: @BuildContext, bin: @BinaryTarget,
     # after the objects exist so an independent package can compile alongside
     # this one.
     let provenance: Option<Prov> = memo.get(ctx, env)
-    match link_and_publish(ctx, bin.name(), bin_path.as_view(), @modules,
+    let now: ImportQuery = query.for_resolver(env)
+    match check_unmoved(bin.name(), @sources, @now)
+        Ok(_) => pass
+        Err(e) =>
+            remove_scratch(scratch.as_view())
+            return Err(e)
+    match link_and_publish(ctx, bin.name(), bin_path.as_view(), @sources,
                            provenance, runtime_obj.as_view(), @compiled.objects,
                            bin.shared_libs(), scratch.as_view(), env)
         Ok(_) => Ok(Built { path: bin_path, reused: false })
@@ -362,7 +374,7 @@ pub fn build_lib(ctx: @BuildContext, lib: @LibraryTarget,
 
     # The record needs every member's closure; with the cache off there is
     # no record to check or to write.
-    var sources: Option<Vec<String>> = None
+    var sources: Option<SourceSnapshot> = None
     if ctx.use_cache
         let asked: ClosureQuery = ClosureQuery {
             entry: "",
@@ -370,10 +382,15 @@ pub fn build_lib(ctx: @BuildContext, lib: @LibraryTarget,
             deps_json: ctx.deps_json.as_view(),
             sources_json: ctx.sources_json.as_view(),
         }
-        sources = union_of_closures(ctx, @modules, @asked, env)
+        match union_of_closures(ctx, @modules, @asked, env)
+            Some(found) =>
+                match SourceSnapshot.take(@found)
+                    Ok(taken) => sources = Some(taken)
+                    Err(_) => pass
+            None => pass
     match @sources
-        Some(found) =>
-            if archive_is_current(ctx, archive.as_view(), memo, @modules, @found, env)
+        Some(held) =>
+            if archive_is_current(ctx, archive.as_view(), memo, @modules, @held, env)
                 return Ok(Built { path: archive, reused: true })
         None => pass
 
@@ -387,6 +404,16 @@ pub fn build_lib(ctx: @BuildContext, lib: @LibraryTarget,
     print_stage("compile", lib_stage.as_view())
     let scratch: String = scratch_for(ctx, lib.name())?
     let compiled: CompileResult = compile_hosted(ctx, @modules, scratch.as_view(), env)?
+    match @sources
+        Some(held) =>
+            match held.first_changed()
+                Some(path) =>
+                    eprint("  ✗ lib{lib.name()}: {path} changed during the build; ")
+                    eprint("not archived, build again\n")
+                    remove_scratch(scratch.as_view())
+                    return Err(BuildFailure { setup: false, import_failed: false })
+                None => pass
+        None => pass
     let tmp_name: String = archive_name(lib.name())
     let tmp: String = private_path(ctx.out_dir.as_view(), tmp_name.as_view())
     match archive_with_ar(tmp.as_view(), @compiled.objects, env)
@@ -414,9 +441,9 @@ pub fn build_lib(ctx: @BuildContext, lib: @LibraryTarget,
 # every input to it is known: the members' closures, the archive's digest
 # taken before it became visible, and the package's provenance.
 fn publish_archive_record(ctx: @BuildContext, archive: StrView, memo: @&ProvMemo,
-                          members: @Vec<String>, sources: Option<Vec<String>>,
+                          members: @Vec<String>, sources: Option<SourceSnapshot>,
                           archive_sha: Option<String>, env: Span<StrView>)
-    let found: Vec<String> = match sources
+    let held: SourceSnapshot = match sources
         Some(s) => s
         None => return
     let digest: String = match archive_sha
@@ -424,13 +451,13 @@ fn publish_archive_record(ctx: @BuildContext, archive: StrView, memo: @&ProvMemo
         None => return
     match memo.get(ctx, env)
         Some(prov) =>
-            write_archive_manifest(ctx, archive, @prov, members, @found, digest.as_view())
+            write_archive_manifest(ctx, archive, @prov, members, @held, digest.as_view())
         None => pass
 
 # True when the archive at `path` is the one this build would write: its
 # manifest names its bytes and is the record of `members` and `sources` now.
 fn archive_is_current(ctx: @BuildContext, path: StrView, memo: @&ProvMemo,
-                      members: @Vec<String>, sources: @Vec<String>,
+                      members: @Vec<String>, sources: @SourceSnapshot,
                       env: Span<StrView>) -> bool
     let prov: Prov = match memo.get(ctx, env)
         Some(p) => p
@@ -441,9 +468,8 @@ fn archive_is_current(ctx: @BuildContext, path: StrView, memo: @&ProvMemo,
         Some(r) => r
         None => return false
     let digest: StrView = recorded.binary_sha.as_view()
-    match render_archive_manifest(ctx, @prov, members, sources, digest)
-        Some(expected) => recorded.proves(expected.as_view())
-        None => false
+    let expected: String = render_archive_manifest(ctx, @prov, members, sources, digest)
+    recorded.proves(expected.as_view())
 
 # `lib<name>.a`, without the directory.
 fn archive_name(name: StrView) -> String

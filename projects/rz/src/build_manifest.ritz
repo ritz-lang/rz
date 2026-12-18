@@ -20,6 +20,7 @@ import ritzlib.string { String, string_from, string_from_i64 }
 import ritzlib.strview { StrView }
 import src.build_ctx { BuildContext, FreeTarget, json_string, uppercase }
 import src.build_prov { FreeProv, Prov }
+import src.source_snapshot { SourceSnapshot }
 
 # `<bin_path>.manifest.json`, beside the binary it describes.
 pub fn manifest_path(bin_path: StrView) -> String
@@ -52,13 +53,12 @@ pub fn read_recorded(bin_path: StrView) -> Option<Recorded>
         Ok(digest) => Some(Recorded { text: text, binary_sha: digest })
         Err(_) => None
 
-# Write `<bin_path>.manifest.json`: the provenance `prov`, every source's
-# sha256, and the binary's own. Silent when a source cannot be read.
+# Write `<bin_path>.manifest.json`: the provenance `prov`, the sha256 of
+# every source as `sources` took it, and the binary's own.
 pub fn write_binary_manifest(ctx: @BuildContext, bin_path: StrView, prov: @Prov,
-                         modules: @Vec<String>, binary_sha: StrView)
-    match render_binary_manifest(ctx, prov, modules, binary_sha)
-        Some(text) => write_manifest(bin_path, text.as_view())
-        None => pass
+                             sources: @SourceSnapshot, binary_sha: StrView)
+    let text: String = render_binary_manifest(ctx, prov, sources, binary_sha)
+    write_manifest(bin_path, text.as_view())
 
 # Write `text` as `bin_path`'s manifest; a failed write only costs the next
 # build its up-to-date check.
@@ -67,10 +67,9 @@ fn write_manifest(bin_path: StrView, text: StrView)
         Ok(_) => pass
         Err(_) => pass
 
-# The manifest `write_binary_manifest` writes, or None when a source cannot
-# be read.
-pub fn render_binary_manifest(ctx: @BuildContext, prov: @Prov, modules: @Vec<String>,
-                              binary_sha: StrView) -> Option<String>
+# The manifest `write_binary_manifest` writes.
+pub fn render_binary_manifest(ctx: @BuildContext, prov: @Prov, sources: @SourceSnapshot,
+                              binary_sha: StrView) -> String
     var runtime_ll: String = string_from(ctx.root.as_view())
     runtime_ll.push_str("/runtime/ritz_start.x86_64.ll")
     var out: String = string_new()
@@ -112,14 +111,11 @@ pub fn render_binary_manifest(ctx: @BuildContext, prov: @Prov, modules: @Vec<Str
     pair_array(@&out, runtime_ll.as_view())
     out.push_str(",\n")
     out.push_str(" \"sources\": ")
-    let sources: String = match source_pairs(modules)
-        Ok(s) => s
-        Err(_) => return None
-    out.push_str(sources.as_view())
+    out.push_str(sources.pairs_json().as_view())
     out.push_str(",\n")
     out.push_str(" \"version\": 1\n")
     out.push_str("}\n")
-    Some(out)
+    out
 
 # The ` "profile": {...},` member: the build profile's link settings.
 fn profile_record(out: @&String, ctx: @BuildContext)
@@ -136,11 +132,11 @@ fn profile_record(out: @&String, ctx: @BuildContext)
 # A [[lib]] archive's manifest: the compiler, the object producer, the
 # profile, the archived `members`, and the sha256 of every module their
 # import closures hold (`sources`), since a member's object depends on the
-# modules it imports. None when a source cannot be read. Its own shape: rz0
+# modules it imports. Its own shape: rz0
 # keys an archive by its cache keys, so neither CLI proves the other's
 # archive current, and each rebuilds it.
 pub fn render_archive_manifest(ctx: @BuildContext, prov: @Prov, members: @Vec<String>,
-                               sources: @Vec<String>, archive_sha: StrView) -> Option<String>
+                               sources: @SourceSnapshot, archive_sha: StrView) -> String
     var out: String = string_new()
     out.push_str("{\n")
     field_string(@&out, "binary_sha256", archive_sha)
@@ -158,20 +154,16 @@ pub fn render_archive_manifest(ctx: @BuildContext, prov: @Prov, members: @Vec<St
     out.push_str("\n  }\n },\n")
     profile_record(@&out, ctx)
     out.push_str(" \"sources\": ")
-    let pairs: String = match source_pairs(sources)
-        Ok(p) => p
-        Err(_) => return None
-    out.push_str(pairs.as_view())
+    out.push_str(sources.pairs_json().as_view())
     out.push_str(",\n \"version\": 1\n}\n")
-    Some(out)
+    out
 
-# Write `archive`'s manifest; silent when a source cannot be read.
+# Write `archive`'s manifest.
 pub fn write_archive_manifest(ctx: @BuildContext, archive: StrView, prov: @Prov,
-                              members: @Vec<String>, sources: @Vec<String>,
+                              members: @Vec<String>, sources: @SourceSnapshot,
                               archive_sha: StrView)
-    match render_archive_manifest(ctx, prov, members, sources, archive_sha)
-        Some(text) => write_manifest(archive, text.as_view())
-        None => pass
+    let text: String = render_archive_manifest(ctx, prov, members, sources, archive_sha)
+    write_manifest(archive, text.as_view())
 
 # ` \"key\": \"value\",\n` at the top level.
 fn field_string(out: @&String, key: StrView, value: StrView)
@@ -197,46 +189,19 @@ fn pair_array(out: @&String, path: StrView) -> bool
     out.push_str("\n  ]\n ]")
     true
 
-# The JSON array of [path, sha256] for every source, or an error when one
-# cannot be read.
-fn source_pairs(modules: @Vec<String>) -> Result<String, String>
-    var out: String = string_new()
-    out.push_str("[")
-    for i in 0..modules.len
-        let path: StrView = modules[i].as_view()
-        let digest: String = match file_sha256(path)
-            Ok(d) => d
-            Err(_) =>
-                var message: String = string_new()
-                format_into(@&message, "cannot read {path}")
-                return Err(message)
-        if i > 0
-            out.push(',')
-        out.push_str("\n  [\n   ")
-        json_string(path, @&out)
-        out.push_str(",\n   ")
-        json_string(digest.as_view(), @&out)
-        out.push_str("\n  ]")
-    out.push_str("\n ]")
-    Ok(out)
-
-# `s` as a JSON string (the escaping json.dumps does for ASCII text).
-
 # Write a freestanding binary's `<name>.elf.manifest.json` (or `.EFI`) beside
-# `bin_path`. Silent when a source cannot be read.
+# `bin_path`.
 pub fn write_free_manifest(ctx: @BuildContext, bin: @BinaryTarget, target: @FreeTarget,
-                       prov: @FreeProv, modules: @Vec<String>, bin_path: StrView,
-                       binary_sha: StrView)
-    match render_free_manifest(ctx, bin, target, prov, modules, binary_sha)
-        Some(text) => write_manifest(bin_path, text.as_view())
-        None => pass
+                           prov: @FreeProv, sources: @SourceSnapshot, bin_path: StrView,
+                           binary_sha: StrView)
+    let text: String = render_free_manifest(ctx, bin, target, prov, sources, binary_sha)
+    write_manifest(bin_path, text.as_view())
 
 # A freestanding binary's manifest: the target's flags, its `.s` files and
-# assembler, the linker script and the same source hashes; None when a
-# source cannot be read.
+# assembler, the linker script and the source hashes `sources` took.
 pub fn render_free_manifest(ctx: @BuildContext, bin: @BinaryTarget, target: @FreeTarget,
-                            prov: @FreeProv, modules: @Vec<String>,
-                            binary_sha: StrView) -> Option<String>
+                            prov: @FreeProv, sources: @SourceSnapshot,
+                            binary_sha: StrView) -> String
     var out: String = string_new()
     out.push_str("{\n")
     out.push_str(" \"asm\": ")
@@ -282,10 +247,7 @@ pub fn render_free_manifest(ctx: @BuildContext, bin: @BinaryTarget, target: @Fre
         out.push_str("[]")
     out.push_str(",\n")
     out.push_str(" \"sources\": ")
-    let sources: String = match source_pairs(modules)
-        Ok(s) => s
-        Err(_) => return None
-    out.push_str(sources.as_view())
+    out.push_str(sources.pairs_json().as_view())
     out.push_str(",\n")
     out.push_str(" \"target\": {\n")
     if target.uefi
@@ -313,7 +275,7 @@ pub fn render_free_manifest(ctx: @BuildContext, bin: @BinaryTarget, target: @Fre
     out.push_str("\n },\n")
     out.push_str(" \"version\": 1\n")
     out.push_str("}\n")
-    Some(out)
+    out
 
 # `["a", "b"]` for the target's clang flags, one per line as json.dumps
 # writes an indented array.

@@ -482,10 +482,19 @@ cmd_plan() {
 }
 
 cmd_run() {
-    local head t rc=0 r names=() failed=()
+    local head t rc=0 r names=() failed=() lock
     git -C "$ROOT" diff --quiet HEAD -- && git -C "$ROOT" diff --cached --quiet HEAD -- \
         || die "uncommitted changes: commit (squash) first, so the quote names what ran"
     head="$(git -C "$ROOT" rev-parse HEAD)"
+    # One run per tree. The lock is fd 9, which every target inherits, so it
+    # is held until the last process of a run exits: a run stopped mid-way
+    # leaves its builds running, and a new run beside them (or a rebase under
+    # them) links one tree's objects by another's import closure and shares
+    # their log.
+    lock="$(git -C "$ROOT" rev-parse --absolute-git-dir)/smoke-plan.lock"
+    exec 9>>"$lock"
+    flock -n 9 || die "an earlier run's processes still hold this tree ($(cat "$lock"); \`fuser -v $lock\` lists them): wait for them to exit, or kill them, then run again"
+    echo "run pid $$ on ${head:0:12}" > "$lock"
     r="$(all_targets "$@")" || exit 2
     mapfile -t names <<<"$r"
     echo "smoke-plan: ${head:0:12}: ${names[*]}" >&2

@@ -1,0 +1,288 @@
+# Tests for src/source_snapshot.ritz: a target's sources hashed once its
+# closure is found, and how a tree that moved under the build is named.
+
+import ritzlib.fs { mkdir_all, path_join, remove_dir_all, unlink, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import lib.cache { file_sha256 }
+import src.import_resolver { ImportQuery, find_closure }
+import src.source_snapshot { SourceMove, SourceSnapshot, check_unmoved, snapshot_target }
+
+# A fresh, empty directory for one test.
+[[test_helper]]
+fn fresh_dir(tag: StrView) -> String
+    let dir: String = sandbox_path("source_snapshot", tag)
+    match remove_dir_all(dir.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    var made: bool = false
+    match mkdir_all(dir.as_view())
+        Ok(_) => made = true
+        Err(_) => pass
+    assert made, "the sandbox directory"
+    dir
+
+[[test_helper]]
+fn write_text(path: StrView, text: StrView)
+    match write_file(path, text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write the file"
+
+# `name` in `dir`, holding `text`.
+[[test_helper]]
+fn file_in(dir: StrView, name: StrView, text: StrView) -> String
+    let path: String = path_join(dir, name)
+    write_text(path.as_view(), text)
+    path
+
+[[test_helper]]
+fn snapshot_of(paths: @Vec<String>) -> SourceSnapshot
+    match SourceSnapshot.take(paths)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "every source reads"
+            SourceSnapshot { paths: vec_new<String>(), digests: vec_new<String>() }
+
+[[test_helper]]
+fn sha_of(path: StrView) -> String
+    match file_sha256(path)
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the file reads"
+            string_from("")
+
+[[test]]
+fn test_snapshot_holds_still_for_an_untouched_tree() -> i32
+    let dir: String = fresh_dir("untouched")
+    var paths: Vec<String> = vec_new<String>()
+    paths.push(file_in(dir.as_view(), "a.ritz", "pub fn a() -> i32\n    1\n"))
+    paths.push(file_in(dir.as_view(), "b.ritz", "pub fn b() -> i32\n    2\n"))
+    let snap: SourceSnapshot = snapshot_of(@paths)
+    assert snap.first_changed().is_none(), "nothing changed"
+    0
+
+[[test]]
+fn test_snapshot_names_a_source_edited_after_it() -> i32
+    let dir: String = fresh_dir("edited")
+    var paths: Vec<String> = vec_new<String>()
+    paths.push(file_in(dir.as_view(), "a.ritz", "pub fn a() -> i32\n    1\n"))
+    paths.push(file_in(dir.as_view(), "b.ritz", "pub fn b() -> i32\n    2\n"))
+    let snap: SourceSnapshot = snapshot_of(@paths)
+    write_text(paths[1].as_view(), "pub fn b() -> i32\n    3\n")
+    match snap.first_changed()
+        Some(path) =>
+            assert path.eq(paths[1].as_view()), "b.ritz is the one that changed"
+        None =>
+            assert false, "an edit after the snapshot is seen"
+    0
+
+[[test]]
+fn test_snapshot_names_a_source_deleted_after_it() -> i32
+    let dir: String = fresh_dir("deleted")
+    var paths: Vec<String> = vec_new<String>()
+    paths.push(file_in(dir.as_view(), "a.ritz", "pub fn a() -> i32\n    1\n"))
+    let snap: SourceSnapshot = snapshot_of(@paths)
+    match unlink(paths[0].as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "remove a.ritz"
+    match snap.first_changed()
+        Some(path) =>
+            assert path.eq(paths[0].as_view()), "the deleted source"
+        None =>
+            assert false, "a deleted source is a change"
+    0
+
+[[test]]
+fn test_snapshot_refuses_a_source_it_cannot_read() -> i32
+    let dir: String = fresh_dir("unreadable")
+    var paths: Vec<String> = vec_new<String>()
+    paths.push(path_join(dir.as_view(), "gone.ritz"))
+    match SourceSnapshot.take(@paths)
+        Ok(_) =>
+            assert false, "a missing source has no digest"
+        Err(path) =>
+            assert path.eq(paths[0].as_view()), "the error names the source"
+    0
+
+[[test]]
+fn test_snapshot_records_the_digest_it_took_not_the_one_on_disk() -> i32
+    let dir: String = fresh_dir("record")
+    var paths: Vec<String> = vec_new<String>()
+    paths.push(file_in(dir.as_view(), "a.ritz", "pub fn a() -> i32\n    1\n"))
+    let before: String = sha_of(paths[0].as_view())
+    let snap: SourceSnapshot = snapshot_of(@paths)
+    write_text(paths[0].as_view(), "pub fn a() -> i32\n    2\n")
+    let after: String = sha_of(paths[0].as_view())
+    let json: String = snap.pairs_json()
+    assert json.contains(before.as_view()), "the manifest gets the compiled bytes' digest"
+    assert not json.contains(after.as_view()), "never the digest of what is on disk now"
+    0
+
+[[test]]
+fn test_snapshot_pairs_json_is_the_manifest_sources_array() -> i32
+    let dir: String = fresh_dir("json")
+    var paths: Vec<String> = vec_new<String>()
+    paths.push(file_in(dir.as_view(), "a.ritz", "pub fn a() -> i32\n    1\n"))
+    let snap: SourceSnapshot = snapshot_of(@paths)
+    let sha: String = sha_of(paths[0].as_view())
+    var want: String = string_from("[\n  [\n   \"")
+    want.push_str(paths[0].as_view())
+    want.push_str("\",\n   \"")
+    want.push_str(sha.as_view())
+    want.push_str("\"\n  ]\n ]")
+    let got: String = snap.pairs_json()
+    assert got.eq(want.as_view()), "json.dumps(indent=1)'s layout"
+    let no_paths: Vec<String> = vec_new<String>()
+    let none: SourceSnapshot = snapshot_of(@no_paths)
+    let empty: String = none.pairs_json()
+    assert empty.eq("[\n ]"), "no sources"
+    0
+
+# The closure of `entry` (alone in its directory, no dependencies).
+fn query_for(entry: StrView) -> ImportQuery
+    ImportQuery { entry: entry, project_root: "", deps_json: "", sources_json: "", ritz_path: "" }
+
+[[test_helper]]
+fn closure_files(entry: StrView) -> Vec<String>
+    let q: ImportQuery = query_for(entry)
+    match find_closure(@q)
+        Ok(closure) => closure.files
+        Err(_) =>
+            assert false, "the closure resolves"
+            vec_new<String>()
+
+[[test]]
+fn test_moved_is_none_while_the_tree_stands() -> i32
+    let dir: String = fresh_dir("stands")
+    file_in(dir.as_view(), "a.ritz", "pub fn a() -> i32\n    1\n")
+    let main: String = file_in(dir.as_view(), "main.ritz", "import a { a }\n")
+    let files: Vec<String> = closure_files(main.as_view())
+    let snap: SourceSnapshot = snapshot_of(@files)
+    let q: ImportQuery = query_for(main.as_view())
+    assert snap.moved(@q).is_none(), "an untouched tree has not moved"
+    0
+
+[[test]]
+fn test_moved_names_a_source_edited_during_the_build() -> i32
+    let dir: String = fresh_dir("edit")
+    file_in(dir.as_view(), "a.ritz", "pub fn a() -> i32\n    1\n")
+    let main: String = file_in(dir.as_view(), "main.ritz", "import a { a }\n")
+    let files: Vec<String> = closure_files(main.as_view())
+    let snap: SourceSnapshot = snapshot_of(@files)
+    write_text(main.as_view(), "import a { a }\n# edited\n")
+    let q: ImportQuery = query_for(main.as_view())
+    match snap.moved(@q)
+        Some(m) =>
+            match m
+                SourceMove.Changed(path) =>
+                    assert path.eq(main.as_view()), "main.ritz changed"
+                _ =>
+                    assert false, "a content change is Changed"
+        None =>
+            assert false, "an edit is a move"
+    0
+
+# The closure was found from the old main.ritz and the snapshot hashed the
+# new one: the rebase landed between the two. The modules the new main
+# imports are not in what the build compiled.
+[[test]]
+fn test_moved_names_a_module_the_closure_gained_before_the_snapshot() -> i32
+    let dir: String = fresh_dir("gained")
+    file_in(dir.as_view(), "a.ritz", "pub fn a() -> i32\n    1\n")
+    let b: String = file_in(dir.as_view(), "b.ritz", "pub fn b() -> i32\n    2\n")
+    let main: String = file_in(dir.as_view(), "main.ritz", "import a { a }\n")
+    let files: Vec<String> = closure_files(main.as_view())
+    write_text(main.as_view(), "import a { a }\nimport b { b }\n")
+    let snap: SourceSnapshot = snapshot_of(@files)
+    let q: ImportQuery = query_for(main.as_view())
+    match snap.moved(@q)
+        Some(m) =>
+            match m
+                SourceMove.Joined(path) =>
+                    assert path.eq(b.as_view()), "b.ritz joined"
+                _ =>
+                    assert false, "a new import is Joined"
+        None =>
+            assert false, "a module the build never compiled is a move"
+    0
+
+[[test]]
+fn test_moved_names_a_module_the_closure_lost_before_the_snapshot() -> i32
+    let dir: String = fresh_dir("lost")
+    let a: String = file_in(dir.as_view(), "a.ritz", "pub fn a() -> i32\n    1\n")
+    file_in(dir.as_view(), "b.ritz", "pub fn b() -> i32\n    2\n")
+    let main: String = file_in(dir.as_view(), "main.ritz", "import a { a }\nimport b { b }\n")
+    let files: Vec<String> = closure_files(main.as_view())
+    write_text(main.as_view(), "import b { b }\n")
+    let snap: SourceSnapshot = snapshot_of(@files)
+    let q: ImportQuery = query_for(main.as_view())
+    match snap.moved(@q)
+        Some(m) =>
+            match m
+                SourceMove.Left(path) =>
+                    assert path.eq(a.as_view()), "a.ritz left"
+                _ =>
+                    assert false, "a dropped import is Left"
+        None =>
+            assert false, "a module the closure no longer reaches is a move"
+    0
+
+[[test]]
+fn test_moved_names_a_closure_that_no_longer_resolves() -> i32
+    let dir: String = fresh_dir("unresolved")
+    file_in(dir.as_view(), "a.ritz", "pub fn a() -> i32\n    1\n")
+    let main: String = file_in(dir.as_view(), "main.ritz", "import a { a }\n")
+    let files: Vec<String> = closure_files(main.as_view())
+    write_text(main.as_view(), "import nowhere { x }\n")
+    let snap: SourceSnapshot = snapshot_of(@files)
+    let q: ImportQuery = query_for(main.as_view())
+    match snap.moved(@q)
+        Some(m) =>
+            match m
+                SourceMove.Unresolved(_) => pass
+                _ =>
+                    assert false, "an import that resolves nowhere is Unresolved"
+        None =>
+            assert false, "a closure that fails to resolve is a move"
+    0
+
+[[test]]
+fn test_source_move_describes_what_moved() -> i32
+    let changed: String = SourceMove.Changed(string_from("/w/a.ritz")).describe()
+    assert changed.eq("/w/a.ritz changed during the build"), "Changed"
+    let joined: String = SourceMove.Joined(string_from("/w/b.ritz")).describe()
+    assert joined.eq("the import closure gained /w/b.ritz during the build"), "Joined"
+    let left: String = SourceMove.Left(string_from("/w/c.ritz")).describe()
+    assert left.eq("the import closure lost /w/c.ritz during the build"), "Left"
+    let gone: String = SourceMove.Unresolved(string_from("Error: x")).describe()
+    assert gone.eq("the import closure stopped resolving during the build: Error: x"), "Unresolved"
+    0
+
+[[test]]
+fn test_snapshot_target_fails_a_target_whose_source_cannot_be_read() -> i32
+    let dir: String = fresh_dir("target")
+    var paths: Vec<String> = vec_new<String>()
+    paths.push(file_in(dir.as_view(), "a.ritz", "pub fn a() -> i32\n    1\n"))
+    assert snapshot_target("app", "  hammer", @paths).is_ok(), "a readable closure"
+    paths.push(path_join(dir.as_view(), "gone.ritz"))
+    assert snapshot_target("app", "  hammer", @paths).is_err(), "a missing source fails the target"
+    0
+
+[[test]]
+fn test_check_unmoved_fails_only_a_target_whose_tree_moved() -> i32
+    let dir: String = fresh_dir("check")
+    file_in(dir.as_view(), "a.ritz", "pub fn a() -> i32\n    1\n")
+    let main: String = file_in(dir.as_view(), "main.ritz", "import a { a }\n")
+    let files: Vec<String> = closure_files(main.as_view())
+    let snap: SourceSnapshot = snapshot_of(@files)
+    let q: ImportQuery = query_for(main.as_view())
+    assert check_unmoved("app", @snap, @q).is_ok(), "a tree that stood still links"
+    write_text(main.as_view(), "import a { a }\n# moved\n")
+    assert check_unmoved("app", @snap, @q).is_err(), "a tree that moved does not"
+    0
