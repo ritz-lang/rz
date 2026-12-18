@@ -84,6 +84,10 @@ REFUSED = {
     "generic_base_ret": "fn f() -> *^Zork<u8>\n    null\n",
     "generic_base_in_arg": "struct P\n    a: Option<*^Zork<u8>>\n",
     "vec_without_import": "fn f(a: @^Vec<u8>) -> i64\n    0\n",
+    # A return type however far its fn's name is: a signature over 4 KiB,
+    # on one line and broken across lines inside its brackets.
+    "ret_after_long_params": "fn f(" + ", ".join(f"param_{k:03d}: i64" for k in range(300)) + ") -> ^Nope\n    0\n",
+    "ret_after_long_params_lines": "fn f(\n" + "".join(f"    param_{k:03d}: i64,\n" for k in range(300)) + ") -> *^Nope\n    null\n",
 }
 
 # One case per compiler, a table of sites (`assert_refusals` batches the

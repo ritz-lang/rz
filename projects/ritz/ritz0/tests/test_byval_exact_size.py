@@ -67,7 +67,10 @@ struct Q
 enum E
     P(i64)
     R
-"""
+""" + "".join(f"\nstruct D{k}\n    d: {'Q' if k == 0 else f'D{k - 1}'}\n" for k in range(40))
+
+# D39 holds Q forty structs deep: measuring it is one walk down the chain.
+DEEP = "v.b" + ".d" * 40 + ".a[30]"
 
 # name: (fields, LLVM alloc size, the statements that fill `v` from `k`,
 #        the condition that `v` was filled from `k`)
@@ -130,6 +133,14 @@ CASES = {
         256,
         "    v.a = k as u8\n    v.b.a[30] = (k + 1) as i64\n",
         "v.a == k as u8 and v.b.a[30] == (k + 1) as i64",
+    ),
+    # The same past forty nested structs.  ritz1 measured each level's size
+    # and alignment by two walks of everything below it, 2^40 steps.
+    "ND": (
+        "    a: u8\n    b: D39\n",
+        256,
+        f"    v.a = k as u8\n    {DEEP} = (k + 1) as i64\n",
+        f"v.a == k as u8 and {DEEP} == (k + 1) as i64",
     ),
     # A tagged user enum: 236 + 16 + 1 = 253 unpadded.
     "TE": (
