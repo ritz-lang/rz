@@ -23,7 +23,7 @@ pytestmark = pytest.mark.unit
 RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 
 # status-return counts 86 exempt
-# protocol boundaries (Writer.push_bytes, the Display bodies, sys_*).
+# protocol boundaries (sys_*).
 # sys_getrandom is one more sys_* raw pair: the count-or-errno the
 # kernel returns, with ritzlib.random.getrandom the Result wrapper.
 # sys_openat and sys_mkdirat are the same shape for the walk that
@@ -41,7 +41,7 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # ritzlib.confined's remove, remove_dir and symlink.
 # sys_input_axis is the raw 0-or--errno under
 # ritzlib.input.input_axis_range.
-PINS = {"out-param": (0, 14), "status-return": (0, 103)}
+PINS = {"out-param": (0, 14), "status-return": (0, 99)}
 
 
 def test_ritzlib_c_shapes_only_go_down():

@@ -485,8 +485,9 @@ the call is a statement and using its value is an error.
 piece: each piece goes to the Writer's sink, `fn(@&Writer, StrView) -> i64`,
 as one view, as `Writer.write` sends it; a Writer whose sink takes anything
 else is an error. The first piece that fails stops the call, nothing after it
-is written, and its errno is the `Err`. A `show` that returns a negative count fails the
-same way. `format_into` (below) appends and has no value.
+is written, and its errno is the `Err`. A `show` that returns `Err` fails the
+same way: `FmtError.Io(e)` is `Err(e)`, `FmtError.BadSpec` is `Err(Errno.Inval)`. `format_into` (below) has a
+value only when its sink's `push_bytes` returns a `Result`.
 
 ```ritz
 import ritzlib.errno
@@ -657,8 +658,12 @@ fn main() -> i32
 
 The sink is evaluated once, before any placeholder. Placeholders are then
 evaluated left to right, each once. `format_into` only appends and never
-clears the buffer, and it produces no value. `push_bytes`'s result, if it has
-one, is discarded.
+clears the buffer. When the sink's `push_bytes` returns a `Result<(), E>`
+(`Writer`'s is `Result<(), FmtError>`), each append is checked as it is made:
+the first `Err` stops the call, nothing after it is appended, and it is the
+call's value; otherwise the value is `Ok(())`. So `format_into(w, "x={x}")?`
+propagates a full Writer. With any other `push_bytes` (`String`, `Vec<u8>`,
+`GrowBuf`) the call has no value and `push_bytes`'s result is discarded.
 
 A placeholder formats exactly as `print` prints it (the table above), so a
 `u64` holding 2^64 - 1 appends `18446744073709551615`. Both use the same

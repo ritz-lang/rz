@@ -1026,13 +1026,29 @@ fn fmt_missing_impl(s: *EmitterState, span: SrcSpan, ft: *FmtType, tname: StrVie
     format_into(@&m, "type `{p}` doesn't implement {tname}; add `impl {tname} for {p}`")
     fmt_error_at(s, span, m.as_view())
 
-# `e.<method>(w)` through the trait impl `m`'s receiver: `e` in a hidden local.
+# ritzlib.fmt's conversion of a show's Result<i64, FmtError> to the print's
+# status (the count, or the -errno), as ritz0's _emit_display_call.
+const FMT_STATUS_FN: StrView = "__fmt_status"
+
+# `e.<method>(w)` through the trait impl `m`'s receiver: `e` in a hidden
+# local. The method's Result goes through __fmt_status to the print's status;
+# a program whose own trait returns a bare count (no ritzlib.fmt) passes it
+# as it is.
 fn fmt_call_impl(s: *EmitterState, e: *Expr, ft: *FmtType, sink: *PrintSink, span: SrcSpan, method: StrView) -> i32
     let id: *Expr = fmt_materialize(s, e, ft, span)
     let w: *Expr = fmt_writer_arg(s, sink, span)
     if w == null
         return 0
-    let got: i32 = emit_expr_method(s, fmt_method_expr(id, method, w, span))
+    let call: *Expr = fmt_method_expr(id, method, w, span)
+    var got: i32 = 0
+    if find_fn(s, FMT_STATUS_FN) == null
+        got = emit_expr_method(s, call)
+    else
+        let status: *Expr = fmt_expr_zero(ExprKind.Call, span)
+        status.func_name = FMT_STATUS_FN
+        status.args = call
+        fmt_note_slots(s, status)
+        got = emit_expr(s, status)
     fmt_check(s, sink, got)
     got
 
@@ -1965,6 +1981,8 @@ struct FmtSink
     recv: i32          # register holding the sink as a `ptr`
     callee: StrView    # push_bytes's IR name, as ir_name spells it (no `@`)
     fn_def: *FnDef     # its params and return type
+    result: i32        # a Result-returning push_bytes: the slot holding the call's value; else 0
+    done_label: i32    # with `result`: the label the first Err jumps to
 
 # The bytes of a formatted value: a `ptr` register and its i64 length register.
 struct ByteRegs
@@ -2057,17 +2075,36 @@ fn fmt_push_len(s: *EmitterState, len: PushLen)
 
 # `  call void @push_bytes(ptr %.recv, ` or `  %.r = call <ret> @...`, by
 # push_bytes's return type: the call up to its data argument.
-fn fmt_push_call_open(s: *EmitterState, k: *FmtSink)
+# Returns the call's register, 0 for a void push_bytes.
+fn fmt_push_call_open(s: *EmitterState, k: *FmtSink) -> i32
+    var r: i32 = 0
     if k.fn_def.return_type == TypeKind.Void
         format_into(s, "  call void ")
     else
-        let r: i32 = next_reg(s)
+        r = next_reg(s)
         format_into(s, "  %.{r} = call ")
         fmt_emit_ret_type(s, k.fn_def)
         format_into(s, " ")
     let callee: StrView = k.callee
     let recv: i32 = k.recv
     format_into(s, "@{callee}(ptr %.{recv}, ")
+    r
+
+# A Result-returning push_bytes's value `r` into the call's slot, and on Err
+# (tag 1; Ok is 0) to the end: nothing after it is appended.
+fn fmt_push_check(s: *EmitterState, k: *FmtSink, r: i32)
+    if k.result == 0 or r == 0
+        return
+    format_into(s, "  store ")
+    fmt_emit_ret_type(s, k.fn_def)
+    let slot: i32 = k.result
+    let tag: i32 = next_reg(s)
+    let failed: i32 = next_reg(s)
+    format_into(s, " %.{r}, ptr %.{slot}\n  %.{tag} = load i8, ptr %.{slot}\n  %.{failed} = icmp ne i8 %.{tag}, 0\n")
+    let ok: i32 = next_label(s)
+    let done: i32 = k.done_label
+    format_into(s, "  br i1 %.{failed}, label %L{done}, label %L{ok}\n")
+    begin_block(s, ok)
 
 # push_bytes(sink, Span<u8> { ptr: data, len }). `data` is a `ptr` register.
 fn fmt_push(s: *EmitterState, k: *FmtSink, data: i32, len: PushLen)
@@ -2082,9 +2119,10 @@ fn fmt_push(s: *EmitterState, k: *FmtSink, data: i32, len: PushLen)
     format_into(s, " %.{sv1}, i64 ")
     fmt_push_len(s, len)
     format_into(s, ", 1\n")
-    fmt_push_call_open(s, k)
+    let r: i32 = fmt_push_call_open(s, k)
     emit_param_llvm_type(s, p2)
     format_into(s, " %.{sv2})\n")
+    fmt_push_check(s, k, r)
 
 # Append bytes known at compile time.
 fn fmt_push_const(s: *EmitterState, k: *FmtSink, data: StrView)
@@ -2230,8 +2268,28 @@ pub fn emit_format_into(s: *EmitterState, e: *Expr) -> i32
 
     let v: i32 = emit_expr(s, sink)
     let callee_ir: String = push_bytes_ir_name(s, tn, fd)
-    var k: FmtSink = FmtSink { recv: reg_as_ptr(s, v), callee: callee_ir.as_view(), fn_def: fd }
+    var k: FmtSink = FmtSink { recv: reg_as_ptr(s, v), callee: callee_ir.as_view(), fn_def: fd, result: 0, done_label: 0 }
+    if not push_bytes_is_result(fd)
+        return emit_format_literal(s, @k, lit)
+    # The value is the first Err a push returns, else Ok(()): the slot starts
+    # zeroed, tag 0, which is Ok with an empty payload.
+    let slot: i32 = next_reg(s)
+    entry_alloca_reg_begin_named(s, slot)
+    let result_ir: String = ir_name(fd.return_type_name)
+    format_into(s, "{result_ir.as_view()}  ; format_into: its value\n")
+    entry_alloca_reg_end(s)
+    emit_aggregate_zero(s, fd.return_type_name, slot)
+    k.result = slot
+    k.done_label = next_label(s)
     emit_format_literal(s, @k, lit)
+    let done: i32 = k.done_label
+    format_into(s, "  br label %L{done}\n")
+    begin_block(s, done)
+    let out: i32 = next_reg(s)
+    format_into(s, "  %.{out} = load ")
+    fmt_emit_ret_type(s, fd)
+    format_into(s, ", ptr %.{slot}\n")
+    out
 
 # The helpers fmt_push_value calls. Emitted once, after the functions, by a
 # module that used any of them; ritz0's _format_int_helper /
