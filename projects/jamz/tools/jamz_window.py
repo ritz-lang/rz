@@ -65,31 +65,42 @@ class Node:
     selected: bool
 
 
-def read_tree(text: str) -> list[Node] | None:
+@dataclass
+class Tree:
+    promised: int       # the node count its header gives
+    nodes: list[Node]   # the node lines found whole, up to that many
+
+
+def read_tree(text: str) -> Tree | None:
     """The last accessibility tree printed in `text`, or None for none.
 
     A line the console put between the tree's own is skipped, not taken for
-    a node: only a line shaped as iris prints a node counts toward the n the
-    header promises."""
+    a node: only a line shaped as iris prints a node, and where the tree's
+    shape allows one (the root alone at depth 0, each node at most one
+    deeper than the one before), counts toward the n the header promises.
+    The tail of a node line another process's line cut in two fails that,
+    so a cut-up tree comes back short of its promise."""
     lines = text.splitlines()
     start = None
-    count = 0
+    promised = 0
     for i, line in enumerate(lines):
         m = HEADER.search(line)
         if m:
-            start, count = i + 1, int(m.group(1))
+            start, promised = i + 1, int(m.group(1))
     if start is None:
         return None
     nodes: list[Node] = []
     for line in lines[start:]:
-        if len(nodes) == count:
+        if len(nodes) == promised:
             break
         m = NODE.match(line)
         if m is None:
             continue
-        indent = len(m.group(1))
-        nodes.append(Node(indent // 2, m.group(2), m.group(3), m.group(4) is not None))
-    return nodes if len(nodes) == count else None
+        depth = len(m.group(1)) // 2
+        fits = depth == 0 if not nodes else 1 <= depth <= nodes[-1].depth + 1
+        if fits:
+            nodes.append(Node(depth, m.group(2), m.group(3), m.group(4) is not None))
+    return Tree(promised, nodes)
 
 
 def children(nodes: list[Node], index: int) -> list[Node]:
@@ -120,10 +131,13 @@ def clock_seconds(nodes: list[Node]) -> int | None:
     return None
 
 
-def tree_problems(nodes: list[Node] | None, title: str) -> list[str]:
+def tree_problems(tree: Tree | None, title: str) -> list[str]:
     """What the window's tree fails to show; empty when it shows it all."""
-    if nodes is None:
-        return ["no whole accessibility tree on serial"]
+    if tree is None:
+        return ["no accessibility tree on serial: Ctrl+D never reached the window"]
+    if len(tree.nodes) < tree.promised:
+        return [f"the tree on serial is cut up: {len(tree.nodes)} of {tree.promised} node lines whole"]
+    nodes = tree.nodes
     problems = []
     if find(nodes, "heading", title) is None:
         problems.append(f"no heading titled {title!r}")
@@ -142,13 +156,13 @@ def tree_problems(nodes: list[Node] | None, title: str) -> list[str]:
 
 
 def cmd_tree(args: argparse.Namespace) -> int:
-    nodes = read_tree(Path(args.log).read_text(errors="replace"))
-    problems = tree_problems(nodes, args.title)
+    tree = read_tree(Path(args.log).read_text(errors="replace"))
+    problems = tree_problems(tree, args.title)
     for p in problems:
         print(f"FAIL: the window's tree: {p}")
     if problems:
         return EXIT_FAIL
-    print(f"PASS: the window showed {args.title!r} at {clock_seconds(nodes)} s, "
+    print(f"PASS: the window showed {args.title!r} at {clock_seconds(tree.nodes)} s, "
           f"a lit seek segment and a lit visualiser bar")
     return 0
 
