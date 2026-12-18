@@ -6,7 +6,8 @@
 # state below, the screen `view` draws from it, and `update`, the one place
 # either changes. It has no spawn authority. Enter asks prism-session to
 # launch a command or open a file through `Effect.Request`, and the session
-# decides whether and what to start.
+# decides whether and what to start. Ctrl+Enter on a file, or Enter on one no
+# app is registered for, asks its host for the "Open with" chooser instead.
 #
 # Each change to the field also starts a file search (index.launcher's
 # FileSearch). The launcher never waits for it: its host answers from the
@@ -22,7 +23,7 @@ import iris.core.geom { Length }
 import iris.core.style { Align }
 import iris.core.theme { Space, Surface, Tone }
 import iris.ui.app { App, Effect, Request }
-import iris.ui.key { Key }
+import iris.ui.key { ENTER_CODE, Key }
 import iris.ui.node { Node, Role, column, row, spacer, text, text_field }
 import iris.ui.window { Window, rows_around }
 import index.file_index { FileKind }
@@ -30,6 +31,8 @@ import index.launcher { FileSearch }
 import index.protocol { FileResult, SearchReply }
 import launcher.executables { Executables }
 import launcher.rank { Pick, rank }
+import open.client { FileAction, file_action }
+import protocol.event { Modifiers }
 import term.terminal { RZSH }
 import broker.registry { AppEntry, Registry, TERMINAL_PROGRAM }
 
@@ -40,10 +43,12 @@ const HINT: StrView = "type a command"
 
 # What a launch request asks of the session: run a command line in a new
 # terminal, start a registered app that is its own display client by its
-# id, or open a file in the app registered for it.
+# id, open a file in the app registered for it, or show the "Open with"
+# chooser for a file.
 pub const LAUNCH_COMMAND: StrView = "launch"
 pub const LAUNCH_APP: StrView = "launch-app"
 pub const OPEN_FILE: StrView = "open"
+pub const CHOOSE_APP: StrView = "choose"
 
 # What choosing a row asks the session for.
 pub enum LaunchAction
@@ -146,7 +151,7 @@ pub enum Msg
     QueryChanged(String)
     FilesFound(i64, SearchReply)    # the index's answer to the file search of that generation
     Move(i64)               # +1 down, -1 up, wrapping
-    Run                     # Enter on the active row
+    Run(Modifiers)          # Enter on the active row, with the modifiers held
     Choose(i64)             # a row clicked
     Dismiss
 
@@ -205,7 +210,8 @@ fn panel_keys(key: Key) -> Option<Msg>
         Escape => Some(Msg.Dismiss)
         Up => Some(Msg.Move(-1))
         Down => Some(Msg.Move(1))
-        Enter => Some(Msg.Run)
+        Enter => Some(Msg.Run(Modifiers.none()))
+        Ctrl(c) => if c == ENTER_CODE then Some(Msg.Run(Modifiers.none().with_ctrl())) else None
         _ => None
 
 impl App<Msg> for Launcher
@@ -249,27 +255,36 @@ impl App<Msg> for Launcher
                 if n > 0
                     self.active = (self.active + by + n) % n
                 Effect.None
-            Run => self.launch(self.active)
-            Choose(i) => self.launch(i)
+            Run(mods) => self.launch(self.active, mods)
+            Choose(i) => self.launch(i, Modifiers.none())
             Dismiss => Effect.Close
 
 impl Launcher
     # Asks the session to run row `i`'s command or open its file, or to run
-    # the field's text when nothing is listed. An empty command asks for
-    # nothing.
-    fn launch(self: @Launcher, i: i64) -> Effect
+    # the field's text when nothing is listed. A file goes to the chooser
+    # when `mods` say so or no app is registered for it. An empty command
+    # asks for nothing.
+    fn launch(self: @Launcher, i: i64, mods: Modifiers) -> Effect
         let listed: bool = i >= 0 and i < self.hits.len()
         if listed
             match self.hits[i].direct()
                 Some(id) => return Effect.Request(Request.new(LAUNCH_APP, id))
                 None => pass
             match self.hits[i].path()
-                Some(path) => return Effect.Request(Request.new(OPEN_FILE, path))
+                Some(path) => return self.open(path, mods)
                 None => pass
         let command: StrView = if listed then self.hits[i].command() else self.query.as_view()
         if command.len == 0
             return Effect.None
         Effect.Request(Request.new(LAUNCH_COMMAND, command))
+
+    # Opens the file at `path` in its handler, or asks for the chooser.
+    fn open(self: @Launcher, path: StrView, mods: Modifiers) -> Effect
+        let action: StrView = match file_action(mods)
+            FileAction.Choose => CHOOSE_APP
+            FileAction.OpenDefault =>
+                if self.apps.handler_for(path).is_some() then OPEN_FILE else CHOOSE_APP
+        Effect.Request(Request.new(action, path))
 
 # One hit: its name, and the command line it runs, dimmed.
 fn hit_row(hit: @LaunchItem, index: i64, active: bool) -> Node<Msg>
