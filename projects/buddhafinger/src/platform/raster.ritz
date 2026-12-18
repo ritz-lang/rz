@@ -3,10 +3,11 @@
 # A Raster paints the grid core/paint composes (Painter.frame, then
 # Painter.grid) in one of angelo's monospace faces onto a premultiplied
 # RGBA8888 Surface the caller lends, a row strip at a time: the row's
-# paper, then each cell's background, glyph, underline and the cursor. It
-# keeps the cells and the cursor it last painted, so a frame repaints only
-# the rows whose cells or cursor changed, and returns them for the caller to
-# commit. It holds no connection to a display.
+# paper, then each cell's background, glyph, underline and the cursor: in
+# its shape while the surface has the keyboard, a hollow block while it does
+# not. It keeps the cells and the cursor it last painted, so a frame repaints
+# only the rows whose cells or cursor changed, and returns them for the
+# caller to commit. It holds no connection to a display.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -20,9 +21,11 @@ import core.modes { CursorShape }
 import core.screen { Caret, Cell, Grid, Size, grid_new }
 import core.theme { index_rgb }
 
-# A bar cursor's width and an underline cursor's height, in pixels.
+# A bar cursor's width, an underline cursor's height and a hollow cursor's
+# outline, in pixels.
 const CARET_BAR_W: i64 = 2
 const CARET_UNDERLINE_H: i64 = 2
+const CARET_OUTLINE: i64 = 1
 # How far a placeholder box for a character the face lacks sits inside its
 # cell, in pixels.
 const PLACEHOLDER_INSET: i64 = 2
@@ -52,6 +55,8 @@ pub struct Raster
     palette: Palette
     shown: Grid             # the cells the surface holds, when `last` is Some
     last: Option<Caret>     # the cursor the surface holds; None: nothing this raster drew
+    focused: bool           # the next paint draws the cursor in its shape, else hollow
+    drawn_focused: bool     # whether the cursor the surface holds is in its shape
     pen: Pen                # the last cell's look, kept for the next cell in the same one
 
 impl Raster
@@ -60,12 +65,26 @@ impl Raster
     pub fn new(face: Face, palette: Palette) -> Raster
         let empty = grid_new(Size { rows: 0, cols: 0 })
         let plain = Lettering.plain(opaque_rgb(palette.bg), opaque_rgb(palette.fg))
-        Raster { face: face, palette: palette, shown: empty, last: None, pen: Pen.new(plain) }
+        Raster {
+            face: face,
+            palette: palette,
+            shown: empty,
+            last: None,
+            focused: true,
+            drawn_focused: true,
+            pen: Pen.new(plain),
+        }
 
     # The surface's contents are unknown (it was lost or replaced): the next
     # paint repaints every row.
     pub fn invalidate(self: @&Raster)
         self.last = None
+
+    # Whether the surface has the keyboard: the next paint draws the cursor
+    # in its shape when it has, a hollow block when it has not, and repaints
+    # the cursor's row when that changes.
+    pub fn set_focused(self: @&Raster, focused: bool)
+        self.focused = focused
 
     # Bring `out` up to date with `grid` and the cursor at `caret`; return
     # the rows repainted, top first. `out` must hold what this raster last
@@ -77,15 +96,19 @@ impl Raster
         let resized: bool = grid.rows != self.shown.rows or grid.cols != self.shown.cols
         if resized
             self.shown = grid_new(Size { rows: grid.rows as i32, cols: grid.cols as i32 })
+        let refocused: bool = self.focused != self.drawn_focused
         var damaged: Vec<i64> = vec_new<i64>()
         for r in 0..grid.rows
             let caret_rows: bool = match self.last
-                Some(before) => caret_moved(before, caret) and (r == before.row or r == caret.row)
+                Some(before) =>
+                    let redrawn: bool = refocused or caret_moved(before, caret)
+                    redrawn and (r == before.row or r == caret.row)
                 None => true
             if resized or caret_rows or self.row_changed(grid, r)
                 self.paint_row(grid, r, caret, out)
                 damaged.push(r)
         self.last = Some(caret)
+        self.drawn_focused = self.focused
         damaged
 
     # True when row `r` of `grid` differs from the row the surface holds.
@@ -113,7 +136,8 @@ impl Raster
     # One cell at (x0, y0) over the row's paper: its background, glyph and
     # underline, then the cursor when `caret` says it is on the cell. A
     # block cursor is the cell in the cursor's color with the glyph carved
-    # out of it in the cell's background.
+    # out of it in the cell's background; without focus every cursor is an
+    # outline of the cell over its own look.
     fn paint_cell(
         self: @&Raster, cell: Cell, x0: i64, y0: i64, caret: Option<CursorShape>, out: @Surface
     )
@@ -125,7 +149,7 @@ impl Raster
             fg = bg
             bg = swap
         let block: bool = match caret
-            Some(shape) => shape == CursorShape.Block
+            Some(shape) => shape == CursorShape.Block and self.focused
             None => false
         if block
             fg = bg
@@ -148,6 +172,9 @@ impl Raster
         let caret_word: u32 = opaque_rgb(self.palette.caret)
         match caret
             Some(shape) =>
+                if not self.focused
+                    outline(x0, y0, cell_w, cell_h, CARET_OUTLINE, caret_word, out)
+                    return
                 match shape
                     CursorShape.Block => pass
                     CursorShape.Bar => out.fill(x0, y0, CARET_BAR_W, cell_h, caret_word)
@@ -170,10 +197,14 @@ impl Raster
         let top: i64 = y0 + inset
         let w: i64 = self.face.cell_w() - 2 * inset
         let h: i64 = self.face.cell_h() - 2 * inset
-        out.fill(left, top, w, 1, look.ink)
-        out.fill(left, top + h - 1, w, 1, look.ink)
-        out.fill(left, top, 1, h, look.ink)
-        out.fill(left + w - 1, top, 1, h, look.ink)
+        outline(left, top, w, h, 1, look.ink, out)
+
+# The `w` x `h` box at (x0, y0) drawn as its edges, `thick` pixels in `ink`.
+fn outline(x0: i64, y0: i64, w: i64, h: i64, thick: i64, ink: u32, out: @Surface)
+    out.fill(x0, y0, w, thick, ink)
+    out.fill(x0, y0 + h - thick, w, thick, ink)
+    out.fill(x0, y0, thick, h, ink)
+    out.fill(x0 + w - thick, y0, thick, h, ink)
 
 # True when the cursor `after` is not `before`: moved, or another shape.
 fn caret_moved(before: Caret, after: Caret) -> bool
