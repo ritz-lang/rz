@@ -52,6 +52,11 @@ import goliath.gang { GangHeader, GangError }
 # The blocks one node takes on the device.
 pub const NODE_BLOCKS: u64 = 4
 
+# CLOCK passes `Tree.shed` makes at most: the first clears the marks recent
+# lookups left, so a second finds every clean node it reaches unmarked; a
+# third covers what the second's stop at `keep` left marked.
+const SHED_PASSES: i64 = 3
+
 # A node below this many bytes is merged with a sibling when they fit.
 const NODE_UNDERFULL: i64 = NODE_SIZE / 4
 
@@ -136,6 +141,7 @@ struct TreeNode
     birth: u64              # the group that made this version
     at: Laddr               # where sync put or will put it
     written: Option<Edge>   # None while the node is dirty
+    touched: bool           # reached since the last shed pass looked (`shed`)
     leaves: Vec<Item>
     branches: Vec<Branch>
 
@@ -180,6 +186,7 @@ fn empty_node(level: u8, birth: u64) -> TreeNode
         birth: birth,
         at: Laddr { block: 0 },
         written: None,
+        touched: true,
         leaves: vec_new<Item>(),
         branches: vec_new<Branch>(),
     }
@@ -293,6 +300,69 @@ impl Tree
     # store's node cache, which only spares the reads of nodes not loaded.
     pub fn resident(self: @Tree) -> i64
         self.nodes.len() - self.spare.len()
+
+    # Drop loaded nodes until at most `keep` are resident, by CLOCK: a
+    # pass from the root collapses each clean child that nothing reached
+    # since the last pass back to its Edge, with everything loaded below
+    # it, and clears the mark of each one something did. A clean node has
+    # no dirty descendant, so a collapse loses no change and the next
+    # lookup reads the node again. The root and the open group's dirty
+    # paths stay. Not while a quiesced group awaits its sync: its frozen
+    # tree shares these nodes. The nodes dropped.
+    pub fn shed(self: @&Tree, keep: i64) -> i64
+        var dropped: i64 = 0
+        var pass_no: i64 = 0
+        while self.resident() > keep and pass_no < SHED_PASSES
+            dropped += self.shed_pass(keep)
+            pass_no += 1
+        dropped
+
+    # One CLOCK pass of `shed`, depth first, stopping once `keep` is met.
+    fn shed_pass(self: @&Tree, keep: i64) -> i64
+        var dropped: i64 = 0
+        var stack: [9]Frame
+        var depth: i64 = 1
+        stack[0] = Frame { node: self.root, next: 0 }
+        while depth > 0 and self.resident() > keep
+            let top: Frame = stack[depth - 1]
+            if top.next >= self.nodes[top.node.index].branches.len()
+                depth -= 1
+                continue
+            stack[depth - 1].next = top.next + 1
+            match self.nodes[top.node.index].branches[top.next].child
+                Mem(c) =>
+                    if self.is_dirty(c)
+                        stack[depth] = Frame { node: c, next: 0 }
+                        depth += 1
+                    else if self.nodes[c.index].touched
+                        self.nodes[c.index].touched = false
+                        stack[depth] = Frame { node: c, next: 0 }
+                        depth += 1
+                    else
+                        match self.nodes[c.index].written
+                            Some(edge) =>
+                                dropped += self.collapse(c)
+                                self.nodes[top.node.index].branches[top.next].child = Child.Disk(edge)
+                            None => unreachable("a clean node has been written")
+                Disk(_) =>
+                    pass
+        dropped
+
+    # Recycle `node` and every node loaded below it: a clean subtree. The
+    # nodes recycled.
+    fn collapse(self: @&Tree, node: NodeId) -> i64
+        var todo: Vec<NodeId> = vec_new<NodeId>()
+        todo.push(node)
+        var count: i64 = 0
+        while todo.len() > 0
+            let n: NodeId = todo.pop()
+            for i in 0..self.nodes[n.index].branches.len()
+                match self.nodes[n.index].branches[i].child
+                    Mem(c) => todo.push(c)
+                    Disk(_) => pass
+            self.recycle(n)
+            count += 1
+        count
 
     # Zero the keys and values of every node in the arena, then drop them
     # all: nothing the tree read or made stays in memory. The tree holds no
@@ -521,6 +591,7 @@ fn child_at<S: NodeStore>(
 ) -> Result<NodeId, TreeError>
     match t.nodes[parent.index].branches[i].child
         Mem(id) =>
+            t.nodes[id.index].touched = true
             Ok(id)
         Disk(edge) =>
             let floor: Vec<u8> = t.nodes[parent.index].branches[i].first.clone()

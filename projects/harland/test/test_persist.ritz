@@ -1,40 +1,42 @@
-# Harland - the persistent subtree's commits and saves
-# (kernel/src/fs/REPLACEMENT.md)
+# Harland - the persistent tree on the pool (docs/PERSISTENT_TREE.md)
 #
-# fs/persist.ritz is the part of kfs that decides what /var holds and when
-# it reaches the storage device: the save gate (one writer at a time), plain
-# commits (published at once, saved later) and durable commits (O_SYNC:
-# fork, change, save, adopt); fs/open_plan.ritz is when an O_CREAT creates.
-# Both are pure, so these tests drive it with a RAM disk that can fail on demand and
-# a gate whose park plays the caller that holds it.
+# fs/persist.ritz serves /var and /home from the pool's Goliath 2 volume:
+# the save gate (one caller at a time), changes published at once and
+# committed later, syncs through the intent log, a truncating open's shadow
+# file and its publish, and the reopen after a failed commit.
+# fs/open_plan.ritz is when an O_CREAT creates. Both are pure, so these
+# tests drive them with a RAM disk that can fail on demand and a gate whose
+# park plays the caller that holds it. What a reboot reads is the pool
+# opened again on a copy of the disk.
 
-import ritzlib.span { Span, span_from_strview }
+import ritzlib.span { Span, span_from_strview, span_from_vec }
 import ritzlib.strview { StrView }
 import ritzlib.string { String, string_from }
 import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.result
 import ritzlib.option
+import ritzlib.box { Box, box_empty, box_new }
+import ritzlib.memory { Allocator, PageSource, page_source_get }
 import goliath.hosted { memory_store_new, hosted_allocator }
 import goliath.alloc { allocator_alloc, allocator_free }
-import ritzlib.memory { Allocator }
-import goliath.blob_id { blob_id_zero }
 import goliath.blob_store { MemoryBlobStore, memory_store_free, memory_store_new_in }
-import goliath.namespace { Namespace, namespace_new, namespace_read, namespace_exists, namespace_stat, namespace_write, namespace_write_mode, namespace_mkdir, namespace_mkdir_mode, namespace_readlink, NsStat }
+import goliath.namespace {
+    Namespace, namespace_new, namespace_read, namespace_exists, namespace_stat, namespace_write,
+    namespace_write_mode, namespace_mkdir, namespace_mkdir_mode, namespace_readlink
+}
 import goliath.block_store { BlockDevice }
-import ritzlib.box { Box, box_empty, box_new }
-import ritzlib.memory { PageSource, page_source_get }
-import goliath.import_g1 { load_namespace }
-import fs.g2 { KernelVolume, g2_format, g2_open }
+import goliath.format { BLOCK_SIZE }
 import goliath.error { ErrorCode }
+import goliath.inode { InodeKind }
+import goliath.volume { VolumeError, VolumeStat, FileHandle, DirHandle }
+import fs.g2 { KernelVolume, g2_format, g2_open }
 import syscall.errno { Errno }
 import fs.vfs { O_WRONLY, O_CREAT, O_TRUNC, O_EXCL, O_SYNC, O_NOFOLLOW }
 import fs.open_plan { WriteMode, OpenPlan, LinkRule, open_plan, link_rule }
 import fs.persist {
-    Persist, SaveGate, SaveStats, FileCommit, RemoveKind, persist_new, persist_save,
-    persist_flush_pending, persist_commit, persist_commit_durable, persist_mkdir,
-    persist_mkdir_mode, persist_remove, remove_entry, persist_rename, rename_entry, link_entry,
-    persist_link, persist_chmod, set_modified_entry, persist_set_modified, symlink_entry, persist_symlink,
-    persist_checked, SyncMark
+    Persist, SaveGate, SaveStats, FileCommit, RemoveKind, SyncMark, Shadow, PoolSpaceBytes,
+    persist_new, persist_checked, remove_entry, rename_entry, link_entry, symlink_entry,
+    set_modified_entry, SHADOW_DIR, PublishAs
 }
 import fs.route {
     Tree, route, route_is_dir, route_is_persist, route_is_persist_root, route_is_sys,
@@ -55,26 +57,22 @@ struct RamDisk
 
 fn ram_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     let d: *RamDisk = dev as *RamDisk
-    if lba + count as u64 > (*d).sectors
+    if lba + count as u64 > d.sectors
         return -5
-    let disk: [u8] = (*d).data[(lba * 512) as i64..((lba + count as u64) * 512) as i64]
-    var i: i64 = 0
-    while i < disk.len
+    let disk: [u8] = d.data[(lba * 512) as i64..((lba + count as u64) * 512) as i64]
+    for i in 0..disk.len
         *(buf + i) = disk[i]
-        i = i + 1
     0
 
 fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     let d: *RamDisk = dev as *RamDisk
-    if (*d).fail_write or lba + count as u64 > (*d).sectors
+    if d.fail_write or lba + count as u64 > d.sectors
         return -5
-    (*d).writes = (*d).writes + 1
+    d.writes = d.writes + 1
     d.written = d.written + count as i64
-    let disk: [u8] = (*d).data[(lba * 512) as i64..((lba + count as u64) * 512) as i64]
-    var i: i64 = 0
-    while i < disk.len
+    let disk: [u8] = d.data[(lba * 512) as i64..((lba + count as u64) * 512) as i64]
+    for i in 0..disk.len
         disk[i] = *(buf + i)
-        i = i + 1
     0
 
 fn ram_flush(dev: *u8) -> i32
@@ -93,131 +91,10 @@ fn ram_new(sectors: u64) -> RamDisk
     }
 
 fn ram_device(d: *RamDisk) -> BlockDevice
-    BlockDevice { dev: d as *u8, sectors: (*d).sectors, read: ram_read, write: ram_write, flush: ram_flush }
+    BlockDevice { dev: d as *u8, sectors: d.sectors, read: ram_read, write: ram_write, flush: ram_flush }
 
-# What the parked holder does when the waiter parks: it finishes its own
-# work (g_holder_work) and releases the gate. g_park_writes records the
-# device writes when the waiter parked, so a test can see the waiter wrote
-# nothing before the holder was done.
-var g_park_calls: i32 = 0
-var g_park_writes: i64 = -1
-var g_holder: *Persist = null
-var g_disk: *RamDisk = null
-var g_holder_work: i32 = 0
-var g_can_park: bool = true
-
-const HOLDER_SAVES: i32 = 1        # the holder's save was in flight
-const HOLDER_COMMITS: i32 = 2      # the holder was committing /late
-
-fn test_park() -> bool
-    g_park_calls = g_park_calls + 1
-    if not g_can_park
-        return false
-    g_park_writes = (*g_disk).writes
-    # The holder's own section, run as it would after its wake: it owns the
-    # gate until it clears `held`.
-    if g_holder_work == HOLDER_SAVES
-        let r = persist_save_held(g_holder)
-    else if g_holder_work == HOLDER_COMMITS
-        let r = commit_held(g_holder, "/late", "late")
-    (*g_holder).gate.held = false
-    true
-
-fn test_wake()
-    pass
-
-# The holder's work, done while it holds the gate: the unlocked steps are
-# what persist_save and persist_commit run inside it.
-fn persist_save_held(p: *Persist) -> Result<(), Errno>
-    (*p).gate.held = false
-    let r = persist_save(p)
-    (*p).gate.held = true
-    r
-
-fn commit_held(p: *Persist, path: StrView, text: StrView) -> Result<(), Errno>
-    (*p).gate.held = false
-    let r = plain(p, path, text)
-    (*p).gate.held = true
-    r
-
-fn test_gate() -> SaveGate
-    SaveGate { held: false, waits: 0, park: test_park, wake: test_wake }
-
-# A persistent subtree on `disk`, empty, nothing saved yet.
-struct Rig
-    store: MemoryBlobStore
-    ns: Namespace
-    dev: BlockDevice
-    disk: RamDisk
-    vol: Box<KernelVolume>
-
-# A rig, wired: its device and namespace point into it, so it is made in
-# place (rig_new, then rig_wire on the local) and stays put.
-fn rig_new() -> Rig
-    rig_sized(POOL_SECTORS)
-
-# A pool holds a whole 16 MiB chunk and its labels.
-const POOL_SECTORS: u64 = 40960
-
-# rig_new on a disk of `sectors` sectors
-fn rig_sized(sectors: u64) -> Rig
-    var disk: RamDisk = ram_new(sectors)
-    let dev: BlockDevice = BlockDevice { dev: null, sectors: 0, read: ram_read, write: ram_write, flush: ram_flush }
-    var store: MemoryBlobStore = memory_store_new()
-    Rig { store: store, ns: Namespace { store: null, root: blob_id_zero() }, dev: dev, disk: disk, vol: box_empty<KernelVolume>() }
-
-[[test_helper]]
-fn rig_wire(r: *Rig) -> *Rig
-    (*r).dev = ram_device(@(*r).disk)
-    (*r).ns = namespace_new(@(*r).store)
-    match g2_format(@(*r).dev, 1)
-        Ok(v) => (*r).vol = box_new<KernelVolume>(v)
-        Err(_) =>
-            assert false, "the pool formats"
-    g_park_calls = 0
-    g_park_writes = -1
-    g_holder_work = 0
-    g_can_park = true
-    g_disk = @(*r).disk
-    r
-
-# A clock that moves CLOCK_STEP_NS each time it is read
-const CLOCK_STEP_NS: u64 = 1000
-var g_clock_ns: u64 = 0
-
-fn test_clock() -> u64
-    g_clock_ns = g_clock_ns + CLOCK_STEP_NS
-    g_clock_ns
-
-fn rig_persist(r: *Rig) -> Persist
-    persist_new(@(*r).ns, (*r).vol.as_ptr(), @(*r).dev, test_gate(), test_clock)
-
-fn rig_end(r: *Rig)
-    memory_store_free(@(*r).store)
-    (*r).disk.data.deinit()
-
-fn commit_of(path: StrView, text: StrView, mode: WriteMode) -> FileCommit
-    FileCommit { path: path, data: span_from_strview(text), mode: mode, mtime: 7, excl: false }
-
-fn plain(p: *Persist, path: StrView, text: StrView) -> Result<(), Errno>
-    let c: FileCommit = commit_of(path, text, WriteMode.Keep)
-    persist_commit(p, @c)
-
-fn durable(p: *Persist, path: StrView, text: StrView) -> Result<(), Errno>
-    let c: FileCommit = commit_of(path, text, WriteMode.Keep)
-    persist_commit_durable(p, @c)
-
-fn errno_of<T>(r: Result<T, Errno>) -> i32
-    match r
-        Ok(_) => 0
-        Err(e) => e as i32
-
-fn reads(ns: *Namespace, path: StrView, want: StrView) -> bool
-    let got: Span<u8> = namespace_read(ns, path)
-    got.ptr != null and got.as_strview().eq(want)
-
-# A copy of the disk under `dev` as the power cut now would leave it: the
-# RAM disk's writes are durable as they complete.
+# A copy of the disk under `dev` as a power cut now would leave it: the RAM
+# disk's writes are durable as they complete.
 fn ram_cut(dev: *BlockDevice) -> RamDisk
     let d: *RamDisk = dev.dev as *RamDisk
     RamDisk {
@@ -229,236 +106,320 @@ fn ram_cut(dev: *BlockDevice) -> RamDisk
         flushes: 0
     }
 
-# The pool on `dev` as a reboot after a power cut now loads it, into `ns`:
-# opened on a copy, so the replay's commit leaves the live pool alone.
-fn image_loaded(dev: *BlockDevice, store: *MemoryBlobStore, ns: *Namespace) -> bool
+# What the parked holder does when the waiter parks: it finishes its own
+# work (g_holder_work) and releases the gate. g_park_writes records the
+# device writes when the waiter parked, so a test can see the waiter wrote
+# nothing before the holder was done.
+var g_park_calls: i32 = 0
+var g_park_writes: i64 = -1
+var g_holder: *Persist = null
+var g_disk: *RamDisk = null
+var g_holder_work: HolderWork = HolderWork.Nothing
+var g_can_park: bool = true
+
+# What the caller holding the gate was doing when another came.
+enum HolderWork
+    Nothing
+    Saves           # its save was in flight
+    Writes          # it was writing /late
+
+fn test_park() -> bool
+    g_park_calls = g_park_calls + 1
+    if not g_can_park
+        return false
+    g_park_writes = g_disk.writes
+    let holder: @&Persist = @&*g_holder
+    # The holder's own section, run as it would after its wake: it owns the
+    # gate until it clears `held`, so its call runs with the gate open.
+    holder.gate.held = false
+    match g_holder_work
+        HolderWork.Saves =>
+            let _ = holder.save()
+        HolderWork.Writes =>
+            let _ = plain(holder, "/late", "late")
+        HolderWork.Nothing => pass
+    holder.gate.held = false
+    true
+
+fn test_wake()
+    pass
+
+fn test_gate() -> SaveGate
+    SaveGate { held: false, waits: 0, park: test_park, wake: test_wake }
+
+# A clock that moves CLOCK_STEP_NS each time it is read
+const CLOCK_STEP_NS: u64 = 1000
+var g_clock_ns: u64 = 0
+
+fn test_clock() -> u64
+    g_clock_ns = g_clock_ns + CLOCK_STEP_NS
+    g_clock_ns
+
+# The file clock: each change's time
+const FILE_NS: u64 = 7000
+
+fn file_clock() -> u64
+    FILE_NS
+
+# A pool on a RAM disk. Made in place (rig_new, then rig_wire or rig_boot
+# on the local) so its device points into it and it stays put.
+struct Rig
+    dev: BlockDevice
+    disk: RamDisk
+    vol: Box<KernelVolume>
+
+# A pool holds a whole 16 MiB chunk and its labels.
+const POOL_SECTORS: u64 = 40960
+
+fn rig_new() -> Rig
+    rig_of(ram_new(POOL_SECTORS))
+
+fn rig_of(disk: RamDisk) -> Rig
+    let dev: BlockDevice = BlockDevice { dev: null, sectors: 0, read: ram_read, write: ram_write, flush: ram_flush }
+    Rig { dev: dev, disk: disk, vol: box_empty<KernelVolume>() }
+
+# The rig's disk formatted as an empty pool, and the parking state reset.
+[[test_helper]]
+fn rig_wire(r: *Rig) -> *Rig
+    r.dev = ram_device(@r.disk)
+    match g2_format(@r.dev, 1)
+        Ok(v) => r.vol = box_new<KernelVolume>(v)
+        Err(_) =>
+            assert false, "the pool formats"
+    g_park_calls = 0
+    g_park_writes = -1
+    g_holder_work = HolderWork.Nothing
+    g_can_park = true
+    g_disk = @r.disk
+    r
+
+# A rig on a copy of `from`'s disk as a power cut now leaves it: a reboot.
+fn rig_cut(from: *Rig) -> Rig
+    rig_of(ram_cut(@from.dev))
+
+# The pool on the rig's disk opened, as a boot opens it.
+[[test_helper]]
+fn rig_boot(r: *Rig) -> *Rig
+    r.dev = ram_device(@r.disk)
+    match g2_open(@r.dev, 1)
+        Ok(v) => r.vol = box_new<KernelVolume>(v)
+        Err(_) =>
+            assert false, "the pool opens"
+    r
+
+fn rig_persist(r: *Rig) -> Persist
+    persist_new(r.vol.as_ptr(), @r.dev, test_gate(), test_clock, file_clock)
+
+fn commit_of(path: StrView, text: StrView, mode: WriteMode) -> FileCommit
+    FileCommit { path: path, data: span_from_strview(text), mode: mode, mtime: 7, excl: false }
+
+# The whole-file write of `text` at `path`.
+fn plain(p: @&Persist, path: StrView, text: StrView) -> Result<(), Errno>
+    let c: FileCommit = commit_of(path, text, WriteMode.Keep)
+    p.write_file(@c)
+
+# A whole-file write of `data` at `path`
+fn file_commit(path: StrView, data: Span<u8>) -> FileCommit
+    FileCommit { path: path, data: data, mode: WriteMode.Keep, mtime: 7, excl: false }
+
+fn errno_of<T>(r: Result<T, Errno>) -> i32
+    match r
+        Ok(_) => 0
+        Err(e) => e as i32
+
+fn errno_is<T>(r: Result<T, Errno>, want: Errno) -> bool
+    errno_of(r) == want as i32
+
+# Every byte the file `h` holds.
+fn read_all(p: @&Persist, h: @FileHandle) -> Result<Vec<u8>, Errno>
+    let size: i64 = p.stat_handle(h)?.size as i64
+    var buf: Vec<u8> = vec_zeroed<u8>(size)
+    var got: i64 = 0
+    while got < size
+        let n: i64 = p.read_at(h, got as u64, buf[got..size])?
+        if n == 0
+            return Err(Errno.Io)
+        got += n
+    Ok(buf)
+
+# The file at `path` as the running pool serves it, through a handle.
+fn live_text(p: @&Persist, path: StrView) -> Result<Vec<u8>, Errno>
+    let h: FileHandle = p.open(path)?
+    let r: Result<Vec<u8>, Errno> = read_all(p, @h)
+    let closed: Result<(), Errno> = p.close(h)
+    let bytes: Vec<u8> = r?
+    closed?
+    Ok(bytes)
+
+# Whether the running pool holds `path` = `want`; "" for no file.
+fn live_reads(p: @&Persist, path: StrView, want: StrView) -> bool
+    match live_text(p, path)
+        Ok(b) => want.len() > 0 and span_from_vec<u8>(@b).as_strview().eq(want)
+        Err(e) => want.len() == 0 and e == Errno.NoEnt
+
+# Whether the file `h` holds reads `want`.
+fn handle_reads(p: @&Persist, h: @FileHandle, want: StrView) -> bool
+    match read_all(p, h)
+        Ok(b) => span_from_vec<u8>(@b).as_strview().eq(want)
+        Err(_) => false
+
+# What the pool on `dev` holds at `path` after a power cut now and a reboot.
+fn image_file(dev: *BlockDevice, path: StrView) -> Result<Vec<u8>, VolumeError>
     var cut: RamDisk = ram_cut(dev)
     var cut_dev: BlockDevice = ram_device(@cut)
-    var ok: bool = false
     match g2_open(@cut_dev, 1)
         Ok(v) =>
             var vol: KernelVolume = v
-            *ns = namespace_new(store)
-            ok = load_namespace(@&vol.v, ns).is_ok()
-        Err(_) => pass
-    ok
+            vol.v.read(path)
+        Err(_) => Err(VolumeError.Io)
 
-# Whether the image on `dev` (a reboot) holds `path` = `want`; "" for no file.
+# Whether a reboot reads `path` = `want` from the pool on `dev`; "" for no
+# file.
 fn image_reads(dev: *BlockDevice, path: StrView, want: StrView) -> bool
-    var store: MemoryBlobStore = memory_store_new()
-    var ns: Namespace
-    var ok: bool = false
-    if image_loaded(dev, @store, @ns)
-        if want.len == 0
-            ok = not namespace_exists(@ns, path)
-        else
-            ok = reads(@ns, path, want)
-    memory_store_free(@store)
-    ok
+    match image_file(dev, path)
+        Ok(b) => want.len() > 0 and span_from_vec<u8>(@b).as_strview().eq(want)
+        Err(why) =>
+            match why
+                VolumeError.NotFound => want.len() == 0
+                _ => false
 
-# ============================================================================
-# Durable commits: old everywhere or new everywhere
-# ============================================================================
+# What a reboot finds at `path`, no link followed; None when it is missing.
+fn image_stat(dev: *BlockDevice, path: StrView) -> Option<VolumeStat>
+    var cut: RamDisk = ram_cut(dev)
+    var cut_dev: BlockDevice = ram_device(@cut)
+    match g2_open(@cut_dev, 1)
+        Ok(v) =>
+            var vol: KernelVolume = v
+            match vol.v.stat(path)
+                Ok(st) => Some(st)
+                Err(_) => None
+        Err(_) => None
 
-# A durable commit whose save fails: the running system and the image both
-# still hold the old bytes, and close's error is EIO.
-[[test]]
-fn test_durable_commit_failed_save_is_old_everywhere() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert durable(@p, "/f", "old").is_ok()
-    (*r).disk.fail_write = true
-    assert errno_of(durable(@p, "/f", "new")) == Errno.Io as i32
-    assert reads(@(*r).ns, "/f", "old")
-    (*r).disk.fail_write = false
-    assert image_reads(@(*r).dev, "/f", "old")
-    rig_end(r)
-    0
+# A stat for a failed lookup's arm: nothing real has inode 0.
+fn no_stat() -> VolumeStat
+    VolumeStat { ino: 0, kind: InodeKind.File, size: 0, mode: 0, links: 0, mtime_ns: 0 }
 
-# fault-sync fails every save the same way, without touching the disk.
-[[test]]
-fn test_durable_commit_under_fault_sync_is_old_everywhere() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert durable(@p, "/f", "old").is_ok()
-    p.fault_sync = true
-    let before: i64 = (*r).disk.writes
-    assert errno_of(durable(@p, "/f", "new")) == Errno.Io as i32
-    assert (*r).disk.writes == before
-    assert reads(@(*r).ns, "/f", "old")
-    assert image_reads(@(*r).dev, "/f", "old")
-    p.fault_sync = false
-    p.fault_persist = true
-    assert errno_of(durable(@p, "/f", "new")) == Errno.Io as i32
-    assert reads(@(*r).ns, "/f", "old")
-    rig_end(r)
-    0
-
-# A durable commit whose log sync fails puts the old file back in the
-# volume's open group, as RAM holds it, so the two stay in step without the
-# subtree diverging, and the next save writes the old file; a deferred
-# create leaves no file there either.
-[[test]]
-fn test_durable_commit_failed_sync_is_old_after_the_next_save() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert durable(@p, "/f", "old").is_ok()
-    p.fault_sync = true
-    assert errno_of(durable(@p, "/f", "new")) == Errno.Io as i32
-    let fresh: FileCommit = commit_of("/n", "fresh", WriteMode.Set(384))
-    assert errno_of(persist_commit_durable(@p, @fresh)) == Errno.Io as i32
-    assert not p.diverged, "the volume holds what RAM holds again"
-    p.fault_sync = false
-    assert persist_save(@p).is_ok()
-    assert reads(@r.ns, "/f", "old")
-    assert image_reads(@r.dev, "/f", "old")
-    assert image_reads(@r.dev, "/n", "")
-    rig_end(r)
-    0
-
-# A durable commit that syncs: new bytes live and in the log, so a power
-# cut now replays them, and a plain commit before it went out with it. The
-# group commit is still owed.
-[[test]]
-fn test_durable_commit_syncs_and_leaves_the_commit_owed() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert persist_save(@p).is_ok()
-    assert plain(@p, "/a", "plain").is_ok()
-    assert p.pending
-    assert durable(@p, "/b", "durable").is_ok()
-    assert p.pending, "the group commit is still owed"
-    assert p.stats.saves == 1, "a log sync, not a save"
-    assert reads(@(*r).ns, "/b", "durable")
-    assert image_reads(@(*r).dev, "/b", "durable")
-    assert image_reads(@(*r).dev, "/a", "plain")
-    rig_end(r)
-    0
-
-# A deferred create (O_SYNC | O_CREAT of a missing path) whose save fails
-# leaves no file, not an empty one; one that saves has the open's mode.
-[[test]]
-fn test_deferred_create_failed_save_leaves_no_file() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert persist_save(@p).is_ok()
-    (*r).disk.fail_write = true
-    let c: FileCommit = commit_of("/n", "fresh", WriteMode.Set(384))
-    assert errno_of(persist_commit_durable(@p, @c)) == Errno.Io as i32
-    assert not namespace_exists(@(*r).ns, "/n")
-    (*r).disk.fail_write = false
-    assert image_reads(@(*r).dev, "/n", "")
-    assert persist_commit_durable(@p, @c).is_ok()
-    var mode: u32 = 0
-    match namespace_stat(@(*r).ns, "/n")
-        Ok(st) => mode = st.mode
-        Err(_) => return 1
-    assert mode == 384
-    assert image_reads(@(*r).dev, "/n", "fresh")
-    rig_end(r)
-    0
-
-# O_EXCL holds at the close too: a deferred exclusive create of a path
-# created since its open fails EEXIST and writes nothing.
-[[test]]
-fn test_deferred_exclusive_create_fails_if_the_path_appeared() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert plain(@p, "/x", "theirs").is_ok()
-    let before: i64 = (*r).disk.writes
-    var c: FileCommit = commit_of("/x", "mine", WriteMode.Set(420))
-    c.excl = true
-    assert errno_of(persist_commit_durable(@p, @c)) == Errno.Exist as i32
-    assert (*r).disk.writes == before
-    assert reads(@(*r).ns, "/x", "theirs")
-    rig_end(r)
-    0
-
-# Two deferred creates of one missing path (neither O_EXCL): the last close
-# wins, and the first's file is what it replaced.
-[[test]]
-fn test_two_deferred_creates_last_close_wins() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    let first: FileCommit = commit_of("/n", "first", WriteMode.Set(420))
-    let second: FileCommit = commit_of("/n", "second", WriteMode.Set(420))
-    assert persist_commit_durable(@p, @first).is_ok()
-    assert persist_commit_durable(@p, @second).is_ok()
-    assert reads(@(*r).ns, "/n", "second")
-    assert image_reads(@(*r).dev, "/n", "second")
-    rig_end(r)
-    0
-
-# ============================================================================
-# Plain commits and saves
-# ============================================================================
-
-# A plain commit whose save fails: new in RAM, old after a reboot, still
-# pending; the next good save makes them agree.
-[[test]]
-fn test_plain_commit_failed_save_stays_pending() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert plain(@p, "/f", "old").is_ok()
-    assert persist_save(@p).is_ok()
-    assert plain(@p, "/f", "new").is_ok()
-    (*r).disk.fail_write = true
-    assert errno_of(persist_save(@p)) == Errno.Io as i32
-    assert reads(@(*r).ns, "/f", "new")
-    assert p.pending
-    (*r).disk.fail_write = false
-    assert image_reads(@(*r).dev, "/f", "old")
-    assert persist_save(@p).is_ok()
-    assert not p.pending
-    assert image_reads(@(*r).dev, "/f", "new")
-    rig_end(r)
-    0
-
-# fault-persist fails a plain commit before it changes anything; mkdir is a
-# commit too, and Exist is fine for it.
-[[test]]
-fn test_plain_commit_under_fault_persist_changes_nothing() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert persist_mkdir(@p, "/d").is_ok()
-    assert persist_mkdir(@p, "/d").is_ok()
-    assert plain(@p, "/d/f", "old").is_ok()
-    p.fault_persist = true
-    assert errno_of(plain(@p, "/d/f", "new")) == Errno.Io as i32
-    assert errno_of(persist_mkdir(@p, "/e")) == Errno.Io as i32
-    assert reads(@(*r).ns, "/d/f", "old")
-    assert not namespace_exists(@(*r).ns, "/e")
-    rig_end(r)
-    0
-
-# mkdirat's mode reaches the subtree: the new directory has the bits it asked
-# for, not the default.
-[[test]]
-fn test_persist_mkdir_mode_sets_the_directory_mode() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert persist_mkdir_mode(@p, "/shared", 511).is_ok()     # 0777
-    match namespace_stat(@(*r).ns, "/shared")
-        Ok(st) =>
-            assert st.mode == 511, "the mode mkdirat asked for"
+# What the running pool says of `path`; fails the calling test if missing.
+[[test_helper]]
+fn live_stat(p: @&Persist, path: StrView) -> VolumeStat
+    match p.stat(path)
+        Ok(st) => st
         Err(_) =>
-            assert false, "the directory exists"
-    rig_end(r)
+            assert false, "the pool holds the path"
+            no_stat()
+
+# What a reboot says of `path`; fails the calling test if it is missing.
+[[test_helper]]
+fn booted_stat(dev: *BlockDevice, path: StrView) -> VolumeStat
+    match image_stat(dev, path)
+        Some(st) => st
+        None =>
+            assert false, "the rebooted pool holds the path"
+            no_stat()
+
+# A Persist whose first group is committed, so a committed head names the
+# log and a sync writes it rather than commit.
+[[test_helper]]
+fn anchored(r: *Rig) -> Persist
+    var p: Persist = rig_persist(r)
+    assert p.save().is_ok(), "the first save"
+    p
+
+# A Persist with its shadow directory made and committed, as the mount
+# leaves it.
+[[test_helper]]
+fn mounted(r: *Rig) -> Persist
+    var p: Persist = rig_persist(r)
+    assert p.clear_shadows().is_ok(), "the shadow directory is made"
+    assert p.save().is_ok(), "the first save"
+    p
+
+# ============================================================================
+# Saves: published at once, committed later
+# ============================================================================
+
+# A change is served at once and owes a save; a reboot before the save
+# finds the last committed state, and a save makes the two agree.
+[[test]]
+fn test_write_file_is_live_at_once_and_owes_a_save() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert plain(@&p, "/f", "old").is_ok()
+    assert p.save().is_ok()
+    assert not p.pending
+    assert plain(@&p, "/f", "new").is_ok()
+    assert live_reads(@&p, "/f", "new"), "live at once"
+    assert p.pending, "the save is owed"
+    assert image_reads(@r.dev, "/f", "old"), "not yet committed"
+    assert p.save().is_ok()
+    assert not p.pending
+    assert image_reads(@r.dev, "/f", "new")
+    0
+
+# A save under fault-sync is EIO before it writes anything; the change
+# stays owed.
+[[test]]
+fn test_save_under_fault_sync_is_eio_and_writes_nothing() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    assert plain(@&p, "/f", "one").is_ok()
+    p.fault_sync = true
+    let writes: i64 = r.disk.writes
+    assert errno_is(p.save(), Errno.Io)
+    assert errno_is(p.flush_pending(), Errno.Io)
+    assert r.disk.writes == writes
+    assert p.pending
+    assert not p.reopen_due, "nothing was attempted"
+    0
+
+# A FileCommit's mode reaches a new file, and `excl` refuses an existing
+# one, changing nothing.
+[[test]]
+fn test_write_file_sets_the_mode_and_excl_refuses_an_existing_file() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    let fresh: FileCommit = commit_of("/n", "fresh", WriteMode.Set(384))
+    assert p.write_file(@fresh).is_ok()
+    assert live_stat(@&p, "/n").mode == 384
+    assert p.save().is_ok()
+    var again: FileCommit = commit_of("/n", "again", WriteMode.Set(420))
+    again.excl = true
+    assert errno_is(p.write_file(@again), Errno.Exist)
+    assert live_reads(@&p, "/n", "fresh")
+    assert not p.pending, "a refusal owes nothing"
+    0
+
+# A durable whole-file write is in the log when it returns: a power cut
+# before the next commit replays it.
+[[test]]
+fn test_write_file_durable_survives_a_power_cut() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    let c: FileCommit = commit_of("/f", "durable", WriteMode.Keep)
+    assert p.write_file_durable(@c).is_ok()
+    assert p.stats.saves == 1, "a log sync, not a save"
+    assert p.pending, "the group commit is still owed"
+    assert image_reads(@r.dev, "/f", "durable")
+    0
+
+# A durable write whose sync fails under fault-sync is EIO.
+[[test]]
+fn test_write_file_durable_under_fault_sync_is_eio() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    p.fault_sync = true
+    let c: FileCommit = commit_of("/f", "durable", WriteMode.Keep)
+    assert errno_is(p.write_file_durable(@c), Errno.Io)
+    assert image_reads(@r.dev, "/f", ""), "nothing reached the device"
     0
 
 # Each save that reaches the device is counted with how long it took by the
-# Persist's clock and the image bytes it wrote (the whole tree first, then
-# only what changed); a durable commit's log sync is not a save, and a
+# Persist's clock and the pool bytes it wrote; a sync is not a save, and a
 # failed save leaves the counts as they were.
 [[test]]
 fn test_saves_are_counted_and_timed() -> i32
@@ -466,32 +427,32 @@ fn test_saves_are_counted_and_timed() -> i32
     let r: *Rig = rig_wire(@rig)
     var p: Persist = rig_persist(r)
     assert p.stats.saves == 0
-    assert plain(@p, "/f", "one").is_ok()
-    assert persist_save(@p).is_ok()
+    assert plain(@&p, "/f", "one").is_ok()
+    assert p.save().is_ok()
     let first: SaveStats = p.stats
     assert first.saves == 1
     assert first.last_ns == CLOCK_STEP_NS
     assert first.last_bytes > 0, "a save writes"
-    assert durable(@p, "/g", "two, longer").is_ok()
-    assert p.stats.saves == 1, "a durable commit syncs the log"
-    assert persist_save(@p).is_ok()
+    var mark: SyncMark = p.sync_mark()
+    assert plain(@&p, "/g", "two, longer").is_ok()
+    assert p.fsync(@&mark).is_ok()
+    assert p.stats.saves == 1, "a sync is not a save"
+    assert p.save().is_ok()
     let second: SaveStats = p.stats
     assert second.saves == 2
     assert second.last_bytes > 0, "the save writes"
     r.disk.fail_write = true
-    assert plain(@p, "/f", "three").is_ok()
-    assert persist_save(@p).is_err()
+    assert plain(@&p, "/f", "three").is_ok()
+    assert p.save().is_err()
     let failed: SaveStats = p.stats
     assert failed.saves == 2
     assert failed.last_bytes == second.last_bytes
-    assert p.diverged, "a failed commit parts the subtree from the disk"
-    rig_end(r)
     0
 
 const SAVED_FILE_BYTES: i64 = 65536
 
 # A save's bytes are everything written to the pool since the save before
-# it: the file data a commit wrote as well as the commit's own metadata.
+# it: the file data a change wrote as well as the commit's own metadata.
 [[test]]
 fn test_a_save_counts_the_file_data_written_since_the_last_save() -> i32
     var rig: Rig = rig_new()
@@ -501,26 +462,32 @@ fn test_a_save_counts_the_file_data_written_since_the_last_save() -> i32
     for i in 0..SAVED_FILE_BYTES
         big.set(i, (i % 251 + 1) as u8)
     let c: FileCommit = file_commit("/big", big[0..SAVED_FILE_BYTES])
-    assert persist_commit(@p, @c).is_ok()
-    assert persist_save(@p).is_ok()
+    assert p.write_file(@c).is_ok()
+    assert p.save().is_ok()
     assert p.stats.last_bytes >= SAVED_FILE_BYTES as u64
-    assert plain(@p, "/f", "one").is_ok()
-    assert persist_save(@p).is_ok()
+    assert plain(@&p, "/f", "one").is_ok()
+    assert p.save().is_ok()
     assert p.stats.last_bytes < SAVED_FILE_BYTES as u64, "only what changed since"
-    rig_end(r)
+    0
+
+# Without a storage device every call is NoDev.
+[[test]]
+fn test_no_device_is_nodev() -> i32
+    var p: Persist = persist_new(0 as *KernelVolume, 0 as *BlockDevice, test_gate(), test_clock, file_clock)
+    assert errno_is(p.save(), Errno.NoDev)
+    var mark: SyncMark = p.sync_mark()
+    assert errno_is(p.fsync(@&mark), Errno.NoDev), "no log to sync"
+    assert errno_is(plain(@&p, "/f", "x"), Errno.NoDev)
+    assert errno_is(p.stat("/f"), Errno.NoDev)
+    assert errno_is(p.mkdir("/d", 493), Errno.NoDev)
+    assert p.newest_ns() == 0
     0
 
 # ============================================================================
 # fsync: the intent log
 # ============================================================================
 
-# A Persist whose first group is committed, so a committed head names the
-# log and a sync writes it rather than commit.
-[[test_helper]]
-fn anchored(r: *Rig) -> Persist
-    var p: Persist = rig_persist(r)
-    assert persist_save(@p).is_ok(), "the first save"
-    p
+const LOG_BLOCK_SECTORS: i64 = 8
 
 # fsync after a write is one log block and one flush: no group commit, so no
 # tree, space map or uberblock write.
@@ -530,7 +497,7 @@ fn test_fsync_costs_one_log_flush_and_no_commit() -> i32
     let r: *Rig = rig_wire(@rig)
     var p: Persist = anchored(r)
     var mark: SyncMark = p.sync_mark()
-    assert plain(@p, "/f", "synced").is_ok()
+    assert plain(@&p, "/f", "synced").is_ok()
     let flushes: i64 = r.disk.flushes
     let written: i64 = r.disk.written
     assert p.fsync(@&mark).is_ok()
@@ -540,35 +507,30 @@ fn test_fsync_costs_one_log_flush_and_no_commit() -> i32
     assert p.pending, "the group commit is still owed"
     assert p.fsync(@&mark).is_ok()
     assert r.disk.flushes - flushes == 1, "nothing new to sync costs nothing"
-    rig_end(r)
     0
 
-const LOG_BLOCK_SECTORS: i64 = 8
-
 # A power cut after an fsync and before the next commit: the next boot
-# replays the synced write and loses what came after it.
+# replays the synced changes and loses what came after them.
 [[test]]
 fn test_fsync_survives_a_power_cut_before_the_commit() -> i32
     var rig: Rig = rig_new()
     let r: *Rig = rig_wire(@rig)
     var p: Persist = anchored(r)
     var mark: SyncMark = p.sync_mark()
-    assert plain(@p, "/f", "committed").is_ok()
-    assert persist_save(@p).is_ok()
-    assert plain(@p, "/f", "synced").is_ok()
-    assert persist_mkdir(@p, "/d").is_ok()
+    assert plain(@&p, "/f", "committed").is_ok()
+    assert p.save().is_ok()
+    assert plain(@&p, "/f", "synced").is_ok()
+    assert p.mkdir("/d", 493).is_ok()
     assert p.fsync(@&mark).is_ok()
-    assert plain(@p, "/f", "lost").is_ok()
-    assert plain(@p, "/d/g", "lost too").is_ok()
+    assert plain(@&p, "/f", "lost").is_ok()
+    assert plain(@&p, "/d/g", "lost too").is_ok()
     assert image_reads(@r.dev, "/f", "synced")
     assert image_reads(@r.dev, "/d/g", "")
-    rig_end(r)
     0
 
 # A log write that fails is reported at the next fsync of every handle open
-# when it failed, and none reports success first; after a commit makes the
-# changes durable, syncs succeed again. A handle opened after the failure
-# hears only of later ones.
+# when it failed, and none reports success first; after that, syncs succeed
+# again. A handle opened after the failure hears only of later ones.
 [[test]]
 fn test_failed_log_write_is_eio_once_on_every_handle() -> i32
     var rig: Rig = rig_new()
@@ -576,34 +538,39 @@ fn test_failed_log_write_is_eio_once_on_every_handle() -> i32
     var p: Persist = anchored(r)
     var a: SyncMark = p.sync_mark()
     var b: SyncMark = p.sync_mark()
-    assert plain(@p, "/f", "one").is_ok()
+    assert plain(@&p, "/f", "one").is_ok()
     r.disk.fail_write = true
-    assert errno_of(p.fsync(@&a)) == Errno.Io as i32
+    assert errno_is(p.fsync(@&a), Errno.Io)
     r.disk.fail_write = false
-    assert errno_of(p.fsync(@&b)) == Errno.Io as i32, "b hears of a's failure"
-    assert persist_save(@p).is_ok()
+    assert errno_is(p.fsync(@&b), Errno.Io), "b hears of a's failure"
     var c: SyncMark = p.sync_mark()
     assert p.fsync(@&a).is_ok(), "a was told"
     assert p.fsync(@&b).is_ok(), "b was told"
     assert p.fsync(@&c).is_ok(), "c opened after it"
     assert image_reads(@r.dev, "/f", "one")
-    rig_end(r)
     0
 
-# fault-sync fails every fsync with EIO before it writes.
+# fault-sync fails every fsync with EIO before it writes, and counts it
+# against every handle.
 [[test]]
 fn test_fsync_under_fault_sync_is_eio_and_writes_nothing() -> i32
     var rig: Rig = rig_new()
     let r: *Rig = rig_wire(@rig)
     var p: Persist = anchored(r)
     var mark: SyncMark = p.sync_mark()
-    assert plain(@p, "/f", "one").is_ok()
+    var other: SyncMark = p.sync_mark()
+    assert plain(@&p, "/f", "one").is_ok()
     p.fault_sync = true
     let writes: i64 = r.disk.writes
-    assert errno_of(p.fsync(@&mark)) == Errno.Io as i32
+    assert errno_is(p.fsync(@&mark), Errno.Io)
     assert r.disk.writes == writes
-    rig_end(r)
+    p.fault_sync = false
+    assert errno_is(p.fsync(@&other), Errno.Io), "the other handle hears of it"
     0
+
+# ============================================================================
+# save_later: one save per window
+# ============================================================================
 
 # A clock a test sets: g_manual_ns, unmoved by reading it
 var g_manual_ns: u64 = 0
@@ -613,51 +580,51 @@ fn manual_clock() -> u64
 
 const WINDOW_NS: u64 = 50
 
-# A lone commit after a quiet spell saves at once; a commit owes nothing
-# more once saved.
+fn manual_persist(r: *Rig) -> Persist
+    persist_new(r.vol.as_ptr(), @r.dev, test_gate(), manual_clock, file_clock)
+
+# A lone change after a quiet spell saves at once; nothing is owed after.
 [[test]]
-fn test_save_later_saves_a_lone_commit_at_once() -> i32
+fn test_save_later_saves_a_lone_change_at_once() -> i32
     var rig: Rig = rig_new()
     let r: *Rig = rig_wire(@rig)
-    var p: Persist = persist_new(@r.ns, r.vol.as_ptr(), @r.dev, test_gate(), manual_clock)
+    var p: Persist = manual_persist(r)
     g_manual_ns = 100
     let formatted: i64 = r.disk.writes
     assert p.save_later(WINDOW_NS).is_ok()
     assert r.disk.writes == formatted, "nothing owed, nothing written"
-    assert plain(@p, "/f", "one").is_ok()
+    assert plain(@&p, "/f", "one").is_ok()
     assert p.save_later(WINDOW_NS).is_ok()
     assert p.stats.saves == 1
     assert not p.pending
     assert image_reads(@r.dev, "/f", "one")
-    rig_end(r)
     0
 
-# A burst of commits saves at most once per window from the last save's
-# end: the commits in between are gathered into the next save.
+# A burst of changes saves at most once per window from the last save's
+# end: the changes in between are gathered into the next save.
 [[test]]
 fn test_save_later_gathers_a_burst_into_one_save_per_window() -> i32
     var rig: Rig = rig_new()
     let r: *Rig = rig_wire(@rig)
-    var p: Persist = persist_new(@r.ns, r.vol.as_ptr(), @r.dev, test_gate(), manual_clock)
+    var p: Persist = manual_persist(r)
     g_manual_ns = 100
-    assert plain(@p, "/f", "a").is_ok()
+    assert plain(@&p, "/f", "a").is_ok()
     assert p.save_later(WINDOW_NS).is_ok()
     assert p.stats.saves == 1
     for step in 1..5
         g_manual_ns = 100 + step as u64 * 10
-        assert plain(@p, "/f", "b").is_ok()
+        assert plain(@&p, "/f", "b").is_ok()
         assert p.save_later(WINDOW_NS).is_ok()
     assert p.stats.saves == 1, "gathered while the window runs"
     assert p.pending
     assert image_reads(@r.dev, "/f", "a")
     g_manual_ns = 150
-    assert plain(@p, "/g", "last").is_ok()
+    assert plain(@&p, "/g", "last").is_ok()
     assert p.save_later(WINDOW_NS).is_ok()
     assert p.stats.saves == 2, "the window passed"
     assert not p.pending
     assert image_reads(@r.dev, "/f", "b")
     assert image_reads(@r.dev, "/g", "last")
-    rig_end(r)
     0
 
 const TREE_FILES: i64 = 16
@@ -665,10 +632,6 @@ const TREE_FILE_BYTES: i64 = 16000
 const BUILD_OUTPUTS: i64 = 30
 const BUILD_OUTPUT_BYTES: i64 = 100
 const BUILD_STEP_NS: u64 = 10
-
-# A plain commit of `data` at `path`
-fn file_commit(path: StrView, data: Span<u8>) -> FileCommit
-    FileCommit { path: path, data: data, mode: WriteMode.Keep, mtime: 7, excl: false }
 
 # "<dir>/f" and a letter
 fn numbered(dir: StrView, k: i64) -> String
@@ -679,34 +642,33 @@ fn numbered(dir: StrView, k: i64) -> String
 
 # A build in a big /var: each output file's close, then its process's exit,
 # BUILD_STEP_NS apart. It saves once per window, not once per close or
-# exit, and all its saves together write less than one copy of the tree.
+# exit, and the tail is saved by the next call past the window.
 [[test]]
 fn test_a_build_saves_what_it_wrote_once_per_window() -> i32
     var rig: Rig = rig_new()
     let r: *Rig = rig_wire(@rig)
-    var p: Persist = persist_new(@r.ns, r.vol.as_ptr(), @r.dev, test_gate(), manual_clock)
+    var p: Persist = manual_persist(r)
     g_manual_ns = 100
-    assert persist_mkdir(@p, "/src").is_ok()
+    assert p.mkdir("/src", 493).is_ok()
     var fill: Vec<u8> = vec_zeroed<u8>(TREE_FILE_BYTES)
     for k in 0..TREE_FILES
         fill.set(0, k as u8)
         let name: String = numbered("/src", k)
         let c: FileCommit = file_commit(name.as_view(), fill[0..TREE_FILE_BYTES])
-        assert persist_commit(@p, @c).is_ok()
-    assert persist_save(@p).is_ok()
+        assert p.write_file(@c).is_ok()
+    assert p.save().is_ok()
     let before: u64 = p.stats.saves
 
     g_manual_ns = 1000
-    assert persist_mkdir(@p, "/out").is_ok()
+    assert p.mkdir("/out", 493).is_ok()
     for k in 0..BUILD_OUTPUTS
         g_manual_ns = g_manual_ns + BUILD_STEP_NS
         let name: String = numbered("/out", k)
         let c: FileCommit = file_commit(name.as_view(), fill[0..BUILD_OUTPUT_BYTES])
-        assert persist_commit(@p, @c).is_ok()
+        assert p.write_file(@c).is_ok()
         assert p.save_later(WINDOW_NS).is_ok()
         g_manual_ns = g_manual_ns + BUILD_STEP_NS
         assert p.save_later(WINDOW_NS).is_ok()
-    # The next close or exit past the window saves the build's tail
     g_manual_ns = g_manual_ns + WINDOW_NS
     assert p.save_later(WINDOW_NS).is_ok()
     assert not p.pending
@@ -714,29 +676,8 @@ fn test_a_build_saves_what_it_wrote_once_per_window() -> i32
     let span_ns: u64 = BUILD_OUTPUTS as u64 * 2 * BUILD_STEP_NS + WINDOW_NS
     assert p.stats.saves - before <= span_ns / WINDOW_NS + 1, "one save per window"
     let last: String = numbered("/out", BUILD_OUTPUTS - 1)
-    var store: MemoryBlobStore = memory_store_new()
-    var loaded: Namespace
-    assert image_loaded(@r.dev, @store, @loaded)
-    assert namespace_exists(@loaded, last.as_view())
-    assert namespace_exists(@loaded, "/src/fa")
-    memory_store_free(@store)
-    fill.deinit()
-    rig_end(r)
-    0
-
-# Without a storage device a save is NoDev, and a durable commit is a plain
-# one: there is nothing to make it durable on.
-[[test]]
-fn test_no_device_saves_are_nodev() -> i32
-    var store: MemoryBlobStore = memory_store_new()
-    var ns: Namespace = namespace_new(@store)
-    var p: Persist = persist_new(@ns, 0 as *KernelVolume, 0 as *BlockDevice, test_gate(), test_clock)
-    assert errno_of(persist_save(@p)) == Errno.NoDev as i32
-    var mark: SyncMark = p.sync_mark()
-    assert errno_of(p.fsync(@&mark)) == Errno.NoDev as i32, "no log to sync"
-    assert durable(@p, "/f", "ram").is_ok()
-    assert reads(@ns, "/f", "ram")
-    memory_store_free(@store)
+    assert image_stat(@r.dev, last.as_view()).is_some()
+    assert image_stat(@r.dev, "/src/fa").is_some()
     0
 
 # ============================================================================
@@ -744,73 +685,71 @@ fn test_no_device_saves_are_nodev() -> i32
 # ============================================================================
 
 # A save that finds the gate held parks until the holder (mid-save) is done,
-# then writes its own: the two never write the same slot at once, and the
-# image is whole afterwards. A commit waits the same way.
+# then writes its own: the two never write at once. A change waits the same
+# way.
 [[test]]
 fn test_contended_gate_second_save_waits() -> i32
     var rig: Rig = rig_new()
     let r: *Rig = rig_wire(@rig)
     var p: Persist = rig_persist(r)
     g_holder = @p
-    assert plain(@p, "/f", "one").is_ok()
+    assert plain(@&p, "/f", "one").is_ok()
     p.gate.held = true
-    g_holder_work = HOLDER_SAVES
-    let before: i64 = (*r).disk.writes
-    assert persist_save(@p).is_ok()
+    g_holder_work = HolderWork.Saves
+    let before: i64 = r.disk.writes
+    assert p.save().is_ok()
     assert g_park_calls == 1
     assert p.gate.waits == 1
-    # It parked before writing anything of its own, then saved after
-    assert g_park_writes == before
-    assert (*r).disk.writes > before
+    assert g_park_writes == before, "parked before writing anything"
+    assert r.disk.writes > before
     assert not p.gate.held
-    assert image_reads(@(*r).dev, "/f", "one")
+    assert image_reads(@r.dev, "/f", "one")
     p.gate.held = true
-    assert plain(@p, "/f", "two").is_ok()
+    g_holder_work = HolderWork.Nothing
+    assert plain(@&p, "/f", "two").is_ok()
     assert g_park_calls == 2
-    assert reads(@(*r).ns, "/f", "two")
-    rig_end(r)
+    assert live_reads(@&p, "/f", "two")
     0
 
-# The power-off save (persist_flush_pending) that finds the gate held by a
-# parked save waits for it: it neither skips its save nor writes beside it.
-# Here the holder's save carried the pending change, so nothing is left.
+# The power-off save (flush_pending) that finds the gate held by a parked
+# save waits for it: it neither skips its save nor writes beside it. Here
+# the holder's save carried the pending change, so nothing is left.
 [[test]]
 fn test_power_off_waits_for_a_parked_save() -> i32
     var rig: Rig = rig_new()
     let r: *Rig = rig_wire(@rig)
     var p: Persist = rig_persist(r)
     g_holder = @p
-    assert plain(@p, "/f", "unsaved").is_ok()
+    assert plain(@&p, "/f", "unsaved").is_ok()
     assert p.pending
     p.gate.held = true
-    g_holder_work = HOLDER_SAVES
-    let before: i64 = (*r).disk.writes
-    assert persist_flush_pending(@p).is_ok()
+    g_holder_work = HolderWork.Saves
+    let before: i64 = r.disk.writes
+    assert p.flush_pending().is_ok()
     assert g_park_calls == 1
     assert g_park_writes == before
+    assert p.stats.saves == 1, "the holder's save, and none beside it"
     assert not p.pending
     assert not p.gate.held
-    assert image_reads(@(*r).dev, "/f", "unsaved")
-    rig_end(r)
+    assert image_reads(@r.dev, "/f", "unsaved")
     0
 
-# ... and when the parked holder was committing, the change it made is
-# pending once it releases: the power-off save writes it.
+# ... and when the parked holder was writing, the change it made is pending
+# once it releases: the power-off save commits it.
 [[test]]
-fn test_power_off_saves_what_a_parked_commit_left() -> i32
+fn test_power_off_saves_what_a_parked_write_left() -> i32
     var rig: Rig = rig_new()
     let r: *Rig = rig_wire(@rig)
     var p: Persist = rig_persist(r)
     g_holder = @p
-    assert persist_save(@p).is_ok()
+    assert p.save().is_ok()
     assert not p.pending
     p.gate.held = true
-    g_holder_work = HOLDER_COMMITS
-    assert persist_flush_pending(@p).is_ok()
+    g_holder_work = HolderWork.Writes
+    assert p.flush_pending().is_ok()
     assert g_park_calls == 1
     assert not p.pending
-    assert image_reads(@(*r).dev, "/late", "late")
-    rig_end(r)
+    assert image_reads(@r.dev, "/late", "late")
     0
 
 # A caller that can't park (boot, an AP) and finds the gate held gets
@@ -820,15 +759,1076 @@ fn test_gate_held_and_cannot_park_is_eagain() -> i32
     var rig: Rig = rig_new()
     let r: *Rig = rig_wire(@rig)
     var p: Persist = rig_persist(r)
-    assert plain(@p, "/f", "x").is_ok()
+    assert plain(@&p, "/f", "x").is_ok()
     p.gate.held = true
     g_can_park = false
-    let before: i64 = (*r).disk.writes
-    assert errno_of(persist_flush_pending(@p)) == Errno.Again as i32
-    assert (*r).disk.writes == before
+    let before: i64 = r.disk.writes
+    assert errno_is(p.flush_pending(), Errno.Again)
+    assert errno_is(plain(@&p, "/f", "y"), Errno.Again)
+    assert r.disk.writes == before
     assert p.gate.held
     assert p.pending
-    rig_end(r)
+    p.gate.held = false
+    assert live_reads(@&p, "/f", "x"), "the refused write changed nothing"
+    0
+
+# ============================================================================
+# A failed commit: the pool reopened
+# ============================================================================
+
+# A commit the disk fails leaves the volume to be reopened; the next call
+# reopens it at its last committed state, losing the unsynced change, and
+# the change is still owed a save.
+[[test]]
+fn test_failed_commit_reopens_the_pool_at_the_next_call() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert plain(@&p, "/f", "old").is_ok()
+    assert p.save().is_ok()
+    assert plain(@&p, "/f", "new").is_ok()
+    r.disk.fail_write = true
+    assert errno_is(p.save(), Errno.Io)
+    assert p.reopen_due
+    assert p.pending
+    r.disk.fail_write = false
+    assert live_reads(@&p, "/f", "old"), "the committed state, reopened"
+    assert not p.reopen_due
+    assert plain(@&p, "/f", "after").is_ok()
+    assert p.save().is_ok()
+    assert image_reads(@r.dev, "/f", "after")
+    0
+
+# A sync before the failed commit is not lost: the reopen replays the log.
+[[test]]
+fn test_failed_commit_keeps_what_was_synced() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    var mark: SyncMark = p.sync_mark()
+    assert plain(@&p, "/f", "synced").is_ok()
+    assert p.fsync(@&mark).is_ok()
+    r.disk.fail_write = true
+    assert errno_is(p.save(), Errno.Io)
+    r.disk.fail_write = false
+    assert live_reads(@&p, "/f", "synced")
+    0
+
+# A handle opened before the reopen is held by the reopened volume too: it
+# reads the committed file and closes once.
+[[test]]
+fn test_a_handle_opened_before_a_reopen_still_reads() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert plain(@&p, "/f", "kept").is_ok()
+    assert p.save().is_ok()
+    let h: FileHandle = match p.open("/f")
+        Ok(opened) => opened
+        Err(_) =>
+            assert false, "the file opens"
+            return 1
+    let again: FileHandle = FileHandle { ino: h.ino }
+    assert plain(@&p, "/g", "unsaved").is_ok()
+    r.disk.fail_write = true
+    assert p.save().is_err()
+    r.disk.fail_write = false
+    var buf: Vec<u8> = vec_zeroed<u8>(4)
+    match p.read_at(@h, 0, buf[0..4])
+        Ok(n) =>
+            assert n == 4, "the whole file"
+            assert buf.get(0) == 'k' and buf.get(3) == 't', "the committed bytes"
+        Err(_) =>
+            assert false, "the handle reads after the reopen"
+    assert p.close(h).is_ok(), "it closes"
+    assert errno_is(p.close(again), Errno.BadF), "once"
+    assert live_reads(@&p, "/f", "kept")
+    0
+
+# Reopens the deep runner ran, and whether it refuses to run them.
+var g_deep_runs: i64 = 0
+var g_deep_refuses: bool = false
+
+fn counting_deep(body: fn(@&Persist), p: @&Persist) -> Result<(), Errno>
+    if g_deep_refuses
+        return Err(Errno.Again)
+    g_deep_runs += 1
+    body(p)
+    Ok(())
+
+# The reopen runs through the Persist's deep runner, once per failed
+# commit, and never while nothing failed.
+[[test]]
+fn test_reopen_runs_through_the_deep_runner() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    p.deep = counting_deep
+    g_deep_runs = 0
+    g_deep_refuses = false
+    assert plain(@&p, "/f", "one").is_ok()
+    assert p.save().is_ok()
+    assert g_deep_runs == 0
+    r.disk.fail_write = true
+    assert p.save().is_err()
+    r.disk.fail_write = false
+    assert p.stat("/f").is_ok()
+    assert g_deep_runs == 1
+    assert p.stat("/f").is_ok()
+    assert g_deep_runs == 1, "reopened once"
+    0
+
+# A deep runner that can't run the reopen now: the call is its error and
+# the reopen stays due until a call that can.
+[[test]]
+fn test_reopen_the_deep_runner_refuses_stays_due() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    p.deep = counting_deep
+    g_deep_runs = 0
+    g_deep_refuses = true
+    assert plain(@&p, "/f", "one").is_ok()
+    assert p.save().is_ok()
+    r.disk.fail_write = true
+    assert p.save().is_err()
+    r.disk.fail_write = false
+    assert errno_is(p.stat("/f"), Errno.Again)
+    assert p.reopen_due
+    g_deep_refuses = false
+    assert p.save().is_ok()
+    assert g_deep_runs == 1
+    assert not p.reopen_due
+    assert image_reads(@r.dev, "/f", "one")
+    0
+
+# The page source a test's counting one forwards to, and the bytes mapped
+# through it and not given back since it was installed.
+var g_pages_inner: PageSource
+var g_pages_mapped: i64 = 0
+
+fn counting_map(len: i64) -> *u8
+    let f: fn(i64) -> *u8 = g_pages_inner.map
+    let p: *u8 = f(len)
+    if p as i64 > 0
+        g_pages_mapped += len
+    p
+
+fn counting_unmap(p: *u8, len: i64) -> i32
+    g_pages_mapped -= len
+    let f: fn(*u8, i64) -> i32 = g_pages_inner.unmap
+    f(p, len)
+
+const REOPENS: i64 = 4
+const REOPEN_FILE_BYTES: i64 = 1048576
+
+# A reopen replaces the volume it had: the volume and the log it buffered
+# are given back, so reopening again and again costs no more memory than
+# reopening once.
+[[test]]
+fn test_reopen_gives_back_the_volume_it_replaces() -> i32
+    g_pages_inner = page_source_get()
+    let prev: PageSource = PageSource { map: counting_map, unmap: counting_unmap }.set()
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    var big: Vec<u8> = vec_zeroed<u8>(REOPEN_FILE_BYTES)
+    let c: FileCommit = file_commit("/big", big[0..REOPEN_FILE_BYTES])
+    var reopened: i64 = 0
+    var once: i64 = 0
+    for k in 0..REOPENS + 1
+        assert p.write_file(@c).is_ok()
+        r.disk.fail_write = true
+        assert p.save().is_err()
+        r.disk.fail_write = false
+        if p.stat("/").is_ok() and not p.reopen_due
+            reopened += 1
+        if k == 0
+            once = g_pages_mapped
+    let again: i64 = g_pages_mapped
+    prev.set()
+    assert reopened == REOPENS + 1
+    assert again - once < REOPEN_FILE_BYTES
+    0
+
+# ============================================================================
+# fault-persist: every change refused before it changes anything
+# ============================================================================
+
+# Under fault-persist every path change is EIO, nothing changes and nothing
+# is owed; reads still work.
+[[test]]
+fn test_fault_persist_changes_no_path() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert p.mkdir("/d", 493).is_ok()
+    assert plain(@&p, "/d/f", "old").is_ok()
+    assert p.save().is_ok()
+    let before: VolumeStat = live_stat(@&p, "/d/f")
+    p.fault_persist = true
+    assert errno_is(plain(@&p, "/d/f", "new"), Errno.Io)
+    assert errno_is(p.mkdir("/e", 493), Errno.Io)
+    assert errno_is(p.remove("/d/f", RemoveKind.File), Errno.Io)
+    assert errno_is(p.rename("/d/f", "/g"), Errno.Io)
+    assert errno_is(p.link("/d/f", "/h"), Errno.Io)
+    assert errno_is(p.symlink("/l", "/d/f", 5), Errno.Io)
+    assert errno_is(p.chmod("/d/f", 448), Errno.Io)
+    assert errno_is(p.set_modified("/d/f", 99), Errno.Io)
+    assert errno_is(p.create("/c", 420, false), Errno.Io)
+    assert not p.pending, "nothing is owed"
+    assert live_reads(@&p, "/d/f", "old")
+    let after: VolumeStat = live_stat(@&p, "/d/f")
+    assert after.mode == before.mode
+    assert after.mtime_ns == before.mtime_ns
+    assert after.links == 1
+    assert errno_is(p.stat("/e"), Errno.NoEnt)
+    assert errno_is(p.stat("/g"), Errno.NoEnt)
+    assert errno_is(p.stat("/h"), Errno.NoEnt)
+    assert errno_is(p.stat("/l"), Errno.NoEnt)
+    assert errno_is(p.stat("/c"), Errno.NoEnt)
+    0
+
+# Under fault-persist every change through a handle is EIO too, and a
+# shadow can be neither made nor published.
+[[test]]
+fn test_fault_persist_changes_no_handle() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = mounted(r)
+    assert plain(@&p, "/f", "old").is_ok()
+    let s: Shadow = match p.shadow_new(420)
+        Ok(made) => made
+        Err(_) =>
+            assert false, "a shadow is made"
+            return 1
+    let h: FileHandle = match p.open("/f")
+        Ok(opened) => opened
+        Err(_) =>
+            assert false, "the file opens"
+            return 1
+    assert p.save().is_ok()
+    p.fault_persist = true
+    let data: Span<u8> = span_from_strview("new")
+    assert errno_is(p.write_at(@h, 0, data), Errno.Io)
+    assert errno_is(p.truncate(@h, 0), Errno.Io)
+    assert errno_is(p.chmod_handle(@h, 448), Errno.Io)
+    assert errno_is(p.shadow_new(420), Errno.Io)
+    assert errno_is(p.publish(s, "/f", PublishAs { durable: false, keep: false, excl: false }), Errno.Io)
+    assert not p.pending
+    assert handle_reads(@&p, @h, "old")
+    assert live_reads(@&p, "/f", "old")
+    0
+
+# ============================================================================
+# Handles
+# ============================================================================
+
+# write_at, read_at, truncate and stat_handle on one handle: what was
+# written is read back, a truncate cuts and grows with zeros, and the stat
+# follows. Each change owes a save.
+[[test]]
+fn test_handle_writes_reads_and_truncates() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    assert p.create("/f", 420, true).is_ok()
+    let h: FileHandle = match p.open("/f")
+        Ok(opened) => opened
+        Err(_) =>
+            assert false, "the new file opens"
+            return 1
+    assert p.save().is_ok()
+    assert p.write_at(@h, 0, span_from_strview("hello")).is_ok()
+    assert p.pending, "a write owes a save"
+    assert p.write_at(@h, 5, span_from_strview(" world")).is_ok()
+    assert handle_reads(@&p, @h, "hello world")
+    var mid: Vec<u8> = vec_zeroed<u8>(5)
+    match p.read_at(@h, 6, mid[0..5])
+        Ok(n) =>
+            assert n == 5
+        Err(_) =>
+            assert false, "a read in the middle"
+    assert mid[0] == 'w' and mid[4] == 'd'
+    match p.read_at(@h, 11, mid[0..5])
+        Ok(n) =>
+            assert n == 0, "nothing past the end"
+        Err(_) =>
+            assert false, "a read at the end"
+    assert p.save().is_ok()
+    assert p.truncate(@h, 5).is_ok()
+    assert p.pending, "a truncate owes a save"
+    assert handle_reads(@&p, @h, "hello")
+    assert p.truncate(@h, 7).is_ok()
+    match p.stat_handle(@h)
+        Ok(st) =>
+            assert st.size == 7
+        Err(_) =>
+            assert false, "the handle stats"
+    var tail: Vec<u8> = vec_zeroed<u8>(2)
+    tail.set(0, 9)
+    tail.set(1, 9)
+    match p.read_at(@h, 5, tail[0..2])
+        Ok(n) =>
+            assert n == 2
+        Err(_) =>
+            assert false, "the grown tail reads"
+    assert tail[0] == 0 and tail[1] == 0, "grown with zeros"
+    assert p.close(h).is_ok()
+    assert p.save().is_ok()
+    match image_file(@r.dev, "/f")
+        Ok(b) =>
+            assert b.len() == 7
+        Err(_) =>
+            assert false, "the file survives"
+    0
+
+# A file whose last name goes while it is open still reads through the
+# handle, and is gone by name.
+[[test]]
+fn test_a_file_unlinked_while_open_reads_through_its_handle() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    assert plain(@&p, "/f", "still here").is_ok()
+    let h: FileHandle = match p.open("/f")
+        Ok(opened) => opened
+        Err(_) =>
+            assert false, "the file opens"
+            return 1
+    assert p.remove("/f", RemoveKind.File).is_ok()
+    assert p.save().is_ok()
+    assert errno_is(p.stat("/f"), Errno.NoEnt)
+    assert handle_reads(@&p, @h, "still here")
+    assert p.close(h).is_ok()
+    0
+
+# hold gives a second handle on the same file: each is closed on its own,
+# and the second still reads after the first is closed.
+[[test]]
+fn test_hold_gives_a_second_handle() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    assert plain(@&p, "/f", "shared").is_ok()
+    let h: FileHandle = match p.open("/f")
+        Ok(opened) => opened
+        Err(_) =>
+            assert false, "the file opens"
+            return 1
+    let second: FileHandle = match p.hold(@h)
+        Ok(held) => held
+        Err(_) =>
+            assert false, "a second handle"
+            return 1
+    assert p.close(h).is_ok()
+    assert handle_reads(@&p, @second, "shared")
+    assert p.close(second).is_ok()
+    assert errno_is(p.close(second), Errno.BadF), "no handle is left"
+    0
+
+# open refuses a directory (IsDir) and a link (Inval: the caller resolves
+# links first), and a missing path is NoEnt.
+[[test]]
+fn test_open_refuses_a_directory_and_a_link() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    assert p.mkdir("/d", 493).is_ok()
+    assert p.symlink("/l", "/d", 1).is_ok()
+    assert errno_is(p.open("/d"), Errno.IsDir)
+    assert errno_is(p.open("/l"), Errno.Inval)
+    assert errno_is(p.open("/gone"), Errno.NoEnt)
+    0
+
+# chmod_handle sets the mode of the file the handle holds.
+[[test]]
+fn test_chmod_handle_sets_the_file_s_mode() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    assert plain(@&p, "/f", "x").is_ok()
+    let h: FileHandle = match p.open("/f")
+        Ok(opened) => opened
+        Err(_) =>
+            assert false, "the file opens"
+            return 1
+    assert p.save().is_ok()
+    assert p.chmod_handle(@h, OWNER_ONLY).is_ok()
+    assert p.pending
+    assert live_stat(@&p, "/f").mode == OWNER_ONLY
+    assert p.close(h).is_ok()
+    0
+
+# create makes an empty file with the mode asked for; an existing file is
+# Ok and unchanged, or Exist with `excl`; a directory is IsDir.
+[[test]]
+fn test_create_makes_an_empty_file_once() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    assert p.create("/n", 384, false).is_ok()
+    let st: VolumeStat = live_stat(@&p, "/n")
+    assert st.size == 0
+    assert st.mode == 384
+    assert p.pending
+    assert plain(@&p, "/n", "data").is_ok()
+    assert p.save().is_ok()
+    assert p.create("/n", 420, false).is_ok()
+    assert not p.pending, "an existing file is left alone"
+    assert live_reads(@&p, "/n", "data")
+    assert errno_is(p.create("/n", 420, true), Errno.Exist)
+    assert p.mkdir("/d", 493).is_ok()
+    assert errno_is(p.create("/d", 420, false), Errno.IsDir)
+    0
+
+# ============================================================================
+# Shadows: a truncating open's new contents
+# ============================================================================
+
+# The shadow file `s` as a path, to look for it.
+fn shadow_path_of(s: @Shadow) -> String
+    var path: String = string_from(SHADOW_DIR)
+    path.push('/')
+    var digits: String = string_from("")
+    var n: u64 = s.id
+    while n > 0
+        digits.push(('0' as u64 + n % 10) as u8)
+        n = n / 10
+    let d: StrView = digits.as_view()
+    var i: i64 = d.len()
+    while i > 0
+        i -= 1
+        path.push(d.get(i))
+    path
+
+# A shadow of `mode` holding `text`; fails the calling test otherwise.
+[[test_helper]]
+fn shadow_of(p: @&Persist, text: StrView) -> Shadow
+    match p.shadow_new(420)
+        Ok(s) =>
+            assert p.write_at(@s.h, 0, span_from_strview(text)).is_ok(), "the shadow is written"
+            s
+        Err(_) =>
+            assert false, "a shadow is made"
+            Shadow { id: 0, h: FileHandle { ino: 0 } }
+
+# A published shadow replaces the file in one move: a handle opened before
+# keeps the old bytes, a new open sees the new, and the shadow's own name
+# is gone.
+[[test]]
+fn test_publish_replaces_the_file_atomically() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = mounted(r)
+    assert plain(@&p, "/f", "old").is_ok()
+    let reader: FileHandle = match p.open("/f")
+        Ok(opened) => opened
+        Err(_) =>
+            assert false, "the file opens"
+            return 1
+    let s: Shadow = shadow_of(@&p, "new bytes")
+    let name: String = shadow_path_of(@s)
+    assert live_reads(@&p, "/f", "old"), "nothing shows before the publish"
+    match p.publish(s, "/f", PublishAs { durable: false, keep: false, excl: false })
+        Ok(kept) =>
+            assert kept.is_none(), "no handle asked for"
+        Err(_) =>
+            assert false, "the publish"
+    assert handle_reads(@&p, @reader, "old"), "the earlier reader keeps the old file"
+    assert live_reads(@&p, "/f", "new bytes")
+    assert errno_is(p.stat(name.as_view()), Errno.NoEnt), "the shadow moved"
+    assert p.pending
+    assert p.save().is_ok()
+    assert image_reads(@r.dev, "/f", "new bytes")
+    assert p.close(reader).is_ok()
+    0
+
+# A shadow published at a missing path creates the file there.
+[[test]]
+fn test_publish_creates_a_missing_file() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = mounted(r)
+    let s: Shadow = shadow_of(@&p, "fresh")
+    assert p.publish(s, "/n", PublishAs { durable: false, keep: false, excl: false }).is_ok()
+    assert live_reads(@&p, "/n", "fresh")
+    assert live_stat(@&p, "/n").mode == 420
+    0
+
+# A durable publish whose first sync fails (fault-sync) is EIO and leaves
+# the old file everywhere: on the running pool and after a reboot. The
+# shadow is gone with its handle.
+[[test]]
+fn test_durable_publish_failed_sync_is_old_everywhere() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = mounted(r)
+    assert plain(@&p, "/f", "old").is_ok()
+    assert p.save().is_ok()
+    let s: Shadow = shadow_of(@&p, "new")
+    let name: String = shadow_path_of(@s)
+    p.fault_sync = true
+    assert errno_is(p.publish(s, "/f", PublishAs { durable: true, keep: false, excl: false }), Errno.Io)
+    assert live_reads(@&p, "/f", "old"), "old on the running pool"
+    assert image_reads(@r.dev, "/f", "old"), "old after a reboot"
+    assert errno_is(p.stat(name.as_view()), Errno.NoEnt), "the failed publish dropped the shadow"
+    assert errno_is(p.close(s.h), Errno.BadF), "and closed its handle"
+    p.fault_sync = false
+    assert p.save().is_ok()
+    assert image_reads(@r.dev, "/f", "old")
+    0
+
+# A durable publish that succeeds is on the device when it returns: a power
+# cut before the next commit finds the new file.
+[[test]]
+fn test_durable_publish_survives_a_power_cut() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = mounted(r)
+    assert plain(@&p, "/f", "old").is_ok()
+    assert p.save().is_ok()
+    let s: Shadow = shadow_of(@&p, "new")
+    assert p.publish(s, "/f", PublishAs { durable: true, keep: false, excl: false }).is_ok()
+    assert p.stats.saves == 2, "synced, not committed"
+    assert image_reads(@r.dev, "/f", "new")
+    0
+
+# A file with two names is rewritten through its inode, not replaced: both
+# names read the new bytes and are still one file.
+[[test]]
+fn test_publish_over_a_linked_file_rewrites_both_names() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = mounted(r)
+    assert plain(@&p, "/a", "old, and longer than the new").is_ok()
+    assert p.link("/a", "/b").is_ok()
+    let ino: u64 = live_stat(@&p, "/a").ino
+    let s: Shadow = shadow_of(@&p, "new")
+    let name: String = shadow_path_of(@s)
+    assert p.publish(s, "/a", PublishAs { durable: false, keep: false, excl: false }).is_ok()
+    assert live_reads(@&p, "/a", "new")
+    assert live_reads(@&p, "/b", "new"), "the other name sees it"
+    let st: VolumeStat = live_stat(@&p, "/b")
+    assert st.ino == ino, "the same file"
+    assert st.links == 2
+    assert errno_is(p.stat(name.as_view()), Errno.NoEnt), "the shadow is removed"
+    assert p.save().is_ok()
+    assert image_reads(@r.dev, "/b", "new")
+    0
+
+# A rewrite through the inode copies a shadow larger than one copy piece.
+const SHADOW_BYTES: i64 = 200000
+
+[[test]]
+fn test_publish_over_a_linked_file_copies_every_piece() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = mounted(r)
+    assert plain(@&p, "/a", "old").is_ok()
+    assert p.link("/a", "/b").is_ok()
+    var big: Vec<u8> = vec_zeroed<u8>(SHADOW_BYTES)
+    for i in 0..SHADOW_BYTES
+        big.set(i, (i % 251 + 1) as u8)
+    let s: Shadow = match p.shadow_new(420)
+        Ok(made) => made
+        Err(_) =>
+            assert false, "a shadow is made"
+            return 1
+    assert p.write_at(@s.h, 0, big[0..SHADOW_BYTES]).is_ok()
+    assert p.publish(s, "/a", PublishAs { durable: false, keep: false, excl: false }).is_ok()
+    match live_text(@&p, "/b")
+        Ok(b) =>
+            assert b.len() == SHADOW_BYTES
+            var same: bool = true
+            for i in 0..SHADOW_BYTES
+                if b[i] != big[i]
+                    same = false
+            assert same, "every byte copied"
+        Err(_) =>
+            assert false, "the other name reads"
+    0
+
+# publish with `keep` gives a handle on the published file, plain or
+# linked, that reads and writes it.
+[[test]]
+fn test_publish_keep_gives_a_handle_on_the_published_file() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = mounted(r)
+    assert plain(@&p, "/f", "old").is_ok()
+    let s: Shadow = shadow_of(@&p, "new")
+    let h: FileHandle = match p.publish(s, "/f", PublishAs { durable: false, keep: true, excl: false })
+        Ok(kept) =>
+            match kept
+                Some(k) => k
+                None =>
+                    assert false, "keep gives a handle"
+                    return 1
+        Err(_) =>
+            assert false, "the publish"
+            return 1
+    assert handle_reads(@&p, @h, "new")
+    assert p.write_at(@h, 3, span_from_strview("er")).is_ok()
+    assert live_reads(@&p, "/f", "newer"), "the handle writes the published file"
+    assert p.close(h).is_ok()
+
+    assert plain(@&p, "/a", "old").is_ok()
+    assert p.link("/a", "/b").is_ok()
+    let t: Shadow = shadow_of(@&p, "linked")
+    let k: FileHandle = match p.publish(t, "/a", PublishAs { durable: false, keep: true, excl: false })
+        Ok(kept) =>
+            match kept
+                Some(held) => held
+                None =>
+                    assert false, "keep gives a handle on a linked file"
+                    return 1
+        Err(_) =>
+            assert false, "the linked publish"
+            return 1
+    assert handle_reads(@&p, @k, "linked")
+    assert p.write_at(@k, 0, span_from_strview("L")).is_ok()
+    assert live_reads(@&p, "/b", "Linked")
+    assert p.close(k).is_ok()
+    0
+
+# A shadow published over a directory is IsDir, changes nothing there, and
+# takes the shadow with it.
+[[test]]
+fn test_publish_over_a_directory_is_isdir() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = mounted(r)
+    assert p.mkdir("/d", 493).is_ok()
+    let s: Shadow = shadow_of(@&p, "x")
+    assert errno_is(p.publish(s, "/d", PublishAs { durable: false, keep: false, excl: false }), Errno.IsDir)
+    assert live_stat(@&p, "/d").kind == InodeKind.Directory
+    assert errno_is(p.shadow_drop(s), Errno.NoEnt), "the failed publish took the shadow"
+    0
+
+# A crash leaves the shadows of truncating opens that never closed: the
+# next mount's clear_shadows empties the directory.
+[[test]]
+fn test_clear_shadows_empties_what_a_crash_left() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = mounted(r)
+    let s: Shadow = shadow_of(@&p, "half written")
+    let t: Shadow = shadow_of(@&p, "another")
+    assert p.save().is_ok()
+    var booted: Rig = rig_cut(r)
+    let b: *Rig = rig_boot(@booted)
+    var q: Persist = rig_persist(b)
+    match q.entries(SHADOW_DIR)
+        Ok(left) =>
+            assert left.len() == 2, "the crash left two shadows"
+        Err(_) =>
+            assert false, "the shadow directory survives"
+    assert q.clear_shadows().is_ok()
+    match q.entries(SHADOW_DIR)
+        Ok(left) =>
+            assert left.len() == 0, "emptied"
+        Err(_) =>
+            assert false, "the directory stays"
+    assert q.pending
+    0
+
+# On a pool without the shadow directory clear_shadows makes it.
+[[test]]
+fn test_clear_shadows_makes_the_directory() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert errno_is(p.stat(SHADOW_DIR), Errno.NoEnt)
+    assert p.clear_shadows().is_ok()
+    assert live_stat(@&p, SHADOW_DIR).kind == InodeKind.Directory
+    assert p.clear_shadows().is_ok()
+    0
+
+# ============================================================================
+# Directories and listing
+# ============================================================================
+
+# mkdir's mode reaches the pool; an existing directory is Ok and owes
+# nothing, an existing file is Exist.
+[[test]]
+fn test_mkdir_sets_the_mode_and_takes_an_existing_directory() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    assert p.mkdir("/shared", 511).is_ok()
+    assert live_stat(@&p, "/shared").mode == 511, "the mode mkdirat asked for"
+    assert p.pending
+    assert p.save().is_ok()
+    assert p.mkdir("/shared", 493).is_ok()
+    assert not p.pending, "nothing made"
+    assert plain(@&p, "/f", "x").is_ok()
+    assert p.save().is_ok()
+    assert errno_is(p.mkdir("/f", 493), Errno.Exist)
+    assert errno_is(p.mkdir("/none/d", 493), Errno.NoEnt)
+    assert booted_stat(@r.dev, "/shared").mode == 511
+    0
+
+# A directory lists through entries and a page at a time through a cookie:
+# every name once.
+[[test]]
+fn test_entries_page_lists_a_directory_a_page_at_a_time() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    assert p.mkdir("/d", 493).is_ok()
+    for k in 0..5
+        let name: String = numbered("/d", k)
+        assert plain(@&p, name.as_view(), "x").is_ok()
+    match p.entries("/d")
+        Ok(all) =>
+            assert all.len() == 5
+        Err(_) =>
+            assert false, "the directory lists"
+    let d: DirHandle = match p.open_dir("/d")
+        Ok(opened) => opened
+        Err(_) =>
+            assert false, "the directory opens"
+            return 1
+    var seen: i64 = 0
+    var pages: i64 = 0
+    var cookie: Option<u64> = Some(0)
+    while cookie.is_some()
+        let from: u64 = cookie.unwrap_or(0)
+        match p.entries_page(@d, from, 2)
+            Ok(page) =>
+                assert page.entries.len() <= 2
+                seen += page.entries.len()
+                pages += 1
+                cookie = page.next
+            Err(_) =>
+                assert false, "a page"
+                cookie = None
+    assert seen == 5, "every name once"
+    assert pages >= 3, "two at a time"
+    assert errno_is(p.open_dir("/d/fa"), Errno.NotDir)
+    0
+
+# The pool's size and free bytes: a big file takes space.
+[[test]]
+fn test_space_reports_the_pool() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    let before: PoolSpaceBytes = match p.space()
+        Ok(s) => s
+        Err(_) =>
+            assert false, "statfs"
+            return 1
+    assert before.total > 0 and before.total <= POOL_SECTORS * 512, "the chunks are on the disk"
+    assert before.total % BLOCK_SIZE as u64 == 0, "the chunks are whole blocks"
+    assert before.free > 0 and before.free < before.total
+    var big: Vec<u8> = vec_zeroed<u8>(SAVED_FILE_BYTES)
+    for i in 0..SAVED_FILE_BYTES
+        big.set(i, (i % 251 + 1) as u8)
+    let c: FileCommit = file_commit("/big", big[0..SAVED_FILE_BYTES])
+    assert p.write_file(@c).is_ok()
+    assert p.save().is_ok()
+    match p.space()
+        Ok(after) =>
+            assert after.free < before.free, "the file took space"
+        Err(_) =>
+            assert false, "statfs again"
+    0
+
+# ============================================================================
+# Remove, rename, symlink, link, chmod, times on the pool
+# ============================================================================
+
+# A remove is gone at once and owes a save; a refused one owes nothing.
+[[test]]
+fn test_remove_is_owed_a_save() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert plain(@&p, "/f", "data").is_ok()
+    assert p.save().is_ok()
+    assert p.remove("/f", RemoveKind.File).is_ok()
+    assert errno_is(p.stat("/f"), Errno.NoEnt)
+    assert p.pending
+    assert image_reads(@r.dev, "/f", "data")
+    assert p.flush_pending().is_ok()
+    assert not p.pending
+    assert image_reads(@r.dev, "/f", "")
+    assert errno_is(p.remove("/f", RemoveKind.File), Errno.NoEnt)
+    assert not p.pending
+    0
+
+# unlink of a directory is IsDir, rmdir of a file NotDir, of a full
+# directory NotEmpty; rmdir of an empty one removes it.
+[[test]]
+fn test_remove_checks_the_kind() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    assert p.mkdir("/d", 493).is_ok()
+    assert plain(@&p, "/d/f", "x").is_ok()
+    assert p.save().is_ok()
+    assert errno_is(p.remove("/d", RemoveKind.File), Errno.IsDir)
+    assert errno_is(p.remove("/d/f", RemoveKind.Dir), Errno.NotDir)
+    assert errno_is(p.remove("/d", RemoveKind.Dir), Errno.NotEmpty)
+    assert not p.pending
+    assert live_reads(@&p, "/d/f", "x")
+    assert p.remove("/d/f", RemoveKind.File).is_ok()
+    assert p.remove("/d", RemoveKind.Dir).is_ok()
+    assert errno_is(p.stat("/d"), Errno.NoEnt)
+    0
+
+# A rename moves at once and owes a save; the next image has the file under
+# its new name only. A refused one changes nothing and owes nothing.
+[[test]]
+fn test_rename_is_owed_a_save() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert plain(@&p, "/f.tmp", "data").is_ok()
+    assert plain(@&p, "/f", "old").is_ok()
+    assert p.save().is_ok()
+    assert p.rename("/f.tmp", "/f").is_ok()
+    assert live_reads(@&p, "/f", "data")
+    assert errno_is(p.stat("/f.tmp"), Errno.NoEnt)
+    assert p.pending
+    assert p.flush_pending().is_ok()
+    assert image_reads(@r.dev, "/f", "data")
+    assert image_reads(@r.dev, "/f.tmp", "")
+    assert errno_is(p.rename("/f.tmp", "/g"), Errno.NoEnt)
+    assert not p.pending
+    0
+
+# A rename onto itself is Ok and changes nothing; of a missing path NoEnt.
+[[test]]
+fn test_rename_onto_itself_changes_nothing() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    assert plain(@&p, "/f", "data").is_ok()
+    assert p.save().is_ok()
+    let before: VolumeStat = live_stat(@&p, "/f")
+    assert p.rename("/f", "/f").is_ok()
+    assert not p.pending, "nothing owed"
+    assert live_reads(@&p, "/f", "data")
+    let after: VolumeStat = live_stat(@&p, "/f")
+    assert after.ino == before.ino
+    assert after.mtime_ns == before.mtime_ns
+    assert errno_is(p.rename("/gone", "/gone"), Errno.NoEnt)
+    0
+
+# A directory moves with what is under it, and the next image has it under
+# its new name only.
+[[test]]
+fn test_rename_moves_a_directory() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert p.mkdir("/a", 493).is_ok()
+    assert plain(@&p, "/a/f", "data").is_ok()
+    assert p.save().is_ok()
+    assert p.rename("/a", "/b").is_ok()
+    assert p.pending
+    assert p.flush_pending().is_ok()
+    assert image_reads(@r.dev, "/b/f", "data")
+    assert image_reads(@r.dev, "/a/f", "")
+    0
+
+# A symbolic link is made at once and owes a save, reads back through
+# read_link and first_link, and survives a reboot. A taken name and an
+# empty target are refused and owe nothing.
+[[test]]
+fn test_symlink_is_owed_a_save() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert p.symlink("/l", "../etc/x", 5).is_ok()
+    assert p.pending
+    match p.read_link("/l")
+        Ok(target) =>
+            assert span_from_vec<u8>(@target).as_strview().eq("../etc/x")
+        Err(_) =>
+            assert false, "the link reads"
+    assert live_stat(@&p, "/l").mtime_ns == 5
+    assert p.flush_pending().is_ok()
+    assert not p.pending
+    let st: VolumeStat = booted_stat(@r.dev, "/l")
+    assert st.kind == InodeKind.Symlink, "the rebooted pool holds the link"
+    assert errno_is(p.symlink("/l", "/x", 6), Errno.Exist)
+    assert errno_is(p.symlink("/m", "", 6), Errno.NoEnt)
+    assert not p.pending
+    assert errno_is(p.stat("/m"), Errno.NoEnt)
+    0
+
+# first_link finds the link on a path: past it always, at the last name
+# only when asked; None when the path has none.
+[[test]]
+fn test_first_link_finds_the_link_on_a_path() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    assert p.mkdir("/d", 493).is_ok()
+    assert p.symlink("/d/l", "/elsewhere", 5).is_ok()
+    match p.first_link("/d/l/x", false)
+        Ok(found) =>
+            match found
+                Some(link) =>
+                    assert link.end == 4, "through /d/l"
+                    assert span_from_vec<u8>(@link.target).as_strview().eq("/elsewhere")
+                None =>
+                    assert false, "the link mid-path"
+        Err(_) =>
+            assert false, "the walk"
+    match p.first_link("/d/l", false)
+        Ok(found) =>
+            assert found.is_none(), "the last name is not followed"
+        Err(_) =>
+            assert false, "the walk"
+    match p.first_link("/d/l", true)
+        Ok(found) =>
+            assert found.is_some(), "unless asked"
+        Err(_) =>
+            assert false, "the walk"
+    match p.first_link("/d", true)
+        Ok(found) =>
+            assert found.is_none(), "no link"
+        Err(_) =>
+            assert false, "the walk"
+    assert errno_is(p.read_link("/d"), Errno.Inval)
+    0
+
+# A link is made at once and owes a save; it returns the file's inode. A
+# directory is Perm; a taken name and a missing source change nothing and
+# owe nothing.
+[[test]]
+fn test_link_is_owed_a_save() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert plain(@&p, "/f", "data").is_ok()
+    assert p.mkdir("/d", 493).is_ok()
+    assert p.save().is_ok()
+    let ino: u64 = live_stat(@&p, "/f").ino
+    match p.link("/f", "/g")
+        Ok(linked) =>
+            assert linked == ino, "the file's inode"
+        Err(_) =>
+            assert false, "the link"
+    assert live_reads(@&p, "/g", "data")
+    assert p.pending
+    assert p.flush_pending().is_ok()
+    assert image_reads(@r.dev, "/g", "data")
+    assert errno_is(p.link("/f", "/g"), Errno.Exist)
+    assert errno_is(p.link("/gone", "/h"), Errno.NoEnt)
+    assert errno_is(p.link("/d", "/e"), Errno.Perm)
+    assert not p.pending
+    assert errno_is(p.stat("/e"), Errno.NoEnt)
+    0
+
+# A link names the bytes the pool already holds: saving it writes far less
+# than the file, and a reboot reads the file under both names.
+[[test]]
+fn test_a_link_on_the_pool_shares_the_file_s_data() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    var big: Vec<u8> = vec_zeroed<u8>(SAVED_FILE_BYTES)
+    for i in 0..SAVED_FILE_BYTES
+        big.set(i, (i % 251 + 1) as u8)
+    let c: FileCommit = file_commit("/a", big[0..SAVED_FILE_BYTES])
+    assert p.write_file(@c).is_ok()
+    assert p.save().is_ok()
+    assert p.link("/a", "/b").is_ok()
+    assert p.save().is_ok()
+    assert p.stats.last_bytes < SAVED_FILE_BYTES as u64, "the link copies no data"
+    assert booted_stat(@r.dev, "/a").size == SAVED_FILE_BYTES as u64
+    assert booted_stat(@r.dev, "/b").size == SAVED_FILE_BYTES as u64
+    0
+
+# The names of a link are one file: writing either is what both read, live
+# and on the pool.
+[[test]]
+fn test_writing_one_linked_name_is_what_the_other_reads() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert plain(@&p, "/a", "one").is_ok()
+    assert p.link("/a", "/b").is_ok()
+    assert plain(@&p, "/b", "two").is_ok()
+    assert live_reads(@&p, "/a", "two"), "live"
+    assert p.save().is_ok()
+    assert image_reads(@r.dev, "/a", "two")
+    assert image_reads(@r.dev, "/b", "two")
+    0
+
+# A link survives a reboot as a link: both names one file, so a write
+# through one after the reboot is what the other reads.
+[[test]]
+fn test_a_link_is_one_file_after_a_reboot() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert plain(@&p, "/tmp1", "init").is_ok()
+    assert p.link("/tmp1", "/name").is_ok()
+    assert p.remove("/tmp1", RemoveKind.File).is_ok()
+    assert plain(@&p, "/other", "init").is_ok()
+    assert p.link("/other", "/other2").is_ok()
+    assert p.save().is_ok()
+    var booted: Rig = rig_cut(r)
+    let b: *Rig = rig_boot(@booted)
+    var q: Persist = rig_persist(b)
+    assert live_stat(@&q, "/other2").links == 2, "both names, one file"
+    assert plain(@&q, "/other", "after").is_ok()
+    assert live_reads(@&q, "/other2", "after"), "the other name reads the write"
+    assert live_stat(@&q, "/name").links == 1, "the removed name is gone"
+    0
+
+const RETIMED_NS: u64 = 99
+
+# set_modified stores the time, keeps the bytes and owes a save; through
+# one linked name it is the file's time under both. A missing path is
+# NoEnt and owes nothing.
+[[test]]
+fn test_set_modified_is_owed_a_save_and_retimes_the_file() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert plain(@&p, "/a", "one").is_ok()
+    assert p.link("/a", "/b").is_ok()
+    assert p.save().is_ok()
+    assert p.set_modified("/b", RETIMED_NS).is_ok()
+    assert p.pending
+    assert live_stat(@&p, "/a").mtime_ns == RETIMED_NS as i64, "live"
+    assert live_reads(@&p, "/a", "one")
+    assert p.save().is_ok()
+    assert booted_stat(@r.dev, "/a").mtime_ns == RETIMED_NS as i64
+    assert booted_stat(@r.dev, "/b").mtime_ns == RETIMED_NS as i64
+    assert errno_is(p.set_modified("/gone", 7), Errno.NoEnt)
+    assert not p.pending
+    0
+
+const OWNER_ONLY: u32 = 0x1C0   # 0700
+
+# chmod reaches the pool, so a reboot serves the new mode, and through one
+# linked name it is the file's mode under every name.
+[[test]]
+fn test_chmod_reaches_the_pool_and_every_linked_name() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert plain(@&p, "/a", "one").is_ok()
+    assert p.link("/a", "/b").is_ok()
+    assert p.save().is_ok()
+    assert live_stat(@&p, "/a").mode != OWNER_ONLY, "the file starts with another mode"
+    assert p.chmod("/b", OWNER_ONLY).is_ok()
+    assert p.pending
+    assert live_stat(@&p, "/a").mode == OWNER_ONLY, "live, the other name too"
+    assert p.save().is_ok()
+    assert booted_stat(@r.dev, "/b").mode == OWNER_ONLY, "the pool holds the new mode"
+    assert booted_stat(@r.dev, "/a").mode == OWNER_ONLY, "for both names"
+    assert image_reads(@r.dev, "/b", "one")
+    assert errno_is(p.chmod("/gone", OWNER_ONLY), Errno.NoEnt)
     0
 
 # ============================================================================
@@ -840,22 +1840,17 @@ fn plan_is(r: Result<OpenPlan, Errno>, want: OpenPlan) -> bool
         Ok(p) => p == want
         Err(_) => false
 
-fn plan_errno(r: Result<OpenPlan, Errno>) -> i32
-    match r
-        Ok(_) => 0
-        Err(e) => e as i32
-
 [[test]]
 fn test_open_plan() -> i32
     let create: i32 = O_WRONLY | O_CREAT | O_TRUNC
     let sync_create: i32 = create | O_SYNC
     # An existing file is opened; O_EXCL refuses it at open, O_SYNC or not.
     assert plan_is(open_plan(true, create, true), OpenPlan.Existing)
-    assert plan_errno(open_plan(true, create | O_EXCL, false)) == Errno.Exist as i32
-    assert plan_errno(open_plan(true, sync_create | O_EXCL, true)) == Errno.Exist as i32
+    assert errno_is(open_plan(true, create | O_EXCL, false), Errno.Exist)
+    assert errno_is(open_plan(true, sync_create | O_EXCL, true), Errno.Exist)
     # A missing one: NoEnt without O_CREAT; created at open, or for O_SYNC
     # on a durable path (/var with storage) at the close.
-    assert plan_errno(open_plan(false, O_WRONLY | O_SYNC, true)) == Errno.NoEnt as i32
+    assert errno_is(open_plan(false, O_WRONLY | O_SYNC, true), Errno.NoEnt)
     assert plan_is(open_plan(false, create, true), OpenPlan.CreateNow)
     assert plan_is(open_plan(false, sync_create, true), OpenPlan.CreateAtClose)
     assert plan_is(open_plan(false, sync_create | O_EXCL, true), OpenPlan.CreateAtClose)
@@ -865,14 +1860,15 @@ fn test_open_plan() -> i32
     0
 
 # ============================================================================
-# Removing a file or directory: unlink and rmdir
+# The runtime tree's changes (a goliath Namespace)
 # ============================================================================
 
-fn errno_is<T>(r: Result<T, Errno>, want: Errno) -> bool
-    errno_of(r) == want as i32
+fn reads(ns: *Namespace, path: StrView, want: StrView) -> bool
+    let got: Span<u8> = namespace_read(ns, path)
+    got.ptr != null and got.as_strview().eq(want)
 
-# remove_entry is what unlink and rmdir check in either tree: a file for
-# unlink, an empty directory for rmdir, never the root.
+# remove_entry is what unlink and rmdir check in the runtime tree: a file
+# for unlink, an empty directory for rmdir, never the root.
 [[test]]
 fn test_remove_entry_unlink_and_rmdir_rules() -> i32
     var store: MemoryBlobStore = memory_store_new()
@@ -894,53 +1890,9 @@ fn test_remove_entry_unlink_and_rmdir_rules() -> i32
     memory_store_free(@store)
     0
 
-# A remove in the subtree is a plain commit: gone at once, the save owed,
-# and the next image lacks it.
-[[test]]
-fn test_persist_remove_is_owed_a_save() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert plain(@p, "/f", "data").is_ok()
-    assert persist_save(@p).is_ok()
-    assert image_reads(@(*r).dev, "/f", "data")
-    assert persist_remove(@p, "/f", RemoveKind.File).is_ok()
-    assert not namespace_exists(@(*r).ns, "/f")
-    assert p.pending
-    assert image_reads(@(*r).dev, "/f", "data")
-    assert persist_flush_pending(@p).is_ok()
-    assert not p.pending
-    assert image_reads(@(*r).dev, "/f", "")
-    # A refused remove changes nothing and owes nothing
-    assert errno_is(persist_remove(@p, "/f", RemoveKind.File), Errno.NoEnt)
-    assert not p.pending
-    rig_end(r)
-    0
-
-# Under fault-persist a remove fails EIO like every other commit, and the
-# file stays.
-[[test]]
-fn test_persist_remove_under_fault_persist_changes_nothing() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert plain(@p, "/f", "data").is_ok()
-    assert persist_save(@p).is_ok()
-    p.fault_persist = true
-    assert errno_is(persist_remove(@p, "/f", RemoveKind.File), Errno.Io)
-    assert reads(@(*r).ns, "/f", "data")
-    assert not p.pending
-    rig_end(r)
-    0
-
-# ============================================================================
-# Renaming a file: ritz1's atomic cache writes
-# ============================================================================
-
-# rename_entry moves a file in either tree: its bytes, mode and modified time
-# to `to`, replacing a file there; `from` is gone. Directories, missing
-# paths, a file onto a directory and a missing target directory are refused,
-# changing nothing.
+# rename_entry moves a file: its bytes, mode and modified time to `to`,
+# replacing a file there; `from` is gone. Missing paths, a file onto a
+# directory and a missing target directory are refused, changing nothing.
 [[test]]
 fn test_rename_entry_moves_and_replaces_a_file() -> i32
     var store: MemoryBlobStore = memory_store_new()
@@ -956,16 +1908,14 @@ fn test_rename_entry_moves_and_replaces_a_file() -> i32
     match namespace_stat(@ns, "/d/f")
         Ok(st) =>
             assert st.mode == 384 and st.modified == 42
-        Err(_) => return 1
-    # to a new name, in another directory of the tree
+        Err(_) =>
+            assert false, "the moved file stats"
     assert namespace_mkdir(@ns, "/e") == ErrorCode.Ok
     assert rename_entry(@ns, "/d/f", "/e/g").is_ok()
     assert reads(@ns, "/e/g", "new")
     assert not namespace_exists(@ns, "/d/f")
-    # onto itself: nothing changes
     assert rename_entry(@ns, "/e/g", "/e/g").is_ok()
     assert reads(@ns, "/e/g", "new")
-    # refusals
     assert errno_is(rename_entry(@ns, "/e/g", "/d"), Errno.IsDir)
     assert errno_is(rename_entry(@ns, "/gone", "/x"), Errno.NoEnt)
     assert errno_is(rename_entry(@ns, "/e/g", "/nodir/x"), Errno.NoEnt)
@@ -990,15 +1940,12 @@ fn test_rename_entry_moves_a_directory() -> i32
     assert not namespace_exists(@ns, "/stage")
     assert reads(@ns, "/repo/.git/objects/o", "deep")
     assert reads(@ns, "/repo/.git/HEAD", "deep")
-    # onto an empty directory
     assert namespace_mkdir(@ns, "/empty") == ErrorCode.Ok
     assert rename_entry(@ns, "/repo/.git", "/empty").is_ok()
     assert reads(@ns, "/empty/objects/o", "deep")
     assert not namespace_exists(@ns, "/repo/.git")
-    # onto itself
     assert rename_entry(@ns, "/empty", "/empty").is_ok()
     assert reads(@ns, "/empty/HEAD", "deep")
-    # refusals change nothing
     assert namespace_mkdir(@ns, "/full") == ErrorCode.Ok
     assert namespace_write(@ns, "/full/f", @bytes) == ErrorCode.Ok
     assert namespace_write(@ns, "/file", @bytes) == ErrorCode.Ok
@@ -1010,51 +1957,6 @@ fn test_rename_entry_moves_a_directory() -> i32
     assert reads(@ns, "/empty/objects/o", "deep")
     assert reads(@ns, "/full/f", "deep")
     memory_store_free(@store)
-    0
-
-# A directory moved in the subtree is owed a save, and the next image has it
-# under its new name only.
-[[test]]
-fn test_persist_rename_moves_a_directory() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert persist_mkdir(@p, "/a").is_ok()
-    assert plain(@p, "/a/f", "data").is_ok()
-    assert persist_save(@p).is_ok()
-    assert persist_rename(@p, "/a", "/b").is_ok()
-    assert p.pending
-    assert persist_flush_pending(@p).is_ok()
-    assert image_reads(@(*r).dev, "/b/f", "data")
-    assert image_reads(@(*r).dev, "/a/f", "")
-    rig_end(r)
-    0
-
-# A rename in the subtree is a plain commit: moved at once, the save owed,
-# and the next image has the file under its new name only. A refused one, or
-# one under fault-persist, changes nothing and owes nothing.
-[[test]]
-fn test_persist_rename_is_owed_a_save() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert plain(@p, "/f.tmp", "data").is_ok()
-    assert persist_save(@p).is_ok()
-    assert persist_rename(@p, "/f.tmp", "/f").is_ok()
-    assert reads(@(*r).ns, "/f", "data")
-    assert not namespace_exists(@(*r).ns, "/f.tmp")
-    assert p.pending
-    assert persist_flush_pending(@p).is_ok()
-    assert image_reads(@(*r).dev, "/f", "data")
-    assert image_reads(@(*r).dev, "/f.tmp", "")
-    assert errno_is(persist_rename(@p, "/f.tmp", "/g"), Errno.NoEnt)
-    assert not p.pending
-    p.fault_persist = true
-    assert errno_is(persist_rename(@p, "/f", "/g"), Errno.Io)
-    assert reads(@(*r).ns, "/f", "data")
-    assert not namespace_exists(@(*r).ns, "/g")
-    assert not p.pending
-    rig_end(r)
     0
 
 # A rename moves a symbolic link as a link: the new name reads the same
@@ -1155,42 +2057,9 @@ fn test_exhausted_heap_is_enomem() -> i32
     assert g_heap_out == 0
     0
 
-# A link in the subtree is a plain commit: made at once, the save owed, and
-# in the next image. A refused one, or one under fault-persist, owes nothing.
-[[test]]
-fn test_persist_symlink_is_owed_a_save() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert persist_symlink(@p, "/l", "../etc/x", 5).is_ok()
-    assert p.pending
-    assert persist_flush_pending(@p).is_ok()
-    assert not p.pending
-    var store: MemoryBlobStore = memory_store_new()
-    var image: Namespace
-    assert image_loaded(@(*r).dev, @store, @image)
-    match namespace_readlink(@image, "/l")
-        Ok(target) =>
-            assert target.eq("../etc/x")
-        Err(_) =>
-            assert false, "the image holds the link"
-    memory_store_free(@store)
-    assert errno_is(persist_symlink(@p, "/l", "/x", 6), Errno.Exist)
-    assert not p.pending
-    p.fault_persist = true
-    assert errno_is(persist_symlink(@p, "/m", "/x", 7), Errno.Io)
-    assert not namespace_exists(@(*r).ns, "/m")
-    assert not p.pending
-    rig_end(r)
-    0
-
-# ============================================================================
-# Hard links and modified times
-# ============================================================================
-
-# link_entry gives a file a second name in either tree: both read the same
-# bytes and report the same size, mode and modified time. A directory, a
-# taken name, a missing source and a missing target directory are refused.
+# link_entry gives a file a second name: both read the same bytes and
+# report the same size, mode and modified time. A directory, a taken name,
+# a missing source and a missing target directory are refused.
 [[test]]
 fn test_link_entry_names_and_refuses() -> i32
     var store: MemoryBlobStore = memory_store_new()
@@ -1205,7 +2074,8 @@ fn test_link_entry_names_and_refuses() -> i32
         Ok(st) =>
             assert st.size == 6
             assert st.mode == 384 and st.modified == 42
-        Err(_) => return 1
+        Err(_) =>
+            assert false, "the second name stats"
     assert errno_is(link_entry(@ns, "/d", "/d/h"), Errno.Perm)
     assert errno_is(link_entry(@ns, "/d/f", "/d/g"), Errno.Exist)
     assert errno_is(link_entry(@ns, "/gone", "/d/h"), Errno.NoEnt)
@@ -1214,9 +2084,8 @@ fn test_link_entry_names_and_refuses() -> i32
     memory_store_free(@store)
     0
 
-# set_modified_entry rewrites a file with a new modified time through the
-# namespace, keeping its bytes and mode. A directory and a missing path are
-# refused.
+# set_modified_entry rewrites a file with a new modified time, keeping its
+# bytes and mode. A directory and a missing path are refused.
 [[test]]
 fn test_set_modified_entry_changes_only_the_time() -> i32
     var store: MemoryBlobStore = memory_store_new()
@@ -1230,250 +2099,20 @@ fn test_set_modified_entry_changes_only_the_time() -> i32
         Ok(st) =>
             assert st.size == 4
             assert st.modified == 99 and st.mode == 384
-        Err(_) => return 1
+        Err(_) =>
+            assert false, "the file stats"
     assert errno_is(set_modified_entry(@ns, "/d", 99), Errno.IsDir)
     assert errno_is(set_modified_entry(@ns, "/gone", 99), Errno.NoEnt)
     memory_store_free(@store)
     0
 
-# A link in the subtree is a plain commit: both names read at once, the save
-# owed, and the next image holds both. A refused link changes nothing and
-# owes nothing; under fault-persist it fails EIO.
-[[test]]
-fn test_persist_link_is_owed_a_save() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert plain(@p, "/f", "data").is_ok()
-    assert persist_save(@p).is_ok()
-    assert persist_link(@p, "/f", "/g").is_ok()
-    assert reads(@(*r).ns, "/f", "data")
-    assert reads(@(*r).ns, "/g", "data")
-    assert p.pending
-    assert persist_flush_pending(@p).is_ok()
-    assert image_reads(@(*r).dev, "/g", "data")
-    assert errno_is(persist_link(@p, "/f", "/g"), Errno.Exist)
-    assert not p.pending
-    assert errno_is(persist_link(@p, "/gone", "/h"), Errno.NoEnt)
-    assert not p.pending
-    p.fault_persist = true
-    assert errno_is(persist_link(@p, "/f", "/h"), Errno.Io)
-    assert not namespace_exists(@(*r).ns, "/h")
-    assert not p.pending
-    rig_end(r)
-    0
-
-# What the pool on `dev` holds at `path` as a reboot loads it: its size and
-# modified time, or None when it is not there.
-fn image_stat(dev: *BlockDevice, path: StrView) -> Option<NsStat>
-    var store: MemoryBlobStore = memory_store_new()
-    var ns: Namespace
-    var found: Option<NsStat> = None
-    if image_loaded(dev, @store, @ns)
-        match namespace_stat(@ns, path)
-            Ok(st) => found = Some(st)
-            Err(_) => pass
-    memory_store_free(@store)
-    found
-
-# The image's size of `path`; fails the calling test when it is missing.
-[[test_helper]]
-fn image_size(dev: *BlockDevice, path: StrView) -> u64
-    match image_stat(dev, path)
-        Some(st) => st.size
-        None =>
-            assert false, "the image holds the path"
-            0
-
-# The image's modified time of `path`; fails the calling test when missing.
-[[test_helper]]
-fn image_modified(dev: *BlockDevice, path: StrView) -> u64
-    match image_stat(dev, path)
-        Some(st) => st.modified
-        None =>
-            assert false, "the image holds the path"
-            0
-
-# A link names the file's bytes the pool already holds: saving it writes
-# far less than the file, and a reboot reads the file under both names.
-[[test]]
-fn test_a_link_on_the_pool_shares_the_file_s_data() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    var big: Vec<u8> = vec_zeroed<u8>(SAVED_FILE_BYTES)
-    for i in 0..SAVED_FILE_BYTES
-        big.set(i, (i % 251 + 1) as u8)
-    let c: FileCommit = file_commit("/a", big[0..SAVED_FILE_BYTES])
-    assert persist_commit(@p, @c).is_ok()
-    assert persist_save(@p).is_ok()
-    assert persist_link(@p, "/a", "/b").is_ok()
-    assert persist_save(@p).is_ok()
-    assert p.stats.last_bytes < SAVED_FILE_BYTES as u64, "the link copies no data"
-    assert image_size(@r.dev, "/a") == SAVED_FILE_BYTES as u64
-    assert image_size(@r.dev, "/b") == SAVED_FILE_BYTES as u64
-    rig_end(r)
-    0
-
-# The names of a link are one file: writing either is what both read, live
-# and on the pool.
-[[test]]
-fn test_writing_one_linked_name_is_what_the_other_reads() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert plain(@p, "/a", "one").is_ok()
-    assert persist_link(@p, "/a", "/b").is_ok()
-    assert plain(@p, "/b", "two").is_ok()
-    assert reads(@r.ns, "/a", "two"), "live"
-    assert persist_save(@p).is_ok()
-    assert image_reads(@r.dev, "/a", "two")
-    assert image_reads(@r.dev, "/b", "two")
-    assert plain(@p, "/a", "three").is_ok()
-    assert persist_save(@p).is_ok()
-    assert image_reads(@r.dev, "/a", "three")
-    assert image_reads(@r.dev, "/b", "three")
-    rig_end(r)
-    0
-
-# A link survives a reboot as a link: the image loads both names as one
-# file, so a write through one after the reboot is what the other reads.
-[[test]]
-fn test_a_link_is_one_file_after_a_reboot() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert plain(@p, "/tmp1", "init").is_ok()
-    assert persist_link(@p, "/tmp1", "/name").is_ok()
-    assert persist_remove(@p, "/tmp1", RemoveKind.File).is_ok()
-    assert plain(@p, "/other", "init").is_ok()
-    assert persist_link(@p, "/other", "/other2").is_ok()
-    assert persist_save(@p).is_ok()
-    var store: MemoryBlobStore = memory_store_new()
-    var booted: Namespace
-    assert image_loaded(@r.dev, @store, @booted), "the image loads"
-    match namespace_stat(@booted, "/other2")
-        Ok(st) =>
-            assert st.links == 2, "both names, one file"
-        Err(_) =>
-            assert false, "the link is in the image"
-    let data: Span<u8> = span_from_strview("after")
-    assert namespace_write(@booted, "/other", @data) == ErrorCode.Ok
-    assert reads(@booted, "/other2", "after"), "the other name reads the write"
-    match namespace_stat(@booted, "/name")
-        Ok(st) =>
-            assert st.links == 1, "the unlinked name is gone"
-        Err(_) =>
-            assert false, "the surviving name is in the image"
-    memory_store_free(@store)
-    rig_end(r)
-    0
-
-const RETIMED_NS: u64 = 99
-
-# Setting one linked name's modified time sets the file's, which both names
-# report.
-[[test]]
-fn test_retiming_one_linked_name_retimes_the_file() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert plain(@p, "/a", "one").is_ok()
-    assert persist_link(@p, "/a", "/b").is_ok()
-    assert persist_set_modified(@p, "/b", RETIMED_NS).is_ok()
-    assert live_modified(@r.ns, "/a") == RETIMED_NS, "live"
-    assert persist_save(@p).is_ok()
-    assert image_modified(@r.dev, "/a") == RETIMED_NS
-    assert image_modified(@r.dev, "/b") == RETIMED_NS
-    assert image_reads(@r.dev, "/b", "one")
-    rig_end(r)
-    0
-
-const OWNER_ONLY: u32 = 0x1C0   # 0700
-
-# The image's mode of `path`; fails the calling test when it is missing.
-[[test_helper]]
-fn image_mode(dev: *BlockDevice, path: StrView) -> u32
-    match image_stat(dev, path)
-        Some(st) => st.mode
-        None =>
-            assert false, "the image holds the path"
-            0
-
-# The mode the subtree serves for `path`.
-[[test_helper]]
-fn live_mode(ns: *Namespace, path: StrView) -> u32
-    match namespace_stat(ns, path)
-        Ok(st) => st.mode
-        Err(_) =>
-            assert false, "the subtree holds the path"
-            0
-
-# chmod(2) reaches the pool, so a reboot serves the new mode, and through one
-# linked name it is the file's mode under every name.
-[[test]]
-fn test_chmod_reaches_the_pool_and_every_linked_name() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert plain(@p, "/a", "one").is_ok()
-    assert persist_link(@p, "/a", "/b").is_ok()
-    assert persist_save(@p).is_ok()
-    let before: u32 = live_mode(@r.ns, "/a")
-    assert before != OWNER_ONLY, "the file starts with another mode"
-    assert persist_chmod(@p, "/b", OWNER_ONLY).is_ok()
-    assert live_mode(@r.ns, "/b") == OWNER_ONLY, "live"
-    assert persist_save(@p).is_ok()
-    assert live_mode(@r.ns, "/a") == OWNER_ONLY, "live, the other name too"
-    assert image_mode(@r.dev, "/b") == OWNER_ONLY, "the pool holds the new mode"
-    assert image_mode(@r.dev, "/a") == OWNER_ONLY, "for both names"
-    assert image_reads(@r.dev, "/b", "one")
-    rig_end(r)
-    0
-
-# The modified time the subtree serves for `path`.
-[[test_helper]]
-fn live_modified(ns: *Namespace, path: StrView) -> u64
-    match namespace_stat(ns, path)
-        Ok(st) => st.modified
-        Err(_) =>
-            assert false, "the subtree holds the path"
-            0
-
-# A modified-time change in the subtree is a plain commit: the file's bytes
-# are unchanged, the new time is live, the save owed and the image holds the
-# bytes. A refusal and fault-persist change nothing and owe nothing.
-[[test]]
-fn test_persist_set_modified_is_owed_a_save() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert plain(@p, "/f", "data").is_ok()
-    assert persist_save(@p).is_ok()
-    assert persist_set_modified(@p, "/f", 99).is_ok()
-    assert reads(@r.ns, "/f", "data")
-    match namespace_stat(@r.ns, "/f")
-        Ok(st) =>
-            assert st.modified == 99
-        Err(_) => return 1
-    assert p.pending
-    assert persist_flush_pending(@p).is_ok()
-    assert image_reads(@r.dev, "/f", "data")
-    assert errno_is(persist_set_modified(@p, "/gone", 7), Errno.NoEnt)
-    assert not p.pending
-    p.fault_persist = true
-    assert errno_is(persist_set_modified(@p, "/f", 7), Errno.Io)
-    assert not p.pending
-    rig_end(r)
-    0
-
 # ============================================================================
-# /tmp: the runtime tree's scratch directory, never saved
+# Routes: which tree a path is in
 # ============================================================================
 
-# `name` in TMP_DIR ("/tmp/<name>"): the kernel's scratch path, built from
-# the constant so no test names a fixed host /tmp path (these are paths in a
-# RAM namespace, never on the host).
+# `name` in TMP_DIR ("/tmp/<name>"): built from the constant, so no test
+# names a fixed host /tmp path (these are paths in a RAM tree, never on the
+# host).
 fn in_tmp(name: StrView) -> String
     var s: String = string_from(TMP_DIR)
     s.push('/')
@@ -1508,8 +2147,7 @@ fn test_route_null_is_dev_null_alone() -> i32
     assert route("/dev/null", true) == Tree.Runtime, "its entry is in the runtime tree"
     0
 
-# /home persists beside /var, on the same pool, with or without the
-# home-mount boot option.
+# /home persists beside /var, on the same pool.
 [[test]]
 fn test_route_home_and_var_are_both_persistent() -> i32
     assert route("/home", true) == Tree.Persist
@@ -1521,7 +2159,7 @@ fn test_route_home_and_var_are_both_persistent() -> i32
     assert not route_is_persist("/tmp") and not route_is_persist("/")
     0
 
-# Only /var and /home themselves are the subtrees' roots.
+# Only /var and /home themselves are the persistent tree's roots.
 [[test]]
 fn test_route_is_persist_root_is_the_two_roots_only() -> i32
     assert route_is_persist_root("/var") and route_is_persist_root("/home")
@@ -1542,8 +2180,8 @@ fn test_route_is_dir_matches_the_root_and_its_children_only() -> i32
     assert not route_is_dir("/var", HOME_DIR)
     0
 
-# /sys and below are the kernel's own tree, with or without
-# storage; /system is not it.
+# /sys and below are the kernel's own tree, with or without storage;
+# /system is not it.
 [[test]]
 fn test_route_sys_is_the_kernel_tree() -> i32
     assert route("/sys", false) == Tree.Sys
@@ -1558,170 +2196,51 @@ fn test_route_sys_is_the_kernel_tree() -> i32
     assert not route_is_persist("/sys/proc/1/name")
     0
 
-# Write `text` at `path` where the kernel would: the tree route() names.
-fn write_routed(runtime: *Namespace, subtree: *Namespace, path: StrView, text: StrView) -> bool
-    let bytes: Span<u8> = span_from_strview(text)
-    var ns: *Namespace = runtime
+# Write `text` at `path` where the kernel would: the pool for a persistent
+# path, the runtime tree otherwise.
+fn write_routed(runtime: *Namespace, p: @&Persist, path: StrView, text: StrView) -> bool
     if route(path, true) == Tree.Persist
-        ns = subtree
-    namespace_write(ns, path, @bytes) == ErrorCode.Ok
+        return plain(p, path, text).is_ok()
+    let bytes: Span<u8> = span_from_strview(text)
+    namespace_write(runtime, path, @bytes) == ErrorCode.Ok
 
-# A save carries the subtree and nothing of /tmp: after a reboot the
-# /var file is back and the /tmp file, the directory included, is not.
+# A routed /tmp file lives in the runtime tree, so a save carries the /var
+# file and nothing of /tmp: after a reboot the /var file is back and the
+# /tmp file, its directory included, is not.
 [[test]]
 fn test_save_excludes_tmp() -> i32
     var rig: Rig = rig_new()
     let r: *Rig = rig_wire(@rig)
     var p: Persist = rig_persist(r)
+    assert p.mkdir("/var", 493).is_ok()
     var rstore: MemoryBlobStore = memory_store_new()
     var runtime: Namespace = namespace_new(@rstore)
     assert namespace_mkdir_mode(@runtime, TMP_DIR, TMP_MODE) == ErrorCode.Ok
     let scratch: String = in_tmp("scratch")
-    assert write_routed(@runtime, @r.ns, scratch.as_view(), "scratch")
-    assert plain(@p, "/keep", "keep").is_ok()
+    assert write_routed(@runtime, @&p, scratch.as_view(), "scratch")
+    assert write_routed(@runtime, @&p, "/var/keep", "keep")
     assert reads(@runtime, scratch.as_view(), "scratch")
-    assert persist_save(@p).is_ok()
-    assert image_reads(@r.dev, "/keep", "keep")
+    assert p.save().is_ok()
+    assert image_reads(@r.dev, "/var/keep", "keep")
     assert image_reads(@r.dev, scratch.as_view(), "")
-    assert image_reads(@r.dev, "/scratch", "")
-    assert image_reads(@r.dev, "/tmp", "")
+    assert image_stat(@r.dev, TMP_DIR).is_none()
     memory_store_free(@rstore)
-    rig_end(r)
     0
 
-# The page source a test's counting one forwards to, and the bytes mapped
-# through it and not given back since it was installed.
-var g_pages_inner: PageSource
-var g_pages_mapped: i64 = 0
-
-fn counting_map(len: i64) -> *u8
-    let f: fn(i64) -> *u8 = g_pages_inner.map
-    let p: *u8 = f(len)
-    if p as i64 > 0
-        g_pages_mapped += len
-    p
-
-fn counting_unmap(p: *u8, len: i64) -> i32
-    g_pages_mapped -= len
-    let f: fn(*u8, i64) -> i32 = g_pages_inner.unmap
-    f(p, len)
-
-const RECOVERIES: i64 = 4
-const RECOVERY_FILE_BYTES: i64 = 1048576
-# Spreads an index over every byte value, so no two blocks of a file match.
-const KNUTH_MULTIPLIER: i64 = 2654435761
-
-# A save of a diverged subtree opens the pool again in place of the volume
-# it had: the volume it replaces, and the log it buffered, are given back,
-# so recovering again and again costs no more memory than recovering once.
+# A create the open deferred under O_EXCL is refused at the publish when a
+# file appeared at the path meanwhile: Exist, the other file untouched and
+# the shadow gone.
 [[test]]
-fn test_recovery_gives_back_the_volume_it_replaces() -> i32
-    g_pages_inner = page_source_get()
-    let prev: PageSource = PageSource { map: counting_map, unmap: counting_unmap }.set()
+fn test_exclusive_publish_refuses_a_file_that_appeared() -> i32
     var rig: Rig = rig_new()
     let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    var big: Vec<u8> = vec_zeroed<u8>(RECOVERY_FILE_BYTES)
-    let c: FileCommit = file_commit("/big", big[0..RECOVERY_FILE_BYTES])
-    assert persist_commit(@p, @c).is_ok()
-    p.diverged = true
-    assert persist_save(@p).is_ok()
-    assert not p.diverged, "the save recovered"
-    let once: i64 = g_pages_mapped
-    for _ in 0..RECOVERIES
-        assert persist_commit(@p, @c).is_ok()
-        p.diverged = true
-        assert persist_save(@p).is_ok()
-    let again: i64 = g_pages_mapped
-    rig_end(r)
-    prev.set()
-    assert again - once < RECOVERY_FILE_BYTES
-    0
-
-# Recoveries the deep runner ran, and whether it refuses to run them.
-var g_deep_runs: i64 = 0
-var g_deep_refuses: bool = false
-
-fn counting_deep(body: fn(@&Persist), p: @&Persist) -> Result<(), Errno>
-    if g_deep_refuses
-        return Err(Errno.Again)
-    g_deep_runs += 1
-    body(p)
-    Ok(())
-
-# A diverged subtree's recovery reopens the pool through the Persist's deep
-# runner, once per save that recovers, and never for a save that has
-# nothing to recover.
-[[test]]
-fn test_recovery_runs_through_the_deep_runner() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    p.deep = counting_deep
-    g_deep_runs = 0
-    g_deep_refuses = false
-    assert plain(@p, "/f", "one").is_ok()
-    assert persist_save(@p).is_ok()
-    assert g_deep_runs == 0
-    p.diverged = true
-    assert plain(@p, "/f", "two").is_ok()
-    assert persist_save(@p).is_ok()
-    assert g_deep_runs == 1
-    assert not p.diverged, "the save recovered"
-    assert image_reads(@(*r).dev, "/f", "two")
-    rig_end(r)
-    0
-
-# A deep runner that can't run the recovery now: the save is its error and
-# changes nothing, and the subtree stays diverged until a save that can.
-[[test]]
-fn test_recovery_the_deep_runner_refuses_stays_diverged() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    p.deep = counting_deep
-    g_deep_runs = 0
-    g_deep_refuses = true
-    assert plain(@p, "/f", "one").is_ok()
-    assert persist_save(@p).is_ok()
-    p.diverged = true
-    assert plain(@p, "/f", "two").is_ok()
-    assert errno_of(persist_save(@p)) == Errno.Again as i32
-    assert p.diverged, "nothing recovered"
-    assert image_reads(@(*r).dev, "/f", "one")
-    g_deep_refuses = false
-    assert persist_save(@p).is_ok()
-    assert g_deep_runs == 1
-    assert not p.diverged, "the next save recovered"
-    assert image_reads(@(*r).dev, "/f", "two")
-    rig_end(r)
-    0
-
-# A file larger than the pool: the volume refuses it NoSpace, the subtree
-# diverges, a save while it is still there reopens the pool and fails, and
-# once it is removed the next save reopens the pool again and recovers.
-[[test]]
-fn test_a_file_larger_than_the_pool_diverges_and_its_removal_recovers() -> i32
-    var rig: Rig = rig_new()
-    let r: *Rig = rig_wire(@rig)
-    var p: Persist = rig_persist(r)
-    assert plain(@p, "/f", "kept").is_ok()
-    assert persist_save(@p).is_ok()
-    let size: i64 = (POOL_SECTORS * 512) as i64 + RECOVERY_FILE_BYTES
-    var big: Vec<u8> = vec_zeroed<u8>(size)
-    for i in 0..size
-        big[i] = ((i *% KNUTH_MULTIPLIER) >> 13) as u8
-    let c: FileCommit = file_commit("/big", big[0..size])
-    assert errno_of(persist_commit(@p, @c)) == Errno.NoSpc as i32
-    assert p.diverged, "the refusal parts the subtree from the disk"
-    assert errno_of(persist_save(@p)) == Errno.Io as i32
-    assert p.diverged, "the namespace still does not fit"
-    assert persist_remove(@p, "/big", RemoveKind.File).is_ok()
-    assert persist_save(@p).is_ok()
-    assert not p.diverged, "the save recovered"
-    assert image_reads(@(*r).dev, "/f", "kept")
-    assert image_reads(@(*r).dev, "/big", "")
-    rig_end(r)
+    var p: Persist = mounted(r)
+    let s: Shadow = shadow_of(@&p, "mine")
+    let name: String = shadow_path_of(@s)
+    assert plain(@&p, "/lock", "theirs").is_ok()
+    assert errno_is(p.publish(s, "/lock", PublishAs { durable: false, keep: false, excl: true }), Errno.Exist)
+    assert live_reads(@&p, "/lock", "theirs"), "the other file is untouched"
+    assert errno_is(p.stat(name.as_view()), Errno.NoEnt), "the shadow is gone"
     0
 
 [[test]]

@@ -106,6 +106,11 @@ pub fn waitq_park() -> i32
 
 pub fn waitq_wake_irq()
     return
+
+# kfs.ritz's pool calls run on the BSP only, declared extern there; this
+# host is the BSP.
+pub fn cpu_index() -> i32
+    0
 """
 
 # A 32 MB bump arena (frees are dropped): each write stores a copy of every
@@ -132,13 +137,14 @@ pub fn heap_check() -> i32
     0
 """
 
-# The frame allocator as kfs's statfs reads it: 32 MB of RAM, none free
-# outside the arena above.
+# The frame allocator as kfs reads it: 2 GiB of RAM, so the /tmp cap and
+# the pool's node budget are a real machine's, and none free outside the
+# arena above.
 PMM_STUB = """\
 pub const PAGE_SIZE: u64 = 4096
 
 pub fn pmm_get_total_pages() -> u64
-    8192
+    524288
 
 pub fn pmm_get_free_pages() -> u64
     0
@@ -237,18 +243,19 @@ pub fn on_deep_stack<T>(body: fn(@&T), arg: @&T) -> Result<(), DeepStackError>
     Ok(())
 """
 
+# kfs.ritz sizes /tmp's cap and the pool's node budget from the RAM: 2 GiB.
 STUBS = {
     "serial.ritz": SERIAL_STUB,
+    "mm/pmm.ritz": PMM_STUB,
     "syscall/deep_stack.ritz": DEEP_STACK_STUB,
     "klog.ritz": KLOG_STUB,
     "io.ritz": IO_STUB,
     "mm/heap.ritz": HEAP_STUB,
-    "mm/pmm.ritz": PMM_STUB,
     "drivers/virtio/blk.ritz": BLK_STUB,
     "arch/x86_64/tsc.ritz": TSC_STUB,
     "drivers/rtc.ritz": RTC_STUB,
 }
-REAL = ["fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/persist.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/g2.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/crypt_volume.ritz", "fs/space.ritz", "syscall/errno.ritz"]
+REAL = ["fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/persist.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/g2.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/crypt_volume.ritz", "fs/space.ritz", "fs/tmp_cap.ritz", "syscall/errno.ritz"]
 
 
 # Each scenario is a module whose `run_<name>` is the scenario's program; `t`
@@ -502,9 +509,11 @@ import drivers.virtio.blk {
     blk_stub_set, blk_stub_dev, blk_stub_inject,
 }
 import fs.kfs {
-    kfs_init, kfs_mount, kfs_key_installed, kfs_get, kfs_persist_get,
-    kfs_read, kfs_has_storage, StorageMode, OlderSubtree,
+    kfs_init, kfs_mount, kfs_key_installed, kfs_get, kfs_read, kfs_has_storage,
+    kfs_pool_open, kfs_pool_read, kfs_pool_close, StorageMode, OlderSubtree,
 }
+import goliath.volume { FileHandle }
+import ritzlib.gvec { Vec }
 import fs.initramfs { initramfs_set_boot_image, initramfs_load }
 import io { halt_count }
 import goliath.hosted { memory_store_new }
@@ -513,7 +522,6 @@ import goliath.block_store { BlockDevice, block_store_save, block_store_load }
 import ritzlib.result
 import goliath.namespace { Namespace, namespace_new, namespace_write, namespace_mkdir }
 import goliath.error { ErrorCode }
-import goliath.import_g1 { load_namespace }
 import fs.g2 { KernelVolume, g2_open }
 import fs.block_key { block_key_install }
 import fs.crypt_block { CryptDevice, SimdGuard }
@@ -598,6 +606,48 @@ fn file_is(ns: *Namespace, path: StrView, want: StrView) -> bool
         i = i + 1
     true
 
+# The pool file at `path` holds `want` (the kernel serves /var and /home
+# from the pool, read on demand).
+fn pool_file_is(path: StrView, want: StrView) -> bool
+    let h: FileHandle = match kfs_pool_open(path)
+        Ok(found) => found
+        Err(_) => return false
+    var buf: [64]u8
+    let n: i64 = kfs_pool_read(@h, 0, span_from_ptr<u8>(@buf[0], 64)).unwrap_or(-1)
+    let _ = kfs_pool_close(h)
+    if n != want.len
+        return false
+    var i: i64 = 0
+    while i < n
+        if buf[i] != want.get(i)
+            return false
+        i = i + 1
+    true
+
+# The pool on the plain stub disk, opened as the next boot opens it, holds
+# `path` = `want`.
+fn saved_file_is(path: StrView, want: StrView) -> bool
+    saved_file_on(raw_disk(), path, want)
+
+# The pool on `dev`, opened as the next boot opens it, holds `path` =
+# `want`.
+fn saved_file_on(dev: BlockDevice, path: StrView, want: StrView) -> bool
+    match g2_open(@dev, 1)
+        Ok(opened) =>
+            var again: KernelVolume = opened
+            match again.v.read(path)
+                Ok(got) =>
+                    if got.len() != want.len
+                        return false
+                    var i: i64 = 0
+                    while i < want.len
+                        if got.get(i) != want.get(i)
+                            return false
+                        i = i + 1
+                    true
+                Err(_) => false
+        Err(_) => false
+
 pub fn run_two_phase() -> i32
     let fd: i32 = sys_open(c"initramfs.tar", 0)
     if fd < 0
@@ -648,9 +698,9 @@ pub fn run_two_phase() -> i32
         return 7
     if not file_is(kfs_get(), "/bin/init", "boot!")
         return 8
-    if not file_is(kfs_persist_get(), "/var/boots", "2")
+    if not pool_file_is("/var/boots", "2")
         return 9
-    # The save left, under the key, the same pool the next boot would load,
+    # The save left, under the key, the same pool the next boot would open,
     # and no pool a reader without the key could open.
     let raw: BlockDevice = raw_disk()
     match g2_open(@raw, 1)
@@ -660,16 +710,7 @@ pub fn run_two_phase() -> i32
     let dev: BlockDevice = match volume_attach(@crypt, raw_disk(), @key, SimdGuard.Hosted)
         Ok(attached) => attached
         Err(_) => return 10
-    let store: MemoryBlobStore = memory_store_new()
-    var ns: Namespace = namespace_new(@store)
-    match g2_open(@dev, 1)
-        Ok(opened) =>
-            var again: KernelVolume = opened
-            if load_namespace(@&again.v, @ns).is_err()
-                return 10
-        Err(_) =>
-            return 10
-    if not file_is(@ns, "/var/boots", "2")
+    if not saved_file_on(dev, "/var/boots", "2")
         return 11
     0
 """
@@ -691,21 +732,11 @@ pub fn run_home_import() -> i32
         return 1
     if not kfs_has_storage()
         return 2
-    if not file_is(kfs_persist_get(), "/home/bin/init", "stale!") or not file_is(kfs_persist_get(), "/home/boots", "1")
+    if not pool_file_is("/home/bin/init", "stale!") or not pool_file_is("/home/boots", "1")
         return 3
-    if not file_is(kfs_persist_get(), "/var/boots", "1")
+    if not pool_file_is("/var/boots", "1")
         return 4
-    let store: MemoryBlobStore = memory_store_new()
-    var ns: Namespace = namespace_new(@store)
-    let dev: BlockDevice = BlockDevice { dev: 0 as *u8, sectors: 49152, read: disk_read, write: disk_write, flush: disk_flush }
-    match g2_open(@dev, 1)
-        Ok(opened) =>
-            var again: KernelVolume = opened
-            if load_namespace(@&again.v, @ns).is_err()
-                return 5
-        Err(_) =>
-            return 5
-    if not file_is(@ns, "/home/bin/init", "stale!") or not file_is(@ns, "/var/boots", "1")
+    if not saved_file_is("/home/bin/init", "stale!") or not saved_file_is("/var/boots", "1")
         return 6
     0
 """
@@ -715,7 +746,6 @@ HOME_IMPORT_CLAIMS = {
     2: "the volume is mounted",
     3: "the older image's files are under /home",
     4: "the boot is counted in a new /var",
-    5: "the saved pool loads back",
     6: "the saved pool holds the moved files and the new count",
     40: "test setup: make /bin in the storage image",
     41: "test setup: write the stale binary to the storage image",
@@ -734,7 +764,7 @@ TWO_PHASE_CLAIMS = {
     7: "the volume is mounted after the key install",
     8: "the mounted image did not shadow the initramfs binary",
     9: "the mount moved the older image under /var and counted the boot there",
-    10: "the mounted image can be loaded back through the crypt layer",
+    10: "the saved pool opens through the crypt layer",
     11: "the save holds the counted boot",
     12: "the pool on the disk is ciphertext: it does not open without the key",
     44: "test setup: write the FDE header",

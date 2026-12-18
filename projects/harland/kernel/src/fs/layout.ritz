@@ -9,20 +9,22 @@
 # A pool written before both persisted holds one subtree's contents at its
 # root. persist_layout moves them, once, under the directory that subtree
 # was mounted at, and makes whichever of the two is missing; the next save
-# carries the move, so an interrupted import leaves the old pool as it was.
+# commits the move, so an interrupted import leaves the old pool as it was.
 #
 # Pure (fs/persist.ritz and goliath only), so test/test_layout.ritz runs it
 # against a RAM disk.
 
 import serial { StrView }
+import ritzlib.gvec { Vec }
+import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_with_cap }
+import ritzlib.strview { strview_from_bytes }
 import ritzlib.result
 import ritzlib.option
 import syscall.errno { Errno }
-import goliath.namespace { Namespace, namespace_root, namespace_dir_entry, namespace_exists }
-import goliath.dir_entry { NsEntry, dir_entry_is_dir, dir_entry_name }
-import goliath.blob_id { BlobId }
-import fs.persist { Persist, persist_mkdir, persist_rename }
+import goliath.inode { InodeKind }
+import goliath.volume { VolumeEntry }
+import fs.persist { Persist, SHADOW_NAME }
 import fs.route { VAR_DIR, HOME_DIR }
 
 # Which subtree an older single-subtree pool held: where it was mounted.
@@ -54,62 +56,62 @@ pub enum Layout
 const IMPORT_NAME: StrView = ".import"
 const IMPORT_DIR: StrView = "/.import"
 
+# mkdir's permission bits for /var and /home and the gathering directory.
+const DIR_MODE: u32 = 493
+
+fn entry_name(e: @VolumeEntry) -> StrView
+    strview_from_bytes(span_from_vec<u8>(@e.name))
+
 # Whether a root entry is one of the subtrees: a directory named var or home.
-fn is_subtree(e: @NsEntry) -> bool
-    let name: StrView = dir_entry_name(e)
-    dir_entry_is_dir(e) and (name.eq(VAR_DIR.skip(1)) or name.eq(HOME_DIR.skip(1)))
+fn is_subtree(e: @VolumeEntry) -> bool
+    let name: StrView = entry_name(e)
+    let is_dir: bool = match e.stat.kind
+        Directory => true
+        File | Symlink => false
+    is_dir and (name.eq(VAR_DIR.skip(1)) or name.eq(HOME_DIR.skip(1)))
+
+# Whether a root entry is the kernel's own: the shadow directory.
+fn is_kernel_dir(e: @VolumeEntry) -> bool
+    entry_name(e).eq(SHADOW_NAME)
 
 # Whether the pool's root holds anything that is not a subtree.
-fn root_is_older(ns: *Namespace) -> bool
-    let root: BlobId = namespace_root(ns)
-    var i: i32 = 0
-    loop
-        match namespace_dir_entry(ns, @root, i)
-            Some(e) =>
-                if not is_subtree(@e)
-                    return true
-            None => return false
-        i += 1
-
-# The first root entry not yet gathered into IMPORT_DIR, as "/<name>".
-fn next_to_gather(ns: *Namespace) -> Option<String>
-    let root: BlobId = namespace_root(ns)
-    var i: i32 = 0
-    loop
-        match namespace_dir_entry(ns, @root, i)
-            Some(e) =>
-                let name: StrView = dir_entry_name(@e)
-                if not name.eq(IMPORT_NAME)
-                    var path: String = string_with_cap(name.len + 1)
-                    format_into(@&path, "/{name}")
-                    return Some(path)
-            None => return None
-        i += 1
+fn root_is_older(p: @&Persist) -> Result<bool, Errno>
+    let root: Vec<VolumeEntry> = p.entries("/")?
+    for i in 0..root.len()
+        if not is_subtree(@root[i]) and not is_kernel_dir(@root[i])
+            return Ok(true)
+    Ok(false)
 
 # Move every root entry under IMPORT_DIR, then IMPORT_DIR to `into`.
-fn import_root(p: *Persist, into: StrView) -> Result<(), Errno>
-    if namespace_exists(p.ns, IMPORT_DIR)
-        return Err(Errno.Exist)
-    persist_mkdir(p, IMPORT_DIR)?
-    loop
-        match next_to_gather(p.ns)
-            Some(from) =>
-                var to: String = string_with_cap(IMPORT_DIR.len + from.len())
-                format_into(@&to, "{IMPORT_DIR}{from.as_view()}")
-                persist_rename(p, from.as_view(), to.as_view())?
-            None => break
-    persist_rename(p, IMPORT_DIR, into)
+fn import_root(p: @&Persist, into: StrView) -> Result<(), Errno>
+    match p.stat(IMPORT_DIR)
+        Ok(_) => return Err(Errno.Exist)
+        Err(e) =>
+            if e != Errno.NoEnt
+                return Err(e)
+    let root: Vec<VolumeEntry> = p.entries("/")?
+    p.mkdir(IMPORT_DIR, DIR_MODE)?
+    for i in 0..root.len()
+        if is_kernel_dir(@root[i])
+            continue
+        let name: StrView = entry_name(@root[i])
+        var from: String = string_with_cap(name.len() + 1)
+        format_into(@&from, "/{name}")
+        var to: String = string_with_cap(IMPORT_DIR.len() + from.len())
+        format_into(@&to, "{IMPORT_DIR}{from.as_view()}")
+        p.rename(from.as_view(), to.as_view())?
+    p.rename(IMPORT_DIR, into)
 
 # Bring the pool behind `p` to the two-subtree layout. An older pool's root
 # moves under the directory `older` names; then /var and /home both exist.
-# The changes are owed a save. Err leaves the RAM tree part-moved and
-# nothing saved: the caller must not save it. Exist when an older root
+# The changes are in the open group, the commit owed. Err leaves the group
+# part-moved: the caller must not commit it. Exist when an older root
 # already holds an entry named IMPORT_NAME.
-pub fn persist_layout(p: *Persist, older: OlderSubtree) -> Result<Layout, Errno>
+pub fn persist_layout(p: @&Persist, older: OlderSubtree) -> Result<Layout, Errno>
     var found: Layout = Layout.Both
-    if root_is_older(p.ns)
+    if root_is_older(p)?
         import_root(p, older.dir())?
         found = Layout.Imported
-    persist_mkdir(p, VAR_DIR)?
-    persist_mkdir(p, HOME_DIR)?
+    p.mkdir(VAR_DIR, DIR_MODE)?
+    p.mkdir(HOME_DIR, DIR_MODE)?
     Ok(found)

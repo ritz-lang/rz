@@ -1,0 +1,390 @@
+# What a caller does through a handle rather than a whole file: write a
+# range, cut or grow the file, stat it after its name is gone, and list a
+# directory a page at a time; and the intent log's buffer making the open
+# group due to commit.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import goliath.pool_mount { PoolDevices }
+import goliath.pool_space { PoolSpace }
+import goliath.txg { Groups }
+import goliath.volume {
+    Volume, VolumeError, VolumeStat, FileHandle, DirHandle, EntriesPage, LOG_LIMIT,
+    volume_open_logged
+}
+import test.support.file_volume { bytes_of, same }
+import test.support.sim_device { SIM_UNLIMITED }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { formatted_set, formatted_on, opened, DUP_POOL_SECTORS }
+
+type Pool = Groups<PoolDevices<SimLabels>, PoolSpace>
+type Vol = Volume<PoolDevices<SimLabels>, PoolSpace>
+
+const T1: i64 = 1000
+const T2: i64 = 2000
+
+[[test_helper]]
+fn fresh() -> Vol
+    match Volume.open(opened(formatted_set(1)), T1)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "the volume opens"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+fn logged(g: Pool) -> Vol
+    let id: [16]u8 = g.device().pool_id()
+    match volume_open_logged(g, T1, id)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "the volume opens with its log"
+            unreachable("the assert stops the test")
+
+# An empty file at `path`, opened.
+[[test_helper]]
+fn made_open(v: @&Vol, path: StrView) -> FileHandle
+    let empty: Vec<u8> = vec_zeroed<u8>(0)
+    match v.write(path, empty[0..0], None, false, T1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "create"
+    match v.open_file(path)
+        Ok(h) => h
+        Err(_) =>
+            assert false, "open"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+fn wrote_at(v: @&Vol, h: @FileHandle, off: u64, data: @Vec<u8>)
+    match v.write_at(h, off, data[0..data.len()], T2)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write_at"
+
+[[test_helper]]
+fn read_all(v: @&Vol, h: @FileHandle, len: i64) -> Vec<u8>
+    var out: Vec<u8> = vec_zeroed<u8>(len)
+    match v.read_at(h, 0, out[0..len])
+        Ok(n) =>
+            assert n == len, "the whole file"
+        Err(_) =>
+            assert false, "read_at"
+    out
+
+[[test_helper]]
+fn handle_stat(v: @&Vol, h: @FileHandle) -> VolumeStat
+    match v.stat_handle(h)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "stat_handle"
+            unreachable("the assert stops the test")
+
+fn is_not_open(e: VolumeError) -> bool
+    match e
+        VolumeError.NotOpen => true
+        _ => false
+
+[[test]]
+fn test_volume_handle_write_at_appends_and_overwrites_in_place() -> i32
+    var v: Vol = fresh()
+    let h: FileHandle = made_open(@&v, "/f")
+    let first: Vec<u8> = bytes_of(10000, 1)
+    let second: Vec<u8> = bytes_of(5000, 2)
+    wrote_at(@&v, @h, 0, @first)
+    wrote_at(@&v, @h, 10000, @second)
+    let patch: Vec<u8> = bytes_of(100, 3)
+    wrote_at(@&v, @h, 4000, @patch)
+    assert handle_stat(@&v, @h).size == 15000, "the appended size"
+    let got: Vec<u8> = read_all(@&v, @h, 15000)
+    for i in 0..15000
+        var want: u8 = 0
+        if i >= 4000 and i < 4100
+            want = patch.get(i - 4000)
+        else if i < 10000
+            want = first.get(i)
+        else
+            want = second.get(i - 10000)
+        assert got.get(i) == want, "each byte from its last write"
+    0
+
+[[test]]
+fn test_volume_handle_write_at_past_the_end_leaves_zeros() -> i32
+    var v: Vol = fresh()
+    let h: FileHandle = made_open(@&v, "/f")
+    let tail: Vec<u8> = bytes_of(10, 4)
+    wrote_at(@&v, @h, 6000, @tail)
+    let got: Vec<u8> = read_all(@&v, @h, 6010)
+    for i in 0..6000
+        assert got.get(i) == 0, "the gap reads as zeros"
+    for i in 0..10
+        assert got.get(6000 + i) == tail.get(i), "the bytes written"
+    0
+
+[[test]]
+fn test_volume_handle_truncate_cuts_and_grows() -> i32
+    var v: Vol = fresh()
+    let h: FileHandle = made_open(@&v, "/f")
+    let data: Vec<u8> = bytes_of(9000, 5)
+    wrote_at(@&v, @h, 0, @data)
+    match v.truncate(@h, 100, T2)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "cut"
+    assert handle_stat(@&v, @h).size == 100, "cut to 100"
+    match v.truncate(@h, 200, T2)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "grow"
+    let got: Vec<u8> = read_all(@&v, @h, 200)
+    for i in 0..100
+        assert got.get(i) == data.get(i), "the kept bytes"
+    for i in 100..200
+        assert got.get(i) == 0, "the grown bytes are zeros"
+    0
+
+[[test]]
+fn test_volume_handle_stat_outlives_the_last_name() -> i32
+    var v: Vol = fresh()
+    let h: FileHandle = made_open(@&v, "/f")
+    let data: Vec<u8> = bytes_of(5000, 6)
+    wrote_at(@&v, @h, 0, @data)
+    match v.remove("/f", T2)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "remove"
+    let st: VolumeStat = handle_stat(@&v, @h)
+    assert st.size == 5000, "the size"
+    assert st.links == 0, "no name left"
+    let got: Vec<u8> = read_all(@&v, @h, 5000)
+    same(@got, @data)
+    0
+
+[[test]]
+fn test_volume_handle_refuses_a_closed_handle() -> i32
+    var v: Vol = fresh()
+    let h: FileHandle = made_open(@&v, "/f")
+    let again: FileHandle = FileHandle { ino: h.ino }
+    match v.close_file(h)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "close"
+    let data: Vec<u8> = bytes_of(10, 7)
+    match v.write_at(@again, 0, data[0..data.len()], T2)
+        Ok(_) =>
+            assert false, "write_at refused"
+        Err(e) =>
+            assert is_not_open(e), "write_at: NotOpen"
+    match v.truncate(@again, 0, T2)
+        Ok(_) =>
+            assert false, "truncate refused"
+        Err(e) =>
+            assert is_not_open(e), "truncate: NotOpen"
+    match v.stat_handle(@again)
+        Ok(_) =>
+            assert false, "stat_handle refused"
+        Err(e) =>
+            assert is_not_open(e), "stat_handle: NotOpen"
+    0
+
+[[test]]
+fn test_volume_handle_entries_page_lists_each_entry_once() -> i32
+    var v: Vol = fresh()
+    match v.make_dir("/d", 493, T1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "mkdir"
+    let count: i64 = 50
+    var path: String = string_new()
+    let one: Vec<u8> = bytes_of(1, 8)
+    for i in 0..count
+        path.clear()
+        format_into(@&path, "/d/n{i}")
+        match v.write(path.as_view(), one[0..1], None, false, T1)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "write"
+    let d: DirHandle = match v.open_dir("/d")
+        Ok(handle) => handle
+        Err(_) =>
+            assert false, "open_dir"
+            unreachable("the assert stops the test")
+    var seen: Vec<u8> = vec_zeroed<u8>(count)
+    var from: u64 = 0
+    var pages: i64 = 0
+    loop
+        let page: EntriesPage = match v.entries_page(@d, from, 7)
+            Ok(p) => p
+            Err(_) =>
+                assert false, "entries_page"
+                unreachable("the assert stops the test")
+        assert page.entries.len() <= 7, "at most a page"
+        pages += 1
+        for i in 0..page.entries.len()
+            let name: @Vec<u8> = @page.entries[i].name
+            var n: i64 = 0
+            for j in 1..name.len()
+                n = n * 10 + (name.get(j) - 48) as i64
+            assert seen.get(n) == 0, "listed once"
+            seen.set(n, 1)
+        match page.next
+            Some(c) => from = c
+            None => break
+    for i in 0..count
+        assert seen.get(i) == 1, "every entry listed"
+    assert pages >= 8, "more than one page"
+    0
+
+[[test]]
+fn test_volume_handle_open_dir_refuses_a_file() -> i32
+    var v: Vol = fresh()
+    let _ = made_open(@&v, "/f")
+    match v.open_dir("/f")
+        Ok(_) =>
+            assert false, "a file is not listed"
+        Err(e) =>
+            match e
+                VolumeError.NotADirectory => pass
+                _ =>
+                    assert false, "NotADirectory"
+    0
+
+[[test]]
+fn test_volume_handle_log_buffer_makes_the_group_due() -> i32
+    var v: Vol = logged(opened(formatted_on(1, 4 * DUP_POOL_SECTORS)))
+    match v.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first commit anchors the log"
+    let h: FileHandle = made_open(@&v, "/big")
+    let piece: Vec<u8> = bytes_of(1024 * 1024, 9)
+    var off: u64 = 0
+    var due_at: u64 = 0
+    while off < (2 * LOG_LIMIT) as u64 and due_at == 0
+        wrote_at(@&v, @h, off, @piece)
+        off += piece.len() as u64
+        if v.close_due(0)
+            due_at = off
+    assert due_at != 0, "the group falls due"
+    assert due_at >= LOG_LIMIT as u64, "not before the log holds LOG_LIMIT bytes"
+    assert due_at <= (LOG_LIMIT + 2 * 1024 * 1024) as u64, "soon after it does"
+    match v.sync()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "sync"
+    assert not v.close_due(0), "a sync empties the buffer"
+    wrote_at(@&v, @h, 0, @piece)
+    match v.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit"
+    assert not v.close_due(0), "a commit empties the buffer"
+    0
+
+[[test]]
+fn test_volume_handle_synced_write_at_survives_a_crash() -> i32
+    var v: Vol = logged(opened(formatted_set(1)))
+    match v.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit"
+    let h: FileHandle = made_open(@&v, "/f")
+    let data: Vec<u8> = bytes_of(7000, 10)
+    wrote_at(@&v, @h, 0, @data)
+    match v.sync()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "sync"
+    var devs: Vec<SimLabels> = v.into_groups().close().close()
+    for d in 0..devs.len()
+        devs[d].sim.power_loss()
+        devs[d].sim.set_write_calls(SIM_UNLIMITED)
+    var again: Vol = logged(opened(devs))
+    match again.read("/f")
+        Ok(got) => same(@got, @data)
+        Err(_) =>
+            assert false, "the synced write is replayed"
+    0
+
+[[test]]
+fn test_volume_handle_hold_keeps_the_file_open_past_one_close() -> i32
+    var v: Vol = fresh()
+    let h: FileHandle = made_open(@&v, "/f")
+    let second: FileHandle = match v.hold(@h)
+        Ok(again) => again
+        Err(_) =>
+            assert false, "hold"
+            unreachable("the assert stops the test")
+    let data: Vec<u8> = bytes_of(10, 11)
+    wrote_at(@&v, @h, 0, @data)
+    match v.close_file(h)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "close the first"
+    assert handle_stat(@&v, @second).size == 10, "the second handle still reads"
+    match v.close_file(second)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "close the second"
+    let gone: FileHandle = FileHandle { ino: data.len() as u64 }
+    match v.hold(@gone)
+        Ok(_) =>
+            assert false, "no handle to hold"
+        Err(e) =>
+            assert is_not_open(e), "hold: NotOpen"
+    0
+
+[[test]]
+fn test_volume_handle_set_mode_handle_changes_only_the_mode() -> i32
+    var v: Vol = fresh()
+    let h: FileHandle = made_open(@&v, "/f")
+    let data: Vec<u8> = bytes_of(10, 12)
+    wrote_at(@&v, @h, 0, @data)
+    match v.set_mode_handle(@h, 384, T2)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "set_mode_handle"
+    let st: VolumeStat = handle_stat(@&v, @h)
+    assert st.mode == 384, "mode 0600"
+    assert st.size == 10, "the bytes kept"
+    0
+
+[[test]]
+fn test_volume_handle_handles_carry_over_a_reopen() -> i32
+    var v: Vol = fresh()
+    let h: FileHandle = made_open(@&v, "/f")
+    let again: FileHandle = match v.hold(@h)
+        Ok(second) => second
+        Err(_) =>
+            assert false, "hold"
+            unreachable("the assert stops the test")
+    let data: Vec<u8> = bytes_of(5000, 13)
+    wrote_at(@&v, @h, 0, @data)
+    match v.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit"
+    let open: Vec<FileHandle> = v.open_handles()
+    assert open.len() == 2, "one entry per handle"
+    var g: Groups<PoolDevices<SimLabels>, PoolSpace> = v.into_groups()
+    let devs: Vec<SimLabels> = g.close().close()
+    var reopened: Vol = match Volume.open(opened(devs), T2)
+        Ok(w) => w
+        Err(_) =>
+            assert false, "reopen"
+            unreachable("the assert stops the test")
+    match reopened.stat_handle(@h)
+        Ok(_) =>
+            assert false, "a fresh volume knows no handle"
+        Err(e) =>
+            assert is_not_open(e), "NotOpen before the adoption"
+    reopened.adopt_handles(@open)
+    let got: Vec<u8> = read_all(@&reopened, @h, 5000)
+    same(@got, @data)
+    match reopened.close_file(h)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "close the first"
+    assert handle_stat(@&reopened, @again).size == 5000, "the second is still open"
+    0

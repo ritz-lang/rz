@@ -1,0 +1,193 @@
+# The persistent tree on disk, the image read-only, /tmp capped
+
+Status: accepted design, built in stages (the last section). It changes
+[`SYSTEM.md` §3](SYSTEM.md#3-filesystems) and replaces the "loaded whole
+into RAM" binding that [`GOLIATH_INTEGRATION.md`](GOLIATH_INTEGRATION.md)
+and [`SMP_USER.md` §2](SMP_USER.md) describe. It is Stage A of
+[`GOLIATH2_PROPOSAL.md` §8.2](../../goliath/docs/GOLIATH2_PROPOSAL.md): the
+kernel owns a `Volume`, gives it a memory budget, and maps system calls onto
+it.
+
+## The problem
+
+Building and cloning on Indium are bounded by guest RAM, not by the disk:
+
+- **/var and /home are loaded whole.** `kfs_mount` reads the pool's whole
+  tree into a goliath `Namespace` in RAM (`g_kfs_pns`), every file's bytes
+  as one blob, and mirrors each change to the pool. A 120 MiB pack in /home
+  costs 120 MiB of kernel heap for as long as it exists.
+- **A write costs its size in heap until close.** A written fd buffers its
+  bytes (`FsFile.wbuf`, doubling), and its close merges them with the old
+  file into a whole-file buffer, hashes that into a new blob and writes the
+  whole file to the pool (`Volume.write`). A 3 GB write needs 3 GB of RAM
+  several times over; a blob may not pass 1 GiB at all.
+- **The pool's own tree is unbounded.** goliath's `Tree` keeps every node it
+  loads (`tree.ritz`, "A loaded node stays until it is retired"), so even
+  served from the pool, reading a large tree would fill RAM with nodes.
+- **The image is writable RAM.** A write to `/bin` or `/lib` succeeds and
+  lives in RAM until reboot; nothing caps `/tmp`, so one runaway program
+  takes the heap the whole system needs.
+
+## The design
+
+### 1. The pool is the only copy of /var and /home
+
+The persistent tree is served from the `Volume` on the storage device. There
+is no RAM namespace of it: `g_kfs_pstore` and `g_kfs_pns` go, and so do
+the mirror, the "diverged" state and its rebuild from the namespace
+(`replace_from_namespace`): with one copy there is nothing to diverge from.
+A change the pool refuses is the caller's error (ENOSPC, EIO, EROFS) and
+changes nothing else.
+
+| Call | Today | On the pool |
+|---|---|---|
+| open | hold the file's blob | `Volume.open_file`: a `FileHandle` (an inode the reaper keeps while it is open) |
+| read | copy from the held blob | `Volume.read_at` into the user's buffer, in pieces |
+| write | append to `wbuf` | `Volume.write_at` into the open group, in pieces (the shadow for a truncating open) |
+| ftruncate | whole-file rewrite | `Volume.truncate` |
+| close | merge, rewrite the file, save later | the shadow moved over the path; `Volume.close_file`, save later |
+| fsync, O_SYNC close | durable commit of the whole file | `Volume.sync`: one intent-log flush |
+| fstat | the stat taken at open | `Volume.stat_handle` |
+| stat, lstat, readlink, link resolution | the namespace | `Volume.stat`, `read_link`, `first_link` |
+| getdents, readdir, chdir | the held directory blob | `Volume.entries_page` from a cookie |
+| exec | the blob's bytes | the file read into a kernel buffer of its size, freed after the load |
+| mkdir, unlink, rmdir, rename, link, symlink, chmod, utimens | namespace, then mirror | the `Volume` call alone |
+| statfs | blob bytes | the pool's space map |
+
+A truncating open keeps the save contract the runtime tree gives
+(`buddhafinger` `platform/save_contract.ritz`: a save is the old file or the
+new one, never a prefix, and a failed O_SYNC save leaves the old one
+everywhere). Its writes go to a shadow file, `/.kfs-shadow/<n>` at the
+pool's root (outside `/var` and `/home`, so no path reaches it), streamed to
+the device like any other write; the last close moves the shadow over the
+path, one rename in one group, and an O_SYNC close syncs the shadow before
+the move and the move after it. A close that commits nothing (an exit
+before the first write) removes the shadow, and the mount empties
+`/.kfs-shadow`, so a crash leaves nothing behind. A file with more than one
+name is not replaced but rewritten through its inode at close, so every
+name sees the new bytes, as now. Any other writable open (`O_RDWR`,
+`O_APPEND` without `O_TRUNC`) writes the file in place, visible as soon as
+`write` returns, as POSIX says. Only the persistent tree changes: the
+runtime tree keeps its blobs and close-time commits.
+
+### 2. RAM is a bounded cache
+
+Three things hold RAM for the persistent tree, each bounded:
+
+- **Tree nodes**, by a node budget on the pool's `Groups`
+  (`Groups.set_node_budget`). Between operations the tree keeps at most
+  that many loaded nodes; past it, `Tree.shed` drops clean subtrees no
+  lookup reached since its last pass (CLOCK, a reference bit per node, set
+  by a lookup that passes through it) back to their on-disk `Edge`, and
+  the next lookup reads them again. Dirty nodes, the root and the open
+  group's paths are never dropped, and nothing is shed while a quiesced
+  group's frozen tree shares the nodes. The kernel's budget is 1/64 of RAM
+  in 16 KiB nodes (32 MiB on a 2 GB guest), at least 256 nodes.
+- **File data** is not kept: `read_at` reads the records it covers from the
+  device into a record-sized scratch buffer and copies out. A per-file
+  record cache with readahead (`GOLIATH2_PROPOSAL.md` §6.13, an S3-FIFO
+  `NodeCache` keyed by inode and record, byte-bounded) is the next speed
+  step; it changes no interface here.
+- **Dirty data** is bounded by the open group. A write puts its records on
+  the device at once (copy on write to fresh blocks) and leaves only their
+  tree items dirty; the intent log buffers each logged write's bytes until
+  the next sync or commit. The group closes when it is 5 s old, when its
+  dirty items pass `DIRTY_LIMIT`, or when the log buffers more than
+  `LOG_LIMIT` bytes (`Volume.close_due`), and a large `write` is applied in
+  pieces of at most `WRITE_PIECE` bytes with that check between them. So a
+  3 GB write never holds more than about `LOG_LIMIT` plus one piece of its
+  bytes in RAM.
+
+### 3. The shipped image is read-only
+
+The runtime tree stays the initramfs borrowed in place, but its system
+directories are read-only: a create, write-open, unlink, rename, mkdir,
+link, symlink, chmod or utimens at or below `/bin`, `/lib`, `/share` or
+`/usr` fails with EROFS (`fs/route.ritz` `route_is_image`). The list is
+one table; `/etc` and the shipped `/src` join it when their writers have
+somewhere else to write (decision cards below). What a program needs to
+change goes under `/var` or `/home` (kept) or `/tmp` (not kept).
+
+The writable work tree is the user's home: `deckard clone ... /home/<user>/rz`
+and builds there, on the pool. An overlay on `/src` (a writable upper layer
+on the pool over the shipped lower) was considered and not chosen: it needs
+whiteouts, copy-up of large files on first write and a merged readdir, all
+new kernel code, to save a clone the user can make in one command; and a
+build's outputs in an overlay would still be on the pool, so it saves no
+disk either.
+
+### 4. /tmp has a cap
+
+`/tmp` stays RAM. Its files' bytes are counted (`TmpUsage` in
+`fs/tmp_cap.ritz`): a commit or a write that would take them past the cap
+fails ENOSPC, and an unlink, a truncate or a rename out of `/tmp` gives
+the bytes back. The cap is 1/8 of RAM (256 MiB on a 2 GB guest), at
+least 16 MiB; statfs on `/tmp` reports it as the size.
+
+### 5. CPUs: the AP read gate and off-BSP reads
+
+`SMP_USER.md` §2 lets an AP serve Stat, Lstat and Readlink by walking the
+live trees inside the publish gate (the store-keyed gate of #6713, which
+guards the AP readers against a commit freeing what they walk), and Read
+and Fstat on an fd by reading its held blob. Both relied on the persistent tree
+being resident. With the pool as the only copy:
+
+- A Stat, Lstat or Readlink whose path routes to `/var` or `/home` is
+  forwarded to the BSP, which owns the pool, the block driver and the tree
+  arena (a lookup may load and shed nodes, which is a write). The runtime
+  tree's walks stay on the AP under the gate as before; the persistent
+  store's gate goes with the store (`fs/publish.ritz` `LiveGate` keys the
+  runtime store alone).
+- Read and Fstat of a persistent fd are forwarded: they reach the device.
+  A runtime-tree fd still reads on the AP.
+- The off-BSP read path (#6525: the design `SMP_USER.md` will gain for
+  cached metadata and pages on an AP) then serves persistent reads that hit the
+  node and record caches without forwarding, under a seqlock per cached
+  node (`GOLIATH2_PROPOSAL.md` §8.6, 2). Nothing here forecloses it: the
+  caches have one owner, the BSP, and only it writes them.
+
+### 6. Encryption, conversion, layout
+
+An encrypted volume mounts at `BlockKeyInstall` exactly as now; the only
+difference is that nothing is loaded. A Goliath 1 image is converted once
+at mount through a temporary namespace that is freed after the import. The
+older-pool layout step (`fs/layout.ritz`) moves the old root's entries
+under `/var` or `/home` with `Volume.move_to`.
+
+## Open questions (needs-decision cards)
+
+- **`/etc` read-only** (#6767): authd's `adduser` writes `/etc/authd/accounts` at run
+  time, and today the accounts are lost at reboot. Proposed: the account
+  store moves to `/var/lib/authd` (persistent), the image ships the
+  defaults, and `/etc` joins the read-only list.
+- **The shipped `/src` read-only** (#6768): the boot tests and `rz test` on the guest
+  build inside `/src/rz`. Proposed: they build in `/home/<user>/rz` (a
+  clone, or a copy staged on the test's disk), and `/src` joins the list.
+
+## Stages
+
+All three are built:
+
+1. goliath: `Tree.shed` and the node budget (`test_volume_budget`: a tree
+   four times the budget read end to end, never more resident), the handle
+   calls (`write_at`, `truncate`, `stat_handle`, `hold`, `set_mode_handle`,
+   `open_dir`, `entries_page`, `open_handles` / `adopt_handles` for a
+   reopen), and the log limit in `close_due` (`test_volume_handle`).
+2. kernel: the image read-only and the `/tmp` cap (`test_route_image`,
+   `test_tmp_cap`).
+3. kernel: the persistent tree served from the `Volume`
+   (`fs/persist.ritz`, `fs/pool_fd.ritz`, `test_persist`), the RAM
+   namespace and the mirror removed, AP calls on persistent paths
+   forwarded.
+
+`tools/test_pool_scale_boot.sh` is the acceptance: on a 2 GiB guest it
+writes more than the guest's RAM under `/home` and reads every byte back,
+then checks `/bin` and `/tmp`. A Goliath 2 pool covers at most 3 GiB of a
+device (`goliath/src/pool.ritz` `LARGE_POOL_MAX`: the one-block chunk
+table), so the files are as large as the pool allows, not a fixed 3 GB.
+
+## What is not here yet
+
+- A record cache with readahead (§2): every `read` decodes the records it
+  covers, so small sequential reads of one record repeat its decode.
+- Pools past 3 GiB: a chunk table of more than one block.

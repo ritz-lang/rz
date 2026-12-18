@@ -304,8 +304,8 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
 
 | Tree | Paths | Backing | Survives reboot |
 |---|---|---|---|
-| Runtime | `/` and everything not below | RAM: the initramfs, plus what processes write. `/tmp` (mode 01777, `TMPDIR` for every process) lives here | no |
-| Persist | `/var` and `/home`, both, as the two top-level directories of one pool | a Goliath 2 pool on block device 1 | yes |
+| Runtime | `/` and everything not below | RAM: the initramfs, plus what processes write. `/bin`, `/lib`, `/share` and `/usr` are the shipped image, read-only (EROFS). `/tmp` (mode 01777, `TMPDIR` for every process) lives here, capped at 1/8 of RAM (ENOSPC) | no |
+| Persist | `/var` and `/home`, both, as the two top-level directories of one pool | a Goliath 2 pool on block device 1, read on demand: RAM holds a bounded cache, never the tree ([`PERSISTENT_TREE.md`](PERSISTENT_TREE.md)) | yes |
 | Sys | `/sys` | generated on read by the kernel and by registered services | n/a |
 
 - **kfs is goliath**, the content-addressed store
@@ -326,8 +326,11 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
   still carries the older `home-mount` word, which routes nothing now.
   `/sys/storage/subtrees` reads `/var /home` while the pool is mounted.
 - **Saving** ([`K/fs/persist.ritz`](../kernel/src/fs/persist.ritz)):
-  - an ordinary write is published at once and saved, debounced, 200 ms
-    later;
+  - a write reaches the pool's open group at once; a truncating open's
+    writes go to a shadow file its last close moves over the path, so a
+    save is the old file or the new one;
+  - the open group commits debounced, every 5 s, sooner past its dirty or
+    log limit;
   - closing an `O_SYNC` file is a durable commit;
   - power-off and reboot save;
   - a save writes only what changed.

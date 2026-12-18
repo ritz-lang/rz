@@ -54,6 +54,9 @@ pub const HELD_STATES: u64 = FREE_DELAY
 # A group closes after this long with anything dirty (decision 12).
 pub const GROUP_INTERVAL_NS: i64 = 5000000000
 
+# A Groups' node budget until `set_node_budget`: every loaded node stays.
+pub const NODES_UNBOUNDED: i64 = 0x7FFF_FFFF_FFFF_FFFF
+
 # A group closes once this many bytes of keys and values have changed.
 pub const DIRTY_LIMIT: i64 = 64 * 1024 * 1024
 
@@ -276,6 +279,7 @@ pub struct Groups<D, A>
     read_only: bool
     locked: bool            # the tree is wiped; only `unlock` reads it again
     data: DataKey
+    node_budget: i64        # loaded nodes the tree keeps between operations (`set_node_budget`)
 
 # How a file record was written: as it is, or sealed under the data key.
 pub enum Sealing
@@ -309,6 +313,7 @@ pub fn groups_create<D: NodeStore + RootSink, A: Space>(
         read_only: false,
         locked: false,
         data: DataKey.Plain,
+        node_budget: NODES_UNBOUNDED,
     }
 
 # The volume `last` committed, taking changes in the group after it.
@@ -360,6 +365,7 @@ fn groups_open_under<D: NodeStore + RootSink, A: Space>(
         read_only: false,
         locked: false,
         data: data,
+        node_budget: NODES_UNBOUNDED,
     })
 
 impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
@@ -512,16 +518,39 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
             return false
         age_ns >= GROUP_INTERVAL_NS or self.dirty_bytes >= DIRTY_LIMIT
 
+    # Keep at most `nodes` loaded tree nodes between operations, the
+    # root and the open group's dirty paths excepted: past it, the nodes
+    # no recent lookup reached are dropped (Tree.shed) and read again from
+    # the device when next needed. What a tree reads is bounded by this,
+    # not by the size of the tree.
+    pub fn set_node_budget(self: @&Groups<D, A>, nodes: i64)
+        self.node_budget = nodes
+        self.trim()
+
+    # Loaded nodes the tree holds now.
+    pub fn resident_nodes(self: @Groups<D, A>) -> i64
+        self.tree.resident()
+
+    # Shed loaded nodes past the budget, unless a quiesced group's frozen
+    # tree shares them.
+    fn trim(self: @&Groups<D, A>)
+        if self.frozen.is_none() and self.tree.resident() > self.node_budget
+            self.tree.shed(self.node_budget)
+
     pub fn get(self: @&Groups<D, A>, key: [u8]) -> Result<Option<Vec<u8>>, TxgError>
         self.check_usable()?
-        match tree_get(@&self.tree, @&self.dev, key)
+        let found: Result<Option<Vec<u8>>, TreeError> = tree_get(@&self.tree, @&self.dev, key)
+        self.trim()
+        match found
             Ok(v) => Ok(v)
             Err(e) => Err(TxgError.Tree(e))
 
     # The first item whose key is not below `from`.
     pub fn seek(self: @&Groups<D, A>, from: [u8]) -> Result<Option<Item>, TxgError>
         self.check_usable()?
-        match tree_seek(@&self.tree, @&self.dev, from)
+        let found: Result<Option<Item>, TreeError> = tree_seek(@&self.tree, @&self.dev, from)
+        self.trim()
+        match found
             Ok(v) => Ok(v)
             Err(e) => Err(TxgError.Tree(e))
 
@@ -529,7 +558,9 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     pub fn insert(self: @&Groups<D, A>, key: [u8], value: [u8]) -> Result<(), TxgError>
         self.check_writable()?
         self.check_usable()?
-        match tree_insert(@&self.tree, @&self.dev, key, value)
+        let stored: Result<(), TreeError> = tree_insert(@&self.tree, @&self.dev, key, value)
+        self.trim()
+        match stored
             Ok(_) => pass
             Err(e) => return Err(TxgError.Tree(e))
         self.dirty_bytes += key.len + value.len
@@ -539,7 +570,9 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     pub fn remove(self: @&Groups<D, A>, key: [u8]) -> Result<bool, TxgError>
         self.check_writable()?
         self.check_usable()?
-        match tree_remove(@&self.tree, @&self.dev, key)
+        let removed: Result<bool, TreeError> = tree_remove(@&self.tree, @&self.dev, key)
+        self.trim()
+        match removed
             Ok(found) =>
                 if found
                     self.dirty_bytes += key.len

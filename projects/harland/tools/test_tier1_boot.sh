@@ -799,7 +799,8 @@ converted() {
 }
 
 # saved_subtree NAME [DISK]: pass only if the image the boot saved holds
-# /var and /home at its root and nothing else: no initramfs content. The
+# /var and /home at its root and nothing else but the kernel's own
+# .kfs-shadow (docs/PERSISTENT_TREE.md), empty: no initramfs content. The
 # boot counted itself in /var/boots and persist_test wrote
 # /home/harland/a.
 saved_subtree() {
@@ -811,13 +812,17 @@ saved_subtree() {
     fi
     echo "$out" | sed "s/^/  ($1) /"
     local top
-    top="$(echo "$out" | sed -n 's/^  \/\([^\/]*\)\/\{0,1\}$/\1/p' | sort | tr '\n' ' ')"
+    top="$(echo "$out" | sed -n 's/^  \/\([^\/]*\)\/\{0,1\}$/\1/p' | LC_ALL=C sort | tr '\n' ' ')"
     if echo "$out" | grep -qE '^  /(bin|etc|initramfs)(/|$)'; then
         echo "FAIL ($1): initramfs content is in the saved image: $top"
         return 1
     fi
-    if [ "$top" != "home var " ]; then
-        echo "FAIL ($1): the saved image's root holds '$top', want 'home var'"
+    if [ "$top" != ".kfs-shadow home var " ]; then
+        echo "FAIL ($1): the saved image's root holds '$top', want '.kfs-shadow home var'"
+        return 1
+    fi
+    if echo "$out" | grep -qE '^  /\.kfs-shadow/.'; then
+        echo "FAIL ($1): a shadow file outlived its close: $(echo "$out" | grep -E '^  /\.kfs-shadow/.' | head -1)"
         return 1
     fi
     if ! echo "$out" | grep -qx '  /var/boots' || ! echo "$out" | grep -qx '  /home/harland/a'; then
