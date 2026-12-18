@@ -7,11 +7,13 @@
 # each unit's output in plan order (src.schedule.Printer).
 #
 # A unit may name a unit that gates it: when that one fails the dependent is
-# skipped rather than run, and finishes with `skipped` set.
+# skipped rather than run, and finishes with `skipped` set. The pool times each
+# worker it runs, from fork to reap.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_adopt }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.process { ForkResult, Reaped, fork, try_wait_any }
 import ritzlib.result { Result }
@@ -22,7 +24,7 @@ import ritzlib.sys { sys_exit }
 import ritzlib.time { sleep_ms }
 import src.build_proc { capture_open, capture_read }
 import src.proc { run_inherited_env }
-import src.schedule { Edge, Scheduler, scheduler_new }
+import src.schedule { Edge, Scheduler, scheduler_new, scheduler_with_costs }
 
 const POLL_MS: i64 = 2
 
@@ -44,6 +46,7 @@ struct Slot
     pid: i32
     unit: i64
     out: Fd
+    began: Instant
 
 pub struct Pool
     specs: Vec<UnitSpec>
@@ -51,21 +54,37 @@ pub struct Pool
     slots: Vec<Slot>
     outputs: Vec<String>
     skipped: Vec<bool>
+    millis: Vec<Option<i64>>  # each unit's worker time, if it had a worker
 
 # Why the pool stopped before every unit finished.
 pub enum PoolError
     Cycle
 
-# A pool over `specs`, with `edges` as (dependent, dependency) pairs.
+# A pool over `specs`, with `edges` as (dependent, dependency) pairs, that
+# starts ready units in plan order.
 pub fn pool_new(specs: Vec<UnitSpec>, edges: Vec<Edge>, jobs: i64) -> Pool
+    let n: i64 = specs.len()
+    pool_over(specs, scheduler_new(n, edges, jobs))
+
+# `pool_new`, starting first the ready unit with the costliest path of units
+# behind it, `costs[i]` being unit i's expected milliseconds
+# (src.schedule.scheduler_with_costs).
+pub fn pool_with_costs(specs: Vec<UnitSpec>, edges: Vec<Edge>, jobs: i64,
+                       costs: Vec<i64>) -> Pool
+    let n: i64 = specs.len()
+    pool_over(specs, scheduler_with_costs(n, edges, jobs, costs))
+
+fn pool_over(specs: Vec<UnitSpec>, sched: Scheduler) -> Pool
     let n: i64 = specs.len()
     var outputs: Vec<String> = vec_new<String>()
     var skipped: Vec<bool> = vec_new<bool>()
+    var millis: Vec<Option<i64>> = vec_new<Option<i64>>()
     for i in 0..n
         outputs.push(string_new())
         skipped.push(false)
-    Pool { specs: specs, sched: scheduler_new(n, edges, jobs), slots: vec_new<Slot>(),
-           outputs: outputs, skipped: skipped }
+        millis.push(None)
+    Pool { specs: specs, sched: sched, slots: vec_new<Slot>(), outputs: outputs,
+           skipped: skipped, millis: millis }
 
 # The worker for `spec`: its streams are `out`, and its exit status is the
 # command's. Never returns in the child.
@@ -84,6 +103,7 @@ fn run_worker(spec: @UnitSpec, out: @&Fd) -> i32
 fn launch(spec: @UnitSpec, unit: i64) -> Result<Slot, Errno>
     var out: Fd = capture_open("rz-test-capture")?
     var pid: i32 = -1
+    let began: Instant = Instant.now()
     match fork()
         Ok(side) =>
             match side
@@ -94,7 +114,7 @@ fn launch(spec: @UnitSpec, unit: i64) -> Result<Slot, Errno>
         Err(e) =>
             out.close()
             return Err(e)
-    Ok(Slot { pid: pid, unit: unit, out: out })
+    Ok(Slot { pid: pid, unit: unit, out: out, began: began })
 
 impl Pool
     pub fn len(self: @Pool) -> i64
@@ -112,6 +132,11 @@ impl Pool
 
     pub fn was_skipped(self: @Pool, unit: i64) -> bool
         self.skipped.get(unit)
+
+    # How long `unit`'s worker ran, in milliseconds; None when it had none
+    # (skipped, nothing to run, not started).
+    pub fn millis_at(self: @Pool, unit: i64) -> Option<i64>
+        self.millis.get(unit)
 
     # The unit's captured output, handed over (the pool keeps nothing).
     pub fn take_output(self: @&Pool, unit: i64) -> String
@@ -153,6 +178,7 @@ impl Pool
         capture_read(@slot.out, @&text)
         slot.out.close()
         self.outputs.set(slot.unit, text)
+        self.millis.set(slot.unit, Some(slot.began.elapsed().as_millis()))
         let last: Slot = self.slots.pop()
         if at < self.slots.len()
             self.slots.set(at, last)
