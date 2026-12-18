@@ -19,7 +19,7 @@ import ritzlib.span { Span, span_from_ptr }
 import ritzlib.strview { StrView, strview_from_bytes }
 
 import lib.args {
-    ARGV_CAP, GuestUser, read_arg, read_arg_count, read_bind, read_bind_count, read_bridge,
+    ARGV_CAP, Accounts, GuestUser, read_account_source, read_arg, read_arg_count, read_bind, read_bind_count, read_bridge,
     read_cwd, read_env, read_env_count, read_launch_path, read_root, read_user, ENV_CAP,
 }
 import lib.fd {
@@ -65,7 +65,7 @@ import lib.owners {
 }
 import lib.synth {
     PID_LIMIT, MapRow, Node, NodeClass, SynthHit, TaskView, fd_dirents, proc_self_fd, readlink_bytes, synth_dirents,
-    synth_lookup, synth_text, proc_pid_path, ProcState, write_maps, write_meminfo, write_stat,
+    synth_lookup_for, synth_text, proc_pid_path, ProcState, write_maps, write_meminfo, write_stat,
     write_status, write_uptime,
 }
 import lib.layout {
@@ -1712,8 +1712,30 @@ fn open_copied(n: i64, flags: u64, mode: u64) -> i64
         return ENOENT
     match lookup_path(bytes_view(@g_path, n))
         SynthHit.Missing => ENOENT
-        SynthHit.NotSynth => host_open(n, flags, mode)
+        SynthHit.NotSynth => open_host_or_link(n, flags, mode)
         SynthHit.Found(node) => open_node(node, n, flags, mode)
+
+# Open g_path[0..n] on the host. A link the host cannot follow because its
+# target is one of lxk's own nodes (an image's `access.log -> /dev/stdout`)
+# opens that node, and g_path is left naming it.
+fn open_host_or_link(n: i64, flags: u64, mode: u64) -> i64
+    let opened: i64 = host_open(n, flags, mode)
+    if opened >= 0 or (flags & O_NOFOLLOW) != 0
+        return opened
+    var raw: [GUEST_PATH_CAP]u8 = [0; GUEST_PATH_CAP]
+    let got: i64 = host_readlink(n, @raw)
+    if got <= 0
+        return opened
+    let target: PathBuf = match link_destination(bytes_view(@g_path, n), bytes_view(@raw, got))
+        Ok(t) => t
+        Err(_) => return opened
+    match lookup_path(target.view())
+        SynthHit.Found(node) =>
+            let kept: i64 = keep_path(@target)
+            if kept < 0
+                return kept
+            open_node(node, kept, flags, mode)
+        SynthHit.Missing | SynthHit.NotSynth => opened
 
 fn open_user(va: u64, flags: u64, mode: u64) -> i64
     let n: i64 = match guest_user_path(va)
@@ -9102,6 +9124,8 @@ fn dgram_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: 
 
 # The island's own address on netd's lx0 bridge, from the setup page.
 var g_bridge: Option<[4]u8>
+# Whose accounts /etc/passwd and /etc/group are (the setup page's).
+var g_accounts: Accounts
 
 # The port id of each socket that is an AF_NETLINK NETLINK_ROUTE socket,
 # by socket id; None for any other. Its replies wait in g_loopback's inbox.
@@ -10293,7 +10317,7 @@ fn lookup_path(path: StrView) -> SynthHit
     match proc_pid_path(path)
         Some(p) =>
             if task_ok(find_pid(p.pid)) then p.hit else SynthHit.Missing
-        None => synth_lookup(path)
+        None => synth_lookup_for(path, g_accounts)
 
 # lx maps 4 KiB user pages eagerly and has no swap. Count the present
 # user leaves of this address space, including shared mappings only once
@@ -13197,6 +13221,9 @@ fn boot_guest() -> i64
     load_owners()
     match read_bridge(setup_page)
         Ok(addr) => g_bridge = addr
+        Err(_) => return stop()
+    match read_account_source(setup_page)
+        Ok(whose) => g_accounts = whose
         Err(_) => return stop()
     match read_cwd(setup_page)
         Ok(cwd) =>

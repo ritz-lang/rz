@@ -9,8 +9,10 @@
 # directory, each a u64 length and its bytes; then the first process's
 # user as a u64 (0 the session's user, 1 root); then the island's address
 # on the lx0 bridge as a u64, 0 for none, else BRIDGE_SET with the four
-# octets in its low 32 bits, first octet highest. A page with no setup
-# reads as an empty one: the host maps the page zeroed.
+# octets in its low 32 bits, first octet highest; then whose accounts the
+# guest's /etc/passwd and /etc/group are, a u64 (0 the session's, 1 the
+# root's own). A page with no setup reads as an empty one: the host maps
+# the page zeroed.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -118,6 +120,11 @@ pub enum GuestUser
     Session                 # the session's user
     Root
 
+# Whose accounts a guest's /etc/passwd and /etc/group list.
+pub enum Accounts
+    Session                 # the session's, which lxk makes from authd's store
+    Image                   # the root's own files, as a container image ships them
+
 # What a guest starts in besides its argv. The views are the caller's.
 pub struct GuestSetup
     cpus: i64
@@ -128,6 +135,7 @@ pub struct GuestSetup
     memory: u64             # guest memory in bytes, at most memplan's GUEST_BYTES_MAX
     user: GuestUser
     bridge: Option<[4]u8>   # the island's own address on lx0; None on netd's uplink
+    accounts: Accounts
 
 # Pack `setup` at `at`, the offset write_launch_path gave. Err(Count)
 # above ENV_CAP strings or BINDS_MAX binds. Err(Short) when `page` cannot
@@ -145,13 +153,17 @@ pub fn write_setup(page: [u8], at: i64, setup: @GuestSetup) -> Result<(), ArgErr
     for bind in setup.binds
         let after_guest: i64 = write_text(page, end, bind.guest)?
         end = write_text(page, after_guest, bind.host)?
-    if end > page.len - 16
+    if end > page.len - 24
         return Err(ArgError.Short)
     let user: u64 = match setup.user
         Session => 0
         Root => 1
     put_u64(page, end, user)
     put_u64(page, end + 8, bridge_word(setup.bridge))
+    let accounts: u64 = match setup.accounts
+        Session => 0
+        Image => 1
+    put_u64(page, end + 16, accounts)
     Ok(())
 
 fn bridge_word(bridge: Option<[4]u8>) -> u64
@@ -271,6 +283,14 @@ pub fn read_bridge(page: [u8]) -> Result<Option<[4]u8>, ArgError>
     for i in 0..4
         octets[i] = ((word >> (24 - 8 * i as u64)) & 0xFF) as u8
     Ok(Some(octets))
+
+# Whose accounts the guest lists: the session's when the page ends before
+# the word or holds 0. Errors as read_bind.
+pub fn read_account_source(page: [u8]) -> Result<Accounts, ArgError>
+    let at: i64 = user_at(page)? + 16
+    if at < 0 or at > page.len - 8
+        return Ok(Accounts.Session)
+    Ok(if read_u64(page, at) == 1 then Accounts.Image else Accounts.Session)
 
 # The offset of the user word, after the binds.
 fn user_at(page: [u8]) -> Result<i64, ArgError>
