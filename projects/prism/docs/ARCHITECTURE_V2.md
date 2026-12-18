@@ -335,9 +335,9 @@ so it must be rebindable and the serial path needs either a prefix key
 | **Alt+Space** | cycle the workspace layout: `tiled → vsplit → hsplit → bento → full → tiled`; the new layout's name shows over the tiles for 800 ms. A new desktop is `tiled`, and coming back to it restores its tree |
 | **Alt+\\** | an alias of `Alt+Space`, for a host that keeps `Alt+Space` for its own system menu (Windows) |
 | **Alt+Shift+Space** | *(reserved, not yet bound)* cycle the layout backwards; Shift reverses, as with `Alt+Tab` |
-| **Alt+Shift+C** | re-centre the focused floating window (WM_COMPONENTS.md §8 D5; bound by T1) |
+| **Alt+Shift+C** | *(reserved, not yet bound)* re-centre the focused floating window (WM_COMPONENTS.md §8 D5). Every float is centred today; the chord comes with D5's cascade |
 | **Alt+]** | focus the next pane in the workspace's order, wrapping; `Alt+[` the previous. Focus never reorders the panes, in any preset |
-| **Alt+Shift+]** | move the focused pane one place later in the order; `Alt+Shift+[` one place earlier. The focus follows it; the ends do not wrap, and in `bento` the first pane is the master |
+| **Alt+Shift+]** | move the focused pane one place later in the order; `Alt+Shift+[` one place earlier. The focus follows it; the ends do not wrap, and in `bento` the first pane is the master. In `tiled` the order is the tree's leaves, left to right and top to bottom: the pane trades places with its neighbour there and takes that slot's size, and the tree's shape and weights stay as they were |
 | **Alt+Tab** | an alias of `Alt+]`; `Alt+Shift+Tab` of `Alt+[` |
 | **Alt+1..9, Alt+0** | switch to desktop 1..9, 10 |
 | **Alt+`** | toggle the launcher |
@@ -396,7 +396,9 @@ goes to the session as `launch <id>`, `open <path>` or `run <line>`
 (`wmd/launch.ritz`). Every one of these
 messages is the WM's alone: prismd refuses it from any other connection.
 `Alt+V` (resize mode) and `Alt+Shift+Q` (log out) reach the WM and do
-nothing in this session yet.
+nothing in this session yet, and the WM drags no tile border: both resizes
+live in `session/tiling.ritz`, which only the single-process workspace
+(`session/workspace.ritz`) drives so far.
 
 ### Chrome
 
@@ -438,12 +440,19 @@ and logs the reason.
 
 ### Layout tree
 
-A workspace is a recursive tree, not an enum:
+A workspace is a recursive tree, not an enum, stored flat in preorder
+(`wm/splits.ritz`): a split's cell is followed by its children's subtrees,
+one after another, and every cell carries a weight, its share of its
+parent split against its siblings'.
 
 ```ritz
-pub enum NodeKind
-    Split(SplitDir, Vec<f32>)   # direction and child weights
-    Leaf(SurfaceId)             # one client surface
+pub enum Cell
+    Split(SplitDir, i64)    # a split, and how many child subtrees follow it
+    Leaf(SurfaceId)         # one pane
+
+pub struct Splits
+    cells: Vec<Cell>        # preorder; empty for a workspace with no pane
+    weights: Vec<f32>       # one per cell, in step with `cells`
 ```
 
 `tiled` is the workspace's own tree (`wm/splits.ritz`), edited rather
@@ -455,8 +464,15 @@ presets; `bento` is a fixed tree (1 fills,
 2 side-by-side, 3 = master left with two stacked right, 4 = 2×2, 5+ =
 two balanced rows) over the panes in their order, so the first pane is
 the master and only `Alt+Shift+[`/`]` changes which; `full` is a flag that
-shows one leaf and keeps the others alive and configured. The tree gives
-drag-to-resize later without a protocol change. Floating windows sit
+shows one leaf and keeps the others alive and configured.
+
+A resize (`Alt+V`, or a pointer drag on a gap; "Input and the mega key")
+changes weights and nothing else, so it needs no protocol change: prismd
+sees only new `Place`s. In `tiled` it edits the tree's weights. `vsplit`
+and `hsplit` share one flat list of weights per desktop, one per pane in
+the panes' order, so a resize in one shows in the other; a new pane joins
+it at an equal share. `bento` and `full` have no border to move, and a
+resize there does nothing. Floating windows sit
 outside the tree (see "Size hints").
 
 ### Desktops
