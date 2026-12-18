@@ -212,8 +212,9 @@ impl PackError
 
 impl PackFile
     # Open the pack at `path`. `entries` is the index table's id-and-offset
-    # list, sorted by id; the header, the trailer's hash and every entry
-    # offset are checked before the pack is returned.
+    # list, sorted by id; the header, the object count and every entry
+    # offset are checked before the pack is returned. The trailer's hash is
+    # not: verify_checksum reads the whole file for it.
     pub fn open(
         path: StrView,
         kind: HashKind,
@@ -225,6 +226,21 @@ impl PackFile
         # On a parse failure `file` drops here and unmaps; on success the
         # returned PackFile owns it.
         parse_pack(file, kind, entries)
+
+    # Ok when the trailer is the hash of everything before it, Err BadChecksum
+    # when it is not. Reads every page of the pack, then gives them back.
+    pub fn verify_checksum(self: @PackFile) -> Result<(), PackError>
+        let map: [u8] = self.file.bytes()
+        let content: Span<u8> = map.slice(0, self.data_end)
+        let trailer: Span<u8> = map.slice(self.data_end, map.len)
+        let ok: bool = checksum_matches(self.kind, content, trailer)
+        # Advice only: a failure leaves the pages resident.
+        match self.file.release(0, map.len)
+            Ok(_) => pass
+            Err(_) => pass
+        if not ok
+            return Err(PackError.BadChecksum)
+        Ok(())
 
     # The number of objects the pack header declares.
     pub fn count(self: @PackFile) -> i64
@@ -545,15 +561,11 @@ fn parse_pack(
         return Err(PackError.Truncated)
     let count: i64 = read_pack_header(map)?
     let data_end: i64 = map.len - hash_len
-    let content: Span<u8> = map.slice(0, data_end)
-    let trailer: Span<u8> = map.slice(data_end, map.len)
-    if not checksum_matches(kind, content, trailer)
-        return Err(PackError.BadChecksum)
-    # The check read every page; give them back, so only the objects read
-    # from here on are resident. Advice only: a failure leaves them there.
-    match file.release(0, map.len)
-        Ok(_) => pass
-        Err(_) => pass
+    # The trailer's hash is not checked here: hashing the whole pack on every
+    # open cost seconds a command on a large repository, and git does not
+    # either. The receiver checks it before a pack is kept, the store checks
+    # that the index names this trailer, every object read is checked against
+    # its id, and fsck and verify_checksum hash the whole file.
     if entries.len != count
         return Err(PackError.IndexCount(count, entries.len))
 
