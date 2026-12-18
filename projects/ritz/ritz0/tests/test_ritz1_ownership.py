@@ -27,8 +27,27 @@ from test_ownership_free_count import PRELUDE, SLOT, _compile, RITZ_START
 
 RITZ1S = ("ritz1_bootstrap", "ritz1")
 
+# As many movable paths as fill all but one bit of a path set's last word.
+EDGE_FIELDS = 63
+
 # name -> (program body, expected exit status).
 CASES = {
+    # A loop entered with such a binding live: one field moved, each dropped once.
+    "loop_with_63_paths_live": (
+        "struct Edge\n" + "".join(f"    f{i}: Tracked\n" for i in range(EDGE_FIELDS)) + """
+fn f() -> i32
+    var w = Edge { """ + ", ".join(f"f{i}: make(1)" for i in range(EDGE_FIELDS)) + """ }
+    consume(w.f1)
+    var seen: i32 = 0
+    for i in 0..3
+        seen = seen + w.f62.id
+    return seen
+
+pub fn main() -> i32
+    let seen = f()
+    return seen + DROPS
+""", EDGE_FIELDS + 3),
+
     # Moved on one path only: the drop flag drops it on the other, once.
     "conditional_move": ("""\
 fn f(x: i32)

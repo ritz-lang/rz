@@ -5,8 +5,9 @@
 # `@T`, `@&T`, `*T`, `Vec<T>`, `@Vec<T>` ...).  An integer literal argument
 # to a bare `T` param binds T to i64, as `let x = 3` would, unless another
 # argument binds T.  An explicit `f<T>(...)` is left alone.  A T that no
-# argument binds (one only in the return type), or that two arguments bind
-# differently, is a located error:
+# argument binds (one only in the return type) is bound by the call's slot,
+# its expected type, through the return type (gi_unify_ret).  One nothing
+# binds, or that two bind differently, is a located error:
 #
 #     can't infer `T` for `f`: write `f<T>(...)`
 #
@@ -38,6 +39,7 @@ import monomorph
 import mono_clone   # cloning
 import compile_arena
 import trait_bound  # impl_trait_args_at: what a generic trait's impl gives (§12.3)
+import child_block  # CHILD_NODE_PREFIX: a trailing child block's node
 
 # The type of an expression, as far as this pass can tell.  kind is a TYPE_*;
 # name is the struct's mangled name for TypeKind.Struct, and the pointee struct's
@@ -66,13 +68,32 @@ struct GiLocal
     type_name: StrView
     pointee: TypeKind
 
+# The expected type of an args-less generic call (or a trailing child
+# block's node) the walked fn puts in a slot: a typed let's, a param's, a
+# field's, the fn's return type (LANGUAGE_SPEC section 4.4).  Read by
+# gi_infer_call when the arguments leave a type param unbound.
+struct GiSlot
+    e: *Expr
+    t: GiType
+
 # The walk's state: the fn it is in, and what it has refused.
 struct GiWalk
     locals: Vec<GiLocal>
+    slots: Vec<GiSlot>      # the walked fn's, in the order they are filled
     errors: i32
     input: StrView   # the file compiled
     file: StrView    # the file the fn being walked is written in
     ret: StrView     # the walked fn's return type, a struct's name
+    ret_t: Option<GiType>   # the walked fn's return type, any this pass spells
+
+fn gi_slot_of(gi: *GiWalk, e: *Expr) -> Option<GiType>
+    var i: i64 = gi.slots.len() - 1
+    while i >= 0
+        let s: GiSlot = gi.slots.get(i)
+        if s.e == e
+            return Some(s.t)
+        i = i - 1
+    None
 
 fn gi_add_local(gi: *GiWalk, name_sv: StrView, t: GiType)
     var l: GiLocal
@@ -1029,12 +1050,22 @@ fn gi_infer_call(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr)
         p = p.next
         arg = arg.next
     gi_bind_from_bounds(mono, m, f.type_params, @&b)
+    # What the arguments leave unbound, the expected type binds through
+    # the return type; one it binds otherwise is a conflict.
+    var unbound: bool = false
+    for j in 0..(n as i64)
+        if not b.settle(j)
+            unbound = true
+    if unbound
+        match gi_slot_of(gi, e)
+            Some(t) => gi_unify_ret(mono.pctx, m, f, t, @&b)
+            None => pass
     # The suffix: "$" and each binding, in the callee's param order.
     var tp: *TypeParam = f.type_params
     var i: i32 = 0
     var failed: bool = false
     while tp != null
-        if not b.settle(i) and not failed
+        if not b.is_bound_once(i) and not failed
             gi_error(mono.pctx, gi, e, tp, e.func_name)
             failed = true
         tp = tp.next
@@ -1043,6 +1074,36 @@ fn gi_infer_call(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr)
         e.call_type_suffix = b.instance_name("")
         # A failed trait bound on an inferred argument is at the call.
         generic_use_note(mono.pctx, e.func_name, e.call_type_suffix, null, e.span, gi.file)
+
+# `f`'s return type against the expected type `t` of a call to it.
+fn gi_unify_ret(ctx: @&ParseCtx, m: *Module, f: *FnDef, t: GiType, b: @&GiBind)
+    let rn: StrView = f.return_type_name
+    if rn.ptr == null or rn.len <= 0
+        return
+    if f.return_type == TypeKind.Struct
+        gi_unify_named(ctx, m, f.type_params, rn, t, b)
+        return
+    let one_level: bool = f.ret_ptr_array == null and f.ret_fn_sig == null
+    if one_level and gi_is_ptr_kind(f.return_type) and gi_is_ptr_kind(t.kind)
+        var inner: GiType = gi_new(t.pointee, strview_empty(), TypeKind.Void)
+        if t.pointee == TypeKind.Struct or t.pointee == TypeKind.Array
+            inner = gi_new(t.pointee, t.name, TypeKind.Void)
+        gi_unify_named(ctx, m, f.type_params, rn, inner, b)
+
+# The type a fn returns, as a slot: a struct's, a primitive's, a pointer's;
+# None for one this pass can't spell.
+fn gi_ret_type(f: *FnDef) -> Option<GiType>
+    let k: TypeKind = f.return_type
+    let rn: StrView = f.return_type_name
+    if k == TypeKind.Struct
+        if rn.ptr == null or rn.len <= 0
+            return None
+        return Some(gi_new(TypeKind.Struct, rn, TypeKind.Void))
+    if gi_is_prim(k)
+        return Some(gi_new(k, strview_empty(), TypeKind.Void))
+    if gi_is_ptr_kind(k) and rn.len > 0 and f.ret_ptr_array == null and f.ret_fn_sig == null
+        return gi_ptr_type(k, rn, primitive_type_from_name(rn))
+    None
 
 # ----------------------------------------------------------------------------
 # The walk: statements in order, a let's value before its name is typed, a
@@ -1216,7 +1277,11 @@ fn gi_walk_stmt(gi: *GiWalk, mono: @&MonoCtx, m: *Module, s: *Stmt)
     match k
         StmtKind.VarDecl =>
             if s.var_declared_type != TypeKind.Void and s.var_type == TypeKind.Struct
-                gi_slot(mono.pctx, m, s.var_init, s.var_type_name)
+                gi_slot(gi, mono.pctx, m, s.var_init, s.var_type_name)
+            else if s.var_declared_type != TypeKind.Void and s.var_type != TypeKind.Array
+                gi_slot_t(gi, mono.pctx, m, s.var_init, gi_new(s.var_type, s.var_type_name, s.var_pointee_type))
+            else if s.child_made
+                gi_child_node_slot(gi, mono, m, s)
             gi_walk_expr(gi, mono, m, s.var_init)
             if s.var_declared_type != TypeKind.Void and s.var_type == TypeKind.Struct
                 gi_static_method(gi, mono, m, s.var_init, s.var_type_name)
@@ -1245,7 +1310,9 @@ fn gi_walk_stmt(gi: *GiWalk, mono: @&MonoCtx, m: *Module, s: *Stmt)
         StmtKind.Asm =>
             pass   # StmtKind.Asm holds no statement, expression or type.
         StmtKind.Return =>
-            gi_slot(mono.pctx, m, s.return_value, gi.ret)
+            match gi.ret_t
+                Some(rt) => gi_slot_t(gi, mono.pctx, m, s.return_value, rt)
+                None => pass
             gi_walk_expr(gi, mono, m, s.return_value)
             gi_static_method(gi, mono, m, s.return_value, gi.ret)
         StmtKind.Assert =>
@@ -1293,12 +1360,38 @@ fn gi_argless_struct(ctx: @&ParseCtx, m: *Module, e: *Expr) -> *StructDef
 # Rule 1: `e`, or each branch it ends in, fills a slot of type `sn`, a
 # mangled struct name.  An args-less literal of that struct's generic takes
 # the slot's instance; a slot of another type leaves it to its fields.
-fn gi_slot(ctx: @&ParseCtx, m: *Module, e: *Expr, sn: StrView)
-    if e == null or sn.len <= 0
+fn gi_slot(gi: *GiWalk, ctx: @&ParseCtx, m: *Module, e: *Expr, sn: StrView)
+    if sn.len <= 0
         return
-    if e.kind == ExprKind.If or e.kind == ExprKind.Match
-        gi_slot_arms(ctx, m, e.args as *MatchArm, sn)
+    gi_slot_t(gi, ctx, m, e, gi_new(TypeKind.Struct, sn, TypeKind.Void))
+
+# `e`, or each branch it ends in, fills a slot of type `t`.  An args-less
+# generic call, or a trailing child block's node, records it for
+# gi_infer_call; a method call `recv.m(..)` whose m maps `S<M..>` to itself
+# passes it to `recv`; an args-less literal takes it by rule 1.
+fn gi_slot_t(gi: *GiWalk, ctx: @&ParseCtx, m: *Module, e: *Expr, t: GiType)
+    if e == null
         return
+    match e.kind
+        ExprKind.If | ExprKind.Match =>
+            gi_slot_arms(gi, ctx, m, e.args as *MatchArm, t)
+            return
+        ExprKind.Call =>
+            if e.call_type_suffix.len == 0
+                gi.slots.push(GiSlot { e: e, t: t })
+            return
+        ExprKind.Ident =>
+            if e.ident.starts_with(CHILD_NODE_PREFIX)
+                gi.slots.push(GiSlot { e: e, t: t })
+            return
+        ExprKind.Method =>
+            if t.kind == TypeKind.Struct and gi_self_chain(m, e, t.name)
+                gi_slot_t(gi, ctx, m, e.left, t)
+            return
+        _ => pass
+    if t.kind != TypeKind.Struct
+        return
+    let sn: StrView = t.name
     if gi_argless_struct(ctx, m, e) == null
         return
     let n: i64 = e.ident.len
@@ -1306,16 +1399,52 @@ fn gi_slot(ctx: @&ParseCtx, m: *Module, e: *Expr, sn: StrView)
         return
     e.ident = compile_keep(sn)
 
-fn gi_slot_arms(ctx: @&ParseCtx, m: *Module, arms: *MatchArm, sn: StrView)
+fn gi_slot_arms(gi: *GiWalk, ctx: @&ParseCtx, m: *Module, arms: *MatchArm, t: GiType)
     var arm: *MatchArm = arms
     while arm != null
         if not arm.is_pass
-            gi_slot(ctx, m, arm.body, sn)
+            gi_slot_t(gi, ctx, m, arm.body, t)
         arm = arm.next
+
+# True when `e`, a `recv.meth(..)`, calls a method of a generic impl of the
+# struct the instance `sn` is (`Node$Msg`) that returns its own `Self<M..>`
+# (`Node$M` in `impl<M> Node<M>`): its receiver is then that instance too.
+fn gi_self_chain(m: *Module, e: *Expr, sn: StrView) -> bool
+    let dollar: i32 = match gi_dollar_index(sn)
+        Some(d) => d
+        None => return false
+    let base: StrView = sn.take(dollar as i64)
+    var ib: *ImplBlock = m.impls
+    while ib != null
+        if ib.type_params != null and ib.type_name.eq(base)
+            let f: *FnDef = impl_method_named(ib, e.ident)
+            if f != null
+                if f.return_type != TypeKind.Struct or not param_is_self(f.params)
+                    return false
+                return gi_names_self(ib, f.return_type_name)
+        ib = ib.next
+    false
+
+# True when `rn` spells `ib`'s own instance, its type name then `$` and each
+# of its params in order (`Node$M`).
+fn gi_names_self(ib: *ImplBlock, rn: StrView) -> bool
+    if rn.ptr == null or not rn.starts_with(ib.type_name)
+        return false
+    var at: i64 = ib.type_name.len
+    var tp: *TypeParam = ib.type_params
+    while tp != null
+        if at >= rn.len or rn.get(at) != '$'
+            return false
+        let rest: StrView = rn.skip(at + 1)
+        if not rest.starts_with(tp.name)
+            return false
+        at = at + 1 + tp.name.len
+        tp = tp.next
+    at == rn.len
 
 # The last statement of a block is its value: a tail, or an if / match whose
 # branches end in one.
-fn gi_slot_block(ctx: @&ParseCtx, m: *Module, stmts: *Stmt, sn: StrView)
+fn gi_slot_block(gi: *GiWalk, ctx: @&ParseCtx, m: *Module, stmts: *Stmt, t: GiType)
     var last: *Stmt = stmts
     if last == null
         return
@@ -1323,31 +1452,62 @@ fn gi_slot_block(ctx: @&ParseCtx, m: *Module, stmts: *Stmt, sn: StrView)
         last = last.next
     match last.kind
         StmtKind.Expr =>
-            gi_slot(ctx, m, last.expr, sn)
+            gi_slot_t(gi, ctx, m, last.expr, t)
         StmtKind.If =>
-            gi_slot_block(ctx, m, last.if_then, sn)
-            gi_slot_block(ctx, m, last.if_else, sn)
+            gi_slot_block(gi, ctx, m, last.if_then, t)
+            gi_slot_block(gi, ctx, m, last.if_else, t)
         StmtKind.Match =>
-            gi_slot_arms(ctx, m, last.if_then as *MatchArm, sn)
+            gi_slot_arms(gi, ctx, m, last.if_then as *MatchArm, t)
         _ => pass
 
-# Each by-value struct param of `params` is its argument's slot.  With
-# `tps`, the callee is generic and `targs` its written type args
-# (split_mangled_args); none, its args still inferred: only a param naming
+# The type of a param an argument fills as a slot, as gi_field_type's; None
+# for a `name:& T` borrow and for a type this pass can't spell.
+fn gi_param_type(p: *Param) -> Option<GiType>
+    let k: TypeKind = p.param_type
+    if p.is_borrow or p.fn_sig != null
+        return None
+    if k == TypeKind.Struct and p.param_type_name.len > 0
+        return Some(gi_new(TypeKind.Struct, p.param_type_name, TypeKind.Void))
+    if gi_is_prim(k)
+        return Some(gi_new(k, strview_empty(), TypeKind.Void))
+    if gi_is_ptr_kind(k)
+        return gi_ptr_type(k, p.param_type_name, p.param_pointee_type)
+    None
+
+# `e` fills a slot declared as `t`.  With `tps`, the declaration is a
+# generic's and `targs` its written type args (split_mangled_args), put in
+# for the params `t` names; none, its args still inferred: only a type naming
 # none of `tps` is a slot (LARB R51a).
-fn gi_slot_args(mono: @&MonoCtx, m: *Module, params: *Param, args: *Expr, tps: *TypeParam, targs: @Vec<StrView>)
+fn gi_slot_declared(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr, t: GiType, tps: *TypeParam,
+                    targs: @Vec<StrView>)
+    if tps == null or t.name.len <= 0
+        gi_slot_t(gi, mono.pctx, m, e, t)
+        return
+    if targs.len() == 0
+        if not gi_names_type_param(tps, t.name)
+            gi_slot_t(gi, mono.pctx, m, e, t)
+        return
+    let named: StrView = substitute_params_in_mangled(mono, tps, targs, t.name)
+    if t.kind == TypeKind.Struct
+        gi_slot(gi, mono.pctx, m, e, named)
+        return
+    # A pointer to what the substituted name spells: `*T` at T = i32 is `*i32`.
+    match gi_type_from_suffix(compile_join2("$", named))
+        Some(inner) =>
+            match gi_ptr_type(t.kind, inner.name, inner.kind)
+                Some(pt) => gi_slot_t(gi, mono.pctx, m, e, pt)
+                None => pass
+        None => pass
+
+# Each param of `params` is its argument's slot; `tps` and `targs` as
+# gi_slot_declared's.
+fn gi_slot_args(gi: *GiWalk, mono: @&MonoCtx, m: *Module, params: *Param, args: *Expr, tps: *TypeParam, targs: @Vec<StrView>)
     var p: *Param = params
     var a: *Expr = args
     while p != null and a != null
-        if p.param_type == TypeKind.Struct and not p.is_borrow and p.param_type_name.ptr != null
-            var pn: StrView = p.param_type_name
-            if tps == null
-                gi_slot(mono.pctx, m, a, pn)
-            else if targs.len() > 0
-                pn = substitute_params_in_mangled(mono, tps, targs, pn)
-                gi_slot(mono.pctx, m, a, pn)
-            else if not gi_names_type_param(tps, pn)
-                gi_slot(mono.pctx, m, a, pn)
+        match gi_param_type(p)
+            Some(t) => gi_slot_declared(gi, mono, m, a, t, tps, targs)
+            None => pass
         p = p.next
         a = a.next
 
@@ -1362,16 +1522,17 @@ fn gi_slot_call(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr)
         return
     let none: Vec<StrView> = vec_new<StrView>()
     if f.type_params == null
-        gi_slot_args(mono, m, f.params, e.args, null, @none)
+        gi_slot_args(gi, mono, m, f.params, e.args, null, @none)
         return
     if e.call_type_suffix.len <= 0
-        gi_slot_args(mono, m, f.params, e.args, f.type_params, @none)
+        gi_slot_args(gi, mono, m, f.params, e.args, f.type_params, @none)
         return
     match mangled_args_of(mono.pctx, m, e.call_type_suffix, count_type_params(f.type_params))
-        Some(targs) => gi_slot_args(mono, m, f.params, e.args, f.type_params, @targs)
+        Some(targs) => gi_slot_args(gi, mono, m, f.params, e.args, f.type_params, @targs)
         None => pass
 
-# `recv.method(args)` on a plain impl: its params after `self`.
+# `recv.method(args)`: its params after `self`, a generic impl's at the
+# receiver's instance (`add_child` on a `Node$Msg` takes a `Node$Msg`).
 fn gi_slot_method(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr)
     let rt: GiType = match gi_type_of(gi, mono, m, e.left)
         Some(x) => x
@@ -1379,19 +1540,46 @@ fn gi_slot_method(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr)
     let rn_sv: StrView = gi_struct_of(rt)
     if rn_sv.ptr == null
         return
-    var ib: *ImplBlock = m.impls
-    while ib != null
-        if ib.type_name.eq(rn_sv)
-            var method: *FnDef = ib.methods
-            while method != null
-                if method.name.eq(e.ident)
-                    let p: *Param = method.params
-                    if p != null and p.name.eq("self")
-                        let none: Vec<StrView> = vec_new<StrView>()
-                        gi_slot_args(mono, m, p.next, e.args, null, @none)
-                    return
-                method = method.next
-        ib = ib.next
+    let md: GiMethod = match gi_find_method(m, rn_sv, e.ident)
+        Some(x) => x
+        None => return
+    let p: *Param = md.f.params
+    if p == null or not param_is_self(p)
+        return
+    let none: Vec<StrView> = vec_new<StrView>()
+    if md.impl_params == null
+        gi_slot_args(gi, mono, m, p.next, e.args, null, @none)
+        return
+    let dollar: i32 = match gi_dollar_index(rn_sv)
+        Some(d) => d
+        None => return
+    match mangled_args_of(mono.pctx, m, rn_sv.skip(dollar as i64), count_type_params(md.impl_params))
+        Some(targs) => gi_slot_args(gi, mono, m, p.next, e.args, md.impl_params, @targs)
+        None => pass
+
+# A trailing child block's untyped node `var __children_L_C = ..` takes the
+# slot its value fills: the block's value's, or the parent node's
+# `add_child` param's, from the statement after it that uses it.
+fn gi_child_node_slot(gi: *GiWalk, mono: @&MonoCtx, m: *Module, s: *Stmt)
+    var cur: *Stmt = s.next
+    while cur != null
+        if cur.kind == StmtKind.Expr and cur.expr != null
+            let x: *Expr = cur.expr
+            if x.kind == ExprKind.Ident and x.ident.eq(s.var_name)
+                gi_child_node_slot_from(gi, mono, m, s, x)
+                return
+            let a: *Expr = x.args
+            let adds: bool = x.kind == ExprKind.Method and x.ident.eq("add_child")
+            if adds and a != null and a.kind == ExprKind.Ident and a.ident.eq(s.var_name)
+                gi_slot_method(gi, mono, m, x)
+                gi_child_node_slot_from(gi, mono, m, s, a)
+                return
+        cur = cur.next
+
+fn gi_child_node_slot_from(gi: *GiWalk, mono: @&MonoCtx, m: *Module, s: *Stmt, use_e: *Expr)
+    match gi_slot_of(gi, use_e)
+        Some(t) => gi_slot_t(gi, mono.pctx, m, s.var_init, t)
+        None => pass
 
 # LARB R51a: 1 when the mangled type name (`Tag2$u8$A`, `Box2$ptr_A`,
 # `Vec$tuple_A_B`) names any of `tps` in a component or a `_`-piece of one;
@@ -1426,7 +1614,7 @@ fn gi_field_named(st: *StructDef, name_sv: StrView) -> *StructField
 # so only a field whose type names none of its params is a slot (LARB R51a): `W {
 # a: 3, t: Tagged { n: 4 } }`, `t: Tagged<u8>`.  One naming a
 # param (`t: Box2<A>`) is none: its value infers, then binds A.
-fn gi_field_slots(mono: @&MonoCtx, m: *Module, e: *Expr)
+fn gi_field_slots(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr)
     if e.ident.ptr == null or e.ident.len <= 0
         return
     var st: *StructDef = find_concrete_struct(m, e.ident)
@@ -1447,15 +1635,10 @@ fn gi_field_slots(mono: @&MonoCtx, m: *Module, e: *Expr)
     var fi: *FieldInit = e.args as *FieldInit
     while fi != null
         let f: *StructField = gi_field_named(st, fi.name)
-        if f != null and f.field_type == TypeKind.Struct and f.field_type_name.ptr != null
-            var fname: StrView = f.field_type_name
-            if tps == null
-                gi_slot(mono.pctx, m, fi.value, fname)
-            else if targs.len() > 0
-                fname = substitute_params_in_mangled(mono, tps, @targs, fname)
-                gi_slot(mono.pctx, m, fi.value, fname)
-            else if not gi_names_type_param(tps, fname)
-                gi_slot(mono.pctx, m, fi.value, fname)
+        if f != null
+            match gi_field_type(f)
+                Some(t) => gi_slot_declared(gi, mono, m, fi.value, t, tps, @targs)
+                None => pass
         fi = fi.next
 
 fn gi_struct_lit_error(ctx: @&ParseCtx, gi: *GiWalk, e: *Expr, st: *StructDef, tp: *TypeParam)
@@ -1587,7 +1770,7 @@ fn gi_walk_expr(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr)
             # A slot has renamed it by now if one could; its fields are
             # its values' slots, then walked, then bind what's still args-less.
             let st: *StructDef = gi_argless_struct(mono.pctx, m, e)
-            gi_field_slots(mono, m, e)
+            gi_field_slots(gi, mono, m, e)
             # The field inits are a *FieldInit list recast to *Expr.
             var fi: *FieldInit = e.args as *FieldInit
             while fi != null
@@ -1620,6 +1803,8 @@ fn gi_walk_expr(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr)
 fn gi_walk_fn(gi: *GiWalk, mono: @&MonoCtx, m: *Module, f: *FnDef, impl_name_sv: StrView)
     gi.locals.clear()
     gi.ret = strview_empty()
+    gi.ret_t = gi_ret_type(f)
+    gi.slots.clear()
     if f.return_type == TypeKind.Struct and f.return_type_name.ptr != null
         gi.ret = f.return_type_name
     gi.file = gi.input
@@ -1647,7 +1832,9 @@ fn gi_walk_fn(gi: *GiWalk, mono: @&MonoCtx, m: *Module, f: *FnDef, impl_name_sv:
             t = gi_new(p.param_type, p.param_type_name, p.param_pointee_type)
         gi_add_local(gi, p.name, t)
         p = p.next
-    gi_slot_block(mono.pctx, m, f.body, gi.ret)   # the tail
+    match gi.ret_t
+        Some(rt) => gi_slot_block(gi, mono.pctx, m, f.body, rt)   # the tail
+        None => pass
     gi_walk_stmts(gi, mono, m, f.body)
     var tail: *Stmt = f.body
     while tail != null and tail.next != null

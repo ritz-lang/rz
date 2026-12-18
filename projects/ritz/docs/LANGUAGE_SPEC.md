@@ -1998,11 +1998,46 @@ fn main() -> i32
     first + p[0] + n as i32 - 87
 ```
 
-A `T` that no argument binds (one that appears only in the return type, as in
-`vec_new`), or that two arguments bind differently, is a compile error at the
-call: ``can't infer `T` for `f`: write `f<T>(...)` ``. There is no inference
-from the binding's annotation: `let v: Vec<i32> = vec_new()` is that error.
-Inside a generic fn, `f(x)` with `x: T` is `f<T>(x)`.
+A `T` the arguments leave unbound (one that appears only in the return type,
+as in `vec_new`) is then bound **from the expected type**, where the call fills
+a slot whose type is known without looking further: a `let x: T =` / `var`
+annotation, a parameter of a non-generic callee (or of a generic one whose
+type arguments are written, or a method's on a receiver of known type), a
+`return` or the fn's tail (each branch of a tail `if` / `match` too), a
+struct literal's field, and a line of a trailing child block (§7.12), which
+fills its `add_child` parameter. The callee's return type is matched against
+the slot's type, as a parameter is against an argument. A method chain
+passes its slot back to its receiver only through methods that take `self`
+and return `Self<M...>` at the impl's own type parameters, so
+`column().gap(1)` in a `Node<Msg>` slot is `column<Msg>().gap(1)`. The
+arguments win: the slot is read only when they leave a `T` unbound, and a
+`T` they bind differently from the slot is the error below. An untyped `let`,
+an operand and a receiver of any other method are no slot.
+
+```ritz
+import ritzlib.gvec
+
+struct Pair<A, B>
+    a: A
+    b: B
+
+fn pair_of<A, B>(a: A, b: B) -> Pair<A, B>
+    Pair<A, B> { a: a, b: b }
+
+fn fresh<A, B>(a: A) -> Pair<A, B>
+    pair_of<A, B>(a, 0 as B)
+
+fn main() -> i32
+    var v: Vec<i32> = vec_new()           # T = i32, from the annotation
+    v.push(2)
+    let p: Pair<i16, u8> = fresh(3 as i16)   # A from the argument, B from the slot
+    v.get(0) + (p.a as i32) - 5
+```
+
+A `T` that neither the arguments nor the expected type binds, or that two
+arguments (or an argument and the slot) bind differently, is a compile error
+at the call: ``can't infer `T` for `f`: write `f<T>(...)` ``. Inside a generic
+fn, `f(x)` with `x: T` is `f<T>(x)`.
 
 ---
 
