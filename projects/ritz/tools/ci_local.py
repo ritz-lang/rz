@@ -268,6 +268,11 @@ COMPILER_BUILD_MARKERS = (
     ("rz: building native rz ", "the native rz"),
 )
 
+# The line projects/indium/tools/build_os.sh prints before it builds an OS
+# image, then the compiler, and the job that builds each compiler's image.
+OS_BUILD_MARKER = "=== Building the OS layer with "
+OS_BUILD_JOBS = {"ritz1": "build-all", "ritz0": "ritz0-os"}
+
 # The names a gate's parallelism reaches each tool under (run-gate.sh).
 # --parallel sets each to a running job's share.
 SHARE_KNOBS = ("RZ_GATE_JOBS", "RITZ1_JOBS", "PYTEST_J", "RATCHETS_J",
@@ -402,6 +407,36 @@ _COST_REPORT = re.compile(r"--cost-report=(\S+)")
 _EXPR = re.compile(r"\$\{\{\s*env\.(\w+)\s*\}\}")
 
 
+# The boot shards.  On GitHub the boots are not build-all's
+# steps: build-all builds the workspace and the OS image once and hands them
+# over, and the BOOT_SHARD_JOB matrix runs the boots side by side, a share
+# each (boot_costs.py shard, longest first).  A runner cannot widen, a job
+# matrix can.  Locally the host's one boot pool already runs them side by
+# side, so load_steps folds the shard job back into BOOT_STAGE_JOB: its boots
+# and setup steps follow build-all's own, in declared order, and the gate
+# runs the steps it ran before the split, in the same order.
+BOOT_SHARD_JOB = "boots"
+BOOT_STAGE_JOB = "build-all"
+# The step id of the shard's plan, whose `boots` output names its share.
+BOOT_SHARD_PLAN_ID = "shard"
+# A shard's boot runs when its share names its id (GitHub's step-id rule:
+# a letter or `_`, then letters, digits, `-` and `_`): the `if:` starts with
+# this clause, then `&& (<the boot's own condition>)` when it has one.
+_SHARD_IF = re.compile(
+    r"^contains\(steps\." + BOOT_SHARD_PLAN_ID + r"\.outputs\.boots, ' ([A-Za-z_][A-Za-z0-9_-]*) '\)"
+    r"(?: && \((?P<own>.*)\))?$", re.S)
+# The hand-off between build-all and the shards: GitHub's plumbing, which a
+# local gate, booting in build-all's own tree, has no use for.
+BOOT_SHARD_PLUMBING = (
+    "Hand the build to the boot shards",
+    "Upload the build for the boot shards",
+    "Download build-all's build",
+    "Unpack build-all's build",
+    "Plan this shard's boots",
+    "The OS image is build-all's (no boot rebuilt it)",
+)
+
+
 def is_boot_step(name: str) -> bool:
     """Whether a step boots the OS (AGAST #5060): every `Boot ...` step in
     main.yml's build-all and bootstrap jobs, ~22 of them, judged as one group
@@ -416,7 +451,8 @@ class Step:
                  env: dict[str, str] | None = None,
                  llvm_bindir: str | None = None,
                  if_: str | None = None,
-                 timeout_s: float | None = None):
+                 timeout_s: float | None = None,
+                 shard_id: str | None = None):
         self.job = job
         self.name = name
         self.run = run
@@ -432,6 +468,9 @@ class Step:
         # run through the pool enforces it, so a stalled QEMU/OVMF guest is a
         # timeout result, not a hang; other steps keep today's behaviour.
         self.timeout_s = timeout_s
+        # A boot shard's step id (BOOT_SHARD_JOB), which its shard's plan
+        # names when the boot is that shard's; None for every other step.
+        self.shard_id = shard_id
 
     @property
     def is_setup(self) -> bool:
@@ -513,7 +552,7 @@ def load_steps(workflow: Path | None = None) -> list[Step]:
     workflow = workflow or WORKFLOW
     spec = yaml.safe_load(workflow.read_text())
     wf_env = _env_block(spec)
-    steps: list[Step] = []
+    by_job: dict[str, list[Step]] = {}
     for job, jobspec in spec.get("jobs", {}).items():
         job_env = {**wf_env, **_env_block(jobspec)}
         bindir = None
@@ -523,9 +562,9 @@ def load_steps(workflow: Path | None = None) -> list[Step]:
                                   job_env)
                 bindir = LLVM_BINDIR.format(version=version)
                 continue
-            if "run" not in s:
+            if "run" not in s or s.get("name") in BOOT_SHARD_PLUMBING:
                 continue
-            steps.extend(shard_steps(Step(
+            step = Step(
                 job=job,
                 name=s.get("name", "<unnamed>"),
                 run=s["run"],
@@ -537,8 +576,32 @@ def load_steps(workflow: Path | None = None) -> list[Step]:
                 llvm_bindir=bindir,
                 if_=str(s.get("if", "")),
                 timeout_s=_timeout_seconds(s.get("timeout-minutes")),
-            )))
-    return steps
+            )
+            if job == BOOT_SHARD_JOB:
+                step = _fold_shard_step(step, s.get("id"))
+            by_job.setdefault(step.job, []).extend(shard_steps(step))
+    return [s for job_steps in by_job.values() for s in job_steps]
+
+
+def _fold_shard_step(step: Step, step_id: str | None) -> Step:
+    """`step` of BOOT_SHARD_JOB as BOOT_STAGE_JOB's: a setup step as it is,
+    a boot without the shard's clause in its `if:`.  Anything else would
+    leave the local gate, so it is an error, as is a boot whose `if:` does
+    not name its own id (it would run on every shard, or on none)."""
+    step.job = BOOT_STAGE_JOB
+    if step.is_setup:
+        return step
+    if not is_boot_step(step.name):
+        raise ValueError(f"{BOOT_SHARD_JOB}'s step {step.name!r} is not a boot: "
+                         f"only boots, setup and the hand-off run on a shard")
+    m = _SHARD_IF.match(step.if_)
+    if m is None or step_id is None or m.group(1) != step_id:
+        raise ValueError(
+            f"{step.name!r} runs on every shard, or on none: give it an id and "
+            f"an `if:` of contains(steps.{BOOT_SHARD_PLAN_ID}.outputs.boots, ' <id> ')")
+    step.if_ = m.group("own") or ""
+    step.shard_id = step_id
+    return step
 
 
 # A boot-suite step's `env:` asks for N boots: ci_local runs
@@ -560,7 +623,8 @@ def shard_steps(step: Step) -> list[Step]:
         return [step]
     return [Step(job=step.job, name=f"{step.name} [shard {k}/{n}]", run=step.run,
                  workdir=step.workdir, env={**step.env, SHARD_ENV: f"{k}/{n}"},
-                 llvm_bindir=step.llvm_bindir, if_=step.if_, timeout_s=step.timeout_s)
+                 llvm_bindir=step.llvm_bindir, if_=step.if_, timeout_s=step.timeout_s,
+                 shard_id=step.shard_id)
             for k in range(1, n + 1)]
 
 
@@ -580,6 +644,28 @@ def _env_block(node: dict) -> dict[str, str]:
 def _expand(value: str, env: dict[str, str]) -> str:
     """Resolve `${{ env.X }}` -- the only expression the workflow feeds the action."""
     return _EXPR.sub(lambda m: env.get(m.group(1), ""), value)
+
+
+def workflow_job_steps(job: str, workflow: Path | None = None) -> list[dict]:
+    """`job`'s raw main.yml steps as the gate sees the job: BOOT_STAGE_JOB's
+    are followed by the shard job's, without the hand-off and with each
+    boot's `if:` its own condition, as load_steps folds them.  For a test
+    that reads a step's YAML (`env:`, `uses:`, its place in the job)."""
+    jobs = yaml.safe_load((workflow or WORKFLOW).read_text())["jobs"]
+    steps = list(jobs[job].get("steps") or [])
+    if job != BOOT_STAGE_JOB or BOOT_SHARD_JOB not in jobs:
+        return steps
+    steps = [s for s in steps if s.get("name") not in BOOT_SHARD_PLUMBING]
+    for s in jobs[BOOT_SHARD_JOB].get("steps") or []:
+        if s.get("name") in BOOT_SHARD_PLUMBING:
+            continue
+        m = _SHARD_IF.match(str(s.get("if", "")))
+        if m:
+            s = {k: v for k, v in s.items() if k != "if"}
+            if m.group("own"):
+                s["if"] = m.group("own")
+        steps.append(s)
+    return steps
 
 
 def jobs_in(steps: list[Step]) -> list[str]:
@@ -1440,6 +1526,22 @@ def compiler_builds(job: str, log: str) -> list[str]:
     return found
 
 
+def os_builds(job: str, log: str) -> list[str]:
+    """The OS image builds in `job`'s log that the gate should not have
+    made: each compiler's image is built once, by its own job
+    (OS_BUILD_JOBS), and every boot consumes it.  A boot that built it found
+    out/ stale or missing: the hand-off to it stopped working."""
+    found = []
+    for compiler, owner in OS_BUILD_JOBS.items():
+        n = log.count(f"{OS_BUILD_MARKER}{compiler} ===\n")
+        if n and job != owner:
+            found.append(f"[{job}] built the {compiler} OS image ({owner} builds it)")
+        elif n > 1:
+            found.append(f"[{job}] built the {compiler} OS image {n} times "
+                         f"(the gate builds it once)")
+    return found
+
+
 def _job_checkouts(selected: list[str]) -> tuple[dict[str, Path], Path | None]:
     """Give each job its own detached checkout, as GitHub's runners do.
 
@@ -1780,6 +1882,7 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
             sys.stdout.write(log_text)
             sys.stdout.flush()
             failures.extend(compiler_builds(job, log_text))
+            failures.extend(os_builds(job, log_text))
         if result is not None:
             failures.extend(result["failures"])
             setup_errors.extend(result["setup_errors"])

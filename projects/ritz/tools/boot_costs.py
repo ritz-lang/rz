@@ -24,6 +24,8 @@ least loaded, and a test missing from the table sorts as the longest too.
                                                    # modelled boot wall, declared vs LPT
     python3 tools/boot_costs.py check LOG... [--table PATH]
                                                    # a recorded gate's wall budget
+    python3 tools/boot_costs.py shard --index K --of N --tier T
+                                                   # boot shard K's step ids (main.yml)
 
 `refresh` takes the p50 of each boot's passing runs (`[<step>] END <time>
 <secs>s rc=0`, the line ci_local prints for every step) and of each suite
@@ -43,6 +45,11 @@ p90 of the logs' runs plus 20%, at least a minute over it.  ci_local checks
 its own run after the timing table; `check` reads a recorded gate log the same way and exits
 EXIT_WALL_BUDGET on a breach.  A breach is never a correctness failure: it
 needs a ticket, and a ceiling moves only with one (tools_budget.toml's rule).
+
+`shard` deals the boots main.yml's `boots` job runs on GitHub into N
+shards of near-equal seconds by the same table and `partition`, one runner
+each, and prints shard K's step ids as the `boots` output its steps' `if:`
+reads.
 """
 
 from __future__ import annotations
@@ -143,6 +150,18 @@ def partition(items: Sequence[T], n: int, costs: dict[str, float],
         bins[b].append(i)
         loads[b] += cost_of(name(items[i]), costs)
     return [[items[i] for i in sorted(b)] for b in bins]
+
+
+def shard_ids(steps: Iterable, tier: str, n: int, costs: dict[str, float],
+              tier_skips: Callable[[object, str], bool]) -> list[list[str]]:
+    """The `boots` job's step ids `tier` runs, `partition`ed into `n` GitHub
+    shards.  A suite step ci_local runs as `[shard k/N]` boots is one boot
+    on GitHub, so its local shards fold into their id, costing their sum."""
+    secs: dict[str, float] = {}
+    for s in steps:
+        if s.shard_id and not tier_skips(s, tier):
+            secs[s.shard_id] = secs.get(s.shard_id, 0.0) + cost_of(s.name, costs)
+    return partition(list(secs), n, secs, lambda i: i)
 
 
 def makespan(jobs: Iterable[tuple[float, str | None]], width: int) -> float:
@@ -393,6 +412,11 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("check", help="a recorded gate log's wall budget")
     c.add_argument("logs", nargs="+", type=Path)
     c.add_argument("--table", type=Path, default=None)
+    sh = sub.add_parser("shard", help="the step ids of one boot shard, as a "
+                        "GITHUB_OUTPUT line (main.yml's boots job)")
+    sh.add_argument("--index", type=int, required=True, help="0-based")
+    sh.add_argument("--of", type=int, required=True)
+    sh.add_argument("--tier", required=True)
     args = p.parse_args(argv)
 
     if args.cmd == "check":
@@ -404,6 +428,19 @@ def main(argv: list[str] | None = None) -> int:
                 lines[0] = f"{log.name}: {lines[0]}"
             print("\n".join(lines))
         return worst
+
+    if args.cmd == "shard":
+        import ci_local  # here, not at the top: ci_local imports this module
+
+        if args.tier not in ci_local.TIERS or not 0 <= args.index < args.of:
+            p.error(f"no shard {args.index} of {args.of} in tier {args.tier!r}")
+        mine = shard_ids(ci_local.load_steps(), args.tier, args.of, load(),
+                         ci_local.tier_skips)[args.index]
+        # Spaces around every id, so `contains(..., ' <id> ')` matches whole ids.
+        print("boots= " + "".join(f"{i} " for i in mine))
+        for i in mine:
+            print(f"shard {args.index + 1}/{args.of}: {i}", file=sys.stderr)
+        return 0
 
     if args.cmd == "refresh":
         import ci_local  # here, not at the top: ci_local imports this module

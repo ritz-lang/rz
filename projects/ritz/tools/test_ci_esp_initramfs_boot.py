@@ -134,7 +134,7 @@ REFUSED = (
 
 
 def _build_all() -> list[dict]:
-    return yaml.safe_load(ci_local.WORKFLOW.read_text())["jobs"]["build-all"]["steps"]
+    return ci_local.workflow_job_steps("build-all")
 
 
 def _step_indices(steps: list[dict], script: str) -> list[int]:

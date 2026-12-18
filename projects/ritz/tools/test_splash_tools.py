@@ -121,7 +121,7 @@ def test_the_host_tools_agree_with_the_loader(tmp_path, monkeypatch):
 
 
 def _build_all() -> list[dict]:
-    return yaml.safe_load(ci_local.WORKFLOW.read_text())["jobs"]["build-all"]["steps"]
+    return ci_local.workflow_job_steps("build-all")
 
 
 @pytest.mark.integration

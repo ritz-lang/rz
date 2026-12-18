@@ -95,7 +95,7 @@ AMDVI_PASSED = VTD_PASSED.replace(IR_ON, AMD_ON).replace(LEVEL_VTD, LEVEL_AMD)
 
 
 def _build_all() -> list[dict]:
-    return yaml.safe_load(ci_local.WORKFLOW.read_text())["jobs"]["build-all"]["steps"]
+    return ci_local.workflow_job_steps("build-all")
 
 
 def _step_index(steps: list[dict], script: str) -> int:
