@@ -580,11 +580,16 @@ class Fixture:
             conn.client_nxt = (seq + len(payload) + 1) & SEQ_MASK
             if conn.service == ECHO_PORT:
                 self.emit(f"[tcp-wire] echo done {conn.echoed} bytes")
+            # Every guest FIN is acknowledged, ours sent or not: one left
+            # unanswered holds the guest's stream in LAST_ACK, in use,
+            # until its retransmissions give up.
+            reply = TCP_ACK
             if not conn.fin_sent:
                 conn.fin_sent = True
-                self.send(tcp_segment(guest_mac, SERVER_MAC, guest_ip,
-                                      dport, sport, conn.server_nxt,
-                                      conn.client_nxt, TCP_FIN | TCP_ACK))
+                reply = TCP_FIN | TCP_ACK
+            self.send(tcp_segment(guest_mac, SERVER_MAC, guest_ip,
+                                  dport, sport, conn.server_nxt,
+                                  conn.client_nxt, reply))
             self.conns.pop(key, None)
             return
 
@@ -614,8 +619,10 @@ class Fixture:
                     self.send(tcp_segment(guest_mac, SERVER_MAC, guest_ip,
                                           dport, sport, conn.server_nxt,
                                           conn.client_nxt, TCP_FIN | TCP_ACK))
+                    # The FIN takes a sequence number; the connection stays
+                    # until the guest's own FIN is acknowledged.
+                    conn.server_nxt = (conn.server_nxt + 1) & SEQ_MASK
                     self.emit(f"[tcp-wire] http served {len(BODY)} bytes")
-                    self.conns.pop(key, None)
             else:
                 # Old or out-of-order data: acknowledge what we have.
                 self.send(tcp_segment(guest_mac, SERVER_MAC, guest_ip,
