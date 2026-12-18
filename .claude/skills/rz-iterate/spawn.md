@@ -13,8 +13,9 @@ and closes in `/agast`.
    (`ritz1/src/emitter*.ritz`, `ritz0/emitter_llvmlite.py`): queue it behind
    that room with an AGAST dependency. Fold related tickets into one room
    ("also do #b in this commit").
-3. **The host has a free slot**, counted from a fresh `STATUS` for a remote
-   host ([`hosts.md`](hosts.md)).
+3. **The host has a free slot**: its Rooms column minus its **running**
+   rooms, from a fresh `STATUS` for a remote host or `rooms.sh status` here
+   ([`hosts.md`](hosts.md)). Paused rooms take no slot.
 4. **Claim first**: one `batch_tasks` with a `claim` op per room, as
    `ritz-task-<id>` (omegalisk) or `ritz-task-<id>@<host>` with the exact
    host (`@skronk-2`, never `@skronk` for it). Check each op says
@@ -114,8 +115,10 @@ and tell it to resume. A room that isn't working (401s or an expired token
 in its journal, a `pending-mcp` file in `.git/worktrees/rz-task-<id>/`, or no
 answer to the nudge) is restarted, not worked around:
 `systemctl --user restart adele-agent@ritz-task-<id>` here, `RESTART
-ritz-task-<id>` to a remote host room, then the nudge. A paused room (unit
-stopped and disabled, worktree kept) is resumed before anything new spawns.
+ritz-task-<id>` to a remote host room, then the nudge. A **paused** room
+(its car is riding a train; unit stopped and disabled, worktree and session
+kept) is never nudged or restarted: it wakes only for a fix-up, `RESUME`
+then the fix-up message ([`trains.md`](trains.md)).
 Never merge a commit the room hasn't REAPed.
 
 ## Re-spawning after a host loss
@@ -143,6 +146,11 @@ Before anything else, in this order:
    as `wip: restored from <ref>`, and carry on.
 4. Don't delete or push any `refs/wip/*` ref.
 ````
+
+A room that was **paused** on the lost host is clean and equal to
+`origin/ritz-task-<id>`, so it needs no hand-off and nothing re-spawns it
+while its car rides: re-spawn it (as above, with this resume message) only
+when its car needs a fix-up, then send the fix-up.
 
 Nobody in the rz loop deletes `refs/wip/<host>/*`: adele's evacuate sweep
 owns them. A room with nothing pushed and no hand-off can still replay its

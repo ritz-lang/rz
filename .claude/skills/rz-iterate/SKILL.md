@@ -78,8 +78,9 @@ Aaron shouldn't have to repeat any of these.
    every REAP, `build`, `pending`, then precheck, gate or wait as it says.
    A gate verdict that arrived: land, or fix forward.
 4. **Fill the free slots** ([`spawn.md`](spawn.md), [`hosts.md`](hosts.md)):
-   paused rooms first, then `ready` tickets for the current goal in priority
-   order, batching claims, briefings and host verbs into one call each.
+   `ready` tickets for the current goal in priority order, batching claims,
+   briefings and host verbs into one call each. Paused rooms take no slot
+   and are never resumed to fill one, only for a fix-up.
 5. **Nudge idle rooms, restart broken ones** ([`spawn.md`](spawn.md)).
 6. **Keep AGAST whole** (`/agast`, "Tree hygiene"): Triage empty, no
    orphans, no leaked claims.
