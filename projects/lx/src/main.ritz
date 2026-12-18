@@ -19,7 +19,7 @@ import lib.args { ARGV_CAP, Bind, GuestSetup, GuestUser }
 import lib.guestpath { Binds, PathBuf, guest_absolute }
 import lib.images { lx_images, lx_ps, lx_pull, lx_rm, lx_rmi, lx_run }
 import lib.etcnet { HostEntry, IslandNames }
-import lib.island { BridgePort, LxRun, island_env, parse_lx, path_in }
+import lib.island { BridgePort, LxRun, island_env, parse_lx, path_in, script_argv }
 import lib.launch { GuestEnv, Launch, guest_env, plan_launch, run_bridged, run_in_terminal }
 import lib.linuxcmd {
     LinuxError, EXIT_NOT_STARTED, LXK_PATH, ROOT_MARK, alpine_binds, guest_home,
@@ -27,6 +27,7 @@ import lib.linuxcmd {
 import lib.memplan { GUEST_BYTES_DEFAULT }
 
 import lib.rootpath { Resolved, RootPathError, resolve_file }
+import lib.shebang { parse_shebang }
 import lib.netlink { lease_dns_server }
 import lib.vmrun { GuestReport, join_bridge, run }
 
@@ -187,7 +188,7 @@ fn launch_island(run: @LxRun, root: StrView) -> Result<i32, LinuxError>
     let program: Resolved = find_program(root, @run.binds, path, start_in.view(), run.words[0])?
     # The path has no link left in it, and nothing else writes the root
     # before this guest starts: `lx run` gives each container its own.
-    let elf: String = match read_file(program.host.view())
+    let first: String = match read_file(program.host.view())
         Ok(text) => text
         Err(e) => return Err(LinuxError.Unreadable(run.words[0], e))
     let bind_views: Vec<Bind> = run.bind_views()
@@ -195,10 +196,27 @@ fn launch_island(run: @LxRun, root: StrView) -> Result<i32, LinuxError>
         cpus: run.cpus, root: root, cwd: start_in.view(), env: span_from_vec<StrView>(@env_views),
         binds: span_from_vec<Bind>(@bind_views), memory: run.memory, user: run.user, bridge: None,
     }
-    let exe: StrView = program.guest.view()
+    let lxk_text: StrView = lxk.as_view()
+    match parse_shebang(span_from_strview(first.as_view()))
+        Some(line) =>
+            let interp: Resolved = find_program(root, @run.binds, path, start_in.view(), line.interp)?
+            let elf: String = match read_file(interp.host.view())
+                Ok(text) => text
+                Err(e) => return Err(LinuxError.Unreadable(line.interp, e))
+            let argv: Vec<StrView> = script_argv(@line, program.guest.view(), words)
+            if argv.len() > ARGV_CAP
+                return Err(LinuxError.TooManyArgs(argv.len()))
+            let script_words: Span<StrView> = span_from_vec<StrView>(@argv)
+            start_island(run, lxk_text, elf.as_view(), script_words, interp.guest.view(), setup)
+        None => start_island(run, lxk_text, first.as_view(), words, program.guest.view(), setup)
+
+# Start the island's guest: on its own lx0 port when the words ask for one.
+fn start_island(
+    run: @LxRun, lxk: StrView, elf: StrView, words: [StrView], exe: StrView, setup: GuestSetup
+) -> Result<i32, LinuxError>
     match run.bridge
-        Some(port) => run_as_port(lxk.as_view(), elf.as_view(), words, exe, setup, @port)
-        None => run_in_terminal(lxk.as_view(), elf.as_view(), words, exe, @setup)
+        Some(port) => run_as_port(lxk, elf, words, exe, setup, @port)
+        None => run_in_terminal(lxk, elf, words, exe, @setup)
 
 # Run the island as its own port on netd's lx0 bridge, its resolver files
 # naming it and its peers.
