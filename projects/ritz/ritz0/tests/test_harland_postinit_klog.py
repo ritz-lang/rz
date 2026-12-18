@@ -71,13 +71,14 @@ KLOG_CONSTS = {"RING_BUFFER_SIZE"}
 POSTINIT_ENTRIES = {
     "boot_self_tests": ["vmm_self_test", "higher_half_self_test", "heap_self_test", "ipc_self_test",
                         "channel_close_self_test", "channel_debug_print", "test_elf_loader",
-                        "virtio_blk_test"],
+                        "virtio_blk_boot_tests"],
     "boot_process_tests": ["proc_create_init_self_test", "process_create_init", "kstack_call",
                            "process_destroy_init"],
     "postinit_diagnostics": ["pci_print_all_devices", "network_dhcp_ping", "virtio_blk_check"],
 }
 POSTINIT_FNS = {"vmm_self_test", "higher_half_self_test", "heap_self_test", "ipc_self_test",
-                "channel_close_self_test", "network_dhcp_ping", "virtio_blk_check"}
+                "channel_close_self_test", "network_dhcp_ping", "virtio_blk_check",
+                "virtio_blk_boot_tests"}
 
 # One marker line per moved block, as it is printed. Each must leave main.ritz
 # and appear, unchanged, in postinit.ritz.

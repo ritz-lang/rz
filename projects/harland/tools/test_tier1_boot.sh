@@ -52,8 +52,8 @@
 # counts itself in /var/boots and saves the image. The first boot must log
 # "boot 1" and the reboot "boot 2": what one boot saved, the next one loaded.
 # QEMU throttles that disk's writes to 8 KiB/s, so some take several seconds,
-# as on a loaded host: some must wait past the driver's slow mark
-# (throttled_writes) and none may time out (blk_no_timeout).
+# as on a loaded host: the virtio-blk-burst boot test's must wait past the
+# driver's slow mark (throttled_writes) and none may time out (blk_no_timeout).
 # indium's tmp_test writes, reads, lists and removes files in
 # the kernel's RAM-only /tmp on every boot, and leaves one there; the reboot
 # must find it gone ("empty after a reboot").
@@ -460,14 +460,18 @@ blk_no_timeout() {
     echo "PASS ($1): no virtio-blk request timed out"
 }
 
-# throttled_writes NAME: pass only if a write to boot NAME's throttled
-# storage disk waited past the driver's slow mark, so blk_no_timeout saw a
-# slow disk and not just a fast one.
+# throttled_writes NAME: pass only if a write of the virtio-blk-burst
+# boot test waited past the driver's slow mark, so blk_no_timeout saw a
+# slow disk and not just a fast one. The burst writes one 63.5 KiB window
+# twice, back to back: at 8 KiB/s the second waits ~7.8 s for the first to
+# drain, however slowly the guest runs. The pool's own writes cross the mark
+# only when they come close together, which a loaded host can spread out.
 throttled_writes() {
-    if grep -aqE "\[virtio-blk\] device [0-9]+: request still pending" "$WORK/$1.log"; then
+    if sed -n '/\[virtio-blk\] burst:/,/\[boot-test\] [A-Z]* virtio-blk-burst/p' "$WORK/$1.log" \
+            | grep -aqE "\[virtio-blk\] device [0-9]+: request still pending"; then
         echo "PASS ($1): a throttled storage write waited past the driver's slow mark"
     else
-        echo "FAIL ($1): no storage write waited past the driver's slow mark: the write throttle did not hold"
+        echo "FAIL ($1): no burst write waited past the driver's slow mark: the write throttle did not hold"
         return 1
     fi
 }
@@ -505,7 +509,7 @@ PY
 
 # The kernel self-tests every boot-test boot must pass (postinit.ritz's
 # boot_self_tests and boot_process_tests).
-BOOT_TESTS="boot-stack cmdline vmm random crypto fde-layout fde-xts aes-ni higher-half heap ipc channel-close ipc-cap channel-debug-print munmap mmap-failure pmm-above-4g mmap-overlap mmap-cursor mmap-driver-window mmap-demand elf-loader clock-realtime sysret nmi-gs ist-nest nmi-nest cap-device cap-revoke shm-map shm-create block-key virtio-blk-read proc-create-init proc-pty-stress kfs-reopen driver-enter driver-fault driver-preempt prof-sample simd-preempt simd-trap driver-reap drv-irq-wait drv-mmio-map drv-dma-alloc drv-dma-free console-poll sleep-wake shm-wait net-attach net-info shm-retire net-addr frame-ring spawn-pages drv-quiesce smp-user isolated-core"
+BOOT_TESTS="boot-stack cmdline vmm random crypto fde-layout fde-xts aes-ni higher-half heap ipc channel-close ipc-cap channel-debug-print munmap mmap-failure pmm-above-4g mmap-overlap mmap-cursor mmap-driver-window mmap-demand elf-loader clock-realtime sysret nmi-gs ist-nest nmi-nest cap-device cap-revoke shm-map shm-create block-key virtio-blk-read virtio-blk-burst proc-create-init proc-pty-stress kfs-reopen driver-enter driver-fault driver-preempt prof-sample simd-preempt simd-trap driver-reap drv-irq-wait drv-mmio-map drv-dma-alloc drv-dma-free console-poll sleep-wake shm-wait net-attach net-info shm-retire net-addr frame-ring spawn-pages drv-quiesce smp-user isolated-core"
 # boot_tests_passed NAME: pass only if the kernel's boot-test summary is in
 # the log (before any ring dump, which repeats it) with 0 failed, no test
 # logged FAIL, and every BOOT_TESTS name logged PASS.
@@ -1338,8 +1342,8 @@ EOF
     qemu-img create -q -f qcow2 -o size=64M "$WORK/storage.qcow2" \
         || { echo "FAIL: qemu-img create failed"; exit 1; }
     # Writes throttled to 8 KiB/s: QEMU holds a write until the bytes before
-    # it have drained. A lone 4 KiB block costs ~0.5 s; the pool's combined
-    # runs (up to the 63.5 KiB virtio window) wait past the driver's 2 s
+    # it have drained. A lone 4 KiB block costs ~0.5 s; the virtio-blk-burst
+    # boot test's second 63.5 KiB write waits ~7.8 s, past the driver's 2 s
     # slow mark, which throttled_writes needs.
     STORAGE=(-drive "file=$WORK/storage.qcow2,format=qcow2,if=none,id=storage,throttling.bps-write=8192"
              -device "virtio-blk-pci,drive=storage")
