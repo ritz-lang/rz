@@ -503,23 +503,23 @@ impl App<Msg> for Launcher
     # A card a quarter of the way down: the field over the hits.
     fn view(self: @Launcher) -> Node<Msg>
         let shown: Window = rows_around(self.hits.len(), self.active, VISIBLE_ROWS)
-        column<Msg>().align(Align.Center)
-            spacer<Msg>(1.0)
-            column<Msg>()
+        column().align(Align.Center)
+            spacer(1.0)
+            column()
                 .width(Length.Px(PANEL_WIDTH))
                 .surface(Surface.Overlay)
                 .pad(Space.M)
                 .gap(Space.S)
                 .on_key(panel_keys)
                 .on_outside(Msg.Dismiss)
-                text_field<Msg>(self.query.as_view(), on_query)
+                text_field(self.query.as_view(), on_query)
                     .placeholder(HINT)
                     .max_len(MAX_QUERY)
                     .autofocus()
                     .label("Run")
                 for i in shown.first..(shown.first + shown.count)
                     hit_row(@self.hits[i], i, i == self.active)
-            spacer<Msg>(3.0)
+            spacer(3.0)
 
     fn update(self: @&Launcher, msg: Msg) -> Effect
         match msg
@@ -531,13 +531,13 @@ impl App<Msg> for Launcher
             Dismiss => Effect.Close
 
 fn hit_row(hit: @LaunchItem, index: i64, active: bool) -> Node<Msg>
-    row<Msg>()
+    row()
         .key(index).role(Role.Choice).label(hit.label())
         .gap(Space.M).pad(Space.S)
         .selected(active)
         .on_click(Msg.Choose(index))
-        text<Msg>(hit.label()).grow(1.0)
-        text<Msg>(hit.command()).tone(Tone.Muted)
+        text(hit.label()).grow(1.0)
+        text(hit.command()).tone(Tone.Muted)
 ```
 
 What changed in the API against the sketch this section first held, because
@@ -670,9 +670,9 @@ draw into after each update (`paint_canvases`; prism's `step_canvases`). Only
 the boxes the app marks become damage (`PaintOp.Canvas`), so a frame that
 marks nothing on a canvas never repaints it, and one that marks nothing at all
 commits nothing. `TestUi` lends its canvases too (`canvas`, `canvas_mut`,
-`paint_test_canvases`) and renders to a surface a test can read. `text_page` is a leaf for an app that sets its own text, as an editor does: runs, each with its pen position, baseline, size and look (bold, italic, underline), and marks such as a caret over them (`PaintOp.Page`, `iris.core.page`). A key pressed with Ctrl and a letter reaches an app as `Key.Ctrl` of the lower-case letter. One difference from §4 remains until the language catches up: a builder
-names its message type, `column<Msg>()`, `text<Msg>(..)`, because a generic
-call's type parameter is not yet inferred from the expected type.
+`paint_test_canvases`) and renders to a surface a test can read. `text_page` is a leaf for an app that sets its own text, as an editor does: runs, each with its pen position, baseline, size and look (bold, italic, underline), and marks such as a caret over them (`PaintOp.Page`, `iris.core.page`). A key pressed with Ctrl and a letter reaches an app as `Key.Ctrl` of the lower-case letter. A builder takes its message type from where it goes (LANGUAGE_SPEC §4.4,
+the expected type): a view's tail, a child line, a typed `let`, through a
+modifier chain. Only a node in no such slot names it, `text<Msg>("x").canvas_id()`.
 
 The runner on a prismd surface through `DisplayPort` is prism's
 `apphost/run.ritz`: it lays an app out at each size prismd configures,
