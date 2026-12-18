@@ -26,11 +26,17 @@
 import driver_abi.frame_ring { FRAME_MAX }
 import driver_abi.link { NetInfo, ETH_HEADER_LEN }
 import driver_abi.spsc { FrameBytes }
+import netstack.checksum { inet_finish }
 import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, MacAddr, ipv6_all_nodes_mac }
 import ritzlib.span
 
 # Frames each way: a frame ring's worth.
 pub const LOOP_CAP: u32 = 256
+
+# One buffer a TSO frame is built in. The per-slot arrays are FRAME_MAX,
+# which several TCP segments do not fit. Token JUMBO_TOKEN names it.
+pub const LOOP_JUMBO: u64 = 32768
+pub const JUMBO_TOKEN: u32 = LOOP_CAP
 
 # What one TX buffer holds.
 pub enum LoopBuf
@@ -96,6 +102,15 @@ pub struct LoopNic
     # The wire takes every sent frame at the next irq_arm (one-shot).
     complete_at_arm: bool
     due: bool
+    # One buffer large enough for a TSO frame. Handed out only while
+    # tso_bytes is set; the frame slots stay FRAME_MAX.
+    jumbo: [LOOP_JUMBO]u8
+    jumbo_state: LoopBuf
+    jumbo_len: u32
+    # What tx_tso_bytes reports. 0: tx_buffer does not hand out `jumbo`.
+    tso_bytes: i64
+    # gso_size of the last segmented frame accepted. 0 until one is.
+    tso_gso_size: u16
 
 impl LoopNic
     # An empty NIC with `info` as its link record and `tx_limit` TX buffers.
@@ -136,6 +151,10 @@ impl LoopNic
         self.at_arm_len = 0
         self.complete_at_arm = false
         self.due = false
+        self.jumbo_state = LoopBuf.Free
+        self.jumbo_len = 0
+        self.tso_bytes = 0
+        self.tso_gso_size = 0
 
     # A device RX ring of `n` buffers, 1..=LOOP_CAP; anything else is
     # LOOP_CAP.
@@ -188,6 +207,9 @@ impl LoopNic
         let b: u32 = self.wire[self.wire_head]
         self.wire_head = (self.wire_head + 1) % LOOP_CAP
         self.wire_count = self.wire_count - 1
+        if b == JUMBO_TOKEN
+            self.jumbo_state = LoopBuf.Free
+            return Some(span_from_ptr<u8>(@self.jumbo[0], self.jumbo_len as i64))
         self.tx_state[b] = LoopBuf.Free
         Some(span_from_ptr<u8>(@self.tx[b][0], self.tx_lens[b] as i64))
 
@@ -227,8 +249,12 @@ impl LoopNic
             self.rx_unposted = self.rx_unposted + 1
 
     # `f` on the wire, or its buffer free again when it does not start at
-    # the buffer or is shorter than an Ethernet header.
+    # the buffer or is shorter than an Ethernet header. A segmented frame
+    # uses the jumbo buffer; a frame slot cannot hold it.
     fn tx_post(self: @&LoopNic, f: TxFrame)
+        if f.token == JUMBO_TOKEN
+            self.tx_post_jumbo(f)
+            return
         if f.token >= self.tx_limit or self.tx_state[f.token] != LoopBuf.Held
             return
         let len: i64 = f.bytes.len
@@ -240,10 +266,38 @@ impl LoopNic
             return
         self.tx_state[f.token] = LoopBuf.Wire
         self.tx_lens[f.token] = len as u32
+        self.offload(f)
         self.wire[(self.wire_head + self.wire_count) % LOOP_CAP] = f.token
         self.wire_count = self.wire_count + 1
         self.submitted = self.submitted + 1
         self.due = true
+
+    fn tx_post_jumbo(self: @&LoopNic, f: TxFrame)
+        if self.jumbo_state != LoopBuf.Held
+            return
+        let len: i64 = f.bytes.len
+        let start: u64 = @self.jumbo[0] as u64
+        let runt: bool = len < ETH_HEADER_LEN as i64
+        if f.bytes.ptr as u64 != start or runt or len as u64 > LOOP_JUMBO
+            self.jumbo_state = LoopBuf.Free
+            self.refused = self.refused + 1
+            return
+        self.jumbo_state = LoopBuf.Wire
+        self.jumbo_len = len as u32
+        self.offload(f)
+        self.wire[(self.wire_head + self.wire_count) % LOOP_CAP] = JUMBO_TOKEN
+        self.wire_count = self.wire_count + 1
+        self.submitted = self.submitted + 1
+        self.due = true
+
+    # What a device does to a frame on its way out: notes the segment size
+    # it was told, and finishes a TCP checksum left partial (NEEDS_CSUM).
+    fn offload(self: @&LoopNic, f: TxFrame)
+        if f.gso_size != 0
+            self.tso_gso_size = f.gso_size
+        let start: i64 = f.csum_start as i64
+        if start != 0 and start < f.bytes.len
+            inet_finish(f.bytes[start..f.bytes.len], f.csum_off as i64)
 
 impl Queue for LoopNic
     fn rx_burst(self: @&LoopNic, frames: [RxFrame]) -> i64
@@ -265,6 +319,10 @@ impl Queue for LoopNic
             self.rx_free(f)
 
     fn tx_buffer(self: @&LoopNic) -> Option<TxFrame>
+        if self.tso_bytes > 0 and self.jumbo_state == LoopBuf.Free
+            self.jumbo_state = LoopBuf.Held
+            let bytes: [u8] = span_from_ptr<u8>(@self.jumbo[0], LOOP_JUMBO as i64)
+            return Some(TxFrame { bytes: bytes, token: JUMBO_TOKEN, csum_start: 0, csum_off: 0 })
         for k in 0..self.tx_limit
             let b: u32 = (self.tx_next + k) % self.tx_limit
             if self.tx_state[b] == LoopBuf.Free
@@ -281,9 +339,15 @@ impl Queue for LoopNic
         for b in 0..self.tx_limit
             if self.tx_state[b] == LoopBuf.Free
                 n += 1
+        if self.tso_bytes > 0 and self.jumbo_state == LoopBuf.Free
+            n += 1
         n
 
     fn tx_return(self: @&LoopNic, frame: TxFrame)
+        if frame.token == JUMBO_TOKEN
+            if self.jumbo_state == LoopBuf.Held
+                self.jumbo_state = LoopBuf.Free
+            return
         if frame.token < self.tx_limit and self.tx_state[frame.token] == LoopBuf.Held
             self.tx_state[frame.token] = LoopBuf.Free
 
@@ -294,10 +358,15 @@ impl Queue for LoopNic
         for f in frames
             self.tx_post(f)
 
-    # Loopback delivers the bytes unchanged, so the frame carries its own
-    # checksum. There is no device to finish one.
+    # Offered together with TSO, as virtio offers HOST_TSO4 only with
+    # CSUM; the frame's checksum is finished before it reaches the wire.
+    # Otherwise the frame carries its own.
     fn tx_csum_offload(self: @LoopNic) -> bool
-        false
+        self.tso_bytes > 0
+
+    # The payload cap a test set. 0 until then: one segment, frame slots.
+    fn tx_tso_bytes(self: @LoopNic) -> i64
+        self.tso_bytes
 
     fn kick(self: @&LoopNic)
         if self.rx_unposted > 0
