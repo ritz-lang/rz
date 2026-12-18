@@ -124,7 +124,7 @@ editor at the prompt is rzsh's. Every key goes to the master: Up/Down
 (`ESC [ C` / `ESC [ D`) move the caret through the line while Home/End
 (`ESC [ H` / `ESC [ F`) reach its ends, so a byte typed or backspaced in the
 middle edits there and Delete removes the byte at the caret. Prism reads
-only the scrollback keys from the same bytes (`session/desk.ritz`): the
+only the scrollback keys from the same bytes (`input/keyboard.ritz`): the
 Shift forms `ESC [ 5 ; 2 ~`, `ESC [ 6 ; 2 ~`, `ESC [ 1 ; 2 H` and
 `ESC [ 1 ; 2 F` move the emulator's viewport. The plain Home/End are the
 editor's, not the viewport's. While a program runs, the shell hands it the
