@@ -8,6 +8,11 @@
 # dependent still starts after a dependency failed, because rz0's sweep builds
 # every project and reports each failure rather than skipping ahead.
 #
+# Of the ready units, `start` takes the one with the longest path of work
+# still behind it: its own cost plus the costliest chain of units waiting on
+# it. A sweep is as long as its longest chain, so that chain must not start
+# last. Without costs every rank is 0 and units start in plan order.
+#
 # `Printer` is the other half: units finish in any order, but their output is
 # released in project order, so a log is identical for -j1 and -jN.
 
@@ -31,15 +36,22 @@ pub struct Scheduler
     waiting: Vec<i64>         # unfinished dependencies per unit
     state: Vec<i32>           # STATE_*
     exits: Vec<i32>           # finish() exit code per unit
-    ready: Vec<i64>           # units whose dependencies have finished, ascending
+    ready: Vec<i64>           # units whose dependencies have finished, best first
+    rank: Vec<i64>            # the cost of the longest path from each unit on
     jobs: i64
     running: i64
     done: i64
 
-# Insert `unit` into the ascending `ready` queue.
-fn ready_insert(ready: @&Vec<i64>, unit: i64)
+# Whether `a` starts before `b`: the higher rank, then the lower unit.
+fn ahead(rank: @Vec<i64>, a: i64, b: i64) -> bool
+    let ra: i64 = rank.get(a)
+    let rb: i64 = rank.get(b)
+    ra > rb or (ra == rb and a < b)
+
+# Insert `unit` into the `ready` queue, which is ordered by `ahead`.
+fn ready_insert(ready: @&Vec<i64>, rank: @Vec<i64>, unit: i64)
     var pos: i64 = 0
-    while pos < ready.len() and ready.get(pos) < unit
+    while pos < ready.len() and ahead(rank, ready.get(pos), unit)
         pos += 1
     ready.push(0)
     var i: i64 = ready.len() - 1
@@ -48,7 +60,7 @@ fn ready_insert(ready: @&Vec<i64>, unit: i64)
         i -= 1
     ready.set(pos, unit)
 
-# The ready queue's lowest unit, removed.
+# The ready queue's first unit, removed.
 fn ready_take_first(ready: @&Vec<i64>) -> i64
     let first: i64 = ready.get(0)
     var i: i64 = 0
@@ -59,8 +71,49 @@ fn ready_take_first(ready: @&Vec<i64>) -> i64
     first
 
 # A scheduler over `n` units and their dependency `edges`, running at most
-# `jobs` at once. Every unit with no dependencies starts ready.
+# `jobs` at once, in plan order. Every unit with no dependencies starts ready.
 pub fn scheduler_new(n: i64, edges: Vec<Edge>, jobs: i64) -> Scheduler
+    var zero: Vec<i64> = vec_new<i64>()
+    for i in 0..n
+        zero.push(0)
+    scheduler_with_costs(n, edges, jobs, zero)
+
+# Each unit's rank: its cost plus the highest rank among the units that
+# depend on it. A unit on a cycle is ranked by its own cost.
+fn path_ranks(n: i64, edges: @Vec<Edge>, costs: @Vec<i64>) -> Vec<i64>
+    var dependents: Vec<i64> = vec_new<i64>()      # unranked dependents per unit
+    var behind: Vec<i64> = vec_new<i64>()          # the best rank depending on it
+    var rank: Vec<i64> = vec_new<i64>()
+    for i in 0..n
+        dependents.push(0)
+        behind.push(0)
+        rank.push(costs.get(i))
+    for k in 0..edges.len()
+        let e: Edge = edges.get(k)
+        dependents.set(e.to, dependents.get(e.to) + 1)
+    var todo: Vec<i64> = vec_new<i64>()
+    for i in 0..n
+        if dependents.get(i) == 0
+            todo.push(i)
+    while todo.len() > 0
+        let unit: i64 = todo.pop()
+        rank.set(unit, costs.get(unit) + behind.get(unit))
+        for k in 0..edges.len()
+            let e: Edge = edges.get(k)
+            if e.from == unit
+                if rank.get(unit) > behind.get(e.to)
+                    behind.set(e.to, rank.get(unit))
+                let left: i64 = dependents.get(e.to) - 1
+                dependents.set(e.to, left)
+                if left == 0
+                    todo.push(e.to)
+    rank
+
+# `scheduler_new`, starting first the ready unit with the costliest path of
+# units behind it, `costs[i]` being unit i's expected cost (every cost in the
+# same unit of time); equal ranks start in plan order.
+pub fn scheduler_with_costs(n: i64, edges: Vec<Edge>, jobs: i64, costs: Vec<i64>) -> Scheduler
+    let rank: Vec<i64> = path_ranks(n, @edges, @costs)
     var state: Vec<i32> = vec_new<i32>()
     var exits: Vec<i32> = vec_new<i32>()
     var waiting: Vec<i64> = vec_new<i64>()
@@ -74,10 +127,10 @@ pub fn scheduler_new(n: i64, edges: Vec<Edge>, jobs: i64) -> Scheduler
     var ready: Vec<i64> = vec_new<i64>()
     for i in 0..n
         if waiting.get(i) == 0
-            ready.push(i)
+            ready_insert(@&ready, @rank, i)
     Scheduler {
         n: n, edges: edges, waiting: waiting, state: state, exits: exits,
-        ready: ready, jobs: jobs, running: 0, done: 0,
+        ready: ready, rank: rank, jobs: jobs, running: 0, done: 0,
     }
 
 impl Scheduler
@@ -89,7 +142,7 @@ impl Scheduler
     pub fn is_running(self: @Scheduler, i: i64) -> bool
         self.state.get(i) == STATE_RUNNING
 
-    # The next unit to start: the lowest-numbered ready unit, if a worker slot
+    # The next unit to start: the ready unit ranked first, if a worker slot
     # is free. Marks it running. None when nothing may start right now.
     pub fn start(self: @&Scheduler) -> Option<i64>
         if self.running >= self.jobs
@@ -119,7 +172,7 @@ impl Scheduler
                 let left: i64 = self.waiting.get(e.from) - 1
                 self.waiting.set(e.from, left)
                 if left == 0 and self.state.get(e.from) == STATE_PENDING
-                    ready_insert(@&self.ready, e.from)
+                    ready_insert(@&self.ready, @self.rank, e.from)
 
     # Whether every unit has finished.
     pub fn all_done(self: @Scheduler) -> bool
