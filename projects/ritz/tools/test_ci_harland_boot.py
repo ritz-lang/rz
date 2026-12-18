@@ -329,7 +329,7 @@ SMP_WAKE_OK = "[smp-user] cross-CPU wake OK: woken on cpu 3 by cpu 0, on cpu 0 b
 # stayed under 10% (/sys/cpu/<n>/busy_ns; SMP_USER.md §6, test (d)).
 SMP_CPUTIME_OK = "[smp-user] cpu time OK: cpu 3 busy 100%, idle cpu 1 busy 0%\n"
 SMP_CLOCK_OK = "[smp-user] clock OK: cpu 3 monotonic forwarded 0, realtime forwarded 0\n"
-SMP_FS_OK = "[smp-user] fs OK: cpu 3 lstat forwarded 0, read forwarded 0\n"
+SMP_FS_OK = "[smp-user] fs OK: cpu 3 lstat forwarded 0, read forwarded 0, close forwarded 0\n"
 # A thread pinned to the isolated cpu 1 took no tick and no interrupt in 10 s,
 # while two sharing cpu 3 preempted each other (docs/NETWORK_FASTPATH.md F5).
 ISOLATED_OK = ("[isolated-core] OK: cpu 1 max gap 40 us, 0 long; shared cpu 3 max gap 10050 us,"

@@ -30,15 +30,17 @@
 # (OP_CLOCK, RSI seconds, RDX nanoseconds), exiting 0 when both reads
 # succeed. RSI 1 reads CLOCK_REALTIME once and reports it the same way.
 #
-# MODE_FS: Lstats /tmp/smp-fs four times, then Reads the open file four
-# times. A read of zero (EOF) is success. Exits 0 when open, every lstat
-# and every read succeeded.
+# MODE_FS: Lstats /tmp/smp-fs four times, Reads the open file four times,
+# Closes it, then asks for the file's refcount on the BSP (OP_FS_HOLDS on
+# SmpUser). A read of zero (EOF) is success. Exits 0 when open, every
+# lstat, every read, the close and the forwarded call succeeded.
 #
 # syscall_entry.s restores the callee-saved registers, so rbx, rbp and
 # r12-r15 survive every syscall.
 
 .equ SYS_READ,            0x101
 .equ SYS_OPEN,            0x103
+.equ SYS_CLOSE,           0x104
 .equ SYS_EXIT,            0x201
 .equ SYS_LSTAT,           0x11B
 .equ SYS_CLOCK_GETTIME,   0x502
@@ -60,6 +62,7 @@
 .equ OP_JITTER_LONG,      10
 .equ OP_JITTER_REPORT,    11
 .equ OP_CLOCK,            12
+.equ OP_FS_HOLDS,         13
 .equ MODE_COUNT,          1
 .equ MODE_WAKE,           3
 .equ MODE_SPIN,           4
@@ -311,7 +314,8 @@ smp_user_stub_start:
 .Lsmp_clock_read_ret:
     ret
 
-# Four Lstats of /tmp/smp-fs, then four Reads of that open file.
+# Four Lstats of /tmp/smp-fs, four Reads of that open file, its Close, then
+# OP_FS_HOLDS on the BSP.
 # The path lives in this image: call/pop, so the copy stays position-independent.
 .Lsmp_fs:
     call .Lsmp_fs_path
@@ -354,6 +358,16 @@ smp_user_stub_start:
     js .Lsmp_fs_bad
     decq %r13
     jnz .Lsmp_fs_read
+    movl $SYS_CLOSE, %eax
+    movl %r12d, %edi
+    syscall
+    testq %rax, %rax
+    jnz .Lsmp_fs_bad
+    movl $SYS_SMP_USER, %eax
+    movl $OP_FS_HOLDS, %edi
+    syscall
+    testq %rax, %rax
+    jnz .Lsmp_fs_bad
     xorl %r14d, %r14d
     jmp .Lsmp_user_exit
 .Lsmp_fs_bad:

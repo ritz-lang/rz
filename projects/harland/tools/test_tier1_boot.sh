@@ -1130,8 +1130,9 @@ tlb_owner_unmap() {
 # ClockGettime on cpu K forwards nothing, CLOCK_MONOTONIC or
 # CLOCK_REALTIME: "[smp-user] clock OK: cpu K monotonic forwarded 0,
 # realtime forwarded 0". An AP's four cache-hit Lstats and four
-# Reads of an open file forward nothing: "[smp-user] fs OK: cpu K lstat
-# forwarded 0, read forwarded 0".
+# Reads of an open file and its Close forward nothing, and the close's
+# hold is released by the next forwarded call: "[smp-user] fs OK: cpu K
+# lstat forwarded 0, read forwarded 0, close forwarded 0".
 # With three CPUs or more the boot isolates cpu ISOLATE_CPU, and a thread
 # pinned there must have taken no timer tick and no interrupt in 10 s, while
 # two sharing the last AP preempted each other: "[isolated-core] OK: cpu 1 max gap
@@ -1189,8 +1190,8 @@ smp_user() {
         echo "FAIL ($1): no clock verdict for cpu $last (got: ${clock:-none})"
         return 1
     fi
-    fs="$(grep -aoE '\[smp-user\] fs OK: cpu [0-9]+ lstat forwarded 0, read forwarded 0' "$WORK/$1.log" | head -1 | tr -d '\r')"
-    if [ "$fs" != "[smp-user] fs OK: cpu $last lstat forwarded 0, read forwarded 0" ]; then
+    fs="$(grep -aoE '\[smp-user\] fs OK: cpu [0-9]+ lstat forwarded 0, read forwarded 0, close forwarded 0' "$WORK/$1.log" | head -1 | tr -d '\r')"
+    if [ "$fs" != "[smp-user] fs OK: cpu $last lstat forwarded 0, read forwarded 0, close forwarded 0" ]; then
         smp_user_lines "$1" | head -8
         echo "FAIL ($1): no fs verdict for cpu $last (got: ${fs:-none})"
         return 1
