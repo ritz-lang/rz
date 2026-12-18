@@ -106,8 +106,13 @@ a pixel size per block kind. Coordinates are iris.core's logical pixels.
 
 ## The editor
 
-`richtext FILE` (`src/main.ritz`) edits a Markdown file in a window on
-Prism; FILE need not exist yet. `richtext.app` is the app: a toolbar (B,
+`richtext [FILE]` (`src/main.ritz`) edits a Markdown file in a window on
+Prism; FILE need not exist yet. With no FILE (the launcher's Rich Text) the
+document is untitled: the first Ctrl+S writes `$HOME/Documents/Untitled.md`,
+or `Untitled-2.md`, ... when that is taken, making `Documents/` if it is
+missing, and the status line names that file from then on. Prism's registry
+offers richtext for `.md` in Open with (Ctrl+Enter); buddhafinger stays the
+default. `richtext.app` is the app: a toolbar (B,
 I, U, H1-H3, bulleted and numbered list, Save) over a page that shows the
 document as `richtext.layout` sets it at a fixed page width, and a status
 line saying whether the file is saved.
