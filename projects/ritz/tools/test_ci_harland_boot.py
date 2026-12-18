@@ -328,7 +328,7 @@ SMP_WAKE_OK = "[smp-user] cross-CPU wake OK: woken on cpu 3 by cpu 0, on cpu 0 b
 # A spinner kept the last AP over 90% busy for a second while a quiet AP
 # stayed under 10% (/sys/cpu/<n>/busy_ns; SMP_USER.md §6, test (d)).
 SMP_CPUTIME_OK = "[smp-user] cpu time OK: cpu 3 busy 100%, idle cpu 1 busy 0%\n"
-SMP_CLOCK_OK = "[smp-user] clock OK: cpu 3 monotonic forwarded 0, realtime forwarded 1\n"
+SMP_CLOCK_OK = "[smp-user] clock OK: cpu 3 monotonic forwarded 0, realtime forwarded 0\n"
 SMP_FS_OK = "[smp-user] fs OK: cpu 3 lstat forwarded 0, read forwarded 0\n"
 # A thread pinned to the isolated cpu 1 took no tick and no interrupt in 10 s,
 # while two sharing cpu 3 preempted each other (docs/NETWORK_FASTPATH.md F5).
@@ -914,7 +914,7 @@ def test_a_spinning_ap_must_read_busy_and_a_quiet_one_idle(tree, line, verdict):
     "ok, line, verdict",
     [
         (SMP_CLOCK_OK, "", "no clock verdict for cpu 3 (got: none)"),
-        (SMP_CLOCK_OK, SMP_CLOCK_OK.replace("realtime forwarded 1", "realtime forwarded 0"),
+        (SMP_CLOCK_OK, SMP_CLOCK_OK.replace("realtime forwarded 0", "realtime forwarded 1"),
          "no clock verdict for cpu 3"),
         (SMP_FS_OK, "", "no fs verdict for cpu 3 (got: none)"),
         (SMP_FS_OK, SMP_FS_OK.replace("cpu 3", "cpu 2"), "no fs verdict for cpu 3"),

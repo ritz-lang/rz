@@ -1127,9 +1127,9 @@ tlb_owner_unmap() {
 # cpu K". Test (d): a spinner on cpu K kept it over 90% busy for a second
 # (/sys/cpu/K/busy_ns), and with a third CPU an AP with nothing on it stayed
 # under 10%: "[smp-user] cpu time OK: cpu K busy B%, idle cpu J busy I%".
-# ClockGettime of CLOCK_MONOTONIC on cpu K forwards nothing, and one
-# CLOCK_REALTIME there forwards once: "[smp-user] clock OK: cpu K monotonic
-# forwarded 0, realtime forwarded 1". An AP's four cache-hit Lstats and four
+# ClockGettime on cpu K forwards nothing, CLOCK_MONOTONIC or
+# CLOCK_REALTIME: "[smp-user] clock OK: cpu K monotonic forwarded 0,
+# realtime forwarded 0". An AP's four cache-hit Lstats and four
 # Reads of an open file forward nothing: "[smp-user] fs OK: cpu K lstat
 # forwarded 0, read forwarded 0".
 # With three CPUs or more the boot isolates cpu ISOLATE_CPU, and a thread
@@ -1183,8 +1183,8 @@ smp_user() {
         echo "FAIL ($1): no busy/idle verdict for cpu $last (got: ${cputime:-none})"
         return 1
     fi
-    clock="$(grep -aoE '\[smp-user\] clock OK: cpu [0-9]+ monotonic forwarded 0, realtime forwarded 1' "$WORK/$1.log" | head -1 | tr -d '\r')"
-    if [ "$clock" != "[smp-user] clock OK: cpu $last monotonic forwarded 0, realtime forwarded 1" ]; then
+    clock="$(grep -aoE '\[smp-user\] clock OK: cpu [0-9]+ monotonic forwarded 0, realtime forwarded 0' "$WORK/$1.log" | head -1 | tr -d '\r')"
+    if [ "$clock" != "[smp-user] clock OK: cpu $last monotonic forwarded 0, realtime forwarded 0" ]; then
         smp_user_lines "$1" | head -8
         echo "FAIL ($1): no clock verdict for cpu $last (got: ${clock:-none})"
         return 1

@@ -52,14 +52,15 @@
 #   [smp-user] single CPU: pinned spawn ran on the BSP
 #     no AP started: place_pinned falls back to the BSP, and the spawn runs
 #     there (SMP_USER.md §5).
-#   [smp-user] clock OK: cpu K monotonic forwarded 0, realtime forwarded 1
+#   [smp-user] clock OK: cpu K monotonic forwarded 0, realtime forwarded 0
 #     the stub's MODE_CLOCK. A process on the BSP and one on AP K each read
 #     CLOCK_MONOTONIC twice. Neither read is earlier than the kernel's read
 #     before the spawns, the second is not earlier than the first, and the
 #     kernel's read after both have exited is not earlier than either.
 #     ClockGettime's forwarded count does not move, and the AP process
-#     forwarded only its exit. Then the AP reads CLOCK_REALTIME once, and
-#     that count moves by one: the wall-clock pair stays on the BSP.
+#     forwarded only its exit. Then the AP reads CLOCK_REALTIME once: that
+#     count still does not move, and the sample lies between the kernel's
+#     wall-clock reads before the spawn and after its exit.
 #   [smp-user] fs OK: cpu K lstat forwarded 0, read forwarded 0
 #     the stub's MODE_FS. The kernel plants /tmp/smp-fs first (kfs_write,
 #     not a syscall). A process on AP K opens it, Lstats it four times and
@@ -113,6 +114,7 @@ import syscall.runtime.process { process_spawn_image_on, process_spawn_image_ns,
 import fs.kfs { kfs_get, kfs_write }
 import syscall.numbers { Syscall }
 import proc.forwards { forwards_of_process }
+import drivers.rtc { realtime_ns_now }
 import fs.sysdata { SysSnapshot, sys_snapshot }
 import mm.heap { kfree }
 
@@ -140,7 +142,7 @@ const MODE_WHERE: u64 = 2    # only the two WHEREs
 const MODE_WAKE: u64 = 3     # test (b): RSI the role
 const MODE_SPIN: u64 = 4     # test (d): OP_SPIN until told to stop
 const MODE_JITTER: u64 = 5   # isolated core: RSI the TSC deadline to read until
-const MODE_CLOCK: u64 = 6    # RSI 0: two monotonic reads; RSI 1: one realtime read
+const MODE_CLOCK: u64 = 6    # RSI 0: two monotonic reads; RSI 1: one realtime read, each reported
 const MODE_FS: u64 = 7        # four Lstats of /tmp/smp-fs, then four Reads
 
 # A timespec second that still fits a u64 nanosecond count with any fraction.
@@ -218,8 +220,8 @@ var jitter_long: [64]u64
 # reading, and the interrupts taken while its threads read.
 var jitter_irqs_from: [64]u64
 var jitter_irqs: [64]u64
-# MODE_CLOCK, each CPU's own: the two monotonic samples it reported, and
-# how many of them have arrived.
+# MODE_CLOCK, each CPU's own: the samples it reported (two monotonic, or
+# one realtime), and how many of them have arrived.
 var clock_first: [64]u64
 var clock_second: [64]u64
 var clock_n: [64]u32
@@ -313,7 +315,7 @@ pub fn sys_smp_user_local_handler(op: u64, a2: u64, a3: u64, a4: u64) -> i64
         return wake_op(op, a2 as i32)
     Errno.Inval as i64
 
-# One monotonic sample from the CPU that read it. The second is not stored
+# One clock sample from the CPU that read it. The second is not stored
 # until the first is, so the two stay ordered.
 fn clock_stamp(cpu: i32, sec: u64, nsec: u64) -> i64
     if cpu < 0 or cpu >= MAX_CPUS
@@ -714,7 +716,8 @@ fn clock_ordered(cpu: i32, t0: u64, t1: u64) -> bool
     true
 
 # CLOCK_MONOTONIC on an AP does not forward and stays monotonic across the
-# BSP's reads around it. CLOCK_REALTIME on an AP still forwards once.
+# BSP's reads around it. Nor does CLOCK_REALTIME, and it reads the BSP's
+# wall clock.
 fn clock_local(ap: i32) -> bool
     clock_n[PROC_BSP_CPU] = 0
     clock_n[ap] = 0
@@ -748,22 +751,34 @@ fn clock_local(ap: i32) -> bool
         return false
     if not clock_ordered(ap, t0, t1)
         return false
+    clock_n[ap] = 0
+    let r0: u64 = match realtime_ns_now()
+        Some(ns) => ns
+        None => return fail("the wall clock is not set")
     sched_start(proc_current_slot())
     let real_pid: u64 = spawn_clock(ap, 1)
     var real_status: i64 = -1
     if real_pid != 0
         real_status = process_wait(real_pid as i32)
     sched_stop()
+    let r1: u64 = match realtime_ns_now()
+        Some(ns) => ns
+        None => return fail("the wall clock is not set")
     let real_after: u64 = match clock_forwarded()
         Some(n) => n
         None => return fail("ClockGettime's forwarded count did not read")
     if real_pid == 0 or real_status != 0
         return fail("the realtime clock read did not run")
-    if real_after != after + 1
-        return fail("CLOCK_REALTIME on an AP was not forwarded once")
+    if real_after != after
+        return fail("an AP CLOCK_REALTIME was forwarded")
+    if clock_n[ap] != 1
+        return fail("the AP did not report its realtime read")
+    let wall: u64 = clock_first[ap]
+    if wall < r0 or wall > r1
+        return fail("the AP's realtime read is not the BSP's wall clock")
     klog("[smp-user] clock OK: cpu ")
     klog_dec(ap as i64)
-    klog(" monotonic forwarded 0, realtime forwarded 1\n")
+    klog(" monotonic forwarded 0, realtime forwarded 0\n")
     true
 
 # /tmp/smp-fs, planted by the kernel so the plant itself is not a syscall.

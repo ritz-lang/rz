@@ -88,10 +88,10 @@ fn main() -> i32
         return 22
     if not fields_valid(1970, 1, 1, 0, 0, 0) or fields_valid(1969, 12, 31, 23, 59, 59)
         return 23
-    # base pair arithmetic: realtime = base + (now - monotonic base)
-    if wall_clock_ns(1000000000, 500, 1500) != 1000001000
+    # one offset word: realtime = now + (base - monotonic base), modulo 2^64
+    if wall_clock_at(wall_clock_offset(1000000000, 500), 1500) != 1000001000
         return 24
-    if wall_clock_ns(2000000000, 1000, 1000) != 2000000000
+    if wall_clock_at(wall_clock_offset(2000000000, 1000), 1000) != 2000000000
         return 25
     0
 """
@@ -104,7 +104,7 @@ CLAIMS = {1: "BCD decode", 2: "BCD vs binary decode", 3: "binary decode",
           16: "2000-02-29 epoch", 17: "2038 boundary epoch", 18: "2024 epoch",
           19: "1970 epoch", 20: "leap-day validity", 21: "date validity",
           22: "minute/second validity", 23: "year range",
-          24: "wall clock from the base pair", 25: "wall clock at the base"}
+          24: "wall clock from the offset word", 25: "wall clock at the base"}
 
 
 @pytest.mark.integration
@@ -146,7 +146,8 @@ def test_cmos_calc_is_host_compilable():
     calc = _code(RTC_CALC)
     assert not re.search(r"^import\b", calc, re.M), "cmos_calc.ritz must stay import-free (host-compiled)"
     for fn in ("bcd_to_bin", "decode_value", "hour_24", "is_leap", "days_in_month",
-               "days_from_civil", "unix_seconds", "fields_valid", "wall_clock_ns"):
+               "days_from_civil", "unix_seconds", "fields_valid", "wall_clock_offset",
+               "wall_clock_at"):
         assert re.search(rf"^pub fn {fn}\(", calc, re.M), f"cmos_calc.ritz doesn't export {fn}"
 
 
