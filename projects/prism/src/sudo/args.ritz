@@ -1,0 +1,172 @@
+# sudo/args: the one capability `sudo` asks for, and the command it runs
+# holding it, from its command line (docs/ELEVATION.md §6).
+#
+#     sudo KIND [--for SECONDS] [--] COMMAND [ARG...]
+#
+# KIND is one of `--ns PATH [--rw]`, `--power`, `--clock`, `--resolver`,
+# `--service NAME` or `--kill PID`. The rights are the kind's (§7.1):
+# reading and listing a namespace subtree, every namespace right with
+# `--rw`, writing for power, the clock and the resolver, starting and
+# stopping for a service, ending for a process. The lease is Once (until
+# the command exits) unless `--for` names one in seconds. Options end at
+# the command: its own flags are its own.
+
+import ritzlib.argspec { ARGS_UNLIMITED, ArgError, ArgSpec, ParsedArgs, argspec_new }
+import ritzlib.cap { CAP_RIGHT_CREATE, CAP_RIGHT_DELETE, CAP_RIGHT_EXECUTE, CAP_RIGHT_LIST }
+import ritzlib.cap { CAP_RIGHT_READ, CAP_RIGHT_WRITE }
+import ritzlib.int_ops { parse_int }
+import ritzlib.job { JOB_RIGHT_KILL }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import protocol.elevate { Scope }
+import protocol.prompt { ElevateKind, Lifetime }
+
+# What `--ns` asks for, and what `--rw` widens it to.
+pub const NS_READ_RIGHTS: u32 = CAP_RIGHT_READ | CAP_RIGHT_LIST
+pub const NS_WRITE_RIGHTS: u32 = (NS_READ_RIGHTS | CAP_RIGHT_WRITE | CAP_RIGHT_CREATE |
+    CAP_RIGHT_DELETE)
+
+const NS: StrView = "ns"
+const RW: StrView = "rw"
+const POWER: StrView = "power"
+const CLOCK: StrView = "clock"
+const RESOLVER: StrView = "resolver"
+const SERVICE: StrView = "service"
+const KILL: StrView = "kill"
+const FOR: StrView = "for"
+
+const DECIMAL: i64 = 10
+
+# One request and the command to run under it. The scope and the command
+# view the arguments they were parsed from.
+pub struct SudoArgs
+    kind: ElevateKind
+    scope: Scope
+    rights: u32
+    lifetime: Lifetime
+    command: Span<StrView>      # the program and its arguments, never empty
+
+# Why a command line asks for nothing `sudo` can request.
+pub enum SudoArgError
+    Usage(ArgError)             # an unknown option, a missing value or no command
+    NoKind                      # no option names a kind of capability
+    TwoKinds                    # more than one does
+    WriteNeedsNamespace         # `--rw` without `--ns`
+    BadSeconds(StrView)         # the `--for` text that is no positive 32-bit count
+    BadPid(StrView)             # the `--kill` text that is no positive 32-bit pid
+
+impl SudoArgError
+    # A sentence for `sudo` to print. A Usage error has its own words:
+    # `sudo_spec().error_print`.
+    pub fn describe(self: SudoArgError) -> String
+        var out: String = string_new()
+        match self
+            Usage(_) => out.push_str("the command line does not parse")
+            NoKind =>
+                out.push_str("name what to ask for: ")
+                out.push_str("--ns, --power, --clock, --resolver, --service or --kill")
+            TwoKinds => out.push_str("ask for one capability at a time")
+            WriteNeedsNamespace => out.push_str("--rw widens --ns, and there is no --ns")
+            BadSeconds(text) => format_into(@&out, "--for {text}: not a number of seconds above 0")
+            BadPid(text) => format_into(@&out, "--kill {text}: not a process id")
+        out
+
+# The options `sudo` takes; its help and its usage errors.
+pub fn sudo_spec() -> ArgSpec
+    let about: StrView = "Run a command holding one capability the user approves"
+    var spec: ArgSpec = argspec_new("sudo", about)
+    spec.option(0, NS, "PATH", "a filesystem subtree, to read and list", None)
+    spec.switch(0, RW, "with --ns: to write, create and delete too")
+    spec.switch(0, POWER, "to power off or reboot")
+    spec.switch(0, CLOCK, "to set the wall clock")
+    spec.switch(0, RESOLVER, "to change the resolver's configuration")
+    spec.option(0, SERVICE, "NAME", "to start, stop or restart a service", None)
+    spec.option(0, KILL, "PID", "to end another app's process", None)
+    spec.option(0, FOR, "SECONDS", "keep it this long, not just until COMMAND exits", None)
+    spec.positionals("COMMAND", "the command to run, and its arguments", 1, ARGS_UNLIMITED)
+    spec.stop_at_positional()
+    spec
+
+# The request and command `args` (without the program name) name.
+pub fn parse_sudo_args(args: Span<StrView>) -> Result<SudoArgs, SudoArgError>
+    let spec: ArgSpec = sudo_spec()
+    let parsed: ParsedArgs = match spec.parse(args)
+        Ok(p) => p
+        Err(e) => return Err(SudoArgError.Usage(e))
+    let asked: Asked = kind_of(@parsed)?
+    let lifetime: Lifetime = match parsed.value(FOR)
+        Some(text) => Lifetime.For(positive_u32(text, SudoArgError.BadSeconds(text))?)
+        None => Lifetime.Once
+    # Options stop at the command, so the positionals are the tail of `args`.
+    let first: i64 = args.len - parsed.positionals().len
+    Ok(SudoArgs {
+        kind: asked.kind,
+        scope: asked.scope,
+        rights: asked.rights,
+        lifetime: lifetime,
+        command: args.from(first),
+    })
+
+# A kind, its scope and its rights.
+struct Asked
+    kind: ElevateKind
+    scope: Scope
+    rights: u32
+
+# The one kind `parsed` names.
+fn kind_of(parsed: @ParsedArgs) -> Result<Asked, SudoArgError>
+    var found: Option<Asked> = None
+    var named: i64 = 0
+    match parsed.value(NS)
+        Some(path) =>
+            let rights: u32 = if parsed.switch(RW) then NS_WRITE_RIGHTS else NS_READ_RIGHTS
+            found = Some(Asked {
+                kind: ElevateKind.Namespace, scope: Scope.Path(path), rights: rights,
+            })
+            named += 1
+        None =>
+            if parsed.switch(RW)
+                return Err(SudoArgError.WriteNeedsNamespace)
+    if parsed.switch(POWER)
+        found = Some(whole(ElevateKind.Power))
+        named += 1
+    if parsed.switch(CLOCK)
+        found = Some(whole(ElevateKind.Clock))
+        named += 1
+    if parsed.switch(RESOLVER)
+        found = Some(whole(ElevateKind.ResolverWrite))
+        named += 1
+    match parsed.value(SERVICE)
+        Some(name) =>
+            found = Some(Asked {
+                kind: ElevateKind.Service, scope: Scope.Service(name), rights: CAP_RIGHT_EXECUTE,
+            })
+            named += 1
+        None => pass
+    match parsed.value(KILL)
+        Some(text) =>
+            let pid: u32 = positive_u32(text, SudoArgError.BadPid(text))?
+            found = Some(Asked {
+                kind: ElevateKind.Process, scope: Scope.Pid(pid), rights: JOB_RIGHT_KILL,
+            })
+            named += 1
+        None => pass
+    if named > 1
+        return Err(SudoArgError.TwoKinds)
+    match found
+        Some(asked) => Ok(asked)
+        None => Err(SudoArgError.NoKind)
+
+# A kind with no scope, asked for to write.
+fn whole(kind: ElevateKind) -> Asked
+    Asked { kind: kind, scope: Scope.Whole, rights: CAP_RIGHT_WRITE }
+
+# `text` as a decimal u32 above 0, or `bad`.
+fn positive_u32(text: StrView, bad: SudoArgError) -> Result<u32, SudoArgError>
+    match parse_int<u32>(text, DECIMAL)
+        Ok(n) => if n == 0 then Err(bad) else Ok(n)
+        Err(_) => Err(bad)

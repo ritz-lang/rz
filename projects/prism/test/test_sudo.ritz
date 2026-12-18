@@ -1,0 +1,278 @@
+# sudo against a mock authority: the real `broker.elevate` over scripted
+# I/O, with a scripted user at its prompt (test/support/sudo_mock). What
+# was asked and shown, what ran holding what, and each way to run nothing.
+
+import ritzlib.cap { CAP_RIGHT_SEED, CAP_RIGHT_WRITE }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { vec_new }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import broker.registry { AppEntry, Registry, parse_registry }
+import protocol.elevate { MAX_REASON, Scope }
+import protocol.prompt { ElevateKind, Lifetime }
+import sudo.args { NS_WRITE_RIGHTS, SudoArgs }
+import sudo.run {
+    EXIT_CANNOT_RUN, EXIT_NOT_FOUND, EXIT_REFUSED, EXIT_USAGE, WAITING_LINE,
+    reason_of, run_sudo,
+}
+import sudo.system { SystemSudo }
+import test.support.elevate_mock { HELD_BASE }
+import test.support.sudo_mock { MockSudo, User }
+
+const TERMINAL_APP: StrView = "prismterm | Terminal | /bin/prismterm | | terminal | pane | | "
+const EVERY_KIND: StrView = "namespace,power,clock,resolver-write,service,process\n"
+const VIEWER_APP: StrView = "viewer | Viewer | /bin/viewer | | toplevel\n"
+
+const TERM: i32 = 104
+const VIEWER: i32 = 300
+const EDIT_STATUS: i32 = 3
+
+[[test_helper]]
+fn registry() -> Registry
+    var apps: String = string_from(TERMINAL_APP)
+    apps.push_str(EVERY_KIND)
+    apps.push_str(VIEWER_APP)
+    match parse_registry(apps.as_view())
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the fixture parses"
+            Registry { entries: vec_new<AppEntry>() }
+
+fn terminal_sudo() -> MockSudo
+    MockSudo.new(registry(), TERM, "prismterm")
+
+# `sudo --ns /etc --rw -- edit /etc/hosts`, the command viewing `argv`.
+fn edit_hosts(argv: Span<StrView>) -> SudoArgs
+    SudoArgs {
+        kind: ElevateKind.Namespace, scope: Scope.Path("/etc"), rights: NS_WRITE_RIGHTS,
+        lifetime: Lifetime.Once, command: argv,
+    }
+
+# `sudo --clock date -s 12:00`.
+fn set_clock(argv: Span<StrView>) -> SudoArgs
+    SudoArgs {
+        kind: ElevateKind.Clock, scope: Scope.Whole, rights: CAP_RIGHT_WRITE,
+        lifetime: Lifetime.Once, command: argv,
+    }
+
+# ============================================================================
+# A grant
+# ============================================================================
+
+[[test]]
+fn test_sudo_asks_runs_the_command_holding_the_grant_and_exits_with_its_status() -> i32
+    var argv: [2]StrView = ["edit", "/etc/hosts"]
+    var io: MockSudo = terminal_sudo()
+    io.status = EDIT_STATUS
+    let status: i32 = run_sudo(@&io, @edit_hosts(@argv))
+    assert status == EDIT_STATUS, "the command's status"
+    let shown = io.elevate_io().prompt_at(0)
+    assert shown.kind == ElevateKind.Namespace
+    assert shown.scope.eq("/etc"), "the subtree asked for"
+    assert shown.rights == NS_WRITE_RIGHTS
+    assert shown.app.eq("Terminal"), "the app, from the endpoint"
+    assert shown.reason.eq("edit /etc/hosts"), "the command line is the reason"
+    assert io.runs.len() == 1, "the command ran once"
+    assert io.runs[0].path.eq("/bin/edit"), "found in PATH"
+    assert io.runs[0].argv.eq("edit /etc/hosts"), "with its own argv"
+    assert io.runs[0].cap == HELD_BASE, "seeded with the handle the grant landed at"
+    assert io.released.len() == 1, "sudo drops its copy"
+    assert io.released[0] == HELD_BASE
+    0
+
+[[test]]
+fn test_sudo_prints_only_the_waiting_line() -> i32
+    var argv: [2]StrView = ["edit", "/etc/hosts"]
+    var io: MockSudo = terminal_sudo()
+    let _ = run_sudo(@&io, @edit_hosts(@argv))
+    assert io.said.len() == 1, "one line on the pty"
+    assert io.said[0].eq(WAITING_LINE)
+    assert WAITING_LINE.eq("waiting for approval on the secure prompt…\n"), "§6's line"
+    0
+
+[[test]]
+fn test_sudo_grant_is_seed_only() -> i32
+    var argv: [3]StrView = ["date", "-s", "12:00"]
+    var io: MockSudo = terminal_sudo()
+    let _ = run_sudo(@&io, @set_clock(@argv))
+    let grant = io.elevate_io().grant_at(0)
+    assert grant.pid == TERM, "granted to sudo"
+    assert grant.rights == (CAP_RIGHT_WRITE | CAP_RIGHT_SEED), "seedable into the command"
+    0
+
+[[test]]
+fn test_sudo_says_when_the_lease_was_shortened() -> i32
+    var argv: [1]StrView = ["date"]
+    var io: MockSudo = terminal_sudo()
+    var args: SudoArgs = set_clock(@argv)
+    args.lifetime = Lifetime.For(3600)
+    let status: i32 = run_sudo(@&io, @args)
+    assert status == 0
+    let said: String = io.said_text()
+    assert said.as_view().contains("granted for 900 s, not 3600"), "the authority's cap"
+    0
+
+[[test]]
+fn test_sudo_keeps_the_command_status_when_the_drop_fails() -> i32
+    var argv: [1]StrView = ["date"]
+    var io: MockSudo = terminal_sudo()
+    io.status = EDIT_STATUS
+    io.fail_release = Some(Errno.BadF)
+    let status: i32 = run_sudo(@&io, @set_clock(@argv))
+    assert status == EDIT_STATUS, "the command's status"
+    let said: String = io.said_text()
+    assert said.as_view().contains("cannot drop the grant"), "said"
+    0
+
+# ============================================================================
+# Refusals
+# ============================================================================
+
+# Run `sudo --clock date` with `io`; its status. Fails the calling test when
+# the command runs.
+[[test_helper]]
+fn refused_status(io: @&MockSudo) -> i32
+    var argv: [1]StrView = ["date"]
+    let status: i32 = run_sudo(io, @set_clock(@argv))
+    assert io.runs.len() == 0, "nothing ran"
+    assert io.released.len() == 0, "nothing to drop"
+    status
+
+[[test]]
+fn test_sudo_prints_a_cancel_and_exits_non_zero() -> i32
+    var io: MockSudo = terminal_sudo()
+    io.user = User.Cancels
+    assert refused_status(@&io) == EXIT_REFUSED
+    let said: String = io.said_text()
+    assert said.as_view().contains("sudo: refused: cancelled"), "the refusal"
+    0
+
+[[test]]
+fn test_sudo_prints_wrong_passwords() -> i32
+    var io: MockSudo = terminal_sudo()
+    io.user = User.Mistypes
+    assert refused_status(@&io) == EXIT_REFUSED
+    let said: String = io.said_text()
+    assert said.as_view().contains("refused: wrong-password")
+    0
+
+[[test]]
+fn test_sudo_from_an_app_policy_refuses_prompts_nothing() -> i32
+    var io: MockSudo = MockSudo.new(registry(), VIEWER, "viewer")
+    assert refused_status(@&io) == EXIT_REFUSED
+    assert io.elevate_io().prompt_count() == 0, "the user was never asked"
+    let said: String = io.said_text()
+    assert said.as_view().contains("refused: not-allowed")
+    0
+
+# ============================================================================
+# Running nothing
+# ============================================================================
+
+[[test]]
+fn test_sudo_asks_nothing_for_a_command_that_is_not_installed() -> i32
+    var io: MockSudo = terminal_sudo()
+    io.installed = false
+    assert refused_status(@&io) == EXIT_NOT_FOUND
+    assert io.sent == 0, "no request: the user is not asked for nothing"
+    let said: String = io.said_text()
+    assert said.as_view().eq("sudo: date: command not found\n")
+    0
+
+[[test]]
+fn test_sudo_sends_nothing_for_a_request_that_does_not_encode() -> i32
+    var argv: [1]StrView = ["ls"]
+    var io: MockSudo = terminal_sudo()
+    var args: SudoArgs = edit_hosts(@argv)
+    args.scope = Scope.Path("etc")
+    assert run_sudo(@&io, @args) == EXIT_USAGE, "a relative path"
+    assert io.sent == 0
+    let said: String = io.said_text()
+    assert said.as_view().contains("cannot ask for that: the scope is malformed")
+    0
+
+[[test]]
+fn test_sudo_reports_an_endpoint_that_takes_no_request() -> i32
+    var io: MockSudo = terminal_sudo()
+    io.fail_send = Some(Errno.Pipe)
+    assert refused_status(@&io) == EXIT_REFUSED
+    let said: String = io.said_text()
+    assert said.as_view().contains("the session took no request")
+    0
+
+[[test]]
+fn test_sudo_reports_an_endpoint_that_gives_no_answer() -> i32
+    var io: MockSudo = terminal_sudo()
+    io.fail_receive = Some(Errno.Pipe)
+    assert refused_status(@&io) == EXIT_REFUSED
+    let said: String = io.said_text()
+    assert said.as_view().contains("the session gave no answer")
+    0
+
+[[test]]
+fn test_sudo_runs_nothing_on_a_garbled_answer() -> i32
+    var io: MockSudo = terminal_sudo()
+    io.garble = true
+    assert refused_status(@&io) == EXIT_REFUSED
+    let said: String = io.said_text()
+    assert said.as_view().contains("answer is garbled")
+    0
+
+[[test]]
+fn test_sudo_drops_the_grant_when_the_command_cannot_start() -> i32
+    var argv: [1]StrView = ["date"]
+    var io: MockSudo = terminal_sudo()
+    io.fail_run = Some(Errno.Acces)
+    assert run_sudo(@&io, @set_clock(@argv)) == EXIT_CANNOT_RUN
+    assert io.released.len() == 1, "dropped all the same"
+    var gone: MockSudo = terminal_sudo()
+    gone.fail_run = Some(Errno.NoEnt)
+    assert run_sudo(@&gone, @set_clock(@argv)) == EXIT_NOT_FOUND, "removed since it was found"
+    0
+
+[[test]]
+fn test_sudo_runs_nothing_for_no_command() -> i32
+    var none: [0]StrView = []
+    var io: MockSudo = terminal_sudo()
+    assert run_sudo(@&io, @set_clock(@none)) == EXIT_USAGE
+    assert io.sent == 0, "nothing asked"
+    let said: String = io.said_text()
+    assert said.as_view().eq("sudo: no command to run\n")
+    0
+
+[[test]]
+fn test_sudo_system_holds_no_endpoint_off_a_session() -> i32
+    # The host test runs with no seeded endpoint: no variable, no channel.
+    assert SystemSudo.from_env().is_none()
+    0
+
+# ============================================================================
+# The reason
+# ============================================================================
+
+[[test]]
+fn test_sudo_reason_joins_the_command_and_hides_control_bytes() -> i32
+    var argv: [3]StrView = ["printf", "a\tb", "\x1b[2J"]
+    let reason: String = reason_of(@argv)
+    assert reason.as_view().eq("printf a?b ?[2J")
+    0
+
+[[test]]
+fn test_sudo_reason_is_cut_at_a_character_boundary() -> i32
+    # 'é' is two bytes; the cut must not split one.
+    var long: String = string_new()
+    for _ in 0..MAX_REASON
+        long.push_str("é")
+    var argv: [1]StrView = [long.as_view()]
+    let reason: String = reason_of(@argv)
+    assert reason.len() <= MAX_REASON, "within the limit"
+    assert reason.len() >= MAX_REASON - 1, "as much as fits"
+    assert (reason.len() % 2) == 0, "whole characters"
+    var exact: String = string_new()
+    for _ in 0..MAX_REASON
+        exact.push('a')
+    var fits: [1]StrView = [exact.as_view()]
+    assert reason_of(@fits).len() == MAX_REASON, "the limit itself is kept"
+    0
