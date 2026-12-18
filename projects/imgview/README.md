@@ -114,10 +114,24 @@ bash projects/imgview/tools/test_imgview_boot.sh   # the sample on prismd, under
 
 `indium/tools/test_prism_boot.sh` (`PRISM_STAGES=launch`, KVM) boots the
 split session and sends the session `open /share/imgview/gatea.png`, the
-request prism-open sends. imgview must show the PNG (its 160x120 pixels of
-#E0307A counted on the screen), Right the folder's next file, a JPEG
-(#30B050 within 12 levels), `=` the JPEG 1.25 times larger (200x150), and
-Escape must take it off the screen. The pictures are
-`indium/assets/imgview-gatea.png` and `imgview-gateb.jpg`, written by
-`tools/make_gate_fixtures.py`. `tools/test_imgview_boot.sh` boots prismd
-with imgview as its one client on the sample picture.
+request prism-open sends. The folder is `test/gate`, written by
+`tools/make_gate_fixtures.py`, and `indium/tools/prism_m1.py` checks each
+step on the screen and in the status lines on COM1, printing `VIEW <LEG>`
+as it passes and `FAIL: VIEW <LEG>: why` when it does not:
+
+| Leg | Keys | The screen |
+|---|---|---|
+| | `open` | `gatea.png`, a 160x120 PNG: its pixels of #E0307A counted |
+| | Right, `=` | `gateb.jpg`, #30B050 within 12 levels, then 1.25 times larger (200x150) |
+| `BMP` | Right | `gatec.bmp`, 1080x1802 in 80-pixel bands of known colours, fitted: each corner's band at the picture's corner |
+| `GIF` | Right | `gated.gif`: its two solid frames, 500 ms each, shown 1, 2, 1, while the status stays `gated.gif  4/4  100%` |
+| `PREVIOUS` | Left | the BMP again, fitted and upright |
+| `ROTATE` | `r` | the BMP turned a quarter clockwise: its top left band at the top right |
+| `PAN` | `1`, Down, Right | at 1:1 the canvas's centre shows the band of the picture's centre, then of 40 pixels down, then right |
+| `FIT` | `0` | the turned BMP fitted again, its four corners in place |
+| | Escape | no band colour left on the screen |
+
+`./rz test imgview` checks the pictures decode as the script says and that
+the engine puts the turned BMP's centre where the driver expects.
+`tools/test_imgview_boot.sh` boots prismd with imgview as its one client
+on the sample picture.
