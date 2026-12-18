@@ -108,6 +108,9 @@ vouches that the subsystems you changed pass **in full** on that commit.
    ```
    With a gate: `REAP ritz-task-<id> <full-sha> gate <log name> SHA=<first
    12> EXIT=0 — <one line>`. Don't `complete_task`.
+   Leave your tree clean and equal to your pushed branch: once your car
+   boards, `rz` pauses your room (stops its unit, keeping your worktree and
+   session) and wakes it only if your car needs a fix-up.
 9. **Stay on your base.** Trains land and rebuild above you; `rz`
    cherry-picks your commit onto the tail when it boards. Rebase only when
    `rz` says **"rebase onto <sha12>"** (a conflict, or a train gate naming

@@ -47,11 +47,40 @@ comes back with `ask_claude=True`; none of them goes in the scratchpad.
   budget, worktree and local branch. Answer `TORNDOWN ritz-task-<id> on
   <host>`, or `TEARDOWN-REFUSED ... : <blocker>`; never a manual teardown.
 - `STATUS`: free memory, running rooms, each room's last journal line, rooms
-  with a `pending-mcp` file or 401s. Count a host's rooms from a fresh
-  `STATUS`, never an old report, and don't send `SPAWN` in the same breath.
+  with a `pending-mcp` file or 401s, and **paused rooms in their own list**.
+  Count a host's rooms from a fresh `STATUS`, never an old report, and don't
+  send `SPAWN` in the same breath.
 - `RESTART ritz-task-<id>`: restarts a room that isn't working.
-- `PAUSE` / `RESUME ritz-task-<id>`: stop and disable the unit, keeping the
-  worktree and branch. Answered `PAUSED` / `RESUMED`.
+- `PAUSE ritz-task-<id>`: sent once the room's REAP boards a train
+  ([`trains.md`](trains.md) step 3) and its turn has ended: pause only an
+  idle room. `adele stop ritz-task-<id>`, then `systemctl --user disable
+  adele-agent@ritz-task-<id>`, keeping the worktree, branch and session
+  (the conversation survives in `history.json`). Answered `PAUSED
+  ritz-task-<id>`, or `PAUSE-REFUSED ritz-task-<id>: <why>` (unit left
+  running) unless the worktree is clean and its HEAD is
+  `origin/ritz-task-<id>`: a paused room holds nothing a lost host can take
+  with it.
+- `RESUME ritz-task-<id>`: `systemctl --user enable
+  adele-agent@ritz-task-<id>`, then `adele start ritz-task-<id>`, **even over
+  the host's slot count** (a fix-up is short). Answered `RESUMED`. Sent
+  only for a fix-up (a red gate naming its car, a `CONFLICT` or a `BAD`);
+  the fix-up message follows the `RESUMED` answer, never the same batch.
+- `TEARDOWN` works on a paused room as on a running one.
+- How a host does it: on a **chat host**, the `adele stop`/`start` pairs
+  above until #6778 adds `adele room pause` / `resume`, then those. On a
+  **hostd (Borque) host**, `borque run pause|resume <run>`, which keeps the
+  context too. Until Borque #6780, on either kind: **never `adele room gc
+  --apply` on a host with paused rooms** (it deletes them), and hostd does
+  not wait for an in-flight turn, so pause only an idle room.
+
+**Slots count running rooms only.** A host's free slots are its Rooms
+column minus its running rooms (a broken but enabled unit counts as
+running: restart it); paused rooms count for nothing, so they never block a
+spawn. On omegalisk, `.claude/skills/rz-iterate/rooms.sh` is the local form
+of these verbs: `rooms.sh status` lists each room `RUNNING`, `PAUSED` or
+`DOWN` and ends `SLOTS running=<r> paused=<p> slots=2 free=<f>`;
+`rooms.sh pause|resume ritz-task-<id>` answers as the host verbs do (tests:
+`test-rooms.sh`).
 
 Host steps the host room still needs spelled out until `adele` says its
 borque skill has them:

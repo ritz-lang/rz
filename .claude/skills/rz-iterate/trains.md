@@ -40,6 +40,13 @@ gate on the landed SHA**.
   `refs/heads/rz-train/<tip12>` so new rooms can base on it.
 - Every landing is measured per car in `<gate dir>/latency.tsv`;
   `latency.sh report` prints p50/p90 per stage.
+- **A room sleeps while its car rides** (Aaron, 2026-12-18): once its car
+  boards, `PAUSE` it ([`hosts.md`](hosts.md), "Host room verbs"), which
+  frees its slot for new work. It wakes only for a fix-up: `RESUME`, wait
+  for `RESUMED` (a message to a stopped room can be lost), then the fix-up
+  message. A paused room is clean and equal to
+  `origin`, so a host's evacuation loses nothing; a re-spawn elsewhere
+  happens only when its car needs a fix.
 
 ## The procedure
 
@@ -82,8 +89,15 @@ gate on the landed SHA**.
    item in no kept train; `train.sh show` lists `ITEM`s). Re-run it as each REAP arrives so a conflict shows at once;
    the same cars on the same tail give the same SHAs. It prints one line per
    item, `KEPT`, `APPLIED`, `CONFLICT` (step 7), `EMPTY` (already on main:
-   close and clean up as in step 5) or `BAD` (tell the room which check
-   failed), and a `TRAIN <k> base= tip= n= gate=` line per train.
+   close and clean up as in step 5) or `BAD` (`RESUME` the room if it is
+   paused, then tell it which check failed), and a `TRAIN <k> base= tip=
+   n= gate=` line per train.
+   **Pause each room whose car boarded** for the first time (`KEPT`,
+   `APPLIED`, or its resolution boarded in its place, step 7) once its
+   REAP turn has ended: `PAUSE ritz-task-<id>` to its host room, all of
+   them in one `send_room_messages`, or `rooms.sh pause ritz-task-<id>` on
+   omegalisk. A `PAUSE-REFUSED` room stays up: tell it in one line to push
+   or clean what the answer names, then `PAUSE` it again.
    Then run `train.sh pending` and act on its one line:
    - `GATE train <k> ...: <command>` → step 3b, then step 4.
    - `WAIT train <k> n=<cars> <s>s` → wake in that many seconds, `pending`
@@ -126,7 +140,7 @@ gate on the landed SHA**.
      reply per op and report every failed op);
    - one `check_scratchpad_items(room_id="rz", indices=[...])`, then
      `clear_scratchpad` once every item is checked.
-   Clean up each local room (`systemctl --user stop/disable
+   Clean up each local room, paused or not (`systemctl --user stop/disable
    adele-agent@ritz-task-<id>`, remove `~/.config/adele/rooms/ritz-task-<id>`,
    `.claude/host-budget.sh --remove ritz-task-<id>`, `git worktree remove`,
    `.claude/provision-room.sh --remove --room ritz-task-<id> <worktree>`,
@@ -148,7 +162,8 @@ gate on the landed SHA**.
       An interaction failure names the pair.
    2. **Ask for the fix on the last train's tail** (the last `TRAIN` line's
       `tip=`, which `pending`'s `FAIL` line names as `last=`), one line to
-      the culprit's room: "fix forward on <last tip12>: `git fetch origin
+      the culprit's room (paused: `RESUME` it and wait for `RESUMED`
+      first): "fix forward on <last tip12>: `git fetch origin
       rz-train/<last tip12> && git reset --hard FETCH_HEAD`, commit only the
       fix on top, smoke-check it and REAP the fix", with the failing lines.
       The trains stay as they are, the last tail ref published (`train.sh
@@ -193,7 +208,8 @@ gate on the landed SHA**.
    name the resolved car in the report. Not obvious (same logic changed
    differently, new code needed, a signature one side changed used by the
    other, or you aren't sure): check its item and send the room whose car
-   **arrived later** one line, "your commit conflicts with <car> on <files>
+   **arrived later** (paused: `RESUME` first) one line, "your commit
+   conflicts with <car> on <files>
    in the train, and the resolution isn't mechanical (<why>); rebase onto
    <tail sha12>, resolve, re-check and REAP", where `<tail>` is the last
    `TRAIN` line's `tip=`.
