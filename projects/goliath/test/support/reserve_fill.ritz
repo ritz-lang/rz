@@ -1,0 +1,210 @@
+# Fill a pool with random operations until it refuses them, through a volume
+# with its intent log: every NoSpace leaves the tree and the space map as they
+# were before the call, no sync and no commit fails, and the full pool checks
+# clean. test_reserve_fill and test_reserve_fill_mirror run its seeds.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import goliath.tree { Item }
+import goliath.txg { Groups }
+import goliath.pool_mount { PoolDevices }
+import goliath.pool_space { PoolSpace }
+import goliath.volume { Volume, VolumeError, MODE_DIR, volume_open_logged }
+import test.support.fuzz { fuzz_next }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { formatted_set, opened, checks_clean }
+import test.support.reserve_pool { Pool, items_of }
+
+type Vol = Volume<PoolDevices<SimLabels>, PoolSpace>
+
+# Each layout runs 100 seeds: 25 tests of BATCH_SEEDS each, so one test stays
+# well inside the per-test time limit on a loaded host.
+const BATCH_SEEDS: i64 = 4
+
+# A run stops after this many NoSpace refusals, or this many operations.
+const REFUSALS: i64 = 6
+const OPS_MAX: i64 = 3000
+
+# The most directories a full pool's cram makes before one is refused.
+const CRAM_MAX: i64 = 2000
+
+# The longest file a write makes, and how many names each kind takes.
+const FILE_MAX: i64 = 512 * 1024
+const NAMES: i64 = 256
+
+# Below this headroom a call may be refused, and the run snapshots the
+# pool before each one: more than the worst case of the longest write.
+const NEAR_FULL_BLOCKS: i64 = 1024
+
+# The operations a run picks from: writes most, to fill the pool.
+const FILL_OPS: i64 = 16
+
+const T0: i64 = 1000
+
+# A pool layout and seed: the random stream and what the run saw.
+struct Fill
+    rng: u64
+    now: i64
+    refused: i64
+    ops: i64
+
+impl Fill
+    fn below(self: @&Fill, n: i64) -> i64
+        ((fuzz_next(@&self.rng) >> 33) % (n as u64)) as i64
+
+    # `/<lead><n>` for a random n below NAMES.
+    fn path(self: @&Fill, lead: StrView) -> String
+        var p: String = string_new()
+        let n: i64 = self.below(NAMES)
+        format_into(@&p, "/{lead}{n}")
+        p
+
+# `len` bytes that differ with `seed`.
+fn bytes_of(len: i64, seed: i64) -> Vec<u8>
+    var out: Vec<u8> = vec_zeroed<u8>(len)
+    for i in 0..len
+        out.set(i, ((i *% 31 +% seed) & 255) as u8)
+    out
+
+# The tree's items and the space map's free blocks: what a refused call
+# must leave as it found.
+struct Snapshot
+    items: Vec<Item>
+    free: i64
+
+fn snapshot(v: @&Vol) -> Snapshot
+    let g: @&Pool = v.groups()
+    Snapshot { items: items_of(g), free: g.space().free_blocks() }
+
+# No snapshot: a pool with room for any call refuses none.
+fn nothing_taken() -> Snapshot
+    Snapshot { items: vec_new<Item>(), free: 0 }
+
+[[test_helper]]
+fn same_snapshot(a: @Snapshot, b: @Snapshot)
+    assert a.free == b.free, "a refused call allocates nothing"
+    assert a.items.len() == b.items.len(), "a refused call adds or drops no item"
+    for i in 0..a.items.len()
+        let x: @Item = @a.items[i]
+        let y: @Item = @b.items[i]
+        assert x.key.len() == y.key.len(), "the same key"
+        for k in 0..x.key.len()
+            assert x.key[k] == y.key[k], "the same key"
+        assert x.value.len() == y.value.len(), "the same value"
+        for k in 0..x.value.len()
+            assert x.value[k] == y.value[k], "the same value"
+
+# One random operation's result; a sync or a commit that fails fails the
+# test, whatever the reason.
+[[test_helper]]
+fn one_op(f: @&Fill, v: @&Vol) -> Result<(), VolumeError>
+    f.now += 1
+    let now: i64 = f.now
+    let kind: i64 = f.below(FILL_OPS)
+    if kind < 7
+        let p: String = f.path("f")
+        let data: Vec<u8> = bytes_of(f.below(FILE_MAX), f.ops)
+        return v.write(p.as_view(), data[0..data.len()], None, false, now)
+    if kind == 7
+        let p: String = f.path("d")
+        return v.make_dir(p.as_view(), MODE_DIR, now)
+    if kind == 8
+        let p: String = f.path("s")
+        return v.make_symlink(p.as_view(), "/f1", now)
+    if kind == 9
+        let from: String = f.path("f")
+        let to: String = f.path("l")
+        return v.hard_link(from.as_view(), to.as_view(), now)
+    if kind == 10
+        let p: String = if f.below(2) == 0 then f.path("f") else f.path("l")
+        return v.remove(p.as_view(), now)
+    if kind == 11
+        let p: String = f.path("d")
+        return v.remove_dir(p.as_view(), now)
+    if kind == 12
+        let from: String = f.path("f")
+        let to: String = f.path("f")
+        return v.move_to(from.as_view(), to.as_view(), now)
+    if kind == 13
+        let p: String = f.path("f")
+        return v.set_mode(p.as_view(), 0x180, now)
+    if kind == 14
+        match v.sync()
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "a sync never fails"
+        return Ok(())
+    match v.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a commit never fails"
+    Ok(())
+
+# Make directories until even one is refused, which changes nothing: the
+# commit after it runs on the least room any reservation leaves.
+[[test_helper]]
+fn cram(f: @&Fill, v: @&Vol)
+    for n in 0..CRAM_MAX
+        f.now += 1
+        var p: String = string_new()
+        format_into(@&p, "/c{n}")
+        let before: Snapshot = snapshot(v)
+        match v.make_dir(p.as_view(), MODE_DIR, f.now)
+            Ok(_) => pass
+            Err(why) =>
+                match why
+                    VolumeError.NoSpace =>
+                        let after: Snapshot = snapshot(v)
+                        same_snapshot(@before, @after)
+                        return
+                    _ =>
+                        assert false, "a new directory is made or refused NoSpace"
+    assert false, "the pool refuses a directory at last"
+
+# Fill the pool on `devices` devices from seed `seed` until it has refused
+# REFUSALS calls; each refusal changed nothing.
+[[test_helper]]
+fn fill(devices: i64, seed: u64)
+    var g: Pool = opened(formatted_set(devices))
+    let id: [16]u8 = g.device().pool_id()
+    var v: Vol = match volume_open_logged(g, T0, id)
+        Ok(opened_v) => opened_v
+        Err(_) =>
+            assert false, "the volume opens with its log"
+            return
+    var f: Fill = Fill { rng: seed *% 0x9E3779B97F4A7C15 +% 1, now: T0, refused: 0, ops: 0 }
+    while f.refused < REFUSALS and f.ops < OPS_MAX
+        f.ops += 1
+        let near_full: bool = v.groups().headroom() < NEAR_FULL_BLOCKS
+        let before: Snapshot = if near_full then snapshot(@&v) else nothing_taken()
+        match one_op(@&f, @&v)
+            Ok(_) => pass
+            Err(why) =>
+                match why
+                    VolumeError.NoSpace =>
+                        f.refused += 1
+                        if near_full
+                            let after: Snapshot = snapshot(@&v)
+                            same_snapshot(@before, @after)
+                        else
+                            assert false, "NoSpace only near a full pool"
+                    VolumeError.Io =>
+                        assert false, "no operation fails Io"
+                    _ => pass
+    assert f.refused == REFUSALS, "the pool fills"
+    cram(@&f, @&v)
+    match v.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the full pool commits"
+    let devs: Vec<SimLabels> = v.into_groups().close().close()
+    checks_clean(devs[0..devs.len()])
+
+# Seeds `batch` * BATCH_SEEDS on, BATCH_SEEDS of them, on `devices`
+# devices.
+[[test_helper]]
+pub fn fill_batch(devices: i64, batch: i64)
+    for s in batch * BATCH_SEEDS..(batch + 1) * BATCH_SEEDS
+        fill(devices, s as u64)
