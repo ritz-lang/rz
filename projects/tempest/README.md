@@ -34,9 +34,9 @@ Tempest demonstrates the Ritz ecosystem end-to-end: from raw TCP bytes arriving 
 ./rz build tempest
 ```
 
-This builds both declared binaries, `build/debug/tempest` and
-`build/debug/tempest-tab` (exit 0 since AGAST #3609). `./rz test tempest` runs
-the `.ritz` tests under `test/`.
+This builds every declared binary: `tempest-dump` and `tempest-tab` for
+Linux, and the Harland ones, `tempest.harland` and `tempest-dump.harland`.
+`./rz test tempest` runs the `.ritz` tests under `test/`.
 
 If tempest is ever excused as a known build failure, the reason is stated in
 one place: its `gate = "build"` entry in [`known-failures/`](../../known-failures/).
@@ -57,49 +57,13 @@ same program, dialling through netd with grab's Harland dial and resolving
 names through resolvd. `tools/test_indium_boot.sh` boots it against
 `test/page_server.py` on the host.
 
-Today `tempest` accepts only `--help`. Run with no arguments, it starts the
-browser event loop, reports opening one tab and shuts down. It does not fetch
-or render anything.
-
-The intended CLI is:
-
-```
-tempest https://example.com                    # open a URL
-tempest --debug-layout https://example.com     # with layout debugging
-```
-
-Neither works yet: the URL argument is ignored.
-
-```ritz
-# Browser process entry point
-import http { Client }
-import cryptosec { TlsContext }
-import lexis { HtmlParser }
-import z8.api { Engine }
-import iris { RenderEngine }
-import prism { Window }
-
-pub fn main(args: Span<StrView>) -> i32
-    let window = prism_create_window(800, 600, "Tempest")
-    let tab = spawn_tab_process(window.id)
-    tab.navigate(args[1])
-    event_loop(window)
-    0
-```
-
-```ritz
-# Tab process entry point (tab_process.ritz)
-pub fn main(args: Span<StrView>) -> i32
-    let renderer = iris_connect(prism_connect())
-    let js_engine = z8_create()
-    let parser = lexis_create(renderer, js_engine)
-    let net = http_client_new()
-
-    # Fetch and render the page
-    let resp = net.get(url)
-    parser.feed(resp.body, resp.body_len)
-    0
-```
+`tempest [URL|FILE]` is the browser on Prism (the `tempest.harland` bin,
+which Indium ships as `/bin/tempest` and the app registry launches for
+`.html` files). It shows the page, or a start page without one, in an
+ordinary toplevel window: the window manager sizes it with Configure, the
+page is laid out again at each new width, and each frame commits only the
+damage that changed (`lib/viewer.ritz`, `src/window.ritz`). It does not
+scroll, follow links or run scripts yet.
 
 ## Architecture
 
@@ -132,7 +96,7 @@ Prism (display server)
 
 ## Status
 
-**`tempest-dump` works; the graphical browser does not browse yet.**
+**`tempest-dump` works; the graphical browser shows a page but does not browse yet.**
 
 `tempest-dump URL|FILE` prints a page as text, the way `lynx -dump` does:
 blocks on their own lines, headings underlined, lists bulleted or numbered,
@@ -155,9 +119,9 @@ the file) cascade with lexis over its user-agent sheet, with each element's
 Attribute selectors don't match yet: lexis's `ElementInfo` asks for
 attributes through a function with no element to read them from.
 
-The `tempest` and `tempest-tab` binaries are scaffolding: the browser and tab
-processes, the multi-process architecture and basic navigation exist in
-source, but nothing is drawn.
+`tempest` shows a page in a window on Prism (see [Usage](#usage)).
+`tempest-tab` is scaffolding: the tab process and its IPC exist in source,
+but nothing runs in it.
 
 `tempest-dump` runs a page's scripts through [z8](../z8) before the text
 dump, in document order: inline ones, and external ones fetched the way the

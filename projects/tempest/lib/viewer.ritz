@@ -1,0 +1,144 @@
+# viewer: a page in a window, the browser's iris.ui app. The page's address
+# sits over a canvas the page is drawn into. The page is laid out again when
+# the canvas changes width, and each drawing paints and marks only what
+# differs from the paint list the canvas already holds. So the surface's
+# damage is what changed: all of the canvas after a resize, which leaves it
+# new, and only the boxes that differ when the page is replaced at one size.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import imaging.image { Image }
+import iris.core.canvas { CanvasPixels }
+import iris.core.geom { Size }
+import iris.core.paint { Damage, PaintList }
+import iris.core.pixels { PixelBuffer }
+import iris.core.raster { GlyphSource, paint_into }
+import iris.core.theme { Space, Theme, TypeRole }
+import iris.ui.app { App, AppCanvas, Effect, Preferred, Resize }
+import iris.ui.node { Node, Role, canvas, column, row, text }
+
+import lib.layout.flow { PageLayout }
+
+# The id of the canvas the page is drawn into.
+pub const PAGE_CANVAS: i64 = 1
+
+# A browser window likes room for a page of body text.
+const PREFERRED_COLUMNS: i64 = 100
+const PREFERRED_LINES: i64 = 40
+# The size CSS sets text at when a page sets none: the page's text is painted
+# at the size it was measured at.
+const BODY_PX: f32 = 16.0
+
+# What the window tells the viewer.
+pub enum Msg
+    Laid(Size)                  # the page canvas's size in logical pixels
+    Resized(Size)               # its size in physical pixels: new, transparent pixels
+
+# The page at `address`, laid out, drawn with the glyphs `G`.
+pub struct PageView<G>
+    address: String
+    layout: PageLayout
+    glyphs: G
+    theme: Theme
+    logical: Size               # the canvas in logical pixels, zero before it is laid out
+    laid_width: Option<f32>     # the width `layout` was last laid out at
+    shown: Option<PaintList>    # what the canvas holds; None while it holds nothing
+    stale: bool                 # the page or the canvas changed since it was drawn
+
+impl<G: GlyphSource> PageView<G>
+    # The page `layout`, loaded from `address`, its text painted with
+    # `glyphs`. It is laid out again at the canvas's width before it is
+    # first drawn.
+    pub fn new(address: StrView, layout: PageLayout, glyphs: G) -> PageView<G>
+        PageView {
+            address: String.from(address),
+            layout: layout,
+            glyphs: glyphs,
+            theme: Theme.default().with_type(TypeRole.Body, BODY_PX),
+            logical: Size { width: 0.0, height: 0.0 },
+            laid_width: None,
+            shown: None,
+            stale: true
+        }
+
+    # Where the page came from.
+    pub fn address(self: @PageView<G>) -> StrView
+        self.address.as_view()
+
+    # The width the page was last laid out at, in logical pixels: the page
+    # canvas's. None before the canvas had a width.
+    pub fn page_width(self: @PageView<G>) -> Option<f32>
+        self.laid_width
+
+    # Shows `layout`, the page now at `address`, in place of the page on
+    # show. The canvas keeps its pixels: the next drawing repaints only what
+    # differs.
+    pub fn replace(self: @&PageView<G>, address: StrView, layout: PageLayout)
+        self.address = String.from(address)
+        self.layout = layout
+        self.laid_width = None
+        self.stale = true
+
+    # Draws into `c` what differs from what it holds, and marks it.
+    fn draw(self: @&PageView<G>, c: @&CanvasPixels)
+        if self.logical.width <= 0.0 or c.width() == 0
+            return
+        let width: f32 = self.logical.width
+        if self.laid_width.unwrap_or(0.0) != width
+            self.layout.reflow(width as f64)
+            self.laid_width = Some(width)
+        let scale: f32 = c.width() as f32 / width
+        let list: PaintList = self.layout.paint()
+        let damage: Damage = match @self.shown
+            Some(before) => list.damage_since(@before, scale)
+            None => Damage.whole(c.width(), c.height())
+        match c.lend(scale)
+            Ok(lent) =>
+                var out: PixelBuffer = lent
+                let images: Vec<Image> = vec_new<Image>()
+                let canvases: Vec<CanvasPixels> = vec_new<CanvasPixels>()
+                paint_into(
+                    @list, @self.theme, images[0..0], canvases[0..0], @&self.glyphs, @damage, @&out)
+            Err(_) => unreachable("a canvas with pixels lends them at a positive scale")
+        for k in 0..damage.len()
+            c.mark(damage.get(k))
+        self.shown = Some(list)
+        self.stale = false
+
+impl<G: GlyphSource> App<Msg> for PageView<G>
+    fn view(self: @PageView<G>) -> Node<Msg>
+        column<Msg>()
+            row<Msg>().pad(Space.S)
+                text<Msg>(self.address.as_view()).role(Role.Status)
+            canvas<Msg>(PAGE_CANVAS)
+                .grow(1.0)
+                .on_size(Msg.Laid)
+                .on_resize(Msg.Resized)
+                .label(self.address.as_view())
+
+    fn update(self: @&PageView<G>, msg: Msg) -> Effect
+        match msg
+            Laid(size) =>
+                self.logical = size
+                self.stale = true
+            Resized(_) =>
+                self.shown = None
+                self.stale = true
+        Effect.None
+
+    fn resize(self: @PageView<G>) -> Resize
+        Resize.Free
+
+    fn preferred(self: @PageView<G>) -> Option<Preferred>
+        Some(Preferred { columns: PREFERRED_COLUMNS, lines: PREFERRED_LINES })
+
+    fn on_close(self: @PageView<G>) -> Option<Msg>
+        None
+
+impl<G: GlyphSource> AppCanvas for PageView<G>
+    fn paint_canvas(self: @&PageView<G>, id: i64, c: @&CanvasPixels)
+        if id == PAGE_CANVAS and self.stale
+            self.draw(c)

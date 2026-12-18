@@ -1,36 +1,85 @@
-# src/main.ritz - Tempest Browser Entry Point
+# tempest: the web browser, a window on Prism.
 #
-# Browser process responsibilities:
-# - Window management via Prism
-# - Browser chrome (tabs bar, URL bar, bookmarks)
-# - Tab process spawning and IPC
-# - Network requests (shared across tabs)
-# - History and bookmarks storage
+#   tempest [URL|FILE]
+#
+# Shows the http(s) page or the local HTML file, or a start page without
+# one, in a toplevel window that follows the size the window manager gives
+# it. A page that does not load is shown as a page saying why, which is also
+# printed on standard error. Without a display, prints why on standard error
+# and exits 1. A file typed at a shell in a Prism terminal is handed to the
+# session, which opens it in a browser of its own; tempest then exits 0.
+import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprints, prints }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.tty { is_terminal }
 
-import ritzlib.sys { sys_exit }
-import ritzlib.fmt
+import http.netd { NetdStream }
+import grab.harland_dial { dial_harland }
+import libnet.resolve_client { lookup_host }
+import prism.open.relaunch { relaunch_in_session, session_control }
+import prism.open.terminal { TerminalControl }
 
-import lib.browser { Browser, browser_new, browser_run }
-import lib.config { Config, config_default }
+import lib.load { is_web_address, load }
+import lib.styles.page { StyledPage, page_styled, styled_page }
+import window { APP_ID, Window }
+
+const EXIT_OK: i32 = 0
+const EXIT_FAILED: i32 = 1
+const EXIT_USAGE: i32 = 2
+
+const USAGE: StrView = "usage: tempest [URL|FILE]\n"
+const START_ADDRESS: StrView = "Tempest"
+const START_PAGE: StrView = "<h1>Tempest</h1><p>Open an http(s) address or an HTML file.</p>"
 
 pub fn main(args: Span<StrView>) -> i32
-    # -h/--help: usage on stdout, exit 0, before any work
-    if args.len > 1
-        let arg1: StrView = args[1]
-        if arg1.eq("-h") or arg1.eq("--help")
-            print("Usage: tempest [--help]\n\n")
-            print("Tempest web browser. Starts the browser process, which spawns\n")
-            print("one tempest-tab process per tab.\n")
-            return 0
-    print("Tempest Browser v0.1.0\n")
+    if args.len > 2
+        eprints(USAGE)
+        return EXIT_USAGE
+    if args.len == 2 and (args[1].eq("-h") or args[1].eq("--help"))
+        prints(USAGE)
+        return EXIT_OK
+    let address: StrView = if args.len == 2 then args[1] else START_ADDRESS
+    let stdin: Fd = fd_stdin()
+    if args.len == 2 and not is_web_address(address) and is_terminal(@stdin)
+        match session_control()
+            Some(found) =>
+                var control: TerminalControl = found
+                return hand_to_session(address, @&control)
+            None => pass
+    let page: StyledPage = if args.len == 2 then loaded(address) else plain(START_PAGE)
+    match Window.open(address, page)
+        Ok(opened) =>
+            var window: Window = opened
+            window.run()
+            EXIT_OK
+        Err(e) =>
+            eprint("tempest: {e.describe()}\n")
+            EXIT_FAILED
 
-    # Load configuration
-    let config: Config = config_default()
+# Asks the session to show the file `path` in a browser it starts.
+fn hand_to_session(path: StrView, control: @&TerminalControl) -> i32
+    match relaunch_in_session(APP_ID, path, control)
+        Ok(_) => EXIT_OK
+        Err(e) =>
+            let why: String = e.describe()
+            eprint("tempest: {why.as_view()}\n")
+            EXIT_FAILED
 
-    # Initialize browser
-    var browser: Browser = browser_new(config)
+# The page at `address`, styled; a page saying why when it does not load.
+fn loaded(address: StrView) -> StyledPage
+    match load<NetdStream>(address, dial_harland, lookup_host)
+        Ok(source) => page_styled<NetdStream>(@source, address, dial_harland, lookup_host)
+        Err(why) =>
+            let reason: String = why.describe()
+            eprint("tempest: {address}: {reason.as_view()}\n")
+            var html: String = String.new()
+            format_into(@&html, "<h1>Not loaded</h1><p>{address}: {reason.as_view()}</p>")
+            plain(html.as_view())
 
-    # Run main event loop
-    let exit_code: i32 = browser_run(@&browser)
-
-    return exit_code
+# `html` styled by the user-agent stylesheet alone.
+fn plain(html: StrView) -> StyledPage
+    let sheets: Vec<String> = vec_new<String>()
+    styled_page(html, @sheets)
