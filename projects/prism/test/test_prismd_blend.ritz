@@ -4,7 +4,16 @@
 # scanline holds 0x00RRGGBB. Each expected value is the channel arithmetic
 # done by hand: a channel at strength a keeps channel * a / 255.
 
-import prismd.blend { blend_faded, dimmed, faded, opaque_word, over, rgb_of }
+import ritzlib.rand { Rng, SplitMix64 }
+
+import prismd.blend { blend_faded, blend_over, dimmed, faded, opaque_word, over, rgb_of }
+
+# The translucent terminal's background: 224/255 of a dark grey.
+const TERMINAL_GLASS: u32 = 0xE01A1A1A
+# The longest span the property test draws, and its longest run of a word.
+const SPAN: i64 = 97
+const LONGEST_RUN: u64 = 24
+const PROPERTY_SPANS: i64 = 400
 
 [[test]]
 fn test_rgb_of_moves_red_to_the_scanline_high_byte() -> i32
@@ -49,4 +58,118 @@ fn test_dimmed_scales_each_colour_channel_and_keeps_the_top_byte() -> i32
 fn test_opaque_word_is_rgb_of_undone_at_full_alpha() -> i32
     assert opaque_word(0x00112233) == 0xFF332211, "red to the low byte, opaque"
     assert rgb_of(opaque_word(0x00ABCDEF)) == 0x00ABCDEF, "and back"
+    0
+
+[[test]]
+fn test_blend_over_copies_an_opaque_run_whatever_is_under_it() -> i32
+    var line: [3]u32 = [0x00123456, 0x00ABCDEF, 0x00000000]
+    var src: [3]u32 = [0xFF0000FF, 0xFF00FF00, 0xFF332211]
+    blend_over(@line, @src)
+    assert line[0] == 0x00FF0000, "red"
+    assert line[1] == 0x0000FF00, "green"
+    assert line[2] == 0x00112233, "channels swapped to the scanline's order"
+    0
+
+[[test]]
+fn test_blend_over_leaves_the_line_under_a_clear_run() -> i32
+    var line: [3]u32 = [0x00123456, 0x00ABCDEF, 0x00FFFFFF]
+    var src: [3]u32 = [0x00000000, 0x00FFFFFF, 0x00000000]
+    blend_over(@line, @src)
+    assert line[0] == 0x00123456, "transparent black"
+    assert line[1] == 0x00ABCDEF, "a clear word's colour is not added"
+    assert line[2] == 0x00FFFFFF, "white stays white"
+    0
+
+[[test]]
+fn test_blend_over_blends_a_run_of_one_translucent_colour() -> i32
+    var line: [4]u32 = [0x00000000, 0x00FFFFFF, 0x00FF8040, 0x00000000]
+    var src: [4]u32 = [TERMINAL_GLASS, TERMINAL_GLASS, TERMINAL_GLASS, TERMINAL_GLASS]
+    blend_over(@line, @src)
+    assert line[0] == 0x001A1A1A, "over black, the glass alone"
+    assert line[1] == 0x00393939, "over white, 26 + 255 * 31 / 255"
+    assert line[2] == 0x00392A22, "255, 128, 64 keep 31/255, rounded"
+    assert line[3] == 0x001A1A1A, "the run's last pixel"
+    0
+
+[[test]]
+fn test_blend_over_holds_a_run_brighter_than_its_alpha_at_255() -> i32
+    var line: [4]u32 = [0x00FFFFFF, 0x00808080, 0x00FFFFFF, 0x00FFFFFF]
+    var src: [4]u32 = [0x10FFFFFF, 0x10FFFFFF, 0x10FF0000, 0x10FF0000]
+    blend_over(@line, @src)
+    assert line[0] == 0x00FFFFFF, "255 + 239 held at 255"
+    assert line[1] == 0x00FFFFFF, "255 + 120 held at 255"
+    assert line[2] == 0x00EFEFFF, "blue alone past its alpha, held at 255"
+    assert line[3] == 0x00EFEFFF, "and the run's next pixel"
+    0
+
+[[test]]
+fn test_blend_over_draws_mixed_runs_each_by_its_class() -> i32
+    var line: [7]u32 = [
+        0x00FFFFFF, 0x00FFFFFF, 0x00FFFFFF, 0x00FFFFFF, 0x00FF8040, 0x0000FF00, 0x00FFFFFF,
+    ]
+    var src: [7]u32 = [
+        0xFF0000FF, 0x00000000, TERMINAL_GLASS, TERMINAL_GLASS, TERMINAL_GLASS, 0x80000080,
+        0xFF332211,
+    ]
+    blend_over(@line, @src)
+    assert line[0] == 0x00FF0000, "opaque red"
+    assert line[1] == 0x00FFFFFF, "clear"
+    assert line[2] == 0x00393939, "glass over white"
+    assert line[3] == 0x00393939, "glass over white again"
+    assert line[4] == 0x00392A22, "glass over orange"
+    assert line[5] == 0x00807F00, "half red over green"
+    assert line[6] == 0x00112233, "opaque again"
+    0
+
+[[test]]
+fn test_blend_over_stops_at_the_shorter_of_the_line_and_the_span() -> i32
+    var line: [3]u32 = [0x00000000, 0x00000000, 0x00123456]
+    var src: [2]u32 = [TERMINAL_GLASS, TERMINAL_GLASS]
+    blend_over(@line, @src)
+    assert line[1] == 0x001A1A1A, "the span's last pixel"
+    assert line[2] == 0x00123456, "past the span"
+    0
+
+# A premultiplied word: alpha 1..254 and each colour channel at most it.
+fn translucent_word(rng: @&SplitMix64) -> u32
+    let alpha: u64 = rng.range(1, 255)
+    let r: u64 = rng.range(0, alpha + 1)
+    let g: u64 = rng.range(0, alpha + 1)
+    let b: u64 = rng.range(0, alpha + 1)
+    ((alpha << 24) | (b << 16) | (g << 8) | r) as u32
+
+# One of the four classes of source word, its colour at random: opaque,
+# clear (colour and all), premultiplied translucent, or any word at all.
+fn source_word(rng: @&SplitMix64) -> u32
+    let colour: u32 = rng.next_u32() & 0x00FFFFFF
+    match rng.range(0, 4)
+        0 => 0xFF000000 | colour
+        1 => colour
+        2 => translucent_word(rng)
+        _ => rng.next_u32()
+
+# blend_over over runs of random words of every class, on random lines,
+# equals over() pixel by pixel; the line past the span is left alone.
+[[test]]
+fn test_blend_over_equals_over_pixel_for_pixel_on_random_runs() -> i32
+    var rng: SplitMix64 = SplitMix64.new(6666)
+    var line: [SPAN]u32 = [0; SPAN]
+    var want: [SPAN]u32 = [0; SPAN]
+    var src: [SPAN]u32 = [0; SPAN]
+    for _ in 0..PROPERTY_SPANS
+        let n: i64 = rng.range(0, SPAN as u64 + 1) as i64
+        var i: i64 = 0
+        while i < n
+            let word: u32 = source_word(@&rng)
+            let end: i64 = i + rng.range(1, LONGEST_RUN + 1) as i64
+            while i < end and i < n
+                src[i] = word
+                i += 1
+        for k in 0..SPAN
+            line[k] = rng.next_u32() & 0x00FFFFFF
+            want[k] = if k < n then over(line[k], src[k]) else line[k]
+        let words: [u32] = @src
+        blend_over(@line, words[0..n])
+        for k in 0..SPAN
+            assert line[k] == want[k], "blend_over is over() at every pixel"
     0
