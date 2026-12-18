@@ -60,7 +60,8 @@ input.ritz
   ▼
 [monomorph] generic_infer fills in type args from call arguments;
   │         monomorph specialises generic fns/structs and (with
-  │         struct_index) rewrites `m[k]` on a struct into its Index call
+  │         struct_index) rewrites `m[k]` on a struct into its Index call;
+  │         value_cycle then refuses a type that contains itself by value
   ▼
 [sema]      sema_walk runs the checks registered on Sema (sema, sema_type,
   │         must_use, generic_method, field_slot, ...) over exactly the
@@ -418,6 +419,12 @@ empty. A note that belongs to a move goes on that check's own entry.
   `Name__<hash>` by the second parse pass in the files that see it, its
   methods keep their `T_m` symbols, and a bare variant is judged over the
   enums its file sees.
+
+- `value_cycle` — a struct or enum may not contain itself by value
+  (§9.1, #6782): "`A` contains itself by value through `b`", at the field's
+  type. Run by main after monomorphisation (so `W<A>` inside `A` is seen)
+  and before Sema, whose walks over a type's parts end only on a finite
+  type.
 
 - `view_life` — a view read after the local it borrows from was dropped,
   moved or reassigned (§13.5, #6246). Hooks note each node's view class
