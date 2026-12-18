@@ -18,11 +18,16 @@
 # exact state the records were made on, so records need not be idempotent.
 # An operation that needs a file record no copy holds changes nothing; the
 # record's range is recorded Damaged (damage.ritz) and replay carries on.
+#
+# A Groups that seals its records seals its log blocks too, under the same
+# owner's key (zil_block.ritz): the machine key's, or the dataset's when it
+# has its own. Replay opens each sealed payload under the key its block
+# names, so a log waits for its dataset's key as the tree does.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Bytes }
+import ritzlib.span { Bytes, span_from_vec }
 import ritzlib.strview { StrView }
 import goliath.format { FormatError, BLOCK_SIZE, Hash256, hash256_zero }
 import goliath.ref { Laddr }
@@ -38,9 +43,12 @@ import goliath.file_data {
 import goliath.directory {
     DirError, root_create, dir_mkdir, create, link, dir_unlink, dir_rmdir, dir_rename, dir_symlink
 }
-import goliath.zil_block { LogHead, LogBlock, LOG_PAYLOAD_MAX, log_head_key, log_head_decode }
+import goliath.pool_key { KeyError, Sealer }
+import goliath.zil_block {
+    LogHead, LogBlock, LogSealError, SealedPayload, LOG_RECORDS_MAX, log_head_key, log_head_decode
+}
 import goliath.zil_record { LogOp, LogEntry, LogRecords, Written, Pointed, Attrs, LOG_WRITE_MAX }
-import goliath.zil_chain { CopySource, LogWalk, log_walk }
+import goliath.zil_chain { CopySource, LogWalk, WalkedBlock, log_walk }
 
 # The sequence of a pool's first log block.
 pub const FIRST_SEQUENCE: u64 = 1
@@ -52,6 +60,8 @@ pub enum LogError
     Txg(TxgError)
     Store(StoreError)       # a log block's write or the flush failed
     Format(FormatError)     # a record does not encode, or a replayed one does not decode
+    Key(KeyError)           # a block did not seal, or a replayed one did not open, under its key
+    Plain                   # a replayed block is plain in the log of a pool under the machine key
     NoSpace                 # no free block for the next log block
     Failed                  # a log write failed: nothing more is logged until a commit
 
@@ -285,11 +295,11 @@ fn write_batch<D: NodeStore + RootSink + RecordStore, A: Space>(
     g: @&Groups<D, A>,
 ) -> Result<(), LogError>
     let batch: u64 = log.batch +% 1
-    var payload: Vec<u8> = vec_zeroed<u8>(LOG_PAYLOAD_MAX)
+    var payload: Vec<u8> = vec_zeroed<u8>(LOG_RECORDS_MAX)
     var i: i64 = 0
     while i < log.pending.len()
         var used: i64 = 0
-        while i < log.pending.len() and used + log.pending[i].bytes.len() <= LOG_PAYLOAD_MAX
+        while i < log.pending.len() and used + log.pending[i].bytes.len() <= LOG_RECORDS_MAX
             let rec: @Vec<u8> = @log.pending[i].bytes
             for b in 0..rec.len()
                 payload.set(used + b, rec.get(b))
@@ -327,6 +337,7 @@ fn write_block<D: NodeStore + RootSink + RecordStore, A: Space>(
         previous: log.at.previous,
         hash: hash256_zero(),
         length: payload.len,
+        key_index: 0,
     }
     match sealed_to(g, @log.pool_id, @header, log.at.at, payload)
         Ok(hash) =>
@@ -337,19 +348,33 @@ fn write_block<D: NodeStore + RootSink + RecordStore, A: Space>(
             g.space().release(next, 1)
             Err(why)
 
-# Seal `payload` under `header` and write it at `at`; the block's hash.
+# Write `records` as the block `header` describes at `at`, sealed under the
+# groups' log key when they seal their records; the block's hash.
 fn sealed_to<D: NodeStore + RootSink + RecordStore, A: Space>(
     g: @&Groups<D, A>,
     pool_id: [u8],
     header: @LogBlock,
     at: Laddr,
-    payload: [u8],
+    records: [u8],
 ) -> Result<Hash256, LogError>
     var block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
-    let hash: Hash256 = match header.seal(pool_id, payload, block[0..BLOCK_SIZE])
-        Ok(digest) => digest
-        Err(why) => return Err(LogError.Format(why))
-    match g.device().write_blocks(at, block[0..BLOCK_SIZE])
+    let out: [u8] = block[0..BLOCK_SIZE]
+    let key: Option<@&Sealer> = match g.log_sealer()
+        Ok(k) => k
+        Err(why) => return Err(LogError.Key(why))
+    let hash: Hash256 = match key
+        Some(k) =>
+            match header.seal_under(pool_id, records, out, k)
+                Ok(digest) => digest
+                Err(why) =>
+                    match why
+                        LogSealError.Format(f) => return Err(LogError.Format(f))
+                        LogSealError.Key(e) => return Err(LogError.Key(e))
+        None =>
+            match header.seal(pool_id, records, out)
+                Ok(digest) => digest
+                Err(why) => return Err(LogError.Format(why))
+    match g.device().write_blocks(at, out)
         Ok(_) => Ok(hash)
         Err(why) => Err(LogError.Store(why))
 
@@ -407,7 +432,7 @@ pub fn log_replay<D: NodeStore + RootSink + RecordStore + CopySource, A: Space, 
     let mounted: u64 = match g.last_committed()
         Some(c) => c.txg
         None => 0
-    let applied: i64 = replay_walk(g, h, @walk, mounted)?
+    let applied: i64 = replay_walk(g, h, @walk, mounted, @pool_id)?
     var log: IntentLog = IntentLog {
         pool_id: pool_id,
         at: walk.end,
@@ -466,39 +491,92 @@ fn replay_op<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
                         _ => Err(LogError.File(f))
                 _ => Err(why)
 
+# The records of a sealed walked block, opened under the key it names;
+# None for a plain block, whose payload is its records. A plain block is
+# refused on a pool under the machine key: whatever wrote it did not hold
+# the key.
+fn opened_records<D: NodeStore + RootSink + RecordStore, A: Space>(
+    g: @&Groups<D, A>,
+    block: @WalkedBlock,
+    pool_id: [u8],
+) -> Result<Option<Vec<u8>>, LogError>
+    let payload: [u8] = block.payload[0..block.payload.len()]
+    let parts: SealedPayload = match block.header.sealed_parts(payload)
+        Some(p) => p
+        None =>
+            if g.refuses_plain()
+                return Err(LogError.Plain)
+            return Ok(None)
+    var aad: [88]u8 = [0; 88]
+    match block.header.aad_into(pool_id, @aad)
+        Ok(_) => pass
+        Err(why) => return Err(LogError.Format(why))
+    var records: Vec<u8> = vec_zeroed<u8>(parts.ct_to - parts.ct_from)
+    let ct: [u8] = payload[parts.ct_from..parts.ct_to]
+    match g.open_log(@parts.tag, @aad, ct, records[0..records.len()])
+        Ok(_) => Ok(Some(records))
+        Err(why) => Err(LogError.Key(why))
+
+# Where a replay is: the group it applies, and the operations applied.
+struct Replaying
+    applying: u64
+    applied: i64
+
+# What one block's records came to.
+enum BlockReplay
+    Next                    # every record was applied or was of a group already held
+    Stop                    # a record of a group past the one replay applies: the end
+
 # Apply the whole batches of `walk` past group `mounted`; the count applied.
 fn replay_walk<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
     g: @&Groups<D, A>,
     h: @H,
     walk: @LogWalk,
     mounted: u64,
+    pool_id: [u8],
 ) -> Result<i64, LogError>
-    var applying: u64 = mounted +% 1
-    var applied: i64 = 0
+    var at: Replaying = Replaying { applying: mounted +% 1, applied: 0 }
     var first: i64 = 0
     for i in 0..walk.blocks.len()
         if walk.blocks[i].header.batch != walk.blocks[first].header.batch
-            return Ok(applied)
+            return Ok(at.applied)
         if not walk.blocks[i].header.ends_batch
             continue
         for b in first..i + 1
-            let payload: @Vec<u8> = @walk.blocks[b].payload
-            var records: LogRecords = LogRecords.new(payload[0..payload.len()])
-            loop
-                let found = match records.next()
-                    Ok(r) => r
-                    Err(why) => return Err(LogError.Format(why))
-                let rec = match found
-                    Some(r) => r
-                    None => break
-                if rec.txg < applying
-                    continue
-                if rec.txg > applying
-                    return Ok(applied)
-                match rec.entry
-                    LogEntry.GroupClosed => applying = applying +% 1
-                    LogEntry.Op(op) =>
-                        if replay_op(g, h, @op)?
-                            applied += 1
+            let block: @WalkedBlock = @walk.blocks[b]
+            var step: BlockReplay = BlockReplay.Next
+            match opened_records(g, block, pool_id)?
+                Some(plain) =>
+                    step = replay_block(g, h, span_from_vec<u8>(@plain), @&at)?
+                None =>
+                    step = replay_block(g, h, span_from_vec<u8>(@block.payload), @&at)?
+            match step
+                BlockReplay.Stop => return Ok(at.applied)
+                BlockReplay.Next => pass
         first = i + 1
-    Ok(applied)
+    Ok(at.applied)
+
+# Apply the records `records` of one block from where `at` is, moving it on.
+fn replay_block<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    records: [u8],
+    at: @&Replaying,
+) -> Result<BlockReplay, LogError>
+    var each: LogRecords = LogRecords.new(records)
+    loop
+        let found = match each.next()
+            Ok(r) => r
+            Err(why) => return Err(LogError.Format(why))
+        let rec = match found
+            Some(r) => r
+            None => return Ok(BlockReplay.Next)
+        if rec.txg < at.applying
+            continue
+        if rec.txg > at.applying
+            return Ok(BlockReplay.Stop)
+        match rec.entry
+            LogEntry.GroupClosed => at.applying = at.applying +% 1
+            LogEntry.Op(op) =>
+                if replay_op(g, h, @op)?
+                    at.applied += 1

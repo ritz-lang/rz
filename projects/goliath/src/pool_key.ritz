@@ -21,7 +21,9 @@
 #   zero to 4096
 #
 # Entries are in increasing key index order, and index 0 is never used: a
-# zero key index marks a plain block.
+# zero key index marks a plain block. The machine key's indices are below
+# DATASET_INDEX_BIT and a dataset key table's (dataset_key.ritz) are at or
+# above it, so the index a block names says which table holds its salt.
 
 import ritzlib.box { Box, box_new }
 import ritzlib.gvec { Vec, vec_new }
@@ -54,6 +56,10 @@ pub const MAX_KEY_ENTRIES: i64 = (BLOCK_SIZE - KEY_TABLE_ENTRIES_OFF) / KEY_ENTR
 # The generation of the machine key; rotation (a later card) raises it.
 pub const MACHINE_KEY_GENERATION: u32 = 1
 
+# The lowest key index of a dataset key table; every machine key index is
+# below it.
+pub const DATASET_INDEX_BIT: u32 = 0x8000_0000
+
 const NONCE_LEN: i64 = 12
 const COUNTER_BYTES: i64 = 8
 
@@ -69,12 +75,14 @@ pub enum KeyError
     Generation(u32)         # the entry is of this master key generation, not the one held
     Cipher(CryptoError)     # the cipher refused the buffers
     NoMemory                # a sealer's keys could not be allocated
+    SaltReused              # the salt is already an entry's: its keys would repeat nonces
 
 # What a derived key encrypts. Each purpose has its own key and counter.
 pub enum KeyPurpose
     Node                    # tree node bodies
     Space                   # bitmap pages and the chunk table
     Data                    # file records
+    Log                     # intent log records
 
 # The pool's master key, 32 bytes, wiped when dropped.
 pub struct MachineKey
@@ -142,17 +150,36 @@ impl KeyTable
                 return Some(self.entries[i])
         None
 
-    # Record `salt` under the index after the highest one, and return it.
+    # Record `salt` under the machine key index after the highest one, and
+    # return it.
     pub fn add(self: @&KeyTable, salt: [16]u8) -> Result<u32, KeyError>
+        if self.next_index(0)? >= DATASET_INDEX_BIT
+            return Err(KeyError.TableFull)
+        self.add_above(0, MACHINE_KEY_GENERATION, salt)
+
+    # Record `salt` for master key `generation` under the index after the
+    # highest one and after `floor`, and return it.
+    pub fn add_above(
+        self: @&KeyTable,
+        floor: u32,
+        generation: u32,
+        salt: [16]u8,
+    ) -> Result<u32, KeyError>
+        let index: u32 = self.next_index(floor)?
+        self.entries.push(KeyEntry { index: index, generation: generation, salt: salt })
+        Ok(index)
+
+    # The index `add_above(floor, ..)` would record; TableFull when none is left.
+    fn next_index(self: @KeyTable, floor: u32) -> Result<u32, KeyError>
         let count: i64 = self.entries.len()
         if count >= MAX_KEY_ENTRIES
             return Err(KeyError.TableFull)
-        let last: u32 = if count == 0 then 0 else self.entries[count - 1].index
+        var last: u32 = if count == 0 then 0 else self.entries[count - 1].index
+        if last < floor
+            last = floor
         if last == 0xFFFFFFFF
             return Err(KeyError.TableFull)
-        let index: u32 = last + 1
-        self.entries.push(KeyEntry { index: index, generation: MACHINE_KEY_GENERATION, salt: salt })
-        Ok(index)
+        Ok(last + 1)
 
     # Keep only the entries `keep` names; the order stays increasing.
     pub fn retain(self: @&KeyTable, keep: [u32])
@@ -255,10 +282,11 @@ fn purpose_info(purpose: KeyPurpose) -> [u8]
         Node => "goliath2 node"
         Space => "goliath2 space"
         Data => "goliath2 data"
+        Log => "goliath2 log"
 
-fn derive(master: @MachineKey, entry: @KeyEntry, purpose: KeyPurpose) -> DerivedKey
+# The key of `purpose` under `entry`, derived from the master key `ikm`.
+fn derive(ikm: [u8], entry: @KeyEntry, purpose: KeyPurpose) -> DerivedKey
     let salt: [u8] = @entry.salt
-    let ikm: [u8] = @master.bytes
     let prk: Prk = Hkdf.extract(salt, ikm)
     var bytes: [32]u8 = [0; 32]
     let out: [u8] = @bytes
@@ -312,7 +340,17 @@ impl Sealer
         table: @KeyTable,
         purpose: KeyPurpose,
     ) -> Result<Sealer, KeyError>
-        sealer_of(SealerKeys { opens: entry_keys(master, table, purpose), writer: None })
+        Sealer.reader_under(@master.bytes, MACHINE_KEY_GENERATION, table, purpose)
+
+    # `reader` for the master key `ikm` of generation `generation`: a
+    # dataset's, whose table is its own.
+    fn reader_under(
+        ikm: [u8],
+        generation: u32,
+        table: @KeyTable,
+        purpose: KeyPurpose,
+    ) -> Result<Sealer, KeyError>
+        sealer_of(SealerKeys { opens: entry_keys(ikm, generation, table, purpose), writer: None })
 
     # A sealer of `purpose` under entry `index` of `table`, its counter at
     # the start: the index must be one no block yet names under this salt.
@@ -322,14 +360,25 @@ impl Sealer
         purpose: KeyPurpose,
         index: u32,
     ) -> Result<Sealer, KeyError>
+        Sealer.writer_under(@master.bytes, MACHINE_KEY_GENERATION, table, purpose, index)
+
+    # `writer` for the master key `ikm` of generation `generation`.
+    fn writer_under(
+        ikm: [u8],
+        generation: u32,
+        table: @KeyTable,
+        purpose: KeyPurpose,
+        index: u32,
+    ) -> Result<Sealer, KeyError>
         let entry: KeyEntry = match table.entry(index)
             Some(e) => e
             None => return Err(KeyError.NoEntry(index))
-        if entry.generation != MACHINE_KEY_GENERATION
+        if entry.generation != generation
             return Err(KeyError.Generation(entry.generation))
-        let derived: DerivedKey = derive(master, @entry, purpose)
+        let derived: DerivedKey = derive(ikm, @entry, purpose)
         let writer: WriterKey = WriterKey { index: index, key: derived, counter: 0 }
-        sealer_of(SealerKeys { opens: entry_keys(master, table, purpose), writer: Some(writer) })
+        let opens: Vec<EntryKey> = entry_keys(ikm, generation, table, purpose)
+        sealer_of(SealerKeys { opens: opens, writer: Some(writer) })
 
     # The index it seals under; 0, which no entry has, for a reader.
     pub fn key_index(self: @Sealer) -> u32
@@ -367,14 +416,14 @@ impl Sealer
         Err(KeyError.NoEntry(sealed.key_index))
 
 # Each entry of `table` with its key for `purpose`, when the entry is of
-# the master key generation held.
-fn entry_keys(master: @MachineKey, table: @KeyTable, purpose: KeyPurpose) -> Vec<EntryKey>
+# `generation`, the master key generation held.
+fn entry_keys(ikm: [u8], generation: u32, table: @KeyTable, purpose: KeyPurpose) -> Vec<EntryKey>
     var opens: Vec<EntryKey> = vec_new<EntryKey>()
     for i in 0..table.entries.len()
         let entry: @KeyEntry = @table.entries[i]
         var key: Option<DerivedKey> = None
-        if entry.generation == MACHINE_KEY_GENERATION
-            key = Some(derive(master, entry, purpose))
+        if entry.generation == generation
+            key = Some(derive(ikm, entry, purpose))
         opens.push(EntryKey { index: entry.index, generation: entry.generation, key: key })
     opens
 
@@ -411,6 +460,100 @@ fn key_open(
                 CryptoError.AuthenticationFailed => Err(KeyError.Refused)
                 _ => Err(KeyError.Cipher(why))
 
+# The sealers of a dataset's file records and intent log records, under
+# one master key.
+pub struct RecordKeys
+    data: Sealer
+    log: Sealer
+
+impl RecordKeys
+    # Readers of `table` under the master key `ikm` of `generation`.
+    pub fn reader(ikm: [u8], generation: u32, table: @KeyTable) -> Result<RecordKeys, KeyError>
+        Ok(RecordKeys {
+            data: Sealer.reader_under(ikm, generation, table, KeyPurpose.Data)?,
+            log: Sealer.reader_under(ikm, generation, table, KeyPurpose.Log)?,
+        })
+
+    # Writers under entry `index` of `table`, which open any entry of it.
+    pub fn writer(
+        ikm: [u8],
+        generation: u32,
+        table: @KeyTable,
+        index: u32,
+    ) -> Result<RecordKeys, KeyError>
+        Ok(RecordKeys {
+            data: Sealer.writer_under(ikm, generation, table, KeyPurpose.Data, index)?,
+            log: Sealer.writer_under(ikm, generation, table, KeyPurpose.Log, index)?,
+        })
+
+# The record keys a pool's groups seal and open file records and log
+# records with: the pool's, under the machine key, and its dataset's, under
+# the dataset's own key. A record names a key index of one table or the
+# other (DATASET_INDEX_BIT), so each opens under the keys of its owner.
+pub struct Keyring
+    machine: Option<RecordKeys> # None on a pool without a machine key
+    dataset: DatasetKeys
+
+# Whether the dataset has its own key, and whether it is loaded.
+pub enum DatasetKeys
+    Unkeyed                 # its records are the pool's: sealed under the machine key, or plain
+    Loaded(RecordKeys)
+    Locked                  # its key is not loaded: its records neither read nor are written
+
+impl Keyring
+    # The keyring of a plain pool: records are written as they are.
+    pub fn plain() -> Keyring
+        Keyring { machine: None, dataset: DatasetKeys.Unkeyed }
+
+    # The keyring of a pool under the machine key, its records sealed with `machine`.
+    pub fn sealed(machine: RecordKeys) -> Keyring
+        Keyring { machine: Some(machine), dataset: DatasetKeys.Unkeyed }
+
+    # True when new records are written sealed, or refused while locked.
+    pub fn seals(self: @Keyring) -> bool
+        match @self.dataset
+            DatasetKeys.Unkeyed => self.refuses_plain()
+            DatasetKeys.Loaded(_) => true
+            DatasetKeys.Locked => true
+
+    # True when a plain record is refused: the pool is under the machine
+    # key, so whatever wrote one did not hold it.
+    pub fn refuses_plain(self: @Keyring) -> bool
+        match @self.machine
+            Some(_) => true
+            None => false
+
+    # Seal the dataset's records with `keys` from now on, or, with None,
+    # lock them.
+    pub fn load(self: @&Keyring, keys: Option<RecordKeys>)
+        self.dataset = match keys
+            Some(k) => DatasetKeys.Loaded(k)
+            None => DatasetKeys.Locked
+
+    # The keys new records are sealed with; None when they are written
+    # plain, Locked when the dataset's key is not loaded.
+    pub fn writer(self: @&Keyring) -> Result<Option<@&RecordKeys>, KeyError>
+        match @&self.dataset
+            DatasetKeys.Loaded(k) => return Ok(Some(@&*k))
+            DatasetKeys.Locked => return Err(KeyError.Locked)
+            DatasetKeys.Unkeyed => pass
+        match @&self.machine
+            Some(k) => Ok(Some(@&*k))
+            None => Ok(None)
+
+    # The keys that open a record sealed under key index `index`: Locked
+    # when they are the dataset's and it is not loaded, NoEntry when that
+    # table's keys are not held.
+    pub fn opener(self: @Keyring, index: u32) -> Result<@RecordKeys, KeyError>
+        if index >= DATASET_INDEX_BIT
+            return match @self.dataset
+                DatasetKeys.Loaded(k) => Ok(@k)
+                DatasetKeys.Locked => Err(KeyError.Locked)
+                DatasetKeys.Unkeyed => Err(KeyError.NoEntry(index))
+        match @self.machine
+            Some(k) => Ok(@k)
+            None => Err(KeyError.NoEntry(index))
+
 # The keys of one mount: the key table with this mount's entry, and a
 # sealer for each purpose under it.
 pub struct PoolKeys
@@ -418,6 +561,7 @@ pub struct PoolKeys
     node: Sealer
     space: Sealer
     data: Sealer
+    log: Sealer
 
 impl PoolKeys
     # The keys of a mount that writes under a new entry of `table` for
@@ -430,6 +574,7 @@ impl PoolKeys
             node: Sealer.writer(master, @grown, KeyPurpose.Node, index)?,
             space: Sealer.writer(master, @grown, KeyPurpose.Space, index)?,
             data: Sealer.writer(master, @grown, KeyPurpose.Data, index)?,
+            log: Sealer.writer(master, @grown, KeyPurpose.Log, index)?,
             table: grown,
         })
 
@@ -440,5 +585,6 @@ impl PoolKeys
             node: Sealer.reader(master, table, KeyPurpose.Node)?,
             space: Sealer.reader(master, table, KeyPurpose.Space)?,
             data: Sealer.reader(master, table, KeyPurpose.Data)?,
+            log: Sealer.reader(master, table, KeyPurpose.Log)?,
             table: table.clone(),
         })

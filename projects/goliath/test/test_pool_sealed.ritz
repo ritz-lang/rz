@@ -5,6 +5,7 @@
 # Refs hash the ciphertext.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import ritzlib.strview { StrView }
 import goliath.format { BLOCK_SIZE }
@@ -24,14 +25,24 @@ import goliath.pool_mount {
     pool_rollback_sealed
 }
 import goliath.pool_space { PoolSpace }
-import goliath.pool_key { MachineKey, KeyTable, KeyError, PoolKeys, Sealer, key_table_decode }
+import goliath.pool_key {
+    MachineKey, KeyTable, KeyError, PoolKeys, RecordKeys, Sealer, DATASET_INDEX_BIT,
+    key_table_decode
+}
+import goliath.dataset_key { DatasetKey, DATASET_ENTRIES_OFF, dataset_record_key }
 import goliath.txg { Groups, HELD_STATES }
 import cryptosec.crypto_error { CryptoError }
 import goliath.file_data { file_create, file_write, file_read, file_stat }
 import goliath.file_records { FileError, extent_of }
 import goliath.scrub { scrub_pass }
-import goliath.volume { VolumeError, volume_open_logged }
+import goliath.volume { Volume, VolumeError, volume_open_logged }
+import test.support.sealers { dataset_writers }
 import goliath.uberblock { Uberblock }
+import goliath.zil_block {
+    LogBlock, LogHead, SealedPayload, LOG_HEADER_SIZE, log_block_open, log_head_decode, log_head_key
+}
+import goliath.zil_chain { CopySource }
+import goliath.txg { RecordStore }
 import goliath.uberblock_ring { ring_import }
 import test.support.sim_labels { SimLabels, sim_labels }
 import test.support.sim_device { SIM_UNLIMITED, SimImage }
@@ -287,16 +298,10 @@ fn newest_state(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> Uberblock
             assert false, "the rings read"
             unreachable("asserted")
 
-# The data sealer of a user's dataset: a key the pool does not hold.
+# The record keys of a user's dataset: a key the pool does not hold.
 [[test_helper]]
-fn user_data_key() -> Sealer
-    let user: MachineKey = MachineKey.new([0x77; 32])
-    let empty: KeyTable = KeyTable.new()
-    match PoolKeys.new(@user, @empty, salt_of(9))
-        Ok(k) => k.data
-        Err(_) =>
-            assert false, "the user's keys"
-            unreachable("asserted")
+fn user_data_key() -> RecordKeys
+    dataset_writers(0x77, salt_of(9))
 
 [[test]]
 fn test_pool_sealed_scrub_repairs_a_locked_datasets_block() -> i32
@@ -503,20 +508,247 @@ fn test_pool_sealed_a_key_given_to_a_plain_pool_is_refused_by_name() -> i32
                     assert false, "MountError.NotSealed"
     0
 
-# The intent log writes its records in the clear, so a pool that seals its
-# records refuses a logged volume rather than leak a file's bytes through it.
-[[test]]
-fn test_pool_sealed_refuses_a_logged_volume() -> i32
-    var g: Groups<PoolDevices<SimLabels>, PoolSpace> = unlocked(sealed_set(1), 2)
+type SealedVol = Volume<PoolDevices<SimLabels>, PoolSpace>
+
+# The logged volume over `g`.
+[[test_helper]]
+fn logged_on(g: Groups<PoolDevices<SimLabels>, PoolSpace>) -> SealedVol
     let id: [16]u8 = g.device().pool_id()
     match volume_open_logged(g, 1, id)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "a sealed pool's volume opens with its log"
+            unreachable("asserted")
+
+[[test_helper]]
+fn vol_commit(v: @&SealedVol)
+    match v.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the volume commits"
+
+[[test_helper]]
+fn vol_ok(r: Result<(), VolumeError>)
+    match r
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the volume operation runs"
+
+# Cut the power under `v`, losing what was not flushed, and mount again
+# with the machine key, writing under `salt`.
+[[test_helper]]
+fn crashed_sealed(v: SealedVol, salt: u8) -> Groups<PoolDevices<SimLabels>, PoolSpace>
+    var devs: Vec<SimLabels> = v.into_groups().close().close()
+    for d in 0..devs.len()
+        devs[d].sim.power_loss()
+        devs[d].sim.set_write_calls(SIM_UNLIMITED)
+    unlocked(devs, salt)
+
+# The marker repeated to `len` bytes.
+fn marker_bytes(len: i64) -> Vec<u8>
+    var data: Vec<u8> = vec_zeroed<u8>(len)
+    for i in 0..len
+        data.set(i, MARKER.get(i % MARKER.len))
+    data
+
+fn user_key() -> DatasetKey
+    let raw: [32]u8 = [0x42; 32]
+    match DatasetKey.from_bytes(@raw)
+        Ok(k) => k
+        Err(_) => unreachable("32 bytes are a dataset key")
+
+[[test_helper]]
+fn read_path(v: @&SealedVol, path: StrView) -> Vec<u8>
+    match v.read(path)
+        Ok(data) => data
+        Err(_) =>
+            assert false, "the file reads"
+            unreachable("asserted")
+
+# A sealed pool seals its intent log under the machine key: a synced write
+# reaches the device only as ciphertext, and replays after a crash.
+[[test]]
+fn test_pool_sealed_logged_volume_seals_its_log_and_replays_it() -> i32
+    var v: SealedVol = logged_on(unlocked(sealed_set(1), 2))
+    vol_commit(@&v)
+    let data: Vec<u8> = marker_bytes(3000)
+    vol_ok(v.write("/f", data[0..data.len()], None, false, 2))
+    vol_ok(v.sync())
+    var back: SealedVol = logged_on(crashed_sealed(v, 3))
+    assert back.replayed() > 0, "the synced write replayed"
+    same(@read_path(@&back, "/f"), @data)
+    var devs: Vec<SimLabels> = back.into_groups().close().close()
+    assert not device_holds_marker(@&devs), "no log block or record holds the bytes in the clear"
+    0
+
+# A plain log block in a sealed pool's chain was not written by a holder
+# of the machine key: replay refuses it rather than apply what it says.
+[[test]]
+fn test_pool_sealed_replay_refuses_a_plain_log_block() -> i32
+    var v: SealedVol = logged_on(unlocked(sealed_set(1), 2))
+    vol_commit(@&v)
+    let data: Vec<u8> = marker_bytes(100)
+    vol_ok(v.write("/f", data[0..data.len()], None, false, 2))
+    let head_item: [17]u8 = log_head_key()
+    let head: LogHead = match v.groups().get(@head_item)
+        Ok(found) =>
+            match found
+                Some(value) =>
+                    match log_head_decode(value[0..value.len()])
+                        Ok(h) => h
+                        Err(_) =>
+                            assert false, "the head decodes"
+                            unreachable("asserted")
+                None =>
+                    assert false, "a committed log head"
+                    unreachable("asserted")
+        Err(_) =>
+            assert false, "get"
+            unreachable("asserted")
+    vol_ok(v.sync())
+    var g: Groups<PoolDevices<SimLabels>, PoolSpace> = v.into_groups()
+    let id: [16]u8 = g.device().pool_id()
+    var block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    match g.device().read_copy(0, head.at, block[0..BLOCK_SIZE])
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the synced block reads"
+    let h: LogBlock = match log_block_open(block[0..BLOCK_SIZE], @id)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the synced block verifies"
+            unreachable("asserted")
+    let payload: [u8] = block[LOG_HEADER_SIZE..LOG_HEADER_SIZE + h.length]
+    let parts: SealedPayload = match h.sealed_parts(payload)
+        Some(p) => p
+        None =>
+            assert false, "a sealed pool's log block is sealed"
+            unreachable("asserted")
+    var aad: [88]u8 = [0; 88]
+    match h.aad_into(@id, @aad)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "aad"
+    var records: Vec<u8> = vec_zeroed<u8>(parts.ct_to - parts.ct_from)
+    let ct: [u8] = payload[parts.ct_from..parts.ct_to]
+    match g.open_log(@parts.tag, @aad, ct, records[0..records.len()])
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the machine key opens its own log"
+    var plain: LogBlock = h
+    plain.key_index = 0
+    var forged: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    match plain.seal(@id, records[0..records.len()], forged[0..BLOCK_SIZE])
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a plain block of the same records"
+    match g.device().write_blocks(head.at, forged[0..BLOCK_SIZE])
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the forged block is written"
+    var mounted: Groups<PoolDevices<SimLabels>, PoolSpace> = unlocked(g.close().close(), 3)
+    let pool_id: [16]u8 = mounted.device().pool_id()
+    match volume_open_logged(mounted, 1, pool_id)
         Ok(_) =>
-            assert false, "the intent log cannot be sealed yet"
+            assert false, "a plain block is not replayed on a sealed pool"
         Err(why) =>
             match why
-                VolumeError.LogUnsealed => pass
+                VolumeError.Io => pass
                 _ =>
-                    assert false, "LogUnsealed"
+                    assert false, "Io"
+    0
+
+# A keyed dataset's file records are sealed under its own key: the
+# machine key alone does not open them, and its loaded key does.
+[[test]]
+fn test_pool_sealed_keyed_records_do_not_open_under_the_machine_key() -> i32
+    var v: SealedVol = logged_on(unlocked(sealed_set(1), 2))
+    vol_ok(v.assign_key(user_key(), salt_of(20)))
+    let data: Vec<u8> = marker_bytes(5000)
+    vol_ok(v.write("/f", data[0..data.len()], None, false, 2))
+    vol_commit(@&v)
+    let ino: u64 = match v.stat("/f")
+        Ok(st) => st.ino
+        Err(_) =>
+            assert false, "stat"
+            0
+    var g = unlocked(v.into_groups().close().close(), 3)
+    var probe: [16]u8 = [0; 16]
+    match file_read(@&g, ino, 0, @probe)
+        Ok(_) =>
+            assert false, "the machine key alone does not open a keyed dataset's record"
+        Err(why) =>
+            match why
+                FileError.Key(_, e) =>
+                    match e
+                        KeyError.NoEntry(index) =>
+                            assert index >= DATASET_INDEX_BIT, "names the dataset's table"
+                        _ =>
+                            assert false, "NoEntry"
+                _ =>
+                    assert false, "FileError.Key"
+    var again: SealedVol = logged_on(g)
+    assert again.is_locked(), "a keyed dataset mounts locked"
+    vol_ok(again.load_key(user_key(), salt_of(21)))
+    same(@read_path(@&again, "/f"), @data)
+    let devs: Vec<SimLabels> = again.into_groups().close().close()
+    let found: Vec<Finding> = sealed_findings(span_from_vec<SimLabels>(@devs))
+    assert found.len() == 0, "check verifies a keyed dataset without its key"
+    0
+
+# A keyed dataset's log is sealed under its own key: after a crash it
+# waits for the key, and replays once the key is loaded.
+[[test]]
+fn test_pool_sealed_keyed_log_replays_after_load() -> i32
+    var v: SealedVol = logged_on(unlocked(sealed_set(1), 2))
+    vol_ok(v.assign_key(user_key(), salt_of(30)))
+    let data: Vec<u8> = marker_bytes(2000)
+    vol_ok(v.write("/f", data[0..data.len()], None, false, 2))
+    vol_ok(v.sync())
+    var mounted: SealedVol = logged_on(crashed_sealed(v, 3))
+    assert mounted.is_locked(), "locked until the key is loaded"
+    assert mounted.replayed() == 0, "no replay without the key"
+    vol_ok(mounted.load_key(user_key(), salt_of(31)))
+    assert mounted.replayed() > 0, "the sealed log replayed under the loaded key"
+    same(@read_path(@&mounted, "/f"), @data)
+    var devs: Vec<SimLabels> = mounted.into_groups().close().close()
+    assert not device_holds_marker(@&devs), "the dataset's bytes are nowhere in the clear"
+    0
+
+# A device writer who changes the dataset record cannot forge its MAC: the
+# right key refuses the changed record by name.
+[[test]]
+fn test_pool_sealed_forged_dataset_record_is_refused_by_name() -> i32
+    var v: SealedVol = logged_on(unlocked(sealed_set(1), 2))
+    vol_ok(v.assign_key(user_key(), salt_of(40)))
+    var g: Groups<PoolDevices<SimLabels>, PoolSpace> = v.into_groups()
+    let item: [17]u8 = dataset_record_key()
+    var value: Vec<u8> = match g.get(@item)
+        Ok(found) =>
+            match found
+                Some(bytes) => bytes
+                None =>
+                    assert false, "the dataset record"
+                    unreachable("asserted")
+        Err(_) =>
+            assert false, "get"
+            unreachable("asserted")
+    value.set(DATASET_ENTRIES_OFF + 8, value.get(DATASET_ENTRIES_OFF + 8) ^ 1)
+    match g.insert(@item, span_from_vec<u8>(@value))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "insert"
+    commit(@&g)
+    var forged: SealedVol = logged_on(g)
+    match forged.load_key(user_key(), salt_of(41))
+        Ok(_) =>
+            assert false, "a changed record is not believed"
+        Err(why) =>
+            match why
+                VolumeError.Forged => pass
+                _ =>
+                    assert false, "Forged"
+    assert forged.is_locked(), "a forged record unlocks nothing"
     0
 
 # The newest state on `devs`.

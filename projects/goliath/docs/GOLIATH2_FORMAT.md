@@ -591,14 +591,11 @@ the proposal (5.7):
 The intent log's head is kind 6, the one item keyed (0, 6, 0): object 0 is
 the dataset itself, since no inode is 0 (section 8, "The intent log").
 `Orphan` is kind 7, keyed (0, 7, ino) with an empty value. A damage
-record is kind 8 ("Damage records", below). The key check is kind 9, the
-one item keyed (0, 9, 0), present only in a keyed dataset:
-32 bytes, HMAC-SHA256 under the dataset's master key of the ASCII label
-`goliath2 dataset key check 1` (`src/dataset_key.ritz`). A dataset that
-holds it mounts locked and is unlocked only by a key whose check matches
-(proposal 6.16, "Loading, unloading and a locked dataset"); until the
-dataset record exists in the root tree (F6), it stands in for that record's
-MAC. `Intent` is kind 10, keyed (0, 10, ino); its
+record is kind 8 ("Damage records", below). The dataset record (F6,
+section 12.2) is kind 9, the one item keyed (0, 9, 0), present only in a
+keyed dataset. A dataset that holds it mounts locked and is unlocked only
+by a key whose check matches and whose MAC the record carries (proposal
+6.16, "Loading, unloading and a locked dataset"). `Intent` is kind 10, keyed (0, 10, ino); its
 value (`src/intent.ritz`) is 16 bytes: the intent's kind at 0 (u8; 1 is
 Truncate), seven reserved zero bytes, and at 8 the first record index
 still to drop (u64, little-endian). A value of another length, an unknown
@@ -959,10 +956,10 @@ A value of any other length is refused (`BadLength`).
 |---:|---:|---|
 | 0 | 4 | magic `GLG2` |
 | 4 | 2 | version, 1 |
-| 6 | 1 | flags: bit 0, the last block of its batch |
+| 6 | 1 | flags: bit 0, the last block of its batch; bit 1, sealed |
 | 7 | 1 | reserved, zero |
 | 8 | 4 | payload length, at most 3,976 |
-| 12 | 4 | reserved, zero |
+| 12 | 4 | key index: the key a sealed payload is under; zero when plain |
 | 16 | 16 | pool id |
 | 32 | 8 | sequence: one more than the previous block's |
 | 40 | 8 | batch: the flush the block was written in |
@@ -970,6 +967,21 @@ A value of any other length is refused (`BadLength`).
 | 56 | 32 | previous: the hash of the previous block |
 | 88 | 32 | hash: BLAKE3-256 of the block with this field zero |
 | 120 | | payload: records, then zero to the end of the block |
+
+A block carries at most 3,952 bytes of records, sealed or not. A
+**sealed** block (F8) has bit 1 set and a non-zero key index, and its
+payload is the counter (u64), the records' ciphertext and the 16-byte
+tag: ChaCha20-Poly1305 under the key index's log key, the counter the
+nonce as in section 12.1, with the block's first 88 bytes, its key index
+zero, as associated data. A key index without bit 1, bit 1 without one,
+or a sealed payload too short for its counter and tag does not decode.
+The hash covers the stored bytes, so the chain is walked and its copies
+checked without the key. A Groups that seals its records seals its log
+blocks too, under the same owner's key: the machine key's (`goliath2
+log`), or the dataset's own (section 12.2). Replay opens each block under
+the key its index names, so a keyed dataset's log waits for its key, and
+on a pool under the machine key it refuses a plain block
+(`LogError.Plain`), which no key holder wrote.
 
 A block is believed only when it hashes to its own hash, holds the pool's
 id, decodes, and carries the sequence and previous hash the chain expects
@@ -1005,8 +1017,8 @@ mode, uid and gid (u32 each), and a name is a length byte and its bytes:
 | 13 | Symlink | directory, ino, owner, stamp, name, the target (the rest of the body, at most 3,072 bytes) |
 | 14 | SetAttr | ino, mode (u32), modification time (i64), change time (i64), change stamp (u64) |
 
-A record fits one block's payload: a write is logged as pieces of at most
-3,929 bytes, which replay applies in order. A record is refused for an
+A record fits one block's 3,952 bytes of records: a write is logged as
+pieces of at most 3,905 bytes, which replay applies in order. A record is refused for an
 unknown kind (`BadKind`), a body shorter or longer than its kind's
 (`Short`, `BadLength`) or a record size that is none (`BadLength`).
 
@@ -1244,8 +1256,11 @@ document applies each. None is open.
 Proposal section 6.16 encrypts each block once, under its owner's key: pool
 metadata and the system dataset under the machine key, each user or shared
 dataset under its own master key. K2 encrypts pool metadata and the system
-dataset under the machine key (F1 to F4, F7; section 12.1); the rest is
-plain until its card lands. Each delta below is checked against what G1 already writes
+dataset under the machine key (F1 to F4, F7; section 12.1), and a user
+dataset's file records and intent log under its own key (F6, F8; section
+12.2). A user dataset's tree nodes stay under the machine key until the
+root tree holds the dataset record and the dataset tree is a tree of its
+own; the rest is plain until its card lands. Each delta below is checked against what G1 already writes
 (`src/label.ritz`, `uberblock.ritz`, `ref.ritz`, `node.ritz`,
 `chunk.ritz`, `chunk_table.ritz`, `chunk_bitmap.ritz`). Each delta's card
 fixes its byte layout and changes this page, the decoder and its layout
@@ -1258,9 +1273,9 @@ test in the same commit (section 10).
 | F3 | Uberblock (section 2) | An Edge (80 bytes) to the machine key's key-table block, at the start of the reserved region (offset 400). | Yes. It takes 80 of the 560 reserved bytes | K2 #6004 |
 | F4 | Machine key table | A new plaintext block (magic `GKT2`): the header, then (key index u32, generation u32, salt [16]u8) per entry. It is copied on write like any block, and its hash is in the F3 Ref. | Yes. It is a new structure | K2 #6004 |
 | F5 | Pool label (section 2) | Incompatible feature bit 0, *encryption*. Machine-key keyslots (passphrase, recovery, TPM) in bytes 112 to 4,096, which are zero today and covered by the label hash. A keyslot change rewrites the four labels one at a time, and any one that verifies will do. | Yes. Bytes 112 to 4,096 are refused when non-zero today | K6 #6007 (passphrase and recovery slots), K7 #6008 (TPM slot) |
-| F6 | Root tree items (section 6) | The dataset record gains the key family id, the master key generation, a MAC under the dataset's key, and for a drop box the drop public key and an Edge to the staging tree. New items: a key table per key family, a member slot per (dataset, member key id) holding an X25519 sealed box, and the re-key cursor. | Yes. G1 encodes no root-tree item yet | K2 #6004 (record, key table), K5 #6006 (member and drop slots, rotation cursor) |
+| F6 | Root tree items (section 6) | The dataset record gains the key family id, the master key generation, a MAC under the dataset's key, and for a drop box the drop public key and an Edge to the staging tree. New items: a key table per key family, a member slot per (dataset, member key id) holding an X25519 sealed box, and the re-key cursor. | Yes. G1 encodes no root-tree item yet. Until the root tree exists, the record, with the family's key table inside it, is the dataset tree's item (0, 9, 0) (section 12.2) | K2 #6004 (record, key table), K5 #6006 (member and drop slots, rotation cursor) |
 | F7 | Chunk table and bitmap pages (section 3) | Encrypted under the machine key. A bitmap page is sealed in place: its slot in the chunk item carries the key index, the counter and the 16-byte tag, so the page stays one block. The chunk table's items are sealed with its header as associated data; the header carries the key index, counter and tag. Both hashes are over the stored bytes. | Not in G1: its 40-byte slot and 48-byte table header had no room for a key index, a nonce or a tag. Decision #6023 (Option A) revised the format: the slot is 68 bytes, the item 364, and the table is version 2 with an 80-byte header and its items after it, 11 to a block. G1 images are not migrated | K2 #6004 |
-| F8 | Intent log records (section 8) | Encrypted under the dataset's key, header plain, as section 6.16 says: the payload is the ciphertext and a 16-byte tag, and the hash covers the stored bytes. | Yes. The block header stays plain; K2 fixes where the key index and the tag go | K2 #6004 |
+| F8 | Intent log records (section 8) | Encrypted under the dataset's key, header plain, as section 6.16 says: the payload is the counter, the ciphertext and a 16-byte tag, the key index is in the header's word at 12 and its flag in bit 1, and the hash covers the stored bytes. | Yes. The word at 12 and bit 1 were refused when set | K2 #6004 |
 
 The chunk table holds at most 2,880 chunks; the chunk tree replaces it, and
 takes its encryption from the Ref (F1, F2), before a pool past that size
@@ -1335,8 +1350,53 @@ from one that verifies. A Groups whose data key is not loaded
 (`load_data_key(None)`) is locked: a sealed record reads as
 `FileError.Sealed` and a write is refused (`KeyError.Locked`).
 
-**No intent log yet.** Intent log records are written in the clear until
-F8 seals them, so `volume_open_logged` refuses a pool that seals its
-records (`VolumeError.LogUnsealed`) rather than write a file's bytes and
-names through the log, and a sealed pool's changes reach the device only
-by commits.
+**The intent log** of a pool under the machine key is sealed (F8, section
+8) under `goliath2 log`, derived as the other purposes are. The walk that
+picks the entries a mount keeps notes each log block's key index with the
+Refs', so an entry a log still needs is not dropped before its replay.
+
+### 12.2 A dataset's own key
+
+A dataset given a key (`Volume.assign_key`) seals its file records and
+log records under keys derived from its master key, and a mount opens it
+locked (`load_key` and `unload_key`, section 6). Its record (F6,
+`src/dataset_key.ritz`) is the value of item (0, 9, 0), integers
+little-endian:
+
+| Offset | Width | Field |
+|---:|---:|---|
+| 0 | 4 | magic `0x32534447` (`GDS2`) |
+| 4 | 2 | version, 1 |
+| 6 | 2 | entry count, at most 64 |
+| 8 | 4 | key family id (1 until K5 gives each family its own) |
+| 12 | 4 | master key generation, 1 |
+| 16 | 32 | key check: HMAC-SHA256 under the master key of `goliath2 dataset key check 1` |
+| 48 | 24 × count | entries: key index u32, master key generation u32, salt [16]u8 |
+| 48 + 24 × count | 32 | MAC: HMAC-SHA256 under the master key of every byte before it |
+
+`dataset_record_decode` refuses a wrong magic or version, a count past 64
+or a length that is not the count's, and indices below `0x8000_0000` or
+not strictly increasing. A dataset table's indices start at `0x8000_0000`
+and a machine table's stay below it, so the index a Ref or log block
+names says which table holds its salt. `load_key` refuses a key whose
+check does not match (`WrongKey`) and, with the right key, a record whose
+MAC does not verify (`Forged`), the dataset still locked.
+
+Each load that writes (and `assign_key`) adds an entry with a salt from
+the system's random source, refusing one an entry already holds
+(`KeyError.SaltReused`), and commits the record before anything is sealed
+under it. Its keys are HKDF-SHA256 with the entry's salt, the dataset's
+master key and the purposes `goliath2 data` and `goliath2 log`, so no
+(key, nonce) pair repeats across loads, mounts or copies of an image. The
+same load drops every entry that no node, record or log block of the held
+states names (the mount's walk) and that no earlier load of the volume
+added. A read-only load adds nothing and opens with every entry.
+
+The records of the dataset open only under its key: the machine key alone
+names a dataset index it does not hold (`KeyError.NoEntry`), and an
+unloaded key reads as locked (`FileError.Sealed`, `VolumeError.Locked`).
+Records written before the dataset was keyed keep the key they were
+written under. A Ref hashes the ciphertext, so check and scrub verify and
+mend a keyed dataset's records without its key. A plain record is refused
+only on a pool under the machine key: a plain pool authenticates nothing,
+so a dataset keyed there still reads the plain records written before.

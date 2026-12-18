@@ -42,7 +42,7 @@ import goliath.tree {
     tree_open, tree_reload, tree_get, tree_insert, tree_remove, tree_seek, tree_write_node,
     gang_header_any, gang_header_write
 }
-import goliath.pool_key { KeyError, Sealer, SealTag }
+import goliath.pool_key { KeyError, Keyring, Sealer, SealTag, RecordKeys }
 import goliath.gang { GangHeader, GangPiece, GangError, GANG_MAX_PIECES, GANG_HEADER_BLOCKS }
 
 # Groups between a free and the reuse of the block.
@@ -118,6 +118,9 @@ pub enum RecordFault
 # names it, so the group's flush makes it durable ahead of the root that
 # reaches it.
 pub trait RecordStore
+    # Each key index a node, record or log block of the committed states
+    # the store held when it was opened names: what a key table keeps.
+    fn named_keys(self: @&Self) -> Vec<u32>
     # How many copies the blocks at `at` have.
     fn record_copies(self: @&Self, at: Laddr) -> i64
     # Read copy `copy`, below record_copies(at), of the blocks at `at`.
@@ -275,19 +278,13 @@ pub struct Groups<D, A>
     poisoned: bool
     read_only: bool
     locked: bool            # the tree is wiped; only `unlock` reads it again
-    data: DataKey
+    keys: Keyring
     node_budget: i64        # loaded nodes the tree keeps between operations (`set_node_budget`)
 
 # How a file record was written: as it is, or sealed under the data key.
 pub enum Sealing
     Plain
     Sealed(SealTag)
-
-# The key a Groups seals and opens file records with.
-enum DataKey
-    Plain                   # a pool without a machine key: records as they are
-    Sealed(Sealer)
-    Locked                  # records are sealed, and the key is not loaded
 
 # A volume with an empty tree whose first group is 1. Nothing is on the
 # device until the first sync.
@@ -309,7 +306,7 @@ pub fn groups_create<D: NodeStore + RootSink, A: Space>(
         poisoned: false,
         read_only: false,
         locked: false,
-        data: DataKey.Plain,
+        keys: Keyring.plain(),
         node_budget: NODES_UNBOUNDED,
     }
 
@@ -321,10 +318,11 @@ pub fn groups_open<D: NodeStore + RootSink, A: Space>(
     hash: HashId,
     last: Committed,
 ) -> Result<Groups<D, A>, TxgError>
-    groups_open_under(dev, space, kind, hash, last, None, DataKey.Plain)
+    groups_open_under(dev, space, kind, hash, last, None, Keyring.plain())
 
 # `groups_open` for a pool under the machine key: its tree's nodes are
-# sealed and opened with `node`, its file records with `data`.
+# sealed and opened with `node`, its file records and log records with
+# `records`.
 pub fn groups_open_sealed<D: NodeStore + RootSink, A: Space>(
     dev: D,
     space: A,
@@ -332,9 +330,9 @@ pub fn groups_open_sealed<D: NodeStore + RootSink, A: Space>(
     hash: HashId,
     last: Committed,
     node: Sealer,
-    data: Sealer,
+    records: RecordKeys,
 ) -> Result<Groups<D, A>, TxgError>
-    groups_open_under(dev, space, kind, hash, last, Some(node), DataKey.Sealed(data))
+    groups_open_under(dev, space, kind, hash, last, Some(node), Keyring.sealed(records))
 
 fn groups_open_under<D: NodeStore + RootSink, A: Space>(
     dev: D,
@@ -343,7 +341,7 @@ fn groups_open_under<D: NodeStore + RootSink, A: Space>(
     hash: HashId,
     last: Committed,
     node: Option<Sealer>,
-    data: DataKey,
+    keys: Keyring,
 ) -> Result<Groups<D, A>, TxgError>
     var device: D = dev
     let tree: Tree = match tree_open(@&device, kind, hash, last.root, last.txg + 1, node)
@@ -361,7 +359,7 @@ fn groups_open_under<D: NodeStore + RootSink, A: Space>(
         poisoned: false,
         read_only: false,
         locked: false,
-        data: data,
+        keys: keys,
         node_budget: NODES_UNBOUNDED,
     })
 
@@ -376,37 +374,53 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     pub fn is_read_only(self: @Groups<D, A>) -> bool
         self.read_only
 
-    # True when file records are sealed: under a key, or locked without one.
+    # True when file records and log records are written sealed: under the
+    # machine key or the dataset's, or locked without the dataset's.
     pub fn seals_data(self: @Groups<D, A>) -> bool
-        match @self.data
-            DataKey.Plain => false
-            DataKey.Sealed(_) => true
-            DataKey.Locked => true
+        self.keys.seals()
+
+    # True when a plain record is refused: the pool is under the machine
+    # key, so whatever wrote one did not hold it.
+    pub fn refuses_plain(self: @Groups<D, A>) -> bool
+        self.keys.refuses_plain()
 
     # Seal a file record's `pt` into `ct` under the data key: Plain for a
     # plain pool, whose records are written as they are, and Locked when the
-    # key is not loaded.
+    # dataset's key is not loaded.
     pub fn seal_data(self: @&Groups<D, A>, pt: [u8], ct: [u8]) -> Result<Sealing, KeyError>
-        match @&self.data
-            DataKey.Plain => Ok(Sealing.Plain)
-            DataKey.Sealed(k) => Ok(Sealing.Sealed(k.seal("", pt, ct)?))
-            DataKey.Locked => Err(KeyError.Locked)
+        match self.keys.writer()?
+            Some(k) => Ok(Sealing.Sealed(k.data.seal("", pt, ct)?))
+            None => Ok(Sealing.Plain)
 
     # Open a sealed record's `ct` into `pt` under the key `tag` names:
-    # Locked when no data key is loaded, NoEntry on a plain pool, which
-    # holds no key.
+    # Locked when that key is the dataset's and it is not loaded, NoEntry
+    # when no key of that table is held.
     pub fn open_data(self: @Groups<D, A>, tag: @SealTag, ct: [u8], pt: [u8]) -> Result<(), KeyError>
-        match @self.data
-            DataKey.Sealed(k) => k.open(tag, "", ct, pt)
-            DataKey.Plain => Err(KeyError.NoEntry(tag.key_index))
-            DataKey.Locked => Err(KeyError.Locked)
+        self.keys.opener(tag.key_index)?.data.open(tag, "", ct, pt)
 
-    # Seal and open file records with `data` from now on, or, with None,
-    # lock them: a sealed record then neither reads nor is written.
-    pub fn load_data_key(self: @&Groups<D, A>, data: Option<Sealer>)
-        self.data = match data
-            Some(k) => DataKey.Sealed(k)
-            None => DataKey.Locked
+    # The sealer new log records are sealed with: None when they are
+    # written plain, Locked when the dataset's key is not loaded.
+    pub fn log_sealer(self: @&Groups<D, A>) -> Result<Option<@&Sealer>, KeyError>
+        match self.keys.writer()?
+            Some(k) => Ok(Some(@&k.log))
+            None => Ok(None)
+
+    # Open a sealed log payload's `ct` into `pt`, authenticating `aad`,
+    # under the key `tag` names, as `open_data` does.
+    pub fn open_log(
+        self: @Groups<D, A>,
+        tag: @SealTag,
+        aad: [u8],
+        ct: [u8],
+        pt: [u8],
+    ) -> Result<(), KeyError>
+        self.keys.opener(tag.key_index)?.log.open(tag, aad, ct, pt)
+
+    # Seal and open the dataset's records with `keys` from now on, or, with
+    # None, lock them: a record under the dataset's key then neither reads
+    # nor is written. Records under the machine key still read.
+    pub fn load_data_key(self: @&Groups<D, A>, keys: Option<RecordKeys>)
+        self.keys.load(keys)
 
     # The group changes go to.
     pub fn open_txg(self: @Groups<D, A>) -> u64

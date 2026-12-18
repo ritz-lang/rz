@@ -12,10 +12,10 @@
 #
 #   0    magic      u32           (GLG2)
 #   4    version    u16           (1)
-#   6    flags      u8            (bit 0: the last block of its batch)
+#   6    flags      u8            (bit 0: the last block of its batch; bit 1: sealed)
 #   7    reserved   u8            (zero)
 #   8    length     u32           (payload bytes)
-#   12   reserved   u32           (zero)
+#   12   key index  u32           (the key a sealed payload is under; zero when plain)
 #   16   pool id    16 x u8
 #   32   sequence   u64           (one more than the previous block's)
 #   40   batch      u64           (the flush the block was written in)
@@ -24,9 +24,16 @@
 #   88   hash       32 x u8       (the pool hash, over the block with this field zero)
 #   120  payload    length bytes of records (zil_record.ritz)
 #   zero to 4096
+#
+# A sealed block's payload is the counter (u64), the records' ciphertext
+# and the 16-byte tag. They are sealed under the key index's key, the
+# counter the nonce, with the header's first 88 bytes, its key index
+# zero, as associated data; the hash covers the stored bytes, so the
+# chain verifies without the key.
 
 import ritzlib.result { Result }
 import ritzlib.span { Bytes }
+import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.endian {
     endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u16_le,
     endian_write_u32_le, endian_write_u64_le
@@ -34,10 +41,11 @@ import ritzlib.endian {
 import cryptosec.hash { hash_256 }
 import goliath.format {
     FormatError, BLOCK_SIZE, HASH_LEN, Hash256, hash256_zero, hash256_read, hash256_write,
-    format_fits, format_transfer, format_zero
+    TAG_LEN, format_fits, format_transfer, format_zero
 }
 import goliath.ref { Laddr, HASH_ALG_DEFAULT }
 import goliath.record { link_key }
+import goliath.pool_key { KeyError, SealTag, Sealer }
 
 # The dataset-tree kind of the log head item, keyed (LOG_OBJECT, KIND_LOG, 0).
 pub const KIND_LOG: u8 = 6
@@ -58,7 +66,7 @@ pub const LOG_VERSION_OFF: i64 = 4
 pub const LOG_FLAGS_OFF: i64 = 6
 pub const LOG_RESERVED_A_OFF: i64 = 7
 pub const LOG_LENGTH_OFF: i64 = 8
-pub const LOG_RESERVED_B_OFF: i64 = 12
+pub const LOG_KEY_INDEX_OFF: i64 = 12
 pub const LOG_POOL_ID_OFF: i64 = 16
 pub const LOG_SEQUENCE_OFF: i64 = 32
 pub const LOG_BATCH_OFF: i64 = 40
@@ -70,13 +78,32 @@ pub const LOG_HEADER_SIZE: i64 = 120
 # The flag of a batch's last block.
 pub const LOG_FLAG_BATCH_END: u8 = 1
 
+# The flag of a block whose payload is sealed.
+pub const LOG_FLAG_SEALED: u8 = 2
+
 # Payload bytes one block carries.
 pub const LOG_PAYLOAD_MAX: i64 = BLOCK_SIZE - LOG_HEADER_SIZE
+
+# The bytes a sealed payload adds to its records: the counter and the tag.
+pub const LOG_SEAL_OVERHEAD: i64 = 8 + TAG_LEN
+
+# Record bytes one block carries, sealed or not.
+pub const LOG_RECORDS_MAX: i64 = LOG_PAYLOAD_MAX - LOG_SEAL_OVERHEAD
+
+# The associated data of a sealed payload: the header before its hash.
+pub const LOG_AAD_LEN: i64 = LOG_HASH_OFF
+
+const COUNTER_LEN: i64 = 8
 # Why a block is not the next block of a pool's log.
 pub enum LogBlockError
     Format(FormatError)     # the header does not decode
     Hash                    # the block does not hash to the hash it carries
     Foreign                 # the block belongs to another pool
+
+# Why records could not be sealed into a log block.
+pub enum LogSealError
+    Format(FormatError)
+    Key(KeyError)
 
 # Where a log's chain continues: the block, its sequence and the hash it
 # must carry as `previous`.
@@ -94,6 +121,7 @@ pub struct LogBlock
     previous: Hash256
     hash: Hash256
     length: i64             # payload bytes, at most LOG_PAYLOAD_MAX
+    key_index: u32          # the key its payload is sealed under; zero when plain
 
 # The key of the log head item.
 pub fn log_head_key() -> [17]u8
@@ -134,34 +162,128 @@ fn block_digest(block: [u8]) -> Result<Hash256, FormatError>
         Err(_) => Err(FormatError.BadHashAlg(HASH_ALG_DEFAULT))
 
 impl LogBlock
-    # Seal `payload` as a log block of pool `pool_id` into `out`, BLOCK_SIZE
-    # bytes, with this header's fields; its hash is filled in and returned.
+    # Write `payload`, the records as they are, as a plain log block of pool
+    # `pool_id` into `out`, BLOCK_SIZE bytes, with this header's fields; its
+    # hash is filled in and returned.
     pub fn seal(
         self: @LogBlock,
         pool_id: [u8],
         payload: [u8],
         out: [u8],
     ) -> Result<Hash256, FormatError>
-        if out.len != BLOCK_SIZE
-            return Err(FormatError.BadLength(out.len as u32))
         if payload.len > LOG_PAYLOAD_MAX
             return Err(FormatError.BadLength(payload.len as u32))
+        self.head_into(pool_id, payload.len, Payload.Plain, out)?
+        format_transfer(out, LOG_HEADER_SIZE, payload, 0, payload.len)?
+        finish(out)
+
+    # `seal` with `records` encrypted under `key` (the format's section 8,
+    # "The intent log"): the counter, ciphertext and tag are the payload,
+    # and the key's index is written into the header.
+    pub fn seal_under(
+        self: @LogBlock,
+        pool_id: [u8],
+        records: [u8],
+        out: [u8],
+        key: @&Sealer,
+    ) -> Result<Hash256, LogSealError>
+        if records.len > LOG_RECORDS_MAX
+            return Err(LogSealError.Format(FormatError.BadLength(records.len as u32)))
+        let stored: i64 = records.len + LOG_SEAL_OVERHEAD
+        seal_step(self.head_into(pool_id, stored, Payload.Sealed, out))?
+        var aad: [88]u8 = [0; 88]
+        for i in 0..LOG_AAD_LEN
+            aad[i] = out[i]
+        let ct_at: i64 = LOG_HEADER_SIZE + COUNTER_LEN
+        let tag: SealTag = match key.seal(@aad, records, out[ct_at..ct_at + records.len])
+            Ok(t) => t
+            Err(why) => return Err(LogSealError.Key(why))
+        endian_write_u32_le(out, LOG_KEY_INDEX_OFF, tag.key_index)
+        endian_write_u64_le(out, LOG_HEADER_SIZE, tag.counter)
+        let tag_at: i64 = ct_at + records.len
+        for i in 0..TAG_LEN
+            out[tag_at + i] = tag.tag[i]
+        seal_step(finish(out))
+
+    # The header's first LOG_AAD_LEN bytes as written, its key index zero,
+    # into `out`, exactly that long: the associated data its sealed payload
+    # was sealed with.
+    pub fn aad_into(self: @LogBlock, pool_id: [u8], out: [u8]) -> Result<(), FormatError>
+        if out.len != LOG_AAD_LEN
+            return Err(FormatError.BadLength(out.len as u32))
+        var block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+        let kind: Payload = if self.key_index != 0 then Payload.Sealed else Payload.Plain
+        self.head_into(pool_id, self.length, kind, block[0..BLOCK_SIZE])?
+        for i in 0..LOG_AAD_LEN
+            out[i] = block[i]
+        Ok(())
+
+    # The key, counter and tag of a sealed block whose payload is
+    # `payload`, and the ciphertext's bytes in it; None for a plain block.
+    pub fn sealed_parts(self: @LogBlock, payload: [u8]) -> Option<SealedPayload>
+        if self.key_index == 0 or payload.len < LOG_SEAL_OVERHEAD
+            return None
+        var tag: [16]u8 = [0; 16]
+        let tag_at: i64 = payload.len - TAG_LEN
+        for i in 0..TAG_LEN
+            tag[i] = payload[tag_at + i]
+        let named: SealTag = SealTag {
+            key_index: self.key_index,
+            counter: endian_read_u64_le(payload, 0),
+            tag: tag,
+        }
+        Some(SealedPayload { tag: named, ct_from: COUNTER_LEN, ct_to: tag_at })
+
+    # The header without its hash, its key index zero, into `out`, which is
+    # zeroed: a block of `stored` payload bytes of `kind`.
+    fn head_into(
+        self: @LogBlock,
+        pool_id: [u8],
+        stored: i64,
+        kind: Payload,
+        out: [u8],
+    ) -> Result<(), FormatError>
+        if out.len != BLOCK_SIZE
+            return Err(FormatError.BadLength(out.len as u32))
         if pool_id.len != 16
             return Err(FormatError.BadLength(pool_id.len as u32))
         format_zero(out, 0, BLOCK_SIZE)?
         endian_write_u32_le(out, LOG_MAGIC_OFF, LOG_MAGIC)
         endian_write_u16_le(out, LOG_VERSION_OFF, LOG_VERSION)
-        out[LOG_FLAGS_OFF] = if self.ends_batch then LOG_FLAG_BATCH_END else 0
-        endian_write_u32_le(out, LOG_LENGTH_OFF, payload.len as u32)
+        var flags: u8 = if self.ends_batch then LOG_FLAG_BATCH_END else 0
+        match kind
+            Payload.Sealed => flags = flags | LOG_FLAG_SEALED
+            Payload.Plain => pass
+        out[LOG_FLAGS_OFF] = flags
+        endian_write_u32_le(out, LOG_LENGTH_OFF, stored as u32)
         format_transfer(out, LOG_POOL_ID_OFF, pool_id, 0, 16)?
         endian_write_u64_le(out, LOG_SEQUENCE_OFF, self.sequence)
         endian_write_u64_le(out, LOG_BATCH_OFF, self.batch)
         endian_write_u64_le(out, LOG_NEXT_OFF, self.next.block)
-        hash256_write(@self.previous, out, LOG_PREVIOUS_OFF)?
-        format_transfer(out, LOG_HEADER_SIZE, payload, 0, payload.len)?
-        let digest: Hash256 = block_digest(out)?
-        hash256_write(@digest, out, LOG_HASH_OFF)?
-        Ok(digest)
+        hash256_write(@self.previous, out, LOG_PREVIOUS_OFF)
+
+# What a block's payload holds: the records as they are, or sealed.
+enum Payload
+    Plain
+    Sealed
+
+# Where a sealed payload's parts are: its key, counter and tag, and its
+# ciphertext at payload[ct_from..ct_to].
+pub struct SealedPayload
+    tag: SealTag
+    ct_from: i64
+    ct_to: i64
+
+# Fill in the hash of the block in `out` and return it.
+fn finish(out: [u8]) -> Result<Hash256, FormatError>
+    let digest: Hash256 = block_digest(out)?
+    hash256_write(@digest, out, LOG_HASH_OFF)?
+    Ok(digest)
+
+fn seal_step<T>(r: Result<T, FormatError>) -> Result<T, LogSealError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(LogSealError.Format(why))
 
 fn lift(r: Result<(), FormatError>) -> Result<(), LogBlockError>
     match r
@@ -187,12 +309,16 @@ pub fn log_block_open(block: [u8], pool_id: [u8]) -> Result<LogBlock, LogBlockEr
     if version != LOG_VERSION
         return Err(LogBlockError.Format(FormatError.BadVersion(version)))
     let flags: u8 = block[LOG_FLAGS_OFF]
-    if (flags & ~LOG_FLAG_BATCH_END) != 0
+    if (flags & ~(LOG_FLAG_BATCH_END | LOG_FLAG_SEALED)) != 0
         return Err(LogBlockError.Format(FormatError.BadFlag(flags as u16)))
-    if block[LOG_RESERVED_A_OFF] != 0 or endian_read_u32_le(block, LOG_RESERVED_B_OFF) != 0
+    if block[LOG_RESERVED_A_OFF] != 0
         return Err(LogBlockError.Format(FormatError.Reserved))
+    let sealed: bool = (flags & LOG_FLAG_SEALED) != 0
+    let key_index: u32 = endian_read_u32_le(block, LOG_KEY_INDEX_OFF)
+    if sealed != (key_index != 0)
+        return Err(LogBlockError.Format(FormatError.BadKey))
     let length: u32 = endian_read_u32_le(block, LOG_LENGTH_OFF)
-    if length as i64 > LOG_PAYLOAD_MAX
+    if length as i64 > LOG_PAYLOAD_MAX or (sealed and (length as i64) < LOG_SEAL_OVERHEAD)
         return Err(LogBlockError.Format(FormatError.BadLength(length)))
     for i in LOG_HEADER_SIZE + length as i64..BLOCK_SIZE
         if block[i] != 0
@@ -205,9 +331,10 @@ pub fn log_block_open(block: [u8], pool_id: [u8]) -> Result<LogBlock, LogBlockEr
     Ok(LogBlock {
         sequence: endian_read_u64_le(block, LOG_SEQUENCE_OFF),
         batch: endian_read_u64_le(block, LOG_BATCH_OFF),
-        ends_batch: flags == LOG_FLAG_BATCH_END,
+        ends_batch: (flags & LOG_FLAG_BATCH_END) != 0,
         next: Laddr { block: endian_read_u64_le(block, LOG_NEXT_OFF) },
         previous: previous,
         hash: digest,
         length: length as i64,
+        key_index: key_index,
     })
