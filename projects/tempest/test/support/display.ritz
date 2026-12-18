@@ -1,0 +1,145 @@
+# display: a DisplayPort for the browser window's tests. One buffer big
+# enough for any size a test configures, a queue of the server's events, and
+# what the window sent, in order, with each commit's damage.
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.time { Duration }
+
+import prism.api.clipboard { ClipError }
+import prism.term.display { Buffer, DisplayError, DisplayEvent, DisplayPort }
+import prism.types.hints { SizeHints }
+import prism.types.rect { Rect, Size }
+
+const BUFFER_WIDTH: i64 = 800
+const BUFFER_HEIGHT: i64 = 600
+const BYTES_PER_PIXEL: i64 = 4
+
+# One thing the window sent, in the order it sent it.
+pub enum Sent
+    SizeHint
+    Commit(Vec<Rect>)           # the damage it committed
+    AckConfigure(u32)
+    AckClose
+    Destroy
+
+pub struct FakeDisplay
+    width: u32
+    height: u32
+    pixels: Vec<u8>
+    events: Vec<DisplayEvent>
+    next: i64                   # the next event `poll` gives
+    sent: Vec<Sent>
+
+impl FakeDisplay
+    # A `width` by `height` surface with nothing to say yet.
+    pub fn new(width: u32, height: u32) -> FakeDisplay
+        FakeDisplay {
+            width: width,
+            height: height,
+            pixels: vec_zeroed<u8>(BUFFER_WIDTH * BUFFER_HEIGHT * BYTES_PER_PIXEL),
+            events: vec_new<DisplayEvent>(),
+            next: 0,
+            sent: vec_new<Sent>()
+        }
+
+    # Queues `event` for the window's next look.
+    pub fn push(self: @&FakeDisplay, event: DisplayEvent)
+        self.events.push(event)
+
+    # Everything the window sent, in order.
+    pub fn sent(self: @FakeDisplay) -> @Vec<Sent>
+        @self.sent
+
+    # How many frames the window committed.
+    pub fn commits(self: @FakeDisplay) -> i64
+        var n: i64 = 0
+        for i in 0..self.sent.len()
+            match @self.sent[i]
+                Commit(_) =>
+                    n += 1
+                SizeHint | AckConfigure | AckClose | Destroy => pass
+        n
+
+    # The damage of the last commit; empty before the first.
+    pub fn last_damage(self: @FakeDisplay) -> Vec<Rect>
+        var i: i64 = self.sent.len()
+        while i > 0
+            i -= 1
+            match @self.sent[i]
+                Commit(areas) =>
+                    var out: Vec<Rect> = vec_new<Rect>()
+                    for k in 0..areas.len()
+                        out.push(areas[k])
+                    return out
+                SizeHint | AckConfigure | AckClose | Destroy => pass
+        vec_new<Rect>()
+
+    # A copy of the buffer's top-left `width` by `height` pixels, row by row.
+    pub fn rows(self: @FakeDisplay, width: u32, height: u32) -> Vec<u8>
+        var out: Vec<u8> = vec_new<u8>()
+        let row_bytes: i64 = width as i64 * BYTES_PER_PIXEL
+        for y in 0..(height as i64)
+            let at: i64 = y * BUFFER_WIDTH * BYTES_PER_PIXEL
+            for i in 0..row_bytes
+                out.push(self.pixels[at + i])
+        out
+
+impl DisplayPort for FakeDisplay
+    fn size(self: @FakeDisplay) -> Size
+        Size.new(self.width, self.height)
+
+    fn acquire(self: @&FakeDisplay) -> Option<Buffer>
+        let stride: i64 = BUFFER_WIDTH * BYTES_PER_PIXEL
+        Some(Buffer.new(1, BUFFER_WIDTH, BUFFER_HEIGHT, stride, span_from_vec(@self.pixels)))
+
+    fn commit(self: @&FakeDisplay, buffer: u32, damage: [Rect]) -> Result<(), DisplayError>
+        var areas: Vec<Rect> = vec_new<Rect>()
+        for r in damage
+            areas.push(r)
+        self.sent.push(Sent.Commit(areas))
+        Ok(())
+
+    fn poll(self: @&FakeDisplay) -> Option<DisplayEvent>
+        if self.next >= self.events.len()
+            return None
+        let event: DisplayEvent = self.events.get(self.next)
+        self.next += 1
+        Some(event)
+
+    fn wait(self: @&FakeDisplay, timeout: Duration)
+        pass
+
+    fn ack_configure(self: @&FakeDisplay, serial: u32)
+        self.sent.push(Sent.AckConfigure(serial))
+
+    fn set_title(self: @&FakeDisplay, title: StrView)
+        pass
+
+    fn set_size_hint(self: @&FakeDisplay, hints: SizeHints)
+        self.sent.push(Sent.SizeHint)
+
+    fn set_text_anchor(self: @&FakeDisplay, anchor: Option<Rect>)
+        pass
+
+    fn ack_close(self: @&FakeDisplay)
+        self.sent.push(Sent.AckClose)
+
+    fn destroy_surface(self: @&FakeDisplay)
+        self.sent.push(Sent.Destroy)
+
+    # No clipboard here.
+    fn offer_text(self: @&FakeDisplay)
+        pass
+
+    fn request_text(self: @&FakeDisplay)
+        pass
+
+    fn send_text(self: @&FakeDisplay, channel: u64, text: StrView) -> Result<(), ClipError>
+        Ok(())
+
+    fn receive_text(self: @&FakeDisplay, channel: u64) -> Result<String, ClipError>
+        Err(ClipError.Broken)
