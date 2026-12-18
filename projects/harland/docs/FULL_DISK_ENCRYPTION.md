@@ -277,7 +277,11 @@ narrowed DISPLAY, INPUT and BLOCK (READ and WRITE) copies and revokes them
 when it exits, checks
 that the kernel mounted the volume (the mount counts the boot in
 `/var/boots`), and only then starts
-`prismd` and `prism-session`. Every other mode skips the stage.
+`prismd` and `prism-session`. Every other mode skips the stage. Three
+wrong passphrases (`MAX_ATTEMPTS`, cryptsetup's default; prism
+`src/fde_attempts.ritz`) end the client with `fde_unlock: wrong passphrase
+3 times; halting` and a non-zero exit, and init powers off with no key
+installed.
 
 The alternative is a prompt in the UEFI loader with the derived key
 handed through the boot ABI. It keeps the kernel's boot order unchanged,

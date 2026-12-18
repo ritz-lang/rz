@@ -1,0 +1,203 @@
+# The unlock client's attempt loop against a fake session: a volume sealed
+# under a known passphrase, lines typed from a script, and the key install,
+# the waits and the last frame recorded. Three wrong passphrases end the
+# client with TooManyAttempts and no key; two wrong then the right one opens
+# it; each wrong attempt is counted on the status line, and the retry delay
+# is the failure count's alone.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import cryptosec.argon2 { Argon2Inputs, Argon2Params }
+import cryptosec.fde_header { CipherId, Header, KdfId, KdfParams, Keyslot, MasterKey, keyslot_seal }
+import cryptosec.fde_unlock { CipherKey, Passphrase, retry_delay_ms }
+import fde_attempts { MAX_ATTEMPTS, ClientError, Status, UnlockSession, unlock_attempts }
+import fde_slot { SlotInput }
+
+# Far below the shipped cost: the loop's tests derive a KEK per attempt.
+const TEST_MEMORY_KIB: u32 = 8
+const SECTOR_BYTES: u32 = 512
+const PAYLOAD_SECTORS: u64 = 64
+const RIGHT: StrView = "correct horse"
+const WRONG: StrView = "battery staple"
+
+# A session that types `lines` in order and records what the loop did.
+struct FakeSession
+    lines: [StrView]                # the script, borrowed from the test
+    read: i64
+    statuses: Vec<Status>           # the status each prompt was shown with
+    installs: i64
+    waits: Vec<i64>
+    last: Option<Status>            # what show_final drew
+
+impl UnlockSession for FakeSession
+    fn read_line(self: @&FakeSession, status: @&Status) -> Result<Option<Passphrase>, ClientError>
+        if self.read >= self.lines.len
+            return Err(ClientError.KeyboardUnavailable)
+        self.statuses.push(*status)
+        var typed: Passphrase = Passphrase.new()
+        let line: StrView = self.lines[self.read]
+        for b in line
+            match typed.push(b)
+                Ok(_) => pass
+                Err(_) => return Err(ClientError.KeyboardUnavailable)
+        self.read += 1
+        Ok(Some(typed))
+
+    fn install_key(self: @&FakeSession, key: @CipherKey) -> Result<(), ClientError>
+        self.installs += 1
+        Ok(())
+
+    fn wait_ms(self: @&FakeSession, ms: i64)
+        self.waits.push(ms)
+
+    fn show_final(self: @&FakeSession, status: Status)
+        self.last = Some(status)
+
+fn session_typing(lines: [StrView]) -> FakeSession
+    FakeSession {
+        lines: lines,
+        read: 0,
+        statuses: vec_new<Status>(),
+        installs: 0,
+        waits: vec_new<i64>(),
+        last: None,
+    }
+
+fn test_uuid() -> [16]u8
+    var uuid: [16]u8 = [0; 16]
+    for i in 0..16
+        uuid[i] = (0x80 + i) as u8
+    uuid
+
+# The KEK `passphrase` derives under `slot`'s salt and cost, as a formatter
+# would.
+[[test_helper]]
+fn kek_for(passphrase: StrView, salt: [16]u8) -> [32]u8
+    let base: Argon2Params = Argon2Params.new()
+    let memory: Argon2Params = base.with_memory_kib(TEST_MEMORY_KIB)
+    let passes: Argon2Params = memory.with_passes(1)
+    let params: Argon2Params = passes.with_lanes(1)
+    let salt_view: Span<u8> = @salt
+    let inputs: Argon2Inputs = Argon2Inputs.new(passphrase.as_bytes(), salt_view)
+    match inputs.derive_key(@params)
+        Ok(kek) => kek
+        Err(_) =>
+            assert false, "the test's Argon2id inputs are valid"
+            [0; 32]
+
+# Slot 0 of a volume, sealed under RIGHT.
+[[test_helper]]
+fn sealed_slot() -> SlotInput
+    let master: MasterKey = MasterKey.from_bytes([0x20; 32])
+    let header: Header = Header.format(test_uuid(), SECTOR_BYTES, PAYLOAD_SECTORS,
+                                       CipherId.ChaCha20, KdfId.Argon2id, @master).unwrap()
+    let params: KdfParams = KdfParams.new(TEST_MEMORY_KIB, 1, 1).unwrap()
+    let salt: [16]u8 = [0x10; 16]
+    let slot: Keyslot = Keyslot.new(KdfId.Argon2id, salt, params, [0x40; 12])
+    let sealed: Keyslot = match keyslot_seal(kek_for(RIGHT, salt), @master, 0, @header, @slot)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the test slot seals"
+            slot
+    SlotInput { header: header.add_slot(sealed).unwrap(), index: 0 }
+
+[[test_helper]]
+fn assert_wrong(status: Status, failed: i64)
+    match status
+        Wrong(n) =>
+            assert n == failed, "the status counts the wrong attempts"
+        _ =>
+            assert false, "the prompt says the last passphrase was wrong"
+
+[[test]]
+fn test_fde_attempts_three_wrong_passphrases_halt_with_no_key() -> i32
+    let slot: SlotInput = sealed_slot()
+    let lines: [4]StrView = [WRONG, WRONG, WRONG, RIGHT]
+    var session: FakeSession = session_typing(@lines)
+    match unlock_attempts(@&session, @slot)
+        Err(e) =>
+            match e
+                TooManyAttempts => pass
+                _ =>
+                    assert false, "the client names too many attempts"
+        Ok(_) =>
+            assert false, "three wrong passphrases do not open the volume"
+    assert session.read == MAX_ATTEMPTS, "no fourth prompt"
+    assert session.installs == 0, "no key installed"
+    match session.last
+        Some(status) =>
+            match status
+                Halted => pass
+                _ =>
+                    assert false, "the last frame names the halt"
+        None =>
+            assert false, "the failure is drawn on the frame"
+    0
+
+[[test]]
+fn test_fde_attempts_two_wrong_then_right_opens() -> i32
+    let slot: SlotInput = sealed_slot()
+    let lines: [3]StrView = [WRONG, WRONG, RIGHT]
+    var session: FakeSession = session_typing(@lines)
+    match unlock_attempts(@&session, @slot)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the right passphrase on the third attempt opens the volume"
+    assert session.read == 3, "three prompts"
+    assert session.installs == 1, "the key is installed once"
+    assert session.last.is_none(), "an open volume draws no failure"
+    0
+
+[[test]]
+fn test_fde_attempts_each_prompt_counts_the_wrong_attempts() -> i32
+    let slot: SlotInput = sealed_slot()
+    let lines: [3]StrView = [WRONG, WRONG, RIGHT]
+    var session: FakeSession = session_typing(@lines)
+    match unlock_attempts(@&session, @slot)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the third attempt opens"
+    match session.statuses.get(0)
+        Ready => pass
+        _ =>
+            assert false, "the first prompt is ready"
+    assert session.statuses.len() == 3, "one status per prompt"
+    assert_wrong(session.statuses.get(1), 1)
+    assert_wrong(session.statuses.get(2), 2)
+    0
+
+[[test]]
+fn test_fde_attempts_waits_the_failure_count_delay_between_attempts() -> i32
+    let slot: SlotInput = sealed_slot()
+    let lines: [3]StrView = [WRONG, WRONG, WRONG]
+    var session: FakeSession = session_typing(@lines)
+    match unlock_attempts(@&session, @slot)
+        Ok(_) =>
+            assert false, "three wrong passphrases do not open the volume"
+        Err(_) => pass
+    assert session.waits.len() == MAX_ATTEMPTS - 1, "a wait between attempts, none after the last"
+    assert session.waits.get(0) == retry_delay_ms(1), "the first failure's delay"
+    assert session.waits.get(1) == retry_delay_ms(2), "the second failure's delay"
+    0
+
+[[test]]
+fn test_fde_attempts_status_lines_name_the_attempt() -> i32
+    let wrong: String = Status.Wrong(1).line()
+    assert wrong.eq("wrong passphrase (1 of 3)"), "the attempt and the bound"
+    let halted: String = Status.Halted.line()
+    assert halted.eq("wrong passphrase 3 times; halting"), "the halt"
+    0
+
+[[test]]
+fn test_fde_attempts_refusals_are_warnings() -> i32
+    assert Status.Wrong(1).is_warning(), "a wrong passphrase"
+    assert Status.TooLong.is_warning(), "a refused byte"
+    assert Status.Halted.is_warning(), "the halt"
+    assert not Status.Ready.is_warning(), "the first prompt"
+    assert not Status.Empty.is_warning(), "an empty line is a hint"
+    0
