@@ -54,9 +54,9 @@ import ritzlib.strview
 import ritzlib.option
 
 import ast
-import ritzlib.fs { lstat, read_file, real_path }
+import ritzlib.fs { lstat, read_file, real_path, mode_is_link, path_exists }
 import ritzlib.errno { Errno }
-import path_memo { SymbolKeys }
+import path_memo { SymbolKeys, Canon, DirMark, PackageMark }
 import compile_arena { compile_keep }
 import ritzlib.path { path_absolute }
 
@@ -383,11 +383,54 @@ fn diag_resolved(path: StrView) -> Result<String, Errno>
         Ok(real) => Ok(real)
         Err(_) => path_absolute(path)
 
+# real_path of the directory `dir`, remembered in `keys`. None when some
+# name in it does not exist.
+fn diag_real_dir(keys: @&SymbolKeys, dir: StrView) -> Option<StrView>
+    match keys.real_of(dir)
+        Some(known) => return diag_found(known)
+        None => pass
+    match real_path(dir)
+        Ok(real) => diag_found(keys.remember_real(dir, Canon.Found(real.as_view())))
+        Err(_) => diag_found(keys.remember_real(dir, Canon.Missing))
+
+fn diag_found(answer: Canon) -> Option<StrView>
+    match answer
+        Found(path) => Some(path)
+        Missing => None
+
+# diag_resolved of the file `path`, its directory's real path remembered in
+# `keys`: a file that is no link is its real directory and its name, one
+# lstat. Anything else resolves the whole path.
+fn diag_resolved_in(keys: @&SymbolKeys, path: StrView) -> String
+    let cut: i64 = path.rfind("/")
+    let has_dir: bool = cut < path.len
+    let name: StrView = if has_dir then path.skip(cut + 1) else path
+    let dir: StrView = if not has_dir then "." else if cut == 0 then "/" else path.take(cut)
+    if not (name.is_empty() or name.eq(".") or name.eq(".."))
+        match diag_real_dir(keys, dir)
+            Some(real) =>
+                match diag_plain_file(real, name)
+                    Some(file) => return file
+                    None => pass
+            None => pass
+    diag_resolved(path).unwrap_or(string_from_strview(path))
+
+# `real_dir`/`name` when it exists and is no link, so it is its own real
+# path; None otherwise.
+fn diag_plain_file(real_dir: StrView, name: StrView) -> Option<String>
+    var file: String = string_from_strview(real_dir)
+    if real_dir.len > 1
+        file.push('/')
+    file.push_str(name)
+    match lstat(file.as_view())
+        Ok(st) => if mode_is_link(st.type_mode()) then None else Some(file)
+        Err(_) => None
+
 # The part of `abs` below the longest entry of the search path `path` that
-# holds it, each entry resolved (diag_resolved): `ritzlib/cstr.ritz` for
-# `/share/ritzlib/cstr.ritz` under `/share`.  A view into `abs`.  cas.py's
-# search_entry_key is the same rule.
-fn diag_below_search_entry(abs: StrView, path: StrView) -> Option<StrView>
+# holds it, each entry resolved (diag_resolved, its real path remembered in
+# `keys`): `ritzlib/cstr.ritz` for `/share/ritzlib/cstr.ritz` under
+# `/share`.  A view into `abs`.  cas.py's search_entry_key is the same rule.
+fn diag_below_search_entry(keys: @&SymbolKeys, abs: StrView, path: StrView) -> Option<StrView>
     var best: Option<StrView> = None
     var best_len: i64 = 0
     var rest: StrView = path
@@ -399,12 +442,18 @@ fn diag_below_search_entry(abs: StrView, path: StrView) -> Option<StrView>
                 entry = pair.before
                 rest = pair.after
             None => pass
-        match diag_resolved(entry)   # an empty entry is NoEnt
-            Ok(root) =>
-                if root.len() > best_len and diag_dir_holds(root.as_view(), abs)
-                    best_len = root.len()
+        let root: Option<String> = match diag_real_dir(keys, entry)
+            Some(real) => Some(string_from_strview(real))
+            None =>
+                match path_absolute(entry)   # an empty entry is NoEnt
+                    Ok(abs_entry) => Some(abs_entry)
+                    Err(_) => None
+        match root
+            Some(r) =>
+                if r.len() > best_len and diag_dir_holds(r.as_view(), abs)
+                    best_len = r.len()
                     best = Some(abs.skip(best_len + 1))
-            Err(_) => pass
+            None => pass
     best
 
 # What a private fn's symbol hashes for its file `path` (from emitter_core
@@ -419,63 +468,63 @@ fn diag_below_search_entry(abs: StrView, path: StrView) -> Option<StrView>
 # ritzlib, the builder image's `git archive` and a checkout -- must spell it
 # the same, or one declares a `helper__<hash>` the other's object does not
 # define.  Here, not in emitter_core, which the M1.3 large-file ratchet holds.
-#
-# A compile asks once per private fn, var or const. The emitter asks through
-# diag_symbol_file_key_in, which remembers each answer in the compile's
-# SymbolKeys while the marker that decided it holds (path_memo.ritz), so a
-# repeat lstats that one file instead of walking every ancestor.
 pub fn diag_symbol_file_key(path: StrView) -> String
-    symbol_file_key_walk(path).key
+    var keys: SymbolKeys = SymbolKeys.new()
+    string_from_strview(diag_symbol_file_key_in(@&keys, path))
 
-# diag_symbol_file_key, remembered in `keys`. The view lives on the
-# compile's Arena.
+# diag_symbol_file_key, remembered in `keys` with the walk that decided it,
+# so the files of one directory walk its ancestors once. The view lives on
+# the compile's Arena.
 pub fn diag_symbol_file_key_in(keys: @&SymbolKeys, path: StrView) -> StrView
     match keys.get(path, g_search_path)
         Some(key) => return key
         None => pass
-    let answer: SymbolAnswer = symbol_file_key_walk(path)
-    keys.remember(path, g_search_path, answer.key.as_view(), answer.marker.as_view())
-    compile_keep(answer.key.as_view())
+    let key: String = symbol_file_key_walk(keys, path)
+    keys.remember(path, g_search_path, key.as_view())
 
-# A walk's key, and the file that decided it ("" for a search-path answer).
-struct SymbolAnswer
-    key: String
-    marker: String
-
-fn symbol_answer(key: String, marker: String) -> SymbolAnswer
-    SymbolAnswer { key: key, marker: marker }
-
-fn symbol_file_key_walk(path: StrView) -> SymbolAnswer
+fn symbol_file_key_walk(keys: @&SymbolKeys, path: StrView) -> String
     if path.len + 18 > 4096   # "/ritz-package.toml"
-        return symbol_answer(string_from_strview(path), string_new())
-    let real: String = diag_resolved(path).unwrap_or(string_from_strview(path))
+        return string_from_strview(path)
+    let real: String = diag_resolved_in(keys, path)
     let abs: StrView = real.as_view()
-    # Shortest dir last, as ritz0 walks up from the file.
-    var k: i64 = abs.len - 1
-    while k >= 0
-        if *(abs.ptr + k) == '/'
-            let dir: StrView = abs.take(k)
-            let rel: StrView = abs.skip(k + 1)
-            match diag_dir_package(dir)
-                Some(name) =>
-                    var key: String = string_from_strview("pkg/")
-                    key.push_str(name.as_view())
-                    key.push_str("/")
-                    key.push_str(rel)
-                    var marker: String = string_from_strview(dir)
-                    marker.push_str("/ritz-package.toml")
-                    return symbol_answer(key, marker)
-                None => pass
-            var probe: String = string_with_cap(dir.len + 8)   # "/rz.toml"
-            probe.push_str(dir)
-            probe.push_str("/.git")
-            if lstat(probe.as_view()).is_ok()
-                return symbol_answer(string_from_strview(rel), probe)
-            probe.clear()
-            probe.push_str(dir)
-            probe.push_str("/rz.toml")
-            if lstat(probe.as_view()).is_ok()
-                return symbol_answer(string_from_strview(rel), probe)
-        k -= 1
-    let below: StrView = diag_below_search_entry(abs, g_search_path).unwrap_or(abs)
-    symbol_answer(string_from_strview(below), string_new())
+    let cut: i64 = abs.rfind("/")
+    if cut < abs.len
+        match diag_dir_mark(keys, abs.take(cut))
+            Package(p) =>
+                var key: String = string_from_strview("pkg/")
+                key.push_str(p.name)
+                key.push_str("/")
+                key.push_str(abs.skip(p.dir.len + 1))
+                return key
+            Root(root) => return string_from_strview(abs.skip(root.len + 1))
+            Unmarked => pass
+    let below: StrView = diag_below_search_entry(keys, abs, g_search_path).unwrap_or(abs)
+    string_from_strview(below)
+
+# The mark of the real directory `dir` ("" is `/`): its own package or root
+# marker, else its parent's, as ritz0 walks up from the file. Remembered in
+# `keys` for every directory the walk passes.
+fn diag_dir_mark(keys: @&SymbolKeys, dir: StrView) -> DirMark
+    match keys.mark_of(dir)
+        Some(known) => return known
+        None => pass
+    match diag_dir_package(dir)
+        Some(name) =>
+            let mark: PackageMark = PackageMark { dir: dir, name: name.as_view() }
+            return keys.remember_mark(dir, DirMark.Package(mark))
+        None => pass
+    let git: String = diag_join(dir, "/.git")
+    let workspace: String = diag_join(dir, "/rz.toml")
+    if path_exists(git.as_view()) or path_exists(workspace.as_view())
+        return keys.remember_mark(dir, DirMark.Root(dir))
+    let up: i64 = dir.rfind("/")
+    if up >= dir.len   # `/` itself, or the top of a relative path
+        return keys.remember_mark(dir, DirMark.Unmarked)
+    let parent: DirMark = diag_dir_mark(keys, dir.take(up))
+    keys.remember_mark(dir, parent)
+
+fn diag_join(dir: StrView, name: StrView) -> String
+    var path: String = string_with_cap(dir.len + name.len)
+    path.push_str(dir)
+    path.push_str(name)
+    path

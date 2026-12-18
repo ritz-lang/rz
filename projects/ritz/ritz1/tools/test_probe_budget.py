@@ -1,15 +1,19 @@
 """The resolver's filesystem calls on one fixed import graph stay inside a budget.
 
-A cold compile used to lstat a source once per private function and
-readlink it once per import resolve. The budget is this host count, taken
-with strace; without strace the test skips. A guest's forwarded-call total
-is a different measurement. That the remembered answers leave the IR as it
-was is the bootstrap's to check: ritz1 compiles itself through them.
+The graph has three files in one directory, each with private types, and
+an alias that makes the driver parse the closure twice. A cold compile of
+it once walked every ancestor per private type, opened each source three
+times and its interface twice, and made every directory of each cache
+path. The budgets are this host's counts, taken with strace; without
+strace the test skips. A guest's forwarded-call total is a different
+measurement. That the remembered answers leave the IR as it was is the
+bootstrap's to check: ritz1 compiles itself through them.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -20,13 +24,28 @@ TOOLS = Path(__file__).resolve().parent
 GRAPH = TOOLS / "probe_graph"
 COMPILER = TOOLS.parents[1] / "ritz1" / "build" / "ritz1_bootstrap"
 
-# lstat + open + openat + close + read + readlink. The same graph before
-# the cut was 771 of these (648 of them lstat). After the cut a repeat
-# call lstats only the marker that decided the symbol key, and the total
-# is about 170. 220 leaves room for a few extra libc opens and still fails if
-# the per-function ancestor walk comes back.
-BUDGET = 220
-COUNTED = ("lstat", "open", "openat", "close", "read", "readlink")
+# Each kind's ceiling, one over what a cold compile of the graph makes,
+# with the calls on directories above the test's root left out: a
+# directory's ancestors are walked once for all its files and its real
+# path resolved once (lstat), a source is opened once, by the probe that
+# finds it, which reads its canonical path and its bytes from that open
+# (open, close, read, readlink), and a cache directory is made only when it
+# is missing (mkdir: plus one per name in the root, as the sig's directory
+# mirrors the source's path). Before these cuts the graph made 137 lstat,
+# 60 open, 55 close, 23 read, 31 readlink and 28 mkdir.
+CEILINGS = {
+    "lstat": 36,
+    "open": 27,
+    "openat": 2,
+    "close": 22,
+    "read": 12,
+    "readlink": 14,
+    "mkdir": 4,
+    "rename": 5,
+    "write": 6,
+}
+BUDGET = 128   # with the root's depth added, as mkdir's ceiling
+COUNTED = tuple(CEILINGS)
 
 
 def _compile(root: Path) -> dict[str, int]:
@@ -52,7 +71,7 @@ def _compile(root: Path) -> dict[str, int]:
     }
     cmd = [
         "strace", "-f",
-        "-e", "trace=open,openat,close,read,readlink,lstat,stat,newfstatat",
+        "-e", "trace=" + ",".join(COUNTED),
         "-o", str(trace),
         str(COMPILER), str(root / "main.ritz"), "-o", str(ll),
     ]
@@ -63,14 +82,31 @@ def _compile(root: Path) -> dict[str, int]:
     for line in trace.read_text(errors="replace").splitlines():
         rest = line.split(" ", 1)[1] if " " in line else line
         name = rest.split("(", 1)[0]
-        if name in counts:
+        if name in counts and not _above(rest, root):
             counts[name] += 1
     return counts
 
 
+def _above(call: str, root: Path) -> bool:
+    """True when the call's path is a directory above `root`.
+
+    How many there are depends on where pytest puts `root`, not on ritz1.
+    """
+    match = re.search(r'\("([^"]*)"', call)
+    if match is None:
+        return False
+    path = match.group(1).rstrip("/") or "/"
+    return path == "/" or str(root).startswith(path + "/")
+
+
 def test_import_graph_fs_calls_stay_within_budget(tmp_path: Path) -> None:
-    counts = _compile(tmp_path / "graph")
+    root = tmp_path / "graph"
+    counts = _compile(root)
+    ceilings = dict(CEILINGS, mkdir=CEILINGS["mkdir"] + len(root.parts))
     total = sum(counts.values())
-    assert total <= BUDGET, (
-        f"resolver filesystem calls grew back: {counts} total {total}, budget {BUDGET}"
+    grown = {k: n for k, n in counts.items() if n > ceilings[k]}
+    assert not grown, f"filesystem calls grew back: {grown} over {ceilings}"
+    budget = BUDGET + len(root.parts)
+    assert total <= budget, (
+        f"resolver filesystem calls grew back: {counts} total {total}, budget {budget}"
     )
