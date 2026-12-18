@@ -1,7 +1,12 @@
 # `lx run`'s words, and the container store `lx ps` and `lx rm` read.
 
 import ritzlib.fs { is_dir, mkdir_all, path_join, remove_dir_all }
+import ritzlib.errno { Errno }
+import ritzlib.fs { write_file }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { Ipv4Addr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
@@ -9,7 +14,7 @@ import ritzlib.testlib { sandbox_path }
 
 import lib.container {
     Container, ContainerError, ContainerStore, RunRequest, RunWordsError, Status, SHORT_ID,
-    island_words, mib_of, parse_run,
+    Peer, PortWords, island_words, mib_of, parse_run,
 }
 import oci.config { ImageConfig, merge }
 import oci.pull { ImageRef, parse_image }
@@ -84,6 +89,21 @@ fn test_parse_run_reads_every_flag() -> i32
     0
 
 [[test]]
+fn test_parse_run_reads_publishes_and_a_name() -> i32
+    var words: [7]StrView = ["-p", "8080:80", "--name", "web", "-p", "8443:443", "nginx:alpine"]
+    let req: RunRequest = parsed(@words)
+    assert req.flags.publishes.len == 2, "each -p"
+    assert req.flags.publishes[0].as_view().eq("8080:80"), "the first -p's text"
+    match req.name
+        Some(name) =>
+            assert name.eq("web"), "--name"
+        None =>
+            assert false, "--name is set"
+    var plain: [1]StrView = ["alpine:3.20"]
+    assert parsed(@plain).name.is_none(), "no name unless asked"
+    0
+
+[[test]]
 fn test_parse_run_separate_i_and_t() -> i32
     var words: [3]StrView = ["-i", "-t", "alpine:3.20"]
     let req: RunRequest = parsed(@words)
@@ -102,8 +122,10 @@ fn test_parse_run_refuses_what_names_no_run() -> i32
     refused(@flags_only, "run needs an image: lx run IMAGE [COMMAND...]")
     var no_value: [1]StrView = ["-e"]
     refused(@no_value, "-e needs a value")
-    var unknown: [2]StrView = ["-p", "80:80"]
-    refused(@unknown, "-p: not an lx run flag")
+    var no_publish: [1]StrView = ["-p"]
+    refused(@no_publish, "-p needs a value")
+    var bad_name: [3]StrView = ["--name", "a b", "alpine:3.20"]
+    refused(@bad_name, "--name a b: a container name is letters, digits, `_`, `.` and `-`")
     var unknown_last: [1]StrView = ["--detach"]
     refused(@unknown_last, "--detach: not an lx run flag")
     var memory: [3]StrView = ["--memory", "512m", "alpine:3.20"]
@@ -122,7 +144,7 @@ fn image_ref(text: StrView) -> ImageRef
 
 [[test_helper]]
 fn created(store: @ContainerStore, image: StrView, command: [StrView]) -> String
-    match store.create(image, command)
+    match store.create(image, command, None)
         Ok(id) => id
         Err(_) =>
             assert false, "the container is created"
@@ -207,7 +229,7 @@ fn test_container_store_removes_only_exited_unless_forced() -> i32
         Err(e) =>
             match e
                 Running(_) => pass
-                Io | NoSuch | Ambiguous | BadState =>
+                Io | NoSuch | Ambiguous | BadState | NameTaken =>
                     assert false, "Running"
     match removed
         Ok(id) =>
@@ -229,7 +251,7 @@ fn test_container_store_removes_only_exited_unless_forced() -> i32
         Err(e) =>
             match e
                 NoSuch(_) => pass
-                Io | Running | Ambiguous | BadState =>
+                Io | Running | Ambiguous | BadState | NameTaken =>
                     assert false, "NoSuch"
     0
 
@@ -256,7 +278,7 @@ fn test_container_store_refuses_an_ambiguous_prefix() -> i32
         Err(e) =>
             match e
                 Ambiguous(_) => pass
-                Io | Running | NoSuch | BadState =>
+                Io | Running | NoSuch | BadState | NameTaken =>
                     assert false, "Ambiguous"
     0
 
@@ -273,7 +295,7 @@ fn test_island_words_run_the_merged_config_under_lx_root() -> i32
     var granted: [1]StrView = ["/home/u"]
     match merge(@image, @req.flags, @granted)
         Ok(cfg) =>
-            let got: Vec<String> = island_words(@cfg, "/var/lib/lx/containers/c/rootfs")
+            let got: Vec<String> = island_words(@cfg, "/var/lib/lx/containers/c/rootfs", None)
             let expect: [20]StrView = [
                 "/bin/lx", "--root", "/var/lib/lx/containers/c/rootfs", "--user", "root",
                 "--memory", "256", "--cpus", "2", "-v", "/home/u:/data",
@@ -295,7 +317,7 @@ fn test_island_words_leave_out_unset_cpus_and_working_dir() -> i32
     var granted: [0]StrView = []
     match merge(@image, @req.flags, @granted)
         Ok(cfg) =>
-            let got: Vec<String> = island_words(@cfg, "/r")
+            let got: Vec<String> = island_words(@cfg, "/r", None)
             assert got.len == 10, "lx, root, user, memory, --, the program, argv"
             assert got[6].as_view().eq("512"), "Docker's 512 MiB default"
             assert got[7].as_view().eq("--"), "no --cpus, -e or -w"
@@ -336,4 +358,94 @@ fn test_container_store_lists_a_container_with_no_state_as_dead() -> i32
             assert c.command.as_view().eq("sh -c echo a echo b"), "the command on one line"
         Err(_) =>
             assert false, "the newline did not damage the state"
+    0
+
+[[test]]
+fn test_island_words_make_a_port_with_its_names() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    image.push_cmd("nginx")
+    var words: [1]StrView = ["nginx:alpine"]
+    let req: RunRequest = parsed(@words)
+    var granted: [0]StrView = []
+    var peers: [1]Peer = [Peer { name: string_from("db"), addr: Ipv4Addr.from_octets([10, 88, 0, 3]) }]
+    let port = PortWords { address_file: "/c/address", hostname: "web", peers: @peers }
+    match merge(@image, @req.flags, @granted)
+        Ok(cfg) =>
+            let got: Vec<String> = island_words(@cfg, "/c/rootfs", Some(port))
+            let expect: [15]StrView = [
+                "/bin/lx", "--root", "/c/rootfs", "--user", "root", "--memory", "512",
+                "--port-file", "/c/address", "--hostname", "web", "--add-host", "db:10.88.0.3",
+                "--", "nginx",
+            ]
+            assert got.len == 16, "the words, then argv"
+            for i in 0..15
+                assert got[i].as_view().eq(expect[i]), "each word in order"
+        Err(_) =>
+            assert false, "the config merges"
+    0
+
+[[test]]
+fn test_container_store_keeps_names_and_refuses_one_taken() -> i32
+    let root: String = sandbox_path("lx", "containers")
+    let store: ContainerStore = ContainerStore.at(root.as_view())
+    var cmd: [1]StrView = ["nginx"]
+    let made: Result<String, ContainerError> = store.create("nginx:alpine", @cmd, Some("web"))
+    let again: Result<String, ContainerError> = store.create("nginx:alpine", @cmd, Some("web"))
+    let listed: Result<Vec<Container>, ContainerError> = store.list()
+    let _gone: Result<(), Errno> = remove_dir_all(root.as_view())
+    match made
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first web is made"
+    match again
+        Err(e) =>
+            match e
+                NameTaken(name) =>
+                    assert name.as_view().eq("web"), "the name taken"
+                _ =>
+                    assert false, "NameTaken"
+        Ok(_) =>
+            assert false, "a second web is refused"
+    match listed
+        Ok(all) =>
+            assert all.len == 1, "one container"
+            assert all[0].name.as_view().eq("web"), "its name reads back"
+        Err(_) =>
+            assert false, "the store lists"
+    0
+
+[[test]]
+fn test_container_store_peers_are_running_named_containers_with_an_address() -> i32
+    let root: String = sandbox_path("lx", "containers")
+    let store: ContainerStore = ContainerStore.at(root.as_view())
+    var cmd: [1]StrView = ["nginx"]
+    let web: String = match store.create("nginx:alpine", @cmd, Some("web"))
+        Ok(id) => id
+        Err(_) => string_new()
+    let db: String = match store.create("alpine:3.20", @cmd, Some("db"))
+        Ok(id) => id
+        Err(_) => string_new()
+    let anon: String = created(@store, "alpine:3.20", @cmd)
+    let wrote_web: Result<i64, Errno> = write_file(store.address_file(web.as_view()).as_view(), "10.88.0.2\n")
+    let wrote_db: Result<i64, Errno> = write_file(store.address_file(db.as_view()).as_view(), "10.88.0.3\n")
+    let wrote_anon: Result<i64, Errno> = write_file(store.address_file(anon.as_view()).as_view(), "10.88.0.4\n")
+    let before: Result<Vec<Peer>, ContainerError> = store.peers()
+    let exited: Result<(), ContainerError> = store.exited(db.as_view(), 0)
+    let after: Result<Vec<Peer>, ContainerError> = store.peers()
+    let _gone: Result<(), Errno> = remove_dir_all(root.as_view())
+    assert wrote_web.is_ok() and wrote_db.is_ok() and wrote_anon.is_ok(), "the addresses are written"
+    assert exited.is_ok(), "db exits"
+    match before
+        Ok(peers) =>
+            assert peers.len == 2, "web and db; the unnamed one is no peer"
+        Err(_) =>
+            assert false, "the peers list"
+    match after
+        Ok(peers) =>
+            assert peers.len == 1, "an exited container is no peer"
+            assert peers[0].name.as_view().eq("web"), "web"
+            let octets: [4]u8 = peers[0].addr.octets()
+            assert octets[3] == 2, "web's address"
+        Err(_) =>
+            assert false, "the peers list"
     0
