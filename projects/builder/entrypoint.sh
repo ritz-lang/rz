@@ -297,9 +297,12 @@ materialize() {
 if [[ $MODE == os ]]; then
     # The whole checkout, copied: the OS build writes a build/ into every
     # package it stages. Ritz sources are copies too, never links back, so
-    # each module has one real path.
+    # each module has one real path. ritz1's Makefile stays behind: the
+    # compiler is the image's, and `./rz` rebuilds ritz1 from its sources
+    # wherever that Makefile is (the image has no make to run it).
     tar -C "$RZ_ROOT" --exclude=./.git --exclude=./out --exclude=build \
-        --exclude='.ritz-cache*' --exclude=__pycache__ -cf - . | tar -C "$WS" -xf -
+        --exclude='.ritz-cache*' --exclude=__pycache__ \
+        --exclude=./projects/ritz/ritz1/Makefile -cf - . | tar -C "$WS" -xf -
 else
     # rz0's WORKSPACE_ROOT is the script's own directory after symlinks, so the
     # script is a real file in the workspace, not a link back to the image.

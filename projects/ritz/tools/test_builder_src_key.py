@@ -179,6 +179,29 @@ def test_a_vanishing_manifest_is_not_a_crash(repo):
     assert builder_src_key.src_key(root, sha) == before
 
 
+@pytest.mark.parametrize("out_dir", ["build", ".ritz-cache"])
+def test_a_build_output_manifest_vanishing_mid_scan_is_not_read(repo, monkeypatch, out_dir):
+    """stage_tree's on-disk scan, while a parallel test deletes the package it
+    built under build/: the scan must never read a build output's ritz.toml,
+    nor follow the path dependencies one names."""
+    root, _ = repo
+    stage_tree = builder_src_key.stage_tree
+    temp = root / f"projects/ritz/{out_dir}/linked/pkg/ritz.toml"
+    _write(root, temp.relative_to(root).as_posix(),
+           "[package]\nname = \"pkg\"\n\n"
+           "[dependencies]\nbf = { path = \"../../../../buddhafinger\" }\n")
+    real_read_text = Path.read_text
+
+    def read_after_the_test_cleaned_up(path, *args, **kwargs):
+        temp.unlink(missing_ok=True)
+        return real_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_after_the_test_cleaned_up)
+    found = stage_tree.library_packages(root)
+    assert (root / "projects/widget").resolve() in found
+    assert (root / "projects/buddhafinger").resolve() not in found
+
+
 def test_an_older_commits_key_reads_that_commits_manifests(repo):
     root, sha_a = repo
     before = builder_src_key.src_key(root, sha_a)

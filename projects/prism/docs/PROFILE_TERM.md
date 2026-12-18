@@ -34,7 +34,7 @@ needs `./rz build rdb`). Each mode repeats for at least 4 s.
 
 `cat`, `ls` and `scroll` paint the grid into one frame, as the v1 session
 does; the v2 modes use the rig `bench/term_app.ritz` and
-`test/test_term_perf.ritz` share (`bench/support/glass.ritz`), and both
+`test/test_term_perf.ritz` share (`src/term/glass.ritz`), and both
 stream the same text. All but `key` feed bytes from memory, so they measure
 the parser, grid, renderer and compositor without the pty and the shell.
 They are not a measurement of `cat` of a file through `rzsh`.
