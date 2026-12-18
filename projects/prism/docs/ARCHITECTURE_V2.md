@@ -285,9 +285,14 @@ surface that never sends one has none: any size will do.
 The WM's policy (`wm.layout`):
 
 - **Fixed size** (`min == max`, a calculator, a dialog): the window floats.
-- **Resizable**: the window tiles. A split gives each child at least its
-  min along the split where the split's length can hold every child's min;
-  the other children share what is left by their weights.
+- **Resizable**: the window tiles. Its least size is its min, and never
+  less than the minimum tile (`MIN_TILE_WIDTH` by `MIN_TILE_HEIGHT`). A
+  split gives each child at least its least size along the split where the
+  split's length can hold every child's; the other children share what is
+  left by their weights. A split too short for them all (a display that
+  shrank) keeps every least size and lets its last child run past the
+  area's edge: tiles never overlap. `Alt+V` and a border drag stop where a
+  tiled pane would drop below its least size.
 - **A min its tile can't hold**: the newest such window floats and the rest
   are laid out again without it, until every tile holds its window.
 - **Floating** windows are centred over the workspace at their preferred

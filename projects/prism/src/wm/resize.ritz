@@ -12,8 +12,8 @@ import ritzlib.int_ops { int_max, int_min }
 import ritzlib.option { Option }
 
 import types.id { SurfaceId }
-import types.rect { Point, Rect }
-import wm.layout { GAP, MIN_TILE_HEIGHT, MIN_TILE_WIDTH, Place }
+import types.rect { Point, Rect, Size }
+import wm.layout { GAP, MIN_TILE_HEIGHT, MIN_TILE_WIDTH, Place, Toplevel }
 import wm.splits { Cell, SplitDir, Splits }
 
 # How far past its gap, into the tiles on either side, a border takes the
@@ -139,9 +139,11 @@ fn side_from(splits: @Splits, leaf: SurfaceId, start: Side) -> Option<Side>
 # Move `border` by `by` pixels, towards the end of the split when positive:
 # the child before it grows and the child after it shrinks, the two keeping
 # their combined weight. The move stops where either child would drop below
-# the least size its tiles need. False, changing nothing, when the border
-# cannot move that way.
-pub fn nudge(splits: @&Splits, border: Border, by: i64, places: @Vec<Place>) -> bool
+# the least size its tiles need, each window's from `windows`. False,
+# changing nothing, when the border cannot move that way.
+pub fn nudge(
+    splits: @&Splits, border: Border, by: i64, places: @Vec<Place>, windows: [Toplevel]
+) -> bool
     let kids: Vec<i64> = splits.children(border.split)
     if border.index < 0 or border.index + 1 >= kids.len()
         return false
@@ -156,8 +158,8 @@ pub fn nudge(splits: @&Splits, border: Border, by: i64, places: @Vec<Place>) -> 
     let was: i64 = first.along_end(border.dir) - first.along_start(border.dir)
     let other: i64 = second.along_end(border.dir) - second.along_start(border.dir)
     let total: i64 = was + other
-    let lowest: i64 = least(splits, before, border.dir)
-    let highest: i64 = total - least(splits, after, border.dir)
+    let lowest: i64 = least(splits, before, border.dir, places, windows).unwrap_or(0)
+    let highest: i64 = total - least(splits, after, border.dir, places, windows).unwrap_or(0)
     if lowest > highest
         return false
     let now: i64 = int_max(lowest, int_min(highest, was + by))
@@ -207,9 +209,11 @@ pub fn border_start(splits: @Splits, border: Border, places: @Vec<Place>) -> Opt
 
 # Move `border` so its strip begins at `start`, as far as `nudge` lets it.
 # False when it cannot move that way or is already there.
-pub fn move_border_to(splits: @&Splits, border: Border, start: i64, places: @Vec<Place>) -> bool
+pub fn move_border_to(
+    splits: @&Splits, border: Border, start: i64, places: @Vec<Place>, windows: [Toplevel]
+) -> bool
     match border_start(splits, border, places)
-        Some(now) => nudge(splits, border, start - now, places)
+        Some(now) => nudge(splits, border, start - now, places, windows)
         None => false
 
 # The direction of the split at cell `at`; None for a leaf.
@@ -297,28 +301,49 @@ fn tiled_place(places: @Vec<Place>, surface: SurfaceId) -> Option<Rect>
             return Some(p.rect())
     None
 
-# The least length `cell` needs along `dir`: a pane's minimum tile, and for
-# a split the sum of its children's (with the gaps) along its own direction
-# or the greatest of them across it.
-fn least(splits: @Splits, cell: i64, dir: SplitDir) -> i64
+# The least length `cell` needs along `dir`: a pane's least tile, and for a
+# split the sum of its children's (with the gaps between them) along its
+# own direction or the greatest of them across it. None when no tiled leaf
+# is under it: a floating pane is outside the tiling and needs no room.
+fn least(
+    splits: @Splits, cell: i64, dir: SplitDir, places: @Vec<Place>, windows: [Toplevel]
+) -> Option<i64>
     let own: SplitDir = match splits.cell(cell)
         Some(c) =>
             match c
                 Cell.Split(d, _) => d
-                Cell.Leaf(_) => return min_tile(dir)
-        None => return min_tile(dir)
+                Cell.Leaf(surface) =>
+                    if tiled_place(places, surface).is_none()
+                        return None
+                    return Some(least_tile(windows, surface, dir))
+        None => return None
     let kids: Vec<i64> = splits.children(cell)
     var sum: i64 = 0
     var widest: i64 = 0
+    var tiled: i64 = 0
     for i in 0..kids.len()
-        let need: i64 = least(splits, kids.get(i), dir)
-        sum += need
-        widest = int_max(widest, need)
+        match least(splits, kids.get(i), dir, places, windows)
+            Some(need) =>
+                sum += need
+                widest = int_max(widest, need)
+                tiled += 1
+            None => pass
+    if tiled == 0
+        return None
     if own == dir
-        return sum + GAP * (kids.len() - 1)
-    widest
+        return Some(sum + GAP * (tiled - 1))
+    Some(widest)
 
-fn min_tile(dir: SplitDir) -> i64
+# The least length of `surface`'s tile along `dir`; the minimum tile's when
+# `windows` lacks it.
+fn least_tile(windows: [Toplevel], surface: SurfaceId, dir: SplitDir) -> i64
+    for i in 0..windows.len()
+        let w: Toplevel = windows.get(i)
+        if w.surface().raw() == surface.raw()
+            return along(w.least(), dir)
+    along(Size.new(MIN_TILE_WIDTH as u32, MIN_TILE_HEIGHT as u32), dir)
+
+fn along(size: Size, dir: SplitDir) -> i64
     match dir
-        SplitDir.Columns => MIN_TILE_WIDTH
-        SplitDir.Rows => MIN_TILE_HEIGHT
+        SplitDir.Columns => size.width as i64
+        SplitDir.Rows => size.height as i64
