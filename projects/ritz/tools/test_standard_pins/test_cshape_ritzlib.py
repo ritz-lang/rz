@@ -23,7 +23,7 @@ pytestmark = pytest.mark.unit
 RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 
 # status-return counts 86 exempt
-# protocol boundaries (Writer.push_bytes, the Display bodies, sys_*).
+# protocol boundaries (sys_*).
 # sys_getrandom is one more sys_* raw pair: the count-or-errno the
 # kernel returns, with ritzlib.random.getrandom the Result wrapper.
 # sys_openat and sys_mkdirat are the same shape for the walk that
@@ -42,7 +42,7 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # ritzlib.input.input_axis_range.
 # net's socket/epoll sys_* shims are private, so not counted: Socket and
 # Epoll are the API.
-PINS = {"out-param": (0, 10), "status-return": (0, 92)}
+PINS = {"out-param": (0, 10), "status-return": (0, 88)}
 
 
 def test_ritzlib_c_shapes_only_go_down():

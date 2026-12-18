@@ -123,6 +123,8 @@ pub fn find_call_fn(s: *EmitterState, e: *Expr) -> *FnDef
     # its name, and its value is ritzlib.errno's errno_check's Result
     # (emitter_print.ritz's print_result): that fn types it.
     if interp_split_literal(e).is_some()
+        if e.func_name.eq("format_into")
+            return format_into_value_fn(s, e)
         if not is_print_value_call(e)
             return null
         return find_fn(s, print_result_fn())
@@ -142,6 +144,92 @@ pub fn find_call_fn(s: *EmitterState, e: *Expr) -> *FnDef
     var name: String = string_from(e.func_name)
     let _: bool = name.push_str(e.call_type_suffix)
     find_fn(s, name.as_view())
+
+# True when push_bytes returns a Result: format_into then stops at its
+# first Err, which is the call's value (LANGUAGE_SPEC §2.6).
+pub fn push_bytes_is_result(fd: *FnDef) -> bool
+    fd.return_type_name.starts_with("Result$")
+
+# The push_bytes that types `format_into(sink, ..)` (`e`): the sink's, when it
+# returns a Result; null when the call has no value.
+fn format_into_value_fn(s: *EmitterState, e: *Expr) -> *FnDef
+    if e.args == null
+        return null
+    let tn: StrView = fmt_sink_struct(s, e.args)
+    if unnamed(tn)
+        return null
+    var fd: *FnDef = find_spec_impl_method(s, tn, "push_bytes")
+    if fd == null
+        fd = find_impl_method(s, tn, "push_bytes")
+    if fd == null or not push_bytes_is_result(fd)
+        return null
+    fd
+
+fn fmt_is_ptr_type(t: TypeKind) -> bool
+    t == TypeKind.Ptr or t == TypeKind.Ref or t == TypeKind.MutRef
+
+# The struct the sink expression points at; unnamed when none. The shapes
+# arg_pointee_struct knows (`@x`, `@&x`, `@&a.b`, a `*T` local or param), a
+# pointer-typed field (`st.out: *Vec<u8>`), and a call returning `*T`.
+pub fn fmt_sink_struct(s: *EmitterState, e: *Expr) -> StrView
+    let named: StrView = arg_pointee_struct(s, e)
+    if named.ptr != null
+        return named
+    match e.kind
+        ExprKind.Member =>
+            let f: *StructField = member_field_def(s, e)
+            if f != null and fmt_is_ptr_type(f.field_type) and f.field_type_name.len > 0
+                return f.field_type_name
+        ExprKind.Call =>
+            let fd: *FnDef = find_call_fn(s, e)
+            if fd != null and fmt_is_ptr_type(fd.return_type) and fd.return_type_name.len > 0
+                return fd.return_type_name
+        _ => pass
+    no_name()
+
+# the struct an argument expression statically points at, or
+# `no_name()` when it is not one of the shapes whose pointee ritz1 knows for sure:
+#   `@x` / `@&x`     x a struct-typed local, or a struct-typed field chain;
+#   `x`              x a local declared `*T` / `@T` / `@&T` with T a struct.
+# Anything else (casts, calls, arithmetic, globals) answers no_name(): the check
+# fails OPEN on shapes it cannot type, never by guessing.
+pub fn arg_pointee_struct(s: *EmitterState, arg: *Expr) -> StrView
+    let name: StrView = arg_pointee_name(s, arg)
+    if name.ptr == null or name.len <= 0 or find_struct(s, name) == null
+        return no_name()
+    name
+
+# The struct name arg_pointee_struct reads off `arg`, before it checks that
+# the struct exists.
+fn arg_pointee_name(s: *EmitterState, arg: *Expr) -> StrView
+    if arg == null
+        return no_name()
+    if arg.kind == ExprKind.Unary and (arg.op == OpKind.Addr or arg.op == OpKind.AddrMut)
+        let x: *Expr = arg.operand
+        if x == null
+            return no_name()
+        match x.kind
+            ExprKind.Ident =>
+                let loc: *LocalVar = find_local_struct_name(s, x.ident)
+                if loc == null or (lv_var_type(loc) != TypeKind.Struct and lent_struct_local(s, x) == null)
+                    return no_name()
+                return lv_name(loc)
+            ExprKind.Member =>
+                let f: *StructField = member_field_def(s, x)
+                if f == null or f.field_type != TypeKind.Struct
+                    return no_name()
+                return f.field_type_name
+            _ => pass
+        return no_name()
+    if arg.kind != ExprKind.Ident
+        return no_name()
+    let loc: *LocalVar = find_local_struct_name(s, arg.ident)
+    if loc == null or lv_pointee_type(loc) != TypeKind.Struct
+        return no_name()
+    let t: TypeKind = lv_var_type(loc)
+    if t != TypeKind.Ptr and t != TypeKind.Ref and t != TypeKind.MutRef
+        return no_name()
+    lv_name(loc)
 
 # the signature of a nameless call's callee expression
 # (`fs[i](..)`, built by apply_postfix_p with the callee in `left`), or null
