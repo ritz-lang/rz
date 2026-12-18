@@ -1,29 +1,61 @@
-# Host tests for mode=unlock's order (src/unlock_order.ritz), against a fake
-# boot that records what it was asked.
+# Host tests for the unlock stage's order (src/unlock_order.ritz), against a
+# fake boot that records what it was asked.
 
 import ritzlib.errno { Errno }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
-import unlock_order { UnlockFailure, UnlockSteps, unlock_volume }
+import unlock_order { DiskSession, UnlockFailure, UnlockSteps, VolumeHalt, VolumeState }
+import unlock_order { start_on_volume, unlock_volume }
 
+# A volume whose state is `before` until the client exits 0, then `after`.
 struct FakeBoot
     client: Result<i32, Errno>
-    mounted: bool
+    before: Option<VolumeState>
+    after: Option<VolumeState>
     clients_run: i64
-    mount_checks: i64
+    state_reads: i64
 
 impl UnlockSteps for FakeBoot
     fn run_client(self: @&FakeBoot) -> Result<i32, Errno>
         self.clients_run += 1
+        match self.client
+            Ok(code) =>
+                if code == 0
+                    self.before = self.after
+            Err(_) => pass
         self.client
 
-    fn volume_mounted(self: @&FakeBoot) -> bool
-        self.mount_checks += 1
-        self.mounted
+    fn volume_state(self: @&FakeBoot) -> Option<VolumeState>
+        self.state_reads += 1
+        self.before
+
+# A session that counts its starts.
+struct FakeSession
+    status: i32
+    starts: i64
+
+impl DiskSession for FakeSession
+    fn start(self: @&FakeSession) -> i32
+        self.starts += 1
+        self.status
 
 fn fake(client: Result<i32, Errno>, mounted: bool) -> FakeBoot
-    FakeBoot { client: client, mounted: mounted, clients_run: 0, mount_checks: 0 }
+    let after: VolumeState = if mounted then VolumeState.Mounted else VolumeState.Locked
+    FakeBoot {
+        client: client, before: Some(VolumeState.Locked), after: Some(after),
+        clients_run: 0, state_reads: 0,
+    }
+
+fn fake_in(state: Option<VolumeState>) -> FakeBoot
+    FakeBoot {
+        client: Ok(0), before: state, after: Some(VolumeState.Mounted),
+        clients_run: 0, state_reads: 0,
+    }
+
+fn session() -> FakeSession
+    FakeSession { status: 7, starts: 0 }
 
 [[test]]
 fn test_unlock_volume_succeeds_after_the_client_and_the_mount() -> i32
@@ -33,7 +65,7 @@ fn test_unlock_volume_succeeds_after_the_client_and_the_mount() -> i32
         Err(_) =>
             assert false, "a clean client exit and a mounted volume"
     assert boot.clients_run == 1, "the client runs once"
-    assert boot.mount_checks == 1, "then the mount is checked"
+    assert boot.state_reads == 1, "then the mount is checked"
     0
 
 [[test]]
@@ -51,7 +83,7 @@ fn test_unlock_volume_stops_when_the_client_fails() -> i32
             let text: String = e.describe()
             let expected: StrView = "the unlock client exited 1; the volume stays locked"
             assert text.eq(expected), "the log names the exit"
-    assert boot.mount_checks == 0, "a locked volume is not looked for"
+    assert boot.state_reads == 0, "a locked volume is not looked for"
     0
 
 [[test]]
@@ -83,4 +115,130 @@ fn test_unlock_volume_stops_when_nothing_mounted() -> i32
                     assert false, "NotMounted"
             let text: String = e.describe()
             assert text.eq("the volume did not mount"), "the log line"
+    0
+
+[[test]]
+fn test_volume_state_parses_each_word_the_kernel_writes() -> i32
+    let words: [5]StrView = ["none\n", "plain\n", "locked\n", "mounted\n", "unusable\n"]
+    let states: [5]VolumeState = [
+        VolumeState.NoDevice, VolumeState.Plain, VolumeState.Locked,
+        VolumeState.Mounted, VolumeState.Unusable,
+    ]
+    for i in 0..5
+        match VolumeState.parse(words[i])
+            Some(state) =>
+                assert state == states[i], "the word's state"
+            None =>
+                assert false, "a kernel word parses"
+    assert VolumeState.parse("mounted").is_some(), "the newline is optional"
+    assert VolumeState.parse("").is_none(), "empty text names no state"
+    assert VolumeState.parse("Mounted\n").is_none(), "case matters"
+    assert VolumeState.parse("mounted now\n").is_none(), "one word only"
+    0
+
+[[test]]
+fn test_start_on_volume_unlocks_a_locked_volume_before_the_session() -> i32
+    var boot: FakeBoot = fake(Ok(0), true)
+    var s: FakeSession = session()
+    match start_on_volume(@&boot, @&s)
+        Ok(status) =>
+            assert status == 7, "the session's status"
+        Err(_) =>
+            assert false, "an unlocked, mounted volume starts the session"
+    assert boot.clients_run == 1, "the unlock client ran"
+    assert s.starts == 1, "the session started once"
+    0
+
+[[test]]
+fn test_start_on_volume_runs_no_client_unless_locked() -> i32
+    let states: [3]VolumeState = [VolumeState.NoDevice, VolumeState.Plain, VolumeState.Mounted]
+    for state in states
+        var boot: FakeBoot = fake_in(Some(state))
+        var s: FakeSession = session()
+        match start_on_volume(@&boot, @&s)
+            Ok(status) =>
+                assert status == 7, "the session's status"
+            Err(_) =>
+                assert false, "a volume needing no key starts the session"
+        assert boot.clients_run == 0, "no unlock client"
+        assert s.starts == 1, "the session started"
+    0
+
+[[test]]
+fn test_start_on_volume_halts_when_the_client_fails() -> i32
+    var boot: FakeBoot = fake(Ok(1), true)
+    var s: FakeSession = session()
+    match start_on_volume(@&boot, @&s)
+        Ok(_) =>
+            assert false, "a failed client halts the boot"
+        Err(halt) =>
+            match halt
+                Unlock(failure) =>
+                    match failure
+                        ClientFailed(code) =>
+                            assert code == 1, "the client's status"
+                        ClientDidNotRun | NotMounted =>
+                            assert false, "ClientFailed"
+                StateUnknown | Unusable =>
+                    assert false, "Unlock"
+            let text: String = halt.describe()
+            let expected: StrView = "the unlock client exited 1; the volume stays locked"
+            assert text.eq(expected), "the log names the exit"
+    assert s.starts == 0, "the session never starts"
+    0
+
+[[test]]
+fn test_start_on_volume_halts_when_unlocked_but_not_mounted() -> i32
+    var boot: FakeBoot = fake(Ok(0), false)
+    var s: FakeSession = session()
+    match start_on_volume(@&boot, @&s)
+        Ok(_) =>
+            assert false, "no mount halts the boot"
+        Err(halt) =>
+            match halt
+                Unlock(failure) =>
+                    match failure
+                        NotMounted => pass
+                        ClientDidNotRun | ClientFailed =>
+                            assert false, "NotMounted"
+                StateUnknown | Unusable =>
+                    assert false, "Unlock"
+    assert s.starts == 0, "the session never starts"
+    0
+
+[[test]]
+fn test_start_on_volume_halts_on_an_unusable_volume() -> i32
+    var boot: FakeBoot = fake_in(Some(VolumeState.Unusable))
+    var s: FakeSession = session()
+    match start_on_volume(@&boot, @&s)
+        Ok(_) =>
+            assert false, "an unusable volume halts the boot"
+        Err(halt) =>
+            match halt
+                Unusable => pass
+                StateUnknown | Unlock =>
+                    assert false, "Unusable"
+            let text: String = halt.describe()
+            let expected: StrView = "the storage volume is unusable: the kernel's mount refused it"
+            assert text.eq(expected), "the log line"
+    assert boot.clients_run == 0, "no unlock client"
+    assert s.starts == 0, "the session never starts"
+    0
+
+[[test]]
+fn test_start_on_volume_halts_when_the_state_is_unknown() -> i32
+    var boot: FakeBoot = fake_in(None)
+    var s: FakeSession = session()
+    match start_on_volume(@&boot, @&s)
+        Ok(_) =>
+            assert false, "an unknown state may hide a locked volume"
+        Err(halt) =>
+            match halt
+                StateUnknown => pass
+                Unusable | Unlock =>
+                    assert false, "StateUnknown"
+            let text: String = halt.describe()
+            assert text.eq("/sys/storage/state names no volume state"), "the log line"
+    assert boot.clients_run == 0, "no unlock client"
+    assert s.starts == 0, "the session never starts"
     0

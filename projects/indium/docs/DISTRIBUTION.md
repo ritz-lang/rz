@@ -1050,12 +1050,21 @@ Init arguments (after `--`), read by indium's `init`:
 | `mode=prism` | start the Prism desktop, the v1 single-process `/bin/prism_session` (splash, login, wallpaper, tiled terminals, the ALT chords), and stay alive (`init_prism`'s behaviour). It stays the v1 session until the split one has its window manager (prism `ARCHITECTURE_V2.md`, M3) |
 | `mode=prism-session` | the same as `mode=prism`; the word the laptop image boots |
 | `mode=prism-v2` | start the split session, `/bin/prismd --broker` + `/bin/prism-session` (which runs `/bin/prism-greeter`, then one fullscreen `/bin/prismterm` after a login, and the greeter again when it exits), falling back to `/bin/prism_session` when the v2 binaries or a grant are missing or either process exits; stay alive |
-| `mode=unlock` | the FDE boot order: run `/bin/fde_unlock` with DISPLAY, INPUT and BLOCK seeded, revoke all three when it exits, then start the split session as `mode=prism-v2` once the kernel has mounted the volume; a failed client or no mount halts before the compositor |
+| `mode=unlock` | the same as `mode=prism-v2`; the word the FDE image boots (`make unlock-image`) |
 | `mode=test suite=NAME` | run the suite (`tier1`, or `all`); print the summary; power off |
 | `skip=N`, `only=NAME` | of a `mode=test` boot's tests, counted in order across its suites, run none of the first N, or only those named NAME: `harland/tools/boot_suite.py`'s resume after a crash and rerun alone |
 | `run=PATH [ARG...]` | spawn `PATH` with the remaining arguments, print `[init] run PATH exited N`, power off |
 | `mode=prismd` | `/bin/prismd` with `/bin/prism_client` as its one client, granted the display endpoint on stdin; power off when the client exits (the prism boot test's prismd stage) |
 | `client=PATH [ARG...]` | the same, with `PATH` and the remaining arguments as the client (the vidz boot test: `client=/bin/vidz /test/vidz/clip.avi`) |
+
+Before `mode=shell`, `login`, `prism`, `prism-v2` and `unlock`, init reads
+`/sys/storage/state` and runs the unlock stage when it reads `locked`: it
+runs `/bin/fde_unlock` with DISPLAY, INPUT and BLOCK seeded, revokes all
+three when it exits, and starts the mode once the state reads `mounted`
+(harland `docs/FULL_DISK_ENCRYPTION.md`, "Unlock, and why it comes before
+Prism"). `none`, `plain` and `mounted` start the mode directly. A failed
+client, no mount, `unusable` or an unreadable state prints
+`[init_unlock] <why>; halting` and powers off before the mode starts.
 
 A word init does not read, an unknown mode or suite, or `run=` or `client=` with no
 path is printed (`[init] boot cmdline: WORD: REASON`) and init exits 1,
