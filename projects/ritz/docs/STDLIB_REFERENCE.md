@@ -5373,26 +5373,30 @@ struct IoUring
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `sqe.prep_read(fd, buf, offset, user_data)` | `fn(fd: i32, buf: Span<u8>, offset: i64, user_data: i64)` | Prepare read |
-| `sqe.prep_write(fd, buf, offset, user_data)` | `fn(fd: i32, buf: Span<u8>, offset: i64, user_data: i64)` | Prepare write |
-| `sqe.prep_accept(fd, flags, user_data)` | `fn(fd: i32, flags: i32, user_data: i64)` | Prepare accept (no peer address) |
-| `sqe.prep_accept_from(fd, peer, flags, user_data)` | `fn(fd: i32, peer: @&SockAddrStorage, flags: i32, user_data: i64)` | Accept, the kernel writing the peer's address and length into `peer` |
-| `sqe.prep_accept_multishot(fd, flags, user_data)` | `fn(fd: i32, flags: i32, user_data: i64)` | Multishot accept (5.19+) |
-| `sqe.prep_close(fd, user_data)` | `fn(fd: i32, user_data: i64)` | Prepare close |
-| `sqe.prep_recv(fd, buf, flags, user_data)` | `fn(fd: i32, buf: Span<u8>, flags: i32, user_data: i64)` | Prepare recv |
-| `sqe.prep_send(fd, buf, flags, user_data)` | `fn(fd: i32, buf: Span<u8>, flags: i32, user_data: i64)` | Prepare send |
-| `sqe.prep_send_zc(fd, buf, flags, user_data)` | `fn(fd: i32, buf: Span<u8>, flags: i32, user_data: i64)` | Zero-copy send (6.0+): posts its result (`IORING_CQE_F_MORE`), then an `IORING_CQE_F_NOTIF` CQE once `buf` may be reused |
-| `sqe.prep_readv(fd, iov, offset, user_data)` | `fn(fd: i32, iov: Span<Iovec>, offset: i64, user_data: i64)` | Vectored read |
-| `sqe.prep_writev(fd, iov, offset, user_data)` | `fn(fd: i32, iov: Span<Iovec>, offset: i64, user_data: i64)` | Vectored write |
-| `sqe.prep_splice(fd_out, off_out, fd_in, off_in, len, splice_flags, user_data)` | `fn(fd_out: i32, off_out: i64, fd_in: i32, off_in: i64, len: u32, splice_flags: i32, user_data: i64)` | Splice |
+| `sqe.prep_read(fd, buf, offset, user_data)` | `fn(fd: @Fd, buf: Span<u8>, offset: i64, user_data: i64)` | Prepare read |
+| `sqe.prep_write(fd, buf, offset, user_data)` | `fn(fd: @Fd, buf: Span<u8>, offset: i64, user_data: i64)` | Prepare write |
+| `sqe.prep_accept(fd, flags, user_data)` | `fn(fd: @Fd, flags: i32, user_data: i64)` | Prepare accept (no peer address) |
+| `sqe.prep_accept_from(fd, peer, flags, user_data)` | `fn(fd: @Fd, peer: @&SockAddrStorage, flags: i32, user_data: i64)` | Accept, the kernel writing the peer's address and length into `peer` |
+| `sqe.prep_accept_multishot(fd, flags, user_data)` | `fn(fd: @Fd, flags: i32, user_data: i64)` | Multishot accept (5.19+) |
+| `sqe.prep_close(fd, user_data)` | `fn(fd: @Fd, user_data: i64)` | Prepare close |
+| `sqe.prep_recv(fd, buf, flags, user_data)` | `fn(fd: @Fd, buf: Span<u8>, flags: i32, user_data: i64)` | Prepare recv |
+| `sqe.prep_send(fd, buf, flags, user_data)` | `fn(fd: @Fd, buf: Span<u8>, flags: i32, user_data: i64)` | Prepare send |
+| `sqe.prep_send_zc(fd, buf, flags, user_data)` | `fn(fd: @Fd, buf: Span<u8>, flags: i32, user_data: i64)` | Zero-copy send (6.0+): posts its result (`IORING_CQE_F_MORE`), then an `IORING_CQE_F_NOTIF` CQE once `buf` may be reused |
+| `sqe.prep_readv(fd, iov, offset, user_data)` | `fn(fd: @Fd, iov: Span<Iovec>, offset: i64, user_data: i64)` | Vectored read |
+| `sqe.prep_writev(fd, iov, offset, user_data)` | `fn(fd: @Fd, iov: Span<Iovec>, offset: i64, user_data: i64)` | Vectored write |
+| `sqe.prep_splice(fd_out, off_out, fd_in, off_in, len, splice_flags, user_data)` | `fn(fd_out: @Fd, off_out: i64, fd_in: @Fd, off_in: i64, len: u32, splice_flags: i32, user_data: i64)` | Splice |
 | `sqe.prep_timeout(ts, count, flags, user_data)` | `fn(ts: @KernelTimespec, count: u32, flags: u32, user_data: i64)` | Timeout |
-| `sqe.prep_connect(fd, addr, user_data)` | `fn(fd: i32, addr: @SockAddrStorage, user_data: i64)` | Prepare connect to `addr` (`addr.len` bytes) |
+| `sqe.prep_connect(fd, addr, user_data)` | `fn(fd: @Fd, addr: @SockAddrStorage, user_data: i64)` | Prepare connect to `addr` (`addr.len` bytes) |
 | `sqe.prep_nop(user_data)` | `fn(user_data: i64)` | An immediate CQE with no work (a cooperative yield) |
-| `sqe.prep_send_zc_report(fd, buf, flags, user_data)` | `fn(fd: i32, buf: Span<u8>, flags: i32, user_data: i64)` | `prep_send_zc` that asks the kernel to report whether zero-copy was used |
+| `sqe.prep_send_zc_report(fd, buf, flags, user_data)` | `fn(fd: @Fd, buf: Span<u8>, flags: i32, user_data: i64)` | `prep_send_zc` that asks the kernel to report whether zero-copy was used |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `cqe.get_data64()` | `fn() -> i64` | The CQE's `user_data` |
+
+**Descriptors**: each `fd` is an `@Fd`; the SQE stores its number and the
+caller keeps the `Fd`. After `prep_close` the ring closes the descriptor but
+the `Fd` still holds its number: don't use or close it again.
 
 **Lifetimes**: every `prep_*` that takes a buffer, iovec span, address or
 timespec hands the kernel its address; the kernel reads or writes it after the
