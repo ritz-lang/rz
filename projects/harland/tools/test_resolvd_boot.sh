@@ -29,9 +29,10 @@
 # A fixture that does not start says how: its exit status and log, or that
 # it was silent for the boot cap (FIXTURE_START_TIMEOUT overrides it).
 #
-# netd, which the kernel starts without svcd, must configure its link (and
-# on e1000e report link-up), never be restarted, and never claim a control
-# page.
+# netd must configure its link (and on e1000e report link-up), and the
+# kernel must never restart it. mode=shell also starts svcd, whose netd
+# takes the NIC over with a control page; the kernel's netd never claims
+# one.
 #
 # Both NIC lines run: a modern virtio-net and an e1000e, each behind the
 # IOMMU, the machines netd's ring-2 exchanges run on (docs/RING2_NET.md).
@@ -169,7 +170,10 @@ run_nic() {
         echo "FAIL ($name): netd died after link-up and the kernel restarted it"
         ok=0
     fi
-    if grep -aqF "[netd] control page from svcd" "$serial"; then
+    # Each control page is a netd svcd started: one per start at most.
+    pages=$(grep -acF "[netd] control page from svcd" "$serial")
+    starts=$(grep -acF "[svcd] started netd pid" "$serial")
+    if [ "$pages" -gt "$starts" ]; then
         echo "FAIL ($name): the kernel's netd took a control page svcd never named"
         ok=0
     fi

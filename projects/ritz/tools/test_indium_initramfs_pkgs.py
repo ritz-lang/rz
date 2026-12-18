@@ -86,6 +86,7 @@ BOOT_CONSUMERS = tuple(
     )
 ) + (
     INDIUM_TOOLS / "test_prism_boot.sh",
+    INDIUM_TOOLS / "test_dev_services_boot.sh",
     PROJECTS / "buddhafinger" / "tools" / "test_harland_console.sh",
     PROJECTS / "rperf" / "tools" / "test_indium_boot.sh",
     PROJECTS / "tempest" / "tools" / "test_indium_boot.sh",

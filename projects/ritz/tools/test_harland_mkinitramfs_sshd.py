@@ -36,4 +36,4 @@ def test_mkinitramfs_ships_the_sshd_manifest(tmp_path):
     assert shipped == MANIFEST.read_bytes()
     assert mode == 0o644
     assert [n for n in names if n.startswith("./etc/sshd/")] == ["./etc/sshd/sshd.toml"]
-    assert not any(n.startswith("./etc/services/") for n in names)
+    assert "./etc/services/sshd.toml" not in names, "sshd runs under its own svcd"

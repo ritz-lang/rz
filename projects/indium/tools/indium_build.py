@@ -457,6 +457,10 @@ LAYER_PREFIXES = (
     ("base", ("etc", "tmp", "usr/lib/os-release", "usr/share/zoneinfo")),
 )
 DEVBOX_LAYER = "devbox"
+# The development signing chain (mkinitramfs.py --dev-keys): the developer
+# image's, whose secret release key signs anything its own root trusts. A
+# release ships neither.
+DEV_KEY_PREFIXES = ("etc/keys/dev/", "etc/keys/dev-signer/")
 # The most each layer of the shipped initramfs may take, in tar bytes, and
 # the disk image: docs/IMAGE_SIZE.md, "Budgets", holds the same table.
 MIB = 1024 * 1024
@@ -533,8 +537,8 @@ def _tar_bytes(member: tarfile.TarInfo) -> int:
 def initramfs_layers(tar_path: Path, v: indium_version.Version) -> dict:
     """{layer: {"entries", "bytes", "sha256"}} for a shipped initramfs; a
     layer's sha256 covers its entries' names, kinds and contents in order.
-    ReleaseError for a /test entry or an /etc/os-release of another
-    version."""
+    ReleaseError for a /test entry, the development signing chain or an
+    /etc/os-release of another version."""
     layers: dict[str, dict] = {}
     digests: dict[str, "hashlib._Hash"] = {}
     os_release = None
@@ -544,6 +548,9 @@ def initramfs_layers(tar_path: Path, v: indium_version.Version) -> dict:
             if layer == "test":
                 raise ReleaseError(f"{tar_path}: {m.name} is the test layer, "
                                    f"which a release never ships")
+            if (m.name.removeprefix("./") + "/").startswith(DEV_KEY_PREFIXES):
+                raise ReleaseError(f"{tar_path}: {m.name} is the development signing "
+                                   f"chain, which a release never ships")
             entry = layers.setdefault(layer, {"entries": 0, "bytes": 0})
             entry["entries"] += 1
             entry["bytes"] += _tar_bytes(m)

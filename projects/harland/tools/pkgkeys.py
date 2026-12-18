@@ -495,13 +495,11 @@ def cmd_show(args) -> int:
     return 0
 
 
-def cmd_dev_root(args) -> int:
-    out: Path = args.dir
+def make_dev_root(out: Path) -> str:
+    """The development chain in `out`, which holds none yet: root.key,
+    root.pub, release.key and release.cert. Returns what was made, for the
+    log."""
     out.mkdir(parents=True, exist_ok=True)
-    if (out / "root.key").exists():
-        print(f"error: {out} already holds a dev root; remove it to make another",
-              file=sys.stderr)
-        return 1
     generate_key_file(out / "root.key")
     root_signer = open_signer(f"file:{out / 'root.key'}")
     now = int(time.time())
@@ -510,9 +508,18 @@ def cmd_dev_root(args) -> int:
     release_key = generate_key_file(out / "release.key")
     cert = issue_release(root, root_signer, release_key, 1, now, now + 365 * 86400)
     _write_new(out / "release.cert", cert)
-    print(f"INSECURE development root {key_id(root_signer.public_key())} and release "
-          f"key {key_id(release_key)} in {out}. Nothing is released on them; "
-          f"verify with --allow-dev.")
+    return (f"INSECURE development root {key_id(root_signer.public_key())} and release "
+            f"key {key_id(release_key)} in {out}")
+
+
+def cmd_dev_root(args) -> int:
+    out: Path = args.dir
+    if (out / "root.key").exists():
+        print(f"error: {out} already holds a dev root; remove it to make another",
+              file=sys.stderr)
+        return 1
+    made = make_dev_root(out)
+    print(f"{made}. Nothing is released on them; verify with --allow-dev.")
     return 0
 
 
