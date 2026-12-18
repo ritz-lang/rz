@@ -171,8 +171,11 @@ def test_gate_coverage_is_documented_where_main_yml_points():
     # commit's pipeline, and gitea-push pushes main to
     # git.fucken.ninja, which only a push to main does. release-seed
     # uploads a release's tarball, which only a `ritz1-v*` tag does.
+    # deckard-monorepo clones the whole monorepo twice, which runs beside
+    # builder-matrix after a merge, not on every train.
     not_gated = {"release-seed", "read-set-audit", "gitea-push", "builder-fleet", "builder-watch",
-                 "builder-packages", "builder-image", "builder-matrix"}
+                 "builder-packages", "builder-image", "builder-matrix",
+                 "deckard-monorepo"}
     for job, row in rows.items():
         gated = row.split("|")[2].strip()
         assert gated.startswith("no" if job in not_gated else "yes"), row

@@ -647,6 +647,17 @@ pack, ~92,000 objects; release build, skronk-3, 2026-12-17, one run each):
 | `fsck` on the result | 18.2 s, 314 MB | |
 | no-op `fetch` | 2.9 s, 118 MB | |
 
+Measured, `tools/monorepo_clone_check.sh` (a localhost `git http-backend`
+mirror of the monorepo, 12,810 files; release build, skronk-2, 2026-12-18,
+one run, warm page cache):
+
+| Command | deckard | git 2.53 |
+|---|---|---|
+| `clone` over HTTP from 127.0.0.1 | 23.1 s, 179 MB peak RSS | 4.4 s, 125 MB |
+
+With the network out of the way the clone is 5x git's time, past the 2x
+ceiling for a local clone; the memory is within it.
+
 Before the pack was spooled (DM5i) the clone peaked at 387 MB: the pack
 held in a growing `Vec`, copied again to install it, every pack page left
 resident, and a second delta-cache buffer during eviction.
@@ -668,7 +679,7 @@ id are the first work the milestone files when it starts.
 | DM2 packs | #5189 | K3 delta codec #5203; then idx v2 read, pack read (OFS/REF deltas, cache), pack writing, `gc`, `fsck` |
 | DM3 working tree | #5190 | P2 confined paths #5199 and D1 line diff #5198; then index, refs, config, `add`/`status`/`commit`/`checkout`/`branch`/`tag`/`log`/`diff`, path-safety tests |
 | DM4 merging | #5191 | merge-base (incl. criss-cross); tree-level 3-way merge; line-level merge with diff3 conflict markers and index stages 1/2/3; `rebase` and `cherry-pick` |
-| DM5 remotes | #5192 | pkt-line and protocol v2 library; smart-HTTP driver on grab; SSH driver; git daemon driver; receive-pack verification before refs move; `clone`/`fetch`/`push`; credential and host-key checks |
+| DM5 remotes | #5192 | Shipped: pkt-line and protocol v2 (ls-refs, fetch negotiation, side-band-64k) as a sans-IO library; three transports, smart HTTP(S) on grab's client, SSH (`git-upload-pack`/`git-receive-pack` over projects/ssh, host keys checked against known_hosts) and `git://` (git daemon); `remote`/`clone`/`fetch`/`pull`/`push`; a fetched pack spooled to a file and verified (index-pack's checks) before any ref moves; git's credential protocol (ask on 401, store/erase, the helper list, URL-scoped helpers, nothing logged); every length on the wire capped (§4). The live Gitea SSH-clone and push checks were waived for their hermetic twins (a throwaway sshd, `git http-backend`, `git daemon`) |
 | DM6 Harland | #5193 | Deckard in Harland's `/bin`; TCP #5137, DNS #5116 and TLS wired through the same sans-IO core; `clone` on the guest matches a Linux checkout byte for byte |
 
 DM1's "done" is `hash-object`/`cat-file` matching real git and `git fsck`
@@ -677,7 +688,9 @@ accepting our packs and `fsck` agreeing on good and corrupt ones. DM3's is
 day-to-day interchangeable use on a local repo, including path safety. DM4's
 is the same merges producing the same trees or conflict set as git, and
 conflicted index stages git understands. DM5's is `clone` of this monorepo
-whose checkout matches git's byte for byte, over HTTPS and SSH. DM6's is that
+whose checkout matches git's byte for byte, over HTTPS and SSH; after every
+merge, `tools/monorepo_clone_check.sh` clones a localhost mirror of the commit
+with both and fails on any difference. DM6's is that
 clone on the guest.
 
 ## 8. Out of scope
