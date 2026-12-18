@@ -157,8 +157,8 @@
 #                        takes the keyboard back, the strip reads
 #                        Calculator and its close button ends calc and
 #                        takes the frame away; before it,
-#                        `open /share/imgview/gatea.png` to the session
-#                        shows a PNG in imgview, Right a JPEG, = zooms,
+#                        `imgview /share/imgview/gatea.png` at the shell
+#                        has the session show a PNG in imgview, Right a JPEG, = zooms,
 #                        Right a BMP and an animated GIF that plays, Left
 #                        the BMP, r turns it, 1 and the arrows pan it, 0
 #                        fits it, and Escape quits; after it, each
