@@ -68,7 +68,7 @@
 import ritzlib.sys
 import ritzlib.io
 import ritzlib.gvec
-import ritzlib.hashmap   # HashMapI64 (own_move_only_in)
+import ritzlib.hashmap   # HashMapI64: a struct map own_move_only_in reads
 import ritzlib.memory
 import ritzlib.string    # own_set_const's text
 import ritzlib.strview
@@ -86,8 +86,6 @@ import ritzlib.str
 import ritzlib.ptr { ptr_read }
 
 const OWN_INIT_CAP: i32 = 16
-# Deeper than any real struct nesting; stops a malformed recursive type.
-const OWN_MAX_DEPTH: i32 = 32
 # Bits 0..30 of an i32, the paths a set held inline can have.
 const OWN_ALL_PATHS: i32 = 0x7FFFFFFF
 
@@ -404,15 +402,37 @@ pub fn own_has_drop_impl_in(m: *Module, name: StrView) -> bool
         ib = ib.next
     false
 
-fn own_move_only_depth(s: *EmitterState, name: StrView, depth: i32) -> bool
-    own_move_only_in(s.sym.mono.pctx, s.sym.module, @s.sym.struct_map, name, depth)
+fn own_move_only(s: *EmitterState, name: StrView) -> bool
+    own_move_only_in(s.sym.mono.pctx, s.sym.module, @s.sym.struct_map, name)
 
-# own_move_only_depth over `m` and a struct map of its (struct_map_find): the
-# emitter's, or Sema's.
-fn own_move_only_in(ctx: *ParseCtx, m: *Module, map: *HashMapI64, name: StrView, depth: i32) -> bool
-    if name.ptr == null or name.len <= 0 or depth > OWN_MAX_DEPTH
+# A walk over a type's parts asking whether one is move-only.  A type it
+# reaches again answers false there, so a type that holds itself behind a
+# pointer (`struct Node { kids: Vec<Node> }` reaches Node through Vec's
+# argument) is judged by its other parts, and the walk ends: value_cycle.ritz
+# refused every type that holds itself by value.
+struct MoveWalk
+    ctx: *ParseCtx
+    m: *Module
+    map: *HashMapI64
+    seen: Vec<StrView>
+
+fn own_move_walk(ctx: *ParseCtx, m: *Module, map: *HashMapI64) -> MoveWalk
+    MoveWalk { ctx: ctx, m: m, map: map, seen: vec_new<StrView>() }
+
+# True when the type `name` is move-only, over `m` and a struct map of its
+# (struct_map_find): the emitter's, or Sema's.
+pub fn own_move_only_in(ctx: *ParseCtx, m: *Module, map: *HashMapI64, name: StrView) -> bool
+    var w: MoveWalk = own_move_walk(ctx, m, map)
+    own_walk_name(@&w, name)
+
+fn own_walk_name(w: @&MoveWalk, name: StrView) -> bool
+    if name.ptr == null or name.len <= 0
         return false
-    if own_has_drop_impl_in(m, name)
+    for i in 0..w.seen.len()
+        if w.seen.get(i).eq(name)
+            return false
+    w.seen.push(name)
+    if own_has_drop_impl_in(w.m, name)
         return true
     let base_len: i64 = own_base_len(name) as i64
     # A Span views its elements and never owns them.
@@ -423,22 +443,36 @@ fn own_move_only_in(ctx: *ParseCtx, m: *Module, map: *HashMapI64, name: StrView,
     while i < name.len
         let rest: StrView = name.skip(i + 1)
         let arg: StrView = rest.take(rest.find_byte('$'))
-        if arg.len > 0 and own_move_only_in(ctx, m, map, arg, depth + 1)
+        if arg.len > 0 and own_walk_name(w, arg)
             return true
         i = i + 1 + arg.len
-    let st: *StructDef = struct_map_find(map, m, name)
+    let st: *StructDef = struct_map_find(w.map, w.m, name)
     if st == null
         # A user enum is move-only when a variant's payload is.
-        let ei: i32 = user_enum_index(ctx, name).unwrap_or(-1)
+        let ei: i32 = user_enum_index(w.ctx, name).unwrap_or(-1)
         if ei < 0
             return false
         var vi: i32 = 0
-        while vi < enum_variant_count(ctx, ei)
-            if own_fields_move_only_in(ctx, m, map, enum_variant_fields(ctx, ei, vi), depth + 1)
+        while vi < enum_variant_count(w.ctx, ei)
+            if own_walk_fields(w, enum_variant_fields(w.ctx, ei, vi))
                 return true
             vi += 1
         return false
-    own_fields_move_only_in(ctx, m, map, st.fields, depth + 1)
+    own_walk_fields(w, st.fields)
+
+fn own_walk_field(w: @&MoveWalk, f: *StructField) -> bool
+    if f.field_type == TypeKind.Struct
+        return own_walk_name(w, own_field_type(f))
+    # Not an array of structs: an empty name, which is no move-only type.
+    own_walk_name(w, own_field_array(f).name)
+
+fn own_walk_fields(w: @&MoveWalk, fields: *StructField) -> bool
+    var f: *StructField = fields
+    while f != null
+        if own_walk_field(w, f)
+            return true
+        f = f.next
+    false
 
 # The leaf elements of an N-D array shape, when they are structs: their
 # type and total count.
@@ -465,26 +499,20 @@ fn own_field_array(f: *StructField) -> StructElems
     StructElems { name: elem, count: f.array_size }
 
 # True when field `f` (of a struct or an enum payload) holds a move-only value.
-fn own_field_move_only(s: *EmitterState, f: *StructField, depth: i32) -> bool
-    own_field_move_only_in(s.sym.mono.pctx, s.sym.module, @s.sym.struct_map, f, depth)
+fn own_field_move_only(s: *EmitterState, f: *StructField) -> bool
+    own_field_move_only_in(s.sym.mono.pctx, s.sym.module, @s.sym.struct_map, f)
 
-pub fn own_field_move_only_in(ctx: *ParseCtx, m: *Module, map: *HashMapI64, f: *StructField, depth: i32) -> bool
-    if f.field_type == TypeKind.Struct
-        return own_move_only_in(ctx, m, map, own_field_type(f), depth)
-    # Not an array of structs: an empty name, which is no move-only type.
-    let arr: StructElems = own_field_array(f)
-    own_move_only_in(ctx, m, map, arr.name, depth)
+pub fn own_field_move_only_in(ctx: *ParseCtx, m: *Module, map: *HashMapI64, f: *StructField) -> bool
+    var w: MoveWalk = own_move_walk(ctx, m, map)
+    own_walk_field(@&w, f)
 
-fn own_fields_move_only(s: *EmitterState, fields: *StructField, depth: i32) -> bool
-    own_fields_move_only_in(s.sym.mono.pctx, s.sym.module, @s.sym.struct_map, fields, depth)
+fn own_fields_move_only(s: *EmitterState, fields: *StructField) -> bool
+    own_fields_move_only_in(s.sym.mono.pctx, s.sym.module, @s.sym.struct_map, fields)
 
-pub fn own_fields_move_only_in(ctx: *ParseCtx, m: *Module, map: *HashMapI64, fields: *StructField, depth: i32) -> bool
-    var f: *StructField = fields
-    while f != null
-        if own_field_move_only_in(ctx, m, map, f, depth)
-            return true
-        f = f.next
-    false
+pub fn own_fields_move_only_in(ctx: *ParseCtx, m: *Module, map: *HashMapI64,
+                               fields: *StructField) -> bool
+    var w: MoveWalk = own_move_walk(ctx, m, map)
+    own_walk_fields(@&w, fields)
 
 # True when the module has an `impl Drop` at all; without one nothing is
 # move-only, and the hooks skip their work.  OwnState.has_drop caches it.
@@ -502,14 +530,14 @@ fn own_any_drop(s: *EmitterState) -> bool
     found
 
 pub fn own_type_is_move_only(s: *EmitterState, name: StrView) -> bool
-    own_any_drop(s) and own_move_only_depth(s, name, 0)
+    own_any_drop(s) and own_move_only(s, name)
 
 # own_type_is_move_only over `m` and a struct map of its: Sema's.
 pub fn own_type_is_move_only_in(ctx: *ParseCtx, m: *Module, map: *HashMapI64, name: StrView) -> bool
     var ib: *ImplBlock = m.impls
     while ib != null
         if own_impl_is_drop(ib)
-            return own_move_only_in(ctx, m, map, name, 0)
+            return own_move_only_in(ctx, m, map, name)
         ib = ib.next
     false
 
@@ -559,35 +587,33 @@ fn own_if_close(s: *EmitterState, next: i32)
 
 # Drop the value of type `name` at `ptr`: its own drop, then its move-only
 # struct fields in declaration order, or an enum's payload.
-fn own_emit_glue(s: *EmitterState, ptr: i32, name: StrView, depth: i32)
-    if depth > OWN_MAX_DEPTH
-        return
+fn own_emit_glue(s: *EmitterState, ptr: i32, name: StrView)
     own_emit_own_drop(s, ptr, name)
     if is_tagged_enum_type(name)
-        own_emit_tagged_glue(s, ptr, name, depth)
+        own_emit_tagged_glue(s, ptr, name)
         return
     let st: *StructDef = find_struct(s, name)
     if st == null
         let ei: i32 = user_enum_index(s.sym.mono.pctx, name).unwrap_or(-1)
         if ei >= 0
-            own_emit_enum_glue(s, ptr, name, ei, depth)
+            own_emit_enum_glue(s, ptr, name, ei)
         return
     var idx: i32 = 0
     var f: *StructField = st.fields
     while f != null
-        if own_field_move_only(s, f, 0)
-            own_emit_field_glue(s, own_field_gep(s, ptr, st, idx), f, depth + 1)
+        if own_field_move_only(s, f)
+            own_emit_field_glue(s, own_field_gep(s, ptr, st, idx), f)
         idx += 1
         f = f.next
 
 # Drop the move-only field `f` stored at `ptr`.
-fn own_emit_field_glue(s: *EmitterState, ptr: i32, f: *StructField, depth: i32)
+fn own_emit_field_glue(s: *EmitterState, ptr: i32, f: *StructField)
     if f.field_type == TypeKind.Struct
-        own_emit_glue(s, ptr, own_field_type(f), depth)
+        own_emit_glue(s, ptr, own_field_type(f))
         return
     let arr: StructElems = own_field_array(f)
     if not arr.name.is_empty()
-        own_emit_array_glue(s, ptr, arr.count, arr.name, depth)
+        own_emit_array_glue(s, ptr, arr.count, arr.name)
 
 # drop the binding's value at `ptr`, or with `path` >= 0
 # that path's value (no drop of its own either way), except the paths whose
@@ -603,7 +629,7 @@ fn own_emit_masked_glue(s: *EmitterState, ptr: i32, b: *OwnBinding, path: i32, m
     var idx: i32 = 0
     var f: *StructField = st.fields
     while f != null
-        if own_field_move_only(s, f, 0)
+        if own_field_move_only(s, f)
             let part: i32 = own_child_path(b, path, idx).unwrap_or(-1)
             var next: i32 = 0 - 1
             if part >= 0
@@ -612,7 +638,7 @@ fn own_emit_masked_glue(s: *EmitterState, ptr: i32, b: *OwnBinding, path: i32, m
             if part >= 0 and own_has_parts(b, part)
                 own_emit_masked_glue(s, fp, b, part, mask)
             else
-                own_emit_field_glue(s, fp, f, 1)
+                own_emit_field_glue(s, fp, f)
             if next >= 0
                 own_if_close(s, next)
         idx += 1
@@ -699,9 +725,9 @@ fn own_clear_mask(s: *EmitterState, b: *OwnBinding)
 # A value (count 0) or an array of `count` elements, at `ptr`.
 fn own_emit_value_glue(s: *EmitterState, ptr: i32, name: StrView, count: i32)
     if count > 0
-        own_emit_array_glue(s, ptr, count, name, 0)
+        own_emit_array_glue(s, ptr, count, name)
     else
-        own_emit_glue(s, ptr, name, 0)
+        own_emit_glue(s, ptr, name)
 
 # A static `alloca` of `ty` in the fn's entry block, with the `  ; <what>`
 # comment its line carries.
@@ -713,8 +739,8 @@ fn own_entry_alloca(s: *EmitterState, ty: StrView, what: StrView) -> i32
 
 # Drop `n` elements of type `name` from `ptr` on, in index order, with a
 # loop (its counter alloca is written into the entry-block buffer).
-fn own_emit_array_glue(s: *EmitterState, ptr: i32, n: i32, name: StrView, depth: i32)
-    if n <= 0 or depth > OWN_MAX_DEPTH
+fn own_emit_array_glue(s: *EmitterState, ptr: i32, n: i32, name: StrView)
+    if n <= 0
         return
     let ctr: i32 = own_entry_alloca(s, "i64", "array drop index")
     format_into(s, "  store i64 0, ptr %.{ctr}\n")
@@ -732,7 +758,7 @@ fn own_emit_array_glue(s: *EmitterState, ptr: i32, n: i32, name: StrView, depth:
     let ep: i32 = next_reg(s)
     gep_struct_open(s, ep, name)
     format_into(s, ", ptr %.{ptr}, i64 %.{i}\n")
-    own_emit_glue(s, ep, name, depth + 1)
+    own_emit_glue(s, ep, name)
     let nx: i32 = next_reg(s)
     format_into(s, "  %.{nx} = add i64 %.{i}, 1\n")
     format_into(s, "  store i64 %.{nx}, ptr %.{ctr}\n")
@@ -763,24 +789,24 @@ fn own_case_begin(s: *EmitterState, ptr: i32, ename: StrView, tag: i32) -> OwnCa
 
 # Option$T / Result$T$E: tag 0 holds the Some / Ok payload, tag 1 Result's
 # Err payload.
-fn own_emit_tagged_glue(s: *EmitterState, ptr: i32, name: StrView, depth: i32)
+fn own_emit_tagged_glue(s: *EmitterState, ptr: i32, name: StrView)
     let variants: i32 = if name.len > 7 and name.starts_with("Result$") then 2 else 1
     var v: i32 = 0
     while v < variants
         let a: StrView = tagged_payload(s, name, v)
-        if not a.is_empty() and own_move_only_depth(s, a, depth + 1)
+        if not a.is_empty() and own_move_only(s, a)
             let case: OwnCase = own_case_begin(s, ptr, name, v)
-            own_emit_glue(s, case.payload, a, depth + 1)
+            own_emit_glue(s, case.payload, a)
             own_if_close(s, case.next)
         v += 1
 
 # A user enum: its tag is the variant's index; the payload's fields sit in
 # the payload bytes as variant_payload_size_align lays them out.
-fn own_emit_enum_glue(s: *EmitterState, ptr: i32, name: StrView, ei: i32, depth: i32)
+fn own_emit_enum_glue(s: *EmitterState, ptr: i32, name: StrView, ei: i32)
     var vi: i32 = 0
     while vi < enum_variant_count(s.sym.mono.pctx, ei)
         let fields: *StructField = enum_variant_fields(s.sym.mono.pctx, ei, vi)
-        if own_fields_move_only(s, fields, depth + 1)
+        if own_fields_move_only(s, fields)
             let case: OwnCase = own_case_begin(s, ptr, name, vi)
             var offset: i64 = 0
             var f: *StructField = fields
@@ -796,12 +822,12 @@ fn own_emit_enum_glue(s: *EmitterState, ptr: i32, name: StrView, ei: i32, depth:
                 let rem: i64 = offset % falign
                 if rem != 0
                     offset = offset + (falign - rem)
-                if own_field_move_only(s, f, depth + 1)
+                if own_field_move_only(s, f)
                     var fp: i32 = case.payload
                     if offset > 0
                         fp = next_reg(s)
                         format_into(s, "  %.{fp} = getelementptr i8, ptr %.{case.payload}, i64 {offset}\n")
-                    own_emit_field_glue(s, fp, f, depth + 1)
+                    own_emit_field_glue(s, fp, f)
                 offset = offset + fsize
                 f = f.next
             own_if_close(s, case.next)
@@ -1131,7 +1157,7 @@ fn own_partly_movable(s: *EmitterState, name: StrView) -> bool
     if own_has_drop_impl(s, name)
         return false
     let st: *StructDef = find_struct(s, name)
-    st != null and own_fields_move_only(s, st.fields, 0)
+    st != null and own_fields_move_only(s, st.fields)
 
 # path `i` of the binding.
 fn own_path_at(b: *OwnBinding, i: i32) -> *OwnPath
@@ -1150,7 +1176,7 @@ fn own_add_paths(s: *EmitterState, paths:& Vec<OwnPath>, parent: i32, name: StrV
     var idx: i32 = 0
     var f: *StructField = st.fields
     while f != null
-        if own_field_move_only(s, f, 0)
+        if own_field_move_only(s, f)
             let n: i32 = paths.len() as i32
             let bit: i32 = own_set_bit(n)
             paths.push(OwnPath { parent: parent, idx: idx, fld: f, up: bit, down: bit })
@@ -1164,27 +1190,18 @@ fn own_add_paths(s: *EmitterState, paths:& Vec<OwnPath>, parent: i32, name: StrV
         idx += 1
         f = f.next
 
-# How many paths path `i` of `paths` is a part of.
-fn own_path_depth(paths: @Vec<OwnPath>, i: i32) -> i32
-    var d: i32 = 0
-    var parent: i32 = paths.get(i as i64).parent
-    while parent >= 0
-        d += 1
-        parent = paths.get(parent as i64).parent
-    d
-
 # The paths of a partly movable struct `name`, shallowest first, so the
 # fields nearest the binding get the paths a set holds inline.  A field
 # stops the walk where it can't be partly moved itself: a type with its own
-# drop, an enum, an array. Every path is tracked; only
-# OWN_MAX_DEPTH bounds a malformed recursive type.
+# drop, an enum, an array. Every path is tracked: every accepted type is
+# finite (value_cycle.ritz).
 fn own_build_paths(s: *EmitterState, name: StrView) -> Vec<OwnPath>
     var paths: Vec<OwnPath> = vec_with_cap<OwnPath>(32)
     own_add_paths(s, paths, 0 - 1, name)
     var i: i32 = 0
     while i < paths.len() as i32
         let f: *StructField = paths.get(i as i64).fld
-        if f.field_type == TypeKind.Struct and own_path_depth(@paths, i) < OWN_MAX_DEPTH and own_partly_movable(s, own_field_type(f))
+        if f.field_type == TypeKind.Struct and own_partly_movable(s, own_field_type(f))
             own_add_paths(s, paths, i, own_field_type(f))
         i += 1
     paths
@@ -1486,7 +1503,7 @@ fn own_temp_field_move_only(s: *EmitterState, e: *Expr) -> bool
     let idx: i32 = find_field_index(st, own_ident(e)).unwrap_or(-1)
     if idx < 0
         return false
-    own_field_move_only(s, own_struct_field(s, name, idx), 0)
+    own_field_move_only(s, own_struct_field(s, name, idx))
 
 # `x.f...`: a use of that path, or when `mv` a move of
 # it when the path's value is move-only.
@@ -1497,7 +1514,7 @@ fn own_walk_member(s: *EmitterState, e: *Expr, mv: bool)
         # temporary isn't dropped either (ritz0: no partial drops).
         own_walk(s, e.left, mv and own_temp_field_move_only(s, e))
         return
-    if not mv or not own_field_move_only(s, mp.fld, 0) or not unnamed(mp.drop)
+    if not mv or not own_field_move_only(s, mp.fld) or not unnamed(mp.drop)
         return
     let b: *OwnBinding = mp.b
     let hit: PathHit = own_path_of(b, e)
@@ -1973,13 +1990,13 @@ pub fn own_store_reach(s: *EmitterState, target: *Expr) -> OwnReach
 # Drop the old field `f`'s value at `ptr` for a store through a reference:
 # its own Drop, then its move-only parts.  Nothing when it isn't move-only.
 pub fn own_drop_old_ref_field(s: *EmitterState, ptr: i32, f: *StructField)
-    if own_field_move_only(s, f, 0)
-        own_emit_field_glue(s, ptr, f, 0)
+    if own_field_move_only(s, f)
+        own_emit_field_glue(s, ptr, f)
 
 # Drop the old whole value `name` at `ptr` for a store through a reference.
 pub fn own_drop_old_ref_value(s: *EmitterState, ptr: i32, name: StrView)
     if own_type_is_move_only(s, name)
-        own_emit_glue(s, ptr, name, 0)
+        own_emit_glue(s, ptr, name)
 
 # A store to the move-only value at `path` of `b`: the drop condition of its
 # old value into o.fa_cond, and when `path` is the value stored to (`exact`),
@@ -1994,7 +2011,7 @@ fn own_store_cond(s: *EmitterState, b: *OwnBinding, path: i32, exact: bool)
 # `t = v` with t a member path `x.f...` rooted at the binding `b`, whose last
 # field is `f`.
 fn own_field_store_cond(s: *EmitterState, b: *OwnBinding, f: *StructField, path: i32, exact: bool)
-    if own_field_move_only(s, f, 0)
+    if own_field_move_only(s, f)
         own_store_cond(s, b, path, exact)
 
 # `x.f = v` (StmtKind.LocalFieldAssign) with x the binding `b`: as
@@ -2026,7 +2043,7 @@ pub fn own_drop_old_elem(s: *EmitterState, arr: *Expr, elem_ptr: i32, name: StrV
     match own_store_reach(s, arr)
         OwnReach.Ref =>
             # Through a reference it always drops (LARB R58).
-            own_emit_glue(s, elem_ptr, name, 0)
+            own_emit_glue(s, elem_ptr, name)
             return
         OwnReach.Raw =>
             return
@@ -2037,7 +2054,7 @@ pub fn own_drop_old_elem(s: *EmitterState, arr: *Expr, elem_ptr: i32, name: StrV
         return
     let saved: i32 = last_expr_here(s)
     let next: i32 = own_if_open(s, cond)
-    own_emit_glue(s, elem_ptr, name, 0)
+    own_emit_glue(s, elem_ptr, name)
     own_if_close(s, next)
     if saved != 0
         set_last_expr(s, saved)
@@ -2317,7 +2334,7 @@ fn own_field_store_end(s: *EmitterState, h: *OwnBinding, old: i32, cond: i32)
     if h.old_path >= 0 and h.aux != 0 and own_has_parts(h, h.old_path)
         own_emit_masked_glue(s, old, h, h.old_path, h.aux)
     else
-        own_emit_field_glue(s, old, h.old_field, 1)
+        own_emit_field_glue(s, old, h.old_field)
     own_if_close(s, next)
     if h.old_path >= 0
         own_emit_mask_bits(s, h, own_path_at(h, h.old_path).down, false)
@@ -2378,7 +2395,7 @@ pub fn own_scrutinee_moved(s: *EmitterState, e: *Expr) -> bool
             match_scrutinee_builds(s, e)
         ExprKind.Member =>
             let mp: OwnMember = own_member_path(s, e)
-            mp.fld != null and unnamed(mp.drop) and own_field_move_only(s, mp.fld, 0)
+            mp.fld != null and unnamed(mp.drop) and own_field_move_only(s, mp.fld)
         ExprKind.Unset | ExprKind.IntLit | ExprKind.StringLit | ExprKind.NilLit | ExprKind.Binary | ExprKind.Unary | ExprKind.Cast | ExprKind.Index | ExprKind.StructLit | ExprKind.CharLit | ExprKind.Range | ExprKind.ArrayLit | ExprKind.CstringLit | ExprKind.Match | ExprKind.Try | ExprKind.FloatLit | ExprKind.ArrayFill | ExprKind.If | ExprKind.TypeOperand | ExprKind.Await =>
             false
 

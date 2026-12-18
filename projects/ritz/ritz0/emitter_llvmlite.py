@@ -5524,7 +5524,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.builder.branch(cont_block)
         self.builder.position_at_end(cont_block)
 
-    def _emit_drop_glue(self, ptr: ir.Value, ritz_type: rast.Type, depth: int = 0,
+    def _emit_drop_glue(self, ptr: ir.Value, ritz_type: rast.Type,
                         field_flags: Optional[Dict[str, ir.AllocaInstr]] = None):
         """Drop the value at `ptr` (LANGUAGE_SPEC §13.6): its own `drop`
         first, if it has one, then its move-only parts: a struct's fields in
@@ -5535,7 +5535,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         that flag is set: it may have been moved out (AGAST #2171, #2232,
         #2244).
         """
-        if depth > 32 or not self.move_types.is_move_only(ritz_type):
+        if not self.move_types.is_move_only(ritz_type):
             return
         while (isinstance(ritz_type, rast.NamedType) and not ritz_type.args
                and ritz_type.name in self.move_types.aliases):
@@ -5543,7 +5543,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if not isinstance(ptr.type, ir.PointerType):
             return
         if isinstance(ritz_type, rast.ArrayType):
-            self._emit_array_drop_glue(ptr, ritz_type, depth)
+            self._emit_array_drop_glue(ptr, ritz_type)
             return
         if isinstance(ritz_type, rast.TupleType):
             if isinstance(ptr.type.pointee, ir.BaseStructType):
@@ -5551,7 +5551,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     if i < len(ptr.type.pointee.elements) and self.move_types.is_move_only(ety):
                         eptr = self.builder.gep(ptr, [ir.Constant(self.i32, 0),
                                                       ir.Constant(self.i32, i)])
-                        self._emit_part_drop(eptr, ety, str(i), depth, field_flags)
+                        self._emit_part_drop(eptr, ety, str(i), field_flags)
             return
         drop_fn_name = self._get_drop_fn_name(ritz_type)
         if drop_fn_name and drop_fn_name in self.functions:
@@ -5565,7 +5565,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return
         enum_entry = self._enum_entry_of_type(ptr.type.pointee)
         if enum_entry is not None:
-            self._emit_enum_drop_glue(ptr, ritz_type, enum_entry, depth)
+            self._emit_enum_drop_glue(ptr, ritz_type, enum_entry)
             return
         struct_name = self._get_struct_name_from_type(ptr.type.pointee)
         if struct_name is None:
@@ -5578,26 +5578,26 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             except (ValueError, KeyError):
                 continue
             fptr = self.builder.gep(ptr, [ir.Constant(self.i32, 0), ir.Constant(self.i32, idx)])
-            self._emit_part_drop(fptr, fty, fname, depth, field_flags)
+            self._emit_part_drop(fptr, fty, fname, field_flags)
 
-    def _emit_part_drop(self, ptr: ir.Value, ritz_type: rast.Type, part: str, depth: int,
+    def _emit_part_drop(self, ptr: ir.Value, ritz_type: rast.Type, part: str,
                         field_flags: Optional[Dict[str, ir.AllocaInstr]]):
         """Drop the struct field or tuple element `part` at `ptr`, while its
         flag in `field_flags` (keyed by path from its parent) is set."""
         flag = (field_flags or {}).get(part)
         below = self._flags_below(field_flags or {}, part)
         if flag is None:
-            self._emit_drop_glue(ptr, ritz_type, depth + 1, field_flags=below)
+            self._emit_drop_glue(ptr, ritz_type, field_flags=below)
             return
         drop_block = self.current_fn.append_basic_block(f"drop.field.{part}")
         cont_block = self.current_fn.append_basic_block(f"drop.field.{part}.cont")
         self.builder.cbranch(self.builder.load(flag), drop_block, cont_block)
         self.builder.position_at_end(drop_block)
-        self._emit_drop_glue(ptr, ritz_type, depth + 1, field_flags=below)
+        self._emit_drop_glue(ptr, ritz_type, field_flags=below)
         self.builder.branch(cont_block)
         self.builder.position_at_end(cont_block)
 
-    def _emit_array_drop_glue(self, ptr: ir.Value, ritz_type: rast.ArrayType, depth: int):
+    def _emit_array_drop_glue(self, ptr: ir.Value, ritz_type: rast.ArrayType):
         """Drop `[N]T`'s elements in index order, in a loop (N may be large)."""
         if not isinstance(ptr.type.pointee, ir.ArrayType):
             return
@@ -5616,13 +5616,13 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.builder.cbranch(more, body, done)
         self.builder.position_at_end(body)
         eptr = self.builder.gep(ptr, [ir.Constant(self.i64, 0), idx])
-        self._emit_drop_glue(eptr, ritz_type.inner, depth + 1)
+        self._emit_drop_glue(eptr, ritz_type.inner)
         idx.add_incoming(self.builder.add(idx, ir.Constant(self.i64, 1)), self.builder.block)
         self.builder.branch(head)
         self.builder.position_at_end(done)
 
     def _emit_enum_drop_glue(self, ptr: ir.Value, ritz_type: rast.NamedType,
-                             enum_entry, depth: int):
+                             enum_entry):
         """Drop the move-only payload of the variant the enum at `ptr`
         holds: a switch on its tag, one case per variant with such a payload."""
         enum_name, variants = enum_entry
@@ -5659,7 +5659,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     self.builder.gep(data_ptr, [ir.Constant(self.i32, 0),
                                                 ir.Constant(self.i32, off)]),
                     ir.PointerType(self._ritz_type_to_llvm(fty)))
-                self._emit_drop_glue(fptr, fty, depth + 1)
+                self._emit_drop_glue(fptr, fty)
             self.builder.branch(done)
         self.builder.position_at_end(done)
 

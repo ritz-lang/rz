@@ -4871,6 +4871,22 @@ A field name appears once per struct, and once per struct-style enum variant
 2)", at the second name. Two structs, or two variants of one enum, may each
 have a field of the same name.
 
+A struct or enum may not contain itself by value, directly or through other
+types: a field, an array element (a `[0]T` holds none), a tuple element, an
+`Option` / `Result` payload or a variant's payload. Such a type has no finite
+size. `struct A { b: B }` with `struct B { a: A }` is "`A` contains itself by
+value through `b`; hold it behind a pointer, Box or Vec", at `b`'s type
+(AGAST #6782). A pointer, reference, `Box` or `Vec` holds its `T` behind a
+pointer, so a type may reach itself through one:
+
+```ritz
+import ritzlib.gvec
+
+struct Node
+    kids: Vec<Node>
+    next: *Node
+```
+
 ```ritz
 import ritzlib.string
 

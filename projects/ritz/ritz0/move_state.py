@@ -204,6 +204,7 @@ class MoveTypes:
         self.params: frozenset = frozenset()
         self._caches: dict[frozenset, dict[str, bool]] = {}
         self._cache: dict[str, bool] = self._caches.setdefault(self.params, {})
+        self._walk: Optional[Set[str]] = None   # the keys is_move_only's walk has reached
 
     def set_params(self, names) -> None:
         """Check under the type parameters `names` (empty outside a generic).
@@ -247,13 +248,38 @@ class MoveTypes:
         return ty
 
     def is_move_only(self, ty: Optional[rast.Type]) -> bool:
+        """`ty` is move-only. A type reached again in the same walk (a
+        `struct Node { kids: Vec<Node> }` reaches `Node` through `Vec`'s
+        argument) contributes False: the walk's other branches decide it.
+        A True is final; a False is kept only when the whole walk ends
+        False, since one found while an enclosing type was still open may
+        have read that type's provisional False."""
         if ty is None:
             return False
         key = _type_key(ty)
-        if key not in self._cache:
-            self._cache[key] = False      # cycle guard: a recursive type
-            self._cache[key] = self._compute(ty)
-        return self._cache[key]
+        known = self._cache.get(key)
+        if known is not None:
+            return known
+        if self._walk is not None:
+            if key in self._walk:
+                return False
+            self._walk.add(key)
+            found = self._compute(ty)
+            if found:
+                self._cache[key] = True
+            return found
+        self._walk = {key}
+        try:
+            found = self._compute(ty)
+        finally:
+            walked, self._walk = self._walk, None
+        if found:
+            self._cache[key] = True
+        else:
+            # Every type this walk reached answered False, so each is.
+            for k in walked:
+                self._cache[k] = False
+        return found
 
     def _compute(self, ty: rast.Type) -> bool:
         if isinstance(ty, rast.NamedType):
