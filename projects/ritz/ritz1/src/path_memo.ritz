@@ -2,14 +2,14 @@
 #
 # A compile asks the same path questions many times: each file that names
 # an import resolves it again, an import key canonicalises the same file
-# again, and each private fn, var or const asks for its file's symbol key.
+# again, each private type, fn, var or const asks for its file's symbol key,
+# and every file of one directory walks the same ancestors for it.
 # The answers live in maps the compile's contexts own (ParseCtx.paths,
 # SymTab.file_keys). Every key and text answer is kept on the
 # compile's Arena, so a map holds views that outlive any caller's String.
 import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.strview { StrView }
 import ritzlib.option { Option }
-import ritzlib.fs { lstat }
 import ritzlib.string { String, string_from }
 import ritzlib.sha256 { sha256_hex }
 import compile_arena { compile_keep }
@@ -26,17 +26,33 @@ pub struct ImportAnswer
     path: StrView
     via: i32
 
-# The parse phase's answers: canonical paths, and imports keyed by
-# import_cache_key.
+# What the interface store holds for a source, as far as the compile knows.
+pub enum IfaceText
+    Unasked             # not looked up yet, or storing it failed
+    Stored(StrView)     # the text the store holds
+
+# A source file as the compile first read it, and its interface text. Each
+# view is a copy on the compile's Arena with a NUL after it.
+pub struct SourceText
+    src: StrView
+    iface: IfaceText
+
+# The parse phase's answers: canonical paths, imports keyed by
+# import_cache_key, each source's text by the path it was read at, and the
+# symbol keys a private type's key hashes.
 pub struct PathMemo
     canon: HashMap<StrView, Canon>
     imports: HashMap<StrView, ImportAnswer>
+    sources: HashMap<StrView, SourceText>
+    keys: SymbolKeys
 
 impl PathMemo
     pub fn new() -> PathMemo
         PathMemo {
             canon: hashmap_new<StrView, Canon>(),
-            imports: hashmap_new<StrView, ImportAnswer>()
+            imports: hashmap_new<StrView, ImportAnswer>(),
+            sources: hashmap_new<StrView, SourceText>(),
+            keys: SymbolKeys.new()
         }
 
     pub fn canonical(self: @PathMemo, path: StrView) -> Option<Canon>
@@ -54,74 +70,99 @@ impl PathMemo
     pub fn remember_import(self: @&PathMemo, key: StrView, path: StrView, via: i32)
         self.imports.insert(compile_keep(key), ImportAnswer { path: compile_keep(path), via: via })
 
-# The file whose size and mtime decided a symbol key: the package file,
-# `.git` or `rz.toml`. An empty path is an answer from the search path,
-# which no file decides.
-pub struct Marker
-    path: StrView
-    sec: i64
-    nsec: i64
-    size: i64
+    # The text the source at `path` was first read as.
+    pub fn source_of(self: @PathMemo, path: StrView) -> Option<SourceText>
+        self.sources.get(path)
 
-impl Marker
-    # `path`'s current stamp. None when it can't be read, so the answer it
-    # decided is not remembered.
-    pub fn of(path: StrView) -> Option<Marker>
-        if path.len == 0
-            return Some(Marker { path: path, sec: 0, nsec: 0, size: 0 })
-        match lstat(path)
-            Ok(st) =>
-                let kept: StrView = compile_keep(path)
-                let size: i64 = st.byte_size()
-                Some(Marker { path: kept, sec: st.mtime_sec(), nsec: st.mtime_nsec(), size: size })
-            Err(_) => None
+    # Remember the bytes `src` read at `path`, its interface not yet asked
+    # for; the kept copy.
+    pub fn remember_source(self: @&PathMemo, path: StrView, src: StrView) -> SourceText
+        let kept: SourceText = SourceText { src: compile_keep(src), iface: IfaceText.Unasked }
+        self.sources.insert(compile_keep(path), kept)
+        kept
 
-    # True when the marker is absent or still the file the walk read.
-    # Rewriting it asks the walk again.
-    pub fn holds(self: @Marker) -> bool
-        if self.path.len == 0
-            return true
-        match Marker.of(self.path)
-            Some(now) => now.sec == self.sec and now.nsec == self.nsec and now.size == self.size
-            None => false
+    # Remember that the store holds `text` as the interface of the source
+    # read at `path` (remember_source first); the kept copy.
+    pub fn remember_iface(self: @&PathMemo, path: StrView, text: StrView) -> StrView
+        let kept: StrView = compile_keep(text)
+        match self.sources.get_mut(path)
+            Some(known) => known.iface = IfaceText.Stored(kept)
+            None => pass
+        kept
 
-# One symbol key: the search path it was asked under, the key, and the
-# marker that decided it.
+# What the walk up from a directory found: the nearest package, or the
+# nearest checkout or workspace root, that names the files below it. The
+# answer depends on the directory and its ancestors only, so every file in
+# one directory shares it.
+pub enum DirMark
+    Package(PackageMark)    # the nearest `ritz-package.toml` naming a package
+    Root(StrView)           # the nearest directory holding `.git` or `rz.toml`
+    Unmarked
+
+pub struct PackageMark
+    dir: StrView
+    name: StrView
+
+# One symbol key and the search path it was asked under.
 pub struct SymbolKey
     search: StrView
     key: StrView
-    marker: Marker
 
-# The emit phase's symbol keys, by source path.
+# A compile's symbol-key answers: each source path's key, each directory's
+# real path, and each real directory's walk. An answer holds for the
+# compile, as PathMemo's do.
 pub struct SymbolKeys
     rows: HashMap<StrView, SymbolKey>
+    reals: HashMap<StrView, Canon>
+    marks: HashMap<StrView, DirMark>
 
 impl SymbolKeys
     pub fn new() -> SymbolKeys
-        SymbolKeys { rows: hashmap_new<StrView, SymbolKey>() }
+        SymbolKeys {
+            rows: hashmap_new<StrView, SymbolKey>(),
+            reals: hashmap_new<StrView, Canon>(),
+            marks: hashmap_new<StrView, DirMark>()
+        }
 
-    # The key remembered for `path` under `search`, while its marker holds.
+    # The key remembered for `path` under `search`.
     pub fn get(self: @SymbolKeys, path: StrView, search: StrView) -> Option<StrView>
         match self.rows.get(path)
             Some(row) =>
-                if row.search.eq(search) and row.marker.holds()
+                if row.search.eq(search)
                     return Some(row.key)
                 None
             None => None
 
-    # Remember `key` for `path`. Nothing is kept when the marker can't be
-    # read: the next ask walks again.
-    pub fn remember(self: @&SymbolKeys, path: StrView, search: StrView, key: StrView,
-                    marker: StrView)
-        match Marker.of(marker)
-            Some(m) =>
-                let row: SymbolKey = SymbolKey {
-                    search: compile_keep(search),
-                    key: compile_keep(key),
-                    marker: m
-                }
-                self.rows.insert(compile_keep(path), row)
-            None => pass
+    # Remember `key` for `path` under `search`; the kept view of `key`.
+    pub fn remember(self: @&SymbolKeys, path: StrView, search: StrView, key: StrView) -> StrView
+        let kept: StrView = compile_keep(key)
+        self.rows.insert(compile_keep(path), SymbolKey { search: compile_keep(search), key: kept })
+        kept
+
+    # The real path remembered for the directory named `dir`.
+    pub fn real_of(self: @SymbolKeys, dir: StrView) -> Option<Canon>
+        self.reals.get(dir)
+
+    pub fn remember_real(self: @&SymbolKeys, dir: StrView, answer: Canon) -> Canon
+        let kept: Canon = match answer
+            Found(r) => Canon.Found(compile_keep(r))
+            Missing => Canon.Missing
+        self.reals.insert(compile_keep(dir), kept)
+        kept
+
+    # The walk remembered for the real directory `dir`.
+    pub fn mark_of(self: @SymbolKeys, dir: StrView) -> Option<DirMark>
+        self.marks.get(dir)
+
+    pub fn remember_mark(self: @&SymbolKeys, dir: StrView, mark: DirMark) -> DirMark
+        let kept: DirMark = match mark
+            Package(p) =>
+                let kept_dir: StrView = compile_keep(p.dir)
+                DirMark.Package(PackageMark { dir: kept_dir, name: compile_keep(p.name) })
+            Root(r) => DirMark.Root(compile_keep(r))
+            Unmarked => DirMark.Unmarked
+        self.marks.insert(compile_keep(dir), kept)
+        kept
 
 # The 8 hex digits of `key`'s hash a private symbol and per-file name carry.
 pub fn symbol_file_tag(key: StrView) -> String

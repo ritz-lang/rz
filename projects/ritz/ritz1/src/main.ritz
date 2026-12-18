@@ -58,7 +58,7 @@ import import_vis     # a plain import is private
 import sema_probe     # RITZ1_SEMA_PROBE
 import emitter
 import fn_cache
-import path_memo { PathMemo }
+import path_memo { PathMemo, SymbolKeys, Canon, SourceText }
 import ritzlib.fd   # every path is a StrView up to fd_open
 import iface_text   # interface texts ritz1 writes
 import emitter_core
@@ -102,26 +102,25 @@ fn ir_arena_open() -> Arena
     arena
 
 fn read_source_file(path: StrView) -> Vec<u8>
-    var buf: Vec<u8> = vec_new<u8>()
+    match read_text_file(path)
+        Some(buf) => buf
+        None =>
+            err2("Error: Cannot open file: ", path)
+            vec_new<u8>()
+
+# The bytes of the file at `path` and a NUL after them, or None when it
+# does not open. A read that fails keeps the bytes before it.
+fn read_text_file(path: StrView) -> Option<Vec<u8>>
     var file: Fd = fd_open(path, O_RDONLY, 0).unwrap_or(fd_adopt(-1))
     if not file.valid()
-        err2("Error: Cannot open file: ", path)
-        return buf
-
-    # Read in chunks, each appended whole (not a push per byte); the chunk is
-    # one read(2)'s worth, so it caps nothing: `buf` grows.
-    var chunk: [4096]u8
-    let room: [u8] = @chunk
-    var n: i64 = 1
-    while n > 0
-        n = file.read(room).unwrap_or(0)
-        if n > 0
-            buf.push_span(room[0..n])
-
+        return None
+    var buf: Vec<u8> = vec_new<u8>()
+    match file.read_to_vec(@&buf)
+        Ok(_) => pass
+        Err(_) => pass
     file.close()
-    # Add null terminator
     buf.push(0)
-    buf
+    Some(buf)
 
 fn write_output_file(path: StrView, data: StrView) -> bool
     var file: Fd = fd_open(path, O_WRONLY + O_CREAT + O_TRUNC, 420).unwrap_or(fd_adopt(-1))
@@ -508,15 +507,25 @@ fn build_import_path_with_sub(dir: StrView, imp: *ImportPath, sub: StrView) -> S
     out.push_str(".ritz")
     out
 
-# 1 when the import candidate at `candidate` opens.  A miss is recorded for
-# the sig's fast path (dep_record_miss).
+# True when the import candidate at `candidate` opens; its canonical path
+# and its bytes, read from the same open, are remembered in `memo` for its
+# import key and its parse.  A miss is recorded for the sig's fast path
+# (dep_record_miss).
 fn probe_candidate(memo: @&PathMemo, candidate: StrView) -> bool
     var file: Fd = fd_open(candidate, O_RDONLY, 0).unwrap_or(fd_adopt(-1))
-    if file.valid()
-        file.close()
-        return true
-    dep_record_miss(memo, candidate)
-    false
+    if not file.valid()
+        dep_record_miss(memo, candidate)
+        return false
+    if memo.canonical(candidate).is_none()
+        match fd_canonical_path(@file)
+            Some(canon) => memo.remember_canonical(candidate, Canon.Found(canon.as_view()))
+            None => memo.remember_canonical(candidate, Canon.Missing)
+    if memo.source_of(candidate).is_none()
+        var bytes: Vec<u8> = vec_new<u8>()
+        if file.read_to_vec(@&bytes).is_ok()
+            memo.remember_source(candidate, bytes.as_view())
+    file.close()
+    true
 
 # Does the first segment of this import path equal "ritzlib"?
 fn import_is_ritzlib(imp: *ImportPath) -> bool
@@ -943,18 +952,18 @@ fn keep_one_candidate(f: *FnDef) -> bool
         return true
     false
 
-fn keep_one_fn(m: *Module)
+fn keep_one_fn(keys: @&SymbolKeys, m: *Module)
     var f: *FnDef = m.functions
     while f != null
         # Every group of two or more has a private member: start from it.
-        if not f.is_pub and keep_one_candidate(f) and keep_one_of(m, f.name)
+        if not f.is_pub and keep_one_candidate(f) and keep_one_of(keys, m, f.name)
             f = m.functions   # a group is rare: start over
         else
             f = f.next
 
 # keep_one_fn's rule for the fns named `name`.  True when there were two or
 # more, and all but one left the name.
-fn keep_one_of(m: *Module, name: StrView) -> bool
+fn keep_one_of(keys: @&SymbolKeys, m: *Module, name: StrView) -> bool
     var count: i32 = 0
     var first: *FnDef = null
     var own: *FnDef = null
@@ -983,7 +992,7 @@ fn keep_one_of(m: *Module, name: StrView) -> bool
         let nxt: *FnDef = h.next
         if h != keep and keep_one_candidate(h) and h.name.eq(name)
             if h == own or private_fn_has_generic_caller(m, h)
-                private_fn_move(m, h)
+                private_fn_move(keys, m, h)
                 prev = h
             else if prev == null
                 m.functions = nxt
@@ -1158,17 +1167,30 @@ fn merge_module_into(m: *Module, other: *Module)
 # and its alias second pass, before any check reads the AST, and reports the
 # lex and parse wall time to stderr.  See fn main.
 
-# The interface text stored at `path`, a module's iface_text_path
-# (NUL-terminated, like read_file), or an empty Vec when none is stored.
-fn read_iface_text(path: @&String) -> Vec<u8>
-    if path.len() == 0
-        return vec_new<u8>()
-    var file: Fd = fd_open(path.as_view(), O_RDONLY, 0).unwrap_or(fd_adopt(-1))
-    if not file.valid()
-        return vec_new<u8>()
-    file.close()
-    let text: Vec<u8> = read_source_file(path.as_view())
-    text
+# The source at `file` as the compile first read it (a probe may have),
+# remembered in `memo`. None when it can't be read, already reported.
+fn source_text_of(memo: @&PathMemo, file: StrView) -> Option<SourceText>
+    match memo.source_of(file)
+        Some(known) => return Some(known)
+        None => pass
+    let src: Vec<u8> = read_source_file(file)
+    if src.len == 0
+        return None
+    Some(memo.remember_source(file, src.as_view().take(src.len - 1)))
+
+# The interface text stored for the source at `file`, looked up at
+# `text_path` (its iface_text_path) unless `memo` knows it. None when none
+# is stored.
+fn stored_iface_text(memo: @&PathMemo, file: StrView, source: @SourceText,
+                     text_path: @String) -> Option<StrView>
+    match source.iface
+        Stored(text) => return Some(text)
+        Unasked => pass
+    if text_path.len() == 0
+        return None
+    match read_text_file(text_path.as_view())
+        Some(text) => Some(memo.remember_iface(file, text.as_view().take(text.len - 1)))
+        None => None
 
 # RITZ1_PARSE_LOG: note that `path`'s source is being lexed and parsed.
 fn parse_log_note(path: StrView)
@@ -1261,24 +1283,23 @@ fn iface_fix_extern_decls(m: *Module, text: StrView, src: StrView)
 
 # Read / tokenize / parse a single import: its stored interface text if
 # there is one, else its source.  Returns a parsed Module, or null on any
-# failure (already reported to stderr).  Hands the buffers the AST points
-# into to keep_source_alive().
+# failure (already reported to stderr).  The texts the AST points into are
+# ctx.paths' copies, read once per compile: the second pass reads nothing.
 fn load_and_parse(ctx: *ParseCtx, path: @&String) -> *Module
     let file: StrView = path.as_view()
-    var src: Vec<u8> = read_source_file(file)
-    if src.len == 0
-        return null
-    # The source's text, without the NUL read_source_file appends.
-    let src_text: StrView = src.as_view().take(src.len - 1)
+    let source: SourceText = match source_text_of(@&ctx.paths, file)
+        Some(s) => s
+        None => return null
+    let src_text: StrView = source.src
 
-    # Its store key is a sha256 of the source: computed once, for the
-    # lookup and for the store on a miss.
-    var text_path: String = iface_text_path(src_text)
-    var text: Vec<u8> = read_iface_text(@&text_path)
-    var lex_text: StrView = src_text
-    if text.len > 0
-        lex_text = text.as_view().take(text.len - 1)
-    else
+    # Its store key is a sha256 of the source, asked once the memo does not
+    # know the text: for the lookup and for the store on a miss.
+    let text_path: String = match source.iface
+        Stored(_) => string_new()
+        Unasked => iface_text_path(src_text)
+    let stored: Option<StrView> = stored_iface_text(@&ctx.paths, file, @source, @text_path)
+    let lex_text: StrView = stored.unwrap_or(src_text)
+    if stored.is_none()
         parse_log_note(file)
 
     var tokens: Vec<Token> = vec_with_cap<Token>(24000)
@@ -1290,7 +1311,7 @@ fn load_and_parse(ctx: *ParseCtx, path: @&String) -> *Module
     # A miss: the interface text, from the tokens as the lexer made them.
     var made: Vec<u8> = vec_new<u8>()
     var made_ok: bool = false
-    if text.len == 0 and iface_text_build(src_text, tokens.data, tokens.len, @&made) == 0
+    if stored.is_none() and iface_text_build(src_text, tokens.data, tokens.len, @&made) == 0
         made_ok = true
 
     # the twins this file sees, renamed for the second pass;
@@ -1307,24 +1328,18 @@ fn load_and_parse(ctx: *ParseCtx, path: @&String) -> *Module
     # one read, or the one stored now.  If none could be stored, on the
     # source's bytes, which fn_cache's check reads when there is no text.
     var dep_text: StrView = src_text
-    if text.len > 0
-        # lex_text is the interface text here.
-        iface_fix_extern_decls(mod, lex_text, src_text)
-        dep_text = lex_text
-    else if made_ok
-        # Stored only once the source has parsed, as ritz0 does.
-        let made_text: StrView = made.as_view()
-        if iface_text_store(@&text_path, made_text)
-            dep_text = made_text
+    match stored
+        Some(text) =>
+            iface_fix_extern_decls(mod, text, src_text)
+            dep_text = text
+        None =>
+            # Stored only once the source has parsed, as ritz0 does.
+            if made_ok and iface_text_store(@text_path, made.as_view())
+                dep_text = ctx.paths.remember_iface(file, made.as_view())
     if not add_enum_from_fns(ctx, mod, file)
         return null
 
     dep_record_note(@&ctx.paths, file, dep_text)
-
-    # Keep the lexed buffers alive: AST nodes point into them.
-    keep_source_alive(String { data: src })
-    keep_source_alive(String { data: text })
-
     mod
 
 # =============================================================================
@@ -1781,7 +1796,7 @@ fn parse_program(ctx: *ParseCtx, tokens: *Vec<Token>, input_path: StrView, sourc
     if not resolve_imports(ctx, m, input_path, source_dir, ritz_path)
         eprintln("Error: Import resolution failed")
         return null
-    keep_one_fn(m)   # one of each name the input sees
+    keep_one_fn(@&ctx.paths.keys, m)   # one of each name the input sees
     keep_one_global(m)   # likewise each global
     # two definitions of one type name conflict only where a
     # file sees both; a twin the input doesn't see is renamed by the second

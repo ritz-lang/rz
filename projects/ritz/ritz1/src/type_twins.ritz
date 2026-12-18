@@ -43,12 +43,12 @@ import ritzlib.gvec
 
 import ast
 import ast_helpers       # variant_view_add / variant_views_reset
-import diag              # diag_fn_source_file, diag_symbol_file_key
+import diag              # diag_fn_source_file, diag_symbol_file_key_in
 import path_memo { symbol_file_tag }
 import tokens_gen
 import struct_variants   # type_note_count / type_note_at
 import import_vis        # vis_module, vis_sees_def, vis_sees_name
-import fn_cache          # push_canonical_path
+import fn_cache { canonical_path_in }
 
 # 1 once the first pass found twins to rename: the driver parses again.
 pub fn twin_renames_pending(ctx: *ParseCtx) -> bool
@@ -56,17 +56,10 @@ pub fn twin_renames_pending(ctx: *ParseCtx) -> bool
         return true
     false
 
-# The canonical path of `path`, as main.ritz import_key and every VisMod key.
-fn tt_key(path: StrView) -> String
-    var key: String = string_new()
-    if not push_canonical_path(@key, path)
-        key.push_str(path)
-    key
-
-# The module of the file at `path`.
-fn tt_mod(path: StrView) -> *VisMod
-    var key: String = tt_key(path)
-    vis_module(key.as_view())
+# The module of the file at `path`: the VisMod of its canonical path, as
+# main.ritz import_key names it, or of `path` when it has none.
+fn tt_mod(ctx: *ParseCtx, path: StrView) -> *VisMod
+    vis_module(canonical_path_in(@&ctx.paths, path).unwrap_or(path))
 
 # A view of `s`'s bytes that outlives it: the compiler runs once per process,
 # and a renamed token points at it.
@@ -92,10 +85,10 @@ fn tt_kind_word(kind: TypeNote) -> StrView
 # True if the notes `a` and `b` of one name are one definition: the same
 # text in one namespace, one file's or, both `pub`, every importer's.  A
 # private type is its own file's however alike another file's is.
-fn tt_one_def(a: @StructVariant, b: @StructVariant) -> bool
+fn tt_one_def(ctx: *ParseCtx, a: @StructVariant, b: @StructVariant) -> bool
     if a.body != b.body
         return false
-    (a.is_pub and b.is_pub) or tt_mod(a.file) == tt_mod(b.file)
+    (a.is_pub and b.is_pub) or tt_mod(ctx, a.file) == tt_mod(ctx, b.file)
 
 # The notes of one type name, grouped by definition: a note from the module
 # mods[k] is in group grp[k], and is `pub` if pubs[k]; group g's first note
@@ -150,9 +143,9 @@ fn tt_report(kind: TypeNote, name_sv: StrView, a: StrView, b: StrView, seer: *Vi
 # `name` renamed for group `g`: `Name__<tag>`, its file's tag as a private
 # fn's symbol carries it (diag_symbol_file_key), so the name does not depend
 # on where the tree is, and is ritz0's (import_resolver.file_digest).
-fn tt_new_name(ts: *TwinSet, name_sv: StrView, g: i32) -> StrView
-    let key: String = diag_symbol_file_key(tt_group_file(ts, g))
-    let tag: String = symbol_file_tag(key.as_view())
+fn tt_new_name(ctx: *ParseCtx, ts: *TwinSet, name_sv: StrView, g: i32) -> StrView
+    let key: StrView = diag_symbol_file_key_in(@&ctx.paths.keys, tt_group_file(ts, g))
+    let tag: String = symbol_file_tag(key)
     var out: String = string_new()
     out.push_str(name_sv)
     out.push_str("__")
@@ -175,13 +168,13 @@ fn tt_settle_name(ctx: *ParseCtx, m: *Module, i: i64, main_path: StrView) -> boo
         let b: *StructVariant = type_note_at(j)
         if b.exists == 1 and tt_same_name(a, b) and b.file.len > 0
             var g: i32 = 0
-            while g < ts.groups and not tt_one_def(type_note_at(ts.first.get(g as i64)), b)
+            while g < ts.groups and not tt_one_def(ctx, type_note_at(ts.first.get(g as i64)), b)
                 g = g + 1
             if g == ts.groups
                 ts.first.push(j)
                 ts.groups = ts.groups + 1
             ts.grp.push(g)
-            ts.mods.push(tt_mod(b.file))
+            ts.mods.push(tt_mod(ctx, b.file))
             ts.pubs.push(b.is_pub)
         j = j + 1
     if ts.groups < 2
@@ -206,7 +199,7 @@ fn tt_settle_name(ctx: *ParseCtx, m: *Module, i: i64, main_path: StrView) -> boo
                     let fa: StrView = tt_group_file(@ts, seen_a)
                     let fb: StrView = tt_group_file(@ts, g2)
                     var seer: *VisMod = vm
-                    if tt_mod(fa) == vm or tt_mod(fb) == vm
+                    if tt_mod(ctx, fa) == vm or tt_mod(ctx, fb) == vm
                         seer = null
                     tt_report(a.kind, name_sv, fa, fb, seer)
                     return true
@@ -214,11 +207,11 @@ fn tt_settle_name(ctx: *ParseCtx, m: *Module, i: i64, main_path: StrView) -> boo
             g2 = g2 + 1
         vm = vm.next
     # The input's keeps its name; each other is renamed where it is seen.
-    let own: i32 = tt_seen_group(@ts, tt_mod(main_path), name_sv).unwrap_or(-1)
+    let own: i32 = tt_seen_group(@ts, tt_mod(ctx, main_path), name_sv).unwrap_or(-1)
     var g3: i32 = 0
     while g3 < ts.groups
         if g3 != own
-            let new_name: StrView = tt_new_name(@ts, name_sv, g3)
+            let new_name: StrView = tt_new_name(ctx, @ts, name_sv, g3)
             var vm2: *VisMod = vis_mods_head()
             while vm2 != null
                 if tt_sees(@ts, vm2, name_sv, g3)
@@ -276,7 +269,7 @@ fn tt_bare_variant(toks: *Token, i: i64, count: i64) -> bool
 pub fn twin_rename_tokens(ctx: *ParseCtx, path: StrView, toks: *Token, count: i64)
     if ctx.twin_renames.len == 0
         return
-    let seer: StrView = tt_mod(path).key
+    let seer: StrView = tt_mod(ctx, path).key
     var enum_depth: i32 = 0
     var enum_pending: i32 = 0
     var in_import: bool = false
@@ -380,7 +373,7 @@ fn tt_shares_variant(m: *Module, e: *EnumDef) -> bool
     false
 
 fn tt_view_site(ctx: *ParseCtx, m: *Module, site: StrView)
-    let vm: *VisMod = tt_mod(site)
+    let vm: *VisMod = tt_mod(ctx, site)
     var e: *EnumDef = m.enums
     while e != null
         if e.form == EnumForm.Concrete and tt_shares_variant(m, e)
