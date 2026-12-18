@@ -192,6 +192,15 @@ BUDGET result: its tests passed and only the CPU cap was exceeded (AGAST
 not cancel the ritz1/bootstrap correctness steps -- and a run whose only
 non-passing steps were budget results exits 6, so a caller can tell it from a
 regression (1) and from "nothing was verified" (3).
+
+Wall budgets.  After its timing table the run prints `wall
+budget: <n> breach(es)`, then one line per gate job (`--parallel`, each
+job's `job wall:` line) and boot over its ceiling in tools/boot_costs.toml,
+normalised by the run's CPU factor and RZ_TEST_BUDGET_SCALE
+(tools/boot_costs.py).  Like the CPU budget it is never a correctness
+failure: it stops nothing, and a run whose only verdict is a breach exits
+EXIT_WALL_BUDGET (7).  `boot_costs.py check <gate log>` reads a recorded
+gate the same way.
 """
 
 from __future__ import annotations
@@ -348,6 +357,10 @@ EXIT_SETUP = 3
 # failed test so the gate can keep its correctness steps running and report
 # the two separately.
 EXIT_BUDGET = 6
+
+# A run whose only verdict is a wall breach: every step passed,
+# a gate job or a boot took longer than its ceiling.
+EXIT_WALL_BUDGET = boot_costs.EXIT_WALL_BUDGET
 
 # How long a --parallel --fail-fast run waits for the other jobs to die after
 # SIGTERM before escalating to SIGKILL.  A job child can miss a
@@ -1326,10 +1339,15 @@ def _report(failures: list[str], setup_errors: list[str], budgets: list[str],
             skipped_tier: list[str], not_run: list[str],
             timings: list[tuple[str, float, int]],
             cas_log: Path | None, cas_log_is_artifact: bool,
-            selected: list[str], tier: str) -> int:
-    """The run's tail: timing table, CAS summary + trim, and the verdicts."""
+            selected: list[str], tier: str,
+            job_walls: dict[str, float] | None = None, output: str = "") -> int:
+    """The run's tail: timing table, wall budget, CAS summary + trim, and the
+    verdicts.  `job_walls` are the parallel runner's; `output` the steps'
+    text, whose `test budget:` line gives the CPU factor."""
     print(f"\n{'=' * 70}")
     print_timings(timings)
+    wall_lines, wall_rc = wall_budget(timings, job_walls or {}, output)
+    print("\n".join(wall_lines))
     if cas_log is not None:
         print_cas_summary(cas_log)
         if cas_log_is_artifact:
@@ -1386,7 +1404,24 @@ def _report(failures: list[str], setup_errors: list[str], budgets: list[str],
     if budgets:
         return EXIT_BUDGET
     print(f"✓ all steps passed for: {', '.join(selected)}")
-    return 0
+    return wall_rc
+
+
+def wall_budget(timings: list[tuple[str, float, int]], job_walls: dict[str, float],
+                output: str) -> tuple[list[str], int]:
+    """This run's `wall budget:` lines and exit code (tools/boot_costs.py):
+    its jobs' walls and its passing boots, over the factor its budget line
+    measured (else RZ_CPU_FACTOR) and RZ_TEST_BUDGET_SCALE."""
+    boots: dict[str, float] = {}
+    for name, secs, rc in timings:
+        if rc == 0 and is_boot_step(name):
+            boots[name] = max(secs, boots.get(name, 0.0))
+    fixed = os.environ.get("RZ_CPU_FACTOR") or None
+    factor, how = boot_costs.host_factor(output, float(fixed) if fixed else None)
+    scale = float(os.environ.get("RZ_TEST_BUDGET_SCALE") or 1)
+    found = boot_costs.wall_breaches(job_walls, boots, boot_costs.load_ceilings(),
+                                     factor, scale)
+    return boot_costs.wall_report(found, how, scale)
 
 
 def compiler_builds(job: str, log: str) -> list[str]:
@@ -1554,6 +1589,7 @@ def _job_child(spec_path: Path) -> int:
     for sig in fatal:
         signal.signal(sig, signal.SIG_DFL)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, fatal)
+    t0 = time.monotonic()
     spec = json.loads(spec_path.read_text())
     REPO_ROOT = Path(spec["repo_root"])
     # The job's -j and boot-pool shares, for every step.
@@ -1565,6 +1601,7 @@ def _job_child(spec_path: Path) -> int:
         steps.append(step)
     result = run_job(spec["job"], steps, argparse.Namespace(**spec["args"]),
                      spec["scoped_out"], spec["plan_skip"], spec["boots_likely"])
+    result["wall"] = time.monotonic() - t0
     sys.stdout.flush()
     sys.stderr.flush()
     Path(spec["result"]).write_text(json.dumps(result))
@@ -1716,6 +1753,8 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
     skipped_tier: list[str] = []
     not_run: list[str] = []
     timings: list[tuple[str, float, int]] = []
+    walls: dict[str, float] = {}
+    logs: list[str] = []
     for job in selected:
         if job not in procs:
             if job in blocked:
@@ -1737,6 +1776,7 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
         print(f"{'=' * 70}", flush=True)
         if log_path.is_file():
             log_text = log_path.read_text()
+            logs.append(log_text)
             sys.stdout.write(log_text)
             sys.stdout.flush()
             failures.extend(compiler_builds(job, log_text))
@@ -1750,6 +1790,7 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
             skipped_tier.extend(result["skipped_tier"])
             not_run.extend(result["not_run"])
             timings.extend((n, s, r) for n, s, r in result["timings"])
+            walls[job] = result["wall"]
         elif job in killed:
             not_run.append(f"[{job}] (cancelled: fail-fast after another job failed)")
         elif job in gave_up:
@@ -1757,12 +1798,16 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
         else:
             failures.append(f"[{job}] (no verdict; exited {outcomes[job]})")
 
-    print(f"\nconcurrent jobs wall time: {wall:.1f}s ({', '.join(selected)})",
+    print()
+    for job, secs in walls.items():
+        print(f"job wall: {job} {secs:.1f}s")
+    print(f"concurrent jobs wall time: {wall:.1f}s ({', '.join(selected)})",
           flush=True)
     shutil.rmtree(tmp, ignore_errors=True)
     return _report(failures, setup_errors, budgets, skipped, skipped_by_request,
                    skipped_by_scope, skipped_tier, not_run, timings,
-                   cas_log, cas_log_is_artifact, selected, args.tier)
+                   cas_log, cas_log_is_artifact, selected, args.tier,
+                   job_walls=walls, output="\n".join(logs))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2109,66 +2154,9 @@ def _run_selected(args, steps: list[Step], selected: list[str],
             keep_cost_history(src)
     if include_dir:
         shutil.rmtree(include_dir, ignore_errors=True)
-
-    print(f"\n{'=' * 70}")
-    print_timings(timings)
-    if cas_log is not None:
-        print_cas_summary(cas_log)
-        if cas_log_is_artifact:
-            print(f"[ritz-cas] gate: per-miss stats kept at {cas_log}")
-        else:
-            cas_log.unlink(missing_ok=True)
-        trim_cas()
-    if not_run:
-        # Named, never silent: a fail-fast run asserts less than a full one.
-        print("not run (--fail-fast stopped after the first failure):")
-        for s in not_run:
-            print(f"  - {s}")
-    if skipped_by_request:
-        # A gate that skipped a step asserts less than CI; say which.
-        print("skipped (--skip):")
-        for s in skipped_by_request:
-            print(f"  - {s}")
-    if skipped_tier:
-        # A train or spec gate asserts less than the tier above it; say which
-        # steps that tier would add back.
-        print(skipped_tier_heading(args.tier))
-        for s in skipped_tier:
-            print(f"  - {s}")
-    if skipped_by_scope:
-        # A gate that skipped a step asserts less than CI; say which, and why.
-        print("skipped (no change since --diff-base can reach it; "
-              "tools/ritz0_scope.py, AGAST #4027, #4206):")
-        for s in skipped_by_scope:
-            print(f"  - {s}")
-    if skipped:
-        # Printed, never silent: see the module docstring.
-        print("skipped (environment setup; --with-setup to include):")
-        for s in skipped:
-            print(f"  - {s}")
-    if setup_errors:
-        print(f"⚠ SETUP ERROR in {len(setup_errors)} step(s) -- a missing tool, "
-              f"not a regression; not verified on this machine:")
-        for f in setup_errors:
-            print(f"  - {f}")
-    if budgets:
-        # Named apart from a failure: every test passed and the CPU cap did
-        # not.
-        print(f"⚠ BUDGET: {len(budgets)} step(s) over the test budget "
-              f"(correctness passed):")
-        for f in budgets:
-            print(f"  - {f}")
-    if failures:
-        print(f"✗ {len(failures)} step(s) failed:")
-        for f in failures:
-            print(f"  - {f}")
-        return 1
-    if setup_errors:
-        return EXIT_SETUP
-    if budgets:
-        return EXIT_BUDGET
-    print(f"✓ all steps passed for: {', '.join(selected)}")
-    return 0
+    return _report(failures, setup_errors, budgets, skipped, skipped_by_request,
+                   skipped_by_scope, skipped_tier, not_run, timings,
+                   cas_log, cas_log_is_artifact, selected, args.tier)
 
 
 if __name__ == "__main__":

@@ -1742,10 +1742,12 @@ cmd_land() {
         if [[ "$gate_rc" != 0 ]]; then
             # Budget-only is terminal (rz-iterate SKILL, "Gate coverage"): every
             # step ran, ci_local printed the "⚠ BUDGET ... (correctness passed)"
-            # line and no step failed.  Land it like a pass, as the skill says.
-            if { [[ "$gate_rc" == 2 || "$gate_rc" == 6 ]]; } \
-               && grep -q '^⚠ BUDGET: .*(correctness passed)' "$log" \
-               && ! grep -q '^✗ [0-9][0-9]* step(s) failed:' "$log"; then
+            # line or a wall budget breach, and no step failed or hit
+            # a setup error.  Land it like a pass, as the skill says.
+            if { [[ "$gate_rc" == 2 || "$gate_rc" == 6 || "$gate_rc" == 7 ]]; } \
+               && grep -qE '^(⚠ BUDGET: .*\(correctness passed\)|wall budget: [1-9][0-9]* breach)' "$log" \
+               && ! grep -q '^✗ [0-9][0-9]* step(s) failed:' "$log" \
+               && ! grep -q '^⚠ SETUP ERROR' "$log"; then
                 echo "budget-only gate (EXIT=$gate_rc): landing" >&2
             else
                 die "gate did not pass ($(grep '^EXIT=' "$log" | tail -1 || echo 'no verdict'))"
