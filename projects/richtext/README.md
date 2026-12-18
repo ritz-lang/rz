@@ -39,7 +39,7 @@ fn demo() -> Result<(), EditError>
 |---|---|
 | `richtext.style` | `InlineStyle` (bold, italic, underline, code), `StyleSet`, `StyleRun`, `Runs` (a block's runs: `as_span()`, `styles_at`, `covers`, `set_style`) |
 | `richtext.block` | `BlockKind` (paragraph, heading 1-3, bullet and numbered item; `continuation()`), `Block` (`as_view()`, `len()`, `kind`, `runs`, `is_boundary`) |
-| `richtext.document` | `Pos`, `TextRange`, `EditError`, `Fragment`, `Document` (`block(i)`, `check`, `prev_pos`/`next_pos`, `copy`, `insert`, `delete`, `to_text`, `eq`) |
+| `richtext.document` | `Pos`, `TextRange`, `EditError`, `Fragment`, `Document` (`blocks()`, `block(i)`, `check`, `prev_pos`/`next_pos`, `copy`, `insert`, `delete`, `to_text`, `eq`) |
 | `richtext.editor` | `Editor`: `insert_text`, `type_text`, `split_block`, `delete`, `toggle_style`, `set_kind`, `undo`, `redo` |
 | `richtext.markdown` | `load_markdown(text)` (a `Result<Document, MarkdownError>`), `save_markdown(doc)` (a `String`) |
 | `richtext.layout` | `TextMetrics` (what layout asks of fonts), `layout_block` (a `Paragraph`: `line(i)`, `size`, `caret_rect`, `hit`, `offset_on_line`), `layout_document` (a `DocumentLayout`: `caret_rect`, `hit`, `up`, `down`), `BlockMeasure` (iris.core's `Measure` over a document's blocks) |
