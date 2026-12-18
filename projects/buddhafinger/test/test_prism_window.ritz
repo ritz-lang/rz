@@ -2,16 +2,15 @@
 # editor as a window on a Prism display.
 #
 # A FakeDisplay stands in for the compositor: the tests queue its events
-# (Configure, keys, Close), step the window, and read back what was
+# (Configure, keys, the pointer, Close), step the window, and read back what was
 # committed, where, and the pixels it left in the buffer.
 
 import ritzlib.fd { Pipe, pipe }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { span_from_ptr }
+import ritzlib.span { span_from_ptr, span_from_vec }
 import ritzlib.strview { StrView, strview_from_bytes }
-import ritzlib.termsession { Key }
 
 import angelo.mono { Face, MonoFont }
 import angelo.pixel { opaque_rgb }
@@ -19,22 +18,27 @@ import prism.protocol.event { KeyCode, Modifiers }
 
 import core.buffer { Buffer }
 import core.editor { Editor, editor_new, editor_open }
+import core.mappings { map_modes }
+import core.modes { Mode }
 import core.files { FileStore, JournalError, LoadError, PathList, SaveError, path_list_new }
+import core.pointer { WHEEL_LINES }
 import core.screen { Size }
 import platform.harland { HarlandArgs, harland_args }
 import platform.desktop { run_granted_window }
-import platform.prism { EditorWindow, WindowEnd, typed_keys }
+import platform.prism { EditorWindow, WindowEnd }
 import platform.raster { Palette }
 import platform.window { Band, Canvas, grid_for }
 import test.support.display {
-    FakeDisplay, close_request, configure, key_input, left_drag_to, pointer_enter, pointer_leave,
-    press, release, tap,
+    FakeDisplay, close_request, configure, left_drag_to, pointer_enter, pointer_leave, pointer_up,
+    press, release, tap, wheel_at,
 }
 import test.support.font { repo_font }
 
 const FACE_PX: i64 = 16
 const W: u32 = 400
 const H: u32 = 240
+# The first text column: 'number' takes three digits and a space.
+const TEXT_COL: i64 = 4
 
 # No files: every load is NotFound, every save works.
 struct NoFiles
@@ -73,27 +77,6 @@ fn line_of(ed: @Editor, l: i64) -> StrView
 # ============================================================================
 
 [[test]]
-fn test_typed_keys_types_a_letter_with_shift_as_its_capital() -> i32
-    let keys: Vec<Key> = typed_keys(key_input(KeyCode.A, Modifiers.none().with_shift(), true))
-    assert keys.len() == 1, "one key"
-    assert keys.get(0).eq(Key.Char('A' as u32)), "a capital A"
-    0
-
-[[test]]
-fn test_typed_keys_types_escape_and_ctrl_letters_as_the_console_reads_them() -> i32
-    let esc: Vec<Key> = typed_keys(key_input(KeyCode.Escape, Modifiers.none(), true))
-    assert esc.len() == 1 and esc.get(0).eq(Key.Escape), "a lone Escape, with no timeout to wait"
-    let ctrl: Vec<Key> = typed_keys(key_input(KeyCode.W, Modifiers.none().with_ctrl(), true))
-    assert ctrl.len() == 1 and ctrl.get(0).eq(Key.Ctrl('w')), "Ctrl-W"
-    0
-
-[[test]]
-fn test_typed_keys_a_modifier_alone_is_no_key() -> i32
-    let keys: Vec<Key> = typed_keys(key_input(KeyCode.ShiftLeft, Modifiers.none(), true))
-    assert keys.len() == 0, "Shift types nothing"
-    0
-
-[[test]]
 fn test_window_types_keys_into_the_editor_and_ignores_releases() -> i32
     var font: MonoFont = repo_font()
     var win = window(font.face(FACE_PX), editor_new())
@@ -105,6 +88,126 @@ fn test_window_types_keys_into_the_editor_and_ignores_releases() -> i32
     win.display.push(tap(KeyCode.Escape))
     win.drain()
     assert line_of(win.editor(), 0).eq("hi"), "i enters Insert, h and i are typed, a release types nothing"
+    0
+
+[[test]]
+fn test_window_a_function_key_reaches_the_editor() -> i32
+    var font: MonoFont = repo_font()
+    var ed: Editor = editor_open("note.txt", "abc\ndef\n".as_bytes())
+    ed.map_keys(map_modes("n"), true, "<F5> dd")
+    var win = window(font.face(FACE_PX), ed)
+    win.display.push(tap(KeyCode.F5))
+    win.drain()
+    assert line_of(win.editor(), 0).eq("def"), "F5's mapping deleted the first line"
+    0
+
+# ============================================================================
+# The pointer
+# ============================================================================
+
+# A pixel inside grid cell (row, col) of `face`, off its top-left corner.
+fn pixel_x(face: Face, col: i64) -> i64
+    col * face.cell_w() + face.cell_w() / 2
+
+fn pixel_y(face: Face, row: i64) -> i64
+    row * face.cell_h() + face.cell_h() / 2
+
+# Enter, the left button pressed and released at cell (row, col).
+fn click(win: @&EditorWindow<FakeDisplay, NoFiles>, face: Face, row: i64, col: i64)
+    win.display.push(pointer_enter())
+    win.display.push(left_drag_to(pixel_x(face, col), pixel_y(face, row)))
+    win.display.push(pointer_up(pixel_x(face, col), pixel_y(face, row)))
+    win.drain()
+
+fn at(ed: @Editor, line: i64, col: i64) -> bool
+    ed.cursor.line == line and ed.cursor.col == col
+
+# `n` lines of "line".
+fn lines(n: i64) -> Vec<u8>
+    var text: Vec<u8> = vec_new<u8>()
+    for _k in 0..n
+        for b in "line\n"
+            text.push(b)
+    text
+
+[[test]]
+fn test_window_a_click_moves_the_caret_to_the_cell() -> i32
+    var font: MonoFont = repo_font()
+    let face: Face = font.face(FACE_PX)
+    var win = window(face, editor_open("note.txt", "abc\ndef\nghi\njkl\n".as_bytes()))
+    let _first = win.present()
+    click(@&win, face, 2, TEXT_COL + 1)
+    assert at(win.editor(), 2, 1), "the `h` of ghi"
+    assert win.editor().mode == Mode.Normal, "a click selects nothing"
+    0
+
+[[test]]
+fn test_window_a_drag_selects_from_the_press() -> i32
+    var font: MonoFont = repo_font()
+    let face: Face = font.face(FACE_PX)
+    var win = window(face, editor_open("note.txt", "alpha beta\ngamma\n".as_bytes()))
+    let _first = win.present()
+    let y: i64 = pixel_y(face, 0)
+    win.display.push(left_drag_to(pixel_x(face, TEXT_COL + 1), y))
+    win.display.push(left_drag_to(pixel_x(face, TEXT_COL + 3), y))
+    win.display.push(left_drag_to(pixel_x(face, TEXT_COL + 4), y))
+    win.display.push(pointer_up(pixel_x(face, TEXT_COL + 4), y))
+    win.drain()
+    let ed: @Editor = win.editor()
+    assert ed.mode == Mode.Visual, "a drag is charwise Visual, and the release keeps it"
+    assert at(ed, 0, 4), "the caret follows the drag"
+    0
+
+[[test]]
+fn test_window_the_wheel_scrolls_toward_the_end_when_turned_toward_the_user() -> i32
+    var font: MonoFont = repo_font()
+    let face: Face = font.face(FACE_PX)
+    let text: Vec<u8> = lines(60)
+    var win = window(face, editor_open("note.txt", span_from_vec<u8>(@text)))
+    let _first = win.present()
+    win.display.push(wheel_at(pixel_x(face, TEXT_COL), pixel_y(face, 2), -1))
+    win.drain()
+    assert win.editor().top == WHEEL_LINES, "one notch down"
+    win.display.push(wheel_at(pixel_x(face, TEXT_COL), pixel_y(face, 2), 1))
+    win.drain()
+    assert win.editor().top == 0, "one notch back up"
+    0
+
+[[test]]
+fn test_window_a_click_commits_the_rows_it_changed() -> i32
+    var font: MonoFont = repo_font()
+    let face: Face = font.face(FACE_PX)
+    var win = window(face, editor_open("note.txt", "abc\ndef\nghi\njkl\n".as_bytes()))
+    let _first = win.present()
+    win.display.release()
+    click(@&win, face, 2, TEXT_COL)
+    assert win.present().is_none(), "the display is there"
+    assert win.display.commits() == 2, "a second commit"
+    assert win.display.damage_top(1) == 0, "from the row the caret left"
+    assert win.display.damage_height(1) >= 3 * face.cell_h(), "to the row it went to"
+    assert win.display.damage_height(1) < H as i64, "not the whole surface"
+    0
+
+[[test]]
+fn test_window_a_press_past_the_grid_is_ignored() -> i32
+    var font: MonoFont = repo_font()
+    let face: Face = font.face(FACE_PX)
+    var win = window(face, editor_open("note.txt", "abc\ndef\n".as_bytes()))
+    let past_x: i64 = 20 * face.cell_w()
+    let width: u32 = (past_x + face.cell_w() / 2) as u32
+    win.display.regrant(width, H)
+    win.display.push(configure(width, H, 1))
+    win.drain()
+    let _first = win.present()
+    win.display.release()
+    win.display.push(pointer_enter())
+    win.display.push(left_drag_to(past_x, pixel_y(face, 1)))
+    win.display.push(pointer_up(past_x, pixel_y(face, 1)))
+    win.display.push(pointer_leave())
+    win.drain()
+    assert at(win.editor(), 0, 0), "the caret stays"
+    assert win.present().is_none(), "the display is there"
+    assert win.display.commits() == 1, "no second commit"
     0
 
 # ============================================================================
@@ -119,6 +222,28 @@ fn test_grid_for_fits_whole_cells_and_keeps_the_least_grid() -> i32
     assert fit.rows == 6 and fit.cols == 10, "whole cells only"
     let tiny: Size = grid_for(1, 1, face)
     assert tiny.rows == 3 and tiny.cols == 10, "the least grid the editor lays out"
+    0
+
+[[test]]
+fn test_canvas_cell_at_names_the_cell_under_a_pixel_and_none_past_the_grid() -> i32
+    var font: MonoFont = repo_font()
+    let face: Face = font.face(FACE_PX)
+    let width: i64 = 12 * face.cell_w() + 3
+    let canvas: Canvas = Canvas.new(face, Palette.dark(), width, 5 * face.cell_h() + 3)
+    match canvas.cell_at(2 * face.cell_w(), 3 * face.cell_h() + face.cell_h() - 1)
+        Some(cell) =>
+            assert cell.row == 3 and cell.col == 2, "a cell's first column and last row of pixels"
+        None =>
+            assert false, "a pixel of the grid"
+    match canvas.cell_at(12 * face.cell_w() - 1, 5 * face.cell_h() - 1)
+        Some(cell) =>
+            assert cell.row == 4 and cell.col == 11, "the last cell's last pixel"
+        None =>
+            assert false, "the last cell"
+    assert canvas.cell_at(12 * face.cell_w(), 0).is_none(), "the margin right of the grid"
+    assert canvas.cell_at(0, 5 * face.cell_h()).is_none(), "the margin below it"
+    assert canvas.cell_at(-1, 0).is_none(), "left of the frame"
+    assert canvas.cell_at(0, -1).is_none(), "above it"
     0
 
 [[test]]
@@ -158,21 +283,6 @@ fn test_window_with_nothing_new_commits_nothing() -> i32
     win.display.release()
     assert win.present().is_none(), "the display is there"
     assert win.display.commits() == 1, "no second commit"
-    0
-
-[[test]]
-fn test_window_pointer_events_change_nothing_and_commit_nothing() -> i32
-    var font: MonoFont = repo_font()
-    var win = window(font.face(FACE_PX), editor_new())
-    let _first = win.present()
-    win.display.release()
-    win.display.push(pointer_enter())
-    win.display.push(left_drag_to(5, 5))
-    win.display.push(pointer_leave())
-    win.drain()
-    assert win.present().is_none(), "the display is there"
-    assert win.display.commits() == 1, "no second commit"
-    assert line_of(win.editor(), 0).len() == 0, "the buffer is untouched"
     0
 
 [[test]]
