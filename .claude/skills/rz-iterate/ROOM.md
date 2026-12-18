@@ -55,7 +55,10 @@ vouches that the subsystems you changed pass **in full** on that commit.
    fix, re-squash, re-run. It refuses a dirty tree; EXIT=99 means HEAD
    moved. A run longer than 10 minutes: start it with the Bash tool's
    `run_in_background`, output to a log, and wait on it in foreground slices
-   under 10 minutes until it exits. Failures in packages outside
+   under 10 minutes until it exits. Stopping a run (TaskStop) leaves its
+   builds running; `run` refuses to start in that tree until they exit, so
+   don't rebase or re-run under them: wait, or kill the PIDs `fuser -v` on
+   the lock names. Failures in packages outside
    `projects/ritz`: compare against `origin/main` before calling them
    pre-existing.
 

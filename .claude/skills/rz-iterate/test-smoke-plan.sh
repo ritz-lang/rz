@@ -459,7 +459,27 @@ out="$(RZ_SMOKE_RUNNER="$T/mover" bash "$SP" run 2>/dev/null)"; rc=$?
 eq "$rc" 99 "run exits 99 when HEAD moves under it"
 has "$out" "EXIT=99$" "the quote says so"
 git reset -q --hard HEAD~1
-unset RZ_SMOKE_RUNNER
+# A run stopped mid-way leaves its builds running in the tree: a second run
+# beside them is refused, and runs nothing, until the last of them exits.
+cat > "$T/orphaner" <<'EOF'
+#!/usr/bin/env bash
+echo "$1" >> "$RZ_TEST_RAN"
+[[ "$1" != smoke ]] || { sleep 30 & echo $! > "$RZ_TEST_ORPHAN"; }
+EOF
+chmod +x "$T/orphaner"
+export RZ_TEST_ORPHAN="$T/orphan"
+: > "$T/ran"; RZ_SMOKE_RUNNER="$T/orphaner" bash "$SP" run >/dev/null 2>&1
+orphan="$(cat "$T/orphan")"
+kill -0 "$orphan" 2>/dev/null && ok "the first run's orphan outlives it" || bad "the first run's orphan outlives it"
+: > "$T/ran"; out="$(bash "$SP" run 2>&1)"; rc=$?
+[[ $rc -ne 0 ]] && has "$out" "still hold this tree" "run refuses while an earlier run's processes hold the tree" \
+    || bad "run refuses while an earlier run's processes hold the tree (rc=$rc)"
+eq "$(wc -l < "$T/ran" | tr -d ' ')" 0 "and runs no target"
+kill "$orphan"; wait "$orphan" 2>/dev/null
+while kill -0 "$orphan" 2>/dev/null; do sleep 0.1; done
+: > "$T/ran"; out="$(bash "$SP" run 2>/dev/null)"; rc=$?
+eq "$rc" 0 "run proceeds once they have exited"
+unset RZ_SMOKE_RUNNER RZ_TEST_ORPHAN
 
 # 4. check: rz's REAP check of the quote.
 full="$(git rev-parse HEAD)"

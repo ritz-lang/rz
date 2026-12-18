@@ -26,9 +26,11 @@ import src.build_proc { as_strings, run_merged, run_merged_in_dir, which }
 import src.build_prov { ProvMemo, as_version, free_provenance }
 import src.build_tools { ensure_tool }
 import src.closure_cache { ClosureQuery, discover_closure, recall }
+import src.import_resolver { ImportQuery }
 import src.build_step { StepError, module_list }
 import src.opt_level { OptLevelError, harland_opt_level, opt_level_flag }
 import src.runtime_shim { ShimLowering, ensure_runtime_shim, shim_lowering }
+import src.source_snapshot { SourceSnapshot, check_unmoved, snapshot_target }
 
 const TRIPLE_VENDORS: [15]StrView = [
     "unknown", "pc", "apple", "scei", "sie", "fsl", "ibm", "img",
@@ -275,9 +277,9 @@ fn free_bin_name(bin: @BinaryTarget, target: @FreeTarget) -> String
 
 # True when the freestanding binary at `bin_path` is the one this build
 # would link: its manifest names its bytes and is the record the package's
-# provenance, `target` and `modules` give now.
+# provenance, `target` and `sources` give now.
 fn free_is_current(ctx: @BuildContext, bin: @BinaryTarget, target: @FreeTarget,
-                   bin_path: StrView, memo: @&ProvMemo, modules: @Vec<String>,
+                   bin_path: StrView, memo: @&ProvMemo, sources: @SourceSnapshot,
                    env: Span<StrView>) -> bool
     if not ctx.use_cache
         return false
@@ -289,9 +291,9 @@ fn free_is_current(ctx: @BuildContext, bin: @BinaryTarget, target: @FreeTarget,
     let recorded: Recorded = match read_recorded(bin_path)
         Some(r) => r
         None => return false
-    match render_free_manifest(ctx, bin, target, @prov, modules, recorded.binary_sha.as_view())
-        Some(expected) => recorded.proves(expected.as_view())
-        None => false
+    let expected: String = render_free_manifest(ctx, bin, target, @prov, sources,
+                                                recorded.binary_sha.as_view())
+    recorded.proves(expected.as_view())
 
 # Build one freestanding [[bin]], or reuse the one on disk when its manifest
 # proves it current. Its modules compile for the bin's own triple and flags,
@@ -326,11 +328,15 @@ pub fn build_free_bin(ctx: @BuildContext, bin: @BinaryTarget, memo: @&ProvMemo,
 
     match recall(ctx, @query, env)
         Some(recalled) =>
-            if free_is_current(ctx, bin, @target, bin_path.as_view(), memo, @recalled, env)
-                return Ok(Built { path: bin_path, reused: true })
+            match SourceSnapshot.take(@recalled)
+                Ok(held) =>
+                    if free_is_current(ctx, bin, @target, bin_path.as_view(), memo, @held, env)
+                        return Ok(Built { path: bin_path, reused: true })
+                Err(_) => pass
         None => pass
     let modules: Vec<String> = discover_closure(ctx, @query, hammer, env)?
-    if free_is_current(ctx, bin, @target, bin_path.as_view(), memo, @modules, env)
+    let sources: SourceSnapshot = snapshot_target(bin.name(), hammer, @modules)?
+    if free_is_current(ctx, bin, @target, bin_path.as_view(), memo, @sources, env)
         return Ok(Built { path: bin_path, reused: true })
     let provenance: Option<FreeProv> = free_provenance(ctx, bin, memo, env)
     print_stamped(hammer)
@@ -381,6 +387,12 @@ pub fn build_free_bin(ctx: @BuildContext, bin: @BinaryTarget, memo: @&ProvMemo,
         print("{runtime_st.as_view()}  📦 Linking with runtime: {runtime_name}\n")
         runtime_obj = Some(provided)
 
+    let now: ImportQuery = query.for_resolver(env)
+    match check_unmoved(bin.name(), @sources, @now)
+        Ok(_) => pass
+        Err(e) =>
+            remove_scratch(scratch.as_view())
+            return Err(e)
     let linked: String = private_path(ctx.out_dir.as_view(), name.as_view())
 
     var link_count: i64 = objects.len
@@ -414,7 +426,7 @@ pub fn build_free_bin(ctx: @BuildContext, bin: @BinaryTarget, memo: @&ProvMemo,
             return Err(BuildFailure { setup: false, import_failed: false })
     match provenance
         Some(record) =>
-            write_free_manifest(ctx, bin, @target, @record, @modules, bin_path.as_view(),
+            write_free_manifest(ctx, bin, @target, @record, @sources, bin_path.as_view(),
                                 binary_sha.as_view())
         None => pass
     remove_scratch(scratch.as_view())

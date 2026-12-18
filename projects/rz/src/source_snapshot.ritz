@@ -1,0 +1,132 @@
+# source_snapshot.ritz - a target's sources as they read once its import
+# closure was found.
+#
+# A build reads its sources twice: once to find the closure, then once per
+# module to compile it. A tree that changes in between (a rebase under a
+# running build) links the objects of one tree by the closure of another,
+# and the link fails on a symbol neither tree lacks, or succeeds and records
+# a binary current that neither tree builds. So a target hashes its sources
+# when its closure is found; before it links, each must still hash the same
+# and the closure must still resolve to the same modules; and its manifest
+# records these hashes, the bytes that were compiled.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import lib.cache { file_sha256 }
+import src.build_closure { contains }
+import src.build_ctx { BuildFailure, json_string }
+import src.clock { print_stamped }
+import src.import_resolver { ImportQuery, find_closure }
+
+# How a target's sources moved since its snapshot.
+pub enum SourceMove
+    Changed(String)         # a source whose bytes differ now, or that is gone
+    Joined(String)          # a module the closure reaches now and did not
+    Left(String)            # a module the closure no longer reaches
+    Unresolved(String)      # the resolver's message: the closure no longer resolves
+
+impl SourceMove
+    # One line naming what moved, for `✗ <target>: <line>`.
+    pub fn describe(self: @SourceMove) -> String
+        var out: String = string_new()
+        match self
+            SourceMove.Changed(path) =>
+                format_into(@&out, "{path.as_view()} changed during the build")
+            SourceMove.Joined(path) =>
+                format_into(@&out, "the import closure gained {path.as_view()} during the build")
+            SourceMove.Left(path) =>
+                format_into(@&out, "the import closure lost {path.as_view()} during the build")
+            SourceMove.Unresolved(message) =>
+                format_into(@&out, "the import closure stopped resolving during the build: ")
+                out.push_str(message.as_view())
+        out
+
+pub struct SourceSnapshot
+    paths: Vec<String>
+    digests: Vec<String>        # the sha256 hex of paths[i] when taken
+
+impl SourceSnapshot
+    # Hash every file of `paths` now. Err is the first one that cannot be read.
+    pub fn take(paths: @Vec<String>) -> Result<SourceSnapshot, String>
+        var owned: Vec<String> = vec_new<String>()
+        var digests: Vec<String> = vec_new<String>()
+        for i in 0..paths.len
+            let path: StrView = paths[i].as_view()
+            match file_sha256(path)
+                Ok(digest) => digests.push(digest)
+                Err(_) => return Err(string_from(path))
+            owned.push(string_from(path))
+        Ok(SourceSnapshot { paths: owned, digests: digests })
+
+    # The first source whose bytes differ from the snapshot's, or that can
+    # no longer be read; None when every one reads as it did.
+    pub fn first_changed(self: @SourceSnapshot) -> Option<StrView>
+        for i in 0..self.paths.len
+            let path: StrView = self.paths[i].as_view()
+            match file_sha256(path)
+                Ok(digest) =>
+                    if not digest.eq(self.digests[i].as_view())
+                        return Some(path)
+                Err(_) => return Some(path)
+        None
+
+    # How the tree moved since the snapshot, or None when the target can
+    # link: a changed source first, else a difference between the snapshot's
+    # modules and the closure `query` resolves to now. The resolver is the
+    # native one whatever the compiler, as for a module's store key: the two
+    # give the same files.
+    pub fn moved(self: @SourceSnapshot, query: @ImportQuery) -> Option<SourceMove>
+        match self.first_changed()
+            Some(path) => return Some(SourceMove.Changed(string_from(path)))
+            None => pass
+        let now: Vec<String> = match find_closure(query)
+            Ok(closure) => closure.files
+            Err(e) => return Some(SourceMove.Unresolved(e.describe()))
+        for i in 0..now.len
+            if not contains(@self.paths, now[i].as_view())
+                return Some(SourceMove.Joined(string_from(now[i].as_view())))
+        for i in 0..self.paths.len
+            if not contains(@now, self.paths[i].as_view())
+                return Some(SourceMove.Left(string_from(self.paths[i].as_view())))
+        None
+
+    # The manifest's `sources` array: [path, sha256] per source, in order,
+    # laid out as json.dumps(indent=1) nests it.
+    pub fn pairs_json(self: @SourceSnapshot) -> String
+        var out: String = string_from("[")
+        for i in 0..self.paths.len
+            if i > 0
+                out.push(',')
+            out.push_str("\n  [\n   ")
+            json_string(self.paths[i].as_view(), @&out)
+            out.push_str(",\n   ")
+            json_string(self.digests[i].as_view(), @&out)
+            out.push_str("\n  ]")
+        out.push_str("\n ]")
+        out
+
+# The snapshot of target `name`'s `modules`, or the failure that names the
+# one that cannot be read, after the target's rebuild line `hammer`.
+pub fn snapshot_target(name: StrView, hammer: StrView,
+                       modules: @Vec<String>) -> Result<SourceSnapshot, BuildFailure>
+    match SourceSnapshot.take(modules)
+        Ok(snapshot) => Ok(snapshot)
+        Err(path) =>
+            print_stamped(hammer)
+            eprint("  ✗ {name}: cannot read {path.as_view()}\n")
+            Err(BuildFailure { setup: false, import_failed: false })
+
+# Ok when target `name` may link what it compiled: its sources still read as
+# `sources` took them and `query` still resolves to them. Else the failure,
+# after a line naming what moved.
+pub fn check_unmoved(name: StrView, sources: @SourceSnapshot,
+                     query: @ImportQuery) -> Result<(), BuildFailure>
+    match sources.moved(query)
+        Some(m) =>
+            let why: String = m.describe()
+            eprint("  ✗ {name}: {why.as_view()}; not linked, build again\n")
+            Err(BuildFailure { setup: false, import_failed: false })
+        None => Ok(())
