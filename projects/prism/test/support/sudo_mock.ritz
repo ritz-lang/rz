@@ -1,0 +1,166 @@
+# A `SudoIo` whose elevation endpoint is a real authority (`broker.elevate`)
+# over the scripted `MockElevateIo`, with a scripted user at its prompt.
+#
+# `send` hands the frame to the authority as `pid` of `app`, and then the
+# user answers the prompt as `user` says. `receive` gives back the last
+# answer the authority sent, encoded as it travels. Commands are found
+# under /bin when `installed`, and run with the status `status`. A send, a
+# receive, a run or a release can be made to fail, and an answer to come
+# back garbled.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { Message }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import broker.elevate { Authority, PasswordVerdict, Requester }
+import broker.registry { Registry }
+import protocol.elevate { MSG_ELEVATE_ANSWER, put_elevate_answer }
+import sudo.run { SudoIo }
+import test.support.elevate_mock { MockElevateIo }
+
+const PASSWORD: StrView = "hunter2-correct-horse"
+const UID: u32 = 1000
+const SESSION: u64 = 7
+const NOW_MS: i64 = 1000
+const WRONG_PASSWORDS: i64 = 3
+
+# What the user does at the prompt.
+pub enum User
+    Approves
+    Cancels
+    Mistypes                # three wrong passwords
+
+# One command `sudo` started.
+pub struct RunCall
+    path: String
+    argv: String            # its arguments joined by spaces
+    cap: u64                # the packed handle seeded into it
+
+pub struct MockSudo
+    authority: Authority<MockElevateIo>
+    registry: Registry
+    pid: i32
+    app: StrView
+    user: User
+    installed: bool
+    status: i32
+    sent: i64
+    runs: Vec<RunCall>
+    released: Vec<u64>
+    said: Vec<String>
+    fail_send: Option<Errno>
+    fail_receive: Option<Errno>
+    fail_run: Option<Errno>
+    fail_release: Option<Errno>
+    garble: bool
+
+impl MockSudo
+    # `sudo` running as `pid` in `app`, under the policy `registry`; the
+    # user approves, every command is installed and exits 0.
+    pub fn new(registry: Registry, pid: i32, app: StrView) -> MockSudo
+        MockSudo {
+            authority: Authority.new(MockElevateIo.new(), Some("blue heron at dawn")),
+            registry: registry,
+            pid: pid,
+            app: app,
+            user: User.Approves,
+            installed: true,
+            status: 0,
+            sent: 0,
+            runs: vec_new<RunCall>(),
+            released: vec_new<u64>(),
+            said: vec_new<String>(),
+            fail_send: None,
+            fail_receive: None,
+            fail_run: None,
+            fail_release: None,
+            garble: false,
+        }
+
+    # The authority's I/O: what it prompted, granted and answered.
+    pub fn elevate_io(self: @&MockSudo) -> @&MockElevateIo
+        self.authority.io()
+
+    # Everything `sudo` said, in order, as one text.
+    pub fn said_text(self: @MockSudo) -> String
+        var out: String = string_new()
+        for i in 0..self.said.len()
+            out.push_str(self.said[i].as_view())
+        out
+
+    fn answer_prompt(self: @&MockSudo)
+        let prompt: i32 = match self.authority.prompt_pid()
+            Some(p) => p
+            None => return
+        match self.user
+            Approves =>
+                self.authority.password(NOW_MS, prompt, PASSWORD)
+                self.authority.password_verdict(NOW_MS, PasswordVerdict.Accepted)
+            Cancels => self.authority.cancelled(NOW_MS, prompt)
+            Mistypes =>
+                for _ in 0..WRONG_PASSWORDS
+                    self.authority.password(NOW_MS, prompt, "wrong")
+                    self.authority.password_verdict(NOW_MS, PasswordVerdict.Rejected)
+
+impl SudoIo for MockSudo
+    fn send(self: @&MockSudo, msg: @Message) -> Result<(), Errno>
+        match self.fail_send
+            Some(e) => return Err(e)
+            None => pass
+        self.sent += 1
+        let requester = Requester {
+            pid: self.pid, app: string_from(self.app), uid: UID, session: SESSION,
+        }
+        let payload: [u8] = @msg.payload
+        self.authority.receive(NOW_MS, @self.registry, requester, payload[0..msg.payload_len()])
+        self.answer_prompt()
+        Ok(())
+
+    fn receive(self: @&MockSudo, msg: @&Message) -> Result<i64, Errno>
+        match self.fail_receive
+            Some(e) => return Err(e)
+            None => pass
+        if self.garble
+            msg.set_msg_type(MSG_ELEVATE_ANSWER)
+            msg.payload[0] = 0xEE
+            return Ok(1)
+        let io: @&MockElevateIo = self.authority.io()
+        if io.answer_count() == 0
+            return Err(Errno.Again)
+        match put_elevate_answer(msg, @io.last_answer().answer)
+            Ok(_) => Ok(msg.payload_len())
+            Err(_) => Err(Errno.Inval)
+
+    fn find(self: @&MockSudo, name: StrView) -> Option<String>
+        if not self.installed
+            return None
+        var path: String = string_from("/bin/")
+        path.push_str(name)
+        Some(path)
+
+    fn run(self: @&MockSudo, path: StrView, args: Span<StrView>,
+           cap: CapHandle) -> Result<i32, Errno>
+        var argv: String = string_new()
+        for i in 0..args.len
+            if i > 0
+                argv.push(' ')
+            argv.push_str(args[i])
+        let _ = self.runs.push(RunCall { path: string_from(path), argv: argv, cap: cap.packed() })
+        match self.fail_run
+            Some(e) => Err(e)
+            None => Ok(self.status)
+
+    fn release(self: @&MockSudo, cap: CapHandle) -> Result<(), Errno>
+        let _ = self.released.push(cap.packed())
+        match self.fail_release
+            Some(e) => Err(e)
+            None => Ok(())
+
+    fn say(self: @&MockSudo, text: StrView)
+        let _ = self.said.push(string_from(text))

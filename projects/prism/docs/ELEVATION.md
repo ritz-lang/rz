@@ -79,6 +79,12 @@ Prism:
   `broker/audit.ritz`. Each registry entry has its `elevate` field, and a
   bundle says whether its app holds an elevation endpoint
   (`DisplayAccess.elevate`).
+- `sudo` (§6) is `prism_sudo.ritz` over `sudo/`: the flags, the request,
+  the wait, the seeded command and its exit status, over a `SudoIo` trait
+  that host tests drive against the real authority (`test_sudo`). It
+  finds its endpoint as the spawn seed `PRISM_ELEVATE_SEED` names
+  (`protocol.elevate`); nothing seeds that endpoint into a terminal's
+  shell yet.
 
 The users epic (#5948, `harland/docs/USERS.md`) designs what this one
 stands on: a uid for attribution and never for authority (U1 #5950), a
@@ -273,14 +279,20 @@ waiting for approval on the secure prompt…
 
 1. `sudo` sends an `ElevateRequest` on the elevation endpoint its app
    inherited: the scope and rights from its flags, `Once` by default, and
-   the command line as the reason.
+   the command line as the reason. One flag names the kind and its scope:
+   `--ns PATH` (read and list; `--rw` adds write, create and delete),
+   `--power`, `--clock`, `--resolver`, `--service NAME` or `--kill PID`;
+   `--for SECONDS` asks for a lease. It looks the command up first, so a
+   typo prompts nobody.
 2. The terminal's pty sees only that status line. The keyboard is prismd's
    until the prompt closes, so nothing typed reaches the pty, and a
    compromised terminal has nothing to read.
 3. On `Granted`, `sudo` spawns the command and seeds the new capability
    into it (`cap_seed`), then waits for it. When the command exits, `sudo`
    drops its own copy and exits; the authority revokes the grant (§7.2).
-4. On `Refused`, `sudo` prints the refusal and exits non-zero.
+4. On `Refused`, `sudo` prints the refusal and exits non-zero (1). A
+   command that is not found exits 127, one that will not start 126, as a
+   shell numbers them.
 
 The granted capability must reach the command and go no further. Today
 `cap_seed` and `cap_grant` share one right, GRANT, so a grant `sudo` can
