@@ -21,6 +21,11 @@ hand-written file under ritz1/src, what is left of the old form:
                  to `*u8` in a body; allocator buffers count too)
     u8_fields    a struct field whose type names `*u8`, a `fn(*u8, ..)` field
                  included (AGAST #5045: text, flags or an opaque handle)
+    sys_write    `sys_write(` calls           (text is printed with ritzlib.io's
+                 eprints/eprintln, not the raw syscall on an unwrapped view)
+    memcmp       `memcmp(` calls              (StrView.eq / starts_with / slice)
+    memcpy       `memcpy(` calls              (String.push_str, a Span copy)
+    memmove      `memmove(` calls             (String.insert_str)
     i32_flags    a fn `-> i32` whose every value is a 0/1 (the literal, or a
                  bool cast to i32), and a
                  flag-named `i32` param, field or 0/1-initialised local
@@ -67,6 +72,10 @@ COLUMNS = (
     "u8_params",
     "u8_locals",
     "u8_fields",
+    "sys_write",
+    "memcmp",
+    "memcpy",
+    "memmove",
     "i32_flags",
 )
 
@@ -76,6 +85,8 @@ _MALLOC = re.compile(r"(?<![.\w])malloc\(")
 _CALLOC = re.compile(r"(?<![.\w])calloc\(")
 _REALLOC = re.compile(r"\brealloc\(")
 _FREE = re.compile(r"(?<![.\w])free\(")
+# The raw write syscall and libc's memory primitives, called as free fns.
+_RAW_CALLS = {name: re.compile(rf"(?<![.\w]){name}\(") for name in ("sys_write", "memcmp", "memcpy", "memmove")}
 # `var x: *u8`, `let x: *u8 = ...` or `pub var g: *u8`: the declared type, not
 # a cast, starts with `*u8` (a `;` may chain decls).
 _U8_DECL = re.compile(r"(?:^|;)\s*(?:pub\s+)?(?:var|let)\s+\w+\s*:\s*\*u8\b")
@@ -227,6 +238,8 @@ def count_file(text: str) -> dict[str, int]:
         out["calloc"] += len(_CALLOC.findall(line))
         out["realloc"] += len(_REALLOC.findall(line))
         out["free"] += len(_FREE.findall(line))
+        for name, call in _RAW_CALLS.items():
+            out[name] += len(call.findall(line))
         if _FN_LINE.match(line):
             out["u8_params"] += line.count("*u8")
         else:

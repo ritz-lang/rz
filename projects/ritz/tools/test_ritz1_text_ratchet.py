@@ -109,6 +109,29 @@ def test_raw_allocation_is_counted():
     assert (row["calloc"], row["malloc"], row["free"]) == (1, 0, 0)
 
 
+def test_raw_write_and_memory_primitives_are_counted():
+    text = (
+        "    sys_write(2, v.ptr, v.len)\n"
+        "    let _: i64 = sys_write(STDERR, t.ptr, t.len)\n"
+        "    if memcmp(a.ptr, b.ptr, a.len) == 0\n"
+        "    memcpy(d, s, n)\n"
+        "    memmove(d, s, n)\n"
+        "    # memcpy(d, s, n) in a comment\n"
+        '    eprints("sys_write(2, x, 1)")\n'
+    )
+    row = rt.count_file(text)
+    assert (row["sys_write"], row["memcmp"], row["memcpy"], row["memmove"]) == (2, 1, 1, 1)
+    # A method of the same name is a type's own, not the C primitive.
+    row = rt.count_file("    f.sys_write(x)\n    a.memcpy(b)\n    ritz_sys_write(1)\n")
+    assert (row["sys_write"], row["memcpy"]) == (0, 0)
+
+
+@pytest.mark.parametrize("col", ("sys_write", "memcmp", "memcpy", "memmove"))
+def test_ritz1_has_no_raw_write_or_memory_primitive(col):
+    assert {name: row[col] for name, row in rt.measure(rt.DEFAULT_SRC).items() if row[col]} == {}
+    assert {name: row[col] for name, row in rt.load(rt.DEFAULT_BASELINE).items() if row.get(col)} == {}
+
+
 def test_a_string_holding_the_words_is_not_a_call():
     row = rt.count_file('    format_into(s, "emit_str(x) is the old form")\n')
     assert row["emit_str"] == 0
