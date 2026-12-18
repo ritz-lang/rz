@@ -1,0 +1,77 @@
+# The holds an AP's close parks for the BSP (kernel/src/fs/parked.ritz,
+# docs/SMP_USER.md §2 "Open files"). The AP frees only its fd row; the blob
+# that fd read stays held, its bytes alive, until the BSP settles the
+# parked hold. These drive a real goliath namespace: a rewrite of the path
+# while the hold is parked must not free the bytes, and the settle must.
+
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.strview { StrView }
+import goliath.hosted { memory_store_new }
+import goliath.blob_store { MemoryBlobStore, memory_store_exists, memory_store_refs }
+import goliath.blob_id { BlobId }
+import goliath.error { ErrorCode }
+import goliath.namespace {
+    Namespace, namespace_new, namespace_write, namespace_resolve, namespace_hold
+}
+import fs.parked { ParkedHolds, PARKED_MAX }
+
+var g_store: MemoryBlobStore
+
+# A live tree with `/f` holding `text`, and the blob `/f` names, held once
+# as an open does.
+struct OpenFile
+    ns: Namespace
+    blob: BlobId
+
+[[test_helper]]
+fn opened(text: StrView) -> OpenFile
+    g_store = memory_store_new()
+    var ns: Namespace = namespace_new(@g_store)
+    let data: Span<u8> = span_from_strview(text)
+    assert namespace_write(@ns, "/f", @data) == ErrorCode.Ok, "the tree takes /f"
+    var blob: BlobId = namespace_resolve(@ns, "/f")
+    assert namespace_hold(@ns, @blob), "the open holds /f's blob"
+    OpenFile { ns: ns, blob: blob }
+
+# /f rewritten: the tree lets go of the blob the open held.
+[[test_helper]]
+fn rewrite(ns: @&Namespace)
+    let data: Span<u8> = span_from_strview("second")
+    assert namespace_write(ns, "/f", @data) == ErrorCode.Ok, "the tree takes the rewrite"
+
+[[test]]
+fn test_parked_hold_keeps_the_bytes_until_settled() -> i32
+    var f: OpenFile = opened("first")
+    var parked: ParkedHolds = ParkedHolds.new()
+    assert parked.park(@f.ns, @f.blob), "an empty queue takes the hold"
+    rewrite(@&f.ns)
+    assert memory_store_exists(@g_store, @f.blob), "the parked hold keeps the old bytes"
+    assert memory_store_refs(@g_store, @f.blob) == 1, "the parked hold is the only reference"
+    assert parked.settle() == 1, "the BSP releases one hold"
+    assert not memory_store_exists(@g_store, @f.blob), "the last reference freed the bytes"
+    assert parked.len() == 0, "nothing is left parked"
+    0
+
+[[test]]
+fn test_parked_settle_of_nothing_releases_nothing() -> i32
+    var f: OpenFile = opened("kept")
+    var parked: ParkedHolds = ParkedHolds.new()
+    assert parked.settle() == 0, "nothing was parked"
+    assert memory_store_refs(@g_store, @f.blob) == 2, "the tree and the open still hold it"
+    0
+
+[[test]]
+fn test_parked_full_queue_refuses_the_hold() -> i32
+    var f: OpenFile = opened("many")
+    var parked: ParkedHolds = ParkedHolds.new()
+    for i in 1..PARKED_MAX
+        assert namespace_hold(@f.ns, @f.blob), "one more open"
+    for i in 0..PARKED_MAX
+        assert parked.park(@f.ns, @f.blob), "the queue has room"
+    assert not parked.has_room(), "the queue is full"
+    assert not parked.park(@f.ns, @f.blob), "a full queue refuses: that close forwards"
+    assert memory_store_refs(@g_store, @f.blob) == PARKED_MAX + 1, "every hold is still taken"
+    assert parked.settle() == PARKED_MAX, "the BSP releases each parked hold"
+    assert memory_store_refs(@g_store, @f.blob) == 1, "only the tree holds it now"
+    assert parked.has_room(), "the settled queue takes holds again"
+    0
