@@ -13,8 +13,8 @@ gets §15.2's error, at the import rather than at a call:
     main.ritz:1:17: `helper` is private to a.ritz; mark it `pub` (#3413)
     /abs/a.ritz:1:1: note: `helper` is declared here
 
-The list is checked but still doesn't filter: `import m { a }` brings in all
-of `m` as `import m` does.
+The list also filters: what it leaves out is hidden, and a use of it is
+import_visibility's error.
 
 Only the compiled file's own imports are checked. Every file is compiled on
 its own, so each import is checked once, in the file that writes it.
