@@ -24,7 +24,7 @@ summarised in Harland's [`SYSTEM.md`](../../harland/docs/SYSTEM.md) §7.
 | ALT+Tab order | Spatial, row-major |
 | Terminal granularity | One `prismterm` process per pane |
 | ALT+0 | Desktop 10 (X11 numbering: 1..9, 0 = 10) |
-| Launcher | Resident `prism-launcher` client, with file search |
+| Launcher | Resident in `prism-wm`: a popup surface kept between shows, with file search |
 | Launcher file action | `prism-open` dispatcher; "Open with" chooser |
 | Buddhafinger in Prism | Terminal first; a native graphical driver later |
 
@@ -45,8 +45,7 @@ The mega key is **ALT**. It is a configuration value, not a constant.
               │ display connections       ├── prism-greeter   (login, fullscreen layer)
               │ + granted buffers         ├── prism-wm        (WM role)
               │                          ├── prismterm × N   (one per pane)
-              │                          ├── doom, browser, ...
-              │                          └── prism-launcher  (floating layer)
+              │                          └── doom, browser, ...
               └─────────── all clients ──┘
 ```
 
@@ -56,9 +55,8 @@ The mega key is **ALT**. It is a configuration value, not a constant.
 | `prism-session` | broker channel, authd's login and seat lines, GRANT on each session's job | the seat: runs the greeter while nobody is logged in, connection brokering for each session |
 | `session` | its login's job, the account's bundle and view | one per login, spawned by authd: app registry, spawn with a capability bundle, force-quit for the WM, session lifetime |
 | `prism-greeter` | display client, authd's login channel | splash and login as an ordinary fullscreen client; exits once someone logs in |
-| `prism-wm` | display client + WM role | layout tree, focus, desktops, grabs registration, animation requests |
+| `prism-wm` | display client + WM role | layout tree, focus, desktops, grabs registration, animation requests; hosts the launcher on a resident popup surface |
 | `prismterm` | display client + pty | one pane: pty, shell, VT parser, cell grid, RGBA surface |
-| `prism-launcher` | display client + popup role | spotlight UI, search; sends launch requests, never spawns |
 | `prism-open` | session-control client | resolves a path to a handler and asks the session to launch it |
 | apps | display client + what they need | DOOM, browser, editors; no special path |
 
@@ -120,7 +118,7 @@ Then:
    GRANT on the job and one end of a grant line to the session
    (`protocol/grant`), says `SessionStarted` on the seat line, and answers
    the greeter, which exits.
-7. `session` spawns `prism-wm`, `prismterm`, and `prism-launcher` in its
+7. `session` spawns `prism-wm` and `prismterm` in its
    job and asks prism-session on the grant line for each one's display
    connection. prism-session makes it only for a pid inside the session's
    job (the kernel's word for it) and answers with where the client's end
@@ -392,7 +390,7 @@ arrives; a desktop chord sends `SwitchTo` before the new desktop's panes.
 prismd forwards each toplevel's `SetSizeHint` as `ToplevelHint`; a fixed
 hint floats the window, a pane through the Desk and any other toplevel
 through `wmd/placer.ritz`, framed (Chrome, below). `` Alt+` `` shows the launcher
-(`wm/launcher.ritz`) on a surface of the WM's own; the row chosen there
+(`wm/launcher.ritz`) on the WM's resident popup surface (`wm/resident.ritz`); the row chosen there
 goes to the session as `launch <id>`, `open <path>` or `run <line>`
 (`wmd/launch.ritz`). Every one of these
 messages is the WM's alone: prismd refuses it from any other connection.
@@ -535,12 +533,18 @@ row.
 
 ## Launcher
 
-`prism-launcher` is resident: it maps on `Alt+\`` in one frame, with a
-keyboard grab. Pressing the chord again or `Esc` dismisses; clicking
-outside dismisses.
+The launcher is hosted in `prism-wm`, not a process of its own. prism-wm
+makes its surface once, at start, with the `popup` role, and shows and
+hides it with `Assign` rather than destroying it (`wm/resident.ritz`); its
+buffers stay mapped and its file index stays built between shows, so
+`Alt+\`` maps it in one frame, focused. Pressing the chord again or `Esc`
+hides it; a button press outside it hides it too: prismd stacks every
+popup above the other surfaces and sends a shown popup's owner `Close` when
+a press lands anywhere else (`prismd/popups.ritz`). The "Open with" chooser
+takes the launcher's place on the same surface.
 
-It is a `layer`/`popup` client with **no spawn authority**. Enter sends a
-launch request to `prism-session`.
+prism-wm has **no spawn authority**: Enter sends a launch request to
+`prism-session` on the WM's session-control line.
 
 ### Sources, ranked
 

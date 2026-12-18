@@ -107,6 +107,7 @@ import prismd.notice { Notice }
 import prismd.pacing {
     FRAME_PERIOD_US, FramePacer, FrameStats, Owed, OwedCallbacks, Visibility, take_shown,
 }
+import prismd.popups { POPUP_Z, pressed_outside }
 import prismd.secure { KeyRoute, KeysDown, SecureLayer }
 import prismd.switch { SetDesktop, Switch, SwitchTo }
 import prismd.text_anchor { TextAnchors }
@@ -151,6 +152,7 @@ struct HeldSurface
     pane: bool                  # the WM tiles it, and hears it come and go
     slots: BufferSlots          # its buffers, and the one the scene samples
     modal_over: Option<u32>     # the surface this one is modal over
+    popup: bool                 # stacks on top; a press outside it closes it
 
 # A commit waiting for the next composite: the connection it answers, and
 # the buffer it took off the screen, due back once that composite is done.
@@ -712,6 +714,8 @@ impl Server
                 let shown: bool = self.scene.set_visible(node, wire.visible)
                 if moved or shown
                     self.redraw = true
+                if not wire.visible
+                    self.refocus_from(node)
             None => print("prismd: Assign for unknown surface {wire.surface} of {wire.client}\n")
 
     # A client retitles its surface: a toplevel's new title goes to the WM.
@@ -863,7 +867,9 @@ impl Server
         let place: Rect = centred_in(over, width as u32, height as u32)
         let x: i64 = place.x as i64
         let y: i64 = place.y as i64
-        let node: u64 = self.scene.add_surface(view, x, y, 0)
+        let popup: bool = c.role == Role.Popup
+        let z: i64 = if popup then POPUP_Z else 0
+        let node: u64 = self.scene.add_surface(view, x, y, z)
         match parent
             Some(p) =>
                 match self.scene.set_modal(node, p.node)
@@ -879,7 +885,7 @@ impl Server
         self.held.push(HeldSurface {
             conn: conn, id: c.surface, node: node, x: x, y: y, width: width, height: height,
             room: Size.new(width as u32, height as u32), toplevel: toplevel, pane: pane,
-            slots: slots, modal_over: c.modal_over,
+            slots: slots, modal_over: c.modal_over, popup: popup,
         })
         if self.secure.wants(conn)
             self.show_secure(node, conn)
@@ -953,6 +959,14 @@ impl Server
         self.focus.forget(held.node)
         self.revoke_slots(@held.slots)
         self.redraw = true
+
+    # A hidden surface gives up the keyboard to the topmost one left.
+    fn refocus_from(self: @&Server, node: u64)
+        match self.scene.focus()
+            Some(focused) =>
+                if focused == node
+                    let _ = self.scene.focus_topmost()
+            None => pass
 
     # With the focused surface gone, keys go to the topmost one left: the
     # terminal under a fullscreen game that quit.
@@ -1164,10 +1178,30 @@ impl Server
                 self.pointer_x = int_clamp(self.pointer_x + dx as i64, 0, self.gop.width() - 1)
                 self.pointer_y = int_clamp(self.pointer_y + dy as i64, 0, self.gop.height() - 1)
                 self.move_sprite()
-            Pressed(button) => self.buttons = self.buttons | button_bit(button)
+            Pressed(button) =>
+                self.buttons = self.buttons | button_bit(button)
+                self.close_popups_outside()
             Released(button) => self.buttons = without_bit(self.buttons, button_bit(button))
             Wheel(notches) => axis = notches
         self.deliver_pointer(axis)
+
+    # A press closes each shown popup it did not land on: its owner hears
+    # Close, as from a close button.
+    fn close_popups_outside(self: @&Server)
+        var shown: Vec<u64> = vec_new<u64>()
+        for i in 0..self.held.len()
+            let held: HeldSurface = self.held.get(i)
+            if held.popup and self.scene.is_shown(held.node)
+                shown.push(held.node)
+        let under: Option<u64> = self.scene.hit_test(self.pointer_x, self.pointer_y)
+        let hit: Option<u64> = self.secure.pointer_target(under)
+        for node in pressed_outside(shown[0..shown.len()], hit)
+            match self.held_on(node)
+                Some(i) =>
+                    let held: HeldSurface = self.held.get(i)
+                    print("prismd: a press outside popup {held.id} closes it\n")
+                    self.send(held.conn, ServerMessage.Close(held.id))
+                None => pass
 
     # The arrow follows the pointer: the scene damages where it was and
     # where it goes, and the next paint composites both.
