@@ -1,0 +1,464 @@
+# lib/vorbis.ritz - Vorbis I audio packets to s16 (spec §4.3): a packet
+# decoder, VorbisSynth, and a Decoder over a stream's packets,
+# VorbisDecoder.
+#
+# Each audio packet is one block: its mode gives the block size and the
+# mapping; each channel's floor 1 curve and residue are decoded, coupled
+# channels uncoupled, the residue shaped by the floor, turned into samples by
+# the inverse MDCT, windowed, and overlapped with the block before. A
+# packet's output runs from the centre of the block before it to its own
+# centre, so the first packet gives none.
+#
+# Neither type knows a container: VorbisSynth takes one packet at a time and
+# VorbisDecoder a list of them, so Ogg or WebM can feed either.
+
+import ritzlib.gvec { Vec, vec_with_cap, vec_zeroed }
+import ritzlib.math.trig { sin }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import decoder { AudioFormat, Decoder, DecodeError }
+import sample { SampleEncoding, float_to_s16 }
+import vorbis_bits { VorbisBits, vorbis_ilog }
+import vorbis_codebook { VorbisError, vorbis_field, vorbis_flag }
+import vorbis_floor { Floor1Plan, decode_floor1, floor1_db_table, render_floor1 }
+import vorbis_mdct { Imdct }
+import vorbis_residue { ResidueChannels, ResidueScratch, decode_residue }
+import vorbis_setup {
+    CouplingStep, Floor1, Mapping, VorbisIdent, VorbisSetup, parse_vorbis_comments,
+    parse_vorbis_ident, parse_vorbis_setup
+}
+
+const HALF_PI: f64 = 1.57079632679489661923
+const FLOOR1_MAX_VALUES: i64 = 65
+const HEADER_PACKETS: i64 = 3
+const MAX_CHANNELS: i64 = 2
+# The identification header's channel count is 8 bits.
+const MAX_STREAM_CHANNELS: i64 = 256
+
+
+# What an audio packet's first bits say: its block and how it overlaps the
+# blocks on either side.
+struct BlockShape
+    mode: i64
+    n: i64                      # samples in the block
+    prev_long: bool             # a long block's left side overlaps a long one
+    next_long: bool             # a long block's right side overlaps a long one
+
+
+# Decodes the audio packets of one Vorbis stream, in order, into s16. Owns
+# its setup, its tables and the block it overlaps the next one with.
+pub struct VorbisSynth
+    setup: VorbisSetup
+    plans: Vec<Floor1Plan>      # per floor
+    db: Vec<f64>
+    short_imdct: Imdct
+    long_imdct: Imdct
+    short_slope: Vec<f64>       # the rising half of a short window
+    long_slope: Vec<f64>
+    spectrum: Vec<f64>          # channel c's coefficients at c * half_long
+    submap: Vec<f64>            # one submap's channels, decoded together
+    interleaved: Vec<f64>       # a type 2 residue's single vector
+    residue: ResidueScratch
+    floor_y: Vec<i64>           # channel c's floor Ys at c * FLOOR1_MAX_VALUES
+    floor_live: Vec<bool>       # per channel: a floor in this packet
+    skip: Vec<bool>             # per channel of a submap: no residue
+    used: Vec<bool>             # per floor X: drawn
+    curve: Vec<f64>             # one channel's floor gains
+    block: Vec<f64>             # channel c's windowed samples at c * long
+    prev: Vec<f64>              # the block before, the same way
+    prev_n: i64                 # its size; 0 before the first block
+    pcm: Vec<i16>               # the last packet's output, interleaved
+    pcm_frames: i64
+
+
+impl VorbisSynth
+    # A decoder for the stream `setup` describes, before its first packet.
+    pub fn new(setup: VorbisSetup) -> VorbisSynth
+        let channels: i64 = setup.ident.channels
+        let short: i64 = setup.ident.blocksize_short
+        let long: i64 = setup.ident.blocksize_long
+        let half: i64 = long / 2
+        var plans: Vec<Floor1Plan> = vec_with_cap<Floor1Plan>(setup.floors.len)
+        for i in 0..setup.floors.len
+            plans.push(Floor1Plan.new(@setup.floors[i]))
+        var widest: i64 = 1
+        for i in 0..setup.codebooks.len
+            if setup.codebooks[i].dimensions > widest
+                widest = setup.codebooks[i].dimensions
+        VorbisSynth {
+            setup: setup,
+            plans: plans,
+            db: floor1_db_table(),
+            short_imdct: Imdct.new(short),
+            long_imdct: Imdct.new(long),
+            short_slope: window_slope(short / 2),
+            long_slope: window_slope(half),
+            spectrum: vec_zeroed<f64>(channels * half),
+            submap: vec_zeroed<f64>(channels * half),
+            interleaved: vec_zeroed<f64>(channels * half),
+            residue: ResidueScratch {
+                classes: vec_zeroed<i64>(channels * half),
+                values: vec_zeroed<f32>(widest)
+            },
+            floor_y: vec_zeroed<i64>(channels * FLOOR1_MAX_VALUES),
+            floor_live: vec_zeroed<bool>(channels),
+            skip: vec_zeroed<bool>(channels),
+            used: vec_zeroed<bool>(FLOOR1_MAX_VALUES),
+            curve: vec_zeroed<f64>(half),
+            block: vec_zeroed<f64>(channels * long),
+            prev: vec_zeroed<f64>(channels * long),
+            prev_n: 0,
+            pcm: vec_zeroed<i16>(channels * long),
+            pcm_frames: 0
+        }
+
+    # Forgets the block before, as at the start of the stream: the next
+    # packet gives no output.
+    pub fn reset(self: @&VorbisSynth)
+        self.prev_n = 0
+        self.pcm_frames = 0
+
+    # The size of the block audio packet `packet` codes. NotAudio for a
+    # header packet, MissingMode for a mode the setup lacks, Truncated when
+    # the packet ends first.
+    pub fn block_size(self: @VorbisSynth, packet: [u8]) -> Result<i64, VorbisError>
+        var r: VorbisBits = VorbisBits.new(packet)
+        let shape: BlockShape = self.read_shape(@&r)?
+        Ok(shape.n)
+
+    # Decodes one audio packet. Ok(the frames it adds), which `pcm` then
+    # holds; 0 for the first packet. Err leaves the decoder as it was, so
+    # the caller may drop the packet and go on.
+    pub fn decode(self: @&VorbisSynth, packet: [u8]) -> Result<i64, VorbisError>
+        var r: VorbisBits = VorbisBits.new(packet)
+        let shape: BlockShape = self.read_shape(@&r)?
+        let mapping_at: i64 = self.setup.modes[shape.mode].mapping
+        self.decode_spectrum(@&r, mapping_at, shape.n)?
+        self.uncouple(mapping_at, shape.n / 2)
+        self.synthesize(@shape)
+        let frames: i64 = if self.prev_n == 0 then 0 else self.prev_n / 4 + shape.n / 4
+        self.overlap(shape.n)
+        Ok(frames)
+
+    # The last packet's output: `frames` frames of interleaved s16.
+    pub fn pcm(self: @VorbisSynth) -> [i16]
+        self.pcm[0..(self.pcm_frames * self.setup.ident.channels)]
+
+    fn read_shape(self: @VorbisSynth, r: @&VorbisBits) -> Result<BlockShape, VorbisError>
+        if vorbis_flag(r)?
+            return Err(VorbisError.NotAudio)
+        let mode: i64 = vorbis_field(r, vorbis_ilog(self.setup.modes.len - 1))?
+        if mode >= self.setup.modes.len
+            return Err(VorbisError.MissingMode)
+        if not self.setup.modes[mode].long_block
+            let short: i64 = self.setup.ident.blocksize_short
+            return Ok(BlockShape { mode: mode, n: short, prev_long: false, next_long: false })
+        let prev_long: bool = vorbis_flag(r)?
+        let next_long: bool = vorbis_flag(r)?
+        let long: i64 = self.setup.ident.blocksize_long
+        Ok(BlockShape { mode: mode, n: long, prev_long: prev_long, next_long: next_long })
+
+    # Every channel's floor and residue into `spectrum`, floor gains not yet
+    # applied: each channel's floor Ys are kept in `floor_y`.
+    fn decode_spectrum(
+        self: @&VorbisSynth, r: @&VorbisBits, mapping_at: i64, n: i64
+    ) -> Result<(), VorbisError>
+        let channels: i64 = self.setup.ident.channels
+        let half: i64 = n / 2
+        let stride: i64 = self.setup.ident.blocksize_long / 2
+        let mapping: @Mapping = @self.setup.mappings[mapping_at]
+        for c in 0..channels
+            let floor_at: i64 = submap_floor(mapping, c)
+            let ys: [i64] = self.floor_y[(c * FLOOR1_MAX_VALUES)..((c + 1) * FLOOR1_MAX_VALUES)]
+            let floor: @Floor1 = @self.setup.floors[floor_at]
+            self.floor_live[c] = decode_floor1(floor, @self.setup.codebooks, r, ys)?
+        for i in 0..(channels * stride)
+            self.spectrum[i] = 0.0
+        # A coupled pair is decoded when either side has a floor.
+        var live: [MAX_STREAM_CHANNELS]bool = [false; MAX_STREAM_CHANNELS]
+        for c in 0..channels
+            live[c] = self.floor_live[c]
+        for step in mapping.coupling
+            if live[step.magnitude] or live[step.angle]
+                live[step.magnitude] = true
+                live[step.angle] = true
+        for s in 0..mapping.submaps.len
+            var count: i64 = 0
+            for c in 0..channels
+                if (mapping.mux[c] as i64) == s
+                    self.skip[count] = not live[c]
+                    count += 1
+            for i in 0..(count * stride)
+                self.submap[i] = 0.0
+            let residue_at: i64 = mapping.submaps[s].residue
+            let out = ResidueChannels {
+                values: self.submap[0..(count * stride)],
+                stride: stride,
+                n: half,
+                skip: self.skip[0..count]
+            }
+            decode_residue(
+                @self.setup.residues[residue_at], @self.setup.codebooks, r, out,
+                self.interleaved[0..(count * half)], @&self.residue
+            )?
+            var k: i64 = 0
+            for c in 0..channels
+                if (mapping.mux[c] as i64) == s
+                    for i in 0..half
+                        self.spectrum[c * stride + i] = self.submap[k * stride + i]
+                    k += 1
+        Ok(())
+
+    # Undoes the mapping's square-polar coupling (spec §4.3.5), last step
+    # first.
+    fn uncouple(self: @&VorbisSynth, mapping_at: i64, half: i64)
+        let stride: i64 = self.setup.ident.blocksize_long / 2
+        let steps: @Vec<CouplingStep> = @self.setup.mappings[mapping_at].coupling
+        var s: i64 = steps.len - 1
+        while s >= 0
+            let m_at: i64 = steps[s].magnitude * stride
+            let a_at: i64 = steps[s].angle * stride
+            for i in 0..half
+                let m: f64 = self.spectrum[m_at + i]
+                let a: f64 = self.spectrum[a_at + i]
+                var new_m: f64 = m
+                var new_a: f64 = m
+                if m > 0.0
+                    if a > 0.0
+                        new_a = m - a
+                    else
+                        new_m = m + a
+                else
+                    if a > 0.0
+                        new_a = m + a
+                    else
+                        new_m = m - a
+                self.spectrum[m_at + i] = new_m
+                self.spectrum[a_at + i] = new_a
+            s -= 1
+
+    # Each channel's spectrum shaped by its floor, transformed, and windowed
+    # into `block`.
+    fn synthesize(self: @&VorbisSynth, shape: @BlockShape)
+        let channels: i64 = self.setup.ident.channels
+        let n: i64 = shape.n
+        let half: i64 = n / 2
+        let stride: i64 = self.setup.ident.blocksize_long / 2
+        let long: i64 = self.setup.ident.blocksize_long
+        let mapping: @Mapping = @self.setup.mappings[self.setup.modes[shape.mode].mapping]
+        for c in 0..channels
+            let coeffs: [f64] = self.spectrum[(c * stride)..(c * stride + half)]
+            if self.floor_live[c]
+                let floor_at: i64 = submap_floor(mapping, c)
+                let ys: [i64] = self.floor_y[(c * FLOOR1_MAX_VALUES)..((c + 1) * FLOOR1_MAX_VALUES)]
+                render_floor1(
+                    @self.setup.floors[floor_at], @self.plans[floor_at], ys,
+                    self.used[0..FLOOR1_MAX_VALUES], @self.db, half, self.curve[0..half]
+                )
+                for i in 0..half
+                    coeffs[i] = coeffs[i] * self.curve[i]
+            else
+                for i in 0..half
+                    coeffs[i] = 0.0
+            let out: [f64] = self.block[(c * long)..(c * long + n)]
+            if n == long
+                self.long_imdct.inverse(coeffs, out)
+            else
+                self.short_imdct.inverse(coeffs, out)
+            self.apply_window(shape, out)
+
+    # Multiplies a block by its window (spec §4.3.1): rising over the
+    # overlap with the block before, falling over the one with the block
+    # after, each as wide as half the smaller block, and zero outside them.
+    fn apply_window(self: @VorbisSynth, shape: @BlockShape, out: [f64])
+        let n: i64 = shape.n
+        let short: i64 = self.setup.ident.blocksize_short
+        let long_side: bool = n != short
+        let left_short: bool = long_side and not shape.prev_long
+        let right_short: bool = long_side and not shape.next_long
+        let left_n: i64 = if left_short then short / 2 else n / 2
+        let left_start: i64 = if left_short then n / 4 - short / 4 else 0
+        let right_n: i64 = if right_short then short / 2 else n / 2
+        let right_start: i64 = if right_short then (3 * n) / 4 - short / 4 else n / 2
+        let left: @Vec<f64> = if left_n == short / 2 then @self.short_slope else @self.long_slope
+        let right: @Vec<f64> = if right_n == short / 2 then @self.short_slope else @self.long_slope
+        for i in 0..left_start
+            out[i] = 0.0
+        for i in 0..left_n
+            out[left_start + i] = out[left_start + i] * left[i]
+        for i in 0..right_n
+            out[right_start + i] = out[right_start + i] * right[right_n - 1 - i]
+        for i in (right_start + right_n)..n
+            out[i] = 0.0
+
+    # Overlaps `block` with the block before into `pcm`, and keeps it as
+    # the block before the next.
+    fn overlap(self: @&VorbisSynth, n: i64)
+        let channels: i64 = self.setup.ident.channels
+        let long: i64 = self.setup.ident.blocksize_long
+        let pn: i64 = self.prev_n
+        if pn != 0
+            # Where this block starts, in the block before's samples.
+            let start: i64 = (3 * pn) / 4 - n / 4
+            let from: i64 = pn / 2
+            let frames: i64 = pn / 4 + n / 4
+            for f in 0..frames
+                let t: i64 = from + f
+                for c in 0..channels
+                    var v: f64 = 0.0
+                    if t < pn
+                        v += self.prev[c * long + t]
+                    if t >= start
+                        v += self.block[c * long + t - start]
+                    self.pcm[f * channels + c] = float_to_s16(v)
+            self.pcm_frames = frames
+        else
+            self.pcm_frames = 0
+        for i in 0..(channels * long)
+            self.prev[i] = self.block[i]
+        self.prev_n = n
+
+
+# The floor channel `c` of `mapping` uses.
+fn submap_floor(mapping: @Mapping, c: i64) -> i64
+    mapping.submaps[mapping.mux[c] as i64].floor
+
+
+# The rising half of a Vorbis window, `len` samples (spec §4.3.1):
+# sin(pi/2 sin^2((i + 1/2) / len * pi/2)).
+fn window_slope(len: i64) -> Vec<f64>
+    var slope: Vec<f64> = vec_zeroed<f64>(len)
+    for i in 0..len
+        let s: f64 = sin(((i as f64) + 0.5) / (len as f64) * HALF_PI)
+        slope[i] = sin(HALF_PI * s * s)
+    slope
+
+
+# Decodes a Vorbis stream from its packets in memory: the three headers,
+# then audio. Borrows the packets, which must outlive it.
+pub struct VorbisDecoder
+    synth: VorbisSynth
+    packets: Vec<[u8]>
+    next_packet: i64            # the next packet to decode
+    format: AudioFormat
+    pos: i64                    # the next stream frame `read` returns
+    pcm_next: i64               # the next frame of synth's output `read` returns
+
+
+impl VorbisDecoder
+    # A decoder at the start of the stream whose packets are `packets`,
+    # headers first. `last_granule`, the granule position of the stream's
+    # last page when the container gives one, is its length in frames: the
+    # last block is cut there. Err names the first header that does not
+    # parse, or a stream of more than two channels.
+    pub fn new(packets: Vec<[u8]>, last_granule: Option<i64>) -> Result<VorbisDecoder, DecodeError>
+        if packets.len < HEADER_PACKETS
+            return Err(DecodeError.Truncated)
+        let ident: VorbisIdent = header(parse_vorbis_ident(packets[0]))?
+        if ident.channels > MAX_CHANNELS
+            return Err(DecodeError.UnsupportedChannels(ident.channels))
+        header(parse_vorbis_comments(packets[1]))?
+        let setup: VorbisSetup = header(parse_vorbis_setup(packets[2], @ident))?
+        var dec = VorbisDecoder {
+            synth: VorbisSynth.new(setup),
+            packets: packets,
+            next_packet: HEADER_PACKETS,
+            format: AudioFormat {
+                rate: ident.rate,
+                channels: ident.channels,
+                frames: 0,
+                encoding: SampleEncoding.Vorbis
+            },
+            pos: 0,
+            pcm_next: 0
+        }
+        let decodable: i64 = dec.count_frames()
+        dec.format.frames = match last_granule
+            Some(g) => if g >= 0 and g < decodable then g else decodable
+            None => decodable
+        Ok(dec)
+
+    # The frames the audio packets make: each packet a decoder accepts adds
+    # a quarter of its block and a quarter of the one before.
+    fn count_frames(self: @VorbisDecoder) -> i64
+        var total: i64 = 0
+        var prev: i64 = 0
+        for i in HEADER_PACKETS..self.packets.len
+            match self.synth.block_size(self.packets[i])
+                Ok(n) =>
+                    if prev != 0
+                        total += prev / 4 + n / 4
+                    prev = n
+                Err(_) => pass
+        total
+
+    # Decodes packets until one gives output, or none are left: false then.
+    # A packet that does not decode is dropped.
+    fn next_block(self: @&VorbisDecoder) -> bool
+        while self.next_packet < self.packets.len
+            let packet: [u8] = self.packets[self.next_packet]
+            self.next_packet += 1
+            match self.synth.decode(packet)
+                Ok(frames) =>
+                    if frames > 0
+                        self.pcm_next = 0
+                        return true
+                Err(_) => pass
+        false
+
+
+impl Decoder for VorbisDecoder
+    fn format(self: @VorbisDecoder) -> AudioFormat
+        self.format
+
+    fn read(self: @&VorbisDecoder, out: [i16]) -> Result<i64, DecodeError>
+        let channels: i64 = self.format.channels
+        if self.pos == self.format.frames
+            return Ok(0)
+        let fit: i64 = out.len / channels
+        if fit == 0
+            return Err(DecodeError.BufferTooSmall(out.len))
+        if self.pcm_next == self.synth.pcm_frames
+            if not self.next_block()
+                self.format.frames = self.pos
+                return Ok(0)
+        var take: i64 = self.synth.pcm_frames - self.pcm_next
+        if fit < take
+            take = fit
+        if self.format.frames - self.pos < take
+            take = self.format.frames - self.pos
+        let from: i64 = self.pcm_next * channels
+        let pcm: [i16] = self.synth.pcm()
+        for i in 0..(take * channels)
+            out[i] = pcm[from + i]
+        self.pcm_next += take
+        self.pos += take
+        Ok(take * channels)
+
+    # Decodes again from the first audio packet up to `frame`.
+    fn seek(self: @&VorbisDecoder, frame: i64) -> Result<(), DecodeError>
+        if frame < 0 or frame > self.format.frames
+            return Err(DecodeError.SeekPastEnd(frame))
+        self.synth.reset()
+        self.next_packet = HEADER_PACKETS
+        self.pcm_next = 0
+        self.pos = 0
+        while self.pos < frame
+            if not self.next_block()
+                return Err(DecodeError.SeekPastEnd(frame))
+            let left: i64 = frame - self.pos
+            if left < self.synth.pcm_frames
+                self.pcm_next = left
+                self.pos = frame
+            else
+                self.pcm_next = self.synth.pcm_frames
+                self.pos += self.synth.pcm_frames
+        Ok(())
+
+
+# A header's parse, its error named as the stream's.
+fn header<T>(parsed: Result<T, VorbisError>) -> Result<T, DecodeError>
+    match parsed
+        Ok(v) => Ok(v)
+        Err(e) => Err(DecodeError.BadVorbis(e))

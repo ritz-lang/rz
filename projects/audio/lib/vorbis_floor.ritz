@@ -1,0 +1,211 @@
+# lib/vorbis_floor.ritz - a floor 1 curve in an audio packet (spec §7.2.3,
+# §7.2.4): its Y values decoded, unwrapped against the line through their
+# neighbours, and rendered as the per-coefficient gain the residue is
+# multiplied by.
+#
+# A floor's X list arrives unsorted; the order and each X's neighbours are
+# worked out once per floor, in a Floor1Plan, so a packet only decodes and
+# draws. Every Y and X is clamped to the curve before it indexes anything:
+# a corrupt packet draws a wrong curve, never outside one.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.math.exp { exp, log }
+import ritzlib.result { Result }
+
+import vorbis_bits { VorbisBits, vorbis_ilog }
+import vorbis_codebook { Codebook, VorbisError, vorbis_field, vorbis_flag }
+import vorbis_setup { Floor1, Floor1Class }
+
+# The amplitude range of each multiplier, 1 to 4.
+const RANGES: [4]i64 = [256, 128, 86, 64]
+# Spec §10.1's inverse dB table runs geometrically from its first entry up
+# to 1.0 at its last.
+const DB_STEPS: i64 = 256
+const DB_FLOOR: f64 = 1.0649863e-07
+
+
+# What a packet needs of a floor beyond its configuration: its X values in
+# increasing order and, for each X after the first two, the nearest X on
+# each side of it among those before it in the list.
+pub struct Floor1Plan
+    sorted: Vec<i64>            # indexes into x_list, by increasing X
+    low: Vec<i64>               # per X: the index of its low neighbour
+    high: Vec<i64>              # per X: the index of its high neighbour
+
+
+impl Floor1Plan
+    # The plan of `floor`, whose X values are distinct.
+    pub fn new(floor: @Floor1) -> Floor1Plan
+        let count: i64 = floor.x_list.len
+        var plan = Floor1Plan {
+            sorted: vec_zeroed<i64>(count),
+            low: vec_zeroed<i64>(count),
+            high: vec_zeroed<i64>(count)
+        }
+        for i in 0..count
+            plan.sorted[i] = i
+        # Insertion sort: at most 65 values.
+        for i in 1..count
+            var j: i64 = i
+            while j > 0 and floor.x_list[plan.sorted[j - 1]] > floor.x_list[plan.sorted[j]]
+                let held: i64 = plan.sorted[j]
+                plan.sorted[j] = plan.sorted[j - 1]
+                plan.sorted[j - 1] = held
+                j -= 1
+        for i in 2..count
+            let x: i64 = floor.x_list[i]
+            var low: i64 = 0
+            var high: i64 = 1
+            for j in 0..i
+                let xj: i64 = floor.x_list[j]
+                if xj < x and xj > floor.x_list[low]
+                    low = j
+                if xj > x and xj < floor.x_list[high]
+                    high = j
+            plan.low[i] = low
+            plan.high[i] = high
+        plan
+
+
+# The inverse dB table of spec §10.1: gains for the 256 floor amplitudes.
+pub fn floor1_db_table() -> Vec<f64>
+    var table: Vec<f64> = vec_zeroed<f64>(DB_STEPS)
+    let ratio: f64 = 0.0 - log(DB_FLOOR) / ((DB_STEPS - 1) as f64)
+    for i in 0..DB_STEPS
+        table[i] = exp(((i - (DB_STEPS - 1)) as f64) * ratio)
+    table
+
+
+# Reads one channel's floor from `r` into `y` (at least x_list.len long).
+# Ok(false) when the floor is unused in this packet, or the packet ends
+# inside it, which the spec treats alike: the channel is silent.
+pub fn decode_floor1(
+    floor: @Floor1, books: @Vec<Codebook>, r: @&VorbisBits, y: [i64]
+) -> Result<bool, VorbisError>
+    match vorbis_flag(r)
+        Ok(used) =>
+            if not used
+                return Ok(false)
+        Err(_) => return Ok(false)
+    match read_y(floor, books, r, y)
+        Ok(_) => Ok(true)
+        Err(e) =>
+            match e
+                Truncated => Ok(false)
+                _ => Err(e)
+
+
+fn read_y(
+    floor: @Floor1, books: @Vec<Codebook>, r: @&VorbisBits, y: [i64]
+) -> Result<(), VorbisError>
+    let range: i64 = RANGES[floor.multiplier - 1]
+    let width: i64 = vorbis_ilog(range - 1)
+    y[0] = vorbis_field(r, width)?
+    y[1] = vorbis_field(r, width)?
+    var at: i64 = 2
+    for p in 0..floor.partition_class.len
+        let part_class: @Floor1Class = @floor.classes[floor.partition_class[p] as i64]
+        let mask: i64 = (1 << part_class.subclass_bits) - 1
+        var master: i64 = 0
+        match part_class.masterbook
+            Some(book) => master = books[book as i64].decode_scalar(r)?
+            None => pass
+        for j in 0..part_class.dimensions
+            match part_class.subclass_books[master & mask]
+                Some(book) => y[at + j] = books[book as i64].decode_scalar(r)?
+                None => y[at + j] = 0
+            master = master >> part_class.subclass_bits
+        at += part_class.dimensions
+    Ok(())
+
+
+# Unwraps the decoded `y` in place into the curve's amplitudes (spec
+# §7.2.4 step 1), and draws the curve over the first `n` coefficients as
+# gains from `db` into `out` (step 2). `used` is scratch of x_list.len.
+pub fn render_floor1(
+    floor: @Floor1, plan: @Floor1Plan, y: [i64], used: [bool], db: @Vec<f64>, n: i64, out: [f64]
+)
+    let range: i64 = RANGES[floor.multiplier - 1]
+    let count: i64 = floor.x_list.len
+    used[0] = true
+    used[1] = true
+    for i in 2..count
+        let lo: i64 = plan.low[i]
+        let hi: i64 = plan.high[i]
+        let predicted: i64 = render_point(
+            floor.x_list[lo], y[lo], floor.x_list[hi], y[hi], floor.x_list[i]
+        )
+        let val: i64 = y[i]
+        let high_room: i64 = range - predicted
+        let low_room: i64 = predicted
+        let room: i64 = if high_room < low_room then high_room * 2 else low_room * 2
+        if val == 0
+            used[i] = false
+            y[i] = predicted
+            continue
+        used[lo] = true
+        used[hi] = true
+        used[i] = true
+        if val >= room and high_room > low_room
+            y[i] = val - low_room + predicted
+        else if val >= room
+            y[i] = predicted - val + high_room - 1
+        else if (val & 1) == 1
+            y[i] = predicted - (val + 1) / 2
+        else
+            y[i] = predicted + val / 2
+    let mult: i64 = floor.multiplier
+    var lx: i64 = 0
+    var ly: i64 = y[0] * mult
+    for s in 1..count
+        let i: i64 = plan.sorted[s]
+        if used[i]
+            let hy: i64 = y[i] * mult
+            let hx: i64 = floor.x_list[i]
+            render_line(lx, ly, hx, hy, db, n, out)
+            lx = hx
+            ly = hy
+    if lx < n
+        render_line(lx, ly, n, ly, db, n, out)
+
+
+# The Y at `x` of the line from (x0, y0) to (x1, y1), rounded toward y0.
+fn render_point(x0: i64, y0: i64, x1: i64, y1: i64, x: i64) -> i64
+    let dy: i64 = y1 - y0
+    let adx: i64 = x1 - x0
+    let ady: i64 = if dy < 0 then 0 - dy else dy
+    let off: i64 = ady * (x - x0) / adx
+    if dy < 0 then y0 - off else y0 + off
+
+
+# Bresenham's line from x0 to x1 (excluded), as gains, below `n` only.
+fn render_line(x0: i64, y0: i64, x1: i64, y1: i64, db: @Vec<f64>, n: i64, out: [f64])
+    let dy: i64 = y1 - y0
+    let adx: i64 = x1 - x0
+    if adx <= 0
+        return
+    let base: i64 = dy / adx
+    let abs_base: i64 = if base < 0 then 0 - base else base
+    let sy: i64 = if dy < 0 then base - 1 else base + 1
+    let ady: i64 = (if dy < 0 then 0 - dy else dy) - abs_base * adx
+    var y: i64 = y0
+    var err: i64 = 0
+    let end: i64 = if x1 < n then x1 else n
+    if x0 >= 0 and x0 < n
+        out[x0] = db_gain(db, y)
+    for x in (x0 + 1)..end
+        err += ady
+        if err >= adx
+            err -= adx
+            y += sy
+        else
+            y += base
+        out[x] = db_gain(db, y)
+
+
+fn db_gain(db: @Vec<f64>, y: i64) -> f64
+    if y < 0
+        return db[0]
+    if y >= DB_STEPS
+        return db[DB_STEPS - 1]
+    db[y]

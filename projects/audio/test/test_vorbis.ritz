@@ -1,0 +1,415 @@
+# test/test_vorbis.ritz - Vorbis audio packets against libvorbis: streams
+# from tools/make_vorbis_audio_fixtures.py (mono and stereo, 22.05, 44.1
+# and 48 kHz, low to high quality, short and long blocks) must decode to
+# libvorbis's own decode within one s16 step; corrupt packets are dropped or
+# refused by name; and the inverse MDCT matches its definition.
+
+import ritzlib.endian { endian_read_u32_le, endian_read_u64_le }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.math.trig { cos }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import audio.decoder { AudioFormat, Decoder, DecodeError }
+import audio.vorbis { VorbisDecoder, VorbisSynth }
+import audio.vorbis_bits { VorbisBits }
+import audio.vorbis_codebook { VorbisError }
+import audio.vorbis_residue { ResidueChannels, ResidueScratch, decode_residue }
+import audio.vorbis_floor { Floor1Plan, decode_floor1, floor1_db_table, render_floor1 }
+import audio.vorbis_mdct { Imdct }
+import audio.vorbis_setup { Mode, VorbisIdent, VorbisSetup, parse_vorbis_ident, parse_vorbis_setup }
+import test.support.fixture { fixture_file }
+
+const READ_BUFFER: i64 = 1000
+const SMALL_READ: i64 = 7
+const GRANULE_LEN: i64 = 8
+const LENGTH_LEN: i64 = 4
+const TAU: f64 = 6.28318530717958647692
+# libvorbis decodes in single precision; this decoder in double.
+const TOLERANCE: i64 = 1
+
+
+# A `.packets` fixture: the last granule, then length-prefixed packets.
+struct PacketFile
+    granule: Option<i64>
+    packets: Vec<[u8]>
+
+
+[[test_helper]]
+fn packets_of(bytes: [u8]) -> PacketFile
+    let g: i64 = endian_read_u64_le(bytes, 0) as i64
+    var packets: Vec<[u8]> = vec_new<[u8]>()
+    var at: i64 = GRANULE_LEN
+    while at < bytes.len
+        assert bytes.len - at >= LENGTH_LEN, "a whole length"
+        let len: i64 = endian_read_u32_le(bytes, at) as i64
+        at += LENGTH_LEN
+        assert len <= bytes.len - at, "a whole packet"
+        packets.push(bytes[at..(at + len)])
+        at += len
+    PacketFile { granule: if g < 0 then None else Some(g), packets: packets }
+
+
+[[test_helper]]
+fn open_vorbis(file: PacketFile) -> VorbisDecoder
+    match VorbisDecoder.new(file.packets, file.granule)
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the Vorbis fixture opens"
+            VorbisDecoder.new(vec_new<[u8]>(), None).unwrap()
+
+
+# Every sample `dec` has left, read `chunk` samples at a time.
+[[test_helper]]
+fn read_all(dec: @&VorbisDecoder, chunk: i64) -> Vec<i16>
+    var out: Vec<i16> = vec_zeroed<i16>(0)
+    var buf: [READ_BUFFER]i16 = [0; READ_BUFFER]
+    let window: [i16] = @buf
+    loop
+        let n: i64 = match dec.read(window[0..chunk])
+            Ok(n) => n
+            Err(_) =>
+                assert false, "every read succeeds"
+                return out
+        if n == 0
+            break
+        for i in 0..n
+            out.push(buf[i])
+    out
+
+
+# The fixture's reference decode as s16.
+[[test_helper]]
+fn reference(name: StrView) -> Vec<i16>
+    let raw: String = fixture_file(name, ".s16")
+    let bytes: [u8] = raw.as_view().as_bytes()
+    var out: Vec<i16> = vec_zeroed<i16>(bytes.len / 2)
+    for i in 0..(bytes.len / 2)
+        out[i] = ((bytes[2 * i] as u16) | ((bytes[2 * i + 1] as u16) << 8)) as i16
+    out
+
+
+[[test_helper]]
+fn within_one_step(got: @Vec<i16>, want: @Vec<i16>)
+    assert got.len() == want.len(), "every sample read"
+    var worst: i64 = 0
+    for i in 0..got.len()
+        var d: i64 = (got[i] as i64) - (want[i] as i64)
+        if d < 0
+            d = 0 - d
+        if d > worst
+            worst = d
+    assert worst <= TOLERANCE, "every sample within one step of libvorbis"
+
+
+# Decodes fixture `name` in reads of `chunk` samples and checks its shape
+# and every sample against libvorbis.
+[[test_helper]]
+fn decodes_like_libvorbis(name: StrView, rate: i64, channels: i64, chunk: i64)
+    let raw: String = fixture_file(name, ".packets")
+    let want: Vec<i16> = reference(name)
+    var dec: VorbisDecoder = open_vorbis(packets_of(raw.as_view().as_bytes()))
+    let info: AudioFormat = dec.format()
+    assert info.rate == rate, "rate"
+    assert info.channels == channels, "channels"
+    assert info.frames * channels == want.len(), "length in frames, cut at the last granule"
+    let got: Vec<i16> = read_all(@&dec, chunk)
+    within_one_step(@got, @want)
+    var buf: [2]i16 = [0; 2]
+    match dec.read(@buf)
+        Ok(n) =>
+            assert n == 0, "the end stays the end"
+        Err(_) =>
+            assert false, "a read at the end is Ok(0)"
+
+
+[[test]]
+fn test_vorbis_decodes_mono() -> i32
+    decodes_like_libvorbis("vorbis_a_mono_44k", 44100, 1, READ_BUFFER)
+    decodes_like_libvorbis("vorbis_a_mono_22k", 22050, 1, SMALL_READ)
+    0
+
+
+[[test]]
+fn test_vorbis_decodes_stereo_low_quality() -> i32
+    decodes_like_libvorbis("vorbis_a_stereo_44k_low", 44100, 2, READ_BUFFER)
+    0
+
+
+[[test]]
+fn test_vorbis_decodes_stereo_high_quality() -> i32
+    decodes_like_libvorbis("vorbis_a_stereo_48k_high", 48000, 2, READ_BUFFER)
+    decodes_like_libvorbis("vorbis_a_stereo_48k", 48000, 2, SMALL_READ * 2)
+    0
+
+
+[[test]]
+fn test_vorbis_decodes_a_channel_with_no_floor() -> i32
+    decodes_like_libvorbis("vorbis_a_stereo_44k_half_silent", 44100, 2, READ_BUFFER)
+    0
+
+
+[[test]]
+fn test_vorbis_length_without_a_granule_is_every_block() -> i32
+    let raw: String = fixture_file("vorbis_a_mono_44k", ".packets")
+    let file: PacketFile = packets_of(raw.as_view().as_bytes())
+    let granule: i64 = file.granule.unwrap_or(0)
+    var dec: VorbisDecoder = open_vorbis(PacketFile { granule: None, packets: file.packets })
+    let frames: i64 = dec.format().frames
+    assert frames >= granule, "the last block is not cut"
+    assert frames < granule + 2048, "by less than a block"
+    let got: Vec<i16> = read_all(@&dec, READ_BUFFER)
+    assert got.len() == frames, "the length it gives is what it reads"
+    0
+
+
+[[test]]
+fn test_vorbis_seek_matches_decoding_through() -> i32
+    let name: StrView = "vorbis_a_stereo_48k"
+    let raw: String = fixture_file(name, ".packets")
+    let want: Vec<i16> = reference(name)
+    var dec: VorbisDecoder = open_vorbis(packets_of(raw.as_view().as_bytes()))
+    let frame: i64 = 5000
+    match dec.seek(frame)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a seek inside the stream succeeds"
+    var buf: [64]i16 = [0; 64]
+    match dec.read(@buf)
+        Ok(n) =>
+            assert n == 64, "a full read after the seek"
+            for i in 0..n
+                var d: i64 = (buf[i] as i64) - (want[frame * 2 + i] as i64)
+                if d < 0
+                    d = 0 - d
+                assert d <= TOLERANCE, "the samples at the seek target"
+        Err(_) =>
+            assert false, "a read after the seek succeeds"
+    match dec.seek(dec.format().frames + 1)
+        Ok(_) =>
+            assert false, "past the end"
+        Err(e) =>
+            match e
+                SeekPastEnd(_) => pass
+                _ =>
+                    assert false, "SeekPastEnd"
+    0
+
+
+# A packet decoder for `file`'s stream, its setup given a third mode so a
+# two-bit mode number can name a fourth that is not there.
+fn synth_of(file: @PacketFile) -> VorbisSynth
+    let ident: VorbisIdent = parse_vorbis_ident(file.packets[0]).unwrap()
+    var setup: VorbisSetup = parse_vorbis_setup(file.packets[2], @ident).unwrap()
+    setup.modes.push(Mode { long_block: false, mapping: 0 })
+    VorbisSynth.new(setup)
+
+
+[[test]]
+fn test_vorbis_refuses_header_and_unknown_mode_packets() -> i32
+    let raw: String = fixture_file("vorbis_a_stereo_48k", ".packets")
+    let file: PacketFile = packets_of(raw.as_view().as_bytes())
+    var synth: VorbisSynth = synth_of(@file)
+    match synth.decode(file.packets[0])
+        Ok(_) =>
+            assert false, "a header packet is not audio"
+        Err(e) =>
+            assert e == VorbisError.NotAudio, "NotAudio"
+    # Audio (bit 0 clear), then mode 3 of three.
+    var bad: [4]u8 = [0x06, 0x00, 0x00, 0x00]
+    match synth.decode(@bad)
+        Ok(_) =>
+            assert false, "a missing mode refused"
+        Err(e) =>
+            assert e == VorbisError.MissingMode, "MissingMode"
+    var empty: [0]u8 = []
+    match synth.decode(@empty)
+        Ok(_) =>
+            assert false, "an empty packet refused"
+        Err(e) =>
+            assert e == VorbisError.Truncated, "Truncated"
+    0
+
+
+# Every audio packet of a fixture cut short, then with its bytes scrambled:
+# each decodes or is refused, never reading past the packet, and the stream
+# still ends.
+[[test]]
+fn test_vorbis_survives_corrupt_audio_packets() -> i32
+    let raw: String = fixture_file("vorbis_a_stereo_44k_low", ".packets")
+    let file: PacketFile = packets_of(raw.as_view().as_bytes())
+    var mangled: Vec<u8> = vec_new<u8>()
+    for i in 3..file.packets.len
+        let p: [u8] = file.packets[i]
+        for j in 0..(p.len / 2)
+            mangled.push(p[j])
+        for j in 0..p.len
+            let b: u8 = if j == 0 then p[j] else p[j] ^ (((j *% 37 + i) & 0xFF) as u8)
+            mangled.push(b)
+    var packets: Vec<[u8]> = vec_new<[u8]>()
+    for i in 0..3
+        packets.push(file.packets[i])
+    let all: [u8] = mangled[0..mangled.len()]
+    var at: i64 = 0
+    for i in 3..file.packets.len
+        let len: i64 = file.packets[i].len
+        packets.push(all[at..(at + len / 2)])
+        at += len / 2
+        packets.push(all[at..(at + len)])
+        at += len
+    var dec: VorbisDecoder = open_vorbis(PacketFile { granule: None, packets: packets })
+    let got: Vec<i16> = read_all(@&dec, READ_BUFFER)
+    assert got.len() == dec.format().frames * 2, "the stream ends where it says"
+    0
+
+
+[[test]]
+fn test_vorbis_refuses_a_broken_header_by_name() -> i32
+    let raw: String = fixture_file("vorbis_a_mono_22k", ".packets")
+    let file: PacketFile = packets_of(raw.as_view().as_bytes())
+    var packets: Vec<[u8]> = vec_new<[u8]>()
+    packets.push(file.packets[0])
+    packets.push(file.packets[1])
+    let setup: [u8] = file.packets[2]
+    packets.push(setup[0..(setup.len / 2)])
+    match VorbisDecoder.new(packets, None)
+        Ok(_) =>
+            assert false, "a cut setup header refused"
+        Err(e) =>
+            match e
+                BadVorbis(why) =>
+                    assert why == VorbisError.Truncated, "Truncated"
+                _ =>
+                    assert false, "BadVorbis"
+    0
+
+
+# Residue type 0 spreads a vector's values a step apart over its
+# partition. The mono header fixture's residue: 1 channel, partitions of 8,
+# classbook 4 (codeword 000 for class 0), class 0's pass 0 book 2: entries
+# 0, 2, 5 with codewords 0, 10, 11 and vectors (-1, -1), (-1, 1), (1, -1).
+# The packet: a classword, entries 2, 5, 0, 0 then 0 x 4, a classword,
+# entry 0 x 8.
+[[test]]
+fn test_vorbis_residue_0_interleaves_by_step() -> i32
+    let setup: VorbisSetup = mono_setup()
+    var packet: [3]u8 = [0x68, 0x00, 0x00]
+    var r: VorbisBits = VorbisBits.new(@packet)
+    var scratch = ResidueScratch { classes: vec_zeroed<i64>(4), values: vec_zeroed<f32>(2) }
+    var skip: [1]bool = [false]
+    var vectors: [32]f64 = [0.0; 32]
+    var interleaved: [32]f64 = [0.0; 32]
+    let out = ResidueChannels { values: @vectors, stride: 32, n: 32, skip: @skip }
+    match decode_residue(@setup.residues[0], @setup.codebooks, @&r, out, @interleaved, @&scratch)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the residue decodes"
+    let want: [8]f64 = [-1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0]
+    for i in 0..8
+        assert vectors[i] == want[i], "partition 0 by step"
+    for i in 8..32
+        assert vectors[i] == -1.0, "the rest from entry 0"
+    0
+
+
+# The mono header fixture's setup, whose floor 0 has only its two ends:
+# X 0 and 16, multiplier 1, so Ys of 8 bits.
+[[test_helper]]
+fn mono_setup() -> VorbisSetup
+    let id: String = fixture_file("vorbis_mono", ".id")
+    let setup_bytes: String = fixture_file("vorbis_mono", ".setup")
+    let ident: VorbisIdent = parse_vorbis_ident(id.as_view().as_bytes()).unwrap()
+    parse_vorbis_setup(setup_bytes.as_view().as_bytes(), @ident).unwrap()
+
+
+[[test]]
+fn test_vorbis_floor1_draws_the_line_between_its_ys() -> i32
+    let setup: VorbisSetup = mono_setup()
+    let db: Vec<f64> = floor1_db_table()
+    # Used, then Y 0 and Y 255.
+    var packet: [3]u8 = [0x01, 0xFE, 0x01]
+    var r: VorbisBits = VorbisBits.new(@packet)
+    var ys: [65]i64 = [0; 65]
+    match decode_floor1(@setup.floors[0], @setup.codebooks, @&r, @ys)
+        Ok(used) =>
+            assert used, "the floor is used"
+        Err(_) =>
+            assert false, "the floor decodes"
+    var drawn: [65]bool = [false; 65]
+    var gains: [16]f64 = [0.0; 16]
+    let plan: Floor1Plan = Floor1Plan.new(@setup.floors[0])
+    render_floor1(@setup.floors[0], @plan, @ys, @drawn, @db, 16, @gains)
+    for x in 0..16
+        assert gains[x] == db[(255 * x) / 16], "the line from 0 to 255 over 16"
+    var unused: [1]u8 = [0x00]
+    var r2: VorbisBits = VorbisBits.new(@unused)
+    match decode_floor1(@setup.floors[0], @setup.codebooks, @&r2, @ys)
+        Ok(used) =>
+            assert not used, "a clear first bit: no floor"
+        Err(_) =>
+            assert false, "an unused floor is not an error"
+    0
+
+
+# Spec §10.1's inverse dB table: its ends and neighbours of each.
+[[test]]
+fn test_vorbis_floor1_db_table_matches_the_spec() -> i32
+    let db: Vec<f64> = floor1_db_table()
+    assert db.len() == 256, "256 entries"
+    let want: [4]f64 = [1.0649863e-07, 1.1341951e-07, 0.93897981, 1.0]
+    let at: [4]i64 = [0, 1, 254, 255]
+    for i in 0..4
+        let ratio: f64 = db[at[i]] / want[i]
+        assert ratio > 0.999999 and ratio < 1.000001, "a spec entry"
+    0
+
+
+# The first audio packet only primes the overlap; the second gives a
+# quarter of each block.
+[[test]]
+fn test_vorbis_first_packet_gives_no_output() -> i32
+    let raw: String = fixture_file("vorbis_a_stereo_48k", ".packets")
+    let file: PacketFile = packets_of(raw.as_view().as_bytes())
+    var synth: VorbisSynth = synth_of(@file)
+    let first: i64 = synth.block_size(file.packets[3]).unwrap()
+    let second: i64 = synth.block_size(file.packets[4]).unwrap()
+    match synth.decode(file.packets[3])
+        Ok(frames) =>
+            assert frames == 0, "nothing from the first block"
+        Err(_) =>
+            assert false, "the first packet decodes"
+    match synth.decode(file.packets[4])
+        Ok(frames) =>
+            assert frames == first / 4 + second / 4, "a quarter of each block"
+            assert synth.pcm().len == frames * 2, "pcm holds them"
+        Err(_) =>
+            assert false, "the second packet decodes"
+    synth.reset()
+    assert synth.pcm().len == 0, "reset forgets the output"
+    match synth.decode(file.packets[4])
+        Ok(frames) =>
+            assert frames == 0, "after reset, a first block again"
+        Err(_) =>
+            assert false, "decodes after reset"
+    0
+
+
+[[test]]
+fn test_imdct_matches_its_definition() -> i32
+    let n: i64 = 64
+    var t: Imdct = Imdct.new(n)
+    var coeffs: [32]f64 = [0.0; 32]
+    for k in 0..(n / 2)
+        coeffs[k] = ((k * 7 % 11) as f64) - 5.0
+    var out: [64]f64 = [0.0; 64]
+    t.inverse(@coeffs, @out)
+    for s in 0..n
+        var want: f64 = 0.0
+        for k in 0..(n / 2)
+            let at: f64 = (s as f64) + 0.5 + ((n / 4) as f64)
+            let phase: f64 = TAU / (n as f64) * at * ((k as f64) + 0.5)
+            want += coeffs[k] * cos(phase)
+        let d: f64 = out[s] - want
+        assert d < 0.000001 and d > -0.000001, "y[t] = sum of X[k] cos(...)"
+    0
