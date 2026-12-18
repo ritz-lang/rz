@@ -865,6 +865,9 @@ REAL_DRIVER_ROWS = [
     # The vidz boot driver and the script it runs.
     ("projects/vidz/tools/test_vidz_boot.sh", True),
     ("projects/vidz/tools/vidz_clip.py", True),
+    # jamz-window's: the script and the driver it runs.
+    ("projects/jamz/tools/test_jamz_window_boot.sh", True),
+    ("projects/jamz/tools/jamz_window.py", True),
     ("projects/tempest/tools/dump_session.py", True),
     ("projects/ritz/tools/check_test_budget.py", False),
     ("projects/ritz/tools/ci_local.py", False),

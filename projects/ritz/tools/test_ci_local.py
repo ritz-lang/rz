@@ -1168,6 +1168,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_jamz_play_boot.sh mp3",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/jamz/tools/test_jamz_window_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_usb_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_virtio_pointer_boot.sh",
@@ -2180,9 +2182,10 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     boot of the smoke and core suites, a result per test #6720, and
     Alpine under lx split into two VMX steps, an SVM runner step and the
     release tier's every-stage SVM step #6643, and the Tier-1 boot split
-    into a native, a grub and a grub-reboot step #6757)."""
+    into a native, a grub and a grub-reboot step #6757, and jamz-window
+    playing that playlist from its window on Prism #6617)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 69, names
+    assert len(names) == 70, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
