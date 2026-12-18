@@ -89,7 +89,9 @@ class SlotInferMixin:
         ty = self._slot_array_type(expr, ty, slot)
         ty = self._slot_string_type(expr, ty, slot)
         if slot is not None and self._is_vec_range_view(expr, ty, slot):
-            ty = copy.copy(slot)    # a view of the Vec there, so if arms agree
+            # A view of the Vec there, so if arms agree. Its element is the
+            # Vec's: a generic slot's `Span<T>` would bind T to itself.
+            ty = rast.NamedType(expr.span, 'Span', [self._resolve_alias(ty).args[0]])
             # Monomorph reads it: a view wants no copying Vec<T>.slice.
             self.typed.record(expr, ty)
         self._check_ref_slot(expr, ty, slot)
