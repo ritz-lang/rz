@@ -6,11 +6,13 @@
 # idle buffer the display grants and committed with the band of rows that
 # changed since the last commit.
 #
-# A key arrives as a key code with modifiers. It is typed as the bytes a
-# terminal sends for it (prism's key_bytes) and decoded as the console
-# decodes them (platform/harland's keys_in), so the editor gets the keys it
-# gets in a pane. The compositor's Close is answered at once and then asks
-# the editor to close, which pending edits refuse as `:q` does.
+# A key arrives as a key code with modifiers, and platform/native_keys
+# names the editor's keys for it. A pointer sample arrives in surface
+# pixels: the canvas names the grid cell under it, a change in the buttons
+# held is a press or a release there, the left button still held a drag, a
+# wheel turn a scroll, each for core/pointer. A sample past the grid is
+# ignored. The compositor's Close is answered at once and then asks the
+# editor to close, which pending edits refuse as `:q` does.
 #
 # This file speaks the display's vocabulary (its Rect, its buffers);
 # platform/window speaks the editor's.
@@ -19,19 +21,20 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.span { Span, span_from_vec }
-import ritzlib.strview { strview_from_bytes }
-import ritzlib.termsession { Key }
 import ritzlib.time { duration_ms }
 
-import prism.input.key_event { KeyBytes, key_bytes }
-import prism.term.display { Buffer, DisplayError, DisplayEvent, DisplayPort, KeyInput }
+import prism.term.display {
+    Buffer, DisplayError, DisplayEvent, DisplayPort, KeyInput, PointerButtons, PointerInput,
+    PointerSample,
+}
 import prism.types.rect { Rect }
 
 import core.editor { Editor, handle_key, handle_timeout }
 import core.files { FileStore }
 import core.mappings { MAP_TIMEOUT_MS }
-import platform.harland { keys_in }
-import platform.window { Band, Canvas }
+import core.pointer { Button, PointerAt, PointerKind, handle_pointer }
+import platform.native_keys { native_keys }
+import platform.window { Band, Canvas, GridCell }
 
 # How long a window with nothing to do parks on the display.
 const IDLE_MS: i64 = 10
@@ -52,6 +55,7 @@ pub struct EditorWindow<D: DisplayPort, F: FileStore>
     due: Option<Band>           # the rows drawn and not yet committed
     stale: bool                 # an event may have changed what the editor shows
     keyed_at: Instant           # when the last key arrived, for a pending mapping
+    held: PointerButtons        # the buttons down at the last pointer sample
 
 impl<D: DisplayPort, F: FileStore> EditorWindow<D, F>
     # `ed` on `display`'s configured surface, drawn on `canvas`, which is
@@ -65,6 +69,7 @@ impl<D: DisplayPort, F: FileStore> EditorWindow<D, F>
             due: None,
             stale: true,
             keyed_at: Instant.now(),
+            held: PointerButtons.none(),
         }
         let size = window.display.size()
         window.fit(size.width as i64, size.height as i64)
@@ -91,7 +96,10 @@ impl<D: DisplayPort, F: FileStore> EditorWindow<D, F>
                 self.display.ack_close()
                 self.ed.close_request()
             DisplayEvent.Focus(_) => pass
-            DisplayEvent.Pointer(_) => pass
+            DisplayEvent.Pointer(p) =>
+                match p
+                    PointerInput.Sample(at) => self.sample(at)
+                    PointerInput.Enter | PointerInput.Leave => pass
             DisplayEvent.FrameCallback(_) => pass
             DisplayEvent.BufferRelease(_) => pass
 
@@ -158,13 +166,40 @@ impl<D: DisplayPort, F: FileStore> EditorWindow<D, F>
             Some(before) => Some(spanning(before, band))
             None => Some(band)
 
-    # A press or repeat types its key; a release types nothing.
+    # A press or repeat types its keys; a release types nothing.
     fn key(self: @&EditorWindow<D, F>, k: KeyInput)
         if not k.pressed
             return
-        for key in typed_keys(k)
+        for key in native_keys(k)
             handle_key<F>(@&self.ed, @&self.files, key)
         self.keyed_at = Instant.now()
+
+    # The pointer at `at`: each button that went down or up is a press or
+    # a release on the cell under it, the left button still down a drag,
+    # and a wheel turn away from the user a scroll toward the start.
+    fn sample(self: @&EditorWindow<D, F>, at: PointerSample)
+        let before: PointerButtons = self.held
+        self.held = at.buttons
+        let cell: GridCell = match self.canvas.cell_at(at.x, at.y)
+            Some(found) => found
+            None => return
+        match change(before, at.buttons, Button.Left)
+            Some(kind) => self.point(cell, Button.Left, kind)
+            None =>
+                if at.buttons.left
+                    self.point(cell, Button.Left, PointerKind.Drag)
+        match change(before, at.buttons, Button.Middle)
+            Some(kind) => self.point(cell, Button.Middle, kind)
+            None => pass
+        match change(before, at.buttons, Button.Right)
+            Some(kind) => self.point(cell, Button.Right, kind)
+            None => pass
+        if at.axis != 0
+            self.point(cell, Button.Left, PointerKind.Wheel(-(at.axis as i64)))
+
+    fn point(self: @&EditorWindow<D, F>, cell: GridCell, button: Button, kind: PointerKind)
+        let at = PointerAt { row: cell.row, col: cell.col, button: button, kind: kind }
+        handle_pointer<F>(@&self.ed, @&self.files, at)
 
     # Keys that may still become a mapping wait MAP_TIMEOUT_MS for the next.
     fn expire_mapping(self: @&EditorWindow<D, F>)
@@ -172,14 +207,19 @@ impl<D: DisplayPort, F: FileStore> EditorWindow<D, F>
             handle_timeout<F>(@&self.ed, @&self.files)
             self.stale = true
 
-# The keys a terminal would deliver for `k`: none for a key that types
-# nothing (a modifier alone, a function key the legacy encoding lacks).
-pub fn typed_keys(k: KeyInput) -> Vec<Key>
-    let typed: KeyBytes = key_bytes(k.code, k.mods)
-    if typed.len == 0
-        return vec_new<Key>()
-    let bytes: Span<u8> = Span<u8> { ptr: @typed.bytes[0], len: typed.len }
-    keys_in(strview_from_bytes(bytes))
+# The press or release of `button` from the buttons held `before` to those
+# held `now`; None when it stayed up or stayed down.
+fn change(before: PointerButtons, now: PointerButtons, button: Button) -> Option<PointerKind>
+    let down: bool = holds(now, button)
+    if down == holds(before, button)
+        return None
+    Some(if down then PointerKind.Press else PointerKind.Release)
+
+fn holds(buttons: PointerButtons, button: Button) -> bool
+    match button
+        Button.Left => buttons.left
+        Button.Middle => buttons.middle
+        Button.Right => buttons.right
 
 # The band from the higher top of `a` and `b` to the lower bottom.
 fn spanning(a: Band, b: Band) -> Band
