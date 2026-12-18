@@ -7,9 +7,11 @@ from typing import List, Optional
 
 import ritz_ast as rast
 from monomorph_core import TypeSubstitution, bind_type_params
+from tail_value import value_tails
 
 # The emitter's own carriers and the variants each declares.
 CARRIER_VARIANTS = {'Option': ('Some', 'None'), 'Result': ('Ok', 'Err')}
+CARRIER_NAMES = frozenset(name for names in CARRIER_VARIANTS.values() for name in names)
 
 
 def bare_variant_name(expr: rast.Expr) -> Optional[str]:
@@ -165,6 +167,129 @@ class SlotInferMixin:
             return expr
         return None
 
+    def _check_if(self, expr: rast.If) -> rast.Type:
+        """Type check if expression."""
+        slot, discarded = self._take_tail_slot(), self._take_discarding()
+        cond_type = self._infer_type(expr.cond)
+        if not self._is_bool_or_opaque(cond_type):
+            self._error(f"if condition must be bool, got {self._type_str(cond_type)}",
+                      expr.cond.span)
+        held = self._hold_carrier_ambiguity([expr.then_block, expr.else_block], slot, discarded)
+        try:
+            return self._check_if_arms(expr, slot, discarded)
+        finally:
+            self._release_carrier_ambiguity(held)
+
+    def _check_if_arms(self, expr: rast.If, slot: Optional[rast.Type],
+                       discarded: bool) -> rast.Type:
+        """An if's type: its branches', joined."""
+        self._push_scope()
+        then_type = rast.NamedType(expr.span, 'void', [])
+        for stmt in expr.then_block.stmts:
+            self._check_stmt(stmt)
+        if expr.then_block.expr:
+            then_type = self._infer_arm(expr.then_block.expr, slot, discarded)
+        self._pop_scope()
+
+        if expr.else_block:
+            self._push_scope()
+            else_type = rast.NamedType(expr.span, 'void', [])
+            for stmt in expr.else_block.stmts:
+                self._check_stmt(stmt)
+            if expr.else_block.expr:
+                else_type = self._infer_arm(expr.else_block.expr, slot, discarded)
+            self._pop_scope()
+
+            # Both branches should have same type
+            then_expr, else_expr = expr.then_block.expr, expr.else_block.expr
+            if self._carrier_join(else_expr, then_expr, then_type):
+                return then_type
+            if self._carrier_join(then_expr, else_expr, else_type):
+                return else_type
+            if self._value_fits(else_expr, else_type, then_type):
+                return then_type
+            if self._value_fits(then_expr, then_type, else_type):
+                return else_type
+            if not discarded:   # a dropped if's branches needn't agree
+                self._error(f"if branches have different types: {self._type_str(then_type)} "
+                            f"and {self._type_str(else_type)}",
+                            (expr.else_block.expr or expr).span)
+            return then_type
+
+        return then_type
+
+    def _carrier_join(self, body: Optional[rast.Expr], other_body: Optional[rast.Expr],
+                      other: rast.Type) -> bool:
+        """True when `body`, an if branch or match arm, joins `other_body`, one
+        of type `other`, as the carrier that one builds.  Each of `body`'s
+        value tails is a bare `None` / `Some(..)` / `Ok(..)` / `Err(..)` that,
+        with no slot to name the carrier, was typed as a user enum declaring
+        the name.  The other arm names the carrier then, as a slot would
+        (_slot_carrier): by its type, or by being that carrier's constructors
+        itself (`Some(3)`, typed before its T is known).  Each tail of `body`
+        is retyped `other`."""
+        carrier = self._arm_carrier(other_body, other)
+        if carrier is None:
+            return False
+        tails = list(value_tails(body))
+        if not tails or not all(self._users_variant(tail, CARRIER_VARIANTS[carrier])
+                                for tail in tails):
+            return False
+        for tail in tails:
+            self.typed.record(tail, copy.copy(other))
+            self._joined_tails.add(id(tail))
+        return True
+
+    def _hold_carrier_ambiguity(self, bodies, slot: Optional[rast.Type],
+                                discarded: bool) -> List[int]:
+        """Hold the ambiguity error for each arm tail of an if / match
+        with no slot that is named like a carrier ctor: another arm may name
+        the carrier (_carrier_join), as a slot would.  Returns the tails held,
+        for _release_carrier_ambiguity."""
+        if slot is not None or discarded:
+            return []
+        held = []
+        for body in bodies:
+            for tail in value_tails(body):
+                if (bare_variant_name(tail) in CARRIER_NAMES
+                        and id(tail) not in self._held_ambiguity):
+                    self._held_ambiguity[id(tail)] = None
+                    held.append(id(tail))
+        return held
+
+    def _release_carrier_ambiguity(self, held: List[int]) -> None:
+        """Report each held ambiguity whose tail no join made its carrier's."""
+        for key in held:
+            owed = self._held_ambiguity.pop(key)
+            if owed is not None and key not in self._joined_tails:
+                self._error(*owed)
+
+    def _arm_carrier(self, body: Optional[rast.Expr], ty: rast.Type) -> Optional[str]:
+        """'Option' or 'Result' when an arm of type `ty` builds that carrier:
+        typed as it, or each value tail one of its constructors no user enum
+        took.  Else None."""
+        base = self._resolve_alias(ty)
+        if isinstance(base, rast.NamedType):
+            name = base.name.split('$', 1)[0]
+            if name in CARRIER_VARIANTS:
+                return name
+        tails = list(value_tails(body))
+        for carrier, variants in CARRIER_VARIANTS.items():
+            if tails and all(bare_variant_name(tail) in variants
+                             and not self._users_variant(tail, variants) for tail in tails):
+                return carrier
+        return None
+
+    def _users_variant(self, tail: rast.Expr, variants) -> bool:
+        """`tail` is a bare one of `variants` that a user enum declares, and
+        that nothing typed as a carrier: the user's, or ambiguous."""
+        name = bare_variant_name(tail)
+        if name not in variants or not self.variant_declarers.get(name):
+            return False
+        own = self._resolve_alias(self._tail_type(tail))
+        return not (isinstance(own, rast.NamedType)
+                    and own.name.split('$', 1)[0] in CARRIER_VARIANTS)
+
     def _slot_string_type(self, expr: rast.Expr, ty: rast.Type,
                           slot: Optional[rast.Type]) -> rast.Type:
         """A `"..."` in a `*u8` slot is still typed `*u8` here (LARB R3), so
@@ -193,8 +318,12 @@ class SlotInferMixin:
         declarers = self.variant_declarers.get(name, ())
         if len(declarers) >= 2 and expr is not self._carrier_in_slot:
             a, b = sorted(declarers)[:2]
-            self._error(f"ambiguous enum variant '{name}': declared by enum '{a}' and "
-                        f"enum '{b}'; qualify it, e.g. '{a}.{name}'", span)
+            message = (f"ambiguous enum variant '{name}': declared by enum '{a}' and "
+                       f"enum '{b}'; qualify it, e.g. '{a}.{name}'")
+            if id(expr) in self._held_ambiguity:
+                self._held_ambiguity[id(expr)] = (message, span)
+            else:
+                self._error(message, span)
 
     def _check_parts(self, expr: rast.Expr, slot: Optional[rast.Type]) -> None:
         """The elements of a literal or the payload of a variant landing in

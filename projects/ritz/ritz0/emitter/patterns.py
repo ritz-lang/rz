@@ -21,6 +21,22 @@ import binder_names
 from name_resolver import BUILTIN_ENUM_VARIANTS
 from emitter.common import (EmitError, NoValue, _PASS_ARM, has_no_value)
 
+_BUILTIN_CTOR_NAMES = frozenset(v for vs in BUILTIN_ENUM_VARIANTS.values() for v, _ in vs)
+
+
+def _carrier_name_parts(expr: rast.Expr) -> Optional[tuple]:
+    """(name, payload or None) of a bare `Some(x)` / `None` / `Ok(x)` /
+    `Err(x)`, whoever declares the name, else None."""
+    while isinstance(expr, rast.Grouped):
+        expr = expr.expr
+    if isinstance(expr, rast.Call) and isinstance(expr.func, rast.Ident):
+        name, payload = expr.func.name, (expr.args[0] if len(expr.args) == 1 else None)
+    elif isinstance(expr, rast.Ident):
+        name, payload = expr.name, None
+    else:
+        return None
+    return (name, payload) if name in _BUILTIN_CTOR_NAMES else None
+
 
 
 def _arms_join(incoming: list) -> bool:
@@ -255,17 +271,42 @@ class PatternEmitter:
         `Some(x)` -> ('Some', x), `None` -> ('None', None). A name a user enum
         declares is that enum's (_bare_variant_enum), so it is no builtin here.
         """
-        while isinstance(expr, rast.Grouped):
-            expr = expr.expr
-        if isinstance(expr, rast.Call) and isinstance(expr.func, rast.Ident):
-            name, payload = expr.func.name, (expr.args[0] if len(expr.args) == 1 else None)
-        elif isinstance(expr, rast.Ident):
-            name, payload = expr.name, None
-        else:
+        parts = _carrier_name_parts(expr)
+        if parts is None or self.variant_declarers.get(parts[0]):
             return None
-        if name not in self._BUILTIN_CTORS or self.variant_declarers.get(name):
+        return parts
+
+    def _carrier_arm_parts(self, tails) -> List[Optional[tuple]]:
+        """_builtin_ctor_parts of each of `tails`, the arms of one value, with
+        a bare `None` / `Some(..)` / `Ok(..)` / `Err(..)` a user enum declares
+        taken as the builtin's when another arm builds that builtin's family:
+        by its constructors, or by its type.  The other arm names the carrier
+        as a slot would (`if c then Some(3) else None` is an Option beside an
+        `enum FileKind` declaring `None`), ritz1's users_variant_wins.  An arm
+        of the user's enum, or no arm naming a family, leaves the name the
+        user's (LANGUAGE_SPEC §10 "Bare variants")."""
+        parts = [self._builtin_ctor_parts(tail) for tail in tails]
+        users = [self._users_carrier_parts(tail) if part is None else None
+                 for tail, part in zip(tails, parts)]
+        families = {self._BUILTIN_CTORS[p[0]][0] for p in parts if p is not None}
+        for tail, part, user in zip(tails, parts, users):
+            if part is None and user is None:
+                ty = self._infer_ritz_type(tail)
+                if isinstance(ty, rast.NamedType):
+                    families.add(ty.name.split('$', 1)[0])
+        if len(families) != 1:
+            return parts
+        family = families.pop()
+        return [user if user is not None and self._BUILTIN_CTORS[user[0]][0] == family else part
+                for part, user in zip(parts, users)]
+
+    def _users_carrier_parts(self, expr: rast.Expr) -> Optional[tuple]:
+        """(name, payload or None) of a bare builtin constructor's name that
+        a user enum declares, else None."""
+        parts = _carrier_name_parts(expr)
+        if parts is None or not self.variant_declarers.get(parts[0]):
             return None
-        return name, payload
+        return parts
 
     def _untyped_ctor_type(self, value: rast.Expr) -> Optional[rast.NamedType]:
         """The enum an untyped `let` / `var` bound to builtin constructors binds.
@@ -286,7 +327,7 @@ class PatternEmitter:
         type argument when neither of the first two rules does.
         """
         tails = list(value_tails(value))
-        parts = [self._builtin_ctor_parts(tail) for tail in tails]
+        parts = self._carrier_arm_parts(tails)
         if any(p is None for p in parts):
             return self._known_tail_type(tails, parts)
         base = self._BUILTIN_CTORS[parts[0][0]][0]
@@ -302,6 +343,8 @@ class PatternEmitter:
         type_args: List[Optional[rast.Type]] = [None] * (2 if base == 'Result' else 1)
         for tail, (name, _) in zip(tails, parts):
             slot = self._BUILTIN_CTORS[name][1]
+            if slot is None or self.variant_declarers.get(name):
+                continue   # no payload, or a user's name the other arms made the builtin's
             ty = self._bare_ctor_type(tail)
             if ty is None:
                 return None
