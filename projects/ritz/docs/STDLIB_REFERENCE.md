@@ -3888,7 +3888,9 @@ pub enum Errno
     IsDir           # EISDIR 21
     Inval           # EINVAL 22
     NotTy           # ENOTTY 25
+    FBig            # EFBIG 27
     NoSpc           # ENOSPC 28
+    RoFs            # EROFS 30
     Pipe            # EPIPE 32
     NameTooLong     # ENAMETOOLONG 36
     NoSys           # ENOSYS 38

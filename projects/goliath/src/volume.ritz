@@ -81,6 +81,11 @@ const NAMES_K1: u64 = 0x564F4C554D453031
 
 const SLASH: u8 = 47
 
+# Bytes the intent log may buffer before the open group is due to commit:
+# a logged write's bytes stay in memory until a sync or a commit, so this
+# bounds what a long write costs.
+pub const LOG_LIMIT: i64 = 16 * 1024 * 1024
+
 # Directory entries asked of the tree at a time.
 const PAGE_ENTRIES: i64 = 64
 
@@ -285,6 +290,15 @@ struct SplitPath
     dir: StrView
     leaf: StrView
 
+# A directory being listed (Volume.entries_page).
+pub struct DirHandle
+    ino: u64
+
+# A page of a directory's entries and the cookie of the next page.
+pub struct EntriesPage
+    entries: Vec<VolumeEntry>
+    next: Option<u64>
+
 # An open regular file: reads through it keep working after its last name
 # goes, and the reaper leaves the file until the last handle is closed.
 pub struct FileHandle
@@ -294,10 +308,13 @@ pub struct FileHandle
 # none survives a crash or an unmount, so a mount reaps every orphan.
 struct OpenFiles
     counts: HashMapI64
+    inos: Vec<u64>              # the inodes `counts` holds, to list them
 
 impl OpenFiles
     fn take(self: @&OpenFiles, ino: u64)
         let n: i64 = self.counts.get(ino as i64).unwrap_or(0)
+        if n == 0
+            self.inos.push(ino)
         self.counts.insert(ino as i64, n + 1)
 
     # Drop one handle on `ino`; false when none is open.
@@ -307,6 +324,10 @@ impl OpenFiles
             None => return false
         if n == 1
             self.counts.remove(ino as i64)
+            for i in 0..self.inos.len()
+                if self.inos[i] == ino
+                    self.inos.remove_at(i)
+                    break
         else
             self.counts.insert(ino as i64, n - 1)
         true
@@ -405,7 +426,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
             next_ino: ROOT_INO + 1,
             newest_ns: 0,
             records: RecordSize.standard(),
-            open: OpenFiles { counts: hashmap_i64_new() },
+            open: OpenFiles { counts: hashmap_i64_new(), inos: vec_new<u64>() },
             log: log,
             logged: logged,
             replayed: replayed,
@@ -505,9 +526,12 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
 
     # True when the open group should commit: it holds a change and is
     # `age_ns` old past the group interval, or its changes passed the dirty
-    # limit (goliath.txg GROUP_INTERVAL_NS, DIRTY_LIMIT).
+    # limit (goliath.txg GROUP_INTERVAL_NS, DIRTY_LIMIT), or the intent log
+    # buffers LOG_LIMIT bytes of them.
     pub fn close_due(self: @Volume<D, A>, age_ns: i64) -> bool
-        self.g.close_due(age_ns)
+        if self.g.close_due(age_ns)
+            return true
+        self.logged and self.log.pending_bytes() >= LOG_LIMIT
 
     # The operations the log replayed when the volume opened.
     pub fn replayed(self: @Volume<D, A>) -> i64
@@ -587,6 +611,96 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     # last one closed lets the reaper take a file whose names are gone.
     pub fn close_file(self: @&Volume<D, A>, h: FileHandle) -> Result<(), VolumeError>
         if self.open.give_back(h.ino) then Ok(()) else Err(VolumeError.NotOpen)
+
+    # Write `data` into the file `h` holds at `off`, growing it past its
+    # end; a gap before `off` reads as zeros. Its mtime becomes `now`.
+    # NotOpen once no handle on the file is open; TooLarge past the largest
+    # file, changing nothing.
+    pub fn write_at(
+        self: @&Volume<D, A>,
+        h: @FileHandle,
+        off: u64,
+        data: [u8],
+        now: i64,
+    ) -> Result<(), VolumeError>
+        if not self.open.holds(h.ino)
+            return Err(VolumeError.NotOpen)
+        let at: Stamp = self.stamp(now)
+        let records: RecordSize = self.records
+        self.run(LogOp.Write(Written { ino: h.ino, offset: off, records: records, at: at, data: data }))
+
+    # Make the file `h` holds `size` bytes long: cut, or grown with zeros.
+    # Its mtime becomes `now`. NotOpen once no handle on the file is open.
+    pub fn truncate(self: @&Volume<D, A>, h: @FileHandle, size: u64, now: i64) -> Result<(), VolumeError>
+        if not self.open.holds(h.ino)
+            return Err(VolumeError.NotOpen)
+        let at: Stamp = self.stamp(now)
+        let records: RecordSize = self.records
+        self.run(LogOp.Truncate(Resized { ino: h.ino, size: size, records: records, at: at }))
+
+    # A second handle on the file `h` holds: a dup across processes. Each is
+    # closed on its own. NotOpen once no handle on the file is open.
+    pub fn hold(self: @&Volume<D, A>, h: @FileHandle) -> Result<FileHandle, VolumeError>
+        if not self.open.holds(h.ino)
+            return Err(VolumeError.NotOpen)
+        self.open.take(h.ino)
+        Ok(FileHandle { ino: h.ino })
+
+    # One handle for each handle open on the volume: what a reopen of the
+    # pool hands to the volume that replaces this one (adopt_handles).
+    pub fn open_handles(self: @Volume<D, A>) -> Vec<FileHandle>
+        var out: Vec<FileHandle> = vec_new<FileHandle>()
+        for i in 0..self.open.inos.len()
+            let ino: u64 = self.open.inos[i]
+            let n: i64 = self.open.counts.get(ino as i64).unwrap_or(0)
+            for _ in 0..n
+                out.push(FileHandle { ino: ino })
+        out
+
+    # Hold `handles` open here, opened on an earlier volume of this pool:
+    # each keeps its file from the reaper and keeps reading and writing it,
+    # as long as the file is in this volume's tree.
+    pub fn adopt_handles(self: @&Volume<D, A>, handles: @Vec<FileHandle>)
+        for i in 0..handles.len()
+            self.open.take(handles[i].ino)
+
+    # Set the permission bits of the file `h` holds (fchmod(2)), stamping
+    # its change time with `now`. NotOpen once no handle on it is open.
+    pub fn set_mode_handle(self: @&Volume<D, A>, h: @FileHandle, mode: u32, now: i64) -> Result<(), VolumeError>
+        if not self.open.holds(h.ino)
+            return Err(VolumeError.NotOpen)
+        let op: LogOp = self.mode_op(h.ino, mode, self.stamp(now))?
+        self.run(op)
+
+    # What the file `h` holds is now, its last name gone or not.
+    pub fn stat_handle(self: @&Volume<D, A>, h: @FileHandle) -> Result<VolumeStat, VolumeError>
+        self.unlocked()?
+        if not self.open.holds(h.ino)
+            return Err(VolumeError.NotOpen)
+        self.stat_ino(h.ino)
+
+    # The directory at `path`, to list a page at a time.
+    pub fn open_dir(self: @&Volume<D, A>, path: StrView) -> Result<DirHandle, VolumeError>
+        let found: Child = self.resolve(path)?
+        match found.kind
+            Directory => Ok(DirHandle { ino: found.ino })
+            File | Symlink => Err(VolumeError.NotADirectory)
+
+    # Up to `max` entries of the directory `d` names, each with its stat,
+    # from the cookie `from` (0 for the first), and the cookie of the page
+    # after, None after the last. NotFound once the directory is removed.
+    pub fn entries_page(
+        self: @&Volume<D, A>,
+        d: @DirHandle,
+        from: u64,
+        max: i64,
+    ) -> Result<EntriesPage, VolumeError>
+        self.unlocked()?
+        let page: DirPage = via_dir<DirPage>(readdir(@&self.g, d.ino, from, max))?
+        var out: Vec<VolumeEntry> = vec_new<VolumeEntry>()
+        for i in 0..page.entries.len()
+            out.push(VolumeEntry { name: page.entries[i].name.clone(), stat: self.stat_ino(page.entries[i].ino)? })
+        Ok(EntriesPage { entries: out, next: page.next })
 
     # True while the dataset's key is not loaded.
     pub fn is_locked(self: @Volume<D, A>) -> bool

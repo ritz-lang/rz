@@ -1,58 +1,60 @@
-# The persistent subtree: one writer, plain and durable commits
+# The persistent tree: /var and /home, served from the pool on the storage
+# device
 #
-# fs/REPLACEMENT.md is the design. /var lives only in the persistent
-# subtree's namespace (kfs's g_kfs_pns), and this module is everything that
-# changes it or writes it to the storage device:
+# docs/PERSISTENT_TREE.md is the design. The pool's Goliath 2 volume
+# (fs/g2.ritz) is the only copy of the tree: every read, listing and stat
+# of a persistent path asks the volume, and every change is made to the
+# volume's open group and its intent log. What the tree costs in RAM is the
+# volume's: a node budget for its tree and the log's buffer, not the files.
 #
-#   * the volume: every change to the subtree's RAM namespace is made to the
-#     Goliath 2 volume on the storage device too (fs/g2.ritz), in the
-#     volume's open group and its intent log; a sync (fsync) writes the log
-#     and a save is that group's commit. A change the volume
-#     refuses after the namespace took it leaves the two apart: the subtree is
-#     then `diverged`: it serves from RAM, mirrors nothing, and the next save
-#     opens the pool again at its last committed state and rewrites it from
-#     the namespace, so the disk holds that state or the new one, never a
-#     mixture.
-#   * the save gate: one caller at a time changes the subtree or saves it.
-#     A storage driver that parks its caller mid-request lets another
-#     process run, and that one must not write the slot being written or
-#     change the tree being serialized. A caller that finds the gate held
-#     parks (SaveGate.park) until the holder releases it.
-#   * plain commits: a file or directory is published at once and the save
-#     is owed (`pending`) until one succeeds. Persist.save_later debounces
-#     it: a burst of commits costs one save per window.
-#   * removes (unlink, rmdir): a plain commit of the entry's absence.
-#   * durable commits, an O_SYNC fd's last close: prepare (fork the tree and
-#     commit the file into the fork), persist (write the file to the volume
-#     and sync the log), publish (adopt the fork). A failure before the
-#     publish drops the fork: the file is old in RAM and on disk. After it,
-#     new in both.
+#   * the save gate: one caller at a time uses the volume. A storage driver
+#     that parks its caller mid-request lets another process run, and that
+#     one must not reach the tree a read is walking or a commit is writing.
+#     A caller that finds the gate held parks (SaveGate.park) until the
+#     holder releases it.
+#   * changes are published at once (any later read sees them) and the
+#     save, the group's commit, is owed (`pending`) until one succeeds.
+#     Persist.save_later debounces it: a burst of changes costs one commit
+#     per window, sooner when the group passes its dirty or log limit.
+#   * a sync (fsync, an O_SYNC write) writes the intent log and flushes:
+#     every change so far survives a crash.
+#   * a commit that fails leaves the volume unusable until it is opened
+#     again from the device: the next caller reopens it at its last
+#     committed state with its log replayed (on the Persist's `deep`
+#     stack), losing the changes since the last commit or sync. Handles
+#     opened before the reopen are refused (EBADF).
 #
-# What an open decides (when O_CREAT creates, the mode a deferred create
-# gives) is fs/open_plan.ritz.
+# The runtime tree's own changes (fs/kfs.ritz) share this module's checks:
+# remove_entry, rename_entry, link_entry, symlink_entry and
+# set_modified_entry act on a goliath Namespace.
 #
 # Pure (goliath and Errno only), so test/test_persist.ritz runs it against
-# a RAM disk; fs/kfs.ritz binds it to the kernel's device, clock and wait
+# a RAM disk; fs/kfs.ritz binds it to the kernel's device, clocks and wait
 # queue.
 
 import serial { StrView }
-import ritzlib.span { Span }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from }
 import ritzlib.result
 import ritzlib.option
 import syscall.errno { Errno }
 import fs.open_plan { WriteMode }
 import goliath.namespace {
-    Namespace, NsStat, namespace_exists, namespace_chmod, namespace_stat, namespace_read,
-    namespace_write_at, namespace_write_mode, namespace_mkdir, namespace_mkdir_mode,
-    namespace_delete, namespace_fork, namespace_adopt, namespace_drop, namespace_link,
-    namespace_copy_entry, namespace_move_dir, namespace_symlink
+    Namespace, NsStat, namespace_stat, namespace_read, namespace_write_at, namespace_delete,
+    namespace_link, namespace_copy_entry, namespace_move_dir, namespace_symlink
 }
 import goliath.error { ErrorCode }
-import goliath.volume { VolumeError }
+import goliath.names { NameError }
+import goliath.volume {
+    VolumeError, VolumeStat, VolumeEntry, VolumeLink, FileHandle, DirHandle, EntriesPage
+}
+import goliath.inode { InodeKind }
 import fs.g2 { KernelVolume, g2_open, g2_bytes_written }
 import goliath.block_store { BlockDevice }
-import goliath.import_g1 { replace_from_namespace }
-import goliath.txg { Committed }
+import goliath.txg { Committed, NODES_UNBOUNDED }
+import ritzlib.fmt.digits { fmt_u64_into }
+import ritzlib.gvec { vec_zeroed }
 
 # The ErrorCode as a Result (kfs's runtime-tree writes use it too)
 pub fn persist_checked(code: ErrorCode) -> Result<(), Errno>
@@ -77,18 +79,62 @@ pub fn kfs_errno(code: ErrorCode) -> i32
         Ok(_) => 0
         Err(e) => e as i32
 
+# The Errno a refused volume operation reports.
+pub fn volume_errno(why: VolumeError) -> Errno
+    match why
+        VolumeError.BadPath => Errno.Inval
+        VolumeError.Name(n) =>
+            match n
+                NameError.TooLong => Errno.NameTooLong
+                _ => Errno.Inval
+        VolumeError.NotFound => Errno.NoEnt
+        VolumeError.Exists => Errno.Exist
+        VolumeError.NotEmpty => Errno.NotEmpty
+        VolumeError.NotADirectory => Errno.NotDir
+        VolumeError.IsADirectory => Errno.IsDir
+        VolumeError.NotAFile => Errno.Inval
+        VolumeError.NotALink => Errno.Inval
+        VolumeError.Loop => Errno.Loop
+        VolumeError.Full => Errno.NoSpc
+        VolumeError.TooManyLinks => Errno.MLink
+        VolumeError.TooLarge => Errno.FBig
+        VolumeError.NoSpace => Errno.NoSpc
+        VolumeError.Io => Errno.Io
+        VolumeError.NotOpen => Errno.BadF
+        VolumeError.ReadOnly => Errno.RoFs
+        VolumeError.Damaged(_) => Errno.Io
+        VolumeError.Locked => Errno.Io
+        VolumeError.WrongKey => Errno.Inval
+        VolumeError.NoKey => Errno.Inval
+        VolumeError.Keyed => Errno.Inval
+        VolumeError.KeyLoaded => Errno.Inval
+        VolumeError.LogUnsealed => Errno.Io
+
+# A change's outcome on `p`: on Ok the commit is owed.
+fn changed<T>(p: @&Persist, r: Result<T, VolumeError>) -> Result<T, Errno>
+    match r
+        Ok(v) =>
+            p.pending = true
+            Ok(v)
+        Err(why) => Err(volume_errno(why))
+
+fn checked<T>(r: Result<T, VolumeError>) -> Result<T, Errno>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(volume_errno(why))
+
 # ============================================================================
 # The save gate
 # ============================================================================
 #
-# The kernel is not preemptible and only the BSP runs processes
+# The kernel is not preemptible and only the BSP touches the pool
 # (SMP_USER.md §2), so `held` needs no atomic: between a caller's check and
 # its park nothing else runs. park() sleeps until a release may have
 # happened (the caller re-checks) and returns false when this caller can't
 # sleep at all (boot, an AP): it then gets EAGAIN rather than spin on a
 # holder that can't run. wake() is the release's: it makes parked callers
 # runnable. Whoever holds the gate when a power-off save comes waits for,
-# never beside, the power-off save (persist_flush_pending).
+# never beside, the power-off save (Persist.flush_pending).
 
 pub struct SaveGate
     held: bool
@@ -96,82 +142,71 @@ pub struct SaveGate
     park: fn() -> bool
     wake: fn()
 
-fn gate_enter(g: *SaveGate) -> Result<(), Errno>
-    while (*g).held
-        (*g).waits = (*g).waits + 1
-        let park: fn() -> bool = (*g).park
-        if not park()
-            return Err(Errno.Again)
-    (*g).held = true
-    Ok(())
+impl SaveGate
+    fn enter(self: @&SaveGate) -> Result<(), Errno>
+        while self.held
+            self.waits = self.waits + 1
+            let park: fn() -> bool = self.park
+            if not park()
+                return Err(Errno.Again)
+        self.held = true
+        Ok(())
 
-fn gate_leave(g: *SaveGate)
-    (*g).held = false
-    let wake: fn() = (*g).wake
-    wake()
+    fn leave(self: @&SaveGate)
+        self.held = false
+        let wake: fn() = self.wake
+        wake()
 
 # ============================================================================
-# The subtree
+# The tree
 # ============================================================================
 
 # What the saves that reached the storage device and returned Ok cost
 # (/sys/storage): how many, and the last one's duration and the pool bytes
 # it made durable: everything written since the save before it, the file
-# data a commit wrote as well as the save's own metadata.
+# data a change wrote as well as the save's own metadata.
 pub struct SaveStats
     saves: u64
     last_ns: u64
     last_bytes: u64
 
+# The pool's size and what is free in it, in bytes.
+pub struct PoolSpaceBytes
+    total: u64
+    free: u64
+
 pub struct Persist
-    ns: *Namespace              # the persistent subtree: its root is /var
-    vol: *KernelVolume          # its volume on the storage device; null without one
+    vol: *KernelVolume          # the pool's volume
     dev: *BlockDevice           # the device the volume is on, to open it again
-    diverged: bool              # the volume refused a change the namespace took
+    reopen_due: bool            # a commit failed: open the volume again first
     gate: SaveGate
-    pending: bool               # a commit is published but not yet saved
+    pending: bool               # a change is published but not yet committed
     saved_at: Option<u64>       # when the last save ended, Ok or not
-    clock: fn() -> u64          # ns on a monotonic clock
-    # Runs a recovery's body: the pool's reopen is deeper than a syscall
-    # stack holds, so kfs runs it on a stack of its own. Its Err is the
-    # save's, the body not run.
+    clock: fn() -> u64          # ns on a monotonic clock: save windows
+    files: fn() -> u64          # the file clock: each change's time, in ns
+    # Runs a reopen's body: the pool's open is deeper than a syscall stack
+    # holds, so kfs runs it on a stack of its own. Its Err is the caller's,
+    # the body not run.
     deep: fn(body: fn(@&Persist), p: @&Persist) -> Result<(), Errno>
     stats: SaveStats
     written_at_save: u64        # g2_bytes_written when the last save ended Ok
     sync_failures: u64          # syncs that failed, for each handle's SyncMark
+    shadows: u64                # the last shadow file's number (SHADOW_DIR)
+    node_budget: i64            # the volume's tree node budget, kept across a reopen
     # Fault injection (the fault-persist and fault-sync boot options):
-    # every commit, plain or durable, fails EIO before it changes anything;
-    # every save fails EIO before it writes.
+    # every change fails EIO before it changes anything; every save and
+    # sync fails EIO before it writes.
     fault_persist: bool
     fault_sync: bool
-
-pub fn persist_new(ns: *Namespace, vol: *KernelVolume, dev: *BlockDevice, gate: SaveGate,
-                   clock: fn() -> u64) -> Persist
-    Persist {
-        ns: ns,
-        vol: vol,
-        dev: dev,
-        diverged: false,
-        gate: gate,
-        pending: false,
-        saved_at: None,
-        clock: clock,
-        deep: run_here,
-        stats: SaveStats { saves: 0, last_ns: 0, last_bytes: 0 },
-        written_at_save: g2_bytes_written(),
-        sync_failures: 0,
-        fault_persist: false,
-        fault_sync: false
-    }
 
 # A Persist's `deep` until its owner gives it another: `body` on this stack.
 fn run_here(body: fn(@&Persist), p: @&Persist) -> Result<(), Errno>
     body(p)
     Ok(())
 
-# One file's new contents: what a written fd's close commits. `path` is in
-# the subtree ("/x" for /var/x). `excl`: the commit creates the file and
-# fails EEXIST if it is there (a deferred O_CREAT | O_EXCL).
+# One file's whole new contents (kfs_persist_write, an O_SYNC create, the
+# boot count). `excl`: the write creates the file and fails EEXIST if it is
+# there.
 pub struct FileCommit
     path: StrView
     data: Span<u8>
@@ -179,67 +214,223 @@ pub struct FileCommit
     mtime: u64
     excl: bool
 
-fn write_file(ns: *Namespace, c: @FileCommit) -> Result<(), Errno>
-    if c.excl and namespace_exists(ns, c.path)
-        return Err(Errno.Exist)
-    match c.mode
-        Keep => persist_checked(namespace_write_at(ns, c.path, @c.data, c.mtime))
-        Set(mode) => persist_checked(namespace_write_mode(ns, c.path, @c.data, mode, c.mtime))
-
-# Commit the volume's open group, under the gate.
-fn save_held(p: *Persist) -> Result<(), Errno>
-    let vol: *KernelVolume = (*p).vol
-    if vol == 0 as *KernelVolume
-        return Err(Errno.NoDev)
-    if (*p).fault_sync
-        return Err(Errno.Io)
-    recover(p)?
-    let clock: fn() -> u64 = p.clock
-    let began: u64 = clock()
-    let saved: Result<Committed, VolumeError> = (*vol).v.commit()
-    let ended: u64 = clock()
-    p.saved_at = Some(ended)
-    match saved
-        Ok(_) => pass
-        Err(why) =>
-            p.diverged = true
-            return Err(volume_errno(why))
-    let written: u64 = g2_bytes_written()
-    p.stats = SaveStats {
-        saves: p.stats.saves + 1,
-        last_ns: elapsed(ended, began),
-        last_bytes: written - p.written_at_save
-    }
-    p.written_at_save = written
-    Ok(())
-
-# Make every change so far durable, under the gate: one log write and flush,
-# or a save when the subtree has diverged (its volume is rewritten from the
-# namespace first). A failure counts against every handle's SyncMark.
-fn sync_held(p: @&Persist) -> Result<(), Errno>
-    let vol: *KernelVolume = p.vol
-    if vol == 0 as *KernelVolume
-        return Err(Errno.NoDev)
-    var r: Result<(), Errno> = Err(Errno.Io)
-    if p.diverged
-        r = save_held(p)
-        if r.is_ok()
-            p.pending = false
-    else if not p.fault_sync
-        r = match vol.v.sync()
-            Ok(_) => Ok(())
-            Err(why) => Err(volume_errno(why))
-    if r.is_err()
-        p.sync_failures += 1
-    r
-
 # What one open handle has heard of failed syncs. A sync that fails is
 # reported at the next fsync of every handle open when it failed, so none
 # reports success first; a handle opened after it hears only of later ones.
 pub struct SyncMark
     seen: u64
 
+# What a remove may take
+pub enum RemoveKind
+    File        # unlink: a file; IsDir for a directory
+    Dir         # rmdir: an empty directory; NotDir for a file
+
+# mkdir's permission bits when the caller gives none.
+const MKDIR_MODE: u32 = 493
+
+# Where a truncating open's new contents are written until its close moves
+# them over the path: a directory at the pool's root, beside /var and
+# /home, which no user path reaches. Emptied at every mount.
+pub const SHADOW_DIR: StrView = "/.kfs-shadow"
+pub const SHADOW_NAME: StrView = ".kfs-shadow"
+
+# Bytes copied at a time when a shadow is written through a file's inode.
+const COPY_PIECE: i64 = 65536
+
+# A truncating open's shadow file: its number under SHADOW_DIR and the
+# handle its writes go to.
+pub struct Shadow
+    id: u64
+    h: FileHandle
+
+# How Persist.publish puts a shadow in place.
+pub struct PublishAs
+    durable: bool               # synced before and after the move: an O_SYNC fd's
+    keep: bool                  # a handle on the published file comes back
+    excl: bool                  # a file already at the path is Exist
+
+# The path of shadow `id`, in `buf`.
+fn shadow_path(id: u64, buf: @&[40]u8) -> StrView
+    var digits: [20]u8
+    let n: StrView = fmt_u64_into(@digits, id)
+    var len: i64 = 0
+    for i in 0..SHADOW_DIR.len()
+        buf[len] = SHADOW_DIR.get(i)
+        len += 1
+    buf[len] = '/'
+    len += 1
+    for i in 0..n.len()
+        buf[len] = n.get(i)
+        len += 1
+    StrView { ptr: @buf[0], len: len }
+
+# The ns from `since` to `now`; 0 for a `since` the clock has not reached
+fn elapsed(now: u64, since: u64) -> u64
+    if now > since then now - since else 0
+
+# The tree on `vol`, on the device `dev`. `clock` times the save windows;
+# `files` stamps each change.
+pub fn persist_new(vol: *KernelVolume, dev: *BlockDevice, gate: SaveGate, clock: fn() -> u64,
+                   files: fn() -> u64) -> Persist
+    Persist {
+        vol: vol,
+        dev: dev,
+        reopen_due: false,
+        gate: gate,
+        pending: false,
+        saved_at: None,
+        clock: clock,
+        files: files,
+        deep: run_here,
+        stats: SaveStats { saves: 0, last_ns: 0, last_bytes: 0 },
+        written_at_save: g2_bytes_written(),
+        sync_failures: 0,
+        shadows: 0,
+        node_budget: NODES_UNBOUNDED,
+        fault_persist: false,
+        fault_sync: false
+    }
+
+# A reopen's body: the volume opened again from the device, its log
+# replayed, holding the handles the old one held and under its node
+# budget; `reopen_due` stays set when it does not open.
+fn reopen(p: @&Persist)
+    let now: i64 = p.now()
+    let handles: Vec<FileHandle> = p.vol.v.open_handles()
+    match g2_open(p.dev, now)
+        Ok(fresh) =>
+            var opened: KernelVolume = fresh
+            opened.v.adopt_handles(@handles)
+            opened.v.groups().set_node_budget(p.node_budget)
+            # Stored through a borrow, so the volume it replaces is dropped
+            # with what it buffered: a store through `vol` drops nothing.
+            let live: @&KernelVolume = @&*p.vol
+            *live = opened
+            p.reopen_due = false
+        Err(_) => pass
+
 impl Persist
+    # The file clock's reading: a change's time.
+    fn now(self: @Persist) -> i64
+        let files: fn() -> u64 = self.files
+        files() as i64
+
+    # The volume, usable: reopened first when a commit failed. NoDev
+    # without one. The caller holds the gate.
+    fn volume(self: @&Persist) -> Result<*KernelVolume, Errno>
+        if self.vol == 0 as *KernelVolume
+            return Err(Errno.NoDev)
+        if self.reopen_due
+            let deep = self.deep
+            deep(reopen, self)?
+            if self.reopen_due
+                return Err(Errno.Io)
+        Ok(self.vol)
+
+    # The volume for a change: Io under fault-persist, before anything
+    # changes. The caller holds the gate.
+    fn for_change(self: @&Persist) -> Result<*KernelVolume, Errno>
+        if self.fault_persist
+            return Err(Errno.Io)
+        self.volume()
+
+    # ------------------------------------------------------------------
+    # Saves and syncs
+    # ------------------------------------------------------------------
+
+    # Commit the volume's open group. The caller holds the gate.
+    fn save_held(self: @&Persist) -> Result<(), Errno>
+        if self.fault_sync
+            return Err(Errno.Io)
+        let vol: *KernelVolume = self.volume()?
+        let clock: fn() -> u64 = self.clock
+        let began: u64 = clock()
+        let saved: Result<Committed, VolumeError> = vol.v.commit()
+        let ended: u64 = clock()
+        self.saved_at = Some(ended)
+        match saved
+            Ok(_) => pass
+            Err(why) =>
+                self.reopen_due = true
+                return Err(volume_errno(why))
+        let written: u64 = g2_bytes_written()
+        self.stats = SaveStats {
+            saves: self.stats.saves + 1,
+            last_ns: elapsed(ended, began),
+            last_bytes: written - self.written_at_save
+        }
+        self.written_at_save = written
+        self.pending = false
+        Ok(())
+
+    # Make every change so far durable: one log write and flush. A failure
+    # counts against every handle's SyncMark. The caller holds the gate.
+    fn sync_held(self: @&Persist) -> Result<(), Errno>
+        var r: Result<(), Errno> = Err(Errno.Io)
+        if not self.fault_sync
+            r = match self.volume()
+                Ok(vol) => checked<()>(vol.v.sync())
+                Err(e) => Err(e)
+        if r.is_err()
+            self.sync_failures += 1
+        r
+
+    # Commit the open group now (Sync, the boot count). A failed save
+    # leaves `pending` set: a later save commits what this one didn't.
+    pub fn save(self: @&Persist) -> Result<(), Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        self.save_held()
+
+    # Whether the open group should commit whatever the window: past its
+    # dirty limit, or its log holds LOG_LIMIT bytes.
+    fn group_full(self: @Persist) -> bool
+        if self.vol == 0 as *KernelVolume or self.reopen_due
+            return false
+        self.vol.v.close_due(0)
+
+    # Whether a save is owed and `window_ns` has passed since the last save
+    # ended, or the group is full. A lone change after a quiet spell is due
+    # at once; a burst of them is due once per window however long each
+    # save takes, and a failing disk is not retried faster than that either.
+    fn save_due(self: @Persist, window_ns: u64) -> bool
+        if not self.pending
+            return false
+        if self.group_full()
+            return true
+        match self.saved_at
+            Some(at) =>
+                let clock: fn() -> u64 = self.clock
+                elapsed(clock(), at) >= window_ns
+            None => true
+
+    # Save if a change is owed one and its window has passed (save_due):
+    # what a written file's close, a process's exit and each piece of a
+    # long write call, so a build's changes cost a commit per window, not
+    # one each, and a long write's log never passes LOG_LIMIT by more than a
+    # piece. A save still owed after the burst is made by the next of these
+    # past the window, by Sync, or by the power-off (flush_pending).
+    pub fn save_later(self: @&Persist, window_ns: u64) -> Result<(), Errno>
+        if not self.save_due(window_ns)
+            return Ok(())
+        self.gate.enter()?
+        defer self.gate.leave()
+        # A save the gate's holder made may have paid what was owed
+        if not self.save_due(window_ns)
+            return Ok(())
+        self.save_held()
+
+    # Save if a change is owed one: the power-off and init's exit save. It
+    # takes the gate like any save, so if a parked caller holds it, this
+    # waits for that caller to finish and then decides; it never skips a
+    # pending change and never writes beside another save.
+    pub fn flush_pending(self: @&Persist) -> Result<(), Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        if not self.pending
+            return Ok(())
+        self.save_held()
+
     # The mark a handle opened now starts with.
     pub fn sync_mark(self: @Persist) -> SyncMark
         SyncMark { seen: self.sync_failures }
@@ -248,258 +439,413 @@ impl Persist
     # log flush, shared by every change since the last one), then EIO if a
     # sync failed since the handle last heard, whether or not this one did.
     pub fn fsync(self: @&Persist, mark: @&SyncMark) -> Result<(), Errno>
-        gate_enter(@self.gate)?
-        let r: Result<(), Errno> = sync_held(self)
-        gate_leave(@self.gate)
+        self.gate.enter()?
+        let r: Result<(), Errno> = self.sync_held()
+        self.gate.leave()
         if mark.seen != self.sync_failures
             mark.seen = self.sync_failures
             if r.is_ok()
                 return Err(Errno.Io)
         r
 
-# Bring a diverged subtree's volume back in step with the namespace: the pool
-# opened again at its last committed state, then made to hold exactly the
-# namespace and committed, on the Persist's `deep` stack. Err leaves the
-# subtree diverged for the next try.
-fn recover(p: *Persist) -> Result<(), Errno>
-    if not (*p).diverged
-        return Ok(())
-    let deep = p.deep
-    deep(reopen, @&*p)?
-    if p.diverged
-        return Err(Errno.Io)
-    Ok(())
+    # ------------------------------------------------------------------
+    # Whole files and handles
+    # ------------------------------------------------------------------
 
-# recover's body: clears `diverged` when the volume holds the namespace.
-fn reopen(p: @&Persist)
-    let vol: *KernelVolume = p.vol
-    match g2_open(p.dev, stamp(p))
-        Ok(fresh) =>
-            # Stored through a borrow, so the volume it replaces is dropped
-            # with the log it buffered: a store through `vol` drops nothing.
-            let live: @&KernelVolume = @&*vol
-            *live = fresh
-        Err(_) => return
-    match replace_from_namespace(p.ns, @&vol.v)
-        Ok(_) => p.diverged = false
-        Err(_) => pass
+    # Make `c.data` the contents of `c.path`, creating it (mode Set, else
+    # 0644) if it is not there; `c.excl` refuses an existing file (Exist).
+    # Published now, the commit owed.
+    pub fn write_file(self: @&Persist, c: @FileCommit) -> Result<(), Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.for_change()?
+        let mode: Option<u32> = match c.mode
+            Keep => None
+            Set(m) => Some(m)
+        changed<()>(self, vol.v.write(c.path, c.data[0..c.data.len], mode, c.excl, c.mtime as i64))
 
-# The Errno a refused volume operation reports.
-fn volume_errno(why: VolumeError) -> Errno
-    match why
-        VolumeError.NoSpace => Errno.NoSpc
-        VolumeError.TooLarge => Errno.NoSpc
-        VolumeError.ReadOnly => Errno.RoFs
-        _ => Errno.Io
+    # The durable whole-file write: write_file, then a sync, so on Ok the
+    # file survives a crash. On a failed sync the file is published but not
+    # known to be on the device; the error says so.
+    pub fn write_file_durable(self: @&Persist, c: @FileCommit) -> Result<(), Errno>
+        self.write_file(c)?
+        self.gate.enter()?
+        defer self.gate.leave()
+        self.sync_held()
 
-# What a change did to the volume, as the caller's result. A refusal leaves
-# the subtree diverged.
-fn mirrored(p: *Persist, r: Result<(), VolumeError>) -> Result<(), Errno>
-    match r
-        Ok(_) => Ok(())
-        Err(why) =>
-            p.diverged = true
-            Err(volume_errno(why))
+    # An empty file at `path` with permission bits `mode`, unless one is
+    # there: Ok and nothing changed then, or Exist with `excl`. IsDir for a
+    # directory.
+    pub fn create(self: @&Persist, path: StrView, mode: u32, excl: bool) -> Result<(), Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.volume()?
+        match vol.v.stat(path)
+            Ok(st) =>
+                if excl
+                    return Err(Errno.Exist)
+                match st.kind
+                    Directory => return Err(Errno.IsDir)
+                    File | Symlink => return Ok(())
+            Err(why) =>
+                match why
+                    VolumeError.NotFound => pass
+                    _ => return Err(volume_errno(why))
+        let writable: *KernelVolume = self.for_change()?
+        let empty: Vec<u8> = vec_new<u8>()
+        changed<()>(self, writable.v.write(path, empty[0..0], Some(mode), true, self.now()))
 
-# The volume a change is mirrored to: null without a storage device, or once
-# the subtree has diverged.
-fn volume_of(p: *Persist) -> *KernelVolume
-    if (*p).diverged
-        return 0 as *KernelVolume
-    (*p).vol
+    # A handle on the regular file at `path`: IsDir for a directory, Inval
+    # for a link (the caller resolves links first).
+    pub fn open(self: @&Persist, path: StrView) -> Result<FileHandle, Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.volume()?
+        checked<FileHandle>(vol.v.open_file(path))
 
-# The time a volume change is stamped with, in ns.
-fn stamp(p: *Persist) -> i64
-    let clock: fn() -> u64 = p.clock
-    clock() as i64
+    # A second handle on the file `h` holds (a dup into another process).
+    pub fn hold(self: @&Persist, h: @FileHandle) -> Result<FileHandle, Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.volume()?
+        checked<FileHandle>(vol.v.hold(h))
 
-# A file's names in the subtree are hard links of one inode on the pool, so
-# a change through any one of them is mirrored once, to the inode.
-fn mirror_file(p: *Persist, c: @FileCommit) -> Result<(), Errno>
-    let vol: *KernelVolume = volume_of(p)
-    if vol == 0 as *KernelVolume
-        return Ok(())
-    let mode: Option<u32> = match c.mode
-        Keep => None
-        Set(m) => Some(m)
-    mirrored(p, (*vol).v.write(c.path, c.data[0..c.data.len], mode, false, c.mtime as i64))
+    # Give `h` back. A file whose last name went is reaped by a later
+    # commit once its last handle is closed.
+    pub fn close(self: @&Persist, h: FileHandle) -> Result<(), Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.volume()?
+        checked<()>(vol.v.close_file(h))
 
-fn mirror_mkdir(p: *Persist, path: StrView, mode: u32) -> Result<(), Errno>
-    let vol: *KernelVolume = volume_of(p)
-    if vol == 0 as *KernelVolume
-        return Ok(())
-    match (*vol).v.make_dir(path, mode, stamp(p))
-        Ok(_) => Ok(())
-        Err(why) =>
-            match why
-                VolumeError.Exists => Ok(())
-                _ => mirrored(p, Err(why))
+    # Copy the file's bytes from `off` into `out`: the count, short at the
+    # end of the file.
+    pub fn read_at(self: @&Persist, h: @FileHandle, off: u64, out: [u8]) -> Result<i64, Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.volume()?
+        checked<i64>(vol.v.read_at(h, off, out))
 
-fn mirror_remove(p: *Persist, path: StrView, kind: RemoveKind) -> Result<(), Errno>
-    let vol: *KernelVolume = volume_of(p)
-    if vol == 0 as *KernelVolume
-        return Ok(())
-    match kind
-        RemoveKind.File => mirrored(p, (*vol).v.remove(path, stamp(p)))
-        RemoveKind.Dir => mirrored(p, (*vol).v.remove_dir(path, stamp(p)))
+    # Write `data` into the file at `off`, published now, the commit owed.
+    pub fn write_at(self: @&Persist, h: @FileHandle, off: u64, data: [u8]) -> Result<(), Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.for_change()?
+        changed<()>(self, vol.v.write_at(h, off, data, self.now()))
 
-fn mirror_rename(p: *Persist, from: StrView, to: StrView) -> Result<(), Errno>
-    let vol: *KernelVolume = volume_of(p)
-    if vol == 0 as *KernelVolume
-        return Ok(())
-    mirrored(p, (*vol).v.move_to(from, to, stamp(p)))
+    # Cut the file to `size` bytes, or grow it with zeros.
+    pub fn truncate(self: @&Persist, h: @FileHandle, size: u64) -> Result<(), Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.for_change()?
+        changed<()>(self, vol.v.truncate(h, size, self.now()))
 
-# `to`, which the namespace has just made a second name of the file or link
-# at `from`, as a second name of its inode on the pool.
-fn mirror_link(p: *Persist, from: StrView, to: StrView) -> Result<(), Errno>
-    let vol: *KernelVolume = volume_of(p)
-    if vol == 0 as *KernelVolume
-        return Ok(())
-    mirrored(p, vol.v.hard_link(from, to, stamp(p)))
+    # What the file `h` holds is now.
+    pub fn stat_handle(self: @&Persist, h: @FileHandle) -> Result<VolumeStat, Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.volume()?
+        checked<VolumeStat>(vol.v.stat_handle(h))
 
-fn mirror_symlink(p: *Persist, path: StrView, target: StrView, modified: u64) -> Result<(), Errno>
-    let vol: *KernelVolume = volume_of(p)
-    if vol == 0 as *KernelVolume
-        return Ok(())
-    mirrored(p, (*vol).v.make_symlink(path, target, modified as i64))
+    # fchmod(2) of the file `h` holds.
+    pub fn chmod_handle(self: @&Persist, h: @FileHandle, mode: u32) -> Result<(), Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.for_change()?
+        changed<()>(self, vol.v.set_mode_handle(h, mode, self.now()))
 
-fn mirror_modified(p: *Persist, path: StrView, modified: u64) -> Result<(), Errno>
-    let vol: *KernelVolume = volume_of(p)
-    if vol == 0 as *KernelVolume
-        return Ok(())
-    mirrored(p, (*vol).v.set_mtime(path, modified as i64))
+    # ------------------------------------------------------------------
+    # Shadows: a truncating open's replacement
+    # ------------------------------------------------------------------
 
-fn mirror_mode(p: *Persist, path: StrView, mode: u32) -> Result<(), Errno>
-    let vol: *KernelVolume = volume_of(p)
-    if vol == 0 as *KernelVolume
-        return Ok(())
-    mirrored(p, (*vol).v.set_mode(path, mode, stamp(p)))
+    # Empty SHADOW_DIR, making it if it is missing: what a crash left of
+    # truncating opens that never closed. At mount, before any open.
+    pub fn clear_shadows(self: @&Persist) -> Result<(), Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.volume()?
+        match vol.v.make_dir(SHADOW_DIR, MKDIR_MODE, self.now())
+            Ok(_) =>
+                self.pending = true
+                return Ok(())
+            Err(why) =>
+                match why
+                    VolumeError.Exists => pass
+                    _ => return Err(volume_errno(why))
+        let left: Vec<VolumeEntry> = checked<Vec<VolumeEntry>>(vol.v.entries(SHADOW_DIR))?
+        for i in 0..left.len()
+            var path: String = string_from(SHADOW_DIR)
+            path.push('/')
+            path.push_bytes(span_from_vec<u8>(@left[i].name))
+            changed<()>(self, vol.v.remove(path.as_view(), self.now()))?
+        Ok(())
 
-# Save the subtree. A failed save leaves `pending` as it was: every later
-# save writes what this one didn't.
-pub fn persist_save(p: *Persist) -> Result<(), Errno>
-    gate_enter(@(*p).gate)?
-    let r = save_held(p)
-    if r.is_ok()
-        (*p).pending = false
-    gate_leave(@(*p).gate)
-    r
+    # A new, empty shadow file with permission bits `mode`, open.
+    pub fn shadow_new(self: @&Persist, mode: u32) -> Result<Shadow, Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.for_change()?
+        self.shadows += 1
+        let id: u64 = self.shadows
+        var buf: [40]u8
+        let path: StrView = shadow_path(id, @&buf)
+        let empty: Vec<u8> = vec_new<u8>()
+        changed<()>(self, vol.v.write(path, empty[0..0], Some(mode), true, self.now()))?
+        let h: FileHandle = checked<FileHandle>(vol.v.open_file(path))?
+        Ok(Shadow { id: id, h: h })
 
-# Whether the volume's open group has passed its dirty limit, so its commit
-# is due whatever the window: what the log buffers is bounded by it.
-fn group_full(p: @Persist) -> bool
-    let vol: *KernelVolume = p.vol
-    if p.diverged or vol == 0 as *KernelVolume
-        return false
-    (*vol).v.close_due(0)
+    # Give the shadow up: its handle closed and its file removed.
+    pub fn shadow_drop(self: @&Persist, s: Shadow) -> Result<(), Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.volume()?
+        var buf: [40]u8
+        let path: StrView = shadow_path(s.id, @&buf)
+        let closed: Result<(), Errno> = checked<()>(vol.v.close_file(s.h))
+        changed<()>(self, vol.v.remove(path, self.now()))?
+        closed
 
-# The ns from `since` to `now`; 0 for a `since` the clock has not reached
-fn elapsed(now: u64, since: u64) -> u64
-    if now > since then now - since else 0
+    # Make the shadow's bytes the file at `path`, and give the shadow up,
+    # whatever happens: on Err it is gone too, and the file at `path` is
+    # as it was unless the error came after the move. The shadow is moved
+    # over `path` in one rename; a file there with more than one name is
+    # instead rewritten through its inode, so every name sees the new
+    # bytes. `how.durable`: the shadow is synced before the move and the
+    # move after it, so a failed first sync leaves the old file everywhere.
+    # `how.excl`: a file at `path` is Exist (an O_EXCL create the open
+    # deferred). `how.keep` asks for a handle on the published file, for
+    # an fd that stays open (fsync).
+    pub fn publish(self: @&Persist, s: Shadow, path: StrView, how: PublishAs) -> Result<Option<FileHandle>, Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.volume()?
+        var buf: [40]u8
+        let from: StrView = shadow_path(s.id, @&buf)
+        match self.place(vol, @s, from, path, how)
+            Ok(h) => Ok(h)
+            Err(e) =>
+                # What place left of the shadow goes; a step it already
+                # took (the close, the move) refuses harmlessly here. Under
+                # fault-persist nothing changes: the next mount's
+                # clear_shadows takes the file.
+                let _ = vol.v.close_file(s.h)
+                if not self.fault_persist
+                    let _ = changed<()>(self, vol.v.remove(from, self.now()))
+                Err(e)
 
-impl Persist
-    # Whether a save is owed and `window_ns` has passed since the last save
-    # ended. A lone commit after a quiet spell is due at once; a burst of
-    # them is due once per window however long each save takes, and a
-    # failing disk is not retried faster than that either.
-    fn save_due(self: @Persist, window_ns: u64) -> bool
-        if not self.pending
-            return false
-        if group_full(self)
-            return true
-        match self.saved_at
-            Some(at) =>
-                let clock: fn() -> u64 = self.clock
-                elapsed(clock(), at) >= window_ns
-            None => true
+    # publish's steps, under the gate.
+    fn place(self: @&Persist, vol: *KernelVolume, s: @Shadow, from: StrView, path: StrView,
+             how: PublishAs) -> Result<Option<FileHandle>, Errno>
+        if self.fault_persist
+            return Err(Errno.Io)
+        if how.durable
+            self.sync_held()?
+        var linked: bool = false
+        match vol.v.stat(path)
+            Ok(st) =>
+                if how.excl
+                    return Err(Errno.Exist)
+                linked = st.links > 1
+                match st.kind
+                    Directory => return Err(Errno.IsDir)
+                    File | Symlink => pass
+            Err(why) =>
+                match why
+                    VolumeError.NotFound => pass
+                    _ => return Err(volume_errno(why))
+        if linked
+            self.copy_into(@s.h, path)?
+            checked<()>(vol.v.close_file(s.h))?
+            changed<()>(self, vol.v.remove(from, self.now()))?
+        else
+            changed<()>(self, vol.v.move_to(from, path, self.now()))?
+            if not how.keep
+                checked<()>(vol.v.close_file(s.h))?
+        if how.durable
+            self.sync_held()?
+        if not how.keep
+            return Ok(None)
+        if linked
+            return Ok(Some(checked<FileHandle>(vol.v.open_file(path))?))
+        Ok(Some(s.h))
 
-    # Save the subtree if a commit is owed one and its window has passed
-    # (save_due): what a written file's close and a process's exit call, so
-    # a build's closes and exits cost a save per window, not one each. A
-    # save still owed after the burst is made by the next of these past the
-    # window, by Sync (persist_save) or by the power-off
-    # (persist_flush_pending).
-    pub fn save_later(self: @&Persist, window_ns: u64) -> Result<(), Errno>
-        if not self.save_due(window_ns)
+    # Rewrite the file at `path` with the bytes `from` holds, through its
+    # inode, COPY_PIECE bytes at a time. The caller holds the gate.
+    fn copy_into(self: @&Persist, from: @FileHandle, path: StrView) -> Result<(), Errno>
+        let vol: *KernelVolume = self.vol
+        let to: FileHandle = checked<FileHandle>(vol.v.open_file(path))?
+        let size: u64 = checked<VolumeStat>(vol.v.stat_handle(from))?.size
+        var piece: Vec<u8> = vec_zeroed<u8>(COPY_PIECE)
+        var r: Result<(), Errno> = changed<()>(self, vol.v.truncate(@to, 0, self.now()))
+        var off: u64 = 0
+        while r.is_ok() and off < size
+            let got: Result<i64, Errno> = checked<i64>(vol.v.read_at(from, off, piece[0..COPY_PIECE]))
+            match got
+                Ok(n) =>
+                    if n == 0
+                        break
+                    r = changed<()>(self, vol.v.write_at(@to, off, piece[0..n], self.now()))
+                    off += n as u64
+                Err(e) => r = Err(e)
+        let closed: Result<(), Errno> = checked<()>(vol.v.close_file(to))
+        r?
+        closed
+
+    # ------------------------------------------------------------------
+    # Paths
+    # ------------------------------------------------------------------
+
+    # What `path` names; no link is followed.
+    pub fn stat(self: @&Persist, path: StrView) -> Result<VolumeStat, Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.volume()?
+        checked<VolumeStat>(vol.v.stat(path))
+
+    # The target of the link at `path`: Inval for a file or directory.
+    pub fn read_link(self: @&Persist, path: StrView) -> Result<Vec<u8>, Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.volume()?
+        checked<Vec<u8>>(vol.v.read_link(path))
+
+    # The first link on `path`: every name but the last, and the last when
+    # `follow_last`. None when there is none or the walk leaves the tree.
+    pub fn first_link(self: @&Persist, path: StrView, follow_last: bool) -> Result<Option<VolumeLink>, Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.volume()?
+        checked<Option<VolumeLink>>(vol.v.first_link(path, follow_last))
+
+    # The directory at `path`, to list a page at a time.
+    pub fn open_dir(self: @&Persist, path: StrView) -> Result<DirHandle, Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.volume()?
+        checked<DirHandle>(vol.v.open_dir(path))
+
+    # Up to `max` entries of `d` from the cookie `from`, and the next cookie.
+    pub fn entries_page(self: @&Persist, d: @DirHandle, from: u64, max: i64) -> Result<EntriesPage, Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.volume()?
+        checked<EntriesPage>(vol.v.entries_page(d, from, max))
+
+    # Every entry of the directory at `path`.
+    pub fn entries(self: @&Persist, path: StrView) -> Result<Vec<VolumeEntry>, Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.volume()?
+        checked<Vec<VolumeEntry>>(vol.v.entries(path))
+
+    # mkdir with permission bits `mode`. A directory already there is Ok.
+    pub fn mkdir(self: @&Persist, path: StrView, mode: u32) -> Result<(), Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.for_change()?
+        match vol.v.make_dir(path, mode, self.now())
+            Ok(_) =>
+                self.pending = true
+                Ok(())
+            Err(why) =>
+                match why
+                    VolumeError.Exists =>
+                        match vol.v.stat(path)
+                            Ok(st) =>
+                                match st.kind
+                                    Directory => Ok(())
+                                    File | Symlink => Err(Errno.Exist)
+                            Err(e) => Err(volume_errno(e))
+                    _ => Err(volume_errno(why))
+
+    # unlink (File) or rmdir (Dir) of `path`.
+    pub fn remove(self: @&Persist, path: StrView, kind: RemoveKind) -> Result<(), Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.for_change()?
+        let st: VolumeStat = checked<VolumeStat>(vol.v.stat(path))?
+        match kind
+            RemoveKind.File =>
+                match st.kind
+                    Directory => Err(Errno.IsDir)
+                    File | Symlink => changed<()>(self, vol.v.remove(path, self.now()))
+            RemoveKind.Dir =>
+                match st.kind
+                    Directory => changed<()>(self, vol.v.remove_dir(path, self.now()))
+                    File | Symlink => Err(Errno.NotDir)
+
+    # rename(2) within the tree. `from` == `to` is Ok and changes nothing.
+    pub fn rename(self: @&Persist, from: StrView, to: StrView) -> Result<(), Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.for_change()?
+        if from.eq(to)
+            checked<VolumeStat>(vol.v.stat(from))?
             return Ok(())
-        gate_enter(@self.gate)?
-        var r: Result<(), Errno> = Ok(())
-        # A save the gate's holder made may have paid what was owed
-        if self.save_due(window_ns)
-            r = save_held(self)
-            if r.is_ok()
-                self.pending = false
-        gate_leave(@self.gate)
-        r
+        changed<()>(self, vol.v.move_to(from, to, self.now()))
 
-# Save the subtree if a commit is owed one: the power-off and init's exit
-# save. It takes the gate like any save, so if a parked caller holds it,
-# this waits for that caller to finish (whose save may carry the change)
-# and then decides; it never skips a pending change and never writes beside
-# another save.
-pub fn persist_flush_pending(p: *Persist) -> Result<(), Errno>
-    gate_enter(@(*p).gate)?
-    var r: Result<(), Errno> = Ok(())
-    if (*p).pending
-        r = save_held(p)
-        if r.is_ok()
-            (*p).pending = false
-    gate_leave(@(*p).gate)
-    r
+    # link(2): `to` a second name of the file at `from`; the file's inode.
+    pub fn link(self: @&Persist, from: StrView, to: StrView) -> Result<u64, Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.for_change()?
+        let st: VolumeStat = checked<VolumeStat>(vol.v.stat(from))?
+        match st.kind
+            Directory => return Err(Errno.Perm)
+            File | Symlink => pass
+        changed<()>(self, vol.v.hard_link(from, to, self.now()))?
+        Ok(st.ino)
 
-# Publish `c` now; the save is owed (pending) until one succeeds.
-pub fn persist_commit(p: *Persist, c: @FileCommit) -> Result<(), Errno>
-    gate_enter(@(*p).gate)?
-    var r: Result<(), Errno> = Err(Errno.Io)
-    if not (*p).fault_persist
-        r = write_file((*p).ns, c)
-        if r.is_ok()
-            r = mirror_file(p, c)
-    if r.is_ok()
-        (*p).pending = true
-    gate_leave(@(*p).gate)
-    r
+    # symlink(2): `path` a link to `target`, stamped `modified`.
+    pub fn symlink(self: @&Persist, path: StrView, target: StrView, modified: u64) -> Result<(), Errno>
+        if target.len() == 0
+            return Err(Errno.NoEnt)
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.for_change()?
+        changed<()>(self, vol.v.make_symlink(path, target, modified as i64))
 
-# mkdir `path` in the subtree, published now and owed a save. Exist is fine.
-pub fn persist_mkdir(p: *Persist, path: StrView) -> Result<(), Errno>
-    gate_enter(@(*p).gate)?
-    var r: Result<(), Errno> = Err(Errno.Io)
-    if not (*p).fault_persist
-        let code: ErrorCode = namespace_mkdir((*p).ns, path)
-        r = Ok(())
-        if code != ErrorCode.AlreadyExists
-            r = persist_checked(code)
-            if r.is_ok()
-                r = mirror_mkdir(p, path, MKDIR_MODE)
-        if r.is_ok()
-            (*p).pending = true
-    gate_leave(@(*p).gate)
-    r
+    # chmod(2) of `path`.
+    pub fn chmod(self: @&Persist, path: StrView, mode: u32) -> Result<(), Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.for_change()?
+        changed<()>(self, vol.v.set_mode(path, mode, self.now()))
 
-# persist_mkdir with the new directory's permission bits `mode` (07777), as
-# mkdirat(2) creates one. Exist is fine. Owed a save.
-pub fn persist_mkdir_mode(p: *Persist, path: StrView, mode: u32) -> Result<(), Errno>
-    gate_enter(@(*p).gate)?
-    var r: Result<(), Errno> = Err(Errno.Io)
-    if not (*p).fault_persist
-        let code: ErrorCode = namespace_mkdir_mode((*p).ns, path, mode)
-        r = Ok(())
-        if code != ErrorCode.AlreadyExists
-            r = persist_checked(code)
-            if r.is_ok()
-                r = mirror_mkdir(p, path, mode)
-        if r.is_ok()
-            (*p).pending = true
-    gate_leave(@(*p).gate)
-    r
+    # utimensat(2): `modified` as the modification time of `path`.
+    pub fn set_modified(self: @&Persist, path: StrView, modified: u64) -> Result<(), Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.for_change()?
+        changed<()>(self, vol.v.set_mtime(path, modified as i64))
 
-# What a remove may take
-pub enum RemoveKind
-    File        # unlink: a file; IsDir for a directory
-    Dir         # rmdir: an empty directory; NotDir for a file
+    # The pool's size (the blocks its chunks hold) and free bytes, for
+    # statfs.
+    pub fn space(self: @&Persist) -> Result<PoolSpaceBytes, Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.volume()?
+        Ok(PoolSpaceBytes { total: vol.size_bytes(), free: vol.free_bytes() })
 
-# Remove `path` from `ns`, either tree: the checks unlink and rmdir make
-# (IsDir, NotDir, NotEmpty, NoEnt; Perm for the root), then the delete.
+    # Keep at most `nodes` loaded tree nodes (goliath.txg
+    # Groups.set_node_budget), now and after every reopen.
+    pub fn set_node_budget(self: @&Persist, nodes: i64)
+        self.node_budget = nodes
+        if self.vol != 0 as *KernelVolume
+            self.vol.v.groups().set_node_budget(nodes)
+
+    # The newest modification time the pool held when it opened, in ns.
+    pub fn newest_ns(self: @Persist) -> i64
+        if self.vol == 0 as *KernelVolume
+            return 0
+        self.vol.v.newest_ns()
+
+# ============================================================================
+# The runtime tree's changes
+# ============================================================================
+
+# Remove `path` from `ns`: the checks unlink and rmdir make (IsDir, NotDir,
+# NotEmpty, NoEnt; Perm for the root), then the delete.
 pub fn remove_entry(ns: *Namespace, path: StrView, kind: RemoveKind) -> Result<(), Errno>
     let st: NsStat = match namespace_stat(ns, path)
         Ok(found) => found
@@ -510,15 +856,14 @@ pub fn remove_entry(ns: *Namespace, path: StrView, kind: RemoveKind) -> Result<(
         return Err(Errno.NotDir)
     persist_checked(namespace_delete(ns, path))
 
-# Move the file, symbolic link or directory at `from` to `to` in `ns`, either
-# tree: its bytes, mode and modified time move with it, and a link stays a
-# link (the blob gains `to`'s reference before `from` drops its own, so
-# nothing is copied; a directory takes what is under it). A file or link
-# replaces a file at `to`, a directory an empty directory. IsDir for a file
-# onto a directory, NotDir for a directory onto a file, NotEmpty for a
-# directory onto a full one, Inval for a directory into itself, NoEnt if
-# `from` or `to`'s directory is missing. `from` == `to` is Ok and changes
-# nothing.
+# Move the file, symbolic link or directory at `from` to `to` in `ns`: its
+# bytes, mode and modified time move with it, and a link stays a link (the
+# blob gains `to`'s reference before `from` drops its own, so nothing is
+# copied; a directory takes what is under it). A file or link replaces a
+# file at `to`, a directory an empty directory. IsDir for a file onto a
+# directory, NotDir for a directory onto a file, NotEmpty for a directory
+# onto a full one, Inval for a directory into itself, NoEnt if `from` or
+# `to`'s directory is missing. `from` == `to` is Ok and changes nothing.
 pub fn rename_entry(ns: *Namespace, from: StrView, to: StrView) -> Result<(), Errno>
     let st: NsStat = match namespace_stat(ns, from)
         Ok(found) => found
@@ -539,24 +884,10 @@ pub fn rename_entry(ns: *Namespace, from: StrView, to: StrView) -> Result<(), Er
         Err(code) => return persist_checked(code)
     persist_checked(namespace_delete(ns, from))
 
-# rename_entry in the subtree, moved now and owed a save. Nothing is owed
-# when the rename is refused.
-pub fn persist_rename(p: *Persist, from: StrView, to: StrView) -> Result<(), Errno>
-    gate_enter(@(*p).gate)?
-    var r: Result<(), Errno> = Err(Errno.Io)
-    if not (*p).fault_persist
-        r = rename_entry((*p).ns, from, to)
-        if r.is_ok() and not from.eq(to)
-            r = mirror_rename(p, from, to)
-    if r.is_ok()
-        (*p).pending = true
-    gate_leave(@(*p).gate)
-    r
-
-# Give the file at `from` a second name at `to` in `ns`, either tree
-# (link(2)): one file under both names. The file's identity
-# (goliath.namespace NsStat.file), or Perm for a directory, Exist for a
-# taken name, NoEnt for a missing `from` or `to`'s directory.
+# Give the file at `from` a second name at `to` in `ns` (link(2)): one file
+# under both names. The file's identity (goliath.namespace NsStat.file), or
+# Perm for a directory, Exist for a taken name, NoEnt for a missing `from`
+# or `to`'s directory.
 pub fn link_entry(ns: *Namespace, from: StrView, to: StrView) -> Result<u64, Errno>
     match namespace_link(ns, from, to)
         Ok(file) => Ok(file)
@@ -564,45 +895,15 @@ pub fn link_entry(ns: *Namespace, from: StrView, to: StrView) -> Result<u64, Err
             persist_checked(code)?
             Err(Errno.Io)
 
-# link_entry in the subtree, named now and owed a save: the file's identity.
-# Nothing is owed when the link is refused.
-pub fn persist_link(p: *Persist, from: StrView, to: StrView) -> Result<u64, Errno>
-    gate_enter(@(*p).gate)?
-    var r: Result<u64, Errno> = Err(Errno.Io)
-    if not (*p).fault_persist
-        r = link_entry((*p).ns, from, to)
-        if r.is_ok()
-            match mirror_link(p, from, to)
-                Ok(_) => pass
-                Err(e) => r = Err(e)
-    if r.is_ok()
-        (*p).pending = true
-    gate_leave(@(*p).gate)
-    r
-
-# Make `path` in `ns` a symbolic link to `target`, either tree: Exist when
-# anything is there, NoEnt for an empty target or a missing directory.
+# Make `path` in `ns` a symbolic link to `target`: Exist when anything is
+# there, NoEnt for an empty target or a missing directory.
 pub fn symlink_entry(ns: *Namespace, path: StrView, target: StrView, modified: u64) -> Result<(), Errno>
     persist_checked(namespace_symlink(ns, path, target, modified))
 
-# symlink_entry in the subtree, made now and owed a save. Nothing is owed
-# when the link is refused.
-pub fn persist_symlink(p: *Persist, path: StrView, target: StrView, modified: u64) -> Result<(), Errno>
-    gate_enter(@(*p).gate)?
-    var r: Result<(), Errno> = Err(Errno.Io)
-    if not (*p).fault_persist
-        r = symlink_entry((*p).ns, path, target, modified)
-        if r.is_ok()
-            r = mirror_symlink(p, path, target, modified)
-    if r.is_ok()
-        (*p).pending = true
-    gate_leave(@(*p).gate)
-    r
-
 # Rewrite the file at `path` in `ns` with `modified` as its modified time,
-# keeping its bytes and mode (utimensat(2)). kfs keeps a whole file
-# per commit, so the time is stored by writing the same bytes back. IsDir
-# for a directory, stat's Err when it is missing.
+# keeping its bytes and mode (utimensat(2)): the namespace keeps a whole
+# file per commit, so the time is stored by writing the same bytes back.
+# IsDir for a directory, stat's Err when it is missing.
 pub fn set_modified_entry(ns: *Namespace, path: StrView, modified: u64) -> Result<(), Errno>
     let st: NsStat = match namespace_stat(ns, path)
         Ok(found) => found
@@ -611,98 +912,3 @@ pub fn set_modified_entry(ns: *Namespace, path: StrView, modified: u64) -> Resul
         return Err(Errno.IsDir)
     let data: Span<u8> = namespace_read(ns, path)
     persist_checked(namespace_write_at(ns, path, @data, modified))
-
-# chmod(2) in the subtree and on the pool. The subtree is marked dirty only
-# once its metadata has changed.
-pub fn persist_chmod(p: *Persist, path: StrView, mode: u32) -> Result<(), Errno>
-    gate_enter(@(*p).gate)?
-    var r: Result<(), Errno> = Err(Errno.Io)
-    if not (*p).fault_persist
-        r = persist_checked(namespace_chmod((*p).ns, path, mode))
-        if r.is_ok()
-            r = mirror_mode(p, path, mode)
-    if r.is_ok()
-        (*p).pending = true
-    gate_leave(@(*p).gate)
-    r
-
-# set_modified_entry in the subtree, changed now and owed a save. Nothing is
-# owed when the rewrite is refused.
-pub fn persist_set_modified(p: *Persist, path: StrView, modified: u64) -> Result<(), Errno>
-    gate_enter(@(*p).gate)?
-    var r: Result<(), Errno> = Err(Errno.Io)
-    if not (*p).fault_persist
-        r = set_modified_entry((*p).ns, path, modified)
-        if r.is_ok()
-            r = mirror_modified(p, path, modified)
-    if r.is_ok()
-        (*p).pending = true
-    gate_leave(@(*p).gate)
-    r
-
-# Put `path` back in the volume as the namespace holds it, after a durable
-# commit wrote it there and its sync failed: the old file, or none for a
-# create. The volume then holds what RAM holds without a reopen, which
-# would not fit a syscall's stack; a refusal here diverges the subtree.
-fn restore_file(p: *Persist, path: StrView)
-    let ns: *Namespace = (*p).ns
-    match namespace_stat(ns, path)
-        Ok(st) =>
-            let old: FileCommit = FileCommit {
-                path: path,
-                data: namespace_read(ns, path),
-                mode: WriteMode.Set(st.mode),
-                mtime: st.modified,
-                excl: false
-            }
-            let restored: Result<(), Errno> = mirror_file(p, @old)
-        Err(_) =>
-            let removed: Result<(), Errno> = mirror_remove(p, path, RemoveKind.File)
-
-# mkdir's permission bits when the caller gives none.
-const MKDIR_MODE: u32 = 493
-
-# Remove `path` from the subtree, gone now and owed a save. Nothing is owed
-# when the remove is refused.
-pub fn persist_remove(p: *Persist, path: StrView, kind: RemoveKind) -> Result<(), Errno>
-    gate_enter(@(*p).gate)?
-    var r: Result<(), Errno> = Err(Errno.Io)
-    if not (*p).fault_persist
-        r = remove_entry((*p).ns, path, kind)
-        if r.is_ok()
-            r = mirror_remove(p, path, kind)
-    if r.is_ok()
-        (*p).pending = true
-    gate_leave(@(*p).gate)
-    r
-
-# The durable commit (an O_SYNC fd's last close): prepare, persist,
-# publish, all under the gate so the fork is the live tree plus exactly
-# this file. On Err nothing changed in RAM, and a file the volume took is
-# put back as RAM holds it (restore_file). On Ok the file is live and in the log, along with
-# every change before it; the group commit is still owed.
-# Without a storage device there is nothing to make it durable on: a plain
-# commit.
-pub fn persist_commit_durable(p: *Persist, c: @FileCommit) -> Result<(), Errno>
-    if (*p).vol == 0 as *KernelVolume
-        return persist_commit(p, c)
-    gate_enter(@(*p).gate)?
-    var r: Result<(), Errno> = Err(Errno.Io)
-    if not (*p).fault_persist
-        r = recover(p)
-    if r.is_ok() and not (*p).fault_persist
-        var cand: Namespace = namespace_fork((*p).ns)
-        r = write_file(@cand, c)
-        if r.is_ok()
-            r = mirror_file(p, c)
-        if r.is_ok()
-            r = sync_held(p)
-            if r.is_err()
-                restore_file(p, c.path)
-        if r.is_ok()
-            namespace_adopt((*p).ns, @cand)
-            (*p).pending = true
-        else
-            namespace_drop(@cand)
-    gate_leave(@(*p).gate)
-    r

@@ -1,0 +1,187 @@
+# pool_scale_check: the persistent tree is bounded by the disk, not by RAM
+# (harland docs/PERSISTENT_TREE.md), for tools/test_pool_scale_boot.sh.
+#
+#   pool_scale_check MIB FILE_MIB
+#
+# Writes MIB MiB under /home/scale in files of FILE_MIB MiB, a MiB per
+# write, then reads every byte back and checks it, so a guest with less RAM
+# than that proves the pool holds what RAM cannot. A pool smaller than MIB
+# (a Goliath 2 pool tops out at 3 GiB) gets what fits: FILL_PERCENT of its
+# free space, the rest left to the intent log and the metadata. Then a write into /bin is
+# refused EROFS, and /tmp refuses a file past its cap with ENOSPC. Prints
+# `pool_scale: PASS ...` and exits 0, or a FAIL line and exits 1.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_open, O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC }
+import ritzlib.fs { mkdir, unlink, fs_space, FsSpace }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_with_cap }
+
+const MODE_0644: i32 = 420
+const MODE_0755: i32 = 493
+const MIB: i64 = 1048576
+const EXIT_FAILED: i32 = 1
+const EXIT_USAGE: i32 = 2
+
+# The share of /home's free space the files take when MIB does not fit.
+const FILL_PERCENT: i64 = 85
+
+const DIR: StrView = "/home/scale"
+const TMP_FILE: StrView = "/tmp/pool-scale-cap"
+const IMAGE_FILE: StrView = "/bin/pool-scale-erofs"
+# /tmp's cap is 1/8 of RAM: on any guest this test runs, well under this.
+const TMP_LIMIT_MIB: i64 = 4096
+
+# What went wrong, and where.
+enum ScaleError
+    Usage
+    Io(StrView, Errno)              # the step and the error
+    Mismatch(i64, i64)              # the file and the MiB whose bytes differ
+    Allowed(StrView)                # a write that must be refused was not
+
+impl ScaleError
+    fn describe(self: ScaleError) -> String
+        var out: String = string_with_cap(64)
+        match self
+            Usage => format_into(@&out, "usage: pool_scale_check MIB FILE_MIB")
+            Io(step, e) => format_into(@&out, "{step}: {e.name()}")
+            Mismatch(file, mib) => format_into(@&out, "file {file} MiB {mib} does not read back")
+            Allowed(what) => format_into(@&out, "{what} was allowed")
+        out
+
+# The byte at `offset` of file `file`: a pattern no two MiBs share.
+fn pattern(file: i64, offset: i64) -> u8
+    ((offset / 4096 * 31 + offset % 251 + file * 7) % 256) as u8
+
+fn fill(buf: @&Vec<u8>, file: i64, base: i64)
+    for i in 0..buf.len()
+        buf.set(i, pattern(file, base + i))
+
+# MiB of file `f` of `mib` in files of `file_mib`: the last one takes what
+# is left.
+fn mib_of_file(f: i64, mib: i64, file_mib: i64) -> i64
+    if (f + 1) * file_mib <= mib then file_mib else mib - f * file_mib
+
+fn path_of(file: i64) -> String
+    var out: String = string_with_cap(32)
+    format_into(@&out, "{DIR}/f{file}")
+    out
+
+fn write_one(file: i64, mib: i64, buf: @&Vec<u8>) -> Result<(), ScaleError>
+    let path: String = path_of(file)
+    var fd: Fd = match fd_open(path.as_view(), O_WRONLY | O_CREAT | O_TRUNC, MODE_0644)
+        Ok(f) => f
+        Err(e) => return Err(ScaleError.Io("open for writing", e))
+    for m in 0..mib
+        fill(buf, file, m * MIB)
+        match fd.write_all(span_from_vec<u8>(buf))
+            Ok(_) => pass
+            Err(e) => return Err(ScaleError.Io("write", e))
+    match fd.close()
+        Ok(_) => Ok(())
+        Err(e) => Err(ScaleError.Io("close after writing", e))
+
+fn check_one(file: i64, mib: i64, buf: @&Vec<u8>) -> Result<(), ScaleError>
+    let path: String = path_of(file)
+    var fd: Fd = match fd_open(path.as_view(), O_RDONLY, 0)
+        Ok(f) => f
+        Err(e) => return Err(ScaleError.Io("open for reading", e))
+    for m in 0..mib
+        match fd.read_exact(span_from_vec<u8>(buf))
+            Ok(_) => pass
+            Err(e) => return Err(ScaleError.Io("read", e))
+        for i in 0..buf.len()
+            if buf.get(i) != pattern(file, m * MIB + i)
+                return Err(ScaleError.Mismatch(file, m))
+    match fd.close()
+        Ok(_) => Ok(())
+        Err(e) => Err(ScaleError.Io("close after reading", e))
+
+# A file in the shipped image is refused EROFS.
+fn image_is_read_only() -> Result<(), ScaleError>
+    match fd_open(IMAGE_FILE, O_WRONLY | O_CREAT | O_TRUNC, MODE_0644)
+        Ok(_) => Err(ScaleError.Allowed("a create in /bin"))
+        Err(e) =>
+            match e
+                RoFs => Ok(())
+                _ => Err(ScaleError.Io("create in /bin", e))
+
+# /tmp refuses one file grown past its cap with ENOSPC, and gives the space
+# back when it goes.
+fn tmp_is_capped(buf: @&Vec<u8>) -> Result<i64, ScaleError>
+    var fd: Fd = match fd_open(TMP_FILE, O_WRONLY | O_CREAT | O_TRUNC, MODE_0644)
+        Ok(f) => f
+        Err(e) => return Err(ScaleError.Io("open in /tmp", e))
+    var written: i64 = 0
+    var refused: bool = false
+    while written < TMP_LIMIT_MIB and not refused
+        match fd.write_all(span_from_vec<u8>(buf))
+            Ok(_) =>
+                written += 1
+            Err(e) =>
+                match e
+                    NoSpc =>
+                        refused = true
+                    _ => return Err(ScaleError.Io("write in /tmp", e))
+    let _ = fd.close()
+    match unlink(TMP_FILE)
+        Ok(_) => pass
+        Err(e) => return Err(ScaleError.Io("unlink in /tmp", e))
+    if not refused
+        return Err(ScaleError.Allowed("a /tmp file past its cap"))
+    Ok(written)
+
+# What a run did: the MiB under /home and the MiB /tmp took before ENOSPC.
+struct Scaled
+    home_mib: i64
+    tmp_mib: i64
+
+# MIB, or what fits FILL_PERCENT of /home's free space when it is less.
+fn mib_that_fits(asked: i64) -> Result<i64, ScaleError>
+    let space: FsSpace = match fs_space("/home")
+        Ok(found) => found
+        Err(e) => return Err(ScaleError.Io("statfs /home", e))
+    let free_mib: i64 = space.available / (MIB / space.fragment_size)
+    let room: i64 = free_mib * FILL_PERCENT / 100
+    print("pool_scale: /home has {free_mib} MiB free\n")
+    Ok(if room < asked then room else asked)
+
+fn run(asked: i64, file_mib: i64) -> Result<Scaled, ScaleError>
+    if asked < 1 or file_mib < 1
+        return Err(ScaleError.Usage)
+    let mib: i64 = mib_that_fits(asked)?
+    match mkdir(DIR, MODE_0755)
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                Exist => pass
+                _ => return Err(ScaleError.Io("mkdir /home/scale", e))
+    var buf: Vec<u8> = vec_zeroed<u8>(MIB)
+    let files: i64 = (mib + file_mib - 1) / file_mib
+    for f in 0..files
+        let size: i64 = mib_of_file(f, mib, file_mib)
+        write_one(f, size, @&buf)?
+        print("pool_scale: wrote file {f} ({size} MiB)\n")
+    for f in 0..files
+        let size: i64 = mib_of_file(f, mib, file_mib)
+        check_one(f, size, @&buf)?
+        print("pool_scale: read back file {f}\n")
+    image_is_read_only()?
+    let tmp_mib: i64 = tmp_is_capped(@&buf)?
+    Ok(Scaled { home_mib: mib, tmp_mib: tmp_mib })
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len != 3
+        eprint("pool_scale: FAIL usage: pool_scale_check MIB FILE_MIB\n")
+        return EXIT_USAGE
+    let mib: i64 = args[1].parse_i64().unwrap_or(0)
+    let file_mib: i64 = args[2].parse_i64().unwrap_or(0)
+    match run(mib, file_mib)
+        Ok(done) =>
+            print("pool_scale: PASS {done.home_mib} MiB written and read back under /home; /bin EROFS; /tmp ENOSPC after {done.tmp_mib} MiB\n")
+            0
+        Err(e) =>
+            eprint("pool_scale: FAIL {e.describe().as_view()}\n")
+            EXIT_FAILED

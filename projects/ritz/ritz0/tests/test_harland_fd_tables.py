@@ -343,7 +343,7 @@ import ritzlib.span { Span }
 import ritzlib.result
 import syscall.errno { Errno }
 import fs.open_plan { WriteMode }
-import goliath.namespace { Namespace, ns_stub_get, ns_stub_write }
+import goliath.namespace { Namespace, NsStat, ns_stub_get, ns_stub_write }
 import fs.links { Follow }
 
 pub const KFS_OK: i32 = 0
@@ -360,10 +360,6 @@ pub fn kfs_resolve(path: StrView, follow: Follow, buf: [u8]) -> Result<StrView, 
 
 pub fn kfs_has_storage() -> bool
     false
-
-# No pool: every entry is memory's (ritzlib.harland.dataset DATASET_MEMORY).
-pub fn kfs_dataset(ns: *Namespace) -> u64
-    0
 
 # No persistent namespace: fsync never saves here.
 pub fn kfs_persist_get() -> *Namespace
@@ -473,6 +469,13 @@ pub fn kfs_fsync(mark: @&SyncMark) -> Result<(), Errno>
     Ok(())
 
 # No /var with storage here: every path is the stub namespace (#4835)
+# No /tmp cap here: every size fits.
+pub fn kfs_tmp_check(path: StrView, old: u64, new: u64) -> Result<(), Errno>
+    Ok(())
+
+pub fn kfs_pool_stat(path: StrView) -> Result<NsStat, Errno>
+    Err(Errno.NoDev)
+
 pub fn kfs_is_durable(path: StrView) -> bool
     false
 
@@ -590,6 +593,69 @@ pub fn cap_ns_allows(pid: u32, path: StrView, rights: u32) -> bool
     true
 """
 
+POOL_FD_STUB = """\
+import serial { StrView }
+import ritzlib.span { Span }
+import ritzlib.result
+import syscall.errno { Errno }
+import goliath.namespace { NsStat }
+import fs.dirent { DirentFill }
+import fs.kfs { SyncMark }
+
+# The stub tree has no pool (kfs_is_durable is false): no fd is a pool fd,
+# and these are never called.
+pub struct PoolOpen
+    deferred: bool
+    wrote: bool
+
+pub struct PoolList
+    listed: i64
+
+pub struct PoolWrite
+    at: u64
+    count: u64
+
+pub enum PoolFd
+    NotPool
+    File(PoolOpen)
+    Dir(PoolList)
+
+impl PoolOpen
+    pub fn read(self: @PoolOpen, off: u64, out: [u8]) -> Result<i64, Errno>
+        Err(Errno.Io)
+
+    pub fn write(self: @&PoolOpen, off: u64, data: [u8], flags: i32, mark: @&SyncMark) -> Result<PoolWrite, Errno>
+        Err(Errno.Io)
+
+    pub fn stat(self: @PoolOpen) -> Result<NsStat, Errno>
+        Err(Errno.Io)
+
+    pub fn size(self: @PoolOpen) -> Result<u64, Errno>
+        Err(Errno.Io)
+
+    pub fn truncate(self: @&PoolOpen, len: u64) -> Result<(), Errno>
+        Err(Errno.Io)
+
+    pub fn chmod(self: @PoolOpen, mode: u32) -> Result<(), Errno>
+        Err(Errno.Io)
+
+    pub fn fsync(self: @&PoolOpen, path: StrView, flags: i32, mark: @&SyncMark) -> Result<(), Errno>
+        Err(Errno.Io)
+
+    pub fn close(self: PoolOpen, path: StrView, flags: i32, commits: bool) -> Result<(), Errno>
+        Err(Errno.Io)
+
+impl PoolList
+    pub fn fill(self: @&PoolList, out: Span<u8>, listed: i32) -> Result<DirentFill, Errno>
+        Err(Errno.Io)
+
+pub fn pool_fd_open(path: StrView, flags: i32, mode: u32) -> Result<PoolFd, Errno>
+    Err(Errno.NoDev)
+
+pub fn pool_fd_abandon(opened: PoolFd)
+    pass
+"""
+
 STUBS = {
     "serial.ritz": SERIAL_STUB,
     "cap/namespace.ritz": CAP_NAMESPACE_STUB,
@@ -603,6 +669,7 @@ STUBS = {
     "goliath/error.ritz": ERROR_STUB,
     "fs/dirent.ritz": DIRENT_STUB,
     "fs/sysdata.ritz": SYSDATA_STUB,
+    "fs/pool_fd.ritz": POOL_FD_STUB,
 }
 REAL = ["cap/types.ritz", "fs/fd.ritz", "fs/pipe.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz"]
 
@@ -646,7 +713,7 @@ FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "goliath/blob_id.ritz"
               "goliath/error.ritz", "goliath/namespace.ritz", "fs/kfs.ritz", "fs/links.ritz", "fs/dirent.ritz", "fs/fd.ritz",
               "fs/pipe.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz",
               "fs/open_plan.ritz",
-              "fs/route.ritz", "fs/sysdata.ritz", "syscall/errno.ritz",
+              "fs/route.ritz", "fs/sysdata.ritz", "fs/pool_fd.ritz", "syscall/errno.ritz",
               # fs/syscall.ritz's open and mkdirat ask the subtree gate.
               "cap/namespace.ritz", "cap/types.ritz",
               # fs/syscall.ritz binds pty ends.

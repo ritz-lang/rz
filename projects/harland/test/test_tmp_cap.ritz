@@ -1,0 +1,99 @@
+# Harland - /tmp's cap (kernel/src/fs/tmp_cap.ritz, docs/PERSISTENT_TREE.md §4)
+#
+# The bytes of /tmp's files are counted against a cap: a change that would
+# take them past it is refused with ENOSPC and changes nothing; a shrink, an
+# unlink or a rename out gives bytes back.
+
+import ritzlib.result
+import syscall.errno { Errno }
+import fs.tmp_cap { TmpUsage, tmp_cap_for_ram }
+
+const MIB: u64 = 1048576
+
+# Whether `r` is a refusal for want of space.
+fn refused(r: Result<(), Errno>) -> bool
+    match r
+        Ok(_) => false
+        Err(e) => e == Errno.NoSpc
+
+[[test]]
+fn test_tmp_usage_counts_a_change_that_fits() -> i32
+    var t: TmpUsage = TmpUsage.new(100)
+    assert t.resize(0, 40).is_ok(), "a new 40-byte file fits"
+    assert t.used == 40
+    assert t.resize(40, 70).is_ok(), "growing it to 70 fits"
+    assert t.used == 70
+    assert t.free() == 30
+    0
+
+[[test]]
+fn test_tmp_usage_fills_exactly_to_the_cap() -> i32
+    var t: TmpUsage = TmpUsage.new(100)
+    assert t.resize(0, 60).is_ok()
+    assert t.resize(0, 40).is_ok(), "the last byte of the cap fits"
+    assert t.used == 100
+    assert t.free() == 0
+    assert t.resize(0, 0).is_ok(), "an empty file fits a full /tmp"
+    0
+
+[[test]]
+fn test_tmp_usage_refuses_one_byte_past_the_cap_and_changes_nothing() -> i32
+    var t: TmpUsage = TmpUsage.new(100)
+    assert t.resize(0, 60).is_ok()
+    assert refused(t.resize(0, 41)), "one byte past the cap is NoSpc"
+    assert t.used == 60, "a refused change counts nothing"
+    assert refused(t.resize(60, 101)), "a file larger than the cap"
+    assert t.used == 60
+    assert refused(t.check(60, 101)), "check refuses what resize refuses"
+    assert t.check(60, 100).is_ok(), "and passes what fits"
+    assert t.used == 60, "check counts nothing"
+    0
+
+[[test]]
+fn test_tmp_usage_refuses_a_size_that_would_overflow() -> i32
+    var t: TmpUsage = TmpUsage.new(100)
+    assert t.resize(0, 50).is_ok()
+    assert refused(t.resize(0, 0xFFFF_FFFF_FFFF_FFFF)), "no wrap past u64"
+    assert t.used == 50
+    0
+
+[[test]]
+fn test_tmp_usage_shrink_gives_bytes_back() -> i32
+    var t: TmpUsage = TmpUsage.new(100)
+    assert t.resize(0, 90).is_ok()
+    assert t.resize(90, 30).is_ok(), "a shrink always fits"
+    assert t.used == 30
+    assert t.resize(0, 70).is_ok(), "the freed bytes are usable again"
+    assert t.used == 100
+    0
+
+[[test]]
+fn test_tmp_usage_shrink_fits_even_over_the_cap() -> i32
+    var t: TmpUsage = TmpUsage.new(100)
+    t.apply(0, 150)
+    assert t.used == 150, "apply counts without checking"
+    assert t.resize(150, 120).is_ok(), "a shrink is never refused"
+    assert t.used == 120
+    assert refused(t.resize(0, 1)), "no room while over the cap"
+    0
+
+[[test]]
+fn test_tmp_usage_give_back_never_underflows() -> i32
+    var t: TmpUsage = TmpUsage.new(100)
+    assert t.resize(0, 10).is_ok()
+    t.give_back(25)
+    assert t.used == 0, "giving back more than is counted stops at zero"
+    t.give_back(1)
+    assert t.used == 0
+    assert t.resize(30, 0).is_ok(), "a shrink of an uncounted file"
+    assert t.used == 0
+    0
+
+[[test]]
+fn test_tmp_cap_is_an_eighth_of_ram_at_least_16_mib() -> i32
+    assert tmp_cap_for_ram(2048 * MIB) == 256 * MIB, "a 2 GB guest"
+    assert tmp_cap_for_ram(128 * MIB) == 16 * MIB, "exactly the floor"
+    assert tmp_cap_for_ram(64 * MIB) == 16 * MIB, "below the floor"
+    assert tmp_cap_for_ram(0) == 16 * MIB, "no RAM known"
+    assert tmp_cap_for_ram(136 * MIB) == 17 * MIB, "just above the floor"
+    0

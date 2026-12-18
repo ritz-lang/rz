@@ -71,71 +71,43 @@ pub fn publish_enter(g: @&Publish) -> bool
 pub fn publish_leave(g: @&Publish)
     atomic_fetch_sub(@g.readers, 1)
 
-# Which live tree a store backs.
-pub enum LiveTree
-    Runtime
-    Persist
-    Neither
+# The runtime tree's gate, keyed by the store its blobs live in. A fork
+# shares the live tree's store, and a fork's write or drop can grow or free
+# that store's entry array, so it closes the same gate the live tree's own
+# commits do. Another store (a scratch tree, a conversion's) has no gate.
+# The pool behind /var and /home has none: only the BSP reads it.
+pub struct LiveGate
+    store: *MemoryBlobStore
+    gate: Publish
 
-# The two live trees' gates, keyed by the store each tree's blobs live in.
-# A fork shares its live tree's store, and a fork's write or drop can grow
-# or free that store's entry array, so it closes the same gate the live
-# tree's own commits do.
-pub struct LiveGates
-    runtime_store: *MemoryBlobStore
-    persist_store: *MemoryBlobStore
-    runtime: Publish
-    persist: Publish
+impl LiveGate
+    # The gate of `store`, published and empty.
+    pub fn new(store: *MemoryBlobStore) -> LiveGate
+        LiveGate { store: store, gate: Publish { gen: 0, readers: 0, depth: 0 } }
 
-impl LiveGates
-    # Both gates published and empty.
-    pub fn new(runtime_store: *MemoryBlobStore, persist_store: *MemoryBlobStore) -> LiveGates
-        LiveGates {
-            runtime_store: runtime_store,
-            persist_store: persist_store,
-            runtime: Publish { gen: 0, readers: 0, depth: 0 },
-            persist: Publish { gen: 0, readers: 0, depth: 0 }
-        }
+    # Whether `store` is the live tree's.
+    pub fn guards(self: @LiveGate, store: *MemoryBlobStore) -> bool
+        store == self.store
 
-    pub fn tree_of(self: @LiveGates, store: *MemoryBlobStore) -> LiveTree
-        if store == self.runtime_store
-            return LiveTree.Runtime
-        if store == self.persist_store
-            return LiveTree.Persist
-        LiveTree.Neither
+    # Close the gate one level: the BSP, before it mutates `store`.
+    pub fn begin(self: @&LiveGate, store: *MemoryBlobStore)
+        if self.guards(store)
+            publish_begin(@&self.gate)
 
-    # Close `store`'s gate one level: the BSP, before it mutates the store.
-    # A store that backs neither tree has no gate.
-    pub fn begin(self: @&LiveGates, store: *MemoryBlobStore)
-        match self.tree_of(store)
-            Runtime => publish_begin(@&self.runtime)
-            Persist => publish_begin(@&self.persist)
-            Neither => pass
+    pub fn end(self: @&LiveGate, store: *MemoryBlobStore)
+        if self.guards(store)
+            publish_end(@&self.gate)
 
-    pub fn end(self: @&LiveGates, store: *MemoryBlobStore)
-        match self.tree_of(store)
-            Runtime => publish_end(@&self.runtime)
-            Persist => publish_end(@&self.persist)
-            Neither => pass
+    # Walks inside the gate when `store` is the live tree's: the BSP waits
+    # for 0 after begin.
+    pub fn readers(self: @LiveGate, store: *MemoryBlobStore) -> u64
+        if self.guards(store) then publish_readers(@self.gate) else 0
 
-    # Walks inside `store`'s gate: the BSP waits for 0 after begin.
-    pub fn readers(self: @LiveGates, store: *MemoryBlobStore) -> u64
-        match self.tree_of(store)
-            Runtime => publish_readers(@self.runtime)
-            Persist => publish_readers(@self.persist)
-            Neither => 0
-
-    # An AP's walk enters both trees, since a link may cross. False when
-    # either gate is closed: the caller forwards, and neither count is held.
-    pub fn enter(self: @&LiveGates) -> bool
-        if not publish_enter(@&self.runtime)
-            return false
-        if not publish_enter(@&self.persist)
-            publish_leave(@&self.runtime)
-            return false
-        true
+    # An AP's walk. False when the gate is closed: the caller forwards, and
+    # no count is held.
+    pub fn enter(self: @&LiveGate) -> bool
+        publish_enter(@&self.gate)
 
     # Pairs with an enter that returned true.
-    pub fn leave(self: @&LiveGates)
-        publish_leave(@&self.persist)
-        publish_leave(@&self.runtime)
+    pub fn leave(self: @&LiveGate)
+        publish_leave(@&self.gate)

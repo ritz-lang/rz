@@ -8,7 +8,7 @@
 # (admit_without_recheck) lets that reader in, and the test fails the
 # shipped gate if it starts doing the same.
 #
-# LiveGates picks the gate by the store a namespace's blobs live in, not
+# LiveGate picks the gate by the store a namespace's blobs live in, not
 # by the namespace: a fork shares the live tree's store, so a fork's write
 # can grow the store a reader is walking. The tests below register the
 # kernel's hook shape with goliath and drive real forks.
@@ -22,7 +22,7 @@ import goliath.namespace {
     namespace_set_publish, namespace_store
 }
 import fs.publish {
-    Publish, LiveGates, LiveTree, publish_admit, publish_begin, publish_end,
+    Publish, LiveGate, publish_admit, publish_begin, publish_end,
     publish_enter, publish_leave, publish_load_gen, publish_readers
 }
 
@@ -103,89 +103,82 @@ fn test_publish_nested_begin_flips_once() -> i32
     0
 
 # ============================================================================
-# The live trees' gates, keyed by store
+# The live tree's gate, keyed by store
 # ============================================================================
 
 var g_runtime_store: MemoryBlobStore
-var g_persist_store: MemoryBlobStore
 var g_scratch_store: MemoryBlobStore
-var g_gates: LiveGates
+var g_live: LiveGate
 
 # The kernel's hook pair (fs/kfs.ritz) without the BSP's wait: no reader
 # runs on the host.
-fn gates_begin(ns: *Namespace)
-    g_gates.begin(namespace_store(ns))
+fn gate_begin(ns: *Namespace)
+    g_live.begin(namespace_store(ns))
 
-fn gates_end(ns: *Namespace)
-    g_gates.end(namespace_store(ns))
+fn gate_end(ns: *Namespace)
+    g_live.end(namespace_store(ns))
 
-fn gates_setup()
+fn gate_setup()
     g_runtime_store = memory_store_new()
-    g_persist_store = memory_store_new()
     g_scratch_store = memory_store_new()
-    g_gates = LiveGates.new(@g_runtime_store, @g_persist_store)
-    namespace_set_publish(gates_begin, gates_end)
+    g_live = LiveGate.new(@g_runtime_store)
+    namespace_set_publish(gate_begin, gate_end)
 
 [[test]]
-fn test_live_gates_key_on_the_store() -> i32
-    gates_setup()
-    assert g_gates.tree_of(@g_runtime_store) == LiveTree.Runtime, "the runtime store"
-    assert g_gates.tree_of(@g_persist_store) == LiveTree.Persist, "the persistent store"
-    assert g_gates.tree_of(@g_scratch_store) == LiveTree.Neither, "any other store"
+fn test_live_gate_keys_on_the_store() -> i32
+    gate_setup()
+    assert g_live.guards(@g_runtime_store), "the runtime store"
+    assert not g_live.guards(@g_scratch_store), "any other store"
     0
 
 [[test]]
-fn test_live_gates_a_fork_write_closes_its_stores_gate() -> i32
-    gates_setup()
-    var live: Namespace = namespace_new(@g_persist_store)
+fn test_live_gate_a_fork_write_closes_the_gate() -> i32
+    gate_setup()
+    var live: Namespace = namespace_new(@g_runtime_store)
     var fork: Namespace = namespace_fork(@live)
-    let seen: u64 = publish_load_gen(@g_gates.persist)
-    let runtime_seen: u64 = publish_load_gen(@g_gates.runtime)
+    let seen: u64 = publish_load_gen(@g_live.gate)
     let data: Span<u8> = span_from_strview("bytes")
     assert namespace_write(@fork, "/f", @data) == ErrorCode.Ok, "the fork takes the write"
-    assert publish_load_gen(@g_gates.persist) != seen, "the write closed and reopened the gate"
-    assert not publish_admit(@&g_gates.persist, seen), "a reader from before it does not walk"
-    assert publish_load_gen(@g_gates.runtime) == runtime_seen, "the runtime gate did not move"
+    assert publish_load_gen(@g_live.gate) != seen, "the write closed and reopened the gate"
+    assert not publish_admit(@&g_live.gate, seen), "a reader from before it does not walk"
     namespace_drop(@fork)
     0
 
 [[test]]
-fn test_live_gates_a_fork_drop_closes_its_stores_gate() -> i32
-    gates_setup()
+fn test_live_gate_a_fork_drop_closes_the_gate() -> i32
+    gate_setup()
     var live: Namespace = namespace_new(@g_runtime_store)
     var fork: Namespace = namespace_fork(@live)
     let data: Span<u8> = span_from_strview("dropped")
     assert namespace_write(@fork, "/only-the-fork", @data) == ErrorCode.Ok, "the fork takes it"
-    let seen: u64 = publish_load_gen(@g_gates.runtime)
+    let seen: u64 = publish_load_gen(@g_live.gate)
     namespace_drop(@fork)
-    assert publish_load_gen(@g_gates.runtime) != seen, "the drop frees blobs under the runtime gate"
-    assert (publish_load_gen(@g_gates.runtime) & 1) == 0, "and publishes again"
+    assert publish_load_gen(@g_live.gate) != seen, "the drop frees blobs under the gate"
+    assert (publish_load_gen(@g_live.gate) & 1) == 0, "and publishes again"
     0
 
 [[test]]
-fn test_live_gates_another_store_takes_no_gate() -> i32
-    gates_setup()
+fn test_live_gate_another_store_takes_no_gate() -> i32
+    gate_setup()
     var scratch: Namespace = namespace_new(@g_scratch_store)
-    let runtime_seen: u64 = publish_load_gen(@g_gates.runtime)
-    let persist_seen: u64 = publish_load_gen(@g_gates.persist)
+    let seen: u64 = publish_load_gen(@g_live.gate)
     let data: Span<u8> = span_from_strview("elsewhere")
     assert namespace_write(@scratch, "/s", @data) == ErrorCode.Ok, "the scratch tree takes it"
-    assert publish_load_gen(@g_gates.runtime) == runtime_seen, "no runtime gate"
-    assert publish_load_gen(@g_gates.persist) == persist_seen, "no persistent gate"
+    assert publish_load_gen(@g_live.gate) == seen, "no gate moved"
+    assert g_live.readers(@g_scratch_store) == 0, "and none to wait on"
     0
 
 [[test]]
-fn test_live_gates_a_reader_holds_both_trees() -> i32
-    gates_setup()
-    assert g_gates.enter(), "both gates are open"
-    assert g_gates.readers(@g_persist_store) == 1, "the persistent writer waits on it"
-    assert g_gates.readers(@g_runtime_store) == 1, "the runtime writer waits on it"
-    g_gates.leave()
-    assert g_gates.readers(@g_persist_store) == 0, "it left"
-    g_gates.begin(@g_persist_store)
-    assert not g_gates.enter(), "a closed persistent gate refuses the walk"
-    assert g_gates.readers(@g_runtime_store) == 0, "and the refused reader holds neither"
-    g_gates.end(@g_persist_store)
-    assert g_gates.enter(), "reopened"
-    g_gates.leave()
+fn test_live_gate_a_reader_holds_the_writer_off() -> i32
+    gate_setup()
+    assert g_live.enter(), "the gate is open"
+    assert g_live.readers(@g_runtime_store) == 1, "the writer waits on it"
+    g_live.leave()
+    assert g_live.readers(@g_runtime_store) == 0, "it left"
+    g_live.begin(@g_runtime_store)
+    assert not g_live.enter(), "a closed gate refuses the walk"
+    assert g_live.readers(@g_runtime_store) == 0, "and the refused reader holds nothing"
+    g_live.end(@g_runtime_store)
+    assert g_live.enter(), "reopened"
+    g_live.leave()
     0

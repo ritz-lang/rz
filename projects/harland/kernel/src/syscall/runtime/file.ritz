@@ -14,8 +14,10 @@ import drivers.display.fbcon { fbcon_write }
 import tty.console { tty_console_read, tty_console_get_flags, tty_console_set_flags, tty_console_set_fg, tty_console_attach, tty_console_overruns }
 import mm.uptr { uptr_validate_string, uptr_check_read, uptr_check_write }
 import fs.kfs {
-    kfs_ns_for, kfs_errno, kfs_group_tick, kfs_publish_enter, kfs_publish_leave, kfs_dataset
+    kfs_get, kfs_is_durable, kfs_errno, kfs_group_tick, kfs_publish_enter, kfs_publish_leave,
+    kfs_pool_stat, kfs_pool_open_dir, kfs_pool_entries
 }
+import goliath.volume { DirHandle, EntriesPage }
 import fs.vfs { O_CREAT }
 import fs.route { route_is_sys, route_is_null }
 import fs.sysdata { sys_stat_of, sys_readdir_names }
@@ -36,8 +38,8 @@ import fs.statfs { sys_statfs, Statfs }
 import syscall.runtime.pipe { pipe_read_wait, pipe_write_wait, pipe_changed }
 import syscall.runtime.pty { pty_read_wait, pty_write_wait, pty_changed }
 import tty.pty { PtyWinsize }
-import ritzlib.span { span_from_ptr }
-import fs.stat { Stat, stat_at, stat_null }
+import ritzlib.span { span_from_ptr, span_from_vec }
+import fs.stat { Stat, stat_at, stat_null, stat_of_pool_entry }
 import ritzlib.result
 import ritzlib.option
 import syscall.errno { Errno, errno_rc }
@@ -73,15 +75,41 @@ fn sys_readdir_impl(path_view: StrView, buf: *u8, buf_size: i64) -> i64
         return match sys_readdir_names(current_pid() as u64, path_view, out)
             Ok(n) => n
             Err(e) => e as i64
-    # /var and below are listed from the persistent subtree's namespace
-    # (fs/kfs.ritz), where they are "/" and "/x".
-    let ns: *Namespace = kfs_ns_for(path_view)
+    # /var and /home and below are listed from the pool (fs/kfs.ritz).
+    if kfs_is_durable(path_view)
+        return match pool_readdir_names(path_view, out)
+            Ok(n) => n
+            Err(e) => e as i64
+    let ns: *Namespace = kfs_get()
     if ns == 0 as *Namespace
         return Errno.NoDev as i64
     let dir: BlobId = match dir_blob(ns, path_view)
         Ok(id) => id
         Err(e) => return e as i64
     readdir_names(ns, @dir, out)
+
+# readdir of a pool directory: its names into `out`, each NUL-terminated,
+# as many whole names as fit, page by page: the bytes written.
+fn pool_readdir_names(path: StrView, out: Span<u8>) -> Result<i64, Errno>
+    let d: DirHandle = kfs_pool_open_dir(path)?
+    var at: i64 = 0
+    var from: u64 = 0
+    loop
+        let page: EntriesPage = kfs_pool_entries(@d, from, POOL_PAGE)?
+        for i in 0..page.entries.len()
+            let name: Span<u8> = span_from_vec<u8>(@page.entries[i].name)
+            let end: i64 = at + name.len
+            if end + 1 > out.len()
+                return Ok(at)
+            out.slice(at, end).copy_from(name)
+            *out.get_ptr(end) = 0
+            at = end + 1
+        match page.next
+            Some(c) => from = c
+            None => return Ok(at)
+
+# Entries asked of the pool at a time by readdir.
+const POOL_PAGE: i64 = 64
 
 # ============================================================================
 # File syscall handlers
@@ -163,7 +191,7 @@ fn stat_body(rdi: u64, rsi: u64, rdx: u64, follow: Follow, sys_here: bool) -> Pa
     var path_buf: [GOLIATH_PATH_MAX]u8
     let path: StrView = match user_path_following(rdi, rsi, follow, @path_buf)
         Ok(p) => p
-        Err(e) => return PathAttempt { forward: false, value: e as i64 }
+        Err(e) => return refused_or_forward(e, sys_here)
     if not cap_ns_allows(current_pid(), path, CAP_RIGHT_READ)
         return PathAttempt { forward: false, value: Errno.Perm as i64 }
     if uptr_check_write(rdx as *u8, sizeof(Stat) as u64) != 0
@@ -177,16 +205,27 @@ fn stat_body(rdi: u64, rsi: u64, rdx: u64, follow: Follow, sys_here: bool) -> Pa
         match sys_stat_of(current_pid() as u64, path)
             Ok(st) => return PathAttempt { forward: false, value: stat_to_user(st, rdx as *Stat) }
             Err(e) => return PathAttempt { forward: false, value: e as i64 }
-    # /var and below are the persistent subtree's, as for open (fs/kfs.ritz)
-    let ns: *Namespace = kfs_ns_for(path)
+    # /var and /home and below are the pool's, read on the BSP only
+    # (fs/kfs.ritz)
+    if kfs_is_durable(path)
+        if not sys_here
+            return PathAttempt { forward: true, value: 0 }
+        return match kfs_pool_stat(path)
+            Ok(st) => PathAttempt { forward: false, value: stat_to_user(stat_of_pool_entry(st, st.size), rdx as *Stat) }
+            Err(e) => PathAttempt { forward: false, value: e as i64 }
+    let ns: *Namespace = kfs_get()
     if ns == 0 as *Namespace
         return PathAttempt { forward: false, value: Errno.NoDev as i64 }
     match stat_at(ns, path)
-        Ok(st) =>
-            var record: Stat = st
-            record.dataset = kfs_dataset(ns)
-            PathAttempt { forward: false, value: stat_to_user(record, rdx as *Stat) }
+        Ok(st) => PathAttempt { forward: false, value: stat_to_user(st, rdx as *Stat) }
         Err(e) => PathAttempt { forward: false, value: kfs_errno(e) as i64 }
+
+# A path that did not resolve: forwarded when the resolution reached the
+# pool from an AP (Again; `here` is false off the BSP), else the error.
+fn refused_or_forward(e: Errno, here: bool) -> PathAttempt
+    if e == Errno.Again and not here
+        return PathAttempt { forward: true, value: 0 }
+    PathAttempt { forward: false, value: e as i64 }
 
 # fstat(fd, *Stat): a file fd's status needs a namespace right, as lseek
 # does; the console fds' stays ungated, as their read and write do.
@@ -433,14 +472,14 @@ fn readlink_forward(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     sched_return_home()
     value
 
-# readlink's copy. The target is a view of the link's blob, so it is copied
-# to the caller before the publication gate is dropped. `sys_here` answers
+# readlink's copy. The target is copied to the caller before the
+# publication gate is dropped. `sys_here` answers
 # /sys here; otherwise a /sys path asks the caller to forward.
 fn readlink_body(rdi: u64, rsi: u64, rdx: u64, r10: u64, sys_here: bool) -> PathAttempt
     var path_buf: [GOLIATH_PATH_MAX]u8
     let path: StrView = match user_path_following(rdi, rsi, Follow.Parents, @path_buf)
         Ok(p) => p
-        Err(e) => return PathAttempt { forward: false, value: e as i64 }
+        Err(e) => return refused_or_forward(e, sys_here)
     if route_is_sys(path)
         if not sys_here
             return PathAttempt { forward: true, value: 0 }
@@ -449,9 +488,10 @@ fn readlink_body(rdi: u64, rsi: u64, rdx: u64, r10: u64, sys_here: bool) -> Path
         return PathAttempt { forward: false, value: Errno.Perm as i64 }
     if uptr_check_write(rdx as *u8, r10) != 0
         return PathAttempt { forward: false, value: Errno.Fault as i64 }
-    let target: StrView = match kfs_readlink(path)
+    var target_buf: [GOLIATH_PATH_MAX]u8
+    let target: StrView = match kfs_readlink(path, @target_buf)
         Ok(t) => t
-        Err(e) => return PathAttempt { forward: false, value: e as i64 }
+        Err(e) => return refused_or_forward(e, sys_here)
     let n: i64 = if (target.len as u64) < r10 then target.len else r10 as i64
     let out: Span<u8> = span_from_ptr<u8>(rdx as *u8, n)
     for i in 0..n

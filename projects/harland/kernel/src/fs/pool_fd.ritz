@@ -1,0 +1,268 @@
+# An fd on a file or directory of the persistent tree (/var, /home)
+#
+# docs/PERSISTENT_TREE.md §1. The pool is the only copy of the tree, so an
+# fd holds a goliath FileHandle (or a DirHandle) and every read, write and
+# stat goes to the pool through fs/kfs.ritz's kfs_pool_* calls; nothing of
+# the file is kept in RAM.
+#
+# A truncating open (O_TRUNC on a writable fd, or a create an O_SYNC open
+# defers to its close) writes a shadow file and its last close moves the
+# shadow over the path: the save contract the runtime tree's close-time
+# commit gives (fs/syscall.ritz, "What close commits"). The close commits
+# the shadow when the fd wrote a byte, or when the process's close(2)
+# closes a truncating or deferred-create fd; an exit before the first write
+# drops it, leaving the old file. Any other writable fd writes the file in
+# place. fs/syscall.ritz keeps the fd's position, flags and path; this
+# module the handles.
+
+import serial { StrView }
+import ritzlib.result
+import ritzlib.option
+import syscall.errno { Errno }
+import fs.vfs { O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_APPEND, O_SYNC, O_DIRECTORY }
+import goliath.namespace { NsStat }
+import goliath.volume { FileHandle, DirHandle, EntriesPage, VolumeEntry, VolumeStat }
+import goliath.inode { InodeKind }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { strview_from_bytes }
+import fs.dirent { DirentFill, dirent_put, DT_DIR, DT_REG, DT_LNK }
+import fs.persist { Shadow, SyncMark, PublishAs }
+import fs.open_plan { OpenPlan, open_plan }
+import fs.kfs {
+    kfs_pool_stat, kfs_pool_open, kfs_pool_close, kfs_pool_stat_handle, kfs_pool_read,
+    kfs_pool_write, kfs_pool_truncate, kfs_pool_chmod_handle, kfs_pool_create, kfs_pool_shadow,
+    kfs_pool_publish, kfs_pool_discard, kfs_pool_open_dir, kfs_pool_entries, kfs_fsync,
+    kfs_save_later
+}
+
+# What a pool fd has open.
+pub enum PoolFd
+    NotPool                     # not a pool fd
+    File(PoolOpen)
+    Dir(PoolList)
+
+# A file fd: the file itself, or a truncating open's shadow.
+pub struct PoolOpen
+    target: Option<FileHandle>  # the file, for an fd that writes in place or only reads
+    shadow: Option<Shadow>      # a truncating open's new contents, published at close
+    deferred: bool              # an O_SYNC create: the path has no file until the close
+    excl: bool                  # the deferred create was O_EXCL: the close re-checks it
+    wrote: bool                 # a byte written, or a truncate: the close commits
+
+# What one write did: its offset and the bytes it wrote.
+pub struct PoolWrite
+    at: u64
+    count: u64
+
+# A directory fd: where the next getdents starts.
+pub struct PoolList
+    d: DirHandle
+    cookie: u64                 # the page the next listing starts in
+    skip: i64                   # entries of that page already listed
+    done: bool                  # the last page was listed
+
+# Entries asked of the pool at a time by getdents.
+const LIST_PAGE: i64 = 64
+
+fn writes(flags: i32) -> bool
+    (flags & (O_WRONLY | O_RDWR | O_TRUNC | O_APPEND)) != 0
+
+fn is_sync(flags: i32) -> bool
+    (flags & O_SYNC) == O_SYNC
+
+# Whether an open with `flags` replaces the file at its close.
+fn truncates(flags: i32) -> bool
+    (flags & O_TRUNC) != 0 and (flags & (O_WRONLY | O_RDWR)) != 0
+
+# Open `path` in the pool for `flags`, creating it with `mode` as
+# fs/open_plan.ritz decides: what the fd holds. NoEnt for a missing path
+# without O_CREAT, Exist under O_CREAT | O_EXCL, IsDir for a write to a
+# directory, NotDir for O_DIRECTORY on a file, Inval for O_DIRECTORY with a
+# write or create flag.
+pub fn pool_fd_open(path: StrView, flags: i32, mode: u32) -> Result<PoolFd, Errno>
+    let found: Option<NsStat> = match kfs_pool_stat(path)
+        Ok(st) => Some(st)
+        Err(e) =>
+            if e != Errno.NoEnt
+                return Err(e)
+            None
+    if (flags & O_DIRECTORY) != 0
+        if writes(flags) or (flags & O_CREAT) != 0
+            return Err(Errno.Inval)
+        match found
+            Some(st) =>
+                if not st.is_dir
+                    return Err(Errno.NotDir)
+            None => return Err(Errno.NoEnt)
+        return open_list(path)
+    match open_plan(found.is_some(), flags, true)?
+        Existing =>
+            let st: NsStat = match found
+                Some(existing) => existing
+                None => unreachable("open_plan's Existing is a path that is there")
+            if st.is_dir
+                if writes(flags)
+                    return Err(Errno.IsDir)
+                return open_list(path)
+            if truncates(flags)
+                return open_shadow(st.mode, false, false)
+            open_target(path)
+        CreateNow =>
+            kfs_pool_create(path, mode, (flags & O_EXCL) != 0)?
+            if truncates(flags)
+                return open_shadow(mode, false, false)
+            open_target(path)
+        CreateAtClose => open_shadow(mode, true, (flags & O_EXCL) != 0)
+
+fn open_list(path: StrView) -> Result<PoolFd, Errno>
+    let d: DirHandle = kfs_pool_open_dir(path)?
+    Ok(PoolFd.Dir(PoolList { d: d, cookie: 0, skip: 0, done: false }))
+
+fn open_target(path: StrView) -> Result<PoolFd, Errno>
+    let h: FileHandle = kfs_pool_open(path)?
+    Ok(PoolFd.File(PoolOpen { target: Some(h), shadow: None, deferred: false, excl: false, wrote: false }))
+
+fn open_shadow(mode: u32, deferred: bool, excl: bool) -> Result<PoolFd, Errno>
+    let s: Shadow = kfs_pool_shadow(mode)?
+    Ok(PoolFd.File(PoolOpen { target: None, shadow: Some(s), deferred: deferred, excl: excl, wrote: false }))
+
+impl PoolOpen
+    # The handle reads and writes go to: the shadow while there is one.
+    # BadF once a failed fsync took the shadow and left no file.
+    fn io(self: @PoolOpen) -> Result<FileHandle, Errno>
+        match self.shadow
+            Some(s) => Ok(s.h)
+            None =>
+                match self.target
+                    Some(h) => Ok(h)
+                    None => Err(Errno.BadF)
+
+    # Bytes from `off` into `out`: the count, short at the end.
+    pub fn read(self: @PoolOpen, off: u64, out: [u8]) -> Result<i64, Errno>
+        let h: FileHandle = self.io()?
+        kfs_pool_read(@h, off, out)
+
+    # `data` at `off`, or at the end under O_APPEND: where the write went
+    # and how much of it, short when the pool refused a later piece. An
+    # O_SYNC fd that writes in place syncs; a shadow is synced at its
+    # close.
+    pub fn write(self: @&PoolOpen, off: u64, data: [u8], flags: i32, mark: @&SyncMark) -> Result<PoolWrite, Errno>
+        let h: FileHandle = self.io()?
+        var at: u64 = off
+        if (flags & O_APPEND) != 0
+            at = kfs_pool_stat_handle(@h)?.size
+        let n: u64 = kfs_pool_write(@h, at, data)?
+        self.wrote = true
+        if is_sync(flags) and self.shadow.is_none()
+            kfs_fsync(mark)?
+        Ok(PoolWrite { at: at, count: n })
+
+    # The file as fstat reports it: the shadow's bytes and mode while there
+    # is one.
+    pub fn stat(self: @PoolOpen) -> Result<NsStat, Errno>
+        let h: FileHandle = self.io()?
+        kfs_pool_stat_handle(@h)
+
+    # Its size: the shadow's while there is one.
+    pub fn size(self: @PoolOpen) -> Result<u64, Errno>
+        Ok(self.stat()?.size)
+
+    # ftruncate: cut or grow to `len`.
+    pub fn truncate(self: @&PoolOpen, len: u64) -> Result<(), Errno>
+        let h: FileHandle = self.io()?
+        kfs_pool_truncate(@h, len)?
+        self.wrote = true
+        Ok(())
+
+    # fchmod.
+    pub fn chmod(self: @PoolOpen, mode: u32) -> Result<(), Errno>
+        let h: FileHandle = self.io()?
+        kfs_pool_chmod_handle(@h, mode)
+
+    # fsync: a shadow is published now, through `path`, and the fd writes
+    # the published file in place from here; then every change so far is
+    # made durable. A failed publish takes the shadow with it.
+    pub fn fsync(self: @&PoolOpen, path: StrView, flags: i32, mark: @&SyncMark) -> Result<(), Errno>
+        match self.shadow
+            Some(s) =>
+                self.shadow = None
+                let how: PublishAs = PublishAs { durable: is_sync(flags), keep: true, excl: self.excl }
+                match kfs_pool_publish(s, path, how)?
+                    Some(h) => self.target = Some(h)
+                    None => unreachable("a kept publish gives its handle")
+                self.deferred = false
+                self.excl = false
+            None => pass
+        kfs_fsync(mark)
+
+    # The fd's last close: a shadow published through `path` when the close
+    # commits (`commits`, the rule in this module's header, or a byte
+    # written), else dropped; the handles given back. Saving is owed
+    # (kfs_save_later) unless the publish synced. The publish's Errno, if
+    # any.
+    pub fn close(self: PoolOpen, path: StrView, flags: i32, commits: bool) -> Result<(), Errno>
+        var r: Result<(), Errno> = Ok(())
+        match self.shadow
+            Some(s) =>
+                if commits or self.wrote
+                    let how: PublishAs = PublishAs { durable: is_sync(flags), keep: false, excl: self.excl }
+                    r = match kfs_pool_publish(s, path, how)
+                        Ok(_) => Ok(())
+                        Err(e) => Err(e)
+                else
+                    r = kfs_pool_discard(s)
+            None => pass
+        match self.target
+            Some(h) =>
+                let closed: Result<(), Errno> = kfs_pool_close(h)
+                if r.is_ok()
+                    r = closed
+            None => pass
+        if r.is_ok() and (self.wrote or commits) and not is_sync(flags)
+            let _ = kfs_save_later()
+        r
+
+impl PoolList
+    # getdents64: the records of the entries from where the last call
+    # stopped, as many as fit `out` (fs/dirent.ritz). `listed` counts the
+    # entries earlier calls gave, each record's d_off its successor's index.
+    # Ok({ 0, listed }) at the end; Inval when `out` can't hold the next.
+    pub fn fill(self: @&PoolList, out: Span<u8>, listed: i32) -> Result<DirentFill, Errno>
+        var at: i64 = 0
+        var index: i32 = listed
+        while not self.done
+            let page: EntriesPage = kfs_pool_entries(@self.d, self.cookie, LIST_PAGE)?
+            var taken: i64 = self.skip
+            while taken < page.entries.len()
+                let e: @VolumeEntry = @page.entries[taken]
+                let name: StrView = strview_from_bytes(span_from_vec<u8>(@e.name))
+                match dirent_put(out, at, e.stat.ino, index as i64 + 1, pool_dirent_type(@e.stat), name)
+                    Some(n) => at = at + n
+                    None =>
+                        self.skip = taken
+                        if at == 0
+                            return Err(Errno.Inval)
+                        return Ok(DirentFill { bytes: at, next: index })
+                index = index + 1
+                taken += 1
+            self.skip = 0
+            match page.next
+                Some(c) => self.cookie = c
+                None => self.done = true
+        Ok(DirentFill { bytes: at, next: index })
+
+# getdents64's d_type for a pool entry.
+fn pool_dirent_type(st: @VolumeStat) -> u8
+    match st.kind
+        Directory => DT_DIR
+        File => DT_REG
+        Symlink => DT_LNK
+
+# An open no fd took (the table was full): its shadow dropped, its handle
+# given back.
+pub fn pool_fd_abandon(opened: PoolFd)
+    match opened
+        File(o) =>
+            let _ = o.close("", 0, false)
+        Dir(_) => pass
+        NotPool => pass

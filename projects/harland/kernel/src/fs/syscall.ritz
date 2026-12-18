@@ -22,13 +22,14 @@ import tty.pty {
 import tty.ldisc { TTY_FG_NONE, TTY_FG_CHILDREN, TTY_FG_PID }
 import ritzlib.span { Span }
 import syscall.errno { Errno }
-import fs.kfs { KFS_OK, kfs_get, kfs_persist_get, kfs_ns_for, kfs_is_persist, kfs_is_durable, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_has_storage, kfs_resolve, kfs_symlink, kfs_dataset, SyncMark, kfs_sync_mark, kfs_fsync }
+import fs.kfs { KFS_OK, kfs_get, kfs_is_persist, kfs_is_durable, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_has_storage, kfs_resolve, kfs_symlink, SyncMark, kfs_sync_mark, kfs_fsync, kfs_tmp_check, kfs_pool_stat }
+import fs.pool_fd { PoolFd, PoolOpen, PoolList, PoolWrite, pool_fd_open, pool_fd_abandon }
 import fs.links { Follow }
 import fs.open_plan { WriteMode, OpenPlan, open_plan }
 import fs.wcommit { rename_write, WriteRun, WriteBuffer, write_run, write_stays_in_buffer, commit_size, commit_merge, read_window }
-import fs.stat { Stat, stat_of_entry, stat_console, stat_null, stat_pipe, stat_pty }
-import fs.dirent { dirent_fill }
-import fs.route { route, Tree, route_is_sys, route_is_null }
+import fs.stat { Stat, stat_of_entry, stat_of_pool_entry, stat_console, stat_null, stat_pipe, stat_pty }
+import fs.dirent { dirent_fill, DirentFill }
+import fs.route { route, Tree, route_is_sys, route_is_null, route_is_image }
 import fs.sysdata { sys_is_dir, sys_snapshot, sys_stat_of, sys_dirent_fill, SysSnapshot }
 import goliath.namespace {
     Namespace, NsStat, namespace_resolve, namespace_store, namespace_hold, namespace_unhold,
@@ -86,6 +87,8 @@ struct FsFile
     sysdir: bool            # A /sys directory: path holds its /sys path, position
                             # the index of the next child getdents64/readdir lists
     sync_mark: SyncMark     # The failed syncs its fsync has yet to report
+    pool: PoolFd            # A /var or /home file or directory: its handles in the
+                            # pool (fs/pool_fd.ritz); the blob fields go unused
 
 # A rename's change to one writable fd's path (sys_rename), held between
 # reserving it and committing or undoing it.
@@ -376,6 +379,7 @@ fn sys_open_sys(p: *FsProc, path: StrView, flags: i32) -> i64
     (*f).blob_id = blob_id_zero()
     (*f).position = 0
     (*f).flags = flags
+    (*f).pool = PoolFd.NotPool
     (*f).wbuf = 0 as *u8
     (*f).wbuf_pos = 0
     (*f).wbuf_size = 0
@@ -441,12 +445,16 @@ fn sys_open_sys(p: *FsProc, path: StrView, flags: i32) -> i64
 pub fn sys_open(path_ptr: *u8, path_len: u64, flags: i32, mode: u32) -> i64
     sys_open_view(StrView { ptr: path_ptr, len: path_len as i64 }, flags, mode)
 
+# Whether an open with `flags` gives an fd that can change the file.
+fn open_writes(flags: i32) -> bool
+    (flags & (O_WRONLY | O_RDWR | O_TRUNC | O_APPEND)) != 0
+
 # The namespace rights an open with `flags` needs on its target, in one
 # capability: READ always, WRITE for an fd that can change the file, CREATE
 # for O_CREAT.
 fn open_rights(flags: i32) -> u32
     var rights: u32 = CAP_RIGHT_READ
-    if (flags & (O_WRONLY | O_RDWR | O_TRUNC | O_APPEND)) != 0
+    if open_writes(flags)
         rights = rights | CAP_RIGHT_WRITE
     if (flags & O_CREAT) != 0
         rights = rights | CAP_RIGHT_CREATE
@@ -476,20 +484,26 @@ fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
     if route(path, kfs_has_storage()) == Tree.Sys
         return sys_open_sys(p, path, flags)
 
-    # A path at or below /var or /home lives in the persistent namespace
-    # (fs/kfs.ritz), what the next boot loads. Everything else is the
-    # runtime tree.
-    let ns: *Namespace = kfs_ns_for(path)
+    # The shipped image is read-only; a create there is refused where it
+    # is made (fs/kfs.ritz).
+    if open_writes(flags) and route_is_image(path)
+        return Errno.RoFs as i64
+
+    # A path at or below /var or /home is the pool's (fs/kfs.ritz), what the
+    # next boot reads. Everything else is the runtime tree.
+    if kfs_is_durable(path)
+        return fs_open_pool(p, path, flags, mode)
+    let ns: *Namespace = kfs_get()
     if ns == 0 as *Namespace
         return Errno.Inval as i64
     if (flags & O_DIRECTORY) != 0
         return fs_open_dir(p, ns, path, flags)
 
     # Resolve the path to a blob ID, and decide what O_CREAT / O_EXCL do
-    # about it (fs/persist.ritz open_plan): an O_SYNC create on /var is
-    # deferred to the close's durable commit, any other create happens now.
+    # about it (fs/open_plan.ritz): in the runtime tree a create happens
+    # now.
     var blob_id: BlobId = namespace_resolve(ns, path)
-    let plan: OpenPlan = match open_plan(not blob_id_is_zero(@blob_id), flags, kfs_is_durable(path))
+    let plan: OpenPlan = match open_plan(not blob_id_is_zero(@blob_id), flags, false)
         Ok(pl) => pl
         Err(e) => return e as i64
     var create: WriteMode = WriteMode.Keep
@@ -533,6 +547,7 @@ fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
     (*f).size = size
     (*f).position = 0
     (*f).flags = flags
+    (*f).pool = PoolFd.NotPool
     (*f).wbuf = 0 as *u8
     (*f).wbuf_pos = 0
     (*f).wbuf_size = 0
@@ -579,6 +594,68 @@ fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
         (*f).path = copy
         (*f).path_len = path.len as u64
 
+    fd as i64
+
+# open(2) of a path in the pool (fs/pool_fd.ritz): an fd on a handle of the
+# file or directory, nothing of it in RAM. The fd keeps its own copy of
+# `path`: what its close publishes a shadow through, and openat's base for
+# a directory. The fd or an Errno as i64, sys_open's return.
+fn fs_open_pool(p: *FsProc, path: StrView, flags: i32, mode: u32) -> i64
+    let opened: PoolFd = match pool_fd_open(path, flags, mode)
+        Ok(o) => o
+        Err(e) => return e as i64
+    let copy: *u8 = kalloc(path.len as u64 + 1)
+    if copy == null
+        pool_fd_abandon(opened)
+        return Errno.NoMem as i64
+    let name: Span<u8> = span_from_ptr<u8>(copy, path.len + 1)
+    name.to(path.len).copy_from(span_from_strview(path))
+    name[path.len] = 0
+    let fd: i32 = match p.fds.alloc()
+        Ok(n) => n
+        Err(e) =>
+            kfree(copy)
+            pool_fd_abandon(opened)
+            return e as i64
+    var meta: NsStat = NsStat {
+        is_dir: false, is_link: false, size: 0, modified: 0, mode: 420, file: 0, links: 1
+    }
+    var position: u64 = 0
+    let is_dir: bool = match opened
+        File(o) =>
+            if (flags & O_APPEND) != 0
+                position = match o.size()
+                    Ok(n) => n
+                    Err(e) =>
+                        kfree(copy)
+                        fs_unopen(p, fd)
+                        pool_fd_abandon(opened)
+                        return e as i64
+            false
+        Dir(_) =>
+            meta = kfs_pool_stat(path).unwrap_or(meta)
+            true
+        NotPool => unreachable("pool_fd_open opens a file or a directory")
+    let f: *FsFile = fs_file(p, fd)
+    (*f).ns = 0 as *Namespace
+    (*f).blob_id = blob_id_zero()
+    (*f).data_ptr = 0 as *u8
+    (*f).size = 0
+    (*f).position = position
+    (*f).flags = flags
+    (*f).wbuf = 0 as *u8
+    (*f).wbuf_pos = 0
+    (*f).wbuf_size = 0
+    (*f).wbuf_cap = 0
+    (*f).path = copy
+    (*f).path_len = path.len as u64
+    (*f).meta = meta
+    (*f).create = WriteMode.Keep
+    (*f).dir = is_dir
+    (*f).sys = false
+    (*f).sysdir = false
+    (*f).sync_mark = kfs_sync_mark()
+    (*f).pool = opened
     fd as i64
 
 # open(2) of the null device: an fd that reads nothing and drops what is
@@ -632,6 +709,7 @@ fn fs_open_dir(p: *FsProc, ns: *Namespace, path: StrView, flags: i32) -> i64
     (*f).size = 0
     (*f).position = 0
     (*f).flags = flags
+    (*f).pool = PoolFd.NotPool
     (*f).wbuf = 0 as *u8
     (*f).wbuf_pos = 0
     (*f).wbuf_size = 0
@@ -672,7 +750,11 @@ fn open_target(named: StrView, flags: i32, buf: [u8]) -> Result<StrView, Errno>
 
 # Whether a symbolic link is at `path` (absolute): false when nothing is.
 fn is_link_at(path: StrView) -> bool
-    let ns: *Namespace = kfs_ns_for(path)
+    if kfs_is_durable(path)
+        return match kfs_pool_stat(path)
+            Ok(st) => st.is_link
+            Err(_) => false
+    let ns: *Namespace = kfs_get()
     if ns == 0 as *Namespace
         return false
     match namespace_stat(ns, path)
@@ -766,9 +848,14 @@ pub fn sys_fstat(fd: i32) -> Option<Stat>
     let p: *FsProc = fs_current_proc()
     let f: *FsFile = fs_file(p, fd)
     if f != 0 as *FsFile
-        var record: Stat = stat_of_entry(f.meta, readable_size(f)?)
-        record.dataset = kfs_dataset(f.ns)
-        return Some(record)
+        match f.pool
+            File(o) =>
+                return match o.stat()
+                    Ok(st) => Some(stat_of_pool_entry(st, st.size))
+                    Err(_) => None
+            Dir(_) => return Some(stat_of_pool_entry(f.meta, readable_size(f)?))
+            NotPool => pass
+        return Some(stat_of_entry(f.meta, readable_size(f)?))
     if p != 0 as *FsProc and fs_is_pipe(p, fd)
         return Some(stat_pipe())
     if p != 0 as *FsProc and fs_is_pty(p, fd)
@@ -834,6 +921,10 @@ fn fs_close_file(p: *FsProc, fd: i32, by: CloseBy) -> i32
             Ok(_) => 0
             Err(e) => e as i32
     let f: *FsFile = fs_file(p, fd)
+    match (*f).pool
+        File(o) => return fs_close_pool(p, fd, f, o, by)
+        Dir(_) => return fs_close_pool_dir(p, fd, f)
+        NotPool => pass
     # Whether closing this fd committed bytes to the persistent subtree, and
     # so owes the storage device a (debounced) save.
     let wrote: bool = fs_close_commits(f, by)
@@ -865,6 +956,45 @@ fn fs_close_file(p: *FsProc, fd: i32, by: CloseBy) -> i32
         kfs_save_later()
     flush_result
 
+# The last close of a pool file fd (fs/pool_fd.ritz PoolOpen.close): its
+# shadow published through the fd's path, or dropped, under the rule of
+# "What close commits" below; 0 or the Errno close returns. A shadow whose
+# path a rename detached publishes nowhere: Io, as a runtime fd's commit
+# with no path.
+fn fs_close_pool(p: *FsProc, fd: i32, f: *FsFile, o: PoolOpen, by: CloseBy) -> i32
+    let flags: i32 = (*f).flags
+    let commits: bool = match by
+        CloseBy.Close => fs_truncates(flags) or o.deferred
+        CloseBy.Exit => false
+    var result: i32 = 0
+    if (*f).path == 0 as *u8
+        let _ = o.close("", flags, false)
+        if commits or o.wrote
+            result = Errno.Io as i32
+    else
+        let path: StrView = StrView { ptr: (*f).path, len: (*f).path_len as i64 }
+        result = match o.close(path, flags, commits)
+            Ok(_) => 0
+            Err(e) => e as i32
+        kfree((*f).path)
+    (*f).path = 0 as *u8
+    (*f).path_len = 0
+    (*f).pool = PoolFd.NotPool
+    match p.fds.free(fd)
+        Ok(_) => result
+        Err(e) => e as i32
+
+# The last close of a pool directory fd: nothing in the pool to give back.
+fn fs_close_pool_dir(p: *FsProc, fd: i32, f: *FsFile) -> i32
+    if (*f).path != 0 as *u8
+        kfree((*f).path)
+    (*f).path = 0 as *u8
+    (*f).path_len = 0
+    (*f).pool = PoolFd.NotPool
+    match p.fds.free(fd)
+        Ok(_) => 0
+        Err(e) => e as i32
+
 # ============================================================================
 # sys_read - Read from a file
 # ============================================================================
@@ -890,6 +1020,16 @@ pub fn sys_fs_read(fd: i32, buf: *u8, count: u64) -> i64
     let flags: i32 = f.flags
     if (flags & O_WRONLY) != 0 and (flags & O_RDWR) == 0
         return Errno.BadF as i64  # Write-only, can't read
+
+    match f.pool
+        File(o) =>
+            return match o.read(f.position, span_from_ptr<u8>(buf, count as i64))
+                Ok(n) =>
+                    f.position = f.position + n as u64
+                    n
+                Err(e) => e as i64
+        Dir(_) => return Errno.IsDir as i64
+        NotPool => pass
 
     let pos: u64 = f.position
     let size: u64 = f.size
@@ -921,10 +1061,17 @@ fn write_buffer_of(f: *FsFile) -> WriteBuffer
 
 # Preserve earlier writes when a seek changes the next write's offset.
 # Rebuild the run on growth or a backward extension. Contiguous appends
-# within the current allocation need only copy the incoming bytes.
+# within the current allocation need only copy the incoming bytes. A /tmp
+# file whose run would take /tmp past its cap is NoSpc here, before the
+# buffer grows; a write the buffer already holds is left to the close's
+# commit, which counts the bytes exactly.
 fn reserve_run(f: *FsFile, run: WriteRun) -> Result<(), Errno>
     if write_buffer_of(f).holds(run)
         return Ok(())
+    let projected: u64 = match commit_size(f.size, run.start, run.size)
+        Some(n) => n
+        None => return Err(Errno.Inval)
+    kfs_tmp_check(StrView { ptr: f.path, len: f.path_len as i64 }, f.meta.size, projected)?
     let cap: u64 = write_buffer_of(f).grown_cap(run)
     let fresh: *u8 = kalloc(cap)
     if fresh == null
@@ -952,6 +1099,19 @@ pub fn sys_fs_write(fd: i32, buf: *u8, count: u64) -> i64
         return Errno.BadF as i64  # Read-only
     if count == 0
         return 0  # a zero-byte write changes nothing, not even the position
+
+    match f.pool
+        File(o) =>
+            var open: PoolOpen = o
+            let wrote: Result<PoolWrite, Errno> = open.write(f.position, span_from_ptr<u8>(buf, count as i64), flags, @&f.sync_mark)
+            f.pool = PoolFd.File(open)
+            return match wrote
+                Ok(w) =>
+                    f.position = w.at + w.count
+                    w.count as i64
+                Err(e) => e as i64
+        Dir(_) => return Errno.IsDir as i64
+        NotPool => pass
 
     let run: WriteRun = match write_run(
         f.size, f.wbuf_pos, f.wbuf_size, f.position, count, (flags & O_APPEND) != 0
@@ -1132,6 +1292,16 @@ pub fn sys_getdents64(fd: i32, out: Span<u8>) -> Result<i64, Errno>
         return Err(Errno.BadF)
     if not (*f).dir
         return Err(Errno.NotDir)
+    match (*f).pool
+        Dir(l) =>
+            var list: PoolList = l
+            let filled: Result<DirentFill, Errno> = list.fill(out, (*f).position as i32)
+            (*f).pool = PoolFd.Dir(list)
+            let fill: DirentFill = filled?
+            (*f).position = fill.next as u64
+            return Ok(fill.bytes)
+        File(_) => return Err(Errno.NotDir)
+        NotPool => pass
     # A /sys directory lists its live children, not a held blob.
     if (*f).sysdir
         let reader: u64 = fs_current_proc().pid
@@ -1160,9 +1330,16 @@ pub fn sys_lseek(fd: i32, offset: i64, whence: i32) -> i64
     if f == 0 as *FsFile
         return Errno.BadF as i64
 
-    let size: u64 = match readable_size(f)
+    var size: u64 = match readable_size(f)
         Some(total) => total
         None => return Errno.Inval as i64
+    match (*f).pool
+        File(o) =>
+            size = match o.size()
+                Ok(n) => n
+                Err(e) => return e as i64
+        Dir(_) => pass
+        NotPool => pass
     var new_pos: i64
 
     if whence == SEEK_SET
@@ -1402,6 +1579,18 @@ pub fn sys_ftruncate(fd: i32, length: i64) -> i64
     let flags: i32 = (*f).flags
     if (flags & O_WRONLY) == 0 and (flags & O_RDWR) == 0
         return Errno.Inval as i64
+    match (*f).pool
+        File(o) =>
+            var open: PoolOpen = o
+            let cut: Result<(), Errno> = open.truncate(length as u64)
+            (*f).pool = PoolFd.File(open)
+            if cut.is_ok() and not fs_is_sync(flags)
+                kfs_save_later()
+            return match cut
+                Ok(_) => 0
+                Err(e) => e as i64
+        Dir(_) => return Errno.IsDir as i64
+        NotPool => pass
     if (*f).path == 0 as *u8
         return Errno.Inval as i64
 
@@ -1526,6 +1715,17 @@ pub fn sys_fsync(fd: i32) -> Result<(), Errno>
         if fs_is_pipe(p, fd) or fs_is_pty(p, fd) or (fd >= 0 and fd <= 2)
             return Err(Errno.Inval)
         return Err(Errno.BadF)
+    match (*f).pool
+        File(o) =>
+            if (*f).path == 0 as *u8
+                return Err(Errno.Io)
+            var open: PoolOpen = o
+            let path: StrView = StrView { ptr: (*f).path, len: (*f).path_len as i64 }
+            let synced: Result<(), Errno> = open.fsync(path, (*f).flags, @&(*f).sync_mark)
+            (*f).pool = PoolFd.File(open)
+            return synced
+        Dir(_) => return kfs_fsync(@&(*f).sync_mark)
+        NotPool => pass
     if fs_close_commits(f, CloseBy.Close)
         if (*f).path == 0 as *u8
             return Err(Errno.Io)
@@ -1536,10 +1736,8 @@ pub fn sys_fsync(fd: i32) -> Result<(), Errno>
         if c.owned != 0 as *u8
             kfree(c.owned)
         committed?
-    let persist: *Namespace = kfs_persist_get()
-    if persist == 0 as *Namespace or (*f).ns != persist or not kfs_has_storage() or fs_is_sync((*f).flags)
-        return Ok(())
-    kfs_fsync(@&(*f).sync_mark)
+    # A runtime-tree fd has nothing to make durable.
+    Ok(())
 
 # ============================================================================
 # sys_link - A second name for a file
@@ -1557,7 +1755,8 @@ pub fn sys_link(from: StrView, to: StrView) -> Result<(), Errno>
     if kfs_get() == 0 as *Namespace
         return Err(Errno.Inval)
     let file: u64 = kfs_link(from, to)?
-    fs_identify_open(kfs_ns_for(from), from, file)
+    if not kfs_is_durable(from)
+        fs_identify_open(kfs_get(), from, file)
     if kfs_is_durable(to)
         kfs_save_later()
     Ok(())
@@ -1601,6 +1800,14 @@ pub fn sys_fchmod(fd: i32, mode: u32) -> Result<(), Errno>
     let path: StrView = StrView { ptr: f.path, len: f.path_len as i64 }
     if not cap_ns_allows(p.pid as u32, path, CAP_RIGHT_WRITE)
         return Err(Errno.Perm)
+    match (*f).pool
+        File(o) =>
+            o.chmod(mode & 511)?
+            if not fs_is_sync((*f).flags)
+                kfs_save_later()
+            return Ok(())
+        Dir(_) => return sys_chmod(path, mode)
+        NotPool => pass
     if fs_deferred(f)
         (*f).create = WriteMode.Set(mode & 511)
     else
@@ -1663,6 +1870,18 @@ pub fn fs_sync() -> i32
 pub fn is_fs_fd(fd: i32) -> bool
     fs_file(fs_current_proc(), fd) != 0 as *FsFile
 
+# Whether a read or fstat of `fd` touches only this process's FsFile, so an
+# AP may serve it: a runtime-tree file fd. A pool fd reads the pool, which
+# is the BSP's.
+pub fn fs_read_is_local(fd: i32) -> bool
+    let f: *FsFile = fs_file(fs_current_proc(), fd)
+    if f == 0 as *FsFile
+        return false
+    match f.pool
+        NotPool => true
+        File(_) => false
+        Dir(_) => false
+
 # Whether fd is the null device: a read of it ends at once, a write of it
 # is dropped whole.
 pub fn is_null_fd(fd: i32) -> bool
@@ -1676,6 +1895,10 @@ pub fn fs_write_is_local(fd: i32, count: u64) -> bool
     let f: *FsFile = fs_file(fs_current_proc(), fd)
     if f == 0 as *FsFile
         return false
+    match f.pool
+        NotPool => pass
+        File(_) => return false
+        Dir(_) => return false
     let flags: i32 = f.flags
     if (flags & O_WRONLY) == 0 and (flags & O_RDWR) == 0
         return true

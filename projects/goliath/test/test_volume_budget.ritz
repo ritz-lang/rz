@@ -1,0 +1,233 @@
+# A volume read under a node budget: a tree several times the budget is
+# read end to end, by path and through handles, and the nodes the tree keeps
+# loaded never pass the budget between operations; what it dropped reads
+# back the same, and changes made under the budget survive a commit.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.string { String, string_new }
+import goliath.pool_mount { PoolDevices }
+import goliath.pool_space { PoolSpace }
+import goliath.txg { Groups }
+import goliath.volume { Volume, VolumeEntry, FileHandle }
+import test.support.file_volume { bytes_of, same }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { formatted_set, opened }
+
+type Vol = Volume<PoolDevices<SimLabels>, PoolSpace>
+
+const T1: i64 = 1000
+const T2: i64 = 2000
+
+const DIRS: i64 = 8
+const FILES_PER_DIR: i64 = 120
+# Bytes of file `i`: most inline in the inode, every seventh in records.
+const SMALL_FILE: i64 = 200
+const RECORD_FILE: i64 = 9000
+# Loaded nodes the budget allows: enough for a lookup's path, a quarter of
+# the tree at most.
+const BUDGET: i64 = 6
+# A handle's reads, in pieces of this many bytes.
+const PIECE: i64 = 1000
+
+fn file_len(i: i64) -> i64
+    if i % 7 == 0 then RECORD_FILE else SMALL_FILE
+
+fn seed_of(d: i64, i: i64) -> i64
+    d * 1000 + i
+
+[[test_helper]]
+fn fresh() -> Vol
+    match Volume.open(opened(formatted_set(1)), T1)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "the volume opens"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+fn reopened(v: Vol) -> Vol
+    var g: Groups<PoolDevices<SimLabels>, PoolSpace> = v.into_groups()
+    match g.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit"
+    let devs: Vec<SimLabels> = g.close().close()
+    match Volume.open(opened(devs), T2)
+        Ok(again) => again
+        Err(_) =>
+            assert false, "the volume opens again"
+            unreachable("the assert stops the test")
+
+# A volume holding DIRS directories of FILES_PER_DIR files, committed and
+# opened again, so nothing of it is loaded but the root.
+[[test_helper]]
+fn populated() -> Vol
+    var v: Vol = fresh()
+    var path: String = string_new()
+    for d in 0..DIRS
+        path.clear()
+        format_into(@&path, "/d{d}")
+        match v.make_dir(path.as_view(), 493, T1)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "mkdir"
+        for i in 0..FILES_PER_DIR
+            path.clear()
+            format_into(@&path, "/d{d}/file-with-a-longish-name-{i}")
+            let data: Vec<u8> = bytes_of(file_len(i), seed_of(d, i))
+            match v.write(path.as_view(), data[0..data.len()], None, false, T1)
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "write"
+    reopened(v)
+
+[[test_helper]]
+fn within_budget(v: @&Vol)
+    let resident: i64 = v.groups().resident_nodes()
+    if resident > BUDGET
+        eprintln("budget: {resident} nodes loaded, budget {BUDGET}")
+    assert resident <= BUDGET, "the loaded nodes stay within the budget"
+
+# Every file of `populated`, read whole by path, checked against what was
+# written; the budget checked after each read when `bounded`.
+[[test_helper]]
+fn read_all_by_path(v: @&Vol, bounded: bool)
+    var path: String = string_new()
+    for d in 0..DIRS
+        for i in 0..FILES_PER_DIR
+            path.clear()
+            format_into(@&path, "/d{d}/file-with-a-longish-name-{i}")
+            match v.read(path.as_view())
+                Ok(got) =>
+                    let want: Vec<u8> = bytes_of(file_len(i), seed_of(d, i))
+                    same(@got, @want)
+                Err(_) =>
+                    assert false, "read"
+            if bounded
+                within_budget(v)
+
+# The file at `path` read through a handle, PIECE bytes at a time, the
+# budget checked after each piece.
+[[test_helper]]
+fn read_by_handle(v: @&Vol, path: @String, len: i64) -> Vec<u8>
+    let h: FileHandle = match v.open_file(path.as_view())
+        Ok(handle) => handle
+        Err(_) =>
+            assert false, "open"
+            unreachable("the assert stops the test")
+    var out: Vec<u8> = vec_zeroed<u8>(len)
+    var off: i64 = 0
+    while off < len
+        let end: i64 = if off + PIECE < len then off + PIECE else len
+        match v.read_at(@h, off as u64, out[off..end])
+            Ok(n) =>
+                assert n == end - off, "a whole piece"
+            Err(_) =>
+                assert false, "read_at"
+        within_budget(v)
+        off = end
+    match v.close_file(h)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "close"
+    out
+
+[[test]]
+fn test_volume_budget_tree_is_four_times_the_budget() -> i32
+    var v: Vol = populated()
+    read_all_by_path(@&v, false)
+    let whole: i64 = v.groups().resident_nodes()
+    if whole < 4 * BUDGET
+        eprintln("budget: the whole tree is {whole} nodes")
+    assert whole >= 4 * BUDGET, "the tree holds four times the budget"
+    0
+
+[[test]]
+fn test_volume_budget_holds_while_every_file_is_read_by_path() -> i32
+    var v: Vol = populated()
+    v.groups().set_node_budget(BUDGET)
+    within_budget(@&v)
+    read_all_by_path(@&v, true)
+    0
+
+[[test]]
+fn test_volume_budget_holds_while_every_directory_is_listed() -> i32
+    var v: Vol = populated()
+    v.groups().set_node_budget(BUDGET)
+    var path: String = string_new()
+    for d in 0..DIRS
+        path.clear()
+        format_into(@&path, "/d{d}")
+        match v.entries(path.as_view())
+            Ok(list) =>
+                assert list.len() == FILES_PER_DIR, "every file listed"
+            Err(_) =>
+                assert false, "entries"
+        within_budget(@&v)
+    0
+
+[[test]]
+fn test_volume_budget_holds_while_files_are_read_through_handles() -> i32
+    var v: Vol = populated()
+    v.groups().set_node_budget(BUDGET)
+    var path: String = string_new()
+    for d in 0..DIRS
+        var i: i64 = 0
+        while i < FILES_PER_DIR
+            path.clear()
+            format_into(@&path, "/d{d}/file-with-a-longish-name-{i}")
+            let got: Vec<u8> = read_by_handle(@&v, @path, file_len(i))
+            let want: Vec<u8> = bytes_of(file_len(i), seed_of(d, i))
+            same(@got, @want)
+            i += 7
+    0
+
+[[test]]
+fn test_volume_budget_keeps_changes_made_under_it() -> i32
+    var v: Vol = populated()
+    v.groups().set_node_budget(BUDGET)
+    let fresh_bytes: Vec<u8> = bytes_of(RECORD_FILE, 77)
+    var path: String = string_new()
+    for d in 0..DIRS
+        path.clear()
+        format_into(@&path, "/d{d}/file-with-a-longish-name-3")
+        match v.write(path.as_view(), fresh_bytes[0..fresh_bytes.len()], None, false, T2)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "rewrite"
+        path.clear()
+        format_into(@&path, "/d{d}/file-with-a-longish-name-5")
+        match v.remove(path.as_view(), T2)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "remove"
+    read_all_after_changes(@&v, @fresh_bytes)
+    var again: Vol = reopened(v)
+    again.groups().set_node_budget(BUDGET)
+    read_all_after_changes(@&again, @fresh_bytes)
+    0
+
+# `populated`'s files after test_volume_budget_keeps_changes_made_under_it
+# rewrote file 3 and removed file 5 of every directory.
+[[test_helper]]
+fn read_all_after_changes(v: @&Vol, rewritten: @Vec<u8>)
+    var path: String = string_new()
+    for d in 0..DIRS
+        for i in 0..FILES_PER_DIR
+            path.clear()
+            format_into(@&path, "/d{d}/file-with-a-longish-name-{i}")
+            match v.read(path.as_view())
+                Ok(got) =>
+                    assert i != 5, "a removed file is gone"
+                    if i == 3
+                        same(@got, rewritten)
+                    else
+                        let want: Vec<u8> = bytes_of(file_len(i), seed_of(d, i))
+                        same(@got, @want)
+                Err(_) =>
+                    assert i == 5, "every other file reads"
+    let entries: Vec<VolumeEntry> = match v.entries("/d0")
+        Ok(list) => list
+        Err(_) =>
+            assert false, "entries"
+            unreachable("the assert stops the test")
+    assert entries.len() == FILES_PER_DIR - 1, "one file fewer"

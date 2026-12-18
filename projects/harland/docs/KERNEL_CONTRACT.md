@@ -770,8 +770,10 @@ this table lists exactly its variants (checked by
 | -23 | ENFILE | NFile | Too many open files in the system (a pipe, pty or exchange pool is full) |
 | -24 | EMFILE | MFile | Too many open files in this process (its fd table is at its cap, 4096) |
 | -25 | ENOTTY | NotTy | Not a terminal |
-| -28 | ENOSPC | NoSpc | No space left |
-| -30 | EROFS | RoFs | Read-only file system (/var after a damaged newest state) |
+| -27 | EFBIG | FBig | File too large (past the pool's largest file) |
+| -28 | ENOSPC | NoSpc | No space left (a full pool; /tmp past its cap) |
+| -30 | EROFS | RoFs | Read-only file system (the shipped image: /bin, /lib, /share, /usr; the pool after a damaged newest state) |
+| -31 | EMLINK | MLink | Too many links to one file |
 | -32 | EPIPE | Pipe | Broken pipe (peer closed) |
 | -34 | ERANGE | Range | Buffer too small |
 | -36 | ENAMETOOLONG | NameTooLong | Name too long |

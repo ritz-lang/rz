@@ -21,6 +21,10 @@ was not built. Where those notes and the code disagree, the code wins.
 
 ## What Harland runs today
 
+(Superseded for `/var` and `/home`: the kernel now serves them from the
+pool's `Volume`, read on demand, as `harland/docs/PERSISTENT_TREE.md`
+describes. What follows is the binding this proposal analysed.)
+
 Goliath is the kernel filesystem. `kfs.ritz` keeps two in-memory stores:
 `g_kfs_store` / `g_kfs_ns` for the runtime tree, and `g_kfs_pstore` /
 `g_kfs_pns` for `/var` and `/home` (`kfs.ritz:171`, `:178`). The initramfs
@@ -53,11 +57,12 @@ PMM, and a smaller one merges with its free neighbours
 the file each time: an fd's writes go to a buffer that doubles as it grows
 and is committed once, at close or fsync (`harland/kernel/src/fs/wcommit.ritz`,
 `WriteBuffer.grown_cap`). `BLOB_MAX_SIZE` is 1 GiB (`blob_store.ritz:41`).
-The durable form is the pool (`fs/g2.ritz`). Every change to the persistent
-namespace is made to the pool's open group and intent log too, an `fsync`
-writes the log, and a save commits the group (`save_held`,
-`persist.ritz:189`). The RAM namespace still holds all of `/var` and
-`/home`: mount loads them from the pool. The Goliath 1 format
+That is the runtime tree (`/`, `/tmp`). `/var` and `/home` are the pool
+(`fs/g2.ritz`) and nothing else: no RAM namespace holds them, a change goes
+to the pool's open group and intent log, an `fsync` writes the log, and a
+save commits the group (`fs/persist.ritz`). RAM is a cache of the pool's
+tree nodes, held under a budget of 1/64 of RAM; file data is read per call
+(`harland/docs/PERSISTENT_TREE.md`). The Goliath 1 format
 (`block_store.ritz`, `image.ritz`), images of the live blobs behind two slot
 headers whose load rejects the whole image on one mismatch
 (`image.ritz:191`), is read only to convert an old disk, once
