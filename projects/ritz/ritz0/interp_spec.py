@@ -21,6 +21,13 @@ from typing import Optional
 
 MAX_WIDTH = 4096
 
+# A `{` whose `}` lies only past an escaped quote, in a literal a print
+# builtin splits. ritz1's call_check.ritz says the same.
+QUOTED_BRACE_MESSAGE = (
+    "a print placeholder can't hold a string literal: this `{` closes only "
+    "past a `\\\"`; write `\\{` for a literal brace, or bind the string to a "
+    "name and print `{name}`")
+
 
 def spec_colon(text: str) -> int:
     """Index of the last top-level `:` in a placeholder's raw text, or -1."""

@@ -528,6 +528,19 @@ with no match is a literal brace, as is a lone `}`, `}}`, `\{` or `\}`.
 Whitespace around the expression is ignored, and an empty or unparseable
 placeholder is a compile error.
 
+A placeholder ends at the first quote, so it can't hold a string literal. A
+`{` whose `}` lies only past a `\"` reads both as a placeholder holding one
+and as a literal brace, as JSON's do, so a print literal holding one is a
+compile error rather than verbatim output (AGAST #6412). Write `\{` / `\}`
+for the literal braces, or bind the string to a name and print `{name}`. A
+`{` with no `}` after it at all, as in `"{\"n\":{n},"`, stays a literal
+brace, and a literal anywhere else keeps its bytes.
+
+```ritz body expect-error="a print placeholder can't hold a string literal"
+let n: i64 = 9
+print("{\"n\": {n}}\n")       # print("\{\"n\": {n}\}\n") prints {"n": 9}
+```
+
 A placeholder `{x}` prints through `x`'s `Display` impl (its `show` method,
 `ritzlib.fmt`), and `{x:?}` through `Debug` (AGAST #202). `ritzlib.fmt`
 implements both for the integers, `bool`, `StrView`, `Span<u8>`, `String` and
