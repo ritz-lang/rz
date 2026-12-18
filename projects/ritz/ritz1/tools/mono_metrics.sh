@@ -10,6 +10,7 @@
 #   mono_metrics.sh                 check this tree against the baseline
 #   mono_metrics.sh --report        measure and report, write nothing
 #   mono_metrics.sh --update        write the baseline deliberately
+#                                   (with --only, that case's row alone)
 #   mono_metrics.sh --compare FILE  check a saved measurement, compile nothing
 #
 # A count may fall freely; it may not rise.  An accepted rise, or a
@@ -290,9 +291,23 @@ compare() {
     echo "mono_metrics: baseline reproduced (${#meas_seen[@]} case(s))" >&2
 }
 
+# A measured row as a baseline row, with the default tolerances.
+baseline_row() {
+    printf '%s\t%s\t%s\t%s\t%s\n' \
+        "$1" "$2" "$IR_TOLERANCE_PCT" "$FN_ALLOWANCE" "$3"
+}
+
+# With --only the measurement holds one case: the baseline's other rows are
+# kept verbatim and that case's row is replaced where it stands, or appended.
 write_baseline() {
     local measured=$1
     local tmp
+    local -A fresh=()
+    local c bytes prefixes line
+    while IFS=$'\t' read -r c bytes prefixes; do
+        case "$c" in ''|'#'*) continue ;; esac
+        fresh[$c]=$(baseline_row "$c" "$bytes" "$prefixes")
+    done <"$measured"
     tmp=$(mktemp "${baseline}.XXXXXX") || return 2
     {
         printf '# ritz1 monomorphisation pressure baseline (AGAST #5382).\n'
@@ -300,11 +315,23 @@ write_baseline() {
         printf '# IR bytes may grow by ir_tol_pct; a function count may not grow by more than fn_allowance.\n'
         printf '# Compile wall time is reported by mono_metrics.sh and never compared.\n'
         printf '# case\tir_bytes\tir_tol_pct\tfn_allowance\tprefixes\n'
-        local c bytes prefixes
+        if [ -n "$only" ] && [ -f "$baseline" ]; then
+            while IFS= read -r line; do
+                case "$line" in ''|'#'*) continue ;; esac
+                c=${line%%$'\t'*}
+                if [ -n "${fresh[$c]+x}" ]; then
+                    printf '%s\n' "${fresh[$c]}"
+                    unset 'fresh[$c]'
+                else
+                    printf '%s\n' "$line"
+                fi
+            done <"$baseline"
+        fi
         while IFS=$'\t' read -r c bytes prefixes; do
             case "$c" in ''|'#'*) continue ;; esac
-            printf '%s\t%s\t%s\t%s\t%s\n' \
-                "$c" "$bytes" "$IR_TOLERANCE_PCT" "$FN_ALLOWANCE" "$prefixes"
+            if [ -n "${fresh[$c]+x}" ]; then
+                printf '%s\n' "${fresh[$c]}"
+            fi
         done <"$measured"
     } >"$tmp" || { rm -f "$tmp"; return 2; }
     mv -f "$tmp" "$baseline" || { rm -f "$tmp"; return 2; }

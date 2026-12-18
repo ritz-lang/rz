@@ -161,9 +161,7 @@ hash=$(printf '%*s' "${#src}" '' | tr ' ' a)
 
 def test_ir_bytes_discount_the_checkout_path_and_its_hash(tmp_path: Path):
     """The checkout's path and a private name's hash of it count no bytes."""
-    compiler = tmp_path / "ritz1"
-    compiler.write_text(PATH_ECHOING_COMPILER)
-    compiler.chmod(0o755)
+    compiler = path_echoing_compiler(tmp_path)
     reports = []
     for name in ("w", "a-checkout-whose-path-is-much-longer-than-the-other"):
         tools = tmp_path / name / "projects/ritz/ritz1/tools"
@@ -174,6 +172,48 @@ def test_ir_bytes_discount_the_checkout_path_and_its_hash(tmp_path: Path):
         reports.append(r.stdout)
     assert reports[0] == reports[1]
     assert reports[0].endswith("fixture\t122\tArena=1\n"), reports[0]
+
+
+def path_echoing_compiler(tmp_path: Path) -> Path:
+    compiler = tmp_path / "ritz1"
+    compiler.write_text(PATH_ECHOING_COMPILER)
+    compiler.chmod(0o755)
+    return compiler
+
+
+# Rows a stub-compiled --update --only must leave alone, tolerances included.
+KEPT_ROWS = (
+    "buddhafinger\t9000\t7\t1\tSave=2\n",
+    "test_option\t5000\t5\t0\t-\n",
+)
+
+
+def test_update_only_replaces_its_own_row_and_keeps_the_rest(tmp_path: Path):
+    """--update --only CASE rewrites CASE's row in place; others survive."""
+    baseline = tmp_path / "mono_baseline.tsv"
+    baseline.write_text(
+        BASELINE_HEADER + KEPT_ROWS[0] + "fixture\t1\t5\t0\tStale=9\n"
+        + KEPT_ROWS[1]
+    )
+    r = tool("--update", "--only", "fixture", "--baseline", baseline,
+             "--compiler", path_echoing_compiler(tmp_path))
+    assert r.returncode == 0, r.stderr
+    rows = [line + "\n" for line in baseline.read_text().splitlines()
+            if not line.startswith("#")]
+    assert rows == [KEPT_ROWS[0], "fixture\t122\t5\t0\tArena=1\n",
+                    KEPT_ROWS[1]]
+
+
+def test_update_only_appends_a_case_the_baseline_lacks(tmp_path: Path):
+    """A case new to the baseline is added after the rows it keeps."""
+    baseline = tmp_path / "mono_baseline.tsv"
+    baseline.write_text(BASELINE_HEADER + "".join(KEPT_ROWS))
+    r = tool("--update", "--only", "fixture", "--baseline", baseline,
+             "--compiler", path_echoing_compiler(tmp_path))
+    assert r.returncode == 0, r.stderr
+    rows = [line + "\n" for line in baseline.read_text().splitlines()
+            if not line.startswith("#")]
+    assert rows == [*KEPT_ROWS, "fixture\t122\t5\t0\tArena=1\n"]
 
 
 def test_compare_accepts_a_case_within_its_threshold(tmp_path: Path):
