@@ -1635,6 +1635,11 @@ class ImportResolver:
         self._type_twins.setdefault(item.name, []).append(item)
         return True
 
+    def type_copies(self) -> Dict[str, Set[str]]:
+        """Each type name to the files that declared an identical repeat of
+        its kept definition, which was dropped (§15.3: one definition)."""
+        return {name: set(files) for name, files in self._type_copies.items()}
+
     def _type_sees(self, path: str, name: str, files: Set[str]) -> bool:
         """Does the module at `path` see the type `name` that `files`
         declare (one definition, or identical repeats of it): declares it,
