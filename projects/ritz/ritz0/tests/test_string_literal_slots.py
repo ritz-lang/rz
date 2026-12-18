@@ -426,6 +426,19 @@ REJECTED.update({
                                     3, 5, _DECLARED),
     "strview_span_arg": ("fn take(s: Span<u8>) -> i64\n    s.len\n" + _fn("v: StrView", "take(v)"),
                          4, 10, "parameter `s` is declared `Span$u8` but its argument is a `StrView`"),
+    # A method call's StrView, whatever its receiver: an imported impl's
+    # method, a static method, a String's view. ritz1 typed only a local's
+    # method of this file's impls, and passed the rest to clang as a Span$u8.
+    "strview_span_arg_imported_method": ('const BODY: StrView = "abc"\nfn take(s: Span<u8>) -> i64\n    s.len\n'
+                                         + _fn("", "take(BODY.slice(0, 1))"),
+                                         5, 10,"parameter `s` is declared `Span$u8` but its argument is a `StrView`"),
+    "strview_span_arg_static_method": ('struct H\n    n: i64\nimpl H\n    fn mk() -> StrView\n        "ab"\n'
+                                       "fn take(s: Span<u8>) -> i64\n    s.len\n" + _fn("", "take(H.mk())"),
+                                       9, 10, "parameter `s` is declared `Span$u8` but its argument is a `StrView`"),
+    "string_view_span_arg": (_IMPORT_STRING + "fn take(s: Span<u8>) -> i64\n    s.len\n"
+                             + _fn("", f"{_MAKE_STRING}\ntake(s.as_view())"),
+                             6, 10, "parameter `s` is declared `Span$u8` but its argument is a `StrView`"),
+    "strview_span_let_method": (_fn("v: StrView", "let s: Span<u8> = v.slice(0, 1)\ns.len"), 2, 5, _DECLARED),
     "strview_span_return": (_fn("v: StrView", "return v", "Span<u8>"), 2, 5, _RETURNED),
     "strview_span_tail": (_fn("v: StrView", "v", "Span<u8>"), 2, 5, _RETURNED),
     # (R62): nor does a String.
