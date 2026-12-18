@@ -142,6 +142,9 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         self._typed: Optional[Typed] = None
         self._origin: Dict[int, Tuple[rast.Expr, rast.Expr]] = {}
         self._instance_subst: Optional['TypeSubstitution'] = None
+        # Filled by _infer_call_type_args (monomorph_infer, §4.4).
+        self._expected_types: Dict[int, rast.Type] = {}
+        self._children_types: Dict[tuple, rast.Type] = {}
         # Names an untyped `let t = (1, 2)` binds: a tuple literal is
         # untyped to inference, as ritz1 has it, though the table
         # types it.  Per fn, as var_types is.
@@ -664,6 +667,10 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
                                 shared=expr.op == '@')
         entry = self._origin.get(id(expr))
         node = entry[1] if entry is not None and entry[0] is expr else expr
+        expected = self._expected_type_of(node)
+        if expected is not None:
+            return resolve_alias(self._instance_subst.apply(expected)
+                                 if self._instance_subst is not None else copy.deepcopy(expected))
         ty = self._typed.type_of(node) if self._typed is not None else None
         if ty is None or (isinstance(ty, rast.NamedType) and ty.name == 'unknown'):
             return None
@@ -1048,8 +1055,13 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         bare = TypeSubstitution(mapping)
         for _, field_type in generic_def.fields:
             self._visit_type(bare.apply(field_type))
-        for (base_name, type_args_key), mangled in self.struct_instantiations.items():
-            struct_manglings.setdefault(base_name, {}).setdefault(type_args_key, mangled)
+        self._note_manglings(struct_manglings)
+
+    def _note_manglings(self, struct_manglings: Dict[str, Dict[Tuple[str, ...], str]]) -> None:
+        """Add every struct and enum instance registered so far to `struct_manglings`."""
+        for instances in (self.struct_instantiations, self.enum_instantiations):
+            for (base_name, type_args_key), mangled in instances.items():
+                struct_manglings.setdefault(base_name, {}).setdefault(type_args_key, mangled)
 
     def _register_enum_payload_instances(self, generic_def: rast.EnumDef,
                                          mapping: Dict[str, rast.Type],
@@ -1058,16 +1070,13 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
 
         An enum's payload is a field of the specialised enum, so it needs what
         `_register_field_instances` gives a struct's fields.  A payload can name
-        an enum instance as readily as a struct one, so both tables are copied
-        into `struct_manglings`, as `_register_body_instances` does.
+        an enum instance as readily as a struct one.
         """
         bare = TypeSubstitution(mapping)
         for variant in generic_def.variants:
             for field_type in variant.fields:
                 self._visit_type(bare.apply(field_type))
-        for instances in (self.struct_instantiations, self.enum_instantiations):
-            for (base_name, type_args_key), mangled in instances.items():
-                struct_manglings.setdefault(base_name, {}).setdefault(type_args_key, mangled)
+        self._note_manglings(struct_manglings)
 
     def _register_body_instances(self, fn: rast.FnDef, subst: TypeSubstitution) -> None:
         """Register each generic instance a type in `fn` names under `subst`.

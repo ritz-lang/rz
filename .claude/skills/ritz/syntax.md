@@ -72,7 +72,7 @@ fn first_big(xs: [i64], floor: i64) -> Option<i64>
     None
 
 pub fn main(args: Span<StrView>) -> i32
-    var v = vec_new<i64>()               # type arguments are written, not inferred from a binding
+    var v = vec_new<i64>()               # an untyped binding gives no type argument: write it
     v.push(3)
     v.push(40)
     var c = Counter.new()

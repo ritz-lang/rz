@@ -44,7 +44,7 @@ here, and most of it does not compile. Two habits to drop first:
 | shadowing: `let s = s.trim()` | an error: pick a new name. A local can't reuse a const's, global's or variant's name either | §4.3 |
 | `x %= n`, `x \|= m`, `x <<= 1` | only `+= -= *= /=` (and `+%= -%= *%=`): write `x = x % n` | §4.2 |
 | `fn m<T>(self, ..)` in an `impl`, `where`, `dyn Trait` | no method generics (write a free generic fn), bounds are `<T: A + B>`, dispatch is static | §9.4, §11.5 |
-| `let v: Vec<i32> = vec_new()` | `vec_new<i32>()`: nothing is inferred from the binding | §4.4 |
+| `var v = vec_new()`, its type taken from a later `push` | `vec_new<i32>()`, or `var v: Vec<i32> = vec_new()`: a type argument comes from the arguments or from the slot the call fills, never from later use | §4.4 |
 | `let s: String = "abc"`, `"abc"` as `char*` | `"abc"` is a `StrView`. Owned: `string_from("abc")`. A `*u8` slot refuses it | §3.5 |
 | `s[i]` on a `StrView` | `s.get(i)`, or `for b in s` | §7.8 |
 | `println!("{}", x)`, `printf` | `print("{x}\n")`: `{expr}` works only in a literal given to `print`, `eprint`, `println`, `eprintln`, `format_into` | §2.6 |
