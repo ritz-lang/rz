@@ -56,6 +56,23 @@ pub struct Reply
 pub enum CN
     Named
         x: i32
+
+pub enum CU: u8
+    Low = 1
+    High = 2
+
+pub struct CG<T>
+    v: T
+
+pub type CSA = CS
+
+pub type CGA = CG<i32>
+
+pub fn c_cs() -> CSA
+    CS { x: 6 }
+
+pub fn c_cg() -> CGA
+    CG<i32> { v: 2 }
 """
 
 B = """\

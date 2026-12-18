@@ -11,6 +11,11 @@ only through some module's plain import is an error there, with a hint:
     main.ritz:4:5: `c_val` is undefined (#3891): it comes from `c`; import it, or have `b` `pub import` it
     /abs/c.ritz:1:1: note: `c_val` is declared here
 
+A selective import brings in only its list (§15.1): the rest of the module,
+and what it re-exports, is hidden the same way, with the list as the hint:
+
+    main.ritz:4:5: `c_val` is undefined: `c` declares it; add it to the file's `import c { … }`
+
 Only the compiled file's own uses are checked: every file is compiled on its
 own, so each use is checked once, in the file that writes it. Method calls
 on a value are not uses of a name: `x.len()` needs `x`'s type, not its name,
@@ -35,7 +40,7 @@ _BUILTINS = (NameResolver.BUILTIN_TYPES | NameResolver.BUILTINS
 # A hidden name: (the module it comes from, as its importer wrote it, the
 # module whose plain import brings it in, as written, the declaration and
 # its file).
-Hint = Tuple[str, str, rast.Item, str]
+Hint = Tuple[str, Optional[str], rast.Item, str]
 
 
 def _dotted(imp: rast.Import) -> str:
@@ -51,13 +56,19 @@ def hidden_names(own_items: List[rast.Item], resolver, from_file: str,
     visible = {item.name for item in own_items
                if isinstance(item, _DECLARATIONS)}
     direct = []
+    listed = []
     for imp in own_items:
         if not isinstance(imp, rast.Import):
             continue
         target = resolver._resolve_import_path(imp.path, from_file)
         if target is None:
             continue
-        visible.update(definitions.defined(target))
+        defined = definitions.defined(target)
+        if imp.items:
+            visible.update(name for name in imp.items if name in defined)
+            listed.append((target, _dotted(imp)))
+        else:
+            visible.update(defined)
         direct.append((target, _dotted(imp)))
 
     # A built-in (`StrView`, `Option`, `Some`, `print`) is everywhere, even
@@ -68,6 +79,12 @@ def hidden_names(own_items: List[rast.Item], resolver, from_file: str,
     hints: Dict[str, Hint] = {}
     if not candidates:
         return hints
+    # A selective import brings in only its list: the rest of the module
+    # is hidden, with a hint to list the name.
+    for module_path, written in listed:
+        for name, (item, decl_file) in definitions.defined(module_path).items():
+            if name in candidates and name not in hints:
+                hints[name] = (written, None, item, decl_file)
     # Breadth first from the direct imports, so a hint names the nearest
     # plain import that brings the name in.
     queue = deque(direct)
@@ -117,8 +134,12 @@ class _HiddenUses(NameResolver):
         if os.path.realpath(span.file) != self.from_file:
             return
         origin, via, item, decl_file = hint
-        message = (f"{span}: `{name}` is undefined (#3891): it comes from "
-                   f"`{origin}`; import it, or have `{via}` `pub import` it")
+        if via is None:
+            message = (f"{span}: `{name}` is undefined: `{origin}` declares it; "
+                       f"add it to the file's `import {origin} {{ … }}`")
+        else:
+            message = (f"{span}: `{name}` is undefined (#3891): it comes from "
+                       f"`{origin}`; import it, or have `{via}` `pub import` it")
         decl = item.span
         if decl is not None and decl.file and not decl.file.startswith('<'):
             message += (f"\n{decl_file}:{decl.line}:{decl.column}: note: "
@@ -148,6 +169,17 @@ class _HiddenUses(NameResolver):
         if isinstance(pattern, rast.VariantPattern) and pattern.qualifier:
             self._use(pattern.qualifier, pattern.span)
         super()._check_pattern(pattern, scope)
+
+    def _check_type(self, type_node: rast.Type):
+        # name_resolver's walk stops at `@T` and a tuple: their element
+        # types are uses too.
+        if isinstance(type_node, rast.RefType):
+            self._check_type(type_node.inner)
+        elif isinstance(type_node, rast.TupleType):
+            for element in type_node.elements:
+                self._check_type(element)
+        else:
+            super()._check_type(type_node)
 
     def _check_type_name(self, name: str, span: Optional[rast.Span]):
         if name not in self.type_params:
