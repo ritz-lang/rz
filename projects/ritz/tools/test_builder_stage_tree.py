@@ -72,3 +72,17 @@ def test_an_import_from_a_skipped_directory_is_reported(tmp_path):
         "fn main() -> i32\n    rig() + util()\n")
     assert unstaged_imports(_stage_tree(), pkg) == [
         "probe/src/main.ritz imports bench.support.rig"]
+
+
+@pytest.mark.unit
+def test_fuzz_targets_are_not_staged(tmp_path):
+    """A fuzz/ target is built only by `rz test`, which runs on a checkout,
+    so the image drops it like test/ (its targets may import test/support)."""
+    pkg = tmp_path / "probe"
+    (pkg / "src").mkdir(parents=True)
+    (pkg / "fuzz").mkdir()
+    (pkg / "ritz.toml").write_text('[package]\nname = "probe"\nversion = "0.1.0"\nsources = ["src"]\n')
+    (pkg / "src" / "lib.ritz").write_text("pub fn f() -> i32\n    0\n")
+    (pkg / "fuzz" / "lib.ritz").write_text("import test.support.rig { rig }\n")
+    staged = _stage_tree().staged_sources(pkg)
+    assert [p.relative_to(pkg).as_posix() for p in staged] == ["ritz.toml", "src/lib.ritz"]

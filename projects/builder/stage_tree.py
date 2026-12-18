@@ -118,9 +118,10 @@ RUNTIME_SUFFIXES = {".ll", ".ver", ".ld"}
 # Directories that are not a build input unless the package's manifest names
 # them in a `sources` list: zeus builds bins from examples/, mausoleum lists
 # test/ and tools/ as sources, so those names are not on this list and a
-# listed test/ ships (declared_roots).
+# listed test/ ships (declared_roots). fuzz/ targets are built only by
+# `rz test`, and may import test/support, which the image drops.
 SKIP_DIRS = {"test", "tests", "docs", "doc", "bench", "benchmarks", "build",
-             "archive", "fixtures", "testdata"}
+             "archive", "fixtures", "testdata", "fuzz"}
 
 # Packages that ship even though no ritz.toml names them as a path
 # dependency. `rz test` links ritzunit's runner into every test binary.
