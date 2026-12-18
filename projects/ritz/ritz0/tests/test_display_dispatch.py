@@ -284,11 +284,11 @@ struct Point
     y: i64
 
 impl Display for Point
-    fn show(self: @Point, w: @&Writer) -> i64
+    fn show(self: @Point, w: @&Writer) -> Result<i64, FmtError>
         let start: i64 = w.len()
         match write(w, "({self.x}, {self.y})")
-            Ok(_) => w.len() - start
-            Err(e) => -(e.code() as i64)
+            Ok(_) => Ok(w.len() - start)
+            Err(e) => Err(FmtError.Io(e))
 
 pub fn main() -> i32
     var s: String = string_new()

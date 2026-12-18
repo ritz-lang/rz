@@ -45,11 +45,21 @@ struct Point
     y: i64
 
 impl Display for Point
-    fn show(self: @Point, w: @&Writer) -> i64
+    fn show(self: @Point, w: @&Writer) -> Result<i64, FmtError>
         let start: i64 = w.len()
         match write(w, "({self.x}, {self.y})")
-            Ok(_) => w.len() - start
-            Err(e) => -(e.code() as i64)
+            Ok(_) => Ok(w.len() - start)
+            Err(e) => Err(FmtError.Io(e))
+
+# A value whose Display always fails with `err`.
+struct Refuses
+    bad_spec: bool
+
+impl Display for Refuses
+    fn show(self: @Refuses, w: @&Writer) -> Result<i64, FmtError>
+        if self.bad_spec
+            return Err(FmtError.BadSpec)
+        Err(FmtError.Io(Errno.NoSpc))
 
 fn fail(what: StrView) -> i32
     eprintln("FAIL {what}")
@@ -105,6 +115,21 @@ pub fn main() -> i32
         bad += fail("display: not NoSpc")
     if not w2.view().eq("(3")
         bad += fail("display: wrote after the failure")
+
+    # A show's Err is the call's: Io(e) is e, BadSpec is Inval, and
+    # nothing after the failing placeholder is written.
+    var room: [16]u8
+    var w3: Writer = span_writer(Span<u8> { ptr: @room[0] as *u8, len: 16 })
+    let io: Refuses = Refuses { bad_spec: false }
+    if code_of(writeln(@&w3, "a{io}b")) != 28
+        bad += fail("show Io: not NoSpc")
+    if not w3.view().eq("a")
+        bad += fail("show Io: wrote after the failure")
+    let spec: Refuses = Refuses { bad_spec: true }
+    if code_of(write(@&w3, "c{spec}d")) != 22
+        bad += fail("show BadSpec: not Inval")
+    if not w3.view().eq("ac")
+        bad += fail("show BadSpec: wrote after the failure")
 
     # print / println to a closed stdout: EBADF, whether or not the literal
     # holds a placeholder; eprint still reaches stderr.
