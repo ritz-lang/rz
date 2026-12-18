@@ -14,9 +14,11 @@ import ritzlib.string { String, string_from }
 import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.result
 import ritzlib.option
-import goliath.hosted { memory_store_new }
+import goliath.hosted { memory_store_new, hosted_allocator }
+import goliath.alloc { allocator_alloc, allocator_free }
+import ritzlib.memory { Allocator }
 import goliath.blob_id { blob_id_zero }
-import goliath.blob_store { MemoryBlobStore, memory_store_free }
+import goliath.blob_store { MemoryBlobStore, memory_store_free, memory_store_new_in }
 import goliath.namespace { Namespace, namespace_new, namespace_read, namespace_exists, namespace_stat, namespace_write, namespace_write_mode, namespace_mkdir, namespace_mkdir_mode, namespace_readlink, NsStat }
 import goliath.block_store { BlockDevice }
 import ritzlib.box { Box, box_empty, box_new }
@@ -1104,6 +1106,53 @@ fn test_symlink_entry_makes_and_refuses() -> i32
 [[test]]
 fn test_not_a_link_is_einval() -> i32
     assert errno_is(persist_checked(ErrorCode.NotALink), Errno.Inval)
+    0
+
+# An allocator that ran out is ENOMEM; ENOSPC is only a full store.
+[[test]]
+fn test_out_of_memory_is_enomem_not_enospc() -> i32
+    assert errno_is(persist_checked(ErrorCode.OutOfMemory), Errno.NoMem)
+    assert errno_is(persist_checked(ErrorCode.OutOfSpace), Errno.NoSpc)
+    0
+
+# A heap of g_heap_budget bytes, over the host's allocator.
+var g_heap_out: i64 = 0
+var g_heap_budget: i64 = 0
+var g_heap_backing: Allocator
+
+fn small_heap_alloc(ctx: *u8, len: i64) -> *u8
+    if g_heap_out + len > g_heap_budget
+        return null
+    g_heap_out += len
+    allocator_alloc(@g_heap_backing, len)
+
+fn small_heap_free(ctx: *u8, p: *u8, len: i64) -> i32
+    g_heap_out -= len
+    allocator_free(@g_heap_backing, p, len)
+    0
+
+# A tree whose heap runs out says ENOMEM at every write path, and keeps
+# what it held: the heap is not a disk, so it is never ENOSPC.
+[[test]]
+fn test_exhausted_heap_is_enomem() -> i32
+    g_heap_backing = hosted_allocator()
+    g_heap_out = 0
+    g_heap_budget = 1 << 30
+    let budgeted: Allocator = Allocator { ctx: null, alloc: small_heap_alloc, free: small_heap_free }
+    var store: MemoryBlobStore = memory_store_new_in(budgeted)
+    var ns: Namespace = namespace_new(@store)
+    let bytes: Span<u8> = span_from_strview("kept")
+    assert namespace_write(@ns, "/kept", @bytes) == ErrorCode.Ok
+    g_heap_budget = g_heap_out
+    let more: Span<u8> = span_from_strview("more")
+    assert errno_is(persist_checked(namespace_write(@ns, "/new", @more)), Errno.NoMem)
+    assert errno_is(persist_checked(namespace_mkdir(@ns, "/d")), Errno.NoMem)
+    assert errno_is(symlink_entry(@ns, "/l", "/kept", 1), Errno.NoMem)
+    assert reads(@ns, "/kept", "kept")
+    assert not namespace_exists(@ns, "/new")
+    g_heap_budget = 1 << 30
+    memory_store_free(@store)
+    assert g_heap_out == 0
     0
 
 # A link in the subtree is a plain commit: made at once, the save owed, and

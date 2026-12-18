@@ -47,19 +47,19 @@ Pass `QEMU_DISPLAY=` to show the framebuffer in a QEMU window alongside the seri
 
 ### The desktop VM
 
-`make -C projects/indium indium-desktop` is `make prism` on a machine big enough to work on: the Venus virtio-gpu (`GPU=venus`, 1920x1080 in a GL window, so it needs a host GPU), 4 GB of RAM, sound, the virtio keyboard and tablet, and slirp networking. Its `/home` and `/var` share one Goliath pool on one sparse 20 GB qcow2, `build/desktop-home.qcow2` (`DESKTOP_STORAGE`), separate from `make prism`'s disk; it takes host space only as the guest writes. Set the sizes with `DESKTOP_RAM` and `DESKTOP_STORAGE_SIZE` (`make indium-desktop DESKTOP_RAM=8G`). `PRISM_RAM` doesn't apply here because the target sets it. `make indium-desktop-reset-home` wipes the disk. `tools/test_desktop_storage_boot.sh` boots a guest on a new desktop disk and checks that `df` on `/home` and `/var` shows the whole disk.
+`make -C projects/indium indium-desktop` is `make prism` on a machine big enough to work on: the Venus virtio-gpu (`GPU=venus`, 1920x1080 in a GL window, so it needs a host GPU), 4 GB of RAM, sound, the virtio keyboard and tablet, and slirp networking. Its `/home` and `/var` share one Goliath pool on one sparse 20 GB qcow2, `build/desktop-home.qcow2` (`DESKTOP_STORAGE`), separate from `make prism`'s disk; it takes host space only as the guest writes. Set the sizes with `DESKTOP_RAM` and `DESKTOP_STORAGE_SIZE` (`make indium-desktop DESKTOP_RAM=8G`). `PRISM_RAM` doesn't apply here because the target sets it. `make indium-desktop-reset-home` wipes the disk. `tools/test_desktop_storage_boot.sh` boots a guest on a new desktop disk and checks that `df` on `/home` and `/var` shows the pool's size, and that writing to `/home` and to `/tmp` moves the right row. A pool covers at most 3 GiB of its disk (Goliath's `pool_cover_bytes`): on the 20 GB disk `df` shows 2.5 GiB, which is what `/home` and `/var` can hold. `df /` shows memory: the runtime tree, `/tmp` included, lives in RAM.
 
 #### Sizes
 
 Every machine's size is a make variable the environment or the command line overrides: `PRISM_RAM` (2G, `make prism`), `SHELL_RAM` (2G, `make shell`, `run-uefi`, `debug-uefi`), `ISO_RAM` (4G, `run-iso`, `debug`), `STORAGE_SIZE` (512M, the size a storage disk is created at), and the desktop's `DESKTOP_RAM` (4G) and `DESKTOP_STORAGE_SIZE` (20G).
 
-`STORAGE_SIZE` applies only when the disk is created. To grow an existing disk, power the guest off, then grow the qcow2:
+`STORAGE_SIZE` applies only when the disk is created, and so does the pool's size: a pool keeps the chunks it was formatted with. Growing an existing disk while the guest is off keeps `/home` and `/var` and their files, but not more room; `df` still reports the pool it had:
 
 ```sh
 qemu-img resize projects/indium/build/prism-home.qcow2 20G
 ```
 
-The pool takes the larger device at the next boot. Goliath's slot headers record no device size: every save places its images against the device's current sector count, and `df` reports that count, so nothing is reformatted and `/home` and `/var` keep their files. Don't shrink a disk, and don't resize an encrypted volume (`make fde`): its backup header sits in the last region of the device. To start from an empty disk instead, run `make prism-reset-home` or `make indium-desktop-reset-home`.
+For a bigger pool, start from an empty disk of the new size. Don't shrink a disk, and don't resize an encrypted volume (`make fde`): its backup header sits in the last region of the device. To start from an empty disk, run `make prism-reset-home` or `make indium-desktop-reset-home`.
 
 The shell VM boots the translating machine (q35 with an Intel IOMMU, and the VirtIO NIC behind it). Ring-3 networking then works: at the prompt,
 
