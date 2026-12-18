@@ -203,6 +203,8 @@ class _Compile:
     main_lowered: bool = False
     # _resolve
     module_names: Set[str] = field(default_factory=set)
+    # Each type name to the files of its dropped identical repeats
+    type_copies: dict = field(default_factory=dict)
     import_hashes: dict = field(default_factory=dict)
     import_misses: List[str] = field(default_factory=list)
     # _emit, for _write: the IR, per-fn IR, and (fn_hashes, sig_hashes,
@@ -314,6 +316,8 @@ def _resolve(ctx: _Compile) -> bool:
             "Error: "):
         return False
 
+    ctx.type_copies = resolver.type_copies()
+
     # What `token.Kind` may be qualified by: every module this compile saw.
     ctx.module_names = {Path(f).stem for f in resolver.processed_files}
     for aliases in resolver.import_aliases.values():
@@ -349,7 +353,7 @@ def _check_impl_targets(ctx: _Compile) -> bool:
     ...and a method its type already has (§12.2)."""
     errors = check_builtin_impls(ctx.module)
     errors += check_unknown_impl_targets(ctx.module)
-    errors += check_impl_placement(ctx.module)
+    errors += check_impl_placement(ctx.module, ctx.type_copies)
     errors += check_duplicate_methods(ctx.module)
     return _report(errors, "Error: ")
 

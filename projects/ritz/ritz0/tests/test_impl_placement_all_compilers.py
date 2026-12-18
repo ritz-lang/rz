@@ -262,3 +262,75 @@ def test_legal_impl_compiles_and_runs(request, tmp_path, compiler, row):
     assert link.returncode == 0, f"{compiler}: {row} would not link:\n{link.stderr[-2000:]}"
     got = subprocess.run([str(exe)], capture_output=True, timeout=60).returncode
     assert got == code, f"{compiler}: {row} returned {got}, wanted {code}"
+
+
+# Two files each declare a `pub` type of one name, field for field, and one
+# of them holds its impl: an importer of both sees one definition (§15.3),
+# and the impl stands in the file that declared it, whichever is imported
+# first.
+TWIN_WITH_IMPL = """\
+pub struct Rgba
+    r: u8
+    a: u8
+
+pub enum Fill
+    Solid
+    Clear
+
+impl Rgba
+    pub fn alpha(self: @Rgba) -> i32
+        self.a as i32
+
+impl Fill
+    pub fn weight(self: @Fill) -> i32
+        match *self
+            Fill.Solid => 2
+            Fill.Clear => 0
+
+pub fn ink() -> Rgba
+    Rgba { r: 0, a: 40 }
+"""
+
+TWIN_PLAIN = """\
+pub struct Rgba
+    r: u8
+    a: u8
+
+pub enum Fill
+    Solid
+    Clear
+
+pub fn paper() -> Rgba
+    Rgba { r: 255, a: 0 }
+"""
+
+TWIN_MAIN = """\
+import {first}
+import {second}
+
+pub fn main() -> i32
+    let f = Fill.Solid
+    ink().alpha() + paper().alpha() + f.weight()
+"""
+
+TWIN_ORDERS = {
+    "impl_file_first": ("styles { ink, Fill }", "image { paper }"),
+    "impl_file_second": ("image { paper, Fill }", "styles { ink }"),
+}
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("order", sorted(TWIN_ORDERS))
+def test_impl_beside_a_twin_in_another_file_stands(request, tmp_path, compiler, order):
+    if compiler != "ritz0":
+        request.getfixturevalue("ritz1_bin")
+    first, second = TWIN_ORDERS[order]
+    work = tmp_path / f"{order}_{compiler}"
+    work.mkdir()
+    (work / "styles.ritz").write_text(TWIN_WITH_IMPL)
+    (work / "image.ritz").write_text(TWIN_PLAIN)
+    (work / "main.ritz").write_text(TWIN_MAIN.format(first=first, second=second))
+    proc = _emit(compiler, work)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, f"{compiler} refused {order}:\n{out[-2000:]}"
+    assert (work / "main.ll").exists(), f"{compiler}: {order} wrote no IR"

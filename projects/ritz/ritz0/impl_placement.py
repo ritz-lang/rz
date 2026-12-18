@@ -34,10 +34,15 @@ def _file(item) -> str | None:
     return str(Path(path).resolve()) if path else None
 
 
-def _misplaced(impl: rast.ImplBlock, decl, traits: dict) -> str | None:
-    """The placement error for `impl`, or None if its file may hold it."""
+def _misplaced(impl: rast.ImplBlock, decl, traits: dict,
+               copies: set[str]) -> str | None:
+    """The placement error for `impl`, or None if its file may hold it: one
+    that declares its type, `decl` or an identical repeat of it in `copies`
+    (§15.3: each file means the type it sees)."""
     type_file, impl_file = _file(decl), _file(impl)
     if type_file is None or impl_file is None or impl_file == type_file:
+        return None
+    if impl_file in {str(Path(f).resolve()) for f in copies}:
         return None
     trait = traits.get(impl.trait_name) if impl.trait_name else None
     if trait is not None and _file(trait) == impl_file:
@@ -78,10 +83,13 @@ def _partial(impl: rast.ImplBlock, decl) -> str | None:
             f"write `impl<{params}> {impl.type_name}<{params}>`")
 
 
-def check_impl_placement(module: rast.Module) -> list[str]:
+def check_impl_placement(module: rast.Module,
+                         type_copies: dict[str, set[str]] | None = None) -> list[str]:
     """One located error per parsed `impl` in the wrong file or on one
     instantiation. Runs on the merged module, after import resolution, when
-    every declaration carries its `source_file`."""
+    every declaration carries its `source_file`. `type_copies` is each type
+    name's files of dropped identical repeats (ImportResolver.type_copies)."""
+    type_copies = type_copies or {}
     decls = {item.name: item for item in module.items
              if isinstance(item, (rast.StructDef, rast.EnumDef))}
     traits = {item.name: item for item in module.items
@@ -112,7 +120,8 @@ def check_impl_placement(module: rast.Module) -> list[str]:
         builtin_concrete = (impl.type_name in BUILTIN_IMPL_TARGETS
                             and trait is not None
                             and _file(trait) == _file(impl))
-        errors_for = [_misplaced(impl, decl, traits)]
+        errors_for = [_misplaced(impl, decl, traits,
+                                 type_copies.get(impl.type_name, set()))]
         if not builtin_concrete:
             errors_for.append(_partial(impl, decl))
         for error in errors_for:
