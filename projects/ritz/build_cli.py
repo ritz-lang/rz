@@ -13,6 +13,7 @@ from typing import Optional
 
 import bounded_run
 import manifest
+from resolve import dependency_package_dirs
 from compiler_names import COMPILERS, normalize as normalize_compiler
 from build_pipeline import (BUILD_JOBS_ENV, EXIT_SETUP, RITZ0, ROOT, build_package, compile_binary,
                             get_build_cache, get_output_dir, invoked_package_path)
@@ -160,6 +161,29 @@ def _test_unit_mode(args) -> Optional[str]:
     return modes[0] if modes else None
 
 
+def build_test_needs(pkg_dir: Path, config: dict, compiler: str, release: bool,
+                     use_cache: bool) -> bool:
+    """Build the packages `[test] needs` names, whose binaries the package's
+    tests run. Each builds in a child whose RITZ_PATH is its own dependency
+    order, as `rz` gives it: the tested package's would not resolve its
+    imports. False, the child having said why, when one does not build."""
+    for need in manifest.test_needs(pkg_dir, config):
+        if not (need / "ritz.toml").is_file():
+            print(f"  ✗ [test] needs {need}: no ritz.toml there", file=sys.stderr)
+            return False
+        ritz_path = [*dependency_package_dirs(need), ROOT]
+        env = {**os.environ, "RITZ_PATH": ":".join(str(p.resolve()) for p in ritz_path)}
+        cmd = [sys.executable, str(ROOT / "build.py"), "build", str(need),
+               "--compiler", compiler]
+        if release:
+            cmd.append("--release")
+        if not use_cache:
+            cmd.append("--no-cache")
+        if bounded_run.child(cmd, env=env).returncode != 0:
+            return False
+    return True
+
+
 def cmd_test(args):
     """Build and test packages."""
     keep_artifacts = getattr(args, 'debug', False)
@@ -241,6 +265,11 @@ def cmd_test(args):
         invoked = invoked_as if invoked_as else pkg_dir
         # Check if this is a test-only package
         is_test_only = config.get("build", {}).get("test_only", False)
+
+        if not build_test_needs(pkg_dir, config, compiler,
+                                release=profile_name == "release", use_cache=use_cache):
+            all_passed = False
+            continue
 
         if is_test_only:
             # For test-only packages, run tests directly without building a binary
