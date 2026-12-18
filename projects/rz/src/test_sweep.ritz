@@ -6,7 +6,9 @@
 # file waits for its package's build, a package's build for the builds of the
 # workspace packages it depends on, and its other checks for its test files.
 # A package whose build fails skips the rest of its units. Output is released
-# in plan order, so the log reads as the serial sweep's does.
+# in plan order, so the log reads as the serial sweep's does; the units start
+# in the order of the work behind them, ranked by what each took in the host's
+# last sweep (src.unit_cost), and this sweep's times replace those.
 
 import ritzlib.fmt
 import ritzlib.fs { is_file, path_basename, path_join, unlink }
@@ -14,11 +16,15 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.io { eprints, prints }
 import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms }
 import lib.manifest { Manifest, manifest_load }
 import lib.manifest_types { Package }
 import src.args { Args, TestTier }
+import src.build_ctx { clone_strings, replace_file }
+import src.clock { SLOWEST_SHOWN, TargetTimes, push_seconds, timing_on }
 import src.graph { WorkspaceGraph, build_graph }
 import src.jobs { JobsFile }
 import src.known_failures { KnownEntry, summarize_gate }
@@ -29,8 +35,9 @@ import src.test_cmd { RULE, SPEC_BUILD_ONLY, absolute, bench_command, build_comm
                       test_env_kvs, test_file_command, test_sh_command, test_sh_env,
                       ticket_refs_command }
 import src.test_discovery { discover_test_files, tier_test_files }
-import src.test_pool { Pool, UnitSpec, pool_new }
+import src.test_pool { Pool, UnitSpec, pool_with_costs }
 import src.test_report { FileOutcome, FileStatus, file_outcome, read_outcome, summary_of }
+import src.unit_cost { CostHistory, history_path }
 
 enum UnitKind
     Build
@@ -50,6 +57,7 @@ struct UnitRole
 # What the report needs of one package, fixed at plan time.
 struct PkgPlan
     project: String
+    dir: String         # the package's absolute directory
     name: String
     test_only: bool
     failure: String     # the error line when the package cannot be planned
@@ -103,21 +111,15 @@ impl Plan
         self.builds.push(-1)
         refused
 
-fn clone_strings(items: @Vec<String>) -> Vec<String>
-    var out: Vec<String> = vec_new<String>()
-    for i in 0..items.len
-        out.push(string_from(items[i].as_view()))
-    out
-
-fn empty_plan(project: StrView) -> PkgPlan
-    PkgPlan { project: string_from(project), name: string_new(), test_only: false,
-              failure: string_new(), files: vec_new<String>(), first_file: -1,
+fn empty_plan(project: StrView, dir: StrView) -> PkgPlan
+    PkgPlan { project: string_from(project), dir: string_from(dir), name: string_new(),
+              test_only: false, failure: string_new(), files: vec_new<String>(), first_file: -1,
               fuzz_count: 0, bench_count: 0, has_test_sh: false, last_unit: -1 }
 
 # Plan one package's units onto `plan`.
 fn plan_package(plan: @&Plan, opts: @SweepOpts, project: StrView, pkg: i64) -> PkgPlan
-    var out: PkgPlan = empty_plan(project)
     let pkg_dir: String = absolute(path_join("projects", project).as_view())
+    var out: PkgPlan = empty_plan(project, pkg_dir.as_view())
     let env_kvs: Vec<String> = test_env_kvs(pkg_dir.as_view())
 
     let manifest: Manifest = match manifest_load(pkg_dir.as_view())
@@ -215,6 +217,58 @@ fn plan_after(plan: @&Plan, unit: i64, before: @Vec<i64>, build: i64)
         plan.depend(unit, build)
     for k in 0..before.len()
         plan.depend(unit, before.get(k))
+
+# The key `unit` is recorded under in the cost history: `<project> <what>`,
+# a test file by its path in the package, so the key is the same in any
+# checkout.
+fn unit_key(plans: @Vec<PkgPlan>, role: UnitRole) -> String
+    let plan: @PkgPlan = @plans[role.pkg]
+    var key: String = string_from(plan.project.as_view())
+    let what: StrView = match role.kind
+        UnitKind.Build => "build"
+        UnitKind.File =>
+            let file: StrView = plan.files[role.index].as_view()
+            let dir: StrView = plan.dir.as_view()
+            if file.starts_with(dir) and file.len > dir.len
+                file.skip(dir.len + 1)
+            else
+                file
+        UnitKind.Fuzz => "fuzz"
+        UnitKind.Bench => "bench"
+        UnitKind.TestSh => "test.sh"
+        UnitKind.Refs => "ticket-refs"
+        UnitKind.BuildOnly => "build-only"
+        UnitKind.Failed => "unplanned"
+    format_into(@&key, " {what}")
+    key
+
+# Print the units that took longest, slowest first (clock.SLOWEST_SHOWN).
+fn print_slowest(keys: @Vec<String>, millis: @Vec<Option<i64>>)
+    var times: TargetTimes = TargetTimes.new()
+    for i in 0..keys.len()
+        match millis.get(i)
+            Some(ms) => times.record(keys[i].as_view(), duration_ms(ms), false)
+            None => pass
+    let order: Vec<i64> = times.slowest(SLOWEST_SHOWN)
+    var line: String = string_from("⏱ slowest units:")
+    for k in 0..order.len
+        let sep: StrView = if k == 0 then " " else ", "
+        let name: StrView = times.name_at(order[k])
+        format_into(@&line, "{sep}{name} ")
+        push_seconds(@&line, times.took_at(order[k]))
+        line.push('s')
+    print("{line.as_view()}\n")
+
+# Record this sweep's unit times over `history` at `path`. A history that
+# cannot be written is reported and costs only the next sweep's order.
+fn record_costs(path: StrView, history: @CostHistory, keys: @Vec<String>,
+                millis: @Vec<Option<i64>>)
+    let text: String = history.render(keys, millis)
+    match replace_file(path, text.as_view())
+        Ok(_) => pass
+        Err(e) =>
+            let why: StrView = e.message()
+            eprint("rz: could not record unit times in {path}: {why}\n")
 
 # Prints each finished unit's slice of the log and the package verdicts.
 struct Report
@@ -374,6 +428,17 @@ pub fn sweep_parallel(args: Args, tier: TestTier, jobs: i64, compiler: StrView,
             plan.depend(from, to)
 
     let n: i64 = plan.specs.len()
+    var keys: Vec<String> = vec_new<String>()
+    for i in 0..n
+        keys.push(unit_key(@plans, plan.roles.get(i)))
+    let history_file: Option<String> = history_path(env_get("RZ_TEST_COST_HISTORY"),
+                                                    env_get("HOME"))
+    let history: CostHistory = match @history_file
+        Some(path) => CostHistory.load(path.as_view())
+        None => CostHistory.empty()
+    var costs: Vec<i64> = vec_new<i64>()
+    for i in 0..n
+        costs.push(history.estimate(keys[i].as_view()))
     var started: Vec<bool> = vec_new<bool>()
     var passed: Vec<bool> = vec_new<bool>()
     for i in 0..plans.len()
@@ -383,7 +448,7 @@ pub fn sweep_parallel(args: Args, tier: TestTier, jobs: i64, compiler: StrView,
                                   passed: passed, failed: vec_new<String>(),
                                   debug_keep: args.debug_keep,
                                   compiler: string_from(compiler) }
-    var pool: Pool = pool_new(plan.specs, plan.edges, jobs)
+    var pool: Pool = pool_with_costs(plan.specs, plan.edges, jobs, costs)
     var printer: Printer = printer_new(n)
     let began: Instant = Instant.now()
     var peak: i64 = jobs
@@ -410,5 +475,13 @@ pub fn sweep_parallel(args: Args, tier: TestTier, jobs: i64, compiler: StrView,
         print("rz: ran {n} test unit(s) on {jobs} to {peak} worker(s) in {secs}.{tenths}s\n")
     else
         print("rz: ran {n} test unit(s) on {jobs} worker(s) in {secs}.{tenths}s\n")
+    var millis: Vec<Option<i64>> = vec_new<Option<i64>>()
+    for i in 0..n
+        millis.push(pool.millis_at(i))
+    if timing_on()
+        print_slowest(@keys, @millis)
+    match @history_file
+        Some(path) => record_costs(path.as_view(), @history, @keys, @millis)
+        None => pass
     summarize_gate(@report.failed, known, ran, compiler)
 
