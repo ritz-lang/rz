@@ -24,7 +24,8 @@
 #   144  device set        MAX_DEVICES x u64
 #   272  bootstrap map     MAX_BOOTSTRAP x { device u64, block u64 }
 #   400  key table         Edge (Ref 56 + Place 24), zero for a plain pool
-#   480  reserved          480 x u8 (zero)
+#   480  table tail        u16  (chunk table blocks after the first, < MAX_TABLE_BLOCKS)
+#   482  reserved          478 x u8 (zero)
 #   960  hash              32 x u8
 #   992  signature         64 x u8 (optional Ed25519)
 #   1056 zero to 4096
@@ -34,6 +35,7 @@ import ritzlib.result { Result }
 import ritzlib.endian { endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u16_le, endian_write_u32_le, endian_write_u64_le }
 import goliath.format { FormatError, Hash256, BLOCK_SIZE, UBERBLOCK_SLOTS, format_fits, format_transfer, format_zero, hash256_write, hash256_read }
 import goliath.ref { Edge, Laddr, EDGE_SIZE, edge_encode, edge_decode }
+import goliath.chunk_table { MAX_TABLE_BLOCKS }
 
 pub const UBERBLOCK_MAGIC: u32 = 0x32425547
 pub const UBERBLOCK_VERSION: u16 = 1
@@ -57,7 +59,8 @@ pub const UBERBLOCK_ROOT_OFF: i64 = 64
 pub const UBERBLOCK_DEVICES_OFF: i64 = 144
 pub const UBERBLOCK_BOOTSTRAP_OFF: i64 = 272
 pub const UBERBLOCK_KEY_TABLE_OFF: i64 = 400
-pub const UBERBLOCK_RESERVED_OFF: i64 = UBERBLOCK_KEY_TABLE_OFF + EDGE_SIZE
+pub const UBERBLOCK_TABLE_TAIL_OFF: i64 = UBERBLOCK_KEY_TABLE_OFF + EDGE_SIZE
+pub const UBERBLOCK_RESERVED_OFF: i64 = UBERBLOCK_TABLE_TAIL_OFF + 2
 pub const UBERBLOCK_RESERVED_LEN: i64 = UBERBLOCK_HASH_OFF - UBERBLOCK_RESERVED_OFF
 pub const UBERBLOCK_HASH_OFF: i64 = 960
 pub const UBERBLOCK_SIGNATURE_OFF: i64 = 992
@@ -86,8 +89,13 @@ pub struct Uberblock
     hash: Hash256
     signature: [64]u8
     key_table: Option<Edge>     # the machine key's table; None for a plain pool
+    table_tail: u16             # the chunk table's blocks after its first
 
 impl Uberblock
+    # The blocks of the chunk table this state names.
+    pub fn table_blocks(self: @Uberblock) -> i64
+        1 + self.table_tail as i64
+
     # Where the key table this state names is; None for a plain pool.
     pub fn key_table_at(self: @Uberblock) -> Option<Laddr>
         match self.key_table
@@ -105,6 +113,8 @@ pub fn uberblock_encode(u: @Uberblock, out: [u8]) -> Result<(), FormatError>
         return Err(FormatError.BadCount(u.device_count))
     if u.bootstrap_count as i64 > MAX_BOOTSTRAP
         return Err(FormatError.BadCount(u.bootstrap_count))
+    if u.table_tail as i64 >= MAX_TABLE_BLOCKS
+        return Err(FormatError.BadCount(u.table_tail))
     format_zero(out, 0, UBERBLOCK_SIZE)?
     endian_write_u32_le(out, UBERBLOCK_MAGIC_OFF, UBERBLOCK_MAGIC)
     endian_write_u16_le(out, UBERBLOCK_VERSION_OFF, UBERBLOCK_VERSION)
@@ -126,8 +136,9 @@ pub fn uberblock_encode(u: @Uberblock, out: [u8]) -> Result<(), FormatError>
         endian_write_u64_le(out, at, u.bootstrap[i].device)
         endian_write_u64_le(out, at + 8, u.bootstrap[i].block)
     match u.key_table
-        Some(e) => edge_encode(@e, out[UBERBLOCK_KEY_TABLE_OFF..UBERBLOCK_RESERVED_OFF])?
+        Some(e) => edge_encode(@e, out[UBERBLOCK_KEY_TABLE_OFF..UBERBLOCK_TABLE_TAIL_OFF])?
         None => pass
+    endian_write_u16_le(out, UBERBLOCK_TABLE_TAIL_OFF, u.table_tail)
     hash256_write(@u.hash, out, UBERBLOCK_HASH_OFF)?
     let sig_view: [u8] = @u.signature
     format_transfer(out, UBERBLOCK_SIGNATURE_OFF, sig_view, 0, SIGNATURE_LEN)?
@@ -150,6 +161,9 @@ pub fn uberblock_decode(block: [u8]) -> Result<Uberblock, FormatError>
     let bootstrap_count: u16 = endian_read_u16_le(block, UBERBLOCK_BOOTSTRAP_COUNT_OFF)
     if bootstrap_count as i64 > MAX_BOOTSTRAP
         return Err(FormatError.BadCount(bootstrap_count))
+    let table_tail: u16 = endian_read_u16_le(block, UBERBLOCK_TABLE_TAIL_OFF)
+    if table_tail as i64 >= MAX_TABLE_BLOCKS
+        return Err(FormatError.BadCount(table_tail))
     for i in 0..UBERBLOCK_RESERVED_LEN
         if block[UBERBLOCK_RESERVED_OFF + i] != 0
             return Err(FormatError.Reserved)
@@ -175,7 +189,7 @@ pub fn uberblock_decode(block: [u8]) -> Result<Uberblock, FormatError>
     var hash: Hash256 = Hash256 { bytes: hash_bytes }
     hash256_read(@&hash, block, UBERBLOCK_HASH_OFF)?
     let root: Edge = edge_decode(block[UBERBLOCK_ROOT_OFF..UBERBLOCK_ROOT_OFF + EDGE_SIZE])?
-    let key_view: [u8] = block[UBERBLOCK_KEY_TABLE_OFF..UBERBLOCK_RESERVED_OFF]
+    let key_view: [u8] = block[UBERBLOCK_KEY_TABLE_OFF..UBERBLOCK_TABLE_TAIL_OFF]
     var key_table: Option<Edge> = None
     for b in key_view
         if b != 0
@@ -197,4 +211,5 @@ pub fn uberblock_decode(block: [u8]) -> Result<Uberblock, FormatError>
         hash: hash,
         signature: sig,
         key_table: key_table,
+        table_tail: table_tail,
     })

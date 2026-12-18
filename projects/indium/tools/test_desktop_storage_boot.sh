@@ -5,8 +5,8 @@
 #
 #   cat /sys/storage/state   -> mounted: the pool is on the disk
 #   df -P /home, df -P /var  -> 1024-blocks is the pool's size, the same for
-#                               both: at most 3 GiB of the disk (goliath's
-#                               pool_cover_bytes), never the disk's size
+#                               both: near the disk's size and never more
+#                               (labels and the metadata's second copy)
 #   echo ... > /home/..., /var/...; cat -> both persistent trees take writes
 #   55 MB to /home, df -P / /home -> the pool's used moves with /home
 #   55 MB to /tmp, df -P /tmp /home -> /tmp's used (its cap's count, on
@@ -15,8 +15,8 @@
 #
 # Then README.md's grown disk: a STORAGE_SIZE (512M) disk takes a file in
 # /home and in /var, `qemu-img resize` grows it to the desktop's size, and
-# the next boot keeps both files, with df reporting the pool it had: a pool
-# keeps the size it was formatted at.
+# the next boot keeps both files, with df reporting a pool grown with the
+# disk: the mount adds a chunk for each region the disk gained.
 #
 # The machine is `make shell`'s (print-shell-qemu, booting the OS image in
 # out/<compiler>/<profile>/ in shell mode) with the disk in place of
@@ -98,7 +98,8 @@ MODE=
 # before-grow or after-grow), logged to $WORK/desktop-SESSION.log. Returns
 # the session's status (3: QEMU did not start), or 1 for a kernel complaint.
 boot() {
-    local disk=$1 session=$2 argv log rc
+    local disk=$1 session=$2 argv log rc disk_bytes
+    disk_bytes=$(virtual_size "$disk") || { echo "FAIL: qemu-img info $disk failed"; return 1; }
     mapfile -t argv < <(make -s --no-print-directory -C "$INDIUM_DIR" print-shell-qemu \
         OVMF_CODE="$OVMF_CODE" SHELL_BOOT="$ESP" SHELL_STORAGE="$disk") \
         || { echo "FAIL: make print-shell-qemu failed"; return 1; }
@@ -114,7 +115,7 @@ boot() {
     log="$WORK/desktop-$session.log"
     printf '%s\n' "${argv[@]}" > "$WORK/$session.argv"
     echo "--- boot: $session"
-    python3 - "$log" "$TIMEOUT" "$WORK/$session.argv" "$HARLAND_TOOLS" "$DISK_BYTES" "$session" "$WORK/pool-kib" <<'PY'
+    python3 - "$log" "$TIMEOUT" "$WORK/$session.argv" "$HARLAND_TOOLS" "$disk_bytes" "$session" "$WORK/pool-kib" <<'PY'
 import re
 import sys
 
@@ -122,7 +123,7 @@ log, timeout, argv_file, tools_dir = sys.argv[1], float(sys.argv[2]), sys.argv[3
 disk_kib = int(sys.argv[5]) // 1024
 session = sys.argv[6]
 pool_kib_file = sys.argv[7]     # the pool size the last session's df showed
-POOL_MAX_KIB = 3 * 1024 * 1024  # goliath's pool_cover_bytes: 3 GiB
+NEAR = 0.9                      # the least of the disk a pool covers
 sys.path.insert(0, tools_dir)
 import shell_session as ss
 
@@ -139,8 +140,8 @@ def only(want):
 
 
 # df -P's one row under its header: the 1024-blocks column is the pool's
-# size, no more than the disk or a pool can cover. After the disk grows, it
-# is the size the pool had before: the pool does not grow with the disk.
+# size, near the disk's and no more. After the disk grows, it is larger
+# than the pool was before: the pool grows with the disk.
 def df_reports_the_pool(ls):
     out = plain(ls)
     rows = [line.split() for line in out[1:]]
@@ -149,11 +150,12 @@ def df_reports_the_pool(ls):
     if not rows[0][1].isdigit():
         return False
     size = int(rows[0][1])
-    ok = 0 < size <= min(disk_kib, POOL_MAX_KIB)
+    ok = NEAR * disk_kib <= size <= disk_kib
+    print(f"pool KiB {size} on a disk of {disk_kib} KiB")
     if session == "after-grow":
         before = int(open(pool_kib_file).read())
         print(f"pool KiB before the disk grew {before}, after {size}")
-        ok = ok and size == before
+        ok = ok and size > before
     else:
         open(pool_kib_file, "w").write(str(size))
     return ok
@@ -261,5 +263,5 @@ if [ "$rc" -eq "$EXIT_SETUP" ]; then
     exit "$EXIT_SETUP"
 fi
 [ "$rc" -eq 0 ] || exit 1
-echo "PASS: a ${DISK_BYTES}-byte desktop disk holds the pool for /home and /var, df reports the pool and each tree's use, and a grown disk keeps its files and its pool ($MODE)"
+echo "PASS: a ${DISK_BYTES}-byte desktop disk holds the pool for /home and /var, df reports the pool and each tree's use, and a grown disk keeps its files and grows its pool ($MODE)"
 exit 0

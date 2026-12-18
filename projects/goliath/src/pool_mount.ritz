@@ -70,11 +70,13 @@ import goliath.gang { GangHeader }
 import goliath.tree_block { VerifiedNode }
 import goliath.ref { Ref }
 import goliath.txg {
-    Groups, Committed, Space, RootSink, RecordStore, RecordFault, TxgError, groups_open,
+    Groups, Committed, Space, RootSink, RecordStore, RecordFault, TxgError, FreeRun, groups_open,
     groups_open_sealed, HELD_STATES
 }
 import ritzlib.string { String, string_with_cap }
-import goliath.pool { PoolError, POOL_TREE, pool_devices }
+import goliath.pool {
+    PoolError, POOL_TREE, pool_capacity, pool_devices, pool_growth, pool_relabel
+}
 import goliath.pool_space { Allocated, PoolSpace, SpaceKeys }
 import goliath.pool_read { key_fits_label, key_table_read, node_sealer, space_sealer }
 import goliath.pool_text { key_error_name }
@@ -479,7 +481,7 @@ impl<D: LabelDevice> RootSink for PoolDevices<D>
         self: @&PoolDevices<D>,
         txg: u64,
         root: @Edge,
-        table: Option<Laddr>,
+        table: Option<FreeRun>,
         keys: Option<Edge>,
     ) -> Result<(), StoreError>
         if self.read_only
@@ -493,7 +495,7 @@ impl<D: LabelDevice> RootSink for PoolDevices<D>
             Some(e) => u.key_table = Some(e)
             None => pass
         match table
-            Some(at) => self.map.name_table(@&u, at)
+            Some(run) => self.map.name_table(@&u, run.at, run.blocks as i64)
             None => pass
         match ring_commit<D>(@&self.ring, span_from_vec<D>(@self.devs), @u)
             Ok(_) => pass
@@ -542,12 +544,13 @@ fn load_table<D: LabelDevice>(
 ) -> Result<ChunkTable, MountError>
     if uber.bootstrap_count == 0
         return Err(MountError.Damaged(Finding.NoTable))
-    var block: [4096]u8 = [0; 4096]
+    var block: Vec<u8> = vec_zeroed<u8>(uber.table_blocks() * BLOCK_SIZE)
+    let run: [u8] = block[0..block.len()]
     var first: Option<MountError> = None
     for i in 0..uber.bootstrap_count as i64
-        let fault: MountError = match stripe_read<D>(devs, table_copy(uber, i), @block)
+        let fault: MountError = match stripe_read<D>(devs, table_copy(uber, i), run)
             Ok(_) =>
-                match chunk_table_open(@block, uber.txg, keys)
+                match chunk_table_open(run, uber.txg, keys)
                     Ok(t) => return Ok(t)
                     Err(why) => table_refused(why)
             Err(why) => device_fault_of(why)
@@ -664,7 +667,7 @@ fn load_space<D: LabelDevice>(
         chunk_blocks: chunk_blocks,
         bitmaps: bitmaps,
         table: table,
-        table_at: Some(Laddr { block: uber.bootstrap[0].block }),
+        table_at: Some(table_run(uber)),
         fault: None,
         migrating: vec_new<Laddr>(),
         keys: None,
@@ -704,13 +707,13 @@ fn rebuild_space<D: LabelDevice>(
     set: [D],
     space: @&PoolSpace,
     reach: @Reach,
-    keep: [Laddr],
+    keep: [FreeRun],
 ) -> Result<(), MountError>
     var held: Held = Held.new()
     for s in 0..reach.held.len()
         held.merge(@reach.held[s].held)
     for k in 0..keep.len
-        held.merge_run(keep[k].block as i64, 1)
+        held.merge_run(keep[k].at.block as i64, keep[k].blocks as i64)
     let chunk_blocks: i64 = space.chunk_blocks
     let header_len: i64 = bitmap_header_blocks(chunk_blocks) * BLOCK_SIZE
     var header: Vec<u8> = vec_zeroed<u8>(header_len)
@@ -733,7 +736,7 @@ struct Opening
     last: Committed             # what the groups continue from
     read_only: bool
     forked: bool                # a rollback: a new lineage, and the space map `reach` implies
-    keep: Vec<Laddr>            # a rollback: the abandoned newest state's tables
+    keep: Vec<FreeRun>          # a rollback: the abandoned newest state's tables
     key_table: Option<Laddr>    # the key table the mount's first commit replaces
     salt: [16]u8                # the salt of the mount's key table entry, under a machine key
 
@@ -953,7 +956,7 @@ fn mount_under<D: LabelDevice + NodeStore>(
     let scan: RingScan = ring_step(ring_import<D>(set, None))?
     let uber: Uberblock = ring_step(scan.choice())?
     let readers: Option<PoolKeys> = mount_keys<D>(set, @label, @uber, key)?
-    let loaded: SpaceLoad = load_space<D>(set, @uber, @label, space_sealer(@readers))?
+    var loaded: SpaceLoad = load_space<D>(set, @uber, @label, space_sealer(@readers))?
     let map: ChunkMap = loaded.space.chunk_map()
     let nodes: Option<@Sealer> = node_sealer(@readers)
     let newest_runs: StateRuns = match runs_of<D>(set, @map, @uber, nodes)
@@ -975,7 +978,7 @@ fn mount_under<D: LabelDevice + NodeStore>(
                 last: Committed { txg: earlier.txg, root: earlier.root },
                 read_only: true,
                 forked: false,
-                keep: vec_new<Laddr>(),
+                keep: vec_new<FreeRun>(),
                 key_table: uber.key_table_at(),
                 salt: salt,
             }
@@ -984,14 +987,15 @@ fn mount_under<D: LabelDevice + NodeStore>(
             return Ok(Mounted<D> { groups: groups, mode: MountMode.ReadOnly(why) })
     let reach: Reach = held_reach<D>(set, @map, @uber, newest_runs, nodes)?
     resilver_lagging<D>(set, @map, @uber, @reach, @loaded)?
-    if scan.copies() < LABEL_COUNT * set.len
+    let grown: bool = grow_space<D>(set, @&loaded.space)?
+    if grown or scan.copies() < LABEL_COUNT * set.len
         ring_step(ring_rewrite<D>(set, @uber))?
     let opening: Opening = Opening {
         newest: uber,
         last: Committed { txg: uber.txg, root: uber.root },
         read_only: false,
         forked: false,
-        keep: vec_new<Laddr>(),
+        keep: vec_new<FreeRun>(),
         key_table: uber.key_table_at(),
         salt: salt,
     }
@@ -999,6 +1003,30 @@ fn mount_under<D: LabelDevice + NodeStore>(
     var groups = open_with<D>(devs, loaded, scan.ring(), opening, reach, key, readers)?
     heal_log<D>(groups.device(), @chain)?
     Ok(Mounted<D> { groups: groups, mode: MountMode.ReadWrite })
+
+# Grow `space` onto the devices' room past its chunks: each device's labels
+# written where its size puts them, then a Data chunk for each region the
+# chunks do not reach, written at the next commit. True when it added any;
+# a set with a device whose labels do not verify is left as it is.
+fn grow_space<D: LabelDevice>(set: [D], space: @&PoolSpace) -> Result<bool, MountError>
+    let bytes: i64 = pool_capacity<D>(set)
+    let added: Vec<ChunkItem> = pool_growth(space.chunks(), space.chunk_blocks, bytes, set.len)
+    if added.len() == 0
+        return Ok(false)
+    var labels: Vec<PoolLabel> = vec_new<PoolLabel>()
+    for d in 0..set.len
+        match device_label<D>(@&set[d])?
+            Some(l) => labels.push(l)
+            None => return Ok(false)
+    for d in 0..set.len
+        match pool_relabel<D>(@&set[d], @labels[d])
+            Ok(_) => pass
+            Err(why) => return Err(MountError.Pool(why))
+    for i in 0..added.len()
+        match space.add_chunk(added[i])
+            Ok(_) => pass
+            Err(why) => return Err(MountError.Pool(PoolError.Space(why)))
+    Ok(true)
 
 # The intent log blocks the newest state of `reach` holds that its chain
 # verified.
@@ -1076,12 +1104,12 @@ fn rollback_under<D: LabelDevice + NodeStore>(
     let first: StateRuns = match runs_of<D>(set, @map, @target, node_sealer(@readers))
         Ok(held) => held
         Err(fault) => return Err(MountError.Damaged(fault))
-    let abandoned: Laddr = Laddr { block: newest.bootstrap[0].block }
+    let abandoned: FreeRun = table_run(@newest)
     let key_tables: Vec<Laddr> = rollback_key_tables(@newest, @target)
-    var keep: Vec<Laddr> = vec_new<Laddr>()
+    var keep: Vec<FreeRun> = vec_new<FreeRun>()
     keep.push(abandoned)
     for k in 0..key_tables.len()
-        keep.push(key_tables[k])
+        keep.push(FreeRun { at: key_tables[k], blocks: 1 })
     var states: Vec<Uberblock> = vec_new<Uberblock>()
     states.push(target)
     var held: Vec<StateRuns> = vec_new<StateRuns>()
@@ -1098,14 +1126,19 @@ fn rollback_under<D: LabelDevice + NodeStore>(
     }
     resilver_lagging<D>(set, @map, @newest, @reach, @loaded)?
     var g = open_with<D>(devs, loaded, scan.ring(), opening, reach, key, readers)?
-    g.free_made_in(0, abandoned, 1)
+    g.free_made_in(0, abandoned.at, abandoned.blocks)
     for k in 0..key_tables.len()
         g.free_made_in(0, key_tables[k], 1)
     if target.bootstrap_count > 0
-        g.free_made_in(0, Laddr { block: target.bootstrap[0].block }, 1)
+        let theirs: FreeRun = table_run(@target)
+        g.free_made_in(0, theirs.at, theirs.blocks)
     match g.commit()
         Ok(_) => Ok(g)
         Err(why) => Err(MountError.Txg(why))
+
+# The chunk table run `uber` names.
+fn table_run(uber: @Uberblock) -> FreeRun
+    FreeRun { at: Laddr { block: uber.bootstrap[0].block }, blocks: uber.table_blocks() as u64 }
 
 # The key tables of `newest` and `target`, each once. A rollback frees
 # both at its commit, which writes a new one: the target's is not retired

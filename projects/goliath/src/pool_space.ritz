@@ -92,7 +92,7 @@ pub struct PoolSpace
     chunk_blocks: i64
     bitmaps: Vec<ChunkBitmap>
     table: ChunkTable
-    table_at: Option<Laddr>     # None after a rollback, until the first seal
+    table_at: Option<FreeRun>   # None after a rollback, until the first seal
     fault: Option<SpaceError>   # a release the bitmaps refused; the next seal fails with it
     migrating: Vec<Laddr>       # metadata blocks in a Data chunk, still allocated
     keys: Option<SpaceKeys>     # None for a plain pool
@@ -123,6 +123,15 @@ impl PoolSpace
         match self.chunk_of(b)
             Some(c) => self.bitmaps[c].hold(b - self.chunk_start(c), blocks as i64)
             None => Err(SpaceError.OutOfRange(b))
+
+    # Add chunk `item`, its blocks free but for its bitmap's, written with
+    # the table at the next seal.
+    pub fn add_chunk(self: @&PoolSpace, item: ChunkItem) -> Result<(), SpaceError>
+        var bm: ChunkBitmap = ChunkBitmap.new(self.chunk_blocks)?
+        bm.renew()
+        self.bitmaps.push(bm)
+        self.table.items.push(item)
+        Ok(())
 
     # Rewrite chunk `c`'s bitmap, every page, at the next commit: a copy
     # of a page it was loaded from does not read or verify.
@@ -230,15 +239,17 @@ impl Space for PoolSpace
 
     # The chunk table, and the key table while this mount's is unwritten.
     fn seal_blocks(self: @PoolSpace) -> i64
-        if self.key_table_unwritten() then 2 else 1
+        let keys: i64 = if self.key_table_unwritten() then 1 else 0
+        self.table.blocks() + keys
 
-    # A block for the new table, and for the key table when this mount's
-    # is not written yet, then `due` released, then each changed bitmap
+    # A run for the new table, and a block for the key table when this
+    # mount's is not written yet, then `due` released, then each changed bitmap
     # page into its other slot and the table, sealed at `txg`. A failed
     # seal poisons the Groups, so nothing it noted is written after it.
     fn seal(self: @&PoolSpace, txg: u64, due: [FreeRun]) -> Result<SpaceSeal, TxgError>
-        let table_at: Laddr = match self.alloc(1, ChunkUse.System)
-            Some(at) => at
+        let table_blocks: i64 = self.table.blocks()
+        let table_at: FreeRun = match self.alloc(table_blocks as u64, ChunkUse.System)
+            Some(at) => FreeRun { at: at, blocks: table_blocks as u64 }
             None => return Err(TxgError.NoSpace)
         let key_write: Option<KeyTableWrite> = self.key_table_due(txg)?
         for run in due
@@ -247,13 +258,13 @@ impl Space for PoolSpace
             Some(why) => return Err(TxgError.Space(why))
             None => pass
         var blocks: Vec<SpaceBlock> = vec_new<SpaceBlock>()
-        var retired: Vec<Laddr> = vec_new<Laddr>()
+        var retired: Vec<FreeRun> = vec_new<FreeRun>()
         var key_edge: Option<Edge> = None
         match key_write
             Some(w) =>
                 key_edge = Some(w.edge)
                 match w.retired
-                    Some(old) => retired.push(old)
+                    Some(old) => retired.push(FreeRun { at: old, blocks: 1 })
                     None => pass
                 blocks.push(w.block)
             None => pass
@@ -271,11 +282,12 @@ impl Space for PoolSpace
                     Err(why) => return Err(TxgError.Space(why))
                 blocks.push(SpaceBlock { at: Laddr { block: (start + rel) as u64 }, bytes: page })
         self.table.txg = txg
-        var encoded: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
-        match self.table.seal(encoded[0..BLOCK_SIZE], writing(@&self.keys))
+        let table_len: i64 = table_blocks * BLOCK_SIZE
+        var encoded: Vec<u8> = vec_zeroed<u8>(table_len)
+        match self.table.seal(encoded[0..table_len], writing(@&self.keys))
             Ok(_) => pass
             Err(why) => return Err(TxgError.Table(why))
-        blocks.push(SpaceBlock { at: table_at, bytes: encoded })
+        blocks.push(SpaceBlock { at: table_at.at, bytes: encoded })
         match self.table_at
             Some(old) => retired.push(old)
             None => pass

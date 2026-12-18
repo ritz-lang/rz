@@ -76,7 +76,7 @@ is `LABEL_BLOCK_SIZE = 4096` bytes (`src/label.ritz`):
 | 32 | 8 | incompatible features | an older reader must refuse |
 | 40 | 16 | pool id | 128 random bits |
 | 56 | 8 | device id | |
-| 64 | 8 | device size | bytes |
+| 64 | 8 | device size | bytes, when the pool was formatted: its layout |
 | 72 | 8 | chunk size | blocks |
 | 80 | 32 | hash | under the label's hash id |
 
@@ -123,7 +123,8 @@ The uberblock is the root of one committed state. Its block is
 | 144 | 128 | device set | 16 × u64 |
 | 272 | 128 | bootstrap map | 8 × {device u64, block u64} |
 | 400 | 80 | key table | the Edge to the machine key's key table (section 12.1); zero for a plain pool |
-| 480 | 480 | reserved | zero |
+| 480 | 2 | table tail | the chunk table's blocks after its first |
+| 482 | 478 | reserved | zero |
 | 960 | 32 | hash | the pool hash, BLAKE3-256 |
 | 992 | 64 | signature | optional Ed25519 over the hash |
 
@@ -231,8 +232,10 @@ page and refuses one whose tag does not verify (`Unsealed`), and given none
 refuses a sealed page (`Sealed`) rather than read ciphertext as bits.
 
 **The chunk table** (`src/chunk_table.ritz`). Until the chunk tree is
-built, a pool's chunk items live in one 4 KiB block that the uberblock's
-bootstrap entries name, one entry per copy its chunk keeps: entry c is
+built, a pool's chunk items live in a run of 4 KiB blocks, as many as
+its items take (at most 256, 2,880 items), that the uberblock's
+bootstrap entries name, one entry per copy its chunk keeps, and whose
+blocks past the first the uberblock's table tail counts: entry c is
 the device and physical block of copy c, so a mount finds the table
 before it knows where the copies are, and entry 0 is the table's logical
 address:
@@ -241,29 +244,30 @@ address:
 |---:|---:|---|
 | 0 | 4 | magic `0x32544347` (`GCT2`) |
 | 4 | 2 | version, 2 |
-| 6 | 2 | chunk count, at most 11 |
+| 6 | 2 | chunk count, at most 2,880 |
 | 8 | 8 | txg that wrote the table |
-| 16 | 32 | hash: the pool hash over the block with this field zero |
+| 16 | 32 | hash: the pool hash over the run with this field zero |
 | 48 | 4 | key index, zero for a plain table |
 | 52 | 4 | reserved, zero |
 | 56 | 8 | counter, the nonce; zero for a plain table |
 | 64 | 16 | tag: the AEAD tag over the items; zero for a plain table |
 | 80 | 364 × count | chunk items, chunk 0 first |
 
-The block is zero past the last item. `chunk_table_open` refuses a block
-whose hash does not verify (`Hash`), a txg other than the uberblock's
+The run is zero past the last item; a table of 11 items or fewer is one
+block. `chunk_table_open` refuses a run whose hash does not verify
+(`Hash`), a run of other than the blocks its count takes (`Length`), a txg other than the uberblock's
 (`Stale`), a non-zero reserved field, a version other than 2 (version 1
 held 252-byte items with no key fields, and G1's images are test images
 that are not migrated), and a header, item or tail that does not decode.
 A table whose key index, counter or tag is non-zero is sealed: bytes 80 to
-4,096 are ciphertext under the machine key, the header is plaintext and
-authenticated with them, and the hash is over the stored block. The
+the end of the run are ciphertext under the machine key, the header is
+plaintext and authenticated with them, and the hash is over the stored run. The
 associated data is the 80-byte header with the hash and bytes 48 to 80
 zero, since those are filled in after sealing. A pool with the encryption
 feature writes its table sealed; `chunk_table_open` given the machine key
 opens it and refuses a tag that does not verify (`Key`), and given none
-refuses a sealed one (`Sealed`). The table block is allocated in its chunk's bitmap like any
-other block.
+refuses a sealed one (`Sealed`). The table's run is allocated in its
+chunk's bitmap like any other run, and a commit frees the run it replaces.
 
 **A pool's layout** (`src/pool.ritz`). Logical block n is block n of the
 device. Chunks start at block 144, just past the front labels, and are
@@ -282,8 +286,20 @@ the four labels; allocates the chunk table and the tree's empty root leaf
 from chunk 0 (so a fresh pool has its bitmap slots at blocks 144 and 145,
 the table at 146 and the root node at 147); commits every bitmap page into
 its chunk's item; writes the table; and commits txg 1 through the ring.
-Every block is written to each copy its chunk keeps. A device past 11
-chunks is refused (`TooBig`) until the chunk tree lifts the table's limit.
+Every block is written to each copy its chunk keeps. A device past the
+chunks the table holds is refused (`TooBig`); a disk is covered to
+`POOL_MAX_BYTES` (720 GiB, 2,880 large chunks) and a bigger one at its
+front, until the chunk tree lifts the table's limit.
+
+A disk grown since its pool was formatted grows the pool at its next
+read-write mount: each device's four labels are written at the places
+its size now gives, so the end labels move to its new end (the label
+keeps the size the pool was laid out for, which the key table's copies
+are found by), and a `Data` chunk of the pool's
+chunk size is added for each region past every one its chunks' stripes
+use (the Dup copy's region included). The new chunks' bitmaps and the
+longer table are written at the next commit; a crash before it leaves the
+old table, and the next mount grows the pool again.
 
 `check` (`pool_check`) verifies every label and ring slot and, in each
 copy (copy c of every block, or the last copy of a block whose chunk
@@ -1176,10 +1192,10 @@ test in the same commit (section 10).
 | F4 | Machine key table | A new plaintext block (magic `GKT2`): the header, then (key index u32, generation u32, salt [16]u8) per entry. It is copied on write like any block, and its hash is in the F3 Ref. | Yes. It is a new structure | K2 #6004 |
 | F5 | Pool label (section 2) | Incompatible feature bit 0, *encryption*. Machine-key keyslots (passphrase, recovery, TPM) in bytes 112 to 4,096, which are zero today and covered by the label hash. A keyslot change rewrites the four labels one at a time, and any one that verifies will do. | Yes. Bytes 112 to 4,096 are refused when non-zero today | K6 #6007 (passphrase and recovery slots), K7 #6008 (TPM slot) |
 | F6 | Root tree items (section 6) | The dataset record gains the key family id, the master key generation, a MAC under the dataset's key, and for a drop box the drop public key and an Edge to the staging tree. New items: a key table per key family, a member slot per (dataset, member key id) holding an X25519 sealed box, and the re-key cursor. | Yes. G1 encodes no root-tree item yet | K2 #6004 (record, key table), K5 #6006 (member and drop slots, rotation cursor) |
-| F7 | Chunk table and bitmap pages (section 3) | Encrypted under the machine key. A bitmap page is sealed in place: its slot in the chunk item carries the key index, the counter and the 16-byte tag, so the page stays one block. The chunk table's items are sealed with its header as associated data; the header carries the key index, counter and tag. Both hashes are over the stored bytes. | Not in G1: its 40-byte slot and 48-byte table header had no room for a key index, a nonce or a tag. Decision #6023 (Option A) revised the format: the slot is 68 bytes, the item 364, and the table is version 2 with an 80-byte header and at most 11 items. G1 images are not migrated | K2 #6004 |
+| F7 | Chunk table and bitmap pages (section 3) | Encrypted under the machine key. A bitmap page is sealed in place: its slot in the chunk item carries the key index, the counter and the 16-byte tag, so the page stays one block. The chunk table's items are sealed with its header as associated data; the header carries the key index, counter and tag. Both hashes are over the stored bytes. | Not in G1: its 40-byte slot and 48-byte table header had no room for a key index, a nonce or a tag. Decision #6023 (Option A) revised the format: the slot is 68 bytes, the item 364, and the table is version 2 with an 80-byte header and its items after it, 11 to a block. G1 images are not migrated | K2 #6004 |
 | F8 | Intent log records (section 8) | Encrypted under the dataset's key, header plain, as section 6.16 says: the payload is the ciphertext and a 16-byte tag, and the hash covers the stored bytes. | Yes. The block header stays plain; K2 fixes where the key index and the tag go | K2 #6004 |
 
-The chunk table holds at most 11 chunks; the chunk tree replaces it, and
+The chunk table holds at most 2,880 chunks; the chunk tree replaces it, and
 takes its encryption from the Ref (F1, F2), before a pool past that size
 ships.
 

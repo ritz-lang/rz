@@ -182,12 +182,11 @@ All three are built:
 
 `tools/test_pool_scale_boot.sh` is the acceptance: on a 2 GiB guest it
 writes more than the guest's RAM under `/home` and reads every byte back,
-then checks `/bin` and `/tmp`. A Goliath 2 pool covers at most 3 GiB of a
-device (`goliath/src/pool.ritz` `LARGE_POOL_MAX`: the one-block chunk
-table), so the files are as large as the pool allows, not a fixed 3 GB.
+then checks `/bin` and `/tmp`. A Goliath 2 pool holds less than its
+device (labels, the metadata's second copy), so the files are as large
+as the pool allows, not a fixed 3 GB.
 
 ## What is not here yet
 
 - A record cache with readahead (§2): every `read` decodes the records it
   covers, so small sequential reads of one record repeat its decode.
-- Pools past 3 GiB: a chunk table of more than one block.
