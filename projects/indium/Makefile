@@ -591,8 +591,9 @@ endef
 
 # The image viewer's open gate pictures (projects/imgview/README.md): test
 # fixtures, so INDIUM_TAR carries them and RELEASE_TAR does not.
-IMGVIEW_GATE_FIXTURES = $(INDIUM_ASSETS)/imgview-gatea.png $(INDIUM_ASSETS)/imgview-gateb.jpg
-IMGVIEW_GATE_FILES = --file $(INDIUM_ASSETS)/imgview-gatea.png:/share/imgview/gatea.png --file $(INDIUM_ASSETS)/imgview-gateb.jpg:/share/imgview/gateb.jpg
+IMGVIEW_GATE_DIR = $(REPO_ROOT)/projects/imgview/test/gate
+IMGVIEW_GATE_FIXTURES = $(wildcard $(IMGVIEW_GATE_DIR)/*)
+IMGVIEW_GATE_FILES = --dir $(IMGVIEW_GATE_DIR):/share/imgview
 
 $(INDIUM_TAR): $(IMAGE_INPUTS) $(IMGVIEW_GATE_FIXTURES)
 	$(call PACK_IMAGE,--test-dir $(INITRAMFS_TEST) $(IMGVIEW_GATE_FILES))
