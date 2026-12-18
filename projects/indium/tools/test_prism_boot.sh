@@ -155,8 +155,10 @@
 #                        and then clicked on its buttons, and a click on
 #                        the terminal takes the keyboard back; before it,
 #                        `open /share/imgview/gatea.png` to the session
-#                        shows a PNG in imgview, Right a JPEG, = zooms
-#                        and Escape quits; after it, each
+#                        shows a PNG in imgview, Right a JPEG, = zooms,
+#                        Right a BMP and an animated GIF that plays, Left
+#                        the BMP, r turns it, 1 and the arrows pan it, 0
+#                        fits it, and Escape quits; after it, each
 #                        M3 chord reaches prism-wm once and tiles,
 #                        focuses, moves or switches desktops; last, Alt+`
 #                        and `e1m1` list DOOM's WAD from prism-wm's file
@@ -346,8 +348,7 @@ pack_initramfs() {
         --file "$PROJECTS_DIR/doom/test/fixtures/e1m1.wad:/share/doom/e1m1.wad" \
         --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
         --file "$INDIUM_DIR/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png" \
-        --file "$INDIUM_DIR/assets/imgview-gatea.png:/share/imgview/gatea.png" \
-        --file "$INDIUM_DIR/assets/imgview-gateb.jpg:/share/imgview/gateb.jpg" \
+        --dir "$PROJECTS_DIR/imgview/test/gate:/share/imgview" \
         "$@" --output "$out" >/dev/null
 }
 pack_initramfs "$WORK/initramfs.tar" || { echo "FAIL: mkinitramfs failed"; exit 1; }
@@ -1397,7 +1398,7 @@ stage_launch() {
     printf '%s\n' "$out"
     boot_times launch "$WORK/launch-serial.log"
     if [ "$rc" -eq 0 ]; then
-        for marker in "WM " "LAUNCHER " "FLOAT " "CALC " "CLICK " "FOCUS " "VIEW " "CHORD Alt+Enter" "CHORD Alt+2 changed" "CHORD Alt+1 changed" "CHORD 20 chords" "FIND " "OPEN "; do
+        for marker in "WM " "LAUNCHER " "FLOAT " "CALC " "CLICK " "FOCUS " "VIEW " "VIEW BMP " "VIEW GIF " "VIEW PREVIOUS " "VIEW ROTATE " "VIEW PAN " "VIEW FIT " "CHORD Alt+Enter" "CHORD Alt+2 changed" "CHORD Alt+1 changed" "CHORD 20 chords" "FIND " "OPEN "; do
             if ! printf '%s\n' "$out" | grep -qF "$marker"; then
                 echo "FAIL: the launch boot did not report '$marker'" >&2
                 rc=1
@@ -1411,7 +1412,7 @@ stage_launch() {
         tail -20 "$WORK/launch-serial.log" | sed 's/^/  launch: /' >&2
     fi
     [ "$rc" -eq 0 ] || return 1
-    echo "PASS: in the split session, Alt+\` and calc in prism-wm's launcher started calc floating, centred at its fixed size; 12*3 showed 36, typed and then clicked on its buttons; a click on the terminal took the keyboard back from calc; open showed a PNG in the image viewer, Right showed a JPEG, = zoomed, Escape quit it; each M3 chord reached prism-wm once and tiled, focused, moved and switched desktops; Alt+\` and e1m1 listed DOOM's WAD from prism-wm's file index and Enter opened it in DOOM"
+    echo "PASS: in the split session, Alt+\` and calc in prism-wm's launcher started calc floating, centred at its fixed size; 12*3 showed 36, typed and then clicked on its buttons; a click on the terminal took the keyboard back from calc; open showed a PNG in the image viewer, Right showed a JPEG, = zoomed, Right a BMP and an animated GIF that plays, Left the BMP again, r turned it, 1 and the arrows panned it at 1:1, 0 fitted it, Escape quit it; each M3 chord reached prism-wm once and tiled, focused, moved and switched desktops; Alt+\` and e1m1 listed DOOM's WAD from prism-wm's file index and Enter opened it in DOOM"
 }
 
 stage_edit() {

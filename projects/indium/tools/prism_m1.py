@@ -34,8 +34,14 @@ the framebuffer, not by trusting a process's word.
   VIEW    (first, from the shell's prompt) the shell asks the session to
           `open /share/imgview/gatea.png`, the request prism-open sends:
           the registry's image viewer shows the PNG (its pixels, counted
-          on the screen), Right shows the folder's next file, a JPEG, `=`
-          zooms a step and Escape quits it.
+          on the screen), Right shows the folder's next file, a JPEG, and
+          `=` zooms a step. Then each leg prints `VIEW <LEG>`: BMP (Right:
+          a banded BMP larger than the screen, fitted, its corners' bands
+          in place), GIF (Right: an animated GIF's frames shown 1, 2, 1, the
+          status unchanged), PREVIOUS (Left: the BMP again), ROTATE (`r`:
+          turned a quarter clockwise), PAN (`1`, Down, Right: the band at
+          the canvas's centre is the one 40 pixels on, as imgview's engine
+          pans), FIT (`0`: fitted, turned). Escape quits it.
   CHORD   each M3 chord, typed once, reaches prism-wm once and does what
           it names: Alt+Enter and Alt+Shift+Enter add a terminal pane,
           Alt+Space and Alt+\\ cycle the layout, Alt+] Alt+[ Alt+Tab and
@@ -184,8 +190,10 @@ ROOT = HERE.parents[2]
 FBCON_TOOLS = HERE.parents[1] / "harland" / "tools"
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(FBCON_TOOLS))
+sys.path.insert(0, str(ROOT / "projects" / "imgview" / "tools"))
 
 import fbcon_screen  # noqa: E402  (QMP, PPM, send-key)
+import make_gate_fixtures as gate  # noqa: E402  (the viewer gate's pictures)
 import prism_art  # noqa: E402  (the bar's blend)
 import prism_session  # noqa: E402  (font faces and the text decoder)
 from prism_session import (  # noqa: E402  (the login's key-to-frame budget)
@@ -420,24 +428,46 @@ CALC_SUM = "1 2 shift-8 3 ret"
 CALC_ANSWER = "calc: shows 36"
 # The image viewer, opened as prism-open does, by `open PATH` to the
 # session over the control endpoint a terminal is spawned with. The
-# picture's folder is
-# /share/imgview (imgview/tools/make_gate_fixtures.py: 160x120, solid, a
-# PNG then a JPEG), the viewer prints `imgview: NAME  N/M  ZOOM%` for each
-# status, and a solid picture's area in pixels is its colour's count.
+# picture's folder is /share/imgview, imgview/test/gate
+# (imgview/tools/make_gate_fixtures.py): a PNG, a JPEG, a BMP larger than
+# the screen and an animated GIF, in that order. The viewer prints `imgview:
+# NAME  N/M  ZOOM%` each time its status changes, and a solid picture's area
+# in pixels is its colour's count.
 VIEW_OPEN = 'printf "\\033]5466;$PRISM_CONTROL_TOKEN;open /share/imgview/gatea.png\\007"'
-VIEW_PNG_STATUS = "imgview: gatea.png  1/2  100%"
-VIEW_JPEG_STATUS = "imgview: gateb.jpg  2/2  100%"
-VIEW_ZOOMED_STATUS = "imgview: gateb.jpg  2/2  125%"
+VIEW_PNG_STATUS = "imgview: gatea.png  1/4  100%"
+VIEW_JPEG_STATUS = "imgview: gateb.jpg  2/4  100%"
+VIEW_ZOOMED_STATUS = "imgview: gateb.jpg  2/4  125%"
+VIEW_BMP_FITTED = re.compile(r"^imgview: gatec\.bmp  3/4  [1-9][0-9]?%\r?$", re.M)
+VIEW_BMP_ACTUAL = "imgview: gatec.bmp  3/4  100%"
+VIEW_GIF_STATUS = "imgview: gated.gif  4/4  100%"
+VIEW_STATUS = "imgview: "
 VIEW_NEXT = "right"
+VIEW_PREV = "left"
 VIEW_ZOOM_IN = "equal"
+VIEW_TURN = "r"
+VIEW_ACTUAL = "1"
+VIEW_FIT = "0"
 VIEW_QUIT = "esc"
 VIEW_PNG_RGB = (0xE0, 0x30, 0x7A)
 VIEW_JPEG_RGB = (0x30, 0xB0, 0x50)
 VIEW_JPEG_TOLERANCE = 12
 VIEW_AREA = 160 * 120
 VIEW_ZOOMED_AREA = 200 * 150
+VIEW_GIF_AREA = gate.GIF_SIZE[0] * gate.GIF_SIZE[1]
 # The painted area may differ from the picture's by an edge row or column.
 VIEW_AREA_SLACK = 0.03
+# The BMP's band colours, as a screendump's pixels; a row or column of the
+# screen holding at least VIEW_BAND_LINE of them is the picture's.
+VIEW_BANDS = frozenset(bytes(c) for c in gate.bmp_palette())
+VIEW_BAND_LINE = 16
+# How far inside the picture's box its corners are read: within one band at
+# any zoom the gate shows, clear of an edge pixel's rounding.
+VIEW_CORNER_INSET = 4
+# The arrows' pan at 1:1, source pixels (imgview.app's PAN_STEP).
+VIEW_PAN_STEP = 40
+# Shots of the GIF are spaced by a step of these, so their phase walks
+# through its frame delay rather than locking to it.
+VIEW_GIF_JITTER_S = (0.0, 0.13, 0.29, 0.41)
 # prism-wm's line for each chord it is sent, and for what the shown desktop
 # holds after each change (src/prism_wm.ritz).
 _WM_CHORD = re.compile(r"prism-wm: chord (\d+)$", re.M)
@@ -735,6 +765,95 @@ def area_is(count: int, area: int) -> bool:
     """Whether `count` pixels are a solid picture of `area`, an edge row or
     column apart."""
     return abs(count - area) <= area * VIEW_AREA_SLACK
+
+
+def gate_shown_size(turned: bool) -> tuple[int, int]:
+    """The gate BMP's size as displayed, upright or turned a quarter
+    clockwise."""
+    width, height = gate.BMP_SIZE
+    return (height, width) if turned else (width, height)
+
+
+def gate_shown_rgb(x: int, y: int, turned: bool) -> tuple[int, int, int]:
+    """The gate BMP's colour at displayed pixel (x, y). Turned a quarter
+    clockwise, the displayed row runs down the source's columns and the
+    displayed column up its rows."""
+    if turned:
+        return gate.band_rgb(y, gate.BMP_SIZE[1] - 1 - x)
+    return gate.band_rgb(x, y)
+
+
+def band_box(frame: "Frame") -> tuple[int, int, int, int] | None:
+    """The screen box, inclusive, of the rows and columns that show the gate
+    BMP: those holding VIEW_BAND_LINE of its band colours, so a stray pixel
+    of the desktop that happens to match one does not stretch it. None when
+    it is not on screen."""
+    cols = [0] * frame.width
+    rows = [0] * frame.height
+    rgb = frame.rgb
+    for y in range(frame.height):
+        base = y * frame.width * 3
+        for x in range(frame.width):
+            i = base + x * 3
+            if rgb[i:i + 3] in VIEW_BANDS:
+                cols[x] += 1
+                rows[y] += 1
+    xs = [x for x, n in enumerate(cols) if n >= VIEW_BAND_LINE]
+    ys = [y for y, n in enumerate(rows) if n >= VIEW_BAND_LINE]
+    if not xs or not ys:
+        return None
+    return (xs[0], ys[0], xs[-1], ys[-1])
+
+
+def corners_verdict(frame: "Frame", turned: bool) -> str | None:
+    """None when the screen shows the whole gate BMP, fitted, upright or
+    turned: a box of its band colours as wide as it is displayed (or as
+    tall), each corner the colour of the displayed picture's corner. Else
+    what is wrong."""
+    box = band_box(frame)
+    if box is None:
+        return "the BMP's bands are not on screen"
+    x0, y0, x1, y1 = box
+    width, height = gate_shown_size(turned)
+    if (x1 - x0 > y1 - y0) != (width > height):
+        return f"the BMP shows {x1 - x0 + 1}x{y1 - y0 + 1}, not {'landscape' if width > height else 'portrait'}"
+    inset = VIEW_CORNER_INSET
+    for name, at, corner in (("top left", (x0 + inset, y0 + inset), (0, 0)),
+                             ("top right", (x1 - inset, y0 + inset), (width - 1, 0)),
+                             ("bottom left", (x0 + inset, y1 - inset), (0, height - 1)),
+                             ("bottom right", (x1 - inset, y1 - inset), (width - 1, height - 1))):
+        got = _rgb_at(frame.rgb, frame.width, at[0], at[1])
+        want = gate_shown_rgb(corner[0], corner[1], turned)
+        if got != want:
+            return f"the {name} corner at {at[0]},{at[1]} is {got}, not {want}"
+    return None
+
+
+def centre_verdict(frame: "Frame", pan: tuple[int, int]) -> str | None:
+    """None when the screen shows the gate BMP turned at 1:1, panned `pan`
+    source pixels right and down from its centre: the pixel at the middle of
+    the box its bands cover, which is the canvas, is the colour of the
+    displayed picture's pixel there. Else what is wrong."""
+    box = band_box(frame)
+    if box is None:
+        return "the BMP's bands are not on screen"
+    x0, y0, x1, y1 = box
+    at = ((x0 + x1) // 2, (y0 + y1) // 2)
+    width, height = gate_shown_size(True)
+    want = gate_shown_rgb(width // 2 + pan[0], height // 2 + pan[1], True)
+    got = _rgb_at(frame.rgb, frame.width, at[0], at[1])
+    if got != want:
+        return f"the canvas's centre at {at[0]},{at[1]} is {got}, not {want}"
+    return None
+
+
+def gif_frame_shown(frame: "Frame") -> int | None:
+    """Which of the gate GIF's frames the screen shows, 0 or 1, by its solid
+    colour's area; None for neither."""
+    for index, colour in enumerate(gate.GIF_FRAME_RGB):
+        if area_is(colour_count(frame.rgb, colour, 0), VIEW_GIF_AREA):
+            return index
+    return None
 
 
 # The GPU probe, under its two registry entries (prism broker/registry.ritz):
@@ -1559,6 +1678,8 @@ def selftest() -> int:
         return EXIT_FAIL
     if not _glass_selftest():
         return EXIT_FAIL
+    if not _view_selftest():
+        return EXIT_FAIL
     if greeter_screen(Frame(64, 48, bytes(_blank_rgb(64, 48, prism_session.FBCON_BG)))) is not None:
         print("FAIL: selftest greeter_screen: a bare console is neither the splash nor the login")
         return EXIT_FAIL
@@ -1584,8 +1705,79 @@ def selftest() -> int:
         if files_listed(text, FIND_QUERY) != want:
             print(f"FAIL: selftest files listed {text!r}: got {files_listed(text, FIND_QUERY)}, want {want}")
             return EXIT_FAIL
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, calc float, calc's button centres, picture area, edit window, launcher files)")
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, launcher files)")
     return 0
+
+
+def _view_frame(width: int, height: int, at: tuple[int, int], shown: tuple[int, int],
+                scale: float, origin: tuple[int, int], turned: bool) -> "Frame":
+    """A screen of `width` x `height` over the desktop's grey, showing the
+    gate BMP as displayed (`turned` or not) in a `shown` box at `at`, its
+    pixel (`origin`) at the box's top left and `scale` screen pixels to the
+    source pixel."""
+    rgb = _blank_rgb(width, height, (0x40, 0x40, 0x40))
+    for y in range(shown[1]):
+        for x in range(shown[0]):
+            colour = gate_shown_rgb(origin[0] + int(x / scale), origin[1] + int(y / scale), turned)
+            i = ((at[1] + y) * width + at[0] + x) * 3
+            rgb[i:i + 3] = bytes(colour)
+    return Frame(width, height, bytes(rgb))
+
+
+def _view_selftest() -> bool:
+    """The gate BMP's corners, fitted upright and turned, and its centre
+    at 1:1 as the arrows pan it, against screens drawn as the viewer would
+    draw them; and the GIF's two frames told apart."""
+    # A quarter turn clockwise: the source's top left goes to the top right,
+    # its bottom left to the top left, and its centre stays put
+    # (imgview's test_gate_fixtures puts source (540, 901) under the canvas's
+    # centre at 1:1).
+    last_x, last_y = gate.BMP_SIZE[0] - 1, gate.BMP_SIZE[1] - 1
+    turn_cases = [((last_y, 0), (0, 0)), ((0, 0), (0, last_y)),
+                  ((last_y, last_x), (last_x, 0)), ((901, 540), (540, 900))]
+    for shown, source in turn_cases:
+        if gate_shown_rgb(shown[0], shown[1], True) != gate.band_rgb(*source):
+            print(f"FAIL: selftest gate_shown_rgb: displayed {shown} turned is not source {source}")
+            return False
+    upright = _view_frame(480, 400, (120, 10), (216, 360), 0.2, (0, 0), False)
+    turned = _view_frame(480, 400, (60, 80), (360, 216), 0.2, (0, 0), True)
+    if band_box(upright) != (120, 10, 335, 369):
+        print(f"FAIL: selftest band_box: got {band_box(upright)}, want (120, 10, 335, 369)")
+        return False
+    stray = Frame(240, 200, bytes(_blank_rgb(240, 200, gate.band_rgb(0, 0))[:3 * 240 * 3]) + bytes(3 * 240 * 197))
+    if band_box(stray) is not None or band_box(Frame(8, 8, bytes(8 * 8 * 3))) is not None:
+        print("FAIL: selftest band_box: three stray rows of band colour are no picture, nor is none")
+        return False
+    if corners_verdict(upright, False) is not None or corners_verdict(turned, True) is not None:
+        print(f"FAIL: selftest corners_verdict: {corners_verdict(upright, False)} / {corners_verdict(turned, True)}")
+        return False
+    if corners_verdict(upright, True) is None or corners_verdict(turned, False) is None:
+        print("FAIL: selftest corners_verdict: the picture the other way up is not it")
+        return False
+    unturned = _view_frame(480, 400, (60, 80), (360, 216), 0.2, (0, 0), False)
+    if corners_verdict(unturned, True) is None:
+        print("FAIL: selftest corners_verdict: an upright picture's colours in a turned box are not it")
+        return False
+    width, height = gate_shown_size(True)
+    for pan in ((0, 0), (0, VIEW_PAN_STEP), (VIEW_PAN_STEP, VIEW_PAN_STEP)):
+        origin = (width // 2 + pan[0] - 120, height // 2 + pan[1] - 90)
+        canvas = _view_frame(240, 200, (0, 10), (240, 180), 1.0, origin, True)
+        if centre_verdict(canvas, pan) is not None:
+            print(f"FAIL: selftest centre_verdict {pan}: {centre_verdict(canvas, pan)}")
+            return False
+        if pan != (0, 0) and centre_verdict(canvas, (0, 0)) is None:
+            print(f"FAIL: selftest centre_verdict: a pan of {pan} shows another band at the centre")
+            return False
+    gif = [Frame(240, 200, bytes(_blank_rgb(240, 200, (0x40, 0x40, 0x40))))]
+    for colour in gate.GIF_FRAME_RGB:
+        rgb = _blank_rgb(240, 200, (0x40, 0x40, 0x40))
+        for y in range(50, 50 + gate.GIF_SIZE[1]):
+            rgb[(y * 240 + 60) * 3:(y * 240 + 60 + gate.GIF_SIZE[0]) * 3] = bytes(colour) * gate.GIF_SIZE[0]
+        gif.append(Frame(240, 200, bytes(rgb)))
+    if [gif_frame_shown(f) for f in gif] != [None, 0, 1]:
+        print(f"FAIL: selftest gif_frame_shown: got {[gif_frame_shown(f) for f in gif]}, want [None, 0, 1]")
+        return False
+    return True
 
 
 def _glass_selftest() -> bool:
@@ -2382,7 +2574,9 @@ def _wait_count(state: Watch, qmp: fbcon_screen.Qmp, what: str, colour: tuple[in
 
 
 def _view_images(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
-    """VIEW: open the PNG as prism-open does, page to the JPEG, zoom, quit."""
+    """VIEW: open the PNG as prism-open does, page to the JPEG, zoom, then
+    the BMP, the GIF and back, turn, 1:1 and pan, fit, and quit. Each leg
+    prints `VIEW <LEG> ...`, or `FAIL: VIEW <LEG>: ...` when it fails."""
     since = len(_serial(state.serial_path))
     state.send(qmp, type_keys(VIEW_OPEN) + " ret")
     if not _wait_line(state, qmp, VIEW_PNG_STATUS, since):
@@ -2411,13 +2605,126 @@ def _view_images(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     if zoomed is None:
         return False
     print(f"VIEW = zoomed in a step: {zoomed} pixels, the area x1.5625")
+    if not _view_bmp_and_gif(state, qmp):
+        return False
     state.send(qmp, VIEW_QUIT)
-    gone = state.wait_frame(
-        qmp, "the viewer's quit",
-        lambda f: colour_count(f.rgb, VIEW_JPEG_RGB, VIEW_JPEG_TOLERANCE) == 0)
+    gone = state.wait_frame(qmp, "the viewer's quit", lambda f: band_box(f) is None)
     if gone is None:
         return False
     print("VIEW Escape quit the viewer, its picture is off the screen")
+    return True
+
+
+def _view_status(state: Watch, qmp: fbcon_screen.Qmp, leg: str, want, since: int) -> int | None:
+    """Waits for imgview's status `want` (a line, or a pattern of one) after
+    serial offset `since`; the offset just past it, or None, saying so as
+    `leg`."""
+
+    def check(_q):
+        text = _serial_since(state, since)
+        if isinstance(want, str):
+            at = text.find(want)
+            return None if at < 0 else since + at + len(want)
+        found = want.search(text)
+        return None if found is None else since + found.end()
+
+    end = state.wait(qmp, f"VIEW {leg}: imgview's status {getattr(want, 'pattern', want)!r}", check)
+    if end is None:
+        print(f"FAIL: VIEW {leg}: imgview never said {getattr(want, 'pattern', want)!r}")
+    return end
+
+
+def _view_screen(state: Watch, qmp: fbcon_screen.Qmp, leg: str, verdict) -> bool:
+    """Shoots the screen until `verdict(frame)` is None; keeps the shot as
+    view-<leg>.ppm. On a timeout, says the last verdict as `leg`'s failure."""
+    last = ["no screendump"]
+
+    def check(_q):
+        frame = state.shot(qmp)
+        if frame is None:
+            return None
+        why = verdict(frame)
+        if why is None:
+            return frame
+        last[0] = why
+        return None
+
+    seen = state.wait(qmp, f"VIEW {leg}: the screen", check)
+    shot = state.shots / "m1.ppm"
+    if shot.exists():
+        shot.replace(state.shots / f"view-{leg.lower()}.ppm")
+    if seen is None:
+        print(f"FAIL: VIEW {leg}: {last[0]}")
+        return False
+    return True
+
+
+def _view_animates(state: Watch, qmp: fbcon_screen.Qmp, since: int) -> str | None:
+    """None once screendumps have shown the GIF's first frame, then its
+    second, then its first again, with imgview's status unchanged since
+    offset `since`; else what is wrong."""
+    want = [0, 1, 0]
+    seen: list[tuple[int, float]] = []
+    started = time.monotonic()
+    shots = 0
+    while time.monotonic() < state.deadline:
+        if VIEW_STATUS in _serial_since(state, since):
+            return f"imgview's status changed while the GIF played: {_serial_since(state, since).strip()!r}"
+        frame = state.shot(qmp)
+        shown = gif_frame_shown(frame) if frame is not None else None
+        if shown is not None and (not seen or seen[-1][0] != shown):
+            seen.append((shown, time.monotonic() - started))
+            if [i for i, _ in seen[-len(want):]] == want:
+                steps = ", ".join(f"frame {i + 1} at {t:.2f}s" for i, t in seen[-len(want):])
+                print(f"VIEW GIF animates: {steps}; imgview's status still {VIEW_GIF_STATUS!r}")
+                return None
+        time.sleep(VIEW_GIF_JITTER_S[shots % len(VIEW_GIF_JITTER_S)])
+        shots += 1
+    return f"the GIF's frames went {[i + 1 for i, _ in seen]} in {shots} shots, never 1, 2, 1"
+
+
+def _view_bmp_and_gif(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """VIEW's legs past the JPEG: BMP, GIF, PREVIOUS, ROTATE, PAN and FIT."""
+    legs_started = time.monotonic()
+    since = len(_serial(state.serial_path))
+    state.send(qmp, VIEW_NEXT)
+    since = _view_status(state, qmp, "BMP", VIEW_BMP_FITTED, since)
+    if since is None or not _view_screen(state, qmp, "BMP", lambda f: corners_verdict(f, False)):
+        return False
+    print("VIEW BMP Right showed gatec.bmp, fitted: its four corners' bands at the screen box's corners")
+    state.send(qmp, VIEW_NEXT)
+    since = _view_status(state, qmp, "GIF", VIEW_GIF_STATUS, since)
+    if since is None:
+        return False
+    why = _view_animates(state, qmp, since)
+    if why is not None:
+        print(f"FAIL: VIEW GIF: {why}")
+        return False
+    state.send(qmp, VIEW_PREV)
+    since = _view_status(state, qmp, "PREVIOUS", VIEW_BMP_FITTED, since)
+    if since is None or not _view_screen(state, qmp, "PREVIOUS", lambda f: corners_verdict(f, False)):
+        return False
+    print("VIEW PREVIOUS Left showed gatec.bmp again, fitted and upright")
+    state.send(qmp, VIEW_TURN)
+    if not _view_screen(state, qmp, "ROTATE", lambda f: corners_verdict(f, True)):
+        return False
+    print("VIEW ROTATE r turned the BMP a quarter clockwise: its top left band at the top right")
+    state.send(qmp, VIEW_ACTUAL)
+    since = _view_status(state, qmp, "PAN", VIEW_BMP_ACTUAL, since)
+    if since is None:
+        return False
+    for keys, pan in (("", (0, 0)), ("down", (0, VIEW_PAN_STEP)), ("right", (VIEW_PAN_STEP, VIEW_PAN_STEP))):
+        if keys:
+            state.send(qmp, keys)
+        if not _view_screen(state, qmp, "PAN", lambda f, by=pan: centre_verdict(f, by)):
+            return False
+        print(f"VIEW PAN {keys or '1'}: the canvas's centre shows the turned BMP's pixel {pan} from its centre")
+    state.send(qmp, VIEW_FIT)
+    if _view_status(state, qmp, "FIT", VIEW_BMP_FITTED, since) is None \
+            or not _view_screen(state, qmp, "FIT", lambda f: corners_verdict(f, True)):
+        return False
+    print("VIEW FIT 0 fitted the turned BMP again: its four corners' bands at the screen box's corners")
+    print(f"VIEW BMP..FIT took {time.monotonic() - legs_started:.1f}s")
     return True
 
 
