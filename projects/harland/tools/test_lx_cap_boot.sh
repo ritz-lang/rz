@@ -1,6 +1,6 @@
 #!/bin/bash
 # lx capacity: one 1 GiB guest opens descriptors up to 1024 and is refused
-# EMFILE, forks up to 128 tasks holding 6 MiB each and is refused EAGAIN;
+# EMFILE, forks up to 1024 tasks, 127 of them holding 6 MiB each, and is refused EAGAIN;
 # in one guest of the default size a process maps past guest memory until
 # it is refused ENOMEM, and one that touches its pages until none is left
 # is killed with SIGKILL while the guest carries on.
@@ -123,7 +123,7 @@ pos = 0
 marks = (
     b"cap: start",
     b"cap: fds 1024 then EMFILE",
-    b"cap: tasks 128 then EAGAIN",
+    b"cap: tasks 1024 then EAGAIN",
     b"cap: memory 762 MiB held",
     b"cap: done",
     b"cap: memory refused ENOMEM",
@@ -143,7 +143,7 @@ if not fail and log.find(b"[exit] init exited with code 0", log.find(b"cap: all 
     fail = True
 if fail:
     sys.exit(1)
-print("PASS: 1024 fds, 128 tasks and 762 MiB in a 1 GiB guest, each refused past its cap; ENOMEM and the OOM kill in the default guest")
+print("PASS: 1024 fds, 1024 tasks and 762 MiB in a 1 GiB guest, each refused past its cap; ENOMEM and the OOM kill in the default guest")
 PY
 status=$?
 if [ "$status" -ne 0 ]; then

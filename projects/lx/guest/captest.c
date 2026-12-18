@@ -1,8 +1,9 @@
 /* Capacity of the Linux personality: descriptors, tasks and memory, each
    filled to its cap and refused past it with the errno Linux gives.
 
-   captest tasks   (in a 1 GiB guest) 1024 descriptors, then EMFILE; 127
-                   children each holding 6 MiB, then EAGAIN; all reaped.
+   captest tasks   (in a 1 GiB guest) 1024 descriptors, then EMFILE; 1023
+                   children, the first 127 each holding 6 MiB, then EAGAIN;
+                   all reaped.
    captest oom     (in the default guest) a child maps past guest memory
                    and is refused ENOMEM; a child that touches what it
                    maps until no page is left is killed with SIGKILL.
@@ -24,7 +25,10 @@
 #define EMFILE 24
 
 #define FD_CAP 1024
-#define TASK_CAP 128
+/* lx's tasks in a 1 GiB guest, its largest: memplan's TASK_CAP. */
+#define TASK_CAP 1024
+/* Children that hold CHILD_MAP: as many as 1 GiB holds beside the pool. */
+#define HOLDERS 127
 #define PAGE 4096L
 #define CHILD_MAP (6L * 1024 * 1024)
 #define OOM_CHUNK (4L * 1024 * 1024)
@@ -127,20 +131,20 @@ static void fill_fds(void) {
     }
 }
 
-/* A child that holds CHILD_MAP of its own pages until the hold pipe ends,
+/* A child that holds `bytes` of its own pages until the hold pipe ends,
    then checks they still hold its mark. */
-static void hold_memory(int hold_rd, long mark) {
-    long at = map_anon(CHILD_MAP);
+static void hold_memory(int hold_rd, long mark, long bytes) {
+    long at = map_anon(bytes);
     if (at < 0) {
         quit(2);
     }
-    for (long off = 0; off < CHILD_MAP; off += PAGE) {
+    for (long off = 0; off < bytes; off += PAGE) {
         *(volatile long *)(at + off) = mark + off;
     }
     char b;
     while (sys3(SYS_READ, hold_rd, (long)&b, 1) > 0) {
     }
-    for (long off = 0; off < CHILD_MAP; off += PAGE) {
+    for (long off = 0; off < bytes; off += PAGE) {
         if (*(volatile long *)(at + off) != mark + off) {
             quit(3);
         }
@@ -159,7 +163,7 @@ static void fill_tasks(void) {
         long pid = sys3(SYS_FORK, 0, 0, 0);
         if (pid == 0) {
             sys3(SYS_CLOSE, hold[1], 0, 0);
-            hold_memory(hold[0], (children + 1) << 32);
+            hold_memory(hold[0], (children + 1) << 32, children < HOLDERS ? CHILD_MAP : PAGE);
         }
         if (pid < 0) {
             fail("fork", pid);
@@ -183,7 +187,7 @@ static void fill_tasks(void) {
         fail("children that lost their pages", bad);
     }
     out("cap: memory ");
-    out_num(children * (CHILD_MAP >> 20));
+    out_num(HOLDERS * (CHILD_MAP >> 20));
     out(" MiB held\n");
 }
 
