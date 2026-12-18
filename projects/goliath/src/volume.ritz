@@ -36,7 +36,7 @@
 # Locked, handles opened before included; `unload_key` commits, wipes what
 # the volume read and drops the key.
 
-import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed, vec_from_span }
 import ritzlib.endian { endian_read_u64_be }
 import ritzlib.hashmap { HashMapI64, hashmap_i64_new }
 import ritzlib.option { Option }
@@ -48,13 +48,13 @@ import goliath.directory {
     DirError, DirPage, Child, Link, ROOT_INO, DEPTH_MAX, lookup, readdir, links_of
 }
 import goliath.damage { Damage, DamageError, damage_list }
-import goliath.dataset_key { DatasetKey, KeyCheck, key_check_key }
-import goliath.file_data { Owner, Stamp, file_stat, file_read, symlink_read }
+import goliath.dataset_key { DatasetKey, KeyCheck, KIND_SHARE, KIND_REKEY, key_check_key }
+import goliath.file_data { Owner, Stamp, file_stat, file_read, file_reseal, symlink_read }
 import goliath.file_records { FileError }
 import goliath.pool_key { KeyError }
 import goliath.inode { Inode, InodeKind, INLINE_MAX, inode_decode, inode_key_decode }
 import goliath.names { NameError, SipNames }
-import goliath.record { RecordSize, link_key }
+import goliath.record { RecordSize, KIND_EXTENT, link_key }
 import goliath.tree { NodeStore, Item, StoreError }
 import goliath.txg { Groups, Committed, Space, RootSink, RecordStore, TxgError }
 import goliath.reaper { Holds, Reaped, REAP_RECORDS, reap, next_intent }
@@ -63,7 +63,8 @@ import goliath.op_cost { Cost, op_cost, record_bytes, write_cost, truncate_cost 
 import goliath.zil {
     IntentLog, LogError, LogReplay, log_run, log_apply, log_sync, log_commit, log_replay
 }
-import goliath.zil_chain { CopySource }
+import goliath.zil_chain { CopySource, LogWalk, log_walk }
+import goliath.zil_block { LogHead, log_head_key, log_head_decode }
 import goliath.zil_record {
     LogOp, Rooted, Named, Linked, Gone, Moved, Written, Resized, Pointed, Attrs
 }
@@ -115,6 +116,8 @@ pub enum VolumeError
     Keyed                   # the dataset already has a key
     KeyLoaded               # the dataset's key is already loaded
     LogUnsealed             # the pool seals its records; its intent log cannot be sealed yet
+    ReplayDue               # a locked dataset's log holds operations: only a load may change it
+    NotAShareItem           # the key is not one of the items share.ritz keeps
 
 # What a path is.
 pub struct VolumeStat
@@ -353,6 +356,43 @@ pub struct Volume<D, A>
     pool_id: [16]u8
     key: KeyState
     replay_due: bool            # the log waits for the key
+
+# Where a pass that writes every record again (share.ritz) has got to: its
+# next record is the first at or after record `index` of inode `ino`.
+pub struct RecordAt
+    ino: u64
+    index: u64
+
+# A change to a dataset's share items (share.ritz), made durable at once:
+# each item put, each key removed, and, with Some, the dataset's new key.
+pub struct ShareEdit
+    puts: Vec<Item>
+    removes: Vec<ItemKey>
+    key: Option<DatasetKey>
+
+impl ShareEdit
+    pub fn new() -> ShareEdit
+        ShareEdit { puts: vec_new<Item>(), removes: vec_new<ItemKey>(), key: None }
+
+    pub fn put(self: @&ShareEdit, key: [u8], value: [u8])
+        self.puts.push(Item { key: vec_from_span<u8>(key), value: vec_from_span<u8>(value) })
+
+    pub fn remove(self: @&ShareEdit, key: [17]u8)
+        self.removes.push(ItemKey { bytes: key })
+
+# The key of a tree item of the dataset's own (object, kind, offset) form.
+struct ItemKey
+    bytes: [17]u8
+
+# True for the key of an item share.ritz keeps: object LOG_OBJECT, one of
+# its kinds.
+fn is_share_key(key: [u8]) -> bool
+    if key.len != 17
+        return false
+    for i in 0..8
+        if key[i] != 0
+            return false
+    key[8] >= KIND_SHARE and key[8] <= KIND_REKEY
 
 # Whether a dataset has a key, and whether it is loaded.
 enum KeyState
@@ -778,6 +818,115 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         self.key = KeyState.Locked
         Ok(())
 
+    # Write up to `budget` records again, in key order from `from`, under
+    # the data key loaded now, in the open group: where the next is, or None
+    # once none is left. A record no copy holds stays as it is, recorded as
+    # damage as a read records it. Locked while the key is not loaded.
+    pub fn reseal_records(
+        self: @&Volume<D, A>,
+        from: RecordAt,
+        budget: i64,
+    ) -> Result<Option<RecordAt>, VolumeError>
+        self.unlocked()?
+        var at: RecordAt = from
+        var done: i64 = 0
+        while done < budget
+            let seek: [17]u8 = link_key(at.ino, KIND_EXTENT, at.index)
+            let item: Item = match via_txg<Option<Item>>(self.g.seek(@seek))?
+                Some(it) => it
+                None => return Ok(None)
+            let key: [u8] = item.key[0..item.key.len()]
+            if key.len < 9
+                return Err(VolumeError.Io)
+            let ino: u64 = endian_read_u64_be(key, 0)
+            if ino != at.ino
+                at = RecordAt { ino: ino, index: 0 }
+                continue
+            if key.len != 17 or key[8] != KIND_EXTENT
+                if at.ino == 0xFFFFFFFFFFFFFFFF
+                    return Ok(None)
+                at = RecordAt { ino: at.ino + 1, index: 0 }
+                continue
+            let index: u64 = endian_read_u64_be(key, 9)
+            let r: i64 = via_file<i64>(record_bytes(@&self.g, ino, self.records))?
+            let cost: Cost = write_cost(@&self.g, r, 0, r)
+            self.reserve(@cost)?
+            match file_reseal(@&self.g, ino, index)
+                Ok(_) => pass
+                Err(why) =>
+                    match why
+                        FileError.Damaged(_) => pass
+                        _ => return Err(file_error(why))
+            done += 1
+            if index == 0xFFFFFFFFFFFFFFFF
+                if ino == 0xFFFFFFFFFFFFFFFF
+                    return Ok(None)
+                at = RecordAt { ino: ino + 1, index: 0 }
+            else
+                at = RecordAt { ino: ino, index: index + 1 }
+        Ok(Some(at))
+
+    # True when the dataset has a key, loaded or not.
+    pub fn has_key(self: @Volume<D, A>) -> bool
+        match self.key
+            KeyState.Plain => false
+            KeyState.Loaded(_) => true
+            KeyState.Locked => true
+
+    # True when `key` is the dataset's loaded key, compared in constant time.
+    pub fn holds_key(self: @Volume<D, A>, key: @DatasetKey) -> bool
+        match @self.key
+            KeyState.Loaded(mine) => mine.opens(@key.check())
+            KeyState.Plain => false
+            KeyState.Locked => false
+
+    # The share item (share.ritz) `key` names, if the dataset holds it. A
+    # locked dataset's committed tree is read for it and wiped again.
+    pub fn share_item(self: @&Volume<D, A>, key: [u8]) -> Result<Option<Vec<u8>>, VolumeError>
+        if not is_share_key(key)
+            return Err(VolumeError.NotAShareItem)
+        if not self.is_locked()
+            return via_txg<Option<Vec<u8>>>(self.g.get(key))
+        via_txg<()>(self.g.unlock())?
+        let found: Result<Option<Vec<u8>>, TxgError> = self.g.get(key)
+        via_txg<()>(self.g.lock())?
+        via_txg<Option<Vec<u8>>>(found)
+
+    # The first share item at or after `from` whose key starts with
+    # `from`'s first 9 bytes (its object and kind), locked or not.
+    pub fn share_item_after(self: @&Volume<D, A>, from: [u8]) -> Result<Option<Item>, VolumeError>
+        if not is_share_key(from)
+            return Err(VolumeError.NotAShareItem)
+        let was_locked: bool = self.is_locked()
+        if was_locked
+            via_txg<()>(self.g.unlock())?
+        let found: Result<Option<Item>, TxgError> = self.g.seek(from)
+        if was_locked
+            via_txg<()>(self.g.lock())?
+        let item: Item = match via_txg<Option<Item>>(found)?
+            Some(it) => it
+            None => return Ok(None)
+        if item.key.len() != 17
+            return Ok(None)
+        for i in 0..9
+            if item.key[i] != from[i]
+                return Ok(None)
+        Ok(Some(item))
+
+    fn apply_share(self: @&Volume<D, A>, edit: @ShareEdit) -> Result<(), VolumeError>
+        for i in 0..edit.removes.len()
+            let gone: [17]u8 = edit.removes[i].bytes
+            via_txg<bool>(self.g.remove(@gone))?
+        for i in 0..edit.puts.len()
+            let it: @Item = @edit.puts[i]
+            via_txg<()>(self.g.insert(it.key[0..it.key.len()], it.value[0..it.value.len()]))?
+        match edit.key
+            Some(k) =>
+                let check: KeyCheck = k.check()
+                let item: [17]u8 = key_check_key()
+                via_txg<()>(self.g.insert(@item, check.bytes()))
+            None => Ok(())
+
     # Debugging: how many tree nodes and unwritten log records of the
     # dataset are in memory. Zero once the key is unloaded.
     pub fn plaintext_resident(self: @Volume<D, A>) -> i64
@@ -1119,3 +1268,77 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         let dst: Parent = self.parent_of(to)?
         let name: [u8] = span_from_strview(dst.leaf)
         self.run(LogOp.Link(Linked { dir: dst.dir, name: name, target: found.ino, at: at }))
+
+# Share changes read the intent log's chain: a locked dataset whose log
+# waits for a replay takes none.
+impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
+    # Make `edit` durable in a commit of its own: its items and, with a new
+    # key, the key's check, which replaces the loaded key. A locked dataset
+    # takes an edit without a key (a drop box's write), read and wiped again
+    # around it, unless its intent log holds operations: those replay on
+    # the state they were made on, so the edit is refused ReplayDue. A new
+    # key on an unkeyed dataset assigns it, as `assign_key` does.
+    # NotAShareItem for any other key, Locked for a new key while locked.
+    pub fn share_change(self: @&Volume<D, A>, edit: ShareEdit) -> Result<(), VolumeError>
+        for i in 0..edit.puts.len()
+            let it: @Item = @edit.puts[i]
+            if not is_share_key(it.key[0..it.key.len()])
+                return Err(VolumeError.NotAShareItem)
+        for i in 0..edit.removes.len()
+            let gone: [17]u8 = edit.removes[i].bytes
+            if not is_share_key(@gone)
+                return Err(VolumeError.NotAShareItem)
+        let rekeyed: bool = edit.key.is_some()
+        match self.key
+            KeyState.Plain => pass
+            KeyState.Loaded(_) => pass
+            KeyState.Locked =>
+                if rekeyed
+                    return Err(VolumeError.Locked)
+        let was_locked: bool = self.is_locked()
+        if was_locked
+            via_txg<()>(self.g.unlock())?
+            if self.log_waiting()?
+                via_txg<()>(self.g.lock())?
+                return Err(VolumeError.ReplayDue)
+        let inserts: i64 = edit.puts.len() + (if rekeyed then 1 else 0)
+        let changes: TreeChanges = TreeChanges.of(inserts, edit.removes.len())
+        let cost: Cost = Cost { changes: changes, data: 0, log: 0 }
+        match self.reserve(@cost)
+            Ok(_) => pass
+            Err(why) =>
+                if was_locked
+                    via_txg<()>(self.g.lock())?
+                return Err(why)
+        match self.apply_share(@edit)
+            Ok(_) => pass
+            Err(why) =>
+                self.g.poison()
+                return Err(why)
+        if was_locked
+            match self.g.commit()
+                Ok(_) => pass
+                Err(why) =>
+                    self.g.poison()
+                    return Err(txg_error(why))
+            return via_txg<()>(self.g.lock())
+        self.commit()?
+        match edit.key
+            Some(k) => self.key = KeyState.Loaded(k)
+            None => pass
+        Ok(())
+
+    # True when the dataset's intent log holds a block past its committed
+    # head: operations a replay must apply first.
+    fn log_waiting(self: @&Volume<D, A>) -> Result<bool, VolumeError>
+        if not self.logged or not self.replay_due
+            return Ok(false)
+        let key: [17]u8 = log_head_key()
+        let stored: Vec<u8> = match via_txg<Option<Vec<u8>>>(self.g.get(@key))?
+            Some(v) => v
+            None => return Ok(false)
+        let head: LogHead = match log_head_decode(stored[0..stored.len()])
+            Ok(h) => h
+            Err(_) => return Err(VolumeError.Io)
+        let walk: LogWalk = log_walk<D>(self.g.device(), @self.pool_id, @head)
+        Ok(walk.blocks.len() > 0)
