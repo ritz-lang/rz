@@ -188,13 +188,12 @@ def declared_roots(pkg: Path) -> set[str]:
     return roots
 
 
-def copy_sources(root: Path, dest: Path, pkg: Path) -> int:
-    """Copy pkg's ritz.toml and its source files; return the file count."""
-    n = 0
+def staged_sources(pkg: Path) -> list[Path]:
+    """pkg's ritz.toml and the source files the image ships of it, sorted."""
     keep = declared_roots(pkg) if (pkg / "ritz.toml").is_file() else set()
+    files = []
     for path in sorted(pkg.rglob("*")):
-        rel_in_pkg = path.relative_to(pkg).parts
-        dirs = rel_in_pkg[:-1]
+        dirs = path.relative_to(pkg).parts[:-1]
         if any(p.startswith(".") for p in dirs):
             continue
         # A skipped name anywhere drops the file, except as the package's
@@ -202,9 +201,16 @@ def copy_sources(root: Path, dest: Path, pkg: Path) -> int:
         if any(p in SKIP_DIRS and not (i == 0 and p in keep) for i, p in enumerate(dirs)):
             continue
         if path.is_file() and (path.suffix in SOURCE_SUFFIXES or path.name == "ritz.toml"):
-            copy_file(root, dest, path.relative_to(root))
-            n += 1
-    return n
+            files.append(path)
+    return files
+
+
+def copy_sources(root: Path, dest: Path, pkg: Path) -> int:
+    """Copy pkg's ritz.toml and its source files; return the file count."""
+    files = staged_sources(pkg)
+    for path in files:
+        copy_file(root, dest, path.relative_to(root))
+    return len(files)
 
 
 def toml_value(v: object) -> str:
