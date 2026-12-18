@@ -457,7 +457,11 @@ fi
 # planning share).  RZ_GATE_COMPILER=1 is the full compiler gate whatever the
 # diff (a bug hunt, a language-standard change): the toolchain jobs and every
 # compiler step.  RZ_GATE_COMPILER=0, or unset, is ci-local's
-# default, auto (COMPILER_GATE_DEFAULT).
+# default, auto (COMPILER_GATE_DEFAULT).  Every gate passes --ledger
+# (tools/compiler_ledger.py): it records each compiler step
+# that passes at its closure key, and auto skips a step already proven at
+# HEAD's key, so a fix-forward train does not re-prove its compiler car.
+# RZ_GATE_COMPILER=1 (`run`) still runs every step.
 BASE="${RZ_GATE_BASE:-}"
 [[ -n "$BASE" ]] || BASE="$(git -C "$WT" merge-base origin/main HEAD 2>/dev/null)" || BASE=""
 BASE="$(git -C "$WT" rev-parse --verify --quiet "${BASE:-none}^{commit}" 2>/dev/null)" || BASE=""
@@ -573,7 +577,7 @@ esac
 # red train is fixed in one round.  RZ_GATE_FAIL_FAST=1 stops at the first.
 FAIL_FAST=""
 [[ "${RZ_GATE_FAIL_FAST:-0}" == 1 ]] && FAIL_FAST="--fail-fast"
-CI_ARGS="--tier $TIER ${FAIL_FAST:+$FAIL_FAST }--parallel ${BASE:+--diff-base $BASE }${COMPILER_GATE:+$COMPILER_GATE }${TOOLCHAIN_JOBS}"
+CI_ARGS="--tier $TIER ${FAIL_FAST:+$FAIL_FAST }--parallel --ledger ${BASE:+--diff-base $BASE }${COMPILER_GATE:+$COMPILER_GATE }${TOOLCHAIN_JOBS}"
 # A sharded train gate (see the header): the same ci-local args, as
 # shard_gate.py's shards over this host and RZ_GATE_SHARD_HOSTS.
 SHARD_HOSTS="${RZ_GATE_SHARD_HOSTS-${HOST_ENV[RZ_GATE_SHARD_HOSTS]:-}}"

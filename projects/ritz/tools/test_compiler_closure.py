@@ -227,3 +227,87 @@ def test_every_file_ritz0_imports_is_in_a_closure_root():
         rel = Path(p).resolve().relative_to(root).as_posix()
         assert (rel.startswith(f"{RITZ}/ritz0/")
                 or compiler_closure._build_system(rel)), rel
+
+
+# --------------------------------------------------------------------------
+# ritz0's own key: the slice of the closure ritz0's OS image
+# needs a new proof for.  A ritz1 or ritzlib change moves the closure but
+# not ritz0, so the ritz0 OS image (deliberate language work) stays out.
+# --------------------------------------------------------------------------
+
+RITZ0_INSIDE = [
+    (f"{RITZ}/ritz0/ritz0.py", "import cas\n# edited\n"),
+    (f"{RITZ}/cas.py", "edited\n"),
+    (f"{RITZ}/Makefile", "edited\n"),
+    (f"{RITZ}/runtime/start.ll", "edited\n"),
+]
+RITZ0_OUTSIDE = [
+    (f"{RITZ}/ritz1/src/main.ritz", "import ritzlib.io\n# edited\n"),
+    (f"{RITZ}/ritzlib/io.ritz", "import ritzlib.sys\n# edited\n"),
+    (f"{RITZ}/test/t1/main.ritz", "edited\n"),
+]
+
+
+def test_ritz0_moves_only_with_its_own_sources(repo):
+    r, _ = repo
+    for path, text in RITZ0_INSIDE:
+        tip = change(r, (path, text))
+        d = compiler_closure.decide(r, f"{tip}^")
+        assert d.changed and d.ritz0_moved, (path, d.lines)
+    for path, text in RITZ0_OUTSIDE:
+        tip = change(r, (path, text))
+        d = compiler_closure.decide(r, f"{tip}^")
+        assert d.changed and not d.ritz0_moved, (path, d.lines)
+        assert d.ritz0_key == compiler_closure.ritz0_key(r, tip)
+
+
+def test_a_decision_names_the_tip_and_its_keys(repo):
+    r, base = repo
+    tip = change(r, (f"{RITZ}/ritzlib/io.ritz", "edited\n"))
+    d = compiler_closure.decide(r, base)
+    assert (d.tip_sha, d.tip_key) == (tip, compiler_closure.closure_key(r, tip)[0])
+    assert d.ritz0_key == compiler_closure.ritz0_key(r, base)
+    for doubt in (compiler_closure.decide(r, None), compiler_closure.decide(r, "no-such-rev")):
+        assert doubt.ritz0_moved and doubt.tip_key is None
+
+
+class _Ledger:
+    """A ledger that proves the compiler suites at the keys it is given."""
+
+    def __init__(self, *keys):
+        self.keys, self.lines = set(keys), []
+
+    def find(self, key, steps, tier):
+        import compiler_ledger
+        if key in self.keys and compiler_ledger.SUITES in steps:
+            return compiler_ledger.Proof(key, compiler_ledger.SUITES, "f" * 40,
+                                         "2026-12-18T00:00:00Z", tier)
+        return None
+
+
+def test_a_proven_closure_counts_as_unchanged_for_planning(repo, monkeypatch):
+    """smoke-plan.sh and train.sh ask with the ledger: a car whose closure
+    key a gate already proved is not a compiler car."""
+    r, base = repo
+    tip = change(r, (f"{RITZ}/ritzlib/io.ritz", "edited\n"))
+    key = compiler_closure.closure_key(r, tip)[0]
+    assert compiler_closure.decide(r, base, ledger=_Ledger("other")).changed
+    d = compiler_closure.decide(r, base, ledger=_Ledger(key))
+    assert not d.changed
+    assert d.lines[0] == f"compiler closure {key} proven at fffffff (2026-12-18)", d.lines
+    monkeypatch.setenv(compiler_closure.FORCE_ENV, "1")
+    assert compiler_closure.decide(r, base, ledger=_Ledger(key)).changed
+
+
+def test_cli_proven_reads_the_ledger(repo, monkeypatch, capsys):
+    r, base = repo
+    tip = change(r, (f"{RITZ}/ritzlib/io.ritz", "edited\n"))
+    key = compiler_closure.closure_key(r, tip)[0]
+    loaded = []
+    monkeypatch.setattr(compiler_closure.compiler_ledger, "load",
+                        lambda repo: loaded.append(repo) or _Ledger(key))
+    assert compiler_closure.main(["x", "--repo", str(r), base]) == 1
+    assert loaded == []
+    assert compiler_closure.main(["x", "--repo", str(r), "--proven", base]) == 0
+    assert loaded == [r]
+    assert "proven at fffffff" in capsys.readouterr().out

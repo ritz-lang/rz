@@ -3362,6 +3362,191 @@ def test_rz_parity_runs_when_the_diff_cannot_be_listed(closure, monkeypatch, tmp
     assert closure["ran"]() == ["sweep", "parity"]
 
 
+# --------------------------------------------------------------------------
+# The proven-closure ledger (tools/compiler_ledger.py).  A
+# compiler step that passed at a closure key is recorded; a later gate with
+# `--ledger` and that key skips it even though the key moved from its base
+# (a fix-forward train holding a compiler car).  A failed step is never
+# recorded, `--compiler-gate run` (RZ_GATE_COMPILER=1) never reads the
+# ledger, and the ritz0 OS image runs only when ritz0's own key moved.
+# --------------------------------------------------------------------------
+
+KEYS = ci_local.compiler_closure.Keys("c" * 40, "K2", "R2")
+
+
+@pytest.fixture
+def ledgered(closure, tmp_path, monkeypatch):
+    """`closure`, with a changed closure keyed K2 (ritz0 R2) and a ledger in
+    a throwaway repo with no remote."""
+    from compiler_ledger import Proof
+    repo = tmp_path / "ledger-repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    monkeypatch.setattr(ci_local, "LEDGER_REPO", repo)
+    monkeypatch.setenv(ci_local.compiler_ledger.REMOTE_ENV, "none")
+    monkeypatch.delenv(ci_local.compiler_ledger.DIR_ENV, raising=False)
+    monkeypatch.delenv(ci_local.compiler_closure.FORCE_ENV, raising=False)
+    monkeypatch.setattr(ci_local, "closure_keys", lambda: KEYS)
+    closure["changed"] = True
+    closure["ritz0_moved"] = True
+
+    def fake(repo_, base, tip="HEAD"):
+        closure["asked"].append(base)
+        return ci_local.compiler_closure.Decision(
+            True, ["compiler closure changed: K2 at T, K1 at base B"],
+            tip_sha=KEYS.sha, tip_key=KEYS.closure, ritz0_key=KEYS.ritz0,
+            ritz0_moved=closure["ritz0_moved"])
+
+    monkeypatch.setattr(ci_local.compiler_closure, "decide", fake)
+    closure["prove"] = lambda key, step, tier="train": ci_local.compiler_ledger.record(
+        repo, [Proof(key, step, "a" * 40, "2026-12-18T10:00:00Z", tier)])
+    closure["repo"] = repo
+    closure["proofs"] = lambda: {
+        (p.key, p.step, p.sha, p.tier)
+        for p in ci_local.compiler_ledger.load(repo).proofs}
+    return closure
+
+
+@pytest.mark.integration
+def test_a_proven_step_is_skipped_on_a_moved_closure(ledgered, capsys):
+    ledgered["prove"]("K2", "ritz1 unit suites")
+    assert ci_local.main(["--job", "bootstrap", "--diff-base", BASE, "--ledger"]) == 0
+    assert ledgered["ran"]() == ["build", "sweep", "pkgtest", "os", "matrix"]
+    out = capsys.readouterr().out
+    assert ("SKIPPED ritz1 unit suites: compiler closure K2 proven at aaaaaaa "
+            "(2026-12-18)") in out, out
+
+
+@pytest.mark.integration
+def test_a_proof_at_another_key_or_tier_skips_nothing(ledgered):
+    ledgered["prove"]("K1", "ritz1 unit suites")              # the base's key
+    ledgered["prove"]("K2", "Bootstrap chain + regression matrix", tier="spec")
+    assert ci_local.main(["--job", "bootstrap", "--diff-base", BASE, "--ledger"]) == 0
+    assert ledgered["ran"]() == ["build", "ritz1unit", "sweep", "pkgtest", "os", "matrix"]
+
+
+@pytest.mark.integration
+def test_without_ledger_the_ledger_is_neither_read_nor_written(ledgered):
+    ledgered["prove"]("K2", "ritz1 unit suites")
+    before = ledgered["proofs"]()
+    assert ci_local.main(["--job", "bootstrap", "--diff-base", BASE]) == 0
+    assert "ritz1unit" in ledgered["ran"]()
+    assert ledgered["proofs"]() == before
+
+
+@pytest.mark.integration
+def test_a_gate_records_the_steps_that_passed_and_not_one_that_failed(
+        ledgered, tmp_path, capsys):
+    wf = tmp_path / "main.yml"
+    wf.write_text(wf.read_text().replace("echo matrix >> ", "exit 1; echo "))
+    assert ci_local.main(["--job", "bootstrap", "--diff-base", BASE, "--ledger"]) == 1
+    assert ledgered["proofs"]() == {("K2", "ritz1 unit suites", KEYS.sha, "train")}
+    assert "compiler ledger: recorded ritz1 unit suites at K2" in capsys.readouterr().out
+
+
+@pytest.mark.integration
+def test_a_gate_whose_compiler_steps_all_pass_proves_the_suites(ledgered):
+    """Every compiler step keyed by the closure passed or was proven: the
+    key is proven for planning too (compiler_closure.py --proven)."""
+    ledgered["prove"]("K2", "ritz1 unit suites")
+    assert ci_local.main(["--job", "bootstrap", "--diff-base", BASE, "--ledger",
+                          "--tier", "release"]) == 0
+    proofs = ledgered["proofs"]()
+    assert ("K2", "Bootstrap chain + regression matrix", KEYS.sha, "release") in proofs
+    assert ("K2", ci_local.compiler_ledger.SUITES, KEYS.sha, "release") in proofs
+
+
+@pytest.mark.integration
+def test_the_last_shard_to_record_proves_the_suites(ledgered):
+    """A sharded gate (tools/shard_gate.py): each shard records only its own
+    steps, and another shard's proofs land after this one loaded its ledger.
+    The suites are judged on the ledger as it stands after this shard
+    records, so whichever shard records last proves them."""
+    stale = ci_local.compiler_ledger.load(ledgered["repo"])   # loaded at start
+    ledgered["prove"]("K2", "ritz1 unit suites", tier="release")  # another shard
+    timings = [("Bootstrap chain + regression matrix", 1.0, 0)]
+    ci_local.record_proofs(ci_local.load_steps(), timings, KEYS, "release", stale)
+    assert ("K2", ci_local.compiler_ledger.SUITES, KEYS.sha, "release") in ledgered["proofs"]()
+
+
+@pytest.mark.integration
+def test_a_gate_missing_a_compiler_job_proves_no_suites(ledgered, monkeypatch):
+    """A step the gate never ran (its job not selected, run-gate.sh's
+    userland plan) is not proven, so neither are the suites."""
+    real = ci_local.load_steps
+    monkeypatch.setattr(ci_local, "load_steps", lambda *a, **k: [
+        *real(*a, **k), ci_local.Step("other", "ritz0 unit tests", "true", ".")])
+    assert ci_local.main(["--job", "bootstrap", "--diff-base", BASE, "--ledger"]) == 0
+    assert not any(step == ci_local.compiler_ledger.SUITES
+                   for _, step, _, _ in ledgered["proofs"]())
+
+
+@pytest.mark.integration
+def test_force_runs_a_proven_step_and_still_records(ledgered):
+    ledgered["prove"]("K2", "ritz1 unit suites")
+    assert ci_local.main(["--job", "bootstrap", "--diff-base", BASE, "--ledger",
+                          "--compiler-gate", "run"]) == 0
+    assert "ritz1unit" in ledgered["ran"]()
+    assert ("K2", "ritz1 unit suites", KEYS.sha, "train") in ledgered["proofs"]()
+
+
+@pytest.mark.integration
+def test_a_dirty_tree_or_a_dry_run_records_nothing(ledgered, monkeypatch, capsys):
+    monkeypatch.setattr(ci_local, "closure_keys", lambda: None)
+    assert ci_local.main(["--job", "bootstrap", "--diff-base", BASE, "--ledger"]) == 0
+    assert ledgered["proofs"]() == set()
+    assert "compiler ledger: nothing recorded" in capsys.readouterr().out
+    monkeypatch.setattr(ci_local, "closure_keys", lambda: KEYS)
+    assert ci_local.main(["--job", "bootstrap", "--diff-base", BASE, "--ledger",
+                          "--dry-run"]) == 0
+    assert ledgered["proofs"]() == set()
+
+
+RITZ0_OS_WF = """\
+jobs:
+  ritz0-os:
+    steps:
+      - name: Build ritz1_bootstrap + ritz1
+        run: echo build >> {log}
+      - name: Build the OS image (ritz0)
+        run: echo os0 >> {log}
+"""
+
+
+@pytest.mark.integration
+def test_the_ritz0_os_image_runs_only_when_ritz0_itself_moved(ledgered, tmp_path, capsys):
+    """A ritz1 or ritzlib car moves the closure but not ritz0: userland
+    ritz0 cannot compile must not block it.  When ritz0 moved, the image
+    runs once; the gate records it at ritz0's own key, and the next gate
+    skips it as any proven step is skipped."""
+    (tmp_path / "main.yml").write_text(RITZ0_OS_WF.format(log=tmp_path / "log"))
+    step = "Build the OS image (ritz0)"
+    for moved, ran in ((False, ["build"]), (True, ["build", "os0"]), (True, ["build"])):
+        (tmp_path / "log").unlink(missing_ok=True)
+        ledgered["ritz0_moved"] = moved
+        assert ci_local.main(["--job", "ritz0-os", "--diff-base", BASE, "--ledger"]) == 0
+        assert ledgered["ran"]() == ran, moved
+        out = capsys.readouterr().out
+        if not moved:
+            assert f"SKIPPED {step}: ritz0's own sources are unchanged" in out, out
+        elif ran == ["build"]:
+            assert f"SKIPPED {step}: compiler closure R2 proven at ccccccc" in out, out
+    assert {p for p in ledgered["proofs"]() if p[1] == step} == {("R2", step, KEYS.sha, "train")}
+
+
+@pytest.mark.unit
+def test_a_train_tier_gate_takes_the_ritz0_pre_pass_as_proof():
+    """The train tier runs only the ritz0 suite's likely-first pre-pass; a
+    passed pre-pass proves what that tier runs, never a release gate's."""
+    full = next(s for s in ci_local.load_steps() if s.name == ci_local.PYTEST_STEP)
+    prepass = ci_local.PYTEST_STEP + ci_local.PREPASS_SUFFIX
+    assert ci_local.tier_skips(full, "train")
+    assert ci_local.proof_names(full, "train") == [ci_local.PYTEST_STEP, prepass]
+    assert ci_local.proof_names(full, "release") == [ci_local.PYTEST_STEP]
+    other = ci_local.Step("j", "ritz1 unit suites", "true", ".")
+    assert ci_local.proof_names(other, "train") == ["ritz1 unit suites"]
+
+
+
 # The negative of the default `auto` gate: a diff that can
 # break a compiler step must never skip it, or main goes red with no gate
 # that saw it.  Judged end to end on a throwaway repo: the real closure key
@@ -3382,13 +3567,17 @@ GATE_TREE = {
     "docs/guide.md": "# guide\n",
 }
 EVERY_COMPILER_STEP = set(ci_local.COMPILER_STEPS)
+# A closure diff that leaves ritz0's own sources alone keeps every compiler
+# step but ritz0's OS image and its boot.
+BUT_RITZ0_OS = EVERY_COMPILER_STEP - set(ci_local.RITZ0_OS_STEPS)
 GATE_CASES = [
     # A compiler diff keeps every compiler step: parity, ritz1-unit,
-    # enum layout, the matrix and the rest.
-    ("projects/ritz/ritz1/src/main.ritz", EVERY_COMPILER_STEP),
-    ("projects/ritz/ritzlib/io.ritz", EVERY_COMPILER_STEP),   # ritz1 imports it
+    # enum layout, the matrix and the rest; ritz0's OS image only when
+    # ritz0 itself moved.
+    ("projects/ritz/ritz1/src/main.ritz", BUT_RITZ0_OS),
+    ("projects/ritz/ritzlib/io.ritz", BUT_RITZ0_OS),   # ritz1 imports it
     ("projects/ritz/ritz0/ritz0.py", EVERY_COMPILER_STEP),
-    ("projects/ritz/test/t1/main.ritz", EVERY_COMPILER_STEP),  # the matrix corpus
+    ("projects/ritz/test/t1/main.ritz", BUT_RITZ0_OS),  # the matrix corpus
     # An rz or rz0 diff keeps rz's parity with rz0.
     ("projects/rz/src/main.ritz", {ci_local.RZ_PARITY_STEP}),
     ("rz", {ci_local.RZ_PARITY_STEP}),

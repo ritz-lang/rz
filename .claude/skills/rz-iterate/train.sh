@@ -111,8 +111,9 @@
 # moves ritz1's build closure (tools/compiler_closure.py, the rule the gate
 # skips its compiler steps by) is a compiler train: its TRAIN line ends
 # ` compiler` and its state holds KIND=compiler.  The cars still ride in
-# queue order on the one train.  RZ_GATE_COMPILER=1 makes every car a
-# compiler car.
+# queue order on the one train.  A car whose closure key a gate has already
+# proven (tools/compiler_ledger.py) is no compiler car.
+# RZ_GATE_COMPILER=1 makes every car a compiler car.
 
 # `build` prints one line per item, then a summary per train:
 #   APPLIED  <branch> <sha12> as <new12>   (cherry-picked; same patch.  Also
@@ -803,7 +804,7 @@ start_train() {
 # as the gate's would.
 moves_closure() {
     [[ -f "$CLOSURE" ]] || return 0
-    ! python3 "$CLOSURE" --repo "$MAIN_WT" --tip "$1" "$1^" >/dev/null 2>&1
+    ! python3 "$CLOSURE" --repo "$MAIN_WT" --tip "$1" --proven "$1^" >/dev/null 2>&1
 }
 
 # finish_train: the summary.  A later train nothing boarded is dropped.

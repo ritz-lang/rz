@@ -36,8 +36,19 @@ It fails safe: no base, a base or tip git cannot resolve, or any error
 says "changed".  RZ_GATE_COMPILER=1 says "changed" whatever the diff
 (a bug hunt, a language-standard change).
 
-    compiler_closure.py [--tip <rev>] <base>   print the verdict; exit 0 =
-                                               unchanged, 1 = changed,
+Two refinements (AGAST #6776).  ritz0's own key (`ritz0_key`: ritz0/, the
+build system, the runtime and grammar) is the slice of the closure the
+ritz0 OS image needs a new proof for; a ritz1 or ritzlib change leaves it
+alone.  And `decide(..., ledger=...)`, the CLI's `--proven`, counts a tip
+whose key tools/compiler_ledger.py has proven (a gate passed every compiler
+suite at it) as unchanged: planning then treats a car the gate need not
+re-prove as no compiler car.
+
+
+    compiler_closure.py [--tip <rev>] [--proven] <base>
+                                               print the verdict; exit 0 =
+                                               unchanged (or proven, with
+                                               --proven), 1 = changed,
                                                2 = usage
     compiler_closure.py key [<rev>]            print <rev>'s key (HEAD)
 """
@@ -54,6 +65,9 @@ import tarfile
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import compiler_ledger  # noqa: E402
 
 TOOLS_DIR = Path(__file__).resolve().parent
 RITZ_DIR = TOOLS_DIR.parent
@@ -75,6 +89,17 @@ WHOLE_ROOTS = (
     f"{RITZ}/Makefile",
 )
 
+
+# ritz0's own inputs, a subset of the above plus the build system: what the
+# ritz0 OS image needs a new proof for.  ritzlib is not one: a ritzlib
+# module ritz0 cannot compile is userland, proven under ritz1.
+RITZ0_ROOTS = (
+    f"{RITZ}/ritz0",
+    f"{RITZ}/runtime",
+    f"{RITZ}/grammars",
+    f"{RITZ}/requirements.lock",
+    f"{RITZ}/Makefile",
+)
 
 
 def _build_system(path: str) -> bool:
@@ -104,6 +129,21 @@ class Decision:
 
     changed: bool
     lines: list[str] = field(default_factory=list)
+    # The tip and its keys, when both commits were keyed; None on any doubt.
+    tip_sha: str | None = None
+    tip_key: str | None = None
+    ritz0_key: str | None = None
+    # Whether ritz0's own key moved from the base: True on any doubt.
+    ritz0_moved: bool = True
+
+
+@dataclass(frozen=True)
+class Keys:
+    """A commit and its two keys, for the ledger."""
+
+    sha: str
+    closure: str
+    ritz0: str
 
 
 def _load(name: str, path: Path):
@@ -178,6 +218,13 @@ def _under(path: str, root: str) -> bool:
     return path == root or path.startswith(root + "/")
 
 
+def _key(label: bytes, files: dict[str, str]) -> str:
+    h = hashlib.sha256(label)
+    for p, blob in files.items():
+        h.update(f"{p} {blob}\n".encode())
+    return h.hexdigest()[:16]
+
+
 def closure_key(repo: Path, commit: str) -> tuple[str, dict[str, str]]:
     """(key, {path: blob id}) of the compiler closure at `commit`."""
     blobs = _blobs(repo, commit)
@@ -187,15 +234,30 @@ def closure_key(repo: Path, commit: str) -> tuple[str, dict[str, str]]:
     paths.update(p for p in blobs if any(_under(p, r) for r in WHOLE_ROOTS)
                  or _build_system(p))
     files = {p: blobs[p] for p in sorted(paths) if p in blobs}
-    h = hashlib.sha256(b"compiler-closure\n")
-    for p, blob in files.items():
-        h.update(f"{p} {blob}\n".encode())
-    return h.hexdigest()[:16], files
+    return _key(b"compiler-closure\n", files), files
 
 
-def decide(repo: Path, base: str | None, tip: str = "HEAD") -> Decision:
+def _ritz0_files(blobs: dict[str, str]) -> dict[str, str]:
+    return {p: b for p, b in sorted(blobs.items())
+            if any(_under(p, r) for r in RITZ0_ROOTS) or _build_system(p)}
+
+
+def ritz0_key(repo: Path, commit: str) -> str:
+    """The key of ritz0's own inputs at `commit` (RITZ0_ROOTS)."""
+    return _key(b"ritz0\n", _ritz0_files(_blobs(repo, _resolve(repo, commit))))
+
+
+def keys(repo: Path, rev: str = "HEAD") -> Keys:
+    """`rev`'s commit and both its keys."""
+    sha = _resolve(repo, rev)
+    return Keys(sha, closure_key(repo, sha)[0], ritz0_key(repo, sha))
+
+
+def decide(repo: Path, base: str | None, tip: str = "HEAD",
+           ledger: compiler_ledger.Ledger | None = None) -> Decision:
     """Has the compiler closure changed from `base` to `tip`?  Any doubt
-    says it has."""
+    says it has.  With a `ledger`, a tip whose key a gate has proven
+    (compiler_ledger.SUITES at train tier or above) has not."""
     def changed(line: str) -> Decision:
         return Decision(True, [f"compiler closure changed: {line}"])
 
@@ -210,20 +272,28 @@ def decide(repo: Path, base: str | None, tip: str = "HEAD") -> Decision:
     try:
         base_key, base_files = closure_key(repo, base_sha)
         tip_key, tip_files = closure_key(repo, tip_sha)
+        base_r0, tip_r0 = ritz0_key(repo, base_sha), ritz0_key(repo, tip_sha)
     except Exception as e:  # noqa: BLE001 -- any failure must run the gate
         return changed(f"could not key the closure ({type(e).__name__}: {e})")
 
-    keys = f"{tip_key} at {tip_sha[:12]}, {base_key} at base {base_sha[:12]}"
+    known = dict(tip_sha=tip_sha, tip_key=tip_key, ritz0_key=tip_r0,
+                 ritz0_moved=tip_r0 != base_r0)
+    pair = f"{tip_key} at {tip_sha[:12]}, {base_key} at base {base_sha[:12]}"
     if tip_key == base_key:
-        line = f"compiler closure unchanged: {keys} ({len(tip_files)} files)"
-        return Decision(False, [line])
+        line = f"compiler closure unchanged: {pair} ({len(tip_files)} files)"
+        return Decision(False, [line], **known)
+    proof = ledger.find(tip_key, [compiler_ledger.SUITES], "train") if ledger else None
+    if proof is not None:
+        line = f"compiler closure {tip_key} proven at {proof.sha[:7]} ({proof.date[:10]})"
+        return Decision(False, [line, f"  ({pair}; tools/compiler_ledger.py)"], **known)
     moved = sorted(p for p in base_files.keys() | tip_files.keys()
                    if base_files.get(p) != tip_files.get(p))
-    return Decision(True, [f"compiler closure changed: {keys}",
-                           *(f"  in the closure: {p}" for p in moved)])
+    return Decision(True, [f"compiler closure changed: {pair}",
+                           *(f"  in the closure: {p}" for p in moved)], **known)
 
 
-USAGE = "usage: compiler_closure.py [--repo <dir>] [--tip <rev>] <base> | [--repo <dir>] key [<rev>]"
+USAGE = ("usage: compiler_closure.py [--repo <dir>] [--tip <rev>] [--proven] <base>"
+         " | [--repo <dir>] key [<rev>]")
 
 
 def main(argv: list[str], repo: Path | None = None) -> int:
@@ -232,7 +302,11 @@ def main(argv: list[str], repo: Path | None = None) -> int:
     repo = REPO_ROOT if repo is None else repo
     args = argv[1:]
     tip = "HEAD"
-    while args[:1] in (["--repo"], ["--tip"]) and len(args) >= 2:
+    proven = False
+    while args[:1] in (["--repo"], ["--tip"], ["--proven"]) and len(args) >= 2:
+        if args[0] == "--proven":
+            proven, args = True, args[1:]
+            continue
         if args[0] == "--repo":
             repo = Path(args[1])
         else:
@@ -245,7 +319,10 @@ def main(argv: list[str], repo: Path | None = None) -> int:
     if len(args) != 1:
         print(USAGE, file=sys.stderr)
         return 2
-    decision = decide(repo, args[0], tip)
+    ledger = compiler_ledger.load(repo) if proven else None
+    decision = decide(repo, args[0], tip, ledger=ledger)
+    if ledger and ledger.lines:
+        print("\n".join(ledger.lines), file=sys.stderr)
     print("\n".join(decision.lines))
     return 1 if decision.changed else 0
 

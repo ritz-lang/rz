@@ -141,6 +141,22 @@ eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap pkg:indium" "a pure indium
 eq "$(bash "$SP" plan | grep -c 'ritz0')" 0 "and names no ritz0 command"
 eq "$(RZ_GATE_COMPILER=1 targets | grep -o 'parity:indium')" "parity:indium" "RZ_GATE_COMPILER=1 plans parity: whatever the diff"
 git reset -q --hard "$mark"
+# A closure a gate has already proven (tools/compiler_ledger.py) is no
+# language change: the package plans pkg:, not parity:.
+TOOLS="$HERE/../../../projects/ritz/tools"
+change projects/ritz/ritz1/src/m.ritz projects/indium/src/i.ritz >/dev/null
+has "$(RZ_COMPILER_LEDGER_REMOTE=none targets)" " parity:indium( |$)" "an unproven closure plans parity:"
+RZ_COMPILER_LEDGER_REMOTE=none python3 - "$TOOLS" "$(python3 "$TOOLS/compiler_closure.py" --repo "$R" key HEAD)" "$(git rev-parse HEAD)" <<'EOF'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import compiler_ledger as L
+L.record(Path("."), [L.Proof(sys.argv[2], L.SUITES, sys.argv[3], "2026-12-18T00:00:00Z", "train")])
+EOF
+has "$(RZ_COMPILER_LEDGER_REMOTE=none targets)" " pkg:indium( |$)" "a closure a gate proved plans pkg:"
+eq "$(RZ_COMPILER_LEDGER_REMOTE=none RZ_GATE_COMPILER=1 targets | grep -o 'parity:indium')" "parity:indium" "RZ_GATE_COMPILER=1 plans parity: even on a proven closure"
+git update-ref -d refs/rz/compiler-proven
+git reset -q --hard "$mark"
 change projects/ritz/ritzlib/net.ritz projects/indium/src/i.ritz >/dev/null
 has "$(targets)" " pkg:indium( |$)" "a ritzlib module ritz1 does not import leaves the closure alone: pkg:"
 has "$(targets)" "ritzlib-ritz1" "and still runs ritzlib's own tests under ritz1"

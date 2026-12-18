@@ -562,7 +562,7 @@ rm -f "$RZ_TEST_ORDER.make"
 l18="$(gate_hdr "$W18" t18)"
 check '[[ -z "$(base_of "$l18")" ]] && grep -qx "BASE=" "$l18"' "no origin/main, no RZ_GATE_BASE: an empty BASE= line"
 check '! cmd_of "$l18" | grep -q -- --diff-base' "and no --diff-base in the command"
-check 'grep -q "ci-local ARGS=--tier spec --parallel --job build-all" "$RZ_TEST_ORDER.make"' "make ci-local ran without --diff-base"
+check 'grep -q "ci-local ARGS=--tier spec --parallel --ledger --job build-all" "$RZ_TEST_ORDER.make"' "make ci-local ran without --diff-base"
 check 'grep -q -- "--job tools-tests --job toolchain --job rz-parity --job compiler-suites --job selfhosted-build --job ritz0-os" "$RZ_TEST_ORDER.make"' "and runs the toolchain job and the three that need it (#5901, #6104)"
 check '! grep -q "smoke" "$RZ_TEST_ORDER.make"' "smoke is the toolchain job's first step, not a make ahead of ci-local (#6103)"
 # A room gate: its merge-base with origin/main.
@@ -607,6 +607,7 @@ check 'grep -q -- "--compiler-gate auto" "$RZ_TEST_ORDER.make"' "RZ_GATE_COMPILE
 rm -f "$RZ_TEST_ORDER.make"
 l18="$(RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
 check '! grep -q -- "--compiler-gate" "$RZ_TEST_ORDER.make"' "unset, ci-local's own default stands"
+check 'grep -q -- " --ledger " "$RZ_TEST_ORDER.make"' "every gate reads and writes the proven-closure ledger"
 # A published toolchain for HEAD's key drops the jobs with the compiler
 # suites: the toolchain job seeds its bytes and hands them on;
 # a forced compiler gate builds it here instead.
@@ -631,7 +632,7 @@ check 'grep -q -- "ARGS=--tier train " "$RZ_TEST_ORDER.make" && grep -qx "TIER=t
 # its ci-local jobs shard to, and the command is tools/shard_gate.py with the
 # same ci-local args.  A room gate never shards; a bad host list is refused.
 l18="$(RZ_GATE_SHARD_HOSTS="h1 h2" RZ_GATE_TRAIN=1 RZ_GATE_POLL=0.1 RZ_GATE_BASE=HEAD gate_hdr "$W18" t18s)"
-check 'cmd_of "$l18" | grep -q -- "python3 tools/shard_gate.py run --name t18s --hosts \"h1 h2\" --base $H18 -- --tier train --parallel --diff-base $H18 --job build-all"' "a train gate with RZ_GATE_SHARD_HOSTS runs shard_gate.py with the gate's ci-local args ($(cmd_of "$l18"))"
+check 'cmd_of "$l18" | grep -q -- "python3 tools/shard_gate.py run --name t18s --hosts \"h1 h2\" --base $H18 -- --tier train --parallel --ledger --diff-base $H18 --job build-all"' "a train gate with RZ_GATE_SHARD_HOSTS runs shard_gate.py with the gate's ci-local args ($(cmd_of "$l18"))"
 check 'grep -qx "SHARDS=h1 h2" "$l18"' "and the header names its shard hosts"
 l18="$(RZ_GATE_SHARD_HOSTS="h1 h2" RZ_GATE_TRAIN_HOLD=0 RZ_GATE_POLL=0.1 RZ_GATE_BASE=HEAD gate_hdr "$W18" t18r)"
 check '! cmd_of "$l18" | grep -q shard_gate && grep -qx "SHARDS=" "$l18"' "a room gate stays on its host"

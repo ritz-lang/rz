@@ -79,6 +79,7 @@ LOCAL_MODULES = {
     "toolchain_tarball",  # tools/, the published toolchain artifact
     "toolchain_gate",  # tools/, the gate's consumer of it
     "compiler_closure",  # tools/compiler_closure.py, the compiler-closure key
+    "compiler_ledger",  # tools/compiler_ledger.py, the proven-closure ledger
     "release_cut",  # tools/, the release-seed registry's writer
     "repro_check",  # tools/repro_check.py, the reproducible-build gate
     "known_failures",  # tools/known_failures.py, the known-failures schema

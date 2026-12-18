@@ -43,7 +43,7 @@ step; an unmarked new step joins it. The spec tier never gates a train. So:
 | `toolchain` (smoke, then builds ritz1_bootstrap + ritz1 and the native rz once and hands them to `build-all`, `test-all` and the three jobs below, which `needs: toolchain` and run side by side; no other job builds a compiler, and ci-local fails a gate whose log shows one built, #6103) | yes (#5901: the old serial `bootstrap` job, split) | yes |
 | `compiler-suites` (docs, examples, harness, ritz1-unit, ritz0, matrix-full, regression.sh) | yes | yes |
 | `selfhosted-build` (ritzlib tests, builder-matrix suites, every package built by the self-hosted compilers) | yes | yes |
-| `ritz0-os` (the OS image built by ritz0 and its Tier-1 boot, compiler steps: a gate whose compiler closure is unchanged skips both; the gate's one image, ritz1's, is build-all's, #6107) | yes | yes |
+| `ritz0-os` (the OS image built by ritz0 and its Tier-1 boot, compiler steps: a gate whose compiler closure is unchanged skips both, and so does one where ritz0's own sources did not move or an earlier gate proved them; the gate's one image, ritz1's, is build-all's, #6107) | yes | yes |
 | `read-set-audit` (strace of the two scoped regression steps) | no (#4315: ~15 min traced; it checks the gate's own skip rule, not the change) | yes |
 | `gitea-push` (pushes main to `ritz-lang/rz` on git.fucken.ninja, whose webhook starts `.woodpecker/builder.yml`; secret `GITEA_PUSH_TOKEN`, a warning and no push without it) | no (#4846: a push to another forge, which only a push to main does) | yes, on a push to main |
 | `builder-fleet` (asks huburght's Woodpecker whether it can run the builder matrix, after a `gitea-push` that pushed; the hosted `builder-packages` / `builder-matrix` run only when it can't) | no (#4846: an HTTP probe of `ci.fucken.ninja`, which the room gate's sandbox has no network for) | yes |
@@ -79,6 +79,20 @@ builds and tests the image (`projects/builder/test.sh`), then pushes
 or in this table. main.yml's `builder-image` adds `:<commit>` for every push
 to main (#4846), for huburght's Woodpecker. Before a merge that touches `projects/builder`,
 smoke-plan.sh's `builder` target runs the same test.sh.
+
+**Proven closures.** The compiler steps run in a gate only when
+the change moves the compiler closure (`tools/compiler_closure.py`), and
+only once per closure key: every gate passes `--ledger`, which records each
+compiler step that passed at HEAD's key in the ledger
+(`tools/compiler_ledger.py`: the git ref `refs/rz/compiler-proven` on
+origin, and `$RZ_TOOLCHAIN_PUBLISH_DIR/compiler-proven.tsv` when that is
+set). A later gate with that key, such as a fix-forward train holding the
+same compiler car, prints `SKIPPED <step>: compiler closure <K> proven at
+<sha7> (<date>)` instead. A step that failed is not recorded, but the steps
+that passed beside it are. In a sharded gate each shard records its own
+steps, and the shard that records last proves the key for planning. ritz0's OS image and its boot run only when
+ritz0's own sources moved. smoke-plan.sh and train.sh treat a proven key
+as no language change. `RZ_GATE_COMPILER=1` runs everything.
 
 **A budget-only gate verdict is terminal, and `rz` accepts that REAP.** A gate
 can end `EXIT=2` with the only failing step `[compiler-suites] ritz0 unit tests`, the

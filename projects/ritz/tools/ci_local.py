@@ -169,6 +169,18 @@ ritz1's build, the package sweep under ritz1, ritzlib's tests, the OS image
 (one, built by ritz1, AGAST #6107) and its boots still run.  `run`
 (RZ_GATE_COMPILER=1), or no base, keeps them.
 
+The proven-closure ledger (AGAST #6776, tools/compiler_ledger.py).  A
+train's base is main, so once a train holds a compiler car every gate of it
+would re-prove the same closure.  With `--ledger` (run-gate.sh passes it)
+a gate records each compiler step that passed at HEAD's closure key, and
+`auto` skips a step whose key is already proven, printing `SKIPPED <step>:
+compiler closure <K> proven at <sha7> (<date>)`.  A failed step is not
+recorded; a step that passed beside it is.  When every compiler step keyed
+by the closure is proven the gate records the key itself, which smoke-plan.sh
+and train.sh read (`compiler_closure.py --proven`).  ritz0's OS image and
+its boot are keyed by ritz0's own sources (compiler_closure.ritz0_key): a
+ritz1 or ritzlib change does not run them.  `run` reads no ledger.
+
 The boots also run as one pool (AGAST #5063): each writes its own KEEP_WORK
 directory under the boot-logs root, and tools/boot_pool.py sizes the width
 from /dev/kvm, the CPU count and the cgroup's memory headroom (width 1
@@ -228,7 +240,7 @@ import subprocess
 import tempfile
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
@@ -237,6 +249,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boot_costs
 import boot_pool
 import compiler_closure
+import compiler_ledger
 import likely_tests
 import ritz0_scope
 import shard_plan
@@ -360,6 +373,10 @@ COMPILER_STEP_READS = {
 # compiler cars for KIND=compiler).  With no base, `auto` keeps them too.
 COMPILER_GATE_MODES = ("auto", "run")
 COMPILER_GATE_DEFAULT = "auto"
+
+# The repo whose ledger `--ledger` reads and writes (tools/compiler_ledger.py);
+# None is REPO_ROOT.  The tests point it at a scratch repo.
+LEDGER_REPO: Path | None = None
 
 # main.yml's toolchain job output that carries the same verdict on CI, which
 # each compiler step's `if:` reads.
@@ -1085,39 +1102,129 @@ def _own_inputs(name: str, diff_base: str) -> str | None:
     return None
 
 
+def proof_names(step: Step, tier: str) -> list[str]:
+    """The ledger steps whose proof covers `step` in a gate of `tier`.  A
+    tier that leaves out the full ritz0 suite runs only its likely-first
+    pre-pass, so a passed pre-pass proves all that tier runs of it."""
+    if step.name == PYTEST_STEP and tier_skips(step, tier):
+        return [step.name, step.name + PREPASS_SUFFIX]
+    return [step.name]
+
+
+def _outside_input(n: str, diff_base: str | None,
+                   reach: dict[str, list[str]]) -> str | None:
+    """Why compiler step `n` runs whatever the closure says: a changed
+    input outside it.  None: no reason."""
+    outside = [p for p in reach.get(n, []) if not p.startswith(f"{compiler_closure.RITZ}/")]
+    if outside:
+        return (f"{outside[0]} is outside the compiler closure "
+                "and may reach it (tools/ritz0_scope.py)")
+    return _own_inputs(n, diff_base) if diff_base else None
+
+
 def scope_compiler_steps(steps: list[Step], gate: compiler_closure.Decision | None,
                          diff_base: str | None, skip: list[str],
-                         reach: dict[str, list[str]]) -> tuple[list[str], list[str]]:
+                         reach: dict[str, list[str]],
+                         ledger: compiler_ledger.Ledger | None = None,
+                         tier: str = DEFAULT_TIER) -> tuple[list[str], list[str]]:
     """(COMPILER_STEPS to leave out, lines to print) for this gate.
 
     A `gate` that does not run the compiler steps (an unchanged closure)
     leaves out every such step, each with a SKIPPED line under the verdict,
-    which names both keys.  Anything else leaves them all in.
+    which names both keys.  On a changed closure a step is left out when
+    the `ledger` proves it at its key (the closure's, or ritz0's own for
+    RITZ0_OS_STEPS), and the ritz0 OS steps are when ritz0's own key did
+    not move.
 
     Two kinds of input outside the closure keep a step anyway: `reach`,
     tools/ritz0_scope.py's measure of the changed paths that may reach the
     steps it scopes (they read package trees such as harland and indium),
     and the step's own COMPILER_STEP_READS."""
-    names = [s.name for s in steps if s.name in COMPILER_STEPS and s.name not in skip]
-    if gate is None or not names:
+    by_name = {s.name: s for s in steps
+               if s.name in COMPILER_STEPS and s.name not in skip}
+    if gate is None or not by_name:
         return [], []
-    if gate.changed:
-        return [], gate.lines
     out, lines = [], list(gate.lines)
-    for n in names:
-        outside = [p for p in reach.get(n, []) if not p.startswith(f"{compiler_closure.RITZ}/")]
-        if outside:
-            lines.append(f"running {n}: {outside[0]} is outside the compiler closure "
-                         "and may reach it (tools/ritz0_scope.py)")
-            continue
-        why = _own_inputs(n, diff_base) if diff_base else None
+    for n, step in by_name.items():
+        if gate.changed:
+            if n in RITZ0_OS_STEPS and not gate.ritz0_moved:
+                out.append(n)
+                lines.append(f"SKIPPED {n}: ritz0's own sources are unchanged "
+                             f"(ritz0 key {gate.ritz0_key}, tools/compiler_closure.py)")
+                continue
+            key = gate.ritz0_key if n in RITZ0_OS_STEPS else gate.tip_key
+            proof = (ledger.find(key, proof_names(step, tier), tier)
+                     if ledger is not None and key else None)
+            if proof is None:
+                continue
+            skipped = proof.skip_line(n)
+        else:
+            skipped = f"SKIPPED {n}: the compiler closure is unchanged (tools/compiler_closure.py)"
+        why = _outside_input(n, diff_base, reach)
         if why:
             lines.append(f"running {n}: {why}")
             continue
         out.append(n)
-        lines.append(f"SKIPPED {n}: the compiler closure is unchanged "
-                     "(tools/compiler_closure.py)")
+        lines.append(skipped)
     return out, lines
+
+
+def closure_keys() -> compiler_closure.Keys | None:
+    """HEAD's commit and keys, for the ledger; None when the work tree's
+    projects/ritz is not HEAD's (a proof would name a commit it did not
+    test) or git cannot key it."""
+    try:
+        dirty = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "status", "--porcelain",
+             "--untracked-files=no", "--", compiler_closure.RITZ],
+            capture_output=True, text=True, check=True).stdout.strip()
+        return None if dirty else compiler_closure.keys(REPO_ROOT)
+    except Exception:  # noqa: BLE001 -- no keys only costs a record
+        return None
+
+
+def record_proofs(steps: list[Step], timings: list[tuple[str, float, int]],
+                  keys: compiler_closure.Keys | None, tier: str,
+                  ledger: compiler_ledger.Ledger | None, why_not: str = "") -> None:
+    """Record in the ledger each compiler step that passed (`timings`) at
+    its key, and compiler_ledger.SUITES when every compiler step keyed by
+    the closure in the workflow (`steps`) passed, was proven before, or
+    is not one this tier runs."""
+    if keys is None:
+        print(f"compiler ledger: nothing recorded ({why_not or 'the work tree is not HEAD'})",
+              flush=True)
+        return
+    rcs: dict[str, list[int]] = {}
+    for name, _, rc in timings:
+        rcs.setdefault(name, []).append(rc)
+    passed = {n for n, codes in rcs.items() if codes and all(c == 0 for c in codes)}
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    names = [*COMPILER_STEPS, PYTEST_STEP + PREPASS_SUFFIX]
+    proofs = [compiler_ledger.Proof(keys.ritz0 if n in RITZ0_OS_STEPS else keys.closure,
+                                    n, keys.sha, now, tier)
+              for n in names if n in passed]
+    if not proofs:
+        print("compiler ledger: nothing recorded (no compiler step passed)", flush=True)
+        return
+    repo = LEDGER_REPO or REPO_ROOT
+    lines = compiler_ledger.record(repo, proofs)
+    # The suites are judged on the ledger as it stands now, not as this run
+    # loaded it: a sharded gate's shards (tools/shard_gate.py) each record
+    # only their own steps, so the shard that records last sees them all.
+    if ledger is not None:
+        ledger = compiler_ledger.load(repo)
+    closure_steps = [s for s in steps
+                     if s.name in COMPILER_STEPS and s.name not in RITZ0_OS_STEPS]
+
+    def covered(s: Step) -> bool:
+        return (s.name in passed or tier_skips(s, tier)
+                or (ledger is not None
+                    and ledger.find(keys.closure, proof_names(s, tier), tier) is not None))
+
+    if closure_steps and all(covered(s) for s in closure_steps):
+        lines += compiler_ledger.record(repo, [compiler_ledger.Proof(
+            keys.closure, compiler_ledger.SUITES, keys.sha, now, tier)])
+    print("\n".join(lines), flush=True)
 
 
 def plan_boot_order(steps: list[Step], boot_names: set[str], *,
@@ -1782,7 +1889,8 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
                        scoped_out: list[str], plan_skip: list[str],
                        boots_likely: bool, cas_log: Path | None,
                        cas_log_is_artifact: bool,
-                       needs: dict[str, list[str]] | None = None) -> int:
+                       needs: dict[str, list[str]] | None = None,
+                       finish=None) -> int:
     """Run each selected job concurrently, in its own process group and tree.
 
     AGAST #5057. Each child runs `run_job` for one job with its stdout/stderr
@@ -1952,6 +2060,8 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
     print(f"concurrent jobs wall time: {wall:.1f}s ({', '.join(selected)})",
           flush=True)
     shutil.rmtree(tmp, ignore_errors=True)
+    if finish is not None:
+        finish(timings)  # the ledger's proofs (record_proofs)
     rc = _report(failures, setup_errors, budgets, skipped, skipped_by_request,
                  skipped_by_scope, skipped_tier, not_run, timings,
                  cas_log, cas_log_is_artifact, selected, args.tier,
@@ -2068,6 +2178,11 @@ def main(argv: list[str] | None = None) -> int:
                         "ritz1's build closure is unchanged "
                         "(tools/compiler_closure.py, AGAST #5903); 'run': always "
                         f"run them (default: {COMPILER_GATE_DEFAULT})")
+    p.add_argument("--ledger", action="store_true",
+                   help="read and write the proven-closure ledger "
+                        "(tools/compiler_ledger.py, AGAST #6776): record each "
+                        "compiler step that passes, and under 'auto' skip one "
+                        "already proven at its key (run-gate.sh passes it)")
     p.add_argument("--skip", action="append", default=[], metavar="STEP",
                    help="do not run the step with this exact name (repeatable); "
                         "an unknown name is an error")
@@ -2242,8 +2357,22 @@ def _run_selected(args, steps: list[Step], selected: list[str],
     asks = [s for s in chosen
             if s.name in COMPILER_STEPS and s.name not in args.skip + scoped_out]
     gate = compiler_gate(args.diff_base, args.compiler_gate) if asks else None
-    closure_out, lines = scope_compiler_steps(chosen, gate, args.diff_base,
-                                              args.skip + scoped_out, reach)
+    # The proven-closure ledger, read and written only by a gate with a
+    # compiler step in it; `run` never skips by it.
+    ledger = compiler_ledger.load(LEDGER_REPO or REPO_ROOT) \
+        if args.ledger and asks else None
+    if ledger is not None and ledger.lines:
+        print("\n".join(ledger.lines), flush=True)
+    keys = closure_keys() if ledger is not None and not args.dry_run else None
+
+    def finish(timings: list[tuple[str, float, int]]) -> None:
+        if ledger is not None:
+            record_proofs(steps, timings, keys, args.tier, ledger,
+                          "a dry run" if args.dry_run else "")
+
+    closure_out, lines = scope_compiler_steps(
+        chosen, gate, args.diff_base, args.skip + scoped_out, reach,
+        ledger=ledger if args.compiler_gate == "auto" else None, tier=args.tier)
     if lines:
         print("\n".join(lines), flush=True)
     scoped_out.extend(closure_out)
@@ -2251,7 +2380,7 @@ def _run_selected(args, steps: list[Step], selected: list[str],
     if args.parallel and len(selected) > 1 and not args.dry_run:
         return _run_jobs_parallel(selected, chosen, args, scoped_out, plan_skip,
                                   boots_likely, cas_log, cas_log_is_artifact,
-                                  needs)
+                                  needs, finish)
     early, rest = ([], None) if args.no_likely_first else \
         plan_likely_first(chosen, plan_skip)
     ran_early = {s.name for s in early}
@@ -2360,6 +2489,7 @@ def _run_selected(args, steps: list[Step], selected: list[str],
             keep_cost_history(src)
     if include_dir:
         shutil.rmtree(include_dir, ignore_errors=True)
+    finish(timings)
     rc = _report(failures, setup_errors, budgets, skipped, skipped_by_request,
                  skipped_by_scope, skipped_tier, not_run, timings,
                  cas_log, cas_log_is_artifact, selected, args.tier)

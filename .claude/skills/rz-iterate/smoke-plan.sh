@@ -356,7 +356,8 @@ targets_of() {
 # parity:<pkg> where any other plans pkg:<pkg>.  The rule is the gate's
 # own, tools/compiler_closure.py, run from this script's
 # tree against $ROOT so a scratch repo is judged by today's rule; a missing
-# tool or any failure counts as a change.
+# tool or any failure counts as a change.  --proven: a closure a gate has
+# already proven (tools/compiler_ledger.py) is no language change.
 CLOSURE="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)/projects/ritz/tools/compiler_closure.py"
 
 # touches_language <range...>: whether the range moves the compiler closure.
@@ -369,7 +370,7 @@ touches_language() {
         *..*) base="${base%%..*}"; base="${base:-HEAD}" ;;
     esac
     [[ -f "$CLOSURE" ]] || return 0
-    ! python3 "$CLOSURE" --repo "$ROOT" --tip "$TIP" "$base" >/dev/null 2>&1
+    ! python3 "$CLOSURE" --repo "$ROOT" --tip "$TIP" --proven "$base" >/dev/null 2>&1
 }
 
 # The fixed order targets run and are quoted in: the ritz0-only targets,

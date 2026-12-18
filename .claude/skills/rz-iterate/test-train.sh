@@ -2309,6 +2309,19 @@ out="$(bash "$TR" build "cu1:$u1" "cu2:$u2" 2>&1)"
 has "$out" "^TRAIN 1 .*n=2 gate=needed$" "no compiler car: one plain train"
 ! grep -q '^KIND=' <<<"$(bash "$TR" show 2>&1)" && ok "a plain train's state names no kind" \
     || bad "a plain train's state names no kind"
+# A car whose closure key a gate already proved (tools/compiler_ledger.py)
+# is no compiler car.
+TOOLS="$HERE/../../../projects/ritz/tools"
+RZ_COMPILER_LEDGER_REMOTE=none python3 - "$TOOLS" "$M" "$(python3 "$TOOLS/compiler_closure.py" --repo "$M" key "$k1")" "$k1" <<'EOF'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import compiler_ledger as L
+L.record(Path(sys.argv[2]), [L.Proof(sys.argv[3], L.SUITES, sys.argv[4], "2026-12-18T00:00:00Z", "train")])
+EOF
+out="$(RZ_COMPILER_LEDGER_REMOTE=none bash "$TR" build "cu1:$u1" "ck1:$k1" 2>&1)"
+has "$out" "^TRAIN 1 .*n=2 gate=needed$" "a car on a proven closure makes no compiler train"
+git -C "$M" update-ref -d refs/rz/compiler-proven
 
 # 26. A car rebased onto a compiler car boards after it, in queue order, on
 # the same train.  cu3 sits on the train's tail, whose commits are cu4's and
