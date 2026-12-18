@@ -385,3 +385,126 @@ def test_toolchain_build_seeds_a_release_tree_from_its_release(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "SEED=ritz1-v1" in log.read_text().split()
     assert "seed ritz1-v1" in result.stdout
+
+
+# --- the seed a build asks for, and the base seed ----------------------------
+#
+# CI seeds its bootstrap from the newest published toolchain.  A gate host
+# with nothing published seeds from ritz0, which cannot tell whether ritz1's
+# source still compiles under the ritz1 before it; RZ_TOOLCHAIN_SEED_BASE
+# makes it build the base's ritz1 and seed from that, as CI will.
+
+FAKE_MAKE = """#!/bin/bash
+printf '%s|%s\\n' "$*" "${RZ_SEED_COMPILER:-}" >> "$FAKE_MAKE_LOG"
+[[ -n "${FAKE_MAKE_FAIL:-}" && "$*" == *SEED=ritz0* ]] && exit 7
+echo "=== Linking self-hosted ritz1 ==="
+if [[ "$1" == -C && "$2" == "$TMPDIR"/* && "$*" == *SEED=ritz0* ]]; then
+    mkdir -p "$2/ritz1/build"
+    printf 'base ritz1\\n' > "$2/ritz1/build/ritz1"
+    chmod +x "$2/ritz1/build/ritz1"
+fi
+exit 0
+"""
+
+
+def _toolchain_build(tmp_path: Path, **extra: str) -> tuple[subprocess.CompletedProcess, list[str]]:
+    """Run toolchain-build.sh with a make that only logs `args|RZ_SEED_COMPILER`."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    (bindir / "make").write_text(FAKE_MAKE)
+    (bindir / "make").chmod(0o755)
+    log = tmp_path / "make.log"
+    log.unlink(missing_ok=True)
+    env = {k: v for k, v in __import__("os").environ.items()
+           if not k.startswith("RZ_TOOLCHAIN") and k not in ("SEED", "RZ_SEED_COMPILER")}
+    env.update(PATH=f"{bindir}:{env['PATH']}", FAKE_MAKE_LOG=str(log),
+               RZ_RELEASE_SEEDS=str(_released(tmp_path)),
+               RZ_TOOLCHAIN_CACHE=str(tmp_path / "cache"),
+               RZ_BASE_SEED_CACHE=str(tmp_path / "base-seeds"), TMPDIR=str(tmp_path))
+    env.update(extra)
+    result = subprocess.run(["bash", str(RITZ_DIR / "scripts" / "toolchain-build.sh")],
+                            env=env, capture_output=True, text=True)
+    calls = log.read_text().splitlines() if log.exists() else []
+    return result, calls
+
+
+def _published_toolchain(tmp_path: Path, key: str) -> None:
+    """A toolchain-<key> as seed-compiler.sh finds it in the cache."""
+    compiler = tmp_path / "cache" / key / "rz" / "projects" / "ritz" / "ritz1" / "build" / "ritz1"
+    compiler.parent.mkdir(parents=True)
+    compiler.write_text("published ritz1\n")
+    compiler.chmod(0o755)
+
+
+def _base_key() -> str:
+    return subprocess.run(
+        [sys.executable, str(TOOLS_DIR / "builder_src_key.py"), "--toolchain", "HEAD"],
+        capture_output=True, text=True, check=True, cwd=RITZ_DIR).stdout.strip()
+
+
+def test_toolchain_build_takes_rz_toolchain_seed_ritz0_over_a_published_one(tmp_path):
+    """TOOLCHAIN.md's recovery: RZ_TOOLCHAIN_SEED=ritz0 ignores what is published."""
+    _published_toolchain(tmp_path, KEY)
+    result, calls = _toolchain_build(tmp_path, RZ_TOOLCHAIN_SEED="ritz0")
+    assert result.returncode == 0, result.stderr
+    assert "seed ritz0" in result.stdout
+    assert calls == ["-C projects/ritz ritz1-bootstrap SEED=ritz0|"]
+
+
+def test_toolchain_build_takes_rz_toolchain_seed_key(tmp_path):
+    _published_toolchain(tmp_path, "fedcba9876543210")
+    _published_toolchain(tmp_path, KEY)
+    result, calls = _toolchain_build(tmp_path, RZ_TOOLCHAIN_SEED="fedcba9876543210")
+    assert result.returncode == 0, result.stderr
+    assert calls == ["-C projects/ritz ritz1-bootstrap SEED=fedcba9876543210|"]
+
+
+def test_toolchain_build_seeds_from_the_base_when_nothing_is_published(tmp_path):
+    result, calls = _toolchain_build(tmp_path, RZ_TOOLCHAIN_SEED_BASE="HEAD")
+    assert result.returncode == 0, result.stderr
+    key = _base_key()
+    compiler = tmp_path / "base-seeds" / key / "ritz1"
+    assert compiler.read_text() == "base ritz1\n"
+    assert len(calls) == 2, calls
+    base_args, _ = calls[0].split("|")
+    assert base_args.endswith("/projects/ritz ritz1-bootstrap SEED=ritz0")
+    assert calls[1] == f"-C projects/ritz ritz1-bootstrap SEED={key}|{compiler}"
+    assert f"seed {key}" in result.stdout
+    worktrees = subprocess.run(["git", "worktree", "list"], capture_output=True,
+                               text=True, cwd=RITZ_DIR).stdout
+    assert base_args.split()[1].removesuffix("/projects/ritz") not in worktrees
+
+
+def test_toolchain_build_base_seed_is_not_a_second_gate_build(tmp_path):
+    """ci_local counts ritz1 links in the toolchain job's log; the base seed's
+    build is labelled, so only this commit's own link counts."""
+    import ci_local
+    result, _ = _toolchain_build(tmp_path, RZ_TOOLCHAIN_SEED_BASE="HEAD")
+    assert result.returncode == 0, result.stderr
+    log = result.stdout + result.stderr
+    assert "[base seed] === Linking self-hosted ritz1 ===" in log
+    assert ci_local.compiler_builds(ci_local.TOOLCHAIN_JOB, log) == []
+
+
+def test_toolchain_build_reuses_a_built_base_seed(tmp_path):
+    _toolchain_build(tmp_path, RZ_TOOLCHAIN_SEED_BASE="HEAD")
+    result, calls = _toolchain_build(tmp_path, RZ_TOOLCHAIN_SEED_BASE="HEAD")
+    assert result.returncode == 0, result.stderr
+    assert [c.split("|")[0] for c in calls] == [
+        f"-C projects/ritz ritz1-bootstrap SEED={_base_key()}"]
+
+
+def test_toolchain_build_prefers_a_published_seed_to_the_base(tmp_path):
+    """CI's order: what is published seeds; the base is only for a host with none."""
+    _published_toolchain(tmp_path, KEY)
+    result, calls = _toolchain_build(tmp_path, RZ_TOOLCHAIN_SEED_BASE="HEAD")
+    assert result.returncode == 0, result.stderr
+    assert [c.split("|")[0] for c in calls] == [f"-C projects/ritz ritz1-bootstrap SEED={KEY}"]
+
+
+def test_toolchain_build_fails_when_the_base_seed_does_not_build(tmp_path):
+    """No quiet ritz0 fallback: that is the path that hid #6700."""
+    result, calls = _toolchain_build(tmp_path, RZ_TOOLCHAIN_SEED_BASE="HEAD", FAKE_MAKE_FAIL="1")
+    assert result.returncode != 0
+    assert len(calls) == 1, calls
+    assert not (tmp_path / "base-seeds" / _base_key() / "ritz1").exists()

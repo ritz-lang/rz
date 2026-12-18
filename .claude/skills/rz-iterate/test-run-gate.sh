@@ -576,6 +576,9 @@ rm -f "$RZ_TEST_ORDER.make"
 l18="$(RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
 H18="$(git -C "$W18" rev-parse HEAD)"
 check '[[ "$(base_of "$l18")" == "$H18" ]]' "RZ_GATE_BASE wins, resolved to a full sha"
+# A gate that builds the compiler for a diff that may change it seeds from
+# its base's ritz1, the compiler CI seeds from (toolchain-build.sh).
+check 'grep -qx "SEED_BASE=$H18" "$l18"' "a compiler gate seeds its bootstrap from the base's ritz1"
 # A base that doesn't resolve is dropped, not passed on: the step runs.
 rm -f "$RZ_TEST_ORDER.make"
 l18="$(RZ_GATE_BASE=no-such-rev gate_hdr "$W18" t18)"
@@ -589,6 +592,7 @@ rm -f "$RZ_TEST_ORDER.make"
 l18="$(RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
 check 'grep -q -- "--job build-all --job test-all --job tools-tests --job toolchain --job rz-parity$" "$RZ_TEST_ORDER.make"' "a userland gate keeps the userland jobs, the toolchain job and rz-parity"
 check '! grep -q -- "--job selfhosted-build" "$RZ_TEST_ORDER.make"' "and drops the jobs with the compiler suites"
+check '! grep -q "^SEED_BASE=" "$l18"' "and builds no base seed: its ritz1 closure is the base's"
 # RZ_GATE_COMPILER: 1 forces the full compiler gate, the toolchain
 # jobs even on a userland diff and every compiler step (--compiler-gate run);
 # 0 asks ci-local to skip the compiler steps on an unchanged ritz1 build
@@ -610,6 +614,7 @@ printf '#!/usr/bin/env python3\nprint("bootstrap=0 key=k5903")\n' > "$W18/projec
 rm -f "$RZ_TEST_ORDER.make"
 l18="$(RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
 check '! grep -q -- "--job selfhosted-build" "$RZ_TEST_ORDER.make" && grep -q -- "--job toolchain --job rz-parity$" "$RZ_TEST_ORDER.make" && grep -qx "COMPILER=fetch" "$l18"' "a published toolchain drops the compiler-suite jobs, not the toolchain job"
+check '! grep -q "^SEED_BASE=" "$l18"' "and builds no base seed"
 rm -f "$RZ_TEST_ORDER.make"
 l18="$(RZ_GATE_COMPILER=1 RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
 check 'grep -q -- "--job toolchain" "$RZ_TEST_ORDER.make" && grep -qx "COMPILER=forced" "$l18"' "RZ_GATE_COMPILER=1 builds it here whatever is published"
@@ -639,6 +644,9 @@ rm -f "$T/bin/make"
 probe='echo "SCALE=[${RZ_TEST_BUDGET_SCALE:-}] RITZ=[${RITZ_TEST_BUDGET_SCALE:-}]"'
 l19="$(RZ_GATE_CMD="$probe" gate "$W" t19)"
 check 'grep -qx "SCALE=\[\] RITZ=\[\]" "$l19" && grep -qx "BUDGET_SCALE=" "$l19"' "no host.env key: the command sees no scale"
+# The base seed reaches the unit's command, which runs toolchain-build.sh.
+l19="$(RZ_GATE_BASE=HEAD RZ_GATE_CMD='echo "SEED_BASE_ENV=[${RZ_TOOLCHAIN_SEED_BASE:-}]"' gate "$W" t19)"
+check 'grep -qx "SEED_BASE_ENV=\[$(git -C "$W" rev-parse HEAD)\]" "$l19"' "RZ_TOOLCHAIN_SEED_BASE reaches the gate's command"
 printf 'RZ_GATE_SLOTS=1\nRZ_TEST_BUDGET_SCALE=1.5\n' > "$T/scale.env"
 l19="$(RZ_HOST_ENV="$T/scale.env" RZ_GATE_CMD="$probe" gate "$W" t19)"
 check 'grep -qx "SCALE=\[1.5\] RITZ=\[\]" "$l19"' "host.env's scale reaches the command as RZ_TEST_BUDGET_SCALE only"

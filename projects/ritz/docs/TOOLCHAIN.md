@@ -251,9 +251,23 @@ still do. The seeded and ritz0-seeded keys are different by construction.
 **Recovery from a bad seed.** Pin `SEED=ritz0` (or
 `RZ_TOOLCHAIN_SEED=ritz0`) on any build, publish, or gate invocation and the
 historical bootstrap runs unchanged; nothing published is trusted or
-consumed. `toolchain-build.sh` seeds from the newest resolvable published
-toolchain and falls back to ritz0 when none is published, so a bare checkout
-and a host with no artifact still build.
+consumed. `toolchain-build.sh` takes `RZ_TOOLCHAIN_SEED` over the tree's
+default, seeds from the newest resolvable published toolchain, and falls back
+to ritz0 when none is published, so a bare checkout and a host with no
+artifact still build.
+
+**ritz1's source must compile under the ritz1 before it.** CI seeds every
+bootstrap from the last published compiler, so a commit that teaches ritz1
+something cannot rely on it in ritz1's own source: the seed does not know it
+yet. Land the compiler change; use it in `ritz1/src` once a toolchain with it
+is published. A ritz0-seeded build cannot catch the mistake, so a gate host
+with nothing published seeds from its base's ritz1 instead:
+`run-gate.sh` passes `RZ_TOOLCHAIN_SEED_BASE=<base>` for a diff that can
+change the compiler, and `toolchain-build.sh` builds that commit's ritz1 with
+ritz0 (`scripts/base-seed.sh`, once per base, cached in
+`~/.cache/rz-base-seed/<key>`, apart from the published toolchains) and
+seeds from it. A base that does not build fails the gate; there is no
+fallback to ritz0.
 
 **The release cross-check.** A tag's `release` tier runs
 `projects/ritz/scripts/seed-cross-check.sh`: it builds both the ritz0-seeded

@@ -543,6 +543,10 @@ elif [[ -z "${RZ_GATE_CMD:-}" && -n "$BASE" \
 elif [[ "${RZ_GATE_ALWAYS_BOOTSTRAP:-0}" = 1 || "${RZ_GATE_COMPILER:-}" = 1 ]]; then
     COMPILER_SCOPE="forced"
 fi
+SEED_BASE=""
+if [[ "$TOOLCHAIN_FETCH" = 0 && "$COMPILER_SCOPE" != userland && -n "$BASE" ]]; then
+    SEED_BASE="$BASE"
+fi
 COMPILER_GATE=""
 case "${RZ_GATE_COMPILER:-}" in
     1) COMPILER_GATE="--compiler-gate run" ;;
@@ -641,6 +645,7 @@ if [[ "$TOOLCHAIN_FETCH" = 1 ]]; then
 else
     printf 'TOOLCHAIN=bootstrap key=%s\n' "$TOOLCHAIN_KEY" >> "$LOG"
 fi
+[[ -z "$SEED_BASE" ]] || printf 'SEED_BASE=%s\n' "$SEED_BASE" >> "$LOG"
 # The jobs this gate runs and why the bootstrap jobs are in or out; the
 # classifier's reason lines follow.
 printf 'JOBS=%s\nCOMPILER=%s\nTIER=%s\n' "$TOOLCHAIN_JOBS" "$COMPILER_SCOPE" "$TIER" >> "$LOG"
@@ -954,6 +959,14 @@ if [[ -n "$TOOLCHAIN_URL" ]]; then
 fi
 if [[ -n "$TOOLCHAIN_CACHE" ]]; then
     TOOLCHAIN_ENV+=(--setenv=RZ_TOOLCHAIN_CACHE="$TOOLCHAIN_CACHE")
+fi
+# CI seeds from the newest published ritz1, so a commit's ritz1 must compile
+# under the one before it.  A host with nothing published would seed from
+# ritz0 and never see that broken; toolchain-build.sh seeds it from the
+# base's ritz1 instead (base-seed.sh, built once per base and host).  Not for
+# a userland diff: ritz1's build closure is the base's, which built.
+if [[ -n "$SEED_BASE" ]]; then
+    TOOLCHAIN_ENV+=(--setenv=RZ_TOOLCHAIN_SEED_BASE="$SEED_BASE")
 fi
 
 systemd-run --user --quiet --unit="$UNIT" --collect --working-directory="$WT" \
