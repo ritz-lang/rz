@@ -17,8 +17,8 @@ import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import ritzlib.timedread { wait_readable }
 import ritzlib.vm {
-    vm_create, vcpu_create, vm_destroy, vm_map, vcpu_exits, vcpu_set_rip, vcpu_run, vcpu_start,
-    vcpu_wait,
+    vm_create, vcpu_create, vm_destroy, vm_map, vcpu_exits, vcpu_set_rip, vcpu_run_shared,
+    vcpu_start, vcpu_wait,
 }
 
 import lib.proc { CPU_LIMIT }
@@ -407,7 +407,7 @@ fn guest_code(window: Span<u8>) -> i32
 pub enum Drive
     AtOnce              # each on a runner CPU of its own, at once (VcpuStart, VcpuWait)
     InTurn              # on runners, one at a time, each until it parks
-    Here                # one at a time on this process's CPU (VcpuRun): no runners (VMX)
+    Here                # one at a time on this process's CPU (VcpuRun): one vCPU, or VMX
 
 # The drive for a guest of `vcpus` vCPUs, from the host's answer to the
 # first vcpu_start. Two or more run at once only on a runner CPU each: on
@@ -424,6 +424,15 @@ pub fn drive_for(started: Result<i64, Errno>, vcpus: i64) -> Result<Drive, Errno
                 Errno.NoSys => Ok(Drive.Here)
                 _ => Err(e)
 
+# The drive of a one-vCPU guest whose probe the host ran on this CPU,
+# sharing it (`ran`): Here, so its hypercalls are served inline, not by a
+# runner parking for this process. None when the host refused it there:
+# the runners decide (drive_for).
+pub fn probed_drive(ran: Result<(), Errno>) -> Option<Drive>
+    match ran
+        Ok(_) => Some(Drive.Here)
+        Err(_) => None
+
 # x86 HLT: the drive probe's one instruction.
 const HLT: u8 = 0xF4
 
@@ -436,18 +445,17 @@ struct Guest
 
 impl Guest
     # Settle the drive before the guest's first instruction, which reads
-    # CONCURRENT_GPA: vCPU 0 is started at a lone HLT in the vCPU stub
-    # (rewritten before a sibling runs it), so the start's answer arrives
-    # with no guest code run. vCPU 0 is left to enter at `entry`.
+    # CONCURRENT_GPA: vCPU 0 is run (one vCPU) or started at a lone HLT in
+    # the vCPU stub (rewritten before a sibling runs it), so the host's
+    # answer arrives with no guest code run. vCPU 0 is left to enter at
+    # `entry`.
     fn settle(self: @&Guest, entry: u64) -> Result<(), RunError>
         let probe: Span<u8> = at_gpa(self.window, VCPU_STUB_GPA, 1)
         probe[0] = HLT
         match vcpu_set_rip(self.vcpus[0], VCPU_STUB_GPA)
             Ok(_) => pass
             Err(e) => return Err(RunError.Host("rip", e))
-        self.drive = match drive_for(vcpu_start(self.vcpus[0]), self.vcpus.len)
-            Ok(d) => d
-            Err(e) => return Err(RunError.Host("start", e))
+        self.drive = self.probe()?
         let at_once: u64 = match self.drive
             Drive.AtOnce => 1
             Drive.InTurn | Drive.Here => 0
@@ -459,11 +467,22 @@ impl Guest
             Ok(_) => Ok(())
             Err(e) => Err(RunError.Host("rip", e))
 
+    # How vCPU 0's run at the probe HLT says the vCPUs run: Here for one
+    # vCPU the host ran on this CPU, else from the first vcpu_start.
+    fn probe(self: @Guest) -> Result<Drive, RunError>
+        if self.vcpus.len == 1
+            match probed_drive(vcpu_run_shared(self.vcpus[0]))
+                Some(d) => return Ok(d)
+                None => pass
+        match drive_for(vcpu_start(self.vcpus[0]), self.vcpus.len)
+            Ok(d) => Ok(d)
+            Err(e) => Err(RunError.Host("start", e))
+
     # Run vCPU `k` until it halts.
     fn run(self: @&Guest, k: i64) -> Result<(), RunError>
         match self.drive
             Drive.Here =>
-                match vcpu_run(self.vcpus[k])
+                match vcpu_run_shared(self.vcpus[k])
                     Ok(_) => Ok(())
                     Err(e) => Err(RunError.Host("run", e))
             Drive.AtOnce | Drive.InTurn =>

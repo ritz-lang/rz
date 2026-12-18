@@ -60,8 +60,8 @@ import vm.limits {
     vm_limit_for, vcpu_limit_for,
 }
 import vm.runner {
-    RunnerState, RunnerEvent, RunnerHost, VcpuCall, runner_next, runner_word, runner_state_of,
-    runner_cpu, runner_spread, vcpu_call_of,
+    RunnerState, RunnerEvent, RunnerHost, RunShare, VcpuCall, runner_next, runner_word,
+    runner_state_of, runner_cpu, runner_spread, vcpu_call_of, GuestHolder, CpuDemand,
 }
 import vm.map { VmMap, NptPages, NptError, VM_PAGE, NPT_LEAF, NPT_TABLE, leaf_bits }
 import vm.vmx {
@@ -238,6 +238,7 @@ struct VcpuObj
     raise_ud: bool                  # a #UD goes in before any pending interrupt
     launched: bool                  # VMX: the VMCS has run, so the next entry is VMRESUME
     running: bool                   # inside vcpu_run: its slot and VM stay, no one else writes it
+    shares_cpu: bool                # its owner's run yields its CPU (RunShare.Share)
     last_cpu: i32                   # the CPU it last entered on, -1 before its first entry
     hyper_caller: u64               # hyper_caller() of its hypercall, NO_CALLER outside one
     ordinal: i64                    # its VM's vCPUs in the order they were made, from 0
@@ -825,6 +826,7 @@ fn vcpu_alloc_locked(vm_id: i64) -> Result<i64, VmError>
     g_vcpu[i].runner_cpu = -1
     atomic_store(@g_vcpu[i].ipi_vector, 0)
     g_vcpu[i].owner_call = false
+    g_vcpu[i].shares_cpu = false
     g_vcpu[i].told = false
     g_vcpu[i].end_errno = Errno.Io
     atomic_store(@g_vcpu[i].exits, 0)
@@ -1391,14 +1393,15 @@ fn take_vector(vi: i64, guest: GuestIrq) -> u32
     atomic_xchg(@g_vcpu[vi].ipi_vector, 0) as u32
 
 # Spin to the vCPU's timer deadline, taking the host's interrupts as they
-# come, then queue its vector. False when a runner's CPU is wanted first:
-# the timer stays armed, and the halt is waited out again at the next entry.
+# come, then queue its vector. False when a run that may leave its CPU
+# (may_leave) finds it wanted first: the timer stays armed, and the halt is
+# waited out again at the next entry.
 fn wait_timer(vi: i64) -> bool
     let deadline: u64 = g_vcpu[vi].timer_deadline
     var spins: i64 = 0
     while rdtsc() < deadline and spins < SPIN_CAP
         interrupt_window()
-        if in_runner(vi) and (runner_wanted(cpu_index()) or vm_dead_under(vi))
+        if may_leave(vi) and (guest_cpu_wanted(cpu_index()) or vm_dead_under(vi))
             return false
         spins += 1
     g_vcpu[vi].inject = true
@@ -1464,12 +1467,11 @@ fn svm_exit(vi: i64, vm: i64, base: u64) -> ExitStep
     if code == SVM_EXIT_INTR or code == SVM_EXIT_NMI
         # STGI has run: a held NMI has been taken already.
         interrupt_window()
-        if in_runner(vi)
-            # A kick from stop_runners, or a process or message for this CPU.
-            if g_vm[vm].dead
-                return ExitStep.End(Errno.Io as i64)
-            if runner_wanted(cpu_index())
-                return ExitStep.Leave(RunnerEvent.Preempt)
+        # A kick from stop_runners, or a process or message for this CPU.
+        if in_runner(vi) and g_vm[vm].dead
+            return ExitStep.End(Errno.Io as i64)
+        if may_leave(vi) and guest_cpu_wanted(cpu_index())
+            return ExitStep.Leave(RunnerEvent.Preempt)
         return ExitStep.Host
     if code == SVM_EXIT_VINTR
         # The guest can take an interrupt: the next entry injects the
@@ -1693,7 +1695,7 @@ fn vmx_exit(vi: i64, vm: i64, step: VmxStep) -> ExitStep
     if basic == VMX_EXIT_EXTINT
         # Not acknowledged on exit: it is still pending for the window.
         interrupt_window()
-        if runner_wanted(cpu_index()) and not vmx_yield(vi)
+        if guest_cpu_wanted(cpu_index()) and not vmx_yield(vi)
             return ExitStep.End(vmx_end(vm, step.reason, false))
         return ExitStep.Host
     if basic == VMX_EXIT_INTR_WINDOW
@@ -1734,8 +1736,11 @@ fn vmx_exit(vi: i64, vm: i64, step: VmxStep) -> ExitStep
 # another CPU, or when it was started for a runner (runner_start). An SVM run
 # stays on the calling CPU. A process's VMX run
 # moves to the BSP and back; a VMX run with no process (a boot test's AP
-# call) cannot move, and is refused.
-pub fn vcpu_run(id: i64) -> i64
+# call) cannot move, and is refused. A process's SVM run that shares its
+# CPU (`share`) returns Again, after the CPU has run them, when another
+# process or a message wants it, and is refused (NoDev) on a CPU the host
+# cannot hold a guest on beside the others (RunnerHost.holds_owner_run).
+pub fn vcpu_run(id: i64, share: RunShare) -> i64
     let g: SpinGuard = spin_lock(@g_vm_lock)
     let claimed: Result<i64, Errno> = claim_run(id)
     spin_unlock(@g_vm_lock, g)
@@ -1743,22 +1748,38 @@ pub fn vcpu_run(id: i64) -> i64
         Ok(n) => n
         Err(e) => return e as i64
     let vmx: bool = on_vmx()
-    if vmx
-        sched_forward()
-    let result: i64 = run_here(vi, vmx)
-    if vmx
-        sched_return_home()
+    g_vcpu[vi].shares_cpu = not vmx and share == RunShare.Share and proc_current_slot() >= 0
+    let result: i64 = if g_vcpu[vi].shares_cpu and not shared_run_held()
+        Errno.NoDev as i64
+    else
+        if vmx
+            sched_forward()
+        let ran: i64 = run_here(vi, vmx)
+        if vmx
+            sched_return_home()
+        ran
+    let yields: bool = g_vcpu[vi].shares_cpu and result == (Errno.Again as i64)
     let after: SpinGuard = spin_lock(@g_vm_lock)
+    g_vcpu[vi].shares_cpu = false
     g_vcpu[vi].running = false
     spin_unlock(@g_vm_lock, after)
+    if yields
+        sched_yield()
     result
+
+# True when this CPU may hold a shared owner's run (holds_owner_run).
+fn shared_run_held() -> bool
+    runner_host().holds_owner_run(cpu_index(), num_cpus as i64)
 
 # An owner's SVM run as vcpu_run reports it.
 fn owner_result(end: RunEnd) -> i64
     match end
         RunEnd.Halted => 0
         RunEnd.Failed(errno) => errno
-        RunEnd.Leave(_) => unreachable("only a runner's vCPU leaves its CPU")
+        RunEnd.Leave(event) =>
+            match event
+                RunnerEvent.Preempt => Errno.Again as i64
+                _ => unreachable("an owner's run leaves its CPU only for a process or a message")
 
 # Mark vCPU `id` running for its VM's owner, or for the kernel itself with
 # no process (a boot test's AP call): its slot. The caller holds g_vm_lock.
@@ -1836,9 +1857,16 @@ fn vm_dead_under(vi: i64) -> bool
 fn in_runner(vi: i64) -> bool
     run_state(vi) == RunnerState.Running
 
-# A runner on CPU `cpu` gives way: a process can run there, or a message waits.
-fn runner_wanted(cpu: i32) -> bool
-    proc_runnable_on(cpu) > 0 or mbox_has_work(cpu)
+# True when `vi`'s run gives its CPU up when the CPU is wanted: a runner's,
+# or an owner's that shares its CPU.
+fn may_leave(vi: i64) -> bool
+    in_runner(vi) or g_vcpu[vi].shares_cpu
+
+# A guest on CPU `cpu` gives way: a process other than the one running it
+# can run there, or a message waits.
+fn guest_cpu_wanted(cpu: i32) -> bool
+    let demand: CpuDemand = CpuDemand { runnable: proc_runnable_on(cpu) as i64, mail: mbox_has_work(cpu) }
+    demand.wanted_from(if proc_current_slot() >= 0 then GuestHolder.Owner else GuestHolder.Runner)
 
 # Kick CPU `cpu` out of its halt or its guest, unless it is this one.
 fn kick_runner(cpu: i32)
