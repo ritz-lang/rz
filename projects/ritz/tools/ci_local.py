@@ -183,6 +183,12 @@ at most N sets for N hosts, balanced by each job's recorded cost
 (tools/job_costs.toml), as a JSON manifest whose format tools/shard_plan.py
 documents (AGAST #5644).  Jobs are never split.
 
+`--results PATH` writes each selected job's verdict as JSON when the run
+ends (`RESULTS_FORMAT`): `{"format": 1, "rc": <exit>, "jobs": {<job>:
+"pass"|"fail"|"setup"|"budget"|"not-run"}}`.  A sharded gate
+(tools/shard_gate.py) runs each shard with it and aggregates the files; a
+job missing from one, or a missing file, is a job with no verdict.
+
 Exit code: 0 only if every step it ran exited 0. A step that exits 3
 (EXIT_SETUP: `rz build --all` saying a toolchain binary is missing, e.g.
 lld-link, or the harland boot missing QEMU/OVMF/GRUB-EFI, AGAST #1845)
@@ -372,6 +378,11 @@ EXIT_BUDGET = 6
 # A run whose only verdict is a wall breach: every step passed,
 # a gate job or a boot took longer than its ceiling.
 EXIT_WALL_BUDGET = boot_costs.EXIT_WALL_BUDGET
+
+# --results' JSON format (the module docstring), and the verdicts a job can
+# have in it, worst first: a job's verdict is the worst its lines earn.
+RESULTS_FORMAT = 1
+JOB_VERDICTS = ("fail", "not-run", "setup", "budget", "pass")
 
 # How long a --parallel --fail-fast run waits for the other jobs to die after
 # SIGTERM before escalating to SIGKILL.  A job child can miss a
@@ -1425,6 +1436,34 @@ def run_job(job: str, job_steps: list[Step], args, scoped_out: list[str],
     }
 
 
+def job_verdicts(selected: list[str], failures: list[str],
+                 setup_errors: list[str], budgets: list[str],
+                 not_run: list[str]) -> dict[str, str]:
+    """Each selected job's verdict (JOB_VERDICTS) from the run's summary
+    lines, every one of which starts `[<job>] `: the worst its lines earn,
+    `pass` for a job none of them names."""
+    rank = {v: i for i, v in enumerate(JOB_VERDICTS)}
+    out = dict.fromkeys(selected, "pass")
+    for verdict, lines in (("fail", failures), ("not-run", not_run),
+                           ("setup", setup_errors), ("budget", budgets)):
+        for line in lines:
+            job = line[1:line.find("]")] if line.startswith("[") else ""
+            if job in out and rank[verdict] < rank[out[job]]:
+                out[job] = verdict
+    return out
+
+
+def write_results(where: str | None, rc: int, verdicts: dict[str, str]) -> None:
+    """--results' file (RESULTS_FORMAT), written whole or not at all."""
+    if where is None:
+        return
+    path = Path(where)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"format": RESULTS_FORMAT, "rc": rc,
+                               "jobs": verdicts}, indent=1) + "\n")
+    tmp.replace(path)
+
+
 def _report(failures: list[str], setup_errors: list[str], budgets: list[str],
             skipped: list[str],
             skipped_by_request: list[str], skipped_by_scope: list[str],
@@ -1913,10 +1952,13 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
     print(f"concurrent jobs wall time: {wall:.1f}s ({', '.join(selected)})",
           flush=True)
     shutil.rmtree(tmp, ignore_errors=True)
-    return _report(failures, setup_errors, budgets, skipped, skipped_by_request,
-                   skipped_by_scope, skipped_tier, not_run, timings,
-                   cas_log, cas_log_is_artifact, selected, args.tier,
-                   job_walls=walls, output="\n".join(logs))
+    rc = _report(failures, setup_errors, budgets, skipped, skipped_by_request,
+                 skipped_by_scope, skipped_tier, not_run, timings,
+                 cas_log, cas_log_is_artifact, selected, args.tier,
+                 job_walls=walls, output="\n".join(logs))
+    write_results(args.results, rc, job_verdicts(selected, failures, setup_errors,
+                                                 budgets, not_run))
+    return rc
 
 
 def select_jobs(args, available: list[str], needs: dict[str, list[str]],
@@ -2033,6 +2075,11 @@ def main(argv: list[str] | None = None) -> int:
                    help="print the selected jobs as at most N shards balanced "
                         "by tools/job_costs.toml (a JSON manifest, its format "
                         "in tools/shard_plan.py; AGAST #6735) and exit")
+    # A str, not a Path: --parallel hands args to each job child as JSON.
+    p.add_argument("--results", metavar="PATH",
+                   help="write each selected job's verdict here as JSON when "
+                        "the run ends (format in the module docstring; "
+                        "tools/shard_gate.py reads it)")
     p.add_argument("--job-child", metavar="SPEC", type=Path,
                    help=argparse.SUPPRESS)
     args = p.parse_args(argv)
@@ -2313,9 +2360,12 @@ def _run_selected(args, steps: list[Step], selected: list[str],
             keep_cost_history(src)
     if include_dir:
         shutil.rmtree(include_dir, ignore_errors=True)
-    return _report(failures, setup_errors, budgets, skipped, skipped_by_request,
-                   skipped_by_scope, skipped_tier, not_run, timings,
-                   cas_log, cas_log_is_artifact, selected, args.tier)
+    rc = _report(failures, setup_errors, budgets, skipped, skipped_by_request,
+                 skipped_by_scope, skipped_tier, not_run, timings,
+                 cas_log, cas_log_is_artifact, selected, args.tier)
+    write_results(args.results, rc, job_verdicts(selected, failures, setup_errors,
+                                                 budgets, not_run))
+    return rc
 
 
 if __name__ == "__main__":

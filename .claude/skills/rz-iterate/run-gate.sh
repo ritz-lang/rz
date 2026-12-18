@@ -25,6 +25,8 @@
 #                  merge trains (default 2700)
 #   RZ_GATE_DSTATE_MAX seconds in D state that mark the host unhealthy
 #                  (default 600; 0 = no check)
+#   RZ_GATE_SHARD_HOSTS  other hosts a train gate's ci-local jobs shard to
+#                  (default: host.env, else none: one host)
 #
 # Why each piece exists (rz-iterate):
 #   * systemd-run: a Bash background job dies when the agent's next turn
@@ -213,6 +215,18 @@
 #     process that is briefly in D state on both looks is a false refusal,
 #     which is the safe side.  The check does not probe with `timeout 5
 #     sync`: that sync would itself queue behind the stuck one, unkillable.
+#   * sharded train gates: a train gate's ci-local
+#     jobs ran 20-45 min on one host while the other train hosts idled.
+#     With RZ_GATE_SHARD_HOSTS (env, else host.env) a train gate's command is
+#     projects/ritz/tools/shard_gate.py with the same ci-local args: it splits
+#     the jobs into shard_plan.py's balanced shards, runs shard 0 in this
+#     gate and shard k through host k's own run-gate.sh (its slots, checks
+#     and checkout of the pushed rz-train/<sha12>), reruns here whatever a
+#     lost host left without a verdict, and exits with the verdict one host
+#     would give.  So this log, its SHA= and EXIT=, and train.sh, are
+#     unchanged.  Room gates never shard.  The header's SHARDS= names the
+#     hosts (empty: one host).  Tests: test-run-gate.sh (18),
+#     tools/test_shard_gate.py.
 set -euo pipefail
 
 GATES="${RZ_GATE_DIR:-$HOME/dev/ritz-lang/gate-logs}"
@@ -555,7 +569,21 @@ esac
 # red train is fixed in one round.  RZ_GATE_FAIL_FAST=1 stops at the first.
 FAIL_FAST=""
 [[ "${RZ_GATE_FAIL_FAST:-0}" == 1 ]] && FAIL_FAST="--fail-fast"
-CMD="${RZ_GATE_CMD:-rm -rf projects/ritz/.regression projects/ritz/ritz1/build && make -C projects/ritz ci-local ARGS=\"--tier $TIER ${FAIL_FAST:+$FAIL_FAST }--parallel ${BASE:+--diff-base $BASE }${COMPILER_GATE:+$COMPILER_GATE }${TOOLCHAIN_JOBS}\"}"
+CI_ARGS="--tier $TIER ${FAIL_FAST:+$FAIL_FAST }--parallel ${BASE:+--diff-base $BASE }${COMPILER_GATE:+$COMPILER_GATE }${TOOLCHAIN_JOBS}"
+# A sharded train gate (see the header): the same ci-local args, as
+# shard_gate.py's shards over this host and RZ_GATE_SHARD_HOSTS.
+SHARD_HOSTS="${RZ_GATE_SHARD_HOSTS-${HOST_ENV[RZ_GATE_SHARD_HOSTS]:-}}"
+if [[ -n "$SHARD_HOSTS" && ! "$SHARD_HOSTS" =~ ^[A-Za-z0-9._-]+([[:space:]]+[A-Za-z0-9._-]+)*$ ]]; then
+    echo "error: RZ_GATE_SHARD_HOSTS must be a space-separated host list: '$SHARD_HOSTS'" >&2
+    exit 2
+fi
+[[ "${RZ_GATE_TRAIN:-0}" == 1 && -z "${RZ_GATE_CMD:-}" ]] || SHARD_HOSTS=""
+if [[ -n "$SHARD_HOSTS" ]]; then
+    RUN_CI="cd projects/ritz && python3 tools/shard_gate.py run --name $NAME --hosts \"$SHARD_HOSTS\" ${BASE:+--base $BASE }-- $CI_ARGS"
+else
+    RUN_CI="make -C projects/ritz ci-local ARGS=\"$CI_ARGS\""
+fi
+CMD="${RZ_GATE_CMD:-rm -rf projects/ritz/.regression projects/ritz/ritz1/build && $RUN_CI}"
 UNIT="ritz-gate-$NAME"
 PROBE="${RZ_GATE_PROBE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)/projects/ritz/tools/exec_tmpdir.py}"
 
@@ -632,8 +660,8 @@ while :; do
     n=$((n + 1))
 done
 [[ -z "$STRAGGLER" ]] || printf 'STRAGGLER %s still holds processes; this gate runs as %s\n' "$STRAGGLER" "$UNIT" >> "$LOG"
-printf 'UNIT=%s\nSHA=%s\nBASE=%s\nCMD=%s\nTMPDIR=%s\nWT=%s\nBUDGET_SCALE=%s\nCPU_FACTOR=%s\nGATE_JOBS=%s\nSLOTS=%s TRAIN_SLOTS=%s\n' \
-    "$UNIT" "$SHA" "$BASE" "$CMD" "$GATE_TMP" "$WT" "$BUDGET_SCALE" "$CPU_FACTOR_HDR" "$GATE_JOBS_HDR" "$SLOTS" "$TSLOTS" >> "$LOG"
+printf 'UNIT=%s\nSHA=%s\nBASE=%s\nCMD=%s\nTMPDIR=%s\nWT=%s\nBUDGET_SCALE=%s\nCPU_FACTOR=%s\nGATE_JOBS=%s\nSLOTS=%s TRAIN_SLOTS=%s\nSHARDS=%s\n' \
+    "$UNIT" "$SHA" "$BASE" "$CMD" "$GATE_TMP" "$WT" "$BUDGET_SCALE" "$CPU_FACTOR_HDR" "$GATE_JOBS_HDR" "$SLOTS" "$TSLOTS" "$SHARD_HOSTS" >> "$LOG"
 # The compiler build decision: fetch a published
 # toolchain-<key> (and skip the bootstrap jobs) or build it.
 if [[ "$TOOLCHAIN_FETCH" = 1 ]]; then

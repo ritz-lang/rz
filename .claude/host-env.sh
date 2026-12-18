@@ -43,6 +43,10 @@
 #                              speculative train gate on, in order.  A
 #                              space-separated host list; no skronk*
 #                              by default, as those boxes are ephemeral.
+#   RZ_GATE_SHARD_HOSTS="a b"  other hosts a train gate here shards its
+#                              ci-local jobs to (run-gate.sh,
+#                              tools/shard_gate.py).  A space-separated host
+#                              list; unset: the gate runs on this host only.
 #   RZ_ROOM_ACCOUNTS=default /a/config/dir
 #                              the Claude accounts this host's rooms take turns
 #                              on: room <id> gets account <id> % N.  Each is
@@ -125,7 +129,7 @@ rz_host_env_load() {
                     return 1
                 }
                 ;;
-            RZ_TRAIN_HOSTS)
+            RZ_TRAIN_HOSTS | RZ_GATE_SHARD_HOSTS)
                 [[ "$val" =~ ^[A-Za-z0-9._-]+([[:space:]]+[A-Za-z0-9._-]+)*$ ]] || {
                     echo "error: $RZ_HOST_ENV_FILE:$n: $key must be a space-separated host list: '$val'" >&2
                     return 1
@@ -160,7 +164,8 @@ rz_host_env_load() {
                     "(known: RZ_ROOMS_MEMORY_HIGH RZ_ROOMS_MEMORY_MAX" \
                     "RZ_ROOM_MEMORY_HIGH RZ_ROOM_MEMORY_MAX RZ_GATE_SLOTS" \
                     "RZ_TRAIN_SLOTS RZ_TEST_BUDGET_SCALE RZ_CPU_FACTOR RZ_GATE_JOBS" \
-                    "RZ_GATE_CASE_TIMEOUT_MS RZ_TRAIN_DEPTH RZ_TRAIN_HOSTS RZ_ROOM_ACCOUNTS" \
+                    "RZ_GATE_CASE_TIMEOUT_MS RZ_TRAIN_DEPTH RZ_TRAIN_HOSTS RZ_GATE_SHARD_HOSTS" \
+                    "RZ_ROOM_ACCOUNTS" \
                     "RZ_TOOLCHAIN_PUBLISH_DIR RZ_TOOLCHAIN_URL)" >&2
                 return 1
                 ;;

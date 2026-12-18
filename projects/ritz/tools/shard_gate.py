@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""shard_gate.py -- run one gate's ci-local jobs as shards across hosts.
+
+A train gate's ci-local jobs run 20-45 min on one host while the other
+train hosts idle.  This runs them as `shard_plan.py`'s balanced shards (the
+manifest `ci_local.py --shard-plan N` prints), one per host, and gives the
+verdict the same jobs would give on one host.
+
+    python3 tools/shard_gate.py run --hosts "h1 h2" --name train \\
+        [--ref rz-train/<sha12>] [--base REV] -- <ci_local args>
+
+run-gate.sh runs it as a train gate's command when RZ_GATE_SHARD_HOSTS
+names other hosts, from projects/ritz in the gate's checkout, so the gate's
+log, slot, SHA check and EXIT= line, and so `train.sh gate/wait/land`, are
+those of any gate.
+
+Shard 0 runs here; shard k runs on the k-th host, through that host's own
+run-gate.sh (its gate slots, its train priority, its TMPDIR and venv
+checks) in its own checkout of the pushed `--ref`, with RZ_GATE_CMD set to
+`ci_local.py <args> --job ... --results <its log>.results.json`.  The
+remote half is REMOTE_SH, fed to `bash -l -s` over ssh (RZ_TRAIN_SSH, else
+`ssh -F ~/.ssh/rz_hosts`).  Each shard runs every job its set needs too
+(ci_local's `needs:`): the toolchain job, ~2 min on a warm CAS, runs on
+each shard that needs it rather than being shipped between hosts.
+
+The verdict.  Each job of the manifest takes the verdict its shard's
+results give it (ci_local's JOB_VERDICTS); a job any shard failed, the
+needed jobs a shard ran for itself included, fails the gate.  The exit is
+ci_local's: 1 for a failed, not-run or missing job, else 3 (setup), else 6
+(budget), else 7 if a shard's run was over its wall budget, else 0.
+
+A shard is never assumed to pass.  A shard whose host can't
+start it, whose ssh fails SSH_FAILS times in a row, whose gate unit dies
+without a verdict, or whose results leave a job out has those jobs rerun
+here, once; the rerun's verdict is the job's, and a job with none is
+`missing`, which is red.  A spot host whose /run/skronk-minutes-left is
+under its shard's predicted seconds plus RZ_GATE_SHARD_MARGIN_S (default
+900) gets no shard: it runs here.
+
+The log is this host's: a plan line per shard, then each shard's log in a
+section as it ends.  A shard log's `KEY=value` lines (its own run-gate.sh
+header and trailer: UNIT=, SHA=, EXIT=) are prefixed `[shard k] `, so
+they can't pass for the gate's.  The job sections stay as they are, so
+`shard_plan.py refresh` reads a sharded gate's log as it reads any.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TextIO
+
+TOOLS = Path(__file__).resolve().parent
+RITZ = TOOLS.parent
+REPO = RITZ.parent.parent
+
+# The coordinator: the host this runs on.
+LOCAL = "local"
+# ci_local's exits (EXIT_SETUP, EXIT_BUDGET, EXIT_WALL_BUDGET).
+EXIT_SETUP = 3
+EXIT_BUDGET = 6
+EXIT_WALL_BUDGET = 7
+# ssh failures in a row that make a shard's host lost (train.sh's bound).
+SSH_FAILS = 5
+# Seconds one remote `run-gate.sh --wait` slice may take.
+WAIT_SLICE_S = 540
+DEFAULT_MARGIN_S = 900
+_IDENTITY = re.compile(r"^[A-Z][A-Z0-9_]*=")
+
+
+@dataclass
+class ShardRun:
+    """One run of a shard's jobs on a host.  `verdicts` is its --results
+    file's jobs (None: no file); `lost` says why the run gave no results
+    at all (None: it ran to an end)."""
+    host: str
+    jobs: list[str]
+    verdicts: dict[str, str] | None
+    rc: int | None
+    log: str
+    lost: str | None
+
+
+Runner = Callable[[str, list[str], str], ShardRun]
+
+
+def shard_args(args: list[str]) -> list[str]:
+    """The gate's ci_local args without its job selection and results file:
+    each shard selects its own."""
+    out: list[str] = []
+    it = iter(args)
+    for a in it:
+        if a in ("--job", "--results", "--shard-plan"):
+            next(it, None)
+        elif not a.startswith(("--job=", "--results=", "--shard-plan=")) and a != "--jobs":
+            out.append(a)
+    return out
+
+
+def _exit_of(verdicts: dict[str, str], extra_fail: bool, wall: bool) -> int:
+    """ci_local's exit for these job verdicts (the module docstring)."""
+    got = set(verdicts.values())
+    if extra_fail or got & {"fail", "not-run", "missing"}:
+        return 1
+    if "setup" in got:
+        return EXIT_SETUP
+    if "budget" in got:
+        return EXIT_BUDGET
+    return EXIT_WALL_BUDGET if wall else 0
+
+
+def _quoted(k: int, log: str) -> str:
+    """A shard's log, its identity lines prefixed (the module docstring)."""
+    return "".join(f"[shard {k}] {ln}" if _IDENTITY.match(ln) else ln
+                   for ln in log.splitlines(keepends=True))
+
+
+def gate(manifest: dict, hosts: list[str], runner: Runner, *,
+         minutes_left: Callable[[str], float | None], margin_s: int,
+         out: TextIO) -> int:
+    """Run `manifest`'s shards, shard 0 here and shard k on hosts[k-1], and
+    return the gate's exit (the module docstring)."""
+    lock = threading.Lock()
+
+    def say(text: str) -> None:
+        with lock:
+            out.write(text if text.endswith("\n") else text + "\n")
+            out.flush()
+
+    plan: list[tuple[int, str, list[str]]] = []
+    for k, shard in enumerate(manifest["shards"]):
+        host = LOCAL if k == 0 else hosts[k - 1]
+        if host != LOCAL:
+            left = minutes_left(host)
+            if left is not None and left * 60 < shard["seconds"] + margin_s:
+                say(f"[shard-gate] {host} has {left:g} min left, under shard {k}'s "
+                    f"~{shard['seconds']}s + {margin_s}s margin: it runs here")
+                host = LOCAL
+        plan.append((k, host, list(shard["jobs"])))
+        say(f"[shard-gate] shard {k} -> {host}: {' '.join(shard['jobs'])} "
+            f"(~{shard['seconds']}s)")
+
+    def section(k: int, r: ShardRun, what: str) -> None:
+        bar = "=" * 70
+        state = f"LOST: {r.lost}" if r.lost else f"rc={r.rc}"
+        say(f"{bar}\n[shard-gate] shard {k} {what} on {r.host}: "
+            f"{' '.join(r.jobs)} {state}\n{bar}\n{_quoted(k, r.log)}")
+
+    def one(k: int, host: str, jobs: list[str]):
+        runs = [runner(host, jobs, f"shard{k}")]
+        section(k, runs[0], "ran")
+        got = {j: runs[0].verdicts[j] for j in jobs
+               if runs[0].verdicts and j in runs[0].verdicts}
+        missing = [j for j in jobs if j not in got]
+        if missing:
+            r = runs[0]
+            why = (f"LOST on {r.host}: {r.lost}" if r.lost
+                   else f"on {r.host}: no verdict for {' '.join(missing)}")
+            say(f"[shard-gate] shard {k} {why}; rerunning {' '.join(missing)} here")
+            runs.append(runner(LOCAL, missing, f"shard{k}-rerun"))
+            section(k, runs[1], "rerun")
+            got.update({j: runs[1].verdicts[j] for j in missing
+                        if runs[1].verdicts and j in runs[1].verdicts})
+        verdicts = {j: got.get(j, "missing") for j in jobs}
+        # A job this shard ran only because its set needs it: its failure
+        # is the gate's too.
+        extra = any(v == "fail" for r in runs for j, v in (r.verdicts or {}).items()
+                    if j not in jobs)
+        wall = any(r.rc == EXIT_WALL_BUDGET for r in runs)
+        return verdicts, extra, wall
+
+    with ThreadPoolExecutor(max_workers=max(1, len(plan))) as pool:
+        results = list(pool.map(lambda p: one(*p), plan))
+    verdicts: dict[str, str] = {}
+    for v, _, _ in results:
+        verdicts.update(v)
+    ordered = {j: verdicts.get(j, "missing") for j in manifest["jobs"]}
+    rc = _exit_of(ordered, any(x for _, x, _ in results), any(w for _, _, w in results))
+    say("[shard-gate] verdicts: " + " ".join(f"{j}={v}" for j, v in ordered.items()))
+    say(f"[shard-gate] exit {rc} over {len(plan)} shard(s)")
+    return rc
+
+
+# --------------------------------------------------------------------------
+# Runners
+# --------------------------------------------------------------------------
+
+def _read_verdicts(text: str) -> dict[str, str] | None:
+    """--results' jobs, or None for a file that isn't one."""
+    try:
+        data = json.loads(text)
+        jobs = data["jobs"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return {str(j): str(v) for j, v in jobs.items()} if isinstance(jobs, dict) else None
+
+
+class LocalRunner:
+    """A shard here: ci_local in a worktree of its own, so two local runs
+    (shard 0 and a rerun) never share a tree."""
+
+    def __init__(self, ci_args: list[str], scratch: Path, root: Path = REPO):
+        self.ci_args, self.scratch, self.root = ci_args, scratch, root
+
+    def __call__(self, host: str, jobs: list[str], label: str) -> ShardRun:
+        wt = self.scratch / label
+        res = self.scratch / f"{label}.results.json"
+        logf = self.scratch / f"{label}.log"
+        add = subprocess.run(["git", "-C", str(self.root), "worktree", "add", "-q",
+                              "--detach", str(wt), "HEAD"],
+                             capture_output=True, text=True)
+        if add.returncode != 0:
+            return ShardRun(LOCAL, jobs, None, None, add.stderr,
+                            "could not check out a worktree here")
+        try:
+            cmd = [sys.executable, "tools/ci_local.py", *self.ci_args,
+                   *[a for j in jobs for a in ("--job", j)], "--results", str(res)]
+            with open(logf, "wb") as log:
+                rc = subprocess.run(cmd, cwd=wt / "projects" / "ritz", stdin=subprocess.DEVNULL,
+                                    stdout=log, stderr=subprocess.STDOUT).returncode
+            verdicts = _read_verdicts(res.read_text()) if res.is_file() else None
+            return ShardRun(LOCAL, jobs, verdicts, rc, logf.read_text(errors="replace"), None)
+        finally:
+            subprocess.run(["git", "-C", str(self.root), "worktree", "remove", "--force", str(wt)],
+                           capture_output=True)
+            shutil.rmtree(wt, ignore_errors=True)
+
+
+# The remote half, run as `bash -l -s -- <verb> <args>` on a shard's host.
+#   start <ref> <sha> <base> <name> <cmd>   fetch <ref>, check out <sha> in
+#            ~/dev/ritz-lang/rz-shard-<name>, start its run-gate.sh as a
+#            train gate running <cmd>; prints the log path
+#   wait <log> <secs>   run-gate.sh --wait for at most <secs> (124: running)
+#   cat <file>          the file
+#   left                /run/skronk-minutes-left, or `-` for a host with none
+# Like train.sh's REMOTE_SH, main runs in a subshell: a login shell's
+# `exit` runs ~/.bash_logout, whose failing clear_console turned every
+# exit code into 1.
+REMOTE_SH = r'''
+main() {
+    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    local verb="$1"; shift
+    case "$verb" in
+    start)
+        local repo="${RZ_SHARD_REPO:-$HOME/dev/ritz-lang/rz}" wt got
+        wt="$HOME/dev/ritz-lang/rz-shard-$4"
+        git -C "$repo" fetch -q origin "refs/heads/$1"
+        got="$(git -C "$repo" rev-parse FETCH_HEAD)"
+        [ "$got" = "$2" ] || { echo "error: origin $1 is $got, not $2" >&2; exit 1; }
+        if [ -e "$wt/.git" ]; then git -C "$wt" checkout -q -f --detach "$2"
+        else git -C "$repo" worktree add -q --detach "$wt" "$2"; fi
+        # shellcheck source=/dev/null
+        source "$wt/.claude/host-env.sh"
+        PATH="$(rz_venv_path "$PATH")"; export PATH
+        RZ_GATE_TRAIN=1 RZ_GATE_BASE="$3" RZ_GATE_CMD="$5" \
+            bash "$wt/.claude/skills/rz-iterate/run-gate.sh" "$wt" "$4" ;;
+    wait)
+        local wt
+        wt="$(sed -n 's/^WT=//p' "$1" | head -1)"
+        timeout "$2" bash "$wt/.claude/skills/rz-iterate/run-gate.sh" --wait "$1" >/dev/null ;;
+    cat) cat "$1" ;;
+    left) cat /run/skronk-minutes-left 2>/dev/null || echo - ;;
+    *) echo "error: unknown verb $verb" >&2; exit 2 ;;
+    esac
+}
+set +e
+( set -euo pipefail; main "$@" ) </dev/null
+'''
+
+Ssh = Callable[..., tuple[int, str]]
+
+
+def ssh_call(ssh_cmd: list[str], timeout_s: int = WAIT_SLICE_S + 120) -> Ssh:
+    """`ssh(host, verb, *args) -> (rc, output)`: REMOTE_SH on `host`.  A
+    timeout is an ssh failure (255).  Output is stdout, and stderr too on a
+    non-zero exit."""
+    def call(host: str, verb: str, *args: str) -> tuple[int, str]:
+        line = "bash -l -s -- " + shlex.join([verb, *args])
+        try:
+            p = subprocess.run([*ssh_cmd, host, line], input=REMOTE_SH,
+                               capture_output=True, text=True, timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            return 255, ""
+        return p.returncode, p.stdout if p.returncode == 0 else p.stdout + p.stderr
+    return call
+
+
+class RemoteRunner:
+    """A shard on another host, through its run-gate.sh (REMOTE_SH)."""
+
+    def __init__(self, ssh: Ssh, *, sha: str, ref: str, base: str, name: str,
+                 ci_args: list[str], pause: float = 30, slice_s: int = WAIT_SLICE_S):
+        self.ssh, self.sha, self.ref, self.base, self.name = ssh, sha, ref, base, name
+        self.ci_args, self.pause, self.slice_s = ci_args, pause, slice_s
+
+    def command(self, jobs: list[str]) -> str:
+        """The shard's RZ_GATE_CMD: run in the remote gate's checkout, where
+        RZ_LOG names its log."""
+        args = shlex.join([*self.ci_args, *[a for j in jobs for a in ("--job", j)]])
+        return ("rm -rf projects/ritz/.regression projects/ritz/ritz1/build && "
+                f"cd projects/ritz && python3 tools/ci_local.py {args} "
+                '--results "${RZ_LOG%.log}.results.json"')
+
+    def __call__(self, host: str, jobs: list[str], label: str) -> ShardRun:
+        def lost(why: str, log: str = "") -> ShardRun:
+            return ShardRun(host, jobs, None, None, log, why)
+        rc, out = self.ssh(host, "start", self.ref, self.sha, self.base,
+                           f"{self.name}-{label}", self.command(jobs))
+        lines = out.strip().splitlines()
+        if rc != 0 or not lines:
+            return lost(f"could not start on {host} (exit {rc}): {out.strip()[-400:]}")
+        log = lines[-1]
+        fails = 0
+        while True:
+            rc, _ = self.ssh(host, "wait", log, str(self.slice_s))
+            if rc == 255:
+                fails += 1
+                if fails >= SSH_FAILS:
+                    return lost(f"ssh to {host} failed {SSH_FAILS} times in a row ({log})")
+                time.sleep(self.pause)
+                continue
+            fails = 0
+            if rc == 124:
+                continue
+            if rc == 98:
+                return lost(f"its gate on {host} died without a verdict ({log})")
+            break
+        _, text = self.ssh(host, "cat", log)
+        got, res = self.ssh(host, "cat", log.removesuffix(".log") + ".results.json")
+        verdicts = _read_verdicts(res) if got == 0 else None
+        return ShardRun(host, jobs, verdicts, rc, text, None)
+
+    def minutes_left(self, host: str) -> float | None:
+        """`host`'s spot minutes left; None for a host with no deadline, 0
+        for one ssh can't reach (it gets no shard)."""
+        rc, out = self.ssh(host, "left")
+        if rc != 0:
+            return 0.0
+        text = out.strip()
+        try:
+            return float(text)
+        except ValueError:
+            return None
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def plan(ci_args: list[str], shards: int) -> dict:
+    """ci_local's shard manifest for this gate."""
+    p = subprocess.run([sys.executable, "tools/ci_local.py", *ci_args,
+                        "--shard-plan", str(shards)],
+                       cwd=RITZ, capture_output=True, text=True)
+    sys.stderr.write(p.stderr)
+    if p.returncode != 0:
+        raise SystemExit(p.returncode or 2)
+    return json.loads(p.stdout)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("verb", choices=["run"])
+    p.add_argument("--hosts", default="", help="space-separated shard hosts besides this one")
+    p.add_argument("--name", required=True, help="the gate's name (run-gate.sh's)")
+    p.add_argument("--ref", help="the pushed branch holding HEAD (default rz-train/<sha12>)")
+    p.add_argument("--base", default="", help="the gate's base (RZ_GATE_BASE)")
+    p.add_argument("ci_args", nargs=argparse.REMAINDER, help="-- then ci_local's args")
+    args = p.parse_args(argv)
+    ci_args = args.ci_args[1:] if args.ci_args[:1] == ["--"] else args.ci_args
+
+    me = socket.gethostname().split(".")[0]
+    hosts = list(dict.fromkeys(h for h in args.hosts.split() if h != me))
+    sha = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    manifest = plan(ci_args, 1 + len(hosts))
+    each = shard_args(ci_args)
+    ssh = ssh_call(shlex.split(os.environ.get("RZ_TRAIN_SSH")
+                               or f"ssh -F {Path.home()}/.ssh/rz_hosts -o ConnectTimeout=10"))
+    far = RemoteRunner(ssh, sha=sha, ref=args.ref or f"rz-train/{sha[:12]}",
+                       base=args.base, name=args.name, ci_args=each)
+    scratch = Path(tempfile.mkdtemp(prefix="ritz-shard-gate-"))
+    near = LocalRunner(each, scratch)
+    margin = int(os.environ.get("RZ_GATE_SHARD_MARGIN_S", DEFAULT_MARGIN_S))
+    print(f"[shard-gate] {sha[:12]}: {len(manifest['shards'])} shard(s) over "
+          f"{' '.join([me, *hosts])}", flush=True)
+    try:
+        return gate(manifest, hosts,
+                    lambda host, jobs, label: (near if host == LOCAL else far)(host, jobs, label),
+                    minutes_left=far.minutes_left, margin_s=margin, out=sys.stdout)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
