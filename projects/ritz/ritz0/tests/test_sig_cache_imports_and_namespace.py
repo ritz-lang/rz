@@ -23,6 +23,7 @@ isolated per test and the expected sig location is computable.
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -295,10 +296,21 @@ def _cold(src: Path, tmp: Path, *extra, env: dict) -> str:
     return out.read_text()
 
 
+def _has_tag(ir: str, value: int) -> bool:
+    """`value` as a whole number in the IR's code, not its debug metadata.
+
+    The `!DIFile` lines carry the pytest temp dir (`.../pytest-202/...`), so a
+    bare substring search finds a tag that the code never mentions.
+    """
+    code = "\n".join(line for line in ir.splitlines() if not line.startswith("!"))
+    return re.search(rf"(?<![\w.!%@]){value}(?![\w.])", code) is not None
+
+
 def _assert_recompiled(second, out: Path, cold: str) -> None:
     assert SKIPPED not in second.stdout, (
         "fast path kept IR for the import's OLD resolution: " + second.stdout)
-    assert "101" in cold and "202" not in cold, "test is vacuous: cold IR lacks the new tag"
+    assert _has_tag(cold, 101) and not _has_tag(cold, 202), (
+        "test is vacuous: cold IR lacks the new tag")
     assert out.read_text() == cold
 
 
@@ -310,7 +322,7 @@ class TestRitz1FastPathSeesShadowingImports:
         main, root_b = _tag_tree(tmp_path)
         out = main.parent / "a.ll"
         _ritz1(main, out, "-I", str(root_b))
-        assert "202" in out.read_text()
+        assert _has_tag(out.read_text(), 202)
         _place(main.parent / "shared" / "tag.ritz", 101)
         second = _ritz1(main, out, "-I", str(root_b))
         _assert_recompiled(second, out, _cold(main, tmp_path, "-I", str(root_b), env=_env()))
