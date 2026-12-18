@@ -212,7 +212,8 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
                      localtime: str = "UTC",
                      ca_bundle: Path | None = None,
                      layers: list[Path] = (),
-                     version: "indium_version.Version | None" = None):
+                     version: "indium_version.Version | None" = None,
+                     suites_dir: Path = SUITES_DIR):
     """Create an initramfs TAR archive.
 
     Args:
@@ -241,6 +242,7 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
                 after the file it names.
         version: The Indium version /etc/os-release and the motd name; None
                  means indium_version.py's for this repository.
+        suites_dir: The boot-suite manifests shipped at /etc/suites.
     """
     if version is None:
         try:
@@ -339,7 +341,7 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
                         filter=_reproducible_mode(0o644))
 
             # The boot suites' manifests.
-            suites = sorted(SUITES_DIR.glob("*.suite"))
+            suites = sorted(Path(suites_dir).glob("*.suite"))
             if suites:
                 add_dir(SUITES_DEST)
                 added.add(SUITES_DEST)
@@ -479,6 +481,10 @@ def main():
                              "/etc/ssl/certs/ca-certificates.crt and "
                              "/etc/ssl/cert.pem (default: cryptosec's "
                              "pinned bundle)")
+    parser.add_argument("--suites-dir", type=Path, metavar="DIR", default=SUITES_DIR,
+                        help="the boot-suite manifests shipped at /etc/suites "
+                             "(default: projects/indium/suites; boot_suite.sh "
+                             "passes one shard's)")
 
     args = parser.parse_args()
 
@@ -487,7 +493,7 @@ def main():
                      files=args.file, dirs=args.dir,
                      zoneinfo=args.zoneinfo_dir, localtime=args.localtime,
                      ca_bundle=args.ca_bundle,
-                     layers=args.layer)
+                     layers=args.layer, suites_dir=args.suites_dir)
     return 0
 
 

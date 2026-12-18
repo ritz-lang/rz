@@ -17,6 +17,11 @@
 # Usage: tools/boot_suite.sh [SUITES]   (default: smoke,core)
 #        EXPECT_FAIL="SUITE/TEST ..."  tests that must FAIL (the smoke suite's
 #                                      deliberate one: smoke/fail)
+#        BOOT_SUITE_SHARD=K/N          boot only shard K of N: the suites'
+#                                      tests dealt across N boots by their
+#                                      seconds in boot_costs.toml's [tests]
+#                                      (boot_suite.py plan; default 1/1, all).
+#                                      A shard dealt no test boots nothing
 #        FIXTURE="CMD"                 a shared fixture for the boot
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N seconds the boot may take (default 300; TCG: x4)
@@ -69,7 +74,19 @@ cleanup() {
 }
 trap cleanup EXIT
 
+SHARD="${BOOT_SUITE_SHARD:-1/1}"
+expect=()
+for t in ${EXPECT_FAIL:-}; do expect+=(--expect-fail "$t"); done
+python3 "$SCRIPT_DIR/boot_suite.py" plan --suites "$SUITES" --shard "$SHARD" "${expect[@]}" \
+    --out "$WORK/suites" >"$WORK/plan" || { echo "FAIL: planning shard $SHARD failed"; exit 1; }
+{ read -r SUITES; read -r EXPECT_FAIL; } <"$WORK/plan"
+if [ -z "$SUITES" ]; then
+    echo "--- shard $SHARD: no test of ${1:-smoke,core} is dealt to it; nothing to boot"
+    exit 0
+fi
+
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
+    --suites-dir "$WORK/suites" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 
 ESP="$WORK/esp"

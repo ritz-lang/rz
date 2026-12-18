@@ -76,7 +76,7 @@ def test_every_run_step_is_enumerated():
     """No step may be dropped between the YAML and the runner."""
     spec = yaml.safe_load(ci_local.WORKFLOW.read_text())
     expected = sum(
-        1
+        int((s.get("env") or {}).get(ci_local.SHARDS_ENV, 1))
         for jobspec in spec["jobs"].values()
         for s in (jobspec.get("steps") or [])
         if "run" in s
@@ -1089,8 +1089,9 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_esp_initramfs_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_shell_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 EXPECT_FAIL=smoke/fail '
-        "bash projects/harland/tools/boot_suite.sh smoke,core",
+        # Its two shards.
+        *2 * ['KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 EXPECT_FAIL=smoke/fail '
+              "bash projects/harland/tools/boot_suite.sh smoke,core"],
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_dig_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -2182,10 +2183,11 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     boot of the smoke and core suites, a result per test #6720, and
     Alpine under lx split into two VMX steps, an SVM runner step and the
     release tier's every-stage SVM step #6643, and the Tier-1 boot split
-    into a native, a grub and a grub-reboot step #6757, and jamz-window
-    playing that playlist from its window on Prism #6617)."""
+    into a native, a grub and a grub-reboot step #6757, jamz-window
+    playing that playlist from its window on Prism #6617, and the suites'
+    boot run as two shards #6724)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 70, names
+    assert len(names) == 71, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -2288,6 +2290,56 @@ def test_every_main_yml_boot_has_a_cost():
     assert all(secs > 0 for secs in costs.values())
 
 
+def test_every_suite_test_has_a_cost():
+    """#6724: a test the suites gain gets a [tests] cost (unmeasured it
+    deals as the longest), and a removed one leaves no stale entry."""
+    keys = ci_local.boot_costs.suite_tests()
+    costs = ci_local.boot_costs.load_tests()
+    assert keys, "no boot-suite manifests found"
+    assert sorted(keys - costs.keys()) == [], "suite tests with no [tests] entry"
+    assert sorted(costs.keys() - keys) == [], "[tests] entries no suite lists"
+    assert all(secs > 0 for secs in costs.values())
+
+
+SHARDED_WF = """\
+jobs:
+  build-all:
+    steps:
+      - name: Boot suites
+        run: echo "$BOOT_SUITE_SHARD" >> {log}
+        env:
+          BOOT_SUITE_SHARDS: '{n}'
+      - name: Boot other
+        run: echo other >> {log}
+"""
+
+
+@pytest.mark.integration
+def test_a_sharded_boot_suite_runs_as_that_many_pooled_boots(tmp_path, monkeypatch, capsys):
+    """#6724: BOOT_SUITE_SHARDS=N is N steps of the one boot pool, the k-th
+    run with BOOT_SUITE_SHARD=k/N and named for it; 1 is the step as it
+    was; anything else is refused at load."""
+    log = tmp_path / "log"
+    wf = tmp_path / "main.yml"
+    monkeypatch.setattr(ci_local, "WORKFLOW", wf)
+    monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
+    monkeypatch.setenv("RZ_BOOT_POOL", "3")
+    calls, _ = _spy_pool(monkeypatch)
+    monkeypatch.setattr(ci_local.boot_costs, "load", lambda: {})
+    wf.write_text(SHARDED_WF.format(log=log, n=2))
+    assert ci_local.main(["--job", "build-all"]) == 0
+    assert [sorted(c) for c in calls] == [
+        ["Boot other", "Boot suites [shard 1/2]", "Boot suites [shard 2/2]"]]
+    assert sorted(log.read_text().split()) == ["1/2", "2/2", "other"]
+    wf.write_text(SHARDED_WF.format(log=log, n=1))
+    assert [s.name for s in ci_local.load_steps()] == ["Boot suites", "Boot other"]
+    assert ci_local.SHARD_ENV not in ci_local.load_steps()[0].env
+    for bad in ("0", "two"):
+        wf.write_text(SHARDED_WF.format(log=log, n=bad))
+        with pytest.raises(SystemExit, match="BOOT_SUITE_SHARDS"):
+            ci_local.load_steps()
+
+
 def test_boot_groups_run_longest_first():
     """#6642: each pooled group is sorted by cost, longest first; an unknown
     boot sorts as the table's longest; ties and the groups themselves keep
@@ -2351,6 +2403,18 @@ def test_boot_cost_model():
     assert text.index("Boot b") < text.index("Boot \\\"q\\\" a")
     import tomllib
     assert tomllib.loads(text)["boots"] == {"Boot \"q\" a": 5, "Boot b": 9}
+    # A suite test's seconds come from boot_suite.py's line for a
+    # test that did what it should, to the millisecond.
+    tlog = ("  ok  core/a                           PASS       secs=0.0104\n"
+            "  BAD core/b                           FAIL       secs=9.000\n"
+            "  ok  smoke/fail                       FAIL       secs=0.020\n"
+            "  ok  core/x                           INCOMPLETE secs=-\n"
+            "  Boot y / core/a                        3.0s  rc=0\n")
+    tests = bc.p50_costs({"1": tlog, "2": tlog.replace("0.0104", "0.0304")},
+                         {"core/b": 1.5}, bc.parse_test_runs, 3)
+    assert tests == {"core/a": 0.02, "core/b": 1.5, "smoke/fail": 0.02}, tests
+    text = bc.render({"Boot b": 9.0}, ["t.log"], tests)
+    assert tomllib.loads(text)["tests"] == tests
 
 
 POOL_WF = """\
