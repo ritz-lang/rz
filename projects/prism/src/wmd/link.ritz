@@ -1,0 +1,151 @@
+# wmd/link: prism-wm's display connection: the messages it sends prismd,
+# its own surfaces made and taken down, and the buffers prismd grants them,
+# mapped and drawn into.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.shm { Shm }
+import ritzlib.span { Span }
+
+import api.display_client { BufferStatus, DisplayClient, SurfaceSpec }
+import api.display_protocol { ClientMessage, CreateBuffer, MAX_CONTROL_MESSAGE, client_encode }
+import term.endpoint { EndpointChannel }
+import types.rect { Rect }
+
+const BYTES_PER_PIXEL: i64 = 4
+
+# A buffer prismd granted one of the WM's surfaces, mapped.
+pub struct Mapped
+    id: u32
+    stride: i64
+    shm: Shm
+    pixels: Span<u8>
+
+# The WM's connection to prismd: the client state and the channel under it.
+pub struct Link
+    client: DisplayClient
+    channel: EndpointChannel
+
+impl Link
+    # The connection `client` speaks on `channel`, its handshake done.
+    pub fn new(client: DisplayClient, channel: EndpointChannel) -> Link
+        Link { client: client, channel: channel }
+
+    # The client id prismd's Welcome gave the WM: how a WM message names
+    # one of the WM's own surfaces.
+    pub fn me(self: @Link) -> u32
+        self.client.client_id()
+
+    # Send a WM message, which DisplayClient does not track.
+    pub fn send(self: @&Link, msg: ClientMessage)
+        var frame: [MAX_CONTROL_MESSAGE]u8
+        let out: [u8] = @frame
+        match client_encode(msg, out[0..MAX_CONTROL_MESSAGE])
+            Ok(n) =>
+                let _ = self.channel.send(out[0..n])
+            Err(_) => print("prism-wm: a message too long for the channel\n")
+
+    # Make a surface of the WM's own as `spec` asks: its id, or None when
+    # the message cannot be made.
+    pub fn create(self: @&Link, spec: SurfaceSpec) -> Option<u32>
+        var frame: [MAX_CONTROL_MESSAGE]u8
+        let out: [u8] = @frame
+        match self.client.create_surface(out[0..MAX_CONTROL_MESSAGE], spec)
+            Ok(created) =>
+                let _ = self.channel.send(out[0..created.frame_len()])
+                Some(created.surface())
+            Err(_) => None
+
+    # Take the WM's surface `surface` down.
+    pub fn destroy(self: @&Link, surface: u32)
+        var frame: [MAX_CONTROL_MESSAGE]u8
+        let out: [u8] = @frame
+        match self.client.destroy_surface(out[0..MAX_CONTROL_MESSAGE], surface)
+            Ok(n) =>
+                let _ = self.channel.send(out[0..n])
+            Err(_) => pass
+
+    # Accept the size prismd configured the WM's surface `surface` to.
+    pub fn ack(self: @&Link, surface: u32)
+        var frame: [MAX_CONTROL_MESSAGE]u8
+        let out: [u8] = @frame
+        match self.client.ack_configure(out[0..MAX_CONTROL_MESSAGE], surface)
+            Ok(n) =>
+                let _ = self.channel.send(out[0..n])
+            Err(_) => pass
+
+    # Show `pixels`, `width` by `height` tight rows, on `surface`: copied
+    # into one of `buffers` prismd is not holding, attached whole and
+    # committed. False when nothing was committed: prismd still shows the
+    # last frame, every buffer is held, or a message could not be sent.
+    pub fn present(
+        self: @&Link, surface: u32, buffers: @Vec<Mapped>, pixels: Span<u8>,
+        width: i64, height: i64,
+    ) -> bool
+        if self.client.awaiting_frame(surface).is_some()
+            return false
+        let target: Mapped = match self.idle_buffer(buffers)
+            Some(m) => m
+            None => return false
+        copy_rows(pixels, target, width, height)
+        self.commit(surface, target.id)
+
+    # The first of `buffers` prismd is not holding, or None.
+    fn idle_buffer(self: @Link, buffers: @Vec<Mapped>) -> Option<Mapped>
+        for i in 0..buffers.len()
+            let mapped: Mapped = buffers.get(i)
+            match self.client.buffer_status(mapped.id)
+                Some(status) =>
+                    match status
+                        BufferStatus.Idle => return Some(mapped)
+                        _ => pass
+                None => pass
+        None
+
+    # Attach `buffer` to `surface`, all of it changed, and commit it. False
+    # when either could not be sent.
+    fn commit(self: @&Link, surface: u32, buffer: u32) -> bool
+        var frame: [MAX_CONTROL_MESSAGE]u8
+        let out: [u8] = @frame
+        let whole: [0]Rect = []
+        let message: [u8] = out[0..MAX_CONTROL_MESSAGE]
+        let attached = match self.client.attach(message, surface, buffer, @whole)
+            Ok(a) => a
+            Err(_) => return false
+        let _ = self.channel.send(out[0..attached.frame_len()])
+        match self.client.commit(out[0..MAX_CONTROL_MESSAGE], surface)
+            Ok(n) =>
+                let _ = self.channel.send(out[0..n])
+                true
+            Err(_) =>
+                let _ = self.client.detach(surface)
+                false
+
+# A buffer prismd granted, mapped; None when the grant is not one.
+pub fn map_grant(grant: @CreateBuffer) -> Option<Mapped>
+    let rows: i64 = grant.stride as i64 * grant.height as i64
+    if grant.bytes as i64 < rows or grant.handle == 0
+        return None
+    let shm: Shm = match Shm.from_handle(grant.handle as i64, grant.bytes as i64)
+        Ok(s) => s
+        Err(_) => return None
+    let pixels: Span<u8> = match shm.map()
+        Ok(m) => m
+        Err(_) => return None
+    Some(Mapped { id: grant.buffer, stride: grant.stride as i64, shm: shm, pixels: pixels })
+
+# Give back every buffer in `buffers`.
+pub fn revoke_all(buffers: @&Vec<Mapped>)
+    for i in 0..buffers.len()
+        var mapped: Mapped = buffers.get(i)
+        let _ = mapped.shm.revoke()
+    buffers.clear()
+
+# `width` by `height` tight rows into `target`'s strided ones.
+fn copy_rows(pixels: Span<u8>, target: Mapped, width: i64, height: i64)
+    let row: i64 = width * BYTES_PER_PIXEL
+    for y in 0..height
+        let to: i64 = y * target.stride
+        if to + row > target.pixels.len or (y + 1) * row > pixels.len
+            return
+        let _ = target.pixels.slice(to, to + row).copy_from(pixels.slice(y * row, (y + 1) * row))

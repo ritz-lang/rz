@@ -1,0 +1,212 @@
+# wmd/frames: the frame round a floating toplevel (its rects for a fixed
+# size), its title, and the close button's policy: a close click asks the
+# client to close, an unanswered close offers the force-quit, and taking it
+# asks the session to `force-quit` the client.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import api.display_protocol { SurfaceRef }
+import broker.request { ControlRequest }
+import types.rect { Rect }
+import wm.closing { CLOSE_ACK_TIMEOUT_MS }
+import wmd.frames { CloseStep, FrameRects, Frames, framed_float }
+
+const STRIP_H: i64 = 30
+const CALC_PID: u32 = 40
+const CALC_SURFACE: u32 = 1
+const STRIP: u32 = 7
+
+fn calc() -> SurfaceRef
+    SurfaceRef { client: CALC_PID, surface: CALC_SURFACE }
+
+fn framed_calc() -> Frames
+    var frames: Frames = Frames.new()
+    frames.add(calc(), STRIP)
+    frames
+
+[[test_helper]]
+fn asked(step: CloseStep) -> SurfaceRef
+    match step
+        Ask(window) => window
+        _ =>
+            assert false, "a RequestClose"
+            SurfaceRef { client: 0, surface: 0 }
+
+[[test_helper]]
+fn is_offer(step: CloseStep) -> bool
+    match step
+        Offer => true
+        _ => false
+
+[[test]]
+fn test_framed_float_centres_the_strip_and_client_together() -> i32
+    let area: Rect = Rect.new(0, 0, 1600, 900)
+    let client: Rect = Rect.new(664, 272, 272, 356)
+    let rects: FrameRects = framed_float(client, area, STRIP_H, 0)
+    assert rects.strip.x == 664 and rects.strip.width == 272, "the strip spans the client"
+    assert rects.strip.height as i64 == STRIP_H, "one strip tall"
+    assert rects.strip.y == 257, "the frame, 386 tall, is centred: (900 - 386) / 2"
+    assert rects.client.y == 287, "the client sits under its strip"
+    assert rects.client.x == 664, "and keeps its column"
+    assert rects.client.width == 272 and rects.client.height == 356, "at exactly its fixed size"
+    0
+
+[[test]]
+fn test_framed_float_taller_than_the_screen_starts_at_its_top() -> i32
+    let area: Rect = Rect.new(0, 0, 800, 300)
+    let client: Rect = Rect.new(100, 0, 200, 300)
+    let rects: FrameRects = framed_float(client, area, STRIP_H, 0)
+    assert rects.strip.y == 0, "the strip stays on the screen"
+    assert rects.client.y == 30, "the client under it, its bottom past the edge"
+    assert rects.client.height == 300, "still its fixed size"
+    0
+
+[[test]]
+fn test_framed_float_widens_the_strip_to_its_title_and_centres_the_client_under_it() -> i32
+    let area: Rect = Rect.new(0, 0, 1600, 900)
+    let client: Rect = Rect.new(750, 347, 100, 205)
+    let rects: FrameRects = framed_float(client, area, STRIP_H, 160)
+    assert rects.strip.width == 160, "as wide as its title needs"
+    assert rects.strip.x == 720, "the column, 160 wide, centred: (1600 - 160) / 2"
+    assert rects.client.x == 750, "the client centred under the strip"
+    assert rects.client.width == 100 and rects.client.height == 205, "at exactly its fixed size"
+    assert rects.strip.y == 332 and rects.client.y == 362, "the column, 235 tall, centred"
+    let narrow: FrameRects = framed_float(client, area, STRIP_H, 60)
+    assert narrow.strip.width == 100 and narrow.strip.x == 750, "never narrower than the client"
+    0
+
+[[test]]
+fn test_frames_title_is_kept_before_and_after_the_window_is_framed() -> i32
+    var frames: Frames = Frames.new()
+    assert frames.titled(calc(), "calc").is_none(), "no strip to retitle yet"
+    frames.add(calc(), STRIP)
+    match frames.title(calc())
+        Some(t) =>
+            assert t.eq("calc"), "the title heard before the frame"
+        None =>
+            assert false, "a title"
+    match frames.titled(calc(), "Calculator")
+        Some(strip) =>
+            assert strip == STRIP, "the strip to retitle"
+        None =>
+            assert false, "the framed window's strip"
+    match frames.title(calc())
+        Some(t) =>
+            assert t.eq("Calculator"), "the newer title"
+        None =>
+            assert false, "a title"
+    0
+
+[[test]]
+fn test_frames_name_a_window_by_its_strip_and_back() -> i32
+    let frames: Frames = framed_calc()
+    match frames.window_of(STRIP)
+        Some(w) =>
+            assert w.client == CALC_PID and w.surface == CALC_SURFACE, "calc"
+        None =>
+            assert false, "the strip's window"
+    assert frames.window_of(STRIP + 1).is_none(), "no other strip"
+    match frames.strip_of(calc())
+        Some(s) =>
+            assert s == STRIP, "calc's strip"
+        None =>
+            assert false, "framed"
+    let other: SurfaceRef = SurfaceRef { client: CALC_PID + 1, surface: CALC_SURFACE }
+    assert frames.strip_of(other).is_none(), "the same id of another client is not framed"
+    let all: Vec<SurfaceRef> = frames.windows()
+    assert all.len() == 1, "one framed window"
+    assert all.get(0).client == CALC_PID, "calc's"
+    0
+
+[[test]]
+fn test_frames_close_click_asks_the_client_to_close() -> i32
+    var frames: Frames = framed_calc()
+    let window: SurfaceRef = asked(frames.close(STRIP, 100))
+    assert window.client == CALC_PID and window.surface == CALC_SURFACE, "RequestClose for calc"
+    assert frames.force_quit(STRIP).is_none(), "no force-quit before one is offered"
+    0
+
+[[test]]
+fn test_frames_close_of_an_unknown_strip_does_nothing() -> i32
+    var frames: Frames = framed_calc()
+    match frames.close(STRIP + 1, 0)
+        Unframed => pass
+        _ =>
+            assert false, "no window has that strip"
+    0
+
+[[test]]
+fn test_frames_unanswered_close_offers_the_force_quit_after_the_timeout() -> i32
+    var frames: Frames = framed_calc()
+    let _ = asked(frames.close(STRIP, 100))
+    let early: Vec<u32> = frames.hung(100 + CLOSE_ACK_TIMEOUT_MS - 1)
+    assert early.len() == 0, "nothing offered before the timeout"
+    let hung: Vec<u32> = frames.hung(100 + CLOSE_ACK_TIMEOUT_MS)
+    assert hung.len() == 1, "one offer"
+    assert hung.get(0) == STRIP, "on calc's strip"
+    let again: Vec<u32> = frames.hung(100 + 10 * CLOSE_ACK_TIMEOUT_MS)
+    assert again.len() == 0, "offered once"
+    0
+
+[[test]]
+fn test_frames_force_quit_click_asks_the_session_to_force_quit_the_client() -> i32
+    var frames: Frames = framed_calc()
+    let _ = asked(frames.close(STRIP, 0))
+    let _ = frames.hung(CLOSE_ACK_TIMEOUT_MS)
+    match frames.force_quit(STRIP)
+        Some(request) =>
+            match request.force_quit_target()
+                Some(pid) =>
+                    assert pid == CALC_PID as i32, "calc's pid"
+                None =>
+                    assert false, "a force-quit"
+            assert request.encode().as_view().eq("force-quit 40"), "the control line"
+        None =>
+            assert false, "the offer was taken"
+    0
+
+[[test]]
+fn test_frames_acked_close_is_never_offered_by_the_clock() -> i32
+    var frames: Frames = framed_calc()
+    let _ = asked(frames.close(STRIP, 0))
+    frames.acked(calc())
+    assert frames.hung(600000).len() == 0, "a prompt is not a hang"
+    assert frames.force_quit(STRIP).is_none(), "nothing offered"
+    0
+
+[[test]]
+fn test_frames_second_close_at_a_prompt_offers_the_force_quit() -> i32
+    var frames: Frames = framed_calc()
+    let _ = asked(frames.close(STRIP, 0))
+    frames.acked(calc())
+    assert is_offer(frames.close(STRIP, 5000)), "the offer, not a second RequestClose"
+    assert frames.force_quit(STRIP).is_some(), "offered"
+    0
+
+[[test]]
+fn test_frames_gone_drops_the_frame_and_its_pending_close() -> i32
+    var frames: Frames = framed_calc()
+    let _ = asked(frames.close(STRIP, 0))
+    match frames.gone(calc())
+        Some(strip) =>
+            assert strip == STRIP, "the strip to take down"
+        None =>
+            assert false, "calc was framed"
+    assert frames.count() == 0, "no frames"
+    assert frames.hung(60000).len() == 0, "a window that went has nothing to force-quit"
+    assert frames.title(calc()).is_none(), "its title forgotten"
+    assert frames.gone(calc()).is_none(), "gone once"
+    0
+
+[[test]]
+fn test_frames_gone_forgets_the_close_its_client_answered() -> i32
+    var frames: Frames = framed_calc()
+    let _ = asked(frames.close(STRIP, 0))
+    frames.acked(calc())
+    let _ = frames.gone(calc())
+    frames.add(calc(), STRIP)
+    let again: SurfaceRef = asked(frames.close(STRIP, 1000))
+    assert again.client == CALC_PID, "a new frame's first click asks, it offers nothing"
+    0

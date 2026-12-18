@@ -1,0 +1,193 @@
+# wmd/frames: the frames prism-wm draws round the toplevels it floats, and
+# what their close buttons do.
+#
+# A framed window is a column: its title strip, a surface of the WM's own
+# (wm/chrome), directly above its client. The column is what floats centred,
+# so the client keeps exactly its fixed size. A click on the close button
+# asks the client to close (RequestClose); a close it leaves unanswered for
+# CLOSE_ACK_TIMEOUT_MS, or a second click while it is at its prompt, turns
+# the button into force-quit (wm/closing), whose click asks the session to
+# `force-quit` the client. The frame goes when the client's toplevel does.
+#
+# The WM's strip surfaces are unique among its own ids, so a strip names its
+# window here, and keys the window's pending close.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import api.display_protocol { SurfaceRef }
+import broker.request { ControlRequest }
+import types.rect { Rect }
+import wm.closing { CloseOffer, Closing }
+
+# Where a floating window's strip and client go.
+pub struct FrameRects
+    strip: Rect
+    client: Rect
+
+# What a click on a window's close button does.
+pub enum CloseStep
+    Ask(SurfaceRef)             # send RequestClose for the window
+    Offer                       # the window is at its prompt: offer the force-quit
+    Unframed                    # no window has that strip
+
+struct Window
+    window: SurfaceRef
+    strip: u32                  # the WM's surface its strip is drawn on
+    offered: bool               # its force-quit is offered
+
+struct Titled
+    window: SurfaceRef
+    title: String
+
+# The framed windows, the titles heard for every toplevel, and the closes
+# awaiting an answer.
+pub struct Frames
+    windows: Vec<Window>
+    titles: Vec<Titled>
+    closing: Closing
+
+# The frame of a client the layout floats at `client` in the screen `area`:
+# a strip `strip_height` tall over the client, the two centred on the screen
+# as one column. The strip is as wide as the client, or `strip_width` when
+# its title and button need more, the client centred under it; the client
+# keeps exactly its size. A column taller or wider than the screen starts
+# at its top or left.
+pub fn framed_float(client: Rect, area: Rect, strip_height: i64, strip_width: i64) -> FrameRects
+    let width: i64 = if strip_width > client.width as i64 then strip_width else client.width as i64
+    let column: i64 = client.height as i64 + strip_height
+    let left: i64 = area.x as i64 + centring(area.width as i64, width)
+    let top: i64 = area.y as i64 + centring(area.height as i64, column)
+    let client_x: i64 = left + (width - client.width as i64) / 2
+    FrameRects {
+        strip: Rect.new(left as i32, top as i32, width as u32, strip_height as u32),
+        client: Rect.new(client_x as i32, (top + strip_height) as i32, client.width, client.height),
+    }
+
+# The offset that centres `length` in `room`; 0 when it does not fit.
+fn centring(room: i64, length: i64) -> i64
+    if room > length then (room - length) / 2 else 0
+
+impl Frames
+    pub fn new() -> Frames
+        Frames {
+            windows: vec_new<Window>(),
+            titles: vec_new<Titled>(),
+            closing: Closing.new(),
+        }
+
+    # `window` is titled `title`. The strip to retitle when it is framed,
+    # else None.
+    pub fn titled(self: @&Frames, window: SurfaceRef, title: StrView) -> Option<u32>
+        match self.title_index(window)
+            Some(i) => self.titles[i].title = String.from(title)
+            None => self.titles.push(Titled { window: window, title: String.from(title) })
+        self.strip_of(window)
+
+    # The title last heard for `window`, or None.
+    pub fn title(self: @Frames, window: SurfaceRef) -> Option<StrView>
+        let i: i64 = self.title_index(window)?
+        Some(self.titles[i].title.as_view())
+
+    # Frame `window` with its strip drawn on the WM's surface `strip`.
+    pub fn add(self: @&Frames, window: SurfaceRef, strip: u32)
+        self.windows.push(Window { window: window, strip: strip, offered: false })
+
+    # How many windows are framed.
+    pub fn count(self: @Frames) -> i64
+        self.windows.len()
+
+    # Every framed window, in the order framed.
+    pub fn windows(self: @Frames) -> Vec<SurfaceRef>
+        var out: Vec<SurfaceRef> = vec_new<SurfaceRef>()
+        for framed in self.windows
+            out.push(framed.window)
+        out
+
+    # The strip framing `window`, or None when it has no frame.
+    pub fn strip_of(self: @Frames, window: SurfaceRef) -> Option<u32>
+        let i: i64 = self.window_index(window)?
+        Some(self.windows.get(i).strip)
+
+    # The window `strip` frames, or None when it frames none.
+    pub fn window_of(self: @Frames, strip: u32) -> Option<SurfaceRef>
+        let i: i64 = self.strip_index(strip)?
+        Some(self.windows.get(i).window)
+
+    # The close button on `strip` was clicked at `now_ms`.
+    pub fn close(self: @&Frames, strip: u32, now_ms: i64) -> CloseStep
+        let i: i64 = match self.strip_index(strip)
+            Some(found) => found
+            None => return CloseStep.Unframed
+        match self.closing.request(strip, now_ms)
+            CloseOffer.Nothing => CloseStep.Ask(self.windows.get(i).window)
+            CloseOffer.ForceQuit =>
+                self.offer(i)
+                CloseStep.Offer
+
+    # The force-quit button on `strip` was clicked: the request that ends
+    # the window's client, or None when no force-quit is offered there.
+    pub fn force_quit(self: @Frames, strip: u32) -> Option<ControlRequest>
+        let i: i64 = self.strip_index(strip)?
+        let framed: Window = self.windows.get(i)
+        if not framed.offered
+            return None
+        Some(ControlRequest.ForceQuit { pid: framed.window.client as i32 })
+
+    # `window`'s client answered its close (CloseAcked).
+    pub fn acked(self: @&Frames, window: SurfaceRef)
+        match self.strip_of(window)
+            Some(strip) => self.closing.acked(strip)
+            None => pass
+
+    # The strips whose close has gone unanswered for CLOSE_ACK_TIMEOUT_MS at
+    # `now_ms`, each once: the ones to turn into force-quit.
+    pub fn hung(self: @&Frames, now_ms: i64) -> Vec<u32>
+        let expired: Vec<u32> = self.closing.expired(now_ms)
+        var offered: Vec<u32> = vec_new<u32>()
+        for strip in expired
+            match self.strip_index(strip)
+                Some(i) =>
+                    self.offer(i)
+                    offered.push(strip)
+                None => pass
+        offered
+
+    # `window` went: forget it and its title. The strip to take down, or
+    # None when it had no frame.
+    pub fn gone(self: @&Frames, window: SurfaceRef) -> Option<u32>
+        match self.title_index(window)
+            Some(t) => self.titles.remove_at(t)
+            None => pass
+        let i: i64 = self.window_index(window)?
+        let framed: Window = self.windows.remove(i)
+        self.closing.gone(framed.strip)
+        Some(framed.strip)
+
+    fn offer(self: @&Frames, i: i64)
+        var framed: Window = self.windows.get(i)
+        framed.offered = true
+        self.windows.set(i, framed)
+
+    fn window_index(self: @Frames, window: SurfaceRef) -> Option<i64>
+        for i in 0..self.windows.len()
+            if same(self.windows.get(i).window, window)
+                return Some(i)
+        None
+
+    fn strip_index(self: @Frames, strip: u32) -> Option<i64>
+        for i in 0..self.windows.len()
+            if self.windows.get(i).strip == strip
+                return Some(i)
+        None
+
+    fn title_index(self: @Frames, window: SurfaceRef) -> Option<i64>
+        for i in 0..self.titles.len()
+            if same(self.titles[i].window, window)
+                return Some(i)
+        None
+
+fn same(a: SurfaceRef, b: SurfaceRef) -> bool
+    a.client == b.client and a.surface == b.surface

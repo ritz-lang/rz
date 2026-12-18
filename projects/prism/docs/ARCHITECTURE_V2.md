@@ -229,6 +229,8 @@ ToplevelHint { client, surface, min, preferred, max }   # to the WM only
 CloseAcked { client, surface }      # to the WM only: the owner answered its Close
 PaneMapped { client, surface }      # to the WM only
 PaneGone { client, surface }        # to the WM only
+ToplevelTitle { client, surface, title }   # to the WM only: at creation and each SetTitle
+ToplevelGone { client, surface }    # to the WM only: a toplevel, not a pane, went
 DisplayChanged { width, height }    # to the WM, on connect and each mode change
 SessionState { attached: bool }     # to displays that care
 ```
@@ -388,13 +390,36 @@ and the pane joins the tree, beside or below the focus, when its surface
 arrives; a desktop chord sends `SwitchTo` before the new desktop's panes.
 prismd forwards each toplevel's `SetSizeHint` as `ToplevelHint`; a fixed
 hint floats the window, a pane through the Desk and any other toplevel
-through `wmd/placer.ritz`. `` Alt+` `` shows the launcher
+through `wmd/placer.ritz`, framed (Chrome, below). `` Alt+` `` shows the launcher
 (`wm/launcher.ritz`) on a surface of the WM's own; the row chosen there
 goes to the session as `launch <id>`, `open <path>` or `run <line>`
 (`wmd/launch.ritz`). Every one of these
 messages is the WM's alone: prismd refuses it from any other connection.
 `Alt+V` (resize mode) and `Alt+Shift+Q` (log out) reach the WM and do
 nothing in this session yet.
+
+### Chrome
+
+The WM draws each floating window's chrome itself, so a hung client still
+has a working close button and a client that links no Iris still gets a
+title; prismd learns no text. prismd tells the WM each toplevel's title
+(`ToplevelTitle`, from `CreateSurface` and each `SetTitle`, replayed to a
+WM that connects late) and when a toplevel other than a pane goes
+(`ToplevelGone`). For a window it floats, the WM (`wmd/frames.ritz`) makes
+a title strip: an Iris app (`wm/chrome.ritz`: the title, truncated to fit,
+and a close button) on a surface of the WM's own, `Place`d directly above
+the client and as wide. The strip and the client float as one column,
+centred, and the client keeps exactly its fixed size. The ring round the
+window is a `SetFrame`, which prismd paints: the focus colour while the WM
+last gave the window the keyboard (it floats with it, and a press on its
+strip gives it back), muted once the Desk focuses a pane. The strip's
+pointer samples reach the WM as any client's do; a click on the close
+button sends `RequestClose`. A close left unanswered for
+`CLOSE_ACK_TIMEOUT_MS`, or a second click while the client is at its own
+prompt (it acked), turns the button into **Force quit**
+(`wm/closing.ritz`), whose click sends `force-quit <pid>`. The strip goes
+with the client's surface. Panes are framed by their tiles, which the
+terminal draws.
 
 ### Closing a window
 

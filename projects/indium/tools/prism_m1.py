@@ -22,15 +22,23 @@ the framebuffer, not by trusting a process's word.
           names the screen's size.
   LAUNCHER Alt+` puts the launcher up; `calc` and Enter ask the session
           for `launch calc` and take the launcher down.
-  FLOAT   calc's toplevel told its fixed size hint: prism-wm floats it,
-          prismd places it centred on the screen, and calc is configured
-          at exactly the size it fixed.
+  FLOAT   calc's toplevel told its fixed size hint: prism-wm floats it
+          framed, its title strip directly above it, prismd places it so
+          the strip and calc are centred on the screen as one column, and
+          calc is configured at exactly the size it fixed.
   CALC    12*3 and Enter in calc's window show 36.
   CLICK   the virtio tablet clicks C, 1, 2, ×, 3 and = at their buttons'
           centres (calc's placed rect and lib/view.ritz's grid, CalcPad):
           calc says each number, then 36.
   FOCUS   a click on the terminal beside calc takes the keyboard there:
           `echo clicked` shows in the terminal and calc says nothing.
+  TITLE   prism-wm frames calc: its title strip, directly above calc,
+          reads `Calculator` on the screen.
+  CLOSE   a click on the strip's close button (where prism-wm says it
+          is) asks calc to close: calc exits and the session reaps it,
+          prism-wm takes the strip down, and neither calc nor its strip
+          is on the screen any more.
+  BACK    `echo closed` typed next shows in the terminal.
   VIEW    (first, from the shell's prompt) the shell asks the session to
           `open /share/imgview/gatea.png`, the request prism-open sends:
           the registry's image viewer shows the PNG (its pixels, counted
@@ -416,6 +424,11 @@ _CONNECTION = re.compile(r"prismd: connection (\d+) for pid (\d+)")
 _WM_UP = re.compile(r"prism-wm: up on a (\d+)x(\d+) screen")
 _FLOATS = re.compile(r"prism-wm: floats surface (\d+) of (\d+) at (-?\d+),(-?\d+) (\d+)x(\d+)")
 _PLACED = re.compile(r"prismd: placed surface (\d+) of (\d+) at (-?\d+),(-?\d+) (\d+)x(\d+)")
+# prism-wm's frame round a floated toplevel: its title and its strip's rect,
+# and where the strip's close button is on the screen.
+_FRAMES = re.compile(
+    r'prism-wm: frames surface (\d+) of (\d+) "(.*)" with strip (\d+) at (-?\d+),(-?\d+) (\d+)x(\d+)')
+_CLOSES_AT = re.compile(r"prism-wm: surface (\d+) of (\d+) closes at (-?\d+),(-?\d+)")
 _CALC_WINDOW = re.compile(r"calc: window (\d+)x(\d+), fixed (\d+)x(\d+)")
 # The launcher's keys and lines, and calc's.
 LAUNCHER_CHORD = "alt-grave_accent"
@@ -588,14 +601,35 @@ def files_listed(text: str, query: str) -> int | None:
     return counts[-1] if counts else None
 
 
+def frame_of(text: str, surface: tuple[str, str]) -> tuple[str, tuple[int, int, int, int]] | None:
+    """The title and strip rect of prism-wm's last frame round `surface`
+    (surface, client), or None."""
+    found = [m for m in _FRAMES.finditer(text) if m.groups()[:2] == surface]
+    if not found:
+        return None
+    m = found[-1]
+    return m.group(3), tuple(int(g) for g in m.groups()[4:])
+
+
+def close_button(text: str, surface: tuple[str, str]) -> tuple[int, int] | None:
+    """Where prism-wm last said `surface`'s close button is, or None."""
+    found = [m for m in _CLOSES_AT.finditer(text) if m.groups()[:2] == surface]
+    return (int(found[-1].group(3)), int(found[-1].group(4))) if found else None
+
+
 def float_verdict(screen: tuple[int, int], text: str) -> tuple[bool, str] | None:
-    """Whether calc's window floats centred on `screen` at the size it
-    fixed, `text` being the serial log since the launch. None while the
-    lines are still coming: the float, prismd's place, and calc's report of
-    a window the size of that place."""
+    """Whether calc's window floats framed at the size it fixed, its strip
+    directly above it and the two centred on `screen` as one column, `text`
+    being the serial log since the launch. None while the lines are still
+    coming: the float, its frame, prismd's place, and calc's report of a
+    window the size of that place."""
     floats = _FLOATS.search(text)
     if floats is None:
         return None
+    framed = frame_of(text, floats.groups()[:2])
+    if framed is None:
+        return None
+    _title, (sx, sy, sw_strip, sh_strip) = framed
     placed = next((m for m in _PLACED.finditer(text) if m.groups()[:2] == floats.groups()[:2]), None)
     if placed is None:
         return None
@@ -612,11 +646,26 @@ def float_verdict(screen: tuple[int, int], text: str) -> tuple[bool, str] | None
         return False, f"prism-wm floated {floats.group(0)!r} but prismd {placed.group(0)!r}"
     if fixed != (w, h):
         return False, f"calc fixed {fixed[0]}x{fixed[1]} but was given {w}x{h}"
+    if sw_strip < w or x != sx + (sw_strip - w) // 2 or sy + sh_strip != y:
+        return False, f"the strip at {sx},{sy} {sw_strip}x{sh_strip} is not directly above calc at {x},{y} {w}x{h}"
     sw, sh = screen
-    want = ((sw - w) // 2, (sh - h) // 2)
-    if (x, y) != want:
-        return False, f"placed at {x},{y}, not centred at {want[0]},{want[1]} on {sw}x{sh}"
-    return True, f"calc floats at {x},{y} {w}x{h}, its fixed size, centred on {sw}x{sh}"
+    want = ((sw - sw_strip) // 2, max((sh - h - sh_strip) // 2, 0))
+    if (sx, sy) != want:
+        return False, f"framed at {sx},{sy}, not at {want[0]},{want[1]}: the column centred on {sw}x{sh}"
+    return True, (f"calc floats at {x},{y} {w}x{h}, its fixed size, under its {sh_strip}-pixel strip, "
+                  f"the column centred on {sw}x{sh}")
+
+
+def terminal_rect(text: str, screen: tuple[int, int]) -> tuple[int, int, int, int]:
+    """Where the terminal pane prism-wm last focused is: prismd's last place
+    of it, or the whole screen before it placed one. Calc and its strip are
+    not panes, so they are never it."""
+    shown = last_shown(text)
+    if shown is None or shown.focus is None:
+        return (0, 0, screen[0], screen[1])
+    surface, client = shown.focus
+    placed = placed_rect(text, (str(surface), str(client)))
+    return placed if placed is not None else (0, 0, screen[0], screen[1])
 
 
 def placed_rect(text: str, surface: tuple[str, str] | None = None) -> tuple[int, int, int, int] | None:
@@ -1554,17 +1603,22 @@ def selftest() -> int:
     if wm_screen(up) != (1600, 900) or wm_screen("") is not None:
         print(f"FAIL: selftest wm screen {wm_screen(up)}")
         return EXIT_FAIL
-    floated = ("prism-wm: floats surface 1 of 40 at 664,272 272x356\n"
-               "prismd: placed surface 1 of 40 at 664,272 272x356\n")
+    floated = ("prism-wm: floats surface 1 of 40 at 664,287 272x356\n"
+               'prism-wm: frames surface 1 of 40 "Calculator" with strip 3 at 664,257 272x30\n'
+               "prismd: placed surface 1 of 40 at 664,287 272x356\n")
     first = "calc: window 320x400, fixed 272x356\n"
     given = "calc: window 272x356, fixed 272x356\n"
     float_cases = [
-        (floated + first + given, True),                      # centred at its fixed size
+        (floated + first + given, True),                      # the column centred at its fixed size
         (first + floated, None),                               # not configured to the place yet
-        (floated.replace("664,272", "0,0") + given, False),   # placed, not centred
+        (floated.replace("664,287", "0,0") + given, False),   # placed, not under its strip
+        (floated.replace("664,287", "664,272").replace("664,257", "664,242") + given, False),  # calc centred alone
         (floated.replace("272x356", "300x356") + given.replace("272x356, fixed", "300x356, fixed"), False),
-        (floated.replace("prismd: placed surface 1 of 40 at 664,272", "prismd: placed surface 1 of 40 at 660,272"), None),
+        (floated.replace("prismd: placed surface 1 of 40 at 664,287", "prismd: placed surface 1 of 40 at 660,287"), None),
         ("prismd: placed surface 1 of 12 at 0,0 1600x900\n" + floated + given, True),   # a pane placed first
+        (floated.replace("frames surface 1", "frames surface 2") + given, None),       # not framed yet
+        (floated.replace("664,257 272x30", "644,257 312x30") + given, True),         # a strip wider than calc
+        (floated.replace("664,257 272x30", "664,257 312x30") + given, False),        # calc not centred under it
         ("", None),
     ]
     for text, want in float_cases:
@@ -1572,12 +1626,27 @@ def selftest() -> int:
         if (got[0] if got else None) != want:
             print(f"FAIL: selftest float verdict {text!r}: got {got}, want {want}")
             return EXIT_FAIL
-    if placed_rect(floated) != (664, 272, 272, 356) or placed_rect("") is not None:
+    if placed_rect(floated) != (664, 287, 272, 356) or placed_rect("") is not None:
         print(f"FAIL: selftest placed rect {placed_rect(floated)}")
         return EXIT_FAIL
     pane_after = floated + "prismd: placed surface 1 of 12 at 0,0 800x900\n"
-    if placed_rect(pane_after, ("1", "40")) != (664, 272, 272, 356):
+    beside = ("prism-wm: desktop 1 tiled, 1 panes, focus 1 of 11\n"
+              "prismd: placed surface 1 of 11 at 0,0 1600x900\n" + floated
+              + "prismd: placed surface 2 of 12 at 664,257 272x30\n")
+    if terminal_rect(beside, (1600, 900)) != (0, 0, 1600, 900) \
+            or terminal_rect(floated, (1600, 900)) != (0, 0, 1600, 900):
+        print(f"FAIL: selftest the terminal beside calc and its strip {terminal_rect(beside, (1600, 900))}")
+        return EXIT_FAIL
+    if placed_rect(pane_after, ("1", "40")) != (664, 287, 272, 356):
         print(f"FAIL: selftest placed rect of calc behind a pane's {placed_rect(pane_after, ('1', '40'))}")
+        return EXIT_FAIL
+    framed_log = floated + "prism-wm: surface 1 of 40 closes at 921,272\n"
+    if frame_of(framed_log, ("1", "40")) != ("Calculator", (664, 257, 272, 30)) \
+            or frame_of(framed_log, ("1", "12")) is not None:
+        print(f"FAIL: selftest frame of calc {frame_of(framed_log, ('1', '40'))}")
+        return EXIT_FAIL
+    if close_button(framed_log, ("1", "40")) != (921, 272) or close_button(floated, ("1", "40")) is not None:
+        print(f"FAIL: selftest close button {close_button(framed_log, ('1', '40'))}")
         return EXIT_FAIL
     pad = CalcPad(4, 5, tuple("C CE ⌫ ÷ 7 8 9 × 4 5 6 − 1 2 3 + ± 0 . =".split()), 4.0, 8.0, 25.0)
     calc_at = (664, 272, 272, 356)
@@ -2502,7 +2571,9 @@ def _launch_calc(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
         print(f"FAIL: CALC the screen shows nothing drawn at calc's place {rect}")
         return False
     print("CALC 12*3 and Enter in calc's window show 36, drawn where prismd placed it")
-    return _click_calc(state, qmp, screen, rect) and _click_terminal(state, qmp, screen, rect, floated)
+    return (_click_calc(state, qmp, screen, rect)
+            and _click_terminal(state, qmp, screen, rect, floated)
+            and _close_calc(state, qmp, screen, rect, floated))
 
 
 def click(qmp: fbcon_screen.Qmp, screen: tuple[int, int], at: tuple[int, int]) -> None:
@@ -2537,12 +2608,12 @@ def _click_terminal(state: Watch, qmp: fbcon_screen.Qmp, screen: tuple[int, int]
     """FOCUS: a click on the terminal beside calc takes the keyboard there:
     `echo clicked` shows in the terminal and no key reaches calc."""
     text = _serial(state.serial_path)
-    calc_surface = floated.groups()[:2] if floated else None
-    others = [g for g in _PLACED.findall(text) if tuple(g[:2]) != calc_surface]
-    terminal = tuple(int(g) for g in others[-1][2:]) if others else (0, 0, screen[0], screen[1])
-    at = outside_point(screen, terminal, rect)
+    terminal = terminal_rect(text, screen)
+    framed = frame_of(text, floated.groups()[:2]) if floated else None
+    window = rect if framed is None else (rect[0], framed[1][1], rect[2], rect[3] + framed[1][3])
+    at = outside_point(screen, terminal, window)
     if at is None:
-        print(f"FAIL: FOCUS no point of the terminal at {terminal} is clear of calc at {rect}")
+        print(f"FAIL: FOCUS no point of the terminal at {terminal} is clear of calc's window at {window}")
         return False
     since = len(text)
     click(qmp, screen, at)
@@ -2556,6 +2627,97 @@ def _click_terminal(state: Watch, qmp: fbcon_screen.Qmp, screen: tuple[int, int]
         print(f"FAIL: FOCUS keys typed after the click on the terminal reached calc: {stray}")
         return False
     print(f"FOCUS a click at {at[0]},{at[1]} focused the terminal: echo clicked shows there, calc heard nothing")
+    return True
+
+
+# What calc's frame shows, the line BACK types into the terminal after the
+# close, and what that line prints.
+CALC_TITLE = "Calculator"
+CLOSED_COMMAND = "echo closed"
+CLOSED_TEXT = "closed"
+
+
+def strip_lines(frame: "Frame", strip: tuple[int, int, int, int]) -> list[str]:
+    """The text a title strip at `strip` reads as: one row of the session's
+    face at every origin in the strip a cell could start at, as Iris lays
+    the title out by its own metrics, not on the terminal's grid."""
+    large_at, faces = _faces()
+    face = faces["LARGE" if frame.width > large_at else "SMALL"]
+    fw, fh, _ = face
+    x, y, w, h = strip
+    cols = max(w // fw, 1)
+    lines = []
+    for oy in range(y, y + max(h - fh, 0) + 1):
+        for ox in range(x, x + fw):
+            lines += prism_session.decode(frame.width, frame.height, frame.rgb, face,
+                                          origin=(ox, oy), cols=cols, rows=1)
+    return lines
+
+
+def strip_reads(frame: "Frame", strip: tuple[int, int, int, int], title: str) -> bool:
+    """Whether the strip at `strip` shows `title`."""
+    return any(title in line for line in strip_lines(frame, strip))
+
+
+def _close_calc(state: Watch, qmp: fbcon_screen.Qmp, screen: tuple[int, int],
+                rect: tuple[int, int, int, int], floated: re.Match | None) -> bool:
+    """TITLE, CLOSE and BACK: calc's strip reads its title; its close
+    button ends calc and takes the frame away; the terminal has the keys."""
+    if floated is None:
+        print("FAIL: TITLE prism-wm never floated calc")
+        return False
+    surface = floated.groups()[:2]
+    text = _serial(state.serial_path)
+    framed = frame_of(text, surface)
+    at = close_button(text, surface)
+    if framed is None or at is None:
+        print(f"FAIL: TITLE prism-wm never framed calc's surface {surface[0]} of {surface[1]}")
+        return False
+    title, strip = framed
+    if title != CALC_TITLE:
+        print(f"FAIL: TITLE prism-wm framed calc as {title!r}, not {CALC_TITLE!r}")
+        return False
+    shown = state.wait_frame(qmp, f"calc's strip reading {CALC_TITLE}",
+                             lambda f: strip_reads(f, strip, CALC_TITLE))
+    if shown is None:
+        return False
+    print(f"TITLE calc's strip at {strip[0]},{strip[1]} {strip[2]}x{strip[3]} reads {CALC_TITLE}")
+    since = len(text)
+    click(qmp, screen, at)
+    asked = f"prism-wm: asked surface {surface[0]} of {surface[1]} to close"
+    exited = f"session: pid {surface[1]} exited"
+    went = f"prism-wm: surface {surface[0]} of {surface[1]} went, its frame with it"
+    for line in (asked, exited, went):
+        if not _wait_line(state, qmp, line, since):
+            print(f"FAIL: CLOSE the click at {at[0]},{at[1]} never led to {line!r}")
+            return False
+    column = (strip[0], strip[1], strip[2], strip[3] + rect[3])
+    gone = state.wait_frame(
+        qmp, "calc and its strip off the screen",
+        lambda f: not strip_reads(f, strip, CALC_TITLE)
+        and not drawn_like(f, shown, column))
+    if gone is None:
+        return False
+    print(f"CLOSE the close button at {at[0]},{at[1]} closed calc: the session reaped pid "
+          f"{surface[1]}, and its frame left the screen")
+    state.send(qmp, type_keys(CLOSED_COMMAND) + " ret")
+    if state.wait_screen(qmp, "echo closed typed into the terminal after the close",
+                         lambda s: s.has(CLOSED_TEXT) and s.prompt_ready()) is None:
+        return False
+    print("BACK echo closed shows in the terminal: the keyboard is the terminal's again")
+    return True
+
+
+def drawn_like(now: "Frame", before: "Frame", rect: tuple[int, int, int, int]) -> bool:
+    """Whether `rect` shows the same pixels in `now` as in `before`."""
+    x0, y0, w, h = rect
+    x0, y0 = max(x0, 0), max(y0, 0)
+    x1, y1 = min(x0 + w, now.width), min(y0 + h, now.height)
+    for y in range(y0, y1):
+        a = (y * now.width + x0) * 3
+        b = (y * now.width + x1) * 3
+        if now.rgb[a:b] != before.rgb[a:b]:
+            return False
     return True
 
 
