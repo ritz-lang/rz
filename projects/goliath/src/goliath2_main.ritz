@@ -9,12 +9,18 @@
 #     goliath2 rollback IMAGE [IMAGE]
 #     goliath2 cat IMAGE PATH
 #     goliath2 export-g1 IMAGE G1_IMAGE --size N[K|M|G]
+#     goliath2 salvage list IMAGE [IMAGE]
+#     goliath2 salvage export IMAGE [IMAGE] --txg T DIR [--scan]
 #
 # A pool is one image, or a Mirror(2) of two. check prints one line per
 # fault and exits 1 when it finds any, 0 for a clean pool; damage prints one
 # line per damaged file range and exits the same way; rollback returns a pool
-# whose newest state is damaged, and so mounts read-only, to read-write. Any
-# command exits 2 on bad usage or when an image cannot be read at all.
+# whose newest state is damaged, and so mounts read-only, to read-write.
+# salvage, for a pool that will not mount, lists every state a label slot
+# still holds and copies one out to a new directory, read-only; with --scan
+# it finds by hash the blocks whose Place is wrong. It exits 1 when some
+# path could not be copied whole. Any command exits 2 on bad usage or when
+# an image cannot be read at all.
 #
 # `--key FILE`, anywhere after the command, names the machine key: a file
 # of 32 bytes. format seals the new pool under it; every other command
@@ -34,8 +40,11 @@ import goliath.pool_dump { DumpPart }
 import goliath.pool_key { MachineKey }
 import goliath.pool_image {
     ImageError, machine_key_load, image_format, image_check, image_dump, image_import, image_list,
-    image_cat, image_export_g1, image_damage, image_rollback
+    image_cat, image_export_g1, image_damage, image_rollback, image_salvage_list,
+    image_salvage_export
 }
+import goliath.uberblock_ring { RingState }
+import goliath.block_scan { ScanMode }
 
 const EXIT_CLEAN: i32 = 0
 const EXIT_FINDINGS: i32 = 1
@@ -58,6 +67,8 @@ fn print_usage()
     print("       goliath2 rollback IMAGE [IMAGE]\n")
     print("       goliath2 cat IMAGE PATH\n")
     print("       goliath2 export-g1 IMAGE G1_IMAGE --size N[K|M|G]\n")
+    print("       goliath2 salvage list IMAGE [IMAGE]\n")
+    print("       goliath2 salvage export IMAGE [IMAGE] --txg T DIR [--scan]\n")
     print("  --key FILE: the pool's 32-byte machine key\n")
 
 fn usage_error(why: StrView) -> i32
@@ -190,6 +201,86 @@ fn cmd_export_g1(image: StrView, target: StrView, size: StrView, key: Option<@Ma
             EXIT_CLEAN
         Err(why) => failed(why)
 
+# Every state the images' label slots hold, newest first: its group,
+# lineage and root block, and each device and label holding a copy.
+fn cmd_salvage_list(images: Span<StrView>) -> i32
+    let states: Vec<RingState> = match image_salvage_list(images)
+        Ok(s) => s
+        Err(why) => return failed(why)
+    for i in 0..states.len()
+        let st: @RingState = @states[i]
+        let txg: u64 = st.state.txg
+        let lineage: u64 = st.state.lineage
+        let root: u64 = st.state.root.hint.at.block
+        print("group {txg} lineage {lineage} root {root} copies")
+        for c in 0..st.slots.len()
+            print(" {st.slots[c].device}:{st.slots[c].label}")
+        print("\n")
+    EXIT_CLEAN
+
+# The arguments of `salvage export`: the images, the group, the directory
+# and the scan mode; None for anything else.
+struct ExportArgs
+    images: Vec<StrView>
+    txg: u64
+    out: StrView
+    mode: ScanMode
+
+fn export_args(args: Span<StrView>) -> Option<ExportArgs>
+    var plain: Vec<StrView> = vec_new<StrView>()
+    var txg: Option<u64> = None
+    var mode: ScanMode = ScanMode.Off
+    var i: i64 = 0
+    while i < args.len
+        if args[i].eq("--scan")
+            mode = ScanMode.ByHash
+        else if args[i].eq("--txg")
+            if i + 1 >= args.len
+                return None
+            let n: i64 = args[i + 1].parse_i64()?
+            if n <= 0
+                return None
+            txg = Some(n as u64)
+            i += 1
+        else
+            plain.push(args[i])
+        i += 1
+    if plain.len() < 2 or plain.len() > MAX_IMAGES + 1
+        return None
+    let out: StrView = plain.pop()
+    Some(ExportArgs { images: plain, txg: txg?, out: out, mode: mode })
+
+# Copy the state of the group asked for out to a new directory; exits 1
+# when some path could not be copied whole, naming each.
+fn cmd_salvage_export(args: Span<StrView>, key: Option<@MachineKey>) -> i32
+    let parsed: ExportArgs = match export_args(args)
+        Some(a) => a
+        None => return usage_error("salvage export takes IMAGE [IMAGE] --txg T DIR [--scan]")
+    let images: Span<StrView> = span_from_vec<StrView>(@parsed.images)
+    let done = match image_salvage_export(images, parsed.txg, key, parsed.mode, parsed.out)
+        Ok(d) => d
+        Err(why) => return failed(why)
+    print("exported {done.files} files, {done.dirs} directories, {done.links} links, ")
+    print("{done.bytes} bytes\n")
+    if done.relocated > 0
+        print("found {done.relocated} blocks by hash\n")
+    for i in 0..done.damaged.len()
+        print("damaged: {done.damaged[i].as_view()}\n")
+    if done.damaged.len() > 0
+        return EXIT_FINDINGS
+    EXIT_CLEAN
+
+fn cmd_salvage(args: Span<StrView>, key: Option<@MachineKey>) -> i32
+    if args.len < 1
+        return usage_error("salvage takes list or export")
+    match args[0]
+        "list" =>
+            if not image_count_ok(args[1..args.len])
+                return usage_error("salvage list takes IMAGE [IMAGE]")
+            cmd_salvage_list(args[1..args.len])
+        "export" => cmd_salvage_export(args[1..args.len], key)
+        _ => usage_error("salvage takes list or export")
+
 fn dump_part(flag: StrView) -> Option<DumpPart>
     match flag
         "--labels" => Some(DumpPart.Labels)
@@ -271,6 +362,7 @@ fn run(args: Span<StrView>, key: Option<@MachineKey>) -> i32
             if args.len != 6 or not args[4].eq("--size")
                 return usage_error("export-g1 takes IMAGE G1_IMAGE --size N")
             cmd_export_g1(args[2], args[3], args[5], key)
+        "salvage" => cmd_salvage(args[2..args.len], key)
         "import" =>
             if args.len < 4 or not image_count_ok(args[3..args.len])
                 return usage_error("import takes G1_IMAGE IMAGE [IMAGE]")

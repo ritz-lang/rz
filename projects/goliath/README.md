@@ -174,6 +174,21 @@ goliath2 format a.img b.img --size 64M # a Mirror(2) pool; check and dump take b
 `check` and `dump` open the images read-only. `check` exits 0 for a clean
 pool, 1 when it finds a fault and 2 when it cannot run at all.
 
+For a pool that will not mount:
+
+```bash
+goliath2 salvage list pool.img                      # every state any label slot holds
+goliath2 salvage export pool.img --txg 7 out/       # that state's files, into a new directory
+goliath2 salvage export pool.img --txg 7 out/ --scan  # and find moved blocks by hash
+```
+
+`salvage` opens the images read-only and never writes them. `list` prints
+each state's group, lineage, root block and the `device:label` slots that
+hold it. `export` copies every file, directory and link it can read and
+exits 1 when it names a path it could not copy whole. A state older than
+the three a mount keeps survives only until later groups reuse its
+blocks.
+
 ## License
 
 MIT License - see LICENSE file

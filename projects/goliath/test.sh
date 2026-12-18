@@ -199,14 +199,32 @@ else
     fail "g2_mirror_check_finds: exit $rc, want 1: $(cat "$TMP/g2m.out")"
 fi
 
+# salvage: list every state a label slot holds; export one read-only to a
+# new directory, with or without the scan, leaving the images as they were.
+expect g2_salvage_use   nonzero 'salvage takes'   -- "$G2" salvage
+expect g2_salvage_bad   nonzero 'salvage takes'   -- "$G2" salvage fix "$TMP/pool2.img"
+expect g2_salvage_luse  nonzero 'salvage list takes' -- "$G2" salvage list
+expect g2_salvage_euse  nonzero 'salvage export takes' -- "$G2" salvage export "$TMP/pool2.img" "$TMP/salvaged"
+expect g2_salvage_etxg  nonzero 'salvage export takes' -- "$G2" salvage export "$TMP/pool2.img" --txg 0 "$TMP/salvaged"
+expect g2_salvage_list  0 '^group [0-9]+ lineage [0-9]+ root [0-9]+ copies( 0:[0-3]){4}$' -- "$G2" salvage list "$TMP/pool2.img"
+txg=$("$G2" salvage list "$TMP/pool2.img" | head -1 | cut -d' ' -f2)
+sum_before=$(sha256sum "$TMP/pool2.img")
+expect g2_salvage_none  nonzero 'no label slot holds' -- "$G2" salvage export "$TMP/pool2.img" --txg 999999 "$TMP/none"
+expect g2_salvage_export 0 'exported 0 files' -- "$G2" salvage export "$TMP/pool2.img" --txg "$txg" "$TMP/salvaged"
+expect g2_salvage_scan  0 'exported 0 files' -- "$G2" salvage export "$TMP/pool2.img" --txg "$txg" "$TMP/salvaged2" --scan
+expect g2_salvage_taken nonzero 'export directory' -- "$G2" salvage export "$TMP/pool2.img" --txg "$txg" "$TMP/salvaged"
+[ "$(sha256sum "$TMP/pool2.img")" = "$sum_before" ] && echo "ok: g2_salvage_read_only" \
+    || fail "g2_salvage_read_only: salvage changed the image"
+
 # Freestanding core: the kernel builds goliath, so only the
 # hosted glue (hosted.ritz: the default allocator; file_store.ritz,
 # image_device.ritz and g1_disk.ritz: a host file; pool_image.ritz: the pool tools over
-# images; main.ritz and goliath2_main.ritz: the CLIs) may use the hosted
+# images; salvage.ritz: the export to a host directory; main.ritz and
+# goliath2_main.ritz: the CLIs) may use the hosted
 # ritzlib. The rest takes its
 # memory from an Allocator (ritzlib.memory's type, imported alone) and its disk
 # from a BlockDevice.
-HOSTED_OK="main.ritz hosted.ritz file_store.ritz image_device.ritz g1_disk.ritz pool_image.ritz goliath2_main.ritz"
+HOSTED_OK="main.ritz hosted.ritz file_store.ritz image_device.ritz g1_disk.ritz pool_image.ritz salvage.ritz goliath2_main.ritz"
 core=0
 declare -A seen=() via=()
 # closure_walk MODULE IMPORTER marks MODULE and everything it imports as
