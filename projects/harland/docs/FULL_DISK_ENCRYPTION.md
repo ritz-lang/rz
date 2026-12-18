@@ -251,10 +251,45 @@ loader (ESP, plaintext) → kernel + initramfs (plaintext) → init
 
 In the kernel (`fs/kfs.ritz`), `kfs_init` is phase 1: it makes the runtime
 namespace, the initramfs loads into it, and no image is read. `kfs_mount` is
-phase 2: it attaches the block device (where the cipher wrapper plugs in),
-loads the persistent `/var` subtree, counts the boot and saves. An encrypted
-volume's mount refuses with `EPERM` until `BlockKeyInstall` has installed the
-key; the plain volume mounts at boot. Which one the device holds is read
+phase 2: it attaches the block device, loads the persistent `/var` subtree,
+counts the boot and saves. An encrypted volume's mount refuses with `EPERM`
+until `BlockKeyInstall` has installed the key; the plain volume mounts at
+boot.
+
+`BlockKeyInstall` mounts the encrypted volume before it returns
+(`fs/crypt_volume.ritz`): the header is read from the primary region, or the
+backup when the primary does not parse, with the same codec the client uses;
+the crypt layer is attached over the storage driver with the header's cipher
+and volume id and the installed key; and the pool is claimed on the crypt
+layer's device. Once it mounts, the key lives only in the crypt layer: the
+block-key store is wiped. The call returns the mount's errno when it fails
+(`EACCES` when the payload holds no pool under that key, `EIO` for an
+unusable header or a damaged pool, `EINVAL` for a key of the wrong length),
+and then the key is wiped and the volume stays locked, so the client can try
+again. An install on a mounted volume is `EBUSY`: a live mount is never
+re-keyed. `storage-format` never formats an encrypted volume.
+
+Until Goliath 2's per-owner encryption lands, the pool sits on the crypt
+layer like a Goliath 1 image would.
+
+### First mount
+
+`fde_format` writes only the two header regions, so a new volume's payload
+is zeros on disk, which would decrypt to noise and be claimed as a foreign
+disk. Instead the crypt layer reads a payload sector whose ciphertext is all
+zero as zeros: it has never been written. A written sector is all-zero
+ciphertext with probability 2^-4096, and a sector of zeros written through
+the layer is ciphertext on disk like any other.
+
+So a new volume looks blank, and its first mount formats a pool there. The
+blank test is stricter than a plain disk's (`BlankRule.Unwritten`,
+`fs/storage_claim.ritz`): the slot-header area *and* the first block of each
+of the pool's four labels must read as zero. Under a wrong key a used
+pool's labels decrypt to noise, so it is foreign, never blank, and is not
+formatted over. What this reveals to an attacker at rest is which sectors
+were never written, which the zeros on disk already show. An attacker who
+zeros a written sector makes it read as zeros instead of noise; Goliath 2's
+block hashes refuse either. Which one the device holds is read
 from it at boot (`kernel/src/fs/storage_detect.ritz`): the header magic at
 the start of the primary or the backup header region makes the volume
 encrypted, even when the header behind it does not parse, so a damaged
@@ -313,7 +348,9 @@ to a crash dump.
 
 The kernel side is `fs/key_end.ritz`: ACPI poweroff, the reboot
 (`power/reboot.ritz`) and every runtime kernel panic wipe the block-key
-store first, a panic before its report reaches the crash ring, and log
+store and the mounted volume's crypt layer (its key schedules zeroed, every
+later transfer refused) first, after the owed save; a panic wipes before
+its report reaches the crash ring. Each logs
 `[fde] block keys wiped before <end>`. `tools/test_shell_boot.sh` checks
 the line on poweroff and, on its second boot, on reboot, before the reset;
 `tools/test_crash_export_boot.sh` panics holding a marker key and checks

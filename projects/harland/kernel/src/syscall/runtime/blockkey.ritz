@@ -4,8 +4,10 @@
 # key and `rsi` is its length: 32 bytes for ChaCha20, 64 for AES-256-XTS.
 # The install handler checks the length and the pointer, copies the bytes
 # into a kernel staging buffer, installs, then wipes the staging buffer, so
-# no pointer to the caller's memory survives. The CAP_TYPE_BLOCK gate and
-# the store are cap/syscall.ritz and fs/block_key.ritz.
+# no pointer to the caller's memory survives. An installed key mounts the
+# encrypted volume before the call returns (fs/kfs.ritz kfs_key_installed).
+# The CAP_TYPE_BLOCK gate and the store are cap/syscall.ritz and
+# fs/block_key.ritz.
 #
 # BlockHeaderRead (0xB12) reads the storage volume's header region into a
 # kernel staging buffer and copies it to the caller only after the device
@@ -19,15 +21,18 @@ import mm.heap { kalloc, kfree }
 import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_read }
 import fs.block_key { BlockCipher }
 import fs.storage_detect { SectorRead }
-import fs.kfs { kfs_storage_device }
+import fs.kfs { kfs_storage_device, kfs_key_installed, kfs_volume_live }
 import cap.syscall { sys_block_header_read, sys_block_key_install, sys_block_key_wipe }
 import syscall.errno { Errno }
 import syscall.runtime.process { current_pid }
 
 # block_key_install(key_ptr, key_len) -> 0, or -errno: install `key_len`
-# bytes from the caller's buffer. Errno.Inval for a length no cipher takes,
-# checked before the buffer is touched; Errno.Fault for an unreadable
-# buffer; the capability gate answers as sys_block_key_install.
+# bytes from the caller's buffer and mount the encrypted volume with them.
+# Errno.Inval for a length no cipher takes, checked before the buffer is
+# touched; Errno.Fault for an unreadable buffer; the capability gate answers
+# as sys_block_key_install (Busy once the volume is mounted); a mount that
+# fails returns its errno (fs/kfs.ritz kfs_mount) and leaves the volume
+# locked, its key wiped.
 pub fn sys_block_key_install_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let len: i64 = rsi as i64
     if BlockCipher.from_len(len).is_none()
@@ -38,9 +43,11 @@ pub fn sys_block_key_install_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> 
     let whole: [u8] = @staged
     let dest: [u8] = whole.slice(0, len)
     dest.copy_from(span_from_ptr<u8>(rdi as *u8, len))
-    let result: i64 = sys_block_key_install(current_pid(), dest)
+    let result: i64 = sys_block_key_install(current_pid(), dest, kfs_volume_live())
     dest.secure_zero()
-    return result
+    if result != 0
+        return result
+    kfs_key_installed() as i64
 
 # block_key_wipe() -> 0, or -errno: zero the installed cipher key. The
 # argument registers carry nothing.

@@ -88,6 +88,10 @@ pub fn disable_interrupts()
 pub fn enable_interrupts()
     return
 
+# The crypt layer's AES-NI guard asks; a host program never runs with IF.
+pub fn interrupts_enabled() -> bool
+    false
+
 # kfs.ritz's publication wait spins on it; no reader runs here.
 pub fn cpu_pause()
     return
@@ -231,7 +235,7 @@ STUBS = {
     "arch/x86_64/tsc.ritz": TSC_STUB,
     "drivers/rtc.ritz": RTC_STUB,
 }
-REAL = ["fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/persist.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/g2.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "syscall/errno.ritz"]
+REAL = ["fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/persist.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/g2.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/crypt_volume.ritz", "syscall/errno.ritz"]
 
 
 # Each scenario is a module whose `run_<name>` is the scenario's program; `t`
@@ -498,6 +502,10 @@ import goliath.namespace { Namespace, namespace_new, namespace_write, namespace_
 import goliath.error { ErrorCode }
 import goliath.import_g1 { load_namespace }
 import fs.g2 { KernelVolume, g2_open }
+import fs.block_key { block_key_install }
+import fs.crypt_block { CryptDevice, SimdGuard }
+import fs.crypt_volume { BlockHeaders, volume_attach }
+import cryptosec.fde_header { CipherId, Header, KdfId, MasterKey, headers_write }
 import syscall.errno { Errno }
 
 var g_store_disk: [25165824]u8
@@ -515,8 +523,8 @@ fn disk_flush(ctx: *u8) -> i32
     virtio_blk_flush(blk_stub_dev())
 
 # A goliath image holding a stale /bin/init and boot count 1, as an earlier
-# boot's save could leave behind.
-fn write_image() -> i32
+# boot's save could leave behind, saved to `dev`.
+fn write_image_to(dev: @BlockDevice) -> i32
     let store: MemoryBlobStore = memory_store_new()
     var ns: Namespace = namespace_new(@store)
     var stale: [6]u8 = [115, 116, 97, 108, 101, 33]     # stale!
@@ -529,10 +537,41 @@ fn write_image() -> i32
         return 41
     if namespace_write(@ns, "/boots", @one_bytes) != ErrorCode.Ok
         return 42
-    let dev: BlockDevice = BlockDevice { dev: 0 as *u8, sectors: 49152, read: disk_read, write: disk_write, flush: disk_flush }
-    if block_store_save(@dev, @ns).is_err()
+    if block_store_save(dev, @ns).is_err()
         return 43
     0
+
+# The storage device as the stub serves it, with no cipher.
+fn raw_disk() -> BlockDevice
+    BlockDevice { dev: 0 as *u8, sectors: 49152, read: disk_read, write: disk_write, flush: disk_flush }
+
+# The image on the plain disk.
+fn write_image() -> i32
+    let dev: BlockDevice = raw_disk()
+    write_image_to(@dev)
+
+# The key the encrypted scenario's volume is under. The kernel checks no
+# keyslot, so any 32 bytes stand for the one the unlock client derives.
+fn volume_key() -> [32]u8
+    [0x6B; 32]
+
+# The image on an encrypted volume: its FDE header in both regions, and the
+# image saved through the crypt layer under volume_key().
+fn write_encrypted_image() -> i32
+    var headers: BlockHeaders = BlockHeaders { dev: raw_disk() }
+    let master: MasterKey = MasterKey.from_bytes([0x4D; 32])
+    let header: Header = match Header.format([0x55; 16], 512, 48896, CipherId.ChaCha20,
+                                             KdfId.Argon2id, @master)
+        Ok(h) => h
+        Err(_) => return 44
+    if headers_write(@&headers, @header).is_err()
+        return 44
+    var key: [32]u8 = volume_key()
+    var crypt: CryptDevice = CryptDevice.unattached()
+    let dev: BlockDevice = match volume_attach(@crypt, raw_disk(), @key, SimdGuard.Hosted)
+        Ok(attached) => attached
+        Err(_) => return 45
+    write_image_to(@dev)
 
 fn file_is(ns: *Namespace, path: StrView, want: StrView) -> bool
     var size: u64 = 0
@@ -563,7 +602,7 @@ pub fn run_two_phase() -> i32
 
     blk_stub_inject(false)
     blk_stub_set(@g_store_disk[0], 25165824)
-    let built: i32 = write_image()
+    let built: i32 = write_encrypted_image()
     if built != 0
         return built
 
@@ -584,10 +623,13 @@ pub fn run_two_phase() -> i32
         return 3
     if not file_is(kfs_get(), "/bin/init", "boot!")
         return 4
-    # The key is installed: the image loads, the boot is counted and saved,
-    # and the initramfs binary still wins over the image's stale one.
-    kfs_key_installed()
-    if kfs_mount() != 0
+    # The key is installed: the install mounts the volume through the crypt
+    # layer, the image loads, the boot is counted and saved, and the
+    # initramfs binary still wins over the image's stale one.
+    var key: [32]u8 = volume_key()
+    if block_key_install(@key).is_err()
+        return 5
+    if kfs_key_installed() != 0
         return 6
     if not kfs_has_storage()
         return 7
@@ -595,10 +637,18 @@ pub fn run_two_phase() -> i32
         return 8
     if not file_is(kfs_persist_get(), "/var/boots", "2")
         return 9
-    # The save left the same pool the next boot would load.
+    # The save left, under the key, the same pool the next boot would load,
+    # and no pool a reader without the key could open.
+    let raw: BlockDevice = raw_disk()
+    match g2_open(@raw, 1)
+        Ok(_) => return 12
+        Err(_) => pass
+    var crypt: CryptDevice = CryptDevice.unattached()
+    let dev: BlockDevice = match volume_attach(@crypt, raw_disk(), @key, SimdGuard.Hosted)
+        Ok(attached) => attached
+        Err(_) => return 10
     let store: MemoryBlobStore = memory_store_new()
     var ns: Namespace = namespace_new(@store)
-    let dev: BlockDevice = BlockDevice { dev: 0 as *u8, sectors: 49152, read: disk_read, write: disk_write, flush: disk_flush }
     match g2_open(@dev, 1)
         Ok(opened) =>
             var again: KernelVolume = opened
@@ -666,12 +716,16 @@ TWO_PHASE_CLAIMS = {
     2: "no storage is mounted before the key is installed",
     3: "an encrypted volume refuses to mount without its key",
     4: "the initramfs binary still resolves after the refused mount",
-    6: "the mount succeeds once the key is installed",
+    5: "test setup: install the volume key",
+    6: "the key install mounts the volume",
     7: "the volume is mounted after the key install",
     8: "the mounted image did not shadow the initramfs binary",
     9: "the mount moved the older image under /var and counted the boot there",
-    10: "the mounted image can be loaded back",
+    10: "the mounted image can be loaded back through the crypt layer",
     11: "the save holds the counted boot",
+    12: "the pool on the disk is ciphertext: it does not open without the key",
+    44: "test setup: write the FDE header",
+    45: "test setup: attach the crypt layer to write the image",
     90: "test setup: open initramfs.tar",
     91: "test setup: kfs_init",
     40: "test setup: make /bin in the storage image",

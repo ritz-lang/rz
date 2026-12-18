@@ -2144,6 +2144,7 @@ struct Span<T>
 | `s.as_bytes()` | `fn() -> Span<u8>` | The elements' bytes, `len * sizeof(T)` of them, viewing the same memory: read a file straight into a buffer of plain-data words |
 | `s.zero()` | `fn()` | Zero every byte (`len * sizeof(T)`). Replaces `memzero(p, n)` |
 | `s.secure_zero()` | `fn()` | Zero every byte with volatile stores the optimiser cannot remove: wipe keys with `key.secure_zero()`. Replaces `secure_zero(p, n)` |
+| `s.is_zero()` | `fn() -> bool` | Whether every byte (`len * sizeof(T)`) is zero; true for an empty span. Replaces a hand-written "all zero" loop |
 
 `span_slice(@s, start, end)` is `s.slice(start, end)`; it stays as a free fn
 only because ritz1 looks the symbol up to detect `ritzlib.span`. Take the
