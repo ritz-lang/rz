@@ -747,7 +747,12 @@ class Parser:
         the explicit-Writer forms, whose literal is their second argument.
         A call whose literal has no placeholder keeps its plain StringLit,
         so `println("x")` still resolves to whatever `println` is in scope.
+
+        A `{` whose `}` lies only past a `\\"` reads both as a placeholder
+        holding a string literal and as a literal brace (JSON), so a literal
+        the builtin splits refuses it rather than printing it verbatim.
         """
+        self._refuse_quoted_brace(callee, args)
         if (isinstance(callee, rast.Ident)
                 and callee.name in ('print', 'eprint', 'println', 'eprintln')
                 and len(args) == 1 and isinstance(args[0], rast.StringLit)
@@ -776,6 +781,26 @@ class Parser:
             exprs, specs = self._parse_interp_placeholders(expr_strs, lit.span)
             return [args[0], rast.InterpString(lit.span, parts, exprs, specs)]
         return args
+
+    def _refuse_quoted_brace(self, callee: rast.Expr, args: List[rast.Expr]) -> None:
+        """Refuse a split print literal holding a `{` that closes only past
+        an escaped quote (StringLit.quoted_brace). print / eprint and
+        format_into split their literal always, the other four only when it
+        holds a placeholder."""
+        if not isinstance(callee, rast.Ident):
+            return
+        name = callee.name
+        if name in ('print', 'eprint', 'println', 'eprintln') and len(args) == 1:
+            lit = args[0]
+        elif name in ('write', 'writeln', 'format_into') and len(args) == 2:
+            lit = args[1]
+        else:
+            return
+        if not isinstance(lit, rast.StringLit) or lit.quoted_brace is None:
+            return
+        if lit.interp is None and name not in ('print', 'eprint', 'format_into'):
+            return
+        raise ParseError(interp_spec.QUOTED_BRACE_MESSAGE, lit.quoted_brace)
 
     def _parse_interp_placeholders(self, expr_strs: List[str], parent_span: Span):
         """Each placeholder's (expression, format spec): `{expr:spec}`.
@@ -1545,7 +1570,8 @@ class Parser:
         # String literal
         if self._at(TokenType.STRING):
             self._advance()
-            return rast.StringLit(span, tok.value, tok.print_value, tok.interp)
+            return rast.StringLit(span, tok.value, tok.print_value, tok.interp,
+                                  quoted_brace=tok.quoted_brace)
 
         # C-string literal: c"..."
         if self._at(TokenType.CSTRING):

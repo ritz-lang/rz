@@ -225,6 +225,10 @@ class Token:
     # for diagnostics that quote the token as ritz1 does. None
     # for every other token: their `value` is their text.
     raw: Optional[str] = None
+    # A "..." literal's first `{` whose matching `}` lies only past an
+    # escaped quote (`"{\"x\"}"`): its span, for the print builtins to
+    # refuse. None otherwise.
+    quoted_brace: Optional[Span] = None
 
     def __repr__(self) -> str:
         if self.value is not None:

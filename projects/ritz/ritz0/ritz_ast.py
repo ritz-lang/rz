@@ -253,6 +253,9 @@ class StringLit(Expr):
     value: str
     print_value: Optional[str] = None
     interp: Optional[Tuple[List[str], List[str]]] = None
+    # The span of the first `{` whose `}` lies only past an escaped quote
+    # (Token.quoted_brace), which the print builtins refuse.
+    quoted_brace: Optional[Span] = field(default=None, compare=False, repr=False)
     # Set by the emitter when the slot this literal lands in is `Span<u8>`:
     # the literal is then a `Span$u8` over its bytes, whether or not a
     # StrView struct is registered. A slot visit always

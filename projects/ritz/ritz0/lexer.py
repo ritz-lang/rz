@@ -263,6 +263,9 @@ class Lexer:
         has_interpolation = False
         parts = []      # String fragments
         expr_strs = []  # Expression strings (raw text inside {})
+        # The first `{` whose `}` lies only past a `\"`: a placeholder holding
+        # a string literal, or a literal brace? The print builtins refuse it.
+        quoted_brace = None
 
         while True:
             ch = self._peek()
@@ -284,6 +287,8 @@ class Lexer:
                     self._advance()
                 elif not self._has_placeholder_close(quote):
                     # No matching } — treat { as literal character
+                    if quoted_brace is None and self._has_placeholder_close(quote, past_quotes=True):
+                        quoted_brace = self._span()
                     chars.append('{')
                     pchars.append('{')
                     self._advance()
@@ -340,19 +345,25 @@ class Lexer:
             parts.append(''.join(pchars))  # Final part after last expr
             body = self.source[body_start:self.pos - 1]
             return Token(TokenType.STRING, self._cook_plain(body, start_span),
-                         start_span, interp=(parts, expr_strs))
+                         start_span, interp=(parts, expr_strs),
+                         quoted_brace=quoted_brace)
 
         return Token(TokenType.STRING, ''.join(chars), start_span,
-                     print_value=''.join(pchars))
+                     print_value=''.join(pchars), quoted_brace=quoted_brace)
 
-    def _has_placeholder_close(self, quote: str) -> bool:
+    def _has_placeholder_close(self, quote: str, past_quotes: bool = False) -> bool:
         """With the lexer on a `{`, is there a matching `}` before the closing
         quote or the end of the line? Without this check, strings like "{"
-        would be misinterpreted as interpolation."""
+        would be misinterpreted as interpolation. A quote inside the literal
+        is always the escaped `\\"`, which ends the search too, unless
+        `past_quotes`: then only the literal's own closing quote does."""
         depth = 1
         offset = 1
         while True:
             sc = self._peek(offset)
+            if past_quotes and sc == '\\':   # an escape: `\"`, `\\`, `\}`
+                offset += 2
+                continue
             if sc == '\0' or sc == '\n' or sc == quote:
                 return False
             if sc == '{':

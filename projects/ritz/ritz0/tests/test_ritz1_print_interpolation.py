@@ -163,7 +163,7 @@ pub fn main() -> i32
     print("esc \\{x\\}\\n")
     print("lone { brace\\n")
     print("lone } brace\\n")
-    print("json {\\"k\\": {x}}\\n")
+    print("json \\{\\"k\\": {x}\\}\\n")
     print("tab\\there\\n")
     return 0
 """
