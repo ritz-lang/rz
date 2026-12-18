@@ -9,23 +9,34 @@
 # standard output: `jamz: play <index> <title>`, `jamz: pause`,
 # `jamz: stop`, `jamz: end`, or why the deck failed. Ctrl+D prints the
 # window's accessibility tree there too (prism's Host.describe).
+#
+# The window answers what the app asks of the files: Add with Prism's file
+# chooser over the music folder, a playlist file picked or opened with by
+# reading it and adding its entries, and Save by writing the playlist to
+# the list it was opened from, else `playlist.m3u` in the music folder.
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.gvec { Vec }
+import ritzlib.fs { path_dirname, path_join, read_file, write_file }
 import ritzlib.instant { Instant }
 import ritzlib.int_ops { int_min }
 import ritzlib.option { Option }
+import ritzlib.os.env { env_get_or }
 import ritzlib.pcm { PcmStream, pcm_error_message, pcm_open }
 import ritzlib.result { Result }
-import ritzlib.string { String, string_new }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms }
 
 import angelo.font { Font, load_font }
 import iris.core.raster { GlyphSource }
 import iris.core.text { AngeloFace }
-import jamz.app { Action, JamzApp }
+import iris.ui.app { Request }
+import jamz.action { Action, OPEN_PLAYLIST, SAVE_PLAYLIST }
+import jamz.app { JamzApp }
 import jamz.device { RingSink }
 import jamz.face { jamz_theme }
+import jamz.m3u { M3uEntry, m3u_entries }
 import jamz.file { FileOpener, FileSource }
 import jamz.player { Msg, Player }
 import jamz.sink { PcmSink }
@@ -34,6 +45,7 @@ import jamz.transport { FRAME_RATE }
 import prism.api.display_client { SurfaceSpec }
 import prism.api.display_protocol { Role }
 import prism.apphost.run { Host, HostStep }
+import prism.open.files { CHOOSE_FILES, DirListing, FileChooser, choose_under }
 import prism.term.display { DisplayPort }
 import prism.term.display_link { DisplayLink, LinkError }
 import prism.term.endpoint { EndpointChannel, GrantedMemory, open_display_as }
@@ -50,6 +62,14 @@ pub const SCROLL_MS: i64 = 250
 # The surface asked for before the app's size hint arrives, physical pixels.
 const FIRST_W: u32 = 400
 const FIRST_H: u32 = 480
+
+const PLAYLIST_EXTENSION: StrView = ".m3u"
+# Where a playlist not opened from a file is saved, in the music folder.
+const DEFAULT_PLAYLIST: StrView = "playlist.m3u"
+# The music folder, under the home directory.
+const MUSIC_DIR: StrView = "Music"
+const HOME_VAR: StrView = "HOME"
+const NO_HOME: StrView = "/"
 
 type Link = DisplayLink<EndpointChannel, GrantedMemory>
 
@@ -76,19 +96,36 @@ pub struct Window<S, O, K, D, G>
     host: Host<JamzApp<S, O, K>, Action, D, G>
     said: String                # the status line last printed
     scroll_in: i64              # milliseconds until the title scrolls
+    music: String               # the folder the file chooser opens on
 
 impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink, D: DisplayPort, G: GlyphSource> Window<S, O, K, D, G>
-    # A window over a playlist of `files`, stopped until `start`.
-    pub fn new(files: [StrView], opener: O, sink: K, display: D, glyphs: G) -> Window<S, O, K, D, G>
-        var player: Player = Player.new()
-        for path in files
-            player.add(opener.track(path))
-        let app: JamzApp<S, O, K> = JamzApp.new(player, opener, sink, BLOCK_FRAMES)
-        Window {
+    # A window over a playlist of `files`, a playlist file's entries in its
+    # place, stopped until `start`. Add browses `music`; Save writes to the
+    # last playlist file opened, else to DEFAULT_PLAYLIST in `music`.
+    pub fn new(
+        files: [StrView],
+        music: StrView,
+        opener: O,
+        sink: K,
+        display: D,
+        glyphs: G
+    ) -> Window<S, O, K, D, G>
+        let app: JamzApp<S, O, K> = JamzApp.new(Player.new(), opener, sink, BLOCK_FRAMES)
+        var window: Window<S, O, K, D, G> = Window {
             host: Host.new(app, display, glyphs, jamz_theme()),
             said: string_new(),
             scroll_in: SCROLL_MS,
+            music: string_from(music),
         }
+        let saved: String = path_join(music, DEFAULT_PLAYLIST)
+        window.host.app_mut().save_to(saved.as_view())
+        for path in files
+            if path.ends_with(PLAYLIST_EXTENSION)
+                window.open_playlist(path)
+            else
+                window.host.app_mut().add_path(path, None)
+        let _shown: HostStep = window.host.show()
+        window
 
     # The app, as the turns have left it.
     pub fn app(self: @Window<S, O, K, D, G>) -> @JamzApp<S, O, K>
@@ -149,7 +186,8 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink, D: DisplayPort, G: GlyphSour
         self.host.park_for(duration_ms(int_min(self.scroll_in, PUMP_MS)))
         HostStep.Continue
 
-    # Every event the display has waiting, drawn later in the turn.
+    # Every event the display has waiting, drawn later in the turn, and
+    # what each asked of the files answered.
     fn take_events(self: @&Window<S, O, K, D, G>) -> HostStep
         loop
             match self.host.poll()
@@ -157,7 +195,65 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink, D: DisplayPort, G: GlyphSour
                     match self.host.apply(event)
                         HostStep.Exit => return HostStep.Exit
                         HostStep.Continue => pass
+                    match self.answer()
+                        HostStep.Exit => return HostStep.Exit
+                        HostStep.Continue => pass
                 None => return HostStep.Continue
+
+    # Answers the request the app's last message left with the host, if
+    # any, and shows what that changed.
+    fn answer(self: @&Window<S, O, K, D, G>) -> HostStep
+        let request: Request = match self.host.take_request()
+            Some(r) => r
+            None => return HostStep.Continue
+        if request.action().eq(CHOOSE_FILES)
+            self.choose_files(request.target())
+        else if request.action().eq(OPEN_PLAYLIST)
+            self.open_playlist(request.target())
+        else if request.action().eq(SAVE_PLAYLIST)
+            self.save_playlist(request.target())
+        self.host.show()
+
+    # Shows the chooser over the music folder's files that match `filter`.
+    fn choose_files(self: @&Window<S, O, K, D, G>, filter: StrView)
+        let listing: DirListing = DirListing.new()
+        match choose_under(@listing, self.music.as_view(), filter)
+            Ok(chooser) => self.host.app_mut().browse(chooser)
+            Err(_) => self.fault_on(self.music.as_view(), "would not open")
+
+    # Adds the entries of the playlist file at `path`, and saves to it from
+    # then on.
+    fn open_playlist(self: @&Window<S, O, K, D, G>, path: StrView)
+        let text: String = match read_file(path)
+            Ok(t) => t
+            Err(_) =>
+                self.fault_on(path, "would not open")
+                return
+        let entries: Vec<M3uEntry> = match m3u_entries(text.as_view(), path_dirname(path))
+            Some(listed) => listed
+            None =>
+                self.fault_on(path, "is too long")
+                return
+        let app: @&JamzApp<S, O, K> = self.host.app_mut()
+        for i in 0..entries.len()
+            let entry: @M3uEntry = @entries[i]
+            match @entry.title
+                Some(title) => app.add_path(entry.path.as_view(), Some(title.as_view()))
+                None => app.add_path(entry.path.as_view(), None)
+        app.save_to(path)
+
+    # Writes the playlist to `path`.
+    fn save_playlist(self: @&Window<S, O, K, D, G>, path: StrView)
+        let text: String = self.host.app().playlist_m3u()
+        match write_file(path, text.as_view())
+            Ok(_) => pass
+            Err(_) => self.fault_on(path, "could not be saved")
+
+    # Shows `<path> <what>` in the status line.
+    fn fault_on(self: @&Window<S, O, K, D, G>, path: StrView, what: StrView)
+        var why: String = string_new()
+        format_into(@&why, "{path} {what}")
+        self.host.app_mut().show_fault(why)
 
     # Scrolls the title once its step has passed.
     fn follow_scroll(self: @&Window<S, O, K, D, G>, passed: i64) -> HostStep
@@ -189,6 +285,8 @@ pub fn open_window(files: [StrView]) -> Result<FileWindow, WindowError>
     let display: Link = match open_display_as(@stdin, spec)
         Ok(d) => d
         Err(e) => return Err(WindowError.Display(e))
+    let music: String = path_join(env_get_or(HOME_VAR, NO_HOME), MUSIC_DIR)
+    let opener: FileOpener = FileOpener.new()
     let window: FileWindow = Window.new(
-        files, FileOpener.new(), RingSink.new(stream), display, AngeloFace.new(font))
+        files, music.as_view(), opener, RingSink.new(stream), display, AngeloFace.new(font))
     Ok(window)
