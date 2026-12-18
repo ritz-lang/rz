@@ -1,0 +1,178 @@
+# Host tests of the NIC driver's record in netd's snapshot
+# (system/src/nic_snapshot.ritz): what netd A writes when it freezes the
+# virtio-net, and what netd B reads back to adopt it.
+
+import ritzlib.result { Result }
+import ritzlib.snapshot { SnapWriter, snap_writer }
+import nic.nic { DmaRun }
+import nic.virtio { VirtioFrozen, FrozenQueue, POOL_RUNS }
+import system.nic_snapshot { TAG_VIRTIO, virtio_frozen_write, virtio_frozen_of }
+
+const SNAP_BUF: i64 = 8192
+const BUILD: u64 = 7
+
+var g_snap: [SNAP_BUF]u8
+
+fn queue(virt: u64, iova: u64, num: u16, head: u16, free: u16, used: u16) -> FrozenQueue
+    FrozenQueue {
+        ring: DmaRun { virt: virt, iova: iova }, num: num, free_head: head,
+        free_count: free, last_used: used,
+    }
+
+# A record as a live NIC leaves it: two TX slots out, one of them handed
+# out and never sent.
+fn sample() -> VirtioFrozen
+    var f: VirtioFrozen
+    f.features = 0x3_0001_0020
+    f.rx = queue(0x7000_0000, 0x1000_0000, 256, 256, 0, 0x1234)
+    f.tx = queue(0x7001_0000, 0x1001_0000, 256, 17, 254, 0xFFFE)
+    for r in 0..POOL_RUNS
+        let run: u64 = r as u64
+        f.rx_pool[r] = DmaRun { virt: 0x7100_0000 + run * 0x40_0000, iova: 0x2000_0000 + run }
+        f.tx_pool[r] = DmaRun { virt: 0x7200_0000 + run * 0x40_0000, iova: 0x3000_0000 + run }
+    f.tx_slots.count = 256
+    f.tx_slots.next = 9
+    for b in 0..256
+        f.tx_slots.busy[b] = false
+        f.tx_slots.desc[b] = 0
+        f.tx_held[b] = false
+    f.tx_slots.busy[7] = true
+    f.tx_slots.desc[7] = 200
+    f.tx_slots.busy[8] = true
+    f.tx_slots.desc[8] = 3
+    f.tx_held[8] = true
+    f
+
+# `f` as the only record of a snapshot: its bytes.
+[[test_helper]]
+fn written(f: @VirtioFrozen) -> [u8]
+    let buf: [u8] = @g_snap
+    var w: SnapWriter = match snap_writer(buf, BUILD)
+        Ok(x) => x
+        Err(_) =>
+            assert false, "a writer over the buffer"
+            return buf[0..0]
+    match virtio_frozen_write(@&w, f)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the record fits"
+    match w.finish()
+        Ok(n) => buf[0..n]
+        Err(_) =>
+            assert false, "the snapshot finishes"
+            buf[0..0]
+
+[[test_helper]]
+fn read_back(snap: [u8]) -> VirtioFrozen
+    match virtio_frozen_of(snap)
+        Ok(found) =>
+            match found
+                Some(f) => f
+                None =>
+                    assert false, "the record is there"
+                    sample()
+        Err(_) =>
+            assert false, "the record reads back"
+            sample()
+
+fn same_queue(a: @FrozenQueue, b: @FrozenQueue) -> bool
+    a.ring.virt == b.ring.virt and a.ring.iova == b.ring.iova and a.num == b.num and
+        a.free_head == b.free_head and a.free_count == b.free_count and a.last_used == b.last_used
+
+[[test]]
+fn test_a_frozen_virtio_record_reads_back_whole() -> i32
+    let f: VirtioFrozen = sample()
+    let g: VirtioFrozen = read_back(written(@f))
+    assert g.features == f.features
+    assert same_queue(@g.rx, @f.rx), "the RX cursors"
+    assert same_queue(@g.tx, @f.tx), "the TX cursors"
+    for r in 0..POOL_RUNS
+        assert g.rx_pool[r].virt == f.rx_pool[r].virt and g.rx_pool[r].iova == f.rx_pool[r].iova
+        assert g.tx_pool[r].virt == f.tx_pool[r].virt and g.tx_pool[r].iova == f.tx_pool[r].iova
+    assert g.tx_slots.count == 256 and g.tx_slots.next == 9
+    for b in 0..256
+        assert g.tx_slots.busy[b] == f.tx_slots.busy[b]
+        assert g.tx_slots.desc[b] == f.tx_slots.desc[b]
+        assert g.tx_held[b] == f.tx_held[b]
+    0
+
+# A snapshot from a netd whose NIC wrote no record: nothing to adopt.
+[[test]]
+fn test_a_snapshot_without_the_record_has_nothing_to_adopt() -> i32
+    let buf: [u8] = @g_snap
+    var w: SnapWriter = match snap_writer(buf, BUILD)
+        Ok(x) => x
+        Err(_) => return 1
+    let n: i64 = match w.finish()
+        Ok(x) => x
+        Err(_) => return 2
+    match virtio_frozen_of(buf[0..n])
+        Ok(found) =>
+            assert found.is_none(), "no record, no NIC state"
+        Err(_) =>
+            assert false, "an empty snapshot is well formed"
+    0
+
+# The record's wire format, written field by field so a test can leave a
+# field out or give it a value no live NIC has: the numbers are the tags
+# system/src/nic_snapshot.ritz documents. `skip` is left out (0: none);
+# `wide_tag`'s value is `wide` instead (14, the TX pool, is cut short).
+fn raw_record(f: @VirtioFrozen, skip: u16, wide_tag: u16, wide: u64) -> [u8]
+    let buf: [u8] = @g_snap
+    var w: SnapWriter = match snap_writer(buf, BUILD)
+        Ok(x) => x
+        Err(_) => return buf[0..0]
+    let _ = w.begin(TAG_VIRTIO)
+    var nums: [16]u64 = [
+        f.rx.ring.virt, f.rx.ring.iova, f.rx.num as u64, f.rx.free_head as u64,
+        f.rx.free_count as u64, f.rx.last_used as u64,
+        f.tx.ring.virt, f.tx.ring.iova, f.tx.num as u64, f.tx.free_head as u64,
+        f.tx.free_count as u64, f.tx.last_used as u64,
+        0, 0, f.tx_slots.count as u64, f.tx_slots.next as u64,
+    ]
+    for i in 0..16
+        let tag: u16 = (i + 1) as u16
+        if tag == 13 or tag == 14 or tag == skip
+            continue
+        let v: u64 = if tag == wide_tag then wide else nums[i]
+        let _ = w.put_num(tag, v)
+    var pools: [64]u8 = [0; 64]
+    let pool_bytes: [u8] = @pools
+    if skip != 13
+        let _ = w.put_bytes(13, pool_bytes[0..32])
+    if skip != 14
+        # wide_tag 14: the TX pool one byte short.
+        let tx_len: i64 = if wide_tag == 14 then 31 else 32
+        let _ = w.put_bytes(14, pool_bytes[0..tx_len])
+    var flags: [256]u8 = [0; 256]
+    let flag_bytes: [u8] = @flags
+    var descs: [512]u8 = [0; 512]
+    let desc_bytes: [u8] = @descs
+    let _ = w.put_bytes(17, flag_bytes)
+    let _ = w.put_bytes(18, desc_bytes)
+    let _ = w.put_num(19, f.features)
+    let _ = w.end()
+    match w.finish()
+        Ok(n) => buf[0..n]
+        Err(_) => buf[0..0]
+
+fn refused(snap: [u8]) -> bool
+    match virtio_frozen_of(snap)
+        Ok(_) => false
+        Err(_) => true
+
+[[test]]
+fn test_a_record_missing_a_required_field_is_refused() -> i32
+    let f: VirtioFrozen = sample()
+    assert not refused(raw_record(@f, 0, 0, 0)), "the hand-written record, whole, is read"
+    assert refused(raw_record(@f, 3, 0, 0)), "no RX queue size"
+    assert refused(raw_record(@f, 13, 0, 0)), "no RX pool"
+    0
+
+[[test]]
+fn test_a_record_with_a_value_past_its_field_is_refused() -> i32
+    let f: VirtioFrozen = sample()
+    assert refused(raw_record(@f, 0, 3, 0x1_0000)), "a queue size past u16"
+    assert refused(raw_record(@f, 0, 15, 257)), "more TX slots than exist"
+    assert refused(raw_record(@f, 0, 14, 0)), "a TX pool one byte short"
+    0

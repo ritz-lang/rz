@@ -28,13 +28,45 @@ pub const CONTROL_BYTES: i64 = 4096
 # The flag svcd names the control page's seed with, after the manifest's
 # args.
 pub const CONTROL_FLAG: StrView = "--control"
+# The flag svcd starts a live swap's successor with: it takes no device
+# until svcd asks it to Adopt.
+pub const ADOPT_FLAG: StrView = "--adopt"
 
 const ASKED_OFF: u64 = 8
 const ANSWERED_OFF: u64 = 12
 
-# What svcd asks.
+# The most steps an answer times (ControlPage.laps).
+pub const LAPS_MAX: i64 = 8
+# The steps a Freeze answer times, in order, in microseconds: mapping the
+# buffer, writing the state into it, freezing the device.
+pub const FREEZE_STEPS: [3]StrView = ["map", "write", "freeze"]
+# The steps an Adopt answer times: DeviceAssign, mapping the page and the
+# buffer, adopting the NIC's queues, taking the address page, restoring,
+# rebinding the exchanges, publishing, and the first pass.
+pub const ADOPT_STEPS: [8]StrView = [
+    "assign", "map", "nic", "page", "restore", "rebind", "publish", "pass",
+]
+
+# What svcd asks. A live swap (docs/NETD_LIVE_SWAP.md section 3) is Freeze
+# to the live service, then Adopt to the successor; Thaw undoes a Freeze
+# when the swap is abandoned. The successor maps nothing before it holds
+# the device (its link page must be its first mapping), so it says it is
+# ready with a bare DATA on the page, takes the device once the live
+# service has frozen, and reads Adopt on the page after.
 pub enum ControlOp: u32
     SnapshotCopy = 1            # a copy of your state into the granted buffer; keep serving
+    Freeze = 3                  # stop; write your state into the granted buffer; freeze the device
+    Thaw = 4                    # the swap is off: serve again
+    Adopt = 5                   # successor: take the frozen device, restore the buffer's `arg` bytes
+
+impl ControlOp
+    # The op as the log names it.
+    pub fn word(self: ControlOp) -> StrView
+        match self
+            SnapshotCopy => "snapshot copy"
+            Freeze => "freeze"
+            Thaw => "thaw"
+            Adopt => "adopt"
 
 # Why a service did not do what it was asked.
 pub enum ControlRefusal: u32
@@ -42,6 +74,11 @@ pub enum ControlRefusal: u32
     NoBuffer = 2                # the buffer handle would not map
     TooSmall = 3                # the state does not fit the buffer
     Unwritable = 4              # the state would not serialize
+    NotAdoptable = 5            # the service cannot be handed over live
+    NotTaken = 6                # the successor was not handed the device
+    NotRestored = 7             # the successor refused the snapshot
+    WrongState = 8              # an op the service is not in a state to do
+    Late = 9                    # Freeze: the deadline passed before the device froze; nothing was
 
 impl ControlRefusal
     pub fn name(self: ControlRefusal) -> StrView
@@ -50,6 +87,11 @@ impl ControlRefusal
             NoBuffer => "the buffer would not map"
             TooSmall => "the state does not fit the buffer"
             Unwritable => "the state would not serialize"
+            NotAdoptable => "this service cannot be handed over live"
+            NotTaken => "the device was not handed over"
+            NotRestored => "the snapshot did not restore"
+            WrongState => "not in a state to do that"
+            Late => "the deadline passed: nothing was frozen"
 
 # Why svcd could not read an answer.
 pub enum AnswerError
@@ -68,6 +110,10 @@ pub struct ControlPage
     buf_handle: u64             # the service's handle of the buffer svcd granted
     buf_bytes: u64              # its size
     len: u64                    # bytes the service wrote into it
+    arg: u64                    # the op's argument: Adopt's snapshot length
+    took_us: u64                # how long the service spent on its answer
+    laps: [LAPS_MAX]u64         # each step's share, for svcd's log (FREEZE_STEPS, ADOPT_STEPS)
+    deadline_ns: u64            # Freeze: CLOCK_MONOTONIC to freeze the device by; 0 for none
 
 # A request the service has not answered yet.
 pub struct Asked
@@ -75,6 +121,8 @@ pub struct Asked
     op: Option<ControlOp>       # None: an op this build does not know
     buf_handle: u64
     buf_bytes: u64
+    arg: u64
+    deadline_ns: u64
 
 # A control page as one end maps it.
 pub struct Control
@@ -90,6 +138,13 @@ pub fn control_seed_of(args: Span<StrView>) -> Option<u32>
             return seed_index(args[i + 1])
         i += 1
     None
+
+# True when `args` (argv, the program first) holds ADOPT_FLAG.
+pub fn adopting(args: Span<StrView>) -> bool
+    for i in 1..args.len
+        if args[i].eq(ADOPT_FLAG)
+            return true
+    false
 
 # `text` as a seed index: None for no number, and for one outside the
 # spawn's seeds.
@@ -119,7 +174,8 @@ impl Control
     pub fn init(self: @Control)
         *self.page() = ControlPage {
             magic: CONTROL_MAGIC, op: 0, asked: 0, answered: 0, status: 0, _pad: 0,
-            buf_handle: 0, buf_bytes: 0, len: 0,
+            buf_handle: 0, buf_bytes: 0, len: 0, arg: 0, took_us: 0, laps: [0; LAPS_MAX],
+            deadline_ns: 0,
         }
 
     # The page svcd made: the service checks this before it serves it.
@@ -129,14 +185,31 @@ impl Control
     # svcd: ask for a copy of the service's state in the buffer the service
     # holds as `buf_handle`, `buf_bytes` long. The request's sequence.
     pub fn ask_snapshot_copy(self: @Control, buf_handle: u64, buf_bytes: u64) -> u32
+        self.ask(ControlOp.SnapshotCopy, buf_handle, buf_bytes, 0)
+
+    # svcd: ask `op`, with the buffer the service holds as `buf_handle`,
+    # `buf_bytes` long (0 for none), and the op's argument. The request's
+    # sequence.
+    pub fn ask(self: @Control, op: ControlOp, buf_handle: u64, buf_bytes: u64, arg: u64) -> u32
+        self.ask_by(op, buf_handle, buf_bytes, arg, 0)
+
+    # svcd: ask as `ask` does, with a deadline on CLOCK_MONOTONIC: a Freeze
+    # the service cannot finish by then is refused Late, nothing frozen.
+    pub fn ask_by(
+        self: @Control, op: ControlOp, buf_handle: u64, buf_bytes: u64, arg: u64, deadline_ns: u64,
+    ) -> u32
         let p = self.page()
         # The sequence only has to differ from the last one answered.
         let seq: u32 = atomic_load(self.seq_word(ASKED_OFF)) +% 1
-        p.op = ControlOp.SnapshotCopy as u32
+        p.op = op as u32
         p.buf_handle = buf_handle
         p.buf_bytes = buf_bytes
+        p.arg = arg
         p.len = 0
         p.status = 0
+        p.took_us = 0
+        p.laps = [0; LAPS_MAX]
+        p.deadline_ns = deadline_ns
         fence()
         atomic_store(self.seq_word(ASKED_OFF), seq)
         seq
@@ -154,6 +227,21 @@ impl Control
             Some(r) => Some(Err(AnswerError.Refused(r)))
             None => Some(Err(AnswerError.BadStatus(p.status)))
 
+    # svcd: how long the service spent on the answer answer_of returned.
+    pub fn took_us(self: @Control) -> u64
+        (*self.page()).took_us
+
+    # svcd: each step's time in the answer answer_of returned; 0 past the
+    # steps the service timed.
+    pub fn laps(self: @Control) -> [LAPS_MAX]u64
+        (*self.page()).laps
+
+    # The service, before answer: each step's time, the first LAPS_MAX.
+    pub fn set_laps(self: @Control, laps: [u64])
+        let p = self.page()
+        for i in 0..LAPS_MAX
+            p.laps[i] = if i < laps.len then laps[i] else 0
+
     # The service: the request it has not answered, if any.
     pub fn next_asked(self: @Control) -> Option<Asked>
         let seq: u32 = atomic_load(self.seq_word(ASKED_OFF))
@@ -162,11 +250,16 @@ impl Control
         fence()
         let p = self.page()
         let op: Option<ControlOp> = ControlOp.from(p.op)
-        Some(Asked { seq: seq, op: op, buf_handle: p.buf_handle, buf_bytes: p.buf_bytes })
+        Some(Asked {
+            seq: seq, op: op, buf_handle: p.buf_handle, buf_bytes: p.buf_bytes, arg: p.arg,
+            deadline_ns: p.deadline_ns,
+        })
 
-    # The service: answer request `seq` with the bytes written, or a refusal.
-    pub fn answer(self: @Control, seq: u32, outcome: Result<u64, ControlRefusal>)
+    # The service: answer request `seq` with the bytes written, or a
+    # refusal, having spent `took_us` on it.
+    pub fn answer(self: @Control, seq: u32, outcome: Result<u64, ControlRefusal>, took_us: u64)
         let p = self.page()
+        p.took_us = took_us
         match outcome
             Ok(len) =>
                 p.len = len

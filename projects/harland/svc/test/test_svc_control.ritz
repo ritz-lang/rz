@@ -8,7 +8,7 @@ import ritzlib.span { Span }
 import ritzlib.strview { StrView }
 import svc_control {
     Control, ControlPage, ControlOp, ControlRefusal, AnswerError, Asked, CONTROL_BYTES,
-    control_at, control_seed_of,
+    control_at, control_seed_of, adopting, LAPS_MAX, FREEZE_STEPS, ADOPT_STEPS,
 }
 
 var g_page: [4096]u8
@@ -32,11 +32,11 @@ fn asked(c: @Control) -> Asked
         Some(a) => a
         None =>
             assert false, "a request is waiting"
-            Asked { seq: 0, op: None, buf_handle: 0, buf_bytes: 0 }
+            Asked { seq: 0, op: None, buf_handle: 0, buf_bytes: 0, arg: 0, deadline_ns: 0 }
 
 [[test]]
 fn test_control_page_fits_its_page() -> i32
-    assert sizeof(ControlPage) == 48, "the page's layout"
+    assert sizeof(ControlPage) == 136, "the page's layout"
     assert sizeof(ControlPage) as i64 <= CONTROL_BYTES, "within one page"
     0
 
@@ -61,16 +61,11 @@ fn test_a_snapshot_copy_is_seen_once_and_answered() -> i32
     let c = fresh()
     let seq = c.ask_snapshot_copy(77, 8192)
     assert c.answer_of(seq).is_none(), "no answer before the service writes one"
+    assert op_of(@c) == ControlOp.SnapshotCopy, "a snapshot copy"
     let a = asked(@c)
     assert a.seq == seq, "the request's sequence"
-    match a.op
-        Some(op) =>
-            match op
-                SnapshotCopy => pass
-        None =>
-            assert false, "a snapshot copy"
     assert a.buf_handle == 77 and a.buf_bytes == 8192, "the buffer"
-    c.answer(a.seq, Ok(5000))
+    c.answer(a.seq, Ok(5000), 0)
     assert c.next_asked().is_none(), "answered once"
     match c.answer_of(seq)
         Some(r) =>
@@ -87,7 +82,7 @@ fn test_a_snapshot_copy_is_seen_once_and_answered() -> i32
 fn test_a_refusal_reaches_svcd_by_name() -> i32
     let c = fresh()
     let seq = c.ask_snapshot_copy(1, 4096)
-    c.answer(asked(@c).seq, Err(ControlRefusal.TooSmall))
+    c.answer(asked(@c).seq, Err(ControlRefusal.TooSmall), 0)
     match c.answer_of(seq)
         Some(r) =>
             match r
@@ -110,7 +105,7 @@ fn test_an_unknown_op_and_status_are_named_not_guessed() -> i32
     let p = c.base as *ControlPage
     p.op = 99
     assert asked(@c).op.is_none(), "an op this build does not know"
-    c.answer(seq, Ok(0))
+    c.answer(seq, Ok(0), 0)
     p.status = 42
     match c.answer_of(seq)
         Some(r) =>
@@ -131,7 +126,7 @@ fn test_an_unknown_op_and_status_are_named_not_guessed() -> i32
 fn test_an_answer_to_an_older_request_is_not_the_new_ones() -> i32
     let c = fresh()
     let first = c.ask_snapshot_copy(1, 4096)
-    c.answer(first, Ok(10))
+    c.answer(first, Ok(10), 0)
     let second = c.ask_snapshot_copy(2, 4096)
     assert second != first, "a new sequence"
     assert c.answer_of(second).is_none(), "the old answer is not the new one's"
@@ -169,4 +164,120 @@ fn test_control_flag_without_a_seed_index_names_none() -> i32
     assert seed_in(@negative).is_none(), "negative"
     var past: [3]StrView = ["/bin/netd", "--control", "16"]
     assert seed_in(@past).is_none(), "past the last seed"
+    0
+
+# The op `c` holds; fails the calling test for none.
+[[test_helper]]
+fn op_of(c: @Control) -> ControlOp
+    match asked(c).op
+        Some(op) => op
+        None =>
+            assert false, "an op this build knows"
+            ControlOp.SnapshotCopy
+
+[[test]]
+fn test_each_swap_step_is_asked_as_its_own_op() -> i32
+    let c = fresh()
+    let steps: [3]ControlOp = [ControlOp.Freeze, ControlOp.Thaw, ControlOp.Adopt]
+    for i in 0..3
+        let seq = c.ask(steps[i], 0, 0, 0)
+        assert op_of(@c) == steps[i], "the op asked"
+        c.answer(seq, Ok(0), 0)
+    0
+
+[[test]]
+fn test_a_freeze_answer_carries_the_bytes_and_the_time_taken() -> i32
+    let c = fresh()
+    let seq = c.ask(ControlOp.Freeze, 5, 16384, 0)
+    let a = asked(@c)
+    assert a.buf_handle == 5 and a.buf_bytes == 16384, "the buffer to serialize into"
+    c.answer(a.seq, Ok(3000), 1250)
+    match c.answer_of(seq)
+        Some(r) =>
+            match r
+                Ok(len) =>
+                    assert len == 3000, "the bytes written"
+                Err(_) =>
+                    assert false, "frozen"
+        None =>
+            assert false, "answered"
+    assert c.took_us() == 1250, "how long the service took"
+    0
+
+[[test]]
+fn test_an_adopt_names_the_snapshot_length() -> i32
+    let c = fresh()
+    let seq = c.ask(ControlOp.Adopt, 9, 16384, 3000)
+    let a = asked(@c)
+    assert a.seq == seq and a.arg == 3000, "the bytes the frozen service wrote"
+    0
+
+[[test]]
+fn test_the_swap_refusals_are_named() -> i32
+    assert ControlRefusal.NotAdoptable.name().eq("this service cannot be handed over live")
+    assert ControlRefusal.NotTaken.name().eq("the device was not handed over")
+    assert ControlRefusal.NotRestored.name().eq("the snapshot did not restore")
+    assert ControlRefusal.WrongState.name().eq("not in a state to do that")
+    0
+
+[[test]]
+fn test_each_op_has_a_word_for_the_log() -> i32
+    assert ControlOp.SnapshotCopy.word().eq("snapshot copy")
+    assert ControlOp.Freeze.word().eq("freeze")
+    assert ControlOp.Thaw.word().eq("thaw")
+    assert ControlOp.Adopt.word().eq("adopt")
+    0
+
+[[test]]
+fn test_adopting_finds_the_flag_after_the_program() -> i32
+    var with: [4]StrView = ["/bin/netd", "--adopt", "--control", "2"]
+    assert adopting(@with), "a successor"
+    var without: [3]StrView = ["/bin/netd", "--control", "2"]
+    assert not adopting(@without), "a live netd"
+    var program: [1]StrView = ["--adopt"]
+    assert not adopting(@program), "the program's own name is not a flag"
+    0
+
+[[test]]
+fn test_an_answer_carries_each_steps_time_for_the_log() -> i32
+    let c = fresh()
+    let seq = c.ask(ControlOp.Freeze, 5, 16384, 0)
+    var laps: [3]u64 = [600, 70, 40]
+    c.set_laps(@laps)
+    c.answer(asked(@c).seq, Ok(3000), 710)
+    assert c.answer_of(seq).is_some(), "answered"
+    let got: [LAPS_MAX]u64 = c.laps()
+    assert got[0] == 600 and got[1] == 70 and got[2] == 40, "each step"
+    assert got[3] == 0, "no step past the ones written"
+    let again = c.ask(ControlOp.Adopt, 5, 16384, 3000)
+    let fresh_laps: [LAPS_MAX]u64 = c.laps()
+    assert fresh_laps[0] == 0, "a new request clears the last one's steps"
+    assert again != seq
+    0
+
+[[test]]
+fn test_set_laps_keeps_only_what_fits() -> i32
+    let c = fresh()
+    var many: [10]u64 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    c.set_laps(@many)
+    let got: [LAPS_MAX]u64 = c.laps()
+    assert got[LAPS_MAX - 1] == LAPS_MAX as u64, "the last that fits"
+    0
+
+[[test]]
+fn test_each_swap_op_names_its_steps_within_the_laps() -> i32
+    assert FREEZE_STEPS.len <= LAPS_MAX and ADOPT_STEPS.len <= LAPS_MAX
+    assert FREEZE_STEPS[0].eq("map") and ADOPT_STEPS[0].eq("assign")
+    0
+
+[[test]]
+fn test_a_freeze_names_the_deadline_it_must_freeze_by() -> i32
+    let c = fresh()
+    let seq = c.ask_by(ControlOp.Freeze, 5, 16384, 0, 123456789)
+    let a = asked(@c)
+    assert a.seq == seq and a.deadline_ns == 123456789, "the deadline svcd set"
+    let plain = c.ask(ControlOp.Adopt, 5, 16384, 3000)
+    assert asked(@c).deadline_ns == 0, "none unless asked"
+    assert plain != seq
+    assert ControlRefusal.Late.name().eq("the deadline passed: nothing was frozen")
     0

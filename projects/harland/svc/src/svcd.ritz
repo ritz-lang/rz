@@ -22,9 +22,12 @@
 # (src/svcd_trial.ritz): a rehearsal starts the candidate binary in a
 # sandbox job of its own, with a copy of the live service's state when
 # asked, and records its verdict in a ledger; a swap is refused unless the
-# binary passed its latest rehearsal or the request skips it. With no live
-# handover yet, a cleared swap restarts the service stop-start on the new
-# binary.
+# binary passed its latest rehearsal or the request skips it. A cleared
+# swap of a service running with a control page is live (live_swap,
+# docs/NETD_LIVE_SWAP.md section 3): the successor starts beside it, the
+# live service freezes into a snapshot buffer, the successor adopts it and
+# its device, and svcd logs the blackout. Any other is a stop-start restart
+# on the new binary.
 #
 # `svc restart` queues the same way. A restart ends the service's job and
 # starts it again at once, outside the crash budget. A restart's binary is
@@ -43,6 +46,8 @@ import ritzlib.errno { Errno }
 import ritzlib.fs { list_dir, path_join, read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
+import ritzlib.timer { now_nanos }
+import ritzlib.shm { Shm, SHM_RIGHT_READ, SHM_RIGHT_WRITE }
 import ritzlib.job { Job, CAP_TYPE_JOB, JOB_RIGHT_DERIVE, JOB_RIGHT_GRANT, JOB_RIGHT_SPAWN }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -50,13 +55,15 @@ import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
-import svc_control { CONTROL_FLAG }
+import svc_control {
+    ADOPT_FLAG, ADOPT_STEPS, CONTROL_FLAG, ControlOp, ControlRefusal, FREEZE_STEPS, LAPS_MAX,
+}
 import svc_manifest { CapGrant, CapKind, Managed, Manifest, parse_manifest, services_dir }
 import svc_restart { Restarts, Verdict, restarts_new }
 import svc_rehearse { Action, Clearance, Ledger, Outcome, Request, ledger_new }
 import svcd_trial {
-    Candidate, ControlShm, Finish, Queued, StateCopy, control_new, digest_of,
-    finish_request, make_requests_dir, next_request, start_candidate,
+    Candidate, ControlShm, CopyError, Finish, Queued, StateCopy, STATE_COPY_BYTES, control_new,
+    digest_of, finish_request, make_requests_dir, next_request, start_candidate,
 }
 import svcd_binary { BinaryError, drop_copy, make_binary_dir, verified_copy }
 
@@ -222,7 +229,7 @@ impl Service
                 self.on_exit(running, EXIT_LOST, now_ms)
 
     fn start(self: @&Service, holdings: @Holdings, now_ms: i64)
-        match start_service(holdings, @self.manifest, self.program())
+        match start_service(holdings, @self.manifest, self.program(), false)
             Ok(running) =>
                 let job_id: u64 = running.job.id().unwrap_or(0)
                 let pid: i32 = running.child.pid()
@@ -295,7 +302,7 @@ fn seeds_for(holdings: @Holdings, manifest: @Manifest) -> Result<Vec<Seed>, Star
 # Start `program`, `manifest`'s or svcd's copy of a verified binary, in a
 # new job under `system` with exactly the capabilities the manifest lists.
 fn start_service(
-    holdings: @Holdings, manifest: @Manifest, program: StrView,
+    holdings: @Holdings, manifest: @Manifest, program: StrView, adopt: bool,
 ) -> Result<Running, StartError>
     let seeds: Vec<Seed> = seeds_for(holdings, manifest)?
     let job: Job = match holdings.system.create_child()
@@ -309,7 +316,7 @@ fn start_service(
                 end_job(@job, manifest.name.as_view())
                 return Err(StartError.Control(e))
     var narrowed: Vec<CapHandle> = vec_new<CapHandle>()
-    let spawned = spawn_into(@job, manifest, program, @seeds, @control, @&narrowed)
+    let spawned = spawn_into(@job, manifest, program, adopt, @seeds, @control, @&narrowed)
     # The child holds its own copies; svcd's narrowed ones go.
     for i in 0..narrowed.len()
         let _ = narrowed.get(i).close()
@@ -328,13 +335,15 @@ fn start_service(
 # to its grant's rights, the narrowed handles left in `narrowed` for the
 # caller to drop once the child holds its copies.
 fn spawn_into(
-    job: @Job, manifest: @Manifest, program: StrView, seeds: @Vec<Seed>,
+    job: @Job, manifest: @Manifest, program: StrView, adopt: bool, seeds: @Vec<Seed>,
     control: @Option<ControlShm>, narrowed: @&Vec<CapHandle>,
 ) -> Result<Child, StartError>
     var argv: Vec<StrView> = vec_new<StrView>()
     argv.push(program)
     for i in 0..manifest.args.len()
         argv.push(manifest.args[i].as_view())
+    if adopt
+        argv.push(ADOPT_FLAG)
     # The control page is the last seed, after the manifest's and the job:
     # named by index, so the service never takes another SHM seed for it.
     var control_seed: String = string_new()
@@ -487,7 +496,9 @@ fn serve_requests(desk: @&Desk, services: @&Vec<Service>, holdings: @Holdings, n
     match req.action
         Rehearse(state) =>
             begin_rehearsal(desk, @services[at], holdings, path, binary, digest, state)
-        Swap(skip) => swap(desk, @&services[at], path, binary, digest, skip, now_ms)
+        Swap(skip) =>
+            let limit: i64 = req.freeze_ms.unwrap_or(FREEZE_LIMIT_MS)
+            swap(desk, @&services[at], holdings, path, binary, digest, skip, limit, now_ms)
         Restart => pass
 
 # Start a rehearsal of `binary` as `service`, with a copy of the live
@@ -561,31 +572,300 @@ fn end_rehearsal(desk: @&Desk, trial: @Trial, finish: Finish)
     let outcome: Outcome = if passed then Outcome.Passed else Outcome.Failed
     finish_request(trial.path.as_view(), outcome, why.as_view())
 
-# A swap of `service` to `binary`, if the gate clears it. With no live
-# handover yet, a cleared swap restarts the service on the new binary.
+# A swap of `service` to `binary`, if the gate clears it: live when the
+# service runs with a control page (live_swap), else stop-start.
 fn swap(
-    desk: @&Desk, service: @&Service, path: StrView, binary: StrView, digest: [32]u8,
-    skip: bool, now_ms: i64,
+    desk: @&Desk, service: @&Service, holdings: @Holdings, path: StrView, binary: StrView,
+    digest: [32]u8, skip: bool, freeze_ms: i64, now_ms: i64,
 )
     let name: StrView = service.name()
     var why: String = string_new()
-    match desk.ledger.gate(name, digest, skip)
+    let clearance: Clearance = match desk.ledger.gate(name, digest, skip)
+        Ok(c) => c
         Err(refusal) =>
             format_into(@&why, "swap of {name} to {binary}: {refusal.name()}")
             finish_request(path, Outcome.Refused, why.as_view())
-        Ok(clearance) =>
-            let cleared: StrView = match clearance
-                Rehearsed => "rehearsed"
-                Skipped => "rehearsal skipped"
-            service.manifest.exec = string_from(binary)
-            service.set_binary(None)
-            match service.state
-                Up(running) => retire(running, name)
-                Waiting(_) => pass
-                Stopped | Failed => pass
+            return
+    let cleared: StrView = match clearance
+        Rehearsed => "rehearsed"
+        Skipped => "rehearsal skipped"
+    let live: Option<Running> = match service.state
+        Up(running) => if running.control.is_some() then Some(running) else None
+        Waiting(_) => None
+        Stopped | Failed => None
+    let running: Running = match live
+        Some(r) => r
+        None =>
+            stop_start(service, binary)
             service.state = State.Waiting(now_ms)
-            format_into(@&why, "swap of {name} to {binary} ({cleared}): restarting stop-start")
+            format_into(@&why, "swap of {name} to {binary} ({cleared}): ")
+            format_into(@&why, "not running live, restarting stop-start")
             finish_request(path, Outcome.Passed, why.as_view())
+            return
+    match live_swap(service, holdings, running, binary, freeze_ms)
+        Ok(took) =>
+            format_into(@&why, "swap of {name} to {binary} ({cleared}): live, ")
+            format_into(@&why, "blackout {took.blackout_us} us ")
+            format_into(@&why, "(freeze {took.freeze_us} us, adopt {took.adopt_us} us)")
+            finish_request(path, Outcome.Passed, why.as_view())
+        Err(e) =>
+            let detail: String = e.describe(name)
+            format_into(@&why, "swap of {name} to {binary}: {detail.as_view()}")
+            finish_request(path, Outcome.Failed, why.as_view())
+
+# Run `service` from `binary` from now on, ending what runs now.
+fn stop_start(service: @&Service, binary: StrView)
+    service.manifest.exec = string_from(binary)
+    service.set_binary(None)
+    match service.state
+        Up(running) => retire(running, service.name())
+        Waiting(_) => pass
+        Stopped | Failed => pass
+
+# How long a swap's successor has to say it is ready, and to answer Adopt,
+# in ms; the live service's default for Freeze (docs/NETD_LIVE_SWAP.md
+# section 3); and for a Thaw after a late Freeze.
+const READY_LIMIT_MS: i64 = 10000
+const READY_SLICE_MS: i64 = 100
+# The snapshot buffer a swap tries first: a netd's state with a few dozen
+# busy connections fits; one that does not is frozen into STATE_COPY_BYTES.
+const SNAPSHOT_FIRST_BYTES: i64 = 1048576
+# How long svcd waits for any answer to a Freeze: the service enforces the
+# swap's own limit, so this only catches one that does not answer at all.
+const FREEZE_ANSWER_LIMIT_MS: i64 = 2000
+const NS_PER_MS: i64 = 1000000
+const ADOPT_LIMIT_MS: i64 = 5000
+const FREEZE_LIMIT_MS: i64 = 5
+const THAW_LIMIT_MS: i64 = 5000
+# How long svcd waits for a successor that refused Adopt to exit, in ms.
+const SUCCESSOR_EXIT_MS: i64 = 2000
+const SUCCESSOR_EXIT_POLL_MS: i64 = 10
+# A successor's exit when it refused Adopt before the device moved
+# (system/src/netd.ritz).
+const EXIT_NOT_ADOPTED: i32 = 40
+const US_PER_MS: i64 = 1000
+
+# What a live swap measured: the blackout from svcd's Freeze to the
+# successor's answer to Adopt, and what each side said it spent.
+struct SwapTook
+    blackout_us: i64
+    freeze_us: u64
+    adopt_us: u64
+
+# Why a live swap did not happen, and what svcd did about it.
+enum SwapError
+    Buffer(Errno)               # no snapshot buffer, or it would not be granted
+    NotStarted(StartError)      # the successor did not start
+    NotReady                    # the successor did not say it was ready
+    NotFrozen(CopyError)        # the live service refused Freeze, or was late: it runs on
+    NotAdopted(CopyError)       # refused before taking the device: the live service runs on
+    Lost(CopyError)             # the device moved and the successor failed: restarting afresh
+
+impl SwapError
+    fn describe(self: @SwapError, name: StrView) -> String
+        var out: String = string_new()
+        match *self
+            Buffer(e) => format_into(@&out, "no snapshot buffer: {e.name()}")
+            NotStarted(e) =>
+                let why: String = e.describe()
+                format_into(@&out, "the successor did not start: {why.as_view()}")
+            NotReady =>
+                format_into(@&out, "the successor exited, or was not ready in {READY_LIMIT_MS} ms")
+            NotFrozen(e) =>
+                let why: String = e.describe()
+                format_into(@&out, "{name} did not freeze: {why.as_view()}; it keeps running")
+            NotAdopted(e) =>
+                let why: String = e.describe()
+                format_into(@&out, "the successor did not adopt: {why.as_view()}; {name} thawed")
+            Lost(e) =>
+                let why: String = e.describe()
+                format_into(@&out, "the successor failed after taking the device: ")
+                format_into(@&out, "{why.as_view()}; restarting {name}")
+        out
+
+# Swap `running`, `service`'s live process, for one started from `binary`
+# with its state (docs/NETD_LIVE_SWAP.md section 3): start the successor
+# with --adopt and wait for it to say it is ready; Freeze the live service
+# into a snapshot buffer within `freeze_ms`; grant the successor that buffer
+# and Adopt. On success the
+# successor is the service and the old process's job is ended. Before the
+# device moves, any failure leaves the live service running, thawed if it
+# froze; after, the service is restarted afresh.
+fn live_swap(
+    service: @&Service, holdings: @Holdings, running: Running, binary: StrView, freeze_ms: i64,
+) -> Result<SwapTook, SwapError>
+    let name: StrView = service.name()
+    let next: Running = match start_service(holdings, @service.manifest, binary, true)
+        Ok(r) => r
+        Err(e) => return Err(SwapError.NotStarted(e))
+    let old_pid: i32 = running.child.pid()
+    let new_pid: i32 = next.child.pid()
+    let page_next: ControlShm = control_of(@next)
+    if not successor_ready(@next, @page_next)
+        retire(next, name)
+        return Err(SwapError.NotReady)
+    let page_live: ControlShm = control_of(@running)
+    var snap: Snapshot = match freeze_live(@page_live, old_pid, freeze_ms)
+        Ok(f) => f
+        Err(e) =>
+            retire(next, name)
+            if unanswered(@e)
+                thaw(@page_live, name)
+            return Err(e)
+    defer snap.buffer.revoke()
+    let frozen_at: Instant = snap.asked_at
+    let len: u64 = snap.len
+    let theirs: u64 = match snap.buffer.grant_to(new_pid, SHM_RIGHT_READ)
+        Ok(h) => h as u64
+        Err(e) =>
+            retire(next, name)
+            thaw(@page_live, name)
+            return Err(SwapError.Buffer(e))
+    let freeze_us: u64 = page_live.took_us()
+    let freeze_laps: [LAPS_MAX]u64 = page_live.laps()
+    let adopt_limit_us: i64 = ADOPT_LIMIT_MS * US_PER_MS
+    match page_next.request(ControlOp.Adopt, theirs, snap.bytes as u64, len, adopt_limit_us)
+        Ok(_) => pass
+        Err(e) =>
+            if successor_exit(@next).unwrap_or(EXIT_LOST) == EXIT_NOT_ADOPTED
+                retire(next, name)
+                thaw(@page_live, name)
+                return Err(SwapError.NotAdopted(e))
+            retire(next, name)
+            retire(running, name)
+            service.state = State.Waiting(0)
+            return Err(SwapError.Lost(e))
+    let blackout_us: i64 = frozen_at.elapsed().as_micros()
+    let adopt_us: u64 = page_next.took_us()
+    let adopt_laps: [LAPS_MAX]u64 = page_next.laps()
+    retire(running, name)
+    var line: String = string_new()
+    format_into(@&line, "[svcd] swapped {name} pid {old_pid} for pid {new_pid}: ")
+    format_into(@&line, "blackout {blackout_us} us ")
+    format_into(@&line, "(freeze {freeze_us} us: ")
+    laps_into(@&line, @FREEZE_STEPS, @freeze_laps)
+    format_into(@&line, "; adopt {adopt_us} us: ")
+    laps_into(@&line, @ADOPT_STEPS, @adopt_laps)
+    format_into(@&line, ")\n")
+    print("{line.as_view()}")
+    service.manifest.exec = string_from(binary)
+    service.set_binary(None)
+    service.state = State.Up(next)
+    Ok(SwapTook { blackout_us: blackout_us, freeze_us: freeze_us, adopt_us: adopt_us })
+
+# "name us, name us, ..." for each step `names` names.
+fn laps_into(out: @&String, names: [StrView], laps: @[LAPS_MAX]u64)
+    for i in 0..names.len
+        if i > 0
+            format_into(out, ", ")
+        format_into(out, "{names[i]} {laps[i]}")
+
+# A frozen live service's state: the buffer it wrote it into, that
+# buffer's size, the bytes written, and when the Freeze was asked.
+struct Snapshot
+    buffer: Shm
+    bytes: i64
+    len: u64
+    asked_at: Instant
+
+# The live service `pid` frozen into a buffer of SNAPSHOT_FIRST_BYTES, or
+# of STATE_COPY_BYTES when its state did not fit that: it refuses a buffer
+# too small before it freezes anything. A smaller buffer is quicker for
+# both sides to map, inside the blackout. The service holds itself to the
+# `freeze_ms` deadline (refused Late, nothing frozen, when it cannot): svcd
+# only waits, FREEZE_ANSWER_LIMIT_MS, for a service that does not answer.
+fn freeze_live(page: @ControlShm, pid: i32, freeze_ms: i64) -> Result<Snapshot, SwapError>
+    var bytes: i64 = SNAPSHOT_FIRST_BYTES
+    loop
+        var buffer: Shm = match Shm.create(bytes)
+            Ok(b) => b
+            Err(e) => return Err(SwapError.Buffer(e))
+        let ours: u64 = match buffer.grant_to(pid, SHM_RIGHT_READ | SHM_RIGHT_WRITE)
+            Ok(h) => h as u64
+            Err(e) =>
+                let _ = buffer.revoke()
+                return Err(SwapError.Buffer(e))
+        let asked_at: Instant = Instant.now()
+        let deadline_ns: u64 = (now_nanos() + freeze_ms * NS_PER_MS) as u64
+        let limit_us: i64 = FREEZE_ANSWER_LIMIT_MS * US_PER_MS
+        match page.request_by(ControlOp.Freeze, ours, bytes as u64, 0, deadline_ns, limit_us)
+            Ok(len) =>
+                return Ok(Snapshot { buffer: buffer, bytes: bytes, len: len, asked_at: asked_at })
+            Err(e) =>
+                let _ = buffer.revoke()
+                if bytes >= STATE_COPY_BYTES or not too_small(@e)
+                    return Err(SwapError.NotFrozen(e))
+                bytes = STATE_COPY_BYTES
+
+# The live service never answered the Freeze: it may have frozen since.
+fn unanswered(e: @SwapError) -> bool
+    match *e
+        NotFrozen(c) =>
+            match c
+                NoAnswer(_) => true
+                Buffer(_) => false
+                Notify(_) => false
+                Answer(_) => false
+        Buffer(_) => false
+        NotStarted(_) => false
+        NotReady => false
+        NotAdopted(_) => false
+        Lost(_) => false
+
+# The service refused because its state does not fit the buffer.
+fn too_small(e: @CopyError) -> bool
+    match *e
+        Answer(a) =>
+            match a
+                Refused(why) => why == ControlRefusal.TooSmall
+                BadStatus(_) => false
+        Buffer(_) => false
+        Notify(_) => false
+        NoAnswer(_) => false
+
+# The control page of a process started with one: `control = true` is why
+# live_swap was called, and start_service makes the successor's.
+fn control_of(running: @Running) -> ControlShm
+    match running.control
+        Some(c) => c
+        None => unreachable("a live swap's processes have control pages")
+
+# The swap is off: the live service serves again. A Thaw that finds it
+# never froze is answered the same.
+fn thaw(page: @ControlShm, name: StrView)
+    match page.request(ControlOp.Thaw, 0, 0, 0, THAW_LIMIT_MS * US_PER_MS)
+        Ok(_) => print("[svcd] {name} thawed\n")
+        Err(e) =>
+            let why: String = e.describe()
+            print("[svcd] {name} did not thaw: {why.as_view()}\n")
+
+# The successor said it is ready within READY_LIMIT_MS; false at once if
+# it exits first.
+fn successor_ready(next: @Running, page: @ControlShm) -> bool
+    var child: Child = next.child
+    for _ in 0..READY_LIMIT_MS / READY_SLICE_MS
+        if page.await_ready(READY_SLICE_MS)
+            return true
+        match child.try_wait()
+            Ok(exited) =>
+                if exited.is_some()
+                    return false
+            Err(_) => return false
+    false
+
+# The successor's exit status once it has exited, waiting at most
+# SUCCESSOR_EXIT_MS; None while it runs on.
+fn successor_exit(next: @Running) -> Option<i32>
+    var child: Child = next.child
+    for _ in 0..SUCCESSOR_EXIT_MS / SUCCESSOR_EXIT_POLL_MS
+        match child.try_wait()
+            Ok(exited) =>
+                match exited
+                    Some(code) => return Some(code)
+                    None => pass
+            Err(_) => return None
+        sleep_ms(SUCCESSOR_EXIT_POLL_MS)
+    None
 
 # Restart `service` now, from `binary` if one is given and its signature
 # holds, and answer the request at `path`.

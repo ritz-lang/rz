@@ -9,11 +9,17 @@
 # counted and not written. The IOVAs are arbitrary numbers distinct from
 # the CPU addresses, so a mix-up of the two names no buffer.
 
-import driver_abi.boot { DriverBoot, DriverWindow, DRIVER_BOOT_MAGIC, VIRTIO_WINDOW_COMMON, VIRTIO_WINDOW_NOTIFY, VIRTIO_WINDOW_ISR, VIRTIO_WINDOW_DEVICE }
+import driver_abi.boot {
+    DriverBoot, DriverWindow, DRIVER_BOOT_MAGIC, VIRTIO_WINDOW_COMMON, VIRTIO_WINDOW_NOTIFY,
+    VIRTIO_WINDOW_ISR, VIRTIO_WINDOW_DEVICE,
+}
 import driver_abi.dma { DMA_ALLOC_MAX }
 import driver_abi.frame_ring { FRAME_MAX }
 import driver_abi.link { NetInfo, NETDEV_TYPE_VIRTIO, ETH_HEADER_LEN }
-import virtio_abi.virtq { Virtqueue, VringDesc, VringUsed, VringAvail, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, vq_get_desc, vq_alloc_desc }
+import virtio_abi.virtq {
+    TX_SLOTS_MAX, VIRTQ_MAX_SIZE, Virtqueue, VringDesc, VringUsed, VringAvail, VRING_DESC_F_NEXT,
+    VRING_DESC_F_WRITE, vq_get_desc, vq_alloc_desc,
+}
 import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, DmaRun }
 import ritzlib.endian { endian_read_u16_le, endian_write_u16_le, endian_write_u64_le }
 import ritzlib.span { span_from_ptr }
@@ -29,6 +35,7 @@ import nic.virtio {
     VIRTIO_NET_F_CSUM, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_GUEST_TSO4,
     VIRTIO_NET_HDR_GSO_TCPV4, TSO_PAYLOAD_MAX, virtio_net_wanted_features,
     VIRTIO_NET_F_MRG_RXBUF, RX_MERGE_MAX, virtio_net_accepted_features,
+    VirtioFrozen, FreezeRefusal, ResumeError,
 }
 import nic.rss { Steering, SteerError, RSS_TABLE_LEN, RSS_KEY_LEN }
 
@@ -1467,4 +1474,191 @@ fn test_rx_merge_refuses_a_buffer_the_pool_does_not_hold() -> i32
     assert recv_one(n).is_none(), "a descriptor naming no buffer drops the frame"
     assert n.q.rx_dropped == 2, "counted"
     assert avail_idx(@n.q.rx) == RX_BUFFERS as u16 + 2, "only the heads go back"
+    0
+
+# ---------------------------------------------------------------------------
+# Freeze and resume: a successor carries on over the same ring memory
+# ---------------------------------------------------------------------------
+
+# The successor's driver: a second NIC over the same rings and pools, as
+# netd B maps them at netd A's addresses.
+var g_successor: VirtioNic
+
+# What `n` froze as. Fails the calling test when it refuses.
+[[test_helper]]
+fn frozen_of(n: @VirtioNic) -> VirtioFrozen
+    match n.frozen()
+        Ok(f) => f
+        Err(_) =>
+            assert false, "a NIC that does not steer freezes"
+            var none: VirtioFrozen
+            none
+
+# The successor, resumed from `f`. Fails the calling test when it refuses.
+[[test_helper]]
+fn resumed(f: @VirtioFrozen) -> @&VirtioNic
+    match g_successor.resume(f, virtio_link_info(mac(), true, None))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a record frozen from a live NIC resumes"
+    @&g_successor
+
+[[test]]
+fn test_a_resumed_nic_receives_what_landed_before_and_during_the_freeze() -> i32
+    let a = fresh()
+    let x: [60]u8 = frame_of(20, 1)
+    device_receive(a, 3, head(@x, 20))
+    release_one(a, must_rx(a))
+    let y: [60]u8 = frame_of(30, 2)
+    device_receive(a, 4, head(@y, 30))
+    let f: VirtioFrozen = frozen_of(a)
+    let z: [60]u8 = frame_of(40, 3)
+    device_receive(a, 5, head(@z, 40))
+    let b = resumed(@f)
+    let first: RxFrame = must_rx(b)
+    assert first.bytes.len == 30 and first.bytes[0] == 2, "the frame A had not taken comes first"
+    let second: RxFrame = must_rx(b)
+    assert second.bytes.len == 40 and second.bytes[0] == 3, "then the one that landed while frozen"
+    assert recv_one(b).is_none(), "the frame A consumed is not delivered again"
+    release_one(b, first)
+    assert avail_idx(@b.q.rx) == RX_BUFFERS as u16 + 2, "B's repost follows A's on the avail ring"
+    assert last_avail(@b.q.rx) == 4
+    release_one(b, second)
+    0
+
+# The offloads come from the features A negotiated, not from whatever the
+# successor's driver held: TSO needs CSUM and HOST_TSO4, merging MRG_RXBUF.
+[[test]]
+fn test_a_resumed_nic_takes_its_offloads_from_the_frozen_features() -> i32
+    let a = fresh()
+    a.features = VIRTIO_NET_F_CSUM | VIRTIO_NET_F_HOST_TSO4 | VIRTIO_NET_F_MRG_RXBUF
+    let offloaded: VirtioFrozen = frozen_of(a)
+    g_successor.q.offload(0)
+    let b = resumed(@offloaded)
+    assert b.q.tx_csum_offload(), "CSUM finishes the checksum"
+    assert b.q.tx_tso_bytes() == TSO_PAYLOAD_MAX, "CSUM and HOST_TSO4 segment"
+    assert b.q.mergeable, "MRG_RXBUF merges"
+    a.features = 0
+    let plain: VirtioFrozen = frozen_of(a)
+    let c = resumed(@plain)
+    assert not c.q.tx_csum_offload(), "no CSUM"
+    assert c.q.tx_tso_bytes() == 0, "no TSO"
+    assert not c.q.mergeable, "no merging"
+    0
+
+# A merged frame A held went with A: its buffers were reposted when it was
+# copied, so the successor's merge buffer starts free.
+[[test]]
+fn test_a_resumed_nic_starts_with_its_merge_buffer_free() -> i32
+    let a = fresh()
+    let f: VirtioFrozen = frozen_of(a)
+    g_successor.q.merge_out = true
+    let b = resumed(@f)
+    assert not b.q.merge_out, "the merge buffer is free"
+    0
+
+[[test]]
+fn test_a_resumed_nic_reclaims_tx_the_device_finished_after_the_freeze() -> i32
+    let a = fresh()
+    for i in 0..TX_BUFFERS
+        send_one(a, must_tx(a), 60)
+    let f: VirtioFrozen = frozen_of(a)
+    let first: u16 = (*a.q.tx.avail).ring[0]
+    device_return(@a.q.tx, first as u32, 72)
+    let b = resumed(@f)
+    let again: TxFrame = match b.tx_buffer()
+        Some(t) => t
+        None =>
+            assert false, "the completed send's buffer is free again"
+            return 1
+    assert b.tx_buffer().is_none(), "the sends still in flight stay the device's"
+    send_one(b, again, 60)
+    assert avail_idx(@b.q.tx) == TX_BUFFERS as u16 + 1, "B's send follows A's on the avail ring"
+    0
+
+[[test]]
+fn test_a_buffer_held_unsent_at_the_freeze_is_free_after_resume() -> i32
+    let a = fresh()
+    let held: TxFrame = must_tx(a)
+    assert held.token != NONE
+    let f: VirtioFrozen = frozen_of(a)
+    let b = resumed(@f)
+    assert b.q.tx.free_count == QNUM, "its descriptor is free"
+    for i in 0..TX_BUFFERS
+        match b.tx_buffer()
+            Some(_) => pass
+            None =>
+                assert false, "every buffer can be taken again"
+                return 1
+    0
+
+[[test]]
+fn test_a_resumed_nic_rings_both_doorbells_once() -> i32
+    let a = fresh()
+    a.kick()
+    let f: VirtioFrozen = frozen_of(a)
+    let b = resumed(@f)
+    b.kick()
+    b.kick()
+    assert b.q.rx_kicks == 1 and b.q.tx_kicks == 1
+    0
+
+[[test]]
+fn test_a_steering_nic_refuses_to_freeze() -> i32
+    let n = fresh()
+    n.layout_steering(mq_dma(), CTRL_NUM)
+    match n.frozen()
+        Ok(_) =>
+            assert false, "pair 1 and the control queue are not carried"
+        Err(e) =>
+            assert e == FreezeRefusal.Steers
+    0
+
+fn resumed_ok(f: @VirtioFrozen) -> bool
+    match g_successor.resume(f, virtio_link_info(mac(), true, None))
+        Ok(_) => true
+        Err(_) => false
+
+# True when the successor refuses `f` as `want`.
+fn refused_as(f: @VirtioFrozen, want: ResumeError) -> bool
+    match g_successor.resume(f, virtio_link_info(mac(), true, None))
+        Ok(_) => false
+        Err(e) => e == want
+
+[[test]]
+fn test_resume_refuses_a_record_that_breaks_a_queue() -> i32
+    let a = fresh()
+    let good: VirtioFrozen = frozen_of(a)
+    var f: VirtioFrozen = good
+    f.rx.free_count = QNUM + 1
+    assert refused_as(@f, ResumeError.BadQueue), "more free descriptors than the queue has"
+    f = good
+    f.tx.num = 0
+    assert refused_as(@f, ResumeError.BadQueue), "an empty queue"
+    f = good
+    f.tx.num = VIRTQ_MAX_SIZE + 1
+    assert refused_as(@f, ResumeError.BadQueue), "a queue past the largest size"
+    f = good
+    f.rx.free_head = QNUM + 1
+    assert refused_as(@f, ResumeError.BadQueue), "a free list past the queue"
+    f = good
+    f.tx.ring.virt = 0
+    assert refused_as(@f, ResumeError.BadQueue), "no ring memory"
+    assert resumed_ok(@good), "the record as frozen"
+    0
+
+[[test]]
+fn test_resume_refuses_tx_slots_past_the_queue() -> i32
+    let a = fresh()
+    let good: VirtioFrozen = frozen_of(a)
+    var f: VirtioFrozen = good
+    f.tx_slots.count = TX_SLOTS_MAX + 1
+    assert refused_as(@f, ResumeError.BadSlots), "more slots than exist"
+    f = good
+    f.tx_slots.next = f.tx_slots.count
+    assert refused_as(@f, ResumeError.BadSlots), "a cursor past the slots"
+    f = good
+    f.tx_slots.busy[0] = true
+    f.tx_slots.desc[0] = QNUM
+    assert refused_as(@f, ResumeError.BadSlots), "a busy slot on a descriptor past the queue"
     0

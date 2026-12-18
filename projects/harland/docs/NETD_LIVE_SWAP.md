@@ -1,8 +1,8 @@
 # Swapping netd without dropping a connection
 
 The goal: replace the running netd with a new build while an SSH session and
-an `rperf` stream are open, and neither notices. Status: design, Indium
-Hardening epic (#6177). It extends [SUPERVISOR.md](SUPERVISOR.md) §7 (the swap
+an `rperf` stream are open, and neither notices. Status: the swap runs (W5,
+section 3, "What runs today"); Indium Hardening epic (#6177). It extends [SUPERVISOR.md](SUPERVISOR.md) §7 (the swap
 protocol), which today says netd "drops state, `stop-start`" (§8). netd runs under svcd, holding the NIC's DEVICE capability (§4.3).
 
 ## 1. Today (main `684cdef2e`)
@@ -95,6 +95,49 @@ measured and logged by every swap. TCP peers see a short delay, far below the
 200 ms minimum RTO, so nothing is retransmitted unless the RX ring
 overflowed. If it did, TCP recovers through normal retransmission. The SSH
 session sees a keystroke arrive a few ms late.
+
+### What runs today (W5)
+
+`svc swap netd --binary PATH [--freeze-ms MS]` (svcd `live_swap`,
+`svc/src/svcd.ritz`; netd's ends in `system/src/netd_control.ritz` and
+`netd.ritz`):
+
+- **Prepare.** svcd starts B with `--adopt` and a control page. B maps
+  nothing: the kernel lays the device's link page at `DRV_RING_BASE`, a
+  process's first SHM mapping. It faults in its tables, says it is ready
+  with a bare DATA on the control page, and tries DeviceAssign in its
+  `FrozenOnly` mode, yielding: Again until A freezes, and no live owner is
+  told to exit. Holding no IRQ, it has no wait to park in yet; netd parks
+  nowhere but DrvNotifyWait.
+- **Freeze.** svcd grants A a 1 MiB snapshot buffer (16 MiB when A says
+  its state does not fit) and asks Freeze with a deadline on
+  `CLOCK_MONOTONIC`, 5 ms out. A writes its service records and its
+  virtio-net's queues (`nic.virtio VirtioFrozen`, tag 0x80 in
+  `system/src/nic_snapshot.ritz`), then calls DeviceFreeze, unless the
+  deadline has passed, when it refuses `Late` with nothing frozen and
+  keeps serving. DeviceFreeze is `SYS_LOCAL` (SMP_USER.md section 2): it
+  must not wait for the BSP.
+- **Adopt.** A's freeze lets B's DeviceAssign through: the device, its
+  DMA runs and every app exchange move. svcd grants B the buffer and
+  writes Adopt; B, parked on its control page, maps the buffer, adopts the queues at the device's own ring
+  addresses (`VirtioNic.adopt`: no reset, no register write but the queue
+  select), takes its address page, restores, serves each handed exchange
+  in the attachment restored for its app's pid (`NetSvc.adopt_exchanges`),
+  publishes, makes one pass and answers. svcd ends A's job.
+- **Logged.** svcd's line names the blackout, from Freeze to B's answer,
+  and each step of both sides. Nothing writes to the console inside it:
+  the kernel's freeze and handover lines go out through `klog_soon`
+  (COM1's interrupt-drained ring, not the screen).
+
+Measured under KVM (`tools/test_netd_swap_live_boot.sh`, three swaps
+under a 1 GiB stream): blackouts of 9.5-10.5 ms. Writing A's state takes
+about 0.1 ms; B's DeviceAssign (mapping about 4,100 DMA pages in B and
+unmapping them from A) about 7 ms, and the rest of the adoption 2 ms.
+
+What the swap does not carry yet: a NIC with no resume (e1000e, igb, a
+virtio-net that steers) refuses Freeze, `NotAdoptable`. Once the device
+has moved, a successor that fails exits and svcd starts netd afresh:
+connections drop (section 5).
 
 ### Kernel pieces
 - **DEVICE capability with ASSIGN (W3, done):** move a quiesced device's
@@ -192,3 +235,9 @@ In a QEMU boot test under KVM: `ssh` from Harland to the host's sshd runs
 swapped three times, the third time from a build made inside the guest. The
 SSH output has no gap longer than the logged blackout, `rperf` completes
 byte-exact, and no connection resets.
+
+`tools/test_netd_swap_live_boot.sh` covers this today with stand-ins:
+three swaps of the same build under a 1 GiB byte-checked stream and a
+100 ms ticker echoed through netd (the longest echo wait measured on the
+host), every blackout under 20 ms. The SSH session and the third swap
+from a guest build are not in it yet.

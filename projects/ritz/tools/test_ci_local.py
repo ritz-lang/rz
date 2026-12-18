@@ -1158,6 +1158,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_nic_handover_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_exchange_handover_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/netd-swap" SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_netd_swap_live_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_login_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -2214,10 +2216,10 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     into a native, a grub and a grub-reboot step #6757, jamz-window
     playing that playlist from its window on Prism #6617, the suites'
     boot run as two shards #6724, /bin/deckard cloning, fetching and
-    pushing over ssh #6632, and the developer image's svcd in the shell
-    and desktop modes #6762)."""
+    pushing over ssh #6632, the developer image's svcd in the shell
+    and desktop modes #6762, and netd swapped live under traffic #6206)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 73, names
+    assert len(names) == 74, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -3508,6 +3510,7 @@ BOOT_STAGE_BOOTS = [
     'Boot harland with rperf on a NIC queue pair of its own',
     'Boot harland handing the NIC between two processes without a reset',
     "Boot harland handing a service's app exchanges over with the NIC",
+    'Boot harland swapping netd live under traffic',
     'Boot harland to the console login and log in through authd',
     "Boot indium with sshd and log in from the host's OpenSSH client",
     'Boot indium and dump a page with /bin/tempest-dump from rzsh',

@@ -77,7 +77,7 @@
 # does not publish ready leaves the seat with the kernel, logged, and stays
 # the seat's driver.
 
-import klog { klog, klog_dec }
+import klog { KlogLine, klog, klog_dec, klog_line, klog_soon }
 import serial { StrView }
 import ritzlib.option
 import ritzlib.result { Result }
@@ -158,7 +158,9 @@ var ring1_obj: u64 = 0
 # The first netd's pid (step 2), 0 before or without one.
 var ring1_pid: u64 = 0
 # The device's owner: the netd holding its grants, 0 once that process
-# has exited and its DMA left the domain (net_device_owner_exited).
+# has exited and its DMA left the domain (net_device_owner_exited). Written
+# on the BSP; DeviceFreeze reads it on the owner's own CPU, so every access
+# is atomic.
 var ring1_owner: u64 = 0
 # netd's home (SMP_USER.md section 5): the last started AP,
 # which runs nothing else, or the BSP with no AP (-smp 1). Every restart
@@ -418,7 +420,7 @@ fn ring1_spawn_netd() -> Option<u64>
             ring1_fail("netd was not started")
             return None
     ring1_pid = pid
-    ring1_owner = pid
+    atomic_store(@ring1_owner, pid)
     # Step 3: netd runs until its first park: uninterrupted on the BSP, on
     # its AP beside pid 1, whose yields serve its forwarded syscalls.
     let deadline: u64 = deadline_after_us(NETD_FIRST_PARK_US)
@@ -641,7 +643,7 @@ pub fn net_netd_respawn() -> Respawn
             process_start_on(pid, ring1_home)
             return Respawn.Page
     net_service_register(pid as u32)
-    ring1_owner = pid
+    atomic_store(@ring1_owner, pid)
     match process_start_on(pid, ring1_home)
         Result.Ok(_) => Respawn.Started(pid)
         Result.Err(_) => Respawn.Spawn
@@ -679,15 +681,24 @@ pub enum AssignError
 #
 # Either way the caller gets what a restart gets: the IRQ, MMIO windows
 # and a link page at DRV_RING_BASE, and an address page as ATTACH, and is
-# the registered service.
-pub fn net_device_assign(pid: u64) -> Result<(), AssignError>
+# the registered service. A FrozenOnly caller (a live swap's successor)
+# takes the device only from a frozen owner: anything else is Leaving,
+# with no owner told to exit.
+pub fn net_device_assign(pid: u64, mode: AssignMode) -> Result<(), AssignError>
     if not ring1_probed
         return Err(AssignError.NoDevice)
     net_restart_retire()
-    if ring1_owner == pid
+    let current: u64 = atomic_load(@ring1_owner)
+    if current == pid
         return Ok(())
-    if ring1_owner != 0 and ring1_frozen == ring1_owner
-        let owner: u64 = ring1_owner
+    let frozen: bool = current != 0 and atomic_load(@ring1_frozen) == current
+    match mode
+        FrozenOnly =>
+            if not frozen
+                return Err(AssignError.Leaving)
+        Any => pass
+    if frozen
+        let owner: u64 = current
         let moving: ExchangeMove = match ExchangeMove.stage(owner as u32, pid as u32)
             Ok(m) => m
             Err(e) =>
@@ -698,8 +709,8 @@ pub fn net_device_assign(pid: u64) -> Result<(), AssignError>
                 let handed: HandedExchanges = moving.commit()
                 return ring1_take(pid, Taken.HandedOver(runs), @handed)
             None => moving.unstage()
-    if ring1_owner != 0
-        net_device_evict(ring1_owner, pid)
+    if current != 0
+        net_device_evict(current, pid)
         return Err(AssignError.Leaving)
     if not drv_device_fit(ring1_obj)
         return Err(AssignError.Unfit)
@@ -731,38 +742,53 @@ enum Taken
 # -> pid P: handed over whole from frozen pid A, N DMA runs, no reset" and
 # "[device] nic: M exchanges handed over from pid A to pid P".
 fn ring1_take(pid: u64, how: Taken, handed: @HandedExchanges) -> Result<(), AssignError>
-    let from: u64 = ring1_owner
+    let from: u64 = atomic_load(@ring1_owner)
     # The owner from here on, grants or not: a handover already moved the
     # DMA runs and the IRQ to it, and its exit is what frees the device.
-    ring1_owner = pid
-    ring1_frozen = 0
+    atomic_store(@ring1_owner, pid)
+    atomic_store(@ring1_frozen, 0)
     if not ring1_grant_to(pid, ring1_obj, ring1_grant, false, Home.Shared)
         return Err(AssignError.Grants)
     match netd_service_page(pid, handed)
         Some(_) => pass
         None => return Err(AssignError.Page)
     net_service_register(pid as u32)
-    klog("[device] nic -> pid ")
-    klog_dec(pid as i64)
     match how
-        Taken.Fresh => klog(": a new owner, its reset checked\n")
-        Taken.HandedOver(moved) =>
-            klog(": handed over whole from frozen pid ")
-            klog_dec(from as i64)
-            klog(", ")
-            klog_dec(moved as i64)
-            klog(" DMA runs, no reset\n")
-            klog("[device] nic: ")
-            klog_dec(handed.count as i64)
-            klog(" exchanges handed over from pid ")
-            klog_dec(from as i64)
-            klog(" to pid ")
+        Taken.Fresh =>
+            klog("[device] nic -> pid ")
             klog_dec(pid as i64)
-            klog("\n")
+            klog(": a new owner, its reset checked\n")
+        # A live swap's blackout is running: these go out without waiting
+        # on COM1.
+        Taken.HandedOver(moved) =>
+            var whole: KlogLine = klog_line()
+            whole.text("[device] nic -> pid ")
+            whole.dec(pid as i64)
+            whole.text(": handed over whole from frozen pid ")
+            whole.dec(from as i64)
+            whole.text(", ")
+            whole.dec(moved as i64)
+            whole.text(" DMA runs, no reset\n")
+            klog_soon(whole.view())
+            var moved_line: KlogLine = klog_line()
+            moved_line.text("[device] nic: ")
+            moved_line.dec(handed.count as i64)
+            moved_line.text(" exchanges handed over from pid ")
+            moved_line.dec(from as i64)
+            moved_line.text(" to pid ")
+            moved_line.dec(pid as i64)
+            moved_line.text("\n")
+            klog_soon(moved_line.view())
     Ok(())
 
+# Whom DeviceAssign may take the device from.
+pub enum AssignMode: u64
+    Any = 0                          # any owner: a live one is told to exit
+    FrozenOnly = 1                   # only a frozen owner, whole; never one told to exit
+
 # The owner that said it is frozen (DeviceFreeze), 0 for none: it stopped
-# touching the device, so the device may move from it whole.
+# touching the device, so the device may move from it whole. DeviceFreeze
+# stores it on the owner's CPU; every access is atomic.
 var ring1_frozen: u64 = 0
 
 # Why DeviceFreeze changed nothing.
@@ -775,12 +801,15 @@ pub enum FreezeError
 pub fn net_device_freeze(pid: u64) -> Result<(), FreezeError>
     if not ring1_probed
         return Err(FreezeError.NoDevice)
-    if ring1_owner != pid
+    if atomic_load(@ring1_owner) != pid
         return Err(FreezeError.NotOwner)
-    ring1_frozen = pid
-    klog("[device] nic: owner pid ")
-    klog_dec(pid as i64)
-    klog(" frozen\n")
+    atomic_store(@ring1_frozen, pid)
+    # The live swap's blackout starts here: logged without waiting on COM1.
+    var line: KlogLine = klog_line()
+    line.text("[device] nic: owner pid ")
+    line.dec(pid as i64)
+    line.text(" frozen\n")
+    klog_soon(line.view())
     Ok(())
 
 # Move the NIC from frozen `owner` to `taker` (the running process) whole:
@@ -820,9 +849,9 @@ fn net_device_evict(owner: u64, taker: u64)
 # Process `pid` has exited, its DMA out of the domain (sys_exit_impl): if
 # it owned the NIC, the device has no owner until the next is given it.
 pub fn net_device_owner_exited(pid: u64)
-    if pid != 0 and pid == ring1_owner
-        ring1_owner = 0
-        ring1_frozen = 0
+    if pid != 0 and pid == atomic_load(@ring1_owner)
+        atomic_store(@ring1_owner, 0)
+        atomic_store(@ring1_frozen, 0)
 
 # ============================================================================
 # The netd restart test (the \harland\netd-restart option)

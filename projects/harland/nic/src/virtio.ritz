@@ -27,17 +27,23 @@
 # to pair 1 (nic.rss, NETWORK_FASTPATH.md section 2 tier 2), and the
 # process that owns pair 1 lays it out from its PairGrant and polls it.
 
-import driver_abi.boot { DriverBoot, DriverWindow, DRIVER_BOOT_MAGIC, DRIVER_BOOT_WINDOWS, VIRTIO_WINDOW_COMMON, VIRTIO_WINDOW_NOTIFY, VIRTIO_WINDOW_ISR, VIRTIO_WINDOW_DEVICE }
+import driver_abi.boot {
+    DriverBoot, DriverWindow, DRIVER_BOOT_MAGIC, DRIVER_BOOT_WINDOWS, VIRTIO_WINDOW_COMMON,
+    VIRTIO_WINDOW_NOTIFY, VIRTIO_WINDOW_ISR, VIRTIO_WINDOW_DEVICE,
+}
 import driver_abi.dma { DMA_ALLOC_MAX }
 import driver_abi.link { NetInfo, NETDEV_TYPE_VIRTIO, ETH_HEADER_LEN }
-import virtio_abi.features { VIRTIO_F_VERSION_1, VIRTIO_F_ACCESS_PLATFORM, virtio_driver_features, virtio_features_lo, virtio_features_hi, virtio_features_join }
+import virtio_abi.features {
+    VIRTIO_F_VERSION_1, VIRTIO_F_ACCESS_PLATFORM, virtio_driver_features, virtio_features_lo,
+    virtio_features_hi, virtio_features_join,
+}
 import virtio_abi.virtq { TX_SLOTS_MAX }
 import virtio_abi.virtq {
     Virtqueue, VringDesc, VringAvail, VringUsedElem, TxSlots, VIRTQ_MAX_SIZE,
-    VRING_DESC_F_WRITE, VRING_DESC_F_NEXT, virtq_ring_bytes, virtq_init, virtq_desc_phys,
-    virtq_avail_phys, virtq_used_phys, vq_alloc_desc, vq_free_desc, vq_get_desc, vq_submit,
-    vq_get_used, vq_get_used_len, vq_peek_used, vq_used_count, tx_slots_init, tx_slots_take,
-    tx_slots_post, tx_slots_release, vq_reclaim_tx,
+    VRING_DESC_F_WRITE, VRING_DESC_F_NEXT, virtq_ring_bytes, virtq_init, virtq_resume,
+    virtq_desc_phys, virtq_avail_phys, virtq_used_phys, vq_alloc_desc, vq_free_desc, vq_get_desc,
+    vq_submit, vq_get_used, vq_get_used_len, vq_peek_used, vq_used_count, tx_slots_init,
+    tx_slots_take, tx_slots_post, tx_slots_release, vq_reclaim_tx,
 }
 import netstack.checksum { inet_finish }
 import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, DmaRun, MacAddr, ipv6_all_nodes_mac }
@@ -47,6 +53,7 @@ import ritzlib.endian {
     endian_write_u64_le,
 }
 import ritzlib.span
+import ritzlib.strview { StrView }
 
 # ============================================================================
 # The virtio-net header (virtio 1.1 section 5.1.6)
@@ -440,6 +447,9 @@ fn rd16(a: u64) -> u16
 fn rd32(a: u64) -> u32
     volatile_load(a as *u32)
 
+fn rd64(a: u64) -> u64
+    (rd32(a) as u64) | ((rd32(a + 4) as u64) << 32)
+
 fn wr8(a: u64, v: u8)
     volatile_store(a as *u8, v)
 
@@ -488,6 +498,84 @@ pub struct VirtioUp
     tx_num: u16
     tx_max: u16
     pairs: u16
+
+# ============================================================================
+# Freezing and adopting a live device (docs/NETD_LIVE_SWAP.md section 3)
+# ============================================================================
+#
+# The descriptor tables, the free lists chained through them, both rings
+# and the buffer pools are DMA memory, which moves to a successor at the
+# same addresses. What is the driver's alone, and frozen here, is where
+# each queue's cursors stood and which TX slots are out.
+
+# One queue's cursors and its ring memory.
+pub struct FrozenQueue
+    ring: DmaRun
+    num: u16
+    free_head: u16
+    free_count: u16
+    last_used: u16
+
+# Pair 0 as its driver left it: what a successor resumes from.
+pub struct VirtioFrozen
+    features: u64                    # as negotiated
+    rx: FrozenQueue
+    tx: FrozenQueue
+    rx_pool: [POOL_RUNS]DmaRun
+    tx_pool: [POOL_RUNS]DmaRun
+    tx_slots: TxSlots
+    tx_held: [TX_SLOTS_MAX]bool      # handed out and not sent: the successor gives them back
+
+# Why a driver will not freeze.
+pub enum FreezeRefusal
+    Steers                           # pair 1 and the control queue would have to move too
+
+# Why a successor will not resume from a frozen record.
+pub enum ResumeError
+    BadQueue                         # a queue's size or cursors break its ring
+    BadSlots                         # a TX slot past its table or its queue
+    Reset                            # the device is no longer DRIVER_OK
+    Moved                            # the device holds another size or ring address for a queue
+    Doorbell                         # a queue's doorbell is outside the notify window
+
+impl ResumeError
+    pub fn name(self: ResumeError) -> StrView
+        match self
+            BadQueue => "a queue's cursors break its ring"
+            BadSlots => "a TX slot is past its table or its queue"
+            Reset => "the device was reset"
+            Moved => "the device holds another ring for a queue"
+            Doorbell => "a doorbell is outside the notify window"
+
+fn frozen_queue(vq: @Virtqueue) -> FrozenQueue
+    FrozenQueue {
+        ring: DmaRun { virt: vq.desc as u64, iova: vq.phys_addr },
+        num: vq.num,
+        free_head: vq.free_head,
+        free_count: vq.free_count,
+        last_used: vq.last_used_idx,
+    }
+
+fn queue_fits(q: @FrozenQueue) -> bool
+    let sized: bool = q.num > 0 and q.num <= VIRTQ_MAX_SIZE
+    sized and q.free_count <= q.num and q.free_head <= q.num and q.ring.virt != 0
+
+fn slots_fit(f: @VirtioFrozen) -> bool
+    let s: @TxSlots = @f.tx_slots
+    if s.count == 0 or s.count > TX_SLOTS_MAX or s.count > TX_BUFFERS or s.next >= s.count
+        return false
+    for b in 0..s.count
+        if (s.busy[b] or f.tx_held[b]) and s.desc[b] >= f.tx.num
+            return false
+    true
+
+# The record's own consistency, before anything is laid over it.
+fn frozen_fits(f: @VirtioFrozen) -> Result<(), ResumeError>
+    if not queue_fits(@f.rx) or not queue_fits(@f.tx)
+        return Err(ResumeError.BadQueue)
+    if not slots_fit(f)
+        return Err(ResumeError.BadSlots)
+    Ok(())
 
 # ============================================================================
 # One queue pair
@@ -637,6 +725,43 @@ impl VirtioPair
         self.csum_offload = (accepted & VIRTIO_NET_F_CSUM) != 0
         self.tso = (accepted & tso) == tso
         self.mergeable = (accepted & VIRTIO_NET_F_MRG_RXBUF) != 0
+
+    # Carry on driving the pair as frozen in `f`, over the same ring memory
+    # and pools: every cursor as recorded, both doorbells due so the first
+    # kick tells the device about anything posted before the freeze, and a
+    # buffer that was handed out and never sent given back. `f` is checked.
+    fn resume(self: @&VirtioPair, f: @VirtioFrozen)
+        virtq_resume(
+            @self.rx, rx_queue_of(0), f.rx.num, f.rx.ring.virt, f.rx.ring.iova,
+            f.rx.free_head, f.rx.free_count, f.rx.last_used,
+        )
+        virtq_resume(
+            @self.tx, tx_queue_of(0), f.tx.num, f.tx.ring.virt, f.tx.ring.iova,
+            f.tx.free_head, f.tx.free_count, f.tx.last_used,
+        )
+        self.rx_pool = pool_of(f.rx_pool, RX_BUFFERS)
+        self.tx_pool = pool_of(f.tx_pool, TX_BUFFERS)
+        self.tx_slots = f.tx_slots
+        for b in 0..TX_SLOTS_MAX
+            self.tx_held[b] = false
+        self.hdr = vnet_hdr_len(true)
+        self.csum_offload = false
+        self.tso = false
+        self.mergeable = false
+        self.rx_doorbell = 0
+        self.tx_doorbell = 0
+        self.rx_due = true
+        self.tx_due = true
+        self.rx_kicks = 0
+        self.tx_kicks = 0
+        self.rx_dropped = 0
+        self.tx_refused = 0
+        self.first_rx_iova = 0
+        self.first_rx_len = 0
+        self.merge_out = false
+        for b in 0..f.tx_slots.count
+            if f.tx_held[b]
+                self.tx_unsent(f.tx_slots.desc[b])
 
     # Give RX buffer `b` to the device on descriptor `d`.
     fn rx_post(self: @&VirtioPair, d: u16, b: u32)
@@ -1281,6 +1406,63 @@ impl VirtioNic
     pub fn steers(self: @VirtioNic) -> bool
         self.pair1.is_some()
 
+    # Pair 0 as it stands, for a successor to resume from. The caller has
+    # stopped touching the queues. Steers on a device brought up steering.
+    pub fn frozen(self: @VirtioNic) -> Result<VirtioFrozen, FreezeRefusal>
+        if self.pair1.is_some()
+            return Err(FreezeRefusal.Steers)
+        var f: VirtioFrozen
+        f.features = self.features
+        f.rx = frozen_queue(@self.q.rx)
+        f.tx = frozen_queue(@self.q.tx)
+        for r in 0..POOL_RUNS
+            f.rx_pool[r] = DmaRun { virt: self.q.rx_pool.virt[r], iova: self.q.rx_pool.iova[r] }
+            f.tx_pool[r] = DmaRun { virt: self.q.tx_pool.virt[r], iova: self.q.tx_pool.iova[r] }
+        f.tx_slots = self.q.tx_slots
+        f.tx_held = self.q.tx_held
+        Ok(f)
+
+    # Carry on driving pair 0 from `f`, over ring memory and pools mapped
+    # where they were, with the link record `info` and no registers (host
+    # tests; adopt() is the device's). No steering. Refused, changing
+    # nothing, when `f` breaks its own queues.
+    pub fn resume(self: @&VirtioNic, f: @VirtioFrozen, info: NetInfo) -> Result<(), ResumeError>
+        frozen_fits(f)?
+        self.q.resume(f)
+        self.q.offload(f.features)
+        self.features = f.features
+        self.info = info
+        self.mac = info.mac
+        self.mtu = Some(info.mtu as u16)
+        self.mc_joins = 0
+        self.mc_leaves = 0
+        self.pair1 = None
+        self.steering = Steering.new(0)
+        Ok(())
+
+    # Take over the live device a frozen driver left, over the registers
+    # mapped at `r`: no reset and no register write but the queue select.
+    # The device must still be DRIVER_OK and hold each queue at the size and
+    # ring address `f` records; the doorbells are read back from it.
+    pub fn adopt(self: @&VirtioNic, r: VirtioRegs, f: @VirtioFrozen) -> Result<(), ResumeError>
+        frozen_fits(f)?
+        if (status(r) & STATUS_DRIVER_OK) == 0 or (status(r) & STATUS_NEEDS_RESET) != 0
+            return Err(ResumeError.Reset)
+        let rx_bell: u64 = live_queue(r, rx_queue_of(0), @f.rx)?
+        let tx_bell: u64 = live_queue(r, tx_queue_of(0), @f.tx)?
+        var mac: [6]u8 = [0; 6]
+        for i in 0..6
+            mac[i] = rd8(r.device + NET_CFG_MAC + i as u64)
+        var mtu: Option<u16> = None
+        if (f.features & VIRTIO_NET_F_MTU) != 0
+            mtu = Some(rd16(r.device + NET_CFG_MTU))
+        self.resume(f, virtio_link_info(mac, true, mtu))?
+        self.regs = r
+        self.mtu = mtu
+        self.q.rx_doorbell = rx_bell
+        self.q.tx_doorbell = tx_bell
+        Ok(())
+
     fn link_up(self: @VirtioNic) -> bool
         if self.regs.device == 0
             return self.info.link_up != 0
@@ -1474,6 +1656,19 @@ fn program_queue(r: VirtioRegs, vq: *Virtqueue, vector: Option<u16>) -> Result<u
     wr64(r.common + COMMON_QUEUE_DRIVER, virtq_avail_phys(vq))
     wr64(r.common + COMMON_QUEUE_DEVICE, virtq_used_phys(vq))
     wr16(r.common + COMMON_QUEUE_ENABLE, 1)
+    Ok(r.notify + off)
+
+# Queue `index` as a live device holds it, checked against the frozen
+# record `q`: its doorbell's address. Only the queue select is written.
+fn live_queue(r: VirtioRegs, index: u16, q: @FrozenQueue) -> Result<u64, ResumeError>
+    wr16(r.common + COMMON_QUEUE_SELECT, index)
+    if rd16(r.common + COMMON_QUEUE_SIZE) != q.num or rd16(r.common + COMMON_QUEUE_ENABLE) != 1
+        return Err(ResumeError.Moved)
+    if rd64(r.common + COMMON_QUEUE_DESC) != q.ring.iova
+        return Err(ResumeError.Moved)
+    let off: u64 = (rd16(r.common + COMMON_QUEUE_NOTIFY_OFF) as u64) * (r.notify_mult as u64)
+    if off + 2 > r.notify_len as u64
+        return Err(ResumeError.Doorbell)
     Ok(r.notify + off)
 
 # ============================================================================

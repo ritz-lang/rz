@@ -1,31 +1,91 @@
 # netd_control: netd's end of svcd's control page (svc.svc_control,
-# docs/NETD_LIVE_SWAP.md section 4). svcd seeds the page when netd's
+# docs/NETD_LIVE_SWAP.md sections 3 and 4). svcd seeds the page when netd's
 # manifest says `control = true` and names its seed with `--control SEED`;
 # netd serves it from its wait like an app exchange: on DATA, it answers
-# the request waiting there and posts DATA back. A snapshot copy is
-# written into the buffer svcd granted for it, while netd keeps serving.
+# the request waiting there and posts DATA back.
+#
+# The live netd answers a snapshot copy (written into the buffer svcd
+# granted, while it keeps serving) and a Freeze: it writes its state and
+# its NIC's queues into the buffer, freezes the device (DeviceFreeze) and
+# answers, and from then on touches neither the NIC nor an app ring until
+# svcd ends it, or sends Thaw because the swap is off. A netd started with
+# `--adopt` is the successor: it maps nothing until it holds the device, so
+# it says it is ready with a bare DATA on the page (successor_ready). Once
+# the live netd has frozen and the device is its own, it maps the page and
+# reads svcd's Adopt there (adopt_asked); netd carries it out
+# (system/src/netd.ritz) and answers through answer_adopt.
 
 import ritzlib.cap { CapHandle, CAP_TYPE_SHM, seeded_handle }
+import ritzlib.driver { device_freeze }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.shm { Shm, shm_notify }
+import ritzlib.snapshot { SnapError, SnapWriter, snap_writer }
 import ritzlib.span { Span }
+import ritzlib.timer { now_nanos }
 import netstack.clock { NetClock }
 import nic.nic { Queue, NicControl }
+import nic.e1000e { E1000eNic }
+import nic.igb { IgbNic }
+import nic.mmio { Regs }
+import nic.virtio { VirtioNic }
 import svc.svc_control { Asked, Control, ControlOp, ControlRefusal, CONTROL_BYTES, control_at }
 import system.netsvc { NetSvc, AppWake }
-import system.netsvc_snapshot { svc_snapshot }
+import system.netsvc_snapshot { svc_snapshot, svc_records }
+import system.nic_snapshot { virtio_frozen_write }
 
 # The snapshot's producer build: netd stamps none of its own yet, and a
 # reader keys on the records' tags, not on this.
 const SNAPSHOT_BUILD: u64 = 0
 # DATA, the bit an answer is announced with (driver_abi EVENT_DATA).
 const EVENT_DATA: u32 = 1
+const NS_PER_US: u64 = 1000
 
-# The control page svcd started netd with: its handle and its view.
+# A NIC driver's part in a live swap: its queues' record in the frozen
+# snapshot, written after the service's, or NotAdoptable when a successor
+# could not carry on from it.
+pub trait SwapNic
+    fn freeze_record(self: @Self, w: @&SnapWriter) -> Result<(), ControlRefusal>
+
+impl SwapNic for VirtioNic
+    fn freeze_record(self: @VirtioNic, w: @&SnapWriter) -> Result<(), ControlRefusal>
+        match self.frozen()
+            Ok(f) => written(virtio_frozen_write(w, @f))
+            Err(_) => Err(ControlRefusal.NotAdoptable)
+
+# An e1000e's or an igb's rings have no resume yet: a swap of a netd
+# driving one is refused before anything is frozen.
+impl<R: Regs> SwapNic for E1000eNic<R>
+    fn freeze_record(self: @E1000eNic<R>, w: @&SnapWriter) -> Result<(), ControlRefusal>
+        Err(ControlRefusal.NotAdoptable)
+
+impl<R: Regs> SwapNic for IgbNic<R>
+    fn freeze_record(self: @IgbNic<R>, w: @&SnapWriter) -> Result<(), ControlRefusal>
+        Err(ControlRefusal.NotAdoptable)
+
+# The control page svcd started netd with: its handle and its view, and
+# for a successor the snapshot buffer its Adopt named.
 pub struct ControlLink
     handle: u64
     page: Control
+    snapshot: Option<Span<u8>>
+
+# What serving the page leaves netd to do.
+pub enum Turn
+    Serving                     # carry on
+    Frozen                      # frozen: touch nothing until Thaw or the end
+
+# Where a Freeze's time went, in microseconds (svc_control FREEZE_STEPS).
+struct FreezeTook
+    map_us: u64
+    write_us: u64
+    freeze_us: u64
+
+# svcd's Adopt: the request to answer, and the snapshot's length in the
+# buffer it named.
+pub struct AdoptAsk
+    seq: u32
+    len: u64
 
 # The control page at `seed`, the seed svcd named (`--control SEED`),
 # mapped; None when that seed is not an SHM object or not svcd's page (no
@@ -47,22 +107,120 @@ pub fn open_control(seed: u32) -> Option<ControlLink>
         None => return None
     if not page.valid()
         return None
-    Some(ControlLink { handle: cap.packed(), page: page })
+    Some(ControlLink { handle: cap.packed(), page: page, snapshot: None })
 
-# Answer the request waiting on `link`'s page, if any, and wake svcd.
-pub fn serve_control<N: Queue + NicControl, C: NetClock, W: AppWake>(
-    link: @ControlLink, svc: @NetSvc<N, C, W>, now_ms: u64
-)
+impl ControlLink
+    # Answer request `seq` and wake svcd.
+    fn reply(self: @ControlLink, seq: u32, outcome: Result<u64, ControlRefusal>, took_us: u64)
+        self.page.answer(seq, outcome, took_us)
+        let _ = shm_notify(self.handle, EVENT_DATA)
+
+    # Successor: answer the Adopt `ask`, having spent `took_us` on it,
+    # `laps` on each step (svc_control ADOPT_STEPS).
+    pub fn answer_adopt(
+        self: @ControlLink, ask: AdoptAsk, outcome: Result<(), ControlRefusal>, took_us: u64,
+        laps: [u64],
+    )
+        self.page.set_laps(laps)
+        match outcome
+            Ok(_) => self.reply(ask.seq, Ok(ask.len), took_us)
+            Err(e) => self.reply(ask.seq, Err(e), took_us)
+
+    # The frozen netd: true once svcd sent Thaw, which ends the freeze.
+    # Anything else is refused, since a frozen netd does nothing.
+    pub fn thaw_asked(self: @ControlLink) -> bool
+        let asked: Asked = match self.page.next_asked()
+            Some(a) => a
+            None => return false
+        match asked.op
+            Some(op) =>
+                match op
+                    Thaw =>
+                        self.reply(asked.seq, Ok(0), 0)
+                        return true
+                    SnapshotCopy | Freeze | Adopt => pass
+            None => pass
+        self.reply(asked.seq, Err(ControlRefusal.WrongState), 0)
+        false
+
+    # The successor, its page mapped: the Adopt svcd wrote there, with the
+    # snapshot buffer it names mapped for reading. Anything else, or a buffer
+    # that will not map, is answered with its refusal: None.
+    pub fn adopt_asked(self: @&ControlLink) -> Option<AdoptAsk>
+        let asked: Asked = match self.page.next_asked()
+            Some(a) => a
+            None => return None
+        let refusal: ControlRefusal = match asked.op
+            Some(op) =>
+                match op
+                    Adopt =>
+                        match mapped_buffer(asked.buf_handle, asked.buf_bytes)
+                            Ok(buf) =>
+                                self.snapshot = Some(buf)
+                                return Some(AdoptAsk { seq: asked.seq, len: asked.arg })
+                            Err(e) => e
+                    SnapshotCopy => ControlRefusal.WrongState
+                    Freeze => ControlRefusal.WrongState
+                    Thaw => ControlRefusal.WrongState
+            None => ControlRefusal.UnknownOp
+        self.reply(asked.seq, Err(refusal), 0)
+        None
+
+    # Successor: the snapshot svcd asked it to adopt, `len` bytes of the
+    # buffer its Adopt named; None past the buffer or without one.
+    pub fn adopted_bytes(self: @ControlLink, len: u64) -> Option<[u8]>
+        match self.snapshot
+            Some(buf) =>
+                if len > buf.len as u64
+                    return None
+                Some(buf[0..len as i64])
+            None => None
+
+# The live netd: answer the request waiting on `link`'s page, if any.
+# `device` is the DEVICE capability netd took the NIC with (None when the
+# kernel started it: no swap). `clock_ns` reads the time a Freeze took.
+pub fn serve_control<N: Queue + NicControl + SwapNic, C: NetClock, W: AppWake>(
+    link: @ControlLink, svc: @NetSvc<N, C, W>, now_ms: u64, device: Option<CapHandle>,
+    clock_ns: fn() -> u64,
+) -> Turn
     let asked: Asked = match link.page.next_asked()
         Some(a) => a
-        None => return
-    let outcome: Result<u64, ControlRefusal> = match asked.op
-        Some(op) =>
-            match op
-                SnapshotCopy => snapshot_copy(svc, now_ms, asked.buf_handle, asked.buf_bytes)
-        None => Err(ControlRefusal.UnknownOp)
-    link.page.answer(asked.seq, outcome)
-    let _ = shm_notify(link.handle, EVENT_DATA)
+        None => return Turn.Serving
+    let op: ControlOp = match asked.op
+        Some(o) => o
+        None =>
+            link.reply(asked.seq, Err(ControlRefusal.UnknownOp), 0)
+            return Turn.Serving
+    match op
+        SnapshotCopy =>
+            link.reply(asked.seq, snapshot_copy(svc, now_ms, asked.buf_handle, asked.buf_bytes), 0)
+            Turn.Serving
+        Freeze =>
+            let started: u64 = clock_ns()
+            var laps: FreezeTook = FreezeTook { map_us: 0, write_us: 0, freeze_us: 0 }
+            match freeze(svc, now_ms, asked, device, clock_ns, @&laps)
+                Ok(w) =>
+                    var steps: [3]u64 = [laps.map_us, laps.write_us, laps.freeze_us]
+                    link.page.set_laps(@steps)
+                    link.reply(asked.seq, Ok(w.len), (clock_ns() -% started) / NS_PER_US)
+                    var buffer: Shm = w.buffer
+                    let _ = buffer.revoke()
+                    Turn.Frozen
+                Err(e) =>
+                    link.reply(asked.seq, Err(e), (clock_ns() -% started) / NS_PER_US)
+                    Turn.Serving
+        # A Thaw that overtook the Freeze it cancels: never frozen, serving.
+        Thaw =>
+            link.reply(asked.seq, Ok(0), 0)
+            Turn.Serving
+        Adopt =>
+            link.reply(asked.seq, Err(ControlRefusal.WrongState), 0)
+            Turn.Serving
+
+# The successor, before it maps anything: tell svcd, through the control
+# page's handle `seed` named, that it is waiting to adopt.
+pub fn successor_ready(handle: u64)
+    let _ = shm_notify(handle, EVENT_DATA)
 
 # A copy of the service's state into the buffer svcd granted, which netd
 # drops once written: the bytes written.
@@ -81,9 +239,93 @@ fn snapshot_copy<N: Queue + NicControl, C: NetClock, W: AppWake>(
     let _ = shm.revoke()
     match written
         Ok(n) => Ok(n as u64)
+        Err(e) => Err(refusal_of(e))
+
+# Write the service and its NIC into the buffer svcd granted, then freeze
+# the device, unless svcd's deadline has passed by then (Late): the bytes
+# written, and the mapped buffer, which the caller drops once it has
+# answered, outside the blackout. Each step's time goes in `laps`. Nothing
+# is frozen when anything fails.
+fn freeze<N: Queue + NicControl + SwapNic, C: NetClock, W: AppWake>(
+    svc: @NetSvc<N, C, W>, now_ms: u64, asked: Asked, device: Option<CapHandle>,
+    clock_ns: fn() -> u64, laps: @&FreezeTook,
+) -> Result<Written, ControlRefusal>
+    let dev: CapHandle = match device
+        Some(d) => d
+        None => return Err(ControlRefusal.NotAdoptable)
+    var at: u64 = clock_ns()
+    var shm: Shm = match Shm.from_handle(asked.buf_handle as i64, asked.buf_bytes as i64)
+        Ok(s) => s
+        Err(_) => return Err(ControlRefusal.NoBuffer)
+    let buf: Span<u8> = match shm.map()
+        Ok(b) => b
+        Err(_) =>
+            let _ = shm.revoke()
+            return Err(ControlRefusal.NoBuffer)
+    laps.map_us = lap_us(@&at, clock_ns)
+    let written: Result<u64, ControlRefusal> = state_into(svc, now_ms, buf)
+    laps.write_us = lap_us(@&at, clock_ns)
+    let len: u64 = match written
+        Ok(n) => n
         Err(e) =>
-            match e
-                Truncated => Err(ControlRefusal.TooSmall)
-                CapExceeded => Err(ControlRefusal.TooSmall)
-                BadTag => Err(ControlRefusal.Unwritable)
-                Missing(_) => Err(ControlRefusal.Unwritable)
+            let _ = shm.revoke()
+            return Err(e)
+    if past(asked.deadline_ns)
+        let _ = shm.revoke()
+        return Err(ControlRefusal.Late)
+    match device_freeze(@dev)
+        Ok(_) => pass
+        Err(_) =>
+            let _ = shm.revoke()
+            return Err(ControlRefusal.NotAdoptable)
+    laps.freeze_us = lap_us(@&at, clock_ns)
+    Ok(Written { len: len, buffer: shm })
+
+# True once CLOCK_MONOTONIC is past `deadline_ns`; never for 0, no deadline.
+fn past(deadline_ns: u64) -> bool
+    deadline_ns != 0 and now_nanos() as u64 > deadline_ns
+
+# A frozen state: its length, and the buffer it was written into.
+struct Written
+    len: u64
+    buffer: Shm
+
+# Microseconds since `at`, which moves to now.
+fn lap_us(at: @&u64, clock_ns: fn() -> u64) -> u64
+    let now: u64 = clock_ns()
+    let us: u64 = (now -% *at) / NS_PER_US
+    *at = now
+    us
+
+fn state_into<N: Queue + NicControl + SwapNic, C: NetClock, W: AppWake>(
+    svc: @NetSvc<N, C, W>, now_ms: u64, buf: [u8],
+) -> Result<u64, ControlRefusal>
+    var w: SnapWriter = match snap_writer(buf, SNAPSHOT_BUILD)
+        Ok(x) => x
+        Err(e) => return Err(refusal_of(e))
+    written(svc_records(svc, now_ms, @&w))?
+    svc.nic.freeze_record(@&w)?
+    match w.finish()
+        Ok(n) => Ok(n as u64)
+        Err(e) => Err(refusal_of(e))
+
+# The buffer `handle`, `bytes` long, mapped for reading.
+fn mapped_buffer(handle: u64, bytes: u64) -> Result<Span<u8>, ControlRefusal>
+    let shm: Shm = match Shm.from_handle(handle as i64, bytes as i64)
+        Ok(s) => s
+        Err(_) => return Err(ControlRefusal.NoBuffer)
+    match shm.map()
+        Ok(b) => Ok(b)
+        Err(_) => Err(ControlRefusal.NoBuffer)
+
+fn written(r: Result<(), SnapError>) -> Result<(), ControlRefusal>
+    match r
+        Ok(_) => Ok(())
+        Err(e) => Err(refusal_of(e))
+
+fn refusal_of(e: SnapError) -> ControlRefusal
+    match e
+        Truncated => ControlRefusal.TooSmall
+        CapExceeded => ControlRefusal.TooSmall
+        BadTag => ControlRefusal.Unwritable
+        Missing(_) => ControlRefusal.Unwritable
