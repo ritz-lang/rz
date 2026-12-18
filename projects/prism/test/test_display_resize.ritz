@@ -17,11 +17,12 @@ import backend.virtio_gpu_mock { MockGpu }
 import virtio_abi.gpu { GpuCommand }
 import prismd.display { follow_display }
 import prismd.scene { BACKGROUND, Scene, composite }
+import input.chords { ChordAction }
 import types.id { SurfaceId }
 import types.rect { Rect }
-import wm.desktops { Desktops, resize_desktops }
 import wm.layout { MIN_TILE_HEIGHT, MIN_TILE_WIDTH, Place, SurfaceSink }
-import wm.panes { PaneHost, PaneManager, SpawnError, SpawnedPane, open_pane }
+import wm.panes { PaneHost, Panes, SpawnError, SpawnedPane, apply_chord, open_pane, resize_panes }
+import wm.splits { SplitDir }
 
 const GUEST_BASE: u64 = 0x4000_0000
 const PIXEL_BYTES: i64 = 4
@@ -315,43 +316,34 @@ impl SurfaceSink for Session
             surface: surface.raw(), width: rect.width, height: rect.height,
         })
 
-# A workspace of `panes` panes from `session` laid out on SCREEN.
-fn workspace(session: @&Session, panes: i64) -> PaneManager
-    let first: SpawnedPane = match session.spawn_terminal()
-        Ok(p) => p
-        Err(_) => SpawnedPane.new(SurfaceId.invalid(), 0)
-    var m: PaneManager = PaneManager.with_first(first.surface(), first.pid(), SCREEN)
-    for _ in 1..panes
-        let _ = open_pane(@&m, session)
-    m
+# Desktop 1 with three panes (surfaces 1 to 3) shown, desktop 3 with one
+# (surface 4) hidden, all configured on SCREEN.
+fn two_desktops(session: @&Session) -> Panes
+    var panes: Panes = Panes.new(SCREEN)
+    for _ in 0..3
+        let _ = open_pane(@&panes, session, SplitDir.Columns)
+    let _ = apply_chord(@&panes, session, ChordAction.Desktop3)
+    let _ = open_pane(@&panes, session, SplitDir.Columns)
+    let _ = apply_chord(@&panes, session, ChordAction.Desktop1)
+    panes
 
-# Desktop 1 with three panes, desktop 3 with one, all configured on SCREEN.
-fn two_desktops(session: @&Session) -> Desktops
-    var desktops: Desktops = Desktops.new()
-    let _ = desktops.install(0, workspace(session, 3))
-    let _ = desktops.install(2, workspace(session, 1))
-    desktops
-
-# Every pane of `desktop` is configured to the size its place in `area` has.
+# Every pane of `desktop` is configured to the size its place has.
 [[test_helper]]
-fn expect_configured(session: @Session, desktops: @&Desktops, desktop: i64)
-    match desktops.workspace(desktop)
-        Some(m) =>
-            let places: Vec<Place> = m.placements()
-            for place in places
-                match session.size_of(place.surface())
-                    Some(info) =>
-                        assert info.width == place.rect().width, "the configured width"
-                        assert info.height == place.rect().height, "the configured height"
-                    None =>
-                        assert false, "the surface was configured"
-        None =>
-            assert false, "the desktop holds a workspace"
+fn expect_configured(session: @Session, panes: @Panes, desktop: i64, count: i64)
+    let places: Vec<Place> = panes.placements_on(desktop)
+    assert places.len() == count, "the desktop's panes"
+    for place in places
+        match session.size_of(place.surface())
+            Some(info) =>
+                assert info.width == place.rect().width, "the configured width"
+                assert info.height == place.rect().height, "the configured height"
+            None =>
+                assert false, "the surface was configured"
 
 [[test]]
 fn test_the_wm_configures_every_surface_to_the_new_area() -> i32
     var session: Session = Session.new()
-    var desktops: Desktops = two_desktops(@&session)
+    var panes: Panes = two_desktops(@&session)
     let change: DisplayChanged = DisplayChanged.new(BIGGER.width, BIGGER.height)
     var wire: [16]u8
     let n: i64 = match server_encode(ServerMessage.DisplayChanged(change), @wire)
@@ -367,9 +359,9 @@ fn test_the_wm_configures_every_surface_to_the_new_area() -> i32
                 _ => Rect.zero()
         Err(_) => Rect.zero()
     assert area.width == BIGGER.width and area.height == BIGGER.height, "the WM reads the area"
-    resize_desktops(@&desktops, @&session, area)
-    expect_configured(@session, @&desktops, 0)
-    expect_configured(@session, @&desktops, 2)
+    resize_panes(@&panes, @&session, area)
+    expect_configured(@session, @panes, 0, 3)
+    expect_configured(@session, @panes, 2, 1)
     match session.size_of(SurfaceId.new(4))
         Some(info) =>
             assert info.width == BIGGER.width, "a lone pane fills the new width"
@@ -381,8 +373,8 @@ fn test_the_wm_configures_every_surface_to_the_new_area() -> i32
 [[test]]
 fn test_shrinking_below_the_tile_minimum_clamps() -> i32
     var session: Session = Session.new()
-    var desktops: Desktops = two_desktops(@&session)
-    resize_desktops(@&desktops, @&session, Rect.new(0, 0, 40, 20))
+    var panes: Panes = two_desktops(@&session)
+    resize_panes(@&panes, @&session, Rect.new(0, 0, 40, 20))
     for raw in 1..5
         match session.size_of(SurfaceId.new(raw as u64))
             Some(info) =>

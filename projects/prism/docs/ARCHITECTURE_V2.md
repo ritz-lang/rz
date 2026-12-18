@@ -378,8 +378,9 @@ chords under Alt and acts on each of them. A terminal's surface has the
 `Pane` role: buffers the size of the screen, so the WM can give it any
 tile. prismd tells the WM each pane as it comes and goes (`PaneMapped`,
 `PaneGone`; a WM that connects late hears of the panes already up), and
-the WM's Desk (`wmd/desk.ritz`, over `session/tiling.ritz`: the layout
-tree, the ten desktops and their focus, as v1 has them) answers every
+the WM's Desk (`wmd/desk.ritz`, over the tiling every prism WM shares,
+`wm/tiling.ritz`: the layout tree, the ten desktops and their focus, with
+`wm/actions.ritz` mapping the chords onto it) answers every
 pane and every chord with the messages that show it: `Assign` puts a pane
 on a desktop and says whether it is drawn (`full` draws one), `Place`
 gives it its tile, which prismd applies by moving the surface and
@@ -397,7 +398,8 @@ goes to the session as `launch <id>`, `open <path>` or `run <line>`
 messages is the WM's alone: prismd refuses it from any other connection.
 `Alt+V` (resize mode) and `Alt+Shift+Q` (log out) reach the WM and do
 nothing in this session yet, and the WM drags no tile border: both resizes
-live in `session/tiling.ritz`, which only the single-process workspace
+live in the shared `wm/tiling.ritz` (resize mode's keys in
+`wm/actions.ritz`), which only the single-process workspace
 (`session/workspace.ritz`) drives so far.
 
 ### Chrome
