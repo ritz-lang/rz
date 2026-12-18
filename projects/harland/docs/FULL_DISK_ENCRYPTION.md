@@ -312,9 +312,11 @@ Indium runs this stage before every disk-backed mode (`mode=shell`,
 `/sys/storage/state`. On `locked` it seeds `/bin/fde_unlock` with narrowed
 DISPLAY, INPUT and BLOCK (READ and WRITE) copies and revokes them when it
 exits, checks that the state now reads `mounted`, and only then starts the
-mode. `none`, `plain` and `mounted` start the mode with no stage;
-`unusable`, or a state init cannot read, halts with a line naming it,
-since an unread state may hide a locked volume. The suite, `run=`,
+mode. `none`, `plain`, `mounted` and `unusable` start the mode with no
+stage: `unusable` is reported only after the mount ran and refused the
+device, never for a locked volume, and the mode runs without persistent
+storage. A state init cannot read halts with a line naming it, since an
+unread state may hide a locked volume. The suite, `run=`,
 `prismd` and `services` boots never run the stage. Three
 wrong passphrases (`MAX_ATTEMPTS`, cryptsetup's default; prism
 `src/fde_attempts.ritz`) end the client with `fde_unlock: wrong passphrase

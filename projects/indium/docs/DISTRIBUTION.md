@@ -1062,8 +1062,9 @@ Before `mode=shell`, `login`, `prism`, `prism-v2` and `unlock`, init reads
 runs `/bin/fde_unlock` with DISPLAY, INPUT and BLOCK seeded, revokes all
 three when it exits, and starts the mode once the state reads `mounted`
 (harland `docs/FULL_DISK_ENCRYPTION.md`, "Unlock, and why it comes before
-Prism"). `none`, `plain` and `mounted` start the mode directly. A failed
-client, no mount, `unusable` or an unreadable state prints
+Prism"). `none`, `plain`, `mounted` and `unusable` (the kernel's mount
+refused the disk, so the mode runs without persistent storage) start the
+mode directly. A failed client, no mount or an unreadable state prints
 `[init_unlock] <why>; halting` and powers off before the mode starts.
 
 A word init does not read, an unknown mode or suite, or `run=` or `client=` with no
