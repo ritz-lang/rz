@@ -343,7 +343,7 @@ import ritzlib.span { Span }
 import ritzlib.result
 import syscall.errno { Errno }
 import fs.open_plan { WriteMode }
-import goliath.namespace { Namespace, NsStat, ns_stub_get, ns_stub_write }
+import goliath.namespace { Namespace, NsStat, ns_stub_get, ns_stub_link, ns_stub_write }
 import fs.links { Follow }
 
 pub const KFS_OK: i32 = 0
