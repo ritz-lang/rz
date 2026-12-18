@@ -126,6 +126,7 @@ SOURCES = \
 	if_arm_value \
 	sema_index_store \
 	index_refuse \
+	interp_check \
 	pass_value \
 	generic_method \
 	field_slot \

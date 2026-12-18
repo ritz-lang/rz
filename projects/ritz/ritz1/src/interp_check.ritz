@@ -1,0 +1,124 @@
+# ritz1/src/interp_check.ritz - Sema's check of print placeholders
+#
+# The `{expr}` placeholders in a print / format_into / println / write
+# literal (ritz0's InterpString, name_resolver.py).  Sema is the pass that
+# parses them: each parse of a literal the emitter splits
+# (interp_split_literal) is noted on it (Expr.interp) for the emitter to
+# lower, and one that is not exactly one expression is refused here, where
+# the emitter would have read it (interp_spec_parsed), with the other Sema
+# errors.  Each parsed expression is judged as sema_walk judges one written
+# in a statement: its names, and a `*x` with nothing to follow.
+#
+# sema_walk calls interp_check_call after call_check_call.
+
+import ritzlib.io
+import ritzlib.option   # interp_split_literal, interp_parsed_at
+import ritzlib.strview
+
+import ast
+import call_check    # the names; which calls print
+import index_refuse  # deref_value_check
+import interp        # interp_parse_expr
+import interp_text   # interp_split_literal, interp_has_quoted_brace, interp_next_slot, interp_spec_*
+import sema
+
+# A call `e` that prints a literal: its placeholders, parsed and judged.
+pub fn interp_check_call(sm: *Sema, e: *Expr)
+    if call_check_muted() or e.func_name.len == 0
+        return
+    if call_check_builtin(e.func_name) or call_check_interp_call(e)
+        ic_literal(sm, e)
+
+# The placeholders of `e`'s literal, the first argument or, for
+# format_into / write / writeln, the second.
+fn ic_literal(sm: *Sema, e: *Expr)
+    if e.args == null
+        return
+    var lit: *Expr = e.args
+    let n: StrView = e.func_name
+    if n.eq("format_into") or n.eq("write") or n.eq("writeln")
+        lit = e.args.next
+    if lit == null or lit.kind != ExprKind.StringLit or lit.ident.ptr == null or lit.ident.len < 3
+        return
+    let split: bool = match interp_split_literal(e)
+        Some(x) => x == lit
+        None => false
+    let is_format: bool = e.func_name.eq("format_into")
+    let body: StrView = lit.ident.skip(1).take(lit.ident.len - 2)
+    if split and interp_has_quoted_brace(body)
+        sema_error_at(sm, lit.span.line, lit.span.col)
+        eprints("a print placeholder can't hold a string literal: ")
+        eprints("this `{` closes only past a `\\\"`; write `\\{` for a literal brace, ")
+        eprints("or bind the string to a name and print `{name}`\n")
+    var from: i32 = 0
+    loop
+        let slot: InterpSlot = match interp_next_slot(body, from)
+            Some(found) => found
+            None => break
+        let text: StrView = body.skip(slot.open + 1).take((slot.close - slot.open - 1) as i64)
+        let colon: i32 = interp_spec_colon(text)
+        var expr: StrView = text
+        var spec: StrView = strview_empty()
+        if colon >= 0
+            expr = text.take(colon as i64)
+            spec = text.skip((colon + 1) as i64)
+        # The expression's offset in the raw literal, quotes included.
+        let at: i32 = slot.open + 2
+        let lowered: bool = interp_spec_parsed(colon >= 0, spec, is_format)
+        match ic_parse(sm, lit, split, at, expr.len as i32, lowered)
+            Some(x) => ic_walk(sm, x)
+            None => pass
+        from = slot.close + 1
+
+# The placeholder of `lit` whose expression is the `len` bytes at raw offset
+# `at` (InterpParse.at), parsed: Sema's earlier parse when the literal has
+# one, else a new one, noted on a literal the emitter splits.  None when the
+# text is not exactly one expression; `lowered`: the emitter reads this one,
+# so that is refused, as the emitter refuses it.
+fn ic_parse(sm: *Sema, lit: *Expr, split: bool, at: i32, len: i32, lowered: bool) -> Option<*Expr>
+    if split
+        match interp_parsed_at(lit, at)
+            Some(seen) => return Some(seen)
+            None => pass
+    let text: StrView = lit.ident.skip(at).take(len as i64)
+    let x: *Expr = interp_parse_expr(sm.pctx, text, lit.span.line, lit.span.col)
+    if x != null
+        if split
+            interp_note_parse(lit, at, x)
+        return Some(x)
+    if split and lowered
+        sema_error_at(sm, lit.span.line, lit.span.col)
+        eprints("invalid interpolation expression: a `{...}` placeholder must hold exactly one expression (write `{{` for a literal brace)\n")
+    None
+
+# A placeholder's names and its `*x`, as sema_walk would judge them: a
+# qualifier (`E.V`, `T.m(..)`) names no value.
+fn ic_walk(sm: *Sema, x: *Expr)
+    if x == null
+        return
+    match x.kind
+        ExprKind.Ident =>
+            call_check_ident(sm, x)
+        ExprKind.Member | ExprKind.Method =>
+            if x.left != null and x.left.kind == ExprKind.Ident
+                call_check_qualifier(x.left)
+            ic_walk(sm, x.left)
+            if x.kind == ExprKind.Method
+                ic_list(sm, x.args)
+        ExprKind.Binary | ExprKind.Index =>
+            ic_walk(sm, x.left)
+            ic_walk(sm, x.right)
+        ExprKind.Unary =>
+            ic_walk(sm, x.operand)
+            deref_value_check(sm, x)
+        ExprKind.Cast =>
+            ic_walk(sm, x.left)
+        ExprKind.Call =>
+            ic_list(sm, x.args)
+        _ => pass
+
+fn ic_list(sm: *Sema, first: *Expr)
+    var a: *Expr = first
+    while a != null
+        ic_walk(sm, a)
+        a = a.next
