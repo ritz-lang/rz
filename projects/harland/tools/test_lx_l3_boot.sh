@@ -62,14 +62,14 @@ done
 
 WORK="$(mktemp -d)"
 LOG="$WORK/lx_l3_boot.log"
-SAVED="$ROOT_DIR/projects/lx/guest/l3-serial.log"
+SAVED="$ROOT_DIR/projects/lx/build/l3-serial.log"
 cleanup() {
     if [ -n "${qpid:-}" ] && kill -0 "$qpid" 2>/dev/null; then
         kill "$qpid" 2>/dev/null || true
         wait "$qpid" 2>/dev/null || true
     fi
     if [ -f "$LOG" ]; then
-        cp "$LOG" "$SAVED" 2>/dev/null || true
+        mkdir -p "${SAVED%/*}" && cp "$LOG" "$SAVED" 2>/dev/null || true
     fi
     if [ -n "${KEEP_WORK:-}" ]; then
         mkdir -p "$KEEP_WORK"
