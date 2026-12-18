@@ -22,6 +22,8 @@
 #     mode=test [suite=NAME,...]  each suite in turn, then power off: tier1
 #                                 (or all) is init's own, any other a
 #                                 manifest in the image (src/boot_suite.ritz)
+#     skip=N                      a suite boot runs none of its first N tests
+#     only=NAME                   a suite boot runs only the tests named NAME
 #     run=PATH [ARG...]           PATH with its arguments, then power off
 #     sshd=on|off                 with a kept-alive mode, start /bin/sshd
 #                                 under its own svcd (the EC2 image's line)
@@ -42,10 +44,12 @@
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 import boot_abi.cmdline { CmdlineWords, cmdline_init_words, cmdline_words, word_value }
-import boot_suite { suite_list_error }
+import boot_suite { TestPick, is_name, suite_list_error }
 
 const MODE_KEY: StrView = "mode"
 const SUITE_KEY: StrView = "suite"
+const SKIP_KEY: StrView = "skip"
+const ONLY_KEY: StrView = "only"
 const RUN_KEY: StrView = "run"
 const CLIENT_KEY: StrView = "client"
 const SSHD_KEY: StrView = "sshd"
@@ -62,9 +66,14 @@ pub struct RunCommand
     path: StrView
     args: CmdlineWords
 
+# A suite boot: the suites `suite=` lists and which of their tests run.
+pub struct SuiteBoot
+    list: StrView
+    pick: TestPick
+
 # What init does this boot.
 pub enum BootMode
-    Suite(StrView)              # the suites `suite=` lists, then power off
+    Suite(SuiteBoot)            # the suites, then power off
     Shell                       # rzsh on the console, kept alive
     Login                       # authd and the console's login prompt, kept alive
     Prism                       # the v1 Prism desktop, kept alive
@@ -81,6 +90,7 @@ pub enum BootModeError
     UnknownWord(StrView)        # a word init does not read
     EmptyRun                    # run= with no path
     EmptyClient                 # client= with no path
+    BadPick(StrView)            # a skip= that is not a count, an only= not a test name
 
 impl BootModeError
     # The word at fault.
@@ -91,6 +101,7 @@ impl BootModeError
             UnknownWord(w) => w
             EmptyRun => RUN_KEY
             EmptyClient => CLIENT_KEY
+            BadPick(w) => w
 
     # What kind of fault it is.
     pub fn reason(self: @BootModeError) -> StrView
@@ -100,6 +111,7 @@ impl BootModeError
             UnknownWord(_) => "init does not read this word"
             EmptyRun => "run= names no program"
             EmptyClient => "client= names no program"
+            BadPick(_) => "skip= takes a count of tests, only= a test name"
 
 # True when a `run=` of `path` is given the GPU capability. The path is
 # the program itself; its children do not inherit it.
@@ -123,7 +135,7 @@ fn mode_named(name: StrView) -> Result<BootMode, BootModeError>
     if name.eq("unlock")
         return Ok(BootMode.Unlock)
     if name.eq("test")
-        return Ok(BootMode.Suite(DEFAULT_SUITES))
+        return Ok(BootMode.Suite(SuiteBoot { list: DEFAULT_SUITES, pick: TestPick.all() }))
     Err(BootModeError.UnknownMode(name))
 
 # `list`, the value of the `suite=` word `word`, when each name in it is a
@@ -135,12 +147,23 @@ fn checked_suites(word: StrView, list: StrView) -> Result<StrView, BootModeError
             Err(BootModeError.UnknownSuite(named))
         None => Ok(list)
 
+# `count`, the value of the `skip=` word `word`, when it is a count.
+fn checked_skip(word: StrView, count: StrView) -> Result<i64, BootModeError>
+    match count.parse_i64()
+        Some(n) => if n < 0 then Err(BootModeError.BadPick(word)) else Ok(n)
+        None => Err(BootModeError.BadPick(word))
+
+# `name`, the value of the `only=` word `word`, when it is a test name.
+fn checked_only(word: StrView, name: StrView) -> Result<StrView, BootModeError>
+    if is_name(name) then Ok(name) else Err(BootModeError.BadPick(word))
+
 # The mode init's words on `cmdline` choose. `run=` and `client=` end the
 # words init reads: the rest are the program's arguments.
 pub fn boot_mode(cmdline: StrView) -> Result<BootMode, BootModeError>
     var words: CmdlineWords = cmdline_init_words(cmdline)
-    var mode: BootMode = BootMode.Suite(DEFAULT_SUITES)
+    var mode: BootMode = BootMode.Suite(SuiteBoot { list: DEFAULT_SUITES, pick: TestPick.all() })
     var suites: StrView = DEFAULT_SUITES
+    var pick: TestPick = TestPick.all()
     while true
         let word: StrView = match words.next()
             Some(w) => w
@@ -168,11 +191,21 @@ pub fn boot_mode(cmdline: StrView) -> Result<BootMode, BootModeError>
                     return Err(BootModeError.UnknownWord(word))
                 continue
             None => pass
+        match word_value(word, SKIP_KEY)
+            Some(count) =>
+                pick.skip = checked_skip(word, count)?
+                continue
+            None => pass
+        match word_value(word, ONLY_KEY)
+            Some(name) =>
+                pick.only = Some(checked_only(word, name)?)
+                continue
+            None => pass
         match word_value(word, SUITE_KEY)
             Some(list) => suites = checked_suites(word, list)?
             None => return Err(BootModeError.UnknownWord(word))
     match mode
-        Suite(_) => Ok(BootMode.Suite(suites))
+        Suite(_) => Ok(BootMode.Suite(SuiteBoot { list: suites, pick: pick }))
         Shell | Login | Prism | PrismV2 | Prismd | Services | Unlock | Run => Ok(mode)
 
 # True when init's words on `cmdline` turn sshd on: the last `sshd=` word

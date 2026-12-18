@@ -1113,7 +1113,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_shell_boot.sh",
         # Its two shards.
         *2 * ['KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 EXPECT_FAIL=smoke/fail '
-              "bash projects/harland/tools/boot_suite.sh smoke,core"],
+              "EXPECT_CRASH=crash/panic KERNEL_WORDS=panic-on-request "
+              "bash projects/harland/tools/boot_suite.sh smoke,core,crash"],
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_dig_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '

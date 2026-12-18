@@ -393,6 +393,8 @@ Debug (group 15): `DebugPrint` 255 → `0xF01`, `Smp` 254 → `0xF02`,
 `SmpUser` 253 → `0xF03`, `SmpUserLocal` 252 → `0xF04`. `Smp`, `SmpUser`
 and `SmpUserLocal` are kernel self-tests. They share this numbering so
 the dispatcher has one table. A user program does not call them.
+`PanicTest` `0xF05` (new, no old number) panics the kernel, only on a
+boot with the kernel word `panic-on-request` (`-ENOSYS` otherwise).
 
 That is 24 + 14 + 4 + 5 + 3 + 7 + 4 + 8 + 8 + 4 + 12 + 4 = 97, plus the
 twelve Vm calls above: 109 live numbers. The 97 are the A1 inventory.

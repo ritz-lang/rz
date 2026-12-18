@@ -95,7 +95,7 @@ def test_only_whole_lines_are_protocol():
 @pytest.mark.unit
 def test_judge_passes_a_clean_boot_and_an_expected_failure():
     boot = boot_suite.split(SMOKE_LOG.replace("TIMEOUT secs=10.001", "PASS secs=0.100"))
-    results = boot_suite.judge(boot, ["smoke", "core"], expect_fail={"smoke/fail"})
+    results = boot_suite.judge(boot, ["smoke", "core"], {"smoke/fail": "FAIL"})
     assert [(r.key, r.verdict, r.ok) for r in results] == [
         ("smoke/pass", "PASS", True), ("smoke/fail", "FAIL", True),
         ("core/hello", "PASS", True), ("core/stuck", "PASS", True)]
@@ -104,11 +104,11 @@ def test_judge_passes_a_clean_boot_and_an_expected_failure():
 @pytest.mark.unit
 def test_judge_fails_a_failure_a_timeout_and_an_unexpected_pass():
     boot = boot_suite.split(SMOKE_LOG)
-    results = boot_suite.judge(boot, ["smoke", "core"], expect_fail=set())
+    results = boot_suite.judge(boot, ["smoke", "core"], {})
     assert {r.key: r.ok for r in results} == {
         "smoke/pass": True, "smoke/fail": False, "core/hello": True, "core/stuck": False}
     flipped = boot_suite.split(SMOKE_LOG.replace("TEST fail FAIL", "TEST fail PASS"))
-    (r,) = [r for r in boot_suite.judge(flipped, ["smoke"], expect_fail={"smoke/fail"})
+    (r,) = [r for r in boot_suite.judge(flipped, ["smoke"], {"smoke/fail": "FAIL"})
             if r.key == "smoke/fail"]
     assert not r.ok
 
@@ -118,7 +118,7 @@ def test_judge_fails_a_suite_that_did_not_run_finish_or_load():
     boot = boot_suite.split("SUITE core BOOT secs=1.000\nTEST a START\n"
                             "SUITE bad BOOT secs=1.000\nSUITE bad ERROR no manifest\n"
                             "SUITE bad DONE\n")
-    results = boot_suite.judge(boot, ["core", "bad", "smoke"], expect_fail=set())
+    results = boot_suite.judge(boot, ["core", "bad", "smoke"], {})
     assert [(r.key, r.verdict, r.ok) for r in results] == [
         ("core/a", "INCOMPLETE", False),
         ("core", "NOT DONE", False),
@@ -129,7 +129,7 @@ def test_judge_fails_a_suite_that_did_not_run_finish_or_load():
 @pytest.mark.unit
 def test_judge_fails_an_expected_failure_that_never_ran():
     boot = boot_suite.split("SUITE smoke BOOT secs=1.000\nSUITE smoke DONE\n")
-    results = boot_suite.judge(boot, ["smoke"], expect_fail={"smoke/fail"})
+    results = boot_suite.judge(boot, ["smoke"], {"smoke/fail": "FAIL"})
     assert [(r.key, r.verdict, r.ok) for r in results] == [("smoke/fail", "NOT RUN", False)]
 
 
@@ -229,8 +229,8 @@ def test_manifest_names_shards_and_cut_manifests():
 
 @pytest.mark.unit
 def test_plan_writes_the_shards_manifests_and_its_expected_failures(tmp_path, capsys):
-    """`plan` prints the suites shard K boots and the --expect-fail tests
-    among them; every manifest goes out, the dealt ones cut; a shard dealt
+    """`plan` prints the suites shard K boots, then the --expect-fail and
+    the --expect-crash tests among them; every manifest goes out, the dealt ones cut; a shard dealt
     nothing prints an empty suite list."""
     src = tmp_path / "suites"
     src.mkdir()
@@ -244,17 +244,207 @@ def test_plan_writes_the_shards_manifests_and_its_expected_failures(tmp_path, ca
     def plan(k, n):
         out = tmp_path / f"out-{k}-{n}"
         assert boot_suite.main(["plan", "--suites", "smoke,core", "--shard", f"{k}/{n}",
-                                "--expect-fail", "smoke/fail", "--out", str(out),
+                                "--expect-fail", "smoke/fail", "--expect-crash", "core/a",
+                                "--out", str(out),
                                 "--manifests", str(src), "--costs", str(costs)]) == 0
         return capsys.readouterr().out.splitlines(), out
 
     lines, out = plan(1, 2)
-    assert lines == ["core", ""]
+    assert lines == ["core", "", "core/a"]
     assert boot_suite.manifest_test_names((out / "core.suite").read_text()) == ["a"]
     assert (out / "smoke.suite").read_text() == (src / "smoke.suite").read_text()
     assert (out / "other.suite").read_text() == "x 10 0 /test/x\n"
     lines, out = plan(2, 2)
-    assert lines == ["smoke,core", "smoke/fail"]
+    assert lines == ["smoke,core", "smoke/fail", ""]
     assert boot_suite.manifest_test_names((out / "core.suite").read_text()) == ["b", "c", "d"]
-    assert plan(1, 1)[0] == ["smoke,core", "smoke/fail"]
-    assert plan(9, 9)[0] == ["", ""]
+    assert plan(1, 1)[0] == ["smoke,core", "smoke/fail", "core/a"]
+    assert plan(9, 9)[0] == ["", "", ""]
+
+
+# --- reboot and resume after a kill; a failure reruns alone ---------------
+#
+# A fake guest stands in for QEMU: it runs `suite=` with init's `skip=` and
+# `only=` words over a table of tests, each of which passes, fails, panics
+# the kernel, or fails only when another test ran before it in the boot
+# (state one test leaves behind for the next).
+
+FAKE_SUITES = {
+    "crash": [("one", "PASS"), ("panic", "PANIC"), ("three", "PASS"), ("four", "FAIL")],
+    "leak": [("first", "PASS"), ("victim", "FAIL_AFTER_OTHERS")],
+}
+
+
+class FakeGuest:
+    """Boots the FAKE_SUITES tests the way init would and records each boot's
+    init words."""
+
+    def __init__(self, suites=FAKE_SUITES):
+        self.suites = suites
+        self.words: list[str] = []
+
+    def __call__(self, words: str) -> boot_suite.BootLog:
+        self.words.append(words)
+        args = dict(w.split("=", 1) for w in words.split())
+        skip = int(args.get("skip", "0"))
+        only = args.get("only")
+        out = []
+        index = 0
+        for suite in args["suite"].split(","):
+            out.append(f"SUITE {suite} BOOT secs=1.000")
+            ran = 0
+            for name, how in self.suites[suite]:
+                index += 1
+                if index <= skip or (only is not None and only != name):
+                    continue
+                out.append(f"TEST {name} START")
+                if how == "PANIC":
+                    out += ["[panic-test] raising #UD in the kernel", "*** KERNEL PANIC ***"]
+                    return boot_suite.BootLog("\n".join(out) + "\n", "panic")
+                verdict = how
+                if how == "FAIL_AFTER_OTHERS":
+                    verdict = "FAIL" if ran else "PASS"
+                out.append(f"TEST {name} {verdict} secs=0.010")
+                ran += 1
+            out.append(f"SUITE {suite} DONE")
+        return boot_suite.BootLog("\n".join(out) + "\n", "off")
+
+
+@pytest.mark.unit
+def test_a_panic_in_test_2_of_4_is_a_crash_and_the_suite_resumes_at_test_3():
+    guest = FakeGuest()
+    run = boot_suite.run_suites(guest, ["crash"], {"crash/four": "FAIL"})
+    assert guest.words == ["mode=test suite=crash", "mode=test suite=crash skip=2",
+                           "mode=test suite=crash only=panic"]
+    assert [(r.key, r.verdict, r.ok) for r in run.results] == [
+        ("crash/one", "PASS", True),
+        ("crash/panic", "CRASH, alone CRASH", False),
+        ("crash/three", "PASS", True),
+        ("crash/four", "FAIL", True)]
+    (panic,) = [t for t in run.boot.suites[0].tests if t.name == "panic"]
+    assert panic.log[-1] == "*** KERNEL PANIC ***", "the crash keeps its log"
+
+
+@pytest.mark.unit
+def test_an_expected_crash_passes_and_is_not_rerun():
+    guest = FakeGuest()
+    run = boot_suite.run_suites(guest, ["crash"], {"crash/panic": "CRASH", "crash/four": "FAIL"})
+    assert all(r.ok for r in run.results)
+    assert len(guest.words) == 2, "the first boot and its resume: no rerun"
+
+
+@pytest.mark.unit
+def test_a_failure_reruns_alone_and_a_pass_alone_is_isolation():
+    guest = FakeGuest()
+    run = boot_suite.run_suites(guest, ["leak"], {})
+    assert guest.words == ["mode=test suite=leak", "mode=test suite=leak only=victim"]
+    assert [(r.key, r.verdict, r.ok) for r in run.results] == [
+        ("leak/first", "PASS", True),
+        ("leak/victim", "ISOLATION: FAIL in the suite, PASS alone", False)]
+    assert run.alone["leak/victim"].verdict == "PASS"
+
+
+@pytest.mark.unit
+def test_a_failure_that_fails_alone_too_reports_both():
+    guest = FakeGuest()
+    run = boot_suite.run_suites(guest, ["crash"], {"crash/panic": "CRASH"})
+    (four,) = [r for r in run.results if r.key == "crash/four"]
+    assert (four.verdict, four.ok) == ("FAIL, alone FAIL", False)
+    assert guest.words[-1] == "mode=test suite=crash only=four"
+
+
+@pytest.mark.unit
+def test_resume_counts_tests_across_the_suites_of_the_boot():
+    guest = FakeGuest()
+    boot_suite.run_suites(guest, ["leak", "crash"],
+                          {"crash/panic": "CRASH", "crash/four": "FAIL", "leak/victim": "FAIL"})
+    assert guest.words[:2] == ["mode=test suite=leak,crash",
+                               "mode=test suite=leak,crash skip=4"]
+
+
+@pytest.mark.unit
+def test_a_boot_that_dies_outside_any_test_is_a_crash_of_the_boot_and_not_retried():
+    def dead(words):
+        return boot_suite.BootLog("SUITE crash BOOT secs=1.000\n*** KERNEL PANIC ***\n", "panic")
+    run = boot_suite.run_suites(dead, ["crash"], {})
+    assert [(r.key, r.verdict, r.ok) for r in run.results] == [
+        ("crash", "NOT DONE", False), ("boot.1", "CRASH (panic)", False)]
+
+
+@pytest.mark.unit
+def test_a_panic_between_tests_is_a_crash_of_that_boot_and_the_suite_still_resumes():
+    calls = []
+
+    def between(words):
+        calls.append(words)
+        if len(calls) == 1:
+            return boot_suite.BootLog("SUITE s BOOT secs=1.000\nTEST a START\n"
+                                      "TEST a PASS secs=0.010\n*** KERNEL PANIC ***\n", "panic")
+        return boot_suite.BootLog("SUITE s BOOT secs=1.000\nTEST b START\n"
+                                  "TEST b PASS secs=0.010\nSUITE s DONE\n", "off")
+    run = boot_suite.run_suites(between, ["s"], {})
+    assert calls == ["mode=test suite=s", "mode=test suite=s skip=1"]
+    assert [(r.key, r.verdict, r.ok) for r in run.results] == [
+        ("s/a", "PASS", True), ("s/b", "PASS", True), ("boot.1", "CRASH (panic)", False)]
+
+
+@pytest.mark.integration
+def test_watch_serial_ends_on_power_off_panic_silence_and_timeout(tmp_path):
+    def guest(script):
+        prog = tmp_path / f"guest{len(list(tmp_path.iterdir()))}.py"
+        prog.write_text(
+            "import sys, time\n"
+            "log = open(sys.argv[-1].removeprefix('file:'), 'w', buffering=1)\n"
+            + script)
+        return [sys.executable, str(prog)]
+
+    off = boot_suite.watch_serial(guest("log.write('TEST a START\\n')\n"),
+                                  tmp_path / "off.log", idle_secs=5, timeout_secs=20)
+    assert (off.end, off.text) == ("off", "TEST a START\n")
+
+    panic = boot_suite.watch_serial(
+        guest("log.write('*** KERNEL PANIC ***\\nrip=0\\n')\ntime.sleep(60)\n"),
+        tmp_path / "panic.log", idle_secs=30, timeout_secs=60, panic_grace_secs=0.5)
+    assert panic.end == "panic"
+    assert panic.text.endswith("rip=0\n"), "the dump after the banner is kept"
+
+    silent = boot_suite.watch_serial(guest("log.write('hung\\n')\ntime.sleep(60)\n"),
+                                     tmp_path / "silent.log", idle_secs=1, timeout_secs=60)
+    assert silent.end == "silent"
+
+    chatty = boot_suite.watch_serial(
+        guest("while True:\n    log.write('.\\n')\n    time.sleep(0.1)\n"),
+        tmp_path / "chatty.log", idle_secs=5, timeout_secs=1)
+    assert chatty.end == "timeout"
+
+
+@pytest.mark.unit
+def test_each_shard_resumes_past_its_own_crash_and_reruns_its_own_failures():
+    """A shard boots its cut manifests, so init's `skip=` and `only=` count
+    and name the shard's tests alone: the panic resumes inside its shard,
+    and the failure reruns alone inside its own."""
+    manifests = {name: "".join(f"{t} 10 0 /test/{t}\n" for t, _ in tests)
+                 for name, tests in FAKE_SUITES.items()}
+    costs = {"crash/one": 0.1, "crash/panic": 9.0, "crash/three": 0.1, "crash/four": 0.5}
+    expect = {"crash/panic": "CRASH"}
+    words = []
+    seen = set()
+    for k in (1, 2):
+        shard = boot_suite.plan_shard(["crash"], manifests, k, 2, costs)
+        mine = {s: [(t, how) for t, how in FAKE_SUITES[s] if t in shard.tests[s]]
+                for s in shard.suites}
+        guest = FakeGuest(mine)
+        mine_expect = {key: v for key, v in expect.items() if boot_suite.in_shard(shard, key)}
+        run = boot_suite.run_suites(guest, shard.suites, mine_expect)
+        words.append(guest.words)
+        seen |= {r.key for r in run.results}
+        if k == 1:
+            assert shard.tests == {"crash": ["panic"]}, "the reboot's cost earns it a shard"
+            assert [(r.key, r.verdict, r.ok) for r in run.results] == [
+                ("crash/panic", "CRASH", True)]
+        else:
+            assert [(r.key, r.verdict, r.ok) for r in run.results] == [
+                ("crash/one", "PASS", True), ("crash/three", "PASS", True),
+                ("crash/four", "FAIL, alone FAIL", False)]
+    assert words == [["mode=test suite=crash", "mode=test suite=crash skip=1"],
+                     ["mode=test suite=crash", "mode=test suite=crash only=four"]]
+    assert seen == {f"crash/{t}" for t, _ in FAKE_SUITES["crash"]}, "every test, once"
