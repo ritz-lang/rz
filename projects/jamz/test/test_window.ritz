@@ -2,7 +2,12 @@
 # plays what it was opened with at once, keeps the ring topped up on every
 # turn whatever the drawing does, scrolls the title at its own rate, says
 # each change of state once, and ends on Close.
+import ritzlib.errno { Errno }
+import ritzlib.fs { mkdir, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.result { Result }
+import ritzlib.string { String }
 import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
 
 import iris.ui.testui { BlockGlyphs }
 import jamz.sink { FakeSink }
@@ -22,6 +27,8 @@ const LONG_FRAMES: i64 = 100 * BLOCK_FRAMES
 # that lets the device run dry.
 const RING_MS: i64 = 1365
 const FILES: [2]StrView = ["/music/alpha.flac", "/music/beta.flac"]
+const NO_MUSIC: StrView = "/no/music/here"
+const DIR_MODE: i32 = 493          # rwxr-xr-x
 const LONG_FILE: [1]StrView = ["/music/a_title_far_too_long_for_the_little_display.flac"]
 
 # Ramps at the two FILES, each `frames` long, and at LONG_FILE.
@@ -40,7 +47,13 @@ fn started(frames: i64, sink: FakeSink) -> Played
 # The window opened on `files`, started, playing into `sink`.
 [[test_helper]]
 fn started_on(files: [StrView], frames: i64, sink: FakeSink) -> Played
-    var w: Played = Window.new(files, shelf(frames), sink, FakeDisplay.new(), BlockGlyphs.new())
+    started_in(files, NO_MUSIC, frames, sink)
+
+# The window opened on `files` with its music under `music`, started.
+[[test_helper]]
+fn started_in(files: [StrView], music: StrView, frames: i64, sink: FakeSink) -> Played
+    let display: FakeDisplay = FakeDisplay.new()
+    var w: Played = Window.new(files, music, shelf(frames), sink, display, BlockGlyphs.new())
     match w.start()
         HostStep.Continue => pass
         HostStep.Exit =>
@@ -165,4 +178,94 @@ fn test_window_gives_the_app_its_clock_and_s_shuffles_by_it() -> i32
     w.display_mut().push(DisplayEvent.Key(s))
     turn(@&w, 0)
     assert w.app().player().playlist.is_shuffled(), "s shuffles"
+    0
+
+# A key pressed with `mods` held, as the display sends it.
+fn key_with(code: KeyCode, mods: Modifiers) -> DisplayEvent
+    DisplayEvent.Key(KeyInput { code: code, mods: mods, pressed: true, repeat: false })
+
+fn ctrl() -> Modifiers
+    var mods: Modifiers = Modifiers.none()
+    mods.ctrl = true
+    mods
+
+# A fresh scratch directory for one test; the caller removes it.
+[[test_helper]]
+fn scratch_dir(name: StrView) -> String
+    let dir: String = sandbox_path("jamz_window", name)
+    let _gone: Result<(), Errno> = remove_dir_all(dir.as_view())
+    match mkdir(dir.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch directory is made"
+    dir
+
+[[test]]
+fn test_window_opened_with_nothing_shows_an_empty_playlist_and_stops() -> i32
+    let none: [0]StrView = []
+    var w = started_on(@none, LONG_FRAMES, FakeSink.new())
+    turn(@&w, 0)
+    assert w.said().eq("stop"), "no error: an empty playlist, stopped"
+    assert w.app().player().playlist.len() == 0, "nothing queued"
+    0
+
+[[test]]
+fn test_window_opened_with_a_list_queues_its_entries_and_saves_back_to_it() -> i32
+    let dir: String = scratch_dir("list")
+    let list: String = path_join(dir.as_view(), "mix.m3u")
+    var text: String = String.from("#EXTM3U\n#EXTINF:12,Side A\n/music/alpha.flac\n")
+    text.push_str("/music/beta.flac\n")
+    let wrote: Result<i64, Errno> = write_file(list.as_view(), text.as_view())
+    let opened: [1]StrView = [list.as_view()]
+    var w = started_on(@opened, LONG_FRAMES, FakeSink.with_ring(BLOCK_FRAMES, BLOCK_FRAMES))
+    turn(@&w, 0)
+    let queued: i64 = w.app().player().playlist.len()
+    w.display_mut().push(key_with(KeyCode.S, ctrl()))
+    turn(@&w, 0)
+    let saved: Result<String, Errno> = read_file(list.as_view())
+    let _gone: Result<(), Errno> = remove_dir_all(dir.as_view())
+    assert wrote.is_ok(), "the list was written"
+    assert queued == 2, "both entries"
+    assert w.said().eq("play 0 Side A"), "playing the first, by its #EXTINF title"
+    match saved
+        Ok(back) =>
+            var want: String = String.from("#EXTM3U\n#EXTINF:-1,Side A\n/music/alpha.flac\n")
+            want.push_str("#EXTINF:-1,beta\n/music/beta.flac\n")
+            assert back.as_view().eq(want.as_view()), "Ctrl+S wrote the playlist where it came from"
+        Err(_) =>
+            assert false, "the list is still there"
+    0
+
+[[test]]
+fn test_window_answers_add_with_the_music_folder_and_adds_the_pick() -> i32
+    let dir: String = scratch_dir("music")
+    let song: String = path_join(dir.as_view(), "song.wav")
+    let wrote: Result<i64, Errno> = write_file(song.as_view(), "RIFF")
+    let notes: Result<i64, Errno> = write_file(path_join(dir.as_view(), "notes.txt").as_view(), "x")
+    let sink: FakeSink = FakeSink.with_ring(BLOCK_FRAMES, BLOCK_FRAMES)
+    var w = started_in(@FILES, dir.as_view(), LONG_FRAMES, sink)
+    w.display_mut().push(key_with(KeyCode.O, ctrl()))
+    turn(@&w, 0)
+    let choosing: bool = w.app().is_choosing()
+    w.display_mut().push(key_with(KeyCode.Enter, Modifiers.none()))
+    turn(@&w, 0)
+    let _gone: Result<(), Errno> = remove_dir_all(dir.as_view())
+    assert wrote.is_ok() and notes.is_ok(), "the folder is filled"
+    assert choosing, "Ctrl+O shows the chooser over the music folder"
+    assert not w.app().is_choosing(), "Enter picks and closes it"
+    assert w.app().player().playlist.len() == 3, "the song joins"
+    match w.app().player().playlist.track(2)
+        Some(t) =>
+            assert t.path().eq(song.as_view()), "the song picked"
+        None =>
+            assert false, "a third track"
+    0
+
+[[test]]
+fn test_window_without_its_music_folder_says_so_on_add() -> i32
+    var w = started(LONG_FRAMES, FakeSink.with_ring(BLOCK_FRAMES, BLOCK_FRAMES))
+    w.display_mut().push(key_with(KeyCode.O, ctrl()))
+    turn(@&w, 0)
+    assert not w.app().is_choosing(), "no chooser over nothing"
+    assert w.said().eq("/no/music/here would not open"), "it says which folder"
     0
