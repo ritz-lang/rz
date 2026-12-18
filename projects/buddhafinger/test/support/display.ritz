@@ -1,8 +1,9 @@
 # test/support/display: a fake Prism display for the window tests.
 #
-# One granted buffer, a queue of server events, and a record of what the
-# client did with them: each commit's damage, the Configure it acknowledged,
-# its answers to Close and whether it gave the surface back. A switch makes
+# One granted buffer or a few offered in turn, a queue of server events, and
+# a record of what the client did with them: each commit's damage, the titles
+# it set, the Configure it acknowledged, its answers to Close and whether it
+# gave the surface back. A switch makes
 # every commit fail as a display that went away would.
 #
 # The display's vocabulary (its Buffer, Rect, Size) stays in this file, so a
@@ -12,7 +13,8 @@
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { span_from_vec }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import ritzlib.time { Duration }
 
@@ -44,6 +46,10 @@ pub fn release(code: KeyCode) -> DisplayEvent
 # The server sizes the surface `width` x `height`, as Configure `serial`.
 pub fn configure(width: u32, height: u32, serial: u32) -> DisplayEvent
     DisplayEvent.Configure(SurfaceConfigure { width: width, height: height, scale: 1, serial: serial })
+
+# The surface gained the keyboard, or lost it.
+pub fn focus(held: bool) -> DisplayEvent
+    DisplayEvent.Focus(held)
 
 # The compositor asks the client to close.
 pub fn close_request() -> DisplayEvent
@@ -80,12 +86,15 @@ pub struct FakeDisplay
     width: u32
     height: u32
     stride: i64
-    pixels: Vec<u8>
+    slots: Vec<Vec<u8>>         # the granted buffers, slot k with id k + 1
+    held: Vec<bool>             # slot k is the compositor's until a release
+    turn: i64                   # the slot the next acquire offers first
+    shown: i64                  # the slot last committed
     events: Vec<DisplayEvent>
     next: i64
-    busy: bool                  # the buffer is the compositor's until a release
     gone: bool                  # every commit fails: the display closed
     damage: Vec<Rect>           # each commit's first damage rect, in order
+    titles: Vec<String>         # each title set, in order
     acked: u32                  # the Configure serial last acknowledged, 0 for none
     close_acks: i64
     destroyed: bool
@@ -93,21 +102,30 @@ pub struct FakeDisplay
 impl FakeDisplay
     # A `width` x `height` surface with one idle buffer and no events.
     pub fn new(width: u32, height: u32) -> FakeDisplay
-        let stride: i64 = width as i64 * RGBA_BYTES
-        FakeDisplay {
+        FakeDisplay.with_slots(width, height, 1)
+
+    # A `width` x `height` surface with `count` idle buffers, offered in
+    # turn as a compositor that rotates its buffers would.
+    pub fn with_slots(width: u32, height: u32, count: i64) -> FakeDisplay
+        var display = FakeDisplay {
             width: width,
             height: height,
-            stride: stride,
-            pixels: vec_zeroed<u8>(stride * height as i64),
+            stride: 0,
+            slots: vec_new<Vec<u8>>(),
+            held: vec_new<bool>(),
+            turn: 0,
+            shown: 0,
             events: vec_new<DisplayEvent>(),
             next: 0,
-            busy: false,
             gone: false,
             damage: vec_new<Rect>(),
+            titles: vec_new<String>(),
             acked: 0,
             close_acks: 0,
             destroyed: false,
         }
+        display.grant(width, height, count)
+        display
 
     # Queue a server event for a later poll.
     pub fn push(self: @&FakeDisplay, event: DisplayEvent)
@@ -117,20 +135,29 @@ impl FakeDisplay
     pub fn close_connection(self: @&FakeDisplay)
         self.gone = true
 
-    # The surface is now `width` x `height`, its buffer granted afresh.
+    # The surface is now `width` x `height`, its buffers granted afresh.
     pub fn regrant(self: @&FakeDisplay, width: u32, height: u32)
-        self.width = width
-        self.height = height
-        self.stride = width as i64 * RGBA_BYTES
-        self.pixels = vec_zeroed<u8>(self.stride * height as i64)
-        self.busy = false
+        let count: i64 = self.slots.len()
+        self.grant(width, height, count)
 
-    # The compositor is done with the buffer: the client may draw again.
+    # The compositor is done with every buffer: the client may draw again.
     pub fn release(self: @&FakeDisplay)
-        self.busy = false
+        for k in 0..self.held.len()
+            self.held[k] = false
+
+    # Every byte of buffer slot `k` set to `byte`, so a test can see which
+    # bytes the client writes next.
+    pub fn scribble(self: @&FakeDisplay, k: i64, byte: u8)
+        let slot: @&Vec<u8> = @&self.slots[k]
+        for i in 0..slot.len()
+            slot[i] = byte
 
     pub fn commits(self: @FakeDisplay) -> i64
         self.damage.len()
+
+    # The slot commit last committed.
+    pub fn shown_slot(self: @FakeDisplay) -> i64
+        self.shown
 
     # Whether commit `i` (the first is 0) damaged exactly the rows from
     # `y`, `height` of them, across the whole `width` from x 0.
@@ -145,10 +172,15 @@ impl FakeDisplay
     pub fn damage_height(self: @FakeDisplay, i: i64) -> i64
         self.damage.get(i).height as i64
 
-    # Truncate the buffer's bytes to `len`, as a server that got its sizes
-    # wrong might grant it.
+    # Truncate every buffer's bytes to `len`, as a server that got its
+    # sizes wrong might grant them.
     pub fn shrink(self: @&FakeDisplay, len: i64)
-        self.pixels.truncate(len)
+        for k in 0..self.slots.len()
+            self.slots[k].truncate(len)
+
+    # The titles set, in order.
+    pub fn titles(self: @FakeDisplay) -> @Vec<String>
+        @self.titles
 
     pub fn acked(self: @FakeDisplay) -> u32
         self.acked
@@ -159,30 +191,63 @@ impl FakeDisplay
     pub fn destroyed(self: @FakeDisplay) -> bool
         self.destroyed
 
-    # The buffer's pixel at (x, y) as 0xAABBGGRR, its bytes in memory order.
+    # The last committed buffer's pixel at (x, y) as 0xAABBGGRR, its bytes
+    # in memory order.
     pub fn pixel(self: @FakeDisplay, x: i64, y: i64) -> u32
+        self.slot_pixel(self.shown, x, y)
+
+    # Slot `k`'s pixel at (x, y), as `pixel` reads it.
+    pub fn slot_pixel(self: @FakeDisplay, k: i64, x: i64, y: i64) -> u32
+        let slot: @Vec<u8> = @self.slots[k]
         let at: i64 = y * self.stride + x * RGBA_BYTES
-        let r: u32 = self.pixels.get(at) as u32
-        let g: u32 = self.pixels.get(at + 1) as u32
-        let b: u32 = self.pixels.get(at + 2) as u32
-        let a: u32 = self.pixels.get(at + 3) as u32
+        let r: u32 = slot.get(at) as u32
+        let g: u32 = slot.get(at + 1) as u32
+        let b: u32 = slot.get(at + 2) as u32
+        let a: u32 = slot.get(at + 3) as u32
         r | (g << 8) | (b << 16) | (a << 24)
+
+    # Slot `k`'s row `y`, `width` * 4 bytes from x 0.
+    pub fn slot_row(self: @FakeDisplay, k: i64, y: i64) -> Span<u8>
+        let from: i64 = y * self.stride
+        span_from_vec(@self.slots[k]).slice(from, from + self.width as i64 * RGBA_BYTES)
+
+    fn grant(self: @&FakeDisplay, width: u32, height: u32, count: i64)
+        self.width = width
+        self.height = height
+        self.stride = width as i64 * RGBA_BYTES
+        self.slots = vec_new<Vec<u8>>()
+        self.held = vec_new<bool>()
+        for _k in 0..count
+            self.slots.push(vec_zeroed<u8>(self.stride * height as i64))
+            self.held.push(false)
+        self.turn = 0
+        self.shown = 0
 
 impl DisplayPort for FakeDisplay
     fn size(self: @FakeDisplay) -> Size
         Size.new(self.width, self.height)
 
     fn acquire(self: @&FakeDisplay) -> Option<Buffer>
-        if self.busy
-            return None
-        Some(Buffer.new(1, self.width as i64, self.height as i64, self.stride, span_from_vec(@self.pixels)))
+        let count: i64 = self.slots.len()
+        for step in 0..count
+            let k: i64 = (self.turn + step) % count
+            if not self.held[k]
+                let pixels: Span<u8> = span_from_vec(@self.slots[k])
+                let w: i64 = self.width as i64
+                return Some(Buffer.new((k + 1) as u32, w, self.height as i64, self.stride, pixels))
+        None
 
     fn commit(self: @&FakeDisplay, buffer: u32, damage: [Rect]) -> Result<(), DisplayError>
         if self.gone
             return Err(DisplayError.Closed)
-        if self.busy
+        let k: i64 = buffer as i64 - 1
+        if k < 0 or k >= self.slots.len()
+            return Err(DisplayError.NoBuffer)
+        if self.held[k]
             return Err(DisplayError.Busy)
-        self.busy = true
+        self.held[k] = true
+        self.shown = k
+        self.turn = (k + 1) % self.slots.len()
         if damage.len > 0
             self.damage.push(damage[0])
         Ok(())
@@ -201,7 +266,7 @@ impl DisplayPort for FakeDisplay
         self.acked = serial
 
     fn set_title(self: @&FakeDisplay, title: StrView)
-        pass
+        self.titles.push(string_from(title))
 
     fn set_size_hint(self: @&FakeDisplay, hints: SizeHints)
         pass
