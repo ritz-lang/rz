@@ -55,7 +55,7 @@ def test_borrow_fits_span(site, shape):
     ("[3]u8", "a", "a value doesn't fit a reference slot"),
     # The element must be the Span's: no conversion (LARB R5).
     ("[3]i8", "@a", "an array only fits a slot of the same element type"),
-    ("Vec<i32>", "@a", "expected Span<u8>, got @Vec<i32>"),
+    ("Vec<i32>", "@a", "a Vec only fits a Span of the same element type"),
     # A Vec by value is not a borrow of one.
     ("Vec<u8>", "a", "expected Span<u8>, got Vec<u8>"),
     # Only a Vec is a view: another generic struct isn't.

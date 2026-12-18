@@ -43,9 +43,10 @@ class RefChecksMixin:
         if self._is_span(slot) and isinstance(actual, rast.ArrayType):
             self._report_value_into_ref(expr, slot)
             return
-        if self._span_of_other_element(actual, slot):
+        mismatch = self._span_of_other_element(actual, slot)
+        if mismatch is not None:
             self._slot_reported.add(id(expr))
-            self._slot_error(array_rules.ELEMENT_MISMATCH, expr.span)
+            self._slot_error(mismatch, expr.span)
             return
         if not isinstance(actual, (rast.PtrType, rast.RefType)) or self._is_opaque(slot):
             return
@@ -64,19 +65,34 @@ class RefChecksMixin:
         held = self._resolve_alias(actual.inner)
         return isinstance(held, pointers) and isinstance(self._resolve_alias(held.inner), rast.ArrayType)
 
-    def _span_of_other_element(self, actual: rast.Type, slot: rast.Type) -> bool:
-        """`@a` with `a: [N]T1` into a `Span<T2>` / `[T2]` slot, T1 not T2
-        (AGAST #2781, #2366). The emitter builds `Span { &a[0], N }` from it,
-        which views the array at T2's stride: LARB R5's rule for an array
-        store holds here too, and converting is a loop you write."""
+    def _span_of_other_element(self, actual: rast.Type, slot: rast.Type) -> Optional[str]:
+        """The refusal for `@a` (`a: [N]T1`) or `@v` (`v: Vec<T1>`) into a
+        `Span<T2>` / `[T2]` slot, T1 not T2; None when it fits or isn't one.
+        The emitter builds `Span { ptr, len }` from it, which would view the
+        elements at T2's stride: LARB R5's rule for an array store holds here
+        too, and converting is a loop you write."""
         if not self._is_span(slot) or not isinstance(actual, (rast.PtrType, rast.RefType)):
-            return False
-        array = self._resolve_alias(actual.inner)
-        if not isinstance(array, rast.ArrayType):
-            return False
-        held = self._resolve_alias(array.inner)
-        return self._span_element_fits(mangle_generic_name('Span', [held]),
-                                       held, slot) is False
+            return None
+        view = self._view_of(self._resolve_alias(actual.inner))
+        if view is None or self._span_element_fits(view[0], view[1], slot) is not False:
+            return None
+        if isinstance(self._resolve_alias(actual.inner), rast.ArrayType):
+            return array_rules.ELEMENT_MISMATCH
+        return array_rules.VEC_ELEMENT_MISMATCH
+
+    def _view_of(self, held: rast.Type) -> Optional[tuple]:
+        """The Span an array or a Vec `held` views its elements as: (its
+        `Span$T` spelling, T, or None when a monomorphised `Vec$T` names T
+        only in its spelling). None for anything else."""
+        if isinstance(held, rast.ArrayType):
+            elem = self._resolve_alias(held.inner)
+            return mangle_generic_name('Span', [elem]), elem
+        if isinstance(held, rast.NamedType) and held.name == 'Vec' and len(held.args) == 1:
+            elem = self._resolve_alias(held.args[0])
+            return mangle_generic_name('Span', [elem]), elem
+        if isinstance(held, rast.NamedType) and held.name.startswith('Vec$'):
+            return 'Span$' + held.name.split('$', 1)[1], None
+        return None
 
     def _span_view_fits(self, actual: rast.Type, slot: rast.Type) -> bool:
         """`@a` / `@&a` of an array or a Vec into a `Span<T>` slot: a view of
@@ -85,19 +101,8 @@ class RefChecksMixin:
         doesn't fit, nor does another generic struct."""
         if not isinstance(actual, rast.RefType):
             return False
-        held = self._resolve_alias(actual.inner)
-        if isinstance(held, rast.ArrayType):
-            elem = self._resolve_alias(held.inner)
-            view = mangle_generic_name('Span', [elem])
-        elif isinstance(held, rast.NamedType) and held.name == 'Vec' and len(held.args) == 1:
-            elem = self._resolve_alias(held.args[0])
-            view = mangle_generic_name('Span', [elem])
-        elif isinstance(held, rast.NamedType) and held.name.startswith('Vec$'):
-            elem = None                 # monomorphised: `Vec$T` names its element
-            view = 'Span$' + held.name.split('$', 1)[1]
-        else:
-            return False
-        return self._span_element_fits(view, elem, slot) is not False
+        view = self._view_of(self._resolve_alias(actual.inner))
+        return view is not None and self._span_element_fits(view[0], view[1], slot) is not False
 
     def _span_element_fits(self, view: str, elem: Optional[rast.Type],
                            slot: rast.Type) -> Optional[bool]:

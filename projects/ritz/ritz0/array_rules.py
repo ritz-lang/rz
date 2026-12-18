@@ -8,6 +8,11 @@ ritz0/test_array_store_rule.py holds all three compilers to it.
 # type; anything else has one already, and converting it is a loop you write.
 ELEMENT_MISMATCH = "an array only fits a slot of the same element type: write a loop to convert it"
 
+# `@v` / `@&v` of a `Vec<T1>` where a `Span<T2>` / `[T2]` goes: the same rule,
+# since the Span would view the Vec's buffer at T2's stride. ritz1 prints the
+# same words (emitter_call_lower.ritz), in every slot a Span is built in.
+VEC_ELEMENT_MISMATCH = "a Vec only fits a Span of the same element type: write a loop to convert it"
+
 # A non-literal `[M]T` let, var or assigned into a local `[N]T`, M not N, is refused
 # as ritz1 words it (emitter_stmt.ritz). ritz0 once accepted the `let`
 # form and bound the `[M x T]` value under the `[N]T` name; the `var` and assign
