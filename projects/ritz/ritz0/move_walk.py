@@ -743,6 +743,12 @@ class MoveWalk:
             self._check_expr(element, is_move_context=True)
         self._mark_temporary(expr, is_move_context)
 
+    def _expr_interp_string(self, expr: rast.InterpString, is_move_context: bool) -> None:
+        """A placeholder's value is formatted, not taken: each is a read, so
+        only a consuming call inside one (`{t.burn()}`) moves."""
+        for part in expr.exprs:
+            self._check_expr(part, is_move_context=False)
+
     def _expr_array_fill(self, expr: rast.ArrayFill, is_move_context: bool) -> None:
         # `[v; n]` owns its value like a literal owns its elements, so
         # `[t; 2]` with `t:& Res` moves out of the reference.
@@ -957,6 +963,7 @@ class MoveWalk:
         rast.ArrayLit: _expr_elements,
         rast.TupleLit: _expr_elements,
         rast.ArrayFill: _expr_array_fill,
+        rast.InterpString: _expr_interp_string,
         rast.Match: _expr_match,
         rast.BreakExpr: _expr_break,
         rast.ContinueExpr: _expr_continue,
