@@ -1,0 +1,176 @@
+# The clipboard's display-protocol messages: their bytes and their refusals.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.strview { StrView }
+import api.display_protocol {
+    ClientMessage, ClipRefusal, Offer, ServerMessage, Transfer,
+    client_decode, client_encode, server_decode, server_encode, MAX_OFFER_MIMES,
+}
+
+[[test_helper]]
+fn offer_of(mimes: [StrView]) -> ClientMessage
+    var list: Vec<StrView> = vec_new<StrView>()
+    for m in mimes
+        list.push(m)
+    ClientMessage.Offer(Offer { mimes: list })
+
+[[test]]
+fn test_offer_round_trips_its_mime_list() -> i32
+    var out: [256]u8
+    let mimes: [2]StrView = ["text/plain;charset=utf-8", "text/html"]
+    let n: i64 = client_encode(offer_of(@mimes), @out).unwrap()
+    assert out[0] == 22, "Offer's opcode"
+    assert out[1] == 2, "a u32 count of two"
+    let all: [u8] = @out
+    match client_decode(all[0..n])
+        Ok(m) =>
+            match m
+                ClientMessage.Offer(o) =>
+                    assert o.mimes.len() == 2, "two mime types"
+                    assert o.mimes[0].eq("text/plain;charset=utf-8"), "first mime"
+                    assert o.mimes[1].eq("text/html"), "second mime"
+                _ =>
+                    assert false, "an Offer"
+        Err(_) =>
+            assert false, "Offer decodes"
+    0
+
+[[test]]
+fn test_offer_without_a_mime_type_is_refused() -> i32
+    let frame: [5]u8 = [22, 0, 0, 0, 0]
+    match client_decode(@frame)
+        Err(e) =>
+            match e
+                BadMimeCount(n) =>
+                    assert n == 0, "the count is reported"
+                _ =>
+                    assert false, "BadMimeCount"
+        Ok(_) =>
+            assert false, "an empty offer is refused"
+    0
+
+[[test]]
+fn test_offer_above_the_mime_cap_is_refused_unread() -> i32
+    let frame: [5]u8 = [22, 0xFF, 0xFF, 0xFF, 0x7F]
+    match client_decode(@frame)
+        Err(e) =>
+            match e
+                BadMimeCount(n) =>
+                    assert n == 0x7FFFFFFF, "the count is reported"
+                _ =>
+                    assert false, "BadMimeCount"
+        Ok(_) =>
+            assert false, "a huge count is refused"
+    let big: [9]StrView = ["a/a", "a/a", "a/a", "a/a", "a/a", "a/a", "a/a", "a/a", "a/a"]
+    assert MAX_OFFER_MIMES == 8, "the cap"
+    var out: [256]u8
+    assert client_encode(offer_of(@big), @out).is_err(), "nine mime types do not encode"
+    0
+
+[[test]]
+fn test_a_mime_type_with_a_control_byte_is_refused() -> i32
+    let frame: [10]u8 = [23, 5, 0, 0, 0, 't', 'e', 0x0A, 't', '/']
+    match client_decode(@frame)
+        Err(e) =>
+            match e
+                BadMime => pass
+                _ =>
+                    assert false, "BadMime"
+        Ok(_) =>
+            assert false, "a newline in a mime type is refused"
+    let empty: [5]u8 = [23, 0, 0, 0, 0]
+    assert client_decode(@empty).is_err(), "an empty mime type is refused"
+    0
+
+[[test]]
+fn test_receive_round_trips_its_mime() -> i32
+    var out: [64]u8
+    let n: i64 = client_encode(ClientMessage.Receive("text/plain"), @out).unwrap()
+    assert n == 15, "opcode, a u32 length and ten bytes"
+    assert out[0] == 23, "Receive's opcode"
+    let all: [u8] = @out
+    match client_decode(all[0..n])
+        Ok(m) =>
+            match m
+                ClientMessage.Receive(mime) =>
+                    assert mime.eq("text/plain"), "the mime"
+                _ =>
+                    assert false, "a Receive"
+        Err(_) =>
+            assert false, "Receive decodes"
+    0
+
+[[test]]
+fn test_send_selection_and_receive_ready_carry_mime_and_handle() -> i32
+    var out: [64]u8
+    let t: Transfer = Transfer { mime: "text/plain", handle: 0x0000000200000007 }
+    let n: i64 = server_encode(ServerMessage.SendSelection(t), @out).unwrap()
+    assert out[0] == 22, "SendSelection's opcode"
+    let all: [u8] = @out
+    match server_decode(all[0..n])
+        Ok(m) =>
+            match m
+                ServerMessage.SendSelection(got) =>
+                    assert got.mime.eq("text/plain"), "the mime"
+                    assert got.handle == 0x0000000200000007, "the handle"
+                _ =>
+                    assert false, "a SendSelection"
+        Err(_) =>
+            assert false, "SendSelection decodes"
+    let k: i64 = server_encode(ServerMessage.ReceiveReady(t), @out).unwrap()
+    assert out[0] == 23, "ReceiveReady's opcode"
+    match server_decode(all[0..k])
+        Ok(m) =>
+            match m
+                ServerMessage.ReceiveReady(got) =>
+                    assert got.handle == t.handle, "the handle"
+                _ =>
+                    assert false, "a ReceiveReady"
+        Err(_) =>
+            assert false, "ReceiveReady decodes"
+    0
+
+[[test]]
+fn test_receive_refused_names_why() -> i32
+    var out: [16]u8
+    let n: i64 = server_encode(ServerMessage.ReceiveRefused(ClipRefusal.NotFocused), @out).unwrap()
+    assert n == 2, "opcode and a reason byte"
+    assert out[0] == 24, "ReceiveRefused's opcode"
+    let all: [u8] = @out
+    match server_decode(all[0..n])
+        Ok(m) =>
+            match m
+                ServerMessage.ReceiveRefused(r) =>
+                    assert r == ClipRefusal.NotFocused, "the reason"
+                _ =>
+                    assert false, "a ReceiveRefused"
+        Err(_) =>
+            assert false, "ReceiveRefused decodes"
+    let bad: [2]u8 = [24, 9]
+    match server_decode(@bad)
+        Err(e) =>
+            match e
+                BadRefusal(raw) =>
+                    assert raw == 9, "the byte is reported"
+                _ =>
+                    assert false, "BadRefusal"
+        Ok(_) =>
+            assert false, "an unknown reason is refused"
+    0
+
+[[test]]
+fn test_selection_lost_is_its_opcode_alone() -> i32
+    var out: [16]u8
+    let n: i64 = server_encode(ServerMessage.SelectionLost, @out).unwrap()
+    assert n == 1, "an opcode alone"
+    assert out[0] == 25, "SelectionLost's opcode"
+    let all: [u8] = @out
+    match server_decode(all[0..n])
+        Ok(m) =>
+            match m
+                ServerMessage.SelectionLost => pass
+                _ =>
+                    assert false, "a SelectionLost"
+        Err(_) =>
+            assert false, "SelectionLost decodes"
+    0

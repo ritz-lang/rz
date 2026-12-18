@@ -39,6 +39,8 @@
 #   RequestClose   u32 client, u32 surface
 #   FocusSurface   u32 client, u32 surface
 #   Assign         u32 client, u32 surface, u32 desktop, bool visible
+#   Offer          u32 count, str mime[count]
+#   Receive        str mime
 #
 # Server messages ("Server -> client"):
 #
@@ -64,6 +66,10 @@
 #   PaneGone       u32 client, u32 surface
 #   ToplevelTitle  u32 client, u32 surface, str title
 #   ToplevelGone   u32 client, u32 surface
+#   SendSelection  str mime, u64 handle
+#   ReceiveReady   str mime, u64 handle
+#   ReceiveRefused u8 reason
+#   SelectionLost  (no body)
 #
 # CreateSurface carries the client-chosen surface id: every later message
 # names a surface, and the server has no separate reply to assign one.
@@ -108,6 +114,14 @@
 # toplevel is made and on each SetTitle, so it can draw the title on the
 # window's frame; ToplevelGone, that a toplevel other than a pane went, so
 # its frame goes too.
+# Offer and Receive are the clipboard (docs/ARCHITECTURE_V2.md, "The
+# clipboard"). Offer makes the sender's data the selection, in the mime
+# types listed, 1..MAX_OFFER_MIMES of them; the data stays with the sender.
+# Receive asks for the selection as one of those types. prismd answers a
+# Receive with a channel: SendSelection hands the owner one end, to write
+# the bytes on, and ReceiveReady the receiver the other, to read them from;
+# or with ReceiveRefused and why. SelectionLost tells the owner a later
+# Offer replaced its own. A mime type is printable ASCII, never empty.
 
 import ritzlib.endian {
     endian_read_u32_le, endian_read_u64_le, endian_write_u32_le,
@@ -178,6 +192,8 @@ const OP_PLACE: u8 = 18
 const OP_REQUEST_CLOSE: u8 = 19
 const OP_FOCUS_SURFACE: u8 = 20
 const OP_ASSIGN: u8 = 21
+const OP_OFFER: u8 = 22
+const OP_RECEIVE: u8 = 23
 
 const OP_WELCOME: u8 = 1
 const OP_CREATE_BUFFER: u8 = 2
@@ -200,6 +216,13 @@ const OP_PANE_MAPPED: u8 = 18
 const OP_PANE_GONE: u8 = 19
 const OP_TOPLEVEL_TITLE: u8 = 20
 const OP_TOPLEVEL_GONE: u8 = 21
+const OP_SEND_SELECTION: u8 = 22
+const OP_RECEIVE_READY: u8 = 23
+const OP_RECEIVE_REFUSED: u8 = 24
+const OP_SELECTION_LOST: u8 = 25
+
+# The most mime types one Offer lists.
+pub const MAX_OFFER_MIMES: i64 = 8
 
 const RECT_WIRE_BYTES: i64 = 16
 
@@ -220,6 +243,9 @@ pub enum ProtocolError
     BadSurfaceFlags(u32)         # a CreateSurface flags word with an unknown bit
     BadModalParent(u32)          # a parent without SURFACE_MODAL, or the bit without one
     BadBufferCount(u8)           # a CreateSurface asking for 0 or above MAX_SURFACE_BUFFERS
+    BadMimeCount(u32)            # an Offer listing 0 or above MAX_OFFER_MIMES types
+    BadMime                      # a mime type empty or with a byte outside printable ASCII
+    BadRefusal(u8)               # a ReceiveRefused reason outside ClipRefusal
 
 # A surface's role (docs/ARCHITECTURE_V2.md, Roles), as the wire spells it.
 pub enum Role: u8
@@ -240,6 +266,23 @@ impl Role
             4 => Some(Role.Layer)
             5 => Some(Role.Cursor)
             6 => Some(Role.Pane)
+            _ => None
+
+# Why prismd refused a Receive, as the wire spells it.
+pub enum ClipRefusal: u8
+    NotFocused = 1              # the asking client does not hold the keyboard focus
+    Empty = 2                   # nothing is on the clipboard
+    NoSuchMime = 3              # the selection is not offered in that type
+    Failed = 4                  # prismd could not make or grant the channel
+
+impl ClipRefusal
+    # The reason a wire byte names, or None.
+    pub fn from(raw: u8) -> Option<ClipRefusal>
+        match raw
+            1 => Some(ClipRefusal.NotFocused)
+            2 => Some(ClipRefusal.Empty)
+            3 => Some(ClipRefusal.NoSuchMime)
+            4 => Some(ClipRefusal.Failed)
             _ => None
 
 # --- Client -> server ---
@@ -340,6 +383,10 @@ pub struct SurfaceAssign
     visible: bool
 
 # One message a client sends to prismd.
+# Makes the sender's data the selection, in these mime types.
+pub struct Offer
+    mimes: Vec<StrView>         # into the frame, 1..MAX_OFFER_MIMES
+
 pub enum ClientMessage
     Connect(Connect)
     CreateSurface(CreateSurface)
@@ -362,6 +409,8 @@ pub enum ClientMessage
     RequestClose(SurfaceRef)
     FocusSurface(SurfaceRef)
     Assign(SurfaceAssign)
+    Offer(Offer)
+    Receive(StrView)            # the mime type wanted, into the frame
 
 # --- Server -> client ---
 
@@ -450,6 +499,11 @@ impl DisplayChanged
         Rect.full(self.width, self.height)
 
 # One message prismd sends to a client.
+# One end of a selection's transfer channel, and the type it carries.
+pub struct Transfer
+    mime: StrView
+    handle: u64                 # the endpoint, as it landed in the client's table
+
 pub enum ServerMessage
     Welcome(Welcome)
     CreateBuffer(CreateBuffer)
@@ -472,6 +526,10 @@ pub enum ServerMessage
     PaneGone(SurfaceRef)
     ToplevelTitle(ToplevelTitle)
     ToplevelGone(SurfaceRef)
+    SendSelection(Transfer)     # to the owner: write the selection on `handle`
+    ReceiveReady(Transfer)      # to the receiver: read the selection from `handle`
+    ReceiveRefused(ClipRefusal)
+    SelectionLost               # to the owner: another Offer replaced its own
 
 # The size hint a client set on its toplevel, for the WM.
 pub struct ToplevelHint
@@ -544,6 +602,15 @@ impl Writer
         self.put_u32(r.height)?
         Ok(())
 
+    fn put_mime(self: @&Writer, mime: StrView) -> Result<(), ProtocolError>
+        if not is_mime(mime)
+            return Err(ProtocolError.BadMime)
+        self.put_text(mime)
+
+    fn put_transfer(self: @&Writer, t: @Transfer) -> Result<(), ProtocolError>
+        self.put_mime(t.mime)?
+        self.put_u64(t.handle)
+
     # A SetSizeHint body after its surface: min, preferred, then max.
     fn put_hints(self: @&Writer, hints: @SizeHints) -> Result<(), ProtocolError>
         self.put_size(hints.min())?
@@ -551,6 +618,15 @@ impl Writer
         self.put_u32(hints.max_width().unwrap_or(UNBOUNDED))?
         self.put_u32(hints.max_height().unwrap_or(UNBOUNDED))?
         Ok(())
+
+# True for a mime type the wire carries: printable ASCII, not empty.
+fn is_mime(mime: StrView) -> bool
+    if mime.len == 0
+        return false
+    for b in mime
+        if b < 0x20 or b > 0x7E
+            return false
+    true
 
 # A writer over `out`, limited to one channel message.
 fn writer_new(out: [u8]) -> Writer
@@ -663,6 +739,16 @@ pub fn client_encode(msg: ClientMessage, out: [u8]) -> Result<i64, ProtocolError
             w.put_u32(a.surface)?
             w.put_u32(a.desktop)?
             w.put_bool(a.visible)?
+        ClientMessage.Offer(o) =>
+            if o.mimes.len() < 1 or o.mimes.len() > MAX_OFFER_MIMES
+                return Err(ProtocolError.BadMimeCount(o.mimes.len() as u32))
+            w.put_u8(OP_OFFER)?
+            w.put_u32(o.mimes.len() as u32)?
+            for m in o.mimes
+                w.put_mime(m)?
+        ClientMessage.Receive(mime) =>
+            w.put_u8(OP_RECEIVE)?
+            w.put_mime(mime)?
     Ok(w.at)
 
 # The frame `msg` encodes to, written into `out`; its length.
@@ -761,6 +847,17 @@ pub fn server_encode(msg: ServerMessage, out: [u8]) -> Result<i64, ProtocolError
             w.put_u8(OP_TOPLEVEL_GONE)?
             w.put_u32(g.client)?
             w.put_u32(g.surface)?
+        ServerMessage.SendSelection(t) =>
+            w.put_u8(OP_SEND_SELECTION)?
+            w.put_transfer(@t)?
+        ServerMessage.ReceiveReady(t) =>
+            w.put_u8(OP_RECEIVE_READY)?
+            w.put_transfer(@t)?
+        ServerMessage.ReceiveRefused(why) =>
+            w.put_u8(OP_RECEIVE_REFUSED)?
+            w.put_u8(why as u8)?
+        ServerMessage.SelectionLost =>
+            w.put_u8(OP_SELECTION_LOST)?
     Ok(w.at)
 
 # --- Decoding ---
@@ -838,6 +935,16 @@ impl Reader
         let width: u32 = self.read_u32()?
         let height: u32 = self.read_u32()?
         Ok(Rect.new(x, y, width, height))
+
+    fn read_mime(self: @&Reader) -> Result<StrView, ProtocolError>
+        let mime: StrView = self.read_text()?
+        if not is_mime(mime)
+            return Err(ProtocolError.BadMime)
+        Ok(mime)
+
+    fn read_transfer(self: @&Reader) -> Result<Transfer, ProtocolError>
+        let mime: StrView = self.read_mime()?
+        Ok(Transfer { mime: mime, handle: self.read_u64()? })
 
     fn done(self: @Reader) -> bool
         self.at == self.buf.len
@@ -981,6 +1088,16 @@ pub fn client_decode(frame: [u8]) -> Result<ClientMessage, ProtocolError>
                 desktop: r.read_u32()?,
                 visible: r.read_bool()?,
             })
+        OP_OFFER =>
+            let count: u32 = r.read_u32()?
+            if count < 1 or count as i64 > MAX_OFFER_MIMES
+                return Err(ProtocolError.BadMimeCount(count))
+            var mimes: Vec<StrView> = vec_new<StrView>()
+            for _ in 0..count as i64
+                mimes.push(r.read_mime()?)
+            ClientMessage.Offer(Offer { mimes: mimes })
+        OP_RECEIVE =>
+            ClientMessage.Receive(r.read_mime()?)
         _ =>
             return Err(ProtocolError.UnknownOp(op))
     if not r.done()
@@ -1095,6 +1212,17 @@ pub fn server_decode(frame: [u8]) -> Result<ServerMessage, ProtocolError>
                 client: r.read_u32()?,
                 surface: r.read_u32()?,
             })
+        OP_SEND_SELECTION =>
+            ServerMessage.SendSelection(r.read_transfer()?)
+        OP_RECEIVE_READY =>
+            ServerMessage.ReceiveReady(r.read_transfer()?)
+        OP_RECEIVE_REFUSED =>
+            let raw: u8 = r.read_u8()?
+            match ClipRefusal.from(raw)
+                Some(why) => ServerMessage.ReceiveRefused(why)
+                None => return Err(ProtocolError.BadRefusal(raw))
+        OP_SELECTION_LOST =>
+            ServerMessage.SelectionLost
         _ =>
             return Err(ProtocolError.UnknownOp(op))
     if not r.done()

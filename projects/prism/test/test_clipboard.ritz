@@ -1,0 +1,105 @@
+# The clipboard's transfer stream: chunking, the end marker, the cap and
+# the named errors a reader gets.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec }
+import ritzlib.ipc { Message, MSG_MAX_PAYLOAD }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import api.clipboard {
+    ClipError, Incoming, MAX_CLIP_BYTES, MSG_CLIP_DATA, MSG_CLIP_END,
+    clip_messages, read_failure,
+}
+
+[[test]]
+fn test_offered_bytes_round_trip_through_the_stream() -> i32
+    var data: [4090]u8
+    for i in 0..4090
+        data[i] = (i % 251) as u8
+    let msgs: Vec<Message> = clip_messages(@data).unwrap()
+    assert msgs.len() == 3, "a full chunk, a short one and the end"
+    assert msgs[2].msg_type() == MSG_CLIP_END, "the end comes last"
+    var incoming: Incoming = Incoming.new()
+    for i in 0..msgs.len()
+        let done: bool = incoming.take(@msgs[i], msgs[i].payload_len()).unwrap()
+        assert done == (i == 2), "only the end finishes"
+    let got: String = incoming.finish().unwrap()
+    assert got.len() == 4090, "every byte"
+    let view: StrView = got.as_view()
+    for i in 0..4090
+        assert view.get(i) == data[i], "byte for byte"
+    0
+
+[[test]]
+fn test_empty_selection_is_the_end_alone() -> i32
+    let none: [0]u8 = []
+    let msgs: Vec<Message> = clip_messages(@none).unwrap()
+    assert msgs.len() == 1, "the end alone"
+    var incoming: Incoming = Incoming.new()
+    assert incoming.take(@msgs[0], 0).unwrap(), "done"
+    assert incoming.finish().unwrap().len() == 0, "no bytes"
+    0
+
+[[test]]
+fn test_over_the_cap_is_too_large() -> i32
+    var incoming: Incoming = Incoming.new()
+    var chunk: Message = Message.new(MSG_CLIP_DATA)
+    chunk.set_payload_len(MSG_MAX_PAYLOAD)
+    var refused: bool = false
+    var taken: i64 = 0
+    while not refused and taken <= MAX_CLIP_BYTES
+        match incoming.take(@chunk, MSG_MAX_PAYLOAD)
+            Ok(_) =>
+                taken += MSG_MAX_PAYLOAD
+            Err(e) =>
+                match e
+                    TooLarge =>
+                        refused = true
+                    _ =>
+                        assert false, "TooLarge"
+    assert refused, "past 16 MiB is refused"
+    assert taken <= MAX_CLIP_BYTES, "nothing past the cap is kept"
+    0
+
+[[test]]
+fn test_an_owner_that_closes_early_is_broken() -> i32
+    var incoming: Incoming = Incoming.new()
+    var chunk: Message = Message.new(MSG_CLIP_DATA)
+    chunk.set_payload_len(4)
+    assert not incoming.take(@chunk, 4).unwrap(), "not done"
+    match incoming.finish()
+        Ok(_) =>
+            assert false, "no end, no selection"
+        Err(e) =>
+            match e
+                Broken => pass
+                _ =>
+                    assert false, "Broken"
+    match read_failure(Errno.Pipe)
+        Broken => pass
+        _ =>
+            assert false, "a closed peer is Broken"
+    0
+
+[[test]]
+fn test_a_stalled_owner_is_stalled() -> i32
+    match read_failure(Errno.TimedOut)
+        Stalled => pass
+        _ =>
+            assert false, "a timed-out read is Stalled"
+    0
+
+[[test]]
+fn test_a_foreign_message_is_malformed() -> i32
+    var incoming: Incoming = Incoming.new()
+    let other: Message = Message.new(0x5032)
+    match incoming.take(@other, 0)
+        Ok(_) =>
+            assert false, "a display frame is no clipboard data"
+        Err(e) =>
+            match e
+                Malformed(t) =>
+                    assert t == 0x5032, "the type is reported"
+                _ =>
+                    assert false, "Malformed"
+    0

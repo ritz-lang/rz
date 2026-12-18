@@ -207,6 +207,8 @@ CloseAck { surface }                # the surface's Close arrived
 RequestClose { client, surface }    # from the window manager: Close to its owner
 FocusSurface { client, surface }    # from the window manager
 Assign { client, surface, desktop, visible }   # from the window manager
+Offer { mimes: [str] }              # copy: the sender's data is the selection
+Receive { mime }                    # paste: ask for the selection as `mime`
 ```
 
 ### Server → client
@@ -231,6 +233,10 @@ ToplevelTitle { client, surface, title }   # to the WM only: at creation and eac
 ToplevelGone { client, surface }    # to the WM only: a toplevel, not a pane, went
 DisplayChanged { width, height }    # to the WM, on connect and each mode change
 SessionState { attached: bool }     # to displays that care
+SendSelection { mime, handle }      # to the owner: write the selection on `handle`
+ReceiveReady { mime, handle }       # to the asker: read the selection from `handle`
+ReceiveRefused { reason }           # NotFocused, Empty, NoSuchMime or Failed
+SelectionLost                       # to the owner: a later Offer replaced its own
 ```
 
 ### Roles
@@ -263,6 +269,33 @@ a role it was not granted by `prism-session` (the greeter's role is
 - The surface is marked opaque (`SURFACE_OPAQUE`) when the client's theme
   is opaque, so the compositor does a straight copy over the damage;
   otherwise it blends.
+
+### The clipboard
+
+The clipboard is a protocol offer/receive pair, after Wayland's
+`data_device` (Aaron, #6605, 2026-12-18), not a store. prismd never holds
+the bytes:
+
+1. A client copies with `Offer { mimes }`, 1 to 8 mime types (text first:
+   `text/plain;charset=utf-8`; images can follow without a protocol
+   change). It keeps the data. The latest offer wins; the owner it
+   replaced gets `SelectionLost`, and the owner's connection going clears
+   the selection.
+2. A client pastes with `Receive { mime }`. prismd makes a channel, grants
+   one end to the owner, send-only, in a `SendSelection`, and the other to
+   the asker, receive-only, in a `ReceiveReady`, and keeps neither.
+3. The owner writes the bytes on its end as `MSG_CLIP_DATA` messages,
+   then an empty `MSG_CLIP_END`, and closes it. The asker reads to the
+   end (`api/clipboard.ritz`).
+
+Policy stays minimal: prismd takes an `Offer` or a `Receive` only from the
+client whose surface has the keyboard focus, so a background client can
+neither read the clipboard nor replace it; a refused `Receive` gets
+`ReceiveRefused { NotFocused }`. A transfer is capped at 16 MiB
+(`TooLarge`), and either side waiting 2 s on the other, or a transfer
+running past 10 s, gives `Stalled`;
+an owner closing before the end gives `Broken`. There is no primary
+selection and no history.
 
 ### Configuration
 
