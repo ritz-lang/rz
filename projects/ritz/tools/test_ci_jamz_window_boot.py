@@ -91,16 +91,19 @@ def _with(text: str, old: str, new: str) -> str:
 
 @pytest.mark.unit
 def test_a_playing_window_passes():
-    nodes = jw.read_tree(PLAYING)
-    assert nodes is not None and len(nodes) == 11, "the console's line is no node"
-    assert jw.tree_problems(nodes, "one") == []
+    tree = jw.read_tree(PLAYING)
+    assert tree is not None and len(tree.nodes) == 11, "the console's line is no node"
+    assert jw.tree_problems(tree, "one") == []
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("text, title, problem", [
-    ("jamz: play 0 one\n", "one", "no whole accessibility tree on serial"),
+    ("jamz: play 0 one\n", "one", "no accessibility tree on serial: Ctrl+D never reached the window"),
     (_with(PLAYING, "  slider \"Seek\"\n    group \"\" selected\n    group \"\"\n", ""),
-     "one", "no whole accessibility tree on serial"),
+     "one", "the tree on serial is cut up: 8 of 11 node lines whole"),
+    # Another process's line written into the middle of a node's.
+    (_with(PLAYING, '    heading "one"\n', '    headprismd: frame 3 composite 67us regions 11\ning "one"\n'),
+     "one", "the tree on serial is cut up: 10 of 11 node lines whole"),
     (PLAYING, "two", "no heading titled 'two'"),
     (_with(PLAYING, '"0:03"', '"0:00"'), "one", "the clock still reads 0:00"),
     (_with(PLAYING, '      group "" selected\n', '      group ""\n'), "one", "no lit visualiser bar"),
