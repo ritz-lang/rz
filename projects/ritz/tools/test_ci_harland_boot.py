@@ -59,8 +59,7 @@ BOOT_PACKAGES = ("qemu-system-x86", "qemu-utils", "ovmf", "grub-efi-amd64-bin")
 
 
 def _raw_build_all() -> list[dict]:
-    spec = yaml.safe_load(ci_local.WORKFLOW.read_text())
-    return spec["jobs"]["build-all"]["steps"]
+    return ci_local.workflow_job_steps("build-all")
 
 
 def _index(steps: list[dict], pred) -> list[int]:

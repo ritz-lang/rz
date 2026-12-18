@@ -237,7 +237,7 @@ def _default(name: str) -> int:
 
 
 def _install_step() -> dict:
-    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["build-all"]["steps"]
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["boots"]["steps"]
     hits = [s for s in steps if "install_boot_tools.sh" in s.get("run", "")]
     assert len(hits) == 1
     return hits[0]
@@ -265,7 +265,7 @@ def test_every_retry_fits_inside_the_step_timeout():
 
 @pytest.mark.unit
 def test_workflow_caches_the_debs_across_runs():
-    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["build-all"]["steps"]
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["boots"]["steps"]
     install = _install_step()
     i = steps.index(install)
     cache_dir = install.get("env", {}).get("BOOT_TOOLS_DEB_CACHE")

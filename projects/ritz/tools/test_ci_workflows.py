@@ -25,6 +25,7 @@ What these tests pin, and why:
   (AGAST #5901): the toolchain is built once and handed on, never rebuilt.
 """
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -187,7 +188,9 @@ def test_gate_coverage_is_documented_where_main_yml_points():
     jobs_line = next(line for line in gate.splitlines()
                      if line.startswith("TOOLCHAIN_JOBS="))
     named = set(re.findall(r"--job ([\w-]+)", compiler_line + " " + jobs_line))
-    assert named == set(jobs) - not_gated, (compiler_line, jobs_line)
+    # The boot shards are gated as build-all's boots: ci-local folds them in.
+    import ci_local
+    assert named == set(jobs) - not_gated - {ci_local.BOOT_SHARD_JOB}, (compiler_line, jobs_line)
 
 
 # Spawns shellcheck; the pinned one, which fails rather than
@@ -258,9 +261,16 @@ def test_only_the_toolchain_job_builds_a_compiler():
                 if "toolchain-handoff.sh pack" in str(s.get("run", "")))
     assert toolchain.index("Build the native rz (rz, rz.harland)") < pack
     consumers = [job for job, spec in jobs.items()
-                 if job != "toolchain" and job not in NO_COMPILER_JOBS
+                 if job not in ("toolchain", ci_local.BOOT_SHARD_JOB)
+                 and job not in NO_COMPILER_JOBS
                  and SETUP_ACTION in [s.get("uses") for s in spec.get("steps") or []]]
     assert {"build-all", "test-all", "read-set-audit"} <= set(consumers), consumers
+    # The boot shards take build-all's whole build, its seeded compilers
+    # with it, and unpack it before their first step that could build.
+    shard = jobs[ci_local.BOOT_SHARD_JOB]
+    assert shard["needs"] == [ci_local.BOOT_STAGE_JOB]
+    assert shard["steps"][2].get("uses") == "actions/download-artifact@v4"
+    assert shard["steps"][3].get("name") == "Unpack build-all's build"
     for job in consumers:
         spec = jobs[job]
         assert spec.get("needs") == ["toolchain"], job
@@ -335,3 +345,67 @@ def test_the_bootstrap_chain_is_a_toolchain_job_and_jobs_that_need_it():
     order = [s.name for s in ci_local.plan_boot_order(os_steps, boots, likely=True)]
     assert order.index(ci_local.HANDOFF_SEED_STEP) < order.index(
         "Build the OS image (ritz0)")
+
+
+# --- the boot shards' hand-off (scripts/boot-handoff.sh) --------------------
+
+BOOT_HANDOFF = PKG_DIR / "scripts" / "boot-handoff.sh"
+
+
+@pytest.mark.integration
+def test_boot_handoff_is_shellcheck_clean():
+    r = subprocess.run([shellcheck_tool.shellcheck(), "-x", str(BOOT_HANDOFF)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
+                   env={"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+                        "PATH": "/usr/bin:/bin"})
+
+
+def _handoff(repo: Path, cmd: str, out: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(["bash", str(BOOT_HANDOFF), cmd, str(out)], cwd=repo,
+                          capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.integration
+def test_boot_handoff_packs_the_build_and_catches_a_rebuilt_image(tmp_path):
+    """`pack` takes every ignored file the build wrote but the compile caches
+    and the boot logs; `check` fails once a file in out/ is newer than the
+    unpack, which is what a boot that rebuilt the image leaves."""
+    repo = tmp_path / "rz"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / ".gitignore").write_text("build/\nout/\n.ritz-cache*/\n__pycache__/\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-qm", "init")
+    for rel in ("out/ritz1/debug/MANIFEST", "projects/fakelan/build/debug/fakelan",
+                "projects/ritz/ritz1/build/ritz1", "projects/x/.ritz-cache/obj",
+                "projects/x/__pycache__/m.pyc", "projects/harland/build/boot-logs/a.log",
+                "projects/harland/build/debug/harland.elf"):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(rel)
+    out = tmp_path / "handoff"
+    r = _handoff(repo, "pack", out)
+    assert r.returncode == 0, r.stderr
+    listed = subprocess.run(["tar", "-tf", str(out / "build.tar.zst"), "-I", "zstd"],
+                            capture_output=True, text=True, check=True).stdout.split()
+    files = sorted(f for f in listed if not f.endswith("/"))
+    assert files == ["out/ritz1/debug/MANIFEST", "projects/fakelan/build/debug/fakelan",
+                     "projects/harland/build/debug/harland.elf",
+                     "projects/ritz/ritz1/build/ritz1"], files
+
+    r = _handoff(repo, "check", out)
+    assert r.returncode == 1 and "was the build unpacked?" in r.stderr
+    (out / "unpacked.stamp").touch()
+    old = (out / "unpacked.stamp").stat().st_mtime - 10
+    for f in (repo / "out").rglob("*"):
+        os.utime(f, (old, old))
+    r = _handoff(repo, "check", out)
+    assert r.returncode == 0, r.stderr
+    (repo / "out/ritz1/debug/harland.elf").write_text("rebuilt")
+    r = _handoff(repo, "check", out)
+    assert r.returncode == 1 and "out/ritz1/debug/harland.elf" in r.stderr, r.stderr

@@ -35,7 +35,8 @@ step; an unmarked new step joins it. The spec tier never gates a train. So:
 
 | main.yml job | before merge | after merge (CI) |
 |---|---|---|
-| `build-all` (`./rz build --all`) | yes (#2141) | yes |
+| `build-all` (`./rz build --all`, the E2Es, the smoke stack, then the OS image, built once and handed with the whole build to `boots`) | yes (#2141) | yes |
+| `boots` (build-all's ~70 OS boots, a matrix of shards side by side on runners of their own, each a near-equal share by `boot_costs.toml` from `boot_costs.py shard`; each unpacks build-all's build, boots, fails if a boot rewrote `out/`, and uploads its serial logs, #6646) | yes: ci-local folds the shards back into build-all, whose one boot pool runs the same boots as before the split (`BOOT_SHARD_JOB`; ci-local fails a gate whose log shows an OS image built twice) | yes |
 | `test-all` (`./rz test --all --compiler ritz1`, the one package test sweep, #6104; under ci-local `--parallel` it follows its share of the host through `--jobs-file`, widening as the other jobs exit, #6501) | yes (#3969, Aaron 2026-11-18) | yes |
 | `rz-parity` (rz's parity with rz0 under ritz0, beside test-all's sweep rather than after it, #6500; a compiler step: it runs only in a compiler gate or for a change to rz or rz0) | yes | yes |
 | `tools-tests` (the tools/ suite, own job) | yes (#5409: ~266 s leaves the bootstrap chain, so the gate's wall is the slowest job) | yes |

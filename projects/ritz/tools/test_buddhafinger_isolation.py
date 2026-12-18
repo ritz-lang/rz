@@ -111,8 +111,8 @@ class TestSweepExcludesBuddhafinger:
         # the job that installs QEMU, which GitHub and ci-local (the train
         # gate) both run; not part of the suite the bootstrap job's tools/
         # pytest runs on a runner without QEMU.
-        import yaml
-        steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["build-all"]["steps"]
+        import ci_local
+        steps = ci_local.workflow_job_steps("build-all", WORKFLOW)
         runs = [s.get("run", "") for s in steps]
         # The script the Makefile's harland-test runs, called directly so its
         # exit 3 (a missing tool) reaches ci-local as SETUP ERROR.

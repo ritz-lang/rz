@@ -26,7 +26,7 @@ TIER1_SCRIPT = "projects/harland/tools/test_tier1_boot.sh"
 
 
 def _build_all() -> list[dict]:
-    return yaml.safe_load(ci_local.WORKFLOW.read_text())["jobs"]["build-all"]["steps"]
+    return ci_local.workflow_job_steps("build-all")
 
 
 def _step_index(steps: list[dict], script: str) -> int:

@@ -302,7 +302,7 @@ REBOOT = REBOOT_REQUESTED + REBOOT_KEYS_WIPED + REBOOT_RESET
 
 
 def _build_all() -> list[dict]:
-    return yaml.safe_load(ci_local.WORKFLOW.read_text())["jobs"]["build-all"]["steps"]
+    return ci_local.workflow_job_steps("build-all")
 
 
 def _indices(steps: list[dict], script: str) -> list[int]:

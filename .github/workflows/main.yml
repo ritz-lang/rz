@@ -193,6 +193,86 @@ jobs:
         run: python3 projects/ritz/tools/smoke_stack
         timeout-minutes: 4
 
+      # AGAST #4959. The image's /bin/ritz1 is the Harland ELF of the ritz1 sources:
+      # 122 modules, which `./rz build --all` skips (rz.toml excludes
+      # projects/ritz/ritz1) and which take minutes cold. Built here, once,
+      # so the boots only stage it (a no-op rebuild, < 1 s).
+      - name: Build ritz1 for Harland (the initramfs's /bin/ritz1)
+        run: ./rz build ritz/ritz1
+        timeout-minutes: 30
+
+      # AGAST #5062. The OS image, built ONCE per compiler per gate into
+      # out/<compiler>/<profile>/ with a MANIFEST. Every boot (the boots job)
+      # consumes it read-only (SKIP_BUILD=1) and refuses an out/ whose
+      # MANIFEST does not name this tree. harland is no longer rebuilt by
+      # each of the ~15 boot steps.
+      # Built by ritz1, the compiler the gate ships (AGAST #6107): the
+      # gate's one OS image, which every boot and the Tier-1 boot
+      # read (build_os.sh's and os_out.sh's default). The ritz0 image is a
+      # compiler check, built in the ritz0-os job only when the compiler
+      # closure moves.
+      - name: Build the OS image
+        run: bash projects/indium/tools/build_os.sh
+        timeout-minutes: 30
+
+      # The boots run in the boots job's shards, side by side on runners of
+      # their own, not here (AGAST #6646): hand them this job's build, the
+      # workspace and the OS image, which no shard rebuilds.
+      - name: Hand the build to the boot shards
+        run: bash projects/ritz/scripts/boot-handoff.sh pack "$RUNNER_TEMP/rz-boot-handoff"
+
+      - name: Upload the build for the boot shards
+        uses: actions/upload-artifact@v4
+        with:
+          name: rz-boot-handoff
+          path: ${{ runner.temp }}/rz-boot-handoff
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  # build-all's boots (AGAST #6646). One runner booting ~70 guests one after
+  # another was the longest stage of the workflow, and a runner cannot widen:
+  # a job matrix can. Each shard unpacks build-all's build, boots the share
+  # `boot_costs.py shard` gives it (near-equal seconds by
+  # projects/ritz/tools/boot_costs.toml, longest first) and uploads its
+  # serial logs. A boot runs on the shard whose plan names its `id`, so a new
+  # boot needs an id, the shard clause first in its `if:` (`&& (...)` for a
+  # condition of its own) and a boot_costs.toml entry; tools/test_ci_local.py
+  # checks all three. Another shard is a matrix entry.
+  #
+  # ci_local folds this job back into build-all (BOOT_SHARD_JOB): a local
+  # gate boots these in build-all's one boot pool, in this order, as before
+  # the split, and skips the hand-off (BOOT_SHARD_PLUMBING).
+  boots:
+    needs: [build-all]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python, toolchain and ritz0 dependencies
+        uses: ./.github/actions/setup
+        with:
+          clang-version: ${{ env.CLANG_VERSION }}
+
+      - name: Download build-all's build
+        uses: actions/download-artifact@v4
+        with:
+          name: rz-boot-handoff
+          path: ${{ runner.temp }}/rz-boot-handoff
+
+      - name: Unpack build-all's build
+        run: bash projects/ritz/scripts/boot-handoff.sh unpack "$RUNNER_TEMP/rz-boot-handoff"
+
+      - name: Plan this shard's boots
+        id: shard
+        run: python3 projects/ritz/tools/boot_costs.py shard --index ${{ strategy.job-index }} --of ${{ strategy.job-total }} --tier "$TIER" >> "$GITHUB_OUTPUT"
+        env:
+          TIER: ${{ github.ref_type == 'tag' && 'release' || github.event.inputs.tier || 'train' }}
+
       # AGAST #1845. Boot harland. Until this step nothing failed when the
       # kernel stopped booting. tools/test_tier1_boot.sh (#2132) boots it
       # twice under OVMF (TCG: no root, KVM or network): harland's own
@@ -239,28 +319,6 @@ jobs:
             sudo udevadm trigger --name-match=kvm
           fi
 
-      # AGAST #4959. The image's /bin/ritz1 is the Harland ELF of the ritz1 sources:
-      # 122 modules, which `./rz build --all` skips (rz.toml excludes
-      # projects/ritz/ritz1) and which take minutes cold. Built here, once,
-      # so the boot steps below only stage it (a no-op rebuild, < 1 s).
-      - name: Build ritz1 for Harland (the initramfs's /bin/ritz1)
-        run: ./rz build ritz/ritz1
-        timeout-minutes: 30
-
-      # AGAST #5062. The OS image, built ONCE per compiler per gate into
-      # out/<compiler>/<profile>/ with a MANIFEST. Every boot step below
-      # consumes it read-only (SKIP_BUILD=1) and refuses an out/ whose
-      # MANIFEST does not name this tree. harland is no longer rebuilt by
-      # each of the ~15 boot steps.
-      # Built by ritz1, the compiler the gate ships (AGAST #6107): the
-      # gate's one OS image, which every boot below and the Tier-1 boot
-      # read (build_os.sh's and os_out.sh's default). The ritz0 image is a
-      # compiler check, built in the ritz0-os job only when the compiler
-      # closure moves.
-      - name: Build the OS image
-        run: bash projects/indium/tools/build_os.sh
-        timeout-minutes: 30
-
       # The serial logs go to projects/harland/build/boot-logs/tier1-<boot>
       # (each cleared first so a local run never uploads or reads a stale
       # log) and are uploaded below whether the boot passes or fails.
@@ -272,6 +330,8 @@ jobs:
       # this one the native ESP and the KVM pair, then the grub boot, then
       # the grub disk's reboot and its Goliath 1 conversion.
       - name: Boot harland under OVMF (native ESP + KVM, init Tier-1 suite)
+        id: tier1-native
+        if: contains(steps.shard.outputs.boots, ' tier1-native ')
         run: |
           rm -rf projects/harland/build/boot-logs/tier1-native
           mkdir -p projects/harland/build/boot-logs/tier1-native
@@ -295,6 +355,8 @@ jobs:
       # virtio-blk transport and a blank storage disk whose writes QEMU
       # throttles to 8 KiB/s, which this boot formats and saves (boot 1).
       - name: Boot harland under OVMF (GRUB-EFI, init Tier-1 suite)
+        id: tier1-grub
+        if: contains(steps.shard.outputs.boots, ' tier1-grub ')
         run: |
           rm -rf projects/harland/build/boot-logs/tier1-grub
           mkdir -p projects/harland/build/boot-logs/tier1-grub
@@ -308,6 +370,8 @@ jobs:
       # to Goliath 1 boots twice through the conversion (grub-g1 and
       # grub-g1-reboot).
       - name: Boot harland under OVMF (GRUB-EFI reboot + Goliath 1 conversion, init Tier-1 suite)
+        id: tier1-grub-reboot
+        if: contains(steps.shard.outputs.boots, ' tier1-grub-reboot ')
         run: |
           rm -rf projects/harland/build/boot-logs/tier1-grub-reboot
           mkdir -p projects/harland/build/boot-logs/tier1-grub-reboot
@@ -324,7 +388,8 @@ jobs:
       # exit codes as above. ~12 s locally; the images, serial logs and
       # dumps land with the other boot logs.
       - name: Boot the hardware-inventory stick under OVMF (dump ACPI/SMBIOS/PCI to the ESP)
-        if: github.event.inputs.tier != 'spec'
+        id: hardware-inventory-stick-ovmf
+        if: contains(steps.shard.outputs.boots, ' hardware-inventory-stick-ovmf ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs/inventory" SKIP_BUILD=1 bash projects/harland/inventory/test.sh
         timeout-minutes: 5
         env:
@@ -344,7 +409,8 @@ jobs:
       # Same exit codes as above; every boot's serial log lands with the
       # other serial logs. ~2.5 min locally for the five boots.
       - name: Boot harland with virtio-net + NVMe (MSI-X interrupt counter)
-        if: github.event.inputs.tier != 'spec'
+        id: virtio-net-nvme-msi
+        if: contains(steps.shard.outputs.boots, ' virtio-net-nvme-msi ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_msix_boot.sh
         timeout-minutes: 12
         env:
@@ -358,7 +424,8 @@ jobs:
       # disk (its superblock magic is checked in the image after the boot).
       # Same exit codes as above; nvme.log lands with the other serial logs.
       - name: Boot harland from NVMe (pattern read, initramfs, persist write)
-        if: github.event.inputs.tier != 'spec'
+        id: nvme-pattern-read-initramfs
+        if: contains(steps.shard.outputs.boots, ' nvme-pattern-read-initramfs ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_nvme_boot.sh
         timeout-minutes: 5
         env:
@@ -370,7 +437,8 @@ jobs:
       # writes unaligned writes (persist) and uses PRP lists for multi-page
       # transfers. It must log "4096-byte LBAs". nvme-4k.log is its serial log.
       - name: Boot harland from NVMe with 4 KiB LBAs (sector translation, RMW, PRP list)
-        if: github.event.inputs.tier != 'spec'
+        id: nvme-4-kib-lbas
+        if: contains(steps.shard.outputs.boots, ' nvme-4-kib-lbas ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_nvme_boot.sh
         timeout-minutes: 5
         env:
@@ -382,7 +450,8 @@ jobs:
       # checks IDENTIFY, the FNV-1a of LBAs 1-200, Tier-1, and /var/boots
       # 1 then 2 on the same disks. Exit 3 only when a tool is missing.
       - name: Boot harland from AHCI (initramfs, Tier-1, persist)
-        if: github.event.inputs.tier != 'spec'
+        id: ahci-initramfs-tier-1
+        if: contains(steps.shard.outputs.boots, ' ahci-initramfs-tier-1 ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_ahci_boot.sh
         timeout-minutes: 20
         env:
@@ -391,7 +460,8 @@ jobs:
       # The same kernel against an empty ich9-ahci: one "0 disks" summary and
       # no per-port line. QEMU's default CD is not attached (-nodefaults).
       - name: Boot harland with an empty AHCI controller
-        if: github.event.inputs.tier != 'spec'
+        id: empty-ahci-controller
+        if: contains(steps.shard.outputs.boots, ' empty-ahci-controller ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" AHCI_EMPTY=1 SKIP_BUILD=1 bash projects/harland/tools/test_ahci_boot.sh
         timeout-minutes: 4
         env:
@@ -404,7 +474,8 @@ jobs:
       # interrupted= are both > 0) instead of polling. Same exit codes as
       # above; nvme-ap.log lands with the other serial logs.
       - name: Boot harland on 2 CPUs (AP-issued NVMe command, per-CPU MSI-X)
-        if: github.event.inputs.tier != 'spec'
+        id: nvme-2-cpus
+        if: contains(steps.shard.outputs.boots, ' nvme-2-cpus ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_nvme_ap_boot.sh
         timeout-minutes: 5
         env:
@@ -417,7 +488,8 @@ jobs:
       # hung every later interrupt wait (AGAST #6255). Same exit codes as
       # above; vm_boot.log lands with the other serial logs. ~30 s locally.
       - name: Boot harland with an SVM guest (hypercalls, timer, NPF, GIF)
-        if: github.event.inputs.tier != 'spec'
+        id: svm-guest-hypercalls-timer
+        if: contains(steps.shard.outputs.boots, ' svm-guest-hypercalls-timer ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_vm_boot.sh
         timeout-minutes: 10
         env:
@@ -427,7 +499,8 @@ jobs:
       # not implement VMX. Prints SKIP and passes on a runner whose CPU has
       # no VMX. vm_boot_vmx.log lands with the other serial logs.
       - name: Boot harland with a VMX guest (hypercalls, timer, EPT)
-        if: github.event.inputs.tier != 'spec'
+        id: vmx-guest-hypercalls-timer
+        if: contains(steps.shard.outputs.boots, ' vmx-guest-hypercalls-timer ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_vm_boot.sh vmx
         timeout-minutes: 10
         env:
@@ -440,7 +513,8 @@ jobs:
       # Tier-1 suite must pass. Same exit codes as above;
       # esp-initramfs.log lands with the other serial logs. ~20 s locally.
       - name: Boot harland with the initramfs on the ESP (no virtio-blk)
-        if: github.event.inputs.tier != 'spec'
+        id: initramfs-on-esp
+        if: contains(steps.shard.outputs.boots, ' initramfs-on-esp ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_esp_initramfs_boot.sh
         timeout-minutes: 5
         env:
@@ -452,7 +526,8 @@ jobs:
       # a command after it, then `exit`: back to init (#1882), power-off.
       # Same exit codes as above; shell.log is the session transcript. ~10 s.
       - name: Boot harland to an rzsh prompt (scripted serial session)
-        if: github.event.inputs.tier != 'spec'
+        id: rzsh-prompt
+        if: contains(steps.shard.outputs.boots, ' rzsh-prompt ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_shell_boot.sh
         timeout-minutes: 5
         env:
@@ -469,7 +544,8 @@ jobs:
       # boots, the tests dealt across them by boot_costs.toml's [tests];
       # here it is one boot of every test.
       - name: Boot harland once and run the smoke and core suites (a result per test)
-        if: github.event.inputs.tier != 'spec'
+        id: smoke-core-suites
+        if: contains(steps.shard.outputs.boots, ' smoke-core-suites ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 EXPECT_FAIL=smoke/fail bash projects/harland/tools/boot_suite.sh smoke,core
         timeout-minutes: 5
         env:
@@ -486,7 +562,8 @@ jobs:
       # as above; dig-*.log, fixture-*.log and fakelan-*.log land with the
       # other boot logs.
       - name: Boot harland and run /bin/dig against a hermetic DNS fixture
-        if: github.event.inputs.tier != 'spec'
+        id: dig-against-hermetic-dns
+        if: contains(steps.shard.outputs.boots, ' dig-against-hermetic-dns ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_dig_boot.sh
         timeout-minutes: 12
         env:
@@ -500,7 +577,8 @@ jobs:
       # the wall clock), and an untrusted CA refused with 60. Each check
       # reads grab's exit code. Same exit codes as above.
       - name: Boot harland and run /bin/grab against a hermetic HTTP(S) fixture
-        if: github.event.inputs.tier != 'spec'
+        id: grab-against-hermetic-http
+        if: contains(steps.shard.outputs.boots, ' grab-against-hermetic-http ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_grab_boot.sh
         timeout-minutes: 8
         env:
@@ -512,7 +590,8 @@ jobs:
       # server is git http-backend on the host's loopback (10.0.2.2). Same
       # exit codes as above.
       - name: Boot harland and clone and fetch with /bin/deckard
-        if: github.event.inputs.tier != 'spec'
+        id: clone-fetch-deckard
+        if: contains(steps.shard.outputs.boots, ' clone-fetch-deckard ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_deckard_boot.sh
         timeout-minutes: 8
         env:
@@ -524,7 +603,8 @@ jobs:
       # git's clone, a push host git fscks, a fetch, an unknown host key
       # refused. 77 (OpenSSH absent) fails the step: the runner has it.
       - name: Boot harland and clone, fetch and push over ssh with /bin/deckard
-        if: github.event.inputs.tier != 'spec'
+        id: deckard-ssh
+        if: contains(steps.shard.outputs.boots, ' deckard-ssh ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_deckard_ssh_boot.sh
         timeout-minutes: 8
         env:
@@ -540,7 +620,8 @@ jobs:
       # on a host with no KVM or no VMX. Same exit codes as above;
       # lx_linux_*.log land in boot-logs/lx-vmx-install.
       - name: Boot harland and run Alpine's apk under lx on VMX (install, reboot, vfork storm)
-        if: github.event.inputs.tier != 'spec'
+        id: alpine-apk-lx-vmx
+        if: contains(steps.shard.outputs.boots, ' alpine-apk-lx-vmx ') && (github.event.inputs.tier != 'spec')
         run: STAGES=install,reboot,storm KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-vmx-install" SKIP_BUILD=1 bash projects/harland/tools/test_lx_linux_boot.sh vmx
         timeout-minutes: 20
 
@@ -551,7 +632,8 @@ jobs:
       # the fixture's probe through QEMU's hostfwd, then the clone and build
       # again from a Prism terminal. Logs in boot-logs/lx-vmx-net.
       - name: Boot harland and run apk, curl, wget, git, nc -l and a Prism build under lx on VMX
-        if: github.event.inputs.tier != 'spec'
+        id: apk-curl-wget-git
+        if: contains(steps.shard.outputs.boots, ' apk-curl-wget-git ') && (github.event.inputs.tier != 'spec')
         run: STAGES=install,net,prism KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-vmx-net" SKIP_BUILD=1 bash projects/harland/tools/test_lx_linux_boot.sh vmx
         timeout-minutes: 20
 
@@ -560,14 +642,16 @@ jobs:
       # vCPUs must run at once from runners on two APs, never the BSP. Logs
       # in boot-logs/lx-svm.
       - name: Boot harland and run lx's vCPUs from runner APs on SVM (install, vfork storm)
-        if: github.event.inputs.tier != 'spec'
+        id: lx-vcpus-runner-aps
+        if: contains(steps.shard.outputs.boots, ' lx-vcpus-runner-aps ') && (github.event.inputs.tier != 'spec')
         run: STAGES=install,storm KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-svm" SKIP_BUILD=1 bash projects/harland/tools/test_lx_linux_boot.sh
         timeout-minutes: 40
 
       # Every stage on SVM under TCG on one /home, the net stage's guest
       # on netd's AP: the release tier's. Logs in boot-logs/lx-svm-all.
       - name: Boot harland and run Alpine's apk, curl, wget, git and nc -l under lx on SVM (every stage)
-        if: ${{ github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && github.event.inputs.tier == 'release') }}
+        id: alpine-apk-curl-wget
+        if: contains(steps.shard.outputs.boots, ' alpine-apk-curl-wget ') && (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && github.event.inputs.tier == 'release'))
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-svm-all" SKIP_BUILD=1 bash projects/harland/tools/test_lx_linux_boot.sh
         timeout-minutes: 120
 
@@ -578,7 +662,8 @@ jobs:
       # makes the Alpine root from it, `cat /etc/alpine-release` is the
       # pinned release and `exit` returns to rzsh. TCG: lx needs SVM.
       - name: Boot Indium and open an Alpine shell with linux
-        if: github.event.inputs.tier != 'spec'
+        id: indium-open-alpine-shell
+        if: contains(steps.shard.outputs.boots, ' indium-open-alpine-shell ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/indium/tools/test_linux_boot.sh
         timeout-minutes: 30
 
@@ -589,7 +674,8 @@ jobs:
       # CPU it had before: /sys/vm/backend is none, and `linux` and `lx`
       # say the machine has no VMX or SVM, with no hint to rebuild.
       - name: Boot make shell's machine and run linux, then on a CPU with no VMX or SVM
-        if: github.event.inputs.tier != 'spec'
+        id: make-shell-machine-linux
+        if: contains(steps.shard.outputs.boots, ' make-shell-machine-linux ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/indium/tools/test_shell_lx_boot.sh
         timeout-minutes: 40
 
@@ -600,7 +686,8 @@ jobs:
       # Then a 512M disk with a file in each, grown by `qemu-img resize`:
       # the next boot's df reports the new size and both files are there.
       - name: Boot a 20G desktop disk and check df shows it on /home and /var
-        if: github.event.inputs.tier != 'spec'
+        id: desktop-disk-20g
+        if: contains(steps.shard.outputs.boots, ' desktop-disk-20g ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/indium/tools/test_desktop_storage_boot.sh
         timeout-minutes: 20
 
@@ -611,7 +698,8 @@ jobs:
       # slirp forward to the port netd picked. Both ends report the bytes.
       # Same exit codes as above; rperf-indium.log lands with the boot logs.
       - name: Boot indium and run /bin/rperf from rzsh against the host
-        if: github.event.inputs.tier != 'spec'
+        id: indium-rperf-rzsh
+        if: contains(steps.shard.outputs.boots, ' indium-rperf-rzsh ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/rperf/tools/test_indium_boot.sh
         timeout-minutes: 10
         env:
@@ -622,7 +710,8 @@ jobs:
       # through it over the resolver capability (A twice, the second from
       # resolvd's cache; MX; NXDOMAIN; TC). Both NIC lines run.
       - name: Boot harland and resolve through resolvd against a hermetic DNS fixture
-        if: github.event.inputs.tier != 'spec'
+        id: resolve-through-resolvd-against
+        if: contains(steps.shard.outputs.boots, ' resolve-through-resolvd-against ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_resolvd_boot.sh
         timeout-minutes: 12
         env:
@@ -634,7 +723,8 @@ jobs:
       # corp` the corp one, `confine --no-resolver` NoResolver for a name and
       # the literal itself for an address.
       - name: Boot harland and resolve one name under two resolver profiles
-        if: github.event.inputs.tier != 'spec'
+        id: resolve-name-resolver-profiles
+        if: contains(steps.shard.outputs.boots, ' resolve-name-resolver-profiles ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_resolve_boot.sh
         timeout-minutes: 8
         env:
@@ -646,7 +736,8 @@ jobs:
       # resolver and a spawn, crashes once, and comes back after 250 ms in
       # a new job with the same capabilities; an IRQ manifest is refused.
       - name: Boot harland with svcd supervising a service from its manifest
-        if: github.event.inputs.tier != 'spec'
+        id: svcd-supervising-service-manifest
+        if: contains(steps.shard.outputs.boots, ' svcd-supervising-service-manifest ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_svcd_boot.sh
         timeout-minutes: 6
         env:
@@ -658,7 +749,8 @@ jobs:
       # pings again through the netd svcd restarts. The kernel does not
       # restart a netd svcd owns.
       - name: Boot harland with svcd supervising and restarting netd
-        if: github.event.inputs.tier != 'spec'
+        id: svcd-supervising-restarting-netd
+        if: contains(steps.shard.outputs.boots, ' svcd-supervising-restarting-netd ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_netd_svcd_boot.sh
         timeout-minutes: 10
         env:
@@ -669,7 +761,8 @@ jobs:
       # kernel enables 2 SR-IOV VFs, each in a DMA domain of its own, and
       # netd gives them distinct MACs (docs/NETWORK_FASTPATH.md section 5).
       - name: Boot harland with netd on an igb PF and 2 SR-IOV VFs
-        if: github.event.inputs.tier != 'spec'
+        id: netd-igb-sriov
+        if: contains(steps.shard.outputs.boots, ' netd-igb-sriov ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs/igb" SKIP_BUILD=1 NIC=igb bash projects/harland/tools/test_netd_svcd_boot.sh
         timeout-minutes: 10
         env:
@@ -681,7 +774,8 @@ jobs:
       # rperf measures both. The queue server sees no other port's frame
       # and makes no syscall in the steady state.
       - name: Boot harland with rperf on a NIC queue pair of its own
-        if: github.event.inputs.tier != 'spec'
+        id: rperf-nic-queue-pair
+        if: contains(steps.shard.outputs.boots, ' rperf-nic-queue-pair ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/rperf/tools/test_queue_boot.sh
         timeout-minutes: 10
         env:
@@ -692,7 +786,8 @@ jobs:
       # whole (DeviceAssign from a frozen owner) and finds the RX ring's
       # indices where the first left them, the device never reset.
       - name: Boot harland handing the NIC between two processes without a reset
-        if: github.event.inputs.tier != 'spec'
+        id: handing-nic-between-processes
+        if: contains(steps.shard.outputs.boots, ' handing-nic-between-processes ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_nic_handover_boot.sh
         timeout-minutes: 10
         env:
@@ -703,7 +798,8 @@ jobs:
       # server, never PEER_CLOSE; a taker with a full capability table is
       # refused and nothing moves (docs/NETD_LIVE_SWAP.md section 3).
       - name: Boot harland handing a service's app exchanges over with the NIC
-        if: github.event.inputs.tier != 'spec'
+        id: handing-service-app-exchanges
+        if: contains(steps.shard.outputs.boots, ' handing-service-app-exchanges ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_exchange_handover_boot.sh
         timeout-minutes: 10
         env:
@@ -715,7 +811,8 @@ jobs:
       # rzsh in the session's job; `exit` ends the job and the prompt comes
       # back. login.log lands with the other boot logs.
       - name: Boot harland to the console login and log in through authd
-        if: github.event.inputs.tier != 'spec'
+        id: console-login-authd
+        if: contains(steps.shard.outputs.boots, ' console-login-authd ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_login_boot.sh
         timeout-minutes: 6
         env:
@@ -727,7 +824,8 @@ jobs:
       # by authd's adduser): `uname -a` and `exit 3` come back with their
       # status, a pty shell echoes, a wrong key and root are refused.
       - name: Boot indium with sshd and log in from the host's OpenSSH client
-        if: github.event.inputs.tier != 'spec'
+        id: indium-sshd
+        if: contains(steps.shard.outputs.boots, ' indium-sshd ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/ssh/tools/test_sshd_boot.sh
         timeout-minutes: 8
         env:
@@ -740,7 +838,8 @@ jobs:
       # `confine --no-resolver` exit 1. tempest-indium.log lands with the
       # boot logs.
       - name: Boot indium and dump a page with /bin/tempest-dump from rzsh
-        if: github.event.inputs.tier != 'spec'
+        id: indium-dump-page-tempest
+        if: contains(steps.shard.outputs.boots, ' indium-dump-page-tempest ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/tempest/tools/test_indium_boot.sh
         timeout-minutes: 8
         env:
@@ -752,7 +851,8 @@ jobs:
       # ping by name, and the default following a renewed lease, checked
       # with resolvctl status. Both NIC lines run.
       - name: Boot harland on fakelan and check DNS end to end
-        if: github.event.inputs.tier != 'spec'
+        id: fakelan-dns
+        if: contains(steps.shard.outputs.boots, ' fakelan-dns ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_dns_acceptance_boot.sh
         timeout-minutes: 12
         env:
@@ -769,7 +869,8 @@ jobs:
       # exit codes as above; fbcon-console.txt and fbcon-panic.txt (every
       # decoded screen) land with the other boot logs. ~1 min locally.
       - name: Boot harland with no serial port (framebuffer console, panic screen)
-        if: github.event.inputs.tier != 'spec'
+        id: no-serial-fbcon
+        if: contains(steps.shard.outputs.boots, ' no-serial-fbcon ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_fbcon_boot.sh
         timeout-minutes: 8
         env:
@@ -782,7 +883,8 @@ jobs:
       # rzsh's prompt reaches COM1. A second boot with panic-test must still
       # draw the panic screen. ~1 min locally.
       - name: Boot harland with the loader's splash and quiet (splash kept, panic screen)
-        if: github.event.inputs.tier != 'spec'
+        id: loader-splash-quiet
+        if: contains(steps.shard.outputs.boots, ' loader-splash-quiet ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_splash_boot.sh
         timeout-minutes: 8
         env:
@@ -817,25 +919,29 @@ jobs:
       # (a quiet toffee: each session 91-107 s, doom and dash 47) twice over.
       # BOOT_TIMEOUT is one boot's KVM cap; TCG gets four times it.
       - name: Boot into Prism (the session, no serial console)
-        if: github.event.inputs.tier != 'spec'
+        id: prism-session-serial-console
+        if: contains(steps.shard.outputs.boots, ' prism-session-serial-console ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 PRISM_STAGES=session bash projects/indium/tools/test_prism_boot.sh
         timeout-minutes: 8
         env:
           BOOT_TIMEOUT: '210'
       - name: Boot into Prism (the session with COM1 on a file)
-        if: github.event.inputs.tier != 'spec'
+        id: prism-session-com1-file
+        if: contains(steps.shard.outputs.boots, ' prism-session-com1-file ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 PRISM_STAGES=serial bash projects/indium/tools/test_prism_boot.sh
         timeout-minutes: 8
         env:
           BOOT_TIMEOUT: '210'
       - name: Boot into Prism (the PS/2 session, the M1.5 split session, calc from its launcher, and a file opened in buddhafinger)
-        if: github.event.inputs.tier != 'spec'
+        id: prism-ps2-session
+        if: contains(steps.shard.outputs.boots, ' prism-ps2-session ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 PRISM_STAGES="ps2 split resize launch edit" bash projects/indium/tools/test_prism_boot.sh
         timeout-minutes: 10
         env:
           BOOT_TIMEOUT: '210'
       - name: Boot into Prism (VGA fallback, an app asks for the GPU, DOOM and prismd)
-        if: github.event.inputs.tier != 'spec'
+        id: prism-vga-fallback-app
+        if: contains(steps.shard.outputs.boots, ' prism-vga-fallback-app ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 PRISM_STAGES="vga gpu doom prismd" bash projects/indium/tools/test_prism_boot.sh
         timeout-minutes: 10
         env:
@@ -846,7 +952,8 @@ jobs:
       # audio are the ones due, within a frame, with the checksums they
       # were drawn with, and every frame goes up within 40 ms of its audio.
       - name: Boot into Prism (vidz plays an MJPEG AVI with audio in sync)
-        if: github.event.inputs.tier != 'spec'
+        id: prism-vidz-plays-mjpeg
+        if: contains(steps.shard.outputs.boots, ' prism-vidz-plays-mjpeg ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs/vidz" SKIP_BUILD=1 bash projects/vidz/tools/test_vidz_boot.sh
         timeout-minutes: 6
         env:
@@ -856,7 +963,8 @@ jobs:
       # must hold the sample's 64x48 pixels in its colour
       # (projects/imgview/tools/test_imgview_boot.sh).
       - name: Boot into Prism (imgview shows a picture)
-        if: github.event.inputs.tier != 'spec'
+        id: prism-imgview-shows-picture
+        if: contains(steps.shard.outputs.boots, ' prism-imgview-shows-picture ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs/imgview" SKIP_BUILD=1 bash projects/imgview/tools/test_imgview_boot.sh
         timeout-minutes: 5
         env:
@@ -868,19 +976,22 @@ jobs:
       # saved must be boot_note.expected.md byte for byte
       # (projects/richtext/tools/test_richtext_boot.sh).
       - name: Boot into Prism (richtext edits and saves Markdown)
-        if: github.event.inputs.tier != 'spec'
+        id: prism-richtext-edits-saves
+        if: contains(steps.shard.outputs.boots, ' prism-richtext-edits-saves ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs/richtext" SKIP_BUILD=1 bash projects/richtext/tools/test_richtext_boot.sh
         timeout-minutes: 5
         env:
           BOOT_TIMEOUT: '120'
       - name: Boot into Prism (/home across a reboot, vkcube and panda)
-        if: github.event.inputs.tier != 'spec'
+        id: prism-home-across-reboot
+        if: contains(steps.shard.outputs.boots, ' prism-home-across-reboot ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 PRISM_STAGES="home vkcube panda" bash projects/indium/tools/test_prism_boot.sh
         timeout-minutes: 8
         env:
           BOOT_TIMEOUT: '210'
       - name: Boot into Prism (the prism-image rebuild and dash)
-        if: github.event.inputs.tier != 'spec'
+        id: prism-image-rebuild
+        if: contains(steps.shard.outputs.boots, ' prism-image-rebuild ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 PRISM_STAGES="home-rebuild dash idle" bash projects/indium/tools/test_prism_boot.sh
         timeout-minutes: 8
         env:
@@ -889,7 +1000,8 @@ jobs:
       # guest: its boot's cap is BOOT_TIMEOUT plus the session's own budget
       # (15 minutes on KVM), so it is a step of its own.
       - name: Boot into Prism (a scripted steven session builds the weather app)
-        if: github.event.inputs.tier != 'spec'
+        id: prism-scripted-steven-session
+        if: contains(steps.shard.outputs.boots, ' prism-scripted-steven-session ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 PRISM_STAGES=steven bash projects/indium/tools/test_prism_boot.sh
         timeout-minutes: 20
         env:
@@ -900,7 +1012,8 @@ jobs:
       # name resolves through resolvd, which init starts in every user mode,
       # to the lease server's answer, and that address replies.
       - name: Boot into Prism on fakelan and ping a name from the terminal
-        if: github.event.inputs.tier != 'spec'
+        id: prism-fakelan-ping-name
+        if: contains(steps.shard.outputs.boots, ' prism-fakelan-ping-name ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/indium/tools/test_prism_ping_boot.sh
         timeout-minutes: 5
         env:
@@ -920,7 +1033,8 @@ jobs:
       # irq-dest.log, irq-dest-vtd.log and irq-dest-amdvi.log land with the
       # other serial logs. ~30 s per boot locally.
       - name: Boot harland with an APIC ID 256 CPU (MSI-X / I/O APIC destinations, VT-d and AMD-Vi remapping)
-        if: github.event.inputs.tier != 'spec'
+        id: apic-id-256
+        if: contains(steps.shard.outputs.boots, ' apic-id-256 ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_irq_dest_boot.sh
         timeout-minutes: 12
         env:
@@ -934,7 +1048,8 @@ jobs:
       # failed check, 3 when QEMU has no ich9-intel-hda. jamz-<mode>.log and
       # .wav land with the other serial logs. ~15 s per boot locally.
       - name: Boot harland and play a WAV + FLAC playlist and an MP3 with jamz (HD Audio capture)
-        if: github.event.inputs.tier != 'spec'
+        id: play-wav-flac-playlist
+        if: contains(steps.shard.outputs.boots, ' play-wav-flac-playlist ') && (github.event.inputs.tier != 'spec')
         run: |
           KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_jamz_play_boot.sh playlist
           KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_jamz_play_boot.sh mp3
@@ -951,7 +1066,8 @@ jobs:
       # stops. jamz-window-1.log, .wav and .drive.log land with the other
       # serial logs. ~25 s per boot locally.
       - name: Boot into Prism (jamz-window plays a WAV + FLAC playlist from its window)
-        if: github.event.inputs.tier != 'spec'
+        id: prism-jamz-window
+        if: contains(steps.shard.outputs.boots, ' prism-jamz-window ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/jamz/tools/test_jamz_window_boot.sh
         timeout-minutes: 6
         env:
@@ -969,7 +1085,8 @@ jobs:
       # codes as above; usb.log lands with the other serial logs. ~20 s
       # locally.
       - name: Boot harland with xHCI + USB keyboards (enumeration on MSI-X events)
-        if: github.event.inputs.tier != 'spec'
+        id: xhci-usb-keyboards-enumeration
+        if: contains(steps.shard.outputs.boots, ' xhci-usb-keyboards-enumeration ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_usb_boot.sh
         timeout-minutes: 5
         env:
@@ -985,7 +1102,8 @@ jobs:
       # 0..32767 axes through input_axis, and cap_input_child is refused all
       # three input syscalls. Same exit codes as above. ~30 s locally.
       - name: Boot harland and read a virtio tablet and mouse through the input syscalls
-        if: github.event.inputs.tier != 'spec'
+        id: read-virtio-tablet-mouse
+        if: contains(steps.shard.outputs.boots, ' read-virtio-tablet-mouse ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_virtio_pointer_boot.sh
         timeout-minutes: 5
         env:
@@ -1000,7 +1118,8 @@ jobs:
       # unplugged with its left button held, and the release must reach
       # init. cap_input_child is refused. Same exit codes. ~30 s locally.
       - name: Boot harland and read a USB mouse on xHCI through the input syscalls
-        if: github.event.inputs.tier != 'spec'
+        id: read-usb-mouse-xhci
+        if: contains(steps.shard.outputs.boots, ' read-usb-mouse-xhci ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_usb_mouse_boot.sh
         timeout-minutes: 5
         env:
@@ -1016,7 +1135,8 @@ jobs:
       # `echo back` types. Same exit codes; the screens land with the serial
       # logs. ~70 s locally.
       - name: Boot harland and type into rzsh on a USB keyboard (no COM1)
-        if: github.event.inputs.tier != 'spec'
+        id: usb-kbd-rzsh
+        if: contains(steps.shard.outputs.boots, ' usb-kbd-rzsh ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_usb_boot.sh keyboard
         timeout-minutes: 8
         env:
@@ -1029,14 +1149,16 @@ jobs:
       # that way; `echo hi` types and Ctrl-C kills `spin` ($? = 130). Same
       # exit codes. ~40 s each locally.
       - name: Boot harland and type into rzsh on a USB keyboard on plain MSI
-        if: github.event.inputs.tier != 'spec'
+        id: usb-kbd-msi
+        if: contains(steps.shard.outputs.boots, ' usb-kbd-msi ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_usb_boot.sh keyboard-msi
         timeout-minutes: 6
         env:
           BOOT_TIMEOUT: '240'
 
       - name: Boot harland and type into rzsh on a USB keyboard polled from the tick
-        if: github.event.inputs.tier != 'spec'
+        id: usb-kbd-polled
+        if: contains(steps.shard.outputs.boots, ' usb-kbd-polled ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_usb_boot.sh keyboard-poll
         timeout-minutes: 6
         env:
@@ -1050,7 +1172,8 @@ jobs:
       # hub is unplugged, taking the keyboard with it, both come back and
       # `echo back` types. Same exit codes. ~60 s locally.
       - name: Boot harland and type into rzsh on a USB keyboard behind a hub
-        if: github.event.inputs.tier != 'spec'
+        id: usb-kbd-hub
+        if: contains(steps.shard.outputs.boots, ' usb-kbd-hub ') && (github.event.inputs.tier != 'spec')
         run: KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_usb_boot.sh keyboard-hub
         timeout-minutes: 8
         env:
@@ -1066,7 +1189,8 @@ jobs:
       # harland-test target: make would turn its exit 3 (a missing tool)
       # into 2. Same exit codes as the boots above. ~4 min locally (KVM).
       - name: Boot Buddhafinger on harland's serial console (edit, save, reboot)
-        if: github.event.inputs.tier != 'spec'
+        id: buddhafinger-serial-console-edit
+        if: contains(steps.shard.outputs.boots, ' buddhafinger-serial-console-edit ') && (github.event.inputs.tier != 'spec')
         run: |
           mkdir -p projects/harland/build/boot-logs/buddhafinger
           KEEP_WORK="$PWD/projects/harland/build/boot-logs/buddhafinger" SKIP_BUILD=1 bash projects/buddhafinger/tools/test_harland_console.sh
@@ -1081,7 +1205,8 @@ jobs:
       # usable /dev/kvm it prints SKIP and exits 0, as the tier1 KVM boot
       # does; exit 3 only for a missing tool. ~1 min locally.
       - name: Boot ritz1 and ritz-lsp on harland (KVM, diagnostics over a pipe)
-        if: github.event.inputs.tier != 'spec'
+        id: ritz1-ritz-lsp
+        if: contains(steps.shard.outputs.boots, ' ritz1-ritz-lsp ') && (github.event.inputs.tier != 'spec')
         run: |
           mkdir -p projects/harland/build/boot-logs/ritz1
           KEEP_WORK="$PWD/projects/harland/build/boot-logs/ritz1" REQUIRE_KVM=1 SKIP_BUILD=1 bash projects/harland/tools/test_ritz1_boot.sh
@@ -1096,7 +1221,8 @@ jobs:
       # a usable /dev/kvm it prints SKIP and exits 0; exit 3 only for a
       # missing tool. ~2 min locally.
       - name: Boot the Harland toolchain (ritz1 -> rllvm -> rld builds and runs a program)
-        if: github.event.inputs.tier != 'spec'
+        id: toolchain-ritz1-rllvm-rld
+        if: contains(steps.shard.outputs.boots, ' toolchain-ritz1-rllvm-rld ') && (github.event.inputs.tier != 'spec')
         run: |
           mkdir -p projects/harland/build/boot-logs/toolchain
           KEEP_WORK="$PWD/projects/harland/build/boot-logs/toolchain" REQUIRE_KVM=1 SKIP_BUILD=1 bash projects/harland/tools/test_toolchain_boot.sh
@@ -1110,7 +1236,8 @@ jobs:
       # headroom a full build needs). REQUIRE_KVM=1: without /dev/kvm it
       # prints SKIP and exits 0; exit 3 only for a missing tool.
       - name: Boot harland with the compiler sources at /src/rz (guest sha256 manifest)
-        if: github.event.inputs.tier != 'spec'
+        id: compiler-sources-src-rz
+        if: contains(steps.shard.outputs.boots, ' compiler-sources-src-rz ') && (github.event.inputs.tier != 'spec')
         run: |
           mkdir -p projects/harland/build/boot-logs/selfhost
           KEEP_WORK="$PWD/projects/harland/build/boot-logs/selfhost" REQUIRE_KVM=1 SKIP_BUILD=1 bash projects/harland/tools/test_selfhost_boot.sh
@@ -1126,7 +1253,8 @@ jobs:
       # prints the guest's build and save times and the boot's wall time. REQUIRE_KVM=1: without /dev/kvm it prints SKIP
       # and exits 0; exit 3 only for a missing tool.
       - name: Boot the dev box and build ritz1 on the guest (ritz1 -> rllvm -> rld), byte-identical to the host's build
-        if: github.event.inputs.tier != 'spec'
+        id: dev-box-build-ritz1
+        if: contains(steps.shard.outputs.boots, ' dev-box-build-ritz1 ') && (github.event.inputs.tier != 'spec')
         run: |
           mkdir -p projects/harland/build/boot-logs/selfbuild
           KEEP_WORK="$PWD/projects/harland/build/boot-logs/selfbuild" REQUIRE_KVM=1 SKIP_BUILD=1 bash projects/harland/tools/test_selfbuild_boot.sh
@@ -1137,7 +1265,8 @@ jobs:
       # to the host's build of the same tree; the logs keep netd and
       # netd.reference.
       - name: Boot the dev box and build netd on the guest, byte-identical to the host's build
-        if: github.event.inputs.tier != 'spec'
+        id: dev-box-build-netd
+        if: contains(steps.shard.outputs.boots, ' dev-box-build-netd ') && (github.event.inputs.tier != 'spec')
         run: |
           mkdir -p projects/harland/build/boot-logs/selfbuild-netd
           KEEP_WORK="$PWD/projects/harland/build/boot-logs/selfbuild-netd" REQUIRE_KVM=1 SKIP_BUILD=1 bash projects/harland/tools/test_selfbuild_boot.sh netd
@@ -1147,7 +1276,8 @@ jobs:
       # the optimised netd the host ships and a swap installs, byte-identical
       # to the host's release build of the same tree.
       - name: Boot the dev box and build release netd on the guest, byte-identical to the host's build
-        if: github.event.inputs.tier != 'spec'
+        id: dev-box-build-release-netd
+        if: contains(steps.shard.outputs.boots, ' dev-box-build-release-netd ') && (github.event.inputs.tier != 'spec')
         run: |
           mkdir -p projects/harland/build/boot-logs/selfbuild-netd-release
           KEEP_WORK="$PWD/projects/harland/build/boot-logs/selfbuild-netd-release" REQUIRE_KVM=1 SKIP_BUILD=1 bash projects/harland/tools/test_selfbuild_boot.sh netd-release
@@ -1160,19 +1290,22 @@ jobs:
       # with "network service gone", the new netd takes a lease and grab
       # fetches through it.
       - name: Boot the dev box, build netd on the guest and restart netd with it signed
-        if: github.event.inputs.tier != 'spec'
+        id: dev-box-netd-signed
+        if: contains(steps.shard.outputs.boots, ' dev-box-netd-signed ') && (github.event.inputs.tier != 'spec')
         run: |
           mkdir -p projects/harland/build/boot-logs/netd-restart
           KEEP_WORK="$PWD/projects/harland/build/boot-logs/netd-restart" REQUIRE_KVM=1 SKIP_BUILD=1 bash projects/harland/tools/test_netd_restart_boot.sh
         timeout-minutes: 15
+      - name: The OS image is build-all's (no boot rebuilt it)
+        run: bash projects/ritz/scripts/boot-handoff.sh check "$RUNNER_TEMP/rz-boot-handoff"
 
       - name: Upload harland boot serial logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: harland-boot-serial-logs
+          name: harland-boot-serial-logs-${{ matrix.shard }}
           path: projects/harland/build/boot-logs
-          if-no-files-found: warn
+          if-no-files-found: ignore
 
   test-all:
     needs: [toolchain]
@@ -1854,7 +1987,7 @@ jobs:
   # push to main that built it) to the GitHub release, where the cache's
   # eviction cannot reach it. `SEED=<name>` fetches it from there.
   release-seed:
-    needs: [build-all, test-all, tools-tests, rz-parity, toolchain, compiler-suites, selfhosted-build, ritz0-os]
+    needs: [build-all, boots, test-all, tools-tests, rz-parity, toolchain, compiler-suites, selfhosted-build, ritz0-os]
     if: startsWith(github.ref, 'refs/tags/ritz1-v')
     runs-on: ubuntu-latest
     timeout-minutes: 10

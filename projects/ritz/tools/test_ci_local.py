@@ -73,13 +73,14 @@ def test_real_workflow_exists():
 
 
 def test_every_run_step_is_enumerated():
-    """No step may be dropped between the YAML and the runner."""
+    """No step may be dropped between the YAML and the runner, save the
+    boot shards' hand-off, which only GitHub's runners need."""
     spec = yaml.safe_load(ci_local.WORKFLOW.read_text())
     expected = sum(
         int((s.get("env") or {}).get(ci_local.SHARDS_ENV, 1))
         for jobspec in spec["jobs"].values()
         for s in (jobspec.get("steps") or [])
-        if "run" in s
+        if "run" in s and s.get("name") not in ci_local.BOOT_SHARD_PLUMBING
     )
     assert len(ci_local.load_steps()) == expected
 
@@ -3298,3 +3299,269 @@ def test_the_ci_compiler_gate_step_stands_aside_under_ci_local():
                        capture_output=True, text=True, timeout=30, check=False)
     assert r.returncode == 0, r.stderr
     assert "ci_local" in r.stdout
+
+
+# --------------------------------------------------------------------------
+# The boot shards.  On GitHub, build-all builds the workspace
+# and the OS image once and hands them to the `boots` job, whose matrix
+# shards run the boots side by side, each on a runner of its own.  The local
+# gate keeps one boot pool: ci_local folds the shards' boots back into
+# build-all, so its steps and their order are those of the one build-all job
+# the shards came out of.
+# --------------------------------------------------------------------------
+
+# build-all's boots as the gate sees them, in declared order: the set the
+# boot pool runs before and after the split.  A boot added to or dropped from
+# the gate is a row here.
+BOOT_STAGE_BOOTS = [
+    'Boot harland under OVMF (native ESP + KVM, init Tier-1 suite)',
+    'Boot harland under OVMF (GRUB-EFI, init Tier-1 suite)',
+    'Boot harland under OVMF (GRUB-EFI reboot + Goliath 1 conversion, init Tier-1 suite)',
+    'Boot the hardware-inventory stick under OVMF (dump ACPI/SMBIOS/PCI to the ESP)',
+    'Boot harland with virtio-net + NVMe (MSI-X interrupt counter)',
+    'Boot harland from NVMe (pattern read, initramfs, persist write)',
+    'Boot harland from NVMe with 4 KiB LBAs (sector translation, RMW, PRP list)',
+    'Boot harland from AHCI (initramfs, Tier-1, persist)',
+    'Boot harland with an empty AHCI controller',
+    'Boot harland on 2 CPUs (AP-issued NVMe command, per-CPU MSI-X)',
+    'Boot harland with an SVM guest (hypercalls, timer, NPF, GIF)',
+    'Boot harland with a VMX guest (hypercalls, timer, EPT)',
+    'Boot harland with the initramfs on the ESP (no virtio-blk)',
+    'Boot harland to an rzsh prompt (scripted serial session)',
+    'Boot harland once and run the smoke and core suites (a result per test)',
+    'Boot harland and run /bin/dig against a hermetic DNS fixture',
+    'Boot harland and run /bin/grab against a hermetic HTTP(S) fixture',
+    'Boot harland and clone and fetch with /bin/deckard',
+    'Boot harland and clone, fetch and push over ssh with /bin/deckard',
+    "Boot harland and run Alpine's apk under lx on VMX (install, reboot, vfork storm)",
+    'Boot harland and run apk, curl, wget, git, nc -l and a Prism build under lx on VMX',
+    "Boot harland and run lx's vCPUs from runner APs on SVM (install, vfork storm)",
+    "Boot harland and run Alpine's apk, curl, wget, git and nc -l under lx on SVM (every stage)",
+    'Boot Indium and open an Alpine shell with linux',
+    "Boot make shell's machine and run linux, then on a CPU with no VMX or SVM",
+    'Boot a 20G desktop disk and check df shows it on /home and /var',
+    'Boot indium and run /bin/rperf from rzsh against the host',
+    'Boot harland and resolve through resolvd against a hermetic DNS fixture',
+    'Boot harland and resolve one name under two resolver profiles',
+    'Boot harland with svcd supervising a service from its manifest',
+    'Boot harland with svcd supervising and restarting netd',
+    'Boot harland with netd on an igb PF and 2 SR-IOV VFs',
+    'Boot harland with rperf on a NIC queue pair of its own',
+    'Boot harland handing the NIC between two processes without a reset',
+    "Boot harland handing a service's app exchanges over with the NIC",
+    'Boot harland to the console login and log in through authd',
+    "Boot indium with sshd and log in from the host's OpenSSH client",
+    'Boot indium and dump a page with /bin/tempest-dump from rzsh',
+    'Boot harland on fakelan and check DNS end to end',
+    'Boot harland with no serial port (framebuffer console, panic screen)',
+    "Boot harland with the loader's splash and quiet (splash kept, panic screen)",
+    'Boot into Prism (the session, no serial console)',
+    'Boot into Prism (the session with COM1 on a file)',
+    'Boot into Prism (the PS/2 session, the M1.5 split session, calc from its launcher, and a file opened in buddhafinger)',
+    'Boot into Prism (VGA fallback, an app asks for the GPU, DOOM and prismd)',
+    'Boot into Prism (vidz plays an MJPEG AVI with audio in sync)',
+    'Boot into Prism (imgview shows a picture)',
+    'Boot into Prism (richtext edits and saves Markdown)',
+    'Boot into Prism (/home across a reboot, vkcube and panda)',
+    'Boot into Prism (the prism-image rebuild and dash)',
+    'Boot into Prism (a scripted steven session builds the weather app)',
+    'Boot into Prism on fakelan and ping a name from the terminal',
+    'Boot harland with an APIC ID 256 CPU (MSI-X / I/O APIC destinations, VT-d and AMD-Vi remapping)',
+    'Boot harland and play a WAV + FLAC playlist and an MP3 with jamz (HD Audio capture)',
+    'Boot into Prism (jamz-window plays a WAV + FLAC playlist from its window)',
+    'Boot harland with xHCI + USB keyboards (enumeration on MSI-X events)',
+    'Boot harland and read a virtio tablet and mouse through the input syscalls',
+    'Boot harland and read a USB mouse on xHCI through the input syscalls',
+    'Boot harland and type into rzsh on a USB keyboard (no COM1)',
+    'Boot harland and type into rzsh on a USB keyboard on plain MSI',
+    'Boot harland and type into rzsh on a USB keyboard polled from the tick',
+    'Boot harland and type into rzsh on a USB keyboard behind a hub',
+    "Boot Buddhafinger on harland's serial console (edit, save, reboot)",
+    'Boot ritz1 and ritz-lsp on harland (KVM, diagnostics over a pipe)',
+    'Boot the Harland toolchain (ritz1 -> rllvm -> rld builds and runs a program)',
+    'Boot harland with the compiler sources at /src/rz (guest sha256 manifest)',
+    "Boot the dev box and build ritz1 on the guest (ritz1 -> rllvm -> rld), byte-identical to the host's build",
+    "Boot the dev box and build netd on the guest, byte-identical to the host's build",
+    "Boot the dev box and build release netd on the guest, byte-identical to the host's build",
+    'Boot the dev box, build netd on the guest and restart netd with it signed',
+]
+
+
+def test_the_gate_boots_the_same_boots_in_build_all():
+    steps = ci_local.load_steps()
+    # A BOOT_SUITE_SHARDS step is its `[shard k/N]` boots here, one in main.yml.
+    local = [re.sub(r" \[shard \d+/\d+\]$", "", s.name) for s in steps
+             if s.job == "build-all" and ci_local.is_boot_step(s.name)]
+    assert [n for i, n in enumerate(local) if i == 0 or local[i - 1] != n] == BOOT_STAGE_BOOTS
+    # One stage: build-all ends in its boots, so they make one pooled group.
+    build_all = [s for s in steps if s.job == "build-all"]
+    assert build_all[-len(local):][0].name == BOOT_STAGE_BOOTS[0]
+    assert ci_local.BOOT_SHARD_JOB not in ci_local.jobs_in(steps)
+
+
+def test_main_yml_runs_the_boots_in_the_shard_job():
+    spec = yaml.safe_load(ci_local.WORKFLOW.read_text())
+    jobs = spec["jobs"]
+    assert not [s for s in jobs["build-all"]["steps"]
+                if ci_local.is_boot_step(str(s.get("name", "")))], "a boot left in build-all"
+    shard = jobs[ci_local.BOOT_SHARD_JOB]
+    assert shard["needs"] == ["build-all"]
+    assert shard["strategy"]["fail-fast"] is False
+    assert len(shard["strategy"]["matrix"]["shard"]) >= 2
+    ids = [s["id"] for s in shard["steps"] if ci_local.is_boot_step(str(s.get("name", "")))]
+    assert len(ids) == len(BOOT_STAGE_BOOTS) and len(set(ids)) == len(ids)
+    names = {str(s.get("name", "")) for job in jobs.values() for s in job.get("steps", [])}
+    assert set(ci_local.BOOT_SHARD_PLUMBING) <= names
+    (plan,) = [s for s in shard["steps"] if s.get("id") == ci_local.BOOT_SHARD_PLAN_ID]
+    assert "${{ strategy.job-index }}" in plan["run"] and "${{ strategy.job-total }}" in plan["run"]
+    # Every job that waited on build-all's boots waits on the shards.
+    for job, spec_ in jobs.items():
+        needs = spec_.get("needs") or []
+        if "build-all" in needs and job != ci_local.BOOT_SHARD_JOB:
+            assert ci_local.BOOT_SHARD_JOB in needs, job
+    assert ci_local.BOOT_SHARD_JOB in jobs["release-seed"]["needs"]
+
+
+SHARD_WORKFLOW = """\
+jobs:
+  build-all:
+    steps:
+      - name: Build the OS image
+        run: echo os
+      - name: Hand the build to the boot shards
+        run: echo pack
+  ritz0-os:
+    steps:
+      - name: Boot r0
+        run: echo r0
+  boots:
+    needs: [build-all]
+    steps:
+      - name: Unpack build-all's build
+        run: echo unpack
+      - name: Plan this shard's boots
+        id: shard
+        run: echo plan
+      - name: Install test tools (QEMU)
+        run: echo install
+      - name: Boot a
+        id: a
+        if: contains(steps.shard.outputs.boots, ' a ')
+        run: echo a
+      - name: Boot b
+        id: b
+        if: contains(steps.shard.outputs.boots, ' b ') && (github.event.inputs.tier != 'spec')
+        run: echo b
+      - name: The OS image is build-all's (no boot rebuilt it)
+        run: echo check
+"""
+
+
+def test_the_shards_fold_into_build_all(tmp_path):
+    """A shard's boots and setup steps are build-all's, after its own steps,
+    with the shard's clause gone from their `if:`; its plumbing, and
+    build-all's hand-off, are GitHub's alone."""
+    wf = tmp_path / "main.yml"
+    wf.write_text(SHARD_WORKFLOW)
+    got = [(s.job, s.name, s.if_, s.shard_id) for s in ci_local.load_steps(wf)]
+    assert got == [
+        ("build-all", "Build the OS image", "", None),
+        ("build-all", "Install test tools (QEMU)", "", None),
+        ("build-all", "Boot a", "", "a"),
+        ("build-all", "Boot b", "github.event.inputs.tier != 'spec'", "b"),
+        ("ritz0-os", "Boot r0", "", None),
+    ]
+
+
+def test_a_shard_step_the_fold_cannot_place_is_an_error(tmp_path):
+    def row(step: str, says: str) -> None:
+        wf = tmp_path / "main.yml"
+        wf.write_text("jobs:\n  build-all:\n    steps:\n      - name: B\n        run: echo\n"
+                      "  boots:\n    steps:\n" + step)
+        with pytest.raises(ValueError, match=re.escape(says)):
+            ci_local.load_steps(wf)
+
+    assert_rows(row, [
+        ("not a boot", ("      - name: E2E x\n        run: echo\n",
+                        "boots's step 'E2E x' is not a boot")),
+        ("no shard clause", ("      - name: Boot a\n        id: a\n        run: echo\n",
+                             "'Boot a' runs on every shard")),
+        ("clause names another", ("      - name: Boot a\n        id: a\n"
+                                  "        if: contains(steps.shard.outputs.boots, ' b ')\n"
+                                  "        run: echo\n",
+                                  "'Boot a' runs on every shard")),
+        ("not a GitHub step id", ("      - name: Boot a\n        id: 2a\n"
+                                  "        if: contains(steps.shard.outputs.boots, ' 2a ')\n"
+                                  "        run: echo\n",
+                                  "'Boot a' runs on every shard")),
+        ("no id", ("      - name: Boot a\n"
+                   "        if: contains(steps.shard.outputs.boots, ' a ')\n"
+                   "        run: echo\n",
+                   "'Boot a' runs on every shard")),
+    ])
+
+
+def test_a_second_os_build_fails_the_gate():
+    """Each OS image is built once, by its own job: a boot that rebuilt it
+    (a stale or missing out/) cost the gate a build nobody sees."""
+    r1 = "=== Building the OS layer with ritz1 ===\n"
+    r0 = "=== Building the OS layer with ritz0 ===\n"
+
+    def row(job: str, log: str, says: list[str]) -> None:
+        assert ci_local.os_builds(job, log) == says
+
+    assert_rows(row, [
+        ("build-all once", ("build-all", "x\n" + r1, [])),
+        ("ritz0-os once", ("ritz0-os", r0, [])),
+        ("none", ("test-all", "PKG PASS rz\n", [])),
+        ("build-all twice", ("build-all", r1 + r1,
+                             ["[build-all] built the ritz1 OS image 2 times (the gate builds it once)"])),
+        ("another job", ("test-all", r1,
+                         ["[test-all] built the ritz1 OS image (build-all builds it)"])),
+        ("ritz0's in build-all", ("build-all", r1 + r0,
+                                  ["[build-all] built the ritz0 OS image (ritz0-os builds it)"])),
+    ])
+
+
+def test_shard_ids_deal_one_github_boot_per_id():
+    """A suite step's local `[shard k/N]` boots are one GitHub boot: its id
+    once, costing their sum; tier-skipped steps are dealt to no shard."""
+    bc = ci_local.boot_costs
+
+    def step(name, sid, if_=""):
+        return ci_local.Step("build-all", name, "true", ".", if_=if_, shard_id=sid)
+
+    def skips(s, tier):
+        return tier == "train" and s.if_ == "release"
+
+    def row(steps, tier, n, costs, want):
+        assert bc.shard_ids(steps, tier, n, costs, skips) == want
+
+    suite = [step("Boot s [shard 1/2]", "s"), step("Boot s [shard 2/2]", "s")]
+    assert_rows(row, [
+        ("suite is one id at its sum", (suite + [step("Boot a", "a"), step("Boot b", "b")],
+                                         "train", 2, {"Boot s [shard 1/2]": 9,
+                                                      "Boot s [shard 2/2]": 9,
+                                                      "Boot a": 20, "Boot b": 15},
+                                         [["a"], ["s", "b"]])),
+        ("tier skip is no shard's", ([step("Boot a", "a"), step("Boot r", "r", "release")],
+                                     "train", 2, {"Boot a": 5, "Boot r": 99}, [["a"], []])),
+        ("unsharded steps are not boots", ([step("Install x", None), step("Boot a", "a")],
+                                           "train", 1, {"Boot a": 5}, [["a"]])),
+    ])
+
+
+@pytest.mark.parametrize("tier", ci_local.TIERS)
+def test_every_boot_runs_on_exactly_one_shard(tier, capsys):
+    """The plan step's ids, over every shard, are the tier's boots once each."""
+    want = sorted({s.shard_id for s in ci_local.load_steps()
+                   if s.shard_id and not ci_local.tier_skips(s, tier)})
+    for n in (1, 5):
+        got = []
+        for k in range(n):
+            assert ci_local.boot_costs.main(["shard", "--index", str(k), "--of", str(n),
+                                             "--tier", tier]) == 0
+            (line,) = capsys.readouterr().out.splitlines()
+            assert line.startswith("boots= ") and line.endswith(" "), line
+            got += line.removeprefix("boots=").split()
+        assert sorted(got) == want, (tier, n)

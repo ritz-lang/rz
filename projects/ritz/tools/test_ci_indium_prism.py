@@ -1154,7 +1154,7 @@ def test_readme_and_help_document_make_prism():
 
 
 def _steps() -> list[dict]:
-    return yaml.safe_load(WORKFLOW.read_text())["jobs"]["build-all"]["steps"]
+    return ci_local.workflow_job_steps("build-all")
 
 
 def _indices(steps: list[dict], script: str) -> list[int]:
