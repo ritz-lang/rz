@@ -101,37 +101,66 @@ struct ProcessResult
 
 # A NUL-terminated copy of each view in `head` then each in `rest`, behind a
 # null-terminated array of pointers to them: the argv / envp shape execve(2)
-# takes.  One malloc holds both, so one free(result as *u8) releases it.
-# Null if the allocation fails.
-#
-# None of the views need a terminator: exactly `len` bytes of each are copied.
-#
-# standard-exempt: raw-alloc: the malloc IS the argv/envp block execve(2) takes; the fork/exec boundary owns it
-fn cstr_array(head: Span<StrView>, rest: Span<StrView>) -> **u8
-    let n: i64 = head.len + rest.len
-    var total: i64 = 0
-    for i in 0..head.len
-        let a: *StrView = head.ptr + i
-        total += a.len + 1
-    for i in 0..rest.len
-        let a: *StrView = rest.ptr + i
-        total += a.len + 1
-    let block: *u8 = malloc((n + 1) * 8 + total)
-    if block == null
-        return null
-    let ptrs: **u8 = block as **u8
-    var off: i64 = (n + 1) * 8
-    for i in 0..n
-        # A var and a one-armed if, not an if/else value (ritz1).
-        var a: *StrView = head.ptr + i
-        if i >= head.len
-            a = rest.ptr + (i - head.len)
-        memcpy(block + off, a.ptr, a.len)
-        *(block + off + a.len) = 0
-        *(ptrs + i) = block + off
-        off += a.len + 1
-    *(ptrs + n) = null
-    ptrs
+# takes.  One block holds both; dropping the CStrVec frees it.
+struct CStrVec
+    block: *u8
+
+impl CStrVec
+    # Err(NoMem) if the block can't be allocated.  None of the views needs a
+    # terminator: exactly `len` bytes of each are copied.
+    fn from_views(head: Span<StrView>, rest: Span<StrView>) -> Result<CStrVec, Errno>
+        let n: i64 = head.len + rest.len
+        var total: i64 = 0
+        for i in 0..head.len
+            total += head[i].len + 1
+        for i in 0..rest.len
+            total += rest[i].len + 1
+        let block: *u8 = malloc((n + 1) * 8 + total)
+        if block == null
+            return Err(Errno.NoMem)
+        let ptrs: **u8 = block as **u8
+        var off: i64 = (n + 1) * 8
+        for i in 0..n
+            var a: StrView = ""
+            if i < head.len
+                a = head[i]
+            else
+                a = rest[i - head.len]
+            memcpy(block + off, a.ptr, a.len)
+            *(block + off + a.len) = 0
+            *(ptrs + i) = block + off
+            off += a.len + 1
+        *(ptrs + n) = null
+        Ok(CStrVec { block: block })
+
+    # A vector of the one string `s`.
+    fn of(s: StrView) -> Result<CStrVec, Errno>
+        var one: StrView = s
+        CStrVec.from_views(span_from_ptr<StrView>(@one, 1), span_empty<StrView>())
+
+impl Drop for CStrVec
+    fn drop(self: @&CStrVec)
+        free(self.block)
+        self.block = null
+
+# execve(2) the program named by `prog`'s first string, with `argv` and
+# `envp`.  Returns only if it fails, with why.
+fn execve(prog: @CStrVec, argv: @CStrVec, envp: @CStrVec) -> Errno
+    let path: **u8 = prog.block as **u8
+    errno_from_raw(sys_execve(*path, argv.block as **u8, envp.block as **u8))
+
+# `cmd` resolved by find_command and checked executable, as the vector
+# execve's `prog` takes.  Err(NoEnt) when it is not found, the access(2)
+# Errno (Acces, ...) when it can't be run, Err(NoMem).
+fn resolve_command(cmd: StrView) -> Result<CStrVec, Errno>
+    var path: String = string_new()
+    match find_command(cmd)
+        Some(found) => path = found
+        None => return Err(Errno.NoEnt)
+    let acc: i32 = sys_access(path.as_ptr(), X_OK)
+    if acc < 0
+        return Err(errno_from_raw(acc))
+    CStrVec.of(path.as_view())
 
 # Spawn `cmd` with `args` (argv[1..]; argv[0] is `cmd` exactly as given).
 #
@@ -145,15 +174,9 @@ pub fn spawn(cmd: StrView, args: Span<StrView>) -> Result<Process, Errno>
 # spawn, but the child's environment is exactly `env`, one "KEY=VALUE" view
 # per entry, in that order: nothing of ours is merged in, and an empty span
 # is an empty environment.
-#
-# standard-exempt: raw-alloc: frees the transient envp block after execve(2); the fork/exec boundary owns it
 pub fn spawn_env(cmd: StrView, args: Span<StrView>, env: Span<StrView>) -> Result<Process, Errno>
-    let envp: **u8 = cstr_array(span_empty<StrView>(), env)
-    if envp == null
-        return Err(Errno.NoMem)
-    let r: Result<Process, Errno> = spawn_with_envp(cmd, args, envp, -1, false)
-    free(envp as *u8)
-    r
+    let envp: CStrVec = CStrVec.from_views(span_empty<StrView>(), env)?
+    spawn_with_envp(cmd, args, @envp, -1, false)
 
 # spawn_env, but wired the way a test harness wants: the child
 # reads its stdin from `stdin_fd` (dup'd onto its fd 0; the caller still owns
@@ -167,8 +190,6 @@ pub fn spawn_env(cmd: StrView, args: Span<StrView>, env: Span<StrView>) -> Resul
 # SIGPIPE from a child that never reads it, and nothing deadlocks on a full
 # pipe (ritzlib.testlib's exec_capture, whose temp-file stdin fixed a ~5%
 # flake that pipe-fed stdin had).
-#
-# standard-exempt: raw-alloc: frees the transient envp block after execve(2); the fork/exec boundary owns it
 pub fn spawn_env_merged(
     cmd: StrView,
     args: Span<StrView>,
@@ -177,12 +198,8 @@ pub fn spawn_env_merged(
 ) -> Result<Process, Errno>
     if stdin_fd.raw() < 0
         return Err(Errno.BadF)
-    let envp: **u8 = cstr_array(span_empty<StrView>(), env)
-    if envp == null
-        return Err(Errno.NoMem)
-    let r: Result<Process, Errno> = spawn_with_envp(cmd, args, envp, stdin_fd.raw(), true)
-    free(envp as *u8)
-    r
+    let envp: CStrVec = CStrVec.from_views(span_empty<StrView>(), env)?
+    spawn_with_envp(cmd, args, @envp, stdin_fd.raw(), true)
 
 # spawn_env, but the child reads its stdin from `stdin_fd` (dup'd onto its
 # fd 0; the caller owns and closes it) and keeps stdout and stderr on their
@@ -190,8 +207,6 @@ pub fn spawn_env_merged(
 # alone.  For a harness comparing a program's two outputs, where merging them
 # (spawn_env_merged) would hide which one differed.  A negative `stdin_fd` is
 # Err(BadF); use a regular file, for the reasons spawn_env_merged gives.
-#
-# standard-exempt: raw-alloc: frees the transient envp block after execve(2); the fork/exec boundary owns it
 pub fn spawn_env_stdin(
     cmd: StrView,
     args: Span<StrView>,
@@ -200,12 +215,8 @@ pub fn spawn_env_stdin(
 ) -> Result<Process, Errno>
     if stdin_fd.raw() < 0
         return Err(Errno.BadF)
-    let envp: **u8 = cstr_array(span_empty<StrView>(), env)
-    if envp == null
-        return Err(Errno.NoMem)
-    let r: Result<Process, Errno> = spawn_with_envp(cmd, args, envp, stdin_fd.raw(), false)
-    free(envp as *u8)
-    r
+    let envp: CStrVec = CStrVec.from_views(span_empty<StrView>(), env)?
+    spawn_with_envp(cmd, args, @envp, stdin_fd.raw(), false)
 
 # spawn_env, but the child's stdin, stdout and stderr are INHERITED from this
 # process instead of going to pipes: the returned Process has `pid` set and
@@ -217,37 +228,21 @@ pub fn spawn_env_stdin(
 # pipe buffer that a chatty child can fill and block on.  The child starts
 # with an empty signal mask, as every spawn form does.
 #
-# standard-exempt: raw-alloc, lib-exit: the execve(2) blocks; the child cannot return
+# standard-exempt: lib-exit: the forked child before execve(2) has no caller to return to (S-ERR-3)
 pub fn spawn_env_inherit(cmd: StrView, args: Span<StrView>,
                          env: Span<StrView>) -> Result<Process, Errno>
-    let envp: **u8 = cstr_array(span_empty<StrView>(), env)
-    if envp == null
-        return Err(Errno.NoMem)
-    var path: String = string_new()
-    match find_command(cmd)
-        Some(found) => path = found
-        None =>
-            free(envp as *u8)
-            return Err(Errno.NoEnt)
-    let acc: i32 = sys_access(path.as_ptr(), X_OK)
-    if acc < 0
-        free(envp as *u8)
-        return Err(errno_from_raw(acc))
+    let prog: CStrVec = resolve_command(cmd)?
+    let envp: CStrVec = CStrVec.from_views(span_empty<StrView>(), env)?
     var argv0: StrView = cmd
-    let argv: **u8 = cstr_array(span_from_ptr<StrView>(@argv0, 1), args)
-    if argv == null
-        free(envp as *u8)
-        return Err(Errno.NoMem)
+    let argv: CStrVec = CStrVec.from_views(span_from_ptr<StrView>(@argv0, 1), args)?
 
     let pid: i32 = sys_fork()
     if pid == 0
         let none: SigSet = sigset_empty()
         none.set_mask()
-        sys_execve(path.as_ptr(), argv, envp)
+        execve(@prog, @argv, @envp)
         sys_exit(127)
 
-    free(argv as *u8)
-    free(envp as *u8)
     if pid < 0
         return Err(errno_from_raw(pid))
     Ok(Process { pid: pid, stdin_fd: -1, stdout_fd: -1, stderr_fd: -1, waited: 0 })
@@ -347,7 +342,6 @@ fn close_stream_original(fd: i32)
 # deadline. The Process has no pipes (every fd is -1); wait, try_wait and
 # kill are its surface. The child inherits no other fd of the caller's that
 # it needs; the three originals are closed after their dup2.
-# standard-exempt: raw-alloc: frees the argv/envp blocks after execve(2); the fork/exec boundary owns them
 pub fn spawn_env_files(
     cmd: StrView,
     args: Span<StrView>,
@@ -359,36 +353,22 @@ pub fn spawn_env_files(
 ) -> Result<Process, Errno>
     if stdin_fd.raw() < 0 or stdout_fd.raw() < 0 or stderr_fd.raw() < 0
         return Err(Errno.BadF)
-    var path: String = string_new()
-    match find_command(cmd)
-        Some(found) => path = found
-        None => return Err(Errno.NoEnt)
-    let acc: i32 = sys_access(path.as_ptr(), X_OK)
-    if acc < 0
-        return Err(errno_from_raw(acc))
-    let envp: **u8 = cstr_array(span_empty<StrView>(), env)
-    if envp == null
-        return Err(Errno.NoMem)
+    let prog: CStrVec = resolve_command(cmd)?
+    let envp: CStrVec = CStrVec.from_views(span_empty<StrView>(), env)?
     var argv0: StrView = cmd
-    let argv: **u8 = cstr_array(span_from_ptr<StrView>(@argv0, 1), args)
-    if argv == null
-        free(envp as *u8)
-        return Err(Errno.NoMem)
-    let r: Result<Process, Errno> = fork_exec_files(
-        path.as_ptr(), argv, envp, stdin_fd.raw(), stdout_fd.raw(), stderr_fd.raw(), limits,
+    let argv: CStrVec = CStrVec.from_views(span_from_ptr<StrView>(@argv0, 1), args)?
+    fork_exec_files(
+        @prog, @argv, @envp, stdin_fd.raw(), stdout_fd.raw(), stderr_fd.raw(), limits,
     )
-    free(argv as *u8)
-    free(envp as *u8)
-    r
 
-# The fork/exec under spawn_env_files: `path` is resolved and the C arrays
+# The fork/exec under spawn_env_files: `prog` is resolved and the C arrays
 # are built. The Process it returns has no pipes.
 #
-# standard-exempt: raw-ptr-param, lib-exit: execve(2) takes C-string vectors, and the forked child before it has no caller to return to (S-ERR-3)
+# standard-exempt: lib-exit: the forked child before execve(2) has no caller to return to (S-ERR-3)
 fn fork_exec_files(
-    path: *u8,
-    argv: **u8,
-    envp: **u8,
+    prog: @CStrVec,
+    argv: @CStrVec,
+    envp: @CStrVec,
     stdin_fd: i32,
     stdout_fd: i32,
     stderr_fd: i32,
@@ -407,7 +387,7 @@ fn fork_exec_files(
         apply_child_limits(limits)
         let none: SigSet = sigset_empty()
         none.set_mask()
-        sys_execve(path, argv, envp)
+        execve(prog, argv, envp)
         sys_exit(127)
 
     var p: Process
@@ -425,73 +405,47 @@ fn fork_exec_files(
 # `path` run with argv `args` (args[0] is argv[0]) and this process's
 # environment.  Everything execve(2) needs is built by exec_prepare, so a
 # forked child can run() it without allocating.  The arrays are private: the
-# raw argv/envp never leave this module.
+# raw argv/envp never leave this module.  Dropping the Exec frees them (the
+# parent's copy after fork, or after a failed run).
 struct Exec
-    path: **u8   # cstr_array of [path]: path[0] is the C string
-    argv: **u8
-    envp: **u8
+    path: CStrVec   # [path]: its first string is the C path
+    argv: CStrVec
+    envp: CStrVec
 
 # An Exec of `path` with argv `args` and this process's environment.
 # `path` is used as given: no $PATH search (find_command does that).
 # Err(NoMem) if the arrays can't be allocated.
 pub fn exec_prepare(path: StrView, args: Span<StrView>) -> Result<Exec, Errno>
-    var p: StrView = path
-    let pathv: **u8 = cstr_array(span_from_ptr<StrView>(@p, 1), span_empty<StrView>())
-    let argv: **u8 = cstr_array(args, span_empty<StrView>())
-    let envp: **u8 = cstr_array(env_iter(), span_empty<StrView>())
-    var ex: Exec = Exec { path: pathv, argv: argv, envp: envp }
-    if pathv == null or argv == null or envp == null
-        ex.free()
-        return Err(Errno.NoMem)
-    Ok(ex)
+    let pathv: CStrVec = CStrVec.of(path)?
+    let argv: CStrVec = CStrVec.from_views(args, span_empty<StrView>())?
+    let envp: CStrVec = CStrVec.from_views(env_iter(), span_empty<StrView>())?
+    Ok(Exec { path: pathv, argv: argv, envp: envp })
 
 impl Exec
     # Replace this process with the prepared command.  Returns only if
     # execve(2) fails, with its Errno.
     pub fn run(self: @Exec) -> Errno
-        errno_from_raw(sys_execve(*self.path, self.argv, self.envp))
-
-    # Release the arrays (the parent's copy after fork, or after a failed run).
-    #
-    # standard-exempt: raw-alloc: frees the argv/envp blocks exec_prepare built for execve(2)
-    pub fn free(self: @&Exec)
-        if self.path != null
-            free(self.path as *u8)
-            self.path = null
-        if self.argv != null
-            free(self.argv as *u8)
-            self.argv = null
-        if self.envp != null
-            free(self.envp as *u8)
-            self.envp = null
+        execve(@self.path, @self.argv, @self.envp)
 
 # spawn / spawn_env / spawn_env_merged: resolve `cmd`, build argv, fork.
-# `envp` is never null; `stdin_fd` and `merge` are spawn_fork's.
-#
-# standard-exempt: raw-alloc: frees the transient argv block after execve(2); the fork/exec boundary owns it
-fn spawn_with_envp(cmd: StrView, args: Span<StrView>, envp: **u8, stdin_fd: i32, merge: bool) -> Result<Process, Errno>
-    var path: String = string_new()
-    match find_command(cmd)
-        Some(found) => path = found
-        None => return Err(Errno.NoEnt)
-    let acc: i32 = sys_access(path.as_ptr(), X_OK)
-    if acc < 0
-        return Err(errno_from_raw(acc))
+# `stdin_fd` and `merge` are spawn_fork's.
+fn spawn_with_envp(
+    cmd: StrView,
+    args: Span<StrView>,
+    envp: @CStrVec,
+    stdin_fd: i32,
+    merge: bool,
+) -> Result<Process, Errno>
+    let prog: CStrVec = resolve_command(cmd)?
 
     var argv0: StrView = cmd
-    let argv: **u8 = cstr_array(span_from_ptr<StrView>(@argv0, 1), args)
-    if argv == null
-        return Err(Errno.NoMem)
+    let argv: CStrVec = CStrVec.from_views(span_from_ptr<StrView>(@argv0, 1), args)?
+    spawn_fork(@prog, @argv, envp, stdin_fd, merge)
 
-    let r: Result<Process, Errno> = spawn_fork(path.as_ptr(), argv, envp, stdin_fd, merge)
-    free(argv as *u8)
-    r
-
-# The pipe/fork/exec under spawn.  `path` is already resolved (find_command
+# The pipe/fork/exec under spawn.  `prog` is already resolved (find_command
 # results always hold a '/'), so the child execs it as is.  Err is the
 # Errno of a failed pipe or fork; a failed exec is the child's exit
-# 127.  `envp` is never null: spawn passes env_iter()'s entries, since a null
-# envp would give the child an empty environment.
+# 127.
 #
 # `stdin_fd` >= 0 is dup'd onto the child's stdin instead of the stdin pipe,
 # and `merge` sends its stderr down the stdout pipe; the unused pipe ends are
@@ -499,9 +453,13 @@ fn spawn_with_envp(cmd: StrView, args: Span<StrView>, envp: **u8, stdin_fd: i32,
 # either way, so the error paths stay one shape.
 #
 # standard-exempt: lib-exit: the forked child before execve(2) has no caller to return to (S-ERR-3)
-fn spawn_fork(path: *u8, argv: **u8, envp: **u8, stdin_fd: i32, merge: bool) -> Result<Process, Errno>
-    let child_envp: **u8 = envp
-
+fn spawn_fork(
+    prog: @CStrVec,
+    argv: @CStrVec,
+    envp: @CStrVec,
+    stdin_fd: i32,
+    merge: bool,
+) -> Result<Process, Errno>
     var p: Process
     p.pid = -1
     p.stdin_fd = -1
@@ -577,7 +535,7 @@ fn spawn_fork(path: *u8, argv: **u8, envp: **u8, stdin_fd: i32, merge: bool) -> 
         let none: SigSet = sigset_empty()
         none.set_mask()
 
-        sys_execve(path, argv, child_envp)
+        execve(prog, argv, envp)
 
         # If we get here, exec failed
         sys_exit(127)
@@ -960,22 +918,16 @@ pub fn fork() -> Result<ForkResult, Errno>
 # Replace this process with the program at `path` (no $PATH search: see
 # find_command), argv[0] = `path`, argv[1..] = `args`, this process's
 # environment. Returns only if execve(2) failed, with why (NoEnt, Acces, ...).
-#
-# standard-exempt: raw-alloc: frees the argv/envp blocks when execve(2) returns; the fork/exec boundary owns it
 pub fn exec(path: StrView, args: Span<StrView>) -> Errno
     var argv0: StrView = path
-    let argv: **u8 = cstr_array(span_from_ptr<StrView>(@argv0, 1), args)
-    if argv == null
-        return Errno.NoMem
-    let envp: **u8 = cstr_array(env_iter(), span_empty<StrView>())
-    if envp == null
-        free(argv as *u8)
-        return Errno.NoMem
-    # argv[0] is a NUL-terminated copy of `path`: hand that to the kernel.
-    let rc: i32 = sys_execve(*argv, argv, envp)
-    free(envp as *u8)
-    free(argv as *u8)
-    errno_from_raw(rc)
+    let argv: CStrVec = match CStrVec.from_views(span_from_ptr<StrView>(@argv0, 1), args)
+        Ok(v) => v
+        Err(e) => return e
+    let envp: CStrVec = match CStrVec.from_views(env_iter(), span_empty<StrView>())
+        Ok(v) => v
+        Err(e) => return e
+    # argv[0] is `path`: it names the program too.
+    execve(@argv, @argv, @envp)
 
 # Block until child `pid` exits (wait4(2)): Ok(how it exited), Err(Child) if
 # it is not a child of this process or was already reaped.

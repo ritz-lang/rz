@@ -639,6 +639,7 @@ Proper malloc/free with size classes (no need to track sizes when freeing).
 | `realloc` | `fn(ptr: *u8, new_size: i64) -> *u8` | Reallocate to new size |
 | `calloc` | `fn(count: i64, size: i64) -> *u8` | Allocate and zero-initialize; null if `count * size` overflows |
 | `malloc_count` | `fn() -> u64` | Blocks `malloc` has handed out in this process, `calloc`'s and a moving `realloc`'s included; a refused request, `free` and other `Allocator`s leave it alone |
+| `free_count` | `fn() -> u64` | Blocks `free` has given back to the global heap in this process, a moving `realloc`'s old block included; `free(null)` and other `Allocator`s leave it alone. `malloc_count() - free_count()` is the live block count |
 | `out_of_memory_hook_set` | `fn(hook: fn(i64))` | Call `hook(size)` whenever `malloc` (`realloc` and `calloc` too) is about to return null because the page source refused it; the hook ends the program or returns, and `malloc` then returns null. Not armed while it runs |
 | `out_of_memory_hook_clear` | `fn()` | Remove the hook: a refused `malloc` returns null and calls nothing |
 
@@ -678,6 +679,25 @@ fn allocates_nothing() -> bool
     let before: u64 = malloc_count()
     let _ = sum(@xs)
     malloc_count() == before
+```
+
+A test that a stretch of code frees everything it allocates, on every path,
+reads both counts on each side of it:
+
+```ritz
+import ritzlib.memory
+import ritzlib.string
+
+fn greet(name: StrView) -> i64
+    var s: String = string_from("hello, ")
+    s.push_str(name)
+    s.len()
+
+fn leaks_nothing() -> bool
+    let mallocs: u64 = malloc_count()
+    let frees: u64 = free_count()
+    let _ = greet("world")
+    malloc_count() - mallocs == free_count() - frees
 ```
 
 #### Page Source
@@ -5462,9 +5482,8 @@ itself, or replaces itself):
 
 | Function / Method | Signature | Description |
 |----------|-----------|-------------|
-| `exec_prepare` | `fn(path: StrView, args: Span<StrView>) -> Result<Exec, Errno>` | `path` (as given, no `$PATH` search) with argv `args` (`args[0]` is argv[0]) and this process's environment. Built before fork, so the child allocates nothing; `Err(NoMem)` |
+| `exec_prepare` | `fn(path: StrView, args: Span<StrView>) -> Result<Exec, Errno>` | `path` (as given, no `$PATH` search) with argv `args` (`args[0]` is argv[0]) and this process's environment. Built before fork, so the child allocates nothing; dropping the `Exec` frees the arrays; `Err(NoMem)` |
 | `ex.run()` | `fn() -> Errno` | execve(2); returns only on failure, with its `Errno` |
-| `ex.free()` | `fn()` | Release the prepared arrays |
 
 **I/O Operations**:
 
