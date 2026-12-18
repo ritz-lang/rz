@@ -1,9 +1,11 @@
-# The session's tiling: which panes are on which of the ten desktops, how
-# each desktop arranges its panes, and which pane has the keyboard.
+# The WM's tiling: which panes are on which of the ten desktops, how each
+# desktop arranges its panes, and which pane has the keyboard. Every prism
+# WM shares it: the v1 workspace, prism-wm's Desk and `wm.panes`.
 #
-# A pane is named by the SurfaceId `open` hands out; the workspace keeps the
-# pane's grid and shell beside that id. Each desktop has its own preset
-# (Alt+Space cycles it), its own focus and its own tiled tree: a new pane
+# A pane is named by the SurfaceId `open` hands out; its user keeps what
+# the pane shows (a grid and shell, a client's surface, a process) beside
+# that id. `wm.actions` maps the chords and resize mode's keys onto it.
+# Each desktop has its own preset (Alt+Space cycles it), its own focus and its own tiled tree: a new pane
 # splits the focused one (Alt+Enter beside it, Alt+Shift+Enter below it),
 # whichever preset is shown, so the tree is whole when Alt+Space comes back
 # round to `tiled`. A border between tiles can also be dragged with the
@@ -19,7 +21,6 @@ import ritzlib.option { Option }
 import ritzlib.span { span_from_vec }
 
 import api.display_protocol { DESKTOP_COUNT }
-import input.chords { ChordAction }
 import types.hints { SizeHints }
 import types.id { SurfaceId }
 import types.rect { Point, Rect }
@@ -34,18 +35,6 @@ import wm.splits { EQUAL_WEIGHT, SplitDir, Splits }
 # The most panes one desktop tiles. Eight columns of a 1600-pixel screen are
 # still a usable grid; more would not be.
 pub const MAX_DESKTOP_PANES: i64 = 8
-
-# What a chord did to the tiling.
-pub enum TileChange
-    Opened(SurfaceId)       # a new pane on the shown desktop: start its terminal
-    Full                    # the shown desktop already tiles MAX_DESKTOP_PANES
-    Switched(i64)           # this desktop (0 for desktop 1) is shown now
-    Cycled(Preset)          # the shown desktop's new layout
-    Focused                 # the keyboard moved to another pane
-    Moved                   # the focused pane moved one place along the order
-    Launcher                # the launcher's chord, for the workspace to toggle
-    Resizing                # resize mode began, or moved to another border
-    Unchanged               # the chord had nothing to change
 
 struct Tiled
     surface: SurfaceId
@@ -256,26 +245,28 @@ impl Tiling
     # floating ones last. A pane the `full` preset keeps but does not show
     # is there, not visible.
     pub fn places(self: @Tiling) -> Vec<Place>
-        let shown: Vec<SurfaceId> = surfaces_on(self, self.active)
-        let windows: Vec<Toplevel> = self.windows()
-        let focus: i64 = focus_index(self, @shown)
-        let preset: Preset = self.preset()
-        let tree: Tree = if preset == Preset.Tiled
-            Tree.edited(@self.desks[self.active].splits, span_from_vec<Toplevel>(@windows), focus)
+        self.places_on(self.active)
+
+    # `desktop`'s panes and the rect each would be laid out in were it
+    # shown, as `places` gives them; none when it is not one of the ten.
+    pub fn places_on(self: @Tiling, desktop: i64) -> Vec<Place>
+        if desktop < 0 or desktop >= DESKTOP_COUNT
+            return vec_new<Place>()
+        let shown: Vec<SurfaceId> = surfaces_on(self, desktop)
+        let windows: Vec<Toplevel> = windows_on(self, desktop)
+        let desk: @Desk = @self.desks[desktop]
+        let focus: i64 = match desk.focus
+            Some(f) => position(@shown, f).unwrap_or(0)
+            None => 0
+        let tree: Tree = if desk.preset == Preset.Tiled
+            Tree.edited(@desk.splits, span_from_vec<Toplevel>(@windows), focus)
         else
-            Tree.weighted(
-                preset, @self.desks[self.active].flat, span_from_vec<Toplevel>(@windows), focus
-            )
+            Tree.weighted(desk.preset, @desk.flat, span_from_vec<Toplevel>(@windows), focus)
         tree.places(self.area)
 
     # The shown desktop's panes as the window manager lays them out.
     fn windows(self: @Tiling) -> Vec<Toplevel>
-        var out: Vec<Toplevel> = vec_new<Toplevel>()
-        for i in 0..self.panes.len()
-            let p: Tiled = self.panes.get(i)
-            if p.desktop == self.active
-                out.push(Toplevel.new(p.surface, p.hints))
-        out
+        windows_on(self, self.active)
 
     # The border resize mode has selected, or None outside it or when the
     # focused pane has no border on that side.
@@ -451,41 +442,6 @@ impl Tiling
             if i < desk.flat.len()
                 desk.flat.set(i, tree.weight(kids.get(i)))
 
-    # Apply a chord the grab table took. Opening a pane only names it: the
-    # caller starts its terminal.
-    pub fn apply(self: @&Tiling, action: ChordAction) -> TileChange
-        if action != ChordAction.ResizeMode
-            let _left: bool = self.leave_resize()
-        match action
-            ChordAction.NewTerminal => self.open_change(SplitDir.Columns)
-            ChordAction.NewTerminalBelow => self.open_change(SplitDir.Rows)
-            ChordAction.CycleLayout => TileChange.Cycled(self.cycle_layout())
-            ChordAction.NextPane => focus_change(self.focus_next())
-            ChordAction.PrevPane => focus_change(self.focus_previous())
-            ChordAction.MovePaneLater => move_change(self.move_later())
-            ChordAction.MovePaneEarlier => move_change(self.move_earlier())
-            ChordAction.ToggleLauncher => TileChange.Launcher
-            ChordAction.ResizeMode => self.resize_change()
-            _ =>
-                match action.desktop()
-                    Some(desktop) => self.switch_change(desktop)
-                    None => TileChange.Unchanged
-
-    # Alt+V: enter resize mode, or select the next border once in it.
-    fn resize_change(self: @&Tiling) -> TileChange
-        let moved: bool = match self.resizing()
-            Some(_) => self.cycle_border()
-            None => self.enter_resize()
-        if moved then TileChange.Resizing else TileChange.Unchanged
-
-    fn open_change(self: @&Tiling, dir: SplitDir) -> TileChange
-        match self.open(dir)
-            Some(surface) => TileChange.Opened(surface)
-            None => TileChange.Full
-
-    fn switch_change(self: @&Tiling, desktop: i64) -> TileChange
-        if self.switch_to(desktop) then TileChange.Switched(desktop) else TileChange.Unchanged
-
     # Move the shown desktop's focus `delta` places along its focus order,
     # wrapping: the tiles in their order, then the floating panes.
     fn focus_by(self: @&Tiling, delta: i64) -> bool
@@ -584,12 +540,6 @@ fn seat_on_desktop(t: @Tiling, i: i64) -> i64
             seat += 1
     seat
 
-fn focus_change(moved: bool) -> TileChange
-    if moved then TileChange.Focused else TileChange.Unchanged
-
-fn move_change(moved: bool) -> TileChange
-    if moved then TileChange.Moved else TileChange.Unchanged
-
 # The index in `panes` of the next pane after `from` on the same desktop.
 fn next_on(t: @Tiling, from: i64) -> Option<i64>
     let desktop: i64 = t.panes.get(from).desktop
@@ -613,6 +563,15 @@ fn index_of(t: @Tiling, surface: SurfaceId) -> Option<i64>
             return Some(i)
     None
 
+# `desktop`'s panes as the window manager lays them out.
+fn windows_on(t: @Tiling, desktop: i64) -> Vec<Toplevel>
+    var out: Vec<Toplevel> = vec_new<Toplevel>()
+    for i in 0..t.panes.len()
+        let p: Tiled = t.panes.get(i)
+        if p.desktop == desktop
+            out.push(Toplevel.new(p.surface, p.hints))
+    out
+
 # The panes on `desktop`, in the order they opened.
 fn surfaces_on(t: @Tiling, desktop: i64) -> Vec<SurfaceId>
     var out: Vec<SurfaceId> = vec_new<SurfaceId>()
@@ -621,16 +580,6 @@ fn surfaces_on(t: @Tiling, desktop: i64) -> Vec<SurfaceId>
         if p.desktop == desktop
             out.push(p.surface)
     out
-
-# The position of the shown desktop's focus among `shown`; 0 without one.
-fn focus_index(t: @Tiling, shown: @Vec<SurfaceId>) -> i64
-    match t.focused()
-        Some(f) =>
-            for i in 0..shown.len()
-                if shown.get(i).raw() == f.raw()
-                    return i
-            0
-        None => 0
 
 # The pane that inherits the focus when `surface` closes: the one after it
 # in its desktop's layout order (the tree's in `tiled`, else the panes'),

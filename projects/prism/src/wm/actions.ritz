@@ -1,58 +1,83 @@
-# The pane lifecycle's part of the WM chord table.
+# The WM's chords and resize mode's keys, applied to the shared tiling.
 #
-# Alt+Enter opens a pane, Alt+Space switches the layout preset, Alt+] and
-# Alt+[ (or Alt+Tab with or without Shift) move the focus, and Alt+Shift+]
-# and Alt+Shift+[ move the focused pane along the order. The ten desktops
-# and the launcher belong to the rest of the WM, so `apply` answers
-# Unhandled for those and the dispatcher routes them elsewhere.
+# Alt+Enter and Alt+Shift+Enter split the selected pane beside or below it,
+# Alt+Space cycles the shown desktop's layout, Alt+] and Alt+[ (or Alt+Tab
+# with or without Shift) move the focus, Alt+Shift+] and Alt+Shift+[ move
+# the focused pane along the order, Alt+1..9 and Alt+0 show a desktop, and
+# Alt+V enters resize mode or selects the next border in it. In resize mode
+# an arrow moves the selected border and Escape or Enter leaves. Opening a
+# pane only names it: the caller starts what it shows.
 
 import input.chords { ChordAction }
+import protocol.event { KeyCode }
 import types.id { SurfaceId }
-import wm.layout { Preset, SurfaceSink }
-import wm.panes {
-    PaneHost, PaneManager, SpawnError, open_pane, reflow_panes
-}
+import wm.layout { Preset }
+import wm.splits { SplitDir }
+import wm.tiling { Tiling }
 
-# What a pane chord did.
-pub enum ChordOutcome
-    Opened(SurfaceId)       # NewTerminal opened a pane
-    Cycled(Preset)          # CycleLayout chose the next preset
-    Focused                 # NextPane or PrevPane moved the focus
+# The border steps an arrow moves in resize mode with Shift held; one
+# without.
+pub const RESIZE_SHIFT_STEPS: i64 = 4
+
+# What a chord or a resize-mode key did to the tiling.
+pub enum TileChange
+    Opened(SurfaceId)       # a new pane on the shown desktop: start what it shows
+    Full                    # the shown desktop already tiles MAX_DESKTOP_PANES
+    Switched(i64)           # this desktop (0 for desktop 1) is shown now
+    Cycled(Preset)          # the shown desktop's new layout
+    Focused                 # the keyboard moved to another pane
     Moved                   # the focused pane moved one place along the order
-    Unmoved                 # the focused pane is already at that end
-    Failed(SpawnError)      # NewTerminal could not start a terminal
-    Unhandled               # a chord the pane lifecycle does not own
+    Launcher                # the launcher's chord, for the caller to toggle
+    Resizing                # resize mode began, or moved to another border
+    Resized                 # resize mode moved the selected border
+    ResizeEnded             # resize mode ended by its own key
+    Unchanged               # nothing changed
 
-# Apply one grabbed chord to a workspace.
-pub fn apply<H: PaneHost + SurfaceSink>(
-    m: @&PaneManager, host: @&H, action: ChordAction
-) -> ChordOutcome
+# Apply a chord the grab table took. Any chord but Alt+V leaves resize mode
+# first.
+pub fn apply(t: @&Tiling, action: ChordAction) -> TileChange
+    if action != ChordAction.ResizeMode
+        let _left: bool = t.leave_resize()
     match action
-        ChordAction.NewTerminal =>
-            match open_pane(m, host)
-                Ok(surface) => ChordOutcome.Opened(surface)
-                Err(e) => ChordOutcome.Failed(e)
-        ChordAction.CycleLayout =>
-            m.set_preset(m.preset().cycled())
-            reflow_panes(m, host)
-            ChordOutcome.Cycled(m.preset())
-        ChordAction.NextPane =>
-            m.focus_next()
-            reflow_panes(m, host)
-            ChordOutcome.Focused
-        ChordAction.PrevPane =>
-            m.focus_previous()
-            reflow_panes(m, host)
-            ChordOutcome.Focused
-        ChordAction.MovePaneLater => moved(m, host, m.move_later())
-        ChordAction.MovePaneEarlier => moved(m, host, m.move_earlier())
-        _ => ChordOutcome.Unhandled
+        ChordAction.NewTerminal => open_change(t, SplitDir.Columns)
+        ChordAction.NewTerminalBelow => open_change(t, SplitDir.Rows)
+        ChordAction.CycleLayout => TileChange.Cycled(t.cycle_layout())
+        ChordAction.NextPane => changed(t.focus_next(), TileChange.Focused)
+        ChordAction.PrevPane => changed(t.focus_previous(), TileChange.Focused)
+        ChordAction.MovePaneLater => changed(t.move_later(), TileChange.Moved)
+        ChordAction.MovePaneEarlier => changed(t.move_earlier(), TileChange.Moved)
+        ChordAction.ToggleLauncher => TileChange.Launcher
+        ChordAction.ResizeMode => resize_change(t)
+        _ =>
+            match action.desktop()
+                Some(desktop) => changed(t.switch_to(desktop), TileChange.Switched(desktop))
+                None => TileChange.Unchanged
 
-# Reflow after a pane move; a refused move changed nothing to reflow.
-fn moved<H: PaneHost + SurfaceSink>(
-    m: @&PaneManager, host: @&H, did_move: bool
-) -> ChordOutcome
-    if not did_move
-        return ChordOutcome.Unmoved
-    reflow_panes(m, host)
-    ChordOutcome.Moved
+# One key in resize mode: an arrow moves the selected border one step
+# (RESIZE_SHIFT_STEPS with `shift`), Escape and Enter leave the mode, and
+# every other key changes nothing. Unchanged outside resize mode.
+pub fn resize_key(t: @&Tiling, key: KeyCode, shift: bool) -> TileChange
+    let steps: i64 = if shift then RESIZE_SHIFT_STEPS else 1
+    match key
+        KeyCode.Left => changed(t.resize_by(SplitDir.Columns, false, steps), TileChange.Resized)
+        KeyCode.Right => changed(t.resize_by(SplitDir.Columns, true, steps), TileChange.Resized)
+        KeyCode.Up => changed(t.resize_by(SplitDir.Rows, false, steps), TileChange.Resized)
+        KeyCode.Down => changed(t.resize_by(SplitDir.Rows, true, steps), TileChange.Resized)
+        KeyCode.Escape => changed(t.leave_resize(), TileChange.ResizeEnded)
+        KeyCode.Enter => changed(t.leave_resize(), TileChange.ResizeEnded)
+        _ => TileChange.Unchanged
+
+# Alt+V: enter resize mode, or select the next border once in it.
+fn resize_change(t: @&Tiling) -> TileChange
+    let moved: bool = match t.resizing()
+        Some(_) => t.cycle_border()
+        None => t.enter_resize()
+    changed(moved, TileChange.Resizing)
+
+fn open_change(t: @&Tiling, dir: SplitDir) -> TileChange
+    match t.open(dir)
+        Some(surface) => TileChange.Opened(surface)
+        None => TileChange.Full
+
+fn changed(did: bool, change: TileChange) -> TileChange
+    if did then change else TileChange.Unchanged

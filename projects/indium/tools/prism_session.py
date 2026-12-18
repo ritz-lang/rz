@@ -1023,7 +1023,7 @@ def load_osd(src: Path = OSD_SRC) -> tuple[int, tuple[int, int, int], tuple[int,
 
 OSD_INSET, OSD_BORDER, OSD_PANEL = load_osd()
 # The pixels one arrow moves a border in resize mode: the theme's medium
-# space (session/tiling.ritz step_px).
+# space (wm/tiling.ritz step_px).
 RESIZE_STEP = int(float(re.search(
     r"space: SpaceScale \{[^}]*\bm: ([\d.]+)", THEME_SRC.read_text()).group(1)))
 # The word each pane of the M9 tree echoes, in tile order [top, lower
@@ -1201,7 +1201,7 @@ def pane_rect(layout: str, index: int, width: int, height: int) -> tuple[int, in
 
 def tiled_rects(axis: str, count: int, width: int, height: int) -> list[tuple[int, int, int, int]]:
     """The rects of `count` panes in equal columns or rows of the tile area,
-    as session/tiling.ritz lays them out through wm/layout.ritz's Tree."""
+    as wm/tiling.ritz lays them out through wm/layout.ritz's Tree."""
     margin = min(MARGIN, min(width, height) // 4)
     area = (margin, margin, max(width - 2 * margin, 1), max(height - 2 * margin, 1))
     return split_rects(axis, count, area)

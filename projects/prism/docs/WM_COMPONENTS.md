@@ -89,8 +89,8 @@ apps.conf ─► launcher ─► prism-session ─► app process ─► prismd 
    WM removes the window and gives focus to the window focused before it.
 
 An app window closing is never restarted. That rule belongs to terminal
-panes ([`wm/panes.ritz`](../src/wm/panes.ritz)): a workspace keeps one
-terminal, but an empty desktop is a valid one (`wm/desktops.ritz`).
+panes ([`wm/panes.ritz`](../src/wm/panes.ritz)): a desktop's last terminal
+restarts, but an empty desktop is a valid one (`wm/tiling.ritz`).
 
 ## 3. Tiling as Iris flex
 
