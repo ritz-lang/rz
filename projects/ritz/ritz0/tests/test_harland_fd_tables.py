@@ -1265,7 +1265,7 @@ def test_init_runs_the_fd_table_tests():
     assert "run_fd_isolation_test()" in suite
     # init is the parent and runs the child twice (a second run must get fd 3)
     steps = _fn(INDIUM / "src" / "init.ritz", "fd_isolation_steps")
-    assert steps.count('spawn_and_wait(c"/test/fd_isolation_child")') == 2
+    assert steps.count('run_program("/test/fd_isolation_child"') == 2
     toml = (TIER1 / "ritz.toml").read_text()
     for name in ("fd_table_test", "fd_isolation_child", "pid_child_test"):
         assert f'name = "{name}"\nentry = "{name}::main"' in toml, name

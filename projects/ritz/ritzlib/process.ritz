@@ -66,6 +66,7 @@ import ritzlib.timer { Timespec, clock_gettime, NANOS_PER_SEC }
 # new_session lives with make_controlling_tty; callers that fork find it here.
 pub import ritzlib.term { new_session }
 pub import ritzlib.command { find_command, find_command_in }
+import ritzlib.command { Child, Command, command }
 # user_id moved to the portable ritzlib.os.user.
 pub import ritzlib.os.user { user_id }
 
@@ -175,8 +176,7 @@ pub fn spawn(cmd: StrView, args: Span<StrView>) -> Result<Process, Errno>
 # per entry, in that order: nothing of ours is merged in, and an empty span
 # is an empty environment.
 pub fn spawn_env(cmd: StrView, args: Span<StrView>, env: Span<StrView>) -> Result<Process, Errno>
-    let envp: CStrVec = CStrVec.from_views(span_empty<StrView>(), env)?
-    spawn_with_envp(cmd, args, @envp, -1, false)
+    spawn_piped(cmd, args, env, -1, false)
 
 # spawn_env, but wired the way a test harness wants: the child
 # reads its stdin from `stdin_fd` (dup'd onto its fd 0; the caller still owns
@@ -190,6 +190,9 @@ pub fn spawn_env(cmd: StrView, args: Span<StrView>, env: Span<StrView>) -> Resul
 # SIGPIPE from a child that never reads it, and nothing deadlocks on a full
 # pipe (ritzlib.testlib's exec_capture, whose temp-file stdin fixed a ~5%
 # flake that pipe-fed stdin had).
+#
+# On Harland `stdin_fd` must be a pipe end or the console: a file is
+# Err(BadF) there, with nothing started.
 pub fn spawn_env_merged(
     cmd: StrView,
     args: Span<StrView>,
@@ -198,15 +201,15 @@ pub fn spawn_env_merged(
 ) -> Result<Process, Errno>
     if stdin_fd.raw() < 0
         return Err(Errno.BadF)
-    let envp: CStrVec = CStrVec.from_views(span_empty<StrView>(), env)?
-    spawn_with_envp(cmd, args, @envp, stdin_fd.raw(), true)
+    spawn_piped(cmd, args, env, stdin_fd.raw(), true)
 
 # spawn_env, but the child reads its stdin from `stdin_fd` (dup'd onto its
 # fd 0; the caller owns and closes it) and keeps stdout and stderr on their
 # separate pipes, so read_stdout_all and read_stderr_all see each stream
 # alone.  For a harness comparing a program's two outputs, where merging them
 # (spawn_env_merged) would hide which one differed.  A negative `stdin_fd` is
-# Err(BadF); use a regular file, for the reasons spawn_env_merged gives.
+# Err(BadF); use a regular file, for the reasons spawn_env_merged gives
+# (on Harland, a pipe end: see spawn_env_merged).
 pub fn spawn_env_stdin(
     cmd: StrView,
     args: Span<StrView>,
@@ -215,8 +218,7 @@ pub fn spawn_env_stdin(
 ) -> Result<Process, Errno>
     if stdin_fd.raw() < 0
         return Err(Errno.BadF)
-    let envp: CStrVec = CStrVec.from_views(span_empty<StrView>(), env)?
-    spawn_with_envp(cmd, args, @envp, stdin_fd.raw(), false)
+    spawn_piped(cmd, args, env, stdin_fd.raw(), false)
 
 # spawn_env, but the child's stdin, stdout and stderr are INHERITED from this
 # process instead of going to pipes: the returned Process has `pid` set and
@@ -229,6 +231,7 @@ pub fn spawn_env_stdin(
 # with an empty signal mask, as every spawn form does.
 #
 # standard-exempt: lib-exit: the forked child before execve(2) has no caller to return to (S-ERR-3)
+[[target_os = "linux"]]
 pub fn spawn_env_inherit(cmd: StrView, args: Span<StrView>,
                          env: Span<StrView>) -> Result<Process, Errno>
     let prog: CStrVec = resolve_command(cmd)?
@@ -246,6 +249,111 @@ pub fn spawn_env_inherit(cmd: StrView, args: Span<StrView>,
     if pid < 0
         return Err(errno_from_raw(pid))
     Ok(Process { pid: pid, stdin_fd: -1, stdout_fd: -1, stderr_fd: -1, waited: 0 })
+
+[[target_os = "harland"]]
+pub fn spawn_env_inherit(cmd: StrView, args: Span<StrView>,
+                         env: Span<StrView>) -> Result<Process, Errno>
+    var path: String = string_new()
+    match find_command(cmd)
+        Some(found) => path = found
+        None => return Err(Errno.NoEnt)
+    var argv: Vec<StrView> = argv_views(cmd, args)?
+    var c: Command = command(path.as_view(), span_from_vec<StrView>(@argv))
+    c.environment(env)
+    let child: Child = c.spawn()?
+    Ok(Process { pid: child.pid(), stdin_fd: -1, stdout_fd: -1, stderr_fd: -1, waited: 0 })
+
+# `cmd` then each of `args`: the argv a spawn gives the child. Err(NoMem) if
+# the vector can't grow. The views are borrowed, not copied.
+[[target_os = "harland"]]
+fn argv_views(cmd: StrView, args: Span<StrView>) -> Result<Vec<StrView>, Errno>
+    var argv: Vec<StrView> = vec_new<StrView>()
+    if not argv.push(cmd) or not argv.push_span(args)
+        return Err(Errno.NoMem)
+    Ok(argv)
+
+# spawn_env, spawn_env_merged and spawn_env_stdin: `cmd` resolved and run
+# with argv [cmd, args..] and environment `env`, its streams on three pipes.
+# `stdin_fd` >= 0 is the child's stdin instead of its pipe (the caller owns
+# it), and `merge` sends its stderr down the stdout pipe.
+#
+[[target_os = "linux"]]
+fn spawn_piped(
+    cmd: StrView,
+    args: Span<StrView>,
+    env: Span<StrView>,
+    stdin_fd: i32,
+    merge: bool,
+) -> Result<Process, Errno>
+    let envp: CStrVec = CStrVec.from_views(span_empty<StrView>(), env)?
+    spawn_with_envp(cmd, args, @envp, stdin_fd, merge)
+
+# Harland has no fork: the child is started by ritzlib.command's spawn_io
+# with its fds 0-2 on the pipes, and the parent's copies of the child's ends
+# are closed once it has them.
+[[target_os = "harland"]]
+fn spawn_piped(
+    cmd: StrView,
+    args: Span<StrView>,
+    env: Span<StrView>,
+    stdin_fd: i32,
+    merge: bool,
+) -> Result<Process, Errno>
+    var path: String = string_new()
+    match find_command(cmd)
+        Some(found) => path = found
+        None => return Err(Errno.NoEnt)
+    var argv: Vec<StrView> = argv_views(cmd, args)?
+    var to_child: Pipe = pipe()?
+    var from_out: Pipe
+    match pipe()
+        Ok(p) => from_out = p
+        Err(e) =>
+            to_child.close_quiet()
+            return Err(e)
+    var from_err: Pipe
+    match pipe()
+        Ok(p) => from_err = p
+        Err(e) =>
+            to_child.close_quiet()
+            from_out.close_quiet()
+            return Err(e)
+
+    var c: Command = command(path.as_view(), span_from_vec<StrView>(@argv))
+    c.environment(env)
+    let given_stdin: Fd = fd_borrow(stdin_fd)
+    if stdin_fd >= 0
+        c.stdin_from(@given_stdin)
+    else
+        c.stdin_from(@to_child.read)
+    c.stdout_to(@from_out.write)
+    if merge
+        c.stderr_to(@from_out.write)
+    else
+        c.stderr_to(@from_err.write)
+    let started: Result<Child, Errno> = c.spawn()
+
+    to_child.read.close_quiet()
+    from_out.write.close_quiet()
+    from_err.write.close_quiet()
+    if stdin_fd >= 0
+        to_child.write.close_quiet()
+    if merge
+        from_err.read.close_quiet()
+    match started
+        Ok(child) =>
+            Ok(Process {
+                pid: child.pid(),
+                stdin_fd: to_child.write.raw(),
+                stdout_fd: from_out.read.raw(),
+                stderr_fd: from_err.read.raw(),
+                waited: 0,
+            })
+        Err(e) =>
+            to_child.close_quiet()
+            from_out.close_quiet()
+            from_err.close_quiet()
+            Err(e)
 
 # ============================================================================
 # spawn_env_files - caller-supplied stdio and rlimits

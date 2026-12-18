@@ -8,13 +8,13 @@
 # Runtime _start calls main() and then sys_exit(return_value).
 
 import ritzlib.fmt.digits { fmt_i64_into }
-import ritzlib.sys { sys_getpid, sys_yield, sys_spawn, sys_spawn_args, sys_spawn_bg, sys_wait, sys_read, sys_write, sys_mmap, sys_munmap, PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANONYMOUS, sys_open, sys_close, O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC, sys_getcwd, sys_sync }
-import ritzlib.string { String, string_new }
-import ritzlib.gvec { Vec, vec_new }
-import ritzlib.span { Span, span_from_ptr }
+import ritzlib.sys { sys_getpid, sys_yield, sys_read, sys_write, sys_mmap, sys_munmap, PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANONYMOUS, sys_open, sys_close, O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC, sys_getcwd, sys_sync }
+import ritzlib.span { Span, span_empty, span_from_ptr }
 import ritzlib.fd { Fd, fd_open }
 import ritzlib.span { Bytes }
 import ritzlib.strview { StrView }
+import ritzlib.command { Child, Command, command }
+import ritzlib.process { wait_pid }
 import libnet.attach { net_service_up }
 import boot_mode { SuiteBoot, boot_mode, services_log, wants_sshd }
 import boot_suite {
@@ -38,31 +38,17 @@ import boot_files { BOOT_CMDLINE_MAX, check_kernel_version, read_boot_cmdline }
 var g_passed: i32 = 0
 var g_failed: i32 = 0
 
-# Run a test binary and check its exit code. `path` is a StrView:
-# sys_spawn's *u8 slot is a C-interop boundary, not something a
-# caller should hand-NUL-terminate, so the owned, NUL-terminated String is
-# built right here instead (S-TEXT-1), not in a fixed-size stack buffer a
-# longer literal could overflow. The spawn+wait itself delegates to
-# spawn_and_wait rather than repeating it.
+# Start `path` with argv `args` (args[0] is argv[0]; empty, argc 0) and
+# wait for it: its exit code, or the Errno it could not start with.
+fn run_program(path: StrView, args: Span<StrView>) -> Result<i32, Errno>
+    let cmd: Command = command(path, args)
+    var child: Child = cmd.spawn()?
+    child.wait()
+
+# Run a test binary with no arguments and check its exit code.
 fn run_test(path: StrView, name: StrView, expected: i32) -> i32
     print("[test] {name} ... ")
-
-    var path_s: String = String.from(path)
-    let exit_code: i64 = spawn_and_wait(path_s.as_ptr())
-    if exit_code == SPAWN_FAILED
-        print("FAIL (spawn error)\n")
-        g_failed = g_failed + 1
-        return 1
-    let actual: i32 = exit_code as i32
-
-    if actual == expected
-        print("PASS (exit={actual})\n")
-        g_passed = g_passed + 1
-        return 0
-    else
-        print("FAIL (expected {expected}, got {actual})\n")
-        g_failed = g_failed + 1
-        return 1
+    report_seeded(run_program(path, span_empty<StrView>()), expected)
 
 # Run a test binary that maps the frame: init seeds its DISPLAY capability
 # into the child, which spawn does not inherit.
@@ -92,48 +78,11 @@ fn report_seeded(outcome: Result<i32, Errno>, expected: i32) -> i32
             g_failed = g_failed + 1
             return 1
 
-# Run a test binary with arguments. `path`/`args` are StrViews;
-# sys_spawn_args' *u8/**u8 slots are the C-interop boundary, so the owned,
-# NUL-terminated path and argv are built right here (S-TEXT-1). `args`'
-# entries are concatenated into one owned `buf` (rzsh's envp_build pattern):
-# `buf` can reallocate as entries are appended, so the `ptrs` pointers into
-# it are taken only once `buf` is complete.
+# Run a test binary with argv `args` (args[0] is argv[0]) and check its
+# exit code.
 fn run_test_args(path: StrView, name: StrView, args: Span<StrView>, expected: i32) -> i32
     print("[test] {name} ... ")
-
-    var path_s: String = String.from(path)
-    var buf: String = string_new()
-    var starts: Vec<i64> = vec_new<i64>()
-    var i: i64 = 0
-    while i < args.len
-        starts.push(buf.len())
-        buf.push_str(args.get(i))
-        buf.push(0)
-        i += 1
-    var ptrs: Vec<*u8> = vec_new<*u8>()
-    let base: *u8 = buf.as_ptr()
-    var k: i64 = 0
-    while k < starts.len
-        ptrs.push(base + starts.get(k))
-        k += 1
-
-    let pid: i64 = sys_spawn_args(path_s.as_ptr(), ptrs.as_ptr(), args.len as i32)
-    if pid <= 0
-        print("FAIL (spawn error)\n")
-        g_failed = g_failed + 1
-        return 1
-
-    let exit_code: i64 = sys_wait(pid as i32)
-    let actual: i32 = exit_code as i32
-
-    if actual == expected
-        print("PASS (exit={actual})\n")
-        g_passed = g_passed + 1
-        return 0
-    else
-        print("FAIL (expected {expected}, got {actual})\n")
-        g_failed = g_failed + 1
-        return 1
+    report_seeded(run_program(path, args), expected)
 
 # fd isolation. init is the parent, so this runs in init
 # rather than as its own /bin test. init holds /etc/motd as fd 3;
@@ -148,18 +97,17 @@ fn fd_isolation_steps() -> i32
             sys_close(fd)
         print("(parent open: fd {fd}) ")
         return 1
-    let child: i64 = spawn_and_wait(c"/test/fd_isolation_child")
+    let child: Result<i32, Errno> = run_program("/test/fd_isolation_child", span_empty<StrView>())
     var buf: [8]u8
     let n: i64 = sys_read(fd, @buf[0], 7)
     let next: i32 = sys_open(c"/etc/motd", O_RDONLY)
     # The same child again: its fd 3 must be free, not still held by the
     # first one.
-    let again: i64 = spawn_and_wait(c"/test/fd_isolation_child")
+    let again: Result<i32, Errno> = run_program("/test/fd_isolation_child", span_empty<StrView>())
     sys_close(fd)
     if next >= 0
         sys_close(next)
-    if child != 0
-        print("(child exit {child}) ")
+    if not exited_zero(child)
         return 2
     # /etc/motd starts "Welcome"
     if n != 7 or buf[0] != 87 or buf[6] != 101
@@ -168,10 +116,20 @@ fn fd_isolation_steps() -> i32
     if next != 4
         print("(parent next open: fd {next}) ")
         return 4
-    if again != 0
-        print("(second child exit {again}) ")
+    if not exited_zero(again)
         return 5
     return 0
+
+# Whether a child ran and exited 0; anything else is printed for the log.
+fn exited_zero(outcome: Result<i32, Errno>) -> bool
+    match outcome
+        Ok(code) =>
+            if code != 0
+                print("(child exit {code}) ")
+            code == 0
+        Err(e) =>
+            print("(spawn error {e.code()}) ")
+            false
 
 # Nested spawn: init -> rzsh -> script -> command. rzsh
 # changes directory, then runs a script (`rzsh -c`) that runs /test/exitcode
@@ -181,21 +139,23 @@ fn fd_isolation_steps() -> i32
 # Then init's cwd must still be "/" (a child's cd is its own) and the child
 # is reaped exactly once. Returns 0 on PASS, else a step number.
 fn nested_spawn_steps() -> i32
-    var argv: [3]*u8
-    argv[0] = c"rzsh"
-    argv[1] = c"-c"
-    argv[2] = c"cd /etc ; rzsh -c '/test/exitcode ; exit $?' ; exit $?"
-    let pid: i64 = sys_spawn_args(c"/bin/rzsh", @argv[0], 3)
-    if pid <= 0
-        print("(spawn returned {pid}) ")
-        return 1
-    let code: i64 = sys_wait(pid as i32)
-    if code != 42
-        print("(exit {code}, want 42) ")
-        return 2
-    let again: i64 = sys_wait(pid as i32)
-    if again >= 0
-        print("(second wait returned {again}) ")
+    let argv: [3]StrView = ["rzsh", "-c", "cd /etc ; rzsh -c '/test/exitcode ; exit $?' ; exit $?"]
+    let cmd: Command = command("/bin/rzsh", @argv)
+    var child: Child
+    match cmd.spawn()
+        Ok(c) => child = c
+        Err(e) =>
+            print("(spawn error {e.code()}) ")
+            return 1
+    match child.wait()
+        Ok(code) =>
+            if code != 42
+                print("(exit {code}, want 42) ")
+                return 2
+        Err(e) =>
+            print("(wait error {e.code()}) ")
+            return 2
+    if reaped_again(child.pid())
         return 3
     var cwd: [64]u8
     let n: i64 = sys_getcwd(@cwd[0], 64)
@@ -219,15 +179,14 @@ fn run_nested_spawn_test() -> i32
     g_failed = g_failed + 1
     return 1
 
-# spawn_and_wait's result when path did not spawn.
-const SPAWN_FAILED: i64 = -1000
-
-# Spawn path and return its exit code, or SPAWN_FAILED if it didn't spawn.
-fn spawn_and_wait(path: *u8) -> i64
-    let pid: i64 = sys_spawn(path)
-    if pid <= 0
-        return SPAWN_FAILED
-    return sys_wait(pid as i32)
+# Whether the kernel lets `pid`, already collected, be waited for again:
+# each child is reaped exactly once, so true is a failure.
+fn reaped_again(pid: i32) -> bool
+    match wait_pid(pid)
+        Ok(r) =>
+            print("(second wait of {pid} gave exit {r.exit_code}) ")
+            true
+        Err(_) => false
 
 # mmap isolation. init maps MMAP_PAGES pages at a
 # kernel-chosen address A and fills them; /test/mmap_child (argv[1] = A) must
@@ -252,18 +211,16 @@ fn mmap_isolation_steps() -> i32
         *mmap_word(a + pg * 4096 + 4088) = 0x7171717100000000 as u64 + pg as u64
         pg = pg + 1
 
-    # A in decimal, NUL-terminated for the child's argv.
+    # A in decimal, the child's argv[1].
     var addr_buf: [21]u8
     let addr: StrView = fmt_i64_into(@addr_buf, a)
-    addr_buf[addr.len] = 0
-    var argv: [2]*u8
-    argv[0] = c"mmap_child"
-    argv[1] = addr.ptr
-    let pid: i64 = sys_spawn_args(c"/test/mmap_child", @argv[0], 2)
-    if pid <= 0
-        sys_munmap(p, MMAP_PAGES * 4096)
-        return 2
-    let child: i64 = sys_wait(pid as i32)
+    let argv: [2]StrView = ["mmap_child", addr]
+    var child: i32 = 0
+    match run_program("/test/mmap_child", @argv)
+        Ok(code) => child = code
+        Err(_) =>
+            sys_munmap(p, MMAP_PAGES * 4096)
+            return 2
 
     pg = 0
     var intact: bool = true
@@ -276,7 +233,7 @@ fn mmap_isolation_steps() -> i32
     let unmapped: i32 = sys_munmap(p, MMAP_PAGES * 4096)
     if child != 0
         print("(child exit {child}) ")
-        return 10 + child as i32
+        return 10 + child
     if not intact
         print("(init's pages changed while the child ran) ")
         return 3
@@ -305,26 +262,35 @@ fn spawn_fail_pid_steps() -> i32
     if before != 1
         print("(pid before: {before}) ")
         return 1
-    let rc: i64 = sys_spawn(c"/etc/motd")
+    let bare: Command = command("/etc/motd", span_empty<StrView>())
+    let started: bool = spawn_started(@bare)
     let after: i32 = sys_getpid()
-    if rc >= 0
-        print("(spawn of a non-ELF returned {rc}) ")
+    if started
+        print("(spawn of a non-ELF started) ")
         return 2
     if after != 1
         print("(pid after failed spawn: {after}) ")
         return 3
-    var argv: [2]*u8
-    argv[0] = c"motd"
-    argv[1] = c"x"
-    let rc_args: i64 = sys_spawn_args(c"/etc/motd", @argv[0], 2)
+    let argv: [2]StrView = ["motd", "x"]
+    let with_args: Command = command("/etc/motd", @argv)
+    let started_args: bool = spawn_started(@with_args)
     let after_args: i32 = sys_getpid()
-    if rc_args >= 0
-        print("(spawn_args of a non-ELF returned {rc_args}) ")
+    if started_args
+        print("(spawn of a non-ELF with args started) ")
         return 4
     if after_args != 1
         print("(pid after failed spawn_args: {after_args}) ")
         return 5
     return 0
+
+# Whether `cmd` started a child; one that did is stopped and collected.
+fn spawn_started(cmd: @Command) -> bool
+    match cmd.spawn()
+        Ok(c) =>
+            var stray: Child = c
+            stray.stop()
+            true
+        Err(_) => false
 
 fn run_spawn_fail_pid_test() -> i32
     print("[test] spawn_fail_pid ... ")
@@ -346,31 +312,37 @@ fn run_spawn_fail_pid_test() -> i32
 # can't if the first one runs to its end before the second starts.
 # Returns 0 on PASS, else a step number.
 fn preempt_steps() -> i32
-    var argv_a: [2]*u8
-    argv_a[0] = c"busy"
-    argv_a[1] = c"A"
-    var argv_b: [2]*u8
-    argv_b[0] = c"busy"
-    argv_b[1] = c"B"
-    let a: i64 = sys_spawn_bg(c"/test/busy", @argv_a[0], 2)
-    if a <= 0
-        print("(spawn_bg A returned {a}) ")
-        return 1
-    let b: i64 = sys_spawn_bg(c"/test/busy", @argv_b[0], 2)
-    if b <= 0 or b == a
-        print("(spawn_bg B returned {b}) ")
-        sys_wait(a as i32)
+    let argv_a: [2]StrView = ["busy", "A"]
+    let argv_b: [2]StrView = ["busy", "B"]
+    let cmd_a: Command = command("/test/busy", @argv_a)
+    let cmd_b: Command = command("/test/busy", @argv_b)
+    var a: Child
+    match cmd_a.spawn()
+        Ok(c) => a = c
+        Err(e) =>
+            print("(spawn A error {e.code()}) ")
+            return 1
+    var b: Child
+    match cmd_b.spawn()
+        Ok(c) => b = c
+        Err(e) =>
+            print("(spawn B error {e.code()}) ")
+            a.stop()
+            return 2
+    if b.pid() == a.pid()
+        a.stop()
         return 2
     # init still runs while both children do: getpid answers at once.
     if sys_getpid() != 1
+        a.stop()
+        b.stop()
         return 3
-    let code_a: i64 = sys_wait(a as i32)
-    let code_b: i64 = sys_wait(b as i32)
+    let code_a: i32 = a.wait().unwrap_or(-1)
+    let code_b: i32 = b.wait().unwrap_or(-1)
     if code_a != 0 or code_b != 0
         print("(exit codes {code_a}, {code_b}) ")
         return 4
-    # each is reaped exactly once
-    if sys_wait(a as i32) >= 0 or sys_wait(b as i32) >= 0
+    if reaped_again(a.pid()) or reaped_again(b.pid())
         return 5
     return 0
 
@@ -518,17 +490,16 @@ fn run_tier1_tests() -> i32
     g_passed = 0
     g_failed = 0
 
-    # First, while init is still pid 1 with no child waiting to be reaped.
-    run_spawn_fail_pid_test()
-
-    # Before any run_test/run_test_args call: each builds
-    # its owned, NUL-terminated path/argv through String/Vec, so the first
-    # one refills init's allocator bins via mmap. mmap_isolation_steps reads
+    # Before any spawn: each builds its argv on the heap, so the first one
+    # refills init's allocator bins via mmap. mmap_isolation_steps reads
     # its own first kernel-chosen mmap as "init's first ever" (the address a
     # freshly spawned child's first mmap must also land at); run it before
     # that allocator mmap claims the slot instead, or the comparison is
     # against a heap-growth mapping, not USER_MMAP_START.
     run_mmap_isolation_test()
+
+    # Next, while init has no child waiting to be reaped.
+    run_spawn_fail_pid_test()
 
     # Basic tests - no arguments needed
     run_test("/test/hello",       "hello",       0)
@@ -549,6 +520,7 @@ fn run_tier1_tests() -> i32
     # and no O_TRUNC leaves the file, and a child killed between its O_TRUNC
     # open and its write leaves the old bytes. On /tmp and /var.
     run_test("/test/write_empty_test", "write_empty_test", 0)
+    run_test("/test/process_spawn_test", "process_spawn_test", 0)
     # stat/fstat's size, mtime and mode, and open(O_CREAT)'s mode, through
     # ritzlib's portable stat and Fd.stat. On /tmp and /var.
     run_test("/test/stat_test", "stat_test", 0)
