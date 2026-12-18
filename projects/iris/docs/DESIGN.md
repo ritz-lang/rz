@@ -676,10 +676,12 @@ call's type parameter is not yet inferred from the expected type.
 
 The runner on a prismd surface through `DisplayPort` is prism's
 `apphost/run.ritz`: it lays an app out at each size prismd configures,
-turns keys into messages, renders the images the app's image nodes index,
-and commits only frames that changed. The client `DisplayEvent` carries
-keys but no pointer events yet, so `on_click` and `on_press` are reached
-only from tests until it does. The greeter (I5) is the QEMU boot that maps
+turns keys into messages and the left button's press and release into
+`on_press` and `on_click`, lights the node under the pointer in the theme's
+`Surface.Hovered` fill as the pointer moves (repainting only the node it
+left and the node it reached), renders the images the app's image nodes
+index, and commits only frames that changed. `TestUi.move_to` hovers as
+the pointer would. The greeter (I5) is the QEMU boot that maps
 an Iris surface: the `mode=prism-v2` stage of `test_prism_boot.sh`.
 
 `iris.core`'s layout node is `LayoutNode`, so that it and `iris.ui`'s `Node<M>`
