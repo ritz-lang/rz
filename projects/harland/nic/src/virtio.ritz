@@ -32,7 +32,13 @@ import driver_abi.dma { DMA_ALLOC_MAX }
 import driver_abi.link { NetInfo, NETDEV_TYPE_VIRTIO, ETH_HEADER_LEN }
 import virtio_abi.features { VIRTIO_F_VERSION_1, VIRTIO_F_ACCESS_PLATFORM, virtio_driver_features, virtio_features_lo, virtio_features_hi, virtio_features_join }
 import virtio_abi.virtq { TX_SLOTS_MAX }
-import virtio_abi.virtq { Virtqueue, VringDesc, VringAvail, VringUsedElem, TxSlots, VIRTQ_MAX_SIZE, VRING_DESC_F_WRITE, VRING_DESC_F_NEXT, virtq_ring_bytes, virtq_init, virtq_desc_phys, virtq_avail_phys, virtq_used_phys, vq_alloc_desc, vq_free_desc, vq_get_desc, vq_submit, vq_get_used, vq_peek_used, tx_slots_init, tx_slots_take, tx_slots_post, tx_slots_release, vq_reclaim_tx }
+import virtio_abi.virtq {
+    Virtqueue, VringDesc, VringAvail, VringUsedElem, TxSlots, VIRTQ_MAX_SIZE,
+    VRING_DESC_F_WRITE, VRING_DESC_F_NEXT, virtq_ring_bytes, virtq_init, virtq_desc_phys,
+    virtq_avail_phys, virtq_used_phys, vq_alloc_desc, vq_free_desc, vq_get_desc, vq_submit,
+    vq_get_used, vq_get_used_len, vq_peek_used, vq_used_count, tx_slots_init, tx_slots_take,
+    tx_slots_post, tx_slots_release, vq_reclaim_tx,
+}
 import netstack.checksum { inet_finish }
 import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, DmaRun, MacAddr, ipv6_all_nodes_mac }
 import nic.rss { Steering, SteerError, RSS_KEY_LEN, RSS_TABLE_LEN }
@@ -51,6 +57,11 @@ import ritzlib.span
 # modern devices only, so it is 12 in practice; both are handled.
 pub const VNET_HDR_LEGACY: u32 = 10
 pub const VNET_HDR_V1: u32 = 12
+# The header's little-endian u16 fields past flags and gso_type: hdr_len,
+# gso_size, and num_buffers in the last two bytes of the 12-byte header.
+const VNET_HDR_HDR_LEN: i64 = 2
+const VNET_HDR_GSO_SIZE: i64 = 4
+const VNET_HDR_NUM_BUFFERS: i64 = 10
 
 pub fn vnet_hdr_len(version_1: bool) -> u32
     if version_1
@@ -303,6 +314,16 @@ pub const NET_CFG_RSS_LEN: u32 = 24
 pub const VIRTIO_NET_F_CSUM: u64 = 1
 # Bit 1: the device may set DATA_VALID on a received checksum it checked.
 pub const VIRTIO_NET_F_GUEST_CSUM: u64 = 2
+# Bit 7: the guest accepts one coalesced IPv4 TCP frame (GUEST_TSO4), up
+# to a whole IPv4 datagram. One RX buffer is 32768 bytes, so it is taken
+# only together with MRG_RXBUF (virtio 1.1 section 5.1.6.3.1).
+pub const VIRTIO_NET_F_GUEST_TSO4: u64 = 0x80
+# Bit 11: the device accepts one IPv4 TCP frame and splits it (HOST_TSO4).
+# It is only meaningful together with CSUM.
+pub const VIRTIO_NET_F_HOST_TSO4: u64 = 0x800
+# Bit 15: the device may spread one received frame over several RX
+# buffers, naming how many in the header's num_buffers (MRG_RXBUF).
+pub const VIRTIO_NET_F_MRG_RXBUF: u64 = 0x8000
 const VIRTIO_NET_F_MTU: u64 = 0x8
 const VIRTIO_NET_F_MAC: u64 = 0x20
 const VIRTIO_NET_F_STATUS: u64 = 0x10000
@@ -332,9 +353,39 @@ const VIRTIO_NET_OK: u8 = 0
 pub const STEER_PAIRS: u16 = 2
 const GRANTED_PAIR: u16 = 1
 
-# virtio-net header flags (virtio 1.1 section 5.1.6).
+# virtio-net header flags and GSO types (virtio 1.1 section 5.1.6).
 pub const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1
 pub const VIRTIO_NET_HDR_F_DATA_VALID: u8 = 2
+pub const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1
+
+# TCP payload bytes one TSO frame may carry: sixteen 1460-byte segments.
+# The virtio, Ethernet, IPv4 and a full TCP header still fit VNET_BUF_SIZE.
+pub const TSO_PAYLOAD_MAX: i64 = 16 * 1460
+
+# The feature bits this driver asks any virtio-net device for; negotiate
+# adds the steering features when netd asks and the device can steer.
+pub fn virtio_net_wanted_features() -> u64
+    VIRTIO_F_ACCESS_PLATFORM | VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS |
+        VIRTIO_NET_F_MTU | VIRTIO_NET_F_CSUM | VIRTIO_NET_F_GUEST_CSUM |
+        VIRTIO_NET_F_GUEST_TSO4 | VIRTIO_NET_F_HOST_TSO4 | VIRTIO_NET_F_MRG_RXBUF
+
+# The features this driver accepts of those a device `offered`: the
+# `wanted` ones, less GUEST_TSO4 when MRG_RXBUF is not among them.
+pub fn virtio_net_accepted_features(offered: u64, wanted: u64) -> u64
+    let accepted: u64 = virtio_driver_features(offered, wanted)
+    if (accepted & VIRTIO_NET_F_MRG_RXBUF) == 0
+        return accepted & (0xFFFF_FFFF_FFFF_FFFF ^ VIRTIO_NET_F_GUEST_TSO4)
+    accepted
+
+# The largest frame one RX completion delivers: the 65562-byte buffer
+# virtio 1.1 section 5.1.6.3.1 asks for under GUEST_TSO4, less its
+# 12-byte header.
+pub const RX_MERGE_MAX: i64 = 65562 - VNET_HDR_V1 as i64
+# The RX buffers RX_MERGE_MAX spans at most.
+const RX_MERGE_BUFFERS: u16 = 3
+# The token of a frame in the merge buffer: its descriptor (0xFFFF) is
+# past any queue, so it names no RX buffer to repost.
+const MERGE_TOKEN: u32 = 0xFFFF_FFFF
 
 # Pair p's queues are 2p (RX) and 2p + 1 (TX); the control queue follows
 # the last pair the device has.
@@ -465,8 +516,8 @@ pub const CTRL_BUF_BYTES: u64 = 4096
 
 # Everything the owner of a granted pair needs to drive it: the pair's
 # runs (mapped at the same addresses in the owner), which pair it is, each
-# queue's size, each doorbell's offset in the notify window, and whether
-# the device finishes a TCP checksum.
+# queue's size, each doorbell's offset in the notify window, and the
+# offloads the device was brought up with.
 pub struct PairGrant
     dma: VirtioDma
     pair: u16
@@ -475,6 +526,8 @@ pub struct PairGrant
     rx_notify: u64
     tx_notify: u64
     csum_offload: bool
+    tso: bool
+    mergeable: bool
 
 # One RX and TX queue pair and its buffer pools. RX descriptors are
 # allocated once, one per RX buffer, and reposted as they are released; TX
@@ -488,6 +541,8 @@ pub struct VirtioPair
     tx_slots: TxSlots
     hdr: u32
     csum_offload: bool               # the device finishes a TCP checksum (VIRTIO_NET_F_CSUM)
+    tso: bool                        # the device segments a TSO frame (CSUM and HOST_TSO4)
+    mergeable: bool                  # a frame may span RX buffers (VIRTIO_NET_F_MRG_RXBUF)
     # Each queue's doorbell: notify + queue_notify_off * notify_multiplier,
     # 0 with no registers (host tests).
     rx_doorbell: u64
@@ -507,6 +562,11 @@ pub struct VirtioPair
     # evidence of DMA into a granted page.
     first_rx_iova: u64
     first_rx_len: u32
+    # A frame the device spread over several RX buffers (MRG_RXBUF),
+    # copied whole so the stack sees one run of bytes. Its buffers go back
+    # to the device at once; `merge_out` holds it until its rx_release.
+    merge: [RX_MERGE_MAX]u8
+    merge_out: bool
 
 # A token names a descriptor and the buffer posted on it.
 fn token_of(d: u16, b: u32) -> u32
@@ -537,6 +597,8 @@ impl VirtioPair
             self.tx_held[b] = false
         self.hdr = vnet_hdr_len(true)
         self.csum_offload = false
+        self.tso = false
+        self.mergeable = false
         self.rx_doorbell = 0
         self.tx_doorbell = 0
         self.rx_due = false
@@ -547,6 +609,7 @@ impl VirtioPair
         self.tx_refused = 0
         self.first_rx_iova = 0
         self.first_rx_len = 0
+        self.merge_out = false
         var b: u32 = 0
         while b < self.rx_pool.count
             let d: i32 = vq_alloc_desc(@self.rx)
@@ -561,8 +624,19 @@ impl VirtioPair
     pub fn adopt(self: @&VirtioPair, g: PairGrant, notify: u64)
         self.layout(g.dma, g.pair, g.rx_num, g.tx_num)
         self.csum_offload = g.csum_offload
+        self.tso = g.tso
+        self.mergeable = g.mergeable
         self.rx_doorbell = notify + g.rx_notify
         self.tx_doorbell = notify + g.tx_notify
+
+    # The offloads the `accepted` features give: the device finishes a TCP
+    # checksum (CSUM), segments a TSO frame (CSUM and HOST_TSO4), and may
+    # spread a frame over RX buffers (MRG_RXBUF).
+    pub fn offload(self: @&VirtioPair, accepted: u64)
+        let tso: u64 = VIRTIO_NET_F_CSUM | VIRTIO_NET_F_HOST_TSO4
+        self.csum_offload = (accepted & VIRTIO_NET_F_CSUM) != 0
+        self.tso = (accepted & tso) == tso
+        self.mergeable = (accepted & VIRTIO_NET_F_MRG_RXBUF) != 0
 
     # Give RX buffer `b` to the device on descriptor `d`.
     fn rx_post(self: @&VirtioPair, d: u16, b: u32)
@@ -582,25 +656,44 @@ impl VirtioPair
 
     # The next completed RX buffer's frame, header stripped, in the buffer.
     # A completion with no frame (RxBad) is counted and its buffer reposted
-    # at once; one whose id or address names no buffer is dropped. The
-    # caller has fenced since the device stored the used idx.
+    # at once; one whose id or address names no buffer is dropped. A frame
+    # over several buffers (rx_parts) waits on the used ring until all of
+    # them are there and the merge buffer is free, then is copied into it.
+    # The caller has fenced since the device stored the used idx.
     fn rx_one(self: @&VirtioPair) -> Option<RxFrame>
         while true
             let elem: VringUsedElem = match vq_peek_used(@self.rx)
                 Some(e) => e
                 None => return None
-            vq_get_used(@self.rx)
             if elem.id >= self.rx.num as u32
                 # Names no descriptor: nothing to repost.
+                vq_get_used(@self.rx)
                 self.rx_dropped = self.rx_dropped + 1
                 continue
             let d: u16 = elem.id as u16
             let b: u32 = match pool_index_of(self.rx_pool, vq_get_desc(@self.rx, d).addr)
                 Some(x) => x
                 None =>
+                    vq_get_used(@self.rx)
                     self.rx_dropped = self.rx_dropped + 1
                     continue
             let raw: [u8] = pool_buf(self.rx_pool, b)
+            let parts: u16 = self.rx_parts(raw, elem.len)
+            if parts > 1
+                if parts <= RX_MERGE_BUFFERS
+                    if self.merge_out or vq_used_count(@self.rx) < parts
+                        return None
+                vq_get_used(@self.rx)
+                var merged: Option<RxFrame> = None
+                if parts <= RX_MERGE_BUFFERS
+                    merged = self.rx_merge(raw, elem.len, parts)
+                self.rx_post(d, b)
+                match merged
+                    Some(f) => return Some(f)
+                    None =>
+                        self.rx_dropped = self.rx_dropped + 1
+                        continue
+            vq_get_used(@self.rx)
             match rx_frame(raw, elem.len, self.hdr)
                 Ok(frame) =>
                     if self.first_rx_len == 0
@@ -612,9 +705,64 @@ impl VirtioPair
                     self.rx_dropped = self.rx_dropped + 1
                     self.rx_post(d, b)
 
+    # How many RX buffers the frame whose header is in `raw` spans: the
+    # header's num_buffers under MRG_RXBUF, else one. Zero counts as one.
+    fn rx_parts(self: @VirtioPair, raw: [u8], used_len: u32) -> u16
+        if not self.mergeable or self.hdr < VNET_HDR_V1 or used_len < VNET_HDR_V1
+            return 1
+        let n: u16 = endian_read_u16_le(raw, VNET_HDR_NUM_BUFFERS)
+        if n == 0
+            return 1
+        n
+
+    # Copy the frame that starts in `raw` (its header and `used_len` bytes)
+    # and runs on over the next `parts - 1` used buffers into the merge
+    # buffer. Each of those buffers is reposted here; the caller reposts
+    # the first. None when a buffer names none of the pool, says it holds
+    # more than it can, or the frame is longer than RX_MERGE_MAX.
+    fn rx_merge(self: @&VirtioPair, raw: [u8], used_len: u32, parts: u16) -> Option<RxFrame>
+        let merge: [u8] = @self.merge
+        var at: i64 = 0
+        var whole: bool = true
+        match rx_frame(raw, used_len, self.hdr)
+            Ok(head) =>
+                merge[0..head.len].copy_from(head)
+                at = head.len
+            Err(_) => whole = false
+        for _ in 1..parts as i64
+            let id: i32 = vq_get_used(@self.rx)
+            let len: i64 = vq_get_used_len(@self.rx) as i64
+            match self.rx_buffer_of(id)
+                Some(bk) =>
+                    let part: [u8] = pool_buf(self.rx_pool, bk)
+                    if whole and len <= part.len and at + len <= merge.len
+                        merge[at..at + len].copy_from(part[0..len])
+                        at += len
+                    else
+                        whole = false
+                    self.rx_post(id as u16, bk)
+                None => whole = false
+        if not whole
+            return None
+        let frame: [u8] = merge[0..at]
+        self.merge_out = true
+        let trust: bool = rx_l4_csum(raw, self.hdr, frame)
+        Some(RxFrame { bytes: frame, token: MERGE_TOKEN, csum_ok: trust })
+
+    # The pool buffer used descriptor `id` was posted with, or None for an
+    # id past the queue or a descriptor naming no buffer.
+    fn rx_buffer_of(self: @VirtioPair, id: i32) -> Option<u32>
+        if id < 0 or id >= self.rx.num as i32
+            return None
+        pool_index_of(self.rx_pool, vq_get_desc(@self.rx, id as u16).addr)
+
     # Repost the frame's buffer on its descriptor; the next kick tells the
-    # device. A token that names no buffer is ignored.
+    # device. The merge buffer is free again instead. A token that names no
+    # buffer is ignored.
     fn rx_repost(self: @&VirtioPair, f: RxFrame)
+        if f.token == MERGE_TOKEN
+            self.merge_out = false
+            return
         let d: u16 = token_desc(f.token)
         let b: u32 = token_buf(f.token)
         if d >= self.rx.num or b >= self.rx_pool.count
@@ -641,7 +789,7 @@ impl VirtioPair
             self.tx_refused = self.tx_refused + 1
             self.tx_unsent(d)
             return
-        vnet_hdr_store(buf[0..self.hdr as i64], f.csum_start, f.csum_off)
+        vnet_hdr_store(buf[0..self.hdr as i64], f.csum_start, f.csum_off, f.gso_size, f.hdr_len)
         let desc: *VringDesc = vq_get_desc(@self.tx, d)
         desc.addr = pool_buf_iova(self.tx_pool, b)
         desc.len = self.hdr + f.bytes.len as u32
@@ -740,6 +888,13 @@ impl Queue for VirtioPair
     # leave a TCP checksum as a pseudo-header sum on a jumbo frame.
     fn tx_csum_offload(self: @VirtioPair) -> bool
         self.csum_offload
+
+    # Payload bytes of one TSO frame when the device segments one; else 0,
+    # and the stack sends one segment.
+    fn tx_tso_bytes(self: @VirtioPair) -> i64
+        if self.tso
+            return TSO_PAYLOAD_MAX
+        0
 
     # No interrupt on a used buffer of either queue (a hint the device may
     # ignore: a stray one is a wake that finds nothing). The config vector
@@ -1014,7 +1169,7 @@ impl VirtioNic
         let accepted: u64 = self.features
         self.layout(dma, rx_num, tx_num, virtio_link_info(mac, true, self.mtu))
         self.features = accepted
-        self.q.csum_offload = (accepted & VIRTIO_NET_F_CSUM) != 0
+        self.q.offload(accepted)
         self.q.rx_doorbell = program_queue(r, @self.q.rx, Some(msix.rx))?
         self.q.tx_doorbell = program_queue(r, @self.q.tx, Some(msix.tx))?
         var pairs: u16 = 1
@@ -1118,6 +1273,8 @@ impl VirtioNic
             rx_notify: rings.rx_notify,
             tx_notify: rings.tx_notify,
             csum_offload: self.q.csum_offload,
+            tso: self.q.tso,
+            mergeable: self.q.mergeable,
         })
 
     # True when the device was brought up steering, with pair 1 to grant.
@@ -1159,6 +1316,9 @@ impl Queue for VirtioNic
     fn tx_csum_offload(self: @VirtioNic) -> bool
         self.q.tx_csum_offload()
 
+    fn tx_tso_bytes(self: @VirtioNic) -> i64
+        self.q.tx_tso_bytes()
+
     fn irq_mask(self: @&VirtioNic)
         self.q.irq_mask()
 
@@ -1182,12 +1342,17 @@ impl NicControl for VirtioNic
     fn leave_multicast(self: @&VirtioNic, mac: MacAddr)
         self.mc_leaves = self.mc_leaves + 1
 
-# A zero virtio-net header, or NEEDS_CSUM when `csum_start` is not zero.
-# The two little-endian fields are csum_start and csum_offset. GSO stays
-# off. A header shorter than the csum fields is left zero.
-fn vnet_hdr_store(hdr: [u8], csum_start: u16, csum_off: u16)
+# A zero virtio-net header, NEEDS_CSUM when `csum_start` is not zero, and
+# GSO_TCPV4 when `gso_size` is not zero. csum_start, csum_offset, hdr_len
+# and gso_size are little-endian. A header shorter than a field is left
+# without that field. gso_size 0 leaves the GSO bytes zero.
+fn vnet_hdr_store(hdr: [u8], csum_start: u16, csum_off: u16, gso_size: u16, hdr_len: u16)
     for i in 0..hdr.len
         hdr[i] = 0
+    if gso_size != 0 and hdr.len >= 12
+        hdr[1] = VIRTIO_NET_HDR_GSO_TCPV4
+        endian_write_u16_le(hdr, VNET_HDR_HDR_LEN, hdr_len)
+        endian_write_u16_le(hdr, VNET_HDR_GSO_SIZE, gso_size)
     if csum_start == 0 or hdr.len < 10
         return
     hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM
@@ -1216,8 +1381,6 @@ fn rx_l4_csum(raw: [u8], hdr: u32, frame: [u8]) -> bool
 # Bring-up steps
 # ============================================================================
 
-const BASE_FEATURES: u64 = VIRTIO_F_ACCESS_PLATFORM | VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MTU | VIRTIO_NET_F_CSUM | VIRTIO_NET_F_GUEST_CSUM
-
 # Reset, then negotiate; the steering features too when `steer` and the
 # device can steer what nic.rss asks. Returns the accepted features.
 fn negotiate(r: VirtioRegs, steer: bool) -> Result<u64, VirtioUpError>
@@ -1234,10 +1397,10 @@ fn negotiate(r: VirtioRegs, steer: bool) -> Result<u64, VirtioUpError>
     wr32(r.common + COMMON_DEVICE_FEATURE_SELECT, 1)
     let hi: u32 = rd32(r.common + COMMON_DEVICE_FEATURE)
     let offered: u64 = virtio_features_join(lo, hi)
-    var wanted: u64 = BASE_FEATURES
+    var wanted: u64 = virtio_net_wanted_features()
     if steer and can_steer(r, offered)
         wanted = wanted | STEERING_FEATURES
-    let accepted: u64 = virtio_driver_features(offered, wanted)
+    let accepted: u64 = virtio_net_accepted_features(offered, wanted)
     let required: u64 = VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM | VIRTIO_NET_F_MAC
     if (accepted & required) != required
         add_status(r, STATUS_FAILED)
@@ -1326,8 +1489,8 @@ pub struct QueueLease
 
 # The record, little-endian: the rings' and then each pool's runs as
 # (virt, iova) u64 pairs; rx_notify, tx_notify, notify and notify_len
-# (u64); pair, rx_num and tx_num (u16); csum_offload (u8, 0 or 1); one
-# zero byte.
+# (u64); pair, rx_num and tx_num (u16); the offload flags (u8, GRANT_*);
+# one zero byte.
 pub const RECORD_RUNS: i64 = 2 + 2 * POOL_RUNS
 const RECORD_RUN_BYTES: i64 = 16
 const RECORD_RX_NOTIFY_AT: i64 = RECORD_RUNS * RECORD_RUN_BYTES
@@ -1340,6 +1503,13 @@ const RECORD_TX_NUM_AT: i64 = RECORD_RX_NUM_AT + 2
 const RECORD_FLAG_AT: i64 = RECORD_TX_NUM_AT + 2
 const RECORD_PAD_AT: i64 = RECORD_FLAG_AT + 1
 pub const GRANT_RECORD_LEN: i64 = RECORD_PAD_AT + 1
+
+# The offload flags' bits. TSO is never granted without CSUM: the device
+# segments only a frame whose checksum it finishes.
+const GRANT_CSUM: u8 = 1
+const GRANT_TSO: u8 = 2
+const GRANT_MERGEABLE: u8 = 4
+const GRANT_FLAGS: u8 = GRANT_CSUM | GRANT_TSO | GRANT_MERGEABLE
 
 # The first address past user space (x86-64's lower canonical half). A
 # notify window in a lease lies wholly below it.
@@ -1372,8 +1542,14 @@ pub fn grant_record(lease: QueueLease) -> [GRANT_RECORD_LEN]u8
     endian_write_u16_le(b, RECORD_PAIR_AT, lease.grant.pair)
     endian_write_u16_le(b, RECORD_RX_NUM_AT, lease.grant.rx_num)
     endian_write_u16_le(b, RECORD_TX_NUM_AT, lease.grant.tx_num)
+    var flags: u8 = 0
     if lease.grant.csum_offload
-        b[RECORD_FLAG_AT] = 1
+        flags = flags | GRANT_CSUM
+    if lease.grant.tso
+        flags = flags | GRANT_TSO
+    if lease.grant.mergeable
+        flags = flags | GRANT_MERGEABLE
+    b[RECORD_FLAG_AT] = flags
     out
 
 # True when a doorbell at `off` lies wholly inside a notify window of
@@ -1383,22 +1559,27 @@ fn doorbell_fits(off: u64, window: u64) -> bool
 
 # The lease a record names, or None for one this driver would not lay out:
 # the wrong length, a pair other than GRANTED_PAIR, a queue of 0
-# descriptors or more than VIRTQ_MAX_SIZE, a flag byte other than 0 or 1,
-# the last byte set, or a notify window that leaves user space or holds
-# neither doorbell. The record comes from another process: every field
-# that later becomes an address is bounded here.
+# descriptors or more than VIRTQ_MAX_SIZE, a flag byte with a bit past
+# GRANT_FLAGS or TSO without CSUM, the last byte set, or a notify window
+# that leaves user space or holds neither doorbell. The record comes from
+# another process: every field that later becomes an address is bounded
+# here.
 pub fn lease_of(b: [u8]) -> Option<QueueLease>
     if b.len != GRANT_RECORD_LEN
         return None
     let pair: u16 = endian_read_u16_le(b, RECORD_PAIR_AT)
     let rx_num: u16 = endian_read_u16_le(b, RECORD_RX_NUM_AT)
     let tx_num: u16 = endian_read_u16_le(b, RECORD_TX_NUM_AT)
-    let flag: u8 = b[RECORD_FLAG_AT]
+    let flags: u8 = b[RECORD_FLAG_AT]
     if pair != GRANTED_PAIR or rx_num == 0 or tx_num == 0
         return None
     if rx_num > VIRTQ_MAX_SIZE or tx_num > VIRTQ_MAX_SIZE
         return None
-    if flag > 1 or b[RECORD_PAD_AT] != 0
+    if (flags & GRANT_FLAGS) != flags or b[RECORD_PAD_AT] != 0
+        return None
+    let csum: bool = (flags & GRANT_CSUM) != 0
+    let tso: bool = (flags & GRANT_TSO) != 0
+    if tso and not csum
         return None
     let rx_notify: u64 = endian_read_u64_le(b, RECORD_RX_NOTIFY_AT)
     let tx_notify: u64 = endian_read_u64_le(b, RECORD_TX_NOTIFY_AT)
@@ -1427,6 +1608,8 @@ pub fn lease_of(b: [u8]) -> Option<QueueLease>
         tx_num: tx_num,
         rx_notify: rx_notify,
         tx_notify: tx_notify,
-        csum_offload: flag == 1,
+        csum_offload: csum,
+        tso: tso,
+        mergeable: (flags & GRANT_MERGEABLE) != 0,
     }
     Some(QueueLease { grant: grant, notify: notify, notify_len: notify_len })

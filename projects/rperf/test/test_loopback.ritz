@@ -1,12 +1,14 @@
 # The shipped Linux binary: a real listen, a real connect, a fixed -n.
 import ritzlib.fs { path_exists }
-import ritzlib.gvec { Vec }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { Socket, socket_tcp }
 import ritzlib.option { Option }
 import ritzlib.process { Process, spawn }
-import ritzlib.span { span_empty, span_from_ptr }
+import ritzlib.span { Span, span_empty, span_from_ptr }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { exec_capture }
+import ritzlib.time { sleep_ms }
 
 # The Linux build: the package link, or the debug build when there is none.
 fn our_bin() -> StrView
@@ -139,4 +141,89 @@ fn test_loopback_both_ends_report_the_byte_count() -> i32
             stop(@&server)
             assert false, "the client runs"
             pass
+    0
+
+# Bytes in the slow reply, and how long the peer waits before echoing them.
+const SLOW_REPLY_BYTES: i64 = 64
+const SLOW_REPLY_MS: i64 = 3000
+
+# Read `n` bytes from `sock`. False when the peer closes or the read fails.
+fn take_n(sock: @&Socket, buf: @&Vec<u8>, n: i64) -> bool
+    buf.clear()
+    while buf.len() < n
+        match sock.recv_into(buf, n - buf.len())
+            Ok(got) =>
+                if got == 0
+                    return false
+            Err(_) => return false
+    true
+
+# A reply that arrives after a few seconds still counts. The exchange wait
+# has to cover that delay; the run then reports the sample.
+[[test]]
+fn test_tcp_rr_completes_when_the_reply_takes_three_seconds() -> i32
+    var listener: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a tcp socket opens"
+            return 1
+    match listener.set_reuseaddr()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "reuseaddr"
+            return 1
+    match listener.bind("127.0.0.1", 0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "bind"
+            return 1
+    match listener.listen(1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "listen"
+            return 1
+    let port: i32 = match listener.local_port()
+        Ok(p) => p
+        Err(_) =>
+            assert false, "the bound port"
+            return 1
+    var port_buf: String = string_new()
+    port_buf.push_i64(port as i64)
+    var size_buf: String = string_new()
+    size_buf.push_i64(SLOW_REPLY_BYTES)
+    var client_args: [10]StrView = [
+        "-c", "127.0.0.1", "-p", "", "--rr", "tcp", "--size", "", "--duration", "1",
+    ]
+    client_args[3] = port_buf.as_view()
+    client_args[7] = size_buf.as_view()
+    var client: Process = match spawn(our_bin(), span_from_ptr<StrView>(@client_args[0], 10))
+        Ok(child) => child
+        Err(_) =>
+            assert false, "the client starts"
+            return 1
+    var conn: Socket = match listener.accept()
+        Ok(s) => s
+        Err(_) =>
+            stop(@&client)
+            assert false, "the client connects"
+            return 1
+    sleep_ms(SLOW_REPLY_MS)
+    var inbox: Vec<u8> = vec_new<u8>()
+    if not take_n(@&conn, @&inbox, SLOW_REPLY_BYTES)
+        stop(@&client)
+        assert false, "the request arrives"
+        return 1
+    let echoed: Span<u8> = span_from_ptr<u8>(inbox.get_ptr(0), inbox.len())
+    match conn.send_all(echoed)
+        Ok(_) => pass
+        Err(_) => pass
+    let out: Vec<u8> = client.read_stdout_all()
+    match client.wait()
+        Ok(done) =>
+            assert done.exit_code == 0, "a three-second reply still completes"
+        Err(_) =>
+            assert false, "the client is reaped"
+            pass
+    let text: StrView = out.as_view()
+    assert text.find("rperf: rr tcp") < text.len, "the client reports the exchange"
     0
