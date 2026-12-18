@@ -31,7 +31,7 @@ def test_mkinitramfs_ships_every_suite_manifest(tmp_path):
         capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stdout + r.stderr
     manifests = sorted(SUITES.glob("*.suite"))
-    assert [m.stem for m in manifests] == ["core", "smoke"]
+    assert [m.stem for m in manifests] == ["core", "crash", "smoke"]
     with tarfile.open(out) as tar:
         names = tar.getnames()
         for m in manifests:

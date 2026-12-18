@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Split a boot-suite boot's serial log into one result per test.
+"""Boot suites on the host: boot, split the serial log into one result per
+test, reboot past a test that killed the guest, rerun each failure alone.
 
 A `mode=test suite=A,B` boot runs each suite in turn
 (projects/indium/src/boot_suite.ritz), and init frames every test on lines
@@ -12,34 +13,70 @@ of their own:
     SUITE <suite> ERROR <why the manifest was refused>
     SUITE <suite> DONE
 
-tools/boot_suite.sh boots once and hands the log here:
+tools/boot_suite.sh builds the boot volume and hands QEMU's command line to
 
-    boot_suite.py split LOG --suites A,B [--expect-fail SUITE/TEST ...] [--out DIR]
+    boot_suite.py run --suites A,B --cmdline FILE [--expect-fail S/T ...]
+                      [--expect-crash S/T ...] [--out DIR] -- QEMU ARGS...
 
-prints one line per test and the boot's overhead, writes DIR/<suite>.<test>.log
-(each test's excerpt) and DIR/suite-results.tsv, the rows ci_local.py reports
-as a step each, and exits 1 when any test or suite did not do what it should.
-An --expect-fail test must FAIL: the smoke suite's deliberate failure pins
-the splitter.
+which runs the suites like this:
 
-Before the boot, it plans the boot's share of the suites:
+1. Order. Tests run in the order the `suite=` list and each manifest give,
+   the same order every boot; nothing is shuffled or sorted.
+2. Reset between tests (init, projects/indium/src/init_suite.ritz): each
+   test starts with an empty /tmp, cwd /, and no process of the test before
+   it left running (a test still running at its timeout is killed and
+   reaped). Nothing else is reset: a held port, a full disk or a hung
+   service outlives its test. Step 4 is how that is caught.
+3. Reboot and resume. The serial log is watched (watch_serial). When the
+   guest dies mid-test (a kernel panic, a triple fault, the serial going
+   silent for --idle-secs), QEMU is killed, the test that was running is
+   recorded as CRASH with its log, and the guest boots again with init's
+   `skip=<n>`: the first n tests of the boot, counted across the suites in
+   order, are not run, so the suite resumes at the next test. Each boot
+   starts from the pristine volume (--fresh). A boot that dies outside any
+   test is a CRASH row of its own, `boot.<n>`.
+4. Isolation. After the suites, each test that did not do what it should
+   (FAIL, TIMEOUT, CRASH) runs again alone in a fresh boot (`only=<test>`).
+   Both results are reported, and the step still fails: a test that passes
+   alone but not in the suite is ISOLATION, a bug in the test or in the
+   reset, never a flake to retry away.
 
-    boot_suite.py plan --suites A,B --shard K/N --out DIR [--expect-fail SUITE/TEST ...]
+An --expect-fail test must FAIL and an --expect-crash test must CRASH: the
+smoke suite's deliberate failure and the crash suite's deliberate panic pin
+the splitter. `boot_suite.py split LOG --suites A,B` splits one log that is
+already on disk, without booting.
 
-deals the suites' tests across N boots by their seconds in
+The results land in DIR/suite-results.tsv, the rows ci_local.py reports as a
+step each, with each test's excerpt beside them (SUITE.TEST.log, and
+SUITE.TEST.alone.log for its rerun). Exit 1 when any test, suite or boot did
+not do what it should.
+
+Before the boots, it plans the step's share of the suites:
+
+    boot_suite.py plan --suites A,B --shard K/N --out DIR
+                       [--expect-fail S/T ...] [--expect-crash S/T ...]
+
+deals the suites' tests across N shards by their seconds in
 projects/ritz/tools/boot_costs.toml's `[tests]` (longest first onto the least
-loaded boot; a test the table lacks counts as its longest), writes every
+loaded shard; a test the table lacks counts as its longest), writes every
 manifest into DIR with only shard K's tests left in the suites it plans,
-and prints two lines: the suites shard K boots (empty when it has no test)
-and the --expect-fail tests among them. A suite with no manifest (init's
-built-in tier1) or no test is dealt whole. 1/1 is the whole of every suite.
+and prints three lines: the suites shard K boots (empty when it has no
+test), then the --expect-fail and the --expect-crash tests among them. A
+suite with no manifest (init's built-in tier1) or no test is dealt whole.
+1/1 is the whole of every suite. A shard is a `run` of its own: since its
+boot volume carries only its cut manifests, `skip=` and `only=` count and
+name the shard's tests alone, so resume and rerun stay inside the shard.
 """
 
 from __future__ import annotations
 
 import argparse
 import re
+import shutil
+import subprocess
 import sys
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -55,6 +92,19 @@ _SUITE_ERROR = re.compile(r"^SUITE (\S+) ERROR (.*)$")
 _SUITE_DONE = re.compile(r"^SUITE (\S+) DONE$")
 _TEST_START = re.compile(r"^TEST (\S+) START$")
 _TEST_END = re.compile(r"^TEST (\S+) (PASS|FAIL|TIMEOUT) secs=(\S+)$")
+
+# What the kernel prints when it stops: the guest is dead from here on.
+_DEATH_MARKS = ("KERNEL PANIC", "!!! EXCEPTION !!!")
+
+# The verdicts a test that did not do what it should can have, each of which
+# earns it a rerun alone.
+_RERUN = ("FAIL", "TIMEOUT", "CRASH")
+
+# How a boot ended (BootLog.end). Only POWER_OFF is the guest's own doing.
+POWER_OFF = "off"
+PANIC = "panic"
+SILENT = "silent"
+TIMED_OUT = "timeout"
 
 
 @dataclass
@@ -84,14 +134,35 @@ class Boot:
         """Kernel entry to the boot's first test: the first suite's BOOT."""
         return self.suites[0].boot_secs if self.suites else None
 
+    def tests(self) -> list[TestRun]:
+        return [t for s in self.suites for t in s.tests]
+
 
 @dataclass
 class Result:
-    """One row of the verdict: `suite/test`, or `suite` for the suite itself."""
+    """One row of the verdict: `suite/test`, `suite` for the suite itself,
+    or `boot.<n>` for a boot that died outside any test."""
     key: str
     verdict: str
     secs: float | None
     ok: bool
+
+
+@dataclass
+class BootLog:
+    """One boot's serial log and how the boot ended: POWER_OFF, PANIC,
+    SILENT or TIMED_OUT."""
+    text: str
+    end: str
+
+
+@dataclass
+class Run:
+    """What run_suites found: the boots' tests merged in order, one Result a
+    row, and each rerun's test by key."""
+    boot: Boot
+    results: list[Result]
+    alone: dict[str, TestRun]
 
 
 def _secs(text: str) -> float | None:
@@ -129,10 +200,28 @@ def split(text: str) -> Boot:
     return Boot(suites)
 
 
-def judge(boot: Boot, wanted: list[str], expect_fail: set[str]) -> list[Result]:
+def merge(boots: list[Boot]) -> Boot:
+    """The tests of `boots`, a first boot and the boots that resumed it, as
+    one boot: each suite's tests in the order they ran, done when any boot
+    finished it. A test the guest died in is CRASH."""
+    by_name: dict[str, SuiteRun] = {}
+    for boot in boots:
+        for s in boot.suites:
+            into = by_name.setdefault(s.name, SuiteRun(s.name, s.boot_secs))
+            into.tests.extend(s.tests)
+            into.error = into.error or s.error
+            into.done = into.done or s.done
+    merged = Boot(list(by_name.values()))
+    for t in merged.tests():
+        if t.verdict == "INCOMPLETE":
+            t.verdict = "CRASH"
+    return merged
+
+
+def judge(boot: Boot, wanted: list[str], expect: Mapping[str, str]) -> list[Result]:
     """One Result per test of each suite in `wanted`, in boot order, then
-    one per suite that did not run, load or finish. A test passes when it
-    PASSes, or FAILs when `expect_fail` names it."""
+    one per suite that did not run, load or finish. A test passes when its
+    verdict is the one `expect` names for its key, PASS when it names none."""
     results: list[Result] = []
     by_name = {s.name: s for s in boot.suites}
     for name in wanted:
@@ -144,15 +233,109 @@ def judge(boot: Boot, wanted: list[str], expect_fail: set[str]) -> list[Result]:
         for t in suite.tests:
             key = f"{name}/{t.name}"
             seen.add(key)
-            want = "FAIL" if key in expect_fail else "PASS"
-            results.append(Result(key, t.verdict, t.secs, t.verdict == want))
-        for key in sorted(k for k in expect_fail if k.startswith(f"{name}/") and k not in seen):
+            results.append(Result(key, t.verdict, t.secs, t.verdict == expect.get(key, "PASS")))
+        for key in sorted(k for k in expect if k.startswith(f"{name}/") and k not in seen):
             results.append(Result(key, "NOT RUN", None, False))
         if suite.error is not None:
             results.append(Result(name, "ERROR", None, False))
         elif not suite.done:
             results.append(Result(name, "NOT DONE", None, False))
     return results
+
+
+def init_words(suites: list[str], skip: int = 0, only: str | None = None) -> str:
+    """init's words for a boot that runs `suites`, past the first `skip`
+    tests, or only the tests named `only`."""
+    words = f"mode=test suite={','.join(suites)}"
+    if skip:
+        words += f" skip={skip}"
+    if only is not None:
+        words += f" only={only}"
+    return words
+
+
+def _all_done(boot: Boot, wanted: list[str]) -> bool:
+    done = {s.name for s in boot.suites if s.done}
+    return all(name in done for name in wanted)
+
+
+def run_suites(boot: Callable[[str], BootLog], wanted: list[str],
+               expect: Mapping[str, str], max_boots: int = 100) -> Run:
+    """Run the suites `wanted` through `boot`, which boots the guest with
+    init's words and returns its serial log: resume past each test the guest
+    died in, then rerun alone each test that did not do what it should
+    (the module's header, steps 3 and 4)."""
+    boots: list[Boot] = []
+    died: list[tuple[int, str]] = []
+    skip = 0
+    while len(boots) < max_boots:
+        log = boot(init_words(wanted, skip))
+        one = split(log.text)
+        boots.append(one)
+        ran = one.tests()
+        if log.end != POWER_OFF and all(t.verdict != "INCOMPLETE" for t in ran):
+            died.append((len(boots), log.end))
+        if _all_done(one, wanted) or not ran:
+            break
+        skip += len(ran)
+
+    merged = merge(boots)
+    results = judge(merged, wanted, expect)
+    alone: dict[str, TestRun] = {}
+    for i, r in enumerate(results):
+        if r.ok or r.verdict not in _RERUN:
+            continue
+        suite, test = r.key.split("/", 1)
+        rerun = merge([split(boot(init_words([suite], only=test)).text)])
+        found = [t for t in rerun.tests() if t.name == test]
+        alone[r.key] = found[0] if found else TestRun(test, "NOT RUN")
+        verdict = alone[r.key].verdict
+        if verdict == expect.get(r.key, "PASS"):
+            results[i].verdict = f"ISOLATION: {r.verdict} in the suite, {verdict} alone"
+        else:
+            results[i].verdict = f"{r.verdict}, alone {verdict}"
+    results += [Result(f"boot.{n}", f"CRASH ({end})", None, False) for n, end in died]
+    return Run(merged, results, alone)
+
+
+def watch_serial(argv: list[str], log: Path, idle_secs: float, timeout_secs: float,
+                 panic_grace_secs: float = 3.0, poll_secs: float = 0.1) -> BootLog:
+    """Run QEMU, `argv` with its serial port sent to the file `log`, until
+    the guest powers off, and return the log. A guest that prints a kernel
+    panic is killed once its dump has been quiet for `panic_grace_secs`; one
+    silent for `idle_secs`, or still running at `timeout_secs`, is killed
+    too."""
+    log.write_bytes(b"")
+    proc = subprocess.Popen([*argv, "-serial", f"file:{log}"],
+                            stdin=subprocess.DEVNULL)
+    start = last_growth = time.monotonic()
+    size = 0
+    end = POWER_OFF
+    dead_since: float | None = None
+    try:
+        while proc.poll() is None:
+            time.sleep(poll_secs)
+            now = time.monotonic()
+            grown = log.stat().st_size
+            if grown != size:
+                size, last_growth = grown, now
+            if dead_since is None and any(
+                    mark in log.read_text(errors="replace") for mark in _DEATH_MARKS):
+                dead_since = now
+            if dead_since is not None and now - last_growth >= panic_grace_secs:
+                end = PANIC
+            elif now - last_growth >= idle_secs:
+                end = SILENT
+            elif now - start >= timeout_secs:
+                end = TIMED_OUT
+            else:
+                continue
+            break
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+    return BootLog(log.read_text(errors="replace"), end)
 
 
 def _fmt_secs(secs: float | None) -> str:
@@ -256,11 +439,90 @@ def write_plan(out: Path, shard: Shard, suites_dir: Path) -> None:
         (out / m.name).write_text(text if tests is None else keep_tests(text, set(tests)))
 
 
-def _write_excerpts(out: Path, boot: Boot) -> None:
+def _excerpt(path: Path, t: TestRun) -> None:
+    path.write_text("".join(f"{line}\n" for line in t.log))
+
+
+def report(boot: Boot, results: list[Result], out: Path | None,
+           alone: Mapping[str, TestRun]) -> int:
+    """Print the results and the boot's overhead, write them and each test's
+    excerpt under `out`, and return the exit status: 1 when any row is bad."""
     for suite in boot.suites:
-        for t in suite.tests:
-            text = "".join(f"{line}\n" for line in t.log)
-            (out / f"{suite.name}.{t.name}.log").write_text(text)
+        if suite.error is not None:
+            print(f"SUITE {suite.name} ERROR {suite.error}")
+    for r in results:
+        mark = "ok " if r.ok else "BAD"
+        print(f"  {mark} {r.key:<32} {r.verdict:<10} secs={_fmt_secs(r.secs)}")
+    print(f"BOOT OVERHEAD secs={_fmt_secs(boot.overhead_secs)}")
+    if out is not None:
+        out.mkdir(parents=True, exist_ok=True)
+        write_results(out / RESULTS_NAME, results)
+        for suite in boot.suites:
+            for t in suite.tests:
+                _excerpt(out / f"{suite.name}.{t.name}.log", t)
+        for key, t in alone.items():
+            _excerpt(out / f"{key.replace('/', '.')}.alone.log", t)
+    bad = [r.key for r in results if not r.ok]
+    if bad:
+        print(f"FAIL: {len(bad)} of {len(results)}: {', '.join(bad)}")
+        return 1
+    print(f"PASS: {len(results)} test(s)")
+    return 0
+
+
+def _expectations(args: argparse.Namespace) -> dict[str, str]:
+    expect = {key: "FAIL" for key in args.expect_fail}
+    expect.update({key: "CRASH" for key in getattr(args, "expect_crash", [])})
+    return expect
+
+
+def _qemu_booter(args: argparse.Namespace) -> Callable[[str], BootLog]:
+    """A boot for run_suites: write the boot volume's command line, reset
+    the --fresh files, and watch QEMU's serial log, each boot's its own
+    file under --logs."""
+    qemu = args.qemu[1:] if args.qemu[:1] == ["--"] else args.qemu
+    count = 0
+
+    def boot(words: str) -> BootLog:
+        nonlocal count
+        count += 1
+        args.cmdline.write_text(" ".join(w for w in (args.kernel_words, "--", words) if w) + "\n")
+        for src, dst in args.fresh:
+            shutil.copyfile(src, dst)
+        name = "boot-suite.log" if count == 1 else f"boot-suite.{count}.log"
+        print(f"--- boot {count}: {words}", flush=True)
+        log = watch_serial(qemu, args.logs / name, args.idle_secs, args.boot_timeout)
+        print(f"--- boot {count} ended: {log.end}", flush=True)
+        return log
+
+    return boot
+
+
+def in_shard(shard: Shard, key: str) -> bool:
+    """Whether test `key`, `suite/test`, runs in `shard`: dealt to it, or
+    in a suite it runs whole."""
+    suite = key.partition("/")[0]
+    return key in shard.keys() or (suite in shard.tests and shard.tests[suite] is None)
+
+
+def _plan(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    """`plan`: write shard K's manifests and print its suites and the
+    expected failures and crashes among its tests."""
+    try:
+        k, n = parse_shard(args.shard)
+    except ValueError as e:
+        ap.error(str(e))
+    manifests = {m.stem: m.read_text() for m in args.manifests.glob("*.suite")}
+    shard = plan_shard(args.suites.split(","), manifests, k, n,
+                       boot_costs.load_tests(args.costs))
+    write_plan(args.out, shard, args.manifests)
+    print(",".join(shard.suites))
+    print(" ".join(t for t in args.expect_fail if in_shard(shard, t)))
+    print(" ".join(t for t in args.expect_crash if in_shard(shard, t)))
+    count = sum(len(ts) if ts is not None else 1 for ts in shard.tests.values())
+    print(f"shard {k}/{n}: {count} test(s), ~{shard.secs:.3f}s by boot_costs.toml",
+          file=sys.stderr)
+    return 0
 
 
 def main(argv: list[str]) -> int:
@@ -275,50 +537,37 @@ def main(argv: list[str]) -> int:
     pp.add_argument("--suites", required=True, help="the suites to deal, A,B")
     pp.add_argument("--shard", default="1/1", metavar="K/N")
     pp.add_argument("--expect-fail", action="append", default=[], metavar="SUITE/TEST")
+    pp.add_argument("--expect-crash", action="append", default=[], metavar="SUITE/TEST")
     pp.add_argument("--out", type=Path, required=True, help="write the manifests here")
     pp.add_argument("--manifests", type=Path, default=SUITES_DIR, help=argparse.SUPPRESS)
     pp.add_argument("--costs", type=Path, default=boot_costs.COSTS, help=argparse.SUPPRESS)
+
+    rp = sub.add_parser("run", help="boot QEMU, resume past crashes, rerun failures alone")
+    rp.add_argument("--suites", required=True, help="the suites to run, A,B")
+    rp.add_argument("--cmdline", type=Path, required=True,
+                    help="the boot volume's command line file, rewritten each boot")
+    rp.add_argument("--kernel-words", default="", help="the kernel's words, before `--`")
+    rp.add_argument("--expect-fail", action="append", default=[], metavar="SUITE/TEST")
+    rp.add_argument("--expect-crash", action="append", default=[], metavar="SUITE/TEST")
+    rp.add_argument("--fresh", nargs=2, action="append", default=[], type=Path,
+                    metavar=("PRISTINE", "WORKING"), help="copy PRISTINE over WORKING each boot")
+    rp.add_argument("--logs", type=Path, required=True, help="each boot's serial log goes here")
+    rp.add_argument("--idle-secs", type=float, default=60.0,
+                    help="a serial log quiet this long is a dead guest")
+    rp.add_argument("--boot-timeout", type=float, default=300.0)
+    rp.add_argument("--out", type=Path, help="write the excerpts and suite-results.tsv here")
+    rp.add_argument("qemu", nargs=argparse.REMAINDER, help="-- QEMU's argv, without -serial")
     args = ap.parse_args(argv)
 
     if args.cmd == "plan":
-        try:
-            k, n = parse_shard(args.shard)
-        except ValueError as e:
-            ap.error(str(e))
-        manifests = {m.stem: m.read_text() for m in args.manifests.glob("*.suite")}
-        shard = plan_shard(args.suites.split(","), manifests, k, n,
-                           boot_costs.load_tests(args.costs))
-        write_plan(args.out, shard, args.manifests)
-        mine = shard.keys()
-        expect = [t for t in args.expect_fail
-                  if t in mine or (t.partition("/")[0] in shard.tests
-                                   and shard.tests[t.partition("/")[0]] is None)]
-        print(",".join(shard.suites))
-        print(" ".join(expect))
-        count = sum(len(ts) if ts is not None else 1 for ts in shard.tests.values())
-        print(f"shard {k}/{n}: {count} test(s), ~{shard.secs:.3f}s by boot_costs.toml",
-              file=sys.stderr)
-        return 0
+        return _plan(ap, args)
 
-    boot = split(args.log.read_text(errors="replace"))
-    results = judge(boot, args.suites.split(","), set(args.expect_fail))
-    for suite in boot.suites:
-        if suite.error is not None:
-            print(f"SUITE {suite.name} ERROR {suite.error}")
-    for r in results:
-        mark = "ok " if r.ok else "BAD"
-        print(f"  {mark} {r.key:<32} {r.verdict:<10} secs={_fmt_secs(r.secs)}")
-    print(f"BOOT OVERHEAD secs={_fmt_secs(boot.overhead_secs)}")
-    if args.out is not None:
-        args.out.mkdir(parents=True, exist_ok=True)
-        write_results(args.out / RESULTS_NAME, results)
-        _write_excerpts(args.out, boot)
-    bad = [r.key for r in results if not r.ok]
-    if bad:
-        print(f"FAIL: {len(bad)} of {len(results)}: {', '.join(bad)}")
-        return 1
-    print(f"PASS: {len(results)} test(s)")
-    return 0
+    wanted = args.suites.split(",")
+    if args.cmd == "split":
+        boot = split(args.log.read_text(errors="replace"))
+        return report(boot, judge(boot, wanted, _expectations(args)), args.out, {})
+    run = run_suites(_qemu_booter(args), wanted, _expectations(args))
+    return report(run.boot, run.results, args.out, run.alone)
 
 
 if __name__ == "__main__":

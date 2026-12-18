@@ -1045,7 +1045,10 @@ A binary with no `.note.harland` note is not ABI version 1.
   `Spawn`, `SpawnArgs`, `SpawnBg`, `SpawnIo`, `SpawnTraced`.
 - **`Smp`, `SmpUser` and `SmpUserLocal`** are kernel self-tests in the
   Debug group, so the dispatcher has one numbering. A user program does
-  not call them.
+  not call them. **`PanicTest`** (`0xF05`) panics the kernel on a boot
+  with the kernel word `panic-on-request` and is `-ENOSYS` on any other:
+  `/test/panic_now` calls it (`ritzlib.os.power`'s `kernel_panic_test`)
+  for the boot-suite runner's crash suite (`tools/boot_suite.py`).
 - **PX-D5 (#6058), PX-D7 (#6060) and PX-D8 (#6061) stay open.** PX-D6
   is decided: `ritzlib.harland.abi`. This plan raises no new question.
 

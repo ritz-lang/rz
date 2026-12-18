@@ -1,14 +1,18 @@
 #!/bin/bash
-# One boot, many tests: boot Harland once with `-- mode=test suite=SUITES`
-# and report every test of every suite on its own.
+# One boot, many tests: boot Harland with `-- mode=test suite=SUITES` and
+# report every test of every suite on its own.
 #
 # init runs each suite in turn (projects/indium/src/boot_suite.ritz): tier1 is
 # its built-in suite, any other name the image's /etc/suites/NAME.suite
-# (projects/indium/suites/). Each manifest test runs alone, from cwd / with an
-# empty /tmp, stopped at its own timeout. tools/boot_suite.py splits the
-# serial log into one verdict, time and log excerpt per test, and prints the
-# boot's overhead: kernel entry to the first test, read from
-# /sys/boot/entry_ns.
+# (projects/indium/suites/). Each manifest test runs from cwd / with an
+# empty /tmp, stopped at its own timeout. tools/boot_suite.py runs the boots
+# and splits the serial log into one verdict, time and log excerpt per test,
+# and prints the boot's overhead: kernel entry to the first test, read from
+# /sys/boot/entry_ns. A test that kills the guest (a panic, a triple fault,
+# a serial log silent for IDLE_SECS) is a CRASH, and the guest boots again
+# to resume at the next test; each test that failed runs again alone in a
+# fresh boot. boot_suite.py's header has the order, the reset between tests
+# and how the reruns are reported.
 #
 # Shared fixtures start once, before the boot, and stop after it: each
 # FIXTURE word is a command run in the background with the work directory as
@@ -21,10 +25,18 @@
 #                                      tests dealt across N boots by their
 #                                      seconds in boot_costs.toml's [tests]
 #                                      (boot_suite.py plan; default 1/1, all).
-#                                      A shard dealt no test boots nothing
+#                                      A shard dealt no test boots nothing;
+#                                      crashes resume and failures rerun
+#                                      inside the shard
+#        EXPECT_CRASH="SUITE/TEST ..." tests that must kill the guest (the
+#                                      crash suite's: crash/panic)
+#        KERNEL_WORDS="..."            the kernel's words, before `--`
+#                                      (the crash suite needs panic-on-request)
+#        IDLE_SECS=N    seconds of serial silence that are a dead guest
+#                       (default 60; TCG: x4). Longer than any test's timeout.
 #        FIXTURE="CMD"                 a shared fixture for the boot
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
-#        BOOT_TIMEOUT=N seconds the boot may take (default 300; TCG: x4)
+#        BOOT_TIMEOUT=N seconds each boot may take (default 300; TCG: x4)
 #        KEEP_WORK=DIR  copy the serial log (boot-suite.log), each test's
 #                       excerpt (SUITE.TEST.log) and suite-results.tsv, the
 #                       rows ci_local.py reports as a step each, into DIR
@@ -58,6 +70,7 @@ fi
 . "$SCRIPT_DIR/accel.sh"
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
+IDLE=$(accel_timeout "${IDLE_SECS:-60}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
@@ -77,9 +90,10 @@ trap cleanup EXIT
 SHARD="${BOOT_SUITE_SHARD:-1/1}"
 expect=()
 for t in ${EXPECT_FAIL:-}; do expect+=(--expect-fail "$t"); done
+for t in ${EXPECT_CRASH:-}; do expect+=(--expect-crash "$t"); done
 python3 "$SCRIPT_DIR/boot_suite.py" plan --suites "$SUITES" --shard "$SHARD" "${expect[@]}" \
     --out "$WORK/suites" >"$WORK/plan" || { echo "FAIL: planning shard $SHARD failed"; exit 1; }
-{ read -r SUITES; read -r EXPECT_FAIL; } <"$WORK/plan"
+{ read -r SUITES; read -r EXPECT_FAIL; read -r EXPECT_CRASH; } <"$WORK/plan"
 if [ -z "$SUITES" ]; then
     echo "--- shard $SHARD: no test of ${1:-smoke,core} is dealt to it; nothing to boot"
     exit 0
@@ -87,13 +101,12 @@ fi
 
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --suites-dir "$WORK/suites" \
-    --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
+    --output "$WORK/initramfs.pristine.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 
 ESP="$WORK/esp"
 mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
-printf '%s\n' "-- mode=test suite=$SUITES" > "$ESP/harland/cmdline"
 VARS=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then
@@ -109,32 +122,25 @@ if [ -n "${FIXTURE:-}" ]; then
     FIXTURE_PID=$!
 fi
 
-LOG="$WORK/boot-suite.log"
-echo "--- boot: suite=$SUITES ($ACCEL, timeout ${TIMEOUT}s)"
-timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 2 -m 2G \
-    -display none -no-reboot -monitor none -serial "file:$LOG" \
+expect=()
+for t in ${EXPECT_FAIL:-}; do expect+=(--expect-fail "$t"); done
+for t in ${EXPECT_CRASH:-}; do expect+=(--expect-crash "$t"); done
+echo "--- shard $SHARD: suite=$SUITES ($ACCEL, ${TIMEOUT}s a boot, dead after ${IDLE}s of silence)"
+python3 "$SCRIPT_DIR/boot_suite.py" run --suites "$SUITES" "${expect[@]}" \
+    --kernel-words "${KERNEL_WORDS:-}" --cmdline "$ESP/harland/cmdline" \
+    --fresh "$WORK/initramfs.pristine.qcow2" "$WORK/initramfs.qcow2" \
+    --logs "$WORK" --out "$WORK/out" --idle-secs "$IDLE" --boot-timeout "$TIMEOUT" -- \
+    qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 2 -m 2G \
+    -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
     -drive "format=raw,file=fat:rw:$ESP" \
     -device virtio-blk-pci,drive=initramfs \
     -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs"
-qrc=$?
-
-expect=()
-for t in ${EXPECT_FAIL:-}; do expect+=(--expect-fail "$t"); done
-python3 "$SCRIPT_DIR/boot_suite.py" split "$LOG" --suites "$SUITES" "${expect[@]}" --out "$WORK/out"
 rc=$?
 
-if [ "$qrc" -eq 124 ]; then
-    echo "FAIL: the boot did not power off within ${TIMEOUT}s"
-    rc=1
-fi
-if grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$LOG"; then
-    echo "FAIL: kernel exception or panic on the serial console"
-    rc=1
-fi
 if [ "$rc" -ne 0 ]; then
-    echo "----- serial tail -----"
-    tail -c 3000 "$LOG" | tr -d '\r'
+    echo "----- serial tail of the last boot -----"
+    tail -c 3000 "$(ls -t "$WORK"/boot-suite*.log | head -1)" | tr -d '\r'
     echo
     echo "-----------------------"
     exit 1
