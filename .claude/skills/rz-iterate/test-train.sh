@@ -111,6 +111,20 @@ log="$(RZ_FAKE_EXIT=2 bash "$TR" gate)"
 printf '⚠ BUDGET: 1 step(s) over the test budget (correctness passed):\n✗ 1 step(s) failed:\n  - [bootstrap] Regression harness self-tests (exit 2)\n' >> "$log"
 out="$(bash "$TR" land "$log" 2>&1)"
 has "$out" "did not pass" "a red gate with a budget line still refuses"
+# A wall budget breach alone lands the same way; one beside a setup
+# error (nothing verified) does not.
+fetch; s2d="$(room r2d w BW)"; git -C "$M" checkout -q main
+bash "$TR" build "r2d:$s2d" >/dev/null 2>&1
+log="$(RZ_FAKE_EXIT=2 bash "$TR" gate)"
+printf 'wall budget: 1 breach(es), factor 0.609 fixed, scale 1.5 (boot_costs.toml):\n  [boot] Boot x: 900.0s raw, 985.2s normalised > ceiling 300s\n\xe2\x9c\x93 all steps passed for: build-all\n' >> "$log"
+out="$(bash "$TR" land "$log" 2>&1)"
+has "$out" "^MERGED +r2d " "a wall-budget-only gate lands"
+fetch; s2e="$(room r2e v BV)"; git -C "$M" checkout -q main
+bash "$TR" build "r2e:$s2e" >/dev/null 2>&1
+log="$(RZ_FAKE_EXIT=2 bash "$TR" gate)"
+printf 'wall budget: 1 breach(es), factor 1, uncalibrated, scale 1 (boot_costs.toml):\n\xe2\x9a\xa0 SETUP ERROR in 1 step(s) -- a missing tool, not a regression; not verified on this machine:\n' >> "$log"
+out="$(bash "$TR" land "$log" 2>&1)"
+has "$out" "did not pass" "a wall breach beside a setup error still refuses"
 
 # 3. Room mistakes: branch tip isn't the REAP SHA; two commits.
 fetch; s5="$(room r5 d D5)"; room r5 d D5b >/dev/null

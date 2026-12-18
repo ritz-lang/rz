@@ -80,6 +80,20 @@ commit like any other. Distinguish `test budget: no calibration at <path>`:
 that is a host setup error (fix the machine and re-gate), not this verdict.
 Polling a gate in the foreground is a legitimate wait, not a wedged room.
 
+**A wall budget breach is budget-only too** (#6645). After its timing
+table ci_local prints `wall budget: <n> breach(es)`, then one line for each
+gate job and boot over its ceiling in `projects/ritz/tools/boot_costs.toml`
+(the normalised p90 of recent train gates + 20%, at least + 60 s; walls are
+divided by the CPU factor and `RZ_TEST_BUDGET_SCALE`, as the CPU budget's
+figures are). A breach alone exits 7 and the gate `EXIT=2` with every step
+passed: `train.sh land` lands it, and a room REAPs `EXIT=2 budget-only:
+wall <n> breach(es)`. `rz` files one ticket per breached job or boot (the
+line, the log, the commit range), unless one is open for it already. A
+ceiling moves only with a ticket that says why, as `tools_budget.toml`'s
+caps do. `latency.sh summary` lists the breaches in its window's gate logs,
+and `python3 projects/ritz/tools/boot_costs.py check <log>...` checks any
+recorded gate.
+
 `read-set-audit` is the one job the gate does not run. It traces
 "Regression harness self-tests" and "Differential corpus regression" and
 fails on a read outside their read sets (`tools/ritz0_scope.py --trace`),

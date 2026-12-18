@@ -30,7 +30,10 @@
 #                                               reads a saved JSON instead)
 #   latency.sh summary [--tsv] [--n N]          p50/p90 per stage over the
 #                                               last N merges whose CI went
-#                                               green (default 20)
+#                                               green (default 20), then the
+#                                               gate jobs and boots over
+#                                               their wall ceiling in those
+#                                               cars' gate logs
 #   latency.sh report  [--tsv] [--n N]          backfill, then summary
 #
 # Percentiles are nearest-rank: sorted samples, index ceil(p*n)-1.  A car
@@ -39,9 +42,15 @@
 # the partial stages still print).  A stage uses only cars where both ends
 # are known, so a missing gate span narrows the gate rows and never poisons
 # the end-to-end number.
+#
+# Wall budget: the human summary ends with the gate jobs and
+# boots over their ceiling (projects/ritz/tools/boot_costs.toml) in the gate
+# logs whose SHA= is a car of the window, each checked as
+# `boot_costs.py check` does.  RZ_WALL_TABLE names another table.
 set -euo pipefail
 
 GATES="${RZ_GATE_DIR:-$HOME/dev/ritz-lang/gate-logs}"
+TOOLS="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../projects/ritz/tools" && pwd -P)"
 LOG="${RZ_LATENCY_LOG:-$GATES/latency.tsv}"
 MAIN_WT="${RZ_MAIN_WT:-$HOME/dev/ritz-lang/rz}"
 N="${RZ_LATENCY_N:-20}"
@@ -98,10 +107,12 @@ cmd_summary() {
         [[ "$mode" == tsv ]] && printf 'enqueue->gate\t0\t-\t-\n'
         return 0
     fi
-    python3 - "$LOG" "$N" "$mode" <<'PY'
-import math, sys, datetime
+    python3 - "$LOG" "$N" "$mode" "$GATES" "$TOOLS" "${RZ_WALL_TABLE:-}" <<'PY'
+import glob, math, os, re, sys, datetime
+from pathlib import Path
 
 log, n, mode = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+gates, tools, wall_table = sys.argv[4], sys.argv[5], sys.argv[6] or None
 STAGES = ["enqueue->gate", "gate", "gate->push", "push->ci", "total"]
 
 def num(x):
@@ -193,6 +204,27 @@ else:
             print("%-15s %4d %9s %9s" % (s, len(v), dur(pct(v, 0.5)), dur(pct(v, 0.9))))
         else:
             print("%-15s %4d %9s %9s" % (s, 0, "-", "-"))
+
+    # The window's gate logs, checked against the wall ceilings.
+    sys.path.insert(0, tools)
+    import boot_costs
+    tips = {r["tip"] for r in rows}
+    checked, breaches = 0, []
+    for path in sorted(glob.glob(os.path.join(gates, "*.log"))):
+        text = Path(path).read_text(errors="replace")
+        shas = re.findall(r"^SHA=(\S+)$", text, re.M)
+        if not shas or shas[-1] not in tips:
+            continue
+        checked += 1
+        lines, _ = boot_costs.check_text(text, Path(wall_table) if wall_table else None)
+        breaches += ["  %s:%s" % (os.path.basename(path), b[1:]) for b in lines[1:]]
+    if not checked:
+        print("wall budget: no gate log for these cars in %s" % gates)
+    else:
+        print("wall budget: %d breach(es) in %d gate log(s) of these cars%s"
+              % (len(breaches), checked, ":" if breaches else ""))
+        for b in breaches:
+            print(b)
 PY
 }
 

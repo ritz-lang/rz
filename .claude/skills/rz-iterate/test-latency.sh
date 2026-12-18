@@ -123,6 +123,22 @@ RZ_GATE_DIR="$G" RZ_MAIN_WT="$M" RZ_LATENCY_LOG="$JB" RZ_GH_JSON="$T/gh.json" \
 eq "$(grep -cP "^car\t" "$JB")" 3 "backfill is idempotent"
 eq "$(grep -cP '^ci\t'"$c3"'\t' "$JB")" 1 "backfill records CI green once"
 
+# --- 7. summary: the window's gate jobs and boots over their wall ceiling --
+# J's window is tip1..tip5: tip5's gate ran a boot over its ceiling,
+# tip2's stayed within, and a gate outside the window is not read.
+W="$T/walls"; mkdir -p "$W"
+printf '[jobs]\n\n[boots]\n"Boot a" = { cost = 10, ceiling = 100 }\n' > "$T/wall.toml"
+wall_log() { printf 'SHA=%s\nCPU_FACTOR=0.500 (host.env)\n[Boot a] END 2026-12-15T10:00:00+00:00 %ss rc=0\nEXIT=2\n' "$1" "$2" > "$W/$3"; }
+wall_log tip5 60.0 train-5.log
+wall_log tip2 40.0 train-2.log
+wall_log tipZ 900.0 train-z.log
+out="$(RZ_LATENCY_LOG="$J" RZ_GATE_DIR="$W" RZ_WALL_TABLE="$T/wall.toml" bash "$LAT" summary --n 5)"
+has "$out" "wall budget: 1 breach(es) in 2 gate log(s) of these cars:" "summary counts the window's gate logs and breaches"
+has "$out" "  train-5.log: [boot] Boot a: 60.0s raw, 120.0s normalised > ceiling 100s" "summary names the breach and its log"
+[[ "$out" != *train-z.log* ]] && ok "a gate outside the window is not read" || bad "a gate outside the window is not read"
+out="$(RZ_LATENCY_LOG="$J" RZ_GATE_DIR="$T/none" bash "$LAT" summary --n 5)"
+has "$out" "wall budget: no gate log for these cars in $T/none" "no gate log is said, not silent"
+
 echo
 [[ $fails -eq 0 ]] && echo "all latency tests passed" || echo "$fails latency test(s) failed"
 exit $((fails > 0))

@@ -873,6 +873,28 @@ def test_parallel_summary_names_a_breach_and_a_failure(tmp_path, monkeypatch, ca
     assert "[beta] B (exit 1)" in out
 
 
+@pytest.mark.integration
+def test_parallel_gate_checks_its_wall_budget(tmp_path, monkeypatch, capsys):
+    """A gate prints each job's wall and, after its timing table, the
+    wall budget; a breach alone exits EXIT_WALL_BUDGET with every step
+    passed, and a real failure still wins."""
+    table = tmp_path / "boot_costs.toml"
+    table.write_text("[jobs]\nalpha = { ceiling = 0 }\n\n[boots]\n")
+    monkeypatch.setattr(ci_local.boot_costs, "COSTS", table)
+    monkeypatch.delenv("RZ_CPU_FACTOR", raising=False)
+    monkeypatch.delenv("RZ_TEST_BUDGET_SCALE", raising=False)
+    _two_jobs(tmp_path, monkeypatch)
+    assert ci_local.main(["--parallel", "--job", "alpha", "--job", "beta"]) \
+        == ci_local.EXIT_WALL_BUDGET
+    out = capsys.readouterr().out
+    assert re.search(r"^job wall: alpha \d+\.\ds$", out, re.M), out
+    assert out.index("step timings:") < out.index("wall budget: 1 breach(es)")
+    assert "  [job] alpha: " in out and "> ceiling 0s" in out
+    assert "step(s) failed" not in out
+    _two_jobs(tmp_path, monkeypatch, b="exit 1")
+    assert ci_local.main(["--parallel", "--job", "alpha", "--job", "beta"]) == 1
+
+
 def test_only_a_budget_check_step_can_report_a_budget_breach():
     def step(run):
         return ci_local.Step(job="j", name="n", run=run, workdir=".")
@@ -2288,6 +2310,13 @@ def test_every_main_yml_boot_has_a_cost():
     assert sorted(boots - costs.keys()) == [], "boots with no boot_costs.toml entry"
     assert sorted(costs.keys() - boots) == [], "boot_costs.toml entries main.yml lacks"
     assert all(secs > 0 for secs in costs.values())
+    # Every gate job has a wall ceiling, and no ceiling sits under
+    # its boot's own p50.
+    jobs, ceilings = ci_local.boot_costs.load_ceilings()
+    assert sorted(set(ci_local.GATE_JOBS) - jobs.keys()) == [], "gate jobs with no ceiling"
+    assert sorted(ceilings.keys() - boots) == [], "ceilings main.yml lacks"
+    low = [n for n, c in ceilings.items() if c < costs[n]]
+    assert low == [], "ceilings under their cost"
 
 
 def test_every_suite_test_has_a_cost():
@@ -2402,7 +2431,12 @@ def test_boot_cost_model():
     assert "#   train-1.log" in text
     assert text.index("Boot b") < text.index("Boot \\\"q\\\" a")
     import tomllib
-    assert tomllib.loads(text)["boots"] == {"Boot \"q\" a": 5, "Boot b": 9}
+    assert tomllib.loads(text)["boots"] == {"Boot \"q\" a": {"cost": 5},
+                                            "Boot b": {"cost": 9}}
+    # A shard's name ends in `[shard k/N]`: its END line still parses.
+    shard = "Boot s (suites) [shard 1/2]"
+    assert bc.parse_runs(f"[{shard}] END 2026-12-15T10:00:00+00:00 9.5s rc=0\n") \
+        == {shard: [9.5]}
     # A suite test's seconds come from boot_suite.py's line for a
     # test that did what it should, to the millisecond.
     tlog = ("  ok  core/a                           PASS       secs=0.0104\n"
@@ -2413,8 +2447,128 @@ def test_boot_cost_model():
     tests = bc.p50_costs({"1": tlog, "2": tlog.replace("0.0104", "0.0304")},
                          {"core/b": 1.5}, bc.parse_test_runs, 3)
     assert tests == {"core/a": 0.02, "core/b": 1.5, "smoke/fail": 0.02}, tests
-    text = bc.render({"Boot b": 9.0}, ["t.log"], tests)
+    text = bc.render({"Boot b": 9.0}, ["t.log"], tests=tests)
     assert tomllib.loads(text)["tests"] == tests
+
+
+# A recorded parallel gate log, as run-gate.sh and ci_local write it: the
+# header, two job sections (alpha with its `job wall:` line, beta, an older
+# log's shape, with only its steps' START/END), a boot, the factor the tools
+# suite's budget line measured.
+WALL_LOG = """\
+SHA=0123456789ab
+BUDGET_SCALE={scale}
+CPU_FACTOR={header_factor}
+[ci-local] job section: alpha
+[A] START 2026-12-15T10:00:00+00:00
+[Boot fast] END 2026-12-15T10:00:30+00:00 {boot}s rc=0
+[Boot slow] END 2026-12-15T10:00:30+00:00 9999.0s rc=1
+{budget_line}
+[A] END 2026-12-15T10:01:40+00:00 100.0s rc=0
+[ci-local] job section: beta
+[B] START 2026-12-15T10:00:00+00:00
+[B] END 2026-12-15T10:05:00+00:00 300.0s rc=0
+job wall: alpha 110.0s
+concurrent jobs wall time: 300.0s (alpha, beta)
+EXIT=2
+"""
+WALL_TABLE = """\
+[jobs]
+alpha = { ceiling = 400 }
+beta = { ceiling = 600 }
+
+[boots]
+"Boot fast" = { cost = 20, ceiling = 100 }
+"Boot slow" = { cost = 50, ceiling = 100 }
+"Boot new" = { cost = 14 }
+"""
+
+
+def _wall_log(boot=40.0, scale="", header_factor="(measured)",
+              budget_line="test budget: ok, 100.0 CPU-s raw, factor 0.500 "
+                          "measured, 200.0 normalised (cap 1600.0)"):
+    return WALL_LOG.format(boot=boot, scale=scale, header_factor=header_factor,
+                           budget_line=budget_line)
+
+
+def test_wall_budget_reads_a_recorded_gate_log(tmp_path, capsys):
+    """The walls a gate log records, normalised by the log's factor
+    and scale, against boot_costs.toml's ceilings: a breach is named alone
+    and exits EXIT_WALL_BUDGET; within budget prints 0 breach(es)."""
+    bc = ci_local.boot_costs
+    table = tmp_path / "boot_costs.toml"
+    table.write_text(WALL_TABLE)
+    assert bc.load(table) == {"Boot fast": 20.0, "Boot slow": 50.0, "Boot new": 14.0}
+    assert bc.load_ceilings(table) == (
+        {"alpha": 400.0, "beta": 600.0}, {"Boot fast": 100.0, "Boot slow": 100.0})
+    # The explicit line wins; a section without one is its steps' span.
+    assert bc.job_walls(_wall_log()) == {"alpha": 110.0, "beta": 300.0}
+    # Passing runs only: a failed boot is a failure, not a wall.
+    assert bc.boot_walls(_wall_log()) == {"Boot fast": 40.0}
+
+    def check(log, want_lines, want_rc):
+        lines, rc = bc.check_text(log, table)
+        assert (lines, rc) == (want_lines, want_rc)
+
+    head = "wall budget: {n} breach(es), factor {f}, scale {s} (boot_costs.toml)"
+    assert_rows(check, [
+        # 40 / 0.5 = 80 <= 100; alpha 220 <= 400; beta 600 <= 600.
+        ("within budget", (_wall_log(), [head.format(
+            n=0, f="0.500 measured", s="1")], 0)),
+        ("one boot over", (_wall_log(boot=60.0), [
+            head.format(n=1, f="0.500 measured", s="1") + ":",
+            "  [boot] Boot fast: 60.0s raw, 120.0s normalised > ceiling 100s"],
+            bc.EXIT_WALL_BUDGET)),
+        # The scale loosens every ceiling the way it does the CPU cap.
+        ("scale loosens", (_wall_log(boot=60.0, scale="1.5"), [head.format(
+            n=0, f="0.500 measured", s="1.5")], 0)),
+        # No budget line: the header's fixed factor, else 1.
+        ("header factor", (_wall_log(boot=60.0, budget_line="",
+                                     header_factor="0.600 (host.env)"), [
+            head.format(n=0, f="0.600 fixed", s="1")], 0)),
+        ("uncalibrated", (_wall_log(boot=200.0, budget_line=""), [
+            head.format(n=1, f="1, uncalibrated", s="1") + ":",
+            "  [boot] Boot fast: 200.0s raw, 200.0s normalised > ceiling 100s"],
+            bc.EXIT_WALL_BUDGET)),
+        ("a job over", (_wall_log().replace("job wall: alpha 110.0s",
+                                            "job wall: alpha 250.0s"), [
+            head.format(n=1, f="0.500 measured", s="1") + ":",
+            "  [job] alpha: 250.0s raw, 500.0s normalised > ceiling 400s"],
+            bc.EXIT_WALL_BUDGET)),
+    ])
+    # The CLI: the same lines, and the budget exit code.
+    log = tmp_path / "train-x-1@host.log"
+    log.write_text(_wall_log(boot=60.0))
+    assert bc.main(["check", str(log), "--table", str(table)]) == bc.EXIT_WALL_BUDGET
+    out = capsys.readouterr().out.splitlines()
+    assert out == [head.format(n=1, f="0.500 measured", s="1") + ":",
+                   "  [boot] Boot fast: 60.0s raw, 120.0s normalised > ceiling 100s"]
+    # Several logs: each block names its log.
+    ok = tmp_path / "train-y-1@host.log"
+    ok.write_text(_wall_log())
+    assert bc.main(["check", str(ok), str(log), "--table", str(table)]) \
+        == bc.EXIT_WALL_BUDGET
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == "train-y-1@host.log: " + head.format(n=0, f="0.500 measured", s="1")
+    assert out[1].startswith("train-x-1@host.log: wall budget: 1 breach(es)")
+
+
+def test_wall_ceilings_are_the_normalised_p90_plus_20_percent():
+    """Refresh's ceilings: each wall over its log's factor x scale,
+    nearest-rank p90 of those, +20% and at least +60 s, rounded up; a
+    failed boot is no sample, and one gate copied under a host-suffixed
+    name counts once."""
+    bc = ci_local.boot_costs
+    logs = {f"l{k}": _wall_log(boot=10.0 * k, scale="2").replace(
+        "job wall: alpha 110.0s", f"job wall: alpha {100.0 * k}s")
+        for k in range(1, 11)}
+    logs["l3@other.log"] = logs["l3"].replace("job wall: alpha 300.0s",
+                                              "job wall: alpha 99999.0s")
+    jobs, boots = bc.ceilings_from(logs)
+    # p90 of k=1..10 is k=9: boot 90 / (0.5 x 2) = 90 -> 150 (the minute
+    # floor); alpha 900 -> 1080 (20%).  beta's span, 300 in every log -> 360.
+    assert boots == {"Boot fast": 150.0}
+    assert jobs == {"alpha": 1080.0, "beta": 360.0}
 
 
 POOL_WF = """\
