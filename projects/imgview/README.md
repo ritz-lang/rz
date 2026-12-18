@@ -102,6 +102,11 @@ report.
 desktop launches it for a picture. It prints its status line on standard
 output each time it changes. Without a display, or when FILE is not an
 image it reads, it prints `imgview: <why>` on standard error and exits 1.
+Typed at a shell in a Prism terminal, where it has no display, it asks the
+session (prism's `open/relaunch`, the request `open --with imgview
+/abs/FILE`) to open FILE in a viewer the session starts, and exits 0
+printing nothing; FILE is resolved against the working directory, and one
+that is not an image is reported at the shell and nothing is asked.
 The image ships `/usr/share/indium/imgview-sample.png`, a 64x48 picture in
 one colour.
 

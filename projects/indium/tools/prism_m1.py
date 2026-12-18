@@ -39,9 +39,10 @@ the framebuffer, not by trusting a process's word.
           prism-wm takes the strip down, and neither calc nor its strip
           is on the screen any more.
   BACK    `echo closed` typed next shows in the terminal.
-  VIEW    (first, from the shell's prompt) the shell asks the session to
-          `open /share/imgview/gatea.png`, the request prism-open sends:
-          the registry's image viewer shows the PNG (its pixels, counted
+  VIEW    (first, from the shell's prompt) `imgview /share/imgview/gatea.png`
+          typed at the shell, which has no display, asks the session to
+          `open --with imgview` the file; the viewer the session starts
+          shows the PNG (its pixels, counted
           on the screen), Right shows the folder's next file, a JPEG, and
           `=` zooms a step. Then each leg prints `VIEW <LEG>`: BMP (Right:
           a banded BMP larger than the screen, fitted, its corners' bands
@@ -439,14 +440,15 @@ CALC_ASKED = "prism-wm: asked the session: launch calc"
 CALC_READY = "calc: shows 0"
 CALC_SUM = "1 2 shift-8 3 ret"
 CALC_ANSWER = "calc: shows 36"
-# The image viewer, opened as prism-open does, by `open PATH` to the
-# session over the control endpoint a terminal is spawned with. The
+# The image viewer, typed at the shell: it holds no display there, so it
+# asks the session, over the control endpoint the terminal was spawned
+# with, to open the file in a viewer the session starts. The
 # picture's folder is /share/imgview, imgview/test/gate
 # (imgview/tools/make_gate_fixtures.py): a PNG, a JPEG, a BMP larger than
 # the screen and an animated GIF, in that order. The viewer prints `imgview:
 # NAME  N/M  ZOOM%` each time its status changes, and a solid picture's area
 # in pixels is its colour's count.
-VIEW_OPEN = 'printf "\\033]5466;$PRISM_CONTROL_TOKEN;open /share/imgview/gatea.png\\007"'
+VIEW_OPEN = "imgview /share/imgview/gatea.png"
 VIEW_PNG_STATUS = "imgview: gatea.png  1/4  100%"
 VIEW_JPEG_STATUS = "imgview: gateb.jpg  2/4  100%"
 VIEW_ZOOMED_STATUS = "imgview: gateb.jpg  2/4  125%"
@@ -2746,7 +2748,7 @@ def _view_images(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     png = _wait_count(state, qmp, "the PNG's pixels", VIEW_PNG_RGB, 0, VIEW_AREA)
     if png is None:
         return False
-    print(f"VIEW open of gatea.png showed the PNG: {png} pixels of the PNG's colour")
+    print(f"VIEW imgview gatea.png at the shell had the session show the PNG: {png} pixels of the PNG's colour")
     state.send(qmp, VIEW_NEXT)
     if not _wait_line(state, qmp, VIEW_JPEG_STATUS, since):
         return False
