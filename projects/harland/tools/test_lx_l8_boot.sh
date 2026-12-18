@@ -71,14 +71,14 @@ if [ -n "${KEEP_WORK:-}" ]; then
     mkdir -p "$KEEP_WORK"
     LOG="$KEEP_WORK/lx_l8_boot.log"
 fi
-SAVED="$ROOT_DIR/projects/lx/guest/l8-serial.log"
+SAVED="$ROOT_DIR/projects/lx/build/l8-serial.log"
 cleanup() {
     if [ -n "${qpid:-}" ] && kill -0 "$qpid" 2>/dev/null; then
         kill "$qpid" 2>/dev/null || true
         wait "$qpid" 2>/dev/null || true
     fi
     if [ -f "$LOG" ]; then
-        cp "$LOG" "$SAVED" 2>/dev/null || true
+        mkdir -p "${SAVED%/*}" && cp "$LOG" "$SAVED" 2>/dev/null || true
     fi
     rm -rf "$WORK"
 }

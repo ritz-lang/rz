@@ -18,6 +18,7 @@ Two guards, each with its own test:
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -276,9 +277,8 @@ def _repo_ignored(rel: str) -> bool:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    "rel",
-    [
+def test_build_output_is_ignored():
+    rels = [
         "projects/iris/build/debug/main_0123abcd.ll",
         "projects/spire/build/release/spire",
         "projects/ritz/examples/tier1_basics/01_hello/build/debug/hello",
@@ -289,7 +289,40 @@ def _repo_ignored(rel: str) -> bool:
         "tmpabc123/out",
         "projects/coreutils/cat",
         "projects/ritz/examples/tier5_async/54_async_fs/async_fs_test",
-    ],
-)
-def test_build_output_is_ignored(rel):
-    assert _repo_ignored(rel), f"{rel} is not git-ignored (#1268)"
+    ]
+    tracked = [rel for rel in rels if not _repo_ignored(rel)]
+    assert not tracked, f"not git-ignored (#1268): {tracked}"
+
+
+# A boot test's serial capture is run output, not a fixture: tracked, every
+# run rewrites it and dirties the tree of whoever ran the boot. The lx boot
+# scripts keep theirs in a SAVED= path, which must be ignored.
+_SAVED_LINE = re.compile(r'^\s*SAVED="\$ROOT_DIR/([^"$]+)"', re.MULTILINE)
+
+
+def _boot_script_saved_logs() -> list[tuple[str, str]]:
+    """(script, repo-relative path) for each boot script's SAVED= log."""
+    out = []
+    for script in sorted((REPO_ROOT / "projects/harland/tools").glob("test_*.sh")):
+        for m in _SAVED_LINE.finditer(script.read_text(errors="replace")):
+            out.append((script.name, m.group(1)))
+    return out
+
+
+@pytest.mark.integration
+def test_serial_logs_are_neither_tracked_nor_saved_where_git_tracks():
+    tracked = [
+        rel
+        for rel in _tracked_regular_files()
+        if rel.endswith(".log") and "serial" in rel.rsplit("/", 1)[-1]
+    ]
+    assert not tracked, (
+        f"serial logs tracked: {tracked}; boot tests write them under build/"
+    )
+    saved = _boot_script_saved_logs()
+    assert saved, "no SAVED= line found; the pattern above has gone stale"
+    unignored = [(s, rel) for s, rel in saved if not _repo_ignored(rel)]
+    assert not unignored, (
+        f"boot scripts save their serial log to a path git would track: "
+        f"{unignored}; save it under the package's build/"
+    )
