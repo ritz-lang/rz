@@ -1,0 +1,88 @@
+# guestrelay: run lx on a pty and copy what its guest prints to the serial
+# line, for the boot tests' init programs.
+#
+# The guest's stdout is the pty, so /dev/tty has a terminal to open; its
+# stdin is a pipe that stays empty and open.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.fd { Fd, Pipe, fd_borrow, pipe }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.term { Pty }
+import ritzlib.timedread { wait_readable }
+
+import lib.hostpty { guest_pty }
+
+const WAIT_MS: i64 = 20
+# How many quiet waits of WAIT_MS end the relay when the pty stays open.
+const QUIET_LIMIT: i64 = 3000
+
+# The step of the relay that failed.
+pub enum RelayError
+    Pty
+    Pipe
+    Spawn
+    Slave
+    Wait
+
+impl RelayError
+    # The step, as the init program's failure line names it.
+    pub fn describe(self: @RelayError) -> StrView
+        match *self
+            RelayError.Pty => "pty"
+            RelayError.Pipe => "pipe"
+            RelayError.Spawn => "spawn"
+            RelayError.Slave => "slave"
+            RelayError.Wait => "wait"
+
+# One read of the pty, copied to the serial line. False at its end.
+fn relay_once(master: @Fd) -> bool
+    var buf: [256]u8
+    let all: [u8] = @buf
+    match master.read(all)
+        Ok(n) =>
+            if n <= 0
+                return false
+            let err: Fd = fd_borrow(2)
+            match err.write_all(all.to(n))
+                Ok(_) => true
+                Err(_) => true
+        Err(_) => false
+
+# Run `argv` (lx and its words) with its output on a pty, copying it to the
+# serial line until the pty closes or stays quiet, then wait for it. Ok is
+# its exit code; Spawn for an empty `argv`.
+pub fn relay_guest(argv: [StrView]) -> Result<i32, RelayError>
+    if argv.len == 0
+        return Err(RelayError.Spawn)
+    var pty: Pty = match guest_pty()
+        Ok(p) => p
+        Err(_) => return Err(RelayError.Pty)
+    var ends: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return Err(RelayError.Pipe)
+    var cmd: Command = command(argv[0], argv)
+    cmd.stdin_from(@ends.read)
+    cmd.stdout_to(pty.slave_fd())
+    cmd.stderr_to(pty.slave_fd())
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(_) => return Err(RelayError.Spawn)
+    match pty.close_slave()
+        Ok(_) => pass
+        Err(_) => return Err(RelayError.Slave)
+    let master: @Fd = pty.master_fd()
+    var quiet: i64 = 0
+    while quiet < QUIET_LIMIT
+        match wait_readable(master, WAIT_MS)
+            Ok(ready) =>
+                if ready
+                    if not relay_once(master)
+                        break
+                    quiet = 0
+                else
+                    quiet += 1
+            Err(_) => break
+    match child.wait()
+        Ok(code) => Ok(code)
+        Err(_) => Err(RelayError.Wait)

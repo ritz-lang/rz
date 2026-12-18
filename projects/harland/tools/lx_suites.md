@@ -65,10 +65,12 @@ with Linux for both shells and both sets of utilities.
 
 ```sh
 bash "$tools/test_lx_l4_boot.sh"
+bash "$tools/test_lx_smp_boot.sh"
 KEEP_WORK="$work/linux" bash "$tools/test_lx_linux_boot.sh"
 ```
 
-The pthread test updates the recorded serial transcript. The network test
+The pthread test updates the recorded serial transcript. The SMP test runs
+the threads of one process on two vCPUs at once. The network test
 uses three boots on one scratch disk. Its mirror serves signed Alpine
 packages. Its local HTTPS fixture serves the C project and probes the guest
 listener. The boot driver uses a pseudo-terminal.

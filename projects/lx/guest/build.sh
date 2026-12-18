@@ -23,3 +23,6 @@ gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -f
 gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -ffreestanding -Wall -Wextra -s \
     -o forkstorm forkstorm.c
 musl-gcc -Wall -Wextra -Werror -static -no-pie -O2 -s -pthread -o l4test l4test.c
+# smptest needs linux-headers too (linux/futex.h): harland's
+# test_lx_smp_boot.sh runs it.
+musl-gcc -Wall -Wextra -Werror -static -no-pie -O2 -s -pthread -o smptest smptest.c

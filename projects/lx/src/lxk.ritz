@@ -116,7 +116,8 @@ import lib.layout {
     I64_MAX, U32_MAX, U64_MAX, USER_HI, USER_LO, USER_RFLAGS, VCPU_COUNT_GPA, WNOHANG,
     FX_FCW_RESET, FX_MXCSR_OFF, FX_MXCSR_RESET, FX_QWORDS, GDT_LEN, LXK_CPUS,
     PC_CPU, PC_CUR, PC_FX, PC_KSTACK, PC_PF_CR2, PC_PF_ERR, PC_PF_RIP, PC_SAVE, PC_SELF, PC_TSS,
-    PC_USER_SAVE, TSS_BYTES, TSS_IOMAP, TSS_RSP0, TSS_SEL, kstack_top, percpu_page, MSR_GS_BASE,
+    PC_TABLES, PC_TLB_SEEN, PC_USER_SAVE, TSS_BYTES, TSS_IOMAP, TSS_RSP0, TSS_SEL, kstack_top,
+    percpu_page, MSR_GS_BASE,
     MSR_KERNEL_GS_BASE, PC_IDLE, PC_PARK, CONCURRENT_GPA, EXCHANGE_GPA, NATIVE_SHM_NOTIFY,
     NET_MAP_GPA, NET_STATE_BYTES, NET_STATE_GPA,
 }
@@ -363,17 +364,18 @@ var g_handed: bool
 struct CpuState
     slice_armed: bool       # its own host slice timer is armed and has not fired
     fs_live: Option<u64>    # the FS base its MSR holds, once lxk has written it
-    pt_seen: u64            # how many of g_pt_changes its TLB has seen
     rt_budget: RtBudget     # the time realtime tasks have run on it this period
 
 impl CpuState
     fn fresh() -> CpuState
-        CpuState { slice_armed: false, fs_live: None, pt_seen: 0, rt_budget: RtBudget.fresh() }
+        CpuState { slice_armed: false, fs_live: None, rt_budget: RtBudget.fresh() }
 
 var g_cpus: [CPU_LIMIT]CpuState
 # Changes lxk has made to page tables. invlpg drops a stale entry only on
 # the vCPU that runs it, and every vCPU runs as one guest address space: one
-# whose TLB has seen fewer reloads CR3 before it runs a task.
+# whose TLB has seen fewer (its PC_TLB_SEEN) reloads CR3 before it runs a
+# task or reads user memory, and one in ring 3 on the changed tables is made
+# to at once (shoot_down). Written under the kernel lock, read without it.
 var g_pt_changes: u64
 var g_pfds: [128]u8
 var g_hostfds: [128]u8
@@ -2683,6 +2685,7 @@ fn linux_munmap(addr: u64, len: u64) -> i64
 
 const LINUX_GETTIMEOFDAY: u64 = 96
 const LINUX_TIME: u64 = 201
+const LINUX_GETCPU: u64 = 309
 const LINUX_CLOCK_SETTIME: u64 = 227
 const LINUX_CLOCK_GETRES: u64 = 229
 
@@ -4431,18 +4434,62 @@ fn write_cr3(value: u64)
     asm x86_64:
         movq {value}, %rax
         movq %rax, %cr3
-    g_cpus[g_cpu].pt_seen = g_pt_changes
+    atomic_store(tlb_seen_of(g_cpu), g_pt_changes)
 
-# Drop page `va` from this vCPU's TLB after a change to its leaf. The
-# other vCPUs learn of it from g_pt_changes.
+# Drop page `va` from this vCPU's TLB after a change to its leaf, and from
+# every other vCPU's that runs ring 3 on the same tables. The rest learn of
+# it from g_pt_changes.
 fn invlpg(va: u64)
     asm x86_64:
         movq {va}, %rax
         invlpg (%rax)
-    let current: bool = g_cpus[g_cpu].pt_seen == g_pt_changes
-    g_pt_changes += 1
+    let seen: *u64 = tlb_seen_of(g_cpu)
+    let current: bool = atomic_load(seen) == g_pt_changes
+    atomic_store(@g_pt_changes, g_pt_changes + 1)
     if current
-        g_cpus[g_cpu].pt_seen = g_pt_changes
+        atomic_store(seen, g_pt_changes)
+    shoot_down(read_cr3())
+
+# Where vCPU `cpu` records how many of g_pt_changes its TLB has seen.
+fn tlb_seen_of(cpu: i64) -> *u64
+    match percpu_page(cpu)
+        Some(page) => (page + PC_TLB_SEEN) as *u64
+        None => unreachable("every vCPU below LXK_CPUS has a page")
+
+# Wait until no other vCPU runs ring 3 on `tables` with a TLB older than
+# lxk's last change. Each one that does gets the IPI, which brings it into
+# lxk (lock_kernel), where its TLB is brought up to date before it touches
+# user memory again.
+fn shoot_down(tables: u64)
+    if not concurrent()
+        return
+    let changes: u64 = g_pt_changes
+    for cpu in 0..g_cpu_count
+        if cpu != g_cpu
+            let page: u64 = match percpu_page(cpu)
+                Some(p) => p
+                None => unreachable("every vCPU below LXK_CPUS has a page")
+            if stale_in_user(page, tables, changes)
+                kick_vcpu(cpu)
+                while stale_in_user(page, tables, changes)
+                    asm x86_64:
+                        pause
+
+# True when the vCPU of `page` runs ring 3 on `tables` with a TLB that has
+# seen fewer than `changes`.
+fn stale_in_user(page: u64, tables: u64, changes: u64) -> bool
+    let running: u64 = atomic_load((page + PC_TABLES) as *u64)
+    running == tables and atomic_load((page + PC_TLB_SEEN) as *u64) < changes
+
+# Bring this vCPU's TLB up to g_pt_changes. `page` is its own.
+fn tlb_catch_up(page: u64)
+    let seen: *u64 = (page + PC_TLB_SEEN) as *u64
+    let changes: u64 = atomic_load(@g_pt_changes)
+    if atomic_load(seen) != changes
+        asm x86_64:
+            movq %cr3, %rax
+            movq %rax, %cr3
+        atomic_store(seen, changes)
 
 # A page table changed in a way only a CR3 reload makes every vCPU see.
 fn tables_changed()
@@ -5057,7 +5104,7 @@ fn plant(slot: i64)
     # Reloading an unchanged table would only flush the TLB, which costs
     # every later access a walk.
     let cr3: u64 = g_tasks[slot].cr3
-    if cr3 != 0 and (cr3 != read_cr3() or g_cpus[g_cpu].pt_seen != g_pt_changes)
+    if cr3 != 0 and (cr3 != read_cr3() or atomic_load(tlb_seen_of(g_cpu)) != g_pt_changes)
         let taken: [u8] = span_at(g_plan.arena_map_gpa, g_plan.arena_pages)
         match g_plan.root_of(cr3, taken)
             TaskRoot.Boot | TaskRoot.Table => write_cr3(cr3)
@@ -5292,18 +5339,18 @@ fn wake_parent(slot: i64)
 # park.
 fn park_halt(why: u64) -> i64
     store_u32(cpu_page() + PC_PARK, why as u32)
-    leave_task_tables()
-    unlock_kernel()
+    unlock_kernel_idle()
     store_u64(PARK_GPA, why)
     while true
         asm x86_64:
             hlt
 
-# Load the boot tables before this vCPU drops the lock with no task to run:
-# another vCPU may then reap the task it last ran and free its tables, and a
-# CR3 still holding them would walk freed pages. Planting a task loads its own.
-fn leave_task_tables()
+# Drop the lock with no task to run, on the boot tables: another vCPU may
+# then reap the task this one last ran and free its tables, and a CR3 still
+# holding them would walk freed pages. Planting a task loads its own.
+fn unlock_kernel_idle()
     write_cr3(PT_GPA)
+    release_kernel(0)
 
 fn rank_of(run: @RunState, throttled: bool) -> i64
     if throttled then run.sched.throttled_rank() else run.sched.rank()
@@ -7343,12 +7390,16 @@ fn user_slot(off: u64) -> u64
 var g_kernel_lock: u64
 
 # Take the kernel lock, then make the globals this vCPU's: its number, its
-# task, and that task's files and memory.
+# task, and that task's files and memory. Its TLB is current before lxk
+# reads user memory: a holder's shoot_down stops waiting for it once it is
+# in lxk (PC_TABLES 0), and it catches up on taking the lock.
 fn lock_kernel()
+    let page: u64 = cpu_page()
+    atomic_store((page + PC_TABLES) as *u64, 0)
     while atomic_xchg(@g_kernel_lock, 1) != 0
         asm x86_64:
             pause
-    let page: u64 = cpu_page()
+    tlb_catch_up(page)
     g_cpu = load_u64(page + PC_CPU) as i64
     g_cur = load_u64(page + PC_CUR) as i64
     if task_ok(g_cur)
@@ -7358,13 +7409,19 @@ fn lock_kernel()
         g_break = g_tasks[vm].brk
         g_anon = g_tasks[vm].anon
 
-# Keep this vCPU's task and its memory state, bring in every other vCPU
-# that now has a task to run, then drop the kernel lock.
+# Drop the kernel lock to return to the task planted on this vCPU's tables.
 fn unlock_kernel()
+    release_kernel(read_cr3())
+
+# Keep this vCPU's task and its memory state, bring in every other vCPU
+# that now has a task to run, record `tables` as the ones it runs ring 3 on
+# (0 for none), then drop the kernel lock.
+fn release_kernel(tables: u64)
     store_u64(cpu_page() + PC_CUR, g_cur as u64)
     keep_memory()
     if concurrent()
         wake_vcpus()
+    atomic_store((cpu_page() + PC_TABLES) as *u64, tables)
     atomic_store(@g_kernel_lock, 0)
 
 # Send the IPI to every other vCPU with a task ready that would not reach
@@ -7426,8 +7483,7 @@ fn ready_on(cpu: i64) -> bool
 fn idle_wait()
     let page: u64 = cpu_page()
     store_u32(page + PC_IDLE, 1)
-    leave_task_tables()
-    unlock_kernel()
+    unlock_kernel_idle()
     let _woke: i64 = hypercall(Syscall.VmIdle as i64, 0, 0, 0, 0)
     lock_kernel()
     store_u32(page + PC_IDLE, 0)
@@ -7693,12 +7749,9 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             g_last_cpu = g_run[child].vcpu
             pid
 
-# The vCPU a new thread runs on: the next one while the vCPUs take turns;
-# its process's when they run at once, since lxk edits an address space's
-# tables on the vCPU that runs it and has no TLB shootdown for another.
+# The vCPU a new thread runs on: the next one, round robin. A change to
+# the tables it shares reaches the other vCPUs through shoot_down.
 fn thread_vcpu() -> i64
-    if concurrent()
-        return g_run[g_cur].vcpu
     next_cpu(g_last_cpu, g_cpu_count)
 
 # The vCPU a forked process runs on: its parent's, unless the vCPUs run at
@@ -11789,6 +11842,15 @@ fn linux_set_affinity(pid: u64, size: u64, va: u64) -> i64
     g_tasks[slot].affinity = want
     0
 
+# getcpu: the vCPU the caller runs on, and NUMA node 0. Either pointer may
+# be null.
+fn linux_getcpu(cpu_va: u64, node_va: u64) -> i64
+    if cpu_va != 0 and store_user_i32(cpu_va, g_cpu) < 0
+        return EFAULT
+    if node_va != 0 and store_user_i32(node_va, 0) < 0
+        return EFAULT
+    0
+
 # The task a sched_*affinity pid names: the caller for 0.
 fn affinity_target(pid: u64) -> i64
     if pid == 0 then g_cur else find_pid(pid as i64)
@@ -12396,6 +12458,8 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_clock_settime(a1, a2)
     if nr == LINUX_GETRANDOM
         return linux_getrandom(a1, a2, a3)
+    if nr == LINUX_GETCPU
+        return linux_getcpu(a1, a2)
     if nr == LINUX_READLINK
         return linux_readlink(a1, a2, a3)
     if nr == LINUX_READLINKAT
@@ -13178,8 +13242,8 @@ pub fn fault_to_user()
 # entry. A vCPU keeps its GS base (its page) across parks, since with the
 # vCPUs running at once CPU_GPA may name another; on its first entry it has
 # none, and takes the page of the vCPU the host names at CPU_GPA (masked to
-# LXK_CPUS - 1). It loads lxk's IDT (IDTR_GPA) before it
-# waits for the kernel lock, so a vector that reaches it there finds lxk's
+# LXK_CPUS - 1), leaving CPU_TAKEN there for the host. It loads lxk's IDT
+# (IDTR_GPA) before it waits for the kernel lock, so a vector that reaches it there finds lxk's
 # gates and not the host's start-up table, takes that page's kernel stack,
 # applies finished reads, and returns into whichever task schedule planted.
 [[naked]]
@@ -13191,8 +13255,9 @@ pub fn lxk_vcpu_entry()
         rdmsr
         orl %edx, %eax
         jnz 1f
-        movabs $0x103200, %rax
-        movq (%rax), %rax
+        movabs $0x103200, %r8
+        movq (%r8), %rax
+        movq $-1, (%r8)
         andq $3, %rax
         shlq $12, %rax
         movabs $0x104000, %rdx

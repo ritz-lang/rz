@@ -109,8 +109,9 @@ ELF_FIXTURES: frozenset[str] = frozenset({
     # test_linux.ritz, busybox-job by harland/tools/test_lx_l3_boot.sh,
     # l4test by harland/tools/test_lx_l4_boot.sh, captest (no libc) by
     # harland/tools/test_lx_cap_boot.sh, c6test by
-    # harland/tools/test_lx_c6_boot.sh, and forkstorm (no libc) by
-    # harland/tools/test_lx_l9_boot.sh.
+    # harland/tools/test_lx_c6_boot.sh, forkstorm (no libc) by
+    # harland/tools/test_lx_l9_boot.sh, and smptest by
+    # harland/tools/test_lx_smp_boot.sh.
     "projects/lx/guest/busybox-job",
     "projects/lx/guest/busybox-musl",
     "projects/lx/guest/c6test",
@@ -118,6 +119,7 @@ ELF_FIXTURES: frozenset[str] = frozenset({
     "projects/lx/guest/forkstorm",
     "projects/lx/guest/hello-musl",
     "projects/lx/guest/l4test",
+    "projects/lx/guest/smptest",
 })
 
 # Compiler-emitted LLVM IR starts with this line (ritz0 and clang both write
