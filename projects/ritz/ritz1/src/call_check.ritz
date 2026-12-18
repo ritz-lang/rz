@@ -59,8 +59,7 @@ import ast
 import types
 import diag          # the error prefix
 import ast_helpers
-import interp        # interp_parse_expr: Sema parses print placeholders
-import interp_text   # interp_lit_has_placeholder, interp_split_literal
+import interp_text   # interp_lit_has_placeholder
 import main_abi      # main_abi_call_msg
 import ast_query     # eprint_bytes, mem_builtin_of, is_tagged_enum_type,
                      # LocalVar and the array-dims helpers, lent_self_call_view_in
@@ -79,7 +78,7 @@ import ritzlib.strview
 import ritzlib.string
 import compile_arena   # compile_join2
 import ritzlib.fs { path_basename }
-import ritzlib.option   # interp_split_literal, interp_parsed_at
+import ritzlib.option
 
 # >0 inside an operand emit_expr_call never lowers (`sizeof(x)`, a
 # non-literal `print(x)`): its calls aren't judged.
@@ -1003,7 +1002,7 @@ fn cc_print_arg(sm: *Sema, e: *Expr)
 # True for a name emit_expr_call lowers inline before it looks for a fn: the
 # print / format / alloca / sizeof builtins, the SIMD and x86 intrinsics,
 # the memory builtins.
-fn cc_builtin(name_sv: StrView) -> bool
+pub fn call_check_builtin(name_sv: StrView) -> bool
     var len: i32 = name_sv.len as i32
     if name_sv.eq("print") or name_sv.eq("eprint")
         return true
@@ -1049,10 +1048,10 @@ fn cc_overflow_builtin(name_sv: StrView) -> bool
         return true
     name_sv.eq("__ritz_mul_wrapped")
 
-# 1 for a println/eprintln/write/writeln call emit_expr_call lowers through
+# True for a println/eprintln/write/writeln call emit_expr_call lowers through
 # Display: the literal ritz0 reads as an InterpString, in the
 # position the special case names. Anything else is the ordinary function.
-fn cc_interp_literal_call(e: *Expr) -> bool
+pub fn call_check_interp_call(e: *Expr) -> bool
     let n: StrView = e.func_name
     if n.eq("println") or n.eq("eprintln")
         if e.args != null and e.args.next == null
@@ -1137,9 +1136,8 @@ pub fn call_check_call(sm: *Sema, e: *Expr)
     if cc_variant_ctor(sm, e)
         payload_check_call(sm, e)
         return
-    if cc_builtin(e.func_name) or cc_interp_literal_call(e)
+    if call_check_builtin(e.func_name) or call_check_interp_call(e)
         cc_print_arg(sm, e)
-        cc_interp_names(sm, e)
         return
     let full: StrView = cc_full_name(e)
     var fd: *FnDef = null
@@ -1222,108 +1220,11 @@ pub fn call_check_names_nothing(sm: *Sema, e: *Expr) -> bool
     if e.kind != ExprKind.Call or e.func_name.len == 0 or e.call_type_suffix.len > 0
         return false
     let name: StrView = e.func_name
-    if cc_builtin(name) or cc_interp_literal_call(e) or cc_known_ident(sm, name)
+    if call_check_builtin(name) or call_check_interp_call(e) or cc_known_ident(sm, name)
         return false
     if name.eq("Some") or name.eq("Ok") or name.eq("Err")
         return false
     cc_named_fn(sm, e) == null
-
-# The names in a print / format_into / println / write literal's `{expr}`
-# placeholders (ritz0's InterpString, name_resolver.py).  Sema is the pass
-# that parses them: each parse of the literal the emitter
-# splits (interp_split_literal) is noted on it (Expr.interp) for the emitter
-# to lower, and one that is not exactly one expression is refused here,
-# where the emitter would have read it (interp_spec_parsed).  Refusing it
-# here reports it with the other Sema errors, not once every Sema check has
-# passed.
-fn cc_interp_names(sm: *Sema, e: *Expr)
-    if e.args == null
-        return
-    var lit: *Expr = e.args
-    let n: StrView = e.func_name
-    if n.eq("format_into") or n.eq("write") or n.eq("writeln")
-        lit = e.args.next
-    if lit == null or lit.kind != ExprKind.StringLit or lit.ident.ptr == null or lit.ident.len < 3
-        return
-    let split: bool = match interp_split_literal(e)
-        Some(x) => x == lit
-        None => false
-    let is_format: bool = e.func_name.eq("format_into")
-    let body: StrView = lit.ident.skip(1).take(lit.ident.len - 2)
-    if split and interp_has_quoted_brace(body)
-        sema_error_at(sm, lit.span.line, lit.span.col)
-        eprints("a print placeholder can't hold a string literal: ")
-        eprints("this `{` closes only past a `\\\"`; write `\\{` for a literal brace, ")
-        eprints("or bind the string to a name and print `{name}`\n")
-    var from: i32 = 0
-    loop
-        let slot: InterpSlot = match interp_next_slot(body, from)
-            Some(found) => found
-            None => break
-        let text: StrView = body.skip(slot.open + 1).take((slot.close - slot.open - 1) as i64)
-        let colon: i32 = interp_spec_colon(text)
-        var expr: StrView = text
-        var spec: StrView = strview_empty()
-        if colon >= 0
-            expr = text.take(colon as i64)
-            spec = text.skip((colon + 1) as i64)
-        # The expression's offset in the raw literal, quotes included.
-        let at: i32 = slot.open + 2
-        match cc_interp_parse(sm, lit, split, at, expr.len as i32, interp_spec_parsed(colon >= 0, spec, is_format))
-            Some(x) => cc_interp_walk(sm, x)
-            None => pass
-        from = slot.close + 1
-
-# The placeholder of `lit` whose expression is the `len` bytes at raw offset
-# `at` (InterpParse.at), parsed: Sema's earlier parse when the literal has
-# one, else a new one, noted on a literal the emitter splits.  None when the
-# text is not exactly one expression; `lowered`: the emitter reads this one,
-# so that is refused, as the emitter refuses it.
-fn cc_interp_parse(sm: *Sema, lit: *Expr, split: bool, at: i32, len: i32, lowered: bool) -> Option<*Expr>
-    if split
-        match interp_parsed_at(lit, at)
-            Some(seen) => return Some(seen)
-            None => pass
-    let x: *Expr = interp_parse_expr(sm.pctx, lit.ident.skip(at).take(len as i64), lit.span.line, lit.span.col)
-    if x != null
-        if split
-            interp_note_parse(lit, at, x)
-        return Some(x)
-    if split and lowered
-        sema_error_at(sm, lit.span.line, lit.span.col)
-        eprints("invalid interpolation expression: a `{...}` placeholder must hold exactly one expression (write `{{` for a literal brace)\n")
-    None
-
-# A placeholder's names, as sema_walk would judge them: a qualifier (`E.V`,
-# `T.m(..)`) names no value.
-fn cc_interp_walk(sm: *Sema, x: *Expr)
-    if x == null
-        return
-    match x.kind
-        ExprKind.Ident =>
-            call_check_ident(sm, x)
-        ExprKind.Member | ExprKind.Method =>
-            if x.left != null and x.left.kind == ExprKind.Ident
-                call_check_qualifier(x.left)
-            cc_interp_walk(sm, x.left)
-            if x.kind == ExprKind.Method
-                cc_interp_list(sm, x.args)
-        ExprKind.Binary | ExprKind.Index =>
-            cc_interp_walk(sm, x.left)
-            cc_interp_walk(sm, x.right)
-        ExprKind.Unary =>
-            cc_interp_walk(sm, x.operand)
-        ExprKind.Cast =>
-            cc_interp_walk(sm, x.left)
-        ExprKind.Call =>
-            cc_interp_list(sm, x.args)
-        _ => pass
-
-fn cc_interp_list(sm: *Sema, first: *Expr)
-    var a: *Expr = first
-    while a != null
-        cc_interp_walk(sm, a)
-        a = a.next
 
 # `E.C` with `E` an enum that declares no `C`: ritz0's "Unknown variant C in
 # enum E", where it is written.  The emitter said "unhandled EXPR_MEMBER".

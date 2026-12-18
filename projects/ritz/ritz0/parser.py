@@ -14,6 +14,7 @@ Syntax features:
 """
 
 import re
+from dataclasses import replace
 from typing import List, Optional, Callable
 from tokens import Token, TokenType, Span, KEYWORDS
 from lexer import Lexer, LexerError, UNMATCHED_INDENT, relayout
@@ -840,10 +841,12 @@ class Parser:
         if expr_str.isidentifier() and expr_str not in KEYWORDS:
             return rast.Ident(parent_span, expr_str)
 
-        # Complex expression: lex and parse it
+        # Complex expression: lex and parse it.  Every token takes the
+        # literal's place, as a simple name does, so an error in the
+        # expression is reported at the literal, not at 1:1.
         try:
             lexer = Lexer(expr_str, parent_span.file)
-            tokens = list(lexer.tokenize())
+            tokens = [replace(tok, span=parent_span) for tok in lexer.tokenize()]
             sub_parser = Parser(tokens)
             return sub_parser.parse_expr()
         except (LexerError, ParseError) as e:
