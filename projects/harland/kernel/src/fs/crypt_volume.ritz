@@ -1,0 +1,185 @@
+# Harland - the encrypted storage volume, attached
+#
+# An encrypted volume (fs/storage_detect.ritz) mounts once its key is
+# installed. Its header comes from the primary region, or the backup when
+# the primary does not parse (cryptosec.fde_header headers_read, the codec
+# the unlock client uses), and names the cipher and the volume id; the crypt
+# block layer (fs/crypt_block.ritz) is attached over the storage driver with
+# those and the installed key. Goliath then sees the payload as its device.
+#
+# The kernel's one mounted volume is a static here, so its key schedule has
+# one home, which the machine's end wipes (fs/key_end.ritz). Apart from that
+# static this reads only the BlockDevice it is handed, so
+# test/test_kfs_crypt_mount.ritz runs it on the host.
+# docs/FULL_DISK_ENCRYPTION.md, "Unlock, and why it comes before Prism".
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import cryptosec.fde_header {
+    CipherId, Header, HeaderCopy, HeaderError, HeaderIo, HEADER_REGION_BYTES, headers_read
+}
+import goliath.block_store { BlockDevice, BLOCK_SECTOR_SIZE }
+import fs.crypt_block {
+    CryptDevice, CryptError, SimdGuard, crypt_attach, CIPHER_CHACHA20, CIPHER_XTS
+}
+
+# The volume's sector: the storage driver's and Goliath's.
+const VOLUME_SECTOR_BYTES: u32 = 512
+const REGION_SECTORS: u64 = (HEADER_REGION_BYTES / BLOCK_SECTOR_SIZE) as u64
+const CHACHA20_KEY_BYTES: i64 = 32
+const XTS_KEY_BYTES: i64 = 64
+
+# Why an encrypted volume was not attached.
+pub enum CryptVolumeError
+    # Neither header copy parses (or both do and disagree): the codec's
+    # error. Io when the device refused a header read.
+    Header(HeaderError)
+    # The key is not the length the header's cipher takes.
+    KeyMismatch(i64)
+    # The crypt layer refused the header's geometry or the key.
+    Attach(CryptError)
+    # A volume is already attached: a live mount is never re-keyed.
+    Busy
+
+# Byte range `at..end` of a `len`-byte record that its sector `i` holds.
+struct SectorPiece
+    at: i64
+    end: i64
+
+fn sector_piece(i: i64, len: i64) -> SectorPiece
+    let at: i64 = i * BLOCK_SECTOR_SIZE
+    let end: i64 = if at + BLOCK_SECTOR_SIZE < len then at + BLOCK_SECTOR_SIZE else len
+    SectorPiece { at: at, end: end }
+
+# The sectors a `len`-byte record spans.
+fn sectors_for(len: i64) -> i64
+    (len + BLOCK_SECTOR_SIZE - 1) / BLOCK_SECTOR_SIZE
+
+# The two header regions of a block device, as the FDE codec reads and
+# writes them: whole sectors at either end, outside the payload.
+pub struct BlockHeaders
+    dev: BlockDevice
+
+impl BlockHeaders
+    # The first sector of `copy`'s region. Err(DeviceTooSmall) when the two
+    # regions and a payload sector do not fit.
+    fn region_start(self: @BlockHeaders, copy: HeaderCopy) -> Result<u64, HeaderError>
+        if self.dev.sectors < REGION_SECTORS * 2 + 1
+            return Err(HeaderError.DeviceTooSmall(self.dev.sectors))
+        match copy
+            HeaderCopy.Primary => Ok(0)
+            HeaderCopy.Backup => Ok(self.dev.sectors - REGION_SECTORS)
+
+impl HeaderIo for BlockHeaders
+    fn device_sectors(self: @BlockHeaders) -> u64
+        self.dev.sectors
+
+    fn sector_bytes(self: @BlockHeaders) -> u32
+        VOLUME_SECTOR_BYTES
+
+    fn read_header(self: @&BlockHeaders, copy: HeaderCopy, out: [u8]) -> Result<i64, HeaderError>
+        let first: u64 = self.region_start(copy)?
+        let len: i64 = if out.len < HEADER_REGION_BYTES then out.len else HEADER_REGION_BYTES
+        var sector: [512]u8 = [0; 512]
+        let staged: [u8] = @sector
+        let read: fn(*u8, u64, u32, *u8) -> i32 = self.dev.read
+        for i in 0..sectors_for(len)
+            if read(self.dev.dev, first + i as u64, 1, staged.ptr) != 0
+                return Err(HeaderError.Io)
+            let piece: SectorPiece = sector_piece(i, len)
+            out.slice(piece.at, piece.end).copy_from(staged.to(piece.end - piece.at))
+        Ok(len)
+
+    fn write_header(self: @&BlockHeaders, copy: HeaderCopy, data: [u8]) -> Result<(), HeaderError>
+        let first: u64 = self.region_start(copy)?
+        if data.len > HEADER_REGION_BYTES
+            return Err(HeaderError.BadHeaderSize(data.len))
+        var sector: [512]u8 = [0; 512]
+        let staged: [u8] = @sector
+        let write: fn(*u8, u64, u32, *u8) -> i32 = self.dev.write
+        for i in 0..sectors_for(data.len)
+            let piece: SectorPiece = sector_piece(i, data.len)
+            staged.fill(0)
+            staged.to(piece.end - piece.at).copy_from(data.slice(piece.at, piece.end))
+            if write(self.dev.dev, first + i as u64, 1, staged.ptr) != 0
+                return Err(HeaderError.Io)
+        Ok(())
+
+    fn flush(self: @&BlockHeaders) -> Result<(), HeaderError>
+        let flush: fn(*u8) -> i32 = self.dev.flush
+        if flush(self.dev.dev) != 0
+            return Err(HeaderError.Io)
+        Ok(())
+
+# The key length a header's cipher takes.
+fn cipher_key_bytes(cipher: CipherId) -> i64
+    match cipher
+        CipherId.ChaCha20 => CHACHA20_KEY_BYTES
+        CipherId.Xts => XTS_KEY_BYTES
+
+# The crypt layer's id for a header's cipher.
+fn crypt_cipher(cipher: CipherId) -> u32
+    match cipher
+        CipherId.ChaCha20 => CIPHER_CHACHA20
+        CipherId.Xts => CIPHER_XTS
+
+# Attach `inner` as the encrypted volume its header describes, under `key`,
+# into `state`. Ok is the payload as Goliath's device; it borrows `state`,
+# which must outlive it. On an Err `state` is untouched.
+pub fn volume_attach(
+    state: *CryptDevice,
+    inner: BlockDevice,
+    key: [u8],
+    guard: SimdGuard,
+) -> Result<BlockDevice, CryptVolumeError>
+    var headers: BlockHeaders = BlockHeaders { dev: inner }
+    let header: Header = match headers_read(@&headers)
+        Ok(h) => h
+        Err(why) => return Err(CryptVolumeError.Header(why))
+    if key.len != cipher_key_bytes(header.cipher())
+        return Err(CryptVolumeError.KeyMismatch(key.len))
+    var volume_id: [4]u8 = header.cipher_volume_id()
+    match crypt_attach(state, inner, crypt_cipher(header.cipher()), key, @volume_id,
+                       VOLUME_SECTOR_BYTES, guard)
+        Ok(_) => Ok(state.block_device())
+        Err(why) => Err(CryptVolumeError.Attach(why))
+
+# The kernel's mounted volume: the CryptDevice its owner (kfs) keeps for
+# the life of the kernel, from the first attach. Module state because the
+# machine's end, a panic included, must reach it with nothing in hand.
+var g_volume: Option<*CryptDevice> = None
+var g_attached: bool = false
+
+# Attach the storage device `inner` as the kernel's volume under `key`, into
+# `state`: volume_attach, or Busy while a volume is attached. `state` must
+# live as long as the kernel; the device returned borrows it until
+# storage_volume_wipe.
+pub fn storage_volume_attach(state: *CryptDevice, inner: BlockDevice, key: [u8],
+                             guard: SimdGuard) -> Result<BlockDevice, CryptVolumeError>
+    if g_attached
+        return Err(CryptVolumeError.Busy)
+    let dev: BlockDevice = volume_attach(state, inner, key, guard)?
+    g_volume = Some(state)
+    g_attached = true
+    Ok(dev)
+
+# Whether the kernel's volume is attached.
+pub fn storage_volume_attached() -> bool
+    g_attached
+
+# Zero the kernel's volume key and detach it: every later transfer on its
+# device is refused. Idempotent. Allocates nothing and takes no lock, so a
+# panic may call it.
+pub fn storage_volume_wipe()
+    match g_volume
+        Some(volume) => volume.wipe()
+        None => pass
+    g_attached = false
+
+# Whether no volume is attached and its key schedules are all zero.
+pub fn storage_volume_zeroed() -> bool
+    if g_attached
+        return false
+    match g_volume
+        Some(volume) => volume.key_zeroed()
+        None => true

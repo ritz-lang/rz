@@ -5,8 +5,10 @@
 #
 #   * memory: a goliath Allocator over the kernel heap (kalloc / kfree)
 #   * disk:   a goliath BlockDevice over a virtio-blk device holding a
-#             Goliath 2 pool (fs/g2.ritz). kfs_mount (at boot, or after the
-#             volume key is installed) loads the persistent subtree from it
+#             Goliath 2 pool (fs/g2.ritz), through the crypt block layer
+#             when the volume is encrypted (fs/crypt_volume.ritz). kfs_mount
+#             (at boot, or after the volume key is installed) loads the
+#             persistent subtree from it
 #             into RAM; every change to the subtree is made to the pool too,
 #             and kfs_save commits it. A disk that holds a Goliath 1 image is
 #             converted once, at mount (fs/storage_claim.ritz).
@@ -64,7 +66,10 @@ import fs.route {
 }
 pub import fs.layout { OlderSubtree }
 import fs.layout { Layout, persist_layout }
-import fs.storage_claim { StorageClaim, Claimed, storage_claim, storage_claimed }
+import fs.storage_claim { BlankRule, StorageClaim, Claimed, storage_claim, storage_claimed }
+import fs.block_key { BlockKey, block_key_take, block_key_wipe }
+import fs.crypt_block { CryptDevice, CryptError, SimdGuard }
+import fs.crypt_volume { CryptVolumeError, storage_volume_attach, storage_volume_wipe }
 import goliath.dir_entry { NsEntry }
 pub import fs.storage_detect { StorageMode, StorageState }
 import fs.storage_detect { SectorRead, DETECT_SECTOR_BYTES, detect_storage_mode, storage_state }
@@ -194,6 +199,9 @@ var g_kfs_mode: StorageMode = StorageMode.Plain
 var g_kfs_key_ready: bool = false
 # Whether kfs_mount has run (or found no device): the image is attached once.
 var g_kfs_mounted: bool = false
+# The encrypted volume's crypt layer, allocated at its first mount and kept
+# for the life of the kernel, as g_kfs_dev borrows it.
+var g_kfs_crypt: *CryptDevice = 0 as *CryptDevice
 # Its commits and saves: the gate, `pending`, the faults (fs/persist.ritz)
 var g_kfs_persist: Persist
 # kfs_mount's verdict on the storage device (fs/storage_claim.ritz)
@@ -282,11 +290,19 @@ pub fn kfs_init(storage: *VirtioBlkDevice, format: bool, mode: StorageMode,
         return -1
     0
 
-# The volume key is installed (BlockKeyInstall). That syscall
-# calls this and then kfs_mount; an Encrypted volume refuses to mount until
-# it has. A plain volume never waits.
-pub fn kfs_key_installed()
+# The volume key is installed (BlockKeyInstall): an encrypted volume mounts
+# with it now. 0, or the mount's errno (kfs_mount), which the syscall returns
+# to the unlock client. A plain volume has nothing to wait for: 0.
+pub fn kfs_key_installed() -> i32
+    if g_kfs_mode != StorageMode.Encrypted
+        return KFS_OK
     g_kfs_key_ready = true
+    kfs_mount()
+
+# Whether the encrypted volume is mounted: its key may not be replaced
+# under it (BlockKeyInstall answers Busy).
+pub fn kfs_volume_live() -> bool
+    g_kfs_mode == StorageMode.Encrypted and g_kfs_mounted
 
 # Mount the storage volume: attach it (the cipher layer wraps the device at
 # the BlockDevice below), load the persistent namespace from its pool, bring
@@ -300,7 +316,8 @@ pub fn kfs_key_installed()
 # volume whose key is not installed; -1 if a mount point can't be made; 0
 # with no device or a layout that fails (logged). Errno.Again while another
 # caller's pool open is parked on the deep stack; Errno.NoMem when there is
-# no deep stack.
+# no deep stack. An encrypted volume that does not mount (encrypted_errno)
+# is left locked, its key wiped, for the unlock client to try again.
 pub fn kfs_mount() -> i32
     var rc: i32 = KFS_OK
     match on_deep_stack<i32>(mount_into, @&rc)
@@ -326,14 +343,34 @@ fn mount_attach() -> i32
     # loads into, or replaces, the persistent store and tree they read.
     kfs_store_begin(@g_kfs_pstore)
     defer g_live.end(@g_kfs_pstore)
-    g_kfs_dev = BlockDevice {
+    let raw: BlockDevice = BlockDevice {
         dev: g_kfs_storage as *u8,
         sectors: g_kfs_storage.capacity,
         read: kfs_dev_read,
         write: kfs_dev_write,
         flush: kfs_dev_flush
     }
-    let claimed: Claimed = storage_claim(@g_kfs_dev, @g_kfs_pstore, @g_kfs_pns, g_kfs_format, time_ns() as i64)
+    let encrypted: bool = g_kfs_mode == StorageMode.Encrypted
+    var blank: BlankRule = BlankRule.HeaderArea
+    if encrypted
+        g_kfs_dev = match encrypted_device(raw)
+            Ok(dev) => dev
+            Err(e) =>
+                block_key_wipe()
+                return e as i32
+        blank = BlankRule.Unwritten
+    else
+        g_kfs_dev = raw
+    let now: i64 = time_ns() as i64
+    let claimed: Claimed = storage_claim(@g_kfs_dev, @g_kfs_pstore, @g_kfs_pns, g_kfs_format,
+                                         blank, now)
+    if encrypted and not storage_claimed(claimed.verdict)
+        return encrypted_refused(claimed.verdict) as i32
+    if encrypted
+        # From here the key lives only in the crypt layer, which
+        # fs/key_end.ritz wipes.
+        block_key_wipe()
+        klog("kfs: the encrypted volume is attached\n" as StrView)
     g_kfs_claim = claimed.verdict
     g_kfs_has_dev = storage_claimed(g_kfs_claim)
     if g_kfs_claim == StorageClaim.Foreign
@@ -377,6 +414,55 @@ fn mount_attach() -> i32
     g_kfs_mounted = true
     kfs_boot(g_kfs_storage)
     KFS_OK
+
+# The encrypted volume's payload as Goliath's device: the crypt layer over
+# `raw` under the installed key (fs/crypt_volume.ritz), in g_kfs_crypt. The
+# key's copy is zeroed when it drops. Perm without a key; the errno
+# volume_errno names when the volume does not attach.
+fn encrypted_device(raw: BlockDevice) -> Result<BlockDevice, Errno>
+    let key: BlockKey = match block_key_take()
+        Some(k) => k
+        None => return Err(Errno.Perm)
+    if g_kfs_crypt == 0 as *CryptDevice
+        g_kfs_crypt = kalloc(sizeof(CryptDevice) as u64) as *CryptDevice
+        if g_kfs_crypt == 0 as *CryptDevice
+            return Err(Errno.NoMem)
+        *g_kfs_crypt = CryptDevice.unattached()
+    match storage_volume_attach(g_kfs_crypt, raw, key.as_bytes(), SimdGuard.InterruptsOff)
+        Ok(dev) => Ok(dev)
+        Err(why) =>
+            klog("kfs: the encrypted volume did not attach\n" as StrView)
+            Err(volume_errno(why))
+
+# What BlockKeyInstall returns for a volume that did not attach: Io for a
+# header neither copy of which is usable, Inval for a key of the wrong
+# length or a geometry the layer refuses, NoDev for XTS without AES-NI, Busy
+# for a volume already attached.
+fn volume_errno(why: CryptVolumeError) -> Errno
+    match why
+        CryptVolumeError.Header(_) => Errno.Io
+        CryptVolumeError.KeyMismatch(_) => Errno.Inval
+        CryptVolumeError.Busy => Errno.Busy
+        CryptVolumeError.Attach(e) =>
+            match e
+                CryptError.NoAesNi => Errno.NoDev
+                _ => Errno.Inval
+
+# An attached encrypted volume the claim refused: logged, detached with its
+# key wiped and its partial load dropped, and left locked. Acces when the
+# payload is foreign, which is what another key's view of a pool is; Io when
+# the pool is damaged or unreadable.
+fn encrypted_refused(verdict: StorageClaim) -> Errno
+    storage_volume_wipe()
+    block_key_wipe()
+    g_kfs_key_ready = false
+    g_kfs_pstore = memory_store_new_in(kfs_allocator())
+    g_kfs_pns = namespace_new(@g_kfs_pstore)
+    if verdict == StorageClaim.Foreign
+        klog("kfs: the encrypted volume holds no pool under this key; still locked\n" as StrView)
+        return Errno.Acces
+    klog("kfs: the encrypted volume's pool is unreadable; still locked\n" as StrView)
+    Errno.Io
 
 # kfs_mount's layout step: an older pool's tree moves under the directory
 # g_kfs_older names, and /var and /home both exist. A layout that fails

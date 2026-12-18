@@ -10,6 +10,8 @@
 # sectors, where Goliath 1 puts its slot headers, are all zero. Any other disk
 # is foreign and left alone unless the storage-format boot option
 # (\harland\storage-format, or the GRUB cmdline word) says to format it.
+# An encrypted volume is blank only where nothing was ever written: its pool
+# labels too (BlankRule.Unwritten).
 # docs/AHCI.md, "Storage safety on real hardware".
 #
 # Pure: reads only the BlockDevice it is handed, so
@@ -20,6 +22,9 @@ import ritzlib.option { Option }
 import goliath.blob_store { MemoryBlobStore }
 import goliath.namespace { Namespace }
 import goliath.block_store { BlockDevice, block_store_load, BLOCK_SECTOR_SIZE }
+import goliath.format { BLOCK_SIZE, LABEL_COUNT }
+import goliath.pool { pool_cover_bytes }
+import goliath.uberblock_ring { label_byte }
 import goliath.error { ErrorCode }
 import goliath.import_g1 { import_namespace, load_namespace }
 import fs.g2 { KernelVolume, G2Error, g2_open, g2_format }
@@ -27,6 +32,17 @@ import fs.g2 { KernelVolume, G2Error, g2_open, g2_format }
 # The sectors that must be zero for a disk without an image to count as
 # blank: the slot-header area.
 pub const STORAGE_CLAIM_SECTORS: u64 = 64
+
+# What makes a disk that holds no image blank.
+pub enum BlankRule
+    # Its slot-header area is zero: a plain disk.
+    HeaderArea
+    # Its slot-header area and the first block of every pool label are zero:
+    # an encrypted volume, whose payload reads as zero only where nothing was
+    # ever written (fs/crypt_block.ritz). A pool under another key decrypts
+    # to noise at its labels, so it is never taken for blank and formatted;
+    # nor does storage-format format it, as it would a foreign plain disk.
+    Unwritten
 
 pub enum StorageClaim
     Pool          # holds a Goliath 2 pool, loaded into the namespace
@@ -70,6 +86,33 @@ fn header_area(dev: *BlockDevice) -> HeaderArea
             return HeaderArea.Data
     HeaderArea.Zero
 
+# Whether the first block of every pool label on `dev` is zero. A device too
+# small for the labels has none to be written.
+fn labels_unwritten(dev: *BlockDevice) -> HeaderArea
+    let bytes: i64 = pool_cover_bytes(dev.sectors as i64 * BLOCK_SECTOR_SIZE)
+    var block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    let read: fn(*u8, u64, u32, *u8) -> i32 = dev.read
+    for label in 0..LABEL_COUNT
+        let at: i64 = match label_byte(bytes, label)
+            Some(byte) => byte
+            None => return HeaderArea.Zero
+        let lba: u64 = (at / BLOCK_SECTOR_SIZE) as u64
+        if read(dev.dev, lba, (BLOCK_SIZE / BLOCK_SECTOR_SIZE) as u32, block.as_ptr()) != 0
+            return HeaderArea.ReadFailed
+        let first_block: [u8] = block[0..BLOCK_SIZE]
+        if not first_block.is_zero()
+            return HeaderArea.Data
+    HeaderArea.Zero
+
+# What the device holds where `rule` looks for writing.
+fn blank_area(dev: *BlockDevice, rule: BlankRule) -> HeaderArea
+    let header: HeaderArea = header_area(dev)
+    if header != HeaderArea.Zero
+        return header
+    match rule
+        BlankRule.HeaderArea => HeaderArea.Zero
+        BlankRule.Unwritten => labels_unwritten(dev)
+
 # A new pool on `dev` under `verdict`, or the refusal when the disk is too
 # small or will not format.
 fn formatted(dev: *BlockDevice, verdict: StorageClaim, now: i64) -> Claimed
@@ -93,13 +136,16 @@ fn convert(dev: *BlockDevice, ns_out: *Namespace, now: i64) -> Claimed
 
 # Decide whether kfs claims `dev`, loading its tree into `store` / `ns_out`
 # when it holds one. `format` is the storage-format boot option: it claims a
-# foreign disk, never a damaged image or a disk that can't be read. On any
+# foreign disk, never a damaged image or a disk that can't be read, and
+# never under BlankRule.Unwritten. `blank` is what counts as a blank disk,
+# formatted unasked. On any
 # verdict but Pool and Converted, `store` may hold part of a failed load.
 pub fn storage_claim(
     dev: *BlockDevice,
     store: *MemoryBlobStore,
     ns_out: *Namespace,
     format: bool,
+    blank: BlankRule,
     now: i64,
 ) -> Claimed
     match g2_open(dev, now)
@@ -120,11 +166,11 @@ pub fn storage_claim(
         return convert(dev, ns_out, now)
     if rc != ErrorCode.NotFound
         return refused(StorageClaim.Unreadable)
-    let area: HeaderArea = header_area(dev)
+    let area: HeaderArea = blank_area(dev, blank)
     if area == HeaderArea.ReadFailed
         return refused(StorageClaim.Unreadable)
     if area == HeaderArea.Zero
         return formatted(dev, StorageClaim.Blank, now)
-    if format
+    if format and blank == BlankRule.HeaderArea
         return formatted(dev, StorageClaim.Format, now)
     refused(StorageClaim.Foreign)

@@ -12,8 +12,17 @@
 # `inner.sectors - 2 * header_sectors` and never a header. Each payload
 # sector is its own cipher unit. Under ChaCha20 its nonce is the 4-byte
 # volume id || the 8-byte big-endian payload sector number, block counter 0.
-# Under XTS the payload sector number is the IEEE 1619 tweak. A transfer is
-# encrypted in the caller's buffer with one key schedule and no allocation.
+# Under XTS the payload sector number is the IEEE 1619 tweak. A read is
+# decrypted in the caller's buffer; a write is encrypted in a static bounce
+# buffer, never in the caller's, whose bytes a writer may still be serving
+# (a file's blob). One key schedule, no allocation. The BSP owns the storage
+# device, so one bounce buffer serves every write.
+#
+# A payload sector whose ciphertext is all zero has never been written: it
+# reads as zeros, not as the noise it would decrypt to. A freshly formatted
+# volume's payload is zeros on disk, so Goliath sees a blank disk and formats
+# its pool there. A written sector is all-zero ciphertext with probability
+# 2^-4096. docs/FULL_DISK_ENCRYPTION.md, "First mount".
 #
 # AES-NI holds key and data in XMM registers the kernel does not save for
 # itself, so each XTS sector, and the key schedule, runs with interrupts
@@ -48,6 +57,10 @@ const CRYPT_NONCE_BYTES: i64 = 12
 const CHACHA20_KEY_BYTES: i64 = 32
 const XTS_KEY_BYTES: i64 = 64
 const CRYPT_VOLUME_ID_BYTES: i64 = 4
+# The write bounce buffer: whole sectors at either size.
+const BOUNCE_BYTES: i64 = 16384
+
+var g_bounce: [16384]u8
 
 # Why a volume could not be attached.
 pub enum CryptError
@@ -101,13 +114,7 @@ impl CryptDevice
     # crypt_attach fills it in.
     pub fn unattached() -> CryptDevice
         CryptDevice {
-            inner: BlockDevice {
-                dev: null,
-                sectors: 0,
-                read: refuse_transfer,
-                write: refuse_transfer,
-                flush: refuse_flush,
-            },
+            inner: refusing_device(),
             cipher: SectorCipher.ChaCha20,
             key: ChaCha20Key { state: [0; 16] },
             xts: Aes256Xts { data_keys: [0; 240], tweak_keys: [0; 240] },
@@ -151,6 +158,8 @@ impl CryptDevice
         for i in 0..data.len / len
             let sector: [u8] = data.slice(i * len, (i + 1) * len)
             let lba: u64 = first + (i as u64)
+            if dir == Transfer.Decrypt and sector.is_zero()
+                continue
             let done: bool = match self.cipher
                 SectorCipher.ChaCha20 => self.chacha20_sector(lba, sector)
                 SectorCipher.Xts => self.xts_sector(lba, sector, dir)
@@ -173,6 +182,28 @@ impl CryptDevice
         match done
             Ok(_) => true
             Err(_) => false
+
+    # Zero the scheduled keys and detach: every later transfer is refused.
+    # The volume's key lives nowhere else once it is mounted, so this is the
+    # wipe the machine's end runs (fs/key_end.ritz).
+    pub fn wipe(self: @&CryptDevice)
+        let chacha: [u32] = @self.key.state
+        chacha.secure_zero()
+        let data: [u8] = @self.xts.data_keys
+        data.secure_zero()
+        let tweak: [u8] = @self.xts.tweak_keys
+        tweak.secure_zero()
+        let id: [u8] = @self.volume_id
+        id.secure_zero()
+        self.inner = refusing_device()
+        self.header_sectors = 0
+
+    # Whether every byte of both key schedules is zero: what a wipe leaves.
+    pub fn key_zeroed(self: @CryptDevice) -> bool
+        let chacha: [u32] = @self.key.state
+        let data: [u8] = @self.xts.data_keys
+        let tweak: [u8] = @self.xts.tweak_keys
+        chacha.is_zero() and data.is_zero() and tweak.is_zero()
 
     # The encrypted volume as Goliath sees it: sector 0 is payload sector 0
     # and the capacity leaves both headers out. The result borrows `self`,
@@ -206,10 +237,27 @@ fn crypt_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     let state: *CryptDevice = dev as *CryptDevice
     if not (*state).holds(lba, count)
         return Errno.Io as i32
-    if not state.crypt_sectors(lba, state.transfer(count, buf), Transfer.Encrypt)
-        return Errno.Io as i32
+    let sector: u64 = state.sector_bytes as u64
+    let per_chunk: u64 = BOUNCE_BYTES as u64 / sector
     let f: fn(*u8, u64, u32, *u8) -> i32 = state.inner.write
-    f(state.inner.dev, state.header_sectors + lba, count, buf)
+    let plain: [u8] = state.transfer(count, buf)
+    var done: u64 = 0
+    while done < count as u64
+        var n: u64 = count as u64 - done
+        if n > per_chunk
+            n = per_chunk
+        let at: i64 = (done * sector) as i64
+        let len: i64 = (n * sector) as i64
+        let bounce: [u8] = span_from_ptr<u8>(@g_bounce[0], len)
+        bounce.copy_from(plain.slice(at, at + len))
+        if not state.crypt_sectors(lba + done, bounce, Transfer.Encrypt)
+            bounce.secure_zero()
+            return Errno.Io as i32
+        let rc: i32 = f(state.inner.dev, state.header_sectors + lba + done, n as u32, bounce.ptr)
+        if rc != 0
+            return rc
+        done += n
+    0
 
 fn crypt_flush(dev: *u8) -> i32
     let state: *CryptDevice = dev as *CryptDevice
@@ -285,6 +333,17 @@ fn sector_cipher(id: u32) -> Result<SectorCipher, CryptError>
     if id == CIPHER_XTS
         return Ok(SectorCipher.Xts)
     Err(CryptError.UnknownCipher(id))
+
+# A device that refuses every transfer: what an unattached or wiped
+# CryptDevice sits on.
+fn refusing_device() -> BlockDevice
+    BlockDevice {
+        dev: null,
+        sectors: 0,
+        read: refuse_transfer,
+        write: refuse_transfer,
+        flush: refuse_flush,
+    }
 
 # The transfers of a device that has none: an unattached CryptDevice's
 # inner device, and the layout test's, which never reads or writes a sector,

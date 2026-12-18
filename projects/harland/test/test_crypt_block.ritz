@@ -151,9 +151,8 @@ fn round_trip(sector_bytes: u32) -> bool
     var got: [8192]u8
     fill(@plain[0], len, 0x21)
     let copied: i64 = span_from_ptr<u8>(@want[0], len).copy_from(span_from_ptr<u8>(@plain[0], len))
-    # A write encrypts the caller's buffer in place, so it is no longer the
-    # plaintext that was handed in.
-    if dev_write(dev, 0, 1, @plain[0]) != 0 or bytes_equal(@plain[0], @want[0], len)
+    # A write encrypts a copy: the caller's buffer still holds the plaintext.
+    if dev_write(dev, 0, 1, @plain[0]) != 0 or not bytes_equal(@plain[0], @want[0], len)
         ram_free(@ram)
         return false
     fill(@got[0], len, 0)
@@ -246,30 +245,96 @@ fn test_crypt_payload_zero_follows_primary_header() -> i32
     ram_free(@ram)
     if encrypted_ok and prefix_ok and backup_ok then 0 else 3
 
-# The same plaintext at two payload sectors gives different ciphertext,
-# because the sector number is part of the nonce.
+# The same plaintext at two payload sectors gives different ciphertext on
+# the disk, because the sector number is part of the nonce.
 [[test]]
 fn test_crypt_sectors_have_distinct_nonces() -> i32
     var ram: RamDisk = test_disk(5, CRYPT_SECTOR_512)
     var crypt: CryptDevice = CryptDevice.unattached()
-    if not attach_ok(@ram, @crypt, 5, CRYPT_SECTOR_512)
-        return 1
+    assert attach_ok(@ram, @crypt, 5, CRYPT_SECTOR_512), "attaches"
     let dev: BlockDevice = crypt.block_device()
     let len: i64 = CRYPT_SECTOR_512 as i64
-    var plain: [4096]u8
+    var plain: [512]u8
     fill(@plain[0], len, 0x77)
-    if dev_write(dev, 0, 1, @plain[0]) != 0
-        ram_free(@ram)
-        return 1
-    var first: [4096]u8
-    let copied: i64 = span_from_ptr<u8>(@first[0], len).copy_from(span_from_ptr<u8>(@plain[0], len))
-    fill(@plain[0], len, 0x77)
-    if copied != len or dev_write(dev, 1, 1, @plain[0]) != 0
-        ram_free(@ram)
-        return 1
-    let distinct: bool = not bytes_equal(@first[0], @plain[0], len)
+    assert dev_write(dev, 0, 1, @plain[0]) == 0, "write sector 0"
+    assert dev_write(dev, 1, 1, @plain[0]) == 0, "write sector 1"
+    let at: i64 = CRYPT_HEADER_BYTES as i64
+    let distinct: bool = not bytes_equal(@ram.data[at], @ram.data[at + len], len)
     ram_free(@ram)
-    if distinct then 0 else 2
+    assert distinct, "two sectors, two ciphertexts"
+    0
+
+# A buffer handed to a write is not changed by it, over a transfer larger
+# than the layer's bounce buffer: a writer may still be serving those bytes.
+[[test]]
+fn test_crypt_write_leaves_the_caller_buffer_alone() -> i32
+    let count: u32 = 40
+    let len: i64 = count as i64 * CRYPT_SECTOR_512 as i64
+    var ram: RamDisk = test_disk(count as u64, CRYPT_SECTOR_512)
+    var crypt: CryptDevice = CryptDevice.unattached()
+    assert attach_ok(@ram, @crypt, count as u64, CRYPT_SECTOR_512), "attaches"
+    let dev: BlockDevice = crypt.block_device()
+    var plain: Vec<u8> = vec_zeroed<u8>(len)
+    var want: Vec<u8> = vec_zeroed<u8>(len)
+    var got: Vec<u8> = vec_zeroed<u8>(len)
+    fill(plain.as_ptr(), len, 0x3C)
+    fill(want.as_ptr(), len, 0x3C)
+    assert dev_write(dev, 0, count, plain.as_ptr()) == 0, "write 40 sectors"
+    let kept: bool = bytes_equal(plain.as_ptr(), want.as_ptr(), len)
+    assert dev_read(dev, 0, count, got.as_ptr()) == 0, "read them back"
+    let back: bool = bytes_equal(got.as_ptr(), want.as_ptr(), len)
+    let at: i64 = CRYPT_HEADER_BYTES as i64
+    let hidden: bool = not bytes_equal(@ram.data[at], want.as_ptr(), len)
+    plain.deinit()
+    want.deinit()
+    got.deinit()
+    ram_free(@ram)
+    assert kept, "the caller's plaintext is unchanged"
+    assert back, "and reads back"
+    assert hidden, "while the disk holds ciphertext"
+    0
+
+# A payload sector whose ciphertext is all zero was never written: it reads
+# as zeros, so a freshly formatted volume looks blank to Goliath. A written
+# sector of zeros is not zero on the disk.
+[[test]]
+fn test_crypt_unwritten_sector_reads_as_zeros() -> i32
+    var ram: RamDisk = test_disk(5, CRYPT_SECTOR_512)
+    var crypt: CryptDevice = CryptDevice.unattached()
+    assert attach_ok(@ram, @crypt, 5, CRYPT_SECTOR_512), "attaches"
+    let dev: BlockDevice = crypt.block_device()
+    let len: i64 = CRYPT_SECTOR_512 as i64
+    var got: [1024]u8
+    fill(@got[0], 2 * len, 0x11)
+    var zeros: [512]u8 = [0; 512]
+    assert dev_write(dev, 1, 1, @zeros[0]) == 0, "write a sector of zeros"
+    assert dev_read(dev, 0, 2, @got[0]) == 0, "read two sectors"
+    let at: i64 = CRYPT_HEADER_BYTES as i64
+    let read_back: [u8] = @got
+    let unwritten: bool = read_back[0..2 * len].is_zero()
+    let on_disk: bool = zero_bytes(@ram, at + len, at + 2 * len)
+    ram_free(@ram)
+    assert unwritten, "never-written and written zeros both read as zeros"
+    assert not on_disk, "the written zeros are ciphertext"
+    0
+
+# A wiped device zeroes its keys and refuses every transfer after.
+[[test]]
+fn test_crypt_wipe_zeroes_the_key_and_refuses_io() -> i32
+    var ram: RamDisk = test_disk(5, CRYPT_SECTOR_512)
+    var crypt: CryptDevice = CryptDevice.unattached()
+    assert attach_ok(@ram, @crypt, 5, CRYPT_SECTOR_512), "attaches"
+    assert not crypt.key_zeroed(), "a scheduled key"
+    crypt.wipe()
+    assert crypt.key_zeroed(), "zeroed"
+    var sector: [512]u8
+    let dev: BlockDevice = crypt.block_device()
+    let read_rc: i32 = dev_read(dev, 0, 1, @sector[0])
+    let write_rc: i32 = dev_write(dev, 0, 1, @sector[0])
+    ram_free(@ram)
+    assert read_rc != 0, "read refused"
+    assert write_rc != 0, "write refused"
+    0
 
 # ---------------------------------------------------------------------------
 # Rewrite
@@ -496,7 +561,7 @@ fn xts_round_trip(sector_bytes: u32) -> bool
     var got: [8192]u8
     fill(@plain[0], len, 0x5A)
     let copied: i64 = span_from_ptr<u8>(@want[0], len).copy_from(span_from_ptr<u8>(@plain[0], len))
-    if dev_write(dev, 2, count, @plain[0]) != 0 or bytes_equal(@plain[0], @want[0], len)
+    if dev_write(dev, 2, count, @plain[0]) != 0 or not bytes_equal(@plain[0], @want[0], len)
         ram_free(@ram)
         return false
     fill(@got[0], len, 0)
