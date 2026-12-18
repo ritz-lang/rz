@@ -1,0 +1,188 @@
+# Tests for open.files: the chooser an app asks for, over a table of
+# folders standing in for the file system.
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import iris.ui.key { Key }
+import open.files {
+    FolderEntry, FileChooser, FilesMsg, Listing, choose_under, files_key, matches_filter
+}
+
+const AUDIO: StrView = ".wav,.flac,.mp3,.m3u"
+
+# A folder in the table: its path and one entry; a folder lists every row
+# with its path, and a path with no row does not list.
+struct Row
+    dir: String
+    name: String
+    is_dir: bool
+
+struct Table
+    rows: Vec<Row>
+    locked: String              # a folder that refuses to list
+
+impl Table
+    fn new() -> Table
+        Table { rows: vec_new<Row>(), locked: String.from("") }
+
+    fn file(self: @&Table, dir: StrView, name: StrView)
+        self.rows.push(Row { dir: String.from(dir), name: String.from(name), is_dir: false })
+
+    fn folder(self: @&Table, dir: StrView, name: StrView)
+        self.rows.push(Row { dir: String.from(dir), name: String.from(name), is_dir: true })
+
+impl Listing for Table
+    fn list(self: @Table, dir: StrView) -> Result<Vec<FolderEntry>, Errno>
+        if dir.eq(self.locked.as_view())
+            return Err(Errno.Acces)
+        var out: Vec<FolderEntry> = vec_new<FolderEntry>()
+        var found: bool = dir.eq("/music")
+        for i in 0..self.rows.len()
+            let row: @Row = @self.rows[i]
+            if row.dir.as_view().eq(dir)
+                found = true
+                out.push(FolderEntry { name: String.from(row.name.as_view()), is_dir: row.is_dir })
+        if not found
+            return Err(Errno.NoEnt)
+        Ok(out)
+
+# /music: b.flac, a.wav, notes.txt, and Live/ holding x.mp3 and set.m3u.
+fn music() -> Table
+    var t: Table = Table.new()
+    t.file("/music", "b.flac")
+    t.file("/music", "a.wav")
+    t.file("/music", "notes.txt")
+    t.folder("/music", "Live")
+    t.file("/music/Live", "x.MP3")
+    t.file("/music/Live", "set.m3u")
+    t
+
+# The chooser over `table` from /music; fails the test when it will not list.
+[[test_helper]]
+fn chooser(table: @Table) -> FileChooser
+    match choose_under(table, "/music", AUDIO)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "/music lists"
+            unreachable("the assert stops the test")
+
+# Row `i`'s whole path; fails the test past the list.
+[[test_helper]]
+fn row_at(c: @FileChooser, i: i64) -> StrView
+    match c.path(i)
+        Some(p) => p
+        None =>
+            assert false, "the row is in the list"
+            ""
+
+# The active row's path; fails the test when nothing is chosen.
+[[test_helper]]
+fn picked(c: @FileChooser) -> StrView
+    match c.chosen()
+        Some(p) => p
+        None =>
+            assert false, "a row is chosen"
+            ""
+
+[[test]]
+fn test_files_filter_admits_its_extensions_in_any_case() -> i32
+    assert matches_filter("/m/a.wav", AUDIO), "wav"
+    assert matches_filter("/m/a.FLAC", AUDIO), "upper case"
+    assert not matches_filter("/m/a.txt", AUDIO), "txt"
+    assert not matches_filter("wav", AUDIO), "a name only as long as the extension, without its dot"
+    assert matches_filter("/m/a.txt", ""), "an empty filter admits all"
+    0
+
+[[test]]
+fn test_files_lists_matching_files_under_the_root_sorted() -> i32
+    let t: Table = music()
+    let c: FileChooser = chooser(@t)
+    assert c.len() == 4, "a.wav, b.flac, Live/set.m3u, Live/x.MP3"
+    assert row_at(@c, 0).eq("/music/Live/set.m3u"), "sorted by whole path"
+    assert row_at(@c, 1).eq("/music/Live/x.MP3"), "found in the subfolder"
+    assert row_at(@c, 2).eq("/music/a.wav"), "a"
+    assert row_at(@c, 3).eq("/music/b.flac"), "b"
+    assert c.path(4).is_none(), "past the list"
+    assert c.root().eq("/music"), "the root"
+    0
+
+[[test]]
+fn test_files_shows_each_path_below_the_root() -> i32
+    let t: Table = music()
+    let c: FileChooser = chooser(@t)
+    assert c.shown(1).eq("Live/x.MP3"), "relative to the root"
+    assert c.shown(9).eq(""), "past the list"
+    0
+
+[[test]]
+fn test_files_moves_wrap_and_the_active_row_is_chosen() -> i32
+    let t: Table = music()
+    var c: FileChooser = chooser(@t)
+    assert c.active() == 0, "the first row starts active"
+    c.move_by(-1)
+    assert c.active() == 3, "up from the top wraps to the bottom"
+    c.move_by(1)
+    assert c.active() == 0, "down from the bottom wraps to the top"
+    c.set_active(2)
+    assert picked(@c).eq("/music/a.wav"), "the active row"
+    c.set_active(7)
+    assert c.active() == 2, "a row past the list changes nothing"
+    0
+
+[[test]]
+fn test_files_an_empty_folder_chooses_nothing() -> i32
+    let t: Table = Table.new()
+    var c: FileChooser = chooser(@t)
+    assert c.len() == 0, "no rows"
+    assert c.chosen().is_none(), "nothing to choose"
+    c.move_by(1)
+    assert c.active() == 0, "a move in an empty list stays put"
+    0
+
+[[test]]
+fn test_files_a_root_that_will_not_list_is_an_error() -> i32
+    let t: Table = Table.new()
+    assert choose_under(@t, "/nowhere", AUDIO).is_err(), "no folder"
+    0
+
+[[test]]
+fn test_files_a_subfolder_that_will_not_list_is_passed_over() -> i32
+    var t: Table = music()
+    t.locked = String.from("/music/Live")
+    let c: FileChooser = chooser(@t)
+    assert c.len() == 2, "only the root's files"
+    0
+
+[[test]]
+fn test_files_keys_move_pick_and_dismiss() -> i32
+    match files_key(Key.Up)
+        Some(m) =>
+            match m
+                Move(by) =>
+                    assert by == -1, "up moves up"
+                _ =>
+                    assert false, "up moves"
+        None =>
+            assert false, "up is a key"
+    match files_key(Key.Enter)
+        Some(m) =>
+            match m
+                Pick => pass
+                _ =>
+                    assert false, "enter picks"
+        None =>
+            assert false, "enter is a key"
+    match files_key(Key.Escape)
+        Some(m) =>
+            match m
+                Dismiss => pass
+                _ =>
+                    assert false, "escape dismisses"
+        None =>
+            assert false, "escape is a key"
+    assert files_key(Key.Left).is_none(), "left is not the chooser's"
+    0

@@ -5,6 +5,13 @@
 # whose selected row Enter plays, Delete removes and Alt+Up or Alt+Down
 # moves.
 #
+# Add (`+`, Ctrl+O) asks the host for Prism's file chooser over the files
+# jamz opens; the host answers with `browse`, and the chooser takes the
+# playlist's place until a file is picked or it is dismissed. A picked
+# track joins the playlist; a picked list is the host's to read, and it
+# adds each entry with `add_path`. Ctrl+S asks the host to save the
+# playlist, as `playlist_m3u` writes it, to `save_to`'s path.
+#
 # The app owns the Player and the Deck. A control's message goes through
 # the deck to the Player, so the audio follows it at once. Its host sends
 # Pump as often as the sink needs topping up and Scroll at the title's own
@@ -14,7 +21,7 @@
 # front of the host's sink, and the visualiser shows its bars.
 import ritzlib.int_ops { int_min }
 import ritzlib.option { Option }
-import ritzlib.string { String, string_new }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { Duration, duration_ms, duration_ns }
 
@@ -24,27 +31,30 @@ import iris.core.geom { Length }
 import iris.core.style { Align }
 import iris.core.theme { Space, Surface, Tone, TypeRole }
 import iris.ui.app { App, DESCRIBE, Effect, Preferred, Request, Resize }
-import iris.ui.key { Key }
 import iris.ui.node { Node, Role, button, column, row, spacer, text }
 import iris.ui.window { Window, rows_around }
+import jamz.action {
+    Action, AUDIO_FILES, OPEN_PLAYLIST, SAVE_PLAYLIST, SEEK_STEP_SECONDS, VOLUME_STEP,
+    chooser_keys, window_keys
+}
 import jamz.deck { Deck, DeckError, Pumped }
 import jamz.face { clock, marquee, remaining }
+import jamz.m3u { m3u_header, m3u_push }
 import jamz.player { Msg, Player }
 import jamz.playlist { RepeatMode }
 import jamz.scope { ScopeSink, SCOPE_LEVELS }
 import jamz.sink { PcmSink }
 import jamz.source { SourceError, TrackOpener, TrackSource }
+import jamz.track { Track }
 import jamz.transport { PlayState, VOLUME_MAX }
+import prism.open.files { CHOOSE_FILES, FileChooser, FilesMsg }
 
 # The seek bar's clickable steps across the track.
 pub const SEEK_STEPS: i64 = 20
-# How far Left and Right seek.
-pub const SEEK_STEP_SECONDS: i64 = 5
-# Percent per volume bar segment, and per Up or Down.
-pub const VOLUME_STEP: i64 = 10
 # The longest a second click on a playlist row may follow the first and
 # still play it.
 pub const DOUBLE_CLICK_MS: i64 = 500
+const PLAYLIST_EXTENSION: StrView = ".m3u"
 
 const SCOPE_BARS: i64 = 16
 const BAR_WIDTH: f32 = 4.0
@@ -60,35 +70,6 @@ const BAND_NAMES: [EQ_BANDS]StrView = [
 const MARQUEE_CHARS: i64 = 24
 const PLAYLIST_ROWS: i64 = 8
 
-# Winamp's transport keys, along the bottom row of a QWERTY board.
-const KEY_PREV: u8 = 'z'
-const KEY_PLAY: u8 = 'x'
-const KEY_PAUSE: u8 = 'c'
-const KEY_STOP: u8 = 'v'
-const KEY_NEXT: u8 = 'b'
-const KEY_SHUFFLE: u8 = 's'
-const KEY_REPEAT: u8 = 'r'
-# With Ctrl: print the window's accessibility tree.
-const KEY_DESCRIBE: u8 = 'd'
-
-# What the window's controls and its host ask of it.
-pub enum Action
-    Control(Msg)                # a message the Player takes as it is
-    SeekTo(i64)                 # a seek bar step, 0 until SEEK_STEPS
-    SeekBy(i64)                 # seconds on, or back when negative
-    VolumeBy(i64)               # percent up, or down when negative
-    ToggleShuffle               # shuffle, seeded by the clock; or list order again
-    CycleRepeat                 # repeat off, then all, then one, then off
-    ClickRow(i64)               # select the row; a double-click plays it
-    PlaySelected
-    RemoveSelected
-    MoveSelected(i64)           # rows down, or up when negative
-    Tick(Duration)              # the time passed since the last Tick
-    Pump                        # give the sink audio until it refuses more
-    Scroll                      # move the title on a character
-    Describe                    # print the accessibility tree on standard output
-    Close
-
 # The window over a Player whose tracks `O` opens as `S`, played into `K`.
 pub struct JamzApp<S, O, K>
     player: Player
@@ -99,6 +80,8 @@ pub struct JamzApp<S, O, K>
     selected: Option<i64>       # the playlist row the editing keys act on
     clicked: Option<RowClick>   # the last click that only selected, for a double-click
     clock: Duration             # the time every Tick has added up to
+    files: Option<FileChooser>  # the chooser the host answered Add with, while open
+    save_path: String           # where Save writes the playlist
 
 # A click on a playlist row: which, and when by the app's clock.
 struct RowClick
@@ -124,11 +107,49 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> JamzApp<S, O, K>
             selected: None,
             clicked: None,
             clock: duration_ns(0),
+            files: None,
+            save_path: string_new(),
         }
 
     # The playlist, transport and volume the window shows.
     pub fn player(self: @JamzApp<S, O, K>) -> @Player
         @self.player
+
+    # Shows `chooser`, the host's answer to Add, in the playlist's place.
+    pub fn browse(self: @&JamzApp<S, O, K>, chooser: FileChooser)
+        self.files = Some(chooser)
+
+    # True while the file chooser is open.
+    pub fn is_choosing(self: @JamzApp<S, O, K>) -> bool
+        self.files.is_some()
+
+    # Shows `why` in the status line, as a failed control does: what went
+    # wrong where the host answered a request.
+    pub fn show_fault(self: @&JamzApp<S, O, K>, why: String)
+        self.fault = Some(why)
+
+    # Adds the track at `path` to the playlist's end, titled `title` when a
+    # playlist file named it, else as the opener titles it.
+    pub fn add_path(self: @&JamzApp<S, O, K>, path: StrView, title: Option<StrView>)
+        let track: Track = match title
+            Some(_) => Track.new(path, title)
+            None => self.deck.opener().track(path)
+        self.player.add(track)
+
+    # Makes `path` where Save writes the playlist.
+    pub fn save_to(self: @&JamzApp<S, O, K>, path: StrView)
+        self.save_path = string_from(path)
+
+    # The playlist in list order as an extended M3U file: each track's
+    # title, then its path.
+    pub fn playlist_m3u(self: @JamzApp<S, O, K>) -> String
+        var out: String = string_new()
+        m3u_header(@&out)
+        for i in 0..self.player.playlist.len()
+            match self.player.playlist.track(i)
+                Some(track) => m3u_push(@&out, track.path(), track.title())
+                None => unreachable("every index below len is a track")
+        out
 
     # The time every Tick has added up to.
     pub fn clock(self: @JamzApp<S, O, K>) -> Duration
@@ -239,6 +260,56 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> JamzApp<S, O, K>
         self.control(Msg.Move { from: row, to: to })
         self.selected = Some(to)
         self.clicked = None
+
+    # Carries out the chooser's `msg`: a pick closes it and adds the file,
+    # or asks the host to read the playlist file picked.
+    fn files_msg(self: @&JamzApp<S, O, K>, msg: FilesMsg) -> Effect
+        let row: i64 = match msg
+            Move(by) =>
+                match @&self.files
+                    Some(chooser) => chooser.move_by(by)
+                    None => pass
+                return Effect.None
+            Dismiss =>
+                self.files = None
+                return Effect.None
+            Pick =>
+                match @self.files
+                    Some(chooser) => chooser.active()
+                    None => return Effect.None
+            PickRow(i) => i
+        var picked: String = string_new()
+        match @self.files
+            Some(chooser) =>
+                match chooser.path(row)
+                    Some(path) => picked.push_str(path)
+                    None => return Effect.None
+            None => return Effect.None
+        self.files = None
+        if picked.as_view().ends_with(PLAYLIST_EXTENSION)
+            return Effect.Request(Request.new(OPEN_PLAYLIST, picked.as_view()))
+        self.add_path(picked.as_view(), None)
+        Effect.None
+
+    # The file chooser in the playlist's place: its root, then its rows
+    # around the active one.
+    fn files_pane(self: @JamzApp<S, O, K>, chooser: @FileChooser) -> Node<Action>
+        let shown: Window = rows_around(chooser.len(), chooser.active(), PLAYLIST_ROWS)
+        column<Action>()
+            .surface(Surface.Sunken)
+            .pad(Space.S)
+            .grow(1.0)
+            .label("Add files")
+            .focusable()
+            .autofocus()
+            .on_key(chooser_keys)
+            text<Action>(chooser.root()).type_role(TypeRole.Small).tone(Tone.Muted)
+            for i in shown.first..(shown.first + shown.count)
+                text<Action>(chooser.shown(i))
+                    .key(i)
+                    .role(Role.Choice)
+                    .selected(i == chooser.active())
+                    .on_click(Action.Files(FilesMsg.PickRow(i)))
 
     # Pumps until the sink refuses a block or the deck has nothing to give.
     # A playlist that runs out on the way has ended.
@@ -387,11 +458,14 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> App<Action> for JamzApp<S, O
                 control_button("||", "Pause", Action.Control(Msg.Pause))
                 control_button("[]", "Stop", Action.Control(Msg.Stop))
                 control_button(">|", "Next", Action.Control(Msg.Next))
+                control_button("+", "Add", Action.Add)
                 self.volume_bar()
                 self.shuffle_button()
                 self.repeat_button()
             self.eq_row()
-            self.playlist_pane()
+            match @self.files
+                Some(chooser) => self.files_pane(@chooser)
+                None => self.playlist_pane()
             match self.fault
                 Some(why) => text<Action>(why.as_view()).role(Role.Status).tone(Tone.Danger)
                 None => spacer<Action>(0.0)
@@ -415,6 +489,9 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> App<Action> for JamzApp<S, O
             Scroll =>
                 self.scrolled += 1
             Describe => return Effect.Request(Request.new(DESCRIBE, ""))
+            Add => return Effect.Request(Request.new(CHOOSE_FILES, AUDIO_FILES))
+            Save => return Effect.Request(Request.new(SAVE_PLAYLIST, self.save_path.as_view()))
+            Files(msg) => return self.files_msg(msg)
             Close => return Effect.Close
         Effect.None
 
@@ -469,42 +546,6 @@ fn eq_slider(name: StrView, gain: i64, slider: EqSlider) -> Node<Action>
 # True when the step at `db` lies between 0 dB and `gain`, both included.
 fn eq_step_lit(db: i64, gain: i64) -> bool
     if gain >= 0 then db >= 0 and db <= gain else db <= 0 and db >= gain
-
-# The arrows seek and set the volume, Escape closes, and Winamp's z x c v b
-# are previous, play, pause, stop and next, s shuffle and r repeat. Enter
-# plays the selected row, Delete removes it and Alt+Up or Alt+Down moves it.
-# Ctrl+D prints the window's accessibility tree.
-fn window_keys(key: Key) -> Option<Action>
-    match key
-        Left => Some(Action.SeekBy(-SEEK_STEP_SECONDS))
-        Right => Some(Action.SeekBy(SEEK_STEP_SECONDS))
-        Up => Some(Action.VolumeBy(VOLUME_STEP))
-        Down => Some(Action.VolumeBy(-VOLUME_STEP))
-        AltUp => Some(Action.MoveSelected(-1))
-        AltDown => Some(Action.MoveSelected(1))
-        Enter => Some(Action.PlaySelected)
-        Delete => Some(Action.RemoveSelected)
-        Escape => Some(Action.Close)
-        Char(c) => letter_key(c)
-        Ctrl(c) => if c == KEY_DESCRIBE as u32 then Some(Action.Describe) else None
-        _ => None
-
-fn letter_key(c: u32) -> Option<Action>
-    if c == KEY_PREV as u32
-        return Some(Action.Control(Msg.Prev))
-    if c == KEY_PLAY as u32
-        return Some(Action.Control(Msg.Play))
-    if c == KEY_PAUSE as u32
-        return Some(Action.Control(Msg.Pause))
-    if c == KEY_STOP as u32
-        return Some(Action.Control(Msg.Stop))
-    if c == KEY_NEXT as u32
-        return Some(Action.Control(Msg.Next))
-    if c == KEY_SHUFFLE as u32
-        return Some(Action.ToggleShuffle)
-    if c == KEY_REPEAT as u32
-        return Some(Action.CycleRepeat)
-    None
 
 # What the window says when the deck fails on the track titled `title`.
 pub fn fault_text(title: StrView, error: DeckError) -> String

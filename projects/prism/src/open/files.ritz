@@ -1,0 +1,184 @@
+# files: the file chooser an app asks for with CHOOSE_FILES: every file
+# under a folder that a filter of extensions admits, one row each, sorted
+# by path, with an active row to pick.
+#
+# The chooser holds no capability: its owner walks the folder through a
+# Listing (DirListing on the real file system, a table in a test) and the
+# app shows the rows and drives them with FilesMsg.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { DirIter, dir_open, is_dir, path_join }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { sort }
+import ritzlib.string { String }
+import ritzlib.strview { SplitIter, StrView }
+import ritzlib.sys { DT_DIR, DT_UNKNOWN }
+
+import iris.ui.key { Key }
+
+# The request action asking the host for the chooser; its target is the
+# filter, comma-separated extensions: ".wav,.flac".
+pub const CHOOSE_FILES: StrView = "choose-files"
+
+# How many folders deep the walk goes below the root.
+const MAX_DEPTH: i64 = 8
+# The most rows a chooser lists; the walk stops there.
+pub const MAX_ROWS: i64 = 4096
+
+# One name in a folder.
+pub struct FolderEntry
+    name: String
+    is_dir: bool
+
+# What is in a folder.
+pub trait Listing
+    # The entries of folder `dir`, without `.` and `..`, in any order.
+    fn list(self: @Self, dir: StrView) -> Result<Vec<FolderEntry>, Errno>
+
+# The real file system.
+pub struct DirListing
+    unused: u8
+
+impl DirListing
+    pub fn new() -> DirListing
+        DirListing { unused: 0 }
+
+impl Listing for DirListing
+    fn list(self: @DirListing, dir: StrView) -> Result<Vec<FolderEntry>, Errno>
+        var iter: DirIter = dir_open(dir)?
+        var entries: Vec<FolderEntry> = vec_new<FolderEntry>()
+        loop
+            match iter.next_entry()
+                Some(e) =>
+                    if not e.name.eq(".") and not e.name.eq("..")
+                        let folder: bool = is_folder(dir, e.name, e.kind)
+                        entries.push(FolderEntry { name: String.from(e.name), is_dir: folder })
+                None => break
+        Ok(entries)
+
+# True when `name` in `dir` is a folder: as its entry's `kind` says, or
+# as the file system says when the entry does not.
+fn is_folder(dir: StrView, name: StrView, kind: u8) -> bool
+    if kind == DT_UNKNOWN
+        return is_dir(path_join(dir, name).as_view())
+    kind == DT_DIR
+
+# True when `path` ends in one of `filter`'s comma-separated extensions,
+# in any case; an empty filter admits every path.
+pub fn matches_filter(path: StrView, filter: StrView) -> bool
+    var any: bool = false
+    var exts: SplitIter = filter.split(',')
+    loop
+        let ext: StrView = match exts.next()
+            Some(raw) => raw.trim()
+            None => break
+        if ext.len > 0
+            any = true
+            if ends_with_ignoring_case(path, ext)
+                return true
+    not any
+
+fn ends_with_ignoring_case(path: StrView, ext: StrView) -> bool
+    path.len >= ext.len and path.skip(path.len - ext.len).eq_ignore_ascii_case(ext)
+
+# The files under a folder, one row each, and the active row.
+pub struct FileChooser
+    root: String
+    rows: Vec<String>           # whole paths, sorted
+    active: i64
+
+impl FileChooser
+    # The folder the rows are under.
+    pub fn root(self: @FileChooser) -> StrView
+        self.root.as_view()
+
+    pub fn len(self: @FileChooser) -> i64
+        self.rows.len()
+
+    pub fn active(self: @FileChooser) -> i64
+        self.active
+
+    # Row `i`'s whole path; None past the list.
+    pub fn path(self: @FileChooser, i: i64) -> Option<StrView>
+        if i < 0 or i >= self.rows.len()
+            return None
+        Some(self.rows[i].as_view())
+
+    # Row `i`'s path below the root, as the chooser shows it; empty past
+    # the list.
+    pub fn shown(self: @FileChooser, i: i64) -> StrView
+        let whole: StrView = match self.path(i)
+            Some(p) => p
+            None => return ""
+        let below: StrView = whole.skip(self.root.len())
+        if below.starts_with("/") then below.skip(1) else below
+
+    # Moves the active row `by` rows, wrapping at either end.
+    pub fn move_by(self: @&FileChooser, by: i64)
+        let n: i64 = self.rows.len()
+        if n > 0
+            self.active = ((self.active + by) % n + n) % n
+
+    # Makes row `i` active; a row past the list changes nothing.
+    pub fn set_active(self: @&FileChooser, i: i64)
+        if i >= 0 and i < self.rows.len()
+            self.active = i
+
+    # The active row's whole path; None when the list is empty.
+    pub fn chosen(self: @FileChooser) -> Option<StrView>
+        self.path(self.active)
+
+# The chooser over every file under `root` that `filter` admits, at most
+# MAX_ROWS of them, MAX_DEPTH folders deep. A folder below the root that
+# will not list is passed over; Err only when the root will not.
+pub fn choose_under<L: Listing>(
+    listing: @L,
+    root: StrView,
+    filter: StrView
+) -> Result<FileChooser, Errno>
+    var rows: Vec<String> = vec_new<String>()
+    let top: Vec<FolderEntry> = listing.list(root)?
+    walk(listing, root, @top, filter, 0, @&rows)
+    sort<String>(@&rows)
+    Ok(FileChooser { root: String.from(root), rows: rows, active: 0 })
+
+# Adds to `rows` each file of `entries`, the listing of `dir`, that
+# `filter` admits, and walks each folder among them `depth` + 1 deep.
+fn walk<L: Listing>(
+    listing: @L,
+    dir: StrView,
+    entries: @Vec<FolderEntry>,
+    filter: StrView,
+    depth: i64,
+    rows: @&Vec<String>
+)
+    for i in 0..entries.len()
+        if rows.len() >= MAX_ROWS
+            return
+        let entry: @FolderEntry = @entries[i]
+        let path: String = path_join(dir, entry.name.as_view())
+        if entry.is_dir
+            if depth < MAX_DEPTH
+                match listing.list(path.as_view())
+                    Ok(inner) => walk(listing, path.as_view(), @inner, filter, depth + 1, rows)
+                    Err(_) => pass
+        else if matches_filter(path.as_view(), filter)
+            rows.push(path)
+
+# What the chooser's rows and keys ask of it.
+pub enum FilesMsg
+    Move(i64)                   # rows down, or up when negative
+    Pick                        # the active row
+    PickRow(i64)                # a row clicked
+    Dismiss
+
+# Up and Down move, Enter picks and Escape dismisses.
+pub fn files_key(key: Key) -> Option<FilesMsg>
+    match key
+        Up => Some(FilesMsg.Move(-1))
+        Down => Some(FilesMsg.Move(1))
+        Enter => Some(FilesMsg.Pick)
+        Escape => Some(FilesMsg.Dismiss)
+        _ => None
