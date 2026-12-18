@@ -23,17 +23,24 @@ was not built. Where those notes and the code disagree, the code wins.
 
 Goliath is the kernel filesystem. `kfs.ritz` keeps two in-memory stores:
 `g_kfs_store` / `g_kfs_ns` for the runtime tree, and `g_kfs_pstore` /
-`g_kfs_pns` for `/var` (`kfs.ritz:106`). The initramfs is borrowed in place
-(`memory_store_put_borrowed` in `blob_store.ritz`). Only the `/var` namespace
-is written to the storage device.
+`g_kfs_pns` for `/var` and `/home` (`kfs.ritz:171`, `:178`). The initramfs
+is borrowed in place (`memory_store_put_borrowed` in `blob_store.ritz`).
+Only the `/var` and `/home` subtrees are written to the storage device, as
+two top-level directories of one Goliath 2 pool (`fs/g2.ritz`,
+`fs/layout.ritz`, `fs/route.ritz`).
 
-A blob is the SHA-256 of its bytes and lives in `MemoryBlobStore` while
+A file blob is the SHA-256 of its bytes. A directory blob is a draft, named
+by a counter until `namespace_seal` names it by content (`blob_store.ritz`).
+A blob lives in `MemoryBlobStore` while
 anything holds it. Reclamation is by reference count, not mark and sweep: a
 blob's count is the entries in live directory blobs that name it, plus one
 for a namespace root and one for each open fd's `namespace_hold`, and the
-last `release` frees it and drops its children's (`namespace.ritz`). Every
-rewrite knows the root it replaced, so the dead path is freed at once, at the
-cost of that path; a sweep would walk the whole tree and keep the dead copies
+last `release` frees it and drops its children's (`namespace.ritz`). A
+change edits a directory only this tree holds where it lies. A directory
+something else holds is copied, and the copy is linked upward to the first
+directory only this tree holds, or to a new root, so what only the replaced
+path reached is freed at once (`commit`, `namespace.ritz:635`); a sweep
+would walk the whole tree and keep the dead copies
 until it ran. A hard link is one blob under two entries (file identity), and
 a fork holds the root it copied, so neither breaks the count. Deleting,
 replacing or truncating a file hands its bytes, and the directory copies
@@ -45,67 +52,82 @@ PMM, and a smaller one merges with its free neighbours
 (`live_begin`), so an AP reader never walks a freed blob. Appends do not copy
 the file each time: an fd's writes go to a buffer that doubles as it grows
 and is committed once, at close or fsync (`harland/kernel/src/fs/wcommit.ritz`,
-`WriteBuffer.grown_cap`). `BLOB_MAX_SIZE` is 1 GiB (`blob_store.ritz:28`). The durable
-form is one image: `image_write` (`image.ritz:71`) walks every live slot and
-emits every live byte. `block_store_save` (`block_store.ritz:216`) writes
-that image into a hole beside the live image. If the new image does not fit
-in the gap before the live image, it is placed after it (`block_store.ritz:238`),
-and if that also does not fit the save returns `OutOfSpace` (`:241`) even
-when the dead space and the free tail would have held the delta. Loading
-verifies every blob and rejects the whole image on one mismatch
-(`image.ritz:136`).
+`WriteBuffer.grown_cap`). `BLOB_MAX_SIZE` is 1 GiB (`blob_store.ritz:41`).
+The durable form is the pool (`fs/g2.ritz`). Every change to the persistent
+namespace is made to the pool's open group and intent log too, an `fsync`
+writes the log, and a save commits the group (`save_held`,
+`persist.ritz:189`). The RAM namespace still holds all of `/var` and
+`/home`: mount loads them from the pool. The Goliath 1 format
+(`block_store.ritz`, `image.ritz`), images of the live blobs behind two slot
+headers whose load rejects the whole image on one mismatch
+(`image.ritz:191`), is read only to convert an old disk, once
+(`fs/storage_claim.ritz`).
 
-Directories are one flat blob of at most `MAX_DIR_ENTRIES` (256) records
-(`namespace.ritz:36`, `:248`). Each record is `DiskDirEntry`, 320 bytes,
-mostly a 256-byte name (`dir_entry.ritz`). A write rebuilds every ancestor
-by recursion (`rewrite`, `namespace.ritz:326`). Reclamation, load, and the
-mtime scan recurse the same way (`mark_tree` at `:80`, `release` at `:176`,
-`max_modified_below` at `:589`). The boot stack is 16 KiB
-(`boot.s`, `KERNEL_STACK_SIZE`). A few dozen nested directories overflow it.
-The syscall stack is 64 KiB (`syscall_entry.s`, `SYSCALL_STACK_SIZE`), so a
-deeper chain dies there too. Nothing in the format caps depth.
+Directories are one flat blob of at most `MAX_DIR_ENTRIES` (4096) records
+(`namespace.ritz:66`, `:400`). Each record is `DiskDirEntry`, 320 bytes,
+mostly a 256-byte name (`dir_entry.ritz`). A write descends in a loop and
+keeps the ancestors it relinks in a heap vector (`commit`,
+`namespace.ritz:635`). Reclamation, load, and the mtime scan recurse
+(`mark_tree` at `:123`, `release` at `:233`, `max_modified_below` at
+`:1329`), one stack frame per level. The boot stack is 512 KiB
+(`boot.s`, `KERNEL_STACK_SIZE`). The syscall stack is 64 KiB
+(`syscall_entry.s`, `SYSCALL_STACK_SIZE`). Nothing in the format caps depth.
 
-Identity is the content hash. `namespace_resolve` (`namespace.ritz:400`)
+Identity is the content hash. `namespace_resolve` (`namespace.ritz:691`)
 returns a zero `BlobId` for a bad path, a missing component, and a walk
-through a file. `memory_store_put` (`blob_store.ritz:308`) returns that same
+through a file. `memory_store_put` (`blob_store.ritz:389`) returns that same
 zero id for out of memory and for a blob past the size cap.
-`namespace_read` (`namespace.ritz:431`) returns an empty `Span` for a missing
-path and for an empty file. The public surface is pointers and `ErrorCode`,
-including `Ok`, except `namespace_stat`, which already returns
-`Result<NsStat, ErrorCode>`.
+`namespace_read` (`namespace.ritz:722`) returns an empty `Span` for a missing
+path and for an empty file. The public surface is mostly pointers and
+`ErrorCode`, including `Ok`. `namespace_stat`, `namespace_link`,
+`namespace_copy_entry`, `namespace_move_dir` and `namespace_readlink`
+return `Result<_, ErrorCode>`.
 
-Harland's write path does not make those bytes visible. `write` appends to a
-per-fd buffer. `sys_fs_read` (`syscall.ritz:760`) copies from `data_ptr`, the
-blob from open time (`:65`, `:775`), and never from that buffer. `wcommit.ritz`
-merges the buffer into a new whole file at close. A plain close of a `/var`
-file publishes into the RAM namespace and sets `pending`
-(`persist_commit`, `persist.ritz:161`). A later save, a power-off flush
-(`persist_flush_pending`), or an `O_SYNC` close writes the image.
-`O_SYNC` forks, writes the fork, saves, and adopts
-(`persist_commit_durable`, `persist.ritz:269`). That generation protocol is
-real. The bytes it writes are still every live blob.
+Harland's write path makes those bytes visible only to the fd that wrote
+them. `write` appends to a per-fd buffer. `sys_fs_read` (`syscall.ritz:879`)
+reads that buffer over `data_ptr`, the blob from open time (`:518`,
+`read_window` in `wcommit.ritz`). Another fd on the same file reads the
+blob it opened. `wcommit.ritz` merges the buffer into a new whole file at
+close. A plain close of a `/var` or `/home` file publishes into the RAM
+namespace, makes the same change to the pool, and sets `pending`
+(`persist_commit`, `persist.ritz:450`). A later save, a power-off flush
+(`persist_flush_pending`), an `fsync`, or an `O_SYNC` close makes it
+durable. `O_SYNC` forks, writes the fork and the pool, syncs the pool's
+log, and adopts (`persist_commit_durable`, `persist.ritz:685`); the group
+commit is still owed. That generation protocol is real. A save writes the
+changes since the last commit, not every live blob.
 
-Rename is not a generation. `rename_entry` (`persist.ritz:222`) reads the
-file, writes it under the new name, then deletes the old name. The write
-hashes the bytes again. If the delete cannot allocate the new directory
-blob, the caller gets an error and both names are in the tree.
+Rename is not a generation. `rename_entry` (`persist.ritz:521`) gives the
+file's blob the new name, then deletes the old name
+(`namespace_copy_entry`, then `namespace_delete`). Nothing is copied or
+hashed again. A directory moves with `namespace_move_dir`. If the delete
+cannot allocate a new directory blob, the caller gets an error and both
+names are in the tree.
 
-The save gate is one bool, `SaveGate.held` (`persist.ritz:71`). The comment
-at `persist.ritz:62` says only the BSP runs processes. That sentence is
+The save gate is one bool, `SaveGate.held` (`persist.ritz:93`). The comment
+at `persist.ritz:83` says only the BSP runs processes. That sentence is
 behind the kernel. `SMP_USER.md` is implemented (#4879, #4880, #4881): a user
 process may be homed on an application processor. The kernel is not
-preemptible. Filesystem syscalls are not on the `SYS_LOCAL` allowlist
-(`syscall/runtime/entry.ritz:201`), so `syscall_handler` (`:241`) moves
-the caller onto the BSP with `sched_forward` (`proc/sched.ritz:263`)
-before the handler runs. The bool needs no atomic because every
-filesystem syscall still runs on that one CPU. `MAX_PROCS` is 32
-(`proc/table.ritz:82`). Mode bits are stored and returned by `stat`.
-Open checks `O_RDONLY` / `O_WRONLY` on the fd, not the mode.
-Symlink is a kind constant with no target. There is no `link`.
+preemptible. Most filesystem syscalls are not on the `SYS_LOCAL` allowlist
+(`syscall/runtime/entry.ritz:302`), so `syscall_handler` (`:343`) moves
+the caller onto the BSP with `sched_forward` (`proc/sched.ritz:326`)
+before the handler runs. The exceptions run on the caller's CPU
+(`syscall/callsite.ritz:15`): `read` and `fstat` of an open file, a `write`
+that fits the fd's buffer, and `stat`, `lstat` and `readlink`, which
+forward themselves when the publication gate (`fs/publish.ritz`) is closed.
+None of them enters the save gate. The bool needs no atomic because every
+call that does still runs on the BSP. `MAX_PROCS` is 128
+(`proc/table.ritz:85`). Mode bits are stored and returned by `stat`.
+Open checks the caller's namespace capability (`cap_ns_allows`,
+`cap/namespace.ritz:144`), and read and write check `O_RDONLY` /
+`O_WRONLY` on the fd, not the mode. A symlink is an entry whose blob holds
+its target (`namespace_symlink`), and `link` gives a file a second name
+(`namespace_link`). The kernel binds them as `kfs_symlink` and `kfs_link`.
 
-This is a sound system image for a small `/var`. It is not a desktop or
-server filesystem. The rest of this document replaces the storage engine
-and the namespace representation. It keeps the ideas that are already right.
+This is a sound system image for a small `/var` and `/home`. It is not a
+desktop or server filesystem. The rest of this document replaces the storage
+engine and the namespace representation. It keeps the ideas that are already
+right.
 
 ## What stays
 
@@ -127,9 +149,9 @@ and the namespace representation. It keeps the ideas that are already right.
   uses that order unchanged.
 - One code path for the host tests and the kernel: `Allocator` plus
   `BlockDevice`, a RAM disk in tests, virtio-blk or AHCI in the kernel.
-- The `/var` split. The runtime tree and the durable volume stay separate
-  stores. Goliath does not grow a mount table. The kernel routes paths to
-  a volume, as `kfs_ns_for` does now.
+- The `/var` and `/home` split. The runtime tree and the durable volume
+  stay separate stores. Goliath does not grow a mount table. The kernel
+  routes paths to a volume, as `kfs_ns_for` does now.
 
 ## The three layers
 
@@ -188,7 +210,7 @@ magic matches and whose checksum, version, or bounds fail is torn. The live
 slot is the valid one with the higher generation. Two torn slots, or a
 commit record that does not match its own checksum, fail the mount. One
 torn slot keeps the other generation. That is today's `header_current` rule
-(`block_store.ritz:169`).
+(`block_store.ritz:218`).
 
 The superblock does not contain file bytes, a free-space bitmap, or a root
 directory blob. It names one commit record.
@@ -566,7 +588,7 @@ are the COW set. If it does not
 fit, the leaf splits in half by entry count, the median name is inserted
 into the parent, and the parent splits the same way if it is full. The
 inode's directory-root content id changes, and the inode table records the
-new inode object. No constant stops a directory at 256 entries.
+new inode object. No constant stops a directory at 4096 entries.
 
 Readdir of an open directory fd walks the leaf chain of the content id the
 fd held at open, the same snapshot Harland's `getdents` already promises
@@ -584,7 +606,7 @@ Visibility is a property of the inode in the cache, not of an fd buffer.
 (or spill records) and updates `I`'s in-memory size. `read` on any fd of
 `I`, including the writer, copies from a dirty frame if that range is
 dirty, otherwise from a clean frame, otherwise from disk. `sys_fs_read`
-stops reading `data_ptr` and ignoring the write buffer. `wcommit.ritz`'s
+stops reading `data_ptr` and the fd's own buffer. `wcommit.ritz`'s
 close-time merge goes away. Close does not define when bytes become
 visible. Close drops the fd's open count and, for `O_SYNC`, runs the
 commit in the previous section.
@@ -678,8 +700,8 @@ becomes the real id, so a directory read and a stat agree.
 A symlink is an inode of kind `Symlink` whose body is the target string.
 `lstat` reports the link. `stat` and `open` walk it, under `MAX_SYMLINKS`.
 Creating a symlink is one inline inode plus one directory insert. There is
-no separate target blob and no way for a symlink to carry a kind byte
-without a target, which is what `ENTRY_SYMLINK` is today.
+no separate target blob. Today an `ENTRY_SYMLINK` entry names a blob that
+holds the target (`dir_entry_symlink`, `namespace_symlink`).
 
 ### Desktop documents and many small files
 
@@ -743,7 +765,7 @@ dead file.
 ### Per-object failure
 
 `image_load` returns one `CorruptBlob` for the whole image
-(`image.ritz:136`). The new store does not. A condemned content id is
+(`image.ritz:191`). The new store does not. A condemned content id is
 recorded in a small in-memory set on the volume (bounded by the meta
 cache; past that, the oldest condemnation is forgotten and the next read
 checks the disk again).
@@ -763,8 +785,8 @@ checks the disk again).
 ### Depth
 
 `MAX_DEPTH` is 64, enforced by the array length in `lookup` and by the
-parent-chain walk used to reject a rename into a descendant. The boot
-stack cannot grow with the tree, because the walk does not call itself.
+parent-chain walk used to reject a rename into a descendant. No kernel
+stack grows with the tree, because the walk does not call itself.
 64 entries of `InodeId` is 512 bytes in that one frame.
 
 ### Capabilities
@@ -895,72 +917,79 @@ What the kernel is, in the code this design binds to:
   Nothing else on that CPU enters the volume in between.
 - User processes may be homed on an application processor. That has
   landed (`SMP_USER.md`, #4879, #4880, and #4881). `sched_forward`
-  (`proc/sched.ritz:263`) carries a process to the BSP and
+  (`proc/sched.ritz:326`) carries a process to the BSP and
   `sched_return_home` carries it back. User code runs on the home CPU.
-- Filesystem syscalls are not in `syscall_mark_locals`
-  (`syscall/runtime/entry.ritz:201`). `syscall_handler` (`:241`) forwards
-  every syscall that is not on that allowlist. An open, read, write,
-  close, or `fsync` from an AP-homed process therefore runs on the BSP,
-  on the caller's own kernel stack, and only then returns home. The
-  comment at `persist.ritz:62` that says only the BSP runs processes is
-  behind this. The part that still holds is why `SaveGate.held`
-  (`persist.ritz:71`) is a plain bool: the only CPU that enters the
-  filesystem is the BSP, so the check and the park do not race another
-  filesystem syscall.
-- At most `MAX_PROCS` (32) processes. An AP can run user code and a
-  `SYS_LOCAL` syscall at the same time as a filesystem syscall on the
-  BSP. It cannot run a second filesystem syscall. That second call is
-  forwarded too, and the BSP is still inside the first one.
+- Most filesystem syscalls are not in `syscall_mark_locals`
+  (`syscall/runtime/entry.ritz:302`). `syscall_handler` (`:343`) forwards
+  every syscall that `call_runs_local` (`syscall/callsite.ritz:15`) does
+  not keep. It keeps `read` and `fstat` of an open file, a `write` that
+  fits the fd's buffer, and `stat`, `lstat` and `readlink`, which forward
+  themselves when the publication gate (`fs/publish.ritz`) is closed.
+  Those copy from the fd's open-time blob and buffer, or walk a
+  published tree, and none of them enters the save gate. An open, close,
+  `fsync`, or a write that must allocate from an AP-homed process runs
+  on the BSP, on the caller's own kernel stack, and only then returns
+  home. The comment at `persist.ritz:83` that says only the BSP runs
+  processes is behind this. The part that still holds is why
+  `SaveGate.held` (`persist.ritz:93`) is a plain bool: the only CPU that
+  enters the save gate is the BSP, so the check and the park do not race
+  another filesystem syscall.
+- At most `MAX_PROCS` (128) processes. An AP can run user code and a
+  local syscall, a filesystem read among them, at the same time as a
+  filesystem syscall on the BSP. It cannot run a second call that enters
+  the save gate. That call is forwarded too, and the BSP is still inside
+  the first one.
 
 What the volume does with that:
 
 - Reads of the cache do not take the committer. They copy from frames. A
-  frame's pin count is raised for the copy. On this kernel a read is
-  still a forwarded filesystem syscall, so it runs on the BSP, and its
-  home CPU does not matter. It does not run while the committer is on
+  frame's pin count is raised for the copy. Today's local read copies
+  only its fd's open-time blob and buffer. A read of shared cache frames
+  is forwarded until the frame table has a lock, so it runs on the BSP,
+  and its home CPU does not matter. It does not run while the committer is on
   the CPU inside a syscall that has not parked. `SaveGate.park` sleeps
-  the caller that found the gate held (`persist.ritz:11`, `gate_enter`
-  at `:77`). It does not yield the holder. The holder yields only when
+  the caller that found the gate held (`persist.ritz:19`, `gate_enter`
+  at `:98`). It does not yield the holder. The holder yields only when
   the storage driver parks it. AHCI does: a command issued with
   interrupts on waits in `irq_wait_vector`, which parks the process when
   it can (`drivers/ahci/ahci.ritz:16`). NVMe does, on the BSP: the wait
   parks the process with `proc_block` of `BLOCK_IRQ` and `sched_block`
-  (`drivers/nvme/nvme.ritz:32`). virtio-blk does not. Its syscall wait
-  is `sti;hlt` and leaves the process current
-  (`drivers/virtio/blk.ritz:17`), because a second process would reuse
-  that device's one DMA page. A flush of a virtio disk therefore
-  schedules no other filesystem call. A cache-hit read during a flush
-  runs only in the window AHCI or NVMe-on-the-BSP opens: the driver has
-  parked the holder, the BSP picks another process, that read copies
-  frames, including dirty ones, and it does not start a second commit.
+  (`drivers/nvme/nvme.ritz:32`). virtio-blk does too: a request issued
+  with interrupts on parks its process on the device's vector, or yields
+  the CPU between polls without one, and a second caller waits for
+  `blk_lock`, because the device's DMA window belongs to one request
+  (`drivers/virtio/blk.ritz:15`). A cache-hit read during a flush runs
+  only in the window the driver's park opens: the driver has parked the
+  holder, the BSP picks another process, that read copies frames,
+  including dirty ones, and it does not start a second commit.
   The handler is already on the BSP before it touches a frame.
 - The committer is the only caller that appends to the log, flips the
   superblock, or installs a new published root. The critical section that
   installs dirty frames into an inode is the syscall that performs the
-  write. The long part, flushing the delta, holds the committer. On AHCI,
-  and on NVMe on the BSP, the driver's park is what lets a cache-hit read
-  run during that flush. On virtio-blk the holder stays current until
-  `hlt` returns, and no other filesystem call runs. A read that misses
+  write. The long part, flushing the delta, holds the committer. The
+  driver's park is what lets a cache-hit read run during that flush. A
+  read that misses
   and needs the device takes the device behind the same committer, so a
-  read miss during a flush waits. That is acceptable at 32 processes. It
+  read miss during a flush waits. That is acceptable at 128 processes. It
   is not a claim of parallel I/O.
-- A server workload on this kernel is 32 processes, some of them homed on
+- A server workload on this kernel is 128 processes, some of them homed on
   application processors, one committer, and cache hits that do not wait
   for a full-volume image. A database that `fsync`s one file waits for
-  that file's delta. The other 31 processes are not serialized behind a
-  rewrite of every live blob. Their filesystem calls are serialized on
-  the BSP, and misses and commits share one device. That is the honest
-  ceiling while filesystem syscalls are forwarded.
-- What has to exist before a filesystem syscall runs on an application
-  processor: take those syscalls off the forward path, and put a real
+  that file's delta. The other 127 processes are not serialized behind a
+  rewrite of every live blob. Their filesystem calls that enter the save
+  gate are serialized on the BSP, and misses and commits share one
+  device. That is the honest ceiling while those calls are forwarded.
+- What has to exist before a filesystem syscall that commits or touches
+  the cache runs on an application processor: take those syscalls off
+  the forward path, and put a real
   lock around the published-root install, the frame table, and the save
   gate. `SaveGate.held` as a plain bool does not survive that. Putting an
   atomic on the bool and leaving the rest of the volume unsynchronized
   does not either. The on-disk generation protocol does not change.
-  Until an AP executes a filesystem syscall, the volume's rule is one
+  Until an AP executes such a syscall, the volume's rule is one
   committer and the implementation keeps the gate.
 
-Desktop use does not need a filesystem syscall on a second CPU. It needs
+Desktop use does not need a commit on a second CPU. It needs
 a document save that writes the document. The committer rule gives it
 that on the kernel Harland has.
 
@@ -1015,7 +1044,8 @@ Borrowed initramfs objects never enter the v2 log. They remain
    and the commit record. Everything else fails the call that needed it.
 
 7. **The walk is iterative and capped at 64.** A stack that grows with the
-   tree will overflow the 16 KiB boot stack. An explicit array will not.
+   tree has no bound but the tree's depth, and the 64 KiB syscall stack and
+   the 512 KiB boot stack (`boot.s:14`) are fixed. An explicit array is.
 
 8. **Capabilities are the authority. Mode bits are metadata.** The volume
    does not invent a uid model Harland does not have. A cap names a root
@@ -1026,11 +1056,12 @@ Borrowed initramfs objects never enter the v2 log. They remain
    research problem. Symlinks cover the directory case a desktop actually
    uses.
 
-10. **One committer per volume while filesystem syscalls run on the BSP.**
+10. **One committer per volume while committing syscalls run on the BSP.**
     Processes may already be homed on an application processor. Their
-    filesystem calls are forwarded, which is why `SaveGate.held` is still
-    a bool. A real lock is required before a filesystem syscall runs on
-    an application processor. An atomic on the bool is not that lock.
+    filesystem calls that can enter the save gate are forwarded, which is
+    why `SaveGate.held` is still a bool. A real lock is required before
+    such a syscall runs on an application processor. An atomic on the bool
+    is not that lock.
 
 ## Later work
 
@@ -1080,7 +1111,7 @@ changes only in the last two, after the volume stands on its own.
    Depends on 4.
 
 6. **Directories.** Inline, then split, then a two-level tree. More than
-   256 entries. Lookup, create, readdir snapshot. Depends on 4 and 5.
+   4096 entries. Lookup, create, readdir snapshot. Depends on 4 and 5.
 
 7. **Iterative walk.** `MAX_DEPTH`, `..` at the cap root, symlink loop
    cap, corrupt `.` entry condemned, sibling leaf still readable. Depends

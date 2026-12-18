@@ -27,6 +27,10 @@ import arch.x86_64.tsc { time_ns }
 import drivers.rtc { realtime_ns_now }
 import fs.file_clock { FileClock }
 import mm.heap { kalloc, kfree, heap_get_free }
+import mm.pmm { PAGE_SIZE, pmm_get_total_pages, pmm_get_free_pages }
+pub import fs.space { KfsSpace }
+import fs.space { StoreFiles, memory_space, pool_space }
+import ritzlib.harland.dataset { DATASET_MEMORY, DATASET_POOL }
 import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_read, virtio_blk_write, virtio_blk_flush }
 import io { disable_interrupts, enable_interrupts, cpu_pause }
 import syscall.errno { Errno }
@@ -34,7 +38,9 @@ import syscall.deep_stack { DeepStackError, on_deep_stack }
 import ritzlib.span { Span, span_empty, span_from_ptr }
 import ritzlib.fmt.digits { fmt_u64_into }
 import ritzlib.memory { Allocator }
-import goliath.blob_store { MemoryBlobStore, memory_store_new_in, memory_store_count, memory_store_total_size, memory_store_capacity }
+import goliath.blob_store {
+    MemoryBlobStore, memory_store_new_in, memory_store_count, memory_store_capacity
+}
 import goliath.namespace {
     Namespace, namespace_new, namespace_exists, namespace_read, namespace_write,
     namespace_write_at, namespace_write_mode, namespace_write_borrowed, namespace_mkdir,
@@ -825,84 +831,45 @@ pub fn kfs_readlink(path: StrView) -> Result<StrView, Errno>
             persist_checked(code)?
             Err(Errno.Io)
 
-# The space of a file system, as statfs(2) reports it. Counts are in units
-# of `fragment_size` bytes.
-pub struct KfsSpace
-    fs_type: i64
-    block_size: i64
-    fragment_size: i64
-    blocks: i64
-    free: i64
-    available: i64
-    files: i64
-    files_free: i64
-
-# statfs's f_type for the namespace: a private magic, "goli".
-const KFS_SPACE_MAGIC: i64 = 0x676f6c69
-# The unit statfs counts in, and the transfer size it reports: one page.
-const KFS_SPACE_UNIT: u64 = 4096
-
-# `bytes` in whole KFS_SPACE_UNIT blocks.
-fn space_units(bytes: u64) -> u64
-    (bytes + KFS_SPACE_UNIT - 1) / KFS_SPACE_UNIT
-
-# A blob store's slots: how many there are, and how many are free.
-struct StoreFiles
-    files: i64
-    free: i64
-
+# A blob store's slots, as statfs's file counts.
 fn store_files(store: *MemoryBlobStore) -> StoreFiles
     let capacity: i64 = memory_store_capacity(store) as i64
     let used: i64 = memory_store_count(store) as i64
     StoreFiles { files: capacity, free: capacity - used }
 
-# The space of the runtime tree: the blobs it holds as used, and the heap
-# that backs them as the whole. Without a storage device this is what df
-# reports for the namespace.
+# The runtime tree's space: the machine's RAM, of which the free frames and
+# the heap's free blocks are what a write can still take.
 fn runtime_space(store: *MemoryBlobStore) -> KfsSpace
-    let used: u64 = memory_store_total_size(store)
-    let free: u64 = heap_get_free()
-    let files: StoreFiles = store_files(store)
-    KfsSpace {
-        fs_type: KFS_SPACE_MAGIC,
-        block_size: KFS_SPACE_UNIT as i64,
-        fragment_size: KFS_SPACE_UNIT as i64,
-        blocks: space_units(used + free) as i64,
-        free: (free / KFS_SPACE_UNIT) as i64,
-        available: (free / KFS_SPACE_UNIT) as i64,
-        files: files.files,
-        files_free: files.free
-    }
+    let ram: u64 = pmm_get_total_pages() * PAGE_SIZE
+    let available: u64 = pmm_get_free_pages() * PAGE_SIZE + heap_get_free()
+    memory_space(ram, available, store_files(store))
 
-# The space of the persistent subtree: the storage device's sectors as the
-# whole, and the bytes the subtree's blobs hold as used.
+# The persistent subtrees' space: the pool's size, of which its free
+# blocks are what a write can still take. No volume, no space.
 fn persistent_space() -> KfsSpace
-    let total: u64 = g_kfs_dev.sectors * 512
-    let blocks: u64 = total / KFS_SPACE_UNIT
-    let used: u64 = space_units(memory_store_total_size(@g_kfs_pstore))
+    var size: u64 = 0
     var free: u64 = 0
-    if blocks > used
-        free = blocks - used
-    let files: StoreFiles = store_files(@g_kfs_pstore)
-    KfsSpace {
-        fs_type: KFS_SPACE_MAGIC,
-        block_size: KFS_SPACE_UNIT as i64,
-        fragment_size: KFS_SPACE_UNIT as i64,
-        blocks: blocks as i64,
-        free: free as i64,
-        available: free as i64,
-        files: files.files,
-        files_free: files.free
-    }
+    if g_kfs_vol != 0 as *KernelVolume
+        size = g_kfs_vol.size_bytes()
+        free = g_kfs_vol.free_bytes()
+    pool_space(size, free, store_files(@g_kfs_pstore))
 
-# The space of the file system holding `path` (statfs(2)): the persistent
-# subtrees' device for /var, /home and below, else the runtime tree. Err when
-# `path` is not there, as stat's.
+# The space of the file system holding `path` (statfs(2)): the pool for
+# /var, /home and below when it is mounted, else memory. Err when `path` is
+# not there, as stat's.
 pub fn kfs_space(path: StrView) -> Result<KfsSpace, Errno>
     kfs_check(path)?
     if kfs_is_durable(path)
         return Ok(persistent_space())
     Ok(runtime_space(namespace_store(kfs_ns_for(path))))
+
+# The dataset stat reports for an entry of `ns` (one of the kernel's two
+# namespace handles): the pool's tree is one file system and the runtime
+# tree, memory, another.
+pub fn kfs_dataset(ns: *Namespace) -> u64
+    if ns == @g_kfs_pns
+        return DATASET_POOL
+    DATASET_MEMORY
 
 # ============================================================================
 # Boot record

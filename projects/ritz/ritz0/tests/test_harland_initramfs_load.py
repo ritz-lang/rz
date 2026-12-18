@@ -128,6 +128,18 @@ pub fn heap_check() -> i32
     0
 """
 
+# The frame allocator as kfs's statfs reads it: 32 MB of RAM, none free
+# outside the arena above.
+PMM_STUB = """\
+pub const PAGE_SIZE: u64 = 4096
+
+pub fn pmm_get_total_pages() -> u64
+    8192
+
+pub fn pmm_get_free_pages() -> u64
+    0
+"""
+
 # Serves sectors of the disk image blk_stub_set gave it; every 4th read fails
 # (once: the retry is the next call).
 BLK_STUB = """\
@@ -227,11 +239,12 @@ STUBS = {
     "klog.ritz": KLOG_STUB,
     "io.ritz": IO_STUB,
     "mm/heap.ritz": HEAP_STUB,
+    "mm/pmm.ritz": PMM_STUB,
     "drivers/virtio/blk.ritz": BLK_STUB,
     "arch/x86_64/tsc.ritz": TSC_STUB,
     "drivers/rtc.ritz": RTC_STUB,
 }
-REAL = ["fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/persist.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/g2.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "syscall/errno.ritz"]
+REAL = ["fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/persist.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/g2.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/space.ritz", "syscall/errno.ritz"]
 
 
 # Each scenario is a module whose `run_<name>` is the scenario's program; `t`
