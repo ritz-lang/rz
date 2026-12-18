@@ -356,7 +356,7 @@ A test file has three bounds, each with an environment override:
 |---|---|---|
 | `RITZ_TEST_BUILD_TIMEOUT` | 900 s | building the file's test binary: its import closure, harness and link |
 | `RITZ_TEST_TIMEOUT` | 180 s | running the test binary |
-| `RITZ_TEST_CASE_TIMEOUT_MS` | 10 000 ms | one `[[test]]` fn inside the binary (ritzunit's `-t`) |
+| `RITZ_TEST_CASE_TIMEOUT_MS` | 10 000 ms | one `[[test]]` fn inside the binary (ritzunit's `-t`), in its CPU time |
 
 The build has its own budget because a cold one compiles every module the
 file imports, one ritz0 process at a time: `ritz1/test/test_array_src.ritz`
@@ -364,6 +364,11 @@ took 147 s cold under load against ~10 s warm, and that compile used to be
 charged to the 180 s meant for the run (AGAST #5540). A file that overruns
 either budget is a TIMEOUT, and its line says which: `building the test
 binary` or `running the test binary`.
+
+The per-test bound is the test's CPU time, not wall time: a loaded host
+stretches the wait for a CPU, which is not on that clock, so it cannot time
+out a test that passes on an idle one. A test that blocks uses no CPU; a
+wall-clock guard at ten times the bound stops it.
 
 ### The Sema/emitter agreement probes
 

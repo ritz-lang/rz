@@ -5541,7 +5541,7 @@ cover). To run a program and read its output, use `spawn`.
 | `wait_pid` | `fn(pid: i32) -> Result<ProcessResult, Errno>` | Block until child `pid` exits; `Err(Child)` if it isn't ours or was already reaped |
 | `try_wait_pid` | `fn(pid: i32) -> Result<Option<ProcessResult>, Errno>` | `wait_pid` without blocking: `Ok(None)` while it runs |
 | `kill` | `fn(pid: i32, sig: i32) -> Result<(), Errno>` | Send `sig` (0 checks the pid exists); `Err(Srch)` if there's no such process |
-| `cpu_time` | `fn(pid: i32) -> Result<Duration, Errno>` | User plus system CPU time `pid` has used (its process CPU clock); time blocked or waiting for a CPU doesn't count. Readable until the process is reaped; `Err(Inval)` if `pid` names no process. Linux |
+| `cpu_time` | `fn(pid: i32) -> Result<Duration, Errno>` | User plus system CPU time `pid` has used (its process CPU clock); time blocked or waiting for a CPU doesn't count. Readable until the process is reaped; `Err(Inval)` if `pid` names no process; `Err(NoSys)` on Harland |
 | `signal_ignore` | `fn(signum: i32) -> Result<(), Errno>` | Ignore `signum` (SIG_IGN), e.g. SIGPIPE in a server; `Err(Inval)` for SIGKILL / SIGSTOP. Linux |
 | `set_parent_death_signal` | `fn(sig: i32) -> Result<(), Errno>` | Deliver `sig` when this process's parent dies; `0` clears it. `Err(Inval)` when `sig` is not a signal number. Linux |
 | `dumpable_state` | `fn() -> Result<Dumpable, Errno>` | The dumpable mode: `Off` (0), `User` (1) or `Root` (2). Linux |

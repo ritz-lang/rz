@@ -19,7 +19,7 @@
 #   -q, --quiet      Minimal output - only show failures and summary
 #   -f, --filter     Filter tests by name substring
 #   -l, --list       List tests without running them
-#   -t, --timeout    Timeout per test in milliseconds (default: 5000)
+#   -t, --timeout    CPU time per test in milliseconds (default: 5000)
 #   -j, --jobs N     Run up to N tests at once (default: 1); reported in order
 #   --json           JSON report (no short form: -j is --jobs, as in make/rz)
 #   --no-fork        Disable fork isolation (run tests in main process)
@@ -45,6 +45,7 @@ import ritzlib.process {
 }
 import ritzlib.timer { now_micros, now_millis }
 import ritzunit.wait_status
+import ritzunit.deadline { ChildDeadline }
 import ritzunit.snapshot { snapshot_begin, snapshot_set_context }
 
 # ============================================================================
@@ -104,7 +105,7 @@ pub struct RunOptions
     quiet: i32           # -q: minimal output
     list_only: i32       # -l: list tests without running
     filter: Option<StrView>  # -f: filter pattern (None = no filter)
-    timeout_ms: i64      # -t: timeout per test in ms
+    timeout_ms: i64      # -t: CPU time per test in ms
     no_fork: i32         # --no-fork: disable fork isolation
     fail_fast: i32       # --fail-fast: stop on first failure
     shuffle: i32         # --shuffle: randomize test order
@@ -260,18 +261,20 @@ fn run_test_direct(test: *RitzTest) -> i32
 # ============================================================================
 #
 # The runner blocks SIGCHLD and sleeps in rt_sigtimedwait until a child exits
-# or the earliest live deadline passes: no busy poll, and one long test cannot
-# delay another's timeout. Every child gets its own capture memfd. Results are
-# reported in run order (table order, or the --shuffle order), never finish
-# order, so the report does not depend on scheduling; with --fail-fast it is
-# exactly what -j 1 reports.
+# or the soonest a live child's deadline could pass: no busy poll, and one
+# long test cannot delay another's timeout. A test's deadline is its CPU
+# time (ritzunit.deadline), so a loaded host cannot time out a passing test.
+# Every child gets its own capture memfd. Results are reported in run order
+# (table order, or the --shuffle order), never finish order, so the report
+# does not depend on scheduling; with --fail-fast it is exactly what -j 1
+# reports.
 
 # One live child.
 struct PoolSlot
     pid: i32             # 0: slot free
     pos: i64             # the test's index in the run list
     start_ms: i64
-    deadline_ms: i64
+    deadline: ChildDeadline
     killed: i32          # 1 once SIGKILLed for passing its deadline
     capture_fd: Fd       # the capture memfd (closed: not valid)
 
@@ -341,7 +344,7 @@ fn pool_launch(opts: @RunOptions, slot: @&PoolSlot, test: *RitzTest, pos: i64, o
     slot.pid = pid
     slot.pos = pos
     slot.start_ms = get_time_ms()
-    slot.deadline_ms = slot.start_ms + opts.timeout_ms
+    slot.deadline = ChildDeadline.start(opts.timeout_ms)
     slot.killed = 0
     return 1
 
@@ -376,37 +379,40 @@ fn pool_reap(slots: @&Vec<PoolSlot>, outcomes: @&Outcomes) -> i32
             None =>
                 return reaped
 
+# How long the pool may sleep for `slot`'s child: None when the slot holds
+# no live child, or once its child has passed its deadline and been killed.
+fn slot_wait_ms(slot: @&PoolSlot) -> Option<i64>
+    if slot.pid == 0 or slot.killed != 0
+        return None
+    match slot.deadline.wait_ms(slot.pid)
+        Some(ms) => Some(ms)
+        None =>
+            kill(slot.pid, SIGKILL)
+            slot.killed = 1
+            None
+
 # Block until at least one child is reaped. Children past their deadline are
 # killed (and reaped once they are gone); the wait ends no later than the
-# earliest deadline still pending.
+# soonest a pending deadline could pass.
 fn pool_wait(slots: @&Vec<PoolSlot>, outcomes: @&Outcomes)
     let mask: SigSet = sigset_of(SIGCHLD)
     loop
         if pool_reap(slots, outcomes) > 0
             return
-        let now: i64 = get_time_ms()
-        var earliest: i64 = -1
+        var sleep: Option<i64> = None
         for i in 0..slots.len()
-            let slot = @&slots[i]
-            if slot.pid != 0 && slot.killed == 0
-                if slot.deadline_ms <= now
-                    kill(slot.pid, SIGKILL)
-                    slot.killed = 1
-                else if earliest < 0 || slot.deadline_ms < earliest
-                    earliest = slot.deadline_ms
+            match slot_wait_ms(@&slots[i])
+                Some(ms) =>
+                    if ms <= sleep.unwrap_or(ms)
+                        sleep = Some(ms)
+                None => pass
         # SIGCHLD is blocked, so a child that exited since pool_reap is a
         # pending signal and this returns at once.
         # The number is unused: pool_reap collects the child. A refused
         # wait is another turn of that loop.
-        if earliest < 0
-            match mask.timed_wait(None)
-                Ok(_) => pass
-                Err(_) => pass
-        else
-            let wait_ms: i64 = earliest - now
-            match mask.timed_wait(Some(wait_ms))
-                Ok(_) => pass
-                Err(_) => pass
+        match mask.timed_wait(sleep)
+            Ok(_) => pass
+            Err(_) => pass
 
 # Kill and reap every live child (--fail-fast stopped the run).
 fn pool_abandon(slots: @&Vec<PoolSlot>)
@@ -530,7 +536,10 @@ fn run_pool(opts: @RunOptions, tests: *RitzTest, run: @Vec<i64>, outcomes: @&Out
         return
     var slots: Vec<PoolSlot> = vec_new<PoolSlot>()
     for i in 0..nslots
-        let slot = PoolSlot { pid: 0, pos: 0, start_ms: 0, deadline_ms: 0, killed: 0, capture_fd: capture_open() }
+        let slot = PoolSlot {
+            pid: 0, pos: 0, start_ms: 0, deadline: ChildDeadline.start(0),
+            killed: 0, capture_fd: capture_open(),
+        }
         if not slots.push(slot)
             eprints("ritzunit: out of memory\n")
             return
@@ -711,7 +720,7 @@ fn runner_spec() -> ArgSpec
     spec.switch('l', "list", "List tests without running them")
     spec.switch('h', "help", "Show this help message")
     spec.option('f', "filter", "EXPR", "Filter tests by EXPR (glob, @attr, bool)", None)
-    spec.option('t', "timeout", "MS", "Timeout per test in milliseconds", Some("5000"))
+    spec.option('t', "timeout", "MS", "CPU time per test in milliseconds", Some("5000"))
     spec.switch(0, "no-fork", "Disable fork isolation (run tests in main process)")
     spec.switch(0, "core", "Let a crashing test dump core (default: it cannot)")
     spec.switch('x', "fail-fast", "Stop on first test failure")

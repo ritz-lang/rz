@@ -109,14 +109,18 @@ def test_timeouts_run_concurrently(package, tmp_path):
 
 
 def test_a_long_test_does_not_delay_another_tests_timeout(package, tmp_path):
-    """The wait ends at the earliest deadline, not when some child exits."""
-    exe = _binary(package(sleepers(("sleeps", 1500, 0)) + (
+    """The wait ends when a deadline can pass, not when some child exits.
+
+    The deadline is CPU time: `sleeps` waits past it using none and passes,
+    while `hangs` is killed long before `sleeps` exits."""
+    exe = _binary(package(sleepers(("sleeps", 3000, 0)) + (
         "[[test]]\nfn hangs() -> i32\n    loop\n        let x: i32 = 0\n")), tmp_path)
-    proc, wall = run(exe, "--json", "-j", "2", "-t", "1000")
+    proc, _wall = run(exe, "--json", "-j", "2", "-t", "500")
     report = json.loads(proc.stdout)
-    statuses = {t["name"]: t["status"] for t in report["tests"]}
-    assert statuses == {"sleeps": "timeout", "hangs": "timeout"}, report
-    assert wall < 1.4, wall
+    tests = {t["name"]: t for t in report["tests"]}
+    assert {n: t["status"] for n, t in tests.items()} == {
+        "sleeps": "pass", "hangs": "timeout"}, report
+    assert tests["hangs"]["duration_ms"] < 2500, report
 
 
 def test_fail_fast_stops_at_first_failure_in_table_order(package, tmp_path):
