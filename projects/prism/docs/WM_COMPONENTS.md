@@ -101,14 +101,15 @@ maps onto it one for one:
 
 | Preset | Today | As `iris.core` |
 |---|---|---|
-| Tiled | the workspace's `wm/splits.ritz` tree: nested two-way `Split(Columns)` / `Split(Rows)`, equal weights | the same nesting of `row`s and `column`s, each leaf `.grow(1)` |
-| Vsplit | `Split(Columns)`, equal weights | `row().gap(GAP)`, each leaf `.grow(1)` |
-| Hsplit | `Split(Rows)`, equal weights | `column().gap(GAP)`, each leaf `.grow(1)` |
+| Tiled | the workspace's `wm/splits.ritz` tree: nested `Split(Columns)` / `Split(Rows)`, each child with its own weight (an equal share when it opens; a resize moves it) | the same nesting of `row`s and `column`s, each child `.grow(weight)` |
+| Vsplit | one `Split(Columns)` over the panes in order, each pane weighted by the desktop's flat list, which Vsplit and Hsplit share | `row().gap(GAP)`, each leaf `.grow(weight)` |
+| Hsplit | one `Split(Rows)`, weighted by the same list as Vsplit | `column().gap(GAP)`, each leaf `.grow(weight)` |
 | Bento | fixed trees: 1 fills, 2 side by side, 3 a 2:1 master and two stacked, 4 a 2×2, 5+ two balanced rows | the same nesting: `row` of a `.grow(2)` master and a `column`; a 2×2 `grid`; 5+ a `column` of two `row`s |
 | Full | every leaf at the whole area, only the focused one visible | `stack()`: every leaf fills it, the unfocused ones hidden |
 
 Bento stays nested flex, not a grid, for 3 and 5+: its cells don't line up
-on shared tracks, and the nesting is what `bento()` builds today.
+on shared tracks, and the nesting is what `bento()` builds today. Bento and
+Full refuse a resize: their shapes are fixed.
 
 The workspace root is a `stack` of two layers: the tiled tree, and a
 floating layer that places each floating window (§4). A leaf's
@@ -175,6 +176,8 @@ user's "float this tile" toggle comes later (§8 D8).
 - **Alt+Shift+C** re-centres the focused float (§8 D5). It is not
   Alt+Shift+Space: that chord is reserved for cycling the layouts
   backwards, as Shift reverses Alt+Tab.
+- *Shipped so far:* every float is centred; the cascade and Alt+Shift+C
+  are not built yet, and the chord is unbound.
 - Stacked above every tile and below the launcher's layer. Floats belong to
   a desktop, as tiles do (`SetDesktop`), and switch with it.
 - Mapping or closing a float never moves a tile, and Alt+Space reflows only
