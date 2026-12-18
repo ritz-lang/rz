@@ -1,0 +1,150 @@
+# What each intent-log operation is charged before it runs: the bound of
+# its tree changes and records from reserve.ritz, a file's own record size,
+# the damage records a cut clears, and NotFound for a file not there.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import goliath.ref { Laddr }
+import goliath.record { RecordSize }
+import goliath.pool_mount { PoolDevices }
+import goliath.pool_space { PoolSpace }
+import goliath.txg { Groups }
+import goliath.file_data { file_create, file_write }
+import goliath.file_records { FileError }
+import goliath.damage { Damage, DamageWhy, damage_note }
+import goliath.zil_record { LogOp, Written, Resized, Gone, LOG_WRITE_MAX }
+import goliath.reserve { Reserve, TreeChanges, Bound, groups_reserve }
+import goliath.op_cost { Cost, op_cost, record_bytes, write_cost, truncate_cost }
+import test.support.file_volume { owner, at, bytes_of }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { SMALL_RECORDS, formatted_set, opened, small_records }
+
+type Pool = Groups<PoolDevices<SimLabels>, PoolSpace>
+
+const INO: u64 = 5
+const RECORDS: i64 = 4
+
+# A file of RECORDS small records as inode INO.
+[[test_helper]]
+fn pool_with_file() -> Pool
+    var g: Pool = opened(formatted_set(1))
+    match file_create(@&g, INO, @owner(), at(1))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "create"
+    let data: Vec<u8> = bytes_of(RECORDS * SMALL_RECORDS, 1)
+    match file_write(@&g, INO, 0, data[0..data.len()], at(2), small_records())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+    g
+
+[[test_helper]]
+fn cost_of(g: @&Pool, op: LogOp) -> Cost
+    match op_cost(g, @op)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the operation is priced"
+            Cost.tree(TreeChanges.of(0, 0))
+
+# A file keeps the record size it was written with, whatever the caller's.
+[[test]]
+fn test_op_cost_record_bytes_is_the_files_own() -> i32
+    var g: Pool = pool_with_file()
+    match record_bytes(@&g, INO, RecordSize.standard())
+        Ok(r) =>
+            assert r == SMALL_RECORDS, "the file's records"
+        Err(_) =>
+            assert false, "the file is there"
+    match record_bytes(@&g, INO + 1, RecordSize.standard())
+        Ok(_) =>
+            assert false, "no inode"
+        Err(why) =>
+            match why
+                FileError.NotFound(n) =>
+                    assert n == INO + 1, "names the inode"
+                _ =>
+                    assert false, "NotFound"
+    0
+
+# A write is charged each record it reaches, at the file's record size.
+[[test]]
+fn test_op_cost_write_charges_each_record_it_reaches() -> i32
+    var g: Pool = pool_with_file()
+    let data: Vec<u8> = bytes_of(SMALL_RECORDS + 2, 2)
+    let w: Written = Written {
+        ino: INO,
+        offset: SMALL_RECORDS as u64 - 1,
+        records: RecordSize.standard(),
+        at: at(3),
+        data: data[0..data.len()],
+    }
+    let c: Cost = cost_of(@&g, LogOp.Write(w))
+    let r: Reserve = groups_reserve(@g)
+    assert c.changes.inserts == 3, "records 0, 1 and 2"
+    assert c.data == 3 * r.record(SMALL_RECORDS), "three small records"
+    assert c.log * LOG_WRITE_MAX >= data.len(), "log records enough for its bytes"
+    assert (c.log - 1) * LOG_WRITE_MAX < data.len(), "and no more"
+    0
+
+# A cut is charged the damage records past it, which it clears.
+[[test]]
+fn test_op_cost_truncate_charges_the_damage_past_the_cut() -> i32
+    var g: Pool = pool_with_file()
+    let cut: Resized = Resized { ino: INO, size: 0, records: small_records(), at: at(3) }
+    let clean: Cost = cost_of(@&g, LogOp.Truncate(cut))
+    for i in 1..RECORDS
+        let d: Damage = Damage {
+            ino: INO,
+            index: i as u64,
+            offset: (i * SMALL_RECORDS) as u64,
+            at: Laddr { block: 99 },
+            txg: 1,
+            why: DamageWhy.Unreadable,
+        }
+        match damage_note(@&g, @d)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "note"
+    let damaged: Cost = cost_of(@&g, LogOp.Truncate(cut))
+    assert damaged.changes.shrinks == clean.changes.shrinks + RECORDS - 1, "each damage record"
+    let two_left: u64 = (2 * SMALL_RECORDS) as u64
+    let records: RecordSize = small_records()
+    let past_two: Resized = Resized { ino: INO, size: two_left, records: records, at: at(3) }
+    let two: Cost = cost_of(@&g, LogOp.Truncate(past_two))
+    assert two.changes.shrinks == clean.changes.shrinks + 2, "records 2 and 3 only"
+    0
+
+# A namespace operation is its tree changes and one log record; operations
+# run as one add up.
+[[test]]
+fn test_op_cost_namespace_ops_and_their_sum() -> i32
+    var g: Pool = pool_with_file()
+    let gone: Gone = Gone { dir: 1, name: span_from_strview("a"), at: at(3) }
+    let c: Cost = cost_of(@&g, LogOp.Unlink(gone))
+    assert c.changes.inserts == TreeChanges.unlink().inserts, "an unlink's inserts"
+    assert c.changes.shrinks == TreeChanges.unlink().shrinks, "and shrinks"
+    assert c.data == 0 and c.log == 1, "no record, one log record"
+    let both: Cost = c.with(c)
+    assert both.changes.shrinks == 2 * c.changes.shrinks and both.log == 2, "a sum"
+    let r: Reserve = groups_reserve(@g)
+    let b: Bound = r.bound(both.changes, 7)
+    assert b.meta == r.meta(both.changes) and b.data == 7, "priced together"
+    0
+
+# An empty write reaches no record; a file not made yet has no damage to
+# clear, and its cut still rewrites one record.
+[[test]]
+fn test_op_cost_empty_write_and_cut_of_a_new_file() -> i32
+    var g: Pool = opened(formatted_set(1))
+    let none: Cost = write_cost(@&g, SMALL_RECORDS, 0, 0)
+    assert none.changes.inserts == 0 and none.data == 0 and none.log == 0, "nothing"
+    match truncate_cost(@&g, SMALL_RECORDS, None, 0)
+        Ok(c) =>
+            assert c.changes.shrinks == TreeChanges.truncate(0).shrinks, "no damage"
+            assert c.data == groups_reserve(@g).record(SMALL_RECORDS), "one record"
+        Err(_) =>
+            assert false, "a new file's cut is priced"
+    0

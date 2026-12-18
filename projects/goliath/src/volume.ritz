@@ -13,6 +13,13 @@
 # open replays them. A volume opened without it (`Volume.open`) logs
 # nothing, and its `sync` is a commit.
 #
+# Every operation reserves its worst case before it changes anything
+# (reserve.ritz): its tree changes, the records it writes and, through the
+# log, its log records. One that does not fit is refused NoSpace with
+# nothing changed; one that fits cannot run out of space later, in a sync
+# or a commit. A logged volume keeps the log's blocks for what it buffered
+# promised to its groups, so nothing else takes them.
+#
 # Inode numbers are handed out above the largest one the volume holds at
 # open. Permissions are stored and reported, never checked (decision 7).
 # Symbolic links are never followed here: a path through one is refused with
@@ -51,6 +58,8 @@ import goliath.record { RecordSize, link_key }
 import goliath.tree { NodeStore, Item, StoreError }
 import goliath.txg { Groups, Committed, Space, RootSink, RecordStore, TxgError }
 import goliath.reaper { Holds, Reaped, REAP_RECORDS, reap, next_intent }
+import goliath.reserve { Reserve, TreeChanges, groups_reserve, log_blocks }
+import goliath.op_cost { Cost, op_cost, record_bytes, write_cost, truncate_cost }
 import goliath.zil {
     IntentLog, LogError, LogReplay, log_run, log_apply, log_sync, log_commit, log_replay
 }
@@ -132,6 +141,11 @@ pub struct VolumeLink
 struct Parent
     dir: u64
     leaf: StrView
+
+# A group commit and what the reaper did before it.
+struct Round
+    committed: Committed
+    reaped: Reaped
 
 fn txg_error(why: TxgError) -> VolumeError
     match why
@@ -421,31 +435,73 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         v.settle()?
         Ok(v)
 
-    # Commit until no truncate has records left to drop.
+    # Commit until no truncate has records left to drop, or until the
+    # reaper has no room to drop any: a write into those records waits.
     fn settle(self: @&Volume<D, A>) -> Result<(), VolumeError>
         while via_file<Option<u64>>(next_intent(@&self.g, 0))?.is_some()
-            self.commit()?
+            let round: Round = self.commit_round()?
+            if round.reaped.starved and round.reaped.records == 0
+                break
         Ok(())
 
-    # Run `op` on the open group, through the log when the volume has one.
-    # An op refused Busy waits for the reaper: commit, and run it again. A
-    # logged volume whose records came to be sealed refuses it: the log
-    # would write the op's bytes and names in the clear.
-    fn run(self: @&Volume<D, A>, op: LogOp) -> Result<(), VolumeError>
+    # Refuse a change while the key is away, and on a logged volume whose
+    # records came to be sealed: the log would write the op's bytes and
+    # names in the clear.
+    fn ready(self: @Volume<D, A>) -> Result<(), VolumeError>
         self.unlocked()?
         if self.logged and self.g.seals_data()
             return Err(VolumeError.LogUnsealed)
+        Ok(())
+
+    # Run `op` on the open group, through the log when the volume has one,
+    # its worst case reserved first.
+    fn run(self: @&Volume<D, A>, op: LogOp) -> Result<(), VolumeError>
+        self.ready()?
+        let cost: Cost = via_file<Cost>(op_cost(@&self.g, @op))?
+        self.reserve(@cost)?
+        self.run_reserved(@cost, op)
+
+    # Run `op`, which a reservation of `cost` covers. An op refused Busy
+    # waits for the reaper: commit, reserve `cost` again and run it again;
+    # NoSpace when the reaper has no room to drop a record.
+    fn run_reserved(self: @&Volume<D, A>, cost: @Cost, op: LogOp) -> Result<(), VolumeError>
         loop
             let ran: Result<(), LogError> = if self.logged
                 log_run(@&self.log, @&self.g, @self.names, @op)
             else
                 log_apply(@&self.g, @self.names, @op)
             match ran
-                Ok(_) => return Ok(())
+                Ok(_) =>
+                    self.promise_log()
+                    return Ok(())
                 Err(why) =>
                     if not busy(@why)
                         return Err(log_error(why))
-            self.commit()?
+            let round: Round = self.commit_round()?
+            if round.reaped.starved and round.reaped.records == 0
+                return Err(VolumeError.NoSpace)
+            self.reserve(cost)?
+
+    # Reserve `cost` in the open group, with the log blocks it takes:
+    # NoSpace, changing nothing, when it does not fit.
+    fn reserve(self: @&Volume<D, A>, cost: @Cost) -> Result<(), VolumeError>
+        self.promise_log()
+        let r: Reserve = groups_reserve(@self.g)
+        var blocks: i64 = r.bound(cost.changes, cost.data).total()
+        if self.logged
+            blocks += log_blocks(cost.log)
+        via_txg<()>(self.g.reserve(blocks))
+
+    # Promise the groups the blocks the log takes for what it buffered and
+    # the group's GroupClosed, the nodes of its head item, which the commit
+    # inserts, and a fresh first block for a chain whose write failed.
+    fn promise_log(self: @&Volume<D, A>)
+        if not self.logged or self.is_locked()
+            return
+        let r: Reserve = groups_reserve(@self.g)
+        let records: i64 = self.log.pending_records() + 1
+        let head: i64 = r.meta(TreeChanges.of(1, 0))
+        self.g.promise(log_blocks(records) + head + log_blocks(1))
 
     # True when the open group should commit: it holds a change and is
     # `age_ns` old past the group interval, or its changes passed the dirty
@@ -476,11 +532,19 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     # replayed unlink makes its orphan again, so the commit after a crash
     # redoes any reaping the crash lost.
     pub fn commit(self: @&Volume<D, A>) -> Result<Committed, VolumeError>
+        let round: Round = self.commit_round()?
+        Ok(round.committed)
+
+    fn commit_round(self: @&Volume<D, A>) -> Result<Round, VolumeError>
         self.unlocked()?
-        via_file<Reaped>(reap(@&self.g, @self.open, REAP_RECORDS))?
-        if self.logged
-            return via_log<Committed>(log_commit(@&self.log, @&self.g))
-        via_txg<Committed>(self.g.commit())
+        self.promise_log()
+        let reaped: Reaped = via_file<Reaped>(reap(@&self.g, @self.open, REAP_RECORDS))?
+        let committed: Committed = if self.logged
+            via_log<Committed>(log_commit(@&self.log, @&self.g))?
+        else
+            via_txg<Committed>(self.g.commit())?
+        self.promise_log()
+        Ok(Round { committed: committed, reaped: reaped })
 
     # Make every change so far durable: one log write and flush when the
     # volume has its log, a commit otherwise. A log write that fails is
@@ -489,7 +553,9 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     pub fn sync(self: @&Volume<D, A>) -> Result<(), VolumeError>
         self.unlocked()?
         if self.logged and not self.log.is_failed()
-            return via_log<()>(log_sync(@&self.log, @&self.g))
+            via_log<()>(log_sync(@&self.log, @&self.g))?
+            self.promise_log()
+            return Ok(())
         self.commit()?
         Ok(())
 
@@ -541,6 +607,8 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
             KeyState.Locked => return Err(VolumeError.Locked)
         let check: KeyCheck = key.check()
         let item: [17]u8 = key_check_key()
+        let cost: Cost = Cost { changes: TreeChanges.of(1, 0), data: 0, log: 0 }
+        self.reserve(@cost)?
         via_txg<()>(self.g.insert(@item, check.bytes()))?
         self.commit()?
         self.key = KeyState.Loaded(key)
@@ -791,39 +859,58 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         excl: bool,
         now: i64,
     ) -> Result<(), VolumeError>
+        self.ready()?
         let at: Stamp = self.stamp(now)
         let parent: Parent = self.parent_of(path)?
-        var ino: u64 = 0
-        match lookup(@&self.g, @self.names, parent.dir, parent.leaf)
-            Ok(found) =>
+        let found: Option<u64> = match lookup(@&self.g, @self.names, parent.dir, parent.leaf)
+            Ok(child) =>
                 if excl
                     return Err(VolumeError.Exists)
-                match found.kind
-                    File => ino = found.ino
+                match child.kind
+                    File => Some(child.ino)
                     Directory => return Err(VolumeError.IsADirectory)
                     Symlink => return Err(VolumeError.NotAFile)
             Err(why) =>
                 match why
-                    DirError.NotFound =>
-                        ino = self.take_ino()
-                        self.run(LogOp.Create(Named {
-                            dir: parent.dir,
-                            name: span_from_strview(parent.leaf),
-                            ino: ino,
-                            owner: owner_of(mode.unwrap_or(MODE_FILE)),
-                            at: at,
-                        }))?
+                    DirError.NotFound => None
                     _ => return Err(dir_error(why))
         let records: RecordSize = self.records
-        self.run(LogOp.Write(Written { ino: ino, offset: 0, records: records, at: at, data: data }))?
-        self.run(LogOp.Truncate(Resized { ino: ino, size: data.len as u64, records: records, at: at }))?
+        let r: i64 = match found
+            Some(existing) => via_file<i64>(record_bytes(@&self.g, existing, records))?
+            None => records.bytes
+        let cut: Cost = via_file<Cost>(truncate_cost(@&self.g, r, found, data.len as u64))?
+        var cost: Cost = write_cost(@&self.g, r, 0, data.len).with(cut)
+        match found
+            Some(_) => pass
+            None => cost = cost.with(Cost.tree(TreeChanges.create()))
         match mode
-            Some(m) => self.set_mode_ino(ino, m, at)
+            Some(_) => cost = cost.with(Cost.tree(TreeChanges.setattr()))
+            None => pass
+        self.reserve(@cost)?
+        let ino: u64 = match found
+            Some(existing) => existing
+            None =>
+                let fresh: u64 = self.take_ino()
+                self.run_reserved(@cost, LogOp.Create(Named {
+                    dir: parent.dir,
+                    name: span_from_strview(parent.leaf),
+                    ino: fresh,
+                    owner: owner_of(mode.unwrap_or(MODE_FILE)),
+                    at: at,
+                }))?
+                fresh
+        let written: Written = Written { ino: ino, offset: 0, records: records, at: at, data: data }
+        self.run_reserved(@cost, LogOp.Write(written))?
+        let resized: Resized = Resized { ino: ino, size: data.len as u64, records: records, at: at }
+        self.run_reserved(@cost, LogOp.Truncate(resized))?
+        match mode
+            Some(m) => self.run_reserved(@cost, self.mode_op(ino, m, at)?)
             None => Ok(())
 
-    fn set_mode_ino(self: @&Volume<D, A>, ino: u64, mode: u32, at: Stamp) -> Result<(), VolumeError>
+    # The SetAttr that gives inode `ino` permission bits `mode`.
+    fn mode_op(self: @&Volume<D, A>, ino: u64, mode: u32, at: Stamp) -> Result<LogOp, VolumeError>
         let node: Inode = via_file<Inode>(file_stat(@&self.g, ino))?
-        self.run(LogOp.SetAttr(Attrs {
+        Ok(LogOp.SetAttr(Attrs {
             ino: ino,
             mode: mode & MODE_MASK,
             mtime_ns: node.mtime_ns,
@@ -835,7 +922,8 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     # change time with `now`.
     pub fn set_mode(self: @&Volume<D, A>, path: StrView, mode: u32, now: i64) -> Result<(), VolumeError>
         let found: Child = self.resolve(path)?
-        self.set_mode_ino(found.ino, mode, self.stamp(now))
+        let op: LogOp = self.mode_op(found.ino, mode, self.stamp(now))?
+        self.run(op)
 
     # Set the modification time of the inode at `path`.
     pub fn set_mtime(self: @&Volume<D, A>, path: StrView, mtime_ns: i64) -> Result<(), VolumeError>

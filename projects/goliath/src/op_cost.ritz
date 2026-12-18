@@ -1,0 +1,101 @@
+# op_cost: the most an intent-log operation can cost the open group, which
+# a volume reserves before it runs one (docs/GOLIATH2_PROPOSAL.md 6.11;
+# reserve.ritz prices the tree changes and records).
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.tree { NodeStore }
+import goliath.txg { Groups, Space, RootSink }
+import goliath.record { RecordSize }
+import goliath.inode { Inode }
+import goliath.file_data { file_stat }
+import goliath.file_records { FileError }
+import goliath.damage { damage_count_from }
+import goliath.zil_record { LogOp }
+import goliath.reserve { Reserve, TreeChanges, groups_reserve, write_records, log_records }
+
+# What an operation can cost: its tree changes, the blocks of the records
+# it writes, and the records the intent log takes for it.
+pub struct Cost
+    changes: TreeChanges
+    data: i64
+    log: i64
+
+impl Cost
+    # An operation that changes `changes`, writes no record and takes one
+    # log record.
+    pub fn tree(changes: TreeChanges) -> Cost
+        Cost { changes: changes, data: 0, log: 1 }
+
+    # This and `other`, run as one operation.
+    pub fn with(self: Cost, other: Cost) -> Cost
+        Cost {
+            changes: self.changes.with(other.changes),
+            data: self.data + other.data,
+            log: self.log + other.log,
+        }
+
+# The record size of file `ino`: its own, or `records` while it is inline.
+# NotFound when there is no inode `ino`.
+pub fn record_bytes<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+    records: RecordSize,
+) -> Result<i64, FileError>
+    let node: Inode = file_stat(g, ino)?
+    Ok(if node.record_size == 0 then records.bytes else node.record_size as i64)
+
+# A write of `len` bytes at `offset` to a file of `r`-byte records.
+pub fn write_cost<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    r: i64,
+    offset: i64,
+    len: i64,
+) -> Cost
+    let res: Reserve = groups_reserve(g)
+    let records: i64 = write_records(offset, len, r)
+    let data: i64 = records * res.record(r)
+    Cost { changes: TreeChanges.write(records), data: data, log: log_records(len) }
+
+# A cut or growth to `size` of a file of `r`-byte records: file `ino`, or,
+# with None, one not made yet, which has no damage records.
+pub fn truncate_cost<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    r: i64,
+    ino: Option<u64>,
+    size: u64,
+) -> Result<Cost, FileError>
+    let first_cut: u64 = size / r as u64
+    let damaged: i64 = match ino
+        Some(i) =>
+            match damage_count_from(g, i, first_cut)
+                Ok(n) => n
+                Err(why) => return Err(FileError.Txg(why))
+        None => 0
+    let res: Reserve = groups_reserve(g)
+    Ok(Cost { changes: TreeChanges.truncate(damaged), data: res.record(r), log: 1 })
+
+# The most `op` can cost run on `g`'s open group now. A write or a cut of a
+# file that is not there is NotFound, as running it would be.
+pub fn op_cost<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    op: @LogOp,
+) -> Result<Cost, FileError>
+    match *op
+        LogOp.RootCreate(_) => Ok(Cost.tree(TreeChanges.create()))
+        LogOp.FileCreate(_) => Ok(Cost.tree(TreeChanges.create()))
+        LogOp.Create(_) => Ok(Cost.tree(TreeChanges.create()))
+        LogOp.Mkdir(_) => Ok(Cost.tree(TreeChanges.create()))
+        LogOp.Symlink(_) => Ok(Cost.tree(TreeChanges.symlink()))
+        LogOp.Link(_) => Ok(Cost.tree(TreeChanges.link()))
+        LogOp.Unlink(_) => Ok(Cost.tree(TreeChanges.unlink()))
+        LogOp.FileUnlink(_) => Ok(Cost.tree(TreeChanges.unlink()))
+        LogOp.Rmdir(_) => Ok(Cost.tree(TreeChanges.rmdir()))
+        LogOp.Rename(_) => Ok(Cost.tree(TreeChanges.rename_over()))
+        LogOp.SetAttr(_) => Ok(Cost.tree(TreeChanges.setattr()))
+        LogOp.Write(w) =>
+            let r: i64 = record_bytes(g, w.ino, w.records)?
+            Ok(write_cost(g, r, w.offset as i64, w.data.len))
+        LogOp.Truncate(t) =>
+            let r: i64 = record_bytes(g, t.ino, t.records)?
+            truncate_cost(g, r, Some(t.ino), t.size)

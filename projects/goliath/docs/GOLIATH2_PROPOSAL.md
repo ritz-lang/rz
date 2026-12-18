@@ -795,6 +795,22 @@ so each lookup is a random read of an index that outgrows memory.
   copy; a record its blocks and a header the same way. The bound is
   reached, within a small stated factor, on a tree whose path to the
   operation's first insert is full to the root (`test/test_reserve_worst.ritz`).
+- **The ledger** (`Groups.reserve`, `src/txg.ritz`). What the open and
+  quiesced groups owe their commits is counted, not estimated: their dirty
+  nodes, each as a gang at worst, and each group's space-map blocks. The
+  intent log's blocks for the records it buffered, and its head item's
+  nodes, are promised beside them, and the seals of the `FREE_DELAY`
+  groups after them are held back, since a seal's old table comes back only
+  then. An operation is granted when its worst case fits in the free blocks
+  less all of that, and refused `NoSpace` with nothing changed otherwise.
+  What it then allocates leaves the free blocks and what it dirties is
+  owed, so a grant is never given back and a commit or a log flush only
+  spends what was counted. Blocks a free made wait their three groups in
+  the space map and are not free until then. Every count is in logical
+  blocks: a Dup or Mirror chunk keeps a block's copies under one address.
+  A volume reserves a whole call at once (a write's create, write, cut and
+  mode), so a refusal never leaves half of it; the reaper reserves each
+  step and leaves what it has no room for to a later group.
 - The pool holds back a reserve (about 1/64 of its size) in three tiers.
   Ordinary writes stop at the first. Unlink and truncate may use the
   second. Snapshot and dataset destruction may use the third, and are
