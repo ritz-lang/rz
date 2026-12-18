@@ -59,98 +59,78 @@ fn shrinkable(f: @Function) -> bool
 fn sigil_of(f: @Function) -> StrView
     sigil_name(f.name)
 
-# True when `vid` is, or contains, a global named `name`.
-fn contains_name(m: @Module, vid: i64, name: StrView) -> bool
+# Add `delta` to the count of every global `vid` is or contains, as often
+# as it appears.
+fn count_names(m: @Module, counts: @&HashMap<StrView, i64>, vid: i64, delta: i64)
     if vid < 0 or vid >= m.values.len
-        return false
+        return
     let v: IrValue = m.values.get(vid)
     match v.kind
-        ValueKind.Global => sigil_name(v.text).eq(name)
+        ValueKind.Global =>
+            let name: StrView = sigil_name(v.text)
+            counts.insert(name, counts.get(name).unwrap_or(0) + delta)
         _ =>
-            if not walks_children(v.kind)
-                return false
-            for i in 0..v.count
-                if contains_name(m, m.value_lists.get(v.first + i), name)
-                    return true
-            false
+            if walks_children(v.kind)
+                for i in 0..v.count
+                    count_names(m, counts, m.value_lists.get(v.first + i), delta)
 
-fn mentions_in(m: @Module, f: @Function, name: StrView) -> i64
-    var n: i64 = 0
+# Add `delta` for each global `f`'s operands name. With `calls` false, the
+# callee of a direct call does not count: only an address taken does.
+fn count_body(m: @Module, counts: @&HashMap<StrView, i64>, f: @Function, calls: bool, delta: i64)
     for b in 0..f.nblocks
         let blk: Block = m.blocks.get(f.first_block + b)
         for k in 0..blk.count
             let inst: Inst = m.insts.get(blk.first + k)
             for i in 0..inst.count
-                if contains_name(m, operand(m, @inst, i), name)
-                    n += 1
-    n
+                let vid: i64 = operand(m, @inst, i)
+                if calls or not direct_callee(m, @inst, i)
+                    count_names(m, counts, vid, delta)
 
-# Uses of function `fi` from anywhere but its own body. A global initializer
-# counts, so a function named only there stays.
-fn outside_uses(m: @Module, fi: i64) -> i64
-    let func: Function = m.funcs.get(fi)
-    let name: StrView = sigil_of(@func)
-    var n: i64 = 0
+fn direct_callee(m: @Module, inst: @Inst, k: i64) -> bool
+    if inst.op != Opcode.Call or k != 0
+        return false
+    let vid: i64 = operand(m, inst, k)
+    vid >= 0 and vid < m.values.len and m.values.get(vid).kind == ValueKind.Global
+
+# Each global's mentions in global initializers and in every function body.
+# With `calls` false, as count_body.
+fn module_mentions(m: @Module, calls: bool) -> HashMap<StrView, i64>
+    var counts: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
     for g in 0..m.globals.len
         let global: Global = m.globals.get(g)
-        if global.init >= 0 and contains_name(m, global.init, name)
-            n += 1
+        if global.init >= 0
+            count_names(m, @&counts, global.init, 1)
     for j in 0..m.funcs.len
-        if j != fi
-            let other: Function = m.funcs.get(j)
-            if has_body(@other)
-                n += mentions_in(m, @other, name)
-    n
+        let other: Function = m.funcs.get(j)
+        if has_body(@other)
+            count_body(m, @&counts, @other, calls, 1)
+    counts
 
+# How often `f`'s own operands name `name`.
+fn own_mentions(m: @Module, f: @Function, name: StrView) -> i64
+    var own: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    count_body(m, @&own, f, true, 1)
+    own.get(name).unwrap_or(0)
+
+# Drop each function nothing but its own body names. A global initializer
+# counts, so a function named only there stays.
 fn drop_unused(m: @&Module) -> bool
+    var uses: HashMap<StrView, i64> = module_mentions(m, true)
     var changed: bool = false
     loop
         var dropped: bool = false
         for i in 0..m.funcs.len
-            var f: Function = m.funcs.get(i)
-            if shrinkable(@f) and outside_uses(m, i) == 0
-                f.is_decl = true
-                f.nblocks = 0
-                m.funcs.set(i, f)
-                dropped = true
-                changed = true
+            let f: Function = m.funcs.get(i)
+            if shrinkable(@f)
+                let name: StrView = sigil_of(@f)
+                if uses.get(name).unwrap_or(0) == own_mentions(m, @f, name)
+                    count_body(m, @&uses, @f, true, -1)
+                    hide(m, i)
+                    dropped = true
+                    changed = true
         if not dropped
             break
     changed
-
-# True when something other than a direct call names `fi`: a global, a nested
-# operand, or any operand that is not the callee.
-fn address_taken(m: @Module, fi: i64) -> bool
-    let func: Function = m.funcs.get(fi)
-    let name: StrView = sigil_of(@func)
-    for g in 0..m.globals.len
-        let global: Global = m.globals.get(g)
-        if global.init >= 0 and contains_name(m, global.init, name)
-            return true
-    for j in 0..m.funcs.len
-        let other: Function = m.funcs.get(j)
-        if has_body(@other) and taken_in(m, @other, name)
-            return true
-    false
-
-fn taken_in(m: @Module, f: @Function, name: StrView) -> bool
-    for b in 0..f.nblocks
-        let blk: Block = m.blocks.get(f.first_block + b)
-        for k in 0..blk.count
-            let inst: Inst = m.insts.get(blk.first + k)
-            for i in 0..inst.count
-                if operand_takes(m, @inst, i, name)
-                    return true
-    false
-
-fn operand_takes(m: @Module, inst: @Inst, k: i64, name: StrView) -> bool
-    let vid: i64 = operand(m, inst, k)
-    if vid < 0 or vid >= m.values.len
-        return false
-    let v: IrValue = m.values.get(vid)
-    if v.kind == ValueKind.Global and sigil_name(v.text).eq(name)
-        return not (inst.op == Opcode.Call and k == 0)
-    contains_name(m, vid, name)
 
 fn sz_remember(seen: @&Seen, label: bool, name: StrView) -> i64
     if label
@@ -318,13 +298,17 @@ fn hide(m: @&Module, fi: i64)
     f.nblocks = 0
     m.funcs.set(fi, f)
 
+# A function whose address is taken (anything but a direct call names it)
+# stays as it is.
 fn merge_same(m: @&Module) -> bool
+    var taken: HashMap<StrView, i64> = module_mentions(m, false)
     var changed: bool = false
     var seen: HashMap<i64, i64> = hashmap_new<i64, i64>()
     for i in 0..m.funcs.len
         let f: Function = m.funcs.get(i)
-        if shrinkable(@f) and not address_taken(m, i)
+        if shrinkable(@f) and taken.get(sigil_of(@f)).unwrap_or(0) == 0
             if fold_duplicate(m, @&seen, i)
+                count_body(m, @&taken, @f, false, -1)
                 changed = true
     changed
 

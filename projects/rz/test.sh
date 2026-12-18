@@ -1396,9 +1396,11 @@ PY
 }
 # The exit codes are the check, so a mismatch is the whole report unless the
 # runs say why: name the failed verdicts, each failed test with its assertion
-# (the indented block under a file's ✗ line), and the tails that carry them.
+# (the indented block under a file's ✗ line), each failed object compile's
+# cause, and the tails that carry them.
 failed_verdicts() {
     awk '/^ *(✗|Σ|✓ All)/ { print; in_fail = /^    ✗ /; next }
+         / -c failed on / { print; next }
          in_fail && /^        / { print; next }
          { in_fail = 0 }' "$1" | tail -n 40
 }

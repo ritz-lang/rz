@@ -4,6 +4,7 @@
 # absorbs it, and unreachable blocks leave the function's range so the
 # lowerer does not emit them.
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.strview { StrView }
 import rllvm.ir
 import rllvm.opt_ir
@@ -42,17 +43,22 @@ fn dce_fn(m: @&Module, f: @Function) -> bool
     var round: i64 = 0
     while round < 12
         var killed: bool = false
+        var uses: HashMap<StrView, i64> = use_counts(m, f)
         for b in 0..f.nblocks
             let blk: Block = m.blocks.get(f.first_block + b)
             var keep: Vec<i64> = vec_new<i64>()
+            var dead: Vec<i64> = vec_new<i64>()
             for k in 0..blk.count
                 let at: i64 = blk.first + k
-                if dead_inst(m, f, m.insts.get(at))
+                if dead_inst(m, @uses, m.insts.get(at))
                     killed = true
+                    dead.push(at)
                 else
                     keep.push(at)
-            if keep.len != blk.count
+            if dead.len > 0
                 rebuild_block(m, f.first_block + b, @keep)
+                for at in dead
+                    count_operands(m, @&uses, m.insts.get(at), -1)
         if not killed
             round = 12
         else
@@ -60,12 +66,30 @@ fn dce_fn(m: @&Module, f: @Function) -> bool
         round += 1
     changed
 
-fn dead_inst(m: @Module, f: @Function, inst: Inst) -> bool
+# For each name, how many operands in `f` name it, as use_count counts.
+fn use_counts(m: @Module, f: @Function) -> HashMap<StrView, i64>
+    var uses: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            count_operands(m, @&uses, m.insts.get(blk.first + k), 1)
+    uses
+
+# Add `delta` to the count of each name `inst`'s operands use.
+fn count_operands(m: @Module, uses: @&HashMap<StrView, i64>, inst: Inst, delta: i64)
+    for i in 0..inst.count
+        let v: IrValue = m.values.get(m.value_lists.get(inst.first + i))
+        if v.kind == ValueKind.Local and v.ty != TY_LABEL
+            let bare: StrView = sigil_name(v.text)
+            uses.insert(bare, uses.get(bare).unwrap_or(0) + delta)
+
+# `uses` counts the operands of the instructions `f` still has.
+fn dead_inst(m: @Module, uses: @HashMap<StrView, i64>, inst: Inst) -> bool
     if inst.name.len == 0 or inst.is_volatile or inst.is_atomic
         return false
     if not pure_op(inst.op) and inst.op != Opcode.Phi and inst.op != Opcode.Alloca
         return false
-    use_count(m, f, inst.name) == 0
+    uses.get(sigil_name(inst.name)).unwrap_or(0) == 0
 
 fn thread_fn(m: @&Module, f: @Function) -> bool
     var changed: bool = false
