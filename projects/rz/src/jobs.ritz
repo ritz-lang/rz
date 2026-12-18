@@ -3,20 +3,21 @@
 # `rz build --all` runs that many package builds; one package's build runs
 # that many module compiles (src/build_compile). The reference is
 # rz0.resolve_jobs: an explicit -j wins; else rz.toml [build] parallel = false
-# means one; else [build] max_jobs; else the machine's CPU count. An explicit
-# value that is not a positive integer is an error, not a silent fallback to
-# serial.
+# means one; else [build] max_jobs; else default_jobs: the machine's CPU
+# count, capped by how many compiles the memory this process may use holds.
+# An explicit value that is not a positive integer is an error, not a silent
+# fallback to serial.
 #
 # A `--jobs-file` holds a count that changes while `rz test --all` runs: the
 # gate rewrites it with a job's share of the host as its other jobs start and
 # exit, so the sweep widens when it is left alone on the machine.
 
-import ritzlib.fs { read_file }
+import ritzlib.fs { path_dirname, read_file }
 import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.string { String, string_from }
-import ritzlib.strview { StrView }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { SplitIter, StrView }
 import ritzlib.toml { TomlDocument, TomlValue, toml_parse }
 
 # Why a worker count could not be chosen.
@@ -155,3 +156,105 @@ pub fn cpu_count() -> i64
     match text.as_view().trim().parse_i64()
         Some(n) => if n < 1 then 1 else n
         None => 1
+
+# The memory one module compile is budgeted: a large ritz1 emit peaks near
+# 300 MB, and the clang or rllvm pass after it needs room too.
+pub const COMPILE_MEMORY_BYTES: i64 = 536870912
+
+const KIB: i64 = 1024
+const CGROUP_MOUNT: StrView = "/sys/fs/cgroup"
+const MEM_AVAILABLE: StrView = "MemAvailable:"
+
+# The worker count to use when none is configured: one per CPU, but no more
+# than the memory budget holds compiles of COMPILE_MEMORY_BYTES, and never
+# fewer than one.
+pub fn default_jobs() -> i64
+    jobs_for_memory(cpu_count(), memory_budget(""))
+
+# At most `cpus` workers and at most one per COMPILE_MEMORY_BYTES of
+# `budget`; at least one. An unknown budget caps nothing.
+pub fn jobs_for_memory(cpus: i64, budget: Option<i64>) -> i64
+    var jobs: i64 = cpus
+    match budget
+        Some(bytes) =>
+            let fits: i64 = bytes / COMPILE_MEMORY_BYTES
+            if fits < jobs
+                jobs = fits
+        None => pass
+    if jobs < 1 then 1 else jobs
+
+# The bytes this process may use: the lower of its cgroup's memory limit and
+# the host's MemAvailable, whichever are known. Files are read under `root`:
+# "" for this machine, a fake tree in a test.
+pub fn memory_budget(root: StrView) -> Option<i64>
+    lower_known(cgroup_limit(root), mem_available(root))
+
+fn lower_known(a: Option<i64>, b: Option<i64>) -> Option<i64>
+    match a
+        Some(x) =>
+            match b
+                Some(y) => if y < x then Some(y) else Some(x)
+                None => Some(x)
+        None => b
+
+fn read_under(root: StrView, path: StrView) -> Option<String>
+    var full: String = string_from(root)
+    full.push_str(path)
+    match read_file(full.as_view())
+        Ok(text) => Some(text)
+        Err(_) => None
+
+# The tightest memory.high or memory.max from this process's cgroup v2 up to,
+# not including, the root cgroup, which has neither. "max" is no limit.
+fn cgroup_limit(root: StrView) -> Option<i64>
+    let text: String = read_under(root, "/proc/self/cgroup")?
+    let own: StrView = unified_cgroup(text.as_view())?
+    var path: String = string_new()
+    var limit: Option<i64> = None
+    var dir: StrView = own
+    while dir.len > 1
+        limit = lower_known(limit, limit_file(@&path, root, dir, "/memory.high"))
+        limit = lower_known(limit, limit_file(@&path, root, dir, "/memory.max"))
+        dir = path_dirname(dir)
+    limit
+
+# The cgroup v2 path in /proc/self/cgroup text: the `0::<path>` line's path.
+fn unified_cgroup(text: StrView) -> Option<StrView>
+    var lines: SplitIter = text.split('\n')
+    while true
+        match lines.next()
+            Some(line) =>
+                if line.starts_with("0::/")
+                    return Some(line.skip(3))
+            None => return None
+
+# The bytes in the limit file `name` of cgroup `dir`, built in `path`; None
+# for "max" or no file.
+fn limit_file(path: @&String, root: StrView, dir: StrView, name: StrView) -> Option<i64>
+    path.clear()
+    path.push_str(root)
+    path.push_str(CGROUP_MOUNT)
+    path.push_str(dir)
+    path.push_str(name)
+    match read_file(path.as_view())
+        Ok(text) => text.as_view().trim().parse_i64()
+        Err(_) => None
+
+# /proc/meminfo's MemAvailable, in bytes.
+fn mem_available(root: StrView) -> Option<i64>
+    let text: String = read_under(root, "/proc/meminfo")?
+    var lines: SplitIter = text.as_view().split('\n')
+    while true
+        match lines.next()
+            Some(line) =>
+                if line.starts_with(MEM_AVAILABLE)
+                    return kib_field_bytes(line.skip(MEM_AVAILABLE.len))
+            None => return None
+
+# The bytes a meminfo field's value (`   67108864 kB`) gives.
+fn kib_field_bytes(field: StrView) -> Option<i64>
+    let value: StrView = field.trim()
+    if not value.ends_with(" kB")
+        return None
+    let kib: i64 = value.take(value.len - 3).trim().parse_i64()?
+    Some(kib * KIB)

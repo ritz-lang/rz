@@ -24,7 +24,7 @@ import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new, string_with_cap }
 import ritzlib.strview { StrView, strview_empty }
 import ritzlib.sys { sys_exit }
-import ritzlib.time { sleep_ms }
+import ritzlib.time { Duration, duration_secs, sleep_ms }
 import lib.file_lock { FileLock }
 import lib.manifest_types { string_at }
 import lib.object_cache { ObjectCache }
@@ -89,9 +89,15 @@ struct CompileSpec
     query: @ClosureQuery          # resolves a module's imports for its key
     cache: Option<ObjectCache>    # None: compile every module
 
+# How long a module waits on another process compiling the same object
+# before compiling its own: that one may be stalled on a cgroup's memory
+# limit for far longer than any compile takes.
+const OBJECT_LOCK_WAIT_SECS: i64 = 120
+
 # One module's object: from the store when it holds it, else compiled and
 # stored. Holding the key's lock while compiling makes concurrent builds
-# missing the same key compile it once.
+# missing the same key compile it once, unless the holder outlasts
+# OBJECT_LOCK_WAIT_SECS.
 fn compile_module(ctx: @BuildContext, src: StrView, scratch: StrView,
                   spec: @CompileSpec, env: Span<StrView>) -> ModuleOutcome
     let artifacts: Artifacts = artifact_paths(scratch, src)
@@ -114,21 +120,31 @@ fn compile_through(cache: @ObjectCache, ctx: @BuildContext, src: StrView,
             warn_cache(e.message().as_view())
             return build_module(ctx, src, artifacts, spec, env)
     let key: String = sha256_hex(material.as_view())
-    let held: FileLock = match cache.lock(key.as_view())
+    let wait: Duration = duration_secs(OBJECT_LOCK_WAIT_SECS)
+    let held: Option<FileLock> = match cache.lock_within(key.as_view(), wait)
         Ok(guard) => guard
         Err(e) =>
             warn_cache(e.message().as_view())
             return build_module(ctx, src, artifacts, spec, env)
+    if held.is_none()
+        let name: StrView = path_basename(src)
+        eprint("  ⚠ object cache: {name} is still compiling elsewhere; compiling it here\n")
     if cache.fetch(key.as_view(), artifacts.obj.as_view())
         return ModuleOutcome.Cached(string_from(artifacts.obj.as_view()))
     let outcome: ModuleOutcome = build_module(ctx, src, artifacts, spec, env)
-    match @outcome
+    store_object(cache, key.as_view(), material.as_view(), @outcome)
+    outcome
+
+# Put a compiled object in the store under `key`; any other outcome stores
+# nothing.
+fn store_object(cache: @ObjectCache, key: StrView, material: StrView,
+                outcome: @ModuleOutcome)
+    match outcome
         Object(obj) =>
-            match cache.insert(key.as_view(), obj.as_view(), material.as_view())
+            match cache.insert(key, obj.as_view(), material)
                 Ok(_) => pass
                 Err(e) => warn_cache(e.message().as_view())
         _ => pass
-    outcome
 
 # The store could not be used for one module: it is compiled all the same.
 fn warn_cache(message: StrView)
