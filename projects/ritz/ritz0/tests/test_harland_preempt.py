@@ -290,8 +290,11 @@ def test_init_runs_two_busy_children_side_by_side():
     suite = _body(init, "run_tier1_tests")
     assert "run_preempt_test()" in suite
     steps = _body(init, "preempt_steps")
-    assert steps.count('sys_spawn_bg(c"/test/busy"') == 2
-    assert steps.index("sys_spawn_bg") < steps.index("sys_wait(a as i32)")
+    # Command.spawn is spawn_io, which never waits: both start before
+    # either is waited for.
+    assert steps.count('command("/test/busy"') == 2
+    assert steps.index("cmd_b.spawn()") < steps.index("a.wait()")
+    assert "sys_spawn" not in steps and "sys_wait" not in steps
     busy = _code(BUSY)
     loop = busy[busy.index("while i < BUSY_SPIN"):busy.index("report(tag, step)")]
     assert "sys_" not in loop, "the busy loop makes no syscall: only the timer can preempt it"
