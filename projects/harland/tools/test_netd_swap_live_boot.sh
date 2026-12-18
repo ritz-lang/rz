@@ -11,8 +11,11 @@
 #     and times each line's echo: the longest wait is what a terminal
 #     session through netd would see.
 #
-# Once the stream runs, swap_check asks `svc swap netd --binary /bin/netd
-# --skip-rehearsal` three times, a second apart. Each swap freezes the live
+# Once the stream runs, swap_check asks `svc swap netd --binary
+# /test/netd_signed --skip-rehearsal` three times, a second apart:
+# /bin/netd's bytes, signed for netd by a development chain made fresh for
+# this boot (tools/pkgkeys.py dev-root), since svcd swaps only to a binary
+# whose signature holds. Each swap freezes the live
 # netd, which writes its state and its virtio-net queues into a buffer svcd
 # granted; the successor takes the frozen device whole (no reset), every app
 # exchange with it, restores, and serves on. svcd logs each blackout, from
@@ -48,6 +51,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
 command -v qemu-img >/dev/null || setup_error "qemu-img not found (qemu-utils)"
 command -v python3 >/dev/null || setup_error "python3 not found"
+command -v sha256sum >/dev/null || setup_error "sha256sum not found (coreutils)"
 if [ -n "${OVMF_CODE:-}" ]; then
     [ -f "$OVMF_CODE" ] || setup_error "OVMF firmware not found: $OVMF_CODE"
 else
@@ -127,13 +131,25 @@ role swap_stream "\"stream\", \"$STREAM_BYTES\"" false
 role swap_echo "\"echo\"" false
 role swap_swap "\"swap\", \"$SWAPS\", \"$FREEZE_MS\"" true
 
-files=()
+python3 "$HARLAND_DIR/tools/pkgkeys.py" dev-root --dir "$WORK/keys" >/dev/null \
+    || { echo "FAIL: pkgkeys.py dev-root failed"; exit 1; }
+printf 'service = "netd"\nsha256 = "%s"\n' "$(sha256sum "$INITRAMFS_BIN/netd.elf" | cut -d' ' -f1)" \
+    >"$WORK/netd_signed.index"
+python3 "$HARLAND_DIR/tools/pkgkeys.py" sign-index --cert "$WORK/keys/release.cert" \
+    --signer "file:$WORK/keys/release.key" --index "$WORK/netd_signed.index" \
+    --out "$WORK/netd_signed.sig" >/dev/null \
+    || { echo "FAIL: pkgkeys.py sign-index failed"; exit 1; }
+
+files=(
+    --file "$INITRAMFS_BIN/netd.elf:/test/netd_signed"
+    --file "$WORK/netd_signed.sig:/test/netd_signed.sig"
+)
 for m in "$MANIFESTS"/*.toml; do
     files+=(--file "$m:/etc/services/$(basename "$m")")
 done
 mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    "${files[@]}" --output "$WORK/initramfs.qcow2" >/dev/null \
+    --dev-keys "$WORK/keys" "${files[@]}" --output "$WORK/initramfs.qcow2" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"

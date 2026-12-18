@@ -711,7 +711,10 @@ svcd starts the service only if `<path>.sig` is a signed index (§10)
 whose chain holds and whose index (`binary_sig.ritz`) names the service
 and the binary's SHA-256; it starts its own copy, `/run/svcd/bin/<n>/<name>`,
 of the bytes it checked, and keeps starting the service from it after a
-crash. Roots are the records in `/etc/keys/root/` (a DEV chain refused)
+crash. `svc swap` checks its binary the same way and starts the same kind
+of copy, once that copy's bytes pass the rehearsal gate; a rehearsal runs a
+copy of the bytes it is recorded against. Roots are the records in
+`/etc/keys/root/` (a DEV chain refused)
 and `/etc/keys/dev/`, which only a development image carries and through
 which a DEV chain is trusted (`svc_trust.ritz`). `pkgsign --cert C --key K
 --service NAME <binary>` writes `<binary>.sig`. Until the registry (§6)

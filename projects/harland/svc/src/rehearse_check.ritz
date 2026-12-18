@@ -1,19 +1,25 @@
 # rehearse_check: the service tools/test_netd_rehearse_boot.sh runs beside
 # netd under svcd.
 #
-# It opens a TCP connection through netd to the host's echo fixture and
-# keeps it, so the live state holds a connection. Then it asks svcd, through
+# Once svcd's netd has taken the NIC from the kernel's, it opens a TCP
+# connection through it to the host's echo fixture and keeps it, so the
+# live state holds a connection. Then it asks svcd, through
 # /bin/svc, to:
 #
 #   1. rehearse /bin/netd with a copy of the live state: it passes;
 #   2. swap netd to /test/netd_bad_tcb, never rehearsed: refused;
 #   3. rehearse /test/netd_bad_tcb with the live state: it fails, its TCB
 #      decoder misreading the held connection;
-#   4. swap netd to /test/netd_bad_tcb: refused, its rehearsal failed.
+#   4. swap netd to /test/netd_bad_tcb: refused, its rehearsal failed;
+#   5. swap netd to /bin/netd, rehearsed but unsigned: refused;
+#   6. swap netd to /test/netd_tampered, /bin/netd's bytes under a signature
+#      made for other bytes: refused.
 #
-# Last, it echoes on the held connection again: the rehearsals left the live
-# netd's connection alone. Each step prints a line the test reads; a step
-# that goes wrong prints FAIL and why, and the service exits 1.
+# It echoes on the held connection again: the rehearsals and refusals left
+# the live netd's connection alone. Last, it swaps netd to /test/netd_signed,
+# /bin/netd's bytes signed for netd: svcd swaps netd live to its own copy.
+# Each step prints a line the test reads; a step that goes wrong prints FAIL
+# and why, and the service exits 1.
 
 import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
 import ritzlib.option { Option }
@@ -21,26 +27,30 @@ import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
-import libnet.blocking { BlockingTcp, net_attach }
+import libnet.blocking { BlockingTcp }
 import run_svc { run_svc }
+import netd_attach { NetdAttachError, attach_supervised_netd }
 
 const NETD: StrView = "/bin/netd"
 const BAD_TCB: StrView = "/test/netd_bad_tcb"
+const TAMPERED: StrView = "/test/netd_tampered"
+const SIGNED: StrView = "/test/netd_signed"
 # The host's echo fixture, through QEMU's user network.
 const ECHO_PORT: u16 = 8089
 const ECHO_TIMEOUT_MS: i64 = 10000
 const PROBE: StrView = "rehearsal probe\n"
 const EXIT_FAIL: i32 = 1
+const NETD_LIMIT_MS: i64 = 60000
+# The signed swap's freeze limit: this test checks which bytes start, not
+# the blackout, which a loaded TCG host stretches past svcd's default.
+const FREEZE_MS: StrView = "1000"
 # svc's exit statuses (src/svc.ritz).
 const SVC_PASSED: i32 = 0
 const SVC_FAILED: i32 = 1
 
 pub fn main(args: Span<StrView>) -> i32
-    match net_attach()
-        Ok(_) => pass
-        Err(_) =>
-            print("[rehearse_check] FAIL: netd never configured a lease\n")
-            return EXIT_FAIL
+    if not attached_to_supervised()
+        return EXIT_FAIL
     let peer = SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([10, 0, 2, 2])), ECHO_PORT)
     var held: BlockingTcp = match BlockingTcp.connect(peer, Some(ECHO_TIMEOUT_MS))
         Ok(s) => s
@@ -63,14 +73,35 @@ pub fn main(args: Span<StrView>) -> i32
     var argv4: [5]StrView = ["svc", "swap", "netd", "--binary", BAD_TCB]
     if not svc_says(@argv4, SVC_FAILED, "swap after a failed rehearsal refused")
         return EXIT_FAIL
+    var argv5: [5]StrView = ["svc", "swap", "netd", "--binary", NETD]
+    if not svc_says(@argv5, SVC_FAILED, "unsigned swap refused")
+        return EXIT_FAIL
+    var argv6: [5]StrView = ["svc", "swap", "netd", "--binary", TAMPERED]
+    if not svc_says(@argv6, SVC_FAILED, "tampered swap refused")
+        return EXIT_FAIL
     if not echoed(@&held)
         print("[rehearse_check] FAIL: the held connection broke during the rehearsals\n")
         return EXIT_FAIL
     print("[rehearse_check] the held connection still echoes\n")
+    var argv7: [7]StrView = ["svc", "swap", "netd", "--binary", SIGNED, "--freeze-ms", FREEZE_MS]
+    if not svc_says(@argv7, SVC_PASSED, "signed swap passed")
+        return EXIT_FAIL
     print("[rehearse_check] done\n")
     # svcd restarts a service that exits; idle instead.
     loop
         sleep_ms(60000)
+
+# Attached to svcd's netd once it is the only netd; FAIL and false when
+# that takes past NETD_LIMIT_MS.
+fn attached_to_supervised() -> bool
+    match attach_supervised_netd(NETD_LIMIT_MS)
+        Ok(_) => true
+        Err(e) =>
+            match e
+                NoHandover =>
+                    print("[rehearse_check] FAIL: svcd's netd not sole in {NETD_LIMIT_MS} ms\n")
+                Attach(_) => print("[rehearse_check] FAIL: netd never configured a lease\n")
+            false
 
 # One probe written and read back whole.
 fn echoed(stream: @&BlockingTcp) -> bool

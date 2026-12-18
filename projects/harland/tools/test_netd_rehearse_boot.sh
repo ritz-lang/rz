@@ -12,10 +12,21 @@
 #   - swap netd to /test/netd_bad_tcb, never rehearsed: refused;
 #   - rehearse /test/netd_bad_tcb, whose TCB decoder misreads every
 #     connection: its dry run fails, naming the state it cannot read;
-#   - swap to it again: refused, its rehearsal failed.
+#   - swap to it again: refused, its rehearsal failed;
+#   - swap netd to /bin/netd, rehearsed but unsigned: refused for its
+#     signature;
+#   - swap netd to /test/netd_tampered, /bin/netd's bytes with a signature
+#     made for netd_bad_tcb's: refused, the binary is not the one signed.
 #
-# The held connection still echoes afterwards: the rehearsals left the live
-# netd alone, and netd was started once.
+# The held connection still echoes afterwards: the rehearsals and refusals
+# left the live netd alone. Last, a swap to /test/netd_signed, /bin/netd's
+# bytes signed for netd, swaps netd live to svcd's verified copy
+# (/run/svcd/bin/1/netd), never to the path it was handed.
+#
+# The development chain is made fresh for each boot (tools/pkgkeys.py
+# dev-root): its root record goes to /etc/keys/dev/, which is what lets svcd
+# trust a DEV chain. /test/netd_bad_tcb is signed too, so its swaps are
+# refused for their rehearsals, not their signatures.
 #
 #   bash projects/harland/tools/test_netd_rehearse_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
@@ -38,6 +49,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
 command -v qemu-img >/dev/null || setup_error "qemu-img not found (qemu-utils)"
 command -v python3 >/dev/null || setup_error "python3 not found"
+command -v sha256sum >/dev/null || setup_error "sha256sum not found (coreutils)"
 if [ -n "${OVMF_CODE:-}" ]; then
     [ -f "$OVMF_CODE" ] || setup_error "OVMF firmware not found: $OVMF_CODE"
 else
@@ -70,9 +82,31 @@ cleanup() {
 }
 trap cleanup EXIT
 
+python3 "$HARLAND_DIR/tools/pkgkeys.py" dev-root --dir "$WORK/keys" >/dev/null \
+    || { echo "FAIL: pkgkeys.py dev-root failed"; exit 1; }
+# sign BINARY OUT: OUT is a signed index (src/binary_sig.ritz) vouching for
+# BINARY's bytes as netd's.
+sign() {
+    local index="$2.index"
+    printf 'service = "netd"\nsha256 = "%s"\n' "$(sha256sum "$1" | cut -d' ' -f1)" >"$index"
+    python3 "$HARLAND_DIR/tools/pkgkeys.py" sign-index --cert "$WORK/keys/release.cert" \
+        --signer "file:$WORK/keys/release.key" --index "$index" --out "$2" >/dev/null \
+        || { echo "FAIL: pkgkeys.py sign-index $1 failed"; exit 1; }
+}
+sign "$INITRAMFS_TEST/netd_bad_tcb.elf" "$WORK/netd_bad_tcb.sig"
+sign "$INITRAMFS_BIN/netd.elf" "$WORK/netd_signed.sig"
+sign "$INITRAMFS_TEST/netd_bad_tcb.elf" "$WORK/netd_tampered.sig"
+
+files=(
+    --file "$WORK/netd_bad_tcb.sig:/test/netd_bad_tcb.sig"
+    --file "$INITRAMFS_BIN/netd.elf:/test/netd_signed"
+    --file "$WORK/netd_signed.sig:/test/netd_signed.sig"
+    --file "$INITRAMFS_BIN/netd.elf:/test/netd_tampered"
+    --file "$WORK/netd_tampered.sig:/test/netd_tampered.sig"
+)
 mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    --services "$MANIFESTS" --output "$WORK/initramfs.qcow2" >/dev/null \
+    --services "$MANIFESTS" --dev-keys "$WORK/keys" "${files[@]}" --output "$WORK/initramfs.qcow2" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
@@ -188,11 +222,26 @@ has "[rehearse_check] rehearsal of /test/netd_bad_tcb failed" || fail "svc rehea
 has "[svcd] refused: swap of netd to /test/netd_bad_tcb: this binary failed its rehearsal" \
     || fail "svcd did not refuse a swap after a failed rehearsal"
 has "[rehearse_check] swap after a failed rehearsal refused" || fail "svc swap after a failed rehearsal was not refused"
-# The live netd: never restarted, its connection still served.
+# Rehearsed bytes with no signature, or a signature for other bytes:
+# refused, and netd left running.
+grep -aqE "^\[svcd\] refused: swap of netd: /bin/netd: no signature beside it" "$LOG" \
+    || fail "svcd did not refuse a swap to the rehearsed, unsigned /bin/netd for its signature"
+has "[rehearse_check] unsigned swap refused" || fail "svc swap of an unsigned binary was not refused"
+has "[svcd] refused: swap of netd: /test/netd_tampered: signature refused: the binary is not the one signed" \
+    || fail "svcd did not refuse a swap to a binary its signature does not vouch for"
+has "[rehearse_check] tampered swap refused" || fail "svc swap of a tampered binary was not refused"
+# The live netd: never restarted by a rehearsal or a refused swap, its
+# connection still served.
 has "[rehearse_check] the held connection still echoes" || fail "the held connection broke during the rehearsals"
+# The signed swap: live, from svcd's copy, not the path it was handed.
+grep -aqE "^\[svcd\] passed: swap of netd to /test/netd_signed \(rehearsed\): live from /run/svcd/bin/1/netd, blackout [0-9]+ us" "$LOG" \
+    || fail "svcd did not swap netd live to its verified copy of /test/netd_signed"
+has "[rehearse_check] signed swap passed" || fail "svc swap of the signed binary did not pass"
 has "[rehearse_check] done" || fail "rehearse_check did not finish"
-started=$(grep -ac "^\[svcd\] started netd pid " "$LOG")
-[ "$started" -eq 1 ] || fail "svcd started netd $started time(s), not once"
+started=$(grep -ac "^\[svcd\] started netd pid [0-9]* job [0-9]* from /bin/netd$" "$LOG")
+[ "$started" -eq 1 ] || fail "svcd started netd from /bin/netd $started time(s), not once"
+swapped=$(grep -acE "^\[svcd\] swapped netd pid [0-9]+ for pid [0-9]+: blackout" "$LOG")
+[ "$swapped" -eq 1 ] || fail "svcd swapped netd $swapped time(s), not once"
 
 if [ "$ok" -eq 0 ]; then
     echo "--- serial (svcd, netd, rehearse_check, net, init) ---"
@@ -207,5 +256,7 @@ if [ "$ok" -eq 0 ]; then
 fi
 echo "PASS: a rehearsal of /bin/netd dry-ran a copy of the live state with its connection and passed"
 echo "PASS: a candidate with a broken TCB decoder failed its dry run, and swaps to it were refused before and after"
-echo "PASS: the live netd's held connection echoed after the rehearsals"
+echo "PASS: swaps to a rehearsed binary that is unsigned, or not the one signed, were refused"
+echo "PASS: the live netd's held connection echoed after the rehearsals and refusals"
+echo "PASS: a swap to a signed, rehearsed binary swapped netd live to svcd's verified copy"
 exit 0

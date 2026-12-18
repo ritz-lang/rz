@@ -102,7 +102,8 @@ session sees a keystroke arrive a few ms late.
 `svc/src/svcd.ritz`; netd's ends in `system/src/netd_control.ritz` and
 `netd.ritz`):
 
-- **Prepare.** svcd starts B with `--adopt` and a control page. B maps
+- **Prepare.** svcd starts B, its own copy of PATH once PATH's signature
+  holds (section 4), with `--adopt` and a control page. B maps
   nothing: the kernel lays the device's link page at `DRV_RING_BASE`, a
   process's first SHM mapping. It faults in its tables, says it is ready
   with a bare DATA on the control page, and tries DeviceAssign in its
@@ -176,8 +177,12 @@ netd's `lx0` bridge (OCI.md section 5), so it has its own MAC and address and
 reaches the real network through the live netd. Test apps attach to the
 candidate and run rperf and a TCP echo through it. `--state` hands it a copy of
 the live snapshot: the candidate restores it in a dry run (every record
-validated, nothing sent) and reports what it would adopt. `svc swap` refuses a
-binary that has not passed a rehearsal unless `--skip-rehearsal` is given.
+validated, nothing sent) and reports what it would adopt. svcd rehearses its
+own copy of the binary and records the verdict against those bytes' SHA-256.
+`svc swap` refuses a binary whose signature does not hold, as `svc restart
+--binary` does (SUPERVISOR.md section 14), and one whose bytes have not passed
+a rehearsal unless `--skip-rehearsal` is given; it starts svcd's verified copy,
+never the path it was handed.
 
 **No migration chain (W6).** Compatibility comes from the tagged records: a new
 field is optional with a default, and becomes required only when a reader

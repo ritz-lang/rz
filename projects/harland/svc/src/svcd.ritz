@@ -19,19 +19,20 @@
 # (src/svc_control.ritz) as one seed more, its last, which svcd names on
 # the command line as `--control SEED`. svcd answers the requests
 # `svc rehearse` and `svc swap` queue under <dir>/requests one at a time
-# (src/svcd_trial.ritz): a rehearsal starts the candidate binary in a
-# sandbox job of its own, with a copy of the live service's state when
-# asked, and records its verdict in a ledger; a swap is refused unless the
-# binary passed its latest rehearsal or the request skips it. A cleared
+# (src/svcd_trial.ritz): a rehearsal starts svcd's copy of the candidate
+# binary in a sandbox job of its own, with a copy of the live service's
+# state when asked, and records the copy's verdict in a ledger. A swap's
+# binary must be signed as a restart's is, and the bytes svcd copied must
+# have passed their latest rehearsal, or the request skip it. A cleared
 # swap of a service running with a control page is live (live_swap,
-# docs/NETD_LIVE_SWAP.md section 3): the successor starts beside it, the
-# live service freezes into a snapshot buffer, the successor adopts it and
-# its device, and svcd logs the blackout. Any other is a stop-start restart
-# on the new binary.
+# docs/NETD_LIVE_SWAP.md section 3): the successor starts from the copy
+# beside it, the live service freezes into a snapshot buffer, the
+# successor adopts it and its device, and svcd logs the blackout. Any other
+# is a stop-start restart on the copy.
 #
 # `svc restart` queues the same way. A restart ends the service's job and
-# starts it again at once, outside the crash budget. A restart's binary is
-# started only if its signature chains to a trusted root
+# starts it again at once, outside the crash budget. A restart's or a
+# swap's binary is started only if its signature chains to a trusted root
 # (src/svc_trust.ritz); svcd starts its own copy of the bytes it checked, so
 # the file can't change between the check and the start.
 #
@@ -64,9 +65,11 @@ import svc_restart { Restarts, Verdict, restarts_new }
 import svc_rehearse { Action, Clearance, Ledger, Outcome, Request, ledger_new }
 import svcd_trial {
     Candidate, ControlShm, CopyError, Finish, Queued, StateCopy, STATE_COPY_BYTES, control_new,
-    digest_of, finish_request, make_requests_dir, next_request, start_candidate,
+    finish_request, make_requests_dir, next_request, start_candidate,
 }
-import svcd_binary { BinaryError, drop_copy, make_binary_dir, verified_copy }
+import svcd_binary {
+    BinaryCopy, BinaryError, drop_copy, make_binary_dir, rehearsal_copy, verified_copy,
+}
 import svcd_wake { REQUEST_POLL_MS, earliest, park_ms }
 
 const MANIFEST_SUFFIX: StrView = ".toml"
@@ -183,10 +186,20 @@ impl Service
             None => pass
         self.binary = path
 
-    # Stop the service if it runs and start it again now, from `binary`
-    # when one is given: the new process's pid.
+    # svcd's next copy of `binary`, once its signature for this service
+    # holds. The copy takes its number when the service is restarted on it.
+    fn copy_binary(self: @Service, binary: StrView) -> Result<BinaryCopy, BinaryError>
+        verified_copy(self.name(), self.copies + 1, binary)
+
+    # Run the service from `copy`, made by copy_binary, from now on.
+    fn take_copy(self: @&Service, copy: BinaryCopy)
+        self.set_binary(Some(copy.path))
+        self.copies += 1
+
+    # Stop the service if it runs and start it again now, from `binary`, a
+    # copy from copy_binary, when one is given: the new process's pid.
     fn restart(
-        self: @&Service, holdings: @Holdings, binary: Option<String>, now_ms: i64,
+        self: @&Service, holdings: @Holdings, binary: Option<BinaryCopy>, now_ms: i64,
     ) -> Result<i32, RestartError>
         match self.state
             Up(running) =>
@@ -197,7 +210,7 @@ impl Service
             Waiting(_) => pass
             Stopped | Failed => pass
         match binary
-            Some(path) => self.set_binary(Some(path))
+            Some(copy) => self.take_copy(copy)
             None => pass
         self.state = State.Stopped
         self.start(holdings, now_ms)
@@ -438,6 +451,7 @@ struct Trial
     path: String
     service: String
     binary: String
+    copy: String                # svcd's copy of `binary`, which the candidate runs
     digest: [32]u8
     candidate: Candidate
 
@@ -492,45 +506,46 @@ fn serve_requests(desk: @&Desk, services: @&Vec<Service>, holdings: @Holdings, n
         None =>
             finish_request(path, Outcome.Refused, "no binary")
             return
-    let digest: [32]u8 = match digest_of(binary)
-        Ok(d) => d
-        Err(e) =>
-            var why: String = string_new()
-            format_into(@&why, "cannot read {binary} (errno {e.code()})")
-            finish_request(path, Outcome.Refused, why.as_view())
-            return
     match req.action
-        Rehearse(state) =>
-            begin_rehearsal(desk, @services[at], holdings, path, binary, digest, state)
+        Rehearse(state) => begin_rehearsal(desk, @services[at], holdings, path, binary, state)
         Swap(skip) =>
             let limit: i64 = req.freeze_ms.unwrap_or(FREEZE_LIMIT_MS)
-            swap(desk, @&services[at], holdings, path, binary, digest, skip, limit, now_ms)
+            swap(desk, @&services[at], holdings, path, binary, skip, limit, now_ms)
         Restart => pass
 
-# Start a rehearsal of `binary` as `service`, with a copy of the live
-# service's state when `state` is set.
+# Start a rehearsal of svcd's copy of `binary` as `service`, with a copy
+# of the live service's state when `state` is set.
 fn begin_rehearsal(
     desk: @&Desk, service: @Service, holdings: @Holdings, path: StrView, binary: StrView,
-    digest: [32]u8, state: bool,
+    state: bool,
 )
     let name: StrView = service.name()
+    let program: BinaryCopy = match rehearsal_copy(name, binary)
+        Ok(c) => c
+        Err(e) =>
+            let why: String = e.describe(binary)
+            finish_request(path, Outcome.Refused, why.as_view())
+            return
     var copy: Option<StateCopy> = None
     if state
         match live_copy(service)
             Ok(c) => copy = Some(c)
             Err(why) =>
+                drop_copy(program.path.as_view())
                 finish_request(path, Outcome.Refused, why.as_view())
                 return
-    match start_candidate(@holdings.system, binary, copy)
+    match start_candidate(@holdings.system, program.path.as_view(), copy)
         Ok(candidate) =>
             let pid: i32 = candidate.child.pid()
             print("[svcd] rehearsing {name} on {binary}: pid {pid}\n")
             desk.trials.push(Trial {
                 path: string_from(path), service: string_from(name),
-                binary: string_from(binary), digest: digest, candidate: candidate,
+                binary: string_from(binary), copy: program.path, digest: program.digest,
+                candidate: candidate,
             })
         Err(e) =>
-            desk.ledger.record(name, digest, false)
+            drop_copy(program.path.as_view())
+            desk.ledger.record(name, program.digest, false)
             var why: String = string_new()
             format_into(@&why, "{name} on {binary} did not start: {e.name()}")
             finish_request(path, Outcome.Failed, why.as_view())
@@ -574,27 +589,38 @@ fn end_rehearsal(desk: @&Desk, trial: @Trial, finish: Finish)
         Lost(e) =>
             format_into(@&why, "{name} on {binary}: the candidate was lost (errno {e.code()})")
             false
+    drop_copy(trial.copy.as_view())
     desk.ledger.record(name, trial.digest, passed)
     let outcome: Outcome = if passed then Outcome.Passed else Outcome.Failed
     finish_request(trial.path.as_view(), outcome, why.as_view())
 
-# A swap of `service` to `binary`, if the gate clears it: live when the
+# A swap of `service` to `binary`, if the gate clears it: svcd copies the
+# binary once its signature holds and the gate is asked about the copy's
+# bytes, so the bytes that start are the bytes rehearsed. Live when the
 # service runs with a control page (live_swap), else stop-start.
 fn swap(
     desk: @&Desk, service: @&Service, holdings: @Holdings, path: StrView, binary: StrView,
-    digest: [32]u8, skip: bool, freeze_ms: i64, now_ms: i64,
+    skip: bool, freeze_ms: i64, now_ms: i64,
 )
     let name: StrView = service.name()
     var why: String = string_new()
-    let clearance: Clearance = match desk.ledger.gate(name, digest, skip)
+    let copy: BinaryCopy = match service.copy_binary(binary)
         Ok(c) => c
+        Err(e) =>
+            let detail: String = e.describe(binary)
+            format_into(@&why, "swap of {name}: {detail.as_view()}")
+            finish_request(path, Outcome.Refused, why.as_view())
+            return
+    let cleared: StrView = match desk.ledger.gate(name, copy.digest, skip)
+        Ok(clearance) =>
+            match clearance
+                Rehearsed => "rehearsed"
+                Skipped => "rehearsal skipped"
         Err(refusal) =>
+            drop_copy(copy.path.as_view())
             format_into(@&why, "swap of {name} to {binary}: {refusal.name()}")
             finish_request(path, Outcome.Refused, why.as_view())
             return
-    let cleared: StrView = match clearance
-        Rehearsed => "rehearsed"
-        Skipped => "rehearsal skipped"
     let live: Option<Running> = match service.state
         Up(running) => if running.control.is_some() then Some(running) else None
         Waiting(_) => None
@@ -602,31 +628,32 @@ fn swap(
     let running: Running = match live
         Some(r) => r
         None =>
-            stop_start(service, binary)
+            stop_start(service, copy)
             service.state = State.Waiting(now_ms)
             format_into(@&why, "swap of {name} to {binary} ({cleared}): ")
-            format_into(@&why, "not running live, restarting stop-start")
+            format_into(@&why, "not running live, restarting stop-start from {service.program()}")
             finish_request(path, Outcome.Passed, why.as_view())
             return
-    match live_swap(service, holdings, running, binary, freeze_ms)
+    match live_swap(service, holdings, running, copy.path.as_view(), freeze_ms)
         Ok(took) =>
-            format_into(@&why, "swap of {name} to {binary} ({cleared}): live, ")
-            format_into(@&why, "blackout {took.blackout_us} us ")
+            service.take_copy(copy)
+            format_into(@&why, "swap of {name} to {binary} ({cleared}): live ")
+            format_into(@&why, "from {service.program()}, blackout {took.blackout_us} us ")
             format_into(@&why, "(freeze {took.freeze_us} us, adopt {took.adopt_us} us)")
             finish_request(path, Outcome.Passed, why.as_view())
         Err(e) =>
+            drop_copy(copy.path.as_view())
             let detail: String = e.describe(name)
             format_into(@&why, "swap of {name} to {binary}: {detail.as_view()}")
             finish_request(path, Outcome.Failed, why.as_view())
 
-# Run `service` from `binary` from now on, ending what runs now.
-fn stop_start(service: @&Service, binary: StrView)
-    service.manifest.exec = string_from(binary)
-    service.set_binary(None)
+# Run `service` from svcd's `copy` from now on, ending what runs now.
+fn stop_start(service: @&Service, copy: BinaryCopy)
     match service.state
         Up(running) => retire(running, service.name())
         Waiting(_) => pass
         Stopped | Failed => pass
+    service.take_copy(copy)
 
 # How long a swap's successor has to say it is ready, and to answer Adopt,
 # in ms; the live service's default for Freeze (docs/NETD_LIVE_SWAP.md
@@ -689,19 +716,20 @@ impl SwapError
                 format_into(@&out, "{why.as_view()}; restarting {name}")
         out
 
-# Swap `running`, `service`'s live process, for one started from `binary`
-# with its state (docs/NETD_LIVE_SWAP.md section 3): start the successor
-# with --adopt and wait for it to say it is ready; Freeze the live service
-# into a snapshot buffer within `freeze_ms`; grant the successor that buffer
-# and Adopt. On success the
-# successor is the service and the old process's job is ended. Before the
-# device moves, any failure leaves the live service running, thawed if it
-# froze; after, the service is restarted afresh.
+# Swap `running`, `service`'s live process, for one started from `program`,
+# svcd's copy of the swap's binary, with its state (docs/NETD_LIVE_SWAP.md
+# section 3): start the successor with --adopt and wait for it to say it is
+# ready; Freeze the live service into a snapshot buffer within `freeze_ms`;
+# grant the successor that buffer and Adopt. On success the successor is
+# the service and the old process's job is ended; the caller makes
+# `program` the service's. Before the device moves, any failure leaves the
+# live service running, thawed if it froze; after, the service is
+# restarted afresh from what it ran before.
 fn live_swap(
-    service: @&Service, holdings: @Holdings, running: Running, binary: StrView, freeze_ms: i64,
+    service: @&Service, holdings: @Holdings, running: Running, program: StrView, freeze_ms: i64,
 ) -> Result<SwapTook, SwapError>
     let name: StrView = service.name()
-    let next: Running = match start_service(holdings, @service.manifest, binary, true)
+    let next: Running = match start_service(holdings, @service.manifest, program, true)
         Ok(r) => r
         Err(e) => return Err(SwapError.NotStarted(e))
     let old_pid: i32 = running.child.pid()
@@ -754,8 +782,6 @@ fn live_swap(
     laps_into(@&line, @ADOPT_STEPS, @adopt_laps)
     format_into(@&line, ")\n")
     print("{line.as_view()}")
-    service.manifest.exec = string_from(binary)
-    service.set_binary(None)
     service.state = State.Up(next)
     Ok(SwapTook { blackout_us: blackout_us, freeze_us: freeze_us, adopt_us: adopt_us })
 
@@ -894,14 +920,10 @@ fn restart(
 fn restart_from(
     service: @&Service, holdings: @Holdings, binary: Option<StrView>, now_ms: i64,
 ) -> Result<i32, RestartError>
-    let copy: Option<String> = match binary
+    let copy: Option<BinaryCopy> = match binary
         Some(b) =>
-            # A refused binary takes no number: the copies are numbered 1, 2, ...
-            let generation: i64 = service.copies + 1
-            match verified_copy(service.name(), generation, b)
-                Ok(c) =>
-                    service.copies = generation
-                    Some(c)
+            match service.copy_binary(b)
+                Ok(c) => Some(c)
                 Err(e) => return Err(RestartError.NoCopy(e))
         None => None
     service.restart(holdings, copy, now_ms)
