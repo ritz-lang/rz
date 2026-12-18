@@ -1,13 +1,14 @@
 # test_jobs.ritz - the worker count `-j` / [build] chooses.
 
-import ritzlib.fs { unlink, write_file }
+import ritzlib.fs { mkdir_all, path_join, remove_dir_all, unlink, write_file }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String }
 import ritzlib.testlib { sandbox_path }
 import ritzlib.time { sleep_ms }
-import src.jobs { JOBS_FILE_INTERVAL_MS, JobsError, JobsFile, cpu_count, jobs_in_text,
-                  resolve_jobs }
+import ritzlib.strview { StrView }
+import src.jobs { COMPILE_MEMORY_BYTES, JOBS_FILE_INTERVAL_MS, JobsError, JobsFile, cpu_count,
+                  default_jobs, jobs_for_memory, jobs_in_text, memory_budget, resolve_jobs }
 
 fn fail(name: StrView) -> i32
     print("FAIL: {name}\n")
@@ -136,4 +137,106 @@ fn test_jobs_file_missing_or_absent_reads_nothing() -> i32
     assert missing.poll().is_none(), "a file that is not there"
     var none: JobsFile = JobsFile.none()
     assert none.poll().is_none(), "no --jobs-file"
+    0
+
+# =============================================================================
+# The default count: CPUs, capped by the memory the build may use
+# =============================================================================
+
+const GIB: i64 = 1073741824
+
+[[test]]
+fn test_memory_caps_a_wide_machine() -> i32
+    let per: i64 = COMPILE_MEMORY_BYTES
+    assert jobs_for_memory(192, Some(10 * per)) == 10, "a budget of ten compiles"
+    assert jobs_for_memory(192, Some(10 * per + per / 2)) == 10, "a part compile rounds down"
+    0
+
+[[test]]
+fn test_cpus_cap_a_roomy_machine() -> i32
+    assert jobs_for_memory(4, Some(256 * GIB)) == 4, "more memory than CPUs need"
+    assert jobs_for_memory(6, None) == 6, "no budget known"
+    0
+
+[[test]]
+fn test_memory_for_less_than_one_compile_is_one_worker() -> i32
+    assert jobs_for_memory(8, Some(COMPILE_MEMORY_BYTES / 4)) == 1, "a small budget"
+    assert jobs_for_memory(0, None) == 1, "no CPUs counted"
+    0
+
+# A fake /proc and /sys/fs/cgroup under a sandbox root, the process in
+# cgroup /room.slice/task.service. Dropping it removes the tree.
+struct FakeHost
+    root: String
+
+impl Drop for FakeHost
+    fn drop(self: @&FakeHost)
+        match remove_dir_all(self.root.as_view())
+            Ok(_) => pass
+            Err(_) => pass
+
+impl FakeHost
+    fn path(self: @FakeHost) -> StrView
+        self.root.as_view()
+
+[[test_helper]]
+fn fake_host(suffix: StrView, meminfo: StrView) -> FakeHost
+    let host: FakeHost = FakeHost { root: sandbox_path("rz_jobs_host", suffix) }
+    let proc_self: String = path_join(host.path(), "proc/self")
+    let unit: String = path_join(host.path(), "sys/fs/cgroup/room.slice/task.service")
+    assert mkdir_all(proc_self.as_view()).is_ok(), "fake /proc/self"
+    assert mkdir_all(unit.as_view()).is_ok(), "fake cgroup"
+    put(host.path(), "proc/self/cgroup", "0::/room.slice/task.service\n")
+    if not meminfo.is_empty()
+        put(host.path(), "proc/meminfo", meminfo)
+    host
+
+[[test_helper]]
+fn put(root: StrView, rel: StrView, text: StrView)
+    let path: String = path_join(root, rel)
+    assert write_file(path.as_view(), text).is_ok(), "write a fake file"
+
+const MEMINFO_64G: StrView = "MemTotal:       98000000 kB\nMemAvailable:   67108864 kB\n"
+
+[[test]]
+fn test_budget_is_the_cgroup_limit() -> i32
+    let host: FakeHost = fake_host("limit", MEMINFO_64G)
+    put(host.path(), "sys/fs/cgroup/room.slice/task.service/memory.high", "5368709120\n")
+    put(host.path(), "sys/fs/cgroup/room.slice/task.service/memory.max", "max\n")
+    assert memory_budget(host.path()).unwrap_or(0) == 5 * GIB, "memory.high"
+    0
+
+[[test]]
+fn test_budget_is_the_tightest_ancestor() -> i32
+    let host: FakeHost = fake_host("ancestor", MEMINFO_64G)
+    put(host.path(), "sys/fs/cgroup/room.slice/task.service/memory.max", "max\n")
+    put(host.path(), "sys/fs/cgroup/room.slice/memory.max", "3221225472\n")
+    put(host.path(), "sys/fs/cgroup/memory.max", "1073741824\n")
+    let budget: i64 = memory_budget(host.path()).unwrap_or(0)
+    assert budget == 3 * GIB, "the slice's limit; the root cgroup's is not one"
+    0
+
+[[test]]
+fn test_budget_without_a_limit_is_memavailable() -> i32
+    let host: FakeHost = fake_host("nolimit", MEMINFO_64G)
+    put(host.path(), "sys/fs/cgroup/room.slice/task.service/memory.high", "max\n")
+    assert memory_budget(host.path()).unwrap_or(0) == 64 * GIB, "MemAvailable"
+    0
+
+[[test]]
+fn test_budget_is_memavailable_when_less_than_the_limit() -> i32
+    let host: FakeHost = fake_host("scarce", "MemAvailable:    2097152 kB\n")
+    put(host.path(), "sys/fs/cgroup/room.slice/task.service/memory.high", "5368709120\n")
+    assert memory_budget(host.path()).unwrap_or(0) == 2 * GIB, "what the host has free"
+    0
+
+[[test]]
+fn test_budget_unknown_on_a_bare_host() -> i32
+    let host: FakeHost = fake_host("bare", "")
+    assert memory_budget(host.path()).is_none(), "no limit, no meminfo"
+    0
+
+[[test]]
+fn test_default_jobs_is_at_least_one() -> i32
+    assert default_jobs() >= 1, "default jobs"
     0

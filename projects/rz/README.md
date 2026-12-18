@@ -149,7 +149,10 @@ any says `♻ <n> of <m> module object(s) from the shared cache`. Their keys
 are not cas.py's (imports are digested by source, and `emit` names the native
 producer), so neither CLI is handed an object the other built another way.
 On the host a worker holds the key's lock while it compiles, so concurrent
-builds that miss together compile once; `--no-cache` bypasses the store.
+builds that miss together compile once. A worker waits on another's lock for
+at most two minutes, then compiles the module itself: a holder stalled on its
+cgroup's memory limit must not stall every build that shares the store.
+`--no-cache` bypasses the store.
 
 ## Native test (AGAST #5108)
 
@@ -327,8 +330,10 @@ from the compiler's own pipeline is not exposed in Ritz yet.
 
 `build --all` is native (AGAST #5106): it discovers the workspace, builds
 the dependency graph, and schedules the packages on `-j N` workers (default
-`rz.toml` `[build]`'s `parallel`/`max_jobs`, else the CPU count), starting a
-package only after its workspace dependencies finish. Each package's output
+`rz.toml` `[build]`'s `parallel`/`max_jobs`, else the CPU count, capped at
+one per 512 MiB of the cgroup's `memory.high`/`memory.max` or the host's
+`MemAvailable`, whichever is lower), starting a package only after its
+workspace dependencies finish. Each package's output
 is captured and released in project order, so `-j1` and `-jN` print the same
 lines. Each package's build is `src/build_one.ritz`
 (`build_one(BuildRequest) -> i32`), the native pipeline of #5105. #5109
