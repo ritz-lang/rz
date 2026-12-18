@@ -552,7 +552,7 @@ fn pmm_high_memory_self_test() -> bool
     if pmm_get_total_pages() * PAGE_SIZE <= FOUR_GIB
         klog("[pmm] above-4G self-test: skipped (no RAM above 4 GiB)\n")
         return true
-    let free_before: u64 = pmm_get_free_pages()
+    let before: PageMark = page_mark()
     var pages: [16]u64
     var ok: bool = true
     var i: i32 = 0
@@ -582,8 +582,11 @@ fn pmm_high_memory_self_test() -> bool
         if pages[i] != 0
             pmm_free_page(pages[i])
         i = i + 1
-    if pmm_get_free_pages() != free_before
-        klog("[pmm] above-4G self-test: pages leaked\n")
+    let window = PageWindow { before: before, after: page_mark() }
+    if window.kept() != 0 or window.large_held() != 0
+        klog("[pmm] above-4G self-test: pages leaked: ")
+        window.log()
+        klog("\n")
         ok = false
     if not ok
         return false
@@ -2132,9 +2135,11 @@ fn drv_mmio_map_self_test() -> bool
 # DRV_DMA_BASE. The stub (mode 22) checks the refusals (Perm, Inval, NoMem
 # over 4 MiB, Fault), that the first run is zeroed at the window base with
 # { iova 0, size 8192 } copied out, and that the next follows it. Its exit
-# must give every page back: the PMM's free count is what it was before the
-# spawn (the runs are freed once, by the PML4's teardown). Fresh RAM reads
-# zero anyway, so the test first dirties the lowest free run of
+# must give every page back but those the kernel heap grew by (the runs are
+# freed once, by the PML4's teardown). The heap is trimmed first, so the
+# spawn's kallocs must grow it again inside the window and the count is
+# shown exact under growth. Fresh RAM reads
+# zero anyway, so the test then dirties the lowest free run of
 # DMA_DIRTY_PAGES and frees it: the PMM allocates lowest-first, so the
 # spawn's pages and then the stub's run come out of that block, and only
 # zeroing makes them read 0.
@@ -2162,8 +2167,9 @@ fn drv_dma_alloc_self_test() -> bool
         klog("  IRQ object not registered\n")
         return false
     sched_start(proc_current_slot())
+    heap_trim()
     dirty_free_run(DMA_DIRTY_PAGES)
-    let free: u64 = pmm_get_free_pages()
+    let before: PageMark = page_mark()
     var status: i64 = -1
     let spawned: i64 = process_spawn_image(driver_stub(), DRIVER_STUB_DMA_ALLOC, DRV_TEST_HANDLE_A)
     if spawned > 0
@@ -2172,17 +2178,15 @@ fn drv_dma_alloc_self_test() -> bool
             klog("  grant gave another handle\n")
             process_mark_exit(pid)
         status = drv_stub_status(pid)
-    let after: u64 = pmm_get_free_pages()
+    let window = PageWindow { before: before, after: page_mark() }
     sched_stop()
     irq_object_unregister(DRV_TEST_IRQ_DMA)
     klog("  status ")
     klog_dec(status)
-    klog(", free pages ")
-    klog_dec(free as i64)
-    klog(" before, ")
-    klog_dec(after as i64)
-    klog(" after\n")
-    status == 0 and after == free
+    klog(", ")
+    window.log()
+    klog("\n")
+    status == 0 and window.heap_grew() > 0 and window.kept() == 0 and window.large_held() == 0
 
 # drv-dma-free (RING1_DRIVER.md §5): DrvDmaFree gives a run back,
 # and a later DrvDmaAlloc of the same process and device reuses its range.
@@ -2203,7 +2207,7 @@ fn drv_dma_free_self_test() -> bool
         klog("  IRQ object not registered\n")
         return false
     sched_start(proc_current_slot())
-    let free: u64 = pmm_get_free_pages()
+    let before: PageMark = page_mark()
     let quarantined: u64 = dma_quarantined_pages()
     drv_dma_force_stuck(DMA_FREE_STUCK_VA)
     var status: i64 = -1
@@ -2216,23 +2220,21 @@ fn drv_dma_free_self_test() -> bool
             process_mark_exit(pid)
         status = drv_stub_status(pid)
     drv_dma_force_stuck(0)
-    let after: u64 = pmm_get_free_pages()
+    let window = PageWindow { before: before, after: page_mark() }
     let held: u32 = dma_runs_held(pid as u32)
     sched_stop()
     irq_object_unregister(DRV_TEST_IRQ_DMA_FREE)
     let newly: u64 = dma_quarantined_pages() - quarantined
     klog("  status ")
     klog_dec(status)
-    klog(", free pages ")
-    klog_dec(free as i64)
-    klog(" before, ")
-    klog_dec(after as i64)
-    klog(" after, ")
+    klog(", ")
+    window.log()
+    klog(", ")
     klog_dec(newly as i64)
     klog(" quarantined, ")
     klog_dec(held as i64)
     klog(" runs left\n")
-    status == 0 and after == free - 1 and newly == 1 and held == 0
+    status == 0 and window.kept() == 1 and window.large_held() == 0 and newly == 1 and held == 0
 
 # shm-retire (RING1_DRIVER.md "Shared object" and "Wait and notify",
 # PR 6b): retire, the detach timeout, reclaim and the replacement handoff on
