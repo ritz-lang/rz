@@ -1,136 +1,202 @@
-# platform/window.ritz - the editor's frame as a window's pixels.
+# platform/window.ritz - the editor's frame as the text rows of an Iris canvas.
 #
-# A Canvas holds one frame of the editor as tight premultiplied RGBA8888
-# rows the size of a window: the cell grid core/paint composes, rastered by
-# platform/raster in one face, over the palette's paper where the grid does
-# not reach. Each paint returns the band of pixel rows that changed, for the
-# window's commit. It holds no connection to a display: platform/prism
-# copies the frame into the buffers the display grants.
+# A TextGrid composes the editor's frame on core/paint's cell grid and
+# rasters it, through platform/raster in one face, into the canvas pixels
+# the window's Iris app is lent, over the palette's paper where the grid
+# does not reach. The status line of a lone window is not one of the
+# canvas's rows: the app shows it as a line of text below the canvas, so the
+# grid is laid out one row taller than the canvas holds and that row is left
+# out. Each paint marks on the canvas the rows it repainted, and only those.
 
-import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.option { Option }
-import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
 
 import angelo.mono { Face }
 import angelo.pixel { opaque_rgb }
-import angelo.surface { Surface, row_bytes }
+import angelo.surface { Surface }
+import iris.core.canvas { CanvasPixels }
+import iris.core.pixels { PixelRect, RGBA_BYTES }
 
 import core.editor { Editor }
+import core.layout { Rect }
+import core.modes { CursorShape }
 import core.paint { Painter, painter_new }
-import core.screen { Caret, Size }
+import core.screen { Caret, Grid, Size, grid_new }
 import platform.raster { Palette, Raster }
 
 # The least grid the editor lays out: a text row, the status and the
-# message line, and a few columns. A window too small for it shows the
+# message line, and a few columns. A canvas too small for it shows the
 # grid's top-left corner.
 const MIN_ROWS: i64 = 3
 const MIN_COLS: i64 = 10
-# The widest and tallest frame a canvas holds, in pixels: a size the
-# display sends past it is drawn at this, so no size can overflow the
-# frame's byte count.
+# The widest and tallest canvas drawn, in pixels: a size past it is drawn
+# at this, so no size can overflow a frame's byte count.
 const MAX_SIDE: i64 = 16384
+# The first code point a status line shows; below it a cell holds no
+# character of its own (the second half of a wide one).
+const FIRST_PRINTABLE: u32 = 0x20
 
-# A cell of the grid: `row` and `col` from its top-left, 0-based.
+# A cell of the editor's grid: `row` and `col` from its top-left, 0-based.
 pub struct GridCell
     row: i64
     col: i64
 
-# A run of whole pixel rows: `top` and the `height` rows below it.
-pub struct Band
-    top: i64
-    height: i64
-
-# One window's frame of the editor, and what draws it.
-pub struct Canvas
+# The editor's frame on a canvas, and what draws it.
+pub struct TextGrid
     painter: Painter
     raster: Raster
     face: Face
     paper: u32                  # the palette's background, as a pixel
-    pixels: Vec<u8>             # tight rows, row_bytes(width) apart
-    width: i64
+    width: i64                  # the canvas, in pixels
     height: i64
+    caret: Caret                # where the last compose put the cursor, in grid rows
+    hidden: Option<i64>         # the grid row the canvas leaves out: a lone window's status line
+    fresh: bool                 # the canvas's pixels are new: paper them, paint every row
 
-impl Canvas
-    # A `width` x `height` frame of paper in `palette`, drawing cells in
-    # `face`, whose MonoFont must outlive the canvas. Nothing is rastered
-    # until the first paint.
-    pub fn new(face: Face, palette: Palette, width: i64, height: i64) -> Canvas
-        var painter: Painter = painter_new(grid_for(width, height, face))
+impl TextGrid
+    # A grid drawing cells in `face`, whose MonoFont must outlive it, on
+    # `palette`'s paper, for a canvas with no pixels until `resize`.
+    pub fn new(face: Face, palette: Palette) -> TextGrid
+        var painter: Painter = painter_new(grid_for(0, 0, face))
         painter.set_truecolor(true)
-        var canvas = Canvas {
+        TextGrid {
             painter: painter,
             raster: Raster.new(face, palette),
             face: face,
             paper: opaque_rgb(palette.bg),
-            pixels: vec_zeroed<u8>(0),
             width: 0,
             height: 0,
+            caret: Caret { row: 0, col: 0, shape: CursorShape.Block },
+            hidden: None,
+            fresh: true,
         }
-        canvas.resize(width, height)
-        canvas
 
-    # The window is now `width` x `height`, each held to 0..MAX_SIDE: the
-    # frame is all paper again and the grid fits the new size; the next
-    # paint rasters every row.
-    pub fn resize(self: @&Canvas, width: i64, height: i64)
-        let w: i64 = side(width)
-        let h: i64 = side(height)
-        self.pixels = vec_zeroed<u8>(row_bytes(w) * h)
-        self.width = w
-        self.height = h
-        self.surface().fill(0, 0, w, h, self.paper)
-        self.painter.resize(grid_for(w, h, self.face))
+    # The canvas is now `width` x `height` pixels, each held to
+    # 0..MAX_SIDE: new pixels, which the next paint papers and fills.
+    pub fn resize(self: @&TextGrid, width: i64, height: i64)
+        self.width = side(width)
+        self.height = side(height)
+        self.fresh = true
         self.raster.invalidate()
 
     # Whether the window has the keyboard: the next paint repaints the
     # cursor's row, its cursor in its shape with focus and hollow without.
-    pub fn set_focused(self: @&Canvas, focused: bool)
+    pub fn set_focused(self: @&TextGrid, focused: bool)
         self.raster.set_focused(focused)
 
-    # Compose `ed`'s frame and raster what changed into the pixels. The band
-    # of rows repainted, or None when the frame is as it was.
-    pub fn paint(self: @&Canvas, ed: @&Editor) -> Option<Band>
-        let caret: Caret = self.painter.frame(ed, "", "")
-        let out: Surface = self.surface()
-        let rows: Vec<i64> = self.raster.paint(self.painter.grid(), caret, @out)
-        if rows.len() == 0
-            return None
-        let cell_h: i64 = self.face.cell_h()
-        let top: i64 = rows.get(0) * cell_h
-        let below: i64 = (rows.get(rows.len() - 1) + 1) * cell_h
-        let bottom: i64 = if below < self.height then below else self.height
-        if bottom <= top
-            return None
-        Some(Band { top: top, height: bottom - top })
-
-    # The frame: `height` rows of `width` pixels, row_bytes(width) apart.
-    pub fn pixels(self: @Canvas) -> Span<u8>
-        span_from_vec<u8>(@self.pixels)
-
-    pub fn width(self: @Canvas) -> i64
+    pub fn width(self: @TextGrid) -> i64
         self.width
 
-    pub fn height(self: @Canvas) -> i64
+    pub fn height(self: @TextGrid) -> i64
         self.height
 
-    # The grid the editor is laid out on.
-    pub fn grid_size(self: @Canvas) -> Size
+    # The grid of cells the canvas shows.
+    pub fn grid_size(self: @TextGrid) -> Size
         grid_for(self.width, self.height, self.face)
 
-    # The grid cell under frame pixel (x, y), or None for a pixel past the
-    # grid: the margin of paper a frame leaves past its last whole cell.
-    pub fn cell_at(self: @Canvas, x: i64, y: i64) -> Option<GridCell>
+    # Compose `ed`'s frame for the canvas, laid out a row taller while it
+    # has one window, whose status line the canvas then leaves out.
+    pub fn compose(self: @&TextGrid, ed: @&Editor)
+        let shown: Size = self.grid_size()
+        let lone: bool = ed.window_count() == 1
+        let laid: Size = Size { rows: shown.rows + (if lone then 1 else 0), cols: shown.cols }
+        let now: @Grid = self.painter.grid()
+        if now.rows != laid.rows as i64 or now.cols != laid.cols as i64
+            self.painter.resize(laid)
+        self.caret = self.painter.frame(ed, "", "")
+        self.hidden = if lone then Some(status_row(ed)) else None
+
+    # The current window's status line, as the last compose drew it, its
+    # trailing blanks dropped.
+    pub fn status_line(self: @TextGrid, ed: @Editor) -> String
+        var line: String = string_new()
+        let at: Rect = match current_rect(ed)
+            Some(r) => r
+            None => return line
+        let grid: @Grid = self.painter.grid()
+        let row: i64 = at.row + at.rows - 1
+        var kept: i64 = 0
+        for c in at.col..(at.col + at.cols)
+            let ch: u32 = grid.get(row, c).ch
+            if ch < FIRST_PRINTABLE
+                continue
+            let _pushed: bool = line.push_char(ch)
+            if ch != FIRST_PRINTABLE
+                kept = line.len()
+        String.from(line.as_view().take(kept))
+
+    # Raster what changed since the last paint into `canvas`, marking each
+    # row repainted. A canvas of another size than the last `resize` is
+    # left alone: its resize, and the compose after it, come first.
+    pub fn paint(self: @&TextGrid, canvas: @&CanvasPixels)
+        if canvas.width() != self.width or canvas.height() != self.height
+            return
+        let stride: i64 = self.width * RGBA_BYTES
+        let out: Surface = Surface.new(canvas.rows(), self.width, self.height, stride)
+        if self.fresh
+            self.fresh = false
+            out.fill(0, 0, self.width, self.height, self.paper)
+            canvas.mark(canvas.area())
+        let grid: Grid = self.shown()
+        let rows = self.raster.paint(@grid, self.shown_caret(), @out)
+        let cell_h: i64 = self.face.cell_h()
+        for i in 0..rows.len()
+            let top: i64 = rows.get(i) * cell_h
+            canvas.mark(PixelRect.new(0, top, self.width, top + cell_h))
+
+    # The editor's grid cell under canvas pixel (x, y), or None for a pixel
+    # past the grid: the margin of paper past its last whole cell.
+    pub fn cell_at(self: @TextGrid, x: i64, y: i64) -> Option<GridCell>
         if x < 0 or y < 0
             return None
-        let grid: Size = self.grid_size()
+        let shown: Size = self.grid_size()
         let row: i64 = y / self.face.cell_h()
         let col: i64 = x / self.face.cell_w()
-        if row >= grid.rows as i64 or col >= grid.cols as i64
+        if row >= shown.rows as i64 or col >= shown.cols as i64
             return None
-        Some(GridCell { row: row, col: col })
+        Some(GridCell { row: self.grid_row(row), col: col })
 
-    fn surface(self: @Canvas) -> Surface
-        Surface.new(self.pixels(), self.width, self.height, row_bytes(self.width))
+    # The grid row the canvas shows as its row `row`.
+    fn grid_row(self: @TextGrid, row: i64) -> i64
+        match self.hidden
+            Some(h) => if row >= h then row + 1 else row
+            None => row
+
+    # The composed grid without its hidden row.
+    fn shown(self: @TextGrid) -> Grid
+        let all: @Grid = self.painter.grid()
+        let rows: i64 = match self.hidden
+            Some(_) => all.rows - 1
+            None => all.rows
+        var out: Grid = grid_new(Size { rows: rows as i32, cols: all.cols as i32 })
+        for r in 0..rows
+            let from: i64 = self.grid_row(r)
+            for c in 0..all.cols
+                out.set(r, c, all.get(from, c))
+        out
+
+    # The cursor on the shown rows.
+    fn shown_caret(self: @TextGrid) -> Caret
+        var caret: Caret = self.caret
+        match self.hidden
+            Some(h) =>
+                if caret.row > h
+                    caret.row -= 1
+            None => pass
+        caret
+
+# The rectangle of `ed`'s current window, its status line its last row.
+fn current_rect(ed: @Editor) -> Option<Rect>
+    for w in 0..ed.window_count()
+        if ed.is_current(w)
+            return ed.tiling().rect_of(ed.window_id(w))
+    None
+
+# The grid row of `ed`'s current window's status line.
+fn status_row(ed: @Editor) -> i64
+    match current_rect(ed)
+        Some(r) => r.row + r.rows - 1
+        None => 0
 
 # `n` held to 0..MAX_SIDE.
 fn side(n: i64) -> i64
@@ -138,7 +204,7 @@ fn side(n: i64) -> i64
         return 0
     if n > MAX_SIDE then MAX_SIDE else n
 
-# The grid of `face`'s cells a `width` x `height` window holds, and at
+# The grid of `face`'s cells a `width` x `height` canvas holds, and at
 # least MIN_ROWS x MIN_COLS.
 pub fn grid_for(width: i64, height: i64, face: Face) -> Size
     let rows: i64 = height / face.cell_h()

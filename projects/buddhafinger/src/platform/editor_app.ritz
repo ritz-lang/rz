@@ -1,0 +1,151 @@
+# platform/editor_app.ritz - the editor as an Iris app.
+#
+# The view is a column: the editor's text grid on a canvas that takes the
+# room it is given, and below it the current window's status line as text.
+# The canvas has the keyboard: its keys, Tab among them, arrive as iris.ui
+# Keys and reach the editor as platform/iris_keys and term_keys name them. Its size, in
+# physical pixels, sets the grid's rows and columns. Each update composes
+# the editor's frame, and each paint rasters the rows that changed into the
+# canvas and marks only those. The host (platform/prism) drives the parts
+# Iris has no message for: the pointer on the grid, the clipboard, focus
+# and a mapping's timeout.
+
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import angelo.mono { Face }
+import iris.core.canvas { CanvasPixels }
+import iris.core.geom { Size }
+import iris.core.theme { Surface }
+import iris.ui.app { App, AppCanvas, Effect, Preferred, Resize }
+import iris.ui.key { Key }
+import iris.ui.node { Node, canvas, column, text }
+
+import core.editor { Editor, handle_key, handle_timeout }
+import core.files { FileStore }
+import core.mappings { MAP_TIMEOUT_MS }
+import core.pointer { PointerAt, handle_pointer }
+import platform.iris_keys { presses }
+import platform.raster { Palette }
+import platform.window { GridCell, TextGrid }
+
+# The id of the canvas the grid is drawn on.
+pub const GRID_CANVAS: i64 = 1
+# The grid canvas's accessible name.
+pub const GRID_NAME: StrView = "buddhafinger"
+
+# What the editor's view sends.
+pub enum Msg
+    Typed(Key)                  # a key the grid canvas got
+    Resized(Size)               # the grid canvas's size, physical pixels
+    Close                       # the window is asked to close
+
+# An editor and the files it reads and writes, `F`, as an Iris app.
+pub struct EditorApp<F: FileStore>
+    ed: Editor
+    files: F
+    grid: TextGrid
+    keyed_at: Instant           # when the last key arrived, for a pending mapping
+
+fn typed(key: Key) -> Option<Msg>
+    Some(Msg.Typed(key))
+
+impl<F: FileStore> EditorApp<F>
+    # `ed`, reading and writing through `files`, drawn in `face` (whose
+    # MonoFont must outlive the app) on `palette`.
+    pub fn new(ed: Editor, files: F, face: Face, palette: Palette) -> EditorApp<F>
+        var app = EditorApp {
+            ed: ed,
+            files: files,
+            grid: TextGrid.new(face, palette),
+            keyed_at: Instant.now(),
+        }
+        app.grid.compose(@&app.ed)
+        app
+
+    # The editor, as the messages have left it.
+    pub fn editor(self: @EditorApp<F>) -> @Editor
+        @self.ed
+
+    # The editor, for the host to answer the clipboard with.
+    pub fn editor_mut(self: @&EditorApp<F>) -> @&Editor
+        @&self.ed
+
+    # The files the editor reads and writes.
+    pub fn files(self: @EditorApp<F>) -> @F
+        @self.files
+
+    # The text grid the canvas shows.
+    pub fn grid(self: @EditorApp<F>) -> @TextGrid
+        @self.grid
+
+    # The editor's grid cell under canvas pixel (x, y), if any.
+    pub fn cell_at(self: @EditorApp<F>, x: i64, y: i64) -> Option<GridCell>
+        self.grid.cell_at(x, y)
+
+    # The pointer did `at` on the grid.
+    pub fn point(self: @&EditorApp<F>, at: PointerAt)
+        handle_pointer<F>(@&self.ed, @&self.files, at)
+        self.grid.compose(@&self.ed)
+
+    # Whether the window has the keyboard, for how the cursor is drawn.
+    pub fn set_focused(self: @&EditorApp<F>, focused: bool)
+        self.grid.set_focused(focused)
+
+    # Keys that may still become a mapping wait MAP_TIMEOUT_MS for the
+    # next, then are taken as they are: true when, at `now`, they had waited
+    # that long and were taken.
+    pub fn expire_mapping(self: @&EditorApp<F>, now: Instant) -> bool
+        if not self.ed.keys_waiting()
+            return false
+        let waited: i64 = match now.duration_since(self.keyed_at)
+            Some(d) => d.as_millis()
+            None => 0
+        if waited < MAP_TIMEOUT_MS
+            return false
+        handle_timeout<F>(@&self.ed, @&self.files)
+        self.grid.compose(@&self.ed)
+        true
+
+impl<F: FileStore> App<Msg> for EditorApp<F>
+    fn view(self: @EditorApp<F>) -> Node<Msg>
+        let status: String = self.grid.status_line(@self.ed)
+        column<Msg>().surface(Surface.Plain)
+            canvas<Msg>(GRID_CANVAS)
+                .grow(1.0)
+                .label(GRID_NAME)
+                .focusable()
+                .autofocus()
+                .takes_tab()
+                .draws_focus()
+                .on_key(typed)
+                .on_resize(Msg.Resized)
+            text<Msg>(status.as_view())
+
+    fn update(self: @&EditorApp<F>, msg: Msg) -> Effect
+        match msg
+            Typed(key) =>
+                for p in presses(key)
+                    handle_key<F>(@&self.ed, @&self.files, p.key())
+                self.keyed_at = Instant.now()
+            Resized(size) => self.grid.resize(size.width as i64, size.height as i64)
+            Close => self.ed.close_request()
+        self.grid.compose(@&self.ed)
+        if self.ed.quit then Effect.Close else Effect.None
+
+    fn resize(self: @EditorApp<F>) -> Resize
+        Resize.Free
+
+    fn preferred(self: @EditorApp<F>) -> Option<Preferred>
+        None
+
+    # A close is the editor's to refuse, as `:q` is with pending edits.
+    fn on_close(self: @EditorApp<F>) -> Option<Msg>
+        Some(Msg.Close)
+
+impl<F: FileStore> AppCanvas for EditorApp<F>
+    fn paint_canvas(self: @&EditorApp<F>, id: i64, pixels: @&CanvasPixels)
+        if id == GRID_CANVAS
+            self.grid.paint(pixels)

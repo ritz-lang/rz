@@ -413,7 +413,10 @@ through it, and `.focus_scope()` traps it inside a popup. A widget handles
 the keys that are its job: a field edits text, moves the caret and selects;
 a button takes Space and Enter; a `list` moves its active option with
 Up/Down/Home/End/PageUp/PageDown and reports the change as a message. Keys
-it doesn't use bubble up to `.on_key`. `.autofocus()` says where focus starts
+it doesn't use bubble up to `.on_key`. A node marked `.takes_tab()` gets Tab
+and Shift+Tab through its `.on_key` while it has focus, and focus stays: an
+editor's page, where Tab is text; one marked `.draws_focus()` shows its
+focus itself, as the page's cursor does, and gets no ring. `.autofocus()` says where focus starts
 when the surface maps. A button marked `.unfocusable()` is clicked but never
 focused, so keys after a click go where they went before it: a calculator's
 Enter stays =. The focus ring is drawn by Iris from the theme, so no app
@@ -423,8 +426,9 @@ A `Key` is a press after the layout: `Char(c)` for a key that types, the
 rest by name. Modifiers are carried only where an app has a use for them,
 each as its own variant, so a widget that matches `Left` never sees
 Shift+Left: Shift+Tab is `BackTab`, Alt+Up and Alt+Down are `AltUp` and
-`AltDown`, Ctrl with a letter or digit is `Ctrl(c)`, and Shift with a
-navigation key is `Shift(nav)`. `Nav` is the eight navigation keys (Up,
+`AltDown`, Ctrl with a key that types is `Ctrl(c)` of the lower case of
+what it types, Alt with one is `Alt(c)`, F1..F12 are `F(n)`, Insert is
+`Insert`, and Shift with a navigation key is `Shift(nav)`. `Nav` is the eight navigation keys (Up,
 Down, Left, Right, Home, End, PageUp, PageDown), so a shifted key is one an
 editor can extend a selection with, and nothing else, by construction;
 `nav.key()` is the same key unshifted, for an app that moves the caret the
@@ -670,7 +674,7 @@ draw into after each update (`paint_canvases`; prism's `step_canvases`). Only
 the boxes the app marks become damage (`PaintOp.Canvas`), so a frame that
 marks nothing on a canvas never repaints it, and one that marks nothing at all
 commits nothing. `TestUi` lends its canvases too (`canvas`, `canvas_mut`,
-`paint_test_canvases`) and renders to a surface a test can read. `text_page` is a leaf for an app that sets its own text, as an editor does: runs, each with its pen position, baseline, size and look (bold, italic, underline), and marks such as a caret over them (`PaintOp.Page`, `iris.core.page`). A key pressed with Ctrl and a letter reaches an app as `Key.Ctrl` of the lower-case letter. One difference from §4 remains until the language catches up: a builder
+`paint_test_canvases`) and renders to a surface a test can read. `text_page` is a leaf for an app that sets its own text, as an editor does: runs, each with its pen position, baseline, size and look (bold, italic, underline), and marks such as a caret over them (`PaintOp.Page`, `iris.core.page`). A key pressed with Ctrl and a key that types reaches an app as `Key.Ctrl` of the lower case of what it types, and with Alt as `Key.Alt` of it. A canvas app may draw through its own surface over `CanvasPixels.rows()`, every row's bytes at once. One difference from §4 remains until the language catches up: a builder
 names its message type, `column<Msg>()`, `text<Msg>(..)`, because a generic
 call's type parameter is not yet inferred from the expected type.
 
