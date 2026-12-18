@@ -21,6 +21,18 @@ prints one line per test and the boot's overhead, writes DIR/<suite>.<test>.log
 as a step each, and exits 1 when any test or suite did not do what it should.
 An --expect-fail test must FAIL: the smoke suite's deliberate failure pins
 the splitter.
+
+Before the boot, it plans the boot's share of the suites:
+
+    boot_suite.py plan --suites A,B --shard K/N --out DIR [--expect-fail SUITE/TEST ...]
+
+deals the suites' tests across N boots by their seconds in
+projects/ritz/tools/boot_costs.toml's `[tests]` (longest first onto the least
+loaded boot; a test the table lacks counts as its longest), writes every
+manifest into DIR with only shard K's tests left in the suites it plans,
+and prints two lines: the suites shard K boots (empty when it has no test)
+and the --expect-fail tests among them. A suite with no manifest (init's
+built-in tier1) or no test is dealt whole. 1/1 is the whole of every suite.
 """
 
 from __future__ import annotations
@@ -32,6 +44,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 RESULTS_NAME = "suite-results.tsv"
+# indium's manifests, the ones mkinitramfs.py ships at /etc/suites.
+SUITES_DIR = Path(__file__).resolve().parents[2] / "indium" / "suites"
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ritz" / "tools"))
+import boot_costs  # noqa: E402  the per-test seconds and the LPT deal
 
 _SUITE_BOOT = re.compile(r"^SUITE (\S+) BOOT secs=(\S+)$")
 _SUITE_ERROR = re.compile(r"^SUITE (\S+) ERROR (.*)$")
@@ -157,6 +174,88 @@ def read_results(path: Path) -> list[Result]:
     return rows
 
 
+def manifest_test_names(text: str) -> list[str]:
+    """The test names manifest `text` lists, in order: the first word of
+    each line that has one before its `#`."""
+    names = []
+    for line in text.splitlines():
+        words = line.split("#", 1)[0].split()
+        if words:
+            names.append(words[0])
+    return names
+
+
+def keep_tests(text: str, keep: set[str]) -> str:
+    """Manifest `text` with only the tests `keep` names; comments and blank
+    lines stay."""
+    out = []
+    for line in text.splitlines(keepends=True):
+        words = line.split("#", 1)[0].split()
+        if not words or words[0] in keep:
+            out.append(line)
+    return "".join(out)
+
+
+def manifest_keys(suites_dir: Path = SUITES_DIR) -> list[str]:
+    """Every `suite/test` the manifests in `suites_dir` list."""
+    return [f"{m.stem}/{t}" for m in sorted(suites_dir.glob("*.suite"))
+            for t in manifest_test_names(m.read_text())]
+
+
+def parse_shard(text: str) -> tuple[int, int]:
+    """`K/N` as (K, N), 1 <= K <= N; ValueError otherwise."""
+    k, sep, n = text.partition("/")
+    if not sep or not k.isdigit() or not n.isdigit() or not 1 <= int(k) <= int(n):
+        raise ValueError(f"not a shard K/N with 1 <= K <= N: {text!r}")
+    return int(k), int(n)
+
+
+@dataclass
+class Shard:
+    """One boot's share of the suites: the suites it boots, in the order
+    asked, and the tests of each it runs (None: the whole suite)."""
+    suites: list[str]
+    tests: dict[str, list[str] | None]
+    secs: float
+
+    def keys(self) -> set[str]:
+        return {f"{s}/{t}" for s, ts in self.tests.items() for t in ts or []}
+
+
+def plan_shard(suites: list[str], manifests: dict[str, str],
+               k: int, n: int, costs: dict[str, float]) -> Shard:
+    """Shard `k` of `n` of `suites`: each test of a suite `manifests` has
+    (name -> text) is dealt on its own, keyed `suite/test`, and any other
+    suite whole, keyed by its name (boot_costs.partition)."""
+    units: list[tuple[str, str | None]] = []
+    for suite in dict.fromkeys(suites):
+        names = manifest_test_names(manifests[suite]) if suite in manifests else []
+        units.extend([(suite, t) for t in names] or [(suite, None)])
+
+    def key(u: tuple[str, str | None]) -> str:
+        return u[0] if u[1] is None else f"{u[0]}/{u[1]}"
+
+    mine = boot_costs.partition(units, n, costs, key)[k - 1]
+    tests: dict[str, list[str] | None] = {}
+    for suite, test in mine:
+        if test is None:
+            tests[suite] = None
+        else:
+            tests.setdefault(suite, []).append(test)
+    return Shard([s for s in dict.fromkeys(suites) if s in tests], tests,
+                 sum(boot_costs.cost_of(key(u), costs) for u in mine))
+
+
+def write_plan(out: Path, shard: Shard, suites_dir: Path) -> None:
+    """Every manifest in `suites_dir` into `out`, each suite `shard` runs
+    part of cut to its tests."""
+    out.mkdir(parents=True, exist_ok=True)
+    for m in sorted(suites_dir.glob("*.suite")):
+        tests = shard.tests.get(m.stem)
+        text = m.read_text()
+        (out / m.name).write_text(text if tests is None else keep_tests(text, set(tests)))
+
+
 def _write_excerpts(out: Path, boot: Boot) -> None:
     for suite in boot.suites:
         for t in suite.tests:
@@ -172,7 +271,34 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--suites", required=True, help="the suites the boot was asked to run, A,B")
     sp.add_argument("--expect-fail", action="append", default=[], metavar="SUITE/TEST")
     sp.add_argument("--out", type=Path, help="write the excerpts and suite-results.tsv here")
+    pp = sub.add_parser("plan", help="one boot's share of the suites' tests")
+    pp.add_argument("--suites", required=True, help="the suites to deal, A,B")
+    pp.add_argument("--shard", default="1/1", metavar="K/N")
+    pp.add_argument("--expect-fail", action="append", default=[], metavar="SUITE/TEST")
+    pp.add_argument("--out", type=Path, required=True, help="write the manifests here")
+    pp.add_argument("--manifests", type=Path, default=SUITES_DIR, help=argparse.SUPPRESS)
+    pp.add_argument("--costs", type=Path, default=boot_costs.COSTS, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
+
+    if args.cmd == "plan":
+        try:
+            k, n = parse_shard(args.shard)
+        except ValueError as e:
+            ap.error(str(e))
+        manifests = {m.stem: m.read_text() for m in args.manifests.glob("*.suite")}
+        shard = plan_shard(args.suites.split(","), manifests, k, n,
+                           boot_costs.load_tests(args.costs))
+        write_plan(args.out, shard, args.manifests)
+        mine = shard.keys()
+        expect = [t for t in args.expect_fail
+                  if t in mine or (t.partition("/")[0] in shard.tests
+                                   and shard.tests[t.partition("/")[0]] is None)]
+        print(",".join(shard.suites))
+        print(" ".join(expect))
+        count = sum(len(ts) if ts is not None else 1 for ts in shard.tests.values())
+        print(f"shard {k}/{n}: {count} test(s), ~{shard.secs:.3f}s by boot_costs.toml",
+              file=sys.stderr)
+        return 0
 
     boot = split(args.log.read_text(errors="replace"))
     results = judge(boot, args.suites.split(","), set(args.expect_fail))

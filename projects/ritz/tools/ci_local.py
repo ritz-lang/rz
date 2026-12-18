@@ -486,7 +486,8 @@ def skipped_tier_heading(tier: str) -> str:
 
 
 def load_steps(workflow: Path | None = None) -> list[Step]:
-    """Every `run:` step in the workflow, in job then declaration order.
+    """Every `run:` step in the workflow, in job then declaration order, a
+    sharded boot suite as its shards (`shard_steps`).
 
     Steps that use an action (`uses:`) have no shell command and are skipped --
     checkout and setup-python are the runner's concern, not a gate.
@@ -511,7 +512,7 @@ def load_steps(workflow: Path | None = None) -> list[Step]:
                 continue
             if "run" not in s:
                 continue
-            steps.append(Step(
+            steps.extend(shard_steps(Step(
                 job=job,
                 name=s.get("name", "<unnamed>"),
                 run=s["run"],
@@ -523,8 +524,31 @@ def load_steps(workflow: Path | None = None) -> list[Step]:
                 llvm_bindir=bindir,
                 if_=str(s.get("if", "")),
                 timeout_s=_timeout_seconds(s.get("timeout-minutes")),
-            ))
+            )))
     return steps
+
+
+# A boot-suite step's `env:` asks for N boots: ci_local runs
+# it as N steps of the boot pool, the k-th with BOOT_SUITE_SHARD=k/N, and
+# boot_suite.sh deals the suites' tests across them by boot_costs.toml's
+# [tests].  Without ci_local (GitHub) the step boots every test at once.
+SHARDS_ENV = "BOOT_SUITE_SHARDS"
+SHARD_ENV = "BOOT_SUITE_SHARD"
+
+
+def shard_steps(step: Step) -> list[Step]:
+    """`step`, or its SHARDS_ENV shards, each named `<step> [shard k/N]`."""
+    raw = step.env.get(SHARDS_ENV, "1")
+    if not raw.isdigit() or int(raw) < 1:
+        raise SystemExit(f"{step.job}/{step.name}: {SHARDS_ENV} must be a "
+                         f"whole number >= 1, not {raw!r}")
+    n = int(raw)
+    if n == 1:
+        return [step]
+    return [Step(job=step.job, name=f"{step.name} [shard {k}/{n}]", run=step.run,
+                 workdir=step.workdir, env={**step.env, SHARD_ENV: f"{k}/{n}"},
+                 llvm_bindir=step.llvm_bindir, if_=step.if_, timeout_s=step.timeout_s)
+            for k in range(1, n + 1)]
 
 
 def _timeout_seconds(minutes) -> float | None:
