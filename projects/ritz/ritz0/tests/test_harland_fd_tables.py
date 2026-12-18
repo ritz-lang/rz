@@ -671,7 +671,7 @@ STUBS = {
     "fs/sysdata.ritz": SYSDATA_STUB,
     "fs/pool_fd.ritz": POOL_FD_STUB,
 }
-REAL = ["cap/types.ritz", "fs/fd.ritz", "fs/pipe.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz"]
+REAL = ["cap/types.ritz", "fs/fd.ritz", "fs/parked.ritz", "fs/pipe.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz"]
 
 
 def _compile(compiler, tmp_path, path, name, extra=()):
@@ -712,7 +712,7 @@ def _run(compiler, tmp_path, src, modules):
 FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "goliath/blob_id.ritz", "goliath/blob_store.ritz",
               "goliath/error.ritz", "goliath/namespace.ritz", "fs/kfs.ritz", "fs/links.ritz", "fs/dirent.ritz", "fs/fd.ritz",
               "fs/pipe.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz",
-              "fs/open_plan.ritz",
+              "fs/open_plan.ritz", "fs/parked.ritz",
               "fs/route.ritz", "fs/sysdata.ritz", "fs/pool_fd.ritz", "syscall/errno.ritz",
               # fs/syscall.ritz's open and mkdirat ask the subtree gate.
               "cap/namespace.ritz", "cap/types.ritz",
@@ -1099,6 +1099,50 @@ DUP_CLAIMS = {1: "init gets a table", 2: "open /a as 3, dup as 4",
 def test_dup_shares_the_open_file(compiler, tmp_path):
     rc = _run(compiler, tmp_path, DUP, FS_MODULES)
     assert rc == 0, f"{compiler}: {DUP_CLAIMS.get(rc, f'exit {rc}')}"
+
+
+# A close on an AP (docs/SMP_USER.md §2 "Open files"): a read-only file's
+# close may run there, a writable one's may not. It frees the fd but parks
+# the blob's hold, which the BSP's settle drops; 16 parked holds fill the
+# list, so the next close is not local; exit settles whatever is parked.
+PARKED = FS_PRELUDE + """\
+fn main() -> i32
+    let base: i64 = heap_live()
+    if fs_process_start(1) != 0
+        return 1
+    if sys_open(c"/a", 2, O_RDONLY, 420) != 3 or not fs_close_is_local(3)
+        return 2
+    if sys_open(c"/w", 2, O_WRONLY | O_CREAT, 420) != 4 or fs_close_is_local(4)
+        return 3
+    let held: i32 = stub_open_holds()
+    if sys_close_parked(3) != 0 or is_fs_fd(3) or stub_open_holds() != held
+        return 4
+    if fs_settle_parked() != 1 or stub_open_holds() != held - 1
+        return 5
+    if fs_close_is_local(40) or sys_close_parked(40) != Errno.BadF as i64
+        return 6
+    for n in 0..16
+        if sys_open(c"/a", 2, O_RDONLY, 420) != 3 or sys_close_parked(3) != 0
+            return 7
+    if sys_open(c"/a", 2, O_RDONLY, 420) != 3 or fs_close_is_local(3)
+        return 8
+    if fs_process_end() != 2 or heap_live() != base or stub_open_holds() != 0
+        return 9
+    0
+"""
+
+PARKED_CLAIMS = {1: "init gets a table", 2: "a read-only file's close may run on an AP",
+                 3: "a writable file's close may not", 4: "the AP close frees the fd and keeps the hold",
+                 5: "the settle drops the parked hold", 6: "no fd: not local, and BadF",
+                 7: "sixteen closes park their holds", 8: "a full list sends the next close to the BSP",
+                 9: "exit settles the parked holds and leaks nothing"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_close_on_an_ap_parks_its_hold(compiler, tmp_path):
+    rc = _run(compiler, tmp_path, PARKED, FS_MODULES)
+    assert rc == 0, f"{compiler}: {PARKED_CLAIMS.get(rc, f'exit {rc}')}"
 
 
 # A link gives a file an identity: every fd already open on the

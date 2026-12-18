@@ -61,11 +61,13 @@
 #     forwarded only its exit. Then the AP reads CLOCK_REALTIME once: that
 #     count still does not move, and the sample lies between the kernel's
 #     wall-clock reads before the spawn and after its exit.
-#   [smp-user] fs OK: cpu K lstat forwarded 0, read forwarded 0
+#   [smp-user] fs OK: cpu K lstat forwarded 0, read forwarded 0, close forwarded 0
 #     the stub's MODE_FS. The kernel plants /tmp/smp-fs first (kfs_write,
-#     not a syscall). A process on AP K opens it, Lstats it four times and
-#     Reads it four times. Lstat's and Read's forwarded counts do not move.
-#     Open and the process's Exit still forward.
+#     not a syscall). A process on AP K opens it, Lstats it four times,
+#     Reads it four times and Closes it. Lstat's, Read's and Close's
+#     forwarded counts do not move. Its next forwarded call (OP_FS_HOLDS)
+#     finds the close's parked hold already released: the blob's refcount
+#     is what it was before the spawn. Open and Exit still forward.
 #
 # isolated_core_selftest, its own boot test, runs after it
 # (docs/NETWORK_FASTPATH.md F5, the boot carrying `isolate=K`):
@@ -112,6 +114,9 @@ import ritzlib.result { Result }
 import ritzlib.string { String, string_with_cap }
 import syscall.runtime.process { process_spawn_image_on, process_spawn_image_ns, process_spawn_program_on, process_wait }
 import fs.kfs { kfs_get, kfs_write }
+import goliath.namespace { Namespace, namespace_resolve, namespace_store }
+import goliath.blob_id { BlobId }
+import goliath.blob_store { memory_store_refs }
 import syscall.numbers { Syscall }
 import proc.forwards { forwards_of_process }
 import drivers.rtc { realtime_ns_now }
@@ -134,6 +139,7 @@ const OP_SPIN: u64 = 9       # local: 1 once the spinner may stop
 const OP_JITTER_LONG: u64 = 10   # local: the TSC cycles of a long gap
 const OP_JITTER_REPORT: u64 = 11 # local, RSI the longest gap, RDX the long ones
 const OP_CLOCK: u64 = 12         # local, RSI seconds, RDX nanoseconds: one monotonic sample
+const OP_FS_HOLDS: u64 = 13      # forwarded: record /tmp/smp-fs's refcount as the call finds it
 
 # The stub's modes (RDI at entry) and what it exits with: its local WHERE,
 # and its forwarded WHERE shifted left 8.
@@ -143,7 +149,7 @@ const MODE_WAKE: u64 = 3     # test (b): RSI the role
 const MODE_SPIN: u64 = 4     # test (d): OP_SPIN until told to stop
 const MODE_JITTER: u64 = 5   # isolated core: RSI the TSC deadline to read until
 const MODE_CLOCK: u64 = 6    # RSI 0: two monotonic reads; RSI 1: one realtime read, each reported
-const MODE_FS: u64 = 7        # four Lstats of /tmp/smp-fs, then four Reads
+const MODE_FS: u64 = 7        # four Lstats of /tmp/smp-fs, four Reads, a Close, OP_FS_HOLDS
 
 # A timespec second that still fits a u64 nanosecond count with any fraction.
 const MAX_CLOCK_SEC: u64 = 18446744073
@@ -210,6 +216,8 @@ var wake_by: [2]u64
 var wake_late: [2]bool
 # MODE_SPIN: the spinner has run (u32: an atomic word), and may stop.
 var spin_seen: u32 = 0
+# /tmp/smp-fs's refcount as OP_FS_HOLDS found it, or -1 before it ran.
+var fs_holds_seen: i32 = -1
 var spin_stop: u32 = 0
 # MODE_JITTER, each CPU's own: the reports its threads made, the longest
 # gap any of them saw and the long gaps they saw between them, in cycles.
@@ -253,6 +261,7 @@ fn reset()
         r = r + 1
     atomic_store(@spin_seen, 0)
     atomic_store(@spin_stop, 0)
+    fs_holds_seen = -1
 
 # SmpUser: forwarded from an AP, so it always runs on the BSP.
 pub fn sys_smp_user_handler(op: u64, a2: u64, a3: u64, a4: u64) -> i64
@@ -271,6 +280,9 @@ pub fn sys_smp_user_handler(op: u64, a2: u64, a3: u64, a4: u64) -> i64
         return 0
     if op == OP_WHERE
         return cpu_index() as i64
+    if op == OP_FS_HOLDS
+        fs_holds_seen = fs_file_refs()
+        return 0
     Errno.Inval as i64
 
 # SmpUserLocal: SYS_LOCAL, on the caller's CPU.
@@ -786,6 +798,13 @@ fn plant_fs_file() -> bool
     let text: StrView = "smp-fs"
     kfs_write(kfs_get(), "/tmp/smp-fs", text.ptr, text.len as u64) == 0
 
+# The references to /tmp/smp-fs's blob: the tree's, and one per hold an
+# open fd or a parked close still has.
+fn fs_file_refs() -> i32
+    let ns: *Namespace = kfs_get()
+    var blob: BlobId = namespace_resolve(ns, "/tmp/smp-fs")
+    memory_store_refs(namespace_store(ns), @blob)
+
 fn fs_forwarded(call: Syscall) -> Option<u64>
     syscall_file(call, "forwarded")
 
@@ -794,10 +813,16 @@ fn spawn_fs(cpu: i32) -> u64
         Ok(p) => p
         Err(_) => 0
 
-# An AP's four cache-hit Lstats and four Reads of an open file forward nothing.
+# An AP's four cache-hit Lstats, four Reads of an open file and its Close
+# forward nothing, and the close's hold is released by the process's next
+# forwarded call.
 fn fs_local(ap: i32) -> bool
     if not plant_fs_file()
         return fail("the fs-test file was not planted")
+    let refs_before: i32 = fs_file_refs()
+    let close_before: u64 = match fs_forwarded(Syscall.Close)
+        Some(n) => n
+        None => return fail("Close's forwarded count did not read")
     let lstat_before: u64 = match fs_forwarded(Syscall.Lstat)
         Some(n) => n
         None => return fail("Lstat's forwarded count did not read")
@@ -822,9 +847,18 @@ fn fs_local(ap: i32) -> bool
         return fail("an AP cache-hit Lstat was forwarded")
     if read_after != read_before
         return fail("an AP Read of an open file was forwarded")
+    let close_after: u64 = match fs_forwarded(Syscall.Close)
+        Some(n) => n
+        None => return fail("Close's forwarded count did not read")
+    if close_after != close_before
+        return fail("an AP Close of a read-only file was forwarded")
+    if fs_holds_seen != refs_before
+        return fail("an AP Close's hold was not released before its next forwarded call")
+    if fs_file_refs() != refs_before
+        return fail("the fs-test process left a hold on its file")
     klog("[smp-user] fs OK: cpu ")
     klog_dec(ap as i64)
-    klog(" lstat forwarded 0, read forwarded 0\n")
+    klog(" lstat forwarded 0, read forwarded 0, close forwarded 0\n")
     true
 
 # The smp-user boot test, as pid 1 on its own kernel stack.
