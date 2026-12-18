@@ -2,7 +2,7 @@
 # would: open, type, the style chords and buttons, block kinds, undo and
 # redo, caret moves, save, and what the page draws.
 import ritzlib.errno { Errno }
-import ritzlib.fs { read_file, unlink }
+import ritzlib.fs { is_dir, path_join, read_file, remove_dir_all, unlink, write_file }
 import ritzlib.option { Option }
 import ritzlib.string { String }
 import ritzlib.strview { StrView, strview_from_bytes }
@@ -17,14 +17,18 @@ import iris.ui.key { Key }
 import iris.ui.node { Role }
 import iris.ui.testui { TestUi, click }
 
-import richtext.app { DiskFiles, Input, PAGE_MARGIN, RichText, Saved }
+import richtext.app { Input, PAGE_MARGIN, RichText, Saved }
 import richtext.block { BlockKind }
 import richtext.document { Pos }
+import richtext.files { DiskFiles, untitled_path }
 
 import test.support.files { MemFiles }
 import test.support.grid { GridMetrics, PLAIN_ADVANCE, grid_metrics }
 
 const PATH: StrView = "note.md"
+# The folder an untitled document is saved in.
+const DOCUMENTS: StrView = "/home/a/Documents"
+const UNTITLED_MD: StrView = "/home/a/Documents/Untitled.md"
 const VIEW_W: f32 = 700.0
 const VIEW_H: f32 = 600.0
 # A window short enough that a few dozen lines overflow it.
@@ -38,6 +42,10 @@ const EPSILON: f32 = 0.01
 
 fn editor_over(files: MemFiles) -> TestUi<RichText<GridMetrics, MemFiles>, Input>
     let app: RichText<GridMetrics, MemFiles> = RichText.open(PATH, grid_metrics(), files)
+    TestUi.sized(app, Size { width: VIEW_W, height: VIEW_H })
+
+fn untitled_over(files: MemFiles) -> TestUi<RichText<GridMetrics, MemFiles>, Input>
+    let app: RichText<GridMetrics, MemFiles> = RichText.untitled(DOCUMENTS, grid_metrics(), files)
     TestUi.sized(app, Size { width: VIEW_W, height: VIEW_H })
 
 fn editor_of(markdown: StrView) -> TestUi<RichText<GridMetrics, MemFiles>, Input>
@@ -155,6 +163,89 @@ fn test_open_of_a_missing_file_is_an_empty_document_that_saves() -> i32
     ui.type_text("hi")
     ui.press(ctrl("s"))
     assert ui.app().files().contents().eq("hi\n")
+    0
+
+[[test]]
+fn test_untitled_opens_an_empty_document_that_names_no_file() -> i32
+    let ui = untitled_over(MemFiles.empty())
+    assert ui.app().document().block_count() == 1
+    assert ui.app().document().to_text().is_empty(), "an empty document"
+    assert ui.app().files().writes == 0, "nothing is written until a save"
+    match ui.read(Role.Status)
+        Some(s) =>
+            assert s.eq("Untitled: not saved")
+        None =>
+            assert false, "the status is on show"
+    0
+
+[[test]]
+fn test_saving_an_untitled_document_makes_its_folder_and_names_the_file() -> i32
+    var ui = untitled_over(MemFiles.empty())
+    ui.type_text("hi")
+    match ui.read(Role.Status)
+        Some(s) =>
+            assert s.eq("Untitled: edited")
+        None =>
+            assert false, "the status is on show"
+    ui.press(ctrl("s"))
+    assert ui.app().files().made(DOCUMENTS), "the folder is made"
+    assert ui.app().files().last_path().eq(UNTITLED_MD)
+    assert ui.app().files().contents().eq("hi\n")
+    match ui.read(Role.Status)
+        Some(s) =>
+            assert s.eq("/home/a/Documents/Untitled.md: saved"), "the status names the file"
+        None =>
+            assert false, "the status is on show"
+    ui.type_text("!")
+    ui.press(ctrl("s"))
+    assert ui.app().files().last_path().eq(UNTITLED_MD), "a second save keeps the name"
+    assert ui.app().files().writes == 2
+    assert ui.app().files().contents().eq("hi!\n")
+    0
+
+[[test]]
+fn test_saving_an_untitled_document_takes_the_first_free_name() -> i32
+    var files: MemFiles = MemFiles.empty()
+    files.take(UNTITLED_MD)
+    files.take("/home/a/Documents/Untitled-2.md")
+    files.take("/home/a/Documents/Untitled-4.md")
+    var ui = untitled_over(files)
+    ui.type_text("x")
+    ui.press(ctrl("s"))
+    assert ui.app().files().last_path().eq("/home/a/Documents/Untitled-3.md")
+    0
+
+[[test]]
+fn test_an_untitled_save_whose_folder_is_refused_says_why_and_stays_untitled() -> i32
+    var ui = untitled_over(MemFiles.without_folders(Errno.Acces))
+    ui.type_text("x")
+    ui.press(ctrl("s"))
+    assert ui.app().files().writes == 0, "no file is written"
+    match ui.app().saved()
+        Failed(e) =>
+            match e
+                Acces => pass
+                _ =>
+                    assert false, "the folder's error"
+        _ =>
+            assert false, "the save failed"
+    match ui.read(Role.Status)
+        Some(s) =>
+            assert s.starts_with("Untitled: not saved: "), "still untitled, and why"
+        None =>
+            assert false, "the status is on show"
+    0
+
+[[test]]
+fn test_an_untitled_save_whose_write_is_refused_stays_untitled() -> i32
+    var ui = untitled_over(MemFiles.read_only("", Errno.RoFs))
+    ui.type_text("x")
+    ui.press(ctrl("s"))
+    match ui.read(Role.Status)
+        Some(s) =>
+            assert s.starts_with("Untitled: not saved: "), "the name is kept only once written"
+        None =>
+            assert false, "the status is on show"
     0
 
 [[test]]
@@ -572,4 +663,28 @@ fn test_only_the_lines_in_view_are_set_on_the_page() -> i32
             None => pass
     let most: i64 = (height / LINE) as i64 + 2
     assert page.run_count() <= most, "scrolled, a line cut at each edge at most"
+    0
+
+[[test]]
+fn test_untitled_path_on_disk_makes_the_folder_and_skips_a_taken_name() -> i32
+    let root: String = sandbox_path("richtext_untitled", "")
+    let folder: String = path_join(root.as_view(), "Documents")
+    var files: DiskFiles = DiskFiles.new()
+    let first = untitled_path(@&files, folder.as_view())
+    let made: bool = is_dir(folder.as_view())
+    let taken: String = path_join(folder.as_view(), "Untitled.md")
+    let _wrote = write_file(taken.as_view(), "x")
+    let second = untitled_path(@&files, folder.as_view())
+    let _gone = remove_dir_all(root.as_view())
+    assert made, "the folder is made"
+    match first
+        Ok(p) =>
+            assert p.eq(taken.as_view()), "Untitled.md while it is free"
+        Err(_) =>
+            assert false, "a name is found"
+    match second
+        Ok(p) =>
+            assert p.as_view().ends_with("/Documents/Untitled-2.md"), "then the next free name"
+        Err(_) =>
+            assert false, "a name is found"
     0

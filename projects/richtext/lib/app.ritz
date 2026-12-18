@@ -17,9 +17,10 @@
 #
 # The file is Markdown (`richtext.markdown`), read and written through
 # `Files` so a test runs with no disk. A file that does not load is never
-# overwritten: the editor opens empty and refuses to save.
+# overwritten: the editor opens empty and refuses to save. An untitled
+# document names its file at its first save: the first of Untitled.md,
+# Untitled-2.md, ... free in its folder, which the save makes when missing.
 import ritzlib.errno { Errno }
-import ritzlib.fs { read_file, write_file }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String }
@@ -36,6 +37,7 @@ import iris.ui.node { Node, Role, button, column, row, spacer, text, text_page }
 import richtext.block { Block, BlockKind }
 import richtext.document { Document, EditError, Pos, TextRange }
 import richtext.editor { Editor }
+import richtext.files { Files, UNTITLED, untitled_path }
 import richtext.layout { CaretMove, DocumentLayout, Line, Paragraph, TextMetrics, layout_document }
 import richtext.markdown { load_markdown, save_markdown }
 import richtext.style { InlineStyle, StyleSet }
@@ -91,29 +93,6 @@ pub enum Input
     Quit
     PageSized(Size)             # the size iris laid the page out at
 
-# Where documents are read from and written to: the file system, or a
-# test's fake.
-pub trait Files
-    # The text of the file at `path`.
-    fn read(self: @&Self, path: StrView) -> Result<String, Errno>
-    # Replaces the file at `path` with `text`.
-    fn write(self: @&Self, path: StrView, text: StrView) -> Result<(), Errno>
-
-# The file system.
-pub struct DiskFiles
-
-impl DiskFiles
-    pub fn new() -> DiskFiles
-        DiskFiles {}
-
-impl Files for DiskFiles
-    fn read(self: @&DiskFiles, path: StrView) -> Result<String, Errno>
-        read_file(path)
-
-    fn write(self: @&DiskFiles, path: StrView, text: StrView) -> Result<(), Errno>
-        write_file(path, text)?
-        Ok(())
-
 # Where the document stands against its file.
 pub enum Saved
     Clean                       # as the file holds it
@@ -121,10 +100,15 @@ pub enum Saved
     Failed(Errno)               # the last save did not write
     Unloadable                  # the file did not load: it is never written
 
+# Where a save writes.
+enum Target
+    Named(String)               # the file's path
+    Untitled(String)            # the folder the first save names a file in
+
 # The editor of one file, measuring its text with `T` and keeping it in `F`.
 pub struct RichText<T, F>
     editor: Editor
-    path: String
+    target: Target
     files: F
     metrics: T
     shown: DocumentLayout       # the document as last set, for the view
@@ -154,12 +138,21 @@ impl<T: TextMetrics, F: Files> RichText<T, F>
                     NoEnt => pass
                     _ => saved = Saved.Unloadable
                 Document.new()
+        RichText.over(doc, Target.Named(String.from(path)), saved, metrics, store)
+
+    # An empty document with no file yet: its first save writes the first
+    # free Untitled.md, Untitled-2.md, ... in `folder`, making the folder.
+    pub fn untitled(folder: StrView, metrics: T, files: F) -> RichText<T, F>
+        let target: Target = Target.Untitled(String.from(folder))
+        RichText.over(Document.new(), target, Saved.Clean, metrics, files)
+
+    fn over(doc: Document, target: Target, saved: Saved, metrics: T, files: F) -> RichText<T, F>
         var measure: T = metrics
         let shown: DocumentLayout = layout_document(@doc, PAGE_WIDTH, @&measure)
         var app: RichText<T, F> = RichText {
             editor: Editor.with_document(doc),
-            path: String.from(path),
-            files: store,
+            target: target,
+            files: files,
             metrics: measure,
             shown: shown,
             caret: Pos.new(0, 0),
@@ -193,12 +186,18 @@ impl<T: TextMetrics, F: Files> RichText<T, F>
     pub fn markdown(self: @RichText<T, F>) -> String
         save_markdown(self.editor.document())
 
-    # "name — saved", or what is wrong with the file.
+    # "name: saved", or what is wrong with the file. The name is the
+    # file's path, or "Untitled" before an untitled document's first save.
     pub fn status(self: @RichText<T, F>) -> String
-        let name: StrView = self.path.as_view()
+        let name: StrView = match self.target
+            Named(path) => path.as_view()
+            Untitled(_) => UNTITLED
         var out: String = String.new()
         match self.saved
-            Clean => format_into(@&out, "{name}: saved")
+            Clean =>
+                match self.target
+                    Named(_) => format_into(@&out, "{name}: saved")
+                    Untitled(_) => format_into(@&out, "{name}: not saved")
             Changed => format_into(@&out, "{name}: edited")
             Failed(e) =>
                 let why: StrView = e.message()
@@ -340,10 +339,24 @@ impl<T: TextMetrics, F: Files> RichText<T, F>
         match self.saved
             Unloadable => return
             Clean | Changed | Failed => pass
+        let path: String = match self.save_path()
+            Ok(p) => p
+            Err(e) =>
+                self.saved = Saved.Failed(e)
+                return
         let text: String = save_markdown(self.editor.document())
-        match self.files.write(self.path.as_view(), text.as_view())
-            Ok(_) => self.saved = Saved.Clean
+        match self.files.write(path.as_view(), text.as_view())
+            Ok(_) =>
+                self.saved = Saved.Clean
+                self.target = Target.Named(path)
             Err(e) => self.saved = Saved.Failed(e)
+
+    # The path a save writes: the file's, or for an untitled document the
+    # first free name in its folder (`untitled_path`).
+    fn save_path(self: @&RichText<T, F>) -> Result<String, Errno>
+        match self.target
+            Named(path) => Ok(path.clone())
+            Untitled(folder) => untitled_path(@&self.files, folder.as_view())
 
     # The document changed: set it again and mark it edited.
     fn edited(self: @&RichText<T, F>)
