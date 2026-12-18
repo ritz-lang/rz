@@ -1130,6 +1130,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "SKIP_BUILD=1 bash projects/harland/tools/test_lx_linux_boot.sh vmx",
         'STAGES=install,storm KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-svm" '
         "SKIP_BUILD=1 bash projects/harland/tools/test_lx_linux_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-l4" SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_lx_l4_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-svm-all" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_lx_linux_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -2217,9 +2219,10 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     playing that playlist from its window on Prism #6617, the suites'
     boot run as two shards #6724, /bin/deckard cloning, fetching and
     pushing over ssh #6632, the developer image's svcd in the shell
-    and desktop modes #6762, and netd swapped live under traffic #6206)."""
+    and desktop modes #6762, netd swapped live under traffic #6206, and
+    lx's L4 threads with a blocked pipe read on SVM #6770)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 74, names
+    assert len(names) == 75, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -3496,6 +3499,7 @@ BOOT_STAGE_BOOTS = [
     "Boot harland and run Alpine's apk under lx on VMX (install, reboot, vfork storm)",
     'Boot harland and run apk, curl, wget, git, nc -l and a Prism build under lx on VMX',
     "Boot harland and run lx's vCPUs from runner APs on SVM (install, vfork storm)",
+    "Boot harland and run lx's L4 threads, futex and a blocked pipe read on SVM",
     "Boot harland and run Alpine's apk, curl, wget, git and nc -l under lx on SVM (every stage)",
     'Boot Indium and open an Alpine shell with linux',
     "Boot make shell's machine and run linux, then on a CPU with no VMX or SVM",
