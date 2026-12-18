@@ -361,6 +361,10 @@ pub fn kfs_resolve(path: StrView, follow: Follow, buf: [u8]) -> Result<StrView, 
 pub fn kfs_has_storage() -> bool
     false
 
+# No pool: every entry is memory's (ritzlib.harland.dataset DATASET_MEMORY).
+pub fn kfs_dataset(ns: *Namespace) -> u64
+    0
+
 # No persistent namespace: fsync never saves here.
 pub fn kfs_persist_get() -> *Namespace
     0 as *Namespace
