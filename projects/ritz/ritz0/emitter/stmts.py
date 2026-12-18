@@ -239,8 +239,13 @@ class StmtEmitter:
                     self.expected_ritz_type = stmt.type
                     self._literal_ctx_nodes = self._arith_context_nodes(stmt.value)
                 saved_float = self._enter_float_tails(stmt.type, stmt.value)
+                # The annotation's enum threads into match / if arm tails,
+                # as for `let`: a bare `None` arm otherwise resolves through
+                # the global variant map, whichever specialization
+                # registered last, and the arms do not merge.
                 try:
-                    val = self._emit_expr(stmt.value)
+                    val = self._emit_expr_with_expected_enum(
+                        stmt.value, self._let_annotation_enum(stmt.type))
                 finally:
                     self.expected_ritz_type = saved_expected
                     self._literal_ctx_nodes = saved_ctx

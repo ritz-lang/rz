@@ -701,8 +701,10 @@ class ShellGuest:
         (esp / "harland").mkdir(parents=True, exist_ok=True)
         shutil.copy(b.loader, esp / "EFI" / "BOOT" / "BOOTX64.EFI")
         shutil.copy(b.kernel, esp / "harland" / "kernel.elf")
-        # The one init, told to run the shell (indium DISTRIBUTION.md §7).
-        (esp / "harland" / "cmdline").write_text("-- mode=shell\n")
+        # The one init, told to run the shell (indium DISTRIBUTION.md §7),
+        # with svcd's netd's lines on the serial log, where the lease wait
+        # below reads `[netd] configured`.
+        (esp / "harland" / "cmdline").write_text("-- mode=shell services-log=console\n")
         static = self.dir / "rperf-linux"
         static.write_bytes(without_interp(b.linux_rperf.read_bytes()))
         disk = self.dir / "initramfs.qcow2"
