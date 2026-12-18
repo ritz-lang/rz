@@ -40,15 +40,26 @@ if [[ "$PLAN" == bootstrap=0* ]]; then
     exit 0
 fi
 
-# 2. Build.  The seed is the tree's release, else the newest published
-# toolchain on this host.  MAKE_SEED is what `make` is given: a release by
+# 2. Build.  The seed is $RZ_TOOLCHAIN_SEED, else the tree's default: a
+# release, a key, ritz0, or `auto`, the newest published toolchain on this
+# host.  With none published, $RZ_TOOLCHAIN_SEED_BASE (a gate's base) seeds
+# from that commit's ritz1 (base-seed.sh), the compiler CI seeds from once it
+# lands; without it, ritz0.  MAKE_SEED is what `make` is given: a release by
 # name, so the Makefile applies its pinned sha256.
-DEFAULT_SEED="$(bash projects/ritz/scripts/release-seed.sh default)"
-if bash projects/ritz/scripts/release-seed.sh is-release "$DEFAULT_SEED"; then
-    SEED="$(bash projects/ritz/scripts/release-seed.sh resolve "$DEFAULT_SEED")"
-    MAKE_SEED="$DEFAULT_SEED"
-else
+WANT_SEED="${RZ_TOOLCHAIN_SEED:-$(bash projects/ritz/scripts/release-seed.sh default)}"
+if bash projects/ritz/scripts/release-seed.sh is-release "$WANT_SEED"; then
+    SEED="$(bash projects/ritz/scripts/release-seed.sh resolve "$WANT_SEED")"
+    MAKE_SEED="$WANT_SEED"
+elif [[ "$WANT_SEED" == auto ]]; then
     SEED="$(bash projects/ritz/scripts/seed-compiler.sh --latest-key 2>/dev/null)" || SEED=""
+    if [[ -z "$SEED" && -n "${RZ_TOOLCHAIN_SEED_BASE:-}" ]]; then
+        BASE_SEED="$(bash projects/ritz/scripts/base-seed.sh "$RZ_TOOLCHAIN_SEED_BASE")"
+        read -r SEED RZ_SEED_COMPILER <<< "$BASE_SEED"
+        export RZ_SEED_COMPILER
+    fi
+    MAKE_SEED="$SEED"
+else
+    SEED="$WANT_SEED"
     MAKE_SEED="$SEED"
 fi
 if [[ -n "$SEED" && "$SEED" != ritz0 ]]; then
@@ -62,5 +73,5 @@ if [[ -n "$SEED" && "$SEED" != ritz0 ]]; then
     make -C projects/ritz ritz1-bootstrap SEED="$MAKE_SEED"
 else
     echo "=== Building ritz1_bootstrap + ritz1 (toolchain-$KEY, seed ritz0) ==="
-    make -C projects/ritz ritz1-bootstrap
+    make -C projects/ritz ritz1-bootstrap SEED=ritz0
 fi

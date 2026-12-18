@@ -53,6 +53,14 @@ step; an unmarked new step joins it. The spec tier never gates a train. So:
 | `release-seed` (on a `ritz1-v*` tag, attaches the commit's `toolchain-<key>` tarball to its GitHub release, so `SEED=<release>` can fetch it after the Actions cache evicts it; `projects/ritz/docs/RELEASE.md`) | no (#5074: a release upload, which only a tag does) | yes, on a `ritz1-v*` tag |
 | `builder-matrix` (one run per package in `builder-image`'s image, the checkout mounted as its workspace; buddhafinger is #4826's first opt-in; hosted only when `builder-fleet` finds Woodpecker down or `builder-watch` sees it not start the commit, else `.woodpecker/builder.yml` runs the same list on huburght, #4846) | no (#4825, #4826, #4847: runs Docker, which the room gate's sandbox doesn't give it) | yes, on a push to main |
 
+**The toolchain job's seed.** CI seeds its bootstrap from the newest
+published toolchain; a gate host with none published seeds a compiler-scope
+diff from its base's ritz1 (`RZ_TOOLCHAIN_SEED_BASE`, the header's
+`SEED_BASE=` line; `projects/ritz/docs/TOOLCHAIN.md`, "Seeding the
+bootstrap"), so a ritz1 source that its own seed cannot compile fails the
+gate as it fails CI (#6760). A ritz0-seeded gate passed #6700's, and main's
+toolchain job went red.
+
 The matrix's **gating** packages are the exception to that last row (#5340):
 the selfhosted-build job's "Build and test builder-matrix packages under each compiler"
 step runs `rz build` (ritz0, ritz1_bootstrap, ritz1) + `rz test` (both
