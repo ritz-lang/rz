@@ -41,6 +41,7 @@ from builtin_types import check_builtin_impls, check_unknown_impl_targets
 from impl_methods import check_duplicate_methods
 from impl_placement import check_impl_placement
 from type_names import check_unknown_type_names
+from value_cycles import check_value_cycles
 from trait_bounds import check_trait_args, check_unknown_bound_traits
 from reachability import check_reachable
 from no_effect import check_no_effect
@@ -396,6 +397,13 @@ def _check_type_names(ctx: _Compile) -> bool:
     return _report(errors, "Error: ")
 
 
+def _check_value_cycles(ctx: _Compile) -> bool:
+    """A struct or enum that contains itself by value (AGAST #6782): after
+    _check_type_names, so every name it follows is known, and before
+    anything lays a type out or walks its parts."""
+    return _report(check_value_cycles(ctx.module), "Error: ")
+
+
 def _check_binders(ctx: _Compile) -> bool:
     """A local named like a const, global or variant (AGAST #2407). Before
     monomorphisation, so a generic fn is judged whether or not it's used."""
@@ -635,6 +643,7 @@ PASSES = (
     _rewrite_variant_fns,
     _eval_array_sizes,
     _check_type_names,
+    _check_value_cycles,
     _check_binders,
     _check_reachable,
     _check_names,

@@ -63,7 +63,8 @@ def test_compile_file_runs_the_pass_list_in_order():
     refuse (AGAST #4260)."""
     assert [p.__name__ for p in ritz0.PASSES] == [
         "_parse", "_lower_main", "_resolve", "_check_impl_targets", "_rewrite_enum_from",
-        "_rewrite_named_variants", "_rewrite_variant_fns", "_eval_array_sizes", "_check_type_names", "_check_binders", "_check_reachable",
+        "_rewrite_named_variants", "_rewrite_variant_fns", "_eval_array_sizes", "_check_type_names", "_check_value_cycles",
+        "_check_binders", "_check_reachable",
         "_check_names", "_infer_struct_lit_args", "_type",
         "_check_no_effect", "_check_ownership", "_monomorph", "_check_instances", "_emit",
         "_check_types", "_write",

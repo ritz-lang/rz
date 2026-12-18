@@ -62,6 +62,7 @@ import fast_link
 from ref_rules import (ADDR_INTO_VALUE, MOVE_OUT_OF_REF, REF_INTO_VALUE, lent_temp_escapes,
                        move_out_of_global)
 from ritz0_inproc import run_ritz0
+from value_cycles import contains_itself
 import test_ritz1_for_header as for_header
 import test_table_rows as table_rows
 
@@ -365,6 +366,19 @@ def wide(n, lines, calls="    f(1)\n"):
 WIDE_N = (NESTED3 + "struct WideN\n" + "".join(f"    g{i}: Inner2\n" for i in range(12))
           + "\nfn f()\n    var w = WideN { "
           + ", ".join(f"g{i}: mk_w(1, 1)" for i in range(12)) + " }\n")
+
+def deep_nest(depth):
+    """`S<depth>` holding `S<depth-1>` ... holding `S0`, which holds a Tracked,
+    each level by value; f() builds one and lets it drop, and the program
+    exits with DROPS.  Each level is its own `let`: one literal nested this
+    deep exhausts ritz1's parser arena."""
+    structs = "struct S0\n    t: Tracked\n\n" + "".join(
+        f"struct S{k}\n    inner: S{k - 1}\n\n" for k in range(1, depth + 1))
+    lets = "    let a0 = S0 { t: make(1) }\n" + "".join(
+        f"    let a{k} = S{k} {{ inner: a{k - 1} }}\n" for k in range(1, depth + 1))
+    return (structs + "fn f()\n" + lets
+            + "\npub fn main() -> i32\n    f()\n    return DROPS\n")
+
 
 CASES = {
     # A binding from a field has the field's type, so it moves.
@@ -3184,6 +3198,31 @@ pub fn main() -> i32
     let n = f()
     return n * 10 + DROPS
 """, 92, {}),
+
+    # A Tracked 40 structs deep by value drops once: no walk over a type's
+    # parts stops at a depth (it was 32 on every compiler, which leaked it).
+    "drop_field_40_deep": (deep_nest(40), 1, {}),
+
+    # A type that reaches itself through a generic argument held behind a
+    # pointer is finite, and move-only by its other field.  Moving it
+    # leaves one owner.
+    "self_through_a_plain_generic_moves": ("""\
+struct Link<T>
+    to: *T
+
+struct Chain
+    next: Link<Chain>
+    t: Tracked
+
+fn f()
+    let a = Chain { next: Link { to: null }, t: make(1) }
+    let b = a
+    consume(b.t)
+
+pub fn main() -> i32
+    f()
+    return DROPS
+""", 1, {}),
 }
 
 # name -> (program body, binding named in the diagnostic, {compiler: gap}).
@@ -4036,6 +4075,82 @@ def test_move_out_of_a_global_refused(request, tmp_path, compiler):
     _refused_table(compiler, tmp_path, GLOBAL_MOVE_OUT, lambda n: GLOBAL_MOVE_OUT[n][0], wants, at)
 
 
+
+MAIN_ZERO = """
+pub fn main() -> i32
+    return 0
+"""
+
+# A struct or enum that contains itself by value has no finite size: refused
+# at the field's type (value_cycles.py, value_cycle.ritz).
+# name -> (body, the type named, what it holds itself through, the line
+# its type is on (counted in the body), that type's spelling).
+VALUE_CYCLES = {
+    "self": ("""\
+struct A
+    n: i32
+    me: A
+""", "A", "me", 3, "A"),
+
+    "mutual": ("""\
+struct A
+    n: i32
+    b: B
+
+struct B
+    a: A
+""", "A", "b", 3, "B"),
+
+    "array_element": ("""\
+struct Grid
+    cells: [2]Grid
+""", "Grid", "cells", 2, "[2]Grid"),
+
+    "tuple_element": ("""\
+struct Pair
+    p: (i32, Pair)
+""", "Pair", "p", 2, "(i32, Pair)"),
+
+    "through_option": ("""\
+struct Opt
+    o: Option<Opt>
+""", "Opt", "o", 2, "Option<Opt>"),
+
+    "through_a_generic_field": ("""\
+struct Wrap<T>
+    v: T
+
+struct Outer
+    w: Wrap<Outer>
+""", "Outer", "w", 5, "Wrap<Outer>"),
+
+    "enum_payload": ("""\
+enum List
+    Cons(i32, List)
+    Nil
+""", "List", "Cons", 2, "List"),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_value_cycle_refused(request, tmp_path, compiler):
+    """A by-value cycle is refused at the field, on every compiler (AGAST
+    #6782): it was a RecursionError in ritz0 and unlocated IR in ritz1."""
+    _ritz1(request, compiler)
+
+    def wants(name, out, loc):
+        _, ty, through, _, _ = VALUE_CYCLES[name]
+        return _has(contains_itself(ty, through))(out) or _located_at(out, loc)
+
+    def at(name):
+        body, _, _, line, spelling = VALUE_CYCLES[name]
+        text = body.splitlines()[line - 1]
+        return PRELUDE.count("\n") + line, text.rindex(spelling) + 1
+
+    _refused_table(compiler, tmp_path, VALUE_CYCLES, lambda n: VALUE_CYCLES[n][0] + MAIN_ZERO,
+                   wants, at)
+
 # ---------------------------------------------------------------------------
 # Vec<T> and String drops.
 #
@@ -4277,6 +4392,26 @@ fn build(a: *Allocator) -> i64
     v.set(0, string_with_cap_in(a, 8))
     return consume(v) + top.len()
 """, 2, 5, 5),
+
+    # A type that holds a Vec of itself is finite and move-only.  The move
+    # leaves one owner: four blocks (each Node's kids and tag), each freed
+    # once, the kid's by the root's Vec.
+    "vec_of_self_is_move_only": _vec_case("""\
+struct Node
+    kids: Vec<Node>
+    tag: Vec<u8>
+
+fn leaf(a: *Allocator) -> Node
+    var tag: Vec<u8> = vec_with_cap_in<u8>(a, 8)
+    tag.push(1)
+    return Node { kids: vec_with_cap_in<Node>(a, 2), tag: tag }
+
+fn build(a: *Allocator) -> i64
+    var root = leaf(a)
+    root.kids.push(leaf(a))
+    let moved = root
+    return moved.kids.len()
+""", 1, 4, 4),
 }
 
 # Rows this compiler is known to miss, as {row: AGAST ticket}. A strict

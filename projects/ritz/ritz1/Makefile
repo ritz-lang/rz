@@ -94,6 +94,7 @@ SOURCES = \
 	binder_check \
 	private_fn \
 	type_name_check \
+	value_cycle \
 	named_variants \
 	narrowing \
 	let_check \
