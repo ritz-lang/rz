@@ -666,6 +666,7 @@ pub struct Conn
     recovery_point: Option<u32>      # snd_max when SACK loss recovery began
     high_rxt: u32                    # the end of the last hole resent in recovery
     rcv_unread: i64                  # posted in EV_STREAM, not yet consumed
+    rcv_reopened: i64                # window the app's reads reopened since the last ACK
 
     send: SendBuf
     recv: RecvBuf
@@ -720,6 +721,7 @@ impl Conn
             rcv_nxt: 0,
             rcv_cap: RCV_CAP,
             rcv_unread: 0,
+            rcv_reopened: 0,
             offer: TcpOffer.all(),
             rcv_wscale: wscale_for(RCV_CAP),
             scaling: None,
@@ -1187,14 +1189,19 @@ impl Conn
     # The app consumed `n` bytes of the EV_STREAM events posted to it, so
     # their space returns to the window. When that lifts the window from
     # under a segment to at least one, a bare ACK announces it (RFC 1122
-    # section 4.2.3.3), since a peer facing a shut window sends nothing.
+    # section 4.2.3.3), since a peer facing a shut window sends nothing; and
+    # so it does once the right edge can move a segment past where the last
+    # ACK put it (RFC 9293 section 3.8.6.2.2), since a peer that has filled
+    # the window it was given waits for that, not for the delayed ACK.
     pub fn on_consumed(self: @&Conn, n: i64, now_ms: u64) -> Actions
         var a = no_actions()
         self.recv.begin_call()
         if n <= 0
             return a
         let before = self.rcv_window() as i64
-        self.rcv_unread -= if n > self.rcv_unread then self.rcv_unread else n
+        let freed: i64 = if n > self.rcv_unread then self.rcv_unread else n
+        self.rcv_unread -= freed
+        self.rcv_reopened += freed
         self.announce_reopened(before, now_ms, @&a)
         a
 
@@ -1207,7 +1214,8 @@ impl Conn
         let synced = match self.state
             Closed | Listen | SynSent | SynReceived | TimeWait => false
             _ => true
-        if synced and not self.rx_hold and before < seg and self.rcv_window() as i64 >= seg
+        let reopened: bool = before < seg and self.rcv_window() as i64 >= seg
+        if synced and not self.rx_hold and (reopened or self.rcv_reopened >= seg)
             self.delayed_ack_at = None
             self.full_segs_since_ack = 0
             self.emit_ack(a)
@@ -1437,6 +1445,7 @@ impl Conn
         # the count set would answer each later segment at once.
         self.delayed_ack_at = None
         self.full_segs_since_ack = 0
+        self.rcv_reopened = 0
 
     # The bytes we may have in flight: the peer's window or the congestion
     # window, whichever is smaller.
@@ -1758,6 +1767,7 @@ impl Conn
         if a.reply_count > 0
             self.delayed_ack_at = None
             self.full_segs_since_ack = 0
+            self.rcv_reopened = 0
         if ack_now and a.reply_count == 0
             self.emit_ack(a)
 

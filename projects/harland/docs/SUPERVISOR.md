@@ -385,10 +385,13 @@ the old one has stopped, the new one hasn't started. That is the only way
 two builds of a service share its state, and it is why a standby must not
 write.
 
-`swap = "stop-start"` services (prismd, and netd once svcd manages it)
-can't run twice: the device or display is exclusive. Their swap is
-`Drain`, kill the old job, then steps 2-4 with the name free. There is a
-gap, and health failure rolls back instead of aborting.
+`swap = "stop-start"` services (prismd) can't run twice: the device or
+display is exclusive. Their swap is `Drain`, kill the old job, then steps
+2-4 with the name free. There is a gap, and health failure rolls back
+instead of aborting. netd's device is exclusive too, but it is swapped
+live: the old netd freezes and serializes, and its successor takes the
+device, the app exchanges and the state whole ([NETD_LIVE_SWAP.md](NETD_LIVE_SWAP.md)
+section 3).
 
 ### 7.2 The callers' reconnect contract
 
@@ -415,7 +418,7 @@ part of S3.
 |---|---|---|---|
 | authd | clean, `overlap` | accounts and wrapped keys (on disk); sessions (they hold their own jobs and keys); the `users` job (svcd holds it) | the job-to-account map: persisted in `/run/authd` (decided, S-D9, #6032), checked against INSPECT on `users` at start. Rate-limit counters: persisted beside it, or a swap resets a guesser's delay. Sessions' control channels: reconnect. An unlock typed during the gap waits for the reconnect |
 | resolvd | clean, `overlap` | `/etc/resolve.toml`, the lease's servers (re-read) | its cache, which refills |
-| netd | drops state, `stop-start` | the DHCP lease, if netd writes it to `/run/netd` | open TCP connections and sockets: clients see PEER_CLOSE and reconnect. Clean once netd serializes its state into its successor ([NETD_LIVE_SWAP.md](NETD_LIVE_SWAP.md)) |
+| netd | clean, live (`svc swap`) | its connections, sockets, caches, lease and app exchanges: the frozen netd serializes them into its successor, which adopts the NIC without a reset ([NETD_LIVE_SWAP.md](NETD_LIVE_SWAP.md) section 3) | a blackout of about 10 ms; a NIC with no resume (e1000e, igb, a steering virtio-net) refuses the swap, and `svc restart` drops state: clients see PEER_CLOSE and reconnect |
 | prismd | drops state, `stop-start` | nothing on screen | every surface: Prism clients reconnect and redraw. **Decided: a restarted prismd starts with every session locked** (S-D8, #6031): it can't know which were unlocked, and fail-closed costs a password |
 | svcd | clean, by init | its state in `/run/svcd`, and every service (§3.2) | nothing: the new svcd adopts |
 | updated | clean, `overlap` | its downloads and progress, in its state dataset | an apply in flight is refused by the old one at `Drain` and retried |

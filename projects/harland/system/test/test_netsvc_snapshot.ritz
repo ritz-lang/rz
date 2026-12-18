@@ -11,9 +11,10 @@ import netstack.tcp.conn { Conn, TcpState }
 import net_abi.app { APP_REGION_SIZE, APP_REQ_ARENA_OFF }
 import test.support.svc { TestSvc, CountWake, at, host_reset }
 import system.netsvc {
-    PingState, TCP_HOLD, g_tcp, g_hold_buf, g_hold_off, g_hold_len, tcp_hold_map,
+    HandedApp, Adopted, PingState, tcp_prefault, TCP_HOLD, g_tcp, g_hold_buf, g_hold_off, g_hold_len, tcp_hold_map,
 }
-import system.netsvc_snapshot { svc_snapshot, svc_restore, svc_dry_run }
+import system.netsvc_snapshot { svc_snapshot, svc_records, svc_restore, svc_dry_run }
+import ritzlib.snapshot { SnapWriter, snap_writer }
 
 
 const TX_LIMIT: u32 = 32
@@ -31,6 +32,8 @@ var g_page: [512]u64
 var g_svc: TestSvc
 var g_app: [APP_REGION_SIZE / 8]u64
 var g_snap: [SNAP_BUF]u8
+# The successor's mapping of the same exchange, at another address.
+var g_app_again: [APP_REGION_SIZE / 8]u64
 
 fn link_info() -> NetInfo
     NetInfo { mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], link_up: 1, device_type: 1, mtu: 1500 }
@@ -237,4 +240,121 @@ fn test_restore_refuses_a_truncated_snapshot() -> i32
                     assert false, "Snap"
         Ok(_) =>
             assert false, "refused"
+    0
+
+# ---------------------------------------------------------------------------
+# A successor's exchanges: the kernel hands over each app's exchange with
+# its pid, and the successor maps it at an address of its own
+# ---------------------------------------------------------------------------
+
+const HANDED_H: u64 = 55
+const OTHER_H: u64 = 56
+const OTHER_PID: u32 = 99
+
+# `populated()`'s state restored into a fresh service: the attachment's slot.
+[[test_helper]]
+fn restored_successor() -> i64
+    let before = populated()
+    let a = before.app_slot(APP_H).unwrap()
+    let n = freeze(before)
+    let snap: [u8] = @g_snap
+    let svc = fresh()
+    match svc_restore(svc, snap[0..n], RESTORE_NOW)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the snapshot restores"
+    a
+
+fn handed(handle: u64, pid: u32) -> HandedApp
+    HandedApp { handle: handle, region: @g_app_again as u64, pid: pid }
+
+[[test]]
+fn test_adopt_exchanges_rebinds_the_restored_attachment_to_its_exchange() -> i32
+    let a = restored_successor()
+    let svc = @&g_svc
+    var moved: [1]HandedApp = [handed(HANDED_H, APP_PID)]
+    let got: Adopted = svc.adopt_exchanges(@moved)
+    assert got.kept == 1 and got.fresh == 0 and got.closed == 0
+    assert svc.app_slot(HANDED_H).unwrap_or(-1) == a, "the attachment answers to the new handle"
+    assert svc.app_slot(APP_H).is_none(), "and not to the old one"
+    assert svc.apps[a].region == @g_app_again as u64, "the successor's mapping"
+    assert svc.apps[a].req.read == 7 and svc.apps[a].ev.write == 12, "the ring indices kept"
+    assert svc.take_revoke().is_none(), "nothing to revoke"
+    0
+
+[[test]]
+fn test_adopt_exchanges_attaches_an_exchange_no_attachment_claims() -> i32
+    let a = restored_successor()
+    let svc = @&g_svc
+    var moved: [2]HandedApp = [handed(HANDED_H, APP_PID), handed(OTHER_H, OTHER_PID)]
+    let got: Adopted = svc.adopt_exchanges(@moved)
+    assert got.kept == 1 and got.fresh == 1 and got.closed == 0
+    let b = svc.app_slot(OTHER_H).unwrap_or(-1)
+    assert b >= 0 and b != a, "a slot of its own"
+    assert svc.apps[b].pid == OTHER_PID, "for its app"
+    0
+
+[[test]]
+fn test_adopt_exchanges_closes_an_attachment_whose_exchange_did_not_come() -> i32
+    let a = restored_successor()
+    let svc = @&g_svc
+    var none: [1]HandedApp = [handed(OTHER_H, OTHER_PID)]
+    let moved: [HandedApp] = @none
+    let got: Adopted = svc.adopt_exchanges(moved[0..0])
+    assert got.kept == 0 and got.closed == 1
+    assert not svc.apps[a].live, "the app is gone"
+    assert svc.take_revoke().is_none(), "the old service's handle is not the successor's to revoke"
+    assert svc.tcp_slots[0].abort, "its connection is reset"
+    0
+
+[[test]]
+fn test_republish_takes_the_adopted_link_and_makes_a_publish_due() -> i32
+    restored_successor()
+    let svc = @&g_svc
+    let _ = svc.take_publish_due()
+    let before: u64 = svc.generation
+    let up: bool = svc.up
+    let link = link_info()
+    svc.republish(link)
+    assert svc.link.mac[5] == 0x56 and svc.link.mtu == 1500, "the adopted NIC's link record"
+    assert svc.generation > before, "a new generation on the successor's page"
+    assert svc.take_publish_due(), "NetPublish is due"
+    assert svc.up == up, "the restored service is not restarted"
+    0
+
+var g_records: [SNAP_BUF]u8
+
+# svc_records into a writer the caller finishes is svc_snapshot's bytes:
+# what a frozen netd writes before its NIC's record.
+[[test]]
+fn test_svc_records_writes_what_svc_snapshot_writes() -> i32
+    let svc = populated()
+    let n = freeze(svc)
+    let out: [u8] = @g_records
+    var w: SnapWriter = match snap_writer(out, BUILD)
+        Ok(x) => x
+        Err(_) =>
+            assert false, "a writer"
+            return 1
+    match svc_records(svc, SNAP_NOW, @&w)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the records fit"
+    let m: i64 = match w.finish()
+        Ok(x) => x
+        Err(_) => 0
+    let whole: [u8] = @g_snap
+    let theirs: [u8] = whole[0..n]
+    assert m == n and out[0..m].eq(@theirs), "the same snapshot"
+    0
+
+# Faulting the state in changes none of it.
+[[test]]
+fn test_prefault_leaves_the_service_and_the_tables_as_they_were() -> i32
+    let svc = populated()
+    let a = svc.app_slot(APP_H).unwrap()
+    svc.prefault()
+    tcp_prefault()
+    assert svc.apps[a].req.read == 7 and svc.apps[a].ev.write == 12, "the attachment"
+    assert g_tcp.count() == 1 and g_tcp.conn(0).send_unacked().len == 3000, "the connection"
     0

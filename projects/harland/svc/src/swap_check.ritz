@@ -1,0 +1,192 @@
+# swap_check: the services tools/test_netd_swap_live_boot.sh runs beside
+# netd under svcd, one role each, named by the manifest's first argument:
+#
+#   stream BYTES   read the host's stream (10.0.2.2:8091) to its end,
+#                  checking every byte against the pattern the host sends
+#                  (byte i is i mod 251), and name the count. It writes
+#                  STREAMING once the first MiB is in, and STREAM_DONE at
+#                  the end.
+#   echo           send back each byte the host's ticker (10.0.2.2:8092)
+#                  sends, so the host can time the longest wait.
+#   swap N MS      once the stream runs, `svc swap netd --binary /bin/netd
+#                  --skip-rehearsal --freeze-ms MS` N times, a second
+#                  apart, each through /bin/svc, refusing to count a swap
+#                  made after the stream ended; then wait for its end.
+#
+# Each prints `[swap_check] ...` lines the test reads, and FAIL and why
+# when something goes wrong. A role that is done idles: svcd restarts a
+# service that exits.
+
+import ritzlib.fs { path_exists, write_file }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import libnet.blocking { BlockingTcp, net_attach }
+import run_svc { run_svc }
+
+const NETD: StrView = "/bin/netd"
+const STREAM_PORT: u16 = 8091
+const TICKER_PORT: u16 = 8092
+const CONNECT_MS: i64 = 10000
+const STREAMING: StrView = "/tmp/swap_check.streaming"
+const STREAM_DONE: StrView = "/tmp/swap_check.stream_done"
+# The stream's pattern repeats every PERIOD bytes: a prime, so a dropped,
+# repeated or reordered run of any power-of-two length shows.
+const PERIOD: i64 = 251
+const STARTED_BYTES: i64 = 1048576
+const CHUNK: i64 = 65536
+const POLL_MS: i64 = 100
+# How long the swap role waits for the stream to start, and to end.
+const START_WAITS: i64 = 600
+const END_WAITS: i64 = 6000
+const BETWEEN_SWAPS_MS: i64 = 1000
+const IDLE_MS: i64 = 60000
+const EXIT_FAIL: i32 = 1
+const EXIT_USAGE: i32 = 2
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len < 2
+        print("[swap_check] FAIL: usage: swap_check stream BYTES | echo | swap N MS\n")
+        return EXIT_USAGE
+    let passed: bool = match args[1]
+        "stream" => stream(number_at(args, 2))
+        "echo" => echo()
+        "swap" => swaps(number_at(args, 2), number_at(args, 3))
+        _ =>
+            print("[swap_check] FAIL: no role `{args[1]}`\n")
+            return EXIT_USAGE
+    if not passed
+        return EXIT_FAIL
+    loop
+        sleep_ms(IDLE_MS)
+
+# Argument `i` as a number; 0 when absent or not one.
+fn number_at(args: Span<StrView>, i: i64) -> i64
+    if i >= args.len
+        return 0
+    args[i].parse_i64().unwrap_or(0)
+
+fn host(port: u16) -> SocketAddr
+    SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([10, 0, 2, 2])), port)
+
+# A connection to the host's `port` once netd has a lease, or None with
+# FAIL printed for `role`.
+fn connected(role: StrView, port: u16) -> Option<BlockingTcp>
+    match net_attach()
+        Ok(_) => pass
+        Err(_) =>
+            print("[swap_check] FAIL: {role}: netd never configured a lease\n")
+            return None
+    match BlockingTcp.connect(host(port), Some(CONNECT_MS))
+        Ok(s) => Some(s)
+        Err(_) =>
+            print("[swap_check] FAIL: {role}: no connection to the host's port {port}\n")
+            None
+
+# Read `total` bytes of the pattern to the stream's end.
+fn stream(total: i64) -> bool
+    var conn: BlockingTcp = match connected("stream", STREAM_PORT)
+        Some(c) => c
+        None => return false
+    print("[swap_check] stream: reading {total} bytes\n")
+    var buf: [CHUNK]u8 = [0; CHUNK]
+    let room: [u8] = @buf
+    var at: i64 = 0
+    var announced: bool = false
+    loop
+        let n: i64 = match conn.read(room)
+            Ok(n) => n
+            Err(_) =>
+                print("[swap_check] FAIL: stream: the read at byte {at} failed\n")
+                return false
+        if n == 0
+            break
+        for i in 0..n
+            if room[i] != ((at + i) % PERIOD) as u8
+                print("[swap_check] FAIL: stream: byte {at + i} is not as sent\n")
+                return false
+        at += n
+        if not announced and at >= STARTED_BYTES
+            announced = true
+            mark(STREAMING)
+    mark(STREAM_DONE)
+    if at != total
+        print("[swap_check] FAIL: stream: {at} bytes, not {total}\n")
+        return false
+    print("[swap_check] stream: {at} bytes, every byte as sent\n")
+    true
+
+# Send back what the ticker sends until it closes.
+fn echo() -> bool
+    var conn: BlockingTcp = match connected("echo", TICKER_PORT)
+        Some(c) => c
+        None => return false
+    print("[swap_check] echo: echoing the ticker\n")
+    var buf: [256]u8 = [0; 256]
+    let room: [u8] = @buf
+    var echoed: i64 = 0
+    loop
+        let n: i64 = match conn.read(room)
+            Ok(n) => n
+            Err(_) =>
+                print("[swap_check] FAIL: echo: the read after {echoed} bytes failed\n")
+                return false
+        if n == 0
+            break
+        match conn.write_all(room[0..n])
+            Ok(_) =>
+                echoed += n
+            Err(_) =>
+                print("[swap_check] FAIL: echo: the write after {echoed} bytes failed\n")
+                return false
+    print("[swap_check] echo: {echoed} bytes echoed\n")
+    true
+
+fn mark(path: StrView)
+    match write_file(path, "1\n")
+        Ok(_) => pass
+        Err(_) => print("[swap_check] FAIL: could not write {path}\n")
+
+# Wait up to `waits` polls for `path` to exist.
+fn await_path(path: StrView, waits: i64) -> bool
+    for _ in 0..waits
+        if path_exists(path)
+            return true
+        sleep_ms(POLL_MS)
+    false
+
+# `count` live swaps of netd while the stream runs, each with a freeze
+# limit of `freeze_ms`.
+fn swaps(count: i64, freeze_ms: i64) -> bool
+    if not await_path(STREAMING, START_WAITS)
+        print("[swap_check] FAIL: swap: the stream never started\n")
+        return false
+    var limit: String = string_new()
+    format_into(@&limit, "{freeze_ms}")
+    for k in 1..count + 1
+        if path_exists(STREAM_DONE)
+            print("[swap_check] FAIL: swap: the stream ended before swap {k}\n")
+            return false
+        var argv: [8]StrView = [
+            "svc", "swap", "netd", "--binary", NETD, "--skip-rehearsal",
+            "--freeze-ms", limit.as_view(),
+        ]
+        match run_svc(@argv)
+            Ok(code) =>
+                if code != 0
+                    print("[swap_check] FAIL: swap {k}: svc exited {code}\n")
+                    return false
+            Err(why) =>
+                print("[swap_check] FAIL: swap {k}: {why}\n")
+                return false
+        print("[swap_check] swap {k} passed\n")
+        sleep_ms(BETWEEN_SWAPS_MS)
+    if not await_path(STREAM_DONE, END_WAITS)
+        print("[swap_check] FAIL: swap: the stream did not end\n")
+        return false
+    print("[swap_check] done\n")
+    true

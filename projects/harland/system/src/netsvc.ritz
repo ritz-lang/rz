@@ -511,6 +511,21 @@ pub struct AppAttach
     ping_deadline: u64
     ping_len: u32                    # the echoed bytes in ping_bufs while Replied
 
+# An app exchange the kernel handed a successor netd (driver_abi
+# HandedExchanges), mapped at `region`: the kernel gives each app one
+# exchange, so its pid names the attachment that served it.
+pub struct HandedApp
+    handle: u64
+    region: u64
+    pid: u32
+
+# What adopt_exchanges did with the handed exchanges.
+pub struct Adopted
+    kept: i64                        # restored attachments now served over their exchange
+    fresh: i64                       # exchanges no attachment claimed, attached anew
+    closed: i64                      # restored attachments whose exchange did not come
+    refused: i64                     # unclaimed exchanges the table had no room for
+
 # A ShmNotify netd owes an attachment: DATA for posted events, SPACE for
 # consumed requests.
 pub struct AppNotify
@@ -622,6 +637,25 @@ pub fn tcp_hold_map() -> Result<(), Errno>
     if g_hold_buf.len == 0
         g_hold_buf = mmap_anon(MAX_CONN * TCP_HOLD)?
     Ok(())
+
+# The page size a first touch faults in.
+const PAGE_BYTES: i64 = 4096
+
+# Write every page of `bytes` once, its own value back, so the first real
+# touch takes no fault.
+fn touch_pages(bytes: [u8])
+    var at: i64 = 0
+    while at < bytes.len
+        volatile_store(@bytes[at], volatile_load(@bytes[at]))
+        at += PAGE_BYTES
+
+# Fault in the connection table and the posted-read rows: a swap's
+# successor does this before it is needed, so a restore and its first pass
+# take no page fault there. The holds stay demand paged: a gigabyte at
+# their caps, of which a restore writes only the bytes held.
+pub fn tcp_prefault()
+    touch_pages(span_of_bytes<ConnTable>(@&g_tcp))
+    touch_pages(span_of_bytes<[TCP_POSTED_LEN]Posted>(@&g_tcp_posted))
 pub var g_hold_off: [MAX_CONN]i64
 pub var g_hold_len: [MAX_CONN]i64
 
@@ -3943,6 +3977,64 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                 self.app_more = true
                 return true
         false
+
+    # After svc_restore in a successor: serve each exchange in `handed` in
+    # the attachment restored for its app, ring indices kept, or as a new
+    # attachment when none was (an app that attached during the freeze).
+    # A restored attachment whose exchange did not come is closed. The
+    # previous service's handles are not this process's: none is revoked.
+    pub fn adopt_exchanges(self: @&NetSvc<N, C, W>, handed: [HandedApp]) -> Adopted
+        var got = Adopted { kept: 0, fresh: 0, closed: 0, refused: 0 }
+        var claimed: [APP_ATTACH_CAP]bool = [false; APP_ATTACH_CAP]
+        for a in 0..APP_ATTACH_CAP
+            self.apps[a].revoke = false
+        for h in handed
+            match self.restored_for(h.pid, @claimed)
+                Some(a) =>
+                    claimed[a] = true
+                    self.apps[a].handle = h.handle
+                    self.apps[a].region = h.region
+                    self.apps[a].req.ring = app_req_ring(h.region)
+                    self.apps[a].ev.ring = app_ev_ring(h.region)
+                    got.kept += 1
+                None => pass
+        for h in handed
+            if self.app_slot(h.handle).is_some()
+                continue
+            if self.attach(h.handle, h.region, h.pid)
+                match self.app_slot(h.handle)
+                    Some(a) => claimed[a] = true
+                    None => pass
+                got.fresh += 1
+            else
+                got.refused += 1
+        for a in 0..APP_ATTACH_CAP
+            if self.apps[a].live and not claimed[a]
+                self.close_app(a)
+                self.apps[a].revoke = false
+                got.closed += 1
+        self.app_more = true
+        got
+
+    # The live attachment restored for app `pid` that no exchange has
+    # claimed yet.
+    fn restored_for(self: @NetSvc<N, C, W>, pid: u32, claimed: @[APP_ATTACH_CAP]bool) -> Option<i64>
+        for a in 0..APP_ATTACH_CAP
+            if self.apps[a].live and self.apps[a].pid == pid and not claimed[a]
+                return Some(a)
+        None
+
+    # Fault in every page of the service, as tcp_prefault does the tables.
+    pub fn prefault(self: @&NetSvc<N, C, W>)
+        touch_pages(span_of_bytes<NetSvc<N, C, W>>(self))
+
+    # A successor's first record on its own address page, after svc_restore:
+    # the adopted NIC's link record `link`, and the restored lease and
+    # addresses, with NetPublish due. Nothing restarts: the restored service
+    # is already up.
+    pub fn republish(self: @&NetSvc<N, C, W>, link: NetInfo)
+        self.link = link
+        self.publish(self.dhcp.lease)
 
     # The live attachment for `handle`.
     pub fn app_slot(self: @NetSvc<N, C, W>, handle: u64) -> Option<i64>

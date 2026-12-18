@@ -21,13 +21,15 @@ import ritzlib.job { Job }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.sha256 { sha256_digest }
-import ritzlib.shm { Shm, SHM_RIGHT_READ, SHM_RIGHT_WRITE, shm_notify }
-import ritzlib.span { Span, span_from_strview, span_from_vec }
+import ritzlib.shm { Shm, SHM_RIGHT_READ, SHM_RIGHT_WRITE, shm_notify, shm_wait }
+import ritzlib.span { Span, span_from_strview, span_from_vec, span_of_bytes }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_millis }
-import svc_control { AnswerError, Control, CONTROL_BYTES, control_at }
+import ritzlib.instant { Instant }
+import driver_abi.wait { WaitEvent, WaitRequest, WaitSource }
+import svc_control { AnswerError, Control, ControlOp, CONTROL_BYTES, LAPS_MAX, control_at }
 import svc_rehearse {
     Outcome, Request, REQUESTS_SUBDIR, REQUEST_SUFFIX, VERDICT_SUFFIX, parse_request,
 }
@@ -93,11 +95,12 @@ impl ControlShm
                 let _ = buffer.revoke()
                 Err(e)
 
-# Why the live service's state was not copied.
+# Why a request on a control page got no answer, or the answer refused:
+# a copy of the live service's state, or a step of a live swap.
 pub enum CopyError
     Buffer(Errno)               # no buffer, or it would not be granted
     Notify(Errno)               # the service could not be woken
-    NoAnswer                    # nothing within COPY_LIMIT_MS
+    NoAnswer(i64)               # nothing within this many ms
     Answer(AnswerError)         # the service refused, or answered nonsense
 
 impl CopyError
@@ -106,12 +109,82 @@ impl CopyError
         match *self
             Buffer(e) => format_into(@&out, "no buffer for the copy: {e.name()}")
             Notify(e) => format_into(@&out, "could not wake the service: {e.name()}")
-            NoAnswer => format_into(@&out, "the service did not answer in {COPY_LIMIT_MS} ms")
+            NoAnswer(ms) => format_into(@&out, "the service did not answer in {ms} ms")
             Answer(e) =>
                 match e
                     Refused(why) => format_into(@&out, "the service refused: {why.name()}")
                     BadStatus(s) => format_into(@&out, "the service answered status {s}")
         out
+
+impl ControlShm
+    # Ask `op` of the service on this page, naming the buffer the service
+    # holds as `theirs`, `bytes` long (0 and 0 for none), and `arg`; then
+    # wait for the answer at most `limit_us`, parked on the page between
+    # looks. The bytes the service reports.
+    pub fn request(
+        self: @ControlShm, op: ControlOp, theirs: u64, bytes: u64, arg: u64, limit_us: i64,
+    ) -> Result<u64, CopyError>
+        self.request_by(op, theirs, bytes, arg, 0, limit_us)
+
+    # `request`, with a deadline on CLOCK_MONOTONIC the service holds
+    # itself to (a Freeze it cannot finish by then is refused Late).
+    pub fn request_by(
+        self: @ControlShm, op: ControlOp, theirs: u64, bytes: u64, arg: u64, deadline_ns: u64,
+        limit_us: i64,
+    ) -> Result<u64, CopyError>
+        let seq: u32 = self.page.ask_by(op, theirs, bytes, arg, deadline_ns)
+        match shm_notify(self.shm.handle as u64, EVENT_DATA)
+            Ok(_) => pass
+            Err(e) => return Err(CopyError.Notify(e))
+        let started: Instant = Instant.now()
+        loop
+            match self.page.answer_of(seq)
+                Some(answered) =>
+                    match answered
+                        Ok(len) => return Ok(len)
+                        Err(e) => return Err(CopyError.Answer(e))
+                None => pass
+            let left_us: i64 = limit_us - started.elapsed().as_micros()
+            if left_us <= 0
+                return Err(CopyError.NoAnswer(limit_us / US_PER_MS))
+            let _ = self.park((left_us + US_PER_MS - 1) / US_PER_MS)
+
+    # How long the service said it spent on its last answer.
+    pub fn took_us(self: @ControlShm) -> u64
+        self.page.took_us()
+
+    # Each step's share of that, as the service timed them.
+    pub fn laps(self: @ControlShm) -> [LAPS_MAX]u64
+        self.page.laps()
+
+    # Wait at most `limit_ms` for the service's DATA on the page with
+    # nothing asked: how a swap's successor, which maps nothing before it
+    # holds the device, says it is ready. True when it came.
+    pub fn await_ready(self: @ControlShm, limit_ms: i64) -> bool
+        let started: Instant = Instant.now()
+        loop
+            let left_ms: i64 = limit_ms - started.elapsed().as_millis()
+            if left_ms <= 0
+                return false
+            if self.park(left_ms)
+                return true
+
+    # One ShmWait on the page for the service's DATA, at most `ms`: true
+    # when the DATA came.
+    fn park(self: @ControlShm, ms: i64) -> bool
+        var source = WaitSource.of(self.shm.handle as u64, EVENT_DATA)
+        var event = WaitEvent { handle: 0, bits: 0, grant: 0 }
+        var req = WaitRequest {
+            sources: @source, source_count: 1, out_cap: 1, out: @event,
+            deadline: ms as u64, out_count: 0, flags: 0
+        }
+        match shm_wait(span_of_bytes<WaitRequest>(@&req))
+            Ok(n) => n == WAIT_COLLECTED and req.out_count == 1 and (event.bits & EVENT_DATA) != 0
+            Err(_) => false
+
+const US_PER_MS: i64 = 1000
+# ShmWait's answer when it copied records out (1 is the deadline).
+const WAIT_COLLECTED: i64 = 2
 
 # A copy of a live service's state: the buffer and the bytes in it.
 pub struct StateCopy
@@ -140,7 +213,7 @@ fn await_copy(page: @Control, seq: u32) -> Result<u64, CopyError>
                     Ok(len) => return Ok(len)
                     Err(e) => return Err(CopyError.Answer(e))
             None => sleep_ms(COPY_POLL_MS)
-    Err(CopyError.NoAnswer)
+    Err(CopyError.NoAnswer(COPY_LIMIT_MS))
 
 # A candidate rehearsing: its process, its job, and the state copy it
 # holds, which svcd drops when it is done.

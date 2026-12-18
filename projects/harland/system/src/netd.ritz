@@ -76,9 +76,9 @@
 # address page's ServiceBoot carries.
 
 import ritzlib.ascii { ascii_hex_digit }
-import ritzlib.cap { CapHandle, CAP_TYPE_DEVICE, seed_of_type, sysfs_register }
+import ritzlib.cap { CapHandle, CAP_TYPE_DEVICE, seed_of_type, seeded_handle, sysfs_register }
 import ritzlib.cpu { cpu_relax, read_tsc }
-import ritzlib.driver { device_assign, drv_mmio_map, drv_notify_wait, queue_grant }
+import ritzlib.driver { device_assign, device_assign_frozen, drv_mmio_map, drv_notify_wait, queue_grant }
 import ritzlib.errno { Errno }
 import ritzlib.net_record { net_publish, net_publish_async }
 import ritzlib.random { getrandom }
@@ -88,17 +88,23 @@ import ritzlib.option { Option }
 import ritzlib.span { Span, span_of_bytes }
 import ritzlib.strview { StrView, strview_from_bytes }
 import ritzlib.timer { clock_gettime, clock_set_realtime, CLOCK_REALTIME }
-import driver_abi.boot { NETD_POLL_SPIN, DriverBoot, DriverWindow, ServiceBoot, DRV_RING_BASE, SERVICE_BOOT_MAGIC, SERVICE_BOOT_TSC_MIN_HZ, driver_boot_at, service_boot_at }
+import driver_abi.boot {
+    NETD_POLL_SPIN, DriverBoot, DriverWindow, ServiceBoot, HandedExchange, HandedExchanges,
+    DRV_RING_BASE, SERVICE_BOOT_MAGIC, SERVICE_BOOT_TSC_MIN_HZ, driver_boot_at, service_boot_at,
+    handed_exchanges_at,
+}
 import driver_abi.link { NetInfo, link_publish }
 import driver_abi.wait {
     WaitRequest, WaitSource, WaitEvent, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE,
     EVENT_ATTACH, EVENT_SYS, WAIT_SOURCE_CAP, WAIT_OUT_CAP, WAIT_NOTIFY_CAP, DEVICE_WAIT_MS,
+    APP_EXCHANGE_CAP,
 }
 import netstack.clock { NetClock }
 import nic.nic { Queue, NicControl, DmaRun, MacAddr }
 import nic.virtio {
     VirtioNic, VirtioRegs, VirtioDma, VirtioMsix, VirtioUp, BootWindows, VirtioUpError, MqDma,
     PairGrant, QueueLease, SteerFail, GRANT_RECORD_LEN, RECORD_RUNS, POOL_RUNS, grant_record, grant_runs,
+    VirtioFrozen, ResumeError,
 }
 import nic.mmio { MmioRegs, Regs }
 import nic.e1000e {
@@ -110,14 +116,24 @@ import nic.igb {
     igb_pool_bytes, vf_default_mac,
 }
 import system.nicboot { NicChoice, BootRefused, nic_choice }
-import system.netsvc { NetSvc, AppNotify, AppWake, QueueRequest, SNTP_CONFIGURED_SERVER, tcp_hold_map }
+import system.netsvc {
+    NetSvc, AppNotify, AppWake, QueueRequest, HandedApp, Adopted, SNTP_CONFIGURED_SERVER,
+    tcp_hold_map, tcp_prefault,
+}
+import system.netsvc_snapshot { svc_restore }
+import netstack.snap { RestoreError }
+import system.nic_snapshot { virtio_frozen_of }
 import netstack.app { APP_EIO, APP_EPERM, APP_EEXIST, APP_ENOSYS, APP_EBUSY }
 import system.nicmap { MapError, map_virtio_regs, dma_run, virtio_dma_runs, virtio_mq_runs, pool_runs }
 import system.netpoll { Poller, PollStep, POLL_CHECK_US, poll_ticks }
 import system.seat { FrameSeat, SeatPass, SeatDrain, seat_pump, seat_hand_over }
 import system.tsc { ns_from_ticks }
-import svc.svc_control { control_seed_of }
-import system.netd_control { ControlLink, open_control, serve_control }
+import svc.svc_control { ADOPT_FLAG, LAPS_MAX, adopting, control_seed_of }
+import system.netd_control {
+    AdoptAsk, ControlLink, SwapNic, Turn, open_control, serve_control,
+    successor_ready,
+}
+import svc.svc_control { ControlRefusal }
 import system.netd_rehearse { REHEARSE_FLAG, EXIT_USAGE, rehearsal_args }
 
 # What a notify-and-wait that did not fail saw.
@@ -339,7 +355,9 @@ fn bring_up() -> Result<NicChoice, InitError>
     # device before mapping anything, so the link page lands at DRV_RING_BASE.
     # Started by the kernel, the grants are already here.
     match seed_of_type(CAP_TYPE_DEVICE)
-        Some(device) => take_device(@device)?
+        Some(device) =>
+            take_device(@device)?
+            g_device = Some(device)
         None => pass
     # 1. The record, copied once before anything is published (the page is
     # this process's, but the copy is what is checked and used).
@@ -647,7 +665,7 @@ impl<R: Regs> QueueGrants for IgbNic<R>
         Err(GrantFail.NoSteering)
 
 # The APP_QUEUE waiting, answered: the grant record, or why not.
-fn answer_queue<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants>(svc: @&NetSvc<N, NetdClock, ShmWake>)
+fn answer_queue<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(svc: @&NetSvc<N, NetdClock, ShmWake>)
     let r: QueueRequest = match svc.take_queue_request()
         Some(q) => q
         None => return
@@ -699,7 +717,7 @@ impl<R: Regs> LinkLog for IgbNic<R>
                     print("[igb] link up, {mbps} Mb/s half duplex\n")
             None => print("[igb] link down\n")
 
-fn log_first_dma<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants>(svc: @NetSvc<N, NetdClock, ShmWake>)
+fn log_first_dma<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(svc: @NetSvc<N, NetdClock, ShmWake>)
     if g_dma_logged
         return
     let first: FirstRx = match svc.nic.first_dma()
@@ -808,7 +826,7 @@ fn seat_notes(pass: SeatPass) -> [WaitEvent]
 
 # One pass and, unless the RX ring is full, one wait, which posts the
 # pass's notifies. Returns when the address page has come.
-fn seat_loop<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants>(
+fn seat_loop<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(
     svc: @&NetSvc<N, NetdClock, ShmWake>
 ) -> Result<(), Errno>
     while g_addr == 0
@@ -891,6 +909,15 @@ fn take_over<N: Queue + NicControl>(svc: @&NetSvc<N, NetdClock, ShmWake>, seed: 
 # The control page svcd started netd with: none for the kernel's netd, or a
 # manifest without `control`.
 var g_control: Option<ControlLink> = None
+# The DEVICE capability netd took the NIC with: what a Freeze freezes. None
+# when the kernel started netd.
+var g_device: Option<CapHandle> = None
+
+# How long a frozen netd's wait on its control page lasts before it looks
+# again, and a successor's before Adopt, in ms; and how many a successor
+# makes before it gives up.
+const CONTROL_WAIT_MS: u64 = 1000
+const ADOPT_WAITS: i64 = 10
 
 # The wait source for the control page after `count` app sources; the
 # sources' new count.
@@ -905,11 +932,43 @@ fn with_control(count: i64) -> i64
 
 # Answer what svcd asked on the control page, if anything. Called after
 # every wait: the page's DATA ends the wait, and a request that raced it is
-# seen after the next.
-fn serve_asked<N: Queue + NicControl>(svc: @NetSvc<N, NetdClock, ShmWake>)
+# seen after the next. A Freeze ends the pass here until Thaw.
+fn serve_asked<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(
+    svc: @NetSvc<N, NetdClock, ShmWake>
+)
     match g_control
-        Some(link) => serve_control(@link, svc, now_ns() / 1000000)
+        Some(link) =>
+            match serve_control(@link, svc, now_ns() / 1000000, g_device, now_ns)
+                Turn.Frozen => stay_frozen(@link)
+                Turn.Serving => pass
         None => pass
+
+# Frozen for a swap: wait on the control page alone, touching neither the
+# NIC nor an app ring, until svcd ends this process or sends Thaw. An
+# ATTACH the wait returns meanwhile is dropped: its exchange moves to the
+# successor with the rest.
+fn stay_frozen(link: @ControlLink)
+    while not link.thaw_asked()
+        let _ = wait_control(link.handle)
+    print("[netd] thawed: the swap is off, serving again\n")
+
+# One DrvNotifyWait on the control page, at most CONTROL_WAIT_MS: a frozen
+# netd's park, and an adopting one's before svcd asks. netd parks nowhere
+# else. Its own request and event, so the wait in progress around a Freeze
+# keeps its events, and the IRQ is left for the next pass. An inbox record
+# that came instead (an ATTACH) is the caller's: a frozen netd drops it, its
+# exchange moving with the device; a successor takes its address page so.
+fn wait_control(handle: u64) -> Option<WaitEvent>
+    var source = WaitSource.of(handle, EVENT_DATA)
+    var event = WaitEvent { handle: 0, bits: 0, grant: 0 }
+    var req = WaitRequest {
+        sources: @source, source_count: 1, out_cap: 1, out: @event,
+        deadline: CONTROL_WAIT_MS, out_count: 0, flags: 0
+    }
+    let none: [WaitEvent] = @g_notes
+    match notify_woke(g_boot.irq, @&req, none[0..0])
+        Ok(_) => if req.out_count == 1 then Some(event) else None
+        Err(_) => None
 
 # ============================================================================
 # The service
@@ -975,7 +1034,7 @@ fn app_notes<N: Queue + NicControl>(svc: @&NetSvc<N, NetdClock, ShmWake>) -> [Wa
 # CapRevoke for each exchange it closed, and NetPublish when the address
 # record changed. The publish is fire-and-forget: none of this is on the
 # echo path, not even a wait for the BSP to take it.
-fn after_pass<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants>(svc: @&NetSvc<N, NetdClock, ShmWake>)
+fn after_pass<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(svc: @&NetSvc<N, NetdClock, ShmWake>)
     log_first_dma(svc)
     answer_queue(svc)
     while true
@@ -990,7 +1049,7 @@ fn after_pass<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants>(svc: @&N
 
 # A config interrupt may have changed the link: publish it, and on link up
 # send DHCP's discover now, not after the wait.
-fn follow_link<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants>(svc: @&NetSvc<N, NetdClock, ShmWake>)
+fn follow_link<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(svc: @&NetSvc<N, NetdClock, ShmWake>)
     match link_changed(svc)
         Some(info) =>
             svc.set_link(info)
@@ -1000,7 +1059,7 @@ fn follow_link<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants>(svc: @&
 # One DrvNotifyWait over the live exchanges, at most `deadline` ms, posting
 # the notifies the passes owe; then the closes and ATTACH records it
 # brought. The wait's errno when it failed (Again excepted: netd yields).
-fn wait_and_take<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants>(
+fn wait_and_take<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(
     svc: @&NetSvc<N, NetdClock, ShmWake>,
     deadline: u64
 ) -> Result<(), Errno>
@@ -1030,7 +1089,7 @@ fn wait_and_take<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants>(
 # One full pass, the interrupt re-armed at its end, then the wait until a
 # frame, a request or a timer: netd's whole loop on the BSP, and its park
 # on an AP once a poll found nothing for a whole idle window.
-fn park<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants>(
+fn park<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(
     svc: @&NetSvc<N, NetdClock, ShmWake>
 ) -> Result<(), Errno>
     svc.service()
@@ -1048,7 +1107,7 @@ fn park<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants>(
 # pass posted to, and one zero-deadline wait every POLL_CHECK_US for what
 # only a wait delivers (an ATTACH, a close, a link change). Ok when a park
 # is due; a check's failed wait is its errno.
-fn poll<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants>(
+fn poll<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(
     svc: @&NetSvc<N, NetdClock, ShmWake>,
     poller: @&Poller
 ) -> Result<(), Errno>
@@ -1087,7 +1146,7 @@ fn log_placement()
 
 # One round of the loop: the poll passes when netd polls (it is on an AP),
 # then the park.
-fn run_once<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants>(
+fn run_once<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(
     svc: @&NetSvc<N, NetdClock, ShmWake>,
     poller: @&Poller
 ) -> Result<(), Errno>
@@ -1097,7 +1156,7 @@ fn run_once<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants>(
 
 # `control`: the seed svcd named as its control page (`--control SEED`),
 # None when the kernel started netd.
-fn serve<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants>(
+fn serve<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(
     svc: @&NetSvc<N, NetdClock, ShmWake>, control: Option<u32>
 ) -> i32
     # netd owns /sys/net: the kernel forwards reads under it here.
@@ -1107,9 +1166,10 @@ fn serve<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants>(
     let hz: u64 = g_service.tsc_hz
     # The server a lease's DHCP option 42 does not override.
     svc.set_ntp_server(Some(SNTP_CONFIGURED_SERVER))
-    g_control = match control
-        Some(seed) => open_control(seed)
-        None => None
+    if g_control.is_none()
+        g_control = match control
+            Some(seed) => open_control(seed)
+            None => None
     match g_control
         Some(_) => print("[netd] control page from svcd\n")
         None => pass
@@ -1124,7 +1184,7 @@ fn serve<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants>(
 
 # Steps 4-6 on the NIC brought up in `svc`: the kernel seat's driver until
 # the handoff, then the service.
-fn run<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants>(
+fn run<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(
     svc: @&NetSvc<N, NetdClock, ShmWake>, control: Option<u32>
 ) -> i32
     # The ports must be unpredictable or the service must not start: a CPU
@@ -1145,6 +1205,332 @@ fn run<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants>(
     print("[netd] ready: generation 2 published\n")
     serve(svc, control)
 
+# ============================================================================
+# The successor: a live swap (docs/NETD_LIVE_SWAP.md section 3)
+# ============================================================================
+#
+# svcd starts this netd with `--adopt` beside the live one. It maps
+# nothing before it holds the device: the kernel lays the device's link
+# page at DRV_RING_BASE, this process's first mapping. It says it is ready
+# with a bare DATA on its control page's handle, then tries DeviceAssign
+# in its frozen-only mode, yielding, until the live netd freezes: that
+# hands over the device, its DMA runs and every app exchange at once. It
+# holds no IRQ to park on before, and parks nowhere but DrvNotifyWait
+# after. Then: svcd's Adopt waited for on the control page; the
+# snapshot buffer it names mapped; the
+# NIC's record read and the queues adopted without a reset; the new
+# address page; the service restored; each handed exchange served in its
+# restored attachment; publish; one pass, which drains what arrived during
+# the freeze and runs the timers that fell due; the answer. The serve loop
+# follows. Only a DeviceAssign that does not hand the device over leaves
+# the live netd its device, to thaw.
+
+# Each adoption step's time (svc_control ADOPT_STEPS), in TSC ticks: the
+# clock rate is not known until the address page has come.
+struct Laps
+    at: u64
+    ticks: [LAPS_MAX]u64
+    count: i64
+
+impl Laps
+    # The step since the last lap ends now.
+    fn lap(self: @&Laps)
+        let now: u64 = read_tsc()
+        if self.count < LAPS_MAX
+            self.ticks[self.count] = now -% self.at
+            self.count += 1
+        self.at = now
+
+    # The steps so far, in microseconds.
+    fn micros(self: @Laps) -> [LAPS_MAX]u64
+        var us: [LAPS_MAX]u64 = [0; LAPS_MAX]
+        for i in 0..self.count
+            us[i] = ns_from_ticks(self.ticks[i], g_tsc_per_ms) / 1000
+        us
+
+fn laps_from(at: u64) -> Laps
+    Laps { at: at, ticks: [0; LAPS_MAX], count: 0 }
+
+# Successor exits: Adopt refused before the device moved (svcd thaws the
+# live netd), and after it (svcd starts netd afresh).
+const EXIT_NOT_ADOPTED: i32 = 40
+const EXIT_ADOPT_FAILED: i32 = 41
+# How many waits for the address page's ATTACH after DeviceAssign.
+const ADDRESS_WAITS: i64 = 20
+
+# Why a successor did not take over.
+enum AdoptError
+    NoSnapshot                       # no buffer from svcd's Adopt, or a length past it
+    NoNicRecord                      # the snapshot holds no NIC this build adopts
+    BadNicRecord                     # the NIC's record is malformed
+    NoDevice                         # started without a DEVICE capability
+    NotHanded(Errno)                 # DeviceAssign did not hand the device over
+    Boot(BootRefused)                # the moved device's record is unusable
+    NotVirtio                        # the device is not the virtio-net the record froze
+    Link(Errno)                      # the link page would not map at DRV_RING_BASE
+    Map(MapError)                    # a register window would not map
+    Resume(ResumeError)              # the device is not as the record froze it
+    NoAddressPage                    # no address page came after DeviceAssign
+    Hold(Errno)                      # the TCP holds would not map
+    NoEntropy                        # GetRandom refused
+    Restore(RestoreError)            # the snapshot did not restore
+
+impl AdoptError
+    # True once the device has moved: the live netd cannot take it back.
+    fn device_moved(self: @AdoptError) -> bool
+        match *self
+            NoSnapshot => true
+            NoNicRecord => true
+            BadNicRecord => true
+            NoDevice => false
+            NotHanded(_) => false
+            Boot(_) => true
+            NotVirtio => true
+            Link(_) => true
+            Map(_) => true
+            Resume(_) => true
+            NoAddressPage => true
+            Hold(_) => true
+            NoEntropy => true
+            Restore(_) => true
+
+    fn refusal(self: @AdoptError) -> ControlRefusal
+        match *self
+            NoSnapshot => ControlRefusal.NoBuffer
+            NoNicRecord => ControlRefusal.NotAdoptable
+            BadNicRecord => ControlRefusal.NotRestored
+            Restore(_) => ControlRefusal.NotRestored
+            NoDevice => ControlRefusal.NotTaken
+            NotHanded(_) => ControlRefusal.NotTaken
+            Boot(_) => ControlRefusal.NotTaken
+            NotVirtio => ControlRefusal.NotTaken
+            Link(_) => ControlRefusal.NotTaken
+            Map(_) => ControlRefusal.NotTaken
+            Resume(_) => ControlRefusal.NotTaken
+            NoAddressPage => ControlRefusal.NotTaken
+            Hold(_) => ControlRefusal.NotTaken
+            NoEntropy => ControlRefusal.NotTaken
+
+    fn log(self: @AdoptError)
+        match *self
+            NoSnapshot => print("[netd] not adopted: no snapshot to adopt\n")
+            NoNicRecord => print("[netd] not adopted: the snapshot holds no virtio-net\n")
+            BadNicRecord => print("[netd] not adopted: the NIC's record is malformed\n")
+            NoDevice => print("[netd] not adopted: no DEVICE capability\n")
+            NotHanded(e) => print("[netd] not adopted: DeviceAssign: {e.name()}\n")
+            Boot(_) => print("[netd] adopt failed: the device's boot record is unusable\n")
+            NotVirtio => print("[netd] adopt failed: the device is not a virtio-net\n")
+            Link(e) => print("[netd] adopt failed: the link page: {e.name()}\n")
+            Map(_) => print("[netd] adopt failed: a register window would not map\n")
+            Resume(e) => print("[netd] adopt failed: {e.name()}\n")
+            NoAddressPage => print("[netd] adopt failed: no address page\n")
+            Hold(e) => print("[netd] adopt failed: the TCP holds: {e.name()}\n")
+            NoEntropy => print("[netd] adopt failed: GetRandom has no entropy\n")
+            Restore(e) => print("[netd] adopt failed: the snapshot did not restore: {e.name()}\n")
+
+# The successor's whole life: wait to be woken, adopt, serve.
+fn successor(control: Option<u32>) -> i32
+    let seed: u32 = match control
+        Some(s) => s
+        None =>
+            print("[netd] {ADOPT_FLAG} needs svcd's control page\n")
+            return EXIT_USAGE
+    let page: u64 = seeded_handle(seed).packed()
+    # What the adoption will touch, faulted in now, before the live netd
+    # freezes: the service's tables, and the holds mapped (anonymous
+    # memory, not the SHM window the link page must open).
+    match tcp_hold_map()
+        Ok(_) => pass
+        Err(e) =>
+            print("[netd] successor: the TCP holds would not map: {e.name()}\n")
+            return EXIT_NOT_ADOPTED
+    tcp_prefault()
+    g_virtio.prefault()
+    # The lines a fresh netd prints once were printed by the first one.
+    g_dma_logged = true
+    successor_ready(page)
+    let device: CapHandle = match seed_of_type(CAP_TYPE_DEVICE)
+        Some(d) => d
+        None =>
+            AdoptError.NoDevice.log()
+            return EXIT_NOT_ADOPTED
+    let started: u64 = match take_frozen_device(@device)
+        Ok(at) => at
+        Err(e) =>
+            e.log()
+            return EXIT_NOT_ADOPTED
+    var laps: Laps = laps_from(started)
+    laps.lap()
+    g_boot = *driver_boot_at(DRV_RING_BASE)
+    var link: ControlLink = match open_control(seed)
+        Some(l) => l
+        None =>
+            print("[netd] adopt failed: svcd's control page would not map\n")
+            return EXIT_ADOPT_FAILED
+    let ask: AdoptAsk = match adopt_ask(@&link)
+        Some(a) => a
+        None =>
+            print("[netd] adopt failed: svcd did not ask to adopt\n")
+            return EXIT_ADOPT_FAILED
+    laps.lap()
+    match adopt(@link, ask, @&laps)
+        Ok(_) =>
+            let took_us: u64 = ns_from_ticks(read_tsc() -% started, g_tsc_per_ms) / 1000
+            let steps: [LAPS_MAX]u64 = laps.micros()
+            link.answer_adopt(ask, Ok(()), took_us, @steps)
+            g_control = Some(link)
+            serve<VirtioNic>(@&g_virtio, None)
+        Err(e) =>
+            let steps: [LAPS_MAX]u64 = laps.micros()
+            link.answer_adopt(ask, Err(e.refusal()), 0, @steps)
+            e.log()
+            EXIT_ADOPT_FAILED
+
+# DeviceAssign from the frozen netd, tried until the live netd freezes
+# (Again, yielding: no live owner is told to exit) for ASSIGN_WAIT_TICKS:
+# the device, its DMA runs and its app exchanges are this process's. The
+# TSC at the try that took it.
+fn take_frozen_device(device: @CapHandle) -> Result<u64, AdoptError>
+    let began: u64 = read_tsc()
+    loop
+        let tried: u64 = read_tsc()
+        match device_assign_frozen(device)
+            Ok(_) =>
+                g_device = Some(*device)
+                return Ok(tried)
+            Err(e) =>
+                match e
+                    Again =>
+                        if tried -% began > ASSIGN_WAIT_TICKS
+                            return Err(AdoptError.NotHanded(e))
+                        yield_cpu()
+                    _ => return Err(AdoptError.NotHanded(e))
+
+# svcd's Adopt on `link`'s page, waited for on the page after the device
+# moved (svcd writes it once the live netd's answer is in); None when it
+# does not come within ADOPT_WAITS.
+fn adopt_ask(link: @&ControlLink) -> Option<AdoptAsk>
+    for _ in 0..ADOPT_WAITS
+        match link.adopt_asked()
+            Some(a) => return Some(a)
+            None => pass
+        match wait_control(link.handle)
+            Some(ev) =>
+                if (ev.bits & EVENT_ATTACH) != 0
+                    seat_attach(ev.handle, ev.grant)
+            None => pass
+    None
+
+# Take over from the frozen netd whose snapshot `link` holds (see the
+# section's header), the device already this process's: what became of
+# the app exchanges.
+fn adopt(link: @ControlLink, ask: AdoptAsk, laps: @&Laps) -> Result<Adopted, AdoptError>
+    let snap: [u8] = match link.adopted_bytes(ask.len)
+        Some(b) => b
+        None => return Err(AdoptError.NoSnapshot)
+    let frozen: VirtioFrozen = match virtio_frozen_of(snap)
+        Ok(found) =>
+            match found
+                Some(f) => f
+                None => return Err(AdoptError.NoNicRecord)
+        Err(_) => return Err(AdoptError.BadNicRecord)
+    adopt_nic(@frozen)?
+    laps.lap()
+    take_address_page()?
+    laps.lap()
+    match tcp_hold_map()
+        Ok(_) => pass
+        Err(e) => return Err(AdoptError.Hold(e))
+    let seed: u32 = match random_seed()
+        Ok(v) => v
+        Err(_) => return Err(AdoptError.NoEntropy)
+    let svc: @&VirtioSvc = @&g_virtio
+    svc.init(g_addr_va, seed)
+    match svc_restore(svc, snap, now_ns() / 1000000)
+        Ok(_) => pass
+        Err(e) => return Err(AdoptError.Restore(e))
+    g_logged = svc.address().unwrap_or(0)
+    laps.lap()
+    let got: Adopted = adopt_handed(svc)
+    for i in 0..g_early_count
+        attach(svc, g_early[i].handle, g_early[i].pid)
+    g_early_count = 0
+    laps.lap()
+    let link_now: NetInfo = svc.nic.link()
+    svc.republish(link_now)
+    let _ = svc.take_publish_due()
+    match net_publish(g_addr)
+        Ok(_) => pass
+        Err(_) => print("[netd] the adopted address record's NetPublish was refused\n")
+    match publish_link(svc)
+        Ok(_) => pass
+        Err(_) => print("[netd] the adopted link record's NetPublish was refused\n")
+    laps.lap()
+    svc.service()
+    after_pass(svc)
+    laps.lap()
+    Ok(got)
+
+# The device DeviceAssign just handed over, adopted as `frozen` left it:
+# the record, the link page, the register windows, the queues.
+fn adopt_nic(frozen: @VirtioFrozen) -> Result<(), AdoptError>
+    g_boot = *driver_boot_at(DRV_RING_BASE)
+    let w: BootWindows = match nic_choice(g_boot)
+        Ok(choice) =>
+            match choice
+                NicChoice.Virtio(b) => b
+                NicChoice.E1000e(_) => return Err(AdoptError.NotVirtio)
+                NicChoice.Igb(_) => return Err(AdoptError.NotVirtio)
+        Err(why) => return Err(AdoptError.Boot(why))
+    match shm_map(g_boot.link)
+        Ok(va) =>
+            if va != DRV_RING_BASE
+                return Err(AdoptError.Link(Errno.Inval))
+            g_link_va = va
+        Err(e) => return Err(AdoptError.Link(e))
+    g_notify_window = w.notify
+    let regs: VirtioRegs = match map_virtio_regs(@g_boot, w)
+        Ok(r) => r
+        Err(e) => return Err(AdoptError.Map(e))
+    match g_virtio.nic.adopt(regs, frozen)
+        Ok(_) => Ok(())
+        Err(e) => Err(AdoptError.Resume(e))
+
+# The address page the kernel sends after DeviceAssign, as the first
+# ATTACH: g_addr, g_addr_va, g_service and the clock rate set.
+fn take_address_page() -> Result<(), AdoptError>
+    for _ in 0..ADDRESS_WAITS
+        if g_addr != 0
+            g_tsc_per_ms = g_service.tsc_hz / 1000
+            return Ok(())
+        let none: [WaitEvent] = @g_notes
+        match wait_once(0, DEVICE_WAIT_MS, none[0..0])
+            Ok(events) =>
+                for i in 0..events.len
+                    if (events[i].bits & EVENT_ATTACH) != 0
+                        seat_attach(events[i].handle, events[i].grant)
+            Err(_) => pass
+        if g_addr != 0
+            g_tsc_per_ms = g_service.tsc_hz / 1000
+            return Ok(())
+    Err(AdoptError.NoAddressPage)
+
+# Every exchange the handover moved, mapped, served in the attachment
+# restored for its app. One that will not map is dropped.
+fn adopt_handed(svc: @&VirtioSvc) -> Adopted
+    let record: HandedExchanges = *handed_exchanges_at(g_addr_va)
+    let moved: [HandedExchange] = record.entries()
+    var handed: [APP_EXCHANGE_CAP]HandedApp
+    var n: i64 = 0
+    for m in moved
+        match shm_map(m.handle)
+            Ok(va) =>
+                handed[n] = HandedApp { handle: m.handle, region: va, pid: m.app_pid }
+                n += 1
+            Err(_) => cap_revoke(m.handle)
+    let all: [HandedApp] = @handed
+    svc.adopt_exchanges(all[0..n])
+
 fn init_failed(e: InitError) -> i32
     let code: i32 = init_status(e)
     print("[netd] bring-up failed: exit {code}\n")
@@ -1161,6 +1547,8 @@ pub fn main(args: Span<StrView>) -> i32
             print("[netd] {why.as_view()}: usage: netd [{REHEARSE_FLAG} [--state LEN]]\n")
             return EXIT_USAGE
     let control: Option<u32> = control_seed_of(args)
+    if adopting(args)
+        return successor(control)
     let choice: NicChoice = match bring_up()
         Ok(c) => c
         Err(e) => return init_failed(e)
