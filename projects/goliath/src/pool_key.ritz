@@ -76,6 +76,7 @@ pub enum KeyError
     Cipher(CryptoError)     # the cipher refused the buffers
     NoMemory                # a sealer's keys could not be allocated
     SaltReused              # the salt is already an entry's: its keys would repeat nonces
+    Rotating                # a rotation is already retiring a generation
 
 # What a derived key encrypts. Each purpose has its own key and counter.
 pub enum KeyPurpose
@@ -305,8 +306,14 @@ fn nonce_of(counter: u64) -> [12]u8
         v = v >> 8
     nonce
 
+# A master key a sealer derives entry keys from: a view of the caller's
+# key, read only while the sealer is made, and its generation.
+pub struct Master
+    ikm: [u8]
+    generation: u32
+
 # One entry of the table, and its key for the sealer's purpose when the
-# entry is of the master key generation held.
+# entry is of a master key generation held.
 struct EntryKey
     index: u32
     generation: u32
@@ -340,17 +347,17 @@ impl Sealer
         table: @KeyTable,
         purpose: KeyPurpose,
     ) -> Result<Sealer, KeyError>
-        Sealer.reader_under(@master.bytes, MACHINE_KEY_GENERATION, table, purpose)
+        let held: []Master = [Master { ikm: @master.bytes, generation: MACHINE_KEY_GENERATION }]
+        Sealer.reader_under(@held, table, purpose)
 
-    # `reader` for the master key `ikm` of generation `generation`: a
-    # dataset's, whose table is its own.
+    # `reader` for the master keys `masters`: a dataset's, whose table is
+    # its own, and while a rotation runs, the key it retires.
     fn reader_under(
-        ikm: [u8],
-        generation: u32,
+        masters: [Master],
         table: @KeyTable,
         purpose: KeyPurpose,
     ) -> Result<Sealer, KeyError>
-        sealer_of(SealerKeys { opens: entry_keys(ikm, generation, table, purpose), writer: None })
+        sealer_of(SealerKeys { opens: entry_keys(masters, table, purpose), writer: None })
 
     # A sealer of `purpose` under entry `index` of `table`, its counter at
     # the start: the index must be one no block yet names under this salt.
@@ -360,12 +367,13 @@ impl Sealer
         purpose: KeyPurpose,
         index: u32,
     ) -> Result<Sealer, KeyError>
-        Sealer.writer_under(@master.bytes, MACHINE_KEY_GENERATION, table, purpose, index)
+        let held: []Master = [Master { ikm: @master.bytes, generation: MACHINE_KEY_GENERATION }]
+        Sealer.writer_under(@held, table, purpose, index)
 
-    # `writer` for the master key `ikm` of generation `generation`.
+    # `writer` for the master keys `masters`, sealing under the first: the
+    # entry must be of its generation.
     fn writer_under(
-        ikm: [u8],
-        generation: u32,
+        masters: [Master],
         table: @KeyTable,
         purpose: KeyPurpose,
         index: u32,
@@ -373,11 +381,12 @@ impl Sealer
         let entry: KeyEntry = match table.entry(index)
             Some(e) => e
             None => return Err(KeyError.NoEntry(index))
-        if entry.generation != generation
+        let newest: @Master = @masters[0]
+        if entry.generation != newest.generation
             return Err(KeyError.Generation(entry.generation))
-        let derived: DerivedKey = derive(ikm, @entry, purpose)
+        let derived: DerivedKey = derive(newest.ikm, @entry, purpose)
         let writer: WriterKey = WriterKey { index: index, key: derived, counter: 0 }
-        let opens: Vec<EntryKey> = entry_keys(ikm, generation, table, purpose)
+        let opens: Vec<EntryKey> = entry_keys(masters, table, purpose)
         sealer_of(SealerKeys { opens: opens, writer: Some(writer) })
 
     # The index it seals under; 0, which no entry has, for a reader.
@@ -416,14 +425,15 @@ impl Sealer
         Err(KeyError.NoEntry(sealed.key_index))
 
 # Each entry of `table` with its key for `purpose`, when the entry is of
-# `generation`, the master key generation held.
-fn entry_keys(ikm: [u8], generation: u32, table: @KeyTable, purpose: KeyPurpose) -> Vec<EntryKey>
+# the generation of one of `masters`.
+fn entry_keys(masters: [Master], table: @KeyTable, purpose: KeyPurpose) -> Vec<EntryKey>
     var opens: Vec<EntryKey> = vec_new<EntryKey>()
     for i in 0..table.entries.len()
         let entry: @KeyEntry = @table.entries[i]
         var key: Option<DerivedKey> = None
-        if entry.generation == generation
-            key = Some(derive(ikm, entry, purpose))
+        for m in 0..masters.len
+            if masters[m].generation == entry.generation
+                key = Some(derive(masters[m].ikm, entry, purpose))
         opens.push(EntryKey { index: entry.index, generation: entry.generation, key: key })
     opens
 
@@ -467,23 +477,19 @@ pub struct RecordKeys
     log: Sealer
 
 impl RecordKeys
-    # Readers of `table` under the master key `ikm` of `generation`.
-    pub fn reader(ikm: [u8], generation: u32, table: @KeyTable) -> Result<RecordKeys, KeyError>
+    # Readers of `table` under the master keys `masters`.
+    pub fn reader(masters: [Master], table: @KeyTable) -> Result<RecordKeys, KeyError>
         Ok(RecordKeys {
-            data: Sealer.reader_under(ikm, generation, table, KeyPurpose.Data)?,
-            log: Sealer.reader_under(ikm, generation, table, KeyPurpose.Log)?,
+            data: Sealer.reader_under(masters, table, KeyPurpose.Data)?,
+            log: Sealer.reader_under(masters, table, KeyPurpose.Log)?,
         })
 
-    # Writers under entry `index` of `table`, which open any entry of it.
-    pub fn writer(
-        ikm: [u8],
-        generation: u32,
-        table: @KeyTable,
-        index: u32,
-    ) -> Result<RecordKeys, KeyError>
+    # Writers under entry `index` of `table`, of the first of `masters`'
+    # generation, which open any entry of a generation `masters` holds.
+    pub fn writer(masters: [Master], table: @KeyTable, index: u32) -> Result<RecordKeys, KeyError>
         Ok(RecordKeys {
-            data: Sealer.writer_under(ikm, generation, table, KeyPurpose.Data, index)?,
-            log: Sealer.writer_under(ikm, generation, table, KeyPurpose.Log, index)?,
+            data: Sealer.writer_under(masters, table, KeyPurpose.Data, index)?,
+            log: Sealer.writer_under(masters, table, KeyPurpose.Log, index)?,
         })
 
 # The record keys a pool's groups seal and open file records and log

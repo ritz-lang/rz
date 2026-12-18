@@ -1,0 +1,258 @@
+# share_item: the items a shared dataset and a drop box keep in the
+# dataset's tree, their layouts and codecs, and the error every share
+# operation returns (docs/GOLIATH2_FORMAT.md section 6, "Share items").
+
+import ritzlib.endian { endian_read_u16_le, endian_read_u64_be, endian_write_u16_le }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.strview { StrView }
+import ritzlib.gvec { Vec }
+import cryptosec.chacha20_poly1305 { ChaCha20Poly1305 }
+import cryptosec.crypto_error { CryptoError }
+import cryptosec.hkdf { Hkdf, Prk }
+import cryptosec.sealed_box { SEAL_OVERHEAD }
+import cryptosec.x25519 { X25519PublicKey, X25519Secret }
+import goliath.dataset_key {
+    DatasetKey, DATASET_KEY_LEN, KIND_SHARE, KIND_MEMBER, KIND_DROP_SLOT,
+    KIND_DROP_ENTRY, KIND_REKEY
+}
+import goliath.record { link_key }
+import goliath.tree { NodeStore }
+import goliath.volume { Volume, VolumeError }
+import goliath.txg { Space, RootSink, RecordStore }
+import goliath.zil_block { LOG_OBJECT }
+import goliath.zil_chain { CopySource }
+
+pub const SHARE_VERSION: u16 = 1
+
+# Share head (LOG_OBJECT, KIND_SHARE, 0): version u16, reserved u16 (zero).
+# The key generation is the dataset record's.
+pub const SHARE_HEAD_LEN: i64 = 4
+
+# Member slot (LOG_OBJECT, KIND_MEMBER, the public key's first 8 bytes,
+# big-endian): version u16, reserved u16, generation u32, the member's
+# public key (32), and the master key sealed to it (80).
+pub const MEMBER_KEY_OFF: i64 = 8
+pub const MEMBER_BOX_OFF: i64 = 40
+pub const MEMBER_SLOT_LEN: i64 = 120
+
+# Drop slot (LOG_OBJECT, KIND_DROP_SLOT, 0): version u16, reserved u16 and
+# u32 (zero), the drop public key (32), a nonce (12), and the drop private
+# key (32) sealed under the wrap key with its tag (16).
+pub const DROP_PUBLIC_OFF: i64 = 8
+pub const DROP_NONCE_OFF: i64 = 40
+pub const DROP_WRAPPED_OFF: i64 = 52
+pub const DROP_SLOT_LEN: i64 = 100
+
+# Drop entry part 0, the head (LOG_OBJECT, KIND_DROP_ENTRY, seq << 16):
+# version u16, name length u16, parts u32, size u64, the data key sealed to
+# the drop key (80), then the name sealed under the data key and its tag.
+# Parts 1 to `parts` (seq << 16 | part) hold the bytes, DROP_PART_BYTES to
+# a part, each sealed under the data key with its tag.
+pub const DROP_HEAD_FIXED: i64 = 16
+pub const DROP_KEY_BOX_LEN: i64 = DATASET_KEY_LEN + SEAL_OVERHEAD
+pub const DROP_PART_BYTES: i64 = 3968
+pub const DROP_PARTS_MAX: i64 = 0xFFFF
+# The largest sequence number an entry may take: seq x PART_BITS + part fits a u64.
+pub const DROP_SEQ_MAX: u64 = 0xFFFFFFFFFFFF
+pub const PART_BITS: u64 = 0x10000
+
+# Re-key cursor (LOG_OBJECT, KIND_REKEY, 0): version u16, reserved u16, the
+# generation being retired u32, then the next record: inode u64, index u64.
+pub const REKEY_LEN: i64 = 24
+
+pub const TAG_LEN: i64 = 16
+pub const KEY_FIELD_LEN: i64 = 17
+
+pub const MEMBER_AAD: StrView = "goliath2 member slot 1"
+const DROP_WRAP_INFO: StrView = "goliath2 drop key 1"
+pub const DROP_KEY_AAD: StrView = "goliath2 drop data key 1"
+pub const DROP_NAME_AAD: StrView = "goliath2 drop name 1"
+pub const DROP_PART_AAD: StrView = "goliath2 drop part 1"
+
+# Why a share operation did not complete.
+pub enum ShareError
+    Volume(VolumeError)
+    Crypto(CryptoError)     # sealing refused its buffers
+    NoEntropy               # the entropy source gave no bytes for a key or a nonce
+    NotShared               # the dataset holds no share head
+    AlreadyShared
+    WrongKey                # the key given is not the dataset's loaded key
+    NotAMember              # no slot for this public key, or it does not open with the private key
+    AlreadyMember           # a slot for this public key, or one with its id, exists
+    LastMember              # removing the only member would leave a key no one can open
+    Rotating                # a re-key pass is still writing the last rotation's records
+    NoDropBox
+    AlreadyDropBox
+    BadName                 # not 1 to NAME_MAX_LEN bytes, or holds `/` or NUL, or is `.` or `..`
+    TooLarge(i64)           # the bytes given; a drop entry holds DROP_PART_BYTES x DROP_PARTS_MAX
+    Full                    # the drop box numbers no more entries
+    BadItem(u8)             # a share item of this kind does not decode
+    Refused(u8)             # a share item of this kind does not open: altered, or another key
+
+# A volume refusal as a share refusal.
+pub fn via_volume<T>(r: Result<T, VolumeError>) -> Result<T, ShareError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(ShareError.Volume(why))
+
+# A cipher refusal as a share refusal.
+pub fn via_crypto<T>(r: Result<T, CryptoError>) -> Result<T, ShareError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(ShareError.Crypto(why))
+
+# Why an entropy source gave no bytes.
+pub enum EntropyError
+    Unavailable             # the source cannot fill a buffer now
+
+# Where share operations draw their keys, ephemeral keys and nonces: the
+# host's random source (host_entropy.ritz) or a kernel's. Goliath's core reads
+# no random source of its own.
+pub trait Entropy
+    # Fill every byte of `out` with fresh randomness.
+    fn fill(self: @&Self, out: [u8]) -> Result<(), EntropyError>
+
+# Fill `out` from `rng`.
+pub fn draw<R: Entropy>(rng: @&R, out: [u8]) -> Result<(), ShareError>
+    match rng.fill(out)
+        Ok(_) => Ok(())
+        Err(_) => Err(ShareError.NoEntropy)
+
+# A new master or data key from `rng`.
+pub fn new_key<R: Entropy>(rng: @&R) -> Result<DatasetKey, ShareError>
+    var raw: [32]u8 = [0; 32]
+    let raw_view: [u8] = @raw
+    defer raw_view.secure_zero()
+    draw(rng, raw_view)?
+    match DatasetKey.from_bytes(raw_view)
+        Ok(k) => Ok(k)
+        Err(_) => unreachable("32 bytes are a dataset key")
+
+# A salt for one load of a key, from `rng`.
+pub fn new_salt<R: Entropy>(rng: @&R) -> Result<[16]u8, ShareError>
+    var salt: [16]u8 = [0; 16]
+    draw(rng, @salt)?
+    Ok(salt)
+
+# A new X25519 secret from `rng`: a drop key, or the ephemeral key of one
+# sealed box.
+pub fn new_secret<R: Entropy>(rng: @&R) -> Result<X25519Secret, ShareError>
+    var raw: [32]u8 = [0; 32]
+    let raw_view: [u8] = @raw
+    defer raw_view.secure_zero()
+    draw(rng, raw_view)?
+    Ok(X25519Secret.from_bytes(raw))
+
+# The keys of the share items: see the layouts above.
+pub fn head_key() -> [17]u8
+    link_key(LOG_OBJECT, KIND_SHARE, 0)
+
+pub fn member_key(member: @X25519PublicKey) -> [17]u8
+    let bytes: [32]u8 = member.to_bytes()
+    link_key(LOG_OBJECT, KIND_MEMBER, endian_read_u64_be(@bytes, 0))
+
+pub fn drop_slot_key() -> [17]u8
+    link_key(LOG_OBJECT, KIND_DROP_SLOT, 0)
+
+# The key of part `part` (below PART_BITS) of drop entry `seq` (at most
+# DROP_SEQ_MAX).
+pub fn drop_entry_key(seq: u64, part: u64) -> [17]u8
+    link_key(LOG_OBJECT, KIND_DROP_ENTRY, seq * PART_BITS + part)
+
+pub fn rekey_key() -> [17]u8
+    link_key(LOG_OBJECT, KIND_REKEY, 0)
+
+# True when a share item's value starts with SHARE_VERSION.
+pub fn version_ok(value: [u8]) -> bool
+    endian_read_u16_le(value, 0) == SHARE_VERSION
+
+# The drop slot, decoded.
+pub struct DropSlot
+    public: X25519PublicKey
+    nonce: [12]u8
+    wrapped: [32]u8
+    tag: [16]u8
+
+impl DropSlot
+    pub fn decode(value: [u8]) -> Result<DropSlot, ShareError>
+        if value.len != DROP_SLOT_LEN or not version_ok(value)
+            return Err(ShareError.BadItem(KIND_DROP_SLOT))
+        var pk: [32]u8 = [0; 32]
+        let pk_view: [u8] = @pk
+        pk_view.copy_from(value.slice(DROP_PUBLIC_OFF, DROP_NONCE_OFF))
+        var slot: DropSlot = DropSlot {
+            public: X25519PublicKey.from_bytes(pk),
+            nonce: [0; 12],
+            wrapped: [0; 32],
+            tag: tag_of(value),
+        }
+        let nonce_view: [u8] = @slot.nonce
+        nonce_view.copy_from(value.slice(DROP_NONCE_OFF, DROP_WRAPPED_OFF))
+        let wrapped_view: [u8] = @slot.wrapped
+        wrapped_view.copy_from(value.slice(DROP_WRAPPED_OFF, DROP_SLOT_LEN - TAG_LEN))
+        Ok(slot)
+
+    # The drop private key, unwrapped with the master key `key`.
+    pub fn unwrap_with(self: @DropSlot, key: @DatasetKey) -> Result<X25519Secret, ShareError>
+        let cipher: ChaCha20Poly1305 = drop_wrap_cipher(key, @self.public)?
+        var secret: [32]u8 = [0; 32]
+        let secret_view: [u8] = @secret
+        defer secret_view.secure_zero()
+        let pk: [32]u8 = self.public.to_bytes()
+        match cipher.open(self.nonce, @pk, @self.wrapped, self.tag, secret_view)
+            Ok(_) => pass
+            Err(_) => return Err(ShareError.Refused(KIND_DROP_SLOT))
+        Ok(X25519Secret.from_bytes(secret))
+
+# The cipher that wraps the drop private key of `public` under `key`.
+fn drop_wrap_cipher(
+    key: @DatasetKey,
+    public: @X25519PublicKey,
+) -> Result<ChaCha20Poly1305, ShareError>
+    let pk: [32]u8 = public.to_bytes()
+    let prk: Prk = Hkdf.extract(@pk, key.secret())
+    var wrap: [32]u8 = [0; 32]
+    let wrap_view: [u8] = @wrap
+    defer wrap_view.secure_zero()
+    via_crypto<()>(prk.expand_into(span_from_strview(DROP_WRAP_INFO), wrap_view))?
+    Ok(ChaCha20Poly1305.new(wrap))
+
+# The drop slot that wraps `secret` under `key`, its nonce from `rng`.
+pub fn drop_slot_value<R: Entropy>(
+    key: @DatasetKey,
+    secret: @X25519Secret,
+    rng: @&R,
+) -> Result<[100]u8, ShareError>
+    let public: X25519PublicKey = secret.public()
+    var value: [100]u8 = [0; 100]
+    let out: [u8] = @value
+    endian_write_u16_le(out, 0, SHARE_VERSION)
+    let pk: [32]u8 = public.to_bytes()
+    out.from(DROP_PUBLIC_OFF).copy_from(@pk)
+    var nonce: [12]u8 = [0; 12]
+    draw(rng, @nonce)?
+    out.from(DROP_NONCE_OFF).copy_from(@nonce)
+    let cipher: ChaCha20Poly1305 = drop_wrap_cipher(key, @public)?
+    let raw: [u8] = secret.secret_bytes()
+    let wrapped: [u8] = out.slice(DROP_WRAPPED_OFF, DROP_SLOT_LEN - TAG_LEN)
+    let tag: [16]u8 = via_crypto<[16]u8>(cipher.seal(nonce, @pk, raw, wrapped))?
+    out.from(DROP_SLOT_LEN - TAG_LEN).copy_from(@tag)
+    Ok(value)
+
+pub fn drop_slot<D: NodeStore + RootSink + RecordStore + CopySource, A: Space>(
+    v: @&Volume<D, A>,
+) -> Result<Option<DropSlot>, ShareError>
+    let key: [17]u8 = drop_slot_key()
+    let value: Vec<u8> = match via_volume<Option<Vec<u8>>>(v.share_item(@key))?
+        Some(found) => found
+        None => return Ok(None)
+    Ok(Some(DropSlot.decode(value[0..value.len()])?))
+
+# The 16-byte tag at the end of `sealed`.
+pub fn tag_of(sealed: [u8]) -> [16]u8
+    var tag: [16]u8 = [0; 16]
+    let view: [u8] = @tag
+    view.copy_from(sealed.from(sealed.len - TAG_LEN))
+    tag

@@ -1495,7 +1495,7 @@ design is part of the proposal, and most of it exists before the engine.
 |---|---|---|
 | `cryptosec` | BLAKE3-256 and BLAKE2b-256 built freestanding, behind one API keyed by hash id | The block hash (decision 3). Done: `blake3.ritz` and `hash.ritz` (AGAST #5636) |
 | `cryptosec` | A passphrase KDF (Argon2id) | Encryption. Done: `argon2.ritz` |
-| `cryptosec` | An X25519 sealed box (ephemeral key, HKDF, ChaCha20-Poly1305) | Member and drop slots (6.16). `x25519.ritz` has the curve, not the box |
+| `cryptosec` | An X25519 sealed box (ephemeral key, HKDF, ChaCha20-Poly1305) | Member and drop slots (6.16). Done: `sealed_box.ritz` |
 | `squeeze` | LZ4, freestanding, with a hardened decoder and a fuzz target | Compression. Only deflate exists, and it is hosted |
 | `ritzlib` | `endian`, `int_ops`, `bitset`, `arena`, `crc32`, `siphash`, `btree` usable from core | The core must stay freestanding; these are hosted modules today |
 | `ritzlib` | A pinned, versioned Unicode folding table | `utf8-fold` lookups must never change under a dataset |

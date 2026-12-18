@@ -275,14 +275,15 @@ expect g2_pack_bad   nonzero 'bad.tar'           -- "$G2" pack "$TMP/b.img" --si
 rm -f "$TMP"/p.img "$TMP"/t.img "$TMP"/t2.img "$TMP"/o.img "$TMP"/b.img
 
 # Freestanding core: the kernel builds goliath, so only the
-# hosted glue (hosted.ritz: the default allocator; file_store.ritz,
+# hosted glue (hosted.ritz: the default allocator; host_entropy.ritz:
+# getrandom for share keys; file_store.ritz,
 # image_device.ritz and g1_disk.ritz: a host file; pool_image.ritz: the pool tools over
 # images; pool_pack.ritz: a pool from host trees; salvage.ritz: the export to a host directory; main.ritz and
 # goliath2_main.ritz: the CLIs) may use the hosted
 # ritzlib. The rest takes its
 # memory from an Allocator (ritzlib.memory's type, imported alone) and its disk
 # from a BlockDevice.
-HOSTED_OK="main.ritz hosted.ritz file_store.ritz image_device.ritz g1_disk.ritz pool_image.ritz pool_pack.ritz salvage.ritz goliath2_main.ritz"
+HOSTED_OK="main.ritz hosted.ritz host_entropy.ritz file_store.ritz image_device.ritz g1_disk.ritz pool_image.ritz pool_pack.ritz salvage.ritz goliath2_main.ritz"
 core=0
 declare -A seen=() via=()
 # closure_walk MODULE IMPORTER marks MODULE and everything it imports as

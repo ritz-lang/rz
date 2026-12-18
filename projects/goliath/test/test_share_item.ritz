@@ -1,0 +1,181 @@
+# The share items' keys and codecs (docs/GOLIATH2_FORMAT.md section 6,
+# "Share items"): each key is (0, kind, offset) as the table says, and a
+# drop slot opens only under the master key that wrapped it.
+
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import cryptosec.crypto_error { CryptoError }
+import cryptosec.x25519 { X25519PublicKey, X25519Secret }
+import goliath.dataset_key { DatasetKey }
+import goliath.record { link_key }
+import goliath.share_item {
+    ShareError, DropSlot, DROP_SLOT_LEN, DROP_SEQ_MAX, PART_BITS, via_volume, via_crypto, new_key,
+    new_salt, new_secret,
+    head_key, member_key, drop_slot_key, drop_entry_key, rekey_key, version_ok, tag_of,
+    drop_slot_value
+}
+import goliath.volume { VolumeError }
+import goliath.host_entropy { HostEntropy }
+
+fn key_of(seed: u8) -> DatasetKey
+    let raw: [32]u8 = [seed; 32]
+    match DatasetKey.from_bytes(@raw)
+        Ok(k) => k
+        Err(_) => unreachable("32 bytes are a dataset key")
+
+[[test_helper]]
+fn same_key(got: [17]u8, want: [17]u8)
+    for i in 0..17
+        assert got[i] == want[i], "the key the format table gives"
+
+[[test]]
+fn test_share_item_keys_are_the_format_tables() -> i32
+    same_key(head_key(), link_key(0, 12, 0))
+    same_key(drop_slot_key(), link_key(0, 14, 0))
+    same_key(rekey_key(), link_key(0, 16, 0))
+    var pk: [32]u8 = [0; 32]
+    pk[0] = 0x01
+    pk[7] = 0x08
+    pk[8] = 0xFF
+    let member: X25519PublicKey = X25519PublicKey.from_bytes(pk)
+    same_key(member_key(@member), link_key(0, 13, 0x0100000000000008))
+    same_key(drop_entry_key(3, 2), link_key(0, 15, 3 * 65536 + 2))
+    same_key(drop_entry_key(DROP_SEQ_MAX, PART_BITS - 1), link_key(0, 15, 0xFFFFFFFFFFFFFFFF))
+    0
+
+[[test]]
+fn test_share_item_version_and_tag_are_read_from_their_places() -> i32
+    var value: [20]u8 = [0; 20]
+    assert not version_ok(@value), "version 0 is no share item's"
+    value[0] = 1
+    assert version_ok(@value), "version 1, little-endian"
+    value[1] = 1
+    assert not version_ok(@value), "257 is not 1"
+    for i in 0..16
+        value[4 + i] = i as u8
+    let tag: [16]u8 = tag_of(@value)
+    for i in 0..16
+        assert tag[i] == i as u8, "the last 16 bytes"
+    0
+
+[[test]]
+fn test_share_item_refusals_carry_their_cause() -> i32
+    let from_volume: Result<i64, ShareError> = via_volume<i64>(Err(VolumeError.NoSpace))
+    match from_volume
+        Ok(_) =>
+            assert false, "an error stays an error"
+        Err(why) =>
+            match why
+                ShareError.Volume(inner) =>
+                    match inner
+                        VolumeError.NoSpace => pass
+                        _ =>
+                            assert false, "NoSpace"
+                _ =>
+                    assert false, "a volume refusal"
+    let from_cipher: Result<i64, ShareError> = via_crypto<i64>(Err(CryptoError.InvalidLength))
+    match from_cipher
+        Ok(_) =>
+            assert false, "an error stays an error"
+        Err(why) =>
+            match why
+                ShareError.Crypto(_) => pass
+                _ =>
+                    assert false, "a cipher refusal"
+    match via_volume<i64>(Ok(4))
+        Ok(n) =>
+            assert n == 4
+        Err(_) =>
+            assert false, "a value passes"
+    0
+
+[[test]]
+fn test_share_item_new_keys_differ() -> i32
+    var rng: HostEntropy = HostEntropy.new()
+    let a: DatasetKey = match new_key(@&rng)
+        Ok(k) => k
+        Err(_) => unreachable("the host has randomness")
+    let b: DatasetKey = match new_key(@&rng)
+        Ok(k) => k
+        Err(_) => unreachable("the host has randomness")
+    assert not a.opens(@b.check()), "two draws, two keys"
+    let x: X25519Secret = match new_secret(@&rng)
+        Ok(k) => k
+        Err(_) => unreachable("the host has randomness")
+    let y: X25519Secret = match new_secret(@&rng)
+        Ok(k) => k
+        Err(_) => unreachable("the host has randomness")
+    let xp: [32]u8 = x.public().to_bytes()
+    let yp: [32]u8 = y.public().to_bytes()
+    var same: i64 = 0
+    for i in 0..32
+        if xp[i] == yp[i]
+            same += 1
+    assert same < 8, "two draws, two secrets"
+    assert rng.draws == 4
+    0
+
+fn salts_differ(a: [16]u8, b: [16]u8) -> bool
+    let a_view: [u8] = @a
+    let b_view: [u8] = @b
+    not a_view.eq(@b_view)
+
+[[test]]
+fn test_share_item_new_salts_are_drawn_and_differ() -> i32
+    var rng: HostEntropy = HostEntropy.new()
+    match new_salt(@&rng)
+        Ok(a) =>
+            match new_salt(@&rng)
+                Ok(b) =>
+                    assert salts_differ(a, b), "two draws, two salts"
+                Err(_) =>
+                    assert false, "the host has randomness"
+        Err(_) =>
+            assert false, "the host has randomness"
+    assert rng.draws == 2, "one draw a salt"
+    0
+
+# The drop slot that wraps `secret` under `key`, decoded again.
+fn sealed_slot(key: @DatasetKey, secret: @X25519Secret) -> Result<DropSlot, ShareError>
+    var rng: HostEntropy = HostEntropy.new()
+    let value: [100]u8 = drop_slot_value(key, secret, @&rng)?
+    DropSlot.decode(@value)
+
+[[test]]
+fn test_share_item_drop_slot_opens_only_under_its_master_key() -> i32
+    let secret: X25519Secret = X25519Secret.from_bytes([0x33; 32])
+    assert DROP_SLOT_LEN == 100
+    let slot: DropSlot = match sealed_slot(@key_of(1), @secret)
+        Ok(s) => s
+        Err(_) => unreachable("the slot seals and decodes")
+    let a: [32]u8 = slot.public.to_bytes()
+    let b: [32]u8 = secret.public().to_bytes()
+    for i in 0..32
+        assert a[i] == b[i], "the drop public key is in the clear"
+    match slot.unwrap_with(@key_of(1))
+        Ok(back) =>
+            let c: [32]u8 = back.public().to_bytes()
+            for i in 0..32
+                assert c[i] == b[i], "the same private key comes back"
+        Err(_) =>
+            assert false, "the master key unwraps it"
+    match slot.unwrap_with(@key_of(2))
+        Ok(_) =>
+            assert false, "another key unwraps nothing"
+        Err(why) =>
+            match why
+                ShareError.Refused(kind) =>
+                    assert kind == 14
+                _ =>
+                    assert false, "Refused"
+    let short: [99]u8 = [1; 99]
+    match DropSlot.decode(@short)
+        Ok(_) =>
+            assert false, "99 bytes are no slot"
+        Err(why) =>
+            match why
+                ShareError.BadItem(kind) =>
+                    assert kind == 14
+                _ =>
+                    assert false, "BadItem"
+    0
