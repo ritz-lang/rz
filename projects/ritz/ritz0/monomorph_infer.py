@@ -36,6 +36,11 @@ class MonoInferMixin:
         for a spelled-out call.  Calls are inferred inside-out, so `f(g(x))`
         knows g's instance before it types f's argument.
         """
+        # What the expected type made of a call, a chain through it, and a
+        # child block's node var, which the typing pass, run before, left as
+        # the template's: by node id, and by (file, var name).
+        self._expected_types: Dict[int, rast.Type] = {}
+        self._children_types: Dict[tuple, rast.Type] = {}
         for item in module.items:
             if isinstance(item, rast.FnDef):
                 self._infer_in_fn(item, None)
@@ -55,6 +60,10 @@ class MonoInferMixin:
         # filled top-down here and by _mark_lit_slots, read by
         # _infer_struct_lit_args.  The fn's tail is the return type's slot.
         self._lit_slots: Dict[int, rast.Type] = {}
+        # A trailing child block's node var (§7.12): the `add_child` call
+        # that adopts it, and the slot it fills, by name.
+        self._child_adopter: Dict[str, rast.MethodCall] = {}
+        self._child_slots: Dict[str, rast.Type] = {}
         self._mark_lit_slot(fn.body, fn.ret_type)
         for param in fn.params:
             param_type = param.type
@@ -83,6 +92,8 @@ class MonoInferMixin:
         # Slots before the values that fill them (§9.2): a literal's slot
         # decides its args before its fields are walked, so a nested literal
         # in one of its fields has a slot too.
+        if isinstance(node, rast.Block):
+            self._note_child_adopters(node.stmts)
         self._mark_lit_slots(node)
         if isinstance(node, rast.StructLit):
             self._struct_lit_from_slot(node)
@@ -93,6 +104,9 @@ class MonoInferMixin:
             self._infer_walk(getattr(node, f.name))
         if isinstance(node, (rast.LetStmt, rast.VarStmt)):
             self._note_tuple_lit_let(node)
+            if node.type is None and node.name in self._child_slots:
+                node.type = copy.deepcopy(self._child_slots[node.name])
+                self._children_types[(node.span.file, node.name)] = node.type
             if node.type is None and node.value is not None:
                 node.type = (self._static_call_type(node.value)
                              or self._infer_variant_let(node.value))
@@ -135,7 +149,10 @@ class MonoInferMixin:
         block's tail, each branch of an `if` / `match` (§9.2)."""
         if expr is None or ty is None:
             return
-        if isinstance(expr, (rast.Grouped, rast.Block)):
+        if isinstance(expr, rast.Block):
+            self._mark_child_var_slot(expr.stmts, expr.expr, ty)
+            self._mark_lit_slot(expr.expr, ty)
+        elif isinstance(expr, rast.Grouped):
             self._mark_lit_slot(expr.expr, ty)
         elif isinstance(expr, rast.If):
             self._mark_lit_slot(expr.then_block, ty)
@@ -143,14 +160,93 @@ class MonoInferMixin:
         elif isinstance(expr, rast.Match):
             for arm in expr.arms:
                 self._mark_lit_slot(arm.body, ty)
-        elif isinstance(expr, (rast.StructLit, rast.MethodCall)):
+        elif isinstance(expr, (rast.StructLit, rast.MethodCall, rast.Call)):
             self._lit_slots[id(expr)] = ty
+            if isinstance(expr, rast.MethodCall) and self._keeps_instance(expr, ty):
+                self._expected_types[id(expr)] = ty
+                self._mark_lit_slot(expr.expr, ty)
+
+    def _keeps_instance(self, call: rast.MethodCall, ty: rast.Type) -> bool:
+        """Whether `call`, in a slot of type `ty`, gives that slot to its
+        receiver (§4.4): its method, on `impl<M..> S<M..>` with `ty` an S,
+        takes `self` and returns `S<M..>` at the impl's own params, so the
+        receiver is the instance the call is."""
+        ty = resolve_alias(ty)
+        if not isinstance(ty, rast.NamedType):
+            return False
+        for impl in self.generic_impls.get(ty.name, ()):
+            own = list(impl.type_params)
+            for method in impl.methods:
+                if method.name != call.method or not method.params \
+                        or method.params[0].name != 'self':
+                    continue
+                ret = method.ret_type
+                if isinstance(ret, rast.NamedType) and ret.name == ty.name \
+                        and len(ret.args) == len(own) \
+                        and all(isinstance(a, rast.NamedType) and not a.args
+                                and a.name == o for a, o in zip(ret.args, own)):
+                    return True
+        return False
+
+    def _note_child_adopters(self, stmts) -> None:
+        """Each child block node var adopted by an `add_child` line among
+        `stmts` (§7.12): its slot is that call's parameter, known once the
+        adopter's type is, which is before the var is walked."""
+        for stmt in stmts:
+            if isinstance(stmt, rast.ExprStmt) and stmt.added_child \
+                    and isinstance(stmt.expr, rast.MethodCall) and stmt.expr.args \
+                    and isinstance(stmt.expr.args[0], rast.Ident):
+                self._child_adopter[stmt.expr.args[0].name] = stmt.expr
+
+    def _mark_child_var_slot(self, stmts, value, ty: rast.Type) -> None:
+        """A block whose value is a child block's node var, `var n = column()`
+        then `n`: the var's value fills the block's slot."""
+        if not isinstance(value, rast.Ident):
+            return
+        for stmt in stmts:
+            if isinstance(stmt, rast.VarStmt) and stmt.type is None \
+                    and stmt.name == value.name and stmt.name.startswith('__children_'):
+                self._child_slots[stmt.name] = ty
+                self._mark_lit_slot(stmt.value, ty)
+
+    def _method_param_types(self, call: rast.MethodCall):
+        """The types of the params after `self` of the method `call` calls on
+        a receiver of known type: a plain impl's, or a generic impl's at the
+        receiver's instance args.  None when the receiver or method is unknown."""
+        recv = self._type_of(call.expr)
+        if isinstance(call.expr, rast.Ident) and call.expr.name in self._child_slots:
+            recv = self._child_slots[call.expr.name]
+        while isinstance(recv, (rast.PtrType, rast.RefType)):
+            recv = recv.inner
+        recv = resolve_alias(recv) if recv is not None else None
+        if not isinstance(recv, rast.NamedType):
+            return None
+        method = self.impl_methods.get(recv.name, {}).get(call.method)
+        if method is not None and method.params and method.params[0].name == 'self':
+            return [p.type for p in method.params[1:]]
+        for impl in self.generic_impls.get(recv.name, ()):
+            if len(impl.type_params) != len(recv.args):
+                continue
+            subst = TypeSubstitution(dict(zip(impl.type_params, recv.args)))
+            for method in impl.methods:
+                if method.name == call.method and method.params \
+                        and method.params[0].name == 'self':
+                    return [subst.apply(p.type) if p.type is not None else None
+                            for p in method.params[1:]]
+        return None
 
     def _mark_lit_slots(self, node) -> None:
         """The slots `node` gives its values (§9.2): a typed let / var's, a
         `return`'s (the fn's return type), a call's parameters."""
         if isinstance(node, (rast.LetStmt, rast.VarStmt)) and node.type is not None:
             self._mark_lit_slot(node.value, node.type)
+        elif isinstance(node, rast.VarStmt) and node.name in self._child_adopter:
+            # A nested child block's node: the slot its adopter's
+            # `add_child` gives it.
+            types = self._method_param_types(self._child_adopter[node.name])
+            if types and types[0] is not None:
+                self._child_slots[node.name] = types[0]
+                self._mark_lit_slot(node.value, types[0])
         elif isinstance(node, rast.ReturnStmt):
             self._mark_lit_slot(node.value, self._infer_ret_type)
         elif isinstance(node, rast.Call) and isinstance(node.func, rast.Ident) \
@@ -172,16 +268,9 @@ class MonoInferMixin:
                 if param is not None and param.type is not None:
                     self._mark_lit_slot(arg, subst.apply(param.type) if subst else param.type)
         elif isinstance(node, rast.MethodCall):
-            # A plain impl's method: its params after `self`.
-            recv = self._type_of(node.expr)
-            while isinstance(recv, (rast.PtrType, rast.RefType)):
-                recv = recv.inner
-            if isinstance(recv, rast.NamedType):
-                method = self.impl_methods.get(recv.name, {}).get(node.method)
-                if method is not None and method.params \
-                        and method.params[0].name == 'self':
-                    for param, arg in zip(method.params[1:], node.args):
-                        self._mark_lit_slot(arg, param.type)
+            # A method on a receiver of known type: its params after `self`.
+            for param_type, arg in zip(self._method_param_types(node) or (), node.args):
+                self._mark_lit_slot(arg, param_type)
 
     def _mark_field_slots(self, lit: rast.StructLit) -> None:
         """A literal whose struct is known gives each field value that
@@ -335,12 +424,27 @@ class MonoInferMixin:
             params, [(param.type, arg, self._type_of(arg))
                      for param, arg in zip(fn_def.params, call.args)])
         self.trait_impls.bind_from_bounds(params, fn_def.type_param_bounds or {}, bound)
+        # What the arguments leave unbound, the expected type binds through
+        # the return type (§4.4); a param both bind differently is in conflict.
+        slot = self._lit_slots.get(id(call))
+        if slot is not None and fn_def.ret_type is not None \
+                and any(tp not in bound for tp in params):
+            unify_type_params(fn_def.ret_type, slot, params, bound, conflict)
         for tp in params:
             if tp not in bound or tp in conflict:
                 raise GenericInferError(
                     f"can't infer `{tp}` for `{fn_name}`: write `{fn_name}<{tp}>(...)`",
                     call.span)
         call.type_args = [_at(bound[tp], call.span) for tp in params]
+        if slot is not None and fn_def.ret_type is not None:
+            self._expected_types[id(call)] = TypeSubstitution(
+                dict(zip(params, call.type_args))).apply(fn_def.ret_type)
+
+    def _expected_type_of(self, expr) -> Optional[rast.Type]:
+        """The type the expected type gave `expr` (§4.4), or None."""
+        if isinstance(expr, rast.Ident):
+            return self._children_types.get((expr.span.file, expr.name))
+        return self._expected_types.get(id(expr))
 
     def _generic_static_method(self, call: rast.MethodCall):
         """(impl type params, method) of the inherent generic impl that

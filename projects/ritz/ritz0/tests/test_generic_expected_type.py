@@ -1,0 +1,121 @@
+"""AGAST #6657: a generic call's type args the arguments leave unbound come
+from the expected type, on all three compilers.
+
+LANGUAGE_SPEC section 4.4, after argument binding: where the call fills a
+slot whose type is known without looking further (a `let x: T =`
+annotation, a parameter of a non-generic or already-bound callee, a
+`return` or tail, a struct field, a trailing child block's line), the
+callee's return type is matched against that slot and binds what the
+arguments did not.  A method chain passes its slot back to its receiver
+only through methods that take `self` and return `Self<M>` at the impl's
+own params.  The arguments win: the slot is read only for a T they leave
+unbound, and a T they bind differently from the slot is #1982's error.
+"""
+
+import pytest
+
+from test_generic_call_infer import _msg
+from test_borrow_conflict_all_compilers import _refusal
+from test_ritz1_for_iterable import compile_with, run_with  # noqa: F401  (fixtures)
+
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
+
+pytestmark = pytest.mark.integration
+
+# Iris's builder shape: a node generic over its message type, built by
+# generic fns that bind M only through their return type.
+FNS = """\
+struct Node<M>
+    tag: i32
+
+impl<M> Node<M>
+    fn gap(self: Node<M>, g: i32) -> Node<M>
+        var n: Node<M> = self
+        n.tag = n.tag + g
+        n
+
+    # A child adds its tags to its parent's: the sum shows every child ran.
+    fn add_child(self: @&Node<M>, child: Node<M>)
+        self.tag = self.tag + child.tag
+
+    fn total(self: @Node<M>) -> i32
+        self.tag
+
+struct Pair<A, B>
+    a: A
+    b: B
+
+struct Holder
+    n: Node<u8>
+
+fn column<M>() -> Node<M>
+    Node<M> { tag: 1 }
+
+fn text<M>(s: i32) -> Node<M>
+    Node<M> { tag: s }
+
+fn zero<T>() -> T
+    0 as T
+
+fn wrap<A, B>(a: A) -> Pair<A, B>
+    var p: Pair<A, B>
+    p.a = a
+    p
+
+fn take(n: Node<u8>) -> i32
+    n.tag
+
+"""
+L = FNS.count("\n") + 2  # the first line of main's body
+
+
+# name: (helper fns, main's body); each returns 0 when it ran as inferred.
+RUNS = {
+    "let_annotated": ("", "    let x: i32 = zero()\n    let n: Node<u8> = text(7)\n"
+                          "    return x + n.tag - 7\n"),
+    "param_slot": ("", "    return take(text(5)) - 5\n"),
+    "return_slot": ("fn made() -> Node<u8>\n    return text(4)\n\n",
+                    "    return made().tag - 4\n"),
+    "tail_slot": ("fn made() -> Node<u8>\n    text(6)\n\n", "    return made().tag - 6\n"),
+    "field_init": ("", "    let h: Holder = Holder { n: column() }\n    return h.n.tag - 1\n"),
+    "modifier_chain": ("", "    let c: Node<u8> = column().gap(1).gap(2)\n    return c.tag - 4\n"),
+    "child_block": ("fn view() -> Node<u8>\n    column().gap(10)\n        text(2)\n"
+                    "        column()\n            text(3)\n\n",
+                    "    return view().total() - 17\n"),
+    # The argument binds A; the slot binds only B.
+    "partly_from_slot": ("", "    let a: i16 = 3\n    let p: Pair<i16, u8> = wrap(a)\n"
+                             "    return (p.a as i32) - 3\n"),
+    # Written type args win: the slot is never read.
+    "explicit_args": ("", "    let n: Node<u8> = text<u8>(2)\n    return n.tag - 2\n"),
+}
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("name", sorted(RUNS))
+def test_expected_type_binds_what_arguments_leave(run_with, compiler, name):  # noqa: F811
+    helpers, body = RUNS[name]
+    program = FNS + helpers + "pub fn main() -> i32\n" + body
+    assert run_with(compiler, name, program) == 0
+
+
+# name: (main's body, line:col of the call, message)
+REFUSED = {
+    # An untyped let is no slot: nothing binds T.
+    "no_expected_type": ("    let x = zero()\n    return 0\n", f"{L}:13", _msg("T", "zero")),
+    # A method chain through a method returning something else is no slot.
+    "chain_breaks": ("    let t: i32 = column().total()\n    return t\n",
+                     f"{L}:18", _msg("M", "column")),
+    # The argument binds A to i32, the slot to i16.
+    "argument_and_slot_disagree": ("    let a: i32 = 3\n    let p: Pair<i16, u8> = wrap(a)\n"
+                                   "    return 0\n", f"{L + 1}:28", _msg("A", "wrap")),
+}
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("name", sorted(REFUSED))
+def test_no_or_disagreeing_expected_type_is_refused(compile_with, compiler, name):  # noqa: F811
+    body, where, message = REFUSED[name]
+    program = FNS + "pub fn main() -> i32\n" + body
+    comp, ll, _ = compile_with(compiler, name, program)
+    assert comp.returncode == 1, comp.stdout + comp.stderr
+    assert _refusal(comp, ll, program) == (where, message)

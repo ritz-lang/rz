@@ -2,8 +2,8 @@
 can't, the same located error on all three compilers.
 
 LANGUAGE_SPEC section 4.4: `f(args)` to a generic `f<T>` binds each T by
-matching each param's type against its argument's. A T that no argument binds
-(one only in the return type), or that two arguments bind differently, is
+matching each param's type against its argument's. A T that neither an argument
+nor the expected type binds, or that two arguments bind differently, is
 
     can't infer `T` for `f`: write `f<T>(...)`
 
@@ -48,8 +48,8 @@ def _msg(tp, fn):
 
 # name: (main's body, line:col of the call, message)
 REFUSED = {
-    # T only in the return type: nothing binds it, an annotation included.
-    "return_only": ("    let x: i32 = mk()\n    return x\n", f"{L}:18", _msg("T", "mk")),
+    # T only in the return type, and an operand is no expected type.
+    "return_only": ("    let x: i32 = mk() + 1\n    return x\n", f"{L}:18", _msg("T", "mk")),
     # Two arguments bind T to i32 and to u8.
     "two_disagree": ("    let a: i32 = 1\n    let b: u8 = 2\n    return pick(a, b) as i32\n",
                      f"{L + 2}:12", _msg("T", "pick")),
@@ -57,9 +57,9 @@ REFUSED = {
     "vec_and_item_disagree": ("    var v = vec_new<u8>()\n    let b: i32 = 2\n"
                               "    stash(@&v, b)\n    return 0\n",
                               f"{L + 2}:5", _msg("T", "stash")),
-    # T binds; U is in the return type only.
-    "second_param_unbound": ("    let a: i32 = 1\n    let b: i64 = conv(a)\n    return 0\n",
-                             f"{L + 1}:18", _msg("U", "conv")),
+    # T binds; U is in the return type only, and an untyped let is no slot.
+    "second_param_unbound": ("    let a: i32 = 1\n    let b = conv(a)\n    return 0\n",
+                             f"{L + 1}:13", _msg("U", "conv")),
 }
 
 
