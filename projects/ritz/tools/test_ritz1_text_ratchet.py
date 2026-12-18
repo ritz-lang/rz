@@ -255,7 +255,7 @@ def test_no_c_literal_text_outside_the_emitter():
 _PATH_NAME = r"(?:[a-z_]*_)?(?:file|path)"
 _PATH_PARAM = re.compile(rf"\b{_PATH_NAME}\s*:\s*\*u8\b")
 _PATH_SLOT = re.compile(rf"^\s*(?:(?:pub\s+)?var\s+g_[a-z_]*(?:file|path|input)|{_PATH_NAME})\s*:\s*\*u8\b")
-_PATH_RETURN = re.compile(rf"^\s*(?:pub\s+)?fn\s+\w*(?:file|path)\s*\(.*\)\s*->\s*\*u8\b")
+_PATH_RETURN = re.compile(r"^\s*(?:pub\s+)?fn\s+\w*(?:file|path)\s*\(.*\)\s*->\s*\*u8\b")
 
 
 def c_path_forms(text: str) -> list[str]:
@@ -348,9 +348,7 @@ def test_no_c_string_is_measured_back_into_a_spelling():
 # whose every value is the literal 0 or 1 is a predicate in C's clothes; a
 # flag-named i32 (`is_*`, `has_*`, `in_*`, `first`, `seen`, `ok`, `done`,
 # `found`, `mute`) is a flag.
-@pytest.mark.parametrize(
-    "text",
-    [
+_I32_FLAGS = (
         "fn f(p: *Parser) -> i32\n    if p.error\n        return 0\n    g(p)\n    1\n",
         "pub fn f(n: i64) -> i32\n    if n > 0\n        return 1\n    return 0\n",
         "fn f(n: i64,\n      m: i64) -> i32\n    if n > m then 1 else 0\n",
@@ -362,15 +360,9 @@ def test_no_c_string_is_measured_back_into_a_spelling():
         "    var found: i32 = 0\n",
         "    let in_tail: i32 = (a == 1) as i32\n",
         "    let is_err: i32 = if ok then 0 else 1\n",
-    ],
 )
-def test_an_i32_flag_is_counted(text):
-    assert rt.count_file(text)["i32_flags"] == 1
 
-
-@pytest.mark.parametrize(
-    "text",
-    [
+_NOT_I32_FLAGS = (
         "fn f(n: i64) -> i32\n    var c: i32 = 0\n    c += 1\n    c\n",
         "fn f(n: i64) -> i32\n    if n > 0\n        return 1\n    return -1\n",
         "fn f(n: i64) -> i32\n    if n > 0\n        return 0\n    g(n)\n",
@@ -386,10 +378,22 @@ def test_an_i32_flag_is_counted(text):
         "    let first: i32 = i + 2\n",
         "    var is_local: bool = false\n",
         "    in_idx_count: i64\n",
-    ],
 )
-def test_a_counter_a_register_or_a_bool_is_not_an_i32_flag(text):
-    assert rt.count_file(text)["i32_flags"] == 0
+
+
+# One test per table, not one case per row (tools_budget.toml caps the count).
+def test_an_i32_flag_is_counted():
+    def check(text):
+        assert rt.count_file(text)["i32_flags"] == 1
+
+    assert_rows(check, [(repr(t), (t,)) for t in _I32_FLAGS])
+
+
+def test_a_counter_a_register_or_a_bool_is_not_an_i32_flag():
+    def check(text):
+        assert rt.count_file(text)["i32_flags"] == 0
+
+    assert_rows(check, [(repr(t), (t,)) for t in _NOT_I32_FLAGS])
 
 
 def test_ritz1_has_no_i32_flag():
