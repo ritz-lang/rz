@@ -128,13 +128,13 @@ def _fn_body(text: str, name: str) -> str:
 
 @pytest.mark.unit
 @pytest.mark.parametrize("path,fn", [
-    ("main.ritz", "read_source_file"),
+    ("main.ritz", "read_text_file"),
     ("no_effect.ritz", "ne_read_file"),
 ])
 def test_read_helpers_append_whole_chunks(path, fn):
     """No `buf.push(chunk[i])` per byte: a read appends its chunk at once."""
     body = _fn_body((SRC / path).read_text(), fn)
-    assert re.search(r"push_span\(|push_bytes\(|read_to_end\(", body), body
+    assert re.search(r"push_span\(|push_bytes\(|read_to_end\(|read_to_vec\(", body), body
     assert not re.search(r"\.push\(chunk\[", body), body
 
 

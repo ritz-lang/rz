@@ -1,14 +1,14 @@
 # ritz1/test/test_path_memo.ritz - a compile's remembered path answers
 #
 # PathMemo and SymbolKeys hold what a compile already asked the filesystem.
-# A remembered answer is the one the filesystem gave first; a symbol key is
-# asked again once the file that decided it changes.  Run by `make
+# A remembered answer is the one the filesystem gave first, and holds for
+# the compile.  Run by `make
 # ritz1-unit` (tools/ritz1_unit.py).
 
 import ritzlib.string
 import ritzlib.strview
 import ritzlib.option
-import ritzlib.fs { mkdir, rmdir, unlink, write_file }
+import ritzlib.fs { mkdir, rmdir, symlink, unlink, write_file }
 import ritzlib.testlib { sandbox_path }
 import diag
 import fn_cache
@@ -62,10 +62,10 @@ fn test_path_memo_remembers_an_import_by_key() -> i32
     assert memo.import_of("other\nlib.a").is_none(), "another source dir is another key"
     0
 
-# A key decided by a package marker holds until the marker is rewritten,
-# then the walk runs again.
+# A key holds for the compile, as every other remembered answer does:
+# rewriting the marker that decided it asks nothing again.
 [[test]]
-fn test_symbol_keys_ask_again_when_the_marker_changes() -> i32
+fn test_symbol_keys_hold_for_the_compile() -> i32
     var keys: SymbolKeys = SymbolKeys.new()
     let root: String = sandbox_path("memo", "pkg")
     let git: String = child(@root, ".git")
@@ -76,15 +76,70 @@ fn test_symbol_keys_ask_again_when_the_marker_changes() -> i32
     assert mkdir(git.as_view(), 493).is_ok(), ".git"
     assert mkdir(pkg.as_view(), 493).is_ok(), "lib"
     assert write_file(marker.as_view(), "[package]\nname = \"mylib\"\n").is_ok()
+    assert write_file(src.as_view(), "").is_ok(), "the source"
     let first: StrView = diag_symbol_file_key_in(@&keys, src.as_view())
     assert first.eq("pkg/mylib/b.ritz"), "the package names it"
-    assert keys.get(src.as_view(), "").is_some(), "the key is remembered"
     assert write_file(marker.as_view(), "[package]\nversion = \"1\"\n").is_ok(), "rewrite"
-    assert keys.get(src.as_view(), "").is_none(), "a rewritten marker no longer holds"
-    let second: StrView = diag_symbol_file_key_in(@&keys, src.as_view())
-    assert second.eq("lib/b.ritz"), "the walk ran again"
+    assert diag_symbol_file_key_in(@&keys, src.as_view()).eq("pkg/mylib/b.ritz"), "remembered"
+    assert diag_symbol_file_key(src.as_view()).as_view().eq("lib/b.ritz"), "a new compile asks"
+    unlink(src.as_view())
     unlink(marker.as_view())
     rmdir(pkg.as_view())
+    rmdir(git.as_view())
+    rmdir(root.as_view())
+    0
+
+# The files of one directory share its walk: a sibling added after the
+# first file's key, under a marker removed since, is named by the walk the
+# first file made.
+[[test]]
+fn test_symbol_keys_walk_a_directory_once() -> i32
+    var keys: SymbolKeys = SymbolKeys.new()
+    let root: String = sandbox_path("memo", "walk")
+    let git: String = child(@root, ".git")
+    let dir: String = child(@root, "src")
+    let a: String = child(@dir, "a.ritz")
+    let b: String = child(@dir, "b.ritz")
+    assert mkdir(root.as_view(), 493).is_ok(), "root"
+    assert mkdir(git.as_view(), 493).is_ok(), ".git"
+    assert mkdir(dir.as_view(), 493).is_ok(), "src"
+    assert write_file(a.as_view(), "").is_ok(), "a"
+    assert diag_symbol_file_key_in(@&keys, a.as_view()).eq("src/a.ritz"), "below the root"
+    rmdir(git.as_view())
+    assert write_file(b.as_view(), "").is_ok(), "b"
+    assert diag_symbol_file_key_in(@&keys, b.as_view()).eq("src/b.ritz"), "the walk is shared"
+    unlink(a.as_view())
+    unlink(b.as_view())
+    rmdir(dir.as_view())
+    rmdir(root.as_view())
+    0
+
+# A file reached through a link is named by the file the link leads to,
+# though its directory's real path is remembered.
+[[test]]
+fn test_symbol_keys_follow_a_file_link() -> i32
+    var keys: SymbolKeys = SymbolKeys.new()
+    let root: String = sandbox_path("memo", "link")
+    let git: String = child(@root, ".git")
+    let real_dir: String = child(@root, "real")
+    let link_dir: String = child(@root, "links")
+    let target: String = child(@real_dir, "t.ritz")
+    let plain: String = child(@link_dir, "p.ritz")
+    let link: String = child(@link_dir, "l.ritz")
+    assert mkdir(root.as_view(), 493).is_ok(), "root"
+    assert mkdir(git.as_view(), 493).is_ok(), ".git"
+    assert mkdir(real_dir.as_view(), 493).is_ok(), "real"
+    assert mkdir(link_dir.as_view(), 493).is_ok(), "links"
+    assert write_file(target.as_view(), "").is_ok(), "target"
+    assert write_file(plain.as_view(), "").is_ok(), "plain"
+    assert symlink(target.as_view(), link.as_view()).is_ok(), "link"
+    assert diag_symbol_file_key_in(@&keys, plain.as_view()).eq("links/p.ritz"), "a plain file"
+    assert diag_symbol_file_key_in(@&keys, link.as_view()).eq("real/t.ritz"), "the link's target"
+    unlink(link.as_view())
+    unlink(plain.as_view())
+    unlink(target.as_view())
+    rmdir(link_dir.as_view())
+    rmdir(real_dir.as_view())
     rmdir(git.as_view())
     rmdir(root.as_view())
     0
@@ -92,13 +147,39 @@ fn test_symbol_keys_ask_again_when_the_marker_changes() -> i32
 [[test]]
 fn test_symbol_keys_are_per_search_path() -> i32
     var keys: SymbolKeys = SymbolKeys.new()
-    keys.remember("/x/a.ritz", "/share", "ritzlib/a.ritz", "")
+    var key: String = string_from("ritzlib/a.ritz")
+    let kept: StrView = keys.remember("/x/a.ritz", "/share", key.as_view())
+    key.clear()
+    assert kept.eq("ritzlib/a.ritz"), "the kept key outlives the caller's String"
     match keys.get("/x/a.ritz", "/share")
         Some(k) =>
             assert k.eq("ritzlib/a.ritz"), "the key"
         None =>
-            assert false, "a search-path answer has no marker and holds"
+            assert false, "the key is remembered"
     assert keys.get("/x/a.ritz", "/other").is_none(), "another search path asks again"
-    keys.remember("/x/b.ritz", "", "b.ritz", "/no/such/marker")
-    assert keys.get("/x/b.ritz", "").is_none(), "an unreadable marker is not remembered"
+    0
+
+# A source is read once: the text a probe read is the one the parse gets,
+# and its interface text, once known, is remembered beside it.
+[[test]]
+fn test_path_memo_remembers_a_source_and_its_interface() -> i32
+    var memo: PathMemo = PathMemo.new()
+    assert memo.source_of("/src/a.ritz").is_none(), "nothing read yet"
+    var src: String = string_from("fn a() -> i32\n    1\n")
+    memo.remember_source("/src/a.ritz", src.as_view())
+    src.clear()
+    let iface: StrView = "fn a() -> i32 = extern\n"
+    assert memo.remember_iface("/src/a.ritz", iface).eq(iface), "the kept interface"
+    match memo.source_of("/src/a.ritz")
+        Some(known) =>
+            assert known.src.eq("fn a() -> i32\n    1\n"), "the bytes outlive the caller's String"
+            match known.iface
+                Stored(text) =>
+                    assert text.eq("fn a() -> i32 = extern\n"), "the interface"
+                Unasked =>
+                    assert false, "the interface is remembered"
+        None =>
+            assert false, "the source is remembered"
+    assert memo.remember_iface("/src/b.ritz", "x").eq("x"), "an unread source's text is kept"
+    assert memo.source_of("/src/b.ritz").is_none(), "but no source is made up for it"
     0
