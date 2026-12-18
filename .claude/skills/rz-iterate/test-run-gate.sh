@@ -622,6 +622,18 @@ check 'grep -q -- "ARGS=--tier spec " "$RZ_TEST_ORDER.make" && grep -qx "TIER=sp
 rm -f "$RZ_TEST_ORDER.make"
 l18="$(RZ_GATE_TRAIN=1 RZ_GATE_POLL=0.1 RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
 check 'grep -q -- "ARGS=--tier train " "$RZ_TEST_ORDER.make" && grep -qx "TIER=train" "$l18"' "a train gate runs the train tier"
+# A sharded train gate: RZ_GATE_SHARD_HOSTS names the other hosts
+# its ci-local jobs shard to, and the command is tools/shard_gate.py with the
+# same ci-local args.  A room gate never shards; a bad host list is refused.
+l18="$(RZ_GATE_SHARD_HOSTS="h1 h2" RZ_GATE_TRAIN=1 RZ_GATE_POLL=0.1 RZ_GATE_BASE=HEAD gate_hdr "$W18" t18s)"
+check 'cmd_of "$l18" | grep -q -- "python3 tools/shard_gate.py run --name t18s --hosts \"h1 h2\" --base $H18 -- --tier train --parallel --diff-base $H18 --job build-all"' "a train gate with RZ_GATE_SHARD_HOSTS runs shard_gate.py with the gate's ci-local args ($(cmd_of "$l18"))"
+check 'grep -qx "SHARDS=h1 h2" "$l18"' "and the header names its shard hosts"
+l18="$(RZ_GATE_SHARD_HOSTS="h1 h2" RZ_GATE_TRAIN_HOLD=0 RZ_GATE_POLL=0.1 RZ_GATE_BASE=HEAD gate_hdr "$W18" t18r)"
+check '! cmd_of "$l18" | grep -q shard_gate && grep -qx "SHARDS=" "$l18"' "a room gate stays on its host"
+l18="$(RZ_GATE_TRAIN=1 RZ_GATE_POLL=0.1 RZ_GATE_BASE=HEAD gate_hdr "$W18" t18u)"
+check '! cmd_of "$l18" | grep -q shard_gate' "unset, a train gate is today's single-host gate"
+out="$(RZ_GATE_SHARD_HOSTS='h1;rm' RZ_GATE_TRAIN=1 gate_hdr "$W18" t18x 2>&1)"; rc=$?
+check '[[ $rc -eq 2 && "$out" == *RZ_GATE_SHARD_HOSTS* ]]' "a bad shard host list is refused"
 # A train gate reserves the slot as it ends; not for the gates below.
 rm -f "$RZ_GATE_DIR/.train-reserved"
 rm -f "$RZ_TEST_ORDER.make"

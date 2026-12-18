@@ -177,7 +177,8 @@ def test_gate_coverage_is_documented_where_main_yml_points():
         gated = row.split("|")[2].strip()
         assert gated.startswith("no" if job in not_gated else "yes"), row
     gate = (REPO_ROOT / ".claude/skills/rz-iterate/run-gate.sh").read_text()
-    cmd = next(line for line in gate.splitlines() if line.startswith("CMD="))
+    # The default command's ci-local args (single-host or sharded alike).
+    cmd = next(line for line in gate.splitlines() if line.startswith("CI_ARGS="))
     assert "${TOOLCHAIN_JOBS}" in cmd, cmd
     # The default list (nothing published, so the bootstrap runs): every
     # gated job.  A published toolchain lets the bootstrap be skipped;

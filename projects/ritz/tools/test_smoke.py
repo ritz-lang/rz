@@ -431,7 +431,12 @@ def test_run_gate_runs_smoke_as_the_toolchain_jobs_first_step():
     text = (REPO_ROOT / ".claude" / "skills" / "rz-iterate" / "run-gate.sh").read_text()
     m = re.search(r'^CMD="\$\{RZ_GATE_CMD:-(.*)\}"$', text, re.M)
     assert m, "default RZ_GATE_CMD not found"
-    cmd = m.group(1).replace('\\"', '"')  # as bash expands the default
+    # The default command, with what it runs: on one host or sharded, the
+    # same ci-local args (CI_ARGS).
+    runs = re.findall(r'^\s*RUN_CI="(.*)"$', text, re.M)
+    args = re.search(r'^CI_ARGS="(.*)"$', text, re.M)
+    assert runs and args, "RUN_CI / CI_ARGS not found"
+    cmd = " ".join([m.group(1), *runs, args.group(1)]).replace('\\"', '"')
     assert "smoke" not in cmd and "Smoke" not in cmd, cmd
     assert "--fail-fast" not in cmd, cmd
     assert "${FAIL_FAST:+$FAIL_FAST }--parallel" in cmd, cmd

@@ -371,16 +371,29 @@ def test_cas_stats_log_path_names_a_gate_artifact(tmp_path, monkeypatch):
     path2.unlink(missing_ok=True)  # the temp file this test owns
 
 
+def _gate_ci_args(text: str) -> str:
+    """run-gate.sh's ci-local args (its CI_ARGS= line), checked to be what
+    its default command runs: on one host through `make ci-local`, or as
+    tools/shard_gate.py's shards with the same args."""
+    lines = text.splitlines()
+    cmd = next(ln for ln in lines if ln.startswith("CMD="))
+    assert "$RUN_CI" in cmd, cmd
+    runs = [ln.strip() for ln in lines if ln.strip().startswith("RUN_CI=")]
+    assert any('ci-local ARGS=\\"$CI_ARGS\\"' in ln for ln in runs), runs
+    assert any("tools/shard_gate.py run" in ln and ln.endswith('-- $CI_ARGS"')
+               for ln in runs), runs
+    return next(ln for ln in lines if ln.startswith("CI_ARGS="))
+
+
 def test_gate_runner_runs_every_job_to_the_end():
     """A gate names every failure in one pass, so a red train is fixed in
     one round; RZ_GATE_FAIL_FAST=1 opts back into stopping at the first."""
     gate = ci_local.REPO_ROOT / ".claude/skills/rz-iterate/run-gate.sh"
     if not gate.is_file():
         pytest.skip("run-gate.sh is not part of this checkout")
-    cmd_line = next(line for line in gate.read_text().splitlines()
-                    if line.startswith("CMD="))
+    cmd_line = _gate_ci_args(gate.read_text())
     assert "--fail-fast" not in cmd_line, cmd_line
-    assert "ci-local ARGS=\\\"--tier $TIER ${FAIL_FAST:+$FAIL_FAST }" in cmd_line, cmd_line
+    assert 'CI_ARGS="--tier $TIER ${FAIL_FAST:+$FAIL_FAST }' in cmd_line, cmd_line
 
 
 def test_gate_runner_runs_build_all_test_all_and_bootstrap():
@@ -399,7 +412,7 @@ def test_gate_runner_runs_build_all_test_all_and_bootstrap():
     if not gate.is_file():
         pytest.skip("run-gate.sh is not part of this checkout")
     text = gate.read_text()
-    cmd_line = next(line for line in text.splitlines() if line.startswith("CMD="))
+    cmd_line = _gate_ci_args(text)
     assert "${TOOLCHAIN_JOBS}" in cmd_line, cmd_line
     # The jobs that need a compiler but not this commit's compiler suites,
     # with the toolchain job that builds it.
@@ -1952,7 +1965,7 @@ def test_gate_runner_passes_its_base():
     if not gate.is_file() or not train.is_file():
         pytest.skip("run-gate.sh is not part of this checkout")
     text = gate.read_text()
-    cmd_line = next(line for line in text.splitlines() if line.startswith("CMD="))
+    cmd_line = _gate_ci_args(text)
     assert "--diff-base $BASE" in cmd_line, cmd_line
     assert "merge-base origin/main" in text
     assert "RZ_GATE_BASE" in text
@@ -3865,3 +3878,42 @@ def test_job_costs_come_from_each_jobs_section_in_a_gate_log():
     assert shard_plan.parse_runs(log) == {"fast": 100.0}
     assert shard_plan.p50_costs({"x": log}, {"broken": 9.0, "fast": 1.0}) == \
         {"broken": 9.0, "fast": 100.0}
+
+
+# --------------------------------------------------------------------------
+# --results PATH: each selected job's verdict as JSON, the record a sharded
+# gate (tools/shard_gate.py) aggregates.  A job missing from it is a job
+# with no verdict, which the sharded gate reruns rather than passes.
+# --------------------------------------------------------------------------
+
+def _results(path):
+    data = json.loads(path.read_text())
+    assert data["format"] == ci_local.RESULTS_FORMAT
+    return data["jobs"], data["rc"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("parallel", [False, True], ids=["sequential", "parallel"])
+def test_results_name_each_selected_jobs_verdict(tmp_path, monkeypatch, parallel):
+    """A failed job, the job that needs it (never started) and a passing
+    job each get their own verdict, under both runners."""
+    _needs_jobs(tmp_path, monkeypatch, f="exit 1")
+    out = tmp_path / "results.json"
+    argv = ["--job", "left", "--job", "loner", "--results", str(out)]
+    rc = ci_local.main(argv + (["--parallel"] if parallel else []))
+    assert rc == 1
+    assert _results(out) == ({"first": "fail", "left": "not-run",
+                              "loner": "pass"}, 1)
+
+
+@pytest.mark.unit
+def test_job_verdicts_rank_failure_over_the_rest():
+    jobs = ["a", "b", "c", "d", "e"]
+    got = ci_local.job_verdicts(
+        jobs,
+        failures=["[a] Step (exit 1)", "[a] built ritz1 (the toolchain job hands it off)"],
+        setup_errors=["[b] Boot (exit 3)", "[a] Other (exit 3)"],
+        budgets=["[c] Budget (exit 6)", "[b] Budget (exit 6)"],
+        not_run=["[d] (not started: needs a, which did not pass)"])
+    assert got == {"a": "fail", "b": "setup", "c": "budget", "d": "not-run",
+                   "e": "pass"}

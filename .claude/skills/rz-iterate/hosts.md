@@ -126,6 +126,7 @@ it. No file means 7G/8G rooms and one gate slot.
 | `RZ_ROOM_MEMORY_HIGH` / `_MAX` | one room's default caps (skronks: 8G / 10G) |
 | `RZ_GATE_SLOTS`, `RZ_TRAIN_SLOTS` | gates at once; how many of those only train gates may take (below `RZ_GATE_SLOTS`) |
 | `RZ_TRAIN_DEPTH`, `RZ_TRAIN_HOSTS` | coordinator only: trains in flight (default 6); hosts a train may gate on (unquoted list) |
+| `RZ_GATE_SHARD_HOSTS` | the other hosts a train gate here shards its ci-local jobs to (`tools/shard_gate.py`; unquoted list; unset: one host). Each needs `~/.ssh/rz_hosts` entries for them, its own train slot free there, and a clone at `~/dev/ritz-lang/rz`; a host it can't reach just loses its shard, which reruns here |
 | `RZ_TEST_BUDGET_SCALE` | > 0, multiplies the ritz0 suite's CPU budget on a slow host. Never `systemctl --user set-environment` it: every unit inherits it |
 | `RZ_CPU_FACTOR` | > 0, a fixed CPU factor; measure once on an idle box with `python ../tools/cpu_calibrate.py --runs 5` from `projects/ritz/ritz0` |
 | `RZ_ROOM_ACCOUNTS` | the room's Claude account by ticket parity (`spawn.md`, "Fleet model") |
