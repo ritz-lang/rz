@@ -1,0 +1,131 @@
+# A directory's name index: the candidates it gives for a hash, as entries
+# come and go, are those a plain list of (hash, entry) pairs gives.
+
+import ritzlib.memory { Allocator }
+import ritzlib.option { Option }
+import ritzlib.rand { Rng, SplitMix64 }
+import goliath.dir_index { DirIndex, Probe, name_hash }
+import goliath.hosted { hosted_allocator }
+
+const MODEL_CAP: i64 = 600
+
+[[test_helper]]
+fn index_for(alloc: *Allocator, entries: i64) -> DirIndex
+    match DirIndex.with_room(alloc, entries)
+        Some(index) => index
+        None =>
+            assert false, "room for the index"
+            DirIndex.with_room(alloc, 0).unwrap()
+
+# How many of `index`'s candidates for `hash` are `entry`.
+fn found(index: @DirIndex, hash: u32, entry: i64) -> i64
+    var probe: Probe = index.probe(hash)
+    var n: i64 = 0
+    var more: bool = true
+    while more
+        match probe.next()
+            Some(e) =>
+                if e == entry
+                    n += 1
+            None => more = false
+    n
+
+fn candidates(index: @DirIndex, hash: u32) -> i64
+    var probe: Probe = index.probe(hash)
+    var n: i64 = 0
+    var more: bool = true
+    while more
+        match probe.next()
+            Some(_) =>
+                n += 1
+            None => more = false
+    n
+
+[[test]]
+fn test_name_hash_tells_names_apart() -> i32
+    assert name_hash("posixtest_23-1_0") != name_hash("posixtest_23-1_1"), "one byte apart"
+    assert name_hash("ab") != name_hash("ba"), "order counts"
+    assert name_hash("same") == name_hash("same"), "a name always hashes alike"
+    0
+
+[[test]]
+fn test_an_added_name_is_found_once() -> i32
+    var alloc: Allocator = hosted_allocator()
+    var index: DirIndex = index_for(@alloc, 4)
+    index.add(name_hash("a"), 0)
+    index.add(name_hash("b"), 1)
+    assert found(@index, name_hash("a"), 0) == 1, "a at 0"
+    assert found(@index, name_hash("b"), 1) == 1, "b at 1"
+    assert found(@index, name_hash("c"), 0) == 0 and found(@index, name_hash("c"), 1) == 0, "no c"
+    index.release(@alloc)
+    0
+
+[[test]]
+fn test_names_sharing_a_hash_are_all_candidates() -> i32
+    var alloc: Allocator = hosted_allocator()
+    var index: DirIndex = index_for(@alloc, 8)
+    for e in 0..5
+        index.add(7, e)
+    assert candidates(@index, 7) == 5, "every entry under the hash"
+    index.remove(7, 2)
+    assert candidates(@index, 7) == 4, "less the removed one"
+    assert found(@index, 7, 1) == 1 and found(@index, 7, 2) == 1, "renumbered"
+    assert found(@index, 7, 3) == 1, "renumbered past the gap"
+    assert found(@index, 7, 4) == 0, "the last moved down"
+    index.release(@alloc)
+    0
+
+[[test]]
+fn test_removal_renumbers_the_entries_after_it() -> i32
+    var alloc: Allocator = hosted_allocator()
+    var index: DirIndex = index_for(@alloc, 3)
+    index.add(name_hash("x"), 0)
+    index.add(name_hash("y"), 1)
+    index.add(name_hash("z"), 2)
+    index.remove(name_hash("x"), 0)
+    assert found(@index, name_hash("x"), 0) == 0, "x is gone"
+    assert found(@index, name_hash("y"), 0) == 1, "y moved to 0"
+    assert found(@index, name_hash("z"), 1) == 1, "z moved to 1"
+    index.release(@alloc)
+    0
+
+[[test]]
+fn test_an_index_fits_half_its_cells() -> i32
+    var alloc: Allocator = hosted_allocator()
+    let index: DirIndex = index_for(@alloc, 100)
+    assert index.fits(100), "the room asked for"
+    assert not index.fits(100000), "not without bound"
+    index.release(@alloc)
+    0
+
+# Adds and removals, under few hashes so runs collide and wrap, leave the
+# index giving each live entry once under its hash, as a list of the same
+# changes does.
+[[test]]
+fn test_adds_and_removals_match_a_plain_list() -> i32
+    var alloc: Allocator = hosted_allocator()
+    var index: DirIndex = index_for(@alloc, MODEL_CAP)
+    var hashes: [MODEL_CAP]u32 = [0; MODEL_CAP]
+    var live: i64 = 0
+    var rng: SplitMix64 = SplitMix64.new(1)
+    for step in 0..3000
+        let roll: u64 = rng.next_u64() >> 33
+        let removing: bool = live > 0 and (roll % 3 == 0 or live == MODEL_CAP)
+        if removing
+            let at: i64 = ((roll >> 2) % (live as u64)) as i64
+            index.remove(hashes[at], at)
+            for k in at..(live - 1)
+                hashes[k] = hashes[k + 1]
+            live -= 1
+        else
+            # Twenty hashes, some near the table's end, so runs wrap.
+            let hash: u32 = (((roll >> 2) % 20) * 53 + 1000) as u32
+            hashes[live] = hash
+            index.add(hash, live)
+            live += 1
+        if step % 97 == 0
+            for e in 0..live
+                assert found(@index, hashes[e], e) == 1, "each live entry once"
+            assert found(@index, hashes[0], live) == 0, "nothing past the last"
+    index.release(@alloc)
+    0

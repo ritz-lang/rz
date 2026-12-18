@@ -6,12 +6,10 @@ import lib.layout { U64_MAX }
 import lib.proc { NextRun, RunKind }
 import lib.memplan { TASK_CAP }
 import lib.sched {
-    Policy, Ranked, RtBudget, RunIter, RunSet, SchedParam, SchedError, next_ranked, policy_from,
+    Ask, Policy, RtBudget, RunQueues, SchedParam, SchedError, policy_from,
     RESET_ON_FORK, RR_INTERVAL_NS, RT_PERIOD_NS, RT_RUNTIME_NS,
 }
 import test.support.sched_oracle { next_ranked_dense }
-
-const PICK_CAP: i64 = 16
 
 [[test_helper]]
 fn policy(n: u64) -> Policy
@@ -36,36 +34,34 @@ fn chosen(choice: NextRun) -> i64
         NextRun.Other(n) => n
         NextRun.Idle => -2
 
-# The slots `set` lists below `top`, into `out`. Returns how many: all of
-# them when `out` has room.
-fn listed(set: @RunSet, top: i64, out: [i64]) -> i64
-    var it: RunIter = set.iter(top)
-    var n: i64 = 0
-    var more: bool = true
-    while more
-        match it.next()
-            Some(slot) =>
-                if n < out.len
-                    out[n] = slot
-                n += 1
-            None => more = false
-    n
+# The parameters that rank a task `rank`: a realtime priority above 0,
+# SCHED_OTHER at 0, SCHED_IDLE below.
+[[test_helper]]
+fn ranked_as(rank: i64) -> SchedParam
+    if rank > 0
+        return param(Policy.Fifo, rank)
+    if rank == 0
+        return SchedParam.normal()
+    param(Policy.Idle, 0)
 
-# next_ranked's choice for a table of tasks `kinds`, ranked by `ranks`, as
-# lxk asks it: over the runnable ones a RunSet lists. At most PICK_CAP tasks.
+# `queues`' choice for vCPU `cpu` in a table of `top` tasks.
+fn picked(
+    queues: @RunQueues, cpu: i64, top: i64, current: i64, yielding: bool, throttled: bool
+) -> i64
+    let ask: Ask = Ask {
+        cpu: cpu, top: top, current: current, yielding: yielding, throttled: throttled
+    }
+    chosen(queues.next(ask))
+
+# RunQueues' choice on vCPU 0 for a table of tasks `kinds`, ranked by
+# `ranks`, as lxk asks it. Ranks are -1 (idle) to 99.
 [[test_helper]]
 fn pick(kinds: [RunKind], ranks: [i64], current: i64, yielding: bool) -> i64
-    assert kinds.len <= PICK_CAP and ranks.len == kinds.len, "a small table"
-    var set: RunSet = RunSet.empty()
+    assert ranks.len == kinds.len, "a rank a task"
+    var queues: RunQueues = RunQueues.empty()
     for i in 0..kinds.len
-        set.note(i, kinds[i])
-    var slots: [PICK_CAP]i64 = [0; PICK_CAP]
-    let n: i64 = listed(@set, kinds.len, @slots)
-    var ready: [PICK_CAP]Ranked = [Ranked { slot: 0, rank: 0 }; PICK_CAP]
-    for k in 0..n
-        ready[k] = Ranked { slot: slots[k], rank: ranks[slots[k]] }
-    let listed: [Ranked] = @ready
-    chosen(next_ranked(listed[0..n], kinds.len, current, yielding))
+        queues.file(i, kinds[i], 0, @ranked_as(ranks[i]))
+    picked(@queues, 0, kinds.len, current, yielding, false)
 
 [[test]]
 fn test_policy_numbers_are_linuxs() -> i32
@@ -220,22 +216,43 @@ fn test_a_budget_saturates_rather_than_wrapping() -> i32
     0
 
 [[test]]
-fn test_run_set_yields_the_runnable_slots_in_order() -> i32
-    var set: RunSet = RunSet.empty()
-    set.note(64, RunKind.Ready)
-    set.note(3, RunKind.Running)
-    set.note(63, RunKind.Ready)
-    set.note(TASK_CAP - 1, RunKind.Ready)
-    set.note(5, RunKind.Waiting)
-    set.note(7, RunKind.Ready)
-    set.note(7, RunKind.Zombie)
-    var out: [8]i64 = [0; 8]
-    let n: i64 = listed(@set, TASK_CAP, @out)
-    assert n == 4, "Ready and Running only, each once"
-    assert out[0] == 3 and out[1] == 63 and out[2] == 64 and out[3] == TASK_CAP - 1, "in slot order"
-    assert listed(@set, 64, @out) == 2, "only below the top"
-    set.note(3, RunKind.Free)
-    assert listed(@set, TASK_CAP, @out) == 3, "a freed slot leaves"
+fn test_run_queues_count_what_each_vcpu_can_run() -> i32
+    var queues: RunQueues = RunQueues.empty()
+    let normal: SchedParam = SchedParam.normal()
+    assert not queues.any_ready() and not queues.runnable_besides(0), "empty"
+    queues.file(3, RunKind.Running, 1, @normal)
+    assert not queues.ready_on(1) and queues.runnable_besides(0), "running, not ready, on vCPU 1"
+    queues.file(5, RunKind.Ready, 1, @normal)
+    assert queues.ready_on(1) and not queues.ready_on(0) and queues.any_ready(), "ready on 1 only"
+    queues.file(5, RunKind.Ready, 0, @normal)
+    assert queues.ready_on(0) and not queues.ready_on(1), "moved to vCPU 0"
+    queues.file(5, RunKind.Waiting, 0, @normal)
+    queues.file(3, RunKind.Zombie, 1, @normal)
+    assert not queues.any_ready() and not queues.runnable_besides(0), "none left"
+    queues.file(TASK_CAP, RunKind.Ready, 0, @normal)
+    assert not queues.any_ready(), "a slot outside the table is ignored"
+    0
+
+[[test]]
+fn test_a_rank_change_refiles_the_task() -> i32
+    var queues: RunQueues = RunQueues.empty()
+    queues.file(0, RunKind.Running, 0, @SchedParam.normal())
+    queues.file(1, RunKind.Ready, 0, @SchedParam.normal())
+    assert picked(@queues, 0, 2, 0, false, false) == -1, "equals: the current stays"
+    queues.file(1, RunKind.Ready, 0, @param(Policy.RoundRobin, 5))
+    assert picked(@queues, 0, 2, 0, false, false) == 1, "raised: it preempts"
+    queues.file(1, RunKind.Ready, 0, @param(Policy.Idle, 0))
+    assert picked(@queues, 0, 2, 0, true, false) == -1, "lowered below: a yield keeps the CPU"
+    0
+
+[[test]]
+fn test_a_vcpu_runs_only_its_own_tasks() -> i32
+    var queues: RunQueues = RunQueues.empty()
+    queues.file(0, RunKind.Ready, 1, @param(Policy.Fifo, 50))
+    queues.file(1, RunKind.Ready, 0, @SchedParam.normal())
+    assert picked(@queues, 0, 2, -1, false, false) == 1, "vCPU 0 runs its normal task"
+    assert picked(@queues, 1, 2, -1, false, false) == 0, "vCPU 1 its realtime one"
+    assert picked(@queues, 2, 2, -1, false, false) == -2, "vCPU 2 none"
     0
 
 # A pseudo-random table, the same for every run: 6364136223846793005 and
@@ -251,27 +268,47 @@ fn kind_of_roll(roll: u64) -> RunKind
         3 => RunKind.Waiting
         _ => RunKind.Zombie
 
-# Over only the runnable slots, the choice is the one the plain statement
-# makes over the whole table: for every current slot, inside the table or not,
-# yielding or not.
+fn rank_of_roll(roll: u64) -> i64
+    match roll % 5
+        0 => -1
+        1 => 1
+        2 => 2
+        _ => 0
+
+# Each vCPU's choice is the one the plain statement makes over the whole
+# table, its ranks throttled or not and the other vCPU's tasks unable to
+# run: for every current slot, inside the table or not, yielding or not.
 [[test]]
-fn test_next_ranked_over_the_runnable_chooses_as_over_the_whole_table() -> i32
+fn test_run_queues_choose_as_over_the_whole_table() -> i32
     var seed: u64 = 1
     for round in 0..200
-        let count: i64 = 1 + (round % 12)
-        var kinds: [12]RunKind = [RunKind.Free; 12]
-        var ranks: [12]i64 = [0; 12]
+        let count: i64 = 1 + (round % 70)
+        var queues: RunQueues = RunQueues.empty()
+        var kinds: [70]RunKind = [RunKind.Free; 70]
+        var params: [70]SchedParam = [SchedParam.normal(); 70]
+        var cpus: [70]i64 = [0; 70]
         for i in 0..count
             seed = mix(seed)
             kinds[i] = kind_of_roll(seed >> 33)
             seed = mix(seed)
-            ranks[i] = ((seed >> 33) % 3) as i64
-        let whole: [RunKind] = @kinds
-        let all_ranks: [i64] = @ranks
-        let all: [RunKind] = whole[0..count]
-        let ranked: [i64] = all_ranks[0..count]
-        for current in -1..(count + 1)
-            for yielding in [false, true]
-                let dense: i64 = chosen(next_ranked_dense(all, ranked, current, yielding))
-                assert pick(all, ranked, current, yielding) == dense, "the same choice"
+            params[i] = ranked_as(rank_of_roll(seed >> 33))
+            cpus[i] = ((seed >> 40) % 2) as i64
+            queues.file(i, kinds[i], cpus[i], @params[i])
+        for cpu in 0..2
+            for throttled in [false, true]
+                var mine: [70]RunKind = [RunKind.Free; 70]
+                var ranks: [70]i64 = [0; 70]
+                for i in 0..count
+                    mine[i] = if cpus[i] == cpu then kinds[i] else RunKind.Waiting
+                    ranks[i] = if throttled then params[i].throttled_rank() else params[i].rank()
+                let whole: [RunKind] = @mine
+                let all_ranks: [i64] = @ranks
+                for current in -1..(count + 1)
+                    for yielding in [false, true]
+                        let table: [RunKind] = whole[0..count]
+                        let ranked: [i64] = all_ranks[0..count]
+                        let plain: NextRun = next_ranked_dense(table, ranked, current, yielding)
+                        let dense: i64 = chosen(plain)
+                        let got: i64 = picked(@queues, cpu, count, current, yielding, throttled)
+                        assert got == dense, "the same choice"
     0

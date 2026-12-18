@@ -34,7 +34,9 @@ import arch.x86_64.cpu_map {
 import arch.x86_64.idt { idt_load_current }
 import arch.x86_64.percpu { cpu_index, cpu_bringup, cpu_boot_stack_top, cpu_stack_alloc }
 import arch.x86_64.cpu_smp { smp_ap_run, smp_ap_idle }
-import arch.x86_64.lapic_timer { TimerOp, CpuTimer, counts_until, shot_counts }
+import arch.x86_64.lapic_timer {
+    TimerOp, CpuTimer, Due, counts_until, shot_counts, cycles_for, counts_left
+}
 import arch.x86_64.irq_dest {
     irq_dest_pick, irq_ext_dest_from_cpuid, ioapic_rte_hi, ioapic_rte_dest, msi_addr_lo, IRQ_DEST_NONE,
     IOAPIC_RTE_LEVEL, ioapic_rte_mode, ioapic_has_eoi_reg, ioapic_needs_directed_eoi, ioapic_eoi_value
@@ -333,6 +335,7 @@ fn lapic_timer_program(op: TimerOp)
     match op
         Keep => pass
         Periodic(initial) =>
+            note_tick_due(initial)
             lapic_write(LAPIC_TIMER_DIVIDE, LAPIC_TIMER_DIV16)
             lapic_write(LAPIC_TIMER, LAPIC_TIMER_VECTOR | LAPIC_TIMER_PERIODIC)
             lapic_write(LAPIC_TIMER_INITIAL, initial)
@@ -341,6 +344,7 @@ fn lapic_timer_program(op: TimerOp)
             lapic_write(LAPIC_TIMER, LAPIC_WATCHDOG_VECTOR)
             lapic_write(LAPIC_TIMER_INITIAL, ticks)
         TickShot(counts) =>
+            note_tick_due(counts)
             lapic_write(LAPIC_TIMER_DIVIDE, LAPIC_TIMER_DIV16)
             lapic_write(LAPIC_TIMER, LAPIC_TIMER_VECTOR)
             lapic_write(LAPIC_TIMER_INITIAL, counts)
@@ -350,6 +354,16 @@ fn lapic_timer_program(op: TimerOp)
 
 # Every CPU's timer, indexed by cpu_map index; zero is no tick, no watchdog.
 var lapic_cpu_timers: [64]CpuTimer
+
+# When each CPU's timer next fires on the tick's vector, in TSC cycles, as
+# it was programmed and as each periodic tick passes: a deadline is armed
+# from it rather than from the timer's count, which is slow to read under
+# an emulator. It runs late by a tick handler's latency, which an early shot
+# then moves the tick's phase by.
+var lapic_tick_due: [64]u64
+
+fn note_tick_due(counts: u32)
+    lapic_tick_due[cpu_index()] = rdtsc() + cycles_for(counts as u64, tsc_hz(), lapic_timer_rate_hz)
 
 # Is this the bootstrap processor? Before ap_boot_all records the BSP's APIC
 # ID every CPU is treated as the BSP (there are no APs yet).
@@ -380,13 +394,20 @@ pub fn lapic_deadline_arm(deadline: u64)
     let rate: u64 = lapic_timer_rate_hz
     let counts: u64 = shot_counts(counts_until(delta, tsc_hz(), rate), rate)
     let t: *CpuTimer = @lapic_cpu_timers[cpu_index()]
-    lapic_timer_program(t.deadline_arm(counts, lapic_read(LAPIC_TIMER_CURRENT)))
+    lapic_timer_program(t.arm_deadline(Due { at: deadline, counts: counts }, lapic_timer_current))
+
+fn lapic_timer_current() -> u32
+    counts_left(lapic_tick_due[cpu_index()], rdtsc(), tsc_hz(), lapic_timer_rate_hz)
 
 # The tick's vector fired on this CPU: true for a tick, false for an early
 # deadline shot alone. Programs what comes next. IF=0.
 pub fn lapic_tick_fired() -> bool
-    match lapic_cpu_timers[cpu_index()].tick_fired()
+    let t: *CpuTimer = @lapic_cpu_timers[cpu_index()]
+    match t.tick_fired()
         Tick(op) =>
+            match op
+                Keep => note_tick_due(t.tick_initial)
+                Periodic | OneShot | TickShot | Mask => pass
             lapic_timer_program(op)
             true
         Deadline(op) =>

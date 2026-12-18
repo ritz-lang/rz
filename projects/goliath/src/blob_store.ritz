@@ -36,6 +36,7 @@ import ritzlib.memory { Allocator }
 import ritzlib.option
 import goliath.alloc { allocator_alloc, allocator_free, allocator_bytes, allocator_free_bytes }
 import goliath.blob_id { BlobId, blob_id_eq, blob_id_zero, blob_id_compute, blob_id_copy }
+import goliath.dir_index { DirIndex }
 
 # Maximum blob size (1GB)
 pub const BLOB_MAX_SIZE: u64 = 1073741824
@@ -73,6 +74,14 @@ struct BlobEntry
     # For a free slot, the next free one (NO_SLOT ends the list)
     next_free: i32
     disk: DiskState
+    # The index of a directory blob's names, freed with the blob
+    names: Option<DirIndex>
+
+# A stored blob's bytes and its names index, as with_names finds them: good
+# until the next change to the store.
+pub struct NamedBlob
+    bytes: Span<u8>
+    names: Option<DirIndex>
 
 pub struct MemoryBlobStore
     alloc: Allocator
@@ -121,14 +130,14 @@ fn index_alloc(a: *Allocator, capacity: i32) -> *i32
         i = i + 1
     index
 
-# FNV-1a over the 32-byte id; the multiply wraps, by request (LARB R63)
+# FNV-1a over the id's first byte and its last eight: a content hash is
+# random throughout, and a counted name (counted_id) is its tag and then its
+# counter. The multiply wraps, by request (LARB R63).
 fn blob_hash(id: *BlobId) -> u64
-    var h: u64 = 14695981039346656037
-    var i: i32 = 0
-    while i < 32
-        h = h ^ ((*id).hash[i] as u64)
+    var h: u64 = (14695981039346656037 ^ (id.hash[0] as u64)) *% 1099511628211
+    for i in (BLOB_ID_SIZE - 8)..BLOB_ID_SIZE
+        h = h ^ (id.hash[i] as u64)
         h = h *% 1099511628211
-        i = i + 1
     h
 
 # The live slot holding `id`, or -1. Linear probing; an empty cell ends the
@@ -238,6 +247,7 @@ fn entries_alloc(a: *Allocator, capacity: i32) -> *BlobEntry
         (*entry).room = 0
         (*entry).next_free = NO_SLOT
         (*entry).disk = DiskState.Unsaved
+        (*entry).names = None
         i = i + 1
     entries
 
@@ -343,6 +353,7 @@ pub fn memory_store_find_probes(store: *MemoryBlobStore, id: *BlobId) -> i32
 
 fn entry_free(store: *MemoryBlobStore, entry: *BlobEntry)
     index_remove(store, @(*entry).id)
+    forget_names(store, entry)
     if not (*entry).borrowed
         allocator_free(@(*store).alloc, (*entry).bytes.ptr, (*entry).room)
     (*store).total_size = (*store).total_size - (*entry).bytes.len as u64
@@ -355,6 +366,12 @@ fn entry_free(store: *MemoryBlobStore, entry: *BlobEntry)
     (*entry).room = 0
     (*entry).disk = DiskState.Unsaved
     free_slot(store, slot_of(store, entry))
+
+fn forget_names(store: *MemoryBlobStore, entry: *BlobEntry)
+    match entry.names
+        Some(index) => index.release(@store.alloc)
+        None => pass
+    entry.names = None
 
 # The slot `entry` is
 fn slot_of(store: *MemoryBlobStore, entry: *BlobEntry) -> i32
@@ -422,6 +439,7 @@ fn put_copy(store: *MemoryBlobStore, id: *BlobId, bytes: Span<u8>, draft: bool) 
     (*slot).borrowed = false
     (*slot).draft = draft
     (*slot).disk = DiskState.Unsaved
+    (*slot).names = None
     (*store).count = (*store).count + 1
     (*store).total_size = (*store).total_size + bytes.len as u64
     index_insert(store, @(*slot).id, slot_index)
@@ -472,6 +490,7 @@ pub fn memory_store_put_borrowed(store: *MemoryBlobStore, data: *u8, size: u64) 
     (*slot).borrowed = true
     (*slot).draft = false
     (*slot).disk = DiskState.Unsaved
+    (*slot).names = None
     (*store).count = (*store).count + 1
     (*store).total_size = (*store).total_size + size
     index_insert(store, @(*slot).id, slot_index)
@@ -543,6 +562,7 @@ pub fn memory_store_free(store: *MemoryBlobStore) -> i32
         let entry: *BlobEntry = (*store).entries + i
         if (*entry).refs > 0 and not (*entry).borrowed
             allocator_free(@(*store).alloc, (*entry).bytes.ptr, (*entry).room)
+        forget_names(store, entry)
         i = i + 1
     allocator_free(@(*store).alloc, (*store).entries as *u8, entries_bytes((*store).capacity))
     if (*store).index != null
@@ -653,7 +673,8 @@ impl MemoryBlobStore
     # change where they lie. Bytes up to the old length are kept; bytes past
     # it are unset. The span is good until the next call on this store. None
     # when `id` is not a draft, has another holder, or can't grow (out of
-    # memory, or past BLOB_MAX_SIZE): the blob is then as it was.
+    # memory, or past BLOB_MAX_SIZE): the blob is then as it was. A names
+    # index (keep_names) stays: the editor keeps it true.
     pub fn edit(self: @&MemoryBlobStore, id: @BlobId, len: i64) -> Option<Span<u8>>
         let entry: *BlobEntry = store_find(self, id)
         if entry == null or not entry.draft or entry.refs != 1
@@ -674,6 +695,42 @@ impl MemoryBlobStore
         self.total_size = self.total_size - old.len as u64 + len as u64
         entry.disk = DiskState.Unsaved
         Some(entry.bytes)
+
+    # The index of the names in directory blob `id`, kept by keep_names:
+    # None when it has none or isn't stored. The index is the blob's: the
+    # caller changes its cells in step with the blob's entries and never
+    # releases it.
+    pub fn names(self: @MemoryBlobStore, id: @BlobId) -> Option<DirIndex>
+        let entry: *BlobEntry = store_find(self, id)
+        if entry == null
+            return None
+        entry.names
+
+    # Blob `id`'s bytes and the index of its names (keep_names), found once:
+    # None when it isn't stored.
+    pub fn with_names(self: @MemoryBlobStore, id: @BlobId) -> Option<NamedBlob>
+        let entry: *BlobEntry = store_find(self, id)
+        if entry == null
+            return None
+        Some(NamedBlob { bytes: entry.bytes, names: entry.names })
+
+    # Keep `index` with blob `id`, which then owns it and frees it with
+    # itself; an index it had before is freed. False, and `index` freed,
+    # when `id` isn't stored.
+    pub fn keep_names(self: @&MemoryBlobStore, id: @BlobId, index: DirIndex) -> bool
+        let entry: *BlobEntry = store_find(self, id)
+        if entry == null
+            index.release(@self.alloc)
+            return false
+        forget_names(self, entry)
+        entry.names = Some(index)
+        true
+
+    # Free the index kept with blob `id`, if it has one.
+    pub fn drop_names(self: @&MemoryBlobStore, id: @BlobId)
+        let entry: *BlobEntry = store_find(self, id)
+        if entry != null
+            forget_names(self, entry)
 
     # Diagnostics (tests): bytes memory_store_put has hashed in this
     # store's life

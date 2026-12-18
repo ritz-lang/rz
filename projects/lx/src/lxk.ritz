@@ -29,7 +29,7 @@ import lib.fd {
 import lib.sigqueue { sig_bit, Notice, SharedPending, SignalQueue }
 import lib.ptimer { Notify, TimerError, TimerEvent, TimerTable, parse_sigevent, PTIMER_CAP }
 import lib.sched {
-    Policy, Ranked, RtBudget, RunIter, RunSet, RunState, SchedParam, next_ranked, policy_from,
+    Ask, Policy, RtBudget, RunQueues, RunState, SchedParam, policy_from,
     RESET_ON_FORK,
 }
 import lib.clocks { CpuClock, WallClock, clock_ticks, cpu_clock }
@@ -291,8 +291,10 @@ var g_handler: u64
 # The running task's file table: its files owner's, in the task table.
 var g_fds: *FdTable
 var g_host_refs: HostRefs
-var g_break: GuestBreak
-var g_anon: AnonSpace
+# The running task's break and anonymous mappings: its address space's, in
+# the task table.
+var g_break: *GuestBreak
+var g_anon: *AnonSpace
 var g_stat: Stat
 var g_path: [GUEST_PATH_CAP]u8
 var g_dest: [GUEST_PATH_CAP]u8
@@ -339,13 +341,26 @@ var g_task_cap: i64
 # The tables kept for every task, in the plan's scheduler rows (carve_rows):
 # g_run[i], g_fwait[i] and the scratch rows' entries are task slot i's.
 var g_run: [RunState]
-# The slots of g_run whose kind is Ready or Running.
-var g_runnable: RunSet
+# The slots of g_run whose kind is Ready or Running, by rank and vCPU.
+var g_runq: RunQueues
 
-# Make task `slot` `kind`: every change of a task's kind is made here.
+# Every change of a task's kind, vCPU or scheduling parameters is made by
+# one of these three, which file it again in g_runq.
 fn set_kind(slot: i64, kind: RunKind)
     g_run[slot].kind = kind
-    g_runnable.note(slot, kind)
+    refile(slot)
+
+fn set_vcpu(slot: i64, cpu: i64)
+    g_run[slot].vcpu = cpu
+    refile(slot)
+
+fn set_sched(slot: i64, sched: SchedParam)
+    g_run[slot].sched = sched
+    refile(slot)
+
+fn refile(slot: i64)
+    let run: @RunState = @g_run[slot]
+    g_runq.file(slot, run.kind, run.vcpu, @run.sched)
 
 # One past the highest slot ever given a task: the per-call scans stop here.
 var g_task_top: i64
@@ -353,7 +368,6 @@ var g_fwait: [Waiter]
 # Scratch rows the futex calls, the scheduler and wait4 fill for every task.
 # Too large for a vCPU's stack; the kernel lock's holder uses them.
 var g_wake_ids: [i64]
-var g_ranked: [Ranked]
 var g_wait_rows: [WaitRow]
 var g_cpu: i64
 var g_cpu_count: i64
@@ -1623,11 +1637,15 @@ fn open_unnamed(dir_n: i64, mode: u64) -> i64
     let create: u64 = O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC
     host_open(full, create, mode)
 
+# An exclusive create (O_CREAT with O_EXCL) asks the host first: a name
+# already there is EEXIST whatever the directory allows, as on Linux, and
+# only a file the host just made is checked against its directory.
 fn host_open(n: i64, flags: u64, mode: u64) -> i64
     if (flags & O_TMPFILE) != 0
         return open_unnamed(n, mode)
+    let exclusive: bool = (flags & O_CREAT) != 0 and (flags & O_EXCL) != 0
     var made_in: Option<DirInfo> = None
-    if (flags & O_CREAT) != 0 and not host_has(n)
+    if (flags & O_CREAT) != 0 and not exclusive and not host_has(n)
         match creatable(n)
             Ok(dir) => made_in = Some(dir)
             Err(e) => return e
@@ -1644,6 +1662,10 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
     let got: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, flag_n, mode_n)
     if got < 0
         return got
+    if exclusive
+        match creatable(n)
+            Ok(dir) => made_in = Some(dir)
+            Err(e) => return unmake(@host, got, e)
     match made_in
         Some(dir) => record_created(n, dir)
         None => pass
@@ -1657,6 +1679,18 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
             if closed < 0
                 return closed
             fd_errno(fail)
+
+# Undo an exclusive create the directory refuses: close the host's `fd`,
+# remove the file it made at `host`, and answer `refused`, or the errno the
+# undoing gave.
+fn unmake(host: @PathBuf, fd: i64, refused: i64) -> i64
+    let closed: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
+    let removed: i64 = hypercall(NATIVE_UNLINK, @host.bytes[0] as i64, host.len, 0, 0)
+    if closed < 0
+        return closed
+    if removed < 0
+        return removed
+    refused
 
 # Whether the host has a file at g_path[0..n].
 fn host_has(n: i64) -> bool
@@ -2656,7 +2690,7 @@ fn linux_munmap(addr: u64, len: u64) -> i64
     let bytes: u64 = match anon_bytes(len)
         Some(size) => size
         None => return EINVAL
-    let before: AnonSpace = g_anon
+    let before: AnonSpace = *g_anon
     match g_anon.release(addr, bytes)
         Ok(_) =>
             # A cut the protection table has no row for fails the whole
@@ -2664,7 +2698,7 @@ fn linux_munmap(addr: u64, len: u64) -> i64
             match vm_prots().clear(addr, addr + bytes)
                 Ok(_) => pass
                 Err(_) =>
-                    g_anon = before
+                    *g_anon = before
                     return ENOMEM
             let _unlocked: Result<(), LockError> = vm_locks().unlock(addr, addr + bytes)
             for slot in 0..SLOT_CAP
@@ -4969,12 +5003,7 @@ fn host_waiter() -> bool
     false
 
 fn other_cpu_ready() -> bool
-    for i in 0..g_task_top
-        if g_run[i].vcpu != g_cpu
-            match g_run[i].kind
-                RunKind.Ready | RunKind.Running => return true
-                RunKind.Free | RunKind.Waiting | RunKind.Zombie => pass
-    false
+    g_runq.runnable_besides(g_cpu)
 
 fn same_group_live() -> bool
     if not task_ok(g_cur)
@@ -5142,23 +5171,6 @@ fn snapshot()
     if not task_ok(g_cur)
         return
     charge_cpu(g_cur)
-    keep_memory()
-
-# Store the running task's break and anonymous mappings with its address
-# space, where the next holder of the kernel lock reloads them. Only the
-# task's own vCPU does: one that moved away (move_on_exec) may be changing
-# them there.
-fn keep_memory()
-    if not task_ok(g_cur) or g_run[g_cur].vcpu != g_cpu
-        return
-    match g_run[g_cur].kind
-        RunKind.Free => return
-        RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie => pass
-    let vm: i64 = vm_owner(g_cur)
-    let brk: GuestBreak = g_break
-    let anon: AnonSpace = g_anon
-    g_tasks[vm].brk = brk
-    g_tasks[vm].anon = anon
 
 # This vCPU's running task goes back to the ready ones. Only a task of this
 # vCPU: its last task may be another's (one that moved at exec, or the slot
@@ -5176,11 +5188,9 @@ fn adopt(slot: i64)
         return
     let files: i64 = files_owner(slot)
     let vm: i64 = vm_owner(slot)
-    let brk: GuestBreak = g_tasks[vm].brk
-    let anon: AnonSpace = g_tasks[vm].anon
     g_fds = @g_tasks[files].fds
-    g_break = brk
-    g_anon = anon
+    g_break = @g_tasks[vm].brk
+    g_anon = @g_tasks[vm].anon
     g_cur = slot
     set_kind(slot, RunKind.Running)
     plant(slot)
@@ -5193,11 +5203,7 @@ fn anyone_waiting() -> bool
     false
 
 fn anyone_ready() -> bool
-    for i in 0..g_task_top
-        match g_run[i].kind
-            RunKind.Ready => return true
-            RunKind.Free | RunKind.Running | RunKind.Waiting | RunKind.Zombie => pass
-    false
+    g_runq.any_ready()
 
 # Whether a task other than `slot` runs or can.
 fn lives_besides(slot: i64) -> bool
@@ -5305,9 +5311,6 @@ fn park_halt(why: u64) -> i64
 fn leave_task_tables()
     write_cr3(PT_GPA)
 
-fn rank_of(run: @RunState, throttled: bool) -> i64
-    if throttled then run.sched.throttled_rank() else run.sched.rank()
-
 fn schedule()
     var yield_once: bool = g_handed
     g_handed = false
@@ -5319,18 +5322,10 @@ fn schedule()
         if task_ok(g_cur)
             sample_cpu()
         let throttled: bool = g_cpus[g_cpu].rt_budget.throttled(now_ns(CLOCK_MONOTONIC))
-        var runnable: RunIter = g_runnable.iter(g_task_top)
-        var mine: i64 = 0
-        var more: bool = true
-        while more
-            match runnable.next()
-                Some(slot) =>
-                    let run: @RunState = @g_run[slot]
-                    if run.vcpu == g_cpu
-                        g_ranked[mine] = Ranked { slot: slot, rank: rank_of(run, throttled) }
-                        mine += 1
-                None => more = false
-        let choice: NextRun = next_ranked(g_ranked[0..mine], g_task_top, g_cur, yield_once)
+        let ask: Ask = Ask {
+            cpu: g_cpu, top: g_task_top, current: g_cur, yielding: yield_once, throttled: throttled
+        }
+        let choice: NextRun = g_runq.next(ask)
         yield_once = false
         match choice
             NextRun.Same =>
@@ -6281,7 +6276,7 @@ fn free_thread(slot: i64)
     g_tasks[slot].stopped = false
     g_tasks[slot].unwaited = false
     g_run[slot].sleep_until = 0
-    g_run[slot].vcpu = 0
+    set_vcpu(slot, 0)
 
 fn alloc_task() -> i64
     reap_unwaited()
@@ -6403,8 +6398,8 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     g_host_refs.hold_table(g_fds)
     hold_socks(g_fds)
     hold_objects(g_fds)
-    let brk: GuestBreak = g_break
-    let anon: AnonSpace = g_anon
+    let brk: GuestBreak = *g_break
+    let anon: AnonSpace = *g_anon
     let parent: i64 = self_pid()
     let pgid: i64 = g_tasks[g_cur].pgid
     let sid: i64 = g_tasks[g_cur].sid
@@ -6419,7 +6414,7 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     g_tasks[child].files = child
     g_tasks[child].sighand = child
     g_tasks[child].vm = child
-    g_run[child].vcpu = process_vcpu(how)
+    set_vcpu(child, process_vcpu(how))
     g_tasks[child].retry = false
     g_tasks[child].stopped = false
     g_tasks[child].unwaited = false
@@ -6496,7 +6491,7 @@ fn release_task(idx: i64) -> i64
     g_tasks[idx].files = 0
     g_tasks[idx].sighand = 0
     g_tasks[idx].vm = 0
-    g_run[idx].vcpu = 0
+    set_vcpu(idx, 0)
     g_tasks[idx].cr3 = 0
     pid
 
@@ -6831,8 +6826,8 @@ fn commit_image(image: Image, store: [u8], lens: [i64], argc: i64, path_n: i64, 
     if task_ok(g_cur)
         g_tasks[g_tasks[g_cur].vm].locks = LockSet.empty()
         g_tasks[g_tasks[g_cur].vm].prots = ProtMap.empty()
-    g_break = GuestBreak.start(pair_brk, USER_HI)
-    g_anon = g_plan.anon_space()
+    *g_break = GuestBreak.start(pair_brk, USER_HI)
+    *g_anon = g_plan.anon_space()
     clear_handlers()
     if task_ok(g_cur)
         g_tasks[g_cur].persona.name_from_path(bytes_view(@g_exe, g_exe_len))
@@ -6848,10 +6843,7 @@ fn commit_image(image: Image, store: [u8], lens: [i64], argc: i64, path_n: i64, 
 fn move_on_exec()
     if not concurrent() or not task_ok(g_cur)
         return
-    # The new image's break and mappings are this vCPU's working copy: keep
-    # them before the task leaves, as only its own vCPU keeps them after.
-    keep_memory()
-    g_run[g_cur].vcpu = next_process_vcpu()
+    set_vcpu(g_cur, next_process_vcpu())
     set_kind(g_cur, RunKind.Ready)
     # This vCPU gives the task up, as a yield does: finish must not mark it
     # Running here again, where it no longer runs.
@@ -7110,7 +7102,7 @@ fn boot_task(elf_len: u64)
     g_fg = 1
     g_elf_len = elf_len
     set_kind(0, RunKind.Running)
-    g_run[0].sched = SchedParam.normal()
+    set_sched(0, SchedParam.normal())
     g_tasks[0].limits = Limits.defaults(FD_SLOTS, STACK_LIMIT)
     g_tasks[0].locks = LockSet.empty()
     g_tasks[0].prots = ProtMap.empty()
@@ -7138,7 +7130,7 @@ fn boot_task(elf_len: u64)
     g_tasks[0].files = 0
     g_tasks[0].sighand = 0
     g_tasks[0].vm = 0
-    g_run[0].vcpu = 0
+    set_vcpu(0, 0)
     g_tasks[0].cr3 = PT_GPA
     g_tasks[0].regs = fresh_regs()
     put_simd(@g_tasks[0].regs)
@@ -7146,10 +7138,6 @@ fn boot_task(elf_len: u64)
     g_tasks[0].creds = Creds.of(SESSION_UID as u32, SESSION_UID as u32)
     g_tasks[0].persona = Persona.new()
     g_tasks[0].persona.name_from_path(bytes_view(@g_exe, g_exe_len))
-    let brk: GuestBreak = g_break
-    g_tasks[0].brk = brk
-    let anon: AnonSpace = g_anon
-    g_tasks[0].anon = anon
     termios_init()
     note_span(USER_LO, USER_HI)
     note_span(STACK_LO, STACK_HI)
@@ -7355,14 +7343,13 @@ fn lock_kernel()
         let files: i64 = files_owner(g_cur)
         let vm: i64 = vm_owner(g_cur)
         g_fds = @g_tasks[files].fds
-        g_break = g_tasks[vm].brk
-        g_anon = g_tasks[vm].anon
+        g_break = @g_tasks[vm].brk
+        g_anon = @g_tasks[vm].anon
 
 # Keep this vCPU's task and its memory state, bring in every other vCPU
 # that now has a task to run, then drop the kernel lock.
 fn unlock_kernel()
     store_u64(cpu_page() + PC_CUR, g_cur as u64)
-    keep_memory()
     if concurrent()
         wake_vcpus()
     atomic_store(@g_kernel_lock, 0)
@@ -7405,19 +7392,9 @@ fn ready_here() -> bool
         return ready_on(g_cpu)
     anyone_ready()
 
-# True when vCPU `cpu` has a task ready to run. Every unlock asks, so it
-# visits only the runnable tasks.
+# True when vCPU `cpu` has a task ready to run.
 fn ready_on(cpu: i64) -> bool
-    var runnable: RunIter = g_runnable.iter(g_task_top)
-    loop
-        match runnable.next()
-            Some(slot) =>
-                let run: @RunState = @g_run[slot]
-                if run.vcpu == cpu
-                    match run.kind
-                        RunKind.Ready => return true
-                        RunKind.Free | RunKind.Running | RunKind.Waiting | RunKind.Zombie => pass
-            None => return false
+    g_runq.ready_on(cpu)
 
 # Nothing to run here while another vCPU works: sleep in VmIdle, without
 # the lock, until a vCPU that readies a task here sends the IPI. The flag is
@@ -7663,7 +7640,7 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             g_tasks[child].files = files
             g_tasks[child].sighand = sighand_of(g_cur)
             g_tasks[child].vm = g_tasks[g_cur].vm
-            g_run[child].vcpu = thread_vcpu()
+            set_vcpu(child, thread_vcpu())
             g_tasks[child].retry = false
             g_tasks[child].stopped = false
             g_tasks[child].unwaited = false
@@ -7672,8 +7649,8 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             g_tasks[child].status = 0
             g_tasks[child].cr3 = g_tasks[g_cur].cr3
             g_tasks[child].fs_base = fs
-            g_tasks[child].brk = g_break
-            g_tasks[child].anon = g_anon
+            g_tasks[child].brk = *g_break
+            g_tasks[child].anon = *g_anon
             g_tasks[child].regs = regs
             g_tasks[child].cwd = g_tasks[g_cur].cwd
             copy_handlers(child, g_cur)
@@ -7758,7 +7735,7 @@ fn read_priority(va: u64) -> Result<i64, i64>
 fn apply_sched(target: i64, want: SchedParam) -> i64
     if not sched_permitted(target, @want)
         return EPERM
-    g_run[target].sched = want
+    set_sched(target, want)
     0
 
 # sched_setparam, sched_getparam, sched_setscheduler, sched_getscheduler,
@@ -10214,7 +10191,7 @@ fn hold_objects(table: @FdTable)
 # The new task's ids and prctl state come from `parent`. The parent-death
 # signal is the parent's own and is not inherited.
 fn inherit(child: i64, parent: i64)
-    g_run[child].sched = g_run[parent].sched.after_fork()
+    set_sched(child, g_run[parent].sched.after_fork())
     g_tasks[child].limits = g_tasks[parent].limits
     g_tasks[child].affinity = g_tasks[parent].affinity
     g_tasks[child].locks = LockSet.empty()
@@ -12811,8 +12788,6 @@ fn carve_rows(gpa: u64, tasks: i64)
     at += (tasks as u64) * (sizeof(Waiter) as u64)
     g_wait_rows = span_from_ptr<WaitRow>(at as *WaitRow, tasks)
     at += (tasks as u64) * (sizeof(WaitRow) as u64)
-    g_ranked = span_from_ptr<Ranked>(at as *Ranked, tasks)
-    at += (tasks as u64) * (sizeof(Ranked) as u64)
     g_wake_ids = span_from_ptr<i64>(at as *i64, tasks)
 
 # The setup's binds into g_binds. False when one does not read or fit.
@@ -12892,8 +12867,10 @@ fn boot_guest() -> i64
     match tables.map_span(STACK_LO, STACK_HI - STACK_LO, true)
         Ok(_) => pass
         Err(_) => return stop()
-    g_break = GuestBreak.start(pair_brk, USER_HI)
-    g_anon = g_plan.anon_space()
+    g_break = @g_tasks[0].brk
+    g_anon = @g_tasks[0].anon
+    *g_break = GuestBreak.start(pair_brk, USER_HI)
+    *g_anon = g_plan.anon_space()
     g_fds = @g_tasks[0].fds
     match g_fds.reset_stdio()
         Ok(_) => pass

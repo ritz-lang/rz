@@ -6,8 +6,8 @@
 # may take 950 ms of each second on a CPU: past that they are throttled,
 # ranked below every other, until the period renews. Among equals a yield,
 # or the end of a sliced task's turn, passes the CPU to the next one in
-# table order. A RunSet keeps which tasks can run, so choosing among a
-# thousand mostly sleeping ones visits only those.
+# table order. RunQueues files the tasks that can run by rank and vCPU, so
+# choosing among a thousand reads a few words, not every one of them.
 
 import ritzlib.int_ops { checked_add }
 import ritzlib.option { Option }
@@ -15,7 +15,7 @@ import ritzlib.result { Result }
 
 import lib.layout { U64_MAX }
 import lib.memplan { TASK_CAP }
-import lib.proc { NextRun, RunKind }
+import lib.proc { CPU_LIMIT, NextRun, RunKind }
 
 # sched_setscheduler's flag: the child of a fork runs under the normal policy.
 pub const RESET_ON_FORK: u64 = 0x40000000
@@ -24,6 +24,7 @@ pub const RR_INTERVAL_NS: u64 = 100000000
 
 const RT_PRIORITY_MIN: i64 = 1
 const RT_PRIORITY_MAX: i64 = 99
+const NORMAL_RANK: i64 = 0
 const IDLE_RANK: i64 = -1
 # How far a throttled realtime task drops: below every other rank, its
 # priority order kept.
@@ -98,7 +99,7 @@ impl SchedParam
     pub fn rank(self: @SchedParam) -> i64
         match self.policy
             Fifo | RoundRobin => self.priority
-            Normal | Batch => 0
+            Normal | Batch => NORMAL_RANK
             Idle => IDLE_RANK
 
     # The rank while realtime tasks are throttled: a realtime task's is
@@ -162,49 +163,191 @@ fn runnable(kind: RunKind) -> bool
 
 const BITS: i64 = 64
 const RUN_WORDS: i64 = (TASK_CAP + BITS - 1) / BITS
+const ALL_BITS: u64 = 0xFFFFFFFFFFFFFFFF
 
-# Which task slots can run (are Ready or Running), a bit a slot.
-pub struct RunSet
+# The bits of a word from bit `from` up.
+fn bits_from(from: i64) -> u64
+    ALL_BITS << (from as u64)
+
+# The bits of a word up to and including bit `to`.
+fn bits_through(to: i64) -> u64
+    if to >= BITS - 1 then ALL_BITS else ((1 as u64) << ((to + 1) as u64)) - 1
+
+# The highest bit set in `word`, which is not 0.
+fn highest_bit(word: u64) -> i64
+    BITS - 1 - (word.clz() as i64)
+
+# A set of task slots, a bit a slot.
+struct RunSet
     words: [RUN_WORDS]u64
 
 impl RunSet
-    pub fn empty() -> RunSet
+    fn empty() -> RunSet
         RunSet { words: [0; RUN_WORDS] }
 
-    # Task `slot` is now `kind`. A slot outside the table is ignored.
-    pub fn note(self: @&RunSet, slot: i64, kind: RunKind)
+    fn add(self: @&RunSet, slot: i64)
+        self.words[slot / BITS] = self.words[slot / BITS] | ((1 as u64) << ((slot % BITS) as u64))
+
+    fn remove(self: @&RunSet, slot: i64)
+        self.words[slot / BITS] = self.words[slot / BITS] & ~((1 as u64) << ((slot % BITS) as u64))
+
+# The rank levels: IDLE_RANK, the normal rank 0, and the realtime
+# priorities, each a level from 0 up.
+const LEVELS: i64 = RT_PRIORITY_MAX - IDLE_RANK + 1
+const LEVEL_WORDS: i64 = (LEVELS + BITS - 1) / BITS
+const NOT_FILED: u8 = 0
+
+fn level_of(rank: i64) -> i64
+    rank - IDLE_RANK
+
+# Where a runnable slot is filed: its vCPU and level, and whether it is
+# Ready rather than Running. All zeros for a slot that can't run.
+struct Filing
+    place: u8               # its vCPU + 1, or NOT_FILED
+    level: u8
+    ready: bool
+
+# What a vCPU asks RunQueues.next.
+pub struct Ask
+    cpu: i64                # the vCPU choosing
+    top: i64                # one past the highest task slot in use
+    current: i64            # the task it ran last
+    yielding: bool          # that task gives way to its equals
+    throttled: bool         # the vCPU's realtime tasks are past their share
+
+# The slots that can run (are Ready or Running), filed by the level of their
+# rank and the vCPU that runs them, for lxk's scheduler to choose from. All
+# zeros is empty, as lxk's zeroed global starts.
+pub struct RunQueues
+    at_level: [LEVELS]RunSet
+    on_cpu: [CPU_LIMIT]RunSet
+    levels: [CPU_LIMIT * LEVEL_WORDS]u64    # a vCPU's levels with a slot filed
+    counts: [CPU_LIMIT * LEVELS]i32         # slots filed at a vCPU's level
+    filed: [CPU_LIMIT]i64                   # slots filed on a vCPU
+    ready: [CPU_LIMIT]i64                   # those of them Ready
+    filing: [TASK_CAP]Filing
+
+impl RunQueues
+    pub fn empty() -> RunQueues
+        RunQueues {
+            at_level: [RunSet.empty(); LEVELS],
+            on_cpu: [RunSet.empty(); CPU_LIMIT],
+            levels: [0; CPU_LIMIT * LEVEL_WORDS],
+            counts: [0; CPU_LIMIT * LEVELS],
+            filed: [0; CPU_LIMIT],
+            ready: [0; CPU_LIMIT],
+            filing: [Filing { place: NOT_FILED, level: 0, ready: false }; TASK_CAP]
+        }
+
+    # Task `slot` is `kind`, runs on vCPU `cpu` and is ranked by `sched`:
+    # told after every change to one of them. A slot outside the table is
+    # ignored, and one on a vCPU outside CPU_LIMIT can't run.
+    pub fn file(self: @&RunQueues, slot: i64, kind: RunKind, cpu: i64, sched: @SchedParam)
         if slot < 0 or slot >= TASK_CAP
             return
-        let w: i64 = slot / BITS
-        let bit: u64 = (1 as u64) << ((slot % BITS) as u64)
-        if runnable(kind)
-            self.words[w] = self.words[w] | bit
-        else
-            self.words[w] = self.words[w] & ~bit
+        self.unfile(slot)
+        if not runnable(kind) or cpu < 0 or cpu >= CPU_LIMIT
+            return
+        let level: i64 = level_of(sched.rank())
+        let ready: bool = kind == RunKind.Ready
+        self.at_level[level].add(slot)
+        self.on_cpu[cpu].add(slot)
+        let at: i64 = cpu * LEVELS + level
+        if self.counts[at] == 0
+            let w: i64 = cpu * LEVEL_WORDS + level / BITS
+            self.levels[w] = self.levels[w] | ((1 as u64) << ((level % BITS) as u64))
+        self.counts[at] += 1
+        self.filed[cpu] += 1
+        if ready
+            self.ready[cpu] += 1
+        self.filing[slot] = Filing { place: (cpu + 1) as u8, level: level as u8, ready: ready }
 
-    # The runnable slots below `top`, in increasing order.
-    pub fn iter(self: @RunSet, top: i64) -> RunIter
-        let end: i64 = if top < TASK_CAP then top else TASK_CAP
-        RunIter { words: self.words, slot: 0, end: end }
+    fn unfile(self: @&RunQueues, slot: i64)
+        let was: Filing = self.filing[slot]
+        if was.place == NOT_FILED
+            return
+        let cpu: i64 = (was.place as i64) - 1
+        let level: i64 = was.level as i64
+        self.at_level[level].remove(slot)
+        self.on_cpu[cpu].remove(slot)
+        let at: i64 = cpu * LEVELS + level
+        self.counts[at] -= 1
+        if self.counts[at] == 0
+            let w: i64 = cpu * LEVEL_WORDS + level / BITS
+            self.levels[w] = self.levels[w] & ~((1 as u64) << ((level % BITS) as u64))
+        self.filed[cpu] -= 1
+        if was.ready
+            self.ready[cpu] -= 1
+        self.filing[slot] = Filing { place: NOT_FILED, level: 0, ready: false }
 
-# The slots of a RunSet as it was when the iterator was made.
-pub struct RunIter
-    words: [RUN_WORDS]u64
-    slot: i64                   # the next slot to look at
-    end: i64
+    # Whether vCPU `cpu` has a Ready task.
+    pub fn ready_on(self: @RunQueues, cpu: i64) -> bool
+        cpu >= 0 and cpu < CPU_LIMIT and self.ready[cpu] > 0
 
-impl RunIter
-    pub fn next(self: @&RunIter) -> Option<i64>
-        while self.slot < self.end
-            let w: i64 = self.slot / BITS
-            let rest: u64 = self.words[w] >> ((self.slot % BITS) as u64)
-            if rest == 0
-                self.slot = (w + 1) * BITS
-            else
-                let at: i64 = self.slot
-                self.slot += 1
-                if (rest & 1) == 1
-                    return Some(at)
+    # Whether any vCPU has a Ready task.
+    pub fn any_ready(self: @RunQueues) -> bool
+        for cpu in 0..CPU_LIMIT
+            if self.ready[cpu] > 0
+                return true
+        false
+
+    # Whether a vCPU other than `cpu` has a task that can run.
+    pub fn runnable_besides(self: @RunQueues, cpu: i64) -> bool
+        for other in 0..CPU_LIMIT
+            if other != cpu and self.filed[other] > 0
+                return true
+        false
+
+    # The task `ask.cpu` runs next: the highest-ranked one it can run, the
+    # realtime ones ranked below the rest while `ask.throttled`. The current
+    # task stays unless one outranks it; yielding, it goes behind its
+    # equals: the first of its rank after it, in table order and wrapping,
+    # runs instead. Idle when the vCPU has none to run.
+    pub fn next(self: @RunQueues, ask: Ask) -> NextRun
+        let cpu: i64 = ask.cpu
+        let current: i64 = ask.current
+        if cpu < 0 or cpu >= CPU_LIMIT or self.filed[cpu] == 0
+            return NextRun.Idle
+        let best: i64 = self.best_level(cpu, ask.throttled)
+        let here: bool = current >= 0 and current < TASK_CAP and self.files_at(current, cpu, best)
+        if here and not ask.yielding
+            return NextRun.Same
+        let start: i64 = if current >= 0 and current < ask.top then current else 0
+        match self.after(best, cpu, start)
+            Some(slot) => if slot == current then NextRun.Same else NextRun.Other(slot)
+            None => unreachable("a vCPU's best level has a slot filed on it")
+
+    fn files_at(self: @RunQueues, slot: i64, cpu: i64, level: i64) -> bool
+        let at: Filing = self.filing[slot]
+        at.place as i64 == cpu + 1 and at.level as i64 == level
+
+    fn best_level(self: @RunQueues, cpu: i64, throttled: bool) -> i64
+        let base: i64 = cpu * LEVEL_WORDS
+        if throttled
+            let unthrottled: u64 = self.levels[base] & bits_through(level_of(NORMAL_RANK))
+            if unthrottled != 0
+                return highest_bit(unthrottled)
+        var w: i64 = LEVEL_WORDS - 1
+        while w > 0 and self.levels[base + w] == 0
+            w -= 1
+        w * BITS + highest_bit(self.levels[base + w])
+
+    # The first slot of level `level` on vCPU `cpu` after `start`, in table
+    # order and wrapping, `start` itself last; None when there is none.
+    fn after(self: @RunQueues, level: i64, cpu: i64, start: i64) -> Option<i64>
+        let first: i64 = start + 1
+        for w in (first / BITS)..RUN_WORDS
+            var bits: u64 = self.at_level[level].words[w] & self.on_cpu[cpu].words[w]
+            if w == first / BITS
+                bits = bits & bits_from(first % BITS)
+            if bits != 0
+                return Some(w * BITS + (bits.ctz() as i64))
+        for w in 0..(start / BITS + 1)
+            var bits: u64 = self.at_level[level].words[w] & self.on_cpu[cpu].words[w]
+            if w == start / BITS
+                bits = bits & bits_through(start % BITS)
+            if bits != 0
+                return Some(w * BITS + (bits.ctz() as i64))
         None
 
 # What the scheduler reads of a task on every pass over them all, kept
@@ -215,41 +358,3 @@ pub struct RunState
     vcpu: i64
     sleep_until: u64        # the monotonic time a sleep ends; 0 when none
     sched: SchedParam       # policy and static priority
-
-# A runnable task slot and the rank it runs at.
-pub struct Ranked
-    slot: i64
-    rank: i64
-
-# The task to run among the runnable ones of a table of `top` tasks,
-# `ready`, in increasing slot order. The current task stays unless a ready
-# task outranks it. With `yielding` it goes behind its equals: the first
-# ready one of its rank after it, in table order and wrapping, runs
-# instead. Idle when nobody is runnable.
-pub fn next_ranked(ready: [Ranked], top: i64, current: i64, yielding: bool) -> NextRun
-    let count: i64 = ready.len
-    if count == 0
-        return NextRun.Idle
-    var best_rank: i64 = ready[0].rank
-    var at: i64 = -1
-    for k in 0..count
-        if ready[k].rank > best_rank
-            best_rank = ready[k].rank
-        if ready[k].slot == current
-            at = k
-    if at >= 0 and ready[at].rank == best_rank
-        if not yielding
-            return NextRun.Same
-        for step in 1..count
-            let k: i64 = (at + step) % count
-            if ready[k].rank == best_rank
-                return NextRun.Other(ready[k].slot)
-        return NextRun.Same
-    let start: i64 = if current >= 0 and current < top then current else 0
-    for k in 0..count
-        if ready[k].slot > start and ready[k].rank == best_rank
-            return NextRun.Other(ready[k].slot)
-    for k in 0..count
-        if ready[k].rank == best_rank
-            return NextRun.Other(ready[k].slot)
-    unreachable("best_rank is the rank of a runnable slot")

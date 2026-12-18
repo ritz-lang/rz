@@ -17,7 +17,10 @@
 #   su to uid 1000: cat, chown     the session user (lxk's /etc/passwd has
 #                                  root and the session's accounts) may not
 #                                  read /etc/shadow or chown /etc/motd
-#   chown 70:70 /etc/motd          the island's root may
+#   su to uid 1000: set -C; : >    an exclusive create is refused in /etc,
+#                                  leaving no file, and owned by the user in
+#                                  /tmp
+#   chown 70:70 /etc/motd         the island's root may
 #   ls -a /, cat /.lx-owners       the table is out of the guest's sight
 #   exit                           back at `rzsh> `
 #   linux stat /etc/motd           the next container sees 70:70; rzsh's
@@ -134,6 +137,15 @@ ss.SESSION = [
      and not any(line.startswith("root:") for line in ls), ALPINE),
     (SESSION_USER + ' -c "chown 1000 /etc/motd"', "nor give itself root's file",
      lambda ls: any("Operation not permitted" in line for line in ls), ALPINE),
+    # Under noclobber ash creates with O_CREAT|O_EXCL.
+    (SESSION_USER + ' -c "set -C; : > /etc/excl"; ls /etc/excl',
+     "nor create a file exclusively in root's /etc, which keeps no file of it",
+     lambda ls: any("Permission denied" in line for line in ls)
+     and any("No such file" in line for line in ls), ALPINE),
+    (SESSION_USER + ' -c "set -C; : > /tmp/excl; stat -c excl=%u /tmp/excl"',
+     "an exclusive create in /tmp is the session user's file",
+     lambda ls: any(line.startswith("excl=") and line[5:].isdigit() and int(line[5:]) >= 1000
+                    for line in ls), ALPINE),
     ("chown 70:70 /etc/motd", "root may",
      lambda ls: not any("chown:" in line for line in ls), ALPINE),
     ("ls -a / | grep -c lx-owners", "the owner table is not listed in the guest's root",
