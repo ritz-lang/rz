@@ -801,7 +801,7 @@ fn own_emit_tagged_glue(s: *EmitterState, ptr: i32, name: StrView)
         v += 1
 
 # A user enum: its tag is the variant's index; the payload's fields sit in
-# the payload bytes as variant_payload_size_align lays them out.
+# the payload bytes as variant_payload_layout lays them out.
 fn own_emit_enum_glue(s: *EmitterState, ptr: i32, name: StrView, ei: i32)
     var vi: i32 = 0
     while vi < enum_variant_count(s.sym.mono.pctx, ei)
@@ -811,14 +811,8 @@ fn own_emit_enum_glue(s: *EmitterState, ptr: i32, name: StrView, ei: i32)
             var offset: i64 = 0
             var f: *StructField = fields
             while f != null
-                var falign: i64 = 8
-                var fsize: i64 = 8
-                if f.field_type == TypeKind.Array
-                    fsize = field_array_size_align(s, f, @falign)
-                else
-                    fsize = elem_size_align(s, f.field_type, own_field_type(f), @falign)
-                if falign < 1
-                    falign = 1
+                let fl: TypeLayout = field_layout(s, f, own_field_type(f))
+                let falign: i64 = if fl.align < 1 then 1 else fl.align
                 let rem: i64 = offset % falign
                 if rem != 0
                     offset = offset + (falign - rem)
@@ -828,7 +822,7 @@ fn own_emit_enum_glue(s: *EmitterState, ptr: i32, name: StrView, ei: i32)
                         fp = next_reg(s)
                         format_into(s, "  %.{fp} = getelementptr i8, ptr %.{case.payload}, i64 {offset}\n")
                     own_emit_field_glue(s, fp, f)
-                offset = offset + fsize
+                offset = offset + fl.size
                 f = f.next
             own_if_close(s, case.next)
         vi += 1
@@ -2195,23 +2189,27 @@ fn own_emit_binding_type(s: *EmitterState, b: *OwnBinding)
         return
     emit_llvm_type_struct(s, TypeKind.Struct, own_binding_type(b))
 
+# x's old value, copied aside before `x = v` (or `x.f = v`) for
+# own_assign_end to drop.
+pub struct OwnOldValue
+    h: *OwnBinding              # a copy of x's binding; old_field set for a field store
+    slot: i32                   # the register of the copy's slot
+    flag: i32                   # the i1 saying whether x owned it
+
 # Before `x = v` is emitted: copy x's old value aside with its flag (and
 # its moved-field mask), so it can be dropped once v (which may still read
-# x) has been stored.  Returns a handle for own_assign_end (a copy of x's
-# binding, freed there), or null when x is not an owned binding.
-pub fn own_assign_begin(s: *EmitterState, stmt: *Stmt, out_old: *i32, out_flag: *i32) -> *OwnBinding
-    *out_old = 0
-    *out_flag = 0
+# x) has been stored.  None when x is not an owned binding.
+pub fn own_assign_begin(s: *EmitterState, stmt: *Stmt) -> Option<OwnOldValue>
     let o: *OwnState = s.own
     if o.fa_cond != 0
         let cond: i32 = o.fa_cond
         o.fa_cond = 0
-        return own_field_store_begin(s, stmt, cond, out_old, out_flag)
+        return own_field_store_begin(s, stmt, cond)
     if (o.live.len() as i32) == 0
-        return null
+        return None
     let b: *OwnBinding = own_assign_target(s, stmt)
     if b == null
-        return null
+        return None
     let f: i32 = own_load_flag(s, b)
     let m: i32 = own_load_mask(s, b)
     let tmp: i32 = entry_alloca_begin(s)
@@ -2230,13 +2228,11 @@ pub fn own_assign_begin(s: *EmitterState, stmt: *Stmt, out_old: *i32, out_flag: 
     else
         emit_struct_load_or_defer(s, TypeKind.Struct, v, own_binding_type(b), b.slot, no_name())
         emit_struct_store_or_copy(s, TypeKind.Struct, own_binding_type(b), v, tmp)
-    *out_old = tmp
-    *out_flag = f
     let h: *OwnBinding = emit_new<OwnBinding>()
     *h = *b
     h.aux = m
     h.old_field = null
-    h
+    Some(OwnOldValue { h: h, slot: tmp, flag: f })
 
 # A struct field in memory: the register holding a pointer to it, and the field.
 struct OwnFieldAt
@@ -2281,9 +2277,9 @@ fn own_place_ptr(s: *EmitterState, e: *Expr) -> Option<OwnPlace>
     Some(OwnPlace { ptr: at.ptr, fld: at.fld, b: up.b })
 
 # before the field store `x.f... = v` (own_stmt_moves found
-# x owns its old value on the i1 `cond`): copy the old value aside.  The
-# handle (x's binding, with old_field set) is for own_assign_end.
-fn own_field_store_begin(s: *EmitterState, stmt: *Stmt, cond: i32, out_old: *i32, out_flag: *i32) -> *OwnBinding
+# x owns its old value on the i1 `cond`): copy the old value aside, x's
+# binding with old_field set.
+fn own_field_store_begin(s: *EmitterState, stmt: *Stmt, cond: i32) -> Option<OwnOldValue>
     var f: *StructField = null
     var b: *OwnBinding = null
     var ptr: i32 = 0
@@ -2291,7 +2287,7 @@ fn own_field_store_begin(s: *EmitterState, stmt: *Stmt, cond: i32, out_old: *i32
         StmtKind.LocalFieldAssign =>
             b = own_lookup(s, stmt.var_name)
             if b == null or b.count > 0
-                return null
+                return None
             let fname: StrView = stmt.assign_target
             match own_field_ptr(s, b.slot, own_binding_type(b), fname)
                 Some(at) =>
@@ -2307,7 +2303,7 @@ fn own_field_store_begin(s: *EmitterState, stmt: *Stmt, cond: i32, out_old: *i32
                 None => pass
         _ => pass   # own_stmt_moves sets fa_cond for these two only
     if ptr == 0 or f == null or b == null
-        return null
+        return None
     let tmp: i32 = entry_alloca_begin(s)
     emit_field_llvm_type(s, f)
     format_into(s, "\n")
@@ -2323,21 +2319,22 @@ fn own_field_store_begin(s: *EmitterState, stmt: *Stmt, cond: i32, out_old: *i32
     else
         emit_struct_load_or_defer(s, TypeKind.Struct, v, own_field_type(f), ptr, no_name())
         emit_struct_store_or_copy(s, TypeKind.Struct, own_field_type(f), v, tmp)
-    *out_old = tmp
-    *out_flag = cond
     let h: *OwnBinding = emit_new<OwnBinding>()
     *h = *b
     let o: *OwnState = s.own
     h.old_field = f
     h.old_path = o.fa_path
     h.aux = o.fa_mask
-    h
+    Some(OwnOldValue { h: h, slot: tmp, flag: cond })
 
 # After the field store: drop the old value copied aside, if x owned it, and
 # clear the stored path's moved bits.  Not before now: a `?` in the value
 # leaves with the path still moved.  And whatever the check saw: a later move
 # can reach this store round a loop.
-fn own_field_store_end(s: *EmitterState, h: *OwnBinding, old: i32, cond: i32)
+fn own_field_store_end(s: *EmitterState, old_value: OwnOldValue)
+    let h: *OwnBinding = old_value.h
+    let old: i32 = old_value.slot
+    let cond: i32 = old_value.flag
     let saved: i32 = last_expr_here(s)
     let next: i32 = own_if_open(s, cond)
     if h.old_path >= 0 and h.aux != 0 and own_has_parts(h, h.old_path)
@@ -2351,13 +2348,12 @@ fn own_field_store_end(s: *EmitterState, h: *OwnBinding, old: i32, cond: i32)
         set_last_expr(s, saved)
 
 # After `x = v` is emitted: x owns v; drop the old value if x owned one.
-# `h` is own_assign_begin's handle; x is looked up again by its storage, as
+# `old_value` is own_assign_begin's; x is looked up again by its storage, as
 # emitting v may have moved the live list.
-pub fn own_assign_end(s: *EmitterState, h: *OwnBinding, old: i32, old_flag: i32)
-    if h == null
-        return
+pub fn own_assign_end(s: *EmitterState, old_value: OwnOldValue)
+    let h: *OwnBinding = old_value.h
     if h.old_field != null
-        own_field_store_end(s, h, old, old_flag)
+        own_field_store_end(s, old_value)
         return
     let o: *OwnState = s.own
     var b: *OwnBinding = h
@@ -2372,8 +2368,8 @@ pub fn own_assign_end(s: *EmitterState, h: *OwnBinding, old: i32, old_flag: i32)
     own_store_flag(s, b, true)
     own_clear_mask(s, b)
     let saved: i32 = last_expr_here(s)
-    let next: i32 = own_if_open(s, old_flag)
-    own_emit_binding_glue(s, h, old, h.aux)
+    let next: i32 = own_if_open(s, old_value.flag)
+    own_emit_binding_glue(s, h, old_value.slot, h.aux)
     own_if_close(s, next)
     if saved != 0
         set_last_expr(s, saved)
