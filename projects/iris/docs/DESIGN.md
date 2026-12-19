@@ -427,8 +427,11 @@ rest by name. Modifiers are carried only where an app has a use for them,
 each as its own variant, so a widget that matches `Left` never sees
 Shift+Left: Shift+Tab is `BackTab`, Alt+Up and Alt+Down are `AltUp` and
 `AltDown`, Ctrl with a key that types is `Ctrl(c)` of the lower case of
-what it types, Alt with one is `Alt(c)`, F1..F12 are `F(n)`, Insert is
-`Insert`, and Shift with a navigation key is `Shift(nav)`. `Nav` is the eight navigation keys (Up,
+what it types, Alt with one is `Alt(c)`, Alt with Enter, Tab, Backspace
+or Escape is `Alt` of the key's control code (`ENTER_CODE`, `TAB_CODE`,
+`BACKSPACE_CODE`, `ESCAPE_CODE`), F1..F12 are `F(n)`, Insert is `Insert`, a
+modifier pressed on its own is `Mod(m)`, and Shift with a navigation key is
+`Shift(nav)`. `Nav` is the eight navigation keys (Up,
 Down, Left, Right, Home, End, PageUp, PageDown), so a shifted key is one an
 editor can extend a selection with, and nothing else, by construction;
 `nav.key()` is the same key unshifted, for an app that moves the caret the
@@ -477,7 +480,8 @@ The first method is the compose key (Right Alt in Prism, `Key.Compose`):
 Compose and two keys make one character, by RFC 1345's mnemonics. A letter
 and `*` is Greek (`l*` λ, `*s` ς), a letter and `=` Cyrillic (`m=` м), and an
 accent before or after a Latin letter puts it on (`'e` é, `u"` ü). Backspace
-takes a key back; Escape or any other named key cancels.
+takes a key back, a modifier pressed on its own (Shift for a capital) leaves
+the sequence as it is, and Escape or any other named key cancels.
 
 ## 8. The widget set for the first consumers
 
