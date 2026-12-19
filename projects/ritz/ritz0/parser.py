@@ -1522,21 +1522,6 @@ class Parser:
                     else:
                         expr = rast.Field(expr.span, expr, field_tok.value, field_tok.span)
 
-            elif self._at(TokenType.STAR) and self._peek(1).type == TokenType.STAR:
-                # Postfix dereference: expr** (followed by . or [ or ()
-                # Disambiguate from multiplication + prefix deref (a * *b):
-                # expr** is postfix deref only when followed by DOT, LBRACKET,
-                # LPAREN, or another ** (chained deref). Otherwise it's
-                # multiplication and prefix deref handled by parse_expr.
-                peek2_type = self._peek(2).type
-                if peek2_type in (TokenType.DOT, TokenType.LBRACKET, TokenType.LPAREN,
-                                  TokenType.STAR):
-                    self._advance()  # consume first *
-                    self._advance()  # consume second *
-                    expr = rast.UnaryOp(expr.span, '*', expr)
-                else:
-                    break
-
             elif self._at(TokenType.QUESTION):
                 # Try operator
                 self._advance()
