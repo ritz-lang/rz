@@ -174,6 +174,20 @@ goliath2 format a.img b.img --size 64M # a Mirror(2) pool; check and dump take b
 `check` and `dump` open the images read-only. `check` exits 0 for a clean
 pool, 1 when it finds a fault and 2 when it cannot run at all.
 
+To build a pool on the host from a staged tree:
+
+```bash
+goliath2 pack sys.img --size 1G --pool-id 00112233445566778899aabbccddeeff stage/ extra.tar
+```
+
+`pack` formats a new pool and fills it from each source in turn: the
+descendants of a directory, or the entries of a tar archive. When a later
+source has an entry at the same path as an earlier one, the later entry
+replaces it, and directories at the same path are merged. Modes, hard
+links and symlinks are kept. Every entry is stamped with time 0, so the
+same sources and pool id always pack to the same image bytes. The pool is
+not sealed, so `pack` takes no `--key`.
+
 For a pool that will not mount:
 
 ```bash

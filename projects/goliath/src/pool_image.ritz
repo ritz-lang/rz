@@ -35,6 +35,7 @@ import goliath.error { ErrorCode }
 import goliath.hosted { memory_store_new }
 import goliath.namespace { Namespace, namespace_new }
 import goliath.import_g1 { ImportError, Imported, import_namespace, load_namespace }
+import goliath.pool_pack { PackError, pack_sources }
 import goliath.volume { Volume, VolumeError, VolumeEntry, DamagedPath }
 import goliath.inode { InodeKind }
 import goliath.uberblock_ring { RingState }
@@ -53,6 +54,7 @@ pub enum ImageError
     Volume(VolumeError)         # the pool's directory tree did not open
     Path(VolumeError)           # the tree opened; the path asked for did not resolve
     Import(ImportError)         # the import stopped
+    Pack(PackError)             # the pack stopped
     Damaged(u64)                # the file asked for is lost from this byte on its devices
     NotReadOnly                 # the pool mounts read-write: there is nothing to roll back
     KeyFile(i64)                # the key file's length, read up to MACHINE_KEY_LEN + 1
@@ -72,7 +74,7 @@ impl ImageError
             ImageError.NotGoliath1 => format_into(@&out, "the source is not a Goliath 1 image")
             ImageError.Source(_) => format_into(@&out, "the Goliath 1 image is damaged")
             ImageError.Volume(_) => format_into(@&out, "the pool's directory tree does not open")
-            ImageError.Path(why) => format_into(@&out, "{path_fault(why)}")
+            ImageError.Path(why) => format_into(@&out, "{why.phrase()}")
             ImageError.Damaged(offset) =>
                 format_into(@&out, "offset {offset}: damaged, no copy holds it")
             ImageError.NotReadOnly =>
@@ -83,6 +85,7 @@ impl ImageError
                     ImportError.Volume(_) => format_into(@&out, "the pool refused an entry")
                     ImportError.Unknown(_) => format_into(@&out, "the image holds an entry of an unknown kind")
                     ImportError.Namespace(_) => format_into(@&out, "the namespace refused an entry")
+            ImageError.Pack(why) => format_into(@&out, "{why.message().as_view()}")
             ImageError.KeyFile(n) =>
                 if n > MACHINE_KEY_LEN
                     format_into(@&out, "the key file holds more than {MACHINE_KEY_LEN} bytes")
@@ -105,35 +108,6 @@ impl ImageError
                         let text: String = space_error_text(fault)
                         format_into(@&out, "the scrub could not mend a bitmap: {text.as_view()}")
         out
-
-# Why a path of an open tree did not resolve, as a tool prints it.
-fn path_fault(why: VolumeError) -> StrView
-    match why
-        VolumeError.BadPath => "not an absolute path to a name"
-        VolumeError.Name(_) => "a name in the path is not a valid name"
-        VolumeError.NotFound => "no such file"
-        VolumeError.Exists => "the path already exists"
-        VolumeError.NotEmpty => "the directory is not empty"
-        VolumeError.NotADirectory => "a component of the path is not a directory"
-        VolumeError.IsADirectory => "the path is a directory"
-        VolumeError.NotAFile => "the path is not a file"
-        VolumeError.NotALink => "the path is not a link"
-        VolumeError.Loop => "the path's links loop"
-        VolumeError.Full => "too many names share one hash"
-        VolumeError.TooManyLinks => "too many links"
-        VolumeError.TooLarge => "the file is too large"
-        VolumeError.NoSpace => "the pool is full"
-        VolumeError.Io => "the pool's devices could not be read"
-        VolumeError.NotOpen => "the file is not open"
-        VolumeError.ReadOnly => "the pool is mounted read-only"
-        VolumeError.Damaged(_) => "the file is damaged"
-        VolumeError.Locked => "the dataset is locked: its key is not loaded"
-        VolumeError.WrongKey => "the key is not the dataset's"
-        VolumeError.NoKey => "the dataset has no key"
-        VolumeError.Keyed => "the dataset already has a key"
-        VolumeError.KeyLoaded => "the dataset's key is already loaded"
-        VolumeError.Forged => "the dataset record does not carry its key's MAC"
-        VolumeError.Keys(_) => "the dataset's record keys could not be made"
 
 fn pool_step<T>(r: Result<T, PoolError>) -> Result<T, ImageError>
     match r
@@ -256,6 +230,31 @@ pub fn image_import(
     match import_namespace(@ns, @&volume)
         Ok(done) => Ok(done)
         Err(why) => Err(ImageError.Import(why))
+
+# A new pool of `bytes`-byte devices at `paths`, as image_format makes it,
+# holding the tree `sources` lay down (pool_pack's pack_sources): directories
+# and tar archives, a later one's entries replacing an earlier one's. The
+# same sources and `opts` make the same image bytes.
+pub fn image_pack(
+    paths: [StrView],
+    bytes: i64,
+    opts: @FormatOptions,
+    sources: [StrView],
+) -> Result<Imported, ImageError>
+    image_format(paths, bytes, opts, None)?
+    var devs: Vec<ImageDevice> = vec_new<ImageDevice>()
+    for path in paths
+        match ImageDevice.open(path, Access.ReadWrite)
+            Ok(d) => devs.push(d)
+            Err(why) => return Err(ImageError.File(why))
+    let groups: Groups<PoolDevices<ImageDevice>, PoolSpace> = mount(devs, None)?
+    let stamp: i64 = opts.time_ns as i64
+    var volume: Volume<PoolDevices<ImageDevice>, PoolSpace> = match Volume.open(groups, stamp)
+        Ok(v) => v
+        Err(why) => return Err(ImageError.Volume(why))
+    match pack_sources(@&volume, sources)
+        Ok(done) => Ok(done)
+        Err(why) => Err(ImageError.Pack(why))
 
 fn list_below<D: NodeStore + RootSink + RecordStore, A: Space>(
     v: @&Volume<D, A>,

@@ -4,6 +4,7 @@
 #     goliath2 check IMAGE [IMAGE]
 #     goliath2 dump IMAGE [IMAGE] [--labels | --uberblocks | --chunks | --tree]
 #     goliath2 import G1_IMAGE IMAGE [IMAGE]
+#     goliath2 pack IMAGE --size N[K|M|G] --pool-id HEX SOURCE...
 #     goliath2 ls IMAGE [IMAGE]
 #     goliath2 damage IMAGE [IMAGE]
 #     goliath2 scrub IMAGE [IMAGE]
@@ -22,7 +23,10 @@
 # salvage, for a pool that will not mount, lists every state a label slot
 # still holds and copies one out to a new directory, read-only; with --scan
 # it finds by hash the blocks whose Place is wrong. It exits 1 when some
-# path could not be copied whole. Any command exits 2 on bad usage or when
+# path could not be copied whole. pack makes a new pool holding the tree
+# its sources lay down, directories or tar archives in order, a later
+# entry replacing an earlier one; the same sources and pool id make the
+# same image bytes. Any command exits 2 on bad usage or when
 # an image cannot be read at all.
 #
 # `--key FILE`, anywhere after the command, names the machine key: a file
@@ -32,6 +36,7 @@
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.io { prints }
 import ritzlib.fd { Fd, fd_stdout }
+import ritzlib.hex { hex_decode_into }
 import ritzlib.span { span_from_vec }
 import ritzlib.option { Option }
 import ritzlib.random { random_fill }
@@ -43,6 +48,7 @@ import goliath.pool_dump { DumpPart }
 import goliath.pool_key { MachineKey }
 import goliath.pool_image {
     ImageError, machine_key_load, image_format, image_check, image_dump, image_import, image_list,
+    image_pack,
     image_cat, image_export_g1, image_damage, image_rollback, image_salvage_list,
     image_salvage_export, image_scrub
 }
@@ -65,6 +71,7 @@ fn print_usage()
     print("       goliath2 check IMAGE [IMAGE]\n")
     print("       goliath2 dump IMAGE [IMAGE] [--labels | --uberblocks | --chunks | --tree]\n")
     print("       goliath2 import G1_IMAGE IMAGE [IMAGE]\n")
+    print("       goliath2 pack IMAGE --size N[K|M|G] --pool-id HEX SOURCE...\n")
     print("       goliath2 ls IMAGE [IMAGE]\n")
     print("       goliath2 damage IMAGE [IMAGE]\n")
     print("       goliath2 scrub IMAGE [IMAGE]\n")
@@ -79,7 +86,7 @@ fn usage_error(why: StrView) -> i32
     eprint("goliath2: {why} (try --help)\n")
     EXIT_USAGE
 
-fn failed(err: ImageError) -> i32
+fn failed(err: @ImageError) -> i32
     eprint("goliath2: {err.message().as_view()}\n")
     EXIT_USAGE
 
@@ -114,12 +121,12 @@ fn cmd_format(images: Span<StrView>, size: StrView, key: Option<@MachineKey>) ->
     opts.time_ns = (tv.tv_sec * NS_PER_SEC + tv.tv_usec * NS_PER_US) as u64
     match image_format(images, bytes, @opts, key)
         Ok(_) => EXIT_CLEAN
-        Err(why) => failed(why)
+        Err(why) => failed(@why)
 
 fn cmd_check(images: Span<StrView>, key: Option<@MachineKey>) -> i32
     let findings = match image_check(images, key)
         Ok(f) => f
-        Err(why) => return failed(why)
+        Err(why) => return failed(@why)
     for i in 0..findings.len()
         print("{findings[i].message().as_view()}\n")
     if findings.len() > 0
@@ -131,7 +138,7 @@ fn cmd_dump(images: Span<StrView>, part: DumpPart, key: Option<@MachineKey>) -> 
         Ok(text) =>
             prints(text.as_view())
             EXIT_CLEAN
-        Err(why) => failed(why)
+        Err(why) => failed(@why)
 
 # Copy the Goliath 1 image into the formatted, empty pool, then say what it
 # held. Run `check` on the pool after.
@@ -142,14 +149,65 @@ fn cmd_import(source: StrView, images: Span<StrView>, key: Option<@MachineKey>) 
         Ok(done) =>
             print("imported {done.files} files, {done.dirs} directories, {done.links} links, {done.bytes} bytes\n")
             EXIT_CLEAN
-        Err(why) => failed(why)
+        Err(why) => failed(@why)
+
+# The arguments of `pack`: the image, its size, the pool id and the sources
+# in order; None for anything else.
+struct PackArgs
+    image: StrView
+    bytes: i64
+    pool_id: [16]u8
+    sources: Vec<StrView>
+
+fn pack_args(args: Span<StrView>) -> Option<PackArgs>
+    var plain: Vec<StrView> = vec_new<StrView>()
+    var bytes: Option<i64> = None
+    var pool_id: Option<[16]u8> = None
+    var i: i64 = 0
+    while i < args.len
+        if args[i].eq("--size") or args[i].eq("--pool-id")
+            if i + 1 >= args.len
+                return None
+            if args[i].eq("--size")
+                bytes = Some(parse_size(args[i + 1])?)
+            else
+                pool_id = Some(parse_pool_id(args[i + 1])?)
+            i += 2
+            continue
+        plain.push(args[i])
+        i += 1
+    if plain.len() < 2
+        return None
+    let image: StrView = plain.remove(0)
+    Some(PackArgs { image: image, bytes: bytes?, pool_id: pool_id?, sources: plain })
+
+# A pool id: exactly 32 hex digits.
+fn parse_pool_id(text: StrView) -> Option<[16]u8>
+    var id: [16]u8 = [0; 16]
+    match hex_decode_into(@id, text)
+        Ok(n) => if n == 16 then Some(id) else None
+        Err(_) => None
+
+# Pack the sources into a new pool at the image, then say what it holds.
+fn cmd_pack(args: Span<StrView>) -> i32
+    let parsed: PackArgs = match pack_args(args)
+        Some(a) => a
+        None => return usage_error("pack takes IMAGE --size N --pool-id HEX (32 digits) SOURCE...")
+    let opts: FormatOptions = FormatOptions { pool_id: parsed.pool_id, time_ns: 0 }
+    var one: [1]StrView = [parsed.image]
+    match image_pack(@one, parsed.bytes, @opts, span_from_vec<StrView>(@parsed.sources))
+        Ok(done) =>
+            print("packed {done.files} files, {done.dirs} directories, {done.links} links, ")
+            print("{done.bytes} bytes\n")
+            EXIT_CLEAN
+        Err(why) => failed(@why)
 
 # Every path of the pool's directory tree, one per line, indented two
 # spaces; a directory's ends in a slash.
 fn cmd_ls(images: Span<StrView>, key: Option<@MachineKey>) -> i32
     let paths = match image_list(images, key)
         Ok(p) => p
-        Err(why) => return failed(why)
+        Err(why) => return failed(@why)
     for i in 0..paths.len()
         print("  {paths[i].as_view()}\n")
     EXIT_CLEAN
@@ -159,7 +217,7 @@ fn cmd_ls(images: Span<StrView>, key: Option<@MachineKey>) -> i32
 fn cmd_damage(images: Span<StrView>, key: Option<@MachineKey>) -> i32
     let found = match image_damage(images, key)
         Ok(f) => f
-        Err(why) => return failed(why)
+        Err(why) => return failed(@why)
     for i in 0..found.len()
         let offset: u64 = found[i].offset
         match found[i].path
@@ -175,7 +233,7 @@ fn cmd_damage(images: Span<StrView>, key: Option<@MachineKey>) -> i32
 fn cmd_scrub(images: Span<StrView>, key: Option<@MachineKey>) -> i32
     let done = match image_scrub(images, key)
         Ok(d) => d
-        Err(why) => return failed(why)
+        Err(why) => return failed(@why)
     for i in 0..done.findings.len()
         print("{done.findings[i].message().as_view()}\n")
     let visited: i64 = done.totals.visited
@@ -207,7 +265,7 @@ fn cmd_rollback(images: Span<StrView>, key: Option<@MachineKey>) -> i32
         Ok(done) =>
             print("rolled back to group {done.to}, now group {done.at}\n")
             EXIT_CLEAN
-        Err(why) => failed(why)
+        Err(why) => failed(@why)
 
 # The file at `path` of the pool, written to standard output.
 fn cmd_cat(image: StrView, path: StrView, key: Option<@MachineKey>) -> i32
@@ -215,11 +273,11 @@ fn cmd_cat(image: StrView, path: StrView, key: Option<@MachineKey>) -> i32
     let data = match image_cat(@one, path, key)
         Ok(d) => d
         Err(why) =>
-            match why
+            match @why
                 ImageError.Damaged(offset) =>
                     eprint("goliath2: {path} offset {offset}: damaged, no copy holds it\n")
                     return EXIT_USAGE
-                _ => return failed(why)
+                _ => return failed(@why)
     match fd_stdout().write_all(span_from_vec<u8>(@data))
         Ok(_) => EXIT_CLEAN
         Err(_) => EXIT_USAGE
@@ -234,14 +292,14 @@ fn cmd_export_g1(image: StrView, target: StrView, size: StrView, key: Option<@Ma
         Ok(done) =>
             print("exported {done.files} files, {done.dirs} directories, {done.links} links\n")
             EXIT_CLEAN
-        Err(why) => failed(why)
+        Err(why) => failed(@why)
 
 # Every state the images' label slots hold, newest first: its group,
 # lineage and root block, and each device and label holding a copy.
 fn cmd_salvage_list(images: Span<StrView>) -> i32
     let states: Vec<RingState> = match image_salvage_list(images)
         Ok(s) => s
-        Err(why) => return failed(why)
+        Err(why) => return failed(@why)
     for i in 0..states.len()
         let st: @RingState = @states[i]
         let txg: u64 = st.state.txg
@@ -294,7 +352,7 @@ fn cmd_salvage_export(args: Span<StrView>, key: Option<@MachineKey>) -> i32
     let images: Span<StrView> = span_from_vec<StrView>(@parsed.images)
     let done = match image_salvage_export(images, parsed.txg, key, parsed.mode, parsed.out)
         Ok(d) => d
-        Err(why) => return failed(why)
+        Err(why) => return failed(@why)
     print("exported {done.files} files, {done.dirs} directories, {done.links} links, ")
     print("{done.bytes} bytes\n")
     if done.relocated > 0
@@ -342,7 +400,7 @@ pub fn main(argv: Span<StrView>) -> i32
         Some(path) =>
             match machine_key_load(path)
                 Ok(key) => run(args, Some(@key))
-                Err(why) => failed(why)
+                Err(why) => failed(@why)
         None => run(args, None)
 
 fn run(args: Span<StrView>, key: Option<@MachineKey>) -> i32
@@ -402,6 +460,10 @@ fn run(args: Span<StrView>, key: Option<@MachineKey>) -> i32
                 return usage_error("export-g1 takes IMAGE G1_IMAGE --size N")
             cmd_export_g1(args[2], args[3], args[5], key)
         "salvage" => cmd_salvage(args[2..args.len], key)
+        "pack" =>
+            match key
+                Some(_) => usage_error("pack makes an unsealed pool: it takes no --key")
+                None => cmd_pack(args[2..args.len])
         "import" =>
             if args.len < 4 or not image_count_ok(args[3..args.len])
                 return usage_error("import takes G1_IMAGE IMAGE [IMAGE]")

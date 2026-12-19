@@ -1,0 +1,357 @@
+# pool_pack: fill a pool's tree from host directories and tar archives.
+#
+# Each source is a directory, whose descendants become the pool's root's, or
+# a USTAR archive file, whose entries do. Sources are laid down in order: an
+# entry replaces what an earlier source put at its path, and a directory is
+# merged with the one there. Every entry carries the same stamp, so the same
+# sources pack to the same pool.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_open, O_RDONLY, O_CLOEXEC }
+import ritzlib.file_mapping { MappedFile, map_read }
+import ritzlib.fs { Stat, lstat, mode_is_dir, mode_is_file, read_link, stat }
+import ritzlib.fs.walk { Walk, WalkEntry, WalkError, FileType }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_new, string_from, string_with_cap }
+import ritzlib.strview { StrView }
+import squeeze.tar { TarEntry, TarError, TarKind, TarReader }
+import goliath.import_g1 { Imported }
+import goliath.inode { InodeKind }
+import goliath.tree { NodeStore }
+import goliath.txg { Committed, Space, RootSink, RecordStore }
+import goliath.volume { Volume, VolumeError, VolumeStat, MODE_MASK }
+
+# The mode a directory gets when an entry below it arrives before it does.
+const MODE_PARENT: u32 = 0x1ED
+
+# Why a pack stopped. Each path is the source's, or the entry's in the pool.
+pub enum PackError
+    Unreadable(String, Errno)   # a source, or a file or link below a directory source
+    Archive(String, TarError)   # the tar source at this path does not read
+    BadPath(String)             # an archive entry whose path leaves the root or holds a NUL
+    Kind(String)                # an entry that is not a file, a directory or a link
+    Entry(String, VolumeError)  # the pool refused the entry at this path
+    Commit(VolumeError)         # a group of entries did not commit
+
+impl PackError
+    # One line naming why the pack stopped.
+    pub fn message(self: @PackError) -> String
+        var out: String = string_with_cap(64)
+        match self
+            Unreadable(path, e) =>
+                format_into(@&out, "{path.as_view()}: cannot read: {e.message()}")
+            Archive(path, e) => format_into(@&out, "{path.as_view()}: {e.describe().as_view()}")
+            BadPath(path) => format_into(@&out, "{path.as_view()}: the path leaves the root")
+            Kind(path) => format_into(@&out, "{path.as_view()}: not a file, a directory or a link")
+            Entry(path, why) => format_into(@&out, "{path.as_view()}: {why.phrase()}")
+            Commit(why) => format_into(@&out, "the pack did not commit: {why.phrase()}")
+        out
+
+# The stamp every entry carries: the same sources make the same bytes.
+const STAMP: i64 = 0
+
+# Lay `sources` into `v`'s tree in order, then commit. What was written is
+# counted once per entry laid down, a replaced one included.
+pub fn pack_sources<D: NodeStore + RootSink + RecordStore, A: Space>(
+    v: @&Volume<D, A>,
+    sources: [StrView],
+) -> Result<Imported, PackError>
+    var done: Imported = Imported { files: 0, dirs: 0, links: 0, bytes: 0 }
+    for source in sources
+        let st: Stat = match stat(source)
+            Ok(s) => s
+            Err(e) => return Err(PackError.Unreadable(string_from(source), e))
+        if mode_is_dir(st.st_mode)
+            pack_dir(v, source, @&done)?
+        else if mode_is_file(st.st_mode)
+            pack_tar(v, source, @&done)?
+        else
+            return Err(PackError.Kind(string_from(source)))
+    match v.commit()
+        Ok(_) => Ok(done)
+        Err(why) => Err(PackError.Commit(why))
+
+# The files a directory source has seen with more than one name: each
+# (device, inode) and the pool path it was first written to.
+struct Seen
+    index: HashMap<i64, i64>    # inode -> the entry in `firsts`
+    firsts: Vec<SeenFile>
+
+struct SeenFile
+    dev: i64
+    path: String
+
+impl Seen
+    fn new() -> Seen
+        Seen { index: hashmap_new<i64, i64>(), firsts: vec_new<SeenFile>() }
+
+    # The pool path the file (dev, ino) was first written to, if it was.
+    fn first(self: @Seen, dev: i64, ino: i64) -> Option<StrView>
+        let at: i64 = self.index.get(ino)?
+        if self.firsts[at].dev != dev
+            return None
+        Some(self.firsts[at].path.as_view())
+
+    fn add(self: @&Seen, dev: i64, ino: i64, path: StrView)
+        self.index.insert(ino, self.firsts.len())
+        self.firsts.push(SeenFile { dev: dev, path: string_from(path) })
+
+fn pack_dir<D: NodeStore + RootSink + RecordStore, A: Space>(
+    v: @&Volume<D, A>,
+    root: StrView,
+    done: @&Imported,
+) -> Result<(), PackError>
+    var walk: Walk = Walk.new(root)
+    var seen: Seen = Seen.new()
+    loop
+        let entry: WalkEntry = match walk.next()
+            Some(r) =>
+                match r
+                    Ok(e) => e
+                    Err(why) => return Err(walk_error(why))
+            None => break
+        var path: String = string_from("/")
+        path.push_str(entry.rel_path.as_view())
+        let host: StrView = entry.path.as_view()
+        let st: Stat = match lstat(host)
+            Ok(s) => s
+            Err(e) => return Err(PackError.Unreadable(string_from(host), e))
+        let mode: u32 = st.st_mode as u32 & MODE_MASK
+        match entry.kind
+            FileType.Dir =>
+                put_dir(v, path.as_view(), mode)?
+                done.dirs += 1
+            FileType.File =>
+                let linked: bool = st.st_nlink > 1
+                var shared: Option<StrView> = None
+                if linked
+                    shared = seen.first(st.st_dev, st.st_ino)
+                match shared
+                    Some(first) => put_hard_link(v, first, path.as_view())?
+                    None =>
+                        let size: u64 = put_host_file(v, host, path.as_view(), mode, st.st_size)?
+                        done.bytes += size
+                        if linked
+                            seen.add(st.st_dev, st.st_ino, path.as_view())
+                done.files += 1
+            FileType.Link =>
+                let target: String = match read_link(host)
+                    Ok(t) => t
+                    Err(e) => return Err(PackError.Unreadable(string_from(host), e))
+                put_symlink(v, path.as_view(), target.as_view())?
+                done.links += 1
+            FileType.Other => return Err(PackError.Kind(string_from(host)))
+        commit_due(v)?
+    Ok(())
+
+fn walk_error(why: WalkError) -> PackError
+    match why
+        WalkError.Unreadable { path, err } => PackError.Unreadable(path, err)
+        WalkError.Lstat { path, err } => PackError.Unreadable(path, err)
+        WalkError.Loop { path } => unreachable("a walk that follows no link meets no loop")
+
+# Write the host file at `host`, `size` bytes long, to `path` with `mode`.
+fn put_host_file<D: NodeStore + RootSink + RecordStore, A: Space>(
+    v: @&Volume<D, A>,
+    host: StrView,
+    path: StrView,
+    mode: u32,
+    size: i64,
+) -> Result<u64, PackError>
+    if size == 0
+        put_file(v, path, span_from_strview(""), mode)?
+        return Ok(0)
+    var fd: Fd = match fd_open(host, O_RDONLY + O_CLOEXEC, 0)
+        Ok(f) => f
+        Err(e) => return Err(PackError.Unreadable(string_from(host), e))
+    defer fd.close()
+    let mapped: MappedFile = match map_read(@fd, size)
+        Ok(m) => m
+        Err(e) => return Err(PackError.Unreadable(string_from(host), e))
+    put_file(v, path, mapped.bytes(), mode)?
+    Ok(size as u64)
+
+fn pack_tar<D: NodeStore + RootSink + RecordStore, A: Space>(
+    v: @&Volume<D, A>,
+    source: StrView,
+    done: @&Imported,
+) -> Result<(), PackError>
+    var fd: Fd = match fd_open(source, O_RDONLY + O_CLOEXEC, 0)
+        Ok(f) => f
+        Err(e) => return Err(PackError.Unreadable(string_from(source), e))
+    defer fd.close()
+    let size: i64 = match fd.stat()
+        Ok(st) => st.st_size
+        Err(e) => return Err(PackError.Unreadable(string_from(source), e))
+    let mapped: MappedFile = match map_read(@fd, size)
+        Ok(m) => m
+        Err(e) => return Err(PackError.Unreadable(string_from(source), e))
+    var reader: TarReader = TarReader.new(mapped.bytes())
+    loop
+        let found: Option<TarEntry> = match reader.next()
+            Ok(f) => f
+            Err(e) => return Err(PackError.Archive(string_from(source), e))
+        let entry: TarEntry = match found
+            Some(e) => e
+            None => break
+        let path: String = match pool_path(entry.path.as_view())
+            Some(p) => p
+            None => return Err(PackError.BadPath(entry.path.clone()))
+        if path.len() == 1
+            continue
+        let mode: u32 = entry.mode as u32 & MODE_MASK
+        match entry.kind
+            TarKind.Dir =>
+                put_dir(v, path.as_view(), mode)?
+                done.dirs += 1
+            TarKind.File =>
+                put_file(v, path.as_view(), entry.data, mode)?
+                done.files += 1
+                done.bytes += entry.data.len as u64
+            TarKind.HardLink =>
+                let first: String = match pool_path(entry.link)
+                    Some(p) => p
+                    None => return Err(PackError.BadPath(entry.path.clone()))
+                put_hard_link(v, first.as_view(), path.as_view())?
+                done.files += 1
+            TarKind.Symlink =>
+                put_symlink(v, path.as_view(), entry.link)?
+                done.links += 1
+            TarKind.Other(_) => return Err(PackError.Kind(path))
+        commit_due(v)?
+    Ok(())
+
+# An archive path as an absolute pool path: "./bin/sh" and "bin/sh/" are
+# "/bin/sh", and the archive's root, "." or "./", is "/". None for a path
+# with a ".." or a NUL in it.
+fn pool_path(text: StrView) -> Option<String>
+    var out: String = string_new()
+    var rest: StrView = text
+    while rest.len > 0
+        let cut: i64 = rest.find_byte('/')
+        let part: StrView = rest.take(cut)
+        rest = rest.skip(cut + 1)
+        if part.is_empty() or part.eq(".")
+            continue
+        if part.eq("..") or part.find_byte(0) < part.len
+            return None
+        out.push('/')
+        out.push_str(part)
+    if out.len() == 0
+        out.push('/')
+    Some(out)
+
+fn commit_due<D: NodeStore + RootSink + RecordStore, A: Space>(
+    v: @&Volume<D, A>,
+) -> Result<(), PackError>
+    if v.groups().close_due(0)
+        match v.commit()
+            Ok(_) => pass
+            Err(why) => return Err(PackError.Commit(why))
+    Ok(())
+
+fn refused(path: StrView, why: VolumeError) -> PackError
+    PackError.Entry(string_from(path), why)
+
+# The directory at `path` with `mode`: made, with any parent missing, or
+# given `mode` when a directory is already there.
+fn put_dir<D: NodeStore + RootSink + RecordStore, A: Space>(
+    v: @&Volume<D, A>,
+    path: StrView,
+    mode: u32,
+) -> Result<(), PackError>
+    match v.stat(path)
+        Ok(st) =>
+            if st.kind != InodeKind.Directory
+                clear(v, path)?
+            else
+                return match v.set_mode(path, mode, STAMP)
+                    Ok(_) => Ok(())
+                    Err(why) => Err(refused(path, why))
+        Err(why) =>
+            match why
+                VolumeError.NotFound => put_parents(v, path)?
+                _ => return Err(refused(path, why))
+    match v.make_dir(path, mode, STAMP)
+        Ok(_) => Ok(())
+        Err(why) => Err(refused(path, why))
+
+# Make every missing directory above `path`.
+fn put_parents<D: NodeStore + RootSink + RecordStore, A: Space>(
+    v: @&Volume<D, A>,
+    path: StrView,
+) -> Result<(), PackError>
+    var end: i64 = 1
+    while end < path.len
+        let slash: i64 = path.skip(end).find_byte('/')
+        if slash >= path.len - end
+            return Ok(())
+        end += slash
+        let parent: StrView = path.take(end)
+        match v.stat(parent)
+            Ok(st) =>
+                if st.kind != InodeKind.Directory
+                    return Err(refused(parent, VolumeError.NotADirectory))
+            Err(why) =>
+                match why
+                    VolumeError.NotFound =>
+                        match v.make_dir(parent, MODE_PARENT, STAMP)
+                            Ok(_) => pass
+                            Err(e) => return Err(refused(parent, e))
+                    _ => return Err(refused(parent, why))
+        end += 1
+    Ok(())
+
+# Clear `path` for a new file or link: remove a file or link there, and make
+# any parent missing. A directory there is refused: an entry does not
+# replace a tree.
+fn clear<D: NodeStore + RootSink + RecordStore, A: Space>(
+    v: @&Volume<D, A>,
+    path: StrView,
+) -> Result<(), PackError>
+    match v.stat(path)
+        Ok(st) =>
+            if st.kind == InodeKind.Directory
+                return Err(refused(path, VolumeError.IsADirectory))
+            match v.remove(path, STAMP)
+                Ok(_) => Ok(())
+                Err(why) => Err(refused(path, why))
+        Err(why) =>
+            match why
+                VolumeError.NotFound => put_parents(v, path)
+                _ => Err(refused(path, why))
+
+fn put_file<D: NodeStore + RootSink + RecordStore, A: Space>(
+    v: @&Volume<D, A>,
+    path: StrView,
+    data: [u8],
+    mode: u32,
+) -> Result<(), PackError>
+    clear(v, path)?
+    match v.write(path, data, Some(mode), true, STAMP)
+        Ok(_) => Ok(())
+        Err(why) => Err(refused(path, why))
+
+fn put_symlink<D: NodeStore + RootSink + RecordStore, A: Space>(
+    v: @&Volume<D, A>,
+    path: StrView,
+    target: StrView,
+) -> Result<(), PackError>
+    clear(v, path)?
+    match v.make_symlink(path, target, STAMP)
+        Ok(_) => Ok(())
+        Err(why) => Err(refused(path, why))
+
+fn put_hard_link<D: NodeStore + RootSink + RecordStore, A: Space>(
+    v: @&Volume<D, A>,
+    first: StrView,
+    path: StrView,
+) -> Result<(), PackError>
+    clear(v, path)?
+    match v.hard_link(first, path, STAMP)
+        Ok(_) => Ok(())
+        Err(why) => Err(refused(path, why))

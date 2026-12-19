@@ -236,15 +236,53 @@ expect g2_salvage_taken nonzero 'export directory' -- "$G2" salvage export "$TMP
 [ "$(sha256sum "$TMP/pool2.img")" = "$sum_before" ] && echo "ok: g2_salvage_read_only" \
     || fail "g2_salvage_read_only: salvage changed the image"
 
+# pack: a staged tree, as a directory and as tars, becomes a new pool that
+# checks clean and lists the tree; a later source's entry wins; the same
+# sources and pool id make the same bytes.
+ID=00112233445566778899aabbccddeeff
+mkdir -p "$TMP/stage/bin" "$TMP/stage/usr/share" "$TMP/top/bin"
+head -c 200000 /dev/urandom > "$TMP/stage/bin/sh"; chmod 755 "$TMP/stage/bin/sh"
+ln "$TMP/stage/bin/sh" "$TMP/stage/bin/ls"
+ln -s sh "$TMP/stage/bin/link"
+printf 'doc' > "$TMP/stage/usr/share/doc"
+printf 'new sh' > "$TMP/top/bin/sh"
+tar -C "$TMP/stage" -cf "$TMP/stage.tar" .
+tar -C "$TMP/top" -cf "$TMP/top.tar" bin/sh
+expect g2_pack_use   nonzero 'pack takes'        -- "$G2" pack "$TMP/p.img" --size 40M "$TMP/stage"
+expect g2_pack_id    nonzero 'pack takes'        -- "$G2" pack "$TMP/p.img" --size 40M --pool-id 0011 "$TMP/stage"
+expect g2_pack_key   nonzero 'takes no --key'    -- "$G2" pack "$TMP/p.img" --size 40M --pool-id $ID "$TMP/stage" --key "$TMP/machine.key"
+expect g2_pack_none  nonzero 'cannot read'       -- "$G2" pack "$TMP/p.img" --size 40M --pool-id $ID "$TMP/no-such-dir"
+expect g2_pack_dir   0  'packed 3 files, 3 directories, 1 links' -- "$G2" pack "$TMP/p.img" --size 40M --pool-id $ID "$TMP/stage"
+expect g2_pack_check 0       ''                  -- "$G2" check "$TMP/p.img"
+expect g2_pack_ls    0       '^  /bin/link$'     -- "$G2" ls "$TMP/p.img"
+expect g2_pack_tar   0       'packed 3 files'    -- "$G2" pack "$TMP/t.img" --size 40M --pool-id $ID "$TMP/stage.tar"
+expect g2_pack_tchk  0       ''                  -- "$G2" check "$TMP/t.img"
+if "$G2" cat "$TMP/t.img" /bin/ls | cmp -s - "$TMP/stage/bin/sh"; then echo "ok: g2_pack_tar_bytes"
+else fail "g2_pack_tar_bytes: /bin/ls is not the staged sh"; fi
+expect g2_pack_over  0       ''                  -- "$G2" pack "$TMP/o.img" --size 40M --pool-id $ID "$TMP/stage.tar" "$TMP/top.tar"
+[ "$("$G2" cat "$TMP/o.img" /bin/sh)" = "new sh" ] && echo "ok: g2_pack_over_wins" \
+    || fail "g2_pack_over_wins: the later tar's /bin/sh did not win"
+if "$G2" cat "$TMP/o.img" /bin/ls | cmp -s - "$TMP/stage/bin/sh"; then echo "ok: g2_pack_over_keeps_link"
+else fail "g2_pack_over_keeps_link: replacing /bin/sh changed /bin/ls"; fi
+expect g2_pack_again 0       ''                  -- "$G2" pack "$TMP/t2.img" --size 40M --pool-id $ID "$TMP/stage.tar"
+cmp -s "$TMP/t.img" "$TMP/t2.img" && echo "ok: g2_pack_reproducible" \
+    || fail "g2_pack_reproducible: two packs of one tar differ"
+head -c 30000000 /dev/zero > "$TMP/top/big"
+expect g2_pack_full  nonzero '/big: the pool is full' -- "$G2" pack "$TMP/f.img" --size 20M --pool-id $ID "$TMP/top"
+rm -f "$TMP/top/big" "$TMP/f.img"
+printf 'not a tar at all' > "$TMP/bad.tar"
+expect g2_pack_bad   nonzero 'bad.tar'           -- "$G2" pack "$TMP/b.img" --size 40M --pool-id $ID "$TMP/bad.tar"
+rm -f "$TMP"/p.img "$TMP"/t.img "$TMP"/t2.img "$TMP"/o.img "$TMP"/b.img
+
 # Freestanding core: the kernel builds goliath, so only the
 # hosted glue (hosted.ritz: the default allocator; file_store.ritz,
 # image_device.ritz and g1_disk.ritz: a host file; pool_image.ritz: the pool tools over
-# images; salvage.ritz: the export to a host directory; main.ritz and
+# images; pool_pack.ritz: a pool from host trees; salvage.ritz: the export to a host directory; main.ritz and
 # goliath2_main.ritz: the CLIs) may use the hosted
 # ritzlib. The rest takes its
 # memory from an Allocator (ritzlib.memory's type, imported alone) and its disk
 # from a BlockDevice.
-HOSTED_OK="main.ritz hosted.ritz file_store.ritz image_device.ritz g1_disk.ritz pool_image.ritz salvage.ritz goliath2_main.ritz"
+HOSTED_OK="main.ritz hosted.ritz file_store.ritz image_device.ritz g1_disk.ritz pool_image.ritz pool_pack.ritz salvage.ritz goliath2_main.ritz"
 core=0
 declare -A seen=() via=()
 # closure_walk MODULE IMPORTER marks MODULE and everything it imports as
