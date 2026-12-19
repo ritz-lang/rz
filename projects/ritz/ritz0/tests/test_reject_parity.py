@@ -270,6 +270,16 @@ for _name, (_cond, _offset) in ARRAY_COMPARE.items():
     )
 
 
+# Ritz has no postfix dereference: `p**.x` is `p * *.x`, refused at the `.`.
+# The words are the generic parse error's, so only the position is pinned.
+CORPUS["postfix_deref/field"] = Row(
+    program=("struct P\n    x: i32\n\nfn f(q: *P) -> i32\n    let p: **P = @q\n"
+             "    let v = p**.x\n    0\n"),
+    message=None,
+    at=(6, 16),
+)
+
+
 def _first_diagnostic(output: str) -> tuple[int, int] | None:
     match = POSITION_RE.search(output)
     return (int(match.group(1)), int(match.group(2))) if match else None
