@@ -233,6 +233,48 @@ def test_ritz0_change_rebuilds_every_module(tree: Path) -> None:
     assert _make(tree) == []
 
 
+def _seed_as_handed_off(tree: Path) -> Path:
+    """Make `tree`'s build look like the toolchain job's hand-off seeded
+    into another job (tools/toolchain_gate.py seed_build_tree): built under
+    a seed this job's make would not pick, every file dated to the one
+    seeding instant, and the ritz1.seeded marker beside them."""
+    build = tree / "ritz1" / "build"
+    (build / "seed.stamp").write_text("seed 73a0cd5b7cf90a5b\n")
+    (build / "ritz0.hash").unlink(missing_ok=True)
+    (build / "ritz1.seeded").write_text("digest\n")
+    now = time.time() - 60
+    for f in build.rglob("*"):
+        if f.is_file() and not f.is_symlink():
+            os.utime(f, (now, now))
+    return build
+
+
+@pytest.mark.integration
+def test_a_seeded_build_made_under_another_seed_is_adopted(tree: Path) -> None:
+    # A gate with nothing published builds ritz1 seeded from its base's
+    # ritz1 (toolchain-build.sh); every other job's make picks its own seed.
+    # Their stamps differed, so each job rebuilt the compiler it was handed
+    # (the compiler-build guard failed five jobs of a train).  `adopt-seeded`, which
+    # toolchain-handoff.sh seed runs, makes the hand-off current here.
+    control = tree.parent / "control"
+    shutil.copytree(tree, control, symlinks=True)
+    _seed_as_handed_off(control)
+    assert "main.ritz" in _make(control), "the stamps no longer differ: the test proves nothing"
+    build = _seed_as_handed_off(tree)
+    proc = subprocess.run(
+        ["make", "-C", str(tree / "ritz1"), "adopt-seeded",
+         f"RITZ0_ID=cat {tree / 'fake_ritz0.id'}"],
+        capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _make(tree) == []
+    # Only a seeded build: elsewhere adopting would hide a real seed change.
+    (build / "ritz1.seeded").unlink()
+    proc = subprocess.run(["make", "-C", str(tree / "ritz1"), "adopt-seeded",
+                           f"RITZ0_ID=cat {tree / 'fake_ritz0.id'}"],
+                          capture_output=True, text=True)
+    assert proc.returncode != 0 and "not a seeded build" in proc.stderr, proc.stderr
+
+
 @pytest.mark.integration
 def test_clean_removes_dep_files(tree: Path) -> None:
     subprocess.run(

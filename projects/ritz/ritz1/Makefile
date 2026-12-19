@@ -347,6 +347,20 @@ $(RITZ0_STAMP): FORCE | $(BUILD_DIR)
 .PHONY: FORCE
 FORCE:
 
+# A build seeded from the toolchain job's hand-off (scripts/toolchain-handoff.sh
+# seed) was made under the seed that job chose: a gate with nothing published
+# seeds from its base's ritz1 (scripts/toolchain-build.sh), where this make
+# picks its own.  The stamps every .ll depends on then differ, and make would
+# rebuild the compiler it was handed.  Adopting writes this make's stamps
+# and dates them to the seeding (the ritz1.seeded marker), so the handed-off
+# build stays current.  Refused on a tree that was not seeded, where it would
+# hide a real change of seed.
+SEEDED_MARKER = $(BUILD_DIR)/ritz1.seeded
+.PHONY: adopt-seeded
+adopt-seeded: $(SEED_STAMP) $(RITZ0_STAMP)
+	@test -f $(SEEDED_MARKER) || { echo "adopt-seeded: no $(SEEDED_MARKER), not a seeded build" >&2; exit 1; }
+	@touch -r $(SEEDED_MARKER) $(SEED_STAMP) $(RITZ0_STAMP)
+
 # Compile .ritz to .ll (1:1, with imports as external declarations).
 # All modules use --no-runtime: main.ritz defines main(), and _start comes
 # from runtime/ritz_start*.o at link time.
