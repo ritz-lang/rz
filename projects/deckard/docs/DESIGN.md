@@ -437,7 +437,7 @@ boundary the server answers before any ref moves; `--depth` implies
   place once verified and removed by its `Drop` otherwise.
 - **No raw pointers outside the owning type.** `Span` construction from a
   `Vec` happens once, in `ObjectBuf::view`, and the `mmap`/`munmap` pair lives
-  in `ritzlib.mapping`'s `Mapping`. Every other signature takes `[u8]`, `StrView`,
+  in `ritzlib.mapping`'s `MappedMemory`. Every other signature takes `[u8]`, `StrView`,
   `@T`, `@&T` or returns a value.
 - **One owner frees.** `PackFile`, `Repo` and `Checkout` implement `Drop` for
   what they map or open. A temporary file is released by a `defer` on the line

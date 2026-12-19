@@ -142,7 +142,7 @@ pub fn main() -> i32
 | `keyflags.ritz` | `ritzlib.keyflags` | The kitty keyboard protocol's flags and key transitions |
 | `literal_search.ritz` | `ritzlib.literal_search` | LiteralSearch: a compiled byte substring search |
 | `ls.ritz` | `ritzlib.ls` | a POSIX-style `ls`: listing and formatting |
-| `mapping.ritz` | `ritzlib.mapping` | mmap_anon and mmap_anon_shared: anonymous memory as a Mapping, unmapped on drop |
+| `mapping.ritz` | `ritzlib.mapping` | mmap_anon and mmap_anon_shared: anonymous memory as a MappedMemory, unmapped on drop |
 | `math/bits.ritz` | `ritzlib.math.bits` | IEEE-754 float bit primitives and 2^n scaling |
 | `math/exp.ritz` | `ritzlib.math.exp` | exponential and logarithm family for f64 |
 | `math/f32.ritz` | `ritzlib.math.f32` | f32 rounding, min, max and clamp for layout math |

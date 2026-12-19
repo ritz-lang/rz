@@ -846,14 +846,14 @@ it is the compiler's, not for direct use.
 
 `import ritzlib.mapping`: anonymous memory as a `Result`, the typed layer
 over `sys_mmap` / `sys_munmap` (which return `-errno` in a pointer and an
-`i32`). The `Ok` is a `Mapping` that owns the pages: dropping it unmaps
+`i32`). The `Ok` is a `MappedMemory` that owns the pages: dropping it unmaps
 them, so no caller unmaps by hand. Its `.bytes()` is a borrowed view that
 must not outlive it.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `mmap_anon` | `fn(len: i64) -> Result<Mapping, Errno>` | `len` zeroed, private, read-write bytes; `Err(Inval)` for `len <= 0`, the kernel's errno otherwise |
-| `mmap_anon_shared` | `fn(len: i64) -> Result<Mapping, Errno>` | `len` zeroed, read-write bytes shared with processes forked after the call (a child's store is the parent's); `Err(Inval)` for `len <= 0`. Linux only |
+| `mmap_anon` | `fn(len: i64) -> Result<MappedMemory, Errno>` | `len` zeroed, private, read-write bytes; `Err(Inval)` for `len <= 0`, the kernel's errno otherwise |
+| `mmap_anon_shared` | `fn(len: i64) -> Result<MappedMemory, Errno>` | `len` zeroed, read-write bytes shared with processes forked after the call (a child's store is the parent's); `Err(Inval)` for `len <= 0`. Linux only |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
@@ -7296,14 +7296,14 @@ in `ucd/16.0.0`. Code points are `u32`, as in `ritzlib.utf8`. Failures are
 | `is_xid_continue` | `fn(cp: u32) -> bool` | Unicode `XID_Continue` |
 | `is_white_space` | `fn(cp: u32) -> bool` | Unicode `White_Space` |
 | `to_upper` / `to_lower` / `to_title` | `fn(cp: u32) -> u32` | Simple case mappings |
-| `full_upper` / `full_lower` / `full_title` | `fn(cp: u32) -> Mapping` | Full mappings (one to three code points) |
-| `case_fold` | `fn(cp: u32) -> Mapping` | Default full case folding (C + F) |
+| `full_upper` / `full_lower` / `full_title` | `fn(cp: u32) -> MappedMemory` | Full mappings (one to three code points) |
+| `case_fold` | `fn(cp: u32) -> MappedMemory` | Default full case folding (C + F) |
 | `decimal_digit` | `fn(cp: u32) -> Option<u8>` | The `Nd` decimal value, or `None` |
 | `in_ranges` | `fn(ranges: [Range], cp: u32) -> bool` | True when `cp` is inside one of the ascending runs |
 
 `GeneralCategory` and its `abbreviation()` are in `ritzlib.unicode_categories`
-and re-exported here. A `Mapping` has `len()` and `get(i)`; a simple mapping
-is a `Mapping` of length one. Locale- and context-sensitive mappings (Turkish
+and re-exported here. A `MappedMemory` has `len()` and `get(i)`; a simple mapping
+is a `MappedMemory` of length one. Locale- and context-sensitive mappings (Turkish
 `i`, Lithuanian, final sigma) are not applied.
 
 ```ritz

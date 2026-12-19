@@ -87,8 +87,8 @@ def test_a_new_raw_return_turns_the_pin_red(tmp_path):
 
 def test_mapping_has_no_raw_alloc_site():
     """mapping.ritz and file_mapping.ritz make and release every mapping in
-    their owning types (Mapping, MappedFile): sys_mmap is called only in a
-    method, munmap only in Mapping's Drop, and mmap_anon goes through
+    their owning types (MappedMemory, MappedFile): sys_mmap is called only in a
+    method, munmap only in MappedMemory's Drop, and mmap_anon goes through
     sys_mmap_anon, which raw-alloc doesn't count. So no raw-alloc site, not
     even an exempt one."""
     files = [RITZLIB / "mapping.ritz", RITZLIB / "file_mapping.ritz"]
