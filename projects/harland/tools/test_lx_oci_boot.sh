@@ -8,7 +8,8 @@
 # cached by sha256), so the test is hermetic once the cache holds it.
 # QEMU's user network shows it to the guest at 10.0.2.2, and init names it
 # lx's mirror. Init then runs `lx run alpine:3.20 -- cat /etc/os-release`,
-# which pulls, unpacks and prints Alpine's release; `lx run -it alpine:3.20
+# which pulls, unpacks and prints Alpine's release; `lx run --rm`, which
+# prints it again and removes its container as it exits; `lx run -it alpine:3.20
 # sh` on a terminal, which says hi and exits 3; and `lx images`, `lx ps
 # -a`, `lx rm` and `lx rmi`. The registry's log must show the pull: the
 # tag, the amd64 manifest, the config and the layer, each once.
@@ -173,6 +174,8 @@ marks = (
     b"oci: start",
     b'PRETTY_NAME="Alpine Linux v3.20"',
     b"oci: alpine's release printed, exit 0",
+    b'PRETTY_NAME="Alpine Linux v3.20"',
+    b"oci: lx run --rm printed it again and left no container",
     b"hi",
     b"oci: interactive shell said hi and exited 3",
     b"oci: images and ps list them; rmi refuses an image in use",
