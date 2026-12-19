@@ -1716,27 +1716,47 @@ fn open_copied(n: i64, flags: u64, mode: u64) -> i64
         SynthHit.NotSynth => open_host_or_link(n, flags, mode)
         SynthHit.Found(node) => open_node(node, n, flags, mode)
 
-# Open g_path[0..n] on the host. A link the host cannot follow because its
-# target is one of lxk's own nodes (an image's `access.log -> /dev/stdout`)
-# opens that node, and g_path is left naming it.
+# Open g_path[0..n] on the host. A link whose target is one of lxk's own
+# nodes (an image's `access.log -> /dev/stdout`) opens that node instead,
+# and g_path is left naming it: the host cannot follow it, and a create
+# through it would make a plain file where the node is.
 fn open_host_or_link(n: i64, flags: u64, mode: u64) -> i64
+    let follows: bool = (flags & O_NOFOLLOW) == 0
+    if follows and (flags & O_CREAT) != 0
+        match linked_node(n)
+            Some(hit) => return open_linked(@hit, flags, mode)
+            None => pass
     let opened: i64 = host_open(n, flags, mode)
-    if opened >= 0 or (flags & O_NOFOLLOW) != 0
+    if opened >= 0 or not follows
         return opened
+    match linked_node(n)
+        Some(hit) => open_linked(@hit, flags, mode)
+        None => opened
+
+# A node of lxk's and its guest path.
+struct LinkedNode
+    node: Node
+    path: PathBuf
+
+# The node of lxk's the link at g_path[0..n] names; None when the path is
+# no link, or its target is the host's.
+fn linked_node(n: i64) -> Option<LinkedNode>
     var raw: [GUEST_PATH_CAP]u8 = [0; GUEST_PATH_CAP]
     let got: i64 = host_readlink(n, @raw)
     if got <= 0
-        return opened
+        return None
     let target: PathBuf = match link_destination(bytes_view(@g_path, n), bytes_view(@raw, got))
         Ok(t) => t
-        Err(_) => return opened
+        Err(_) => return None
     match lookup_path(target.view())
-        SynthHit.Found(node) =>
-            let kept: i64 = keep_path(@target)
-            if kept < 0
-                return kept
-            open_node(node, kept, flags, mode)
-        SynthHit.Missing | SynthHit.NotSynth => opened
+        SynthHit.Found(node) => Some(LinkedNode { node: node, path: target })
+        SynthHit.Missing | SynthHit.NotSynth => None
+
+fn open_linked(hit: @LinkedNode, flags: u64, mode: u64) -> i64
+    let kept: i64 = keep_path(@hit.path)
+    if kept < 0
+        return kept
+    open_node(hit.node, kept, flags, mode)
 
 fn open_user(va: u64, flags: u64, mode: u64) -> i64
     let n: i64 = match guest_user_path(va)
