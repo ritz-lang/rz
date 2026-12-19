@@ -1,0 +1,312 @@
+# VfGrant (0x80C): the owner of an SR-IOV NIC gives one of its virtual
+# functions to another process (docs/NETWORK_FASTPATH.md section 2, tier 3).
+#
+# netd owns the igb's physical function. Each VF the kernel brought up
+# (drivers/igb.ritz) is a device of its own: its requester in a DMA domain
+# of its own, its MSI-X entries on a vector of its own, its BAR0 registers
+# one MMIO window. net/ring1.ritz makes each an IRQ object, recorded for
+# driver_quiesce, and registers it here under the PF's object. A service
+# holding CAP_TYPE_VF with ASSIGN may be given one: the kernel grants it
+# the VF's IRQ, which makes it the VF's IRQ owner (its DrvDmaAlloc lands in
+# the VF's domain, DrvIrqWait waits on the VF's vector, and its exit
+# quiesces and resets the VF), and the VF's register window. Nothing of
+# the PF's is shared: the VF's DMA reaches neither the PF's memory nor the
+# owner's.
+#
+#   - The owner exiting, or quiescing the PF, tells every target it gave a
+#     VF to exit; the target's exit resets the VF. A PF handed over whole
+#     takes its grants to its new owner.
+#   - The target exiting drops the record. The VF is given again once its
+#     IRQ owner is gone too, which is after the exit's quiesce.
+#
+# Logs "[vf] pid O -> pid T: VF n, DMA domain D, MSI-X vector V" on a
+# grant and "[vf] pid T: VF n from pid O revoked" on a revocation.
+#
+# ritz0/tests/test_harland_vf_grant.py compiles this module into a host
+# program with doubles for each import outside cap.types, driver_abi.dma
+# and syscall.errno.
+
+import ritzlib.option
+import ritzlib.result { Result }
+import cap.table { cap_irq_owner, cap_kernel_grant, cap_kernel_take_back, cap_process_has }
+import cap.types {
+    CapHandle, CAP_TYPE_IRQ, CAP_TYPE_MMIO, CAP_TYPE_VF, CAP_RIGHT_ASSIGN, CAP_RIGHT_READ,
+    CAP_RIGHT_WRITE, cap_handle_is_valid, cap_handle_pack,
+}
+import driver_abi.dma { VfGrantReply }
+import klog { klog, klog_dec }
+import mm.uptr { uptr_check_write }
+import proc.table { PROC_ZOMBIE, proc_at, proc_current_pid, proc_is_init, proc_slot_of, proc_state }
+import syscall.errno { Errno }
+import syscall.runtime.driver { held_object, drv_device_fit, drv_device_unmask }
+import syscall.runtime.process { process_mark_exit }
+
+# The 82576 has at most 7 VFs; one more slot keeps the table a power of two.
+const VF_MAX: i32 = 8
+const PID_MAX: u64 = 0xFFFFFFFF
+const INDEX_MAX: u64 = 0xFFFFFFFF
+
+# One VF the kernel brought up, as net/ring1.ritz registers it.
+pub struct VfDevice
+    pf: u64                     # the PF's CAP_TYPE_IRQ object
+    index: u32                  # its VF number on the PF
+    object_id: u64              # its own CAP_TYPE_IRQ object
+    regs: u64                   # its BAR0 window: a CAP_TYPE_MMIO object
+    regs_len: u64               # that window's length in bytes
+    dom: u32                    # its DMA domain
+    vector: u8                  # the vector its MSI-X entries raise
+
+# The two sides of a VF given away.
+struct VfHolders
+    owner: u32                  # the PF's owner, who gave it
+    target: u32                 # the process it was given to
+
+# Who has a VF.
+enum VfLent
+    Free
+    Held(VfHolders)
+    Revoked(u32)                # the target, told to exit and not yet gone
+
+struct VfSlot
+    vf: VfDevice
+    lent: VfLent
+
+# Written at boot, then only by syscalls and exits, which run on the BSP,
+# so there is no lock.
+var vf_slots: [VF_MAX]Option<VfSlot> = [None; VF_MAX]
+
+# Record `vf` (net/ring1.ritz, at boot): its PF's owner may give it from
+# now on. False, with nothing recorded, when its PF and index or its
+# object are recorded already, or the table is full.
+pub fn vf_register(vf: VfDevice) -> bool
+    var free: Option<i32> = None
+    for slot in 0..VF_MAX
+        match vf_slots[slot]
+            Some(known) =>
+                let same_vf: bool = known.vf.pf == vf.pf and known.vf.index == vf.index
+                if same_vf or known.vf.object_id == vf.object_id
+                    return false
+            None =>
+                if free.is_none()
+                    free = Some(slot)
+    match free
+        Some(slot) =>
+            vf_slots[slot] = Some(VfSlot { vf: vf, lent: VfLent.Free })
+            true
+        None => false
+
+# Why VfGrant gave nothing.
+pub enum VfError
+    NotOwner                    # the caller holds no such IRQ handle, or does not own the IRQ
+    NoSuchVf                    # the IRQ's device has no VF of that index up
+    NoTarget                    # no such live process
+    NotEntitled                 # the target is init or holds no VF with ASSIGN
+    TargetBusy                  # the target has a VF already
+    VfBusy                      # the VF has an IRQ owner, or its last target has not exited
+    Unfit                       # a quiesce of the VF did not confirm its reset, or quarantined DMA
+    NoGrant                     # the target's capability table is full
+
+# vf_grant(target_pid, pf_irq_handle, vf_index, *VfGrantReply) -> 0, the
+# reply copied out, or -errno: Fault (the reply is not the caller's
+# memory), Perm (NotOwner, NotEntitled), Inval (NoSuchVf), Srch, Exist
+# (TargetBusy), Busy (VfBusy), Io (Unfit), NoMem (NoGrant). The reply is
+# checked before anything is granted; nothing is granted on an errno.
+pub fn sys_vf_grant_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let ureply: *VfGrantReply = r10 as *VfGrantReply
+    if uptr_check_write(ureply as *u8, sizeof(VfGrantReply) as u64) != 0
+        return Errno.Fault as i64
+    let owner: u32 = proc_current_pid() as u32
+    match vf_grant(owner, rdi, rsi, rdx)
+        Ok(reply) =>
+            *ureply = reply
+            0
+        Err(e) => vf_errno(e) as i64
+
+fn vf_errno(e: VfError) -> Errno
+    match e
+        NotOwner => Errno.Perm
+        NoSuchVf => Errno.Inval
+        NoTarget => Errno.Srch
+        NotEntitled => Errno.Perm
+        TargetBusy => Errno.Exist
+        VfBusy => Errno.Busy
+        Unfit => Errno.Io
+        NoGrant => Errno.NoMem
+
+# Give `target_raw` VF `index_raw` of the PF whose IRQ `owner` (the
+# running process) holds as `pf_irq`: the handles now in the target's
+# table. Every check comes before the first grant; a failed second grant
+# takes the first back.
+pub fn vf_grant(
+    owner: u32, target_raw: u64, pf_irq: u64, index_raw: u64,
+) -> Result<VfGrantReply, VfError>
+    let slot: i32 = check_owner(owner, pf_irq, index_raw)?
+    let target: u32 = check_target(target_raw)?
+    let held: VfSlot = match vf_slots[slot]
+        Some(s) => s
+        None => unreachable("check_owner found the VF in this slot")
+    let vf: VfDevice = held.vf
+    check_free(held)?
+    let reply: VfGrantReply = grant_to(target, vf)?
+    let holders = VfHolders { owner: owner, target: target }
+    vf_slots[slot] = Some(VfSlot { vf: vf, lent: VfLent.Held(holders) })
+    # driver_quiesce masked them when the last target went, if one did.
+    drv_device_unmask(vf.object_id)
+    klog("[vf] pid ")
+    klog_dec(owner as i64)
+    klog(" -> pid ")
+    klog_dec(target as i64)
+    klog(": VF ")
+    klog_dec(vf.index as i64)
+    klog(", DMA domain ")
+    klog_dec(vf.dom as i64)
+    klog(", MSI-X vector ")
+    klog_dec(vf.vector as i64)
+    klog("\n")
+    Ok(reply)
+
+# The owner's side: it owns the PF's IRQ, and the PF has VF `index_raw`
+# up. The VF's slot.
+fn check_owner(owner: u32, pf_irq: u64, index_raw: u64) -> Result<i32, VfError>
+    let pf: u64 = match held_object(owner, pf_irq, CAP_TYPE_IRQ)
+        Some(id) => id
+        None => return Err(VfError.NotOwner)
+    if cap_irq_owner(pf) != owner
+        return Err(VfError.NotOwner)
+    if index_raw > INDEX_MAX
+        return Err(VfError.NoSuchVf)
+    let index: u32 = index_raw as u32
+    for slot in 0..VF_MAX
+        match vf_slots[slot]
+            Some(s) =>
+                if s.vf.pf == pf and s.vf.index == index
+                    return Ok(slot)
+            None => pass
+    Err(VfError.NoSuchVf)
+
+# The target's side: a live process other than init, entitled by VF with
+# ASSIGN, holding no VF yet.
+fn check_target(target_raw: u64) -> Result<u32, VfError>
+    if target_raw == 0 or target_raw > PID_MAX
+        return Err(VfError.NoTarget)
+    let slot: i32 = match proc_slot_of(target_raw)
+        Some(s) => s
+        None => return Err(VfError.NoTarget)
+    if proc_state(slot) == PROC_ZOMBIE
+        return Err(VfError.NoTarget)
+    let pid: u32 = target_raw as u32
+    if proc_is_init(proc_at(slot)) or not cap_process_has(pid, CAP_TYPE_VF, CAP_RIGHT_ASSIGN)
+        return Err(VfError.NotEntitled)
+    for s in 0..VF_MAX
+        match vf_slots[s]
+            Some(other) =>
+                if lent_to(other.lent, pid)
+                    return Err(VfError.TargetBusy)
+            None => pass
+    Ok(pid)
+
+# The VF's side: nobody has it, its last target has exited, and every
+# quiesce of it confirmed its reset.
+fn check_free(held: VfSlot) -> Result<(), VfError>
+    match held.lent
+        Free => pass
+        Held | Revoked => return Err(VfError.VfBusy)
+    if cap_irq_owner(held.vf.object_id) != 0
+        return Err(VfError.VfBusy)
+    if not drv_device_fit(held.vf.object_id)
+        return Err(VfError.Unfit)
+    Ok(())
+
+# The VF's register window, then its IRQ, in `target`'s table. The window
+# first: taking it back runs no hook, where an IRQ's would quiesce the VF.
+fn grant_to(target: u32, vf: VfDevice) -> Result<VfGrantReply, VfError>
+    let rw: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE
+    let regs: CapHandle = cap_kernel_grant(target, CAP_TYPE_MMIO, rw, vf.regs)
+    if not cap_handle_is_valid(regs)
+        return Err(VfError.NoGrant)
+    let irq: CapHandle = cap_kernel_grant(target, CAP_TYPE_IRQ, CAP_RIGHT_READ, vf.object_id)
+    if not cap_handle_is_valid(irq)
+        # The window was granted by this call a moment ago: it is held.
+        let _ = cap_kernel_take_back(target, regs)
+        return Err(VfError.NoGrant)
+    let reply = VfGrantReply {
+        irq: cap_handle_pack(irq), regs: cap_handle_pack(regs), regs_len: vf.regs_len,
+    }
+    Ok(reply)
+
+# `lent` names `pid` as the VF's target, revoked or not.
+fn lent_to(lent: VfLent, pid: u32) -> bool
+    match lent
+        Free => false
+        Held(h) => h.target == pid
+        Revoked(target) => target == pid
+
+# ============================================================================
+# Revocation
+# ============================================================================
+
+# Take back `held`, the VF in slot `slot`, from `holders.target`: the
+# target is told to exit, and its exit quiesces and resets the VF. The
+# record stays until then, so the VF is not given again while it runs.
+fn revoke(slot: i32, held: VfSlot, holders: VfHolders)
+    vf_slots[slot] = Some(VfSlot { vf: held.vf, lent: VfLent.Revoked(holders.target) })
+    # One already on its way out is not an error: its exit drops the record.
+    let _ = process_mark_exit(holders.target as u64)
+    klog("[vf] pid ")
+    klog_dec(holders.target as i64)
+    klog(": VF ")
+    klog_dec(held.vf.index as i64)
+    klog(" from pid ")
+    klog_dec(holders.owner as i64)
+    klog(" revoked\n")
+
+# Revoke each VF `owner` gave, of the PF behind IRQ object `pf`, or of any
+# PF when `pf` is None.
+fn revoke_given(owner: u32, pf: Option<u64>)
+    for slot in 0..VF_MAX
+        match vf_slots[slot]
+            Some(held) =>
+                match held.lent
+                    Held(h) =>
+                        if h.owner == owner and of_pf(held.vf, pf)
+                            revoke(slot, held, h)
+                    Free | Revoked => pass
+            None => pass
+
+fn of_pf(vf: VfDevice, pf: Option<u64>) -> bool
+    match pf
+        Some(id) => vf.pf == id
+        None => true
+
+# Owner `pid` is exiting (driver_quiesce): every VF it gave is revoked.
+pub fn vf_revoke_owner(pid: u32)
+    revoke_given(pid, None)
+
+# Owner `pid` is giving up the PF behind IRQ object `pf` (its quiesce):
+# every VF of it that `pid` gave is revoked.
+pub fn vf_revoke_device(pid: u32, pf: u64)
+    revoke_given(pid, Some(pf))
+
+# The PF behind IRQ object `pf` went from `from` to `to` whole
+# (drv_device_hand_over): the VFs `from` gave are `to`'s to revoke now.
+pub fn vf_hand_over(from: u32, to: u32, pf: u64)
+    for slot in 0..VF_MAX
+        match vf_slots[slot]
+            Some(held) =>
+                match held.lent
+                    Held(h) =>
+                        if h.owner == from and held.vf.pf == pf
+                            let moved = VfHolders { owner: to, target: h.target }
+                            vf_slots[slot] = Some(VfSlot { vf: held.vf, lent: VfLent.Held(moved) })
+                    Free | Revoked => pass
+            None => pass
+
+# Process `pid` is exiting, its driver_quiesce done: a VF it was given is
+# no longer lent. Its IRQ ownership goes with its capability table.
+pub fn vf_target_exited(pid: u32)
+    for slot in 0..VF_MAX
+        match vf_slots[slot]
+            Some(held) =>
+                if lent_to(held.lent, pid)
+                    vf_slots[slot] = Some(VfSlot { vf: held.vf, lent: VfLent.Free })
+            None => pass

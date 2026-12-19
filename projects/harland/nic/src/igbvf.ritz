@@ -1,0 +1,257 @@
+# The igbvf NIC: one virtual function of an 82576, driven by the process
+# netd leased it to (harland docs/NETWORK_FASTPATH.md section 2, tier 3)
+#
+# netd keeps the physical function and the switch (src/igb.ritz): it gives
+# the VF its MAC (a RAR entry), what it accepts (VMOLR, broadcast
+# included) and its RX and TX enables (VFRE, VFTE), then sends the app a
+# VfLease naming the VF's register window and interrupt. The app runs the
+# VF's queue 0 itself, with no netd on the packet path.
+#
+# The VF has no RCTL, TCTL, RAR or MTA of its own, and this driver never
+# writes VTCTRL.RST: a VF reset clears the VF's VFRE and VFTE bits, which
+# only the PF sets again, and nothing here talks to the PF's mailbox. So
+# bring-up stops and reprograms the queue rather than resetting the
+# function. The queue is the PF's AdvRing (src/igb_ring.ritz); what is the
+# VF's own is where its registers lie and its three MSI-X entries: queue
+# 0's RX cause on entry 0, TX on 1, the mailbox on 2.
+
+import driver_abi.link { NetInfo, NETDEV_TYPE_IGB }
+import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, MacAddr }
+import nic.e1000e { poll_clear, poll_set, READS_PER_MS }
+import nic.igb_regs
+import nic.igb_ring
+import nic.mmio { Regs }
+import ritzlib.endian {
+    endian_read_u32_le, endian_read_u64_le, endian_write_u32_le, endian_write_u64_le,
+}
+import ritzlib.span
+import ritzlib.strview { StrView }
+
+# ============================================================================
+# Registers and interrupts
+# ============================================================================
+
+# Queue 0's register blocks in the VF's window.
+fn vf_blocks() -> QueueBlocks
+    QueueBlocks { rx: REG_RDBAL0, tx: REG_TDBAL0 }
+
+# The first byte past queue 0's registers: a window shorter than this
+# cannot hold TXDCTL.
+pub const VF_QUEUE_REGS_END: u64 = (REG_TDBAL0 + QREG_DCTL + 4) as u64
+
+# Linux igbvf waits 10 ms for a queue to stop; each poll is a register read.
+const QUEUE_POLLS: u32 = 10 * READS_PER_MS
+
+const VF_ENTRY_RX: u16 = 0
+const VF_ENTRY_TX: u16 = 1
+const VF_ENTRY_MAILBOX: u16 = 2
+const VF_RX_BIT: u32 = 1 << (VF_ENTRY_RX as u32)
+const VF_TX_BIT: u32 = 1 << (VF_ENTRY_TX as u32)
+const VF_MAILBOX_BIT: u32 = 1 << (VF_ENTRY_MAILBOX as u32)
+const VF_QUEUE_BITS: u32 = VF_RX_BIT | VF_TX_BIT
+const VF_ALL_BITS: u32 = (1 << VF_MSIX_ENTRIES) - 1
+
+# ============================================================================
+# Errors
+# ============================================================================
+
+# Why IgbVfNic.up stopped. A link that is down is not one: link() reports
+# it.
+pub enum VfUpError
+    BadMac                           # a group or all-zero address
+    RxStillEnabled                   # RXDCTL.ENABLE never read back clear
+    TxStillEnabled                   # TXDCTL.ENABLE never read back clear
+    RxNotEnabled                     # RXDCTL.ENABLE never read back set
+    TxNotEnabled                     # TXDCTL.ENABLE never read back set
+
+impl VfUpError
+    # The text of a log line for a VF up refused.
+    pub fn name(self: VfUpError) -> StrView
+        match self
+            VfUpError.BadMac => "not a unicast MAC"
+            VfUpError.RxStillEnabled => "RX queue 0 would not stop"
+            VfUpError.TxStillEnabled => "TX queue 0 would not stop"
+            VfUpError.RxNotEnabled => "RX queue 0 would not start"
+            VfUpError.TxNotEnabled => "TX queue 0 would not start"
+
+# ============================================================================
+# The NIC
+# ============================================================================
+
+pub struct IgbVfNic<R: Regs>
+    regs: R                          # the VF's window
+    mac: MacAddr
+    ring: AdvRing
+
+impl<R: Regs> IgbVfNic<R>
+    # Bring VF queue 0 up over `regs` with the MAC netd gave it: every cause
+    # masked and acknowledged, both queues stopped, their rings laid over
+    # `dma` with every RX slot posted, both queues started, the causes
+    # routed. The causes stay masked until the first irq_arm, and the first
+    # kick writes RDT. Returns the link record; BadMac before anything is
+    # written, or the queue that did not stop or start.
+    pub fn up(self: @&IgbVfNic<R>, regs: R, mac: MacAddr, dma: IgbDma) -> Result<NetInfo, VfUpError>
+        if not mac_usable(mac)
+            return Err(VfUpError.BadMac)
+        self.regs = regs
+        self.mac = mac
+        self.regs.wr(REG_VTEIMC, VF_ALL_BITS)
+        self.regs.wr(REG_VTEICR, VF_ALL_BITS)
+        let q: QueueBlocks = vf_blocks()
+        self.queue_stop(q.rx + QREG_DCTL, VfUpError.RxStillEnabled)?
+        self.queue_stop(q.tx + QREG_DCTL, VfUpError.TxStillEnabled)?
+        self.ring.layout(dma)
+        program_rings(@&self.regs, q, dma)
+        self.queue_start(q.rx + QREG_DCTL, VfUpError.RxNotEnabled)?
+        self.queue_start(q.tx + QREG_DCTL, VfUpError.TxNotEnabled)?
+        self.route_irqs()
+        Ok(self.link())
+
+    fn queue_stop(self: @&IgbVfNic<R>, dctl: u32, stuck: VfUpError) -> Result<(), VfUpError>
+        self.regs.wr(dctl, self.regs.rd(dctl) & (0xFFFFFFFF ^ QUEUE_ENABLE))
+        if not poll_clear(@&self.regs, dctl, QUEUE_ENABLE, QUEUE_POLLS)
+            return Err(stuck)
+        Ok(())
+
+    fn queue_start(self: @&IgbVfNic<R>, dctl: u32, stuck: VfUpError) -> Result<(), VfUpError>
+        self.regs.wr(dctl, self.regs.rd(dctl) | QUEUE_ENABLE)
+        if not poll_set(@&self.regs, dctl, QUEUE_ENABLE, QUEUE_POLLS)
+            return Err(stuck)
+        Ok(())
+
+    # Linux igbvf_configure_msix: queue 0's causes through VTIVAR, the
+    # mailbox through VTIVAR_MISC, the queue bits cleared as their message
+    # goes (VTEIAC).
+    fn route_irqs(self: @&IgbVfNic<R>)
+        self.regs.wr(REG_VTIVAR, ivar_byte(VF_ENTRY_RX) | (ivar_byte(VF_ENTRY_TX) << 8))
+        self.regs.wr(REG_VTIVAR_MISC, ivar_byte(VF_ENTRY_MAILBOX))
+        self.regs.wr(REG_VTEIAC, VF_QUEUE_BITS)
+
+    # Frames queue 0 dropped on receive (AdvRing.rx_dropped).
+    pub fn rx_dropped(self: @IgbVfNic<R>) -> u64
+        self.ring.rx_dropped()
+
+    # Frames queue 0 refused to send (AdvRing.tx_refused).
+    pub fn tx_refused(self: @IgbVfNic<R>) -> u64
+        self.ring.tx_refused()
+
+impl<R: Regs> Queue for IgbVfNic<R>
+    fn rx_burst(self: @&IgbVfNic<R>, frames: [RxFrame]) -> i64
+        self.ring.rx_burst(frames)
+
+    fn rx_release(self: @&IgbVfNic<R>, frames: [RxFrame])
+        self.ring.rx_release(frames)
+
+    fn tx_buffer(self: @&IgbVfNic<R>) -> Option<TxFrame>
+        self.ring.tx_buffer()
+
+    fn tx_free(self: @&IgbVfNic<R>) -> i64
+        self.ring.tx_free()
+
+    fn tx_return(self: @&IgbVfNic<R>, frame: TxFrame)
+        self.ring.tx_return(frame)
+
+    fn tx_burst(self: @&IgbVfNic<R>, frames: [TxFrame])
+        self.ring.tx_burst(frames)
+
+    # No checksum offload is programmed.
+    fn tx_csum_offload(self: @IgbVfNic<R>) -> bool
+        false
+
+    # No segmentation offload either: TSO needs the checksum offload above.
+    fn tx_tso_bytes(self: @IgbVfNic<R>) -> i64
+        0
+
+    fn kick(self: @&IgbVfNic<R>)
+        let due: Doorbells = self.ring.take_doorbells()
+        ring_doorbells(@&self.regs, vf_blocks(), due)
+
+    # The queue's entries off; the mailbox's stays as it was.
+    fn irq_mask(self: @&IgbVfNic<R>)
+        self.regs.wr(REG_VTEIMC, VF_QUEUE_BITS)
+
+    # Acknowledge every cause in VTEICR, then unmask RX and the mailbox, and
+    # TX too with IrqOn.RxAndTx.
+    fn irq_arm(self: @&IgbVfNic<R>, on: IrqOn)
+        self.regs.wr(REG_VTEICR, VF_ALL_BITS)
+        match on
+            IrqOn.Rx =>
+                self.regs.wr(REG_VTEIMC, VF_TX_BIT)
+                self.regs.wr(REG_VTEIMS, VF_RX_BIT | VF_MAILBOX_BIT)
+            IrqOn.RxAndTx =>
+                self.regs.wr(REG_VTEIMS, VF_ALL_BITS)
+
+impl<R: Regs> NicControl for IgbVfNic<R>
+    fn link(self: @IgbVfNic<R>) -> NetInfo
+        var up: u8 = 0
+        if (self.regs.rd(REG_VTSTATUS) & STATUS_LU) != 0
+            up = 1
+        NetInfo { mac: self.mac, link_up: up, device_type: NETDEV_TYPE_IGB, mtu: IGB_MTU }
+
+    # The PF owns the MTA and the VF's VMOLR: a VF has no filter to change.
+    fn join_multicast(self: @&IgbVfNic<R>, mac: MacAddr)
+        pass
+
+    fn leave_multicast(self: @&IgbVfNic<R>, mac: MacAddr)
+        pass
+
+# ============================================================================
+# The lease record
+# ============================================================================
+
+# What netd sends the process it leases a VF to (EV_VF's payload). The
+# handles are in that process's table.
+pub struct VfLease
+    vf: u32                          # the VF's index: its VMDq pool
+    mac: MacAddr                     # the MAC netd gave it
+    irq: u64                         # packed IRQ handle: the VF as a device
+    regs: u64                        # packed MMIO handle: its register window
+    regs_len: u64                    # that window's length in bytes
+
+# The record, little-endian with no padding: vf (u32), the MAC's six
+# bytes, irq, regs and regs_len (u64).
+const LEASE_VF_AT: i64 = 0
+const LEASE_MAC_AT: i64 = 4
+const LEASE_IRQ_AT: i64 = LEASE_MAC_AT + 6
+const LEASE_REGS_AT: i64 = LEASE_IRQ_AT + 8
+const LEASE_REGS_LEN_AT: i64 = LEASE_REGS_AT + 8
+pub const VF_LEASE_BYTES: i64 = LEASE_REGS_LEN_AT + 8
+
+impl VfLease
+    # This lease as its record at the start of `out`. Returns
+    # VF_LEASE_BYTES; None, with nothing written, when `out` is shorter.
+    pub fn write_to(self: @VfLease, out: [u8]) -> Option<i64>
+        if out.len < VF_LEASE_BYTES
+            return None
+        endian_write_u32_le(out, LEASE_VF_AT, self.vf)
+        for i in 0..6
+            out[LEASE_MAC_AT + i] = self.mac[i]
+        endian_write_u64_le(out, LEASE_IRQ_AT, self.irq)
+        endian_write_u64_le(out, LEASE_REGS_AT, self.regs)
+        endian_write_u64_le(out, LEASE_REGS_LEN_AT, self.regs_len)
+        Some(VF_LEASE_BYTES)
+
+    # The lease a record names, or None for one this driver would not run:
+    # not VF_LEASE_BYTES long, a VF index past IGB_MAX_VFS, a group or
+    # all-zero MAC, or a window too short to hold queue 0's registers.
+    pub fn parse(b: [u8]) -> Option<VfLease>
+        if b.len != VF_LEASE_BYTES
+            return None
+        let vf: u32 = endian_read_u32_le(b, LEASE_VF_AT)
+        if vf >= IGB_MAX_VFS
+            return None
+        var mac: MacAddr = [0, 0, 0, 0, 0, 0]
+        for i in 0..6
+            mac[i] = b[LEASE_MAC_AT + i]
+        if not mac_usable(mac)
+            return None
+        let regs_len: u64 = endian_read_u64_le(b, LEASE_REGS_LEN_AT)
+        if regs_len < VF_QUEUE_REGS_END
+            return None
+        Some(VfLease {
+            vf: vf,
+            mac: mac,
+            irq: endian_read_u64_le(b, LEASE_IRQ_AT),
+            regs: endian_read_u64_le(b, LEASE_REGS_AT),
+            regs_len: regs_len
+        })

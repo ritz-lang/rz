@@ -88,7 +88,7 @@ DISPATCHED = {
     "Exit", "Open", "Close", "Write", "DebugPrint", "Read", "Yield", "Getpid",
     "Readdir", "Spawn", "SpawnArgs", "SpawnBg", "Wait", "ChannelCreate", "IpcSend",
     "IpcRecv", "IpcClose", "CapGrant", "CapRevoke", "CapClose", "CapDerive", "CapInfo",
-    "CapCheck", "NsNarrow", "Mmap", "Munmap", "Getcwd", "Chdir", "Symlink", "Readlink", "Lstat", "Fsync", "InputPoll", "InputRead", "InputAxis", "DeviceAssign", "DeviceFreeze", "QueueGrant",
+    "CapCheck", "NsNarrow", "Mmap", "Munmap", "Getcwd", "Chdir", "Symlink", "Readlink", "Lstat", "Fsync", "InputPoll", "InputRead", "InputAxis", "DeviceAssign", "DeviceFreeze", "QueueGrant", "VfGrant",
     "AcpiPoweroff", "FbInfo", "FbMap", "FbEpoch", "FbPresent", "IvshmemMap", "GpuSubmit", "GpuMap", "Lseek", "Mkdir", "TtyGetattr", "TtySetattr", "TtySetfg",
     "Sync", "Smp", "ShmMap", "DrvIrqWait", "DrvMmioMap", "DrvDmaAlloc", "DrvDmaFree", "NetInfo", "NetAddr", "NetAttach", "Poll",
     "ShmWait", "ShmNotify", "NetPublish", "NetPublishAsync", "DrvNotifyWait",

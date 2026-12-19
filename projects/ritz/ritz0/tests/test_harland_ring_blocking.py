@@ -101,6 +101,9 @@ NON_BLOCKING = {
     # QueueGrant (0x80B): maps one queue pair into a QUEUE holder, records
     # the share and returns; netd calls it when it grants APP_QUEUE.
     "QueueGrant",
+    # VfGrant (0x80C): grants one SR-IOV VF's IRQ and register window to a
+    # VF holder, records the grant and returns.
+    "VfGrant",
 }
 ALLOWED = NON_BLOCKING | {"DrvNotifyWait"}
 

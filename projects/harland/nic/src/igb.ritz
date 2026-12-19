@@ -23,32 +23,31 @@
 #   PF EICR bits 22 - 3n .. 24 - 3n, so the PF keeps to the bottom entries
 #   (PF_VECTORS).
 #
-# A ring of 32 descriptors, 2 KiB buffers, no offloads: the ownership and
-# reclaim rules are E1000eNic's (src/e1000e.ritz header).
+# The queue itself, its descriptors and buffers, is the AdvRing of
+# src/igb_ring.ritz, which a VF's driver (src/igbvf.ritz) shares.
 
 import driver_abi.boot { DriverBoot, DRIVER_IRQ_MSIX }
-import driver_abi.link { NetInfo, NETDEV_TYPE_IGB, ETH_HEADER_LEN }
-import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, DmaRun, MacAddr, ipv6_all_nodes_mac }
+import driver_abi.link { NetInfo, NETDEV_TYPE_IGB }
+import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, MacAddr, ipv6_all_nodes_mac }
 import nic.e1000e {
-    FreeBufs, PhyError, LinkState, mta_slot, poll_clear, mdic_op, status_link,
+    PhyError, LinkState, mta_slot, poll_clear, mdic_op, status_link,
     MTA_WORDS, MASTER_POLLS, RESET_POLLS, MII_BMCR, BMCR_ANENABLE, BMCR_ANRESTART,
     MDIC_OP_READ, MDIC_OP_WRITE, MDIC_REG_SHIFT, MDIC_PHY_SHIFT, PHY_ADDR,
 }
 import nic.igb_regs
-import ritzlib.span
 import ritzlib.strview { StrView }
 
 import nic.mmio { Regs, MmioRegs }
+pub import nic.igb_ring
 
 # ============================================================================
 # Pools, queues, vectors
 # ============================================================================
 
 pub const IGB_DEV_82576: u16 = 0x10C9
-# Pools 0..6 are the VFs'; the PF's is the last.
-pub const PF_POOL: u32 = 7
+# Pools 0..IGB_MAX_VFS - 1 are the VFs'; the PF's is the last.
+pub const PF_POOL: u32 = IGB_MAX_VFS
 pub const PF_QUEUE: u32 = PF_POOL
-pub const IGB_MAX_VFS: u32 = PF_POOL
 # The PF's MSI-X entries, 0..PF_VECTORS: below every VF's EICR bits.
 pub const PF_VECTORS: u16 = 3
 # The VF's RAR entry counts down from the last, as Linux igb's do.
@@ -57,74 +56,7 @@ fn vf_rar(vf: u32) -> u32
 
 # The 82576 is a gigabit part: the rate a VF's limit divides.
 pub const IGB_LINK_MBPS: u32 = 1000
-pub const IGB_MTU: u32 = 1500
 pub const VLAN_MAX: u16 = 4094
-
-# ============================================================================
-# Descriptors and buffers
-# ============================================================================
-
-pub const IGB_RING: u32 = 32                    # FreeBufs' capacity
-pub const IGB_DESC_BYTES: u64 = 16
-pub const IGB_BUF_SIZE: u64 = 2048
-pub const IGB_RING_USABLE: u32 = IGB_RING - 1
-
-# The advanced receive descriptor (82576 section 7.1.5). Software writes
-# the read format: `pkt` the buffer's IOVA, `hdr` 0 (no header split). The
-# device writes back over it: `hdr` holds the status and errors in bits
-# 31:0 and the length in bits 47:32.
-pub struct AdvRxDesc
-    pkt: u64
-    hdr: u64
-
-pub const ADV_RXD_DD: u32 = 1 << 0
-pub const ADV_RXD_EOP: u32 = 1 << 1
-# CE, SE, SEQ, CXE, RXE: the frame is bad (Linux
-# E1000_RXDEXT_ERR_FRAME_ERR_MASK).
-pub const RXDEXT_ERR_RXE: u32 = 1 << 31
-pub const RXDEXT_ERR_FRAME: u32 = 0x97000000
-
-fn rx_status(d: AdvRxDesc) -> u32
-    (d.hdr & 0xFFFFFFFF) as u32
-
-fn rx_length(d: AdvRxDesc) -> u64
-    (d.hdr >> 32) & 0xFFFF
-
-# The advanced transmit data descriptor (82576 section 7.2.2.3). The device
-# writes DD into bit 0 of `olinfo_status`.
-pub struct AdvTxDesc
-    addr: u64
-    cmd_type_len: u32
-    olinfo_status: u32
-
-pub const TXD_DTYP_DATA: u32 = 0x00300000
-pub const TXD_DCMD_EOP: u32 = 1 << 24
-pub const TXD_DCMD_IFCS: u32 = 1 << 25
-pub const TXD_DCMD_RS: u32 = 1 << 27
-pub const TXD_DCMD_DEXT: u32 = 1 << 29
-pub const TXD_PAYLEN_SHIFT: u32 = 14
-pub const ADV_TXD_DD: u32 = 1 << 0
-pub const TXD_CMD: u32 = TXD_DTYP_DATA | TXD_DCMD_EOP | TXD_DCMD_IFCS | TXD_DCMD_RS | TXD_DCMD_DEXT
-
-pub fn igb_ring_bytes() -> u64
-    (IGB_RING as u64) * IGB_DESC_BYTES
-
-pub fn igb_pool_bytes() -> u64
-    (IGB_RING as u64) * IGB_BUF_SIZE
-
-# The four runs netd allocates: each ring (igb_ring_bytes) and each pool
-# (igb_pool_bytes).
-pub struct IgbDma
-    rx_ring: DmaRun
-    tx_ring: DmaRun
-    rx_pool: DmaRun
-    tx_pool: DmaRun
-
-fn buf_iova(run: DmaRun, b: u32) -> u64
-    run.iova + (b as u64) * IGB_BUF_SIZE
-
-fn buf(run: DmaRun, b: u32) -> [u8]
-    span_from_ptr<u8>((run.virt + (b as u64) * IGB_BUF_SIZE) as *u8, IGB_BUF_SIZE as i64)
 
 # ============================================================================
 # Interrupts
@@ -156,9 +88,6 @@ pub fn igb_msix(b: DriverBoot) -> Option<IgbMsix>
     if b.msix_rx >= PF_VECTORS or b.msix_tx >= PF_VECTORS or b.msix_config >= PF_VECTORS
         return None
     Some(IgbMsix { rx: b.msix_rx, tx: b.msix_tx, other: b.msix_config })
-
-fn ivar_byte(entry: u16) -> u32
-    ((entry as u32) & IVAR_ENTRY_MASK) | IVAR_BYTE_VALID
 
 # ============================================================================
 # Errors
@@ -223,14 +152,6 @@ pub fn vf_default_mac(pf: MacAddr, vf: u32) -> MacAddr
     m[3] = pf[3] ^ (0x80 | ((vf as u8) & 0x7F))
     m
 
-fn mac_usable(m: MacAddr) -> bool
-    if (m[0] & 1) != 0
-        return false
-    for i in 0..6
-        if m[i] != 0
-            return true
-    false
-
 # RTTBCNRC for a limit of `mbps` on a link of IGB_LINK_MBPS: the ratio as
 # an integer part and a fraction in 1/16384ths (Linux igb_set_vf_rate_limit).
 fn rate_factor(mbps: u32) -> u32
@@ -265,30 +186,13 @@ pub struct IgbNic<R: Regs>
     # The port VLAN each VF has, 0 for none: VFTA keeps a VLAN's bit while
     # any VF has it.
     vf_vlan: [7]u16                  # IGB_MAX_VFS
-    rx_desc: [AdvRxDesc]
-    tx_desc: [AdvTxDesc]
-    rx_pool: DmaRun
-    tx_pool: DmaRun
     mac: [6]u8
     mta: [MTA_WORDS]u32              # the MTA's shadow (E1000eNic.mta)
-    rx_slot: [32]u32                 # IGB_RING
-    rx_next: u32
-    rx_tail: u32
-    rx_free: FreeBufs
-    rx_out: [32]bool
-    tx_slot: [32]u32
-    tx_next: u32
-    tx_clean: u32
-    tx_spare: FreeBufs
-    tx_held: [32]bool
-    tx_busy: u32
-    rx_due: bool
-    tx_due: bool
-    rx_dropped: u64
-    tx_refused: u64
+    ring: AdvRing
 
-fn next_slot(s: u32) -> u32
-    (s + 1) % IGB_RING
+# The PF queue's register blocks.
+fn pf_blocks() -> QueueBlocks
+    QueueBlocks { rx: rxq_reg(PF_QUEUE, 0), tx: txq_reg(PF_QUEUE, 0) }
 
 impl<R: Regs> IgbNic<R>
     # Bring the PF up over `regs` with `vf_count` VFs enabled on the PCI
@@ -316,9 +220,8 @@ impl<R: Regs> IgbNic<R>
             self.regs.wr(REG_MTA + 4 * i, 0)
         self.join_multicast(ipv6_all_nodes_mac())
         self.switch_pf()
-        self.layout(dma)
-        self.program_rx(dma.rx_ring)
-        self.program_tx(dma.tx_ring)
+        self.ring.layout(dma)
+        self.start_queue(dma)
         self.route_irqs()
         self.link_up_start()?
         Ok(self.link())
@@ -385,54 +288,14 @@ impl<R: Regs> IgbNic<R>
         self.regs.wr(REG_DTXSWC, DTXSWC_VMDQ_LOOPBACK_EN)
         self.regs.wr(REG_RTTBCNRM, RTTBCNRM_MMW)
 
-    fn layout(self: @&IgbNic<R>, dma: IgbDma)
-        self.rx_desc = span_from_ptr<AdvRxDesc>(dma.rx_ring.virt as *AdvRxDesc, IGB_RING as i64)
-        self.tx_desc = span_from_ptr<AdvTxDesc>(dma.tx_ring.virt as *AdvTxDesc, IGB_RING as i64)
-        self.rx_pool = dma.rx_pool
-        self.tx_pool = dma.tx_pool
-        self.rx_next = 0
-        self.rx_tail = 0
-        self.tx_next = 0
-        self.tx_clean = 0
-        self.tx_busy = 0
-        self.rx_free.count = 0
-        self.tx_spare.count = 0
-        self.rx_due = false
-        self.tx_due = false
-        self.rx_dropped = 0
-        self.tx_refused = 0
-        # Pushed high to low, so buffer 0 comes off first.
-        var b: u32 = IGB_RING
-        while b > 0
-            b = b - 1
-            self.rx_out[b] = false
-            self.tx_held[b] = false
-            self.rx_free.push(b)
-            self.tx_spare.push(b)
-        for s in 0..IGB_RING
-            self.rx_desc[s as i64] = AdvRxDesc { pkt: 0, hdr: 0 }
-            self.tx_desc[s as i64] = AdvTxDesc { addr: 0, cmd_type_len: 0, olinfo_status: 0 }
-        self.rx_refill()
-
-    fn program_rx(self: @&IgbNic<R>, ring: DmaRun)
-        let q: u32 = PF_QUEUE
-        self.regs.wr(rxq_reg(q, QREG_BAL), (ring.iova & 0xFFFFFFFF) as u32)
-        self.regs.wr(rxq_reg(q, QREG_BAH), (ring.iova >> 32) as u32)
-        self.regs.wr(rxq_reg(q, QREG_LEN), igb_ring_bytes() as u32)
-        self.regs.wr(rxq_reg(q, QREG_SRRCTL), SRRCTL_DESCTYPE_ADV_ONEBUF | SRRCTL_BSIZEPKT_2K)
-        self.regs.wr(rxq_reg(q, QREG_HEAD), 0)
-        self.regs.wr(rxq_reg(q, QREG_TAIL), 0)
-        self.regs.wr(rxq_reg(q, QREG_DCTL), self.regs.rd(rxq_reg(q, QREG_DCTL)) | QUEUE_ENABLE)
+    # The PF queue over `dma`'s rings, both halves enabled, then the RX and
+    # TX units.
+    fn start_queue(self: @&IgbNic<R>, dma: IgbDma)
+        let q: QueueBlocks = pf_blocks()
+        program_rings(@&self.regs, q, dma)
+        self.regs.wr(q.rx + QREG_DCTL, self.regs.rd(q.rx + QREG_DCTL) | QUEUE_ENABLE)
+        self.regs.wr(q.tx + QREG_DCTL, self.regs.rd(q.tx + QREG_DCTL) | QUEUE_ENABLE)
         self.regs.wr(REG_RCTL, RCTL_VALUE)
-
-    fn program_tx(self: @&IgbNic<R>, ring: DmaRun)
-        let q: u32 = PF_QUEUE
-        self.regs.wr(txq_reg(q, QREG_BAL), (ring.iova & 0xFFFFFFFF) as u32)
-        self.regs.wr(txq_reg(q, QREG_BAH), (ring.iova >> 32) as u32)
-        self.regs.wr(txq_reg(q, QREG_LEN), igb_ring_bytes() as u32)
-        self.regs.wr(txq_reg(q, QREG_HEAD), 0)
-        self.regs.wr(txq_reg(q, QREG_TAIL), 0)
-        self.regs.wr(txq_reg(q, QREG_DCTL), self.regs.rd(txq_reg(q, QREG_DCTL)) | QUEUE_ENABLE)
         self.regs.wr(REG_TCTL, TCTL_VALUE)
 
     # MSI-X mode (Linux igb_configure_msix for the 82576): the PF queue's
@@ -542,129 +405,32 @@ impl<R: Regs> IgbNic<R>
         else
             self.regs.wr(off, v & (0xFFFFFFFF ^ bit))
 
-    fn rx_refill(self: @&IgbNic<R>)
-        while next_slot(self.rx_tail) != self.rx_next
-            let b: u32 = match self.rx_free.pop()
-                Some(x) => x
-                None => return
-            let s: u32 = self.rx_tail
-            self.rx_slot[s] = b
-            self.rx_desc[s as i64] = AdvRxDesc { pkt: buf_iova(self.rx_pool, b), hdr: 0 }
-            self.rx_tail = next_slot(s)
-            self.rx_due = true
+    # Frames the PF queue dropped on receive (AdvRing.rx_dropped).
+    pub fn rx_dropped(self: @IgbNic<R>) -> u64
+        self.ring.rx_dropped()
 
-    fn tx_reclaim(self: @&IgbNic<R>)
-        while self.tx_clean != self.tx_next
-            let s: u32 = self.tx_clean
-            if (self.tx_desc[s as i64].olinfo_status & ADV_TXD_DD) == 0
-                return
-            self.tx_desc[s as i64].olinfo_status = 0
-            self.tx_spare.push(self.tx_slot[s])
-            self.tx_busy = self.tx_busy - 1
-            self.tx_clean = next_slot(s)
-
-    # The frame at rx_next once the device has set DD, in place; a frame
-    # with errors, without EOP, empty or past the buffer is counted and its
-    # buffer reposted. The caller has fenced.
-    fn rx_one(self: @&IgbNic<R>) -> Option<RxFrame>
-        while self.rx_next != self.rx_tail
-            let s: u32 = self.rx_next
-            let d: AdvRxDesc = self.rx_desc[s as i64]
-            let st: u32 = rx_status(d)
-            if (st & ADV_RXD_DD) == 0
-                return None
-            # DD is read before the rest of the descriptor and the buffer.
-            fence()
-            let wb: AdvRxDesc = self.rx_desc[s as i64]
-            let status: u32 = rx_status(wb)
-            let len: u64 = rx_length(wb)
-            self.rx_next = next_slot(s)
-            let b: u32 = self.rx_slot[s]
-            let whole: bool = (status & ADV_RXD_EOP) != 0 and (status & RXDEXT_ERR_FRAME) == 0
-            if not whole or len == 0 or len > IGB_BUF_SIZE
-                self.rx_dropped = self.rx_dropped + 1
-                self.rx_free.push(b)
-                self.rx_refill()
-                continue
-            self.rx_out[b] = true
-            let bytes: [u8] = buf(self.rx_pool, b)
-            return Some(RxFrame { bytes: bytes[0..len as i64], token: b, csum_ok: false })
-        None
-
-    fn rx_give_back(self: @&IgbNic<R>, f: RxFrame)
-        if f.token >= IGB_RING or not self.rx_out[f.token]
-            return
-        self.rx_out[f.token] = false
-        self.rx_free.push(f.token)
-        self.rx_refill()
-
-    fn tx_give_back(self: @&IgbNic<R>, b: u32)
-        self.tx_held[b] = false
-        self.tx_spare.push(b)
-        self.tx_busy = self.tx_busy - 1
-
-    # The data descriptor at tx_next: EOP, IFCS, RS, the frame's length and
-    # PAYLEN. TCTL.PSP pads a short frame. A frame not at its buffer's
-    # start, a runt or one past the buffer goes back unsent.
-    fn tx_post(self: @&IgbNic<R>, f: TxFrame)
-        if f.token >= IGB_RING or not self.tx_held[f.token]
-            return
-        let b: u32 = f.token
-        let len: i64 = f.bytes.len
-        let start: u64 = buf(self.tx_pool, b).ptr as u64
-        let runt: bool = len < ETH_HEADER_LEN as i64
-        if f.bytes.ptr as u64 != start or runt or len as u64 > IGB_BUF_SIZE
-            self.tx_refused = self.tx_refused + 1
-            self.tx_give_back(b)
-            return
-        self.tx_held[b] = false
-        let s: u32 = self.tx_next
-        self.tx_slot[s] = b
-        self.tx_desc[s as i64] = AdvTxDesc {
-            addr: buf_iova(self.tx_pool, b),
-            cmd_type_len: (len as u32) | TXD_CMD,
-            olinfo_status: (len as u32) << TXD_PAYLEN_SHIFT
-        }
-        self.tx_next = next_slot(s)
-        self.tx_due = true
+    # Frames the PF queue refused to send (AdvRing.tx_refused).
+    pub fn tx_refused(self: @IgbNic<R>) -> u64
+        self.ring.tx_refused()
 
 impl<R: Regs> Queue for IgbNic<R>
     fn rx_burst(self: @&IgbNic<R>, frames: [RxFrame]) -> i64
-        fence()
-        for i in 0..frames.len
-            match self.rx_one()
-                Some(f) => frames[i] = f
-                None => return i
-        frames.len
+        self.ring.rx_burst(frames)
 
     fn rx_release(self: @&IgbNic<R>, frames: [RxFrame])
-        for f in frames
-            self.rx_give_back(f)
+        self.ring.rx_release(frames)
 
     fn tx_buffer(self: @&IgbNic<R>) -> Option<TxFrame>
-        fence()
-        self.tx_reclaim()
-        if self.tx_busy >= IGB_RING_USABLE
-            return None
-        let b: u32 = self.tx_spare.pop()?
-        self.tx_held[b] = true
-        self.tx_busy = self.tx_busy + 1
-        Some(TxFrame { bytes: buf(self.tx_pool, b), token: b, csum_start: 0, csum_off: 0 })
+        self.ring.tx_buffer()
 
     fn tx_free(self: @&IgbNic<R>) -> i64
-        fence()
-        self.tx_reclaim()
-        if self.tx_busy >= IGB_RING_USABLE
-            return 0
-        (IGB_RING_USABLE - self.tx_busy) as i64
+        self.ring.tx_free()
 
     fn tx_return(self: @&IgbNic<R>, frame: TxFrame)
-        if frame.token < IGB_RING and self.tx_held[frame.token]
-            self.tx_give_back(frame.token)
+        self.ring.tx_return(frame)
 
     fn tx_burst(self: @&IgbNic<R>, frames: [TxFrame])
-        for f in frames
-            self.tx_post(f)
+        self.ring.tx_burst(frames)
 
     # No checksum offload is programmed.
     fn tx_csum_offload(self: @IgbNic<R>) -> bool
@@ -675,15 +441,8 @@ impl<R: Regs> Queue for IgbNic<R>
         0
 
     fn kick(self: @&IgbNic<R>)
-        if not self.rx_due and not self.tx_due
-            return
-        fence()
-        if self.rx_due
-            self.rx_due = false
-            self.regs.wr(rxq_reg(PF_QUEUE, QREG_TAIL), self.rx_tail)
-        if self.tx_due
-            self.tx_due = false
-            self.regs.wr(txq_reg(PF_QUEUE, QREG_TAIL), self.tx_next)
+        let due: Doorbells = self.ring.take_doorbells()
+        ring_doorbells(@&self.regs, pf_blocks(), due)
 
     # The queue's vectors off in EIMS; Other (link changes) stays live.
     fn irq_mask(self: @&IgbNic<R>)

@@ -1,0 +1,69 @@
+# drivers/igb_vf.ritz - the kernel's quiesce of one igb virtual function
+#
+# A VF given to a process (VfGrant) is reset when that process goes
+# (syscall/runtime/driver.ritz quiesce_device): its causes masked, then its
+# own CTRL.RST, which stops its queues and leaves the PF's and the other
+# VFs' alone. The registers are a VfRegs, so
+# ritz0/tests/test_harland_igb_vf.py runs the reset against a fake.
+
+import ritzlib.strview { StrView }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import io { cpu_pause }
+
+# The VF's registers in its own BAR0 (82576 datasheet section 8.28; each
+# is the PF's register of the VF's pool).
+const VF_REG_CTRL: u32 = 0x0000              # CTRL: the PF's VTCTRL
+const VF_REG_EIMC: u32 = 0x1528              # EIMC: the PF's VTEIMC
+const VF_CTRL_RST: u32 = 1 << 26             # CTRL.RST: self-clearing
+const VF_MASK_ALL: u32 = 0xFFFFFFFF
+# How long CTRL.RST may take to read clear, as the PF's: 100 ms.
+const VF_RESET_US: u64 = 100000
+
+# A VF's register window: one 32-bit read and write at a byte offset.
+pub trait VfRegs
+    fn rd(self: @Self, off: u32) -> u32
+    fn wr(self: @&Self, off: u32, v: u32)
+
+# The VF's BAR0 as the kernel maps it, at `base`: the kernel's own
+# mapping, made at the probe and kept until reboot, so it outlives every
+# holder of the VF. Every offset this module passes is a constant register
+# below the window's 16 KiB.
+pub struct VfMmio
+    base: u64
+
+impl VfRegs for VfMmio
+    fn rd(self: @VfMmio, off: u32) -> u32
+        volatile_load((self.base + off as u64) as *u32)
+
+    fn wr(self: @&VfMmio, off: u32, v: u32)
+        volatile_store((self.base + off as u64) as *u32, v)
+
+# How igb_vf_reset ended.
+pub enum VfReset
+    Done                             # CTRL.RST read clear
+    Stuck                            # it never did
+
+impl VfReset
+    # The text of the kernel's log line for how the reset ended.
+    pub fn name(self: VfReset) -> StrView
+        match self
+            Done => "reset"
+            Stuck => "CTRL.RST never cleared"
+
+# Mask every cause of the VF: nothing it latches raises its MSI-X vector.
+pub fn igb_vf_mask<R: VfRegs>(regs: @&R)
+    regs.wr(VF_REG_EIMC, VF_MASK_ALL)
+
+# Reset the VF: mask its causes, set its CTRL.RST and wait up to
+# VF_RESET_US for it to read clear, then mask again. Stuck when it never
+# clears; its causes stay masked.
+pub fn igb_vf_reset<R: VfRegs>(regs: @&R) -> VfReset
+    igb_vf_mask(regs)
+    regs.wr(VF_REG_CTRL, regs.rd(VF_REG_CTRL) | VF_CTRL_RST)
+    let deadline: u64 = deadline_after_us(VF_RESET_US)
+    while (regs.rd(VF_REG_CTRL) & VF_CTRL_RST) != 0
+        if deadline_passed(deadline)
+            return VfReset.Stuck
+        cpu_pause()
+    igb_vf_mask(regs)
+    VfReset.Done

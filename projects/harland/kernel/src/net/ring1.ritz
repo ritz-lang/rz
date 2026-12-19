@@ -107,14 +107,15 @@ import syscall.runtime.net {
 import syscall.runtime.driver {
     HandOver, drv_device_bind, drv_device_fit, drv_device_unmask, drv_device_hand_over,
 }
+import syscall.runtime.vf { VfDevice, vf_register }
 import syscall.runtime.process { process_create_init, process_spawn_program, process_spawn_program_held, process_start_on, process_mark_exit, process_wait }
 import boot_options { boot_cmdline, cmdline_has_kernel_word }
-import drivers.nic { NicGrant, NicIrq, nic_msix_aim, nic_msi_aim }
+import drivers.nic { NicGrant, NicIrq, NicReset, NIC_MSIX_ENTRIES, nic_msix_aim, nic_msi_aim }
 import arch.x86_64.cpu_map { place_pinned, cpu_map_apic_id }
 import proc.place { place_reserve }
 import drivers.virtio.net { virtio_net_ring1_probe }
 import drivers.e1000e { e1000e_ring1_probe }
-import drivers.igb { igb_ring1_probe }
+import drivers.igb { IgbVfRecord, igb_ring1_probe, igb_vf }
 import drivers.virtio.window { VioWindow, vio_window_find, vio_window_bind_device }
 import syscall.stack { kstack_top }
 import driver_abi.boot { netd_poll_us, DriverBoot, DriverWindow, DRV_RING_BASE, DRIVER_BOOT_MAGIC, DRIVER_BOOT_WINDOWS, NIC_KIND_E1000E, NIC_KIND_IGB, DRIVER_IRQ_MSIX, DRIVER_IRQ_MSI, driver_boot_at }
@@ -254,6 +255,7 @@ fn ring1_fail(why: StrView) -> bool
 # mapped in its private domain, recorded for driver_quiesce (its reset
 # and MSI-X table through the kernel's own mappings), and named by each of
 # its MMIO windows, so QueueGrant lends its doorbells under its IRQ only.
+# An igb's VFs become devices of their own beside it (ring1_vf_objects).
 fn ring1_device_object(g: NicGrant) -> Option<u64>
     let obj: u64 = NIC_IRQ_OBJECT_BASE | g.sid as u64
     if not irq_object_register(obj, g.vector)
@@ -267,7 +269,44 @@ fn ring1_device_object(g: NicGrant) -> Option<u64>
         if not vio_window_bind_device(g.window_ids[i], obj)
             return None
         i = i + 1
+    if g.kind == NIC_KIND_IGB
+        ring1_vf_objects(obj, g.vf_count)
     Some(obj)
+
+# Each of the `count` VFs the igb probe brought up as a device of its own
+# under the PF's object `pf`, for VfGrant. A VF whose object is not made
+# stops the count there, logged: it, and the VFs after it, stay the
+# kernel's, and the PF goes on.
+fn ring1_vf_objects(pf: u64, count: u16)
+    for n in 0..count
+        let made: bool = match igb_vf(n)
+            Some(vf) => ring1_vf_object(pf, n, vf)
+            None => false
+        if not made
+            klog("[net-ring1] VF ")
+            klog_dec(n as i64)
+            klog(": no device object; it is not granted on this boot\n")
+            return
+
+# VF `n` of the PF `pf` as the PF is made: an IRQ object latched by its own
+# vector, its runs mapped in its own domain, recorded for driver_quiesce
+# (its own reset, its MSI-X entries through the kernel's mapping), naming
+# its register window, and registered for VfGrant. Nobody owns it until a
+# grant.
+fn ring1_vf_object(pf: u64, n: u16, vf: IgbVfRecord) -> bool
+    let obj: u64 = NIC_IRQ_OBJECT_BASE | vf.sid as u64
+    if not irq_object_register(obj, vf.vector) or not irq_object_bind_domain(obj, vf.dom)
+        return false
+    let irq: NicIrq = NicIrq.Msix(vf.msix_table, NIC_MSIX_ENTRIES as u32)
+    if not drv_device_bind(obj, NicReset.IgbVf(vf.regs), irq)
+        return false
+    if not vio_window_bind_device(vf.window, obj)
+        return false
+    let device = VfDevice {
+        pf: pf, index: n as u32, object_id: obj, regs: vf.window, regs_len: vf.regs_len,
+        dom: vf.dom, vector: vf.vector,
+    }
+    vf_register(device)
 
 # The device grants to netd `pid`, a child that has not run, and its boot
 # record (step 2, and each restart): a link page with the publish right,
