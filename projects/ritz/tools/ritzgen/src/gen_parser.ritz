@@ -7,7 +7,7 @@ import ritzlib.strview { StrView }
 import grammar { Grammar, GrammarAlt, GrammarRule, GrammarSymbol, RecoveryRule }
 import gen_common {
     TokenSet, alt_first, alt_nullable, append_indented, build_first,
-    build_nullable, emit, first_of, grammar_id, is_public_rule, is_transparent,
+    build_nullable, emit, first_of, grammar_id, is_entry_rule, is_transparent,
     lookahead_test, nullable_of, push_bits, push_num, set_empty, symbol_nullable,
 }
 import gen_alt { default_return, emit_guard_else, generate_alternative, return_type_of }
@@ -217,10 +217,8 @@ fn emit_recovery(out: @&String, g: @Grammar, rule: @GrammarRule, rt: StrView,
             out.push('\n')
         None => pass
 
-fn emit_rule_head(out: @&String, name: StrView, suffix: StrView, public: bool,
-                  rt: StrView, default_ret: StrView)
-    if public
-        out.push_str("pub ")
+fn emit_rule_head(out: @&String, name: StrView, suffix: StrView, rt: StrView,
+                  default_ret: StrView)
     out.push_str("fn parse_")
     out.push_str(name)
     out.push_str(suffix)
@@ -236,11 +234,11 @@ fn emit_rule_head(out: @&String, name: StrView, suffix: StrView, public: bool,
 # The `fn parse_<rule>` the wrapper calls: the rule's alternatives and action.
 fn generate_rule_body(out: @&String, g: @Grammar, nullable: @Vec<bool>,
                       first: @Vec<TokenSet>, ri: i64, name: StrView,
-                      suffix: StrView, public: bool)
+                      suffix: StrView)
     let rule: GrammarRule = g.rules.get(ri)
     let rt: StrView = return_type_of(@rule)
     let default_ret: StrView = default_return(rt)
-    emit_rule_head(out, name, suffix, public, rt, default_ret)
+    emit_rule_head(out, name, suffix, rt, default_ret)
 
     let n: i64 = rule.alt_count
     let dispatch: Vec<Option<TokenSet>> = build_dispatch(g, nullable, first, ri, n)
@@ -266,8 +264,6 @@ fn generate_rule_body(out: @&String, g: @Grammar, nullable: @Vec<bool>,
 fn generate_memo_wrapper(out: @&String, rule: @GrammarRule, slot: i64)
     let rt: StrView = return_type_of(rule)
     let default_ret: StrView = default_return(rt)
-    if is_public_rule(rule.name)
-        out.push_str("pub ")
     out.push_str("fn parse_")
     out.push_str(rule.name)
     out.push_str("(p: *Parser) -> ")
@@ -308,19 +304,58 @@ pub fn generate_parse_function(out: @&String, g: @Grammar, nullable: @Vec<bool>,
                            first: @Vec<TokenSet>, ri: i64)
     let rule: GrammarRule = g.rules.get(ri)
     var suffix: String = string_new()
-    var public: bool = is_public_rule(rule.name)
     match g.memo_index(rule.name)
         Some(slot) =>
             generate_memo_wrapper(out, @rule, slot)
             emit(out, "")
             suffix.push_str("_inner")
-            public = false
         None => pass
     if g.max_depth > 0
-        generate_depth_wrapper(out, @rule, suffix.as_view(), public)
+        generate_depth_wrapper(out, @rule, suffix.as_view())
         suffix.push_str("_body")
-        public = false
-    generate_rule_body(out, g, nullable, first, ri, rule.name, suffix.as_view(), public)
+    generate_rule_body(out, g, nullable, first, ri, rule.name, suffix.as_view())
+    if is_entry_rule(rule.name)
+        emit(out, "")
+        generate_entry_point(out, @rule)
+
+# `try_parse_<rule>`, how another file reads an entry rule: the rule's value,
+# or None when it does not parse. A pointer rule's null value is None too, so
+# a `Some` always holds a node.
+fn generate_entry_point(out: @&String, rule: @GrammarRule)
+    let rt: StrView = return_type_of(rule)
+    out.push_str("# The `")
+    out.push_str(rule.name)
+    out.push_str("` at the parser's position, or None when none parses.\n")
+    out.push_str("pub fn try_parse_")
+    out.push_str(rule.name)
+    out.push_str("(p: *Parser) -> Option<")
+    out.push_str(rt)
+    out.push_str(">\n")
+    out.push_str("    let value: ")
+    out.push_str(rt)
+    out.push_str(" = parse_")
+    out.push_str(rule.name)
+    out.push_str("(p)\n")
+    if rt.starts_with("*")
+        emit(out, "    if p.error or value == null")
+    else
+        emit(out, "    if p.error")
+    emit(out, "        return None")
+    emit(out, "    Some(value)")
+
+# True when the parser names `Option`: an entry point returns one, and a
+# `{? ... }` action's value is one.
+fn needs_option(g: @Grammar) -> bool
+    for ri in 0..g.rules.len
+        if is_entry_rule(g.rules.get(ri).name)
+            return true
+    for ai in 0..g.alts.len
+        match g.alts.get(ai).action
+            Some(act) =>
+                if act.rejects
+                    return true
+            None => pass
+    false
 
 fn generate_parser_init(out: @&String, g: @Grammar)
     out.push_str("pub fn parser_init(p: *Parser, ctx: *ParseCtx,")
@@ -516,6 +551,8 @@ pub fn generate_parser(g: @Grammar) -> String
     emit(@&out, "import tokens_gen")
     emit(@&out, "import ritzlib.strview")
     emit(@&out, "import ritzlib.memory")
+    if needs_option(g)
+        emit(@&out, "import ritzlib.option { Option }")
     let has_memo: bool = g.memo.len > 0
     let has_soft: bool = g.soft.len > 0
     if has_memo

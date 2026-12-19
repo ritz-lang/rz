@@ -200,10 +200,10 @@ fn sn_place_type(sm: *Sema, t: *Expr, w: *SlotWords) -> TypeKind
                 w.base = t.left.ident
                 w.name = t.ident
                 w.shape = PlaceShape.Field
-            let f: *StructField = sbk_member_field(sm, t)
-            if f == null
-                return TypeKind.NarrowUnknown
-            return narrow_known(f.field_type)
+            match sbk_member_field(sm, t)
+                Some(f) =>
+                    return narrow_known(f.field_type)
+                None => return TypeKind.NarrowUnknown
         ExprKind.Index =>
             if t.left != null and t.left.kind == ExprKind.Ident
                 w.name = t.left.ident
@@ -226,11 +226,11 @@ fn sn_place_type(sm: *Sema, t: *Expr, w: *SlotWords) -> TypeKind
         return TypeKind.NarrowUnknown
     TypeKind.NarrowUnknown
 
-# The field `field` of the struct `local` is, else null.
-fn sn_local_field(sm: *Sema, local_sv: StrView, field_sv: StrView) -> *StructField
-    let v: *SemaVar = sema_find_local(sm, local_sv)
-    if v == null or v.type_name.ptr == null or v.type_name.len <= 0
-        return null
+# The field `field` of the struct `local` is; None when there is none.
+fn sn_local_field(sm: *Sema, local_sv: StrView, field_sv: StrView) -> Option<*StructField>
+    let v: *SemaVar = sema_find_local(sm, local_sv)?
+    if v.type_name.ptr == null or v.type_name.len <= 0
+        return None
     sbk_struct_field(sm, v.type_name, field_sv)
 
 # `target = value` (and `target op= value`, which the parser makes
@@ -258,10 +258,10 @@ pub fn slot_narrowing_assign(sm: *Sema, st: *Stmt)
             w.base = st.var_name
             w.name = st.assign_target
             w.shape = PlaceShape.Field
-            let f: *StructField = sn_local_field(sm, st.var_name, st.assign_target)
+            let f: Option<*StructField> = sn_local_field(sm, st.var_name, st.assign_target)
             slot = sn_field_slot(sm, f, sn_is(k, StmtKind.LocalFieldIndexAssign), @w)
         StmtKind.MemberAssign | StmtKind.MemberIndexAssign =>
-            let f: *StructField = sn_member_field(sm, st, @w)
+            let f: Option<*StructField> = sn_member_field(sm, st, @w)
             slot = sn_field_slot(sm, f, sn_is(k, StmtKind.MemberIndexAssign), @w)
             if k == StmtKind.MemberAssign
                 sn_async_result(sm, st.if_cond as *Expr, @w)
@@ -273,12 +273,13 @@ fn sn_is(a: StmtKind, b: StmtKind) -> bool
         return true
     false
 
-# The slot field `f` is (null: unknown), or with `indexed` (`x.f[i] = v`, the
+# The slot field `found` is (None: unknown), or with `indexed` (`x.f[i] = v`, the
 # STMT_*_INDEX_ASSIGN forms) the slot an element of it is, as
 # `x.f[i]` on the right is typed; the place is then worded `<place>[..]`.
-fn sn_field_slot(sm: *Sema, f: *StructField, indexed: bool, w: *SlotWords) -> TypeKind
-    if f == null
-        return TypeKind.NarrowUnknown
+fn sn_field_slot(sm: *Sema, found: Option<*StructField>, indexed: bool, w: *SlotWords) -> TypeKind
+    let f: *StructField = match found
+        Some(v) => v
+        None => return TypeKind.NarrowUnknown
     if not indexed
         return narrow_known(f.field_type)
     w.indexed = true
@@ -294,10 +295,10 @@ fn sn_field_slot(sm: *Sema, f: *StructField, indexed: bool, w: *SlotWords) -> Ty
 # ritz0 names the place as written through the pointer, "`*p.f` is",
 # "`*q.p.f` is" for `(*q.p).f`, and, as it renders the async
 # lowering's `self.<local>` (`*self.n`), "`**self.p.f` is" in a lowered poll.
-fn sn_member_field(sm: *Sema, st: *Stmt, w: *SlotWords) -> *StructField
+fn sn_member_field(sm: *Sema, st: *Stmt, w: *SlotWords) -> Option<*StructField>
     let pe: *Expr = st.if_cond as *Expr
     if pe == null
-        return null
+        return None
     w.name = st.assign_target
     if pe.kind == ExprKind.Ident
         w.base = pe.ident
@@ -320,7 +321,7 @@ fn sn_member_field(sm: *Sema, st: *Stmt, w: *SlotWords) -> *StructField
     var tn: StrView = strview_empty()
     sbk_receiver(sm, pe, @tn)
     if tn.ptr == null or tn.len <= 0
-        return null
+        return None
     sbk_struct_field(sm, tn, st.assign_target)
 
 # The length of `<f>` when the fn being walked is an async fn's lowered poll,
@@ -382,13 +383,16 @@ pub fn slot_narrowing_call(sm: *Sema, e: *Expr)
     if e.func_name.len == 0
         return
     if e.call_type_suffix.len <= 0
-        let v: *SemaVar = sema_find_local(sm, e.func_name)
-        if v != null
-            if v.fn_sig != null and v.kind != TypeKind.Array
-                sn_args(sm, v.fn_sig.params, e.args, e.func_name)
-            return
-    let fd: *FnDef = sema_call_fn(sm, e)
-    if fd == null or fd.type_params != null
+        match sema_find_local(sm, e.func_name)
+            Some(v) =>
+                if v.fn_sig != null and v.kind != TypeKind.Array
+                    sn_args(sm, v.fn_sig.params, e.args, e.func_name)
+                return
+            None => pass
+    let fd: *FnDef = match sema_call_fn(sm, e)
+        Some(f) => f
+        None => return
+    if fd.type_params != null
         return
     sn_args(sm, fd.params, e.args, e.func_name)
 
@@ -397,8 +401,10 @@ pub fn slot_narrowing_method(sm: *Sema, e: *Expr)
     let tn: StrView = sbk_method_recv(sm, e)
     if tn.ptr == null
         return
-    let fd: *FnDef = sema_method_fn(sm, tn, e.ident)
-    if fd == null or fd.params == null or fd.type_params != null
+    let fd: *FnDef = match sema_method_fn(sm, tn, e.ident)
+        Some(m) => m
+        None => return
+    if fd.params == null or fd.type_params != null
         return
     if fd.params.name.eq("self")
         sn_args(sm, fd.params.next, e.args, e.ident)
@@ -414,18 +420,19 @@ pub fn slot_narrowing_method(sm: *Sema, e: *Expr)
 # judged when the walk reaches it.  A generic struct's `T` field is no
 # integer type, so it is never refused.
 pub fn slot_narrowing_struct_lit(sm: *Sema, e: *Expr)
-    let st: *StructDef = sema_find_struct(sm, e.ident)
-    if st == null
-        return
+    let st: *StructDef = match sema_find_struct(sm, e.ident)
+        Some(d) => d
+        None => return
     var w: SlotWords
     sn_words(@w, SlotRole.Field, strview_empty())
     w.base = st.name
     var fi: *FieldInit = e.args as *FieldInit
     while fi != null
-        let idx: i32 = find_field_index(st, fi.name).unwrap_or(-1)
-        if idx >= 0
-            w.name = fi.name
-            sn_check(sm, fi.value, narrow_known(get_field_type(st, idx).field_type), @w)
+        match field_named(st, fi.name)
+            Some(fd) =>
+                w.name = fi.name
+                sn_check(sm, fi.value, narrow_known(fd.field_type), @w)
+            None => pass
         fi = fi.next
 
 # =============================================================================

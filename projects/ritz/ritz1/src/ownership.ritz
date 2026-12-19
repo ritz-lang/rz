@@ -446,19 +446,22 @@ fn own_walk_name(w: @&MoveWalk, name: StrView) -> bool
         if arg.len > 0 and own_walk_name(w, arg)
             return true
         i = i + 1 + arg.len
-    let st: *StructDef = struct_map_find(w.map, w.m, name)
-    if st == null
-        # A user enum is move-only when a variant's payload is.
-        let ei: i32 = user_enum_index(w.ctx, name).unwrap_or(-1)
-        if ei < 0
-            return false
-        var vi: i32 = 0
-        while vi < enum_variant_count(w.ctx, ei)
-            if own_walk_fields(w, enum_variant_fields(w.ctx, ei, vi))
-                return true
-            vi += 1
+    match struct_map_find(w.map, w.m, name)
+        Some(st) => return own_walk_fields(w, st.fields)
+        None => pass
+    # A user enum is move-only when a variant's payload is.
+    let ei: i32 = user_enum_index(w.ctx, name).unwrap_or(-1)
+    if ei < 0
         return false
-    own_walk_fields(w, st.fields)
+    var vi: i32 = 0
+    while vi < enum_variant_count(w.ctx, ei)
+        match enum_variant_fields(w.ctx, ei, vi)
+            Some(fields) =>
+                if own_walk_fields(w, fields)
+                    return true
+            None => pass
+        vi += 1
+    false
 
 fn own_walk_field(w: @&MoveWalk, f: *StructField) -> bool
     if f.field_type == TypeKind.Struct
@@ -551,19 +554,18 @@ fn own_emit_own_drop(s: *EmitterState, ptr: i32, name: StrView)
         return
     if own_base_len(name) < name.len as i32
         # A generic impl: monomorph specialised its methods as `Box$i32_drop`.
-        let fd: *FnDef = find_spec_impl_method(s, name, "drop")
-        if fd == null
-            return
+        let fd: *FnDef = match find_spec_impl_method(s, name, "drop")
+            Some(found) => found
+            None => return
         let callee: StrView = fd.name
         let callee_ir: String = ir_name(callee)
         format_into(s, "  call void @{callee_ir.as_view()}(ptr %.{ptr})\n")
         add_extern(s, callee)
         return
-    let drop_fd: *FnDef = find_impl_method(s, name, "drop")
-    let callee_sym: StrView = method_symbol(s, name, "drop", drop_fd)
+    let callee_sym: StrView = method_symbol(s, name, "drop")
     let callee_ir: String = ir_name(callee_sym)
     format_into(s, "  call void @{callee_ir.as_view()}(ptr %.{ptr})\n")
-    add_method_extern(s, name, "drop", drop_fd)
+    add_method_extern(s, name, "drop")
 
 # A pointer to field `idx` of the struct `st` at `ptr`.
 fn own_field_gep(s: *EmitterState, ptr: i32, st: *StructDef, idx: i32) -> i32
@@ -592,12 +594,13 @@ fn own_emit_glue(s: *EmitterState, ptr: i32, name: StrView)
     if is_tagged_enum_type(name)
         own_emit_tagged_glue(s, ptr, name)
         return
-    let st: *StructDef = find_struct(s, name)
-    if st == null
-        let ei: i32 = user_enum_index(s.sym.mono.pctx, name).unwrap_or(-1)
-        if ei >= 0
-            own_emit_enum_glue(s, ptr, name, ei)
-        return
+    let st: *StructDef = match find_struct(s, name)
+        Some(found) => found
+        None =>
+            let ei: i32 = user_enum_index(s.sym.mono.pctx, name).unwrap_or(-1)
+            if ei >= 0
+                own_emit_enum_glue(s, ptr, name, ei)
+            return
     var idx: i32 = 0
     var f: *StructField = st.fields
     while f != null
@@ -623,9 +626,9 @@ fn own_emit_masked_glue(s: *EmitterState, ptr: i32, b: *OwnBinding, path: i32, m
     var name: StrView = own_binding_type(b)
     if path >= 0
         name = own_field_type(own_path_at(b, path).fld)
-    let st: *StructDef = find_struct(s, name)
-    if st == null
-        return
+    let st: *StructDef = match find_struct(s, name)
+        Some(found) => found
+        None => return
     var idx: i32 = 0
     var f: *StructField = st.fields
     while f != null
@@ -805,33 +808,40 @@ fn own_emit_tagged_glue(s: *EmitterState, ptr: i32, name: StrView)
 fn own_emit_enum_glue(s: *EmitterState, ptr: i32, name: StrView, ei: i32)
     var vi: i32 = 0
     while vi < enum_variant_count(s.sym.mono.pctx, ei)
-        let fields: *StructField = enum_variant_fields(s.sym.mono.pctx, ei, vi)
-        if own_fields_move_only(s, fields)
-            let case: OwnCase = own_case_begin(s, ptr, name, vi)
-            var offset: i64 = 0
-            var f: *StructField = fields
-            while f != null
-                var falign: i64 = 8
-                var fsize: i64 = 8
-                if f.field_type == TypeKind.Array
-                    fsize = field_array_size_align(s, f, @falign)
-                else
-                    fsize = elem_size_align(s, f.field_type, own_field_type(f), @falign)
-                if falign < 1
-                    falign = 1
-                let rem: i64 = offset % falign
-                if rem != 0
-                    offset = offset + (falign - rem)
-                if own_field_move_only(s, f)
-                    var fp: i32 = case.payload
-                    if offset > 0
-                        fp = next_reg(s)
-                        format_into(s, "  %.{fp} = getelementptr i8, ptr %.{case.payload}, i64 {offset}\n")
-                    own_emit_field_glue(s, fp, f)
-                offset = offset + fsize
-                f = f.next
-            own_if_close(s, case.next)
+        match enum_variant_fields(s.sym.mono.pctx, ei, vi)
+            Some(fields) => own_emit_variant_glue(s, ptr, name, vi, fields)
+            None => pass
         vi += 1
+
+# Variant `vi`'s case of own_emit_enum_glue: drops each move-only field of
+# `fields`, its payload, when it holds any.
+fn own_emit_variant_glue(s: *EmitterState, ptr: i32, name: StrView, vi: i32, fields: *StructField)
+    if not own_fields_move_only(s, fields)
+        return
+    let case: OwnCase = own_case_begin(s, ptr, name, vi)
+    var offset: i64 = 0
+    var f: *StructField = fields
+    while f != null
+        var falign: i64 = 8
+        var fsize: i64 = 8
+        if f.field_type == TypeKind.Array
+            fsize = field_array_size_align(s, f, @falign)
+        else
+            fsize = elem_size_align(s, f.field_type, own_field_type(f), @falign)
+        if falign < 1
+            falign = 1
+        let rem: i64 = offset % falign
+        if rem != 0
+            offset = offset + (falign - rem)
+        if own_field_move_only(s, f)
+            var fp: i32 = case.payload
+            if offset > 0
+                fp = next_reg(s)
+                format_into(s, "  %.{fp} = getelementptr i8, ptr %.{case.payload}, i64 {offset}\n")
+            own_emit_field_glue(s, fp, f)
+        offset = offset + fsize
+        f = f.next
+    own_if_close(s, case.next)
 
 # The binding's drop flag, loaded.
 fn own_load_flag(s: *EmitterState, b: *OwnBinding) -> i32
@@ -1000,7 +1010,9 @@ pub fn own_note_temp(s: *EmitterState, e: *Expr, reg: i32)
 # queued to drop per element as a `[N]T` binding is.
 fn own_note_array_call_temp(s: *EmitterState, e: *Expr, reg: i32, t: StructElems)
     let o: *OwnState = s.own
-    let ra: *Param = call_ret_array(s, e)
+    let ra: *Param = match call_ret_array(s, e)
+        Some(p) => p
+        None => unreachable("own_temp_type counts N elements only for a call's [N]T result")
     var slot: i32 = reg
     if not array_param_uses_byval(s, ra)
         slot = entry_alloca_begin(s)
@@ -1103,7 +1115,7 @@ pub fn own_temp_mark(s: *EmitterState) -> i32
 # temporaries made since `from` are lent to the call `@op` is an argument of.
 pub fn own_lend_temps(s: *EmitterState, op: *Expr, from: i32)
     let o: *OwnState = s.own
-    if (o.temps.len() as i32) <= from or (not ref_is_lit_temp(op) and ref_temp_call(s, op) == null)
+    if (o.temps.len() as i32) <= from or (not ref_is_lit_temp(op) and ref_temp_call(s, op).is_none())
         return
     var i: i32 = from
     while i < (o.temps.len() as i32)
@@ -1156,8 +1168,9 @@ pub fn own_cond_end(s: *EmitterState)
 fn own_partly_movable(s: *EmitterState, name: StrView) -> bool
     if own_has_drop_impl(s, name)
         return false
-    let st: *StructDef = find_struct(s, name)
-    st != null and own_fields_move_only(s, st.fields)
+    match find_struct(s, name)
+        Some(st) => own_fields_move_only(s, st.fields)
+        None => false
 
 # path `i` of the binding.
 fn own_path_at(b: *OwnBinding, i: i32) -> *OwnPath
@@ -1178,9 +1191,9 @@ fn own_keep_paths(o: @&OwnState, paths: Vec<OwnPath>) -> Span<OwnPath>
 # Add a path to `paths` for each move-only field of the struct `name`, the
 # parts of path `parent`; a path's index in `paths` is its bit.
 fn own_add_paths(s: *EmitterState, paths:& Vec<OwnPath>, parent: i32, name: StrView)
-    let st: *StructDef = find_struct(s, name)
-    if st == null
-        return
+    let st: *StructDef = match find_struct(s, name)
+        Some(found) => found
+        None => return
     var idx: i32 = 0
     var f: *StructField = st.fields
     while f != null
@@ -1262,16 +1275,18 @@ fn own_register(s: *EmitterState, idx: i32, owned: bool)
     var count: i32 = 0
     if lv_var_type(loc) == TypeKind.Array
         # `[N]T` / `[N][M]..T` of move-only T.
-        if lv_array_shape(loc) != null
-            let leaves: StructElems = own_shape_elems(lv_array_shape(loc))
-            if leaves.name.is_empty()
-                return
-            name = leaves.name
-            count = leaves.count
-        else if lv_array_elem_type(loc) == TypeKind.Struct and lv_array_size(loc) > 0
-            count = lv_array_size(loc)
-        else
-            return
+        match lv_array_shape(loc)
+            Some(sh) =>
+                let leaves: StructElems = own_shape_elems(sh)
+                if leaves.name.is_empty()
+                    return
+                name = leaves.name
+                count = leaves.count
+            None =>
+                if lv_array_elem_type(loc) == TypeKind.Struct and lv_array_size(loc) > 0
+                    count = lv_array_size(loc)
+                else
+                    return
     else if lv_var_type(loc) != TypeKind.Struct
         return
     if not own_annotated(loc)
@@ -1420,18 +1435,6 @@ fn own_lookup(s: *EmitterState, name: StrView) -> *OwnBinding
 # Move check
 # =============================================================================
 
-# Field `idx` of the struct `name`, or null.
-fn own_struct_field(s: *EmitterState, name: StrView, idx: i32) -> *StructField
-    let st: *StructDef = find_struct(s, name)
-    if st == null
-        return null
-    var f: *StructField = st.fields
-    var i: i32 = 0
-    while f != null and i < idx
-        f = f.next
-        i += 1
-    f
-
 # the paths a use of `path` overlaps: it and its parents, and
 # not `exact`, no more, as that names a field of `path` no path covers, so
 # what moved out of `path` is its sibling.  When `exact`, its parts too.
@@ -1469,15 +1472,15 @@ fn own_member_path(s: *EmitterState, e: *Expr) -> OwnMember
         if mp.fld == null or mp.fld.field_type != TypeKind.Struct
             return no_member()
         tname = own_field_type(mp.fld)
-    let st: *StructDef = find_struct(s, tname)
-    if st == null
-        return no_member()
-    let idx: i32 = find_field_index(st, own_ident(e)).unwrap_or(-1)
-    if idx < 0
-        return no_member()
+    let st: *StructDef = match find_struct(s, tname)
+        Some(found) => found
+        None => return no_member()
+    let f: *StructField = match field_named(st, own_ident(e))
+        Some(found) => found
+        None => return no_member()
     if unnamed(mp.drop) and own_has_drop_impl(s, tname)
         mp.drop = tname
-    mp.fld = own_struct_field(s, tname, idx)
+    mp.fld = f
     mp
 
 # The deepest path of a binding along a member path (own_path_of).
@@ -1506,13 +1509,12 @@ fn own_temp_field_move_only(s: *EmitterState, e: *Expr) -> bool
     let name: StrView = own_call_ret_type(s, l)
     if name.is_empty()
         return false
-    let st: *StructDef = find_struct(s, name)
-    if st == null
-        return false
-    let idx: i32 = find_field_index(st, own_ident(e)).unwrap_or(-1)
-    if idx < 0
-        return false
-    own_field_move_only(s, own_struct_field(s, name, idx))
+    let st: *StructDef = match find_struct(s, name)
+        Some(found) => found
+        None => return false
+    match field_named(st, own_ident(e))
+        Some(f) => own_field_move_only(s, f)
+        None => false
 
 # `x.f...`: a use of that path, or when `mv` a move of
 # it when the path's value is move-only.
@@ -1540,9 +1542,13 @@ fn own_call_ret_type(s: *EmitterState, e: *Expr) -> StrView
     var f: *FnDef = null
     match e.kind
         ExprKind.Call =>
-            f = find_call_fn(s, e)
+            match find_call_fn(s, e)
+                Some(d) => f = d
+                None => return no_name()
         ExprKind.Method =>
-            f = ref_method_def(s, e)
+            match ref_method_def(s, e)
+                Some(d) => f = d
+                None => return no_name()
         ExprKind.Try =>
             let payload: StrView = e.value_ty_name
             if unnamed(payload) or not own_type_is_move_only(s, payload)
@@ -1636,8 +1642,10 @@ pub fn array_fill_struct_elem(s: *EmitterState, e: *Expr) -> StructElems
 # the move-only struct T of a call's `-> [N]T` result, and N; or
 # no_elems().
 fn own_call_ret_array_type(s: *EmitterState, e: *Expr) -> StructElems
-    let ra: *Param = call_ret_array(s, e)
-    if ra == null or ra.param_array_elem_type != TypeKind.Struct or ra.param_type_name.len <= 0 or ra.param_array_size <= 0
+    let ra: *Param = match call_ret_array(s, e)
+        Some(p) => p
+        None => return no_elems()
+    if ra.param_array_elem_type != TypeKind.Struct or ra.param_type_name.len <= 0 or ra.param_array_size <= 0
         return no_elems()
     let name: StrView = ra.param_type_name
     if not own_type_is_move_only(s, name)
@@ -1687,16 +1695,17 @@ fn own_walk_args(s: *EmitterState, a0: *Expr, p0: *Param)
             p = p.next
         a = a.next
 
-# The struct a method receiver names, as emitter_types' method_recv_type_name does.
-fn own_recv_def(s: *EmitterState, e: *Expr) -> *FnDef
+# The method `e` calls on a local struct receiver, as emitter_types'
+# method_recv_type_name finds its type; None when it is unknown.
+fn own_recv_def(s: *EmitterState, e: *Expr) -> Option<*FnDef>
     let recv: *Expr = e.left
     if recv == null or recv.kind != ExprKind.Ident
-        return null
-    let loc: *LocalVar = find_local_struct_name(s, own_ident(recv))
-    if loc == null or lv_name(loc).is_empty()
-        return null
+        return None
+    let loc: *LocalVar = find_local_struct_name(s, own_ident(recv))?
+    if lv_name(loc).is_empty()
+        return None
     let ty: StrView = lv_name(loc)
-    return method_callee_def(s, ty, own_ident(e))
+    method_callee_def(s, ty, own_ident(e))
 
 # The `a[i]` that the place `e` (`a[i]`, `a[i].f.g`) is, or is a field of, when
 # `a` is an array held by value: a local, a by-value param, a field of one or a
@@ -1788,13 +1797,12 @@ pub fn own_walk(s: *EmitterState, e: *Expr, mv: bool)
             let callee: StrView = e.func_name
             if callee.eq("sizeof")
                 return
-            var p: *Param = null
-            let f: *FnDef = find_call_fn(s, e)
-            if f != null
-                p = f.params
-            own_walk_args(s, e.args, p)
+            let called: Option<*FnDef> = find_call_fn(s, e)
+            match called
+                Some(f) => own_walk_args(s, e.args, f.params)
+                None => own_walk_args(s, e.args, null)    # no params known: each is a use
             # A result nobody takes is a temporary.
-            if not mv and f != null
+            if not mv and called.is_some()
                 own_mark_temp(s, e)
         ExprKind.Method =>
             # A by-value `self` takes the receiver, as a by-value param takes its
@@ -1803,23 +1811,24 @@ pub fn own_walk(s: *EmitterState, e: *Expr, mv: bool)
             # When ritz1 can't find the method, such a receiver
             # stays a move: a leak, where a by-value `self` dropped as a
             # temporary too would be dropped twice.
-            let m: *FnDef = own_recv_def(s, e)
-            let taken: *FnDef = ref_method_def(s, e)
-            var rmv: bool = false
-            if taken == null
-                rmv = e.left != null and (e.left.kind == ExprKind.Call or e.left.kind == ExprKind.Method)
-            else
-                rmv = param_self_is_value(taken.params)
+            let recv_def: Option<*FnDef> = own_recv_def(s, e)
+            let taken: Option<*FnDef> = ref_method_def(s, e)
+            var rmv: bool = match taken
+                Some(m) => param_self_is_value(m.params)
+                None => e.left != null and (e.left.kind == ExprKind.Call or e.left.kind == ExprKind.Method)
             # `.unwrap` of a move-only Option/Result consumes the carrier.
             if own_unwrap_consumes(s, e)
                 rmv = true
             own_walk(s, e.left, rmv)
             var mp: *Param = null
-            if m != null and m.params != null
-                mp = m.params.next
+            match recv_def
+                Some(m) =>
+                    if m.params != null
+                        mp = m.params.next
+                None => pass
             own_walk_args(s, e.args, mp)
             # A result nobody takes is a temporary, as a call's.
-            if not mv and taken != null
+            if not mv and taken.is_some()
                 own_mark_temp(s, e)
         ExprKind.StructLit =>
             var fi: *FieldInit = e.args as *FieldInit
@@ -1859,12 +1868,10 @@ fn own_checking(s: *EmitterState) -> bool
         return false
     not own_scope_is_dead(o)
 
-# The index of field `name` in the binding's struct, or None.
-fn own_field_idx(s: *EmitterState, b: *OwnBinding, name: StrView) -> Option<i32>
-    let st: *StructDef = find_struct(s, own_binding_type(b))
-    if st == null
-        return None
-    find_field_index(st, name)
+# Field `name` of the binding's struct; None when it has no such field.
+fn own_binding_field(s: *EmitterState, b: *OwnBinding, name: StrView) -> Option<*StructField>
+    let st: *StructDef = find_struct(s, own_binding_type(b))?
+    field_named(st, name)
 
 # The binding a whole-binding assignment `x = v` writes, or null.
 fn own_assign_target(s: *EmitterState, stmt: *Stmt) -> *OwnBinding
@@ -1962,7 +1969,9 @@ fn own_place_reach(s: *EmitterState, e: *Expr) -> OwnReach
     if e == null
         return OwnReach.Owned
     if e.kind == ExprKind.Ident
-        return own_local_reach(find_local_struct_name(s, own_ident(e)))
+        match find_local_struct_name(s, own_ident(e))
+            Some(loc) => return own_local_reach(loc)
+            None => return OwnReach.Owned
     let t: RefTy = match ref_ty_of(s, e)
         Some(found) => found
         None => return OwnReach.Owned
@@ -2028,12 +2037,9 @@ fn own_field_store_cond(s: *EmitterState, b: *OwnBinding, f: *StructField, path:
 fn own_local_field_store(s: *EmitterState, b: *OwnBinding, stmt: *Stmt)
     let fname: StrView = stmt.assign_target
     let path: i32 = own_named_path(b, 0 - 1, fname).unwrap_or(-1)
-    let idx: i32 = own_field_idx(s, b, fname).unwrap_or(-1)
-    if idx < 0
-        return
-    let f: *StructField = own_struct_field(s, own_binding_type(b), idx)
-    if f != null
-        own_field_store_cond(s, b, f, path, path >= 0)
+    match own_binding_field(s, b, fname)
+        Some(f) => own_field_store_cond(s, b, f, path, path >= 0)
+        None => pass
 
 # Element stores (LARB R39; ritz0's _drop_old_element).
 # `a[i] = v`, `g[i][j] = v`, `h.a[i] = v`, once v and the index are evaluated
@@ -2252,13 +2258,9 @@ struct OwnPlace
 # The field `fname` of the struct `tname` at `base`: a pointer to it (its GEP
 # emitted) and the field, or None when `tname` has no such field.
 fn own_field_ptr(s: *EmitterState, base: i32, tname: StrView, fname: StrView) -> Option<OwnFieldAt>
-    let st: *StructDef = find_struct(s, tname)
-    if st == null
-        return None
-    let idx: i32 = find_field_index(st, fname).unwrap_or(-1)
-    if idx < 0
-        return None
-    let f: *StructField = get_field_type(st, idx)
+    let st: *StructDef = find_struct(s, tname)?
+    let idx: i32 = find_field_index(st, fname)?
+    let f: *StructField = indexed_field(st, idx)
     let r: i32 = own_field_gep(s, base, st, idx)
     Some(OwnFieldAt { ptr: r, fld: f })
 
