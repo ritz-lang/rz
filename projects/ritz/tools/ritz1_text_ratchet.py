@@ -30,6 +30,9 @@ hand-written file under ritz1/src, what is left of the old form:
                  bool cast to i32), and a
                  flag-named `i32` param, field or 0/1-initialised local
                  (S-BOOL-2/3: a predicate returns bool, a flag is a bool)
+    out_params   a parameter a fn writes its result back through: the
+                 standard_report out-param rule, applied to every fn, a
+                 private one included (S-RESULT-3: return the value)
 
 Each count may go down and may not go up: porting a file lowers its row (lower
 the baseline when you do).  A file with no baseline row is pinned at 0.  A
@@ -57,7 +60,7 @@ _TOOLS = Path(__file__).resolve().parent
 if str(_TOOLS) not in sys.path:
     sys.path.insert(0, str(_TOOLS))
 
-from standard_report import count_c_literals  # noqa: E402  (needs the path insert)
+from standard_report import count_c_literals, out_param_fns  # noqa: E402  (needs the path insert)
 
 DEFAULT_SRC = _TOOLS.parent / "ritz1" / "src"
 DEFAULT_BASELINE = _TOOLS / "ritz1_text_baseline.json"
@@ -77,6 +80,7 @@ COLUMNS = (
     "memcpy",
     "memmove",
     "i32_flags",
+    "out_params",
 )
 
 _FN_LINE = re.compile(r"^\s*(?:pub\s+)?fn\s")
@@ -230,6 +234,7 @@ def count_i32_flags(text: str) -> int:
 def count_file(text: str) -> dict[str, int]:
     out = dict.fromkeys(COLUMNS, 0)
     out["i32_flags"] = count_i32_flags(text)
+    out["out_params"] = len(out_param_fns(text))
     for raw in text.split("\n"):
         out["c_literals"] += count_c_literals(raw)
         line = _code(raw)

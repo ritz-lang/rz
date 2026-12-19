@@ -233,11 +233,12 @@ fn array_ptr_ptr_deref_base(s: *EmitterState, e: *Expr) -> *LocalVar
 # annotated `let q: @[N]T = @x[i]` does.  It recorded no N or T: `q + 1` strode
 # a byte and `r[1]` loaded an i8, SILENT, and `q[1]` was "unlowerable".
 pub fn nd_row_shape(s: *EmitterState, e: *Expr) -> *ArrayShape
-    var depth: i32 = 0
-    let sh: *ArrayShape = nd_index_shape(s, e, @depth)
-    if sh == null or depth != sh.rank - 1
+    let nd: NdIndex = match nd_index_shape(s, e)
+        Some(found) => found
+        None => return null
+    if nd.depth != nd.shape.rank - 1
         return null
-    sh
+    nd.shape
 
 fn infer_array_ptr_let(s: *EmitterState, stmt: *Stmt, dt: *DeclTy) -> bool
     if stmt.var_declared_type == TypeKind.Void and stmt.var_init != null
@@ -330,27 +331,26 @@ fn full_scalar_elem_type(s: *EmitterState, e: *Expr) -> TypeKind
     if e == null or e.kind != ExprKind.Index or e.left == null
         return TypeKind.Void
     var leaf: TypeKind = TypeKind.Void
-    var depth: i32 = 0
-    let sh: *ArrayShape = nd_index_shape(s, e, @depth)
-    if sh != null
-        if depth == sh.rank
-            leaf = sh.leaf_type
-    else
-        match e.left.kind
-            ExprKind.Ident =>
-                let arr: *LocalVar = find_local_struct_name(s, e.left.ident)
-                if arr != null
-                    if lv_var_type(arr) == TypeKind.Array and lv_array_shape(arr) == null
-                        leaf = lv_array_elem_type(arr)
-                else
-                    let garr: *GlobalVarDef = global_array_named(s, e.left)
-                    if garr != null and garr.array_shape == null
-                        leaf = garr.array_elem_type
-            ExprKind.Member =>
-                let fld: *StructField = resolve_member_chain_field(s, e.left)
-                if fld != null and fld.field_type == TypeKind.Array and fld.array_shape == null
-                    leaf = fld.array_elem_type
-            _ => pass
+    match nd_index_shape(s, e)
+        Some(nd) =>
+            if nd.depth == nd.shape.rank
+                leaf = nd.shape.leaf_type
+        None =>
+            match e.left.kind
+                ExprKind.Ident =>
+                    let arr: *LocalVar = find_local_struct_name(s, e.left.ident)
+                    if arr != null
+                        if lv_var_type(arr) == TypeKind.Array and lv_array_shape(arr) == null
+                            leaf = lv_array_elem_type(arr)
+                    else
+                        let garr: *GlobalVarDef = global_array_named(s, e.left)
+                        if garr != null and garr.array_shape == null
+                            leaf = garr.array_elem_type
+                ExprKind.Member =>
+                    let fld: *StructField = resolve_member_chain_field(s, e.left)
+                    if fld != null and fld.field_type == TypeKind.Array and fld.array_shape == null
+                        leaf = fld.array_elem_type
+                _ => pass
     if not type_is_scalar_leaf(leaf)
         return TypeKind.Void
     leaf
@@ -368,12 +368,13 @@ fn infer_full_elem_ref_let(s: *EmitterState, stmt: *Stmt, dt: *DeclTy) -> bool
         return false
     if init.kind != ExprKind.Unary or (init.op != OpKind.Addr and init.op != OpKind.AddrMut)
         return false
-    var depth: i32 = 0
-    let sh: *ArrayShape = nd_index_shape(s, init.operand, @depth)
-    if sh != null and depth == sh.rank and sh.leaf_type == TypeKind.Struct and sh.leaf_name.len > 0
-        dt.var_type = TypeKind.Ptr
-        dt.var_type_name = sh.leaf_name
-        return true
+    match nd_index_shape(s, init.operand)
+        Some(nd) =>
+            if nd.depth == nd.shape.rank and nd.shape.leaf_type == TypeKind.Struct and nd.shape.leaf_name.len > 0
+                dt.var_type = TypeKind.Ptr
+                dt.var_type_name = nd.shape.leaf_name
+                return true
+        None => pass
     let leaf: TypeKind = full_scalar_elem_type(s, init.operand)
     if leaf == TypeKind.Void
         return false
@@ -1166,24 +1167,27 @@ pub fn decl_infer_array_src(s: *EmitterState, stmt: *Stmt, dt: *DeclTy, var_type
                 # `[2][2][3]T`), is the `[2][3]T` local `let p: [2][3]T = g[1]`
                 # declares; emit_nd_array_init_copy copies it.
                 ExprKind.Index =>
-                    var row_depth: i32 = 0
-                    let row_sh: *ArrayShape = nd_index_shape(s, stmt.var_init, @row_depth)
-                    if row_sh != null and row_depth == row_sh.rank - 1 and (row_sh.leaf_type != TypeKind.Struct or row_sh.leaf_name.len > 0)
-                        var_type = TypeKind.Array
-                        dt.var_type = TypeKind.Array
-                        dt.var_array_size = row_sh.dims[row_sh.rank - 1]
-                        dt.var_array_elem_type = row_sh.leaf_type
-                        dt.var_array_elem_pointee = row_sh.leaf_pointee
-                        dt.var_type_name = row_sh.leaf_name
-                    else if row_sh != null and row_depth <= row_sh.rank - 2 and (row_sh.leaf_type != TypeKind.Struct or row_sh.leaf_name.len > 0)
-                        let plane_sh: *ArrayShape = nd_plane_shape(s, stmt.var_init)
-                        var_type = TypeKind.Array
-                        dt.var_type = TypeKind.Array
-                        dt.var_array_size = plane_sh.dims[0]
-                        dt.var_array_elem_type = TypeKind.Array
-                        dt.var_array_elem_pointee = TypeKind.Void
-                        dt.var_array_shape = plane_sh
-                        dt.var_type_name = strview_empty()
+                    match nd_index_shape(s, stmt.var_init)
+                        Some(nd) =>
+                            let sh: *ArrayShape = nd.shape
+                            let named: bool = sh.leaf_type != TypeKind.Struct or sh.leaf_name.len > 0
+                            if named and nd.depth == sh.rank - 1
+                                var_type = TypeKind.Array
+                                dt.var_type = TypeKind.Array
+                                dt.var_array_size = sh.dims[sh.rank - 1]
+                                dt.var_array_elem_type = sh.leaf_type
+                                dt.var_array_elem_pointee = sh.leaf_pointee
+                                dt.var_type_name = sh.leaf_name
+                            else if named and nd.depth <= sh.rank - 2
+                                let plane_sh: *ArrayShape = nd_plane_shape(s, stmt.var_init)
+                                var_type = TypeKind.Array
+                                dt.var_type = TypeKind.Array
+                                dt.var_array_size = plane_sh.dims[0]
+                                dt.var_array_elem_type = TypeKind.Array
+                                dt.var_array_elem_pointee = TypeKind.Void
+                                dt.var_array_shape = plane_sh
+                                dt.var_type_name = strview_empty()
+                        None => pass
                 _ => pass
     var_type
 

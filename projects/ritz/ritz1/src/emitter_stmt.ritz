@@ -446,14 +446,15 @@ fn emit_nd_sub_store(s: *EmitterState, stmt: *Stmt, dst: *NdIndexPtr)
     let m: i32 = sh.dims[sh.rank - 1]
     let leaf_sv: StrView = sh.leaf_name
     # A row of another N-D array, `n[0]`: copied from the address its GEP gives.
-    var vd: i32 = 0
-    let vsh: *ArrayShape = nd_index_shape(s, v, @vd)
-    if vsh != null and vd == vsh.rank - 1
-        if vsh.dims[vsh.rank - 1] != m or vsh.leaf_pointee != sh.leaf_pointee or not array_elem_types_match(vsh.leaf_type, vsh.leaf_name, sh.leaf_type, leaf_sv)
-            emit_ir_error_sv(s, v.span, "this row's type is not the multi-dimensional array's row type")
-            return
-        emit_local_array_copy(s, m, sh.leaf_type, leaf_sv, emit_nd_index_reg(s, v), dst.reg)
-        return
+    match nd_index_shape(s, v)
+        Some(nd) =>
+            if nd.depth == nd.shape.rank - 1
+                if nd.shape.dims[nd.shape.rank - 1] != m or nd.shape.leaf_pointee != sh.leaf_pointee or not array_elem_types_match(nd.shape.leaf_type, nd.shape.leaf_name, sh.leaf_type, leaf_sv)
+                    emit_ir_error_sv(s, v.span, "this row's type is not the multi-dimensional array's row type")
+                    return
+                emit_local_array_copy(s, m, sh.leaf_type, leaf_sv, emit_nd_index_reg(s, v), dst.reg)
+                return
+        None => pass
     emit_array_local_whole_assign(s, dst.reg, m, sh.leaf_type, leaf_sv, v)
 
 # `g[i] = v` / `h.m[i] = v` statements over an N-D array, as the
@@ -1630,7 +1631,7 @@ fn emit_for_deref_array(s: *EmitterState, x: *Expr, src: *ForIterSrc) -> i32
     src.elem_type = pa.param_pointee_array_elem_type
     src.arr_size = pa.param_pointee_array_size
     src.elem_name = pa.param_type_name
-    src.bind_pointee = elem_recorded_pointee(s, src.elem_type, pa.param_pointee_array_elem_pointee, src.elem_name, @src.bind_name)
+    src.bind = elem_recorded_pointee(s, src.elem_type, pa.param_pointee_array_elem_pointee, src.elem_name)
     let val: i32 = emit_expr(s, x)
     reg_as_ptr(s, val)
 
@@ -1645,9 +1646,7 @@ fn for_iter_resolve(s: *EmitterState, stmt: *Stmt, src: *ForIterSrc) -> bool
     # Const-array iter (kind=3): use global symbol `@<const_name>` as the
     # base pointer instead of an SSA reg.
     src.const_name = strview_empty()
-    # what the binding points at, for an element of `[N]*T`.
-    src.bind_pointee = TypeKind.Void
-    src.bind_name = strview_empty()
+    src.bind = NamedKind { kind: TypeKind.Void, name: strview_empty() }
     # the element's struct, for an element of `[N]S`.
     src.elem_name = strview_empty()
     # what an N-D iterable is, and how many of its indices are
@@ -1695,7 +1694,7 @@ fn for_iter_resolve(s: *EmitterState, stmt: *Stmt, src: *ForIterSrc) -> bool
                     src.arr_size = fld.array_size
                     src.data_reg = mr.reg
                     src.elem_name = fld.array_elem_type_name
-                    src.bind_pointee = elem_recorded_pointee(s, src.elem_type, fld.array_elem_pointee, src.elem_name, @src.bind_name)
+                    src.bind = elem_recorded_pointee(s, src.elem_type, fld.array_elem_pointee, src.elem_name)
             _ =>
                 if iter.kind == ExprKind.Unary and iter.op == OpKind.Deref and iter.operand != null
                     # `*p` is the array `p` points at, not a copy of it.
@@ -1715,14 +1714,17 @@ fn for_iter_resolve(s: *EmitterState, stmt: *Stmt, src: *ForIterSrc) -> bool
                         ExprKind.Index =>
                             # a row `m[i]` of a `[N][M]T`, where it is.
                             # `mkp().m[i]` too, a row of what a call points at.
-                            let sh: *ArrayShape = nd_index_shape(s, iter, @nd_depth)
-                            if sh != null and nd_depth < sh.rank and (iter.right == null or iter.right.kind != ExprKind.Range)
-                                match emit_nd_index_ptr(s, iter)
-                                    Some(ndp) =>
-                                        nd_shape = sh
-                                        src.iter_kind = ForIterKind.ArrayReg
-                                        src.data_reg = ndp.reg
-                                    None => pass
+                            match nd_index_shape(s, iter)
+                                Some(row) =>
+                                    if row.depth < row.shape.rank and (iter.right == null or iter.right.kind != ExprKind.Range)
+                                        match emit_nd_index_ptr(s, iter)
+                                            Some(ndp) =>
+                                                nd_shape = row.shape
+                                                nd_depth = row.depth
+                                                src.iter_kind = ForIterKind.ArrayReg
+                                                src.data_reg = ndp.reg
+                                            None => pass
+                                None => pass
                         ExprKind.ArrayLit =>
                             # a literal is an rvalue: a slot of its own.
                             src.data_reg = emit_for_literal(s, iter, src)
@@ -1738,7 +1740,7 @@ fn for_iter_resolve(s: *EmitterState, stmt: *Stmt, src: *ForIterSrc) -> bool
                                 src.elem_type = cra.param_array_elem_type
                                 src.arr_size = cra.param_array_size
                                 src.elem_name = cra.param_type_name
-                                src.bind_pointee = elem_recorded_pointee(s, src.elem_type, cra.param_array_elem_pointee, src.elem_name, @src.bind_name)
+                                src.bind = elem_recorded_pointee(s, src.elem_type, cra.param_array_elem_pointee, src.elem_name)
 
     if nd_shape != null
         # Rows of a `[N][M]T`, or the elements of a row.  LARB
@@ -1752,7 +1754,7 @@ fn for_iter_resolve(s: *EmitterState, stmt: *Stmt, src: *ForIterSrc) -> bool
             src.plane = nd_shape_from(nd_shape, nd_depth + 1)
         src.elem_type = nd_shape.leaf_type
         src.elem_name = nd_shape.leaf_name
-        src.bind_pointee = elem_recorded_pointee(s, src.elem_type, nd_shape.leaf_pointee, src.elem_name, @src.bind_name)
+        src.bind = elem_recorded_pointee(s, src.elem_type, nd_shape.leaf_pointee, src.elem_name)
 
     if src.iter_kind == ForIterKind.Unsupported and iter != null
         match emit_for_header(s, iter, @mr)
@@ -1767,8 +1769,7 @@ fn for_iter_resolve(s: *EmitterState, stmt: *Stmt, src: *ForIterSrc) -> bool
                 src.type_name = hdr.st.name
                 src.elem_type = fe.elem
                 src.elem_name = fe.name
-                src.bind_pointee = fe.pointee
-                src.bind_name = fe.pointee_name
+                src.bind = NamedKind { kind: fe.pointee, name: fe.pointee_name }
             None => src.data_reg = 0
 
     if src.iter_kind == ForIterKind.Unsupported
@@ -1834,9 +1835,9 @@ fn emit_for_iterable(s: *EmitterState, stmt: *Stmt, ret_type: TypeKind)
         # a row is a `[M]T` local.
         add_local_full(s, stmt.for_var, var_reg, TypeKind.Array, elem_name, TypeKind.I64, src.row_size, src.elem_type)
         let row_loc: *LocalVar = local_at(s, (s.fcx.locals.len() as i32) - 1)
-        lv_set_array_elem_pointee(row_loc, src.bind_pointee)
-    else if src.bind_pointee != TypeKind.Void
-        add_local_full(s, stmt.for_var, var_reg, src.elem_type, src.bind_name, src.bind_pointee, 0, TypeKind.Void)
+        lv_set_array_elem_pointee(row_loc, src.bind.kind)
+    else if src.bind.kind != TypeKind.Void
+        add_local_full(s, stmt.for_var, var_reg, src.elem_type, src.bind.name, src.bind.kind, 0, TypeKind.Void)
     else if src.elem_type == TypeKind.Struct and src.elem_name.len > 0
         add_local_struct(s, stmt.for_var, var_reg, src.elem_type, elem_name)
     else if src.elem_type == TypeKind.Bool
@@ -1855,7 +1856,7 @@ fn emit_for_iterable(s: *EmitterState, stmt: *Stmt, ret_type: TypeKind)
     # An integer element binds a name of its type for the body, so `match b`
     # over a StrView's bytes takes `'c' =>` arms as `match` on a u8 local does.
     let saved_narrow_count: i64 = s.fcx.narrow_decls.len
-    let plain_elem: bool = src.row_size == 0 and src.plane == null and src.bind_pointee == TypeKind.Void
+    let plain_elem: bool = src.row_size == 0 and src.plane == null and src.bind.kind == TypeKind.Void
     if plain_elem and ty_is_int(src.elem_type)
         narrow_note_binding(s, stmt.for_var, src.elem_type)
 
@@ -2002,9 +2003,9 @@ fn emit_call_base_index_store(s: *EmitterState, target: *Expr, value: *Expr) -> 
     if target.right == null or target.right.kind == ExprKind.Range
         return false
     let fd: *FnDef = call_fn_def(s, target.left)
-    var st_name_c: StrView = strview_empty()
-    let pointee: TypeKind = fn_ptr_return_pointee(s, fd, @st_name_c)
-    let st_name: StrView = st_name_c
+    let ret_pointee: NamedKind = fn_ptr_return_pointee(s, fd)
+    let pointee: TypeKind = ret_pointee.kind
+    let st_name: StrView = ret_pointee.name
     var base_type: TypeKind = TypeKind.Ptr
     if pointee == TypeKind.Void
         # A `**T` return: the element is a pointer.
@@ -2296,12 +2297,12 @@ fn emit_stmt_body(s: *EmitterState, stmt: *Stmt, ret_type: TypeKind)
     want_stmt_values(s, stmt, ret_type)
     # and `x.f = v` drops x.f's old value.
     if stmt.kind == StmtKind.Assign or stmt.kind == StmtKind.LocalFieldAssign
-        var old: i32 = 0
-        var old_flag: i32 = 0
-        let ob: *OwnBinding = own_assign_begin(s, stmt, @old, @old_flag)
+        let old: Option<OwnOldValue> = own_assign_begin(s, stmt)
         emit_stmt_inner(s, stmt, ret_type)
         s.fcx.wanted.truncate(wanted_mark as i64)
-        own_assign_end(s, ob, old, old_flag)
+        match old
+            Some(old_value) => own_assign_end(s, old_value)
+            None => pass
         own_stmt_end(s, own_mark)
         return
     emit_stmt_inner(s, stmt, ret_type)

@@ -2758,46 +2758,42 @@ pub fn emit_unit_value(s: *EmitterState) -> i32
     format_into(s, "  %.{r} = freeze %{ty} zeroinitializer\n")
     r
 
-# Size and alignment (to *align) of the type one mangled argument spells,
-# laid out as ritz0 does; 0 when it cannot be measured.
-pub fn mangled_type_size_align(s: *EmitterState, name_sv: StrView, align: *i64) -> i64
-    *align = 1
+# Size and alignment of the type one mangled argument spells, laid out as
+# ritz0 does; size 0, 1-aligned, when it cannot be measured.
+pub fn mangled_type_layout(s: *EmitterState, name_sv: StrView) -> TypeLayout
+    let unmeasured: TypeLayout = TypeLayout { size: 0, align: 1 }
     if name_sv.len <= 0
-        return 0
+        return unmeasured
     if is_unit_arg(name_sv)
-        return 0   # measured: zero bytes (tagged_enum_layout tells it apart)
+        return unmeasured   # measured: zero bytes (tagged_enum_layout tells it apart)
     let ps: i64 = ty_store_size(ty_from_name(name_sv))
     if ps > 0
-        *align = ps
-        return ps
+        return TypeLayout { size: ps, align: ps }
     # "ptr_" / "ref_" / "refmut_", or a fn type
     if mangled_ref_prefix(name_sv) > 0 or is_fn_type_spelling(name_sv)
-        *align = 8
-        return 8
+        return TypeLayout { size: 8, align: 8 }
     match mangled_array_spelling(name_sv)
         Some(arr) =>
-            let elem_size: i64 = mangled_type_size_align(s, arr.elem, align)
-            if elem_size == 0
-                *align = 1
-            return arr.count * elem_size
+            let elem: TypeLayout = mangled_type_layout(s, arr.elem)
+            if elem.size == 0
+                return unmeasured
+            return TypeLayout { size: arr.count * elem.size, align: elem.align }
         None => pass
     if is_tagged_enum_type(name_sv)
-        var pad: i64 = 0
-        let n: i64 = tagged_enum_layout(s, name_sv, @pad)
-        return 1 + pad + n   # all-i8 struct: 1-aligned
+        let te: EnumLayout = tagged_enum_layout(s, name_sv)
+        return TypeLayout { size: te.size(), align: 1 }   # all-i8 struct
     let st: *StructDef = find_struct(s, name_sv)
     if st == null
         let uei: i32 = user_enum_index(s.sym.mono.pctx, name_sv).unwrap_or(-1)
         if uei >= 0
-            *align = user_enum_align(s.sym.mono.pctx, uei)   # 1 unless a repr enum
-            return user_enum_size(s, uei)
+            let enum_align: i64 = user_enum_align(s.sym.mono.pctx, uei)   # 1 unless a repr enum
+            return TypeLayout { size: user_enum_size(s, uei), align: enum_align }
         if is_enum_type(s.sym.mono.pctx, name_sv)
-            return 1   # generic user enum: unmeasured, tag only
-        return 0
+            return TypeLayout { size: 1, align: 1 }   # generic user enum: unmeasured, tag only
+        return unmeasured
     if st.type_params != null
-        return 0
-    *align = get_struct_align_by_name(s, name_sv)
-    get_struct_size_by_name(s, name_sv)
+        return unmeasured
+    struct_layout(s, name_sv)
 
 # An array type argument as ast_type_syntax spells it: "arr" N "_" E.
 struct MangledArray
@@ -2819,31 +2815,39 @@ fn mangled_array_spelling(name_sv: StrView) -> Option<MangledArray>
         return None
     Some(MangledArray { count: count, elem: name_sv.skip(at + 1) })
 
-# Payload byte count N of tagged enum `name`, with the padding between the
-# tag and the payload written to *pad.  See the block comment above.
-pub fn tagged_enum_layout(s: *EmitterState, name_sv: StrView, pad: *i64) -> i64
-    *pad = 7
+# An enum laid out as `{ i8 tag, [pad x i8], [payload x i8] }`.
+pub struct EnumLayout
+    pad: i64                    # bytes between the tag and the payload
+    payload: i64                # the largest variant's payload bytes
+
+impl EnumLayout
+    # The size with a 1-byte tag: tag, pad and payload.
+    pub fn size(self: @EnumLayout) -> i64
+        1 + self.pad + self.payload
+
+# The pad and payload aligned to the strictest payload's `align`.
+fn enum_layout_aligned(payload: i64, align: i64) -> EnumLayout
+    EnumLayout { pad: (align - (1 % align)) % align, payload: payload }
+
+# The layout of tagged enum `name`.  See the block comment above.
+pub fn tagged_enum_layout(s: *EmitterState, name_sv: StrView) -> EnumLayout
+    let fallback: EnumLayout = EnumLayout { pad: 7, payload: TAGGED_ENUM_FALLBACK_BYTES }
     let t: StrView = tagged_enum_arg(s, name_sv, 0)
     if t.ptr == null
-        return TAGGED_ENUM_FALLBACK_BYTES
-    var align: i64 = 1
-    var size: i64 = mangled_type_size_align(s, t, @align)
-    if size == 0 and not is_unit_arg(t)
-        return TAGGED_ENUM_FALLBACK_BYTES
-    if name_sv.starts_with("Result")
-        let e: StrView = tagged_enum_arg(s, name_sv, 1)
-        if e.ptr == null
-            return TAGGED_ENUM_FALLBACK_BYTES
-        var e_align: i64 = 1
-        let e_size: i64 = mangled_type_size_align(s, e, @e_align)
-        if e_size == 0 and not is_unit_arg(e)
-            return TAGGED_ENUM_FALLBACK_BYTES
-        if e_size > size
-            size = e_size
-        if e_align > align
-            align = e_align
-    *pad = (align - (1 % align)) % align
-    size
+        return fallback
+    let ok: TypeLayout = mangled_type_layout(s, t)
+    if ok.size == 0 and not is_unit_arg(t)
+        return fallback
+    if not name_sv.starts_with("Result")
+        return enum_layout_aligned(ok.size, ok.align)
+    let e: StrView = tagged_enum_arg(s, name_sv, 1)
+    if e.ptr == null
+        return fallback
+    let err: TypeLayout = mangled_type_layout(s, e)
+    if err.size == 0 and not is_unit_arg(e)
+        return fallback
+    let size: i64 = if err.size > ok.size then err.size else ok.size
+    enum_layout_aligned(size, if err.align > ok.align then err.align else ok.align)
 
 # =============================================================================
 # User-enum layout — ritz0's _define_enum, as for Result/Option:
@@ -2875,46 +2879,42 @@ pub fn is_ctor_slot_enum(ctx: *ParseCtx, name_sv: StrView) -> bool
         return true
     false
 
-# Size and alignment (written to *align) of one payload field `f`, as a
-# struct field is laid out: an array at its element's, anything else at its
-# type's.
-fn payload_field_size_align(s: *EmitterState, f: *StructField, align: *i64) -> i64
-    var falign: i64 = 8
-    var fsize: i64 = 8
+# Size and alignment of struct field `f`, its type named `name_sv`: an
+# array at its element's, anything else at its type's.
+pub fn field_layout(s: *EmitterState, f: *StructField, name_sv: StrView) -> TypeLayout
     if f.field_type == TypeKind.Array
-        fsize = field_array_size_align(s, f, @falign)
-    else
-        fsize = elem_size_align(s, f.field_type, f.field_type_name, @falign)
-    if falign < 1
-        falign = 1
-    *align = falign
-    fsize
+        return field_array_layout(s, f)
+    elem_layout(s, f.field_type, name_sv)
 
-# Size of one variant's payload fields, laid out in declaration order at
-# their natural alignment and rounded up to the strictest (written to
-# *align).  0 for a unit variant.
-fn variant_payload_size_align(s: *EmitterState, fields: *StructField, align: *i64) -> i64
+# Size and alignment of one payload field `f`, as a struct field is laid
+# out, at least 1-aligned.
+fn payload_field_layout(s: *EmitterState, f: *StructField) -> TypeLayout
+    let l: TypeLayout = field_layout(s, f, f.field_type_name)
+    TypeLayout { size: l.size, align: if l.align < 1 then 1 else l.align }
+
+# One variant's payload fields, laid out in declaration order at their
+# natural alignment, the size rounded up to the strictest.  Size 0 for a
+# unit variant.
+fn variant_payload_layout(s: *EmitterState, fields: *StructField) -> TypeLayout
     var offset: i64 = 0
     var max_align: i64 = 1
     var f: *StructField = fields
     while f != null
-        var falign: i64 = 1
-        let fsize: i64 = payload_field_size_align(s, f, @falign)
-        let rem: i64 = offset % falign
+        let fl: TypeLayout = payload_field_layout(s, f)
+        let rem: i64 = offset % fl.align
         if rem != 0
-            offset = offset + (falign - rem)
-        offset = offset + fsize
-        if falign > max_align
-            max_align = falign
+            offset = offset + (fl.align - rem)
+        offset = offset + fl.size
+        if fl.align > max_align
+            max_align = fl.align
         f = f.next
     let rem2: i64 = offset % max_align
     if rem2 != 0
         offset = offset + (max_align - rem2)
-    *align = max_align
-    offset
+    TypeLayout { size: offset, align: max_align }
 
 # the byte offset of field `k` within a variant's payload, laid
-# out exactly as variant_payload_size_align lays it out (ritz0's
+# out exactly as variant_payload_layout lays it out (ritz0's
 # _enum_variant_field_layout).  Construction and binding both take it from
 # here, so they cannot disagree on where a field lives.
 fn variant_field_offset(s: *EmitterState, fields: *StructField, k: i32) -> i64
@@ -2922,44 +2922,40 @@ fn variant_field_offset(s: *EmitterState, fields: *StructField, k: i32) -> i64
     var i: i32 = 0
     var f: *StructField = fields
     while f != null
-        var falign: i64 = 1
-        let fsize: i64 = payload_field_size_align(s, f, @falign)
-        let rem: i64 = offset % falign
+        let fl: TypeLayout = payload_field_layout(s, f)
+        let rem: i64 = offset % fl.align
         if rem != 0
-            offset = offset + (falign - rem)
+            offset = offset + (fl.align - rem)
         if i == k
             return offset
-        offset = offset + fsize
+        offset = offset + fl.size
         i += 1
         f = f.next
     offset
 
-# Payload byte count N of user enum `ei`, the tag-to-payload padding written
-# to *pad.  0 (and pad 0) when no variant carries a payload.
-pub fn user_enum_layout(s: *EmitterState, ei: i32, pad: *i64) -> i64
-    *pad = 0
+# The layout of user enum `ei`: payload 0 (and pad 0) when no variant
+# carries a payload.
+pub fn user_enum_layout(s: *EmitterState, ei: i32) -> EnumLayout
     var max_size: i64 = 0
     var max_align: i64 = 1
     let count: i32 = enum_variant_count(s.sym.mono.pctx, ei)
     for vi in 0..count
-        var a: i64 = 1
-        let sz: i64 = variant_payload_size_align(s, enum_variant_fields(s.sym.mono.pctx, ei, vi), @a)
-        if sz > max_size
-            max_size = sz
-        if a > max_align
-            max_align = a
-    if max_size > 0
-        *pad = (max_align - (1 % max_align)) % max_align
-    max_size
+        let vl: TypeLayout = variant_payload_layout(s, enum_variant_fields(s.sym.mono.pctx, ei, vi))
+        if vl.size > max_size
+            max_size = vl.size
+        if vl.align > max_align
+            max_align = vl.align
+    if max_size == 0
+        return EnumLayout { pad: 0, payload: 0 }
+    enum_layout_aligned(max_size, max_align)
 
 # Total byte size of user enum `ei`: a tag-only enum is its tag, 1 byte or
 # its repr type's size.
 pub fn user_enum_size(s: *EmitterState, ei: i32) -> i64
-    var pad: i64 = 0
-    let n: i64 = user_enum_layout(s, ei, @pad)
-    if n == 0
+    let layout: EnumLayout = user_enum_layout(s, ei)
+    if layout.payload == 0
         return enum_tag_size(s.sym.mono.pctx, ei)
-    1 + pad + n
+    layout.size()
 
 # Field 0 of the enum named `name_sv`: its LLVM type, and
 # the value variant index `vi` stores there -- the repr type and the
@@ -3524,17 +3520,21 @@ pub fn member_field_of(s: *EmitterState, st: *StructDef, e: *Expr) -> *StructFie
         return null
     return get_field_type(st, fidx)
 
-# The base an index chain `e` indexes, with the number of indices in
-# *out_depth: the innermost non-index operand, or an element
-# `a[k]` of a `[K]*[N][M]T` local, a plane pointer `a[k][i][j]` indexes.
-pub fn nd_chain_base(s: *EmitterState, e: *Expr, out_depth: *i32) -> *Expr
+# An index chain's base and how many indices it applies to it.
+pub struct NdChain
+    base: *Expr
+    depth: i32
+
+# The base an index chain `e` indexes: the innermost non-index operand, or
+# an element `a[k]` of a `[K]*[N][M]T` local, a plane pointer `a[k][i][j]`
+# indexes.
+pub fn nd_chain_base(s: *EmitterState, e: *Expr) -> NdChain
     var depth: i32 = 0
     var base: *Expr = e
     while base.kind == ExprKind.Index and elem_plane_ptr_shape(s, base) == null
         depth = depth + 1
         base = base.left
-    *out_depth = depth
-    base
+    NdChain { base: base, depth: depth }
 
 # 1 when the local `lv` holds a plane pointer's address, not the
 # plane pointer: a `**[N][M]T`, an `@*[N][M]T` or an `@&*[N][M]T`.
@@ -3647,8 +3647,8 @@ pub fn add_string(s: *EmitterState, data_sv: StrView) -> i32
 # Type Inference - Determine expression type without emitting code
 # =============================================================================
 
-# A named type's size and alignment, as LLVM lays out its `%T = type` body.
-struct TypeLayout
+# A type's size and alignment, as LLVM lays it out.
+pub struct TypeLayout
     size: i64
     align: i64
 
@@ -3663,9 +3663,8 @@ fn struct_layout(s: *EmitterState, name_sv: StrView) -> TypeLayout
     if is_unit_arg(name_sv)
         return TypeLayout { size: 0, align: 1 }   # `%unit = type {}`
     if is_tagged_enum_type(name_sv)
-        var te_pad: i64 = 0
-        let te_n: i64 = tagged_enum_layout(s, name_sv, @te_pad)
-        return TypeLayout { size: 1 + te_pad + te_n, align: 1 }   # ritz0's layout
+        let te: EnumLayout = tagged_enum_layout(s, name_sv)
+        return TypeLayout { size: te.size(), align: 1 }   # ritz0's layout
     let st: *StructDef = find_struct(s, name_sv)
     if st == null
         # a user enum, `{ i8 }` or `{ i8, [P x i8], [N x i8] }`.
@@ -3683,17 +3682,12 @@ fn struct_layout(s: *EmitterState, name_sv: StrView) -> TypeLayout
     var report_align: i64 = 1
     var f: *StructField = st.fields
     while f != null
-        var falign: i64 = 8
-        var fsize: i64 = 8
-        var ralign: i64 = 8
-        if f.field_type == TypeKind.Array
-            fsize = field_array_size_align(s, f, @falign)
-            ralign = falign
-            if f.array_shape != null
-                elem_size_align(s, f.array_elem_type, f.array_elem_type_name, @ralign)
-        else
-            fsize = elem_size_align(s, f.field_type, f.field_type_name, @falign)
-            ralign = falign
+        let fl: TypeLayout = field_layout(s, f, f.field_type_name)
+        let fsize: i64 = fl.size
+        var falign: i64 = fl.align
+        var ralign: i64 = fl.align
+        if f.field_type == TypeKind.Array and f.array_shape != null
+            ralign = elem_layout(s, f.array_elem_type, f.array_elem_type_name).align
         if ralign > report_align
             report_align = ralign
         if packed
@@ -3722,49 +3716,42 @@ pub fn get_struct_size_by_name(s: *EmitterState, name_sv: StrView) -> i64
 pub fn get_struct_align_by_name(s: *EmitterState, name_sv: StrView) -> i64
     struct_layout(s, name_sv).align
 
-# Natural size of one value of kind `t` (a TYPE_* primitive, or TypeKind.Struct
-# named `name`), with its alignment written to `*align`. Bool
-# and f32 were sized 8 and nested structs aligned to 8, so sizeof disagreed
-# with the `%T = type` body LLVM lays out. Kinds with no recorded size
-# (enums, refs, unresolved names) keep the historical 8/8.
-# Size (and, in *align, alignment) of a TypeKind.Array field `f`:
-# an N-D field `m: [N][M]T` is N*M*sizeof(T), aligned as T, matching the
-# `[N x [M x T]]` emit_field_llvm_type declares; the 1-D formula would size
-# the TypeKind.Array element as one i64.
-pub fn field_array_size_align(s: *EmitterState, f: *StructField, align: *i64) -> i64
+# Size and alignment of a TypeKind.Array field `f`: an N-D field
+# `m: [N][M]T` is N*M*sizeof(T), aligned as T, matching the `[N x [M x T]]`
+# emit_field_llvm_type declares; the 1-D formula would size the
+# TypeKind.Array element as one i64.
+pub fn field_array_layout(s: *EmitterState, f: *StructField) -> TypeLayout
     let sh: *ArrayShape = f.array_shape
     if sh == null
-        let es: i64 = elem_size_align(s, f.array_elem_type, f.array_elem_type_name, align)
-        return es * (f.array_size as i64)
+        let el: TypeLayout = elem_layout(s, f.array_elem_type, f.array_elem_type_name)
+        return TypeLayout { size: el.size * (f.array_size as i64), align: el.align }
     var n: i64 = 1
     var d: i32 = 0
     while d < sh.rank
         n = n * (sh.dims[d] as i64)
         d = d + 1
-    return n * elem_size_align(s, sh.leaf_type, sh.leaf_name, align)
+    let leaf: TypeLayout = elem_layout(s, sh.leaf_type, sh.leaf_name)
+    TypeLayout { size: n * leaf.size, align: leaf.align }
 
-pub fn elem_size_align(s: *EmitterState, t: TypeKind, name_sv: StrView, align: *i64) -> i64
+# Natural size and alignment of one value of kind `t` (a TYPE_* primitive,
+# or TypeKind.Struct named `name`), as the `%T = type` body LLVM lays out.
+# Kinds with no recorded size (enums, refs, unresolved names) are 8/8.
+pub fn elem_layout(s: *EmitterState, t: TypeKind, name_sv: StrView) -> TypeLayout
     # a SIMD vector (`v4i64`) is `<4 x i64>`.  On x86-64 its
     # size is rounded up to a power of two and it is aligned to that size
-    # (<4 x i64>: 32, 32), as ritz0's _abi_size_align measures it.  It used
-    # to fall to get_struct_size_by_name's 8/8 for an unresolved name.
+    # (<4 x i64>: 32, 32), as ritz0's _abi_size_align measures it.
     if t == TypeKind.Struct and name_sv.len > 0 and is_simd_vector_type_name(name_sv)
         let vbytes: i64 = (simd_vector_elem_bits(name_sv) as i64) * (simd_vector_elem_count(name_sv) as i64) / 8
         var vsz: i64 = 1
         while vsz < vbytes
             vsz = vsz * 2
-        *align = vsz
-        return vsz
+        return TypeLayout { size: vsz, align: vsz }
     if t == TypeKind.Struct and name_sv.len > 0
-        let layout: TypeLayout = struct_layout(s, name_sv)
-        *align = layout.align
-        return layout.size
+        return struct_layout(s, name_sv)
     let sz: i64 = ptr_pointee_size(s, t, strview_empty())
     if sz == 0
-        *align = 8
-        return 8
-    *align = sz
-    return sz
+        return TypeLayout { size: 8, align: 8 }
+    TypeLayout { size: sz, align: sz }
 
 # Byte size of one element of a pointer whose pointee is `pointee`
 # (a TYPE_* kind; for TypeKind.Struct, `name`/`name_len` name the struct).
@@ -3826,37 +3813,46 @@ pub fn struct_const_global(s: *EmitterState, id: *Expr) -> *ConstEntry
     # `C.f` GEPs into it and `@C` is `@S` (R48).
     ce
 
-# What an array's record says its element points at: U for an `elem` of TypeKind.Ptr
-# recording `pointee` U, TypeKind.Void otherwise.  A struct U's name goes to *out.
-pub fn elem_recorded_pointee(s: *EmitterState, elem: TypeKind, pointee: TypeKind, name_sv: StrView, out: *StrView) -> TypeKind
-    *out = strview_empty()
+# A pointer's pointee or an array's element: its kind, and the name of a
+# struct (or enum) one; empty for any other.
+pub struct NamedKind
+    kind: TypeKind
+    name: StrView
+
+# A primitive kind, which has no name.
+fn unnamed_kind(kind: TypeKind) -> NamedKind
+    NamedKind { kind: kind, name: strview_empty() }
+
+# What an array's record says its element points at: U for an `elem` of
+# TypeKind.Ptr recording `pointee` U, named when U is a struct; TypeKind.Void
+# otherwise.
+pub fn elem_recorded_pointee(s: *EmitterState, elem: TypeKind, pointee: TypeKind,
+                             name_sv: StrView) -> NamedKind
     if elem != TypeKind.Ptr
-        return TypeKind.Void
+        return unnamed_kind(TypeKind.Void)
     if pointee == TypeKind.Struct
         if name_sv.len <= 0
-            return TypeKind.Void
-        *out = name_sv
-        return TypeKind.Struct
+            return unnamed_kind(TypeKind.Void)
+        return NamedKind { kind: TypeKind.Struct, name: name_sv }
     if primitive_name_len(pointee) > 0
-        return pointee
-    TypeKind.Void
+        return unnamed_kind(pointee)
+    unnamed_kind(TypeKind.Void)
 
-# ptr_root_pointee for a callee `fd` (a fn or a method)
-# returning `*T`: TypeKind.Struct (name written) for a `*S`, the primitive kind for
-# a scalar `*T`, else 0 (fd null, or not a `*T` return).
-pub fn fn_ptr_return_pointee(s: *EmitterState, fd: *FnDef, out: *StrView) -> TypeKind
+# ptr_root_pointee for a callee `fd` (a fn or a method) returning `*T`:
+# TypeKind.Struct, named, for a `*S`, the primitive kind for a scalar `*T`,
+# else TypeKind.Void (fd null, or not a `*T` return).
+pub fn fn_ptr_return_pointee(s: *EmitterState, fd: *FnDef) -> NamedKind
     if fd == null or fd.return_type != TypeKind.Ptr
-        return TypeKind.Void
+        return unnamed_kind(TypeKind.Void)
     # capture_fn_return_type names a primitive pointee ("i32") on
     # return_type_name, as ptr_arith_elem_size reads it.
     let rp: TypeKind = primitive_type_from_name(fd.return_type_name)
     if rp != TypeKind.Void   # primitive_type_from_name's miss value
-        return rp
+        return unnamed_kind(rp)
     # a user enum pointee is named as a struct's is.
     if not is_elem_aggregate_name(s, fd.return_type_name)
-        return TypeKind.Void
-    *out = fd.return_type_name
-    TypeKind.Struct
+        return unnamed_kind(TypeKind.Void)
+    NamedKind { kind: TypeKind.Struct, name: fd.return_type_name }
 
 # True when `x` (past any `+ k`) is an array element `a[i]` or its
 # address `@a[i]`, the roots ptr_levels_of resolves through an array's record.
