@@ -97,15 +97,21 @@ def test_human_report_is_in_table_order(package, tmp_path):
 
 
 def test_timeouts_run_concurrently(package, tmp_path):
-    """Each test's deadline is its own: 3 hangs under -j 3 time out together."""
+    """Each test's deadline is its own: 3 hangs under -j 3 time out together.
+
+    The deadline is CPU time, so a loaded host stretches each hang's wall time
+    by however long it waits for a CPU; no wall bound holds. Overlap does: run
+    one after another, the hangs' wall times add up to at most the run's; run
+    together, to about three times it (two at once then one: 1.5 times)."""
     exe = _binary(package(HEADER + "".join(
         f"[[test]]\nfn hang_{i}() -> i32\n    loop\n        let x: i32 = 0\n\n"
         for i in range(3)) + "[[test]]\nfn ok() -> i32\n    0\n"), tmp_path)
-    proc, wall = run(exe, "--json", "-j", "3", "-t", "500")
+    proc, _wall = run(exe, "--json", "-j", "3", "-t", "500")
     report = json.loads(proc.stdout)
     assert report["summary"]["timeout"] == 3 and report["summary"]["passed"] == 1, report
     assert [t["status"] for t in report["tests"]] == ["timeout"] * 3 + ["pass"]
-    assert wall < 1.3, wall
+    hung_ms = sum(t["duration_ms"] for t in report["tests"][:3])
+    assert hung_ms > 2 * report["summary"]["duration_ms"], report
 
 
 def test_a_long_test_does_not_delay_another_tests_timeout(package, tmp_path):
