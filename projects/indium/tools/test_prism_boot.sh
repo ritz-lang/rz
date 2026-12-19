@@ -123,7 +123,10 @@
 # launches /bin/gpu-probe from the terminal under its two registry entries
 # (prism_m1.py gpu): with no GPU at spawn, the one whose entry lists `gpu`
 # asks the session for it and its submit reaches the device; the one whose
-# entry does not is refused by name and stays EPERM.
+# entry does not is refused by name and stays EPERM. Then
+# `vulkan-samples run hello_triangle` typed at the shell asks through
+# prismterm, and the session grants the program in the pane the GPU under
+# the terminal's entry (GPUPANE); without Venus the sample then fails.
 #
 # Usage: tools/test_prism_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
@@ -1456,7 +1459,7 @@ stage_gpu() {
     printf '%s\n' "$out"
     boot_times gpu "$WORK/gpu-serial.log"
     if [ "$rc" -eq 0 ]; then
-        for marker in "TERM " "GPUGRANT gpu-probe " "GPUREFUSE gpu-probe-plain "; do
+        for marker in "TERM " "GPUGRANT gpu-probe " "GPUREFUSE gpu-probe-plain " "GPUPANE vulkan-samples "; do
             if ! printf '%s\n' "$out" | grep -qF "$marker"; then
                 echo "FAIL: the gpu boot did not report '$marker'" >&2
                 rc=1

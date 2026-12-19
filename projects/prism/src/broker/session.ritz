@@ -32,7 +32,10 @@
 # A child asks for the GPU with a `gpu` request. The session holds the
 # login's GPU and passes it to no child at spawn; it grants the asking
 # child a copy that can submit and nothing more, when the registry entry
-# the child was launched from lists `gpu`, and answers either way.
+# the child was launched from lists `gpu`, and answers either way. A
+# terminal asks with `gpu <pid>` for a program in its pane, which the
+# session never launched: the pid must descend from the terminal, and the
+# terminal's entry decides.
 #
 # The WM, and only the WM, may force-quit a program the session launched
 # (`force-quit <pid>`): the hung app it could not close is torn down in the
@@ -49,7 +52,7 @@ import ritzlib.strview { StrView }
 import broker.bundle { Bundle, DisplayAccess, bundle_for }
 import broker.registry { AppEntry, AudioPolicy, GpuPolicy, Registry, TERMINAL_PROGRAM }
 import broker.request {
-    ControlRequest, RequestError, parse_control_request,
+    ControlRequest, GpuFor, RequestError, parse_control_request,
 }
 import protocol.control { GpuAnswer, GpuRefusal }
 
@@ -84,6 +87,10 @@ pub trait BrokerIo
     fn grant_audio(self: @&Self, pid: i32) -> Result<(), AudioGrantError>
     # Send the child `pid` the path `path` to open, on its control line.
     fn send_open(self: @&Self, pid: i32, path: StrView) -> Result<(), Errno>
+    # Whether the process `pid` descends from `ancestor` (is its child, or
+    # a child's child, ...). False for a pid that is no live process of
+    # this session.
+    fn descends_from(self: @&Self, pid: i32, ancestor: i32) -> bool
 
 # Why the session's audio output did not reach a child.
 pub enum AudioGrantError
@@ -107,6 +114,7 @@ pub enum GpuGrantError
 # Why the session did not give a child the GPU.
 pub enum GpuDenied
     NotPermitted        # its registry entry does not list `gpu`
+    NotStarted(i32)     # the pid named: no process the asking child started
     NoGpu               # the session holds none
     Kernel(Errno)       # the kernel refused the grant
 
@@ -115,6 +123,7 @@ impl GpuDenied
     pub fn refusal(self: GpuDenied) -> GpuRefusal
         match self
             NotPermitted => GpuRefusal.NotPermitted
+            NotStarted(_) => GpuRefusal.NotStarted
             NoGpu => GpuRefusal.NoGpu
             Kernel(_) => GpuRefusal.GrantFailed
 
@@ -320,16 +329,20 @@ impl<I: BrokerIo> Session<I>
                 return Ok(())
         Err(LaunchError.Unauthorized)
 
-    # The child `pid`'s copy of the GPU, when the registry entry it was
-    # launched from lists `gpu`: the packed handle it landed at in the
-    # child's table, or why it has none.
-    pub fn gpu_for(self: @&Session<I>, pid: i32) -> Result<u64, GpuDenied>
-        match self.gpu_policy_of(pid)
-            Refuse => Err(GpuDenied.NotPermitted)
-            Grant =>
-                match self.io.grant_gpu(pid)
-                    Ok(handle) => Ok(handle)
-                    Err(e) => Err(denied_by(e))
+    # A copy of the GPU for `who`, asked for by the child `sender`, when
+    # the registry entry `sender` was launched from lists `gpu`: the packed
+    # handle it landed at in the table of the process that gets it, or why
+    # it has none. A pid `who` names must descend from `sender`.
+    pub fn gpu_for(self: @&Session<I>, sender: i32, who: GpuFor) -> Result<u64, GpuDenied>
+        match self.gpu_policy_of(sender)
+            Refuse => return Err(GpuDenied.NotPermitted)
+            Grant => pass
+        let pid: i32 = who.pid(sender)
+        if pid != sender and not self.io.descends_from(pid, sender)
+            return Err(GpuDenied.NotStarted(pid))
+        match self.io.grant_gpu(pid)
+            Ok(handle) => Ok(handle)
+            Err(e) => Err(denied_by(e))
 
     # The GPU policy of the registry entry the child `pid` was launched
     # from: Refuse for a pid that is no child, or whose app has left the
@@ -520,8 +533,9 @@ impl<I: BrokerIo> Session<I>
             ControlRequest.Run { line } =>
                 let plan: Plan = self.plan_for_terminal()?
                 self.launch_plan(plan, Extra.Line(line.as_view()))
-            ControlRequest.Lock | ControlRequest.Gpu | ControlRequest.TakeOpens =>
+            ControlRequest.Lock | ControlRequest.TakeOpens =>
                 Err(LaunchError.NotALaunch)
+            ControlRequest.Gpu { who } => Err(LaunchError.NotALaunch)
             ControlRequest.ForceQuit { pid } => Err(LaunchError.NotALaunch)
 
     # The pid of the running child of `app` that takes opens, once `path`

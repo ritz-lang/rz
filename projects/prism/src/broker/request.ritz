@@ -7,7 +7,7 @@
 #     open --with <id> <path>
 #     run <line>
 #     lock
-#     gpu
+#     gpu [<pid>]
 #     take-opens
 #     force-quit <pid>
 #
@@ -16,9 +16,11 @@
 # for `--with`) on the path. `run` hands the rest of the line, its ends
 # trimmed, to the registry's terminal app, which runs it as a shell command
 # line. `lock` locks the session: the session asks the seat, which holds the
-# display. `gpu` asks for the GPU for the sender itself: the session grants
-# it a copy that can submit, when the registry lets the sender's app have
-# one, and answers on the same line (`protocol.control`). `take-opens` says
+# display. `gpu` asks for the GPU for the sender itself, `gpu <pid>` for a
+# process the sender started (a terminal relays its pane's request so): the
+# session grants that process a copy that can submit, when the registry
+# lets the sender's app have one, and answers the sender on its line
+# (`protocol.control`). `take-opens` says
 # the sender wants the files its app is asked to open: an `open` for that
 # app, while the sender runs, is sent to it on its line instead of starting
 # the app again. `force-quit` asks the session to stop a program it
@@ -46,7 +48,7 @@ const MAX_PID: i64 = 0x7FFFFFFF
 # The longest command line a `run` may carry: a line typed into the
 # launcher, not a script.
 pub const MAX_LINE: i64 = 1024
-# The request for the GPU, which takes no arguments.
+# The request for the GPU, for the sender alone or followed by a pid.
 pub const GPU_COMMAND: StrView = "gpu"
 # The request to be sent the opens for the sender's app, which takes no
 # arguments.
@@ -67,10 +69,24 @@ pub enum ControlRequest
 
     Lock
     Gpu
+        who: GpuFor
+
     TakeOpens
 
     ForceQuit
         pid: i32
+
+# The process a `gpu` request asks the GPU for.
+pub enum GpuFor
+    Sender          # `gpu`: the process that sent it
+    Pid(i32)        # `gpu <pid>`: a process the sender started
+
+impl GpuFor
+    # The pid that gets the GPU when `sender` sent the request.
+    pub fn pid(self: GpuFor, sender: i32) -> i32
+        match self
+            Sender => sender
+            Pid(pid) => pid
 
 # Why a request is not one the broker accepts. Every variant owns the text
 # it names, so the error is safe to print after the message is reused.
@@ -139,7 +155,7 @@ impl ControlRequest
             Launch { app } => false
             Open { path, app } => false
             Run { line } => false
-            Gpu => false
+            Gpu { who } => false
             TakeOpens => false
             ForceQuit { pid } => false
 
@@ -178,7 +194,7 @@ impl ControlRequest
     # True for a `gpu` request, which starts nothing.
     pub fn is_gpu(self: @ControlRequest) -> bool
         match *self
-            Gpu => true
+            Gpu { who } => true
             Launch { app } => false
             Open { path, app } => false
             Run { line } => false
@@ -194,8 +210,19 @@ impl ControlRequest
             Open { path, app } => false
             Run { line } => false
             Lock => false
-            Gpu => false
+            Gpu { who } => false
             ForceQuit { pid } => false
+
+    # Who a `gpu` request asks the GPU for, or None for any other request.
+    pub fn gpu_target(self: @ControlRequest) -> Option<GpuFor>
+        match *self
+            Gpu { who } => Some(who)
+            Launch { app } => None
+            Open { path, app } => None
+            Run { line } => None
+            Lock => None
+            TakeOpens => None
+            ForceQuit { pid } => None
 
     # The pid a `force-quit` names, or None for any other request.
     pub fn force_quit_target(self: @ControlRequest) -> Option<i32>
@@ -205,7 +232,7 @@ impl ControlRequest
             Open { path, app } => None
             Run { line } => None
             Lock => None
-            Gpu => None
+            Gpu { who } => None
             TakeOpens => None
 
     # The message for the session-control endpoint: the line
@@ -224,7 +251,10 @@ impl ControlRequest
             Run { line } =>
                 format_into(@&out, "run {line.as_view()}")
             Lock => out.push_str("lock")
-            Gpu => out.push_str(GPU_COMMAND)
+            Gpu { who } =>
+                match who
+                    Sender => out.push_str(GPU_COMMAND)
+                    Pid(pid) => format_into(@&out, "{GPU_COMMAND} {pid}")
             TakeOpens => out.push_str(TAKE_OPENS_COMMAND)
             ForceQuit { pid } => format_into(@&out, "force-quit {pid}")
         out
@@ -246,7 +276,7 @@ pub fn parse_control_request(text: StrView) -> Result<ControlRequest, RequestErr
         "open" => parse_open(head.rest)
         "run" => parse_run(head.rest)
         "lock" => no_arguments(head.rest, ControlRequest.Lock)
-        "gpu" => no_arguments(head.rest, ControlRequest.Gpu)
+        "gpu" => parse_gpu(head.rest)
         "take-opens" => no_arguments(head.rest, ControlRequest.TakeOpens)
         "force-quit" => parse_force_quit(head.rest)
         _ => Err(RequestError.UnknownCommand(String.from(head.word)))
@@ -268,12 +298,26 @@ fn parse_force_quit(rest: StrView) -> Result<ControlRequest, RequestError>
     match next_token(target.rest)
         Some(extra) => return Err(RequestError.UnexpectedArgument(String.from(extra.word)))
         None => pass
-    let pid: i64 = match target.word.parse_i64()
+    Ok(ControlRequest.ForceQuit { pid: parse_pid(target.word)? })
+
+# `gpu` alone, or `gpu <pid>`.
+fn parse_gpu(rest: StrView) -> Result<ControlRequest, RequestError>
+    let target: Token = match next_token(rest)
+        Some(t) => t
+        None => return Ok(ControlRequest.Gpu { who: GpuFor.Sender })
+    match next_token(target.rest)
+        Some(extra) => return Err(RequestError.UnexpectedArgument(String.from(extra.word)))
+        None => pass
+    Ok(ControlRequest.Gpu { who: GpuFor.Pid(parse_pid(target.word)?) })
+
+# A decimal pid above 0 that fits Harland's i32.
+fn parse_pid(word: StrView) -> Result<i32, RequestError>
+    let pid: i64 = match word.parse_i64()
         Some(n) => n
-        None => return Err(RequestError.BadPid(String.from(target.word)))
+        None => return Err(RequestError.BadPid(String.from(word)))
     if pid < 1 or pid > MAX_PID
-        return Err(RequestError.BadPid(String.from(target.word)))
-    Ok(ControlRequest.ForceQuit { pid: pid as i32 })
+        return Err(RequestError.BadPid(String.from(word)))
+    Ok(pid as i32)
 
 # The rest of the request is the line, blanks inside it and all.
 fn parse_run(rest: StrView) -> Result<ControlRequest, RequestError>

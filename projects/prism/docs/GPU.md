@@ -238,13 +238,19 @@ without CAP_RIGHT_INHERIT, so nothing it starts inherits it, and a program
 sends `gpu` on its session-control line (`api/gpu_access.ritz`). The
 session grants it a copy holding WRITE alone when the app registry lists
 `gpu` in the app's `caps` field, and answers `Refused` with the reason
-(`NotPermitted`, `NoGpu`, `GrantFailed`) otherwise
+(`NotPermitted`, `NoGpu`, `GrantFailed`, `NotStarted`) otherwise
 (`broker/session.ritz`, `protocol/control.ritz`). test_prism_boot.sh's
 `gpu` stage shows both on a virtio-gpu with `/bin/gpu-probe`. A program
-in a terminal pane reaches the session through prismterm's relay, which
-carries no answer, so it gets no GPU itself in a split session: it asks the
-session to launch an app whose entry lists `gpu`, as `vkcube --gpu` asks
-for `/bin/vkcube` (VULKAN.md, "In the split session"). In the v1 desktop
+in a terminal pane holds no line of its own: it prints `gpu <its pid>` as
+a session-control OSC, prismterm relays it, and types the session's answer
+back into the pane as `ESC ] 5466 ; gpu ; granted <handle>` or `refused
+<why>` (`term/request_osc.ritz`, `request_gpu_in_pane`). The session
+grants it when the pid descends from that terminal and the terminal's
+registry entry lists `gpu`; the built-in `prismterm` entry does.
+`vulkan-samples` asks so before it opens the device, and the `gpu` stage's
+GPUPANE step shows the grant. A program may instead ask the session to
+launch an app whose entry lists `gpu`, as `vkcube --gpu` asks for
+`/bin/vkcube` (VULKAN.md, "In the split session"). In the v1 desktop
 (`make prism`) the shell inherits the session's GPU, and `vkcube --gpu`
 shows the first frames on screen a GPU drew: VULKAN.md, "The GPU's cube".
 

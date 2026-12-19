@@ -908,16 +908,24 @@ fn gpu_session(io: MockIo) -> Session<MockIo>
             assert false, "the GPU registry fixture parses"
             Session.new(io, app_registry())
 
-# What the session made of `pid`'s `gpu` request: the request checks, and
-# the session grants or refuses it.
+# What the session made of the request `text` from `pid`: the request
+# checks as a gpu request, and the session grants or refuses it.
 [[test_helper]]
-fn gpu_reply(s: @&Session<MockIo>, pid: i32) -> Result<u64, GpuDenied>
-    match s.check(pid, "gpu")
+fn gpu_reply_to(s: @&Session<MockIo>, pid: i32, text: StrView) -> Result<u64, GpuDenied>
+    match s.check(pid, text)
         Ok(request) =>
-            assert request.is_gpu(), "a gpu request"
+            match request.gpu_target()
+                Some(who) => return s.gpu_for(pid, who)
+                None =>
+                    assert false, "a gpu request"
         Err(_) =>
             assert false, "a child with a control line may ask"
-    s.gpu_for(pid)
+    Err(GpuDenied.NoGpu)
+
+# What the session made of `pid`'s `gpu` request for itself.
+[[test_helper]]
+fn gpu_reply(s: @&Session<MockIo>, pid: i32) -> Result<u64, GpuDenied>
+    gpu_reply_to(s, pid, "gpu")
 
 # The pid `app` was launched at.
 [[test_helper]]
@@ -1000,6 +1008,85 @@ fn test_session_names_why_a_permitted_grant_failed() -> i32
                     assert false, "Kernel"
         _ =>
             assert false, "the kernel refused"
+    0
+
+# `term` is a terminal that may hand its pane the GPU; `plainterm` one
+# that may not. Both run prismterm.
+const PANE_APPS: StrView = "term | Terminal | /bin/prismterm | | terminal | pane | gpu\nplainterm | Plain terminal | /bin/prismterm | | terminal | pane\n"
+
+# The pid a program in a pane runs at.
+const PANE_PROGRAM: i32 = 4242
+
+[[test_helper]]
+fn pane_session() -> Session<MockIo>
+    match parse_registry(PANE_APPS)
+        Ok(r) => Session.new(MockIo.new(), r)
+        Err(_) =>
+            assert false, "the pane registry fixture parses"
+            Session.new(MockIo.new(), app_registry())
+
+[[test]]
+fn test_session_grants_the_gpu_to_a_program_in_a_terminal_that_lists_it() -> i32
+    var s: Session<MockIo> = pane_session()
+    let term: i32 = launch_pid(@&s, "term")
+    s.io().descend(PANE_PROGRAM, term)
+    match gpu_reply_to(@&s, term, "gpu 4242")
+        Ok(handle) =>
+            assert handle == MOCK_GPU_HANDLE_BASE + PANE_PROGRAM as u64, "the program's handle"
+        Err(_) =>
+            assert false, "the terminal's entry lists gpu"
+    assert s.io().gpu_grant_count() == 1, "one copy"
+    assert s.io().gpu_granted_at(0) == PANE_PROGRAM, "into the program, not the terminal"
+    0
+
+[[test]]
+fn test_session_refuses_the_gpu_to_a_program_in_a_terminal_that_does_not_list_it() -> i32
+    var s: Session<MockIo> = pane_session()
+    let term: i32 = launch_pid(@&s, "plainterm")
+    s.io().descend(PANE_PROGRAM, term)
+    match gpu_reply_to(@&s, term, "gpu 4242")
+        Err(denied) =>
+            assert denied.refusal() == GpuRefusal.NotPermitted, "the terminal's entry decides"
+        Ok(_) =>
+            assert false, "plainterm does not list gpu"
+    assert s.io().gpu_grant_count() == 0, "nothing was granted"
+    0
+
+[[test]]
+fn test_session_refuses_the_gpu_to_a_pid_the_terminal_did_not_start() -> i32
+    var s: Session<MockIo> = pane_session()
+    let term: i32 = launch_pid(@&s, "term")
+    let other: i32 = launch_pid(@&s, "plainterm")
+    s.io().descend(PANE_PROGRAM, other)
+    match gpu_reply_to(@&s, term, "gpu 4242")
+        Err(denied) =>
+            assert denied.refusal() == GpuRefusal.NotStarted, "NotStarted"
+            match denied
+                NotStarted(pid) =>
+                    assert pid == PANE_PROGRAM, "names the pid"
+                _ =>
+                    assert false, "NotStarted"
+        Ok(_) =>
+            assert false, "4242 runs under the other terminal"
+    match gpu_reply_to(@&s, term, "gpu 4243")
+        Err(denied) =>
+            assert denied.refusal() == GpuRefusal.NotStarted, "no such process"
+        Ok(_) =>
+            assert false, "4243 is no process"
+    assert s.io().gpu_grant_count() == 0, "nothing was granted"
+    0
+
+[[test]]
+fn test_session_gpu_naming_the_sender_is_its_own_request() -> i32
+    var s: Session<MockIo> = pane_session()
+    let term: i32 = launch_pid(@&s, "term")
+    var text: String = String.new()
+    format_into(@&text, "gpu {term}")
+    match gpu_reply_to(@&s, term, text.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a terminal may name itself"
+    assert s.io().gpu_granted_at(0) == term, "into the terminal"
     0
 
 [[test]]
