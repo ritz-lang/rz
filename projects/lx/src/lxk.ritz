@@ -19,8 +19,9 @@ import ritzlib.span { Span, span_from_ptr }
 import ritzlib.strview { StrView, strview_from_bytes }
 
 import lib.args {
-    ARGV_CAP, GuestUser, read_arg, read_arg_count, read_bind, read_bind_count, read_cwd, read_env,
-    read_env_count, read_launch_path, read_root, read_user, ENV_CAP,
+    ARGV_CAP, Accounts, GuestUser, read_account_source, read_arg, read_arg_count, read_bind,
+    read_bind_count, read_bridge, read_cwd, read_env, read_env_count, read_launch_path, read_root,
+    read_user, ENV_CAP,
 }
 import lib.fd {
     ClosePlan, DupResult, FdChunks, FdFail, FdKind, FdSlot, FdTable, HostRefs, SyncPlan,
@@ -65,7 +66,7 @@ import lib.owners {
 }
 import lib.synth {
     PID_LIMIT, MapRow, Node, NodeClass, SynthHit, TaskView, fd_dirents, proc_self_fd, readlink_bytes, synth_dirents,
-    synth_lookup, synth_text, proc_pid_path, ProcState, write_maps, write_meminfo, write_stat,
+    synth_lookup_for, synth_text, proc_pid_path, ProcState, write_maps, write_meminfo, write_stat,
     write_status, write_uptime,
 }
 import lib.layout {
@@ -167,7 +168,7 @@ import lib.loopsock { Backlog, LoopSock, LoopStream }
 import lib.netcall {
     ECONNREFUSED,
     ETIMEDOUT, IFREQ_BYTES, Inet4, NetVerb, Release, SockKind, SockTable, StageHead, inet4_parse,
-    loopback_ifreq, open_kind, pair_kind, ENOPROTOOPT,
+    open_kind, pair_kind, ENOPROTOOPT, EPROTONOSUPPORT,
     stage_load, stage_store,
     EDESTADDRREQ, EISCONN, EMSGSIZE, ENOTCONN, ENOTSOCK, EOPNOTSUPP, LINUX_ACCEPT, LINUX_ACCEPT4,
     LINUX_BIND, LINUX_CONNECT, LINUX_GETPEERNAME, LINUX_GETSOCKNAME, LINUX_GETSOCKOPT, LINUX_LISTEN,
@@ -177,6 +178,10 @@ import lib.netcall {
     STAGE_HEAD_BYTES, STAGE_NONBLOCK, SOCK_CAP, WAIT_NO_LIMIT,
 }
 import lib.sockopt { OptValue, SockOpts, SOL_SOCKET, SO_TYPE }
+import lib.rtnl {
+    AF_NETLINK, NETLINK_ROUTE, SOCKADDR_NL_BYTES, RtnlReply, RtnlRequest, interface_count,
+    parse_rtnl_request, parse_sockaddr_nl, txqlen_of, write_ifreq, write_sockaddr_nl,
+}
 import lib.proc {
     CPU_LIMIT, next_cpu, next_after, next_run, pick_wait, sig_fate, signal_exit_code,
     status_exited, status_signaled, status_stopped, child_signal, c_int,
@@ -332,7 +337,7 @@ var g_cache: FileCache
 var g_segs: SegTable
 var g_maps: MapTable
 var g_names: FileNames
-var g_shm: ShmNames
+var g_shm: *ShmNames
 var g_hdr: [8192]u8
 var g_cow_used: *u8
 var g_cow_hint: i64
@@ -1714,8 +1719,50 @@ fn open_copied(n: i64, flags: u64, mode: u64) -> i64
         return ENOENT
     match lookup_path(bytes_view(@g_path, n))
         SynthHit.Missing => ENOENT
-        SynthHit.NotSynth => host_open(n, flags, mode)
+        SynthHit.NotSynth => open_host_or_link(n, flags, mode)
         SynthHit.Found(node) => open_node(node, n, flags, mode)
+
+# Open g_path[0..n] on the host. A link whose target is one of lxk's own
+# nodes (an image's `access.log -> /dev/stdout`) opens that node instead,
+# and g_path is left naming it: the host cannot follow it, and a create
+# through it would make a plain file where the node is.
+fn open_host_or_link(n: i64, flags: u64, mode: u64) -> i64
+    let follows: bool = (flags & O_NOFOLLOW) == 0
+    if follows and (flags & O_CREAT) != 0
+        match linked_node(n)
+            Some(hit) => return open_linked(@hit, flags, mode)
+            None => pass
+    let opened: i64 = host_open(n, flags, mode)
+    if opened >= 0 or not follows
+        return opened
+    match linked_node(n)
+        Some(hit) => open_linked(@hit, flags, mode)
+        None => opened
+
+# A node of lxk's and its guest path.
+struct LinkedNode
+    node: Node
+    path: PathBuf
+
+# The node of lxk's the link at g_path[0..n] names; None when the path is
+# no link, or its target is the host's.
+fn linked_node(n: i64) -> Option<LinkedNode>
+    var raw: [GUEST_PATH_CAP]u8 = [0; GUEST_PATH_CAP]
+    let got: i64 = host_readlink(n, @raw)
+    if got <= 0
+        return None
+    let target: PathBuf = match link_destination(bytes_view(@g_path, n), bytes_view(@raw, got))
+        Ok(t) => t
+        Err(_) => return None
+    match lookup_path(target.view())
+        SynthHit.Found(node) => Some(LinkedNode { node: node, path: target })
+        SynthHit.Missing | SynthHit.NotSynth => None
+
+fn open_linked(hit: @LinkedNode, flags: u64, mode: u64) -> i64
+    let kept: i64 = keep_path(@hit.path)
+    if kept < 0
+        return kept
+    open_node(hit.node, kept, flags, mode)
 
 fn open_user(va: u64, flags: u64, mode: u64) -> i64
     let n: i64 = match guest_user_path(va)
@@ -3754,8 +3801,27 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64
             match g_fds.object_of(slot)
                 Some(id) => object_ioctl(id, request, arg)
                 None => EBADF
-        FdKind.Synth | FdKind.Host | FdKind.Pipe | FdKind.Epoll =>
-            ENOTTY
+        FdKind.Pipe => pipe_ioctl(slot, request, arg)
+        FdKind.Synth | FdKind.Host | FdKind.Epoll =>
+            # O_NONBLOCK changes nothing on a file or an epoll instance.
+            if request != FIONBIO
+                return ENOTTY
+            match read_user_int(arg)
+                Ok(_) => 0
+                Err(e) => e
+
+# FIONBIO sets O_NONBLOCK as F_SETFL does. A socketpair end is a pipe.
+fn pipe_ioctl(slot: i64, request: u64, arg: u64) -> i64
+    if request != FIONBIO
+        return ENOTTY
+    let id: i64 = g_fds.pipe_id(slot)
+    if id < 0 or id >= PIPE_SLOTS
+        return EBADF
+    match read_user_int(arg)
+        Ok(on) =>
+            g_pipes[id].set_nonblock(g_fds.pipe_end(slot), on != 0)
+            0
+        Err(e) => e
 
 fn fcntl_dup(slot: i64, min: u64, cloexec: bool) -> i64
     if min > 9223372036854775807
@@ -9126,6 +9192,178 @@ fn dgram_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: 
                 return EAGAIN
             wait_for_input(recv_limit(id))
 
+# The island's own address on netd's lx0 bridge, from the setup page.
+var g_bridge: Option<[4]u8>
+# Whose accounts /etc/passwd and /etc/group are (the setup page's).
+var g_accounts: Accounts
+
+# The port id of each socket that is an AF_NETLINK NETLINK_ROUTE socket,
+# by socket id; None for any other. Its replies wait in g_loopback's inbox.
+var g_netlink: [SOCK_CAP]Option<u32>
+
+const SOCK_RAW: u64 = 3
+const SOCK_TYPE_BITS: u64 = 0xF
+const ESOCKTNOSUPPORT: i64 = -94
+const NL_KERNEL_PORT: u32 = 0
+# Linux's first netlink socket in a process takes the process's id, and
+# another takes a port counting down from here (-4096).
+const NL_PORT_ROVER: u32 = 0xFFFFF000
+# The largest answer lxk writes to one request: lo's and eth0's messages.
+const NL_REPLY_BYTES: i64 = 1024
+
+# Socket `id`'s netlink port id, or None when it is no netlink socket.
+fn netlink_port(id: i64) -> Option<u32>
+    if id < 0 or id >= SOCK_CAP
+        return None
+    g_netlink[id]
+
+fn netlink_port_taken(port: u32) -> bool
+    for id in 0..SOCK_CAP
+        match g_netlink[id]
+            Some(held) =>
+                if held == port
+                    return true
+            None => pass
+    false
+
+fn free_netlink_port() -> u32
+    let tgid: u32 = self_tgid() as u32
+    if not netlink_port_taken(tgid)
+        return tgid
+    var port: u32 = NL_PORT_ROVER
+    while netlink_port_taken(port)
+        port -= 1
+    port
+
+# socket(AF_NETLINK, SOCK_RAW or SOCK_DGRAM, NETLINK_ROUTE): lxk answers
+# it from what it knows of the island's interfaces, never the host.
+fn netlink_socket(kind: u64, protocol: u64) -> i64
+    let base: u64 = kind & SOCK_TYPE_BITS
+    if base != SOCK_RAW and base != SOCK_DGRAM
+        return ESOCKTNOSUPPORT
+    if protocol != NETLINK_ROUTE
+        return EPROTONOSUPPORT
+    let id: i64 = match open_sock(SockKind.Dgram, (kind & SOCK_NONBLOCK) != 0)
+        NewSock.Opened(n) => n
+        NewSock.Wait => return 0
+        NewSock.Failed(e) => return e
+    g_loopback[id].inbox = Inbox.empty()
+    g_netlink[id] = Some(free_netlink_port())
+    install_sock(id, kind)
+
+# The nl_pid of the guest's sockaddr_nl at `va`, `len` bytes long.
+fn read_netlink_name(va: u64, len: u64) -> Result<u32, i64>
+    if va == 0
+        return Err(EFAULT)
+    if len < (SOCKADDR_NL_BYTES as u64)
+        return Err(EINVAL)
+    var raw: [SOCKADDR_NL_BYTES]u8 = [0; SOCKADDR_NL_BYTES]
+    let got: i64 = copy_from_user(va, @raw, SOCKADDR_NL_BYTES)
+    if got < 0
+        return Err(got)
+    match parse_sockaddr_nl(@raw)
+        Ok(pid) => Ok(pid)
+        Err(_) => Err(EINVAL)
+
+# bind(2) on netlink socket `id`: nl_pid 0 keeps the port it has; another
+# takes that port when no other socket holds it.
+fn netlink_bind(id: i64, port: u32, va: u64, len: u64) -> i64
+    let asked: u32 = match read_netlink_name(va, len)
+        Ok(pid) => pid
+        Err(e) => return e
+    if asked == NL_KERNEL_PORT or asked == port
+        return 0
+    if netlink_port_taken(asked)
+        return EADDRINUSE
+    g_netlink[id] = Some(asked)
+    0
+
+# A sockaddr_nl for `port` into the caller's at `va`, cut to the length
+# at `len_va`, which then says twelve. Nothing when `va` is null.
+fn write_netlink_name(va: u64, len_va: u64, port: u32) -> i64
+    if va == 0 or len_va == 0
+        return 0
+    let room: i64 = match read_user_int(len_va)
+        Ok(n) => n
+        Err(e) => return e
+    if room < 0
+        return EINVAL
+    var raw: [SOCKADDR_NL_BYTES]u8 = [0; SOCKADDR_NL_BYTES]
+    if not write_sockaddr_nl(port, @raw)
+        return EFAULT
+    let n: i64 = if room < SOCKADDR_NL_BYTES then room else SOCKADDR_NL_BYTES
+    if n > 0
+        let wrote: i64 = copy_to_user_at(va, @raw, 0, n)
+        if wrote < 0
+            return wrote
+    store_user_i32(len_va, SOCKADDR_NL_BYTES)
+
+# A send on netlink socket `id`, whose port is `port`: each request in the
+# datagram is answered at once into the socket's inbox, a dump as one
+# datagram and its NLMSG_DONE as the next. What follows a message that
+# does not parse is dropped, as Linux drops it.
+fn netlink_send(id: i64, port: u32, src: UserBuf) -> i64
+    let want: u64 = match user_len(src)
+        Ok(n) => n
+        Err(e) => return e
+    if want > (STAGE_DATA as u64)
+        return EMSGSIZE
+    let buf: [u8] = stage_data(g_cur)
+    let n: i64 = gather(src, buf)
+    if n < 0
+        return n
+    var at: i64 = 0
+    while at < n
+        match parse_rtnl_request(buf[at..n])
+            Ok(req) =>
+                netlink_answer(id, port, @req)
+                at += req.size
+            Err(_) => break
+    n
+
+# Queue the answer to `req` on netlink socket `id`, whose port is `port`.
+# One that does not fit the inbox is dropped, as a full receive queue
+# drops it on Linux.
+fn netlink_answer(id: i64, port: u32, req: @RtnlRequest)
+    var reply: [NL_REPLY_BYTES]u8
+    let out: [u8] = @reply
+    let answer: RtnlReply = match req.answer(port, g_bridge, out)
+        Ok(r) => r
+        Err(_) => return
+    if answer.dump > 0
+        let _dump_kept: bool = g_loopback[id].inbox.put(Inet4.any(), out[0..answer.dump])
+    if answer.last > 0
+        let end: i64 = answer.dump + answer.last
+        let _last_kept: bool = g_loopback[id].inbox.put(Inet4.any(), out[answer.dump..end])
+    wake_retry()
+
+# Take the oldest datagram in netlink socket `id`'s inbox into `dst`, the
+# kernel's sockaddr_nl into `from_va`. MSG_PEEK leaves it; MSG_TRUNC
+# returns its whole size. An empty inbox waits like any receive.
+fn netlink_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: u64) -> i64
+    let want: u64 = match user_len(dst)
+        Ok(n) => n
+        Err(e) => return e
+    let max: i64 = if want > (STAGE_DATA as u64) then STAGE_DATA else want as i64
+    let buf: [u8] = stage_data(g_cur)
+    let taken: Option<Taken> = if (msg_flags & MSG_PEEK) != 0
+        g_loopback[id].inbox.peek(buf[0..max])
+    else
+        g_loopback[id].inbox.take(buf[0..max])
+    match taken
+        Some(got) =>
+            let copied: i64 = scatter(dst, buf, got.copied)
+            if copied < 0
+                return copied
+            let named: i64 = write_netlink_name(from_va, from_len_va, NL_KERNEL_PORT)
+            if named < 0
+                return named
+            if (msg_flags & MSG_TRUNC) != 0 then got.size else got.copied
+        None =>
+            if g_socks.nonblock_of(id) or (msg_flags & MSG_DONTWAIT) != 0
+                return EAGAIN
+            wait_for_input(recv_limit(id))
+
 # Wait for input to arrive, at most `limit_ms` (WAIT_NO_LIMIT: forever),
 # across reruns of one call. EAGAIN once the limit has passed.
 fn wait_for_input(limit_ms: u64) -> i64
@@ -9146,7 +9384,7 @@ fn wait_for_input(limit_ms: u64) -> i64
     0
 
 fn loop_revents(id: i64, events: u8) -> Option<u8>
-    if local_datagrams(id)
+    if local_datagrams(id) or netlink_port(id).is_some()
         let input: u8 = if g_loopback[id].inbox.ready() then POLLIN_BIT else 0
         return Some(events & (input | POLLOUT_BIT))
     if local_listener(id)
@@ -9174,6 +9412,7 @@ fn drop_sock(id: i64) -> bool
     match g_socks.release(id)
         Release.Close =>
             drop_loop(id)
+            g_netlink[id] = None
             post_closes()
             true
         Release.Kept | Release.NotOpen => false
@@ -9330,9 +9569,11 @@ fn read_msghdr(va: u64) -> Result<MsgHdr, i64>
 
 # socket(). When every id is taken but some wait only for the host's close,
 # the call waits for them rather than failing.
-fn linux_socket(domain: u64, kind: u64) -> i64
+fn linux_socket(domain: u64, kind: u64, protocol: u64) -> i64
     apply_ring()
     post_closes()
+    if domain == AF_NETLINK
+        return netlink_socket(kind, protocol)
     let sk: SockKind = match open_kind(domain, kind)
         Ok(k) => k
         Err(e) => return e.errno()
@@ -9340,6 +9581,11 @@ fn linux_socket(domain: u64, kind: u64) -> i64
         NewSock.Opened(n) => n
         NewSock.Wait => return 0
         NewSock.Failed(e) => return e
+    install_sock(id, kind)
+
+# A descriptor for new socket `id`, close-on-exec when socket()'s `kind`
+# asks; the socket goes when there is no descriptor for it.
+fn install_sock(id: i64, kind: u64) -> i64
     match g_fds.install_socket(id)
         Ok(fd) =>
             g_fds.set_cloexec(fd, (kind & SOCK_CLOEXEC) != 0)
@@ -9354,6 +9600,10 @@ fn linux_connect(fd: u64, va: u64, len: u64) -> i64
     let id: i64 = match sock_id(fd)
         Ok(n) => n
         Err(e) => return e
+    if netlink_port(id).is_some()
+        return match read_netlink_name(va, len)
+            Ok(_) => 0
+            Err(e) => e
     match answer_for(id)
         Some(head) =>
             match head.verb
@@ -9394,6 +9644,9 @@ fn linux_connect(fd: u64, va: u64, len: u64) -> i64
 # goes at a time; a stream's caller sends the rest.
 # Send on socket `id`; `flags` are send(2)'s.
 fn sock_send(id: i64, src: UserBuf, dest: Option<Inet4>, flags: u64) -> i64
+    match netlink_port(id)
+        Some(port) => return netlink_send(id, port, src)
+        None => pass
     match g_loopback[id].stream
         Some(stream) =>
             let nowait: bool = g_socks.nonblock_of(id) or (flags & MSG_DONTWAIT) != 0
@@ -9402,28 +9655,11 @@ fn sock_send(id: i64, src: UserBuf, dest: Option<Inet4>, flags: u64) -> i64
     match loopback_target(id, dest)
         Some(to) => return dgram_send(id, src, to)
         None => pass
-    match answer_for(id)
-        Some(head) =>
-            match head.verb
-                NetVerb.Send =>
-                    taken()
-                    return head.result
-                NetVerb.Connect | NetVerb.Recv | NetVerb.Wait | NetVerb.Shutdown | NetVerb.Listen | NetVerb.Accept | NetVerb.Bind => pass
-        None => pass
-    if still_posted()
-        return 0
-    let kind: SockKind = match sock_kind(id)
-        Ok(k) => k
-        Err(e) => return e
-    let to: Inet4 = match dest
-        Some(a) => a
-        None =>
-            match g_socks.peer_of(id)
-                Some(p) => p
-                None =>
-                    match kind
-                        SockKind.Stream => return ENOTCONN
-                        SockKind.Dgram => return EDESTADDRREQ
+    let target: SendTo = match send_step(id, dest)
+        SendStep.Done(result) => return result
+        SendStep.Post(t) => t
+    let kind: SockKind = target.kind
+    let to: Inet4 = target.to
     let want: u64 = match user_len(src)
         Ok(n) => n
         Err(e) => return e
@@ -9437,10 +9673,70 @@ fn sock_send(id: i64, src: UserBuf, dest: Option<Inet4>, flags: u64) -> i64
     let n: i64 = gather(src, stage_data(g_cur))
     if n < 0
         return n
-    var head: StageHead = StageHead.ask(NetVerb.Send, id, kind)
-    head.addr = to
+    send_staged(id, target, n)
+
+# Where a send on socket `id` goes, once no answer is waiting for it.
+struct SendTo
+    kind: SockKind
+    to: Inet4
+
+# What a send's run does: finish with its answer (or wait again while it
+# is posted), or stage its bytes for `SendTo`.
+enum SendStep
+    Done(i64)
+    Post(SendTo)
+
+fn send_step(id: i64, dest: Option<Inet4>) -> SendStep
+    match answer_for(id)
+        Some(head) =>
+            match head.verb
+                NetVerb.Send =>
+                    taken()
+                    return SendStep.Done(head.result)
+                NetVerb.Connect | NetVerb.Recv | NetVerb.Wait | NetVerb.Shutdown | NetVerb.Listen | NetVerb.Accept | NetVerb.Bind => pass
+        None => pass
+    if still_posted()
+        return SendStep.Done(0)
+    let kind: SockKind = match sock_kind(id)
+        Ok(k) => k
+        Err(e) => return SendStep.Done(e)
+    let to: Inet4 = match dest
+        Some(a) => a
+        None =>
+            match g_socks.peer_of(id)
+                Some(p) => p
+                None =>
+                    match kind
+                        SockKind.Stream => return SendStep.Done(ENOTCONN)
+                        SockKind.Dgram => return SendStep.Done(EDESTADDRREQ)
+    SendStep.Post(SendTo { kind: kind, to: to })
+
+# Post the `n` bytes already in this task's stage data.
+fn send_staged(id: i64, target: SendTo, n: i64) -> i64
+    var head: StageHead = StageHead.ask(NetVerb.Send, id, target.kind)
+    head.addr = target.to
     head.data_len = n
     stage_call(head)
+
+# sendfile(2) to a connected stream socket over netd: up to `want` bytes
+# of host file `host`, from its position, read straight into the stage.
+# Like send(2) it runs again for its answer; the caller restores the
+# file's position on every run and advances it only by what was accepted.
+fn sendfile_to_socket(id: i64, host: i64, want: u64) -> i64
+    if netlink_port(id).is_some() or g_loopback[id].stream.is_some()
+        return EINVAL
+    let target: SendTo = match send_step(id, None)
+        SendStep.Done(result) => return result
+        SendStep.Post(t) => t
+    match target.kind
+        SockKind.Stream => pass
+        SockKind.Dgram => return EINVAL
+    let stage: [u8] = stage_data(g_cur)
+    let room: i64 = if want > (stage.len as u64) then stage.len else want as i64
+    let got: i64 = hypercall(NATIVE_READ, host, @stage[0] as i64, room, 0)
+    if got <= 0
+        return got
+    send_staged(id, target, got)
 
 fn stage_recv(id: i64, kind: SockKind, max: u64) -> i64
     var head: StageHead = StageHead.ask(NetVerb.Recv, id, kind)
@@ -9462,6 +9758,8 @@ fn stage_wait(id: i64, kind: SockKind, limit: u64) -> i64
 # `from_va`. A blocking socket waits (Wait) until there is input, then
 # reads it (Recv).
 fn sock_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: u64) -> i64
+    if netlink_port(id).is_some()
+        return netlink_recv(id, dst, msg_flags, from_va, from_len_va)
     match g_loopback[id].stream
         Some(stream) => return loop_recv(stream, dst, g_socks.nonblock_of(id) or (msg_flags & MSG_DONTWAIT) != 0)
         None => pass
@@ -9526,7 +9824,7 @@ fn linux_sendto(fd: u64, va: u64, len: u64, flags: u64, addr_va: u64, addr_len: 
         Ok(n) => n
         Err(e) => return e
     var dest: Option<Inet4> = None
-    if addr_va != 0
+    if addr_va != 0 and netlink_port(id).is_none()
         match read_sockaddr(addr_va, addr_len)
             Ok(a) => dest = Some(a)
             Err(e) => return e
@@ -9546,7 +9844,7 @@ fn linux_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64
         Ok(m) => m
         Err(e) => return e
     var dest: Option<Inet4> = None
-    if msg.name != 0
+    if msg.name != 0 and netlink_port(id).is_none()
         match read_sockaddr(msg.name, msg.namelen)
             Ok(a) => dest = Some(a)
             Err(e) => return e
@@ -9607,6 +9905,9 @@ fn linux_bind(fd: u64, va: u64, len: u64) -> i64
     let id: i64 = match sock_id(fd)
         Ok(n) => n
         Err(e) => return e
+    match netlink_port(id)
+        Some(port) => return netlink_bind(id, port, va, len)
+        None => pass
     match take_answer(id, NetVerb.Bind)
         Some(head) =>
             if head.result == 0
@@ -9784,6 +10085,9 @@ fn linux_sockname(fd: u64, va: u64, len_va: u64, peer: bool) -> i64
     let id: i64 = match sock_id(fd)
         Ok(n) => n
         Err(e) => return e
+    match netlink_port(id)
+        Some(port) => return write_netlink_name(va, len_va, if peer then NL_KERNEL_PORT else port)
+        None => pass
     if not peer
         return write_sockaddr(va, len_va, g_socks.local_of(id).unwrap_or(Inet4.any()))
     match g_socks.peer_of(id)
@@ -9887,8 +10191,13 @@ const SIOCGIFCONF: u64 = 0x8912
 const IFCONF_LEN: u64 = 0
 const IFCONF_BUF: u64 = 8
 
-# SIOCGIFCONF: the guest's interfaces, `lo` alone. A null buffer asks for
-# the length the list needs; a buffer too short for a record gets none.
+const SIOCGIFTXQLEN: u64 = 0x8942
+const IFNAMSIZ: i64 = 16
+const IFR_QLEN: u64 = 16                    # struct ifreq's ifr_qlen, after the name
+
+# SIOCGIFCONF: the guest's interfaces, `lo` and, with a bridge address,
+# `eth0`. A null buffer asks for the length the list needs; the records
+# that do not fit the buffer are left out.
 fn list_interfaces(conf: u64) -> i64
     let room: i64 = match read_user_int(conf + IFCONF_LEN)
         Ok(n) => n
@@ -9896,22 +10205,37 @@ fn list_interfaces(conf: u64) -> i64
     let buf: u64 = match load_user_u64(conf + IFCONF_BUF)
         Ok(va) => va
         Err(e) => return e
-    var used: i64 = IFREQ_BYTES
-    if buf != 0
-        used = 0
-        if room >= IFREQ_BYTES
-            var rec: [IFREQ_BYTES]u8 = [0; IFREQ_BYTES]
-            if not loopback_ifreq(@rec)
-                return EFAULT
-            let wrote: i64 = copy_to_user_at(buf, @rec, 0, IFREQ_BYTES)
-            if wrote < 0
-                return wrote
-            used = IFREQ_BYTES
+    let count: i64 = interface_count(g_bridge)
+    if buf == 0
+        return store_user_i32(conf + IFCONF_LEN, count * IFREQ_BYTES)
+    var used: i64 = 0
+    for index in 0..count
+        if room - used < IFREQ_BYTES
+            break
+        var rec: [IFREQ_BYTES]u8 = [0; IFREQ_BYTES]
+        if not write_ifreq(index, g_bridge, @rec)
+            return EFAULT
+        let wrote: i64 = copy_to_user_at(buf + (used as u64), @rec, 0, IFREQ_BYTES)
+        if wrote < 0
+            return wrote
+        used += IFREQ_BYTES
     store_user_i32(conf + IFCONF_LEN, used)
+
+# SIOCGIFTXQLEN: the queue length of the interface the ifreq at `ifr` names.
+fn interface_txqlen(ifr: u64) -> i64
+    var name: [IFNAMSIZ]u8 = [0; IFNAMSIZ]
+    let got: i64 = copy_from_user(ifr, @name, IFNAMSIZ)
+    if got < 0
+        return got
+    match txqlen_of(@name, g_bridge)
+        Some(qlen) => store_user_i32(ifr + IFR_QLEN, qlen as i64)
+        None => ENODEV
 
 fn sock_ioctl(id: i64, request: u64, arg: u64) -> i64
     if request == SIOCGIFCONF
         return list_interfaces(arg)
+    if request == SIOCGIFTXQLEN
+        return interface_txqlen(arg)
     if request != FIONBIO
         return ENOTTY
     match read_user_int(arg)
@@ -10106,7 +10430,7 @@ fn lookup_path(path: StrView) -> SynthHit
     match proc_pid_path(path)
         Some(p) =>
             if task_ok(find_pid(p.pid)) then p.hit else SynthHit.Missing
-        None => synth_lookup(path)
+        None => synth_lookup_for(path, g_accounts)
 
 # lx maps 4 KiB user pages eagerly and has no swap. Count the present
 # user leaves of this address space, including shared mappings only once
@@ -12102,6 +12426,16 @@ fn send_chunk(slot: i64, bytes: Span<u8>) -> i64
         Synth => write_synth(slot, bytes.len as u64)
         Socket | Epoll | Object => EINVAL
 
+# Up to a page of host file `host`, from its position, written to `slot`.
+fn sendfile_chunk(slot: i64, host: i64, count: u64) -> i64
+    var raw: [4096]u8
+    let buf: [u8] = @raw
+    let want: i64 = if count > PAGE then buf.len else count as i64
+    let got: i64 = hypercall(NATIVE_READ, host, @raw[0] as i64, want, 0)
+    if got <= 0
+        return got
+    send_chunk(slot, buf.to(got))
+
 # One bounded transfer. With an explicit offset the descriptor never
 # advances. A short write consumes only the bytes accepted at the target.
 fn linux_sendfile(out_fd: u64, in_fd: u64, offset: u64, count: u64) -> i64
@@ -12127,13 +12461,12 @@ fn linux_sendfile(out_fd: u64, in_fd: u64, offset: u64, count: u64) -> i64
         let moved: i64 = hypercall(NATIVE_LSEEK, host, start, SEEK_SET, 0)
         if moved < 0
             return moved
-    var raw: [4096]u8
-    let buf: [u8] = @raw
-    let want: i64 = if count > PAGE then buf.len else count as i64
-    let got: i64 = hypercall(NATIVE_READ, host, @raw[0] as i64, want, 0)
-    var done: i64 = got
-    if got > 0
-        done = send_chunk(output, buf.to(got))
+    let done: i64 = match g_fds.kind_of(output)
+        Socket =>
+            match sock_id(out_fd)
+                Ok(id) => sendfile_to_socket(id, host, count)
+                Err(e) => e
+        Empty | Stdio | Pipe | Synth | Host | Epoll | Object => sendfile_chunk(output, host, count)
     let accepted: i64 = if done > 0 then done else 0
     let pos: i64 = if offset == 0 then was + accepted else was
     let back: i64 = hypercall(NATIVE_LSEEK, host, pos, SEEK_SET, 0)
@@ -12228,7 +12561,7 @@ fn container_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Option<i64>
 
 fn net_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> Option<i64>
     if nr == LINUX_SOCKET
-        return Some(linux_socket(a1, a2))
+        return Some(linux_socket(a1, a2, a3))
     if nr == LINUX_CONNECT
         return Some(linux_connect(a1, a2, a3))
     if nr == LINUX_SENDTO
@@ -12866,6 +13199,7 @@ fn adopt_plan(guest_bytes: u64) -> bool
     carve_rows(plan.sched_gpa, plan.tasks)
     g_flock = FlockTable.over(span_from_ptr<FlockRow>(plan.flock_gpa as *FlockRow, FLOCK_ROWS))
     g_loopback = span_from_ptr<LoopSock>(plan.loop_gpa as *LoopSock, SOCK_CAP)
+    g_shm = plan.shm_gpa as *ShmNames
     g_cow_used = plan.cow_map_gpa as *u8
     let slots: i64 = plan.fd_chunks * FD_CHUNK
     let store: Span<FdSlot> = Span<FdSlot> { ptr: plan.fds_gpa as *FdSlot, len: slots }
@@ -12978,6 +13312,7 @@ fn boot_guest() -> i64
         g_reads[read_index] = None
     for sock_index in 0..SOCK_CAP
         g_loopback[sock_index] = LoopSock.idle()
+        g_netlink[sock_index] = None
     g_argc = match read_arg_count(span_at(ARG_GPA, ARG_BYTES))
         Ok(n) => n
         Err(_) => return stop()
@@ -13009,6 +13344,12 @@ fn boot_guest() -> i64
         Err(_) => return stop()
     g_default_owner = Owner { uid: g_tasks[0].creds.euid, gid: g_tasks[0].creds.egid }
     load_owners()
+    match read_bridge(setup_page)
+        Ok(addr) => g_bridge = addr
+        Err(_) => return stop()
+    match read_account_source(setup_page)
+        Ok(whose) => g_accounts = whose
+        Err(_) => return stop()
     match read_cwd(setup_page)
         Ok(cwd) =>
             if cwd.len > 0

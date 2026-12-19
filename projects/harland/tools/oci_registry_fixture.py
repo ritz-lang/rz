@@ -12,6 +12,8 @@ user network shows the guest as 10.0.2.2:PORT.
       print the cached path of transcript NAME, downloading it on a miss
   oci_registry_fixture.py serve --port PORT --log FILE --transcript PATH
                                 [--repo NAME:TAG] [--lifetime S]
+      each --transcript is served as the --repo in the same place (default
+      library/alpine:3.20 for the first), so one registry holds several
 
 `serve` prints `ready` once it listens. Every request is logged to FILE as
 `GET <path> <status> <bytes>`. Exit 3 when PORT is taken or the transcript
@@ -121,9 +123,10 @@ def catalog(data):
 class Registry(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, port, docs, top, repo, tag, log):
+    def __init__(self, port, repos, log):
+        """repos: {name: (docs, top digest, tag)}"""
         super().__init__(("127.0.0.1", port), Handler)
-        self.docs, self.top, self.repo, self.tag = docs, top, repo, tag
+        self.repos = repos
         self.log_path = log
         self.lock = threading.Lock()
 
@@ -149,29 +152,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.server.record("GET %s %d %d" % (self.path, status, len(body)))
 
     def do_GET(self):
-        prefix = "/v2/" + self.server.repo + "/"
         if self.path == "/v2/":
             return self.reply(200, "application/json", b"{}")
-        if not self.path.startswith(prefix):
+        found = None
+        for name, repo in self.server.repos.items():
+            if self.path.startswith("/v2/" + name + "/"):
+                found = (len("/v2/" + name + "/"), repo)
+        if found is None:
             return self.reply(404, "application/json", b'{"errors":[{"code":"NAME_UNKNOWN"}]}')
-        kind, _, ref = self.path[len(prefix):].partition("/")
-        digest = self.server.top if ref == self.server.tag else ref
-        doc = self.server.docs.get(digest)
+        at, (docs, top, tag) = found
+        kind, _, ref = self.path[at:].partition("/")
+        digest = top if ref == tag else ref
+        doc = docs.get(digest)
         if kind not in ("manifests", "blobs") or doc is None:
             return self.reply(404, "application/json", b'{"errors":[{"code":"MANIFEST_UNKNOWN"}]}')
         self.reply(200, doc[0], doc[1], digest)
 
 
 def serve(args):
+    names = args.repo or ["library/alpine:3.20"]
+    if len(names) != len(args.transcript):
+        print("give one --repo for each --transcript", file=sys.stderr)
+        return 1
+    repos = {}
+    for path, repo in zip(args.transcript, names):
+        try:
+            data = pathlib.Path(path).read_bytes()
+        except OSError as e:
+            print("transcript: %s" % e, file=sys.stderr)
+            return EXIT_SETUP
+        docs, top = catalog(data)
+        name, _, tag = repo.rpartition(":")
+        repos[name] = (docs, top, tag)
     try:
-        data = pathlib.Path(args.transcript).read_bytes()
-    except OSError as e:
-        print("transcript: %s" % e, file=sys.stderr)
-        return EXIT_SETUP
-    docs, top = catalog(data)
-    name, _, tag = args.repo.rpartition(":")
-    try:
-        server = Registry(args.port, docs, top, name, tag, args.log)
+        server = Registry(args.port, repos, args.log)
     except OSError as e:
         print("port %d: %s" % (args.port, e), file=sys.stderr)
         return EXIT_SETUP
@@ -190,8 +204,8 @@ def main():
     s = sub.add_parser("serve")
     s.add_argument("--port", type=int, required=True)
     s.add_argument("--log", required=True)
-    s.add_argument("--transcript", required=True)
-    s.add_argument("--repo", default="library/alpine:3.20")
+    s.add_argument("--transcript", required=True, action="append")
+    s.add_argument("--repo", action="append")
     s.add_argument("--lifetime", type=int, default=3600)
     args = parser.parse_args()
     if args.cmd == "fetch":

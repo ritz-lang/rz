@@ -5,8 +5,11 @@ import ritzlib.mapping { mmap_anon }
 import ritzlib.option { Option }
 import ritzlib.span { Span }
 
-import net_abi.app { APP_REGION_SIZE }
-import libnet.ring { app_mark_service }
+import net_abi.app { APP_BIND, APP_PORT, APP_REGION_SIZE, EV_PORT, app_addr_none }
+import libnet.ring {
+    AppBytes, AppConsumer, AppPoll, AppProducer, AppPublish, AppTake, app_ev_ring, app_mark_service,
+    app_req_ring,
+}
 import lib.layout {
     ANON_LO, EXCHANGE_BYTES, EXCHANGE_GPA, NET_SPAN_BYTES, NET_STATE_BYTES, NET_STATE_GPA,
 }
@@ -169,3 +172,53 @@ fn test_wait_spins_a_bounded_time_when_netd_is_quiet() -> i32
     assert g_link.bell.clock <= 3, "within the spin bound"
     assert g_link.bell.clock >= 1, "it spun"
     0
+
+# The host asked netd for the island's lx0 port on this exchange before the
+# guest started: one request read and one event released.
+[[test]]
+fn test_a_link_carries_on_from_the_rings_the_host_used() -> i32
+    let region: Span<u8> = match mmap_anon(APP_REGION_SIZE as i64)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "a region to lay the exchange over"
+            return 1
+    let at: u64 = region.ptr as u64
+    var host_req = AppProducer.new(app_req_ring(at))
+    var netd_req = AppConsumer.new(app_req_ring(at))
+    var netd_ev = AppProducer.new(app_ev_ring(at))
+    var host_ev = AppConsumer.new(app_ev_ring(at))
+    let empty: [0]u8 = []
+    match host_req.publish(APP_PORT, 1, 0, 0, 0, app_addr_none(), @empty)
+        AppPublish.Done => pass
+        _ =>
+            assert false, "the host asks for its port"
+    consume_one(@&netd_req)
+    match netd_ev.publish(EV_PORT, 1, 0, 0, 0, app_addr_none(), @empty)
+        AppPublish.Done => pass
+        _ =>
+            assert false, "netd answers"
+    consume_one(@&host_ev)
+    g_link.bell = FakeBell { clock: 0, rings: 0, rung: 0 }
+    g_link.init(at, MapRecord { handle: 42, dns: None, mtu: Some(1500) })
+    match g_link.udp_bind(53)
+        Step.Later => pass
+        _ =>
+            assert false, "the bind waits for netd"
+    match netd_req.poll()
+        AppPoll.Ready(desc) =>
+            assert desc.kind == APP_BIND, "netd reads the guest's bind as the next request"
+        _ =>
+            assert false, "the guest's request follows the host's"
+    0
+
+[[test_helper]]
+fn consume_one(con: @&AppConsumer)
+    var bytes: AppBytes = AppBytes {}
+    match con.poll()
+        AppPoll.Ready(desc) =>
+            match con.take(desc, @&bytes)
+                AppTake.Desc(_, _) => pass
+                _ =>
+                    assert false, "the slot is taken"
+        _ =>
+            assert false, "a slot is published"

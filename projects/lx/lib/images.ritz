@@ -12,20 +12,30 @@
 # itself to that rootfs before the guest starts; this process stays
 # outside, waits, and records the exit. The entrypoint's exit status is
 # `lx run`'s; a run that never started is 125, as Docker's is. Harland only.
+#
+# Each container is its own port on netd's lx0 bridge (docs/OCI.md
+# section 5): its island asks netd for the port and writes the address it
+# got to the container's address file. Its /etc/hosts names it (by --name,
+# else its short id) and every running named container. This process
+# publishes each `-p HOST:CTR` to that address once it is there: the
+# session's right to listen on HOST, which a port lacks. The rules last
+# while this process does, as long as the container runs.
 
 import ritzlib.errno { Errno }
 import ritzlib.command { Child, Command, command }
 import ritzlib.fd { Pipe, pipe }
 import ritzlib.fs { read_file }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { Ipv4Addr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
 
-import oci.config { ConfigError, IslandConfig, RunUser, merge }
-import oci.dirfs { DirFs, dir_new }
+import oci.config { ConfigError, IslandConfig, PortPublish, RunUser, merge }
 import oci.error { PullError }
 import oci.image {
     BlobReader, StoredImage, Tagged, collect_blobs, find_tag, open_blob, read_tags, remove_tag,
@@ -35,17 +45,28 @@ import oci.pull { DEFAULT_ROOT, ImageRef, PullOutcome, parse_image, pull }
 import oci.unpack { UnpackError, UnpackResult, caps_default, unpack_gzip_from }
 
 import lib.container {
-    Container, ContainerError, ContainerStore, RunRequest, RunWordsError, Status, LX_PATH,
-    ROOT_USER,
-    SHORT_ID, island_words, parse_run,
+    Container, ContainerError, ContainerStore, Peer, PortWords, RunRequest, RunWordsError, Status,
+    LX_PATH, ROOT_USER, SHORT_ID, island_words, parse_run,
 }
+import lib.islandfs { IslandFs }
 import lib.linuxcmd { EXIT_NOT_STARTED }
 import lib.mirror { Mirror, MirrorError, MIRROR_PATH, parse_mirror }
+import lib.netlink { BridgeError, HarlandLink }
 import lib.registry { Registry }
 
 const OFFICIAL: StrView = "library/"
 const EXIT_USAGE: i32 = 2
 const EXIT_FAILED: i32 = 1
+# How long a run waits for its island's address: the island's lx starts,
+# attaches to netd and is made a port; slow only under an emulated CPU.
+const ADDRESS_WAIT_MS: i64 = 120000
+const ADDRESS_POLL_MS: i32 = 20
+# How long netd may take to answer one publish.
+const PUBLISH_WAIT_MS: i64 = 30000
+
+# This process's attachment to netd, which holds the run's published rules.
+# All zero until the first publish attaches it; static, as it is over 1 MiB.
+var g_publisher: HarlandLink
 
 # Why a container command did not finish.
 pub enum ImagesError
@@ -58,6 +79,8 @@ pub enum ImagesError
     MirrorUnreadable(Errno)         # the mirror setting exists and cannot be read
     User(String)                    # an image user other than root, which lx cannot start as yet
     Start(Errno)                    # the island's lx did not start
+    NoAddress                       # the island named no lx0 address in time
+    Publish(i64, BridgeError)       # netd did not publish this host port
     InUse(StrView, i64)             # rmi of an image that many containers were made from
     NoImage(StrView)                # rmi of a tag the store does not hold
 
@@ -77,6 +100,8 @@ impl ImagesError
                 let who: StrView = name.as_view()
                 format_into(@&out, "the image runs as `{who}`; lx runs containers as root only")
             Start(e) => format_into(@&out, "{LX_PATH} did not start: {e.message()}")
+            NoAddress => format_into(@&out, "the container got no address on the lx0 bridge")
+            Publish(port, e) => format_into(@&out, "publish port {port}: {e.message()}")
             InUse(image, n) =>
                 format_into(@&out, "{image} is used by {n} container(s); lx rm them, or lx rmi -f")
             NoImage(image) => format_into(@&out, "no such image: {image}")
@@ -234,11 +259,10 @@ fn run_container(words: Span<StrView>) -> Result<i32, ImagesError>
     for i in 0..cfg.argv.len
         argv.push(cfg.argv[i].as_view())
     let store: ContainerStore = ContainerStore.at(DEFAULT_ROOT)
-    let id: String = stored(store.create(req.image, span_from_vec<StrView>(@argv)))?
-    let rootfs: String = store.rootfs(id.as_view())
+    let id: String = stored(store.create(req.image, span_from_vec<StrView>(@argv), req.name))?
     # From here the container exists: it is marked exited however the run
     # ends, 125 when it never started, and --rm removes it either way.
-    let outcome: Result<i32, ImagesError> = start(@image, @req, @cfg, rootfs.as_view())
+    let outcome: Result<i32, ImagesError> = start(@image, @req, @cfg, @store, id.as_view())
     let code: i32 = match @outcome
         Ok(c) => c
         Err(_) => EXIT_NOT_STARTED
@@ -247,17 +271,19 @@ fn run_container(words: Span<StrView>) -> Result<i32, ImagesError>
         stored(store.remove(id.as_view(), true))?
     outcome
 
-# Unpack the image into `rootfs`, then run its island: the exit code.
+# Unpack the image into container `id`'s rootfs, then run its island: the
+# exit code.
 fn start(
-    image: @StoredImage, req: @RunRequest, cfg: @IslandConfig, rootfs: StrView
+    image: @StoredImage, req: @RunRequest, cfg: @IslandConfig, store: @ContainerStore, id: StrView
 ) -> Result<i32, ImagesError>
-    unpack_layers(image, rootfs)?
-    island(req, cfg, rootfs)
+    let rootfs: String = store.rootfs(id)
+    unpack_layers(image, rootfs.as_view())?
+    island(req, cfg, store, id)
 
 # Each layer, base first, applied to `rootfs` as it is read: a layer is never
 # held whole, compressed or not.
 fn unpack_layers(image: @StoredImage, rootfs: StrView) -> Result<(), ImagesError>
-    var fs: DirFs = dir_new(rootfs)
+    var fs: IslandFs = IslandFs.new(rootfs)
     for i in 0..image.layers.len
         let layer: StrView = image.layers[i].as_view()
         var blob: BlobReader = pulled(open_blob(DEFAULT_ROOT, layer))?
@@ -268,10 +294,20 @@ fn unpack_layers(image: @StoredImage, rootfs: StrView) -> Result<(), ImagesError
             Err(e) => return Err(ImagesError.Unpack(layer, e))
     Ok(())
 
-# Run `lx --root` over `rootfs` and wait for it: the guest's exit code.
-# Without -i the guest reads an empty stdin, as Docker's does.
-fn island(req: @RunRequest, cfg: @IslandConfig, rootfs: StrView) -> Result<i32, ImagesError>
-    let words: Vec<String> = island_words(cfg, rootfs)
+# Run `lx --root` over container `id`'s rootfs as its own lx0 port, publish
+# its ports, and wait for it: the guest's exit code. Without -i the guest
+# reads an empty stdin, as Docker's does.
+fn island(
+    req: @RunRequest, cfg: @IslandConfig, store: @ContainerStore, id: StrView
+) -> Result<i32, ImagesError>
+    let rootfs: String = store.rootfs(id)
+    let address_file: String = store.address_file(id)
+    let peers: Vec<Peer> = stored(store.peers())?
+    let port = PortWords {
+        address_file: address_file.as_view(), hostname: req.name.unwrap_or(id.take(SHORT_ID)),
+        peers: span_from_vec<Peer>(@peers),
+    }
+    let words: Vec<String> = island_words(cfg, rootfs.as_view(), Some(port))
     var argv: Vec<StrView> = vec_new<StrView>()
     for i in 0..words.len
         argv.push(words[i].as_view())
@@ -291,9 +327,58 @@ fn island(req: @RunRequest, cfg: @IslandConfig, rootfs: StrView) -> Result<i32, 
     var child: Child = match spawned
         Ok(c) => c
         Err(e) => return Err(ImagesError.Start(e))
+    match publish_all(@&child, store, id, span_from_vec<PortPublish>(@cfg.publishes))
+        Ok(ended) =>
+            match ended
+                Some(code) => return Ok(code)
+                None => pass
+        Err(e) =>
+            let _stopped: Result<(), Errno> = child.kill()
+            let _reaped: Result<i32, Errno> = child.wait()
+            return Err(e)
     match child.wait()
         Ok(code) => Ok(code)
         Err(e) => Err(ImagesError.Start(e))
+
+# What waiting for an island's address came to.
+enum Waited
+    At(Ipv4Addr)                # the address it wrote
+    Ended(i32)                  # it exited first, with this code
+
+# Publish each of `publishes` to container `id`'s address once its island,
+# `child`, has written it. None once they are published; Some(code) when
+# the island exited first, and was reaped.
+fn publish_all(
+    child: @&Child, store: @ContainerStore, id: StrView, publishes: [PortPublish]
+) -> Result<Option<i32>, ImagesError>
+    if publishes.len == 0
+        return Ok(None)
+    let addr: Ipv4Addr = match await_address(child, store, id)?
+        At(a) => a
+        Ended(code) => return Ok(Some(code))
+    for rule in publishes
+        let inside: u16 = rule.container as u16
+        match g_publisher.publish_tcp(rule.host as u16, addr, inside, PUBLISH_WAIT_MS)
+            Ok(_) => pass
+            Err(e) => return Err(ImagesError.Publish(rule.host, e))
+    Ok(None)
+
+# Container `id`'s address once its island has written it.
+fn await_address(child: @&Child, store: @ContainerStore, id: StrView) -> Result<Waited, ImagesError>
+    let until: i64 = now_millis() + ADDRESS_WAIT_MS
+    loop
+        match store.address(id)
+            Some(addr) => return Ok(Waited.At(addr))
+            None => pass
+        match child.try_wait()
+            Ok(status) =>
+                match status
+                    Some(code) => return Ok(Waited.Ended(code))
+                    None => pass
+            Err(e) => return Err(ImagesError.Start(e))
+        if now_millis() >= until
+            return Err(ImagesError.NoAddress)
+        sleep_ms(ADDRESS_POLL_MS)
 
 # Ok when the image's user is root, by name or uid, or unset.
 fn as_root(user: @RunUser) -> Result<(), ImagesError>
