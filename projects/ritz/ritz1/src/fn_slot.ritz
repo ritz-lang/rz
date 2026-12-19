@@ -50,7 +50,7 @@ import compile_arena   # compile_new: an FsTy lives for the compile
 import types           # ty_name
 import diag            # the error prefix
 import ast_helpers     # ptr_ptr_slot_*, primitive_type_from_name, type_alias_target_spelling
-import ast_query       # eprint_bytes, find_field_index, get_field_type
+import ast_query       # eprint_bytes, field_named
 import sema
 import sema_type
 import bool_check      # sbk_global, sbk_value_fn_sig, sbk_member_field
@@ -238,7 +238,7 @@ fn fs_ret(sm: *Sema, fd: *FnDef, t: *FsTy)
                 let pt: TypeKind = primitive_type_from_name(fd.return_type_name)
                 if pt != TypeKind.Void
                     t.base = pt
-                else if sema_find_struct(sm, fd.return_type_name) != null
+                else if sema_find_struct(sm, fd.return_type_name).is_some()
                     fs_base(sm.pctx, t, TypeKind.Struct, fd.return_type_name)
                 else
                     t.ok = false
@@ -424,33 +424,34 @@ fn fs_print_sig(sm: *Sema, fd: *FnDef)
 # ---- The value, the slot, the report ----
 
 # The signature of fn value `v`: a local's, a top-level fn's, a field's, a
-# call's return, a cast's; null when it is none (or Sema can't say).
-fn fs_value_sig(sm: *Sema, v: *Expr) -> *FnDef
+# call's return, a cast's; None when it is none (or Sema can't say).
+fn fs_value_sig(sm: *Sema, v: *Expr) -> Option<*FnDef>
     if v == null
-        return null
+        return None
     if v.kind == ExprKind.Ident
-        let lv: *SemaVar = sema_find_local(sm, v.ident)
-        if lv != null
-            return lv.fn_sig
-        let g: *GlobalVarDef = sbk_global(sm, v.ident)
-        if g != null
-            return g.fn_sig   # a fn-typed global's signature
+        match sema_find_local(sm, v.ident)
+            Some(lv) => return nonnull(lv.fn_sig)
+            None => pass
+        match sbk_global(sm, v.ident)
+            Some(g) => return nonnull(g.fn_sig)   # a fn-typed global's signature
+            None => pass
         return sema_find_fn(sm, v.ident)
     sbk_value_fn_sig(sm, v)
 
 # The signature of `v` when it is a fn value that doesn't fit slot `slot`
-# (both judged and spelled whole), else null.
-fn fs_misfit(sm: *Sema, v: *Expr, slot: *FnDef) -> *FnDef
+# (both judged and spelled whole); None when it fits, or either is unknown.
+# `slot` is null for a slot of no fn type.
+fn fs_misfit(sm: *Sema, v: *Expr, slot: *FnDef) -> Option<*FnDef>
     if slot == null
-        return null
-    let sig: *FnDef = fs_value_sig(sm, v)
-    if sig == null or sig == slot
-        return null
+        return None
+    let sig: *FnDef = fs_value_sig(sm, v)?
+    if sig == slot
+        return None
     if fs_sig_ok(sm, sig) == 0 or fs_sig_ok(sm, slot) == 0
-        return null
+        return None
     if fs_sig_fits(sm, sig, slot)
-        return null
-    sig
+        return None
+    Some(sig)
 
 fn fs_report(sm: *Sema, line: i32, col: i32)
     diag_error_at(sema_file(sm), diag_span(line, col))
@@ -460,9 +461,9 @@ fn fs_report(sm: *Sema, line: i32, col: i32)
 pub fn fn_slot_decl(sm: *Sema, st: *Stmt)
     if st.var_init == null or st.var_declared_type != TypeKind.Ptr
         return
-    let sig: *FnDef = fs_misfit(sm, st.var_init, st.var_fn_sig)
-    if sig == null
-        return
+    let sig: *FnDef = match fs_misfit(sm, st.var_init, st.var_fn_sig)
+        Some(found) => found
+        None => return
     fs_report(sm, st.span.line, st.span.col)
     eprints("cannot initialize ")
     fs_print_sig(sm, st.var_fn_sig)
@@ -470,45 +471,47 @@ pub fn fn_slot_decl(sm: *Sema, st: *Stmt)
     fs_print_sig(sm, sig)
     eprints("\n")
 
-# The fn type of the place `target = ..` writes, or null.
-fn fs_target_sig(sm: *Sema, st: *Stmt) -> *FnDef
+# The fn type of the place `target = ..` writes; None when it holds no fn.
+fn fs_target_sig(sm: *Sema, st: *Stmt) -> Option<*FnDef>
     if st.kind == StmtKind.Assign
         if st.assign_target.len != 0
-            let v: *SemaVar = sema_find_local(sm, st.assign_target)
-            if v != null
-                return v.fn_sig
+            match sema_find_local(sm, st.assign_target)
+                Some(v) => return nonnull(v.fn_sig)
+                None => pass
             # a global's fn type is kept on its GlobalVarDef.
-            let g: *GlobalVarDef = sbk_global(sm, st.assign_target)
-            if g != null
-                return g.fn_sig
-            return null
+            match sbk_global(sm, st.assign_target)
+                Some(g) => return nonnull(g.fn_sig)
+                None => return None
         let target: *Expr = st.if_cond as *Expr
         if target != null and target.kind == ExprKind.Member
-            let f: *StructField = sbk_member_field(sm, target)
-            if f != null and f.field_type == TypeKind.Ptr
-                return f.fn_sig
-        return null
+            match sbk_member_field(sm, target)
+                Some(f) =>
+                    if f.field_type == TypeKind.Ptr
+                        return nonnull(f.fn_sig)
+                None => pass
+        return None
     if st.kind == StmtKind.LocalFieldAssign
-        let v: *SemaVar = sema_find_local(sm, st.var_name)
-        if v == null
-            return null
-        let sd: *StructDef = sema_find_struct(sm, v.type_name)
-        if sd == null
-            return null
-        let idx: i32 = find_field_index(sd, st.assign_target).unwrap_or(-1)
-        if idx < 0
-            return null
-        let f: *StructField = get_field_type(sd, idx)
-        if f.field_type == TypeKind.Ptr
-            return f.fn_sig
-    null
+        let v: *SemaVar = match sema_find_local(sm, st.var_name)
+            Some(found) => found
+            None => return None
+        let sd: *StructDef = match sema_find_struct(sm, v.type_name)
+            Some(found) => found
+            None => return None
+        match field_named(sd, st.assign_target)
+            Some(f) =>
+                if f.field_type == TypeKind.Ptr
+                    return nonnull(f.fn_sig)
+            None => pass
+    None
 
 # `target = v`.
 pub fn fn_slot_assign(sm: *Sema, st: *Stmt)
-    let slot: *FnDef = fs_target_sig(sm, st)
-    let sig: *FnDef = fs_misfit(sm, st.assign_value, slot)
-    if sig == null
-        return
+    let slot: *FnDef = match fs_target_sig(sm, st)
+        Some(found) => found
+        None => return
+    let sig: *FnDef = match fs_misfit(sm, st.assign_value, slot)
+        Some(found) => found
+        None => return
     fs_report(sm, st.span.line, st.span.col)
     eprints("cannot assign ")
     fs_print_sig(sm, sig)
@@ -520,51 +523,57 @@ pub fn fn_slot_assign(sm: *Sema, st: *Stmt)
 pub fn fn_slot_call(sm: *Sema, e: *Expr)
     if e.func_name.len == 0 or e.call_type_suffix.len > 0
         return
-    if sema_find_local(sm, e.func_name) != null
+    if sema_find_local(sm, e.func_name).is_some()
         return
-    let fd: *FnDef = sema_find_fn(sm, e.func_name)
-    if fd == null or fd.type_params != null
+    let fd: *FnDef = match sema_find_fn(sm, e.func_name)
+        Some(found) => found
+        None => return
+    if fd.type_params != null
         return
     var p: *Param = fd.params
     var a: *Expr = e.args
     var n: i32 = 1
     while p != null and a != null
         if p.param_type == TypeKind.Ptr and p.fn_sig != null
-            let sig: *FnDef = fs_misfit(sm, a, p.fn_sig)
-            if sig != null
-                fs_report(sm, a.span.line, a.span.col)
-                eprint("argument {n as i64} ('")
-                eprint_bytes(p.name)
-                eprints("'): expected ")
-                fs_print_sig(sm, p.fn_sig)
-                eprints(", got ")
-                fs_print_sig(sm, sig)
-                eprints("\n")
+            match fs_misfit(sm, a, p.fn_sig)
+                Some(sig) =>
+                    fs_report(sm, a.span.line, a.span.col)
+                    eprint("argument {n as i64} ('")
+                    eprint_bytes(p.name)
+                    eprints("'): expected ")
+                    fs_print_sig(sm, p.fn_sig)
+                    eprints(", got ")
+                    fs_print_sig(sm, sig)
+                    eprints("\n")
+                None => pass
         p = p.next
         a = a.next
         n = n + 1
 
 # `S { h: v, .. }`.
 pub fn fn_slot_struct_lit(sm: *Sema, e: *Expr)
-    let sd: *StructDef = sema_find_struct(sm, e.ident)
-    if sd == null or sd.type_params != null
+    let sd: *StructDef = match sema_find_struct(sm, e.ident)
+        Some(found) => found
+        None => return
+    if sd.type_params != null
         return
     var fi: *FieldInit = e.args as *FieldInit
     while fi != null
-        let idx: i32 = find_field_index(sd, fi.name).unwrap_or(-1)
-        if idx >= 0
-            let f: *StructField = get_field_type(sd, idx)
-            if f.field_type == TypeKind.Ptr and f.fn_sig != null
-                let sig: *FnDef = fs_misfit(sm, fi.value, f.fn_sig)
-                if sig != null
-                    fs_report(sm, fi.value.span.line, fi.value.span.col)
-                    eprints("field '")
-                    eprint_bytes(fi.name)
-                    eprints("': expected ")
-                    fs_print_sig(sm, f.fn_sig)
-                    eprints(", got ")
-                    fs_print_sig(sm, sig)
-                    eprints("\n")
+        match field_named(sd, fi.name)
+            Some(f) =>
+                if f.field_type == TypeKind.Ptr and f.fn_sig != null
+                    match fs_misfit(sm, fi.value, f.fn_sig)
+                        Some(sig) =>
+                            fs_report(sm, fi.value.span.line, fi.value.span.col)
+                            eprints("field '")
+                            eprint_bytes(fi.name)
+                            eprints("': expected ")
+                            fs_print_sig(sm, f.fn_sig)
+                            eprints(", got ")
+                            fs_print_sig(sm, sig)
+                            eprints("\n")
+                        None => pass
+            None => pass
         fi = fi.next
 
 # `return v` in the fn being walked.
@@ -572,9 +581,9 @@ pub fn fn_slot_return(sm: *Sema, st: *Stmt)
     let f: *FnDef = sm.cur_fn
     if f == null or f.return_type != TypeKind.Ptr
         return
-    let sig: *FnDef = fs_misfit(sm, st.return_value, f.ret_fn_sig)
-    if sig == null
-        return
+    let sig: *FnDef = match fs_misfit(sm, st.return_value, f.ret_fn_sig)
+        Some(found) => found
+        None => return
     fs_report(sm, st.span.line, st.span.col)
     eprints("return type ")
     fs_print_sig(sm, sig)
@@ -587,9 +596,9 @@ pub fn fn_slot_tail(sm: *Sema, st: *Stmt)
     let f: *FnDef = sm.cur_fn
     if f == null or f.return_type != TypeKind.Ptr or st.kind != StmtKind.Expr
         return
-    let sig: *FnDef = fs_misfit(sm, st.expr, f.ret_fn_sig)
-    if sig == null
-        return
+    let sig: *FnDef = match fs_misfit(sm, st.expr, f.ret_fn_sig)
+        Some(found) => found
+        None => return
     fs_report(sm, st.expr.span.line, st.expr.span.col)
     eprints("block expression has type ")
     fs_print_sig(sm, sig)

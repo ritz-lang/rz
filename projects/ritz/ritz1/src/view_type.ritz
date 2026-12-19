@@ -15,7 +15,7 @@ import ritzlib.strview
 
 import ast
 import ast_helpers       # enum_find_node, primitive_type_from_name
-import ast_query         # span_view_base, find_field_index, get_field_type
+import ast_query         # span_view_base, field_named
 import ast_type_syntax   # mangled_ref_prefix
 import sema
 import sema_type
@@ -56,6 +56,13 @@ fn vl_fields_view(sm: *Sema, first: *StructField, seen: @&Vec<StrView>) -> bool
         f = f.next
     false
 
+# The struct `name` names: a nameless tuple's Sema made, or Sema's; None
+# when it names none.
+fn vl_find_struct(sm: *Sema, name: StrView) -> Option<*StructDef>
+    match sema_tuple_struct(name)
+        Some(t) => Some(t)
+        None => sema_find_struct(sm, name)
+
 # The struct or enum `name` (a monomorphised `Option$StrView` included) is a
 # view or holds one: an argument of a generic's instance, a field, or a
 # variant's payload does.  `seen` stops a recursive type, as ritz0's does.
@@ -78,13 +85,13 @@ fn vl_name_views(sm: *Sema, name: StrView, seen: @&Vec<StrView>) -> bool
             if vl_name_views(sm, args.take(at), seen)
                 return true
             args = if at < args.len then args.skip(at + 1) else args.skip(args.len)
-    var st: *StructDef = sema_tuple_struct(name)
-    if st == null
-        st = sema_find_struct(sm, name)
-    if st != null
-        return st.type_params == null and vl_fields_view(sm, st.fields, seen)
-    let ed: *EnumDef = enum_find_node(sm.pctx, name)
-    if ed == null or ed.type_params != null
+    match vl_find_struct(sm, name)
+        Some(st) => return st.type_params == null and vl_fields_view(sm, st.fields, seen)
+        None => pass
+    let ed: *EnumDef = match enum_find_node(sm.pctx, name)
+        Some(found) => found
+        None => return false
+    if ed.type_params != null
         return false
     var v: *EnumVariant = ed.variants
     while v != null
@@ -106,11 +113,12 @@ fn vl_views(sm: *Sema, name: StrView) -> bool
 
 # A generic's template, named without its arguments: what it holds isn't known.
 fn vl_template(sm: *Sema, name: StrView) -> bool
-    let st: *StructDef = sema_find_struct(sm, name)
-    if st != null
-        return st.type_params != null
-    let ed: *EnumDef = enum_find_node(sm.pctx, name)
-    ed != null and ed.type_params != null
+    match sema_find_struct(sm, name)
+        Some(st) => return st.type_params != null
+        None => pass
+    match enum_find_node(sm.pctx, name)
+        Some(ed) => ed.type_params != null
+        None => false
 
 # The VL_* class of a type Sema gave.
 pub fn vl_class(sm: *Sema, t: @SemaTy) -> i64
@@ -139,14 +147,12 @@ fn vl_ref_field(sm: *Sema, e: *Expr) -> bool
         return false
     var r: SemaTy
     sema_expr_ty(sm, e.left, @r)
-    let st: *StructDef = sema_recv_struct(sm, @r)
-    if st == null
-        return false
-    let idx: i32 = find_field_index(st, e.ident).unwrap_or(-1)
-    if idx < 0
-        return false
-    let f: *StructField = get_field_type(st, idx)
-    f.field_mut_ref or f.field_shared_ref
+    let st: *StructDef = match sema_recv_struct(sm, @r)
+        Some(found) => found
+        None => return false
+    match field_named(st, e.ident)
+        Some(f) => f.field_mut_ref or f.field_shared_ref
+        None => false
 
 pub fn vl_expr_class(sm: *Sema, e: *Expr) -> i64
     if vl_is_addr(e)
@@ -154,7 +160,7 @@ pub fn vl_expr_class(sm: *Sema, e: *Expr) -> i64
     var t: SemaTy
     sema_expr_ty(sm, e, @t)
     var class: i64 = vl_class(sm, @t)
-    if span_view_base(e) != null
+    if span_view_base(e).is_some()
         class = class | VL_VIEW | VL_MAY
     if e.kind == ExprKind.Member and vl_ref_field(sm, e)
         class = class | VL_REF | VL_VIEW | VL_MAY
@@ -268,22 +274,21 @@ fn vl_name_targets(sm: *Sema, name: StrView, out: @&Vec<VlTy>, seen: @&Vec<StrVi
         return true
     if vl_seen(seen, name)
         return true
-    var st: *StructDef = sema_tuple_struct(name)
-    if st == null
-        st = sema_find_struct(sm, name)
-    if st != null
-        return st.type_params == null and vl_fields_targets(sm, st.fields, out, seen)
-    let ed: *EnumDef = enum_find_node(sm.pctx, name)
-    if ed != null
-        if ed.type_params != null
-            return false
-        var known: bool = true
-        var v: *EnumVariant = ed.variants
-        while v != null
-            if not vl_fields_targets(sm, v.fields, out, seen)
-                known = false
-            v = v.next
-        return known
+    match vl_find_struct(sm, name)
+        Some(st) => return st.type_params == null and vl_fields_targets(sm, st.fields, out, seen)
+        None => pass
+    match enum_find_node(sm.pctx, name)
+        Some(ed) =>
+            if ed.type_params != null
+                return false
+            var known: bool = true
+            var v: *EnumVariant = ed.variants
+            while v != null
+                if not vl_fields_targets(sm, v.fields, out, seen)
+                    known = false
+                v = v.next
+            return known
+        None => pass
     # An instance Sema has no declaration of: its arguments.
     var known: bool = true
     var at: i64 = name.find_byte('$')
@@ -317,23 +322,23 @@ fn vl_holds(sm: *Sema, t: VlTy, target: VlTy, seen: @&Vec<StrView>) -> bool
         return target.kind == TypeKind.U8
     if vl_seen(seen, name)
         return false
-    var st: *StructDef = sema_tuple_struct(name)
-    if st == null
-        st = sema_find_struct(sm, name)
-    if st != null
-        if st.type_params != null
-            return true
-        return vl_fields_hold(sm, st.fields, target, seen)
-    let ed: *EnumDef = enum_find_node(sm.pctx, name)
-    if ed != null
-        if ed.type_params != null
-            return true
-        var v: *EnumVariant = ed.variants
-        while v != null
-            if vl_fields_hold(sm, v.fields, target, seen)
+    match vl_find_struct(sm, name)
+        Some(st) =>
+            if st.type_params != null
                 return true
-            v = v.next
-        return false
+            return vl_fields_hold(sm, st.fields, target, seen)
+        None => pass
+    match enum_find_node(sm.pctx, name)
+        Some(ed) =>
+            if ed.type_params != null
+                return true
+            var v: *EnumVariant = ed.variants
+            while v != null
+                if vl_fields_hold(sm, v.fields, target, seen)
+                    return true
+                v = v.next
+            return false
+        None => pass
     var at: i64 = name.find_byte('$')
     if at < name.len
         var args: StrView = name.skip(at + 1)

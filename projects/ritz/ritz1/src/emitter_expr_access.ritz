@@ -123,7 +123,7 @@ pub fn users_none_wins(s: *EmitterState, e: *Expr) -> bool
 
 # A const, local or global named `name` hides the builtin `None`.
 fn none_shadowed(s: *EmitterState, name: StrView) -> bool
-    is_const(s, name) or find_local(s, name).is_some() or find_global(s, name) != null
+    is_const(s, name) or find_local(s, name).is_some() or find_global(s, name).is_some()
 
 # A unit variant of enum `en` whose tag is `tag` (of type `tag_ty`): alloca,
 # zero-init, store the tag, load the `%en` value.  `note` says which, in the
@@ -155,25 +155,26 @@ fn emit_builtin_none(s: *EmitterState, e: *Expr) -> i32
 
 # A const's value.
 fn emit_const_value(s: *EmitterState, e: *Expr, name: StrView) -> i32
-    let ce: *ConstEntry = find_const_entry(s, name)
-    if ce != null
-        if ce.const_type == TypeKind.Array
-            emit_whole_array_error(s, e)   # as for a local
-            return 0
-        # a scalar struct const (`const FOO: StrView = "..."`) is
-        # a real `%StructTy` global (emit_const_struct_entry): load the
-        # aggregate, so a site wanting the struct gets one and not the legacy
-        # `add i64 0, 0`.
-        if ce.const_type == TypeKind.Struct and ce.type_name.len > 0 and ce.value_expr != null
-            let result: i32 = next_reg(s)
-            emit_struct_load_or_defer(s, TypeKind.Struct, result, ce.type_name, 0 - 1, ce.name)
-            return result
-        # a string `*u8` const is its literal.  Its folded value
-        # is 0, which `*P` must not read.
-        if ce.const_type == TypeKind.Ptr and ce.value_expr != null and ce.value_expr.kind == ExprKind.CstringLit
-            return emit_expr(s, ce.value_expr)
-    if const_float_slot(ce) != TypeKind.Void
-        return emit_float_const_value(s, ce)
+    match find_const_entry(s, name)
+        Some(ce) =>
+            if ce.const_type == TypeKind.Array
+                emit_whole_array_error(s, e)   # as for a local
+                return 0
+            # a scalar struct const (`const FOO: StrView = "..."`) is
+            # a real `%StructTy` global (emit_const_struct_entry): load the
+            # aggregate, so a site wanting the struct gets one and not the legacy
+            # `add i64 0, 0`.
+            if ce.const_type == TypeKind.Struct and ce.type_name.len > 0 and ce.value_expr != null
+                let result: i32 = next_reg(s)
+                emit_struct_load_or_defer(s, TypeKind.Struct, result, ce.type_name, 0 - 1, ce.name)
+                return result
+            # a string `*u8` const is its literal.  Its folded value
+            # is 0, which `*P` must not read.
+            if ce.const_type == TypeKind.Ptr and ce.value_expr != null and ce.value_expr.kind == ExprKind.CstringLit
+                return emit_expr(s, ce.value_expr)
+            if const_float_slot(ce) != TypeKind.Void
+                return emit_float_const_value(s, ce)
+        None => pass
     let val: i64 = find_const(s, name)
     let result: i32 = next_reg(s)
     format_into(s, "  %.{result} = add i64 0, {val}\n")
@@ -253,7 +254,7 @@ pub fn emit_expr_ident(s: *EmitterState, e: *Expr) -> i32
     # a multi-dimensional array as a whole value (`h = g`,
     # `f(g)`, ...) is not lowered: the paths below load one i64 out of it.
     # `a:& [N][M]T` has none either.
-    if nd_array_ident_shape(s, e) != null
+    if nd_array_ident_shape(s, e).is_some()
         emit_nd_error_sv(s, e.span.line, e.span.col, "a multi-dimensional array is not a value in ritz1 (index it, or take an element's address with @)")
         return 0
     # a user's unit `None` is built below, as any bare unit
@@ -262,16 +263,19 @@ pub fn emit_expr_ident(s: *EmitterState, e: *Expr) -> i32
         return emit_builtin_none(s, e)
     if is_const(s, name)
         return emit_const_value(s, e, name)
-    let index: i32 = find_local(s, name).unwrap_or(-1)
-    if index >= 0
-        return emit_local_value(s, e, index, find_local_struct_name(s, name))
-    let glob: *GlobalVarDef = find_global(s, name)
-    if glob != null
-        return emit_global_value(s, e, glob)
+    match find_local_struct_name(s, name)
+        Some(lv) =>
+            return emit_local_value(s, e, lv.reg, lv)
+        None => pass
+    match find_global(s, name)
+        Some(glob) =>
+            return emit_global_value(s, e, glob)
+        None => pass
     # Checked after locals and globals, so those shadow a fn of the same name.
-    let fn_def: *FnDef = find_fn(s, name)
-    if fn_def != null
-        return emit_fn_address(s, fn_def)
+    match find_fn(s, name)
+        Some(fn_def) =>
+            return emit_fn_address(s, fn_def)
+        None => pass
 
     # `Empty` where the slot is a `Slot<i32>`.
     match slot_instance_variant(s, name)
@@ -392,15 +396,13 @@ fn is_vec_name(name: StrView) -> bool
 # gets here.  An element of a `*[N]fn(..)` is read here as the `ptr` it is,
 # the one array of pointers with no `**U` view.  None when `e` is no such index.
 fn emit_array_ptr_index(s: *EmitterState, e: *Expr) -> Option<i32>
-    let loc: *LocalVar = array_ptr_index_base(s, e.left)
-    if loc == null
-        return None
+    let loc: *LocalVar = array_ptr_index_base(s, e.left)?
     if is_range_index(e)
         emit_nd_error_sv(s, e.span.line, e.span.col, "a pointer to an array can't be sliced (only String, Vec and Span can): `let s: [T] = p` makes a Span of the array, and a Span slices")
         return Some(0)
     let elem: TypeKind = lv_pointee_array_elem_type(loc)
     let refusal: StrView = array_ptr_elem_refusal(elem)
-    let holds_fns: bool = elem == TypeKind.Ptr and lv_fn_sig(loc) != null
+    let holds_fns: bool = elem == TypeKind.Ptr and lv_fn_sig(loc).is_some()
     if not unnamed(refusal) and not holds_fns
         emit_nd_error_sv(s, e.span.line, e.span.col, refusal)
         return Some(0)
@@ -463,7 +465,7 @@ pub fn whole_struct_elem_refused(s: *EmitterState, e: *Expr) -> bool
 # A struct element of type `name` (a known struct) where a copy can't take it:
 # whole_struct_elem_refused, for the element kinds that name their struct.
 fn struct_elem_refused(s: *EmitterState, e: *Expr, name: StrView) -> bool
-    name.len > 0 and find_struct(s, name) != null and whole_struct_elem_refused(s, e)
+    name.len > 0 and find_struct(s, name).is_some() and whole_struct_elem_refused(s, e)
 
 # The shared refusal: a struct value `e` where a number goes, located at `e`
 # with `msg`.  True when refused; false when `e` is the copy being emitted.
@@ -522,7 +524,7 @@ fn pointer_pointee() -> StorePointee
 fn scalar_or_struct_pointee(s: *EmitterState, t: TypeKind, name: StrView) -> StorePointee
     if primitive_name_len(t) > 0
         return scalar_pointee(t)
-    if t != TypeKind.Struct or name.ptr == null or name.len == 0 or find_struct(s, name) == null
+    if t != TypeKind.Struct or name.ptr == null or name.len == 0 or find_struct(s, name).is_none()
         return no_pointee()
     struct_pointee(name)
 
@@ -544,16 +546,20 @@ fn index_store_root_pointee(s: *EmitterState, x: *Expr) -> StorePointee
         ExprKind.Cast =>
             pp = x.type_kind == TypeKind.PtrPtr
         ExprKind.Call =>
-            let fd: *FnDef = find_call_fn(s, x)
-            pp = fd != null and fd.return_type == TypeKind.PtrPtr
+            match find_call_fn(s, x)
+                Some(fd) => pp = fd.return_type == TypeKind.PtrPtr
+                None => pass
         ExprKind.Member =>
-            let fld: *StructField = member_field_def(s, x)
-            pp = fld != null and fld.field_type == TypeKind.PtrPtr
+            match member_field_def(s, x)
+                Some(fld) => pp = fld.field_type == TypeKind.PtrPtr
+                None => pass
         ExprKind.Ident =>
-            let loc: *LocalVar = find_local_struct_name(s, ident_text(x))
-            if loc == null
-                return global_store_pointee(s, find_global(s, ident_text(x)))
-            pp = lv_var_type(loc) == TypeKind.PtrPtr
+            match find_local_struct_name(s, ident_text(x))
+                Some(loc) => pp = lv_var_type(loc) == TypeKind.PtrPtr
+                None =>
+                    match find_global(s, ident_text(x))
+                        Some(glob) => return global_store_pointee(s, glob)
+                        None => return no_pointee()
         _ =>
             return no_pointee()
     if pp
@@ -561,10 +567,8 @@ fn index_store_root_pointee(s: *EmitterState, x: *Expr) -> StorePointee
     let root: NamedKind = ptr_root_pointee(s, x)
     StorePointee { kind: root.kind, name: root.name, pp: false }
 
-# The pointee of global `glob` as an index store's root (null: not a global).
+# The pointee of global `glob` as an index store's root.
 fn global_store_pointee(s: *EmitterState, glob: *GlobalVarDef) -> StorePointee
-    if glob == null
-        return no_pointee()
     if glob.var_type == TypeKind.PtrPtr
         return pointer_pointee()
     if glob.var_type != TypeKind.Ptr
@@ -638,17 +642,18 @@ fn try_emit_index_early(s: *EmitterState, e: *Expr) -> Option<i32>
         return Some(0)
     # `f()[i]` of a `-> [N]T` call is read from a spill in emit_expr;
     # emit_call_array_index puts a local in its place before here.
-    let through: *LocalVar = index_through(s, e)
-    if through != null
-        # a struct element of a pointer to an array, as a value.  A
-        # copy, `let s: S = p[i]` or `g(p[i])`, doesn't come here, and its fields
-        # don't either.  This is a located refusal, since `*(q + i)` fails
-        # at clang for `p[i] + 1`, `p[i] as i64` and `return p[i]`.
-        if lv_is_array_view(through) and lv_pointee_type(through) == TypeKind.Struct and whole_struct_elem_refused(s, e)
-            return Some(0)
-        var th: ThroughIndex
-        index_through_fill(s, e, through_spill(s, through), @th)
-        return Some(emit_expr(s, @th.deref))
+    match index_through(s, e)
+        Some(through) =>
+            # a struct element of a pointer to an array, as a value.  A
+            # copy, `let s: S = p[i]` or `g(p[i])`, doesn't come here, and its fields
+            # don't either.  This is a located refusal, since `*(q + i)` fails
+            # at clang for `p[i] + 1`, `p[i] as i64` and `return p[i]`.
+            if lv_is_array_view(through) and lv_pointee_type(through) == TypeKind.Struct and whole_struct_elem_refused(s, e)
+                return Some(0)
+            var th: ThroughIndex
+            index_through_fill(s, e, through_spill(s, through), @th)
+            return Some(emit_expr(s, @th.deref))
+        None => pass
     let ranged: bool = is_range_index(e)
     # a range on an N-D array (`a[1][0..2]`, `h.m[1][0..2]`, a
     # plane pointer's `q[1][0..2]`) is refused, in ritz0's words.
@@ -714,7 +719,7 @@ fn try_emit_ptr_root_index(s: *EmitterState, e: *Expr) -> Option<i32>
     # by the byte path would give one i8, an i64 where a `%C` goes.  A copy only, as
     # `p[i]` is.
     let dp_name: StrView = deref_ptr_ptr_struct_name(s, e.left)
-    if dp_name.len > 0 and find_struct(s, dp_name) != null
+    if dp_name.len > 0 and find_struct(s, dp_name).is_some()
         if whole_struct_elem_refused(s, e)
             return Some(0)
         return Some(emit_index_as_deref(s, e))
@@ -727,13 +732,14 @@ fn try_emit_ptr_root_index(s: *EmitterState, e: *Expr) -> Option<i32>
     # It took the byte path too: `b.arr()[1]` over a `*i32` read 0.
     # ptr_arith_elem_size (stride) and inline_ptr_pointee (width) take a
     # method root too, so the `*(b.arr() + i)` loads a T at T's stride.
-    let cb_fd: *FnDef = call_fn_def(s, e.left)
-    if cb_fd != null
-        let cb_kind: TypeKind = fn_ptr_return_pointee(s, cb_fd).kind
-        if cb_kind != TypeKind.Void or cb_fd.return_type == TypeKind.PtrPtr
-            if cb_kind == TypeKind.Struct and whole_struct_elem_refused(s, e)
-                return Some(0)
-            return Some(emit_index_as_deref(s, e))
+    match call_fn_def(s, e.left)
+        Some(cb_fd) =>
+            let cb_kind: TypeKind = fn_ptr_return_pointee(s, cb_fd).kind
+            if cb_kind != TypeKind.Void or cb_fd.return_type == TypeKind.PtrPtr
+                if cb_kind == TypeKind.Struct and whole_struct_elem_refused(s, e)
+                    return Some(0)
+                return Some(emit_index_as_deref(s, e))
+        None => pass
     # `(e as *T)[i]`, `(e as **T)[i]` and `(q + k)[i]` read
     # element i at the pointee's stride and width, as emit_ptr_base_index_store
     # stores one: a scalar T, a `%S` (a copy only) or, through a `**T`,
@@ -766,18 +772,21 @@ fn index_base(s: *EmitterState, e: *Expr) -> IndexBase
     if e.left.kind != ExprKind.Ident
         return b
     let name: StrView = ident_text(e.left)
-    b.kind = find_local_type(s, name)
-    b.local = find_local_struct_name(s, name)
-    if b.kind != TypeKind.Unknown
-        if b.local != null
-            b.pointee = lv_pointee_type(b.local)
-        return b
-    let glob: *GlobalVarDef = find_global(s, name)
-    if glob == null
-        # Neither local nor global: the byte path, rather than letting
-        # TypeKind.Unknown leak downstream.
-        b.kind = TypeKind.Ptr
-        return b
+    match find_local_struct_name(s, name)
+        Some(local) =>
+            b.local = local
+            b.kind = lv_var_type(local)
+            if b.kind != TypeKind.Unknown
+                b.pointee = lv_pointee_type(local)
+                return b
+        None => pass
+    let glob: *GlobalVarDef = match find_global(s, name)
+        Some(found) => found
+        None =>
+            # Neither local nor global: the byte path, rather than letting
+            # TypeKind.Unknown leak downstream.
+            b.kind = TypeKind.Ptr
+            return b
     b.kind = glob.var_type
     b.pointee = glob.pointee_type
     b
@@ -820,22 +829,24 @@ fn try_emit_index_named(s: *EmitterState, e: *Expr, base: IndexBase) -> Option<i
         # first element as a base address and segfaulted.  `g[i].field` goes
         # through emit_member_ptr, not here.
         if e.left.kind == ExprKind.Ident
-            match try_emit_global_array_index(s, e, find_global(s, ident_text(e.left)))
+            match try_emit_global_array_index(s, e, ident_text(e.left))
                 Some(v) => return Some(v)
                 None => pass
     if local == null
         if e.left.kind == ExprKind.Ident
             let name: StrView = ident_text(e.left)
-            match try_emit_view_global_index(s, e, find_global(s, name))
+            match try_emit_view_global_index(s, e, name)
                 Some(v) => return Some(v)
                 None => pass
-            return try_emit_const_array_index(s, e, find_const_entry(s, name))
+            return try_emit_const_array_index(s, e, name)
         return None
     try_emit_view_local_index(s, e, local)
 
-# `g[i]` on a `[T]` global: through the Span$T at `@g`, as a local's is read.
-# The pointer fallback would load the whole struct as a base address.
-fn try_emit_view_global_index(s: *EmitterState, e: *Expr, glob: *GlobalVarDef) -> Option<i32>
+# `g[i]` on the `[T]` global `name`: through the Span$T at `@g`, as a local's
+# is read.  The pointer fallback would load the whole struct as a base address.
+# None when `name` names no such global.
+fn try_emit_view_global_index(s: *EmitterState, e: *Expr, name: StrView) -> Option<i32>
+    let glob: *GlobalVarDef = find_global(s, name)?
     if not is_span_global(glob)
         return None
     if span_global_elem(glob) == TypeKind.Struct
@@ -889,10 +900,9 @@ fn emit_local_array_index(s: *EmitterState, e: *Expr, local: *LocalVar) -> i32
     let idx: i32 = emit_expr(s, e.right)
     emit_array_elem_read(s, elem, lv_array_size(local), local.reg, idx)
 
-# `g[i]` on a `[N]T` global (null: none of that name).
-fn try_emit_global_array_index(s: *EmitterState, e: *Expr, garr: *GlobalVarDef) -> Option<i32>
-    if garr == null
-        return None
+# `g[i]` on the `[N]T` global `gname`; None when there is none of that name.
+fn try_emit_global_array_index(s: *EmitterState, e: *Expr, gname: StrView) -> Option<i32>
+    let garr: *GlobalVarDef = find_global(s, gname)?
     let name: StrView = garr.name
     if garr.array_elem_type != TypeKind.Struct
         let ty: StrView = elem_mem_llvm(garr.array_elem_type)
@@ -913,8 +923,9 @@ fn try_emit_global_array_index(s: *EmitterState, e: *Expr, garr: *GlobalVarDef) 
 # emit_expr_ident inlined the const's scalar value (0) as the base: a segfault
 # (cryptosec SBOX/RCON).  Index the const's global at its element width.  A
 # local of the same name shadows the const (the caller asks only without one).
-fn try_emit_const_array_index(s: *EmitterState, e: *Expr, carr: *ConstEntry) -> Option<i32>
-    if carr == null or carr.const_type != TypeKind.Array or carr.value_expr == null
+fn try_emit_const_array_index(s: *EmitterState, e: *Expr, const_name: StrView) -> Option<i32>
+    let carr: *ConstEntry = find_const_entry(s, const_name)?
+    if carr.const_type != TypeKind.Array or carr.value_expr == null
         return None
     let lit: bool = carr.value_expr.kind == ExprKind.ArrayLit
     if not lit and carr.value_expr.kind != ExprKind.ArrayFill
@@ -1019,8 +1030,8 @@ fn try_emit_index_member(s: *EmitterState, e: *Expr) -> Option<i32>
 fn try_emit_index_call(s: *EmitterState, e: *Expr) -> Option<i32>
     if e.left.kind != ExprKind.Call
         return None
-    let cfn: *FnDef = find_call_fn(s, e.left)
-    if cfn == null or cfn.return_type != TypeKind.Struct
+    let cfn: *FnDef = find_call_fn(s, e.left)?
+    if cfn.return_type != TypeKind.Struct
         return None
     let vec: StrView = cfn.return_type_name
     if not is_vec_name(vec)
@@ -1145,12 +1156,14 @@ fn emit_unit_variant_value(s: *EmitterState, en: StrView, tag: i32) -> i32
 fn unknown_field_refused(s: *EmitterState, e: *Expr) -> bool
     if e.left == null or e.left.kind != ExprKind.Ident
         return false
-    let loc: *LocalVar = find_local_struct_name(s, ident_text(e.left))
-    if loc == null or lv_var_type(loc) != TypeKind.Struct or lv_name(loc).is_empty()
+    let loc: *LocalVar = match find_local_struct_name(s, ident_text(e.left))
+        Some(found) => found
+        None => return false
+    if lv_var_type(loc) != TypeKind.Struct or lv_name(loc).is_empty()
         return false
-    let st: *StructDef = find_struct(s, lv_name(loc))
-    if st == null
-        return false
+    let st: *StructDef = match find_struct(s, lv_name(loc))
+        Some(found) => found
+        None => return false
     let field: StrView = ident_text(e)
     var f: *StructField = st.fields
     while f != null
@@ -1173,11 +1186,13 @@ fn unknown_field_refused(s: *EmitterState, e: *Expr) -> bool
 fn unknown_struct_member_refused(s: *EmitterState, e: *Expr) -> bool
     if e.left == null or e.left.kind != ExprKind.Ident
         return false
-    let loc: *LocalVar = find_local_struct_name(s, ident_text(e.left))
-    if loc == null or lv_var_type(loc) != TypeKind.Struct or lv_name(loc).is_empty()
+    let loc: *LocalVar = match find_local_struct_name(s, ident_text(e.left))
+        Some(found) => found
+        None => return false
+    if lv_var_type(loc) != TypeKind.Struct or lv_name(loc).is_empty()
         return false
     let tn: StrView = lv_name(loc)
-    if find_struct(s, tn) != null
+    if find_struct(s, tn).is_some()
         return false
     let reported: StrView = s.diag.unknown_struct_name
     if s.diag.error_count > 0 and reported.eq(tn)
@@ -1220,8 +1235,10 @@ fn range_base_refused(s: *EmitterState, e: *Expr) -> bool
 pub fn primitive_member_refused(s: *EmitterState, e: *Expr) -> bool
     if e.left == null or e.left.kind != ExprKind.Ident
         return false
-    let loc: *LocalVar = find_local_struct_name(s, ident_text(e.left))
-    if loc == null or lv_bk_unsure(loc) or not lv_name(loc).is_empty()
+    let loc: *LocalVar = match find_local_struct_name(s, ident_text(e.left))
+        Some(found) => found
+        None => return false
+    if lv_bk_unsure(loc) or not lv_name(loc).is_empty()
         return false
     var sigil: StrView = ""
     var scalar: TypeKind = lv_var_type(loc)
@@ -1353,9 +1370,12 @@ var g_base_spills: i32 = 0
 # evaluated once, into a `*T` local named `#k`, so `x[i]` is `*(#k + i)` the way a
 # local's is `*(p# + i)`; anything else is `view` itself.
 pub fn through_spill(s: *EmitterState, view: *LocalVar) -> *LocalVar
-    if view == null or lv_array_base(view) == null
+    if view == null
         return view
-    let val: i32 = emit_expr(s, lv_array_base(view))
+    let base: *Expr = match lv_array_base(view)
+        Some(found) => found
+        None => return view
+    let val: i32 = emit_expr(s, base)
     let slot: i32 = entry_alloca(s, "i64")
     emit_store_typed(s, "i64", val, slot)
     g_base_spills = g_base_spills + 1
@@ -1377,19 +1397,20 @@ pub fn emit_plane_ptr(s: *EmitterState, e: *Expr) -> i32
     if e.kind == ExprKind.Unary and e.op == OpKind.Deref and e.operand != null
         x = e.operand
     if x.kind == ExprKind.Ident
-        let lv: *LocalVar = find_local_struct_name(s, x.ident)
-        if lv != null
-            var r: i32 = next_reg(s)
-            format_into(s, "  %.{r} = load ptr, ptr %.{lv.reg}\n")
-            if local_holds_plane_ptr(lv)   # a ref too
-                let r2: i32 = next_reg(s)
-                format_into(s, "  %.{r2} = load ptr, ptr %.{r}\n")
-                r = r2
-            return r
+        match find_local_struct_name(s, x.ident)
+            Some(lv) =>
+                var r: i32 = next_reg(s)
+                format_into(s, "  %.{r} = load ptr, ptr %.{lv.reg}\n")
+                if local_holds_plane_ptr(lv)   # a ref too
+                    let r2: i32 = next_reg(s)
+                    format_into(s, "  %.{r2} = load ptr, ptr %.{r}\n")
+                    r = r2
+                return r
+            None => pass
     let v: i32 = emit_expr(s, x)
     let ptr: i32 = reg_as_ptr(s, v)
     # `*s.q` / `*gq` / `*f()` loads the `*[N][M]T` the `**` holds.
-    if x != e and base_plane_ptr_ptr(s, x) != null
+    if x != e and base_plane_ptr_ptr(s, x).is_some()
         let held: i32 = next_reg(s)
         format_into(s, "  %.{held} = load ptr, ptr %.{ptr}\n")
         return held
@@ -1402,10 +1423,13 @@ pub fn emit_plane_ptr(s: *EmitterState, e: *Expr) -> i32
 # well: an array is no `C`, so it stays the pointer, which clang refuses.  A
 # move-only C was refused on Sema (own_check.ritz's oc_lent_read).
 pub fn emit_lent_referent(s: *EmitterState, e: *Expr, name: StrView) -> i32
-    var loc: *LocalVar = lent_local(s, e)
-    if loc == null
-        loc = lent_self_local(s, e)
-    if loc == null or lv_var_type(loc) == TypeKind.Array
+    let loc: *LocalVar = match lent_local(s, e)
+        Some(found) => found
+        None =>
+            match lent_self_local(s, e)
+                Some(self_loc) => self_loc
+                None => return 0
+    if lv_var_type(loc) == TypeKind.Array
         return 0
     if not lv_name(loc).eq(name)
         return 0
@@ -1443,9 +1467,7 @@ fn nd_plane_overindex(s: *EmitterState, e: *Expr) -> Option<NdIndexPtr>
     let chain: NdChain = nd_chain_base(s, e)   # `a[k]` a base
     if chain.depth == 0   # `a[k]` itself: the plane pointer, not an index into it
         return None
-    let sh: *ArrayShape = plane_ptr_shape(s, chain.base)
-    if sh == null
-        return None
+    let sh: *ArrayShape = plane_ptr_shape(s, chain.base)?
     emit_nd_error_sv(s, e.span.line, e.span.col, "this indexes more dimensions than the plane of the multi-dimensional array it points at has")
     Some(NdIndexPtr { reg: 0, depth: sh.rank, shape: sh })
 
@@ -1460,8 +1482,8 @@ pub fn emit_nd_index_ptr(s: *EmitterState, e: *Expr) -> Option<NdIndexPtr>
     # a field base `s.m` / `p.m` / `a.b.m` is addressed before
     # the indices are evaluated, as ritz0 does.
     var base_reg: i32 = 0
-    let plane_sh: *ArrayShape = plane_ptr_shape(s, base)   # `s.p[i][j]` is one
-    if base.kind == ExprKind.Member and plane_sh == null
+    let is_plane: bool = plane_ptr_shape(s, base).is_some()   # `s.p[i][j]` is one
+    if base.kind == ExprKind.Member and not is_plane
         var mp: MemberPtrResult
         emit_member_ptr(s, base, @mp)
         # Reported, then emitted anyway (over %.0) so callers do not fall
@@ -1474,7 +1496,7 @@ pub fn emit_nd_index_ptr(s: *EmitterState, e: *Expr) -> Option<NdIndexPtr>
     var plane: i32 = 0
     # `(*q)[i][j]` is `q[i][j]`; a field, global or call
     # base too, and `(*r)[i][j]` through a `**`.
-    if plane_sh != null
+    if is_plane
         plane = 1
         base_reg = emit_plane_ptr(s, base)
     var regs: [8]i32
@@ -1495,12 +1517,11 @@ pub fn emit_nd_index_ptr(s: *EmitterState, e: *Expr) -> Option<NdIndexPtr>
     if plane == 1 or base.kind == ExprKind.Member
         format_into(s, "%.{base_reg}")
     else
-        let lv: *LocalVar = find_local_struct_name(s, base.ident)
-        if lv != null
-            format_into(s, "%.{lv.reg}")
-        else
-            let name_ir1: String = ir_name(global_ref(s, base.ident))
-            format_into(s, "@{name_ir1.as_view()}")
+        match find_local_struct_name(s, base.ident)
+            Some(lv) => format_into(s, "%.{lv.reg}")
+            None =>
+                let name_ir1: String = ir_name(global_ref(s, base.ident))
+                format_into(s, "@{name_ir1.as_view()}")
     format_into(s, ", i64 0")
     j = 0
     while j < nd.depth
@@ -1533,10 +1554,8 @@ fn emit_nd_index_value(s: *EmitterState, e: *Expr) -> Option<i32>
         Some(found) => found
         None => return None
     let sh: *ArrayShape = ndp.shape
-    var leaf_st: *StructDef = null
-    if sh.leaf_type == TypeKind.Struct and sh.leaf_name.len > 0
-        leaf_st = find_struct(s, sh.leaf_name)
-    if ndp.depth < sh.rank or (sh.leaf_type == TypeKind.Struct and leaf_st == null)
+    let unknown_leaf: bool = sh.leaf_type == TypeKind.Struct and (sh.leaf_name.len <= 0 or find_struct(s, sh.leaf_name).is_none())
+    if ndp.depth < sh.rank or unknown_leaf
         emit_nd_error_sv(s, e.span.line, e.span.col, "a row or a struct element of a multi-dimensional array is not a value in ritz1 (index every dimension, use .field, or take its address with @)")
         return Some(0)
     if sh.leaf_type == TypeKind.Struct

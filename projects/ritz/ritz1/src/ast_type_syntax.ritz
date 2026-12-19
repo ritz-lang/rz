@@ -136,7 +136,7 @@ pub fn field_new(p: *Parser, name: StrView, tr: *TypeRef, line: i32, col: i32) -
     f.ptr_pointee = TypeKind.Void
     if ty == TypeKind.Ptr
         f.ptr_pointee = facts.pointee_type
-    f.ptr_array = ptr_array_of_type(p, tr)
+    f.ptr_array = ptr_array_of_type(p, tr).unwrap_or(null)
     # `f: EfiFn` keeps the signature, so `(t.f)(..)` calls typed.
     f.fn_sig = null
     if ty == TypeKind.Ptr
@@ -330,7 +330,7 @@ pub fn type_fn(p: *Parser, params: *Param, ret: *TypeRef, line: i32, col: i32) -
     f.ret_fn_sig = null
     f.ret_ref = null
     f.ret_array = null
-    f.ret_ptr_array = ptr_array_of_type(p, ret)
+    f.ret_ptr_array = ptr_array_of_type(p, ret).unwrap_or(null)
     f.ret_array_param = null
     if tr_kind(ret) == TypeKind.Array
         f.ret_array = array_elem_of_type(p, ret)
@@ -815,19 +815,16 @@ pub fn alias_use_at(ctx: *ParseCtx, i: i32, out_span: *SrcSpan) -> StrView
 # 1 if a `type` alias of that name was declared (an impl on it
 # is on a known type).
 pub fn type_alias_declared(ctx: *ParseCtx, name_sv: StrView) -> bool
-    if type_alias_find(ctx, name_sv) != null
-        return true
-    false
+    type_alias_find(ctx, name_sv).is_some()
 
 # How the type an alias names is written, for "write `impl
 # Foo`" (LARB R35), with its length in *out_len; null if it wasn't recorded.
 # The alias's own tokens, since the table keeps a pointer, array or
 # generic instance (`Box$u8`) only in replay form.
 pub fn type_alias_target_spelling(ctx: *ParseCtx, name_sv: StrView) -> StrView
-    let e: *AliasEntry = type_alias_find(ctx, name_sv)
-    if e == null
-        return strview_empty()
-    e.spelling
+    match type_alias_find(ctx, name_sv)
+        Some(e) => e.spelling
+        None => strview_empty()
 
 # 1 if `c` is a letter, digit or `_`.
 fn alias_word_char(c: u8) -> bool
@@ -902,11 +899,14 @@ pub fn type_alias_record(p: *Parser, name_sv: StrView, tr: *TypeRef) -> *TypeRef
     # never used (a use replays it, and is judged as the target).
     tn_note_last(p, 2)
     tn_claim(p, null, null)
-    var e: *AliasEntry = type_alias_find(p.ctx, name_sv)
-    let existed: bool = e != null
-    if e == null
-        e = compile_new<AliasEntry>()
-        p.ctx.alias_table.push(e)
+    var existed: bool = true
+    let e: *AliasEntry = match type_alias_find(p.ctx, name_sv)
+        Some(found) => found
+        None =>
+            existed = false
+            let made: *AliasEntry = compile_new<AliasEntry>()
+            p.ctx.alias_table.push(made)
+            made
     type_decl_log(p.ctx, name_sv)   # A redeclaration too
     e.decl_key = type_note(@&p.ctx.paths.keys, p.tokens, p.pos, name_sv,
                            parse_file_copy_shared(p), 0, 1, TypeNote.Alias)
@@ -1111,14 +1111,12 @@ fn alias_pointer_typeref(p: *Parser, e: *AliasEntry) -> *TypeRef
         leaf = alias_leaf_typeref(p, e.pointee_type, e.type_name)
     alias_ptr_chain(p, 1, leaf, e.inner_ref)
 
-# Called from type_named.  Returns the alias's target as a `*TypeRef`, or null
+# Called from type_named.  Returns the alias's target as a `*TypeRef`; None
 # when `name` is not an alias (no alias can be TypeKind.Void: type_spec never
 # yields it).  The alias table keeps the flat snapshot (it outlives the
 # Parser arena); this rebuilds the chain from it.
-pub fn type_alias_resolve(p: *Parser, name_sv: StrView) -> *TypeRef
-    let e: *AliasEntry = type_alias_find(p.ctx, name_sv)
-    if e == null
-        return null
+pub fn type_alias_resolve(p: *Parser, name_sv: StrView) -> Option<*TypeRef>
+    let e: *AliasEntry = type_alias_find(p.ctx, name_sv)?
     e.replayed = true
     var t: *TypeRef = null
     match e.kind
@@ -1137,7 +1135,7 @@ pub fn type_alias_resolve(p: *Parser, name_sv: StrView) -> *TypeRef
             t = typeref_new(p, e.kind)
     if e.fn_sig != null
         t.fn_sig = e.fn_sig
-    t
+    Some(t)
 
 # What `sizeof(Alias)` multiplies out: `count` values of kind `leaf`, a
 # struct's `leaf_name` for TypeKind.Struct.
@@ -1151,9 +1149,7 @@ pub struct AliasSizeofShape
 # alias of a pointer is one pointer.
 # Reads the alias table's flat snapshot, which outlives the Parser.
 pub fn type_alias_sizeof_shape(ctx: *ParseCtx, name_sv: StrView) -> Option<AliasSizeofShape>
-    let e: *AliasEntry = type_alias_find(ctx, name_sv)
-    if e == null
-        return None
+    let e: *AliasEntry = type_alias_find(ctx, name_sv)?
     if e.kind != TypeKind.Array
         return Some(AliasSizeofShape { count: 1, leaf: e.kind, leaf_name: e.type_name })
     let sh: *ArrayShape = e.array_shape
@@ -1285,9 +1281,9 @@ pub fn capture_first_generic_arg(p: *Parser, tr: *TypeRef) -> *GenericArg
     ga.next = null
     ga.written = strview_empty()
     ga.at = diag_span(0, 0)
-    let t: *Token = tn_last_written(p, 1)
-    if t != null
-        ga.written = t.text
+    match tn_last_written(p, 1)
+        Some(t) => ga.written = t.text
+        None => pass
     return ga
 
 # The grammar's type_arg_start: where the next type argument starts, as a
@@ -1504,14 +1500,15 @@ pub fn tuple_reg_lookup(ctx: *ParseCtx, name_sv: StrView) -> *TupleReg
         r = r.next
     template
 
-# The template spelled `name_sv` over the parameter `type_param`, or null.
-pub fn tuple_reg_template(ctx: *ParseCtx, name_sv: StrView, type_param: StrView) -> *TupleReg
+# The template spelled `name_sv` over the parameter `type_param`; None when
+# there is none.
+pub fn tuple_reg_template(ctx: *ParseCtx, name_sv: StrView, type_param: StrView) -> Option<*TupleReg>
     var r: *TupleReg = ctx.tuple_regs
     while r != null
         if r.def.name.eq(name_sv) and type_params_name(r.def.type_params, type_param)
-            return r
+            return Some(r)
         r = r.next
-    null
+    None
 
 # True when a and b name the same parameters, in any order.
 fn type_params_same(a: *TypeParam, b: *TypeParam) -> bool
@@ -1529,20 +1526,22 @@ fn type_params_same(a: *TypeParam, b: *TypeParam) -> bool
         tp = tp.next
     na == nb
 
-# The entry spelled `name_sv` over exactly `params` (null: the type), or null.
-pub fn tuple_reg_over(ctx: *ParseCtx, name_sv: StrView, params: *TypeParam) -> *TupleReg
+# The entry spelled `name_sv` over exactly `params` (null: the type); None
+# when there is none.
+pub fn tuple_reg_over(ctx: *ParseCtx, name_sv: StrView, params: *TypeParam) -> Option<*TupleReg>
     var r: *TupleReg = ctx.tuple_regs
     while r != null
         if r.fresh == 0 and r.def.name.eq(name_sv) and type_params_same(r.def.type_params, params)
-            return r
+            return Some(r)
         r = r.next
-    null
+    None
 
-pub fn tuple_reg_find(ctx: *ParseCtx, name_sv: StrView) -> *StructDef
+# The tuple struct registered as `name_sv`; None when there is none.
+pub fn tuple_reg_find(ctx: *ParseCtx, name_sv: StrView) -> Option<*StructDef>
     let r: *TupleReg = tuple_reg_lookup(ctx, name_sv)
     if r == null
-        return null
-    return r.def
+        return None
+    Some(r.def)
 
 # Register a tuple monomorphization made (`tuple_i32_i32` from
 # `tuple_T_T`), not yet in any module (tuple_reg_place puts it in one).
@@ -1600,7 +1599,7 @@ pub fn type_tuple(p: *Parser, elems: *TupleElem) -> *TypeRef
     spelt.name = name_sv
     spelt.next = p.ctx.tuple_pending
     p.ctx.tuple_pending = spelt
-    if tuple_reg_find(p.ctx, name_sv) == null
+    if tuple_reg_find(p.ctx, name_sv).is_none()
         let st: *StructDef = tuple_struct_def(p, name_sv, elems)
         module_add_struct(p.module, st)
         let r: *TupleReg = parser_new<TupleReg>(p)
@@ -1644,11 +1643,12 @@ pub fn tuple_lit(p: *Parser, first: *Expr, rest: *Expr, line: i32, col: i32) -> 
     p.ctx.tuple_lits = 1
     return e
 
-# The synthesized tuple struct a slot of struct type `name` names, or null.
-fn tuple_slot(ctx: *ParseCtx, ty: TypeKind, name_sv: StrView) -> *StructDef
+# The synthesized tuple struct a slot of struct type `name` names; None when
+# it names none.  tuple_resolve_expr takes a null slot as "no tuple here".
+fn tuple_slot(ctx: *ParseCtx, ty: TypeKind, name_sv: StrView) -> Option<*StructDef>
     if ty != TypeKind.Struct or name_sv.is_empty()
-        return null
-    return tuple_reg_find(ctx, name_sv)
+        return None
+    tuple_reg_find(ctx, name_sv)
 
 # The return-type slot of the fn being walked (null when not a tuple).
 # State: ParseCtx.tuple_ret_slot
@@ -1687,7 +1687,7 @@ fn tuple_resolve_expr(ctx: *ParseCtx, e: *Expr, slot: *StructDef)
     fi = e.args as *FieldInit
     f = slot.fields
     while fi != null
-        tuple_resolve_expr(ctx, fi.value, tuple_slot(ctx, f.field_type, f.field_type_name))
+        tuple_resolve_expr(ctx, fi.value, tuple_slot(ctx, f.field_type, f.field_type_name).unwrap_or(null))
         fi = fi.next
         f = f.next
 
@@ -1878,7 +1878,7 @@ fn tuple_resolve_stmts(ctx: *ParseCtx, first: *Stmt, tail: *StructDef)
             StmtKind.Return =>
                 tuple_resolve_expr(ctx, s.return_value, ctx.tuple_ret_slot)
             StmtKind.VarDecl =>
-                tuple_resolve_expr(ctx, s.var_init, tuple_slot(ctx, s.var_type, s.var_type_name))
+                tuple_resolve_expr(ctx, s.var_init, tuple_slot(ctx, s.var_type, s.var_type_name).unwrap_or(null))
             StmtKind.TupleDecl =>
                 tuple_split_decl(ctx, s)
             StmtKind.If =>
@@ -1896,7 +1896,7 @@ fn tuple_resolve_stmts(ctx: *ParseCtx, first: *Stmt, tail: *StructDef)
         s = s.next
 
 fn tuple_resolve_fn(ctx: *ParseCtx, f: *FnDef)
-    ctx.tuple_ret_slot = tuple_slot(ctx, f.return_type, f.return_type_name)
+    ctx.tuple_ret_slot = tuple_slot(ctx, f.return_type, f.return_type_name).unwrap_or(null)
     tuple_resolve_stmts(ctx, f.body, ctx.tuple_ret_slot)
     ctx.tuple_ret_slot = null
 

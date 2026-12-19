@@ -265,6 +265,35 @@ CASES = {
         "pub fn lookup(k: i64) -> *u8\n    return null\n",
         [("null-return", "lookup"), ("ptr-return", "lookup")],
     ),
+    # An Option turned back into null on the way out is the same absence.
+    "null-return hit: unwrap_or(null) returned": (
+        "pub fn lookup(m: @Map, k: i64) -> *u8\n    if k < 0\n        return find(m, 0).unwrap_or(null)\n    m.base\n",
+        [("null-return", "lookup"), ("ptr-return", "lookup")],
+    ),
+    "null-return hit: unwrap_or(null) tail": (
+        "pub fn lookup(m: @Map, k: i64) -> *u8\n    find(m, k).unwrap_or(null)\n",
+        [("null-return", "lookup"), ("ptr-return", "lookup")],
+    ),
+    "null-return hit: an arm returns null": (
+        "pub fn lookup(m: @Map, k: i64) -> *u8\n    match find(m, k)\n        Some(p) => return p\n        None => return null\n",
+        [("null-return", "lookup"), ("ptr-return", "lookup")],
+    ),
+    "null-return hit: null tail": (
+        "pub fn lookup(m: @Map, k: i64) -> *u8\n    match find(m, k)\n        Some(p) => return p\n        None => pass\n    null\n",
+        [("null-return", "lookup"), ("ptr-return", "lookup")],
+    ),
+    "null-return hit: a method's Option as the tail": (
+        "pub fn lookup(m: @Map) -> *u8\n    m.slot.unwrap_or(null)\n",
+        [("null-return", "lookup"), ("ptr-return", "lookup")],
+    ),
+    "null-return hit: a match arm's value is null": (
+        "pub fn lookup(m: @Map, k: i64) -> *u8\n    match find(m, k)\n        None => null as *u8\n        Some(p) => p\n",
+        [("null-return", "lookup"), ("ptr-return", "lookup")],
+    ),
+    "null-return miss: unwrap_or(null) stored": (
+        "pub fn lookup(m: @Map, k: i64) -> *u8\n    m.slot = find(m, k).unwrap_or(null)\n    m.base\n",
+        [("ptr-return", "lookup")],
+    ),
     "null-return miss: Option": (
         "pub fn lookup(k: i64) -> Option<i64>\n    return None\n",
         [],
