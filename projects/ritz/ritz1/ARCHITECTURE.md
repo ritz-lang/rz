@@ -319,6 +319,12 @@ empty. A note that belongs to a move goes on that check's own entry.
   value, in ritz0's words, for `V(..)` and `E.V(..)` alike. A generic enum's
   fields are its instance's, which Sema doesn't see: those are not judged.
 
+- `print_check` — what a print literal can't print (§2.6), refused in
+  ritz0's words before emission: a `c"..."` with a placeholder, `{x}` /
+  `{x:?}` of a value with no impl and no intrinsic form, and a Writer whose
+  sink takes no view.  Only what Sema types for sure; the emitter refuses
+  the rest in the same words.
+
 - `ptr_arith` — pointer arithmetic is `*T ± int`, `int + *T` and `*T - *T`
   (§7.1, #4657); any other `+ - * / %` with a pointer or reference operand
   is refused at that operand, in ritz0's typing pass's words. An `@T` local

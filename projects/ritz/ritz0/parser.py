@@ -819,6 +819,11 @@ class Parser:
         try:
             lexer = Lexer(expr_str, parent_span.file)
             tokens = list(lexer.tokenize())
+            # The text was lexed on its own, so its positions start at 1:1;
+            # every node of it is at the literal, as ritz1's interp_parse_expr
+            # places it.
+            for tok in tokens:
+                tok.span = parent_span
             sub_parser = Parser(tokens)
             return sub_parser.parse_expr()
         except (LexerError, ParseError) as e:

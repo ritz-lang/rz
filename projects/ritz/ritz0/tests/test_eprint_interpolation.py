@@ -230,6 +230,17 @@ REJECT = {
     "eprint_float": ('let f: f64 = 1.5\n    eprint("f={f}\\n")', "eprint("),
 }
 
+# The rows both compilers refuse in the same words: ritz1 from Sema, as a
+# checked error, not as an emitter that cannot lower the print.
+SAME_WORDS = {
+    "eprint_cstring": (
+        "`c\"...\"` literals do not interpolate: the placeholder would be printed "
+        "verbatim. Use a plain string literal `\"...\"` here, or `{{` to print a "
+        "literal brace"
+    ),
+    "eprint_float": "type `f64` doesn't implement Display; add `impl Display for f64`",
+}
+
 
 def _check_reject(tmp_path, case: str) -> None:
     body, marker = REJECT[case]
@@ -239,13 +250,18 @@ def _check_reject(tmp_path, case: str) -> None:
         assert comp.returncode != 0, (
             f"{compiler} accepted {case}:\n{comp.stdout[-1000:]}\n{comp.stderr[-1000:]}"
         )
+        line = next(
+            i for i, text in enumerate(program.splitlines(), 1) if marker in text
+        )
         if compiler == "ritz1_bootstrap":
-            line = next(
-                i for i, text in enumerate(program.splitlines(), 1) if marker in text
-            )
             assert re.search(rf"\.ritz:{line}:\d+: error: ", comp.stderr), (
                 comp.stderr
             )
+        if case in SAME_WORDS:
+            text = comp.stdout + comp.stderr
+            assert re.search(rf"\.ritz:{line}:\d+: ", text), (compiler, text)
+            assert SAME_WORDS[case] in text, (compiler, text)
+            assert "ritz1 cannot emit" not in text, (compiler, text)
         if case == "eprint_cstring":
             # The c-string refusal names the fix, not just the failure.
             assert "do not interpolate" in comp.stdout + comp.stderr, (
