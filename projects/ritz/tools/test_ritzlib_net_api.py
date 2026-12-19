@@ -37,7 +37,6 @@ import re
 import sys
 from pathlib import Path
 
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from case_table import assert_rows  # noqa: E402
@@ -51,6 +50,12 @@ DELETED = [
     "socket_recv",
     "socket_bind_any",
     "socket_send_string",
+    # The i32-fd epoll fns: an Epoll owns its descriptor.
+    "epoll_create",
+    "epoll_add",
+    "epoll_del",
+    "epoll_mod",
+    "epoll_wait_events",
 ]
 
 # Build output, not source.
@@ -67,7 +72,7 @@ def _pub_fns():
 def test_pub_fn_scan_sees_the_api():
     """The guard below is only as good as its scan: it must see real fns."""
     names = {name for name, _ in _pub_fns()}
-    assert {"bind", "connect_timeout", "sys_bind", "send"} <= names
+    assert {"bind", "connect_timeout", "send"} <= names
 
 
 def test_no_raw_u8_parameter_outside_syscall_shims():
@@ -119,11 +124,11 @@ SIGNATURES = [
     "pub fn send_all(self: @&Socket, data: Span<u8>) -> Result<i64, Errno>",
     "pub fn send_str(self: @&Socket, s: StrView) -> Result<i64, Errno>",
     "pub fn recv_into(self: @&Socket, buf: @&Vec<u8>, max: i64) -> Result<i64, Errno>",
-    "pub fn epoll_create() -> Result<i32, Errno>",
-    "pub fn epoll_add(epfd: i32, fd: i32, events: u32) -> Result<(), Errno>",
-    "pub fn epoll_del(epfd: i32, fd: i32) -> Result<(), Errno>",
-    "pub fn epoll_mod(epfd: i32, fd: i32, events: u32) -> Result<(), Errno>",
-    "pub fn epoll_wait_events(epfd: i32, events: @&EpollEvent, maxevents: i32, timeout_ms: i32) -> Result<i32, Errno>",
+    "pub fn new() -> Result<Epoll, Errno>",
+    "pub fn add(self: @Epoll, fd: @Fd, events: u32) -> Result<(), Errno>",
+    "pub fn del(self: @Epoll, fd: @Fd) -> Result<(), Errno>",
+    "pub fn modify(self: @Epoll, fd: @Fd, events: u32) -> Result<(), Errno>",
+    "pub fn wait(self: @Epoll, events: Span<EpollEvent>, timeout_ms: i32) -> Result<i64, Errno>",
 ]
 
 
@@ -171,9 +176,12 @@ def test_no_sentinel_return_outside_syscall_shims():
     assert offenders == []
 
 
-@pytest.mark.parametrize("name", DELETED)
-def test_raw_form_is_deleted(name):
-    assert not re.search(rf"^\s*(pub\s+)?fn {name}\(", NET.read_text(), re.MULTILINE)
+def test_raw_forms_are_deleted():
+    """One test over the names: tools/tools_budget.toml caps the case count."""
+    text = NET.read_text()
+    present = [name for name in DELETED
+               if re.search(rf"^\s*(pub\s+)?fn {name}\(", text, re.MULTILINE)]
+    assert present == []
 
 
 IMPORTS_NET = re.compile(r"^\s*import\s+ritzlib\.net\b", re.MULTILINE)

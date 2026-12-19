@@ -21,14 +21,14 @@
 #   socket_listen(sock: @&Socket, backlog: i32) -> Result<(), Errno>
 #   socket_accept / socket_accept_nonblock(sock: @&Socket) -> Result<Socket, Errno>
 #
-# and the constructors and epoll wrappers, which return a Result,
+# and the constructors and Epoll, which return a Result,
 # not a -1 fd or a negative errno:
 #
 #   socket_tcp / socket_tcp_nonblock / socket_udp() -> Result<Socket, Errno>
-#   epoll_create() -> Result<i32, Errno>
-#   epoll_add / epoll_mod(epfd: i32, fd: i32, events: u32) -> Result<(), Errno>
-#   epoll_del(epfd: i32, fd: i32) -> Result<(), Errno>
-#   epoll_wait_events(epfd, events: @&EpollEvent, max, timeout_ms) -> Result<i32, Errno>
+#   Epoll.new() -> Result<Epoll, Errno>         Drop closes it
+#   ep.add / ep.modify(fd: @Fd, events: u32) -> Result<(), Errno>
+#   ep.del(fd: @Fd) -> Result<(), Errno>
+#   ep.wait(events: Span<EpollEvent>, timeout_ms) -> Result<i64, Errno>
 #
 # and the readers, so no test hands getsockname(2) or
 # getsockopt(2) an out-parameter:
@@ -891,8 +891,8 @@ fn test_connect_refused_is_connrefused_variant() -> i32
     0
 
 # ============================================================================
-# epoll_create / epoll_add / epoll_mod / epoll_del / epoll_wait_events
-# -> Result (an Err carries the errno, not a negative return)
+# Epoll: new / add / modify / del / wait -> Result (an Err carries the
+# errno, not a negative return), and Drop closes the instance
 # ============================================================================
 
 const L_EPOLLIN: u32 = 1
@@ -905,21 +905,30 @@ fn new_pipe() -> Pipe
         Err(_) => Pipe { read: fd_adopt(-1), write: fd_adopt(-1) }
 
 [[test]]
-fn test_epoll_create_is_ok_fd() -> i32
-    var ep: Fd = fd_adopt(int_of(epoll_create()))
-    assert ep.raw() >= 0
-    assert ep.close().is_ok()
+fn test_epoll_new_holds_an_open_fd() -> i32
+    let ep: Epoll = Epoll.new().unwrap()
+    assert ep.fd().valid()
+    0
+
+# The number an Epoll's descriptor had, read after the Epoll was dropped.
+fn dropped_epoll_number() -> i32
+    let ep: Epoll = Epoll.new().unwrap()
+    ep.fd().raw()
+
+[[test]]
+fn test_epoll_closes_its_fd_on_drop() -> i32
+    let n: i32 = dropped_epoll_number()
+    assert n >= 0
+    assert fd_borrow(n).stat().is_err()
     0
 
 [[test]]
 fn test_epoll_add_twice_is_exist() -> i32
-    var epfd: Fd = fd_adopt(int_of(epoll_create()))
-    let ep: i32 = epfd.raw()
+    let ep: Epoll = Epoll.new().unwrap()
     var p: Pipe = new_pipe()
-    let r: i32 = p.read.raw()
-    assert epoll_add(ep, r, L_EPOLLIN).is_ok()
-    assert unit_err(epoll_add(ep, r, L_EPOLLIN)) == EEXIST
-    match epoll_add(ep, r, L_EPOLLIN)
+    assert ep.add(@p.read, L_EPOLLIN).is_ok()
+    assert unit_err(ep.add(@p.read, L_EPOLLIN)) == EEXIST
+    match ep.add(@p.read, L_EPOLLIN)
         Ok(_) =>
             assert 0 == 1
         Err(e) => match e
@@ -927,44 +936,39 @@ fn test_epoll_add_twice_is_exist() -> i32
             _ =>
                 assert 0 == 1
     p.close()
-    epfd.close()
     0
 
 [[test]]
-fn test_epoll_del_and_mod_of_unwatched_fd_is_noent() -> i32
-    var epfd: Fd = fd_adopt(int_of(epoll_create()))
-    let ep: i32 = epfd.raw()
+fn test_epoll_del_and_modify_of_unwatched_fd_is_noent() -> i32
+    let ep: Epoll = Epoll.new().unwrap()
     var p: Pipe = new_pipe()
-    let r: i32 = p.read.raw()
-    assert unit_err(epoll_del(ep, r)) == ENOENT
-    assert unit_err(epoll_mod(ep, r, L_EPOLLIN)) == ENOENT
-    assert epoll_add(ep, r, L_EPOLLIN).is_ok()
-    assert epoll_mod(ep, r, L_EPOLLIN).is_ok()
-    assert epoll_del(ep, r).is_ok()
-    assert unit_err(epoll_del(ep, r)) == ENOENT
-    # A closed epoll fd is EBADF, not a bare -9.
-    epfd.close()
-    assert unit_err(epoll_add(ep, r, L_EPOLLIN)) == E_BADF
+    assert unit_err(ep.del(@p.read)) == ENOENT
+    assert unit_err(ep.modify(@p.read, L_EPOLLIN)) == ENOENT
+    assert ep.add(@p.read, L_EPOLLIN).is_ok()
+    assert ep.modify(@p.read, L_EPOLLIN).is_ok()
+    assert ep.del(@p.read).is_ok()
+    assert unit_err(ep.del(@p.read)) == ENOENT
+    # A closed Fd is EBADF, not a bare -9.
     p.close()
+    assert unit_err(ep.add(@p.read, L_EPOLLIN)) == E_BADF
     0
 
 [[test]]
-fn test_epoll_wait_events_counts_ready_fds() -> i32
-    var epfd: Fd = fd_adopt(int_of(epoll_create()))
-    let ep: i32 = epfd.raw()
+fn test_epoll_wait_counts_ready_fds() -> i32
+    let ep: Epoll = Epoll.new().unwrap()
     var p: Pipe = new_pipe()
-    assert epoll_add(ep, p.read.raw(), L_EPOLLIN).is_ok()
-    # Room for more than one event whatever EpollEvent's padding.
+    assert ep.add(@p.read, L_EPOLLIN).is_ok()
     var evs: [4]EpollEvent
+    let all: [EpollEvent] = @evs
+    let one: [EpollEvent] = all[0..1]
     # Idle: a timeout of 0 is Ok(0), not an error.
-    assert int_of(epoll_wait_events(ep, @&evs[0], 1, 0)) == 0
+    assert count_of(ep.wait(one, 0)) == 0
     assert count_of(p.write.write("x")) == 1
-    assert int_of(epoll_wait_events(ep, @&evs[0], 1, 0)) == 1
+    assert count_of(ep.wait(one, 0)) == 1
     assert (evs[0].events & L_EPOLLIN) != 0
     p.close()
-    epfd.close()
-    # On a closed epoll fd the wait is Err(BadF).
-    assert int_of(epoll_wait_events(ep, @&evs[0], 1, 0)) == -1000 - E_BADF
+    # No room for an event is EINVAL, as epoll_wait(2) has it.
+    assert count_of(ep.wait(all[0..0], 0)) == -1000 - E_INVAL
     0
 
 # EpollEvent must match the x86_64 kernel's packed
@@ -986,18 +990,17 @@ fn test_epoll_event_is_kernel_layout() -> i32
     assert ep_off(@evs[0] as *u8, @evs[1] as *u8) == 12
     0
 
-# The fd epoll_add registered comes back in `.data`, read through the
+# The fd Epoll.add registered comes back in `.data`, read through the
 # kernel's offset as well as the field, for each of two ready fds.
 [[test]]
-fn test_epoll_wait_events_returns_fd_in_data() -> i32
-    var epfd: Fd = fd_adopt(int_of(epoll_create()))
-    let ep: i32 = epfd.raw()
+fn test_epoll_wait_returns_fd_in_data() -> i32
+    let ep: Epoll = Epoll.new().unwrap()
     var a: Pipe = new_pipe()
     var b: Pipe = new_pipe()
     let ar: i32 = a.read.raw()
     let br: i32 = b.read.raw()
-    assert epoll_add(ep, ar, L_EPOLLIN).is_ok()
-    assert epoll_add(ep, br, L_EPOLLIN).is_ok()
+    assert ep.add(@a.read, L_EPOLLIN).is_ok()
+    assert ep.add(@b.read, L_EPOLLIN).is_ok()
     assert count_of(a.write.write("x")) == 1
     assert count_of(b.write.write("x")) == 1
     # Poison the buffer so a stale or misplaced byte cannot pass by luck.
@@ -1007,7 +1010,8 @@ fn test_epoll_wait_events_returns_fd_in_data() -> i32
     while i < 48
         *(raw + i) = 0xAA
         i += 1
-    assert int_of(epoll_wait_events(ep, @&evs[0], 4, 0)) == 2
+    let all: [EpollEvent] = @evs
+    assert count_of(ep.wait(all, 0)) == 2
     var seen_a: i32 = 0
     var seen_b: i32 = 0
     var k: i64 = 0
@@ -1023,13 +1027,12 @@ fn test_epoll_wait_events_returns_fd_in_data() -> i32
         k += 1
     assert seen_a == 1
     assert seen_b == 1
-    # epoll_mod re-registers `.data` the same way.
-    assert epoll_mod(ep, ar, L_EPOLLIN).is_ok()
-    assert int_of(epoll_wait_events(ep, @&evs[0], 1, 0)) >= 1
+    # Epoll.modify re-registers `.data` the same way.
+    assert ep.modify(@a.read, L_EPOLLIN).is_ok()
+    assert count_of(ep.wait(all[0..1], 0)) >= 1
     assert evs[0].data == ar as u64 or evs[0].data == br as u64
     a.close()
     b.close()
-    epfd.close()
     0
 
 # ============================================================================
