@@ -1,0 +1,112 @@
+# The MCP servers adele gives Steven, and the private file that names them.
+import ritzlib.fs { is_dir, mkdir, path_exists, read_file, rmdir, stat, unlink, write_file }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import lib.room_tools {
+    McpFile, McpServer, agast_server_from, context_server, mcp_servers_json, write_mcp_file,
+}
+
+const OWNER_ONLY_FILE: i32 = 384     # 0600
+const OWNER_ONLY_DIR: i32 = 448      # 0700
+const PERMISSION_BITS: i32 = 511     # 0777
+
+[[test_helper]]
+fn parsed(text: StrView) -> Json
+    match json_parse(text)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "the config is JSON"
+            Json.Null
+
+[[test_helper]]
+fn server_of(config: @Json, name: StrView) -> @Json
+    let servers: @Json = match config.get_field("mcpServers")
+        Some(s) => s
+        None =>
+            assert false, "mcpServers"
+            return config
+    match servers.get_field(name)
+        Some(s) => s
+        None =>
+            assert false, "the server is named"
+            config
+
+[[test_helper]]
+fn bearer_of(server: @Json) -> StrView
+    match server.get_field("headers")
+        Some(h) => h.string_field("Authorization").unwrap_or("")
+        None =>
+            assert false, "the server has headers"
+            ""
+
+[[test]]
+fn test_the_room_server_is_adele_context_at_the_servers_mcp_path() -> i32
+    let room: McpServer = context_server("https://adele.example", "room-token-sentinel")
+    let servers: [1]McpServer = [room]
+    let text: String = mcp_servers_json(@servers)
+    let config: Json = parsed(text.as_view())
+    let server: @Json = server_of(@config, "adele-context")
+    assert server.string_field("type").unwrap_or("").eq("http"), "over HTTP"
+    assert server.string_field("url").unwrap_or("").eq("https://adele.example/mcp"), "the server's /mcp"
+    assert bearer_of(server).eq("Bearer room-token-sentinel"), "with the room's token"
+    0
+
+[[test]]
+fn test_agast_is_given_only_when_a_token_is_configured() -> i32
+    let token_file: String = sandbox_path("adele-agast", ".token")
+    let written: bool = write_file(token_file.as_view(), "  agast_sentinel\n").is_ok()
+    assert written, "the token file is written"
+    assert agast_server_from(None, None).is_none(), "no token file: no AGAST"
+    assert agast_server_from(Some(""), None).is_none(), "an empty path is unset"
+    assert agast_server_from(Some("/nonexistent/agast"), None).is_none(), "an unreadable file is none"
+    match agast_server_from(Some(token_file.as_view()), None)
+        Some(server) =>
+            let servers: [1]McpServer = [server]
+            let text: String = mcp_servers_json(@servers)
+            let config: Json = parsed(text.as_view())
+            let agast: @Json = server_of(@config, "agast")
+            assert agast.string_field("url").unwrap_or("").eq("https://agast.amazingland.live/mcp"), "AGAST's own MCP by default"
+            assert bearer_of(agast).eq("Bearer agast_sentinel"), "the token, trimmed"
+        None =>
+            assert false, "a token file gives AGAST"
+    match agast_server_from(Some(token_file.as_view()), Some("https://agast.test/mcp"))
+        Some(server) =>
+            assert server.url.eq("https://agast.test/mcp"), "a configured URL wins"
+        None =>
+            assert false, "a token file gives AGAST"
+    let _gone: bool = unlink(token_file.as_view()).is_ok()
+    0
+
+# The permission bits of `path`, or -1 when it cannot be read.
+fn permissions_of(path: StrView) -> i32
+    match stat(path)
+        Ok(st) => st.type_mode() & PERMISSION_BITS
+        Err(_) => 0 - 1
+
+[[test]]
+fn test_the_mcp_file_is_private_and_goes_with_its_owner() -> i32
+    let scratch: String = sandbox_path("adele-room-tools", "")
+    let _made: bool = mkdir(scratch.as_view(), OWNER_ONLY_DIR).is_ok()
+    var path: String = string_from("")
+    var dir: String = string_from("")
+    match write_mcp_file(scratch.as_view(), "{\"mcpServers\":{}}")
+        Ok(file) =>
+            path = string_from(file.path.as_view())
+            dir = string_from(file.dir.as_view())
+            assert dir.as_view().starts_with(scratch.as_view()), "under the directory given"
+            assert permissions_of(dir.as_view()) == OWNER_ONLY_DIR, "its directory is 0700"
+            assert permissions_of(path.as_view()) == OWNER_ONLY_FILE, "the file is 0600"
+            let held: String = match read_file(path.as_view())
+                Ok(text) => text
+                Err(_) => string_from("")
+            assert held.as_view().eq("{\"mcpServers\":{}}"), "it holds the config"
+        Err(_) =>
+            assert false, "the file is written"
+    assert not path_exists(path.as_view()), "dropped, the file is removed"
+    assert not is_dir(dir.as_view()), "and its directory"
+    let _cleaned: bool = rmdir(scratch.as_view()).is_ok()
+    0

@@ -1,5 +1,5 @@
 # The room session: a year-long token, one Steven process, one WebSocket.
-import ritzlib.fs { read_file }
+import ritzlib.fs { read_file, temp_dir }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.json { json_emit_string }
@@ -22,15 +22,19 @@ import lib.error { RunError, login_err, socket_err, steven_err }
 import lib.httpio { HttpReply, Post, Upgrade, post_request, require_ok, upgrade }
 import lib.join { Dial, log_url, request_target }
 import lib.events { json_ping, thinking_error }
+import lib.capabilities { Init, init_of }
 import lib.model {
-    Model, StevenOptions, child_env, env_views, load_bearer, model_drain, model_exited, model_read,
-    model_report, model_start, model_write, steven_binary, workspace,
+    Model, RoomTools, StevenOptions, child_env, env_views, load_bearer, model_drain, model_exited,
+    model_read, model_report, model_start, model_write, steven_binary, workspace,
 }
 import lib.oauth {
     LoginWait, code_challenge, json_string_field, mint_body, new_state, new_verifier, prompt_login,
     read_paste, revoke_form, token_form,
 }
 import lib.redact { redact }
+import lib.room_tools {
+    McpFile, McpServer, agast_server, context_server, mcp_servers_json, write_mcp_file,
+}
 import lib.socket { Event, Inbox, pull_socket, send_all, send_text, take_event }
 import lib.turn { Said, Turn }
 
@@ -41,6 +45,9 @@ const SLICE_MS: i32 = 1000
 
 # How long Steven may be silent in a turn before it is given up on.
 const TURN_LIMIT_MS: i64 = 180000
+
+# What the log says when the room's MCP config cannot be written.
+const WITHOUT_TOOLS: StrView = "steven runs without the room's tools"
 
 # The Linux agent's keep-alive interval.
 const PING_MS: i64 = 10000
@@ -59,6 +66,7 @@ pub struct Room
     request_log: String
     gate: Gate
     approval_ms: i64            # how long an approval card waits
+    tools: Option<McpFile>      # Steven's --mcp-config, removed with the room
 
 impl Room
     # `text` with the room token and the bearer redacted, for a log or a frame.
@@ -253,6 +261,12 @@ impl Speaker
             let line: String = match take_line(@&self.lines)
                 Some(l) => l
                 None => return out
+            match init_of(line.as_view())
+                Some(init) =>
+                    out.push(room.scrub(init.capabilities.as_view()))
+                    if init.model.len() != 0
+                        self.model_name = string_from(init.model.as_view())
+                None => pass
             let peer: StrView = room.peer_id.as_view()
             match asked_of(line.as_view(), peer, room.approval_ms, QUESTION_LIMIT_MS)
                 Some(asked) =>
@@ -460,6 +474,12 @@ pub fn prepare_room<P: Post>(opts: @Options, dial: @Dial, poster: @&P) -> Result
         Err(err) =>
             token.secure_clear()
             return Err(err)
+    let tools: Option<McpFile> = room_tools(dial, token.as_view())
+    let steven_tools: Option<RoomTools> = match @tools
+        Some(file) =>
+            let config: String = string_from(file.path.as_view())
+            Some(RoomTools { config: config, room: string_from(opts.room.as_view()) })
+        None => None
     Ok(Room {
         room: string_from(opts.room.as_view()),
         peer_id: string_from(PEER_ID),
@@ -472,11 +492,36 @@ pub fn prepare_room<P: Post>(opts: @Options, dial: @Dial, poster: @&P) -> Result
             model: string_from(opts.model.as_view()),
             cwd: workspace(),
             scripted: scripted_path(),
+            tools: steven_tools,
         },
         request_log: request_log_path(),
         gate: opts.gate,
         approval_ms: approval_limit_ms(env_get("ADELE_APPROVAL_TIMEOUT_S")),
+        tools: tools,
     })
+
+# The MCP config naming the room's adele-context server, reached with
+# `token`, and AGAST when it is configured; written in the scratch
+# directory. None, logged, when it cannot be: Steven then runs without them.
+fn room_tools(dial: @Dial, token: StrView) -> Option<McpFile>
+    let base: String = dial.https_base()
+    var servers: Vec<McpServer> = vec_new<McpServer>()
+    servers.push(context_server(base.as_view(), token))
+    match agast_server()
+        Some(agast) => servers.push(agast)
+        None => pass
+    var text: String = mcp_servers_json(span_from_vec<McpServer>(@servers))
+    defer text.secure_clear()
+    let parent: StrView = match temp_dir()
+        Ok(dir) => dir
+        Err(_) =>
+            eprint("adele: no scratch directory for the MCP config: {WITHOUT_TOOLS}\n")
+            return None
+    match write_mcp_file(parent, text.as_view())
+        Ok(file) => Some(file)
+        Err(err) =>
+            eprint("adele: {err.text()}: {WITHOUT_TOOLS}\n")
+            None
 
 # Upgrade `conn` with the room's token and answer chat until the server closes.
 # The target is wiped as soon as the handshake has been written.

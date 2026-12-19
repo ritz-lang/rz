@@ -6,6 +6,7 @@ import ritzlib.span { Span, span_from_ptr }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
+import lib.capabilities { Init, init_of }
 import lib.events { RESULT_LIMIT, json_ping, result_payload, thinking_error }
 import lib.model { ExitTail, child_env_of, env_value, exit_report }
 import lib.turn { Said, Turn }
@@ -17,6 +18,11 @@ const FAILED: StrView = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"con
 const ANSWER: StrView = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"It says hello.\"}]},\"parent_tool_use_id\":null,\"session_id\":\"1\"}"
 const DONE: StrView = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":2,\"result\":\"It says hello.\",\"session_id\":\"1\"}"
 const TODO: StrView = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"TodoWrite\",\"input\":{\"todos\":[]}}]},\"parent_tool_use_id\":null,\"session_id\":\"1\"}"
+const DISPATCH: StrView = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_t\",\"name\":\"Task\",\"input\":{\"description\":\"Find the notes\",\"prompt\":\"Look for NOTES.md\"}}]},\"parent_tool_use_id\":null,\"session_id\":\"1\"}"
+const SUB_CALL: StrView = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Searching.\"},{\"type\":\"tool_use\",\"id\":\"toolu_s\",\"name\":\"Glob\",\"input\":{\"pattern\":\"*.md\"}}]},\"parent_tool_use_id\":\"toolu_t\",\"session_id\":\"1\"}"
+const SUB_RESULT: StrView = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_s\",\"content\":\"NOTES.md\"}]},\"parent_tool_use_id\":\"toolu_t\",\"session_id\":\"1\"}"
+const DISPATCHED: StrView = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_t\",\"content\":\"It is at the root.\"}]},\"parent_tool_use_id\":null,\"session_id\":\"1\"}"
+const FULL_INIT: StrView = "{\"type\":\"system\",\"subtype\":\"init\",\"cwd\":\"/work\",\"session_id\":\"1\",\"model\":\"claude-opus-5-5\",\"tools\":[\"Read\",\"mcp__adele-context__get_scratchpad\"],\"mcp_servers\":[{\"name\":\"adele-context\",\"status\":\"connected\"}],\"permissionMode\":\"default\",\"slash_commands\":[\"tidy\",\"/plug:go\",\" \"],\"skills\":[\"tidy\",\"review\"]}"
 
 [[test]]
 fn test_turn_opens_with_the_thinking_lamp() -> i32
@@ -101,6 +107,69 @@ fn test_turn_todo_write_is_silent() -> i32
     0
 
 [[test]]
+fn test_turn_shows_a_subagents_calls_as_the_subagents() -> i32
+    var turn: Turn = Turn.new("")
+    var frames: Vec<String> = vec_new<String>()
+    let _d: bool = hear_into(@&turn, DISPATCH, @&frames)
+    assert frames.len == 2, "the subagent starts, then its call executes"
+    let started: Json = parsed(frames[0].as_view())
+    assert field(@started, "type").eq("subagent_started"), "the subagent is announced"
+    assert field(@started, "tool_use_id").eq("toolu_t"), "by its Task call"
+    assert field(@started, "description").eq("Find the notes"), "with its description"
+    assert field(@started, "timestamp").len > 0, "stamped"
+    let call: Json = parsed(frames[1].as_view())
+    assert field(@call, "type").eq("claude_tool_use"), "the Task call is a call"
+
+    let _s: bool = hear_into(@&turn, SUB_CALL, @&frames)
+    assert frames.len == 3, "a subagent's call is one update, its text nothing"
+    let update: Json = parsed(frames[2].as_view())
+    assert field(@update, "type").eq("subagent_update"), "an update"
+    assert field(@update, "tool_use_id").eq("toolu_t"), "tagged with its parent"
+    assert field(@update, "current_command").eq("Glob"), "naming the tool"
+    assert field(@update, "timestamp").len > 0, "stamped"
+
+    let _r: bool = hear_into(@&turn, SUB_RESULT, @&frames)
+    assert frames.len == 3, "a subagent's result is not the turn's"
+
+    let _f: bool = hear_into(@&turn, DISPATCHED, @&frames)
+    assert frames.len == 5, "the Task call completes, then the subagent"
+    let done: Json = parsed(frames[3].as_view())
+    assert field(@done, "status").eq("complete"), "the Task call completed"
+    let ended: Json = parsed(frames[4].as_view())
+    assert field(@ended, "type").eq("subagent_completed"), "the subagent ended"
+    assert field(@ended, "tool_use_id").eq("toolu_t"), "the same subagent"
+    assert field(@ended, "description").eq("Find the notes"), "with its description"
+
+    let _a: bool = hear_into(@&turn, DONE, @&frames)
+    let answer: Json = parsed(frames[5].as_view())
+    assert field(@answer, "text").eq("It says hello."), "a subagent's text is not the answer"
+    assert member(@answer, "tool_uses").array_len() == 1, "only the turn's own calls"
+    0
+
+[[test]]
+fn test_init_becomes_one_agent_capabilities_frame() -> i32
+    let init: Init = match init_of(FULL_INIT)
+        Some(i) => i
+        None =>
+            assert false, "an init line is an Init"
+            return 1
+    assert init.model.eq("claude-opus-5-5"), "the model it names"
+    let frame: Json = parsed(init.capabilities.as_view())
+    assert field(@frame, "type").eq("agent_capabilities"), "the capabilities frame"
+    let commands: @Json = member(@frame, "commands")
+    assert commands.array_len() == 3, "slash commands and skills, once each, blanks dropped"
+    let rows: [Json] = commands.items()
+    assert field(@rows[0], "name").eq("plug:go"), "sorted by name, no slash"
+    assert field(@rows[0], "source").eq("plugin"), "a namespaced name is a plugin's"
+    assert field(@rows[1], "name").eq("review"), "a skill"
+    assert field(@rows[1], "source").eq("builtin"), "an SDK name is a builtin"
+    assert field(@rows[1], "description").eq(""), "init gives no description"
+    assert field(@rows[2], "name").eq("tidy"), "named twice, listed once"
+    assert init_of(CALL).is_none(), "another line is not an init"
+    assert init_of("not json").is_none(), "nor is noise"
+    0
+
+[[test]]
 fn test_turn_answer_without_text_is_the_result() -> i32
     var turn: Turn = Turn.new("")
     var frames: Vec<String> = vec_new<String>()
@@ -170,12 +239,13 @@ fn test_exit_tail_keeps_a_bounded_tail() -> i32
 
 [[test]]
 fn test_child_env_keeps_steven_config_and_sets_home() -> i32
-    let parent: [3]StrView = ["PATH=/bin", "ADELE_TOKEN=adele-token-sentinel", "TERM=vt100"]
+    let parent: [4]StrView = ["PATH=/bin", "ADELE_TOKEN=adele-token-sentinel", "ADELE_AGAST_TOKEN_FILE=/run/agast", "TERM=vt100"]
     let env: Vec<String> = child_env_of(@parent, "adele-token-sentinel", "", "/src/rz")
     assert env_value(@env, "HOME").unwrap_or("").eq("/home/harland"), "HOME is set when the caller had none"
     assert env_value(@env, "STEVEN_CONFIG_DIR").is_none(), "steven finds its own account"
     assert env_value(@env, "STEVEN_WORKSPACE").unwrap_or("").eq("/src/rz"), "the workspace given, not /tmp"
     assert env_value(@env, "ADELE_TOKEN").is_none(), "the room token stays out"
+    assert env_value(@env, "ADELE_AGAST_TOKEN_FILE").is_none(), "so does AGAST's"
     assert env_value(@env, "PATH").unwrap_or("").eq("/bin"), "the caller's entries pass"
     let homed: [1]StrView = ["HOME=/root"]
     let kept: Vec<String> = child_env_of(@homed, "", "", "/root")

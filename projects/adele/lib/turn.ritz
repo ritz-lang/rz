@@ -5,6 +5,11 @@
 # tool_result blocks finish them; the result line ends the turn with the
 # whole answer and puts the lamp out. The model is learned from the init
 # line, which Steven prints once, so a later turn is given it.
+#
+# A line with a parent_tool_use_id is a subagent's, working for that Task
+# call. Its calls are shown as the subagent's (`subagent_update`), and
+# neither its text nor its results are the turn's. The Task call itself
+# starts the subagent and its result ends it.
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.json { Json, json_parse }
@@ -13,12 +18,15 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import lib.events {
-    new_turn_id, response_final, response_piece, result_payload, thinking, tool_executing,
-    tool_finished, tool_info,
+    char_prefix, new_turn_id, response_final, response_piece, result_payload, subagent_completed,
+    subagent_started, subagent_update, thinking, tool_executing, tool_finished, tool_info,
 }
 
 # The tool the room tracks through its own `todo_update`, never as a call.
 const SILENT_TOOL: StrView = "TodoWrite"
+
+# How many characters of a Task call's description the room is shown.
+const SUBAGENT_DESCRIPTION_CHARS: i64 = 100
 
 # What one line made: the frames to send, and whether the turn is over.
 pub struct Said
@@ -65,6 +73,12 @@ impl Turn
             Ok(v) => v
             Err(_) => return said
         let kind: StrView = value.string_field("type").unwrap_or("")
+        match value.string_field("parent_tool_use_id")
+            Some(parent) =>
+                if kind.eq("assistant")
+                    hear_subagent(@value, parent, @&said)
+                return said
+            None => pass
         if kind.eq("system")
             self.learn_model(@value)
         else if kind.eq("assistant")
@@ -104,6 +118,8 @@ impl Turn
             Some(v) => v.clone()
             None => Json.Null
         let tool: Json = tool_info(name, id, input)
+        if dispatches(name)
+            said.frames.push(subagent_started(id, subagent_description(@tool)))
         if not name.eq(SILENT_TOOL)
             said.frames.push(tool_executing(@tool))
         self.tools.push(tool)
@@ -125,7 +141,10 @@ impl Turn
                 None => false
             let text: String = result_text(block)
             let payload: Json = result_payload(text.as_view(), failed)
-            said.frames.push(tool_finished(@self.tools[at], payload))
+            let call: @Json = @self.tools[at]
+            said.frames.push(tool_finished(call, payload))
+            if dispatches(call.string_field("name").unwrap_or(""))
+                said.frames.push(subagent_completed(id, subagent_description(call)))
 
     # The index of the call `id`, or tools.len when there is none.
     fn call_index(self: @Turn, id: StrView) -> i64
@@ -146,6 +165,31 @@ impl Turn
         said.frames.push(answer)
         said.frames.push(thinking("complete"))
         said.finished = true
+
+# A subagent's assistant line, working for the Task call `parent`: one
+# update for each call it makes.
+fn hear_subagent(value: @Json, parent: StrView, said: @&Said)
+    let blocks: [Json] = match content_of(value)
+        Some(content) => content.items()
+        None => return
+    for block in blocks
+        if block.string_field("type").unwrap_or("").eq("tool_use")
+            said.frames.push(subagent_update(parent, block.string_field("name").unwrap_or("")))
+
+# True for a call that starts a subagent. Claude Code's tool is Task, and
+# its tool_use blocks may name it Agent.
+fn dispatches(tool: StrView) -> bool
+    tool.eq("Task") or tool.eq("Agent")
+
+# The Task call `tool`'s description, else its prompt, cut for the room.
+fn subagent_description(tool: @Json) -> StrView
+    let input: @Json = match tool.get_field("input")
+        Some(i) => i
+        None => return ""
+    let text: StrView = match input.string_field("description")
+        Some(d) => d
+        None => input.string_field("prompt").unwrap_or("")
+    char_prefix(text, SUBAGENT_DESCRIPTION_CHARS)
 
 # `message.content` of a stream-json line, or None when it has none.
 fn content_of(value: @Json) -> Option<@Json>
