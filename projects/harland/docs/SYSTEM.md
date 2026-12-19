@@ -250,8 +250,12 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
 - **Delegation:** `CapGrant` copies a handle to another pid with the
   intersection of the rights, and needs GRANT. `CapDerive` narrows a handle.
   `CapRevoke` drops the caller's handle and every copy granted or seeded
-  from it, transitively, and so does the caller's exit. `CapClose` drops the
-  caller's handle alone: what a process that hands a capability on calls.
+  from it, transitively, and so does the caller's exit, except for an
+  anonymous shm object (`ShmCreate`): it lives while any table holds a
+  handle, so its holders keep their copies, mapped, after its creator
+  exits (a renderer's frame stays the Prism session's until the session
+  lets it go). `CapClose` drops the caller's handle alone: what a process
+  that hands a capability on calls.
 
 ### What a process can reach
 

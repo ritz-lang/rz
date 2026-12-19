@@ -65,6 +65,17 @@ rate lines must reach `VKGPU_MIN_FPS`; Harland wakes a sleeper only on its
 stops the renderer, and the tile closes with it: rzsh writes `vkcube-off`
 once the renderer has gone, however it ended.
 
+The renderer's end never takes the frame from under the session: the
+shared object is anonymous, and the handle the renderer granted stays the
+session's after the renderer exits (harland docs/SYSTEM.md, Delegation).
+The session lets it go when the tile closes, so a renderer that dies with
+nobody to close its tile (`vulkan-samples cube &`, then `kill`) leaves
+its last frame up until `vkcube --off`. The stage ends the renderer every
+way it can end, Ctrl-C while it opens the device and at three points in
+the stream, `vkcube --gpu --frames N` (which passes `--frames N` on, so it
+exits by itself) and `kill` of the background job, and after each the
+session must still draw the terminal.
+
 ## In the split session: the cube's own window
 
 In the split session (`mode=prism-v2`) a terminal pane has no

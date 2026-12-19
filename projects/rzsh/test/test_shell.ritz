@@ -9,9 +9,12 @@ import ritzlib.sys {
     sys_pipe, sys_fork, sys_dup2, sys_close, sys_exit, sys_wait4,
     sys_mkdir, sys_rmdir
 }
+import ritzlib.command { Child, command }
 import src.state { ShellState, shell_state_new }
 import src.rawio { shell_pid }
-import src.common { cmd_vkcube, cmd_vkcube_off, vkcube_wants_gpu, vkcube_wants_off }
+import src.common {
+    cmd_kill, cmd_vkcube, cmd_vkcube_off, gpu_renderer_args, vkcube_wants_gpu, vkcube_wants_off,
+}
 import ritzlib.fd { fd_borrow }
 import ritzlib.errno { Errno }
 import ritzlib.fs { chmod, rmdir, unlink, write_file }
@@ -78,7 +81,63 @@ fn in_dir(dir: @String, name: StrView) -> String
     path.push_str(name)
     path
 
+# A running `sleep 30`, for `kill` to end.
+[[test_helper]]
+fn sleeper() -> Child
+    let args: [2]StrView = ["sleep", "30"]
+    match command("/bin/sleep", @args).spawn()
+        Ok(child) => child
+        Err(_) =>
+            assert false, "/bin/sleep starts"
+            unreachable("the assert stopped the test")
+
+# The exit status `child` ends with: 137 when it was killed.
+[[test_helper]]
+fn exit_status(child: @&Child) -> i32
+    match child.wait()
+        Ok(code) => code
+        Err(_) =>
+            assert false, "the child is collected"
+            -1
+
 # ----------------------------------------------------------------------------
+
+# `kill PID` ends the process: a child left asleep is gone, killed.
+[[test]]
+fn test_kill_ends_the_process_it_names() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    var child: Child = sleeper()
+    var line: String = string_from("PATH=/rzsh-no-such-dir ; kill ")
+    line.push_i64(child.pid() as i64)
+    let st: i32 = run(line.as_view())
+    let ended: i32 = exit_status(@&child)
+    assert st == 0, "kill's status"
+    assert ended == 137, "the sleeper was killed, not left to finish"
+    0
+
+[[test]]
+fn test_kill_needs_a_pid() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    assert run("PATH=/rzsh-no-such-dir ; kill") == 2, "no pid"
+    assert run("PATH=/rzsh-no-such-dir ; kill 12x") == 2, "not a pid"
+    assert run("PATH=/rzsh-no-such-dir ; kill 0") == 2, "0 is no process"
+    0
+
+# A pid with no process is reported, and the rest are still ended.
+[[test]]
+fn test_kill_of_no_such_process_fails() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    var child: Child = sleeper()
+    var line: String = string_from("PATH=/rzsh-no-such-dir ; kill 2147483646 ")
+    line.push_i64(child.pid() as i64)
+    let st: i32 = run(line.as_view())
+    let ended: i32 = exit_status(@&child)
+    assert st == 1, "one pid named no process"
+    assert ended == 137, "the other was still killed"
+    0
 
 [[test]]
 fn test_cd_changes_directory() -> i32
@@ -286,6 +345,53 @@ fn test_vkcube_gpu_closes_the_tile_when_the_renderer_fails() -> i32
     let _removed = rmdir(dir.as_view())
     assert st == 3, "the renderer's status"
     assert out_differs("\e]5465;vkcube-off\x07") == 0, "the tile is closed"
+    0
+
+# The renderer gets every argument but `--gpu`, so `vkcube --gpu --frames
+# N` draws N frames and exits on its own.
+[[test]]
+fn test_vkcube_gpu_passes_its_other_arguments_to_the_renderer() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    let dir: String = scratch_dir()
+    let fake: String = in_dir(@dir, "vulkan-samples")
+    let _written = write_file(fake.as_view(), "#!/bin/sh\necho \"renderer $*\"\n")
+    let _mode = chmod(fake.as_view(), 493)
+    var line: String = string_from("PATH=")
+    line.push_string(@dir)
+    line.push_str(" ; vkcube --frames 5 --gpu")
+    let st: i32 = run(line.as_view())
+    let _ = unlink(fake.as_view())
+    let _removed = rmdir(dir.as_view())
+    assert st == 0
+    assert out_differs("renderer cube --frames 5\n\e]5465;vkcube-off\x07") == 0
+    0
+
+# The renderer's line: its program and command, then every `vkcube`
+# argument but `--gpu`, in order.
+[[test]]
+fn test_gpu_renderer_args_drops_only_the_flag() -> i32
+    let args: [5]StrView = ["vkcube", "--frames", "--gpu", "5", "--gpu"]
+    match gpu_renderer_args(@args)
+        Some(line) =>
+            assert line.len == 4
+            assert line[0].eq("vulkan-samples"), "the program"
+            assert line[1].eq("cube"), "its command"
+            assert line[2].eq("--frames"), "the first argument kept"
+            assert line[3].eq("5"), "the second, after a --gpu"
+        None =>
+            assert false, "the line is built"
+    0
+
+# Without a pid, or with one that is not a process id, kill ends nothing.
+[[test]]
+fn test_cmd_kill_refuses_without_a_pid() -> i32
+    let bare: [1]StrView = ["kill"]
+    assert cmd_kill(@bare) == 2, "no pid"
+    let signed: [2]StrView = ["kill", "-5"]
+    assert cmd_kill(@signed) == 2, "a negative number is no pid"
+    let huge: [2]StrView = ["kill", "2147483648"]
+    assert cmd_kill(@huge) == 2, "past i32 is no pid"
     0
 
 [[test]]

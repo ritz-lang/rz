@@ -5694,6 +5694,7 @@ and `wait`s: ritz-lsp's ritz1 check, on both targets.
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `wait_any` | `fn(children: @&Vec<Child>) -> Result<Exited, Errno>` | Sleep until whichever of `children` exits first and collect it, as its `wait` would: `Exited { index, code }` (the first in the set when several have exited), that child now waited. `Err(Child)` for an empty set or a collected child (or no child of yours); Harland's `WaitAny` (0x210) takes at most 64 (`Err(Inval)`). Linux polls a pidfd per child, or, with no pidfds (before 5.3, lx), `try_wait`s the set a millisecond apart. `rz build -jN` refills a slot with it |
+| `end_process` | `fn(pid: i32) -> Result<(), Errno>` | End a process known only by its pid (a shell job, a typed pid), as `Child.kill` ends a child: SIGKILL on Linux, Harland's kill (92); its parent's `wait` collects 137. `Err(Inval)` for a pid under 1 (nothing sent: kill(2) reads those as groups), `Err(Srch)` for no process you may end (on Harland, neither your child nor in a job you hold KILL on), `Err(Perm)` on Linux for another user's. rzsh's `kill` |
 
 | Function | Signature | Description |
 |----------|-----------|-------------|

@@ -307,7 +307,7 @@ cleanup() {
         # whatever exists, and let a real cp error show.
         for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven vulkan vkcube-gpu vkcube-window m1 gpu launch edit music home-write home-read; do
             mkdir -p "$KEEP_WORK/$b"
-            for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out"; do
+            for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out" "$WORK/$b/serial.log"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
             done
         done
@@ -1381,7 +1381,9 @@ stage_vulkan() {
 # GPU draws with the session's guest tile. The tile is read out of guest
 # memory (a GL display's screendump has no surface) and must show Venus's
 # clear colour and a shaded face the session's flat rasterizer cannot draw,
-# change between frames, and stay the GPU's after the resize key.
+# change between frames, and stay the GPU's after the resize key. The
+# renderer is then ended every way it can end (Ctrl-C, `--frames N`, `kill`
+# of a background job), and after each the session must still draw.
 stage_vkcube_gpu() {
     local rc=0 out marker
     [ -f "$INITRAMFS_BIN/vulkan-samples.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/vulkan-samples.elf" >&2; return 1; }
@@ -1395,7 +1397,7 @@ stage_vkcube_gpu() {
     mkdir -p "$WORK/vkcube-gpu"
     out="$(boot vkcube-gpu "file:$WORK/vkcube-gpu/serial.log" vkcube-gpu)" || rc=1
     printf '%s\n' "$out"
-    for marker in "VKGPU DEVICE" "VKGPU SPLIT" "VKGPU SPIN turned" "VKGPU RATE" "VKGPU FRAMES" "VKGPU RESIZED" "VKGPU CLOSED"; do
+    for marker in "VKGPU DEVICE" "VKGPU SPLIT" "VKGPU SPIN turned" "VKGPU RATE" "VKGPU FRAMES" "VKGPU RESIZED" "VKGPU CLOSED" "VKGPU KILLED" "VKGPU ALIVE"; do
         if ! printf '%s\n' "$out" | grep -qF "$marker"; then
             echo "FAIL: the vkcube-gpu boot did not report '$marker' (AGAST #6359)" >&2
             rc=1

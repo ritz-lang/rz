@@ -24,7 +24,7 @@ import mm.pmm { PAGE_SIZE, pmm_get_free_pages, pmm_range_has_free }
 import mm.vmm { PTE_PRESENT, PTE_WRITABLE, PTE_USER, PTE_WRITE_THROUGH, PTE_CACHE_DISABLE, PTE_NO_EXECUTE, PTE_DEVICE, PTE_SHM, PTE_ADDR_MASK, DRV_RING_BASE, vmm_create_user_pml4, vmm_free_pml4, vmm_pte_in, vmm_nx_flag, phys_to_virt }
 import mm.shm {
     SHM_MAX_PAGES, shm_create, shm_destroy, shm_page, shm_map_count, shm_retire,
-    shm_exists, shm_set_close_on_drop, shm_is_anonymous,
+    shm_exists, shm_set_close_on_drop, shm_is_anonymous, shm_live,
 }
 import proc.waitset { shm_latch_bits }
 import driver_abi.wait { EVENT_PEER_CLOSE }
@@ -35,7 +35,7 @@ import cap.types {
 }
 import cap.table {
     CapTable, cap_table_alloc, cap_table_free_pid, cap_table_get,
-    cap_table_lookup, cap_kernel_grant,
+    cap_table_lookup, cap_kernel_grant, cap_retire_held_shm,
 }
 import cap.syscall { sys_shm_map, sys_cap_revoke, sys_cap_grant, sys_shm_create }
 
@@ -283,7 +283,8 @@ pub fn shm_map_selftest() -> i32
 # a write through B's leaf is read through A's; B's revoke leaves A's
 # mapping and the pages alone; A's revoke of the last handle unmaps and
 # frees all 256 pages; a create with no map frees its page at once. The
-# argument checks are Inval and Perm.
+# argument checks are Inval and Perm. When A exits, the copy it granted B
+# stays with B, mapped, until B lets it go.
 #
 # As in shm_map_selftest, the "processes" are the kernel's two fake pids
 # with a capability table and an isolated user PML4 each, and the test
@@ -353,7 +354,10 @@ fn shm_create_steps() -> i32
     let free_step: i32 = shm_create_free_steps(a, obj)
     if free_step != 0
         return free_step
-    shm_create_leaf_steps()
+    let leaf_step: i32 = shm_create_leaf_steps()
+    if leaf_step != 0
+        return leaf_step
+    shm_create_exit_steps()
 
 # Steps 5-10: A maps the 1 MiB and writes both ends; B, which A has given
 # nothing, cannot map it.
@@ -438,6 +442,44 @@ fn shm_create_free_steps(a: i64, obj: u64) -> i32
         return 30
     if sys_shm_create(SHM_CREATE_PID_NONE, PAGE_SIZE) != Errno.Perm as i64
         return 31
+    return 0
+
+# Steps 37-41: the creator's exit leaves the copy it granted. A makes an
+# object, maps it and grants B a handle, which B maps; A exits as
+# sys_exit_impl does, its held objects retired and then its table freed. B
+# still holds its handle and its mapping, the object is live, and B's revoke
+# of the last handle frees every page.
+fn shm_create_exit_steps() -> i32
+    let a: i64 = sys_shm_create(SHM_CREATE_PID_A, SHM_CREATE_BYTES)
+    if a < 0
+        return 37
+    let obj: u64 = shm_create_object(SHM_CREATE_PID_A, a)
+    g_create_obj = obj
+    let rights: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE
+    let b: i64 = sys_cap_grant(SHM_CREATE_PID_A, a as u64, SHM_CREATE_PID_B, rights)
+    if obj == 0 or b < 0
+        return 37
+    if sys_shm_map(SHM_CREATE_PID_A, g_create_pml4_a, a as u64, 0) < 0
+        return 38
+    let b_at: i64 = sys_shm_map(SHM_CREATE_PID_B, g_create_pml4_b, b as u64, 0)
+    if b_at < 0
+        return 38
+    cap_retire_held_shm(SHM_CREATE_PID_A)
+    cap_table_free_pid(SHM_CREATE_PID_A)
+    if shm_create_object(SHM_CREATE_PID_B, b) != obj
+        return 39
+    if not shm_live(obj) or shm_map_count(obj) != 1
+        return 40
+    if vmm_pte_in(g_create_pml4_b, b_at as u64) == 0
+        return 40
+    let free: u64 = pmm_get_free_pages()
+    if sys_cap_revoke(SHM_CREATE_PID_B, b as u64) != 0 or shm_exists(obj)
+        return 41
+    if pmm_get_free_pages() != free + SHM_CREATE_PAGES
+        return 41
+    if vmm_pte_in(g_create_pml4_b, b_at as u64) != 0
+        return 41
+    g_create_obj = 0
     return 0
 
 # 0 on pass, else the number of the step that failed (an i32 for the boot

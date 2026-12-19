@@ -99,9 +99,14 @@ the square's top-left and bottom-right pixels, and the two must agree), and
 the session's own
 `prism: guest tile ... fps` lines must show at least VKGPU_MIN_FPS. After
 the resize key the stacked tile must still show the GPU's cube, and after
-`Ctrl-C` stops the renderer the tile must close. Prints `VKGPU DEVICE`,
-`VKGPU SPLIT`, `VKGPU SPIN`, `VKGPU RATE`, `VKGPU FRAMES`, `VKGPU RESIZED`,
-`VKGPU CLOSED` and `PASS`.
+`Ctrl-C` stops the renderer the tile must close. The renderer then runs
+again once per way it can end (VKGPU_ENDS): Ctrl-C while it opens the
+device and at three points in the stream, `--frames N`, and `kill` of it
+as a background job, whose tile keeps its last frame until `vkcube --off`.
+After each the session must still draw: an `echo` comes back under a fresh
+prompt. Prints `VKGPU DEVICE`, `VKGPU SPLIT`, `VKGPU SPIN`, `VKGPU RATE`,
+`VKGPU FRAMES`, `VKGPU RESIZED`, a `VKGPU CLOSED` per end, `VKGPU KILLED`,
+`VKGPU ALIVE` and `PASS`.
 
 `--vulkan-sweep` runs the GPU scenario instead, on a machine with a Venus
 virtio-gpu (test_prism_boot.sh's vulkan stage): after the login,
@@ -577,6 +582,42 @@ VKGPU_MIN_FPS = 45.0
 VKGPU_RATE_LINE = re.compile(
     r"prism: guest tile ([0-9.]+) fps, worst gap ([0-9.]+) ms, renderer ([0-9.]+) ms, "
     r"show ([0-9.]+) ms a frame")
+# After the first close the renderer runs again once per way it can end:
+# Ctrl-C while it opens the Venus device (that long after Enter) and that
+# long after its first frame is on the screen; `--frames N`, after which it
+# exits by itself; and as a background job that `kill` ends, whose tile
+# keeps its last frame until `vkcube --off`. After each, the session must
+# still draw: the `echo` after it must come back.
+VKGPU_ENDS = (
+    ("interrupt", "opening", 0.1),
+    ("interrupt", "shown", 0.0),
+    ("interrupt", "shown", 0.3),
+    ("interrupt", "shown", 2.0),
+    ("frames",),
+    ("kill",),
+)
+VKGPU_FRAMES = 90
+VKGPU_FRAMES_LINE = f"vkcube: {VKGPU_FRAMES} frames"
+VKGPU_JOB = "vulkan-samples cube &"
+VKGPU_JOB_NOTICE = re.compile(r"\[\d+\] (\d+)$")
+VKCUBE_OFF_LINE = "vkcube --off"
+VKGPU_ALIVE = "echo vkalive"
+VKGPU_ALIVE_MARK = "vkalive"
+
+
+def vkgpu_end_name(end: tuple | None) -> str:
+    """How the renderer ended, for a VKGPU CLOSED line or a failure."""
+    if end is None:
+        return "with its renderer (Ctrl-C after the resize)"
+    if end[0] == "frames":
+        return f"with its renderer (--frames {VKGPU_FRAMES}, a normal exit)"
+    if end[0] == "kill":
+        return "by `vkcube --off` after `kill` ended the renderer's job"
+    if end[1] == "opening":
+        return f"with its renderer (Ctrl-C {end[2]:.1f} s after Enter, opening the device)"
+    return f"with its renderer (Ctrl-C {end[2]:.1f} s into the stream)"
+
+
 # The blue of a stamped corner: the clear colour's, plus the frame number
 # mod 4 (vulkan-samples cube_run stamp_frame).
 VKGPU_STAMPS = range(VKGPU_CLEAR[2], VKGPU_CLEAR[2] + 4)
@@ -3660,6 +3701,11 @@ def watch(args: argparse.Namespace) -> int:
     vk_spin_at = 0.0
     vk_spin_sig = 0
     vk_frames = vk_torn = vk_blank = vk_host = 0
+    vk_cycle = 0
+    vk_echoes = 0
+    vk_end: tuple | None = None
+    vk_alive_pane = "single"
+    vk_job_pid: int | None = None
     vnc: vnc_screen.VncScreen | None = None
     # The pointer trail check: only a machine with a tablet moves a pointer.
     has_tablet = any("virtio-tablet-pci" in a for a in args.qemu)
@@ -5265,17 +5311,147 @@ def watch(args: argparse.Namespace) -> int:
                 whole = content_rect(pane_rect("single", 0, width, height))
                 tile = gpu_tile(rgb, width, whole)
                 single = decode_pane(width, height, rgb, face, "single", 0)
-                if not gpu_drawn(tile) and terminal_ready(single):
-                    save(shots, "vkgpu-closed", shot, note)
-                    print("VKGPU CLOSED with its renderer")
-                    print("PASS")
-                    rc = 0
-                    why = "pass"
-                    break
+                done = vk_end is None or vk_end[0] != "frames" or any(
+                    VKGPU_FRAMES_LINE in line for line in single)
+                if not gpu_drawn(tile) and terminal_ready(single) and done:
+                    save(shots, f"vkgpu-closed-{vk_cycle}", shot, note)
+                    print(f"VKGPU CLOSED {vkgpu_end_name(vk_end)}")
+                    vk_alive_pane = "single"
+                    vk_echoes += 1
+                    fbcon_screen.send_keys(
+                        qmp, fbcon_screen.parse_keys(typed_line(f"{VKGPU_ALIVE}{vk_echoes}")))
+                    phase_at = time.monotonic()
+                    phase = "vkgpu-alive"
+                    continue
                 if time.monotonic() - phase_at >= VKGPU_TIMEOUT_S:
-                    save(shots, "vkgpu-closed", shot, note)
-                    why = (f"the tile stayed up {VKGPU_TIMEOUT_S:.0f} s after Ctrl-C stopped "
-                           f"the renderer (clear {tile[0]}, colours {tile[1]})")
+                    save(shots, f"vkgpu-closed-{vk_cycle}", shot, note)
+                    why = (f"the tile stayed up {VKGPU_TIMEOUT_S:.0f} s after "
+                           f"{vkgpu_end_name(vk_end)} (clear {tile[0]}, colours {tile[1]}, "
+                           f"renderer's frame count shown: {done})")
+                    break
+                time.sleep(0.1)
+                continue
+            if phase == "vkgpu-alive":
+                # The session still draws the terminal: the echo comes back
+                # under a fresh prompt.
+                shown_lines = decode_pane(width, height, rgb, face, vk_alive_pane, 0)
+                if (has_line(shown_lines, f"{VKGPU_ALIVE_MARK}{vk_echoes}")
+                        and last_line_is(shown_lines, "rzsh>")):
+                    save(shots, f"vkgpu-alive-{vk_echoes}", shot, note)
+                    if vk_alive_pane == "columns":
+                        # The killed renderer's tile is still up: the shell closes it.
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(VKCUBE_OFF_LINE)))
+                        vk_alive_pane = "single"
+                        phase_at = time.monotonic()
+                        phase = "vkgpu-closed"
+                        continue
+                    if vk_cycle >= len(VKGPU_ENDS):
+                        print(f"VKGPU ALIVE after {vk_cycle + 1} closes, {vk_echoes + 1} echoes")
+                        print("PASS")
+                        rc = 0
+                        why = "pass"
+                        break
+                    vk_end = VKGPU_ENDS[vk_cycle]
+                    vk_cycle += 1
+                    if vk_end[0] == "frames":
+                        line = f"{VKGPU} --frames {VKGPU_FRAMES}"
+                        phase = "vkgpu-closed"
+                    elif vk_end[0] == "kill":
+                        line = VKGPU_JOB
+                        phase = "vkgpu-job"
+                    elif vk_end[1] == "opening":
+                        line = VKGPU
+                        phase = "vkgpu-interrupt"
+                    else:
+                        line = VKGPU
+                        phase = "vkgpu-reopen"
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(line)))
+                    if vk_end[0] == "interrupt" and vk_end[1] == "opening":
+                        vk_spin_at = time.monotonic()
+                    phase_at = time.monotonic()
+                    continue
+                if time.monotonic() - phase_at >= VKGPU_TIMEOUT_S:
+                    save(shots, f"vkgpu-alive-{vk_echoes}", shot, note)
+                    shown = " | ".join(line.strip() for line in shown_lines[-4:] if line.strip())
+                    why = (f"the session did not draw `{VKGPU_ALIVE}{vk_echoes}`'s echo within "
+                           f"{VKGPU_TIMEOUT_S:.0f} s after {vkgpu_end_name(vk_end)}; "
+                           f"the screen ends {shown}")
+                    break
+                time.sleep(0.1)
+                continue
+            if phase == "vkgpu-reopen":
+                tile = gpu_tile(rgb, width, content_rect(pane_rect("columns", 1, width, height)))
+                if gpu_drawn(tile):
+                    vk_spin_at = time.monotonic()
+                    phase_at = time.monotonic()
+                    phase = "vkgpu-interrupt"
+                    continue
+                if time.monotonic() - phase_at >= VKGPU_TIMEOUT_S:
+                    save(shots, f"vkgpu-reopen-{vk_cycle}", shot, note)
+                    why = (f"`{VKGPU}` run {vk_cycle + 1} showed no GPU cube within "
+                           f"{VKGPU_TIMEOUT_S:.0f} s (clear {tile[0]}, colours {tile[1]})")
+                    break
+                time.sleep(0.05)
+                continue
+            if phase == "vkgpu-interrupt":
+                if time.monotonic() - vk_spin_at >= vk_end[2]:
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CTRL_C))
+                    phase_at = time.monotonic()
+                    phase = "vkgpu-closed"
+                    continue
+                time.sleep(0.02)
+                continue
+            if phase == "vkgpu-job":
+                # The renderer runs as a background job: its pid is on the
+                # job notice, and the tile is its own once it shows a frame.
+                if vk_job_pid is None:
+                    for pane, index in (("single", 0), ("columns", 0)):
+                        for shown_line in decode_pane(width, height, rgb, face, pane, index):
+                            m = VKGPU_JOB_NOTICE.match(shown_line.strip())
+                            if m:
+                                vk_job_pid = int(m.group(1))
+                tile = gpu_tile(rgb, width, content_rect(pane_rect("columns", 1, width, height)))
+                if vk_job_pid is not None and gpu_drawn(tile):
+                    save(shots, "vkgpu-job", shot, note)
+                    fbcon_screen.send_keys(
+                        qmp, fbcon_screen.parse_keys(typed_line(f"kill {vk_job_pid}")))
+                    phase_at = time.monotonic()
+                    phase = "vkgpu-killed"
+                    continue
+                if time.monotonic() - phase_at >= VKGPU_TIMEOUT_S:
+                    save(shots, "vkgpu-job", shot, note)
+                    why = (f"`{VKGPU_JOB}` showed no job pid ({vk_job_pid}) or no GPU cube "
+                           f"within {VKGPU_TIMEOUT_S:.0f} s (clear {tile[0]}, colours {tile[1]})")
+                    break
+                time.sleep(0.1)
+                continue
+            if phase == "vkgpu-killed":
+                # Nothing closes a killed job's tile: it keeps the last frame,
+                # and the terminal beside it its prompt.
+                left = decode_pane(width, height, rgb, face, "columns", 0)
+                tile = gpu_tile(rgb, width, content_rect(pane_rect("columns", 1, width, height)))
+                # The job's own lines may land after the prompt, so the
+                # typed command can start a line of its own.
+                killed = any(line.strip().endswith(f"kill {vk_job_pid}") for line in left)
+                if killed and last_line_is(left, "rzsh>"):
+                    if not gpu_drawn(tile):
+                        save(shots, "vkgpu-killed", shot, note)
+                        why = "the killed renderer's tile lost its last frame before it was closed"
+                        break
+                    save(shots, "vkgpu-killed", shot, note)
+                    print(f"VKGPU KILLED pid {vk_job_pid}, its tile holds the last frame")
+                    vk_alive_pane = "columns"
+                    vk_echoes += 1
+                    fbcon_screen.send_keys(
+                        qmp, fbcon_screen.parse_keys(typed_line(f"{VKGPU_ALIVE}{vk_echoes}")))
+                    phase_at = time.monotonic()
+                    phase = "vkgpu-alive"
+                    continue
+                if time.monotonic() - phase_at >= VKGPU_TIMEOUT_S:
+                    save(shots, "vkgpu-killed", shot, note)
+                    shown = " | ".join(line.strip() for line in left[-4:] if line.strip())
+                    why = (f"`kill {vk_job_pid}` gave no prompt back within "
+                           f"{VKGPU_TIMEOUT_S:.0f} s; the terminal ends {shown}")
                     break
                 time.sleep(0.1)
                 continue
