@@ -3604,7 +3604,10 @@ Harland's ring-1 device calls. `drv_mmio_map` maps a granted MMIO window.
 record into the caller. `drv_notify_wait` posts up to eight 16-byte notes,
 then waits on the driver's IRQ. `queue_grant` lends another process one
 queue pair of the device the caller owns: up to eight of its DMA runs,
-mapped at the same VAs, and the doorbell window. The sizes are the ones
+mapped at the same VAs, and the doorbell window. `vf_grant` gives another
+process one SR-IOV virtual function of that device: the kernel puts the
+VF's IRQ and register window in the target's table and returns those
+handles as a `VfGrant`. The sizes are the ones
 `driver_abi/test/test_layout.ritz` pins. A request the kernel would reject
 is `Err(Inval)` or `Err(NoMem)` before the call.
 
@@ -3645,6 +3648,11 @@ fn lend_queue(target: u32, irq: u64, doorbells: u64, rx: u64, tx: u64) -> i32
     match queue_grant(target, irq, doorbells, @runs)
         Ok(_) => 0
         Err(_) => 1
+
+fn give_vf(target: u32, irq: u64) -> u64
+    match vf_grant(target, irq, 0)
+        Ok(g) => g.regs_len
+        Err(_) => 0
 ```
 
 | Function | Signature | Description |
@@ -3653,6 +3661,7 @@ fn lend_queue(target: u32, irq: u64, doorbells: u64, rx: u64, tx: u64) -> i32
 | `drv_dma_alloc` | `fn(u64, u64, [u8]) -> Result<u64, Errno>` | One zeroed run for the IRQ, of the given size. The buffer holds one 16-byte record. Ok is the user VA. `Err(Inval)` for a size of 0 or a short buffer, `Err(NoMem)` above 4 MiB or when no run is free, `Err(Perm)` without the IRQ handle |
 | `drv_notify_wait` | `fn<N>(u64, [u8], [N]) -> Result<i64, Errno>` | Post the notes, then wait. The request is 40 bytes and each note is 16, at most 8. Ok is 0 for the IRQ, 1 at the deadline, 2 when events were copied. `Err(Inval)` for a short request, a note of another size, or a longer list. `Err(Perm)` without the IRQ handle or when a note names no shared object this process holds |
 | `queue_grant` | `fn(u32, u64, u64, [u64]) -> Result<u64, Errno>` | Lend the target pid one queue pair: the IRQ handle, the doorbell window's MMIO handle and the VAs of 1 to 8 of the caller's DMA runs. Ok is the target's VA of the doorbell window's first page. `Err(Inval)` for no runs or more than 8, a VA that does not start a run, or a window with the MSI-X table or queue registers; `Err(Perm)` when the caller does not own the IRQ or hold the window, or the target holds no QUEUE with ASSIGN; `Err(Srch)` for no such process; `Err(Busy)` when the target has DMA or a queue; `Err(NoMem)` when the share table or a page table is full |
+| `vf_grant` | `fn(u32, u64, u32) -> Result<VfGrant, Errno>` | Give the target pid VF `n` of the device whose IRQ handle is given. Ok is the target's packed IRQ and MMIO handles and the register window's length. `Err(Perm)` when the caller does not own the IRQ, or the target is init or holds no VF with ASSIGN; `Err(Inval)` for no such VF; `Err(Srch)` for no such process; `Err(Exist)` when the target has a VF; `Err(Busy)` when the VF is taken; `Err(Io)` when a reset of the VF failed; `Err(NoMem)` when the target's table is full |
 
 ### frame
 
@@ -4066,6 +4075,7 @@ fn read_seed() -> i32
 |----------|-----------|-------------|
 | `getrandom` | `fn(buf: Span<u8>) -> Result<u64, Errno>` | Fill `buf` from the OS CSPRNG; `Ok(bytes)`, or `Err(errno)`. Harland's `Again` means the CPU has no RDSEED/RDRAND: the kernel refuses weak bytes. A Linux short read is possible; Harland fills all of `buf` |
 | `random_fill` | `fn(buf: Span<u8>) -> Result<(), Errno>` | Fill all of `buf`, finishing a short read from the next call; `Ok(())` means every byte was written, `Err(errno)` the call that failed. Use this when a partial fill is useless, as for a key |
+| `random_nonzero_u32` | `fn() -> Result<u32, Errno>` | A u32 from the OS CSPRNG that is never 0, for seeding a generator whose zero state is stuck; a zero draw is drawn again. `Err` is `random_fill`'s |
 
 ---
 

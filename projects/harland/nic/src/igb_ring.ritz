@@ -1,0 +1,373 @@
+# The 82576's queue pair in software: one RX and one TX ring of advanced
+# descriptors and the buffer pools behind them (harland
+# docs/NETWORK_FASTPATH.md section 2)
+#
+# What the physical function (src/igb.ritz) and a virtual function
+# (src/igbvf.ritz) share, so a VF's driver links none of the PF's. Each
+# embeds an AdvRing and adds only its own registers: where the queue's
+# register block lies, its doorbells and its interrupt bits.
+#
+# A ring of 32 descriptors, 2 KiB buffers, no offloads: the ownership and
+# reclaim rules are E1000eNic's (src/e1000e.ritz header). RX slots
+# rx_next .. rx_tail are posted to the device, rx_slot naming the buffer at
+# each; rx_out marks a buffer lent to the caller. TX slots tx_clean ..
+# tx_next are submitted and not reclaimed; tx_held marks a buffer
+# tx_buffer handed out and not yet posted or returned.
+
+import driver_abi.link { ETH_HEADER_LEN }
+import nic.nic { RxFrame, TxFrame, DmaRun, MacAddr }
+import nic.e1000e { FreeBufs }
+import nic.igb_regs
+import nic.mmio { Regs }
+import ritzlib.span
+
+# ============================================================================
+# The part
+# ============================================================================
+
+# VMDq pools 0..IGB_MAX_VFS - 1 are the VFs'; the PF's is the last.
+pub const IGB_MAX_VFS: u32 = 7
+pub const IGB_MTU: u32 = 1500
+
+# True for an address a function may own: unicast and not all zero.
+pub fn mac_usable(m: MacAddr) -> bool
+    if (m[0] & 1) != 0
+        return false
+    for i in 0..6
+        if m[i] != 0
+            return true
+    false
+
+# ============================================================================
+# Descriptors and buffers
+# ============================================================================
+
+pub const IGB_RING: u32 = 32                    # FreeBufs' capacity
+pub const IGB_DESC_BYTES: u64 = 16
+pub const IGB_BUF_SIZE: u64 = 2048
+pub const IGB_RING_USABLE: u32 = IGB_RING - 1
+
+# The advanced receive descriptor (82576 section 7.1.5). Software writes
+# the read format: `pkt` the buffer's IOVA, `hdr` 0 (no header split). The
+# device writes back over it: `hdr` holds the status and errors in bits
+# 31:0 and the length in bits 47:32.
+pub struct AdvRxDesc
+    pkt: u64
+    hdr: u64
+
+pub const ADV_RXD_DD: u32 = 1 << 0
+pub const ADV_RXD_EOP: u32 = 1 << 1
+# CE, SE, SEQ, CXE, RXE: the frame is bad (Linux
+# E1000_RXDEXT_ERR_FRAME_ERR_MASK).
+pub const RXDEXT_ERR_RXE: u32 = 1 << 31
+pub const RXDEXT_ERR_FRAME: u32 = 0x97000000
+const RXD_STATUS_MASK: u64 = 0xFFFFFFFF
+const RXD_LENGTH_SHIFT: u64 = 32
+const RXD_LENGTH_MASK: u64 = 0xFFFF
+
+fn rx_status(d: AdvRxDesc) -> u32
+    (d.hdr & RXD_STATUS_MASK) as u32
+
+fn rx_length(d: AdvRxDesc) -> u64
+    (d.hdr >> RXD_LENGTH_SHIFT) & RXD_LENGTH_MASK
+
+# The advanced transmit data descriptor (82576 section 7.2.2.3). The device
+# writes DD into bit 0 of `olinfo_status`.
+pub struct AdvTxDesc
+    addr: u64
+    cmd_type_len: u32
+    olinfo_status: u32
+
+pub const TXD_DTYP_DATA: u32 = 0x00300000
+pub const TXD_DCMD_EOP: u32 = 1 << 24
+pub const TXD_DCMD_IFCS: u32 = 1 << 25
+pub const TXD_DCMD_RS: u32 = 1 << 27
+pub const TXD_DCMD_DEXT: u32 = 1 << 29
+pub const TXD_PAYLEN_SHIFT: u32 = 14
+pub const ADV_TXD_DD: u32 = 1 << 0
+pub const TXD_CMD: u32 = TXD_DTYP_DATA | TXD_DCMD_EOP | TXD_DCMD_IFCS | TXD_DCMD_RS | TXD_DCMD_DEXT
+
+# SRRCTL for both functions: advanced one-buffer descriptors, IGB_BUF_SIZE
+# buffers.
+pub const SRRCTL_VALUE: u32 = SRRCTL_DESCTYPE_ADV_ONEBUF | SRRCTL_BSIZEPKT_2K
+
+pub fn igb_ring_bytes() -> u64
+    (IGB_RING as u64) * IGB_DESC_BYTES
+
+pub fn igb_pool_bytes() -> u64
+    (IGB_RING as u64) * IGB_BUF_SIZE
+
+# The four runs netd allocates: each ring (igb_ring_bytes) and each pool
+# (igb_pool_bytes).
+pub struct IgbDma
+    rx_ring: DmaRun
+    tx_ring: DmaRun
+    rx_pool: DmaRun
+    tx_pool: DmaRun
+
+fn buf_iova(run: DmaRun, b: u32) -> u64
+    run.iova + (b as u64) * IGB_BUF_SIZE
+
+fn buf(run: DmaRun, b: u32) -> [u8]
+    span_from_ptr<u8>((run.virt + (b as u64) * IGB_BUF_SIZE) as *u8, IGB_BUF_SIZE as i64)
+
+fn next_slot(s: u32) -> u32
+    (s + 1) % IGB_RING
+
+# ============================================================================
+# The queue's registers
+# ============================================================================
+
+# Where one queue's RX and TX register blocks lie in a function's window,
+# each laid out as igb_regs' QREG_* offsets say.
+pub struct QueueBlocks
+    rx: u32
+    tx: u32
+
+# The tails a kick writes: each Some when there is work since the last.
+pub struct Doorbells
+    rdt: Option<u32>
+    tdt: Option<u32>
+
+# Point the queue at `dma`'s rings: base, length, SRRCTL, head and tail
+# zero. Neither queue is enabled here.
+pub fn program_rings<R: Regs>(regs: @&R, q: QueueBlocks, dma: IgbDma)
+    program_ring(regs, q.rx, dma.rx_ring)
+    regs.wr(q.rx + QREG_SRRCTL, SRRCTL_VALUE)
+    program_ring(regs, q.tx, dma.tx_ring)
+
+fn program_ring<R: Regs>(regs: @&R, block: u32, ring: DmaRun)
+    regs.wr(block + QREG_BAL, (ring.iova & 0xFFFFFFFF) as u32)
+    regs.wr(block + QREG_BAH, (ring.iova >> 32) as u32)
+    regs.wr(block + QREG_LEN, igb_ring_bytes() as u32)
+    regs.wr(block + QREG_HEAD, 0)
+    regs.wr(block + QREG_TAIL, 0)
+
+# Write the tails `d` names, after a fence so the descriptors they cover
+# are in memory first. Nothing is written when neither is due.
+pub fn ring_doorbells<R: Regs>(regs: @&R, q: QueueBlocks, d: Doorbells)
+    if d.rdt.is_none() and d.tdt.is_none()
+        return
+    fence()
+    match d.rdt
+        Some(t) => regs.wr(q.rx + QREG_TAIL, t)
+        None => pass
+    match d.tdt
+        Some(t) => regs.wr(q.tx + QREG_TAIL, t)
+        None => pass
+
+# ============================================================================
+# The ring
+# ============================================================================
+
+pub struct AdvRing
+    rx_desc: [AdvRxDesc]
+    tx_desc: [AdvTxDesc]
+    rx_pool: DmaRun
+    tx_pool: DmaRun
+    rx_slot: [32]u32                 # IGB_RING
+    rx_next: u32
+    rx_tail: u32
+    rx_free: FreeBufs
+    rx_out: [32]bool
+    tx_slot: [32]u32
+    tx_next: u32
+    tx_clean: u32
+    tx_spare: FreeBufs
+    tx_held: [32]bool
+    tx_busy: u32                     # held + submitted, at most IGB_RING_USABLE
+    # A buffer was posted or a frame submitted since the last doorbell.
+    rx_due: bool
+    tx_due: bool
+    rx_dropped: u64
+    tx_refused: u64
+
+impl AdvRing
+    # Lay the rings and pools over `dma`, every buffer free, then post every
+    # RX slot the ring can hold. The device sees them at the first doorbell.
+    pub fn layout(self: @&AdvRing, dma: IgbDma)
+        self.rx_desc = span_from_ptr<AdvRxDesc>(dma.rx_ring.virt as *AdvRxDesc, IGB_RING as i64)
+        self.tx_desc = span_from_ptr<AdvTxDesc>(dma.tx_ring.virt as *AdvTxDesc, IGB_RING as i64)
+        self.rx_pool = dma.rx_pool
+        self.tx_pool = dma.tx_pool
+        self.rx_next = 0
+        self.rx_tail = 0
+        self.tx_next = 0
+        self.tx_clean = 0
+        self.tx_busy = 0
+        self.rx_free.count = 0
+        self.tx_spare.count = 0
+        self.rx_due = false
+        self.tx_due = false
+        self.rx_dropped = 0
+        self.tx_refused = 0
+        # Pushed high to low, so buffer 0 comes off first.
+        var b: u32 = IGB_RING
+        while b > 0
+            b = b - 1
+            self.rx_out[b] = false
+            self.tx_held[b] = false
+            self.rx_free.push(b)
+            self.tx_spare.push(b)
+        for s in 0..IGB_RING
+            self.rx_desc[s as i64] = AdvRxDesc { pkt: 0, hdr: 0 }
+            self.tx_desc[s as i64] = AdvTxDesc { addr: 0, cmd_type_len: 0, olinfo_status: 0 }
+        self.rx_refill()
+
+    # Frames dropped on receive: with errors, without EOP, empty or past
+    # the buffer.
+    pub fn rx_dropped(self: @AdvRing) -> u64
+        self.rx_dropped
+
+    # Frames tx_burst sent back unsent: not at their buffer's start, a runt
+    # or past the buffer.
+    pub fn tx_refused(self: @AdvRing) -> u64
+        self.tx_refused
+
+    # Queue.rx_burst.
+    pub fn rx_burst(self: @&AdvRing, frames: [RxFrame]) -> i64
+        fence()
+        for i in 0..frames.len
+            match self.rx_one()
+                Some(f) => frames[i] = f
+                None => return i
+        frames.len
+
+    # Queue.rx_release.
+    pub fn rx_release(self: @&AdvRing, frames: [RxFrame])
+        for f in frames
+            self.rx_give_back(f)
+
+    # Queue.tx_buffer.
+    pub fn tx_buffer(self: @&AdvRing) -> Option<TxFrame>
+        fence()
+        self.tx_reclaim()
+        if self.tx_busy >= IGB_RING_USABLE
+            return None
+        let b: u32 = self.tx_spare.pop()?
+        self.tx_held[b] = true
+        self.tx_busy = self.tx_busy + 1
+        Some(TxFrame {
+            bytes: buf(self.tx_pool, b),
+            token: b,
+            csum_start: 0,
+            csum_off: 0,
+            gso_size: 0,
+            hdr_len: 0
+        })
+
+    # Queue.tx_free.
+    pub fn tx_free(self: @&AdvRing) -> i64
+        fence()
+        self.tx_reclaim()
+        if self.tx_busy >= IGB_RING_USABLE
+            return 0
+        (IGB_RING_USABLE - self.tx_busy) as i64
+
+    # Queue.tx_return.
+    pub fn tx_return(self: @&AdvRing, frame: TxFrame)
+        if frame.token < IGB_RING and self.tx_held[frame.token]
+            self.tx_give_back(frame.token)
+
+    # Queue.tx_burst.
+    pub fn tx_burst(self: @&AdvRing, frames: [TxFrame])
+        for f in frames
+            self.tx_post(f)
+
+    # The tails to write for what was posted and submitted since the last
+    # call; each is reported once.
+    pub fn take_doorbells(self: @&AdvRing) -> Doorbells
+        var d = Doorbells { rdt: None, tdt: None }
+        if self.rx_due
+            self.rx_due = false
+            d.rdt = Some(self.rx_tail)
+        if self.tx_due
+            self.tx_due = false
+            d.tdt = Some(self.tx_next)
+        d
+
+    fn rx_refill(self: @&AdvRing)
+        while next_slot(self.rx_tail) != self.rx_next
+            let b: u32 = match self.rx_free.pop()
+                Some(x) => x
+                None => return
+            let s: u32 = self.rx_tail
+            self.rx_slot[s] = b
+            self.rx_desc[s as i64] = AdvRxDesc { pkt: buf_iova(self.rx_pool, b), hdr: 0 }
+            self.rx_tail = next_slot(s)
+            self.rx_due = true
+
+    fn tx_reclaim(self: @&AdvRing)
+        while self.tx_clean != self.tx_next
+            let s: u32 = self.tx_clean
+            if (self.tx_desc[s as i64].olinfo_status & ADV_TXD_DD) == 0
+                return
+            self.tx_desc[s as i64].olinfo_status = 0
+            self.tx_spare.push(self.tx_slot[s])
+            self.tx_busy = self.tx_busy - 1
+            self.tx_clean = next_slot(s)
+
+    # The frame at rx_next once the device has set DD, in place; a frame
+    # with errors, without EOP, empty or past the buffer is counted and its
+    # buffer reposted. The caller has fenced.
+    fn rx_one(self: @&AdvRing) -> Option<RxFrame>
+        while self.rx_next != self.rx_tail
+            let s: u32 = self.rx_next
+            let d: AdvRxDesc = self.rx_desc[s as i64]
+            if (rx_status(d) & ADV_RXD_DD) == 0
+                return None
+            # DD is read before the rest of the descriptor and the buffer.
+            fence()
+            let wb: AdvRxDesc = self.rx_desc[s as i64]
+            let status: u32 = rx_status(wb)
+            let len: u64 = rx_length(wb)
+            self.rx_next = next_slot(s)
+            let b: u32 = self.rx_slot[s]
+            let whole: bool = (status & ADV_RXD_EOP) != 0 and (status & RXDEXT_ERR_FRAME) == 0
+            if not whole or len == 0 or len > IGB_BUF_SIZE
+                self.rx_dropped = self.rx_dropped + 1
+                self.rx_free.push(b)
+                self.rx_refill()
+                continue
+            self.rx_out[b] = true
+            let bytes: [u8] = buf(self.rx_pool, b)
+            return Some(RxFrame { bytes: bytes[0..len as i64], token: b, csum_ok: false })
+        None
+
+    fn rx_give_back(self: @&AdvRing, f: RxFrame)
+        if f.token >= IGB_RING or not self.rx_out[f.token]
+            return
+        self.rx_out[f.token] = false
+        self.rx_free.push(f.token)
+        self.rx_refill()
+
+    fn tx_give_back(self: @&AdvRing, b: u32)
+        self.tx_held[b] = false
+        self.tx_spare.push(b)
+        self.tx_busy = self.tx_busy - 1
+
+    # The data descriptor at tx_next: EOP, IFCS, RS, the frame's length and
+    # PAYLEN. The device pads a short frame (the PF's TCTL.PSP, which the VF
+    # shares). A frame not at its buffer's start, a runt or one past the
+    # buffer goes back unsent.
+    fn tx_post(self: @&AdvRing, f: TxFrame)
+        if f.token >= IGB_RING or not self.tx_held[f.token]
+            return
+        let b: u32 = f.token
+        let len: i64 = f.bytes.len
+        let start: u64 = buf(self.tx_pool, b).ptr as u64
+        let runt: bool = len < ETH_HEADER_LEN as i64
+        if f.bytes.ptr as u64 != start or runt or len as u64 > IGB_BUF_SIZE
+            self.tx_refused = self.tx_refused + 1
+            self.tx_give_back(b)
+            return
+        self.tx_held[b] = false
+        let s: u32 = self.tx_next
+        self.tx_slot[s] = b
+        self.tx_desc[s as i64] = AdvTxDesc {
+            addr: buf_iova(self.tx_pool, b),
+            cmd_type_len: (len as u32) | TXD_CMD,
+            olinfo_status: (len as u32) << TXD_PAYLEN_SHIFT
+        }
+        self.tx_next = next_slot(s)
+        self.tx_due = true

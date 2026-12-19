@@ -15,11 +15,14 @@
 #     function, in a DMA domain of its own (VF n is the device's pool n,
 #     and none of its DMA reaches the PF's or another VF's memory), with
 #     its MSI-X table's three entries on a vector of its own (the IRTE is
-#     bound to the VF's requester), masked. A PF whose VFs did not come up
-#     is still handed over, with none.
+#     bound to the VF's requester), masked, and its BAR0 one CAP_TYPE_MMIO
+#     window of its own, mapped for the kernel too (igb_vf). A PF whose
+#     VFs did not come up is still handed over, with none.
 #   igb_reset: the quiesce on netd's death (syscall/runtime/driver.ritz
 #     quiesce_device): every cause masked, GIO master disabled and
 #     STATUS.GIO_MASTER_EN read clear, then CTRL.RST, read self-cleared.
+#   A VF's own quiesce, when the process given it (VfGrant) goes, is
+#     drivers/igb_vf.ritz.
 
 import klog { klog, klog_dec, klog_hex, klog_hex_width }
 import io { cpu_pause }
@@ -82,6 +85,27 @@ const SRIOV_VF_READY_US: u64 = 100000
 var igb_msix_info: MsixInfo
 # The VFs' MSI-X tables (msix_probe fills one per VF; at most IGB_MAX_VFS).
 var igb_vf_msix: [7]MsixInfo
+
+# One VF the probe brought up: what net/ring1.ritz needs to make it a
+# device of its own.
+pub struct IgbVfRecord
+    sid: u32                         # its requester
+    dom: u32                         # its private DMA domain
+    vector: u8                       # the vector its MSI-X entries 0-2 raise
+    window: u64                      # its BAR0 registers: a CAP_TYPE_MMIO window
+    regs_len: u64                    # BAR0's length in bytes
+    regs: u64                        # the kernel's VA of BAR0 (igb_vf_reset)
+    msix_table: u64                  # the kernel's VA of its MSI-X entry 0
+
+# The VFs up, counted from VF 0 (at most IGB_MAX_VFS).
+var igb_vfs: [7]IgbVfRecord
+var igb_vf_count: u16 = 0
+
+# VF `n`, if the probe brought it up.
+pub fn igb_vf(n: u16) -> Option<IgbVfRecord>
+    if n >= igb_vf_count
+        return None
+    Some(igb_vfs[n as i32])
 
 fn rd(regs: u64, off: u64) -> u32
     volatile_load((regs + off) as *u32)
@@ -156,39 +180,54 @@ fn vf_bar_set(vf: *PciDevice, index: u16, bar: @VfBar, n: u16)
     vf.bar_is_io[i] = 0
     vf.bar_is_64bit[i] = if bar.is64 then 1 else 0
 
+fn vf_down(n: u16, why: StrView) -> Option<IgbVfRecord>
+    klog("[igb] VF ")
+    klog_dec(n as i64)
+    klog(": ")
+    klog(why)
+    klog("\n")
+    None
+
 # VF `n` (recorded as `vf`, its MSI-X table probed into `info`): its own
-# DMA domain, and its MSI-X entries 0-2 on a vector of its own, masked
-# until its driver unmasks them. Logs
+# DMA domain, its MSI-X entries 0-2 on a vector of its own, masked until
+# its driver unmasks them, and its BAR0 (which holds no MSI-X table: that
+# is BAR3) mapped for the kernel and recorded as a window under its own
+# requester. Logs
 #   [igb] VF <n> at <bb:dd.f>: DMA domain <dom>, MSI-X vector <v>
-# False, logged, when either is missing.
-fn igb_vf_up(vf: *PciDevice, info: *MsixInfo, n: u16, rid: u16) -> bool
+# None, logged, when any of them is missing.
+fn igb_vf_up(vf: *PciDevice, info: *MsixInfo, n: u16, rid: u16) -> Option<IgbVfRecord>
     let dom: u32 = match nic_private_domain(vf)
         Some(d) => d
-        None =>
-            klog("[igb] VF ")
-            klog_dec(n as i64)
-            klog(": no private DMA domain\n")
-            return false
+        None => return vf_down(n, "no private DMA domain")
     if msix_probe(vf, info) != 0 or info.table_size < NIC_MSIX_ENTRIES
-        klog("[igb] VF ")
-        klog_dec(n as i64)
-        klog(": no MSI-X table of 3 entries\n")
-        return false
+        return vf_down(n, "no MSI-X table of 3 entries")
     let vector: u8 = msix_vector_alloc()
     if vector == 0 or msix_enable(info) != 0
-        klog("[igb] VF ")
-        klog_dec(n as i64)
-        klog(": no vector or the MSI-X table did not map\n")
-        return false
+        return vf_down(n, "no vector or the MSI-X table did not map")
     let bsp: u32 = lapic_id()
     for e in 0..NIC_MSIX_ENTRIES
         if msix_set_entry_to(info, e, vector, bsp) != 0
             msix_mask_entries(info.table_virt, NIC_MSIX_ENTRIES as u32)
-            klog("[igb] VF ")
-            klog_dec(n as i64)
-            klog(": an MSI-X entry was not set\n")
-            return false
+            return vf_down(n, "an MSI-X entry was not set")
     msix_mask_entries(info.table_virt, NIC_MSIX_ENTRIES as u32)
+    let bar0: u64 = vf.bar[IGB_VF_BAR_REGS as i32]
+    let len: u64 = vf.bar_size[IGB_VF_BAR_REGS as i32]
+    if bar0 == 0 or len == 0
+        return vf_down(n, "no BAR0")
+    let regs: u64 = vmm_map_mmio(bar0, len)
+    if regs == 0
+        return vf_down(n, "BAR0 did not map")
+    let sid: u32 = pci_dev_sid(vf)
+    let guard: MsixRanges = msix_ranges(vf)
+    let added = vio_window_add(bar0, len, 0, guard.table, guard.pba, phys_range(bar0, len), sid)
+    let window: u64 = match added
+        Some(id) => id
+        None => return vf_down(n, "BAR0 could not be recorded as a window")
+    match vio_window_find(window)
+        Some(w) =>
+            if vio_window_guarded(w)
+                return vf_down(n, "BAR0 holds the MSI-X table or PBA")
+        None => return vf_down(n, "BAR0 could not be recorded as a window")
     klog("[igb] VF ")
     klog_dec(n as i64)
     klog(" at ")
@@ -198,7 +237,10 @@ fn igb_vf_up(vf: *PciDevice, info: *MsixInfo, n: u16, rid: u16) -> bool
     klog(", MSI-X vector ")
     klog_dec(vector as i64)
     klog("\n")
-    true
+    Some(IgbVfRecord {
+        sid: sid, dom: dom, vector: vector, window: window, regs_len: len, regs: regs,
+        msix_table: info.table_virt,
+    })
 
 # Enable IGB_BOOT_VFS VFs on the PF `pf` and bring each up (igb_vf_up).
 # Logs
@@ -258,8 +300,11 @@ fn igb_sriov_up(pf: *PciDevice) -> u16
                 return up
         vf_bar_set(vf, IGB_VF_BAR_REGS, @regs, up)
         vf_bar_set(vf, IGB_VF_BAR_MSIX, @msix, up)
-        if not igb_vf_up(vf, @igb_vf_msix[up as i32], up, rid)
-            return up
+        match igb_vf_up(vf, @igb_vf_msix[up as i32], up, rid)
+            Some(record) =>
+                igb_vfs[up as i32] = record
+                igb_vf_count = up + 1
+            None => return up
     want
 
 # The probe (the header): the NIC's grant, or None when there is no igb,

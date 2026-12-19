@@ -1,0 +1,109 @@
+# Host tests of the queue the 82576's PF and VF drivers share
+# (src/igb_ring.ritz): the register helpers over a model that records each
+# write, the doorbells a ring owes, and the part's shared facts.
+
+import nic.nic { DmaRun, MacAddr }
+import nic.igb_ring
+import nic.igb_regs
+import nic.mmio { Regs }
+
+const LOG_MAX: u32 = 64
+
+var g_log_off: [64]u32
+var g_log_val: [64]u32
+var g_log_len: u32
+
+# Remembers every write; reads give 0.
+struct Recorder
+    unused: u32
+
+impl Regs for Recorder
+    fn rd(self: @Recorder, off: u32) -> u32
+        0
+
+    fn wr(self: @&Recorder, off: u32, v: u32)
+        if g_log_len < LOG_MAX
+            g_log_off[g_log_len] = off
+            g_log_val[g_log_len] = v
+            g_log_len = g_log_len + 1
+
+# The last value written to `off`, or None.
+fn last_write(off: u32) -> Option<u32>
+    var found: Option<u32> = None
+    for i in 0..g_log_len
+        if g_log_off[i] == off
+            found = Some(g_log_val[i])
+    found
+
+const BLOCKS: QueueBlocks = QueueBlocks { rx: 0x2800, tx: 0x3800 }
+
+var g_rx_ring: [32 * 16 / 8]u64
+var g_tx_ring: [32 * 16 / 8]u64
+var g_rx_pool: [32 * 2048 / 8]u64
+var g_tx_pool: [32 * 2048 / 8]u64
+
+fn dma() -> IgbDma
+    IgbDma {
+        rx_ring: DmaRun { virt: @g_rx_ring as u64, iova: 0x2_0000_1000 },
+        tx_ring: DmaRun { virt: @g_tx_ring as u64, iova: 0x2_0000_2000 },
+        rx_pool: DmaRun { virt: @g_rx_pool as u64, iova: 0x7000_0000 },
+        tx_pool: DmaRun { virt: @g_tx_pool as u64, iova: 0x7100_0000 }
+    }
+
+[[test]]
+fn test_program_rings_points_both_blocks_at_the_rings() -> i32
+    g_log_len = 0
+    var r = Recorder { unused: 0 }
+    program_rings(@&r, BLOCKS, dma())
+    assert last_write(0x2800 + QREG_BAL).unwrap_or(0) == 0x1000, "RDBAL"
+    assert last_write(0x2800 + QREG_BAH).unwrap_or(0) == 2, "RDBAH"
+    assert last_write(0x2800 + QREG_LEN).unwrap_or(0) == 512, "RDLEN"
+    assert last_write(0x2800 + QREG_SRRCTL).unwrap_or(0) == SRRCTL_VALUE, "SRRCTL"
+    assert last_write(0x3800 + QREG_BAL).unwrap_or(0) == 0x2000, "TDBAL"
+    assert last_write(0x3800 + QREG_LEN).unwrap_or(0) == 512, "TDLEN"
+    assert last_write(0x3800 + QREG_SRRCTL).is_none(), "TX has no SRRCTL"
+    assert last_write(0x2800 + QREG_DCTL).is_none(), "queues left as they were"
+    assert last_write(0x3800 + QREG_DCTL).is_none(), "queues left as they were"
+    0
+
+[[test]]
+fn test_layout_owes_one_rx_doorbell_for_every_posted_slot() -> i32
+    var ring: AdvRing
+    ring.layout(dma())
+    let first: Doorbells = ring.take_doorbells()
+    assert first.rdt.unwrap_or(0) == IGB_RING_USABLE, "31 slots posted"
+    assert first.tdt.is_none(), "nothing sent"
+    let again: Doorbells = ring.take_doorbells()
+    assert again.rdt.is_none() and again.tdt.is_none(), "reported once"
+    0
+
+[[test]]
+fn test_ring_doorbells_writes_only_the_tails_due() -> i32
+    g_log_len = 0
+    var r = Recorder { unused: 0 }
+    ring_doorbells(@&r, BLOCKS, Doorbells { rdt: None, tdt: None })
+    assert g_log_len == 0, "nothing due, nothing written"
+    ring_doorbells(@&r, BLOCKS, Doorbells { rdt: None, tdt: Some(5) })
+    assert g_log_len == 1, "one tail"
+    assert last_write(0x3800 + QREG_TAIL).unwrap_or(0) == 5, "TDT"
+    ring_doorbells(@&r, BLOCKS, Doorbells { rdt: Some(9), tdt: Some(6) })
+    assert last_write(0x2800 + QREG_TAIL).unwrap_or(0) == 9, "RDT"
+    assert last_write(0x3800 + QREG_TAIL).unwrap_or(0) == 6, "TDT"
+    0
+
+[[test]]
+fn test_mac_usable_takes_unicast_only() -> i32
+    assert mac_usable([0x02, 0, 0, 0, 0, 1]), "local unicast"
+    assert mac_usable([0x52, 0x54, 0, 0x12, 0x34, 0x56]), "QEMU's"
+    assert not mac_usable([0x01, 0, 0x5E, 0, 0, 1]), "group"
+    assert not mac_usable([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]), "broadcast"
+    assert not mac_usable([0, 0, 0, 0, 0, 0]), "zero"
+    0
+
+# 82576 section 8.8.15: the entry in bits 4:0, bit 7 valid.
+[[test]]
+fn test_ivar_byte_is_entry_and_valid() -> i32
+    assert ivar_byte(0) == 0x80, "entry 0"
+    assert ivar_byte(2) == 0x82, "entry 2"
+    assert ivar_byte(0x21) == 0x81, "past bit 4 dropped"
+    0

@@ -1,0 +1,185 @@
+# vf: rperf's own network stack on an SR-IOV virtual function (harland
+# docs/NETWORK_FASTPATH.md section 2, tier 3).
+#
+# netd granted this process a VF: the VF's IRQ and register window are in
+# its capability table, and its DMA lands in the VF's own IOMMU domain.
+# The process links the same stack netd runs (system.netsvc's NetSvc) over
+# the VF's queue pair (nic.igbvf), with the MAC netd gave the VF and an
+# address of its own from DHCP. Its sockets are an exchange in its own
+# memory that the stack serves in the same thread: a pass of the stack is
+# what a wake of netd would be, so netd is on the control path only.
+
+import ritzlib.cpu { cpu_relax, read_tsc }
+import ritzlib.driver { drv_mmio_map }
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.random { random_nonzero_u32 }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_nanos }
+import driver_abi.link { NetInfo }
+import libnet.client { NetExchange }
+import libnet.ring { app_ev_ring, app_req_ring }
+import net_abi.app { APP_REGION_SIZE }
+import netstack.clock { NetClock }
+import nic.igb_ring { IgbDma, igb_ring_bytes, igb_pool_bytes }
+import nic.igbvf { IgbVfNic, VfLease, VfUpError }
+import nic.mmio { MmioRegs }
+import nic.nic { NicControl, DmaRun }
+import system.netsvc { NetSvc, AppWake }
+import system.nicmap { MapError, dma_run }
+import system.tsc { ns_from_ticks }
+
+# How long the TSC is timed against the kernel's clock at start-up.
+const CALIBRATE_MS: u64 = 50
+# Passes between two looks at the link.
+const LINK_EVERY: u64 = 1024
+# The handle and pid the stack knows the in-process exchange by: nothing
+# is ever notified through them.
+const LOCAL_HANDLE: u64 = 1
+const LOCAL_PID: u32 = 1
+
+# The TSC, timed once against the kernel's clock: a clock read on the
+# packet path costs no system call.
+struct TscClock
+    per_ms: u64
+
+impl NetClock for TscClock
+    fn mono_ns(self: @TscClock) -> u64
+        ns_from_ticks(read_tsc(), self.per_ms)
+
+    # No wall clock: the stack is given no NTP server.
+    fn wall_ns(self: @&TscClock) -> Option<u64>
+        None
+
+    fn cycles(self: @&TscClock) -> u64
+        read_tsc()
+
+# The app is in the same thread as the stack: a pass serves it, and there
+# is nothing to wake.
+struct InThread
+
+impl AppWake for InThread
+    fn wake(self: @&InThread, handle: u64, bits: u32)
+        pass
+
+type VfSvc = NetSvc<IgbVfNic<MmioRegs>, TscClock, InThread>
+
+# The stack, its address page and the exchange it serves: larger than a
+# stack frame, and the VF's rings live as long as the process.
+var g_svc: VfSvc
+var g_page: [512]u64
+var g_region: [APP_REGION_SIZE / 8]u64
+var g_pass: PassState = PassState { passes: 0, link_up: 0 }
+
+# What vf_pass keeps between passes: how many it has made, and the link it
+# last told the stack.
+struct PassState
+    passes: u64
+    link_up: u8
+
+# Why the VF's stack did not come up.
+pub enum VfStackError
+    BadLease                         # the lease record is not one this driver reads
+    Map(MapError)                    # its registers or a DMA run would not map
+    Up(VfUpError)                    # the VF did not come up
+    Seed(Errno)                      # no entropy for the stack's ports
+    Clock                            # the TSC did not advance against the kernel's clock
+
+impl VfStackError
+    pub fn message(self: VfStackError) -> StrView
+        match self
+            BadLease => "the lease record does not name a VF"
+            Map(e) =>
+                match e
+                    Window => "the VF's register window is too short"
+                    Mmio(x) => x.message()
+                    Dma(x) => x.message()
+            Up(e) => e.name()
+            Seed(e) => e.message()
+            Clock => "the TSC did not advance"
+
+# The VF a lease named, its stack up and DHCP started.
+pub struct VfUp
+    vf: u32
+    link: NetInfo
+
+fn tsc_per_ms() -> Result<u64, VfStackError>
+    let n0: i64 = now_nanos()
+    let c0: u64 = read_tsc()
+    sleep_ms(CALIBRATE_MS as i64)
+    let n1: i64 = now_nanos()
+    let c1: u64 = read_tsc()
+    let ns: u64 = (n1 - n0) as u64
+    if ns == 0 or c1 <= c0
+        return Err(VfStackError.Clock)
+    let per_ms: u64 = (c1 - c0) * 1000000 / ns
+    if per_ms == 0
+        return Err(VfStackError.Clock)
+    Ok(per_ms)
+
+# One DMA run in the VF's domain.
+fn vf_run(irq: u64, size: u64) -> Result<DmaRun, VfStackError>
+    match dma_run(irq, size)
+        Ok(r) => Ok(r)
+        Err(e) => Err(VfStackError.Map(e))
+
+# The VF `record` leases, brought up with its stack, and `exchange` turned
+# to the stack's in-process exchange. DHCP has started; `configured` says
+# when it has an address.
+pub fn vf_up(record: [u8], exchange: @&NetExchange) -> Result<VfUp, VfStackError>
+    let lease: VfLease = match VfLease.parse(record)
+        Some(l) => l
+        None => return Err(VfStackError.BadLease)
+    let regs: u64 = match drv_mmio_map(lease.regs)
+        Ok(va) => va
+        Err(e) => return Err(VfStackError.Map(MapError.Mmio(e)))
+    let dma = IgbDma {
+        rx_ring: vf_run(lease.irq, igb_ring_bytes())?,
+        tx_ring: vf_run(lease.irq, igb_ring_bytes())?,
+        rx_pool: vf_run(lease.irq, igb_pool_bytes())?,
+        tx_pool: vf_run(lease.irq, igb_pool_bytes())?,
+    }
+    let per_ms: u64 = tsc_per_ms()?
+    let seed: u32 = match random_nonzero_u32()
+        Ok(v) => v
+        Err(e) => return Err(VfStackError.Seed(e))
+    let link: NetInfo = match g_svc.nic.up(MmioRegs { base: regs }, lease.mac, dma)
+        Ok(l) => l
+        Err(e) => return Err(VfStackError.Up(e))
+    g_svc.clock = TscClock { per_ms: per_ms }
+    g_svc.wake = InThread {}
+    g_svc.init(@g_page as u64, seed)
+    g_svc.ready(link)
+    g_svc.set_link(link)
+    g_pass.link_up = link.link_up
+    g_svc.nic.kick()
+    let region: u64 = @g_region as u64
+    if not g_svc.attach(LOCAL_HANDLE, region, LOCAL_PID)
+        unreachable("a fresh stack has room for its one exchange")
+    exchange.init(app_req_ring(region), app_ev_ring(region))
+    Ok(VfUp { vf: lease.vf, link: link })
+
+# One pass of the stack: the frames, the timers and the exchange. Every
+# LINK_EVERY passes the VF's link is read, and a change passed on.
+# Whether the pass found work.
+pub fn vf_pass() -> bool
+    let worked: bool = g_svc.poll()
+    g_pass.passes += 1
+    if g_pass.passes % LINK_EVERY == 0
+        let link: NetInfo = g_svc.nic.link()
+        if link.link_up != g_pass.link_up
+            g_pass.link_up = link.link_up
+            g_svc.set_link(link)
+    worked
+
+# A pass, and a pause when it found nothing to do: what a park on netd
+# would be.
+pub fn vf_idle()
+    if not vf_pass()
+        cpu_relax()
+
+# The leased address, once DHCP has one.
+pub fn vf_address() -> Option<u32>
+    g_svc.address()

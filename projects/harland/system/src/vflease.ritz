@@ -1,0 +1,72 @@
+# vflease: which virtual function netd gives a process that asks for one
+# (harland docs/NETWORK_FASTPATH.md section 2, tier 3).
+
+import ritzlib.driver { VfGrant }
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import netstack.app { APP_EIO, APP_EPERM, APP_EEXIST, APP_ENOSYS, APP_EBUSY }
+import nic.igb { IgbNic, VfConfig, VfError, vf_default_mac }
+import nic.igbvf { VfLease }
+import nic.mmio { Regs }
+import nic.nic { NicControl, MacAddr }
+
+# The kernel's half of a lease: VfGrant on the PF netd owns.
+pub trait VfKernel
+    fn grant(self: @&Self, pid: u32, vf: u32) -> Result<VfGrant, Errno>
+
+# Why a process asking for a VF did not get one.
+pub enum VfFail
+    NoVfs                            # the NIC has no virtual functions
+    AllTaken                         # the kernel refused every VF as owned
+    HasOne                           # the asker holds a VF already
+    Kernel(Errno)                    # VfGrant refused for another reason
+    Settings(VfError)                # granted, but the switch refused its settings
+
+impl VfFail
+    # The APP_E* status the asker's EV_ERROR carries.
+    pub fn status(self: VfFail) -> i16
+        match self
+            NoVfs => APP_ENOSYS
+            AllTaken => APP_EBUSY
+            HasOne => APP_EEXIST
+            Kernel(e) =>
+                match e
+                    Errno.Perm => APP_EPERM
+                    _ => APP_EIO
+            Settings(_) => APP_EIO
+
+# What netd gives every VF: `mac`, untagged, spoof checking on, line rate.
+pub fn vf_config(mac: MacAddr) -> VfConfig
+    VfConfig { mac: mac, vlan: None, spoof_check: true, rate_mbps: None }
+
+# The first of `nic`'s VFs the kernel grants process `pid`, with its switch
+# settings, as the lease to send it. One owned already is Busy to the
+# kernel, and the next is tried.
+#
+# The settings follow the grant. The last holder's exit resets the VF, which
+# clears its switch enables, and may come at any moment up to the grant;
+# after it, nothing resets the VF until `pid`, which has no lease yet, exits.
+pub fn lease_vf<R: Regs, K: VfKernel>(
+    nic: @&IgbNic<R>, kernel: @&K, pid: u32
+) -> Result<VfLease, VfFail>
+    let count: u32 = nic.vfs()
+    if count == 0
+        return Err(VfFail.NoVfs)
+    let pf: MacAddr = nic.link().mac
+    for vf in 0..count
+        match kernel.grant(pid, vf)
+            Ok(g) =>
+                let mac: MacAddr = vf_default_mac(pf, vf)
+                match nic.vf_set(vf, vf_config(mac))
+                    Ok(_) => pass
+                    Err(e) => return Err(VfFail.Settings(e))
+                return Ok(VfLease {
+                    vf: vf, mac: mac, irq: g.irq, regs: g.regs, regs_len: g.regs_len,
+                })
+            Err(e) =>
+                match e
+                    Errno.Busy => pass
+                    Errno.Exist => return Err(VfFail.HasOne)
+                    _ => return Err(VfFail.Kernel(e))
+    Err(VfFail.AllTaken)
