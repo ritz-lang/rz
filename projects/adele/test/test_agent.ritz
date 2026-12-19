@@ -6,10 +6,15 @@
 # reported with its status and stderr, and the next turn is still answered.
 # A supplied token is the socket credential. A login mints a 365-day host
 # token. Neither secret is printed, and a second listener receives nothing.
+# A fresh Steven's first chat carries the room's earlier messages, fetched
+# with the room's token and scrubbed of it. A tool that runs past the
+# silence limit, with Steven printing its progress, finishes its turn; a
+# Steven killed between turns resumes its session; a Steven silent past the
+# limit is stopped, with what it started, and the room is told.
 import ritzlib.command { Child, Command, find_command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, Pipe, TryRead, pipe }
-import ritzlib.fs { is_file, mkdir_all, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.fs { is_dir, is_file, mkdir_all, path_join, read_file, remove_dir_all, write_file }
 import ritzlib.result { Result }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -33,6 +38,9 @@ const NOTE: StrView = "the bell rang\n"
 const AGAST_TOKEN: StrView = "agast-token-sentinel"
 # Loopback, closed: Steven's AGAST server must not be a real host in a test.
 const AGAST_URL: StrView = "https://127.0.0.1:1/mcp"
+const LATER: StrView = "Ring it once more."
+const EARLIER_CHAT: StrView = "Browser: Earlier, the bell was cracked."
+const EARLIER_ANSWER: StrView = "Steven: Then it was mended."
 
 # How the agent is run: with a supplied token, by logging in, with a
 # Steven that dies in the first of two turns, or with a Steven that asks
@@ -47,6 +55,10 @@ enum Mode
     Unanswered
     Question
     Leak
+    Progress                    # a Bash call longer than the silence limit
+    Resume                      # Steven killed between two turns
+    Unresumable                 # as Resume, its session gone
+    Hung                        # Steven silent in its turn
 
 # What the room peer does with a card (tls_peer.py --answer).
 fn answer_of(mode: Mode) -> StrView
@@ -59,6 +71,10 @@ fn answer_of(mode: Mode) -> StrView
         Mode.Login => "none"
         Mode.Dying => "none"
         Mode.Leak => "none"
+        Mode.Progress => "allow"
+        Mode.Resume => "none"
+        Mode.Unresumable => "none"
+        Mode.Hung => "none"
 
 fn question_mode(mode: Mode) -> bool
     match mode
@@ -106,6 +122,38 @@ fn test_agent_relays_a_question_and_its_answer() -> i32
 fn test_agent_refuses_to_show_the_agast_token() -> i32
     run_agent(Mode.Leak)
 
+[[test]]
+fn test_agent_keeps_a_steven_that_reports_progress_past_the_limit() -> i32
+    run_agent(Mode.Progress)
+
+[[test]]
+fn test_agent_resumes_the_session_of_a_steven_killed_between_turns() -> i32
+    run_agent(Mode.Resume)
+
+[[test]]
+fn test_agent_seeds_a_fresh_steven_when_the_session_cannot_be_resumed() -> i32
+    run_agent(Mode.Unresumable)
+
+[[test]]
+fn test_agent_stops_a_silent_steven_and_what_it_started() -> i32
+    run_agent(Mode.Hung)
+
+# The Steven the agent runs in `mode`: a fixture wrapping the real one, or it.
+fn steven_for(mode: Mode, steven: StrView) -> String
+    match mode
+        Mode.Dying => fixture("dying_steven.sh")
+        Mode.Resume => fixture("pid_steven.sh")
+        Mode.Unresumable => fixture("forgetful_steven.sh")
+        Mode.Hung => fixture("hung_steven.sh")
+        _ => string_from(steven)
+
+fn wraps_steven(mode: Mode) -> bool
+    match mode
+        Mode.Dying => true
+        Mode.Resume => true
+        Mode.Unresumable => true
+        _ => false
+
 [[test_helper]]
 fn run_agent(mode: Mode) -> i32
     let login: bool = match mode
@@ -113,6 +161,16 @@ fn run_agent(mode: Mode) -> i32
         _ => false
     let dying: bool = match mode
         Mode.Dying => true
+        _ => false
+    let resume: bool = match mode
+        Mode.Resume => true
+        Mode.Unresumable => true
+        _ => false
+    let unresumable: bool = match mode
+        Mode.Unresumable => true
+        _ => false
+    let hung: bool = match mode
+        Mode.Hung => true
         _ => false
     let adele: String = built_bin("adele", "adele")
     let steven: String = built_bin("steven", "steven")
@@ -128,6 +186,10 @@ fn run_agent(mode: Mode) -> i32
         Mode.Unanswered => "unanswered"
         Mode.Question => "question"
         Mode.Leak => "leak"
+        Mode.Progress => "progress"
+        Mode.Resume => "resume"
+        Mode.Unresumable => "unresumable"
+        Mode.Hung => "hung"
     let room_dir: String = sandbox_path("adele", suffix)
     let trap_dir: String = sandbox_path("adeletrap", suffix)
     defer remove_dir_all(room_dir.as_view())
@@ -164,6 +226,7 @@ fn run_agent(mode: Mode) -> i32
     let script_text: String = match mode
         Mode.Question => question_replies()
         Mode.Leak => replies_for(agast_file.as_view())
+        Mode.Progress => bash_replies()
         _ => if asks_approval(mode) then write_replies(outside.as_view()) else replies_for(note.as_view())
     match write_file(replies.as_view(), script_text.as_view())
         Ok(_) => pass
@@ -180,14 +243,18 @@ fn run_agent(mode: Mode) -> i32
             return 0
     let script: String = peer_script()
     let python: String = python_bin()
-    var trap: Running = match spawn_peer(python.as_view(), script.as_view(), "trap", trap_dir.as_view(), "", 1, "none")
+    var trap: Running = match spawn_peer(python.as_view(), script.as_view(), "trap", trap_dir.as_view(), @trap_args())
         Ok(proc) => proc
         Err(_) =>
             assert false, "the trap peer started"
             return 0
     defer trap.cleanup()
-    let turns: i64 = if dying then 2 else 1
-    var room: Running = match spawn_peer(python.as_view(), script.as_view(), "room", room_dir.as_view(), SENTENCE, turns, answer_of(mode))
+    let turns: i64 = if dying or resume then 2 else 1
+    let pidfile: String = if resume then path_join(room_dir.as_view(), "steven.pid") else string_new()
+    let secret: StrView = if login then MINTED else TOKEN
+    let later: StrView = if resume then LATER else ""
+    let peer: PeerArgs = PeerArgs { sentence: SENTENCE, later: later, turns: turns, answer: answer_of(mode), kill_pidfile: pidfile.as_view(), secret: secret }
+    var room: Running = match spawn_peer(python.as_view(), script.as_view(), "room", room_dir.as_view(), @peer)
         Ok(proc) => proc
         Err(_) =>
             assert false, "the room peer started"
@@ -199,8 +266,9 @@ fn run_agent(mode: Mode) -> i32
         return 0
     let server: String = server_url(port.as_view())
     var extra: Vec<String> = vec_new<String>()
-    if dying
-        push_kv(@&extra, "STEVEN_BIN", dying_script().as_view())
+    let bin: String = steven_for(mode, steven.as_view())
+    push_kv(@&extra, "STEVEN_BIN", bin.as_view())
+    if wraps_steven(mode)
         # The fixture execs it from Steven's workspace, not from here.
         let real: String = match path_absolute(steven.as_view())
             Ok(path) => path
@@ -208,8 +276,6 @@ fn run_agent(mode: Mode) -> i32
                 assert false, "the built steven has an absolute path"
                 return 0
         push_kv(@&extra, "REAL_STEVEN", real.as_view())
-    else
-        push_kv(@&extra, "STEVEN_BIN", steven.as_view())
     push_kv(@&extra, "STEVEN_SCRIPTED", replies.as_view())
     push_kv(@&extra, "STEVEN_REQUEST_LOG", requests.as_view())
     push_kv(@&extra, "STEVEN_ACCOUNT", account.as_view())
@@ -224,6 +290,8 @@ fn run_agent(mode: Mode) -> i32
         push_kv(@&extra, "ADELE_TOKEN", TOKEN)
     match mode
         Mode.Unanswered => push_kv(@&extra, "ADELE_APPROVAL_TIMEOUT_S", "1")
+        Mode.Progress => push_kv(@&extra, "ADELE_HUNG_LIMIT_S", "2")
+        Mode.Hung => push_kv(@&extra, "ADELE_HUNG_LIMIT_S", "2")
         _ => pass
     var env_text: Vec<String> = vec_new<String>()
     merged_env(@extra, @&env_text)
@@ -270,15 +338,25 @@ fn run_agent(mode: Mode) -> i32
     assert log.as_view().contains("/ws/adele-steven-harland/"), "the logged join names the room"
     assert not log.as_view().contains("token="), "the logged join has no query"
     assert log.as_view().contains("adele: heard The harbour bell rings at noon."), "the chat sentence was heard"
-    assert log.as_view().contains("adele: replied The bell was heard."), "the assistant text was delivered"
     assert not log.as_view().contains(IGNORED), "an agent chat not asking Claude was not heard"
-    assert log.as_view().contains("adele: steven turn: The harbour bell rings at noon."), "steven received that sentence"
     assert_clean(log.as_view())
     let ws: String = read_file(path_join(room_dir.as_view(), "ws_target").as_view()).unwrap_or(string_new())
     let frames: String = read_file(path_join(room_dir.as_view(), "frames").as_view()).unwrap_or(string_new())
     let message: String = read_file(path_join(room_dir.as_view(), "room_message").as_view()).unwrap_or(string_new())
     let asked: String = read_file(requests.as_view()).unwrap_or(string_new())
     let trap_hit: String = read_file(path_join(trap_dir.as_view(), "trap_hit").as_view()).unwrap_or(string_new())
+    let history_auth: String = read_file(path_join(room_dir.as_view(), "history_auth").as_view()).unwrap_or(string_new())
+    var bearer_line: String = string_from("Bearer ")
+    bearer_line.push_str(secret)
+    assert history_auth.as_view().contains(bearer_line.as_view()), "the room's history is fetched with the room's token"
+    assert_clean(frames.as_view())
+    assert trap_hit.len() == 0, "a second host received nothing"
+    if hung
+        assert_hung(log.as_view(), frames.as_view(), room_dir.as_view())
+        return 0
+    assert log.as_view().contains("adele: replied The bell was heard."), "the assistant text was delivered"
+    assert log.as_view().contains("adele: steven turn: The harbour bell rings at noon."), "steven received that sentence"
+    assert_seeded(asked.as_view())
     assert ws.as_view().contains("/ws/adele-steven-harland/"), "the socket path names the room"
     assert ws.as_view().contains("token="), "the socket query carries a token"
     assert ws.as_view().contains("peer_type=claude"), "the agent joins as a Claude peer"
@@ -292,24 +370,32 @@ fn run_agent(mode: Mode) -> i32
     let leaked: bool = match mode
         Mode.Leak => true
         _ => false
-    if not refused and not asks_approval(mode) and not question_mode(mode)
+    let progress: bool = match mode
+        Mode.Progress => true
+        _ => false
+    if progress
+        assert frames.as_view().contains("\"name\": \"Bash\""), "the long call was shown"
+    else if not refused and not asks_approval(mode) and not question_mode(mode)
         assert frames.as_view().contains("\"name\": \"Read\""), "the call names its tool"
         if not leaked
             assert frames.as_view().contains("the bell rang"), "the result carries the tool's output"
-    assert_clean(frames.as_view())
     assert asked.as_view().contains(SENTENCE), "steven's request carries the sentence"
     assert not asked.as_view().contains(IGNORED), "steven never saw the agent chat not asking Claude"
     assert not asked.as_view().contains(TOKEN), "steven's request has no access token"
     assert not asked.as_view().contains(BEARER), "steven's request has no bearer"
     assert not asked.as_view().contains(MINTED), "steven's request has no host token"
     assert not asked.as_view().contains(SHORT), "steven's request has no short token"
-    assert trap_hit.len() == 0, "a second host received nothing"
+    if unresumable
+        assert_reseeded(frames.as_view(), asked.as_view())
+    else if resume
+        assert_resumed(log.as_view(), frames.as_view(), asked.as_view(), room_dir.as_view())
     if dying
         assert frames.as_view().contains("\"status\": \"error\""), "the room is told steven failed"
         assert frames.as_view().contains("steven exited with status 3"), "the room is told the exit status"
         assert frames.as_view().contains("cannot read the account file"), "the room is told steven's last words"
         assert log.as_view().contains("adele: steven exited with status 3"), "the log names the exit status"
         assert log.as_view().contains("cannot read the account file"), "the log carries steven's stderr"
+        assert frames.as_view().contains("steven restarted: steven exited with status 3; seeded with 2 messages"), "the room is told the restart and the history it gave"
     else
         assert frames.as_view().contains("\"type\": \"agent_capabilities\""), "steven's init line fills the room's / picker"
         if not refused
@@ -348,6 +434,70 @@ fn run_agent(mode: Mode) -> i32
         assert not ws.as_view().contains(MINTED), "a supplied token is not replaced"
         assert not log.as_view().contains("open this URL"), "a supplied token skips login"
     0
+
+# Steven's first request carries the room's earlier chat and whole answer,
+# before the chat it answers, and the answer's secret is scrubbed.
+[[test_helper]]
+fn assert_seeded(asked: StrView)
+    let first: StrView = asked.take(asked.find_byte('\n'))
+    assert first.contains(EARLIER_CHAT), "the earlier chat is in the first request"
+    assert first.contains(EARLIER_ANSWER), "the earlier answer is in the first request"
+    assert not first.contains("Then it\\n"), "a partial piece is not"
+    assert first.find(EARLIER_CHAT) < first.find(SENTENCE), "the history before the chat"
+
+# The second Steven took up the first's session: started with --resume, the
+# room told so, and its request carries the first turn and the second.
+[[test_helper]]
+fn assert_resumed(log: StrView, frames: StrView, asked: StrView, dir: StrView)
+    let starts: String = read_file(path_join(dir, "starts.log").as_view()).unwrap_or(string_new())
+    let second: StrView = starts.as_view().skip(starts.as_view().find_byte('\n'))
+    assert second.contains("--resume "), "the restart resumes the session"
+    assert log.contains("resuming session"), "the log says it resumes"
+    assert frames.contains("steven restarted: steven exited with status 137; resumed session "), "the room is told"
+    assert asked.contains(LATER), "the later chat reached steven"
+    var rest: StrView = asked
+    var both: bool = false
+    while rest.len != 0
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(nl)
+        if line.contains(LATER) and line.contains(SENTENCE)
+            both = true
+        rest = if nl < rest.len then rest.skip(nl + 1) else rest.skip(rest.len)
+    assert both, "the resumed request holds the first turn too"
+
+# A Steven that cannot take up its session is replaced, in the same turn,
+# by a fresh one given the room's history; the room is told, and sees no
+# failure.
+[[test_helper]]
+fn assert_reseeded(frames: StrView, asked: StrView)
+    assert frames.contains("could not be resumed; seeded with 2 messages"), "the room is told"
+    assert not frames.contains("\"status\": \"error\""), "the turn did not fail"
+    var rest: StrView = asked
+    var seeded: bool = false
+    while rest.len != 0
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(nl)
+        if line.contains(LATER) and line.contains(EARLIER_CHAT)
+            seeded = true
+        rest = if nl < rest.len then rest.skip(nl + 1) else rest.skip(rest.len)
+    assert seeded, "the later chat reached a seeded steven"
+
+# A silent Steven is stopped at the limit with the program it started, and
+# the room is told.
+[[test_helper]]
+fn assert_hung(log: StrView, frames: StrView, dir: StrView)
+    assert frames.contains("steven did not answer in 2 s and was stopped"), "the room is told"
+    assert log.contains("adele: steven did not answer: it was silent for 2 s, stopped"), "the log says why"
+    let pid: String = read_file(path_join(dir, "sleeper.pid").as_view()).unwrap_or(string_new())
+    let n: i64 = pid.as_view().trim().parse_i64().unwrap_or(0)
+    assert n > 0, "the hung steven started a program"
+    var proc_dir: String = string_from("/proc/")
+    format_into(@&proc_dir, "{n}")
+    var waited: i64 = 0
+    while is_dir(proc_dir.as_view()) and waited < 3000
+        sleep_ms(50)
+        waited += 50
+    assert not is_dir(proc_dir.as_view()), "what steven started was stopped with it"
 
 # The lamp, the call, its result, the answer, the lamp out: in that order,
 # in the last turn the frames hold.
@@ -513,9 +663,21 @@ fn read_ready(fd: @Fd, buf: [u8]) -> Result<i64, Errno>
                 WouldBlock => Ok(0)
         Err(e) => Err(e)
 
-fn spawn_peer(python: StrView, script: StrView, role: StrView, dir: StrView, sentence: StrView, turns: i64, answer: StrView) -> Result<Running, Errno>
+# What the room peer says and does (tls_peer.py's flags).
+struct PeerArgs
+    sentence: StrView
+    later: StrView              # the chats after the first, or "" for `sentence`
+    turns: i64
+    answer: StrView
+    kill_pidfile: StrView       # who is killed before each later chat, or ""
+    secret: StrView             # carried in the room's history
+
+fn trap_args() -> PeerArgs
+    PeerArgs { sentence: "", later: "", turns: 1, answer: "none", kill_pidfile: "", secret: "" }
+
+fn spawn_peer(python: StrView, script: StrView, role: StrView, dir: StrView, args: @PeerArgs) -> Result<Running, Errno>
     var turns_text: String = string_new()
-    format_into(@&turns_text, "{turns}")
+    format_into(@&turns_text, "{args.turns}")
     var cmd: Command = Command.new(python)
     cmd.arg(script)
     cmd.arg("--role")
@@ -523,7 +685,13 @@ fn spawn_peer(python: StrView, script: StrView, role: StrView, dir: StrView, sen
     cmd.arg("--dir")
     cmd.arg(dir)
     cmd.arg("--sentence")
-    cmd.arg(sentence)
+    cmd.arg(args.sentence)
+    cmd.arg("--later")
+    cmd.arg(args.later)
+    cmd.arg("--kill-pidfile")
+    cmd.arg(args.kill_pidfile)
+    cmd.arg("--secret")
+    cmd.arg(args.secret)
     cmd.arg("--minted")
     cmd.arg(MINTED)
     cmd.arg("--short")
@@ -531,7 +699,7 @@ fn spawn_peer(python: StrView, script: StrView, role: StrView, dir: StrView, sen
     cmd.arg("--turns")
     cmd.arg(turns_text.as_view())
     cmd.arg("--answer")
-    cmd.arg(answer)
+    cmd.arg(args.answer)
     start_child(@&cmd)
 
 fn wait_text(path: StrView, limit_ms: i64) -> String
@@ -613,10 +781,15 @@ fn peer_script() -> String
         return string_from("tools/tls_peer.py")
     string_from("projects/adele/tools/tls_peer.py")
 
-fn dying_script() -> String
-    if is_file("tools/dying_steven.sh")
-        return string_from("tools/dying_steven.sh")
-    string_from("projects/adele/tools/dying_steven.sh")
+# The fixture `name` in tools/, from the package or the workspace root.
+fn fixture(name: StrView) -> String
+    var local: String = string_from("tools/")
+    local.push_str(name)
+    if is_file(local.as_view())
+        return local
+    var rooted: String = string_from("projects/adele/tools/")
+    rooted.push_str(name)
+    rooted
 
 # Steven's scripted replies: a Read of `note`, then the answer.
 fn replies_for(note: StrView) -> String
@@ -631,6 +804,10 @@ fn write_replies(path: StrView) -> String
     out.push_str(path)
     out.push_str("\\\",\\\"content\\\":\\\"approved\\\"}}],\\\"stop_reason\\\":\\\"tool_use\\\"}\",\"{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"The bell was heard.\\\"}],\\\"stop_reason\\\":\\\"end_turn\\\"}\"]")
     out
+
+# Steven's scripted replies: a Bash call of four seconds, then the answer.
+fn bash_replies() -> String
+    string_from("[\"{\\\"content\\\":[{\\\"type\\\":\\\"tool_use\\\",\\\"id\\\":\\\"toolu_1\\\",\\\"name\\\":\\\"Bash\\\",\\\"input\\\":{\\\"command\\\":\\\"sleep 4\\\"}}],\\\"stop_reason\\\":\\\"tool_use\\\"}\",\"{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"The bell was heard.\\\"}],\\\"stop_reason\\\":\\\"end_turn\\\"}\"]")
 
 # Steven's scripted replies: an AskUserQuestion, then the answer.
 fn question_replies() -> String

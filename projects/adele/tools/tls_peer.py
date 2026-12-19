@@ -6,7 +6,13 @@
 # human chats of `--sentence` (the first with no askClaude flag at all), each
 # sent once the Claude lamp for the one before is out. `--answer` is what
 # the room does with a card: `allow` or `deny` an approval card, answer a
-# question card `blue`, or `none` (leave every card unanswered).
+# question card `blue`, or `none` (leave every card unanswered). Chats after
+# the first say `--later` when it is given. With `--kill-pidfile PATH`, the
+# process named in PATH is killed before each later chat is sent.
+# GET /api/conversations/<room>/messages/ answers HISTORY, whose answer
+# carries `--secret`, and records the request's Authorization header in
+# history_auth. Each connection is served on a thread of its own, so the
+# history can be fetched while the room's websocket is open.
 # `--role trap` records any TCP connection and speaks nothing else: the
 # agent is never given this port, so a hit is a request to a second host.
 # `--bridge PORT` splices stdin and stdout onto 127.0.0.1:PORT, which is
@@ -20,8 +26,10 @@ import json
 import os
 import socket
 import ssl
+import signal
 import subprocess
 import sys
+import threading
 import time
 
 GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -31,6 +39,36 @@ REPLY = "The bell was heard."
 MINTED = "aht_minted_for_test"
 SHORT = "short-lived-test-token"
 DEADLINE_S = 180
+EARLIER_CHAT = "Earlier, the bell was cracked."
+EARLIER_ANSWER = "Then it was mended."
+
+
+def history_body(room, secret):
+    messages = [
+        {"id": 1, "message_type": "join", "peer_name": "Browser", "peer_type": "user",
+         "text": "joined", "metadata": {}},
+        {"id": 2, "message_type": "chat", "peer_name": "Browser", "peer_type": "user",
+         "text": EARLIER_CHAT, "metadata": {}},
+        {"id": 3, "message_type": "claude_response", "peer_name": "Steven", "peer_type": "claude",
+         "text": "Then it", "metadata": {"partial": True}},
+        {"id": 4, "message_type": "claude_response", "peer_name": "Steven", "peer_type": "claude",
+         "text": EARLIER_ANSWER + " " + secret, "metadata": {}},
+    ]
+    return json.dumps({"room_id": room, "count": len(messages), "offset": 0,
+                       "limit": 50, "messages": messages})
+
+
+def kill_named(pidfile):
+    try:
+        with open(pidfile, encoding="utf-8") as handle:
+            pid = int(handle.read().strip())
+    except (OSError, ValueError):
+        return
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    time.sleep(1.5)
 
 
 def arg(name, default):
@@ -229,7 +267,7 @@ def lamp_out(value):
     return value.get("type") == "claude_thinking" and value.get("status") in ("complete", "error")
 
 
-def do_websocket(conn, head, target, directory, sentence, ignored, turns, answer):
+def do_websocket(conn, head, target, directory, sentence, ignored, turns, answer, later, kill_pidfile):
     write_file(os.path.join(directory, "ws_target"), target)
     key = header(head, "sec-websocket-key")
     accept = accept_value(key)
@@ -276,11 +314,13 @@ def do_websocket(conn, head, target, directory, sentence, ignored, turns, answer
                 if left == 0:
                     conn.sendall(server_frame(0x8, b""))
                     return True
-                conn.sendall(chat_frame(sentence, True))
+                if kill_pidfile != "":
+                    kill_named(kill_pidfile)
+                conn.sendall(chat_frame(later or sentence, True))
     return False
 
 
-def handle(conn, directory, sentence, minted, short, ignored, turns, answer):
+def handle(conn, directory, sentence, minted, short, ignored, turns, answer, later, kill_pidfile, secret):
     parsed = read_http(conn)
     if parsed is None:
         return False
@@ -293,7 +333,13 @@ def handle(conn, directory, sentence, minted, short, ignored, turns, answer):
     target = parts[1]
     path = target.split("?", 1)[0]
     if method == "GET" and path.startswith("/ws/"):
-        return do_websocket(conn, head, target, directory, sentence, ignored, turns, answer)
+        return do_websocket(conn, head, target, directory, sentence, ignored, turns, answer,
+                            later, kill_pidfile)
+    if method == "GET" and path.startswith("/api/conversations/") and path.endswith("/messages/"):
+        append_file(os.path.join(directory, "history_auth"), header(head, "authorization") + "\n")
+        room = path[len("/api/conversations/"):-len("/messages/")]
+        send_http(conn, 200, "OK", history_body(room, secret), "Content-Type: application/json")
+        return False
     if method == "POST" and path.startswith("/oauth/token"):
         send_http(conn, 200, "OK",
                   '{"access_token":"%s","token_type":"Bearer"}' % short, "")
@@ -321,7 +367,8 @@ def listen(directory):
     return sock
 
 
-def serve_room(directory, sentence, minted, short, deadline_s, ignored, turns, answer):
+def serve_room(directory, sentence, minted, short, deadline_s, ignored, turns, answer,
+               later, kill_pidfile, secret):
     cert, key = ensure_cert(directory)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -329,27 +376,36 @@ def serve_room(directory, sentence, minted, short, deadline_s, ignored, turns, a
     ctx.load_cert_chain(cert, key)
     sock = listen(directory)
     deadline = time.time() + deadline_s
-    done = False
+    done = threading.Event()
+
+    def serve(raw):
+        try:
+            tls = ctx.wrap_socket(raw, server_side=True)
+        except (ssl.SSLError, OSError):
+            raw.close()
+            return
+        try:
+            if handle(tls, directory, sentence, minted, short, ignored, turns, answer,
+                      later, kill_pidfile, secret):
+                done.set()
+        except OSError:
+            pass
+        finally:
+            try:
+                tls.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            tls.close()
+
     try:
-        while not done and time.time() < deadline:
+        while not done.is_set() and time.time() < deadline:
             sock.settimeout(0.5)
             try:
                 raw, _addr = sock.accept()
             except socket.timeout:
                 continue
-            try:
-                tls = ctx.wrap_socket(raw, server_side=True)
-            except ssl.SSLError:
-                raw.close()
-                continue
-            try:
-                done = handle(tls, directory, sentence, minted, short, ignored, turns, answer)
-            finally:
-                try:
-                    tls.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-                tls.close()
+            raw.settimeout(None)
+            threading.Thread(target=serve, args=(raw,), daemon=True).start()
     finally:
         sock.close()
 
@@ -419,7 +475,11 @@ def main():
     ignored = arg("--ignored", IGNORED)
     turns = int(arg("--turns", "1"))
     answer = arg("--answer", "none")
-    serve_room(directory, sentence, minted, short, deadline_s, ignored, turns, answer)
+    later = arg("--later", "")
+    kill_pidfile = arg("--kill-pidfile", "")
+    secret = arg("--secret", "")
+    serve_room(directory, sentence, minted, short, deadline_s, ignored, turns, answer,
+               later, kill_pidfile, secret)
     return 0
 
 

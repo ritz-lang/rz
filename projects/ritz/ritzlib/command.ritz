@@ -38,6 +38,8 @@
 # stops before its first instruction for a debugger on COM2. It is
 # Harland-only (Linux spawn is Err(NoSys) once traced), and Harland's
 # Err(Again) while another program is traced.
+# own_group() makes the child lead a process group, which stop_group() kills
+# whole (Linux; Harland's group is a job: in_job, then Job.end).
 # controlling_terminal() starts the child in a session of its own with its
 # stdin, a terminal, as its controlling terminal, as a terminal emulator or
 # a test driving a program on a pty needs; also Linux-only.
@@ -151,6 +153,7 @@ pub struct Command
     traced: bool               # under the debug stub (Harland only)
     batch: bool                # homed off the BSP (Harland; nothing on Linux)
     own_terminal: bool         # stdin becomes the child's controlling terminal
+    own_group: bool            # it leads a process group of its own (Linux)
 
 # A started program: wait() collects its exit code, once.
 pub struct Child
@@ -175,6 +178,7 @@ pub fn command(path: StrView, args: Span<StrView>) -> Command
         traced: false,
         batch: false,
         own_terminal: false,
+        own_group: false,
     }
 
 # Methods (S-IMPL-1): a Command is the subject of its setup and its spawn.
@@ -277,6 +281,12 @@ impl Command
     pub fn controlling_terminal(self: @&Command)
         self.own_terminal = true
 
+    # Start the child as the leader of a new process group (set before it
+    # execs), so Child.stop_group kills what it starts along with it.
+    # Harland has no process groups: there this changes nothing.
+    pub fn own_group(self: @&Command)
+        self.own_group = true
+
     # Start the program; it runs alongside the caller. Ok(the Child), or the
     # Errno it could not start with (see the module header).
     pub fn spawn(self: @Command) -> Result<Child, Errno>
@@ -302,7 +312,8 @@ impl Command
             return Err(Errno.NoMem)
         command_start(
             pathp, @&argv, views.len, self.stdio, self.caps, self.job, self.exact_caps,
-            self.memory_limit_bytes, self.env, self.traced, self.batch, self.own_terminal, dir)
+            self.memory_limit_bytes, self.env, self.traced, self.batch, self.own_terminal,
+            self.own_group, dir)
 
     # The whole argv: the args given to command(), then arg()'s.
     fn argv(self: @Command) -> Result<Vec<StrView>, Errno>
@@ -390,6 +401,16 @@ impl Child
         match self.wait()
             Ok(_) => pass
             Err(_) => pass
+
+    # Kill the child's process group, then stop() it: with own_group, what
+    # it started dies with it. A collected child's pid may be reused, so it
+    # is not signalled. On Harland, which has no process groups, stop().
+    pub fn stop_group(self: @&Child)
+        if not self.waited
+            match child_kill_group(self.pid)
+                Ok(_) => pass
+                Err(_) => pass
+        self.stop()
 
 # How long wait_any sleeps between try_wait rounds where Linux has no pidfds.
 const TRY_WAIT_ROUND_MS: i64 = 1
@@ -526,6 +547,7 @@ fn command_start(
     traced: bool,
     batch: bool,
     own_terminal: bool,
+    own_group: bool,
     dir: Option<StrView>
 ) -> Result<Child, Errno>
     if traced
@@ -564,6 +586,9 @@ fn command_start(
             sys_dup2(stdio.stdout, 1)
         if stdio.stderr != 2
             sys_dup2(stdio.stderr, 2)
+        if own_group
+            if syscall2(SYS_SETPGID, 0, 0) < 0
+                sys_exit(127)
         if own_terminal
             if new_session().is_err() or make_controlling_tty(@fd_stdin()).is_err()
                 sys_exit(127)
@@ -662,6 +687,15 @@ fn child_kill(pid: i32) -> Result<(), Errno>
         return Err(errno_from_raw(rc))
     Ok(())
 
+# kill(2) of the process group `pid` leads, with SIGKILL. Err(Srch) when
+# `pid` leads none.
+[[target_os = "linux"]]
+fn child_kill_group(pid: i32) -> Result<(), Errno>
+    let rc: i32 = sys_kill(-pid, SIGKILL)
+    if rc < 0
+        return Err(errno_from_raw(rc))
+    Ok(())
+
 # ============================================================================
 # Harland: spawn_io (90), spawn_traced (99)
 # ============================================================================
@@ -686,6 +720,7 @@ fn command_start(
     traced: bool,
     batch: bool,
     own_terminal: bool,
+    own_group: bool,
     dir: Option<StrView>
 ) -> Result<Child, Errno>
     if memory_limit_bytes > 0 or own_terminal
@@ -776,6 +811,11 @@ fn children_wait_any(children: @&Vec<Child>) -> Result<Exited, Errno>
     if rc >= children.len
         return Err(Errno.Child)
     collect_at(children, rc)
+
+# Harland has no process groups: a group of its own is a job (in_job).
+[[target_os = "harland"]]
+fn child_kill_group(pid: i32) -> Result<(), Errno>
+    Err(Errno.NoSys)
 
 # Harland's kill(pid) (92): the child exits with 137 at its next return to
 # user.

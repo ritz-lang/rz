@@ -1,88 +1,46 @@
 # The room session: a year-long token, one Steven process, one WebSocket.
+# lib.room is the room joined; lib.speaker is Steven answering it.
 import ritzlib.fs { read_file, temp_dir }
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.instant { Instant }
-import ritzlib.json { json_emit_string }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get }
 import ritzlib.result { Result }
-import ritzlib.span { Span, span_from_strview, span_from_vec }
-import ritzlib.string { String, string_from, string_from_bytes, string_new }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import cryptosec.tls13_stream { Read, TlsStream, Write }
 
-import lib.approval {
-    Asked, Pending, QUESTION_LIMIT_MS, Reply, Settled, approval_limit_ms, asked_of,
-}
-import lib.chat { Gate }
+import lib.approval { approval_limit_ms }
 import lib.cli { Options, PEER_ID, PEER_TYPE }
 import lib.clock { SockClock }
 import lib.error { RunError, login_err, socket_err, steven_err }
-import lib.httpio { HttpReply, Post, Upgrade, post_request, require_ok, upgrade }
+import lib.httpio { Exchange, HttpReply, Upgrade, post_request, require_ok, upgrade }
 import lib.join { Dial, log_url, request_target }
-import lib.events { json_ping, thinking_error }
-import lib.capabilities { Init, init_of }
-import lib.model {
-    Model, RoomTools, StevenOptions, child_env, env_views, load_bearer, model_drain, model_exited,
-    model_read, model_report, model_start, model_write, steven_binary, workspace,
-}
+import lib.history { Seed, fetch_seed }
+import lib.model { RoomTools, StevenOptions, hung_limit_ms, load_bearer, steven_binary, workspace }
 import lib.oauth {
     LoginWait, code_challenge, json_string_field, mint_body, new_state, new_verifier, prompt_login,
     read_paste, revoke_form, token_form,
 }
-import lib.redact { redact }
+import lib.room { Room }
 import lib.room_tools {
     McpFile, McpServer, agast_server, context_server, mcp_servers_json, write_mcp_file,
 }
 import lib.socket { Event, Inbox, pull_socket, send_all, send_text, take_event }
-import lib.turn { Said, Turn }
+import lib.speaker { Speaker }
 
 # How long one quiet socket read waits, so Steven's pipe is serviced.
 # One second: long enough for one TLS record to finish, short enough that
 # Steven's pipe is read while the room is quiet.
 const SLICE_MS: i32 = 1000
 
-# How long Steven may be silent in a turn before it is given up on.
-const TURN_LIMIT_MS: i64 = 180000
-
 # What the log says when the room's MCP config cannot be written.
 const WITHOUT_TOOLS: StrView = "steven runs without the room's tools"
 
-# The Linux agent's keep-alive interval.
-const PING_MS: i64 = 10000
-
-
-# The joined room and the Steven process that answers it.
-pub struct Room
-    room: String
-    peer_id: String
-    peer_name: String
-    peer_type: String
-    token: String
-    bearer: String
-    agast_token: String         # Steven's AGAST token, "" when it has none
-    steven_bin: String
-    steven: StevenOptions
-    request_log: String
-    gate: Gate
-    approval_ms: i64            # how long an approval card waits
-    tools: Option<McpFile>      # Steven's --mcp-config, removed with the room
-
-impl Room
-    # `text` with every secret the room holds redacted, for a log or a frame.
-    fn scrub(self: @Room, text: StrView) -> String
-        redact(text, [self.token.as_view(), self.bearer.as_view(), self.agast_token.as_view()])
-
-impl Drop for Room
-    fn drop(self: @&Room)
-        self.token.secure_clear()
-        self.bearer.secure_clear()
-        self.agast_token.secure_clear()
-
 # The access token for this server. A supplied token is used as it is.
 # Otherwise the operator logs in and the socket receives a 365-day host token.
-pub fn fetch_token<P: Post>(poster: @&P, dial: @Dial, supplied: StrView, wait: @LoginWait) -> Result<String, RunError>
+pub fn fetch_token<P: Exchange>(dialer: @&P, dial: @Dial, supplied: StrView, wait: @LoginWait) -> Result<String, RunError>
     if supplied.len != 0
         return Ok(string_from(supplied))
     let base: String = dial.https_base()
@@ -95,60 +53,57 @@ pub fn fetch_token<P: Post>(poster: @&P, dial: @Dial, supplied: StrView, wait: @
     let code: String = read_paste(wait, state.as_view())?
     var form: String = token_form(base.as_view(), code.as_view(), verifier.as_view())
     var request: String = post_request(host.as_view(), "/oauth/token/", "application/x-www-form-urlencoded", form.as_view(), "")
-    let exchanged: HttpReply = poster.post(request.as_view())?
+    let exchanged: HttpReply = dialer.exchange(request.as_view())?
     request.secure_clear()
     form.secure_clear()
     var body: String = require_ok(exchanged)?
     var short: String = json_string_field(body.as_view(), "access_token")?
     body.secure_clear()
     defer short.secure_clear()
-    let minted: String = mint_json(poster, host.as_view(), short.as_view())?
-    revoke_short(poster, host.as_view(), short.as_view())?
+    let minted: String = mint_json(dialer, host.as_view(), short.as_view())?
+    revoke_short(dialer, host.as_view(), short.as_view())?
     Ok(minted)
 
-fn mint_json<P: Post>(poster: @&P, host: StrView, short: StrView) -> Result<String, RunError>
+fn mint_json<P: Exchange>(dialer: @&P, host: StrView, short: StrView) -> Result<String, RunError>
     let body: String = mint_body()
     var request: String = post_request(host, "/api/host-tokens/", "application/json", body.as_view(), short)
-    let reply: HttpReply = poster.post(request.as_view())?
+    let reply: HttpReply = dialer.exchange(request.as_view())?
     request.secure_clear()
     var text: String = require_ok(reply)?
     let token: String = json_string_field(text.as_view(), "token")?
     text.secure_clear()
     Ok(token)
 
-fn revoke_short<P: Post>(poster: @&P, host: StrView, short: StrView) -> Result<(), RunError>
+fn revoke_short<P: Exchange>(dialer: @&P, host: StrView, short: StrView) -> Result<(), RunError>
     let body: String = revoke_form(short)
     var request: String = post_request(host, "/oauth/revoke_token/", "application/x-www-form-urlencoded", body.as_view(), short)
-    let reply: HttpReply = poster.post(request.as_view())?
+    let reply: HttpReply = dialer.exchange(request.as_view())?
     request.secure_clear()
     var text: String = require_ok(reply)?
     text.secure_clear()
     Ok(())
 
 # Join the room on `conn` and answer each chat the room's gate lets through
-# until the server closes. A Steven that exits is reported to the room, and
-# the next turn starts a new one.
-pub fn run_room<S: Read + Write + SockClock>(conn: @&TlsStream<S>, dial: @Dial, room: @Room, pending: Vec<u8>) -> Result<(), RunError>
+# until the server closes. A Steven that exits or is silent past the room's
+# limit is reported to the room, and the next turn starts a new one: it
+# resumes the last one's session, or, with none, is given the room's recent
+# messages, fetched through `dialer`.
+pub fn run_room<S: Read + Write + SockClock, P: Exchange>(
+    conn: @&TlsStream<S>, dialer: @&P, dial: @Dial, room: @Room, pending: Vec<u8>
+) -> Result<(), RunError>
     match conn.stream.set_read_timeout(SLICE_MS)
         Ok(_) => pass
         Err(_) => return Err(socket_err("the socket timeout could not be set"))
-    var speaker: Speaker = Speaker {
-        model: None,
-        turn: None,
-        asked: string_new(),
-        model_name: string_new(),
-        lines: Lines { pending: string_new() },
-        queue: vec_new<String>(),
-        heard: Instant.now(),
-        pinged: Instant.now(),
-        waiting: None,
-    }
+    var speaker: Speaker = Speaker.new()
     let _woke: bool = speaker.wake(room)
     let joined: String = log_url(dial, room.room.as_view(), room.peer_id.as_view())
     eprint("adele: joined {joined.as_view()}\n")
     var inbox: Inbox = Inbox.new(pending)
     loop
         send_all(conn, speaker.listen(room))?
+        if speaker.retry
+            let seed: Seed = room_history(dialer, dial, room, speaker.asked.as_view())
+            send_all(conn, speaker.retry_turn(room, @seed))?
         let open: bool = pull_socket(conn, @&inbox)?
         match take_event(conn, @&inbox, room.peer_id.as_view(), room.gate)?
             Event.Closed =>
@@ -163,205 +118,24 @@ pub fn run_room<S: Read + Write + SockClock>(conn: @&TlsStream<S>, dial: @Dial, 
             return Ok(())
         if not speaker.busy() and speaker.queue.len != 0
             let asked: String = speaker.queue.remove(0)
-            send_all(conn, speaker.begin(room, asked))?
+            var seed: Seed = Seed.empty()
+            if speaker.seeds()
+                seed = room_history(dialer, dial, room, asked.as_view())
+            send_all(conn, speaker.begin(room, asked, @seed))?
         match speaker.keep_alive()
             Some(ping) => send_text(conn, ping.as_view())?
             None => pass
 
-# Steven, the turn it is answering, and the chats waiting behind it. Each
-# step returns the frames the room is to be sent, already redacted.
-struct Speaker
-    model: Option<Model>
-    turn: Option<Turn>
-    asked: String
-    model_name: String
-    lines: Lines
-    queue: Vec<String>
-    heard: Instant           # Steven's last output, or the turn's start
-    pinged: Instant
-    waiting: Option<Pending> # the card Steven is blocked on
-
-impl Speaker
-    fn busy(self: @Speaker) -> bool
-        self.turn.is_some()
-
-    # Start Steven if none is running. False, logged, when it cannot start.
-    fn wake(self: @&Speaker, room: @Room) -> bool
-        if self.model.is_some()
-            return true
-        let workspace_dir: StrView = room.steven.cwd.as_view()
-        let entries: Vec<String> = child_env(room.token.as_view(), room.bearer.as_view(), workspace_dir)
-        var views: Vec<StrView> = vec_new<StrView>()
-        env_views(@entries, @&views)
-        let env: Span<StrView> = span_from_vec<StrView>(@views)
-        match model_start(room.steven_bin.as_view(), @room.steven, env)
-            Ok(model) =>
-                self.model = Some(model)
-                self.lines.pending = string_new()
-                eprint("adele: steven running\n")
-                true
-            Err(err) =>
-                eprint("adele: {err.text()}\n")
-                false
-
-    # Light the lamp and give Steven the chat `asked`.
-    fn begin(self: @&Speaker, room: @Room, asked: String) -> Vec<String>
-        let heard: String = room.scrub(asked.as_view())
-        eprint("adele: heard {heard.as_view()}\n")
-        let turn: Turn = Turn.new(self.model_name.as_view())
-        var out: Vec<String> = vec_new<String>()
-        out.push(turn.opening())
-        if not self.wake(room)
-            out.push(thinking_error("steven did not start"))
-            return out
-        let line: String = user_line(asked.as_view())
-        let written: bool = match @&self.model
-            Some(model) => model_write(model, line.as_view()).is_ok()
-            None => false
-        self.turn = Some(turn)
-        self.asked = asked
-        self.heard = Instant.now()
-        if not written
-            out.push(self.lost(room))
-        out
-
-    # What Steven said since the last call, as frames; and the error frame
-    # for a Steven that has exited or gone quiet past TURN_LIMIT_MS.
-    fn listen(self: @&Speaker, room: @Room) -> Vec<String>
-        var ended: bool = false
-        match @&self.model
-            Some(model) =>
-                model_drain(model)
-                let pulled: Pulled = pull_model(model, @&self.lines)
-                if pulled.any
-                    self.heard = Instant.now()
-                ended = pulled.ended or model_exited(model)
-            None => return vec_new<String>()
-        var out: Vec<String> = self.speak_lines(room)
-        if ended
-            out.push(self.lost(room))
-            return out
-        let expired: Option<Settled> = match @self.waiting
-            Some(pending) => if pending.expired() then Some(pending.expire()) else None
-            None => None
-        match expired
-            Some(settled) =>
-                eprint("adele: nobody answered the card in time: denied\n")
-                self.answer(room, settled, @&out)
-            None => pass
-        let silent: bool = self.heard.elapsed().as_millis() > TURN_LIMIT_MS
-        if self.busy() and self.waiting.is_none() and silent
-            eprint("adele: steven did not answer\n")
-            self.model = None
-            self.turn = None
-            out.push(thinking_error("steven did not answer"))
-        out
-
-    fn speak_lines(self: @&Speaker, room: @Room) -> Vec<String>
-        var out: Vec<String> = vec_new<String>()
-        loop
-            let line: String = match take_line(@&self.lines)
-                Some(l) => l
-                None => return out
-            match init_of(line.as_view())
-                Some(init) =>
-                    out.push(room.scrub(init.capabilities.as_view()))
-                    if init.model.len() != 0
-                        self.model_name = string_from(init.model.as_view())
-                None => pass
-            let peer: StrView = room.peer_id.as_view()
-            match asked_of(line.as_view(), peer, room.approval_ms, QUESTION_LIMIT_MS)
-                Some(asked) =>
-                    self.ask_room(room, asked, @&out)
-                    continue
-                None => pass
-            let said: Said = match @&self.turn
-                Some(turn) => turn.hear(line.as_view())
-                None => continue
-            for i in 0..said.frames.len
-                out.push(room.scrub(said.frames[i].as_view()))
-            if said.finished
-                self.close_turn(room)
-
-    # Put Steven's request to the room. A request made while another waits
-    # cannot happen (Steven blocks on each); the older one is denied first.
-    fn ask_room(self: @&Speaker, room: @Room, asked: Asked, out: @&Vec<String>)
-        self.refuse_waiting("another request replaced it")
-        let shown: String = room.scrub(asked.pending.tool.as_view())
-        eprint("adele: steven asks the room about {shown.as_view()}\n")
-        for i in 0..asked.frames.len
-            out.push(room.scrub(asked.frames[i].as_view()))
-        self.waiting = Some(asked.pending)
-
-    # The room's `reply`, given to Steven when it answers the card waiting.
-    fn settle(self: @&Speaker, room: @Room, reply: @Reply) -> Vec<String>
-        var out: Vec<String> = vec_new<String>()
-        let settled: Option<Settled> = match @self.waiting
-            Some(pending) => pending.settle(reply)
-            None => None
-        match settled
-            Some(s) =>
-                eprint("adele: the room answered the card\n")
-                self.answer(room, s, @&out)
-            None => pass
-        out
-
-    # Give Steven how the card ended, close it, and send the room its frames.
-    fn answer(self: @&Speaker, room: @Room, settled: Settled, out: @&Vec<String>)
-        self.waiting = None
-        self.heard = Instant.now()
-        let written: bool = self.tell_steven(settled.line.as_view())
-        for i in 0..settled.frames.len
-            out.push(room.scrub(settled.frames[i].as_view()))
-        if not written and self.busy()
-            out.push(self.lost(room))
-
-    # Deny the card waiting, if there is one, saying `why`.
-    # A Steven that cannot read it is gone already; nothing is allowed.
-    fn refuse_waiting(self: @&Speaker, why: StrView)
-        let deny: String = match @self.waiting
-            Some(pending) => pending.refusal(why)
-            None => return
-        self.waiting = None
-        let _told: bool = self.tell_steven(deny.as_view())
-
-    # Write `line` to Steven's stdin: false when there is no Steven to read it.
-    fn tell_steven(self: @&Speaker, line: StrView) -> bool
-        match @&self.model
-            Some(model) => model_write(model, line).is_ok()
-            None => false
-
-    fn close_turn(self: @&Speaker, room: @Room)
-        match @&self.turn
-            Some(turn) =>
-                self.model_name = string_from(turn.model())
-                let spoken: String = room.scrub(turn.answer())
-                eprint("adele: replied {spoken.as_view()}\n")
-            None => return
-        self.turn = None
-        self.waiting = None
-        let log: StrView = room.request_log.as_view()
-        note_turn(log, self.asked.as_view(), room.token.as_view(), room.bearer.as_view())
-
-    # Steven is gone: log why, end its turn, and give the room the error
-    # frame. The next chat starts a new Steven.
-    fn lost(self: @&Speaker, room: @Room) -> String
-        let report: String = match @&self.model
-            Some(model) => model_report(model)
-            None => string_from("steven exited")
-        self.model = None
-        self.turn = None
-        self.waiting = None
-        let shown: String = room.scrub(report.as_view())
-        eprint("adele: {shown.as_view()}\n")
-        thinking_error(shown.as_view())
-
-    # A JSON ping every PING_MS, as the Linux agent sends.
-    fn keep_alive(self: @&Speaker) -> Option<String>
-        if self.pinged.elapsed().as_millis() < PING_MS
-            return None
-        self.pinged = Instant.now()
-        Some(json_ping())
+# The room's recent messages for a Steven that starts fresh; none, logged,
+# when the server does not give them.
+fn room_history<P: Exchange>(dialer: @&P, dial: @Dial, room: @Room, asked: StrView) -> Seed
+    let host: String = dial.host_header()
+    match fetch_seed(dialer, host.as_view(), room.room.as_view(), room.token.as_view(), asked)
+        Ok(seed) => seed
+        Err(err) =>
+            let why: String = room.scrub(err.text())
+            eprint("adele: the room's history was not fetched: {why.as_view()}\n")
+            Seed.empty()
 
 # A token supplied in the environment, or empty when the operator must log in.
 pub fn supplied_token() -> Result<String, RunError>
@@ -400,73 +174,16 @@ pub fn request_log_path() -> String
         Some(path) => string_from(path)
         None => string_new()
 
-struct Lines
-    pending: String
-
-fn note_turn(path: StrView, sentence: StrView, token: StrView, bearer: StrView)
-    if path.len == 0 or sentence.len == 0
-        return
-    let body: String = match read_file(path)
-        Ok(text) => text
-        Err(_) => return
-    if token.len >= 8 and body.as_view().contains(token)
-        return
-    if bearer.len >= 8 and body.as_view().contains(bearer)
-        return
-    if not body.as_view().contains(sentence)
-        return
-    let shown: String = redact(sentence, [token, bearer])
-    eprint("adele: steven turn: {shown.as_view()}\n")
-
-fn user_line(text: StrView) -> String
-    var buf: Vec<u8> = vec_new<u8>()
-    let _p: bool = buf.push_span(span_from_strview("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":"))
-    json_emit_string(text, @&buf)
-    let _s: bool = buf.push_span(span_from_strview("}}\n"))
-    string_from_bytes(span_from_vec<u8>(@buf))
-
-fn take_line(lines: @&Lines) -> Option<String>
-    let view: StrView = lines.pending.as_view()
-    let nl: i64 = view.find_byte('\n')
-    if nl >= view.len
-        return None
-    let line: String = string_from(view.take(nl))
-    let rest: String = string_from(view.skip(nl + 1))
-    lines.pending = rest
-    Some(line)
-
-# What one read of Steven's stdout gave: any bytes, and whether it ended.
-struct Pulled
-    any: bool
-    ended: bool
-
-# Everything Steven's stdout holds now. A failed read is its end.
-fn pull_model(model: @&Model, lines: @&Lines) -> Pulled
-    var buf: [4096]u8
-    var any: bool = false
-    loop
-        match model_read(model, @buf)
-            Ok(got) =>
-                match got
-                    Some(n) =>
-                        if n == 0
-                            return Pulled { any: any, ended: true }
-                        for i in 0..n
-                            lines.pending.push(buf[i])
-                        any = true
-                    None => return Pulled { any: any, ended: false }
-            Err(_) => return Pulled { any: any, ended: true }
-
 # The join target. It contains the token; only the socket may see it.
 pub fn join_target(room: @Room) -> String
     request_target(room.room.as_view(), room.peer_id.as_view(), room.peer_type.as_view(), room.peer_name.as_view(), room.token.as_view())
 
 # The room Steven will answer: a supplied token, or a 365-day host token.
-pub fn prepare_room<P: Post>(opts: @Options, dial: @Dial, poster: @&P) -> Result<Room, RunError>
+pub fn prepare_room<P: Exchange>(opts: @Options, dial: @Dial, dialer: @&P) -> Result<Room, RunError>
     var supplied: String = supplied_token()?
     defer supplied.secure_clear()
     let wait: LoginWait = login_wait()
-    var token: String = fetch_token(poster, dial, supplied.as_view(), @wait)?
+    var token: String = fetch_token(dialer, dial, supplied.as_view(), @wait)?
     let bearer: String = load_bearer()
     let given: Option<StrView> = match @opts.steven
         Some(path) => Some(path.as_view())
@@ -504,6 +221,7 @@ pub fn prepare_room<P: Post>(opts: @Options, dial: @Dial, poster: @&P) -> Result
         request_log: request_log_path(),
         gate: opts.gate,
         approval_ms: approval_limit_ms(env_get("ADELE_APPROVAL_TIMEOUT_S")),
+        hung_ms: hung_limit_ms(env_get("ADELE_HUNG_LIMIT_S")),
         tools: tools,
     })
 
@@ -532,8 +250,10 @@ fn room_tools(dial: @Dial, token: StrView, agast: Option<McpServer>) -> Option<M
 
 # Upgrade `conn` with the room's token and answer chat until the server closes.
 # The target is wiped as soon as the handshake has been written.
-pub fn speak<S: Read + Write + SockClock>(conn: @&TlsStream<S>, dial: @Dial, room: @Room, host: StrView) -> Result<(), RunError>
+pub fn speak<S: Read + Write + SockClock, P: Exchange>(
+    conn: @&TlsStream<S>, dialer: @&P, dial: @Dial, room: @Room, host: StrView
+) -> Result<(), RunError>
     var target: String = join_target(room)
     defer target.secure_clear()
     let up: Upgrade = upgrade(conn, host, target.as_view())?
-    run_room(conn, dial, room, up.rest)
+    run_room(conn, dialer, dial, room, up.rest)

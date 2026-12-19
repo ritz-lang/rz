@@ -16,6 +16,7 @@ import ritzlib.sys { O_CREAT, O_EXCL, O_RDWR }
 import ritzlib.time { now_unix_ns, sleep_ms }
 import ritzlib.timer { now_millis }
 
+import lib.progress { Progress, progress_off }
 import lib.tool_core { ToolError }
 
 # How long one poll waits before checking whether the child has exited,
@@ -46,15 +47,24 @@ pub struct Finished
 pub fn run_to_end(
     dir: StrView, program: StrView, args: Span<StrView>, input: StrView, limit_ms: i64
 ) -> Result<Finished, ToolError>
+    var quiet: Progress = progress_off()
+    run_watched(dir, program, args, input, limit_ms, @&quiet)
+
+# run_to_end, telling `progress` of the run at each poll slice while it
+# lasts (Bash's foreground call in a streaming session).
+pub fn run_watched(
+    dir: StrView, program: StrView, args: Span<StrView>, input: StrView, limit_ms: i64,
+    progress: @&Progress
+) -> Result<Finished, ToolError>
     let begun: Started = start(dir, program, args, input)?
     var child: Child = begun.child
     var streams: Streams = begun.streams
     let deadline: i64 = now_millis() + limit_ms
-    let drained: Option<i32> = streams.drain(@&child, deadline)
+    let drained: Option<i32> = streams.drain(@&child, deadline, progress)
     streams.close()
     let exited: Option<i32> = match drained
         Some(code) => Some(code)
-        None => wait_until(@&child, deadline)?
+        None => wait_until(@&child, deadline, progress)?
     match exited
         Some(_) => pass
         None => child.stop()
@@ -166,8 +176,12 @@ pub fn start(dir: StrView, program: StrView, args: Span<StrView>, input: StrView
             Err(e)
 
 # The child's exit code once it exits, or None when `deadline` passes first.
-pub fn wait_until(child: @&Child, deadline: i64) -> Result<Option<i32>, ToolError>
+# `progress` is told of the run at each check.
+pub fn wait_until(
+    child: @&Child, deadline: i64, progress: @&Progress
+) -> Result<Option<i32>, ToolError>
     loop
+        progress.tick()
         let state: Option<i32> = match child.try_wait()
             Ok(found) => found
             Err(e) => return Err(ToolError.Spawn(e))
@@ -189,9 +203,13 @@ impl Streams
     # Read both pipes until both end, `deadline` passes, or the child exits
     # while they are quiet: then a pipe still open is held by a program it
     # started, which this run does not wait for. Some(the exit code) when
-    # the child was collected here.
-    pub fn drain(self: @&Streams, child: @&Child, deadline: i64) -> Option<i32>
+    # the child was collected here. `progress` is told of the run at each
+    # poll slice.
+    pub fn drain(
+        self: @&Streams, child: @&Child, deadline: i64, progress: @&Progress
+    ) -> Option<i32>
         while self.out.valid() or self.err.valid()
+            progress.tick()
             let left: i64 = deadline - now_millis()
             if left <= 0
                 return None

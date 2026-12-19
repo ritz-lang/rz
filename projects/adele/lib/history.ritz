@@ -1,0 +1,143 @@
+# The room's recent conversation, for a Steven that starts with no session
+# to resume: the server's message list (GET /api/conversations/<room>/messages/)
+# made into a preamble that goes before the first chat Steven is given, so
+# it knows where the room left off.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.encode { query_encode }
+import lib.error { RunError }
+import lib.events { char_prefix }
+import lib.httpio { Exchange, HttpReply, get_request, require_ok }
+
+# How many of the newest messages are asked for: partial answer pieces are
+# stored too, so more than are kept.
+const HISTORY_LIMIT: i64 = 50
+# How many messages the preamble keeps, the newest.
+const SEED_MESSAGES: i64 = 20
+# The most of the preamble, in bytes, and of one message in it, in characters.
+const SEED_BYTES: i64 = 16384
+const MESSAGE_CHARS: i64 = 2000
+
+const OPENING: StrView = "[Earlier in this room, for context. Answer the chat after it.]\n"
+const CLOSING: StrView = "[End of earlier messages]\n\n"
+
+# The preamble and how many messages it holds; empty when there are none.
+pub struct Seed
+    text: String
+    count: i64
+
+impl Seed
+    # No earlier messages.
+    pub fn empty() -> Seed
+        Seed { text: string_new(), count: 0 }
+
+    # `asked`, after the preamble when there is one.
+    pub fn prompt(self: @Seed, asked: StrView) -> String
+        var out: String = string_from(self.text.as_view())
+        out.push_str(asked)
+        out
+
+# The request target for the room's newest HISTORY_LIMIT messages.
+pub fn history_target(room: StrView) -> String
+    let name: String = query_encode(room)
+    var out: String = string_from("/api/conversations/")
+    out.push_str(name.as_view())
+    format_into(@&out, "/messages/?limit={HISTORY_LIMIT}")
+    out
+
+# The room's messages in `body`, oldest first, as a preamble: chats and
+# whole answers, "<name>: <text>", the newest SEED_MESSAGES within
+# SEED_BYTES. A last chat that is `asked` is left out: it follows the
+# preamble. A body that is not a message list is an empty Seed.
+pub fn seed_of(body: StrView, asked: StrView) -> Seed
+    let value: Json = match json_parse(body)
+        Ok(v) => v
+        Err(_) => return Seed.empty()
+    let list: @Json = match value.get_field("messages")
+        Some(found) => found
+        None => return Seed.empty()
+    var lines: Vec<String> = vec_new<String>()
+    for i in 0..list.array_len()
+        match list.get_index(i)
+            Some(item) =>
+                match conversation_line(item)
+                    Some(line) => lines.push(line)
+                    None => pass
+            None => pass
+    if lines.len != 0 and ends_with_asked(list, asked)
+        let _dropped: String = lines.remove(lines.len - 1)
+    preamble(@lines)
+
+# True when the last message in `list` is the chat `asked`.
+fn ends_with_asked(list: @Json, asked: StrView) -> bool
+    let n: i64 = list.array_len()
+    if n == 0
+        return false
+    match list.get_index(n - 1)
+        Some(last) =>
+            last.string_field("message_type").unwrap_or("").eq("chat") and
+                last.string_field("text").unwrap_or("").eq(asked)
+        None => false
+
+# "<name>: <text>\n" for a chat or a whole answer; None for anything else.
+fn conversation_line(item: @Json) -> Option<String>
+    let kind: StrView = item.string_field("message_type").unwrap_or("")
+    if not kind.eq("chat") and not kind.eq("claude_response")
+        return None
+    if is_partial(item)
+        return None
+    let text: StrView = item.string_field("text").unwrap_or("").trim()
+    if text.len == 0
+        return None
+    let name: StrView = item.string_field("peer_name").unwrap_or("someone")
+    var line: String = string_from(name)
+    line.push_str(": ")
+    line.push_str(char_prefix(text, MESSAGE_CHARS))
+    line.push('\n')
+    Some(line)
+
+fn is_partial(item: @Json) -> bool
+    match item.get_field("metadata")
+        Some(meta) =>
+            match meta.get_field("partial")
+                Some(flag) => flag.get_bool().unwrap_or(false)
+                None => false
+        None => false
+
+# The newest of `lines` that fit, oldest first, between OPENING and CLOSING.
+fn preamble(lines: @Vec<String>) -> Seed
+    let budget: i64 = SEED_BYTES - OPENING.len - CLOSING.len
+    var first: i64 = lines.len
+    var used: i64 = 0
+    while first > 0 and lines.len - first < SEED_MESSAGES
+        let size: i64 = lines[first - 1].len()
+        if used + size > budget
+            break
+        used += size
+        first -= 1
+    if first == lines.len
+        return Seed.empty()
+    var text: String = string_from(OPENING)
+    for i in first..lines.len
+        text.push_str(lines[i].as_view())
+    text.push_str(CLOSING)
+    Seed { text: text, count: lines.len - first }
+
+# The room's recent messages from the server at `host`, with `token`.
+# The request, which holds the token, is cleared once sent.
+pub fn fetch_seed<P: Exchange>(
+    dialer: @&P, host: StrView, room: StrView, token: StrView, asked: StrView
+) -> Result<Seed, RunError>
+    let target: String = history_target(room)
+    var request: String = get_request(host, target.as_view(), token)
+    let reply: Result<HttpReply, RunError> = dialer.exchange(request.as_view())
+    request.secure_clear()
+    var body: String = require_ok(reply?)?
+    let seed: Seed = seed_of(body.as_view(), asked)
+    body.secure_clear()
+    Ok(seed)

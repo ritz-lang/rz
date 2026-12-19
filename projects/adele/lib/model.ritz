@@ -5,6 +5,8 @@
 # between lines. Harland pipes have no O_NONBLOCK; poll is the wait both
 # targets share. The access token is not part of the child's environment.
 # The end of stderr is kept, so when Steven exits the room is told why.
+# Steven leads a process group of its own: stopping it stops what its tools
+# started too, such as a build.
 import ritzlib.command { Child, Command, find_command }
 import ritzlib.fd { Fd, Pipe, fd_adopt, pipe }
 import ritzlib.fs { is_dir, is_file, read_file }
@@ -36,6 +38,22 @@ pub const DEFAULT_MODEL: StrView = "opus"
 # How much of stderr is kept, and how many of its last lines a report gives.
 const TAIL_BYTES: i64 = 2048
 const TAIL_LINES: i64 = 4
+
+# How long Steven may be silent in a turn before it is stopped. Steven
+# prints progress while a tool runs, so only a hung one is silent this long;
+# it is above Bash's own 600 s limit.
+const HUNG_DEFAULT_S: i64 = 900
+const MS_PER_S: i64 = 1000
+
+# The silence limit in milliseconds: `value` ($ADELE_HUNG_LIMIT_S), in
+# whole seconds, or HUNG_DEFAULT_S when it is unset or not a positive number.
+pub fn hung_limit_ms(value: Option<StrView>) -> i64
+    let seconds: i64 = match value
+        Some(text) => text.trim().parse_i64().unwrap_or(HUNG_DEFAULT_S)
+        None => HUNG_DEFAULT_S
+    if seconds < 1
+        return HUNG_DEFAULT_S * MS_PER_S
+    seconds * MS_PER_S
 
 # The end of a child's stderr: at most TAIL_BYTES, cut at a line start.
 pub struct ExitTail
@@ -99,7 +117,7 @@ pub struct Model
 
 impl Drop for Model
     fn drop(self: @&Model)
-        self.child.stop()
+        self.child.stop_group()
         self.to_child.close_quiet()
         self.from_child.close_quiet()
         self.err_child.close_quiet()
@@ -128,9 +146,10 @@ impl RoomTools
         out
 
 impl StevenOptions
-    # The Command that runs `bin` with these options. Its streams and
-    # environment are the caller's to set.
-    pub fn command(self: @StevenOptions, bin: StrView) -> Command
+    # The Command that runs `bin` with these options, taking up the session
+    # `resume` when there is one. Its streams and environment are the
+    # caller's to set.
+    pub fn command(self: @StevenOptions, bin: StrView, resume: Option<StrView>) -> Command
         var cmd: Command = Command.new(bin)
         cmd.arg("-p")
         cmd.arg("--input-format")
@@ -154,7 +173,13 @@ impl StevenOptions
                 cmd.arg("--scripted")
                 cmd.arg(path.as_view())
             None => pass
+        match resume
+            Some(id) =>
+                cmd.arg("--resume")
+                cmd.arg(id)
+            None => pass
         cmd.current_dir(self.cwd.as_view())
+        cmd.own_group()
         cmd
 
 # The model to ask for: `flag` (--model), else `env` ($ADELE_MODEL), else
@@ -254,12 +279,13 @@ fn take_fd(fd: @&Fd) -> Fd
     *fd = fd_adopt(-1)
     held
 
-# Start one steven at `bin` with `opts`, its environment exactly `env`.
+# Start one steven at `bin` with `opts`, taking up the session `resume`
+# when there is one, its environment exactly `env`.
 pub fn model_start(
-    bin: StrView, opts: @StevenOptions, env: Span<StrView>
+    bin: StrView, opts: @StevenOptions, resume: Option<StrView>, env: Span<StrView>
 ) -> Result<Model, RunError>
     var pipes: StevenPipes = open_pipes()?
-    var cmd: Command = opts.command(bin)
+    var cmd: Command = opts.command(bin, resume)
     cmd.stdin_from(@pipes.stdin.read)
     cmd.stdout_to(@pipes.stdout.write)
     cmd.stderr_to(@pipes.stderr.write)
@@ -320,7 +346,7 @@ pub fn model_exited(self: @&Model) -> bool
 # Stop steven if it still runs, and say why it is gone.
 pub fn model_report(self: @&Model) -> String
     if not model_exited(self)
-        self.child.stop()
+        self.child.stop_group()
     model_drain(self)
     exit_report(self.status, @self.tail)
 
