@@ -63,8 +63,6 @@ import zeus.zeus_client {
     zeus_client_peek_response_slot,
     zeus_client_sweep_resp_ring,
     zeus_client_peek_request_slot,
-    worker_handle_get_arena,
-    worker_handle_get_slot_arena,
     WorkerHandle
 }
 import zeus.ring {
@@ -374,10 +372,9 @@ fn handle_zeus_proxy(path: *u8, path_len: i32) -> i32
         g_proxy_ring_full = g_proxy_ring_full + 1
         return ctx_text(503, "zeus request ring full\n")
 
-    var arena: DataArena
-    worker_handle_get_slot_arena(handle, claimed_slot, @arena)
-    if not data_arena_valid(@arena)
-        return ctx_text(503, "zeus arena unavailable\n")
+    var arena: DataArena = match handle.slot_arena(claimed_slot)
+        Some(a) => a
+        None => return ctx_text(503, "zeus arena unavailable\n")
 
     # Allocate + copy path bytes
     let path_dst: *u8 = data_arena_alloc(@arena, path_len as i64)
@@ -558,8 +555,12 @@ fn handle_zeus_proxy_continuation(task: @&Task) -> TaskStep
             return TaskStep.Done
 
         # Per-slot arena view to resolve the response header + body offsets.
-        var arena: DataArena
-        worker_handle_get_slot_arena(handle, st.claimed_slot, @arena)
+        let arena: DataArena = match handle.slot_arena(st.claimed_slot)
+            Some(a) => a
+            None =>
+                g_proxy_handle_null = g_proxy_handle_null + 1
+                valet_proxy_state_clear(task)
+                return TaskStep.Done
         valet_proxy_state_clear(task)
 
         # Pass the worker's pre-baked HTTP response prefix through verbatim.
@@ -787,6 +788,9 @@ pub fn main(args: Span<StrView>) -> i32
     # serving its built-in routes and instead forwards every request to a
     # zeus daemon over the shm ring.  See handle_zeus_proxy above.
     let zeus_sock: StrView = cli_path(@parsed, "zeus-socket")
+    # The zeus client's pages: handlers reach the client through
+    # g_zeus_client_ptr for as long as valet_run serves.
+    var zeus_client_mem: Option<MappedMemory> = None
     if zeus_sock.len > 0
         print("Zeus reverse-proxy mode enabled\n")
         print("  zeus socket: {zeus_sock}\n")
@@ -795,7 +799,9 @@ pub fn main(args: Span<StrView>) -> i32
         # handler invocations (handlers reach it via g_zeus_client_ptr).
         var client: *ZeusClient = null
         match mmap_anon(4096)
-            Ok(m) => client = m.ptr as *ZeusClient
+            Ok(m) =>
+                client = m.bytes().ptr as *ZeusClient
+                zeus_client_mem = Some(m)
             Err(_) =>
                 eprint("valet: failed to allocate zeus client\n")
                 return 1

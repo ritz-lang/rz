@@ -1,9 +1,8 @@
 # The guest's sockets over netd's exchange mapped into guest memory: the
 # record the host answers OP_NET_MAP with, where the mapping lies, and when
 # the guest rings netd's doorbell.
-import ritzlib.mapping { mmap_anon }
+import ritzlib.mapping { MappedMemory, mmap_anon }
 import ritzlib.option { Option }
-import ritzlib.span { Span }
 
 import net_abi.app { APP_REGION_SIZE }
 import libnet.ring { app_mark_service }
@@ -39,17 +38,19 @@ impl Doorbell for FakeBell
 
 var g_link: GuestLink<FakeBell>
 
-# A link over a fresh region, as the host maps it: all zero.
-[[test_helper]]
-fn fresh_link() -> u64
-    let region: Span<u8> = match mmap_anon(APP_REGION_SIZE as i64)
+# A link over a fresh region, as the host maps it: all zero. g_link uses
+# the region for as long as the returned MappedMemory lives.
+fn fresh_link() -> MappedMemory
+    let region: MappedMemory = match mmap_anon(APP_REGION_SIZE as i64)
         Ok(m) => m
-        Err(_) =>
-            assert false, "a region to lay the exchange over"
-            return 0
+        Err(_) => unreachable("an anonymous region for the exchange maps")
     g_link.bell = FakeBell { clock: 0, rings: 0, rung: 0 }
-    g_link.init(region.ptr as u64, MapRecord { handle: 42, dns: None, mtu: Some(1500) })
-    region.ptr as u64
+    g_link.init(region_at(@region), MapRecord { handle: 42, dns: None, mtu: Some(1500) })
+    region
+
+# The address the exchange lies at.
+fn region_at(region: @MappedMemory) -> u64
+    region.bytes().ptr as u64
 
 fn peer() -> Inet4
     Inet4 { ip: [10, 0, 2, 2], port: 80 }
@@ -129,7 +130,7 @@ fn test_state_fits_its_pages() -> i32
 # parks: an awake netd re-checks every ring before it parks.
 [[test]]
 fn test_wait_rings_only_a_parked_netd_and_only_for_new_requests() -> i32
-    let region: u64 = fresh_link()
+    let region: MappedMemory = fresh_link()
     match g_link.tcp_connect(peer())
         Step.Later => pass
         Step.Done(_) =>
@@ -138,15 +139,15 @@ fn test_wait_rings_only_a_parked_netd_and_only_for_new_requests() -> i32
             assert false, "the request is published"
     assert g_link.wait(0, false), "awake"
     assert g_link.bell.rings == 0, "netd is awake: no ring"
-    app_mark_service(region, true)
+    app_mark_service(region_at(@region), true)
     assert g_link.wait(0, false), "parked, nothing new"
     assert g_link.bell.rings == 0, "the request was already taken by a wait"
     0
 
 [[test]]
 fn test_wait_rings_the_exchange_handle_for_a_parked_netd() -> i32
-    let region: u64 = fresh_link()
-    app_mark_service(region, true)
+    let region: MappedMemory = fresh_link()
+    app_mark_service(region_at(@region), true)
     match g_link.udp_bind(0)
         Step.Later => pass
         Step.Done(_) =>
@@ -164,7 +165,7 @@ fn test_wait_rings_the_exchange_handle_for_a_parked_netd() -> i32
 # A wait with nothing moving spins at most SPIN_MS and hands back.
 [[test]]
 fn test_wait_spins_a_bounded_time_when_netd_is_quiet() -> i32
-    assert fresh_link() != 0, "mapped"
+    let region: MappedMemory = fresh_link()
     assert g_link.wait(1000, false), "a quiet wait ends"
     assert g_link.bell.clock <= 3, "within the spin bound"
     assert g_link.bell.clock >= 1, "it spun"

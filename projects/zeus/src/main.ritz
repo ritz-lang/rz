@@ -23,6 +23,7 @@
 
 import ritzlib.span { Span, span_of_bytes }
 import ritzlib.strview { StrView }
+import ritzlib.string { String }
 import ritzlib.fd { Fd, fd_borrow, poll, PollFd, POLLIN }
 import ritzlib.net { unix_accept, unix_send_fd }
 import ritzlib.fs { unlink }
@@ -32,6 +33,7 @@ import ritzlib.option
 import ritzlib.result
 import ritzlib.errno
 import zeus.daemon
+import zeus.shm { ShmRegion }
 import zeus.main_helpers
 import zeus.control
 
@@ -186,9 +188,18 @@ fn send_worker_info(ctx: *DaemonContext, client: @Fd)
             msg._pad1 = 0
             msg.payload_len = 8
             msg.worker_idx = i
-            msg.shm_size = slot.shm.mem.len
-            send_msg_with_fd(client, @&msg, slot.shm.fd)
+            match daemon_worker_shm(ctx, i)
+                Some(shm) => send_shm_info(client, @&msg, shm)
+                None => pass
         i = i + 1
+
+# Send `msg` for the worker on `shm`, with its memfd.
+fn send_shm_info(client: @Fd, msg: @&DaemonMessage, shm: @ShmRegion)
+    match shm.fd()
+        Some(fd) =>
+            msg.shm_size = shm.len()
+            send_msg_with_fd(client, msg, fd)
+        None => pass
 
 # A refused send skips this worker. The handshake still finishes.
 fn send_msg_with_fd(sock: @Fd, msg: @&DaemonMessage, fd: i32)
@@ -220,7 +231,10 @@ fn check_workers(ctx: *DaemonContext)
                     continue
 
                 # Spawn new worker
-                match spawn_worker(slot.shm.fd, slot.shm.mem.len, i, g_worker_count, g_app_module)
+                let respawned: Option<i32> = match daemon_worker_shm(ctx, i)
+                    Some(shm) => spawn_on_shm(shm, i, g_worker_count, g_app_module)
+                    None => None
+                match respawned
                     Some(pid) =>
                         daemon_mark_worker_running(ctx, i, pid)
                         print("zeus: respawned worker {i} (pid {pid})\n")
@@ -357,7 +371,10 @@ fn initiate_hot_reload(ctx: *DaemonContext)
             if !reprepare_worker(ctx, i)
                 i = i + 1
                 continue
-            match spawn_worker(slot.shm.fd, slot.shm.mem.len, i, g_worker_count, g_app_module)
+            let reloaded: Option<i32> = match daemon_worker_shm(ctx, i)
+                Some(shm) => spawn_on_shm(shm, i, g_worker_count, g_app_module)
+                None => None
+            match reloaded
                 Some(pid) => daemon_mark_worker_running(ctx, i, pid)
                 None =>
                     print("zeus: failed to reload worker\n")
@@ -371,24 +388,35 @@ fn initiate_hot_reload(ctx: *DaemonContext)
 # Startup
 # ============================================================================
 
+# Fork worker `idx` on `shm` (daemon_worker_shm): its pid, or None when the
+# fork fails.
+fn spawn_on_shm(shm: @ShmRegion, idx: i32, worker_count: i32, app: StrView) -> Option<i32>
+    let fd: i32 = match shm.fd()
+        Some(f) => f
+        None => return None
+    spawn_worker(fd, shm.len(), idx, worker_count, app)
+
 fn spawn_workers(ctx: *DaemonContext, opts: *ZeusOptions) -> i32
     print("zeus: spawning workers...\n")
 
     var i: i32 = 0
     while i < opts.worker_count
-        let slot_idx: i32 = daemon_alloc_worker_slot(ctx)
-        if slot_idx < 0
-            print("zeus: failed to allocate worker slot\n")
-            return -1
+        let slot_idx: i32 = match daemon_alloc_worker_slot(ctx)
+            Ok(n) => n
+            Err(e) =>
+                let why: String = e.describe()
+                print("zeus: failed to allocate worker slot: {why}\n")
+                return -1
 
         let result: i32 = daemon_prepare_worker(ctx, slot_idx)
         if result < 0
             print("zeus: failed to prepare worker\n")
             return -1
 
-        # Fork worker
-        let slot: *WorkerSlot = daemon_get_worker_slot(ctx, slot_idx)
-        let pid: i32 = match spawn_worker(slot.shm.fd, slot.shm.mem.len, slot_idx, opts.worker_count, opts.app_module)
+        let spawned: Option<i32> = match daemon_worker_shm(ctx, slot_idx)
+            Some(shm) => spawn_on_shm(shm, slot_idx, opts.worker_count, opts.app_module)
+            None => None
+        let pid: i32 = match spawned
             Some(p) => p
             None =>
                 print("zeus: failed to spawn worker\n")

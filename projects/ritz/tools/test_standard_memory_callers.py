@@ -7,8 +7,8 @@ heap_free, mmap_failed and sys_mmap/sys_munmap. Their idiomatic replacements:
 
 * an owned buffer: `Vec<u8>` / `Box<T>` / `String` (their Drop frees it);
 * `span.zero()` / `span.secure_zero()` for memzero(p, n) / secure_zero(p, n);
-* ritzlib.mapping's `mmap_anon(len) -> Result<Span<u8>, Errno>` and
-  `munmap(span)` for sys_mmap / sys_munmap.
+* ritzlib.mapping's `mmap_anon(len) -> Result<MappedMemory, Errno>` for
+  sys_mmap / sys_munmap (the MappedMemory's Drop unmaps it).
 
 `ritz` is split by its top directory (examples, ritz1, ...): they are ported
 separately. Each count is a ceiling: lower the pin when you port callers.

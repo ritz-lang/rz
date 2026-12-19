@@ -1,7 +1,6 @@
-# Tests for ritzlib.file_mapping: a file's bytes mapped as
-# Result<Span<u8>, Errno>, released with ritzlib.mapping's munmap.
+# Tests for ritzlib.file_mapping: a file's bytes as a MappedFile, unmapped
+# when it is dropped.
 
-import ritzlib.mapping
 import ritzlib.file_mapping
 import ritzlib.span
 import ritzlib.errno
@@ -21,18 +20,17 @@ fn scratch_file(len: i64) -> Result<Fd, Errno>
     Ok(file)
 
 [[test]]
-fn test_mmap_shared_stores_reach_the_file() -> i32
+fn test_map_shared_stores_reach_the_file() -> i32
     var file: Fd = match scratch_file(8192)
         Ok(f) => f
         Err(e) => return 1
-    match mmap_shared(@file, 8192)
+    match map_shared(@file, 8192)
         Ok(m) =>
-            var s: Span<u8> = m
+            let s: Span<u8> = m.bytes()
             assert s.len == 8192
             assert s.get(0) == 0
             var mid: Span<u8> = s[4096..4100]
             mid.fill(0x5A)
-            assert munmap(s).is_ok()
         Err(e) =>
             file.close()
             return 2
@@ -53,9 +51,9 @@ fn test_mmap_shared_stores_reach_the_file() -> i32
     0
 
 [[test]]
-fn test_mmap_shared_bad_fd_is_err() -> i32
+fn test_map_shared_bad_fd_is_err() -> i32
     let closed: Fd = fd_borrow(-1)
-    match mmap_shared(@closed, 4096)
+    match map_shared(@closed, 4096)
         Ok(m) =>
             return 1
         Err(e) =>
@@ -63,11 +61,11 @@ fn test_mmap_shared_bad_fd_is_err() -> i32
     0
 
 [[test]]
-fn test_mmap_shared_zero_length_is_inval() -> i32
+fn test_map_shared_zero_length_is_inval() -> i32
     var file: Fd = match scratch_file(4096)
         Ok(f) => f
         Err(e) => return 1
-    match mmap_shared(@file, 0)
+    match map_shared(@file, 0)
         Ok(m) =>
             file.close()
             return 2
@@ -83,9 +81,9 @@ fn scratch_read_file(content: StrView) -> Result<String, Errno>
     Ok(path)
 
 [[test]]
-fn test_mmap_read_maps_a_read_only_fd() -> i32
-    # A read-only descriptor can not be mapped by mmap_shared (PROT_WRITE on
-    # a MAP_SHARED mapping needs a writable fd); mmap_read must accept it and
+fn test_map_read_maps_a_read_only_fd() -> i32
+    # A read-only descriptor can not be mapped by map_shared (PROT_WRITE on
+    # a MAP_SHARED mapping needs a writable fd); map_read must accept it and
     # expose the file's bytes.
     let path: String = match scratch_read_file("mmap read bytes")
         Ok(p) => p
@@ -95,68 +93,13 @@ fn test_mmap_read_maps_a_read_only_fd() -> i32
         Err(e) =>
             assert unlink(path.as_view()).is_ok()
             return 2
-    match mmap_read(@file, 15)
+    match map_read(@file, 15)
         Ok(m) =>
-            let s: Span<u8> = m
+            let s: Span<u8> = m.bytes()
             assert s.len == 15, "the whole file is mapped"
+            assert m.len() == 15, "len is the mapped length"
             assert s.get(0) == 'm', "first byte"
             assert s.get(13) == 'e', "a byte in the middle"
-            assert s.get(14) == 's', "last byte"
-            assert munmap(s).is_ok(), "the mapping is released"
-        Err(e) =>
-            file.close()
-            assert unlink(path.as_view()).is_ok()
-            return 3
-    file.close()
-    assert unlink(path.as_view()).is_ok()
-    0
-
-[[test]]
-fn test_mmap_read_bad_fd_is_err() -> i32
-    let closed: Fd = fd_borrow(-1)
-    match mmap_read(@closed, 4096)
-        Ok(m) =>
-            return 1
-        Err(e) =>
-            assert e.code() == 9      # EBADF
-    0
-
-[[test]]
-fn test_mmap_read_zero_length_is_inval() -> i32
-    let path: String = match scratch_read_file("x")
-        Ok(p) => p
-        Err(e) => return 1
-    var file: Fd = match fd_open(path.as_view(), O_RDONLY, 0)
-        Ok(f) => f
-        Err(e) =>
-            assert unlink(path.as_view()).is_ok()
-            return 2
-    match mmap_read(@file, 0)
-        Ok(m) =>
-            file.close()
-            assert unlink(path.as_view()).is_ok()
-            return 3
-        Err(e) =>
-            assert e.code() == 22
-    file.close()
-    assert unlink(path.as_view()).is_ok()
-    0
-
-[[test]]
-fn test_map_read_owns_the_file_bytes() -> i32
-    let path: String = match scratch_read_file("mmap read bytes")
-        Ok(p) => p
-        Err(e) => return 1
-    var file: Fd = match fd_open(path.as_view(), O_RDONLY, 0)
-        Ok(f) => f
-        Err(e) =>
-            assert unlink(path.as_view()).is_ok()
-            return 2
-    match map_read(@file, 15)
-        Ok(mapped) =>
-            let s: Span<u8> = mapped.bytes()
-            assert s.len == 15, "the whole file is mapped"
-            assert s.get(0) == 'm', "first byte"
             assert s.get(14) == 's', "last byte"
         Err(e) =>
             file.close()
@@ -237,4 +180,26 @@ fn test_mapped_file_release_keeps_the_bytes_it_gives_back() -> i32
     for i in 0..len
         again += mapped.bytes().get(i) as i64
     assert again == sum, "the same bytes"
+    0
+
+# The address of a shared file mapping that was dropped when this returned.
+[[test_helper]]
+fn address_of_a_dropped_file_mapping(file: @Fd) -> i64
+    match map_shared(file, 4096)
+        Ok(m) =>
+            let addr: i64 = m.bytes().ptr as i64
+            assert is_mapped(addr, 4096), "mapped while the MappedFile lives"
+            addr
+        Err(_) =>
+            assert false, "map"
+            0
+
+[[test]]
+fn test_mapped_file_is_unmapped_on_drop() -> i32
+    var file: Fd = match scratch_file(4096)
+        Ok(f) => f
+        Err(e) => return 1
+    let addr: i64 = address_of_a_dropped_file_mapping(@file)
+    file.close()
+    assert not is_mapped(addr, 4096)
     0

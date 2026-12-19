@@ -8,7 +8,8 @@
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_borrow }
-import ritzlib.mapping { mmap_anon }
+import ritzlib.mapping { MappedMemory, mmap_anon }
+import ritzlib.option { Option }
 import ritzlib.os.env { env_get }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
@@ -297,14 +298,14 @@ fn finish_net(window: Span<u8>, base: u64)
 # Map netd's exchange and fresh pages for lxk's socket state into the
 # guest, and answer with the MapRecord; the guest's calls go to netd
 # directly from then on. LX_NET=1g keeps them on the ring.
-fn finish_net_map(window: Span<u8>, base: u64, vm: i64)
-    let result: i64 = match map_exchange(window, vm)
+fn finish_net_map(window: Span<u8>, base: u64, guest: @&Guest)
+    let result: i64 = match map_exchange(window, guest)
         Ok(_) => 0
         Err(e) => e
     put_u64_at(window, base + 48, result as u64)
     put_u64_at(window, base, STATE_DONE)
 
-fn map_exchange(window: Span<u8>, vm: i64) -> Result<(), i64>
+fn map_exchange(window: Span<u8>, guest: @&Guest) -> Result<(), i64>
     match env_get("LX_NET")
         Some(tier) =>
             if tier.eq("1g")
@@ -314,14 +315,15 @@ fn map_exchange(window: Span<u8>, vm: i64) -> Result<(), i64>
         return Err(EISCONN)
     if not attach_service(@&g_net, @&g_link)
         return Err(ENETDOWN)
-    let state: Span<u8> = match mmap_anon(NET_STATE_BYTES as i64)
+    let state: MappedMemory = match mmap_anon(NET_STATE_BYTES as i64)
         Ok(m) => m
         Err(e) => return Err(-(e.code() as i64))
-    match vm_map(vm, NET_STATE_GPA, state.ptr as u64, NET_STATE_BYTES)
+    match vm_map(guest.vm, NET_STATE_GPA, state.bytes().ptr as u64, NET_STATE_BYTES)
         Ok(_) => pass
-        Err(e) => return Err(-(e.code() as i64))      # the pages go with the process
+        Err(e) => return Err(-(e.code() as i64))
+    *guest.net_state = Some(state)
     # The exchange last: a guest refused here never saw it.
-    match vm_map(vm, EXCHANGE_GPA, g_link.session.region, EXCHANGE_BYTES)
+    match vm_map(guest.vm, EXCHANGE_GPA, g_link.session.region, EXCHANGE_BYTES)
         Ok(_) => pass
         Err(e) => return Err(-(e.code() as i64))
     let rec = MapRecord { handle: g_link.session.handle, dns: lease_dns_server(), mtu: link_mtu() }
@@ -357,7 +359,7 @@ struct RingPass
 
 # Socket calls first: a terminal wait may last until a key, and a guest
 # that posted a socket call is waiting on it, not on the terminal.
-fn service_ring(window: Span<u8>, vm: i64, wait: InputWait) -> RingPass
+fn service_ring(window: Span<u8>, guest: @&Guest, wait: InputWait) -> RingPass
     var served: bool = false
     var waiting: bool = false
     var served_net: bool = false
@@ -373,7 +375,7 @@ fn service_ring(window: Span<u8>, vm: i64, wait: InputWait) -> RingPass
                 finish_net_close(window, base)
                 served = true
             else if op == OP_NET_MAP
-                finish_net_map(window, base, vm)
+                finish_net_map(window, base, guest)
                 served = true
                 served_net = true
             else if op == OP_NET_PARK
@@ -442,6 +444,7 @@ struct Guest
     vcpus: [i64]            # the caller's ids, vCPU 0 first
     drive: Drive
     window: Span<u8>
+    net_state: @&Option<MappedMemory>   # lxk's socket state once OP_NET_MAP maps it; run's, outliving the VM
 
 impl Guest
     # Settle the drive before the guest's first instruction, which reads
@@ -558,7 +561,7 @@ fn start_siblings(window: Span<u8>, guest: @Guest, resume: u64) -> Result<(), Ru
 # The vCPUs run at once, each on its runner: each park is served and that
 # vCPU restarted while the others run on. The siblings start at vCPU 0's
 # first park. vCPU 0 has just halted.
-fn resumed_at_once(window: Span<u8>, args: [StrView], guest: @Guest) -> Result<i32, RunError>
+fn resumed_at_once(window: Span<u8>, args: [StrView], guest: @&Guest) -> Result<i32, RunError>
     var spins: i64 = 0
     var siblings_started: bool = false
     var k: i64 = 0
@@ -579,7 +582,7 @@ fn resumed_at_once(window: Span<u8>, args: [StrView], guest: @Guest) -> Result<i
             siblings_started = true
         # A completed request is progress, and so is a slice that ran out;
         # a park spent waiting for input is not a spin.
-        let pass: RingPass = service_ring(window, guest.vm, InputWait.Slice)
+        let pass: RingPass = service_ring(window, guest, InputWait.Slice)
         if pass.served or why == PARK_SLICE
             spins = 0
         else if not pass.waiting
@@ -638,7 +641,7 @@ fn resumed_in_turn(window: Span<u8>, args: [StrView], guest: @&Guest) -> Result<
         # Every completed request is progress, and so is a slice that ran
         # out. Long downloads and long computations can take more than
         # SPIN_CAP round trips without a single empty park.
-        let pass: RingPass = service_ring(window, guest.vm, InputWait.Block)
+        let pass: RingPass = service_ring(window, guest, InputWait.Block)
         if pass.served or progressed
             spins = 0
         put_u64_at(window, CPU_GPA, 0)
@@ -662,10 +665,11 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
     let plan: GuestPlan = match guest_plan(setup.memory)
         Ok(p) => p
         Err(e) => return Err(RunError.Memory(setup.memory, e))
-    let mapped: Span<u8> = match mmap_anon(plan.window_bytes() as i64)
+    let window: MappedMemory = match mmap_anon(plan.window_bytes() as i64)
         Ok(m) => m
         Err(e) =>
             return Err(RunError.Host("the guest window", e))
+    let mapped: Span<u8> = window.bytes()
     if mapped.ptr == 0 as *u8 or ((mapped.ptr as u64) & (PAGE - 1)) != 0
         return Err(RunError.Guest("window is not a page"))
     let pt_virt: u64 = (mapped.ptr as u64) + (PT_GPA - WINDOW_GPA)
@@ -732,6 +736,8 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
     put_u64_at(mapped, RESUME_GPA, 0)
     # Taking turns until Guest.settle hears the host's runners.
     put_u64_at(mapped, CONCURRENT_GPA, 0)
+    # Declared before the VM, so it is unmapped only after the VM is gone.
+    var net_state: Option<MappedMemory> = None
     let vm: i64 = match vm_create()
         Ok(id) => id
         Err(e) => return Err(vm_refused(e))
@@ -750,7 +756,7 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
     match report
         GuestReport.Talk => print("lx: guest\n")
         GuestReport.Quiet => pass
-    var guest = Guest { vm: vm, vcpus: cpus, drive: Drive.Here, window: mapped }
+    var guest = Guest { vm: vm, vcpus: cpus, drive: Drive.Here, window: mapped, net_state: @&net_state }
     g_mapped = false
     let ran: Result<i32, RunError> = booted(mapped, args, @&guest)
     report_exits(@guest)

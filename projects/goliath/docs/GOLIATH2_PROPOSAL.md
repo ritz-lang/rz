@@ -83,7 +83,7 @@ Harland, and LLM inference).
 | Database | `mausoleum/lib/wal.ritz` (append), `buffer_pool.ritz` (4 KiB pages). It never fsyncs today (`storage.ritz:193`) | Fast data sync, positional I/O, no torn pages | Intent log, small records, atomic multi-range write (7.2) |
 | Build and package stores | `rz cache` (content-keyed, 4 GiB LRU), `rz install` (per-file sha256) | Identity by content, cheap copies, immutability | Content ids, sealed objects, reflink (6.9, 6.15) |
 | Static serving | `valet/lib/static.ritz` (`sendfile`) | Cached reads, readahead | Page cache (6.13) |
-| Large files | `deckard` packs (`mmap_read`), model weights | Sequential throughput, mapping | Large records, readahead, mmap in stage 5 |
+| Large files | `deckard` packs (`map_read`), model weights | Sequential throughput, mapping | Large records, readahead, mmap in stage 5 |
 | System image | initramfs TAR, about 31 MiB | Verified, read-only, replaceable as a unit | Sealed image, boot environments (8.5) |
 
 Design targets:

@@ -13,13 +13,13 @@
 # usual collision a coverage map accepts, and it errs towards keeping an
 # input, never towards missing one.
 #
-# The mappings are never unmapped: instrumented code runs until the driver
-# returns into `_start`, so an early munmap would leave its next increment
-# in a hole. The process exit releases them.
+# The table is mapped once and never unmapped: instrumented code runs until
+# the driver returns into `_start`, so an early unmap would leave its next
+# increment in a hole. The process exit releases it.
 
 import ritzlib.bitset { BitSet }
 import ritzlib.errno { Errno }
-import ritzlib.mapping { mmap_anon_shared }
+import ritzlib.mapping { MappedMemory, mmap_anon_shared }
 import ritzlib.span { Span }
 
 # Must match the compiler's table (ritz0 emitter_llvmlite EDGE_TABLE_SIZE and
@@ -41,6 +41,18 @@ extern fn __ritz_edges_child_begin()
 pub fn child_begin()
     __ritz_edges_child_begin()
 
+# The shared table every campaign of this process installs. A global can't
+# hold a Drop type, so it lives behind a pointer allocated once and never
+# freed, which keeps it mapped until the process exits.
+var g_edge_table: *MappedMemory = null
+
+# The process's edge table, mapped on first use.
+fn edge_table() -> Result<Span<u8>, Errno>
+    if g_edge_table == null
+        let table: MappedMemory = mmap_anon_shared(EDGE_TABLE_SIZE * EDGE_CELL_BYTES)?
+        g_edge_table = heap table
+    Ok(g_edge_table.bytes())
+
 # Why a campaign cannot read coverage: the mapping failed, or the binary was
 # built with a table the driver does not understand.
 pub enum CoverageError
@@ -50,15 +62,16 @@ pub enum CoverageError
 # One campaign's coverage: the shared cells and the parent's record of what
 # it has already seen.
 pub struct Coverage
-    cells: Span<u8>
+    cells: Span<u8>             # a view of g_edge_table, which is never unmapped
     seen: BitSet
     seen_edges: i64
 
 impl Coverage
-    # Map and install a fresh table; zeroed, so no edge is seen yet.
+    # Install the process's table, mapped on first use, with no edge seen
+    # yet. `reset` zeroes the cells before each execution.
     pub fn new() -> Result<Coverage, CoverageError>
-        let cells: Span<u8> = match mmap_anon_shared(EDGE_TABLE_SIZE * EDGE_CELL_BYTES)
-            Ok(m) => m
+        let cells: Span<u8> = match edge_table()
+            Ok(t) => t
             Err(e) => return Err(CoverageError.Map(e))
         let size: i64 = __ritz_edges_install(cells.ptr as *u64)
         if size != EDGE_TABLE_SIZE

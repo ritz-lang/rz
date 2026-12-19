@@ -846,14 +846,37 @@ it is the compiler's, not for direct use.
 
 `import ritzlib.mapping`: anonymous memory as a `Result`, the typed layer
 over `sys_mmap` / `sys_munmap` (which return `-errno` in a pointer and an
-`i32`). The `Span` from `mmap_anon` owns the mapping: pass it, whole, to
-`munmap` once (a `Mapping` owner with Drop waits on #1854).
+`i32`). The `Ok` is a `MappedMemory` that owns the pages: dropping it unmaps
+them, so no caller unmaps by hand. Its `.bytes()` is a borrowed view that
+must not outlive it.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `mmap_anon` | `fn(len: i64) -> Result<Span<u8>, Errno>` | `len` zeroed, private, read-write bytes; `Err(Inval)` for `len <= 0`, the kernel's errno otherwise |
-| `mmap_anon_shared` | `fn(len: i64) -> Result<Span<u8>, Errno>` | `len` zeroed, read-write bytes shared with processes forked after the call (a child's store is the parent's); `Err(Inval)` for `len <= 0` |
-| `munmap` | `fn(m: Span<u8>) -> Result<(), Errno>` | Unmap what an `mmap_*` returned; `Err(Inval)` for an unaligned start |
+| `mmap_anon` | `fn(len: i64) -> Result<MappedMemory, Errno>` | `len` zeroed, private, read-write bytes; `Err(Inval)` for `len <= 0`, the kernel's errno otherwise |
+| `mmap_anon_shared` | `fn(len: i64) -> Result<MappedMemory, Errno>` | `len` zeroed, read-write bytes shared with processes forked after the call (a child's store is the parent's); `Err(Inval)` for `len <= 0`. Linux only |
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `m.bytes()` | `fn() -> Span<u8>` | The mapped bytes, a view that must not outlive `m` |
+| `m.len()` | `fn() -> i64` | How many bytes are mapped |
+| `m.release(start, end)` | `fn(start: i64, end: i64) -> Result<(), Errno>` | Give back the memory of the whole pages inside bytes `[start, end)` (the last page counts as whole; the range is clamped to the mapping). On Linux a page given back reads from its file again when next touched, or as zero if anonymous; Harland gives nothing back. `Err` from madvise(2) |
+| `MappedMemory.of_file` | `fn(fd: i32, len: i64, access: FileAccess) -> Result<MappedMemory, Errno>` | The first `len` bytes of the file behind `fd`, mapped `FileAccess.ReadPrivate` or `FileAccess.ReadWriteShared`; `Err(Inval)` for `len <= 0`, `BadF` for a closed fd, `Acces` for an fd without the mode `access` needs. Linux only. Takes the descriptor's number so `ritzlib.mapping` imports no `ritzlib.fd`; programs call `ritzlib.file_mapping`'s `map_read` / `map_shared`, which take an `@Fd` and give a `MappedFile` |
+
+A mapping that must outlive every frame (one a global's view points into)
+is held behind a pointer allocated once, since a global can't hold a `Drop`
+type (LANGUAGE_SPEC §4).
+
+```ritz
+import ritzlib.mapping { mmap_anon }
+
+fn main() -> i32
+    match mmap_anon(4096)
+        Ok(m) =>
+            let buf: Span<u8> = m.bytes()
+            buf[0] = 7
+            (buf[0] - 7) as i32 + (m.len() - 4096) as i32
+        Err(_) => 1
+```
 
 #### file_mapping
 
@@ -861,17 +884,17 @@ over `sys_mmap` / `sys_munmap` (which return `-errno` in a pointer and an
 
 `import ritzlib.file_mapping`: a file's bytes mapped as a `Result`, apart
 from `mapping` so a program that maps only anonymous memory imports no
-`ritzlib.fd`. Release the `Span` with `mapping`'s `munmap`, or hold a
-`MappedFile` (`map_read`), which unmaps itself when dropped.
+`ritzlib.fd`. The `Ok` is a `MappedFile`, which unmaps itself when dropped.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `mmap_read` | `fn(fd: @Fd, len: i64) -> Result<Span<u8>, Errno>` | The first `len` bytes of `fd`, mapped private and read-only; the fd may be read-only. `Err(Inval)` for `len <= 0`, the kernel's errno otherwise |
-| `mmap_shared` | `fn(fd: @Fd, len: i64) -> Result<Span<u8>, Errno>` | The first `len` bytes of `fd`, mapped shared and read-write (a memfd); `Err(Inval)` for `len <= 0`, the kernel's errno otherwise |
-| `map_read` | `fn(fd: @Fd, len: i64) -> Result<MappedFile, Errno>` | `mmap_read`'s bytes owned by a `MappedFile`: `.bytes()` reads them, dropping it unmaps them. The form for callers outside ritzlib |
+| `map_read` | `fn(fd: @Fd, len: i64) -> Result<MappedFile, Errno>` | The first `len` bytes of `fd`, mapped private and read-only; the fd may be read-only. `Err(Inval)` for `len <= 0`, the kernel's errno otherwise. On Harland, a private copy read from offset 0 (`Err(Io)` for a file shorter than `len`) |
+| `map_shared` | `fn(fd: @Fd, len: i64) -> Result<MappedFile, Errno>` | The first `len` bytes of `fd`, mapped shared and read-write: a store reaches the file and every other mapping of it (a memfd). `Err(Inval)` for `len <= 0`, the kernel's errno otherwise. Linux only |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
+| `m.bytes()` | `fn() -> Span<u8>` | The mapped bytes, a view that must not outlive `m` |
+| `m.len()` | `fn() -> i64` | How many bytes are mapped |
 | `m.release(start, end)` | `fn(start: i64, end: i64) -> Result<(), Errno>` | Give back the resident pages of bytes `[start, end)` (`madvise(MADV_DONTNEED)`, whole pages only, the range clamped to the mapping): they read the same and come back from the file when next touched. For a large file read once, so it does not stay resident. A no-op on Harland, whose mapping is a private copy |
 
 ---
