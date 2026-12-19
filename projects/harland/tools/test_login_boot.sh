@@ -11,13 +11,14 @@
 #   - `login: ` appears;
 #   - a wrong password is refused with `Login incorrect`, no sooner than
 #     authd's one-second refusal delay, without echoing it;
-#   - harland/harland reaches `rzsh> `; login and the session name one job,
+#   - harland/harland reaches `rzsh> ` with the kernel holding
+#     /home/harland's key for the session's job; login and the session name one job,
 #     rzsh is the shell the session started, and the session's view has no
 #     /sys (`cat /sys/proc/<pid>/job` is refused);
 #   - the shell has the account's HOME, USER, LOGNAME and SHELL;
 #   - /dev/null is listed in /dev, reads empty and takes a `>` redirection;
-#   - `exit` ends the session (`authd: session job J ended`) and `login: `
-#     comes back.
+#   - `exit` ends the session, its job's end wipes the home key, authd
+#     reports `authd: session job J ended` and `login: ` comes back.
 #
 #   bash projects/harland/tools/test_login_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
@@ -120,5 +121,5 @@ if [ "$rc" -ne 0 ]; then
     echo
     exit 1
 fi
-echo "PASS: log in on the console through authd, run rzsh in the session's job with the account's environment and /dev/null, log out to the prompt"
+echo "PASS: log in on the console through authd with the home key held for the session's job, run rzsh in it with the account's environment and /dev/null, log out to the prompt with the key wiped"
 exit 0

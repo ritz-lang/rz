@@ -14,6 +14,9 @@
 #                         parents up to the root of the caller's session
 #                         (its own job and the jobs under it), the first
 #                         `max` written to `chain`; needs no handle
+#   home_key_load(home, job, key, len) -> 0 once the home key is held for
+#                         `job` (fs/home_keys.ritz); needs SPAWN on `job`
+#                         and WRITE on a NAMESPACE rooted at a home
 #
 # A spawn names the job its child starts in through SpawnIo.job (a JOB
 # handle with SPAWN; job_for_spawn), else the child is born into its
@@ -26,16 +29,24 @@
 # exit (proc_mark_exit) and the caller sleeps (BLOCK_JOB) until none is
 # left; each exit wakes it (job_process_exited). Their capabilities go as
 # each exits. A caller inside the job it ends is spared until the rest have
-# gone, then marked too: it exits at its return to user.
+# gone, then marked too: it exits at its return to user. Once a job is
+# freed, every home key held for it or a job under it is wiped (end_job).
 #
 # Each handler is a `fn(rdi, rsi, rdx, r10) -> i64` registered in
 # syscall/runtime/entry.ritz: syscall_table_init.
 
 import io { disable_interrupts, enable_interrupts }
-import mm.uptr { uptr_check_write }
+import serial { StrView }
+import klog { klog, klog_dec }
+import mm.uptr { uptr_check_read, uptr_check_write }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
+import fs.home_keys {
+    HomeKeyError, Released, HOME_KEY_BYTES, HOME_LEASES_MAX, home_keys_job_at, home_keys_load,
+    home_keys_release_job,
+}
+import cap.namespace { ns_root_path }
 import syscall.errno { Errno }
 import proc.ancestry { AncestryError, Lineage, ancestry }
 import proc.job { JobTable, JobError, ROOT_JOB }
@@ -49,8 +60,8 @@ import cap.table {
     CapTable, CAP_TABLE_SIZE, cap_table_get, cap_table_lookup, cap_table_insert, cap_process_has_on,
 }
 import cap.types {
-    CapHandle, CapEntry, CAP_TYPE_JOB, CAP_RIGHT_ALL, CAP_RIGHT_CREATE, CAP_RIGHT_SPAWN,
-    CAP_RIGHT_KILL, CAP_RIGHT_INSPECT, CAP_RIGHT_GRANT,
+    CapHandle, CapEntry, CAP_TYPE_JOB, CAP_TYPE_NAMESPACE, CAP_RIGHT_ALL, CAP_RIGHT_CREATE,
+    CAP_RIGHT_SPAWN, CAP_RIGHT_KILL, CAP_RIGHT_INSPECT, CAP_RIGHT_GRANT, CAP_RIGHT_WRITE,
     cap_handle_pack, cap_handle_unpack, cap_handle_is_valid,
 }
 
@@ -142,6 +153,52 @@ fn wait_job_empty(job: u64, me: i32) -> bool
     enable_interrupts()
     left == 0
 
+# Free job `job` and the jobs under it, first wiping every home key held for
+# any of them, and log what was wiped.
+fn end_job(job: u64)
+    for i in 0..HOME_LEASES_MAX
+        match home_keys_job_at(i)
+            Some(holder) =>
+                if g_jobs.within(holder, job)
+                    log_released(holder, home_keys_release_job(holder))
+            None => pass
+    g_jobs.finish_end(job)
+
+# "[keys] job J ended: W home key(s) wiped of L held", for a job that held
+# any.
+fn log_released(job: u64, released: Released)
+    if released.leases == 0
+        return
+    klog("[keys] job ")
+    klog_dec(job as i64)
+    klog(" ended: ")
+    klog_dec(released.wiped)
+    klog(" home key(s) wiped of ")
+    klog_dec(released.leases)
+    klog(" held\n")
+
+# The root of the NAMESPACE handle `packed` names in the caller's table,
+# when it carries WRITE: Err(Perm) otherwise.
+fn writable_root(packed: u64) -> Result<StrView, Errno>
+    let table: *CapTable = cap_table_get(proc_current_pid() as u32)
+    if table == null
+        return Err(Errno.Perm)
+    let entry: *CapEntry = cap_table_lookup(table, cap_handle_unpack(packed))
+    if entry == null or entry.cap_type != CAP_TYPE_NAMESPACE
+        return Err(Errno.Perm)
+    if (entry.rights & CAP_RIGHT_WRITE) == 0
+        return Err(Errno.Perm)
+    match ns_root_path(entry.object_id)
+        Some(root) => Ok(root)
+        None => Err(Errno.Perm)
+
+fn home_key_errno(e: HomeKeyError) -> Errno
+    match e
+        HomeKeyError.NotHome => Errno.Perm
+        HomeKeyError.BadKey => Errno.Inval
+        HomeKeyError.Mismatch => Errno.Busy
+        HomeKeyError.Full => Errno.Again
+
 fn job_errno(e: JobError) -> Errno
     match e
         JobError.Full => Errno.Again
@@ -162,7 +219,7 @@ pub fn sys_job_create_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let table: *CapTable = cap_table_get(proc_current_pid() as u32)
     let handle: CapHandle = cap_table_insert(table, CAP_TYPE_JOB, CAP_RIGHT_ALL, job)
     if not cap_handle_is_valid(handle)
-        g_jobs.finish_end(job)
+        end_job(job)
         return Errno.NoMem as i64
     cap_handle_pack(handle) as i64
 
@@ -182,7 +239,7 @@ pub fn sys_job_kill_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not wait_job_empty(job, me)
         return Errno.Again as i64
     let inside: bool = g_jobs.within(proc_job(me), job)
-    g_jobs.finish_end(job)
+    end_job(job)
     if inside
         match proc_mark_exit(proc_current_pid())
             Ok(_) => pass
@@ -285,3 +342,38 @@ pub fn sys_process_ancestry_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i
             match e
                 AncestryError.NoProcess => Errno.Srch as i64
                 AncestryError.OutsideSession => Errno.Perm as i64
+
+# home_key_load(home, job, key, len): hold the `len` bytes at `key` as the
+# key of the home dataset the NAMESPACE handle `home` is rooted at, while
+# the job `job` names lives. The bytes are copied into the kernel's store
+# and the staging copy wiped. 0; Errno.Inval for a length other than
+# HOME_KEY_BYTES, before anything is read; Errno.Fault for an unreadable
+# key; Errno.Perm without SPAWN on the job, or without a NAMESPACE handle
+# with WRITE rooted at /home/<name>; Errno.Srch for an ended job;
+# Errno.Busy when the home is held under another key; Errno.Again when no
+# lease is free.
+pub fn sys_home_key_load_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if r10 != HOME_KEY_BYTES as u64
+        return Errno.Inval as i64
+    if uptr_check_read(rdx as *u8, r10) != 0
+        return Errno.Fault as i64
+    let job: u64 = match held_job(rsi, CAP_RIGHT_SPAWN)
+        Ok(id) => id
+        Err(e) => return e as i64
+    let home: StrView = match writable_root(rdi)
+        Ok(root) => root
+        Err(e) => return e as i64
+    var staged: [32]u8 = [0; 32]
+    let key: [u8] = @staged
+    key.copy_from(span_from_ptr<u8>(rdx as *u8, HOME_KEY_BYTES))
+    let loaded: Result<(), HomeKeyError> = home_keys_load(home, job, key)
+    key.secure_zero()
+    match loaded
+        Ok(_) =>
+            klog("[keys] ")
+            klog(home)
+            klog(": key held for job ")
+            klog_dec(job as i64)
+            klog("\n")
+            0
+        Err(e) => home_key_errno(e) as i64

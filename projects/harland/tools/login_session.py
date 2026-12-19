@@ -10,8 +10,10 @@ shell_session.py does (its Console types a byte at a time). The session:
   2. harland with a wrong password: `Login incorrect`, no sooner than
      authd's refusal delay (REJECT_DELAY_MS, 1 s) after Enter, and the
      prompt comes back.
-  3. harland / harland: login reports `login: session job J started`, the
-     session `session: job J console`, and rzsh prompts.
+  3. harland / harland: the kernel holds the account's home key for the
+     session's job (`[keys] /home/harland: key held for job J`), login
+     reports `login: session job J started`, the session `session: job J
+     console`, and rzsh prompts.
   4. `pid`: the shell is the pid the session started
      (`session: shell is pid P`); `cat /sys/proc/P/job` is refused, as the
      session's filesystem view has no /sys.
@@ -20,8 +22,9 @@ shell_session.py does (its Console types a byte at a time). The session:
   6. /dev/null: `ls /dev` lists it, `cat /dev/null` prints nothing,
      `echo discarded > /dev/null` is accepted and prints nothing, and a
      second `cat /dev/null` still prints nothing.
-  7. `exit`: authd reports `authd: session job J ended`, and `login: `
-     comes back.
+  7. `exit`: the job's end wipes the home key (`[keys] job J ended: 1 home
+     key(s) wiped of 1 held`), authd reports `authd: session job J ended`,
+     and `login: ` comes back.
 
 Exit 0 when every step passed, 1 when one failed, 3 when QEMU could not be
 started.
@@ -47,6 +50,7 @@ REJECT_DELAY = 1.0
 STARTED = re.compile(rb"login: session job (\d+) started")
 SESSION = re.compile(rb"session: job (\d+) console")
 SHELL = re.compile(rb"session: shell is pid (\d+)")
+HOME_KEY = re.compile(rb"\[keys\] /home/harland: key held for job (\d+)")
 PID = re.compile(rb"PID: (\d+)")
 USER = "harland"
 PASSWORD = "harland"
@@ -135,12 +139,17 @@ class Session:
         started = STARTED.search(out)
         session = SESSION.search(out)
         shell = SHELL.search(out)
+        home_key = HOME_KEY.search(out)
         self.check(started is not None, "login reports `login: session job J started`", out)
         self.check(session is not None, "the session reports `session: job J console`", out)
         job = started.group(1) if started else None
         if session is not None and job is not None:
             self.check(session.group(1) == job,
                        f"the session runs in the job login reported ({job.decode()})", out)
+        if self.check(home_key is not None,
+                      f"the kernel holds /home/{USER}'s key for the session's job", out):
+            self.check(job is not None and home_key.group(1) == job,
+                       "the key is held for the job login reported", out)
 
         self.con.type_line("pid")
         out = self.expect(PROMPT)
@@ -166,7 +175,12 @@ class Session:
                       "/dev/null kept nothing of the write")
 
         self.con.type_line("exit")
-        ended = f"authd: session job {job.decode() if job else '?'} ended".encode()
+        number = job.decode() if job else "?"
+        wiped = f"[keys] job {number} ended: 1 home key(s) wiped of 1 held".encode()
+        out = self.expect(wiped)
+        self.check(out is not None, f"the logout wipes the home key: `{wiped.decode()}`",
+                   self.con.buf)
+        ended = f"authd: session job {number} ended".encode()
         out = self.expect(ended)
         self.check(out is not None, f"`exit` ends the session: `{ended.decode()}`", self.con.buf)
         out = self.expect(LOGIN_PROMPT)

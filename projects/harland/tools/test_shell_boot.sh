@@ -32,14 +32,16 @@
 #                         projects/hello/build/debug/hello, exit 0
 #     rz run hello     -> Hello, world!, exit 0
 #     exit             -> Goodbye!, "[init] Shell exited", "[exit] init
-#                         exited with code 0, powering off", "[fde] block
-#                         keys wiped before poweroff", in that order, and
-#                         QEMU exits by itself with status 0.
+#                         exited with code 0, powering off", "[keys] home
+#                         keys wiped before poweroff", "[fde] block keys
+#                         wiped before poweroff", in that order, and QEMU
+#                         exits by itself with status 0.
 #
 # A second boot of the same image types only `reboot` at the first prompt
 # (shell_session.py --reboot): init seeds its POWER capability into the
-# console rzsh, so the kernel takes the request, logs "[fde] block keys
-# wiped before reboot" and then "[reboot] resetting ...", and with
+# console rzsh, so the kernel takes the request, logs "[keys] home keys
+# wiped before reboot", "[fde] block keys wiped before reboot" and then
+# "[reboot] resetting ...", and with
 # -no-reboot QEMU exits by itself with status 0.
 #
 # rzsh is init's child, so its exit wakes init's sys_wait (the per-process

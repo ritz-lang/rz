@@ -74,7 +74,8 @@ Then `exit` as above.
 
 --reboot plays only `reboot` at the first prompt: rzsh holds init's POWER
 capability, so the kernel takes the request ("[syscall] reboot requested"),
-wipes the cipher keys ("[fde] block keys wiped before reboot") and then
+wipes the home keys and the cipher keys ("[keys] home keys wiped before
+reboot", "[fde] block keys wiped before reboot") and then
 resets the machine ("[reboot] resetting ..."), in that order, without
 powering off; under -no-reboot QEMU then exits by itself with status 0.
 """
@@ -509,8 +510,10 @@ class Console:
 
 
 # What `reboot` prints, in order: the kernel takes the request, wipes the
-# cipher keys and only then resets the machine (power/reboot.ritz).
+# home keys and the cipher keys and only then resets the machine
+# (power/reboot.ritz).
 REBOOT_MARKERS = (b"[syscall] reboot requested",
+                  b"[keys] home keys wiped before reboot",
                   b"[fde] block keys wiped before reboot",
                   b"[reboot] resetting")
 
@@ -534,10 +537,11 @@ def reboot_session(con: Console, proc: subprocess.Popen, timeout: float) -> int:
 
 
 # What `exit` prints, in order: rzsh, then init's shell mode back from its
-# sys_wait, then the kernel as init itself exits, wiping the cipher
-# keys on its way to ACPI poweroff (fs/key_end.ritz).
+# sys_wait, then the kernel as init itself exits, wiping the home keys
+# and the cipher keys on its way to ACPI poweroff (fs/key_end.ritz).
 EXIT_MARKERS = (b"Goodbye!", b"[init] Shell exited",
                 b"[exit] init exited with code 0, powering off",
+                b"[keys] home keys wiped before poweroff",
                 b"[fde] block keys wiped before poweroff")
 
 
