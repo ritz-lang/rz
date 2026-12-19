@@ -17,8 +17,9 @@ The shell provides basic interactive use: a prompt, command history, line editin
 - Shell variables (`N=V`, `export N=V`) and expansion: `$N`, `${N}`, `$?`,
   and `~`, `~/path`, `~user` at the start of a word
 - Quoting (`'...'`, `"..."`, `\x`), `;` lists, `#` comments
-- Redirection (`>`, `>>`, `<`) and pipelines (`a | b`): Linux only for now;
-  harland has no fork/pipe/dup2 yet, so rzsh.elf reports them as unsupported
+- Redirection (`>`, `>>`, `<`; `2>file`, `2>>file`, `2>&1`, `1>&2`) and
+  pipelines (`a | b`), on Linux by fork/dup2 and on harland by spawn_io
+  children joined by pipes
 - External command execution via spawn-and-wait, searched in `$PATH`
   (default `/usr/local/bin:/usr/bin:/bin` on Linux, `/bin` on harland);
   exported variables and the inherited environment reach children

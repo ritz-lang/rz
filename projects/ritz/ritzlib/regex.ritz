@@ -63,6 +63,10 @@
 #                   that doesn't start one is a literal
 #   \b \B           a word edge, and anywhere else
 #   \s \S           whitespace (space, \t \n \v \f \r), and the rest
+#   (?:...)         a group that numbers nothing
+#   (?i) (?-i)      fold case, or stop, from here to the end of the group
+#                   it is in (Perl's and ripgrep's inline flag)
+#   (?i:...)        a (?:...) group folding case; (?-i:...) one that doesn't
 #
 # Not supported: Vim's counted repeats \{n,m}, lazy repeats, \v \V \m \M,
 # \c \C, `~`, back-references, groups past the ninth reporting what they
@@ -166,6 +170,7 @@ pub enum RegexErrorKind
     BadCount            # {n,m} with m below n
     TooBig              # a count past REGEX_MAX_COUNT, or too long a program
     NestedCount         # {n,m} straight after a repeat
+    UnsupportedGroup    # (? not followed by :, i), i:, -i) or -i: (Extended)
 
 pub struct RegexError
     kind: RegexErrorKind
@@ -191,7 +196,7 @@ impl RegexError
             TooDeep | TooBig => "Regular expression too big"
             BadCount => "Invalid content of \\{\\}"
             PlusFollowsNothing | QuestFollowsNothing => "Invalid preceding regular expression"
-            NestedStar | NestedPlus | NestedQuest | NestedCount =>
+            NestedStar | NestedPlus | NestedQuest | NestedCount | UnsupportedGroup =>
                 "Invalid preceding regular expression"
 
     fn vim_message(self: @RegexError) -> StrView
@@ -210,6 +215,7 @@ impl RegexError
             NestedCount => "E62: Nested {"
             UnmatchedBracket => "E769: Missing ] after ["
             TrailingBackslash => "E10: \\ should be followed by /, ? or &"
+            UnsupportedGroup => "E869: Unsupported (? group: only (?:...), (?i) and (?-i)"
 
 # A zero-width test of the position.
 enum RegexLook
@@ -353,6 +359,13 @@ enum RegexRepeat
     Plus            # one or more
     Quest           # zero or one
     Count           # Extended's {min,max}
+
+# What a `(` opens.
+enum RegexGroup
+    Capture         # a numbered group
+    Plain           # (?:...): groups, numbers nothing
+    Fold(bool)      # (?i:...) / (?-i:...): a Plain group folding case or not
+    Flags(bool)     # (?i) / (?-i): folds case, or not, to the group's end
 
 # Which matches a Regex reports.
 enum RegexEdges
@@ -654,28 +667,7 @@ impl RegexCompiler
                     self.pos += t.len
                     self.prog.push(RegexInst.Assert(t.look))
                     atom = -1
-                RegexTok.Open =>
-                    let open_at = self.pos
-                    self.pos += t.len
-                    if self.depth >= REGEX_MAX_DEPTH
-                        return Err(self.error(RegexErrorKind.TooDeep))
-                    atom = self.prog.len()
-                    # Groups count by their opening paren; the first
-                    # REGEX_MAX_GROUPS note where they start and end, inside
-                    # the atom, so a repeat of the group repeats the notes.
-                    self.groups += 1
-                    let g = self.groups
-                    if g <= REGEX_MAX_GROUPS
-                        self.prog.push(RegexInst.Save(2 * g))
-                    self.depth += 1
-                    self.alternation()?
-                    self.depth -= 1
-                    if self.peek().tok != RegexTok.Close
-                        self.pos = open_at
-                        return Err(self.error(RegexErrorKind.UnmatchedOpen))
-                    self.pos += self.peek().len
-                    if g <= REGEX_MAX_GROUPS
-                        self.prog.push(RegexInst.Save(2 * g + 1))
+                RegexTok.Open => atom = self.group(t)?
                 RegexTok.Dot =>
                     self.pos += 1
                     atom = self.prog.len()
@@ -695,6 +687,66 @@ impl RegexCompiler
                     self.pos += t.len
                     atom = self.prog.len()
                     self.literal(t.cp)
+
+    # The group opened by `t`: where its code starts, or -1 for a flag
+    # group `(?i)` / `(?-i)`, which compiles to nothing and changes the
+    # case of what follows it up to the end of the group it is in.
+    fn group(self: @&RegexCompiler, t: RegexToken) -> Result<i64, RegexError>
+        let open_at = self.pos
+        self.pos += t.len
+        if self.depth >= REGEX_MAX_DEPTH
+            return Err(self.error(RegexErrorKind.TooDeep))
+        let atom = self.prog.len()
+        let extended = self.syntax == RegexSyntax.Extended
+        let inline = extended and self.pos < self.src.len and self.src[self.pos] == '?'
+        let kind = if inline then self.inline_group()? else RegexGroup.Capture
+        # Groups count by their opening paren; the first REGEX_MAX_GROUPS
+        # note where they start and end, inside the atom, so a repeat of
+        # the group repeats the notes.
+        var g: i64 = 0
+        let outer_fold = self.fold
+        match kind
+            RegexGroup.Capture =>
+                self.groups += 1
+                g = self.groups
+                if g <= REGEX_MAX_GROUPS
+                    self.prog.push(RegexInst.Save(2 * g))
+            RegexGroup.Plain => pass
+            RegexGroup.Fold(on) =>
+                self.fold = on
+            RegexGroup.Flags(on) =>
+                self.fold = on
+                return Ok(-1)
+        self.depth += 1
+        self.alternation()?
+        self.depth -= 1
+        self.fold = outer_fold
+        if self.peek().tok != RegexTok.Close
+            self.pos = open_at
+            return Err(self.error(RegexErrorKind.UnmatchedOpen))
+        self.pos += self.peek().len
+        if g > 0 and g <= REGEX_MAX_GROUPS
+            self.prog.push(RegexInst.Save(2 * g + 1))
+        Ok(atom)
+
+    # The `?...` just inside a `(` (Extended): `?:`, `?i:` and `?-i:` open
+    # a group that numbers nothing, `?i)` and `?-i)` are flag groups. Moves
+    # past it.
+    fn inline_group(self: @&RegexCompiler) -> Result<RegexGroup, RegexError>
+        let rest = self.src[self.pos..self.src.len].as_strview()
+        let unsupported = self.error(RegexErrorKind.UnsupportedGroup)
+        if rest.starts_with("?:")
+            self.pos += 2
+            return Ok(RegexGroup.Plain)
+        let off = rest.starts_with("?-")
+        let flag_len: i64 = if off then 3 else 2
+        if rest.len <= flag_len or rest.get(flag_len - 1) != 'i'
+            return Err(unsupported)
+        self.pos += flag_len + 1
+        match rest.get(flag_len)
+            ':' => Ok(RegexGroup.Fold(not off))
+            ')' => Ok(RegexGroup.Flags(not off))
+            _ => Err(unsupported)
 
     # Where the piece a repeat may apply to starts, just after a repeat over
     # the atom at `atom`: in Gnu, the repeat itself; else none, and a second

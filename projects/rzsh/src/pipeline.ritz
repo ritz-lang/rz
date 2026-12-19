@@ -3,7 +3,9 @@
 # Harland has no fork/dup2, so a pipeline is spawn_io children joined by
 # pipes. A builtin stage runs in a child `rzsh -b`, so its output is a pipe
 # and it cannot hold the shell's fds and hang the pipeline. `>` and `>>`
-# drain a pipe into the file here; `< file` is fed by a child `cat`, so the
+# (on stdout or stderr) drain a pipe into the file here, one pipe per file
+# however many descriptors share it; `2>&1` hands the child the same fd for
+# both; `< file` is fed by a child `cat`, so the
 # reader runs alongside instead of filling a pipe this process must block on.
 
 import os {
@@ -12,7 +14,7 @@ import os {
 }
 import parse { Envp, Tokens, envp_drop, var_lookup, vars_build_envp }
 import rawio { err_str }
-import stage { Redirects, StageScan, scan_stage, is_builtin }
+import stage { REDIRECT_FILES, Redirects, Sink, StageScan, scan_stage, is_builtin }
 import ritzlib.fd { Fd, Pipe, fd_adopt, pipe }
 import ritzlib.gvec
 import ritzlib.option { Option }
@@ -26,12 +28,28 @@ struct Feed
     fd: i32
     close: Fd
 
-# A stage's stdout: `fd` to write to, `close` to close after the start, and
+# A stage's stdout and stderr: the fds `out` and `err` to write to, the
+# pipe and file-sink write ends to close once the child is started, and
 # `next` (the read end) for the following stage.
-struct Sink
-    fd: i32
-    close: Fd
+struct Sinks
+    out: i32
+    err: i32
+    pipe_write: Fd
+    files: [2]Fd        # REDIRECT_FILES slots, as Redirects.files
     next: Fd
+
+impl Sinks
+    # The fd `sink` names, the stage's own stdout being `stage_out`.
+    fn fd_of(self: @Sinks, sink: Sink, stage_out: i32) -> i32
+        match sink
+            Sink.Stage(fd) => if fd == 1 then stage_out else 2
+            Sink.File(slot) => self.files[slot].raw()
+
+    # Close the write ends: the child holds its own copies.
+    fn close_started(self: @&Sinks)
+        self.pipe_write.close()
+        for slot in 0..REDIRECT_FILES
+            self.files[slot].close()
 
 # Copy `src` to EOF into `dst`.
 [[target_os = "harland"]]
@@ -130,36 +148,49 @@ fn start_input(
                 return Some(Feed { fd: prev.raw(), close: prev })
             Some(Feed { fd: 0, close: fd_adopt(-1) })
 
-# The stdout a stage writes: a `> file` drains to the file, else the next
-# stage's pipe, else the console.
+# Where a stage's stdout and stderr go: the next stage's pipe (made even
+# when stdout is redirected, so that stage reads an end of file) or the
+# console, then each file `r` writes to, drained from a pipe.
 [[target_os = "harland"]]
-fn start_output(
+fn start_outputs(
     r: Redirects, last: bool,
     drain_reads: @&Vec<Fd>, drain_files: @&Vec<Fd>
-) -> Option<Sink>
-    match r.out_path
-        Some(p) =>
-            match file_sink(p, r.append, drain_reads, drain_files)
-                Some(write) => Some(Sink { fd: write.raw(), close: write, next: fd_adopt(-1) })
-                None => None
-        None =>
-            if last
-                return Some(Sink { fd: 1, close: fd_adopt(-1), next: fd_adopt(-1) })
-            var op: Pipe = match pipe()
-                Ok(found) => found
-                Err(_) =>
-                    err_str("rzsh: pipe failed\n")
+) -> Option<Sinks>
+    var sinks: Sinks = Sinks {
+        out: 1, err: 2, pipe_write: fd_adopt(-1), files: [fd_adopt(-1), fd_adopt(-1)],
+        next: fd_adopt(-1)
+    }
+    var stage_out: i32 = 1
+    if not last
+        var op: Pipe = match pipe()
+            Ok(found) => found
+            Err(_) =>
+                err_str("rzsh: pipe failed\n")
+                return None
+        stage_out = op.write.raw()
+        sinks.pipe_write = op.write
+        sinks.next = op.read
+    for slot in 0..REDIRECT_FILES
+        if r.uses_slot(slot)
+            let file = r.files[slot]
+            match file_sink(file.path, file.append, drain_reads, drain_files)
+                Some(write) => sinks.files[slot] = write
+                None =>
+                    sinks.close_started()
+                    sinks.next.close()
                     return None
-            Some(Sink { fd: op.write.raw(), close: op.write, next: op.read })
+    sinks.out = sinks.fd_of(r.out, stage_out)
+    sinks.err = sinks.fd_of(r.err, stage_out)
+    Some(sinks)
 
 # Start one stage: a builtin runs in a child `rzsh -b`; anything else runs
 # as the program itself.
 [[target_os = "harland"]]
 fn harland_spawn(
-    args: Span<StrView>, search: StrView, env: @Envp, in_fd: i32, out_fd: i32
+    args: Span<StrView>, search: StrView, env: @Envp, in_fd: i32, out_fd: i32, err_fd: i32
 ) -> Result<i32, SpawnError>
     if not is_builtin(args)
-        return os_spawn_io(args, search, env, in_fd, out_fd, 2)
+        return os_spawn_io(args, search, env, in_fd, out_fd, err_fd)
     var argv: Vec<StrView> = vec_new<StrView>()
     if not argv.push("rzsh") or not argv.push("-b")
         err_str("rzsh: out of memory\n")
@@ -171,7 +202,7 @@ fn harland_spawn(
             argv.deinit()
             return Err(SpawnError.NotStarted)
     let started: Result<i32, SpawnError> = os_spawn_io(
-        span_from_vec(@argv), search, env, in_fd, out_fd, 2)
+        span_from_vec(@argv), search, env, in_fd, out_fd, err_fd)
     argv.deinit()
     return started
 
@@ -211,7 +242,7 @@ pub fn run_redirected_harland(args: Span<StrView>, r: Redirects) -> i32
             return 1
     var drain_reads: Vec<Fd> = vec_new<Fd>()
     var drain_files: Vec<Fd> = vec_new<Fd>()
-    var sink: Sink = match start_output(r, true, @&drain_reads, @&drain_files)
+    var sinks: Sinks = match start_outputs(r, true, @&drain_reads, @&drain_files)
         Some(found) => found
         None =>
             feed.close.close()
@@ -221,10 +252,10 @@ pub fn run_redirected_harland(args: Span<StrView>, r: Redirects) -> i32
     var status: i32 = 0
     var started: Option<i32> = None
     if args.len > 0
-        started = match harland_spawn(args, search, @env, feed.fd, sink.fd)
+        started = match harland_spawn(args, search, @env, feed.fd, sinks.out, sinks.err)
             Ok(pid) => Some(pid)
             Err(_) => None
-    sink.close.close()
+    sinks.close_started()
     feed.close.close()
     # Drain before waiting: a child writing more than a pipe holds would
     # otherwise block forever while this process waits for it to exit.
@@ -273,7 +304,7 @@ pub fn run_stages_harland(tk: @Tokens, bounds: @Vec<i64>, stages: i64) -> i32
             None =>
                 words.deinit()
                 return 1
-        var sink: Sink = match start_output(r, last, @&drain_reads, @&drain_files)
+        var sinks: Sinks = match start_outputs(r, last, @&drain_reads, @&drain_files)
             Some(found) => found
             None =>
                 feed.close.close()
@@ -282,12 +313,12 @@ pub fn run_stages_harland(tk: @Tokens, bounds: @Vec<i64>, stages: i64) -> i32
 
         var started: Option<i32> = None
         if args.len > 0
-            started = match harland_spawn(args, search, @env, feed.fd, sink.fd)
+            started = match harland_spawn(args, search, @env, feed.fd, sinks.out, sinks.err)
                 Ok(pid) => Some(pid)
                 Err(_) => None
-        sink.close.close()
+        sinks.close_started()
         feed.close.close()
-        prev = sink.next
+        prev = sinks.next
         pids.push(started)
         words.deinit()
 

@@ -6990,7 +6990,9 @@ Two dialects, differing in which operators take a backslash: `RegexSyntax.Vim`
 newline, `^` and `$` at each line's ends, errors with glibc's messages.
 Extended also takes what `grep -E` and ripgrep users write: counted repeats
 `{n}` `{n,}` `{n,m}` (up to `REGEX_MAX_COUNT`, 255), `\b` `\B` word edges,
-and `\s` `\S` as any whitespace, a newline included.
+`\s` `\S` as any whitespace, a newline included, `(?:...)` groups that
+number nothing, and the inline case flags `(?i)` / `(?-i)` (to the end of
+the enclosing group) and `(?i:...)`.
 Text is `[u8]` and read as UTF-8, a malformed byte being a unit of its own;
 the module's header comment has the full syntax and where it follows Vim
 rather than ERE.

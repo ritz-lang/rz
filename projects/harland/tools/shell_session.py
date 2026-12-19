@@ -346,6 +346,19 @@ SESSION = [
      _no_error("rm:")),
     ("ls -1 /tmp", "the removed files are gone",
      lambda ls: not ({"sorted", "sorta", "sortb"} & _entries(ls))),
+    # Descriptor redirections, as an agent's Bash calls write them: `2>`
+    # gives spawn_io a stderr of its own, `>f 2>&1` shares one file, a `;`
+    # list runs on after them, and head takes the historical -N.
+    ("cat /no/such-rzsh 2> /tmp/err-check", "`2>` sends a program's stderr to a file",
+     lambda ls: not any("such-rzsh" in line for line in _listing(ls))),
+    ("cat /tmp/err-check", "the error landed in the file",
+     lambda ls: any(line.startswith("cat: /no/such-rzsh") for line in _listing(ls))),
+    ("cat /no/such-rzsh > /tmp/both-check 2>&1; echo after", "`>f 2>&1` and a `;` list",
+     _only("after")),
+    ("printf 'x\\ny\\n' >> /tmp/both-check; cat /tmp/both-check 2>&1 | head -1",
+     "the file holds the error first, through a `2>&1` pipeline into head -1",
+     lambda ls: len(_listing(ls)) == 1 and _listing(ls)[0].startswith("cat: /no/such-rzsh")),
+    ("rm /tmp/err-check /tmp/both-check", "rm removes the redirect files", _no_error("rm:")),
     # The file-metadata syscalls behind coreutils: ftruncate,
     # utimensat, link and statfs, exercised by truncate, touch, ln and df.
     ("echo abc > /tmp/trunc-check", "echo writes the file truncate reads",

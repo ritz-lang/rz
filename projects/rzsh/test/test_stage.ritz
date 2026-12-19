@@ -2,7 +2,7 @@
 
 import src.parse { Tokens, tokenize, tokens_len, tokens_drop }
 import src.stage {
-    Redirects, StageScan, scan_stage, is_builtin, Builtin, BUILTINS, builtin_named
+    Redirects, Sink, StageScan, scan_stage, is_builtin, Builtin, BUILTINS, builtin_named
 }
 import ritzlib.gvec
 import ritzlib.option
@@ -17,14 +17,60 @@ fn scanned(tk: @Tokens, words: @&Vec<StrView>) -> Option<Redirects>
         StageScan.Syntax => None
         StageScan.NoMemory => None
 
+# The file `sink` writes to, "" for the stage's own stdout or stderr.
+fn sink_path(r: @Redirects, sink: Sink) -> StrView
+    match sink
+        Sink.File(slot) => r.files[slot].path
+        Sink.Stage(_) => ""
+
+fn sink_appends(r: @Redirects, sink: Sink) -> bool
+    match sink
+        Sink.File(slot) => r.files[slot].append
+        Sink.Stage(_) => false
+
+# The stage descriptor `sink` is, -1 for a file.
+fn sink_stage(sink: Sink) -> i64
+    match sink
+        Sink.Stage(fd) => fd
+        Sink.File(_) => -1
+
+# The file slot `sink` writes to, -1 for a stage descriptor.
+fn slot_of(sink: Sink) -> i64
+    match sink
+        Sink.File(slot) => slot
+        Sink.Stage(_) => -1
+
 [[test_helper]]
 fn check_stage(r: Redirects, want_out: StrView, want_in: StrView, has_in: bool, want_append: bool)
-    let out: StrView = r.out_path.unwrap_or("")
-    assert out.eq(want_out), "the out path"
+    assert sink_path(@r, r.out).eq(want_out), "the out path"
     let inp: StrView = r.in_path.unwrap_or("")
     assert inp.eq(want_in), "the in path"
     assert r.in_path.is_some() == has_in, "the in path is present"
-    assert r.append == want_append, "the append flag"
+    assert sink_appends(@r, r.out) == want_append, "the append flag"
+    assert sink_stage(r.err) == 2, "stderr is the stage's own"
+
+# The redirections of `line`, which must scan.
+[[test_helper]]
+fn scan_line(line: StrView) -> Redirects
+    var tk = tokenize(line, 0)
+    var words: Vec<StrView> = vec_new<StrView>()
+    let got: Option<Redirects> = scanned(@tk, @&words)
+    words.deinit()
+    tokens_drop(@&tk)
+    match got
+        Some(r) => r
+        None =>
+            assert false, "the line scans"
+            Redirects.none()
+
+# True when `line`'s stage refuses to scan.
+fn refused(line: StrView) -> bool
+    var tk = tokenize(line, 0)
+    var words: Vec<StrView> = vec_new<StrView>()
+    let got: Option<Redirects> = scanned(@tk, @&words)
+    words.deinit()
+    tokens_drop(@&tk)
+    got.is_none()
 
 [[test]]
 fn test_scan_stage_splits_words_and_output_redirection() -> i32
@@ -54,6 +100,43 @@ fn test_scan_stage_reads_input_and_append() -> i32
         None => pass
     words.deinit()
     tokens_drop(@&tk)
+    0
+
+# The paths are views into the tokens, so only the shape is checked once
+# they are gone: which descriptor goes where.
+[[test]]
+fn test_scan_stage_copies_a_descriptor_where_it_points_then() -> i32
+    # `>f 2>&1`: both into the one file, opened once.
+    let both: Redirects = scan_line("cmd >f 2>&1")
+    assert sink_stage(both.out) == -1 and sink_stage(both.err) == -1, "both to a file"
+    assert slot_of(both.out) == slot_of(both.err), "the same file"
+    # `2>&1 >f`: stderr to where stdout was, stdout to the file.
+    let swapped: Redirects = scan_line("cmd 2>&1 >f")
+    assert sink_stage(swapped.err) == 1, "stderr to the stage's stdout"
+    assert sink_stage(swapped.out) == -1, "stdout to the file"
+    # `1>&2`, and `2>e` alone.
+    let to_err: Redirects = scan_line("cmd 1>&2")
+    assert sink_stage(to_err.out) == 2 and sink_stage(to_err.err) == 2, "stdout to stderr"
+    let err_only: Redirects = scan_line("cmd 2>e")
+    assert sink_stage(err_only.out) == 1 and sink_stage(err_only.err) == -1, "stderr to a file"
+    assert not err_only.is_plain() and Redirects.none().is_plain(), "plain is no redirection"
+    # A third file reuses the slot no descriptor points at any more.
+    let moved: Redirects = scan_line("cmd >a 2>&1 >b 2>c")
+    assert sink_stage(moved.out) == -1 and sink_stage(moved.err) == -1, "both to files"
+    assert slot_of(moved.out) != slot_of(moved.err), "two files"
+    assert moved.uses_slot(0) and moved.uses_slot(1), "both slots in use"
+    assert not err_only.uses_slot(1), "only the one slot stderr took"
+    0
+
+[[test]]
+fn test_scan_stage_refuses_a_descriptor_it_cannot_redirect() -> i32
+    assert refused("cmd 3>f"), "a descriptor past stderr"
+    assert refused("cmd 0>f"), "stdin is read, not written"
+    assert refused("cmd 2<f"), "stderr is written, not read"
+    assert refused("cmd >&x"), "`>&` needs a descriptor number"
+    assert refused("cmd 2>&0"), "a copy of stdin"
+    assert refused("cmd 2>&3"), "a copy of a descriptor past stderr"
+    assert not refused("cmd 2>&2"), "a copy of itself changes nothing"
     0
 
 [[test]]

@@ -228,6 +228,12 @@ REPLIES = {
     "cat /tmp/sortb": "b\n",
     "sort /tmp/sorta /tmp/sortb": "a\nb\n",
     "cat /tmp/sorted": "a\n",
+    # stderr redirected: the `2>` write is silent, the file holds the error,
+    # `>f 2>&1; echo after` prints only `after`, head -1 the first line.
+    "cat /tmp/err-check": "cat: /no/such-rzsh: No such file or directory\n",
+    "cat /no/such-rzsh > /tmp/both-check 2>&1; echo after": "after\n",
+    "printf 'x\\ny\\n' >> /tmp/both-check; cat /tmp/both-check 2>&1 | head -1":
+        "cat: /no/such-rzsh: No such file or directory\n",
     # ftruncate, utimensat, link, symlink and statfs through their coreutils: the
     # writes pass on the absence of an error, the reads and df have answers.
     "cat /tmp/trunc-check": "ab\n",
