@@ -252,6 +252,12 @@ def _token_desc(tok: Token) -> str:
     return _LAYOUT_DESC.get(tok.type) or f"'{_lexeme(tok)}'"
 
 
+def _expected(tokens: str) -> str:
+    """What a parse error says the grammar wanted: on its own line, ritz1's
+    p_eprint_expected, so the message line is the same on both compilers."""
+    return f"\n  expected one of: {tokens}"
+
+
 def block_in_brackets_message(bracket: str) -> str:
     return f"a block can't open inside `{bracket}`: bind the `if`/`match` to a `let` first"
 
@@ -432,7 +438,7 @@ class Parser:
                 # `asm` is a keyword (§18.6), in ritz1's words.
                 msg = "unexpected 'asm'"
             if msg is None:
-                msg = f"Expected {type.name}, got {tok.type.name}"
+                msg = f"unexpected {_token_desc(tok)}"
             raise ParseError(msg, tok.span)
         return self._advance()
 
@@ -951,7 +957,7 @@ class Parser:
             operand = self._parse_const_primary()
             return rast.UnaryOp(span, '~', operand)
 
-        raise ParseError(f"Expected constant expression, got {self._current().type}", span)
+        raise ParseError(f"unexpected {_token_desc(self._current())}", self._current().span)
 
     def parse_type(self, allow_type_args: bool = True) -> rast.Type:
         """Parse a type expression.
@@ -1706,7 +1712,7 @@ class Parser:
             self._expect(TokenType.RBRACKET)
             return rast.ArrayLit(span, elements)
 
-        raise ParseError(f"Expected expression, got {tok.type.name}", span)
+        raise ParseError(f"unexpected {_token_desc(tok)}", span)
 
     def parse_if(self) -> rast.If:
         """Parse an if expression.
@@ -1959,7 +1965,7 @@ class Parser:
             if self._at(TokenType.DOT):
                 self._advance()
                 if not self._at(TokenType.IDENT):
-                    raise ParseError(f"Expected variant name after '.', got {self._current().type.name}", span)
+                    raise ParseError(f"unexpected {_token_desc(self._current())}", self._current().span)
                 qualifier = name
                 name = self._advance().value
 
@@ -2000,7 +2006,7 @@ class Parser:
             # Simple identifier pattern
             return rast.IdentPattern(span, name, False)
 
-        raise ParseError(f"Expected pattern, got {self._current().type.name}", span)
+        raise ParseError(f"unexpected {_token_desc(self._current())}", self._current().span)
 
     def _apply_literal_suffix(self, lit, tok):
         """Apply a numeric literal's type suffix: `0u32` -> `0 as u32`.
@@ -2595,7 +2601,7 @@ class Parser:
             if self._at(TokenType.STRING):
                 value = self._advance().value
             else:
-                raise SyntaxError(f"Expected string value after '=' in attribute, got {self._current().type}")
+                raise ParseError(f"unexpected {_token_desc(self._current())}", self._current().span)
         elif self._at(TokenType.LPAREN):
             self._advance()
             if not self._at(TokenType.RPAREN):
@@ -2925,7 +2931,7 @@ class Parser:
         if tok.type in KEYWORDS.values():
             return self._advance()
         if msg is None:
-            msg = f"Expected identifier, got {tok.type.name}"
+            msg = f"unexpected {_token_desc(tok)}"
         raise ParseError(msg, tok.span)
 
     def parse_import(self, is_pub: bool = False) -> rast.Import:
@@ -3396,9 +3402,9 @@ class Parser:
         if attrs or is_pub:
             # Past `[[...]]` or `pub`: the token, then what could follow them.
             follows = ITEM_STARTS_AFTER_PUB if is_pub else ITEM_STARTS_AFTER_ATTRS
-            raise ParseError(f"unexpected {_token_desc(tok)}; expected one of: {follows}", tok.span)
-        raise ParseError(f"cannot parse item starting at '{self._item_construct()}'; "
-                         f"expected one of: {ITEM_STARTS}", tok.span)
+            raise ParseError(f"unexpected {_token_desc(tok)}{_expected(follows)}", tok.span)
+        raise ParseError(f"cannot parse item starting at '{self._item_construct()}'"
+                         f"{_expected(ITEM_STARTS)}", tok.span)
 
     def _item_construct(self) -> str:
         """The token no item starts with, and a name after it: ritz1's
