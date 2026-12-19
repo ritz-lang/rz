@@ -3,13 +3,17 @@
 # transaction groups reading each record from the device once.
 
 import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.memory { malloc_count }
+import ritzlib.option { Option }
 import goliath.format { hash256_zero }
-import goliath.ref { Ref, Codec, HASH_ALG_BLAKE3 }
+import goliath.ref { Ref, Edge, Codec, HASH_ALG_BLAKE3 }
 import goliath.record { RecordSize, DEFAULT_RECORD_SIZE }
 import goliath.record_cache { RecordCache, RECORD_CACHE_SLOTS }
 import goliath.txg { Groups }
 import goliath.file_data { file_read, file_write }
+import goliath.file_records { extent_of, record_read, record_read_at }
 import test.support.tree_disk { TreeDisk, TableSpace }
+import test.support.sealers { dataset_writers }
 import test.support.file_volume { volume, at, bytes_of, created, committed }
 
 const INO: u64 = 7
@@ -37,14 +41,17 @@ fn kept(cache: @&RecordCache, tag: u8, len: i64)
 
 # True when the cache gives back the bytes kept(_, tag, len) kept.
 fn holds(cache: @&RecordCache, tag: u8, len: i64) -> bool
-    var into: Vec<u8> = vec_zeroed<u8>(len)
-    if not cache.fill(@ref_of(tag, len), into[0..len])
-        return false
     let want: Vec<u8> = bytes_of(len, tag as i64)
-    for i in 0..len
-        if into.get(i) != want.get(i)
-            return false
-    true
+    let named: Ref = ref_of(tag, len)
+    match cache.stored(@named)
+        Some(kept) =>
+            if kept.len != len
+                return false
+            for i in 0..len
+                if kept[i] != want.get(i)
+                    return false
+            true
+        None => false
 
 [[test]]
 fn test_record_cache_gives_back_what_it_kept_under_the_same_ref() -> i32
@@ -62,16 +69,7 @@ fn test_record_cache_misses_a_ref_that_differs_in_hash_length_or_algorithm() -> 
     assert not holds(@&cache, 1, 99), "another stored length"
     var other: Ref = ref_of(1, 100)
     other.hash_alg = HASH_ALG_BLAKE3 + 1
-    var into: [100]u8 = [0; 100]
-    assert not cache.fill(@other, @into), "another hash algorithm"
-    0
-
-[[test]]
-fn test_record_cache_refuses_a_buffer_too_short_for_the_record() -> i32
-    var cache = RecordCache.new()
-    kept(@&cache, 1, 100)
-    var into: [99]u8 = [0; 99]
-    assert not cache.fill(@ref_of(1, 100), @into), "99 bytes cannot take 100"
+    assert cache.stored(@other).is_none(), "another hash algorithm"
     0
 
 [[test]]
@@ -79,8 +77,8 @@ fn test_record_cache_does_not_keep_bytes_of_another_length_than_the_ref_names() 
     var cache = RecordCache.new()
     let bytes: Vec<u8> = bytes_of(99, 1)
     cache.keep(@ref_of(1, 100), bytes[0..99])
-    var into: [100]u8 = [0; 100]
-    assert not cache.fill(@ref_of(1, 100), @into), "99 bytes are not the 100 the Ref names"
+    let named: Ref = ref_of(1, 100)
+    assert cache.stored(@named).is_none(), "99 bytes are not the 100 the Ref names"
     0
 
 [[test]]
@@ -176,4 +174,124 @@ fn test_record_cache_a_locked_volume_reads_its_records_from_the_device_again() -
     read_in_pieces(@&g, @data)
     let reads: i64 = g.device().record_reads - before
     assert reads == 1, "the lock dropped what was cached"
+    0
+
+# The Edge of record 0 of the file one_record_file wrote.
+[[test_helper]]
+fn edge_of_record_zero(g: @&Groups<TreeDisk, TableSpace>) -> Edge
+    let found: Option<Edge> = extent_of(g, INO, 0).unwrap()
+    found.unwrap()
+
+[[test]]
+fn test_record_cache_part_of_a_kept_record_is_read_without_allocating() -> i32
+    var g = volume()
+    let data: Vec<u8> = one_record_file(@&g, 5)
+    committed(@&g)
+    read_in_pieces(@&g, @data)
+    let edge: Edge = edge_of_record_zero(@&g)
+    var piece: [4096]u8 = [0; 4096]
+    let within: i64 = 5 * PIECE + 7
+    let before: u64 = malloc_count()
+    match record_read_at(@&g, INO, @edge, 0, DEFAULT_RECORD_SIZE, within, @piece)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "read"
+    assert malloc_count() == before, "a kept record is read in place"
+    for i in 0..PIECE
+        assert piece[i] == data.get(within + i), "the bytes at `within`"
+    0
+
+[[test]]
+fn test_record_cache_a_whole_kept_record_is_read_without_allocating() -> i32
+    var g = volume()
+    let data: Vec<u8> = one_record_file(@&g, 5)
+    committed(@&g)
+    read_in_pieces(@&g, @data)
+    let edge: Edge = edge_of_record_zero(@&g)
+    var whole: Vec<u8> = vec_zeroed<u8>(DEFAULT_RECORD_SIZE)
+    let before: u64 = malloc_count()
+    match record_read(@&g, INO, @edge, 0, DEFAULT_RECORD_SIZE, whole[0..DEFAULT_RECORD_SIZE])
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "read"
+    assert malloc_count() == before, "a kept record is read without a buffer"
+    for i in 0..DEFAULT_RECORD_SIZE
+        assert whole.get(i) == data.get(i), "the record's bytes"
+    0
+
+[[test]]
+fn test_record_cache_part_of_a_record_not_kept_is_read_from_the_device_and_kept() -> i32
+    var g = volume()
+    let data: Vec<u8> = one_record_file(@&g, 5)
+    committed(@&g)
+    let edge: Edge = edge_of_record_zero(@&g)
+    var piece: [4096]u8 = [0; 4096]
+    let within: i64 = DEFAULT_RECORD_SIZE - PIECE
+    let before: i64 = g.device().record_reads
+    for _ in 0..2
+        match record_read_at(@&g, INO, @edge, 0, DEFAULT_RECORD_SIZE, within, @piece)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "read"
+        for i in 0..PIECE
+            assert piece[i] == data.get(within + i), "the record's last piece"
+    assert g.device().record_reads - before == 1, "read once, then kept"
+    0
+
+# What reading `out.len` bytes of inode `ino` at `off` allocates.
+[[test_helper]]
+fn allocations_to_read(g: @&Groups<TreeDisk, TableSpace>, ino: u64, off: u64, out: [u8]) -> u64
+    let before: u64 = malloc_count()
+    match file_read(g, ino, off, out)
+        Ok(n) =>
+            assert n == out.len, "a whole read"
+        Err(_) =>
+            assert false, "read"
+    malloc_count() - before
+
+[[test]]
+fn test_record_cache_a_file_read_from_a_kept_record_allocates_only_its_lookups() -> i32
+    var g = volume()
+    let data: Vec<u8> = one_record_file(@&g, 5)
+    created(@&g, INO + 1)
+    let small: Vec<u8> = bytes_of(64, 3)
+    match file_write(@&g, INO + 1, 0, small[0..64], at(2), RecordSize.standard())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "inline write"
+    committed(@&g)
+    read_in_pieces(@&g, @data)
+    var piece: [64]u8 = [0; 64]
+    let inode: u64 = allocations_to_read(@&g, INO + 1, 0, @piece)
+    let before: u64 = malloc_count()
+    let _ = extent_of(@&g, INO, 0)
+    let extent: u64 = malloc_count() - before
+    let read: u64 = allocations_to_read(@&g, INO, 4096, @piece)
+    assert read == inode + extent, "the inode's lookup and the extent's, no record buffer"
+    0
+
+[[test]]
+fn test_record_cache_a_sealed_record_read_again_is_opened_from_what_is_kept() -> i32
+    var g = volume()
+    g.load_data_key(Some(dataset_writers(0x5A, [0x11; 16])))
+    let data: Vec<u8> = one_record_file(@&g, 5)
+    committed(@&g)
+    let before: i64 = g.device().record_reads
+    read_in_pieces(@&g, @data)
+    read_in_pieces(@&g, @data)
+    assert g.device().record_reads - before == 1, "read once, opened at every read"
+    0
+
+[[test]]
+fn test_record_cache_a_part_reaching_past_the_record_is_refused() -> i32
+    var g = volume()
+    let data: Vec<u8> = one_record_file(@&g, 5)
+    committed(@&g)
+    read_in_pieces(@&g, @data)
+    let edge: Edge = edge_of_record_zero(@&g)
+    var piece: [4096]u8 = [0; 4096]
+    let r: i64 = DEFAULT_RECORD_SIZE
+    let past: i64 = r - PIECE + 1
+    assert record_read_at(@&g, INO, @edge, 0, r, past, @piece).is_err(), "one byte past the end"
+    assert record_read_at(@&g, INO, @edge, 0, r, -1, @piece).is_err(), "before the start"
     0
