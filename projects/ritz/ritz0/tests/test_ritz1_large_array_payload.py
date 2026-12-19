@@ -2,7 +2,7 @@
 """An `Option` / `Result` whose payload is an array wider than 144 bytes.
 
 ritz1 sizes a tagged enum's payload from its mangled type arguments
-(emitter_core's mangled_type_size_align). An array argument, spelled
+(emitter_core's mangled_type_layout). An array argument, spelled
 `arr` N `_` E, was not measured, so the layout fell back to the 144-byte
 default: `Result<[64]i64, E>` carried a 512-byte array in 144 bytes, and the
 `Ok(a)` binding read `a[0]` back wrong while ritz0 read it right. The imaging

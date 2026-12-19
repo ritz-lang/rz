@@ -26,7 +26,7 @@ def _abi_size_align(ty: ir.Type) -> tuple:
     """(alloc size, ABI alignment) of `ty` as LLVM lays it out on x86-64.
 
     Unlike _type_size_bytes this pads struct fields, so an array of structs
-    is measured as ritz1's elem_size_align measures it: both compilers must
+    is measured as ritz1's elem_layout measures it: both compilers must
     agree which arrays cross SRET_MIN_BYTES (AGAST #2306).
     """
     if isinstance(ty, ir.IntType):
