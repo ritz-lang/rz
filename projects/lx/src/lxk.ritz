@@ -71,7 +71,7 @@ import lib.synth {
 import lib.layout {
     ANON_LO, ARCH_GET_FS, ARCH_SET_FS, ARG_BYTES, ARG_GPA, AT_EMPTY_PATH,
     AT_FDCWD, AT_SYMLINK_NOFOLLOW, E2BIG, ERANGE, LINUX_CHDIR, LINUX_FCHDIR, EAGAIN, EBADF, ECHILD,
-    EALREADY, EDEADLK, EFAULT, EINPROGRESS, ELOOP, EPERM,
+    EALREADY, EDEADLK, EEXIST, EFAULT, EINPROGRESS, ELOOP, EPERM,
     EPIPE, EINVAL, EISDIR, ELF_FILE_GPA, ELF_FILE_MAX, EACCES, EMFILE, ENFILE, ENAMETOOLONG,
     EBUSY, ENODEV, ENOENT, ENOLCK,
     ENOMEM, ENOSYS, ENOTDIR, ENOTTY, ESPIPE, ESRCH, EXIT_GPA, EXIT_MAGIC,
@@ -136,6 +136,7 @@ import lib.load { plan_with, load_bias, Image }
 import lib.fcache { Dropped, FileCache, LineSync, page_key }
 import lib.names { FileNames }
 import lib.pt { tables_at, Tables }
+import lib.shmnames { ShmNames }
 import lib.space { AnonPlace, AnonRange, anon_bytes, AnonError, AnonSpace, GuestBreak, SLOT_CAP }
 import lib.shebang { Shebang, SHEBANG_LINE_MAX, parse_shebang }
 import lib.stack { write_linux_argv, write_linux_stack }
@@ -331,6 +332,7 @@ var g_cache: FileCache
 var g_segs: SegTable
 var g_maps: MapTable
 var g_names: FileNames
+var g_shm: ShmNames
 var g_hdr: [8192]u8
 var g_cow_used: *u8
 var g_cow_hint: i64
@@ -680,14 +682,17 @@ fn copy_user_cstr(va: u64, dest: [u8]) -> i64
         let off: u64 = i as u64
         if off > U64_MAX - va
             return EFAULT
-        match guest_translate(va + off, 1)
+        let at: u64 = va + off
+        let chunk: u64 = cap_len(at, (dest.len - i) as u64)
+        let gpa: u64 = match guest_translate(at, chunk)
+            Some(g) => g
             None => return EFAULT
-            Some(gpa) =>
-                let b: u8 = load_byte(gpa)
-                if b == 0
-                    return i
-                dest[i] = b
-                i += 1
+        for k in 0..chunk
+            let b: u8 = load_byte(gpa + k)
+            if b == 0
+                return i
+            dest[i] = b
+            i += 1
     ENAMETOOLONG
 
 # The running task's working directory in the guest's view.
@@ -1549,10 +1554,7 @@ fn plain_flags(flags: u64) -> u64
 # O_NOFOLLOW refuses a final symlink with ELOOP, unless O_PATH asks for
 # the link itself. O_CREAT with O_EXCL is left to the host's open, which
 # answers EEXIST for any name that is taken, a symlink included.
-fn adjusted_flags(n: i64, flags: u64) -> Result<u64, i64>
-    let host: PathBuf = match host_of(n)
-        Ok(hp) => hp
-        Err(_) => return Ok(plain_flags(flags))
+fn adjusted_flags(n: i64, host: @PathBuf, flags: u64) -> Result<u64, i64>
     if (flags & O_CREAT) != 0 and (flags & O_EXCL) != 0
         return Ok(plain_flags(flags))
     if (flags & O_NOFOLLOW) != 0 and (flags & O_PATH) == 0
@@ -1644,33 +1646,39 @@ fn open_unnamed(dir_n: i64, mode: u64) -> i64
 
 # An exclusive create (O_CREAT with O_EXCL) asks the host first: a name
 # already there is EEXIST whatever the directory allows, as on Linux, and
-# only a file the host just made is checked against its directory.
+# only a file the host just made is checked against its directory. A
+# /dev/shm name the guest knows exists is EEXIST without asking.
 fn host_open(n: i64, flags: u64, mode: u64) -> i64
     if (flags & O_TMPFILE) != 0
         return open_unnamed(n, mode)
     let exclusive: bool = (flags & O_CREAT) != 0 and (flags & O_EXCL) != 0
+    if exclusive and g_shm.knows(bytes_view(@g_path, n))
+        return EEXIST
+    let host: PathBuf = match host_of(n)
+        Ok(hp) => hp
+        Err(e) => return e
     var made_in: Option<DirInfo> = None
-    if (flags & O_CREAT) != 0 and not exclusive and not host_has(n)
+    if (flags & O_CREAT) != 0 and not exclusive and not host_has(@host)
         match creatable(n)
             Ok(dir) => made_in = Some(dir)
             Err(e) => return e
-    let use: u64 = match adjusted_flags(n, flags)
+    let use: u64 = match adjusted_flags(n, @host, flags)
         Ok(f) => f
         Err(e) => return e
     let flag_n: i64 = match fits_i64(use)
         Some(v) => v
         None => return EINVAL
     let mode_n: i64 = creation_mode(mode, g_tasks[g_cur].umask) as i64
-    let host: PathBuf = match host_of(n)
-        Ok(hp) => hp
-        Err(e) => return e
     let got: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, flag_n, mode_n)
+    if got == EEXIST
+        g_shm.learn(bytes_view(@g_path, n))
     if got < 0
         return got
     if exclusive
         match creatable(n)
             Ok(dir) => made_in = Some(dir)
             Err(e) => return unmake(@host, got, e)
+    g_shm.learn(bytes_view(@g_path, n))
     match made_in
         Some(dir) => record_created(n, dir)
         None => pass
@@ -1697,11 +1705,9 @@ fn unmake(host: @PathBuf, fd: i64, refused: i64) -> i64
         return removed
     refused
 
-# Whether the host has a file at g_path[0..n].
-fn host_has(n: i64) -> bool
-    match host_of(n)
-        Ok(host) => hypercall(NATIVE_LSTAT, @host.bytes[0] as i64, host.len, @g_stat as i64, 0) == 0
-        Err(_) => false
+# Whether the host has a file at `host`.
+fn host_has(host: @PathBuf) -> bool
+    hypercall(NATIVE_LSTAT, @host.bytes[0] as i64, host.len, @g_stat as i64, 0) == 0
 
 fn open_copied(n: i64, flags: u64, mode: u64) -> i64
     if n <= 0
@@ -2906,7 +2912,7 @@ fn wall_was_set(before: u64, after: u64)
             match wall_end
                 Some(end) =>
                     let left: u64 = checked_sub(end, after).unwrap_or(0)
-                    g_run[i].sleep_until = checked_add(mono, left).unwrap_or(U64_MAX)
+                    sleep_to(i, checked_add(mono, left).unwrap_or(U64_MAX))
                 None => pass
     wake_retry()
 
@@ -3271,11 +3277,13 @@ fn linux_unlinkat(dirfd: u64, path_va: u64, flags: u64) -> i64
         let removed: i64 = hypercall(NATIVE_RMDIR, @host.bytes[0] as i64, host.len, 0, 0)
         if removed == 0
             g_owners.forget(key)
+            g_shm.forget_all()
         return removed
     let last: bool = g_names.links(key) <= 1
     let rc: i64 = hypercall(NATIVE_UNLINK, @host.bytes[0] as i64, host.len, 0, 0)
     if rc == 0
         g_names.unlink(path_ino(@g_path, n))
+        g_shm.forget(bytes_view(@g_path, n))
         if last
             g_owners.forget(key)
     rc
@@ -3356,7 +3364,7 @@ fn two_names(nr: i64, olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
     let dst: u64 = path_ino(@g_path, to_n)
     if nr == NATIVE_LINK and not g_names.can_link(src)
         return ENFILE
-    let allowed: i64 = may_name(nr, kept, to_n)
+    let allowed: i64 = may_name(nr, kept, to_n, @to_host)
     if allowed < 0
         return allowed
     let before: u64 = g_names.inode(src)
@@ -3369,20 +3377,21 @@ fn two_names(nr: i64, olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
         else
             g_names.rename(src, dst)
             g_owners.rename(before, g_names.inode(dst))
+            g_shm.forget_all()
     rc
 
 # 0 when the task may make the name g_path[0..to_n] for the file
 # g_dest[0..from_n] (link), or move it there (rename): it may change the
 # new name's directory and, for a rename, take the name from the old one
-# and replace any file the new name holds.
-fn may_name(nr: i64, from_n: i64, to_n: i64) -> i64
+# and replace any file the new name, at `to_host`, holds.
+fn may_name(nr: i64, from_n: i64, to_n: i64, to_host: @PathBuf) -> i64
     let to_dir: DirInfo = match parent_dir(to_n)
         Ok(d) => d
         Err(e) => return e
     let into: i64 = may_change(to_dir)
     if into < 0 or nr == NATIVE_LINK
         return into
-    if host_has(to_n)
+    if host_has(to_host)
         let over: i64 = may_remove(to_dir, owner_of(owner_key_at(to_n, false)))
         if over < 0
             return over
@@ -5604,7 +5613,7 @@ fn host_progress()
 # there; any other call answers 0 for now.
 fn begin_sleep()
     let delay: u64 = (g_sleep_ms as u64) * (NS_PER_MS as u64)
-    g_run[g_cur].sleep_until = checked_add(now_ns(CLOCK_MONOTONIC), delay).unwrap_or(U64_MAX)
+    sleep_to(g_cur, checked_add(now_ns(CLOCK_MONOTONIC), delay).unwrap_or(U64_MAX))
     g_tasks[g_cur].wall_wake = g_wall_wake
     g_tasks[g_cur].wake = g_sleep_end
     g_tasks[g_cur].retry = false
@@ -5760,7 +5769,7 @@ fn cont_task(slot: i64)
         g_tasks[slot].stopped = false
         let held: HeldWait = g_tasks[slot].held
         g_tasks[slot].retry = held.retry
-        g_run[slot].sleep_until = held.sleep_until
+        sleep_to(slot, held.sleep_until)
         let waits: bool = held.retry or held.sleep_until > 0
         set_kind(slot, if waits then RunKind.Waiting else RunKind.Ready)
         if held.retry
@@ -8023,16 +8032,37 @@ fn expire_timers()
         g_timers_due = expire_task_timers(now)
     expire_posix_timers()
 
+# No task's sleep ends before this: expire_sleeps passes over the tasks
+# only once it is reached. 0, before the first pass.
+var g_sleeps_due: u64
+
+# Task `slot` sleeps until the monotonic time `until`; 0 ends no sleep.
+fn sleep_to(slot: i64, until: u64)
+    g_run[slot].sleep_until = until
+    if until != 0 and until < g_sleeps_due
+        g_sleeps_due = until
+
 # End every sleep that is due at `now`. A host wakeup may arrive early for
 # input, or late after another task ran: only the monotonic clock
-# determines elapsed time.
+# determines elapsed time. A sleep that is due but cannot end yet (its
+# task stopped, or not waiting) keeps the next pass at `now`.
 fn expire_sleeps(now: u64)
+    if now < g_sleeps_due
+        return
+    g_sleeps_due = U64_MAX
+    var due: u64 = U64_MAX
     for i in 0..g_task_top
         let until: u64 = g_run[i].sleep_until
-        if until != 0 and until <= now and g_run[i].kind == RunKind.Waiting
-            if not g_tasks[i].stopped and not g_tasks[i].retry
-                g_run[i].sleep_until = 0
-                wake_from_sleep(i)
+        if until == 0
+            continue
+        let ends: bool = until <= now and g_run[i].kind == RunKind.Waiting
+        if ends and not g_tasks[i].stopped and not g_tasks[i].retry
+            g_run[i].sleep_until = 0
+            wake_from_sleep(i)
+        else if until < due
+            due = until
+    if due < g_sleeps_due
+        g_sleeps_due = due
 
 # Fire every task's due alarm and CPU timers, and hold it to its CPU limit.
 # Returns the earliest time one can come due next: `now` itself while a
@@ -11231,6 +11261,8 @@ fn ignored_on(slot: i64, sig: i64) -> bool
         SigFate.None | SigFate.Kill | SigFate.Stop => false
 
 fn expire_posix_timers()
+    if g_ptimers.is_empty()
+        return
     for t in 0..PTIMER_CAP
         if g_ptimers.armed(t)
             if not group_alive(g_ptimers.slots[t].owner)

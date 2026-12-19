@@ -1,0 +1,147 @@
+# The /dev/shm names lxk knows exist, which answer an exclusive create
+# without asking the host.
+import ritzlib.option { Option }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import lib.shmnames { shm_leaf, ShmNames, LEAF_CAP, SHM_NAMES_CAP }
+
+# The leaf `shm_leaf` finds in `path`. Fails the calling test when none.
+[[test_helper]]
+fn leaf_of(path: StrView) -> StrView
+    match shm_leaf(path)
+        Some(leaf) => leaf
+        None =>
+            assert false, "a /dev/shm name"
+            ""
+
+# `/dev/shm/posix_<i>` in `buf`, as the view of its bytes.
+fn numbered(buf: [u8], i: i64) -> StrView
+    let stem: StrView = "/dev/shm/posix_"
+    for k in 0..stem.len
+        buf[k] = stem.get(k)
+    var digits: [20]u8
+    var v: i64 = i
+    var d: i64 = 0
+    loop
+        digits[d] = ((v % 10) as u8) + '0'
+        d += 1
+        v = v / 10
+        if v == 0
+            break
+    for k in 0..d
+        buf[stem.len + k] = digits[d - 1 - k]
+    strview_from_bytes(buf[0..stem.len + d])
+
+[[test]]
+fn test_shm_leaf_takes_a_name_directly_in_dev_shm() -> i32
+    assert leaf_of("/dev/shm/posixtest_23-1_7").eq("posixtest_23-1_7"), "the leaf"
+    assert leaf_of("/dev/shm/sem.x").eq("sem.x"), "a semaphore's file"
+    0
+
+[[test]]
+fn test_shm_leaf_refuses_any_other_path() -> i32
+    assert shm_leaf("/dev/shm").is_none(), "the directory itself"
+    assert shm_leaf("/dev/shm/").is_none(), "an empty leaf"
+    assert shm_leaf("/dev/shm/a/b").is_none(), "a deeper name"
+    assert shm_leaf("/dev/shmx/a").is_none(), "another directory"
+    assert shm_leaf("/run/a").is_none(), "outside /dev/shm"
+    assert shm_leaf("/etc/shm/a").is_none(), "another shm directory"
+    assert shm_leaf("/dev/shm/.").is_none(), "the directory as ."
+    assert shm_leaf("/dev/shm/..").is_none(), "the parent"
+    0
+
+[[test]]
+fn test_shm_leaf_refuses_a_leaf_longer_than_the_table_keeps() -> i32
+    var bytes: [80]u8 = ['a'; 80]
+    let long: [u8] = @bytes
+    let stem: StrView = "/dev/shm/"
+    for k in 0..stem.len
+        long[k] = stem.get(k)
+    let fits: StrView = strview_from_bytes(long[0..stem.len + LEAF_CAP])
+    let over: StrView = strview_from_bytes(long[0..stem.len + LEAF_CAP + 1])
+    assert leaf_of(fits).len == LEAF_CAP, "the longest kept"
+    assert shm_leaf(over).is_none(), "one byte longer"
+    0
+
+[[test]]
+fn test_shm_names_knows_only_what_it_learned() -> i32
+    var names: ShmNames = ShmNames.empty()
+    assert not names.knows("/dev/shm/a"), "empty"
+    names.learn("/dev/shm/a")
+    assert names.knows("/dev/shm/a"), "learned"
+    assert not names.knows("/dev/shm/b"), "another name"
+    assert not names.knows("/dev/shm/ab"), "a longer name"
+    assert not names.knows("/run/a"), "the same leaf elsewhere"
+    names.learn("/dev/shm/a")
+    assert names.count == 1, "one entry for one name"
+    0
+
+[[test]]
+fn test_shm_names_learns_only_dev_shm_names_it_can_keep() -> i32
+    var names: ShmNames = ShmNames.empty()
+    names.learn("/run/a")
+    names.learn("/dev/shm/d/a")
+    names.learn("/dev/shm")
+    var bytes: [80]u8 = ['a'; 80]
+    let long: [u8] = @bytes
+    let stem: StrView = "/dev/shm/"
+    for k in 0..stem.len
+        long[k] = stem.get(k)
+    names.learn(strview_from_bytes(long[0..stem.len + LEAF_CAP + 1]))
+    assert names.count == 0, "none of them"
+    0
+
+[[test]]
+fn test_shm_names_forgets_the_last_component_of_a_removed_path() -> i32
+    var names: ShmNames = ShmNames.empty()
+    names.learn("/dev/shm/x")
+    names.learn("/dev/shm/y")
+    names.forget("/dev/shm/x")
+    assert not names.knows("/dev/shm/x"), "unlinked in /dev/shm"
+    assert names.knows("/dev/shm/y"), "the other stays"
+    names.forget("/elsewhere/alias/y")
+    assert not names.knows("/dev/shm/y"), "unlinked by another path to the same leaf"
+    assert names.count == 0, "nothing held"
+    names.forget("/dev/shm/never")
+    assert names.count == 0, "forgetting an unknown name changes nothing"
+    0
+
+[[test]]
+fn test_shm_names_forget_all_empties_it() -> i32
+    var names: ShmNames = ShmNames.empty()
+    names.learn("/dev/shm/x")
+    names.learn("/dev/shm/y")
+    names.forget_all()
+    assert not names.knows("/dev/shm/x")
+    assert not names.knows("/dev/shm/y")
+    assert names.count == 0
+    0
+
+[[test]]
+fn test_shm_names_holds_a_thousand_and_finds_them_after_removals() -> i32
+    var names: ShmNames = ShmNames.empty()
+    var buf: [40]u8
+    for i in 0..1000
+        names.learn(numbered(@buf, i))
+    assert names.count == 1000, "a thousand fit"
+    for i in 0..1000
+        if i % 2 == 0
+            names.forget(numbered(@buf, i))
+    for i in 0..1000
+        let known: bool = names.knows(numbered(@buf, i))
+        assert known == (i % 2 == 1), "odd names stay, even ones go"
+    assert names.count == 500
+    0
+
+[[test]]
+fn test_shm_names_full_learns_nothing_more() -> i32
+    var names: ShmNames = ShmNames.empty()
+    var buf: [40]u8
+    for i in 0..SHM_NAMES_CAP
+        names.learn(numbered(@buf, i))
+    assert names.count == SHM_NAMES_CAP, "up to the cap"
+    let extra: StrView = numbered(@buf, SHM_NAMES_CAP)
+    names.learn(extra)
+    assert not names.knows(extra), "past the cap"
+    assert names.knows(numbered(@buf, 0)), "a held name is still held"
+    0
