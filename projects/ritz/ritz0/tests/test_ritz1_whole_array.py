@@ -52,7 +52,7 @@ import test_ir
 import test_table_rows as table_rows
 from ritz0_inproc import run_ritz0
 from test_ritz1_builtin_struct_shadow import RITZ_ROOT, _batch_build, _batch_compile, _run
-from test_table_rows import Prefix, Refused, Row, Run
+from test_table_rows import Prefix, Refused, Row, Run, Whole
 
 COMPILERS = ("ritz0", "ritz1_bootstrap")
 
@@ -2457,6 +2457,25 @@ ARGUMENT_ROWS = [Row(f"refusal_names_the_argument[{name}]", ("ritz1_bootstrap",)
                  for name in sorted(LOCATED)]
 
 
+# Sema refuses these in ritz0's words at ritz0's place, where the emitter's
+# fallback said "ritz1 cannot emit: ..." (AGAST #6800).
+def _not_an_array_arg(line, found):
+    return ((line, 14), Whole("argument 1 of `g` has the wrong type: parameter `a` is declared "
+                              f"`[4]i32` but its argument is a `{found}`"))
+
+
+SAME_WORDS = {
+    "arg_call_scalar": _not_an_array_arg(8, "i32"),
+    "arg_i64_var": _not_an_array_arg(6, "i64"),
+    "arg_int": _not_an_array_arg(5, "i64"),
+    "arg_struct_val": _not_an_array_arg(9, "S"),
+    "deref_addr_wrong_len": ((3, 5), Whole("array length does not match the local array's length")),
+}
+
+SAME_WORDS_ROWS = [Row(f"same_words[{name}]", COMPILERS, Refused(REJECTED[name], said, at=at))
+                   for name, (at, said) in sorted(SAME_WORDS.items())]
+
+
 def _compile_no_ll(compiler, src, work):
     """_batch_compile, but a ritz1 refusal that still wrote its .ll loses its
     "error"s and `main.ritz:` locations, so no refusal row is answered by it;
@@ -2471,7 +2490,7 @@ def _compile_no_ll(compiler, src, work):
     return code, out
 
 
-TABLE = GRID_ROWS + MATCH_ROWS + REFUSAL_ROWS + ARGUMENT_ROWS
+TABLE = GRID_ROWS + MATCH_ROWS + REFUSAL_ROWS + ARGUMENT_ROWS + SAME_WORDS_ROWS
 for _c in COMPILERS:  # one row per id on each compiler
     _ids = [r.id for r in table_rows.for_compiler(TABLE, _c)]
     assert len(_ids) == len(set(_ids)), _c
