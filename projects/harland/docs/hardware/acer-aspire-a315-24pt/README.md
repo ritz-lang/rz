@@ -110,6 +110,26 @@ i8042 off, the stick on a second `qemu-xhci` as USB mass storage, and
 `-serial none`. It types `ls /` and `echo hi` into rzsh and checks the
 framebuffer. It must pass before the real boot.
 
+### The Prism desktop stick
+
+`laptop-prism-img` writes the same stick booting `-- mode=prism-session`,
+the v1 Prism desktop (splash, login, wallpaper, tiled terminals), instead of
+rzsh on the console: the initramfs also carries the session's splash and
+wallpaper at `/usr/share/indium`, and the ESP the loader's boot splash at
+`\harland\splash-*.xrgb`.
+
+```bash
+make -C projects/harland laptop-prism-img    # build/laptop-prism.img (sized to fit)
+make -C projects/harland test-laptop-prism   # boots that exact image as below
+```
+
+`test-laptop-prism` boots it on `test-laptop`'s machine shown on the std VGA
+at 1920x1080 (the GOP alone: Harland has no Radeon driver), logs in as
+harland with the USB keyboard, opens a terminal with Alt+Enter and runs
+`echo hi` there. On the Acer itself the login and the terminals need a USB
+keyboard plugged in until the built-in i8042 keyboard gives input (#6307).
+Write it as in step 1, with `laptop-prism.img` for `laptop.img`.
+
 ### 0. Drain chungus first
 
 chungus is an rz room host (2 slots) and someone's desktop. Before rebooting

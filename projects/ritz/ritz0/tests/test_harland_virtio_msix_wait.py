@@ -206,7 +206,7 @@ INPUT_PENDING_CHECKS = {
 INPUT_PENDING_PROGRAM = """\
 import drivers.virtio.input { virtio_input_init, virtio_input_pending }
 import drivers.input.console {
-    ConsoleKeys, ConsolePoll, console_block, console_key_read, console_keyboard,
+    ConsolePoll, console_block, console_key_read, console_keyboard_up,
     console_keys_pending, input_post_key,
 }
 import io { fake_msix_present }
@@ -226,7 +226,7 @@ fn main() -> i32
         return 3
     # The console keyboard's queue, as on a machine with no virtio keyboard.
     console_block(false)
-    console_keyboard(ConsoleKeys.AllKeys)
+    console_keyboard_up()
     input_post_key(KEY_A, true)
     if console_keys_pending()
         return 4

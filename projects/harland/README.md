@@ -53,6 +53,8 @@ inventory-img   Build the hardware-inventory USB stick image (build/hwinv.img; i
 test-inventory  Boot the inventory stick in QEMU and check its dump
 laptop-img      Build the Acer laptop boot stick image (build/laptop.img; docs/hardware/acer-aspire-a315-24pt/README.md)
 test-laptop     Boot that exact image in QEMU as the Acer will, and type into rzsh
+laptop-prism-img  Build the Acer stick that boots the Prism desktop (build/laptop-prism.img)
+test-laptop-prism Boot that image on the Acer machine, log in and run echo hi in a terminal
 image-selfhost  Build the image with the compiler sources at /src/rz (AGAST #5233)
 test-selfhost   Boot it and verify /src/rz against its MANIFEST.sha256
 clean           Remove build artifacts
