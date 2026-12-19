@@ -34,6 +34,7 @@ lines are the measurements. Exit 0 when every check passed, 1 otherwise,
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import os
 import re
@@ -76,7 +77,7 @@ def walk(root: str) -> list[str]:
 
 def write_expectations(reference: str, files: str) -> dict[str, str]:
     """The four files the guest checks against, written to `files` from
-    git's clone. Returns the SHA-256 of want.stat and want.find."""
+    git's clone. Returns want.stat's and want.find's text and the counts."""
     paths = walk(reference)
     regular = [p for p in paths
                if os.path.isfile(os.path.join(reference, p))
@@ -96,15 +97,27 @@ def write_expectations(reference: str, files: str) -> dict[str, str]:
     for name, text in (("want.stat", stat), ("want.find", find)):
         with open(os.path.join(files, name), "w") as out:
             out.write(text)
-    return {"stat": hashlib.sha256(stat.encode()).hexdigest(),
-            "find": hashlib.sha256(find.encode()).hexdigest(),
-            "files": str(len(regular)), "paths": str(len(paths))}
+    return {"stat": stat, "find": find, "files": str(len(regular)), "paths": str(len(paths))}
 
 
 def subprocess_stat(reference: str, script: str) -> str:
     """stat.sh's output in git's clone, under GNU stat in the C locale."""
     return subprocess.run(["bash", script], cwd=reference, check=True, capture_output=True,
                           text=True, env={**os.environ, "LC_ALL": "C"}).stdout
+
+
+def same_listing(run, verdict, guest_path: str, want: str, what: str) -> None:
+    """The guest's file at `guest_path` holds exactly `want`. Its SHA-256
+    decides; on a difference the guest prints the file and the first lines
+    that differ are shown."""
+    digest = hashlib.sha256(want.encode()).hexdigest()
+    lines = run(f"sha256sum {guest_path}", f"{guest_path} hashed", lambda ls: ls != [])
+    if _ends(lines, [f"{digest}  {guest_path}"]):
+        verdict(True, what)
+        return
+    got = run(f"cat {guest_path}", f"{guest_path} printed", lambda ls: True)
+    diff = list(difflib.unified_diff(want.splitlines(), got, "git", "guest", lineterm="", n=0))
+    verdict(False, what, "\n".join(diff[:40]))
 
 
 def free_pages(run, what: str) -> int:
@@ -150,13 +163,13 @@ def main(argv: list[str]) -> int:
             f"every one of git's {want['files']} files has git's bytes", ok, wait=clone_timeout)
         run("rzsh /tmp/stat.sh > /tmp/got.stat; echo $?", "stat over every path exits 0", ok,
             wait=clone_timeout)
-        run("sha256sum /tmp/got.stat", "every path's type, mode and symlink target are git's",
-            lambda ls: _ends(ls, [f"{want['stat']}  /tmp/got.stat"]))
+        same_listing(run, verdict, "/tmp/got.stat", want["stat"],
+                     "every path's type, mode and symlink target are git's")
         run("find . > /tmp/all.find; echo $?", "find lists the clone", ok, wait=clone_timeout)
         run("ritzgrep -N -v '^\\./\\.git(/|$)' /tmp/all.find > /tmp/got.find; echo $?",
             "the listing less .git", ok)
-        run("sha256sum /tmp/got.find", f"the clone holds git's {want['paths']} paths and no other",
-            lambda ls: _ends(ls, [f"{want['find']}  /tmp/got.find"]))
+        same_listing(run, verdict, "/tmp/got.find", want["find"],
+                     f"the clone holds git's {want['paths']} paths and no other")
         started = time.monotonic()
         run(f"deckard -C {GUEST_ROOT} fsck; echo $?", "deckard fsck finds nothing wrong", ok,
             wait=clone_timeout)
