@@ -872,7 +872,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # _emit_assert lowers `a OP b` (see _emit_expr's first lines), or a
         # `for` reaches its place from one (_for_reached_from).
         self._emitted_operands: Dict[int, ir.Value] = {}
-        self._reading_place = 0    # 1 while a `for` finds its place (_field_addr)
+        self._reading_place = 0    # 1 while a `for` finds its place
         # id(value) -> (value, the expression it last came from): `_convert_type`
         # reports where a value was written, and most of its callers don't say.
         self._value_origin: Dict[int, Tuple[ir.Value, rast.Expr]] = {}
@@ -7274,30 +7274,30 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     _LLVMLITE_STORE_MISMATCH = ("cannot store",)
 
     def _store_mismatch_message(self, stmt: rast.Stmt, llvm_msg: str) -> str:
-        """llvmlite's store complaint in Ritz's words, naming the assignment
-        target: `cannot assign to `p`: cannot store Other to *u8: mismatching
-        types`, as ritz1 says it.  A struct of another type gets #2293's
+        """llvmlite's store complaint in Ritz's types, naming the assignment
+        target if there is one: `cannot assign to `p`: cannot store Other to
+        *u8: mismatching types`, as ritz1 says it.  A struct of another type gets #2293's
         words instead (AGAST #3294)."""
-        if not isinstance(stmt, rast.AssignStmt):
-            return llvm_msg
-        target = stmt.target
         m = re.fullmatch(r"cannot store (.+) to (.+)\*: mismatching types", llvm_msg.strip())
+        target = stmt.target if isinstance(stmt, rast.AssignStmt) else None
+        value_expr = getattr(stmt, 'value', None)
+        if m:
+            value = self._type_spelling(
+                m.group(1), self._infer_ritz_type(value_expr) if value_expr is not None else None)
+            slot = self._type_spelling(
+                m.group(2), self._assign_target_ritz_type(target) if target is not None
+                else getattr(stmt, 'type', None))
+            llvm_msg = f"cannot store {value} to {slot}: mismatching types"
         pair = m and self._another_struct_names(m.group(2), m.group(1))
         if isinstance(target, rast.Ident):
             if pair:
                 return let_rules.another_struct_assign(target.name, *pair)
-            what = f"`{target.name}`"
-        elif isinstance(target, rast.Field):
+            return f"cannot assign to `{target.name}`: {llvm_msg}"
+        if isinstance(target, rast.Field):
             if pair:
                 return let_rules.another_struct_field(target.field, *pair)
-            what = f"field `{target.field}`"
-        else:
-            return llvm_msg
-        if not m:
-            return f"cannot assign to {what}: {llvm_msg}"
-        value = self._type_spelling(m.group(1), self._infer_ritz_type(stmt.value))
-        slot = self._type_spelling(m.group(2), self._assign_target_ritz_type(target))
-        return f"cannot assign to {what}: cannot store {value} to {slot}: mismatching types"
+            return f"cannot assign to field `{target.field}`: {llvm_msg}"
+        return llvm_msg
 
     def _assign_target_ritz_type(self, target: rast.Expr) -> Optional[rast.Type]:
         """The declared type of a local or a struct field being assigned, or
@@ -9531,9 +9531,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             # A user error, located at the iterable: `b.ptr` on a
             # `Box<H>` is the Box's own `*H` (LARB R17), and a `*H` is no
             # iterable.  A bare NotImplementedError escaped as a traceback.
-            iter_ty_repr = iter_val.type if iter_val is not None else type(stmt.iter).__name__
+            iter_ty_repr = (self._type_spelling(str(iter_val.type), self._infer_ritz_type(stmt.iter))
+                            if iter_val is not None else type(stmt.iter).__name__)
             raise EmitError(
-                f"for loop iterable not supported: a value of LLVM type `{iter_ty_repr}` is not "
+                f"for loop iterable not supported: a value of type `{iter_ty_repr}` is not "
                 "an array, a pointer to one, or a `{ptr, len}` header such as a Vec",
                 stmt.iter.span)
 
@@ -10821,7 +10822,16 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 ptr = self.builder.gep(base, [index])
                 return self.builder.load(ptr)
         else:
-            raise self._err(f"Cannot index type: {base.type}")
+            raise self._cannot_index(base, expr.expr)
+
+    def _cannot_index(self, base: ir.Value, target: rast.Expr) -> SourceError:
+        """The error for indexing `base`, the value of `target`, which has no
+        elements to reach: a whole array here is a value (`(*a)[1]` of an
+        `a:& [N]T`), as ritz1 says; anything else is named by its Ritz type."""
+        if isinstance(base.type, ir.ArrayType):
+            return SourceError(array_rules.WHOLE_ARRAY_NOT_A_VALUE, target.span)
+        spelled = self._type_spelling(str(base.type), self._infer_ritz_type(target))
+        return self._err(f"Cannot index type: {spelled}")
 
     def _slice_ritz_type(self, base: rast.Expr) -> Optional[rast.Type]:
         """The type of `base[lo..hi]`, as _emit_slice builds it (AGAST #2451).
@@ -11770,7 +11780,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     # would take a whole `[N]T`.
                     return self.builder.gep(base, [ir.Constant(self.i32, 0), index])
                 return self.builder.gep(base, [index])
-            raise self._err(f"Cannot index type: {base.type}")
+            raise self._cannot_index(base, expr.expr)
         elif isinstance(expr, rast.Field):
             # A field S doesn't have, through S's `Deref` / `DerefMut` (§7.7).
             derefed = self._deref_field(expr, self._deref_use(rvalue_root))
@@ -11784,12 +11794,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 if name not in self.locals and name in self.params:
                     ptr_val, ptr_ty = self.params[name]
                     if isinstance(ptr_ty, ir.PointerType):
-                        return self._field_addr(ptr_val, expr.field, 0)
+                        return self._field_addr(ptr_val, expr.field)
             if not rvalue_root and self._through_temp_pointer(expr.expr):
                 # `mk().p.a`, `p` a pointer: the place is what `p` points at,
                 # not in the temporary, so `p` is only read.
                 return self._field_addr(self._emit_lvalue_addr(expr.expr, True),
-                                        expr.field, 1)
+                                        expr.field)
             if isinstance(expr.expr, rast.Index) and self._index_use is None:
                 # `m[k].f = x` on a struct is a mutable use (§7.8).
                 self._index_use = "m[k].f = x"
@@ -11797,7 +11807,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     root = self._emit_lvalue_addr(expr.expr, rvalue_root)
                 finally:
                     self._index_use = None
-                return self._field_addr(root, expr.field, 1)
+                return self._field_addr(root, expr.field)
             if not rvalue_root and isinstance(expr.expr, TEMP_ROOTS):
                 # a field of a `*S` call's result is a place,
                 # `sp(@s).arr[2] = 5`: the call yields the struct's address.
@@ -11807,9 +11817,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     if not self._lending_temp:
                         raise TempPlace(expr.expr)
                     base = self._lend_temp_slot(expr.expr, base)
-                return self._field_addr(base, expr.field, 1)
+                return self._field_addr(base, expr.field)
             return self._field_addr(self._emit_lvalue_addr(expr.expr, rvalue_root),
-                                    expr.field, 1)
+                                    expr.field)
         elif rvalue_root and isinstance(expr, TEMP_ROOTS):
             return self._spill_call_root(expr)
         elif isinstance(expr, TEMP_ROOTS):
@@ -11927,29 +11937,26 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.builder.store(val, slot)
         return slot
 
-    def _field_addr(self, ptr: ir.Value, field: str, loads: int) -> ir.Value:
-        """The address of `field` of the struct or tuple `ptr` reaches, loading
-        up to `loads` pointers on the way (lex.defs.defs, where lex.defs is
-        *TokenDefs).
+    def _field_addr(self, ptr: ir.Value, field: str) -> ir.Value:
+        """The address of `field` of the struct or tuple `ptr` reaches.
 
         It goes through every pointer level (§5.4, #2398): `@p.c.y` with
-        `p: ***W` is `W.c`'s `y`; a field is never a pointer's. `loads` only
-        says whether a tuple's element may be reached from `ptr` as given; a
-        place a `for` reads also reaches a tuple behind a pointer. A field through `Deref` is rewritten before it
-        gets here (_deref_field): this only goes through pointers.
+        `p: ***W` is `W.c`'s `y`, and `@q.0` with `q: **(i32, T)` the tuple's
+        first element; a field is never a pointer's. A field through `Deref`
+        is rewritten before it gets here (_deref_field): this only goes
+        through pointers.
         """
-        given = ptr
         ptr = self._through_pointers(ptr)
         zero = ir.Constant(self.i32, 0)
         pointee = ptr.type.pointee if isinstance(ptr.type, ir.PointerType) else None
-        if (isinstance(pointee, ir.LiteralStructType) and field.isdigit()
-                and ((loads and ptr is given) or self._reading_place)):
-            # A tuple's element: `@p.0`, or `p.0.m()` lending self.
+        if isinstance(pointee, ir.LiteralStructType) and field.isdigit():
+            # A tuple's element: `@p.0`, `@q.0` with `q: *(..)` or `@(..)`,
+            # or `p.0.m()` lending self.
             return self.builder.gep(ptr, [zero, ir.Constant(self.i32, int(field))])
         struct_name = (self._get_struct_name_from_type(pointee)
                        if isinstance(pointee, ir.BaseStructType) else None)
         if not struct_name:
-            raise self._err(f"Cannot access field on type: {ptr.type}")
+            raise self._err(f"Cannot access field on type: {self._type_spelling(str(ptr.type))}")
         idx = self._get_struct_field_index(struct_name, field)
         return self.builder.gep(ptr, [zero, ir.Constant(self.i32, idx)])
 
@@ -13116,7 +13123,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     raise self._err(f"Cannot determine struct type for pointer")
             elif isinstance(pointee_type, ir.PointerType):
                 # Pointers that don't end at a struct (taken off above).
-                raise self._err(f"Cannot access field on double pointer: {pointee_type}")
+                raise self._err("Cannot access field on double pointer: "
+                               f"{self._type_spelling(str(pointee_type))}")
             else:
                 # LLVM type doesn't tell us the struct type - try Ritz type info
                 ritz_type = self._infer_ritz_type(expr.expr)
@@ -13136,7 +13144,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                             idx = self._get_struct_field_index(struct_name, expr.field)
                             field_ptr = self.builder.gep(typed_ptr, [ir.Constant(self.i32, 0), ir.Constant(self.i32, idx)])
                             return self.builder.load(field_ptr)
-                raise self._err(f"Cannot access field on non-struct pointer: {pointee_type}")
+                raise self._err("Cannot access field on non-struct pointer: "
+                               f"{self._type_spelling(str(pointee_type))}")
         elif isinstance(struct_val.type, ir.BaseStructType):
             # Value of struct type: extract the field
             struct_name = self._get_struct_name_from_type(struct_val.type)
@@ -13151,7 +13160,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             else:
                 raise self._err(f"Cannot determine struct type for value")
         else:
-            raise self._err(f"Cannot access field on non-struct type: {struct_val.type}")
+            raise self._err("Cannot access field on non-struct type: "
+                           f"{self._type_spelling(str(struct_val.type))}")
 
     # llvmlite raises TypeError from ir.CallInstr.__init__ when a call's
     # arguments do not match the callee's signature. Its message is the only
@@ -15000,13 +15010,44 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     return self._format_ritz_type(ritz_ty)
             except (EmitError, InternalError):
                 pass
-        base = llvm_text.rstrip("*")
-        stars = "*" * (len(llvm_text) - len(base))
         by_llvm = {str(ty): name for ty, name in self._named_aggregates().items()}
-        name = by_llvm.get(base) or self._LLVM_SCALAR_SPELLING.get(base)
-        if name is None and re.fullmatch(r"i\d+", base):
-            name = base
-        return stars + name if name is not None else llvm_text
+        return self._llvm_spelling(llvm_text, by_llvm)
+
+    @classmethod
+    def _llvm_spelling(cls, text: str, by_llvm: Dict[str, str]) -> str:
+        """`text`, an LLVM type, spelled as Ritz source spells it: `[2 x
+        i32]**` is `**[2]i32`, `{i32, i64}` the tuple `(i32, i64)`, and a
+        struct or enum its name in `by_llvm`.  What has no Ritz spelling
+        stays as LLVM wrote it."""
+        text = text.strip()
+        if text in by_llvm:
+            return by_llvm[text]
+        if text.endswith("*"):
+            return "*" + cls._llvm_spelling(text[:-1], by_llvm)
+        array = re.fullmatch(r"\[(\d+) x (.+)\]", text)
+        if array:
+            return f"[{array[1]}]{cls._llvm_spelling(array[2], by_llvm)}"
+        if text.startswith("{") and text.endswith("}"):
+            parts = cls._top_level_split(text[1:-1])
+            return "(" + ", ".join(cls._llvm_spelling(p, by_llvm) for p in parts) + ")"
+        return cls._LLVM_SCALAR_SPELLING.get(text, text)
+
+    @staticmethod
+    def _top_level_split(text: str) -> List[str]:
+        """`text` split at the commas outside any brackets or quotes."""
+        parts, depth, quoted, start = [], 0, False, 0
+        for i, ch in enumerate(text):
+            if ch == '"':
+                quoted = not quoted
+            elif not quoted and ch in "[{(<":
+                depth += 1
+            elif not quoted and ch in "]})>":
+                depth -= 1
+            elif not quoted and depth == 0 and ch == ",":
+                parts.append(text[start:i])
+                start = i + 1
+        parts.append(text[start:])
+        return parts
 
     def _vec_elem_type(self, ty: Optional[rast.Type]) -> Optional[rast.Type]:
         """Element type of a `Vec<T>` / mangled `Vec$T` type, else None.
