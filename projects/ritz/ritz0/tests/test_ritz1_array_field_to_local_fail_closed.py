@@ -10,9 +10,14 @@ and ritz0 rejects them all.  Until AGAST #2090 ritz0 accepted
 `let a: [3]i64 = <a [2]i64>` from any source: a field, a local, `p.f`, `(*p).f`.
 It now refuses a whole-array `let`, `var` or assign of another length at the
 statement, in ritz1's words.
+
+Every compiler refuses each one in the same words at the same line, and ritz1
+refuses it in Sema: a "ritz1 cannot emit:" here is the emitter's fallback
+speaking where Sema should have.
 """
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -22,7 +27,11 @@ from array_rules import ELEMENT_MISMATCH
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
+RITZ1_BINS = {
+    "ritz1_bootstrap": RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap",
+    "ritz1": RITZ_ROOT / "ritz1" / "build" / "ritz1",
+}
+COMPILERS = ("ritz0", "ritz1_bootstrap", "ritz1")
 
 PRELUDE = """\
 struct Wide
@@ -34,7 +43,8 @@ struct Wide
 
 LEN = "array length does not match the local array's length"
 ELEM = ELEMENT_MISMATCH
-NOT_ARRAY = "whole-array read into a local array from this member"
+LET_NOT_ARRAY = "`a` is declared `[2]i64` but its initialiser has type `i64`"
+STORE_NOT_ARRAY = "cannot assign to `a`: cannot store i64 to [2]i64: mismatching types"
 
 # name -> (body of main, diagnostic substring)
 CASES = {
@@ -77,11 +87,11 @@ CASES = {
     ),
     "let_scalar_field": (
         "    let a: [2]i64 = w.tail\n",
-        NOT_ARRAY,
+        LET_NOT_ARRAY,
     ),
     "assign_scalar_field": (
         "    var a: [2]i64 = [0, 0]\n    a = w.tail\n",
-        NOT_ARRAY,
+        STORE_NOT_ARRAY,
     ),
 }
 
@@ -111,7 +121,7 @@ def _compile(compiler: str, tmp_path: Path, name: str):
         proc = run_ritz0([str(src), "-o", str(ll)], cwd=tmp_path, env=env, timeout=300)
     else:
         proc = subprocess.run(
-            [str(RITZ1_BIN), str(src), "-o", str(ll)],
+            [str(RITZ1_BINS[compiler]), str(src), "-o", str(ll)],
             cwd=tmp_path,
             env=env,
             capture_output=True,
@@ -144,24 +154,29 @@ def test_ritz0_rejects(tmp_path, name):
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(CASES))
-def test_ritz1_fails_closed(ritz1_bin, tmp_path, name):
-    proc, ll = _compile("ritz1_bootstrap", tmp_path, name)
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_refused_in_the_same_words(ritz1_bin, ritz1, tmp_path, compiler, name):
+    """Each compiler refuses at the statement's line, in the same words, and
+    writes no output; ritz1 says it from Sema, not as an emitter fallback."""
+    proc, ll = _compile(compiler, tmp_path, name)
     out = proc.stdout + proc.stderr
-    diagnostic = CASES[name][1]
-    assert proc.returncode != 0, f"ritz1 accepted {name}:\n{out[-2000:]}"
-    assert diagnostic in out, f"missing diagnostic {diagnostic!r}:\n{out[-2000:]}"
-    assert not ll.exists(), "ritz1 must refuse to write output on an emit error"
+    line = _program(CASES[name][0]).count("\n") - 1
+    assert proc.returncode != 0, f"{compiler} accepted {name}:\n{out[-2000:]}"
+    assert re.search(rf":{line}:\d+: (error: )?{re.escape(CASES[name][1])}", out), out[-2000:]
+    assert "ritz1 cannot emit" not in out, out[-2000:]
+    assert not ll.exists(), f"{compiler} wrote output as it refused"
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(n for n in CASES if CASES[n][1] == LEN))
-def test_ritz0_refuses_length_at_the_statement(tmp_path, name):
-    """AGAST #2090: ritz0 refuses a whole-array let / var / assign of another
-    length in ritz1's words, located at the statement (its last line, column 5)
-    rather than with llvmlite's `cannot store [2 x i64] to [3 x i64]*`."""
-    proc, _ = _compile("ritz0", tmp_path, name)
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_length_is_refused_at_the_statement(ritz1_bin, ritz1, tmp_path, compiler, name):
+    """AGAST #2090: a whole-array let / var / assign of another length is
+    refused located at the statement (its last line, column 5), not with
+    llvmlite's `cannot store [2 x i64] to [3 x i64]*`."""
+    proc, _ = _compile(compiler, tmp_path, name)
     out = proc.stdout + proc.stderr
     line = _program(CASES[name][0]).count("\n") - 1
-    assert proc.returncode != 0, f"ritz0 accepted {name}"
+    assert proc.returncode != 0, f"{compiler} accepted {name}"
     assert f":{line}:5: {LEN}" in out or f":{line}:5: error: {LEN}" in out, out[-2000:]
     assert "mismatching types" not in out, out[-2000:]

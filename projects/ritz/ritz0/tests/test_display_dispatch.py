@@ -102,6 +102,16 @@ def _compile_only(compiler: str, tmp_path: Path, name: str, program: str):
     return comp
 
 
+def _refused_as_ritz0(compiler: str, text: str, line: int, msg: str):
+    """Both compilers refuse with ritz0's words at `line`; ritz1 from Sema,
+    as a checked error, not as an emitter that cannot lower the print."""
+    if compiler == "ritz0":
+        assert re.search(rf"main\.ritz:{line}:\d+: {re.escape(msg)}", text), text
+        return
+    assert re.search(rf"main\.ritz:{line}:\d+: error: {re.escape(msg)}", text), text
+    assert "ritz1 cannot emit" not in text, text
+
+
 # ---------------------------------------------------------------------------
 # `{x}` asks the value's Display.
 # ---------------------------------------------------------------------------
@@ -169,6 +179,8 @@ pub fn main() -> i32
     assert re.search(rf"main\.ritz:{line}:\d+: ", text), text
     assert "doesn't implement Display" in text, text
     assert "impl Display for Bare" in text, text
+    _refused_as_ritz0(compiler, text, line,
+                      "type `Bare` doesn't implement Display; add `impl Display for Bare`")
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
@@ -192,6 +204,9 @@ pub fn main() -> i32
     assert "Traceback" not in text, text
     assert "doesn't implement Display" in text, text
     assert "impl Display for Inner" in text, text
+    line = program[:program.index('    print("{o.inner}')].count("\n") + 1
+    _refused_as_ritz0(compiler, text, line,
+                      "type `Inner` doesn't implement Display; add `impl Display for Inner`")
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +288,10 @@ pub fn main() -> i32
     assert comp.returncode != 0, f"{compiler} accepted a (ptr, len) Writer sink"
     assert "Traceback" not in text, text
     assert "fn(@&Writer, StrView) -> i64" in text, text
+    line = program[:program.index('    print("p={p}')].count("\n") + 1
+    _refused_as_ritz0(compiler, text, line,
+                      "the Writer's sink must be `fn(@&Writer, StrView) -> i64`, as "
+                      "ritzlib.fmt.Writer declares it: a print hands it each piece as one view")
 
 
 PACKAGE_WRITER = """\
@@ -436,6 +455,8 @@ pub fn main() -> i32
     assert re.search(rf"main\.ritz:{line}:\d+: ", text), text
     assert "doesn't implement Debug" in text, text
     assert "impl Debug for StrView" in text, text
+    _refused_as_ritz0(compiler, text, line,
+                      "type `StrView` doesn't implement Debug; add `impl Debug for StrView`")
 
 
 PACKAGE_DEBUG = """\

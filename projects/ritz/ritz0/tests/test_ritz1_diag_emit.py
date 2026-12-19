@@ -98,10 +98,10 @@ ROWS = {
     "enum_as_int_arg": (
         _UNIT_E + "fn take(x: i32) -> i32\n    x\n\nfn main() -> i32\n    return take(E.A)\n",
         "9:17", "argument 1 of `take`: expected i32, found enum 'E'; convert with `as`", []),
-    # emit_print_error: was `error: ritz1 cannot emit: line 3: ...`
+    # print_check refuses it on Sema, before emit_print_error could
     "print_error": (
         "fn main() -> i32\n    let n: i32 = 1\n    print(c\"n={n}\\n\")\n    0\n",
-        "3:11", _CANNOT + "`c\"...\"` literals do not interpolate: the placeholder would "
+        "3:11", "`c\"...\"` literals do not interpolate: the placeholder would "
         "be printed verbatim. Use a plain string literal `\"...\"` here, or `{{` to "
         "print a literal brace", []),
     # fmt_error: was `error: ritz1 cannot emit: line 5: format_into: ...`

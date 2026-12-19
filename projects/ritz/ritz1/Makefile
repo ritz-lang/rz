@@ -141,6 +141,7 @@ SOURCES = \
 	array_len \
 	bool_kind \
 	payload_check \
+	print_check \
 	call_check \
 	literal_slot \
 	slot_kind \

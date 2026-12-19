@@ -301,13 +301,12 @@ TRY_REFUSED = {
 }
 
 # `@` of a value that is no call's temporary has nothing to point at. ritz0
-# handed the value itself to the callee as its address, an IR type mismatch
-# -- ritz1 refuses it as "cannot take address".
+# handed the value itself to the callee as its address, an IR type mismatch.
+# Every compiler refuses it in the same words, ritz1 on Sema.
 NO_PLACE = {
     "no_place_arith": "if at(^@(calls + 1)) != 1\n    return 1",
     "no_place_if_value": "if look(^@(if calls == 0 then mk() else mk())) != 1\n    return 1",
 }
-_NO_PLACE_WORDS = {"ritz0": ref_rules.ADDR_OF_VALUE}
 
 
 @pytest.mark.integration
@@ -319,7 +318,7 @@ def test_at_of_a_value_with_no_place_is_refused(compile_with, name, compiler):
     out = comp.stdout + comp.stderr
     assert comp.returncode != 0 and not ll.exists(), f"{compiler} took {name}:\n{out[-1500:]}"
     assert "Traceback" not in out, out[-2000:]
-    assert _NO_PLACE_WORDS.get(compiler, "cannot take address") in out, out[-1500:]
+    assert ref_rules.ADDR_OF_VALUE in out, out[-1500:]
     assert f"main.ritz:{where}:" in out, f"wanted {where}:\n{out[-1500:]}"
 
 

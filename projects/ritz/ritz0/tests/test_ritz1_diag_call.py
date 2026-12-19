@@ -47,20 +47,22 @@ fn main() -> i32
     let n: i32 = 5
     n.rotl()
 """, 3, 5, "rotl() requires exactly 1 argument"),   # ritz0's words
-    # emitter_stmt: emit_ir_error_begin/_end, at the assignment.
+    # call_check's store target, at the assignment, in ritz0's words: Sema
+    # refuses it before emitter_stmt's emit_ir_error_begin/_end could.
     "stmt_unknown_variable": ("""\
 fn main() -> i32
     no_such = 5
     0
-""", 2, 5, "ritz1 cannot emit: unknown variable 'no_such'"),
-    # emitter_stmt: emit_ir_error, at the value assigned.
+""", 2, 5, "Unknown identifier: no_such"),
+    # slot_kind's whole-array store, at the statement, in ritz0's words:
+    # Sema refuses it before emitter_stmt's emit_ir_error could.
     "stmt_array_length": ("""\
 fn main() -> i32
     var a: [4]i32 = [1, 2, 3, 4]
     var b: [3]i32 = [0, 0, 0]
     b = a
     b[0]
-""", 4, 9, "ritz1 cannot emit: array length does not match the local array's length"),
+""", 4, 5, "array length does not match the local array's length"),
     # refuse_no_method, at the method name.
     "no_method": ("""\
 struct Foo

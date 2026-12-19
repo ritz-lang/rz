@@ -207,8 +207,9 @@ empty. A note that belongs to a move goes on that check's own entry.
 - `array_compare` — a whole array is no `==` / `<` operand.
 
 - `array_member` — an array, or a pointer or reference to one, has no field
-  but `len`: `q.b` is refused at `q`, naming its type as written. Run from
-  `deref_field`'s member walk.
+  but `len`: `q.b` is refused at `q`, naming its type as written; a base that
+  is no name and that Sema types as a by-value scalar has no field at all
+  (`1.e5`). Run from `deref_field`'s member walk.
 
 - `binder_check` — a local can't take a module value's name, nor a name
   already in scope in its fn. Run by main over the whole module before
@@ -221,7 +222,10 @@ empty. A note that belongs to a move goes on that check's own entry.
   kind, and what a pointer or array argument points at ("argument N of `f`
   has the wrong type", AGAST #4173), and what a bare argument to a `:&` param
   is (a temporary, a misfit, a place through an `@T`: AGAST #4244; the emitter
-  keeps borrow_arg_kind only to lower a borrowed place to its address).
+  keeps borrow_arg_kind only to lower a borrowed place to its address). And
+  every name ritz0's resolver judges, in its words ("Unknown identifier"): a
+  bare name, a store's target, and the base of a member or method, which may
+  name a value or a type but never a module (§15.3).
 
 - `deref_field` — `.` through a struct's `Deref` / `DerefMut` (§7.7, R17).
   Sema also resolves such a `.` into step calls, each annotated
@@ -330,6 +334,12 @@ empty. A note that belongs to a move goes on that check's own entry.
   value, in ritz0's words, for `V(..)` and `E.V(..)` alike. A generic enum's
   fields are its instance's, which Sema doesn't see: those are not judged.
 
+- `print_check` — what a print literal can't print (§2.6), refused in
+  ritz0's words before emission: a `c"..."` with a placeholder, `{x}` /
+  `{x:?}` of a value with no impl and no intrinsic form, and a Writer whose
+  sink takes no view.  Only what Sema types for sure; the emitter refuses
+  the rest in the same words.
+
 - `ptr_arith` — pointer arithmetic is `*T ± int`, `int + *T` and `*T - *T`
   (§7.1, #4657); any other `+ - * / %` with a pointer or reference operand
   is refused at that operand, in ritz0's typing pass's words. An `@T` local
@@ -373,7 +383,9 @@ empty. A note that belongs to a move goes on that check's own entry.
   scalar misfits since #4680, as ritz0 judges no method's); this module says
   it in ritz0's words for each slot. A generic instance's `*T` field carries
   its substituted pointee kind (monomorph's `subst_pointee_field`), so the
-  rule sees `w.ptr` as the `*Point` it is.
+  rule sees `w.ptr` as the `*Point` it is. A whole `[N]T` slot (a local, a
+  global, `*p`) given an array of another N, or no array, is refused at its
+  statement in ritz0's words.
 
 - `slot_narrowing` — the same rule at an assignment, a call argument, a
   `return`, a fn's tail value (§7.5, #4081) and a struct literal field

@@ -38,6 +38,11 @@ CASES = {
     # A by-value scalar local.
     "value": ("fn main() -> i32\n    var x: i64 = 0\n    let n: i64 = x.len\n    0\n",
               "unit.ritz:3:18:", "`x` has type `i64`, which is not a struct: it has no field `len`"),
+    # A base that is no name is "this": `1.e5` is `.e5` of the integer 1.
+    "literal": ("fn main() -> i32\n    let x: f64 = 1.e5\n    0\n",
+                "unit.ritz:2:18:", "this has type `i64`, which is not a struct: it has no field `e5`"),
+    "expression": ("fn main() -> i32\n    let n: u8 = 4\n    let m: i64 = (n + 1).len\n    0\n",
+                   "unit.ritz:3:19:", "this has type `u8`, which is not a struct: it has no field `len`"),
 }
 
 
