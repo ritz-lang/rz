@@ -438,7 +438,7 @@ def test_a_returned_result_a_read_or_a_byte_buffer_is_not_an_out_param():
 # yet ported, each pinned so it can only go down.
 def test_the_ported_helpers_have_no_out_param():
     ported = {
-        "arm_pattern_next", "sbk_receiver", "mangled_type_layout", "tagged_enum_layout",
+        "advance", "sbk_receiver", "mangled_type_layout", "tagged_enum_layout",
         "user_enum_layout", "nd_chain_base", "elem_layout", "field_array_layout",
         "elem_recorded_pointee", "fn_ptr_return_pointee", "nd_index_shape",
         "own_assign_begin", "own_field_store_begin", "ref_local_in",
