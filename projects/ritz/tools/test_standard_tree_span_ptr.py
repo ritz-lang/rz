@@ -34,7 +34,7 @@ def _summary(module: str) -> dict[str, dict[str, int]]:
     [
         ("span.ritz", 3),     # 3 raw-pair constructor boundaries (span_from_cstr, span_eq_cstr are gone)
         ("strview.ritz", 1),  # the raw-pair constructor boundary; the C-string API moved to ritzlib.cstr
-        ("string.ritz", 2),   # 2 *Allocator; the C-string API moved to ritzlib.cstr
+        ("string.ritz", 0),   # the _in constructors take @Allocator; the C-string API is ritzlib.cstr
     ],
 )
 def test_raw_pointer_parameters_are_converted_or_exempted(module, exempt):

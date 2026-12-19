@@ -70,6 +70,7 @@ import ritzlib.io
 import ritzlib.gvec
 import ritzlib.hashmap   # HashMapI64: a struct map own_move_only_in reads
 import ritzlib.memory
+import ritzlib.span
 import ritzlib.string    # own_set_const's text
 import ritzlib.strview
 
@@ -80,10 +81,10 @@ import emitter_seam   # emit_stmt
 import emitter_abi   # sret / byval moved out of emitter_core
 import emitter_types   # type inference moved out of emitter_core
 import ref_check           # ref_ty_of, ref_through, ref_method_def, ref_temp_call
+import out_of_memory { out_of_memory_exit }
 import text_bridge         # no_name, tagged_payload
 import types               # ty_is_int, ty_is_float
 import ritzlib.str
-import ritzlib.ptr { ptr_read }
 
 const OWN_INIT_CAP: i32 = 16
 # Bits 0..30 of an i32, the paths a set held inline can have.
@@ -337,6 +338,7 @@ pub fn own_init(s: *EmitterState)
     o.scope_dstart = vec_new<i32>()
     o.loop_dstart = vec_new<i32>()
     o.in_ret = false
+    o.path_tables = vec_new<Vec<OwnPath>>()
     s.own = o
 
 fn own_live_at(o: *OwnState, i: i32) -> *OwnBinding
@@ -344,14 +346,12 @@ fn own_live_at(o: *OwnState, i: i32) -> *OwnBinding
 
 # A blank OwnBinding: the fields own_init_binding does not set stay 0.
 fn own_blank_binding() -> OwnBinding
-    OwnBinding { name: strview_empty(), local_idx: 0 - 1, slot: 0, flag: 0, type_name: strview_empty(), moved: false, count: 0, paths: vec_new<OwnPath>(), fmask: 0, aux: 0, old_field: null, old_path: 0, seq: 0 }
-
-# A shallow copy of a binding's state into a handle (own_assign_begin /
-# own_field_store_begin).  The handle is on the module's Arena and never
-# dropped, so its `paths` header aliases the live binding's on purpose: it
-# only reads it.
-fn own_copy_binding(dst: *OwnBinding, src: *OwnBinding)
-    *dst = ptr_read(src)
+    OwnBinding {
+        name: strview_empty(), local_idx: 0 - 1, slot: 0, flag: 0,
+        type_name: strview_empty(), moved: false, count: 0,
+        paths: span_empty<OwnPath>(), fmask: 0, aux: 0,
+        old_field: null, old_path: 0, seq: 0
+    }
 
 fn own_temp_at(o: *OwnState, i: i32) -> *OwnBinding
     o.temps.get_ptr(i as i64)
@@ -876,7 +876,7 @@ fn own_init_binding(o: *OwnState, b: *OwnBinding, slot: i32, flag: i32, ty: StrV
     b.type_name = ty
     b.moved = false
     b.count = count
-    b.paths = vec_new<OwnPath>()
+    b.paths = span_empty<OwnPath>()
     b.fmask = 0
     b.aux = 0
     b.seq = own_next_seq(o)
@@ -1167,6 +1167,14 @@ fn own_path_at(b: *OwnBinding, i: i32) -> *OwnPath
 fn own_path_count(b: *OwnBinding) -> i32
     b.paths.len() as i32
 
+# Keep `paths` in the fn's path tables and view it.
+fn own_keep_paths(o: @&OwnState, paths: Vec<OwnPath>) -> Span<OwnPath>
+    if paths.is_empty()
+        return span_empty<OwnPath>()
+    if not o.path_tables.push(paths)
+        out_of_memory_exit()
+    span_from_vec(o.path_tables.get_ptr(o.path_tables.len() - 1))
+
 # Add a path to `paths` for each move-only field of the struct `name`, the
 # parts of path `parent`; a path's index in `paths` is its bit.
 fn own_add_paths(s: *EmitterState, paths:& Vec<OwnPath>, parent: i32, name: StrView)
@@ -1295,7 +1303,7 @@ fn own_register(s: *EmitterState, idx: i32, owned: bool)
     own_init_binding(o, @b, loc.reg, flag, name, count)
     b.name = loc.name
     b.local_idx = idx
-    b.paths = paths
+    b.paths = own_keep_paths(o, paths)
     b.fmask = fmask
     let _: bool = o.live.push(b)
     let nb: *OwnBinding = own_live_at(o, (o.live.len() as i32) - 1)
@@ -1307,6 +1315,7 @@ fn own_register(s: *EmitterState, idx: i32, owned: bool)
 pub fn own_begin_fn(s: *EmitterState, params: *Param)
     let o: *OwnState = s.own
     o.live.clear()
+    o.path_tables.clear()
     o.scope_start.clear()
     o.scope_dead.clear()
     o.scope_dstart.clear()
@@ -2224,7 +2233,7 @@ pub fn own_assign_begin(s: *EmitterState, stmt: *Stmt, out_old: *i32, out_flag: 
     *out_old = tmp
     *out_flag = f
     let h: *OwnBinding = emit_new<OwnBinding>()
-    own_copy_binding(h, b)
+    *h = *b
     h.aux = m
     h.old_field = null
     h
@@ -2317,7 +2326,7 @@ fn own_field_store_begin(s: *EmitterState, stmt: *Stmt, cond: i32, out_old: *i32
     *out_old = tmp
     *out_flag = cond
     let h: *OwnBinding = emit_new<OwnBinding>()
-    own_copy_binding(h, b)
+    *h = *b
     let o: *OwnState = s.own
     h.old_field = f
     h.old_path = o.fa_path
@@ -2495,6 +2504,7 @@ pub fn own_reset(s: *EmitterState)
     o.scope_dead.clear()
     o.scope_dstart.clear()
     o.live.clear()
+    o.path_tables.clear()
     o.loop_base = -1
     o.temp_exprs.clear()
     o.temps.clear()

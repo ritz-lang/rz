@@ -172,6 +172,8 @@ SOURCES = \
 # - json/option/result pulled in for fn_cache.ritz (sig file I/O)
 # - fmt_digits (ritzlib/fmt/digits.ritz): the integer digit routines
 # - os_env (ritzlib/os/env.ritz) + span: main.ritz's RITZ_PATH lookup.
+# - os_pid (ritzlib/os/pid.ritz): process_id, which names the scratch files
+#   main, fn_cache and iface_text write before renaming into place.
 # A nested module is named with `_` for `/`: see the
 #   explicit ritzlib_os_env rules below, since the ritzlib_% pattern only
 #   reaches top-level ritzlib/*.ritz.
@@ -186,7 +188,7 @@ SOURCES = \
 #   fd_open and fs terminate it for the kernel.
 # - ascii: the byte classes and digit values strview and fmt_digits use.
 RITZLIB_DIR = ../ritzlib
-RITZLIB_MODULES = sys io str cstr fs fd ascii fmt_digits string strview cmp hash siphash hashmap memory gvec drop option result json span os_env timer errno float fmt_display fmt_impls fmt_writer fmt_spec path path_norm sha256
+RITZLIB_MODULES = sys io str cstr fs fd ascii fmt_digits string strview cmp hash siphash hashmap memory gvec drop option result json span os_env os_pid timer errno float fmt_display fmt_impls fmt_writer fmt_spec path path_norm sha256
 
 # Build artifacts
 LL_FILES = $(patsubst %,$(BUILD_DIR)/%.ll,$(SOURCES))
@@ -430,6 +432,11 @@ $(BUILD_DIR)/ritzlib_os_env.o: $(RITZLIB_DIR)/os/env.ritz $(RITZLIB_DEPS) | $(BU
 	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_os_env.d.tmp && mv $(BUILD_DIR)/ritzlib_os_env.d.tmp $(BUILD_DIR)/ritzlib_os_env.d
 	$(RITZLIB_COMPILE)
 
+$(BUILD_DIR)/ritzlib_os_pid.o: $(RITZLIB_DIR)/os/pid.ritz $(RITZLIB_DEPS) | $(BUILD_DIR)
+	@echo "ritzlib/os/pid.ritz → $@ ($(RITZLIB_WHERE))"
+	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_os_pid.d.tmp && mv $(BUILD_DIR)/ritzlib_os_pid.d.tmp $(BUILD_DIR)/ritzlib_os_pid.d
+	$(RITZLIB_COMPILE)
+
 $(BUILD_DIR)/ritzlib_fmt_digits.o: $(RITZLIB_DIR)/fmt/digits.ritz $(RITZLIB_DEPS) | $(BUILD_DIR)
 	@echo "ritzlib/fmt/digits.ritz → $@ ($(RITZLIB_WHERE))"
 	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_fmt_digits.d.tmp && mv $(BUILD_DIR)/ritzlib_fmt_digits.d.tmp $(BUILD_DIR)/ritzlib_fmt_digits.d
@@ -511,6 +518,12 @@ $(BUILD_DIR)/ritzlib_os_env_sh.o: $(RITZLIB_DIR)/os/env.ritz $(RITZ1) | $(BUILD_
 	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_os_env_sh.d.tmp && mv $(BUILD_DIR)/ritzlib_os_env_sh.d.tmp $(BUILD_DIR)/ritzlib_os_env_sh.d
 	$(RITZ1) $< -o $(BUILD_DIR)/ritzlib_os_env_sh.ll
 	$(CLANG_OBJ) -c -O2 $(BUILD_DIR)/ritzlib_os_env_sh.ll -o $@
+
+$(BUILD_DIR)/ritzlib_os_pid_sh.o: $(RITZLIB_DIR)/os/pid.ritz $(RITZ1) | $(BUILD_DIR)
+	@echo "Self-compiling ritzlib/os/pid.ritz → $@"
+	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_os_pid_sh.d.tmp && mv $(BUILD_DIR)/ritzlib_os_pid_sh.d.tmp $(BUILD_DIR)/ritzlib_os_pid_sh.d
+	$(RITZ1) $< -o $(BUILD_DIR)/ritzlib_os_pid_sh.ll
+	$(CLANG_OBJ) -c -O2 $(BUILD_DIR)/ritzlib_os_pid_sh.ll -o $@
 
 $(BUILD_DIR)/ritzlib_fmt_digits_sh.o: $(RITZLIB_DIR)/fmt/digits.ritz $(RITZ1) | $(BUILD_DIR)
 	@echo "Self-compiling ritzlib/fmt/digits.ritz → $@"

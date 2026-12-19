@@ -105,7 +105,7 @@ PINS = {
     # ritz/examples keeps 3, typed wrappers at a syscall boundary: time.sleep
     # (nanosleep; exempt only for its free-fn name) in 10_sleep and 40_watch,
     # process.exec (execve; owns the argv block) in 35_nohup.
-    "ritz": 772,
+    "ritz": 223,
     # rythoz: ritzlib.process.spawn_env_files x1, lib/exec.ritz. The function
     # is exempt for the argv/envp block it owns, so its first caller counts here;
     # named per the policy above.
@@ -175,7 +175,7 @@ RITZLIB_TEST_PINS = {
     "test_memory.ritz": 116,
     # ritzlib.allocator: allocator_of / heap_alloc / heap_free and the raw
     # blocks they hand out, and Allocator.calloc.
-    "test_allocator.ritz": 43,
+    "test_allocator.ritz": 41,
     # ritzlib.cstr: strlen, streq, strview_from_cstr, cstr_of ... on
     # NUL-terminated input, the C-string boundary.
     "test_cstr.ritz": 19,
@@ -250,8 +250,8 @@ def test_ritzlib_tests_are_counted(sites):
 
 # the syscalls ritzlib now wraps (ritzlib.process ids, SigSet,
 # signalfd; ritzlib.fd poll and Fd.sendfile; ritzlib.fs unlink / rename) have
-# no raw callers left in hosted code.  The compilers (ritz0, ritz1) and the
-# freestanding indium / harland are out of scope, and so is rzsh's
+# no raw callers left in hosted code.  ritz0 and the freestanding indium /
+# harland are out of scope, and so is rzsh's
 # src/rawio.ritz: rzsh's src/ also builds a freestanding Harland bin, where
 # ritzlib.fd and ritzlib.process don't build, so its pid and stdio stay raw
 # in that one shim.
@@ -259,7 +259,7 @@ WRAPPED_SYSCALLS = {
     "sys_getpid", "sys_getppid", "sys_getuid", "sys_poll", "sys_rt_sigprocmask",
     "sys_signalfd4", "sys_sendfile", "sys_unlink", "sys_rename",
 }
-RAW_OK = ("ritz/ritz0/", "ritz/ritz1/", "indium/", "harland/", "rzsh/src/rawio.ritz")
+RAW_OK = ("ritz/ritz0/", "indium/", "harland/", "rzsh/src/rawio.ritz")
 
 
 def test_wrapped_syscalls_have_no_hosted_callers():
