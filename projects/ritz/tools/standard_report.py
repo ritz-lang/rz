@@ -146,7 +146,7 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 # key -> (rule ID in docs/STANDARD.md, one-line description)
@@ -596,6 +596,19 @@ def scan_source(text: str, path: str) -> list[Site]:
                            if r is not None and key in ks), None)
             sites.append(Site(key, path, line, fn.name, detail, reason))
     return sites
+
+
+def out_param_fns(text: str) -> list[str]:
+    """The fn of each out-param site in `text`, private fns counted as API ones
+    (ritz1_text_ratchet's out_params column)."""
+    fns, types, _ = parse_fns(text)
+    out = []
+    for fn in fns:
+        if fn.is_test:
+            continue
+        api = fn if fn.in_impl is not None else replace(fn, public=True)
+        out.extend(fn.name for key, _, _ in _fn_sites(api, types) if key == "out-param")
+    return out
 
 
 def iter_sources(paths: list[Path]):

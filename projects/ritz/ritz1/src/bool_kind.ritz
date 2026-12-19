@@ -96,10 +96,11 @@ fn bk_index(s: *EmitterState, e: *Expr) -> BoolKind
     # or field) is its leaf T.  Its base is an index, not a name, so it fell to
     # get_expr_type's i64 and `x[1][1] = true` was "cannot use bool as an
     # integer".
-    var nd_depth: i32 = 0
-    let nd_sh: *ArrayShape = nd_index_shape(s, e, @nd_depth)
-    if nd_sh != null and nd_depth == nd_sh.rank
-        return bk_of_type(nd_sh.leaf_type, nd_sh.leaf_name)
+    match nd_index_shape(s, e)
+        Some(nd) =>
+            if nd.depth == nd.shape.rank
+                return bk_of_type(nd.shape.leaf_type, nd.shape.leaf_name)
+        None => pass
     # `p[i]` through a `*E`, E a user enum, is the `%E` the
     # emitter loads (ptr_index_user_enum), not an integer.
     var pe_name: StrView = strview_empty()
@@ -136,8 +137,7 @@ fn bk_arms(s: *EmitterState, arms: *MatchArm) -> BoolKind
 
 # What `e?` or `e.unwrap()` gives, for `e` an Option or Result.
 fn bk_payload_of(s: *EmitterState, e: *Expr) -> BoolKind
-    var name: StrView = strview_empty()
-    bk_receiver(s, e, @name)
+    let name: StrView = bk_receiver(s, e)
     if name.ptr == null or name.len <= 0 or not is_tagged_enum_type(name)
         return BoolKind.Unsure
     bk_tagged_payload(name, false)
@@ -153,7 +153,7 @@ pub fn bk_method_def(s: *EmitterState, e: *Expr) -> *FnDef
 fn bk_method_recv(s: *EmitterState, e: *Expr) -> StrView
     var tn: StrView = method_recv_type_name(s, e)
     if tn.ptr == null or tn.len == 0
-        bk_receiver(s, e.left, @tn)
+        tn = bk_receiver(s, e.left)
     if tn.ptr == null or tn.len == 0
         return strview_empty()
     tn
@@ -231,55 +231,56 @@ fn bk_method_return_name(s: *EmitterState, e: *Expr) -> StrView
 
 # The struct `e` is, or points at, for the receiver forms member_field_def
 # leaves out: `(*p).f`, `a[i].f`, `(x as *S).f`.
-fn bk_receiver(s: *EmitterState, e: *Expr, out: *StrView)
-    *out = strview_empty()
+fn bk_receiver(s: *EmitterState, e: *Expr) -> StrView
+    var recv: StrView = strview_empty()
     if e.kind == ExprKind.Unary and e.op == OpKind.Deref
-        bk_receiver(s, e.operand, out)
+        recv = bk_receiver(s, e.operand)
     else if e.kind == ExprKind.Unary and (e.op == OpKind.Addr or e.op == OpKind.AddrMut)
         # `(*(@x)).f` — the address carries x's own struct type,
         # as deref_pointee_struct_name reads it for the emitter's lowering.
-        bk_receiver(s, e.operand, out)
+        recv = bk_receiver(s, e.operand)
     else if e.kind == ExprKind.Binary and (e.op == OpKind.Add or e.op == OpKind.Sub)
-        bk_receiver(s, e.left, out)
+        recv = bk_receiver(s, e.left)
     else if e.kind == ExprKind.Index
         # the element's own struct, as member_field_def reads an
         # `a[i].f` base — a Vec's or Span's element, not the container's name.
         # A user enum element is named too, so `modes[k].tag()` finds Mode's
         # method rather than the container's.
         let elem_sv: StrView = index_elem_struct_name(s, e)
-        *out = elem_sv
-        if out.ptr == null
+        recv = elem_sv
+        if recv.ptr == null
             let enum_sv: StrView = index_through_enum(s, e)
             if unnamed(enum_sv)
-                bk_receiver(s, e.left, out)
+                recv = bk_receiver(s, e.left)
             else
-                *out = enum_sv
+                recv = enum_sv
     else if e.kind == ExprKind.Cast and (e.ident.len as i32) > 0
-        *out = e.ident
+        recv = e.ident
     else
         match e.kind
             ExprKind.Ident =>
                 let idx: i32 = find_local_idx(s, e.ident).unwrap_or(-1)
                 if idx >= 0
                     let loc: *LocalVar = local_at(s, idx)
-                    *out = lv_name(loc)
+                    recv = lv_name(loc)
                 else
                     let g: *GlobalVarDef = find_global(s, e.ident)
                     if g != null
-                        *out = g.type_name
+                        recv = g.type_name
             ExprKind.Member =>
                 let f: *StructField = member_field_def(s, e)
                 if f != null
                     if f.field_type == TypeKind.Array
-                        *out = f.array_elem_type_name
+                        recv = f.array_elem_type_name
                     else
-                        *out = f.field_type_name
+                        recv = f.field_type_name
             _ =>
                 let resolved: StrView = resolve_expr_struct_name(s, e)
-                *out = resolved
+                recv = resolved
                 # resolve_expr_struct_name reads only an ident receiver.
                 if resolved.ptr == null and e.kind == ExprKind.Method
-                    *out = bk_method_return_name(s, e)
+                    recv = bk_method_return_name(s, e)
+    recv
 
 fn bk_member(s: *EmitterState, e: *Expr) -> BoolKind
     if e.ident.eq("len") and fixed_array_len(s, e.left).is_some()
@@ -291,8 +292,7 @@ fn bk_member(s: *EmitterState, e: *Expr) -> BoolKind
         if ce != null
             return bk_of_type(ce.const_type, ce.type_name)
     if f == null
-        var name: StrView = strview_empty()
-        bk_receiver(s, e.left, @name)
+        let name: StrView = bk_receiver(s, e.left)
         if name.ptr == null or name.len <= 0
             return BoolKind.Unsure
         let st: *StructDef = find_struct(s, name)

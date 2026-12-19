@@ -48,18 +48,20 @@ def test_a_u8_local_is_counted(line):
 
 # a struct field that holds a `*u8`, or a fn that takes or
 # returns one, is text, a flag array or an opaque handle in C's clothes.
-@pytest.mark.parametrize(
-    "line",
-    [
-        "    name: *u8",
-        "    shown: *u8        # how the nearest importer wrote it",
-        "    bool_kind: fn(*u8, *Expr) -> i32",
-        "  error_msg: *u8",
-    ],
+_U8_FIELDS = (
+    "    name: *u8",
+    "    shown: *u8        # how the nearest importer wrote it",
+    "    bool_kind: fn(*u8, *Expr) -> i32",
+    "  error_msg: *u8",
 )
-def test_a_u8_field_is_counted(line):
-    assert rt.count_file(line)["u8_fields"] == 1
-    assert rt.count_file(line)["u8_locals"] == 0
+
+
+def test_a_u8_field_is_counted():
+    def check(line):
+        assert rt.count_file(line)["u8_fields"] == 1
+        assert rt.count_file(line)["u8_locals"] == 0
+
+    assert_rows(check, [(repr(t), (t,)) for t in _U8_FIELDS])
 
 
 @pytest.mark.parametrize(
@@ -201,9 +203,10 @@ def test_the_text_columns_are_at_their_floor(col):
 
 
 @pytest.mark.parametrize("name", PORTED)
-def test_a_ported_file_is_pinned_at_zero_in_every_column(name):
-    assert name not in rt.load(rt.DEFAULT_BASELINE)
-    assert rt.measure(rt.DEFAULT_SRC)[name] == dict.fromkeys(rt.COLUMNS, 0)
+def test_a_ported_file_is_pinned_at_zero_in_every_text_column(name):
+    text = [c for c in rt.COLUMNS if c != "out_params"]
+    assert {c: n for c, n in rt.load(rt.DEFAULT_BASELINE).get(name, {}).items() if c in text and n} == {}
+    assert {c: n for c, n in rt.measure(rt.DEFAULT_SRC)[name].items() if c in text and n} == {}
 
 
 # outside the emitter, literal text is a plain "..." StrView. A
@@ -398,3 +401,44 @@ def test_a_counter_a_register_or_a_bool_is_not_an_i32_flag():
 
 def test_ritz1_has_no_i32_flag():
     assert {name: row["i32_flags"] for name, row in rt.measure(rt.DEFAULT_SRC).items() if row["i32_flags"]} == {}
+
+
+# S-RESULT-3: a result comes back as the return value, not through a
+# parameter.  standard_report's out-param rule, applied to every ritz1 fn: a
+# private helper is as much ritz1's code as a `pub` one.
+_OUT_PARAMS = (
+        "pub fn f(s: *EmitterState, align: *i64) -> i64\n    *align = 8\n    8\n",
+        "fn f(e: *Expr, out: *StrView)\n    *out = e.ident\n",
+        "fn f(arm: **MatchArm) -> *MatchArm\n    let a: *MatchArm = *arm\n    *arm = a.next\n    a\n",
+        "fn f(is_local: *bool) -> i32\n    *is_local = true\n    0\n",
+)
+
+_NOT_OUT_PARAMS = (
+        "pub fn f(s: *EmitterState, align: i64) -> TypeLayout\n    TypeLayout { size: 8, align: align }\n",
+        "fn f(p: *Point) -> i64\n    p.x\n",
+        "fn f(buf: *u8)\n    *buf = 0\n",
+        "fn f(s: *EmitterState)\n    s.count = 0\n",
+        "[[test]]\nfn test_f(n: *i32) -> i32\n    *n = 1\n    0\n",
+)
+
+
+def test_an_out_param_is_counted_and_a_result_a_read_or_a_byte_buffer_is_not():
+    def check(text, n):
+        assert rt.count_file(text)["out_params"] == n
+
+    assert_rows(check, [(repr(t), (t, 1)) for t in _OUT_PARAMS]
+                + [(repr(t), (t, 0)) for t in _NOT_OUT_PARAMS])
+
+
+# What is left: emitter_ir's register counter and the private helpers not
+# yet ported, each pinned so it can only go down.
+def test_the_ported_helpers_have_no_out_param():
+    ported = {
+        "advance", "sbk_receiver", "mangled_type_layout", "tagged_enum_layout",
+        "user_enum_layout", "nd_chain_base", "elem_layout", "field_array_layout",
+        "elem_recorded_pointee", "fn_ptr_return_pointee", "nd_index_shape",
+        "own_assign_begin", "own_field_store_begin", "ref_local_in",
+    }
+    left = {fn for p in rt.DEFAULT_SRC.glob("*.ritz") for fn in rt.out_param_fns(p.read_text())}
+    assert sorted(ported & left) == []
+    assert rt.load(rt.DEFAULT_BASELINE)["emitter_ir"]["out_params"] > 0
