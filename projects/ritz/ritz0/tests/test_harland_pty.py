@@ -379,8 +379,12 @@ def test_pty_syscalls_numbered_and_registered():
 
 def test_pty_syscalls_run_on_the_bsp():
     local = set(re.findall(r"syscall_mark_local\(Syscall\.(\w+)\)", ENTRY.read_text()))
-    reach = {"PtyOpen", "TtyGetwinsize", "TtySetwinsize", "Read", "Write", "Close", "Poll", "Exit"}
+    reach = {"PtyOpen", "TtyGetwinsize", "TtySetwinsize", "Read", "Write", "Close", "Exit"}
     assert not (local & reach), local & reach
+    # Poll parks on its caller's home (SYS_LOCAL), but reads the ptys on
+    # the BSP: poll_check moves there before poll_fill and back after.
+    check = _fn(POLL, "poll_check")
+    assert check.index("sched_forward()") < check.index("poll_fill(") < check.index("sched_return_home()")
 
 
 def test_read_write_close_route_pty_fds_before_the_console():
@@ -389,7 +393,7 @@ def test_read_write_close_route_pty_fds_before_the_console():
         assert call in body, f"{name} never reaches a pty"
         console = "tty_console_read(" if name == "sys_read_handler" else "klog_serial_write_all("
         assert body.index(call) < body.index(console), name
-    assert "is_pty_fd(" in _fn(FILE, "sys_close_handler")
+    assert "fs_pty_end(" in _fn(FILE, "sys_close_handler")
     assert "is_pty_fd(" in _fn(FILE, "tty_fd_ok")
 
 
@@ -407,7 +411,9 @@ def test_poll_reports_and_waits_on_pty_ends():
     body = _fn(POLL, "poll_revents")
     assert "fs_pty_end(" in body and "pty_revents(" in body
     # fd 0 that is a pty slave is not the console
-    assert "is_pty_fd(0)" in _fn(POLL, "poll_wants_console")
+    assert body.index("fs_pty_end(") < body.index("fd == 0")
+    # a poll watches the ptys it lists, and no other
+    assert "fd_pty_bit(" in _fn(POLL, "poll_ptys")
 
 
 def test_spawn_hands_the_child_pty_ends():

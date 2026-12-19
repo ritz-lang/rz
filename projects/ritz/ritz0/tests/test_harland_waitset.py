@@ -847,11 +847,15 @@ PTY_WAKES = """\
 import proc.table
 import proc.waitset
 
-const PTY_A: i32 = 3
-const PTY_B: i32 = 5
-const PTY_TOP: i32 = 63             # tty/pty.ritz PTY_MAX - 1: the mask's top bit
+# Ptys as tty/pty.ritz pty_bit gives them: 3, 5 and 63, the mask's top bit.
+const PTY_A: u64 = 0x8
+const PTY_B: u64 = 0x20
+const PTY_TOP: u64 = 0x8000000000000000
 const A_WATCHER: u64 = 2
 const B_WATCHER: u64 = 3
+# syscall/runtime/pty.ritz's BLOCK_PTY tags for ptys 3 and 5.
+const TAG_A: u64 = 4
+const TAG_B: u64 = 6
 
 pub fn cap_irq_owner(object_id: u64) -> u32
     0
@@ -880,45 +884,44 @@ fn main() -> i32
 
     # Each polls its own pty: bytes on A wake A's watcher only, and fire
     # only its watch.
-    waitset_watch_ptys(a, pty_bit(PTY_A))
-    waitset_watch_ptys(b, pty_bit(PTY_B))
+    waitset_watch_ptys(a, PTY_A)
+    waitset_watch_ptys(b, PTY_B)
     park(a, BLOCK_WAIT, 0)
     park(b, BLOCK_WAIT, 0)
-    waitset_pty_changed(PTY_A)
+    waitset_ptys_changed(PTY_A)
     if not running(a) or not waitset_fired(a)
         return 1
     if not parked(b, BLOCK_WAIT) or waitset_fired(b)
         return 2
-    waitset_pty_changed(PTY_B)
+    waitset_ptys_changed(PTY_B)
     if not running(b) or not waitset_fired(b)
         return 3
     # A new watch starts cold.
-    waitset_watch_ptys(a, pty_bit(PTY_A))
+    waitset_watch_ptys(a, PTY_A)
     if waitset_fired(a)
         return 4
     # A change before the park is not lost: the fired flag holds it for
     # the sleeper's re-check.
-    waitset_pty_changed(PTY_A)
+    waitset_ptys_changed(PTY_A)
     if not waitset_fired(a)
         return 5
 
     # One watch over two ptys, and the mask's top bit.
     waitset_disarm(a)
-    waitset_watch_ptys(a, pty_bit(PTY_B) | pty_bit(PTY_TOP))
+    waitset_watch_ptys(a, PTY_B | PTY_TOP)
     park(a, BLOCK_WAIT, 0)
-    waitset_pty_changed(PTY_TOP)
+    waitset_ptys_changed(PTY_TOP)
     if not running(a)
         return 6
-    # A pty number outside the table is no pty: nothing fires.
-    waitset_watch_ptys(b, pty_bit(PTY_B))
+    # An empty set is no change: nothing fires.
+    waitset_watch_ptys(b, PTY_B)
     park(b, BLOCK_WAIT, 0)
-    waitset_pty_changed(-1)
-    waitset_pty_changed(64)
-    if not parked(b, BLOCK_WAIT) or waitset_fired(b) or pty_bit(64) != 0 or pty_bit(-1) != 0
+    waitset_ptys_changed(0)
+    if not parked(b, BLOCK_WAIT) or waitset_fired(b)
         return 7
     # Disarming drops the watch.
     waitset_disarm(b)
-    waitset_pty_changed(PTY_B)
+    waitset_ptys_changed(PTY_B)
     if not parked(b, BLOCK_WAIT) or waitset_fired(b)
         return 8
     proc_wake_pid(B_WATCHER, BLOCK_WAIT)
@@ -926,13 +929,13 @@ fn main() -> i32
     # A wait plan (ShmWait's SOURCE_FD or WAIT_STDIN on a pty) watches the
     # ptys its syscall named, and only those.
     var plan: WaitPlan = wait_plan_new()
-    plan.watch_pty(PTY_A)
+    plan.watch_ptys(PTY_A)
     waitset_watch_plan(b, @plan)
     park(b, BLOCK_WAIT, 0)
-    waitset_pty_changed(PTY_B)
+    waitset_ptys_changed(PTY_B)
     if not parked(b, BLOCK_WAIT)
         return 9
-    waitset_pty_changed(PTY_A)
+    waitset_ptys_changed(PTY_A)
     if not running(b)
         return 10
     waitset_disarm(b)
@@ -958,12 +961,12 @@ fn main() -> i32
 
     # A pty read or write parked on one pty (BLOCK_PTY, tagged with it) is
     # woken by that pty's change, not another's.
-    park(a, BLOCK_PTY, pty_wait_tag(PTY_A))
-    park(b, BLOCK_PTY, pty_wait_tag(PTY_B))
-    proc_wake_tagged(BLOCK_PTY, pty_wait_tag(PTY_A))
+    park(a, BLOCK_PTY, TAG_A)
+    park(b, BLOCK_PTY, TAG_B)
+    proc_wake_tagged(BLOCK_PTY, TAG_A)
     if not running(a) or not parked(b, BLOCK_PTY)
         return 15
-    proc_wake_tagged(BLOCK_PTY, pty_wait_tag(PTY_B))
+    proc_wake_tagged(BLOCK_PTY, TAG_B)
     if not running(b)
         return 16
     0
@@ -1002,10 +1005,12 @@ def test_a_pty_change_names_its_pty():
     """pty_changed wakes the readers, writers and pollers of one pty, and an
     exit notifies each pty the process held."""
     src = PTY_RUNTIME.read_text()
-    body = _fn_body(src, "pty_changed")
-    assert "pty: i32" in body.splitlines()[0], body
+    assert "pty: i32" in _fn_body(src, "pty_changed").splitlines()[0]
+    body = _fn_body(src, "ptys_changed")
     assert "proc_wake_tagged(BLOCK_PTY, pty_wait_tag(pty))" in body, body
-    assert "waitset_pty_changed(pty)" in body, body
+    assert "waitset_ptys_changed(ptys)" in body, body
+    for wait in ("pty_read_wait", "pty_write_wait"):
+        assert "proc_block(BLOCK_PTY, pty_wait_tag(pty))" in _fn_body(src, wait), wait
     assert "proc_wake(BLOCK_PTY)" not in src
     exit_body = _fn_body(PROCESS.read_text(), "sys_exit_impl")
     assert exit_body.index("fs_process_ptys()") < exit_body.index("fs_process_end()"), exit_body

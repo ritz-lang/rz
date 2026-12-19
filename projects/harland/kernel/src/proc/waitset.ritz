@@ -20,9 +20,10 @@
 #     waits cannot clear each other's timeouts.
 #   * Pipes, per process slot: a poll with a pipe fd watches them,
 #     and every pipe change (waitset_pipes_changed) fires and wakes it.
-#   * Ptys, per process slot: a bit per pty (PTY_MAX is 64) for the ptys
-#     its poll or wait lists, so a change on one pty (waitset_pty_changed)
-#     fires and wakes the watchers of that pty and no other.
+#   * Ptys, per process slot: a mask of the ptys its poll or wait lists
+#     (tty/pty.ritz pty_bit, one bit per pty), so a change on one pty
+#     (waitset_ptys_changed) fires and wakes the watchers of that pty and
+#     no other.
 #   * The console, per process slot: a timed poll on fd 0
 #     (syscall/runtime/poll.ritz) parks here with a deadline and a console
 #     watch, and COM1's receive interrupt (tty/console.ritz tty_console_irq)
@@ -120,7 +121,7 @@ var irq_objects: [16]IrqObject      # IRQ_OBJECT_MAX
 var waitset_deadline: [MAX_PROCS]u64    # by process slot; NO_DEADLINE = unarmed
 var waitset_console: [MAX_PROCS]bool    # by process slot: watching the console
 var waitset_pipes: [MAX_PROCS]bool      # by process slot: watching pipes
-var waitset_pty_watch: [MAX_PROCS]u64   # by process slot: pty_bit of each pty watched
+var waitset_pty_watch: [MAX_PROCS]u64   # by process slot: the ptys watched (a pty_bit mask)
 var waitset_hit: [MAX_PROCS]u32         # by process slot: FIRED_* since the watch
 var waitset_channels: [MAX_PROCS]bool   # by process slot: its wait lists an endpoint
 var waitset_input: [MAX_PROCS]bool      # by process slot: its wait is under WAIT_INPUT
@@ -133,9 +134,6 @@ var input_wake_count: i32 = 0
 const FIRED_PIPE: u32 = 1
 const FIRED_PTY: u32 = 2
 const FIRED_CONSOLE: u32 = 4
-
-# The ptys a watch can name: tty/pty.ritz PTY_MAX, one bit each.
-const PTY_BITS: i32 = 64
 
 # The slot holding `object_id`, or -1.
 fn irq_object_slot(object_id: u64) -> i32
@@ -269,7 +267,7 @@ pub fn waitset_disarm(slot: i32)
 
 # The process in `slot` parks on `plan`: a send or close on any endpoint
 # wakes it if the plan lists one, any pipe change if it lists an fd, a
-# change on each pty the plan watches (WaitPlan.watch_pty), an input record
+# change on each pty the plan watches (WaitPlan.watch_ptys), an input record
 # if it is under WAIT_INPUT, and console input or any pipe change if it is
 # under WAIT_STDIN (each such wake re-checks its fds), until
 # waitset_disarm. IF=0.
@@ -353,20 +351,7 @@ pub fn waitset_pipes_changed()
         if waitset_pipes[slot]
             waitset_fire(slot, FIRED_PIPE)
 
-# The bit for pty `pty` in a watch mask; 0 for a number outside the pty
-# table.
-pub fn pty_bit(pty: i32) -> u64
-    if pty < 0 or pty >= PTY_BITS
-        return 0
-    (1 as u64) << pty as u64
-
-# The tag a read or write parked on pty `pty` blocks with (BLOCK_PTY's
-# wait_pid word), so proc_wake_tagged wakes that pty's waiters only. Never
-# 0, the tag of no pty.
-pub fn pty_wait_tag(pty: i32) -> u64
-    pty as u64 + 1
-
-# A poll watches the ptys in `ptys` (pty_bit of each) from before its first
+# A poll watches the ptys in `ptys` (a pty_bit mask) from before its first
 # check, as it does pipes: a change on one of them between that check and
 # the park fires it. The watch starts cold.
 pub fn waitset_watch_ptys(slot: i32, ptys: u64)
@@ -375,16 +360,16 @@ pub fn waitset_watch_ptys(slot: i32, ptys: u64)
     atomic_store(@waitset_pty_watch[slot], ptys)
     atomic_fetch_and(@waitset_hit[slot], ~FIRED_PTY)
 
-# Pty `pty` took or gave bytes, or lost an end (syscall/runtime/pty.ritz,
-# IF=0): each watcher of that pty is fired and, if parked on its wait set,
-# woken. A watcher of another pty is not touched.
-pub fn waitset_pty_changed(pty: i32)
-    let bit: u64 = pty_bit(pty)
-    if bit == 0
+# The ptys in `ptys` (a pty_bit mask) took or gave bytes, or lost an end
+# (syscall/runtime/pty.ritz, IF=0): each watcher of one of them is fired
+# and, if parked on its wait set, woken. A watcher of no pty in the mask is
+# not touched.
+pub fn waitset_ptys_changed(ptys: u64)
+    if ptys == 0
         return
     fence()
     for slot in 0..MAX_PROCS
-        if (atomic_load(@waitset_pty_watch[slot]) & bit) != 0
+        if (atomic_load(@waitset_pty_watch[slot]) & ptys) != 0
             waitset_fire(slot, FIRED_PTY)
 
 # Console input arrived (tty_console_irq, IF=0): fire each process watching
@@ -642,7 +627,7 @@ pub struct WaitPlan
     with_input: bool        # WAIT_INPUT: the input device is a source
     with_stdin: bool        # WAIT_STDIN: the caller's fd 0 is a source
     with_children: bool     # WAIT_CHILD: the caller's children's exits are a source
-    ptys: u64               # pty_bit of each pty a listed fd or stdin is an end of
+    ptys: u64               # the ptys a listed fd or stdin is an end of (a pty_bit mask)
 
 # What one collection copied: `count` records, the IRQ's first if `irq`.
 pub struct Collected
@@ -725,10 +710,10 @@ impl WaitPlan
     pub fn add_children(self: @&WaitPlan)
         self.with_children = true
 
-    # A listed fd (or stdin) is an end of pty `pty`: a change on it wakes
-    # the wait. A number outside the pty table adds nothing.
-    pub fn watch_pty(self: @&WaitPlan, pty: i32)
-        self.ptys = self.ptys | pty_bit(pty)
+    # A listed fd (or stdin) is an end of the ptys in `ptys` (a pty_bit
+    # mask): a change on one of them wakes the wait.
+    pub fn watch_ptys(self: @&WaitPlan, ptys: u64)
+        self.ptys = self.ptys | ptys
 
 # The latch bits a listed source reports: its mask's user bits, and every
 # kernel bit.
