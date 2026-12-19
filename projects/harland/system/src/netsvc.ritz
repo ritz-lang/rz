@@ -311,10 +311,12 @@ pub const SNTP_POLL_MS: u64 = 64000
 const SNTP_TIMEOUT_MS: u64 = 2000
 const SNTP_RETRY_MS: u64 = 4000
 
-# The configured server when DHCP option 42 names none: QEMU's slirp host
-# address, the only time source a bare test boot has. A DHCP lease that
-# carries option 42 always wins.
-pub const SNTP_CONFIGURED_SERVER: u32 = 0x0A000202
+# Where the time comes from when a lease's option 42 names no NTP server.
+pub enum NtpFallback
+    LeaseOnly           # nowhere: no query goes out
+    Server(u32)         # this server
+    Router              # the lease's router (option 3): a home router usually
+                        # serves time, and QEMU's slirp answers at its gateway
 
 # Replies owed to one attachment, consumed requests whose event has not
 # found an event slot. One per request slot: a drain stops taking requests
@@ -405,10 +407,9 @@ impl SlaacRng for DelayRng
     fn next_u32(self: @&DelayRng) -> u32
         self.value
 
-# The next hop's MAC for an on-link IPv6 destination whose neighbour entry
-# is not resolved. QEMU's user network answers every on-link address itself
-# behind one host MAC and does not need a solicitation; the neighbour
-# cache above wins when a real link has advertised one.
+# The next hop's MAC for an IPv6 destination with no resolved neighbour
+# entry while no router has advertised one: QEMU's user network answers
+# every address itself behind this host MAC.
 const SLIRP_GATEWAY_MAC: MacAddr = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]
 
 # What happened to one send.
@@ -844,11 +845,11 @@ pub struct NetSvc<N: Queue + NicControl, C: NetClock, W: AppWake>
     # instead of reading it again.
     now_ns: u64
     wall_anchor: Option<WallAnchor>
-    # The server a lease's option 42 does not override.
-    configured_ntp: Option<u32>
+    # Where the time comes from when the lease names no server.
+    ntp_fallback: NtpFallback
     arp: ArpTable
     # The IPv6 neighbour cache: a resolved destination is sent to its
-    # advertised MAC, the rest to SLIRP_GATEWAY_MAC.
+    # advertised MAC, the rest to the default router's (next_hop_mac).
     neighbors: NeighborTable
     # IPv6 address configuration (RFC 4862): the link-local address and one
     # per advertised /64, their DAD, and the router solicitations. Started
@@ -998,7 +999,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.clock_step = None
         self.now_ns = 0
         self.wall_anchor = None
-        self.configured_ntp = None
+        self.ntp_fallback = NtpFallback.LeaseOnly
         self.arp.init()
         self.neighbors = neighbor_table_new(SplitMix64.new(seed as u64), REACHABLE_TIME_MS, RETRANS_TIMER_MS)
         self.slaac = Slaac.new(SlaacConfig.new([0, 0, 0, 0, 0, 0], [0; 16], 0))
@@ -1168,18 +1169,22 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
     pub fn set_ipv6(self: @&NetSvc<N, C, W>, on: bool)
         self.ipv6 = on
 
-    # The server a lease's option 42 does not name, or None for no fallback.
-    pub fn set_ntp_server(self: @&NetSvc<N, C, W>, ip: Option<u32>)
-        self.configured_ntp = ip
+    # Where the time comes from when the lease's option 42 names no server.
+    pub fn set_ntp_fallback(self: @&NetSvc<N, C, W>, fallback: NtpFallback)
+        self.ntp_fallback = fallback
 
-    # The NTP server the lease names, else the configured one.
+    # The NTP server the lease names (option 42), else the fallback's.
     fn ntp_server(self: @NetSvc<N, C, W>) -> Option<u32>
-        match self.dhcp.lease
+        let router: Option<u32> = match self.dhcp.lease
             Some(l) =>
                 if l.ntp.count > 0
                     return Some(l.ntp.addrs[0])
-            None => pass
-        self.configured_ntp
+                l.router
+            None => None
+        match self.ntp_fallback
+            LeaseOnly => None
+            Server(ip) => Some(ip)
+            Router => router
 
     # A new link snapshot. Link up starts DHCP from Idle; link down clears
     # the record and leaves DHCP in Idle (RING2_NET.md "UDP and DHCP").
@@ -2413,10 +2418,17 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             Err(_) => return
         self.send_ndp_out(src, group, n)
 
-    # The next hop's MAC for `dst`: its resolved neighbour entry, or the
-    # slirp gateway when no advertisement has reached us.
+    # The next hop's MAC for `dst`: its resolved neighbour entry, else the
+    # default router's (it forwards what is off-link, and an on-link
+    # destination it is handed), else the slirp gateway's.
     fn next_hop_mac(self: @&NetSvc<N, C, W>, dst: Ipv6Addr) -> MacAddr
         match self.neighbors.mac_of(dst)
+            Some(mac) => return mac
+            None => pass
+        let router: Ipv6Addr = match self.neighbors.default_router(self.v6_now)
+            Some(r) => r.addr
+            None => return SLIRP_GATEWAY_MAC
+        match self.neighbors.mac_of(router)
             Some(mac) => mac
             None => SLIRP_GATEWAY_MAC
 

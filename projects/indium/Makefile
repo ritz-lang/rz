@@ -211,6 +211,28 @@ NET_DEV = virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=10
 # through tools/shell_session.py --net (which fills in @PORT@).
 NETDEV ?= user,id=net0
 
+# `make prism NET=bridge [BRIDGE=br0]` (and so `make indium-desktop
+# NET=bridge`) puts the NIC on a host bridge through qemu-bridge-helper, so
+# the guest leases a LAN address and takes inbound ssh (docs/DESKTOP_BRIDGE.md
+# sets the host up). Its MAC is fixed per storage disk, in NET_MAC_FILE next
+# to it, made once, so the router's DHCP gives the same address every boot.
+# NET=user, slirp, stays the default and adds no MAC.
+NET ?= user
+BRIDGE ?= br0
+$(if $(filter-out user bridge,$(NET)),$(error NET=$(NET): use NET=user (slirp, the default) or NET=bridge [BRIDGE=br0]))
+NET_MAC_FILE = $(PRISM_STORAGE).mac
+ifeq ($(NET),bridge)
+PRISM_NETDEV = bridge,id=net0,br=$(BRIDGE)
+PRISM_NET_DEV = $(NET_DEV),mac=$(strip $(file <$(NET_MAC_FILE)))
+PRISM_NET_PREREQ = $(NET_MAC_FILE)
+# On a LAN the desktop takes ssh logins: sshd starts at boot.
+CMDLINE_prism += sshd=on
+else
+PRISM_NETDEV = $(NETDEV)
+PRISM_NET_DEV = $(NET_DEV)
+PRISM_NET_PREREQ =
+endif
+
 # Sound. Both machines carry QEMU's ICH9 HD Audio controller and its codec,
 # which the kernel's HDA driver claims and /bin/jamz plays through, on the
 # audiodev snd0. The hand-run boots (`make shell`, `make prism`) give snd0
@@ -604,8 +626,44 @@ IMGVIEW_GATE_FILES = --dir $(IMGVIEW_GATE_DIR):/share/imgview
 # svcd trusts a binary signed with it, and /bin/pkgsign signs with it.
 DEV_KEYS_DIR = $(BUILD_DIR)/dev-keys
 
-$(INDIUM_TAR): $(IMAGE_INPUTS) $(IMGVIEW_GATE_FIXTURES)
-	$(call PACK_IMAGE,--test-dir $(INITRAMFS_TEST) $(IMGVIEW_GATE_FILES) --dev-keys $(DEV_KEYS_DIR))
+# NET=bridge: what the desktop's sshd needs in the image, staged in SSH_SEED.
+# sshd serves authd accounts only, so the store at /etc/authd holds SSH_USER,
+# with Prism's own password (sshd takes keys alone, and the classic session
+# runs no authd). SSH_PUBKEY, an ssh-ed25519 public key, ships at
+# /etc/sshd/authorized_keys/SSH_USER, which init copies to the persistent
+# ~/.ssh/authorized_keys on a first boot (src/ssh_seed.ritz). Without
+# NET=bridge the image carries neither.
+SSH_USER = harland
+SSH_USER_PASSWORD = harland
+SSH_PUBKEY ?= $(firstword $(wildcard $(HOME)/.ssh/id_ed25519.pub))
+SSH_SEED = $(BUILD_DIR)/ssh-seed
+SSH_SEED_STAMP = $(SSH_SEED).stamp
+SSH_SEED_FLAG = $(SSH_SEED).flag
+# authd's hosted adduser, built by `./rz build authd`; without it NET=bridge
+# names the dependency. SSH_ADDUSER overrides the path.
+SSH_ADDUSER ?= $(REPO_ROOT)/projects/authd/build/debug/adduser
+SSH_SEED_FILES = $(if $(filter bridge,$(NET)),--dir $(SSH_SEED)/authd:/etc/authd --dir $(SSH_SEED)/keys:/etc/sshd/authorized_keys)
+
+$(INDIUM_TAR): $(IMAGE_INPUTS) $(IMGVIEW_GATE_FIXTURES) $(SSH_SEED_STAMP)
+	$(call PACK_IMAGE,--test-dir $(INITRAMFS_TEST) $(IMGVIEW_GATE_FILES) --dev-keys $(DEV_KEYS_DIR) $(SSH_SEED_FILES))
+
+# Changes only when NET or SSH_PUBKEY does, so either restages the seed.
+$(SSH_SEED_FLAG): FORCE
+	@mkdir -p $(@D)
+	@echo "$(NET) $(SSH_PUBKEY)" | cmp -s - $@ || echo "$(NET) $(SSH_PUBKEY)" > $@
+
+$(SSH_SEED_STAMP): $(SSH_SEED_FLAG) $(if $(filter bridge,$(NET)),$(SSH_PUBKEY))
+	rm -rf $(SSH_SEED)
+	mkdir -p $(SSH_SEED)/authd $(SSH_SEED)/keys
+	@if [ "$(NET)" = bridge ]; then \
+		grep -qE '^ssh-ed25519 [A-Za-z0-9+/=]+( |$$)' "$(SSH_PUBKEY)" 2>/dev/null || { \
+			echo "error: NET=bridge needs SSH_PUBKEY, an ssh-ed25519 public key, to log in with: '$(SSH_PUBKEY)' is not one (ssh-keygen -t ed25519, or SSH_PUBKEY=<file>.pub)" >&2; exit 1; }; \
+		[ -x "$(SSH_ADDUSER)" ] || { \
+			echo "error: NET=bridge makes its login account with authd's adduser: build the authd package first, or set SSH_ADDUSER (not found: $(SSH_ADDUSER))" >&2; exit 1; }; \
+		printf '%s\n' "$(SSH_USER_PASSWORD)" | "$(SSH_ADDUSER)" --store $(SSH_SEED)/authd $(SSH_USER) >/dev/null || exit 1; \
+		grep -E '^ssh-ed25519 ' "$(SSH_PUBKEY)" > $(SSH_SEED)/keys/$(SSH_USER); \
+	fi
+	touch $@
 
 $(RELEASE_TAR): $(IMAGE_INPUTS)
 	$(call PACK_IMAGE,)
@@ -804,12 +862,19 @@ PRISM_QEMU = $(QEMU) -smp 4 -m $(PRISM_RAM) $(QEMU_MACHINE) $(QEMU_IOMMU) \
 	-device virtio-blk-pci,drive=boot,bootindex=1 \
 	-drive file=$(PRISM_STORAGE),format=qcow2,if=none,id=storage \
 	-device virtio-blk-pci,drive=storage \
-	-device $(NET_DEV) \
-	-netdev $(NETDEV) \
+	-device $(PRISM_NET_DEV) \
+	-netdev $(PRISM_NETDEV) \
 	$(HDA_DEVICES)
 
-prism: prism-image $(PRISM_STORAGE) $(LIBSLIRP_SO)
+# The bridged NIC's MAC: made only when missing (order-only, so a newer disk
+# never remakes it), as the disk itself is.
+$(NET_MAC_FILE):
+	@mkdir -p "$(@D)"
+	bash ./tools/desktop_mac.sh > $@
+
+prism: prism-image $(PRISM_STORAGE) $(LIBSLIRP_SO) | $(PRISM_NET_PREREQ)
 	@if [ -z "$(OVMF_CODE)" ]; then echo "ERROR: OVMF not found. Install ovmf package."; exit 1; fi
+	$(if $(filter bridge,$(NET)),bash ./tools/net_bridge_check.sh $(BRIDGE))
 	@$(PHASE) "=== Booting straight into Prism (close the window to quit) ==="
 	truncate -s 64M $(PANDA_SHM)
 	rm -f $(PANDA_QMP)

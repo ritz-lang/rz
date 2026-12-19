@@ -12,6 +12,9 @@
 #                       and gdbus: the Prism boot's resize stage resizes
 #                       the virtio-gpu window headless (indium/tools/
 #                       vgpu_resize.py)
+#   dnsmasq-base        dnsmasq, the home router's DHCP in the bridged
+#                       desktop boot (indium/tools/test_desktop_bridge_boot.sh);
+#                       -base installs no service
 #
 # --no-install-recommends: Recommends pulled 86 packages /
 # 46.6 MB onto the ubuntu-26.04 runner (gstreamer, pipewire, sdl2, spice,
@@ -38,7 +41,7 @@
 # paths for the self-tests only.
 set -uo pipefail
 
-PACKAGES=(qemu-system-x86 qemu-utils ovmf grub-efi-amd64-bin qemu-system-modules-opengl dbus-daemon libglib2.0-bin)
+PACKAGES=(qemu-system-x86 qemu-utils ovmf grub-efi-amd64-bin qemu-system-modules-opengl dbus-daemon libglib2.0-bin dnsmasq-base)
 attempts=${BOOT_TOOLS_INSTALL_ATTEMPTS:-3}
 backoff=${BOOT_TOOLS_INSTALL_BACKOFF:-10}
 fetch_timeout=${BOOT_TOOLS_FETCH_TIMEOUT:-150}

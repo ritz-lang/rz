@@ -23,7 +23,7 @@
 import netstack.ndp {
     NdpMessage, NdpOption, NdpOptions, NdpBuildError, RouterPreference, ndp_write,
 }
-import netstack.ethernet { MacAddr }
+import netstack.ethernet { MacAddr, mac_eq }
 import netstack.mcast { ALL_NODES, multicast_mac }
 import ritzlib.net_addr { Ipv6Addr }
 import ritzlib.option { Option }
@@ -417,13 +417,16 @@ impl NeighborTable
                     override: override,
                 }
                 self.observe_na(target, flags, @options, now)
-            NdpMessage.RouterAdvertisement(_, flags, lifetime, reachable, retrans, _) =>
+            NdpMessage.RouterAdvertisement(_, flags, lifetime, reachable, retrans, options) =>
                 let adv = RouterAdv {
                     lifetime: lifetime,
                     preference: flags.preference,
                     reachable_time: reachable,
                     retrans_timer: retrans,
                 }
+                match options.source_link_layer()
+                    Some(mac) => self.learn_router_mac(src, mac, now)
+                    None => pass
                 self.observe_ra(src, adv, now)
             NdpMessage.RouterSolicitation(_) => NeighborObserved.Ignored
             NdpMessage.NeighborSolicitation(_, _) => NeighborObserved.Ignored
@@ -476,6 +479,30 @@ impl NeighborTable
                                 NeighborObserved.Added
                             None => NeighborObserved.Full
                     None => NeighborObserved.Ignored
+
+    # A Router Advertisement's source link-layer address (RFC 4861 section
+    # 6.3.4): a router not cached is added STALE, and one cached under
+    # another MAC takes this one and goes STALE; the same MAC changes
+    # nothing. A full table of non-STALE entries leaves it uncached, and an
+    # INCOMPLETE entry with packets queued is left for its NA to resolve,
+    # which hands them back.
+    fn learn_router_mac(self: @&NeighborTable, router: Ipv6Addr, mac: MacAddr, now: u64)
+        let idx: i64 = match self.find(router)
+            Some(i) =>
+                let resolving: bool = self.entries[i].state == NeighborState.Incomplete
+                if resolving and self.entries[i].pending_count > 0
+                    return
+                if mac_eq(self.entries[i].mac, mac)
+                    self.entries[i].router = true
+                    return
+                i
+            None =>
+                match self.create(router, now)
+                    Some(i) => i
+                    None => return
+        self.entries[idx].mac = mac
+        self.entries[idx].router = true
+        self.entries[idx].state = NeighborState.Stale
 
     fn observe_ra(
         self: @&NeighborTable,

@@ -1170,6 +1170,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/rperf/tools/test_queue_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/indium/tools/test_desktop_bridge_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_nic_handover_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_exchange_handover_boot.sh",
@@ -2233,9 +2235,10 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     boot run as two shards #6724, /bin/deckard cloning, fetching and
     pushing over ssh #6632, the developer image's svcd in the shell
     and desktop modes #6762, netd swapped live under traffic #6206, and
-    lx's L4 threads with a blocked pipe read on SVM #6770)."""
+    lx's L4 threads with a blocked pipe read on SVM #6770, and the desktop
+    on a bridged LAN, leased by DHCP and logged into over ssh #6814)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 75, names
+    assert len(names) == 76, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -3714,6 +3717,7 @@ BOOT_STAGE_BOOTS = [
     'Boot the developer image with svcd in the shell and desktop modes',
     'Boot harland with netd on an igb PF and 2 SR-IOV VFs',
     'Boot harland with rperf on a NIC queue pair of its own',
+    'Boot indium on a bridged LAN, lease from DHCP and ssh in by key',
     'Boot harland handing the NIC between two processes without a reset',
     "Boot harland handing a service's app exchanges over with the NIC",
     'Boot harland swapping netd live under traffic',

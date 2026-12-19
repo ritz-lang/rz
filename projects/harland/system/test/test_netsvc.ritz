@@ -48,7 +48,7 @@ import netstack.arp { ARP_ENTRY_TTL_MS, ARP_RETRY_INTERVAL_MS, ARP_RETRY_LIMIT }
 import netstack.dhcp { DHCP_MAGIC, DhcpState }
 import test.support.svc { TestSvc, CountWake, at, host_reset }
 import system.netsvc {
-    Sent, SysLookup, PENDING_TX_CAP, WAIT_IDLE_MS, RX_BUDGET,
+    Sent, NtpFallback, SysLookup, PENDING_TX_CAP, WAIT_IDLE_MS, RX_BUDGET,
     RX_FLUSHES, TX_KICK_BATCH, RX_REPOST_BATCH, BULK_BYTES, bulk_seen, PassPhases, pass_phases_new,
     STREAM_NOTIFY, tcp_hold_map,
     OWED_RETRY_MS, OWED_CAP, TCP_BACKLOG, TCP_RCV_CAP, addr_record,
@@ -424,24 +424,63 @@ fn sntp_ready(svc: @&TestSvc, wall: Option<u64>) -> bool
 [[test]]
 fn test_a_configured_server_is_used_when_option_42_is_absent() -> i32
     let svc = fresh()
-    svc.set_ntp_server(Some(SERVER_IP))
+    svc.set_ntp_fallback(NtpFallback.Server(PEER_IP))
     svc.ready(link_info(1))
     at(svc, 0).set_link(link_info(1))
     drv_take_all()
     drv_dhcp(2, 3600)
     at(svc, 1).service()
     drv_take_all()
-    # An ACK with no option 42; the configured server stands in.
+    # An ACK with no option 42; the configured server, not the router,
+    # stands in.
+    drv_dhcp(5, 3600)
+    svc.clock.wall = None
+    at(svc, 2).service()
+    drv_take()                       # the ARP request
+    drv_arp(2, our_mac(), PEER_IP, server_mac(), OUR_IP)
+    at(svc, 3).service()
+    if drv_take() == 0 or not got_is_sntp_request()
+        return 1
+    if endian_read_u32_be(got(), 14 + 16) != PEER_IP
+        return 2
+    0
+
+[[test]]
+fn test_the_router_fallback_asks_the_leases_router() -> i32
+    let svc = fresh()
+    svc.set_ntp_fallback(NtpFallback.Router)
+    svc.ready(link_info(1))
+    at(svc, 0).set_link(link_info(1))
+    drv_take_all()
+    drv_dhcp(2, 3600)
+    at(svc, 1).service()
+    drv_take_all()
+    # An ACK with no option 42: its router, option 3 (SERVER_IP), is the
+    # time source.
     drv_dhcp(5, 3600)
     svc.clock.wall = None
     at(svc, 2).service()
     drv_take()                       # the ARP request
     drv_arp(2, our_mac(), SERVER_IP, server_mac(), OUR_IP)
     at(svc, 3).service()
-    if drv_take() == 0 or not got_is_sntp_request()
-        return 1
-    if endian_read_u32_be(got(), 14 + 16) != SERVER_IP
-        return 2
+    assert drv_take() > 0, "a query went out"
+    assert got_is_sntp_request(), "it is an SNTP request"
+    assert endian_read_u32_be(got(), 14 + 16) == SERVER_IP
+    0
+
+[[test]]
+fn test_with_no_fallback_a_lease_without_option_42_asks_no_one() -> i32
+    let svc = fresh()
+    svc.ready(link_info(1))
+    at(svc, 0).set_link(link_info(1))
+    drv_take_all()
+    drv_dhcp(2, 3600)
+    at(svc, 1).service()
+    drv_take_all()
+    drv_dhcp(5, 3600)
+    svc.clock.wall = None
+    at(svc, 2).service()
+    assert drv_take() == 0, "no ARP for a time server"
     0
 
 [[test]]
@@ -2372,6 +2411,10 @@ const RA_AT: u64 = 9500
 # `lifetime` seconds) and RDNSS slirp_dns_v6() (also for `lifetime`) from
 # router_v6() to all-nodes, on the RX ring.
 fn drv_ra(lifetime: u32) -> bool
+    drv_ra_from(lifetime, server_mac())
+
+# drv_ra's advertisement from a router behind `router_mac`.
+fn drv_ra_from(lifetime: u32, router_mac: MacAddr) -> bool
     var options = NdpOptions.new()
     let prefix = PrefixInformation {
         prefix: slirp_prefix(),
@@ -2384,7 +2427,7 @@ fn drv_ra(lifetime: u32) -> bool
     match rdns.add_server(slirp_dns_v6())
         Ok(_) => pass
         Err(_) => return false
-    match options.push(NdpOption.SourceLinkLayerAddress(server_mac()))
+    match options.push(NdpOption.SourceLinkLayerAddress(router_mac))
         Ok(_) => pass
         Err(_) => return false
     match options.push(NdpOption.PrefixInformation(prefix))
@@ -2419,7 +2462,7 @@ fn drv_ra(lifetime: u32) -> bool
     let group_mac: MacAddr = match multicast_mac(@ALL_NODES)
         Some(m) => m
         None => return false
-    match eth_header_write(f, group_mac, server_mac(), EtherType.Ipv6)
+    match eth_header_write(f, group_mac, router_mac, EtherType.Ipv6)
         Ok(_) => pass
         Err(_) => return false
     drv_publish(f[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + len])
@@ -2432,6 +2475,10 @@ fn bound_v6() -> @&TestSvc
 
 # The same, with the DHCP exchange only when `dhcp` is set.
 fn configured_v6(dhcp: bool) -> @&TestSvc
+    configured_v6_from(dhcp, server_mac())
+
+# configured_v6 with the advertisement from a router behind `router_mac`.
+fn configured_v6_from(dhcp: bool, router_mac: MacAddr) -> @&TestSvc
     let svc = fresh()
     svc.set_ipv6(true)
     svc.ready(link_info(1))
@@ -2443,7 +2490,7 @@ fn configured_v6(dhcp: bool) -> @&TestSvc
         at(svc, t).service()
         drv_take_all()
         t += 1000
-    drv_ra(3600)
+    drv_ra_from(3600, router_mac)
     at(svc, RA_AT).service()
     drv_take_all()
     at(svc, V6_AT - 1).service()
@@ -2756,8 +2803,9 @@ fn test_sys_net_ndp_lists_the_neighbour_cache() -> i32
     let _seen = svc.neighbors.observe(na, peer, V6_AT)
     let _second = svc.neighbors.resolve(waiting, V6_AT, packet[2..4])
     let out = sys_out()
-    let want: StrView = "fe80::9 52:55:0a:00:02:02 REACHABLE router\nfec0::7 00:00:00:00:00:00 INCOMPLETE\n"
-    assert is_file(at(svc, V6_AT).sys_get("/sys/net/ndp", out), want), "both entries"
+    # The advertising router first: its RA's link-layer option cached it.
+    let want: StrView = "fe80::2 52:55:0a:00:02:02 STALE router\nfe80::9 52:55:0a:00:02:02 REACHABLE router\nfec0::7 00:00:00:00:00:00 INCOMPLETE\n"
+    assert is_file(at(svc, V6_AT).sys_get("/sys/net/ndp", out), want), "all three entries"
     0
 
 # ---------------------------------------------------------------------------
@@ -3077,6 +3125,33 @@ fn test_ipv6_extension_header_is_dispatched() -> i32
         return 7
     if g_evd.family != APP_ADDR_V6
         return 8
+    0
+
+# A home router: not slirp's host MAC.
+fn lan_router_mac() -> MacAddr
+    [0x02, 0x11, 0x22, 0x33, 0x44, 0x55]
+
+[[test]]
+fn test_send_to_v6_unresolved_goes_to_the_advertised_router() -> i32
+    let svc = configured_v6_from(true, lan_router_mac())
+    app_attach(svc)
+    app_bind(1, 5000)
+    at(svc, V6_AT + 1).service()
+    assert app_event() and ev_is(EV_BOUND, 1, 0), "bound"
+    drv_take_all()
+    let off_link = Ipv6Addr.from_segments([0x2001, 0x0DB8, 0, 0, 0, 0, 0, 1])
+    let peer = app_addr_v6(off_link.to_bytes(), 0)
+    let body: [u8] = "abc"
+    assert app_req(APP_SEND_TO, 0, 1, 7000, peer, body), "the request"
+    at(svc, V6_AT + 2).service()
+    var n = drv_take()
+    while n > 0 and endian_read_u16_be(got(), 12) != 0x86DD
+        n = drv_take()
+    assert n > 0, "an IPv6 frame went out"
+    let g = got()
+    let want: MacAddr = lan_router_mac()
+    for i in 0..6
+        assert g[i] == want[i]
     0
 
 [[test]]

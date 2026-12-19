@@ -312,7 +312,7 @@ def test_release_make_wiring():
     # The developer image also ships the development signing chain.
     assert _recipe(text, "$(INDIUM_TAR)") == (
         "\t$(call PACK_IMAGE,--test-dir $(INITRAMFS_TEST) $(IMGVIEW_GATE_FILES) "
-        "--dev-keys $(DEV_KEYS_DIR))\n"
+        "--dev-keys $(DEV_KEYS_DIR) $(SSH_SEED_FILES))\n"
     )
     assert "DEV_KEYS" not in pack
     assert "IMGVIEW_GATE" not in pack

@@ -519,8 +519,11 @@ through `Clock` and `Rng`, so the host tests drive it on a fake.
 
 The first query goes out when DHCP writes a lease, and then every 64
 seconds; an unanswered query is retried after 4 seconds. The server is the
-first address option 42 names, else the configured fallback
-(`SNTP_CONFIGURED_SERVER`, QEMU's host gateway). A reply is used only from
+first address option 42 names; without one, `set_ntp_fallback` decides:
+`NtpFallback.Server(ip)` asks that server, `NtpFallback.Router` (netd's
+choice) asks the lease's router (option 3: QEMU's slirp gateway, or a home
+router on a bridged LAN), and `NtpFallback.LeaseOnly` asks no one. A reply
+is used only from
 that address, with mode 4, version 3 or 4, a leap indicator other than 3, a
 non-zero stratum and transmit timestamp, and an originate timestamp equal to
 the request's randomized transmit; a rejected packet leaves the request
