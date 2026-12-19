@@ -5,19 +5,20 @@
 # between lines. Harland pipes have no O_NONBLOCK; poll is the wait both
 # targets share. The access token is not part of the child's environment.
 # The end of stderr is kept, so when Steven exits the room is told why.
-import ritzlib.command { Child, command, find_command }
-import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.command { Child, Command, find_command }
+import ritzlib.fd { Fd, Pipe, fd_adopt, pipe }
 import ritzlib.fs { is_dir, is_file, read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get, env_iter }
+import ritzlib.path { current_dir, path_absolute }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.timedread { TimedRead, read_timeout }
 
-import lib.error { RunError, steven_err }
+import lib.error { RunError, steven_err, steven_sys_err }
 
 const TOKEN_LINE: StrView = "CLAUDE_CODE_OAUTH_TOKEN="
 
@@ -27,6 +28,10 @@ const STEVEN_CONFIG: StrView = "/home/harland/.steven"
 
 # The Harland account's home, for a child started without HOME.
 const DEFAULT_HOME: StrView = "/home/harland"
+
+# The model Steven is asked for when neither --model nor $ADELE_MODEL names
+# one: Steven's own default is haiku, too small to work in a room.
+pub const DEFAULT_MODEL: StrView = "opus"
 
 # How much of stderr is kept, and how many of its last lines a report gives.
 const TAIL_BYTES: i64 = 2048
@@ -99,70 +104,149 @@ impl Drop for Model
         self.from_child.close_quiet()
         self.err_child.close_quiet()
 
-# The steven binary: $STEVEN_BIN, else /bin/steven, else $PATH.
-pub fn steven_binary() -> Result<String, RunError>
-    match env_get("STEVEN_BIN")
+# How a Steven is started.
+pub struct StevenOptions
+    model: String               # its --model: an alias ("opus") or a full id
+    cwd: String                 # where it starts, so relative paths resolve there
+    scripted: Option<String>    # a --scripted replies file instead of the Messages API
+
+impl StevenOptions
+    # The Command that runs `bin` with these options. Its streams and
+    # environment are the caller's to set.
+    pub fn command(self: @StevenOptions, bin: StrView) -> Command
+        var cmd: Command = Command.new(bin)
+        cmd.arg("-p")
+        cmd.arg("--input-format")
+        cmd.arg("stream-json")
+        cmd.arg("--output-format")
+        cmd.arg("stream-json")
+        cmd.arg("--model")
+        cmd.arg(self.model.as_view())
+        cmd.arg("--permission-prompt-tool")
+        cmd.arg("stdio")
+        match @self.scripted
+            Some(path) =>
+                cmd.arg("--scripted")
+                cmd.arg(path.as_view())
+            None => pass
+        cmd.current_dir(self.cwd.as_view())
+        cmd
+
+# The model to ask for: `flag` (--model), else `env` ($ADELE_MODEL), else
+# DEFAULT_MODEL. An empty value counts as unset.
+pub fn model_choice(flag: Option<StrView>, env: Option<StrView>) -> String
+    string_from(first_set(flag).unwrap_or(first_set(env).unwrap_or(DEFAULT_MODEL)))
+
+# Where Steven works: `set` ($STEVEN_WORKSPACE), else `here` (the directory
+# adele was started in), else `home`. A service started at "/" works in
+# `home`. An empty `set` counts as unset.
+pub fn workspace_dir(set: Option<StrView>, here: Option<StrView>, home: StrView) -> String
+    match first_set(set)
+        Some(dir) => return string_from(dir)
+        None => pass
+    match here
+        Some(dir) =>
+            if dir.len != 0 and not dir.eq("/")
+                return string_from(dir)
+        None => pass
+    string_from(home)
+
+fn first_set(value: Option<StrView>) -> Option<StrView>
+    match value
+        Some(text) => if text.len == 0 then None else Some(text)
+        None => None
+
+# This process's workspace for Steven (workspace_dir of the environment).
+pub fn workspace() -> String
+    let here: Option<String> = match current_dir()
+        Ok(dir) => Some(dir)
+        Err(_) => None
+    let here_view: Option<StrView> = match @here
+        Some(dir) => Some(dir.as_view())
+        None => None
+    let home: StrView = first_set(env_get("HOME")).unwrap_or(DEFAULT_HOME)
+    workspace_dir(env_get("STEVEN_WORKSPACE"), here_view, home)
+
+# The steven binary: `given` (--steven), else $STEVEN_BIN, else /bin/steven,
+# else $PATH, made absolute: Steven starts in its workspace, where a
+# relative path would name another file.
+pub fn steven_binary(given: Option<StrView>) -> Result<String, RunError>
+    match first_set(given)
         Some(path) =>
-            if path.len != 0 and is_file(path)
-                return Ok(string_from(path))
+            if not is_file(path)
+                return Err(steven_err("the --steven binary is not a file"))
+            return absolute_binary(path)
+        None => pass
+    match first_set(env_get("STEVEN_BIN"))
+        Some(path) =>
+            if is_file(path)
+                return absolute_binary(path)
         None => pass
     if is_file("/bin/steven")
         return Ok(string_from("/bin/steven"))
     match find_command("steven")
-        Some(path) => Ok(path)
+        Some(path) => absolute_binary(path.as_view())
         None => Err(steven_err("steven is not installed"))
 
-# Start one steven. `scripted` empty means the live Messages transport.
-pub fn model_start(bin: StrView, scripted: StrView, env: Span<StrView>) -> Result<Model, RunError>
-    var inbound: Pipe = match pipe()
-        Ok(p) => p
-        Err(_) => return Err(steven_err("a pipe for steven could not be opened"))
-    var outbound: Pipe = match pipe()
-        Ok(p) => p
-        Err(_) => return Err(steven_err("a pipe for steven could not be opened"))
-    var errors: Pipe = match pipe()
-        Ok(p) => p
-        Err(_) => return Err(steven_err("a pipe for steven could not be opened"))
-    var arg0: String = string_from(bin)
-    var a1: String = string_from("-p")
-    var a2: String = string_from("--input-format")
-    var a3: String = string_from("stream-json")
-    var a4: String = string_from("--output-format")
-    var a5: String = string_from("stream-json")
-    var a6: String = string_from("--scripted")
-    var a7: String = string_from(scripted)
-    var argv: [8]StrView
-    argv[0] = arg0.as_view()
-    argv[1] = a1.as_view()
-    argv[2] = a2.as_view()
-    argv[3] = a3.as_view()
-    argv[4] = a4.as_view()
-    argv[5] = a5.as_view()
-    var argc: i64 = 6
-    if scripted.len != 0
-        argv[6] = a6.as_view()
-        argv[7] = a7.as_view()
-        argc = 8
-    var spec = command(bin, span_from_ptr<StrView>(@argv[0], argc))
-    spec.stdin_from(@inbound.read)
-    spec.stdout_to(@outbound.write)
-    spec.stderr_to(@errors.write)
-    spec.environment(env)
-    var child: Child = match spec.spawn()
+# `path` against this process's directory, when it is relative.
+pub fn absolute_binary(path: StrView) -> Result<String, RunError>
+    match path_absolute(path)
+        Ok(full) => Ok(full)
+        Err(e) => Err(steven_sys_err("the steven binary's path could not be resolved", e))
+
+# The three pipes to a starting Steven. Dropped, it closes every end it
+# still holds, so a start that fails part way leaks none.
+struct StevenPipes
+    stdin: Pipe
+    stdout: Pipe
+    stderr: Pipe
+
+impl Drop for StevenPipes
+    fn drop(self: @&StevenPipes)
+        self.stdin.close_quiet()
+        self.stdout.close_quiet()
+        self.stderr.close_quiet()
+
+fn open_pipes() -> Result<StevenPipes, RunError>
+    var pipes: StevenPipes = StevenPipes {
+        stdin: Pipe.closed(),
+        stdout: Pipe.closed(),
+        stderr: Pipe.closed(),
+    }
+    pipes.stdin = open_pipe()?
+    pipes.stdout = open_pipe()?
+    pipes.stderr = open_pipe()?
+    Ok(pipes)
+
+fn open_pipe() -> Result<Pipe, RunError>
+    match pipe()
+        Ok(p) => Ok(p)
+        Err(e) => Err(steven_sys_err("a pipe for steven could not be opened", e))
+
+# Take `fd` out of a pipe, leaving a closed Fd for its Drop.
+fn take_fd(fd: @&Fd) -> Fd
+    let held: Fd = *fd
+    *fd = fd_adopt(-1)
+    held
+
+# Start one steven at `bin` with `opts`, its environment exactly `env`.
+pub fn model_start(
+    bin: StrView, opts: @StevenOptions, env: Span<StrView>
+) -> Result<Model, RunError>
+    var pipes: StevenPipes = open_pipes()?
+    var cmd: Command = opts.command(bin)
+    cmd.stdin_from(@pipes.stdin.read)
+    cmd.stdout_to(@pipes.stdout.write)
+    cmd.stderr_to(@pipes.stderr.write)
+    cmd.environment(env)
+    let child: Child = match cmd.spawn()
         Ok(c) => c
-        Err(_) =>
-            inbound.close_quiet()
-            outbound.close_quiet()
-            errors.close_quiet()
-            return Err(steven_err("steven did not start"))
-    inbound.read.close_quiet()
-    outbound.write.close_quiet()
-    errors.write.close_quiet()
+        Err(e) => return Err(steven_sys_err("steven did not start", e))
     Ok(Model {
         child: child,
-        to_child: inbound.write,
-        from_child: outbound.read,
-        err_child: errors.read,
+        to_child: take_fd(@&pipes.stdin.write),
+        from_child: take_fd(@&pipes.stdout.read),
+        err_child: take_fd(@&pipes.stderr.read),
         tail: ExitTail.new(),
         status: None,
     })
@@ -216,13 +300,15 @@ pub fn model_report(self: @&Model) -> String
     exit_report(self.status, @self.tail)
 
 # The child's environment: this process's, filtered by `child_env_of`.
-pub fn child_env(token: StrView, bearer: StrView) -> Vec<String>
-    child_env_of(env_iter(), token, bearer)
+pub fn child_env(token: StrView, bearer: StrView, workspace: StrView) -> Vec<String>
+    child_env_of(env_iter(), token, bearer, workspace)
 
 # `parent` without Adele credentials, plus what steven needs when the shell
-# did not set it: HOME, and HOME as the workspace, so the files it is asked
-# to edit are inside it. Steven finds its own config.
-pub fn child_env_of(parent: Span<StrView>, token: StrView, bearer: StrView) -> Vec<String>
+# did not set it: HOME, and `workspace` as STEVEN_WORKSPACE, so the files it
+# is asked to edit are inside it. Steven finds its own config.
+pub fn child_env_of(
+    parent: Span<StrView>, token: StrView, bearer: StrView, workspace: StrView
+) -> Vec<String>
     var out: Vec<String> = vec_new<String>()
     var i: i64 = 0
     while i < parent.len
@@ -231,8 +317,7 @@ pub fn child_env_of(parent: Span<StrView>, token: StrView, bearer: StrView) -> V
             out.push(string_from(entry))
         i += 1
     ensure(@&out, "HOME", DEFAULT_HOME)
-    let home: String = string_from(env_value(@out, "HOME").unwrap_or(DEFAULT_HOME))
-    ensure(@&out, "STEVEN_WORKSPACE", home.as_view())
+    ensure(@&out, "STEVEN_WORKSPACE", workspace)
     if is_dir("/usr/share/steven")
         ensure(@&out, "STEVEN_SHARE_DIR", "/usr/share/steven")
     out

@@ -2,9 +2,11 @@
 #
 # Field for field what the Linux agent sends, so the web UI lights the
 # thinking lamp and shows each tool call and the answer: `claude_thinking`
-# (started, complete, error), `claude_tool_use` (executing, then complete or
-# error with its result), `claude_response` (partial pieces, which the server
-# stores, then the final one), and the JSON keep-alive `ping`.
+# (started, complete, error, resumed, and waiting while a card is open),
+# `claude_tool_use` (executing, then complete or error with its result),
+# `claude_response` (partial pieces, which the server stores, then the final
+# one), the approval and question cards and their expiry, and the JSON
+# keep-alive `ping`.
 import ritzlib.datetime { UnixTime, UtcDateTime, UtcOffset }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hex { hex_encode }
@@ -36,7 +38,7 @@ fn typed(kind: StrView) -> Json
     put(@&frame, "type", text_value(kind))
     frame
 
-# `{"type":"claude_thinking","status":...}`: started and complete.
+# `{"type":"claude_thinking","status":...}`: started, complete, resumed.
 pub fn thinking(status: StrView) -> String
     var frame: Json = typed("claude_thinking")
     put(@&frame, "status", text_value(status))
@@ -92,6 +94,10 @@ pub fn result_payload(text: StrView, is_error: bool) -> Json
     put(@&payload, "length", Json.Number(length))
     put(@&payload, "is_error", Json.Bool(is_error))
     payload
+
+# The first `chars` characters of `text`, cut on a character.
+pub fn char_prefix(text: StrView, chars: i64) -> StrView
+    text.take(prefix_bytes(span_from_strview(text), chars))
 
 fn prefix_bytes(bytes: [u8], chars: i64) -> i64
     var at: i64 = 0
@@ -158,3 +164,59 @@ fn timestamp() -> String
     match UtcDateTime.from_unix(now)
         Ok(utc) => utc.to_rfc3339(UtcOffset.zero()).unwrap_or(string_new())
         Err(_) => string_new()
+
+# The lamp while a card waits on the room: `status` is waiting_for_approval
+# or waiting_for_user.
+pub fn thinking_waiting(status: StrView, card: StrView) -> String
+    var frame: Json = typed("claude_thinking")
+    put(@&frame, "status", text_value(status))
+    put(@&frame, "tool_use_id", text_value(card))
+    frame.to_string()
+
+# A card id as the Linux agent makes one: "toolu_" and 16 hex digits.
+pub fn new_card_id() -> String
+    let fresh: String = new_turn_id()
+    var out: String = string_from("toolu_")
+    out.push_str(fresh.as_view().take(CARD_HEX))
+    out
+
+const CARD_HEX: i64 = 16
+
+# The approval card for a call of `tool`. `summary` empty is none.
+pub fn approval_request(card: StrView, tool: StrView, peer_id: StrView, summary: StrView) -> String
+    var frame: Json = typed("tool_approval_request")
+    put(@&frame, "tool_use_id", text_value(card))
+    put(@&frame, "tool_name", text_value(tool))
+    put(@&frame, "tier", text_value(APPROVAL_TIER))
+    put(@&frame, "peer_id", text_value(peer_id))
+    put(@&frame, "input_summary", if summary.len == 0 then Json.Null else text_value(summary))
+    put(@&frame, "timestamp", text_value(timestamp().as_view()))
+    frame.to_string()
+
+# The tier a card names: Steven asks only about calls that need a human.
+const APPROVAL_TIER: StrView = "destructive"
+
+# The question card for AskUserQuestion's `questions`.
+pub fn question_request(card: StrView, peer_id: StrView, questions: Json) -> String
+    var frame: Json = typed("ask_user_question")
+    put(@&frame, "tool_use_id", text_value(card))
+    put(@&frame, "peer_id", text_value(peer_id))
+    put(@&frame, "questions", questions)
+    put(@&frame, "timestamp", text_value(timestamp().as_view()))
+    frame.to_string()
+
+# The agent's own deny for an approval nobody answered: the server closes
+# the card in every tab, so a late click cannot approve it.
+pub fn approval_expired(card: StrView) -> String
+    var frame: Json = typed("tool_approval_answer")
+    put(@&frame, "tool_use_id", text_value(card))
+    put(@&frame, "approved", Json.Bool(false))
+    put(@&frame, "reason", text_value("timeout"))
+    frame.to_string()
+
+# A question nobody answered, withdrawn from every tab.
+pub fn question_expired(card: StrView) -> String
+    var frame: Json = typed("user_question_cancelled")
+    put(@&frame, "tool_use_id", text_value(card))
+    put(@&frame, "reason", text_value("timeout"))
+    frame.to_string()

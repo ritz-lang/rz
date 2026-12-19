@@ -15,6 +15,9 @@
 #   cmd.in_job(@job)                      the child starts in that job (Harland)
 #   cmd.exact_caps()                      the seeds only, nothing ambient (Harland)
 #   cmd.batch()                           homed off the BSP (Harland); nothing on Linux
+#   Command.new(path)                     argv[0] is path
+#   cmd.arg(text)                         one more argument, copied
+#   cmd.current_dir(dir)                  the child starts in dir
 #   find_command(name) / find_command_in(name, path) -> Option<String>
 #
 # On Harland the same calls are proven by indium's pipe_test and
@@ -33,7 +36,7 @@ import ritzlib.command
 import ritzlib.term
 import ritzlib.cap { CapHandle, SPAWN_SEEDS_MAX }
 import ritzlib.job { Job }
-import ritzlib.fs { symlink, unlink }
+import ritzlib.fs { cwd, symlink, unlink }
 import ritzlib.testlib { sandbox_path }
 
 # A pipe, or one whose ends are closed if pipe() failed (every use then fails).
@@ -442,4 +445,101 @@ fn test_stop_kills_and_collects_a_running_child_and_leaves_a_collected_one() -> 
     assert try_of(@&child) == -1000 - 10, "killed and collected: nothing left to wait for"
     child.stop()
     assert try_of(@&child) == -1000 - 10, "a second stop changes nothing"
+    0
+
+# What a started child wrote to stdout, and its exit code (-1000 - errno
+# when it never started).
+struct Ran
+    out: String
+    code: i32
+
+fn run_capturing(cmd: @&Command) -> Ran
+    var out: Pipe = new_pipe()
+    cmd.stdout_to(@out.write)
+    let r: Result<Child, Errno> = cmd.spawn()
+    out.write.close()
+    match r
+        Ok(c) =>
+            var child: Child = c
+            let text: String = drain(@out.read)
+            out.read.close()
+            Ran { out: text, code: exit_of(@&child) }
+        Err(e) =>
+            out.read.close()
+            Ran { out: string_new(), code: -1000 - e.code() }
+
+# Give `cmd` two args whose text is overwritten or dropped before it spawns.
+fn echo_with_temporary_args(cmd: @&Command)
+    var word: String = string_from("owned")
+    cmd.arg(word.as_view())
+    word.clear()
+    word.push_str("XXXXX")
+    var other: String = string_from("args")
+    cmd.arg(other.as_view())
+
+[[test]]
+fn test_arg_keeps_its_own_copy_of_each_argument() -> i32
+    var cmd: Command = Command.new("/bin/echo")
+    echo_with_temporary_args(@&cmd)
+    let ran: Ran = run_capturing(@&cmd)
+    assert ran.out.eq("owned args\n"), "the args as given, though their text changed and was dropped"
+    assert ran.code == 0
+    0
+
+[[test]]
+fn test_arg_appends_after_the_args_given_to_command() -> i32
+    let args: [2]StrView = ["echo", "first"]
+    var cmd: Command = command("/bin/echo", @args)
+    cmd.arg("second")
+    cmd.arg("third")
+    let ran: Ran = run_capturing(@&cmd)
+    assert ran.out.eq("first second third\n")
+    0
+
+[[test]]
+fn test_command_new_makes_the_path_argv0() -> i32
+    var cmd: Command = Command.new("/bin/sh")
+    cmd.arg("-c")
+    cmd.arg("echo \"$0\"")
+    let ran: Ran = run_capturing(@&cmd)
+    assert ran.out.eq("/bin/sh\n")
+    0
+
+[[test]]
+fn test_current_dir_starts_the_child_there_and_leaves_ours() -> i32
+    let before: String = match cwd()
+        Ok(d) => d
+        Err(_) => return 1
+    var cmd: Command = Command.new("/bin/sh")
+    cmd.arg("-c")
+    cmd.arg("pwd")
+    cmd.current_dir("/usr")
+    let ran: Ran = run_capturing(@&cmd)
+    assert ran.out.eq("/usr\n"), "the child's cwd"
+    assert ran.code == 0
+    let after: String = match cwd()
+        Ok(d) => d
+        Err(_) => return 2
+    assert after.eq(before.as_view()), "the caller's cwd is unchanged"
+    0
+
+[[test]]
+fn test_current_dir_finds_a_relative_program_there() -> i32
+    var cmd: Command = Command.new("./echo")
+    cmd.arg("found")
+    cmd.current_dir("/bin")
+    let ran: Ran = run_capturing(@&cmd)
+    assert ran.out.eq("found\n")
+    0
+
+[[test]]
+fn test_current_dir_that_is_missing_or_a_file_does_not_start() -> i32
+    let missing: String = sandbox_path("command", "nodir")
+    let _stale = unlink(missing.as_view())
+    var lost: Command = Command.new("/bin/true")
+    lost.current_dir(missing.as_view())
+    assert spawn_errno(lost.spawn()) == 2, "ENOENT: no such directory"
+    var file: Command = Command.new("/bin/true")
+    file.current_dir("/bin/sh")
+    assert spawn_errno(file.spawn()) == 20, "ENOTDIR: a file is not a directory"
     0

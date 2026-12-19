@@ -2,7 +2,9 @@
 # messages both ways. The caller's user messages and control requests
 # (interrupt, set_model, set_permission_mode, initialize) arrive on stdin.
 # With --permission-prompt-tool stdio, Steven sends can_use_tool control
-# requests on stdout and reads the caller's control responses.
+# requests on stdout and reads the caller's control responses; an
+# AskUserQuestion is asked the same way, as Claude Code asks it, and its
+# answer comes back in the allow's updatedInput.answers.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.json { Json, json_parse }
@@ -11,6 +13,7 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.timedread { wait_readable }
 
+import lib.ask { Question }
 import lib.encode { push_json_string }
 import lib.screen { read_stdin_line }
 import ritzlib.fd { fd_stdin }
@@ -134,6 +137,71 @@ pub fn permission_answer(reply: @Json, id: StrView) -> Option<bool>
         Some(body) => Some(body.string_field("behavior").unwrap_or("").eq("allow"))
         None => Some(false)
 
+# The answer to `question` in the control_response `reply` to request `id`:
+# the allow's updatedInput.answers names it. None for a refusal, an error,
+# another request's response, or an answer to another question.
+pub fn question_answer(reply: @Json, id: StrView, question: StrView) -> Option<String>
+    if not permission_answer(reply, id).unwrap_or(false)
+        return None
+    let body: @Json = match reply.get_field("response")
+        Some(response) =>
+            match response.get_field("response")
+                Some(b) => b
+                None => return None
+        None => return None
+    let answers: @Json = match body.get_field("updatedInput")
+        Some(input) =>
+            match input.get_field("answers")
+                Some(a) => a
+                None => return None
+        None => return None
+    match answers.get_field(question)
+        Some(answer) =>
+            match answer.get_string()
+                Some(text) => Some(string_from(text))
+                None => Some(answer.to_string())
+        None => None
+
+# AskUserQuestion's input for the one question `question`.
+pub fn question_input(question: @Question) -> String
+    var out: String = string_from("{\"questions\":[{\"question\":")
+    push_json_string(@&out, question.text.as_view())
+    out.push_str(",\"header\":")
+    push_json_string(@&out, question.header.as_view())
+    out.push_str(",\"options\":[")
+    for i in 0..question.choices.len()
+        if i > 0
+            out.push(',')
+        out.push_str("{\"label\":")
+        push_json_string(@&out, question.choices[i].label.as_view())
+        out.push_str(",\"description\":")
+        push_json_string(@&out, question.choices[i].description.as_view())
+        out.push('}')
+    out.push_str("],\"multiSelect\":")
+    out.push_str(if question.multi then "true" else "false")
+    out.push_str("}]}")
+    out
+
+# What waiting for the caller's response ended with.
+enum Awaited
+    Reply(Json)                 # the control_response to the request
+    Interrupted                 # an interrupt came first
+    Ended                       # the input ended first
+
+# The control_response `line` holds when it answers request `id`.
+fn reply_in(line: StrView, id: StrView) -> Option<Json>
+    match stream_input(line)
+        StreamInput.Reply(reply) =>
+            if reply_id(@reply).eq(id)
+                return Some(reply)
+            None
+        _ => None
+
+fn reply_id(reply: @Json) -> StrView
+    match reply.get_field("response")
+        Some(response) => response.string_field("request_id").unwrap_or("")
+        None => ""
+
 # The control channel of a stream-json session: lines read during a turn
 # wait in `pending` for the turn to end.
 pub struct Control
@@ -183,36 +251,60 @@ impl Control
     pub fn permit(self: @&Control, name: StrView, input: StrView) -> Option<bool>
         if not self.live or not self.stdio_permissions
             return None
+        let id: String = self.request(name, input)
+        match self.await_reply(id.as_view())
+            Awaited.Reply(reply) => permission_answer(@reply, id.as_view())
+            Awaited.Interrupted => Some(false)
+            Awaited.Ended => None
+
+    # Put `question` to the caller as an AskUserQuestion can_use_tool
+    # request: Some(its answer), or None without --permission-prompt-tool
+    # stdio, when it is refused or interrupted, or when the input ends.
+    pub fn ask(self: @&Control, question: @Question) -> Option<String>
+        if not self.live or not self.stdio_permissions
+            return None
+        let input: String = question_input(question)
+        let id: String = self.request("AskUserQuestion", input.as_view())
+        match self.await_reply(id.as_view())
+            Awaited.Reply(reply) => question_answer(@reply, id.as_view(), question.text.as_view())
+            Awaited.Interrupted => None
+            Awaited.Ended => None
+
+    # Send a can_use_tool request for `name` with the JSON `input`: its id.
+    fn request(self: @&Control, name: StrView, input: StrView) -> String
         self.asked += 1
         var id: String = string_new()
         let n: i64 = self.asked
         format_into(@&id, "steven-permission-{n}")
         let request: String = permission_request(id.as_view(), name, input)
         print("{request.as_view()}\n")
-        match self.answer_waiting(id.as_view())
-            Some(yes) => return Some(yes)
+        id
+
+    # The response to request `id`: one read already, else the next on
+    # stdin. Other lines wait for the turn's end; an interrupt ends the wait.
+    fn await_reply(self: @&Control, id: StrView) -> Awaited
+        match self.reply_waiting(id)
+            Some(reply) => return Awaited.Reply(reply)
             None => pass
         loop
             let line: String = match read_stdin_line()
                 Some(l) => l
-                None => return None
-            match stream_input(line.as_view())
-                StreamInput.Reply(reply) =>
-                    match permission_answer(@reply, id.as_view())
-                        Some(yes) => return Some(yes)
-                        None => pass
-                _ =>
-                    if self.took_interrupt(line)
-                        return Some(false)
+                None => return Awaited.Ended
+            match reply_in(line.as_view(), id)
+                Some(reply) => return Awaited.Reply(reply)
+                None => pass
+            if self.took_interrupt(line)
+                return Awaited.Interrupted
 
-    # The answer to request `id` among the lines read already, taken out
+    # The response to request `id` among the lines read already, taken out
     # of them; None when none answers it.
-    fn answer_waiting(self: @&Control, id: StrView) -> Option<bool>
+    fn reply_waiting(self: @&Control, id: StrView) -> Option<Json>
         for i in 0..self.pending.len()
-            let answer: Option<bool> = answer_in(self.pending[i].as_view(), id)
-            if answer.is_some()
-                self.pending.remove_at(i)
-                return answer
+            match reply_in(self.pending[i].as_view(), id)
+                Some(reply) =>
+                    self.pending.remove_at(i)
+                    return Some(reply)
+                None => pass
         None
 
     # True when `line` is an interrupt request, which this answers; any
@@ -228,10 +320,3 @@ impl Control
             _ => pass
         self.pending.push(line)
         false
-
-# The answer to request `id` when `line` is its control_response; None
-# for any other line.
-fn answer_in(line: StrView, id: StrView) -> Option<bool>
-    match stream_input(line)
-        StreamInput.Reply(reply) => permission_answer(@reply, id)
-        _ => None

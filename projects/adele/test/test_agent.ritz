@@ -6,7 +6,7 @@
 # reported with its status and stderr, and the next turn is still answered.
 # A supplied token is the socket credential. A login mints a 365-day host
 # token. Neither secret is printed, and a second listener receives nothing.
-import ritzlib.command { Child, Command, command, find_command }
+import ritzlib.command { Child, Command, find_command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, Pipe, TryRead, pipe }
 import ritzlib.fs { is_file, mkdir_all, path_join, read_file, remove_dir_all, write_file }
@@ -14,6 +14,7 @@ import ritzlib.result { Result }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_iter }
+import ritzlib.path { path_absolute }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
@@ -30,12 +31,41 @@ const SHORT: StrView = "short-lived-test-token"
 const ROOM: StrView = "adele-steven-harland"
 const NOTE: StrView = "the bell rang\n"
 
-# How the agent is run: with a supplied token, by logging in, or with a
-# Steven that dies in the first of two turns.
+# How the agent is run: with a supplied token, by logging in, with a
+# Steven that dies in the first of two turns, or with a Steven that asks
+# the room before a write outside its workspace (approved, refused, or
+# never answered) or asks it a question.
 enum Mode
     Token
     Login
     Dying
+    Approve
+    Refuse
+    Unanswered
+    Question
+
+# What the room peer does with a card (tls_peer.py --answer).
+fn answer_of(mode: Mode) -> StrView
+    match mode
+        Mode.Approve => "allow"
+        Mode.Refuse => "deny"
+        Mode.Question => "blue"
+        Mode.Unanswered => "none"
+        Mode.Token => "none"
+        Mode.Login => "none"
+        Mode.Dying => "none"
+
+fn question_mode(mode: Mode) -> bool
+    match mode
+        Mode.Question => true
+        _ => false
+
+fn asks_approval(mode: Mode) -> bool
+    match mode
+        Mode.Approve => true
+        Mode.Refuse => true
+        Mode.Unanswered => true
+        _ => false
 
 [[test]]
 fn test_agent_supplied_token_delivers_the_chat() -> i32
@@ -49,16 +79,30 @@ fn test_agent_login_asks_for_a_year() -> i32
 fn test_agent_reports_a_dead_steven_and_answers_the_next_turn() -> i32
     run_agent(Mode.Dying)
 
+[[test]]
+fn test_agent_relays_an_approval_and_steven_runs_the_call() -> i32
+    run_agent(Mode.Approve)
+
+[[test]]
+fn test_agent_relays_a_refusal_and_steven_does_not_run_the_call() -> i32
+    run_agent(Mode.Refuse)
+
+[[test]]
+fn test_agent_denies_a_card_nobody_answers() -> i32
+    run_agent(Mode.Unanswered)
+
+[[test]]
+fn test_agent_relays_a_question_and_its_answer() -> i32
+    run_agent(Mode.Question)
+
 [[test_helper]]
 fn run_agent(mode: Mode) -> i32
     let login: bool = match mode
         Mode.Login => true
-        Mode.Token => false
-        Mode.Dying => false
+        _ => false
     let dying: bool = match mode
         Mode.Dying => true
-        Mode.Token => false
-        Mode.Login => false
+        _ => false
     let adele: String = built_bin("adele", "adele")
     let steven: String = built_bin("steven", "steven")
     if adele.len() == 0 or steven.len() == 0
@@ -68,6 +112,10 @@ fn run_agent(mode: Mode) -> i32
         Mode.Token => "token"
         Mode.Login => "login"
         Mode.Dying => "dying"
+        Mode.Approve => "approve"
+        Mode.Refuse => "refuse"
+        Mode.Unanswered => "unanswered"
+        Mode.Question => "question"
     let room_dir: String = sandbox_path("adele", suffix)
     let trap_dir: String = sandbox_path("adeletrap", suffix)
     defer remove_dir_all(room_dir.as_view())
@@ -93,7 +141,12 @@ fn run_agent(mode: Mode) -> i32
         Err(_) =>
             assert false, "the note was written"
             return 0
-    match write_file(replies.as_view(), replies_for(note.as_view()).as_view())
+    # Outside Steven's workspace (room_dir), so writing it needs approval.
+    let outside: String = path_join(trap_dir.as_view(), "approved.txt")
+    let script_text: String = match mode
+        Mode.Question => question_replies()
+        _ => if asks_approval(mode) then write_replies(outside.as_view()) else replies_for(note.as_view())
+    match write_file(replies.as_view(), script_text.as_view())
         Ok(_) => pass
         Err(_) =>
             assert false, "the scripted replies were written"
@@ -108,14 +161,14 @@ fn run_agent(mode: Mode) -> i32
             return 0
     let script: String = peer_script()
     let python: String = python_bin()
-    var trap: Running = match spawn_peer(python.as_view(), script.as_view(), "trap", trap_dir.as_view(), "", 1)
+    var trap: Running = match spawn_peer(python.as_view(), script.as_view(), "trap", trap_dir.as_view(), "", 1, "none")
         Ok(proc) => proc
         Err(_) =>
             assert false, "the trap peer started"
             return 0
     defer trap.cleanup()
     let turns: i64 = if dying then 2 else 1
-    var room: Running = match spawn_peer(python.as_view(), script.as_view(), "room", room_dir.as_view(), SENTENCE, turns)
+    var room: Running = match spawn_peer(python.as_view(), script.as_view(), "room", room_dir.as_view(), SENTENCE, turns, answer_of(mode))
         Ok(proc) => proc
         Err(_) =>
             assert false, "the room peer started"
@@ -129,7 +182,13 @@ fn run_agent(mode: Mode) -> i32
     var extra: Vec<String> = vec_new<String>()
     if dying
         push_kv(@&extra, "STEVEN_BIN", dying_script().as_view())
-        push_kv(@&extra, "REAL_STEVEN", steven.as_view())
+        # The fixture execs it from Steven's workspace, not from here.
+        let real: String = match path_absolute(steven.as_view())
+            Ok(path) => path
+            Err(_) =>
+                assert false, "the built steven has an absolute path"
+                return 0
+        push_kv(@&extra, "REAL_STEVEN", real.as_view())
     else
         push_kv(@&extra, "STEVEN_BIN", steven.as_view())
     push_kv(@&extra, "STEVEN_SCRIPTED", replies.as_view())
@@ -142,26 +201,22 @@ fn run_agent(mode: Mode) -> i32
         push_kv(@&extra, "ADELE_LOGIN_STATE_OUT", state_path.as_view())
     else
         push_kv(@&extra, "ADELE_TOKEN", TOKEN)
+    match mode
+        Mode.Unanswered => push_kv(@&extra, "ADELE_APPROVAL_TIMEOUT_S", "1")
+        _ => pass
     var env_text: Vec<String> = vec_new<String>()
     merged_env(@extra, @&env_text)
     var env_view: Vec<StrView> = vec_new<StrView>()
     views_of(@env_text, @&env_view)
-    var bin_word: String = string_from(adele.as_view())
-    var agent_word: String = string_from("agent")
-    var room_flag: String = string_from("--room")
-    var room_name: String = string_from(ROOM)
-    var server_flag: String = string_from("--server")
-    var insecure: String = string_from("--insecure")
-    var argv: [7]StrView
-    argv[0] = bin_word.as_view()
-    argv[1] = agent_word.as_view()
-    argv[2] = room_flag.as_view()
-    argv[3] = room_name.as_view()
-    argv[4] = server_flag.as_view()
-    argv[5] = server.as_view()
-    argv[6] = insecure.as_view()
-    let child_env: Span<StrView> = span_from_vec<StrView>(@env_view)
-    var agent: Running = match start_child(adele.as_view(), @argv, Some(child_env))
+    var agent_cmd: Command = Command.new(adele.as_view())
+    agent_cmd.arg("agent")
+    agent_cmd.arg("--room")
+    agent_cmd.arg(ROOM)
+    agent_cmd.arg("--server")
+    agent_cmd.arg(server.as_view())
+    agent_cmd.arg("--insecure")
+    agent_cmd.environment(span_from_vec<StrView>(@env_view))
+    var agent: Running = match start_child(@&agent_cmd)
         Ok(proc) => proc
         Err(_) =>
             assert false, "adele agent started"
@@ -207,7 +262,15 @@ fn run_agent(mode: Mode) -> i32
     assert ws.as_view().contains("token="), "the socket query carries a token"
     assert ws.as_view().contains("peer_type=claude"), "the agent joins as a Claude peer"
     assert message.as_view().eq(REPLY), "the room's final response is the assistant text"
-    assert_turn_order(frames.as_view())
+    let refused: bool = match mode
+        Mode.Refuse => true
+        Mode.Unanswered => true
+        _ => false
+    if not refused
+        assert_turn_order(frames.as_view())
+    if not refused and not asks_approval(mode) and not question_mode(mode)
+        assert frames.as_view().contains("\"name\": \"Read\""), "the call names its tool"
+        assert frames.as_view().contains("the bell rang"), "the result carries the tool's output"
     assert_clean(frames.as_view())
     assert asked.as_view().contains(SENTENCE), "steven's request carries the sentence"
     assert not asked.as_view().contains(IGNORED), "steven never saw the agent chat not asking Claude"
@@ -222,8 +285,29 @@ fn run_agent(mode: Mode) -> i32
         assert frames.as_view().contains("cannot read the account file"), "the room is told steven's last words"
         assert log.as_view().contains("adele: steven exited with status 3"), "the log names the exit status"
         assert log.as_view().contains("cannot read the account file"), "the log carries steven's stderr"
-    else
+    else if not refused
         assert not frames.as_view().contains("\"status\": \"error\""), "a live steven reports no error"
+    let written: String = read_file(outside.as_view()).unwrap_or(string_new())
+    if asks_approval(mode)
+        assert frames.as_view().contains("\"type\": \"tool_approval_request\""), "the room is asked to approve the write"
+        assert frames.as_view().contains("\"tool_name\": \"Write\""), "the card names the tool"
+        assert frames.as_view().contains("\"status\": \"waiting_for_approval\""), "the lamp waits for the approval"
+    match mode
+        Mode.Approve =>
+            assert written.eq("approved"), "steven wrote the file once the room approved"
+            assert frames.as_view().contains("\"status\": \"resumed\""), "the lamp resumes"
+        Mode.Refuse =>
+            assert written.len() == 0, "a refused write is not made"
+        Mode.Unanswered =>
+            assert written.len() == 0, "an unanswered write is not made"
+            assert frames.as_view().contains("\"reason\": \"timeout\""), "the card is closed as timed out"
+            assert log.as_view().contains("nobody answered the card in time"), "the log says the card expired"
+        Mode.Question =>
+            assert frames.as_view().contains("\"type\": \"ask_user_question\""), "the room is asked the question"
+            assert frames.as_view().contains("\"status\": \"waiting_for_user\""), "the lamp waits for the user"
+            assert answered_blue(frames.as_view()), "steven's tool result carries the room's answer"
+        _ =>
+            assert written.len() == 0, "nothing asked, nothing written outside"
     if login
         let mint: String = read_file(path_join(room_dir.as_view(), "mint_body").as_view()).unwrap_or(string_new())
         assert mint.as_view().contains("\"days\":365"), "the login asks for a 365-day token"
@@ -256,8 +340,6 @@ fn assert_turn_order(frames: StrView)
     assert called < done, "the call before its result"
     assert done < answered, "the result before the answer"
     assert answered < out, "the answer before the lamp goes out"
-    assert frames.contains("\"name\": \"Read\""), "the call names its tool"
-    assert frames.contains("the bell rang"), "the result carries the tool's output"
 
 [[test_helper]]
 fn assert_clean(text: StrView)
@@ -370,17 +452,13 @@ impl Running
         self.stderr.close_quiet()
 
 # `env` None inherits this process's environment. Some replaces it.
-fn start_child(path: StrView, args: Span<StrView>, env: Option<Span<StrView>>) -> Result<Running, Errno>
+fn start_child(spec: @&Command) -> Result<Running, Errno>
     var inbound: Pipe = pipe()?
     var outbound: Pipe = pipe()?
     var errors: Pipe = pipe()?
-    var spec: Command = command(path, args)
     spec.stdin_from(@inbound.read)
     spec.stdout_to(@outbound.write)
     spec.stderr_to(@errors.write)
-    match env
-        Some(entries) => spec.environment(entries)
-        None => pass
     var child: Child = match spec.spawn()
         Ok(started) => started
         Err(e) =>
@@ -407,38 +485,26 @@ fn read_ready(fd: @Fd, buf: [u8]) -> Result<i64, Errno>
                 WouldBlock => Ok(0)
         Err(e) => Err(e)
 
-fn spawn_peer(python: StrView, script: StrView, role: StrView, dir: StrView, sentence: StrView, turns: i64) -> Result<Running, Errno>
-    var arg_bin: String = string_from(python)
-    var arg_script: String = string_from(script)
-    var arg_role: String = string_from("--role")
-    var arg_role_v: String = string_from(role)
-    var arg_dir: String = string_from("--dir")
-    var arg_dir_v: String = string_from(dir)
-    var arg_sentence: String = string_from("--sentence")
-    var arg_sentence_v: String = string_from(sentence)
-    var arg_minted: String = string_from("--minted")
-    var arg_minted_v: String = string_from(MINTED)
-    var arg_short: String = string_from("--short")
-    var arg_short_v: String = string_from(SHORT)
-    var arg_turns: String = string_from("--turns")
-    var arg_turns_v: String = string_new()
-    format_into(@&arg_turns_v, "{turns}")
-    var argv: [14]StrView
-    argv[0] = arg_bin.as_view()
-    argv[1] = arg_script.as_view()
-    argv[2] = arg_role.as_view()
-    argv[3] = arg_role_v.as_view()
-    argv[4] = arg_dir.as_view()
-    argv[5] = arg_dir_v.as_view()
-    argv[6] = arg_sentence.as_view()
-    argv[7] = arg_sentence_v.as_view()
-    argv[8] = arg_minted.as_view()
-    argv[9] = arg_minted_v.as_view()
-    argv[10] = arg_short.as_view()
-    argv[11] = arg_short_v.as_view()
-    argv[12] = arg_turns.as_view()
-    argv[13] = arg_turns_v.as_view()
-    start_child(python, @argv, None)
+fn spawn_peer(python: StrView, script: StrView, role: StrView, dir: StrView, sentence: StrView, turns: i64, answer: StrView) -> Result<Running, Errno>
+    var turns_text: String = string_new()
+    format_into(@&turns_text, "{turns}")
+    var cmd: Command = Command.new(python)
+    cmd.arg(script)
+    cmd.arg("--role")
+    cmd.arg(role)
+    cmd.arg("--dir")
+    cmd.arg(dir)
+    cmd.arg("--sentence")
+    cmd.arg(sentence)
+    cmd.arg("--minted")
+    cmd.arg(MINTED)
+    cmd.arg("--short")
+    cmd.arg(SHORT)
+    cmd.arg("--turns")
+    cmd.arg(turns_text.as_view())
+    cmd.arg("--answer")
+    cmd.arg(answer)
+    start_child(@&cmd)
 
 fn wait_text(path: StrView, limit_ms: i64) -> String
     var waited: i64 = 0
@@ -530,6 +596,28 @@ fn replies_for(note: StrView) -> String
     out.push_str(note)
     out.push_str("\\\"}}],\\\"stop_reason\\\":\\\"tool_use\\\"}\",\"{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"The bell was heard.\\\"}],\\\"stop_reason\\\":\\\"end_turn\\\"}\"]")
     out
+
+# Steven's scripted replies: a Write of `path`, then the answer.
+fn write_replies(path: StrView) -> String
+    var out: String = string_from("[\"{\\\"content\\\":[{\\\"type\\\":\\\"tool_use\\\",\\\"id\\\":\\\"toolu_1\\\",\\\"name\\\":\\\"Write\\\",\\\"input\\\":{\\\"file_path\\\":\\\"")
+    out.push_str(path)
+    out.push_str("\\\",\\\"content\\\":\\\"approved\\\"}}],\\\"stop_reason\\\":\\\"tool_use\\\"}\",\"{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"The bell was heard.\\\"}],\\\"stop_reason\\\":\\\"end_turn\\\"}\"]")
+    out
+
+# Steven's scripted replies: an AskUserQuestion, then the answer.
+fn question_replies() -> String
+    string_from("[\"{\\\"content\\\":[{\\\"type\\\":\\\"tool_use\\\",\\\"id\\\":\\\"toolu_1\\\",\\\"name\\\":\\\"AskUserQuestion\\\",\\\"input\\\":{\\\"questions\\\":[{\\\"question\\\":\\\"Which colour?\\\",\\\"header\\\":\\\"Colour\\\",\\\"options\\\":[{\\\"label\\\":\\\"Blue\\\",\\\"description\\\":\\\"the sea\\\"},{\\\"label\\\":\\\"Red\\\",\\\"description\\\":\\\"a rose\\\"}],\\\"multiSelect\\\":false}]}}],\\\"stop_reason\\\":\\\"tool_use\\\"}\",\"{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"The bell was heard.\\\"}],\\\"stop_reason\\\":\\\"end_turn\\\"}\"]")
+
+# True when a finished tool call's frame in `frames` carries "Blue".
+fn answered_blue(frames: StrView) -> bool
+    var rest: StrView = frames
+    while rest.len != 0
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(nl)
+        if line.contains("\"type\": \"claude_tool_use\"") and line.contains("\"status\": \"complete\"") and line.contains("Blue")
+            return true
+        rest = if nl < rest.len then rest.skip(nl + 1) else rest.skip(rest.len)
+    false
 
 fn python_bin() -> String
     match find_command("python3")

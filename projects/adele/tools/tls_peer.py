@@ -4,7 +4,9 @@
 # `--role room` answers the host-token exchange and one room websocket: an
 # agent peer's chat that does not ask Claude (`--ignored`), then `--turns`
 # human chats of `--sentence` (the first with no askClaude flag at all), each
-# sent once the Claude lamp for the one before is out.
+# sent once the Claude lamp for the one before is out. `--answer` is what
+# the room does with a card: `allow` or `deny` an approval card, answer a
+# question card `blue`, or `none` (leave every card unanswered).
 # `--role trap` records any TCP connection and speaks nothing else: the
 # agent is never given this port, so a hit is a request to a second host.
 # `--bridge PORT` splices stdin and stdout onto 127.0.0.1:PORT, which is
@@ -197,11 +199,37 @@ def chat_frame(sentence, ask, sender_type="user", sender_id="browser-1"):
     return server_frame(1, json.dumps(value).encode("utf-8"))
 
 
+def card_answer(value, answer):
+    kind = value.get("type")
+    card = value.get("tool_use_id")
+    if card is None or answer == "none":
+        return None
+    if kind == "tool_approval_request" and answer in ("allow", "deny"):
+        reply = {
+            "type": "tool_approval_answer",
+            "tool_use_id": card,
+            "approved": answer == "allow",
+            "answered_by": "browser-1",
+        }
+    elif kind == "ask_user_question" and answer == "blue":
+        questions = value.get("questions") or []
+        answers = {q.get("question", ""): "Blue" for q in questions if isinstance(q, dict)}
+        reply = {
+            "type": "user_question_answer",
+            "tool_use_id": card,
+            "answers": answers,
+            "answered_by": "browser-1",
+        }
+    else:
+        return None
+    return server_frame(1, json.dumps(reply).encode("utf-8"))
+
+
 def lamp_out(value):
     return value.get("type") == "claude_thinking" and value.get("status") in ("complete", "error")
 
 
-def do_websocket(conn, head, target, directory, sentence, ignored, turns):
+def do_websocket(conn, head, target, directory, sentence, ignored, turns, answer):
     write_file(os.path.join(directory, "ws_target"), target)
     key = header(head, "sec-websocket-key")
     accept = accept_value(key)
@@ -238,6 +266,9 @@ def do_websocket(conn, head, target, directory, sentence, ignored, turns):
             value = frame_json(payload)
             if value is None:
                 continue
+            reply = card_answer(value, answer)
+            if reply is not None:
+                conn.sendall(reply)
             if value.get("type") == "claude_response" and value.get("partial") is False:
                 write_file(message_path, str(value.get("text")))
             if lamp_out(value):
@@ -249,7 +280,7 @@ def do_websocket(conn, head, target, directory, sentence, ignored, turns):
     return False
 
 
-def handle(conn, directory, sentence, minted, short, ignored, turns):
+def handle(conn, directory, sentence, minted, short, ignored, turns, answer):
     parsed = read_http(conn)
     if parsed is None:
         return False
@@ -262,7 +293,7 @@ def handle(conn, directory, sentence, minted, short, ignored, turns):
     target = parts[1]
     path = target.split("?", 1)[0]
     if method == "GET" and path.startswith("/ws/"):
-        return do_websocket(conn, head, target, directory, sentence, ignored, turns)
+        return do_websocket(conn, head, target, directory, sentence, ignored, turns, answer)
     if method == "POST" and path.startswith("/oauth/token"):
         send_http(conn, 200, "OK",
                   '{"access_token":"%s","token_type":"Bearer"}' % short, "")
@@ -290,7 +321,7 @@ def listen(directory):
     return sock
 
 
-def serve_room(directory, sentence, minted, short, deadline_s, ignored, turns):
+def serve_room(directory, sentence, minted, short, deadline_s, ignored, turns, answer):
     cert, key = ensure_cert(directory)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -312,7 +343,7 @@ def serve_room(directory, sentence, minted, short, deadline_s, ignored, turns):
                 raw.close()
                 continue
             try:
-                done = handle(tls, directory, sentence, minted, short, ignored, turns)
+                done = handle(tls, directory, sentence, minted, short, ignored, turns, answer)
             finally:
                 try:
                     tls.shutdown(socket.SHUT_RDWR)
@@ -387,7 +418,8 @@ def main():
     deadline_s = DEADLINE_S if raw_deadline == "" else int(raw_deadline)
     ignored = arg("--ignored", IGNORED)
     turns = int(arg("--turns", "1"))
-    serve_room(directory, sentence, minted, short, deadline_s, ignored, turns)
+    answer = arg("--answer", "none")
+    serve_room(directory, sentence, minted, short, deadline_s, ignored, turns, answer)
     return 0
 
 

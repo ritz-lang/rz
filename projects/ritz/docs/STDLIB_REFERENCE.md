@@ -4607,6 +4607,7 @@ interrupted by a signal is retried, so `Err(Intr)` never escapes.
 | `f.raw()` | `fn() -> i32` | The number, for a kernel-ABI hand-off (poll, io_uring); ownership stays |
 | `f.valid()` | `fn() -> bool` | Open? |
 | `f.poll_readable()` | `fn() -> PollFd` | A poll entry waiting for this Fd to be readable; a closed Fd's (-1) is skipped by `poll` |
+| `Pipe.closed()` | `fn() -> Pipe` | A pipe with both ends closed (-1): a slot to fill later, whose close closes nothing |
 | `p.close()` (Pipe) | `fn() -> Result<(), Errno>` | Close both ends |
 | `p.close_quiet()` (Pipe) | `fn()` | Close both ends, the errors dropped |
 
@@ -5659,17 +5660,20 @@ close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `command` | `fn(path: StrView, args: Span<StrView>) -> Command` | A program to start, with your stdio |
+| `command` | `fn(path: StrView, args: Span<StrView>) -> Command` | A program to start, with your stdio, its argv borrowed from `args` |
+| `Command.new` | `fn(path: StrView) -> Command` | A program to start with argv[0] `path`, the rest added by `arg` |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
+| `arg` | `fn(self: @&Command, text: StrView)` | Add `text` to the end of argv, after `command`'s `args`; the Command keeps its own copy |
+| `current_dir` | `fn(self: @&Command, dir: StrView)` | Start the child in `dir`, leaving yours as it is; a relative program path is found there. `spawn` is `Err(NoEnt)` for a missing `dir`, `Err(NotDir)` for one that is not a directory. Linux changes directory in the forked child; Harland, whose children start in their parent's directory, changes yours for the moment of the spawn call and back (a Harland process is one thread) |
 | `stdin_from` / `stdout_to` / `stderr_to` | `fn(self: @&Command, fd: @Fd)` | The child's fd 0, 1 or 2 is `fd` |
 | `memory_limit` | `fn(self: @&Command, bytes: i64)` | Cap the child's address space (RLIMIT_AS, soft and hard) before it execs; a child that reaches it fails its next allocation. Linux only: Harland's `spawn` is `Err(NoSys)` with a limit set, so a capped child never runs uncapped |
 | `in_job` | `fn(self: @&Command, job: @Job)` | Start the child in `job` (`ritzlib.job`) instead of the caller's own job; the caller holds it with `JOB_RIGHT_SPAWN`, else `spawn` is `Err(Perm)`, and `Err(Srch)` once the job has ended. Harland only: `Err(NoSys)` on Linux |
 | `environment` | `fn(self: @&Command, entries: Span<StrView>)` | Give the child `entries` (`"KEY=VALUE"` views, alive until the spawn). On Linux that list replaces the caller's environment. On Harland the kernel still places `TMPDIR=/tmp` first and does not write a supplied copy of that same entry again; more than 64 entries is `Err(TooBig)` |
 | `trace` | `fn(self: @&Command)` | Start the child under Harland's debug stub (`spawn_traced`): it stops before its first instruction for the debugger on COM2 (`projects/rdb/DESIGN.md`). Harland only: Linux's `spawn` is `Err(NoSys)` once traced; Harland's is `Err(Again)` while another program is traced |
 | `controlling_terminal` | `fn(self: @&Command)` | Start the child in a session of its own with its stdin, which must be a terminal (a pty's slave), as its controlling terminal, so it gets the terminal's signals (SIGWINCH, Ctrl-C). A stdin that is not a terminal makes the child exit 127. Linux only: Harland's `spawn` is `Err(NoSys)` with it set |
-| `spawn` | `fn(self: @Command) -> Result<Child, Errno>` | Start it: `Err(NoEnt)`, `Err(Acces)` for a program that can't run or a directory, a symlink to one included (Linux checks before forking), `Err(BadF)` for a closed stream fd |
+| `spawn` | `fn(self: @Command) -> Result<Child, Errno>` | Start it: `Err(NoEnt)`, `Err(Acces)` for a program that can't run or a directory, a symlink to one included (Linux checks before forking), `Err(BadF)` for a closed stream fd, `Err(NoMem)` when an `arg` copy was not kept |
 | `pid` | `fn(self: @Child) -> i32` | The child's process id |
 | `wait` | `fn(self: @&Child) -> Result<i32, Errno>` | Sleep until it exits: its exit code, 128 + n if signal n killed it; `Err(Child)` the second time |
 | `try_wait` | `fn(self: @&Child) -> Result<Option<i32>, Errno>` | `wait` that never sleeps (AGAST #4959): `Ok(Some(code))` once it has exited (collected), `Ok(None)` while it runs; `Err(Child)` once collected |
@@ -5700,13 +5704,12 @@ import ritzlib.result
 
 # /bin/echo's output through a pipe, or None if it could not run.
 fn echo_hi() -> Option<String>
-    var args: [2]StrView
-    args[0] = "echo"
-    args[1] = "hi"
     var out: Pipe = match pipe()
         Ok(p) => p
         Err(_) => return None
-    var cmd: Command = command("/bin/echo", span_from_ptr<StrView>(@args[0], 2))
+    var cmd: Command = Command.new("/bin/echo")
+    cmd.arg("hi")
+    cmd.current_dir("/")
     cmd.stdout_to(@out.write)
     var child: Child = match cmd.spawn()
         Ok(c) => c

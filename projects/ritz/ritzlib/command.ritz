@@ -5,13 +5,12 @@
 # and Harland, so a program like ritz-lsp that runs ritz1 per compile and
 # reads its output builds for both.
 #
-#     var args: [2]StrView
-#     args[0] = "/bin/echo"
-#     args[1] = "hi"
 #     match pipe()                                   # ritzlib.fd: Result<Pipe, Errno>
 #         Ok(p) =>
 #             var out: Pipe = p
-#             var cmd: Command = command("/bin/echo", span_from_ptr<StrView>(@args[0], 2))
+#             var cmd: Command = Command.new("/bin/echo")   # argv[0]
+#             cmd.arg("hi")                          # copied: need not outlive this
+#             cmd.current_dir("/")                   # optional: where the child starts
 #             cmd.stdout_to(@out.write)
 #             match cmd.spawn()                      # Result<Child, Errno>
 #                 Ok(c) =>
@@ -22,8 +21,10 @@
 #                     child.wait()                   # Result<i32, Errno>: Ok(0)
 #                 Err(e) => ...                      # NoEnt, BadF, ...
 #
-# `path` runs as given (no $PATH search: find_command below does that) with
-# argv `args`, args[0] being argv[0]. A stream nobody set
+# `path` runs as given (no $PATH search: find_command below does that).
+# command(path, args) borrows argv `args`, args[0] being argv[0], and
+# arg(text) appends a copy; Command.new(path) starts argv with `path`.
+# current_dir(dir) starts the child in `dir` (see the method). A stream nobody set
 # is the caller's own. The Fds handed in are borrowed: the caller still owns
 # and closes them, and should close its copy of an end it gave the child, or
 # the child's EOF (or the caller's) never arrives.
@@ -92,7 +93,7 @@ import ritzlib.option
 import ritzlib.result
 pub import ritzlib.errno
 import ritzlib.os.env
-import ritzlib.fs { access, mode_is_dir, stat }
+import ritzlib.fs { access, chdir, cwd, mode_is_dir, stat }
 import ritzlib.term { make_controlling_tty, new_session }
 import ritzlib.cap { CapHandle, SPAWN_SEEDS_MAX }
 import ritzlib.job { Job }
@@ -137,7 +138,10 @@ const SPAWN_BATCH: u32 = 2
 # A program to start: Command.spawn starts it, as often as asked.
 pub struct Command
     path: StrView
-    args: Span<StrView>
+    args: Span<StrView>        # the caller's, borrowed: argv[0] first
+    owned: Vec<String>         # arg()'s copies, after `args`
+    dir: Option<String>        # current_dir(); None: the caller's own
+    out_of_memory: bool        # an arg() copy was not kept: spawn is Err(NoMem)
     stdio: SpawnStdio
     caps: SpawnCaps            # seeded into the child before entry (Harland)
     job: u64                   # the packed JOB handle it starts in, 0: ours (Harland)
@@ -159,6 +163,9 @@ pub fn command(path: StrView, args: Span<StrView>) -> Command
     Command {
         path: path,
         args: args,
+        owned: vec_new<String>(),
+        dir: None,
+        out_of_memory: false,
         stdio: SpawnStdio { stdin: 0, stdout: 1, stderr: 2 },
         caps: spawn_caps_empty(),
         job: 0,
@@ -172,6 +179,30 @@ pub fn command(path: StrView, args: Span<StrView>) -> Command
 
 # Methods (S-IMPL-1): a Command is the subject of its setup and its spawn.
 impl Command
+    # A Command for `path` with argv[0] `path` and nothing after it until
+    # arg() adds it, and the caller's own stdin, stdout and stderr. `path`
+    # is borrowed, as command()'s is, and must outlive the spawn.
+    pub fn new(path: StrView) -> Command
+        var cmd: Command = command(path, span_empty<StrView>())
+        cmd.arg(path)
+        cmd
+
+    # Add `text` to the end of argv, after the args given to command(). The
+    # Command keeps its own copy, so `text` need not outlive the call.
+    pub fn arg(self: @&Command, text: StrView)
+        if not self.owned.push(string_from(text))
+            self.out_of_memory = true
+
+    # Start the child in directory `dir` instead of the caller's, which is
+    # left as it is. A relative program path is then found in `dir`. spawn is
+    # Err(NoEnt) for a missing `dir` and Err(NotDir) for one that is not a
+    # directory. Linux changes directory in the forked child; Harland starts
+    # a child in its parent's directory, so spawn changes the caller's for
+    # the moment of the spawn call and back (a Harland process is one
+    # thread: nothing else of the caller's runs meanwhile).
+    pub fn current_dir(self: @&Command, dir: StrView)
+        self.dir = Some(string_from(dir))
+
     # The child reads its stdin from `fd` (a pipe's read end, say).
     pub fn stdin_from(self: @&Command, fd: @Fd)
         self.stdio.stdin = fd.raw()
@@ -251,18 +282,60 @@ impl Command
     pub fn spawn(self: @Command) -> Result<Child, Errno>
         if self.stdio.stdin < 0 or self.stdio.stdout < 0 or self.stdio.stderr < 0
             return Err(Errno.BadF)
-        if names_a_dir(self.path)
+        if self.out_of_memory
+            return Err(Errno.NoMem)
+        let dir: Option<StrView> = match @self.dir
+            Some(d) => Some(d.as_view())
+            None => None
+        match dir
+            Some(d) => require_dir(d)?
+            None => pass
+        var path: String = program_in(self.path, dir)
+        if names_a_dir(path.as_view())
             return Err(Errno.Acces)
-        var argv: CStrVec = cstr_vec(self.args)
+        let views: Vec<StrView> = self.argv()?
+        var argv: CStrVec = cstr_vec(span_from_vec<StrView>(@views))
         if not argv.ok
             return Err(Errno.NoMem)
-        var path: String = String.from(self.path)
         let pathp: *u8 = path.as_ptr()
         if pathp == null
             return Err(Errno.NoMem)
         command_start(
-            pathp, @&argv, self.args.len, self.stdio, self.caps, self.job, self.exact_caps,
-            self.memory_limit_bytes, self.env, self.traced, self.batch, self.own_terminal)
+            pathp, @&argv, views.len, self.stdio, self.caps, self.job, self.exact_caps,
+            self.memory_limit_bytes, self.env, self.traced, self.batch, self.own_terminal, dir)
+
+    # The whole argv: the args given to command(), then arg()'s.
+    fn argv(self: @Command) -> Result<Vec<StrView>, Errno>
+        var views: Vec<StrView> = vec_new<StrView>()
+        for i in 0..self.args.len
+            if not views.push(self.args.get(i))
+                return Err(Errno.NoMem)
+        for i in 0..self.owned.len
+            if not views.push(self.owned[i].as_view())
+                return Err(Errno.NoMem)
+        Ok(views)
+
+# Ok when `dir` is a directory: Err(NotDir) when it is something else, and
+# stat's errno (NoEnt, Acces, ...) when it can't be looked at.
+fn require_dir(dir: StrView) -> Result<(), Errno>
+    let st = stat(dir)?
+    if not mode_is_dir(st.type_mode())
+        return Err(Errno.NotDir)
+    Ok(())
+
+# The program to run: `path`, or `dir/path` for a relative path when the
+# child starts in `dir`, so the checks before the spawn look where exec will.
+fn program_in(path: StrView, dir: Option<StrView>) -> String
+    match dir
+        Some(d) =>
+            if path.starts_with("/")
+                return String.from(path)
+            var joined: String = String.from(d)
+            if not d.ends_with("/")
+                joined.push('/')
+            joined.push_str(path)
+            joined
+        None => String.from(path)
 
 # Whether `path`, its symlinks followed as execve(2) follows them, is a
 # directory.
@@ -452,7 +525,8 @@ fn command_start(
     env: Option<Span<StrView>>,
     traced: bool,
     batch: bool,
-    own_terminal: bool
+    own_terminal: bool,
+    dir: Option<StrView>
 ) -> Result<Child, Errno>
     if traced
         return Err(Errno.NoSys)        # no debug stub on Linux
@@ -468,6 +542,12 @@ fn command_start(
         None => env_iter()
     var envp: CStrVec = cstr_vec(entries)
     if not envp.ok
+        return Err(Errno.NoMem)
+    # The directory's NUL-terminated copy is made before the fork: the child
+    # only calls chdir(2) on it.
+    var dir_c: String = String.from(dir.unwrap_or(""))
+    let dirp: *u8 = dir_c.as_ptr()
+    if dirp == null
         return Err(Errno.NoMem)
     let pid: i32 = sys_fork()
     if pid < 0
@@ -486,6 +566,9 @@ fn command_start(
             sys_dup2(stdio.stderr, 2)
         if own_terminal
             if new_session().is_err() or make_controlling_tty(@fd_stdin()).is_err()
+                sys_exit(127)
+        if dir.is_some()
+            if sys_chdir(dirp) < 0
                 sys_exit(127)
         sys_execve(path, argv.ptrs.as_ptr(), envp.ptrs.as_ptr())
         sys_exit(127)
@@ -602,7 +685,8 @@ fn command_start(
     env: Option<Span<StrView>>,
     traced: bool,
     batch: bool,
-    own_terminal: bool
+    own_terminal: bool,
+    dir: Option<StrView>
 ) -> Result<Child, Errno>
     if memory_limit_bytes > 0 or own_terminal
         return Err(Errno.NoSys)        # no setrlimit or TIOCSCTTY on Harland
@@ -629,10 +713,34 @@ fn command_start(
         stdio: stdio, caps: caps, job: job, envc: envc, flags: flags, envp: envp
     }
     let call: i64 = if traced then SYS_SPAWN_TRACED else SYS_SPAWN_IO
+    let home: Option<String> = enter_dir(dir)?
     let rc: i64 = syscall4(call, path as i64, argv.ptrs.as_ptr() as i64, argc, @rec as i64)
+    leave_dir(home)
     if rc < 0
         return Err(errno_from_raw(rc as i32))
     Ok(Child { pid: rc as i32, waited: false })
+
+# Change to `dir`, if there is one, for a spawn: Some(the directory to come
+# back to). A Harland child starts in its parent's directory.
+[[target_os = "harland"]]
+fn enter_dir(dir: Option<StrView>) -> Result<Option<String>, Errno>
+    match dir
+        Some(d) =>
+            let home: String = cwd()?
+            chdir(d)?
+            Ok(Some(home))
+        None => Ok(None)
+
+# Back to the directory enter_dir left. It held the process a moment ago;
+# whatever removed it since, the spawn's own result is the one to report.
+[[target_os = "harland"]]
+fn leave_dir(home: Option<String>)
+    match home
+        Some(h) =>
+            match chdir(h.as_view())
+                Ok(_) => pass
+                Err(_) => pass
+        None => pass
 
 # Harland's wait(pid): the exit code, which a fault or a kill already makes
 # 128 + n.

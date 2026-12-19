@@ -1,0 +1,245 @@
+# Steven's can_use_tool requests as the room's cards, and the room's
+# answers as Steven's control responses.
+#
+# With --permission-prompt-tool stdio, Steven asks before a call that needs
+# a human (a write outside its workspace, a settings rule that asks) and
+# puts each AskUserQuestion to its caller the same way. The room sees what
+# the Linux agent shows: an approval card or a question card, with the lamp
+# waiting. An approval allows the call with its own input; an answer allows
+# the question with the answers. A refusal, a card nobody answers in time
+# and a room that closes all deny: nothing but an answer allows. Only an
+# approval settles an approval card, and only an answer a question card.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.json { Json, JsonMember, json_parse }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.events {
+    approval_expired, approval_request, char_prefix, new_card_id, question_expired,
+    question_request, thinking, thinking_waiting,
+}
+
+# The tool Steven asks a question through.
+const ASK_TOOL: StrView = "AskUserQuestion"
+
+# How much of a Bash command a card shows: the Linux agent's cut.
+const COMMAND_SUMMARY_CHARS: i64 = 120
+
+const MS_PER_S: i64 = 1000
+
+# How long an approval card waits for the room ($ADELE_APPROVAL_TIMEOUT_S),
+# and the most it may be set to: the Linux agent's.
+const APPROVAL_DEFAULT_S: i64 = 300
+const APPROVAL_MAX_S: i64 = 1800
+
+# How long a question waits: the Linux agent's.
+pub const QUESTION_LIMIT_MS: i64 = 1800000
+
+# How long an approval card waits, from $ADELE_APPROVAL_TIMEOUT_S `value`:
+# whole seconds from 1 to APPROVAL_MAX_S; unset or anything else is
+# APPROVAL_DEFAULT_S.
+pub fn approval_limit_ms(value: Option<StrView>) -> i64
+    let seconds: i64 = match value
+        Some(text) => text.trim().parse_i64().unwrap_or(APPROVAL_DEFAULT_S)
+        None => APPROVAL_DEFAULT_S
+    if seconds < 1
+        return APPROVAL_DEFAULT_S * MS_PER_S
+    if seconds > APPROVAL_MAX_S
+        return APPROVAL_MAX_S * MS_PER_S
+    seconds * MS_PER_S
+
+# What a card asks the room.
+pub enum AskKind
+    Approval                    # may this call run?
+    Question                    # AskUserQuestion's questions
+
+# A request Steven is blocked on until the room answers it.
+pub struct Pending
+    kind: AskKind
+    card: String                # the room's tool_use_id
+    request: String             # Steven's request_id
+    tool: String
+    input: Json                 # the call's input, which an allow gives back
+    since: Instant
+    limit_ms: i64               # how long the room has to answer
+
+# A request, and the frames that put it to the room.
+pub struct Asked
+    pending: Pending
+    frames: Vec<String>
+
+# How a card ended: the stdin line for Steven, with its newline, and the
+# frames for the room.
+pub struct Settled
+    line: String
+    frames: Vec<String>
+
+# The room's answer to a card.
+pub enum Reply
+    Approved(String, bool)      # tool_approval_answer: the card, approved
+    Answered(String, Json)      # user_question_answer: the card, its answers
+
+# `line` from Steven's stdout as a card for the room, from the agent
+# `peer_id`. An approval waits `approval_ms`, a question `question_ms`.
+# None for any line that is not a can_use_tool control request.
+pub fn asked_of(
+    line: StrView, peer_id: StrView, approval_ms: i64, question_ms: i64
+) -> Option<Asked>
+    let value: Json = match json_parse(line)
+        Ok(v) => v
+        Err(_) => return None
+    if not value.string_field("type").unwrap_or("").eq("control_request")
+        return None
+    let request: @Json = match value.get_field("request")
+        Some(r) => r
+        None => return None
+    if not request.string_field("subtype").unwrap_or("").eq("can_use_tool")
+        return None
+    let tool: StrView = request.string_field("tool_name").unwrap_or("")
+    let input: Json = match request.get_field("input")
+        Some(given) => given.clone()
+        None => Json.Object(vec_new<JsonMember>())
+    let card: String = new_card_id()
+    var frames: Vec<String> = vec_new<String>()
+    let question: bool = tool.eq(ASK_TOOL)
+    if question
+        let questions: Json = match input.get_field("questions")
+            Some(list) => list.clone()
+            None => Json.Array(vec_new<Json>())
+        frames.push(question_request(card.as_view(), peer_id, questions))
+        frames.push(thinking_waiting("waiting_for_user", card.as_view()))
+    else
+        let summary: StrView = summary_of(tool, @input)
+        frames.push(approval_request(card.as_view(), tool, peer_id, summary))
+        frames.push(thinking_waiting("waiting_for_approval", card.as_view()))
+    let pending: Pending = Pending {
+        kind: if question then AskKind.Question else AskKind.Approval,
+        card: card,
+        request: string_from(value.string_field("request_id").unwrap_or("")),
+        tool: string_from(tool),
+        input: input,
+        since: Instant.now(),
+        limit_ms: if question then question_ms else approval_ms,
+    }
+    Some(Asked { pending: pending, frames: frames })
+
+# The card's one-line summary of a call, as the Linux agent gives it: a
+# Bash command, else the file or path it names; empty for none.
+fn summary_of(tool: StrView, input: @Json) -> StrView
+    if tool.eq("Bash")
+        return char_prefix(input.string_field("command").unwrap_or(""), COMMAND_SUMMARY_CHARS)
+    match input.string_field("file_path")
+        Some(path) => path
+        None => input.string_field("path").unwrap_or("")
+
+# A room frame as an answer to a card; None for any other frame, or one
+# that names no card.
+pub fn reply_of(value: @Json) -> Option<Reply>
+    let kind: StrView = value.string_field("type").unwrap_or("")
+    let card: StrView = match value.string_field("tool_use_id")
+        Some(id) => id
+        None => return None
+    if kind.eq("tool_approval_answer")
+        let approved: bool = match value.get_field("approved")
+            Some(flag) => flag.get_bool().unwrap_or(false)
+            None => false
+        return Some(Reply.Approved(string_from(card), approved))
+    if kind.eq("user_question_answer")
+        let answers: Json = match value.get_field("answers")
+            Some(given) => given.clone()
+            None => Json.Object(vec_new<JsonMember>())
+        return Some(Reply.Answered(string_from(card), answers))
+    None
+
+impl Pending
+    fn is_question(self: @Pending) -> bool
+        match self.kind
+            AskKind.Question => true
+            AskKind.Approval => false
+
+    # What `reply` does to this card: None when it answers another card,
+    # or is the wrong kind of answer for this one.
+    pub fn settle(self: @Pending, reply: @Reply) -> Option<Settled>
+        match *reply
+            Approved(card, approved) =>
+                if self.is_question() or not card.eq(self.card.as_view())
+                    return None
+                if not approved
+                    let tool: StrView = self.tool.as_view()
+                    var why: String = string_new()
+                    format_into(@&why, "Destructive tool denied by user: {tool}")
+                    return Some(denied(self.refusal(why.as_view())))
+                Some(resumed(allow_line(self.request.as_view(), self.input.clone())))
+            Answered(card, answers) =>
+                if not self.is_question() or not card.eq(self.card.as_view())
+                    return None
+                if answers.object_len() == 0
+                    return Some(denied(self.refusal("No answer provided for question")))
+                var updated: Json = Json.Object(vec_new<JsonMember>())
+                let questions: Json = match self.input.get_field("questions")
+                    Some(list) => list.clone()
+                    None => Json.Array(vec_new<Json>())
+                put(@&updated, "questions", questions)
+                put(@&updated, "answers", answers.clone())
+                Some(resumed(allow_line(self.request.as_view(), updated)))
+
+    # True once the room has had its time to answer.
+    pub fn expired(self: @Pending) -> bool
+        self.since.elapsed().as_millis() >= self.limit_ms
+
+    # The card nobody answered: denied, and closed in every tab.
+    pub fn expire(self: @Pending) -> Settled
+        let seconds: i64 = self.limit_ms / MS_PER_S
+        var why: String = string_new()
+        var frames: Vec<String> = vec_new<String>()
+        if self.is_question()
+            format_into(@&why, "User did not answer within timeout ({seconds}s)")
+            frames.push(question_expired(self.card.as_view()))
+        else
+            let tool: StrView = self.tool.as_view()
+            format_into(@&why, "No approver answered within the approval timeout ")
+            format_into(@&why, "({seconds}s, ADELE_APPROVAL_TIMEOUT_S), so destructive tool {tool} ")
+            format_into(@&why, "was denied. Nobody answered the request; do not retry it in a loop.")
+            frames.push(approval_expired(self.card.as_view()))
+        Settled { line: self.refusal(why.as_view()), frames: frames }
+
+    # The deny for this request, saying `why`.
+    pub fn refusal(self: @Pending, why: StrView) -> String
+        var body: Json = Json.Object(vec_new<JsonMember>())
+        put(@&body, "behavior", Json.Str(string_from("deny")))
+        put(@&body, "message", Json.Str(string_from(why)))
+        response_line(self.request.as_view(), body)
+
+# A deny, with nothing more for the room: what the Linux agent sends.
+fn denied(line: String) -> Settled
+    Settled { line: line, frames: vec_new<String>() }
+
+fn resumed(line: String) -> Settled
+    var frames: Vec<String> = vec_new<String>()
+    frames.push(thinking("resumed"))
+    Settled { line: line, frames: frames }
+
+fn allow_line(request: StrView, input: Json) -> String
+    var body: Json = Json.Object(vec_new<JsonMember>())
+    put(@&body, "behavior", Json.Str(string_from("allow")))
+    put(@&body, "updatedInput", input)
+    response_line(request, body)
+
+# Claude Code's control_response to `request`, carrying `body`, as a line.
+fn response_line(request: StrView, body: Json) -> String
+    var response: Json = Json.Object(vec_new<JsonMember>())
+    put(@&response, "subtype", Json.Str(string_from("success")))
+    put(@&response, "request_id", Json.Str(string_from(request)))
+    put(@&response, "response", body)
+    var line: Json = Json.Object(vec_new<JsonMember>())
+    put(@&line, "type", Json.Str(string_from("control_response")))
+    put(@&line, "response", response)
+    var out: String = line.to_string()
+    out.push('\n')
+    out
+
+fn put(object: @&Json, key: StrView, value: Json)
+    if not object.set_field(key, value)
+        unreachable("built as an object")
