@@ -55,8 +55,13 @@ DELETED = [
 # Free fns that shadowed Socket's methods; the methods stay.
 DELETED_FREE = ["set_reuseaddr", "set_reuseport", "set_nodelay"]
 
-# Only net.ritz itself calls these, so they are not API.
-NET_PRIVATE = ["sys_socket", "sys_listen", "sys_shutdown", "sys_epoll_create1"]
+# Only net.ritz itself calls these, so they are not API: Socket and Epoll are.
+NET_PRIVATE = [
+    "sys_socket", "sys_listen", "sys_shutdown", "sys_epoll_create1",
+    "sys_bind", "sys_accept", "sys_accept4", "sys_connect", "sys_sendto",
+    "sys_recvfrom", "sys_setsockopt", "sys_getsockopt", "sys_getsockname",
+    "sys_epoll_ctl", "sys_epoll_wait",
+]
 
 SKIP_PARTS = {"build", ".git", "node_modules", "__pycache__", "out"}
 
@@ -111,11 +116,11 @@ def test_net_signature(sig):
     assert m.group(0).strip() == sig
 
 
-@pytest.mark.parametrize("name", NET_PRIVATE)
-def test_net_only_shim_is_private(name):
+def test_net_only_shims_are_private():
+    """One test over the names: tools/tools_budget.toml caps the case count."""
     fns = {n: is_pub for is_pub, n, _, _ in _top_fns(NET)}
-    assert name in fns, f"net.ritz has no fn {name}"
-    assert not fns[name], f"{name} is only used by net.ritz; it should not be pub"
+    assert [name for name in NET_PRIVATE if name not in fns] == []
+    assert [name for name in NET_PRIVATE if fns[name]] == []
 
 
 BLOCKING_FS_SIGNATURES = [
