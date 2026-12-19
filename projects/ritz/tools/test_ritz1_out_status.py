@@ -4,6 +4,7 @@
 shape whatever the parameter is called.  See its docstring for the rule.
 """
 
+import re
 import sys
 from pathlib import Path
 
@@ -19,6 +20,9 @@ from ritz1_out_status import (  # noqa: E402
     scan_source,
     scan_tree,
 )
+from standard_report import scan_tree as standard_scan  # noqa: E402
+
+RITZ1_SRC = Path(__file__).resolve().parent.parent / "ritz1" / "src"
 
 
 def _sites(src: str) -> list[str]:
@@ -288,25 +292,38 @@ def test_leaves_the_bool_shapes(case):
     assert _bool_sites(BOOL_CLEAN[case]) == []
 
 
-@pytest.mark.unit
-def test_ritz1_has_no_integer_returning_predicate():
-    """DONE WHEN of #5046: predicates return bool, generated files included."""
-    assert scan_bool_tree() == []
+def _register_counter_pointers() -> list[str]:
+    """`@s.fcx.reg_counter` sites: a builder takes the emitter and calls
+    next_reg(s), never a pointer to FnCtx's counter (#6796)."""
+    takes = re.compile(r"@\s*s\.fcx\.reg_counter\b")
+    return [
+        f"{p.name}:{n}"
+        for p in sorted(RITZ1_SRC.glob("*.ritz"))
+        for n, line in enumerate(p.read_text().splitlines(), 1)
+        if takes.search(line)
+    ]
+
+
+def _emitter_ir_out_params() -> list[str]:
+    """emitter_ir's builders return their register, no `*T` out-param (#6796)."""
+    found = standard_scan([RITZ1_SRC / "emitter_ir.ritz"])
+    return [f"{s.path}:{s.line} {s.fn}: {s.detail}" for s in found if s.key == "out-param"]
+
+
+# One row per DONE WHEN, each a scan of ritz1/src that must find nothing.
+RITZ1_RULES = {
+    "#5046 predicates return bool (S-BOOL-2)": scan_bool_tree,
+    "#4991 no `-> i32`/bool + out-param helper (S-RESULT-3)": scan_tree,
+    "#5047 no `-1` sentinel return (S-RESULT-1)": scan_sentinel_tree,
+    "#6796 no pointer to the register counter leaves FnCtx": _register_counter_pointers,
+    "#6796 emitter_ir has no out-param": _emitter_ir_out_params,
+}
 
 
 @pytest.mark.unit
-def test_ritz1_has_no_status_out_param_helper():
-    """DONE WHEN of #4991: 0 in ritz1/src, generated files included."""
-    sites = scan_tree()
-    assert sites == [], (
-        f"{len(sites)} `-> i32`/bool + out-param helper(s) in ritz1/src; return "
-        "Option/Result or a struct of the results (S-RESULT-3):\n  " + "\n  ".join(sites))
-
-
-@pytest.mark.unit
-def test_ritz1_has_no_sentinel_return():
-    """DONE WHEN of #5047: 0 `-1` sentinel-returning fns in ritz1/src, generated included."""
-    sites = scan_sentinel_tree()
-    assert sites == [], (
-        f"{len(sites)} `-1` sentinel-returning fn(s) in ritz1/src; return "
-        "Option/Result or an enum (S-RESULT-1):\n  " + "\n  ".join(sites))
+def test_ritz1_has_no_c_result_shape():
+    """Every row of RITZ1_RULES finds no site in ritz1/src, generated files included."""
+    failures = {rule: sites for rule, scan in RITZ1_RULES.items() if (sites := scan())}
+    assert failures == {}, "\n".join(
+        f"{rule}: {len(sites)} site(s)\n  " + "\n  ".join(sites)
+        for rule, sites in failures.items())
