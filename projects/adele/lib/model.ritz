@@ -4,10 +4,12 @@
 # zero timeout (poll, then one read) so the room loop can service the socket
 # between lines. Harland pipes have no O_NONBLOCK; poll is the wait both
 # targets share. The access token is not part of the child's environment.
+# The end of stderr is kept, so when Steven exits the room is told why.
 import ritzlib.command { Child, command, find_command }
 import ritzlib.fd { Fd, Pipe, pipe }
 import ritzlib.fs { is_dir, is_file, read_file }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
 import ritzlib.os.env { env_get, env_iter }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
@@ -19,12 +21,76 @@ import lib.error { RunError, steven_err }
 
 const TOKEN_LINE: StrView = "CLAUDE_CODE_OAUTH_TOKEN="
 
+# Steven's own config directory when $STEVEN_CONFIG_DIR is unset, where
+# Indium keeps account.env (steven's lib/account.ritz DEFAULT_CONFIG).
+const STEVEN_CONFIG: StrView = "/home/harland/.steven"
+
+# The Harland account's home, for a child started without HOME.
+const DEFAULT_HOME: StrView = "/home/harland"
+
+# How much of stderr is kept, and how many of its last lines a report gives.
+const TAIL_BYTES: i64 = 2048
+const TAIL_LINES: i64 = 4
+
+# The end of a child's stderr: at most TAIL_BYTES, cut at a line start.
+pub struct ExitTail
+    text: String
+
+impl ExitTail
+    pub fn new() -> ExitTail
+        ExitTail { text: string_new() }
+
+    # Append `bytes`, then drop whole lines from the front past TAIL_BYTES.
+    pub fn push(self: @&ExitTail, bytes: [u8])
+        for b in bytes
+            self.text.push(b)
+        if self.text.len() <= TAIL_BYTES
+            return
+        let view: StrView = self.text.as_view()
+        let over: StrView = view.skip(view.len - TAIL_BYTES)
+        let nl: i64 = over.find_byte('\n')
+        let kept: StrView = if nl < over.len then over.skip(nl + 1) else over
+        self.text = string_from(kept)
+
+    # The last TAIL_LINES lines that are not blank, oldest first.
+    fn last_lines(self: @ExitTail) -> String
+        var lines: Vec<StrView> = vec_new<StrView>()
+        var rest: StrView = self.text.as_view()
+        while rest.len != 0
+            let nl: i64 = rest.find_byte('\n')
+            let line: StrView = rest.take(nl).trim()
+            if line.len != 0
+                lines.push(line)
+            rest = if nl < rest.len then rest.skip(nl + 1) else rest.skip(rest.len)
+        var out: String = string_new()
+        let first: i64 = if lines.len > TAIL_LINES then lines.len - TAIL_LINES else 0
+        for i in first..lines.len
+            if i > first
+                out.push('\n')
+            out.push_str(lines[i])
+        out
+
+# Why Steven exited, for the room and the log: its status, when it was
+# collected, and the last lines of its stderr. The caller redacts it.
+pub fn exit_report(status: Option<i32>, tail: @ExitTail) -> String
+    var out: String = string_from("steven exited")
+    match status
+        Some(code) => format_into(@&out, " with status {code}")
+        None => pass
+    let lines: String = tail.last_lines()
+    if lines.len() != 0
+        out.push_str(":\n")
+        out.push_str(lines.as_view())
+    out
+
 # The child and the parent's pipe ends.
 pub struct Model
     child: Child
     to_child: Fd
     from_child: Fd
     err_child: Fd
+    tail: ExitTail
+    status: Option<i32>
 
 impl Drop for Model
     fn drop(self: @&Model)
@@ -97,6 +163,8 @@ pub fn model_start(bin: StrView, scripted: StrView, env: Span<StrView>) -> Resul
         to_child: inbound.write,
         from_child: outbound.read,
         err_child: errors.read,
+        tail: ExitTail.new(),
+        status: None,
     })
 
 # Write one stream-json line, including its newline.
@@ -114,9 +182,9 @@ pub fn model_read(self: @&Model, buf: [u8]) -> Result<Option<i64>, RunError>
                 TimedRead.TimedOut => Ok(None)
         Err(_) => Err(steven_err("steven's output could not be read"))
 
-# Discard whatever stderr has queued, so a full pipe cannot stall steven.
-# A missing or closed stderr is the same as an empty one: the next stdout
-# read is what reports that steven is gone.
+# Read whatever stderr has queued into the tail, so a full pipe cannot
+# stall steven. A missing or closed stderr is the same as an empty one: the
+# next stdout read is what reports that steven is gone.
 pub fn model_drain(self: @&Model)
     var buf: [1024]u8
     loop
@@ -126,22 +194,35 @@ pub fn model_drain(self: @&Model)
                     TimedRead.Read(n) =>
                         if n == 0
                             return
+                        self.tail.push(span_from_ptr<u8>(@buf[0], n))
                     TimedRead.TimedOut => return
             Err(_) => return
 
-# True once steven has exited.
+# True once steven has exited. Its status is kept for the report.
 pub fn model_exited(self: @&Model) -> bool
+    if self.status.is_some()
+        return true
     match self.child.try_wait()
         Ok(status) =>
-            match status
-                Some(_) => true
-                None => false
+            self.status = status
+            status.is_some()
         Err(_) => true
 
-# The child's environment: the caller's, without Adele credentials, plus the
-# workspace defaults steven needs when the shell did not set them.
+# Stop steven if it still runs, and say why it is gone.
+pub fn model_report(self: @&Model) -> String
+    if not model_exited(self)
+        self.child.stop()
+    model_drain(self)
+    exit_report(self.status, @self.tail)
+
+# The child's environment: this process's, filtered by `child_env_of`.
 pub fn child_env(token: StrView, bearer: StrView) -> Vec<String>
-    let parent: Span<StrView> = env_iter()
+    child_env_of(env_iter(), token, bearer)
+
+# `parent` without Adele credentials, plus what steven needs when the shell
+# did not set it: HOME, and HOME as the workspace, so the files it is asked
+# to edit are inside it. Steven finds its own config.
+pub fn child_env_of(parent: Span<StrView>, token: StrView, bearer: StrView) -> Vec<String>
     var out: Vec<String> = vec_new<String>()
     var i: i64 = 0
     while i < parent.len
@@ -149,8 +230,9 @@ pub fn child_env(token: StrView, bearer: StrView) -> Vec<String>
         if keep_entry(entry, token, bearer)
             out.push(string_from(entry))
         i += 1
-    ensure(@&out, "STEVEN_WORKSPACE", "/tmp")
-    ensure(@&out, "STEVEN_CONFIG_DIR", "/tmp")
+    ensure(@&out, "HOME", DEFAULT_HOME)
+    let home: String = string_from(env_value(@out, "HOME").unwrap_or(DEFAULT_HOME))
+    ensure(@&out, "STEVEN_WORKSPACE", home.as_view())
     if is_dir("/usr/share/steven")
         ensure(@&out, "STEVEN_SHARE_DIR", "/usr/share/steven")
     out
@@ -171,21 +253,25 @@ fn keep_entry(entry: StrView, token: StrView, bearer: StrView) -> bool
     true
 
 fn ensure(out: @&Vec<String>, key: StrView, value: StrView)
-    var i: i64 = 0
-    while i < out.len
-        if out[i].as_view().starts_with(key) and out[i].as_view().skip(key.len).starts_with("=")
-            return
-        i += 1
+    match env_value(out, key)
+        Some(_) => return
+        None => pass
     var line: String = string_from(key)
     line.push('=')
     line.push_str(value)
     out.push(line)
 
+# The value of `key` in `env`, or None when `env` has no such entry.
+pub fn env_value(env: @Vec<String>, key: StrView) -> Option<StrView>
+    for i in 0..env.len
+        let line: StrView = env[i].as_view()
+        if line.starts_with(key) and line.skip(key.len).starts_with("=")
+            return Some(line.skip(key.len + 1))
+    None
+
 # The bearer in the account file, or empty when there is none to redact.
 pub fn load_bearer() -> String
     let path: String = account_path()
-    if path.len() == 0
-        return string_new()
     let text: String = match read_file(path.as_view())
         Ok(t) => t
         Err(_) => return string_new()
@@ -197,16 +283,14 @@ fn account_path() -> String
             if path.len != 0
                 return string_from(path)
         None => pass
-    match env_get("STEVEN_CONFIG_DIR")
-        Some(dir) =>
-            if dir.len == 0
-                return string_new()
-            var out: String = string_from(dir)
-            if not dir.ends_with("/")
-                out.push('/')
-            out.push_str("account.env")
-            out
-        None => string_new()
+    let dir: StrView = match env_get("STEVEN_CONFIG_DIR")
+        Some(path) => if path.len == 0 then STEVEN_CONFIG else path
+        None => STEVEN_CONFIG
+    var out: String = string_from(dir)
+    if not dir.ends_with("/")
+        out.push('/')
+    out.push_str("account.env")
+    out
 
 fn bearer_line(text: StrView) -> String
     var rest: StrView = text

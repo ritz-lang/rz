@@ -1,9 +1,11 @@
 # The shipped `adele agent` against a local TLS peer and steven --scripted.
 #
-# A known chat sentence goes in. That sentence is Steven's user turn. The
-# assistant text comes back on the same socket. A supplied token is the
-# socket credential. A login mints a 365-day host token. Neither secret is
-# printed, and a second listener receives nothing.
+# The agent joins as a Claude peer. Another agent's chat that does not ask
+# Claude is not a turn; a human's chat is Steven's user turn, flag or not, and the room sees the
+# lamp, the tool call and the answer, in that order. A Steven that dies is
+# reported with its status and stderr, and the next turn is still answered.
+# A supplied token is the socket credential. A login mints a 365-day host
+# token. Neither secret is printed, and a second listener receives nothing.
 import ritzlib.command { Child, Command, command, find_command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, Pipe, TryRead, pipe }
@@ -19,30 +21,53 @@ import ritzlib.testlib { sandbox_path }
 import ritzlib.time { sleep_ms }
 
 const SENTENCE: StrView = "The harbour bell rings at noon."
+const IGNORED: StrView = "Another agent did not ask Claude this."
 const REPLY: StrView = "The bell was heard."
 const TOKEN: StrView = "adele-token-sentinel"
 const BEARER: StrView = "anthropic-bearer-sentinel"
 const MINTED: StrView = "aht_minted_for_test"
 const SHORT: StrView = "short-lived-test-token"
 const ROOM: StrView = "adele-steven-harland"
-const REPLIES: StrView = "[\"{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"The bell was heard.\\\"}],\\\"stop_reason\\\":\\\"end_turn\\\"}\"]"
+const NOTE: StrView = "the bell rang\n"
+
+# How the agent is run: with a supplied token, by logging in, or with a
+# Steven that dies in the first of two turns.
+enum Mode
+    Token
+    Login
+    Dying
 
 [[test]]
 fn test_agent_supplied_token_delivers_the_chat() -> i32
-    run_agent(false)
+    run_agent(Mode.Token)
 
 [[test]]
 fn test_agent_login_asks_for_a_year() -> i32
-    run_agent(true)
+    run_agent(Mode.Login)
+
+[[test]]
+fn test_agent_reports_a_dead_steven_and_answers_the_next_turn() -> i32
+    run_agent(Mode.Dying)
 
 [[test_helper]]
-fn run_agent(login: bool) -> i32
+fn run_agent(mode: Mode) -> i32
+    let login: bool = match mode
+        Mode.Login => true
+        Mode.Token => false
+        Mode.Dying => false
+    let dying: bool = match mode
+        Mode.Dying => true
+        Mode.Token => false
+        Mode.Login => false
     let adele: String = built_bin("adele", "adele")
     let steven: String = built_bin("steven", "steven")
     if adele.len() == 0 or steven.len() == 0
         assert false, "adele and steven were built"
         return 0
-    let suffix: StrView = if login then "login" else "token"
+    let suffix: StrView = match mode
+        Mode.Token => "token"
+        Mode.Login => "login"
+        Mode.Dying => "dying"
     let room_dir: String = sandbox_path("adele", suffix)
     let trap_dir: String = sandbox_path("adeletrap", suffix)
     defer remove_dir_all(room_dir.as_view())
@@ -62,7 +87,13 @@ fn run_agent(login: bool) -> i32
     let requests: String = path_join(room_dir.as_view(), "requests.log")
     let code_path: String = path_join(room_dir.as_view(), "code")
     let state_path: String = path_join(room_dir.as_view(), "state")
-    match write_file(replies.as_view(), REPLIES)
+    let note: String = path_join(room_dir.as_view(), "note.txt")
+    match write_file(note.as_view(), NOTE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the note was written"
+            return 0
+    match write_file(replies.as_view(), replies_for(note.as_view()).as_view())
         Ok(_) => pass
         Err(_) =>
             assert false, "the scripted replies were written"
@@ -77,13 +108,14 @@ fn run_agent(login: bool) -> i32
             return 0
     let script: String = peer_script()
     let python: String = python_bin()
-    var trap: Running = match spawn_peer(python.as_view(), script.as_view(), "trap", trap_dir.as_view(), "")
+    var trap: Running = match spawn_peer(python.as_view(), script.as_view(), "trap", trap_dir.as_view(), "", 1)
         Ok(proc) => proc
         Err(_) =>
             assert false, "the trap peer started"
             return 0
     defer trap.cleanup()
-    var room: Running = match spawn_peer(python.as_view(), script.as_view(), "room", room_dir.as_view(), SENTENCE)
+    let turns: i64 = if dying then 2 else 1
+    var room: Running = match spawn_peer(python.as_view(), script.as_view(), "room", room_dir.as_view(), SENTENCE, turns)
         Ok(proc) => proc
         Err(_) =>
             assert false, "the room peer started"
@@ -95,7 +127,11 @@ fn run_agent(login: bool) -> i32
         return 0
     let server: String = server_url(port.as_view())
     var extra: Vec<String> = vec_new<String>()
-    push_kv(@&extra, "STEVEN_BIN", steven.as_view())
+    if dying
+        push_kv(@&extra, "STEVEN_BIN", dying_script().as_view())
+        push_kv(@&extra, "REAL_STEVEN", steven.as_view())
+    else
+        push_kv(@&extra, "STEVEN_BIN", steven.as_view())
     push_kv(@&extra, "STEVEN_SCRIPTED", replies.as_view())
     push_kv(@&extra, "STEVEN_REQUEST_LOG", requests.as_view())
     push_kv(@&extra, "STEVEN_ACCOUNT", account.as_view())
@@ -159,6 +195,7 @@ fn run_agent(login: bool) -> i32
     assert not log.as_view().contains("token="), "the logged join has no query"
     assert log.as_view().contains("adele: heard The harbour bell rings at noon."), "the chat sentence was heard"
     assert log.as_view().contains("adele: replied The bell was heard."), "the assistant text was delivered"
+    assert not log.as_view().contains(IGNORED), "an agent chat not asking Claude was not heard"
     assert log.as_view().contains("adele: steven turn: The harbour bell rings at noon."), "steven received that sentence"
     assert_clean(log.as_view())
     let ws: String = read_file(path_join(room_dir.as_view(), "ws_target").as_view()).unwrap_or(string_new())
@@ -168,16 +205,25 @@ fn run_agent(login: bool) -> i32
     let trap_hit: String = read_file(path_join(trap_dir.as_view(), "trap_hit").as_view()).unwrap_or(string_new())
     assert ws.as_view().contains("/ws/adele-steven-harland/"), "the socket path names the room"
     assert ws.as_view().contains("token="), "the socket query carries a token"
-    assert ws.as_view().contains("peer_type=steven"), "the peer type is steven"
-    assert message.as_view().eq(REPLY), "the room message is the assistant text"
-    assert frames.as_view().contains(REPLY), "the reply frame carries the assistant text"
+    assert ws.as_view().contains("peer_type=claude"), "the agent joins as a Claude peer"
+    assert message.as_view().eq(REPLY), "the room's final response is the assistant text"
+    assert_turn_order(frames.as_view())
     assert_clean(frames.as_view())
     assert asked.as_view().contains(SENTENCE), "steven's request carries the sentence"
+    assert not asked.as_view().contains(IGNORED), "steven never saw the agent chat not asking Claude"
     assert not asked.as_view().contains(TOKEN), "steven's request has no access token"
     assert not asked.as_view().contains(BEARER), "steven's request has no bearer"
     assert not asked.as_view().contains(MINTED), "steven's request has no host token"
     assert not asked.as_view().contains(SHORT), "steven's request has no short token"
     assert trap_hit.len() == 0, "a second host received nothing"
+    if dying
+        assert frames.as_view().contains("\"status\": \"error\""), "the room is told steven failed"
+        assert frames.as_view().contains("steven exited with status 3"), "the room is told the exit status"
+        assert frames.as_view().contains("cannot read the account file"), "the room is told steven's last words"
+        assert log.as_view().contains("adele: steven exited with status 3"), "the log names the exit status"
+        assert log.as_view().contains("cannot read the account file"), "the log carries steven's stderr"
+    else
+        assert not frames.as_view().contains("\"status\": \"error\""), "a live steven reports no error"
     if login
         let mint: String = read_file(path_join(room_dir.as_view(), "mint_body").as_view()).unwrap_or(string_new())
         assert mint.as_view().contains("\"days\":365"), "the login asks for a 365-day token"
@@ -191,6 +237,27 @@ fn run_agent(login: bool) -> i32
         assert not ws.as_view().contains(MINTED), "a supplied token is not replaced"
         assert not log.as_view().contains("open this URL"), "a supplied token skips login"
     0
+
+# The lamp, the call, its result, the answer, the lamp out: in that order,
+# in the last turn the frames hold.
+[[test_helper]]
+fn assert_turn_order(frames: StrView)
+    let lit: i64 = frames.rfind("\"type\": \"claude_thinking\", \"status\": \"started\"")
+    let called: i64 = frames.rfind("\"status\": \"executing\"")
+    let done: i64 = frames.rfind("\"status\": \"complete\", \"result\"")
+    let answered: i64 = frames.rfind("\"partial\": false")
+    let out: i64 = frames.rfind("\"type\": \"claude_thinking\", \"status\": \"complete\"")
+    assert lit < frames.len, "the lamp was lit"
+    assert called < frames.len, "the tool call was shown"
+    assert done < frames.len, "the tool result was shown"
+    assert answered < frames.len, "the final answer was sent"
+    assert out < frames.len, "the lamp went out"
+    assert lit < called, "the lamp before the call"
+    assert called < done, "the call before its result"
+    assert done < answered, "the result before the answer"
+    assert answered < out, "the answer before the lamp goes out"
+    assert frames.contains("\"name\": \"Read\""), "the call names its tool"
+    assert frames.contains("the bell rang"), "the result carries the tool's output"
 
 [[test_helper]]
 fn assert_clean(text: StrView)
@@ -340,7 +407,7 @@ fn read_ready(fd: @Fd, buf: [u8]) -> Result<i64, Errno>
                 WouldBlock => Ok(0)
         Err(e) => Err(e)
 
-fn spawn_peer(python: StrView, script: StrView, role: StrView, dir: StrView, sentence: StrView) -> Result<Running, Errno>
+fn spawn_peer(python: StrView, script: StrView, role: StrView, dir: StrView, sentence: StrView, turns: i64) -> Result<Running, Errno>
     var arg_bin: String = string_from(python)
     var arg_script: String = string_from(script)
     var arg_role: String = string_from("--role")
@@ -353,7 +420,10 @@ fn spawn_peer(python: StrView, script: StrView, role: StrView, dir: StrView, sen
     var arg_minted_v: String = string_from(MINTED)
     var arg_short: String = string_from("--short")
     var arg_short_v: String = string_from(SHORT)
-    var argv: [12]StrView
+    var arg_turns: String = string_from("--turns")
+    var arg_turns_v: String = string_new()
+    format_into(@&arg_turns_v, "{turns}")
+    var argv: [14]StrView
     argv[0] = arg_bin.as_view()
     argv[1] = arg_script.as_view()
     argv[2] = arg_role.as_view()
@@ -366,6 +436,8 @@ fn spawn_peer(python: StrView, script: StrView, role: StrView, dir: StrView, sen
     argv[9] = arg_minted_v.as_view()
     argv[10] = arg_short.as_view()
     argv[11] = arg_short_v.as_view()
+    argv[12] = arg_turns.as_view()
+    argv[13] = arg_turns_v.as_view()
     start_child(python, @argv, None)
 
 fn wait_text(path: StrView, limit_ms: i64) -> String
@@ -446,6 +518,18 @@ fn peer_script() -> String
     if is_file("tools/tls_peer.py")
         return string_from("tools/tls_peer.py")
     string_from("projects/adele/tools/tls_peer.py")
+
+fn dying_script() -> String
+    if is_file("tools/dying_steven.sh")
+        return string_from("tools/dying_steven.sh")
+    string_from("projects/adele/tools/dying_steven.sh")
+
+# Steven's scripted replies: a Read of `note`, then the answer.
+fn replies_for(note: StrView) -> String
+    var out: String = string_from("[\"{\\\"content\\\":[{\\\"type\\\":\\\"tool_use\\\",\\\"id\\\":\\\"toolu_1\\\",\\\"name\\\":\\\"Read\\\",\\\"input\\\":{\\\"file_path\\\":\\\"")
+    out.push_str(note)
+    out.push_str("\\\"}}],\\\"stop_reason\\\":\\\"tool_use\\\"}\",\"{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"The bell was heard.\\\"}],\\\"stop_reason\\\":\\\"end_turn\\\"}\"]")
+    out
 
 fn python_bin() -> String
     match find_command("python3")

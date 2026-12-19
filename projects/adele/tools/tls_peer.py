@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 # A TLS 1.3 peer for `adele agent`.
 #
-# `--role room` answers the host-token exchange and one room websocket.
+# `--role room` answers the host-token exchange and one room websocket: an
+# agent peer's chat that does not ask Claude (`--ignored`), then `--turns`
+# human chats of `--sentence` (the first with no askClaude flag at all), each
+# sent once the Claude lamp for the one before is out.
 # `--role trap` records any TCP connection and speaks nothing else: the
 # agent is never given this port, so a hit is a request to a second host.
 # `--bridge PORT` splices stdin and stdout onto 127.0.0.1:PORT, which is
@@ -21,6 +24,7 @@ import time
 
 GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 SENTENCE = "The harbour bell rings at noon."
+IGNORED = "Another agent did not ask Claude this."
 REPLY = "The bell was heard."
 MINTED = "aht_minted_for_test"
 SHORT = "short-lived-test-token"
@@ -170,22 +174,34 @@ def take_frames(buf):
     return frames, buf[i:]
 
 
-def chat_message(payload):
+def frame_json(payload):
     try:
         value = json.loads(payload.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError):
         return None
     if not isinstance(value, dict):
         return None
-    if value.get("type") != "chat":
-        return None
-    message = value.get("message")
-    if isinstance(message, str):
-        return message
-    return None
+    return value
 
 
-def do_websocket(conn, head, target, directory, sentence):
+def chat_frame(sentence, ask, sender_type="user", sender_id="browser-1"):
+    value = {
+        "type": "chat",
+        "message": sentence,
+        "sender": "Browser",
+        "sender_type": sender_type,
+        "from": sender_id,
+    }
+    if ask is not None:
+        value["askClaude"] = ask
+    return server_frame(1, json.dumps(value).encode("utf-8"))
+
+
+def lamp_out(value):
+    return value.get("type") == "claude_thinking" and value.get("status") in ("complete", "error")
+
+
+def do_websocket(conn, head, target, directory, sentence, ignored, turns):
     write_file(os.path.join(directory, "ws_target"), target)
     key = header(head, "sec-websocket-key")
     accept = accept_value(key)
@@ -197,15 +213,9 @@ def do_websocket(conn, head, target, directory, sentence):
         "\r\n" % accept
     )
     conn.sendall(preface.encode("ascii"))
-    body = json.dumps({
-        "type": "chat",
-        "message": sentence,
-        "sender": "Browser",
-        "sender_type": "user",
-        "from": "browser-1",
-        "askClaude": True,
-    }).encode("utf-8")
-    conn.sendall(server_frame(1, body))
+    conn.sendall(chat_frame(ignored, False, "claude", "adele-linux"))
+    conn.sendall(chat_frame(sentence, None))
+    left = turns
     conn.settimeout(45)
     pending = b""
     frames_path = os.path.join(directory, "frames")
@@ -223,16 +233,23 @@ def do_websocket(conn, head, target, directory, sentence):
             append_file(frames_path, payload.decode("utf-8", "replace") + "\n")
             if opcode == 0x9:
                 conn.sendall(server_frame(0xA, payload))
-            if opcode == 0x1:
-                message = chat_message(payload)
-                if message is not None:
-                    write_file(message_path, message)
+            if opcode != 0x1:
+                continue
+            value = frame_json(payload)
+            if value is None:
+                continue
+            if value.get("type") == "claude_response" and value.get("partial") is False:
+                write_file(message_path, str(value.get("text")))
+            if lamp_out(value):
+                left -= 1
+                if left == 0:
                     conn.sendall(server_frame(0x8, b""))
                     return True
+                conn.sendall(chat_frame(sentence, True))
     return False
 
 
-def handle(conn, directory, sentence, minted, short):
+def handle(conn, directory, sentence, minted, short, ignored, turns):
     parsed = read_http(conn)
     if parsed is None:
         return False
@@ -245,7 +262,7 @@ def handle(conn, directory, sentence, minted, short):
     target = parts[1]
     path = target.split("?", 1)[0]
     if method == "GET" and path.startswith("/ws/"):
-        return do_websocket(conn, head, target, directory, sentence)
+        return do_websocket(conn, head, target, directory, sentence, ignored, turns)
     if method == "POST" and path.startswith("/oauth/token"):
         send_http(conn, 200, "OK",
                   '{"access_token":"%s","token_type":"Bearer"}' % short, "")
@@ -273,7 +290,7 @@ def listen(directory):
     return sock
 
 
-def serve_room(directory, sentence, minted, short, deadline_s):
+def serve_room(directory, sentence, minted, short, deadline_s, ignored, turns):
     cert, key = ensure_cert(directory)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -295,7 +312,7 @@ def serve_room(directory, sentence, minted, short, deadline_s):
                 raw.close()
                 continue
             try:
-                done = handle(tls, directory, sentence, minted, short)
+                done = handle(tls, directory, sentence, minted, short, ignored, turns)
             finally:
                 try:
                     tls.shutdown(socket.SHUT_RDWR)
@@ -368,7 +385,9 @@ def main():
     short = arg("--short", SHORT)
     raw_deadline = arg("--deadline", "")
     deadline_s = DEADLINE_S if raw_deadline == "" else int(raw_deadline)
-    serve_room(directory, sentence, minted, short, deadline_s)
+    ignored = arg("--ignored", IGNORED)
+    turns = int(arg("--turns", "1"))
+    serve_room(directory, sentence, minted, short, deadline_s, ignored, turns)
     return 0
 
 

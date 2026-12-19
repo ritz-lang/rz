@@ -2,18 +2,19 @@
 import ritzlib.errno { Errno }
 import ritzlib.fs { read_file }
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.json { Json, json_emit_string, json_parse }
+import ritzlib.instant { Instant }
+import ritzlib.json { json_emit_string }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get }
 import ritzlib.random { random_fill }
 import ritzlib.result { Result }
-import ritzlib.span { span_from_ptr, span_from_strview, span_from_vec }
+import ritzlib.span { Span, span_from_ptr, span_from_strview, span_from_vec }
 import ritzlib.string { String, string_from, string_from_bytes, string_new }
 import ritzlib.strview { StrView }
 
 import cryptosec.tls13_stream { Read, TlsError, TlsStream, Write }
 
-import lib.chat { Inbound, classify_frame, json_pong, room_chat }
+import lib.chat { Gate, Inbound, classify_frame, json_pong }
 import lib.cli { PEER_ID, PEER_TYPE }
 import lib.clock { SockClock }
 import lib.error { RunError, login_err, socket_err, steven_err }
@@ -23,23 +24,28 @@ import lib.frame {
 }
 import lib.httpio { HttpReply, Post, Upgrade, post_request, require_ok, upgrade }
 import lib.join { Dial, log_url, request_target }
+import lib.events { json_ping, thinking_error }
 import lib.model {
-    Model, child_env, env_views, load_bearer, model_drain, model_exited, model_read, model_start,
-    model_write, steven_binary,
+    Model, child_env, env_views, load_bearer, model_drain, model_exited, model_read, model_report,
+    model_start, model_write, steven_binary,
 }
 import lib.oauth {
     LoginWait, code_challenge, json_string_field, mint_body, new_state, new_verifier, prompt_login,
     read_paste, revoke_form, token_form,
 }
 import lib.redact { redact }
+import lib.turn { Said, Turn }
 
 # How long one quiet socket read waits, so Steven's pipe is serviced.
 # One second: long enough for one TLS record to finish, short enough that
 # Steven's pipe is read while the room is quiet.
 const SLICE_MS: i32 = 1000
 
-# How long one Steven turn may take.
+# How long Steven may be silent in a turn before it is given up on.
 const TURN_LIMIT_MS: i64 = 180000
+
+# The Linux agent's keep-alive interval.
+const PING_MS: i64 = 10000
 
 const OP_TEXT: u8 = 1
 const OP_PONG: u8 = 10
@@ -55,6 +61,12 @@ pub struct Room
     steven_bin: String
     scripted: String
     request_log: String
+    gate: Gate
+
+impl Room
+    # `text` with the room token and the bearer redacted, for a log or a frame.
+    fn scrub(self: @Room, text: StrView) -> String
+        redact(text, self.token.as_view(), self.bearer.as_view())
 
 impl Drop for Room
     fn drop(self: @&Room)
@@ -106,59 +118,171 @@ fn revoke_short<P: Post>(poster: @&P, host: StrView, short: StrView) -> Result<(
     text.secure_clear()
     Ok(())
 
-# Join the room on `conn` and answer chat until the server closes.
+# Join the room on `conn` and answer each chat the room's gate lets through
+# until the server closes. A Steven that exits is reported to the room, and
+# the next turn starts a new one.
 pub fn run_room<S: Read + Write + SockClock>(conn: @&TlsStream<S>, dial: @Dial, room: @Room, pending: Vec<u8>) -> Result<(), RunError>
     match conn.stream.set_read_timeout(SLICE_MS)
         Ok(_) => pass
         Err(_) => return Err(socket_err("the socket timeout could not be set"))
-    let entries: Vec<String> = child_env(room.token.as_view(), room.bearer.as_view())
-    var views: Vec<StrView> = vec_new<StrView>()
-    env_views(@entries, @&views)
-    var model: Model = model_start(room.steven_bin.as_view(), room.scripted.as_view(), span_from_vec<StrView>(@views))?
-    eprint("adele: steven running\n")
+    var speaker: Speaker = Speaker {
+        model: None,
+        turn: None,
+        asked: string_new(),
+        model_name: string_new(),
+        lines: Lines { pending: string_new() },
+        queue: vec_new<String>(),
+        heard: Instant.now(),
+        pinged: Instant.now(),
+    }
+    let _woke: bool = speaker.wake(room)
     let joined: String = log_url(dial, room.room.as_view(), room.peer_id.as_view())
     eprint("adele: joined {joined.as_view()}\n")
     var inbox: Inbox = Inbox { data: pending, off: 0 }
-    var lines: Lines = Lines { pending: string_new() }
-    var chat: String = string_new()
-    var busy: bool = false
-    var waited: i64 = 0
-    var asked: String = string_new()
     loop
-        model_drain(@&model)
+        send_all(conn, speaker.listen(room))?
         let open: bool = pull_socket(conn, @&inbox)?
-        match take_event(conn, @&inbox, room.peer_id.as_view())?
+        match take_event(conn, @&inbox, room.peer_id.as_view(), room.gate)?
             Event.Closed =>
-                if busy
+                if speaker.busy()
                     return Err(steven_err("the room closed before steven answered"))
                 return Ok(())
-            Event.Chat(text) =>
-                if chat.len() == 0 and not busy
-                    chat = text
+            Event.Chat(text) => speaker.queue.push(text)
             Event.None => pass
-        if not open and not busy and chat.len() == 0
+        if not open and not speaker.busy() and speaker.queue.len == 0
             return Ok(())
-        let produced: bool = pull_model(@&model, @&lines)?
-        match next_result(@&lines)
-            Some(answer) =>
-                if busy
-                    deliver(conn, room, asked.as_view(), answer.as_view())?
-                    busy = false
-                    waited = 0
+        if not speaker.busy() and speaker.queue.len != 0
+            let asked: String = speaker.queue.remove(0)
+            send_all(conn, speaker.begin(room, asked))?
+        match speaker.keep_alive()
+            Some(ping) => send_text(conn, ping.as_view())?
             None => pass
-        if not busy and chat.len() != 0
-            let line: String = user_line(chat.as_view())
-            model_write(@&model, line.as_view())?
-            asked = string_from(chat.as_view())
-            chat = string_new()
-            busy = true
-            waited = 0
-        if busy and not produced
-            waited += SLICE_MS as i64
-            if waited > TURN_LIMIT_MS
-                return Err(steven_err("steven did not answer"))
-        if model_exited(@&model) and busy
-            return Err(steven_err("steven exited before it answered"))
+
+fn send_all<S: Read + Write>(conn: @&TlsStream<S>, frames: Vec<String>) -> Result<(), RunError>
+    for i in 0..frames.len
+        send_text(conn, frames[i].as_view())?
+    Ok(())
+
+# Steven, the turn it is answering, and the chats waiting behind it. Each
+# step returns the frames the room is to be sent, already redacted.
+struct Speaker
+    model: Option<Model>
+    turn: Option<Turn>
+    asked: String
+    model_name: String
+    lines: Lines
+    queue: Vec<String>
+    heard: Instant           # Steven's last output, or the turn's start
+    pinged: Instant
+
+impl Speaker
+    fn busy(self: @Speaker) -> bool
+        self.turn.is_some()
+
+    # Start Steven if none is running. False, logged, when it cannot start.
+    fn wake(self: @&Speaker, room: @Room) -> bool
+        if self.model.is_some()
+            return true
+        let entries: Vec<String> = child_env(room.token.as_view(), room.bearer.as_view())
+        var views: Vec<StrView> = vec_new<StrView>()
+        env_views(@entries, @&views)
+        let env: Span<StrView> = span_from_vec<StrView>(@views)
+        match model_start(room.steven_bin.as_view(), room.scripted.as_view(), env)
+            Ok(model) =>
+                self.model = Some(model)
+                self.lines.pending = string_new()
+                eprint("adele: steven running\n")
+                true
+            Err(err) =>
+                eprint("adele: {err.text()}\n")
+                false
+
+    # Light the lamp and give Steven the chat `asked`.
+    fn begin(self: @&Speaker, room: @Room, asked: String) -> Vec<String>
+        let heard: String = room.scrub(asked.as_view())
+        eprint("adele: heard {heard.as_view()}\n")
+        let turn: Turn = Turn.new(self.model_name.as_view())
+        var out: Vec<String> = vec_new<String>()
+        out.push(turn.opening())
+        if not self.wake(room)
+            out.push(thinking_error("steven did not start"))
+            return out
+        let line: String = user_line(asked.as_view())
+        let written: bool = match @&self.model
+            Some(model) => model_write(model, line.as_view()).is_ok()
+            None => false
+        self.turn = Some(turn)
+        self.asked = asked
+        self.heard = Instant.now()
+        if not written
+            out.push(self.lost(room))
+        out
+
+    # What Steven said since the last call, as frames; and the error frame
+    # for a Steven that has exited or gone quiet past TURN_LIMIT_MS.
+    fn listen(self: @&Speaker, room: @Room) -> Vec<String>
+        var ended: bool = false
+        match @&self.model
+            Some(model) =>
+                model_drain(model)
+                let pulled: Pulled = pull_model(model, @&self.lines)
+                if pulled.any
+                    self.heard = Instant.now()
+                ended = pulled.ended or model_exited(model)
+            None => return vec_new<String>()
+        var out: Vec<String> = self.speak_lines(room)
+        if ended
+            out.push(self.lost(room))
+        else if self.busy() and self.heard.elapsed().as_millis() > TURN_LIMIT_MS
+            eprint("adele: steven did not answer\n")
+            self.model = None
+            self.turn = None
+            out.push(thinking_error("steven did not answer"))
+        out
+
+    fn speak_lines(self: @&Speaker, room: @Room) -> Vec<String>
+        var out: Vec<String> = vec_new<String>()
+        loop
+            let line: String = match take_line(@&self.lines)
+                Some(l) => l
+                None => return out
+            let said: Said = match @&self.turn
+                Some(turn) => turn.hear(line.as_view())
+                None => continue
+            for i in 0..said.frames.len
+                out.push(room.scrub(said.frames[i].as_view()))
+            if said.finished
+                self.close_turn(room)
+
+    fn close_turn(self: @&Speaker, room: @Room)
+        match @&self.turn
+            Some(turn) =>
+                self.model_name = string_from(turn.model())
+                let spoken: String = room.scrub(turn.answer())
+                eprint("adele: replied {spoken.as_view()}\n")
+            None => return
+        self.turn = None
+        let log: StrView = room.request_log.as_view()
+        note_turn(log, self.asked.as_view(), room.token.as_view(), room.bearer.as_view())
+
+    # Steven is gone: log why, end its turn, and give the room the error
+    # frame. The next chat starts a new Steven.
+    fn lost(self: @&Speaker, room: @Room) -> String
+        let report: String = match @&self.model
+            Some(model) => model_report(model)
+            None => string_from("steven exited")
+        self.model = None
+        self.turn = None
+        let shown: String = room.scrub(report.as_view())
+        eprint("adele: {shown.as_view()}\n")
+        thinking_error(shown.as_view())
+
+    # A JSON ping every PING_MS, as the Linux agent sends.
+    fn keep_alive(self: @&Speaker) -> Option<String>
+        if self.pinged.elapsed().as_millis() < PING_MS
+            return None
+        self.pinged = Instant.now()
+        Some(json_ping())
 
 # A token supplied in the environment, or empty when the operator must log in.
 pub fn supplied_token() -> Result<String, RunError>
@@ -208,16 +332,6 @@ struct Inbox
 struct Lines
     pending: String
 
-fn deliver<S: Read + Write>(conn: @&TlsStream<S>, room: @Room, asked: StrView, answer: StrView) -> Result<(), RunError>
-    let heard: String = redact(asked, room.token.as_view(), room.bearer.as_view())
-    let spoken: String = redact(answer, room.token.as_view(), room.bearer.as_view())
-    eprint("adele: heard {heard.as_view()}\n")
-    let frame: String = room_chat(spoken.as_view())
-    send_text(conn, frame.as_view())?
-    eprint("adele: replied {spoken.as_view()}\n")
-    note_turn(room.request_log.as_view(), asked, room.token.as_view(), room.bearer.as_view())
-    Ok(())
-
 fn note_turn(path: StrView, sentence: StrView, token: StrView, bearer: StrView)
     if path.len == 0 or sentence.len == 0
         return
@@ -240,28 +354,6 @@ fn user_line(text: StrView) -> String
     let _s: bool = buf.push_span(span_from_strview("}}\n"))
     string_from_bytes(span_from_vec<u8>(@buf))
 
-fn next_result(lines: @&Lines) -> Option<String>
-    loop
-        match take_line(lines)
-            Some(line) =>
-                match assistant_text(line.as_view())
-                    Some(text) => return Some(text)
-                    None => pass
-            None => return None
-
-fn assistant_text(line: StrView) -> Option<String>
-    let value: Json = match json_parse(line)
-        Ok(v) => v
-        Err(_) => return None
-    match value.string_field("type")
-        Some(kind) =>
-            if not kind.eq("result")
-                return None
-        None => return None
-    match value.string_field("result")
-        Some(text) => Some(string_from(text))
-        None => None
-
 fn take_line(lines: @&Lines) -> Option<String>
     let view: StrView = lines.pending.as_view()
     let nl: i64 = view.find_byte('\n')
@@ -272,20 +364,27 @@ fn take_line(lines: @&Lines) -> Option<String>
     lines.pending = rest
     Some(line)
 
-fn pull_model(model: @&Model, lines: @&Lines) -> Result<bool, RunError>
+# What one read of Steven's stdout gave: any bytes, and whether it ended.
+struct Pulled
+    any: bool
+    ended: bool
+
+# Everything Steven's stdout holds now. A failed read is its end.
+fn pull_model(model: @&Model, lines: @&Lines) -> Pulled
     var buf: [4096]u8
     var any: bool = false
     loop
-        match model_read(model, @buf)?
-            Some(n) =>
-                if n == 0
-                    return Ok(any)
-                var i: i64 = 0
-                while i < n
-                    lines.pending.push(buf[i])
-                    i += 1
-                any = true
-            None => return Ok(any)
+        match model_read(model, @buf)
+            Ok(got) =>
+                match got
+                    Some(n) =>
+                        if n == 0
+                            return Pulled { any: any, ended: true }
+                        for i in 0..n
+                            lines.pending.push(buf[i])
+                        any = true
+                    None => return Pulled { any: any, ended: false }
+            Err(_) => return Pulled { any: any, ended: true }
 
 fn pull_socket<S: Read + Write>(conn: @&TlsStream<S>, inbox: @&Inbox) -> Result<bool, RunError>
     var tmp: [4096]u8
@@ -312,7 +411,12 @@ fn quiet(e: TlsError) -> bool
                 _ => false
         _ => false
 
-fn take_event<S: Read + Write>(conn: @&TlsStream<S>, inbox: @&Inbox, self_id: StrView) -> Result<Event, RunError>
+fn take_event<S: Read + Write>(
+    conn: @&TlsStream<S>,
+    inbox: @&Inbox,
+    self_id: StrView,
+    gate: Gate
+) -> Result<Event, RunError>
     let pending: [u8] = span_from_ptr<u8>(inbox.data.as_ptr() + inbox.off, inbox.data.len - inbox.off)
     let parsed: Option<Frame> = match try_server_frame(pending)
         Ok(found) => found
@@ -333,13 +437,18 @@ fn take_event<S: Read + Write>(conn: @&TlsStream<S>, inbox: @&Inbox, self_id: St
         return Ok(Event.None)
     if is_text(frame.opcode) and frame.fin
         let text: String = payload_text(@frame)
-        return classify_event(conn, text.as_view(), self_id)
+        return classify_event(conn, text.as_view(), self_id, gate)
     if is_continuation(frame.opcode) or is_text(frame.opcode)
         return Err(socket_err("a split websocket message was refused"))
     Ok(Event.None)
 
-fn classify_event<S: Read + Write>(conn: @&TlsStream<S>, text: StrView, self_id: StrView) -> Result<Event, RunError>
-    match classify_frame(text, self_id)
+fn classify_event<S: Read + Write>(
+    conn: @&TlsStream<S>,
+    text: StrView,
+    self_id: StrView,
+    gate: Gate
+) -> Result<Event, RunError>
+    match classify_frame(text, self_id, gate)
         Inbound.Chat(msg) => Ok(Event.Chat(msg))
         Inbound.JsonPing =>
             let pong: String = json_pong()
@@ -367,7 +476,13 @@ pub fn join_target(room: @Room) -> String
     request_target(room.room.as_view(), room.peer_id.as_view(), room.peer_type.as_view(), room.peer_name.as_view(), room.token.as_view())
 
 # The room Steven will answer: a supplied token, or a 365-day host token.
-pub fn prepare_room<P: Post>(room_name: StrView, peer_name: StrView, dial: @Dial, poster: @&P) -> Result<Room, RunError>
+pub fn prepare_room<P: Post>(
+    room_name: StrView,
+    peer_name: StrView,
+    gate: Gate,
+    dial: @Dial,
+    poster: @&P
+) -> Result<Room, RunError>
     var supplied: String = supplied_token()?
     defer supplied.secure_clear()
     let wait: LoginWait = login_wait()
@@ -388,6 +503,7 @@ pub fn prepare_room<P: Post>(room_name: StrView, peer_name: StrView, dial: @Dial
         steven_bin: bin,
         scripted: scripted_path(),
         request_log: request_log_path(),
+        gate: gate,
     })
 
 # Upgrade `conn` with the room's token and answer chat until the server closes.

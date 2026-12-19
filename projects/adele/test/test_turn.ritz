@@ -1,0 +1,245 @@
+# A Steven turn, line by line, as the frames a Claude peer sends the room.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.events { RESULT_LIMIT, json_ping, result_payload, thinking_error }
+import lib.model { ExitTail, child_env_of, env_value, exit_report }
+import lib.turn { Said, Turn }
+
+const INIT: StrView = "{\"type\":\"system\",\"subtype\":\"init\",\"cwd\":\"/work\",\"session_id\":\"1\",\"model\":\"claude-haiku-5-5\",\"tools\":[\"Read\"]}"
+const CALL: StrView = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Let me look.\"},{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Read\",\"input\":{\"file_path\":\"/work/note.txt\"}}]},\"parent_tool_use_id\":null,\"session_id\":\"1\"}"
+const RESULT_OF: StrView = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"     1\\thello\\n\",\"is_error\":false}]},\"parent_tool_use_id\":null,\"session_id\":\"1\"}"
+const FAILED: StrView = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":[{\"type\":\"text\",\"text\":\"no such file\"}],\"is_error\":true}]},\"parent_tool_use_id\":null,\"session_id\":\"1\"}"
+const ANSWER: StrView = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"It says hello.\"}]},\"parent_tool_use_id\":null,\"session_id\":\"1\"}"
+const DONE: StrView = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":2,\"result\":\"It says hello.\",\"session_id\":\"1\"}"
+const TODO: StrView = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"TodoWrite\",\"input\":{\"todos\":[]}}]},\"parent_tool_use_id\":null,\"session_id\":\"1\"}"
+
+[[test]]
+fn test_turn_opens_with_the_thinking_lamp() -> i32
+    let turn: Turn = Turn.new("")
+    let open: Json = parsed(turn.opening().as_view())
+    assert field(@open, "type").eq("claude_thinking"), "the lamp frame"
+    assert field(@open, "status").eq("started"), "the lamp is lit"
+    0
+
+[[test]]
+fn test_turn_with_a_tool_call_says_tool_then_answer() -> i32
+    var turn: Turn = Turn.new("")
+    var frames: Vec<String> = vec_new<String>()
+    assert not hear_into(@&turn, INIT, @&frames), "init does not end the turn"
+    assert frames.len == 0, "init says nothing"
+    assert not hear_into(@&turn, CALL, @&frames), "a call does not end the turn"
+    assert not hear_into(@&turn, RESULT_OF, @&frames), "a tool result does not end the turn"
+    assert not hear_into(@&turn, ANSWER, @&frames), "text does not end the turn"
+    assert hear_into(@&turn, DONE, @&frames), "the result ends the turn"
+    assert frames.len == 6, "piece, call, result, piece, answer, lamp"
+
+    let piece: Json = parsed(frames[0].as_view())
+    assert field(@piece, "type").eq("claude_response"), "text streams as a response"
+    assert field(@piece, "text").eq("Let me look."), "the first piece"
+    assert flag(@piece, "partial"), "a piece is partial"
+    let turn_id: String = string_from(field(@piece, "turn_id"))
+    assert turn_id.len() == 32, "a turn id is 16 random bytes in hex"
+
+    let call: Json = parsed(frames[1].as_view())
+    assert field(@call, "type").eq("claude_tool_use"), "the call frame"
+    assert field(@call, "status").eq("executing"), "the call is executing"
+    let tool: @Json = member(@call, "tool")
+    assert field(tool, "name").eq("Read"), "the tool name"
+    assert field(tool, "id").eq("toolu_1"), "the tool id"
+    assert field(member(tool, "input"), "file_path").eq("/work/note.txt"), "the tool input"
+
+    let done: Json = parsed(frames[2].as_view())
+    assert field(@done, "type").eq("claude_tool_use"), "the result frame"
+    assert field(@done, "status").eq("complete"), "the call completed"
+    assert field(member(@done, "tool"), "id").eq("toolu_1"), "the same tool"
+    let result: @Json = member(@done, "result")
+    assert field(result, "text").eq("     1\thello\n"), "the result text"
+    assert number(result, "length") == 13, "the result length"
+    assert not flag(result, "truncated"), "a short result is whole"
+    assert not flag(result, "is_error"), "the call succeeded"
+
+    let last: Json = parsed(frames[4].as_view())
+    assert field(@last, "type").eq("claude_response"), "the answer frame"
+    assert not flag(@last, "partial"), "the answer is final"
+    assert field(@last, "text").eq("Let me look.It says hello."), "the answer is every piece"
+    assert field(@last, "turn_id").eq(turn_id.as_view()), "one turn id for the turn"
+    assert field(@last, "model").eq("claude-haiku-5-5"), "the model from init"
+    assert field(@last, "timestamp").len > 0, "the answer is stamped"
+    assert member(@last, "tool_uses").array_len() == 1, "the answer lists the call"
+    assert member(@last, "usage").is_null(), "steven reports no usage"
+    assert member(member(@last, "timing"), "response_time_ms").get_number().is_some(), "the turn is timed"
+
+    let lamp: Json = parsed(frames[5].as_view())
+    assert field(@lamp, "type").eq("claude_thinking"), "the lamp frame"
+    assert field(@lamp, "status").eq("complete"), "the lamp goes out"
+    assert turn.model().eq("claude-haiku-5-5"), "the turn keeps the model for the next"
+    0
+
+[[test]]
+fn test_turn_failed_tool_is_an_error_result() -> i32
+    var turn: Turn = Turn.new("claude-haiku-5-5")
+    var frames: Vec<String> = vec_new<String>()
+    let _c: bool = hear_into(@&turn, CALL, @&frames)
+    let _f: bool = hear_into(@&turn, FAILED, @&frames)
+    let done: Json = parsed(frames[2].as_view())
+    assert field(@done, "status").eq("error"), "a failed call is an error"
+    assert field(member(@done, "result"), "text").eq("no such file"), "block text is the result"
+    assert flag(member(@done, "result"), "is_error"), "the result is an error"
+    0
+
+[[test]]
+fn test_turn_todo_write_is_silent() -> i32
+    var turn: Turn = Turn.new("")
+    var frames: Vec<String> = vec_new<String>()
+    let _t: bool = hear_into(@&turn, TODO, @&frames)
+    assert frames.len == 0, "TodoWrite is not broadcast"
+    0
+
+[[test]]
+fn test_turn_answer_without_text_is_the_result() -> i32
+    var turn: Turn = Turn.new("")
+    var frames: Vec<String> = vec_new<String>()
+    assert hear_into(@&turn, DONE, @&frames), "the result ends the turn"
+    let last: Json = parsed(frames[0].as_view())
+    assert field(@last, "text").eq("It says hello."), "the result text is the answer"
+    0
+
+[[test]]
+fn test_turn_ignores_lines_that_are_not_json() -> i32
+    var turn: Turn = Turn.new("")
+    var frames: Vec<String> = vec_new<String>()
+    assert not hear_into(@&turn, "not json", @&frames), "noise does not end the turn"
+    assert frames.len == 0, "noise says nothing"
+    0
+
+[[test]]
+fn test_json_ping_is_the_keep_alive() -> i32
+    let ping: Json = parsed(json_ping().as_view())
+    assert field(@ping, "type").eq("ping"), "a JSON ping"
+    0
+
+[[test]]
+fn test_result_payload_is_bounded_on_a_character() -> i32
+    var long: String = string_new()
+    var i: i64 = 0
+    while i < RESULT_LIMIT + 10
+        long.push_str("é")
+        i += 1
+    let payload: Json = result_payload(long.as_view(), false)
+    assert flag(@payload, "truncated"), "a long result is cut"
+    assert number(@payload, "length") == RESULT_LIMIT + 10, "length counts characters"
+    let text: StrView = field(@payload, "text")
+    assert text.starts_with(long.as_view().take(RESULT_LIMIT * 2)), "the head is kept whole"
+    assert text.contains("[truncated 10 of 4010 chars]"), "the cut is marked"
+    0
+
+[[test]]
+fn test_exit_report_names_status_and_last_stderr() -> i32
+    var tail: ExitTail = ExitTail.new()
+    tail.push(span_of("one\ntwo\nthree\nfour\nfive\nsteven: cannot read the account file\n"))
+    let report: String = exit_report(Some(1), @tail)
+    assert report.as_view().starts_with("steven exited with status 1"), "the status"
+    assert report.as_view().contains("steven: cannot read the account file"), "the last line"
+    assert not report.as_view().contains("one"), "only the last lines"
+    let quiet: ExitTail = ExitTail.new()
+    let unknown: String = exit_report(None, @quiet)
+    assert unknown.as_view().eq("steven exited"), "no status and no stderr"
+    let frame: Json = parsed(thinking_error(report.as_view()).as_view())
+    assert field(@frame, "type").eq("claude_thinking"), "a lamp frame"
+    assert field(@frame, "status").eq("error"), "an error lamp"
+    assert field(@frame, "error").eq(report.as_view()), "carries the report"
+    0
+
+[[test]]
+fn test_exit_tail_keeps_a_bounded_tail() -> i32
+    var tail: ExitTail = ExitTail.new()
+    var i: i64 = 0
+    while i < 1000
+        tail.push(span_of("a line of stderr\n"))
+        i += 1
+    tail.push(span_of("the cause\n"))
+    let report: String = exit_report(Some(2), @tail)
+    assert report.as_view().ends_with("the cause"), "the newest line is kept"
+    assert report.len() < 1024, "the tail is bounded"
+    0
+
+[[test]]
+fn test_child_env_keeps_steven_config_and_sets_home() -> i32
+    var parent: [3]StrView
+    parent[0] = "PATH=/bin"
+    parent[1] = "ADELE_TOKEN=adele-token-sentinel"
+    parent[2] = "TERM=vt100"
+    let env: Vec<String> = child_env_of(span_from_ptr<StrView>(@parent[0], 3), "adele-token-sentinel", "")
+    assert env_value(@env, "HOME").unwrap_or("").eq("/home/harland"), "HOME is set when the caller had none"
+    assert env_value(@env, "STEVEN_CONFIG_DIR").is_none(), "steven finds its own account"
+    assert env_value(@env, "STEVEN_WORKSPACE").unwrap_or("").eq("/home/harland"), "the workspace is HOME, not /tmp"
+    assert env_value(@env, "ADELE_TOKEN").is_none(), "the room token stays out"
+    assert env_value(@env, "PATH").unwrap_or("").eq("/bin"), "the caller's entries pass"
+    var homed: [1]StrView
+    homed[0] = "HOME=/root"
+    let kept: Vec<String> = child_env_of(span_from_ptr<StrView>(@homed[0], 1), "", "")
+    assert env_value(@kept, "HOME").unwrap_or("").eq("/root"), "a caller's HOME is kept"
+    assert env_value(@kept, "STEVEN_WORKSPACE").unwrap_or("").eq("/root"), "the workspace is the caller's HOME"
+    var placed: [2]StrView
+    placed[0] = "HOME=/root"
+    placed[1] = "STEVEN_WORKSPACE=/src/rz"
+    let chosen: Vec<String> = child_env_of(span_from_ptr<StrView>(@placed[0], 2), "", "")
+    assert env_value(@chosen, "STEVEN_WORKSPACE").unwrap_or("").eq("/src/rz"), "a caller's workspace is kept"
+    0
+
+[[test_helper]]
+fn hear_into(turn: @&Turn, line: StrView, frames: @&Vec<String>) -> bool
+    let said: Said = turn.hear(line)
+    var i: i64 = 0
+    while i < said.frames.len
+        frames.push(string_from(said.frames[i].as_view()))
+        i += 1
+    said.finished
+
+[[test_helper]]
+fn parsed(text: StrView) -> Json
+    match json_parse(text)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "the frame is JSON"
+            Json.Null
+
+[[test_helper]]
+fn member(v: @Json, key: StrView) -> @Json
+    match v.get_field(key)
+        Some(m) => m
+        None =>
+            assert false, "the member is present"
+            v
+
+[[test_helper]]
+fn field(v: @Json, key: StrView) -> StrView
+    match v.string_field(key)
+        Some(s) => s
+        None =>
+            assert false, "the string field is present"
+            ""
+
+[[test_helper]]
+fn flag(v: @Json, key: StrView) -> bool
+    match member(v, key).get_bool()
+        Some(b) => b
+        None =>
+            assert false, "the field is a bool"
+            false
+
+[[test_helper]]
+fn number(v: @Json, key: StrView) -> i64
+    match member(v, key).get_number()
+        Some(n) => n
+        None =>
+            assert false, "the field is a number"
+            0
+
+fn span_of(text: StrView) -> [u8]
+    span_from_ptr<u8>(text.ptr, text.len)

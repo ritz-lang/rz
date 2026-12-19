@@ -1,17 +1,22 @@
-# Adele room chat frames, in and out.
+# The room frames the agent reads, and the JSON pong it answers a ping with.
 #
-# A browser message is `{"type":"chat","message":...}`. The assistant reply
-# goes back as the same kind of frame, which the server stores and broadcasts.
-# A JSON ping is answered with a JSON pong. Our own peer id, and another
-# agent, are not a user turn.
-import ritzlib.gvec { Vec, vec_new }
-import ritzlib.json { Json, json_emit_string, json_parse }
-import ritzlib.span { span_from_strview, span_from_vec }
-import ritzlib.string { String, string_from, string_from_bytes }
+# A room message is `{"type":"chat","message":...,"sender_type":...}`. A
+# human's chat is a turn whatever its `askClaude` says; an agent's or bot's
+# is a turn only when it asks Claude with the boolean true, which is what
+# keeps two agents from answering each other forever. Our own echo, the
+# server's notices and chats relayed from another room are never turns.
+# A JSON ping is answered with a JSON pong.
+import ritzlib.json { Json, json_parse }
+import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 
 const TYPE_CHAT: StrView = "chat"
 const TYPE_PING: StrView = "ping"
+
+# Which chats are turns: every human's, or only those that ask Claude.
+pub enum Gate
+    Everyone
+    AskOnly
 
 # What a text frame means for this agent.
 pub enum Inbound
@@ -19,11 +24,49 @@ pub enum Inbound
     JsonPing
     Ignore
 
-fn is_agent_sender(kind: StrView) -> bool
-    kind.eq("claude") or kind.eq("steven") or kind.eq("foreman") or kind.eq("orpheus")
+# Who sent a chat, by its `sender_type`; a chat without one is a human's.
+enum Sender
+    Human
+    Agent
+    Server
 
-# `payload` as a room event for the peer `self_id`. Malformed JSON is Ignore.
-pub fn classify_frame(payload: StrView, self_id: StrView) -> Inbound
+fn sender_of(value: @Json) -> Sender
+    let kind: StrView = match value.string_field("sender_type")
+        Some(text) => text
+        None => return Sender.Human
+    if kind.eq("system")
+        return Sender.Server
+    let agent: bool = kind.eq("claude") or kind.eq("agent") or kind.eq("bot") or
+        kind.eq("steven") or kind.eq("foreman") or kind.eq("orpheus")
+    if agent
+        return Sender.Agent
+    Sender.Human
+
+fn is_relayed(value: @Json) -> bool
+    match value.get_field("source_room_id")
+        Some(_) => true
+        None => false
+
+fn takes_turn(value: @Json, gate: Gate) -> bool
+    if is_relayed(value)
+        return false
+    let asked: bool = asks_claude(value)
+    match sender_of(value)
+        Sender.Server => false
+        Sender.Agent => asked
+        Sender.Human =>
+            match gate
+                Gate.Everyone => true
+                Gate.AskOnly => asked
+
+fn asks_claude(value: @Json) -> bool
+    match value.get_field("askClaude")
+        Some(flag) => flag.get_bool().unwrap_or(false)
+        None => false
+
+# `payload` as a room event for the peer `self_id` under `gate`. Malformed
+# JSON is Ignore.
+pub fn classify_frame(payload: StrView, self_id: StrView, gate: Gate) -> Inbound
     let value: Json = match json_parse(payload)
         Ok(v) => v
         Err(_) => return Inbound.Ignore
@@ -39,27 +82,14 @@ pub fn classify_frame(payload: StrView, self_id: StrView) -> Inbound
             if from_id.eq(self_id)
                 return Inbound.Ignore
         None => pass
-    match value.string_field("sender_type")
-        Some(sender) =>
-            if is_agent_sender(sender)
-                return Inbound.Ignore
-        None => pass
+    if not takes_turn(@value, gate)
+        return Inbound.Ignore
     match value.string_field("message")
         Some(text) =>
             if text.len == 0
                 return Inbound.Ignore
             Inbound.Chat(string_from(text))
         None => Inbound.Ignore
-
-# A room chat whose message is `text`. The caller owns the JSON text.
-pub fn room_chat(text: StrView) -> String
-    var buf: Vec<u8> = vec_new<u8>()
-    let opened: bool = buf.push_span(span_from_strview("{\"type\":\"chat\",\"message\":"))
-    json_emit_string(text, @&buf)
-    let closed: bool = buf.push('}')
-    if not opened or not closed
-        return string_from("{\"type\":\"chat\",\"message\":\"\"}")
-    string_from_bytes(span_from_vec<u8>(@buf))
 
 # The JSON pong a JSON ping is answered with.
 pub fn json_pong() -> String
