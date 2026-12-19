@@ -2233,9 +2233,10 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     boot run as two shards #6724, /bin/deckard cloning, fetching and
     pushing over ssh #6632, the developer image's svcd in the shell
     and desktop modes #6762, netd swapped live under traffic #6206, and
-    lx's L4 threads with a blocked pipe read on SVM #6770)."""
+    lx's L4 threads with a blocked pipe read on SVM #6770, and two rperf
+    servers each on an SR-IOV VF of its own #6215)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 75, names
+    assert len(names) == 76, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")

@@ -20,8 +20,11 @@ and every layer dispatched statically. Status: design, Indium Hardening epic (#6
   capability, each in a DMA domain of its own with an MSI-X vector of its own
   (`kernel/src/drivers/igb.ritz`, `sriov.ritz`; `DriverBoot.vf_count`). netd gives each VF
   its MAC, port VLAN, spoof checking and TX rate and enables it in the switch
-  (`nic/src/igb.ritz` `vf_set`); nothing drives a VF's queues yet (F4).
-  `tools/test_netd_svcd_boot.sh` with `NIC=igb` is its boot test.
+  (`nic/src/igb.ritz` `vf_set`). `tools/test_netd_svcd_boot.sh` with
+  `NIC=igb` is its boot test.
+- **Tier 3 (F4):** a process holding VF with ASSIGN asks netd for a VF and
+  runs the stack itself on it, with the VF's MAC and a DHCP address of its
+  own (section 2, "How a VF is handed out").
 - Measured: under KVM, Harland to Harland rperf moves about 3 GiB/s over a tap with vhost
   on bangerang. Under TCG, UDP echo through netd has a median of 315-439 µs (RING2_NET.md
   rollout). Section 6's results table has throughput and request/response latency for each
@@ -84,6 +87,38 @@ and `NetSvc` and `AppWake` in `system/src/netsvc.ritz`.
   server in turn. The queue server must see no other port's frame and make
   no system call between its first reply and the stop
   (`/sys/proc/<pid>/syscalls`, less its own reads of it).
+- **How a VF is handed out:** the kernel makes each VF a device of its
+  own: an IRQ object on the VF's vector, bound to the VF's DMA domain, and
+  its register window (VF BAR0; the MSI-X table in BAR3 stays the
+  kernel's). A process holding VF with ASSIGN (manifest `kind = "vf"`)
+  asks netd with `APP_VF` (libnet `net_vf`). netd calls `VfGrant` (0x80C,
+  ritzlib.driver `vf_grant`) with the PF's IRQ handle and a VF index; the
+  kernel grants the asker the VF's IRQ and register window, making it the
+  VF's owner, and refuses a VF that has one (netd tries the next). netd
+  gives the VF its MAC, spoof checking and its switch enables again
+  (`vf_set`) and replies EV_VF with the lease (`nic/src/igbvf.ritz`
+  `VfLease.write_to`: VF index, MAC, the two handles). The process maps the
+  registers, allocates its rings with DrvDmaAlloc on the VF's IRQ handle
+  (so they land in the VF's domain), and drives the VF's queue pair with
+  `IgbVfNic`. It links `system.netsvc`'s `NetSvc` over that queue and
+  serves its own sockets in the same thread: an exchange in its own memory
+  that a pass of the stack drains (`rperf/guest/vf.ritz`). netd is on the
+  control path only. The VF driver never resets the VF: on the 82576 a VF
+  reset clears the VF's switch enables, which only the PF sets, and there
+  is no PF mailbox yet. The owner's exit quiesces the VF (its causes
+  masked, `CTRL.RST`, its DMA out of the domain), and netd's exit tells
+  every VF owner to exit; a whole handover of the PF moves the grants to
+  the new netd.
+- **The test:** `projects/rperf/tools/test_vf_boot.sh` boots svcd with
+  netd on QEMU's `igb` and two `rperf -s --rr udp --vf -p 5201` servers.
+  Each takes a VF and a DHCP lease of its own from slirp; the host adds a
+  forward to each address on QEMU's monitor and measures each in turn.
+  The servers' addresses differ from each other and from netd's, and each
+  answers every request its client counted. netd's frame counters
+  (`/sys/net/eth0/rx_packets`, `tx_packets`) move by less than 1% of the
+  requests while a server runs: through netd every request would cost it
+  two frames, and the few that move are netd's own traffic (neighbour
+  discovery, ARP, broadcasts the switch copies to every pool).
 - **The load balancer** Aaron described is tier 3: a VF with its own MAC
   and IP, its own RX/TX queues and MSI-X vector, polled from an isolated core
   (F5). Ideally it makes no system calls at all in the steady state.
@@ -208,6 +243,13 @@ the exchanges per second after it. Release builds of the OS image and rperf.
   tap's link, not behind slirp. No CPU is isolated for the queue server
   yet (F5), so its busy poll can share a CPU with the server on netd, whose
   row then shows the scheduler's tick.
+- The tier 3 rows (`harland-linux-vf`, `harland-linux-vf-2`) come from one
+  boot of `tools/test_vf_boot.sh`: two servers, each on a VF of QEMU's
+  emulated 82576, through slirp, UDP request/response only. Each server
+  busy-polls its VF and no CPU is isolated for it yet (F5), so VF 0's run,
+  with VF 1's server polling beside it, shows the scheduler in its tail;
+  VF 1 runs after VF 0's server has stopped. Emulated igb is correctness
+  only; real numbers wait for a real SR-IOV NIC (IH-D6).
 - skronk-2 is an EC2 c8i.12xlarge shared with other build jobs, so its tails
   (p99, p99.9) carry their noise.
 
@@ -226,6 +268,8 @@ the exchanges per second after it. Release builds of the OS image and rperf.
 | Harland native ↔ lx guest | 2g | Harland native → lx guest | skronk (nested, tcg) | one guest: /bin/rperf and the Linux rperf under /bin/lx, through slirp (10.0.2.2) — correctness only | 0.02 | 2088 / 3844 / 6126 (462 pps) | fail: timed out |
 | Harland ↔ host Linux | 2 | host Linux → Harland | skronk (nested, kvm) | two-queue tap in a rootless netns, virtio-net mq + RSS + IOMMU: rperf on a queue pair of its own | — | — | 48 / 84 / 131 (19,175 pps) |
 | Harland ↔ host Linux | 1 | host Linux → Harland | skronk (nested, kvm) | two-queue tap in a rootless netns, virtio-net mq + RSS + IOMMU: rperf on netd, beside a busy-polling tier 2 server on an unisolated CPU | — | — | 10022 / 10146 / 10311 (99 pps) |
+| Harland ↔ host Linux | 3 | host Linux → Harland | skronk (nested, kvm) | QEMU user net (slirp), emulated igb (82576) SR-IOV + IOMMU: rperf with its own stack on VF 0, beside VF 1's busy-polling server on an unisolated CPU — correctness only | — | — | 115 / 10175 / 20354 (1,802 pps) |
+| Harland ↔ host Linux | 3 | host Linux → Harland | skronk (nested, kvm) | QEMU user net (slirp), emulated igb (82576) SR-IOV + IOMMU: rperf with its own stack on VF 1, once VF 0's server has stopped — correctness only | — | — | 108 / 351 / 551 (8,472 pps) |
 | Harland ↔ host Linux (tap bridge) | 1 | host Linux → Harland | bangerang (bare-metal, kvm) | tap bridge with vhost, virtio-net + IOMMU, no slirp | 5.34 | 55 / 87 / 234 (17,913 pps) | 36 / 45 / 161 (26,520 pps) |
 | Harland ↔ host Linux (tap bridge) | 1 | Harland → host Linux | bangerang (bare-metal, kvm) | tap bridge with vhost, virtio-net + IOMMU, no slirp | 5.50 | 56 / 121 / 314 (16,458 pps) | 32 / 49 / 164 (28,764 pps) |
 | Harland ↔ Harland (tap bridge) | 1 | Harland ↔ Harland | bangerang (bare-metal, kvm) | two guests on one tap bridge with vhost, virtio-net + IOMMU, no slirp | 0.05 | 255 / 395 / 1079 (3,736 pps) | 232 / 329 / 828 (4,214 pps) |

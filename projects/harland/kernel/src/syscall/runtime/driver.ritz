@@ -152,10 +152,12 @@ import drivers.virtio.common { vio_status_reset }
 import drivers.nic { NicReset, NicIrq }
 import drivers.e1000e { E1000eReset, e1000e_mask, e1000e_reset, e1000e_reset_name }
 import drivers.igb { IgbReset, igb_mask, igb_reset }
+import drivers.igb_vf { VfMmio, VfReset, igb_vf_mask, igb_vf_reset }
 import serial { StrView }
 import syscall.runtime.net { net_driver_quiesced, pml4_of }
 import net.ring { ring_seat_driver_is, ring_driver_gone }
 import syscall.runtime.queue { queue_revoke_owner, queue_revoke_device, queue_revoke_run }
+import syscall.runtime.vf { vf_revoke_owner, vf_revoke_device, vf_hand_over }
 
 const US_PER_MS: u64 = 1000
 # The largest fd a SOURCE_FD may name: an fd table has 256 entries.
@@ -807,6 +809,8 @@ pub fn drv_device_hand_over(from: u32, to: u32, to_pml4: u64, object_id: u64) ->
                 moved = moved + 1
             None => pass
     cap_irq_owner_move(object_id, from, to)
+    # The VFs `from` gave of the device are `to`'s to revoke from now on.
+    vf_hand_over(from, to, object_id)
     HandOver.Moved(moved)
 
 # Undo a handover's maps in `to_pml4`: `from`'s runs of `object_id` in
@@ -901,7 +905,7 @@ enum DeviceReset
 # device_status must read 0 (VIRTIO_RESET_TIMEOUT_US); an e1000e's part
 # reset must complete (e1000e_reset: the 82574L's CTRL.RST, or the I218's
 # PCH LPT sequence, after GIO_MASTER_EN read clear), and so must an igb's
-# CTRL.RST.
+# CTRL.RST, or one of its VFs' own.
 fn device_reset(reset: NicReset) -> DeviceReset
     match reset
         NicReset.Virtio(status_va) =>
@@ -917,16 +921,25 @@ fn device_reset(reset: NicReset) -> DeviceReset
             match ended
                 IgbReset.Done => DeviceReset.Done
                 _ => DeviceReset.Stuck(ended.name())
+        NicReset.IgbVf(regs) =>
+            var vf = VfMmio { base: regs }
+            let vf_ended: VfReset = igb_vf_reset(@&vf)
+            match vf_ended
+                VfReset.Done => DeviceReset.Done
+                VfReset.Stuck => DeviceReset.Stuck(vf_ended.name())
 
 # Quiet the device's own causes, before its interrupt is masked: an
-# e1000e's IMC all ones (E1000E.md "Kernel side"), an igb's EIMC and IMC,
-# so its MSI goes off with nothing latched to raise. A virtio device has
+# e1000e's IMC all ones (E1000E.md "Kernel side"), an igb's EIMC and IMC
+# (a VF's own EIMC), so its MSI goes off with nothing latched to raise. A virtio device has
 # no such register.
 fn device_quiet(reset: NicReset)
     match reset
         NicReset.Virtio(_) => pass
         NicReset.E1000e(regs, _) => e1000e_mask(regs)
         NicReset.Igb(regs) => igb_mask(regs)
+        NicReset.IgbVf(regs) =>
+            var vf = VfMmio { base: regs }
+            igb_vf_mask(@&vf)
 
 # Mask the device's interrupt while it has no owner: its MSI-X entries, or
 # (no per-vector masking) its MSI enable off in config space.
@@ -936,8 +949,8 @@ fn irq_quiet(irq: NicIrq)
         NicIrq.Msi(m) => msi_off(m)
 
 # Stop device `dev`, whose IRQ owner `pid` (page table `pml4`, 0 for none)
-# is dying or has let go of it: take back any queue pair it lent of the
-# device (queue_revoke_device), quiet its causes (device_quiet), mask its
+# is dying or has let go of it: take back any queue pair and VF it lent of
+# the device (queue_revoke_device, vf_revoke_device), quiet its causes (device_quiet), mask its
 # interrupt (irq_quiet), reset it and read the reset back (device_reset),
 # then take each of `pid`'s DMA runs of the
 # device out of its domain and wait for the IOTLB. A run is left for
@@ -951,6 +964,7 @@ fn irq_quiet(irq: NicIrq)
 # device is fit for a new owner (D9: netd's restart).
 fn quiesce_device(pid: u32, pml4: u64, dev: DrvDevice) -> bool
     queue_revoke_device(pid, dev.object_id)
+    vf_revoke_device(pid, dev.object_id)
     device_quiet(dev.reset)
     irq_quiet(dev.irq)
     let reset: DeviceReset = device_reset(dev.reset)
@@ -999,37 +1013,41 @@ fn driver_gone(pid: u32)
 # Process `pid` is exiting (sys_exit_impl, on the kernel PML4, before its
 # shm objects are retired, its capability table freed and `pml4` torn
 # down): take back every queue pair it lent (queue_revoke_owner), so no
-# other process maps its frames; quiesce every recorded device it owns the
-# IRQ of, then, if there
-# was one, driver_gone: the link snapshot is invalidated (NetInfo is NoDev)
-# and the frame object's registration (and the kernel seat's) goes.
+# other process maps its frames, and every VF it gave (vf_revoke_owner);
+# quiesce every recorded device it owns the IRQ of, then, if one was the
+# ring NIC rather than a VF it was given, driver_gone: the link snapshot is
+# invalidated (NetInfo is NoDev) and the frame object's registration (and
+# the kernel seat's) goes.
 # cap_retire_held_shm then retires the frame object and latches DRIVER_GONE
 # on the consumer. A pid that owns no recorded device changes nothing.
 pub fn driver_quiesce(pid: u32, pml4: u64)
     queue_revoke_owner(pid)
-    var owned: bool = false
+    vf_revoke_owner(pid)
+    var owned_nic: bool = false
     var i: i32 = 0
     while i < DRV_DEVICE_MAX
         if drv_devices[i].in_use and cap_irq_owner(drv_devices[i].object_id) == pid
             let clean: bool = quiesce_device(pid, pml4, drv_devices[i])
             drv_devices[i].fit = drv_devices[i].fit and clean
-            owned = true
+            owned_nic = owned_nic or not drv_devices[i].reset.is_vf()
         i = i + 1
-    if owned
+    if owned_nic
         driver_gone(pid)
 
 # Process `pid` dropped its last IRQ handle for `object_id` (cap/table.ritz
 # cap_last_handle_dropped, while it is still the recorded owner): the device
 # is quiesced as on its death, the process's runs of it leave the domain
-# (they stay mapped, and its exit frees the confirmed ones once), and the
-# snapshot goes. Nothing for an object with no device record.
+# (they stay mapped, and its exit frees the confirmed ones once), and,
+# unless the device is a VF, the snapshot goes. Nothing for an object with
+# no device record.
 pub fn driver_quiesce_object(pid: u32, object_id: u64)
     let slot: i32 = drv_device_slot(object_id)
     if slot < 0 or cap_irq_owner(object_id) != pid
         return
     let clean: bool = quiesce_device(pid, pml4_of(pid), drv_devices[slot])
     drv_devices[slot].fit = drv_devices[slot].fit and clean
-    driver_gone(pid)
+    if not drv_devices[slot].reset.is_vf()
+        driver_gone(pid)
 
 # drv_mmio_map(mmio_handle): the caller's page table is loaded.
 pub fn sys_drv_mmio_map_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64

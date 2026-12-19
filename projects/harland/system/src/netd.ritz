@@ -78,10 +78,12 @@
 import ritzlib.ascii { ascii_hex_digit }
 import ritzlib.cap { CapHandle, CAP_TYPE_DEVICE, seed_of_type, seeded_handle, sysfs_register }
 import ritzlib.cpu { cpu_relax, read_tsc }
-import ritzlib.driver { device_assign, device_assign_frozen, drv_mmio_map, drv_notify_wait, queue_grant }
+import ritzlib.driver {
+    device_assign, device_assign_frozen, drv_mmio_map, drv_notify_wait, queue_grant, vf_grant,
+}
 import ritzlib.errno { Errno }
 import ritzlib.net_record { net_publish, net_publish_async }
-import ritzlib.random { getrandom }
+import ritzlib.random { random_nonzero_u32 }
 import ritzlib.sched { sched_yield }
 import ritzlib.shm { shm_map_handle, shm_notify }
 import ritzlib.option { Option }
@@ -113,11 +115,12 @@ import nic.e1000e {
 }
 import nic.igb {
     IgbNic, IgbDma, IgbMsix, IgbUpError, VfConfig, IGB_RING_USABLE, igb_msix, igb_ring_bytes,
-    igb_pool_bytes, vf_default_mac,
+    igb_pool_bytes, vf_default_mac, VfError,
 }
+import nic.igbvf { VfLease, VF_LEASE_BYTES }
 import system.nicboot { NicChoice, BootRefused, nic_choice }
 import system.netsvc {
-    NetSvc, AppNotify, AppWake, QueueRequest, HandedApp, Adopted, SNTP_CONFIGURED_SERVER,
+    NetSvc, AppNotify, AppWake, QueueRequest, VfRequest, HandedApp, Adopted, SNTP_CONFIGURED_SERVER,
     tcp_hold_map, tcp_prefault,
 }
 import system.netsvc_snapshot { svc_restore }
@@ -222,23 +225,6 @@ fn clock_apply<N: Queue + NicControl>(svc: @&NetSvc<N, NetdClock, ShmWake>)
                 Ok(_) => print("[netd] wall clock set {unix_ns / 1000000000}\n")
                 Err(_) => print("[netd] clock_settime refused\n")
         None => pass
-
-# A non-zero seed for the service's port PRNG from the kernel's CSPRNG. A
-# CPU without RDSEED/RDRAND answers Errno.Again; there is no fallback,
-# because a port a TSC or a counter can predict is not random at all.
-fn random_seed() -> Result<u32, Errno>
-    var raw: [4]u8 = [0; 4]
-    let n: u64 = getrandom(@raw)?
-    if n != 4
-        return Err(Errno.Again)
-    let b0: u32 = raw[0] as u32
-    let b1: u32 = raw[1] as u32
-    let b2: u32 = raw[2] as u32
-    let b3: u32 = raw[3] as u32
-    let v: u32 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
-    if v == 0
-        return Err(Errno.Again)
-    Ok(v)
 
 # ============================================================================
 # State
@@ -500,14 +486,16 @@ fn igb_vfs_up()
     let pf: MacAddr = g_igb.nic.link().mac
     let count: u32 = g_igb.nic.vfs()
     for vf in 0..count
-        let mac: MacAddr = vf_default_mac(pf, vf)
-        let cfg = VfConfig { mac: mac, vlan: None, spoof_check: true, rate_mbps: None }
-        match g_igb.nic.vf_set(vf, cfg)
+        match g_igb.nic.vf_set(vf, vf_config(vf_default_mac(pf, vf)))
             Ok(_) => log_vf(vf)
             Err(e) =>
                 let why: StrView = e.name()
                 print("[igb] VF {vf} refused: {why}\n")
     print("[igb] {count} VFs up\n")
+
+# What netd gives every VF: `mac`, untagged, spoof checking on, line rate.
+fn vf_config(mac: MacAddr) -> VfConfig
+    VfConfig { mac: mac, vlan: None, spoof_check: true, rate_mbps: None }
 
 fn log_vf(vf: u32)
     let mac: MacAddr = match g_igb.nic.vf_mac(vf)
@@ -566,11 +554,14 @@ impl<R: Regs> FirstDma for IgbNic<R>
     fn first_dma(self: @IgbNic<R>) -> Option<FirstRx>
         None
 
-# Tier 2 (docs/NETWORK_FASTPATH.md section 2): the NIC's spare queue pair
-# for process `pid`, mapped into it, with flows to `port` steered there.
-# The grant record for EV_QUEUE, or why not.
-trait QueueGrants
+# What netd hands out of its NIC (docs/NETWORK_FASTPATH.md section 2).
+# Tier 2: the spare queue pair for process `pid`, mapped into it, with
+# flows to `port` steered there; the grant record for EV_QUEUE, or why
+# not. Tier 3: a free virtual function, its IRQ and registers in `pid`'s
+# table; the lease for EV_VF, or why not.
+trait NicGrants
     fn grant_queue(self: @&Self, port: u16, pid: u32) -> Result<[GRANT_RECORD_LEN]u8, GrantFail>
+    fn grant_vf(self: @&Self, pid: u32) -> Result<VfLease, VfFail>
 
 # Why a process asking for the spare pair did not get it.
 enum GrantFail
@@ -599,6 +590,27 @@ impl GrantFail
                     Errno.Busy => APP_EBUSY
                     _ => APP_EIO
             Steer(_) => APP_EIO
+
+# Why a process asking for a VF did not get one.
+enum VfFail
+    NoVfs                            # the NIC has no virtual functions
+    AllTaken                         # the kernel refused every VF as owned
+    HasOne                           # the asker holds a VF already
+    Kernel(Errno)                    # VfGrant refused for another reason
+    Settings(VfError)                # granted, but the switch refused its settings
+
+impl VfFail
+    # The APP_E* status the asker's EV_ERROR carries.
+    fn status(self: VfFail) -> i16
+        match self
+            NoVfs => APP_ENOSYS
+            AllTaken => APP_EBUSY
+            HasOne => APP_EEXIST
+            Kernel(e) =>
+                match e
+                    Errno.Perm => APP_EPERM
+                    _ => APP_EIO
+            Settings(_) => APP_EIO
 
 # The granted pair's buffer pools, allocated by the first grant that gets
 # that far and kept for the grants after it. A run allocated before a
@@ -629,7 +641,7 @@ var g_notify_window: u32
 
 # Every check comes before QueueGrant maps the pair; only the device's
 # answer to the new table comes after, and then the pair is given.
-impl QueueGrants for VirtioNic
+impl NicGrants for VirtioNic
     fn grant_queue(self: @&VirtioNic, port: u16, pid: u32) -> Result<[GRANT_RECORD_LEN]u8, GrantFail>
         if not self.steers()
             return Err(GrantFail.NoSteering)
@@ -656,16 +668,46 @@ impl QueueGrants for VirtioNic
             notify_len: notify.length as u64,
         }))
 
-impl<R: Regs> QueueGrants for E1000eNic<R>
+    fn grant_vf(self: @&VirtioNic, pid: u32) -> Result<VfLease, VfFail>
+        Err(VfFail.NoVfs)
+
+impl<R: Regs> NicGrants for E1000eNic<R>
     fn grant_queue(self: @&E1000eNic<R>, port: u16, pid: u32) -> Result<[GRANT_RECORD_LEN]u8, GrantFail>
         Err(GrantFail.NoSteering)
 
-impl<R: Regs> QueueGrants for IgbNic<R>
+    fn grant_vf(self: @&E1000eNic<R>, pid: u32) -> Result<VfLease, VfFail>
+        Err(VfFail.NoVfs)
+
+impl<R: Regs> NicGrants for IgbNic<R>
     fn grant_queue(self: @&IgbNic<R>, port: u16, pid: u32) -> Result<[GRANT_RECORD_LEN]u8, GrantFail>
         Err(GrantFail.NoSteering)
 
+    # The first VF the kernel grants: one owned already is Busy there, and
+    # the next is tried. Each is given its settings before it is asked for:
+    # a VF's last owner left it reset, its switch bits off, and a VF still
+    # owned is given the settings it has. So a VF is never granted that
+    # the switch has not taken.
+    fn grant_vf(self: @&IgbNic<R>, pid: u32) -> Result<VfLease, VfFail>
+        let count: u32 = self.vfs()
+        if count == 0
+            return Err(VfFail.NoVfs)
+        for vf in 0..count
+            let mac: MacAddr = vf_default_mac(self.link().mac, vf)
+            match self.vf_set(vf, vf_config(mac))
+                Ok(_) => pass
+                Err(e) => return Err(VfFail.Settings(e))
+            match vf_grant(pid, g_boot.irq, vf)
+                Ok(g) =>
+                    return Ok(VfLease { vf: vf, mac: mac, irq: g.irq, regs: g.regs, regs_len: g.regs_len })
+                Err(e) =>
+                    match e
+                        Errno.Busy => pass
+                        Errno.Exist => return Err(VfFail.HasOne)
+                        _ => return Err(VfFail.Kernel(e))
+        Err(VfFail.AllTaken)
+
 # The APP_QUEUE waiting, answered: the grant record, or why not.
-fn answer_queue<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(svc: @&NetSvc<N, NetdClock, ShmWake>)
+fn answer_queue<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(svc: @&NetSvc<N, NetdClock, ShmWake>)
     let r: QueueRequest = match svc.take_queue_request()
         Some(q) => q
         None => return
@@ -683,6 +725,35 @@ fn answer_queue<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapN
                     let code: i32 = e.code()
                     print("[netd] queue: the kernel refused pid {pid}'s grant (errno {code})\n")
                 _ => print("[netd] queue: pid {pid} refused, status {status}\n")
+
+# The APP_VF waiting, answered: the lease, or why not.
+fn answer_vf<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
+    svc: @&NetSvc<N, NetdClock, ShmWake>
+)
+    let r: VfRequest = match svc.take_vf_request()
+        Some(v) => v
+        None => return
+    let pid: u32 = r.pid
+    match svc.nic.grant_vf(pid)
+        Ok(lease) =>
+            var record: [VF_LEASE_BYTES]u8 = [0; VF_LEASE_BYTES]
+            match lease.write_to(@record)
+                Some(n) =>
+                    let rec: [u8] = @record
+                    svc.vf_granted(r, rec[0..n])
+                    let vf: u32 = lease.vf
+                    let text: MacText = mac_text(lease.mac)
+                    let shown: StrView = text.view()
+                    print("[netd] vf: VF {vf} to pid {pid}, MAC {shown}\n")
+                None => unreachable("VF_LEASE_BYTES holds a lease")
+        Err(why) =>
+            let status: i16 = why.status()
+            svc.vf_refused(r, status)
+            match why
+                VfFail.Kernel(e) =>
+                    let code: i32 = e.code()
+                    print("[netd] vf: the kernel refused pid {pid}'s grant (errno {code})\n")
+                _ => print("[netd] vf: pid {pid} refused, status {status}\n")
 
 # The link's state on netd's log, when it comes up or goes down.
 trait LinkLog
@@ -717,7 +788,7 @@ impl<R: Regs> LinkLog for IgbNic<R>
                     print("[igb] link up, {mbps} Mb/s half duplex\n")
             None => print("[igb] link down\n")
 
-fn log_first_dma<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(svc: @NetSvc<N, NetdClock, ShmWake>)
+fn log_first_dma<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(svc: @NetSvc<N, NetdClock, ShmWake>)
     if g_dma_logged
         return
     let first: FirstRx = match svc.nic.first_dma()
@@ -826,7 +897,7 @@ fn seat_notes(pass: SeatPass) -> [WaitEvent]
 
 # One pass and, unless the RX ring is full, one wait, which posts the
 # pass's notifies. Returns when the address page has come.
-fn seat_loop<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(
+fn seat_loop<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
     svc: @&NetSvc<N, NetdClock, ShmWake>
 ) -> Result<(), Errno>
     while g_addr == 0
@@ -933,7 +1004,7 @@ fn with_control(count: i64) -> i64
 # Answer what svcd asked on the control page, if anything. Called after
 # every wait: the page's DATA ends the wait, and a request that raced it is
 # seen after the next. A Freeze ends the pass here until Thaw.
-fn serve_asked<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(
+fn serve_asked<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
     svc: @NetSvc<N, NetdClock, ShmWake>
 )
     match g_control
@@ -1034,9 +1105,10 @@ fn app_notes<N: Queue + NicControl>(svc: @&NetSvc<N, NetdClock, ShmWake>) -> [Wa
 # CapRevoke for each exchange it closed, and NetPublish when the address
 # record changed. The publish is fire-and-forget: none of this is on the
 # echo path, not even a wait for the BSP to take it.
-fn after_pass<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(svc: @&NetSvc<N, NetdClock, ShmWake>)
+fn after_pass<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(svc: @&NetSvc<N, NetdClock, ShmWake>)
     log_first_dma(svc)
     answer_queue(svc)
+    answer_vf(svc)
     while true
         match svc.take_revoke()
             Some(h) => cap_revoke(h)
@@ -1049,7 +1121,7 @@ fn after_pass<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic
 
 # A config interrupt may have changed the link: publish it, and on link up
 # send DHCP's discover now, not after the wait.
-fn follow_link<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(svc: @&NetSvc<N, NetdClock, ShmWake>)
+fn follow_link<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(svc: @&NetSvc<N, NetdClock, ShmWake>)
     match link_changed(svc)
         Some(info) =>
             svc.set_link(info)
@@ -1059,7 +1131,7 @@ fn follow_link<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNi
 # One DrvNotifyWait over the live exchanges, at most `deadline` ms, posting
 # the notifies the passes owe; then the closes and ATTACH records it
 # brought. The wait's errno when it failed (Again excepted: netd yields).
-fn wait_and_take<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(
+fn wait_and_take<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
     svc: @&NetSvc<N, NetdClock, ShmWake>,
     deadline: u64
 ) -> Result<(), Errno>
@@ -1089,7 +1161,7 @@ fn wait_and_take<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + Swap
 # One full pass, the interrupt re-armed at its end, then the wait until a
 # frame, a request or a timer: netd's whole loop on the BSP, and its park
 # on an AP once a poll found nothing for a whole idle window.
-fn park<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(
+fn park<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
     svc: @&NetSvc<N, NetdClock, ShmWake>
 ) -> Result<(), Errno>
     svc.service()
@@ -1107,7 +1179,7 @@ fn park<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(
 # pass posted to, and one zero-deadline wait every POLL_CHECK_US for what
 # only a wait delivers (an ATTACH, a close, a link change). Ok when a park
 # is due; a check's failed wait is its errno.
-fn poll<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(
+fn poll<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
     svc: @&NetSvc<N, NetdClock, ShmWake>,
     poller: @&Poller
 ) -> Result<(), Errno>
@@ -1146,7 +1218,7 @@ fn log_placement()
 
 # One round of the loop: the poll passes when netd polls (it is on an AP),
 # then the park.
-fn run_once<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(
+fn run_once<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
     svc: @&NetSvc<N, NetdClock, ShmWake>,
     poller: @&Poller
 ) -> Result<(), Errno>
@@ -1156,7 +1228,7 @@ fn run_once<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(
 
 # `control`: the seed svcd named as its control page (`--control SEED`),
 # None when the kernel started netd.
-fn serve<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(
+fn serve<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
     svc: @&NetSvc<N, NetdClock, ShmWake>, control: Option<u32>
 ) -> i32
     # netd owns /sys/net: the kernel forwards reads under it here.
@@ -1184,12 +1256,12 @@ fn serve<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(
 
 # Steps 4-6 on the NIC brought up in `svc`: the kernel seat's driver until
 # the handoff, then the service.
-fn run<N: Queue + NicControl + FirstDma + LinkLog + QueueGrants + SwapNic>(
+fn run<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNic>(
     svc: @&NetSvc<N, NetdClock, ShmWake>, control: Option<u32>
 ) -> i32
     # The ports must be unpredictable or the service must not start: a CPU
     # without RDSEED/RDRAND fails here, naming the syscall that refused.
-    let seed: u32 = match random_seed()
+    let seed: u32 = match random_nonzero_u32()
         Ok(s) => s
         Err(_) =>
             print("[netd] GetRandom has no entropy: refusing to serve predictable ports\n")
@@ -1445,7 +1517,7 @@ fn adopt(link: @ControlLink, ask: AdoptAsk, laps: @&Laps) -> Result<Adopted, Ado
     match tcp_hold_map()
         Ok(_) => pass
         Err(e) => return Err(AdoptError.Hold(e))
-    let seed: u32 = match random_seed()
+    let seed: u32 = match random_nonzero_u32()
         Ok(v) => v
         Err(_) => return Err(AdoptError.NoEntropy)
     let svc: @&VirtioSvc = @&g_virtio

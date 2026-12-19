@@ -169,7 +169,7 @@ import net_abi.app {
     APP_DEPTH, APP_SLOT, APP_REQ_DEPTH, APP_REQ_SLOT, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN,
     EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR,
     EV_STREAM, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF,
-    PING_DEADLINE_MS, EV_PORT, EV_QUEUE, AppPublishReq, app_publish_req,
+    PING_DEADLINE_MS, EV_PORT, EV_QUEUE, EV_VF, AppPublishReq, app_publish_req,
 }
 import netstack.bridge { Bridge, BridgeConfig, BridgePort, BridgeError, Lx0Dest }
 import netstack.nat {
@@ -947,6 +947,9 @@ pub struct NetSvc<N: Queue + NicControl, C: NetClock, W: AppWake>
     # whether the NIC's spare pair has gone to a process already.
     queue_ask: Option<QueueRequest>
     queue_given: bool
+    # Tier 3: each attachment's APP_VF waiting for netd to grant or refuse
+    # it, one at a time.
+    vf_asks: [APP_ATTACH_CAP]Option<VfRequest>
 
 const MAX_PORT: i64 = 65535
 
@@ -958,6 +961,14 @@ pub struct QueueRequest
     pid: u32
     id: u32
     port: u16
+
+# An APP_VF netd has to answer: the attachment and the process that sent
+# it, and its request id.
+pub struct VfRequest
+    att: i64
+    serial: u32
+    pid: u32
+    id: u32
 
 # The host's sockets hold outside ports a masquerade mapping must not take:
 # a bound UDP port or a TCP listener's (AppPorts' host scope, one port
@@ -1025,6 +1036,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.app_more = false
         self.queue_ask = None
         self.queue_given = false
+        for a in 0..APP_ATTACH_CAP
+            self.vf_asks[a] = None
         self.out_app = None
         self.out_ping = false
         self.ping_ident = 0
@@ -4271,6 +4284,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             AppReq.Port(id) => self.lx0_open(a, id)
             AppReq.Publish(id, host_port) => self.lx0_publish(a, id, d, host_port, len, now)
             AppReq.Queue(id, port) => self.queue_asked(a, id, port, now)
+            AppReq.Vf(id) => self.vf_asked(a, id)
             AppReq.Inval(id) => self.owe(a, EV_ERROR, id, 0, 0, APP_EINVAL)
             AppReq.BadF(id) => self.owe(a, EV_ERROR, id, 0, 0, APP_EBADF)
             AppReq.Bad =>
@@ -4337,10 +4351,15 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.queue_given = true
         if not self.queue_asker_live(r)
             return
-        let a: i64 = r.att
+        self.publish_grant(r.att, EV_QUEUE, r.id, r.port, record)
+
+    # A grant's event, `kind` with `record` as its payload, to attachment
+    # `a`, after the replies it is owed: posted, counted as dropped when the
+    # ring is full, or the attachment closed when its ring is.
+    fn publish_grant(self: @&NetSvc<N, C, W>, a: i64, kind: u16, id: u32, port: u16, record: [u8])
         self.post_owed(a)
         var ev = self.apps[a].ev
-        match ev.publish(EV_QUEUE, r.id, 0, r.port, 0, app_addr_none(), record)
+        match ev.publish(kind, id, 0, port, 0, app_addr_none(), record)
             AppPublish.Done =>
                 self.apps[a].posted += 1
                 self.app_moves += 1
@@ -4364,6 +4383,48 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             self.ports.steer_none()
             g_tcp.steer_none()
         if self.queue_asker_live(r)
+            self.owe(r.att, EV_ERROR, r.id, 0, 0, status)
+
+    # APP_VF: held for netd, which owns the NIC and its VFs, to grant or
+    # refuse (take_vf_request). EBUSY while this attachment's last waits.
+    fn vf_asked(self: @&NetSvc<N, C, W>, a: i64, id: u32)
+        match self.vf_asks[a]
+            Some(r) =>
+                if self.vf_asker_live(r)
+                    self.owe(a, EV_ERROR, id, 0, 0, APP_EBUSY)
+                    return
+            None => pass
+        let ask = VfRequest { att: a, serial: self.apps[a].serial, pid: self.apps[a].pid, id: id }
+        self.vf_asks[a] = Some(ask)
+
+    # The oldest attachment slot's APP_VF waiting for an answer, taken:
+    # netd answers it with vf_granted or vf_refused. An asker gone since is
+    # dropped, not handed on.
+    pub fn take_vf_request(self: @&NetSvc<N, C, W>) -> Option<VfRequest>
+        for a in 0..APP_ATTACH_CAP
+            match self.vf_asks[a]
+                Some(r) =>
+                    self.vf_asks[a] = None
+                    if self.vf_asker_live(r)
+                        return Some(r)
+                None => pass
+        None
+
+    fn vf_asker_live(self: @NetSvc<N, C, W>, r: VfRequest) -> bool
+        if r.att < 0 or r.att >= APP_ATTACH_CAP
+            return false
+        self.apps[r.att].live and self.apps[r.att].serial == r.serial
+
+    # `r` granted: EV_VF with `lease` as its payload. An asker gone since is
+    # sent nothing: its VF went with its exit.
+    pub fn vf_granted(self: @&NetSvc<N, C, W>, r: VfRequest, lease: [u8])
+        if not self.vf_asker_live(r)
+            return
+        self.publish_grant(r.att, EV_VF, r.id, 0, lease)
+
+    # `r` refused with `status` (an APP_E* errno).
+    pub fn vf_refused(self: @&NetSvc<N, C, W>, r: VfRequest, status: i16)
+        if self.vf_asker_live(r)
             self.owe(r.att, EV_ERROR, r.id, 0, 0, status)
 
     fn owe(self: @&NetSvc<N, C, W>, a: i64, kind: u16, id: u32, handle: u32, port: u16, status: i16)

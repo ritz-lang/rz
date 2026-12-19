@@ -803,34 +803,52 @@ MQ_PORTS = {"harland-linux-queue": 5201, "harland-linux-mq": 5202}
 FAIL_LINE_RE = re.compile(r"^FAIL: (.+)$", re.MULTILINE)
 
 
-def queue_rig(b: Bench) -> tuple[Path, list[str]]:
-    """test_queue_boot.sh's logs, from its one boot per matrix run, and the
-    checks it failed."""
-    work = b.scratch / "queue-rig"
+def rig_logs(b: Bench, script: Path, name: str, tier: str) -> tuple[Path, list[str]]:
+    """A boot test's logs, from its one boot per matrix run, and the checks
+    it failed."""
+    work = b.scratch / name
     report = work / "test.log"
     if not report.is_file():
         work.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ, SKIP_BUILD="1", KEEP_WORK=str(work), OS_PROFILE=b.kernel.parent.name,
                    RPERF_SECONDS=str(b.seconds), RPERF_SIZE=str(b.size))
-        b.note(f"=== the tier 2 rig: {QUEUE_BOOT.name} ===")
-        done = subprocess.run(["bash", str(QUEUE_BOOT)], env=env, capture_output=True, text=True,
+        b.note(f"=== the tier {tier} rig: {script.name} ===")
+        done = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True,
                               check=False, timeout=b.boot_timeout + 4 * b.seconds + 600)
         report.write_text(done.stdout + done.stderr, encoding="utf-8")
         if done.returncode == 3:
-            raise SetupError(f"{QUEUE_BOOT.name}: {done.stderr.strip()[-300:]}")
+            raise SetupError(f"{script.name}: {done.stderr.strip()[-300:]}")
     return work, FAIL_LINE_RE.findall(report.read_text(encoding="utf-8"))
 
 
-def run_harland_linux_mq(b: Bench, mode: str, port: int) -> list[dict]:
-    """host Linux → Harland UDP request/response on the two-queue NIC; a
-    failed check of the rig's boot test fails the run, numbers or not."""
-    work, failed = queue_rig(b)
-    log = work / f"client-{port}.log"
-    run = outcome(mode, "host Linux → Harland", log.read_text(errors="replace") if log.is_file() else "", "")
+def rig_run(mode: str, direction: str, work: Path, failed: list[str], client_log: str) -> list[dict]:
+    """One client's run of a rig; a failed check of the rig's boot test
+    fails the run, numbers or not."""
+    log = work / client_log
+    run = outcome(mode, direction, log.read_text(errors="replace") if log.is_file() else "", "")
     if failed and run["status"] == "ok":
         run["status"] = "fail"
         run["why"] = "; ".join(failed)
     return [run]
+
+
+def run_harland_linux_mq(b: Bench, mode: str, port: int) -> list[dict]:
+    """host Linux → Harland UDP request/response on the two-queue NIC."""
+    work, failed = rig_logs(b, QUEUE_BOOT, "queue-rig", "2")
+    return rig_run(mode, "host Linux → Harland", work, failed, f"client-{port}.log")
+
+
+# The tier 3 rows' rig (tools/test_vf_boot.sh): one boot, two rperf
+# servers each on a VF of its own, measured in turn.
+VF_TOPOLOGY = "QEMU user net (slirp), emulated igb (82576) SR-IOV + IOMMU"
+VF_BOOT = TOOLS_DIR / "test_vf_boot.sh"
+VF_CLIENTS = {"harland-linux-vf": 0, "harland-linux-vf-2": 1}
+
+
+def run_harland_linux_vf(b: Bench, mode: str, client: int) -> list[dict]:
+    """host Linux → Harland UDP request/response on one VF's server."""
+    work, failed = rig_logs(b, VF_BOOT, "vf-rig", "3")
+    return rig_run(mode, "host Linux → Harland", work, failed, f"client-{client}.log")
 
 
 @dataclass(frozen=True)
@@ -862,6 +880,12 @@ ROWS = (
     Row("harland-linux-mq", "Harland ↔ host Linux", "1",
         f"{MQ_TOPOLOGY}: rperf on netd, beside a busy-polling tier 2 server on an unisolated CPU",
         modes=("udp-rr",)),
+    Row("harland-linux-vf", "Harland ↔ host Linux", "3",
+        f"{VF_TOPOLOGY}: rperf with its own stack on VF 0, beside VF 1's busy-polling server on an unisolated CPU",
+        correctness_only=True, modes=("udp-rr",)),
+    Row("harland-linux-vf-2", "Harland ↔ host Linux", "3",
+        f"{VF_TOPOLOGY}: rperf with its own stack on VF 1, once VF 0's server has stopped",
+        correctness_only=True, modes=("udp-rr",)),
     Row("bridge-harland-host", "Harland ↔ host Linux (tap bridge)", "1",
         "tap bridge with vhost, virtio-net + IOMMU, no slirp"),
     Row("bridge-harland-harland", "Harland ↔ Harland (tap bridge)", "1",
@@ -911,6 +935,8 @@ def run_row(b: Bench, row: Row, modes: tuple[str, ...], peer=None) -> list[dict]
                     got = run_harland_linux(b, mode)
                 elif row.key in MQ_PORTS:
                     got = run_harland_linux_mq(b, mode, MQ_PORTS[row.key])
+                elif row.key in VF_CLIENTS:
+                    got = run_harland_linux_vf(b, mode, VF_CLIENTS[row.key])
                 elif row.lx_net is not None:
                     assert shell is not None
                     got = run_native_lx(b, mode, shell)
