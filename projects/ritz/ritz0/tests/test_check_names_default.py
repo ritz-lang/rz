@@ -164,6 +164,25 @@ CASES = {
     "variable": ("pub fn main() -> i32\n    let x: i32 = 1\n    return x + nope\n",
                  (3, 16), "Name error: {at}: Unknown identifier: nope",
                  "Unknown identifier: nope"),
+    # A store's target and a member's or method's base are names too: the
+    # base of `nope.x` names no type, enum, module or value.
+    "assign_target": ("pub fn main() -> i32\n    nope = 1\n    return 0\n",
+                      (2, 5), "Name error: {at}: Unknown identifier: nope",
+                      "Unknown identifier: nope"),
+    "member_base": ("pub fn main() -> i32\n    return nope.x\n",
+                    (2, 12), "Name error: {at}: Unknown identifier: nope",
+                    "Unknown identifier: nope"),
+    "member_store_base": ("pub fn main() -> i32\n    nope.x = 1\n    return 0\n",
+                          (2, 5), "Name error: {at}: Unknown identifier: nope",
+                          "Unknown identifier: nope"),
+    "method_base": ("pub fn main() -> i32\n    return nope.f()\n",
+                    (2, 12), "Name error: {at}: Unknown identifier: nope",
+                    "Unknown identifier: nope"),
+    # In a generic fn's body, reached through its instance.
+    "generic_member_base": (("fn bad<T>(t: T) -> i32\n    let n = nope.thing\n    0\n\n"
+                             "pub fn main() -> i32\n    bad<i32>(3)\n"),
+                            (2, 13), "Name error: {at}: Unknown identifier: nope",
+                            "Unknown identifier: nope"),
 }
 
 

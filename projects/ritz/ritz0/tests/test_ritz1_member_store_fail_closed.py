@@ -48,7 +48,8 @@ struct P
 # --- unresolved store targets: must be a compile error ----------------------
 
 # Each maps to (program, diagnostic substring).
-MEMBER = "unhandled EXPR_MEMBER in assignment"
+# A base nothing declares is ritz0's "Unknown identifier", said by Sema.
+UNKNOWN_BASE = "error: Unknown identifier: nobody"
 # A field the struct doesn't have is R17 rule 5's located error,
 # said by Sema: the compile stops there, before the emitter's
 # "unhandled EXPR_MEMBER in assignment".
@@ -97,7 +98,7 @@ pub fn main() -> i32
     nobody.a = 3
     return 0
 """,
-        MEMBER,
+        UNKNOWN_BASE,
     ),
     "global_unknown_field": (
         STRUCT_P

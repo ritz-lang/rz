@@ -189,28 +189,28 @@ pub fn main() -> i32
 """, 37)
 
 
-# A member ritz1 still can't lower is refused at its line:col.  It said only
-# "ritz1 cannot emit: unhandled EXPR_MEMBER", so lexis's 9 named no line.
-# ritz0 refuses `nobody` itself ("Unknown identifier"), elsewhere in its words.
-UNLOWERABLE = "struct P\n    a: i32\n\npub fn main() -> i32\n"
+# A member of a base nothing declares is refused at the base by every
+# compiler, in ritz0's words: ritz1 on Sema, so its emitter never meets a
+# member it can't lower.
+UNKNOWN_BASE = "struct P\n    a: i32\n\npub fn main() -> i32\n"
 
 
-@case(compilers=("ritz1_bootstrap", "ritz1"))
-def _unlowerable_member_read_is_located():
-    return Refused(UNLOWERABLE + "    let x = nobody.a\n    0\n",
-                   "ritz1 cannot emit: unhandled EXPR_MEMBER", at=(5, 13))
+@case()
+def _unknown_member_base_read_is_located():
+    return Refused(UNKNOWN_BASE + "    let x = nobody.a\n    0\n",
+                   "Unknown identifier: nobody", at=(5, 13))
 
 
-@case(compilers=("ritz1_bootstrap", "ritz1"))
-def _unlowerable_member_store_is_located():
-    return Refused(UNLOWERABLE + "    nobody.a = 3\n    0\n",
-                   "ritz1 cannot emit: unhandled EXPR_MEMBER in assignment", at=(5, 5))
+@case()
+def _unknown_member_base_store_is_located():
+    return Refused(UNKNOWN_BASE + "    nobody.a = 3\n    0\n",
+                   "Unknown identifier: nobody", at=(5, 5))
 
 
-@case(compilers=("ritz1_bootstrap", "ritz1"))
-def _unlowerable_indexed_member_store_is_located():
-    return Refused(UNLOWERABLE + "    nobody.a[0] = 3\n    0\n",
-                   "ritz1 cannot emit: unhandled indexed EXPR_MEMBER in assignment", at=(5, 5))
+@case()
+def _unknown_indexed_member_base_store_is_located():
+    return Refused(UNKNOWN_BASE + "    nobody.a[0] = 3\n    0\n",
+                   "Unknown identifier: nobody", at=(5, 5))
 
 
 TABLE = table_rows.cases(globals())

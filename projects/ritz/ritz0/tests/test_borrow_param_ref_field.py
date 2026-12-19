@@ -3504,7 +3504,8 @@ pub fn main() -> i32
     var h: H = mk(@&a)
     return h.a[1]
 """, ELEMENT_MISMATCH),
-    # A struct borrow isn't an array, whatever length it reads as.
+    # A struct borrow isn't an array, whatever length it reads as: Sema
+    # refuses the `let` in slot_kind's words.
     "struct_referent": (TYPES + """
 fn f(c:& C) -> i32
     let b: [2]i32 = c
@@ -3513,7 +3514,7 @@ fn f(c:& C) -> i32
 pub fn main() -> i32
     var c: C = C { x: 3, y: 0 }
     return f(@&c)
-""", "whole-array assignment to a local array from this value is not supported"),
+""", "`b` is declared `[2]i32` but its initialiser has type `C`"),
     "element_let": ("""\
 fn f(a:& [2]i64) -> i32
     let b: [2]i32 = a

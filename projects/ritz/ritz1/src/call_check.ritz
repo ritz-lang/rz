@@ -66,11 +66,14 @@ import ast_query     # eprint_bytes, mem_builtin_of, is_tagged_enum_type,
                      # (was resolved through emitter_core / emitter_expr_call)
 import sema
 import sema_type
+import monomorph       # find_generic_struct, names_type_param
+import ast_type_syntax # type_alias_declared
 import bool_check    # bk_of_type, sema_bool_kind and its sbk_* readers
 import tail_value    # tail_note_callee
 import ref_check     # RefEnv, ref_local_in, rs_field
 import field_slot    # eprint_source_type
 import payload_check # a variant's payload in its fields
+import print_check   # what a print literal can't print
 import unreachable_call   # UNREACHABLE
 import ritzlib.memory
 import ritzlib.str
@@ -1138,6 +1141,7 @@ pub fn call_check_call(sm: *Sema, e: *Expr)
         return
     if call_check_builtin(e.func_name) or call_check_interp_call(e)
         cc_print_arg(sm, e)
+        print_check_call(sm, e)
         return
     let full: StrView = cc_full_name(e)
     var fd: *FnDef = null
@@ -1181,14 +1185,51 @@ pub fn call_check_call(sm: *Sema, e: *Expr)
 # or without an instance, one two enums declare, the builtin `None`).
 #
 # The `x` of `x.f` / `x.m(..)` is no value when it names a type, an enum or
-# an impl (`E.V`, `Vec2.new(..)`), so it isn't judged here: the caller hands
-# it to call_check_qualifier before walking it.
+# an impl (`E.V`, `Vec2.new(..)`), so the caller hands it to
+# call_check_qualifier before walking it, and it is judged as a qualifier:
+# unknown when it is neither a value nor a type.  There is no `module.item`
+# access (§15.3), so a module's name qualifies nothing: `m.K` of a fn, const
+# or global `K` is that refusal's, and any other `m.x` an unknown `m`.
 
-var g_cc_qualifier: *Expr = null
+var g_cc_qualified: *Expr = null
 
-# `q` is the next name walked, the left of a member or method: not judged.
-pub fn call_check_qualifier(q: *Expr)
-    g_cc_qualifier = q
+# `owner` is a member or method whose left, a name, is the next name walked.
+pub fn call_check_qualifier(owner: *Expr)
+    g_cc_qualified = owner
+
+# A qualifier names a type when it is a struct (a generic one too), an
+# enum, an alias, a primitive, `Self` or a type parameter of the fn walked.
+fn cc_names_type(sm: *Sema, name: StrView) -> bool
+    if sema_find_struct(sm, name) != null or find_generic_struct(sm.module, name) != null
+        return true
+    if enum_find(sm.pctx, name).is_some() or type_alias_declared(sm.pctx, name)
+        return true
+    if is_primitive_type_name(name) or name.eq("Self") or name.eq("StrView")
+        return true
+    sm.cur_fn != null and names_type_param(sm.cur_fn.type_params, name)
+
+# A value, a type or a module: everything ritz0's name_resolver knows a
+# name as (_names_known).
+fn cc_names_anything(sm: *Sema, name: StrView) -> bool
+    cc_known_ident(sm, name) or cc_names_type(sm, name) or cc_is_import_name(sm, name)
+
+fn cc_known_qualifier(sm: *Sema, name: StrView, item: StrView) -> bool
+    if cc_known_ident(sm, name) or cc_names_type(sm, name)
+        return true
+    let module_item: bool = sbk_const(sm, item) != null or sbk_global(sm, item) != null
+    module_item or sema_find_fn(sm, item) != null
+
+# The name a store writes through (`x = v`, `x[i] = v`, `x.f = v`,
+# `x.f[i] = v`), which the parser keeps as text, not an expression
+# sema_walk visits.
+pub fn call_check_assign_target(sm: *Sema, st: *Stmt)
+    let name: StrView = match st.kind
+        StmtKind.Assign | StmtKind.IndexAssign => st.assign_target
+        StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign => st.var_name
+        _ => ""
+    if g_cc_mute > 0 or name.len == 0 or cc_names_anything(sm, name)
+        return
+    cc_unknown_name(sm, st.span.line, st.span.col, name)
 
 fn cc_known_ident(sm: *Sema, name: StrView) -> bool
     if sema_is_local(sm, name) or sbk_const(sm, name) != null or is_builtin_const(name)
@@ -1314,11 +1355,15 @@ pub fn call_check_pattern_qualifier(sm: *Sema, arm: *MatchArm)
 
 # An ExprKind.Ident, as sema_walk visits it.
 pub fn call_check_ident(sm: *Sema, e: *Expr)
-    let q: *Expr = g_cc_qualifier
-    g_cc_qualifier = null
-    if e == q or g_cc_mute > 0
+    let owner: *Expr = g_cc_qualified
+    g_cc_qualified = null
+    if g_cc_mute > 0
         return
     let name: StrView = e.ident
+    if owner != null and owner.left == e
+        if not cc_known_qualifier(sm, name, owner.ident)
+            cc_unknown_name(sm, e.span.line, e.span.col, name)
+        return
     if cc_known_ident(sm, name)
         # `let f = id` of a `fn id<T>`: a template has no
         # address, only a call instantiates it (ritz0: name_resolver.py
@@ -1330,7 +1375,11 @@ pub fn call_check_ident(sm: *Sema, e: *Expr)
                 eprint_bytes(name)
                 eprints("` is generic, so it can't be used as a value: call it\n")
         return
-    if cc_report(sm, e.span.line, e.span.col)
+    cc_unknown_name(sm, e.span.line, e.span.col, name)
+
+# ritz0's words for a `name` nothing declares, written at line:col.
+fn cc_unknown_name(sm: *Sema, line: i32, col: i32, name: StrView)
+    if cc_report(sm, line, col)
         eprints("Unknown identifier: ")
         eprint_bytes(name)
         eprint_char('\n')
@@ -1742,7 +1791,23 @@ fn ca_array_shape(sm: *Sema, value: *Expr) -> Option<ArrayDims>
         let f: *StructField = rs_field(sm, value)
         if f != null and f.field_type == TypeKind.Array and f.array_shape == null
             return Some(array_dims_1d(f.array_size, f.array_elem_type, f.array_elem_type_name))
+    if value.kind == ExprKind.Call
+        return ca_call_array_shape(sm, value)
     None
+
+# The `[N]T` a call of a fn that returns one gives back.  A generic
+# template's (its T unbound) and a call through a local fn value are not
+# judged.
+fn ca_call_array_shape(sm: *Sema, call: *Expr) -> Option<ArrayDims>
+    if call.func_name.len == 0 or sema_is_local(sm, call.func_name)
+        return None
+    let f: *FnDef = cc_named_fn(sm, call)
+    if f == null or f.type_params != null or f.ret_array_param == null
+        return None
+    let p: *Param = f.ret_array_param
+    if p.param_array_shape != null or p.param_array_size <= 0
+        return None
+    Some(array_dims_1d(p.param_array_size, p.param_array_elem_type, p.param_type_name))
 
 # The N-D array a name or field is (nd_array_base_shape), or null.
 fn ca_nd_shape(sm: *Sema, base: *Expr) -> *ArrayShape
@@ -1810,6 +1875,73 @@ fn ca_place_dims(sm: *Sema, value: *Expr) -> Result<ArrayDims, DimsMiss>
         if value.left.kind != ExprKind.Index and ca_place_dims(sm, value.left).is_ok()
             return Err(DimsMiss.NotArray)
     Err(DimsMiss.Unknown)
+
+# The 1-D `[N]T` the place `e` is; None for an N-D array, no array, or one
+# Sema can't tell.
+pub fn ca_place_1d(sm: *Sema, e: *Expr) -> Option<ArrayDims>
+    # `*(p + k)` with `p: *[N]T` is the `[N]T` k arrays on.
+    if e.kind == ExprKind.Unary and e.op == OpKind.Deref and e.operand != null
+        let o: *Expr = e.operand
+        if o.kind == ExprKind.Binary and (o.op == OpKind.Add or o.op == OpKind.Sub)
+            return ca_array_ptr_shape(sm, o.left)
+    match ca_place_dims(sm, e)
+        Ok(d) =>
+            if d.rank == 1
+                return Some(d)
+            None
+        Err(_) => None
+
+# The 1-D `[N]T` the local `name_sv` is, as ca_place_1d.
+pub fn ca_local_1d(sm: *Sema, name_sv: StrView) -> Option<ArrayDims>
+    var env: RefEnv
+    var is_local: bool = false
+    let loc: *LocalVar = ref_local_in(ref_env_of(@env, null, sm), name_sv, @is_local)
+    if loc == null or lv_var_type(loc) != TypeKind.Array or
+            lv_array_shape(loc) != null or lv_array_size(loc) <= 0
+        return None
+    Some(array_dims_1d(lv_array_size(loc), lv_array_elem_type(loc), lv_name(loc)))
+
+# `v` as its slot sees it when it is surely no array: a scalar, a pointer,
+# `null` or a known struct.  None when it is an array or Sema can't tell.
+pub fn ca_no_array_value(sm: *Sema, v: *Expr) -> Option<SlotFit>
+    if v.kind != ExprKind.NilLit
+        var t: SemaTy
+        let k: TypeKind = sema_expr_ty(sm, v, @t)
+        if k == TypeKind.Array or k == TypeKind.Unknown
+            return None
+    let f: SlotFit = skf_value(sm, v)
+    match f.value_class
+        ValueClass.Unknown => None
+        _ => Some(f)
+
+# `[N]T`, as the declaration wrote it.
+pub fn ca_eprint_array(d: @ArrayDims)
+    let n: i64 = d.dims[0] as i64
+    eprint("[{n}]")
+    if d.leaf == TypeKind.Struct
+        eprint_source_type(d.name)
+    else
+        sk_eprint_kind(d.leaf)
+
+# A by-value `[N]T` param given a value that is no array, in ritz0's words
+# (let_rules.another_arg), at the argument.
+fn ca_no_array_arg(sm: *Sema, call: *Expr, fname_sv: StrView, argno: i32, arg: *Expr, p: *Param)
+    if p.param_type != TypeKind.Array or p.param_array_shape != null or p.param_array_size <= 0
+        return
+    let v: SlotFit = match ca_no_array_value(sm, arg)
+        Some(found) => found
+        None => return
+    if not ca_report(sm, call, arg, fname_sv, argno)
+        return
+    let want: ArrayDims = array_dims_1d(p.param_array_size, p.param_array_elem_type,
+                                        p.param_type_name)
+    eprints("parameter `")
+    eprint_bytes(p.name)
+    eprints("` is declared `")
+    ca_eprint_array(@want)
+    eprints("` but its argument is a `")
+    sk_eprint_value(@v)
+    eprints("`\n")
 
 # What `arg` points at, for a param that takes an array by address (ref_arg_dims).
 fn ca_ref_dims(sm: *Sema, arg: *Expr) -> Result<ArrayDims, DimsMiss>
@@ -2215,6 +2347,7 @@ fn ca_array(sm: *Sema, call: *Expr, fname_sv: StrView, argno: i32, arg: *Expr, p
             Some(d) =>
                 src = d
             None =>
+                ca_no_array_arg(sm, call, fname_sv, argno, arg, p)
                 return
     if p.param_type == TypeKind.Array
         if literal == 0 and src.dims[0] != p.param_array_size

@@ -1,0 +1,158 @@
+# ritz1/src/print_check.ritz - what a print literal can't print, on Sema
+#
+# A print builtin (print, eprint, println, eprintln, write, writeln) and
+# format_into are refused here, in ritz0's words, where ritz0 refuses them:
+#
+#   cstr     a `c"..."` literal with a `{placeholder}`: it would be written
+#            verbatim (print / eprint, format_into)
+#   display  `{x}` of a value with no Display impl and no intrinsic form: a
+#            struct or enum of the program's, or a float
+#   debug    `{x:?}` of a value with no Debug impl, no auto-derived one and
+#            no intrinsic form: an enum of the program's, a StrView, or a
+#            float (a struct's Debug is auto-derived)
+#   writer   a print that calls a Display impl, or a write / writeln, when the
+#            Writer the compiler builds has a sink that does not take a view
+#
+# call_check calls print_check_call at each print call, and interp_check
+# print_check_value at each placeholder it parses.
+# A value is refused only when Sema types it for sure and the emitter's
+# dispatch (emitter_print.ritz's fmt_print_value) would find nothing for it:
+# no impl in the module (ast_query's trait_impl_method, as the emitter
+# reads it) and no `<type>_<method>` fn.  A reference, a pointer, an
+# integer, a bool, a view and a generic instance print intrinsically or
+# through impls Sema does not resolve, and are left to the emitter, which
+# refuses what Sema missed in the same words.
+
+import ritzlib.sys
+import ritzlib.io
+import ritzlib.strview
+import ritzlib.string
+
+import ast
+import types
+import ast_helpers
+import ast_expr_syntax   # primitive_name_sv
+import ast_query     # trait_impl_method, writer_struct, user_enum_index
+import interp_text   # interp_cstr_has_placeholder, interp_split_literal
+import sema
+import sema_type     # sema_expr_ty
+
+# The literal whose Writer was last refused: one report per print.
+var g_pc_writer_lit: *Expr = null
+
+# At a print builtin or format_into call `e`, before its placeholders: a
+# c-string that would print a placeholder verbatim, and the Writer a
+# write / writeln prints through.
+pub fn print_check_call(sm: *Sema, e: *Expr)
+    if e.args == null
+        return
+    let name: StrView = e.func_name
+    if name.eq("print") or name.eq("eprint")
+        let fix: StrView = "printed verbatim. Use a plain string literal `\"...\"` here, or `{{` to print a literal brace"
+        pc_c_literal(sm, e.args, fix)
+    else if name.eq("format_into") and e.args.next != null and e.args.next.next == null
+        let fix: StrView = "appended verbatim. Use a plain string literal `\"...\"` here, or `{{` for a literal brace"
+        pc_c_literal(sm, e.args.next, fix)
+    else if name.eq("write") or name.eq("writeln")
+        match interp_split_literal(e)
+            Some(lit) => pc_writer(sm, lit)
+            None => pass
+
+# `{x}` (spec "") or `{x:?}` (spec "?") of `lit`, a literal the emitter
+# prints through Display / Debug.
+pub fn print_check_value(sm: *Sema, lit: *Expr, x: *Expr, spec: StrView)
+    var t: SemaTy
+    let kind: TypeKind = sema_expr_ty(sm, x, @t)
+    if spec.is_empty()
+        pc_display(sm, lit, kind, t.name)
+    else if spec.eq("?")
+        pc_debug(sm, lit, kind, t.name)
+
+# A `c"..."` `lit` holding a placeholder; `fix` ends ritz0's sentence.
+fn pc_c_literal(sm: *Sema, lit: *Expr, fix: StrView)
+    if lit.kind != ExprKind.CstringLit or not interp_cstr_has_placeholder(lit.string_val)
+        return
+    sema_error_at(sm, lit.span.line, lit.span.col)
+    eprints("`c\"...\"` literals do not interpolate: the placeholder would be ")
+    eprints(fix)
+    eprints("\n")
+
+fn pc_display(sm: *Sema, lit: *Expr, kind: TypeKind, name: StrView)
+    if kind == TypeKind.F32 or kind == TypeKind.F64
+        pc_need_impl(sm, lit, primitive_name_sv(kind), "Display", "show")
+        return
+    if pc_user_type(sm, kind, name) == UserType.Neither
+        return
+    if pc_has_impl(sm, name, "Display", "show")
+        pc_writer(sm, lit)
+        return
+    pc_missing(sm, lit, name, "Display")
+
+# A StrView's Debug is ritzlib.fmt's impl alone.
+fn pc_debug(sm: *Sema, lit: *Expr, kind: TypeKind, name: StrView)
+    if kind == TypeKind.F32 or kind == TypeKind.F64
+        pc_need_impl(sm, lit, primitive_name_sv(kind), "Debug", "show_debug")
+    else if kind == TypeKind.Struct and name.eq("StrView")
+        pc_need_impl(sm, lit, name, "Debug", "show_debug")
+    else if pc_user_type(sm, kind, name) == UserType.Enum
+        pc_need_impl(sm, lit, name, "Debug", "show_debug")
+
+# What a by-value type the program declares is.
+enum UserType
+    Neither    # not one of the program's, or one with an intrinsic form
+    Struct
+    Enum
+
+# A view and a generic instance are Neither: the first prints
+# intrinsically, the second through impls Sema does not resolve.
+fn pc_user_type(sm: *Sema, kind: TypeKind, name: StrView) -> UserType
+    if kind != TypeKind.Struct or name.ptr == null or name.is_empty() or name.eq("StrView")
+        return UserType.Neither
+    if name.find_byte('$') < name.len
+        return UserType.Neither
+    match user_enum_index(sm.pctx, name)
+        Some(_) => return UserType.Enum
+        None => pass
+    if sema_find_struct(sm, name) != null
+        return UserType.Struct
+    UserType.Neither
+
+# The emitter dispatches `name`'s `method` to a `tname` impl, or to a
+# specialised `<name>_<method>` fn.
+fn pc_has_impl(sm: *Sema, name: StrView, tname: StrView, method: StrView) -> bool
+    if trait_impl_method(sm.module, name, tname, method, false) != null
+        return true
+    var symbol: String = string_from(name)
+    symbol.push('_')
+    symbol.push_str(method)
+    sema_find_fn(sm, symbol.as_view()) != null
+
+fn pc_need_impl(sm: *Sema, lit: *Expr, name: StrView, tname: StrView, method: StrView)
+    if not pc_has_impl(sm, name, tname, method)
+        pc_missing(sm, lit, name, tname)
+
+fn pc_missing(sm: *Sema, lit: *Expr, name: StrView, tname: StrView)
+    sema_error_at(sm, lit.span.line, lit.span.col)
+    eprints("type `")
+    eprints(name)
+    eprints("` doesn't implement ")
+    eprints(tname)
+    eprints("; add `impl ")
+    eprints(tname)
+    eprints(" for ")
+    eprints(name)
+    eprints("`\n")
+
+# The Writer `lit`'s print builds or is given: its sink must take a view.
+# A program with no Writer is the emitter's to refuse.
+fn pc_writer(sm: *Sema, lit: *Expr)
+    if lit == g_pc_writer_lit
+        return
+    let st: *StructDef = match writer_struct(sm.module)
+        Some(found) => found
+        None => return
+    if writer_sink_takes_a_view(st)
+        return
+    g_pc_writer_lit = lit
+    sema_error_at(sm, lit.span.line, lit.span.col)
+    eprints("the Writer's sink must be `fn(@&Writer, StrView) -> i64`, as ritzlib.fmt.Writer declares it: a print hands it each piece as one view\n")
