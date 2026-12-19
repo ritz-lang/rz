@@ -9,9 +9,8 @@
 # tools/ci_local.py --parallel, in other checkouts).  `pack` writes this
 # checkout's projects/ritz/ritz1/build as a toolchain-<key> artifact
 # (tools/toolchain_tarball.py, the format a published toolchain uses);
-# `seed` installs it with fresh mtimes (tools/toolchain_gate.py seed) and
-# adopts it under this job's seed stamps (ritz1/Makefile adopt-seeded), so
-# the job's `make ritz1-bootstrap` is a no-op instead of a second bootstrap.
+# `seed` installs it with fresh mtimes (tools/toolchain_gate.py seed), so the
+# job's `make ritz1-bootstrap` is a no-op instead of a second bootstrap.
 # The native rz goes with them (rz-<key>.tar: projects/rz/build, the
 # binaries `./rz` builds with ritz0 and the key it stamps them with), so a
 # job's first `./rz` runs it instead of building rz and rz.harland.
@@ -80,10 +79,6 @@ seed)
     KEY="${KEY#toolchain-}"
     python3 projects/ritz/tools/toolchain_gate.py seed HEAD --key "$KEY" \
         --publish-dir "$DIR" --cache "$DIR/.cache" --checkout "$ROOT" >/dev/null
-    # The toolchain job may have built under a seed this job's make would
-    # not pick (a gate's base seed); adopt the build under this job's
-    # stamps, or every make here rebuilds the compiler it was handed.
-    make -s -C projects/ritz/ritz1 adopt-seeded >/dev/null
     if [[ ! -f "$DIR/rz-$KEY.tar" ]]; then
         echo "error: no rz-$KEY.tar in $DIR; did the toolchain job build the native rz?" >&2
         exit 1

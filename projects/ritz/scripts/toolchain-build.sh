@@ -71,6 +71,12 @@ if [[ -n "$SEED" && "$SEED" != ritz0 ]]; then
     fi
     echo "=== Building ritz1_bootstrap + ritz1 (toolchain-$KEY, seed $MAKE_SEED) ==="
     make -C projects/ritz ritz1-bootstrap SEED="$MAKE_SEED"
+    # No other checkout can resolve a base seed by its key: pin it to the
+    # build, so the jobs handed this build, and rz rebuilding a copy of
+    # it, compile with it and not ritz0 (ritz1/Makefile, SEED_PIN_DIR).
+    if [[ -n "${BASE_SEED:-}" ]]; then
+        make -s -C projects/ritz/ritz1 pin-seed SEED="$MAKE_SEED"
+    fi
 else
     echo "=== Building ritz1_bootstrap + ritz1 (toolchain-$KEY, seed ritz0) ==="
     make -C projects/ritz ritz1-bootstrap SEED=ritz0

@@ -248,6 +248,26 @@ export RITZ_PATH = $(shell cd .. && pwd)
 # seeding release on a release branch.
 SEED_COMPILER_SH ?= ../scripts/seed-compiler.sh
 RELEASE_SEED_SH = ../scripts/release-seed.sh
+# A build seeded by a compiler no other checkout can resolve by key (a
+# gate's base seed, ../scripts/base-seed.sh) keeps that compiler and its key
+# in $(SEED_PIN_DIR) (`make pin-seed SEED=<key>`, which toolchain-build.sh
+# runs).  A make given no SEED -- a gate job seeded with this build, rz
+# rebuilding a copy of it -- compiles with the pinned seed: the build's
+# objects came from it, and the two compilers' objects do not link
+# together (ritz1 names a global `g__<hash>`, ritz0 `g`).  An explicit SEED
+# drops the pin and rebuilds.
+SEED_PIN_DIR = $(BUILD_DIR)/seed
+SEED_PINNED :=
+ifeq ($(strip $(SEED)),)
+ifneq ($(wildcard $(SEED_PIN_DIR)/ritz1),)
+SEED_PINNED := $(strip $(file < $(SEED_PIN_DIR)/key))
+endif
+endif
+ifneq ($(SEED_PINNED),)
+override SEED := $(SEED_PINNED)
+SEED_MODE := seed
+SEED_COMPILER := $(abspath $(SEED_PIN_DIR)/ritz1)
+else
 ifeq ($(strip $(SEED)),)
 override SEED := $(shell $(RELEASE_SEED_SH) default 2>/dev/null)
 endif
@@ -276,6 +296,7 @@ $(error SEED=$(or $(SEED_RELEASE),$(SEED)): no published compiler for that toolc
 endif
 SEED_MODE := seed
 endif
+endif
 
 # A build is named by the seed that produced it.  Its mtime moves only when
 # the mode or the seed key changes, so switching `SEED=ritz0` <=> a key
@@ -286,6 +307,17 @@ $(SEED_STAMP): FORCE | $(BUILD_DIR)
 	@printf '%s %s\n' '$(SEED_MODE)' '$(SEED)' > $@.tmp; \
 	  cmp -s $@.tmp $@ 2>/dev/null || mv $@.tmp $@; \
 	  rm -f $@.tmp
+	@$(if $(SEED_PINNED),:,rm -rf $(SEED_PIN_DIR))
+
+# Pin the seed this build was made with (see SEED_PIN_DIR), dated to the
+# seed stamp so the objects it made stay current.
+.PHONY: pin-seed
+pin-seed: $(SEED_STAMP)
+	@test '$(SEED_MODE)' = seed || { echo "pin-seed: SEED=$(SEED) is not a seed compiler" >&2; exit 1; }
+	@mkdir -p $(SEED_PIN_DIR)
+	@cp '$(SEED_COMPILER)' $(SEED_PIN_DIR)/ritz1.tmp && mv -f $(SEED_PIN_DIR)/ritz1.tmp $(SEED_PIN_DIR)/ritz1
+	@printf '%s\n' '$(SEED)' > $(SEED_PIN_DIR)/key
+	@touch -r $(SEED_STAMP) $(SEED_PIN_DIR)/ritz1 $(SEED_PIN_DIR)/key
 
 # How a ritzlib module becomes its object.  ritz0 mode goes through the CAS
 # store (a Python driver around ritz0); seed mode compiles it with the seed
@@ -346,20 +378,6 @@ $(RITZ0_STAMP): FORCE | $(BUILD_DIR)
 
 .PHONY: FORCE
 FORCE:
-
-# A build seeded from the toolchain job's hand-off (scripts/toolchain-handoff.sh
-# seed) was made under the seed that job chose: a gate with nothing published
-# seeds from its base's ritz1 (scripts/toolchain-build.sh), where this make
-# picks its own.  The stamps every .ll depends on then differ, and make would
-# rebuild the compiler it was handed.  Adopting writes this make's stamps
-# and dates them to the seeding (the ritz1.seeded marker), so the handed-off
-# build stays current.  Refused on a tree that was not seeded, where it would
-# hide a real change of seed.
-SEEDED_MARKER = $(BUILD_DIR)/ritz1.seeded
-.PHONY: adopt-seeded
-adopt-seeded: $(SEED_STAMP) $(RITZ0_STAMP)
-	@test -f $(SEEDED_MARKER) || { echo "adopt-seeded: no $(SEEDED_MARKER), not a seeded build" >&2; exit 1; }
-	@touch -r $(SEEDED_MARKER) $(SEED_STAMP) $(RITZ0_STAMP)
 
 # Compile .ritz to .ll (1:1, with imports as external declarations).
 # All modules use --no-runtime: main.ritz defines main(), and _start comes
