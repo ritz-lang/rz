@@ -15,6 +15,7 @@
 #   cmd.in_job(@job)                      the child starts in that job (Harland)
 #   cmd.exact_caps()                      the seeds only, nothing ambient (Harland)
 #   cmd.batch()                           homed off the BSP (Harland); nothing on Linux
+#   cmd.own_group(); child.stop_group()   the child's group, and what it started, killed (Linux)
 #   Command.new(path)                     argv[0] is path
 #   cmd.arg(text)                         one more argument, copied
 #   cmd.current_dir(dir)                  the child starts in dir
@@ -36,7 +37,8 @@ import ritzlib.command
 import ritzlib.term
 import ritzlib.cap { CapHandle, SPAWN_SEEDS_MAX }
 import ritzlib.job { Job }
-import ritzlib.fs { cwd, symlink, unlink }
+import ritzlib.fs { cwd, is_dir, symlink, unlink }
+import ritzlib.time { sleep_ms }
 import ritzlib.testlib { sandbox_path }
 
 # A pipe, or one whose ends are closed if pipe() failed (every use then fails).
@@ -445,6 +447,74 @@ fn test_stop_kills_and_collects_a_running_child_and_leaves_a_collected_one() -> 
     assert try_of(@&child) == -1000 - 10, "killed and collected: nothing left to wait for"
     child.stop()
     assert try_of(@&child) == -1000 - 10, "a second stop changes nothing"
+    0
+
+# A shell that starts a grandchild, says its pid, and waits on it.
+fn grandparent(group: bool) -> Command
+    let args: [3]StrView = ["sh", "-c", "sleep 30 & echo $!; wait"]
+    var cmd: Command = command("/bin/sh", @args)
+    if group
+        cmd.own_group()
+    cmd
+
+# The grandchild's pid as the shell `cmd` printed it, the shell left running.
+fn grandchild_of(out: @&Pipe) -> i32
+    var line: String = string_new()
+    var buf: [32]u8
+    while not line.as_view().contains("\n")
+        match out.read.read(@buf)
+            Ok(n) =>
+                if n <= 0
+                    return -1
+                let got: [u8] = @buf
+                line.push_span(got[0..n])
+            Err(_) => return -1
+    line.as_view().trim().parse_i64().unwrap_or(-1) as i32
+
+# True once `pid` has gone (and been reaped by init), within two seconds.
+fn gone(pid: i32) -> bool
+    var proc_dir: String = string_from("/proc/")
+    format_into(@&proc_dir, "{pid}")
+    for i in 0..200
+        if not is_dir(proc_dir.as_view())
+            return true
+        sleep_ms(10)
+    false
+
+[[test]]
+fn test_stop_group_ends_what_the_child_started() -> i32
+    var cmd: Command = grandparent(true)
+    var out: Pipe = new_pipe()
+    cmd.stdout_to(@out.write)
+    var child: Child = started(cmd.spawn())
+    out.write.close()
+    let grandchild: i32 = grandchild_of(@&out)
+    out.read.close()
+    assert grandchild > 0, "the shell named its grandchild"
+    child.stop_group()
+    assert try_of(@&child) == -1000 - 10, "the child is killed and collected"
+    assert gone(grandchild), "the grandchild went with its group"
+    child.stop_group()
+    assert try_of(@&child) == -1000 - 10, "a second stop_group changes nothing"
+    0
+
+[[test]]
+fn test_stop_leaves_a_grandchild_outside_a_group_running() -> i32
+    var cmd: Command = grandparent(false)
+    var out: Pipe = new_pipe()
+    cmd.stdout_to(@out.write)
+    var child: Child = started(cmd.spawn())
+    out.write.close()
+    let grandchild: i32 = grandchild_of(@&out)
+    out.read.close()
+    assert grandchild > 0, "the shell named its grandchild"
+    child.stop_group()
+    assert not gone(grandchild), "without own_group only the child is stopped"
+    var pid_text: String = string_new()
+    format_into(@&pid_text, "{grandchild}")
+    let kill_args: [3]StrView = ["kill", "-9", pid_text.as_view()]
+    var killer: Child = started(command("/bin/kill", @kill_args).spawn())
+    assert exit_of(@&killer) == 0, "the grandchild is cleaned up"
     0
 
 # What a started child wrote to stdout, and its exit code (-1000 - errno

@@ -5679,12 +5679,14 @@ close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
 | `environment` | `fn(self: @&Command, entries: Span<StrView>)` | Give the child `entries` (`"KEY=VALUE"` views, alive until the spawn). On Linux that list replaces the caller's environment. On Harland the kernel still places `TMPDIR=/tmp` first and does not write a supplied copy of that same entry again; more than 64 entries is `Err(TooBig)` |
 | `trace` | `fn(self: @&Command)` | Start the child under Harland's debug stub (`spawn_traced`): it stops before its first instruction for the debugger on COM2 (`projects/rdb/DESIGN.md`). Harland only: Linux's `spawn` is `Err(NoSys)` once traced; Harland's is `Err(Again)` while another program is traced |
 | `controlling_terminal` | `fn(self: @&Command)` | Start the child in a session of its own with its stdin, which must be a terminal (a pty's slave), as its controlling terminal, so it gets the terminal's signals (SIGWINCH, Ctrl-C). A stdin that is not a terminal makes the child exit 127. Linux only: Harland's `spawn` is `Err(NoSys)` with it set |
+| `own_group` | `fn(self: @&Command)` | Start the child as the leader of a new process group, so `stop_group` kills what it starts with it. Linux calls setpgid(2) in the forked child; Harland has no process groups (a job is its group: `in_job`, then `Job.end`), so there it changes nothing |
 | `spawn` | `fn(self: @Command) -> Result<Child, Errno>` | Start it: `Err(NoEnt)`, `Err(Acces)` for a program that can't run or a directory, a symlink to one included (Linux checks before forking), `Err(BadF)` for a closed stream fd, `Err(NoMem)` when an `arg` copy was not kept |
 | `pid` | `fn(self: @Child) -> i32` | The child's process id |
 | `wait` | `fn(self: @&Child) -> Result<i32, Errno>` | Sleep until it exits: its exit code, 128 + n if signal n killed it; `Err(Child)` the second time |
 | `try_wait` | `fn(self: @&Child) -> Result<Option<i32>, Errno>` | `wait` that never sleeps (AGAST #4959): `Ok(Some(code))` once it has exited (collected), `Ok(None)` while it runs; `Err(Child)` once collected |
 | `kill` | `fn(self: @Child) -> Result<(), Errno>` | Stop it (SIGKILL; Harland's kill, 92): `wait` then collects 137. `Err(Srch)` once it is collected |
 | `stop` | `fn(self: @&Child)` | Kill it and collect it, whatever its state: for giving up on a child |
+| `stop_group` | `fn(self: @&Child)` | Kill its process group (SIGKILL), then `stop` it: with `own_group`, whatever it started dies too. A collected child is left alone, so a reused pid is never signalled. On Harland, `stop` |
 
 A bounded run polls the pipes and `try_wait` until a deadline, then `kill`s
 and `wait`s: ritz-lsp's ritz1 check, on both targets.
