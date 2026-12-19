@@ -524,6 +524,41 @@ fn main() -> i32
 Report: `ptr-return`. Counts each API fn (a `pub` free fn, or any method of an
 inherent `impl`) whose return type is, or wraps, a raw `*T`.
 
+#### S-PTR-8 A run of values is an array literal, not elements stored by hand
+
+**Status: ENFORCED**
+
+A fixed run of values (an argv, a list of names, a table of options) is
+written once, as an array literal: passed straight to a `[T]` parameter, bound
+as a `[T]` view, or held as a `[]T` array whose length is the literal's
+(LANGUAGE_SPEC §3.3, §3.4). A run that grows is a `Vec`. Never declare an
+`[8]T`, store elements one index at a time beside a count, and hand
+`span_from_ptr(@argv[0], argc)` on: the count and the stores have to be kept in
+step by hand, and the slots past the count are garbage a later edit will read.
+
+Enforced by: `make tools-ratchets`. `tools/test_standard_callers.py` pins each
+project's count of `span_from_ptr(@x[0], n)` over a local array
+(`standard_report.py --hand-built-spans`) down-only. A whole local array is
+`@x` (`@&x` for a callee that fills it); a prefix of it is a slice of that
+span, `let all: [u8] = @buf` then `all[0..n]`.
+
+```ritz
+import ritzlib.strview
+
+fn count_flags(args: [StrView]) -> i64
+    var n: i64 = 0
+    for a in args
+        if a.starts_with("-")
+            n += 1
+    n
+
+fn main() -> i32
+    let model: StrView = "sonnet"
+    let base: []StrView = ["-p", "--verbose"]
+    let extra: [StrView] = ["--model", model]
+    (count_flags(@base) + count_flags(extra) + count_flags(["-q", "x"]) - 4) as i32
+```
+
 #### S-TEXT-1 `c"..."` is for C interop only
 
 **Status: ENFORCED**

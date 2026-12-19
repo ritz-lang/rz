@@ -125,6 +125,17 @@ belongs only at a C-interop boundary, so the count only goes down
 prefix only when it directly precedes a literal's opening quote and isn't
 the tail of a longer identifier; quotes inside a literal, a char literal or
 a ``#`` comment are not literals.
+
+HAND-BUILT SPANS (#6808)
+------------------------
+
+``--hand-built-spans`` counts calls ``span_from_ptr(@x[0], n)`` (``@&x``, and
+``span_from_ptr<T>``, too) whose ``x`` is declared in the same file as an
+array local, ``let x: [N]T`` or ``var x: [N]T``, grouped by project like
+``--c-literals``.  STANDARD.md S-PTR-8: a run of values is an array literal,
+a ``[]T`` local or a ``Vec``, lent as ``@x`` or passed straight to a
+``[T]`` slot, never elements stored by hand beside a count kept in step.
+tools/test_standard_callers.py pins the count per project, down only.
 """
 
 from __future__ import annotations
@@ -793,6 +804,31 @@ def c_literals_by_project(roots: list[Path]) -> dict[str, int]:
     return dict(sorted(out.items()))
 
 
+HAND_SPAN_RE = re.compile(r"(?<![\w.])span_from_ptr\s*(?:<[^>()]*>)?\s*\(\s*@&?\s*(\w+)\s*\[\s*0\s*\]")
+ARRAY_LOCAL_RE = re.compile(r"^\s*(?:let|var)\s+(\w+)\s*:\s*\[[^\]]+\]")
+
+
+def count_hand_built_spans(text: str) -> list[tuple[int, str]]:
+    """(line, name) of each `span_from_ptr(@x[0], n)` in `text` whose `x` the
+    same file declares as an `[N]T` local (S-PTR-8)."""
+    lines = text.split("\n")
+    arrays = {m.group(1) for ln in lines if (m := ARRAY_LOCAL_RE.match(strip_comment(ln)))}
+    return [(i, m.group(1)) for i, ln in enumerate(lines, 1)
+            for m in HAND_SPAN_RE.finditer(strip_comment(ln)) if m.group(1) in arrays]
+
+
+def hand_built_spans_by_project(roots: list[Path]) -> dict[str, int]:
+    """{project: hand-built span count} over every .ritz file under `roots`."""
+    out: dict[str, int] = {}
+    for root in roots:
+        for f in _ritz_files(root, Path("/nonexistent")):
+            rel = f.relative_to(root)
+            key = rel.parts[0] if len(rel.parts) > 1 else "."
+            n = len(count_hand_built_spans(f.read_text(errors="replace")))
+            out[key] = out.get(key, 0) + n
+    return dict(sorted(out.items()))
+
+
 def c_literal_breaches(counts: dict[str, int], pins: dict[str, int]) -> list[str]:
     """Projects whose `c"..."` count is above its pin (an unpinned project's pin is 0).
 
@@ -848,8 +884,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lib", type=Path, help="the library for --callers (default: ritzlib)")
     ap.add_argument("--c-literals", action="store_true",
                     help='count c"..." literals per project under PATHs (default: projects/)')
+    ap.add_argument("--hand-built-spans", action="store_true",
+                    help="count span_from_ptr(@x[0], n) over a local array per project (S-PTR-8)")
     args = ap.parse_args(argv)
     ritz = Path(__file__).resolve().parent.parent
+    if args.hand_built_spans:
+        counts = hand_built_spans_by_project(args.paths or [ritz.parent])
+        if args.json:
+            print(json.dumps({"total": sum(counts.values()), "by_project": counts}, indent=2))
+            return 0
+        print(f"span_from_ptr(@x[0], n) over a local array: {sum(counts.values())} (STANDARD.md S-PTR-8)")
+        for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            print(f"  {v:>6}  {k}")
+        return 0
     if args.c_literals:
         counts = c_literals_by_project(args.paths or [ritz.parent])
         if args.json:

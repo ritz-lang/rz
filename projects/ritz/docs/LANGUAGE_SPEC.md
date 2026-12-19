@@ -1101,6 +1101,34 @@ let a: [3]i64 = [1, 2]       # error: an array literal of 2 elements for a `[3]i
 let b: [3]i64 = [7; 2]       # error: the same
 ```
 
+#### Inferred length
+
+`[]T` is an `[N]T` whose N is the length of the array literal or fill it is
+initialised with, so the length is written once, by the elements themselves
+(LARB R82). It is the type of a `let`, `var`, `const` or global
+`var` with a literal for its value, and only that:
+
+```ritz
+const PRIMES: []i64 = [2, 3, 5, 7]
+
+fn main() -> i32
+    let names: []StrView = ["-p", "--model", "sonnet"]
+    var zeros: []u8 = [0; 3]
+    zeros[2] = 1
+    (PRIMES.len + names.len + zeros.len - 10) as i32 + zeros[2] as i32 - 1
+```
+
+The binding is an ordinary `[N]T`: `.len` is N, `@names` lends it to a `[T]`
+slot, and the elements take T as any literal's do. Only the outermost length is
+inferred (`[][2]i64` is fine; `[2][]i64` isn't). A `[]T` anywhere else (a
+parameter, a field, a return type, a local with no literal) is an error at its
+`[`; give it a length, or a literal to take one from:
+
+```ritz expect-error="`[]T` takes its length from an array literal: only a binding initialised with one can have it"
+fn first(xs: []i64) -> i64
+    xs[0]
+```
+
 An array whose element type has drop glue (§13.6) must be initialised where it is
 declared: `var a: [2]S` with no `=` is an error at the name (LARB R39, AGAST
 #3305). Storing an element drops the old one, so every element must always hold
@@ -1249,6 +1277,51 @@ fn main() -> i32
         Some(f) => f[0] as i32
         None => 0
 ```
+
+#### An array literal as a span
+
+An array literal or fill fits a `[T]` slot directly: it is a view of a copy of
+the literal, an `[N]T` whose T is the slot's and N the literal's count (LARB
+R82). How long the copy lives depends on the slot:
+
+- **A call's argument**, `command(bin, ["-p", "--model", model])`: the copy is
+  the call's temporary, as `@[..]` always was (§13.3), dropped when the
+  statement ends.
+- **A `let` or `var`'s value**, `let args: [StrView] = ["-p", m]`: the copy
+  lives as long as the binding. It is a hidden `[]T` local named `args[..]`,
+  and `args` views it, so the borrow rules see an array local and its view.
+
+```ritz
+fn total(xs: [i64]) -> i64
+    var t: i64 = 0
+    for x in xs
+        t += x
+    t
+
+fn main() -> i32
+    let tail: [i64] = [3, 4]
+    (total([1, 2]) + total(tail) + total([0; 3]) - 10) as i32
+```
+
+Anywhere else (a `return`, an `=`, a struct literal's field) the copy would
+be gone before the view is read, so it is refused at the literal:
+
+```ritz expect-error="an array literal fits a `[T]` slot only as a call's argument or a `let` or `var`'s value: anywhere else its copy would be gone"
+fn defaults() -> [i64]
+    [1, 2]
+```
+
+A bound one is held to its binding like any view of a local:
+
+```ritz expect-error="cannot return a reference to local `xs[..]`: it ends with the fn"
+fn defaults() -> [i64]
+    let xs: [i64] = [1, 2]
+    xs
+```
+
+This replaces building the array by hand, storing `argv[0]`, `argv[1]`, ...
+and passing `span_from_ptr(@argv[0], argc)` with a count kept in step
+(STANDARD.md S-PTR-8).
 
 `a[lo..hi]` slices a `Vec`, `Span` or `String`: elements `lo` up to but not
 including `hi`, and `a[lo..=hi]` includes `hi`. A slice of a `Span` is a `Span`
@@ -6401,7 +6474,8 @@ fn main() -> i32
 A struct or array literal is a temporary by the same rule: `@` or `@&` of one
 passed straight to a call, `sum(@Point { x: 1, y: 2 })` or `total(@[1, 2, 3])`,
 lends it until that call returns, when it is dropped. Anywhere else it is an
-error: bind the literal to a local first.
+error: bind the literal to a local first. An array literal into a `[T]`
+parameter needs no `@`: `total([1, 2, 3])` lends it the same way (§3.4).
 
 ```ritz
 struct Point

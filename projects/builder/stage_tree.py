@@ -58,6 +58,7 @@ PYTHON_FILES = [
     "projects/ritz/resolve.py",
     "projects/ritz/tools/known_failures.py",
     "projects/ritz/tools/ticket_refs.py",
+    "projects/ritz/ritz0/array_rules.py",
     "projects/ritz/ritz0/bench_runner.py",
     "projects/ritz/ritz0/binder_names.py",
     "projects/ritz/ritz0/compiler_identity.py",

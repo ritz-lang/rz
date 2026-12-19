@@ -4,7 +4,7 @@ that outlive them (ref_rules).  Split out of type_checker.py to keep it
 under LARB's file-size limit (AGAST #3522)."""
 
 import copy
-from typing import Optional
+from typing import List, Optional
 
 import array_rules
 import enum_rules
@@ -41,6 +41,12 @@ class RefChecksMixin:
             self._slot_error(array_rules.RAW_ARRAY_POINTER_INTO_SPAN, expr.span)
             return
         if self._is_span(slot) and isinstance(actual, rast.ArrayType):
+            if isinstance(_ungrouped(expr), (rast.ArrayLit, rast.ArrayFill)):
+                # A call's argument was lent (_lend_literal) and a binding's
+                # split by the parser: what reaches here would dangle.
+                self._slot_reported.add(id(expr))
+                self._slot_error(array_rules.LITERAL_SPAN_ESCAPES, _ungrouped(expr).span)
+                return
             self._report_value_into_ref(expr, slot)
             return
         mismatch = self._span_of_other_element(actual, slot)
@@ -56,6 +62,34 @@ class RefChecksMixin:
         addr = isinstance(expr, rast.UnaryOp) and expr.op in ('&', '@', '&mut', '@&')
         self._slot_error(ref_rules.ADDR_INTO_VALUE if addr else ref_rules.REF_INTO_VALUE,
                          expr.span)
+
+    def _lend_literal(self, args: List[rast.Expr], i: int, slot: Optional[rast.Type],
+                      type_params=(), type_args=()) -> rast.Expr:
+        """`args[i]` for a `[T]` / `Span<T>` slot (LANGUAGE_SPEC §3.4): an array
+        literal or fill there, bare or under `@`, is a `[N]T` copy lent to the
+        call for the statement, `@[..]`. Its N is its count and its T the
+        slot's (a callee's type param as `type_args` give it), which it takes
+        element by element. Anything else, or a T left for the callee to bind,
+        is returned as it is."""
+        arg = args[i]
+        slot = self._resolve_alias(slot) if slot is not None else None
+        if not (isinstance(slot, rast.NamedType) and slot.name == 'Span' and len(slot.args) == 1):
+            return arg
+        elem = slot.args[0]
+        if type_params and type_args and len(type_params) == len(type_args):
+            elem = _substitute(elem, dict(zip(type_params, type_args)))
+        if _names_any(elem, set(type_params or ())):
+            return arg
+        addr = arg if isinstance(arg, rast.UnaryOp) and arg.op in ('@', '&') else None
+        lit = _ungrouped(arg.operand if addr is not None else arg)
+        if not isinstance(lit, (rast.ArrayLit, rast.ArrayFill)):
+            return arg
+        count = len(lit.elements) if isinstance(lit, rast.ArrayLit) else lit.count
+        lit.slot_type = rast.ArrayType(lit.span, count, elem)
+        if addr is None:
+            addr = rast.UnaryOp(arg.span, '@', arg)
+            args[i] = addr
+        return addr
 
     def _points_at_array(self, actual: rast.Type) -> bool:
         """`actual` is the type of `@p` with `p` a `*[N]T`, `@[N]T` or `@&[N]T`."""
@@ -632,3 +666,35 @@ class RefChecksMixin:
             root = self._call_referent(expr)
         if root is not None and self._is_ref_slot(self._ret_slot()):
             self._report_once(expr, ref_rules.returns_local(root))
+
+
+def _ungrouped(expr: rast.Expr) -> rast.Expr:
+    while isinstance(expr, rast.Grouped):
+        expr = expr.expr
+    return expr
+
+
+def _names_any(ty: rast.Type, names: set) -> bool:
+    """`ty` names one of `names` (a callee's type params) anywhere in it."""
+    if not names or ty is None:
+        return False
+    if isinstance(ty, rast.NamedType):
+        return ty.name in names or any(_names_any(a, names) for a in ty.args)
+    if isinstance(ty, (rast.PtrType, rast.RefType, rast.ArrayType)):
+        return _names_any(ty.inner, names)
+    if isinstance(ty, rast.TupleType):
+        return any(_names_any(e, names) for e in ty.elements)
+    return False
+
+
+def _substitute(ty: rast.Type, subst: dict) -> rast.Type:
+    """`ty` with each type param named in `subst` replaced by its type arg."""
+    if isinstance(ty, rast.NamedType):
+        if ty.name in subst and not ty.args:
+            return subst[ty.name]
+        return rast.NamedType(ty.span, ty.name, [_substitute(a, subst) for a in ty.args])
+    if isinstance(ty, (rast.PtrType, rast.RefType)):
+        return type(ty)(ty.span, _substitute(ty.inner, subst), ty.mutable)
+    if isinstance(ty, rast.ArrayType):
+        return rast.ArrayType(ty.span, ty.size, _substitute(ty.inner, subst))
+    return ty

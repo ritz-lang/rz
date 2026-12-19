@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""A bare array literal doesn't fit a `[T]` slot (LANGUAGE_SPEC §13.4, AGAST #6549).
+"""A bare array literal in a `[T]` slot, for every element type (LANGUAGE_SPEC
+§3.4).
 
-A `[T]` is a `Span<T>`, a reference to elements somewhere else, and an array
-literal is a value: `[1, 2]` doesn't fit, `@[1, 2]` does.  ritz0 said so for
-every element type; ritz1 only refused some, in its own words, and passed a
-`[StrView]` literal's address where the Span goes, which clang then refused.
+A `[T]` is a `Span<T>`, a reference to elements somewhere else. An array
+literal there is a view of a copy of it: lent to a call for the statement, or
+held as long as a `let` binding. Anywhere else (a field, a tail) the copy would
+be gone, so it is refused at the literal.  ritz1 once passed a `[StrView]`
+literal's address where the Span goes, which clang then refused.
 
 Each row runs on ritz0, ritz1_bootstrap and ritz1, and all three must report
 the same `line:col: message`, whatever the element type.
@@ -12,7 +14,7 @@ the same `line:col: message`, whatever the element type.
 
 import pytest
 
-from ref_rules import VALUE_INTO_SHARED_REF
+from array_rules import LITERAL_SPAN_ESCAPES
 from test_ref_into_value import COMPILERS, _main
 from test_table_rows import assert_refusals, assert_runs
 
@@ -30,16 +32,17 @@ ELEMENTS = {
 
 # `{T}` is the element type, `{L}` the literal; `^` marks where the error lands.
 SITES = {
-    "argument": "fn count(xs: [{T}]) -> i64\n    xs.len\n\nfn f() -> i64\n    count(^{L})\n",
-    "let": "fn f() -> i64\n    let xs: [{T}] = ^{L}\n    xs.len\n",
     "field": "struct H\n    xs: [{T}]\n\nfn f() -> i64\n    let h = H { xs: ^{L} }\n    h.xs.len\n",
     "tail": "fn f() -> [{T}]\n    ^{L}\n",
 }
 
-# What does fit: `@` of the literal straight into a call, or of a local holding
-# it (a `let` of `@[..]` would outlive the literal's temporary).
+# What does fit: the literal, bare or under `@`, straight into a call; bare as
+# a `let`'s value; or `@` of a local holding it (a `let` of `@[..]` would
+# outlive the literal's temporary).
 BORROWED = {
     "argument": "fn count(xs: [{T}]) -> i64\n    xs.len\n\nfn f() -> i64\n    count(@{L})\n",
+    "bare-argument": "fn count(xs: [{T}]) -> i64\n    xs.len\n\nfn f() -> i64\n    count({L})\n",
+    "bare-let": "fn f() -> i64\n    let xs: [{T}] = {L}\n    xs.len\n",
     "let": "fn f() -> i64\n    let a: [2]{T} = {L}\n    let xs: [{T}] = @a\n    xs.len\n",
 }
 
@@ -51,7 +54,7 @@ def _fill(site_src, element):
 
 def _refusal_rows():
     return {f"bare_literal[{element}-{site}]":
-            (_main(_fill(SITES[site], element), "    0\n"), VALUE_INTO_SHARED_REF)
+            (_main(_fill(SITES[site], element), "    0\n"), LITERAL_SPAN_ESCAPES)
             for element in sorted(ELEMENTS) for site in sorted(SITES)}
 
 

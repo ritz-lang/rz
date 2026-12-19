@@ -13,12 +13,14 @@ Syntax features:
     See RERITZ.md for full specification.
 """
 
+import copy
 import re
 from dataclasses import replace
 from typing import List, Optional, Callable
 from tokens import Token, TokenType, Span, KEYWORDS
 from lexer import Lexer, LexerError, UNMATCHED_INDENT, relayout
 import ritz_ast as rast
+import array_rules
 import index_rules
 import interp_spec
 from qualified_access import module_item_access_removed
@@ -88,6 +90,51 @@ def _spliced(stmt: rast.Stmt) -> List[rast.Stmt]:
             and stmt.expr.child_splice):
         return stmt.expr.stmts + [rast.ExprStmt(stmt.span, stmt.expr.expr)]
     return [stmt]
+
+
+def _infer_length(ty: Optional[rast.Type], value: Optional[rast.Expr]) -> None:
+    """A binding's `[]T` takes its N from `value`, an array literal or fill
+    (LANGUAGE_SPEC §3.3): refused at the `[` when it is neither."""
+    if not (isinstance(ty, rast.ArrayType) and ty.size is None):
+        return
+    while isinstance(value, rast.Grouped):
+        value = value.expr
+    if isinstance(value, rast.ArrayLit):
+        ty.size = len(value.elements)
+    elif isinstance(value, rast.ArrayFill):
+        ty.size = copy.deepcopy(value.count)
+    else:
+        raise ParseError(array_rules.INFERRED_LENGTH, ty.span)
+
+
+def _span_type_element(ty: Optional[rast.Type]) -> Optional[rast.Type]:
+    """T of a `[T]` / `Span<T>` written as a binding's type; None otherwise."""
+    if isinstance(ty, rast.NamedType) and ty.name == 'Span' and len(ty.args) == 1:
+        return ty.args[0]
+    return None
+
+
+def _span_literal_split(stmt: rast.Stmt) -> List[rast.Stmt]:
+    """`let s: [T] = [a, b]` as the two bindings it stands for (LANGUAGE_SPEC
+    §3.4): the literal's array, `s[..]: []T`, living as long as `s`, then `s`
+    viewing it. A `var` views with `@&`. Anything else is `_spliced`'s."""
+    if not isinstance(stmt, (rast.LetStmt, rast.VarStmt)):
+        return _spliced(stmt)
+    elem = _span_type_element(stmt.type)
+    value = stmt.value
+    while isinstance(value, rast.Grouped):
+        value = value.expr
+    if elem is None or not isinstance(value, (rast.ArrayLit, rast.ArrayFill)):
+        return [stmt]
+    hidden = f"{stmt.name}[..]"
+    array = rast.ArrayType(stmt.type.span, None, copy.deepcopy(elem))
+    _infer_length(array, value)
+    is_var = isinstance(stmt, rast.VarStmt)
+    store = (rast.VarStmt if is_var else rast.LetStmt)(
+        value.span, hidden, array, stmt.value, stmt.name_span)
+    stmt.value = rast.UnaryOp(value.span, '@&' if is_var else '@',
+                              rast.Ident(value.span, hidden))
+    return [store, stmt]
 
 
 def _add_child(node: str, child: rast.Expr) -> rast.Stmt:
@@ -334,6 +381,8 @@ class Parser:
     def __init__(self, tokens: List[Token]):
         self.tokens = tokens
         self.pos = 0
+        # The next type parsed is a binding's own, which may be `[]T`.
+        self._inferred_ok = False
         # Undo log for token-list rewrites made while parsing speculatively:
         # `>>`/`>=` splits in type-argument context, (index, original_token)
         # (see _split_leading_gt), and continuation relayouts, (None,
@@ -974,9 +1023,20 @@ class Parser:
             raise ParseError(UNION_TYPE_REFUSED, self._current().span)
         return ty
 
+    def _binding_type(self) -> rast.Type:
+        """A `let`, `var` or `const`'s declared type, which alone may be
+        `[]T` (LANGUAGE_SPEC §3.3): _infer_length gives it the literal's N."""
+        self._inferred_ok = True
+        try:
+            return self.parse_type()
+        finally:
+            self._inferred_ok = False
+
     def _parse_type_primary(self, allow_type_args: bool = True) -> rast.Type:
         """Parse a type; a `|` after it is left for the caller."""
         span = self._current().span
+        # `[]T` is only the outermost type of a binding (_binding_type).
+        inferred_ok, self._inferred_ok = self._inferred_ok, False
 
         # @&T (mutable reference) - works in both legacy and RERITZ modes
         # Must check before @T
@@ -1030,6 +1090,14 @@ class Parser:
         # Array type: [N]T or [EXPR]T, or Slice type: [T]
         # Disambiguation: if after ] there's a type, it's an array; otherwise slice
         if self._at(TokenType.LBRACKET):
+            if self._peek(1) is not None and self._peek(1).type == TokenType.RBRACKET:
+                # `[]T`: an array as long as the literal it is initialised
+                # with, which _infer_length reads; only a binding's own type.
+                if not inferred_ok:
+                    raise ParseError(array_rules.INFERRED_LENGTH, span)
+                self._advance()
+                self._advance()
+                return rast.ArrayType(span, None, self._parse_type_primary(allow_type_args))
             self._advance()
             # Check if this is an array size expression
             # Array sizes start with: INT, IDENT (constant), (, -, ~
@@ -2029,7 +2097,7 @@ class Parser:
         stmts = []
         while not self._at(TokenType.DEDENT, TokenType.EOF):
             stmt = self.parse_stmt()
-            stmts.extend(_spliced(stmt))
+            stmts.extend(_span_literal_split(stmt))
             self._expect_stmt_end()
             self._skip_newlines()  # Skip newlines after each statement
 
@@ -2206,7 +2274,8 @@ class Parser:
         while not self._at(TokenType.DEDENT, TokenType.EOF):
             if self._at(TokenType.DOT):
                 raise ParseError(DOT_AFTER_CHILD, self._current().span)
-            stmts.extend(_childify(name, self.parse_stmt()))
+            for part in _span_literal_split(self.parse_stmt()):
+                stmts.extend(_childify(name, part))
             self._expect_stmt_end()
             self._skip_newlines()
         if self._at(TokenType.DEDENT):
@@ -2282,13 +2351,14 @@ class Parser:
         type_ann = None
         if self._at(TokenType.COLON):
             self._advance()
-            type_ann = self.parse_type()
+            type_ann = self._binding_type()
 
         value = None
         if self._at(TokenType.EQ):
             self._advance()
             value = self.parse_expr()
 
+        _infer_length(type_ann, value)
         return rast.LetStmt(span, name_tok.value, type_ann, value, name_tok.span)
 
     def parse_var(self) -> rast.VarStmt:
@@ -2300,13 +2370,14 @@ class Parser:
         type_ann = None
         if self._at(TokenType.COLON):
             self._advance()
-            type_ann = self.parse_type()
+            type_ann = self._binding_type()
 
         value = None
         if self._at(TokenType.EQ):
             self._advance()
             value = self.parse_expr()
 
+        _infer_length(type_ann, value)
         return rast.VarStmt(span, name_tok.value, type_ann, value, name_tok.span)
 
     def parse_asm(self) -> rast.AsmStmt:
@@ -3001,9 +3072,10 @@ class Parser:
         self._expect(TokenType.CONST)
         name = self._expect(TokenType.IDENT).value
         self._expect(TokenType.COLON)
-        const_type = self.parse_type()
+        const_type = self._binding_type()
         self._expect(TokenType.EQ)
         value = self.parse_expr()
+        _infer_length(const_type, value)
         return rast.ConstDef(span, name, const_type, value, is_pub=is_pub, attrs=attrs or [])
 
     def parse_var_def(self, is_pub: bool = False,
@@ -3017,7 +3089,7 @@ class Parser:
         var_type = None
         if self._at(TokenType.COLON):
             self._advance()
-            var_type = self.parse_type()
+            var_type = self._binding_type()
 
         value = None
         eq_span = None
@@ -3025,6 +3097,7 @@ class Parser:
             eq_span = self._current().span
             self._advance()
             value = self.parse_expr()
+        _infer_length(var_type, value)
 
         if var_type is None and value is None:
             raise ParseError("Module-level variable must have a type annotation or initializer", span)

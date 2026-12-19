@@ -30,6 +30,8 @@ from standard_report import (
     c_literals_by_project,
     callers_by_project,
     count_c_literals,
+    count_hand_built_spans,
+    hand_built_spans_by_project,
     count_callers,
     exempt_apis,
     ratchet_breaches,
@@ -778,3 +780,23 @@ def test_callers_count_method_calls_of_exempt_methods(tmp_path):
     sites = count_callers(tmp_path / "lib", [tmp_path / "proj"])
     got = sorted((s.api, Path(s.path).relative_to(tmp_path).as_posix(), s.line) for s in sites)
     assert got == [(".push_cstr", "proj/a/m.ritz", 3), (".push_cstr", "proj/a/m.ritz", 5)]
+
+
+def test_hand_built_spans_counts_a_view_of_a_local_array_only(tmp_path):
+    text = (
+        "fn f(v: Vec<u8>)\n"
+        "    var argv: [4]StrView = [\"\"; 4]\n"
+        "    let buf: [16]u8 = [0; 16]\n"
+        "    run(span_from_ptr<StrView>(@argv[0], 2))\n"     # counted
+        "    read(span_from_ptr(@&buf[0], 16))\n"            # counted: @&, no type args
+        "    read(span_from_ptr<u8>(v.data, v.len))\n"       # no local array
+        "    read(span_from_ptr<u8>(@other[0], 3))\n"        # not declared here
+        "    # span_from_ptr<u8>(@buf[0], 1)\n"              # a comment
+    )
+    assert count_hand_built_spans(text) == [(4, "argv"), (5, "buf")]
+    # Totalled per project; a `[]T` local lent with `@b` is not counted.
+    _tree(tmp_path, {
+        "proj/a/m.ritz": "fn f()\n    var b: [2]u8 = [0; 2]\n    g(span_from_ptr<u8>(@b[0], 2))\n",
+        "proj/b/m.ritz": "fn f()\n    let b: []u8 = [1, 2]\n    g(@b)\n",
+    })
+    assert hand_built_spans_by_project([tmp_path / "proj"]) == {"a": 1, "b": 0}
