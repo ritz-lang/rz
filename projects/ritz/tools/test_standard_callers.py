@@ -21,6 +21,12 @@ down.  Porting a call site to a StrView API lowers it (lower the pin); a new
 raise it: a boundary that needs a new NUL-terminated string belongs in a
 ritzlib wrapper that takes a StrView.
 
+The third pin (#6808) is the count of `span_from_ptr(@x[0], n)` over a local
+array per project (`standard_report.py --hand-built-spans`).  STANDARD.md
+S-PTR-8: a run of values is an array literal, a `[]T` local or a Vec, lent as
+`@x` or passed straight to a `[T]` slot, not elements stored by hand beside a
+count kept in step.  Down only, like the `c""` pin.
+
 This lives in tools/, not tools/test_standard_pins/: it names every package,
 and tools/ritz0_scope.py reads the pins directory as a ritz0-step source, so
 there it would make every package an input of the ritz0 step (#4032).
@@ -39,6 +45,7 @@ from standard_report import (
     callers_by_project,
     count_c_literals,
     count_callers,
+    hand_built_spans_by_project,
 )
 
 pytestmark = pytest.mark.unit
@@ -292,6 +299,12 @@ C_LITERAL_PINS = {
 def test_c_literals_only_go_down():
     over = c_literal_breaches(c_literals_by_project([PROJECTS]), C_LITERAL_PINS)
     assert over == [], f"new c\"\" literals (S-TEXT-1: C interop only): {over}"
+    # The second per-project pin table, below: hand-built spans (S-PTR-8).
+    spans = hand_built_spans_by_project([PROJECTS])
+    over = [f"{p}: {n} > pin {HAND_BUILT_SPAN_PINS.get(p, 0)}" for p, n in spans.items()
+            if n > HAND_BUILT_SPAN_PINS.get(p, 0)]
+    assert over == [], ("new span_from_ptr(@x[0], n) over a local array (S-PTR-8: write an "
+                        f"array literal, a `[]T` local or a Vec): {over}")
 
 
 # ritzlib/tests' `c"..."` literals per file, down only (they are
@@ -315,3 +328,34 @@ def test_ritzlib_tests_c_literals_only_go_down():
         if n > RITZLIB_TEST_C_LITERAL_PINS.get(f.name, 0):
             over[f.name] = (n, RITZLIB_TEST_C_LITERAL_PINS.get(f.name, 0))
     assert over == {}, f'ritzlib/tests file: (c"" literals, pin) over the pin: {over}'
+
+
+# `span_from_ptr(@x[0], n)` over a local array per project, measured on
+# a5a940bf7da2. Down only (S-PTR-8), checked by test_c_literals_only_go_down.
+HAND_BUILT_SPAN_PINS = {
+    "adele": 18,
+    "buddhafinger": 7,
+    "coreutils": 1,
+    "cryptosec": 32,
+    "dash": 3,
+    "deckard": 16,
+    "dns": 28,
+    "goliath": 2,
+    "grab": 59,
+    "harland": 86,
+    "indium": 15,
+    "lx": 26,
+    "ritz": 94,
+    "ritz-c": 2,
+    "ritzunit": 3,
+    "rperf": 30,
+    "rz": 2,
+    "rzsh": 14,
+    "squeeze": 2,
+    "ssh": 4,
+    "steven": 1,
+    "tempest": 4,
+    "valet": 2,
+    "vulkan-samples": 4,
+}
+

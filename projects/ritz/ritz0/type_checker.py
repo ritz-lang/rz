@@ -834,7 +834,13 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
 
     def _check_unaryop(self, expr: rast.UnaryOp) -> rast.Type:
         """Type check unary operation."""
-        operand_type = self._infer_type(expr.operand)
+        slot_type = getattr(expr.operand, 'slot_type', None)
+        if slot_type is not None:
+            # A literal lent to a `[T]` slot is the `[N]T` _lend_literal gave it.
+            self._infer_into(expr.operand, slot_type)
+            operand_type = copy.copy(slot_type)
+        else:
+            operand_type = self._infer_type(expr.operand)
 
         if expr.op == '-':
             if not self._is_numeric_or_opaque(operand_type):
@@ -1015,7 +1021,8 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                     if i in lent and i < len(slots):
                         self._check_lent_arg(arg, slots[i])
                     else:
-                        self._infer_into(arg, slots[i] if i < len(slots) else None)
+                        slot = slots[i] if i < len(slots) else None
+                        self._infer_into(self._lend_literal(expr.args, i, slot), slot)
                 if isinstance(callee, rast.FnType):
                     return callee.ret or rast.NamedType(expr.span, 'void', [])
                 return rast.NamedType(expr.span, 'unknown', [])
@@ -1109,6 +1116,8 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                                   (rast.PtrType, rast.RefType)):
                         continue
                 else:
+                    arg = self._lend_literal(expr.args, i, param_type, fn_sig.type_params,
+                                             expr.type_args or ())
                     self._arg_depth += 1
                     arg_type = self._infer_into(arg, param_type)
                     self._arg_depth -= 1
@@ -1290,8 +1299,10 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         for i, arg in enumerate(expr.args):
             at = i + skip
             lent = at in fn_sig.lent or at >= len(fn_sig.params) or not own_method
+            slot = None if lent else fn_sig.params[at][1]
+            arg = self._lend_literal(expr.args, i, slot, fn_sig.type_params)
             self._arg_depth += 1
-            arg_types.append(self._infer_into(arg, None if lent else fn_sig.params[at][1]))
+            arg_types.append(self._infer_into(arg, slot))
             self._arg_depth -= 1
             if at in fn_sig.lent:
                 self._forget_local_ref(arg)

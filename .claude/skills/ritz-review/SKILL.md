@@ -70,7 +70,7 @@ build: name the types and the functions.
 **Tier 3, module and type (D1-D4, D7, D8).** The data model, the error type,
 what is `pub`, who owns what, the seams, the tests' worth.
 
-**Tier 2, function (A4-A10, D5, D6, F, P).** Each added or changed function:
+**Tier 2, function (A4-A10, A12, D5, D6, F, P).** Each added or changed function:
 its signature first (parameters, return, receiver), then its shape (one job,
 error flow, release on every path), then what the compiler does not check
 (indexes, sizes from outside, arithmetic that can stop the program), then

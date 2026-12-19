@@ -108,6 +108,12 @@ pub fn main(args: Span<StrView>) -> i32
   anywhere in the fn. `let x = 5` is an `i64`. A `var x: T` with no
   initialiser owns nothing yet: prefer a struct literal, whose omitted fields
   are zero.
+- **Arrays** (§3.3, §3.4). `[N]T` is an array, `[T]` a span (`Span<T>`).
+  `let a: []T = [x, y, z]` takes N from the literal, so the length is written
+  once; only a `let`, `var` or `const` with a literal can be `[]T`. An array
+  literal goes straight into a `[T]` parameter (`total([1, 2, 3])`) or a
+  `let s: [T] = [..]`, which views a copy living as long as `s`; never build
+  one by index beside a count and `span_from_ptr(@a[0], n)` (S-PTR-8).
 - **Functions** (§5). No return type means no value, and a call to it can't be
   used as one. A function with a return type must produce a value on every
   path: there is no implicit `0`. A named fn is a value: `apply(add, 1, 2)`
@@ -162,6 +168,8 @@ pub fn main(args: Span<StrView>) -> i32
 | `` `300` does not fit in `u8` `` | a literal out of range | fix the literal or the type |
 | ``operand of `&` must be an integer, got bool`` | `x & 1 == 1` | `(x & 1) == 1` |
 | ``a value doesn't fit a reference slot: write `@x` to borrow it`` | `f(x)` for `x: @T` | `f(@x)` (`f(@&x)` for `@&T`) |
+| ``an array literal fits a `[T]` slot only as a call's argument or a `let` or `var`'s value`` | `return [1, 2]`, `s = [..]` or a field `[T]` from a literal: its copy would be gone | bind it with `let a: []T = [..]` where it must live, and pass `@a` |
+| ``` `[]T` takes its length from an array literal: only a binding initialised with one can have it ``` | `[]T` as a parameter, field or bare `var` | `[T]` for a parameter, `[N]T` otherwise |
 | `` `@x` is shared and doesn't fit an `@&T` or `:&` slot: write `@&x` `` | callee writes | `@&x` |
 | `` `@x` doesn't fit a by-value slot: drop the `@` `` | callee takes a value | `f(x)` |
 | `a reference or pointer doesn't fit a by-value slot` | `f(r)` with `r: @T` | `f(*r)` to copy the referent |

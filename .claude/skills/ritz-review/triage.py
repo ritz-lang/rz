@@ -217,6 +217,8 @@ CODE_SIGNALS = [
      re.compile(r"\b(malloc|calloc|realloc|free|heap_alloc|heap_free|heap_realloc|sys_mmap|sys_munmap)\s*\("), _app_code),
     ("A10", "errors", "a raw syscall in app code: the ritzlib wrapper",
      re.compile(r"\bsys_[a-z0-9_]+\s*\("), _app_code),
+    ("A12", "syntax", "a span built by hand over an array: an array literal, `[]T` or `[T]` (S-PTR-8)",
+     re.compile(r"\bspan_from_ptr\s*(?:<[^>()]*>)?\s*\(\s*@&?\s*\w+\s*\[\s*0\s*\]"), _everywhere),
     ("C1", "syntax", "`&&` / `||` / `!`: and / or / not",
      re.compile(r"&&|\|\||(?<![=!<>])!(?=[\w(])"), _everywhere),
     ("C2", "numbers", "a bool compared with true/false: use the bool",

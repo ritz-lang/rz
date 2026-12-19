@@ -117,3 +117,17 @@ def uninitialised_drop_array(name: str) -> str:
     an element store drops the old element, so every one must hold a value.
     ritz1 prints the same words (#3377)."""
     return f"`{name}` must be initialised: its elements have `drop`"
+
+# `[]T` anywhere but the whole type of a `let`, `var` or `const` whose value is
+# an array literal or fill (LANGUAGE_SPEC §3.3): the length is the literal's
+# count, so without one there is nothing to take it from. At the `[`. ritz1
+# prints the same words, from ast_type_syntax.ritz.
+INFERRED_LENGTH = ('`[]T` takes its length from an array literal: '
+                   'only a binding initialised with one can have it')
+
+# An array literal or fill in a `[T]` / `Span<T>` slot that is neither a call's
+# argument nor a `let` or `var`'s value (LANGUAGE_SPEC §3.4): its copy ends with
+# the statement, and the view would outlive it. ritz1 prints the same words,
+# from ref_value.ritz.
+LITERAL_SPAN_ESCAPES = ('an array literal fits a `[T]` slot only as a call\'s argument '
+                        'or a `let` or `var`\'s value: anywhere else its copy would be gone')

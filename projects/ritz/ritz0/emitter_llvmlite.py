@@ -134,7 +134,7 @@ def temp_root(expr: rast.Expr) -> Optional[rast.Expr]:
 
 # A literal is a temporary too: `@` of one is lent to the call it is passed
 # straight to, and is refused anywhere else (LANGUAGE_SPEC §13).
-LITERAL_TEMPS = (rast.StructLit, rast.ArrayLit)
+LITERAL_TEMPS = (rast.StructLit, rast.ArrayLit, rast.ArrayFill)
 
 
 def lent_root(expr: rast.Expr) -> Optional[rast.Expr]:
@@ -11885,6 +11885,20 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     self._infer_ritz_type(lent_root(arg.operand)), (rast.PtrType, rast.RefType)):
                 raise EmitError(ref_rules.lent_temp_escapes(_render_lent(arg)), arg.span)
 
+    def _emit_lent_literal(self, lit: rast.Expr) -> ir.Value:
+        """A literal lent to a call; one lent to a `[T]` slot is the `[N]T`
+        the type checker gave it (`slot_type`, LANGUAGE_SPEC §3.4)."""
+        slot_type = getattr(lit, 'slot_type', None)
+        if slot_type is None:
+            return self._emit_expr(lit)
+        self._literal_into_slot(slot_type, lit)
+        saved = self.expected_ritz_type
+        self.expected_ritz_type = slot_type
+        try:
+            return self._emit_expr(lit)
+        finally:
+            self.expected_ritz_type = saved
+
     def _lend_temp_slot(self, call: rast.Expr, val: ir.Value) -> ir.Value:
         """The slot holding `val`, the value of `call`, for an `@<call>`
         argument (AGAST #3050). A move-only value is lent from the slot its
@@ -12640,7 +12654,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 if isinstance(expr.operand, LITERAL_TEMPS):
                     if not getattr(expr, 'lent_arg', False):
                         raise EmitError(ref_rules.ADDR_OF_LIT_TEMP, expr.span)
-                    return self._lend_temp_slot(expr.operand, self._emit_expr(expr.operand))
+                    return self._lend_temp_slot(expr.operand, self._emit_lent_literal(expr.operand))
                 operand = self._emit_expr(expr.operand)
                 if isinstance(operand.type, ir.PointerType):
                     return operand

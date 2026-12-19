@@ -537,7 +537,12 @@ struct_field -> *StructField
 
 # Const definition
 const_def -> *ConstEntry
-    : CONST IDENT COLON type_spec ASSIGN expr NEWLINE
+    # `const T: []u32 = [..]` (LANGUAGE_SPEC §3.3): the literal's length.
+    : CONST IDENT COLON LBRACKET RBRACKET type_spec ASSIGN array_literal NEWLINE
+      { const_new(p, $2.text, inferred_len_bare(p, $6, $8), $8, $1.line, $1.col) }
+    | PUB CONST IDENT COLON LBRACKET RBRACKET type_spec ASSIGN array_literal NEWLINE
+      { const_pub(const_new(p, $3.text, inferred_len_bare(p, $7, $9), $9, $1.line, $1.col)) }
+    | CONST IDENT COLON type_spec ASSIGN expr NEWLINE
       { const_new(p, $2.text, $4, $6, $1.line, $1.col) }
     | PUB CONST IDENT COLON type_spec ASSIGN expr NEWLINE
       { const_pub(const_new(p, $3.text, $5, $7, $1.line, $1.col)) }
@@ -603,6 +608,11 @@ global_var_def -> *GlobalVarDef
       { extern_var_init_refused(p, $3.text, $1.line, $1.col) }
     | PUB EXTERN VAR IDENT COLON extern_var_type NEWLINE
       { extern_var_new(p, $4.text, $6, $1.line, $1.col) }
+    # `var g: []T = [..]` (LANGUAGE_SPEC §3.3): the literal's length.
+    | VAR IDENT COLON LBRACKET RBRACKET type_spec ASSIGN array_literal NEWLINE
+      { global_var_new(p, $2.text, capture_global_fn_sig(p, inferred_len_bare(p, $6, $8)), $8, $1.line, $1.col) }
+    | PUB VAR IDENT COLON LBRACKET RBRACKET type_spec ASSIGN array_literal NEWLINE
+      { global_var_pub(global_var_new(p, $3.text, capture_global_fn_sig(p, inferred_len_bare(p, $7, $9)), $9, $1.line, $1.col)) }
     | VAR IDENT COLON global_var_type ASSIGN expr NEWLINE
       { global_var_new(p, $2.text, $4, $6, $1.line, $1.col) }
     | VAR IDENT COLON global_var_type NEWLINE
@@ -677,6 +687,10 @@ type_spec -> *TypeRef
     # make_slice_type).  Tried after both `[N]T` forms: an unsized `[u8]` has no
     # type after its `]`, so neither of them matches it.
     | LBRACKET first_generic_type_arg RBRACKET { type_slice(p, $2) }
+    # `[]T` anywhere but a binding's own type with an array literal for its
+    # value (let_stmt, var_stmt, const_def, global_var_def take that first):
+    # refused at the `[` (LANGUAGE_SPEC §3.3).
+    | LBRACKET RBRACKET type_spec { type_inferred_len_refused(p, $1.line, $1.col, $3) }
     | AT AMP type_spec { type_mut_ref(p, $3) }
     | AT type_spec { type_ref(p, $2) }
     # Function-pointer field types: `handler: fn(*Task) -> i32`.  Function
@@ -1010,6 +1024,15 @@ let_stmt -> *Stmt
       { stmt_tuple_more(stmt_named2(stmt_named(stmt_tuple_decl(p, $3.text, $5.text, $9, $1.line, $1.col, $2.line, $2.col), $3.line, $3.col), $5.line, $5.col), $6) }
     | LET LPAREN IDENT COMMA IDENT tuple_bind_more RPAREN ASSIGN expr NEWLINE
       { stmt_tuple_more(stmt_named2(stmt_named(stmt_tuple_decl(p, $3.text, $5.text, $9, $1.line, $1.col, $2.line, $2.col), $3.line, $3.col), $5.line, $5.col), $6) }
+    # `let a: []T = [..]` (LANGUAGE_SPEC §3.3): the literal's length.  Only an
+    # array literal or fill as the value: anything else falls through to
+    # type_spec, which refuses the `[]`.
+    | LET binding_name COLON LBRACKET RBRACKET type_spec ASSIGN array_literal NEWLINE
+      { stmt_named(stmt_let_decl(p, $2.text, inferred_len_type(p, $6, $8), $8, $1.line, $1.col), $2.line, $2.col) }
+    # `let s: [T] = [..]` (§3.4): the literal's array, `s[..]`, then `s`
+    # viewing it (span_literal_decl).
+    | LET binding_name COLON span_literal_type ASSIGN array_literal NEWLINE
+      { span_literal_decl(p, true, $2.text, $4, $6, $1.line, $1.col, $2.line, $2.col) }
     # Match-expression RHS forms — match_expr ends in DEDENT, not NEWLINE,
     # so the trailing NEWLINE in the regular forms cannot match.  These
     # alternatives must come first so they win the start_pos race.
@@ -1070,8 +1093,13 @@ if_expr_rhs -> *Expr
     ;
 
 var_stmt -> *Stmt
+    # `[]T` and `[T]` from an array literal, as in let_stmt.
+    : VAR binding_name COLON LBRACKET RBRACKET type_spec ASSIGN array_literal NEWLINE
+      { stmt_named(stmt_var_decl(p, $2.text, inferred_len_type(p, $6, $8), $8, $1.line, $1.col), $2.line, $2.col) }
+    | VAR binding_name COLON span_literal_type ASSIGN array_literal NEWLINE
+      { span_literal_decl(p, false, $2.text, $4, $6, $1.line, $1.col, $2.line, $2.col) }
     # Match-expression RHS forms — see let_stmt for rationale.
-    : VAR binding_name COLON var_type ASSIGN match_expr_rhs
+    | VAR binding_name COLON var_type ASSIGN match_expr_rhs
       { stmt_named(stmt_var_decl(p, $2.text, $4, $6, $1.line, $1.col), $2.line, $2.col) }
     | VAR binding_name ASSIGN match_expr_rhs
       { stmt_named(stmt_var_decl(p, $2.text, 0, $4, $1.line, $1.col), $2.line, $2.col) }
@@ -1121,6 +1149,25 @@ var_nd_type -> *TypeRef
     : AT AMP STAR type_spec { capture_var_type(p, type_mut_ref(p, type_ptr_nd(p, $4))) }
     | AT STAR type_spec { capture_var_type(p, type_ref(p, type_ptr_nd(p, $3))) }
     | LBRACKET NUMBER RBRACKET STAR type_spec { capture_var_type(p, type_array(p, $2.text, type_ptr_nd(p, $5))) }
+    ;
+
+# The value of a `[]T` or `[T]` binding: an array literal or fill, alone.
+array_literal -> *Expr
+    : LBRACKET expr SEMICOLON expr RBRACKET { expr_array_fill(p, $2, $4, $1.line, $1.col) }
+    | LBRACKET args RBRACKET { expr_array(p, $2, $1.line, $1.col) }
+    | LBRACKET RBRACKET { expr_array(p, 0 as *Expr, $1.line, $1.col) }
+    | LBRACKET args COMMA RBRACKET { expr_array(p, $2, $1.line, $1.col) }
+    ;
+
+# `[T]` or `Span<T>` as a binding's type, noting T for span_literal_decl.
+span_literal_type -> *TypeRef
+    : LBRACKET type_arg_start type_spec RBRACKET { span_literal_type_of(p, $3, $2) }
+    | IDENT span_name_is LT type_arg_start type_spec GT { span_literal_type_of(p, $5, $4) }
+    ;
+
+# Matches nothing; fails unless the IDENT just taken is `Span`.
+span_name_is -> bool
+    : { span_name_check(p) }
     ;
 
 return_stmt -> *Stmt

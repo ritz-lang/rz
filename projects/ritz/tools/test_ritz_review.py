@@ -160,6 +160,8 @@ SIGNALS = [
     ("    let buf = malloc(64)", {"A9"}),
     ("    let fd = sys_open(path, 0, 0)", {"A10"}),
     ('        _ => "add"', {"A11"}),
+    ("    run(span_from_ptr<StrView>(@argv[0], argc))", {"A12"}),
+    ("    let s: [u8] = span_from_ptr(@&buf[0], n)", {"A12"}),
     ("        _ => 7", {"A11"}),
     ("    if a && b", {"C1"}),
     ("    if !done", {"C1"}),
