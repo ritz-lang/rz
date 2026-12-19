@@ -354,10 +354,9 @@ _OWNED_LOCAL_ROWS = {
 OWNED_LOCAL_GAPS = {}
 
 
-# An awaiting `if` operand in the block form, whose arms hold statements:
-# ritz1's grammar takes only the inline `if c then a else b` as an operand,
-# so these rows are ritz0's.
-RITZ0_RUNS = {
+# An awaiting `if` operand in the block form, whose arms hold statements,
+# the value of an `=` and of a `+=`.
+OPERAND_RUNS = {
     "if_operand_block_arms": (_DBL + _go("(c: bool) -> i32", "    var s: i32 = 0\n    while s < 30\n"
                                          "        s = s + 2 * if c\n            7\n        else\n"
                                          "            let t: i32 = await dbl(2)\n            t + 1\n"
@@ -373,7 +372,7 @@ RITZ0_RUNS = {
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_async_body_runs_as_written(tmp_path, compiler):
-    assert_runs(compiler, tmp_path, {**RUNS, **(RITZ0_RUNS if compiler == "ritz0" else {})})
+    assert_runs(compiler, tmp_path, {**RUNS, **OPERAND_RUNS})
 
 
 @pytest.mark.integration
