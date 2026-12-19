@@ -14,6 +14,7 @@ The suite lives in ritz1/tools because it drives the built compiler, which
 
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -27,6 +28,11 @@ COMPILERS = (
 )
 
 OUT_OF_MEMORY_STATUS = 70
+SRC = RITZ / "ritz1" / "src"
+# Where ritz1 may end itself: the out-of-memory exit, and the one internal
+# error monomorph raises for a node kind it cannot clone.
+EXITS = {"out_of_memory.ritz": "out_of_memory_exit",
+         "mono_clone.ritz": "clone_unknown_kind"}
 # From too little for the IR arena's smallest share (128 MiB) to enough for
 # the whole compile, in steps fine enough to land a refusal in each phase.
 LIMITS_MIB = range(64, 320, 2)
@@ -87,3 +93,24 @@ def test_out_of_memory_is_named_at_every_limit(compiler: Path, tmp_path: Path):
             f"{mib} MiB: {r.stderr!r}")
     assert OUT_OF_MEMORY_STATUS in outcomes.values(), f"no limit ran out: {outcomes}"
     assert 0 in outcomes.values(), f"no limit was enough: {outcomes}"
+
+
+def exit_sites() -> dict[str, list[str]]:
+    """Each ritz1/src file that calls sys_exit: the fns that call it."""
+    sites: dict[str, list[str]] = {}
+    for path in sorted(SRC.glob("*.ritz")):
+        fn = ""
+        for line in path.read_text().splitlines():
+            m = re.match(r"(?:pub )?fn (\w+)", line)
+            if m:
+                fn = m.group(1)
+            if re.search(r"\bsys_exit\(", line) and not line.lstrip().startswith("#"):
+                sites.setdefault(path.name, []).append(fn)
+    return sites
+
+
+def test_ritz1_exits_only_through_its_named_errors():
+    """Out of memory is out_of_memory_exit's one line and status, wherever
+    it is found, never a site's own message and a literal status."""
+    sites = exit_sites()
+    assert sites == {f: [fn] for f, fn in EXITS.items()}, sites

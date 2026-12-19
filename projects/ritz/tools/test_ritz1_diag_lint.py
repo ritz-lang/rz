@@ -15,9 +15,9 @@ These tests keep it that way:
 
 - no file under ritz1/src but diag.ritz writes a bare `error: ` prefix,
   `eprints("error: ")`, to put a location after -- go through
-  diag_error* instead.  (A location-less fatal such as `c"error: ritz1
-  parser arena exhausted ..."` has no file:line:col to give and is not
-  covered.)
+  diag_error* instead.  (A location-less fatal such as out_of_memory's
+  "error: ritz1: out of memory compiling ..." has no file:line:col to give
+  and is not covered.)
 
 - the emit_ir_error family (emitter_core.ritz) takes the `span: SrcSpan`
   of the construct it could not lower, so its `ritz1 cannot emit: ` line is
