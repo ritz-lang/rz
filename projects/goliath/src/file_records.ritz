@@ -151,20 +151,16 @@ pub fn record_read<D: NodeStore + RootSink + RecordStore, A: Space>(
     r: i64,
     into: [u8],
 ) -> Result<(), FileError>
-    let meta: RecordMeta = match record_check(@edge.want, edge.want.stored_len as i64, r)
-        Ok(m) => m
-        Err(e) => return Err(FileError.Format(e))
-    match edge.want.codec
-        Raw => pass
-        Lz4 => return Err(FileError.Format(FormatError.BadCodec(Codec.Lz4 as u8)))
+    let meta: RecordMeta = record_meta(@edge.want, r)?
+    match g.records().stored(@edge.want)
+        Some(kept) => return record_unseal(g, @edge.want, index, kept, into[0..meta.logical_len])
+        None => pass
     var buf: Vec<u8> = vec_zeroed<u8>(blocks_for(meta.stored_len) * BLOCK_SIZE)
     let blocks: [u8] = buf[0..buf.len()]
     let stored: [u8] = match record_decode(blocks[0..meta.stored_len], @edge.want, r)
         Ok(s) => s
         Err(e) => return Err(FileError.Format(e))
     let cache: @&RecordCache = g.records()
-    if cache.fill(@edge.want, stored)
-        return record_unseal(g, @edge.want, index, stored, into[0..meta.logical_len])
     let at: Laddr = edge.hint.at
     let dev: @&D = g.device()
     var failed: Vec<FailedRecord> = vec_new<FailedRecord>()
@@ -188,6 +184,48 @@ pub fn record_read<D: NodeStore + RootSink + RecordStore, A: Space>(
             Err(e) => return Err(FileError.Format(e))
     let lost: Damage = record_lost(g, ino, edge, index, r, lost_why(@failed))?
     Err(FileError.Damaged(lost))
+
+# Bytes `within` to `within + into.len` of the record record_read reads,
+# into `into`; past the record's logical length they are zero. A plain
+# record the cache keeps is copied from where it is kept, with no buffer
+# made: a small read of a large record is the common file read. Any other
+# record is read whole through record_read first.
+pub fn record_read_at<D: NodeStore + RootSink + RecordStore, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+    edge: @Edge,
+    index: u64,
+    r: i64,
+    within: i64,
+    into: [u8],
+) -> Result<(), FileError>
+    if within < 0 or into.len > r - within
+        return Err(FileError.Format(FormatError.BadLength(into.len as u32)))
+    let meta: RecordMeta = record_meta(@edge.want, r)?
+    if (edge.want.flags & FLAG_ENCRYPTED) == 0
+        match g.records().stored(@edge.want)
+            Some(kept) =>
+                let plain: [u8] = record_plain(g, @edge.want, index, kept, meta.logical_len)?
+                for i in 0..into.len
+                    let at: i64 = within + i
+                    into[i] = if at < plain.len then plain[at] else 0
+                return Ok(())
+            None => pass
+    var buf: Vec<u8> = vec_zeroed<u8>(r)
+    record_read(g, ino, edge, index, r, buf[0..r])?
+    for i in 0..into.len
+        into[i] = buf.get(within + i)
+    Ok(())
+
+# The lengths of the record `want` names in a file of `r`-byte records,
+# checked, and a codec this reader can read.
+fn record_meta(want: @Ref, r: i64) -> Result<RecordMeta, FileError>
+    let meta: RecordMeta = match record_check(want, want.stored_len as i64, r)
+        Ok(m) => m
+        Err(e) => return Err(FileError.Format(e))
+    match want.codec
+        Raw => Ok(meta)
+        Lz4 => Err(FileError.Format(FormatError.BadCodec(Codec.Lz4 as u8)))
 
 # Note in the open group (damage.ritz) that no copy of record `index` of
 # inode `ino`, of `r`-byte records, which `edge` names, is believed, for
@@ -215,6 +253,21 @@ pub fn record_lost<D: NodeStore + RootSink, A: Space>(
         Ok(_) => Ok(lost)
         Err(te) => Err(FileError.Txg(te))
 
+# The plaintext of a plain record's `stored` bytes: the first `n` (its
+# logical length). Plain refused when the groups take only sealed records.
+fn record_plain<D: NodeStore + RootSink + RecordStore, A: Space>(
+    g: @&Groups<D, A>,
+    want: @Ref,
+    index: u64,
+    stored: [u8],
+    n: i64,
+) -> Result<[u8], FileError>
+    if g.refuses_plain()
+        return Err(FileError.Plain(index))
+    if stored.len < n
+        return Err(FileError.Format(FormatError.BadLength(want.stored_len)))
+    Ok(stored[0..n])
+
 # The plaintext of a verified record's `stored` bytes, into `into` (its
 # logical length): the bytes themselves for a plain record, or the
 # ciphertext opened under the data key with the tag that follows it.
@@ -227,12 +280,9 @@ fn record_unseal<D: NodeStore + RootSink + RecordStore, A: Space>(
 ) -> Result<(), FileError>
     let n: i64 = into.len
     if (want.flags & FLAG_ENCRYPTED) == 0
-        if g.refuses_plain()
-            return Err(FileError.Plain(index))
-        if stored.len < n
-            return Err(FileError.Format(FormatError.BadLength(want.stored_len)))
+        let plain: [u8] = record_plain(g, want, index, stored, n)?
         for i in 0..n
-            into[i] = stored[i]
+            into[i] = plain[i]
         return Ok(())
     if stored.len != n + TAG_LEN
         return Err(FileError.Format(FormatError.BadLength(want.stored_len)))
