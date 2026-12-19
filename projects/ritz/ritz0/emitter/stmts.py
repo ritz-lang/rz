@@ -633,7 +633,7 @@ class StmtEmitter:
             if isinstance(ty, rast.NamedType) and ty.name in index_rules.SCALARS:
                 raise EmitError(index_rules.needs_index(ty.name),
                                 stmt.target.bracket or stmt.target.span)
-            raise self._err(f"Cannot index type: {base.type}")
+            raise self._cannot_index(base, stmt.target.expr)
         return None
 
     def _emit_assign_to_deref(self, stmt: rast.AssignStmt, target_enum,

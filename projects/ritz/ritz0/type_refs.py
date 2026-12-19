@@ -179,18 +179,25 @@ class RefChecksMixin:
 
     def _check_array_into_scalar(self, expr: rast.Expr, actual: Optional[rast.Type],
                                  slot: Optional[rast.Type]) -> None:
-        """A whole array, literal or named, returned from a number or bool fn
-        or cast to one (AGAST #3187, #3190). The emitter wrote a `ret [N x T]`
-        in a scalar fn, which clang rejects; ritz1 refuses it at the array.
-        Only these two sites: a `let`/`var`/assign/argument already refuses it
-        as a store mismatch, and a pointer, reference or Span slot has its own
-        rule (_check_value_into_ref)."""
+        """A whole array, literal or named, into a number, bool or plain
+        struct slot: returned, cast, bound by a `let`/`var` or assigned
+        (AGAST #3187, #3190). Refused at the array, in ritz1's words. An
+        argument is the call check's, and a pointer, reference or Span slot
+        has its own rule (_check_value_into_ref)."""
         if slot is None or actual is None or id(expr) in self._slot_reported:
             return
         if isinstance(self._resolve_alias(actual), rast.ArrayType) and (
-                self._is_numeric_type(slot) or self._is_bool_type(slot)):
+                self._is_numeric_type(slot) or self._is_bool_type(slot)
+                or self._is_plain_struct(slot)):
             self._slot_reported.add(id(expr))
             self._slot_error(array_rules.WHOLE_ARRAY_NOT_A_VALUE, expr.span)
+
+    def _is_plain_struct(self, ty: rast.Type) -> bool:
+        """A user struct no array converts into: not StrView, which a
+        `[N]u8` becomes, and not a generic one, Span's included."""
+        ty = self._resolve_alias(ty)
+        return (isinstance(ty, rast.NamedType) and not ty.args and '$' not in ty.name
+                and ty.name in self.structs and ty.name != 'StrView')
 
     def _check_cast_to_ref(self, cast: rast.Cast, source: Optional[rast.Type]) -> None:
         """`c as @&C`, `c as @C` or `c as *C` with `c` a struct or array value,
