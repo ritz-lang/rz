@@ -60,15 +60,19 @@ def write_capture(vc, path, lead_silence=480):
         w.writeframes(bytes(data))
 
 
-def write_serial(vc, path, played_of):
-    """A serial log showing every frame at the play position `played_of(f)`."""
+def write_serial(vc, path, played_of, dropped=()):
+    """A serial log showing every frame but those `dropped` at the play
+    position `played_of(f)`."""
     lines = ["vidz: playing /test/vidz/clip.avi, 160x120"]
     for f in range(vc.FRAMES):
-        lines.append(f"vidz: show frame={f} played={played_of(f)} sum={f}")
+        if f in dropped:
+            lines.append(f"vidz: drop frame={f}")
+        else:
+            lines.append(f"vidz: show frame={f} played={played_of(f)} sum={f}")
     path.write_text("\n".join(lines) + "\n")
 
 
-def test_sync_rule(tmp_path):
+def test_sync_rule(tmp_path, capsys):
     vc = load_vidz_clip()
 
     def rule(late_ms, want):
@@ -99,6 +103,23 @@ def test_sync_rule(tmp_path):
         write_serial(vc, serial, played_of)
         assert vc.check(str(serial), str(wav)) == want_rc
 
+    # train-9-a5a940bf7da2-1: frame 24 shown 52 ms late, 25..27 skipped to
+    # catch up, so frame 23 was on screen at 1 s.
+    def train_9(f):
+        return position_after(f, round((52.0 if f == 24 else 0) * vc.RATE / 1000))
+
+    def three_frames_behind(f):
+        return position_after(f, 3 * vc.SAMPLES_PER_FRAME)
+
+    def point_check(played_of, dropped, want_line):
+        serial = tmp_path / "serial.log"
+        write_serial(vc, serial, played_of, dropped)
+        capsys.readouterr()                # the rows before this one's output
+        rc = vc.check(str(serial), str(wav))
+        out = capsys.readouterr().out
+        assert want_line in out, out
+        assert rc == (1 if want_line.startswith("FAIL") else 0), out
+
     run_of_four = {f: 45.0 for f in range(60, 64)}
     two_runs_of_three = {f: 45.0 for f in (60, 61, 62, 64, 65, 66)}
     assert_rows(lambda body, args: body(*args), [
@@ -111,4 +132,10 @@ def test_sync_rule(tmp_path):
         ("a boot with the gate's host stalls passes", (boot, (gate_stalls, 0))),
         ("a player that does not pace fails", (boot, (unpaced, 1))),
         ("a player a stall behind throughout fails", (boot, (behind, 1))),
+        ("a stall at 1 s the stall rule allows passes the point check",
+         (point_check, (train_9, {0, 25, 26, 27}, "PASS: at 1 s frame 23"))),
+        ("a player three frames late fails the point check",
+         (point_check, (three_frames_behind, (), "FAIL: at 1 s frame 21"))),
+        ("a run of frames skipped past a stall fails the point check",
+         (point_check, (gate_stalls, set(range(23, 31)), "FAIL: at 1 s frame 22"))),
     ])
