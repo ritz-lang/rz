@@ -269,6 +269,16 @@ a role it was not granted by `prism-session` (the greeter's role is
 - The surface is marked opaque (`SURFACE_OPAQUE`) when the client's theme
   is opaque, so the compositor does a straight copy over the damage;
   otherwise it blends.
+- **No row origin.** A commit names a buffer and its damage, never an
+  offset into it: `prismd` samples row `y` of the buffer as row `y` of the
+  surface. A client that scrolls moves the pixels of its own buffer (one
+  word-copied `Surface.move_rows_up`) and damages what changed. A ring
+  buffer with a row origin on `Commit` was weighed and declined on the
+  profile: the pixel move is 4.8% of a v2 scrolled line under KVM (4.4-5.3
+  over three passes, 2.3% under TCG) against 63% for `prismd`'s blend
+  ([`PROFILE_TERM.md`](PROFILE_TERM.md), "The two numbers M4.10 reads").
+  The rule was a row origin at 10% or more. Revisit it only when a profile
+  puts the move there, which takes the blend coming down first.
 
 ### The clipboard
 
@@ -542,10 +552,12 @@ Cells remain the source of truth. Rasterisation is per **row strip**:
 
 1. Rasterise a visible text row into its own RGBA strip when that row
    changes.
-2. Scrolling reuses the strips of rows still on screen and rasterises only
-   the rows that enter — never a pixel move of the screen. The old
-   `move_rows` path is deleted; it is also wrong once the surface has
-   alpha, because it drags composed backdrop with the text.
+2. Scrolling reuses the rows still on screen and rasterises only the rows
+   that enter. v1 turns a ring of strips and moves no pixels; `prismterm`
+   moves its buffer's rows up in one word-copied pass and then rasterises
+   the entering rows (no row origin: see "Buffers" above). The move is
+   within the client's own buffer, which holds only the pane in
+   premultiplied RGBA, so no composed backdrop moves with the text.
 3. Cache glyph coverage per (face, codepoint) in an atlas. For an opaque
    theme, precomposite foreground over background into the strip; never
    blend per pixel in the paint loop.
@@ -559,10 +571,11 @@ Cells remain the source of truth. Rasterisation is per **row strip**:
    composited, frame milliseconds. A bench streams ~100 MB through a pane.
    The budget is enforced in CI.
 
-Scrollback stores cells, not strips; only visible rows hold strips. The
-visible viewport is a ring of `rows` strips, each tagged with the line it
-belongs to and that line's revision, so a one-line scroll rasterises one
-row.
+Scrollback stores cells, not pixels. In v1 only visible rows hold strips:
+the viewport is a ring of `rows` strips (`session/strips.ritz`), each tagged
+with the line it belongs to and that line's revision. In `prismterm` the
+renderer keeps a record of what each of its buffers shows, row by row. In
+both, a one-line scroll rasterises one row.
 
 ## Launcher
 
