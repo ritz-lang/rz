@@ -3,13 +3,18 @@
 
 import ritzlib.cap { CapHandle }
 import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.ipc { Message, Received }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.string { String, string_new }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
 import ritzlib.time { Duration }
 
-import api.gpu_access { ControlLine, GpuRequestError, request_gpu }
+import api.gpu_access {
+    ControlLine, GpuRequestError, Pane, request_gpu, request_gpu_from_terminal, request_gpu_in_pane,
+}
 import protocol.control { ControlError, GpuAnswer, GpuRefusal, put_gpu_answer, read_control }
 
 # A line the test scripts: it keeps what was sent and answers with `answer`
@@ -97,4 +102,112 @@ fn test_gpu_access_reports_a_line_that_refuses_the_request() -> i32
                     assert false, "the send's error"
         _ =>
             assert false, "Unreachable"
+    0
+
+# ============================================================================
+# Asking through the terminal a program runs in
+# ============================================================================
+
+const TOKEN: StrView = "5ec7e7"
+const PID: i32 = 4242
+
+# A terminal the test scripts: it keeps what the program printed and types
+# one scripted chunk per read, then ends the input.
+struct FakePane
+    printed: String
+    script: Vec<String>
+    print_error: Option<Errno>
+
+impl Pane for FakePane
+    fn print_to(self: @&FakePane, text: StrView) -> Result<(), Errno>
+        match self.print_error
+            Some(e) => return Err(e)
+            None => pass
+        self.printed.push_str(text)
+        Ok(())
+
+    fn typed(self: @&FakePane, buf: Span<u8>, patience_ms: i32) -> Result<i64, Errno>
+        if self.script.is_empty()
+            return Err(Errno.Pipe)
+        let chunk: String = self.script.remove(0)
+        let text: StrView = chunk.as_view()
+        if text.len() > buf.len()
+            return Err(Errno.Inval)
+        for i in 0..text.len()
+            buf[i] = text.get(i)
+        Ok(text.len())
+
+[[test_helper]]
+fn pane(chunks: [StrView]) -> FakePane
+    var script: Vec<String> = vec_new<String>()
+    for c in chunks
+        script.push(string_from(c))
+    FakePane { printed: string_new(), script: script, print_error: None }
+
+[[test]]
+fn test_gpu_in_pane_prints_its_pid_under_the_token_and_takes_the_grant() -> i32
+    var p: FakePane = pane(["\e]5466;gpu;granted 21474836484\x07"])
+    match request_gpu_in_pane(@&p, TOKEN, PID)
+        Ok(handle) =>
+            assert handle.packed() == ((5 << 32) | 4), "the handle the session named"
+        Err(_) =>
+            assert false, "granted"
+    assert p.printed.eq("\e]5466;5ec7e7;gpu 4242\x07"), "the request OSC, naming the program"
+    0
+
+[[test]]
+fn test_gpu_in_pane_reads_an_answer_split_across_reads_among_keys() -> i32
+    var p: FakePane = pane(["ab\e]0;title\x07c\e]5466;g", "pu;refused 1", "\x07zz"])
+    match request_gpu_in_pane(@&p, TOKEN, PID)
+        Ok(_) =>
+            assert false, "refused"
+        Err(e) =>
+            match e
+                Refused(why) =>
+                    assert why == GpuRefusal.NotPermitted, "the session's reason"
+                _ =>
+                    assert false, "Refused"
+    0
+
+[[test]]
+fn test_gpu_in_pane_reports_a_terminal_that_never_answers() -> i32
+    var p: FakePane = pane(["typed keys", "\e]5466;gpu;granted"])
+    match request_gpu_in_pane(@&p, TOKEN, PID)
+        Ok(_) =>
+            assert false, "no answer came"
+        Err(e) =>
+            match e
+                NoAnswer(why) =>
+                    match why
+                        Errno.Pipe => pass
+                        _ =>
+                            assert false, "the input ended"
+                _ =>
+                    assert false, "NoAnswer"
+    0
+
+[[test]]
+fn test_gpu_in_pane_reports_a_terminal_that_takes_no_request() -> i32
+    var p: FakePane = FakePane {
+        printed: string_new(),
+        script: vec_new<String>(),
+        print_error: Some(Errno.Io),
+    }
+    match request_gpu_in_pane(@&p, TOKEN, PID)
+        Ok(_) =>
+            assert false, "nothing was asked"
+        Err(e) =>
+            match e
+                Unreachable(why) =>
+                    match why
+                        Errno.Io => pass
+                        _ =>
+                            assert false, "the print's error"
+                _ =>
+                    assert false, "Unreachable"
+    0
+
+[[test]]
+fn test_gpu_from_terminal_asks_nothing_outside_a_session_terminal() -> i32
+    assert request_gpu_from_terminal().is_none(), "the test runs with no terminal token"
     0

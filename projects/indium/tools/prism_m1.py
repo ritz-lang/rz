@@ -172,6 +172,11 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
   GPUREFUSE `launch gpu-probe-plain`, the same program under an entry
           without `gpu`: the session refuses it, naming why, and its
           submit is still EPERM.
+  GPUPANE `vulkan-samples run hello_triangle` typed at the shell: the
+          program, which the session never launched, asks through
+          prismterm (`gpu <pid>`), and the session grants it the GPU under
+          the terminal's entry. This machine has no Venus, so the sample
+          itself fails after the grant.
 
 `vkcube-gpu` boots the split session on the Venus machine, its screen read
 over VNC (`--vnc`: a GL display's screendump has no surface), logs in
@@ -1018,6 +1023,27 @@ def gpu_verdict(text: str, granted: bool) -> tuple[bool, str] | None:
     return True, f"pid {refused.group(1)}: refused, `{told.group(1).strip()}`, and still EPERM"
 
 
+# A program in the terminal's pane asks for the GPU through prismterm.
+PANE_GPU_LINE = "vulkan-samples run hello_triangle"
+_PANE_GRANTED = re.compile(r"session: granted the GPU to pid (\d+) for pid (\d+)")
+
+
+def pane_gpu_verdict(text: str) -> tuple[bool, str] | None:
+    """Whether the program typed at the shell, `text` being the serial log
+    since it was typed, got the GPU through its terminal. None while the
+    session has not answered."""
+    refused = _GPU_REFUSED.search(text)
+    if refused is not None:
+        return False, f"the session refused the GPU to pid {refused.group(1)}: {refused.group(2)}"
+    granted = _PANE_GRANTED.search(text)
+    if granted is None:
+        return None
+    program, terminal = granted.group(1), granted.group(2)
+    if program == terminal:
+        return False, f"the GPU went to the terminal, pid {terminal}, not the program in its pane"
+    return True, f"pid {program} in the pane of pid {terminal}: granted under the terminal's entry"
+
+
 def session_jobs(text: str) -> list[int]:
     """The job of each login's session, in the order they started."""
     return [int(m.group(1)) for m in _SESSION_JOB.finditer(text)]
@@ -1663,6 +1689,17 @@ def selftest() -> int:
         if (got[0] if got else None) != want:
             print(f"FAIL: selftest gpu verdict granted={granted} {text!r}: got {got}, want {want}")
             return EXIT_FAIL
+    pane_cases = [
+        ("prismterm: relayed gpu 57\nsession: granted the GPU to pid 57 for pid 41\n", True),
+        ("session: refused the GPU to pid 57: the app registry does not give this app the GPU\n", False),
+        ("session: granted the GPU to pid 41 for pid 41\n", False),
+        ("prismterm: relayed gpu 57\n", None),
+    ]
+    for text, want in pane_cases:
+        got = pane_gpu_verdict(text)
+        if (got[0] if got else None) != want:
+            print(f"FAIL: selftest pane gpu verdict {text!r}: got {got}, want {want}")
+            return EXIT_FAIL
     up = "prism-wm: up on a 1600x900 screen, chords under Alt\n"
     if wm_screen(up) != (1600, 900) or wm_screen("") is not None:
         print(f"FAIL: selftest wm screen {wm_screen(up)}")
@@ -1861,7 +1898,7 @@ def selftest() -> int:
     if track_sent(16) != f"session: sent `open {TRACK_WAV}` to pid 16":
         print(f"FAIL: selftest track sent {track_sent(16)!r}")
         return EXIT_FAIL
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, launcher files, launcher frame, music opens)")
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, pane gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, launcher files, launcher frame, music opens)")
     return 0
 
 
@@ -2595,6 +2632,23 @@ def _gpu_probe(state: Watch, qmp: fbcon_screen.Qmp, app: str, granted: bool, tag
     return True
 
 
+def _pane_gpu(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """Type PANE_GPU_LINE at the shell and judge it by pane_gpu_verdict."""
+    serial = state.serial_path
+    since = len(_serial(serial))
+    state.send(qmp, type_keys(PANE_GPU_LINE) + " ret")
+    verdict = state.wait(qmp, "the pane program's GPU request",
+                         lambda _q: pane_gpu_verdict(_serial(serial)[since:]))
+    if verdict is None:
+        return False
+    ok, detail = verdict
+    if not ok:
+        print(f"FAIL: GPUPANE {detail}")
+        return False
+    print(f"GPUPANE vulkan-samples {detail}")
+    return True
+
+
 def gpu(args: argparse.Namespace) -> int:
     state = _start(args)
     if state is None:
@@ -2608,8 +2662,11 @@ def gpu(args: argparse.Namespace) -> int:
             return EXIT_FAIL
         if not _gpu_probe(state, qmp, GPU_PLAIN_APP, False, "GPUREFUSE"):
             return EXIT_FAIL
+        if not _pane_gpu(state, qmp):
+            return EXIT_FAIL
         print("PASS: a session app with no GPU asked the session for it and submitted; "
-              "one whose entry lacks gpu was refused by name")
+              "one whose entry lacks gpu was refused by name; a program in the terminal "
+              "got it through prismterm")
         return 0
     except (OSError, ConnectionError) as e:
         print(f"FAIL: QMP: {e}")
