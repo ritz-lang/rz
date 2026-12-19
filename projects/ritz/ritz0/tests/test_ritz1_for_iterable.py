@@ -548,26 +548,29 @@ def test_a_write_through_the_walked_pointers_is_seen(run_with, compiler, levels)
     assert run_with(compiler, f"through_{levels}", program) == 53
 
 
-# `@` of a tuple's element behind a pointer stays refused: only a `for`'s read
-# reaches a tuple there.  Each of these is what ritz0 raised before a `for` was live.
+# `.` goes through every level to a tuple too (§5.4), so `@p.0` behind a
+# pointer or a reference is the element's address on all three compilers.
 _TUPLE_PTR = "fn f(p: *(i32, [3]i32)) -> i32\n"
-NO_FURTHER = {
+TUPLE_ADDRESS = {
     "address_behind_a_pointer_to_a_tuple": (_TUPLE_PTR + "    let q: @i32 = @p.0\n    return *q\n\n"
-                                            + MAIN + "    return 0\n"),
+                                            + MAIN + "    var t: (i32, [3]i32) = (53, [1, 2, 4])\n"
+                                            + "    return f(@t)\n"),
     "address_behind_a_reference_to_a_tuple": ("fn f(p: @(i32, [3]i32)) -> i32\n"
-                                              "    let q: @i32 = @p.0\n    return *q\n\n"
-                                              + MAIN + "    return 0\n"),
+                                              "    let q: @i32 = @p.1[2]\n    return *q\n\n"
+                                              + MAIN + "    var t: (i32, [3]i32) = (0, [1, 2, 53])\n"
+                                              + "    return f(@t)\n"),
+    "address_behind_two_pointers_to_a_tuple": ("fn f(p: **(i32, [3]i32)) -> i32\n"
+                                               "    let q: @i32 = @p.0\n    return *q\n\n"
+                                               + MAIN + "    var t: (i32, [3]i32) = (53, [1, 2, 4])\n"
+                                               + "    var r: *(i32, [3]i32) = @t\n    return f(@r)\n"),
 }
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(NO_FURTHER))
-def test_ritz0_a_for_leaves_a_store_and_an_address_alone(compile_with, name):
-    comp, ll, _ = compile_with("ritz0", name, NO_FURTHER[name])
-    assert comp.returncode != 0
-    assert not ll.exists()
-    out = comp.stdout + comp.stderr
-    assert "Cannot access field on type" in out or "Unknown field" in out, out
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("name", sorted(TUPLE_ADDRESS))
+def test_an_address_behind_a_pointer_to_a_tuple_is_its_element(run_with, compiler, name):
+    assert run_with(compiler, name, TUPLE_ADDRESS[name]) == 53
 
 
 @pytest.mark.integration
