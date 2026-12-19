@@ -42,8 +42,8 @@
 # the host tests that log compile klog, serial and io alone.
 
 import serial {
-    StrView, serial_present, serial_out, serial_out_byte, serial_buffer_write, serial_drain_burst,
-    serial_out_room, serial_out_capacity,
+    StrView, serial_present, serial_out, serial_out_byte, serial_buffer_write, serial_buffer_queue,
+    serial_drain_burst, serial_out_room, serial_out_capacity, serial_start_tx,
 }
 import io { interrupts_enabled, disable_interrupts, enable_interrupts, cpu_pause }
 import build_version { harland_version_line }
@@ -449,13 +449,17 @@ pub fn klog_takes_given() -> u32
 
 # A line logged where waiting on an output would stretch what is being
 # timed (a live swap's device handover, docs/NETD_LIVE_SWAP.md section 3):
-# stamped and in the ring as klog does, and put on COM1's output ring,
-# which its interrupt drains, as a user write is, instead of written to the
-# UART a byte at a time. It is not drawn on the screen: a framebuffer
-# console's line, a scroll with it, takes milliseconds. What COM1's ring
-# has no room for now is written as klog writes it. Lines logged this way
-# keep their order among themselves; a klog line after one may reach the
-# wire first. `line` is one whole line, its newline included.
+# stamped and in the ring as klog does, and put on COM1's output ring
+# without turning its interrupt on: that interrupt would drain the ring on
+# this CPU as soon as the lock is given back, a port write (a VM exit) a
+# byte, inside the work being timed. The ring is started KLOG_SOON_HOLD_TICKS
+# ticks after the first line held (klog_tick), or sooner by any write that
+# starts it. It is not drawn on the screen: a framebuffer console's line, a
+# scroll with it, takes milliseconds. What COM1's ring has no room for now
+# is written as klog writes it. Lines logged this way keep their order
+# among themselves and with the writes queued after them; a klog line after
+# one may reach the wire first. `line` is one whole line, its newline
+# included.
 pub fn klog_soon(line: StrView)
     let h: LogHold = klog_take()
     if klog_clock_on
@@ -465,15 +469,41 @@ pub fn klog_soon(line: StrView)
         klog_queue_locked(StrView { ptr: @stamp[0], len: sn })
     klog_queue_locked(line)
     klog_line_start = true
+    if atomic_load(@klog_soon_ticks_left) == 0
+        atomic_store(@klog_soon_ticks_left, KLOG_SOON_HOLD_TICKS)
     klog_give(h)
 
+# BSP ticks from a held klog_soon line to the tick that starts COM1: 40 to
+# 50 ms at the scheduler's 100 Hz, over twice a live swap's 20 ms budget.
+pub const KLOG_SOON_HOLD_TICKS: u32 = 5
+
+# Ticks left until a held line's kick; 0 when nothing is held. klog_soon
+# sets it, under klog_lock, only from 0; only the BSP's tick counts it down.
+var klog_soon_ticks_left: u32 = 0
+
+# The BSP's tick (proc/sched.ritz): counts a held klog_soon line's hold
+# down, and on its last tick starts COM1's interrupt, which drains the ring.
+pub fn klog_tick()
+    let left: u32 = atomic_load(@klog_soon_ticks_left)
+    if left == 0
+        return
+    atomic_store(@klog_soon_ticks_left, left - 1)
+    if left == 1
+        let h: LogHold = klog_take()
+        serial_start_tx()
+        klog_give(h)
+
+# A klog_soon line waits on COM1's ring for klog_tick.
+pub fn klog_soon_held() -> bool
+    atomic_load(@klog_soon_ticks_left) != 0
+
 # klog_write_locked without the screen, COM1's share queued on its
-# output ring.
+# output ring, its interrupt left as it is.
 fn klog_queue_locked(text: StrView)
     if klog_to_serial
         var queued: i64 = 0
         if serial_out_room() >= text.len
-            queued = serial_buffer_write(text.ptr, text.len)
+            queued = serial_buffer_queue(text)
         if queued < text.len
             serial_out(StrView { ptr: text.ptr + queued, len: text.len - queued })
     for i in 0..text.len
