@@ -241,7 +241,11 @@ exited, which the service function checks only while the stream is dry.
 The drain's tail is 16 KiB of silence. Clearing RUN throws away whatever
 the codec still holds: QEMU's `hda-output` buffers up to 8 KiB, and its
 timer mode drops that buffer when the stream stops. A drain without the
-tail lost the last ~10 ms of a stream (479497 of 480000 frames).
+tail lost the last ~10 ms of a stream (479497 of 480000 frames). The
+tail is `PCM_DRAIN_TAIL_FRAMES` in `ritzlib.harland.abi`: a player that
+closes with `Drop` once its audio has played (jamz's window, which gives
+the output back between tracks) waits until `played` is that far past
+the end of its audio, or it loses the same frames.
 
 Every machine that plays this output runs the codec with
 `use-timer=off` (`tools/hda_qemu.sh`, the one device definition `make

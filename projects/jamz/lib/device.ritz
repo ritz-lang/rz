@@ -8,7 +8,8 @@ import ritzlib.errno { Errno }
 import ritzlib.fd { Fd }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
-import ritzlib.pcm { PcmStream, pcm_open }
+import ritzlib.harland.abi { PCM_DRAIN_TAIL_FRAMES }
+import ritzlib.pcm { PcmStatus, PcmStream, pcm_open }
 import ritzlib.result { Result }
 
 import jamz.sink { PcmSink, Quiet, SinkError }
@@ -25,8 +26,11 @@ pub trait PcmOut
     fn offer(self: @&Self, pcm: [u8]) -> Result<i64, Errno>
     # Play what is queued to its end and close.
     fn finish(self: @&Self) -> Result<(), Errno>
-    # The frames written and not yet played.
-    fn queued(self: @Self) -> Result<i64, Errno>
+    # Where the stream is: the frames played and the frames queued.
+    fn position(self: @Self) -> Result<PcmStatus, Errno>
+    # The frames of silence that must play after the queue before closing
+    # the stream loses none of it: what the device holds past the ring.
+    fn tail_frames(self: @Self) -> i64
 
 # Opens an output stream `O`.
 pub trait PcmOpener<O>
@@ -56,21 +60,26 @@ impl PcmOut for PcmStream
     fn finish(self: @&PcmStream) -> Result<(), Errno>
         self.drain()
 
-    fn queued(self: @PcmStream) -> Result<i64, Errno>
-        Ok(self.status()?.queued)
+    fn position(self: @PcmStream) -> Result<PcmStatus, Errno>
+        self.status()
+
+    fn tail_frames(self: @PcmStream) -> i64
+        PCM_DRAIN_TAIL_FRAMES
 
 # Raw PCM, 48 kHz s16le stereo, written to a file descriptor: a pipe to
 # another player, or a file. The descriptor's owner closes it.
 pub struct RawOut
     fd: Fd
+    taken: i64                  # frames written to the descriptor
 
 impl RawOut
     pub fn new(fd: Fd) -> RawOut
-        RawOut { fd: fd }
+        RawOut { fd: fd, taken: 0 }
 
 impl PcmOut for RawOut
     fn queue(self: @&RawOut, pcm: [u8]) -> Result<i64, Errno>
         self.fd.write_all(pcm)?
+        self.taken += pcm.len / (BYTES_PER_SAMPLE * CHANNELS)
         Ok(pcm.len)
 
     # A descriptor has no ring to fill: it takes everything.
@@ -81,8 +90,16 @@ impl PcmOut for RawOut
         Ok(())
 
     # A descriptor queues nothing: what it took has gone on.
-    fn queued(self: @RawOut) -> Result<i64, Errno>
-        Ok(0)
+    fn position(self: @RawOut) -> Result<PcmStatus, Errno>
+        Ok(PcmStatus { played: self.taken, queued: 0, underruns: 0 })
+
+    fn tail_frames(self: @RawOut) -> i64
+        0
+
+# How much audio a sink holds back before it starts a stream: a stream
+# starts playing at its first write, and a slow second block (a file's
+# opening, a cold decoder, a loaded machine) would play as a gap.
+pub const PREROLL_MS: i64 = 200
 
 # A sink over an output stream `O`. With a preroll it holds back the first
 # blocks and starts the stream with them in one write, so the audio has a
@@ -146,17 +163,38 @@ impl<O: PcmOut> PcmSink for StreamSink<O>
 
 # A sink over an output stream `O` that `P` opens on the first write after
 # the sink was idle. It takes what the ring has room for now, 0 when it is
-# full, and never waits. Stopped, it drops the stream at once, silencing
-# what is queued; ended, it keeps the stream until what is queued has
-# played. Dropping the sink drops the stream.
+# full, and never waits. With a preroll it holds back the first blocks
+# after each open and starts the stream with them in one write, as
+# StreamSink does. Stopped, it drops the stream at once, silencing what is
+# queued; ended, it keeps the stream until what is queued and the stream's
+# tail have played, since dropping it throws away what the device still
+# holds. Dropping the sink drops the stream.
 pub struct LazySink<O, P>
     opener: P
     out: Option<O>              # the stream, while the sink holds it
+    ends_at: Option<i64>        # once ended: the played count that releases it
+    preroll: i64                # bytes to hold back after each open
+    starting: bool              # holding back: the stream has not been written yet
+    held: Vec<u8>               # the audio's start, held back or left by a full ring
+    held_sent: i64              # bytes of `held` the stream has taken
 
 impl<O: PcmOut, P: PcmOpener<O>> LazySink<O, P>
-    # A sink holding nothing until its first write.
+    # A sink holding nothing until its first write, which it plays at once.
     pub fn new(opener: P) -> LazySink<O, P>
-        LazySink { opener: opener, out: None }
+        LazySink.with_preroll(opener, 0)
+
+    # A sink that, after each open, starts the stream once `frames` frames
+    # are in hand, or when the audio ends if it is shorter.
+    pub fn with_preroll(opener: P, frames: i64) -> LazySink<O, P>
+        LazySink {
+            opener: opener,
+            out: None,
+            ends_at: None,
+            preroll: frames * CHANNELS * BYTES_PER_SAMPLE,
+            starting: false,
+            held: vec_new<u8>(),
+            held_sent: 0,
+        }
 
     # True while the sink holds the stream.
     pub fn is_open(self: @LazySink<O, P>) -> bool
@@ -172,27 +210,82 @@ impl<O: PcmOut, P: PcmOpener<O>> LazySink<O, P>
             Some(out) => Some(out)
             None => None
 
+    # Ends the holding back and offers the stream what is held: Ok(true)
+    # once it has taken all of it, Ok(false) while its ring is full.
+    fn flush_held(self: @&LazySink<O, P>) -> Result<bool, Errno>
+        self.starting = false
+        let held: [u8] = @self.held
+        if self.held_sent < held.len
+            let taken: i64 = match @&self.out
+                Some(out) => out.offer(held[self.held_sent..held.len])?
+                None => 0
+            self.held_sent += taken
+        if self.held_sent < held.len
+            return Ok(false)
+        self.held.clear()
+        self.held_sent = 0
+        Ok(true)
+
+    # True when the held stream has played everything written to it and
+    # its tail after that, so dropping it loses nothing. The first call
+    # after a write marks where that is. A stream that cannot say where it
+    # is has stopped playing; holding nothing, there is nothing to release.
+    fn played_out(self: @&LazySink<O, P>) -> bool
+        let (played, end) = match @self.out
+            Some(out) =>
+                match out.position()
+                    Ok(st) => (st.played, st.played + st.queued + out.tail_frames())
+                    Err(_) => return true
+            None => return false
+        let ends_at: i64 = self.ends_at.unwrap_or(end)
+        self.ends_at = Some(ends_at)
+        played >= ends_at
+
+    # Gives the stream back, with whatever is held for it.
+    fn release(self: @&LazySink<O, P>)
+        self.out = None
+        self.ends_at = None
+        self.starting = false
+        self.held.clear()
+        self.held_sent = 0
+
 impl<O: PcmOut, P: PcmOpener<O>> PcmSink for LazySink<O, P>
     # Errors: the opener's or the stream's, as Device.
     fn write(self: @&LazySink<O, P>, samples: [i16]) -> Result<i64, SinkError>
+        self.ends_at = None
         if self.out.is_none()
             match self.opener.open()
                 Ok(out) => self.out = Some(out)
                 Err(e) => return Err(SinkError.Device(e))
+            self.starting = self.preroll > 0
+        let bytes: [u8] = samples.as_bytes()
+        if self.starting
+            self.held.push_span(bytes)
+            if self.held.len() >= self.preroll
+                match self.flush_held()
+                    Ok(_) => pass
+                    Err(e) => return Err(SinkError.Device(e))
+            return Ok(samples.len)
+        let all_sent: bool = match self.flush_held()
+            Ok(all) => all
+            Err(e) => return Err(SinkError.Device(e))
+        if not all_sent
+            return Ok(0)
         match @&self.out
             Some(out) =>
-                match out.offer(samples.as_bytes())
+                match out.offer(bytes)
                     Ok(n) => Ok(n / BYTES_PER_SAMPLE)
                     Err(e) => Err(SinkError.Device(e))
             None => unreachable("the stream was opened above")
 
+    # Ended, audio shorter than the preroll starts now; a stream that
+    # fails then has nothing left to play.
     fn idle(self: @&LazySink<O, P>, why: Quiet)
         let release: bool = match why
             Stopped => true
             Ended =>
-                match @self.out
-                    # A stream that cannot say what it holds has stopped playing.
-                    Some(out) => out.queued().unwrap_or(0) == 0
-                    None => false
+                match self.flush_held()
+                    Ok(all) => all and self.played_out()
+                    Err(_) => true
         if release
-            self.out = None
+            self.release()

@@ -3,7 +3,9 @@ import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
 
-import jamz.device { LazySink, PcmDevice, PcmOpener, PcmOut, StreamSink }
+import ritzlib.fd { fd_stdout }
+
+import jamz.device { LazySink, PcmDevice, PcmOpener, PcmOut, RawOut, StreamSink }
 import jamz.sink { PcmSink, Quiet, SinkError }
 import test.support.fake_out { FakeOpener, FakeOut, fake_out, fake_out_with_room }
 
@@ -101,11 +103,14 @@ fn write_two_frames(sink: @&Lazy)
         Err(_) =>
             assert false, "the stream opens and takes them"
 
-# Sets the frames the open stream reports queued, or fails the test.
+# Sets where the open stream reports it is, frames played and frames
+# queued, or fails the test.
 [[test_helper]]
-fn set_unplayed(sink: @&Lazy, frames: i64)
+fn set_position(sink: @&Lazy, played: i64, unplayed: i64)
     match sink.out_mut()
-        Some(out) => out.unplayed = frames
+        Some(out) =>
+            out.played = played
+            out.unplayed = unplayed
         None =>
             assert false, "the sink holds the stream"
 
@@ -164,24 +169,141 @@ fn test_lazy_sink_reports_a_refused_open_by_its_errno_and_retries_on_the_next_wr
     0
 
 [[test]]
-fn test_lazy_sink_ended_keeps_the_stream_until_nothing_is_queued() -> i32
-    var sink: Lazy = LazySink.new(FakeOpener.new())
+fn test_lazy_sink_ended_keeps_the_stream_until_the_tail_after_the_audio_has_played() -> i32
+    # Two frames written, a tail of three: the audio ends at played frame
+    # 2, and the codec may still hold it until played frame 5.
+    var sink: Lazy = LazySink.new(FakeOpener.with_tail(3))
     write_two_frames(@&sink)
-    set_unplayed(@&sink, 2)
+    set_position(@&sink, 0, 2)
     sink.idle(Quiet.Ended)
-    assert sink.is_open(), "the tail is still playing"
-    set_unplayed(@&sink, 0)
+    assert sink.is_open(), "the audio is still queued"
+    set_position(@&sink, 2, 0)
     sink.idle(Quiet.Ended)
-    assert not sink.is_open(), "played out: given back"
+    assert sink.is_open(), "nothing queued, but the codec still holds the audio's end"
+    set_position(@&sink, 4, 0)
+    sink.idle(Quiet.Ended)
+    assert sink.is_open(), "a frame of the tail to go"
+    set_position(@&sink, 5, 0)
+    sink.idle(Quiet.Ended)
+    assert not sink.is_open(), "the tail has played: given back"
     write_two_frames(@&sink)
     assert sink.opener().opens == 2, "playing again opens it again"
+    0
+
+[[test]]
+fn test_lazy_sink_a_write_after_the_end_moves_the_end() -> i32
+    var sink: Lazy = LazySink.new(FakeOpener.with_tail(3))
+    write_two_frames(@&sink)
+    set_position(@&sink, 0, 2)
+    sink.idle(Quiet.Ended)
+    write_two_frames(@&sink)
+    set_position(@&sink, 1, 3)
+    sink.idle(Quiet.Ended)
+    set_position(@&sink, 5, 0)
+    sink.idle(Quiet.Ended)
+    assert sink.is_open(), "the second write's end is frame 4, its tail runs to 7"
+    set_position(@&sink, 7, 0)
+    sink.idle(Quiet.Ended)
+    assert not sink.is_open(), "the second write's tail has played"
+    assert sink.opener().opens == 1, "the same stream all along"
+    0
+
+[[test]]
+fn test_lazy_sink_ended_without_a_tail_gives_back_a_played_out_stream_at_once() -> i32
+    var sink: Lazy = LazySink.new(FakeOpener.new())
+    write_two_frames(@&sink)
+    set_position(@&sink, 2, 0)
+    sink.idle(Quiet.Ended)
+    assert not sink.is_open(), "nothing queued and nothing held back"
+    0
+
+[[test]]
+fn test_raw_out_holds_nothing_back() -> i32
+    let raw: RawOut = RawOut.new(fd_stdout())
+    assert raw.tail_frames() == 0, "a descriptor has passed on all it took"
+    0
+
+# The bytes the open stream has taken, or -1 after failing the test.
+[[test_helper]]
+fn bytes_out(sink: @&Lazy) -> i64
+    match sink.out_mut()
+        Some(out) => out.bytes.len()
+        None =>
+            assert false, "the sink holds the stream"
+            -1
+
+[[test]]
+fn test_lazy_sink_preroll_opens_at_once_and_starts_the_stream_with_one_write() -> i32
+    var sink: Lazy = LazySink.with_preroll(FakeOpener.new(), 4)
+    write_two_frames(@&sink)
+    assert sink.is_open(), "the output is claimed by the first write"
+    assert bytes_out(@&sink) == 0, "held back below the preroll"
+    write_two_frames(@&sink)
+    assert bytes_out(@&sink) == 4 * 4, "the preroll, in one write"
+    write_two_frames(@&sink)
+    assert bytes_out(@&sink) == 6 * 4, "then every block as it comes"
+    0
+
+[[test]]
+fn test_lazy_sink_ended_inside_the_preroll_plays_the_short_audio() -> i32
+    var sink: Lazy = LazySink.with_preroll(FakeOpener.with_tail(3), 4)
+    write_two_frames(@&sink)
+    sink.idle(Quiet.Ended)
+    assert bytes_out(@&sink) == 2 * 4, "the audio shorter than the preroll starts at the end"
+    assert sink.is_open(), "and its tail still plays"
+    set_position(@&sink, 5, 0)
+    sink.idle(Quiet.Ended)
+    assert not sink.is_open(), "played out"
+    0
+
+[[test]]
+fn test_lazy_sink_prerolls_again_after_giving_the_stream_back() -> i32
+    var sink: Lazy = LazySink.with_preroll(FakeOpener.new(), 4)
+    write_two_frames(@&sink)
+    sink.idle(Quiet.Stopped)
+    assert not sink.is_open(), "stopped: given back"
+    write_two_frames(@&sink)
+    assert sink.opener().opens == 2, "a new stream"
+    assert bytes_out(@&sink) == 0, "held back again, and nothing from before the stop"
+    write_two_frames(@&sink)
+    assert bytes_out(@&sink) == 4 * 4, "only what came after the stop"
+    0
+
+[[test]]
+fn test_lazy_sink_offers_what_a_full_ring_left_of_the_preroll_first() -> i32
+    var sink: Lazy = LazySink.with_preroll(FakeOpener.with_room(8), 4)
+    write_two_frames(@&sink)
+    write_two_frames(@&sink)
+    assert bytes_out(@&sink) == 8, "the ring took two frames of the four"
+    var samples: [4]i16 = [5, -5, 6, -6]
+    match sink.write(@samples)
+        Ok(n) =>
+            assert n == 0, "the rest of the preroll is still waiting"
+        Err(_) =>
+            assert false, "a full ring is not an error"
+    match sink.out_mut()
+        Some(out) => out.room = Some(16)
+        None =>
+            assert false, "the sink holds the stream"
+    match sink.write(@samples)
+        Ok(n) =>
+            assert n == 4, "room again: the preroll's rest, then these"
+        Err(_) =>
+            assert false, "the ring takes them"
+    match sink.out_mut()
+        Some(out) =>
+            let got: [u8] = @out.bytes
+            assert got.len == 24, "every frame once"
+            assert got[8] == 0x01 and got[16] == 0x05, "the preroll's rest before the new frames"
+        None =>
+            assert false, "the sink holds the stream"
     0
 
 [[test]]
 fn test_lazy_sink_stopped_gives_the_stream_back_at_once() -> i32
     var sink: Lazy = LazySink.new(FakeOpener.new())
     write_two_frames(@&sink)
-    set_unplayed(@&sink, 2)
+    set_position(@&sink, 0, 2)
     sink.idle(Quiet.Stopped)
     assert not sink.is_open(), "stopped: what is queued is dropped"
     0
@@ -190,7 +312,7 @@ fn test_lazy_sink_stopped_gives_the_stream_back_at_once() -> i32
 fn test_lazy_sink_ended_gives_back_a_stream_that_cannot_say_what_is_queued() -> i32
     var sink: Lazy = LazySink.new(FakeOpener.new())
     write_two_frames(@&sink)
-    set_unplayed(@&sink, 2)
+    set_position(@&sink, 0, 2)
     match sink.out_mut()
         Some(out) => out.fail = true
         None =>
