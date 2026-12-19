@@ -505,7 +505,8 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             self._check_write(stmt.target)
             value_type = self._infer_into(stmt.value, target_type)
             self._check_local_array_length(stmt, stmt.value, value_type, target_type)
-            self._check_array_into_scalar(stmt.value, value_type, target_type)
+            if not isinstance(stmt.target, rast.Index):   # `p[i] = a` has its own words
+                self._check_array_into_scalar(stmt.value, value_type, target_type)
             if not self._value_fits(stmt.value, value_type, target_type):
                 self._misfit(stmt.value, value_type, target_type,
                              f"cannot assign {self._type_str(value_type)} "
