@@ -1,55 +1,70 @@
-# ritzlib/mapping.ritz - mmap_anon, mmap_anon_shared and munmap: anonymous mappings
-# as Result<Span<u8>, Errno>
+# ritzlib/mapping.ritz - mmap_anon and mmap_anon_shared: anonymous memory as
+# an owning Mapping, unmapped when it is dropped
 #
-# The typed layer over sys.ritz's sys_mmap / sys_munmap. The
-# raw syscalls return a pointer that holds -errno on failure (-12, not -1)
-# and an i32 status; these return a Result whose Err is a ritzlib.errno
-# `Errno`, and a mapping is a Span<u8> that carries its own length:
+# The typed layer over sys.ritz's sys_mmap / sys_munmap. The raw syscalls
+# return a pointer that holds -errno on failure (-12, not -1); these return
+# a Result whose Err is a ritzlib.errno `Errno`, and whose Ok owns the pages:
 #
 #     match mmap_anon(64 * 1024)
 #         Ok(m) =>
-#             var buf: Span<u8> = m        # zeroed, read-write, private
-#             ...
-#             munmap(buf)                  # Result<(), Errno>
-#         Err(e) => ...                    # NoMem, Inval (length <= 0), ...
+#             var buf: Span<u8> = m.bytes()    # zeroed, read-write, private
+#             ...                              # unmapped when `m` is dropped
+#         Err(e) => ...                        # NoMem, Inval (length <= 0), ...
 #
-# Ownership: the Span from mmap_anon owns the mapping and must be passed to
-# munmap once, whole (munmap of a sub-span unmaps just those pages, and an
-# unaligned start is Err(Inval)). sys_mmap / sys_mmap_anon stay the raw
-# boundary for the page source and kernels.
-#
-# A file's bytes are ritzlib.file_mapping's (mmap_read, mmap_shared), so a
-# program that maps only anonymous memory imports no ritzlib.fd; munmap
-# releases those the same way.
+# sys_mmap / sys_mmap_anon stay the raw boundary for the page source and
+# kernels. A file's bytes are ritzlib.file_mapping's (map_read, map_shared),
+# so a program that maps only anonymous memory imports no ritzlib.fd.
 import ritzlib.sys
 import ritzlib.span
 import ritzlib.result
 # Errno is part of this API (every Err), so importers get it too.
 pub import ritzlib.errno
 
+# Pages mapped for as long as the value lives. Dropping it unmaps them, once
+# and whole, so no caller holds a raw mapping or unmaps one by hand.
+pub struct Mapping
+    whole: Span<u8>            # every byte mmap(2) returned; nothing else unmaps it
+
+impl Mapping
+    # The mapped bytes: a view that must not outlive this Mapping.
+    pub fn bytes(self: @Mapping) -> Span<u8>
+        self.whole
+
+    # How many bytes are mapped.
+    pub fn len(self: @Mapping) -> i64
+        self.whole.len
+
+[[target_os = "linux"]]
+impl Mapping
+    fn anon_shared(len: i64) -> Result<Mapping, Errno>
+        if len <= 0
+            return Err(Errno.Inval)
+        adopt(sys_mmap(0, len, PROT_READ + PROT_WRITE, MAP_SHARED + MAP_ANONYMOUS, -1, 0), len)
+
+impl Drop for Mapping
+    # An unmap that fails leaves nothing to retry.
+    fn drop(self: @&Mapping)
+        let _rc: i32 = sys_munmap(self.whole.ptr, self.whole.len)
+
 # `len` bytes of zeroed, private, read-write memory, or the kernel's error:
 # Err(Inval) for a length of 0 or less (mmap(2) would refuse 0 the same way;
 # a negative one is refused here before it becomes a huge unsigned size).
-pub fn mmap_anon(len: i64) -> Result<Span<u8>, Errno>
+pub fn mmap_anon(len: i64) -> Result<Mapping, Errno>
     if len <= 0
         return Err(Errno.Inval)
-    mapped(sys_mmap_anon(len), len)
+    adopt(sys_mmap_anon(len), len)
 
 # `len` bytes of zeroed memory shared with every process forked after the
 # call, or the kernel's error. A store through it in a child is visible to
 # the parent once it has waited; that is what lets a forked fuzz execution
 # report the edges it reached. Err(Inval) for a length of 0 or less.
-# Ownership is mmap_anon's: pass the whole span to munmap once.
-# standard-exempt: raw-alloc: ritzlib.mapping IS the mmap owner: mmap_anon_shared makes the mapping munmap releases
 [[target_os = "linux"]]
-pub fn mmap_anon_shared(len: i64) -> Result<Span<u8>, Errno>
-    if len <= 0
-        return Err(Errno.Inval)
-    mapped(sys_mmap(0, len, PROT_READ + PROT_WRITE,
-                    MAP_SHARED + MAP_ANONYMOUS, -1, 0), len)
+pub fn mmap_anon_shared(len: i64) -> Result<Mapping, Errno>
+    Mapping.anon_shared(len)
 
-# What sys_mmap returned for `len` bytes, as a Result.
-fn mapped(p: *u8, len: i64) -> Result<Span<u8>, Errno>
+# What sys_mmap returned for `len` bytes: the Mapping that owns it, or the
+# decoded error.
+fn adopt(p: *u8, len: i64) -> Result<Mapping, Errno>
     let raw: i64 = p as i64
     # Linux returns -errno in [-4095, -1]; harland -errno too. No user
     # mapping is at 0 or in the top 4095 addresses (memory.mmap_failed).
@@ -57,13 +72,4 @@ fn mapped(p: *u8, len: i64) -> Result<Span<u8>, Errno>
         if raw == 0
             return Err(Errno.NoMem)
         return Err(errno_from_raw(raw as i32))
-    Ok(span_from_ptr<u8>(p, len))
-
-# Unmap what one mmap_* (here or in ritzlib.file_mapping) returned. Err(Inval) for an
-# unaligned start.
-# standard-exempt: raw-alloc: ritzlib.mapping IS the mmap owner: munmap releases the mapping mmap_anon made
-pub fn munmap(m: Span<u8>) -> Result<(), Errno>
-    let rc: i32 = sys_munmap(m.ptr, m.len)
-    if rc < 0
-        return Err(errno_from_raw(rc))
-    Ok(())
+    Ok(Mapping { whole: span_from_ptr<u8>(p, len) })

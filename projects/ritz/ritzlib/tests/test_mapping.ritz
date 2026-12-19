@@ -1,7 +1,8 @@
-# Tests for ritzlib.mapping: anonymous mmap as Result<Span<u8>, Errno>,
-# the typed layer over sys_mmap's -errno-in-a-pointer return.
+# Tests for ritzlib.mapping: anonymous memory as an owning Mapping, the typed
+# layer over sys_mmap's -errno-in-a-pointer return.
 
 import ritzlib.mapping
+import ritzlib.sys { syscall3 }
 import ritzlib.span
 import ritzlib.errno
 import ritzlib.result
@@ -15,13 +16,13 @@ import ritzlib.testlib
 fn test_mmap_anon_is_zeroed_and_writable() -> i32
     match mmap_anon(8192)
         Ok(m) =>
-            var s: Span<u8> = m
+            var s: Span<u8> = m.bytes()
             assert s.len == 8192
+            assert m.len() == 8192
             assert s.get(0) == 0
             assert s.get(8191) == 0
             s.fill(0x5A)
-            assert s.get(4096) == 0x5A
-            assert munmap(s).is_ok()
+            assert m.bytes().get(4096) == 0x5A
         Err(e) =>
             return 1
     0
@@ -44,23 +45,6 @@ fn test_mmap_anon_negative_length_is_err() -> i32
             return 1
         Err(e) =>
             assert e.code() > 0
-    0
-
-[[test]]
-fn test_munmap_unaligned_is_inval() -> i32
-    match mmap_anon(4096)
-        Ok(m) =>
-            var s: Span<u8> = m
-            # munmap(2) needs a page-aligned address: one byte in is EINVAL.
-            let bad: Span<u8> = s.from(1)
-            match munmap(bad)
-                Ok(u) =>
-                    return 2
-                Err(e) =>
-                    assert e.code() == 22
-            assert munmap(s).is_ok()
-        Err(e) =>
-            return 1
     0
 
 [[test]]
@@ -87,14 +71,13 @@ fn write_through_shared_cell() -> i32
 fn test_mmap_anon_shared_reaches_the_child() -> i32
     match mmap_anon_shared(4096)
         Ok(m) =>
-            g_shared_cell = m.ptr as *u64
+            g_shared_cell = m.bytes().ptr as *u64
             *g_shared_cell = 7
             match capture(write_through_shared_cell)
                 Ok(_) =>
                     assert *g_shared_cell == 42, "the child's store is in the parent's mapping"
                 Err(_) =>
                     assert false, "capture starts a child"
-            assert munmap(m).is_ok()
         Err(e) =>
             return 1
     0
@@ -106,4 +89,48 @@ fn test_mmap_anon_shared_zero_length_is_inval() -> i32
             return 1
         Err(e) =>
             assert e.code() == 22
+    0
+
+# madvise(2)'s number, and its no-op advice: it succeeds on any mapped range
+# and is ENOMEM for one with an unmapped page in it.
+const SYS_MADVISE_NR: i64 = 28
+const MADV_NORMAL_ADVICE: i64 = 0
+
+fn is_mapped(addr: i64, len: i64) -> bool
+    syscall3(SYS_MADVISE_NR, addr, len, MADV_NORMAL_ADVICE) == 0
+
+# The address of a mapping that was dropped when this returned.
+[[test_helper]]
+fn address_of_a_dropped_mapping() -> i64
+    match mmap_anon(3 * 4096)
+        Ok(m) =>
+            let addr: i64 = m.bytes().ptr as i64
+            assert is_mapped(addr, 3 * 4096), "mapped while the Mapping lives"
+            addr
+        Err(_) =>
+            assert false, "map"
+            0
+
+[[test]]
+fn test_mapping_is_unmapped_on_drop() -> i32
+    let addr: i64 = address_of_a_dropped_mapping()
+    assert not is_mapped(addr, 4096), "the first page is gone"
+    assert not is_mapped(addr + 2 * 4096, 4096), "the last page is gone"
+    0
+
+# The address of a shared mapping that was dropped when this returned.
+[[test_helper]]
+fn address_of_a_dropped_shared_mapping() -> i64
+    match mmap_anon_shared(4096)
+        Ok(m) =>
+            let addr: i64 = m.bytes().ptr as i64
+            assert is_mapped(addr, 4096), "mapped while the Mapping lives"
+            addr
+        Err(_) =>
+            assert false, "map"
+            0
+
+[[test]]
+fn test_shared_mapping_is_unmapped_on_drop() -> i32
+    assert not is_mapped(address_of_a_dropped_shared_mapping(), 4096)
     0
