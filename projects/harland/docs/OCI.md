@@ -86,13 +86,14 @@ the session must already be able to reach `host`.
   `linux`'s Alpine root is an island with `/home` bound. Boot test:
   `tools/test_lx_island_boot.sh`.
 - lxk synthesizes `/proc`, `/dev` (null, zero, full, random, urandom, tty,
-  ptmx and pts) and a minimal `/sys`, plus `/etc/hosts`, `/etc/resolv.conf` and
-  `/etc/hostname`.
+  ptmx and pts) and a minimal `/sys`; lx writes `/etc/hosts`,
+  `/etc/resolv.conf` and `/etc/hostname` into the root (section 5).
 - The guest memory size is `--memory` (default 512 MiB) and the vCPU count is `--cpus`.
 - An interactive `-it` run attaches the Prism terminal or the rzsh tty to the
   container's pts, as `linux` does (#6143).
 - **In lx now:** `lx run [-i] [-t] [--rm] [-e K=V]... [-w DIR] [-v H:C]...
-  [--entrypoint P] [--memory MIB] [--cpus N] IMAGE [--] [CMD...]`, and `lx
+  [-p H:C]... [--name NAME] [--entrypoint P] [--memory MIB] [--cpus N]
+  IMAGE [--] [CMD...]`, and `lx
   pull`, `images`, `ps [-a]`, `rm [-f]`, `rmi [-f]` (`lx/lib/images.ritz`).
   A run pulls the image when the store lacks it, unpacks its layers into
   `/var/lib/lx/containers/<id>/rootfs`, merges its config with the flags
@@ -151,6 +152,21 @@ images.
   the lx0 section of `system/src/netsvc.ritz`. Host tests:
   `netstack/test/test_bridge.ritz`, `test_nat.ritz` and
   `system/test/test_lx0.ritz`; boot test: `tools/test_bridge_boot.sh`.
+- **In lx now.** Every `lx run` container is a port. `lx run` starts `lx
+  --root DIR --port-file FILE --hostname NAME [--add-host NAME:ADDR]...`;
+  that island asks netd for its port before the guest starts (so lxk's
+  sockets use the port's attachment), writes the address to FILE (the
+  container's `address`), and, once confined to the root, writes the
+  root's `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf`
+  (`lx/lib/etcnet.ritz`). The hostname is `--name`, else the short id;
+  `/etc/hosts` also names every running named container. `lx run` then
+  publishes each `-p HOST:CTR` (TCP) to that address from its own
+  attachment, a session's, and holds the rules until the container exits.
+  lxk answers `ip addr` with `lo` and `eth0` (an rtnetlink socket).
+  Host tests: `lx/test/test_etcnet.ritz`, `test_container.ritz`,
+  `test_island.ritz`, `test_rtnl.ritz`; boot test:
+  `tools/test_lx_net_boot.sh` (nginx:alpine by address, by name and through
+  `-p 8080:80`; NAT to a host fixture).
 - **Later:** a container gets a LAN-visible MAC on an SR-IOV virtual function
   (NETWORK_FASTPATH.md tier 3g). That is Docker's `macvlan`, with the hardware
   isolating it.

@@ -3,14 +3,18 @@
 # The process has one exchange with netd. Its calls never wait; `wait`
 # wakes netd for the requests made and parks on the exchange (ShmWait).
 
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
 import ritzlib.net_record { net_addr_into, net_info_into }
 import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.span { span_of_bytes }
+import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_millis }
 
 import driver_abi.link { NetAddr, NetInfo }
-import libnet.client { NetExchange }
+import libnet.client { NetExchange, PortOutcome, PublishOutcome, PublishProto }
+import libnet.error { Lx0Error }
 import libnet.ring { AppBytes, app_ev_ring, app_req_ring }
 import libnet.session { ParkNotice, Session }
 import lib.exlink {
@@ -21,6 +25,22 @@ import lib.netcall { Inet4 }
 import lib.netsvc { Incoming, Listening, NetLink, ReadOnce, Step }
 
 const LEASE_POLL_MS: i32 = 50
+# One park on netd while a bridge request waits for its answer.
+const BRIDGE_PARK_MS: u64 = 100
+
+# Why a bridge request of netd's lx0 got no answer it asked for.
+pub enum BridgeError
+    NoNetwork                   # netd holds no lease, or this process could not attach
+    Refused(Lx0Error)           # netd's answer
+    TimedOut                    # netd did not answer in time
+
+impl BridgeError
+    # One line: what went wrong.
+    pub fn message(self: BridgeError) -> StrView
+        match self
+            NoNetwork => "netd has no network for this process"
+            Refused(e) => e.message()
+            TimedOut => "netd did not answer"
 
 # libnet's exchange and the session it lies over. All zero is a link that
 # has not attached, so /bin/linux keeps one in static memory: the exchange
@@ -165,3 +185,45 @@ impl NetLink for HarlandLink
         if self.attached
             close_session(@self.session)
             self.attached = false
+
+impl HarlandLink
+    # Make this process's attachment a port on netd's lx0 bridge, before it
+    # holds any socket: the address netd gave it. Its sockets are bound to
+    # that address from then on. Waits at most `wait_ms` for netd.
+    pub fn join_lx0(self: @&HarlandLink, wait_ms: i64) -> Result<Ipv4Addr, BridgeError>
+        if not self.attach(wait_ms)
+            return Err(BridgeError.NoNetwork)
+        let until: i64 = now_millis() + wait_ms
+        loop
+            match self.exchange.lx0_port()
+                PortOutcome.Port(addr) => return Ok(addr)
+                PortOutcome.Failed(e) => return Err(BridgeError.Refused(e))
+                PortOutcome.Pending => pass
+            self.await_bridge(until)?
+
+    # Forward TCP host port `host_port` to `inside`, a bridge port's address
+    # and port (`lx run -p`). The rule's handle; it lasts as long as this
+    # process's attachment. Needs the session's right to listen on the host
+    # port. Waits at most `wait_ms` for netd.
+    pub fn publish_tcp(
+        self: @&HarlandLink, host_port: u16, inside: Ipv4Addr, inside_port: u16, wait_ms: i64
+    ) -> Result<u32, BridgeError>
+        if not self.attach(wait_ms)
+            return Err(BridgeError.NoNetwork)
+        let until: i64 = now_millis() + wait_ms
+        let to: SocketAddr = SocketAddr.new(IpAddr.V4(inside), inside_port)
+        loop
+            match self.exchange.lx0_publish(PublishProto.Tcp, host_port, to)
+                PublishOutcome.Published(handle) => return Ok(handle)
+                PublishOutcome.Failed(e) => return Err(BridgeError.Refused(e))
+                PublishOutcome.Pending => pass
+            self.await_bridge(until)?
+
+    # Wake netd for the request just made and park for its answer, until
+    # `until` on the millisecond clock.
+    fn await_bridge(self: @&HarlandLink, until: i64) -> Result<(), BridgeError>
+        if now_millis() >= until
+            return Err(BridgeError.TimedOut)
+        if not park_session(@self.session, self.exchange.take_published(), BRIDGE_PARK_MS, false)
+            return Err(BridgeError.Refused(Lx0Error.Io))
+        Ok(())

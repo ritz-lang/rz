@@ -1,0 +1,416 @@
+# rtnl: the guest's network interfaces as rtnetlink and the interface
+# ioctls report them, for busybox `ip` and friends.
+#
+# An island has `lo` at 127.0.0.1/8 and, when the host gave it an address
+# on netd's lx0 bridge, `eth0` with that address on the bridge's /16. A
+# request from the guest is parsed with every length checked; a dump's
+# messages are written into the caller's buffer, followed by NLMSG_DONE,
+# as Linux lays them out (linux/netlink.h, linux/rtnetlink.h,
+# linux/if_link.h, linux/if_addr.h), little endian, every message and
+# attribute padded to four bytes.
+
+import ritzlib.endian {
+    endian_read_u16_le, endian_read_u32_be, endian_read_u32_le, endian_write_u16_le,
+    endian_write_u32_be, endian_write_u32_le,
+}
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import lib.netcall { AF_INET, EOPNOTSUPP, IFREQ_BYTES, Inet4 }
+
+pub const AF_NETLINK: u64 = 16
+pub const NETLINK_ROUTE: u64 = 0
+pub const SOCKADDR_NL_BYTES: i64 = 12      # sockaddr_nl: family, pad, nl_pid, nl_groups
+const NL_PID_AT: i64 = 4
+
+const AF_UNSPEC: u8 = 0
+
+const NLMSG_HDRLEN: i64 = 16
+const NLMSG_ALIGNTO: i64 = 4
+const NLMSG_ERROR: u16 = 2
+const NLMSG_DONE: u16 = 3
+const NLMSG_MIN_TYPE: u16 = 0x10            # below it: netlink's own control messages
+
+const NLM_F_REQUEST: u16 = 0x1
+const NLM_F_MULTI: u16 = 0x2
+const NLM_F_CAPPED: u16 = 0x100             # the error echoes the request's header alone
+const NLM_F_DUMP: u16 = 0x300               # NLM_F_ROOT | NLM_F_MATCH
+
+const RTM_NEWLINK: u16 = 16
+const RTM_NEWADDR: u16 = 20
+
+const RTA_HDRLEN: i64 = 4
+
+const IFLA_ADDRESS: u16 = 1
+const IFLA_BROADCAST: u16 = 2
+const IFLA_IFNAME: u16 = 3
+const IFLA_MTU: u16 = 4
+const IFLA_QDISC: u16 = 6
+const IFLA_TXQLEN: u16 = 13
+const IFLA_OPERSTATE: u16 = 16
+
+const IFA_ADDRESS: u16 = 1
+const IFA_LOCAL: u16 = 2
+const IFA_LABEL: u16 = 3
+const IFA_BROADCAST: u16 = 4
+const IFA_CACHEINFO: u16 = 6
+const IFA_F_PERMANENT: u8 = 0x80
+const INFINITY_LIFE_TIME: u32 = 0xFFFFFFFF  # ifa_cacheinfo's "forever"
+
+const RT_SCOPE_UNIVERSE: u8 = 0
+const RT_SCOPE_HOST: u8 = 254
+
+const IFF_UP: u32 = 0x1
+const IFF_BROADCAST: u32 = 0x2
+const IFF_LOOPBACK: u32 = 0x8
+const IFF_RUNNING: u32 = 0x40
+const IFF_MULTICAST: u32 = 0x1000
+const IFF_LOWER_UP: u32 = 0x10000
+
+const ARPHRD_ETHER: u16 = 1
+const ARPHRD_LOOPBACK: u16 = 772
+const IF_OPER_UNKNOWN: u8 = 0
+const IF_OPER_UP: u8 = 6
+const IFNAMSIZ: i64 = 16
+
+const LO_MTU: u32 = 65536
+const ETH_MTU: u32 = 1500
+const LO_PREFIX: u8 = 8
+# The host gives the island its address alone; lx0's subnet is a /16.
+const BRIDGE_PREFIX: u8 = 16
+# Docker's prefix for a locally administered MAC; the address follows.
+const MAC_PREFIX: [2]u8 = [0x02, 0x42]
+
+# Every interface's transmit queue, in packets, as `ip` prints `qlen`.
+pub const TXQLEN: u32 = 1000
+
+# Why a request, an address or an answer is refused.
+pub enum RtnlError
+    Short                   # fewer bytes than a header, or than the header declares
+    BadLength               # an nlmsg_len below a header's size
+    Family                  # a sockaddr that is not AF_NETLINK
+    Room                    # the answer does not fit the caller's buffer
+
+# The rtnetlink requests the guest answers.
+enum RtmKind: u16
+    GetLink = 18
+    GetAddr = 22
+
+# One netlink message from the guest: its nlmsghdr and the family byte its
+# payload starts with (rtgenmsg, ifinfomsg and ifaddrmsg all do).
+pub struct RtnlRequest
+    len: u32
+    kind: u16
+    flags: u16
+    seq: u32
+    pid: u32
+    family: Option<u8>      # None when the message has no payload
+    size: i64               # the bytes it takes in its datagram: len aligned, at most what is there
+
+# What RtnlRequest.answer wrote: a dump's datagram at the front of the buffer,
+# then the datagram after it, NLMSG_DONE or NLMSG_ERROR. Zero is none.
+pub struct RtnlReply
+    dump: i64
+    last: i64
+
+# The message at the front of `bytes`. Err(Short) when they cannot hold a
+# header or the length it declares, Err(BadLength) when that length is
+# less than a header.
+pub fn parse_rtnl_request(bytes: [u8]) -> Result<RtnlRequest, RtnlError>
+    if bytes.len < NLMSG_HDRLEN
+        return Err(RtnlError.Short)
+    let len: i64 = endian_read_u32_le(bytes, 0) as i64
+    if len < NLMSG_HDRLEN
+        return Err(RtnlError.BadLength)
+    if len > bytes.len
+        return Err(RtnlError.Short)
+    let aligned: i64 = nlmsg_align(len)
+    Ok(RtnlRequest {
+        len: len as u32,
+        kind: endian_read_u16_le(bytes, 4),
+        flags: endian_read_u16_le(bytes, 6),
+        seq: endian_read_u32_le(bytes, 8),
+        pid: endian_read_u32_le(bytes, 12),
+        family: if len > NLMSG_HDRLEN then Some(bytes[NLMSG_HDRLEN]) else None,
+        size: if aligned < bytes.len then aligned else bytes.len,
+    })
+
+fn nlmsg_align(n: i64) -> i64
+    (n + NLMSG_ALIGNTO - 1) / NLMSG_ALIGNTO * NLMSG_ALIGNTO
+
+impl RtnlRequest
+    # The answer to this request from the socket whose port id is `port`, written
+    # into `out`. A link dump lists `lo`, then `eth0` when there is a
+    # `bridge` address; an address dump does the same for AF_UNSPEC and
+    # AF_INET and is empty for any other family. Another request gets
+    # NLMSG_ERROR -EOPNOTSUPP. A message that is no request, or a dump with
+    # no family, gets nothing, as Linux drops them. Err(Room) when `out` is
+    # too short.
+    pub fn answer(
+        self: @RtnlRequest, port: u32, bridge: Option<[4]u8>, out: [u8]
+    ) -> Result<RtnlReply, RtnlError>
+        if (self.flags & NLM_F_REQUEST) == 0 or self.kind < NLMSG_MIN_TYPE
+            return Ok(RtnlReply { dump: 0, last: 0 })
+        let kind: RtmKind = match RtmKind.from(self.kind)
+            Some(k) => k
+            None => return refuse(self, port, out)
+        if (self.flags & NLM_F_DUMP) == 0
+            return refuse(self, port, out)
+        let family: u8 = match self.family
+            Some(f) => f
+            None => return Ok(RtnlReply { dump: 0, last: 0 })
+        var w: MsgWriter = MsgWriter { out: out, at: 0 }
+        for index in 0..interface_count(bridge)
+            match link_at(index, bridge)
+                Some(link) =>
+                    match kind
+                        GetLink => w.link_message(@link, self.seq, port)?
+                        GetAddr =>
+                            if family == AF_UNSPEC or family == (AF_INET as u8)
+                                w.addr_message(@link, self.seq, port)?
+                None => pass
+        let dump: i64 = w.at
+        let start: i64 = w.header(NLMSG_DONE, NLM_F_MULTI, self.seq, port)?
+        w.put_u32(0)?
+        w.finish(start)
+        Ok(RtnlReply { dump: dump, last: w.at - dump })
+
+# NLMSG_ERROR -EOPNOTSUPP for `req`, echoing its header.
+fn refuse(req: @RtnlRequest, port: u32, out: [u8]) -> Result<RtnlReply, RtnlError>
+    var w: MsgWriter = MsgWriter { out: out, at: 0 }
+    let start: i64 = w.header(NLMSG_ERROR, NLM_F_CAPPED, req.seq, port)?
+    w.put_u32(EOPNOTSUPP as u32)?
+    w.put_u32(req.len)?
+    w.put_u16(req.kind)?
+    w.put_u16(req.flags)?
+    w.put_u32(req.seq)?
+    w.put_u32(req.pid)?
+    w.finish(start)
+    Ok(RtnlReply { dump: 0, last: w.at })
+
+# A sockaddr_nl for port id `port` in the first SOCKADDR_NL_BYTES of
+# `out`. False when `out` is shorter.
+pub fn write_sockaddr_nl(port: u32, out: [u8]) -> bool
+    if out.len < SOCKADDR_NL_BYTES
+        return false
+    for i in 0..SOCKADDR_NL_BYTES
+        out[i] = 0
+    endian_write_u16_le(out, 0, AF_NETLINK as u16)
+    endian_write_u32_le(out, NL_PID_AT, port)
+    true
+
+# The nl_pid of the sockaddr_nl in `raw`. Err(Short) when `raw` cannot
+# hold one, Err(Family) when it is not AF_NETLINK.
+pub fn parse_sockaddr_nl(raw: [u8]) -> Result<u32, RtnlError>
+    if raw.len < SOCKADDR_NL_BYTES
+        return Err(RtnlError.Short)
+    if (endian_read_u16_le(raw, 0) as u64) != AF_NETLINK
+        return Err(RtnlError.Family)
+    Ok(endian_read_u32_le(raw, NL_PID_AT))
+
+# How many interfaces the guest has: `lo`, and `eth0` with a bridge address.
+pub fn interface_count(bridge: Option<[4]u8>) -> i64
+    if bridge.is_some() then 2 else 1
+
+# SIOCGIFCONF's record of interface `index` (0 is `lo`), its name and its
+# address, in the first IFREQ_BYTES of `out`. False when there is no such
+# interface or `out` is shorter.
+pub fn write_ifreq(index: i64, bridge: Option<[4]u8>, out: [u8]) -> bool
+    if out.len < IFREQ_BYTES
+        return false
+    let link: Link = match link_at(index, bridge)
+        Some(l) => l
+        None => return false
+    for i in 0..IFREQ_BYTES
+        out[i] = 0
+    for j in 0..link.name.len
+        out[j] = link.name.get(j)
+    let addr: Inet4 = Inet4 { ip: link.ip, port: 0 }
+    addr.write(out[IFNAMSIZ..IFREQ_BYTES])
+
+# SIOCGIFTXQLEN: the queue length of the interface an ifreq's `name`
+# field names, NUL-terminated within IFNAMSIZ. None for no such interface.
+pub fn txqlen_of(name: [u8], bridge: Option<[4]u8>) -> Option<u32>
+    let field: i64 = if name.len < IFNAMSIZ then name.len else IFNAMSIZ
+    var end: i64 = 0
+    while end < field and name[end] != 0
+        end += 1
+    if end == field
+        return None
+    let wanted: StrView = strview_from_bytes(name[0..end])
+    for index in 0..interface_count(bridge)
+        match link_at(index, bridge)
+            Some(link) =>
+                if link.name.eq(wanted)
+                    return Some(TXQLEN)
+            None => pass
+    None
+
+# One interface and its one IPv4 address.
+struct Link
+    index: u32
+    name: StrView
+    arphrd: u16
+    flags: u32
+    oper: u8                # IF_OPER_*
+    mtu: u32
+    mac: [6]u8
+    mac_broadcast: [6]u8
+    ip: [4]u8
+    prefix: u8
+    scope: u8
+    broadcast: Option<[4]u8>
+
+# Interface `index`: 0 is `lo`, 1 is `eth0` when there is a bridge address.
+fn link_at(index: i64, bridge: Option<[4]u8>) -> Option<Link>
+    if index == 0
+        return Some(Link {
+            index: 1, name: "lo", arphrd: ARPHRD_LOOPBACK,
+            flags: IFF_UP | IFF_LOOPBACK | IFF_RUNNING | IFF_LOWER_UP,
+            oper: IF_OPER_UNKNOWN, mtu: LO_MTU, mac: [0; 6], mac_broadcast: [0; 6],
+            ip: [127, 0, 0, 1], prefix: LO_PREFIX, scope: RT_SCOPE_HOST, broadcast: None,
+        })
+    if index != 1
+        return None
+    let ip: [4]u8 = bridge?
+    Some(Link {
+        index: 2, name: "eth0", arphrd: ARPHRD_ETHER,
+        flags: IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST | IFF_LOWER_UP,
+        oper: IF_OPER_UP, mtu: ETH_MTU,
+        mac: [MAC_PREFIX[0], MAC_PREFIX[1], ip[0], ip[1], ip[2], ip[3]],
+        mac_broadcast: [0xFF; 6],
+        ip: ip, prefix: BRIDGE_PREFIX, scope: RT_SCOPE_UNIVERSE,
+        broadcast: Some(broadcast_of(ip, BRIDGE_PREFIX)),
+    })
+
+# The broadcast address of `ip`'s subnet: its host bits all set.
+fn broadcast_of(ip: [4]u8, prefix: u8) -> [4]u8
+    let all: u32 = 0xFFFFFFFF
+    let host: u32 = if prefix >= 32 then 0 else all >> (prefix as u32)
+    var out: [4]u8 = [0; 4]
+    endian_write_u32_be(@out, 0, endian_read_u32_be(@ip, 0) | host)
+    out
+
+# Messages written one after another into a caller's buffer.
+struct MsgWriter
+    out: [u8]
+    at: i64
+
+impl MsgWriter
+    fn need(self: @MsgWriter, n: i64) -> Result<(), RtnlError>
+        if n > self.out.len - self.at
+            return Err(RtnlError.Room)
+        Ok(())
+
+    fn put_u8(self: @&MsgWriter, v: u8) -> Result<(), RtnlError>
+        self.need(1)?
+        self.out[self.at] = v
+        self.at += 1
+        Ok(())
+
+    fn put_u16(self: @&MsgWriter, v: u16) -> Result<(), RtnlError>
+        self.need(2)?
+        endian_write_u16_le(self.out, self.at, v)
+        self.at += 2
+        Ok(())
+
+    fn put_u32(self: @&MsgWriter, v: u32) -> Result<(), RtnlError>
+        self.need(4)?
+        endian_write_u32_le(self.out, self.at, v)
+        self.at += 4
+        Ok(())
+
+    fn put_bytes(self: @&MsgWriter, bytes: [u8]) -> Result<(), RtnlError>
+        self.need(bytes.len)?
+        for i in 0..bytes.len
+            self.out[self.at + i] = bytes[i]
+        self.at += bytes.len
+        Ok(())
+
+    # Zeros up to the next four-byte boundary.
+    fn pad(self: @&MsgWriter) -> Result<(), RtnlError>
+        while self.at % NLMSG_ALIGNTO != 0
+            self.put_u8(0)?
+        Ok(())
+
+    # An nlmsghdr whose length `finish` fills in: the value is where it starts.
+    fn header(
+        self: @&MsgWriter, kind: u16, flags: u16, seq: u32, port: u32
+    ) -> Result<i64, RtnlError>
+        let start: i64 = self.at
+        self.put_u32(0)?
+        self.put_u16(kind)?
+        self.put_u16(flags)?
+        self.put_u32(seq)?
+        self.put_u32(port)?
+        Ok(start)
+
+    fn finish(self: @&MsgWriter, start: i64)
+        endian_write_u32_le(self.out, start, (self.at - start) as u32)
+
+    fn attr_head(self: @&MsgWriter, kind: u16, payload: i64) -> Result<(), RtnlError>
+        self.put_u16((RTA_HDRLEN + payload) as u16)?
+        self.put_u16(kind)
+
+    fn attr_bytes(self: @&MsgWriter, kind: u16, bytes: [u8]) -> Result<(), RtnlError>
+        self.attr_head(kind, bytes.len)?
+        self.put_bytes(bytes)?
+        self.pad()
+
+    fn attr_u8(self: @&MsgWriter, kind: u16, v: u8) -> Result<(), RtnlError>
+        self.attr_head(kind, 1)?
+        self.put_u8(v)?
+        self.pad()
+
+    fn attr_u32(self: @&MsgWriter, kind: u16, v: u32) -> Result<(), RtnlError>
+        self.attr_head(kind, 4)?
+        self.put_u32(v)
+
+    # `text` and its NUL.
+    fn attr_text(self: @&MsgWriter, kind: u16, text: StrView) -> Result<(), RtnlError>
+        self.attr_head(kind, text.len + 1)?
+        self.put_bytes(text.as_bytes())?
+        self.put_u8(0)?
+        self.pad()
+
+    # RTM_NEWLINK: an ifinfomsg and the attributes `ip link` prints.
+    fn link_message(self: @&MsgWriter, link: @Link, seq: u32, port: u32) -> Result<(), RtnlError>
+        let start: i64 = self.header(RTM_NEWLINK, NLM_F_MULTI, seq, port)?
+        self.put_u8(AF_UNSPEC)?
+        self.put_u8(0)?
+        self.put_u16(link.arphrd)?
+        self.put_u32(link.index)?
+        self.put_u32(link.flags)?
+        self.put_u32(0)?                        # ifi_change
+        self.attr_text(IFLA_IFNAME, link.name)?
+        self.attr_u32(IFLA_TXQLEN, TXQLEN)?
+        self.attr_u8(IFLA_OPERSTATE, link.oper)?
+        self.attr_u32(IFLA_MTU, link.mtu)?
+        self.attr_text(IFLA_QDISC, "noqueue")?
+        self.attr_bytes(IFLA_ADDRESS, @link.mac)?
+        self.attr_bytes(IFLA_BROADCAST, @link.mac_broadcast)?
+        self.finish(start)
+        Ok(())
+
+    # RTM_NEWADDR: an ifaddrmsg and the address's attributes, permanent.
+    fn addr_message(self: @&MsgWriter, link: @Link, seq: u32, port: u32) -> Result<(), RtnlError>
+        let start: i64 = self.header(RTM_NEWADDR, NLM_F_MULTI, seq, port)?
+        self.put_u8(AF_INET as u8)?
+        self.put_u8(link.prefix)?
+        self.put_u8(IFA_F_PERMANENT)?
+        self.put_u8(link.scope)?
+        self.put_u32(link.index)?
+        self.attr_bytes(IFA_ADDRESS, @link.ip)?
+        self.attr_bytes(IFA_LOCAL, @link.ip)?
+        match link.broadcast
+            Some(b) => self.attr_bytes(IFA_BROADCAST, @b)?
+            None => pass
+        self.attr_text(IFA_LABEL, link.name)?
+        self.attr_head(IFA_CACHEINFO, 16)?
+        self.put_u32(INFINITY_LIFE_TIME)?       # ifa_prefered
+        self.put_u32(INFINITY_LIFE_TIME)?       # ifa_valid
+        self.put_u32(0)?                        # cstamp
+        self.put_u32(0)?                        # tstamp
+        self.finish(start)
+        Ok(())

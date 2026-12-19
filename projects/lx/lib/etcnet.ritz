@@ -1,0 +1,140 @@
+# etcnet: the files a container island's resolver reads, written as a
+# container runtime writes them: /etc/hosts, /etc/hostname and
+# /etc/resolv.conf (harland docs/OCI.md, Run). lx writes them into the
+# island's root once the island has its own address on netd's lx0 bridge.
+#
+#     lx ... --hostname NAME --add-host NAME:ADDR ... --root DIR ...
+
+import ritzlib.ascii { ascii_is_alnum }
+import ritzlib.errno { Errno }
+import ritzlib.fs { mkdir_all, path_join, write_file }
+import ritzlib.net_addr { Ipv4Addr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+const ETC_DIR: StrView = "etc"
+const HOSTS_FILE: StrView = "etc/hosts"
+const HOSTNAME_FILE: StrView = "etc/hostname"
+const RESOLV_FILE: StrView = "etc/resolv.conf"
+# The longest name a hostname label may be (RFC 1035 section 2.3.4).
+pub const HOSTNAME_MAX: i64 = 63
+
+# The lines every island's /etc/hosts starts with, as Docker writes them.
+const HOSTS_HEAD: [6]StrView = [
+    "127.0.0.1\tlocalhost\n",
+    "::1\tlocalhost ip6-localhost ip6-loopback\n",
+    "fe00::0\tip6-localnet\n",
+    "ff00::0\tip6-mcastprefix\n",
+    "ff02::1\tip6-allnodes\n",
+    "ff02::2\tip6-allrouters\n",
+]
+
+# A name another island answers to, and its address on the bridge.
+pub struct HostEntry
+    name: StrView               # a view of the caller's word
+    addr: Ipv4Addr
+
+# Why an `--add-host` word names no host.
+pub enum HostWordError
+    NoColon(StrView)            # the word has no NAME:ADDR colon
+    BadName(StrView)            # the name is no hostname
+    BadAddress(StrView)         # the address is no dotted quad
+
+impl HostWordError
+    # One line: what went wrong.
+    pub fn describe(self: @HostWordError) -> String
+        var out: String = string_new()
+        match self
+            NoColon(text) => format_into(@&out, "--add-host {text}: not NAME:ADDRESS")
+            BadName(text) => format_into(@&out, "--add-host {text}: the name is no hostname")
+            BadAddress(text) => format_into(@&out, "--add-host {text}: not an IPv4 address")
+        out
+
+# A resolver file that could not be written: which, under the root, and why.
+pub struct NamesError
+    file: StrView
+    why: Errno
+
+# What an island's resolver files say.
+pub struct IslandNames
+    addr: Ipv4Addr              # the island's own address
+    hostname: StrView           # what it calls itself
+    peers: Span<HostEntry>      # the other islands it knows by name
+    dns: Option<[4]u8>          # netd's DNS server; None leaves resolv.conf as the image has it
+
+# True for a hostname of one label: 1 to HOSTNAME_MAX letters, digits,
+# `-`, `_` and `.`, starting with a letter or digit, as Docker's container
+# names are.
+pub fn is_hostname(name: StrView) -> bool
+    if name.len == 0 or name.len > HOSTNAME_MAX
+        return false
+    if not ascii_is_alnum(name.get(0))
+        return false
+    for c in name
+        if not (ascii_is_alnum(c) or c == '-' or c == '_' or c == '.')
+            return false
+    true
+
+# `NAME:ADDR`, as `--add-host` takes it. Views of `text`.
+pub fn parse_host_word(text: StrView) -> Result<HostEntry, HostWordError>
+    let colon: i64 = text.find_byte(':')
+    if colon >= text.len
+        return Err(HostWordError.NoColon(text))
+    let name: StrView = text.take(colon)
+    if not is_hostname(name)
+        return Err(HostWordError.BadName(text))
+    match Ipv4Addr.parse(text.skip(colon + 1))
+        Ok(addr) => Ok(HostEntry { name: name, addr: addr })
+        Err(_) => Err(HostWordError.BadAddress(text))
+
+impl IslandNames
+    # The island's /etc/hosts: the loopback lines, its own address under
+    # its hostname, then each peer's.
+    pub fn hosts_text(self: @IslandNames) -> String
+        var out: String = string_new()
+        for line in HOSTS_HEAD
+            out.push_str(line)
+        host_line(@&out, @self.addr, self.hostname)
+        for peer in self.peers
+            host_line(@&out, @peer.addr, peer.name)
+        out
+
+fn host_line(out: @&String, addr: @Ipv4Addr, name: StrView)
+    addr.write_into(out)
+    format_into(out, "\t{name}\n")
+
+# The island's /etc/hostname.
+pub fn hostname_text(name: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "{name}\n")
+    out
+
+# The /etc/resolv.conf that names netd's DNS server `dns`.
+pub fn resolv_conf(dns: [4]u8) -> String
+    var out: String = string_new()
+    format_into(@&out, "nameserver {dns[0]}.{dns[1]}.{dns[2]}.{dns[3]}\n")
+    out
+
+# Write the resolver files into `root`, the island's root on the host,
+# making its /etc when the image has none. Called once lx is confined to
+# the root: a link the image put at one of these names cannot lead out of
+# it.
+pub fn write_island_names(root: StrView, names: @IslandNames) -> Result<(), NamesError>
+    let etc: String = path_join(root, ETC_DIR)
+    match mkdir_all(etc.as_view())
+        Ok(_) => pass
+        Err(e) => return Err(NamesError { file: ETC_DIR, why: e })
+    put(root, HOSTS_FILE, names.hosts_text())?
+    put(root, HOSTNAME_FILE, hostname_text(names.hostname))?
+    match names.dns
+        Some(dns) => put(root, RESOLV_FILE, resolv_conf(dns))
+        None => Ok(())
+
+fn put(root: StrView, file: StrView, text: String) -> Result<(), NamesError>
+    let path: String = path_join(root, file)
+    match write_file(path.as_view(), text.as_view())
+        Ok(_) => Ok(())
+        Err(e) => Err(NamesError { file: file, why: e })

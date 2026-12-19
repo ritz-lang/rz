@@ -1,20 +1,24 @@
 # container: `lx run`'s words, and the containers it leaves under the store.
 #
 #     lx run [-i] [-t] [--rm] [-e KEY=VALUE]... [-w DIR] [-v HOST:CTR]...
-#            [--entrypoint PATH] [--memory MIB] [--cpus N] IMAGE [--] [ARGS...]
+#            [-p HOST:CTR]... [--name NAME] [--entrypoint PATH] [--memory MIB]
+#            [--cpus N] IMAGE [--] [ARGS...]
 #
 # Each container is a directory under `<store>/containers/<id>`: `rootfs`,
-# the image's layers unpacked, and `state`, three `key value` lines
-# (image, command, status). The id is 64 random hex digits; a container is
-# named by any unique prefix of it, as Docker's are.
+# the image's layers unpacked; `state`, three `key value` lines (image,
+# command, status) and a fourth, `name`, when the run gave one; and, while
+# it runs, `address`, its address on netd's lx0 bridge. The id is 64 random
+# hex digits; a container is named by any unique prefix of it, as Docker's
+# are, and other containers reach a named one by its name.
 
 import ritzlib.errno { Errno }
 import ritzlib.fs {
-    is_dir, list_dir, mkdir, mkdir_all, path_exists, path_join, read_file, remove_dir_all,
+    is_dir, list_dir, mkdir, mkdir_all, path_exists, path_join, read_file, remove_dir_all, unlink,
     write_file,
 }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hex { hex_encode }
+import ritzlib.net_addr { Ipv4Addr }
 import ritzlib.option { Option }
 import ritzlib.random { random_fill }
 import ritzlib.result { Result }
@@ -25,6 +29,7 @@ import ritzlib.strview { StrView }
 import oci.config { IslandConfig, RunFlags }
 import oci.pull { ImageRef, parse_image }
 
+import lib.etcnet { is_hostname }
 import lib.memplan { memory_of_mib }
 import lib.proc { cpu_count, CPU_LIMIT }
 
@@ -38,6 +43,9 @@ pub const SHORT_ID: i64 = 12
 const CONTAINERS: StrView = "containers"
 const ROOTFS: StrView = "rootfs"
 const STATE: StrView = "state"
+const ADDRESS: StrView = "address"
+const NAME_KEY: StrView = "name "
+const NAME_RULE: StrView = "a container name is letters, digits, `_`, `.` and `-`"
 # rwxr-xr-x for the rootfs (an image's own `/` mode comes with its layer),
 # rwx------ for the container's directory.
 const ROOTFS_MODE: i32 = 493
@@ -52,6 +60,7 @@ pub enum RunWordsError
     UnknownFlag(StrView)        # a word starting `-` before IMAGE that is no flag of run's
     BadMemory(StrView)          # --memory's text, not whole MiB from 1 to 1024
     BadCpus(StrView)            # --cpus's text, not a count from 1 to CPU_LIMIT
+    BadName(StrView)            # --name's text, no container name (lib.etcnet is_hostname)
 
 impl RunWordsError
     # One line: what went wrong.
@@ -64,6 +73,8 @@ impl RunWordsError
             BadMemory(text) => format_into(@&out, "--memory takes whole MiB, 1 to 1024: {text}")
             BadCpus(text) =>
                 format_into(@&out, "--cpus takes a count from 1 to {CPU_LIMIT}: {text}")
+            BadName(text) =>
+                format_into(@&out, "--name {text}: {NAME_RULE}")
         out
 
 # What `lx run` was asked: the image, the flags the image config is merged
@@ -74,12 +85,14 @@ pub struct RunRequest
     stdin_open: bool            # -i: the caller's stdin is the container's
     tty: bool                   # -t
     remove: bool                # --rm: the container goes when it exits
+    name: Option<StrView>       # --name: what other containers call it
 
 # The words after `lx run`. Flags come before IMAGE; a `--` right after
 # IMAGE is dropped, and every word after it is the command.
 pub fn parse_run(words: Span<StrView>) -> Result<RunRequest, RunWordsError>
     var req = RunRequest {
         image: "", flags: RunFlags.new(), stdin_open: false, tty: false, remove: false,
+        name: None,
     }
     var at: i64 = 0
     while at < words.len and words[at].starts_with("-")
@@ -121,7 +134,7 @@ fn switch(req: @&RunRequest, flag: StrView) -> bool
 
 fn is_valued(flag: StrView) -> bool
     match flag
-        "-e" | "-w" | "-v" | "--entrypoint" | "--memory" | "--cpus" => true
+        "-e" | "-w" | "-v" | "-p" | "--name" | "--entrypoint" | "--memory" | "--cpus" => true
         _ => false
 
 fn valued(req: @&RunRequest, flag: StrView, value: StrView) -> Result<(), RunWordsError>
@@ -129,6 +142,11 @@ fn valued(req: @&RunRequest, flag: StrView, value: StrView) -> Result<(), RunWor
         "-e" => req.flags.push_env(value)
         "-w" => req.flags.set_working_dir(value)
         "-v" => req.flags.push_volume(value)
+        "-p" => req.flags.push_publish(value)
+        "--name" =>
+            if not is_hostname(value)
+                return Err(RunWordsError.BadName(value))
+            req.name = Some(value)
         "--entrypoint" => req.flags.set_entrypoint(value)
         "--memory" =>
             match memory_of_mib(value)
@@ -141,10 +159,24 @@ fn valued(req: @&RunRequest, flag: StrView, value: StrView) -> Result<(), RunWor
         _ => return Err(RunWordsError.UnknownFlag(flag))
     Ok(())
 
+# A running container another reaches by name: the name its run gave and
+# its address on the lx0 bridge.
+pub struct Peer
+    name: String
+    addr: Ipv4Addr
+
+# What makes an island its own port on the lx0 bridge (lib.island's
+# --port-file, --hostname and --add-host). The views are the caller's.
+pub struct PortWords
+    address_file: StrView       # where the island writes its address
+    hostname: StrView
+    peers: [Peer]
+
 # The words that run `cfg` in an island over `rootfs`, owned: `lx --root`,
-# its flags, `--`, the program, then the container's whole argv (lx's
-# PATH ARGS, whose ARGS start at argv[0]).
-pub fn island_words(cfg: @IslandConfig, rootfs: StrView) -> Vec<String>
+# its flags, the bridge port's when `port` asks for one, `--`, the
+# program, then the container's whole argv (lx's PATH ARGS, whose ARGS
+# start at argv[0]).
+pub fn island_words(cfg: @IslandConfig, rootfs: StrView, port: Option<PortWords>) -> Vec<String>
     var out: Vec<String> = vec_new<String>()
     out.push(string_from(LX_PATH))
     flag(@&out, "--root", rootfs)
@@ -168,6 +200,17 @@ pub fn island_words(cfg: @IslandConfig, rootfs: StrView) -> Vec<String>
         flag(@&out, "-e", cfg.env[i].as_view())
     if cfg.working_dir.len() > 0
         flag(@&out, "-w", cfg.working_dir.as_view())
+    match port
+        Some(p) =>
+            flag(@&out, "--port-file", p.address_file)
+            flag(@&out, "--hostname", p.hostname)
+            for peer in p.peers
+                var word: String = string_new()
+                word.push_str(peer.name.as_view())
+                word.push(':')
+                peer.addr.write_into(@&word)
+                flag(@&out, "--add-host", word.as_view())
+        None => pass
     out.push(string_from("--"))
     if cfg.argv.len > 0
         out.push(string_from(cfg.argv[0].as_view()))
@@ -190,6 +233,7 @@ pub enum ContainerError
     Ambiguous(String)           # more than one does
     Running(String)             # this container has not exited
     BadState(String)            # this container's state file is not three lines
+    NameTaken(String)           # another container has this name
 
 impl ContainerError
     # One line: what went wrong.
@@ -201,6 +245,9 @@ impl ContainerError
             Ambiguous(id) => format_into(@&out, "{id.as_view()} names more than one container")
             Running(id) => format_into(@&out, "container {id.as_view()} is running; stop it first")
             BadState(id) => format_into(@&out, "container {id.as_view()} has a damaged state file")
+            NameTaken(name) =>
+                let taken: StrView = name.as_view()
+                format_into(@&out, "the name {taken} is taken; lx rm its container or pick another")
         out
 
 # Where a container is in its life.
@@ -217,6 +264,7 @@ pub struct Container
     image: String               # as the run named it, `alpine:3.20`
     command: String             # the argv, joined by spaces
     status: Status
+    name: String                # --name; empty when the run gave none
 
 impl Container
     # `Up` or `Exited (N)`, as Docker words a status.
@@ -240,12 +288,19 @@ impl ContainerStore
     # A new container of `image` that will run `command`, marked running,
     # with an empty rootfs to unpack into. Its id. The command is kept for
     # `lx ps` on one line: a newline in a word is shown as a space.
+    # Err(NameTaken) when another container, running or not, has `name`.
     pub fn create(
-        self: @ContainerStore, image: StrView, command: [StrView]
+        self: @ContainerStore, image: StrView, command: [StrView], name: Option<StrView>
     ) -> Result<String, ContainerError>
         match mkdir_all(self.dir.as_view())
             Ok(_) => pass
             Err(e) => return Err(ContainerError.Io("create the container store", e))
+        let wanted: StrView = name.unwrap_or("")
+        if wanted.len > 0
+            let all: Vec<Container> = self.list()?
+            for i in 0..all.len
+                if all[i].name.as_view().eq(wanted)
+                    return Err(ContainerError.NameTaken(string_from(wanted)))
         let id: String = self.fresh_dir()?
         var joined: String = string_new()
         for word in command
@@ -255,6 +310,7 @@ impl ContainerStore
                 joined.push(if b == '\n' then ' ' else b)
         let made = Container {
             id: id, image: string_from(image), command: joined, status: Status.Running,
+            name: string_from(wanted),
         }
         self.write_state(@made)?
         let rootfs: String = self.rootfs(made.id.as_view())
@@ -267,11 +323,56 @@ impl ContainerStore
         let dir: String = path_join(self.dir.as_view(), id)
         path_join(dir.as_view(), ROOTFS)
 
-    # Mark the container exited with `code`.
+    # The host file a running container's island writes its lx0 address to.
+    pub fn address_file(self: @ContainerStore, id: StrView) -> String
+        let dir: String = path_join(self.dir.as_view(), id)
+        path_join(dir.as_view(), ADDRESS)
+
+    # The address the container's island wrote, or None while it has none.
+    pub fn address(self: @ContainerStore, id: StrView) -> Option<Ipv4Addr>
+        let path: String = self.address_file(id)
+        let text: String = match read_file(path.as_view())
+            Ok(t) => t
+            Err(_) => return None
+        let line: StrView = text.as_view()
+        match Ipv4Addr.parse(line.take(line.find_byte('\n')))
+            Ok(addr) => Some(addr)
+            Err(_) => None
+
+    # Mark the container exited with `code`. Its address goes with it.
     pub fn exited(self: @ContainerStore, id: StrView, code: i32) -> Result<(), ContainerError>
         var found: Container = self.read(id)?
         found.status = Status.Exited(code)
-        self.write_state(@found)
+        self.write_state(@found)?
+        let path: String = self.address_file(id)
+        match unlink(path.as_view())
+            Ok(_) => Ok(())
+            Err(e) =>
+                match e
+                    Errno.NoEnt => Ok(())
+                    _ => Err(ContainerError.Io("forget a container's address", e))
+
+    # The running containers with a name and an address: who a new island
+    # can reach by name.
+    pub fn peers(self: @ContainerStore) -> Result<Vec<Peer>, ContainerError>
+        let all: Vec<Container> = self.list()?
+        var out: Vec<Peer> = vec_new<Peer>()
+        for i in 0..all.len
+            match self.peer(@all[i])
+                Some(p) => out.push(p)
+                None => pass
+        Ok(out)
+
+    # `c` as a peer: when it runs, has a name and has written its address.
+    fn peer(self: @ContainerStore, c: @Container) -> Option<Peer>
+        let running: bool = match c.status
+            Running => true
+            Exited(_) => false
+            Dead => false
+        if not running or c.name.len() == 0
+            return None
+        let addr: Ipv4Addr = self.address(c.id.as_view())?
+        Some(Peer { name: string_from(c.name.as_view()), addr: addr })
 
     # Every container, in the order the store lists them. None yet is empty.
     # One whose state cannot be read is listed Dead, so it can be removed.
@@ -288,7 +389,7 @@ impl ContainerStore
                 Ok(c) => out.push(c)
                 Err(_) => out.push(Container {
                     id: string_from(id), image: string_new(), command: string_new(),
-                    status: Status.Dead,
+                    status: Status.Dead, name: string_new(),
                 })
         Ok(out)
 
@@ -356,6 +457,8 @@ impl ContainerStore
             Running => text.push_str("running\n")
             Exited(code) => format_into(@&text, "{EXITED}{code}\n")
             Dead => unreachable("a Dead container is one with no state to write")
+        if c.name.len() > 0
+            format_into(@&text, "{NAME_KEY}{c.name.as_view()}\n")
         match write_file(path.as_view(), text.as_view())
             Ok(_) => Ok(())
             Err(e) => Err(ContainerError.Io("write a container's state", e))
@@ -375,7 +478,8 @@ impl ContainerStore
                 Ok(_) => return Ok(id)
                 Err(e) => return Err(ContainerError.Io("create the container", e))
 
-# The state file's three lines as a container; None when they are not.
+# The state file's lines as a container: image, command and status, then
+# a name when the run gave one. None when they are not.
 fn state_of(id: StrView, text: StrView) -> Option<Container>
     var rest: StrView = text
     let image: StrView = keyed(@&rest, "image ")?
@@ -384,9 +488,10 @@ fn state_of(id: StrView, text: StrView) -> Option<Container>
     let status: Status = match status_text
         "running" => Status.Running
         _ => exit_status(status_text)?
+    let name: StrView = if rest.len > 0 then keyed(@&rest, NAME_KEY)? else ""
     Some(Container {
         id: string_from(id), image: string_from(image), command: string_from(command),
-        status: status,
+        status: status, name: string_from(name),
     })
 
 # `exited N` as a status.

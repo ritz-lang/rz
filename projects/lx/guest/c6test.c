@@ -38,6 +38,8 @@ typedef unsigned int u32;
 #define SYS_fcntl 72
 #define SYS_pipe 22
 #define SYS_ioctl 16
+#define SYS_socketpair 53
+#define FIONBIO 0x5421
 #define SYS_getrlimit 97
 #define SYS_getuid 102
 #define SYS_setuid 105
@@ -801,6 +803,20 @@ static void test_startup(void) {
     int on = 1;
     r = sys3(SYS_ioctl, ends[0], 0x5452, &on);
     check("ioctl FIOASYNC", r == 0, r);
+    char byte[1];
+    r = sys3(SYS_ioctl, ends[0], FIONBIO, &on);
+    check("ioctl FIONBIO on a pipe", r == 0, r);
+    r = sys3(SYS_read, ends[0], byte, 1);
+    check("a FIONBIO pipe would block", r == -EAGAIN, r);
+    int pair[2];
+    r = sys4(SYS_socketpair, 1, 1, 0, (i64)pair);
+    check("socketpair", r == 0, r);
+    r = sys3(SYS_ioctl, pair[0], FIONBIO, &on);
+    check("ioctl FIONBIO on a socketpair end", r == 0, r);
+    r = sys3(SYS_read, pair[0], byte, 1);
+    check("a FIONBIO socketpair end would block", r == -EAGAIN, r);
+    sys1(SYS_close, pair[0]);
+    sys1(SYS_close, pair[1]);
     sys1(SYS_close, ends[0]);
     sys1(SYS_close, ends[1]);
 
