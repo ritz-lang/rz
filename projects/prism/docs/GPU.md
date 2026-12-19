@@ -14,7 +14,7 @@ relying on a version number.
 
 | Path | huburght | bangerang |
 |---|---|---|
-| virtio-gpu **Venus** (Vulkan forwarded to the host) | no: no host GPU Vulkan driver, no render node, no udmabuf, no render server | **yes**, as far as a paused device goes: every host prerequisite is present, and QEMU brings up `venus=on,blob=on,hostmem=` on the NVIDIA render node |
+| virtio-gpu **Venus** (Vulkan forwarded to the host) | no: no host GPU Vulkan driver, no render node, no udmabuf, no render server | **yes**: a Linux guest runs `vulkaninfo` and `vkcube` through Venus on ANV, and on NVIDIA with fence feedback off |
 | virtio-gpu-gl **virgl** (OpenGL only) | software only: EGL falls back to llvmpipe | yes (NVIDIA EGL on `renderD129`) |
 | **VFIO** passthrough | no: the GPU belongs to Windows; WSL2 has no IOMMU groups | possible on paper (the RTX is in its own group with its audio function), not worth it: see below |
 
@@ -23,9 +23,10 @@ protocol encoder written in Ritz over the virtio-gpu 3D and blob commands.
 That driver works on whatever Vulkan GPU the host has (Intel ANV, NVIDIA,
 AMD RADV, or lavapipe in CI), and it renders the SPIR-V Prism already ships.
 
-No Linux guest has run `vulkaninfo` or `vkcube` under Venus yet. huburght
-can't run one, and bangerang had about 6 GiB free with its slots reserved by
-rz, so the guest smoke is the first card below.
+A Linux guest on bangerang has run `vulkaninfo` and `vkcube` under Venus
+(see "Venus Linux-guest smoke" below). On ANV it works with Mesa's defaults.
+On NVIDIA the guest never sees fence feedback, so a Ritz driver must not
+wait on it there.
 
 ## huburght
 
@@ -136,6 +137,70 @@ alone in group 0. Passthrough is still the wrong path:
 Venus gives the same shader hardware through one stable, documented
 protocol, and it works under any QEMU host with a Vulkan driver.
 
+### Venus Linux-guest smoke
+
+`tools/venus_linux_smoke.sh` reproduces this. It boots bangerang's own
+kernel (7.0.0-48) under QEMU 10.2.1 with a busybox initramfs. The guest
+mounts the host's `/usr` and `/etc` read-only over virtio-9p and runs the
+host's Mesa 26.0.3 Venus ICD (`virtio_icd.json`), `vulkaninfo` and `vkcube`
+in a chroot. vkcube presents through XCB to an Xorg (modesetting, glamor on
+virgl) on the guest's virtio-gpu. Each host driver gets one boot, pinned by
+`rendernode` and `VK_LOADER_DRIVERS_SELECT` (which reaches
+`virgl_render_server`):
+
+```
+qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 2G \
+  -display egl-headless,rendernode=/dev/dri/renderD128 \
+  -device virtio-gpu-gl-pci,blob=on,hostmem=1G,venus=on ...
+```
+
+The guest's driver sees the device ready for Venus:
+
+```
+[drm] Host memory window: 0xfff80000000 +0x40000000
+[drm] features: +virgl +edid +resource_blob +host_visible
+[drm] features: +context_init
+[drm] cap set 0: id 1, max-version 1, max-size 308      virgl
+[drm] cap set 1: id 2, max-version 2, max-size 1408     virgl2
+[drm] cap set 2: id 4, max-version 0, max-size 160      venus
+```
+
+Results, 2026-12-19, NVIDIA driver 580.196.07:
+
+| Host driver | `vulkaninfo --summary` (guest) | `vkcube --c 300` | with `VN_PERF=no_fence_feedback` |
+|---|---|---|---|
+| ANV, `renderD128` | `Virtio-GPU Venus (Intel(R) Graphics (RPL-S))`, `DRIVER_ID_MESA_VENUS`, api 1.4.307, conformance 1.4.0.0 | passes, 8.1 s, the textured cube on screen | passes, 8.1 s |
+| NVIDIA, `renderD129` | `Virtio-GPU Venus (NVIDIA RTX 3500 Ada Generation Laptop GPU)`, `DRIVER_ID_MESA_VENUS`, api 1.4.307 | **hangs** before its first present; killed at the timeout | passes, 4.5 s, the textured cube on screen |
+
+QEMU's peak RSS was 0.75 GB for a 2G guest with the 1G hostmem window. The
+whole two-boot run takes about 85 s.
+
+**NVIDIA and fence feedback.** Venus normally reports a fence's completion
+by having the host GPU write a value into a feedback buffer. That buffer is
+host-visible `VkDeviceMemory`, mapped into the guest through the hostmem
+BAR, and the guest polls it. Under NVIDIA the guest never sees the write.
+The vkcube thread sleeps in Venus's poll back-off (`hrtimer_nanosleep`, no
+CPU time) and its window never maps. The host render server is alive and
+idle. `VN_PERF=no_fence_feedback` alone fixes it; turning off semaphore,
+event or query feedback alone does not. With fence feedback off, Venus
+waits on fences with a round trip to the host. Guest-to-host traffic
+through host-visible memory works on NVIDIA: the ring, uniform uploads and
+the cube itself. The fault is in reading back, through the BAR, a value the
+NVIDIA GPU wrote. The likely cause is a stale or wrongly cached guest
+mapping of NVIDIA's `VM_PFNMAP` memory, not the Venus protocol. It was not
+traced further.
+
+For Harland's driver (#5823, #5824) this means: wait on fences with the
+virtio-gpu fence (`VIRTIO_GPU_FLAG_FENCE` on the context's `ring_idx`) or
+with a host round trip such as `vkWaitForFences`. Never by polling
+GPU-written host-visible memory. Feedback-style polling is an ANV-only
+optimisation until the NVIDIA mapping is understood.
+
+**memfd RAM, re-checked.** With `-object memory-backend-memfd,...,share=on
+-machine memory-backend=mem`, QEMU 10.2.1+ds-1ubuntu3.1 still segfaults.
+vkcube drew its frames, then QEMU crashed as vkcube exited ("The gate",
+below). The smoke runs without memfd RAM.
+
 ## What Harland needs
 
 ### The device: virtio-gpu with 3D and blob
@@ -235,8 +300,10 @@ nothing needs it until the compositor scans out a blob (#5825), which
 needs a QEMU with that fixed first. `rendernode` and
 `VK_LOADER_DRIVERS_SELECT` pin the GPU (`renderD128` is
 the Intel UHD on bangerang; ANV is the Venus reference host driver). Run it
-with NVIDIA as well before claiming the result works on any GPU. huburght
-keeps the host tests and the CPU gates.
+with NVIDIA as well before claiming the result works on any GPU. On NVIDIA
+the guest never sees fence feedback (see "Venus Linux-guest smoke"), so the
+driver waits on virtio-gpu fences. huburght keeps the host tests and the CPU
+gates.
 
 ### Frame comparison
 
