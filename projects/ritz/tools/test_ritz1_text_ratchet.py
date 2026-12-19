@@ -10,6 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 
 import ritz1_text_ratchet as rt
+import standard_report
 from case_table import assert_rows
 
 pytestmark = pytest.mark.unit
@@ -194,10 +195,14 @@ def test_this_tree_is_within_its_baseline():
 # struct field names `*u8`, and the baseline pins both at 0, so neither can
 # come back.  (u8_locals, the allocator buffers and FFI, belongs to the raw-array
 # ticket's.)
-@pytest.mark.parametrize("col", ("c_literals", "emit_str", "u8_params", "u8_fields"))
-def test_the_text_columns_are_at_their_floor(col):
-    assert {name: row[col] for name, row in rt.measure(rt.DEFAULT_SRC).items() if row[col]} == {}
-    assert {name: row[col] for name, row in rt.load(rt.DEFAULT_BASELINE).items() if row.get(col)} == {}
+def test_the_text_columns_are_at_their_floor():
+    measured, baseline = rt.measure(rt.DEFAULT_SRC), rt.load(rt.DEFAULT_BASELINE)
+
+    def check(col):
+        assert {name: row[col] for name, row in measured.items() if row[col]} == {}
+        assert {name: row[col] for name, row in baseline.items() if row.get(col)} == {}
+
+    assert_rows(check, [(c, (c,)) for c in ("c_literals", "emit_str", "u8_params", "u8_fields")])
 
 
 @pytest.mark.parametrize("name", PORTED)
@@ -398,3 +403,30 @@ def test_a_counter_a_register_or_a_bool_is_not_an_i32_flag():
 
 def test_ritz1_has_no_i32_flag():
     assert {name: row["i32_flags"] for name, row in rt.measure(rt.DEFAULT_SRC).items() if row["i32_flags"]} == {}
+
+
+# S-OPTION-1: an API fn that answers "not found" with `null` instead of None.
+# The column counts what standard_report's null-return rule counts.
+_NULL_RETURNS = (
+    ("pub fn find(xs: *Node, k: i64) -> *Node\n    if xs == null\n        return null\n    xs\n", 1),
+    ("pub fn find(xs: *Node, k: i64) -> Option<*Node>\n    if xs == null\n        return None\n    Some(xs)\n", 0),
+    ("fn walk(xs: *Node) -> *Node\n    return null\n", 0),
+)
+
+
+def test_null_returns_counts_an_api_fns_null():
+    def check(text, n):
+        assert rt.count_file(text)["null_returns"] == n
+
+    assert_rows(check, [(repr(t), (t, n)) for t, n in _NULL_RETURNS])
+
+
+# open #6797: these three also write through an out-param; that ticket gives
+# each a return value, and with it an Option in place of the null.
+_OUT_PARAM_NULL_RETURNS = {"nd_index_shape", "own_assign_begin", "ref_local_in"}
+
+
+# parser_gen is generated, so the ratchet skips it; the rule itself does not.
+def test_ritz1_has_no_null_return():
+    sites = [s for s in standard_report.scan_tree([rt.DEFAULT_SRC]) if s.key == "null-return"]
+    assert [f"{s.path}:{s.line}: {s.fn}" for s in sites if s.fn not in _OUT_PARAM_NULL_RETURNS] == []

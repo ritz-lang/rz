@@ -151,10 +151,11 @@ fn rl_root(sm: *Sema, e0: *Expr) -> Option<i32>
             return rl_local_idx(sm, e.ident)
         # a step through `Deref` (R17 rule 6) is a step of its
         # receiver's place.
-        let through: *Expr = df_deref_step_recv(e)
-        if through != null
-            e = through
-            continue
+        match df_deref_step_recv(e)
+            Some(through) =>
+                e = through
+                continue
+            None => pass
         if e.kind != ExprKind.Member and e.kind != ExprKind.Index
             return None
         let base: SemaTy = match rs_loan_ty(sm, e.left)
@@ -169,25 +170,35 @@ fn rl_root(sm: *Sema, e0: *Expr) -> Option<i32>
     None
 
 # The place one step up from `e`: a field's or index's base, or the receiver of
-# a step `*` through `Deref`; null at the root.
-fn rl_up(e: *Expr) -> *Expr
+# a step `*` through `Deref`; None at the root.
+fn rl_up(e: *Expr) -> Option<*Expr>
     if e.kind == ExprKind.Member or e.kind == ExprKind.Index
-        return e.left
+        return nonnull(e.left)
     df_deref_step_recv(e)
+
+# rl_up of a place rl_depth has counted a step below its root.
+fn rl_up_counted(e: *Expr) -> *Expr
+    match rl_up(e)
+        Some(up) => up
+        None => unreachable("rl_depth counted a step up from this place")
 
 # How many field, index and `*` steps place `e` takes below its root.
 fn rl_depth(e0: *Expr) -> i32
     var n: i32 = 0
+    if e0 == null
+        return n
     var e: *Expr = e0
-    while e != null and rl_up(e) != null
+    loop
+        e = match rl_up(e)
+            Some(up) => up
+            None => break
         n = n + 1
-        e = rl_up(e)
     n
 
 # Two steps are the same: one field, or any two indexes, or two `*` steps.  A `*`
 # step overlaps any own field of its root, which may re-aim it (R17 rule 6).
 fn rl_step_eq(a: *Expr, b: *Expr) -> bool
-    if df_deref_step_recv(a) != null or df_deref_step_recv(b) != null
+    if df_deref_step_recv(a).is_some() or df_deref_step_recv(b).is_some()
         return true
     if a.kind != b.kind
         return false
@@ -203,16 +214,16 @@ fn rl_overlap(a0: *Expr, b0: *Expr) -> bool
     var da: i32 = rl_depth(a)
     var db: i32 = rl_depth(b)
     while da > db
-        a = rl_up(a)
+        a = rl_up_counted(a)
         da = da - 1
     while db > da
-        b = rl_up(b)
+        b = rl_up_counted(b)
         db = db - 1
     while da > 0
         if not rl_step_eq(a, b)
             return false
-        a = rl_up(a)
-        b = rl_up(b)
+        a = rl_up_counted(a)
+        b = rl_up_counted(b)
         da = da - 1
     true
 
@@ -238,10 +249,11 @@ fn rl_eprint_place(e: *Expr)
     if e == null
         return
     # A `*` step through `Deref` isn't spelled: `b.a`, not `(*b).a` (R17).
-    let through: *Expr = df_deref_step_recv(e)
-    if through != null
-        rl_eprint_place(through)
-        return
+    match df_deref_step_recv(e)
+        Some(through) =>
+            rl_eprint_place(through)
+            return
+        None => pass
     match e.kind
         ExprKind.Member =>
             rl_eprint_place(e.left)
@@ -328,7 +340,7 @@ pub fn rl_param_lends(sm: *Sema, f: *FnDef, p: *Param) -> bool
         return true
     if p.param_type != TypeKind.Struct or p.param_type_name.len > 0
         return false
-    sema_impl_of(sm, f) != null
+    sema_impl_of(sm, f).is_some()
 
 # A call's arguments, against `f`'s params from `p0`: an argument's loan
 # lasts until the call's arguments are done. A free call's first
@@ -373,7 +385,7 @@ pub fn rl_qualified_variant(sm: *Sema, e: *Expr) -> bool
     let q: *Expr = e.left
     if q == null or q.kind != ExprKind.Ident
         return false
-    if sema_find_local(sm, q.ident) != null or sbk_global(sm, q.ident) != null
+    if sema_find_local(sm, q.ident).is_some() or sbk_global(sm, q.ident).is_some()
         return false
     let ei: i32 = enum_find(sm.pctx, q.ident).unwrap_or(-1)
     if ei < 0
@@ -405,11 +417,9 @@ fn rl_walk(sm: *Sema, e: *Expr)
                 return
             # A call through a `fn(...)` local or param: a local named like a fn
             # is the local, as emit_call calls it.
-            let f: *FnDef = rs_call_fn(sm, e)
-            var p: *Param = null
-            if f != null
-                p = f.params
-            rl_args(sm, e.args, f, p)
+            match rs_call_fn(sm, e)
+                Some(f) => rl_args(sm, e.args, f, f.params)
+                None => rl_args(sm, e.args, null, null)    # no params: the arguments are only walked
         ExprKind.Method =>
             if rl_qualified_variant(sm, e)
                 rl_walk_list(sm, e.args)
@@ -418,19 +428,19 @@ fn rl_walk(sm: *Sema, e: *Expr)
                 rl_index_step(sm, e)
                 return
             rl_walk(sm, e.left)
-            var mp: *Param = null
-            let m: *FnDef = rs_method_def(sm, e)
-            if m != null
-                # A method found by a looser name, `v.push(x)` for `vec_push(v, x)`,
-                # takes the receiver as an argument: its params don't line up, so
-                # the arguments lend nothing, as in ritz0.
-                mp = m.params
-                rl_receiver(sm, e, mp)
-                if mp != null and mp.name.eq("self")
-                    mp = mp.next
-                else
-                    mp = null
-            rl_args(sm, e.args, m, mp)
+            match rs_method_def(sm, e)
+                Some(m) =>
+                    # A method found by a looser name, `v.push(x)` for `vec_push(v, x)`,
+                    # takes the receiver as an argument: its params don't line up, so
+                    # the arguments lend nothing, as in ritz0.
+                    var mp: *Param = m.params
+                    rl_receiver(sm, e, mp)
+                    if mp != null and mp.name.eq("self")
+                        mp = mp.next
+                    else
+                        mp = null
+                    rl_args(sm, e.args, m, mp)
+                None => rl_args(sm, e.args, null, null)    # no params: the arguments are only walked
         ExprKind.StructLit =>
             var fi: *FieldInit = e.args as *FieldInit
             while fi != null
@@ -503,13 +513,8 @@ fn rl_store_ty(sm: *Sema, p: *Expr, call: *Expr) -> Option<SemaTy>
     let b: SemaTy = rl_store_ty(sm, p.left, call)?
     if b.kind != TypeKind.Struct
         return None
-    let st: *StructDef = sema_find_struct(sm, b.name)
-    if st == null
-        return None
-    let fi: i32 = find_field_index(st, p.ident).unwrap_or(-1)
-    if fi < 0
-        return None
-    rs_of_field(get_field_type(st, fi))
+    let st: *StructDef = sema_find_struct(sm, b.name)?
+    rs_of_field(field_named(st, p.ident)?)
 
 pub fn rl_expr_ident(e: *Expr, name_sv: StrView)
     *e = Expr { kind: ExprKind.Ident, ident: name_sv }
@@ -639,15 +644,16 @@ fn rl_hold(sm: *Sema, e: *Expr, span_slot: bool)
         # A view `v[a..b]` of a Vec or String: monomorph has made it a Span
         # struct literal, `Span$T { ptr: v.data + a, len: b - a }`, or left the
         # index for the emitter to refuse.
-        let base: *Expr = span_view_base(e)
-        if base != null
-            match rs_loan_ty(sm, base)
-                Some(t) =>
-                    if rl_is_vec_or_string(t)
-                        let root: i32 = rl_root(sm, base).unwrap_or(-1)
-                        if root >= 0
-                            rl_add(root, base, 0, RL_DEPTH)
-                None => pass
+        match span_view_base(e)
+            Some(base) =>
+                match rs_loan_ty(sm, base)
+                    Some(t) =>
+                        if rl_is_vec_or_string(t)
+                            let root: i32 = rl_root(sm, base).unwrap_or(-1)
+                            if root >= 0
+                                rl_add(root, base, 0, RL_DEPTH)
+                    None => pass
+            None => pass
 
 
 # --- The walk's hooks ---------------------------------------------------------------

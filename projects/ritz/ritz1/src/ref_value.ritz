@@ -263,34 +263,32 @@ fn rv_shared_into_mut(sm: *Sema, e: *Expr)
 # --- A reference to a local doesn't leave its fn ------------------------------------
 
 # The local root the place `e` is in, reached with no pointer or reference on the
-# path; null if it's not in one, or Sema can't say.
-fn rv_local_root(sm: *Sema, e0: *Expr) -> *SemaVar
+# path; None if it's not in one, or Sema can't say.
+fn rv_local_root(sm: *Sema, e0: *Expr) -> Option<*SemaVar>
     var e: *Expr = e0
     while e != null
         if e.kind == ExprKind.Ident
-            let v: *SemaVar = sema_find_local(sm, e.ident)
-            if v == null
-                return null
-            let n: *RsNote = rs_note(sm, v)
-            if n != null and n.caller_place
-                return null
-            if n == null or not n.in_place
-                return v
+            let v: *SemaVar = sema_find_local(sm, e.ident)?
+            let n: *RsNote = match rs_note(sm, v)
+                Some(found) => found
+                None => return Some(v)
+            if n.caller_place
+                return None
+            if not n.in_place
+                return Some(v)
             if n.in_place_of == null
-                return null
+                return None
             e = n.in_place_of
             continue
         if e.kind != ExprKind.Member and e.kind != ExprKind.Index
-            return null
-        let base: RefTy = match rv_ty(sm, e.left)
-            Some(t) => t
-            None => return null
+            return None
+        let base: RefTy = rv_ty(sm, e.left)?
         if ref_is_pointer(base.kind)
-            return null
+            return None
         if e.kind == ExprKind.Index and (base.kind != TypeKind.Array or e.right == null or e.right.kind == ExprKind.Range)
-            return null
+            return None
         e = e.left
-    null
+    None
 
 # 1 when `t` is a Vec or String: a `v[a..b]` of one in a Span slot is a view of
 # v's storage rather than a copy (§7.8, LARB R57).  A Span's slice views what
@@ -307,16 +305,15 @@ fn rv_is_vec_or_string(t: *SemaTy) -> bool
 # Span slot; an unrewritten slice is its index.  Null when `e` isn't a view of
 # a Vec or String, or `v` isn't a local root.
 fn rv_span_view_root(sm: *Sema, e: *Expr) -> StrView
-    let base: *Expr = span_view_base(e)
-    if base == null
-        return strview_empty()
+    let base: *Expr = match span_view_base(e)
+        Some(b) => b
+        None => return strview_empty()
     var t: SemaTy
     if sema_expr_ty(sm, base, @t) == TypeKind.Void or not rv_is_vec_or_string(@t)
         return strview_empty()
-    let root: *SemaVar = rv_local_root(sm, base)
-    if root == null
-        return strview_empty()
-    root.name
+    match rv_local_root(sm, base)
+        Some(root) => root.name
+        None => strview_empty()
 
 # True when `stmt`, a declaration, writes a `Span<T>` type (LARB R57).
 fn rv_decl_is_span(stmt: *Stmt) -> bool
@@ -330,39 +327,44 @@ fn rv_referent(sm: *Sema, e: *Expr) -> StrView
     if e == null
         return strview_empty()
     if e.kind == ExprKind.Unary and (e.op == OpKind.Addr or e.op == OpKind.AddrMut)
-        let root: *SemaVar = rv_local_root(sm, e.operand)
-        if root == null
-            return strview_empty()
-        return root.name
+        match rv_local_root(sm, e.operand)
+            Some(root) => return root.name
+            None => return strview_empty()
     if e.kind != ExprKind.Ident
         return strview_empty()
-    let v: *SemaVar = sema_find_local(sm, e.ident)
-    let n: *RsNote = rs_note(sm, v)
+    let v: *SemaVar = match sema_find_local(sm, e.ident)
+        Some(found) => found
+        None => return strview_empty()
+    let n: *RsNote = match rs_note(sm, v)
+        Some(found) => found
+        None => return strview_empty()
     # A loop can reach a `var`'s later write before this read.
-    if n == null or n.root.ptr == null or not v.is_let and RV_LOOPS > n.root_loops
+    if n.root.ptr == null or not v.is_let and RV_LOOPS > n.root_loops
         return strview_empty()
     n.root
 
 # What `e`, which rv_referent named a root for, has: a binding keeps it.
 fn rv_referent_ty(sm: *Sema, e: *Expr) -> Option<RefTy>
     if e.kind == ExprKind.Ident
-        let v: *SemaVar = sema_find_local(sm, e.ident)
-        if v != null
-            let n: *RsNote = rs_note(sm, v)
-            if n == null
-                return Some(ref_new(TypeKind.Ptr, TypeKind.Void, strview_empty()))
-            return Some(ref_new(TypeKind.Ptr, n.root_pointee, n.root_name))
+        match sema_find_local(sm, e.ident)
+            Some(v) =>
+                match rs_note(sm, v)
+                    Some(n) => return Some(ref_new(TypeKind.Ptr, n.root_pointee, n.root_name))
+                    None => return Some(ref_new(TypeKind.Ptr, TypeKind.Void, strview_empty()))
+            None => pass
     rv_ty(sm, e)
 
 # `name` is written, or its address may let it be: if it's a `var`, what it holds
 # is not definite.
 fn rv_forget_name(sm: *Sema, name_sv: StrView)
-    let v: *SemaVar = sema_find_local(sm, name_sv)
-    if v == null or v.is_let
+    let v: *SemaVar = match sema_find_local(sm, name_sv)
+        Some(found) => found
+        None => return
+    if v.is_let
         return
-    let n: *RsNote = rs_note(sm, v)
-    if n != null
-        n.root.ptr = null
+    match rs_note(sm, v)
+        Some(n) => n.root.ptr = null
+        None => pass
 
 fn rv_forget(sm: *Sema, e: *Expr)
     if e != null and e.kind == ExprKind.Ident
@@ -382,9 +384,9 @@ fn rv_gives_referent(sm: *Sema, a: *Expr, lent: bool, ret: *RefTy) -> StrView
         return strview_empty()
     if not lent
         return strview_empty()
-    let place: *SemaVar = rv_local_root(sm, a)
-    if place == null
-        return strview_empty()
+    let place: *SemaVar = match rv_local_root(sm, a)
+        Some(found) => found
+        None => return strview_empty()
     let t: RefTy = match rv_ty(sm, a)
         Some(found) => found
         None => return strview_empty()
@@ -393,16 +395,20 @@ fn rv_gives_referent(sm: *Sema, a: *Expr, lent: bool, ret: *RefTy) -> StrView
         return strview_empty()
     place.name
 
+# The fn call or method call `e` calls; None when it is unknown.
+fn rv_callee(sm: *Sema, e: *Expr) -> Option<*FnDef>
+    if e.kind == ExprKind.Method
+        return rs_method_def(sm, e)
+    sema_call_fn(sm, e)
+
 # The local root a call returning `@U` or `@&U` was given a reference to, with
 # pointee `U`: the result may be that reference, so a raw `*U` return, which no
 # reference has to live through, isn't asked.
 fn rv_call_referent(sm: *Sema, e: *Expr) -> StrView
-    var f: *FnDef = null
-    if e.kind == ExprKind.Method
-        f = rs_method_def(sm, e)
-    else
-        f = sema_call_fn(sm, e)
-    if f == null or f.ret_ref == null
+    let f: *FnDef = match rv_callee(sm, e)
+        Some(found) => found
+        None => return strview_empty()
+    if f.ret_ref == null
         return strview_empty()
     var ret: RefTy = match ref_of_fn(f)
         Some(t) => t
@@ -682,7 +688,7 @@ fn rv_judged(sm: *Sema, kind: TypeKind, t: *RefTy) -> bool
         return false
     if kind != TypeKind.Struct
         return true
-    if t.name.len == 0 or sema_find_struct(sm, t.name) == null
+    if t.name.len == 0 or sema_find_struct(sm, t.name).is_none()
         return false
     true
 
@@ -1040,7 +1046,7 @@ fn rv_into_variant(sm: *Sema, e: *Expr, slot: *RefTy)
     match rv_of_mangled_ref(sm, name)
         Some(spelled) => part = spelled
         None =>
-            if sema_find_struct(sm, name) == null
+            if sema_find_struct(sm, name).is_none()
                 return
     rv_into(sm, e.args, @part)
 
@@ -1068,7 +1074,7 @@ fn rv_of_mangled_ref(sm: *Sema, name: StrView) -> Option<RefTy>
     match rv_mangled_array(kind, r)
         Some(arr) => return Some(arr)
         None => pass
-    if sema_find_struct(sm, r) == null
+    if sema_find_struct(sm, r).is_none()
         return None
     Some(ref_new(kind, TypeKind.Struct, r))
 
@@ -1119,8 +1125,8 @@ fn rv_slot_of_name(sm: *Sema, name_sv: StrView) -> Option<RefTy>
         if loc == null or lv_var_type(loc) != TypeKind.PtrPtr
             return None
         return Some(rv_ptr_ptr_slot(lv_inner_pointee_type(loc), lv_name(loc)))
-    let g: *GlobalVarDef = sbk_global(sm, name_sv)
-    if g == null or g.var_type != TypeKind.PtrPtr
+    let g: *GlobalVarDef = sbk_global(sm, name_sv)?
+    if g.var_type != TypeKind.PtrPtr
         return None
     Some(rv_ptr_ptr_slot(g.inner_pointee_type, g.pointee_type_name))
 
@@ -1173,13 +1179,13 @@ fn rv_decl_slot(stmt: *Stmt) -> Option<RefTy>
 fn rv_into_field(sm: *Sema, stmt: *Stmt, owner: *RefTy)
     if owner.name.len == 0
         return
-    let st: *StructDef = sema_find_struct(sm, owner.name)
-    if st == null
-        return
-    let idx: i32 = find_field_index(st, stmt.assign_target).unwrap_or(-1)
-    if idx < 0
-        return
-    var slot: RefTy = rv_field_slot(get_field_type(st, idx))
+    let st: *StructDef = match sema_find_struct(sm, owner.name)
+        Some(found) => found
+        None => return
+    let f: *StructField = match field_named(st, stmt.assign_target)
+        Some(found) => found
+        None => return
+    var slot: RefTy = rv_field_slot(f)
     rv_into(sm, stmt.assign_value, @slot)
 
 # --- Casts and `[v; n]` --------------------------------------------------------------
@@ -1245,7 +1251,7 @@ fn rv_cast_move_only(sm: *Sema, e: *Expr)
 # ritz0's words are ref_rules.STORE_INTO_TEMP, MUT_SELF_ON_TEMP and
 # ADDR_OF_TEMP; ritz0/test_call_temporary_place.py holds all three compilers.
 
-fn rv_temp_call(sm: *Sema, e: *Expr) -> *Expr
+fn rv_temp_call(sm: *Sema, e: *Expr) -> Option<*Expr>
     var env: RefEnv
     ref_temp_call_in(rv_env(sm, @env), e)
 
@@ -1256,7 +1262,7 @@ fn rv_check_temp_store(sm: *Sema, stmt: *Stmt)
     let place: *Expr = stmt.if_cond as *Expr
     if place == null or (place.kind != ExprKind.Member and place.kind != ExprKind.Index)
         return
-    if rv_temp_call(sm, place) == null
+    if rv_temp_call(sm, place).is_none()
         return
     rv_error_at(sm, own_start_of(place), "a store into a call's temporary is lost: bind the call to a local first\n")
 
@@ -1265,7 +1271,7 @@ fn rv_check_temp_store(sm: *Sema, stmt: *Stmt)
 fn rv_check_temp_receiver(sm: *Sema, e: *Expr, p: *Param)
     if p == null or not param_is_self(p) or p.param_type != TypeKind.MutRef
         return
-    if rv_temp_call(sm, e.left) == null
+    if rv_temp_call(sm, e.left).is_none()
         return
     # `mk().rp.bump()` with `rp: *R`: the auto-deref lands on what `rp`
     # points at, a real place, as `mk.rp.x = 7` stores into it.
@@ -1286,7 +1292,7 @@ fn rv_check_temp_addr(sm: *Sema, e: *Expr)
     if ref_is_lit_temp(e.operand)
         rv_error_at(sm, e, "`@` of a literal's temporary outlives it: bind the literal to a local first, or pass it straight to a call\n")
         return
-    if rv_temp_call(sm, e.operand) == null
+    if rv_temp_call(sm, e.operand).is_none()
         return
     rv_error_at(sm, e, "`@` of a call's temporary outlives it: bind the call to a local first, or pass it straight to a call\n")
 
@@ -1327,16 +1333,19 @@ fn rv_value_kind(sm: *Sema, x: *Expr) -> TypeKind
 fn rv_named_holds_ptr(sm: *Sema, name: StrView, depth: i32) -> bool
     if name.ptr == null or name.len <= 0 or depth > 16
         return false
-    let st: *StructDef = sema_find_struct(sm, name)
-    if st != null
-        return rv_fields_hold_ptr(sm, st.fields, depth + 1)
+    match sema_find_struct(sm, name)
+        Some(st) => return rv_fields_hold_ptr(sm, st.fields, depth + 1)
+        None => pass
     let ei: i32 = user_enum_index(sm.pctx, name).unwrap_or(-1)
     if ei < 0
         return false
     var vi: i32 = 0
     while vi < enum_variant_count(sm.pctx, ei)
-        if rv_fields_hold_ptr(sm, enum_variant_fields(sm.pctx, ei, vi), depth + 1)
-            return true
+        match enum_variant_fields(sm.pctx, ei, vi)
+            Some(fields) =>
+                if rv_fields_hold_ptr(sm, fields, depth + 1)
+                    return true
+            None => pass
         vi += 1
     false
 
@@ -1378,7 +1387,7 @@ fn rv_returns_ptr(sm: *Sema, f: *FnDef) -> bool
 fn rv_lends_temp(sm: *Sema, a: *Expr) -> bool
     if a.kind != ExprKind.Unary or (a.op != OpKind.Addr and a.op != OpKind.AddrMut)
         return false
-    ref_is_lit_temp(a.operand) or rv_temp_call(sm, a.operand) != null
+    ref_is_lit_temp(a.operand) or rv_temp_call(sm, a.operand).is_some()
 
 # At the first argument of a call that lends a temporary, when `f` returns one.
 fn rv_check_lent_escape(sm: *Sema, args: *Expr, f: *FnDef)
@@ -1404,7 +1413,9 @@ fn rv_walk_list(sm: *Sema, a0: *Expr)
 # A variant's payload, into its fields' slots.
 fn rv_payload(sm: *Sema, a0: *Expr, ei: i32, vi: i32)
     var a: *Expr = a0
-    var f: *StructField = enum_variant_fields(sm.pctx, ei, vi)
+    var f: *StructField = match enum_variant_fields(sm.pctx, ei, vi)
+        Some(first) => first
+        None => return
     while a != null and f != null
         var slot: RefTy = rv_field_slot(f)
         rv_into(sm, a, @slot)
@@ -1454,7 +1465,7 @@ fn rv_lend_literal(sm: *Sema, a: *Expr, slot: *RefTy)
     let elem: StrView = slot.name.skip("Span$".len)
     var kind: TypeKind = primitive_type_from_name(elem)
     if kind == TypeKind.Void
-        if sema_find_struct(sm, elem) == null
+        if sema_find_struct(sm, elem).is_none()
             return
         kind = TypeKind.Struct
         lit.lent_elem_name = elem
@@ -1495,14 +1506,17 @@ fn rv_value_args(sm: *Sema, a0: *Expr, p0: *Param)
         p = p.next
 
 fn rv_walk_struct(sm: *Sema, e: *Expr)
-    let st: *StructDef = sema_find_struct(sm, e.ident)
+    let lit_struct: Option<*StructDef> = sema_find_struct(sm, e.ident)
     var fi: *FieldInit = e.args as *FieldInit
     while fi != null
-        if st != null
-            let idx: i32 = find_field_index(st, fi.name).unwrap_or(-1)
-            if idx >= 0
-                var slot: RefTy = rv_field_slot(get_field_type(st, idx))
-                rv_into(sm, fi.value, @slot)
+        match lit_struct
+            Some(st) =>
+                match field_named(st, fi.name)
+                    Some(f) =>
+                        var slot: RefTy = rv_field_slot(f)
+                        rv_into(sm, fi.value, @slot)
+                    None => pass
+            None => pass
         rv_walk(sm, fi.value)
         fi = fi.next
 
@@ -1514,16 +1528,20 @@ fn rv_qualified_variant(sm: *Sema, e: *Expr) -> Option<VariantAt>
     Some(VariantAt { enum_idx: enum_find(sm.pctx, e.left.ident).unwrap_or(-1), variant: enum_variant_index(sm.pctx, e.left.ident, e.ident).unwrap_or(-1) })
 
 # The fn a named call `e` calls, as emit_call does: a local named like a fn is
-# the local, and `C_bump(c)` of a `self:& C` lends c.
-fn rv_call_def(sm: *Sema, e: *Expr) -> *FnDef
+# the local, and `C_bump(c)` of a `self:& C` lends c.  None when it is unknown.
+fn rv_call_def(sm: *Sema, e: *Expr) -> Option<*FnDef>
     if e.func_name.len > 0 and e.call_type_suffix.len == 0
-        let v: *SemaVar = sema_find_local(sm, e.func_name)
-        if v != null
-            let n: *RsNote = rs_note(sm, v)
-            if n != null and n.has_fn
-                return n.fn_sig
-            return v.fn_sig
-    lent_self_call_view_in(sm.module, sema_call_fn(sm, e))
+        match sema_find_local(sm, e.func_name)
+            Some(v) =>
+                match rs_note(sm, v)
+                    Some(n) =>
+                        if n.has_fn
+                            return nonnull(n.fn_sig)
+                    None => pass
+                return nonnull(v.fn_sig)
+            None => pass
+    let f: *FnDef = sema_call_fn(sm, e)?
+    Some(lent_self_call_view_in(sm.module, f))
 
 # Every slot, borrow and receiver inside `e`.  An `if` or `match` is its
 # condition here: its arms come through ref_value_check_value and the
@@ -1552,12 +1570,11 @@ fn rv_walk(sm: *Sema, e: *Expr)
                     None => pass
                 rv_walk_list(sm, e.args)
                 return
-            let f: *FnDef = rv_call_def(sm, e)
-            var p: *Param = null
-            if f != null
-                p = f.params
-            rv_check_lent_escape(sm, e.args, f)
-            rv_args(sm, e.args, f, p)
+            match rv_call_def(sm, e)
+                Some(f) =>
+                    rv_check_lent_escape(sm, e.args, f)
+                    rv_args(sm, e.args, f, f.params)
+                None => rv_args(sm, e.args, null, null)    # no params: the arguments are only walked
         ExprKind.Method =>
             match rv_qualified_variant(sm, e)
                 Some(q) =>
@@ -1567,23 +1584,24 @@ fn rv_walk(sm: *Sema, e: *Expr)
                 None => pass
             rv_walk(sm, e.left)
             var mp: *Param = null
-            let m: *FnDef = rs_method_def(sm, e)
-            if m != null
-                # A method found by a looser name, `v.push(x)` for `vec_push(v, x)`,
-                # takes the receiver as an argument: its params don't line up, so
-                # the slots go unjudged, as in ritz0.
-                mp = m.params
-                rv_check_temp_receiver(sm, e, mp)
-                rv_check_receiver(sm, e, mp)
-                if sbk_static_call(sm, e, m)
-                    pass        # `T.m(..)`: every argument has its own param
-                else if mp != null and mp.name.eq("self")
-                    mp = mp.next
-                else
-                    if mp != null
-                        rv_value_args(sm, e.args, mp.next)
-                    mp = null
-            rv_check_lent_escape(sm, e.args, m)
+            match rs_method_def(sm, e)
+                Some(m) =>
+                    # A method found by a looser name, `v.push(x)` for `vec_push(v, x)`,
+                    # takes the receiver as an argument: its params don't line up, so
+                    # the slots go unjudged, as in ritz0.
+                    mp = m.params
+                    rv_check_temp_receiver(sm, e, mp)
+                    rv_check_receiver(sm, e, mp)
+                    if sbk_static_call(sm, e, m)
+                        pass        # `T.m(..)`: every argument has its own param
+                    else if mp != null and mp.name.eq("self")
+                        mp = mp.next
+                    else
+                        if mp != null
+                            rv_value_args(sm, e.args, mp.next)
+                        mp = null
+                    rv_check_lent_escape(sm, e.args, m)
+                None => pass    # an unknown method returns nothing a lent temporary can escape in
             rv_args(sm, e.args, null, mp)
         ExprKind.StructLit =>
             rv_walk_struct(sm, e)
@@ -1742,20 +1760,22 @@ fn rv_mark_lent(p: *Param, loc: *LocalVar)
     lv_set_is_lent(loc, 1)
 
 fn rv_note_params(sm: *Sema, f: *FnDef)
-    let ib: *ImplBlock = impl_of_method(sm.module, f)
+    # rv_param_loc takes null for a free fn's params: no impl names `self`.
+    let ib: *ImplBlock = impl_of_method(sm.module, f).unwrap_or(null)
     var p: *Param = f.params
     while p != null
-        let v: *SemaVar = sema_find_local(sm, p.name)
-        if v != null
-            let n: *RsNote = rs_note_new(sm, v)
-            n.inner_ref = p.param_inner_ref
-            n.caller_place = rv_caller_place(p)
-            rv_param_loc(p, @n.loc, ib)
-            # U of an `@*U` / `@&*U` param, on Sema's note.
-            n.ptr_pointee = p.param_ref_ptr_pointee
-            n.fn_sig = p.fn_sig   # set_local_fn_sig
-            n.has_fn = true
-            n.has_loc = true
+        match sema_find_local(sm, p.name)
+            Some(v) =>
+                let n: *RsNote = rs_note_new(sm, v)
+                n.inner_ref = p.param_inner_ref
+                n.caller_place = rv_caller_place(p)
+                rv_param_loc(p, @n.loc, ib)
+                # U of an `@*U` / `@&*U` param, on Sema's note.
+                n.ptr_pointee = p.param_ref_ptr_pointee
+                n.fn_sig = p.fn_sig   # set_local_fn_sig
+                n.has_fn = true
+                n.has_loc = true
+            None => pass
         p = p.next
 
 # The LocalVar emit_var_decl binds for a declared `let` / `var`: its slot as
@@ -1860,19 +1880,20 @@ fn rv_infer_base_ptr_array(sm: *Sema, init: *Expr, loc: *LocalVar) -> bool
     var pa: *Param = null
     match init.kind
         ExprKind.Member =>
-            let f: *StructField = rs_field(sm, init)
-            if f != null
-                pa = f.ptr_array
+            match rs_field(sm, init)
+                Some(f) => pa = f.ptr_array
+                None => pass
         ExprKind.Ident =>
-            if sema_find_local(sm, init.ident) != null
+            if sema_find_local(sm, init.ident).is_some()
                 return false
-            let g: *GlobalVarDef = sbk_global(sm, init.ident)
-            if g != null
-                pa = g.ptr_array
+            match sbk_global(sm, init.ident)
+                Some(g) =>
+                    pa = g.ptr_array
+                None => pass
         ExprKind.Call =>
-            let fd: *FnDef = rs_call_fn(sm, init)
-            if fd != null
-                pa = fd.ret_ptr_array
+            match rs_call_fn(sm, init)
+                Some(fd) => pa = fd.ret_ptr_array
+                None => pass
         _ => pass
     if pa == null or pa.param_pointee_array_size <= 0
         return false
@@ -1900,15 +1921,21 @@ fn rv_infer_nd_addr(sm: *Sema, init: *Expr, loc: *LocalVar) -> bool
         ExprKind.Ident =>
             let arr: *LocalVar = rv_loc(sm, base)
             if arr != null and lv_var_type(arr) == TypeKind.Array
-                sh = lv_array_shape(arr)
-            else if sema_find_local(sm, base.ident) == null
-                let g: *GlobalVarDef = sbk_global(sm, base.ident)
-                if g != null and g.var_type == TypeKind.Array
-                    sh = g.array_shape
+                match lv_array_shape(arr)
+                    Some(found) => sh = found
+                    None => pass
+            else if sema_find_local(sm, base.ident).is_none()
+                match sbk_global(sm, base.ident)
+                    Some(g) =>
+                        if g.var_type == TypeKind.Array
+                            sh = g.array_shape
+                    None => pass
         ExprKind.Member =>
-            let f: *StructField = rs_field(sm, base)
-            if f != null and f.field_type == TypeKind.Array
-                sh = f.array_shape
+            match rs_field(sm, base)
+                Some(f) =>
+                    if f.field_type == TypeKind.Array
+                        sh = f.array_shape
+                None => pass
         _ => pass
     if sh == null or depth > sh.rank - 1
         return false
@@ -1988,23 +2015,23 @@ fn rv_note_decl(sm: *Sema, stmt: *Stmt)
 
 # The fn type the local `stmt` declares holds, as emit_var_decl's
 # inferred_fn_sig: its own, or an un-annotated `let h = t.f` / `fs[1]`'s, or
-# `let f = mb`'s mb.  Before the binding exists.
-fn rv_decl_fn_sig(sm: *Sema, stmt: *Stmt) -> *FnDef
+# `let f = mb`'s mb.  Before the binding exists.  None when it holds no fn.
+fn rv_decl_fn_sig(sm: *Sema, stmt: *Stmt) -> Option<*FnDef>
     if stmt.var_fn_sig != null or stmt.var_declared_type != TypeKind.Void
-        return stmt.var_fn_sig
+        return nonnull(stmt.var_fn_sig)
     let init: *Expr = stmt.var_init
     if init != null and (init.kind == ExprKind.Member or init.kind == ExprKind.Index)
         var t: SemaTy
         sema_expr_ty(sm, init, @t)
-        return t.fn_sig
+        return nonnull(t.fn_sig)
     if init == null or init.kind != ExprKind.Ident
-        return null
-    if sema_find_local(sm, init.ident) != null or sbk_global(sm, init.ident) != null
-        return null
-    let f: *FnDef = sema_find_fn(sm, init.ident)
-    if f == null or f.type_params != null
-        return null
-    f
+        return None
+    if sema_find_local(sm, init.ident).is_some() or sbk_global(sm, init.ident).is_some()
+        return None
+    let f: *FnDef = sema_find_fn(sm, init.ident)?
+    if f.type_params != null
+        return None
+    Some(f)
 
 # A declaration's initialiser, before its binding exists: what root it refers
 # to, its type, and whether the emitter types an un-annotated binding as a
@@ -2021,7 +2048,7 @@ fn rv_before_decl(sm: *Sema, stmt: *Stmt)
             None => RV_DECL_TY.pointee = TypeKind.Void
     RV_DECL_KIND = TypeKind.Void
     RV_DECL_INIT_OK = 0
-    RV_DECL_FN = rv_decl_fn_sig(sm, stmt)
+    RV_DECL_FN = rv_decl_fn_sig(sm, stmt).unwrap_or(null)   # the binding's fn_sig, null: none
     if stmt.var_init != null
         match rv_ty(sm, stmt.var_init)
             Some(t) =>
@@ -2057,8 +2084,10 @@ pub fn ref_value_note_arm(sm: *Sema, arm: *MatchArm, scrut: *Expr)
     let _: bool = sm.scope.push(hidden)
     if t.kind == TypeKind.Unknown or t.name.ptr == null or t.name.len <= 0 or user_enum_index(sm.pctx, t.name).is_none()
         return
-    let f: *StructField = user_enum_tuple_field(sm.pctx, t.name, arm_variant_sel(sm.pctx, t.name, arm))
-    if f == null or not f.field_shared_ref and not f.field_mut_ref
+    let f: *StructField = match user_enum_tuple_field(sm.pctx, t.name, arm_variant_sel(sm.pctx, t.name, arm))
+        Some(found) => found
+        None => return
+    if not f.field_shared_ref and not f.field_mut_ref
         return
     let n: *RsNote = rs_note_new(sm, v)
     n.ref_kind = TypeKind.Ref
@@ -2079,9 +2108,9 @@ pub fn ref_value_note_in_place(sm: *Sema, name: StrView, scrut: *Expr)
     let v: *SemaVar = sm.scope.get_ptr((sm.scope.len() as i32 - 1) as i64)
     if not v.name.eq(name)
         return
-    var n: *RsNote = rs_note(sm, v)
-    if n == null
-        n = rs_note_new(sm, v)
+    let n: *RsNote = match rs_note(sm, v)
+        Some(found) => found
+        None => rs_note_new(sm, v)
     n.in_place = false
     n.in_place_of = null
     if match_lends_payload(scrut)
@@ -2118,8 +2147,12 @@ fn rv_in_place_root(sm: *Sema, e: *Expr) -> bool
         p = p.left
     if p == null or p.kind != ExprKind.Ident
         return false
-    let n: *RsNote = rs_note(sm, sema_find_local(sm, p.ident))
-    n != null and n.in_place
+    let v: *SemaVar = match sema_find_local(sm, p.ident)
+        Some(found) => found
+        None => return false
+    match rs_note(sm, v)
+        Some(n) => n.in_place
+        None => false
 
 # A match arm's payload binding, just bound (after ref_value_note_arm): the
 # local emit_arm_payload_bind makes.  A scalar payload goes through
@@ -2133,9 +2166,9 @@ pub fn ref_value_bind_arm(sm: *Sema, arm: *MatchArm)
     let v: *SemaVar = sm.scope.get_ptr((sm.scope.len() as i32 - 1) as i64)
     if not v.name.eq(arm.pattern_inner_name)
         return
-    var n: *RsNote = rs_note(sm, v)
-    if n == null
-        n = rs_note_new(sm, v)
+    let n: *RsNote = match rs_note(sm, v)
+        Some(found) => found
+        None => rs_note_new(sm, v)
     match rs_default_loc(sm, v)
         Some(loc) =>
             n.loc = loc
@@ -2214,11 +2247,8 @@ pub fn ref_value_check_stmt(sm: *Sema, stmt: *Stmt)
         StmtKind.TupleDecl =>
             rv_walk(sm, stmt.var_init)
         StmtKind.Assign =>
-            var known: Option<RefTy> = None
-            if stmt.assign_target.len > 0
-                known = rv_slot_of_name(sm, stmt.assign_target)
-            else
-                known = rv_ty(sm, stmt.if_cond as *Expr)
+            let named: bool = stmt.assign_target.len > 0
+            let known: Option<RefTy> = if named then rv_slot_of_name(sm, stmt.assign_target) else rv_ty(sm, stmt.if_cond as *Expr)
             match known
                 Some(found) =>
                     slot = found

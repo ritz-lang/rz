@@ -89,10 +89,12 @@ fn global_init_fold(s: *EmitterState, e: *Expr, out: *GlobalInit)
     # constant: both stay BAD.
     match e.kind
         ExprKind.Ident =>
-            let ce: *ConstEntry = find_const_entry(s, e.ident)
-            if ce != null and ce.fold_state == ConstFold.Done and is_int_const_type(ce.const_type)
-                out.kind = GlobalInitKind.Int
-                out.int_val = ce.value
+            match find_const_entry(s, e.ident)
+                Some(ce) =>
+                    if ce.fold_state == ConstFold.Done and is_int_const_type(ce.const_type)
+                        out.kind = GlobalInitKind.Int
+                        out.int_val = ce.value
+                None => pass
             return
         ExprKind.IntLit | ExprKind.CharLit =>
             out.kind = GlobalInitKind.Int
@@ -379,12 +381,13 @@ fn const_fold_error(s: *EmitterState, c: *ConstEntry)
         s.diag.error_count = s.diag.error_count + 1
         return
     # LARB R63: `MAXV + 1` overflows, which is its own error.
-    let site: *Expr = const_overflow_site(s.sym.module.constants, c.value_expr, 1)
-    if site != null
-        const_overflow_report(const_diag_file(c), site)
-        format_into(s, "; ERROR: const overflow\n")
-        s.diag.error_count = s.diag.error_count + 1
-        return
+    match const_overflow_site(s.sym.module.constants, c.value_expr, 1)
+        Some(site) =>
+            const_overflow_report(const_diag_file(c), site)
+            format_into(s, "; ERROR: const overflow\n")
+            s.diag.error_count = s.diag.error_count + 1
+            return
+        None => pass
     diag_error_at(const_diag_file(c), diag_span(c.line, c.col))
     match const_unknown_name(s.sym.module.constants, c.value_expr)
         Some(name) =>
@@ -626,17 +629,16 @@ pub fn emit_global_vars(s: *EmitterState)
 # rank (LARB R75); any other field is a located error.  Integer consts
 # still take the old fast path via find_const and need no LLVM global.
 
-# Find a FieldInit in a struct literal's FieldInit list by field name.
-# Note: parse_struct_lit returns the *FieldInit linked list directly,
-# and ExprKind.StructLit stores the list head in `e.args` (see ident_or_struct).
-# We iterate the list directly — there is no boxed StructLit struct.
-fn find_field_init(fields: *FieldInit, name_sv: StrView) -> *FieldInit
+# The FieldInit of a struct literal's list `fields` that gives `name` a
+# value; None when none does.  ExprKind.StructLit holds the list head in
+# `e.args` (see ident_or_struct).
+fn field_init_given(fields: *FieldInit, name_sv: StrView) -> Option<*FieldInit>
     var fi: *FieldInit = fields
     while fi != null
         if fi.name.eq(name_sv)
-            return fi
+            return if fi.value == null then None else Some(fi)
         fi = fi.next
-    return null
+    None
 
 # Emit a backing `@.const.NAME.ELEM.FIELD` string global for StrView fields
 # inside a const struct-array element.
@@ -730,32 +732,32 @@ fn emit_const_struct_body(s: *EmitterState, c: *ConstEntry, elem_idx: i32, st: *
         if not first
             format_into(s, ", ")
         first = false
-        let fi: *FieldInit = find_field_init(fields, field.name)
-        if fi == null or fi.value == null
-            # LARB R60: every field needs a value (`global 'g' has no value
-            # for field 'k'`).  ritz0 reports it at the struct literal's own
-            # site (this literal, `up`), not at the missing field's.  A typed
-            # zero keeps the line well-formed.
-            var miss: FieldInit
-            miss.name = field.name
-            miss.value = null
-            miss.next = null
-            var site: ConstFieldPath
-            var sp: *ConstFieldPath = up
-            if sp == null
-                site.fi = null
-                site.up = null
-                site.idx = 0
-                site.at = c.value_expr
-                site.root = true
-                sp = @site
-            emit_const_field_value(s, c, elem_idx, field, @miss, up)
-            const_field_error_head(s, c, elem_idx, sp)
-            eprints("has no value for field '")
-            eprint_bytes(field.name)
-            eprints("'\n")
-        else
-            emit_const_field_value(s, c, elem_idx, field, fi, up)
+        match field_init_given(fields, field.name)
+            Some(fi) =>
+                emit_const_field_value(s, c, elem_idx, field, fi, up)
+            None =>
+                # LARB R60: every field needs a value (`global 'g' has no value
+                # for field 'k'`).  ritz0 reports it at the struct literal's own
+                # site (this literal, `up`), not at the missing field's.  A typed
+                # zero keeps the line well-formed.
+                var miss: FieldInit
+                miss.name = field.name
+                miss.value = null
+                miss.next = null
+                var site: ConstFieldPath
+                var sp: *ConstFieldPath = up
+                if sp == null
+                    site.fi = null
+                    site.up = null
+                    site.idx = 0
+                    site.at = c.value_expr
+                    site.root = true
+                    sp = @site
+                emit_const_field_value(s, c, elem_idx, field, @miss, up)
+                const_field_error_head(s, c, elem_idx, sp)
+                eprints("has no value for field '")
+                eprint_bytes(field.name)
+                eprints("'\n")
         field = field.next
     if packed
         format_into(s, " }>")
@@ -799,25 +801,27 @@ fn emit_const_value(s: *EmitterState, c: *ConstEntry, elem_idx: i32, field: *Str
     # A struct or enum slot takes a const of its own type; an array slot a
     # const array of it.
     if v.kind == ExprKind.Ident and (ft == TypeKind.Struct or ft == TypeKind.Array)
-        let src: *ConstEntry = find_const_entry(s, v.ident)
-        if src != null and src.const_type == ft and src.value_expr != null
-            if ft == TypeKind.Struct and not src.type_name.eq(field.field_type_name)
-                format_into(s, "zeroinitializer")
-                const_field_error_head(s, c, elem_idx, path)
-                eprints("names const `")
-                eprint_bytes(v.ident)
-                eprints("`, which is not a `")
-                eprint_bytes(field.field_type_name)
-                eprints("`\n")
-                return
-            if g_const_inline_depth > 64
-                format_into(s, "zeroinitializer")
-                const_field_error(s, c, elem_idx, path, "value is not a constant expression (circular definition)")
-                return
-            g_const_inline_depth += 1
-            emit_const_value(s, c, elem_idx, field, src.value_expr, path)
-            g_const_inline_depth -= 1
-            return
+        match find_const_entry(s, v.ident)
+            Some(src) =>
+                if src.const_type == ft and src.value_expr != null
+                    if ft == TypeKind.Struct and not src.type_name.eq(field.field_type_name)
+                        format_into(s, "zeroinitializer")
+                        const_field_error_head(s, c, elem_idx, path)
+                        eprints("names const `")
+                        eprint_bytes(v.ident)
+                        eprints("`, which is not a `")
+                        eprint_bytes(field.field_type_name)
+                        eprints("`\n")
+                        return
+                    if g_const_inline_depth > 64
+                        format_into(s, "zeroinitializer")
+                        const_field_error(s, c, elem_idx, path, "value is not a constant expression (circular definition)")
+                        return
+                    g_const_inline_depth += 1
+                    emit_const_value(s, c, elem_idx, field, src.value_expr, path)
+                    g_const_inline_depth -= 1
+                    return
+            None => pass
     if ft == TypeKind.Struct and v.kind == ExprKind.StringLit
         # Treat target struct as StrView-shaped: { ptr, i64 len }.
         format_into(s, "{ ptr ")
@@ -843,24 +847,25 @@ fn emit_const_value(s: *EmitterState, c: *ConstEntry, elem_idx: i32, field: *Str
             return
         _ => pass
     if ft == TypeKind.Struct
-        let st: *StructDef = find_struct(s, field.field_type_name)
-        if st != null
-            if v.kind != ExprKind.StructLit
-                format_into(s, "zeroinitializer")
-                const_field_error(s, c, elem_idx, path, "is not a struct literal")
+        match find_struct(s, field.field_type_name)
+            Some(st) =>
+                if v.kind != ExprKind.StructLit
+                    format_into(s, "zeroinitializer")
+                    const_field_error(s, c, elem_idx, path, "is not a struct literal")
+                    return
+                # LARB R60: a struct literal names the declared type.
+                if v.ident.len > 0 and not v.ident.eq(field.field_type_name)
+                    format_into(s, "zeroinitializer")
+                    const_field_error_head(s, c, elem_idx, path)
+                    eprints("is a `")
+                    eprint_bytes(v.ident)
+                    eprints("` literal for a `")
+                    eprint_bytes(field.field_type_name)
+                    eprints("`\n")
+                    return
+                emit_const_struct_body(s, c, elem_idx, st, v.args as *FieldInit, path)
                 return
-            # LARB R60: a struct literal names the declared type.
-            if v.ident.len > 0 and not v.ident.eq(field.field_type_name)
-                format_into(s, "zeroinitializer")
-                const_field_error_head(s, c, elem_idx, path)
-                eprints("is a `")
-                eprint_bytes(v.ident)
-                eprints("` literal for a `")
-                eprint_bytes(field.field_type_name)
-                eprints("`\n")
-                return
-            emit_const_struct_body(s, c, elem_idx, st, v.args as *FieldInit, path)
-            return
+            None => pass
         let ei: i32 = user_enum_index(s.sym.mono.pctx, field.field_type_name).unwrap_or(-1)
         if ei >= 0
             emit_const_unit_variant(s, c, elem_idx, ei, v, path)
@@ -1551,9 +1556,9 @@ fn emit_const_array_entry(s: *EmitterState, c: *ConstEntry)
         return
     mark_global_emitted(s, const_symbol(s, c))
     # Need the struct def to emit fields in canonical order.
-    let st: *StructDef = find_struct(s, c.array_elem_type_name)
-    if st == null
-        return
+    let st: *StructDef = match find_struct(s, c.array_elem_type_name)
+        Some(d) => d
+        None => return
 
     # Pass 1: emit the backing string globals referenced by StrView fields.
     var elem: *Expr = c.value_expr.args
@@ -1707,14 +1712,15 @@ pub fn emit_const_arrays(s: *EmitterState)
 # source wins — and because the literal lowering hard-codes `{ ptr, i64 }`,
 # a source layout that differs is an error, not a silent shadow.
 
-fn find_module_struct(m: *Module, name_sv: StrView) -> *StructDef
+# The non-generic struct `m` declares as `name`; None when it has none.
+fn find_module_struct(m: *Module, name_sv: StrView) -> Option<*StructDef>
     var st: *StructDef = m.structs
     while st != null
         if st.type_params == null
             if st.name.eq(name_sv)
-                return st
+                return Some(st)
         st = st.next
-    null
+    None
 
 # Supplies the `{ ptr: *u8, len: i64 }` struct `name` unless the module
 # already defines it; a source definition with another layout is an error.
@@ -1722,15 +1728,16 @@ fn find_module_struct(m: *Module, name_sv: StrView) -> *StructDef
 # emit_ir_error's message with no file:line:col, and counted by
 # count_unlocated_error for main's summary.
 fn ensure_view_struct(s: *EmitterState, m: *Module, name_sv: StrView, err: StrView)
-    let existing: *StructDef = find_module_struct(m, name_sv)
-    if existing != null
-        if not view_layout_ok(existing)
-            format_into(s, "  ; ERROR: {err}\n")
-            eprints("error: ritz1 cannot emit: ")
-            eprints(err)
-            eprint_char('\n')
-            count_unlocated_error(s, 1)
-        return
+    match find_module_struct(m, name_sv)
+        Some(existing) =>
+            if not view_layout_ok(existing)
+                format_into(s, "  ; ERROR: {err}\n")
+                eprints("error: ritz1 cannot emit: ")
+                eprints(err)
+                eprint_char('\n')
+                count_unlocated_error(s, 1)
+            return
+        None => pass
     # The monomorph of ritzlib's `struct Span<T> { ptr: *T, len: i64 }` at
     # T = u8, which is also ritzlib.strview's `struct StrView`.  The shape
     # is types.ritz's view_struct_new: this site only appends it.
@@ -1749,8 +1756,10 @@ fn ensure_view_struct(s: *EmitterState, m: *Module, name_sv: StrView, err: StrVi
 # `Span$u8` stays its own, and literals lower to %StrView (strlit_struct).
 # It was "struct Span$u8 must be { ptr: *u8, len: i64 }".
 pub fn ensure_string_literal_struct(s: *EmitterState, m: *Module)
-    let own: *StructDef = find_module_struct(m, "Span$u8")
-    if own == null or view_layout_ok(own)
+    let own_ok: bool = match find_module_struct(m, "Span$u8")
+        Some(own) => view_layout_ok(own)
+        None => true
+    if own_ok
         ensure_view_struct(s, m, "Span$u8", "struct Span$u8 must be { ptr: *u8, len: i64 }: string literals are lowered to that layout")
     ensure_view_struct(s, m, "StrView", "struct StrView must be { ptr: *u8, len: i64 }: string literals are lowered to that layout")
 
