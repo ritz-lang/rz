@@ -152,18 +152,21 @@ while True:
         fg = "spin"
         s.sendall(b"spin: running\r\n")
         continue
-    if cmd == "/test/paste_check":  # #4831: a 16 KiB queue, the rest an overrun
+    if cmd in ("/test/paste_check", "/test/paste_check overrun"):  # a 16 KiB queue, the rest an overrun
         s.sendall(b"paste_check: ready\r\n")
         got = b""
         s.settimeout(0.5)
-        try:
-            while True:
+        while True:
+            try:
                 chunk = s.recv(65536)
-                if not chunk:
-                    break
-                got += chunk
-        except socket.timeout:
-            pass
+            except socket.timeout:
+                # `overrun` waits out a stalled paste until the queue is full.
+                if cmd.endswith("overrun") and len(got) <= 16384:
+                    continue
+                break
+            if not chunk:
+                break
+            got += chunk
         s.settimeout(None)
         kept = got[:16384]
         s.sendall(b"paste_check: %d bytes sum %d overrun %d\r\n"
