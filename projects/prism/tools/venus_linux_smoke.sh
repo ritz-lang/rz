@@ -37,6 +37,8 @@ set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$(dirname "$(dirname "$SCRIPT_DIR")")")"
+# The workspace QEMU wrappers (the qemu_epoll shim); the launch stays on KVM.
+. "$ROOT_DIR/projects/harland/tools/accel.sh"
 OUT="$(realpath -m "${1:-$ROOT_DIR/out/venus-linux-smoke}")"
 HOSTS="${HOSTS:-anv nvidia}"
 CUBE_TIMEOUT="${CUBE_TIMEOUT:-60}"
@@ -145,7 +147,7 @@ for host in $HOSTS; do
     echo "== $host: $rn, VK_LOADER_DRIVERS_SELECT=$select"
     # VK_LOADER_DRIVERS_SELECT reaches virgl_render_server, which QEMU starts.
     VK_LOADER_DRIVERS_SELECT="$select" timeout $((CUBE_TIMEOUT * 2 + 180)) \
-    qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 2G \
+    qemu-system-x86_64 -audio none -machine q35,accel=kvm -cpu host -smp 4 -m 2G \
         -display egl-headless,rendernode="$rn" \
         -device virtio-gpu-gl-pci,blob=on,hostmem=1G,venus=on \
         -kernel "$KERNEL" -initrd "$WORK/initramfs.gz" \

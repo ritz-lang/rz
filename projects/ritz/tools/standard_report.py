@@ -65,7 +65,11 @@ fns are never counted.
                    the fn uses and does not own is an ``@Fd`` (#6537).
   ptr-len-param    API fn with a ``*T`` parameter followed directly by an
                    integer parameter named in LENGTH_NAMES or ending in
-                   ``_len``.
+                   ``_len``, where the pointer heads a run: the body
+                   indexes or offsets it (``p[i]``, ``p + i``), or else
+                   neither reads a field through it (``p.f``) nor takes
+                   it, a struct pointer, as the first parameter (a
+                   receiver, whose integer is an argument).
   free-fn-method   a public module-level fn whose first parameter's type,
                    with references, pointers and generics stripped, is a
                    struct or enum declared in the same file.
@@ -335,6 +339,29 @@ def assigns(code: str, name: str) -> bool:
     return bool(re.match(r"\*?\s*\(?\s*" + re.escape(name) + r"\b", lhs))
 
 
+def heads_run(fn: "Fn", k: int) -> bool:
+    """Parameter `k`, a ``*T``, is the head of a run its next parameter
+    counts, not one object: see ptr-len-param in the module doc."""
+    name, ty = fn.params[k]
+    word = re.escape(name)
+    if any(re.search(r"\b" + word + r"\s*(\[|[+-]\s)", c) for _, c in fn.body):
+        return True
+    if any(re.search(r"(?<![\w.])" + word + r"\.\w", c) for _, c in fn.body):
+        return False
+    pointee = ty[1:].strip()
+    return (k > 0 or pointee in OUT_SCALARS or pointee[:1] in ("*", "@")
+            or pointee in fn.generics)
+
+
+def fn_generics(between: str) -> tuple[str, ...]:
+    """The type parameter names in the text between a fn's name and its
+    `(`: `<T, U: Ord>` gives ("T", "U")."""
+    m = re.match(r"\s*<(.*)>\s*$", between)
+    if not m:
+        return ()
+    return tuple(g.split(":")[0].strip() for g in m.group(1).split(",") if g.strip())
+
+
 def hands_to_syscall(code: str, name: str) -> bool:
     m = SYSCALL_RE.search(code)
     return bool(m) and re.search(r"\b" + re.escape(name) + r"\b", code[m.end():]) is not None
@@ -423,6 +450,7 @@ class Fn:
     is_test: bool
     exemptions: list[tuple[set[str], str | None]]
     modes: list[str] | None = None  # param_mode of each parameter
+    generics: tuple[str, ...] = ()  # the fn's type parameters: `fn f<T>`
 
 
 def _leading_block(lines: list[str], idx: int) -> list[str]:
@@ -516,6 +544,7 @@ def parse_fns(text: str) -> tuple[list[Fn], set[str], list[tuple[set[str], str |
             is_test=any(TEST_ATTR_RE.match(b) for b in block),
             exemptions=exemptions,
             modes=[param_mode(p) for p in raw_params],
+            generics=fn_generics(sig[m.end():open_at]),
         ))
         i = j
     return fns, types, file_exempt
@@ -558,7 +587,8 @@ def _fn_sites(fn: Fn, types: set[str]) -> list[tuple[str, int, str]]:
             out.append(("raw-ptr-param", fn.line, f"{name}: {ty}"))
             if k + 1 < len(fn.params):
                 nname, nty = fn.params[k + 1]
-                if nty in INT_TYPES and (nname in LENGTH_NAMES or nname.endswith("_len")):
+                if (nty in INT_TYPES and (nname in LENGTH_NAMES or nname.endswith("_len"))
+                        and heads_run(fn, k)):
                     out.append(("ptr-len-param", fn.line, f"{name}: {ty}, {nname}: {nty}"))
     if fn.in_impl == "inherent" and fn.public and fn.params:
         name, ty = fn.params[0]

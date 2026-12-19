@@ -296,6 +296,35 @@ CASES = {
         "pub fn sum(xs: Span<i32>) -> i64\n    1\n",
         [],
     ),
+    # A struct pointer is a run only when nothing says it is one object.
+    "ptr-len-param hit: struct run, stored": (
+        "pub fn init(p: *P, toks: *Token, count: i32)\n    p.toks = toks\n",
+        [("ptr-len-param", "init"), ("raw-ptr-param", "init"), ("raw-ptr-param", "init")],
+    ),
+    "ptr-len-param hit: struct run, receiver indexed": (
+        "pub fn dump(toks: *Token, n: i64)\n    show(toks[0].kind)\n",
+        [("ptr-len-param", "dump"), ("raw-ptr-param", "dump")],
+    ),
+    "ptr-len-param hit: struct run, receiver offset": (
+        "pub fn dump(toks: *Token, n: i64)\n    show(toks + 1)\n",
+        [("ptr-len-param", "dump"), ("raw-ptr-param", "dump")],
+    ),
+    "ptr-len-param hit: array of pointers first": (
+        "pub fn verify(chain: **Cert, chain_len: i32) -> i32\n    walk(chain, chain_len)\n",
+        [("ptr-len-param", "verify"), ("raw-ptr-param", "verify")],
+    ),
+    "ptr-len-param hit: generic run first": (
+        "pub fn wrap<T>(ptr: *T, len: i64) -> Span<T>\n    mk(ptr, len)\n",
+        [("ptr-len-param", "wrap"), ("raw-ptr-param", "wrap")],
+    ),
+    "ptr-len-param miss: receiver and its argument": (
+        "pub fn set_size(v: *Local, n: i32)\n    v_own(v, n)\n",
+        [("raw-ptr-param", "set_size")],
+    ),
+    "ptr-len-param miss: one object, read by field": (
+        "pub fn mk(k: i32, shape: *Shape, n: i32) -> i32\n    shape.dims\n",
+        [("raw-ptr-param", "mk")],
+    ),
     # S-IMPL-1: a public free fn whose first parameter is a type this file
     # declares. Constructors (no such parameter) and methods are fine.
     "free-fn-method hit": (
@@ -474,14 +503,28 @@ def test_exemption_must_touch_the_fn():
     assert keys(text) == [("raw-ptr-param", "put")]
 
 
-def test_exemption_without_reason_is_itself_a_violation():
-    text = "# standard-exempt: raw-ptr-param: abi\npub fn put(p: *u8)\n    pass\n"
-    assert keys(text) == [("exempt-malformed", "put"), ("raw-ptr-param", "put")]
+# A malformed exemption excuses nothing and is itself a violation.
+MALFORMED = {
+    "no reason": (
+        "# standard-exempt: raw-ptr-param: abi\npub fn put(p: *u8)\n    pass\n",
+        {("exempt-malformed", "put"), ("raw-ptr-param", "put")},
+    ),
+    "unknown key": (
+        "# standard-exempt: raw-pointer: the write(2) ABI\npub fn put(p: *u8)\n    pass\n",
+        {("exempt-malformed", "put"), ("raw-ptr-param", "put")},
+    ),
+    "scoped file exemption, no reason": (
+        "# standard-exempt-file(sys_*): status-return: abi\n\npub fn sys_x() -> i32\n    0\n",
+        {("exempt-malformed", "sys_x")},
+    ),
+}
 
 
-def test_exemption_with_unknown_key_is_a_violation():
-    text = "# standard-exempt: raw-pointer: the write(2) ABI\npub fn put(p: *u8)\n    pass\n"
-    assert ("exempt-malformed", "put") in keys(text)
+def test_malformed_exemption_is_itself_a_violation():
+    def check(text, want):
+        assert want <= set(keys(text))
+
+    assert_rows(check, list(MALFORMED.items()))
 
 
 def test_file_exemption():
@@ -507,10 +550,6 @@ def test_file_exemption_scoped_to_a_name_pattern():
     sites = {s.fn: s.exempt for s in scan_source(text, "lib/sys.ritz")}
     assert sites == {"sys_close": "the kernel ABI returns raw -errno", "close_fd": None}
 
-
-def test_scoped_file_exemption_without_reason_is_malformed():
-    text = "# standard-exempt-file(sys_*): status-return: abi\n\npub fn sys_x() -> i32\n    0\n"
-    assert ("exempt-malformed", "sys_x") in keys(text)
 
 
 # ---------------------------------------------------------------------------
