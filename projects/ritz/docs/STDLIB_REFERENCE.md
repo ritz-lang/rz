@@ -4647,7 +4647,7 @@ struct Iovec
     base: *u8      # Pointer to buffer
     len: u64       # Length of buffer
 
-struct IoVecBuilder
+pub struct IoVecBuilder
     iovecs: [32]Iovec
     pool: [512]u8
     count: i32
@@ -4684,6 +4684,7 @@ Every append returns `Result<i32, IovecError>`, written `R` below;
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
+| `b.write_all(fd)` | `fn(fd: @Fd) -> Result<(), Errno>` | Gather-write every entry, in order, with writev(2); resumes a short write, retries EINTR, `Err(Io)` if the kernel takes nothing |
 | `b.total_len()` | `fn() -> i64` | Total bytes |
 | `b.debug_print()` | `fn()` | Debug output |
 

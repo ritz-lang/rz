@@ -1,0 +1,129 @@
+# ritzlib.iovec: IoVecBuilder.write_all, the gather write.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.iovec { IoVecBuilder, IovecError }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+# A pipe for one test. Fails the calling test when there is none.
+[[test_helper]]
+fn open_pipe() -> Pipe
+    match pipe()
+        Ok(p) => p
+        Err(_) =>
+            assert false, "pipe"
+            Pipe.closed()
+
+# Up to 256 bytes from `fd`, after the writer has closed: what a write put there.
+[[test_helper]]
+fn drained(fd: @Fd, buf: @&[256]u8) -> i64
+    match fd.read(Span<u8> { ptr: @buf[0], len: 256 })
+        Ok(n) => n
+        Err(_) =>
+            assert false, "read"
+            -1
+
+[[test]]
+fn test_iovec_write_all_writes_every_entry_in_order() -> i32
+    var p: Pipe = open_pipe()
+    var b: IoVecBuilder
+    b.init()
+    match b.append_static("HTTP/1.1 200 OK\r\nContent-Length: ")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "static"
+    match b.append_int(5)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "int"
+    match b.append_static("\r\n\r\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "crlf"
+    match b.append_copy("hello")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "copy"
+    match b.write_all(@p.write)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write_all"
+    p.write.close_quiet()
+    var buf: [256]u8
+    let n = drained(@p.read, @&buf)
+    let got = StrView { ptr: @buf[0], len: n }
+    assert got.eq("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"), "the entries, in order"
+    p.read.close_quiet()
+    0
+
+# Empty entries are skipped, and a builder holding no bytes writes nothing.
+[[test]]
+fn test_iovec_write_all_of_empty_entries_writes_nothing() -> i32
+    var p: Pipe = open_pipe()
+    var b: IoVecBuilder
+    b.init()
+    match b.write_all(@p.write)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an empty builder"
+    match b.append_static("")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "empty entry"
+    match b.write_all(@p.write)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "only empty entries"
+    p.write.close_quiet()
+    var buf: [256]u8
+    assert drained(@p.read, @&buf) == 0, "nothing written"
+    p.read.close_quiet()
+    0
+
+[[test]]
+fn test_iovec_write_all_to_a_closed_fd_is_badf() -> i32
+    var p: Pipe = open_pipe()
+    p.write.close_quiet()
+    var b: IoVecBuilder
+    b.init()
+    match b.append_static("lost")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "static"
+    match b.write_all(@p.write)
+        Ok(_) =>
+            assert false, "a closed fd takes no bytes"
+        Err(e) =>
+            assert e.code() == Errno.BadF.code(), "EBADF"
+    p.read.close_quiet()
+    0
+
+# A builder at its entry limit refuses one more and still writes all it holds.
+[[test]]
+fn test_iovec_write_all_writes_a_full_builder() -> i32
+    var b: IoVecBuilder
+    b.init()
+    for _ in 0..32
+        match b.append_static("x")
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "32 entries fit"
+    match b.append_static("x")
+        Ok(_) =>
+            assert false, "a 33rd entry"
+        Err(e) =>
+            match e
+                IovecError.TooManyVecs => pass
+                IovecError.PoolFull =>
+                    assert false, "too many vecs, not a full pool"
+    var p: Pipe = open_pipe()
+    match b.write_all(@p.write)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write_all"
+    p.write.close_quiet()
+    var buf: [256]u8
+    assert drained(@p.read, @&buf) == 32, "one byte per entry"
+    p.read.close_quiet()
+    0

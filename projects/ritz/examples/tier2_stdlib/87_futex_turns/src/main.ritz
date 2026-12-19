@@ -1,0 +1,155 @@
+# futexturns: a parent and its forked child take turns on one futex word,
+# through ritzlib.futex.
+#
+# First the answers a wait gives with nobody else around. Then the word moves
+# to a page both processes share: each side blocks in futex_wait_shared until
+# the word holds its turn number, prints, hands the turn on and wakes the
+# other with futex_wake_shared. Strict turns make the interleaved output the
+# same on every run.
+
+import ritzlib.errno { Errno }
+import ritzlib.futex { FutexWait, futex_wait_shared, futex_wake_shared }
+import ritzlib.io
+import ritzlib.mapping { mmap_anon_shared, munmap }
+import ritzlib.process { ForkResult, fork, wait_pid }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+const PAGE_BYTES: i64 = 4096
+const ROUNDS: i32 = 3
+# A wait this long means the other process is gone.
+const PEER_TIMEOUT_MS: i64 = 5000
+const SHORT_WAIT_MS: i64 = 10
+
+const EXIT_OK: i32 = 0
+const EXIT_FAILED: i32 = 1
+
+# The turn counter: one i32 at the start of a page shared across fork.
+struct Turn
+    page: Span<u8>
+
+fn turn_new() -> Result<Turn, Errno>
+    let page: Span<u8> = mmap_anon_shared(PAGE_BYTES)?
+    Ok(Turn { page: page })
+
+# Each process unmaps its own view of the page.
+impl Drop for Turn
+    fn drop(self: @&Turn)
+        match munmap(self.page)
+            Ok(_) => pass
+            Err(_) => pass      # the mapping is the process's own: it goes at exit
+
+# The word is the page's first i32: in bounds and aligned, since a mapping
+# starts on a page boundary. Two processes use it at once, so every access is
+# atomic.
+impl Turn
+    fn raw_word(self: @Turn) -> *i32
+        self.page.ptr as *i32
+
+    fn word(self: @Turn) -> @i32
+        self.raw_word() as @i32
+
+    fn load(self: @Turn) -> i32
+        atomic_load(self.raw_word())
+
+    fn store(self: @Turn, value: i32)
+        atomic_store(self.raw_word(), value)
+
+    # Block until the word is `mine`. Err(TimedOut) when the other side never
+    # hands the turn over.
+    fn wait_for(self: @Turn, mine: i32) -> Result<(), Errno>
+        loop
+            let now: i32 = self.load()
+            if now == mine
+                return Ok(())
+            match futex_wait_shared(self.word(), now, Some(PEER_TIMEOUT_MS))?
+                TimedOut => return Err(Errno.TimedOut)
+                Woken | Changed => pass
+
+    # Give the turn to `next` and wake the side waiting for it.
+    fn hand_to(self: @Turn, next: i32) -> Result<(), Errno>
+        self.store(next)
+        futex_wake_shared(self.word(), 1)?
+        Ok(())
+
+fn outcome(w: FutexWait) -> StrView
+    match w
+        Woken => "woken"
+        Changed => "changed"
+        TimedOut => "timed out"
+
+# What a wait answers when no other process touches the word, which is 0.
+fn alone(turn: @Turn) -> Result<(), Errno>
+    let polled: FutexWait = futex_wait_shared(turn.word(), 0, Some(0))?
+    print("wait while 0, no time: {outcome(polled)}\n")
+    let waited: FutexWait = futex_wait_shared(turn.word(), 0, Some(SHORT_WAIT_MS))?
+    print("wait while 0, {SHORT_WAIT_MS} ms: {outcome(waited)}\n")
+    let changed: FutexWait = futex_wait_shared(turn.word(), 7, None)?
+    print("wait while 7, no deadline: {outcome(changed)}\n")
+    match futex_wait_shared(turn.word(), 0, Some(-1))
+        Ok(w) => print("wait with a negative timeout: {outcome(w)}\n")
+        Err(e) => print("wait with a negative timeout: {e.message()}\n")
+    let woken: i32 = futex_wake_shared(turn.word(), 1)?
+    print("wake with nobody waiting: {woken} woken\n")
+    Ok(())
+
+# Which process plays: the parent takes the even turns, the child the odd.
+enum Side
+    Parent
+    Child
+
+impl Side
+    fn first_turn(self: Side) -> i32
+        match self
+            Parent => 0
+            Child => 1
+
+    fn says(self: Side) -> StrView
+        match self
+            Parent => "ping"
+            Child => "pong"
+
+fn play(turn: @Turn, side: Side) -> Result<(), Errno>
+    var t: i32 = side.first_turn()
+    while t < ROUNDS * 2
+        turn.wait_for(t)?
+        print("{side.says()} {t / 2 + 1}\n")
+        turn.hand_to(t + 1)?
+        t += 2
+    Ok(())
+
+fn report(what: StrView, e: Errno) -> i32
+    eprint("futexturns: {what}: {e.message()}\n")
+    EXIT_FAILED
+
+fn child(turn: @Turn) -> i32
+    match play(turn, Side.Child)
+        Ok(_) => EXIT_OK
+        Err(e) => report("the child's turns", e)
+
+fn parent(turn: @Turn, child_pid: i32) -> i32
+    let played: Result<(), Errno> = play(turn, Side.Parent)
+    let status: i32 = match wait_pid(child_pid)
+        Ok(r) => r.exit_code
+        Err(e) => return report("waiting for the child", e)
+    match played
+        Ok(_) => pass
+        Err(e) => return report("the parent's turns", e)
+    print("child exited with {status}\n")
+    if status == EXIT_OK then EXIT_OK else EXIT_FAILED
+
+pub fn main() -> i32
+    let turn: Turn = match turn_new()
+        Ok(t) => t
+        Err(e) => return report("mapping the shared page", e)
+    match alone(@turn)
+        Ok(_) => pass
+        Err(e) => return report("waiting alone", e)
+    turn.store(0)
+    let side: ForkResult = match fork()
+        Ok(fr) => fr
+        Err(e) => return report("fork", e)
+    match side
+        Child => child(@turn)
+        Parent(pid) => parent(@turn, pid)

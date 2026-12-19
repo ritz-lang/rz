@@ -1,0 +1,120 @@
+# checkignore: which of the given paths a worktree ignores, answered the way
+# `git check-ignore` answers it, through ritzlib.ignore.
+#
+#   checkignore [-v] PATH...
+#
+# Run from the worktree root. Each PATH is judged by .git/info/exclude and the
+# .gitignore of the root and of each directory on the way to it, deeper files
+# over shallower ones. Prints each ignored PATH; with -v, each PATH a rule
+# matched, negations included, as `<source>:<line>:<pattern><TAB><path>`,
+# where the source is `info`, `root` or the directory whose .gitignore it is.
+# Exit status: 0 when some PATH is ignored, 1 when none is, 2 on a usage error
+# or a pattern file that cannot be read.
+
+import ritzlib.argspec { ARGS_UNLIMITED, ArgSpec, ParsedArgs, argspec_new }
+import ritzlib.errno { Errno }
+import ritzlib.fs { is_dir, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ignore { Ignore, IgnoreMatch, IgnoreOrigin, IgnoreSource, ignore_new }
+import ritzlib.io
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+const INFO_EXCLUDE: StrView = ".git/info/exclude"
+const GITIGNORE: StrView = ".gitignore"
+
+const EXIT_IGNORED: i32 = 0
+const EXIT_NONE_IGNORED: i32 = 1
+const EXIT_TROUBLE: i32 = 2
+
+# A pattern file that exists and could not be read.
+struct ReadFailure
+    path: String
+    errno: Errno
+
+# The pattern files that can decide one path. `ignore` views `texts`, which
+# live exactly as long: a String keeps its bytes in place when the Vec moves it.
+struct Patterns
+    texts: Vec<String>
+    ignore: Ignore
+
+impl Patterns
+    # Add the pattern file at `file`, if there is one.
+    fn add_file(self: @&Patterns, file: StrView, origin: IgnoreOrigin,
+                base: StrView) -> Result<(), ReadFailure>
+        match read_file(file)
+            Ok(text) =>
+                self.texts.push(text)
+                let view: StrView = self.texts[self.texts.len() - 1].as_view()
+                self.ignore.add_source(IgnoreSource { origin: origin, base: base, text: view })
+                Ok(())
+            Err(e) =>
+                match e
+                    NoEnt | NotDir => Ok(())
+                    _ => Err(ReadFailure { path: string_from(file), errno: e })
+
+# The pattern files that apply to `path`: info/exclude, then the .gitignore of
+# the root and of each ancestor directory. A directory's own .gitignore
+# governs what is inside it, not the directory itself.
+fn patterns_for(path: StrView) -> Result<Patterns, ReadFailure>
+    var p = Patterns { texts: vec_new<String>(), ignore: ignore_new() }
+    p.add_file(INFO_EXCLUDE, IgnoreOrigin.Info, "")?
+    p.add_file(GITIGNORE, IgnoreOrigin.Directory, "")?
+    let inner: StrView = if path.ends_with("/") then path.take(path.len - 1) else path
+    for i in 0..inner.len
+        if inner.get(i) == '/' as u8
+            let base: StrView = inner.take(i)
+            var file: String = string_new()
+            format_into(@&file, "{base}/{GITIGNORE}")
+            p.add_file(file.as_view(), IgnoreOrigin.Directory, base)?
+    Ok(p)
+
+# How one path came out.
+enum Verdict
+    Ignored
+    NotIgnored
+
+fn check(path: StrView, verbose: bool) -> Result<Verdict, ReadFailure>
+    let p: Patterns = patterns_for(path)?
+    let dir: bool = path.ends_with("/") or is_dir(path)
+    match p.ignore.matches(path, dir)
+        Some(hit) =>
+            if verbose
+                print("{hit.label().as_view()}\t{path}\n")
+            if hit.is_negative()
+                return Ok(Verdict.NotIgnored)
+            if not verbose
+                print("{path}\n")
+            Ok(Verdict.Ignored)
+        None => Ok(Verdict.NotIgnored)
+
+fn run(p: @ParsedArgs) -> i32
+    let verbose: bool = p.switch("verbose")
+    var status: i32 = EXIT_NONE_IGNORED
+    for path in p.positionals()
+        let verdict: Verdict = match check(path, verbose)
+            Ok(v) => v
+            Err(f) =>
+                eprint("checkignore: {f.path.as_view()}: {f.errno.message()}\n")
+                return EXIT_TROUBLE
+        match verdict
+            Ignored =>
+                status = EXIT_IGNORED
+            NotIgnored => pass
+    status
+
+fn build_spec() -> ArgSpec
+    var spec = argspec_new("checkignore", "Print the PATHs the worktree here ignores.")
+    spec.switch('v', "verbose", "Show the rule that matched each PATH, negations too")
+    spec.positionals("PATH", "Worktree-relative paths to check", 1, ARGS_UNLIMITED)
+    spec
+
+pub fn main(args: Span<StrView>) -> i32
+    let spec: ArgSpec = build_spec()
+    match spec.parse(args.from(1))
+        Ok(p) => run(@p)
+        Err(e) =>
+            spec.error_print(@e)
+            EXIT_TROUBLE

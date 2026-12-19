@@ -3,6 +3,8 @@
 # Provides zero-copy string building using iovec arrays for writev/sendmsg.
 # Static strings point directly to .rodata, dynamic strings use a pool.
 
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.fd { Fd }
 import ritzlib.sys
 import ritzlib.str
 import ritzlib.io
@@ -43,13 +45,14 @@ struct InlineSlot
 #   builder.append_crlf()
 #   builder.append_crlf()
 #   builder.append_span(body)
-#   let count = builder.count()
-#   writev(fd, builder.ptr(), count)
+#   builder.write_all(@fd)?
 
 const MAX_IOVECS: i32 = 32
 const POOL_SIZE: i32 = 512   # Bytes for dynamic strings
 
-struct IoVecBuilder
+# Up to MAX_IOVECS entries for one gather write, and a pool for the bytes it
+# copies. Static entries view the caller's text, which must outlive the write.
+pub struct IoVecBuilder
     iovecs: [32]Iovec       # Array of iovec entries
     pool: [512]u8           # Pool for dynamic string data
     count: i32              # Number of iovecs used
@@ -194,6 +197,39 @@ impl IoVecBuilder
     pub fn append_crlf(self: @&IoVecBuilder) -> Result<i32, IovecError>
         return self.append_static("\r\n")
 
+    # Write every byte the entries hold to `fd`, in order, with writev(2):
+    # resumed after a short write, retried on EINTR. A builder holding no bytes
+    # writes nothing. Err(Io) when the kernel takes no bytes, else the
+    # kernel's error (BadF, Pipe, ...). The builder is left as it was.
+    pub fn write_all(self: @IoVecBuilder, fd: @Fd) -> Result<(), Errno>
+        var pending: [32]Iovec = self.iovecs
+        var first: i32 = 0
+        loop
+            while first < self.count and pending[first].len == 0
+                first += 1
+            if first >= self.count
+                return Ok(())
+            let entries = Span<Iovec> { ptr: @pending[first], len: (self.count - first) as i64 }
+            let taken: i64 = match gather_write(fd, entries)
+                Ok(n) => n
+                Err(e) =>
+                    match e
+                        Intr => continue
+                        _ => return Err(e)
+            if taken == 0
+                return Err(Errno.Io)
+            # The kernel takes whole entries, then part of one at most.
+            var left: i64 = taken
+            while left > 0
+                let len: i64 = pending[first].len as i64
+                if left < len
+                    pending[first].base = pending[first].base + left
+                    pending[first].len = (len - left) as u64
+                    left = 0
+                else
+                    left -= len
+                    first += 1
+
     # Total bytes across all iovecs
     pub fn total_len(self: @IoVecBuilder) -> i64
         var total: i64 = 0
@@ -208,3 +244,19 @@ impl IoVecBuilder
 
         for i in 0..self.count
             print("  [{i}] len={self.iovecs[i].len as i64}\n")
+
+
+# One writev(2) of `entries`: Ok(the bytes the kernel took, possibly fewer
+# than they hold), or its error.
+[[target_os = "linux"]]
+fn gather_write(fd: @Fd, entries: Span<Iovec>) -> Result<i64, Errno>
+    let rc: i64 = syscall3(SYS_WRITEV, fd.raw() as i64, entries.ptr as i64, entries.len)
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(rc)
+
+# Harland has no writev: the first entry alone, and write_all resumes after it.
+[[target_os = "harland"]]
+fn gather_write(fd: @Fd, entries: Span<Iovec>) -> Result<i64, Errno>
+    let head: Iovec = entries[0]
+    fd.write(Span<u8> { ptr: head.base, len: head.len as i64 })
