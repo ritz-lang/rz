@@ -3,6 +3,10 @@
 `make -C projects/harland laptop-img` runs tools/build_laptop_image.sh, which
 puts the UEFI loader, the kernel, the initramfs (rzsh, ls, rz) and the boot
 command line `-- mode=shell` on a GPT + FAT32 ESP; `make test-laptop` boots that exact image as the Acer will.
+`make laptop-prism-img` builds the same stick with LAPTOP_MODE=prism: the
+command line `-- mode=prism-session`, the v1 desktop's art in the initramfs
+and the loader's splash on the ESP (AGAST #6308); `make test-laptop-prism`
+logs in to that desktop on the Acer machine.
 The rehearsal itself needs QEMU and a full OS build, so its real proof is the
 make target; these tests pin the wiring and assemble the image against a fake
 OS layer, with no QEMU or compiler.
@@ -115,3 +119,89 @@ def test_build_laptop_image_assembles_the_esp(tmp_path):
     assert files["harland/cmdline"] == b"-- mode=shell\n"
     for name in required:
         assert f"./bin/{name}" in names, name
+
+
+# The Prism stick (LAPTOP_MODE=prism, `make laptop-prism-img`): the same ESP
+# with the v1 desktop's art in the initramfs, the loader's boot splash on the
+# ESP and the command line init reads as the desktop.
+
+INDIUM = HARLAND.parent / "indium"
+
+
+def test_the_makefile_has_the_prism_stick_targets_and_lists_them():
+    mk = (HARLAND / "Makefile").read_text()
+    assert "\nlaptop-prism-img:\n" in mk
+    assert "\ntest-laptop-prism:\n" in mk
+    assert "LAPTOP_MODE=prism" in mk
+    assert "tools/test_laptop_prism_boot.sh" in mk
+    help_text = mk.split("help:", 1)[1]
+    assert "laptop-prism-img" in help_text and "test-laptop-prism" in help_text
+
+
+def test_the_prism_rehearsal_boots_the_image_on_the_acer_machine_into_the_desktop():
+    script = (HARLAND / "tools/test_laptop_prism_boot.sh").read_text()
+    assert "LAPTOP_MODE=prism" in script
+    assert "file=\"$IMAGE\"" in script
+    assert "fat:rw:" not in script
+    # The Acer as test_laptop_boot.sh rehearses it, on the GOP alone: its
+    # Radeon has no driver, so the session draws on the firmware's frame.
+    for flag in ("-machine q35,i8042=off", "-smp 8", "-device usb-kbd",
+                 "-serial none", "-device VGA,edid=on"):
+        assert flag in script, flag
+    assert "virtio-gpu" not in script
+    # The v1 session's harness, on its short laptop scenario.
+    assert "prism_session.py" in script and "--laptop" in script
+
+
+def _fake_prism_tree(tmp_path):
+    """_fake_tree plus the art tools and assets the Prism stick converts."""
+    tools, esp_path, required = _fake_tree(tmp_path)
+    root = tools.parents[2]
+    itools = root / "projects" / "indium" / "tools"
+    for f in ("prism_art.py", "splash_art.py"):
+        shutil.copy(INDIUM / "tools" / f, itools / f)
+    for f in ("splash_screen.py", "fbcon_screen.py"):
+        shutil.copy(HARLAND / "tools" / f, tools / f)
+    (root / "projects" / "harland" / "boot_abi" / "src").mkdir(parents=True)
+    shutil.copy(HARLAND / "boot_abi" / "src" / "splash.ritz",
+                root / "projects" / "harland" / "boot_abi" / "src" / "splash.ritz")
+    shutil.copytree(INDIUM / "assets", root / "projects" / "indium" / "assets")
+    return tools, esp_path, required
+
+
+@pytest.mark.integration
+def test_build_laptop_image_prism_mode_ships_the_desktop(tmp_path):
+    tools, esp_path, required = _fake_prism_tree(tmp_path)
+    assert "prism_session" in required, "the Prism stick insists on the v1 desktop"
+    img = tmp_path / "laptop-prism.img"
+    r = subprocess.run(["bash", str(tools / "build_laptop_image.sh"), str(img)],
+                       capture_output=True, text=True,
+                       env={**os.environ, "INDIUM_VERSION": "1.0.0-dev+0123456789ab",
+                            "LAPTOP_MODE": "prism"})
+    assert r.returncode == 0, r.stdout + r.stderr
+
+    files = _load_esp_image(esp_path).read_files(img)
+    # init dispatches on the word the laptop image boots.
+    assert files["harland/cmdline"] == b"-- mode=prism-session\n"
+    # The loader's boot splash, every size its table lists.
+    splashes = sorted(n for n in files if re.fullmatch(r"harland/splash-\d+\.xrgb", n))
+    assert splashes, sorted(files)
+    with tarfile.open(fileobj=io.BytesIO(files["harland/initramfs.tar"])) as tar:
+        names = set(tar.getnames())
+        wallpaper = tar.extractfile("./usr/share/indium/indium-wallpaper.png").read()
+        splash = tar.extractfile("./usr/share/indium/indium.xrgb").read()
+    assert "./bin/init" in names
+    assert "./bin/prism_session" in names
+    assert wallpaper == (INDIUM / "assets" / "indium-wallpaper.png").read_bytes()
+    assert len(splash) > 8, "the session's splash is the decoded art"
+
+
+@pytest.mark.integration
+def test_build_laptop_image_refuses_an_unknown_mode(tmp_path):
+    tools, _, _ = _fake_tree(tmp_path)
+    r = subprocess.run(["bash", str(tools / "build_laptop_image.sh"), str(tmp_path / "x.img")],
+                       capture_output=True, text=True,
+                       env={**os.environ, "LAPTOP_MODE": "kiosk"})
+    assert r.returncode == 3, r.stdout + r.stderr
+    assert "LAPTOP_MODE" in r.stderr
+    assert not (tmp_path / "x.img").exists()

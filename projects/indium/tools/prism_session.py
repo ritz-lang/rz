@@ -57,6 +57,13 @@ seconds as timeline.txt among its frames; `prism_session.py boot-times LOG`
 prints a serial log's firmware-and-loader and kernel seconds. Exit 0
 pass; 1 a phase failed; 3 QEMU could not be started.
 
+`--laptop` runs the laptop stick's scenario instead (harland's
+test_laptop_prism_boot.sh): the splash and the login as above, then the
+right password, the empty desktop and Alt+Enter's one terminal tile on the
+wallpaper, where `echo hi` must print `hi` and a prompt. Every key is the
+USB keyboard's, the only one the Acer has. Prints `LAPTOP TERMINAL`,
+`LAPTOP ECHO` and `PASS`.
+
 `--vkcube` runs the guest-surface scenario instead. Its login takes the
 right password first, so a splash key that reached the field fails it as a
 denial (the main scenario's wrong password would hide one). After login, typing
@@ -3829,6 +3836,11 @@ def watch(args: argparse.Namespace) -> int:
                         phase, after_desktop = "desktop", "lookup-terminal"
                         time.sleep(0.1)
                         continue
+                    if args.laptop:
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
+                        phase, after_desktop = "desktop", "laptop-terminal"
+                        time.sleep(0.1)
+                        continue
                     if args.vkcube:
                         # The vkcube scenario skips the wrong-password proof.
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
@@ -3900,6 +3912,32 @@ def watch(args: argparse.Namespace) -> int:
                 continue
             lines = decode(width, height, rgb, face)
             text = "\n".join(lines)
+            if phase == "laptop-terminal":
+                if terminal_ready(lines) and settled:
+                    if not art.wallpaper_shown(width, height, rgb, clock_w):
+                        why = "the laptop's terminal is not on the wallpaper"
+                        break
+                    problem = tiles_problem(width, height, rgb, "columns",
+                                            tiled_rects("columns", 1, width, height), 0)
+                    if problem is not None:
+                        why = f"the laptop's terminal is not one tile inside the margin: {problem}"
+                        break
+                    save(shots, phase, shot, text)
+                    print("LAPTOP TERMINAL one tile on the wallpaper")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line("echo hi")))
+                    phase = "laptop-echo"
+                time.sleep(0.1)
+                continue
+            if phase == "laptop-echo":
+                if echo_done(lines) and lines_end_at_prompt(lines):
+                    save(shots, phase, shot, text)
+                    print("LAPTOP ECHO hi")
+                    print("PASS")
+                    rc = 0
+                    why = "pass"
+                    break
+                time.sleep(0.1)
+                continue
             if phase == "lx-terminal":
                 if terminal_ready(lines):
                     save(shots, phase, shot, text)
@@ -5786,6 +5824,12 @@ def main(argv: list[str]) -> int:
     w.add_argument("--key-budget-ms", type=float, default=None,
                    help="the login's key-to-frame budget (default 250 under "
                         "TCG, 100 under KVM)")
+    w.add_argument(
+        "--laptop",
+        action="store_true",
+        help="the laptop stick's scenario: log in, open one terminal on the "
+             "wallpaper and run `echo hi` there",
+    )
     w.add_argument(
         "--vkcube",
         action="store_true",

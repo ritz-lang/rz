@@ -183,6 +183,13 @@ key press -> device -> interrupt-IN transfer event (event ring, MSI-X to BSP)
 - **Repeat.** A boot keyboard does not repeat in hardware (Set Idle 0). The
   BSP tick repeats the last held key: 500 ms delay, then every 3 ticks (about
   33 per second).
+- **Key edges.** Each report's presses and releases are also Linux evdev
+  key edges (`usage_evdev`, as Linux's hid-input maps page 0x07), posted to
+  the console key queue (`kernel/src/drivers/input/console.ritz`) in the
+  order a session reads them: modifier presses, then key releases, then key
+  presses, then modifier releases. The queue is then a device, as it is for
+  the PS/2 port, so Prism reads chords such as Alt+Enter that the terminal
+  bytes cannot carry. Repeats are bytes only.
 
 ## Mouse
 
@@ -339,7 +346,7 @@ How it is built (#4889):
 
 | Test | Where | Checks |
 |---|---|---|
-| `usb_abi` unit tests | host, `usb_abi/test` | TRB encode, ring wrap and cycle toggle, event dequeue, context sizing (CSZ), descriptor parsing (good and truncated), interval conversion per speed, report diff (press, release, rollover error `0x01` ignored), keymap with modifiers |
+| `usb_abi` unit tests | host, `usb_abi/test` | TRB encode, ring wrap and cycle toggle, event dequeue, context sizing (CSZ), descriptor parsing (good and truncated), interval conversion per speed, report diff (press, release, rollover error `0x01` ignored), keymap with modifiers, evdev key edges in order |
 | xHCI bring-up boot | `tools/test_usb_boot.sh` (`make test-usb`), two QEMU `qemu-xhci`: two `usb-kbd` on the first, one at full speed (`usb_version=1`), and one on the second, with `\harland\fault-usb` | the log shows each controller running on its own MSI-X vector, each port of the first connected once, its slots 1 and 2 addressed (the full-speed one's EP0 size read from its first 8 bytes), each configuration read and set. The second controller's forced error resets it alone and its keyboard is ready again; the first is never reset |
 | Keyboard into rzsh | `tools/test_usb_boot.sh keyboard` (`make test-usb-kbd`): q35 with `i8042=off`, `-serial none`, one `usb-kbd`; `fbcon_screen.py --send` types over QMP | `send-key` types `echo hi` and Enter, and the screen shows `hi` at rzsh's prompt. Ctrl-C kills a foreground `spin` (ring 3, no syscalls, so the kill is the xHCI interrupt's) and `echo $?` shows 130. Caps Lock types `echo ABc` as typed; a key held 1.2 s repeats |
 | Hot-plug | the keyboard boot (`fbcon_screen.py --qmp-do`) | QMP `device_del` of `usb-kbd`: its port is detached and its slot disabled. `device_add`: it is ready again and `echo back` types |

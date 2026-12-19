@@ -7,6 +7,9 @@
 # nothing), turn each press into the bytes a US terminal keyboard sends,
 # track Caps Lock (the driver sets its LED), and repeat the newest held key
 # on the tick, since a boot keyboard under Set Idle 0 does not repeat.
+# Every key's press and release, modifiers included, is also an evdev edge
+# for the console key queue, in the order struck, so a session reads the
+# chords (Alt+Enter) that the bytes cannot carry.
 #
 # The bytes are what COM1 would deliver for the same keys, so the console's
 # line discipline and rzsh's key reader (ritzlib/termsession.ritz) see no
@@ -158,14 +161,20 @@ fn report_has(r: @BootReport, usage: u8) -> bool
 # Keymap (US)
 # ============================================================================
 
-# One modifier that went down or up. A modifier types no terminal byte.
-# `code` is the Linux evdev key.
+# One key that went down or up. `code` is the Linux evdev key.
 pub struct KeyEdge
     code: u16
     down: bool
 
-# How many modifier edges one report can carry: eight modifier bits.
-const EDGE_MAX: i64 = 8
+# How many edges one report can carry: eight modifier bits and six keys
+# released as six others are pressed.
+const EDGE_MAX: i64 = 20
+
+# Which of a report's modifier edges to note: presses go before its keys,
+# releases after them.
+enum Turn
+    Press
+    Release
 
 # Linux evdev codes for the boot-report modifier bits.
 const EV_LEFTCTRL: u16 = 29
@@ -179,13 +188,13 @@ const EV_RIGHTMETA: u16 = 126
 
 # The bytes one report or tick sends to the console: at most six presses of
 # at most four bytes each. `leds_changed`: Caps Lock toggled, and the
-# driver sends HidKbd.leds() to the device. `edges` are modifier presses
-# and releases, which add no bytes.
+# driver sends HidKbd.leds() to the device. `edges` are the report's key
+# presses and releases in the order a session reads them.
 pub struct KeyOut
     bytes: [32]u8
     len: i64
     leds_changed: bool
-    edges: [8]KeyEdge
+    edges: [20]KeyEdge
     nedges: i64
 
 impl KeyOut
@@ -198,22 +207,33 @@ impl KeyOut
         self.edges[self.nedges] = KeyEdge { code: code, down: down }
         self.nedges += 1
 
-    # Modifier bits that flipped between two reports.
-    fn note_mods(self: @&KeyOut, old: u8, new: u8)
-        self.mod_bit(old, new, MOD_LCTRL, EV_LEFTCTRL)
-        self.mod_bit(old, new, MOD_LSHIFT, EV_LEFTSHIFT)
-        self.mod_bit(old, new, MOD_LALT, EV_LEFTALT)
-        self.mod_bit(old, new, MOD_LGUI, EV_LEFTMETA)
-        self.mod_bit(old, new, MOD_RCTRL, EV_RIGHTCTRL)
-        self.mod_bit(old, new, MOD_RSHIFT, EV_RIGHTSHIFT)
-        self.mod_bit(old, new, MOD_RALT, EV_RIGHTALT)
-        self.mod_bit(old, new, MOD_RGUI, EV_RIGHTMETA)
+    # Modifier bits that flipped `turn`'s way between two reports.
+    fn note_mods(self: @&KeyOut, old: u8, new: u8, turn: Turn)
+        self.mod_bit(old, new, turn, MOD_LCTRL, EV_LEFTCTRL)
+        self.mod_bit(old, new, turn, MOD_LSHIFT, EV_LEFTSHIFT)
+        self.mod_bit(old, new, turn, MOD_LALT, EV_LEFTALT)
+        self.mod_bit(old, new, turn, MOD_LGUI, EV_LEFTMETA)
+        self.mod_bit(old, new, turn, MOD_RCTRL, EV_RIGHTCTRL)
+        self.mod_bit(old, new, turn, MOD_RSHIFT, EV_RIGHTSHIFT)
+        self.mod_bit(old, new, turn, MOD_RALT, EV_RIGHTALT)
+        self.mod_bit(old, new, turn, MOD_RGUI, EV_RIGHTMETA)
 
-    fn mod_bit(self: @&KeyOut, old: u8, new: u8, bit: u8, code: u16)
-        let was: u8 = old & bit
-        let now: u8 = new & bit
-        if was != now
-            self.edge(code, now != 0)
+    fn mod_bit(self: @&KeyOut, old: u8, new: u8, turn: Turn, bit: u8, code: u16)
+        let was: bool = (old & bit) != 0
+        let now: bool = (new & bit) != 0
+        match turn
+            Turn.Press =>
+                if now and not was
+                    self.edge(code, true)
+            Turn.Release =>
+                if was and not now
+                    self.edge(code, false)
+
+    # Key `usage`'s edge, if it names an evdev key.
+    fn key_edge(self: @&KeyOut, usage: u8, down: bool)
+        let code: u16 = usage_evdev(usage)
+        if code != 0
+            self.edge(code, down)
 
     fn put(self: @&KeyOut, c: u8)
         if self.len < 32
@@ -277,6 +297,34 @@ impl KeyOut
                     if c != 0
                         self.put(c)
         self.len > before
+
+# The Linux evdev code of each keyboard usage from 0x00 to 0x65 (HID Usage
+# Tables page 0x07, as Linux's hid-input maps it); 0 names no key.
+const USAGE_EVDEV: [102]u16 = [
+    0, 0, 0, 0,                         # 0x00-0x03: no key, rollover, POST fail, undefined
+    30, 48, 46, 32, 18, 33, 34, 35,     # 0x04-0x0B: A-H
+    23, 36, 37, 38, 50, 49, 24, 25,     # 0x0C-0x13: I-P
+    16, 19, 31, 20, 22, 47, 17, 45,     # 0x14-0x1B: Q-X
+    21, 44, 2, 3, 4, 5, 6, 7,           # 0x1C-0x23: Y, Z, 1-6
+    8, 9, 10, 11, 28, 1, 14, 15,        # 0x24-0x2B: 7-0, Enter, Escape, Backspace, Tab
+    57, 12, 13, 26, 27, 43, 43, 39,     # 0x2C-0x33: Space - = [ ] \ non-US# ;
+    40, 41, 51, 52, 53, 58, 59, 60,     # 0x34-0x3B: ' ` , . / Caps Lock, F1, F2
+    61, 62, 63, 64, 65, 66, 67, 68,     # 0x3C-0x43: F3-F10
+    87, 88, 99, 70, 119, 110, 102, 104, # 0x44-0x4B: F11, F12, Print, Scroll, Pause, Insert, Home, Page Up
+    111, 107, 109, 106, 105, 108, 103, 69,  # 0x4C-0x53: Delete, End, Page Down, Right, Left, Down, Up, Num Lock
+    98, 55, 74, 78, 96, 79, 80, 81,     # 0x54-0x5B: keypad / * - + Enter 1 2 3
+    75, 76, 77, 71, 72, 73, 82, 83,     # 0x5C-0x63: keypad 4-9, 0, .
+    86, 127                             # 0x64-0x65: non-US backslash, Menu
+]
+
+# The Linux evdev code of keyboard usage `usage`, 0 for a usage that names
+# no key here. The modifiers are the report's byte 0, not usages: note_mods
+# codes them.
+pub fn usage_evdev(usage: u8) -> u16
+    let i: i64 = usage as i64
+    if i >= USAGE_EVDEV.len
+        return 0
+    USAGE_EVDEV[i]
 
 # A digit row key's shifted symbol, from 1 to 0; 0 for any other usage.
 fn digit_shifted(usage: u8) -> u8
@@ -383,14 +431,20 @@ impl HidKbd
         if report_rollover(cur)
             return out
         let old_mods: u8 = self.last.mods
+        out.note_mods(old_mods, cur.mods, Turn.Press)
+        for i in 0..HID_KEYS
+            let u: u8 = self.last.keys[i]
+            if u > USAGE_ROLLOVER and not report_has(@cur, u)
+                out.key_edge(u, false)
         for i in 0..HID_KEYS
             let u: u8 = cur.keys[i]
             if u > USAGE_ROLLOVER and not report_has(@self.last, u)
+                out.key_edge(u, true)
                 self.press(u, cur.mods, @&out)
         if self.repeat != 0 and not report_has(@cur, self.repeat)
             self.repeat = 0
         self.last = cur
-        out.note_mods(old_mods, cur.mods)
+        out.note_mods(old_mods, cur.mods, Turn.Release)
         out
 
     # One BSP tick: the held key's bytes when its repeat is due.
