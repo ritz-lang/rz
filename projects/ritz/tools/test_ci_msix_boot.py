@@ -235,6 +235,7 @@ while True:
     con.sendall(b"\r\n")
     if cmd == "exit":
         con.sendall(b"Goodbye!\r\n[init] Shell exited\r\n[exit] init exited with code 0, powering off\r\n"
+                    b"[keys] home keys wiped before poweroff: 0 held\r\n"
                     b"[fde] block keys wiped before poweroff: none installed\r\n")
         con.close()
         sys.exit(0)

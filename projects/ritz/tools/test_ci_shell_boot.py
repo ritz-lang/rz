@@ -101,6 +101,7 @@ while True:
         line = b""
         if window_kills:
             s.sendall(b"[init] Shell exited\r\n[exit] init exited with code 0, powering off\r\n"
+                      b"[keys] home keys wiped before poweroff: 0 held\r\n"
                       b"[fde] block keys wiped before poweroff: none installed\r\n")
             s.close()
             sys.exit(0)
@@ -293,15 +294,19 @@ TTY_PASSES = (
     "PASS: an 8192-byte paste into a busy reader arrives whole",
     "PASS: a 20000-byte paste: the queue keeps 16384",
 )
-# The kernel wipes the cipher keys on its way to ACPI poweroff.
-KEYS_WIPED = "[fde] block keys wiped before poweroff: none installed\r\n"
+# The kernel wipes the home keys and the cipher keys on its way to ACPI
+# poweroff.
+KEYS_WIPED = ("[keys] home keys wiped before poweroff: 0 held\r\n"
+              "[fde] block keys wiped before poweroff: none installed\r\n")
 EXIT = ("Goodbye!\r\n[init] Shell exited\r\n"
         "[exit] init exited with code 0, powering off\r\n" + KEYS_WIPED)
 # The kernel takes rzsh's exit as init's: no "[init] Shell exited".
 EXIT_AS_INIT = "Goodbye!\r\n[exit] init exited with code 0, powering off\r\n" + KEYS_WIPED
 # The kernel takes `reboot`, wipes the keys and only then resets.
 REBOOT_REQUESTED = "[syscall] reboot requested\r\n"
-REBOOT_KEYS_WIPED = "[fde] block keys wiped before reboot: none installed\r\n"
+REBOOT_HOME_KEYS_WIPED = "[keys] home keys wiped before reboot: 0 held\r\n"
+REBOOT_BLOCK_KEYS_WIPED = "[fde] block keys wiped before reboot: none installed\r\n"
+REBOOT_KEYS_WIPED = REBOOT_HOME_KEYS_WIPED + REBOOT_BLOCK_KEYS_WIPED
 REBOOT_RESET = "[reboot] resetting through the keyboard controller\r\n"
 REBOOT = REBOOT_REQUESTED + REBOOT_KEYS_WIPED + REBOOT_RESET
 
@@ -614,6 +619,7 @@ def test_poweroff_without_the_key_wipe_fails(tree):
 # per case, as the tools suite collects under a cap (test_tools_budget.py).
 BAD_REBOOTS = (
     ("no key wipe", REBOOT_REQUESTED + REBOOT_RESET),
+    ("no home-key wipe", REBOOT_REQUESTED + REBOOT_BLOCK_KEYS_WIPED + REBOOT_RESET),
     ("wiped after the reset", REBOOT_REQUESTED + REBOOT_RESET + REBOOT_KEYS_WIPED),
     ("powered off instead", REBOOT_REQUESTED + REBOOT_KEYS_WIPED
      + "[exit] init exited with code 0, powering off\r\n"),

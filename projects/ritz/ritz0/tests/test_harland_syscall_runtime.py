@@ -162,10 +162,11 @@ AREAS = {
                  "sys_block_header_read_handler"],
     "prof": ["sys_prof_start_handler", "sys_prof_stop_handler", "sys_prof_drain_handler"],
     # JobCreate, JobKill and JobList (245-247): the JOB capability's calls;
-    # ProcessAncestry (0x20F): a pid's parents within the caller's session.
+    # ProcessAncestry (0x20F): a pid's parents within the caller's session;
+    # HomeKeyLoad (0xB14): a home dataset's key, held while a job lives.
     "job": [
         "sys_job_create_handler", "sys_job_kill_handler", "sys_job_list_handler",
-        "sys_process_ancestry_handler",
+        "sys_process_ancestry_handler", "sys_home_key_load_handler",
     ],
 }
 
@@ -365,8 +366,8 @@ def test_table_registers_handlers_imported_from_their_area():
     # header copies); 132 with QueueGrant (0x80B, a queue pair lent to a
     # QUEUE holder); 133 with TraceRead (0xB13, one process's syscall
     # events); 134 with PanicTest (0xF05, the boot-suite runner's crash
-    # suite).
-    assert len(regs) == 134, regs
+    # suite); 135 with HomeKeyLoad (0xB14, a home key held for a job).
+    assert len(regs) == 135, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:
