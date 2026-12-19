@@ -267,7 +267,11 @@ change the compiler, and `toolchain-build.sh` builds that commit's ritz1 with
 ritz0 (`scripts/base-seed.sh`, once per base, cached in
 `~/.cache/rz-base-seed/<key>`, apart from the published toolchains) and
 seeds from it. A base that does not build fails the gate; there is no
-fallback to ritz0.
+fallback to ritz0. No other checkout can resolve that seed by its key, so
+the build keeps it: `make pin-seed` copies it into `ritz1/build/seed/`, and
+a later `make` given no `SEED` (a gate job handed the build, rz rebuilding a
+copy of it) compiles with it. ritz0 objects would not link against the
+seed's, which name globals differently. An explicit `SEED` drops the pin.
 
 **The release cross-check.** A tag's `release` tier runs
 `projects/ritz/scripts/seed-cross-check.sh`: it builds both the ritz0-seeded

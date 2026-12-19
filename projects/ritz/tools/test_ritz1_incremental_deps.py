@@ -233,46 +233,67 @@ def test_ritz0_change_rebuilds_every_module(tree: Path) -> None:
     assert _make(tree) == []
 
 
-def _seed_as_handed_off(tree: Path) -> Path:
-    """Make `tree`'s build look like the toolchain job's hand-off seeded
-    into another job (tools/toolchain_gate.py seed_build_tree): built under
-    a seed this job's make would not pick, every file dated to the one
-    seeding instant, and the ritz1.seeded marker beside them."""
-    build = tree / "ritz1" / "build"
-    (build / "seed.stamp").write_text("seed 73a0cd5b7cf90a5b\n")
-    (build / "ritz0.hash").unlink(missing_ok=True)
-    (build / "ritz1.seeded").write_text("digest\n")
-    now = time.time() - 60
-    for f in build.rglob("*"):
-        if f.is_file() and not f.is_symlink():
-            os.utime(f, (now, now))
-    return build
+def _seeded_make(tree: Path, *extra: str) -> subprocess.CompletedProcess:
+    """`make -C ritz1 <extra>` with the fakes and FAKE_SEED as the compiler
+    seed-compiler.sh resolves any key to (its RZ_SEED_COMPILER source)."""
+    return subprocess.run(
+        ["make", "-C", str(tree / "ritz1"), *extra,
+         f"RITZ0={tree / 'fake_ritz0.sh'}", f"CAS_OBJ={tree / 'fake_cas_obj.sh'}",
+         f"RITZ0_ID=cat {tree / 'fake_ritz0.id'}",
+         f"SEED_COMPILER_SH={tree / 'fake_seed' / 'resolve.sh'}"],
+        capture_output=True, text=True,
+        env={**os.environ, "RZ_SEED_COMPILER": str(tree / "fake_seed" / "ritz1"),
+             "FAKE_SEED_LOG": str(tree / "seeded.log")})
+
+
+def _seeded(tree: Path) -> list[str]:
+    """The sources the seed compiled since the last call."""
+    log = tree / "seeded.log"
+    names = sorted(log.read_text().split()) if log.exists() else []
+    log.unlink(missing_ok=True)
+    return names
 
 
 @pytest.mark.integration
-def test_a_seeded_build_made_under_another_seed_is_adopted(tree: Path) -> None:
+def test_a_base_seeded_build_keeps_its_seed(tree: Path) -> None:
     # A gate with nothing published builds ritz1 seeded from its base's
-    # ritz1 (toolchain-build.sh); every other job's make picks its own seed.
-    # Their stamps differed, so each job rebuilt the compiler it was handed
-    # (the compiler-build guard failed five jobs of a train).  `adopt-seeded`, which
-    # toolchain-handoff.sh seed runs, makes the hand-off current here.
-    control = tree.parent / "control"
-    shutil.copytree(tree, control, symlinks=True)
-    _seed_as_handed_off(control)
-    assert "main.ritz" in _make(control), "the stamps no longer differ: the test proves nothing"
-    build = _seed_as_handed_off(tree)
-    proc = subprocess.run(
-        ["make", "-C", str(tree / "ritz1"), "adopt-seeded",
-         f"RITZ0_ID=cat {tree / 'fake_ritz0.id'}"],
-        capture_output=True, text=True)
+    # ritz1 (toolchain-build.sh), which no other job's make can resolve.
+    # A job's make chose ritz0 instead: it rebuilt the compiler it was
+    # handed, and a partial rebuild linked ritz0 objects against the seed's,
+    # whose global symbols are named differently (an undefined
+    # g_compile_arena).  The build pins its seed, so every later make in
+    # the tree, or in a copy of it, compiles with that one.
+    seed = tree / "fake_seed" / "ritz1"
+    seed.parent.mkdir()
+    seed.write_text(FAKE_RITZ0.replace(
+        '"$(dirname "$0")/compiled.log"', '"${FAKE_SEED_LOG:?}"'))
+    seed.chmod(0o755)
+    resolve = seed.parent / "resolve.sh"
+    resolve.write_text('#!/bin/sh\nprintf "%s\\n" "$RZ_SEED_COMPILER"\n')
+    resolve.chmod(0o755)
+    for args in (("ritz1_bootstrap", "SEED=0123abcd"), ("pin-seed", "SEED=0123abcd")):
+        proc = _seeded_make(tree, *args)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "main.ritz" in _seeded(tree)
+    shutil.rmtree(seed.parent)  # the pin is all a job has
+    job = tree.parent / "job"
+    shutil.copytree(tree, job, symlinks=True)
+    (job / "compiled.log").unlink(missing_ok=True)
+    proc = _seeded_make(job, "ritz1_bootstrap")
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert _make(tree) == []
-    # Only a seeded build: elsewhere adopting would hide a real seed change.
-    (build / "ritz1.seeded").unlink()
-    proc = subprocess.run(["make", "-C", str(tree / "ritz1"), "adopt-seeded",
-                           f"RITZ0_ID=cat {tree / 'fake_ritz0.id'}"],
-                          capture_output=True, text=True)
-    assert proc.returncode != 0 and "not a seeded build" in proc.stderr, proc.stderr
+    assert "Seeded compiling" not in proc.stdout and "Compiling" not in proc.stdout, proc.stdout
+    (job / "ritz1" / "src" / "no_effect.ritz").touch()
+    proc = _seeded_make(job, "ritz1_bootstrap")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "no_effect.ritz" in _seeded(job)
+    assert not (job / "compiled.log").exists(), "ritz0 compiled into a seeded build"
+    # An explicit SEED is a real change of seed: it drops the pin and rebuilds.
+    proc = _make_proc(job, "SEED=ritz0")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "main.ritz" in (job / "compiled.log").read_text().split()
+    assert not (job / "ritz1" / "build" / "seed").exists()
+    _make(job)
+    assert _seeded(job) == [], "a dropped pin came back"
 
 
 @pytest.mark.integration

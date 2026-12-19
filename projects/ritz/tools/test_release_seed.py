@@ -397,7 +397,7 @@ def test_toolchain_build_seeds_a_release_tree_from_its_release(tmp_path):
 FAKE_MAKE = """#!/bin/bash
 printf '%s|%s\\n' "$*" "${RZ_SEED_COMPILER:-}" >> "$FAKE_MAKE_LOG"
 [[ -n "${FAKE_MAKE_FAIL:-}" && "$*" == *SEED=ritz0* ]] && exit 7
-echo "=== Linking self-hosted ritz1 ==="
+[[ "$*" == *ritz1-bootstrap* ]] && echo "=== Linking self-hosted ritz1 ==="
 if [[ "$1" == -C && "$2" == "$TMPDIR"/* && "$*" == *SEED=ritz0* ]]; then
     mkdir -p "$2/ritz1/build"
     printf 'base ritz1\\n' > "$2/ritz1/build/ritz1"
@@ -465,10 +465,12 @@ def test_toolchain_build_seeds_from_the_base_when_nothing_is_published(tmp_path)
     key = _base_key()
     compiler = tmp_path / "base-seeds" / key / "ritz1"
     assert compiler.read_text() == "base ritz1\n"
-    assert len(calls) == 2, calls
+    assert len(calls) == 3, calls
     base_args, _ = calls[0].split("|")
     assert base_args.endswith("/projects/ritz ritz1-bootstrap SEED=ritz0")
     assert calls[1] == f"-C projects/ritz ritz1-bootstrap SEED={key}|{compiler}"
+    # No other checkout resolves a base seed: the build keeps it.
+    assert calls[2] == f"-s -C projects/ritz/ritz1 pin-seed SEED={key}|{compiler}"
     assert f"seed {key}" in result.stdout
     worktrees = subprocess.run(["git", "worktree", "list"], capture_output=True,
                                text=True, cwd=RITZ_DIR).stdout
@@ -491,7 +493,8 @@ def test_toolchain_build_reuses_a_built_base_seed(tmp_path):
     result, calls = _toolchain_build(tmp_path, RZ_TOOLCHAIN_SEED_BASE="HEAD")
     assert result.returncode == 0, result.stderr
     assert [c.split("|")[0] for c in calls] == [
-        f"-C projects/ritz ritz1-bootstrap SEED={_base_key()}"]
+        f"-C projects/ritz ritz1-bootstrap SEED={_base_key()}",
+        f"-s -C projects/ritz/ritz1 pin-seed SEED={_base_key()}"]
 
 
 def test_toolchain_build_prefers_a_published_seed_to_the_base(tmp_path):
