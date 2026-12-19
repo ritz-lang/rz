@@ -15,8 +15,7 @@ import ritzlib.net { UnixPair, unix_socketpair }
 import ritzlib.result
 import ritzlib.errno
 import ritzlib.span
-import ritzlib.mapping
-import ritzlib.file_mapping { mmap_shared }
+import ritzlib.file_mapping { MappedFile, map_shared }
 
 # Import our library
 import zeus.zeus_client
@@ -78,13 +77,13 @@ fn test_zeus_client_init_destroy() -> i32
 # ============================================================================
 
 [[test]]
-fn test_worker_handle_init() -> i32
-    var handle: WorkerHandle
-    worker_handle_init(@handle)
+fn test_worker_handle_new_is_unattached() -> i32
+    let handle: WorkerHandle = worker_handle_new()
 
     assert handle.slot_idx == -1
     assert handle.shm_fd.raw() == -1
-    assert handle.shm.len == 0
+    assert not handle.is_attached()
+    assert handle.bytes().len == 0
 
     return 0
 
@@ -126,19 +125,19 @@ fn test_client_can_use_attached_shm() -> i32
     var shm_cfg: ShmConfig
     shm_config_default(@shm_cfg)
 
-    var region: ShmRegion
-    let result: i32 = shm_create(@region, @shm_cfg)
-    if result != 0
-        prints("FAIL: shm_create failed\n")
-        return 1
+    var region: ShmRegion = match shm_create(@shm_cfg)
+        Ok(r) => r
+        Err(_) =>
+            prints("FAIL: shm_create failed\n")
+            return 1
 
     # Simulate client attaching (normally via received fd)
-    var client_region: ShmRegion
-    let attach_result: i32 = shm_attach(@client_region, region.fd, region.mem.len)
-    if attach_result != 0
-        prints("FAIL: shm_attach failed\n")
-        shm_destroy(@region)
-        return 1
+    let client_region: ShmRegion = match shm_attach(region.fd, region.len())
+        Ok(r) => r
+        Err(_) =>
+            prints("FAIL: shm_attach failed\n")
+            shm_destroy(@&region)
+            return 1
 
     # Client can access control block
     let cb: *ControlBlock = shm_get_control_block(@client_region)
@@ -159,12 +158,10 @@ fn test_client_can_use_attached_shm() -> i32
     # Verify request is readable
     if control_block_req_empty(cb) != 0
         prints("FAIL: request ring should not be empty\n")
-        shm_detach(@client_region)
-        shm_destroy(@region)
+        shm_destroy(@&region)
         return 1
 
-    shm_detach(@client_region)
-    shm_destroy(@region)
+    shm_destroy(@&region)
     return 0
 
 # ============================================================================
@@ -245,22 +242,23 @@ fn test_scm_rights_send_recv_fd() -> i32
     var shm_cfg: ShmConfig
     shm_config_default(@shm_cfg)
 
-    var region: ShmRegion
-    let create_result: i32 = shm_create(@region, @shm_cfg)
-    if create_result < 0
-        prints("FAIL: shm_create failed\n")
-        end0.close()
-        end1.close()
-        return 1
+    var region: ShmRegion = match shm_create(@shm_cfg)
+        Ok(r) => r
+        Err(_) =>
+            prints("FAIL: shm_create failed\n")
+            end0.close()
+            end1.close()
+            return 1
 
     # Write magic byte to the shm region
-    region.mem[0] = 0x42  # Magic byte
+    var sent_data: Span<u8> = region.bytes()
+    sent_data[0] = 0x42  # Magic byte
 
     # Send the fd via SCM_RIGHTS
     let send_result: i32 = scm_rights_send_fd(end0.raw(), region.fd)
     if send_result < 0
         prints("FAIL: scm_rights_send_fd failed\n")
-        shm_destroy(@region)
+        shm_destroy(@&region)
         end0.close()
         end1.close()
         return 1
@@ -270,7 +268,7 @@ fn test_scm_rights_send_recv_fd() -> i32
     let recv_result: i32 = scm_rights_recv_fd(end1.raw(), @received_fd)
     if recv_result < 0
         prints("FAIL: scm_rights_recv_fd failed\n")
-        shm_destroy(@region)
+        shm_destroy(@&region)
         end0.close()
         end1.close()
         return 1
@@ -278,37 +276,35 @@ fn test_scm_rights_send_recv_fd() -> i32
     # Verify we got a valid fd
     if received_fd < 0
         prints("FAIL: received_fd is invalid\n")
-        shm_destroy(@region)
+        shm_destroy(@&region)
         end0.close()
         end1.close()
         return 1
     var received: Fd = fd_adopt(received_fd)
 
     # Map the received fd and check the magic byte
-    var recv_data: Span<u8> = span_empty<u8>()
-    match mmap_shared(@received, region.mem.len)
-        Ok(m) => recv_data = m
+    let recv_map: MappedFile = match map_shared(@received, region.len())
+        Ok(m) => m
         Err(_) =>
             prints("FAIL: mmap of received fd failed\n")
             received.close()
-            shm_destroy(@region)
+            shm_destroy(@&region)
             end0.close()
             end1.close()
             return 1
 
-    let magic: u8 = recv_data[0]
-    munmap(recv_data)
+    let magic: u8 = recv_map.bytes().get(0)
     if magic != 0x42
         prints("FAIL: magic byte mismatch\n")
         received.close()
-        shm_destroy(@region)
+        shm_destroy(@&region)
         end0.close()
         end1.close()
         return 1
 
     # Cleanup
     received.close()
-    shm_destroy(@region)
+    shm_destroy(@&region)
     end0.close()
     end1.close()
     return 0

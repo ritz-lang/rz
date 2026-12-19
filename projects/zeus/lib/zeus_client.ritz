@@ -24,8 +24,8 @@ import ritzlib.fd { Fd, fd_adopt, fd_borrow }
 import ritzlib.span
 import ritzlib.strview
 import ritzlib.gvec
-import ritzlib.mapping
-import ritzlib.file_mapping { mmap_shared }
+import ritzlib.option
+import ritzlib.file_mapping { MappedFile, map_shared }
 import ritzlib.result
 import ritzlib.errno
 import ritzlib.net { unix_connect, unix_recv_fd, unix_send_fd }
@@ -94,23 +94,31 @@ pub fn zeus_client_config_init(cfg: *ZeusClientConfig, max_workers: i32, connect
 pub struct WorkerHandle
     slot_idx: i32               # Slot index from daemon
     shm_fd: Fd                  # Shared memory fd (received via SCM_RIGHTS)
-    shm: Span<u8>               # The mapped region (empty until attached)
-    attached: i32               # 1 if attached to shm, 0 otherwise
+    shm: Option<MappedFile>     # The mapped region; None until attached
 
-pub fn worker_handle_init(handle: *WorkerHandle)
-    handle.slot_idx = -1
-    handle.shm_fd = fd_adopt(-1)
-    handle.shm = span_empty<u8>()
-    handle.attached = 0
+impl WorkerHandle
+    # The mapped region (empty until attached): a view that must not outlive
+    # the handle's mapping.
+    pub fn bytes(self: @WorkerHandle) -> Span<u8>
+        match @self.shm
+            Some(m) => m.bytes()
+            None => span_empty<u8>()
 
-pub fn worker_handle_destroy(handle: *WorkerHandle)
-    if handle.attached != 0 && handle.shm.len > 0
-        munmap(handle.shm)
-        handle.shm = span_empty<u8>()
-        handle.attached = 0
+    # Whether the handle has mapped its worker's region.
+    pub fn is_attached(self: @WorkerHandle) -> bool
+        match @self.shm
+            Some(_) => true
+            None => false
 
+# A handle with no worker: no slot, no fd, nothing mapped.
+pub fn worker_handle_new() -> WorkerHandle
+    let handle: WorkerHandle = WorkerHandle { slot_idx: -1, shm_fd: fd_adopt(-1), shm: None }
+    handle
+
+# Unmap the handle's region, close its fd and leave it with no worker.
+pub fn worker_handle_destroy(handle: @&WorkerHandle)
+    handle.shm = None
     handle.shm_fd.close()
-
     handle.slot_idx = -1
 
 # ============================================================================
@@ -147,16 +155,14 @@ pub fn zeus_client_init(client: *ZeusClient, cfg: *ZeusClientConfig) -> i32
     client.next_request_id = 1
     client.next_dispatch_idx = 0
 
-    # Allocate worker handles (zeroed, then each initialized)
-    client.workers = vec_zeroed<WorkerHandle>(cfg.max_workers as i64)
+    client.workers = vec_with_cap<WorkerHandle>(cfg.max_workers as i64)
+    var i: i32 = 0
+    while i < cfg.max_workers
+        client.workers.push(worker_handle_new())
+        i = i + 1
     if client.workers.len() != cfg.max_workers as i64
         client.max_workers = 0
         return -1
-
-    var i: i32 = 0
-    while i < cfg.max_workers
-        worker_handle_init(client.workers.get_ptr(i as i64))
-        i = i + 1
 
     return 0
 
@@ -164,7 +170,7 @@ pub fn zeus_client_destroy(client: *ZeusClient)
     # Destroy all worker handles
     var i: i32 = 0
     while i < client.max_workers
-        worker_handle_destroy(client.workers.get_ptr(i as i64))
+        worker_handle_destroy(@&client.workers[i as i64])
         i = i + 1
 
     # Free worker handle array
@@ -375,15 +381,14 @@ pub fn zeus_client_recv_worker(client: *ZeusClient) -> i32
         let handle: *WorkerHandle = client.workers.get_ptr(i as i64)
         if handle.slot_idx < 0
             # Attach to shm
-            match mmap_shared(@shm, msg.shm_size)
-                Ok(m) => handle.shm = m
+            match map_shared(@shm, msg.shm_size)
+                Ok(m) => handle.shm = Some(m)
                 Err(_) =>
                     shm.close()
                     return -1
 
             handle.slot_idx = msg.worker_idx
             handle.shm_fd = shm
-            handle.attached = 1
 
             client.worker_count = client.worker_count + 1
             return i
@@ -419,7 +424,7 @@ pub fn zeus_client_select_worker(client: *ZeusClient) -> i32
         client.next_dispatch_idx = (client.next_dispatch_idx + 1) % client.max_workers
 
         let handle: *WorkerHandle = client.workers.get_ptr(idx as i64)
-        if handle.slot_idx >= 0 && handle.attached != 0
+        if handle.slot_idx >= 0 && handle.is_attached()
             return idx
 
         attempts = attempts + 1
@@ -457,23 +462,24 @@ fn calculate_arena_offset(cb: *ControlBlock) -> i64
 
 # Get control block for a worker
 pub fn worker_handle_get_control_block(handle: *WorkerHandle) -> *ControlBlock
-    if handle.shm.len == 0
+    let shm: Span<u8> = handle.bytes()
+    if shm.len == 0
         return null
-    return handle.shm.as_ptr() as *ControlBlock
+    return shm.as_ptr() as *ControlBlock
 
 # Get request ring for a worker
 pub fn worker_handle_get_request_ring(handle: *WorkerHandle) -> *RequestSlot
     let cb: *ControlBlock = worker_handle_get_control_block(handle)
     if cb == null
         return null
-    return handle.shm.get_ptr(calculate_req_ring_offset(cb)) as *RequestSlot
+    return handle.bytes().get_ptr(calculate_req_ring_offset(cb)) as *RequestSlot
 
 # Get response ring for a worker
 pub fn worker_handle_get_response_ring(handle: *WorkerHandle) -> *ResponseSlot
     let cb: *ControlBlock = worker_handle_get_control_block(handle)
     if cb == null
         return null
-    return handle.shm.get_ptr(calculate_resp_ring_offset(cb)) as *ResponseSlot
+    return handle.bytes().get_ptr(calculate_resp_ring_offset(cb)) as *ResponseSlot
 
 # Get arena for a worker
 pub fn worker_handle_get_arena(handle: *WorkerHandle, arena: *DataArena)
@@ -485,7 +491,7 @@ fn worker_handle_arena_bytes(handle: *WorkerHandle) -> Span<u8>
     let cb: *ControlBlock = worker_handle_get_control_block(handle)
     if cb == null
         return span_empty<u8>()
-    handle.shm.from(calculate_arena_offset(cb))
+    handle.bytes().from(calculate_arena_offset(cb))
 
 
 # Get the slot index that the next call to `zeus_client_submit_request`
@@ -585,7 +591,7 @@ pub fn zeus_client_wait_response(client: *ZeusClient, worker_idx: i32, resp: *Re
     let handle: *WorkerHandle = zeus_client_get_worker(client, worker_idx)
     if handle == null
         return -1
-    if handle.attached == 0
+    if not handle.is_attached()
         return -1
 
     let cb: *ControlBlock = worker_handle_get_control_block(handle)
@@ -604,7 +610,7 @@ pub fn zeus_client_poll_response(client: *ZeusClient, resp: *ResponseSlot, worke
     var i: i32 = 0
     while i < client.max_workers
         let handle: *WorkerHandle = client.workers.get_ptr(i as i64)
-        if handle.slot_idx >= 0 && handle.attached != 0
+        if handle.slot_idx >= 0 && handle.is_attached()
             let cb: *ControlBlock = worker_handle_get_control_block(handle)
             if cb != null && control_block_resp_empty(cb) == 0
                 # Found a response

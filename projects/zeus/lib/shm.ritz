@@ -11,8 +11,8 @@
 
 import ritzlib.fd { Fd, fd_adopt, fd_borrow, memfd_create }
 import ritzlib.span
-import ritzlib.mapping
-import ritzlib.file_mapping { mmap_shared }
+import ritzlib.option
+import ritzlib.file_mapping { MappedFile, map_shared }
 import ritzlib.result
 import ritzlib.errno
 import zeus.control
@@ -79,7 +79,7 @@ pub fn shm_calculate_size(cfg: *ShmConfig) -> i64
 # ============================================================================
 
 pub struct ShmRegion
-    mem: Span<u8>         # The mapped region (owned: shm_destroy/detach unmap it)
+    mapping: Option<MappedFile>   # The mapped region; None once destroyed
     fd: i32               # File descriptor (memfd)
     config: ShmConfig     # Configuration used to create this region
 
@@ -88,114 +88,111 @@ pub struct ShmRegion
     resp_ring_offset: i64
     arena_offset: i64
 
+impl ShmRegion
+    # The mapped bytes (empty once destroyed): a view that must not outlive
+    # the region.
+    pub fn bytes(self: @ShmRegion) -> Span<u8>
+        match @self.mapping
+            Some(m) => m.bytes()
+            None => span_empty<u8>()
+
+    # How many bytes are mapped (0 once destroyed).
+    pub fn len(self: @ShmRegion) -> i64
+        self.bytes().len
+
 # ============================================================================
 # Public API
 # ============================================================================
 
-# Create a new shared memory region (Valet side)
-# Returns 0 on success, negative error code on failure
-pub fn shm_create(region: *ShmRegion, cfg: *ShmConfig) -> i32
-    # Calculate sizes
+# The byte offsets of the request ring, the response ring and the arena in a
+# region whose rings hold `ring_capacity` slots each.
+struct ShmLayout
+    req_ring_offset: i64
+    resp_ring_offset: i64
+    arena_offset: i64
+
+fn shm_layout(ring_capacity: i64) -> ShmLayout
     let page_size: i64 = 4096
     let cb_size: i64 = ((control_block_size() + page_size - 1) / page_size) * page_size
-    let req_ring_size: i64 = ((cfg.ring_capacity * request_slot_size() + page_size - 1) / page_size) * page_size
-    let resp_ring_size: i64 = ((cfg.ring_capacity * response_slot_size() + page_size - 1) / page_size) * page_size
+    let req_ring_size: i64 = ((ring_capacity * request_slot_size() + page_size - 1) / page_size) * page_size
+    let resp_ring_size: i64 = ((ring_capacity * response_slot_size() + page_size - 1) / page_size) * page_size
+    ShmLayout { req_ring_offset: cb_size, resp_ring_offset: cb_size + req_ring_size, arena_offset: cb_size + req_ring_size + resp_ring_size }
+
+# Create a new shared memory region (Valet side): a memfd sized for `cfg`,
+# mapped, with its control block initialized and its rings zeroed. The
+# region owns the memfd; shm_destroy closes it. Err is the memfd, truncate or
+# mmap error.
+pub fn shm_create(cfg: @ShmConfig) -> Result<ShmRegion, Errno>
+    let page_size: i64 = 4096
+    let layout: ShmLayout = shm_layout(cfg.ring_capacity)
     let arena_size: i64 = ((cfg.arena_size + page_size - 1) / page_size) * page_size
+    let total_size: i64 = layout.arena_offset + arena_size
 
-    let total_size: i64 = cb_size + req_ring_size + resp_ring_size + arena_size
-
-    # Create memfd. A refusal is the errno, negative, as this function returns.
-    var memfd: Fd = match memfd_create("zeus_shm", MFD_CLOEXEC)
-        Ok(f) => f
-        Err(e) => return -e.code()
-
-    # Set size
+    var memfd: Fd = memfd_create("zeus_shm", MFD_CLOEXEC)?
     match memfd.truncate(total_size)
         Ok(_) => pass
         Err(e) =>
             memfd.close()
-            return -e.code()
+            return Err(e)
 
-    # Map the memory
-    match mmap_shared(@memfd, total_size)
-        Ok(m) => region.mem = m
-        Err(_) =>
+    let mapped: MappedFile = match map_shared(@memfd, total_size)
+        Ok(m) => m
+        Err(e) =>
             memfd.close()
-            return -1
+            return Err(e)
 
-    # Store region info
-    region.fd = memfd.raw()
-    region.config.ring_capacity = cfg.ring_capacity
-    region.config.arena_size = cfg.arena_size
+    let region: ShmRegion = ShmRegion {
+        mapping: Some(mapped),
+        fd: memfd.raw(),
+        config: ShmConfig { ring_capacity: cfg.ring_capacity, arena_size: cfg.arena_size },
+        req_ring_offset: layout.req_ring_offset,
+        resp_ring_offset: layout.resp_ring_offset,
+        arena_offset: layout.arena_offset
+    }
 
-    # Calculate offsets
-    region.req_ring_offset = cb_size
-    region.resp_ring_offset = cb_size + req_ring_size
-    region.arena_offset = cb_size + req_ring_size + resp_ring_size
-
-    # Initialize control block
-    let cb: *ControlBlock = shm_get_control_block(region)
+    let cb: *ControlBlock = shm_get_control_block(@region)
     control_block_init(cb)
     cb.ring_capacity = cfg.ring_capacity
     cb.ring_mask = cfg.ring_capacity - 1
 
-    # Zero out ring buffers
-    var rings: Span<u8> = region.mem[region.req_ring_offset..region.arena_offset]
+    let mem: Span<u8> = region.bytes()
+    var rings: Span<u8> = mem[region.req_ring_offset..region.arena_offset]
     rings.zero()
 
-    return 0
+    Ok(region)
 
-# Attach to an existing shared memory region (Worker side)
-# Takes fd received from Valet
-pub fn shm_attach(region: *ShmRegion, fd: i32, size: i64) -> i32
-    # Map the shared memory
+# Attach to an existing shared memory region (Worker side): map `size`
+# bytes of the memfd `fd` received from Valet, which the region does not
+# own. Err is the mmap error, or Inval when `size` is too small for the
+# layout the control block describes.
+pub fn shm_attach(fd: i32, size: i64) -> Result<ShmRegion, Errno>
     let memfd: Fd = fd_borrow(fd)
-    match mmap_shared(@memfd, size)
-        Ok(m) => region.mem = m
-        Err(_) => return -1
+    let mapped: MappedFile = map_shared(@memfd, size)?
+    let cb: *ControlBlock = mapped.bytes().as_ptr() as *ControlBlock
+    let ring_capacity: i64 = cb.ring_capacity
+    let layout: ShmLayout = shm_layout(ring_capacity)
+    let arena_size: i64 = size - layout.arena_offset
+    if arena_size < 0
+        return Err(Errno.Inval)
 
-    # Read config from control block
-    let cb: *ControlBlock = shm_get_control_block(region)
+    let region: ShmRegion = ShmRegion {
+        mapping: Some(mapped),
+        fd: fd,
+        config: ShmConfig { ring_capacity: ring_capacity, arena_size: arena_size },
+        req_ring_offset: layout.req_ring_offset,
+        resp_ring_offset: layout.resp_ring_offset,
+        arena_offset: layout.arena_offset
+    }
+    Ok(region)
 
-    region.fd = fd
-    region.config.ring_capacity = cb.ring_capacity
-    region.config.arena_size = 0  # Will calculate from offsets
-
-    # Calculate offsets (must match shm_create layout)
-    let page_size: i64 = 4096
-    let cb_size: i64 = ((control_block_size() + page_size - 1) / page_size) * page_size
-    let req_ring_size: i64 = ((cb.ring_capacity * request_slot_size() + page_size - 1) / page_size) * page_size
-    let resp_ring_size: i64 = ((cb.ring_capacity * response_slot_size() + page_size - 1) / page_size) * page_size
-
-    region.req_ring_offset = cb_size
-    region.resp_ring_offset = cb_size + req_ring_size
-    region.arena_offset = cb_size + req_ring_size + resp_ring_size
-    region.config.arena_size = size - region.arena_offset
-    if region.config.arena_size < 0
-        # Too small for the layout the control block describes
-        shm_detach(region)
-        return -1
-
-    return 0
-
-# Destroy a shared memory region (Valet side - owns the fd)
-pub fn shm_destroy(region: *ShmRegion)
-    shm_unmap(region)
+# Destroy a shared memory region (Valet side - owns the fd): unmap it and
+# close the memfd.
+pub fn shm_destroy(region: @&ShmRegion)
+    region.mapping = None
     # region.fd stays an i32: shm_attach stores a number it does not own
     var memfd: Fd = fd_adopt(region.fd)
     memfd.close()
     region.fd = -1
-
-# Detach from a shared memory region (Worker side - doesn't own fd)
-pub fn shm_detach(region: *ShmRegion)
-    shm_unmap(region)
-    # Don't close fd - we don't own it
-
-# Unmap the region's mapping (once: it is left empty)
-fn shm_unmap(region: *ShmRegion)
-    if region.mem.len > 0
-        munmap(region.mem)
-    region.mem = span_empty<u8>()
 
 # ============================================================================
 # Accessors
@@ -203,15 +200,15 @@ fn shm_unmap(region: *ShmRegion)
 
 # Get pointer to control block
 pub fn shm_get_control_block(region: *ShmRegion) -> *ControlBlock
-    return region.mem.as_ptr() as *ControlBlock
+    return region.bytes().as_ptr() as *ControlBlock
 
 # Get pointer to request ring (array of RequestSlot)
 pub fn shm_get_request_ring(region: *ShmRegion) -> *RequestSlot
-    return region.mem.get_ptr(region.req_ring_offset) as *RequestSlot
+    return region.bytes().get_ptr(region.req_ring_offset) as *RequestSlot
 
 # Get pointer to response ring (array of ResponseSlot)
 pub fn shm_get_response_ring(region: *ShmRegion) -> *ResponseSlot
-    return region.mem.get_ptr(region.resp_ring_offset) as *ResponseSlot
+    return region.bytes().get_ptr(region.resp_ring_offset) as *ResponseSlot
 
 # Initialize a DataArena pointing to the arena region
 pub fn shm_get_arena(region: *ShmRegion, arena: *DataArena)
@@ -219,7 +216,7 @@ pub fn shm_get_arena(region: *ShmRegion, arena: *DataArena)
 
 # The whole data arena region of the mapping
 pub fn shm_arena_bytes(region: *ShmRegion) -> Span<u8>
-    region.mem.slice(region.arena_offset, region.arena_offset + region.config.arena_size)
+    region.bytes().slice(region.arena_offset, region.arena_offset + region.config.arena_size)
 
 # Compute the per-slot arena partition size.
 #

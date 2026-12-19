@@ -29,6 +29,8 @@ import ritzlib.fd
 import ritzlib.span
 import ritzlib.process { fork, ForkResult, process_id }
 import ritzlib.mapping
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ptr { ptr_read }
 
 import request
 import response
@@ -914,46 +916,79 @@ const BIGBUF_SEND: i32 = 3     # sending `len` bytes, `pos` already sent
 # max_request_size is 0 (unlimited).
 pub const VALET_MAX_BUFFERED: i64 = 16777216
 
+# One request and one response buffer per task slot (valet_task_slot_idx).
+const BIGBUF_SLOTS: i64 = 256
+
 pub struct BigBuf
-    mem: Span<u8>       # the mapping (mmap_anon), empty when none; len is its capacity
+    mem: Option<Mapping>    # the buffer, while one is held; its len is the capacity
     len: i64
     pos: i64
     need: i64
     mode: i32
     _pad: i32
 
-var g_bigbufs: [256]BigBuf
-var g_sendbufs: [256]BigBuf
+impl BigBuf
+    # The mapped bytes, empty when none is held.
+    fn bytes(self: @BigBuf) -> Span<u8>
+        match @self.mem
+            Some(m) => m.bytes()
+            None => span_empty<u8>()
+
+    # Hold `mem` in `mode` for `need` bytes, unmapping what was held before.
+    fn hold(self: @&BigBuf, mem: Mapping, need: i64, mode: i32)
+        self.mem = Some(mem)
+        self.len = 0
+        self.pos = 0
+        self.need = need
+        self.mode = mode
+
+    # Unmap the buffer, if any, and hold nothing.
+    fn clear(self: @&BigBuf)
+        self.mem = None
+        self.len = 0
+        self.pos = 0
+        self.need = 0
+        self.mode = BIGBUF_NONE
+
+# The slots' buffers, allocated on first use and kept for the process.
+var g_bigbufs: *Vec<BigBuf> = null
+var g_sendbufs: *Vec<BigBuf> = null
 var g_bigbuf_active: i32 = 0
+
+# BIGBUF_SLOTS empty buffers; fewer if memory runs out.
+fn bigbuf_table() -> Vec<BigBuf>
+    var t = vec_new<BigBuf>()
+    for _i in 0..BIGBUF_SLOTS
+        if not t.push(BigBuf { mem: None, len: 0, pos: 0, need: 0, mode: BIGBUF_NONE, _pad: 0 })
+            break
+    t
+
+# Slot `idx` of `table`, or null when the table is short of it.
+fn bigbuf_slot(table: *Vec<BigBuf>, idx: i32) -> *BigBuf
+    if idx < 0 or idx as i64 >= table.len()
+        return null
+    table.get_ptr(idx as i64)
 
 
 # The task's request buffer (BIGBUF_RECV / BIGBUF_PARSED).
 fn bigbuf_for(task: @&Task) -> *BigBuf
-    let idx: i32 = valet_task_slot_idx(task)
-    if idx < 0
-        return null
-    return @g_bigbufs[idx]
+    if g_bigbufs == null
+        g_bigbufs = heap bigbuf_table()
+    bigbuf_slot(g_bigbufs, valet_task_slot_idx(task))
 
 
 # The task's response buffer (BIGBUF_SEND).
 fn sendbuf_for(task: @&Task) -> *BigBuf
-    let idx: i32 = valet_task_slot_idx(task)
-    if idx < 0
-        return null
-    return @g_sendbufs[idx]
+    if g_sendbufs == null
+        g_sendbufs = heap bigbuf_table()
+    bigbuf_slot(g_sendbufs, valet_task_slot_idx(task))
 
 
 # Release a task's buffer (if any) and unmap it.
 fn bigbuf_release(b: *BigBuf)
     if b.mode != BIGBUF_NONE
         g_bigbuf_active = g_bigbuf_active - 1
-    if b.mem.len > 0
-        munmap(b.mem)
-    b.mem = span_empty<u8>()
-    b.len = 0
-    b.pos = 0
-    b.need = 0
-    b.mode = BIGBUF_NONE
+    b.clear()
 
 
 # Release both of a task's buffers.
@@ -979,12 +1014,8 @@ fn bigbuf_acquire(b: *BigBuf, size: i64, mode: i32) -> *BigBuf
     bigbuf_release(b)
     let cap: i64 = ((size + 4095) / 4096) * 4096
     match mmap_anon(cap)
-        Ok(m) => b.mem = m
+        Ok(m) => b.hold(m, size, mode)
         Err(_) => return null
-    b.len = 0
-    b.pos = 0
-    b.need = size
-    b.mode = mode
     g_bigbuf_active = g_bigbuf_active + 1
     return b
 
@@ -1000,7 +1031,7 @@ pub fn valet_response_buffer(task: @&Task, len: i64) -> Span<u8>
     let b: *BigBuf = bigbuf_acquire(sendbuf_for(task), len, BIGBUF_SEND)
     if b == null
         return span_empty<u8>()
-    return b.mem.to(len)
+    return b.bytes().to(len)
 
 
 # Send `out`, a response built at the front of a valet_response_buffer, and
@@ -1017,7 +1048,7 @@ pub fn valet_task_send_response(task: @&Task, out: Span<u8>) -> TaskStep
             return TaskStep.Done
         return TaskStep.Pending
     let b: *BigBuf = sendbuf_for(task)
-    if b == null or b.mode != BIGBUF_SEND or b.mem.ptr != out.ptr or len > b.mem.len
+    if b == null or b.mode != BIGBUF_SEND or b.bytes().ptr != out.ptr or len > b.bytes().len
         return TaskStep.Done
     b.len = len
     b.pos = 0
@@ -1025,7 +1056,7 @@ pub fn valet_task_send_response(task: @&Task, out: Span<u8>) -> TaskStep
     # a reused task's stale write_pos/write_len.
     task.write_len = 0
     task.write_pos = 0
-    if not task.send_buf(b.mem.to(len))
+    if not task.send_buf(b.bytes().to(len))
         bigbuf_release_task(task)
         return TaskStep.Done
     return TaskStep.Pending
@@ -1223,11 +1254,11 @@ fn valet_write_rest(task: @&Task) -> Span<u8>
 # request_frame knew.  Returns the handler's verdict.
 fn valet_recv_more(task: @&Task, app: *Valet, big: *BigBuf, f: *H1Frame) -> TaskStep
     if big != null
-        if big.len >= big.mem.len
+        if big.len >= big.bytes().len
             log_warn("Request too large, closing connection")
             bigbuf_release(big)
             return valet_send_413(task)
-        if not task.recv_buf(big.mem.from(big.len))
+        if not task.recv_buf(big.bytes().from(big.len))
             bigbuf_release(big)
             return TaskStep.Done
         return TaskStep.Pending
@@ -1262,9 +1293,9 @@ fn valet_recv_more(task: @&Task, app: *Valet, big: *BigBuf, f: *H1Frame) -> Task
     if nb == null
         return valet_send_413(task)
     let read_buf: Span<u8> = @task.read_buf
-    nb.len = nb.mem.copy_from(read_buf.to(task.read_len as i64))
+    nb.len = nb.bytes().copy_from(read_buf.to(task.read_len as i64))
     task.read_len = 0
-    if not task.recv_buf(nb.mem.from(nb.len))
+    if not task.recv_buf(nb.bytes().from(nb.len))
         bigbuf_release(nb)
         return TaskStep.Done
     return TaskStep.Pending
@@ -1367,7 +1398,7 @@ fn valet_conn_keep_rest(task: @&Task, big: *BigBuf, total: i64, v: *ValetReqView
             task.read_len = 0
         else
             let read_buf: Span<u8> = @task.read_buf
-            task.read_len = read_buf.copy_from(big.mem[total..big.len]) as i32
+            task.read_len = read_buf.copy_from(big.bytes().slice(total, big.len)) as i32
         valet_set_consumed(task, 0)
     else
         valet_set_consumed(task, v.raw.len as i32)
@@ -1386,7 +1417,7 @@ fn valet_conn_frame(task: @&Task, v: *ValetReqView, added: i32) -> Option<TaskSt
     var in_buf: Span<u8> = @task.read_buf
     if big != null
         big.len = big.len + added as i64
-        in_buf = big.mem.to(big.len)
+        in_buf = big.bytes().to(big.len)
     else
         task.read_len = task.read_len + added
         in_buf = in_buf.to(task.read_len as i64)
@@ -1576,7 +1607,7 @@ fn valet_conn_sent_big(task: @&Task) -> Option<TaskStep>
         b.pos = b.pos + task.io_result as i64
         if b.pos < b.len
             # Short send: resume from where the kernel stopped.
-            if not task.send_buf(b.mem[b.pos..b.len])
+            if not task.send_buf(b.bytes().slice(b.pos, b.len))
                 bigbuf_release_task(task)
                 return Some(TaskStep.Done)
             return Some(TaskStep.Pending)
@@ -1681,7 +1712,7 @@ const TLS_REQ_CAP: i64 = 8192
 const TLS_RX_CAP: i64 = 16645  # 5-byte header + 2^14 + 256: a maximal TLSCiphertext
 
 struct TlsTaskData
-    map: Span<u8>               # The mapping this lives in (tls_task_data_alloc)
+    map: Mapping                # The mapping this lives in (tls_task_data_alloc)
     pool: *TaskPool             # Pointer to task pool (for I/O)
     req_len: i64                # Plaintext bytes in `req`
     rx_len: i64                 # Ciphertext bytes in `rx`
@@ -1694,13 +1725,13 @@ fn tls_task_data_size() -> i64
     return ((sizeof(TlsTaskData) as i64 + 4095) / 4096) * 4096
 
 # Allocate TLS task data (zeroed: anonymous mmap).  It goes to the task as
-# task.user_data, a raw pointer, so it is a mapping that records itself
-# (`map`) rather than an owned value.
+# task.user_data, a raw pointer, so it lives in a mapping that it owns
+# (`map`); tls_task_data_free takes that back out to unmap it.
 pub fn tls_task_data_alloc() -> *TlsTaskData
     var data: *TlsTaskData = null
     match mmap_anon(tls_task_data_size())
         Ok(m) =>
-            data = m.ptr as *TlsTaskData
+            data = m.bytes().ptr as *TlsTaskData
             data.map = m
         Err(_) => pass
     return data
@@ -1708,8 +1739,8 @@ pub fn tls_task_data_alloc() -> *TlsTaskData
 pub fn tls_task_data_free(data: *TlsTaskData)
     if data != null
         tls_server_free(@data.tls)
-        let m: Span<u8> = data.map  # read before the unmap takes `data` away
-        munmap(m)
+        # Dropping it unmaps the pages `data` lives in.
+        let _map: Mapping = ptr_read<Mapping>(@data.map as *Mapping)
 
 # TLS-specific I/O helpers that use the pool from TlsTaskData.  Each is
 # true once the I/O is submitted, false when the SQ is full.
