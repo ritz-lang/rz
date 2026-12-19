@@ -13,8 +13,7 @@
 # clone, so the checkout lives in the persistent tree, not in RAM.
 # tools/deckard_monorepo_session.py types the commands and checks each one,
 # then reports the clone's wall time and the memory it took, from the
-# kernel's own counters (/sys/mem and the free-page low water printed at
-# power-off).
+# kernel's own counters (/sys/mem/free_pages and /sys/mem/low_water).
 #
 #   bash projects/harland/tools/test_deckard_monorepo_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
@@ -104,11 +103,12 @@ if [ -n "$OVMF_VARS" ]; then
     vars=(-drive "if=pflash,format=raw,file=$WORK/vars.fd")
 fi
 
-# The mirror, and git's own clone of it: the reference. umask 022, the
-# guest's, so git's modes are the ones a checkout there makes.
+# The mirror, and git's own clone of it: the reference. Harland has no
+# umask (a file gets the mode it is created with), so git's checkout is made
+# under umask 0, where its modes are the ones a checkout on the guest makes.
 make_reference() {
     export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-    umask 022
+    umask 0
     monorepo_mirror "$WORK/served" "$ROOT_DIR" "$COMMIT" &&
     git clone -q --no-local "$WORK/served/rz.git" "$WORK/reference"
 }

@@ -12,7 +12,7 @@ REFERENCE:
   want.sha256   every regular file's SHA-256, as `sha256sum` prints it
   stat.sh       `stat -c '%F %a %N'` over every path, run from the clone's root
   want.stat     what stat.sh prints in REFERENCE
-  want.find     the paths `find .` lists outside .git, in its order
+  want.find     what `find .` lists outside .git, in its order, `.` first
 
 The guest fetches the CA bundle and those files with grab, then:
 
@@ -25,9 +25,9 @@ The guest fetches the CA bundle and those files with grab, then:
   deckard fsck, status --short        0; clean
 
 The guest's /home is a Goliath pool on the second disk, so the clone is
-written to the persistent tree, not RAM. The kernel's free-page low water,
-printed at power-off, and /sys/mem before and after the clone give the
-memory the clone took. Every check prints one PASS or FAIL line; the last
+written to the persistent tree, not RAM. The kernel's own counters give the
+memory: /sys/mem/free_pages before the clone, and /sys/mem/low_water (the
+fewest pages free at once since boot) after it and after fsck. Every check prints one PASS or FAIL line; the last
 lines are the measurements. Exit 0 when every check passed, 1 otherwise,
 3 when QEMU could not be started.
 """
@@ -37,7 +37,6 @@ from __future__ import annotations
 import difflib
 import hashlib
 import os
-import re
 import shlex
 import subprocess
 import sys
@@ -51,7 +50,7 @@ STAT_FORMAT = "%F %a %N"
 PATHS_PER_STAT = 48
 PAGE_BYTES = 4096
 MIB = 1024 * 1024
-LOW_WATER = re.compile(rb"\[exit\] free pages low water (\d+)")
+DIFF_LINES_SHOWN = 60
 
 
 def walk(root: str) -> list[str]:
@@ -93,7 +92,7 @@ def write_expectations(reference: str, files: str) -> dict[str, str]:
     with open(os.path.join(files, "stat.sh"), "w") as out:
         out.writelines(lines)
     stat = subprocess_stat(reference, os.path.join(files, "stat.sh"))
-    find = "".join(f"./{p}\n" for p in paths)
+    find = ".\n" + "".join(f"./{p}\n" for p in paths)
     for name, text in (("want.stat", stat), ("want.find", find)):
         with open(os.path.join(files, name), "w") as out:
             out.write(text)
@@ -117,12 +116,13 @@ def same_listing(run, verdict, guest_path: str, want: str, what: str) -> None:
         return
     got = run(f"cat {guest_path}", f"{guest_path} printed", lambda ls: True)
     diff = list(difflib.unified_diff(want.splitlines(), got, "git", "guest", lineterm="", n=0))
-    verdict(False, what, "\n".join(diff[:40]))
+    print("\n".join(diff[:DIFF_LINES_SHOWN]))
+    verdict(False, what, f"{len(diff)} diff lines, the first {DIFF_LINES_SHOWN} above")
 
 
-def free_pages(run, what: str) -> int:
-    lines = run("cat /sys/mem/free_pages", what,
-                lambda ls: ls != [] and ls[-1].isdigit())
+def mem_pages(run, name: str, what: str) -> int:
+    """The /sys/mem counter `name`, in pages."""
+    lines = run(f"cat /sys/mem/{name}", what, lambda ls: ls != [] and ls[-1].isdigit())
     return int(lines[-1]) if lines and lines[-1].isdigit() else 0
 
 
@@ -148,15 +148,13 @@ def main(argv: list[str]) -> int:
             "http.sslCAInfo set", ok)
         run("cat /sys/storage/subtrees", "the persistent pool holds /home",
             lambda ls: ls != [] and ls[-1] == "/var /home")
-        total = int((run("cat /sys/mem/total_pages", "/sys/mem/total_pages read",
-                         lambda ls: ls != [] and ls[-1].isdigit()) or ["0"])[-1])
-        before = free_pages(run, "free pages before the clone")
+        measured["total"] = mem_pages(run, "total_pages", "/sys/mem/total_pages read")
+        measured["before"] = mem_pages(run, "free_pages", "free pages before the clone")
         started = time.monotonic()
         run(f"deckard clone https://{HOST}:{tls_port}/rz.git {GUEST_ROOT}; echo $?",
             "deckard clone of the monorepo into /home exits 0", ok, wait=clone_timeout)
         measured["clone_s"] = time.monotonic() - started
-        after = free_pages(run, "free pages after the clone")
-        measured.update(total=total, before=before, after=after)
+        measured["clone_low"] = mem_pages(run, "low_water", "the free-page low water after the clone")
 
         run(f"cd {GUEST_ROOT}; echo $?", "cd into the clone", ok)
         run("sha256sum -c --quiet /tmp/want.sha256; echo $?",
@@ -174,6 +172,7 @@ def main(argv: list[str]) -> int:
         run(f"deckard -C {GUEST_ROOT} fsck; echo $?", "deckard fsck finds nothing wrong", ok,
             wait=clone_timeout)
         measured["fsck_s"] = time.monotonic() - started
+        measured["fsck_low"] = mem_pages(run, "low_water", "the free-page low water after fsck")
         started = time.monotonic()
         run(f"deckard -C {GUEST_ROOT} status --short; echo $?", "status --short: a clean checkout",
             lambda ls: _ends(ls, ["0"]) and len(ls) == 1, wait=clone_timeout)
@@ -181,17 +180,16 @@ def main(argv: list[str]) -> int:
         run("cd /; echo $?", "cd out of the clone", ok)
 
     rc = boot_and_check(log_path, timeout, argv[8:], checks)
-    with open(log_path, "rb") as f:
-        low = LOW_WATER.findall(f.read())
-    if "total" in measured and low:
-        total = int(measured["total"])
-        peak = (total - int(low[-1])) * PAGE_BYTES // MIB
-        base = (total - int(measured["before"])) * PAGE_BYTES // MIB
-        print(f"memory: {total * PAGE_BYTES // MIB} MiB managed, {base} MiB in use before the clone, "
-              f"{peak} MiB in use at the boot's peak (free-page low water)")
-    else:
-        print("FAIL: no [exit] free pages low water line, or the clone never ran")
-        rc = 1
+    if measured.get("clone_low", 0) == 0:
+        print("FAIL: the clone's memory was not measured")
+        return 1
+
+    def in_use(free: float) -> int:
+        return int(measured["total"] - free) * PAGE_BYTES // MIB
+
+    print(f"memory: {in_use(0)} MiB managed; in use: {in_use(measured['before'])} MiB before the clone, "
+          f"{in_use(measured['clone_low'])} MiB at the clone's peak, "
+          f"{in_use(measured.get('fsck_low', 0))} MiB at the peak through fsck")
     for key in ("clone_s", "fsck_s", "status_s"):
         if key in measured:
             print(f"wall: {key[:-2]} {measured[key]:.1f} s")
