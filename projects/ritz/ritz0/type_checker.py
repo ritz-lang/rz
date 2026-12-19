@@ -437,6 +437,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             if stmt.value:
                 init_type = self._infer_into(stmt.value, stmt.type)
                 self._check_local_array_length(stmt, stmt.value, init_type, stmt.type)
+                self._check_array_into_scalar(stmt.value, init_type, stmt.type)
                 root = self._referent(stmt.value)
                 self._note_refused_literal(stmt)
                 if stmt.type:
@@ -458,6 +459,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             if stmt.value:
                 init_type = self._infer_into(stmt.value, stmt.type)
                 self._check_local_array_length(stmt, stmt.value, init_type, stmt.type)
+                self._check_array_into_scalar(stmt.value, init_type, stmt.type)
                 root = self._referent(stmt.value)
                 self._note_refused_literal(stmt)
                 if stmt.type:
@@ -504,6 +506,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             value_type = self._infer_into(stmt.value, target_type)
             if isinstance(stmt.target, rast.Ident) and stmt.target.name in self.locals:
                 self._check_local_array_length(stmt, stmt.value, value_type, target_type)
+            self._check_array_into_scalar(stmt.value, value_type, target_type)
             if not self._value_fits(stmt.value, value_type, target_type):
                 self._misfit(stmt.value, value_type, target_type,
                              f"cannot assign {self._type_str(value_type)} "

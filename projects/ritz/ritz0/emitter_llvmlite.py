@@ -4452,13 +4452,25 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     f"argument {argno} of `{fname}` has the wrong type: "
                     "a `:&` parameter needs a place to borrow, and this is a temporary",
                     arg.span)
-        elif val.type != expected_type:
+        # A place fits if it's exactly a `T`, not a `T` of the same width
+        # (#2530): with the LLVM types alike, only an integer's sign differs.
+        elif val.type != expected_type or self._sign_misfit(
+                self._infer_ritz_type(arg), param.type) is not None:
             raise EmitError(
                 f"argument {argno} of `{fname}` has the wrong type: "
-                f"{val.type} != {expected_type}", arg.span)
-        else:
-            self._check_place_sign(arg, param.type, fname, argno)
+                + self._place_misfit(val.type, expected_type), arg.span)
         return val
+
+    @staticmethod
+    def _place_misfit(got: ir.Type, want: ir.Type) -> str:
+        """Why a place of LLVM type `got` (its address) doesn't fit a `:&`
+        parameter taking `want`, in ritz1's words (call_check.ritz ca_borrow,
+        ca_array_ref): an `a:& [N]T` says which array it wanted."""
+        if not isinstance(want.pointee, ir.ArrayType):
+            return "this place doesn't hold what the `:&` parameter borrows"
+        if isinstance(got, ir.PointerType) and isinstance(got.pointee, ir.ArrayType):
+            return "the array isn't the one the parameter points at"
+        return "the parameter points at an array"
 
     def _pointee_struct(self, ty: Optional[rast.Type]) -> Optional[str]:
         """The user struct a `*S` / `@S` / `@&S` points at, or None when `ty`
@@ -4501,19 +4513,6 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 f"type: *{got} != *{want}", arg.span)
 
     _UNSIGNED = frozenset(('u8', 'u16', 'u32', 'u64'))
-
-    def _check_place_sign(self, arg: rast.Expr, want: rast.Type,
-                          fname: str, argno: int) -> None:
-        """AGAST #2530: a place fits a `name:& T` param if it's exactly a `T`,
-        not a `T` of the same width (Aaron's ruling on #2368). The LLVM types
-        have matched, so only an integer's sign can still differ, at any depth.
-        What the emitter can't type stays unjudged."""
-        got = self._infer_ritz_type(arg)
-        pair = self._sign_misfit(got, want)
-        if pair is not None:
-            raise EmitError(
-                f"argument {argno} of `{fname}` has the wrong type: "
-                f"{pair[0]} != {pair[1]}", arg.span)
 
     def _sign_misfit(self, got: Optional[rast.Type],
                      want: Optional[rast.Type]) -> Optional[Tuple[str, str]]:
