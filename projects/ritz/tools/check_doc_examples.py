@@ -287,7 +287,7 @@ def block_from_fence(doc: Path, line: int, info: str, code: str) -> Block:
         if not expected:
             raise FenceError(
                 f"{where}: `expect-error` must name the diagnostic, e.g. "
-                f'```ritz expect-error="Expected IDENT, got MUT". '
+                f'```ritz expect-error="unexpected \'mut\'". '
                 f"A bare expect-error asserts only that *something* went wrong."
             )
         block.expect_error = expected
@@ -538,8 +538,8 @@ POSITION_RE = re.compile(r"\.ritz:(\d+):(\d+):")
 def ritz1_refusal(block: Block, returncode: int, output: str, compiler: str) -> Result:
     """Judge an expect-error block that a ritz1-family compiler refused.
 
-    The fence's text is ritz0's diagnostic, and ritz1's wording differs by
-    design (its parser has no `Expected IDENT, got MUT`), so ritz1 is held
+    The fence's text is ritz0's diagnostic, and ritz1's wording may differ
+    (a parse error's location can land on another token), so ritz1 is held
     to what the example *means*: it must refuse the block with a diagnostic,
     not crash on it, and where the fence pins a `.ritz:L:C` position ritz1's
     diagnostic must point at the same place.  (AGAST #3928.)

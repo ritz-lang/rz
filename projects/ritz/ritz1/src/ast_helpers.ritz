@@ -487,6 +487,44 @@ fn tok_span_of(p: *Parser, at: StrView, line: i32) -> SrcSpan
         i += 1
     diag_span(line, 0)
 
+# Token `pos` as written in the source.  A number's `text` has its `_`
+# separators dropped (lexer_drop_separators), so one that is no view into
+# the source is read back from it at the token's line and column.
+fn token_written(p: *Parser, pos: i32) -> StrView
+    let tok: *Token = p.tokens + pos
+    if src_pos_of(p.ctx, tok.text).is_some()
+        return tok.text
+    for i in 0..p.token_count
+        let anchor: *Token = p.tokens + i
+        if anchor.text.len > 0 and src_pos_of(p.ctx, anchor.text).is_some()
+            match src_from_line_col(p.ctx, anchor.text, tok.line, tok.col)
+                Some(rest) => return rest.take(separated_len(rest, tok.text.len))
+                None => return tok.text
+    tok.text
+
+# How many bytes of `rest` hold `digits` digits and the `_` among them.
+fn separated_len(rest: StrView, digits: i64) -> i64
+    var seen: i64 = 0
+    var i: i64 = 0
+    while i < rest.len and seen < digits
+        if rest.get(i) != '_'
+            seen += 1
+        i += 1
+    i
+
+# True when token `pos` is a `@` or `*` with a `&` touching it: ritz0 lexes
+# `@&` and `*&` as one token, so a diagnostic names the pair as one lexeme.
+fn amp_pair_at(p: *Parser, pos: i32) -> bool
+    if pos + 1 >= p.token_count
+        return false
+    let tok: *Token = p.tokens + pos
+    let nxt: *Token = p.tokens + (pos + 1)
+    if (tok.kind != TOK_AT and tok.kind != TOK_STAR) or nxt.kind != TOK_AMP
+        return false
+    match src_between(p.ctx, tok.text, nxt.text)
+        Some(gap) => gap.len == tok.text.len
+        None => false
+
 # Print the leading tokens of the construct at p.pos: the first token's
 # lexeme plus, when it is followed by an identifier, that identifier — so
 # `fn nested(...)` reports as `fn nested` rather than a bare `fn`.
@@ -502,10 +540,14 @@ fn eprint_construct(p: *Parser)
         eprint_char(' ')
         at = at + 1
         tok = p.tokens + at
-    eprint_lexeme(tok.text)
+    eprint_lexeme(token_written(p, at))
+    if amp_pair_at(p, at)
+        eprint_char('&')
+        at = at + 1
     if at + 1 < p.token_count
         let nxt: *Token = p.tokens + (at + 1)
-        if nxt.kind == TOK_IDENT
+        # A primitive type is a name to ritz0's lexer: `*& u8`.
+        if nxt.kind == TOK_IDENT or is_prim_type_tok(nxt.kind)
             eprint_char(' ')
             eprint_lexeme(nxt.text)
 
@@ -1012,7 +1054,7 @@ fn eprint_token_desc(p: *Parser, pos: i32)
         eprints("dedent")
     else
         eprint_char(39 as u8)
-        eprint_lexeme(tok.text)
+        eprint_lexeme(token_written(p, pos))
         eprint_char(39 as u8)
 
 # `::` was removed in RERITZ (LANGUAGE_SPEC §10.2, §15.3) and ritz1.grammar
@@ -1145,6 +1187,16 @@ fn is_literal_tok(k: i32) -> bool
         return true
     false
 
+# The `(` of the payload list that field `at` is in: `V(a, _, 0)` walks back
+# over the names before it.  None when `at` follows no such list.
+fn payload_open_before(p: *Parser, at: i32) -> Option<i32>
+    var i: i32 = at - 1
+    while i >= 2 and (p.tokens + i).kind == TOK_COMMA
+        if (p.tokens + (i - 1)).kind != TOK_IDENT   # a name, `_` among them
+            return None
+        i -= 2
+    if i >= 0 and (p.tokens + i).kind == TOK_LPAREN then Some(i) else None
+
 # 1 if the token at `lparen` opens an arm's variant pattern: `V(` or `E.V(`
 # at the start of a line whose `)` is followed by `=>`.
 fn arm_variant_open_at(p: *Parser, lparen: i32) -> bool
@@ -1184,42 +1236,95 @@ fn payload_pattern_at(p: *Parser, fail_at: i32) -> Option<i32>
     if fail_at < 3 or fail_at >= p.token_count
         return None
     let k: i32 = (p.tokens + fail_at).kind
-    if is_literal_tok(k) and arm_variant_open_at(p, fail_at - 1)
-        return Some(fail_at)
+    if is_literal_tok(k)
+        match payload_open_before(p, fail_at)
+            Some(open) =>
+                if arm_variant_open_at(p, open)
+                    return Some(fail_at)
+            None => pass
     if k == TOK_LPAREN and (p.tokens + (fail_at - 1)).kind == TOK_IDENT and arm_variant_open_at(p, fail_at - 2)
         return Some(fail_at - 1)
     None
 
-# The removed legacy `&T` / `&mut T` type (LANGUAGE_SPEC §3.2):
-# no type starts with `&`, so a parse that reached one right after a `:` (or a
-# `:&`, as in `x:&& T`) stopped there.  1 for `&T`, 2 for `&mut T`, else 0.
-# `:&` is one token, so a COLON before the AMP means `name: &T`, which ritz0
-# lexes the same way and refuses with the diagnostic eprint_legacy_amp_type
-# copies.
-fn legacy_amp_type_at(p: *Parser, fail_at: i32) -> i32
-    if fail_at < 1 or fail_at >= p.token_count
-        return 0
-    if (p.tokens + fail_at).kind != TOK_AMP
-        return 0
-    let before: i32 = (p.tokens + (fail_at - 1)).kind
-    if before != TOK_COLON and before != TOK_COLON_AMP
-        return 0
-    if fail_at + 1 < p.token_count and (p.tokens + (fail_at + 1)).kind == TOK_MUT
-        return 2
-    1
+# The removed legacy `&` reference (LANGUAGE_SPEC §3.2) at `fail_at`, `&` or
+# `&mut`.  No type or operand starts with `&`, so a parse that stopped at one
+# wanted a type or an operand there.
+fn legacy_amp_at(p: *Parser, fail_at: i32) -> bool
+    fail_at >= 1 and fail_at < p.token_count and (p.tokens + fail_at).kind == TOK_AMP
 
-# The spaced `name: = T` / `self: = T`: `:=` is one COLON_EQ
-# token, so a parse that stopped at an `=` right after a `:` found no type
-# there.  ritz0 lexes it the same way and says "Expected type name" at the
-# `=` (parser.py _parse_type_primary); 1 if that is where the parse stopped.
-fn colon_assign_at(p: *Parser, fail_at: i32) -> bool
-    if fail_at < 1 or fail_at >= p.token_count
+# True when the `&` at `amp` is a `&mut`.
+fn amp_mut_at(p: *Parser, amp: i32) -> bool
+    amp + 1 < p.token_count and (p.tokens + (amp + 1)).kind == TOK_MUT
+
+# Whether the parse wanted an operand at `fail_at`: only an expression starts
+# with `not`.
+fn wanted_operand_at(p: *Parser, fail_at: i32) -> bool
+    p.fail_pos == fail_at and fail_bit(p, TOK_NOT)
+
+# A line-start `<` after a block operand's DEDENT (`5 + if c` ... `else`,
+# its block, then `< x`) begins no type-argument list, though the parse
+# tried one: a failure on its line is the `<`'s, where ritz0 refuses it.
+# `fail_at` itself otherwise.
+fn block_operand_lt_at(p: *Parser, fail_at: i32) -> i32
+    if fail_at >= p.token_count
+        return fail_at
+    var first: i32 = fail_at
+    while first > 0 and not is_layout_tok((p.tokens + (first - 1)).kind)
+        first -= 1
+    if first == fail_at or first < 1
+        return fail_at
+    if (p.tokens + first).kind == TOK_LT and (p.tokens + (first - 1)).kind == TOK_DEDENT
+        return first
+    fail_at
+
+fn is_layout_tok(k: i32) -> bool
+    k == TOK_NEWLINE or k == TOK_INDENT or k == TOK_DEDENT
+
+# The legacy `&T` / `&mut T` type: an `&` right after a `:` (or a `:&`, as in
+# `x:&& T`; `:&` is one token), or where the parse wanted a type, which `@`
+# starts and `not` doesn't.  ritz0 refuses it with the diagnostic
+# eprint_legacy_amp_type copies.
+fn legacy_amp_type_at(p: *Parser, fail_at: i32) -> bool
+    if not legacy_amp_at(p, fail_at)
         return false
-    if (p.tokens + fail_at).kind != TOK_ASSIGN
+    let before: i32 = (p.tokens + (fail_at - 1)).kind
+    if before == TOK_COLON or before == TOK_COLON_AMP
+        return true
+    p.fail_pos == fail_at and fail_bit(p, TOK_AT) and not wanted_operand_at(p, fail_at)
+
+# The legacy `&x` / `&mut x` operand.
+fn legacy_amp_expr_at(p: *Parser, fail_at: i32) -> bool
+    wanted_operand_at(p, fail_at) and legacy_amp_at(p, fail_at)
+
+# ritz0's wording (parser.py parse_prefix).
+fn eprint_legacy_amp_expr(p: *Parser, fail_at: i32)
+    parse_error_at(p, fail_at)
+    if amp_mut_at(p, fail_at)
+        eprintln("Legacy `&mut x` syntax is no longer supported. Use `@&x` for mutable references.")
+        eprintln("  RERITZ migration guide:")
+        eprints("    - `&mut x` → `@&x` (take mutable reference)")
+    else
+        eprintln("Legacy `&x` syntax is no longer supported. Use `@x` for references.")
+        eprintln("  RERITZ migration guide:")
+        eprints("    - `&x` → `@x` (take immutable reference)")
+
+# `async fn f() = extern`: the item at p.pos is an async fn whose parse
+# stopped at an `= extern`.  ritz0 parses it and refuses it at the item.
+fn async_extern_at(p: *Parser, fail_at: i32) -> bool
+    if p.pos + 2 >= p.token_count or fail_at + 1 >= p.token_count
         return false
-    if (p.tokens + (fail_at - 1)).kind != TOK_COLON
+    if (p.tokens + p.pos).kind != TOK_ASYNC or (p.tokens + (p.pos + 1)).kind != TOK_FN
         return false
-    true
+    if (p.tokens + (p.pos + 2)).kind != TOK_IDENT
+        return false
+    (p.tokens + fail_at).kind == TOK_ASSIGN and (p.tokens + (fail_at + 1)).kind == TOK_EXTERN
+
+# A match-arm guard (`n if n > 0 => ...`, LANGUAGE_SPEC §8.1 has none): the
+# arm's pattern parsed and the `=>` it wanted is an `if`.
+fn match_guard_at(p: *Parser, fail_at: i32) -> bool
+    if fail_at < 1 or fail_at >= p.token_count or p.fail_pos != fail_at
+        return false
+    (p.tokens + fail_at).kind == TOK_IF and fail_bit(p, TOK_FAT_ARROW)
 
 # LARB R60: a module-level `let` is ritz0's "there is no module-level `let`"
 # (parser.py parses it as a global, the emitter refuses it); ritz1 refuses it
@@ -1230,10 +1335,10 @@ fn module_let_at(p: *Parser, fail_at: i32) -> bool
     (p.tokens + fail_at).kind == TOK_LET
 
 # ritz0's wording (parser.py _parse_type_primary), so both compilers give one
-# diagnostic.  `kind` is legacy_amp_type_at's answer.
-fn eprint_legacy_amp_type(p: *Parser, fail_at: i32, kind: i32)
+# diagnostic.
+fn eprint_legacy_amp_type(p: *Parser, fail_at: i32)
     parse_error_at(p, fail_at)
-    if kind == 2
+    if amp_mut_at(p, fail_at)
         eprintln("Legacy `&mut T` syntax is no longer supported. Use `@&T` for mutable reference types.")
         eprintln("  RERITZ migration guide:")
         eprintln("    - `&mut T` → `@&T` (mutable reference type)")
@@ -1294,8 +1399,9 @@ fn fail_bit(p: *Parser, kind: i32) -> bool
         return ((p.fail_b1 >> ((kind - 64) as u64)) & (1 as u64)) != 0
     ((p.fail_b2 >> ((kind - 128) as u64)) & (1 as u64)) != 0
 
-# `; expected one of: fn, struct, ...` — nothing when the parse recorded no
-# failed expectation (e.g. a locate-only refusal).
+# Ends the diagnostic's line and adds `  expected one of: fn, struct, ...`
+# on its own, so the message itself is the same as ritz0's — nothing when
+# the parse recorded no failed expectation (e.g. a locate-only refusal).
 pub fn p_eprint_expected(p: *Parser)
     if p.fail_pos < 0
         return
@@ -1307,7 +1413,8 @@ pub fn p_eprint_expected(p: *Parser)
         k = k + 1
     if count == 0
         return
-    eprints("; expected ")
+    eprintln("")
+    eprints("  expected ")
     if count > 1
         eprints("one of: ")
     var seen: bool = false
@@ -1330,7 +1437,7 @@ pub fn parser_report_dropped_item(p: *Parser)
         eprints("there is no module-level `let`")
         eprintln("")
         return
-    let fail_at: i32 = p.max_pos
+    let fail_at: i32 = block_operand_lt_at(p, p.max_pos)
     if fail_at > p.pos
         if fail_at == p.ctx.last_drop_at
             return
@@ -1338,12 +1445,19 @@ pub fn parser_report_dropped_item(p: *Parser)
         p.ctx.dropped_items = p.ctx.dropped_items + 1
         let qual: i32 = qualified_access_at(p, fail_at).unwrap_or(-1)
         let dotted: i32 = dotted_type_at(p, fail_at).unwrap_or(-1)
-        let legacy_amp: i32 = legacy_amp_type_at(p, fail_at)
-        if legacy_amp > 0
-            eprint_legacy_amp_type(p, fail_at, legacy_amp)
-        else if colon_assign_at(p, fail_at)
+        if legacy_amp_type_at(p, fail_at)
+            eprint_legacy_amp_type(p, fail_at)
+        else if legacy_amp_expr_at(p, fail_at)
+            eprint_legacy_amp_expr(p, fail_at)
+        else if async_extern_at(p, fail_at)
+            parse_error_at(p, p.pos)
+            eprints("async fn '")
+            eprint_lexeme((p.tokens + (p.pos + 2)).text)
+            eprints("' cannot be declaration-only (= extern): importers transform its body")
+        else if match_guard_at(p, fail_at)
             parse_error_at(p, fail_at)
-            eprints("Expected type name")
+            eprints("match-arm guards (`pattern if cond => ...`) are not supported; ")
+            eprints("move the condition into the arm body")
         else if qual >= 0
             eprint_qualified_access_removed(p, qual)
         else if dotted >= 0

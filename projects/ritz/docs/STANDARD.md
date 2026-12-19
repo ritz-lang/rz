@@ -950,7 +950,7 @@ together.
 A `const` without a type annotation doesn't parse, on any of the three
 compilers (LARB R38 for globals).
 
-```ritz expect-error="Expected COLON, got EQ"
+```ritz expect-error="unexpected '='"
 const MAX_DEPTH = 64
 ```
 

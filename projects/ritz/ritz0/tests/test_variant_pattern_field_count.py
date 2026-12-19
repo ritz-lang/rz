@@ -12,8 +12,9 @@ a located error at the pattern, naming both counts, on every compiler that can
 read the program. It comes before coverage, so `Two(a)` covers nothing.
 
 Since AGAST #1295 ritz1 reads a list of names in a variant pattern and of types
-in a tuple variant, so it says every row but those with a literal in a field
-(its patterns bind names only): those are ritz0's alone.
+in a tuple variant, so it says every row.  A literal in a field, surplus or
+not, is the payload pattern's error ahead of the count's
+(test_variant_payload_refused.py), as ritz1's parse can't count fields.
 """
 
 import os
@@ -53,11 +54,6 @@ ROWS = {
               _lines(_P) + 3, "Two", 2, 1, ALL),
     "more": (_on("Option<i32>", ["Some(a, b) => a", "None => 2"], "Some(1)"),
              3, "Some", 1, 2, ALL),
-    # A literal in a surplus field is the count's error.
-    "more_with_a_literal": (_on("Option<i32>", ["Some(a, 0) => a", "None => 2"], "Some(1)"),
-                            3, "Some", 1, 2, ["ritz0"]),
-    "a_literal_on_a_bare_variant": (_P + _on("P", ["Z(0) => 1", "_ => 2"], "P.Z"),
-                                    _lines(_P) + 3, "Z", 0, 1, ["ritz0"]),
     "on_a_bare_variant": (_Q + _on("Q", ["One(x) => 2", "Z(a) => 3"], "Q.Z"),
                           _lines(_Q) + 4, "Z", 0, 1, ALL),
     "qualified_on_a_bare_variant": (_Q + _on("Q", ["One(x) => 2", "Q.Z(a) => 3"], "Q.Z"),
