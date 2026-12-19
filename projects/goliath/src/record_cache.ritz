@@ -1,0 +1,75 @@
+# record_cache: file records already checked against their Ref, so a file
+# read in pieces, or read again, reads and hashes each record once.
+#
+# An entry is the stored bytes of one record, keyed by the whole of what
+# names them: the hash, its algorithm and the stored length. Bytes never
+# change under their hash, so a hit is as good as a checked read from any
+# copy, and a rewritten record, stored under a new hash, cannot be served
+# its old bytes. What is kept is the stored form: unsealing still happens
+# at every read, under the key as it is then. RECORD_CACHE_SLOTS entries at
+# most, replaced by CLOCK: an entry read since the hand last passed it
+# stays one more turn.
+
+import ritzlib.gvec { Vec, vec_new, vec_from_span }
+import goliath.format { HASH_LEN }
+import goliath.ref { Ref }
+
+# Records kept at most: 4 MiB of default-size records.
+pub const RECORD_CACHE_SLOTS: i64 = 32
+
+struct Entry
+    want: Ref
+    recent: bool                # read since the CLOCK hand last passed it
+    stored: Vec<u8>             # want.stored_len bytes that hash to want
+
+fn same_bytes(a: @Ref, b: @Ref) -> bool
+    if a.stored_len != b.stored_len or a.hash_alg != b.hash_alg
+        return false
+    for i in 0..HASH_LEN
+        if a.hash.bytes[i] != b.hash.bytes[i]
+            return false
+    true
+
+pub struct RecordCache
+    entries: Vec<Entry>
+    hand: i64                   # the next entry CLOCK looks at to replace
+
+impl RecordCache
+    pub fn new() -> RecordCache
+        RecordCache { entries: vec_new<Entry>(), hand: 0 }
+
+    # Copy the stored bytes `want` names into the front of `into`. False,
+    # leaving `into` as it was, when they are not kept or do not fit.
+    pub fn fill(self: @&RecordCache, want: @Ref, into: [u8]) -> bool
+        let n: i64 = want.stored_len as i64
+        if into.len < n
+            return false
+        for e in 0..self.entries.len()
+            if same_bytes(@self.entries[e].want, want)
+                self.entries[e].recent = true
+                let from: [u8] = self.entries[e].stored[0..n]
+                for i in 0..n
+                    into[i] = from[i]
+                return true
+        false
+
+    # Keep `stored`, bytes the caller has checked hash to `want`, in place of
+    # the entry CLOCK picks once every slot is taken. Bytes that are not
+    # want.stored_len long are not what `want` names, and are not kept.
+    pub fn keep(self: @&RecordCache, want: @Ref, stored: [u8])
+        if stored.len != want.stored_len as i64
+            return
+        let entry: Entry = Entry { want: *want, recent: false, stored: vec_from_span<u8>(stored) }
+        if self.entries.len() < RECORD_CACHE_SLOTS
+            self.entries.push(entry)
+            return
+        while self.entries[self.hand].recent
+            self.entries[self.hand].recent = false
+            self.hand = (self.hand + 1) % RECORD_CACHE_SLOTS
+        self.entries.set(self.hand, entry)
+        self.hand = (self.hand + 1) % RECORD_CACHE_SLOTS
+
+    # Drop every entry.
+    pub fn clear(self: @&RecordCache)
+        self.entries.clear()
+        self.hand = 0

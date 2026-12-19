@@ -1,0 +1,179 @@
+# The cache of checked file records (record_cache.ritz): what it keeps,
+# what it gives back and what it drops, and a file read through the
+# transaction groups reading each record from the device once.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import goliath.format { hash256_zero }
+import goliath.ref { Ref, Codec, HASH_ALG_BLAKE3 }
+import goliath.record { RecordSize, DEFAULT_RECORD_SIZE }
+import goliath.record_cache { RecordCache, RECORD_CACHE_SLOTS }
+import goliath.txg { Groups }
+import goliath.file_data { file_read, file_write }
+import test.support.tree_disk { TreeDisk, TableSpace }
+import test.support.file_volume { volume, at, bytes_of, created, committed }
+
+const INO: u64 = 7
+const PIECE: i64 = 4096
+
+# A plain Ref of `len` stored bytes whose hash starts with `tag`.
+fn ref_of(tag: u8, len: i64) -> Ref
+    var hash = hash256_zero()
+    hash.bytes[0] = tag
+    Ref {
+        hash: hash,
+        stored_len: len as u32,
+        logical_len: len as u32,
+        codec: Codec.Raw,
+        hash_alg: HASH_ALG_BLAKE3,
+        flags: 0,
+        key_index: 0,
+        counter: 0,
+    }
+
+# Keep `len` bytes of the pattern `tag` under ref_of(tag, len).
+fn kept(cache: @&RecordCache, tag: u8, len: i64)
+    let bytes: Vec<u8> = bytes_of(len, tag as i64)
+    cache.keep(@ref_of(tag, len), bytes[0..len])
+
+# True when the cache gives back the bytes kept(_, tag, len) kept.
+fn holds(cache: @&RecordCache, tag: u8, len: i64) -> bool
+    var into: Vec<u8> = vec_zeroed<u8>(len)
+    if not cache.fill(@ref_of(tag, len), into[0..len])
+        return false
+    let want: Vec<u8> = bytes_of(len, tag as i64)
+    for i in 0..len
+        if into.get(i) != want.get(i)
+            return false
+    true
+
+[[test]]
+fn test_record_cache_gives_back_what_it_kept_under_the_same_ref() -> i32
+    var cache = RecordCache.new()
+    assert not holds(@&cache, 1, 100), "an empty cache misses"
+    kept(@&cache, 1, 100)
+    assert holds(@&cache, 1, 100), "the kept bytes come back"
+    0
+
+[[test]]
+fn test_record_cache_misses_a_ref_that_differs_in_hash_length_or_algorithm() -> i32
+    var cache = RecordCache.new()
+    kept(@&cache, 1, 100)
+    assert not holds(@&cache, 2, 100), "another hash"
+    assert not holds(@&cache, 1, 99), "another stored length"
+    var other: Ref = ref_of(1, 100)
+    other.hash_alg = HASH_ALG_BLAKE3 + 1
+    var into: [100]u8 = [0; 100]
+    assert not cache.fill(@other, @into), "another hash algorithm"
+    0
+
+[[test]]
+fn test_record_cache_refuses_a_buffer_too_short_for_the_record() -> i32
+    var cache = RecordCache.new()
+    kept(@&cache, 1, 100)
+    var into: [99]u8 = [0; 99]
+    assert not cache.fill(@ref_of(1, 100), @into), "99 bytes cannot take 100"
+    0
+
+[[test]]
+fn test_record_cache_does_not_keep_bytes_of_another_length_than_the_ref_names() -> i32
+    var cache = RecordCache.new()
+    let bytes: Vec<u8> = bytes_of(99, 1)
+    cache.keep(@ref_of(1, 100), bytes[0..99])
+    var into: [100]u8 = [0; 100]
+    assert not cache.fill(@ref_of(1, 100), @into), "99 bytes are not the 100 the Ref names"
+    0
+
+[[test]]
+fn test_record_cache_past_its_slots_drops_a_record_not_read_since_it_was_kept() -> i32
+    var cache = RecordCache.new()
+    for t in 0..RECORD_CACHE_SLOTS
+        kept(@&cache, t as u8, 64)
+    assert holds(@&cache, 0, 64), "the first is read again, so it is recent"
+    kept(@&cache, 200, 64)
+    assert holds(@&cache, 200, 64), "the newest is kept"
+    assert holds(@&cache, 0, 64), "the recently read record stays"
+    assert not holds(@&cache, 1, 64), "the next, never read again, went"
+    for t in 2..RECORD_CACHE_SLOTS
+        assert holds(@&cache, t as u8, 64), "the rest stay"
+    0
+
+[[test]]
+fn test_record_cache_cleared_holds_nothing() -> i32
+    var cache = RecordCache.new()
+    kept(@&cache, 1, 100)
+    kept(@&cache, 2, 100)
+    cache.clear()
+    assert not holds(@&cache, 1, 100), "first gone"
+    assert not holds(@&cache, 2, 100), "second gone"
+    kept(@&cache, 3, 100)
+    assert holds(@&cache, 3, 100), "and it keeps again"
+    0
+
+# A file of one full default-size record, written into `g`.
+[[test_helper]]
+fn one_record_file(g: @&Groups<TreeDisk, TableSpace>, seed: i64) -> Vec<u8>
+    created(g, INO)
+    let data: Vec<u8> = bytes_of(DEFAULT_RECORD_SIZE, seed)
+    match file_write(g, INO, 0, data[0..data.len()], at(2), RecordSize.standard())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+    data
+
+# Read the file in PIECE-byte reads and check every byte against `want`.
+[[test_helper]]
+fn read_in_pieces(g: @&Groups<TreeDisk, TableSpace>, want: @Vec<u8>)
+    var piece: [4096]u8 = [0; 4096]
+    for p in 0..(want.len() / PIECE)
+        let off: i64 = p * PIECE
+        match file_read(g, INO, off as u64, @piece)
+            Ok(n) =>
+                assert n == PIECE, "a whole piece"
+            Err(_) =>
+                assert false, "read"
+        for i in 0..PIECE
+            assert piece[i] == want.get(off + i), "the file's bytes"
+
+[[test]]
+fn test_record_cache_a_file_read_in_pieces_reads_its_record_from_the_device_once() -> i32
+    var g = volume()
+    let data: Vec<u8> = one_record_file(@&g, 5)
+    committed(@&g)
+    let before: i64 = g.device().record_reads
+    read_in_pieces(@&g, @data)
+    let reads: i64 = g.device().record_reads - before
+    assert reads == 1, "32 reads of one record read it once"
+    0
+
+[[test]]
+fn test_record_cache_a_rewritten_record_reads_its_new_bytes() -> i32
+    var g = volume()
+    let first: Vec<u8> = one_record_file(@&g, 5)
+    read_in_pieces(@&g, @first)
+    let second: Vec<u8> = bytes_of(DEFAULT_RECORD_SIZE, 9)
+    match file_write(@&g, INO, 0, second[0..second.len()], at(3), RecordSize.standard())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "rewrite"
+    read_in_pieces(@&g, @second)
+    0
+
+[[test]]
+fn test_record_cache_a_locked_volume_reads_its_records_from_the_device_again() -> i32
+    var g = volume()
+    let data: Vec<u8> = one_record_file(@&g, 5)
+    committed(@&g)
+    read_in_pieces(@&g, @data)
+    match g.lock()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "lock"
+    match g.unlock()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "unlock"
+    let before: i64 = g.device().record_reads
+    read_in_pieces(@&g, @data)
+    let reads: i64 = g.device().record_reads - before
+    assert reads == 1, "the lock dropped what was cached"
+    0

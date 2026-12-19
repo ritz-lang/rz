@@ -83,11 +83,17 @@ Three things hold RAM for the persistent tree, each bounded:
   group's paths are never dropped, and nothing is shed while a quiesced
   group's frozen tree shares the nodes. The kernel's budget is 1/64 of RAM
   in 16 KiB nodes (32 MiB on a 2 GB guest), at least 256 nodes.
-- **File data** is not kept: `read_at` reads the records it covers from the
-  device into a record-sized scratch buffer and copies out. A per-file
-  record cache with readahead (`GOLIATH2_PROPOSAL.md` §6.13, an S3-FIFO
-  `NodeCache` keyed by inode and record, byte-bounded) is the next speed
-  step; it changes no interface here.
+- **File data**: `read_at` reads the records it covers from the device
+  into a record-sized scratch buffer and copies out, and the `Groups`
+  keeps the last `RECORD_CACHE_SLOTS` (32) records it read and checked,
+  as stored, keyed by their hash (`goliath/src/record_cache.ritz`, CLOCK):
+  4 MiB of default 128 KiB records. A read that hits one copies it, with
+  no device read and no hash; unsealing still runs at every read, and
+  `lock` drops them all. It keeps small reads of a large file, an exec's
+  page-ins among them, from reading and hashing the whole record at each. A
+  per-file cache with readahead (`GOLIATH2_PROPOSAL.md` §6.13, an S3-FIFO
+  `NodeCache` keyed by inode and record, byte-bounded) would replace it;
+  it changes no interface here.
 - **Dirty data** is bounded by the open group. A write puts its records on
   the device at once (copy on write to fresh blocks) and leaves only their
   tree items dirty; the intent log buffers each logged write's bytes until
