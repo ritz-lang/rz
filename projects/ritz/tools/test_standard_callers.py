@@ -155,8 +155,8 @@ PINS = {
 RITZLIB_TESTS = RITZ_ROOT / "ritzlib" / "tests"
 RITZLIB_TEST_PINS = {
     # The raw-fd-param exempt kernel-ABI fns, each tested directly: net's
-    # epoll_* and socket_from_raw, and the IoUring SQE prep_* methods.
-    "test_net_api.ritz": 21,
+    # socket_from_raw, and the IoUring SQE prep_* methods.
+    "test_net_api.ritz": 2,
     "test_uring_api.ritz": 12,
     "test_uring.ritz": 2,
     "test_async_server.ritz": 1,

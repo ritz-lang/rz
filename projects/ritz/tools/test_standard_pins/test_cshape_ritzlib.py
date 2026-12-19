@@ -31,7 +31,6 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # ritz_platform_random_key is the random-key platform hook: a raw byte
 # range and getrandom's count-or-errno, which hashmap draws its seed from.
 # sys_setrlimit is the same raw 0-or--errno from the kernel.
-# sys_sendto and sys_recvfrom are the same count-or--errno pair.
 # sys_pty_open (one out-param i32) and the pty/winsize syscall
 # wrappers, which are three raw status returns.
 # sys_statx, sys_statfs and sys_umask are three more raw kernel
@@ -41,7 +40,9 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # ritzlib.confined's remove, remove_dir and symlink.
 # sys_input_axis is the raw 0-or--errno under
 # ritzlib.input.input_axis_range.
-PINS = {"out-param": (0, 14), "status-return": (0, 103)}
+# net's socket/epoll sys_* shims are private, so not counted: Socket and
+# Epoll are the API.
+PINS = {"out-param": (0, 10), "status-return": (0, 92)}
 
 
 def test_ritzlib_c_shapes_only_go_down():

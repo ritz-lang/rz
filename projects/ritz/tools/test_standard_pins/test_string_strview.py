@@ -43,7 +43,9 @@ def test_string_strview_gvec_io_str_name_no_c_string_exemption():
     sys_symlinkat (a target and a path) are the confined unlink and symlink.
     #5890's sys_input_axis is the input_axis(2) range record: 146. #6400's
     print sinks take a view (Vec.push_bytes a Span<T>, Writer.write a
-    StrView), retiring the two compiler-ABI pairs: 144.
+    StrView), retiring the two compiler-ABI pairs: 144. #6794 makes net's
+    eleven socket/epoll sys_* shims private (Socket and Epoll are the API),
+    so their 18 raw-ptr and 2 ptr-len rows leave the count: 126 and 30.
     """
     for name in ("str", "io", "string", "strview", "gvec"):
         for line in (RITZ_ROOT / "ritzlib" / f"{name}.ritz").read_text().splitlines():
@@ -55,7 +57,7 @@ def test_string_strview_gvec_io_str_name_no_c_string_exemption():
     assert summary["null-return"] == {"violations": 0, "exempt": 1}
     assert summary["sentinel-return"] == {"violations": 0, "exempt": 0}
     tree = summarise(scan_tree([RITZ_ROOT / "ritzlib"]))
-    assert tree["raw-ptr-param"] == {"violations": 0, "exempt": 144}
-    assert tree["ptr-len-param"] == {"violations": 0, "exempt": 32}
+    assert tree["raw-ptr-param"] == {"violations": 0, "exempt": 126}
+    assert tree["ptr-len-param"] == {"violations": 0, "exempt": 30}
     assert tree["null-return"] == {"violations": 0, "exempt": 10}  # + Allocator.calloc
     assert tree["sentinel-return"] == {"violations": 0, "exempt": 3}

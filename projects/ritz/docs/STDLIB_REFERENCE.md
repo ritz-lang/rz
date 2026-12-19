@@ -4839,6 +4839,7 @@ fn port_taken(port: i32) -> bool
 **Structures**:
 
 ```ritz
+import ritzlib.fd { Fd }
 import ritzlib.net_addr { SocketAddr }
 
 struct SockAddrIn
@@ -4857,6 +4858,10 @@ struct Socket
 struct EpollEvent
     events: u32
     data: u64
+
+# An epoll instance; owns its descriptor, which Drop closes.
+pub struct Epoll
+    fd: Fd
 
 # One datagram from Socket.recv_from: its length and sender.
 struct Datagram
@@ -4944,13 +4949,14 @@ struct Datagram
 
 **Epoll Operations**:
 
-| Function | Signature | Description |
+| Method | Signature | Description |
 |----------|-----------|-------------|
-| `epoll_create` | `fn() -> Result<i32, Errno>` | A new epoll instance's fd |
-| `epoll_add` | `fn(epfd: i32, fd: i32, events: u32) -> Result<(), Errno>` | Watch fd; `Err(Exist)` if already watched |
-| `epoll_del` | `fn(epfd: i32, fd: i32) -> Result<(), Errno>` | Stop watching fd; `Err(NoEnt)` if not watched |
-| `epoll_mod` | `fn(epfd: i32, fd: i32, events: u32) -> Result<(), Errno>` | Change events; `Err(NoEnt)` if not watched |
-| `epoll_wait_events` | `fn(epfd: i32, events: @&EpollEvent, maxevents: i32, timeout_ms: i32) -> Result<i32, Errno>` | Wait: `Ok(ready fds)`, `Ok(0)` on timeout, `Err(errno)` e.g. `Intr` |
+| `Epoll.new()` | `fn() -> Result<Epoll, Errno>` | A new epoll instance; Drop closes it |
+| `ep.fd()` | `fn() -> @Fd` | The instance's descriptor, borrowed |
+| `ep.add(fd, events)` | `fn(fd: @Fd, events: u32) -> Result<(), Errno>` | Watch fd (its number comes back in `EpollEvent.data`); `Err(Exist)` if already watched |
+| `ep.del(fd)` | `fn(fd: @Fd) -> Result<(), Errno>` | Stop watching fd; `Err(NoEnt)` if not watched |
+| `ep.modify(fd, events)` | `fn(fd: @Fd, events: u32) -> Result<(), Errno>` | Change events; `Err(NoEnt)` if not watched |
+| `ep.wait(events, timeout_ms)` | `fn(events: Span<EpollEvent>, timeout_ms: i32) -> Result<i64, Errno>` | Fill the front of `events`: `Ok(ready fds)`, `Ok(0)` on timeout, `Err(errno)` e.g. `Intr`, `Inval` for an empty span |
 
 ---
 
