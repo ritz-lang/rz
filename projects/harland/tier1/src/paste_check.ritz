@@ -4,8 +4,12 @@
 # console. It puts the console in raw mode, takes a KeyReader, prints
 # `paste_check: ready` and then reads nothing for PASTE_BUSY_MS, the way an
 # editor busy redrawing doesn't, while the host pastes: COM1's interrupt
-# keeps moving the bytes into the console's input queue (16 KiB). Then it
-# reads until PASTE_IDLE_MS pass with nothing more and prints
+# keeps moving the bytes into the console's input queue (16 KiB).
+# `paste_check overrun` instead reads nothing until the queue has overrun
+# and the paste has stopped arriving, however long it takes to land: a
+# fixed window ends early on a slow host, and a reader that has started
+# reading makes room, so nothing overruns. Then it reads until
+# PASTE_IDLE_MS pass with nothing more and prints
 #
 #     paste_check: <n> bytes sum <s> overrun <m>
 #
@@ -14,8 +18,10 @@
 # one is n + m bytes, so a program can say "input overrun" instead of
 # losing keys silently.
 #
-# Exit 0, or 1 if the console is not a terminal or a read failed.
+# Exit 0, or 1 if the console is not a terminal, a read failed or the
+# argument is not `overrun`.
 
+import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 import ritzlib.span { span_from_ptr }
 import ritzlib.result
@@ -30,8 +36,47 @@ const PASTE_BUSY_MS: i64 = 3000
 # The paste is over once nothing arrives for this long.
 const PASTE_IDLE_MS: i32 = 500
 const CHUNK: i64 = 512
+# `overrun`: how often to look at the overrun count, and the longest to
+# wait for the queue to fill before reading anyway (the check then fails).
+const OVERRUN_POLL_MS: i64 = 50
+const OVERRUN_POLLS: i64 = 1200         # 60 s
 
-pub fn main() -> i32
+# How long the reader stays off the queue.
+enum Busy
+    Window       # PASTE_BUSY_MS
+    UntilOverrun # the queue overran, then PASTE_IDLE_MS without another drop
+
+fn busy_of(args: Span<StrView>) -> Option<Busy>
+    if args.len < 2
+        return Some(Busy.Window)
+    if args.len == 2 and args[1].eq("overrun")
+        return Some(Busy.UntilOverrun)
+    None
+
+# Stay off the queue until it has overrun and the input has stopped: the
+# overrun count rose, then held still for PASTE_IDLE_MS. The bytes it
+# dropped meanwhile, taken from `reader`.
+fn wait_out_overrun(reader: @&KeyReader) -> u32
+    var lost: u32 = 0
+    var still: i64 = 0
+    for _ in 0..OVERRUN_POLLS
+        sleep_ms(OVERRUN_POLL_MS)
+        let more: u32 = reader.take_overruns()
+        if more > 0
+            lost += more
+            still = 0
+        else if lost > 0
+            still += OVERRUN_POLL_MS
+            if still >= PASTE_IDLE_MS as i64
+                break
+    lost
+
+pub fn main(args: Span<StrView>) -> i32
+    let busy: Busy = match busy_of(args)
+        Some(b) => b
+        None =>
+            print("usage: paste_check [overrun]\n")
+            return 1
     var session: TermSession = match term_enter_raw(@fd_stdin())
         Ok(s) => s
         Err(_) =>
@@ -39,7 +84,11 @@ pub fn main() -> i32
             return 1
     var reader: KeyReader = key_reader(@fd_stdin())
     print("paste_check: ready\n")
-    sleep_ms(PASTE_BUSY_MS)
+    var overrun: u32 = match busy
+        Busy.Window =>
+            sleep_ms(PASTE_BUSY_MS)
+            0
+        Busy.UntilOverrun => wait_out_overrun(@&reader)
 
     var buf: [512]u8
     var n: i64 = 0
@@ -57,7 +106,7 @@ pub fn main() -> i32
             Err(_) =>
                 print("paste_check: read failed\n")
                 return 1
-    let overrun: u32 = reader.take_overruns()
+    overrun += reader.take_overruns()
     match session.restore()
         Ok(_) => pass
         Err(_) => pass

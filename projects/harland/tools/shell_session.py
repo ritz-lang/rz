@@ -999,9 +999,14 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
 # 16 KiB; bytes past it are dropped and counted, and the reader sees the
 # count (TtyAttrs.overruns, termsession's KeyReader.take_overruns).
 # /test/paste_check reads nothing for 3 s after `ready`, then reports what it
-# read. The paste is sent in one go: QEMU's COM1 takes bytes from the socket
-# only as its FIFO has room, so none is lost before the kernel's queue.
+# read; `paste_check overrun` reads nothing until the queue has overrun and
+# the input has stopped, however long the paste takes to land. The paste
+# goes to the socket at once: QEMU's COM1 takes bytes from it only as its
+# FIFO has room, so none is lost before the kernel's queue.
 PASTE_QUEUE = 16384
+# The overrun paste stops this long partway, past paste_check's 3 s: a fixed
+# busy window would end inside it and read the whole paste.
+PASTE_STALL = 4.0
 PASTE_RESULT = re.compile(rb"paste_check: (\d+) bytes sum (\d+) overrun (\d+)")
 
 
@@ -1010,14 +1015,23 @@ def _paste_bytes(n: int) -> bytes:
     return bytes(97 + i % 26 for i in range(n))
 
 
-def _paste(con: "Console", n: int, timeout: float):
+def _paste(con: "Console", n: int, timeout: float, cmd: str = "/test/paste_check",
+           stall_at: int = 0):
     """Paste n bytes into paste_check: (bytes read, their sum, overrun), or
-    None if it never got ready or never reported."""
-    con.type_line("/test/paste_check")
+    None if it never got ready or never reported. With stall_at, the first
+    stall_at bytes go, then PASTE_STALL seconds of nothing, then the rest:
+    a paste that outlasts paste_check's PASTE_BUSY_MS, as one does when the
+    host is loaded."""
+    con.type_line(cmd)
     if con.expect(b"paste_check: ready", timeout) is None:
         return None
+    data = _paste_bytes(n)
     try:
-        con.conn.sendall(_paste_bytes(n))
+        if stall_at:
+            con.conn.sendall(data[:stall_at])
+            time.sleep(PASTE_STALL)
+            data = data[stall_at:]
+        con.conn.sendall(data)
     except (BrokenPipeError, ConnectionResetError):
         return None
     out = con.expect(PROMPT, timeout)
@@ -1035,7 +1049,7 @@ def paste_session(con: "Console", timeout: float) -> int:
                  f"an {fit}-byte paste into a busy reader arrives whole, no overrun",
                  repr(got).encode())
     big = PASTE_QUEUE + 3616
-    got = _paste(con, big, timeout)
+    got = _paste(con, big, timeout, cmd="/test/paste_check overrun", stall_at=fit)
     fails += _ok(got is not None and got[2] > 0 and got[0] + got[2] == big
                  and got[0] >= PASTE_QUEUE,
                  f"a {big}-byte paste: the queue keeps {PASTE_QUEUE} and the reader "

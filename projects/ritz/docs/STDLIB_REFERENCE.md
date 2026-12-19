@@ -5661,10 +5661,10 @@ close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `command` | `fn(path: StrView, args: Span<StrView>) -> Command` | A program to start, with your stdio, its argv borrowed from `args` |
-| `Command.new` | `fn(path: StrView) -> Command` | A program to start with argv[0] `path`, the rest added by `arg` |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
+| `Command.new` | `fn(path: StrView) -> Command` | A program to start with argv[0] `path`, the rest added by `arg` |
 | `arg` | `fn(self: @&Command, text: StrView)` | Add `text` to the end of argv, after `command`'s `args`; the Command keeps its own copy |
 | `current_dir` | `fn(self: @&Command, dir: StrView)` | Start the child in `dir`, leaving yours as it is; a relative program path is found there. `spawn` is `Err(NoEnt)` for a missing `dir`, `Err(NotDir)` for one that is not a directory. Linux changes directory in the forked child; Harland, whose children start in their parent's directory, changes yours for the moment of the spawn call and back (a Harland process is one thread) |
 | `stdin_from` / `stdout_to` / `stderr_to` | `fn(self: @&Command, fd: @Fd)` | The child's fd 0, 1 or 2 is `fd` |
