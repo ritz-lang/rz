@@ -112,6 +112,8 @@ AREAS = {
     "device": ["sys_device_assign_handler", "sys_device_freeze_handler"],
     # QueueGrant (0x80B): the NIC's owner lends a queue pair to a QUEUE holder.
     "queue": ["sys_queue_grant_handler"],
+    # VfGrant (0x80C): the NIC's owner gives an SR-IOV VF to a VF holder.
+    "vf": ["sys_vf_grant_handler"],
     # TraceRead (0xB13): one process's syscall events, behind the trace capability.
     "trace": ["sys_trace_read_handler"],
     # DrvIrqWait (220)
@@ -366,8 +368,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # header copies); 132 with QueueGrant (0x80B, a queue pair lent to a
     # QUEUE holder); 133 with TraceRead (0xB13, one process's syscall
     # events); 134 with PanicTest (0xF05, the boot-suite runner's crash
-    # suite); 135 with HomeKeyLoad (0xB14, a home key held for a job).
-    assert len(regs) == 135, regs
+    # suite); 135 with HomeKeyLoad (0xB14, a home key held for a job);
+    # 136 with VfGrant (0x80C, an SR-IOV VF given to a VF holder).
+    assert len(regs) == 136, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

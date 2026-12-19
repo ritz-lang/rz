@@ -36,6 +36,7 @@ TIER1 = RITZ_ROOT.parent / "harland" / "tools" / "test_tier1_boot.sh"
 APP = RITZ_ROOT.parent / "harland" / "netstack" / "src" / "app.ritz"
 NETSVC = RITZ_ROOT.parent / "harland" / "system" / "src" / "netsvc.ritz"
 NETD = RITZ_ROOT.parent / "harland" / "system" / "src" / "netd.ritz"
+RITZLIB_RANDOM = RITZ_ROOT / "ritzlib" / "random.ritz"
 CRYPTOSEC = RITZ_ROOT.parent / "cryptosec"
 CHACha = CRYPTOSEC / "lib" / "chacha20.ritz"
 MEM = CRYPTOSEC / "lib" / "mem.ritz"
@@ -396,7 +397,15 @@ def test_boot_reports_the_entropy_source():
 @pytest.mark.unit
 def test_netd_seeds_its_port_prng_from_getrandom():
     netd = _code(NETD)
-    assert "getrandom" in netd, "netd's seed must come from the kernel CSPRNG"
+    # netd draws its seed from ritzlib's random_nonzero_u32, which reads the
+    # kernel CSPRNG through getrandom and nothing else.
+    assert re.search(r"import ritzlib\.random \{[^}]*random_nonzero_u32", netd), \
+        "netd's seed must come from ritzlib.random"
+    rand = _code(RITZLIB_RANDOM)
+    draw = _body(rand, "random_nonzero_u32")
+    assert "random_fill(" in draw and "rdtsc" not in draw, "the seed is a CSPRNG draw"
+    fill = _body(rand, "random_fill")
+    assert "getrandom(" in fill and "rdtsc" not in fill, "netd's seed must come from the kernel CSPRNG"
     assert not re.search(r"svc\.init\([^)]*rdtsc\(\)", netd), \
         "the app source ports must not be seeded from the TSC"
     app = _code(APP)
@@ -409,10 +418,12 @@ def test_netd_seeds_its_port_prng_from_getrandom():
     assert re.search(r"ports\.init\([^)]*(?:seed|rand)", netsvc), "netd's seed reaches AppPorts"
     # A CPU without RDSEED/RDRAND must fail the operation, not seed from a
     # timestamp: the TSC is attacker-predictable, so it is not a fallback.
-    seed = _body(netd, "random_seed")
-    assert "rdtsc" not in seed, "no timestamp fallback: netd fails instead"
-    assert re.search(r"fn random_seed\(\)\s*->\s*Result<u32, Errno>", netd), \
-        "random_seed reports the absence as an error"
-    assert "match random_seed()" in netd, "run seeds before it serves"
+    assert re.search(r"fn random_nonzero_u32\(\)\s*->\s*Result<u32, Errno>", rand), \
+        "the seed reports the absence as an error"
+    # run is generic, its signature over several lines: up to the next fn.
+    start = netd.index("\nfn run<")
+    run = netd[start:netd.index("\nfn ", start + 1)]
+    assert "match random_nonzero_u32()" in run, "run seeds before it serves"
+    assert "rdtsc" not in run, "no timestamp fallback: netd fails instead"
     assert "refusing to serve predictable ports" in netd, \
         "run refuses to serve when GetRandom has no entropy"

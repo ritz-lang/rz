@@ -23,16 +23,20 @@ import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_millis, now_nanos }
 import boot_abi.cmdline { cmdline_init_words }
 import libnet.attach { link_mtu }
-import libnet.client { BindResult, Datagram, NetExchange, QueueResult, RecvResult, SendResult, socket_of }
-import libnet.error { NetError, QueueRefusal }
+import libnet.client {
+    BindResult, Datagram, NetExchange, QueueResult, RecvResult, SendResult, VfResult, socket_of,
+}
+import libnet.error { NetError, QueueRefusal, VfRefusal }
 import libnet.records { net_addr }
-import libnet.ring { AppBytes, app_ev_ring, app_req_ring }
+import libnet.ring { AppBytes, APP_COPY_MAX, app_ev_ring, app_req_ring }
 import libnet.session { Session }
 import libnet.tcp { TcpListener, TcpStream }
 import lib.hist { Histogram, LatencyReport, cycles_per_packet, emit_latency, percentiles, report_of, samples_new }
-import lib.plan { Plan, PlanError, Role, RunKind, Transport, parse_plan, MAX_RR_SIZE }
+import lib.plan { DataPath, Plan, PlanError, Role, RunKind, Transport, parse_plan, MAX_RR_SIZE }
 import lib.summary { Summary, print_listening }
 import queue { QueueRun, serve_queue }
+import vf { VfUp, vf_up, vf_pass, vf_idle, vf_address }
+import nettools.net_show { ipv4_text, mac_text }
 import lib.xfer { Pipe, XferError, EmptyStep, RecvPhase, drain, empty_step, recv_counted, send_counted, wait_expired }
 
 # One read or write. A buffer the size of the exchange ring does not fit
@@ -47,6 +51,14 @@ const BOOT_CMDLINE: StrView = "/sys/boot/cmdline"
 
 var g_exchange: NetExchange
 var g_session: Session
+# Who serves g_exchange.
+enum Server
+    Netd                             # netd, woken through the session
+    # --vf, once the VF is up: this process's own stack, whose pass is the
+    # wake and the park.
+    OwnStack
+
+var g_server: Server = Server.Netd
 
 struct GuestPipe
     stream: TcpStream
@@ -65,19 +77,28 @@ fn from_net(err: NetError) -> XferError
         Io => XferError.Io
 
 fn wake()
-    g_session.wake(g_exchange.take_published())
+    match g_server
+        Server.Netd => g_session.wake(g_exchange.take_published())
+        Server.OwnStack =>
+            vf_pass()
 
 fn park()
-    match g_session.park(PARK_MS)
-        Inbox(_) => pass
-        ServiceGone => pass
-        Woke => pass
+    match g_server
+        Server.Netd =>
+            match g_session.park(PARK_MS)
+                Inbox(_) => pass
+                ServiceGone => pass
+                Woke => pass
+        Server.OwnStack => vf_idle()
 
 fn park_write()
-    match g_session.park_writer(PARK_MS)
-        Inbox(_) => pass
-        ServiceGone => pass
-        Woke => pass
+    match g_server
+        Server.Netd =>
+            match g_session.park_writer(PARK_MS)
+                Inbox(_) => pass
+                ServiceGone => pass
+                Woke => pass
+        Server.OwnStack => vf_idle()
 
 fn stalled(started: i64) -> bool
     now_millis() - started > STALL_MS
@@ -570,6 +591,100 @@ fn udp_queue_serve(plan: Plan) -> i32
     print("rperf: queue served {t.replies}, foreign {t.foreign}, unanswered {t.unanswered}, steady-state syscalls {steady}\n")
     0
 
+# The lease record for a VF of this process's own, `n` bytes of `dst`;
+# or why netd refused it (Io when it never answered).
+fn request_vf(dst: @&AppBytes) -> Result<i64, VfRefusal>
+    let started: i64 = now_millis()
+    loop
+        if stalled(started)
+            return Err(VfRefusal.Io)
+        match g_exchange.net_vf(dst)
+            VfResult.Granted(n) => return Ok(n as i64)
+            VfResult.Pending =>
+                wake()
+                park()
+            VfResult.Refused(why) => return Err(why)
+
+# How long DHCP on the VF may take, and the passes between two clock reads
+# while it runs.
+const LEASE_MS: i64 = 60000
+const LEASE_CHECK_PASSES: i64 = 4096
+
+# The VF's lease, waited for on its own stack.
+fn vf_leased() -> Option<u32>
+    let started: i64 = now_millis()
+    loop
+        for _ in 0..LEASE_CHECK_PASSES
+            match vf_address()
+                Some(a) => return Some(a)
+                None => vf_idle()
+        if now_millis() - started > LEASE_MS
+            return None
+
+# The frames netd's stack has received and sent, from /sys/net/eth0.
+struct NetdFrames
+    rx: i64
+    tx: i64
+
+fn netd_counter(name: StrView) -> Option<i64>
+    var path: String = string_new()
+    format_into(@&path, "/sys/net/eth0/{name}")
+    match read_file(path.as_view())
+        Ok(text) => text.as_view().trim().parse_i64()
+        Err(_) => None
+
+fn netd_frames() -> Option<NetdFrames>
+    let rx: i64 = netd_counter("rx_packets")?
+    let tx: i64 = netd_counter("tx_packets")?
+    Some(NetdFrames { rx: rx, tx: tx })
+
+# `--vf`: a VF from netd, this process's stack up on it with the VF's MAC
+# and a DHCP lease of its own, and g_exchange served by that stack from now
+# on. Logs "rperf: VF n up, MAC m, address a.b.c.d". False, logged, when
+# any step failed.
+fn take_vf() -> bool
+    var record: AppBytes = [0; APP_COPY_MAX]
+    let n: i64 = match request_vf(@&record)
+        Ok(len) => len
+        Err(why) =>
+            eprint("rperf: no VF: {why.message()}\n")
+            return false
+    let raw: [u8] = @record
+    let up: VfUp = match vf_up(raw[0..n], @&g_exchange)
+        Ok(u) => u
+        Err(e) =>
+            eprint("rperf: the VF did not come up: {e.message()}\n")
+            return false
+    g_server = Server.OwnStack
+    let addr: u32 = match vf_leased()
+        Some(a) => a
+        None =>
+            eprint("rperf: the VF got no DHCP lease\n")
+            return false
+    let vf: u32 = up.vf
+    let mac: String = mac_text(up.link.mac)
+    let ip: String = ipv4_text(Ipv4Addr.from_u32(addr).octets())
+    print("rperf: VF {vf} up, MAC {mac.as_view()}, address {ip.as_view()}\n")
+    true
+
+# Run `plan` on this process's VF, and say how far netd's frame counters
+# moved meanwhile: "rperf: netd frames during the run: rx R, tx T".
+fn run_on_vf(plan: Plan) -> i32
+    if not take_vf()
+        return 1
+    let before: Option<NetdFrames> = netd_frames()
+    let code: i32 = run_plan(plan)
+    match before
+        Some(b) =>
+            match netd_frames()
+                Some(after) =>
+                    let rx: i64 = after.rx - b.rx
+                    let tx: i64 = after.tx - b.tx
+                    print("rperf: netd frames during the run: rx {rx}, tx {tx}\n")
+                None => eprints("rperf: netd's counters did not read after the run\n")
+        None => eprints("rperf: netd's counters did not read before the run\n")
+    code
+
 fn run_latency(plan: Plan, transport: Transport) -> i32
     match transport
         Transport.Tcp =>
@@ -585,11 +700,15 @@ fn execute(plan: Plan) -> i32
     match attach()
         Ok(_) => pass
         Err(e) => return fail(e)
+    match plan.path
+        DataPath.Netd => run_plan(plan)
+        DataPath.Queue => udp_queue_serve(plan)
+        DataPath.Vf => run_on_vf(plan)
+
+# `plan` on g_exchange, whoever serves it.
+fn run_plan(plan: Plan) -> i32
     match plan.kind
-        RunKind.Latency(transport) =>
-            if plan.queue
-                return udp_queue_serve(plan)
-            return run_latency(plan, transport)
+        RunKind.Latency(transport) => return run_latency(plan, transport)
         RunKind.Throughput => pass
     match plan.role
         Role.Listen =>
