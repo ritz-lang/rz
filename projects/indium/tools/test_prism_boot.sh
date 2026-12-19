@@ -180,9 +180,11 @@
 #                        home-rebuild (rebuilding prism-image
 #                        must not touch PRISM_STORAGE). Not in the
 #                        default list: vulkan (`vulkan-samples sweep` from
-#                        the terminal on a Venus virtio-gpu) and vkcube-gpu
+#                        the terminal on a Venus virtio-gpu), vkcube-gpu
 #                        (`vkcube --gpu`: the host GPU's cube in the guest
-#                        tile, on the same machine), which need a host like
+#                        tile, on the same machine) and vkcube-window (the
+#                        same command in the split session: the cube in a
+#                        prismd window of its own), which need a host like
 #                        bangerang (VENUS_RENDER_NODE).
 #        VENUS_RENDER_NODE=F the vulkan stage's host render node (default
 #                        /dev/dri/renderD128; projects/prism/docs/GPU.md)
@@ -240,7 +242,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven split gpu launch edit music prismd home home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
-HOST_STAGES="vulkan vkcube-gpu"
+HOST_STAGES="vulkan vkcube-gpu vkcube-window"
 stages="${PRISM_STAGES:-$ALL_STAGES}"
 for stage in $stages; do
     case " $ALL_STAGES $HOST_STAGES " in
@@ -250,7 +252,7 @@ for stage in $stages; do
     esac
 done
 case " $stages " in
-    *" vulkan "*|*" vkcube-gpu "*)
+    *" vulkan "*|*" vkcube-gpu "*|*" vkcube-window "*)
         VENUS_RENDER_NODE="${VENUS_RENDER_NODE:-/dev/dri/renderD128}"
         [ -r "$VENUS_RENDER_NODE" ] && [ -w "$VENUS_RENDER_NODE" ] \
             || setup_error "a Venus stage needs the render node $VENUS_RENDER_NODE (VENUS_RENDER_NODE)"
@@ -300,7 +302,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven vulkan vkcube-gpu m1 gpu launch edit music home-write home-read; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven vulkan vkcube-gpu vkcube-window m1 gpu launch edit music home-write home-read; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -317,6 +319,9 @@ cleanup() {
         fi
         if [ -e "$WORK/m1-serial.log" ]; then
             cp "$WORK/m1-serial.log" "$KEEP_WORK/prism-m1-serial.log"
+        fi
+        if [ -e "$WORK/vkcube-window-serial.log" ]; then
+            cp "$WORK/vkcube-window-serial.log" "$KEEP_WORK/prism-vkcube-window-serial.log"
         fi
         if [ -e "$WORK/music-serial.log" ]; then
             cp "$WORK/music-serial.log" "$KEEP_WORK/prism-music-serial.log"
@@ -358,6 +363,7 @@ pack_initramfs() {
         --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
         --dir "$WORK/authd:/etc/authd" \
         --file "$PROJECTS_DIR/doom/test/fixtures/e1m1.wad:/share/doom/e1m1.wad" \
+        --dir "$PROJECTS_DIR/vulkan-samples/shaders/hello_triangle:/share/vulkan-samples/shaders/hello_triangle" \
         --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
         --file "$INDIUM_DIR/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png" \
         --dir "$PROJECTS_DIR/imgview/test/gate:/share/imgview" \
@@ -1397,6 +1403,40 @@ stage_vkcube_gpu() {
         return 1
     fi
     echo "PASS: vkcube --gpu in the Prism terminal shows the host GPU's cube in the guest tile, turning and resized: $(printf '%s\n' "$out" | grep -F 'VKGPU SPLIT' | head -n 1)"
+}
+
+# `vkcube --gpu` in the split session, on the vulkan stage's Venus machine:
+# the session launches /bin/vkcube as a prismd client, which presents each
+# Venus frame through its surface's buffers (prism_m1.py vkcube-gpu). The
+# screen is read over VNC, as the vkcube-gpu stage's.
+stage_vkcube_window() {
+    local rc=0 out marker dir="$WORK/vkcube-window"
+    [ -f "$INITRAMFS_BIN/vkcube.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/vkcube.elf" >&2; return 1; }
+    mkdir -p "$VULKAN_ESP/EFI/BOOT" "$VULKAN_ESP/harland" "$dir"
+    # The standard image: the cube's shaders are in its /share.
+    pack_initramfs "$VULKAN_ESP/harland/initramfs.tar" \
+        || { echo "FAIL: mkinitramfs failed for the vulkan image" >&2; return 1; }
+    cp "$LOADER_EFI" "$VULKAN_ESP/EFI/BOOT/BOOTX64.EFI"
+    cp "$KERNEL_ELF" "$VULKAN_ESP/harland/kernel.elf"
+    printf '%s\n' "-- mode=prism-v2" > "$VULKAN_ESP/harland/cmdline"
+    out="$(python3 "$SCRIPT_DIR/prism_m1.py" vkcube-gpu --qmp "$dir/qmp.sock" --vnc "$dir/vnc.sock" \
+        --serial "$WORK/vkcube-window-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
+        qemu-system-x86_64 -audio none "${qemu_venus[@]}" \
+        -display "${VENUS_DISPLAY:-egl-headless,rendernode=$VENUS_RENDER_NODE}" \
+        -vnc "unix:$dir/vnc.sock")" || rc=1
+    printf '%s\n' "$out"
+    for marker in "VKWIN DEVICE" "VKWIN PLACED" "VKWIN DRAWN" "VKWIN SPIN turned" "VKWIN SHARP" \
+                  "VKWIN FRAMES" "VKWIN RATE" "VKWIN CLOSED"; do
+        if ! printf '%s\n' "$out" | grep -qF "$marker"; then
+            echo "FAIL: the vkcube-window boot did not report '$marker' (AGAST #6441)" >&2
+            rc=1
+        fi
+    done
+    if [ "$rc" -ne 0 ]; then
+        grep -aE "vkcube|virtio-gpu|venus" "$WORK/vkcube-window-serial.log" 2>/dev/null | tail -n 20 | sed 's/^/  serial: /' >&2
+        return 1
+    fi
+    echo "PASS: vkcube --gpu in the split session draws the host GPU's cube in its own prismd window at full size: $(printf '%s\n' "$out" | grep -F 'VKWIN RATE' | head -n 1)"
 }
 
 stage_split() {

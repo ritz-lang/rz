@@ -173,6 +173,25 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
           without `gpu`: the session refuses it, naming why, and its
           submit is still EPERM.
 
+`vkcube-gpu` boots the split session on the Venus machine, its screen read
+over VNC (`--vnc`: a GL display's screendump has no surface), logs in
+without the timed legs `watch` proves, and then:
+
+  VKWIN DEVICE `vkcube --gpu` in the terminal: prism-session launched
+          /bin/vkcube, which names its Venus device and its window's size.
+  VKWIN PLACED prism-wm floated the window at that size.
+  VKWIN DRAWN the window shows Venus's clear colour and a shaded face (more
+          colours than the session's flat rasterizer draws).
+  VKWIN SPIN two frames of the window differ.
+  VKWIN SHARP the window's colour changes at more columns and more rows than
+          a 128-pixel frame scaled up can (its changes fall only on its
+          127 block edges): it is drawn at its own size.
+  VKWIN FRAMES for VKGPU_RATE_S every screen read shows the cube (none
+          blank) from one frame (none torn: both stamped corners agree).
+  VKWIN RATE vkcube's own `vkcube: window ... fps` lines reach VKGPU_MIN_FPS.
+  VKWIN CLOSED the window's close button ends vkcube, which says how many
+          frames prismd sampled, and the session reaps it.
+
 The boot ends with prism_session.py's `TIMELINE` line: each wait is a
 phase, named as its failure would name it.
 
@@ -210,6 +229,7 @@ import fbcon_screen  # noqa: E402  (QMP, PPM, send-key)
 import make_gate_fixtures as gate  # noqa: E402  (the viewer gate's pictures)
 import prism_art  # noqa: E402  (the bar's blend)
 import prism_session  # noqa: E402  (font faces and the text decoder)
+import vnc_screen  # noqa: E402  (a GL display's screen, read over VNC)
 from prism_session import (  # noqa: E402  (the login's key-to-frame budget)
     KEY_BUDGET_KVM_MS, KEY_BUDGET_TCG_MS, KEY_SHOW_TIMEOUT_S,
     FieldProbe, key_budget_ms, key_tokens, keylag_verdict, uses_kvm,
@@ -1791,6 +1811,8 @@ def selftest() -> int:
         return EXIT_FAIL
     if not _glass_selftest():
         return EXIT_FAIL
+    if not _vkwin_selftest():
+        return EXIT_FAIL
     if not _view_selftest():
         return EXIT_FAIL
     if greeter_screen(Frame(64, 48, bytes(_blank_rgb(64, 48, prism_session.FBCON_BG)))) is not None:
@@ -2008,8 +2030,13 @@ class Watch:
     key_budget_ms: float = KEY_BUDGET_TCG_MS
     qemu: subprocess.Popen = field(init=False)
     timeline: prism_session.Timeline = field(init=False)
+    # The display read over VNC instead of screendumps (`--vnc`).
+    vnc: "vnc_screen.VncScreen | None" = field(default=None, init=False)
 
     def shot(self, qmp: fbcon_screen.Qmp) -> Frame | None:
+        if self.vnc is not None:
+            width, height, rgb = self.vnc.read()
+            return Frame(width, height, rgb)
         path = self.shots / "m1.ppm"
         path.unlink(missing_ok=True)
         with self.timeline.dump():
@@ -3363,6 +3390,236 @@ def music(args: argparse.Namespace) -> int:
 QUIT_TIMEOUT_S = 10.0
 
 
+# `vkcube --gpu` in the split session (`vkcube-gpu`): the line typed, the
+# line /bin/vkcube prints once its device and window are up, its rate line,
+# and the side of the frame a window scaled up from it could not out-resolve.
+VKWIN_APP = "vkcube"
+VKWIN_LINE = "vkcube --gpu"
+_VKWIN_DEVICE = re.compile(r"vkcube: drawing on (Virtio-GPU Venus.*?) in a (\d+)x(\d+) window")
+_VKWIN_RATE = re.compile(
+    r"vkcube: window ([0-9.]+) fps, worst gap ([0-9.]+) ms, renderer ([0-9.]+) ms, "
+    r"show ([0-9.]+) ms a frame")
+_VKWIN_SHOWN = re.compile(r"vkcube: (\d+) frames shown")
+UPSCALE_SIDE = 128
+
+
+def vkwin_rates(text: str) -> list[tuple[float, float, float, float]]:
+    """(fps, worst gap ms, renderer ms, show ms) of each rate line in `text`."""
+    return [tuple(float(g) for g in m.groups()) for m in _VKWIN_RATE.finditer(text)]
+
+
+def change_lines(rgb: bytes, width: int, rect: tuple[int, int, int, int]) -> tuple[int, int]:
+    """(columns, rows) of `rect` at which some pixel differs from its left or
+    upper neighbour. A frame of side n scaled up changes only on its n - 1
+    block edges, so it shows at most n - 1 of each."""
+    x, y, w, h = rect
+    cols: set[int] = set()
+    rows = 0
+    above = None
+    for row in range(y, y + h):
+        at = (row * width + x) * 3
+        line = rgb[at:at + w * 3]
+        for i in range(3, len(line), 3):
+            if line[i:i + 3] != line[i - 3:i]:
+                cols.add(i)
+        if above is not None and line != above:
+            rows += 1
+        above = line
+    return len(cols), rows
+
+
+def _vkwin_selftest() -> bool:
+    text = ("vkcube: window 59.5 fps, worst gap 21.5 ms, renderer 6.2 ms, show 4.1 ms a frame\n"
+            "prism: guest tile 50.0 fps, worst gap 30.0 ms, renderer 1.0 ms, show 1.0 ms a frame\n")
+    if vkwin_rates(text) != [(59.5, 21.5, 6.2, 4.1)]:
+        print(f"FAIL: selftest vkwin rates: {vkwin_rates(text)}")
+        return False
+    m = _VKWIN_DEVICE.search("vkcube: drawing on Virtio-GPU Venus (NVIDIA RTX 3500) in a 720x720 window")
+    if m is None or m.groups()[1:] != ("720", "720"):
+        print("FAIL: selftest vkwin device line")
+        return False
+    # A 2x2 frame scaled up 3 times changes on one column and one row; a
+    # ramp changes on every one.
+    quad = bytes([(10 * ((x // 3) + 2 * (y // 3))) for y in range(6) for x in range(6) for _ in range(3)])
+    ramp = bytes([x + 6 * y for y in range(6) for x in range(6) for _ in range(3)])
+    if change_lines(quad, 6, (0, 0, 6, 6)) != (1, 1) or change_lines(ramp, 6, (0, 0, 6, 6)) != (5, 5):
+        print("FAIL: selftest change lines")
+        return False
+    if change_lines(ramp, 6, (1, 1, 2, 2)) != (1, 1):
+        print("FAIL: selftest change lines of a sub-rect")
+        return False
+    return True
+
+
+def _to_prompt_plain(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """READY, GREETER and TERM over the VNC screen: the name and the right
+    password, without the timed and refused legs `watch` proves (they read
+    guest memory and screendumps, which a GL display has not got)."""
+    ready = state.wait(qmp, "prismd's ready line", lambda _q: parse_ready(_serial(state.serial_path)))
+    if ready is None:
+        return False
+    print(f"READY {ready.strip()}")
+    art = _art()
+    if state.wait_frame(qmp, "the greeter's login",
+                        lambda f: login_field(f) == art.k.name_prompt) is None:
+        return False
+    if not state.give_name(qmp, "GREETER"):
+        return False
+    state.send(qmp, prism_session.PASSWORD)
+    if state.wait_screen(qmp, "the prismterm shell prompt", lambda s: s.prompt_ready()) is None:
+        return False
+    print("TERM prismterm surface shows a shell prompt, read over VNC")
+    return True
+
+
+def _vkwin_frames(state: Watch, qmp: fbcon_screen.Qmp, rect: tuple[int, int, int, int]) -> bool:
+    """FRAMES and RATE: every read for VKGPU_RATE_S shows one whole frame of
+    the cube, and vkcube's rate lines over that time reach the floor."""
+    serial = state.serial_path
+    since = len(_serial(serial))
+    state.timeline.enter("vkcube's frames over VNC")
+    frames = torn = blank = 0
+    signatures = set()
+    end = time.monotonic() + prism_session.VKGPU_RATE_S
+    while time.monotonic() < end:
+        frame = state.shot(qmp)
+        if frame is None:
+            continue
+        frames += 1
+        tile = prism_session.gpu_tile(frame.rgb, frame.width, rect)
+        stamps = prism_session.frame_stamps(frame.rgb, frame.width, rect)
+        if not prism_session.gpu_drawn(tile) or stamps is None:
+            blank += 1
+            if blank <= 3:
+                (state.shots / f"vkwin-blank-{blank}.ppm").write_bytes(_ppm(frame.width, frame.height, frame.rgb))
+        elif stamps[0] != stamps[1]:
+            torn += 1
+            if torn <= 3:
+                (state.shots / f"vkwin-torn-{torn}.ppm").write_bytes(_ppm(frame.width, frame.height, frame.rgb))
+        signatures.add(tile[2])
+    print(f"VKWIN FRAMES {frames} read over VNC, {len(signatures)} different, {torn} torn, {blank} blank")
+    if frames < 10 or torn or blank or len(signatures) < 2:
+        print("FAIL: VKWIN FRAMES the window must show at least 10 reads of whole, "
+              "changing frames, none torn or blank")
+        return False
+    if state.wait(qmp, "vkcube's rate line", lambda _q: vkwin_rates(_serial_since(state, since)) or None) is None:
+        return False
+    rates = vkwin_rates(_serial_since(state, since))
+    worst = min(r[0] for r in rates)
+    last = rates[-1]
+    print(f"VKWIN RATE {len(rates)} lines, slowest {worst:.1f} fps; last {last[0]:.1f} fps, "
+          f"worst gap {last[1]:.1f} ms, renderer {last[2]:.1f} ms, show {last[3]:.1f} ms")
+    if worst < prism_session.VKGPU_MIN_FPS:
+        print(f"FAIL: VKWIN RATE below {prism_session.VKGPU_MIN_FPS:.0f} fps")
+        return False
+    return True
+
+
+def _vkcube_window(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """DEVICE, PLACED, DRAWN, SPIN, SHARP, FRAMES, RATE and CLOSED."""
+    serial = state.serial_path
+    screen = state.wait(qmp, "prism-wm's start", lambda _q: wm_screen(_serial(serial)))
+    if screen is None:
+        return False
+    since = len(_serial(serial))
+    state.send(qmp, type_keys(VKWIN_LINE) + " ret")
+    launched = state.wait(qmp, "prism-session to launch vkcube",
+                          lambda _q: parse_launched(_serial_since(state, since), VKWIN_APP))
+    if launched is None:
+        return False
+    device = state.wait(qmp, "vkcube's device line",
+                        lambda _q: _VKWIN_DEVICE.search(_serial_since(state, since)))
+    if device is None:
+        return False
+    side = (int(device.group(2)), int(device.group(3)))
+    print(f"VKWIN DEVICE {launched.line}; vkcube drawing on {device.group(1)} in a {side[0]}x{side[1]} window")
+
+    def floated(_q):
+        for m in _FLOATS.finditer(_serial_since(state, since)):
+            if int(m.group(2)) == launched.pid:
+                return m
+        return None
+
+    floats = state.wait(qmp, "prism-wm to float vkcube's window", floated)
+    if floats is None:
+        return False
+    surface = floats.groups()[:2]
+    rect = state.wait(qmp, "prismd to place vkcube's window",
+                      lambda _q: placed_rect(_serial_since(state, since), surface))
+    if rect is None:
+        return False
+    print(f"VKWIN PLACED surface {surface[0]} of {surface[1]} at {rect[0]},{rect[1]} {rect[2]}x{rect[3]}")
+    if (rect[2], rect[3]) != side or side[0] <= 128:
+        print(f"FAIL: VKWIN PLACED the window is not the {side[0]}x{side[1]} square vkcube draws, "
+              "or no larger than a 128-pixel frame")
+        return False
+
+    first = state.wait_frame(qmp, "the GPU's cube in vkcube's window",
+                             lambda f: prism_session.gpu_drawn(prism_session.gpu_tile(f.rgb, f.width, rect)))
+    if first is None:
+        return False
+    clear, colours, signature = prism_session.gpu_tile(first.rgb, first.width, rect)
+    print(f"VKWIN DRAWN clear {clear} colours {colours}")
+    if state.wait_frame(qmp, "the cube to turn",
+                        lambda f: prism_session.gpu_tile(f.rgb, f.width, rect)[2] != signature) is None:
+        return False
+    print("VKWIN SPIN turned")
+    cols, rows = change_lines(first.rgb, first.width, rect)
+    (state.shots / "vkwin.ppm").write_bytes(_ppm(first.width, first.height, first.rgb))
+    print(f"VKWIN SHARP colour changes at {cols} columns and {rows} rows "
+          f"(a {UPSCALE_SIDE}-pixel frame scaled up: at most {UPSCALE_SIDE - 1} of each)")
+    if min(cols, rows) < UPSCALE_SIDE:
+        print(f"FAIL: VKWIN SHARP the window could be a {UPSCALE_SIDE}-pixel frame scaled up")
+        return False
+
+    if not _vkwin_frames(state, qmp, rect):
+        return False
+
+    text = _serial(serial)
+    at = close_button(text, surface)
+    if at is None:
+        print(f"FAIL: VKWIN CLOSED prism-wm never said where surface {surface[0]}'s close button is")
+        return False
+    closing = len(text)
+    click(qmp, screen, at)
+    exited = f"session: pid {surface[1]} exited"
+    if not _wait_line(state, qmp, exited, closing):
+        return False
+    shown = _VKWIN_SHOWN.search(_serial_since(state, closing))
+    if shown is None:
+        print("FAIL: VKWIN CLOSED vkcube did not report the frames prismd sampled")
+        return False
+    print(f"VKWIN CLOSED the close button ended vkcube after {shown.group(1)} frames shown; "
+          f"the session reaped pid {surface[1]}")
+    return True
+
+
+def vkcube_gpu(args: argparse.Namespace) -> int:
+    state = _start(args)
+    if state is None:
+        return EXIT_SETUP
+    qemu = state.qemu
+    try:
+        qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
+        state.vnc = vnc_screen.VncScreen(args.vnc, time.monotonic() + 10)
+        if not _to_prompt_plain(state, qmp):
+            return EXIT_FAIL
+        if not _vkcube_window(state, qmp):
+            return EXIT_FAIL
+        print("PASS: vkcube --gpu in the split session's terminal opened /bin/vkcube as a prismd "
+              "client: Venus's cube drawn at its window's size, whole and changing in every read, "
+              "at the compositor's rate, and closed by its close button")
+        return 0
+    except (OSError, ConnectionError) as e:
+        print(f"FAIL: QMP or VNC: {e}")
+        return EXIT_FAIL
+    finally:
+        state.timeline.enter("stop")
+        qemu.kill()
+        qemu.wait()
+        print(state.timeline.report(state.shots))
+
+
 def quit_qemu(qemu: subprocess.Popen, qmp: "fbcon_screen.Qmp | None") -> None:
     """Stop QEMU with QMP `quit` on the scenario's own connection (QEMU
     serves one QMP client), so its wav audiodev writes the capture's header
@@ -3441,6 +3698,9 @@ def main(argv: list[str]) -> int:
     _live_args(ed)
     mu = sub.add_parser("music", help="boot QEMU to a prompt, start Music and play a WAV from the launcher")
     _live_args(mu)
+    vk = sub.add_parser("vkcube-gpu", help="boot the Venus machine to a prompt and run vkcube --gpu in a window")
+    vk.add_argument("--vnc", required=True, help="the VNC server's unix socket")
+    _live_args(vk)
     args = ap.parse_args(argv)
     if args.cmd == "selftest":
         return selftest()
@@ -3456,6 +3716,8 @@ def main(argv: list[str]) -> int:
         return edit(args)
     if args.cmd == "music":
         return music(args)
+    if args.cmd == "vkcube-gpu":
+        return vkcube_gpu(args)
     return watch(args)
 
 

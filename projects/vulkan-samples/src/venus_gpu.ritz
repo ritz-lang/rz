@@ -42,6 +42,10 @@ import spirv {
 import venus_caps {
     DeviceCaps, EXT_RECORD_BYTES, EXT_REPLY_HEAD, caps_from_reply, extension_count_from_reply,
 }
+import venus_ring {
+    COPY_PIXELS_AT, EXTRA_AT, EXTRA_BYTES, FRAME_REPLY_AT, FRAME_REPLY_BYTES, MAX_SIDE,
+    RING_BYTES, RING_RESOURCE, ReplyWindow, write_set_reply,
+}
 import venus_draw {
     FRAME_BYTES, FRAME_SIDE, MemNeed, PoolKind, SetBinding,
     buffer_memory_id, copied_pixels, desc_buf_id, desc_mem_id, desc_pool_id,
@@ -59,7 +63,7 @@ import venus_draw {
     stage_layout, stage_layout_sets, stage_layout_stages, stage_memory, stage_memory_address, stage_memory_query, stage_pass, stage_pass_inputs,
     stage_compute_pipeline, stage_pipeline, stage_pipeline_address, stage_pipeline_hello, stage_pipeline_mesh, stage_pipeline_patch, stage_pipeline_tasks, stage_pipeline_tex_index, stage_pool, stage_queue_get, clear_tex_index,
     stage_record, stage_record_side, stage_color_image, stage_copy_side, stage_framebuffer_side,
-    stage_pipeline_square, square_bytes, MAX_SIDE, depth_image_id, depth_memory_id,
+    stage_pipeline_square, square_bytes, depth_image_id, depth_memory_id,
     stage_depth_image, stage_depth_view, stage_pass_depth,
     stage_record_address, stage_record_address_draw, stage_record_dispatch, stage_record_draws,
     stage_record_mesh, stage_record_sets,
@@ -88,7 +92,6 @@ const API_VERSION_1_2: u32 = 0x0040_2000
 
 # Guest-chosen ids. The host records the ones the command stream sends.
 const CTX_ID: u32 = 1
-const RING_RESOURCE: u32 = 3
 const RING_ID: u64 = 0x201
 const INSTANCE_ID: u64 = 0x301
 const PHYS_ID: u64 = 0x401
@@ -96,12 +99,10 @@ const PHYS_ID: u64 = 0x401
 # How many GET_CAPSET_INFO indexes to walk looking for Venus.
 const CAPSET_SCAN: u32 = 8
 
-# Mesa's ring: 64-byte slots for the atomics, then a power-of-two buffer.
-# The extra region is where a reply is written: room for the copy of a
-# MAX_SIDE square and its header, and the blob ends on a page. The slot is 64 KiB so
+# Mesa's ring: 64-byte slots for the atomics, then a power-of-two buffer,
+# then the reply windows (venus_ring RING_BYTES). The slot is 64 KiB so
 # mobile_nerf's 33688-byte fragment fits in one command; the mask in
 # transact requires that size to be a power of two.
-const RESOURCE_BYTES: i64 = 143360
 const HEAD_AT: u64 = 0
 const TAIL_AT: u64 = 64
 const STATUS_AT: u64 = 128
@@ -111,8 +112,6 @@ const BUFFER_BYTES: i64 = 65536
 # One draw command. A shader module is inline in that command. The slot
 # matches the ring buffer, so a module and its header stay in one command.
 pub const CMD_BYTES: i64 = 65536
-const EXTRA_AT: u64 = 65728
-const EXTRA_BYTES: i64 = 77632
 
 # Host nanoseconds before it considers the ring idle. Long enough that an
 # 8 second wait does not race an idle transition.
@@ -129,7 +128,6 @@ const CMD_PROPERTIES: u32 = 6
 const CMD_QUEUE_FAMILIES: u32 = 7
 const CMD_CREATE_DEVICE: u32 = 11
 const CMD_ENUMERATE_DEVICE_EXTENSIONS: u32 = 14
-const CMD_SET_REPLY: u32 = 178
 const CMD_CREATE_RING: u32 = 188
 const CMD_NOTIFY: u32 = 190
 const GENERATE_REPLY: u32 = 1
@@ -179,7 +177,7 @@ const NAME_COUNT: u64 = 256
 const MIN_NAME: i64 = 8
 
 # How many extension records the reply region holds.
-const EXTENSIONS_FIT: i64 = (EXTRA_BYTES - EXT_REPLY_HEAD) / EXT_RECORD_BYTES
+const EXTENSIONS_FIT: i64 = ((EXTRA_BYTES as i64) - EXT_REPLY_HEAD) / EXT_RECORD_BYTES
 
 # One millisecond, this many times, is the ring wait.
 const WAIT_STEPS: i64 = 8000
@@ -252,7 +250,7 @@ impl VenusGpu
         let mapped: GpuHostMap = match gpu_map(RING_RESOURCE)
             Ok(got) => got
             Err(err) => return Err(fail_errno("gpu map", err))
-        if (RESOURCE_BYTES as u64) > mapped.size
+        if (RING_BYTES as u64) > mapped.size
             return Err(rejected("virtio gpu blob is shorter than the ring"))
         let started: Started = start_ring(header, mapped.va)?
         Ok(VenusGpu {
@@ -315,7 +313,7 @@ struct Started
 # Publish a ring in the zeroed blob at `base`, then create the instance and
 # the ordinary device on it.
 fn start_ring(header: CtrlHeader, base: u64) -> Result<Started, RunError>
-    span_from_ptr<u8>(base as *u8, RESOURCE_BYTES).zero()
+    span_from_ptr<u8>(base as *u8, RING_BYTES).zero()
     create_ring(header)?
     var seq: u32 = 1
     seq = submit_instance(base, seq)?
@@ -474,7 +472,7 @@ fn create_blob(header: CtrlHeader) -> Result<(), RunError>
         mem: VIRTIO_GPU_BLOB_MEM_HOST3D,
         flags: VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE,
         blob_id: 0,
-        size: RESOURCE_BYTES as u64,
+        size: RING_BYTES as u64,
         entries: entries,
     }
     exec(header, request)
@@ -510,7 +508,7 @@ fn write_ring_create(cs: @&Cs)
     cs.write_u32(0)
     cs.write_u32(RING_RESOURCE)
     cs.write_u64(0)
-    cs.write_u64(RESOURCE_BYTES as u64)
+    cs.write_u64(RING_BYTES as u64)
     cs.write_u64(IDLE_TIMEOUT_NS)
     cs.write_u64(HEAD_AT)
     cs.write_u64(TAIL_AT)
@@ -518,7 +516,7 @@ fn write_ring_create(cs: @&Cs)
     cs.write_u64(BUFFER_AT)
     cs.write_u64(BUFFER_BYTES as u64)
     cs.write_u64(EXTRA_AT)
-    cs.write_u64(EXTRA_BYTES as u64)
+    cs.write_u64(EXTRA_BYTES)
 
 # The vkCreateRingMESA command `open` submits. The byte count, or 0 when
 # `buf` is too short. Pointers in the command are 8-byte sizes.
@@ -537,17 +535,9 @@ fn create_ring(header: CtrlHeader) -> Result<(), RunError>
     let all: [u8] = @raw
     exec(header, Gpu3dRequest.Submit3d { bytes: all[0..n] })
 
-fn write_set_reply(cs: @&Cs)
-    cs.write_u32(CMD_SET_REPLY)
-    cs.write_u32(0)
-    write_present(cs, true)
-    cs.write_u32(RING_RESOURCE)
-    cs.write_u64(EXTRA_AT)
-    cs.write_u64(EXTRA_BYTES as u64)
-
 fn stage_instance(buf: [u8]) -> Staged
     var cs: Cs = Cs.new(buf)
-    write_set_reply(@&cs)
+    write_set_reply(@&cs, ReplyWindow.Shared)
     let flag_at: i64 = cs.written() + 4
     cs.write_u32(CMD_CREATE_INSTANCE)
     cs.write_u32(0)
@@ -585,7 +575,7 @@ pub fn stage_instance_command(buf: [u8]) -> i64
 
 fn stage_enumerate(buf: [u8]) -> Staged
     var cs: Cs = Cs.new(buf)
-    write_set_reply(@&cs)
+    write_set_reply(@&cs, ReplyWindow.Shared)
     let flag_at: i64 = cs.written() + 4
     cs.write_u32(CMD_ENUMERATE)
     cs.write_u32(0)
@@ -600,7 +590,7 @@ fn stage_enumerate(buf: [u8]) -> Staged
 
 fn stage_properties(buf: [u8]) -> Staged
     var cs: Cs = Cs.new(buf)
-    write_set_reply(@&cs)
+    write_set_reply(@&cs, ReplyWindow.Shared)
     let flag_at: i64 = cs.written() + 4
     cs.write_u32(CMD_PROPERTIES)
     cs.write_u32(GENERATE_REPLY)
@@ -612,7 +602,7 @@ fn stage_properties(buf: [u8]) -> Staged
 
 fn stage_queue_query(buf: [u8], count: u32, with_array: bool) -> Staged
     var cs: Cs = Cs.new(buf)
-    write_set_reply(@&cs)
+    write_set_reply(@&cs, ReplyWindow.Shared)
     let flag_at: i64 = cs.written() + 4
     cs.write_u32(CMD_QUEUE_FAMILIES)
     cs.write_u32(0)
@@ -636,7 +626,7 @@ pub fn stage_queue_count_command(buf: [u8]) -> i64
 # count. The byte count, or 0 when `buf` is short.
 pub fn stage_extensions_command(buf: [u8], count: u32) -> i64
     var cs: Cs = Cs.new(buf)
-    write_set_reply(@&cs)
+    write_set_reply(@&cs, ReplyWindow.Shared)
     let flag_at: i64 = cs.written() + 4
     cs.write_u32(CMD_ENUMERATE_DEVICE_EXTENSIONS)
     cs.write_u32(0)
@@ -775,7 +765,7 @@ fn write_index_chain(cs: @&Cs)
 
 fn stage_device(buf: [u8], family: u32, tess: bool) -> Staged
     var cs: Cs = Cs.new(buf)
-    write_set_reply(@&cs)
+    write_set_reply(@&cs, ReplyWindow.Shared)
     let flag_at: i64 = cs.written() + 4
     cs.write_u32(CMD_CREATE_DEVICE)
     cs.write_u32(0)
@@ -826,7 +816,7 @@ pub fn stage_device_tessellation(buf: [u8], family: u32) -> i64
 # device command stays 228 bytes and does not enable either feature.
 pub fn stage_device_address(buf: [u8], family: u32) -> i64
     var cs: Cs = Cs.new(buf)
-    write_set_reply(@&cs)
+    write_set_reply(@&cs, ReplyWindow.Shared)
     let flag_at: i64 = cs.written() + 4
     cs.write_u32(CMD_CREATE_DEVICE)
     cs.write_u32(0)
@@ -866,7 +856,7 @@ pub fn stage_device_address(buf: [u8], family: u32) -> i64
 # runtime array.
 pub fn stage_device_indexing(buf: [u8], family: u32) -> i64
     var cs: Cs = Cs.new(buf)
-    write_set_reply(@&cs)
+    write_set_reply(@&cs, ReplyWindow.Shared)
     let flag_at: i64 = cs.written() + 4
     cs.write_u32(CMD_CREATE_DEVICE)
     cs.write_u32(0)
@@ -905,7 +895,7 @@ pub fn stage_device_indexing(buf: [u8], family: u32) -> i64
 # The byte count, or 0 when `buf` is short.
 pub fn stage_device_ray(buf: [u8], family: u32) -> i64
     var cs: Cs = Cs.new(buf)
-    write_set_reply(@&cs)
+    write_set_reply(@&cs, ReplyWindow.Shared)
     let flag_at: i64 = cs.written() + 4
     cs.write_u32(CMD_CREATE_DEVICE)
     cs.write_u32(0)
@@ -950,7 +940,7 @@ pub fn stage_device_ray(buf: [u8], family: u32) -> i64
 # The byte count, or 0 when `buf` is short.
 pub fn stage_device_query(buf: [u8], family: u32) -> i64
     var cs: Cs = Cs.new(buf)
-    write_set_reply(@&cs)
+    write_set_reply(@&cs, ReplyWindow.Shared)
     let flag_at: i64 = cs.written() + 4
     cs.write_u32(CMD_CREATE_DEVICE)
     cs.write_u32(0)
@@ -1006,7 +996,7 @@ fn write_mesh_chain(cs: @&Cs)
 # The byte count, or 0 when `buf` is short.
 pub fn stage_device_mesh(buf: [u8], family: u32) -> i64
     var cs: Cs = Cs.new(buf)
-    write_set_reply(@&cs)
+    write_set_reply(@&cs, ReplyWindow.Shared)
     let flag_at: i64 = cs.written() + 4
     cs.write_u32(CMD_CREATE_DEVICE)
     cs.write_u32(0)
@@ -1073,10 +1063,14 @@ fn write_ring(base: u64, tail: u32, bytes: [u8]) -> u32
     tail +% (n as u32)
 
 fn zero_extra(base: u64)
-    span_from_ptr<u8>((base + EXTRA_AT) as *u8, EXTRA_BYTES).zero()
+    extra(base).zero()
 
 fn extra(base: u64) -> Span<u8>
-    span_from_ptr<u8>((base + EXTRA_AT) as *u8, EXTRA_BYTES)
+    span_from_ptr<u8>((base + EXTRA_AT) as *u8, EXTRA_BYTES as i64)
+
+# The frame window, where a square's copy replies (venus_ring FRAME_REPLY_AT).
+fn frame_reply(base: u64) -> Span<u8>
+    span_from_ptr<u8>((base + FRAME_REPLY_AT) as *u8, FRAME_REPLY_BYTES as i64)
 
 fn notify(seq: u32) -> Result<(), RunError>
     var raw: [32]u8 = [0; 32]
@@ -3510,7 +3504,7 @@ impl VenusGpu
     pub fn open_square(self: @&VenusGpu, side: u32, vert: [u8], frag: [u8],
                        vertex_bytes: i64) -> Result<(), RunError>
         if side < 1 or side > MAX_SIDE
-            return Err(rejected("venus square is not 1 to 128 pixels"))
+            return Err(rejected("venus square is not 1 to MAX_SIDE pixels"))
         if vertex_bytes < 4 or (vertex_bytes & 3) != 0
             return Err(rejected("venus square has no vertex buffer"))
         self.square = 0
@@ -3585,11 +3579,13 @@ impl VenusGpu
         self.square
 
     # Draw `count` vertices into the open square and read it back: its
-    # RGBA8 bytes, valid until the next draw. The command buffer and fence
+    # RGBA8 bytes, a view of the ring's frame window that the next draw
+    # overwrites. The caller may change them. The command buffer and fence
     # are made for the frame and released after it.
     pub fn draw_square(self: @&VenusGpu, vertices: [u8], count: u32) -> Result<Span<u8>, RunError>
         if self.square == 0
             return Err(rejected("venus square is not open"))
+        frame_reply(self.ring_va).slice(0, COPY_PIXELS_AT).zero()
         if self.square_checked
             return self.draw_square_batched(vertices, count)
         let drawn: Span<u8> = self.draw_square_checked(vertices, count)?
@@ -3647,25 +3643,21 @@ impl VenusGpu
         self.submit_staged(@cmd, waited, "venus wait", true)?
         let copied: i64 = stage_copy_side(@cmd, side)
         self.submit_staged(@cmd, copied, "venus copy", true)?
-        self.take_square_pixels(side)?
+        let pixels: Span<u8> = self.take_square_pixels(side)?
         let dead_fence: i64 = stage_destroy_fence(@cmd)
         self.submit_staged(@cmd, dead_fence, "venus destroy fence", false)?
         let dead_pool: i64 = stage_destroy_pool(@cmd)
         self.submit_staged(@cmd, dead_pool, "venus destroy pool", false)?
-        Ok(span_from_vec<u8>(@self.pixels))
+        Ok(pixels)
 
-    # The `side`-pixel square the last copy left in the reply, kept in
-    # self.pixels.
-    fn take_square_pixels(self: @&VenusGpu, side: u32) -> Result<Span<u8>, RunError>
+    # The `side`-pixel square the last copy left in the frame window.
+    fn take_square_pixels(self: @VenusGpu, side: u32) -> Result<Span<u8>, RunError>
         let bytes: i64 = square_bytes(side)
-        let reply: Span<u8> = extra(self.ring_va)
+        let reply: Span<u8> = frame_reply(self.ring_va)
         let at: i64 = copied_pixels(reply, bytes)
         if at < 0 or at + bytes > reply.len
             return Err(rejected("venus frame copy is missing"))
-        self.pixels.clear()
-        if not self.pixels.push_span(reply.slice(at, at + bytes))
-            return Err(rejected("venus frame does not fit"))
-        Ok(span_from_vec<u8>(@self.pixels))
+        Ok(reply.slice(at, at + bytes))
 
 impl Device for VenusGpu
     fn begin_sample(self: @&VenusGpu, id: StrView) -> Result<(), RunError>

@@ -72,7 +72,9 @@ giving the pane back to the terminal.
 and publishes it in a shared frame the session's tile shows; once the
 renderer exits, rzsh closes the tile
 (`src/protocol/guest_frame.ritz`, `src/session/shared_guest.ritz`;
-[docs/VULKAN.md](docs/VULKAN.md)).
+[docs/VULKAN.md](docs/VULKAN.md)). In the split session (`mode=prism-v2`)
+the same command asks the session to launch `/bin/vkcube`, which draws the
+cube in a prismd window of its own.
 `projects/indium/tools/test_prism_boot.sh` drives it in QEMU. These images
 need a booted Harland; they do not run on the host.
 

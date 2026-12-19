@@ -106,6 +106,9 @@ RUNTIME_SHIM = $(HARLAND_DIR)/../ritz/runtime/ritz_start.harland.x86_64.o
 LINKER_PIE = ../ritz/runtime/harland/linker_pie.ld
 # Freedoom's first map. /bin/doom opens this path.
 DOOM_WAD = $(REPO_ROOT)/projects/doom/test/fixtures/e1m1.wad
+# The GPU cube's two shaders, where /bin/vkcube and `vulkan-samples cube`
+# read them (vulkan-samples run.ritz ROOTS): /share is in a session app's view.
+CUBE_SHADERS = $(REPO_ROOT)/projects/vulkan-samples/shaders/hello_triangle
 # Prism's splash and wallpaper, which the session reads from /usr/share/indium,
 # and imgview-sample.png, a picture for the image viewer to open.
 # The splash ships pre-decoded (prism session/art.ritz's .xrgb), written from
@@ -136,6 +139,7 @@ DEVBOX_INITRAMFS = \
 	--dir $(STEVEN_HOME):/home/harland/.steven \
 	--dir $(STEVEN_SHARE):/usr/share/steven \
 	--file $(DOOM_WAD):/share/doom/e1m1.wad \
+	--dir $(CUBE_SHADERS):/share/vulkan-samples/shaders/hello_triangle \
 	--file $(SPLASH_XRGB):/usr/share/indium/indium.xrgb \
 	--file $(INDIUM_ASSETS)/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png \
 	--file $(INDIUM_ASSETS)/imgview-sample.png:/usr/share/indium/imgview-sample.png \

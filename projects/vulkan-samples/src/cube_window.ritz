@@ -1,0 +1,247 @@
+# cube_window: the GPU's cube in a prismd window of its own (`vkcube --gpu`
+# in a terminal of the split session).
+#
+# Each frame is drawn at the window's side, copied into an idle buffer of
+# the surface and committed. prismd samples only a committed buffer, so no
+# frame is shown half written, and it says when it has (FrameCallback). The
+# next frame is drawn while the last waits for that callback: one frame
+# ahead of the compositor, at its rate.
+
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms }
+
+import prism.session.guest_rate { GuestRate, RateReport }
+import prism.term.display { Buffer, DisplayError, DisplayEvent, DisplayPort }
+import prism.types.rect { Rect, Size }
+
+import cube_run { CLEAR_BLUE, CLEAR_RG, CubeDrawer, OPAQUE, stamp_frame }
+import device { RunError }
+import venus_ring { MAX_SIDE }
+
+const PIXEL_BYTES: i64 = 4
+# How long the loop parks when it has a frame and no buffer to put it in:
+# a callback ends the park sooner.
+const PARK_MS: i64 = 16
+const RATE_SUBJECT: StrView = "vkcube: window"
+
+# What draws the cube's frames: Venus on Harland, a fake in a test.
+pub trait Squares
+    # The cube in a `side`-pixel square: its RGBA8 bytes, valid until the
+    # next draw.
+    fn frame(self: @&Self, side: u32) -> Result<Span<u8>, RunError>
+
+impl Squares for CubeDrawer
+    fn frame(self: @&CubeDrawer, side: u32) -> Result<Span<u8>, RunError>
+        self.draw(side)
+
+# The square a window of `size` shows: its shorter edge, no larger than a
+# readback holds; 0 before it has a size.
+pub fn side_for(size: Size) -> u32
+    let edge: u32 = if size.width < size.height then size.width else size.height
+    if edge > MAX_SIDE
+        return MAX_SIDE
+    edge
+
+# Copy `square`, a `side`-pixel RGBA8 frame, into the middle of `buffer`
+# and fill the rest of its rows with the clear colour. False, and nothing
+# written, when the frame's bytes are not side * side pixels or the buffer
+# cannot hold the frame: no room for it, rows narrower than the width, or
+# too few bytes for the height.
+pub fn blit_square(square: Span<u8>, side: i64, buffer: @Buffer) -> bool
+    let width: i64 = buffer.width()
+    let height: i64 = buffer.height()
+    let stride: i64 = buffer.stride()
+    let pixels: Span<u8> = buffer.pixels()
+    if side < 1 or side > width or side > height
+        return false
+    if square.len() != side * side * PIXEL_BYTES
+        return false
+    if stride < width * PIXEL_BYTES or pixels.len() / stride < height
+        return false
+    let left: i64 = (width - side) / 2
+    let top: i64 = (height - side) / 2
+    let row_bytes: i64 = side * PIXEL_BYTES
+    for y in 0..height
+        let row: Span<u8> = pixels.slice(y * stride, y * stride + width * PIXEL_BYTES)
+        if y < top or y >= top + side
+            fill_clear(row)
+        else
+            let at: i64 = left * PIXEL_BYTES
+            fill_clear(row.slice(0, at))
+            let from: i64 = (y - top) * row_bytes
+            let line: Span<u8> = square.slice(from, from + row_bytes)
+            let _copied = row.slice(at, at + row_bytes).copy_from(line)
+            fill_clear(row.slice(at + row_bytes, row.len()))
+    true
+
+fn fill_clear(row: Span<u8>)
+    var at: i64 = 0
+    while at + PIXEL_BYTES <= row.len()
+        row[at] = CLEAR_RG
+        row[at + 1] = CLEAR_RG
+        row[at + 2] = CLEAR_BLUE
+        row[at + 3] = OPAQUE
+        at += PIXEL_BYTES
+
+# How one turn of the window ended.
+pub enum Turn
+    Presented               # a frame was committed
+    Waiting                 # nothing to commit yet: no size, or no idle buffer
+    Closed                  # prismd closed the window
+
+# A frame drawn and not yet committed.
+struct Drawn
+    pixels: Span<u8>            # a view of the drawer's frame, until its next draw
+    side: u32
+    draw_us: i64
+
+# The window: its display, what draws its frames, and their count.
+pub struct CubeWindow<D: DisplayPort, S: Squares>
+    display: D
+    squares: S
+    side: u32                   # the configured square; 0 before a Configure
+    drawn: Option<Drawn>
+    stamped: u64                # frames drawn, the next stamp's number
+    shown: i64                  # frames prismd has sampled
+    draw_us: i64                # the committed frame's draw time
+    show_us: i64                # its copy and commit time
+    clock: Instant
+    rate: GuestRate
+    closed: bool                # prismd closed the window: nothing more is drawn
+
+impl<D: DisplayPort, S: Squares> CubeWindow<D, S>
+    # A window over `display`'s surface, its frames drawn by `squares`.
+    pub fn new(display: D, squares: S) -> CubeWindow<D, S>
+        CubeWindow {
+            display: display,
+            squares: squares,
+            side: 0,
+            drawn: None,
+            stamped: 0,
+            shown: 0,
+            draw_us: 0,
+            show_us: 0,
+            clock: Instant.now(),
+            rate: GuestRate.new(0),
+            closed: false,
+        }
+
+    # The display, for a caller that drives or inspects it.
+    pub fn display(self: @&CubeWindow<D, S>) -> @&D
+        @&self.display
+
+    # What draws the frames.
+    pub fn squares(self: @&CubeWindow<D, S>) -> @&S
+        @&self.squares
+
+    # How many frames prismd has sampled.
+    pub fn shown(self: @CubeWindow<D, S>) -> i64
+        self.shown
+
+    # Handle prismd's events, draw the next frame if none is waiting, and
+    # commit it if a buffer is idle. Err when a draw fails.
+    pub fn step(self: @&CubeWindow<D, S>) -> Result<Turn, RunError>
+        if self.closed
+            return Ok(Turn.Closed)
+        loop
+            let event: DisplayEvent = match self.display.poll()
+                Some(e) => e
+                None => break
+            match event
+                DisplayEvent.Configure(c) =>
+                    self.side = side_for(Size.new(c.width, c.height))
+                    self.display.ack_configure(c.serial)
+                DisplayEvent.Close =>
+                    self.display.ack_close()
+                    self.closed = true
+                    return Ok(Turn.Closed)
+                DisplayEvent.FrameCallback(_) => self.frame_shown()
+                DisplayEvent.Key(_) => pass
+                DisplayEvent.Pointer(_) => pass
+                DisplayEvent.Focus(_) => pass
+                DisplayEvent.BufferRelease(_) => pass
+                DisplayEvent.ClipboardSend(_) => pass
+                DisplayEvent.ClipboardReady(_) => pass
+                DisplayEvent.ClipboardRefused(_) => pass
+                DisplayEvent.ClipboardLost => pass
+        if self.side == 0
+            return Ok(Turn.Waiting)
+        let frame: Drawn = self.frame_at(self.side)?
+        let buffer: Buffer = match self.display.acquire()
+            Some(b) => b
+            None => return Ok(Turn.Waiting)
+        let copy_at: Instant = Instant.now()
+        if not blit_square(frame.pixels, frame.side as i64, @buffer)
+            return Ok(Turn.Waiting)
+        let damage: [1]Rect = [Rect.full(buffer.width() as u32, buffer.height() as u32)]
+        match self.display.commit(buffer.id(), @damage)
+            Ok(_) =>
+                self.drawn = None
+                self.draw_us = frame.draw_us
+                self.show_us = micros_since(copy_at)
+                Ok(Turn.Presented)
+            Err(e) =>
+                match e
+                    DisplayError.Busy => Ok(Turn.Waiting)
+                    DisplayError.NoBuffer => Ok(Turn.Waiting)
+                    DisplayError.Closed => self.close()
+                    DisplayError.NoDisplay => self.close()
+
+    # Turn until prismd closes the window, then give the surface back: the
+    # frames shown. Err when a draw fails.
+    pub fn run(self: @&CubeWindow<D, S>) -> Result<i64, RunError>
+        loop
+            match self.step()
+                Ok(turn) =>
+                    match turn
+                        Turn.Presented => pass
+                        Turn.Waiting => self.display.wait(duration_ms(PARK_MS))
+                        Turn.Closed => break
+                Err(e) =>
+                    self.display.destroy_surface()
+                    return Err(e)
+        self.display.destroy_surface()
+        Ok(self.shown)
+
+    fn close(self: @&CubeWindow<D, S>) -> Result<Turn, RunError>
+        self.closed = true
+        Ok(Turn.Closed)
+
+    # The frame waiting to be committed, drawn now at `side` when there is
+    # none or it is another side's.
+    fn frame_at(self: @&CubeWindow<D, S>, side: u32) -> Result<Drawn, RunError>
+        match self.drawn
+            Some(d) =>
+                if d.side == side
+                    return Ok(d)
+            None => pass
+        let draw_at: Instant = Instant.now()
+        let pixels: Span<u8> = self.squares.frame(side)?
+        self.stamped += 1
+        stamp_frame(pixels, side as i64, self.stamped)
+        let d = Drawn { pixels: pixels, side: side, draw_us: micros_since(draw_at) }
+        self.drawn = Some(d)
+        Ok(d)
+
+    # prismd sampled a committed frame: count it, and print the rate once a
+    # window of them has passed.
+    fn frame_shown(self: @&CubeWindow<D, S>)
+        self.shown += 1
+        let now_us: i64 = micros_since(self.clock)
+        self.rate.shown(now_us, self.draw_us, self.show_us)
+        match self.rate.report(now_us)
+            Some(r) =>
+                var line: String = string_new()
+                r.write_line(RATE_SUBJECT, @&line)
+                print("{line.as_view()}")
+            None => pass
+
+fn micros_since(start: Instant) -> i64
+    match Instant.now().duration_since(start)
+        Some(d) => d.as_micros()
+        None => 0

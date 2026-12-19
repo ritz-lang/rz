@@ -242,7 +242,9 @@ session grants it a copy holding WRITE alone when the app registry lists
 (`broker/session.ritz`, `protocol/control.ritz`). test_prism_boot.sh's
 `gpu` stage shows both on a virtio-gpu with `/bin/gpu-probe`. A program
 in a terminal pane reaches the session through prismterm's relay, which
-carries no answer, so it has no GPU in a split session yet. In the v1 desktop
+carries no answer, so it gets no GPU itself in a split session: it asks the
+session to launch an app whose entry lists `gpu`, as `vkcube --gpu` asks
+for `/bin/vkcube` (VULKAN.md, "In the split session"). In the v1 desktop
 (`make prism`) the shell inherits the session's GPU, and `vkcube --gpu`
 shows the first frames on screen a GPU drew: VULKAN.md, "The GPU's cube".
 

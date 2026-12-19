@@ -1,0 +1,269 @@
+# The cube's own window: the side it draws at, how a frame lands in a
+# buffer, and the loop that draws one frame ahead of prismd's callbacks.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { Duration }
+
+import prism.api.clipboard { ClipError }
+import prism.term.display {
+    Buffer, DisplayError, DisplayEvent, DisplayPort, SurfaceConfigure,
+}
+import prism.types.hints { SizeHints }
+import prism.types.rect { Rect, Size }
+
+import cube_run { CLEAR_BLUE, CLEAR_RG }
+import cube_window { CubeWindow, Squares, Turn, blit_square, side_for }
+import device { RunError }
+import venus_ring { MAX_SIDE }
+
+[[test]]
+fn test_side_for_is_the_shorter_edge_within_the_readback() -> i32
+    assert side_for(Size.new(720, 720)) == 720
+    assert side_for(Size.new(800, 600)) == 600, "the shorter edge"
+    assert side_for(Size.new(4000, 3000)) == MAX_SIDE, "no more than a reply holds"
+    assert side_for(Size.zero()) == 0, "no size yet: nothing to draw"
+    assert side_for(Size.new(500, 0)) == 0
+    0
+
+# A `side` square whose pixels are all `v`.
+fn square_of(side: i64, v: u8) -> Vec<u8>
+    var px: Vec<u8> = vec_zeroed<u8>(side * side * 4)
+    for i in 0..px.len()
+        px[i] = v
+    px
+
+[[test]]
+fn test_blit_square_centres_the_frame_and_clears_the_rest() -> i32
+    let stride: i64 = 32
+    var bytes: Vec<u8> = vec_zeroed<u8>(stride * 4)
+    let buffer: Buffer = Buffer.new(1, 6, 4, stride, span_from_vec<u8>(@bytes))
+    var square: Vec<u8> = square_of(2, 200)
+    assert blit_square(span_from_vec<u8>(@square), 2, @buffer)
+    # Columns 2..4 of rows 1..3 hold the frame.
+    assert bytes[1 * stride + 2 * 4] == 200, "the frame's first pixel"
+    assert bytes[2 * stride + 3 * 4 + 3] == 200, "its last"
+    assert bytes[1 * stride + 1 * 4] == CLEAR_RG, "left of it: the clear colour"
+    assert bytes[1 * stride + 1 * 4 + 2] == CLEAR_BLUE
+    assert bytes[1 * stride + 1 * 4 + 3] == 255, "opaque"
+    assert bytes[0] == CLEAR_RG, "the row above"
+    assert bytes[3 * stride + 5 * 4 + 2] == CLEAR_BLUE, "the row below"
+    assert bytes[0 * stride + 6 * 4] == 0, "past the width: the stride's padding is left"
+    0
+
+[[test]]
+fn test_blit_square_refuses_what_does_not_fit() -> i32
+    var bytes: Vec<u8> = vec_zeroed<u8>(32 * 4)
+    let buffer: Buffer = Buffer.new(1, 6, 4, 32, span_from_vec<u8>(@bytes))
+    var big: Vec<u8> = square_of(5, 1)
+    assert not blit_square(span_from_vec<u8>(@big), 5, @buffer), "taller than the buffer"
+    var short: Vec<u8> = square_of(2, 1)
+    assert not blit_square(span_from_vec<u8>(@short), 3, @buffer), "fewer bytes than the side"
+    let narrow: Buffer = Buffer.new(1, 6, 4, 16, span_from_vec<u8>(@bytes))
+    assert not blit_square(span_from_vec<u8>(@short), 2, @narrow), "rows narrower than the width"
+    let few: Buffer = Buffer.new(1, 6, 5, 32, span_from_vec<u8>(@bytes))
+    assert not blit_square(span_from_vec<u8>(@short), 2, @few), "too few bytes for the height"
+    0
+
+# Frames of one colour, its number, at whatever side the window asks for.
+struct FakeSquares
+    pixels: Vec<u8>
+    draws: i64
+    last_side: u32
+
+impl Squares for FakeSquares
+    fn frame(self: @&FakeSquares, side: u32) -> Result<Span<u8>, RunError>
+        self.draws += 1
+        self.last_side = side
+        self.pixels = square_of(side as i64, 100 + self.draws as u8)
+        Ok(span_from_vec<u8>(@self.pixels))
+
+fn fake_squares() -> FakeSquares
+    FakeSquares { pixels: vec_new<u8>(), draws: 0, last_side: 0 }
+
+# One buffer, a queue of events, and a record of commits: prismd as the
+# window sees it. A commit holds the buffer until the test sends its
+# FrameCallback.
+struct FakeDisplay
+    width: u32
+    height: u32
+    pixels: Vec<u8>
+    events: Vec<DisplayEvent>
+    next: i64
+    in_flight: bool
+    commits: i64
+    acked: u32
+    closed_acked: bool
+    destroyed: bool
+    waits: i64
+
+fn fake_display(width: u32, height: u32) -> FakeDisplay
+    FakeDisplay {
+        width: width, height: height,
+        pixels: vec_zeroed<u8>((width as i64) * (height as i64) * 4),
+        events: vec_new<DisplayEvent>(), next: 0, in_flight: false, commits: 0, acked: 0,
+        closed_acked: false, destroyed: false, waits: 0,
+    }
+
+impl FakeDisplay
+    fn push(self: @&FakeDisplay, event: DisplayEvent)
+        self.events.push(event)
+
+impl DisplayPort for FakeDisplay
+    fn size(self: @FakeDisplay) -> Size
+        Size.new(self.width, self.height)
+
+    fn acquire(self: @&FakeDisplay) -> Option<Buffer>
+        if self.in_flight
+            return None
+        Some(Buffer.new(7, self.width as i64, self.height as i64, (self.width as i64) * 4,
+                        span_from_vec<u8>(@self.pixels)))
+
+    fn commit(self: @&FakeDisplay, buffer: u32, damage: [Rect]) -> Result<(), DisplayError>
+        if self.in_flight
+            return Err(DisplayError.Busy)
+        self.in_flight = true
+        self.commits += 1
+        Ok(())
+
+    fn poll(self: @&FakeDisplay) -> Option<DisplayEvent>
+        if self.next >= self.events.len()
+            return None
+        let event: DisplayEvent = self.events.get(self.next)
+        self.next += 1
+        Some(event)
+
+    fn wait(self: @&FakeDisplay, timeout: Duration)
+        self.waits += 1
+
+    fn ack_configure(self: @&FakeDisplay, serial: u32)
+        self.acked = serial
+
+    fn set_title(self: @&FakeDisplay, title: StrView)
+        pass
+
+    fn set_size_hint(self: @&FakeDisplay, hints: SizeHints)
+        pass
+
+    fn set_text_anchor(self: @&FakeDisplay, anchor: Option<Rect>)
+        pass
+
+    fn ack_close(self: @&FakeDisplay)
+        self.closed_acked = true
+
+    fn destroy_surface(self: @&FakeDisplay)
+        self.destroyed = true
+
+    fn offer_text(self: @&FakeDisplay)
+        pass
+
+    fn request_text(self: @&FakeDisplay)
+        pass
+
+    fn send_text(self: @&FakeDisplay, channel: u64, text: StrView) -> Result<(), ClipError>
+        Ok(())
+
+    fn receive_text(self: @&FakeDisplay, channel: u64) -> Result<String, ClipError>
+        Ok(string_new())
+
+type Window = CubeWindow<FakeDisplay, FakeSquares>
+
+fn configure(width: u32, height: u32, serial: u32) -> DisplayEvent
+    let size = SurfaceConfigure { width: width, height: height, scale: 1, serial: serial }
+    DisplayEvent.Configure(size)
+
+[[test_helper]]
+fn turn_of(window: @&Window) -> Turn
+    match window.step()
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the fake draws every frame"
+            Turn.Closed
+
+# Nothing is drawn before prismd sizes the window; after a Configure the
+# window acknowledges it, draws at its side and commits.
+[[test]]
+fn test_window_draws_once_configured_and_acknowledges_the_size() -> i32
+    var window: Window = CubeWindow.new(fake_display(8, 8), fake_squares())
+    match turn_of(@&window)
+        Turn.Waiting => pass
+        _ =>
+            assert false, "no Configure: nothing to draw"
+    assert window.squares().draws == 0
+    window.display().push(configure(8, 8, 3))
+    match turn_of(@&window)
+        Turn.Presented => pass
+        _ =>
+            assert false, "configured: a frame is committed"
+    assert window.display().acked == 3, "the Configure is acknowledged"
+    assert window.squares().last_side == 8
+    assert window.display().commits == 1
+    assert window.display().pixels[0] != 101, "the corner carries the frame's stamp"
+    assert window.display().pixels[4] == 101, "the frame's own pixels"
+    0
+
+# The next frame is drawn while the last waits for its callback, and goes
+# out only once the callback has come: one frame ahead, never two.
+[[test]]
+fn test_window_draws_one_frame_ahead_of_the_callback() -> i32
+    var window: Window = CubeWindow.new(fake_display(8, 8), fake_squares())
+    window.display().push(configure(8, 8, 1))
+    let _first: Turn = turn_of(@&window)
+    match turn_of(@&window)
+        Turn.Waiting => pass
+        _ =>
+            assert false, "the first frame is still in flight"
+    assert window.squares().draws == 2, "the second frame is drawn meanwhile"
+    let _again: Turn = turn_of(@&window)
+    assert window.squares().draws == 2, "not a third while the second waits"
+    assert window.display().commits == 1
+    window.display().in_flight = false
+    window.display().push(DisplayEvent.FrameCallback(1))
+    match turn_of(@&window)
+        Turn.Presented => pass
+        _ =>
+            assert false, "the callback lets the drawn frame go"
+    assert window.display().commits == 2
+    assert window.display().pixels[4] == 102, "the second frame"
+    assert window.shown() == 1, "one frame reached the screen"
+    0
+
+# A resize draws the next frame at the new side; a frame drawn at the old
+# one is not committed.
+[[test]]
+fn test_window_redraws_at_a_new_side() -> i32
+    var window: Window = CubeWindow.new(fake_display(8, 8), fake_squares())
+    window.display().push(configure(8, 8, 1))
+    let _first: Turn = turn_of(@&window)
+    let _ahead: Turn = turn_of(@&window)
+    window.display().width = 6
+    window.display().height = 6
+    window.display().in_flight = false
+    window.display().push(configure(6, 6, 2))
+    let _resized: Turn = turn_of(@&window)
+    assert window.squares().last_side == 6, "drawn again at the new side"
+    assert window.display().acked == 2
+    assert window.display().commits == 2
+    0
+
+# Close is answered, the surface given back, and the loop ends.
+[[test]]
+fn test_window_closes_when_prismd_asks() -> i32
+    var window: Window = CubeWindow.new(fake_display(8, 8), fake_squares())
+    window.display().push(configure(8, 8, 1))
+    window.display().push(DisplayEvent.Close)
+    match turn_of(@&window)
+        Turn.Closed => pass
+        _ =>
+            assert false, "Close ends the window"
+    assert window.display().closed_acked, "the Close is answered"
+    match window.run()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a closed window runs no more"
+    assert window.display().destroyed, "the surface goes back to prismd"
+    0

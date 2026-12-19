@@ -34,7 +34,9 @@ through Venus (on a `make prism GPU=venus` machine). rzsh runs
    GPU rasterizes the lit triangles with hello_triangle's own shaders into
    the square's colour image, depth-tested (LESS) against a D16 attachment.
    The whole frame goes to the host in one ring trip and the image comes
-   back through the ring's reply window.
+   back in the same trip: the copy replies into a frame window of the
+   ring's blob that holds a 1024×1024 square (`vulkan-samples`
+   `venus_ring.ritz`), past the window every other command replies into.
 4. The program publishes the frame into a slot neither the newest frame
    nor the session's claimed one holds. The session claims the newest
    whole frame before reading it and marks it presented, so it never
@@ -49,9 +51,9 @@ through Venus (on a `make prism GPU=venus` machine). rzsh runs
 
 A side change rebuilds the device's objects at the new size, as a
 swapchain rebuild would. The frame is copied by the CPU twice (the
-readback and the session's blit); scanning out the GPU image directly is
-the compositor's job (GPU.md, #5825). The readback holds 128×128 at most
-(the ring's reply window), so a large tile shows the frame scaled up.
+publish into a slot and the session's blit); scanning out the GPU image
+directly is the compositor's job (GPU.md, #5825). A guest frame's slot holds
+512×512 at most, so a tile larger than that shows the frame scaled up.
 
 test_prism_boot.sh's `vkcube-gpu` stage proves it on a Venus host: the
 tile shows Venus's clear colour and a lit face's many colours, it changes
@@ -62,6 +64,33 @@ rate lines must reach `VKGPU_MIN_FPS`; Harland wakes a sleeper only on its
 100 Hz tick, which holds the tile near 50 fps (#6442). `Ctrl-C` then
 stops the renderer, and the tile closes with it: rzsh writes `vkcube-off`
 once the renderer has gone, however it ended.
+
+## In the split session: the cube's own window
+
+In the split session (`mode=prism-v2`) a terminal pane has no
+PRISM_SESSION, only the token its terminal relays requests under
+(`PRISM_CONTROL_TOKEN`). There `vulkan-samples cube` asks the session to
+`launch vkcube` and ends; the session starts `/bin/vkcube` (registry entry
+`vkcube`, `toplevel | direct | gpu`) as a prismd client:
+
+1. It opens a 720×720 toplevel with three buffers, fixed at that size, so
+   prism-wm floats it; it asks the session for the GPU on its control line.
+2. Each frame Venus draws the cube at the window's side, the program copies
+   it into an idle buffer (`cube_window.ritz`) and commits it. prismd
+   samples only a committed buffer (`prismd/slots.ritz`), so no frame is shown
+   half written, and sends a frame callback once it has.
+3. The next frame is drawn while the last waits for its callback: one frame
+   ahead of the compositor, at its rate. The program prints `vkcube: window
+   N fps, worst gap ..., renderer ..., show ...` every two seconds.
+4. The window's close button ends it.
+
+test_prism_boot.sh's `vkcube-window` stage (a Venus host, like
+`vkcube-gpu`) reads the display over VNC: the window shows Venus's clear
+colour and a shaded face, changes between frames, changes colour at more
+columns and rows than a 128-pixel frame scaled up can (it is drawn at its
+size), every read for six seconds shows one whole frame (both stamped
+corners agree) and no blank one, the rate lines reach `VKGPU_MIN_FPS`, and
+the close button ends the program.
 
 ## What Prism owns
 
