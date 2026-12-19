@@ -949,6 +949,10 @@ class MoveWalk:
         rast.ContinueStmt: _stmt_continue,
     }
 
+    def _expr_heap(self, expr: rast.HeapExpr, is_move_context: bool) -> None:
+        # `heap v` moves `v` into the allocation, which outlives the block.
+        self._check_expr(expr.expr, is_move_context=True)
+
     EXPR_CHECKS = {
         rast.Ident: _expr_ident,
         rast.AssignExpr: _expr_assign,
@@ -972,4 +976,5 @@ class MoveWalk:
         rast.Cast: _expr_cast,
         rast.If: _expr_if,
         rast.Block: _expr_block,
+        rast.HeapExpr: _expr_heap,
     }

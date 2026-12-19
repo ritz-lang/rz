@@ -865,7 +865,7 @@ is held behind a pointer allocated once, since a global can't hold a `Drop`
 type (LANGUAGE_SPEC §4).
 
 ```ritz
-import ritzlib.mapping { Mapping, mmap_anon }
+import ritzlib.mapping { mmap_anon }
 
 fn main() -> i32
     match mmap_anon(4096)

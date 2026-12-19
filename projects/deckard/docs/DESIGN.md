@@ -252,13 +252,13 @@ pub trait ObjectStore
 `LooseStore` reads `objects/xx/yyyy…`, inflates with squeeze's idiomatic
 decoder into the `ObjectBuf`, and writes by inflating into a temporary file in
 the same directory, `fsync`, then `rename`, so a reader never sees a half
-object. `PackedStore` maps each pack with `ritzlib.mapping.mmap_shared` and
+object. `PackedStore` maps each pack with `ritzlib.file_mapping`'s `map_read` and
 looks the object up in its `.idx`.
 
 ```ritz
 # pack/reader: one .pack file, mapped, with its .idx.
 pub struct PackFile
-    map: [u8]                # the mapping; munmap in Drop
+    file: MappedFile         # the whole pack; unmapped when dropped
     index: PackIndex
     count: i64
 
@@ -437,7 +437,7 @@ boundary the server answers before any ref moves; `--depth` implies
   place once verified and removed by its `Drop` otherwise.
 - **No raw pointers outside the owning type.** `Span` construction from a
   `Vec` happens once, in `ObjectBuf::view`, and the `mmap`/`munmap` pair lives
-  in `ritzlib.mapping`. Every other signature takes `[u8]`, `StrView`,
+  in `ritzlib.mapping`'s `Mapping`. Every other signature takes `[u8]`, `StrView`,
   `@T`, `@&T` or returns a value.
 - **One owner frees.** `PackFile`, `Repo` and `Checkout` implement `Drop` for
   what they map or open. A temporary file is released by a `defer` on the line
