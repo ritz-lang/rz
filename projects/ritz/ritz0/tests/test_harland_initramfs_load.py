@@ -182,6 +182,12 @@ pub fn blk_stub_injected() -> i32
 pub fn virtio_blk_get_device() -> *VirtioBlkDevice
     @g_dev
 
+# The one disk is block device 0; the root pool's scan asks for others.
+pub fn virtio_blk_init_nth(n: i32) -> *VirtioBlkDevice
+    if n == 0
+        return @g_dev
+    null
+
 pub fn virtio_blk_read(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8) -> i32
     g_calls = g_calls + 1
     if g_inject_failures and g_calls % 4 == 0
@@ -255,7 +261,7 @@ STUBS = {
     "arch/x86_64/tsc.ritz": TSC_STUB,
     "drivers/rtc.ritz": RTC_STUB,
 }
-REAL = ["fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/persist.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/g2.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/crypt_volume.ritz", "fs/space.ritz", "fs/tmp_cap.ritz", "syscall/errno.ritz"]
+REAL = ["fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/persist.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/g2.ritz", "fs/pool_glue.ritz", "fs/root_pool.ritz", "fs/root_seed.ritz", "fs/root_disk.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/crypt_volume.ritz", "fs/space.ritz", "fs/tmp_cap.ritz", "syscall/errno.ritz"]
 
 
 # Each scenario is a module whose `run_<name>` is the scenario's program; `t`
@@ -513,6 +519,7 @@ import fs.kfs {
     kfs_pool_open, kfs_pool_read, kfs_pool_close, StorageMode, OlderSubtree,
 }
 import goliath.volume { FileHandle }
+import fs.route { Tree }
 import ritzlib.gvec { Vec }
 import fs.initramfs { initramfs_set_boot_image, initramfs_load }
 import io { halt_count }
@@ -613,8 +620,8 @@ fn pool_file_is(path: StrView, want: StrView) -> bool
         Ok(found) => found
         Err(_) => return false
     var buf: [64]u8
-    let n: i64 = kfs_pool_read(@h, 0, span_from_ptr<u8>(@buf[0], 64)).unwrap_or(-1)
-    let _ = kfs_pool_close(h)
+    let n: i64 = kfs_pool_read(Tree.Persist, @h, 0, span_from_ptr<u8>(@buf[0], 64)).unwrap_or(-1)
+    let _ = kfs_pool_close(Tree.Persist, h)
     if n != want.len
         return false
     var i: i64 = 0

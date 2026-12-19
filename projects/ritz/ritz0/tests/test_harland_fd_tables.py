@@ -345,6 +345,7 @@ import syscall.errno { Errno }
 import fs.open_plan { WriteMode }
 import goliath.namespace { Namespace, NsStat, ns_stub_get, ns_stub_write }
 import fs.links { Follow }
+import fs.route { route_is_image }
 
 pub const KFS_OK: i32 = 0
 
@@ -478,6 +479,10 @@ pub fn kfs_pool_stat(path: StrView) -> Result<NsStat, Errno>
 
 pub fn kfs_is_durable(path: StrView) -> bool
     false
+
+# No root pool here: the shipped image is what is read-only.
+pub fn kfs_is_read_only(path: StrView) -> bool
+    route_is_image(path)
 
 pub fn kfs_commit_durable(path: StrView, data: Span<u8>, mode: WriteMode, excl: bool) -> Result<(), Errno>
     ns_stub_write(path, data.ptr, data.len as u64)

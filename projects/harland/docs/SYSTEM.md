@@ -299,21 +299,23 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
 
 ## 3. Filesystems
 
-Userspace sees one tree. The kernel's kfs routes each path to one of three
+Userspace sees one tree. The kernel's kfs routes each path to one of four
 trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
 
 | Tree | Paths | Backing | Survives reboot |
 |---|---|---|---|
 | Runtime | `/` and everything not below | RAM: the initramfs, plus what processes write. `/bin`, `/lib`, `/share` and `/usr` are the shipped image, read-only (EROFS). `/tmp` (mode 01777, `TMPDIR` for every process) lives here, capped at 1/8 of RAM (ENOSPC) | no |
-| Persist | `/var` and `/home`, both, as the two top-level directories of one pool | a Goliath 2 pool on block device 1, read on demand: RAM holds a bounded cache, never the tree ([`PERSISTENT_TREE.md`](PERSISTENT_TREE.md)) | yes |
+| System | `/bin`, `/lib`, `/share`, `/src`, `/test`, when the boot config's `root=<pool id>` names a disk that holds that pool | a Goliath 2 pool mounted read-only before PID 1, read on demand; its `/etc` is copied into the runtime tree at mount. No disk: PID 1 is the rescue shell `/boot/bin/sh` ([`ROOT_POOL.md`](ROOT_POOL.md)) | yes (read-only) |
+| Persist | `/var` and `/home`, both, as the two top-level directories of one pool | a Goliath 2 pool on storage device 1 (block device 1, or the first disk after the root pool's), read on demand: RAM holds a bounded cache, never the tree ([`PERSISTENT_TREE.md`](PERSISTENT_TREE.md)) | yes |
 | Sys | `/sys` | generated on read by the kernel and by registered services | n/a |
 
 - **kfs is goliath**, the content-addressed store
   ([`../../goliath`](../../goliath)), bound to the kernel
   ([`K/fs/kfs.ritz`](../kernel/src/fs/kfs.ritz),
-  [`GOLIATH_INTEGRATION.md`](GOLIATH_INTEGRATION.md)). The block device is the
-  second disk, whichever driver serves it (virtio first, then NVMe, then
-  AHCI).
+  [`GOLIATH_INTEGRATION.md`](GOLIATH_INTEGRATION.md)). Disks are counted
+  in one list, virtio first, then NVMe, then AHCI; storage is the second
+  disk of that list once the root pool's is taken out of it
+  ([`K/fs/root_disk.ritz`](../kernel/src/fs/root_disk.ritz)).
 - **Claiming a disk:** kfs adopts a disk that already holds a goliath image
   or is blank; any other disk is used only with `storage-format`
   ([`K/fs/storage_claim.ritz`](../kernel/src/fs/storage_claim.ritz)).

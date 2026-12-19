@@ -1,0 +1,126 @@
+# root_pool_check: the system tree is the root pool's (harland
+# docs/ROOT_POOL.md), for tools/test_root_pool_boot.sh.
+#
+# Reads every program in /bin whole and checks it is an ELF, so each came
+# off the root pool's disk; then a write into /bin and a directory made in
+# /share are refused EROFS, and /etc, seeded from the pool, reads and
+# takes a write. Prints `root_pool: PASS ...` and exits 0, or a FAIL line
+# and exits 1.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_open, O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC }
+import ritzlib.fs { DirIter, DirEntry, dir_open, mkdir, read_file, write_file }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.sys { DT_REG }
+
+const MODE_0644: i32 = 420
+const MODE_0755: i32 = 493
+const EXIT_FAILED: i32 = 1
+
+const BIN_DIR: StrView = "/bin"
+const ELF_MAGIC: StrView = "\x7fELF"
+const EROFS_FILE: StrView = "/bin/root-pool-erofs"
+const EROFS_DIR: StrView = "/share/root-pool-erofs"
+const SEEDED_FILE: StrView = "/etc/hostname"
+const ETC_PROBE: StrView = "/etc/root-pool-probe"
+
+# What went wrong, and where.
+enum RootPoolError
+    Io(StrView, Errno)              # the step and the error
+    NotElf(String)                  # a /bin file that is not an ELF
+    Empty                           # /bin lists no program
+    Allowed(StrView)                # a write that must be refused was not
+    Refused(StrView, Errno)         # a refusal with the wrong error
+
+impl RootPoolError
+    fn describe(self: RootPoolError) -> String
+        var out: String = string_with_cap(64)
+        match self
+            Io(step, e) => format_into(@&out, "{step}: {e.name()}")
+            NotElf(path) => format_into(@&out, "{path.as_view()} is not an ELF")
+            Empty => format_into(@&out, "/bin lists no program")
+            Allowed(what) => format_into(@&out, "{what} was allowed")
+            Refused(what, e) => format_into(@&out, "{what} was refused {e.name()}, not EROFS")
+        out
+
+# Every regular file in /bin read whole: how many, each an ELF.
+fn read_programs() -> Result<i64, RootPoolError>
+    var it: DirIter = match dir_open(BIN_DIR)
+        Ok(d) => d
+        Err(e) => return Err(RootPoolError.Io("list /bin", e))
+    var programs: i64 = 0
+    loop
+        let e: DirEntry = match it.next_entry()
+            Some(found) => found
+            None => break
+        if e.kind != DT_REG
+            continue
+        var path: String = string_from(BIN_DIR)
+        path.push('/')
+        path.push_str(e.name)
+        let bytes: String = match read_file(path.as_view())
+            Ok(b) => b
+            Err(err) => return Err(RootPoolError.Io("read a /bin program", err))
+        if not bytes.as_view().starts_with(ELF_MAGIC)
+            return Err(RootPoolError.NotElf(path))
+        programs += 1
+    if programs == 0
+        return Err(RootPoolError.Empty)
+    Ok(programs)
+
+# `what` must have failed with EROFS: `failure` is its error, None when it
+# was allowed.
+fn refused(what: StrView, failure: Option<Errno>) -> Result<(), RootPoolError>
+    match failure
+        None => Err(RootPoolError.Allowed(what))
+        Some(e) =>
+            match e
+                RoFs => Ok(())
+                _ => Err(RootPoolError.Refused(what, e))
+
+# Why opening `path` with `flags`, which create it, failed, or None when it
+# was created.
+fn create_failure(path: StrView, flags: i32) -> Option<Errno>
+    match fd_open(path, flags, MODE_0644)
+        Ok(fd) =>
+            var opened: Fd = fd
+            opened.close_quiet()
+            None
+        Err(e) => Some(e)
+
+# Why making the directory `path` failed, or None when it was made.
+fn mkdir_failure(path: StrView) -> Option<Errno>
+    match mkdir(path, MODE_0755)
+        Ok(_) => None
+        Err(e) => Some(e)
+
+fn check_read_only() -> Result<(), RootPoolError>
+    refused("a create in /bin", create_failure(EROFS_FILE, O_WRONLY | O_CREAT | O_TRUNC))?
+    refused("a read-only create in /bin", create_failure(EROFS_FILE, O_RDONLY | O_CREAT))?
+    refused("a mkdir in /share", mkdir_failure(EROFS_DIR))
+
+fn check_etc() -> Result<(), RootPoolError>
+    match read_file(SEEDED_FILE)
+        Ok(_) => pass
+        Err(e) => return Err(RootPoolError.Io("read the seeded /etc/hostname", e))
+    match write_file(ETC_PROBE, "probe")
+        Ok(_) => Ok(())
+        Err(e) => Err(RootPoolError.Io("write into /etc", e))
+
+fn run() -> Result<i64, RootPoolError>
+    let programs: i64 = read_programs()?
+    check_read_only()?
+    check_etc()?
+    Ok(programs)
+
+pub fn main() -> i32
+    match run()
+        Ok(programs) =>
+            print("root_pool: PASS {programs} programs read from /bin; ")
+            print("/bin and /share EROFS; /etc seeded and writable\n")
+            0
+        Err(e) =>
+            eprint("root_pool: FAIL {e.describe().as_view()}\n")
+            EXIT_FAILED

@@ -36,8 +36,11 @@ import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_init, virtio_blk_init_nt
 import drivers.nvme.nvme { nvme_inject_timeout }
 import drivers.virtio.gpu { virtio_gpu_boot }
 import fs.vfs { vfs_init }
-import fs.kfs { OlderSubtree, kfs_init, kfs_get, kfs_read, kfs_mount_boot, kfs_inject_faults, storage_mode }
-import goliath.namespace { Namespace }
+import fs.kfs {
+    OlderSubtree, ExecImage, kfs_init, kfs_mount_boot, kfs_inject_faults, storage_mode,
+    kfs_exec_image
+}
+import fs.root_boot { RootPlan, root_plan }
 import fs.syscall { fs_syscall_init }
 import fs.initramfs { initramfs_load, initramfs_set_boot_image }
 
@@ -228,24 +231,19 @@ fn run_init() -> i32
     klog(path)
     klog(" from filesystem...\n")
 
-    # Get filesystem namespace
-    let ns: *Namespace = kfs_get()
-    if ns == 0 as *Namespace
-        klog("[init] No namespace!\n")
-        return -1
-
-    var file_size: u64 = 0
-    let elf_data: *u8 = kfs_read(ns, path, @file_size)
-
-    if elf_data == 0 as *u8
-        klog("[init] PID 1 not found in filesystem\n")
-        return -1
+    # The runtime tree's blob, or the root pool's file read whole: PID 1
+    # never exits, so a pool copy stays for the boot.
+    let image: ExecImage = match kfs_exec_image(path)
+        Ok(found) => found
+        Err(_) =>
+            klog("[init] PID 1 not found in filesystem\n")
+            return -1
 
     klog("[init] Found it, size=")
-    klog_dec(file_size)
+    klog_dec(image.len)
     klog(" bytes\n")
 
-    let load_result: ElfLoadResult = elf_load(elf_data, file_size, USER_IMAGE_BASE)
+    let load_result: ElfLoadResult = elf_load(image.ptr, image.len, USER_IMAGE_BASE)
 
     if load_result.error != ElfStatus.Ok
         klog("[init] ELF load failed, error=")
@@ -292,8 +290,6 @@ fn run_init() -> i32
 const KHEAP_INITIAL_PAGES: u64 = 64
 const BYTES_PER_KIB: u64 = 1024
 
-# The multiboot2 disk holding the goliath image: the second virtio-blk device
-const STORAGE_BLK_INDEX: i32 = 1
 
 # Detect the boot protocol from the first u32 at boot_info_addr: Harland's
 # UEFI loader writes HARLAND_BOOT_MAGIC ("HARL") there, a multiboot2 info
@@ -484,7 +480,8 @@ fn load_initial_filesystem(boot_info_addr: u64)
 # A plain volume mounts here; an encrypted one waits for userspace to
 # install the key (BlockKeyInstall), then mounts.
 fn init_namespace(boot_info_addr: u64)
-    let storage_dev: *VirtioBlkDevice = virtio_blk_init_nth(STORAGE_BLK_INDEX)
+    let root: RootPlan = root_plan()
+    let storage_dev: *VirtioBlkDevice = virtio_blk_init_nth(root.storage_disk())
     klog("  [..] Kernel namespace")
     let older: OlderSubtree = OlderSubtree.of_home_mount(boot_option(HARLAND_BOOT_FLAG_HOME_MOUNT))
     if kfs_init(storage_dev, boot_option(HARLAND_BOOT_FLAG_STORAGE_FORMAT), storage_mode(storage_dev), older) != 0
@@ -493,6 +490,7 @@ fn init_namespace(boot_info_addr: u64)
     klog("\r  [OK] Kernel namespace (goliath)\n")
     heap_check_or_panic("kfs_init")
     load_initial_filesystem(boot_info_addr)
+    root.mount()
     kfs_mount_boot()
     # After kfs_mount's own /var write and save, so only programs see them.
     kfs_inject_faults(boot_option(HARLAND_BOOT_FLAG_FAULT_PERSIST), boot_option(HARLAND_BOOT_FLAG_FAULT_SYNC))

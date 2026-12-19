@@ -24,7 +24,10 @@
 #             files' bytes count against a cap (fs/tmp_cap.ritz)
 #   * /bin, /lib, /share, /usr: the shipped image, which the initramfs
 #             loader fills through the namespace; every user-facing change
-#             here refuses them with RoFs (fs/route.ritz route_is_image)
+#             here refuses them with RoFs (fs/route.ritz route_is_read_only)
+#   * the root pool: with `root=`, the system directories come from a
+#             read-only pool on a disk of its own, found by its id
+#             (docs/ROOT_POOL.md, fs/root_pool.ritz), and /etc is seeded from it
 #
 # One global runtime namespace (kfs_get). Calls on it take the *Namespace so
 # callers read like the goliath API they wrap.
@@ -38,10 +41,11 @@ import mm.heap { kalloc, kfree, heap_get_free }
 import mm.pmm { PAGE_SIZE, pmm_get_total_pages, pmm_get_free_pages }
 pub import fs.space { KfsSpace }
 import fs.space { StoreFiles, KFS_SPACE_UNIT, memory_space, pool_space }
-import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_read, virtio_blk_write, virtio_blk_flush }
-import io { disable_interrupts, enable_interrupts, cpu_pause }
+import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_read }
+import io { cpu_pause }
 import syscall.errno { Errno }
-import syscall.deep_stack { DeepStackError, on_deep_stack }
+import syscall.deep_stack { on_deep_stack }
+import fs.pool_glue { block_device_of, deep_errno, kfs_deep, kfs_gate, pool_node_budget }
 import ritzlib.span { Span, span_empty, span_from_ptr, span_from_vec, span_from_strview }
 import ritzlib.fmt.digits { fmt_u64_into }
 import ritzlib.memory { Allocator }
@@ -56,14 +60,16 @@ import goliath.namespace {
     namespace_stat, namespace_chmod, namespace_first_link, namespace_readlink, LinkHit,
     namespace_set_publish, namespace_resolve, namespace_dir_entry, NsStat
 }
-import goliath.volume { VolumeStat, VolumeLink, FileHandle, DirHandle, EntriesPage }
+import goliath.volume { VolumeStat, VolumeLink, VolumeEntry, FileHandle, DirHandle, EntriesPage }
 import goliath.inode { InodeKind }
 import goliath.path { GOLIATH_PATH_MAX }
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.string { String, string_from }
 import goliath.blob_id { BlobId, blob_id_is_zero, blob_id_copy }
 import fs.publish { LiveGate }
 import goliath.block_store { BlockDevice }
 import fs.g2 { KernelVolume }
+import fs.root_pool { root_pool }
 import goliath.txg { GROUP_INTERVAL_NS }
 import ritzlib.result
 import ritzlib.option
@@ -75,8 +81,8 @@ import fs.persist {
 }
 import fs.links { LinkTable, LinkError, Follow, resolve_links }
 import fs.route {
-    Tree, route, route_is_persist, route_is_persist_root, route_is_image, route_is_tmp, VAR_DIR, HOME_DIR, TMP_DIR, TMP_MODE,
-    DEV_DIR, NULL_DEVICE, NULL_MODE
+    Tree, Mounts, route, route_is_persist, route_is_persist_root, route_is_read_only, route_is_tmp,
+    VAR_DIR, HOME_DIR, TMP_DIR, TMP_MODE, DEV_DIR, NULL_DEVICE, NULL_MODE, SYSTEM_DIRS
 }
 pub import fs.layout { OlderSubtree }
 import fs.layout { Layout, persist_layout }
@@ -127,56 +133,6 @@ fn kfs_free(ctx: *u8, p: *u8, len: i64) -> i32
 
 fn kfs_allocator() -> Allocator
     Allocator { ctx: null, alloc: kfs_alloc, free: kfs_free }
-
-fn kfs_dev_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
-    virtio_blk_read(dev as *VirtioBlkDevice, lba, count, buf)
-
-fn kfs_dev_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
-    virtio_blk_write(dev as *VirtioBlkDevice, lba, count, buf)
-
-fn kfs_dev_flush(dev: *u8) -> i32
-    virtio_blk_flush(dev as *VirtioBlkDevice)
-
-# ============================================================================
-# The save gate's wait: the kernel's interrupt wait queue
-# ============================================================================
-#
-# A caller that finds the gate held parks like a driver waiting for its
-# device (proc/waitq.ritz): the holder is a process parked in a storage
-# driver, and its wake (an interrupt) or the gate's release wakes every
-# parked process, each of which re-checks. Declared, not imported:
-# proc/sched imports fs/syscall, which imports this module (the cycle
-# drivers/irq_wait.ritz avoids the same way).
-extern fn waitq_can_park() -> bool
-extern fn waitq_park() -> i32
-extern fn waitq_wake_irq()
-
-fn kfs_gate_park() -> bool
-    if not waitq_can_park()
-        return false
-    disable_interrupts()
-    waitq_park()
-    enable_interrupts()
-    true
-
-fn kfs_gate_wake()
-    waitq_wake_irq()
-
-fn kfs_gate() -> SaveGate
-    SaveGate { held: false, waits: 0, park: kfs_gate_park, wake: kfs_gate_wake }
-
-# A pool's open is deeper than a syscall stack: kfs_mount (BlockKeyInstall)
-# and a save's recovery run it on the deep stack (syscall/deep_stack.ritz).
-fn deep_errno(why: DeepStackError) -> Errno
-    match why
-        DeepStackError.Busy => Errno.Again
-        DeepStackError.NoMemory => Errno.NoMem
-
-# The Persist's `deep`.
-fn kfs_deep(body: fn(@&Persist), p: @&Persist) -> Result<(), Errno>
-    match on_deep_stack<Persist>(body, p)
-        Ok(_) => Ok(())
-        Err(why) => Err(deep_errno(why))
 
 # Result<(), Errno> as the i32 the syscalls return
 fn kfs_rc(r: Result<(), Errno>) -> i32
@@ -352,13 +308,7 @@ fn mount_attach() -> i32
         kfs_boot(0 as *VirtioBlkDevice)
         g_kfs_mounted = true
         return KFS_OK
-    let raw: BlockDevice = BlockDevice {
-        dev: g_kfs_storage as *u8,
-        sectors: g_kfs_storage.capacity,
-        read: kfs_dev_read,
-        write: kfs_dev_write,
-        flush: kfs_dev_flush
-    }
+    let raw: BlockDevice = block_device_of(g_kfs_storage)
     let encrypted: bool = g_kfs_mode == StorageMode.Encrypted
     var blank: BlankRule = BlankRule.HeaderArea
     if encrypted
@@ -673,11 +623,23 @@ pub fn kfs_clock() -> u64
 pub fn kfs_is_persist(path: StrView) -> bool
     route_is_persist(path)
 
-# Whether `path` is in a persistent subtree and the pool is on a storage
-# device. Without storage the runtime tree has no /var or /home of its own,
-# so a path under them is a runtime-tree path.
+# What is mounted, as fs/route.ritz routes by it.
+pub fn kfs_mounts() -> Mounts
+    Mounts { storage: kfs_has_storage(), root: root_pool().is_some() }
+
+# Whether a pool serves `path`: a persistent subtree with the storage pool
+# mounted, or a system directory with the root pool mounted. Without them
+# the runtime tree serves it.
 pub fn kfs_is_durable(path: StrView) -> bool
-    route(path, kfs_has_storage()) == Tree.Persist
+    match route(path, kfs_mounts())
+        Persist => true
+        System => true
+        Runtime => false
+        Sys => false
+
+# Whether every change at `path` is refused with RoFs (fs/route.ritz).
+pub fn kfs_is_read_only(path: StrView) -> bool
+    route_is_read_only(path, kfs_mounts())
 
 # ============================================================================
 # Namespace calls with kernel-shaped results
@@ -745,10 +707,11 @@ pub fn kfs_persist_create(path: StrView, mode: u32) -> i32
 # `mode` is Set for a create the open deferred to here, `excl` its O_EXCL.
 # Anywhere else there is nothing to make durable: a plain write.
 pub fn kfs_commit_durable(path: StrView, data: Span<u8>, mode: WriteMode, excl: bool) -> Result<(), Errno>
+    refuse_image(path)?
     if not kfs_is_durable(path)
         return kfs_commit(path, data, mode, excl)
     let c: FileCommit = FileCommit { path: path, data: data, mode: mode, mtime: kfs_clock(), excl: excl }
-    pool()?.write_file_durable(@c)
+    pool_at(path)?.write_file_durable(@c)
 
 # A plain commit: published now; under /var the save is owed. RoFs in the
 # shipped image; NoSpc, changing nothing, when a /tmp file's new size would
@@ -757,7 +720,7 @@ fn kfs_commit(path: StrView, data: Span<u8>, mode: WriteMode, excl: bool) -> Res
     refuse_image(path)?
     let c: FileCommit = FileCommit { path: path, data: data, mode: mode, mtime: kfs_clock(), excl: excl }
     if kfs_is_durable(path)
-        return pool()?.write_file(@c)
+        return pool_at(path)?.write_file(@c)
     if excl and namespace_exists(kfs_get(), path)
         return Err(Errno.Exist)
     let in_tmp: bool = route_is_tmp(path)
@@ -775,7 +738,7 @@ fn kfs_commit(path: StrView, data: Span<u8>, mode: WriteMode, excl: bool) -> Res
 # else the runtime tree. Exist is fine there. 0 or an Errno (RoFs in the
 # shipped image).
 pub fn kfs_persist_mkdir(path: StrView) -> i32
-    if route_is_image(path)
+    if kfs_is_read_only(path)
         return Errno.RoFs as i32
     if not kfs_is_durable(path)
         return kfs_mkdir(kfs_get(), path)
@@ -786,7 +749,7 @@ pub fn kfs_persist_mkdir(path: StrView) -> i32
 # kfs_persist_mkdir with the new directory's permission bits `mode` (07777),
 # as mkdirat(2) creates one. 0 or an Errno.
 pub fn kfs_persist_mkdir_mode(path: StrView, mode: u32) -> i32
-    if route_is_image(path)
+    if kfs_is_read_only(path)
         return Errno.RoFs as i32
     if not kfs_is_durable(path)
         return kfs_errno(namespace_mkdir_mode(kfs_get(), path, mode))
@@ -808,7 +771,7 @@ fn kfs_remove(path: StrView, kind: RemoveKind) -> Result<(), Errno>
         return Ok(())
     if route_is_persist_root(path)
         return Err(Errno.Perm)
-    pool()?.remove(path, kind)
+    pool_at(path)?.remove(path, kind)
 
 # unlink: the file at `path` (IsDir for a directory)
 pub fn kfs_unlink(path: StrView) -> Result<(), Errno>
@@ -833,7 +796,7 @@ pub fn kfs_rename(from: StrView, to: StrView) -> Result<(), Errno>
         return rename_runtime(from, to)
     if route_is_persist_root(from) or route_is_persist_root(to)
         return Err(Errno.Perm)
-    pool()?.rename(from, to)
+    pool_at(from)?.rename(from, to)
 
 # A rename in the runtime tree. A file or directory moved into or out of
 # /tmp moves its files' bytes into or out of /tmp's count, and a /tmp file
@@ -855,9 +818,9 @@ fn rename_runtime(from: StrView, to: StrView) -> Result<(), Errno>
 # The shipped image and /tmp's cap
 # ============================================================================
 
-# RoFs for a path in the shipped image (fs/route.ritz route_is_image).
+# RoFs for a path in the shipped image or the root pool (kfs_is_read_only).
 fn refuse_image(path: StrView) -> Result<(), Errno>
-    if route_is_image(path)
+    if kfs_is_read_only(path)
         return Err(Errno.RoFs)
     Ok(())
 
@@ -946,7 +909,7 @@ pub fn kfs_link(from: StrView, to: StrView) -> Result<u64, Errno>
         return Err(Errno.Xdev)
     if not durable
         return link_entry(kfs_get(), from, to)
-    pool()?.link(from, to)
+    pool_at(from)?.link(from, to)
 
 # Rewrite the file at `path` with `modified` as its modified time
 # (utimensat(2)), keeping its bytes and mode. IsDir for a directory, NoEnt
@@ -958,14 +921,14 @@ pub fn kfs_set_modified(path: StrView, modified: u64) -> Result<(), Errno>
         if ns == 0 as *Namespace
             return Err(Errno.Inval)
         return set_modified_entry(ns, path, modified)
-    pool()?.set_modified(path, modified)
+    pool_at(path)?.set_modified(path, modified)
 
 # Set the permission bits of the entry at `path` (chmod(2)): RoFs in the
 # shipped image.
 pub fn kfs_chmod(path: StrView, mode: u32) -> Result<(), Errno>
     refuse_image(path)?
     if kfs_is_durable(path)
-        return pool()?.chmod(path, mode)
+        return pool_at(path)?.chmod(path, mode)
     let ns: *Namespace = kfs_get()
     if ns == 0 as *Namespace
         return Err(Errno.Inval)
@@ -996,13 +959,14 @@ pub fn kfs_check(path: StrView) -> Result<(), Errno>
 # tree it routes to, the pool when it is mounted. A link the pool holds is
 # copied into `target`, which the hit views; from an AP the pool is Unread.
 struct KfsLinks
-    mounted: bool
+    mounts: Mounts
     target: [GOLIATH_PATH_MAX]u8
 
 impl LinkTable for KfsLinks
     fn first_link(self: @&KfsLinks, path: StrView, follow_last: bool) -> Result<Option<LinkHit>, LinkError>
-        match route(path, self.mounted)
-            Persist => self.pool_link(path, follow_last)
+        match route(path, self.mounts)
+            Persist => self.pool_link(Tree.Persist, path, follow_last)
+            System => self.pool_link(Tree.System, path, follow_last)
             Runtime =>
                 let ns: *Namespace = kfs_get()
                 if ns == 0 as *Namespace
@@ -1011,8 +975,9 @@ impl LinkTable for KfsLinks
             Sys => Ok(None)
 
 impl KfsLinks
-    fn pool_link(self: @&KfsLinks, path: StrView, follow_last: bool) -> Result<Option<LinkHit>, LinkError>
-        let p: @&Persist = match pool()
+    fn pool_link(self: @&KfsLinks, tree: Tree, path: StrView,
+            follow_last: bool) -> Result<Option<LinkHit>, LinkError>
+        let p: @&Persist = match pool_of(tree)
             Ok(found) => found
             Err(_) => return Err(LinkError.Unread)
         let found: VolumeLink = match p.first_link(path, follow_last)
@@ -1033,7 +998,7 @@ impl KfsLinks
 # when a spliced path does not fit, Again when the path reaches the pool
 # from an AP (forward the call).
 pub fn kfs_resolve(path: StrView, follow: Follow, buf: [u8]) -> Result<StrView, Errno>
-    var links: KfsLinks = KfsLinks { mounted: kfs_has_storage(), target: [0; GOLIATH_PATH_MAX] }
+    var links: KfsLinks = KfsLinks { mounts: kfs_mounts(), target: [0; GOLIATH_PATH_MAX] }
     match resolve_links(@&links, path, follow, buf)
         Ok(resolved) => Ok(resolved)
         Err(e) =>
@@ -1053,7 +1018,7 @@ pub fn kfs_symlink(path: StrView, target: StrView) -> Result<(), Errno>
         if ns == 0 as *Namespace
             return Err(Errno.Inval)
         return symlink_entry(ns, path, target, kfs_clock())
-    pool()?.symlink(path, target, kfs_clock())
+    pool_at(path)?.symlink(path, target, kfs_clock())
 
 # The target of the link at `path` (readlink(2)), copied into `buf`: the
 # view is `buf`'s. Inval for a file or directory, NoEnt when nothing is
@@ -1061,7 +1026,7 @@ pub fn kfs_symlink(path: StrView, target: StrView) -> Result<(), Errno>
 # link in the pool.
 pub fn kfs_readlink(path: StrView, buf: [u8]) -> Result<StrView, Errno>
     if kfs_is_durable(path)
-        let target: Vec<u8> = pool()?.read_link(path)?
+        let target: Vec<u8> = pool_at(path)?.read_link(path)?
         return copy_into(span_from_vec<u8>(@target), buf)
     let ns: *Namespace = kfs_get()
     if ns == 0 as *Namespace
@@ -1103,8 +1068,8 @@ fn tmp_space(store: *MemoryBlobStore) -> KfsSpace
 # The persistent subtrees' space: the pool's size, of which its free
 # blocks are what a write can still take. A pool has no fixed count of
 # files: as many as space allows, which statfs reports as the free blocks.
-fn persistent_space() -> Result<KfsSpace, Errno>
-    let space: PoolSpaceBytes = pool()?.space()?
+fn persistent_space(path: StrView) -> Result<KfsSpace, Errno>
+    let space: PoolSpaceBytes = pool_at(path)?.space()?
     let free_blocks: i64 = (space.free / KFS_SPACE_UNIT) as i64
     Ok(pool_space(space.total, space.free, StoreFiles { files: free_blocks, free: free_blocks }))
 
@@ -1114,7 +1079,7 @@ fn persistent_space() -> Result<KfsSpace, Errno>
 pub fn kfs_space(path: StrView) -> Result<KfsSpace, Errno>
     kfs_check(path)?
     if kfs_is_durable(path)
-        return persistent_space()
+        return persistent_space(path)
     if route_is_tmp(path)
         return Ok(tmp_space(namespace_store(kfs_get())))
     Ok(runtime_space(namespace_store(kfs_get())))
@@ -1163,8 +1128,9 @@ fn read_small(path: StrView, out: [u8]) -> i64
     let h: FileHandle = match kfs_pool_open(path)
         Ok(found) => found
         Err(_) => return 0
-    let got: i64 = kfs_pool_read(@h, 0, out).unwrap_or(0)
-    let _ = kfs_pool_close(h)
+    let tree: Tree = kfs_pool_tree(path)
+    let got: i64 = kfs_pool_read(tree, @h, 0, out).unwrap_or(0)
+    let _ = kfs_pool_close(tree, h)
     got
 
 # kfs_mount's phase for the goliath image: count this boot and log the
@@ -1204,13 +1170,30 @@ extern fn cpu_index() -> i32
 # The BSP's cpu_index.
 const BSP_CPU: i32 = 0
 
-# The pool, for a call on this CPU: Again on an AP, NoDev without one.
-fn pool() -> Result<@&Persist, Errno>
+# The pool serving `tree`, for a call on this CPU: Again on an AP, NoDev
+# when that pool is not mounted or no pool serves `tree`.
+fn pool_of(tree: Tree) -> Result<@&Persist, Errno>
     if cpu_index() != BSP_CPU
         return Err(Errno.Again)
-    if not kfs_has_storage()
-        return Err(Errno.NoDev)
-    Ok(@&g_kfs_persist)
+    match tree
+        Persist =>
+            if kfs_has_storage()
+                return Ok(@&g_kfs_persist)
+        System =>
+            match root_pool()
+                Some(p) => return Ok(p)
+                None => pass
+        Runtime => pass
+        Sys => pass
+    Err(Errno.NoDev)
+
+# Which pool serves `path`: the tree kfs_pool_* handle calls take.
+pub fn kfs_pool_tree(path: StrView) -> Tree
+    route(path, kfs_mounts())
+
+# The pool serving `path` (pool_of).
+fn pool_at(path: StrView) -> Result<@&Persist, Errno>
+    pool_of(kfs_pool_tree(path))
 
 # A pool stat as the namespace's NsStat, which stat(2) and getdents report.
 fn ns_stat_of(st: @VolumeStat) -> NsStat
@@ -1224,33 +1207,34 @@ fn ns_stat_of(st: @VolumeStat) -> NsStat
 
 # What `path` names in the pool; no link is followed.
 pub fn kfs_pool_stat(path: StrView) -> Result<NsStat, Errno>
-    let st: VolumeStat = pool()?.stat(path)?
+    let st: VolumeStat = pool_at(path)?.stat(path)?
     Ok(ns_stat_of(@st))
 
 # A handle on the regular file at `path`.
 pub fn kfs_pool_open(path: StrView) -> Result<FileHandle, Errno>
-    pool()?.open(path)
+    pool_at(path)?.open(path)
 
-# Give `h` back.
-pub fn kfs_pool_close(h: FileHandle) -> Result<(), Errno>
-    pool()?.close(h)
+# Give `h`, from the pool serving `tree`, back. Every handle call names
+# the tree its handle was opened in (kfs_pool_tree of its path).
+pub fn kfs_pool_close(tree: Tree, h: FileHandle) -> Result<(), Errno>
+    pool_of(tree)?.close(h)
 
 # `h`'s file now.
-pub fn kfs_pool_stat_handle(h: @FileHandle) -> Result<NsStat, Errno>
-    let st: VolumeStat = pool()?.stat_handle(h)?
+pub fn kfs_pool_stat_handle(tree: Tree, h: @FileHandle) -> Result<NsStat, Errno>
+    let st: VolumeStat = pool_of(tree)?.stat_handle(h)?
     Ok(ns_stat_of(@st))
 
 # Bytes of `h`'s file from `off` into `out`: the count, short at the end.
-pub fn kfs_pool_read(h: @FileHandle, off: u64, out: [u8]) -> Result<i64, Errno>
-    pool()?.read_at(h, off, out)
+pub fn kfs_pool_read(tree: Tree, h: @FileHandle, off: u64, out: [u8]) -> Result<i64, Errno>
+    pool_of(tree)?.read_at(h, off, out)
 
 # `data` into `h`'s file at `off`, WRITE_PIECE bytes at a time with the
 # group's commit considered between pieces, so a long write never buffers
 # much more than the log's limit: the bytes written. A piece refused after
 # others went in is a short write, as write(2)'s; the error only when
 # nothing was written.
-pub fn kfs_pool_write(h: @FileHandle, off: u64, data: [u8]) -> Result<u64, Errno>
-    let p: @&Persist = pool()?
+pub fn kfs_pool_write(tree: Tree, h: @FileHandle, off: u64, data: [u8]) -> Result<u64, Errno>
+    let p: @&Persist = pool_of(tree)?
     var done: i64 = 0
     while done < data.len
         let end: i64 = if data.len - done > WRITE_PIECE then done + WRITE_PIECE else data.len
@@ -1264,37 +1248,40 @@ pub fn kfs_pool_write(h: @FileHandle, off: u64, data: [u8]) -> Result<u64, Errno
     Ok(done as u64)
 
 # Cut `h`'s file to `size`, or grow it with zeros.
-pub fn kfs_pool_truncate(h: @FileHandle, size: u64) -> Result<(), Errno>
-    pool()?.truncate(h, size)
+pub fn kfs_pool_truncate(tree: Tree, h: @FileHandle, size: u64) -> Result<(), Errno>
+    pool_of(tree)?.truncate(h, size)
 
 # fchmod of `h`'s file.
-pub fn kfs_pool_chmod_handle(h: @FileHandle, mode: u32) -> Result<(), Errno>
-    pool()?.chmod_handle(h, mode)
+pub fn kfs_pool_chmod_handle(tree: Tree, h: @FileHandle, mode: u32) -> Result<(), Errno>
+    pool_of(tree)?.chmod_handle(h, mode)
 
 # An empty file at `path` with permission bits `mode` unless one is there
 # (Exist with `excl`).
 pub fn kfs_pool_create(path: StrView, mode: u32, excl: bool) -> Result<(), Errno>
-    pool()?.create(path, mode, excl)
+    refuse_image(path)?
+    pool_at(path)?.create(path, mode, excl)
 
-# A truncating open's shadow: where its writes go until the close.
+# A truncating open's shadow: where its writes go until the close. Shadows
+# are the storage pool's: nothing writes the root pool.
 pub fn kfs_pool_shadow(mode: u32) -> Result<Shadow, Errno>
-    pool()?.shadow_new(mode)
+    pool_of(Tree.Persist)?.shadow_new(mode)
 
 # The shadow's bytes as the file at `path` (fs/persist.ritz publish).
 pub fn kfs_pool_publish(s: Shadow, path: StrView, how: PublishAs) -> Result<Option<FileHandle>, Errno>
-    pool()?.publish(s, path, how)
+    pool_of(Tree.Persist)?.publish(s, path, how)
 
 # Give a shadow up unpublished.
 pub fn kfs_pool_discard(s: Shadow) -> Result<(), Errno>
-    pool()?.shadow_drop(s)
+    pool_of(Tree.Persist)?.shadow_drop(s)
 
 # The directory at `path`, to list.
 pub fn kfs_pool_open_dir(path: StrView) -> Result<DirHandle, Errno>
-    pool()?.open_dir(path)
+    pool_at(path)?.open_dir(path)
 
 # Up to `max` entries of `d` from cookie `from`.
-pub fn kfs_pool_entries(d: @DirHandle, from: u64, max: i64) -> Result<EntriesPage, Errno>
-    pool()?.entries_page(d, from, max)
+pub fn kfs_pool_entries(tree: Tree, d: @DirHandle, from: u64,
+        max: i64) -> Result<EntriesPage, Errno>
+    pool_of(tree)?.entries_page(d, from, max)
 
 # Bytes a pool write is applied in, the group's commit considered between.
 const WRITE_PIECE: i64 = 1048576
@@ -1305,21 +1292,10 @@ const EXEC_MAX: u64 = 1073741824
 # mkdir in the pool with permission bits `mode`; a directory already there
 # is Ok.
 fn kfs_pool_mkdir(path: StrView, mode: u32) -> Result<(), Errno>
-    pool()?.mkdir(path, mode)
+    pool_at(path)?.mkdir(path, mode)
 
 # mkdir's permission bits when the caller gives none: 0755.
 const MKDIR_MODE: u32 = 493
-
-# The pool's node budget (goliath.txg Groups.set_node_budget): 1/64 of RAM
-# in 16 KiB nodes, at least POOL_NODES_MIN.
-fn pool_node_budget() -> i64
-    let ram: u64 = pmm_get_total_pages() * PAGE_SIZE
-    let nodes: i64 = (ram / POOL_RAM_SHARE / POOL_NODE_BYTES) as i64
-    if nodes < POOL_NODES_MIN then POOL_NODES_MIN else nodes
-
-const POOL_RAM_SHARE: u64 = 64
-const POOL_NODE_BYTES: u64 = 16384
-const POOL_NODES_MIN: i64 = 256
 
 # A program's bytes for exec: the runtime tree's blob where it lies, or a
 # pool file read into the kernel heap, which the image frees when it goes.
@@ -1334,8 +1310,8 @@ impl Drop for ExecImage
             kfree(self.ptr)
 
 # The bytes of the program at `path`: NoEnt when nothing is there; for a
-# program under /var or /home the whole file, read from the pool (TooBig
-# past EXEC_MAX).
+# program a pool serves (/var, /home, the root pool's /bin) the whole file,
+# read from the pool (TooBig past EXEC_MAX).
 pub fn kfs_exec_image(path: StrView) -> Result<ExecImage, Errno>
     if kfs_is_durable(path)
         return pool_exec_image(path)
@@ -1350,7 +1326,7 @@ pub fn kfs_exec_image(path: StrView) -> Result<ExecImage, Errno>
 
 # The pool file at `path` read whole into the kernel heap.
 fn pool_exec_image(path: StrView) -> Result<ExecImage, Errno>
-    let p: @&Persist = pool()?
+    let p: @&Persist = pool_at(path)?
     let h: FileHandle = p.open(path)?
     let read: Result<ExecImage, Errno> = read_whole(p, @h)
     let closed: Result<(), Errno> = p.close(h)

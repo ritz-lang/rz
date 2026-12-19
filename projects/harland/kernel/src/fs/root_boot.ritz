@@ -1,0 +1,99 @@
+# The boot's root pool: what `root=` asks for, where it is, and its mount
+# with the boot's log lines (docs/ROOT_POOL.md). When the pool does not
+# mount, PID 1 is the boot payload's rescue shell and the boot says why,
+# naming the pool.
+
+import ritzlib.hex { hex_encode_into }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_ptr }
+import serial { StrView }
+import klog { klog, klog_dec }
+import boot_line { boot_rescue }
+import boot_options { boot_cmdline, cmdline_root_pool }
+import fs.g2 { G2Error }
+import fs.kfs { kfs_get, kfs_clock }
+import fs.root_disk { storage_index }
+import fs.root_pool { RootError, root_find, root_mount }
+import fs.root_seed { SeedError }
+
+# The command line's root pool and the disk that holds it.
+pub struct RootPlan
+    want: Option<[16]u8>        # the pool `root=` names; None without root=
+    disk: Option<i32>           # the block device holding it; None when none does
+
+# The command line's `root=`, and the disks scanned for it.
+pub fn root_plan() -> RootPlan
+    let want: Option<[16]u8> = cmdline_root_pool(boot_cmdline())
+    let disk: Option<i32> = match want
+        Some(id) => root_find(id)
+        None => None
+    RootPlan { want: want, disk: disk }
+
+impl RootPlan
+    # The storage pool's block device: device 1 over the disks that are not
+    # the root pool's.
+    pub fn storage_disk(self: @RootPlan) -> i32
+        storage_index(self.disk)
+
+    # Mount the root pool, when `root=` named one, and log how it went.
+    pub fn mount(self: @RootPlan)
+        match self.want
+            Some(id) => mount_root(id, self.disk)
+            None => pass
+
+# Mount the root pool `want` from `disk`, when the scan found it there.
+fn mount_root(want: [16]u8, disk: Option<i32>)
+    klog("  [..] Root pool")
+    let found: i32 = match disk
+        Some(n) => n
+        None =>
+            root_failed(want, "no disk holds it")
+            return
+    match root_mount(found, kfs_get(), kfs_clock)
+        Ok(_) =>
+            klog("\r  [OK] Root pool (block device ")
+            klog_dec(found as i64)
+            klog(", read-only)\n")
+        Err(why) => root_failed(want, root_error_text(why))
+
+# The root pool `want` did not mount, for `why`: logged, and PID 1 is the
+# rescue shell.
+fn root_failed(want: [16]u8, why: StrView)
+    var hex: [32]u8 = [0; 32]
+    klog("\r  [!!] Root pool ")
+    match hex_encode_into(@hex, @want)
+        Ok(n) => klog(span_from_ptr<u8>(@hex[0], n).as_strview())
+        Err(_) => pass
+    klog(": ")
+    klog(why)
+    klog("; PID 1 is the rescue shell\n")
+    boot_rescue()
+
+fn root_error_text(why: RootError) -> StrView
+    match why
+        RootError.NoDisk => "its disk is gone"
+        RootError.Unopened(e) => g2_error_text(e)
+        RootError.NoMemory => "out of memory"
+        RootError.Deep(_) => "no stack to open it on"
+        RootError.MountPoint(_) => "a system directory could not be made"
+        RootError.Seed(e) => seed_error_text(e)
+
+# Why a disk that holds the root pool's label does not open.
+fn g2_error_text(why: G2Error) -> StrView
+    match why
+        G2Error.NoPool => "its disk's labels do not verify"
+        G2Error.TooSmall => "its disk is too small to be a pool"
+        G2Error.Damaged => "its pool is damaged"
+        G2Error.Sealed => "its pool is sealed"
+        G2Error.Io => "its disk does not read"
+
+# Why the pool's /etc did not copy (fs/root_seed.ritz seed_etc).
+fn seed_error_text(why: SeedError) -> StrView
+    match why
+        SeedError.NotDir => "its /etc is not a directory"
+        SeedError.TooDeep => "its /etc is nested too deep"
+        SeedError.TooBig(_) => "a file in its /etc is too big"
+        SeedError.BadName => "its /etc holds a name no directory may"
+        SeedError.Short => "a file in its /etc reads short"
+        SeedError.Read(_) => "its /etc does not read"
+        SeedError.Write(_) => "its /etc does not fit the runtime tree"

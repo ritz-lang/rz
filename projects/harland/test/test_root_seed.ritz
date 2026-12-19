@@ -1,0 +1,250 @@
+# The root pool's /etc copied into the runtime tree (kernel/src/fs/root_seed.ritz):
+# a pool on a RAM disk is the source, a fresh namespace the destination.
+
+import ritzlib.box { Box, box_empty, box_new }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option
+import ritzlib.result
+import ritzlib.span { Span, span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import goliath.blob_store { MemoryBlobStore, memory_store_free }
+import goliath.block_store { BlockDevice }
+import goliath.error { ErrorCode }
+import goliath.hosted { memory_store_new }
+import goliath.namespace {
+    Namespace, NsStat, namespace_new, namespace_read, namespace_exists, namespace_stat,
+    namespace_mkdir_mode, namespace_readlink
+}
+import fs.g2 { KernelVolume, g2_format }
+import fs.open_plan { WriteMode }
+import fs.persist { Persist, SaveGate, FileCommit, persist_new }
+import fs.root_seed { ETC_DIR, SEED_DEPTH_MAX, SEED_FILE_MAX, SeedError, seed_etc, is_entry_name }
+
+const SECTOR: u64 = 512
+# A pool holds a whole 16 MiB chunk and its labels.
+const POOL_SECTORS: u64 = 40960
+const MODE_0600: u32 = 384
+const MODE_0700: u32 = 448
+const FILE_NS: u64 = 7000
+
+# A disk in RAM.
+struct RamDisk
+    data: Vec<u8>
+    sectors: u64
+
+fn ram_span(dev: *u8, lba: u64, count: u32) -> Option<[u8]>
+    let d: *RamDisk = dev as *RamDisk
+    if lba + count as u64 > d.sectors
+        return None
+    Some(d.data[(lba * SECTOR) as i64..((lba + count as u64) * SECTOR) as i64])
+
+fn ram_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    match ram_span(dev, lba, count)
+        Some(disk) =>
+            for i in 0..disk.len
+                *(buf + i) = disk[i]
+            0
+        None => -5
+
+fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    match ram_span(dev, lba, count)
+        Some(disk) =>
+            for i in 0..disk.len
+                disk[i] = *(buf + i)
+            0
+        None => -5
+
+fn ram_flush(dev: *u8) -> i32
+    0
+
+fn no_park() -> bool
+    false
+
+fn no_wake()
+    pass
+
+fn test_clock() -> u64
+    FILE_NS
+
+# A formatted pool on a RAM disk. Made in place (rig_new, then rig_wire on
+# the local) so its device points into it and it stays put.
+struct Rig
+    dev: BlockDevice
+    disk: RamDisk
+    vol: Box<KernelVolume>
+
+# The RAM disk's device: `dev` null until rig_pool points it at the rig.
+fn ram_device(dev: *u8, sectors: u64) -> BlockDevice
+    BlockDevice { dev: dev, sectors: sectors, read: ram_read, write: ram_write, flush: ram_flush }
+
+fn rig_new() -> Rig
+    let bytes: i64 = (POOL_SECTORS * SECTOR) as i64
+    let disk: RamDisk = RamDisk { data: vec_zeroed<u8>(bytes), sectors: POOL_SECTORS }
+    Rig { dev: ram_device(null, 0), disk: disk, vol: box_empty<KernelVolume>() }
+
+[[test_helper]]
+fn rig_pool(r: *Rig) -> Persist
+    r.dev = ram_device(@r.disk as *u8, POOL_SECTORS)
+    match g2_format(@r.dev, 1)
+        Ok(v) => r.vol = box_new<KernelVolume>(v)
+        Err(_) =>
+            assert false, "the pool formats"
+    let gate: SaveGate = SaveGate { held: false, waits: 0, park: no_park, wake: no_wake }
+    persist_new(r.vol.as_ptr(), @r.dev, gate, test_clock, test_clock)
+
+[[test_helper]]
+fn put(p: @&Persist, path: StrView, data: Span<u8>)
+    let c: FileCommit = FileCommit {
+        path: path, data: data, mode: WriteMode.Keep, mtime: FILE_NS, excl: false
+    }
+    assert p.write_file(@c).is_ok(), "the pool takes the file"
+
+[[test_helper]]
+fn put_text(p: @&Persist, path: StrView, text: StrView)
+    put(p, path, span_from_strview(text))
+
+[[test_helper]]
+fn read_back(ns: *Namespace, path: StrView, want: StrView)
+    let got: Span<u8> = namespace_read(ns, path)
+    assert got.ptr != null, "the runtime tree holds the file"
+    assert got.as_strview().eq(want), "the file's bytes"
+
+# Why the copy of `p`'s /etc into `ns` failed; fails the calling test when
+# it did not.
+[[test_helper]]
+fn seed_error(p: @&Persist, ns: *Namespace) -> SeedError
+    match seed_etc(p, ns)
+        Ok(_) =>
+            assert false, "the copy is refused"
+            SeedError.Short
+        Err(e) => e
+
+[[test]]
+fn test_seed_etc_copies_files_directories_and_links() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = rig_pool(@r)
+    assert p.mkdir(ETC_DIR, MODE_0700).is_ok(), "/etc"
+    put_text(@&p, "/etc/hostname", "indium\n")
+    assert p.mkdir("/etc/ssl", MODE_0700).is_ok(), "/etc/ssl"
+    put_text(@&p, "/etc/ssl/cert.pem", "pem")
+    assert p.symlink("/etc/localtime", "/share/zoneinfo/UTC", FILE_NS).is_ok(), "a link"
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert seed_etc(@&p, @ns).is_ok(), "the copy"
+    read_back(@ns, "/etc/hostname", "indium\n")
+    read_back(@ns, "/etc/ssl/cert.pem", "pem")
+    match namespace_readlink(@ns, "/etc/localtime")
+        Ok(target) =>
+            assert target.eq("/share/zoneinfo/UTC"), "the link's target"
+        Err(_) =>
+            assert false, "the link is copied"
+    match namespace_stat(@ns, "/etc/ssl")
+        Ok(st) =>
+            assert st.is_dir, "/etc/ssl is a directory"
+            assert st.mode == MODE_0700, "with the pool's mode"
+        Err(_) =>
+            assert false, "/etc/ssl is copied"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_seed_etc_without_etc_copies_nothing() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = rig_pool(@r)
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert seed_etc(@&p, @ns).is_ok(), "no /etc on the pool is no error"
+    assert not namespace_exists(@ns, ETC_DIR), "and nothing is made"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_seed_etc_merges_into_an_etc_already_there() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = rig_pool(@r)
+    assert p.mkdir(ETC_DIR, MODE_0700).is_ok(), "/etc"
+    put_text(@&p, "/etc/hostname", "indium\n")
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir_mode(@ns, ETC_DIR, MODE_0700) == ErrorCode.Ok
+    assert seed_etc(@&p, @ns).is_ok(), "the initramfs's /etc is no error"
+    read_back(@ns, "/etc/hostname", "indium\n")
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_seed_etc_refuses_an_etc_that_is_a_file() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = rig_pool(@r)
+    put_text(@&p, ETC_DIR, "not a directory")
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    match seed_error(@&p, @ns)
+        NotDir => pass
+        _ =>
+            assert false, "an /etc that is a file is NotDir"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_seed_etc_refuses_a_tree_past_the_depth_cap() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = rig_pool(@r)
+    var path: String = string_from(ETC_DIR)
+    assert p.mkdir(path.as_view(), MODE_0700).is_ok(), "/etc"
+    for _ in 0..SEED_DEPTH_MAX + 1
+        path.push_str("/d")
+        assert p.mkdir(path.as_view(), MODE_0700).is_ok(), "a level"
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    match seed_error(@&p, @ns)
+        TooDeep => pass
+        _ =>
+            assert false, "a tree past the cap is TooDeep"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_seed_etc_takes_a_tree_at_the_depth_cap() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = rig_pool(@r)
+    var path: String = string_from(ETC_DIR)
+    assert p.mkdir(path.as_view(), MODE_0700).is_ok(), "/etc"
+    for _ in 0..SEED_DEPTH_MAX
+        path.push_str("/d")
+        assert p.mkdir(path.as_view(), MODE_0700).is_ok(), "a level"
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert seed_etc(@&p, @ns).is_ok(), "SEED_DEPTH_MAX levels copy"
+    assert namespace_exists(@ns, path.as_view()), "the deepest level"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_seed_etc_refuses_a_file_past_the_size_cap() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = rig_pool(@r)
+    assert p.mkdir(ETC_DIR, MODE_0600).is_ok(), "/etc"
+    let big: Vec<u8> = vec_zeroed<u8>((SEED_FILE_MAX + 1) as i64)
+    put(@&p, "/etc/big", span_from_vec<u8>(@big))
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    match seed_error(@&p, @ns)
+        TooBig(size) =>
+            assert size == SEED_FILE_MAX + 1, "the file's size"
+        _ =>
+            assert false, "a file past the cap is TooBig"
+    assert not namespace_exists(@ns, "/etc/big"), "nothing of it is copied"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_is_entry_name_refuses_what_no_directory_holds() -> i32
+    assert is_entry_name("hostname"), "a name"
+    assert is_entry_name("..."), "three dots is a name"
+    assert not is_entry_name(""), "empty"
+    assert not is_entry_name("."), "dot"
+    assert not is_entry_name(".."), "dot dot"
+    assert not is_entry_name("a/b"), "a slash"
+    0

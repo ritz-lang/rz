@@ -1,0 +1,129 @@
+# The image's /etc, copied off the root pool into the runtime tree
+# (docs/ROOT_POOL.md §2 D5)
+#
+# The root pool ships the image's /etc; the mount copies it into RAM, where
+# it is writable and gone at reboot, as the initramfs's /etc was. The pool
+# is a disk: every name, depth and size the copy reads from it is checked
+# before use. Pure over a Persist and a Namespace, so
+# test/test_root_seed.ritz runs it on the host.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from }
+import serial { StrView }
+import goliath.namespace { Namespace, namespace_mkdir_mode, namespace_write_mode }
+import goliath.volume { VolumeEntry, VolumeStat, FileHandle }
+import goliath.error { ErrorCode }
+import syscall.errno { Errno }
+import fs.persist { Persist, persist_checked, symlink_entry }
+
+# The directory the root pool's copy covers.
+pub const ETC_DIR: StrView = "/etc"
+
+# Directories below ETC_DIR the copy descends: a deeper tree is refused,
+# so a crafted pool cannot run the boot stack out.
+pub const SEED_DEPTH_MAX: i64 = 16
+
+# The largest file the copy takes: /etc holds configuration, and every
+# byte of it lives in RAM for the boot.
+pub const SEED_FILE_MAX: u64 = 4194304
+
+# Why the root pool's /etc did not copy.
+pub enum SeedError
+    NotDir                  # the pool's /etc is not a directory
+    TooDeep                 # a directory past SEED_DEPTH_MAX
+    TooBig(u64)             # a file's size, past SEED_FILE_MAX
+    BadName                 # an entry name no directory may hold
+    Short                   # a file read shorter than its size
+    Read(Errno)             # the pool's read
+    Write(Errno)            # the runtime tree's write
+
+# Copy the root pool's ETC_DIR, with everything below it, into `ns`: its
+# directories, files and links, with their modes and times. Ok and nothing
+# copied when the pool has no ETC_DIR.
+pub fn seed_etc(src: @&Persist, ns: *Namespace) -> Result<(), SeedError>
+    let top: VolumeStat = match src.stat(ETC_DIR)
+        Ok(st) => st
+        Err(e) =>
+            if e == Errno.NoEnt
+                return Ok(())
+            return Err(SeedError.Read(e))
+    match top.kind
+        Directory => seed_dir(src, ns, ETC_DIR, top.mode, 0)
+        _ => Err(SeedError.NotDir)
+
+# The directory `dir` (mode `mode`, `depth` levels below ETC_DIR) and
+# everything below it.
+fn seed_dir(src: @&Persist, ns: *Namespace, dir: StrView, mode: u32,
+        depth: i64) -> Result<(), SeedError>
+    if depth > SEED_DEPTH_MAX
+        return Err(SeedError.TooDeep)
+    made_or_found(namespace_mkdir_mode(ns, dir, mode))?
+    let entries: Vec<VolumeEntry> = read(src.entries(dir))?
+    for i in 0..entries.len()
+        let e: @VolumeEntry = @entries[i]
+        let name: StrView = span_from_vec<u8>(@e.name).as_strview()
+        if not is_entry_name(name)
+            return Err(SeedError.BadName)
+        var path: String = string_from(dir)
+        path.push('/')
+        path.push_str(name)
+        let at: StrView = path.as_view()
+        let modified: u64 = if e.stat.mtime_ns < 0 then 0 else e.stat.mtime_ns as u64
+        match e.stat.kind
+            Directory => seed_dir(src, ns, at, e.stat.mode, depth + 1)?
+            File =>
+                let bytes: Vec<u8> = seed_file(src, at)?
+                let data: Span<u8> = span_from_vec<u8>(@bytes)
+                let rc: ErrorCode = namespace_write_mode(ns, at, @data, e.stat.mode, modified)
+                written(persist_checked(rc))?
+            Symlink =>
+                let target: Vec<u8> = read(src.read_link(at))?
+                let text: StrView = span_from_vec<u8>(@target).as_strview()
+                written(symlink_entry(ns, at, text, modified))?
+    Ok(())
+
+# A directory made, or one already there (the initramfs may ship it).
+fn made_or_found(rc: ErrorCode) -> Result<(), SeedError>
+    match persist_checked(rc)
+        Ok(_) => Ok(())
+        Err(e) => if e == Errno.Exist then Ok(()) else Err(SeedError.Write(e))
+
+# The pool's answer, its error a Read.
+fn read<T>(r: Result<T, Errno>) -> Result<T, SeedError>
+    match r
+        Ok(v) => Ok(v)
+        Err(e) => Err(SeedError.Read(e))
+
+# The runtime tree's answer, its error a Write.
+fn written(r: Result<(), Errno>) -> Result<(), SeedError>
+    match r
+        Ok(_) => Ok(())
+        Err(e) => Err(SeedError.Write(e))
+
+# Whether `name` can name one entry of a directory: not empty, not `.` or
+# `..`, and no `/` in it.
+pub fn is_entry_name(name: StrView) -> bool
+    if name.len == 0 or name.eq(".") or name.eq("..")
+        return false
+    name.find_byte('/') >= name.len
+
+# The root pool's file at `path`, read whole: its size is the open file's,
+# checked against SEED_FILE_MAX before anything is allocated.
+fn seed_file(src: @&Persist, path: StrView) -> Result<Vec<u8>, SeedError>
+    let h: FileHandle = read(src.open(path))?
+    let whole: Result<Vec<u8>, SeedError> = read_open(src, @h)
+    read(src.close(h))?
+    whole
+
+fn read_open(src: @&Persist, h: @FileHandle) -> Result<Vec<u8>, SeedError>
+    let size: u64 = read(src.stat_handle(h))?.size
+    if size > SEED_FILE_MAX
+        return Err(SeedError.TooBig(size))
+    var bytes: Vec<u8> = vec_zeroed<u8>(size as i64)
+    let got: i64 = read(src.read_at(h, 0, span_from_vec<u8>(@bytes)))?
+    if got != size as i64
+        return Err(SeedError.Short)
+    Ok(bytes)

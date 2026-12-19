@@ -1,9 +1,11 @@
-# An fd on a file or directory of the persistent tree (/var, /home)
+# An fd on a file or directory a pool serves: the persistent tree (/var,
+# /home) or the root pool's system tree
 #
 # docs/PERSISTENT_TREE.md §1. The pool is the only copy of the tree, so an
-# fd holds a goliath FileHandle (or a DirHandle) and every read, write and
-# stat goes to the pool through fs/kfs.ritz's kfs_pool_* calls; nothing of
-# the file is kept in RAM.
+# fd holds a goliath FileHandle (or a DirHandle), and the tree it came from,
+# and every read, write and stat goes to that pool through fs/kfs.ritz's
+# kfs_pool_* calls; nothing of the file is kept in RAM. The root pool is
+# read-only: only the storage pool's fds write, and only they have shadows.
 #
 # A truncating open (O_TRUNC on a writable fd, or a create an O_SYNC open
 # defers to its close) writes a shadow file and its last close moves the
@@ -27,11 +29,12 @@ import ritzlib.strview { strview_from_bytes }
 import fs.dirent { DirentFill, dirent_put, DT_DIR, DT_REG, DT_LNK }
 import fs.persist { Shadow, SyncMark, PublishAs }
 import fs.open_plan { open_plan }
+import fs.route { Tree }
 import fs.kfs {
     kfs_pool_stat, kfs_pool_open, kfs_pool_close, kfs_pool_stat_handle, kfs_pool_read,
     kfs_pool_write, kfs_pool_truncate, kfs_pool_chmod_handle, kfs_pool_create, kfs_pool_shadow,
     kfs_pool_publish, kfs_pool_discard, kfs_pool_open_dir, kfs_pool_entries, kfs_fsync,
-    kfs_save_later
+    kfs_save_later, kfs_pool_tree
 }
 
 # What a pool fd has open.
@@ -42,6 +45,7 @@ pub enum PoolFd
 
 # A file fd: the file itself, or a truncating open's shadow.
 pub struct PoolOpen
+    tree: Tree                  # the pool the handles are from
     target: Option<FileHandle>  # the file, for an fd that writes in place or only reads
     shadow: Option<Shadow>      # a truncating open's new contents, published at close
     deferred: bool              # an O_SYNC create: the path has no file until the close
@@ -55,6 +59,7 @@ pub struct PoolWrite
 
 # A directory fd: where the next getdents starts.
 pub struct PoolList
+    tree: Tree                  # the pool `d` is from
     d: DirHandle
     cookie: u64                 # the page the next listing starts in
     skip: i64                   # entries of that page already listed
@@ -115,15 +120,23 @@ pub fn pool_fd_open(path: StrView, flags: i32, mode: u32) -> Result<PoolFd, Errn
 
 fn open_list(path: StrView) -> Result<PoolFd, Errno>
     let d: DirHandle = kfs_pool_open_dir(path)?
-    Ok(PoolFd.Dir(PoolList { d: d, cookie: 0, skip: 0, done: false }))
+    Ok(PoolFd.Dir(PoolList { tree: kfs_pool_tree(path), d: d, cookie: 0, skip: 0, done: false }))
 
 fn open_target(path: StrView) -> Result<PoolFd, Errno>
     let h: FileHandle = kfs_pool_open(path)?
-    Ok(PoolFd.File(PoolOpen { target: Some(h), shadow: None, deferred: false, excl: false, wrote: false }))
+    let tree: Tree = kfs_pool_tree(path)
+    let open: PoolOpen = PoolOpen {
+        tree: tree, target: Some(h), shadow: None, deferred: false, excl: false, wrote: false
+    }
+    Ok(PoolFd.File(open))
 
 fn open_shadow(mode: u32, deferred: bool, excl: bool) -> Result<PoolFd, Errno>
     let s: Shadow = kfs_pool_shadow(mode)?
-    Ok(PoolFd.File(PoolOpen { target: None, shadow: Some(s), deferred: deferred, excl: excl, wrote: false }))
+    let open: PoolOpen = PoolOpen {
+        tree: Tree.Persist, target: None, shadow: Some(s),
+        deferred: deferred, excl: excl, wrote: false
+    }
+    Ok(PoolFd.File(open))
 
 impl PoolOpen
     # The handle reads and writes go to: the shadow while there is one.
@@ -139,7 +152,7 @@ impl PoolOpen
     # Bytes from `off` into `out`: the count, short at the end.
     pub fn read(self: @PoolOpen, off: u64, out: [u8]) -> Result<i64, Errno>
         let h: FileHandle = self.io()?
-        kfs_pool_read(@h, off, out)
+        kfs_pool_read(self.tree, @h, off, out)
 
     # `data` at `off`, or at the end under O_APPEND: where the write went
     # and how much of it, short when the pool refused a later piece. An
@@ -149,8 +162,8 @@ impl PoolOpen
         let h: FileHandle = self.io()?
         var at: u64 = off
         if (flags & O_APPEND) != 0
-            at = kfs_pool_stat_handle(@h)?.size
-        let n: u64 = kfs_pool_write(@h, at, data)?
+            at = kfs_pool_stat_handle(self.tree, @h)?.size
+        let n: u64 = kfs_pool_write(self.tree, @h, at, data)?
         self.wrote = true
         if is_sync(flags) and self.shadow.is_none()
             kfs_fsync(mark)?
@@ -160,7 +173,7 @@ impl PoolOpen
     # is one.
     pub fn stat(self: @PoolOpen) -> Result<NsStat, Errno>
         let h: FileHandle = self.io()?
-        kfs_pool_stat_handle(@h)
+        kfs_pool_stat_handle(self.tree, @h)
 
     # Its size: the shadow's while there is one.
     pub fn size(self: @PoolOpen) -> Result<u64, Errno>
@@ -169,14 +182,14 @@ impl PoolOpen
     # ftruncate: cut or grow to `len`.
     pub fn truncate(self: @&PoolOpen, len: u64) -> Result<(), Errno>
         let h: FileHandle = self.io()?
-        kfs_pool_truncate(@h, len)?
+        kfs_pool_truncate(self.tree, @h, len)?
         self.wrote = true
         Ok(())
 
     # fchmod.
     pub fn chmod(self: @PoolOpen, mode: u32) -> Result<(), Errno>
         let h: FileHandle = self.io()?
-        kfs_pool_chmod_handle(@h, mode)
+        kfs_pool_chmod_handle(self.tree, @h, mode)
 
     # fsync: a shadow is published now, through `path`, and the fd writes
     # the published file in place from here; then every change so far is
@@ -213,7 +226,7 @@ impl PoolOpen
             None => pass
         match self.target
             Some(h) =>
-                let closed: Result<(), Errno> = kfs_pool_close(h)
+                let closed: Result<(), Errno> = kfs_pool_close(self.tree, h)
                 if r.is_ok()
                     r = closed
             None => pass
@@ -230,7 +243,7 @@ impl PoolList
         var at: i64 = 0
         var index: i32 = listed
         while not self.done
-            let page: EntriesPage = kfs_pool_entries(@self.d, self.cookie, LIST_PAGE)?
+            let page: EntriesPage = kfs_pool_entries(self.tree, @self.d, self.cookie, LIST_PAGE)?
             var taken: i64 = self.skip
             while taken < page.entries.len()
                 let e: @VolumeEntry = @page.entries[taken]
