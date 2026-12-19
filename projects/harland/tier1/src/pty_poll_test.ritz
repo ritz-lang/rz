@@ -1,0 +1,149 @@
+# pty_poll_test: an idle poll sleeps on its own CPU through another
+# terminal's output (harland docs/SMP_USER.md §4, syscall/runtime/poll.ritz)
+#
+#   1  /test/pty_poll_child polls pty B's slave, homed on an AP (a batch
+#      spawn), and parks: BLOCKED, last run on its home's APIC ID
+#   2  FLOOD_ROUNDS writes on pty A, each drained from its master, while it
+#      sleeps: it stays parked on its home (/sys/proc/<pid>/cpu), and no
+#      change on pty A wakes it, so its poll forwards no check to the BSP
+#      (/sys/proc/<pid>/forwards stays where it was)
+#   3  a line typed on pty B wakes it on its home, and it exits 0
+#
+# Prints "[pty_poll_test] PASS: ..." and exits 0, or a FAIL line and the
+# failing step's code. With one CPU there is no AP to home on: a PASS that
+# says so.
+
+import ritzlib.command { Command, Child, command }
+import ritzlib.fs { read_file }
+import ritzlib.span { span_from_strview }
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_new }
+import ritzlib.term { Pty, pty_open }
+import ritzlib.timer { now_nanos }
+import ritzlib.time { sleep_ms }
+import ritzlib.option
+import ritzlib.result
+
+const NS_PER_MS: i64 = 1000000
+const PARK_DEADLINE_MS: i64 = 5000
+const LOOK_MS: i64 = 5
+# Writes on pty A: a build's worth of lines, each a change on pty A.
+const FLOOD_ROUNDS: i64 = 400
+# How often the flood looks at the poller.
+const LOOK_EVERY: i64 = 25
+const FLOOD_LINE: StrView = "cc -c build/obj/module.o src/module.ritz\n"
+
+fn fail(step: i32, what: StrView) -> i32
+    print("[pty_poll_test] FAIL: {what}\n")
+    step
+
+# /sys/<dir>/<n>/<field>.
+fn sys_file(dir: StrView, n: i64, field: StrView) -> String
+    var s: String = string_new()
+    format_into(@&s, "/sys/{dir}/{n}/{field}")
+    s
+
+# The number in /sys/<dir>/<n>/<field>, or None.
+fn sys_number(dir: StrView, n: i64, field: StrView) -> Option<i64>
+    match read_file(sys_file(dir, n, field).as_view())
+        Ok(s) => s.as_view().trim().parse_i64()
+        Err(_) => None
+
+# Whether process `pid` is parked: its state reads BLOCKED.
+fn parked(pid: i64) -> bool
+    match read_file(sys_file("proc", pid, "state").as_view())
+        Ok(s) => s.as_view().trim().eq("BLOCKED")
+        Err(_) => false
+
+# How many started CPUs take spawns besides the BSP.
+fn started_aps() -> i64
+    let count: i64 = match read_file("/sys/cpu/count")
+        Ok(s) => s.as_view().trim().parse_i64().unwrap_or(1)
+        Err(_) => 1
+    var aps: i64 = 0
+    for i in 1..count
+        let started: i64 = sys_number("cpu", i, "started").unwrap_or(0)
+        let isolated: i64 = sys_number("cpu", i, "isolated").unwrap_or(0)
+        if started != 0 and isolated == 0
+            aps = aps + 1
+    aps
+
+# Wait for `pid` to park; false if it does not within PARK_DEADLINE_MS.
+fn wait_parked(pid: i64) -> bool
+    let t0: i64 = now_nanos()
+    while now_nanos() - t0 < PARK_DEADLINE_MS * NS_PER_MS
+        if parked(pid)
+            return true
+        sleep_ms(LOOK_MS)
+    false
+
+# One change on pty A: a line written to its slave, read back from its
+# master. False if either end failed.
+fn flood_once(a: @Pty) -> bool
+    var buf: [128]u8 = [0; 128]
+    match a.slave_fd().write_all(span_from_strview(FLOOD_LINE))
+        Ok(_) => pass
+        Err(_) => return false
+    match a.master_fd().read(@buf)
+        Ok(n) => n > 0
+        Err(_) => false
+
+# Steps 1 and 2 for the poller `pid`: 0, or the failing step's code.
+fn watch_through_flood(pid: i64, a: @Pty) -> i32
+    let home: i64 = match sys_number("proc", pid, "home")
+        Some(h) => h
+        None => return fail(11, "/sys/proc/<pid>/home")
+    if home == 0
+        return fail(12, "the batch spawn was homed on the BSP")
+    let home_apic: i64 = match sys_number("cpu", home, "apic_id")
+        Some(id) => id
+        None => return fail(13, "/sys/cpu/<home>/apic_id")
+    if not wait_parked(pid)
+        return fail(14, "the poller never parked")
+    if sys_number("proc", pid, "cpu").unwrap_or(-1) != home_apic
+        return fail(15, "the poller parked off its home CPU")
+    let forwards: i64 = sys_number("proc", pid, "forwards").unwrap_or(-1)
+    for round in 0..FLOOD_ROUNDS
+        if not flood_once(a)
+            return fail(20, "a write and read on pty A")
+        if round % LOOK_EVERY == 0
+            if not parked(pid)
+                return fail(21, "a change on pty A woke the pty B poller")
+            if sys_number("proc", pid, "cpu").unwrap_or(-1) != home_apic
+                return fail(22, "the poller left its home CPU during the flood")
+    if sys_number("proc", pid, "forwards").unwrap_or(-2) != forwards
+        return fail(23, "the poller checked again during the flood: woken by pty A")
+    0
+
+pub fn main(args: Span<StrView>) -> i32
+    if started_aps() == 0
+        print("[pty_poll_test] PASS: one CPU, no AP to home a poller on\n")
+        return 0
+    let a: Pty = match pty_open()
+        Ok(p) => p
+        Err(_) => return fail(1, "pty_open A")
+    let b: Pty = match pty_open()
+        Ok(p) => p
+        Err(_) => return fail(2, "pty_open B")
+    let child_args: []StrView = ["pty_poll_child"]
+    var cmd: Command = command("/test/pty_poll_child", @child_args)
+    cmd.stdin_from(b.slave_fd())
+    cmd.batch()
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(_) => return fail(3, "spawn /test/pty_poll_child")
+    let pid: i64 = child.pid() as i64
+    let watched: i32 = watch_through_flood(pid, @a)
+    match b.master_fd().write_all(span_from_strview("go\n"))
+        Ok(_) => pass
+        Err(_) => return fail(30, "write the line on pty B")
+    let code: i32 = match child.wait()
+        Ok(c) => c
+        Err(_) => return fail(31, "wait for the poller")
+    if watched != 0
+        return watched
+    if code != 0
+        return fail(32, "the line on pty B did not end the poll")
+    print("[pty_poll_test] PASS: {FLOOD_ROUNDS} writes on pty A, ")
+    print("the pty B poller slept on its home\n")
+    0

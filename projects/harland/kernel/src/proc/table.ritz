@@ -19,7 +19,7 @@
 # States:
 #   NEW      spawn is building it (page table, ELF, stacks); never picked
 #   RUNNING  runnable: the current process, or ready to be switched to
-#   BLOCKED  waiting: for a child to exit (BLOCK_CHILD, wait_pid), for
+#   BLOCKED  waiting: for a child to exit (BLOCK_CHILD, wait_tag), for
 #            console input (BLOCK_TTY), or on a pipe (BLOCK_PIPE); proc_exit_current / proc_wake make
 #            it RUNNING again
 #   ZOMBIE   exited; its parent hasn't reaped it
@@ -48,7 +48,7 @@
 #                      failed CAS means it was already running or the slot
 #                      was reused: nothing to do. Then the process's CPU is
 #                      kicked if it is idle ("notify.kick")
-# The other fields (block, wait_pid, flags) are written only by the CPU that
+# The other fields (block, wait_tag, flags) are written only by the CPU that
 # owns the slot's part they belong to; a waker reads `block` after it has
 # seen BLOCKED (TSO keeps the owner's earlier stores before its xchg).
 #
@@ -99,7 +99,7 @@ pub const PROC_NEW: u8 = 4
 
 # Why a BLOCKED process waits.
 pub const BLOCK_NONE: u8 = 0
-pub const BLOCK_CHILD: u8 = 1       # for child wait_pid to exit (wait, blocking spawn)
+pub const BLOCK_CHILD: u8 = 1       # for the child (pid in wait_tag) to exit (wait, blocking spawn)
 pub const BLOCK_TTY: u8 = 2         # for console input (read(0))
 pub const BLOCK_IRQ: u8 = 3         # for a device interrupt (a driver wait)
 pub const BLOCK_WAIT: u8 = 4        # on its own wait set (DrvIrqWait, proc/waitset.ritz)
@@ -108,10 +108,10 @@ pub const BLOCK_PTY: u8 = 6         # a pseudo-terminal takes or gives bytes
 pub const BLOCK_JOB: u8 = 7         # for a job it ends to empty (syscall/runtime/job.ritz)
 pub const BLOCK_VCPU: u8 = 8        # for one of its vCPUs to park (vm/svm.ritz runner_wait)
 
-# BLOCK_CHILD's wait_pid when the process waits on a set of its children
+# BLOCK_CHILD's wait_tag when the process waits on a set of its children
 # (wait_any): any child's exit wakes it, and it looks at its set again.
 pub const WAIT_ANY_CHILD: u64 = 0
-# BLOCK_WAIT's wait_pid when its wait set is under WAIT_CHILD: a child's
+# BLOCK_WAIT's wait_tag when its wait set is under WAIT_CHILD: a child's
 # exit wakes it as well as the set's sources. 0 otherwise.
 pub const WAIT_SET_CHILDREN: u64 = 1
 
@@ -189,7 +189,7 @@ pub struct Proc
     reap_status: i32        # the exit status PROC_REAP uses
     pml4: u64               # page table (CR3)
     ksp: u64                # kernel RSP saved by sched_switch while it isn't running
-    wait_pid: u64           # BLOCK_CHILD: the child it waits for
+    wait_tag: u64           # what its block waits on (proc_block)
     exit_code: i64          # valid in PROC_ZOMBIE
     home: i32               # the CPU its user code runs on (fixed once started)
     on: u32                 # the CPU it is on now (atomic only): home, or the BSP for a forwarded call
@@ -279,7 +279,7 @@ fn proc_free(i: i32)
     procs[i].detached = 0
     procs[i].flags = 0
     procs[i].reap_status = 0
-    procs[i].wait_pid = 0
+    procs[i].wait_tag = 0
     procs[i].name_len = 0
     procs[i].cmdline.len = 0
     procs[i].image_bias = 0
@@ -417,7 +417,7 @@ pub fn proc_enter_init(pml4: u64) -> i32
     p.reap_status = 0
     (*p).pml4 = pml4
     (*p).ksp = 0
-    (*p).wait_pid = 0
+    (*p).wait_tag = 0
     p.run = RunClock.new()
     p.io = IoBytes { read: 0, written: 0 }
     atomic_store(@p.syscalls, 0)
@@ -461,7 +461,7 @@ pub fn proc_new_child() -> i32
     c.reap_status = 0
     (*c).pml4 = 0
     (*c).ksp = 0
-    (*c).wait_pid = 0
+    (*c).wait_tag = 0
     c.run = RunClock.new()
     c.io = IoBytes { read: 0, written: 0 }
     atomic_store(@c.syscalls, 0)
@@ -508,20 +508,21 @@ pub fn proc_abort_child(slot: i32)
     if proc_state(slot) == PROC_NEW
         proc_free(slot)
 
-# The running process blocks: for child `pid` to exit (BLOCK_CHILD) or for
-# console input (BLOCK_TTY, pid 0). It stays current until the scheduler
+# The running process blocks for `reason`, on `tag`: child `tag` to exit
+# (BLOCK_CHILD), a change on the pty `tag` names (BLOCK_PTY), or console
+# input (BLOCK_TTY, tag 0). It stays current until the scheduler
 # switches away. The reason is written first, then the state word is
 # swapped to BLOCKED ("sleep.announce": a locked op, so the caller's
 # re-check below cannot be ordered before it). The caller then re-checks
 # what it waits for and, if it is already there, calls
 # proc_unblock_current; every wait loops on its condition anyway, so a
 # spurious wake costs one re-check.
-pub fn proc_block(reason: u8, pid: u64)
+pub fn proc_block(reason: u8, tag: u64)
     let me: i32 = cur()
     if me < 0
         return
     procs[me].block = reason
-    procs[me].wait_pid = pid
+    procs[me].wait_tag = tag
     let w: u64 = word_of(me)
     atomic_xchg(@procs[me].word, word_make(word_gen(w), PROC_BLOCKED))
 
@@ -542,6 +543,17 @@ pub fn proc_wake(reason: u8)
         if word_state(w) == PROC_BLOCKED and procs[i].block == reason
             wake_word(i, w)
         i = i + 1
+
+# Every process blocked for `reason` with wait word `tag` (proc_block's
+# second argument) becomes runnable: a pty's change wakes the reads and
+# writes parked on that pty (BLOCK_PTY), not those on another.
+pub fn proc_wake_tagged(reason: u8, tag: u64)
+    for i in 0..MAX_PROCS
+        # The word first, then block and tag: a slot reused in between has
+        # a new generation, and the CAS fails.
+        let w: u64 = word_of(i)
+        if word_state(w) == PROC_BLOCKED and procs[i].block == reason and procs[i].wait_tag == tag
+            wake_word(i, w)
 
 # Process `pid`, if it is blocked for `reason`, becomes runnable: true if
 # it was. Only that process: a wait-set post (proc/waitset.ritz) or deadline
@@ -678,7 +690,7 @@ pub fn proc_exit_current(code: i64) -> i32
     # or its re-check after proc_block sees the post.
     atomic_fetch_add(@procs[pi].child_exits.posted, 1)
     let pw: u64 = word_of(pi)
-    let woken: bool = woken_by_exit(procs[pi].block, procs[pi].wait_pid, c.pid)
+    let woken: bool = woken_by_exit(procs[pi].block, procs[pi].wait_tag, c.pid)
     if word_state(pw) == PROC_BLOCKED and woken
         wake_word(pi, pw)
     0

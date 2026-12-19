@@ -474,8 +474,12 @@ def test_pipe_syscalls_run_on_the_bsp():
     # of the syscalls that reach a pipe may be marked SYS_LOCAL (an AP then
     # forwards them to the BSP, docs/SMP_USER.md §2).
     local = set(re.findall(r"syscall_mark_local\(Syscall\.(\w+)\)", ENTRY.read_text()))
-    reach = {"Pipe", "SpawnIo", "SpawnBg", "Read", "Write", "Close", "Poll", "Fstat", "Exit"}
+    reach = {"Pipe", "SpawnIo", "SpawnBg", "Read", "Write", "Close", "Fstat", "Exit"}
     assert not (local & reach), local & reach
+    # Poll is SYS_LOCAL so that it parks on its home, but the check that
+    # reads a pipe runs on the BSP: poll_check moves there before poll_fill.
+    check = _fn(POLL, "poll_check")
+    assert check.index("sched_forward()") < check.index("poll_fill(") < check.index("sched_return_home()")
 
 
 def test_read_write_close_route_pipe_fds_before_the_console():
@@ -533,8 +537,8 @@ def test_poll_reports_and_waits_for_pipe_fds():
     assert "pipe_readable(" in ends and "pipe_writable(" in ends
     # a pipe check first: fd 0 may be a pipe
     assert revents.index("fs_pipe_end(") < revents.index("fd == 0")
-    handler = _fn(POLL, "sys_poll_handler")
-    assert "waitset_watch_pipes(" in handler
+    check = _fn(POLL, "poll_check")
+    assert check.index("waitset_watch_pipes(") < check.index("poll_fill(")
 
 
 def test_every_user_spawn_hands_over_stdio():

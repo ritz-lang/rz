@@ -22,12 +22,12 @@
 # block, so input landing in between still wakes it.
 #
 # poll(2) on fd 0 (syscall/runtime/poll.ritz) asks tty_console_readable
-# whether read(0) would return now, and to wait for that with a timeout
-# parks in tty_console_wait on its own wait set (proc/waitset.ritz), with a
-# TSC deadline and a console watch: COM1's interrupt wakes it as it wakes a
-# reader, and sched_tick's waitset_tick at the deadline. The wait is
-# monotonic (the TSC), so no wall clock is involved, and it is as fine as
-# the 100 Hz tick: a 25 ms timeout ends 25 to 35 ms after the call.
+# whether read(0) would return now, and to wait for that parks on its own
+# wait set (proc/waitset.ritz) with a console watch, which COM1's interrupt
+# fires as it wakes a reader. A sleep parks in tty_console_wait, on its wait
+# set with a TSC deadline that sched_tick's waitset_tick serves. Both are
+# monotonic (the TSC), so no wall clock is involved, and as fine as the
+# 100 Hz tick: a 25 ms timeout ends 25 to 35 ms after the call.
 #
 # Ctrl-C (TTY_ISIG) kills the running Proc if it is in the console's
 # foreground (tty/fg.ritz: set by the shell, as tcsetpgrp does). With
@@ -59,7 +59,7 @@ import syscall.errno { Errno }
 import proc.table { BLOCK_TTY, BLOCK_WAIT, proc_block, proc_wake, proc_current, proc_current_slot, proc_reap_pending }
 import proc.waitset {
     waitset_arm, waitset_disarm, waitset_watch_console, waitset_console_ready,
-    waitset_input_changed, waitset_pipe_fired, waitset_pty_fired,
+    waitset_input_changed,
 }
 import proc.waitq { waitq_can_park }
 import arch.x86_64.tsc { deadline_passed }
@@ -225,13 +225,12 @@ pub fn tty_console_readable() -> bool
     enable_interrupts()
     ready
 
-# A timed poll's wait: sleep on the caller's wait set until TSC
-# `deadline` passes (None: no deadline), or, with `for_input`, until read(0)
-# would return. Console input wakes it either way, so a Ctrl-C for the
-# foreground still kills it. A pipe change ends it too, when the caller
-# watches pipes (proc/waitset.ritz waitset_watch_pipes). Returns
-# tty_console_readable's answer as the wait ended. A process marked to exit stops waiting (its return to user
-# exits), and a CPU that cannot park (not the BSP, no process) does not wait.
+# A timed sleep: wait on the caller's wait set until TSC `deadline` passes
+# (None: no deadline), or, with `for_input`, until read(0) would return.
+# Console input wakes it either way, so a Ctrl-C for the foreground still
+# kills it. Returns tty_console_readable's answer as the wait ended. A
+# process marked to exit stops waiting (its return to user exits), and a
+# CPU with no process does not wait.
 pub fn tty_console_wait(for_input: bool, deadline: Option<u64>) -> bool
     disable_interrupts()
     let slot: i32 = proc_current_slot()
@@ -244,9 +243,6 @@ pub fn tty_console_wait(for_input: bool, deadline: Option<u64>) -> bool
             tty_console_kill_foreground()
         ready = g_ldisc.readable()
         if (for_input and ready) or not waitq_can_park() or proc_reap_pending(proc_current())
-            break
-        # A poll watching pipes or ptys re-checks its set after a change.
-        if waitset_pipe_fired(slot) or waitset_pty_fired(slot)
             break
         match deadline
             Some(t) =>

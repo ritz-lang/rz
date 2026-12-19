@@ -840,6 +840,196 @@ def test_a_post_on_an_ap_wakes_a_waiter_on_the_bsp(tmp_path):
     assert "lapic_is_bsp" not in (KERNEL_SRC / "proc" / "waitset.ritz").read_text()
 
 
+# A pty change wakes the watchers of that pty and no other: the poll of an
+# idle shell on pty B is not woken by a build printing on pty A. Exit
+# status: the number of the first claim that failed, 0 if all held.
+PTY_WAKES = """\
+import proc.table
+import proc.waitset
+
+# Ptys as tty/pty.ritz pty_bit gives them: 3, 5 and 63, the mask's top bit.
+const PTY_A: u64 = 0x8
+const PTY_B: u64 = 0x20
+const PTY_TOP: u64 = 0x8000000000000000
+const A_WATCHER: u64 = 2
+const B_WATCHER: u64 = 3
+# syscall/runtime/pty.ritz's BLOCK_PTY tags for ptys 3 and 5.
+const TAG_A: u64 = 4
+const TAG_B: u64 = 6
+
+pub fn cap_irq_owner(object_id: u64) -> u32
+    0
+
+fn park(slot: i32, reason: u8, tag: u64)
+    let was: i32 = proc_current_slot()
+    proc_set_current(slot)
+    proc_block(reason, tag)
+    proc_set_current(was)
+
+fn parked(slot: i32, reason: u8) -> bool
+    proc_state(slot) == PROC_BLOCKED and proc_at(slot).block == reason
+
+fn running(slot: i32) -> bool
+    proc_state(slot) == PROC_RUNNING
+
+fn main() -> i32
+    proc_table_reset()
+    proc_enter_init(0)
+    let a: i32 = proc_new_child()
+    proc_start(a)
+    let b: i32 = proc_new_child()
+    proc_start(b)
+    if proc_at(a).pid != A_WATCHER or proc_at(b).pid != B_WATCHER
+        return 100
+
+    # Each polls its own pty: bytes on A wake A's watcher only, and fire
+    # only its watch.
+    waitset_watch_ptys(a, PTY_A)
+    waitset_watch_ptys(b, PTY_B)
+    park(a, BLOCK_WAIT, 0)
+    park(b, BLOCK_WAIT, 0)
+    waitset_ptys_changed(PTY_A)
+    if not running(a) or not waitset_fired(a)
+        return 1
+    if not parked(b, BLOCK_WAIT) or waitset_fired(b)
+        return 2
+    waitset_ptys_changed(PTY_B)
+    if not running(b) or not waitset_fired(b)
+        return 3
+    # A new watch starts cold.
+    waitset_watch_ptys(a, PTY_A)
+    if waitset_fired(a)
+        return 4
+    # A change before the park is not lost: the fired flag holds it for
+    # the sleeper's re-check.
+    waitset_ptys_changed(PTY_A)
+    if not waitset_fired(a)
+        return 5
+
+    # One watch over two ptys, and the mask's top bit.
+    waitset_disarm(a)
+    waitset_watch_ptys(a, PTY_B | PTY_TOP)
+    park(a, BLOCK_WAIT, 0)
+    waitset_ptys_changed(PTY_TOP)
+    if not running(a)
+        return 6
+    # An empty set is no change: nothing fires.
+    waitset_watch_ptys(b, PTY_B)
+    park(b, BLOCK_WAIT, 0)
+    waitset_ptys_changed(0)
+    if not parked(b, BLOCK_WAIT) or waitset_fired(b)
+        return 7
+    # Disarming drops the watch.
+    waitset_disarm(b)
+    waitset_ptys_changed(PTY_B)
+    if not parked(b, BLOCK_WAIT) or waitset_fired(b)
+        return 8
+    proc_wake_pid(B_WATCHER, BLOCK_WAIT)
+
+    # A wait plan (ShmWait's SOURCE_FD or WAIT_STDIN on a pty) watches the
+    # ptys its syscall named, and only those.
+    var plan: WaitPlan = wait_plan_new()
+    plan.watch_ptys(PTY_A)
+    waitset_watch_plan(b, @plan)
+    park(b, BLOCK_WAIT, 0)
+    waitset_ptys_changed(PTY_B)
+    if not parked(b, BLOCK_WAIT)
+        return 9
+    waitset_ptys_changed(PTY_A)
+    if not running(b)
+        return 10
+    waitset_disarm(b)
+
+    # Console input fires a console watch, as a pipe change fires a pipe
+    # watch: an AP-homed poll's re-check sees input that landed between
+    # its forwarded check and its park.
+    waitset_disarm(a)
+    waitset_watch_console(a)
+    if waitset_fired(a)
+        return 11
+    waitset_console_ready()
+    if not waitset_fired(a)
+        return 12
+    waitset_disarm(a)
+    if waitset_fired(a)
+        return 13
+    waitset_watch_pipes(a)
+    waitset_pipes_changed()
+    if not waitset_fired(a) or waitset_fired(b)
+        return 14
+    # A pipe fire that outlives its watch (a change on the BSP racing the
+    # disarm on the home AP) is not cleared by the next poll's watches when
+    # that poll lists no pipe; the rearm after them clears every bit.
+    waitset_watch_console(a)
+    waitset_watch_ptys(a, PTY_A)
+    if not waitset_fired(a)
+        return 17
+    waitset_rearm(a)
+    if waitset_fired(a)
+        return 18
+    waitset_disarm(a)
+
+    # A pty read or write parked on one pty (BLOCK_PTY, tagged with it) is
+    # woken by that pty's change, not another's.
+    park(a, BLOCK_PTY, TAG_A)
+    park(b, BLOCK_PTY, TAG_B)
+    proc_wake_tagged(BLOCK_PTY, TAG_A)
+    if not running(a) or not parked(b, BLOCK_PTY)
+        return 15
+    proc_wake_tagged(BLOCK_PTY, TAG_B)
+    if not running(b)
+        return 16
+    0
+"""
+
+
+@pytest.mark.integration
+def test_a_pty_change_wakes_only_that_ptys_watchers(tmp_path):
+    assert _run(tmp_path, PTY_WAKES) == 0
+
+
+POLL = KERNEL_SRC / "syscall" / "runtime" / "poll.ritz"
+PTY_RUNTIME = KERNEL_SRC / "syscall" / "runtime" / "pty.ritz"
+
+
+def test_poll_runs_on_its_callers_cpu_and_forwards_only_its_check():
+    """Poll is SYS_LOCAL: a poll on an AP parks on its home and is woken
+    there by the cross-CPU CAS (SMP_USER.md §4). Its readiness check reads
+    BSP-owned rows (pipes, ptys, the console), so only the check moves to
+    the BSP and back, once per look."""
+    assert "syscall_mark_local(Syscall.Poll)" in ENTRY.read_text()
+    src = POLL.read_text()
+    code = "\n".join(line.split("#", 1)[0] for line in src.splitlines())
+    check = _fn_body(code, "poll_check")
+    assert "sched_forward()" in check and "sched_return_home()" in check, check
+    assert "forwards_note_late(" in check, check
+    park = _fn_body(code, "poll_park")
+    for step in ("proc_block(BLOCK_WAIT", "waitset_fired(slot)", "proc_unblock_current()", "sched_block()"):
+        assert step in park, f"poll_park lacks {step}"
+    assert park.index("proc_block(BLOCK_WAIT") < park.index("waitset_fired(slot)"), park
+    # Every fired bit is cleared after the watches are set and before the
+    # look, so a fire left from an earlier wait cannot end this one.
+    assert check.index("waitset_watch_ptys(") < check.index("waitset_rearm(") < check.index("poll_fill("), check
+    assert "sched_forward" not in park, park
+    assert "tty_console_wait" not in code
+
+
+def test_a_pty_change_names_its_pty():
+    """pty_changed wakes the readers, writers and pollers of one pty, and an
+    exit notifies each pty the process held."""
+    src = PTY_RUNTIME.read_text()
+    assert "pty: i32" in _fn_body(src, "pty_changed").splitlines()[0]
+    body = _fn_body(src, "ptys_changed")
+    assert "proc_wake_tagged(BLOCK_PTY, pty_wait_tag(pty))" in body, body
+    assert "waitset_ptys_changed(ptys)" in body, body
+    for wait in ("pty_read_wait", "pty_write_wait"):
+        assert "proc_block(BLOCK_PTY, pty_wait_tag(pty))" in _fn_body(src, wait), wait
+    assert "proc_wake(BLOCK_PTY)" not in src
+    exit_body = _fn_body(PROCESS.read_text(), "sys_exit_impl")
+    assert exit_body.index("fs_process_ptys()") < exit_body.index("fs_process_end()"), exit_body
+    assert "ptys_changed(" in exit_body, exit_body
+
+
 def _fn_body(src, name):
     m = re.search(rf"^(?:pub )?fn {name}\(.*?(?=^\S)", src, re.M | re.S)
     assert m, f"no fn {name}"
