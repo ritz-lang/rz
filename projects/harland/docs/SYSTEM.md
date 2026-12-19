@@ -236,7 +236,9 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
     no service started by svcd holds it. A Prism session's root holds the
     GPU without INHERIT: a program asks it for the GPU on its
     session-control line and gets a WRITE-only copy when the app registry
-    lists `gpu` for it (prism `broker/session.ritz`).
+    lists `gpu` for it (prism `broker/session.ritz`);
+  - in a console session, the session's AUDIO, inherited the same way. A
+    Prism app gets AUDIO only when its registry line lists `audio`.
 
   POWER, DISPLAY and INPUT are **never inherited**; a parent must seed them
   explicitly. Init seeds POWER to the console shell and DISPLAY and INPUT to

@@ -3,9 +3,11 @@ import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
 
-import jamz.device { PcmOut, RingSink, StreamSink }
-import jamz.sink { PcmSink, SinkError }
-import test.support.fake_out { FakeOut, fake_out, fake_out_with_room }
+import jamz.device { LazySink, PcmDevice, PcmOpener, PcmOut, StreamSink }
+import jamz.sink { PcmSink, Quiet, SinkError }
+import test.support.fake_out { FakeOpener, FakeOut, fake_out, fake_out_with_room }
+
+type Lazy = LazySink<FakeOut, FakeOpener>
 
 [[test]]
 fn test_stream_sink_writes_samples_little_endian_and_counts_samples() -> i32
@@ -89,23 +91,143 @@ fn test_stream_sink_drain_plays_a_short_preroll() -> i32
     assert sink.out().finished, "and the stream was told to finish"
     0
 
+# `sink` takes two frames of `samples`, or the test fails.
+[[test_helper]]
+fn write_two_frames(sink: @&Lazy)
+    var samples: [4]i16 = [1, -1, 2, -2]
+    match sink.write(@samples)
+        Ok(n) =>
+            assert n == 4, "both frames"
+        Err(_) =>
+            assert false, "the stream opens and takes them"
+
+# Sets the frames the open stream reports queued, or fails the test.
+[[test_helper]]
+fn set_unplayed(sink: @&Lazy, frames: i64)
+    match sink.out_mut()
+        Some(out) => out.unplayed = frames
+        None =>
+            assert false, "the sink holds the stream"
+
+# The Errno a write fails with, or Io after failing the test.
+[[test_helper]]
+fn write_error(sink: @&Lazy) -> Errno
+    var samples: [2]i16 = [1, -1]
+    match sink.write(@samples)
+        Ok(_) =>
+            assert false, "the output did not open"
+            Errno.Io
+        Err(e) =>
+            match e
+                Device(errno) => errno
+                Closed =>
+                    assert false, "Device"
+                    Errno.Io
+
 [[test]]
-fn test_ring_sink_takes_what_fits_now_counted_in_samples() -> i32
-    var sink = RingSink.new(fake_out_with_room(8))
+fn test_lazy_sink_opens_nothing_until_the_first_write() -> i32
+    let sink: Lazy = LazySink.new(FakeOpener.new())
+    assert not sink.is_open(), "no stream held"
+    assert sink.opener().tries == 0, "nothing opened"
+    0
+
+[[test]]
+fn test_lazy_sink_opens_the_stream_once_across_many_writes() -> i32
+    var sink: Lazy = LazySink.new(FakeOpener.new())
+    for _ in 0..5
+        write_two_frames(@&sink)
+    assert sink.is_open(), "held while it plays"
+    assert sink.opener().opens == 1, "one stream for every write"
+    match sink.out_mut()
+        Some(out) =>
+            assert out.bytes.len() == 5 * 2 * 4, "every frame went to that stream"
+        None =>
+            assert false, "the stream is held"
+    0
+
+[[test]]
+fn test_lazy_sink_reports_a_refused_open_by_its_errno_and_retries_on_the_next_write() -> i32
+    var busy_opener: FakeOpener = FakeOpener.new()
+    busy_opener.refuse_next(Errno.Busy, 2)
+    var busy: Lazy = LazySink.new(busy_opener)
+    assert write_error(@&busy).code() == Errno.Busy.code(), "another program has it"
+    assert write_error(@&busy).code() == Errno.Busy.code(), "still busy"
+    assert busy.opener().tries == 2, "each write tried the open again"
+    assert not busy.is_open(), "nothing held"
+    write_two_frames(@&busy)
+    assert busy.is_open(), "once the output is free the next write opens it"
+    assert busy.opener().opens == 1, "one stream"
+    var barred_opener: FakeOpener = FakeOpener.new()
+    barred_opener.refuse_next(Errno.Perm, 1)
+    var barred: Lazy = LazySink.new(barred_opener)
+    assert write_error(@&barred).code() == Errno.Perm.code(), "this program may not"
+    0
+
+[[test]]
+fn test_lazy_sink_ended_keeps_the_stream_until_nothing_is_queued() -> i32
+    var sink: Lazy = LazySink.new(FakeOpener.new())
+    write_two_frames(@&sink)
+    set_unplayed(@&sink, 2)
+    sink.idle(Quiet.Ended)
+    assert sink.is_open(), "the tail is still playing"
+    set_unplayed(@&sink, 0)
+    sink.idle(Quiet.Ended)
+    assert not sink.is_open(), "played out: given back"
+    write_two_frames(@&sink)
+    assert sink.opener().opens == 2, "playing again opens it again"
+    0
+
+[[test]]
+fn test_lazy_sink_stopped_gives_the_stream_back_at_once() -> i32
+    var sink: Lazy = LazySink.new(FakeOpener.new())
+    write_two_frames(@&sink)
+    set_unplayed(@&sink, 2)
+    sink.idle(Quiet.Stopped)
+    assert not sink.is_open(), "stopped: what is queued is dropped"
+    0
+
+[[test]]
+fn test_lazy_sink_ended_gives_back_a_stream_that_cannot_say_what_is_queued() -> i32
+    var sink: Lazy = LazySink.new(FakeOpener.new())
+    write_two_frames(@&sink)
+    set_unplayed(@&sink, 2)
+    match sink.out_mut()
+        Some(out) => out.fail = true
+        None =>
+            assert false, "the sink holds the stream"
+    sink.idle(Quiet.Ended)
+    assert not sink.is_open(), "a stream that fails has nothing left to play"
+    0
+
+[[test]]
+fn test_lazy_sink_idle_with_nothing_held_opens_nothing() -> i32
+    var sink: Lazy = LazySink.new(FakeOpener.new())
+    sink.idle(Quiet.Ended)
+    sink.idle(Quiet.Stopped)
+    assert sink.opener().tries == 0, "nothing opened"
+    0
+
+[[test]]
+fn test_lazy_sink_takes_what_fits_now_counted_in_samples() -> i32
+    var sink: Lazy = LazySink.new(FakeOpener.with_room(8))
     var samples: [8]i16 = [1, -1, 2, -2, 3, -3, 4, -4]
     match sink.write(@samples)
         Ok(n) =>
             assert n == 4, "the two frames that fit"
         Err(_) =>
             assert false, "the ring takes some"
-    let got: [u8] = @sink.out().bytes
-    assert got.len == 8, "two frames queued"
-    assert got[4] == 0x02 and got[5] == 0x00, "the second frame, little endian"
+    match sink.out_mut()
+        Some(out) =>
+            let got: [u8] = @out.bytes
+            assert got.len == 8, "two frames queued"
+            assert got[4] == 0x02 and got[5] == 0x00, "the second frame, little endian"
+        None =>
+            assert false, "the stream is held"
     0
 
 [[test]]
-fn test_ring_sink_takes_nothing_from_a_full_ring() -> i32
-    var sink = RingSink.new(fake_out_with_room(0))
+fn test_lazy_sink_takes_nothing_from_a_full_ring() -> i32
+    var sink: Lazy = LazySink.new(FakeOpener.with_room(0))
     var samples: [2]i16 = [1, -1]
     match sink.write(@samples)
         Ok(n) =>
@@ -115,16 +237,34 @@ fn test_ring_sink_takes_nothing_from_a_full_ring() -> i32
     0
 
 [[test]]
-fn test_ring_sink_reports_the_device_error() -> i32
-    var sink = RingSink.new(fake_out(true))
+fn test_lazy_sink_reports_the_stream_error() -> i32
+    var sink: Lazy = LazySink.new(FakeOpener.new())
+    write_two_frames(@&sink)
+    match sink.out_mut()
+        Some(out) => out.fail = true
+        None =>
+            assert false, "the sink holds the stream"
+    assert write_error(@&sink).code() == Errno.Io.code(), "EIO passes through"
+    0
+
+[[test]]
+fn test_stream_sink_idle_keeps_writing_to_its_stream() -> i32
+    var sink = StreamSink.new(fake_out(false))
     var samples: [2]i16 = [1, -1]
+    sink.idle(Quiet.Stopped)
     match sink.write(@samples)
+        Ok(n) =>
+            assert n == 2, "the terminal player's stream is its own to drain"
+        Err(_) =>
+            assert false, "the stream takes it"
+    0
+
+[[test]]
+fn test_pcm_device_on_a_host_without_the_output_says_there_is_none() -> i32
+    var device: PcmDevice = PcmDevice.new()
+    match device.open()
         Ok(_) =>
-            assert false, "a failing stream takes nothing"
+            assert false, "Linux has no device behind ritzlib.pcm"
         Err(e) =>
-            match e
-                Device(errno) =>
-                    assert errno.code() == Errno.Io.code(), "EIO passes through"
-                Closed =>
-                    assert false, "Device"
+            assert e.code() == Errno.NoDev.code(), "NoDev"
     0

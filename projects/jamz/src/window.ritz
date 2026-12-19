@@ -14,7 +14,6 @@
 # chooser over the music folder, a playlist file picked or opened with by
 # reading it and adding its entries, and Save by writing the playlist to
 # the list it was opened from, else `playlist.m3u` in the music folder.
-import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.gvec { Vec }
 import ritzlib.fs { path_dirname, path_join, read_file, write_file }
@@ -22,7 +21,7 @@ import ritzlib.instant { Instant }
 import ritzlib.int_ops { int_min }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get_or }
-import ritzlib.pcm { PcmStream, pcm_error_message, pcm_open }
+import ritzlib.pcm { PcmStream }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
@@ -34,7 +33,7 @@ import iris.core.text { AngeloFace }
 import iris.ui.app { Request }
 import jamz.action { Action, OPEN_PLAYLIST, SAVE_PLAYLIST }
 import jamz.app { JamzApp }
-import jamz.device { RingSink }
+import jamz.device { LazySink, PcmDevice }
 import jamz.face { jamz_theme }
 import jamz.m3u { M3uEntry, m3u_entries }
 import jamz.file { FileOpener, FileSource }
@@ -43,6 +42,8 @@ import jamz.sink { PcmSink }
 import jamz.source { TrackOpener, TrackSource }
 import jamz.transport { FRAME_RATE }
 import prism.api.display_client { SurfaceSpec }
+import prism.api.gpu_access { ControlLine }
+import prism.api.opens { OpensError, next_open, take_opens }
 import prism.api.display_protocol { Role }
 import prism.apphost.run { Host, HostStep }
 import prism.open.files { CHOOSE_FILES, DirListing, FileChooser, choose_under }
@@ -72,13 +73,14 @@ const HOME_VAR: StrView = "HOME"
 const NO_HOME: StrView = "/"
 
 type Link = DisplayLink<EndpointChannel, GrantedMemory>
+type Output = LazySink<PcmStream, PcmDevice>
 
-# The window as it runs on Harland: files decoded into the output's ring.
-pub type FileWindow = Window<FileSource, FileOpener, RingSink<PcmStream>, Link, AngeloFace>
+# The window as it runs on Harland: files decoded into the output's ring,
+# which it holds only while it plays.
+pub type FileWindow = Window<FileSource, FileOpener, Output, Link, AngeloFace>
 
 # Why the window could not start.
 pub enum WindowError
-    Audio(Errno)                # the output stream did not open
     Font(StrView)               # the font did not load: why
     Display(LinkError)          # no surface on prismd
 
@@ -86,7 +88,6 @@ impl WindowError
     # One line naming the failure.
     pub fn describe(self: WindowError) -> StrView
         match self
-            Audio(e) => pcm_error_message(e)
             Font(why) => why
             Display(e) => e.message()
 
@@ -150,12 +151,30 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink, D: DisplayPort, G: GlyphSour
             HostStep.Continue => pass
         self.host.start()
 
+    # Queues `path`, a playlist file's entries in its place, and plays the
+    # first track it added.
+    pub fn open(self: @&Window<S, O, K, D, G>, path: StrView)
+        let first: i64 = self.host.app().player().playlist.len()
+        if path.ends_with(PLAYLIST_EXTENSION)
+            self.open_playlist(path)
+        else
+            self.host.app_mut().add_path(path, None)
+        if self.host.app().player().playlist.len() == first
+            return
+        let _selected: HostStep = self.host.send(Action.Control(Msg.Select(first)))
+        let _played: HostStep = self.host.send(Action.Control(Msg.Play))
+
     # Runs the window until it closes or its surface goes away.
     pub fn run(self: @&Window<S, O, K, D, G>)
         match self.start()
             HostStep.Exit => return
             HostStep.Continue => pass
-        var clock: Instant = Instant.now()
+        self.run_started(Instant.now())
+
+    # Turns the started window until it closes; `since` is when the turn
+    # before the first began.
+    fn run_started(self: @&Window<S, O, K, D, G>, since: Instant)
+        var clock: Instant = since
         loop
             let passed: i64 = clock.elapsed().as_millis()
             clock = Instant.now()
@@ -273,12 +292,52 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink, D: DisplayPort, G: GlyphSour
             print("jamz: {lines[i].as_view()}\n")
         self.said = lines.pop()
 
+# One turn of `w`, `passed` milliseconds after the last, that first opens
+# the path the session sent on `line`, if any.
+pub fn turn_taking_opens<S: TrackSource, O: TrackOpener<S>, K: PcmSink, D: DisplayPort, G: GlyphSource, L: ControlLine>(
+    w: @&Window<S, O, K, D, G>, line: @&L, passed: i64
+) -> Result<HostStep, OpensError>
+    match next_open(line)?
+        Some(path) => w.open(path.as_view())
+        None => pass
+    Ok(w.turn(passed))
+
+# Runs `w` until it closes, opening each path the session sends on `line`.
+# A line that will not take the request, or breaks, is said once; the
+# window runs on without it.
+pub fn run_taking_opens<S: TrackSource, O: TrackOpener<S>, K: PcmSink, D: DisplayPort, G: GlyphSource, L: ControlLine>(
+    w: @&Window<S, O, K, D, G>, line: @&L
+)
+    match take_opens(line)
+        Ok(_) => pass
+        Err(e) =>
+            say_opens_stop(e)
+            w.run()
+            return
+    match w.start()
+        HostStep.Exit => return
+        HostStep.Continue => pass
+    var clock: Instant = Instant.now()
+    loop
+        let passed: i64 = clock.elapsed().as_millis()
+        clock = Instant.now()
+        match turn_taking_opens(w, line, passed)
+            Ok(step) =>
+                match step
+                    HostStep.Exit => return
+                    HostStep.Continue => pass
+            Err(e) =>
+                say_opens_stop(e)
+                break
+    w.run_started(clock)
+
+fn say_opens_stop(e: OpensError)
+    print("jamz: {e.describe()}; opens from the session stop\n")
+
 # A window playing `files` on the output stream, on a surface of the
-# display this process was granted on stdin.
+# display this process was granted on stdin. The output is opened when a
+# track first plays, and a failure then shows in the status line.
 pub fn open_window(files: [StrView]) -> Result<FileWindow, WindowError>
-    let stream: PcmStream = match pcm_open()
-        Ok(s) => s
-        Err(e) => return Err(WindowError.Audio(e))
     let font: Font = match load_font(MONO_FONT_PATH)
         Ok(f) => f
         Err(why) => return Err(WindowError.Font(why))
@@ -289,6 +348,7 @@ pub fn open_window(files: [StrView]) -> Result<FileWindow, WindowError>
         Err(e) => return Err(WindowError.Display(e))
     let music: String = path_join(env_get_or(HOME_VAR, NO_HOME), MUSIC_DIR)
     let opener: FileOpener = FileOpener.new()
-    let window: FileWindow = Window.new(
-        files, music.as_view(), opener, RingSink.new(stream), display, AngeloFace.new(font))
+    let output: Output = LazySink.new(PcmDevice.new())
+    let face: AngeloFace = AngeloFace.new(font)
+    let window: FileWindow = Window.new(files, music.as_view(), opener, output, display, face)
     Ok(window)

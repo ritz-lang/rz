@@ -169,6 +169,11 @@
 #                        edit (the split session: `prism-open` of a text
 #                        file at the prompt opens buddhafinger in its own
 #                        window, which takes `:wq` and saves),
+#                        music (the split session: Music from prism-wm's
+#                        launcher takes its opens, a WAV from the
+#                        launcher's file rows plays in that Music, the HD
+#                        Audio capture holding it sample for sample, and
+#                        /bin/jamz in the terminal is refused the output),
 #                        prismd (`-- mode=prismd`, the stress
 #                        run with PRISMD_BOOTS), home (a write and a
 #                        read-back across a reboot of one /home disk) and
@@ -232,7 +237,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # the gate runs them as several steps its boot pool overlaps. The pool is
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven split gpu launch edit prismd home home-rebuild"
+ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven split gpu launch edit music prismd home home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan vkcube-gpu"
@@ -295,7 +300,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven vulkan vkcube-gpu m1 gpu launch edit home-write home-read; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven vulkan vkcube-gpu m1 gpu launch edit music home-write home-read; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -312,6 +317,10 @@ cleanup() {
         fi
         if [ -e "$WORK/m1-serial.log" ]; then
             cp "$WORK/m1-serial.log" "$KEEP_WORK/prism-m1-serial.log"
+        fi
+        if [ -e "$WORK/music-serial.log" ]; then
+            cp "$WORK/music-serial.log" "$KEEP_WORK/prism-music-serial.log"
+            cp "$WORK/music/out.wav" "$KEEP_WORK/music/" 2>/dev/null
         fi
         if [ -e "$WORK/prismd/serial.log" ]; then
             cp "$WORK/prismd/serial.log" "$KEEP_WORK/prismd-serial.log"
@@ -352,8 +361,16 @@ pack_initramfs() {
         --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
         --file "$INDIUM_DIR/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png" \
         --dir "$PROJECTS_DIR/imgview/test/gate:/share/imgview" \
+        --file "$WORK/jamzgate.wav:/share/jamz/jamzgate.wav" \
         "$@" --output "$out" >/dev/null
 }
+# The music stage's track: two seconds of jamz_reference.py's signal, and
+# the PCM the HD Audio capture must hold for it, resampled to 48 kHz.
+JAMZ_FRAMES=$((44100 * 2))
+python3 "$PROJECTS_DIR/harland/tools/jamz_reference.py" signal "$WORK/jamzgate.wav" --rate 44100 --frames "$JAMZ_FRAMES" >/dev/null \
+    || { echo "FAIL: jamz_reference.py signal failed"; exit 1; }
+python3 "$PROJECTS_DIR/harland/tools/jamz_reference.py" resample "$WORK/jamzgate.s16" "$WORK/jamzgate.wav" >/dev/null \
+    || { echo "FAIL: jamz_reference.py resample failed"; exit 1; }
 pack_initramfs "$WORK/initramfs.tar" || { echo "FAIL: mkinitramfs failed"; exit 1; }
 initramfs_files="$(tar -tf "$WORK/initramfs.tar")" \
     || { echo "FAIL: cannot list the initramfs"; exit 1; }
@@ -722,6 +739,25 @@ boot_edit() {
     python3 "$SCRIPT_DIR/prism_m1.py" edit --qmp "$dir/qmp.sock" \
         --serial "$WORK/edit-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
         qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
+}
+
+# The split session to its first prompt, then Music from prism-wm's
+# launcher and a WAV from its file rows played in jamz-window (prism_m1.py
+# music). The HD Audio output is captured to music/out.wav.
+boot_music() {
+    local dir="$WORK/music"
+    mkdir -p "$dir"
+    printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
+    local machine=() word
+    for word in "${qemu_machine[@]}"; do
+        if [ "$word" = "none,id=snd0" ]; then
+            word="wav,id=snd0,path=$dir/out.wav,out.frequency=48000"
+        fi
+        machine+=("$word")
+    done
+    python3 "$SCRIPT_DIR/prism_m1.py" music --qmp "$dir/qmp.sock" \
+        --serial "$WORK/music-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
+        qemu-system-x86_64 -audio none "${machine[@]}" -display none
 }
 
 # The pid each login announced on COM1, one per line, in order.
@@ -1439,6 +1475,31 @@ stage_edit() {
     fi
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: in the split session, prism-open opened a file in buddhafinger's own window, which took :wq and saved it"
+}
+
+stage_music() {
+    local rc=0 out marker
+    out="$(boot_music)" || rc=1
+    printf '%s\n' "$out"
+    boot_times music "$WORK/music-serial.log"
+    if [ "$rc" -eq 0 ]; then
+        for marker in "MUSIC " "TRACK " "REFUSED "; do
+            if ! printf '%s\n' "$out" | grep -qF "$marker"; then
+                echo "FAIL: the music boot did not report '$marker'" >&2
+                rc=1
+            fi
+        done
+        python3 "$PROJECTS_DIR/harland/tools/wav_continuity.py" match "$WORK/music/out.wav" \
+            --reference "$WORK/jamzgate.s16" --max-diff 0 || rc=1
+    fi
+    if [ "$rc" -ne 0 ] && [ -f "$WORK/music-serial.log" ]; then
+        echo "----- music boot serial log (tail) -----" >&2
+        grep -aE "prism-wm|jamz|prismd: (placed|connection|surface|refused)|session: (launched|control)" \
+            "$WORK/music-serial.log" | tail -40 | sed 's/^/  music: /' >&2
+        tail -20 "$WORK/music-serial.log" | sed 's/^/  music: /' >&2
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: in the split session, Music started from prism-wm's launcher, a WAV opened from the launcher's file rows played in that Music, the capture holding it sample for sample, and /bin/jamz in the terminal was refused the audio output"
 }
 
 stage_prismd() {

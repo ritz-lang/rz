@@ -4,7 +4,8 @@
 # (projects/harland/docs/USERS.md, "The session process"). It is spawned
 # with exactly its capabilities: its job, the CHANNEL and RESOLVER
 # capabilities, the account's view (lib/view.ritz), on a display a line
-# to the seat (lib/seat.ritz), and the session's GPU when authd holds one.
+# to the seat (lib/seat.ritz), and the session's GPU and AUDIO when authd
+# holds them.
 # Nothing else of authd's reaches it.
 #
 # Every capability a session or its seat holds is a copy of one authd
@@ -46,6 +47,9 @@ const LINE_RIGHTS: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
 # What every session holds of the GPU: submit, and grant a copy into a
 # process of its job. The seed drops SEED.
 const SESSION_GPU_RIGHTS: u32 = CAP_RIGHT_WRITE | CAP_RIGHT_GRANT
+# What every session holds of AUDIO: play, and grant a copy into a process
+# of its job. The seed drops SEED.
+const SESSION_AUDIO_RIGHTS: u32 = CAP_RIGHT_WRITE | CAP_RIGHT_GRANT
 
 # The environment of a session of account `name` whose home is `home`, and
 # of everything it starts: HOME, USER, LOGNAME and SHELL, in that order, each
@@ -62,10 +66,11 @@ pub fn login_environment(name: StrView, home: StrView) -> Vec<String>
         env.push(line)
     env
 
-# Where a session's programs run, which decides how they reach the GPU.
+# Where a session's programs run, which decides how they reach the GPU and
+# AUDIO.
 pub enum SessionSeat
-    Console     # everything it starts inherits the GPU (harland cap_inherit_session)
-    Display     # Prism: a program asks the session for it (prism broker.session)
+    Console     # everything it starts inherits them (harland cap_inherit_session)
+    Display     # Prism: a program asks the session for them (prism broker.session)
 
 impl SessionSeat
     # The rights the session's copy of the GPU holds.
@@ -74,11 +79,23 @@ impl SessionSeat
             Console => SESSION_GPU_RIGHTS | CAP_RIGHT_INHERIT
             Display => SESSION_GPU_RIGHTS
 
+    # The rights the session's copy of AUDIO holds.
+    pub fn audio_rights(self: SessionSeat) -> u32
+        match self
+            Console => SESSION_AUDIO_RIGHTS | CAP_RIGHT_INHERIT
+            Display => SESSION_AUDIO_RIGHTS
+
     # The session program's argument naming its seat.
     pub fn flag(self: SessionSeat) -> StrView
         match self
             Console => "--console"
             Display => "--prism"
+
+# The devices authd narrows a copy of into each session it starts: None for
+# one init did not give it.
+pub struct SessionDevices
+    gpu: Option<CapHandle>
+    audio: Option<CapHandle>
 
 # The process on a display that people log in through: prism-session.
 pub struct Seat
@@ -112,24 +129,23 @@ pub struct SessionHost
     whole: CapHandle            # NAMESPACE over the whole tree, with DERIVE
     channel: CapHandle          # the CHANNEL capability lines are made with
     resolver: CapHandle
-    gpu: Option<CapHandle>      # what each session's GPU is narrowed from
+    devices: SessionDevices     # what each session's GPU and AUDIO are narrowed from
     seat: Option<Seat>          # None: the text console
     seat_pid: Option<u32>       # the seat's pid, once it has said Hello
     sessions: Vec<Running>
 
 impl SessionHost
     # A host that starts sessions under `users` from `whole`, `channel`,
-    # `resolver` and `gpu` (None: sessions get no GPU), for `seat` (None for
-    # the text console).
+    # `resolver` and `devices`, for `seat` (None for the text console).
     pub fn new(users: Job, whole: CapHandle, channel: CapHandle, resolver: CapHandle,
-               gpu: Option<CapHandle>, seat: Option<Seat>) -> SessionHost
+               devices: SessionDevices, seat: Option<Seat>) -> SessionHost
         SessionHost {
             clock: system_host(),
             users: users,
             whole: whole,
             channel: channel,
             resolver: resolver,
-            gpu: gpu,
+            devices: devices,
             seat: seat,
             seat_pid: None,
             sessions: vec_new<Running>(),
@@ -230,12 +246,9 @@ impl SessionHost
             None => pass
         for i in 0..view.len()
             cmd.seed_cap(@view[i])?
-        match self.gpu
-            Some(gpu) =>
-                let session_gpu: CapHandle = gpu.narrow(self.seat_kind().gpu_rights())?
-                held.push(session_gpu)
-                cmd.seed_cap(@session_gpu)?
-            None => pass
+        let seat: SessionSeat = self.seat_kind()
+        seed_narrowed(@&cmd, self.devices.gpu, seat.gpu_rights(), held)?
+        seed_narrowed(@&cmd, self.devices.audio, seat.audio_rights(), held)?
         let child: Child = cmd.spawn()?
         match line
             Some(pair) =>
@@ -283,6 +296,18 @@ impl SessionHost
             phrase: account.phrase(),
         }
         seat.tell(SeatMessage.SessionStarted(started))
+
+# Seed a copy of `source` narrowed to `rights` into `cmd`, keeping authd's
+# copy in `held` to revoke when the session ends. Nothing when `source` is
+# None.
+fn seed_narrowed(cmd: @&Command, source: Option<CapHandle>, rights: u32,
+                 held: @&Vec<CapHandle>) -> Result<(), Errno>
+    match source
+        Some(handle) =>
+            let narrowed: CapHandle = handle.narrow(rights)?
+            held.push(narrowed)
+            cmd.seed_cap(@narrowed)
+        None => Ok(())
 
 impl Host for SessionHost
     fn now_ms(self: @&SessionHost) -> i64

@@ -8,8 +8,8 @@ import ritzlib.strview { StrView }
 
 import broker.registry { AppEntry, Registry, parse_registry }
 import broker.session {
-    AfterExit, ForceQuitError, GpuDenied, GpuGrantError, LaunchError, LaunchReply, Session,
-    SessionError,
+    AfterExit, AudioGrantError, Delivery, ForceQuitError, GpuDenied, GpuGrantError, LaunchError,
+    LaunchReply, Session, SessionError,
 }
 import protocol.control { GpuAnswer, GpuRefusal }
 import test.support.broker_mock { MOCK_GPU_HANDLE_BASE, MockIo }
@@ -1116,4 +1116,235 @@ fn test_session_force_quit_refuses_a_sender_that_is_not_the_wm() -> i32
             assert e.describe().eq("pid 101 is not the window manager"), "the reason"
     assert s.io().kill_count() == 0, "nothing was stopped"
     assert s.child(103).is_some(), "doom still runs"
+    0
+
+# ============================================================================
+# The audio output
+# ============================================================================
+
+# `player` and `game` may play; `notes` may not.
+const AUDIO_APPS: StrView = "prism-wm | Window manager | /bin/prism-wm | | wm\nplayer | Player | /bin/player | .wav | toplevel | direct | audio\ngame | Game | /bin/game | | fullscreen | direct | gpu,audio\nnotes | Notes | /bin/notes | .txt | toplevel | direct\n"
+
+[[test_helper]]
+fn audio_session(io: MockIo) -> Session<MockIo>
+    match parse_registry(AUDIO_APPS)
+        Ok(r) => Session.new(io, r)
+        Err(_) =>
+            assert false, "the audio registry fixture parses"
+            Session.new(io, app_registry())
+
+[[test]]
+fn test_session_grants_the_audio_output_to_an_app_that_lists_it_as_it_starts() -> i32
+    var s: Session<MockIo> = audio_session(MockIo.new())
+    let player: i32 = launch_pid(@&s, "player")
+    let game: i32 = launch_pid(@&s, "game")
+    assert s.io().audio_grant_count() == 2, "one copy each"
+    assert s.io().audio_granted_at(0) == player, "into the player"
+    assert s.io().audio_granted_at(1) == game, "into the game"
+    assert s.io().journal_at(0).eq("spawn /bin/player"), "started first"
+    assert s.io().journal_at(1).eq("audio 100"), "then granted, before it is connected"
+    assert s.io().gpu_grant_count() == 0, "the GPU waits for the game to ask"
+    0
+
+[[test]]
+fn test_session_gives_no_audio_output_to_an_app_that_does_not_list_it() -> i32
+    var s: Session<MockIo> = audio_session(MockIo.new())
+    let _notes: i32 = launch_pid(@&s, "notes")
+    let _wm: i32 = launch_pid(@&s, "prism-wm")
+    assert s.io().audio_grant_count() == 0, "nothing was granted"
+    0
+
+[[test]]
+fn test_session_grants_the_audio_output_to_the_app_an_open_starts() -> i32
+    var s: Session<MockIo> = audio_session(MockIo.new())
+    let wm: i32 = launch_pid(@&s, "prism-wm")
+    match s.submit(wm, "open /m/song.wav")
+        Ok(reply) =>
+            assert s.io().audio_grant_count() == 1, "the player that opens it"
+            assert s.io().audio_granted_at(0) == reply.pid, "into that pid"
+        Err(_) =>
+            assert false, "a .wav opens in the player"
+    match s.submit(wm, "open /n/todo.txt")
+        Ok(_) =>
+            assert s.io().audio_grant_count() == 1, "notes gets none"
+        Err(_) =>
+            assert false, "a .txt opens in notes"
+    0
+
+[[test]]
+fn test_session_starts_an_app_silent_when_its_audio_grant_failed() -> i32
+    var io: MockIo = MockIo.new()
+    io.audio_fails(AudioGrantError.NoAudio)
+    var s: Session<MockIo> = audio_session(io)
+    let wm: i32 = launch_pid(@&s, "prism-wm")
+    match s.submit(wm, "launch player")
+        Ok(reply) =>
+            match reply.how
+                Delivery.Silent(why) =>
+                    match why
+                        NoAudio => pass
+                        Kernel(_) =>
+                            assert false, "NoAudio"
+                _ =>
+                    assert false, "Silent"
+            assert s.child(reply.pid).is_some(), "the player runs"
+        Err(_) =>
+            assert false, "the player starts without the output"
+    assert s.io().connect_count() == 2, "connected, like any app"
+    assert s.io().kill_count() == 0, "nothing is stopped"
+    0
+
+[[test]]
+fn test_session_audio_grant_errors_describe_themselves() -> i32
+    let none: AudioGrantError = AudioGrantError.NoAudio
+    assert none.describe().eq("the session holds no audio output"), "NoAudio"
+    let kernel: AudioGrantError = AudioGrantError.Kernel(Errno.Perm)
+    assert kernel.describe().eq("the audio output was not granted: EPERM"), "Kernel"
+    0
+
+# ============================================================================
+# An open for an app that is running and takes opens
+# ============================================================================
+
+# True when the request went to a running app instead of starting one.
+fn is_sent(how: Delivery) -> bool
+    match how
+        Delivery.Sent => true
+        _ => false
+
+# The player, started and taking opens: its pid.
+[[test_helper]]
+fn player_taking_opens(s: @&Session<MockIo>) -> i32
+    let player: i32 = launch_pid(s, "player")
+    match s.take_opens(player)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the player holds a control line"
+    player
+
+[[test]]
+fn test_session_sends_an_open_to_the_running_app_that_takes_opens() -> i32
+    var s: Session<MockIo> = audio_session(MockIo.new())
+    let wm: i32 = launch_pid(@&s, "prism-wm")
+    let player: i32 = player_taking_opens(@&s)
+    let spawned: i64 = s.io().spawn_count()
+    match s.submit(wm, "open /m/two.wav")
+        Ok(reply) =>
+            assert reply.pid == player, "the running player"
+            assert is_sent(reply.how), "nothing was started"
+        Err(_) =>
+            assert false, "the open goes to the player"
+    match s.submit(wm, "open --with player /m/three.wav")
+        Ok(reply) =>
+            assert reply.pid == player, "named, and running"
+        Err(_) =>
+            assert false, "the named open goes to the player"
+    assert s.io().spawn_count() == spawned, "no second player"
+    assert s.io().open_count() == 2, "two opens sent"
+    assert s.io().open_at(0).eq("101 /m/two.wav"), "the path, to the player"
+    assert s.io().open_at(1).eq("101 /m/three.wav"), "the second path"
+    assert s.io().audio_grant_count() == 1, "the output was granted once"
+    0
+
+[[test]]
+fn test_session_starts_an_app_that_has_not_said_it_takes_opens() -> i32
+    var s: Session<MockIo> = audio_session(MockIo.new())
+    let wm: i32 = launch_pid(@&s, "prism-wm")
+    let player: i32 = launch_pid(@&s, "player")
+    match s.submit(wm, "open /m/two.wav")
+        Ok(reply) =>
+            assert reply.pid != player, "a second player"
+            assert not is_sent(reply.how), "started"
+        Err(_) =>
+            assert false, "the open starts a player"
+    assert s.io().open_count() == 0, "nothing was sent"
+    0
+
+[[test]]
+fn test_session_sends_an_open_only_to_its_own_app() -> i32
+    var s: Session<MockIo> = audio_session(MockIo.new())
+    let wm: i32 = launch_pid(@&s, "prism-wm")
+    let _player: i32 = player_taking_opens(@&s)
+    match s.submit(wm, "open /n/todo.txt")
+        Ok(reply) =>
+            assert not is_sent(reply.how), "notes is started"
+            assert s.io().program_at(s.io().spawn_count() - 1).eq("/bin/notes"), "the notes app"
+        Err(_) =>
+            assert false, "a .txt opens in notes"
+    assert s.io().open_count() == 0, "the player is not sent a .txt"
+    0
+
+[[test]]
+fn test_session_starts_the_app_when_the_open_could_not_be_sent() -> i32
+    var io: MockIo = MockIo.new()
+    io.open_fails()
+    var s: Session<MockIo> = audio_session(io)
+    let wm: i32 = launch_pid(@&s, "prism-wm")
+    let player: i32 = player_taking_opens(@&s)
+    match s.submit(wm, "open /m/two.wav")
+        Ok(reply) =>
+            assert reply.pid != player, "a new player"
+            assert not is_sent(reply.how), "started"
+            assert s.io().arg_at(s.io().spawn_count() - 1).eq("/m/two.wav"), "on the path"
+        Err(_) =>
+            assert false, "the open falls back to a launch"
+    0
+
+[[test]]
+fn test_session_starts_the_app_again_once_the_one_taking_opens_exits() -> i32
+    var s: Session<MockIo> = audio_session(MockIo.new())
+    let wm: i32 = launch_pid(@&s, "prism-wm")
+    let player: i32 = player_taking_opens(@&s)
+    match s.child_exited(player)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the player was a child"
+    match s.submit(wm, "open /m/two.wav")
+        Ok(reply) =>
+            assert reply.pid != player, "a new player"
+            assert not is_sent(reply.how), "started"
+        Err(_) =>
+            assert false, "the open starts a player"
+    assert s.io().open_count() == 0, "nothing was sent to the exited player"
+    0
+
+[[test]]
+fn test_session_take_opens_needs_a_child_with_a_control_line() -> i32
+    var s: Session<MockIo> = audio_session(MockIo.new())
+    match s.take_opens(42)
+        Ok(_) =>
+            assert false, "pid 42 is no child"
+        Err(e) =>
+            match e
+                Unauthorized => pass
+                _ =>
+                    assert false, "Unauthorized"
+    0
+
+[[test]]
+fn test_session_take_opens_is_refused_to_a_child_with_no_control_line() -> i32
+    var s: Session<MockIo> = session()
+    let greeter: i32 = launch_pid(@&s, "prism-greeter")
+    match s.take_opens(greeter)
+        Ok(_) =>
+            assert false, "the greeter holds no control line"
+        Err(e) =>
+            match e
+                Unauthorized => pass
+                _ =>
+                    assert false, "Unauthorized"
+    0
+
+[[test]]
+fn test_session_take_opens_is_no_launch() -> i32
+    var s: Session<MockIo> = audio_session(MockIo.new())
+    let player: i32 = launch_pid(@&s, "player")
+    match s.submit(player, "take-opens")
+        Ok(_) =>
+            assert false, "take-opens starts nothing"
+        Err(e) =>
+            match e
+                NotALaunch => pass
+                _ =>
+                    assert false, "NotALaunch"
     0

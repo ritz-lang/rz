@@ -1,16 +1,18 @@
-# fake_out: an output stream that records its bytes, or fails every call.
+# fake_out: an output stream that records its bytes, or fails every call,
+# and an opener that hands such streams out or refuses as told.
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
-import jamz.device { PcmOut }
+import jamz.device { PcmOpener, PcmOut }
 
 pub struct FakeOut
     bytes: Vec<u8>
     fail: bool
     finished: bool              # finish was called: the stream played out
-    room: Option<i64>           # the most bytes one offer takes; None, no cap
+    room: Option<i64>           # the bytes the ring has room for, left by offers; None, no cap
+    unplayed: i64               # the frames `queued` reports
 
 impl PcmOut for FakeOut
     fn queue(self: @&FakeOut, pcm: [u8]) -> Result<i64, Errno>
@@ -25,6 +27,8 @@ impl PcmOut for FakeOut
         let cap: i64 = self.room.unwrap_or(pcm.len)
         let taken: i64 = if pcm.len < cap then pcm.len else cap
         self.bytes.push_span(pcm[0..taken])
+        if self.room.is_some()
+            self.room = Some(cap - taken)
         Ok(taken)
 
     fn finish(self: @&FakeOut) -> Result<(), Errno>
@@ -33,11 +37,49 @@ impl PcmOut for FakeOut
         self.finished = true
         Ok(())
 
+    fn queued(self: @FakeOut) -> Result<i64, Errno>
+        if self.fail
+            return Err(Errno.Io)
+        Ok(self.unplayed)
+
 # A stream that takes everything, or, when `fail`, refuses everything.
 pub fn fake_out(fail: bool) -> FakeOut
-    FakeOut { bytes: vec_new<u8>(), fail: fail, finished: false, room: None }
+    FakeOut { bytes: vec_new<u8>(), fail: fail, finished: false, room: None, unplayed: 0 }
 
-# A stream whose ring has room for `bytes` bytes now: `offer` takes at most
-# that much, `queue` all.
+# A stream whose ring has room for `bytes` bytes, which it never plays:
+# offers take at most that much between them, `queue` all.
 pub fn fake_out_with_room(bytes: i64) -> FakeOut
-    FakeOut { bytes: vec_new<u8>(), fail: false, finished: false, room: Some(bytes) }
+    FakeOut { bytes: vec_new<u8>(), fail: false, finished: false, room: Some(bytes), unplayed: 0 }
+
+# Opens FakeOuts, after refusing its first opens as told.
+pub struct FakeOpener
+    opens: i64                  # streams handed out
+    tries: i64                  # calls to open, handed out or refused
+    refusal: Errno              # what a refused open fails with
+    refusals: i64               # opens still to refuse
+    room: Option<i64>           # each stream's ring, in bytes; None, no cap
+
+impl FakeOpener
+    # An opener of streams that take everything.
+    pub fn new() -> FakeOpener
+        FakeOpener { opens: 0, tries: 0, refusal: Errno.Io, refusals: 0, room: None }
+
+    # An opener of streams whose ring has room for `bytes` bytes.
+    pub fn with_room(bytes: i64) -> FakeOpener
+        FakeOpener { opens: 0, tries: 0, refusal: Errno.Io, refusals: 0, room: Some(bytes) }
+
+    # Refuse the next `times` opens with `e`.
+    pub fn refuse_next(self: @&FakeOpener, e: Errno, times: i64)
+        self.refusal = e
+        self.refusals = times
+
+impl PcmOpener<FakeOut> for FakeOpener
+    fn open(self: @&FakeOpener) -> Result<FakeOut, Errno>
+        self.tries += 1
+        if self.refusals > 0
+            self.refusals -= 1
+            return Err(self.refusal)
+        self.opens += 1
+        var out: FakeOut = fake_out(false)
+        out.room = self.room
+        Ok(out)

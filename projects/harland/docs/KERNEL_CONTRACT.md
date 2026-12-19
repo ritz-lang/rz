@@ -875,7 +875,7 @@ GRANT. A spawned child starts with an empty table: the spawn's `SpawnCaps`
 list is seeded first, then the child inherits CHANNEL, NAMESPACE and RESOLVER
 with its parent's rights and object id, never widened (`cap_inherit_ambient`),
 then one JOB handle on its own job with whichever of SPAWN and GRANT its
-parent holds there, and last each GPU entry of its parent's that holds
+parent holds there, and last each GPU and AUDIO entry of its parent's that holds
 CAP_RIGHT_INHERIT and not CAP_RIGHT_SEED (`cap_inherit_session`). An
 exact-caps spawn (SPAWN_EXACT_CAPS) inherits none of these.
 
@@ -890,6 +890,9 @@ inherits the GPU, and it grants a WRITE-only copy (`cap_grant`) to each
 program that asks for one on its session-control line. svcd, and the
 services it starts with exact capabilities, never hold it. The kernel's
 Venus allowlist (`gpu_ids_admit`) still guards each command.
+AUDIO (`PcmOpen`, `PcmPlay`; docs/HDA.md) follows the same rule: init holds
+it with every right and a session's copy, INHERIT without SEED, passes to
+everything the session starts.
 NAMESPACE and RESOLVER stay ambient until a namespace service exists. POWER,
 DISPLAY and INPUT are never inherited: only init, and whom it chooses, can
 power off or reboot the machine, map the frame or read the keyboard. It
