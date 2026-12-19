@@ -54,6 +54,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/mem/total_pages` | File | MemTotalPages | pages the allocator manages |
 | `/sys/mem/free_bytes` | File | MemFreeBytes | free_pages times 4096 |
 | `/sys/mem/heap_used` | File | MemHeapUsed | kernel heap bytes mapped |
+| `/sys/mem/low_water` | File | MemLowWater | the fewest pages free at once since boot |
 | `/sys/pci` | Dir | Dir | one directory per device, named by PCI address |
 | `/sys/pci/<addr>` | Dir | Dir | a device's files: vendor, device, class, driver, irq |
 | `/sys/pci/<addr>/vendor` | File | PciVendor | the vendor ID, hexadecimal |
