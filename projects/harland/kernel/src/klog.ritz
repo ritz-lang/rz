@@ -41,7 +41,10 @@
 # ticket lock as sync/spin.ritz's, written out here so klog stays a leaf:
 # the host tests that log compile klog, serial and io alone.
 
-import serial { StrView, serial_present, serial_out, serial_out_byte, serial_buffer_write, serial_drain_output, serial_out_room, serial_out_capacity }
+import serial {
+    StrView, serial_present, serial_out, serial_out_byte, serial_buffer_write, serial_drain_burst,
+    serial_out_room, serial_out_capacity,
+}
 import io { interrupts_enabled, disable_interrupts, enable_interrupts, cpu_pause }
 import build_version { harland_version_line }
 import ritzlib.option { Option }
@@ -410,7 +413,7 @@ pub fn klog_serial_write_all(bytes: StrView)
             Some(n) =>
                 at += serial_buffer_write(bytes.ptr + at, n)
             None =>
-                serial_drain_output()
+                let _ = serial_drain_burst()
         klog_give(h)
 
 # How much of a console write's `rest` bytes goes onto a ring of `capacity`
@@ -423,12 +426,26 @@ pub fn console_piece(rest: i64, room: i64, capacity: i64) -> Option<i64>
         return Some(capacity)
     None
 
-# Drain COM1's output ring to the UART (its IRQ, and sys_write when the ring
-# is full), under klog_lock.
+# Drain COM1's output ring to the UART (its IRQ, and a guest's write under
+# vm/svm.ritz), a burst per take of klog_lock.
 pub fn klog_serial_drain()
-    let h: LogHold = klog_take()
-    serial_drain_output()
-    klog_give(h)
+    klog_drain_by(serial_drain_burst)
+
+# Call `burst` until it sends nothing, each call in a take of klog_lock of
+# its own: the UART is slow under a hypervisor (a port write is a VM exit),
+# so another CPU's klog waits for one burst, never for the whole ring.
+pub fn klog_drain_by(burst: fn() -> i32)
+    loop
+        let h: LogHold = klog_take()
+        let sent: i32 = burst()
+        klog_give(h)
+        if sent == 0
+            return
+
+# How many takes of klog_lock have been given back: test/test_klog.ritz
+# counts a drain's takes with it.
+pub fn klog_takes_given() -> u32
+    atomic_load(@klog_serving)
 
 # A line logged where waiting on an output would stretch what is being
 # timed (a live swap's device handover, docs/NETD_LIVE_SWAP.md section 3):

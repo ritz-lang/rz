@@ -246,7 +246,7 @@ def test_a_console_line_is_one_write_and_one_take(tmp_path):
 
     # The kernel: sys_write's console path hands the whole write over once,
     # and klog_serial_write_all puts a write that fits on in one take,
-    # draining a take at a time while it waits for room.
+    # draining one UART burst a take while it waits for room.
     handler = _fn_body(KERNEL_SRC / "syscall" / "runtime" / "file.ritz", "sys_write_handler")
     assert handler.count("klog_serial_write_all(") == 1, handler
     assert "klog_serial_drain" not in handler, handler
@@ -257,7 +257,8 @@ def test_a_console_line_is_one_write_and_one_take(tmp_path):
     inside = lines[take + 1:give]
     assert any("console_piece(bytes.len - at, serial_out_room(), serial_out_capacity())" in ln for ln in inside), put
     assert sum("serial_buffer_write(" in ln for ln in inside) == 1, put
-    assert "serial_drain_output()" in inside, put
+    assert "let _ = serial_drain_burst()" in inside, put
+    assert not any("serial_drain_output(" in ln for ln in inside), put
 
     # The builtin's lowering, under every compiler: the pieces append
     # through a helper that holds no syscall, the flush is the one write, and
