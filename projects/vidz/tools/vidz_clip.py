@@ -47,7 +47,8 @@ TONE_AMPLITUDE = 8000
 SAMPLES_PER_FRAME = RATE // FPS
 
 CHECK_TIMES_S = (1, 2, 3)          # the frames shown at these media times are checked
-FRAME_TOLERANCE = 1                # ...each within this many frames of the expected one
+FRAME_TOLERANCE = 1                # ...each within this many frames of the expected one,
+                                   # or further behind only during a stall (point_failure)
 # A frame is in sync within SYNC_TOLERANCE_MS of its audio. The audio clock is
 # the HD Audio link position, which QEMU's codec advances in 64-frame steps
 # while the host keeps up, but in 1024-frame (21.3 ms) transfers, two or three
@@ -248,6 +249,26 @@ def sync_failures(skews):
     return failures
 
 
+def point_failure(t, frame, held_ms):
+    """Why `frame`, on screen at `t` s and replaced `held_ms` after the next
+    frame was due (None when nothing replaced it), is the wrong frame: None
+    when it is right. Within FRAME_TOLERANCE of the frame due it is right.
+    Further behind it is a stall, which the stall rule allows, only while the
+    screen moves on within STALL_LIMIT_MS of the next frame's time: a player
+    that drifts behind, or skips a run of frames, holds it longer."""
+    want = t * FPS
+    if frame > want + FRAME_TOLERANCE:
+        return f"more than {FRAME_TOLERANCE} ahead"
+    if frame >= want - FRAME_TOLERANCE:
+        return None
+    if held_ms is None:
+        return "and never replaced"
+    if held_ms > STALL_LIMIT_MS:
+        return (f"and held {held_ms:.1f} ms past frame {frame + 1}'s time, "
+                f"longer than a stall's {STALL_LIMIT_MS:.0f} ms")
+    return None
+
+
 def check(serial_path, wav_path):
     shows = read_shows(serial_path)
     if not shows:
@@ -294,17 +315,22 @@ def check(serial_path, wav_path):
             print(f"FAIL: the capture ends before {t} s")
             rc = 1
             continue
-        on_screen = [s for s in shows if s[1] <= at - start]
-        if not on_screen:
+        shown = [i for i, s in enumerate(shows) if s[1] <= at - start]
+        if not shown:
             print(f"FAIL: no frame on screen at {t} s")
             rc = 1
             continue
-        frame, _, total = on_screen[-1]
-        want = t * FPS
-        ok = abs(frame - want) <= FRAME_TOLERANCE and total == frame_sum(frame)
-        print(f"{'PASS' if ok else 'FAIL'}: at {t} s frame {frame} on screen "
-              f"(expected {want} +-{FRAME_TOLERANCE}), sum {total}")
-        if not ok:
+        frame, _, total = shows[shown[-1]]
+        after = shows[shown[-1] + 1:]
+        replaced_at = media_ms(after[0][1]) if after else None
+        held_ms = None if replaced_at is None else replaced_at - (frame + 1) * 1000.0 / FPS
+        why = point_failure(t, frame, held_ms)
+        if why is None and total != frame_sum(frame):
+            why = "with the wrong sum"
+        print(f"{'PASS' if why is None else 'FAIL'}: at {t} s frame {frame} on screen "
+              f"(expected {t * FPS} +-{FRAME_TOLERANCE}, or a stall), sum {total}"
+              + ("" if why is None else f": {why}"))
+        if why is not None:
             rc = 1
     return rc
 

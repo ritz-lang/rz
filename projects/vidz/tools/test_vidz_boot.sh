@@ -9,7 +9,8 @@
 #
 #   - every frame shown carries the checksum of the frame its number names,
 #   - the frames on screen at 1, 2 and 3 s of the captured audio are the
-#     frames due then, within one frame, and
+#     frames due then, within one frame, or further behind only in a stall
+#     (the screen moves on within 100 ms of the next frame's time), and
 #   - every frame went up within 40 ms of the audio the capture played at
 #     that moment, but for host stalls: a frame up to 100 ms late, at most
 #     three in a row (vidz_clip.py's SYNC_TOLERANCE_MS and the stall rule),
