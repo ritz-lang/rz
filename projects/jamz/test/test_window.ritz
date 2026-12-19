@@ -3,22 +3,35 @@
 # turn whatever the drawing does, scrolls the title at its own rate, says
 # each change of state once, and ends on Close.
 import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { Message, Received }
+import ritzlib.option { Option }
+import ritzlib.time { Duration }
 import ritzlib.fs { mkdir, path_join, read_file, remove_dir_all, write_file }
 import ritzlib.result { Result }
-import ritzlib.string { String, string_new }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { capture, sandbox_path }
 
 import iris.ui.testui { BlockGlyphs }
+import jamz.device { LazySink }
 import jamz.sink { FakeSink }
-import jamz.window { BLOCK_FRAMES, SCROLL_MS, Window, WindowError, open_window }
+import jamz.window {
+    BLOCK_FRAMES, SCROLL_MS, Window, open_window, run_taking_opens, turn_taking_opens,
+}
+import prism.api.gpu_access { ControlLine }
+import prism.api.opens { OpensError }
 import prism.apphost.run { HostStep }
+import prism.protocol.control { put_open }
 import prism.protocol.event { KeyCode, Modifiers }
 import prism.term.display { DisplayEvent, KeyInput }
 import test.support.display { FakeDisplay }
+import test.support.fake_out { FakeOpener, FakeOut }
 import test.support.ramp { Ramp, RampShelf, ramp_left }
 
 type Played = Window<Ramp, RampShelf, FakeSink, FakeDisplay, BlockGlyphs>
+type Lazy = LazySink<FakeOut, FakeOpener>
+type OnDevice = Window<Ramp, RampShelf, Lazy, FakeDisplay, BlockGlyphs>
 
 const A_FIRST: i64 = 1000
 const B_FIRST: i64 = 5000
@@ -26,6 +39,8 @@ const LONG_FRAMES: i64 = 100 * BLOCK_FRAMES
 # The HDA ring holds about 1.4 s (harland/docs/HDA.md): a park longer than
 # that lets the device run dry.
 const RING_MS: i64 = 1365
+# A fake output's ring: four blocks of s16 stereo.
+const RING_BYTES: i64 = 4 * BLOCK_FRAMES * 4
 const FILES: [2]StrView = ["/music/alpha.flac", "/music/beta.flac"]
 const NO_MUSIC: StrView = "/no/music/here"
 const DIR_MODE: i32 = 493          # rwxr-xr-x
@@ -172,18 +187,63 @@ fn test_window_ends_on_close_and_gives_the_surface_back() -> i32
     0
 
 [[test]]
-fn test_window_without_an_audio_output_says_so_and_opens_nothing() -> i32
+fn test_window_opens_without_the_audio_output() -> i32
     match open_window(@FILES)
         Ok(_) =>
-            assert false, "the host has no device behind ritzlib.pcm"
+            assert false, "the host has no prismd display on stdin"
         Err(e) =>
-            match e
-                Audio(_) =>
-                    assert e.describe().len > 0, "a reason to print"
-                Font(_) =>
-                    assert false, "the audio is opened first"
-                Display(_) =>
-                    assert false, "the audio is opened first"
+            assert e.describe().len > 0, "a reason to print"
+    0
+
+# The window opened on FILES, `frames` long each, started, playing into a
+# device the sink opens with `opener`.
+[[test_helper]]
+fn started_on_device(frames: i64, opener: FakeOpener) -> OnDevice
+    let display: FakeDisplay = FakeDisplay.new()
+    let sink: Lazy = LazySink.new(opener)
+    var w: OnDevice = Window.new(@FILES, NO_MUSIC, shelf(frames), sink, display, BlockGlyphs.new())
+    match w.start()
+        HostStep.Continue => pass
+        HostStep.Exit =>
+            assert false, "the window maps"
+    w
+
+# One turn of a window on a device; the test fails when the window ends.
+[[test_helper]]
+fn turn_on_device(w: @&OnDevice)
+    match w.turn(0)
+        HostStep.Continue => pass
+        HostStep.Exit =>
+            assert false, "the window is still open"
+
+[[test]]
+fn test_window_takes_the_output_only_when_it_plays() -> i32
+    var w = started_on_device(LONG_FRAMES, FakeOpener.with_room(RING_BYTES))
+    assert w.app().sink().opener().tries == 0, "starting opens nothing"
+    turn_on_device(@&w)
+    assert w.said().eq("play 0 alpha"), "playing"
+    assert w.app().sink().is_open(), "the first pump opened the output"
+    0
+
+[[test]]
+fn test_window_with_the_output_busy_names_the_reason_and_plays_once_it_is_free() -> i32
+    var opener: FakeOpener = FakeOpener.with_room(RING_BYTES)
+    opener.refuse_next(Errno.Busy, 1)
+    var w = started_on_device(LONG_FRAMES, opener)
+    turn_on_device(@&w)
+    assert w.said().eq("another program is using the audio output"), "why nothing plays"
+    turn_on_device(@&w)
+    assert w.app().sink().is_open(), "the next turn opened it"
+    assert w.said().eq("play 0 alpha"), "and the fault cleared"
+    0
+
+[[test]]
+fn test_window_gives_the_output_back_once_the_playlist_has_played_out() -> i32
+    var w = started_on_device(BLOCK_FRAMES / 2, FakeOpener.new())
+    turn_on_device(@&w)
+    assert w.said().eq("end"), "both short tracks played in one turn"
+    turn_on_device(@&w)
+    assert not w.app().sink().is_open(), "nothing queued: the output is free for others"
     0
 
 [[test]]
@@ -288,4 +348,116 @@ fn test_window_without_its_music_folder_says_so_on_add() -> i32
     turn(@&w, 0)
     assert not w.app().is_choosing(), "no chooser over nothing"
     assert w.said().eq("/no/music/here would not open"), "it says which folder"
+    0
+
+# ============================================================================
+# Opens the session sends while the window runs
+# ============================================================================
+
+# A session-control line that hands out `paths` in order, then has nothing;
+# or breaks on every read.
+struct OpensLine
+    paths: Vec<String>
+    broken: bool
+
+impl ControlLine for OpensLine
+    fn put(self: @&OpensLine, msg: @Message) -> Result<(), Errno>
+        Ok(())
+
+    fn take(self: @&OpensLine, msg: @&Message, patience: Duration) -> Result<Received, Errno>
+        if self.broken
+            return Err(Errno.Pipe)
+        if self.paths.len() == 0
+            return Err(Errno.TimedOut)
+        let path: String = self.paths.remove(0)
+        let _ = put_open(msg, path.as_view())
+        Ok(Received { sender: 1, len: msg.payload_len() })
+
+fn opens_line(path: StrView) -> OpensLine
+    var paths: Vec<String> = vec_new<String>()
+    paths.push(string_from(path))
+    OpensLine { paths: paths, broken: false }
+
+# One turn that first takes what the line holds; the test fails when the
+# line breaks or the window ends.
+[[test_helper]]
+fn turn_with(w: @&Played, line: @&OpensLine, ms: i64)
+    match turn_taking_opens(w, line, ms)
+        Ok(step) =>
+            match step
+                HostStep.Continue => pass
+                HostStep.Exit =>
+                    assert false, "the window is still open"
+        Err(_) =>
+            assert false, "the line works"
+
+[[test]]
+fn test_window_open_queues_the_path_and_plays_it() -> i32
+    var w = started(LONG_FRAMES, FakeSink.with_ring(4 * BLOCK_FRAMES, BLOCK_FRAMES))
+    turn(@&w, 0)
+    assert w.said().eq("play 0 alpha"), "the first file plays"
+    w.open(LONG_FILE[0])
+    turn(@&w, 0)
+    assert w.app().player().playlist.len() == 3, "it joins the playlist"
+    assert w.said().eq("play 2 a_title_far_too_long_for_the_little_display"), "and plays at once"
+    0
+
+[[test]]
+fn test_window_opened_with_nothing_plays_what_it_is_opened_with_later() -> i32
+    let none: [0]StrView = []
+    var w = started_on(@none, LONG_FRAMES, FakeSink.with_ring(4 * BLOCK_FRAMES, BLOCK_FRAMES))
+    turn(@&w, 0)
+    w.open(FILES[1])
+    turn(@&w, 0)
+    assert w.app().player().playlist.len() == 1, "the one file"
+    assert w.said().eq("play 0 beta"), "playing"
+    0
+
+[[test]]
+fn test_window_turn_takes_an_open_from_the_session_and_plays_it() -> i32
+    let none: [0]StrView = []
+    var w = started_on(@none, LONG_FRAMES, FakeSink.with_ring(4 * BLOCK_FRAMES, BLOCK_FRAMES))
+    var line: OpensLine = opens_line(FILES[0])
+    turn_with(@&w, @&line, 0)
+    assert w.said().eq("play 0 alpha"), "the session's path plays"
+    turn_with(@&w, @&line, 0)
+    assert w.app().player().playlist.len() == 1, "nothing more came"
+    0
+
+[[test]]
+fn test_window_turn_reports_a_broken_session_line() -> i32
+    var w = started(LONG_FRAMES, FakeSink.with_ring(4 * BLOCK_FRAMES, BLOCK_FRAMES))
+    var line: OpensLine = OpensLine { paths: vec_new<String>(), broken: true }
+    match turn_taking_opens(@&w, @&line, 0)
+        Ok(_) =>
+            assert false, "the line broke"
+        Err(e) =>
+            match e
+                Broken(_) => pass
+                _ =>
+                    assert false, "Broken"
+    0
+
+# The window on FILES, not yet started, whose session line breaks, run
+# until a Close it already holds.
+fn run_on_a_broken_line() -> i32
+    let display: FakeDisplay = FakeDisplay.new()
+    let sink: FakeSink = FakeSink.with_ring(4 * BLOCK_FRAMES, BLOCK_FRAMES)
+    let glyphs: BlockGlyphs = BlockGlyphs.new()
+    var w: Played = Window.new(@FILES, NO_MUSIC, shelf(LONG_FRAMES), sink, display, glyphs)
+    w.display_mut().push(DisplayEvent.Close)
+    var line: OpensLine = OpensLine { paths: vec_new<String>(), broken: true }
+    run_taking_opens(@&w, @&line)
+    0
+
+[[test]]
+fn test_window_runs_on_after_its_session_line_breaks() -> i32
+    match capture(run_on_a_broken_line)
+        Ok(got) =>
+            var text: String = string_new()
+            text.push_span(got.output())
+            assert got.status.exit_code == 0, "Close ended the run"
+            assert text.contains("; opens from the session stop\n"), "the break is said"
+        Err(_) =>
+            assert false, "the run goes in a child"
     0

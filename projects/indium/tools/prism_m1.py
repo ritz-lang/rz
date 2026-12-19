@@ -506,6 +506,36 @@ FIND_QUERY = "e1m1"
 FIND_WAD = "/share/doom/e1m1.wad"
 FIND_ASKED = f"prism-wm: asked the session: open {FIND_WAD}"
 _WM_FILES = re.compile(r"prism-wm: launcher files for (\S*): (\d+)$", re.M)
+# The music leg: Music from the launcher, then a WAV from the launcher's
+# file rows, which the session opens in jamz-window.
+MUSIC_QUERY = "music"
+MUSIC_APP = "jamz"
+MUSIC_ASKED = "prism-wm: asked the session: launch jamz"
+MUSIC_QUIT = "esc"
+TRACK_QUERY = "jamzgate"
+TRACK_WAV = f"/share/jamz/{TRACK_QUERY}.wav"
+TRACK_ASKED = f"prism-wm: asked the session: open {TRACK_WAV}"
+TRACK_PLAYING = f"jamz: play 0 {TRACK_QUERY}"
+TRACK_END = "jamz: end"
+_JAMZ_FAILED = re.compile(r"jamz-window: .*$", re.M)
+# `jamz: end` is said when the last track is decoded; the HD Audio ring
+# (harland/docs/HDA.md, about 1.4 s) still holds that long to play, and
+# closing the window drops it. Music quits after this much more.
+RING_DRAIN_S = 2.0
+_TAKES_OPENS = re.compile(r"session: pid (\d+) takes its app's opens")
+# The terminal's shell holds no audio capability: /bin/jamz there is refused.
+TERMINAL_JAMZ = f"jamz {TRACK_WAV}"
+REFUSED_TEXT = "this program may not use the audio output"
+
+
+def track_sent(pid: int) -> str:
+    """prism-session's line for the WAV's open sent to the running `pid`."""
+    return f"session: sent `open {TRACK_WAV}` to pid {pid}"
+
+
+def takes_opens(text: str, pid: int) -> bool:
+    """True once prism-session says `pid` takes its app's opens."""
+    return any(int(m.group(1)) == pid for m in _TAKES_OPENS.finditer(text))
 
 
 @dataclass(frozen=True)
@@ -1798,7 +1828,18 @@ def selftest() -> int:
         if files_listed(text, FIND_QUERY) != want:
             print(f"FAIL: selftest files listed {text!r}: got {files_listed(text, FIND_QUERY)}, want {want}")
             return EXIT_FAIL
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, launcher files, launcher frame)")
+    music_log = ("session: launched jamz, pid 16\njamz-window: another program is using the audio output\n"
+                 "session: pid 16 takes its app's opens\n")
+    if not takes_opens(music_log, 16) or takes_opens(music_log, 1):
+        print(f"FAIL: selftest takes-opens {music_log!r}")
+        return EXIT_FAIL
+    if jamz_failure(music_log) != "jamz-window: another program is using the audio output":
+        print(f"FAIL: selftest jamz failure {jamz_failure(music_log)!r}")
+        return EXIT_FAIL
+    if track_sent(16) != f"session: sent `open {TRACK_WAV}` to pid 16":
+        print(f"FAIL: selftest track sent {track_sent(16)!r}")
+        return EXIT_FAIL
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, launcher files, launcher frame, music opens)")
     return 0
 
 
@@ -3205,6 +3246,143 @@ def _find_and_open(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return True
 
 
+def jamz_failure(text: str) -> str | None:
+    """The first line jamz-window printed when it could not start, or None."""
+    m = _JAMZ_FAILED.search(text)
+    return m.group(0).strip() if m else None
+
+
+def _jamz_started(state: Watch, qmp: fbcon_screen.Qmp, since: int, before: int,
+                  what: str) -> Connection | None:
+    """jamz-window launched by the session and connected to prismd, or
+    None after printing why not: its own error line when it printed one."""
+    serial = state.serial_path
+
+    def started(_q):
+        text = _serial_since(state, since)
+        failed = jamz_failure(text)
+        if failed is not None:
+            return failed
+        launched = parse_launched(text, MUSIC_APP)
+        if launched is None:
+            return None
+        return new_connection(prismd_connections(_serial(serial)), before, launched.pid)
+
+    got = state.wait(qmp, f"jamz-window {what}", started)
+    if isinstance(got, str):
+        print(f"FAIL: MUSIC {what}: {got}")
+        return None
+    return got
+
+
+def _music(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """MUSIC, TRACK and REFUSED: Music from the launcher takes its opens; a
+    WAV from the launcher's file rows goes to it and plays to its end; once
+    it quits, /bin/jamz in the terminal is refused the audio output."""
+    serial = state.serial_path
+    since = len(_serial(serial))
+    before = len(prismd_connections(_serial(serial)))
+    state.send(qmp, LAUNCHER_CHORD)
+    if not _wait_line(state, qmp, LAUNCHER_UP, since):
+        return False
+    state.send(qmp, type_keys(MUSIC_QUERY) + " ret")
+    if not _wait_line(state, qmp, MUSIC_ASKED, since):
+        return False
+    conn = _jamz_started(state, qmp, since, before, "from the launcher")
+    if conn is None:
+        return False
+    if state.wait(qmp, f"Music (pid {conn.pid}) to take its opens",
+                  lambda _q: takes_opens(_serial_since(state, since), conn.pid)) is None:
+        return False
+    print(f"MUSIC the launcher started Music: prismd connection {conn.id} for pid {conn.pid}, "
+          "which takes its app's opens")
+
+    since = len(_serial(serial))
+    state.send(qmp, LAUNCHER_CHORD)
+    if not _wait_line(state, qmp, LAUNCHER_UP, since):
+        return False
+    state.send(qmp, type_keys(TRACK_QUERY))
+    if state.wait(qmp, f"prism-wm's file index to list {TRACK_QUERY}",
+                  lambda _q: (files_listed(_serial_since(state, since), TRACK_QUERY) or None)) is None:
+        return False
+    state.send(qmp, "ret")
+    if not (_wait_line(state, qmp, TRACK_ASKED, since)
+            and _wait_line(state, qmp, track_sent(conn.pid), since)):
+        return False
+    if not (_wait_line(state, qmp, TRACK_PLAYING, since) and _wait_line(state, qmp, TRACK_END, since)):
+        print("FAIL: TRACK jamz said: "
+              + "; ".join(line for line in _serial_since(state, since).splitlines() if "jamz" in line))
+        return False
+    if parse_launched(_serial_since(state, since), MUSIC_APP) is not None:
+        print("FAIL: TRACK the open started a second Music")
+        return False
+    print(f"TRACK Enter on {TRACK_QUERY}.wav sent it to the running Music (pid {conn.pid}), "
+          "which played it to its end; no second Music started")
+
+    time.sleep(RING_DRAIN_S)
+    state.send(qmp, MUSIC_QUIT)
+    if state.wait(qmp, "Music to give its connection back",
+                  lambda _q: revoked(_serial_since(state, since), conn.id) or None) is None:
+        return False
+    if state.wait_screen(qmp, "the prompt after Music quit", lambda s: s.prompt_ready()) is None:
+        return False
+    state.send(qmp, type_keys(TERMINAL_JAMZ) + " ret")
+    if state.wait_screen(qmp, f"`{TERMINAL_JAMZ}` refused the audio output",
+                         lambda s: any(REFUSED_TEXT in line for line in s.lines)) is None:
+        return False
+    print(f"REFUSED `{TERMINAL_JAMZ}` in the terminal, which holds no audio capability: {REFUSED_TEXT}")
+    return True
+
+
+def music(args: argparse.Namespace) -> int:
+    state = _start(args)
+    if state is None:
+        return EXIT_SETUP
+    qemu = state.qemu
+    qmp = None
+    try:
+        qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
+        if not _to_prompt(state, qmp):
+            return EXIT_FAIL
+        if not _music(state, qmp):
+            return EXIT_FAIL
+        print(f"PASS: Music started from prism-wm's launcher; {TRACK_QUERY}.wav from the "
+              "launcher's file rows played to its end in that Music; /bin/jamz in the terminal "
+              "was refused the audio output")
+        return 0
+    except (OSError, ConnectionError) as e:
+        print(f"FAIL: QMP: {e}")
+        return EXIT_FAIL
+    finally:
+        state.timeline.enter("stop")
+        quit_qemu(qemu, qmp)
+        print(state.timeline.report(state.shots))
+
+
+# How long QEMU gets to close its audiodev after `quit` before it is killed.
+QUIT_TIMEOUT_S = 10.0
+
+
+def quit_qemu(qemu: subprocess.Popen, qmp: "fbcon_screen.Qmp | None") -> None:
+    """Stop QEMU with QMP `quit` on the scenario's own connection (QEMU
+    serves one QMP client), so its wav audiodev writes the capture's header
+    and its last buffer; kill it when there is no connection or that does
+    not end it."""
+    if qmp is not None:
+        try:
+            qmp.sock.settimeout(QUIT_TIMEOUT_S)
+            qmp.call("quit")
+        except (OSError, ConnectionError):
+            pass
+        try:
+            qemu.wait(timeout=QUIT_TIMEOUT_S)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    qemu.kill()
+    qemu.wait()
+
+
 def launch(args: argparse.Namespace) -> int:
     state = _start(args)
     if state is None:
@@ -3261,6 +3439,8 @@ def main(argv: list[str]) -> int:
     _live_args(lc)
     ed = sub.add_parser("edit", help="boot QEMU to a prompt and prism-open a file in buddhafinger's window")
     _live_args(ed)
+    mu = sub.add_parser("music", help="boot QEMU to a prompt, start Music and play a WAV from the launcher")
+    _live_args(mu)
     args = ap.parse_args(argv)
     if args.cmd == "selftest":
         return selftest()
@@ -3274,6 +3454,8 @@ def main(argv: list[str]) -> int:
         return launch(args)
     if args.cmd == "edit":
         return edit(args)
+    if args.cmd == "music":
+        return music(args)
     return watch(args)
 
 

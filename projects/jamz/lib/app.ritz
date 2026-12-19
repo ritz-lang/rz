@@ -44,7 +44,7 @@ import jamz.m3u { m3u_header, m3u_push }
 import jamz.player { Msg, Player }
 import jamz.playlist { RepeatMode }
 import jamz.scope { ScopeSink, SCOPE_LEVELS }
-import jamz.sink { PcmSink }
+import jamz.sink { PcmSink, Quiet }
 import jamz.source { SourceError, TrackOpener, TrackSource }
 import jamz.track { Track }
 import jamz.transport { PlayState, VOLUME_MAX }
@@ -71,12 +71,28 @@ const BAND_NAMES: [EQ_BANDS]StrView = [
 const MARQUEE_CHARS: i64 = 24
 const PLAYLIST_ROWS: i64 = 8
 
+# Why the last control or pump failed: the status line's text.
+enum Fault
+    Shown(String)       # a control failed, or the host reported a failure
+    Stalled(String)     # the output refused audio; gone once it takes some
+
+impl Fault
+    fn why(self: @Fault) -> StrView
+        match self
+            Shown(text) => text.as_view()
+            Stalled(text) => text.as_view()
+
+    fn is_stalled(self: @Fault) -> bool
+        match self
+            Stalled(_) => true
+            Shown(_) => false
+
 # The window over a Player whose tracks `O` opens as `S`, played into `K`.
 pub struct JamzApp<S, O, K>
     player: Player
     deck: Deck<S, O, ScopeSink<K>>
     scrolled: i64               # characters the title has scrolled
-    fault: Option<String>       # why the last control or pump failed
+    fault: Option<Fault>
     ended: bool                 # the playlist played out, and no control since
     selected: Option<i64>       # the playlist row the editing keys act on
     clicked: Option<RowClick>   # the last click that only selected, for a double-click
@@ -131,7 +147,7 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> JamzApp<S, O, K>
     # Shows `why` in the status line, as a failed control does: what went
     # wrong where the host answered a request.
     pub fn show_fault(self: @&JamzApp<S, O, K>, why: String)
-        self.fault = Some(why)
+        self.fault = Some(Fault.Shown(why))
         self.note(self.status())
 
     # Adds the track at `path` to the playlist's end, titled `title` when a
@@ -179,8 +195,8 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> JamzApp<S, O, K>
     pub fn status(self: @JamzApp<S, O, K>) -> String
         var out: String = string_new()
         match self.fault
-            Some(why) =>
-                out.push_str(why.as_view())
+            Some(fault) =>
+                out.push_str(fault.why())
                 return out
             None => pass
         match self.player.transport.state
@@ -219,12 +235,28 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> JamzApp<S, O, K>
             Some(track) => track.title()
             None => ""
 
+    fn output_stalled(self: @JamzApp<S, O, K>) -> bool
+        match self.fault
+            Some(fault) => fault.is_stalled()
+            None => false
+
     fn control(self: @&JamzApp<S, O, K>, msg: Msg)
         self.ended = false
         match self.deck.send(@&self.player, msg)
             Ok(_) => self.fault = None
-            Err(e) => self.fault = Some(fault_text(self.current_title(), e))
+            Err(e) => self.fault = Some(Fault.Shown(fault_text(self.current_title(), e)))
+        self.quieten()
         self.note(self.status())
+
+    # Tells the sink when nothing is coming: the playlist ended, or the
+    # listener stopped. A paused deck keeps the sink as it is: the deck
+    # counts frames played as it fills a block, not as they are heard, so
+    # what is queued must still play when it resumes.
+    fn quieten(self: @&JamzApp<S, O, K>)
+        if self.player.transport.state != PlayState.Stopped
+            return
+        let why: Quiet = if self.ended then Quiet.Ended else Quiet.Stopped
+        self.deck.sink_mut().idle(why)
 
     # Play order shuffled by the clock, or back in list order.
     fn toggle_shuffle(self: @&JamzApp<S, O, K>)
@@ -336,24 +368,35 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> JamzApp<S, O, K>
                     .on_click(Action.Files(FilesMsg.PickRow(i)))
 
     # Pumps until the sink refuses a block or the deck has nothing to give.
-    # A playlist that runs out on the way has ended.
+    # A playlist that runs out on the way has ended. A sink that fails is
+    # offered the audio again on the next pump.
     fn pump(self: @&JamzApp<S, O, K>)
         let was_playing: bool = self.player.transport.is_playing()
+        var idle: bool = false
         loop
             let pumped: Pumped = match self.deck.pump(@&self.player)
                 Ok(p) => p
                 Err(e) =>
-                    self.fault = Some(fault_text(self.current_title(), e))
+                    let text: String = fault_text(self.current_title(), e)
+                    self.fault = match e
+                        Sink(_) => Some(Fault.Stalled(text))
+                        Source | NoSuchTrack => Some(Fault.Shown(text))
                     return
             match pumped
-                Idle => break
+                Idle =>
+                    idle = true
+                    break
                 Wrote(frames) =>
                     if frames == 0
                         break
+                    if self.output_stalled()
+                        self.fault = None
         for index in self.deck.take_crossed()
             self.note(play_line(index, self.title_of(index)))
         if was_playing and self.player.transport.state == PlayState.Stopped
             self.ended = true
+        if idle
+            self.quieten()
         self.note(self.status())
 
     # The clock, the visualiser and the scrolling title on the dark well.
@@ -494,7 +537,7 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> App<Action> for JamzApp<S, O
                 Some(chooser) => self.files_pane(@chooser)
                 None => self.playlist_pane()
             match self.fault
-                Some(why) => text<Action>(why.as_view()).role(Role.Status).tone(Tone.Danger)
+                Some(fault) => text<Action>(fault.why()).role(Role.Status).tone(Tone.Danger)
                 None => spacer<Action>(0.0)
 
     fn update(self: @&JamzApp<S, O, K>, action: Action) -> Effect
@@ -592,6 +635,6 @@ pub fn fault_text(title: StrView, error: DeckError) -> String
                 Undecodable(e) =>
                     let reason: String = e.describe()
                     format_into(@&out, "{title} will not decode: {reason.as_view()}")
-        Sink(_) => out.push_str("The output refused the audio")
+        Sink(why) => out.push_str(why.describe().as_view())
         NoSuchTrack(_) => out.push_str("That track has left the playlist")
     out

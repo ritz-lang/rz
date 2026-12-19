@@ -4025,9 +4025,9 @@ fn stream_blocks(block: Span<u8>, blocks: i64) -> Result<(), Errno>
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `pcm_play` | `fn(pcm: Span<u8>) -> Result<i64, Errno>` | Play `pcm` and return the bytes played. `Inval`: empty or not whole frames. `Other(16)` (EBUSY): another process has the stream. `Other(19)` (ENODEV): no output, and always on Linux. `Io`: the device stopped playing |
-| `pcm_open` | `fn() -> Result<PcmStream, Errno>` | Open the output stream, silent until the first write. `Other(16)` (EBUSY), `Other(19)` (ENODEV) as above |
-| `pcm_error_message` | `fn(e: Errno) -> StrView` | `e` for a person: "another program is using the audio output" for `Other(16)`, "there is no audio output" for `Other(19)`, else `e.message()` |
+| `pcm_play` | `fn(pcm: Span<u8>) -> Result<i64, Errno>` | Play `pcm` and return the bytes played. `Perm`: this process holds no audio capability. `Inval`: empty or not whole frames. `Other(16)` (EBUSY): another process has the stream. `Other(19)` (ENODEV): no output, and always on Linux. `Io`: the device stopped playing |
+| `pcm_open` | `fn() -> Result<PcmStream, Errno>` | Open the output stream, silent until the first write. `Perm`, `Other(16)` (EBUSY), `Other(19)` (ENODEV) as above |
+| `pcm_error_message` | `fn(e: Errno) -> StrView` | `e` for a person: "this program may not use the audio output" for `Perm`, "another program is using the audio output" for `Other(16)`, "there is no audio output" for `Other(19)`, else `e.message()` |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|

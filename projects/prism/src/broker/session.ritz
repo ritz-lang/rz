@@ -24,6 +24,11 @@
 # launcher line with (session/launches.ritz), so a pipe or a quote means the
 # same in both sessions.
 #
+# A child whose registry entry lists `audio` is granted a copy of the
+# session's audio output that can play, between its spawn and its display
+# connection; no other child gets one. A child the grant fails for still
+# starts, and plays nothing: the reply says why.
+#
 # A child asks for the GPU with a `gpu` request. The session holds the
 # login's GPU and passes it to no child at spawn; it grants the asking
 # child a copy that can submit and nothing more, when the registry entry
@@ -42,7 +47,7 @@ import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
 import broker.bundle { Bundle, DisplayAccess, bundle_for }
-import broker.registry { AppEntry, GpuPolicy, Registry, TERMINAL_PROGRAM }
+import broker.registry { AppEntry, AudioPolicy, GpuPolicy, Registry, TERMINAL_PROGRAM }
 import broker.request {
     ControlRequest, RequestError, parse_control_request,
 }
@@ -74,6 +79,25 @@ pub trait BrokerIo
     # Give the child `pid` a copy of the session's GPU that can submit and
     # nothing more: the packed handle it landed at in the child's table.
     fn grant_gpu(self: @&Self, pid: i32) -> Result<u64, GpuGrantError>
+    # Give the child `pid` a copy of the session's audio output that can
+    # play and nothing more.
+    fn grant_audio(self: @&Self, pid: i32) -> Result<(), AudioGrantError>
+    # Send the child `pid` the path `path` to open, on its control line.
+    fn send_open(self: @&Self, pid: i32, path: StrView) -> Result<(), Errno>
+
+# Why the session's audio output did not reach a child.
+pub enum AudioGrantError
+    NoAudio             # the session holds none
+    Kernel(Errno)       # the kernel refused the grant
+
+impl AudioGrantError
+    # One line for the console.
+    pub fn describe(self: AudioGrantError) -> String
+        var out: String = string_new()
+        match self
+            NoAudio => out.push_str("the session holds no audio output")
+            Kernel(e) => format_into(@&out, "the audio output was not granted: {e.name()}")
+        out
 
 # Why the session's GPU did not reach a child.
 pub enum GpuGrantError
@@ -178,10 +202,17 @@ pub enum AfterExit
     Continue        # the session goes on
     LoggedOut       # its last process is gone: the login is over
 
-# The pid the broker assigned the request.
+# How a request reached its program.
+pub enum Delivery
+    Started                     # the session started it
+    Silent(AudioGrantError)     # started without the audio output its entry lists
+    Sent                        # an open, sent to the running app that takes opens
+
+# The pid the broker assigned the request, and how it got there.
 pub struct LaunchReply
     request: i64
     pid: i32
+    how: Delivery
 
 # One process the session started and has not torn down.
 pub struct SessionChild
@@ -191,6 +222,7 @@ pub struct SessionChild
     control: bool          # holds the session-control endpoint
     wm: bool               # holds the WM authority: may force-quit the others
     keeps_login: bool      # a user's app: the login lasts while one runs
+    takes_opens: bool      # sent `take-opens`: its app's opens go to it
 
 # What a request resolves to before anything is started: the registry
 # entry's text and the bundle, owned so the registry borrow ends here.
@@ -199,6 +231,12 @@ struct Plan
     exec: String
     bundle: Bundle
     keeps_login: bool      # a user's app, not one of the session's own
+    audio: AudioPolicy
+
+# Where a request went: the pid that has it, and how.
+struct Dispatched
+    pid: i32
+    how: Delivery
 
 # What a plan's program is given after the words its registry entry implies.
 enum Extra
@@ -268,9 +306,19 @@ impl<I: BrokerIo> Session<I>
     # Start the program `request` names. A request that names none, Lock,
     # Gpu or ForceQuit, is Err(NotALaunch): the caller answers those.
     pub fn launch(self: @&Session<I>, request: ControlRequest) -> Result<LaunchReply, LaunchError>
-        let pid: i32 = self.dispatch(request)?
+        let reply: Dispatched = self.dispatch(request)?
         self.next_request += 1
-        Ok(LaunchReply { request: self.next_request, pid: pid })
+        Ok(LaunchReply { request: self.next_request, pid: reply.pid, how: reply.how })
+
+    # Send the opens for `pid`'s app to `pid` while it runs. Unauthorized
+    # when it is no child holding a control line.
+    pub fn take_opens(self: @&Session<I>, pid: i32) -> Result<(), LaunchError>
+        for i in 0..self.children.len()
+            let child: @&SessionChild = @&*self.children.get_ptr(i)
+            if child.pid == pid and child.control
+                child.takes_opens = true
+                return Ok(())
+        Err(LaunchError.Unauthorized)
 
     # The child `pid`'s copy of the GPU, when the registry entry it was
     # launched from lists `gpu`: the packed handle it landed at in the
@@ -348,11 +396,14 @@ impl<I: BrokerIo> Session<I>
 
     # Start the registered app `id` without a control request: the path for
     # the session's standard processes, and prism-session's for the greeter.
+    # None of those plays; an app that lists `audio` and is refused the
+    # output starts silent all the same, and only `launch` reports it.
     pub fn launch_app(self: @&Session<I>, id: StrView) -> Result<i32, LaunchError>
         let entry: @AppEntry = match self.registry.find(id)
             Some(e) => e
             None => return Err(LaunchError.UnknownApp(String.from(id)))
-        self.launch_plan(plan_for(entry), Extra.Nothing)
+        let launched: Dispatched = self.launch_plan(plan_for(entry), Extra.Nothing)?
+        Ok(launched.pid)
 
     # A child exited on its own: revoke what it held, reap it and forget it.
     pub fn child_exited(self: @&Session<I>, pid: i32) -> Result<(), SessionError>
@@ -454,7 +505,7 @@ impl<I: BrokerIo> Session<I>
 
     # Start what `request` asks for. An opened file is the app's last
     # argument; the request owns its text until the spawn has copied it.
-    fn dispatch(self: @&Session<I>, request: ControlRequest) -> Result<i32, LaunchError>
+    fn dispatch(self: @&Session<I>, request: ControlRequest) -> Result<Dispatched, LaunchError>
         match request
             ControlRequest.Launch { app } =>
                 let plan: Plan = self.plan_for_id(app)?
@@ -463,12 +514,28 @@ impl<I: BrokerIo> Session<I>
                 let plan: Plan = match app
                     Some(id) => self.plan_for_id(id)?
                     None => self.plan_for_path(path.as_view())?
-                self.launch_plan(plan, Extra.File(path.as_view()))
+                match self.opened_in_running(plan.app_id.as_view(), path.as_view())
+                    Some(pid) => Ok(Dispatched { pid: pid, how: Delivery.Sent })
+                    None => self.launch_plan(plan, Extra.File(path.as_view()))
             ControlRequest.Run { line } =>
                 let plan: Plan = self.plan_for_terminal()?
                 self.launch_plan(plan, Extra.Line(line.as_view()))
-            ControlRequest.Lock | ControlRequest.Gpu => Err(LaunchError.NotALaunch)
+            ControlRequest.Lock | ControlRequest.Gpu | ControlRequest.TakeOpens =>
+                Err(LaunchError.NotALaunch)
             ControlRequest.ForceQuit { pid } => Err(LaunchError.NotALaunch)
+
+    # The pid of the running child of `app` that takes opens, once `path`
+    # was sent to it; None when there is none or the send failed, and the
+    # app is started instead.
+    fn opened_in_running(self: @&Session<I>, app: StrView, path: StrView) -> Option<i32>
+        for i in 0..self.children.len()
+            let child: @SessionChild = @*self.children.get_ptr(i)
+            if child.takes_opens and child.app.eq(app)
+                let pid: i32 = child.pid
+                match self.io.send_open(pid, path)
+                    Ok(_) => return Some(pid)
+                    Err(_) => return None
+        None
 
     # The plan for the registered app `id`.
     fn plan_for_id(self: @&Session<I>, id: String) -> Result<Plan, LaunchError>
@@ -496,7 +563,7 @@ impl<I: BrokerIo> Session<I>
         self: @&Session<I>,
         plan: Plan,
         extra: Extra
-    ) -> Result<i32, LaunchError>
+    ) -> Result<Dispatched, LaunchError>
         let terminal: bool = plan.bundle.is_terminal()
         let access: DisplayAccess = plan.bundle.access()
         # A terminal app runs as `prismterm -e EXEC [FILE]`, anything else
@@ -516,6 +583,14 @@ impl<I: BrokerIo> Session<I>
         let pid: i32 = match self.io.spawn(program, span_from_vec(@args))
             Ok(p) => p
             Err(e) => return Err(LaunchError.Spawn(e))
+        # Before the connection: the child waits for its display on stdin,
+        # so it holds the output before it can play.
+        let how: Delivery = match plan.audio
+            Grant =>
+                match self.io.grant_audio(pid)
+                    Ok(_) => Delivery.Started
+                    Err(e) => Delivery.Silent(e)
+            Refuse => Delivery.Started
         var connection: Option<i64> = None
         match self.io.connect_display(pid, @access)
             Ok(conn) => connection = Some(conn)
@@ -529,11 +604,12 @@ impl<I: BrokerIo> Session<I>
             control: access.control,
             wm: access.wm,
             keeps_login: plan.keeps_login,
+            takes_opens: false,
         }
         if not self.children.push(child)
             self.abandon(pid)
             return Err(LaunchError.Spawn(Errno.NoMem))
-        Ok(pid)
+        Ok(Dispatched { pid: pid, how: how })
 
     # Kill and reap a child that never became a session member. Nothing was
     # granted to it, so there is no connection to revoke.
@@ -572,4 +648,5 @@ fn plan_for(entry: @AppEntry) -> Plan
         exec: entry.exec.clone(),
         bundle: bundle_for(entry),
         keeps_login: entry.role.is_user_app(),
+        audio: entry.audio,
     }

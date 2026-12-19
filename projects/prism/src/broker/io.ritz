@@ -53,15 +53,17 @@ import ritzlib.strview { StrView }
 import broker.bundle { BUFFERS_PER_SURFACE, DisplayAccess }
 import broker.registry { DisplayRole }
 import broker.route { DisplayPeer, GrantLine, Wired }
-import broker.session { BrokerIo, GpuGrantError }
+import broker.session { AudioGrantError, BrokerIo, GpuGrantError }
 import protocol.broker { BrokerMessage }
-import protocol.control { ControlError, GpuAnswer, put_gpu_answer, read_control }
+import protocol.control { ControlError, GpuAnswer, put_gpu_answer, put_open, read_control }
 import protocol.grant { GrantMessage, GrantRequest }
 
 const ENDPOINT_RIGHTS: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
 # A child's copy of the GPU submits commands and maps its blobs: it can
 # neither hand it on nor pass it to its own children.
 const CHILD_GPU_RIGHTS: u32 = CAP_RIGHT_WRITE
+# A child's copy of the audio output plays, and nothing more.
+const CHILD_AUDIO_RIGHTS: u32 = CAP_RIGHT_WRITE
 
 # A child this process started, and the write end of its stdin pipe until
 # its handles have been sent.
@@ -135,6 +137,7 @@ pub struct ProcessIo
     next_control: i64           # the control line the next look starts at
     control: Vec<ControlLine>
     gpu: Option<CapHandle>      # the login's GPU, which children ask for
+    audio: Option<CapHandle>    # the login's audio output, granted at launch
 
 impl ProcessIo
     # An io with no children and no display: every display grant fails NoSys.
@@ -159,11 +162,16 @@ impl ProcessIo
             next_control: 0,
             control: vec_new<ControlLine>(),
             gpu: None,
+            audio: None,
         }
 
     # Grant copies of `gpu` to the children the session lets have one.
     pub fn set_gpu(self: @&ProcessIo, gpu: CapHandle)
         self.gpu = Some(gpu)
+
+    # Grant copies of `audio` to the children the session starts with it.
+    pub fn set_audio(self: @&ProcessIo, audio: CapHandle)
+        self.audio = Some(audio)
 
     # Send `answer` on the control line the child `pid` holds. Err(Srch)
     # when it holds none.
@@ -491,6 +499,26 @@ impl BrokerIo for ProcessIo
         match gpu.grant(pid as u32, CHILD_GPU_RIGHTS)
             Ok(landed) => Ok(landed.packed())
             Err(e) => Err(GpuGrantError.Kernel(e))
+
+    # NameTooLong when the path does not fit one message.
+    fn send_open(self: @&ProcessIo, pid: i32, path: StrView) -> Result<(), Errno>
+        for i in 0..self.control.len()
+            let line: ControlLine = self.control[i]
+            if line.pid == pid
+                var msg: Message = Message.new(0)
+                match put_open(@&msg, path)
+                    Ok(_) => pass
+                    Err(_) => return Err(Errno.NameTooLong)
+                return send(@line.endpoint, @msg)
+        Err(Errno.Srch)
+
+    fn grant_audio(self: @&ProcessIo, pid: i32) -> Result<(), AudioGrantError>
+        let audio: CapHandle = match self.audio
+            Some(a) => a
+            None => return Err(AudioGrantError.NoAudio)
+        match audio.grant(pid as u32, CHILD_AUDIO_RIGHTS)
+            Ok(_) => Ok(())
+            Err(e) => Err(AudioGrantError.Kernel(e))
 
     fn poll_exit(self: @&ProcessIo) -> Option<i32>
         for i in 0..self.children.len()
