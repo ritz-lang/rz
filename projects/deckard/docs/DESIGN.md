@@ -658,6 +658,24 @@ one run, warm page cache):
 With the network out of the way the clone is 5x git's time, past the 2x
 ceiling for a local clone; the memory is within it.
 
+Measured on the Harland guest, `projects/harland/tools/test_deckard_monorepo_boot.sh`
+(the monorepo at 8f152773a, 97 MiB of objects, 12,878 files, served by
+`git http-backend` over verified HTTPS; debug OS image under ritz1, `-m 2G`,
+KVM on skronk-3, `/home` a Goliath pool on a 4G disk, 2026-12-19, one run).
+Memory is the kernel's own count: `/sys/mem/total_pages` less
+`/sys/mem/low_water`, the fewest pages free at once since boot, read after each
+step; 389 MiB were in use before the clone.
+
+| Command | wall | in use at peak |
+|---|---|---|
+| `deckard clone https://.../rz.git /home/rz` | 455.7 s | 706 MiB (+317 MiB) |
+| `deckard -C /home/rz fsck` | 278.4 s | 860 MiB (+471 MiB) |
+| `deckard -C /home/rz status --short` | 15.8 s | |
+
+The checkout matches git's clone of the same mirror path for path: bytes,
+type, mode and symlink target, against git under umask 0 (Harland has no
+umask, so a file gets exactly the mode git's tree gives it).
+
 Before the pack was spooled (DM5i) the clone peaked at 387 MB: the pack
 held in a growing `Vec`, copied again to install it, every pack page left
 resident, and a second delta-cache buffer during eviction.
