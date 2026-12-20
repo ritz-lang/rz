@@ -30,11 +30,12 @@ COMPILER = TOOLS.parents[1] / "ritz1" / "build" / "ritz1_bootstrap"
 # path resolved once (lstat), a source is opened once, by the probe that
 # finds it, which reads its canonical path and its bytes from that open
 # (open, close, read, readlink), and a cache directory is made only when it
-# is missing (mkdir: plus one per name in the root, as the sig's directory
-# mirrors the source's path). Before these cuts the graph made 137 lstat,
+# is missing (lstat and mkdir: plus one per name in the root, as the sig's
+# directory mirrors the source's path and each missing level of it is
+# looked at, then made). Before these cuts the graph made 137 lstat,
 # 60 open, 55 close, 23 read, 31 readlink and 28 mkdir.
 CEILINGS = {
-    "lstat": 36,
+    "lstat": 26,
     "open": 27,
     "openat": 2,
     "close": 22,
@@ -44,7 +45,7 @@ CEILINGS = {
     "rename": 5,
     "write": 6,
 }
-BUDGET = 128   # with the root's depth added, as mkdir's ceiling
+BUDGET = 120   # with two per name in the root added: lstat's and mkdir's
 COUNTED = tuple(CEILINGS)
 
 
@@ -102,11 +103,13 @@ def _above(call: str, root: Path) -> bool:
 def test_import_graph_fs_calls_stay_within_budget(tmp_path: Path) -> None:
     root = tmp_path / "graph"
     counts = _compile(root)
-    ceilings = dict(CEILINGS, mkdir=CEILINGS["mkdir"] + len(root.parts))
+    depth = len(root.parts)
+    ceilings = dict(CEILINGS, lstat=CEILINGS["lstat"] + depth,
+                    mkdir=CEILINGS["mkdir"] + depth)
     total = sum(counts.values())
     grown = {k: n for k, n in counts.items() if n > ceilings[k]}
     assert not grown, f"filesystem calls grew back: {grown} over {ceilings}"
-    budget = BUDGET + len(root.parts)
+    budget = BUDGET + 2 * depth
     assert total <= budget, (
         f"resolver filesystem calls grew back: {counts} total {total}, budget {budget}"
     )

@@ -461,7 +461,8 @@ def test_a_literal_arm_takes_the_declared_type(tmp_path):
 def test_a_literal_arm_takes_the_type_of_every_narrowing_slot(tmp_path):
     """AGAST #4164: #1444's slots, not just let / var / return.
 
-    An assignment, a call argument and a fn's tail are narrowing-checked too,
+    An assignment, a call argument, a struct literal's field and a fn's tail
+    are narrowing-checked too,
     so a literal arm merged at i64 there was a round-trip that loses no bits.
     (`m += if ...` is `m = m + (if ...)`: an if under a congruent operator,
     which takes the slot's width as a `let` does — AGAST #4219, LARB R73.)
@@ -491,9 +492,20 @@ def test_a_literal_arm_takes_the_type_of_every_narrowing_slot(tmp_path):
         "\n"
         "fn arg_u32(a: u32, b: u32) -> u32\n"
         "    take_u32(if a < b then a else 4000000000)\n"
+        "\n"
+        "struct Pair\n"
+        "    m: i32\n"
+        "\n"
+        "fn field(a: i32, b: i32) -> i32\n"
+        "    let p: Pair = Pair { m: if a < b then a else 255 }\n"
+        "    p.m\n"
+        "\n"
+        "fn field_add(a: i32, lone: bool) -> i32\n"
+        "    let p: Pair = Pair { m: a + (if lone then 1 else 0) }\n"
+        "    p.m\n"
     ))
     # arg_u32: the arm fits the slot only read as unsigned.
-    for fn in ("assign", "assign_add", "arg", "tail", "arg_u32"):
+    for fn in ("assign", "assign_add", "arg", "tail", "arg_u32", "field", "field_add"):
         body = _body(ir_text, fn)
         assert _no_round_trip(body), f"{fn}: an arm was computed in i64: {body}"
 

@@ -12776,10 +12776,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             # value, as a parameter's does for an argument: an `if`/`match`
             # hands it to its branches, and the enclosing expression's (the
             # `Option<S>` of `Some(S { .. })`) must not reach a `Some` inside
-            # the field.
-            field_val = self._emit_value_arg(
-                field_expr, expected_type,
-                lambda e: self._emit_into_array_slot(e, expected_type))
+            # the field. Its literals take the field's width, as an
+            # argument's take its parameter's.
+            with self._int_slot_context(expected_type, field_expr):
+                field_val = self._emit_value_arg(
+                    field_expr, expected_type,
+                    lambda e: self._emit_into_array_slot(e, expected_type))
         field_ty = self._ritz_type_to_llvm(expected_type)
         # Section 7.5: the field's type is a declared slot, like a
         # typed let's. Checked before `_convert_type`, which truncates.

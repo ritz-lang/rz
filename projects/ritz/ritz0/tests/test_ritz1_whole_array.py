@@ -2470,8 +2470,7 @@ SAME_WORDS = {
     "arg_int": _not_an_array_arg(5, "i64"),
     "arg_struct_val": _not_an_array_arg(9, "S"),
     "deref_addr_wrong_len": ((3, 5), Whole("array length does not match the local array's length")),
-    "global_wrong_len": ((5, 5), Whole("cannot assign to `G`: cannot store [3]i32 to [4]i32: "
-                                       "mismatching types")),
+    "global_wrong_len": ((5, 5), Whole("array length does not match the local array's length")),
     "ret_wrong_len": ((5, 5), Whole("array length does not match the local array's length")),
 }
 
