@@ -13,7 +13,7 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
 import ritzlib.string { String }
 import ritzlib.span { span_from_vec }
-import klog { klog }
+import klog { klog, klog_dec, klog_uptime_ns }
 import goliath.block_store { BlockDevice, BLOCK_SECTOR_SIZE }
 import goliath.combined_writes { CombinedWrites }
 import goliath.uberblock_ring { LabelDevice, DeviceError }
@@ -24,11 +24,17 @@ import goliath.pool_space { PoolSpace }
 import goliath.format { BLOCK_SIZE }
 pub import goliath.volume { Volume, VolumeError, volume_open_logged }
 
+const MOUNT_REPORT_NS: u64 = 5_000_000_000
+const BYTES_PER_KIB: i64 = 1024
+
 # The storage device as a Goliath 2 device: byte n of the pool is byte n of
 # the disk, as far as pool_cover_bytes allows. The pool sees it through
 # CombinedWrites, so blocks written end to end cost one request.
 pub struct KernelDisk
     dev: *BlockDevice
+    mounting: bool
+    mount_bytes: i64
+    last_report_ns: u64
 
 # Bytes written to the pool since boot, across every open of it.
 var g_written: u64 = 0
@@ -40,7 +46,29 @@ pub fn g2_bytes_written() -> u64
 
 impl KernelDisk
     pub fn new(dev: *BlockDevice) -> KernelDisk
-        KernelDisk { dev: dev }
+        KernelDisk { dev: dev, mounting: false, mount_bytes: 0, last_report_ns: 0 }
+
+    # Retained generations can revisit blocks, so disk size is no progress denominator.
+    fn record_read(self: @&KernelDisk, bytes: i64)
+        if not self.mounting
+            return
+        self.mount_bytes += bytes
+        let now: u64 = klog_uptime_ns()
+        if now >= self.last_report_ns and now - self.last_report_ns >= MOUNT_REPORT_NS
+            klog("[g2] Opening pool, read ")
+            self.log_read_count()
+            self.last_report_ns = now
+
+    fn log_read_count(self: @KernelDisk)
+        klog_dec(self.mount_bytes / BYTES_PER_KIB)
+        klog(" KiB\n")
+
+    fn finish_mount(self: @&KernelDisk)
+        if not self.mounting
+            return
+        self.mounting = false
+        klog("[g2] Pool opened after reading ")
+        self.log_read_count()
 
     fn sectors_of(self: @KernelDisk, byte: i64, len: i64) -> Result<u64, DeviceError>
         let sector: i64 = BLOCK_SECTOR_SIZE
@@ -74,7 +102,9 @@ impl LabelDevice for KernelDisk
         pool_cover_bytes(self.dev.sectors as i64 * BLOCK_SECTOR_SIZE)
 
     fn read_at(self: @&KernelDisk, byte: i64, into: [u8]) -> Result<(), DeviceError>
-        self.read_bytes(byte, into)
+        self.read_bytes(byte, into)?
+        self.record_read(into.len)
+        Ok(())
 
     fn write_at(self: @&KernelDisk, byte: i64, from: [u8]) -> Result<(), DeviceError>
         self.write_bytes(byte, from)
@@ -143,17 +173,26 @@ fn read_only_volume(
         Ok(opened) => Ok(KernelVolume { v: opened, read_only: true })
         Err(_) => Err(G2Error.Damaged)
 
+fn open_pool(disk: KernelDisk) -> Result<Mounted<PoolDisk>, G2Error>
+    var source: KernelDisk = disk
+    source.last_report_ns = klog_uptime_ns()
+    source.mounting = source.last_report_ns != 0
+    if source.mounting
+        klog("[g2] Opening pool and checking retained states\n")
+    var devs: Vec<PoolDisk> = vec_new<PoolDisk>()
+    devs.push(CombinedWrites.new(source))
+    var mounted: Mounted<PoolDisk> = match pool_mount<PoolDisk>(devs)
+        Ok(m) => m
+        Err(why) => return Err(mount_error(why))
+    mounted.groups.device().device(0).device().finish_mount()
+    Ok(mounted)
+
 # The volume on the pool `disk` holds. A pool whose newest state is damaged
 # mounts at the one before it, read-only, and the reason is logged: every
 # change is refused with VolumeError.ReadOnly (Errno.RoFs at /var) until
 # `goliath2 rollback`.
 fn volume_of(disk: KernelDisk, now: i64) -> Result<KernelVolume, G2Error>
-    var devs: Vec<PoolDisk> = vec_new<PoolDisk>()
-    devs.push(CombinedWrites.new(disk))
-    var mounted: Mounted<PoolDisk> = match pool_mount<PoolDisk>(devs)
-        Ok(m) => m
-        Err(why) =>
-            return Err(mount_error(why))
+    var mounted: Mounted<PoolDisk> = open_pool(disk)?
     let reason: String = mounted.mode.message()
     match mounted.mode
         MountMode.ReadOnly(_) => read_only_volume(mounted.groups, reason.as_view(), now)
@@ -200,11 +239,7 @@ pub fn g2_pool_id(dev: *BlockDevice) -> Option<[16]u8>
 # not replayed and every change is refused (the root pool, which the host
 # built and nothing here writes).
 pub fn g2_open_read_only(dev: *BlockDevice, now: i64) -> Result<KernelVolume, G2Error>
-    var devs: Vec<PoolDisk> = vec_new<PoolDisk>()
-    devs.push(CombinedWrites.new(KernelDisk.new(dev)))
-    var mounted: Mounted<PoolDisk> = match pool_mount<PoolDisk>(devs)
-        Ok(m) => m
-        Err(why) => return Err(mount_error(why))
+    var mounted: Mounted<PoolDisk> = open_pool(KernelDisk.new(dev))?
     mounted.groups.refuse_writes()
     match Volume.open(mounted.groups, now)
         Ok(opened) => Ok(KernelVolume { v: opened, read_only: true })

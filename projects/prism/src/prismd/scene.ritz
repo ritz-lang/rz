@@ -48,7 +48,7 @@ import types.frame { Frame }
 import types.picture { Picture }
 import types.rect { Point, Rect }
 import compositor.damage { DamageTracker }
-import backend.scanout { Scanout }
+import backend.scanout { RamFrame, Scanout }
 import api.display_protocol { DESKTOP_COUNT }
 pub import prismd.backdrop { BACKGROUND }
 import prismd.backdrop { Backdrop }
@@ -121,16 +121,46 @@ pub enum ModalError
     AlreadyModal                # the surface is already modal over a parent
     Cycle                       # the parent is itself modal over the surface
 
-# A desktop's offscreen texture and where a carousel frame draws it.
+# The carousel rotates about the vertical axis. Along one screen column
+# the inverse projection has constant x and constant depth, so texture y
+# advances by a fixed step. Keep 24 fractional bits over the full height.
+const COLUMN_UNIT: f32 = 16777216.0
+
+struct FaceColumn
+    x: i64
+    start: i64
+    step: i64
+
+# Native scanout words borrowed from the carousel's offscreen frame.
 pub struct DesktopFace
-    view: SurfaceView
+    pixels: Span<u32>
+    width: i64
+    height: i64
     transform: Mat4
 
 impl DesktopFace
-    # `view` drawn through `transform`, which may carry perspective. The
-    # caller keeps the pixels alive while the face is up.
-    pub fn new(view: SurfaceView, transform: Mat4) -> DesktopFace
-        DesktopFace { view: view, transform: transform }
+    pub fn new(frame: @RamFrame, transform: Mat4) -> DesktopFace
+        DesktopFace {
+            pixels: frame.pixels(), width: frame.width, height: frame.height, transform: transform,
+        }
+
+    fn column(self: @DesktopFace, inv: @Mat4, x: f32) -> Option<FaceColumn>
+        let top = inv.project_xy(x, 0.5)?
+        if top.x < 0.0 or top.x >= self.width as f32
+            return None
+        let w = inv.at(0, 3) * x + inv.at(3, 3)
+        let step = inv.at(1, 1) / w
+        Some(FaceColumn {
+            x: top.x as i64, start: (top.y * COLUMN_UNIT) as i64, step: (step * COLUMN_UNIT) as i64,
+        })
+
+    fn draw(self: @DesktopFace, dst: [u32], columns: [FaceColumn], y: i64)
+        let pixels: [u32] = self.pixels[0..self.pixels.len()]
+        for i in 0..dst.len()
+            let col = columns[i]
+            let row = (col.start + y * col.step) >> 24
+            if row >= 0 and row < self.height
+                dst[i] = pixels[row * self.width + col.x]
 
 # How one desktop's subtree is drawn: the transform applied after each of
 # its surfaces' own, its alpha, and whether it is drawn at all.
@@ -152,6 +182,7 @@ struct Placement
 # What a layer puts on the screen.
 enum Paint
     Surface(SurfaceView)
+    Face(DesktopFace, i64)
     Scrim(u32)                  # black at this alpha out of 255
     Fill(u32)                   # this 0x00RRGGBB colour, opaque
     Ring(Ring)
@@ -184,6 +215,7 @@ pub struct Scene
     desktops: Vec<DesktopView>
     active: i64
     line: Vec<u32>          # one scanline being composed, 0x00RRGGBB
+    columns: Vec<FaceColumn>
     layers: Vec<Layer>      # the surfaces in the region being composed
     theme: WmTheme
     secure: Option<u64>     # the node on the secure layer
@@ -211,6 +243,7 @@ impl Scene
             desktops: desktops,
             active: 0,
             line: vec_zeroed<u32>(w),
+            columns: vec_new<FaceColumn>(),
             layers: vec_new<Layer>(),
             theme: WmTheme.default(),
             secure: None,
@@ -900,12 +933,32 @@ fn composite_region<S: Scanout>(scene: @&Scene, out: @&S, rect: Rect, pass: Pass
     collect_layers(scene, area, pass)
     let x0: i64 = area.x as i64
     let line: [u32] = scene.line[0..area.width as i64]
+    let columns: [FaceColumn] = scene.columns[0..scene.columns.len()]
     for y in area.y as i64..area.bottom() as i64
         scene.backdrop.fill_row(line, x0, y)
         for k in 0..scene.layers.len()
             let layer: @Layer = @scene.layers[k]
-            draw_row(line, x0, y, layer)
+            draw_row(line, x0, y, layer, columns)
         out.write_row(x0, y, line)
+
+# Project once per column, reusing the scene's scratch storage each frame.
+fn push_face(scene: @&Scene, area: Rect, face: @DesktopFace)
+    let size = Rect.new(0, 0, face.width as u32, face.height as u32)
+    let clip = area.intersection(area_bounds(size, @face.transform))
+    if clip.is_empty()
+        return
+    let inv = match face.transform.plane_inverse()
+        Some(found) => found
+        None => return
+    let first = scene.columns.len()
+    for x in clip.x as i64..clip.right() as i64
+        match face.column(@inv, x as f32 + 0.5)
+            Some(col) => scene.columns.push(col)
+            None => scene.columns.push(FaceColumn { x: 0, start: -1, step: 0 })
+    scene.layers.push(Layer {
+        paint: Paint.Face(*face, first), clip: clip, inv: inv, shift: None,
+        projective: true, fade: OPAQUE_ALPHA,
+    })
 
 # Each visible surface that reaches `area`, bottom to top, clipped to it,
 # with a scrim over each one a modal blocks. With the secure layer up, a
@@ -913,6 +966,7 @@ fn composite_region<S: Scanout>(scene: @&Scene, out: @&S, rect: Rect, pass: Pass
 # the secure frame and surface, then the pointer's sprite.
 fn collect_layers(scene: @&Scene, area: Rect, pass: Pass)
     scene.layers.clear()
+    scene.columns.clear()
     let scrim: u32 = scene.theme.scrim_alpha()
     match pass
         Pass.Desktop(desktop) =>
@@ -922,8 +976,7 @@ fn collect_layers(scene: @&Scene, area: Rect, pass: Pass)
         Pass.Capture => pass
     for i in 0..scene.faces.len()
         let face: @DesktopFace = @scene.faces[i]
-        let placed: Placement = Placement { transform: face.transform, alpha: 1.0 }
-        let _ = push_surface(scene, area, @face.view, placed)
+        push_face(scene, area, face)
     for i in 0..scene.nodes.len()
         let node: @SceneNode = @scene.nodes[i]
         if scene.drawn_late(node)
@@ -1066,7 +1119,7 @@ fn fade_of(alpha: f32) -> u32
     if alpha >= 1.0 then OPAQUE_ALPHA else (alpha * 255.0) as u32
 
 # `layer`'s pixels on screen row `y` over `line`, which starts at screen x0.
-fn draw_row(line: [u32], x0: i64, y: i64, layer: @Layer)
+fn draw_row(line: [u32], x0: i64, y: i64, layer: @Layer, columns: [FaceColumn])
     let clip: Rect = layer.clip
     if y < clip.y as i64 or y >= clip.bottom() as i64
         return
@@ -1079,6 +1132,7 @@ fn draw_row(line: [u32], x0: i64, y: i64, layer: @Layer)
                 dst[i] = dimmed(dst[i], alpha)
         Paint.Fill(colour) => dst.fill(colour)
         Paint.Ring(ring) => ring.paint_row(dst, clip.x as i64, y, layer.fade)
+        Paint.Face(face, first) => face.draw(dst, columns[first..first + n], y)
         Paint.Surface(surface) => draw_surface_row(dst, y, @surface, layer)
 
 # `surface`'s pixels on screen row `y` into `dst`, the part of the row

@@ -5,6 +5,7 @@
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net_addr { IpAddr }
+import ritzlib.url { Url }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
@@ -136,26 +137,30 @@ pub enum StyledKind
 # element's own, a text node's parent's.
 pub struct StyledNode
     kind: StyledKind
+    link: Option<i64>
     style: i64
     children: Vec<i64>
 
 # A page's nodes and computed styles. Node 0 is the document, style 0 the
 # initial style it gives the root element.
 pub struct StyledPage
+    links: Vec<String>
+    base: Option<Url>
     nodes: Vec<StyledNode>
     styles: Vec<ComputedStyle>
 
 impl StyledPage
     fn new() -> StyledPage
-        var page = StyledPage { nodes: vec_new<StyledNode>(), styles: vec_new<ComputedStyle>() }
+        var page = StyledPage { links: vec_new<String>(), base: None, nodes: vec_new<StyledNode>(), styles: vec_new<ComputedStyle>() }
         page.styles.push(ComputedStyle.initial())
-        let document = StyledNode { kind: StyledKind.Document, style: 0, children: vec_new<i64>() }
+        let document = StyledNode { link: None, kind: StyledKind.Document, style: 0, children: vec_new<i64>() }
         page.nodes.push(document)
         page
 
     fn add(self: @&StyledPage, parent: i64, kind: StyledKind, style: i64) -> i64
         let id: i64 = self.nodes.len()
-        self.nodes.push(StyledNode { kind: kind, style: style, children: vec_new<i64>() })
+        let link = self.nodes[parent].link
+        self.nodes.push(StyledNode { link: link, kind: kind, style: style, children: vec_new<i64>() })
         self.nodes[parent].children.push(id)
         id
 
@@ -250,6 +255,7 @@ struct StyleWalk
     engine: StyleEngine
     frames: Vec<Frame>
     root_parent: ComputedStyle
+    dumping: bool
     initial_lines: Vec<String>
     out: String
     linked_cap: i64                 # the stack's capacity when last linked
@@ -313,12 +319,20 @@ impl StyleWalk
         let parent: @ComputedStyle = if depth > 0 then @self.frames[at].style else @self.root_parent
         let style = ComputedStyle.compute(@cascaded, parent)
 
-        self.line_start(depth)
-        self.write_label(@names)
-        self.write_style(@style, depth + 1)
+        if self.dumping
+            self.line_start(depth)
+            self.write_label(@names)
+            self.write_style(@style, depth + 1)
         let style_id: i64 = self.page.styles.len()
         self.page.styles.push(style.copy())
         let node: i64 = self.page.add(self.open_node(), StyledKind.Element(names.tag), style_id)
+
+        if names.tag.eq("a")
+            match event.attr("href")
+                Some(href) =>
+                    self.page.nodes[node].link = Some(self.page.links.len())
+                    self.page.links.push(string_from(href.trim()))
+                None => pass
 
         if event.self_closing != 0
             if depth > 0
@@ -389,14 +403,14 @@ impl EventSink for StyleWalk
 # page's author stylesheets' texts, in cascade order, applied over lexis's
 # user-agent stylesheet.
 pub fn dump_styles(html: StrView, sheets: @Vec<String>) -> String
-    style_walk(html, sheets).out
+    style_walk(html, sheets, true).out
 
 # `html`'s element and text tree with each element's computed style, styled
 # as dump_styles styles it.
 pub fn styled_page(html: StrView, sheets: @Vec<String>) -> StyledPage
-    style_walk(html, sheets).page
+    style_walk(html, sheets, false).page
 
-fn style_walk(html: StrView, sheets: @Vec<String>) -> StyleWalk
+fn style_walk(html: StrView, sheets: @Vec<String>, dumping: bool) -> StyleWalk
     var engine = style_engine_new()
     var ua = css_parse(get_default_ua_stylesheet())
     style_engine_add_stylesheet(engine, @ua, ORIGIN_USER_AGENT)
@@ -411,7 +425,8 @@ fn style_walk(html: StrView, sheets: @Vec<String>) -> StyleWalk
         engine: engine,
         frames: vec_new<Frame>(),
         root_parent: ComputedStyle.initial(),
-        initial_lines: initial.lines(),
+        dumping: dumping,
+        initial_lines: if dumping then initial.lines() else vec_new<String>(),
         out: string_new(),
         linked_cap: -1,
         page: StyledPage.new()
@@ -442,7 +457,25 @@ fn beside(page_path: StrView, href: StrView) -> String
 # join, or when a fetched page names anything but an http(s) address: a page
 # from the web never reads a local file.
 pub fn linked_sheet_address(source: @Source, target: StrView, href: StrView) -> Option<String>
-    match source.base()
+    joined_address(source.base(), target, href)
+
+impl StyledPage
+    # A remote document may follow only web links, even after a redirect.
+    pub fn destination(self: @StyledPage, target: StrView, link: i64) -> Option<String>
+        let href = self.links[link].as_view()
+        if href.len == 0 or href.starts_with("#")
+            return None
+        match @self.base
+            Some(base) => joined_address(Some(base.clone()), target, href)
+            None =>
+                if is_web_address(href)
+                    return Some(string_from(href))
+                if is_web_address(target) or href.contains(":")
+                    return None
+                Some(beside(target, href))
+
+fn joined_address(origin: Option<Url>, target: StrView, href: StrView) -> Option<String>
+    match origin
         Some(base) =>
             match base.join(href)
                 Ok(joined) =>
@@ -499,8 +532,14 @@ pub fn page_styled<S: Stream>(
     dial: fn(@Endpoint) -> Result<S, StreamError>,
     lookup: fn(StrView) -> Result<Vec<IpAddr>, LookupError>
 ) -> StyledPage
+    if source.url.is_some() and source.html.len() >= READER_BYTES
+        var reader = reading_page(source.html.as_view())
+        reader.base = source.base()
+        return reader
     let sheets = page_sheets<S>(source, target, dial, lookup)
-    styled_page(source.html.as_view(), @sheets)
+    var page = styled_page(source.html.as_view(), @sheets)
+    page.base = source.base()
+    page
 
 # The texts of the page's author stylesheets, in cascade order.
 fn page_sheets<S: Stream>(
@@ -521,3 +560,104 @@ fn page_sheets<S: Stream>(
                     links += 1
                     add_linked_sheet<S>(@&sheets, source, target, href.as_view(), dial, lookup)
     sheets
+
+# Large network documents can spend most of their load fetching and
+# cascading stylesheets. Stream their static content into flat paragraphs
+# with two shared styles. Text never passes through an HTML parser twice.
+const READER_BYTES: i64 = 128 * 1024
+
+struct Reader
+    page: StyledPage
+    root: i64
+    paragraph: Option<i64>
+    link: Option<i64>
+    hidden: i64
+
+impl Reader
+    fn write(self: @&Reader, text: StrView)
+        if text.len == 0 or (self.paragraph.is_none() and text.trim().len == 0)
+            return
+        let parent = match self.paragraph
+            Some(id) => id
+            None =>
+                let id = self.page.add(self.root, StyledKind.Element("p"), 1)
+                self.paragraph = Some(id)
+                id
+        let node = self.page.add(parent, StyledKind.Text(string_from(text)), 0)
+        self.page.nodes[node].link = self.link
+
+fn separates(tag: Tag) -> bool
+    match tag
+        P | Div | Br | Li | Tr | H1 | H2 | H3 | H4 | H5 | H6 | Section | Title | Article => true
+        _ => false
+
+impl EventSink for Reader
+    fn on_document_start(self: @&Reader)
+        self.write("Text view. Only static HTML is available. JavaScript and video playback are unsupported.")
+        self.paragraph = None
+
+    fn on_document_end(self: @&Reader)
+        pass
+
+    fn on_element_start(self: @&Reader, event: @ElementStartEvent)
+        match event.tag
+            Script | Style | Template =>
+                if event.self_closing == 0
+                    self.hidden += 1
+            _ => pass
+        if self.hidden > 0
+            return
+        if separates(event.tag)
+            self.paragraph = None
+        match event.tag
+            A =>
+                self.link = None
+                match event.attr("href")
+                    Some(href) =>
+                        self.link = Some(self.page.links.len())
+                        self.page.links.push(string_from(href.trim()))
+                    None => pass
+            Img => self.write(event.attr("alt").unwrap_or(""))
+            Meta =>
+                if event.attr("name").unwrap_or("").eq("description")
+                    self.write(event.attr("content").unwrap_or(""))
+                    self.paragraph = None
+            Td | Th => self.write(" ")
+            _ => pass
+
+    fn on_element_end(self: @&Reader, event: @ElementEndEvent)
+        match event.tag
+            Script | Style | Template =>
+                if self.hidden > 0
+                    self.hidden -= 1
+            A => self.link = None
+            _ => pass
+        if separates(event.tag)
+            self.paragraph = None
+
+    fn on_text(self: @&Reader, event: @TextEvent)
+        if self.hidden == 0
+            self.write(event.content)
+
+    fn on_comment(self: @&Reader, event: @CommentEvent)
+        pass
+
+    fn on_doctype(self: @&Reader, event: @DoctypeEvent)
+        pass
+
+    fn on_error(self: @&Reader, event: @ParseErrorEvent)
+        pass
+
+    fn on_warning(self: @&Reader, event: @ParseWarningEvent)
+        pass
+
+pub fn reading_page(html: StrView) -> StyledPage
+    var page = StyledPage.new()
+    var block = ComputedStyle.initial()
+    block.display = string_from("block")
+    page.styles.push(block)
+    let root = page.add(0, StyledKind.Element("body"), 1)
+    let reader = Reader { page: page, root: root, paragraph: None, link: None, hidden: 0 }
+    var parser = html_parser_new(html, reader)
+    html_parser_run(parser)
+    parser.tree_builder.sink.page

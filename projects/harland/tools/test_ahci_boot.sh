@@ -353,6 +353,10 @@ else
     note "FAIL: persistent storage did not report boot 2"
     rc=1
 fi
+if ! grep -aqE "\[g2\] Pool opened after reading [1-9][0-9]* KiB" "$SERIAL2"; then
+    note "FAIL: missing Goliath mount read count on second boot"
+    rc=1
+fi
 if grep -aq "ALL TESTS PASSED" "$SERIAL2"; then
     note "PASS: second boot Tier-1 suite: ALL TESTS PASSED"
 else

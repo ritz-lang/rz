@@ -64,7 +64,11 @@ CMDLINE_shell ?= -- mode=shell
 # A PRISM_STORAGE disk last booted before they both did holds only /home:
 # boot it once with `home-mount` before the `--` (docs/DISTRIBUTION.md 7.4)
 # so its tree lands under /home, not /var.
+ifeq ($(PRISM_SESSION),split)
+CMDLINE_prism ?= quiet -- mode=prism-v2
+else
 CMDLINE_prism ?= quiet -- mode=prism
+endif
 CMDLINE_unlock ?= -- mode=unlock
 # The release disk's boot line: the split Prism session with its greeter and
 # logins, which the v1 acceptance walkthrough boots. EC2's serial shell is a
@@ -626,13 +630,8 @@ IMGVIEW_GATE_FILES = --dir $(IMGVIEW_GATE_DIR):/share/imgview
 # svcd trusts a binary signed with it, and /bin/pkgsign signs with it.
 DEV_KEYS_DIR = $(BUILD_DIR)/dev-keys
 
-# NET=bridge: what the desktop's sshd needs in the image, staged in SSH_SEED.
-# sshd serves authd accounts only, so the store at /etc/authd holds SSH_USER,
-# with Prism's own password (sshd takes keys alone, and the classic session
-# runs no authd). SSH_PUBKEY, an ssh-ed25519 public key, ships at
-# /etc/sshd/authorized_keys/SSH_USER, which init copies to the persistent
-# ~/.ssh/authorized_keys on a first boot (src/ssh_seed.ritz). Without
-# NET=bridge the image carries neither.
+# The split desktop keeps its local login across image and network changes.
+# Bridge mode also seeds the SSH public key. Other images need neither.
 SSH_USER = harland
 SSH_USER_PASSWORD = harland
 SSH_PUBKEY ?= $(firstword $(wildcard $(HOME)/.ssh/id_ed25519.pub))
@@ -644,13 +643,25 @@ SSH_SEED_FLAG = $(SSH_SEED).flag
 SSH_ADDUSER ?= $(REPO_ROOT)/projects/authd/build/debug/adduser
 SSH_SEED_FILES = $(if $(filter bridge,$(NET)),--dir $(SSH_SEED)/authd:/etc/authd --dir $(SSH_SEED)/keys:/etc/sshd/authorized_keys)
 
+ifeq ($(PRISM_SESSION),split)
+DESKTOP_AUTH = $(BUILD_DIR)/desktop-authd
+SSH_SEED_FILES = --dir $(DESKTOP_AUTH):/etc/authd $(if $(filter bridge,$(NET)),--dir $(SSH_SEED)/keys:/etc/sshd/authorized_keys)
+$(INDIUM_TAR): $(DESKTOP_AUTH)/accounts
+$(DESKTOP_AUTH)/accounts: | $(SSH_ADDUSER)
+	mkdir -p $(@D)
+	printf '%s\n' "$(SSH_USER_PASSWORD)" | "$(SSH_ADDUSER)" --store $(@D) --power $(SSH_USER) >/dev/null
+
+$(SSH_ADDUSER): ../authd/lib/cli.ritz ../authd/src/tool.ritz
+	../../rz build authd --compiler $(COMPILER)
+endif
+
 $(INDIUM_TAR): $(IMAGE_INPUTS) $(IMGVIEW_GATE_FIXTURES) $(SSH_SEED_STAMP)
 	$(call PACK_IMAGE,--test-dir $(INITRAMFS_TEST) $(IMGVIEW_GATE_FILES) --dev-keys $(DEV_KEYS_DIR) $(SSH_SEED_FILES))
 
-# Changes only when NET or SSH_PUBKEY does, so either restages the seed.
+# Changing sessions also changes whether the image needs a local account.
 $(SSH_SEED_FLAG): FORCE
 	@mkdir -p $(@D)
-	@echo "$(NET) $(SSH_PUBKEY)" | cmp -s - $@ || echo "$(NET) $(SSH_PUBKEY)" > $@
+	@echo "$(NET) $(SSH_PUBKEY) $(PRISM_SESSION)" | cmp -s - $@ || echo "$(NET) $(SSH_PUBKEY) $(PRISM_SESSION)" > $@
 
 $(SSH_SEED_STAMP): $(SSH_SEED_FLAG) $(if $(filter bridge,$(NET)),$(SSH_PUBKEY))
 	rm -rf $(SSH_SEED)
@@ -658,10 +669,12 @@ $(SSH_SEED_STAMP): $(SSH_SEED_FLAG) $(if $(filter bridge,$(NET)),$(SSH_PUBKEY))
 	@if [ "$(NET)" = bridge ]; then \
 		grep -qE '^ssh-ed25519 [A-Za-z0-9+/=]+( |$$)' "$(SSH_PUBKEY)" 2>/dev/null || { \
 			echo "error: NET=bridge needs SSH_PUBKEY, an ssh-ed25519 public key, to log in with: '$(SSH_PUBKEY)' is not one (ssh-keygen -t ed25519, or SSH_PUBKEY=<file>.pub)" >&2; exit 1; }; \
-		[ -x "$(SSH_ADDUSER)" ] || { \
-			echo "error: NET=bridge makes its login account with authd's adduser: build the authd package first, or set SSH_ADDUSER (not found: $(SSH_ADDUSER))" >&2; exit 1; }; \
-		printf '%s\n' "$(SSH_USER_PASSWORD)" | "$(SSH_ADDUSER)" --store $(SSH_SEED)/authd $(SSH_USER) >/dev/null || exit 1; \
 		grep -E '^ssh-ed25519 ' "$(SSH_PUBKEY)" > $(SSH_SEED)/keys/$(SSH_USER); \
+	fi
+	@if [ "$(NET)" = bridge ] && [ "$(PRISM_SESSION)" != split ]; then \
+		[ -x "$(SSH_ADDUSER)" ] || { \
+			echo "error: Indium makes its login account with authd's adduser: build the authd package first, or set SSH_ADDUSER (not found: $(SSH_ADDUSER))" >&2; exit 1; }; \
+		printf '%s\n' "$(SSH_USER_PASSWORD)" | "$(SSH_ADDUSER)" --store $(SSH_SEED)/authd $(SSH_USER) >/dev/null || exit 1; \
 	fi
 	touch $@
 
@@ -898,8 +911,9 @@ prism-reset-home:
 DESKTOP_VARS = GPU=venus PRISM_RAM=$(DESKTOP_RAM) PRISM_STORAGE=$(DESKTOP_STORAGE) \
 	STORAGE_SIZE=$(DESKTOP_STORAGE_SIZE)
 
+# Window clients need the split session's display broker.
 indium-desktop:
-	$(MAKE) prism $(DESKTOP_VARS)
+	$(MAKE) prism $(DESKTOP_VARS) PRISM_SESSION=split
 
 # Wipe the desktop's /home and /var, as prism-reset-home does prism's.
 indium-desktop-reset-home:

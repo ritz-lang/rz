@@ -3312,7 +3312,7 @@ filesystem `CAP_RIGHT_READ` (1), `CAP_RIGHT_WRITE` (2), `CAP_RIGHT_EXECUTE`
 (4), `CAP_RIGHT_CREATE` (512), `CAP_RIGHT_DELETE` (1024) and `CAP_RIGHT_LIST`
 (2048); `CAP_RIGHT_DERIVE` (16) allows `narrow`. The types a caller asks
 about are `CAP_TYPE_CHANNEL` (2), `CAP_TYPE_NAMESPACE` (7),
-`CAP_TYPE_DISPLAY` (12) and `CAP_TYPE_RESOLVER` (14).
+`CAP_TYPE_POWER` (11), `CAP_TYPE_DISPLAY` (12) and `CAP_TYPE_RESOLVER` (14).
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
@@ -6224,6 +6224,7 @@ forked child (AGAST #4648).
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
+| `poweroff` | `fn() -> Errno` | Commit pending changes and request ACPI S5. Returns only on failure, including `Perm` without POWER and `NoSys` on Linux. |
 | `reboot` | `fn() -> Errno` | Restart the machine: Harland's kernel saves what waits for the disk, wipes its cipher keys and resets. Returns only when it did not: `Perm` without the POWER capability (init, and the console shell init passes it to, hold it); `NoSys` on Linux, whose programs do not restart their host |
 
 ### os.uname

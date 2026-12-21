@@ -211,3 +211,15 @@ def test_a_20g_disk_is_claimed_and_df_shows_it():
     assert proc.returncode == 0, proc.stdout[-4000:] + proc.stderr[-2000:]
     assert ("PASS: a 21474836480-byte desktop disk is claimed whole for /home and /var, "
             "and a grown one keeps its files") in proc.stdout
+
+
+def test_desktop_starts_the_session_that_grants_windows():
+    assert "quiet -- mode=prism-v2" in _make_n("indium-desktop")
+    assert "quiet -- mode=prism-v2 sshd=on" in _make_n("indium-desktop", "NET=bridge")
+    assert "quiet -- mode=prism-v2" not in _make_n("indium-desktop", "CMDLINE_prism=-- mode=prism")
+
+
+def test_split_desktop_seeds_login_without_enabling_ssh():
+    out = _make_n("indium-desktop", "NET=user")
+    assert "--dir build/desktop-authd:/etc/authd" in out
+    assert "--dir build/ssh-seed/keys:/etc/sshd/authorized_keys" not in out

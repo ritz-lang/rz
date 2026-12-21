@@ -12,13 +12,14 @@ import ritzlib.strview { StrView }
 
 import imaging.image { Image }
 import iris.core.canvas { CanvasPixels }
-import iris.core.geom { Size }
+import iris.core.geom { Point, Size }
 import iris.core.paint { Damage, PaintList }
 import iris.core.pixels { PixelBuffer }
 import iris.core.raster { GlyphSource, paint_into }
 import iris.core.theme { Space, Theme, TypeRole }
 import iris.ui.app { App, AppCanvas, Effect, Preferred, Resize }
-import iris.ui.node { Node, Role, canvas, column, row, text }
+import iris.ui.key { Key }
+import iris.ui.node { Node, button, canvas, column, row, text_field }
 
 import lib.layout.flow { PageLayout }
 
@@ -34,15 +35,34 @@ const BODY_PX: f32 = 16.0
 
 # What the window tells the viewer.
 pub enum Msg
+    Edit(String)
+    Go
+    Scroll(f32)
+    Page(f32)
+    Press(Point)
     Laid(Size)                  # the page canvas's size in logical pixels
     Resized(Size)               # its size in physical pixels: new, transparent pixels
+
+fn submit(key: Key) -> Option<Msg>
+    match key
+        Enter => Some(Msg.Go)
+        _ => None
+
+fn paging(key: Key) -> Option<Msg>
+    match key
+        PageUp => Some(Msg.Page(-1.0))
+        PageDown => Some(Msg.Page(1.0))
+        _ => None
 
 # The page at `address`, laid out, drawn with the glyphs `G`.
 pub struct PageView<G>
     address: String
+    entry: String
+    pending: String
     layout: PageLayout
     glyphs: G
     theme: Theme
+    top: f32
     logical: Size               # the canvas in logical pixels, zero before it is laid out
     laid_width: Option<f32>     # the width `layout` was last laid out at
     shown: Option<PaintList>    # what the canvas holds; None while it holds nothing
@@ -55,9 +75,12 @@ impl<G: GlyphSource> PageView<G>
     pub fn new(address: StrView, layout: PageLayout, glyphs: G) -> PageView<G>
         PageView {
             address: String.from(address),
+            entry: String.from(address),
+            pending: String.new(),
             layout: layout,
             glyphs: glyphs,
             theme: Theme.default().with_type(TypeRole.Body, BODY_PX),
+            top: 0.0,
             logical: Size { width: 0.0, height: 0.0 },
             laid_width: None,
             shown: None,
@@ -78,9 +101,32 @@ impl<G: GlyphSource> PageView<G>
     # differs.
     pub fn replace(self: @&PageView<G>, address: StrView, layout: PageLayout)
         self.address = String.from(address)
+        self.entry = String.from(address)
+        self.top = 0.0
         self.layout = layout
         self.laid_width = None
         self.stale = true
+
+    # Hand the window one request, after input dispatch has finished.
+    pub fn take_request(self: @&PageView<G>) -> Option<String>
+        if self.pending.as_view().len == 0
+            return None
+        Some(self.pending.take())
+
+    pub fn scroll_top(self: @PageView<G>) -> f32
+        self.top
+
+    fn scroll(self: @&PageView<G>, delta: f32)
+        let limit = self.layout.height() as f32 - self.logical.height
+        var next = self.top + delta
+        if next > limit
+            next = limit
+        if next < 0.0
+            next = 0.0
+        if self.top != next
+            self.top = next
+            self.shown = None
+            self.stale = true
 
     # Draws into `c` what differs from what it holds, and marks it.
     fn draw(self: @&PageView<G>, c: @&CanvasPixels)
@@ -91,7 +137,8 @@ impl<G: GlyphSource> PageView<G>
             self.layout.reflow(width as f64)
             self.laid_width = Some(width)
         let scale: f32 = c.width() as f32 / width
-        let list: PaintList = self.layout.paint()
+        self.scroll(0.0)
+        let list = self.layout.paint_view(self.top, self.logical.height)
         let damage: Damage = match @self.shown
             Some(before) => list.damage_since(@before, scale)
             None => Damage.whole(c.width(), c.height())
@@ -110,17 +157,35 @@ impl<G: GlyphSource> PageView<G>
 
 impl<G: GlyphSource> App<Msg> for PageView<G>
     fn view(self: @PageView<G>) -> Node<Msg>
-        column<Msg>()
-            row<Msg>().pad(Space.S)
-                text<Msg>(self.address.as_view()).role(Role.Status)
+        column<Msg>().on_key(paging)
+            row<Msg>().pad(Space.S).gap(Space.S)
+                text_field<Msg>(self.entry.as_view(), Msg.Edit)
+                    .grow(1.0)
+                    .label("Address")
+                    .placeholder("URL or HTML file")
+                    .autofocus()
+                    .on_key(submit)
+                button<Msg>("Go", Msg.Go)
             canvas<Msg>(PAGE_CANVAS)
                 .grow(1.0)
+                .on_press(Msg.Press)
                 .on_size(Msg.Laid)
                 .on_resize(Msg.Resized)
                 .label(self.address.as_view())
 
     fn update(self: @&PageView<G>, msg: Msg) -> Effect
         match msg
+            Edit(value) => self.entry = value
+            Go => self.pending = String.from(self.entry.as_view().trim())
+            Scroll(delta) => self.scroll(delta)
+            Page(direction) => self.scroll(direction * self.logical.height * 0.9)
+            Press(point) =>
+                match @self.shown
+                    Some(list) =>
+                        match self.layout.link_at(@list, point, self.address.as_view())
+                            Some(address) => self.pending = address
+                            None => pass
+                    None => pass
             Laid(size) =>
                 self.logical = size
                 self.stale = true

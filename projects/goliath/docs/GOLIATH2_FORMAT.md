@@ -365,6 +365,13 @@ use (the Dup copy's region included). The new chunks' bitmaps and the
 longer table are written at the next commit; a crash before it leaves the
 old table, and the next mount grows the pool again.
 
+A single-device mount reconstructs deferred frees from the verified tree
+of each retained state. It holds each extent's run, reading gang headers
+to locate every piece, without reading the file payload. File reads,
+`check` and scrub still verify payloads. Multi-device mounts also verify
+records before using them as sources for a resilver. This requires no
+change to the on-disk format.
+
 `check` (`pool_check`) verifies every label and ring slot and, in each
 copy (copy c of every block, or the last copy of a block whose chunk
 keeps fewer, its faults left to that copy's walk), walks the tree of the
