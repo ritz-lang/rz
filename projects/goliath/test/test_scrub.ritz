@@ -25,14 +25,18 @@ import goliath.pool_space { PoolSpace }
 import goliath.pool_finding { Finding }
 import goliath.pool_walk { Held, Reached, state_runs }
 import goliath.damage { Damage, damage_list }
+import goliath.file_data { file_unlink }
 import goliath.file_records { extent_of }
+import goliath.reaper { NothingHeld, reap }
 import goliath.pool_check { held_states }
 import goliath.volume { Volume, DamagedPath }
 import goliath.scrub { ScrubStep, ScrubTotals, ScrubError, scrub_step, scrub_pass, scrub_key }
 import test.support.sim_labels { SimLabels }
 import test.support.sim_pool { pool_sectors, opened, checks_clean, contents, damage_copy, findings }
-import test.support.file_volume { same }
-import test.support.walked_pool { INLINE_INO, RECORDS_INO, walked_pool_on }
+import test.support.file_volume { at, same }
+import test.support.walked_pool {
+    EVERYTHING, INLINE_INO, RECORDS_INO, RECORDS_LEN, walked_pool_on, written
+}
 
 type Pool = Groups<PoolDevices<SimLabels>, PoolSpace>
 
@@ -352,6 +356,72 @@ fn test_scrub_notes_a_record_no_copy_holds_as_damage_by_path() -> i32
             assert p.as_view().eq("/a/b/records"), "named by its path"
         None =>
             assert false, "the file has a path"
+    0
+
+# A pool on two devices whose record 1 of RECORDS_INO no copy holds, and
+# the block it was in.
+[[test_helper]]
+fn record_lost_pool(base: @Vec<SimLabels>, t: @Targets) -> Pool
+    var devs: Vec<SimLabels> = copied(base)
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    for c in 0..2
+        damage_copy(set, @t.map, c, t.records[1], RECORD_DAMAGE)
+    opened(devs)
+
+# A scrub of `g` meets the lost record in the states before the newest and
+# notes no damage: the file no longer holds it.
+[[test_helper]]
+fn finds_it_and_notes_none(g: @&Pool, lost: Laddr)
+    let step: ScrubStep = passed(g, SMALL_BUDGET)
+    assert names_copy(@step.findings, 0, lost), "an older state still holds the record"
+    assert step.damaged.len() == 0, "no file is named"
+    assert step.totals.damaged == 0, "none is counted"
+    match damage_list(g)
+        Ok(found) =>
+            assert found.len() == 0, "none is recorded"
+        Err(_) =>
+            assert false, "the damage records list"
+
+[[test]]
+fn test_scrub_notes_no_damage_for_a_record_the_file_replaced() -> i32
+    let base: Vec<SimLabels> = prepared(2)
+    let t: Targets = targets_of(copied(@base))
+    var g: Pool = record_lost_pool(@base, @t)
+    written(@&g, RECORDS_INO, RECORDS_LEN, 9)
+    commit(@&g)
+    let replaced: Vec<u8> = contents(@&g, RECORDS_INO)
+    finds_it_and_notes_none(@&g, t.records[1])
+    same(@contents(@&g, RECORDS_INO), @replaced)
+    0
+
+[[test]]
+fn test_scrub_passes_over_a_lost_record_of_a_file_that_is_gone() -> i32
+    let base: Vec<SimLabels> = prepared(2)
+    let t: Targets = targets_of(copied(@base))
+    var g: Pool = record_lost_pool(@base, @t)
+    assert file_unlink(@&g, RECORDS_INO, at(9)).is_ok(), "unlink"
+    assert reap(@&g, @NothingHeld {}, EVERYTHING).is_ok(), "reap"
+    commit(@&g)
+    finds_it_and_notes_none(@&g, t.records[1])
+    0
+
+[[test]]
+fn test_scrub_step_counts_the_bytes_it_visited() -> i32
+    var g: Pool = opened(prepared(2))
+    var bytes: i64 = 0
+    loop
+        let step: ScrubStep = match scrub_step<SimLabels>(@&g, SMALL_BUDGET)
+            Ok(s) => s
+            Err(_) =>
+                assert false, "the step runs"
+                return 1
+        assert step.bytes > 0, "every step visits a block"
+        bytes += step.bytes
+        assert step.totals.bytes == bytes, "the pass's total is its steps' sum"
+        if step.done
+            break
+    let whole: ScrubStep = passed(@&g, SMALL_BUDGET)
+    assert whole.bytes == whole.totals.bytes, "a pass in one call visited all of it"
     0
 
 # Each run (copy, first block) of `seen`, counted.

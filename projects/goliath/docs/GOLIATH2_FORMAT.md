@@ -681,7 +681,9 @@ each copy it reads every node, file record, gang, table, intent log block
 and bitmap page the held states reach, each against what names it, and
 reports what `pool_check` would. A copy that does not verify is rewritten
 in place, by the next commit, from a copy that does; a record no copy of
-which verifies is recorded as damage; a bitmap page that does not load is
+which verifies is recorded as damage while its file still holds it (one
+only an older state holds, replaced or unlinked since, is no file's
+damage, and the pass goes on); a bitmap page that does not load is
 written again, every page of its chunk into its other slot; and a bitmap
 that lacks a block the held states reach is given it. A bitmap holding a
 block nothing reaches is reported and left. After each step the cursor
@@ -713,7 +715,15 @@ again. The value is little-endian, 99 bytes and the key:
 
 A value that does not decode starts a new pass. `goliath2 scrub` runs a
 pass to its end, commits, and prints what it found, the copies it repaired
-by device and the damage by path.
+by device and the damage by path. A mounted kernel steps one in the
+background (harland `docs/PERSISTENT_TREE.md`, "Scrub and damage").
+
+`goliath2 locate IMAGE [IMAGE] PATH` (`src/locate.ritz`) prints the byte
+each copy of a file's blocks starts at on its device, a line each: `inode
+copy C device D byte N` for the tree node holding its inode, then `record I
+copy C device D byte N` for each record (a gang by its header). It ties a
+device's own error report to a file, and lets a test damage one copy and no
+other.
 
 Unlinking the last name of a file or symbolic link sets its link count to
 zero and adds its Orphan item in the same group; the inode keeps its bytes

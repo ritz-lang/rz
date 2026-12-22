@@ -161,6 +161,36 @@ at mount through a temporary namespace that is freed after the import. The
 older-pool layout step (`fs/layout.ritz`) moves the old root's entries
 under `/var` or `/home` with `Volume.move_to`.
 
+### 7. Scrub and damage
+
+The kernel scrubs the storage pool in the background
+([`fs/scrub_pace.ritz`](../kernel/src/fs/scrub_pace.ritz), Persist's
+`scrub_later`). The tick that commits the open group, at read and write
+syscalls on the BSP, also takes a scrub step when one is due: 32 blocks
+visited, on the deep stack, under the save gate. A step is followed by its
+share of the pass, so a pass is spread over a day (`scrub-pass=SECONDS`
+says otherwise), by at least a second, and by at least nine times what it
+took. The first waits five minutes after the mount. The scrub's cursor is
+in the pool's tree and goes out with the next commit, so a pass survives
+reboots.
+
+- A bad copy is rewritten from a good one. The end of each pass is logged
+  and counted in `/sys/storage/scrub_*` ([`SYS.md`](SYS.md)).
+- A record with no good copy is damage: a read of it, or a write into part
+  of it, is `EIO` and never bytes. The refusal is logged by path, once while
+  the same range is asked for again and again, and `/sys/storage/damage`
+  lists every damaged record until its file is replaced, truncated or
+  removed, or the record is written whole.
+- A pool whose newest state is damaged mounts at the state before it,
+  read-only, and one whose intent log lost a synced change at its last
+  commit, read-only too: the boot logs `[!!] Persistent storage (read-only: ...)`,
+  `/sys/storage/state` reads `read-only`, and every change is `EROFS`. It is
+  not scrubbed, as a repair is a write, and its layout and boot count are
+  left alone. `goliath2 rollback` on the host makes it writable again.
+
+[`tools/test_scrub_boot.sh`](../tools/test_scrub_boot.sh) damages a disk
+between boots and checks each of these.
+
 ## Open questions (needs-decision cards)
 
 - **`/etc` read-only** (#6767): authd's `adduser` writes `/etc/authd/accounts` at run

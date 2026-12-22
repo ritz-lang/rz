@@ -48,8 +48,8 @@ pub import ritzlib.strview { StrView }
 KLOG_STUB = """\
 import serial { StrView }
 
-pub fn klog(s: StrView) -> i32
-    return 0
+pub fn klog(s: StrView)
+    pass
 
 pub fn klog_cstr(s: *u8) -> i32
     return 0
@@ -70,9 +70,6 @@ pub fn klog_hex_width(n: u64, width: i32) -> i32
     return 0
 
 pub fn klog_hex_prefix(n: u64) -> i32
-    return 0
-
-pub fn klog_uptime_ns() -> u64
     return 0
 """
 
@@ -267,7 +264,7 @@ STUBS = {
     "arch/x86_64/tsc.ritz": TSC_STUB,
     "drivers/rtc.ritz": RTC_STUB,
 }
-REAL = ["fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/persist.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/g2.ritz", "fs/pool_glue.ritz", "fs/root_pool.ritz", "fs/root_seed.ritz", "fs/root_disk.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/crypt_volume.ritz", "fs/space.ritz", "fs/tmp_cap.ritz", "syscall/errno.ritz"]
+REAL = ["boot_options.ritz", "arch/x86_64/cpu_map.ritz", "fs/scrub_pace.ritz", "fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/persist.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/g2.ritz", "fs/pool_glue.ritz", "fs/root_pool.ritz", "fs/root_seed.ritz", "fs/root_disk.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/crypt_volume.ritz", "fs/space.ritz", "fs/tmp_cap.ritz", "syscall/errno.ritz"]
 
 
 # Each scenario is a module whose `run_<name>` is the scenario's program; `t`
@@ -289,8 +286,8 @@ pub fn main(args: Span<StrView>) -> i32
 
 def _build(pkg, scenarios):
     """Build the stub tree, the REAL kernel modules and `scenarios` (module
-    name -> source) as a package depending on goliath and cryptosec (as
-    harland's ritz.toml does): the executable."""
+    name -> source) as a package depending on boot_abi, goliath and
+    cryptosec (as harland's ritz.toml does): the executable."""
     sources = dict(STUBS)
     for rel in REAL:
         sources[rel] = (KERNEL_SRC / rel).read_text()
@@ -306,6 +303,7 @@ version = "0.1.0"
 sources = ["src"]
 
 [dependencies]
+boot_abi = {{ path = "{PROJECTS / 'harland' / 'boot_abi'}" }}
 goliath = {{ path = "{PROJECTS / 'goliath'}" }}
 cryptosec = {{ path = "{PROJECTS / 'cryptosec'}" }}
 
