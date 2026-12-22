@@ -12,13 +12,14 @@ import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
-import lib.api { Attachment, ApiError, Block, Reply, reply_reader, ReplyReader, Role, StopKind, Turn, turn_text, Usage, usage_none }
+import lib.api { Attachment, ApiError, Block, News, Reply, reply_reader, ReplyReader, Role, StopKind, Turn, turn_text, Usage, usage_none }
 import lib.encode { encode_messages, push_json_string, file_block }
 import lib.hooks { Fired, HookPoint, Hooks, hooks_new }
 import lib.permissions { Permissions, permissions_new }
 import lib.plugins { Plugin }
 import lib.prefs { Prefs, prefs_new }
 import lib.plan { PLAN_NOTE }
+import lib.searches { Searches, searches_new }
 import lib.skills { SkillBook, load_skill_tree, skill_book_new }
 import lib.tool_core { need }
 import lib.web { Web }
@@ -370,6 +371,7 @@ pub fn run_user_turn_traced<T: Transport, R: TurnTrace>(
     session.tools.checkpoints.begin(session.turns.len() - 1)
     var stop_active: bool = false
     var iters: i64 = 0
+    var searches: Searches = searches_new()
     loop
         if iters >= session.max_iters
             return Err(LoopError.IterationBound)
@@ -379,7 +381,7 @@ pub fn run_user_turn_traced<T: Transport, R: TurnTrace>(
         if session.needs_compaction()
             compact_with(session, transport, system.as_view(), "auto")?
         let body: String = session.body_with(system.as_view())
-        let reply: Reply = match receive(transport, body.as_view(), trace)
+        let reply: Reply = match receive(transport, body.as_view(), trace, @&searches)
             Ok(r) => r
             Err(e) =>
                 match @e
@@ -460,13 +462,14 @@ fn compact_with<T: Transport>(
 # The summary text of one call.
 fn summary_of<T: Transport>(transport: @&T, body: StrView) -> Result<String, LoopError>
     var quiet: Silent = Silent { seen: 0 }
-    let reply: Reply = receive(transport, body, @&quiet)?
+    var searches: Searches = searches_new()
+    let reply: Reply = receive(transport, body, @&quiet, @&searches)?
     Ok(reply.text())
 
 # Send `body` and read the reply as it arrives, telling `trace` each piece
-# of text as it comes.
+# of text as it comes, and each web search of the turn as it finishes.
 fn receive<T: Transport, R: TurnTrace>(
-    transport: @&T, body: StrView, trace: @&R
+    transport: @&T, body: StrView, trace: @&R, searches: @&Searches
 ) -> Result<Reply, LoopError>
     match transport.send(body)
         Ok(_) => pass
@@ -482,14 +485,29 @@ fn receive<T: Transport, R: TurnTrace>(
         match reader.feed(piece.as_view())
             Ok(_) => pass
             Err(e) => return Err(LoopError.Reply(e))
-        let fresh: String = reader.take_text()
-        if not fresh.is_empty()
-            trace.on_text(fresh.as_view())
+        tell_news(@&reader, trace, searches)
         if trace.interrupted()
             return Err(LoopError.Interrupted)
     match reader.finish()
-        Ok(reply) => Ok(reply)
+        Ok(reply) =>
+            tell_news(@&reader, trace, searches)
+            Ok(reply)
         Err(e) => Err(LoopError.Reply(e))
+
+# Pass on to `trace` what `reader` has that it was not told yet.
+fn tell_news<R: TurnTrace>(reader: @&ReplyReader, trace: @&R, searches: @&Searches)
+    loop
+        let news: News = match reader.next_news()
+            Some(n) => n
+            None => return
+        match news
+            News.Text(text) => trace.on_text(text.as_view())
+            News.Kept(block) =>
+                match searches.take(@block)
+                    Some(search) =>
+                        let name: StrView = ToolKind.WebSearch.name()
+                        trace.on_tool(name, search.detail.as_view(), search.failed)
+                    None => pass
 
 fn overloaded(error: @ApiError) -> bool
     match error

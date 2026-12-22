@@ -8,11 +8,13 @@ import ritzlib.url { Url }
 
 import tempest.load { LoadError, Source }
 
-import lib.api { Block, Reply, parse_reply }
+import lib.api { Block, Reply, Turn, parse_reply }
+import lib.ask { Question }
 import lib.scripted { Scripted, scripted_new }
-import lib.session { Session, run_user_turn, session_new }
+import lib.session { Session, run_user_turn, run_user_turn_traced, session_new }
 import lib.tool_core { ToolOutcome }
 import lib.tools { Registry, ToolKind, registry_new }
+import lib.trace { Approval, TurnTrace }
 import lib.web { WEB_TEXT_MAX, Web }
 
 import test.support.workspace { run }
@@ -199,4 +201,85 @@ fn test_server_tools_have_an_entry_and_keep_their_blocks() -> i32
             assert reply.blocks[2].raw_text().is_none(), "text is read"
         Err(_) =>
             assert false, "the reply parses"
+    0
+
+# One search that worked and one the API refused.
+const REFUSED_SEARCH: StrView = "{\"content\":[{\"type\":\"server_tool_use\",\"id\":\"a\",\"name\":\"web_search\",\"input\":{\"query\":\"first\"}},{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"a\",\"content\":[]},{\"type\":\"server_tool_use\",\"id\":\"b\",\"name\":\"web_search\",\"input\":{\"query\":\"second\"}},{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"b\",\"content\":{\"type\":\"web_search_tool_result_error\",\"error_code\":\"max_uses_exceeded\"}},{\"type\":\"text\",\"text\":\"done\"}],\"stop_reason\":\"end_turn\"}"
+# What PAUSED goes on to: the result of its search, then the answer.
+const RESUMED: StrView = "{\"content\":[{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srvtoolu_2\",\"content\":[]},{\"type\":\"text\",\"text\":\"done\"}],\"stop_reason\":\"end_turn\"}"
+# Text, a search, then more text, as an event stream.
+const SEARCH_EVENTS: StrView = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Looking.\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"s\",\"name\":\"web_search\",\"input\":{}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\":\\\"ritz\\\"}\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"s\",\"content\":[]}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\ndata: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"text_delta\",\"text\":\"Found.\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":3}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"
+
+# What a user watching the turn sees, in order: the text as it arrives and
+# a `[name=detail]` card per tool, `!` marking one that failed.
+struct Seen
+    shown: String
+
+impl TurnTrace for Seen
+    fn on_tool(self: @&Seen, name: StrView, detail: StrView, failed: bool)
+        let mark: StrView = if failed then "!" else ""
+        format_into(@&self.shown, "[{name}={detail}{mark}]")
+
+    fn on_text(self: @&Seen, text: StrView)
+        self.shown.push_str(text)
+
+    fn approve(self: @&Seen, name: StrView, path: StrView) -> Approval
+        Approval.Unasked
+
+    fn ask(self: @&Seen, question: @Question) -> Option<String>
+        None
+
+    fn on_turn(self: @&Seen, turn: @Turn, parent: StrView)
+        pass
+
+    fn interrupted(self: @&Seen) -> bool
+        false
+
+    fn permit(self: @&Seen, name: StrView, input: @Json) -> Option<bool>
+        None
+
+# What is seen of a turn on `transport`.
+[[test_helper]]
+fn seen_of(transport: @&Scripted) -> String
+    var session: Session = session_new("test-model", 32, 4)
+    var seen: Seen = Seen { shown: string_new() }
+    match run_user_turn_traced(@&session, transport, "search", @&seen)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the turn finishes"
+    string_from(seen.shown.as_view())
+
+[[test]]
+fn test_a_search_draws_a_card_with_its_query() -> i32
+    var transport: Scripted = scripted_new()
+    transport.push_reply(SEARCHED)
+    let shown: String = seen_of(@&transport)
+    assert shown.as_view().eq("[web_search=ritz]"), "one card, naming the query"
+    0
+
+[[test]]
+fn test_a_refused_search_is_marked_failed() -> i32
+    var transport: Scripted = scripted_new()
+    transport.push_reply(REFUSED_SEARCH)
+    let shown: String = seen_of(@&transport)
+    assert shown.as_view().eq("[web_search=first][web_search=second!]"), "only the refused one"
+    0
+
+[[test]]
+fn test_a_search_finished_after_a_pause_keeps_its_query() -> i32
+    var transport: Scripted = scripted_new()
+    transport.push_reply(PAUSED)
+    transport.push_reply(RESUMED)
+    let shown: String = seen_of(@&transport)
+    assert shown.as_view().eq("[web_search=q]"), "one card, when the result comes"
+    0
+
+[[test]]
+fn test_a_streamed_search_is_shown_between_the_text_around_it() -> i32
+    for size in [1, 64, 0]
+        var transport: Scripted = scripted_new()
+        transport.set_chunk_size(size)
+        transport.push_reply(SEARCH_EVENTS)
+        let shown: String = seen_of(@&transport)
+        assert shown.as_view().eq("Looking.[web_search=ritz]Found."), "in the order it happened"
     0
