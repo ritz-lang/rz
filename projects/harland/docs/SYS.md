@@ -73,12 +73,19 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/boot/progress` | File | BootProgress | step and total, how far the boot has got: the kernel's stages, one step per service init starts, the session ready |
 | `/sys/boot/version` | File | BootVersion | the kernel's image version line: `Harland <version> (<build id>)` |
 | `/sys/boot/entry_ns` | File | BootEntryNs | CLOCK_MONOTONIC's reading, in ns, when the loader handed over to the kernel |
-| `/sys/storage` | Dir | Dir | the saves of /var and /home to the storage device |
+| `/sys/storage` | Dir | Dir | the saves of /var and /home to the storage device, and its scrub |
 | `/sys/storage/saves` | File | StorageSaves | saves that returned Ok since boot, the mount's own included |
 | `/sys/storage/last_save_ns` | File | StorageLastSaveNs | ns the last of them took, 0 before the first |
 | `/sys/storage/last_save_bytes` | File | StorageLastSaveBytes | pool bytes the last of them made durable: all written since the save before |
 | `/sys/storage/subtrees` | File | StorageSubtrees | `/var /home` with the storage pool mounted, else empty |
-| `/sys/storage/state` | File | StorageState | none, plain (not yet mounted), locked (encrypted, waiting for its key), mounted, or unusable (the mount refused the device) |
+| `/sys/storage/state` | File | StorageState | none, plain (not yet mounted), locked (encrypted, waiting for its key), mounted, read-only (the pool's newest state or its intent log is damaged), or unusable (the mount refused the device) |
+| `/sys/storage/scrub_passes` | File | StorageScrubPasses | scrub passes of the pool that ended since it was mounted |
+| `/sys/storage/scrub_txg` | File | StorageScrubTxg | the pool's newest group when the last of them ended, 0 before the first |
+| `/sys/storage/scrub_blocks` | File | StorageScrubBlocks | blocks it visited, every copy of each counted |
+| `/sys/storage/scrub_repaired` | File | StorageScrubRepaired | bad copies it rewrote from a good one |
+| `/sys/storage/scrub_damaged` | File | StorageScrubDamaged | file records it newly found no good copy of |
+| `/sys/storage/scrub_lost` | File | StorageScrubLost | tree nodes and log blocks it found no good copy of |
+| `/sys/storage/damage` | File | StorageDamage | every damaged record of a file, `<offset> <path>` a line: a read of it is EIO until it is written again |
 | `/sys/vm` | Dir | Dir | the virtual machine host |
 | `/sys/vm/backend` | File | VmBackend | the hardware virtualization guests run on: svm, vmx, or none when the CPU offers neither |
 | `/sys/syscall` | Dir | Dir | one directory per registered syscall, named by its number |
@@ -160,6 +167,15 @@ flushes. A failed save leaves all three as
 they were. Without a storage device they stay 0. Reading `last_save_ns`
 right after a save to `/home` returns is how `test_prism_boot.sh` times a
 save without the noise of the shell around it.
+
+The `scrub_*` files are what the last background scrub pass to end since the
+mount found; all are 0 until one does, a day of use on the default pace
+([`PERSISTENT_TREE.md`](PERSISTENT_TREE.md) §7). A pass counts the steps
+earlier boots took of it. `scrub_damaged` counts the records that pass was
+the first to note; `damage` is all of them, whoever met them first, one
+line each: the byte the record starts at in the file, a space, and the
+path with any control byte as `?`, or `(unlinked inode N)` for a file only
+an open handle still reaches. It is empty when nothing is damaged.
 
 `/sys/vm/backend` names the hardware virtualization the VM host runs its
 guests on, from CPUID at first use (`vm/backend.ritz`): `svm` when the CPU

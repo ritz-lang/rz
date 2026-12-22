@@ -311,8 +311,8 @@ Indium runs this stage before every disk-backed mode (`mode=shell`,
 `prism-v2`'s alias), in `projects/indium/src/init_unlock.ritz`. Init reads
 `/sys/storage/state`. On `locked` it seeds `/bin/fde_unlock` with narrowed
 DISPLAY, INPUT and BLOCK (READ and WRITE) copies and revokes them when it
-exits, checks that the state now reads `mounted`, and only then starts the
-mode. `none`, `plain`, `mounted` and `unusable` start the mode with no
+exits, checks that the state now reads `mounted` or `read-only`, and only then starts the
+mode. `none`, `plain`, `mounted`, `read-only` and `unusable` start the mode with no
 stage: `unusable` is reported only after the mount ran and refused the
 device, never for a locked volume, and the mode runs without persistent
 storage. A state init cannot read halts with a line naming it, since an

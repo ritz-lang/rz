@@ -1040,6 +1040,7 @@ Kernel words (before `--`):
 | `boot-test`, `klog-dump`, `storage-format`, `home-mount`, `smp-user`, ... | every marker file's name, setting the same flag (`kernel/src/boot_options.ritz`'s `FLAG_WORDS`); `home-mount` is kept for older command lines and routes nothing: `/var` and `/home` both persist on every storage disk. It names where a pool from before that holds its one subtree, which the first mount moves under `/home` rather than `/var`; a `make prism` disk from before needs it once (`make prism CMDLINE_prism='home-mount quiet -- mode=prism'`) |
 | `panic-on-request` | a word only, no marker file: the `PanicTest` syscall panics the kernel (`/test/panic_now`, the crash suite of `harland/tools/boot_suite.py`); without it the syscall is `-ENOSYS` |
 | `log-input` | a word only, for tests: the kernel logs the first 64 records of its virtio input devices, key codes included, so what is typed at a passphrase or login prompt is on COM1 |
+| `scrub-pass=SECONDS` | how long a background scrub of the storage pool takes to read all of it, from 1 to 31536000; default a day (harland `docs/PERSISTENT_TREE.md` §7) |
 | `init=PATH` | the program run as PID 1; default `/bin/init` |
 
 A word the kernel does not know is logged, and fails a `boot-test` boot
@@ -1065,9 +1066,9 @@ Init arguments (after `--`), read by indium's `init`:
 Before `mode=shell`, `login`, `prism`, `prism-v2` and `unlock`, init reads
 `/sys/storage/state` and runs the unlock stage when it reads `locked`: it
 runs `/bin/fde_unlock` with DISPLAY, INPUT and BLOCK seeded, revokes all
-three when it exits, and starts the mode once the state reads `mounted`
+three when it exits, and starts the mode once the state reads `mounted` or `read-only`
 (harland `docs/FULL_DISK_ENCRYPTION.md`, "Unlock, and why it comes before
-Prism"). `none`, `plain`, `mounted` and `unusable` (the kernel's mount
+Prism"). `none`, `plain`, `mounted`, `read-only` and `unusable` (the kernel's mount
 refused the disk, so the mode runs without persistent storage) start the
 mode directly. A failed client, no mount or an unreadable state prints
 `[init_unlock] <why>; halting` and powers off before the mode starts.

@@ -17,7 +17,8 @@
 # chain hash, that names it, and queued to be rewritten in place from a
 # copy that does (`PoolDevices.copy_failed`): the next commit's flush
 # writes it. A file record no copy of which verifies is noted in the damage
-# log (damage.ritz), so it is reported by path; a node or log block none of
+# log (damage.ritz), so it is reported by path, while the file still holds
+# it: one only an older state holds is no file's damage. A node or log block none of
 # which verifies is counted lost. A chunk bitmap page that does not load is
 # written again, every page into its other slot, at the next commit; a
 # bitmap that lacks a block the held states reach is given it, read from
@@ -51,7 +52,9 @@ import goliath.reserve { TreeChanges, groups_reserve }
 import goliath.tier { Tier }
 import goliath.zil_block { LOG_OBJECT }
 import goliath.file_data { file_stat }
-import goliath.file_records { FileError, FailedRecord, record_copy_fault, record_lost, lost_why }
+import goliath.file_records {
+    FileError, FailedRecord, extent_of, record_copy_fault, record_lost, lost_why
+}
 import goliath.pool { POOL_TREE, MIRROR_DEVICES }
 import goliath.pool_key { Sealer }
 import goliath.pool_finding { Finding }
@@ -139,6 +142,7 @@ pub struct ScrubStep
     findings: Vec<Finding>      # each fault the step met, as pool_check names it
     damaged: Vec<Damage>        # the records the step noted as damage
     reached: Vec<Reached>       # the blocks the step visited
+    bytes: i64                  # the bytes of those blocks
     totals: ScrubTotals         # of the pass, this step included
     done: bool                  # the pass ended with this step: the next starts another
 
@@ -171,6 +175,7 @@ pub fn scrub_step<D: LabelDevice + NodeStore>(
     match @saved
         Some(s) => totals = s.totals
         None => pass
+    let before: i64 = totals.bytes
     let walked: WalkStep = walk_step<D>(g, @saved, budget, @&totals)
     for i in 0..walked.reached.len()
         count_visit(g.space(), @walked.reached[i], @&totals)
@@ -192,6 +197,7 @@ pub fn scrub_step<D: LabelDevice + NodeStore>(
         findings: walked.findings,
         damaged: damaged,
         reached: walked.reached,
+        bytes: totals.bytes - before,
         totals: totals,
         done: done,
     })
@@ -205,6 +211,7 @@ pub fn scrub_pass<D: LabelDevice + NodeStore>(
     var findings: Vec<Finding> = vec_new<Finding>()
     var damaged: Vec<Damage> = vec_new<Damage>()
     var reached: Vec<Reached> = vec_new<Reached>()
+    var bytes: i64 = 0
     loop
         let step: ScrubStep = scrub_step<D>(g, budget)?
         for f in step.findings
@@ -213,11 +220,13 @@ pub fn scrub_pass<D: LabelDevice + NodeStore>(
             damaged.push(d)
         for r in step.reached
             reached.push(r)
+        bytes += step.bytes
         if step.done
             return Ok(ScrubStep {
                 findings: findings,
                 damaged: damaged,
                 reached: reached,
+                bytes: bytes,
                 totals: step.totals,
                 done: true,
             })
@@ -356,6 +365,8 @@ fn heal_record<D: LabelDevice + NodeStore>(
     let extent: ExtentKey = match extent_key_decode(@key)
         Ok(k) => k
         Err(_) => return Ok(())
+    if not file_holds<D>(g, @extent, edge)?
+        return Ok(())
     let noted: [25]u8 = damage_key(extent.ino, extent.index)
     match g.get(@noted)
         Ok(found) =>
@@ -372,6 +383,21 @@ fn heal_record<D: LabelDevice + NodeStore>(
             damaged.push(lost)
             totals.damaged += 1
             Ok(())
+        Err(why) => Err(ScrubError.File(why))
+
+# True when record `extent.index` of the file is still the one `edge`
+# names: a write, a truncate or an unlink since the state that names it may
+# have replaced or dropped it.
+fn file_holds<D: LabelDevice + NodeStore>(
+    g: @&Groups<PoolDevices<D>, PoolSpace>,
+    extent: @ExtentKey,
+    edge: @Edge,
+) -> Result<bool, ScrubError>
+    match extent_of(g, extent.ino, extent.index)
+        Ok(found) =>
+            match found
+                Some(now) => Ok(now.hint.at.block == edge.hint.at.block)
+                None => Ok(false)
         Err(why) => Err(ScrubError.File(why))
 
 # Reserve the nodes one more tree item dirties, the cursor or a damage

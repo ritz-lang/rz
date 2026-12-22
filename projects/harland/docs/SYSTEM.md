@@ -344,6 +344,11 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
   - closing an `O_SYNC` file is a durable commit;
   - power-off and reboot save;
   - a save writes only what changed.
+- **Scrub:** the same tick steps a background scrub that reads every copy
+  the pool holds, a pass a day (`scrub-pass=SECONDS`), and rewrites a bad
+  one from a good one. A file record with no good copy reads `EIO`, is
+  logged by path and listed in `/sys/storage/damage`
+  ([`PERSISTENT_TREE.md`](PERSISTENT_TREE.md) §7).
 - **Encryption:** a full-disk-encryption layer
   ([`FULL_DISK_ENCRYPTION.md`](FULL_DISK_ENCRYPTION.md),
   `crypt_block.ritz`, `BlockKeyInstall`) is implemented and self-tested.
@@ -354,7 +359,8 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
   so it is never taken for a foreign disk or formatted). An encrypted volume
   logs `[..] Persistent storage (encrypted; waiting for the volume key)` and mounts once `BlockKeyInstall` has the key; any other
   disk mounts at boot. `/sys/storage/state` reads `none`, `plain`,
-  `locked`, `mounted` or `unusable`.
+  `locked`, `mounted`, `read-only` (the pool's newest state or its intent
+  log is damaged) or `unusable`.
 - **The initramfs** is a USTAR archive, committed into the runtime tree at
   boot ([`K/fs/initramfs.ritz`](../kernel/src/fs/initramfs.ritz),
   [`../tools/mkinitramfs.py`](../tools/mkinitramfs.py)).
