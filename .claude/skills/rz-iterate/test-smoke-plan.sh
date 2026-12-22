@@ -13,9 +13,9 @@ has() { grep -qE "$2" <<<"$1" && ok "$3" || { bad "$3"; echo "$1" | sed 's/^/   
 
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 R="$T/repo"; git init -q -b main "$R"; cd "$R" || exit 1
-# The rz package, which every real tree has; the planner drops a
-# pkg: whose directory the tip lacks, pkg:rz included.
-mkdir -p projects/rz; echo x > projects/rz/.keep
+# The rz and wx packages, which every real tree has; the planner drops a
+# pkg: whose directory the tip lacks, theirs included.
+mkdir -p projects/{rz,wx}; echo x | tee projects/{rz,wx}/.keep >/dev/null
 echo x > README.md; git add .; git commit -qm init
 # change <path>...: one commit touching each path; prints its SHA.
 change() {
@@ -47,6 +47,8 @@ change projects/nexus/src/n.ritz >/dev/null;    eq "$(targets)" "smoke tools-rat
 # own test builds the image, which bootstraps the compilers inside it.
 change projects/builder/Dockerfile >/dev/null;  eq "$(targets)" "smoke tools-ratchets builder" "the builder image runs its own image test, not a package build"
 has "$(bash "$SP" plan)" "^builder	bash projects/builder/test.sh$" "the builder target runs projects/builder/test.sh"
+# projects/rosetta (the Wine fork's patches) has no ritz.toml either; wx builds it.
+change projects/rosetta/patches/p.patch >/dev/null; eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap pkg:wx" "the Wine fork runs wx's build and tests, not its own"
 change .claude/skills/rz-iterate/train.sh >/dev/null
 eq "$(targets)" "smoke tools-ratchets tools-unit skill:rz-iterate" "a skill runs its own tests and tools-unit"
 # tools/test_provision_room.py and test_smoke.py assert

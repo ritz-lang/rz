@@ -4,8 +4,9 @@ A complete systems programming ecosystem built from scratch in the **Ritz langua
 
 `./rz list` is the authoritative project list — it reads `rz.toml`'s
 members.
-`projects/ritzlib` (a symlink into `projects/ritz/ritzlib`) and
-`projects/larb` (documentation only) are deliberately excluded.
+`projects/ritzlib` (a symlink into `projects/ritz/ritzlib`),
+`projects/larb` (documentation only) and `projects/rosetta` (patches to Wine)
+are deliberately excluded.
 
 Counts and status below are measured, with the date. Where a number would go
 stale, the command to regenerate it is given instead.
@@ -53,7 +54,8 @@ stale, the command to regenerate it is given instead.
 | **authd** | Harland's account service: account store, Argon2id password hashes, `adduser`/`passwd`, which user owns a job (`harland/docs/USERS.md`) |
 | **harland** | Microkernel OS — UEFI boot, 4-level paging, SMP scheduler, L4-style IPC |
 | **indium** | Harland distribution — init, userspace utilities (incl. `cat`, formerly ritzutils), bootable ISO/UEFI images |
-| **wx** | Windows personality: `ntk`, a guest kernel in Ritz, the host program that runs it in a VM (`harland/libvm`), and the pinned Wine fork whose syscall table it shares |
+| **wx** | Windows personality: `ntk`, a guest kernel in Ritz, the host program that runs it in a VM (`harland/libvm`), and the build of Wine's Windows-side DLLs from `rosetta` |
+| **rosetta** | The Wine fork wx runs: our patches on a pinned upstream commit, fetched when built (not a build target) |
 | **prism** | Display server & compositor; currently ships two Harland-target demo binaries, not a server |
 | **venus** | Vulkan over virtio-gpu: the Venus command encoder and reply decoders, the Vulkan types and the ring bring-up Prism and wx share |
 | **angelo** | Font rendering library — TrueType/OpenType parsing and glyph rasterization |

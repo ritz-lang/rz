@@ -67,6 +67,8 @@
 #   projects/builder/**                  builder (projects/builder/test.sh:
 #                                        the image build and its in-container
 #                                        checks; no ritz.toml)
+#   projects/rosetta/**                  ritz1-bootstrap pkg:wx (the Wine
+#                                        fork wx builds; no ritz.toml)
 #   projects/harland/**                  unit as well as the package rule
 #                                        below (train 0000283f went red
 #                                        after a car changed
@@ -333,6 +335,7 @@ targets_of() {
         projects/ritz/scripts/*)  echo harness-selftest ;;
         projects/ritz/*)          echo unit; echo tools-unit ;;
         projects/builder/*)       echo builder ;;
+        projects/rosetta/*)       echo ritz1-bootstrap; echo pkg:wx ;;
         projects/*/*)             rest="${p#projects/}"
                                   ! grep -qxF -- "projects/${rest%%/*}" <<<"$ON_HOLD" || return 0
                                   echo ritz1-bootstrap
