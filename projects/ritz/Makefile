@@ -168,7 +168,7 @@ TOOLS_RATCHETS_OUT = tools/test_ritz1_incremental_deps.py
 # repo-wide siblings of test_no_merge_or_editor_leftovers_tracked in
 # test_project_root_hygiene.py (they share its one `git ls-files -s` walk),
 # the convenience-link sibling of the [[bin]] guard above, six more
-# repo-wide content/manifest checks and the old-rz-name guard.  All 20 nodes together: well under 5 s
+# repo-wide content/manifest checks and the old-rz-name guard.  All nodes together: well under 5 s
 # on one worker.
 TOOLS_RATCHETS_NODES = tools/test_project_root_hygiene.py::test_no_merge_or_editor_leftovers_tracked \
 	tools/test_project_root_hygiene.py::test_no_elf_tracked_in_repo \
@@ -180,6 +180,7 @@ TOOLS_RATCHETS_NODES = tools/test_project_root_hygiene.py::test_no_merge_or_edit
 	tools/test_check_liveness.py::test_real_tree_is_live \
 	tools/test_bin_links_ignored.py::test_every_bin_link_is_ignored \
 	tools/test_valet_http_tmp_paths.py::test_no_fixed_tmp_path_in_tests \
+	tools/test_gate_tmpdirs.py::test_package_tool_scripts_name_no_fixed_host_tmp \
 	tools/test_convenience_links_ignored.py::test_every_convenience_link_is_ignored \
 	tools/test_legacy_printers_deleted.py::test_no_workspace_code_uses_a_legacy_printer \
 	tools/test_package_syscall_numbers.py::test_no_package_redeclares_syscall_numbers_beside_ritzlib_sys \

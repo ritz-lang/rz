@@ -134,17 +134,17 @@
 # train-precheck`, which adds suite-count, below).  tools-unit and unit together subsume it
 # (tools/ and all of ritz0): a diff that plans both runs only those; either
 # alone does not.  So every plan holds tools-ratchets or tools-unit, and both
-# run the tree guards, 19 node ids
+# run the tree guards
 # (projects/ritz/Makefile's TOOLS_RATCHETS_NODES): tracked *.orig/*.rej/*.old
 # leftovers and the rest of test_project_root_hygiene.py's repo-wide checks
 # (tracked ELF/IR, a symlink into a build dir), ritz0/ritzlib orphans
 # (test_check_liveness.py::test_real_tree_is_live), every [[bin]] and
-# convenience link git-ignored, no fixed /tmp path in a test, and the
+# convenience link git-ignored, no fixed /tmp path in a test or a package's tools/*.sh, and the
 # manifest/syscall/stray-tests/repo-cleanup/account-name checks.  A car that
 # tracked ritz1/src/monomorph.ritz.orig ran a ritz1-only smoke with no
 # tools-unit, and the train gate was first to see it; a projects/buddhafinger
 # car hit the same gap on the bin-link and /tmp-path guards: a package-only
-# diff plans tools-ratchets, not tools-unit.  All 19 together are well under 5 s
+# diff plans tools-ratchets, not tools-unit.  All together are well under 5 s
 # of work in tools-ratchets' faster half.
 #
 # suite-count, every diff that plans unit: `make suite-count`,

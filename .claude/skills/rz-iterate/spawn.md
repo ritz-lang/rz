@@ -73,7 +73,7 @@ carries the same briefing after its verb line.
 ## #<id> <title>
 AGAST #<id> is the spec. Room+branch ritz-task-<id>, worktree ~/dev/ritz-lang/rz-task-<id>, claim <claim name>, callback rz.
 Base: `git fetch origin rz-train/<tail12> && git reset --hard FETCH_HEAD`; stay on it.
-Rules: read .claude/skills/rz-iterate/ROOM.md first and follow it.
+Rules: read .claude/skills/rz-iterate/ROOM.md first and follow it. `/tmp` is shared: write to `$TMPDIR` or `/tmp/r<id>-*`.
 <optional: at most 3 lines of task notes>
 Host <host>, spot, deadline <HH:MM>Z
 ```
