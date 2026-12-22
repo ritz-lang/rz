@@ -17,8 +17,7 @@
 
 import boot_stage { boot_stage_apply }
 import klog { klog, klog_dec }
-import io { halt_loop, disable_interrupts, enable_interrupts, interrupts_enabled, sti_hlt }
-import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import io { halt_loop, disable_interrupts, enable_interrupts, interrupts_enabled }
 import serial { StrView, serial_flush }
 import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page, pmm_free_low_water }
 import mm.vmm { PTE_USER, phys_to_virt, vmm_map_page, vmm_create_user_pml4, vmm_switch_pml4, vmm_get_current_pml4, vmm_free_pml4, vmm_load_kernel_pml4 }
@@ -48,8 +47,8 @@ import loader.image { ElfStatus }
 import loader.elf { USER_IMAGE_BASE, ElfLoadResult, elf_load }
 import syscall.errno { Errno, errno_result }
 import syscall.runtime.memory { USER_STACK_TOP, alloc_user_stack }
-import syscall.runtime.net { NETD_RESTARTS, net_service_exited, net_service_death, net_restart_backoff_ms }
-import net.ring1 { Respawn, net_netd_respawn, net_device_owner_exited }
+import syscall.runtime.net { net_service_exited }
+import net.ring1 { net_device_owner_exited }
 import syscall.runtime.queue { queue_target_exited }
 import syscall.runtime.vf { vf_target_exited }
 import syscall.runtime.argv {
@@ -63,7 +62,7 @@ import proc.table {
     proc_set_image_bias, proc_image_bias,
     proc_at, proc_is_init, proc_new_child, proc_start, proc_abort_child,
     proc_block, proc_exit_current, proc_child_status, proc_wait,
-    proc_mark_exit, proc_reap_status_current, proc_runnable_on,
+    proc_mark_exit, proc_reap_status_current,
     proc_set_home, proc_slot_of, proc_state, proc_set_name, proc_set_cmdline, PROC_NEW,
     PROC_BSP_CPU, MarkError, proc_reap_pending, proc_runnable_homed, proc_job, proc_set_job
 }
@@ -343,8 +342,7 @@ fn spawn_child_begin(parent_pid: u64, kind: ChildCaps, stdio: Option<SpawnStdio>
     # Its stdin, stdout and stderr: a process's spawn gives the parent's
     # own, or the parent fds spawn_io named; a pipe end is shared, so its EOF
     # waits for both. A kernel spawn gives nothing: the running process is
-    # whoever the kernel happens to run on (netd's respawn runs in the dying
-    # netd's exit, its fds already released), so the child keeps the
+    # whoever the kernel happens to run on, so the child keeps the
     # console fds its new table starts with.
     match stdio
         Some(map) =>
@@ -706,8 +704,8 @@ fn sys_exit_impl(code: i32) -> i64
         # back, its DMA runs out of the domain (quarantined unless both
         # confirmed), the link snapshot gone. While the capability table
         # still names it the IRQ owner, and before the retire below posts
-        # DRIVER_GONE. Under D9 that process is netd, and this is
-        # the NIC reset its restart below waits on.
+        # DRIVER_GONE. Under D9 that process is netd, and this is the
+        # NIC reset the next DeviceAssign waits on.
         driver_quiesce(me.pid as u32, my_pml4)
 
         # Close the fds it left open (flushing their writes) and free its
@@ -736,8 +734,7 @@ fn sys_exit_impl(code: i32) -> i64
         sysfs_service_exited(me.pid as u32)
         # The ring-2 service's death invalidates its address snapshot
         # (RING2_NET.md "Address publication"): NetAddr is NoDev.
-        let was_service: bool = net_service_exited(me.pid as u32)
-        if was_service
+        if net_service_exited(me.pid as u32)
             netd_died(me.pid, code)
 
         # A /var change it made may be owed a save: made here if the
@@ -768,15 +765,8 @@ fn sys_exit_impl(code: i32) -> i64
         # next DeviceAssign.
         net_device_owner_exited(me.pid)
         # It runs on the kernel's page table from now on: a switch back to it
-        # (netd's restart yields through its backoff) must not load
-        # the freed one.
+        # must not load the freed one.
         (*me).pml4 = g_kernel_pml4
-
-        # The dead service's restart: the backoff and the
-        # replacement's spawn run here, in its last kernel context, with
-        # nothing of it left but its slot.
-        if was_service
-            netd_restart()
 
         disable_interrupts()
         proc_exit_current(code as i64)
@@ -830,21 +820,8 @@ fn sys_exit_impl(code: i32) -> i64
     halt_loop()
     return 0
 
-# ============================================================================
-# netd's restart (harland docs/RING2_NET.md "Service
-# binary and respawn", "Drivers inside netd (D9)")
-# ============================================================================
-#
-# The kernel has no threads of its own, so the restart runs in the dead
-# service's sys_exit_impl, after driver_quiesce has reset its NIC and its
-# handles, mappings and page table are gone (its exchanges retired, NetAddr
-# NoDev) and before its slot is: it waits out the backoff, and
-# net/ring1.ritz net_netd_respawn spawns /bin/netd as its own child
-# (detached: nobody reaps it) with the device grants and new link and
-# address pages, before it first runs, if the NIC's quiesces left it fit.
-# The fourth death starts nothing.
-
-# The log line of the service's death.
+# The log line of the service's death. Nothing here restarts it: svcd does
+# (docs/SUPERVISOR.md).
 fn netd_died(pid: u64, code: i32)
     klog("[net] netd pid ")
     klog_dec(pid as i64)
@@ -855,57 +832,6 @@ fn netd_died(pid: u64, code: i32)
     else
         klog_dec(code as i64)
     klog("): NetAddr NoDev, its NIC reset and its attachments retired\n")
-
-# Wait `ms` in the kernel, letting every other process run: the dying
-# context is never preempted, so it yields, and sleeps to the next tick
-# when nothing else is runnable. Leaves IF=1.
-fn netd_backoff(ms: u64)
-    let deadline: u64 = deadline_after_us(ms * 1000)
-    enable_interrupts()
-    while not deadline_passed(deadline)
-        sched_yield()
-        if proc_runnable_on(PROC_BSP_CPU) < 2
-            sti_hlt()
-
-fn netd_not_restarted(why: StrView)
-    klog("[net] netd not restarted: ")
-    klog(why)
-    klog("\n")
-
-# The registered service just died, as the running process: restart it
-# within the budget. Logs "[net] netd restart N of 3 in MS ms" before the
-# backoff and "[net] netd restart N: pid P" once the replacement is set up;
-# or "[net] netd restart budget spent: NetAddr stays NoDev until reboot" for
-# the death past the budget, or "[net] netd not restarted: why".
-fn netd_restart()
-    let n: u32 = net_service_death()
-    if n == 0
-        # Not armed: the handoff never completed.
-        return
-    let ms: u64 = match net_restart_backoff_ms(n)
-        Some(b) => b
-        None =>
-            klog("[net] netd restart budget spent: NetAddr stays NoDev until reboot\n")
-            return
-    klog("[net] netd restart ")
-    klog_dec(n as i64)
-    klog(" of ")
-    klog_dec(NETD_RESTARTS as i64)
-    klog(" in ")
-    klog_dec(ms as i64)
-    klog(" ms\n")
-    netd_backoff(ms)
-    match net_netd_respawn()
-        Respawn.Started(pid) =>
-            klog("[net] netd restart ")
-            klog_dec(n as i64)
-            klog(": pid ")
-            klog_dec(pid as i64)
-            klog("\n")
-        Respawn.Unfit => netd_not_restarted("the NIC's reset was not confirmed or its DMA was quarantined: networking stays down until reboot")
-        Respawn.Spawn => netd_not_restarted("/bin/netd was not spawned")
-        Respawn.Grants => netd_not_restarted("its device grants or link page were not made")
-        Respawn.Page => netd_not_restarted("its address page was not made")
 
 # Terminate the running process with `status`, as if it had called
 # exit(status): its parent's wait sees it, or init's exit powers off. The

@@ -119,8 +119,8 @@ Each value ends in one newline; an empty listing is zero bytes. The
 formatter is host-tested (`system/test/test_netsvc.ritz`); the
 kernel-to-service path is the vtd-shell boot, which reads `rx_packets`,
 pings the gateway, reads it again and expects it to have grown
-(`tools/shell_session.py`), and the `\harland\netd-restart` boot's NoDev
-check.
+(`tools/shell_session.py`), and the read that
+must fail once netd is gone (`tools/test_netd_crash_boot.sh`).
 
 ## How the real VFS extends this
 

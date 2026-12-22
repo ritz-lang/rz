@@ -8,7 +8,8 @@
 #
 # libnet.blocking's net_attach must have attached the process before a
 # stream is opened. Every call is non-blocking, so each wait here has a deadline: a peer that
-# stops answering fails the connection instead of hanging the terminal.
+# stops answering fails the connection instead of hanging the terminal. A
+# netd that exits fails it at once.
 
 import ritzlib.errno { Errno, errno_from_raw }
 import ritzlib.gvec { Vec }
@@ -19,9 +20,8 @@ import ritzlib.span { Span, span_of_bytes }
 import ritzlib.timedread { wait_readable }
 import ritzlib.timer { now_millis }
 
-import libnet.blocking { g_exchange, g_net_session }
+import libnet.blocking { ParkFor, check_service, g_exchange, park_exchange, wake_netd }
 import libnet.error { ERRNO_NODEV, ERRNO_NFILE, ERRNO_UNREACHABLE, NetError }
-import libnet.session { Session }
 import libnet.tcp { TcpStream }
 
 import ssh.socket { SocketStream, Wake }
@@ -47,10 +47,6 @@ fn net_errno(error: NetError) -> Errno
         ServiceGone => errno_from_raw(ERRNO_NODEV)
         Io => Errno.Io
 
-# Wake netd for the requests published so far.
-fn wake(session: @Session)
-    session.wake(g_exchange.take_published())
-
 # How long to park for, or None once `deadline` has passed.
 fn park_slice(deadline: i64) -> Option<u64>
     let left: i64 = deadline - now_millis()
@@ -61,22 +57,25 @@ fn park_slice(deadline: i64) -> Option<u64>
     else
         Some(PARK_MS as u64)
 
-# Park until netd answers or `deadline` passes (a millisecond clock).
-fn wait_for_event(session: @Session, deadline: i64) -> bool
-    match park_slice(deadline)
-        Some(ms) =>
-            session.park(ms)
-            true
-        None => false
+# Park for `what`, at most `ms`. Err when netd is gone.
+fn park(what: ParkFor, ms: u64) -> Result<(), Errno>
+    match park_exchange(ms, what)
+        Ok(_) => Ok(())
+        Err(error) => Err(net_errno(error))
 
-# Park until netd answers, a read of stdin would not block, or `deadline`
-# passes.
-fn wait_for_event_or_stdin(session: @Session, deadline: i64) -> bool
+# Err when netd exited while the client was elsewhere, at a password prompt
+# for one: the stream's rings may be unmapped by now.
+fn check() -> Result<(), Errno>
+    match check_service()
+        Ok(_) => Ok(())
+        Err(error) => Err(net_errno(error))
+
+# park until `deadline` (a millisecond clock): Err(TimedOut) once it has
+# passed.
+fn wait_until(what: ParkFor, deadline: i64) -> Result<(), Errno>
     match park_slice(deadline)
-        Some(ms) =>
-            session.park_or_stdin(ms)
-            true
-        None => false
+        Some(ms) => park(what, ms)
+        None => Err(Errno.TimedOut)
 
 # Whether typed input waits on stdin; a stdin that cannot be polled has
 # none.
@@ -84,14 +83,6 @@ fn stdin_waiting() -> bool
     match wait_readable(@fd_stdin(), 0)
         Ok(ready) => ready
         Err(_) => false
-
-# Park until the request ring drains or `deadline` passes.
-fn wait_for_writer(session: @Session, deadline: i64) -> bool
-    match park_slice(deadline)
-        Some(ms) =>
-            session.park_writer(ms)
-            true
-        None => false
 
 # What one read from the stream produced.
 enum StreamRead
@@ -116,24 +107,26 @@ fn read_step(stream: @&TcpStream, chunk: [u8], want: i64) -> StreamRead
 # A connected TCP stream on the process's exchange, or the failure. The
 # connect handshake is retried until it completes or the deadline passes.
 pub fn connect(addr: SocketAddr) -> Result<HarlandSocket, Errno>
-    let session: @Session = @g_net_session
+    check()?
     let deadline: i64 = now_millis() + IO_TIMEOUT_MS
     loop
         match TcpStream.connect(@&g_exchange, addr)
             Ok(step) =>
                 match step
-                    Some(stream) => return Ok(HarlandSocket { stream: stream, session: *session })
+                    Some(stream) => return Ok(HarlandSocket { stream: stream })
                     None => pass
             Err(error) => return Err(net_errno(error))
-        wake(session)
-        if not wait_for_event(session, deadline)
-            return Err(Errno.TimedOut)
+        wake_netd()
+        wait_until(ParkFor.Events, deadline)?
 
-# A libnet TCP stream viewed as the driver's socket. `session` is the netd
-# exchange the stream belongs to, woken and parked on.
+# A libnet TCP stream viewed as the driver's socket.
 pub struct HarlandSocket
     stream: TcpStream
-    session: Session
+
+# The stream's own drop publishes a close, so netd's exit is heard first.
+impl Drop for HarlandSocket
+    fn drop(self: @&HarlandSocket)
+        let _ = check()
 
 impl HarlandSocket
     # Read what the stream has, parking until `deadline` (a millisecond
@@ -143,6 +136,8 @@ impl HarlandSocket
                   deadline: i64, watch: Wake) -> Result<i64, Errno>
         if max <= 0
             return Ok(0)
+        # Gone or not, the bytes the stream already holds are read first.
+        let _ = check()
         let want: i64 = if max < READ_CHUNK then max else READ_CHUNK
         var chunk: [READ_CHUNK]u8
         let chunk_span: [u8] = span_of_bytes<[READ_CHUNK]u8>(@&chunk)
@@ -154,13 +149,15 @@ impl HarlandSocket
                 StreamRead.End => return Ok(0)
                 StreamRead.Pending => pass
                 StreamRead.Failed(error) => return Err(error)
-            wake(@self.session)
+            wake_netd()
+            let ms: u64 = match park_slice(deadline)
+                Some(slice) => slice
+                None => return Err(Errno.Again)
             match watch
-                Wake.SocketOnly =>
-                    if not wait_for_event(@self.session, deadline)
-                        return Err(Errno.Again)
+                Wake.SocketOnly => park(ParkFor.Events, ms)?
                 Wake.SocketOrKeyboard =>
-                    if not wait_for_event_or_stdin(@self.session, deadline) or stdin_waiting()
+                    park(ParkFor.EventsOrStdin, ms)?
+                    if stdin_waiting()
                         return Err(Errno.Again)
 
 impl SocketStream for HarlandSocket
@@ -172,16 +169,17 @@ impl SocketStream for HarlandSocket
         self.recv_until(buf, max, now_millis() + wait_ms as i64, watch)
 
     fn send_all(self: @&HarlandSocket, data: Span<u8>) -> Result<i64, Errno>
+        check()?
         var sent: i64 = 0
         let deadline: i64 = now_millis() + IO_TIMEOUT_MS
         while sent < data.len
             match self.stream.write_all(data[sent..data.len])
                 Ok(n) =>
                     sent += n
-                    wake(@self.session)
+                    wake_netd()
                     # A zero means the request ring is full; wait for it.
-                    if n == 0 and not wait_for_writer(@self.session, deadline)
-                        return Err(Errno.TimedOut)
+                    if n == 0
+                        wait_until(ParkFor.RingSpace, deadline)?
                 Err(error) => return Err(net_errno(error))
         Ok(sent)
 

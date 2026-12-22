@@ -14,6 +14,10 @@
 # The host key is made on the first start and kept at
 # /var/lib/sshd/ssh_host_ed25519_key, which persists where /var does.
 #
+# When netd exits, every connection goes with it: sshd drops them, attaches
+# to the netd that replaces it and listens again, without svcd counting a
+# crash of its own.
+#
 # Every line it prints starts `sshd:`; the boot test reads them.
 
 import ritzlib.errno { Errno }
@@ -28,9 +32,8 @@ import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_millis }
 
-import libnet.blocking { g_exchange, g_net_session, net_attach }
+import libnet.blocking { ParkFor, g_exchange, net_attach, park_exchange, reconnect, wake_netd }
 import libnet.error { NetError }
-import libnet.session { Session }
 import libnet.tcp { TcpListener, TcpStream }
 
 import cryptosec.crypto_error { CryptoError }
@@ -64,8 +67,7 @@ const LOGIN_GRACE_MS: i64 = 30_000
 # logging in (sshd_startups.ritz).
 const MAX_CONNECTIONS: i64 = 8
 # A park lasts at most this long, so a session's output is forwarded within
-# it; every network event ends it sooner. sshd serves no inbox clients, so
-# what a park returns needs no answer.
+# it; every network event ends it sooner.
 const PARK_MS: u64 = 20
 const READ_CHUNK: i64 = 16384
 # The program's output is read only while less than this waits for the
@@ -98,14 +100,26 @@ pub fn main(args: Span<StrView>) -> i32
         Err(_) =>
             print("sshd: no network service\n")
             return EXIT_NO_NET
-    let net: Session = g_net_session
-    let listener: TcpListener = match listen(@net, port)
-        Ok(l) => l
-        Err(e) =>
-            print("sshd: cannot listen on port {port}: {e.message()}\n")
-            return EXIT_NO_NET
-    print("sshd: listening on port {port}\n")
     var throttle: Throttle = throttle_new()
+    loop
+        let why: NetError = serve_port(port, key_text.as_view(), @&throttle)
+        print("sshd: stopped listening on port {port}: {why.message()}\n")
+        match why
+            ServiceGone => pass
+            _ => return EXIT_NO_NET
+        match reconnect()
+            Ok(_) => pass
+            Err(_) =>
+                print("sshd: no network service\n")
+                return EXIT_NO_NET
+
+# Listen on `port` and serve its connections until the listener fails: why
+# it did. Every connection is closed by then.
+fn serve_port(port: u16, key_text: StrView, throttle: @&Throttle) -> NetError
+    let listener: TcpListener = match listen(port)
+        Ok(l) => l
+        Err(e) => return e
+    print("sshd: listening on port {port}\n")
     var slots: Vec<Slot> = vec_new<Slot>()
     var chunk: [READ_CHUNK]u8
     let buf: [u8] = span_of_bytes<[READ_CHUNK]u8>(@&chunk)
@@ -116,14 +130,12 @@ pub fn main(args: Span<StrView>) -> i32
                 Ok(found) =>
                     match found
                         Some(stream) =>
-                            admit(@&slots, stream, key_text.as_view(), @throttle)
+                            admit(@&slots, stream, key_text, throttle)
                             moved = true
                         None => pass
-                Err(e) =>
-                    print("sshd: the listener failed: {e.message()}\n")
-                    return EXIT_NO_NET
+                Err(e) => return e
         for i in 0..slots.len()
-            if slots[i].step(buf, @&throttle)
+            if slots[i].step(buf, throttle)
                 moved = true
         var i: i64 = slots.len()
         while i > 0
@@ -131,9 +143,11 @@ pub fn main(args: Span<StrView>) -> i32
             if slots[i].done
                 slots[i].conn.finish()
                 slots.remove_at(i)
-        wake(@net)
+        wake_netd()
         if not moved
-            let _ = net.park(PARK_MS)
+            match park_exchange(PARK_MS, ParkFor.Events)
+                Ok(_) => pass
+                Err(e) => return e
 
 # `-p PORT` or nothing; None for anything else.
 fn port_of(args: Span<StrView>) -> Option<u16>
@@ -188,17 +202,14 @@ fn log_fingerprint(key: @Ed25519Key)
         Ok(line) => print("sshd: host key {line.as_view()}\n")
         Err(_) => pass
 
-fn wake(net: @Session)
-    net.wake(g_exchange.take_published())
-
-fn listen(net: @Session, port: u16) -> Result<TcpListener, NetError>
+fn listen(port: u16) -> Result<TcpListener, NetError>
     let any: SocketAddr = SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([0, 0, 0, 0])), port)
     loop
         match TcpListener.bind(@&g_exchange, any)?
             Some(l) => return Ok(l)
             None => pass
-        wake(net)
-        let _ = net.park(PARK_MS)
+        wake_netd()
+        park_exchange(PARK_MS, ParkFor.Events)?
 
 # One connection's state beside the protocol: the login, the program it
 # runs and what is still to be sent.

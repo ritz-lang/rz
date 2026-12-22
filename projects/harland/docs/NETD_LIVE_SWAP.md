@@ -13,11 +13,10 @@ protocol), which today says netd "drops state, `stop-start`" (§8). netd runs un
   the neighbour caches and the DHCP lease.
 - **svcd starts and restarts netd** from its manifest, and each new netd
   takes the NIC with `DeviceAssign`, starts with empty state and resets
-  it. (A boot without svcd keeps the kernel's netd and its three restarts,
-  `kernel/src/net/ring1.ritz`.)
+  it. The kernel starts the first netd of a boot and restarts none.
 - **App exchanges die with netd.** The kernel retires every exchange, and a new
-  netd does not resume them (RING2_NET.md:600). libnet does not handle
-  `PEER_CLOSE` at all, so an app parked on a dead exchange hangs (X1).
+  netd does not resume them. An app parked on one hears it and reconnects
+  (section 5).
 
 ## 2. The idea: serialize the running netd, deserialize it into the new one
 
@@ -247,11 +246,27 @@ its stream, with `/test/netd_strict`, whose field is required, refused.
 ## 5. Crashes (W7)
 
 There is no shared state for a successor to adopt after a crash, so a crash
-drops connections: svcd restarts netd clean with backoff, the NIC is reset and
-quarantined as for any new owner, and apps get `PEER_CLOSE` and reconnect
-(X1). This replaces the kernel's "three restarts, then the stack is gone"
-budget for netd. A periodic checkpoint a successor could restore is possible
-later and not planned.
+drops connections. What happens instead:
+
+- **svcd restarts netd clean**, after 250 ms and twice as long each time, up
+  to 8 s. The sixth crash in ten minutes is the last: svcd logs `netd failed:
+  too many crashes in ten minutes` and starts nothing until `svc restart
+  netd`. This is the only restart policy; the kernel has none.
+- **The NIC is reset** by the dead netd's exit, and goes to the next only as to
+  any new owner: the reset read back, no DMA run quarantined.
+- **An app hears it once.** The kernel posts `PEER_CLOSE` or `DRIVER_GONE` on
+  its exchange and unmaps the rings a second later. libnet's parks
+  (`park_exchange`, `wait_data`, `wait_space`) retire the exchange on that
+  post, so every later call answers `ServiceGone` and reads no ring. The app
+  drops its streams and calls `reconnect`, which waits for the next netd's
+  lease.
+- **What each client does:** `rperf` runs a whole new stream (a latency run
+  ends); `ssh` prints `ssh: the connection was lost` and exits 255; `sshd`,
+  valet and resolvd attach to the new netd and serve again; `ping` prints its
+  summary and exits.
+
+`tools/test_netd_crash_boot.sh` is the gate. A periodic checkpoint a successor
+could restore is possible later and not planned.
 
 ## 6. Testing on the host first
 

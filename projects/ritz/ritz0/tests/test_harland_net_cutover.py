@@ -185,7 +185,7 @@ def test_the_link_page_is_netds_first_mapping_and_holds_the_record():
               "CAP_TYPE_MMIO", "driver_boot_at(phys_to_virt(shm_page(link_obj, 0)))")
     assert "boot.magic = DRIVER_BOOT_MAGIC" in body
     assert "i < DRIVER_BOOT_WINDOWS" in body
-    # A restart's record names no frame object.
+    # A later owner's record names no frame object.
     assert "var frame: u64 = 0" in body
 
 
