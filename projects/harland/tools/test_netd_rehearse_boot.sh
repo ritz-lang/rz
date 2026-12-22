@@ -16,10 +16,12 @@
 #   - swap netd to /bin/netd, rehearsed but unsigned: refused for its
 #     signature;
 #   - swap netd to /test/netd_tampered, /bin/netd's bytes with a signature
-#     made for netd_bad_tcb's: refused, the binary is not the one signed.
+#     made for netd_bad_tcb's: refused, the binary is not the one signed;
+#   - swap netd to /test/netd_signed with a freeze limit of 0 ms, which no
+#     Freeze can meet: it fails with nothing frozen.
 #
-# The held connection still echoes afterwards: the rehearsals and refusals
-# left the live netd alone. Last, a swap to /test/netd_signed, /bin/netd's
+# The held connection still echoes afterwards: the rehearsals, the refusals
+# and the missed deadline left the live netd alone. Last, a swap to /test/netd_signed, /bin/netd's
 # bytes signed for netd, swaps netd live to svcd's verified copy
 # (/run/svcd/bin/1/netd), never to the path it was handed.
 #
@@ -230,6 +232,12 @@ has "[rehearse_check] unsigned swap refused" || fail "svc swap of an unsigned bi
 has "[svcd] refused: swap of netd: /test/netd_tampered: signature refused: the binary is not the one signed" \
     || fail "svcd did not refuse a swap to a binary its signature does not vouch for"
 has "[rehearse_check] tampered swap refused" || fail "svc swap of a tampered binary was not refused"
+# The swap with no time to freeze: netd refused each Freeze as late, and
+# there was nothing for svcd to thaw.
+has "[svcd] failed: swap of netd to /test/netd_signed: netd did not freeze: the service refused: the deadline passed: nothing was frozen; it keeps running" \
+    || fail "svcd did not fail the swap that missed its freeze deadline"
+has "[rehearse_check] swap with no time to freeze failed" || fail "svc swap with no time to freeze did not fail"
+grep -aqE "^\[(svcd|netd)\].* thawed" "$LOG" && fail "the swap that missed its freeze deadline froze netd"
 # The live netd: never restarted by a rehearsal or a refused swap, its
 # connection still served.
 has "[rehearse_check] the held connection still echoes" || fail "the held connection broke during the rehearsals"
@@ -242,6 +250,8 @@ started=$(grep -ac "^\[svcd\] started netd pid [0-9]* job [0-9]* from /bin/netd$
 [ "$started" -eq 1 ] || fail "svcd started netd from /bin/netd $started time(s), not once"
 swapped=$(grep -acE "^\[svcd\] swapped netd pid [0-9]+ for pid [0-9]+: blackout" "$LOG")
 [ "$swapped" -eq 1 ] || fail "svcd swapped netd $swapped time(s), not once"
+first=$(grep -aoE "^\[svcd\] started netd pid [0-9]+" "$LOG" | head -n 1 | grep -oE "[0-9]+$")
+grep -aqE "^\[svcd\] swapped netd pid $first for pid " "$LOG" || fail "the netd swapped live was not the one svcd started"
 
 if [ "$ok" -eq 0 ]; then
     echo "--- serial (svcd, netd, rehearse_check, net, init) ---"
@@ -257,6 +267,7 @@ fi
 echo "PASS: a rehearsal of /bin/netd dry-ran a copy of the live state with its connection and passed"
 echo "PASS: a candidate with a broken TCB decoder failed its dry run, and swaps to it were refused before and after"
 echo "PASS: swaps to a rehearsed binary that is unsigned, or not the one signed, were refused"
-echo "PASS: the live netd's held connection echoed after the rehearsals and refusals"
+echo "PASS: a swap that missed its freeze deadline froze nothing"
+echo "PASS: the live netd's held connection echoed after the rehearsals, the refusals and the missed deadline"
 echo "PASS: a swap to a signed, rehearsed binary swapped netd live to svcd's verified copy"
 exit 0

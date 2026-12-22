@@ -135,6 +135,11 @@ under a 1 GiB stream): blackouts of 9.5-10.5 ms. Writing A's state takes
 about 0.1 ms; B's DeviceAssign (mapping about 4,100 DMA pages in B and
 unmapping them from A) about 7 ms, and the rest of the adoption 2 ms.
 
+`svc swap netd --binary PATH --freeze-ms 0` is the drill for a missed
+deadline: no Freeze can meet it, so the swap fails and A must serve on.
+`tools/test_netd_rehearse_boot.sh` runs it with a connection held through A.
+How often a loaded host misses the 5 ms is in `T6928_MEASURED.txt`.
+
 What the swap does not carry yet: a NIC with no resume (e1000e, igb, a
 virtio-net that steers) refuses Freeze, `NotAdoptable`. Once the device
 has moved, a successor that fails exits and svcd starts netd afresh:
