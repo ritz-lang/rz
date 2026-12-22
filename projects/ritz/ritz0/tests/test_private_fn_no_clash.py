@@ -254,3 +254,20 @@ def test_an_imported_generic_method_reaches_its_private_past_a_local(compiler, t
              "fn main() -> i32\n    let b: Box<i32> = boxed<i32>(1)\n"
              "    b.get() + twice(helper()) + h() - 60\n"})
     assert _run(compiler, tmp_path, ["m", "p", "q", "t"]) == 27
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_an_imported_generic_names_its_private_as_a_value(compiler, tmp_path):
+    """A generic's body that passes `helper` instead of calling it reaches
+    m's too: a method of a generic impl, as a view hands over a handler."""
+    _write(tmp_path, {
+        "m": "fn helper(n: i32) -> i32\n    n + 7\n\n"
+             "fn apply(f: fn(i32) -> i32, n: i32) -> i32\n    f(n)\n\n"
+             "pub struct Box<T>\n    v: T\n\n"
+             "impl<T> Box<T>\n"
+             "    pub fn get(self: @Box<T>) -> i32\n        apply(helper, 1)\n\n"
+             "pub fn boxed<T>(v: T) -> Box<T>\n    Box<T> { v: v }\n",
+        "t": "import m\n\nfn helper(n: i32) -> i32\n    n + 30\n\n"
+             "fn main() -> i32\n    let b: Box<i32> = boxed<i32>(1)\n"
+             "    b.get() + helper(2)\n"})
+    assert _run(compiler, tmp_path, ["m", "t"]) == 40
