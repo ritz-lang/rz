@@ -14,6 +14,8 @@
 # until committed, and `candidate_anchor` says where a candidate window goes.
 # A canvas node's pixels are kept here, at its box's size in physical
 # pixels, and lent to the app; only the boxes it marks are composited.
+# A scroll's child is laid out whole; how far it is scrolled is kept here, and
+# every node's box on the surface is worked out from both (iris.ui.scrolls).
 # A password field takes edits and pastes as a text field does, but no
 # pre-edit and no copy, and draws and reports only its masks.
 
@@ -30,7 +32,7 @@ import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
 import imaging.image { Image }
 import iris.core.canvas { CanvasPixels }
 import iris.core.diff { reconcile }
-import iris.core.geom { Insets, Point, Rect, Size, larger, smaller }
+import iris.core.geom { Insets, LayoutAxis, Point, Rect, Size, larger, smaller }
 import iris.core.layout { Measure, layout, measure_node }
 import iris.core.page { TextPage }
 import iris.core.paint { Damage, PaintKey, PaintList, PaintOp }
@@ -47,6 +49,7 @@ import iris.ui.elide { elided, ink_width, last_char_start }
 import iris.ui.key { Key }
 import iris.ui.preedit { Preedit }
 import iris.ui.node { Node, Role, Truncate, Widget }
+import iris.ui.scrolls { LaidScroll, ScrollRange, Scrolls, Seen, ShownBox }
 import iris.ui.sizes { SizeReports }
 
 # A line box is this many times its type size tall.
@@ -66,6 +69,7 @@ const CANVAS_KIND: u64 = 10
 const PASSWORD_KIND: u64 = 11
 const IMAGE_KIND: u64 = 12
 const ICON_KIND: u64 = 13
+const SCROLL_KIND: u64 = 14
 const CARET: StrView = "|"
 # What a password field draws for each character of its text.
 const MASK: StrView = "*"
@@ -109,6 +113,7 @@ struct Element<M>
     art: Option<Art>            # the picture it draws in its box
     page: Option<TextPage>
     canvas: Option<i64>         # the id of the canvas it is
+    scroll: Option<LayoutAxis>  # the axis it scrolls its child on
     focusable: bool
     autofocus: bool
     takes_tab: bool
@@ -143,6 +148,8 @@ pub struct Ui<M, G>
     sizes: SizeReports<M>       # the `on_size` nodes and what they were told
     resizes: SizeReports<M>     # the `on_resize` canvases and what they were told
     canvases: Canvases
+    scrolls: Scrolls
+    shown: Vec<ShownBox>        # where each element shows, by element index
     leaves: LeafSizes           # each leaf's measure, for probing the tree
     tree: LayoutTree
     root: Option<NodeId>        # None before the first frame
@@ -171,6 +178,8 @@ impl<M, G: GlyphSource> Ui<M, G>
             sizes: SizeReports.new(),
             resizes: SizeReports.new(),
             canvases: Canvases.new(),
+            scrolls: Scrolls.new(),
+            shown: vec_new<ShownBox>(),
             leaves: LeafSizes { sizes: vec_new<LeafSize>() },
             tree: layout_tree_new(),
             root: None,
@@ -216,7 +225,8 @@ impl<M, G: GlyphSource> Ui<M, G>
         self.tree = next
         self.leaves = sizes
         self.root = Some(next_root)
-        self.keep_canvases()
+        self.keep_scrolls()
+        self.settle_places()
         self.note_sizes()
         self.elide()
         self.settle_focus()
@@ -246,9 +256,7 @@ impl<M, G: GlyphSource> Ui<M, G>
     fn note_sizes(self: @&Ui<M, G>)
         var laid: Vec<Size> = vec_with_cap<Size>(self.sizes.count())
         for w in 0..self.sizes.count()
-            let box: NodeId = self.elements[self.sizes.element(w)].layout
-            let r: Rect = self.tree.rect(box).unwrap_or(empty_rect())
-            laid.push(Size { width: r.width, height: r.height })
+            laid.push(self.laid_out(self.sizes.element(w)).size())
         self.sizes.settle(span_from_vec(@laid))
         var kept: Vec<Size> = vec_with_cap<Size>(self.resizes.count())
         for w in 0..self.resizes.count()
@@ -256,11 +264,62 @@ impl<M, G: GlyphSource> Ui<M, G>
             kept.push(Size { width: box.width() as f32, height: box.height() as f32 })
         self.resizes.settle(span_from_vec(@kept))
 
+    # Takes the frame's scrolls, as layout measured them.
+    fn keep_scrolls(self: @&Ui<M, G>)
+        var laid: Vec<LaidScroll> = vec_new<LaidScroll>()
+        for i in 0..self.elements.len()
+            let el: @Element<M> = @self.elements[i]
+            let axis: LayoutAxis = match el.scroll
+                Some(a) => a
+                None => continue
+            let port: Rect = self.laid_out(i).inset(@el.pad)
+            let content: f32 = self.content_length(el.layout, axis, port)
+            laid.push(LaidScroll {
+                id: el.id, element: i, axis: axis, viewport: port, content: content
+            })
+        self.scrolls.settle(span_from_vec(@laid), self.scale)
+
+    # How far past the start of `port` on `axis` the children of `box` reach.
+    fn content_length(self: @Ui<M, G>, box: NodeId, axis: LayoutAxis, port: Rect) -> f32
+        var reach: f32 = 0.0
+        var at: Option<NodeId> = self.tree.first_child(box)
+        loop
+            match at
+                Some(child) =>
+                    let r: Rect = self.tree.rect(child).unwrap_or(empty_rect())
+                    reach = larger(reach, r.start(axis) + r.size().along(axis) - port.start(axis))
+                    at = self.tree.next_sibling(child)
+                None => break
+        reach
+
+    # Works out where every node shows, from where layout put it and how far
+    # the scrolls around it are scrolled.
+    fn settle_places(self: @&Ui<M, G>)
+        var shown: Vec<ShownBox> = vec_with_cap<ShownBox>(self.elements.len())
+        for i in 0..self.elements.len()
+            let seen: Seen = match self.elements[i].parent
+                Some(p) => shown[p].inside
+                None => Seen.plainly()
+            let inside: Seen = match self.scrolls.slot(i)
+                Some(slot) => self.scrolls.within(slot, seen)
+                None => seen
+            shown.push(ShownBox {
+                rect: self.laid_out(i).moved(seen.shift), seen: seen, inside: inside
+            })
+        self.shown = shown
+        self.keep_canvases()
+
+    # Element `i`'s box where layout put it, before any scrolling.
+    fn laid_out(self: @Ui<M, G>, i: i64) -> Rect
+        self.tree.rect(self.elements[i].layout).unwrap_or(empty_rect())
+
     # Element `i`'s box in physical pixels: the pixels whose centres it
-    # covers, as a fill of it paints.
+    # covers, as a fill of it paints. Its size is the same however far it is
+    # scrolled.
     fn device_box(self: @Ui<M, G>, i: i64) -> PixelRect
-        let r: Rect = self.tree.rect(self.elements[i].layout).unwrap_or(empty_rect())
-        PixelRect.inside(@r, self.scale)
+        let whole: PixelRect = PixelRect.inside(@self.laid_out(i), self.scale)
+        let at: PixelRect = PixelRect.inside(@self.shown[i].rect, self.scale)
+        PixelRect.new(at.x0, at.y0, at.x0 + whole.width(), at.y0 + whole.height())
 
     # Gives each canvas of the frame its pixels at its box's size: those
     # it had when its size holds, else new ones. A canvas that left the
@@ -269,7 +328,12 @@ impl<M, G: GlyphSource> Ui<M, G>
         var laid: Vec<LaidCanvas> = vec_new<LaidCanvas>()
         for i in 0..self.elements.len()
             match self.elements[i].canvas
-                Some(id) => laid.push(LaidCanvas { id: id, box: self.device_box(i) })
+                Some(id) =>
+                    let box: PixelRect = self.device_box(i)
+                    let clip: PixelRect = match self.shown[i].seen.clip
+                        Some(r) => box.intersect(@PixelRect.inside(@r, self.scale))
+                        None => box
+                    laid.push(LaidCanvas { id: id, box: box, clip: clip })
                 None => pass
         self.canvases.settle(span_from_vec(@laid))
 
@@ -429,13 +493,42 @@ impl<M, G: GlyphSource> Ui<M, G>
     # is hovered. While a press is held only its own node can be, so a drag
     # lights nothing else. Repaints only when the hovered node changes.
     pub fn pointer_move(self: @&Ui<M, G>, x: f32, y: f32)
-        var over: Option<u64> = self.hit_id(x, y)
+        self.set_hovered(self.hoverable(x, y))
+
+    # The node a pointer at (`x`, `y`) hovers.
+    fn hoverable(self: @Ui<M, G>, x: f32, y: f32) -> Option<u64>
+        let over: Option<u64> = self.hit_id(x, y)
         match self.pressed
-            Some(captured) =>
-                if not same_node(over, Some(captured))
-                    over = None
-            None => pass
-        self.set_hovered(over)
+            Some(captured) => if same_node(over, Some(captured)) then over else None
+            None => over
+
+    # The wheel turned `notches` over (`x`, `y`), in logical pixels, toward
+    # the end when positive: the innermost scroll there with more content
+    # than shows scrolls, even at the end it is turned toward, and no other.
+    # The node that lands under the pointer is hovered.
+    pub fn wheel(self: @&Ui<M, G>, x: f32, y: f32, notches: i64)
+        let slot: i64 = match self.scroll_at(Point { x: x, y: y })
+            Some(s) => s
+            None => return
+        self.scrolls.turn(slot, notches, self.theme.line_height(TypeRole.Body))
+        self.settle_places()
+        self.hovered = self.hoverable(x, y)
+        self.repaint()
+
+    # The slot of the innermost scroll showing at `p` that has more content
+    # than shows, or None.
+    fn scroll_at(self: @Ui<M, G>, p: Point) -> Option<i64>
+        var i: i64 = self.elements.len()
+        while i > 0
+            i -= 1
+            if not self.shown[i].covers(p)
+                continue
+            let slot: i64 = match self.scrolls.slot(i)
+                Some(s) => s
+                None => continue
+            if self.scrolls.range(slot).most > 0.0
+                return Some(slot)
+        None
 
     # The pointer left the surface: nothing is hovered. A held press stays.
     pub fn pointer_leave(self: @&Ui<M, G>)
@@ -459,7 +552,8 @@ impl<M, G: GlyphSource> Ui<M, G>
     # takes them; a character or Backspace in a focused text field sends the
     # text it would make; Enter or Space on a focused button clicks it; any
     # other key bubbles from the focused node up to the first `on_key` that
-    # wants it. Returns the message it made, if any.
+    # wants it, and PageUp, PageDown, Home and End to the first scroll with
+    # more content than shows. Returns the message it made, if any.
     pub fn key(self: @&Ui<M, G>, key: Key) -> Option<M>
         if not self.focus_takes_tab()
             match key
@@ -582,8 +676,9 @@ impl<M, G: GlyphSource> Ui<M, G>
     pub fn len(self: @Ui<M, G>) -> i64
         self.elements.len()
 
-    # The smallest box holding every node that fills its box: the extent of
-    # what a surface actually draws, for a host that blends it over another.
+    # The smallest box holding what shows of every node that fills its box:
+    # the extent of what a surface actually draws, for a host that blends it
+    # over another.
     pub fn painted(self: @Ui<M, G>) -> Rect
         var out: Rect = empty_rect()
         var any: bool = false
@@ -591,7 +686,9 @@ impl<M, G: GlyphSource> Ui<M, G>
             let el: @Element<M> = @self.elements[i]
             if el.surface.is_none()
                 continue
-            let r: Rect = self.tree.rect(el.layout).unwrap_or(empty_rect())
+            let r: Rect = self.shown[i].visible()
+            if r.is_empty()
+                continue
             if not any
                 out = r
                 any = true
@@ -668,10 +765,15 @@ impl<M, G: GlyphSource> Ui<M, G>
     pub fn masks(self: @Ui<M, G>, node: UiNode) -> Option<i64>
         self.elements[node.index].masks
 
+    # How far a scroll is scrolled and can be, or None for any other node.
+    pub fn scroll_range(self: @Ui<M, G>, node: UiNode) -> Option<ScrollRange>
+        let slot: i64 = self.scrolls.slot(node.index)?
+        Some(self.scrolls.range(slot))
+
     # The accessibility tree as text, a line a node in tree order, indented
     # two spaces a level: its role, its name, then a text field's value or
-    # a password field's mask count, and `selected` when it is filled as the
-    # active row.
+    # a password field's mask count or how far a scroll is scrolled in
+    # logical pixels, and `selected` when it is filled as the active row.
     pub fn describe(self: @Ui<M, G>) -> String
         var out: String = String.new()
         for i in 0..self.elements.len()
@@ -687,6 +789,12 @@ impl<M, G: GlyphSource> Ui<M, G>
             match self.masks(node)
                 Some(n) => format_into(@&out, " masks {n}")
                 None => pass
+            match self.scroll_range(node)
+                Some(range) =>
+                    let offset: i64 = round(range.offset as f64) as i64
+                    let most: i64 = round(range.most as f64) as i64
+                    format_into(@&out, " at {offset} of {most}")
+                None => pass
             if self.is_selected(node)
                 let _lit: bool = out.push_str(" selected")
             let _end: bool = out.push_str("\n")
@@ -701,9 +809,10 @@ impl<M, G: GlyphSource> Ui<M, G>
     pub fn depth(self: @Ui<M, G>, node: UiNode) -> i64
         self.elements[node.index].depth
 
-    # Where `node` is on the surface, in logical pixels.
+    # Where `node` is on the surface, in logical pixels: its whole box, which
+    # a scroll around it may show only part of, or none.
     pub fn bounds(self: @Ui<M, G>, node: UiNode) -> Rect
-        self.tree.rect(self.elements[node.index].layout).unwrap_or(empty_rect())
+        self.shown[node.index].rect
 
     # True when `node` has focus.
     pub fn is_focused(self: @Ui<M, G>, node: UiNode) -> bool
@@ -790,10 +899,12 @@ impl<M, G: GlyphSource> Ui<M, G>
         let rounded: bool = kind == BUTTON_KIND
         let page: Option<TextPage> = n.page()
         let canvas: Option<i64> = n.canvas_id()
+        let scroll: Option<LayoutAxis> = n.scroll_axis()
         let box: NodeId = match n.widget
             Row => tree.row(style)
             Column => tree.column(style)
             Stack => tree.stack(style)
+            Scroll(axis) => tree.scroll(axis, style)
             Grid(cols, rows) => tree.grid(span_from_vec(@cols), span_from_vec(@rows), style)
             Password(secret) =>
                 var dropped: String = secret
@@ -870,6 +981,7 @@ impl<M, G: GlyphSource> Ui<M, G>
             art: art,
             page: page,
             canvas: canvas,
+            scroll: scroll,
             focusable: n.focusable,
             autofocus: n.autofocus,
             takes_tab: n.takes_tab,
@@ -915,9 +1027,7 @@ impl<M, G: GlyphSource> Ui<M, G>
             let how: Truncate = match self.elements[i].truncate
                 Some(t) => t
                 None => continue
-            let room: f32 = match self.tree.rect(self.elements[i].layout)
-                Some(r) => r.inset(@self.elements[i].pad).width
-                None => continue
+            let room: f32 = self.laid_out(i).inset(@self.elements[i].pad).width
             if self.elements[i].ink <= room
                 continue
             let role: TypeRole = self.elements[i].type_role
@@ -939,6 +1049,7 @@ impl<M, G: GlyphSource> Ui<M, G>
             let el: @Element<M> = @self.elements[i]
             if el.autofocus and el.focusable
                 self.focus = Some(el.id)
+                self.reveal(i)
                 return
 
     # Moves focus `step` stops along the focus order, wrapping at its ends;
@@ -961,12 +1072,30 @@ impl<M, G: GlyphSource> Ui<M, G>
         if current >= 0
             to = ((current + step) % n + n) % n
         self.focus = Some(self.elements[stops[to]].id)
+        self.reveal(stops[to])
         self.drop_stale_preedit()
         self.repaint()
 
+    # Scrolls each scroll around element `i`, from the innermost out, the
+    # least that shows it.
+    fn reveal(self: @&Ui<M, G>, i: i64)
+        var at: Option<i64> = self.elements[i].parent
+        loop
+            let around: i64 = match at
+                Some(p) => p
+                None => return
+            match self.scrolls.slot(around)
+                Some(slot) =>
+                    let port: Rect = self.shown[around].rect.inset(@self.elements[around].pad)
+                    self.scrolls.reveal(slot, self.shown[i].rect, port)
+                    self.settle_places()
+                None => pass
+            at = self.elements[around].parent
+
     # The message of the first `on_key` handler that wants `key`, asking node
-    # `from` and then each of its ancestors in turn.
-    fn bubble(self: @Ui<M, G>, from: i64, key: Key) -> Option<M>
+    # `from` and then each of its ancestors in turn. None when none does, or
+    # when a scroll among them took the key first.
+    fn bubble(self: @&Ui<M, G>, from: i64, key: Key) -> Option<M>
         var at: Option<i64> = Some(from)
         loop
             let i: i64 = at?
@@ -975,6 +1104,13 @@ impl<M, G: GlyphSource> Ui<M, G>
                     match (self.handlers[slot])(key)
                         Some(msg) => return Some(msg)
                         None => pass
+                None => pass
+            match self.scrolls.slot(i)
+                Some(slot) =>
+                    if self.scrolls.press(slot, key, self.theme.line_height(TypeRole.Body))
+                        self.settle_places()
+                        self.repaint()
+                        return None
                 None => pass
             at = self.elements[i].parent
 
@@ -1002,7 +1138,7 @@ impl<M, G: GlyphSource> Ui<M, G>
             let el: @Element<M> = @self.elements[i]
             if el.click.is_none() and el.press.is_none()
                 continue
-            if self.tree.rect(el.layout).unwrap_or(empty_rect()).contains(Point { x: x, y: y })
+            if self.shown[i].covers(Point { x: x, y: y })
                 return Some(i)
         None
 
@@ -1020,8 +1156,7 @@ impl<M, G: GlyphSource> Ui<M, G>
             let slot: i64 = match self.elements[i].outside
                 Some(s) => s
                 None => continue
-            let r: Rect = self.tree.rect(self.elements[i].layout).unwrap_or(empty_rect())
-            if not r.contains(Point { x: x, y: y })
+            if not self.shown[i].covers(Point { x: x, y: y })
                 return self.take_slot(slot)
         None
 
@@ -1098,8 +1233,8 @@ impl<M, G: GlyphSource> Ui<M, G>
             None => return None
         let f: i64 = self.focused_index()?
         let el: @Element<M> = @self.elements[f]
-        let placed: Rect = self.tree.rect(el.layout)?
-        Some(p.box_in(placed.inset(@el.pad), el.ink, self.theme.line_height(el.type_role)))
+        let inner: Rect = self.shown[f].rect.inset(@el.pad)
+        Some(p.box_in(inner, el.ink, self.theme.line_height(el.type_role)))
 
     # Rebuilds the paint list from the frame and the input state and adds
     # what changed to the damage.
@@ -1111,8 +1246,8 @@ impl<M, G: GlyphSource> Ui<M, G>
             Some(f) =>
                 let el: @Element<M> = @self.elements[f]
                 if not el.draws_focus
-                    let ring: Rect = self.tree.rect(el.layout).unwrap_or(empty_rect())
-                    list.push(PaintKey.new(el.id), ring, PaintOp.FocusRing)
+                    list.clip_to(self.shown[f].seen.clip)
+                    list.push(PaintKey.new(el.id), self.shown[f].rect, PaintOp.FocusRing)
             None => pass
         if self.whole
             self.pending.add(PixelRect.new(0, 0, self.pixel_width(), self.pixel_height()))
@@ -1125,9 +1260,8 @@ impl<M, G: GlyphSource> Ui<M, G>
 
     fn paint_element(self: @Ui<M, G>, list: @&PaintList, i: i64)
         let el: @Element<M> = @self.elements[i]
-        let r: Rect = match self.tree.rect(el.layout)
-            Some(placed) => placed
-            None => return
+        let r: Rect = self.shown[i].rect
+        list.clip_to(self.shown[i].seen.clip)
         let key: PaintKey = PaintKey.new(el.id)
         match el.surface
             Some(fill) =>
@@ -1252,3 +1386,4 @@ fn widget_kind(widget: @Widget) -> u64
         Password => PASSWORD_KIND
         Image => IMAGE_KIND
         Icon => ICON_KIND
+        Scroll => SCROLL_KIND
