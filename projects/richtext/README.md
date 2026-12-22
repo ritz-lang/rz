@@ -141,7 +141,8 @@ line saying whether the file is saved.
   baseline, size and look (bold, italic, underline), and the caret as a
   mark. Only the lines in view are set. Code shows in the accent tone.
 
-`tools/test_richtext_boot.sh` is its QEMU gate: prismd with
+The `prismd` boot suite's `richtext` (`harland/tools/boot_suite.sh prismd`)
+is its QEMU gate: prismd with
 `/test/richtext_boot` as its one client opens `test/fixtures/boot_note.md`,
 `tools/richtext_keys.py` types an edit over QMP (a word typed at the end of
 the paragraph and bolded, a word made italic and one underlined, the next

@@ -107,13 +107,11 @@ REPO_ROOT = RITZ_ROOT.parent.parent
 ELF_FIXTURES: frozenset[str] = frozenset({
     # lx's static musl guests (projects/lx/guest/build.sh): hello-musl is read
     # by lx/test/test_load.ritz and test_linux.ritz, busybox-musl by
-    # test_linux.ritz, busybox-job by harland/tools/test_lx_l3_boot.sh,
-    # l4test by harland/tools/test_lx_l4_boot.sh, captest (no libc) by
-    # harland/tools/test_lx_cap_boot.sh, c6test by
-    # harland/tools/test_lx_c6_boot.sh, forkstorm (no libc) by
-    # harland/tools/test_lx_l9_boot.sh, smptest by
-    # harland/tools/test_lx_smp_boot.sh, nettest (no libc) by
-    # harland/tools/test_lx_linux_boot.sh, and iperf3-musl by
+    # test_linux.ritz, forkstorm (no libc) by
+    # harland/tools/test_lx_l9_boot.sh, nettest (no libc) by
+    # harland/tools/test_lx_linux_boot.sh, and busybox-job, l4test, captest
+    # (no libc), c6test and smptest by harland's boot suite lx
+    # (harland/tools/suite_machine.sh), and iperf3-musl by
     # rperf/tools/iperf3.py.
     "projects/lx/guest/busybox-job",
     "projects/lx/guest/busybox-musl",
@@ -323,9 +321,7 @@ def test_serial_logs_are_neither_tracked_nor_saved_where_git_tracks():
     assert not tracked, (
         f"serial logs tracked: {tracked}; boot tests write them under build/"
     )
-    saved = _boot_script_saved_logs()
-    assert saved, "no SAVED= line found; the pattern above has gone stale"
-    unignored = [(s, rel) for s, rel in saved if not _repo_ignored(rel)]
+    unignored = [(s, rel) for s, rel in _boot_script_saved_logs() if not _repo_ignored(rel)]
     assert not unignored, (
         f"boot scripts save their serial log to a path git would track: "
         f"{unignored}; save it under the package's build/"

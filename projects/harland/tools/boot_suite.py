@@ -41,6 +41,13 @@ which runs the suites like this:
    alone but not in the suite is ISOLATION, a bug in the test or in the
    reset, never a flake to retry away.
 
+A test that passed is then read by its check in tools/suite_checks.py, when
+it has one: what the host can see in the log that the exit status does not
+say. A problem makes the test a FAIL, on lines `[host] ...` of its log. So does
+one from its driver in tools/suite_drivers.py, which types at the test,
+looks at its screen or records its sound while it runs. A suite with a check of the kernel's own boot output has a row for it,
+`<suite>/boot`.
+
 An --expect-fail test must FAIL and an --expect-crash test must CRASH: the
 smoke suite's deliberate failure and the crash suite's deliberate panic pin
 the splitter. `boot_suite.py split LOG --suites A,B` splits one log that is
@@ -86,12 +93,17 @@ SUITES_DIR = Path(__file__).resolve().parents[2] / "indium" / "suites"
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ritz" / "tools"))
 import boot_costs  # noqa: E402  the per-test seconds and the LPT deal
+import suite_checks  # noqa: E402  what the host reads in a test's log
+import suite_drivers  # noqa: E402  what the host does while a test runs
 
 _SUITE_BOOT = re.compile(r"^SUITE (\S+) BOOT secs=(\S+)$")
 _SUITE_ERROR = re.compile(r"^SUITE (\S+) ERROR (.*)$")
 _SUITE_DONE = re.compile(r"^SUITE (\S+) DONE$")
 _TEST_START = re.compile(r"^TEST (\S+) START$")
 _TEST_END = re.compile(r"^TEST (\S+) (PASS|FAIL|TIMEOUT) secs=(\S+)$")
+# A terminal control string (ESC ] ... BEL): lx marks who holds the terminal
+# with them, on no line of their own. A terminal shows nothing for one.
+_OSC = re.compile(r"\x1b\][^\x07\n]*\x07")
 
 # What the kernel prints when it stops: the guest is dead from here on.
 _DEATH_MARKS = ("KERNEL PANIC", "!!! EXCEPTION !!!")
@@ -105,6 +117,10 @@ POWER_OFF = "off"
 PANIC = "panic"
 SILENT = "silent"
 TIMED_OUT = "timeout"
+
+# How often the serial log is read in a boot with drivers: the next test's
+# recording starts within this of the last one's end.
+DRIVEN_POLL_SECS = 0.02
 
 
 @dataclass
@@ -128,6 +144,7 @@ class SuiteRun:
 @dataclass
 class Boot:
     suites: list[SuiteRun]
+    preamble: list[str] = field(default_factory=list)  # before the first suite
 
     @property
     def overhead_secs(self) -> float | None:
@@ -151,9 +168,10 @@ class Result:
 @dataclass
 class BootLog:
     """One boot's serial log and how the boot ended: POWER_OFF, PANIC,
-    SILENT or TIMED_OUT."""
+    SILENT or TIMED_OUT, with the problems its drivers found by test."""
     text: str
     end: str
+    problems: dict[str, list[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -174,12 +192,13 @@ def _secs(text: str) -> float | None:
 
 def split(text: str) -> Boot:
     """The suites and tests `text`, a serial log, shows, in order. A line
-    belongs to the test it falls inside; lines outside every test are
-    dropped."""
+    belongs to the test it falls inside, or to the preamble before the first
+    suite; other lines are dropped, and so are terminal control strings."""
     suites: list[SuiteRun] = []
+    preamble: list[str] = []
     running: TestRun | None = None
     for raw in text.splitlines():
-        line = raw.rstrip("\r")
+        line = _OSC.sub("", raw.rstrip("\r"))
         if m := _SUITE_BOOT.match(line):
             suites.append(SuiteRun(m.group(1), _secs(m.group(2))))
             running = None
@@ -197,7 +216,42 @@ def split(text: str) -> Boot:
             running = None
         elif running is not None:
             running.log.append(line)
-    return Boot(suites)
+        elif not suites:
+            preamble.append(line)
+    return Boot(suites, preamble)
+
+
+def read_log(log: BootLog, checks: Mapping[str, suite_checks.Check]) -> Boot:
+    """The boot `log` shows, with the host's findings: a test its driver has
+    a problem with, or one that passed but whose check in `checks` has. Its
+    log ends with them, and it is no longer a PASS."""
+    boot = split(log.text)
+    for suite in boot.suites:
+        for t in suite.tests:
+            key = f"{suite.name}/{t.name}"
+            problems = list(log.problems.get(key, []))
+            if key in checks and t.verdict == "PASS":
+                problems += checks[key](t.log)
+            if problems and t.verdict == "PASS":
+                t.verdict = "FAIL"
+            t.log += [f"[host] {p}" for p in problems]
+    return boot
+
+
+def check_boot(boot: Boot, wanted: list[str],
+               checks: Mapping[str, suite_checks.Check]) -> list[Result]:
+    """A `<suite>/boot` row for each suite in `wanted` that has a check of
+    the kernel's own output in `checks`. Problems are printed: they are in
+    no test's log. Not a FAIL, which would rerun a test named `boot`."""
+    rows = []
+    for name in wanted:
+        if name in checks:
+            problems = checks[name](boot.preamble)
+            for p in problems:
+                print(f"{name}/boot: {p}")
+            rows.append(Result(f"{name}/boot", "BOOT CHECK" if problems else "PASS",
+                               None, not problems))
+    return rows
 
 
 def merge(boots: list[Boot]) -> Boot:
@@ -211,7 +265,7 @@ def merge(boots: list[Boot]) -> Boot:
             into.tests.extend(s.tests)
             into.error = into.error or s.error
             into.done = into.done or s.done
-    merged = Boot(list(by_name.values()))
+    merged = Boot(list(by_name.values()), boots[0].preamble if boots else [])
     for t in merged.tests():
         if t.verdict == "INCOMPLETE":
             t.verdict = "CRASH"
@@ -260,7 +314,9 @@ def _all_done(boot: Boot, wanted: list[str]) -> bool:
 
 
 def run_suites(boot: Callable[[str], BootLog], wanted: list[str],
-               expect: Mapping[str, str], max_boots: int = 100) -> Run:
+               expect: Mapping[str, str], max_boots: int = 100,
+               checks: Mapping[str, suite_checks.Check] = suite_checks.CHECKS,
+               boot_checks: Mapping[str, suite_checks.Check] = suite_checks.BOOT_CHECKS) -> Run:
     """Run the suites `wanted` through `boot`, which boots the guest with
     init's words and returns its serial log: resume past each test the guest
     died in, then rerun alone each test that did not do what it should
@@ -270,7 +326,7 @@ def run_suites(boot: Callable[[str], BootLog], wanted: list[str],
     skip = 0
     while len(boots) < max_boots:
         log = boot(init_words(wanted, skip))
-        one = split(log.text)
+        one = read_log(log, checks)
         boots.append(one)
         ran = one.tests()
         if log.end != POWER_OFF and all(t.verdict != "INCOMPLETE" for t in ran):
@@ -280,13 +336,13 @@ def run_suites(boot: Callable[[str], BootLog], wanted: list[str],
         skip += len(ran)
 
     merged = merge(boots)
-    results = judge(merged, wanted, expect)
+    results = check_boot(merged, wanted, boot_checks) + judge(merged, wanted, expect)
     alone: dict[str, TestRun] = {}
     for i, r in enumerate(results):
         if r.ok or r.verdict not in _RERUN:
             continue
         suite, test = r.key.split("/", 1)
-        rerun = merge([split(boot(init_words([suite], only=test)).text)])
+        rerun = merge([read_log(boot(init_words([suite], only=test)), checks)])
         found = [t for t in rerun.tests() if t.name == test]
         alone[r.key] = found[0] if found else TestRun(test, "NOT RUN")
         verdict = alone[r.key].verdict
@@ -299,12 +355,13 @@ def run_suites(boot: Callable[[str], BootLog], wanted: list[str],
 
 
 def watch_serial(argv: list[str], log: Path, idle_secs: float, timeout_secs: float,
-                 panic_grace_secs: float = 3.0, poll_secs: float = 0.1) -> BootLog:
+                 panic_grace_secs: float = 3.0, poll_secs: float = 0.1,
+                 drivers: suite_drivers.Drivers | None = None) -> BootLog:
     """Run QEMU, `argv` with its serial port sent to the file `log`, until
     the guest powers off, and return the log. A guest that prints a kernel
     panic is killed once its dump has been quiet for `panic_grace_secs`; one
     silent for `idle_secs`, or still running at `timeout_secs`, is killed
-    too."""
+    too. `drivers` are polled with the log."""
     log.write_bytes(b"")
     proc = subprocess.Popen([*argv, "-serial", f"file:{log}"],
                             stdin=subprocess.DEVNULL)
@@ -315,6 +372,8 @@ def watch_serial(argv: list[str], log: Path, idle_secs: float, timeout_secs: flo
     try:
         while proc.poll() is None:
             time.sleep(poll_secs)
+            if drivers is not None:
+                drivers.poll()
             now = time.monotonic()
             grown = log.stat().st_size
             if grown != size:
@@ -335,7 +394,11 @@ def watch_serial(argv: list[str], log: Path, idle_secs: float, timeout_secs: flo
         if proc.poll() is None:
             proc.kill()
         proc.wait()
-    return BootLog(log.read_text(errors="replace"), end)
+    text = log.read_text(errors="replace")
+    if drivers is None:
+        return BootLog(text, end)
+    logs = {f"{s.name}/{t.name}": t.log for s in split(text).suites for t in s.tests}
+    return BootLog(text, end, drivers.finish(logs))
 
 
 def _fmt_secs(secs: float | None) -> str:
@@ -491,7 +554,12 @@ def _qemu_booter(args: argparse.Namespace) -> Callable[[str], BootLog]:
             shutil.copyfile(src, dst)
         name = "boot-suite.log" if count == 1 else f"boot-suite.{count}.log"
         print(f"--- boot {count}: {words}", flush=True)
-        log = watch_serial(qemu, args.logs / name, args.idle_secs, args.boot_timeout)
+        serial = args.logs / name
+        drivers = None
+        if any(key.split("/")[0] in args.suites.split(",") for key in suite_drivers.DRIVERS):
+            drivers = suite_drivers.Drivers(suite_drivers.DRIVERS, args.logs, serial)
+        log = watch_serial(qemu, serial, args.idle_secs, args.boot_timeout,
+                           poll_secs=DRIVEN_POLL_SECS if drivers else 0.1, drivers=drivers)
         print(f"--- boot {count} ended: {log.end}", flush=True)
         return log
 
@@ -564,8 +632,9 @@ def main(argv: list[str]) -> int:
 
     wanted = args.suites.split(",")
     if args.cmd == "split":
-        boot = split(args.log.read_text(errors="replace"))
-        return report(boot, judge(boot, wanted, _expectations(args)), args.out, {})
+        boot = read_log(BootLog(args.log.read_text(errors="replace"), POWER_OFF), suite_checks.CHECKS)
+        results = check_boot(boot, wanted, suite_checks.BOOT_CHECKS)
+        return report(boot, results + judge(boot, wanted, _expectations(args)), args.out, {})
     run = run_suites(_qemu_booter(args), wanted, _expectations(args))
     return report(run.boot, run.results, args.out, run.alone)
 

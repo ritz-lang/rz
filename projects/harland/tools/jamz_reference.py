@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """jamz_reference.py: what jamz should play for a playlist, computed on the host.
 
-The playlist boot test (test_jamz_play_boot.sh playlist) has jamz play
+The prismd boot suite's jamz-playlist and jamz-window have jamz play
 tracks at rates other than 48 kHz, so the capture holds them resampled.
 This is the reference it is matched against: each track's PCM put through
 the audio package's resampler (projects/audio/lib/resample.ritz and

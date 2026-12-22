@@ -108,12 +108,12 @@ one colour.
 
 ```bash
 ./rz test imgview
-bash projects/imgview/tools/test_imgview_boot.sh   # the sample on prismd, under QEMU
+bash projects/harland/tools/boot_suite.sh prismd   # the sample on prismd, under QEMU
 ```
 
 ## The gate
 
-`indium/tools/test_prism_boot.sh` (`PRISM_STAGES=launch`, KVM) boots the
+`indium/tools/test_prism_boot.sh` (`PRISM_STAGES=apps`, KVM) boots the
 split session and sends the session `open /share/imgview/gatea.png`, the
 request prism-open sends. The folder is `test/gate`, written by
 `tools/make_gate_fixtures.py`, and `indium/tools/prism_m1.py` checks each
@@ -134,5 +134,5 @@ as it passes and `FAIL: VIEW <LEG>: why` when it does not:
 
 `./rz test imgview` checks the pictures decode as the script says and that
 the engine puts the turned BMP's centre where the driver expects.
-`tools/test_imgview_boot.sh` boots prismd with imgview as its one client
-on the sample picture.
+The `prismd` boot suite (`harland/tools/boot_suites.md`) runs prismd with
+imgview as its one client on the sample picture.

@@ -19,6 +19,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "projects" / "harland" / "tools"))
 import boot_suite  # noqa: E402
+import suite_checks  # noqa: E402
 from case_table import assert_rows  # noqa: E402
 
 SMOKE_LOG = """\
@@ -162,6 +163,96 @@ def test_read_results_reads_what_main_wrote(tmp_path):
     assert boot_suite.read_results(tmp_path / boot_suite.RESULTS_NAME) == [
         boot_suite.Result("smoke/pass", "PASS", 0.012, True),
         boot_suite.Result("core/x", "INCOMPLETE", None, False)]
+
+
+@pytest.mark.unit
+def test_a_check_fails_a_test_that_exited_well_and_reruns_it_alone():
+    """A problem the host finds in a passed test's log is a FAIL with the
+    problem in its log; a test that failed by itself is not read again."""
+    log = ("[boot-test] PASS vm\r\nSUITE s BOOT secs=1.0\nTEST a START\n\x1b]5465;linux\x07hi\n"
+           "\x1b]5465;native\x07TEST a PASS secs=0.1\nTEST b START\nTEST b PASS secs=0.1\nSUITE s DONE\n")
+    words = []
+
+    def boot(w):
+        words.append(w)
+        return boot_suite.BootLog(log, "off")
+
+    def rows(check, boot_check, want):
+        words.clear()
+        run = boot_suite.run_suites(boot, ["s"], {}, checks={"s/a": check},
+                                    boot_checks={"s": boot_check})
+        assert [(r.key, r.verdict, r.ok) for r in run.results] == want
+        return run
+
+    clean = [("s/boot", "PASS", True), ("s/a", "PASS", True), ("s/b", "PASS", True)]
+    rows(lambda log: [] if log == ["hi"] else [f"log {log}"],
+         lambda log: [] if log == ["[boot-test] PASS vm"] else [f"preamble {log}"], clean)
+    assert len(words) == 1
+    run = rows(lambda log: ["no ho"], lambda log: ["no vm"], [
+        ("s/boot", "BOOT CHECK", False), ("s/a", "FAIL, alone FAIL", False), ("s/b", "PASS", True)])
+    assert words[1:] == ["mode=test suite=s only=a"]
+    assert run.boot.suites[0].tests[0].log == ["hi", "[host] no ho"]
+
+
+# --- suite_checks.py -------------------------------------------------------
+
+# `smptest work` on one vCPU, then all of smptest on four.
+SMP_ONE = ["smp: workers 0:370 0:371 0:369 0:372", "smp: work 1 4 372000", "smp: done",
+           "smpinit: lx exited 0"]
+SMP_FOUR = ["smp: spread 0 1 2 3", "smp: futex 10000 5 6", "smp: shootdown ok",
+            "smp: workers 0:99 1:97 2:98 3:100", "smp: work 4 4 100000", "smp: done",
+            "smpinit: lx exited 0"]
+SMP_LOG = SMP_ONE + SMP_FOUR
+VM_LOG = [f"[ 1.0] [boot-test] PASS {t}" for t in suite_checks._VM_TESTS] + [
+    "vm-guest", "vm-woke", "[ 1.0] [vm] owner survived"]
+
+
+def _without(log, i, *instead):
+    return [*log[:i], *instead, *log[i + 1:]]
+
+
+@pytest.mark.unit
+def test_the_lx_checks_refuse_what_an_exit_status_hides():
+    checks = suite_checks.CHECKS
+
+    def problems(check, log, want):
+        got = check(log)
+        assert (want in "; ".join(got)) if want else got == [], got
+
+    hello = ["enosys 999", "hello"]
+    island = ['PRETTY_NAME="island rootfs"', "island: dotdot refused", "island: link refused",
+              "island: relative link refused", "island-bound", "island: bind written",
+              "island: guest done", "", "island: host sees the bind's write", "island: all done"]
+    assert_rows(problems, [
+        ("hello", (checks["lx/hello"], hello, "")),
+        ("out of order", (checks["lx/hello"], hello[::-1], "no line 'hello'")),
+        ("a fault", (checks["lx/hello"], [*hello, "lx: guest halted"], "guest halted")),
+        ("all calls", (checks["lx/calls"], ["c6: done 60/60"], "")),
+        ("a failed call", (checks["lx/calls"], ["c6: done 59/60"], "59 of 60")),
+        ("a short list", (checks["lx/calls"], ["c6: done 9/9"], "at least 50")),
+        ("no such call", (checks["lx/calls"], ["enosys 41", "c6: done 60/60"], "enosys 41")),
+        ("calls cut off", (checks["lx/calls"], [], "did not finish")),
+        ("smp", (checks["lx/smp"], SMP_LOG, "")),
+        ("a shared vCPU", (checks["lx/smp"], _without(SMP_LOG, 4, "smp: spread 0 1 1 3"), "four vCPUs")),
+        ("no scaling", (checks["lx/smp"], _without(SMP_LOG, 8, "smp: work 4 4 186000"), "500 per mille")),
+        ("scaling under the limit", (checks["lx/smp"], _without(SMP_LOG, 8, "smp: work 4 4 185000"), "")),
+        ("no work time", (checks["lx/smp"], _without(SMP_LOG, 8), "no work time")),
+        ("a guest clock that jumped", (checks["lx/smp"],
+                                       _without(SMP_LOG, 7, "smp: workers 0:99 1:25 2:98 3:100"), "clock")),
+        ("no worker times", (checks["lx/smp"], _without(SMP_LOG, 7), "clock")),
+        ("one run of two", (checks["lx/smp"], [*SMP_ONE, *SMP_FOUR[:-1]], "both runs")),
+        ("no shootdown", (checks["lx/smp"], _without(SMP_LOG, 6), "shootdown")),
+        ("island", (checks["lx/island"], island, "")),
+        ("a leak", (checks["lx/island"], [*island, "island-secret"], "island-secret")),
+        ("vm", (suite_checks.BOOT_CHECKS["lx"], VM_LOG, "")),
+        ("vm-runner is not vm-runner-stop", (suite_checks.BOOT_CHECKS["lx"],
+                                             _without(VM_LOG, 8), "PASS vm-runner")),
+        ("the owner died", (suite_checks.BOOT_CHECKS["lx"], VM_LOG[:-1], "owner survived")),
+        ("a self-test failed", (suite_checks.BOOT_CHECKS["lx"],
+                                [*VM_LOG, "[boot-test] FAIL heap"], "FAIL heap")),
+    ])
+    keys = set(boot_suite.manifest_keys())
+    assert set(checks) <= keys, "a check of no test"
 
 
 # Shards: a suite's tests dealt across N boots by their seconds.

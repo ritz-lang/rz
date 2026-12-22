@@ -125,6 +125,8 @@ LOCAL_MODULES = {
     "dns_sys_phase",  # projects/harland/tools/, the /sys/net/dns boot phase
     "shell_session",  # projects/harland/tools/, the rzsh console driver it builds on
     "boot_suite",  # projects/harland/tools/, the boot-suite log splitter
+    "suite_checks",  # projects/harland/tools/, what a suite test's log must say
+    "suite_drivers",  # projects/harland/tools/, the host's side of a suite test
     "esp_image",  # projects/harland/inventory/, the ESP image tool
     "prism_session",  # projects/indium/tools/, the Prism boot driver
     "prism_art",  # projects/indium/tools/, what the Prism session draws from its art

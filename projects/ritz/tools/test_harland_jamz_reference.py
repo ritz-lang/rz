@@ -1,7 +1,7 @@
 """harland/tools/jamz_reference.py computes what jamz plays for a playlist.
 
-The playlist boot test (harland/tools/test_jamz_play_boot.sh playlist)
-matches QEMU's capture against it sample for sample, so it must be the
+The prismd boot suite's jamz-playlist and jamz-window
+(harland/tools/suite_checks.py) match QEMU's capture against it sample for sample, so it must be the
 audio package's resampler exactly. The digests pinned here are of
 `jamz.linux --raw` playing the same generated tracks; the other cases hold
 the properties projects/audio/test/test_resample.ritz holds the Ritz

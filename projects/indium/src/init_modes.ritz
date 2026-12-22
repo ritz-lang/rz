@@ -358,23 +358,36 @@ pub fn grant_and_send(source: CapHandle, fed: @Fed, rights: u32, what: StrView) 
             print("[init_prismd] {what} handover failed (errno {e.code()})\n")
             false
 
-# mode=prismd: the display server and one client, `client` (prism_client,
-# or what `client=` names, with its arguments), for the boot gates. init
-# owns the channel, grants each end, waits for the client to exit, then
-# stops the server; its return powers the machine off. Spawn inherits no
-# display, so the grants here are the only way prismd gets one.
+# mode=prismd: the display server and one client, `client_cmd` (prism_client,
+# or what `client=` names, with its arguments), for the boot gates. The
+# client's status is on the serial line; init's return powers the machine off.
 pub fn prismd_mode(client_cmd: RunCommand) -> i32
+    match run_prismd_client(@client_cmd, None)
+        NotStarted => 1
+        Exited | Stopped => 0
+
+# What became of prismd's client.
+pub enum ClientEnd
+    NotStarted                  # it or prismd did not start; the serial line says why
+    Exited(i32)
+    Stopped                     # still running at its limit, so init stopped it
+
+# Run `client_cmd` as the one client of a display server started for it, and
+# stop the server once the client has gone. init owns the channel and grants
+# each end. Spawn inherits no display, so the grants here are the only way
+# prismd gets one. The client is stopped after `limit_ms`, when there is one.
+pub fn run_prismd_client(client_cmd: @RunCommand, limit_ms: Option<i64>) -> ClientEnd
     let pair: ChannelPair = match channel_create()
         Ok(p) => p
         Err(e) =>
             print("[init_prismd] no channel pair (errno {e.code()})\n")
-            return 1
+            return ClientEnd.NotStarted
 
     var server: Fed = match start_fed("/bin/prismd")
         Ok(f) => f
         Err(e) =>
             print("[init_prismd] /bin/prismd did not start (errno {e.code()})\n")
-            return 1
+            return ClientEnd.NotStarted
     let server_pid: i32 = server.child.pid()
     let endpoint_rights: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
     var granted: bool = grant(
@@ -385,12 +398,12 @@ pub fn prismd_mode(client_cmd: RunCommand) -> i32
     if not hand_over(pair.endpoint_a, @&server, endpoint_rights, "server endpoint")
         granted = false
 
-    var client: Fed = match start_client(@client_cmd)
+    var client: Fed = match start_client(client_cmd)
         Ok(f) => f
         Err(e) =>
             print("[init_prismd] {client_cmd.path} did not start (errno {e.code()})\n")
             server.child.stop()
-            return 1
+            return ClientEnd.NotStarted
     if not hand_over(pair.endpoint_b, @&client, endpoint_rights, "client endpoint")
         granted = false
 
@@ -401,18 +414,45 @@ pub fn prismd_mode(client_cmd: RunCommand) -> i32
         print("[init_prismd] a capability did not reach its child\n")
         client.child.stop()
         server.child.stop()
-        return 1
+        return ClientEnd.NotStarted
     print("[init_prismd] prismd and its client are up\n")
 
-    match client.child.wait()
-        Ok(code) => print("[init_prismd] client exited {code}\n")
-        Err(e) => print("[init_prismd] lost the client (errno {e.code()})\n")
+    let end: ClientEnd = wait_client(@&client.child, limit_ms)
     # prismd stops once its client has gone, on its next 16 ms tick; a busy
     # machine gets PRISMD_STOP_WAIT_MS before init decides it is stuck.
     match exit_within(@&server.child, PRISMD_STOP_WAIT_MS)
         Some(code) => print("[init_prismd] prismd exited {code}\n")
         None => stop_server(@&server.child)
-    0
+    end
+
+# Wait for prismd's client, for `limit_ms` when there is one, and say on the
+# serial line how it ended.
+fn wait_client(client: @&Child, limit_ms: Option<i64>) -> ClientEnd
+    match limit_ms
+        Some(ms) =>
+            match exit_within(client, ms)
+                Some(code) =>
+                    print("[init_prismd] client exited {code}\n")
+                    ClientEnd.Exited(code)
+                None =>
+                    print("[init_prismd] client stopped after {ms} ms\n")
+                    client.stop()
+                    ClientEnd.Stopped
+        None =>
+            match client.wait()
+                Ok(code) =>
+                    print("[init_prismd] client exited {code}\n")
+                    ClientEnd.Exited(code)
+                Err(e) =>
+                    print("[init_prismd] lost the client (errno {e.code()})\n")
+                    ClientEnd.Stopped
+
+# Start `cmd` with init's AUDIO for itself alone, as start_client does, but
+# with no display server.
+pub fn spawn_with_audio(cmd: @RunCommand) -> Result<Child, Errno>
+    let argv: Vec<StrView> = argv_of(cmd)
+    var launched: Command = command(cmd.path, span_from_vec<StrView>(@argv))
+    spawn_lending(@&launched, INIT_AUDIO_HANDLE, Holder.Program)
 
 # Start mode=prismd's client, `cmd`, with init's AUDIO for itself alone: it
 # stands for one program of a desktop session, and the media players boot
@@ -433,7 +473,7 @@ fn stop_server(child: @&Child)
         Err(_) => pass
 
 # `cmd`'s path and then its arguments: the program's argv.
-fn argv_of(cmd: @RunCommand) -> Vec<StrView>
+pub fn argv_of(cmd: @RunCommand) -> Vec<StrView>
     var argv: Vec<StrView> = vec_new<StrView>()
     argv.push(cmd.path)
     var rest: CmdlineWords = cmd.args

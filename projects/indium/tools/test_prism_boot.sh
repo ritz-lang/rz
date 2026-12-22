@@ -121,14 +121,48 @@
 # init must not have fallen back to the v1 session: a fallback there means
 # the split session failed.
 #
-# The gpu stage boots the split session on the virtio-gpu machine and
-# launches /bin/gpu-probe from the terminal under its two registry entries
-# (prism_m1.py gpu): with no GPU at spawn, the one whose entry lists `gpu`
-# asks the session for it and its submit reaches the device; the one whose
-# entry does not is refused by name and stays EPERM. Then
-# `vulkan-samples run hello_triangle` typed at the shell asks through
-# prismterm, and the session grants the program in the pane the GPU under
-# the terminal's entry (GPUPANE); without Venus the sample then fails.
+# The apps stage boots the split session once and runs its app checks in
+# that one login (prism_m1.py apps), each from the terminal's prompt:
+#   gpu     /bin/gpu-probe under its two registry entries: with no GPU at
+#           spawn, the one whose entry lists `gpu` asks the session for it
+#           and its submit reaches the device; the one whose entry does not
+#           is refused by name and stays EPERM. Then `vulkan-samples run
+#           hello_triangle` typed at the shell asks through prismterm, and
+#           the session grants the program in the pane the GPU under the
+#           terminal's entry (GPUPANE); without Venus the sample then fails.
+#   edit    `prism-open` of a text file at the prompt opens buddhafinger in
+#           its own window, which takes `:wq` and saves; then a note opened
+#           there from prism-wm's launcher is edited with the tablet and the
+#           keyboard: a click moves the cursor to a cell, a drag selects,
+#           the wheel scrolls, F5 and Shift+arrows arrive, `:w` writes what
+#           was typed, and the cursor is hollow while the terminal has the
+#           keyboard; then one terminal's text is pasted at another's
+#           prompt, unrun, and put in buddhafinger with "+p.
+#   music   Music from prism-wm's launcher takes its opens, a WAV from the
+#           launcher's file rows plays in that Music, the HD Audio capture
+#           holding it sample for sample, and /bin/jamz in the terminal is
+#           refused the output.
+#   tile    Alt+Enter and Alt+Shift+Enter make three terminals, Alt+V, Down
+#           and Alt+Down move the border between two, and a pointer drag
+#           moves it back; `exit` closes two of them.
+#   launch  `imgview /share/imgview/gatea.png` at the shell has the session
+#           show a PNG in imgview, Right a JPEG, = zooms, Right a BMP and an
+#           animated GIF that plays, Left the BMP, r turns it, 1 and the
+#           arrows pan it, 0 fits it, and Escape quits; Alt+` and `calc` in
+#           prism-wm's launcher start calc floating, framed under its title
+#           strip, the two centred at its fixed size, and 12*3 shows 36,
+#           typed and then clicked on its buttons, a click on the terminal
+#           takes the keyboard back, the strip reads Calculator and its
+#           close button ends calc and takes the frame away; each M3 chord
+#           reaches prism-wm once and tiles, focuses, moves or switches
+#           desktops; last, from Alt+`: `doom` starts DOOM, Ctrl+Enter on
+#           hello.txt opens it in Buddhafinger from the "Open with"
+#           chooser, `e1m1` lists DOOM's WAD from prism-wm's file index and
+#           Enter opens it in DOOM, and `echo m6-ok` runs in a terminal pane
+#           that keeps its output.
+#   logout  Alt+Shift+Q with the terminals those chords left open ends the
+#           login's job, the greeter comes back and logs in again.
+# A failed part ends the boot; PRISM_APPS=<part> boots it alone.
 #
 # The elevate stage boots the split session with /bin/elevate-probe in its
 # app registry and runs commands under `sudo` (prism_m1.py elevate): the
@@ -151,6 +185,8 @@
 #                        always boots `-- mode=prism-v2`)
 #        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
 #        GOP_WIDTH=W GOP_HEIGHT=H  the display's EDID mode (default 1600x900)
+#        PRISM_APPS=S    the apps stage's parts, in order (default
+#                        "gpu edit music tile launch logout")
 #        PRISMD_BOOTS=N  boot `-- mode=prismd` N times, each checked (default 1)
 #        PRISM_STAGES=S  run only these stages, in this order (default all):
 #                        session (no serial port), serial (COM1 on a file),
@@ -163,54 +199,10 @@
 #                        (/bin/panda's window over ivshmem), steven (a
 #                        scripted steven session makes, builds and runs
 #                        the weather app with the guest's rz), split (`-- mode=
-#                        prism-v2`), gpu (the split session on the
-#                        virtio-gpu machine: an app asks for the GPU),
-#                        elevate (the split session: `sudo` in the terminal
-#                        through the trusted prompt, granted, run, revoked),
-#                        launch (the split session: Alt+` and `calc` in
-#                        prism-wm's launcher start calc floating, framed
-#                        under its title strip, the two centred at its
-#                        fixed size, and 12*3 shows 36, typed and then
-#                        clicked on its buttons, a click on the terminal
-#                        takes the keyboard back, the strip reads
-#                        Calculator and its close button ends calc and
-#                        takes the frame away; before it,
-#                        `imgview /share/imgview/gatea.png` at the shell
-#                        has the session show a PNG in imgview, Right a JPEG, = zooms,
-#                        Right a BMP and an animated GIF that plays, Left
-#                        the BMP, r turns it, 1 and the arrows pan it, 0
-#                        fits it, and Escape quits; after it, each
-#                        M3 chord reaches prism-wm once and tiles,
-#                        focuses, moves or switches desktops; last, from
-#                        Alt+`: `doom` starts DOOM, Ctrl+Enter on
-#                        hello.txt opens it in Buddhafinger from the "Open
-#                        with" chooser, `e1m1` lists DOOM's WAD from
-#                        prism-wm's file index and Enter opens it in DOOM,
-#                        and `echo m6-ok` runs in a terminal pane that
-#                        keeps its output),
-#                        edit (the split session: `prism-open` of a text
-#                        file at the prompt opens buddhafinger in its own
-#                        window, which takes `:wq` and saves; then a note
-#                        opened there from prism-wm's launcher is edited
-#                        with the tablet and the keyboard: a click moves
-#                        the cursor to a cell, a drag selects, the wheel
-#                        scrolls, F5 and Shift+arrows arrive, `:w` writes
-#                        what was typed, and the cursor is hollow while the
-#                        terminal has the keyboard; then one terminal's
-#                        text is pasted at another's prompt, unrun, and
-#                        put in buddhafinger with "+p),
-#                        tile (the split session: Alt+Enter and
-#                        Alt+Shift+Enter make three terminals, Alt+V, Down
-#                        and Alt+Down move the border between two, and a
-#                        pointer drag moves it back),
-#                        logout (the split session: Alt+Shift+Q with two
-#                        terminals open ends the login's job, the greeter
-#                        comes back and logs in again),
-#                        music (the split session: Music from prism-wm's
-#                        launcher takes its opens, a WAV from the
-#                        launcher's file rows plays in that Music, the HD
-#                        Audio capture holding it sample for sample, and
-#                        /bin/jamz in the terminal is refused the output),
+#                        prism-v2`), elevate (the split session: `sudo`
+#                        in the terminal through the trusted prompt,
+#                        granted, run, revoked), apps (the split session's
+#                        app checks in one login, PRISM_APPS),
 #                        prismd (`-- mode=prismd`, the stress
 #                        run with PRISMD_BOOTS), home (a write and a
 #                        read-back across a reboot of one /home disk),
@@ -297,11 +289,13 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # the gate runs them as several steps its boot pool overlaps. The pool is
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven split gpu elevate launch edit tile logout music prismd home home-move home-rebuild"
+ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven split elevate apps prismd home home-move home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan vkcube-gpu vkcube-window vkmem"
 stages="${PRISM_STAGES:-$ALL_STAGES}"
+# The apps stage's parts, in the order its one login runs them.
+PRISM_APPS="${PRISM_APPS:-gpu edit music tile launch logout}"
 for stage in $stages; do
     case " $ALL_STAGES $HOST_STAGES " in
         *" $stage "*) ;;
@@ -380,7 +374,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven vulkan vkcube-gpu vkcube-window vkmem m1 gpu elevate launch edit tile logout music home-write home-read home-move; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven vulkan vkcube-gpu vkcube-window vkmem m1 elevate apps home-write home-read home-move; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out" "$WORK/$b/serial.log"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -407,21 +401,9 @@ cleanup() {
         if [ -e "$WORK/vkcube-window-serial.log" ]; then
             cp "$WORK/vkcube-window-serial.log" "$KEEP_WORK/prism-vkcube-window-serial.log"
         fi
-        if [ -e "$WORK/launch-serial.log" ]; then
-            cp "$WORK/launch-serial.log" "$KEEP_WORK/prism-launch-serial.log"
-        fi
-        if [ -e "$WORK/edit-serial.log" ]; then
-            cp "$WORK/edit-serial.log" "$KEEP_WORK/prism-edit-serial.log"
-        fi
-        if [ -e "$WORK/tile-serial.log" ]; then
-            cp "$WORK/tile-serial.log" "$KEEP_WORK/prism-tile-serial.log"
-        fi
-        if [ -e "$WORK/logout-serial.log" ]; then
-            cp "$WORK/logout-serial.log" "$KEEP_WORK/prism-logout-serial.log"
-        fi
-        if [ -e "$WORK/music-serial.log" ]; then
-            cp "$WORK/music-serial.log" "$KEEP_WORK/prism-music-serial.log"
-            cp "$WORK/music/out.wav" "$KEEP_WORK/music/" 2>/dev/null
+        if [ -e "$WORK/apps-serial.log" ]; then
+            cp "$WORK/apps-serial.log" "$KEEP_WORK/prism-apps-serial.log"
+            cp "$WORK/apps/out.wav" "$KEEP_WORK/apps/" 2>/dev/null
         fi
         if [ -e "$WORK/prismd/serial.log" ]; then
             cp "$WORK/prismd/serial.log" "$KEEP_WORK/prismd-serial.log"
@@ -468,7 +450,7 @@ pack_initramfs() {
         --file "$WORK/jamzgate.wav:/share/jamz/jamzgate.wav" \
         "$@" --output "$out" >/dev/null
 }
-# The music stage's track: two seconds of jamz_reference.py's signal, and
+# The music part's track: two seconds of jamz_reference.py's signal, and
 # the PCM the HD Audio capture must hold for it, resampled to 48 kHz.
 JAMZ_FRAMES=$((44100 * 2))
 python3 "$PROJECTS_DIR/harland/tools/jamz_reference.py" signal "$WORK/jamzgate.wav" --rate 44100 --frames "$JAMZ_FRAMES" >/dev/null \
@@ -841,17 +823,6 @@ boot_split() {
         qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
 }
 
-# The split session on the virtio-gpu machine, to its first prompt, then
-# the two GPU probes (prism_m1.py gpu).
-boot_gpu_grant() {
-    local dir="$WORK/gpu"
-    mkdir -p "$dir"
-    printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
-    python3 "$SCRIPT_DIR/prism_m1.py" gpu --qmp "$dir/qmp.sock" \
-        --serial "$WORK/gpu-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
-        qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
-}
-
 # The split session to its first prompt, then commands elevated with `sudo`
 # (prism_m1.py elevate).
 boot_elevate() {
@@ -868,59 +839,11 @@ boot_elevate() {
         qemu-system-x86_64 -audio none "${qemu_elevate[@]}" -display none
 }
 
-# The split session to its first prompt, then calc from prism-wm's
-# launcher, every M3 chord, and M6's gate from the launcher: DOOM by name, a
-# text file in the chooser's app, DOOM's WAD and a command line
-# (prism_m1.py launch).
-boot_launch() {
-    local dir="$WORK/launch"
-    mkdir -p "$dir"
-    printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
-    python3 "$SCRIPT_DIR/prism_m1.py" launch --qmp "$dir/qmp.sock" \
-        --serial "$WORK/launch-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
-        qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
-}
-
-# The split session to its first prompt, then a file prism-open hands
-# buddhafinger, edited in its own window, a note the launcher opens there,
-# edited with the mouse and the keyboard, and a terminal's text copied to
-# another terminal and to buddhafinger (prism_m1.py edit).
-boot_edit() {
-    local dir="$WORK/edit"
-    mkdir -p "$dir"
-    printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
-    python3 "$SCRIPT_DIR/prism_m1.py" edit --qmp "$dir/qmp.sock" \
-        --serial "$WORK/edit-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
-        qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
-}
-
-# The split session to its first prompt, then three terminals and a border
-# between two of them moved by keys and by the pointer (prism_m1.py tile).
-boot_tile() {
-    local dir="$WORK/tile"
-    mkdir -p "$dir"
-    printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
-    python3 "$SCRIPT_DIR/prism_m1.py" tile --qmp "$dir/qmp.sock" \
-        --serial "$WORK/tile-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
-        qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
-}
-
-# The split session to its first prompt, then Alt+Shift+Q and a second
-# login (prism_m1.py logout).
-boot_logout() {
-    local dir="$WORK/logout"
-    mkdir -p "$dir"
-    printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
-    python3 "$SCRIPT_DIR/prism_m1.py" logout --qmp "$dir/qmp.sock" \
-        --serial "$WORK/logout-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
-        qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
-}
-
-# The split session to its first prompt, then Music from prism-wm's
-# launcher and a WAV from its file rows played in jamz-window (prism_m1.py
-# music). The HD Audio output is captured to music/out.wav.
-boot_music() {
-    local dir="$WORK/music"
+# The split session to its first prompt, then the parts PRISM_APPS names, in
+# that one login (prism_m1.py apps), so it has twice the time of another
+# boot. The HD Audio output is captured to apps/out.wav.
+boot_apps() {
+    local dir="$WORK/apps"
     mkdir -p "$dir"
     printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
     local machine=() word
@@ -930,8 +853,8 @@ boot_music() {
         fi
         machine+=("$word")
     done
-    python3 "$SCRIPT_DIR/prism_m1.py" music --qmp "$dir/qmp.sock" \
-        --serial "$WORK/music-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
+    python3 "$SCRIPT_DIR/prism_m1.py" apps --parts "$PRISM_APPS" --qmp "$dir/qmp.sock" \
+        --serial "$WORK/apps-serial.log" --shots "$dir" --timeout "$((TIMEOUT * 2))" -- \
         qemu-system-x86_64 -audio none "${machine[@]}" -display none
 }
 
@@ -1681,29 +1604,57 @@ stage_split() {
     echo "PASS: prismterm's translucent background shows the wallpaper"
 }
 
-stage_gpu() {
-    local rc=0 out marker
+# What each part of the apps stage prints when it has done its checks.
+app_markers() {
+    case "$1" in
+        gpu) printf '%s\n' "GPUGRANT gpu-probe " "GPUREFUSE gpu-probe-plain " "GPUPANE vulkan-samples " ;;
+        edit) printf '%s\n' "OPEN prism-open " "WINDOW " "SAVED " "NOTE " "CLICK " "DRAG " "WHEEL " "FKEY " \
+            "ARROWS " "TYPED " "HOLLOW " "FOCUSED " "READ " "COPY " "PASTE " "PUT " ;;
+        tile) printf '%s\n' "SPLIT " "MODE " "RESIZE " "ARROW " "LEAVE " "CURSOR " "DRAG a left drag " "ONCE " ;;
+        logout) printf '%s\n' "CHORD Alt+Shift+Q " "LOGOUT " "GONE " "SAMEPID " "RELOGIN " ;;
+        music) printf '%s\n' "MUSIC " "TRACK " "REFUSED " ;;
+        launch) printf '%s\n' "WM " "LAUNCHER " "FLOAT " "CALC " "CLICK " "FOCUS " "TITLE " "CLOSE " "BACK " \
+            "VIEW " "VIEW BMP " "VIEW GIF " "VIEW PREVIOUS " "VIEW ROTATE " "VIEW PAN " "VIEW FIT " \
+            "CHORD Alt+Enter" "CHORD Alt+2 changed" "CHORD Alt+1 changed" "CHORD 24 chords" \
+            "DOOM DOOM's game is up" "DOOM Escape and the menu's QUIT ended DOOM" \
+            "FIND hello.txt " "CHOOSE Ctrl+Enter " "CHOOSE Enter " "CHOOSE buddhafinger " "CHOOSE :q " \
+            "FIND e1m1 " "OPEN Enter " "OPEN DOOM's game is up" "OPEN Escape and the menu's QUIT ended DOOM" \
+            "RUN Enter " "RUN the new terminal pane shows m6-ok" "RUN a key closed " ;;
+    esac
+}
+
+stage_apps() {
+    local rc=0 out part marker
     if ! python3 "$SCRIPT_DIR/prism_m1.py" selftest; then
-        echo "FAIL: the gpu stage's harness selftest failed" >&2
+        echo "FAIL: the apps stage's harness selftest failed" >&2
         return 1
     fi
-    out="$(boot_gpu_grant)" || rc=1
+    out="$(boot_apps)" || rc=1
     printf '%s\n' "$out"
-    boot_times gpu "$WORK/gpu-serial.log"
+    boot_times apps "$WORK/apps-serial.log"
     if [ "$rc" -eq 0 ]; then
-        for marker in "TERM " "GPUGRANT gpu-probe " "GPUREFUSE gpu-probe-plain " "GPUPANE vulkan-samples "; do
-            if ! printf '%s\n' "$out" | grep -qF "$marker"; then
-                echo "FAIL: the gpu boot did not report '$marker'" >&2
-                rc=1
-            fi
+        for part in $PRISM_APPS; do
+            while IFS= read -r marker; do
+                if ! printf '%s\n' "$out" | grep -qF "$marker"; then
+                    echo "FAIL: the $part part did not report '$marker'" >&2
+                    rc=1
+                fi
+            done < <(app_markers "$part")
         done
+        case " $PRISM_APPS " in
+            *" music "*)
+                python3 "$PROJECTS_DIR/harland/tools/wav_continuity.py" match "$WORK/apps/out.wav" \
+                    --reference "$WORK/jamzgate.s16" --max-diff 0 || rc=1 ;;
+        esac
     fi
-    if [ "$rc" -ne 0 ] && [ -f "$WORK/gpu-serial.log" ]; then
-        echo "----- gpu boot serial log (tail) -----" >&2
-        tail -40 "$WORK/gpu-serial.log" | sed 's/^/  gpu: /' >&2
+    if [ "$rc" -ne 0 ] && [ -f "$WORK/apps-serial.log" ]; then
+        echo "----- apps boot serial log (tail) -----" >&2
+        grep -aE "prism-wm|calc:|doom:|jamz|buddhafinger|prismd: (placed|chord|surface|refused|FocusSurface|Assign|connection|focus)|session: (launched|control)" \
+            "$WORK/apps-serial.log" | tail -40 | sed 's/^/  apps: /' >&2
+        tail -40 "$WORK/apps-serial.log" | sed 's/^/  apps: /' >&2
     fi
     [ "$rc" -eq 0 ] || return 1
-    echo "PASS: on the virtio-gpu, an app with no GPU asked the session for it and submitted; one without gpu in its entry was refused"
+    echo "PASS: one login of the split session ran its app checks: $PRISM_APPS"
 }
 
 stage_elevate() {
@@ -1730,125 +1681,6 @@ stage_elevate() {
     fi
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: sudo in the Prism terminal went through the trusted prompt: granted, run and revoked; no client drew above it or saw its keys"
-}
-
-stage_launch() {
-    local rc=0 out marker
-    out="$(boot_launch)" || rc=1
-    printf '%s\n' "$out"
-    boot_times launch "$WORK/launch-serial.log"
-    if [ "$rc" -eq 0 ]; then
-        for marker in "WM " "LAUNCHER " "FLOAT " "CALC " "CLICK " "FOCUS " "TITLE " "CLOSE " "BACK " "VIEW " "VIEW BMP " "VIEW GIF " "VIEW PREVIOUS " "VIEW ROTATE " "VIEW PAN " "VIEW FIT " "CHORD Alt+Enter" "CHORD Alt+2 changed" "CHORD Alt+1 changed" "CHORD 24 chords" \
-                      "DOOM DOOM's game is up" "DOOM Escape and the menu's QUIT ended DOOM" \
-                      "FIND hello.txt " "CHOOSE Ctrl+Enter " "CHOOSE Enter " "CHOOSE buddhafinger " "CHOOSE :q " \
-                      "FIND e1m1 " "OPEN Enter " "OPEN DOOM's game is up" "OPEN Escape and the menu's QUIT ended DOOM" \
-                      "RUN Enter " "RUN the new terminal pane shows m6-ok" "RUN a key closed "; do
-            if ! printf '%s\n' "$out" | grep -qF "$marker"; then
-                echo "FAIL: the launch boot did not report '$marker'" >&2
-                rc=1
-            fi
-        done
-    fi
-    if [ "$rc" -ne 0 ] && [ -f "$WORK/launch-serial.log" ]; then
-        echo "----- launch boot serial log (tail) -----" >&2
-        grep -aE "prism-wm|calc:|doom:|prismd: (placed|chord|surface|refused|FocusSurface|Assign|connection|focus)|session: (launched|control)" \
-            "$WORK/launch-serial.log" | tail -40 | sed 's/^/  launch: /' >&2
-        tail -20 "$WORK/launch-serial.log" | sed 's/^/  launch: /' >&2
-    fi
-    [ "$rc" -eq 0 ] || return 1
-    echo "PASS: in the split session, Alt+\` and calc in prism-wm's launcher started calc floating, centred at its fixed size; 12*3 showed 36, typed and then clicked on its buttons; a click on the terminal took the keyboard back from calc; open showed a PNG in the image viewer, Right showed a JPEG, = zoomed, Right a BMP and an animated GIF that plays, Left the BMP again, r turned it, 1 and the arrows panned it at 1:1, 0 fitted it, Escape quit it; each M3 chord reached prism-wm once and tiled, focused, moved and switched desktops; from Alt+\`, doom started DOOM, Ctrl+Enter on hello.txt opened it in Buddhafinger from the chooser, e1m1 listed DOOM's WAD from prism-wm's file index and Enter opened it in DOOM, and echo m6-ok ran in a terminal pane that kept its output"
-}
-
-stage_edit() {
-    local rc=0 out marker
-    out="$(boot_edit)" || rc=1
-    printf '%s\n' "$out"
-    boot_times edit "$WORK/edit-serial.log"
-    if [ "$rc" -eq 0 ]; then
-        for marker in "OPEN " "WINDOW " "SAVED " "NOTE " "CLICK " "DRAG " "WHEEL " "FKEY " "ARROWS " "TYPED " "HOLLOW " "FOCUSED " "READ " "COPY " "PASTE " "PUT "; do
-            if ! printf '%s\n' "$out" | grep -qF "$marker"; then
-                echo "FAIL: the edit boot did not report '$marker'" >&2
-                rc=1
-            fi
-        done
-    fi
-    if [ "$rc" -ne 0 ] && [ -f "$WORK/edit-serial.log" ]; then
-        echo "----- edit boot serial log (tail) -----" >&2
-        grep -aE "^gate: step|prism-wm|buddhafinger|prismd: (placed|connection|surface|refused|no clipboard)|prismterm: |session: (launched|control)" \
-            "$WORK/edit-serial.log" | tail -40 | sed 's/^/  edit: /' >&2
-        tail -20 "$WORK/edit-serial.log" | sed 's/^/  edit: /' >&2
-    fi
-    [ "$rc" -eq 0 ] || return 1
-    echo "PASS: in the split session, prism-open opened a file in buddhafinger's own window, which took :wq and saved it; a note opened there from the launcher took a click, a drag, the wheel, F5, Shift+arrows, typing and :w, and its cursor went hollow while the terminal had the keyboard; text copied in one terminal was pasted at another's prompt without running, and put in buddhafinger with \"+p"
-}
-
-stage_tile() {
-    local rc=0 out marker
-    out="$(boot_tile)" || rc=1
-    printf '%s\n' "$out"
-    boot_times tile "$WORK/tile-serial.log"
-    if [ "$rc" -eq 0 ]; then
-        for marker in "SPLIT " "MODE " "RESIZE " "ARROW " "LEAVE " "CURSOR " "DRAG " "ONCE "; do
-            if ! printf '%s\n' "$out" | grep -qF "$marker"; then
-                echo "FAIL: the tile boot did not report '$marker'" >&2
-                rc=1
-            fi
-        done
-    fi
-    if [ "$rc" -ne 0 ] && [ -f "$WORK/tile-serial.log" ]; then
-        echo "----- tile boot serial log (tail) -----" >&2
-        grep -aE "prism-wm|prismd: (placed|connection|surface|refused)|session: (launched|control)" \
-            "$WORK/tile-serial.log" | tail -40 | sed 's/^/  tile: /' >&2
-        tail -20 "$WORK/tile-serial.log" | sed 's/^/  tile: /' >&2
-    fi
-    [ "$rc" -eq 0 ] || return 1
-    echo "PASS: in the split session, Alt+Enter and Alt+Shift+Enter split the selected terminal, Alt+V, Down and Alt+Down moved the marked border, and a pointer drag moved it back, each chord once"
-}
-
-stage_logout() {
-    local rc=0 out marker
-    out="$(boot_logout)" || rc=1
-    printf '%s\n' "$out"
-    boot_times logout "$WORK/logout-serial.log"
-    if [ "$rc" -eq 0 ]; then
-        for marker in "CHORD " "LOGOUT " "GONE " "SAMEPID " "RELOGIN "; do
-            if ! printf '%s\n' "$out" | grep -qF "$marker"; then
-                echo "FAIL: the logout boot did not report '$marker'" >&2
-                rc=1
-            fi
-        done
-    fi
-    if [ "$rc" -ne 0 ] && [ -f "$WORK/logout-serial.log" ]; then
-        echo "----- logout boot serial log (tail) -----" >&2
-        tail -40 "$WORK/logout-serial.log" | sed 's/^/  logout: /' >&2
-    fi
-    [ "$rc" -eq 0 ] || return 1
-    echo "PASS: in the split session, Alt+Shift+Q with two terminals open ended the login and every program in it, and the greeter came back and logged in again"
-}
-
-stage_music() {
-    local rc=0 out marker
-    out="$(boot_music)" || rc=1
-    printf '%s\n' "$out"
-    boot_times music "$WORK/music-serial.log"
-    if [ "$rc" -eq 0 ]; then
-        for marker in "MUSIC " "TRACK " "REFUSED "; do
-            if ! printf '%s\n' "$out" | grep -qF "$marker"; then
-                echo "FAIL: the music boot did not report '$marker'" >&2
-                rc=1
-            fi
-        done
-        python3 "$PROJECTS_DIR/harland/tools/wav_continuity.py" match "$WORK/music/out.wav" \
-            --reference "$WORK/jamzgate.s16" --max-diff 0 || rc=1
-    fi
-    if [ "$rc" -ne 0 ] && [ -f "$WORK/music-serial.log" ]; then
-        echo "----- music boot serial log (tail) -----" >&2
-        grep -aE "prism-wm|jamz|prismd: (placed|connection|surface|refused)|session: (launched|control)" \
-            "$WORK/music-serial.log" | tail -40 | sed 's/^/  music: /' >&2
-        tail -20 "$WORK/music-serial.log" | sed 's/^/  music: /' >&2
-    fi
-    [ "$rc" -eq 0 ] || return 1
-    echo "PASS: in the split session, Music started from prism-wm's launcher, a WAV opened from the launcher's file rows played in that Music, the capture holding it sample for sample, and /bin/jamz in the terminal was refused the audio output"
 }
 
 stage_prismd() {

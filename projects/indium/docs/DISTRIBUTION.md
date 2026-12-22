@@ -1043,6 +1043,7 @@ Kernel words (before `--`):
 | `panic-on-request` | a word only, no marker file: the `PanicTest` syscall panics the kernel (`/test/panic_now`, the crash suite of `harland/tools/boot_suite.py`); without it the syscall is `-ENOSYS` |
 | `log-input` | a word only, for tests: the kernel logs the first 64 records of its virtio input devices, key codes included, so what is typed at a passphrase or login prompt is on COM1 |
 | `scrub-pass=SECONDS` | how long a background scrub of the storage pool takes to read all of it, from 1 to 31536000; default a day (harland `docs/PERSISTENT_TREE.md` §7) |
+| `vm-test` | a word only, no marker file: `boot-test`'s vm self-tests and no other, the lx boot suite's (`harland/tools/suite_machine.sh`) |
 | `init=PATH` | the program run as PID 1; default `/bin/init` |
 
 A word the kernel does not know is logged, and fails a `boot-test` boot

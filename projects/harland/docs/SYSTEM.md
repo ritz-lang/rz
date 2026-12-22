@@ -187,7 +187,7 @@ The kernel is also a hypervisor (`Vm*` calls,
 [`K/vm/`](../kernel/src/vm/)). The SVM (AMD) and VMX
 (Intel) backends run the same guest, chosen by CPUID at the first vCPU (SVM
 wins when both exist); the boot test passes on each
-(`tools/test_vm_boot.sh [svm|vmx]`: TCG for SVM, KVM for VMX). A guest's
+(`tools/boot_suite.sh lx` for SVM, under TCG; `tools/test_vm_boot.sh` for VMX, under KVM). A guest's
 hypercalls run as syscalls of the process that owns it. An SVM vCPU runs on the CPU that
 calls it, the process's home, several at once; a VMX one moves to the BSP. A host interrupt
 or NMI never reaches a guest: it exits the guest, the run loop takes it in a host interrupt
@@ -202,7 +202,7 @@ vector it waits for the guest's IF) and `VmIdle` (sleep until one comes) are ser
 the vCPU's own CPU (`vm-runner` boot test: two siblings on two APs take turns by IPI).
 lx runs each of its vCPUs this way, all at once when each has a runner CPU of its own:
 a new thread takes the next vCPU, and lxk's page-table changes reach a sibling running
-the same tables by IPI before the call returns (`test_lx_smp_boot.sh`: four threads on
+the same tables by IPI before the call returns (the lx suite's `smp`: four threads on
 four vCPUs, a futex ping-pong, an mprotect against a writer on another vCPU).
 
 ## 2. Isolation and capabilities

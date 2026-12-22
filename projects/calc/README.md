@@ -19,5 +19,5 @@ The calculator works to 34 digits and shows 16 (`DISPLAY_DIGITS`), so
 
 ```bash
 ./rz test calc
-PRISM_STAGES=launch bash projects/indium/tools/test_prism_boot.sh   # the QEMU gate: 12*3 typed and clicked show 36
+PRISM_STAGES=apps PRISM_APPS=launch bash projects/indium/tools/test_prism_boot.sh   # the QEMU gate: 12*3 typed and clicked show 36
 ```
