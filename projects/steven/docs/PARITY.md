@@ -16,7 +16,7 @@ API with a real account, beyond the scripted tests every row has.
 | TodoWrite | yes, live | drawn on the screen |
 | WebFetch | yes, live | grab and tempest's text dump, with the page title |
 | WebSearch | yes, live | the API's `web_search` server tool |
-| Task | yes, live | general-purpose and custom subagents |
+| Task | yes, live | general-purpose and custom subagents, under the session's rules, sandbox and granted directories, with its MCP tools (an agent's `tools:` list narrows those too) and its `/rewind` checkpoints |
 | AskUserQuestion | yes, live | the TUI's picker, or a line from a pipe |
 | ExitPlanMode | yes, live | approval leaves plan mode |
 | Skill | yes, live | |

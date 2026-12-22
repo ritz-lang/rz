@@ -6,6 +6,7 @@ import ritzlib.fs { path_dirname }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.json { Json, json_parse }
 import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.timer { now_millis }
@@ -24,7 +25,7 @@ import lib.tools { ToolKind }
 import lib.trace { Approval, REFUSED, TurnTrace }
 import lib.transport { Transport }
 
-import lib.session { Session, run_user_turn_traced, session_new }
+import lib.session { LoopError, Session, run_user_turn_traced, session_new }
 
 # Run the tool calls of the conversation's last message, the model's
 # reply, in order: one result for each.
@@ -163,7 +164,7 @@ fn prompt_tool_says(session: @&Session, name: StrView, input: @Json) -> Option<b
         Ok(j) => j
         Err(_) => return None
     let tool: String = string_from(session.prompt_tool.as_view())
-    let outcome: ToolOutcome = session.tools.run(tool.as_view(), @request)
+    let outcome: ToolOutcome = session.tools.call_mcp(tool.as_view(), @request)
     if outcome.is_error
         return None
     behavior_of(outcome.text.as_view())
@@ -180,8 +181,10 @@ pub fn behavior_of(text: StrView) -> Option<bool>
 
 # Task: a subagent, a session of its own on the same transport, does the
 # prompt's work with the coding tools and its final reply is the result.
-# It shares the workspace, the web and the user (approvals and questions
-# go to the same trace), but not the transcript, and cannot start a Task.
+# It works under the session's rules, sandbox and grants, and shares the
+# workspace, the web, the MCP servers, the checkpoints and the user
+# (approvals and questions go to the same trace), but not the transcript,
+# and cannot start a Task.
 fn run_task<T: Transport, R: TurnTrace>(
     session: @&Session, transport: @&T, id: StrView, input: @Json, trace: @&R
 ) -> ToolOutcome
@@ -205,9 +208,11 @@ fn run_task<T: Transport, R: TurnTrace>(
     child.set_settings(session.rules.clone(), session.hooks.clone())
     child.subagent = true
     child.parent_tool = string_from(id)
+    child.set_prompt_tool(session.prompt_tool.as_view())
     match session.tools.web
         Some(web) => child.set_web(web)
         None => pass
+    session.tools.lend_to(@&child.tools)
     var system: String = string_new()
     match agent
         Some(a) =>
@@ -217,7 +222,9 @@ fn run_task<T: Transport, R: TurnTrace>(
     system.push_str(session.system.as_view())
     system.push_str(SUBAGENT_NOTE)
     child.set_system(system.as_view())
-    match run_user_turn_traced(@&child, transport, prompt, trace)
+    let ran: Result<String, LoopError> = run_user_turn_traced(@&child, transport, prompt, trace)
+    session.tools.take_back(@&child.tools)
+    match ran
         Ok(text) =>
             if text.as_view().trim().is_empty()
                 return ToolOutcome { text: string_from(NO_REPORT), is_error: true, attachment: None }
