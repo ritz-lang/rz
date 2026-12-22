@@ -73,7 +73,7 @@ the framebuffer, not by trusting a process's word.
 
 `edit` boots to the first prompt, then:
 
-  OPEN    `prism-open /tmp/native.txt` at the prompt asks the session to
+  OPEN    `prism-open /home/harland/native.txt` at the prompt asks the session to
           open the file; it launches buddhafinger, the file's app, which
           prismd connects beside the terminal.
   WINDOW  prismd makes (or the WM places) buddhafinger's toplevel, and the
@@ -648,7 +648,7 @@ CHORD_STEPS: tuple[ChordStep, ...] = (
 # editor's window, and the editor's message line on opening a file that is
 # not there yet (its status line is bold, which the decoder does not read).
 EDIT_APP = "buddhafinger"
-EDIT_FILE = "/tmp/native.txt"
+EDIT_FILE = "/home/harland/native.txt"
 EDIT_TEXT = "native"
 EDIT_OPENED = f'"{EDIT_FILE}" [New]'
 _REVOKED = re.compile(r"prismd: connection (\d+) revoked")

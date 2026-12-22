@@ -213,11 +213,12 @@ path (`..` folded, links followed) against the caller's NAMESPACE entries,
 and needs one entry that reaches it with every right the call needs. A root
 narrowed from the whole tree is a mount, and a narrower capability above it
 does not reach into it: a read-only `/etc` does not reach `/etc/authd`.
-authd's `session_view` (`authd/lib/view.ritz`) makes the eight mounts a
+authd's `session_view` (`authd/lib/view.ritz`) makes the mounts a
 session is spawned with, exact-caps: `/bin`, `/usr`, `/etc` and `/share`
-read-only; `/dev` (a terminal's pty), the home and `/tmp` read-write; and
-`/sys/boot` read-only, for `uname`. sshd gives a login's session the same
-view.
+read-only; `/dev` (a terminal's pty) and the home read-write; and
+`/sys/boot` read-only, for `uname`. The machine's `/tmp` is not among them:
+a login's `TMPDIR` is `~/.cache/tmp/<job>`, under its user's key. sshd loads
+no key, so the home may be locked, and its sessions get `/tmp` as well.
 - **Revoke:** ending a job covers the session case. A general cascading
   revoke, for grants to processes outside the job, can come later.
 
@@ -333,8 +334,8 @@ NAMESPACE can.
 - **The kernel holds every loaded key.** The filesystem runs in the
   kernel, so a compromised kernel reads every logged-in user's files.
 - **Copies outside the home dataset** leak data: `/tmp`, caches,
-  thumbnails, search indexes and swap. Each user's `/tmp` and caches live
-  in a dataset under the user's key. Swap, when it exists, uses a key
+  thumbnails, search indexes and swap. A login's `TMPDIR` and `~/.cache` are
+  in its home's dataset, under the user's key. Swap, when it exists, uses a key
   thrown away at shutdown.
 
 ### FDE

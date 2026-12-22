@@ -180,8 +180,9 @@ pub fn cmdline_pack(strings: StrView, out: [u8]) -> StrView
 
 # The entry every process receives. TMPDIR names the RAM-only scratch
 # directory (fs/route.ritz TMP_DIR), so a program's scratch files never
-# reach the storage device. A spawn may add entries beside it. It is never
-# dropped, and a supplied copy of this same entry is not written twice.
+# reach the storage device. A spawn may add entries beside it, or give the
+# name a value of its own: a login's TMPDIR is in its user's home. The name
+# is never missing and never written twice.
 pub const ENVIRON: [1]StrView = ["TMPDIR=/tmp"]
 
 # A spawn's extra environment, beside ENVIRON. An OAuth token is one short
@@ -315,13 +316,26 @@ fn captured_text(i: i32) -> StrView
         len = len + 1
     StrView { ptr: @env_buf[start], len: len }
 
-# True when `text` is already one of ENVIRON, so the layout does not write
-# the kernel entry a second time.
-fn is_kernel_entry(text: StrView) -> bool
+# Whether the entry `text` sets the name that the ENVIRON entry `e` does:
+# it starts with e's `NAME=`.
+fn sets_name_of(text: StrView, e: StrView) -> bool
+    text.starts_with(e.take(e.find_byte('=') + 1))
+
+# Whether `text` names one of ENVIRON, whose place in the layout it takes.
+fn names_kernel_entry(text: StrView) -> bool
     for e in ENVIRON
-        if text.eq(e)
+        if sets_name_of(text, e)
             return true
     false
+
+# What the child gets for the ENVIRON entry `e`: the first captured entry of
+# that name, else `e`.
+fn kernel_entry(e: StrView) -> StrView
+    for i in 0..env_count as i64
+        let extra: StrView = captured_text(i as i32)
+        if sets_name_of(extra, e)
+            return extra
+    e
 
 # Where args_layout put things, as user addresses: the child's RSP and the
 # argv and envp vectors its _start gets in RSI and RDX.
@@ -346,19 +360,19 @@ fn put_word(at: u64, i: i64, v: u64)
 # with their NULs), ENVIRON, and the last env_capture below `top`, the
 # first address past the child's stack, in the address space that is
 # current: the strings at the top, below them envp and argv, each
-# NULL-terminated, 16-aligned. ENVIRON comes first. A captured entry that
-# repeats one of those strings is not written again. At most ARGV_BYTES_MAX
+# NULL-terminated, 16-aligned. ENVIRON's names come first, each with the
+# captured value when there is one (kernel_entry). At most ARGV_BYTES_MAX
 # plus ENV_BYTES_MAX, ENVIRON, and the two vectors below `top`.
 pub fn args_layout(top: u64, argc: i32, string_bytes: i64) -> ArgsLayout
     var env_bytes: i64 = 0
     var envc: i64 = 0
     for e in ENVIRON
-        env_bytes = env_bytes + e.len() + 1
+        env_bytes = env_bytes + kernel_entry(e).len() + 1
         envc = envc + 1
     var n: i32 = 0
     while n < env_count
         let extra: StrView = captured_text(n)
-        if not is_kernel_entry(extra)
+        if not names_kernel_entry(extra)
             env_bytes = env_bytes + extra.len() + 1
             envc = envc + 1
         n = n + 1
@@ -379,12 +393,12 @@ pub fn args_layout(top: u64, argc: i32, string_bytes: i64) -> ArgsLayout
     var k: i64 = 0
     for e in ENVIRON
         put_word(envp, k, at)
-        at = put_cstr(at, e)
+        at = put_cstr(at, kernel_entry(e))
         k = k + 1
     n = 0
     while n < env_count
         let extra: StrView = captured_text(n)
-        if not is_kernel_entry(extra)
+        if not names_kernel_entry(extra)
             put_word(envp, k, at)
             at = put_cstr(at, extra)
             k = k + 1
