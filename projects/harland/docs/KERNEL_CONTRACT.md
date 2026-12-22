@@ -781,6 +781,7 @@ this table lists exactly its variants (checked by
 | -38 | ENOSYS | NoSys | Syscall not implemented |
 | -39 | ENOTEMPTY | NotEmpty | Directory not empty |
 | -40 | ELOOP | Loop | Too many symbolic links in a path |
+| -75 | EOVERFLOW | Overflow | Value too large (a seek past the largest file position) |
 | -256 | ENOTNATIVE | NotNative | ELF has no Harland ABI note, or a note of another version |
 
 The ELF loader's failures are not errnos: `loader/image.ritz` returns an

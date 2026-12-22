@@ -265,6 +265,8 @@ STAT_OK = r"[test] stat_test ... [stat_test] PASS: /tmp and /var\nPASS (exit=0)\
 FSYNC_OK = r"[test] fsync_test ... [fsync_test] PASS: /tmp and /var\nPASS (exit=0)\n"
 # indium's dir_test listed /var as well as /tmp.
 DIR_OK = r"[test] dir_test ... [dir_test] PASS: /tmp and /var\nPASS (exit=0)\n"
+# tier1's seek_test checked /var as well as /tmp.
+SEEK_OK = r"[test] seek_test ... [seek_test] PASS: /tmp and /var\nPASS (exit=0)\n"
 # indium's tmp_test: TMPDIR, the 01777 RAM-only /tmp, write/read/list/remove/rename
 # there. A first boot of its disk; a reboot adds "empty after
 # a reboot", which tools/test_tier1_boot.sh requires of grub-reboot and
@@ -374,7 +376,7 @@ RING_DUMP_END = r"\n=== END RING BUFFER ===\n"
 # dump repeating it.
 RING_OK = (KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_START
            + KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_END)
-PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + PTY_POLL_OK + SUITE_PASSED + INIT_EXIT
+PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + SEEK_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + PTY_POLL_OK + SUITE_PASSED + INIT_EXIT
 
 
 @pytest.fixture
@@ -662,7 +664,7 @@ def test_busy_children_coarsely_paired_by_load_pass(tree):
     serial = (RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + TIMER_OK
               + BUSY_PAIRED_9
               + SCHED_OK
-              + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + PTY_POLL_OK
+              + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + SEEK_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + PTY_POLL_OK
               + SUITE_PASSED + INIT_EXIT)
     r = _run(tree, serial)
     assert r.returncode == 0, r.stdout + r.stderr
@@ -1066,6 +1068,7 @@ def test_var_tests_on_tmp_alone_fail(tree):
         ("stat_test", STAT_OK),
         ("fsync_test", FSYNC_OK),
         ("dir_test", DIR_OK),
+        ("seek_test", SEEK_OK),
     )])
 
 

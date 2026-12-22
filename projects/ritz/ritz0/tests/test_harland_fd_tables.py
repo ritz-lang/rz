@@ -675,7 +675,7 @@ impl PoolOpen
         Err(Errno.Io)
 
 impl PoolList
-    pub fn fill(self: @&PoolList, out: Span<u8>, listed: i32) -> Result<DirentFill, Errno>
+    pub fn fill(self: @&PoolList, out: Span<u8>) -> Result<DirentFill, Errno>
         Err(Errno.Io)
 
 pub fn pool_fd_open(path: StrView, flags: i32, mode: u32) -> Result<PoolFd, Errno>
@@ -701,7 +701,7 @@ STUBS = {
     "fs/sysdata.ritz": SYSDATA_STUB,
     "fs/pool_fd.ritz": POOL_FD_STUB,
 }
-REAL = ["cap/types.ritz", "fs/fd.ritz", "fs/parked.ritz", "fs/pipe.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz"]
+REAL = ["cap/types.ritz", "fs/fd.ritz", "fs/parked.ritz", "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz"]
 
 
 def _compile(compiler, tmp_path, path, name, extra=()):
@@ -741,7 +741,7 @@ def _run(compiler, tmp_path, src, modules):
 
 FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "goliath/blob_id.ritz", "goliath/blob_store.ritz",
               "goliath/error.ritz", "goliath/namespace.ritz", "fs/kfs.ritz", "fs/links.ritz", "fs/dirent.ritz", "fs/fd.ritz",
-              "fs/pipe.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz",
+              "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz",
               "fs/open_plan.ritz", "fs/parked.ritz",
               "fs/route.ritz", "fs/passage_tree.ritz", "fs/sysdata.ritz", "fs/pool_fd.ritz", "syscall/errno.ritz",
               # fs/syscall.ritz's open and mkdirat ask the subtree gate.
@@ -763,6 +763,7 @@ FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "goliath/blob_id.ritz"
 FS_PRELUDE = """\
 import ritzlib.option
 import syscall.errno { Errno }
+import fs.seek { Whence }
 import fs.syscall
 import fs.vfs { O_RDONLY, O_WRONLY, O_CREAT, O_DIRECTORY }
 import ritzlib.span { span_from_ptr }
@@ -1079,6 +1080,11 @@ def test_process_holds_fds_up_to_the_cap(compiler, tmp_path):
 # nothing is freed twice. stdio and unopened fds don't dup. sys_dup is not
 # in the syscall table yet; this pins what wiring it will expose.
 DUP = FS_PRELUDE + """\
+fn rewinds(fd: i32) -> bool
+    match sys_lseek(fd, 0, Whence.Set as i32)
+        Ok(at) => at == 0
+        Err(_) => false
+
 fn main() -> i32
     let base: i64 = heap_live()
     if fs_process_start(1) != 0
@@ -1089,7 +1095,7 @@ fn main() -> i32
         return 3
     if sys_close(3) != 0 or is_fs_fd(3)
         return 4
-    if sys_lseek(4, 0, SEEK_SET) != 0 or not reads(4, c"alpha", 5)
+    if not rewinds(4) or not reads(4, c"alpha", 5)
         return 5
     if sys_close(4) != 0 or is_fs_fd(4) or sys_close(4) != Errno.BadF as i64
         return 6
