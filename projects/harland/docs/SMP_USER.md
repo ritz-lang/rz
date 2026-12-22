@@ -295,13 +295,14 @@ Design (#4880, in `kernel/src/mm/tlb.ritz`):
 **CPU-level sleep.** Each CPU's idle loop does the same handshake against its own work:
 
 1. With IF=0, `xchg pc_idle, 1`.
-2. Re-check: any process on this CPU RUNNING, or the mailbox non-empty? If so, set `pc_idle = 0` and run it. The re-check repeats for up to `IDLE_POLL_US` (2 ms) before the halt, still with IF=0, so a kick that arrives during it stays pending and the next look sees the work.
+2. Re-check: any process on this CPU RUNNING, or the mailbox non-empty? If so, set `pc_idle = 0` and run it. The re-check repeats for the CPU's poll window, `IDLE_POLL_US` (500 µs) or 0 on a busy host (below), before the halt. Each look runs with IF=0, and interrupts open between looks; the last look's miss leaves IF=0, so a kick after it stays pending.
 3. Otherwise `sti; hlt`. A kick sent after step 1 is held pending while IF=0. `sti`'s interrupt shadow delivers it right after `hlt` starts, so it is never lost.
 
 A waker that made a process on another CPU RUNNING reads that CPU's `pc_idle` after its CAS, which is a locked op and therefore a full barrier. It sends the kick only if `pc_idle` is 1. Mailbox posts always kick (§2), because they are rare.
 
 **Consequences:**
 
+- **A CPU polls only while the host leaves it alone** (`proc/idlepoll.ritz`). On an oversubscribed host two vCPUs can share one real CPU, and the poll then holds it from the vCPU it waits for: a forwarded syscall took the whole poll and a wake, about 610 µs instead of 20. Each CPU registers for KVM's steal time (`arch/x86_64/steal.ritz`, `/sys/cpu/<n>/steal_ns`). One that lost over 100 µs since it last went idle halts at once for the next 100 ms. TCG and bare metal count no steal time, so a CPU there always polls.
 - A process that is already RUNNING gets no IPI. A wake to a busy CPU (not idle) sends none either: the process runs at that CPU's next pick. netd spinning in user mode is therefore never interrupted by notifies it does not need.
 - The BSP-only gates go away (#4881). The three `lapic_is_bsp` tests in `waitset.ritz` become "CAS the owner, kick its CPU if idle", and `waitq_can_park` becomes "a current process on this CPU". The AP call runs on the idle context since #4879, which has no current process, so its driver wait still cannot park; no IRQ handler calls a driver wait.
 - **The shm detach sweep stays on the BSP.** It edits BSP-owned shm rows and may post `UNMAP` and wait, so only the BSP runs it: its tick over CPL 3, its idle loop, and a wait collecting on the BSP. A wait on an AP leaves it to the BSP, and the tick over kernel code wakes only holders on the BSP to sweep.
