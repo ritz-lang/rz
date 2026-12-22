@@ -844,6 +844,7 @@ refused with `-EPERM`; the operation never reaches the subsystem.
 | VcpuWait | CAP_VM | CREATE |
 | VcpuRegs | CAP_VCPU | READ |
 | VcpuInject | CAP_VCPU | SEND |
+| VcpuIrq | CAP_VCPU, and a CAP_IRQ handle | SEND on the vCPU |
 | VmTimer | the running vCPU, and only during its hypercall | (the handler rejects any other caller) |
 | VmIpi, VmIdle | a guest's vCPU, served on its own CPU | (a process gets Inval) |
 

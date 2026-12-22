@@ -57,6 +57,9 @@ def test_exit_quiesces_on_the_kernel_pml4_before_anything_is_freed():
     body = _fn_body(PROCESS.read_text(), "sys_exit_impl")
     q = body.index("driver_quiesce(me.pid as u32, my_pml4)")
     assert body.index("vmm_switch_pml4(g_kernel_pml4)") < q
+    # A guest that drives the device itself (an SR-IOV VF) stops first, or a
+    # vCPU on another CPU could program it again after its reset.
+    assert body.index("vm_process_end(me.pid)") < q
     assert q < body.index("cap_retire_held_shm(")
     assert q < body.index("cap_table_free_pid(")
     assert q < body.index("vmm_free_pml4(my_pml4)")

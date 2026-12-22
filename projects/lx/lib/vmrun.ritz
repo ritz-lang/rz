@@ -21,19 +21,23 @@ import libvm.machine { KERNEL_GPA, KERNEL_LIMIT }
 import lib.args { GuestSetup, write_arg_block, write_launch_path, write_no_args, write_setup }
 import lib.hostnet { HostNet }
 import lib.layout {
-    ARG_BYTES, ARG_GPA, ELF_FILE_GPA, ELF_FILE_MAX, EXCHANGE_GPA, NET_SPAN_BYTES,
+    ARG_BYTES, ARG_GPA, ELF_FILE_GPA, ELF_FILE_MAX, EXCHANGE_GPA, NET_SPAN_BYTES, VF_GPA,
+    VF_SPAN_BYTES,
 }
 import lib.memplan { GuestPlan, PlanError, POOL_GPA, guest_plan }
+import lib.vfhost { VfHostError }
 
 # Why a guest did not run to an exit code.
 pub enum RunError
     Memory(u64, PlanError)  # the guest memory asked for, in bytes, has no plan
     Vm(VmError)             # the guest could not be built or run
+    Vf(VfHostError)         # the guest's virtual function could not be mapped into it
 
 # Where the block that write_no_args leaves ends.
 const NO_ARGS_BYTES: i64 = 8
 
 const MISMATCH_FIX: StrView = "fix: rebuild the image so /bin/linux and /bin/lxk.elf come from one lx"
+pub const VF_FIX: StrView = "fix: --net vf needs a free SR-IOV virtual function, and VF to take it"
 const NO_HARDWARE_FIX: StrView = "fix: run on a CPU with VMX or SVM: under qemu, `-accel kvm -cpu host`, or `+svm,+npt` on TCG"
 
 impl RunError
@@ -51,6 +55,7 @@ impl RunError
                 match e
                     NoHardware => out.push_str("; lx needs one")
                     NoVirt | Guest | Host => pass
+            Vf(e) => format_into(@&out, "no virtual function: {e.message()}")
         out
 
     # One line: what to do about it.
@@ -64,6 +69,7 @@ impl RunError
                     NoHardware => NO_HARDWARE_FIX
                     NoVirt(_) => "fix: turn on SVM or VMX, or give qemu `+svm,+npt`"
                     Guest | Host => MISMATCH_FIX
+            Vf(_) => VF_FIX
 
 # Talk prints the guest banner on stdout. Quiet keeps a pipe stage's stdout
 # for the guest alone.
@@ -100,34 +106,43 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
         Ok(p) => p
         Err(e) => return Err(RunError.Memory(setup.memory, e))
     let program = Program { elf: elf_bytes, exe: exe, args: args }
-    match run_planned(@lxk, lxk_bytes, @plan, @program, setup, report)
+    var net: HostNet = HostNet.new()
+    var guest: Guest = match build_guest(@lxk, lxk_bytes, @plan, @program, setup, net.on_vf())
+        Ok(g) => g
+        Err(e) => return Err(RunError.Vm(e))
+    match net.lend_vf(@guest.memory, guest.vcpus[0])
+        Ok(_) => pass
+        Err(e) => return Err(RunError.Vf(e))
+    match report
+        GuestReport.Talk => print("lx: guest\n")
+        GuestReport.Quiet => pass
+    let on_park: OnPark = if args.len == 0 then OnPark.Fail else OnPark.Resume
+    let ran: Result<i32, VmError> = run_to_exit(@&guest, @&net, on_park)
+    report_exits(@guest, @net)
+    net.close()
+    match ran
         Ok(code) => Ok(code)
         Err(e) => Err(RunError.Vm(e))
 
-fn run_planned(
+# The guest that runs `program` under lxk, ready to start: `on_vf` when it
+# is to be lent a virtual function (HostNet.lend_vf).
+fn build_guest(
     lxk: @Image, lxk_bytes: Span<u8>, plan: @GuestPlan, program: @Program, setup: @GuestSetup,
-    report: GuestReport,
-) -> Result<i32, VmError>
+    on_vf: bool,
+) -> Result<Guest, VmError>
     var boot: BootMemory = BootMemory.new(plan.window_bytes())?
     boot.load_kernel(lxk, lxk_bytes)?
     boot.map_large(POOL_GPA, plan.end - POOL_GPA)?
     boot.map_large(EXCHANGE_GPA, NET_SPAN_BYTES)?
+    if on_vf
+        boot.map_large(VF_GPA, VF_SPAN_BYTES)?
     # An exec stages any image up to ELF_FILE_MAX there, not only this one.
     boot.map(ELF_FILE_GPA, ELF_FILE_MAX)?
     if not boot.window.write(ELF_FILE_GPA, program.elf)
         return Err(VmError.Guest("elf does not fit"))
     boot.post(ELF_FILE_GPA, program.elf.len, setup.memory)?
     write_arguments(boot.window.fixed(ARG_GPA, ARG_BYTES as i64), program, setup)?
-    var guest: Guest = Guest.new(boot.window, setup.cpus)?
-    match report
-        GuestReport.Talk => print("lx: guest\n")
-        GuestReport.Quiet => pass
-    var net: HostNet = HostNet.new()
-    let on_park: OnPark = if program.args.len == 0 then OnPark.Fail else OnPark.Resume
-    let ran: Result<i32, VmError> = run_to_exit(@&guest, @&net, on_park)
-    report_exits(@guest, @net)
-    net.close()
-    ran
+    Guest.new(boot.window, setup.cpus)
 
 # With LX_EXITS set, the VM exits the guest made, all vCPUs together, and
 # which way its sockets went: a benchmark's measure of a network tier.

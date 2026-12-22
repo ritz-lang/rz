@@ -1,0 +1,90 @@
+# vfsetup: what /bin/lx tells the guest of the SR-IOV virtual function it
+# runs on (harland docs/NETWORK_FASTPATH.md section 3, tier 3g).
+#
+# With `--net vf` lx holds a VF of its own. It maps the VF's registers, its
+# one DMA run and the network stack's image (vf/main.ritz) into the guest
+# and leaves this record at layout.VF_SETUP_GPA. lxk calls the stack at
+# `entry` with a VfCall; the stack serves the app exchange at
+# layout.EXCHANGE_GPA that lib.netmap's GuestLink runs over, so netd is on
+# no socket's path. Without a VF the page reads as zeroes: no record.
+
+import ritzlib.endian {
+    endian_read_u32_le, endian_read_u64_le, endian_write_u32_le, endian_write_u64_le,
+}
+import ritzlib.option { Option }
+
+import lib.layout { VF_GPA, VF_IMAGE_LIMIT }
+
+# What lxk asks of the stack, which answers with an i64.
+pub enum VfCall: u64
+    Start = 1                   # bring the VF up, DHCP begun: 0, or -1 when it did not come up
+    Pass = 2                    # one pass over the frames, timers and sockets: 1 when it found work
+    Address = 3                 # the leased IPv4 address, 0 while there is none
+    ParkMs = 4                  # how long the guest may sleep, 0 for not at all
+    Arm = 5                     # a pass that ends with the interrupt armed: 1 when it found work
+    Prefix = 6                  # the leased subnet's prefix length, 32 when the lease named none
+
+pub struct VfSetup
+    entry: u64                  # the stack's entry point
+    vf: u32                     # the VF's index
+    mac: [6]u8                  # the MAC netd gave it
+    seed: u32                   # for the stack's ports and sequence numbers, not 0
+    tsc_per_ms: u64             # the TSC's rate, not 0
+    iova: u64                   # where the VF sees the run at layout.VF_DMA_GPA
+    dns: Option<[4]u8>          # netd's DNS server
+
+const MAGIC: u64 = 0x3146565F584C       # "LX_VF1"
+const OFF_MAGIC: i64 = 0
+const OFF_ENTRY: i64 = 8
+const OFF_TSC: i64 = 16
+const OFF_IOVA: i64 = 24
+const OFF_VF: i64 = 32
+const OFF_SEED: i64 = 36
+const OFF_MAC: i64 = 40
+const OFF_HAS_DNS: i64 = 46
+const OFF_DNS: i64 = 48
+pub const VF_SETUP_BYTES: i64 = 52
+
+impl VfSetup
+    # Store the record at the start of `out`. False, with nothing written,
+    # when `out` is shorter than VF_SETUP_BYTES.
+    pub fn store(self: @VfSetup, out: [u8]) -> bool
+        if out.len < VF_SETUP_BYTES
+            return false
+        endian_write_u64_le(out, OFF_MAGIC, MAGIC)
+        endian_write_u64_le(out, OFF_ENTRY, self.entry)
+        endian_write_u64_le(out, OFF_TSC, self.tsc_per_ms)
+        endian_write_u64_le(out, OFF_IOVA, self.iova)
+        endian_write_u32_le(out, OFF_VF, self.vf)
+        endian_write_u32_le(out, OFF_SEED, self.seed)
+        for i in 0..6
+            out[OFF_MAC + i] = self.mac[i]
+        out[OFF_HAS_DNS] = 0
+        match self.dns
+            Some(ip) =>
+                out[OFF_HAS_DNS] = 1
+                for i in 0..4
+                    out[OFF_DNS + i] = ip[i]
+            None => pass
+        true
+
+    # The record at the start of `page`. None when there is none, or it
+    # names no entry in the stack's image, no clock rate or no seed.
+    pub fn load(page: [u8]) -> Option<VfSetup>
+        if page.len < VF_SETUP_BYTES or endian_read_u64_le(page, OFF_MAGIC) != MAGIC
+            return None
+        let entry: u64 = endian_read_u64_le(page, OFF_ENTRY)
+        let tsc_per_ms: u64 = endian_read_u64_le(page, OFF_TSC)
+        let seed: u32 = endian_read_u32_le(page, OFF_SEED)
+        if entry < VF_GPA or entry >= VF_IMAGE_LIMIT or tsc_per_ms == 0 or seed == 0
+            return None
+        var mac: [6]u8 = [0; 6]
+        for i in 0..6
+            mac[i] = page[OFF_MAC + i]
+        var dns: Option<[4]u8> = None
+        if page[OFF_HAS_DNS] != 0
+            dns = Some([page[OFF_DNS], page[OFF_DNS + 1], page[OFF_DNS + 2], page[OFF_DNS + 3]])
+        Some(VfSetup {
+            entry: entry, vf: endian_read_u32_le(page, OFF_VF), mac: mac, seed: seed,
+            tsc_per_ms: tsc_per_ms, iova: endian_read_u64_le(page, OFF_IOVA), dns: dns,
+        })

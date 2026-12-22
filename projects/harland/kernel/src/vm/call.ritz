@@ -11,7 +11,7 @@ import arch.x86_64.exceptions { irq_vector_count }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import cap.table { CapTable, cap_table_get, cap_table_lookup, cap_table_insert, cap_process_has }
 import cap.types {
-    CapEntry, CapHandle, CAP_TYPE_VM, CAP_TYPE_VCPU, CAP_TYPE_HYPERVISOR,
+    CapEntry, CapHandle, CAP_TYPE_VM, CAP_TYPE_VCPU, CAP_TYPE_HYPERVISOR, CAP_TYPE_IRQ,
     CAP_RIGHT_CREATE, CAP_RIGHT_WRITE, CAP_RIGHT_DELETE,
     CAP_RIGHT_EXECUTE, CAP_RIGHT_READ, CAP_RIGHT_SEND,
     cap_handle_unpack, cap_handle_pack, cap_handle_is_valid, cap_has_right,
@@ -24,7 +24,9 @@ import mm.vmm {
     vmm_map_page, vmm_unmap_page, phys_to_virt,
 }
 import proc.table { proc_current_pid }
+import proc.waitset { irq_object_vector }
 import syscall.errno { Errno }
+import syscall.runtime.driver { held_object }
 import syscall.runtime.memory { sys_munmap_handler }
 import vm.runner { RunShare }
 import vm.guest {
@@ -34,7 +36,7 @@ import vm.guest {
 import vm.svm {
     vm_present, vm_hyper_op, vm_alloc, vm_free, vm_map_user, vcpu_alloc, vcpu_drop, vcpu_run,
     vcpu_set_rip, vcpu_rax, vcpu_exits, vcpu_probe_cpl3, vcpu_inject, vm_timer_arm, vm_guest_writes,
-    vm_writes_reset, runner_start, runner_wait,
+    vm_writes_reset, runner_start, runner_wait, DeviceIrq, vcpu_bind_irq,
 }
 
 # 32 GiB. The low 4 GiB is the boot identity map, so the guest page cannot
@@ -172,6 +174,24 @@ pub fn sys_vcpu_inject_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         0
     else
         Errno.Inval as i64
+
+# VcpuIrq(vcpu, irq, vector): the device interrupt behind the caller's IRQ
+# handle goes into its vCPU as `vector` from now on, 0 to stop
+# (vm/svm.ritz vcpu_bind_irq). Needs SEND on the vCPU, as VcpuInject does,
+# and an IRQ handle: Perm without one, NoDev once its device is gone.
+pub fn sys_vcpu_irq_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let id: u64 = match cap_object(rdi, CAP_TYPE_VCPU, CAP_RIGHT_SEND)
+        Ok(n) => n
+        Err(e) => return e as i64
+    let object_id: u64 = match held_object(proc_current_pid() as u32, rsi, CAP_TYPE_IRQ)
+        Some(o) => o
+        None => return Errno.Perm as i64
+    let msix: u8 = match irq_object_vector(object_id)
+        Some(v) => v
+        None => return Errno.NoDev as i64
+    match vcpu_bind_irq(id as i64, DeviceIrq { object: object_id, msix: msix }, rdx)
+        Ok(_) => 0
+        Err(e) => e as i64
 
 pub fn sys_vm_timer_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     vm_timer_arm(rdi, rsi)

@@ -4,7 +4,9 @@
 # path longer than the name buffer, is refused. A real interpreter path
 # is recorded so the caller can load it beside the image.
 
-import ritzlib.endian { endian_read_u16_le, endian_read_u32_le, endian_read_u64_le }
+import ritzlib.endian {
+    endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u64_le,
+}
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
@@ -32,6 +34,7 @@ pub enum ImageError
     TooMany
     Interp
     Outside
+    BadReloc
 
 # One PT_LOAD, already slid by the bias a dynamic image asked for.
 pub struct Segment
@@ -237,6 +240,76 @@ impl Image
         if rem == 0
             return Some(end)
         add_u64(end, page - rem)
+
+const PT_DYNAMIC: i64 = 2
+const DYN_BYTES: u64 = 16
+const DT_NULL: u64 = 0
+const DT_RELA: u64 = 7
+const DT_RELASZ: u64 = 8
+const RELA_BYTES: u64 = 24
+const R_X86_64_RELATIVE: u64 = 8
+
+# Byte offset in `dest`, whose byte 0 is address `base`, of the `len` bytes
+# at `vaddr`. Err(Outside) when they are not all in it.
+fn placed_at(dest: [u8], base: u64, vaddr: u64, len: u64) -> Result<i64, ImageError>
+    if vaddr < base
+        return Err(ImageError.Outside)
+    let off: u64 = vaddr - base
+    let room: u64 = dest.len as u64
+    if len > room or off > room - len
+        return Err(ImageError.Outside)
+    Ok(off as i64)
+
+# Apply a position-independent image's relocations to its loads, already in
+# `dest`, whose byte 0 is address `bias`: the address the image was planned
+# at. An image with no dynamic table has none. Err(Truncated) for a table
+# outside the file, Err(Outside) for one, or a place it names, outside
+# `dest`, and Err(BadReloc) for any kind but RELATIVE, the only one a link
+# with no undefined symbol leaves.
+pub fn relocate(file: [u8], dest: [u8], bias: u64) -> Result<(), ImageError>
+    let image: Image = plan_image(file, bias)?
+    # plan_image checked the program headers lie in the file.
+    let phoff: i64 = endian_read_u64_le(file, 32) as i64
+    for n in 0..image.phnum as i64
+        let at: i64 = phoff + n * PHENT
+        if endian_read_u32_le(file, at) == PT_DYNAMIC
+            let table: u64 = match add_u64(endian_read_u64_le(file, at + 16), bias)
+                Some(v) => v
+                None => return Err(ImageError.Outside)
+            return apply_dynamic(dest, bias, table, endian_read_u64_le(file, at + 40))
+    Ok(())
+
+fn apply_dynamic(dest: [u8], bias: u64, table: u64, bytes: u64) -> Result<(), ImageError>
+    let start: i64 = placed_at(dest, bias, table, bytes)?
+    var rela: u64 = 0
+    var rela_bytes: u64 = 0
+    for i in 0..(bytes / DYN_BYTES) as i64
+        let tag: u64 = endian_read_u64_le(dest, start + i * DYN_BYTES as i64)
+        let value: u64 = endian_read_u64_le(dest, start + i * DYN_BYTES as i64 + 8)
+        if tag == DT_NULL
+            break
+        if tag == DT_RELA
+            rela = value
+        else if tag == DT_RELASZ
+            rela_bytes = value
+    if rela_bytes == 0
+        return Ok(())
+    let entries: u64 = match add_u64(rela, bias)
+        Some(v) => v
+        None => return Err(ImageError.Outside)
+    let first: i64 = placed_at(dest, bias, entries, rela_bytes)?
+    for i in 0..(rela_bytes / RELA_BYTES) as i64
+        let at: i64 = first + i * RELA_BYTES as i64
+        if (endian_read_u64_le(dest, at + 8) & 0xFFFFFFFF) != R_X86_64_RELATIVE
+            return Err(ImageError.BadReloc)
+        let place: u64 = match add_u64(endian_read_u64_le(dest, at), bias)
+            Some(v) => v
+            None => return Err(ImageError.Outside)
+        let to: i64 = placed_at(dest, bias, place, 8)?
+        # The addend is an address in the image: the sum wraps only when
+        # the image does, and then it names nothing in it.
+        endian_write_u64_le(dest, to, endian_read_u64_le(dest, at + 16) +% bias)
+    Ok(())
 
 # Copy `n` bytes. False when the ranges are negative or do not fit.
 pub fn copy_bytes(dest: [u8], at: i64, src: [u8], off: i64, n: i64) -> bool

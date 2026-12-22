@@ -1,8 +1,8 @@
 # rtnl: the guest's network interfaces as rtnetlink and the interface
 # ioctls report them, for busybox `ip` and friends.
 #
-# An island has `lo` at 127.0.0.1/8 and, when the host gave it an address
-# on netd's lx0 bridge, `eth0` with that address on the bridge's /16. A
+# An island has `lo` at 127.0.0.1/8 and, with a network of its own, `eth0`:
+# an address on netd's lx0 bridge, or a virtual function's MAC and lease. A
 # request from the guest is parsed with every length checked; a dump's
 # messages are written into the caller's buffer, followed by NLMSG_DONE,
 # as Linux lays them out (linux/netlink.h, linux/rtnetlink.h,
@@ -141,14 +141,14 @@ fn nlmsg_align(n: i64) -> i64
 
 impl RtnlRequest
     # The answer to this request from the socket whose port id is `port`, written
-    # into `out`. A link dump lists `lo`, then `eth0` when there is a
-    # `bridge` address; an address dump does the same for AF_UNSPEC and
+    # into `out`. A link dump lists `lo`, then `eth0` when there is an
+    # `eth`; an address dump does the same for AF_UNSPEC and
     # AF_INET and is empty for any other family. Another request gets
     # NLMSG_ERROR -EOPNOTSUPP. A message that is no request, or a dump with
     # no family, gets nothing, as Linux drops them. Err(Room) when `out` is
     # too short.
     pub fn answer(
-        self: @RtnlRequest, port: u32, bridge: Option<[4]u8>, out: [u8]
+        self: @RtnlRequest, port: u32, eth: Option<EthLink>, out: [u8]
     ) -> Result<RtnlReply, RtnlError>
         if (self.flags & NLM_F_REQUEST) == 0 or self.kind < NLMSG_MIN_TYPE
             return Ok(RtnlReply { dump: 0, last: 0 })
@@ -161,8 +161,8 @@ impl RtnlRequest
             Some(f) => f
             None => return Ok(RtnlReply { dump: 0, last: 0 })
         var w: MsgWriter = MsgWriter { out: out, at: 0 }
-        for index in 0..interface_count(bridge)
-            match link_at(index, bridge)
+        for index in 0..interface_count(eth)
+            match link_at(index, eth)
                 Some(link) =>
                     match kind
                         GetLink => w.link_message(@link, self.seq, port)?
@@ -209,17 +209,33 @@ pub fn parse_sockaddr_nl(raw: [u8]) -> Result<u32, RtnlError>
         return Err(RtnlError.Family)
     Ok(endian_read_u32_le(raw, NL_PID_AT))
 
-# How many interfaces the guest has: `lo`, and `eth0` with a bridge address.
-pub fn interface_count(bridge: Option<[4]u8>) -> i64
-    if bridge.is_some() then 2 else 1
+# The island's `eth0`: its address, the length of its subnet's prefix and
+# its MAC.
+pub struct EthLink
+    ip: [4]u8
+    prefix: u8
+    mac: [6]u8
+
+impl EthLink
+    # A port on netd's lx0 bridge at `ip`: on the bridge's subnet, under the
+    # MAC Docker would derive from the address.
+    pub fn on_bridge(ip: [4]u8) -> EthLink
+        EthLink {
+            ip: ip, prefix: BRIDGE_PREFIX,
+            mac: [MAC_PREFIX[0], MAC_PREFIX[1], ip[0], ip[1], ip[2], ip[3]],
+        }
+
+# How many interfaces the guest has: `lo`, and `eth0` when there is one.
+pub fn interface_count(eth: Option<EthLink>) -> i64
+    if eth.is_some() then 2 else 1
 
 # SIOCGIFCONF's record of interface `index` (0 is `lo`), its name and its
 # address, in the first IFREQ_BYTES of `out`. False when there is no such
 # interface or `out` is shorter.
-pub fn write_ifreq(index: i64, bridge: Option<[4]u8>, out: [u8]) -> bool
+pub fn write_ifreq(index: i64, eth: Option<EthLink>, out: [u8]) -> bool
     if out.len < IFREQ_BYTES
         return false
-    let link: Link = match link_at(index, bridge)
+    let link: Link = match link_at(index, eth)
         Some(l) => l
         None => return false
     for i in 0..IFREQ_BYTES
@@ -231,7 +247,7 @@ pub fn write_ifreq(index: i64, bridge: Option<[4]u8>, out: [u8]) -> bool
 
 # SIOCGIFTXQLEN: the queue length of the interface an ifreq's `name`
 # field names, NUL-terminated within IFNAMSIZ. None for no such interface.
-pub fn txqlen_of(name: [u8], bridge: Option<[4]u8>) -> Option<u32>
+pub fn txqlen_of(name: [u8], eth: Option<EthLink>) -> Option<u32>
     let field: i64 = if name.len < IFNAMSIZ then name.len else IFNAMSIZ
     var end: i64 = 0
     while end < field and name[end] != 0
@@ -239,8 +255,8 @@ pub fn txqlen_of(name: [u8], bridge: Option<[4]u8>) -> Option<u32>
     if end == field
         return None
     let wanted: StrView = strview_from_bytes(name[0..end])
-    for index in 0..interface_count(bridge)
-        match link_at(index, bridge)
+    for index in 0..interface_count(eth)
+        match link_at(index, eth)
             Some(link) =>
                 if link.name.eq(wanted)
                     return Some(TXQLEN)
@@ -262,8 +278,8 @@ struct Link
     scope: u8
     broadcast: Option<[4]u8>
 
-# Interface `index`: 0 is `lo`, 1 is `eth0` when there is a bridge address.
-fn link_at(index: i64, bridge: Option<[4]u8>) -> Option<Link>
+# Interface `index`: 0 is `lo`, 1 is `eth0`, when there is one.
+fn link_at(index: i64, eth: Option<EthLink>) -> Option<Link>
     if index == 0
         return Some(Link {
             index: 1, name: "lo", arphrd: ARPHRD_LOOPBACK,
@@ -273,15 +289,15 @@ fn link_at(index: i64, bridge: Option<[4]u8>) -> Option<Link>
         })
     if index != 1
         return None
-    let ip: [4]u8 = bridge?
+    let own: EthLink = eth?
     Some(Link {
         index: 2, name: "eth0", arphrd: ARPHRD_ETHER,
         flags: IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST | IFF_LOWER_UP,
         oper: IF_OPER_UP, mtu: ETH_MTU,
-        mac: [MAC_PREFIX[0], MAC_PREFIX[1], ip[0], ip[1], ip[2], ip[3]],
+        mac: own.mac,
         mac_broadcast: [0xFF; 6],
-        ip: ip, prefix: BRIDGE_PREFIX, scope: RT_SCOPE_UNIVERSE,
-        broadcast: Some(broadcast_of(ip, BRIDGE_PREFIX)),
+        ip: own.ip, prefix: own.prefix, scope: RT_SCOPE_UNIVERSE,
+        broadcast: Some(broadcast_of(own.ip, own.prefix)),
     })
 
 # The broadcast address of `ip`'s subnet: its host bits all set.

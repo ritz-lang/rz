@@ -365,6 +365,7 @@ Vm (group 12), twelve calls. Dispatch stores `group * 32 + index`, so
 | VcpuWait | — | 0xC0A |
 | VmIpi | — | 0xC0B |
 | VmIdle | — | 0xC0C |
+| VcpuIrq | — | 0xC0D |
 
 `VmCreate` needs CREATE on a HYPERVISOR capability and returns a VM
 handle; a process holds at most two VMs (`-EAGAIN` beyond), and its exit
@@ -374,7 +375,10 @@ and returns a VCPU handle. `VmMap(vm, gpa, user, len)` needs WRITE.
 `VmDestroy(vm)` needs DELETE. `VcpuRun(vcpu)` needs EXECUTE and returns 0
 when the guest halts, or an errno when the VM has ended. `VcpuRegs(vcpu,
 op, value)` needs READ: op 0 reads the guest rax, op 1 sets rip from
-value. `VcpuInject(vcpu, vector)` needs SEND. `VmTimer(vector, cycles)`
+value. `VcpuInject(vcpu, vector)` needs SEND. `VcpuIrq(vcpu, irq, vector)` needs
+SEND and an IRQ handle: from then on each of that device's interrupts goes
+into the vCPU as `vector`, waking it from `VmIdle` or kicking its CPU out of
+the guest; vector 0 ends it. `VmTimer(vector, cycles)`
 succeeds only while a hypercall of that vCPU is being dispatched; a guest's
 VmTimer is served on its vCPU's CPU and never reaches the table.
 `VcpuStart(vcpu)` needs EXECUTE: the vCPU runs from a runner on a CPU of

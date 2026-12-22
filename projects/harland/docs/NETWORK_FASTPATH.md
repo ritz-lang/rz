@@ -143,7 +143,7 @@ fastest:
 |---|---|---|
 | **1g Hypercall** (L6, #6055) | lxk turns each socket call into a native libnet call through a hypercall | one VM exit per call |
 | **2g Mapped exchange** (F6) | the island's netd exchange rings are mapped into guest physical memory. lxk reads and writes them directly and makes a hypercall only to wake a parked netd | no exit while busy |
-| **3g VF passthrough** (F7) | a VF's DMA domain is mapped to guest physical memory and its MSI-X is injected into the VM. lxk links `netstack` and the VF driver itself | no exit and no netd; the container has its own MAC and IP |
+| **3g VF passthrough** (F7) | the VF's registers and its one DMA run are mapped into guest physical memory, and its MSI-X is injected into the VM. The guest runs `netstack` and the VF driver itself | no exit while busy and no netd; the container has its own MAC and IP |
 
 - 1g is the simple baseline and the reference for correctness.
 - 2g is the default for containers once it lands, because it keeps netd's policy and
@@ -159,8 +159,33 @@ request/response client from the guest on each, checks that an idle guest
 UDP receive times out at its `SO_RCVTIMEO`, and requires 2g to make at most
 a quarter of 1g's exits.
 
-The same `netstack` source runs inside lxk in 3g. A Ritz stack in a Ritz guest
-kernel needs no extra layer.
+`lx run --net vf IMAGE` takes 3g. The caller must hold the VF capability.
+`/bin/lx` leases a VF from netd (`lib/vfhost.ritz`) and maps three spans into
+the guest: the stack with its buffers, the VF's DMA run, and its registers,
+uncached. The stack is netd's own (`system.netsvc` over `nic.igbvf`), built as
+a second guest-kernel image, `/bin/lxvf.elf` (`projects/lx/vf`), because lxk's
+image window has no room for it. lxk calls it under its kernel lock and talks
+to it over the exchange tier 2g uses. `tools/test_lx_vf_boot.sh` runs an
+Alpine container on a VF of QEMU's igb, connects to it from the host at the
+container's own DHCP address, and measures the Linux rperf in it.
+
+The VF's interrupt goes into the guest's boot vCPU (`VcpuIrq`, vector 0xF0):
+it wakes the vCPU from `VmIdle` or takes it out of user mode. lxk polls while
+there is traffic and arms the interrupt after a pass that finds nothing
+(`lib/vfpace.ritz`), so a busy guest takes none. A guest with nothing at all
+to run parks, and `/bin/lx` waits on the same interrupt for it.
+
+What 3g does not do yet:
+
+- The VF's domain holds only the guest's DMA run, at an address the kernel
+  picks and lx passes in, not all of guest physical memory.
+- Each connection has 64 KiB of send and of receive buffer, which bounds its
+  window.
+- An address that changes when the lease is renewed is not shown by `ip addr`,
+  which keeps the first one.
+- It has not run on a real SR-IOV NIC. An lx guest on this project's Intel
+  hosts runs under TCG, so its row below is a correctness check, and "within
+  10% of native" (section 8) is not measured.
 
 **Nested virtualization** (Harland inside KVM, running lx): every VM exit from
 the inner guest goes through the outer hypervisor too, so it costs far more than on
@@ -250,6 +275,9 @@ the exchanges per second after it. Release builds of the OS image and rperf.
   with VF 1's server polling beside it, shows the scheduler in its tail;
   VF 1 runs after VF 0's server has stopped. Emulated igb is correctness
   only; real numbers wait for a real SR-IOV NIC (IH-D6).
+- The tier 3g row (`harland-linux-vf-lx`) comes from one boot of harland's
+  `tools/test_lx_vf_boot.sh`, under TCG as the native ↔ lx rows are: the
+  Linux rperf serving in an Alpine container on its own VF, through slirp.
 - skronk-2 is an EC2 c8i.12xlarge shared with other build jobs, so its tails
   (p99, p99.9) carry their noise.
 
@@ -270,6 +298,7 @@ the exchanges per second after it. Release builds of the OS image and rperf.
 | Harland ↔ host Linux | 1 | host Linux → Harland | skronk (nested, kvm) | two-queue tap in a rootless netns, virtio-net mq + RSS + IOMMU: rperf on netd, beside a busy-polling tier 2 server on an unisolated CPU | — | — | 10022 / 10146 / 10311 (99 pps) |
 | Harland ↔ host Linux | 3 | host Linux → Harland | skronk (nested, kvm) | QEMU user net (slirp), emulated igb (82576) SR-IOV + IOMMU: rperf with its own stack on VF 0, beside VF 1's busy-polling server on an unisolated CPU — correctness only | — | — | 115 / 10175 / 20354 (1,802 pps) |
 | Harland ↔ host Linux | 3 | host Linux → Harland | skronk (nested, kvm) | QEMU user net (slirp), emulated igb (82576) SR-IOV + IOMMU: rperf with its own stack on VF 1, once VF 0's server has stopped — correctness only | — | — | 108 / 351 / 551 (8,472 pps) |
+| host Linux ↔ lx guest | 3g | host Linux → lx guest | skronk-3 (nested, tcg) | QEMU user net (slirp), emulated igb (82576) SR-IOV + IOMMU: the Linux rperf in `lx run --net vf alpine`, the stack in its guest kernel — correctness only | 0.03 | 1183 / 2577 / 3486 (740 pps) | 834 / 2199 / 3004 (996 pps) |
 | Harland ↔ host Linux (tap bridge) | 1 | host Linux → Harland | bangerang (bare-metal, kvm) | tap bridge with vhost, virtio-net + IOMMU, no slirp | 5.34 | 55 / 87 / 234 (17,913 pps) | 36 / 45 / 161 (26,520 pps) |
 | Harland ↔ host Linux (tap bridge) | 1 | Harland → host Linux | bangerang (bare-metal, kvm) | tap bridge with vhost, virtio-net + IOMMU, no slirp | 5.50 | 56 / 121 / 314 (16,458 pps) | 32 / 49 / 164 (28,764 pps) |
 | Harland ↔ Harland (tap bridge) | 1 | Harland ↔ Harland | bangerang (bare-metal, kvm) | two guests on one tap bridge with vhost, virtio-net + IOMMU, no slirp | 0.05 | 255 / 395 / 1079 (3,736 pps) | 232 / 329 / 828 (4,214 pps) |

@@ -30,10 +30,14 @@ import io {
     rdmsr, wrmsr, rdtsc, disable_interrupts, enable_interrupts, interrupts_enabled,
     interrupt_window, compiler_barrier, cpu_pause,
 }
+import cap.table { cap_irq_owner }
 import klog { klog, klog_dec, klog_hex, klog_serial_drain }
 import mm.pmm { pmm_alloc_page, pmm_alloc_contig, pmm_free_page, pmm_get_total_pages }
 import mm.uptr { uptr_check_read }
-import mm.vmm { PTE_PRESENT, PTE_WRITABLE, PTE_ADDR_MASK, vmm_pml4_phys, vmm_pte_in, phys_to_virt }
+import mm.vmm {
+    PTE_PRESENT, PTE_WRITABLE, PTE_ADDR_MASK, PTE_CACHE_DISABLE, vmm_pml4_phys, vmm_pte_in,
+    phys_to_virt,
+}
 import fs.stat { Stat, Timespec }
 import proc.sched { sched_forward, sched_return_home, sched_block, sched_yield }
 import proc.forwards { Caller, forwards_note, forwards_caller }
@@ -63,7 +67,10 @@ import vm.runner {
     RunnerState, RunnerEvent, RunnerHost, RunShare, VcpuCall, runner_next, runner_word,
     runner_state_of, runner_cpu, runner_spread, vcpu_call_of, GuestHolder, CpuDemand,
 }
-import vm.map { VmMap, NptPages, NptError, VM_PAGE, NPT_LEAF, NPT_TABLE, leaf_bits }
+import vm.map {
+    VmMap, NptPages, NptError, VM_PAGE, NPT_LEAF, NPT_TABLE, leaf_bits, npt_device_leaf,
+    ept_device_leaf,
+}
 import vm.vmx {
     VmxGuest, VmxStep, vm_vmx_present, vmx_host_on, vmx_prepare, vmx_current,
     vmx_controls, vmx_launch, vmx_set_rip, vmx_set_entry, vmx_window, vmx_set_event, vmx_skip,
@@ -245,10 +252,19 @@ struct VcpuObj
     run_word: u64                   # vm/runner.ritz's RunnerState, moved by CAS only (run_move)
     runner_cpu: i32                 # the CPU that runs it once started, -1 before
     ipi_vector: u64                 # a sibling's VmIpi not yet injected, 0 for none (atomic)
+    irq: Option<DeviceIrq>          # the device whose interrupts go in (vcpu_bind_irq)
+    irq_vector: u64                 # the vector they go in as
+    irq_pending: u64                # irq_vector while one waits to go in, else 0 (atomic)
     owner_call: bool                # parked on a hypercall its owner serves at the restart
     told: bool                      # its park or end was reported by runner_wait
     end_errno: Errno                # why its runner ended it
     exits: u64                      # exits the guest made, host interrupts not counted (atomic)
+
+# A device interrupt a process holds: its CAP_TYPE_IRQ object, and the
+# MSI-X vector it arrives on.
+pub struct DeviceIrq
+    object: u64
+    msix: u8
 
 var g_vm: [VM_CAP]VmObj
 var g_vcpu: [VCPU_CAP]VcpuObj
@@ -366,6 +382,7 @@ fn vcpu_index(id: i64) -> i64
 # that never returns to the run loop (the owner's Exit) leaves no stale
 # in-guest state naming the slot.
 fn vcpu_release(vi: i64)
+    unbind_irq(vi)
     atomic_store(@g_vcpu[vi].hyper_caller, NO_CALLER)
     g_vcpu[vi].running = false
     if on_vmx()
@@ -475,14 +492,29 @@ fn free_npt(vm: i64)
 fn pages_of(vm: i64) -> NptPages
     NptPages.with_offset(npt_virt(vm), npt_phys(vm), g_vm[vm].npt_count, phys_to_virt(0))
 
-# One guest page, writable only when the owner's page is. SVM stores
-# nested-page bits. VMX stores EPT bits.
+# What the owner's own leaf says of a page it maps into its guest.
+struct HostPage
+    writable: bool
+    uncached: bool              # the owner maps it uncached: so must the guest
+
+fn host_page(pte: u64) -> HostPage
+    HostPage {
+        writable: (pte & PTE_WRITABLE) != 0,
+        uncached: (pte & PTE_CACHE_DISABLE) != 0,
+    }
+
+# One guest page, writable only when the owner's page is, and uncached when
+# the owner's is. SVM stores nested-page bits. VMX stores EPT bits.
 fn nested_map(
-    pages: @NptPages, next: i64, gpa: u64, hpa: u64, writable: bool,
+    pages: @NptPages, next: i64, gpa: u64, hpa: u64, page: HostPage,
 ) -> Result<i64, NptError>
     if on_vmx()
-        return pages.map_4k_bits(next, gpa, hpa, leaf_bits(VMX_EPT_LEAF, writable), VMX_EPT_TABLE)
-    pages.map_4k_bits(next, gpa, hpa, leaf_bits(NPT_LEAF, writable), NPT_TABLE)
+        let ram: u64 = leaf_bits(VMX_EPT_LEAF, page.writable)
+        let leaf: u64 = if page.uncached then ept_device_leaf(ram) else ram
+        return pages.map_4k_bits(next, gpa, hpa, leaf, VMX_EPT_TABLE)
+    let ram: u64 = leaf_bits(NPT_LEAF, page.writable)
+    let leaf: u64 = if page.uncached then npt_device_leaf(ram) else ram
+    pages.map_4k_bits(next, gpa, hpa, leaf, NPT_TABLE)
 
 # A walk builds at most three tables and each Full retry adds one, so
 # the fourth try maps the page.
@@ -490,10 +522,10 @@ const MAP_TRIES: i64 = 4
 
 # One guest page. Full means the pool needs another table page; the map
 # writes nothing then, so it is retried with one more.
-fn map_one(vm: i64, gpa: u64, hpa: u64, writable: bool) -> Result<(), VmError>
+fn map_one(vm: i64, gpa: u64, hpa: u64, page: HostPage) -> Result<(), VmError>
     for _ in 0..MAP_TRIES
         let pages: NptPages = pages_of(vm)
-        match nested_map(@pages, g_vm[vm].npt_next, gpa, hpa, writable)
+        match nested_map(@pages, g_vm[vm].npt_next, gpa, hpa, page)
             Ok(n) =>
                 g_vm[vm].npt_next = n
                 return Ok(())
@@ -745,8 +777,7 @@ pub fn vm_map_user(id: i64, gpa: u64, user: u64, len: u64) -> Result<(), VmError
         let pte: u64 = match host_pte(user, p)
             Some(e) => e
             None => return Err(VmError.Unreadable)
-        let writable: bool = (pte & PTE_WRITABLE) != 0
-        map_one(vm, gpa + p * VM_PAGE, pte & PTE_ADDR_MASK, writable)?
+        map_one(vm, gpa + p * VM_PAGE, pte & PTE_ADDR_MASK, host_page(pte))?
     if not g_vm[vm].has_guest
         g_vm[vm].has_guest = true
         g_vm[vm].guest_base = gpa
@@ -825,6 +856,9 @@ fn vcpu_alloc_locked(vm_id: i64) -> Result<i64, VmError>
     atomic_store(@g_vcpu[i].run_word, runner_word(RunnerState.Owner))
     g_vcpu[i].runner_cpu = -1
     atomic_store(@g_vcpu[i].ipi_vector, 0)
+    g_vcpu[i].irq = None
+    g_vcpu[i].irq_vector = 0
+    atomic_store(@g_vcpu[i].irq_pending, 0)
     g_vcpu[i].owner_call = false
     g_vcpu[i].shares_cpu = false
     g_vcpu[i].told = false
@@ -1246,7 +1280,7 @@ fn local_call(vi: i64, call: VcpuCall) -> CallStep
         VcpuCall.Idle =>
             # With no runner there is nothing to sleep on: an early return
             # is what VmIdle promises a guest that is woken spuriously.
-            if not in_runner(vi) or atomic_load(@g_vcpu[vi].ipi_vector) != 0
+            if not in_runner(vi) or sent_pending(vi)
                 return CallStep.Done(0)
             CallStep.Sleep
 
@@ -1372,15 +1406,21 @@ fn svm_window(base: u64, want: bool)
         st32(base, VMCB_VINTR, SVM_V_INTR_MASKING)
         st32(base, VMCB_MISC1, misc & ~SVM_INTERCEPT_VINTR)
 
+# True when another CPU sent `vi` a vector: a sibling's VmIpi, or the
+# interrupt vcpu_bind_irq gave it.
+fn sent_pending(vi: i64) -> bool
+    atomic_load(@g_vcpu[vi].ipi_vector) != 0 or atomic_load(@g_vcpu[vi].irq_pending) != 0
+
 # True when an external vector waits for `vi`: its owner's vcpu_inject, its
-# timer past its deadline, or a sibling's VmIpi.
+# timer past its deadline, a sibling's VmIpi or a device's interrupt.
 fn vector_pending(vi: i64) -> bool
-    if g_vcpu[vi].inject or atomic_load(@g_vcpu[vi].ipi_vector) != 0
+    if g_vcpu[vi].inject or sent_pending(vi)
         return true
     g_vcpu[vi].timer_armed and rdtsc() >= g_vcpu[vi].timer_deadline
 
 # The vector to inject at `vi`'s next entry, 0 for none: its owner's
-# vcpu_inject or its timer first, then a sibling's VmIpi. An armed timer
+# vcpu_inject or its timer first, then a sibling's VmIpi, then a device's
+# interrupt; what is left waits for the entry after. An armed timer
 # whose deadline has passed fires at any entry the guest can take it, not
 # only after a halt: a guest that never halts is still interrupted.
 fn take_vector(vi: i64, guest: GuestIrq) -> u32
@@ -1390,7 +1430,14 @@ fn take_vector(vi: i64, guest: GuestIrq) -> u32
     if timer_fires(g_vcpu[vi].timer_armed, g_vcpu[vi].timer_deadline, rdtsc(), guest)
         g_vcpu[vi].timer_armed = false
         return g_vcpu[vi].timer_vector
-    atomic_xchg(@g_vcpu[vi].ipi_vector, 0) as u32
+    let sent: u64 = atomic_xchg(@g_vcpu[vi].ipi_vector, 0)
+    if sent != 0
+        return sent as u32
+    let device: u64 = atomic_xchg(@g_vcpu[vi].irq_pending, 0)
+    if device != 0 and not g_irq_injected
+        g_irq_injected = true
+        klog("[vm] a device interrupt first goes into a guest\n")
+    device as u32
 
 # Spin to the vCPU's timer deadline, taking the host's interrupts as they
 # come, then queue its vector. False when a run that may leave its CPU
@@ -1959,9 +2006,9 @@ pub fn vm_runner_step(cpu: i32) -> bool
     var tell: bool = false
     match event
         RunnerEvent.Sleep =>
-            # sleep.recheck: a VmIpi stored before the move found it Running
+            # sleep.recheck: a VmIpi or a device interrupt stored before the move found it Running
             # and only kicked; this re-check after the move sees it.
-            if atomic_load(@g_vcpu[vi].ipi_vector) != 0
+            if sent_pending(vi)
                 run_move(vi, RunnerEvent.Wake)
         RunnerEvent.Park | RunnerEvent.End => tell = true
         RunnerEvent.Start | RunnerEvent.Take | RunnerEvent.Preempt | RunnerEvent.Wake => pass
@@ -1994,6 +2041,86 @@ fn send_ipi(vi: i64, ordinal: u64, vector: u64) -> Result<(), Errno>
         return Err(Errno.Inval)
     kick_runner(cpu)
     Ok(())
+
+# Whether any vCPU ever took a device's interrupt: the first is logged.
+var g_irq_injected: bool
+# How many vCPUs have a device's interrupt bound: with none, vm_irq_raise is one load.
+var g_irq_bound: i64
+
+# From now on every interrupt of `irq` also goes into vCPU `id` as
+# `vector`, while the VM's owner owns it; vector 0 ends that. The object's
+# own waiters are woken as before. Inval for no live vCPU or a vector past
+# 255, Perm when the caller did not make its VM or does not own `irq`, Busy
+# when another device's is bound.
+pub fn vcpu_bind_irq(id: i64, irq: DeviceIrq, vector: u64) -> Result<(), Errno>
+    if vector > 255
+        return Err(Errno.Inval)
+    let g: SpinGuard = spin_lock(@g_vm_lock)
+    let bound: Result<(), Errno> = bind_irq_locked(id, irq, vector)
+    spin_unlock(@g_vm_lock, g)
+    bound
+
+fn bind_irq_locked(id: i64, irq: DeviceIrq, vector: u64) -> Result<(), Errno>
+    let vi: i64 = vcpu_index(id)
+    if vi < 0
+        return Err(Errno.Inval)
+    let vm: i64 = vm_index(g_vcpu[vi].vm)
+    if vm < 0
+        return Err(Errno.Inval)
+    if g_vm[vm].owner != proc_current_pid() or not owns_irq(vm, irq)
+        return Err(Errno.Perm)
+    match g_vcpu[vi].irq
+        Some(bound) =>
+            if bound.object != irq.object
+                return Err(Errno.Busy)
+        None => pass
+    unbind_irq(vi)
+    if vector != 0
+        g_vcpu[vi].irq = Some(irq)
+        g_vcpu[vi].irq_vector = vector
+        atomic_fetch_add(@g_irq_bound, 1)
+    Ok(())
+
+# VM `vm`'s owner owns the device behind `irq` now. A handle it closed may
+# have given the device to another process, whose interrupts are not its.
+fn owns_irq(vm: i64, irq: DeviceIrq) -> bool
+    (cap_irq_owner(irq.object) as u64) == g_vm[vm].owner
+
+# vCPU `vi` takes no device's interrupts. The caller holds g_vm_lock.
+fn unbind_irq(vi: i64)
+    if g_vcpu[vi].irq.is_none()
+        return
+    g_vcpu[vi].irq = None
+    atomic_store(@g_vcpu[vi].irq_pending, 0)
+    atomic_fetch_sub(@g_irq_bound, 1)
+
+# True when MSI-X vector `msix` is the interrupt vCPU `vi` is bound to, and
+# its VM's owner still owns the device.
+fn takes_irq(vi: i64, msix: u64) -> bool
+    let vm: i64 = vm_index(g_vcpu[vi].vm)
+    match g_vcpu[vi].irq
+        Some(irq) => vm >= 0 and (irq.msix as u64) == msix and owns_irq(vm, irq)
+        None => false
+
+# MSI-X vector `msix` fired (arch/x86_64/exceptions.ritz irq_handler,
+# IF=0): each vCPU bound to it gets its vector, woken from VmIdle or kicked
+# out of the guest as by VmIpi. g_vm_lock keeps IF clear on the CPU that
+# holds it, so this never waits for the code it interrupted.
+pub fn vm_irq_raise(msix: u64)
+    if atomic_load(@g_irq_bound) == 0
+        return
+    let g: SpinGuard = spin_lock(@g_vm_lock)
+    for vi in 0..VCPU_CAP
+        if g_vcpu[vi].used and takes_irq(vi, msix)
+            # The vector before the wake, as in send_ipi.
+            atomic_store(@g_vcpu[vi].irq_pending, g_vcpu[vi].irq_vector)
+            run_move(vi, RunnerEvent.Wake)
+            # An owner's run has no runner CPU: it is on the CPU it last
+            # entered on. Before its first entry there, the entry itself
+            # looks.
+            let runner: i32 = g_vcpu[vi].runner_cpu
+            kick_runner(if runner >= 0 then runner else g_vcpu[vi].last_cpu)
+    spin_unlock(@g_vm_lock, g)
 
 # Start vCPU `id` on its runner CPU, or restart it after a park, serving
 # first the hypercall it parked on. Inval for no live vCPU, Perm when the

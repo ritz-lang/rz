@@ -33,6 +33,7 @@ import libvm.machine { VCPU_MAX }
 import libvm.memory { memory_of_mib }
 
 import lib.etcnet { is_hostname }
+import lib.island { NET_VF }
 import lib.proc { cpu_count }
 
 # The lx that runs a container's island: this program, by its installed path.
@@ -62,6 +63,8 @@ pub enum RunWordsError
     UnknownFlag(StrView)        # a word starting `-` before IMAGE that is no flag of run's
     BadMemory(StrView)          # --memory's text, not whole MiB from 1 to 1024
     BadCpus(StrView)            # --cpus's text, not a count from 1 to VCPU_MAX
+    BadNet(StrView)             # --net's text, not `vf`
+    VfPublish                   # -p with --net vf, whose container is on the wire itself
     BadName(StrView)            # --name's text, no container name (lib.etcnet is_hostname)
 
 impl RunWordsError
@@ -75,6 +78,9 @@ impl RunWordsError
             BadMemory(text) => format_into(@&out, "--memory takes whole MiB, 1 to 1024: {text}")
             BadCpus(text) =>
                 format_into(@&out, "--cpus takes a count from 1 to {VCPU_MAX}: {text}")
+            BadNet(text) => format_into(@&out, "--net takes vf: {text}")
+            VfPublish => format_into(
+                @&out, "-p does not go with --net vf: every port is the container's")
             BadName(text) =>
                 format_into(@&out, "--name {text}: {NAME_RULE}")
         out
@@ -87,6 +93,7 @@ pub struct RunRequest
     stdin_open: bool            # -i: the caller's stdin is the container's
     tty: bool                   # -t
     remove: bool                # --rm: the container goes when it exits
+    on_vf: bool                 # --net vf: a virtual function of its own, not a bridge port
     name: Option<StrView>       # --name: what other containers call it
 
 # The words after `lx run`. Flags come before IMAGE; a `--` right after
@@ -94,7 +101,7 @@ pub struct RunRequest
 pub fn parse_run(words: Span<StrView>) -> Result<RunRequest, RunWordsError>
     var req = RunRequest {
         image: "", flags: RunFlags.new(), stdin_open: false, tty: false, remove: false,
-        name: None,
+        on_vf: false, name: None,
     }
     var at: i64 = 0
     while at < words.len and words[at].starts_with("-")
@@ -110,6 +117,8 @@ pub fn parse_run(words: Span<StrView>) -> Result<RunRequest, RunWordsError>
         at += 2
     if at >= words.len
         return Err(RunWordsError.NoImage)
+    if req.on_vf and req.flags.publishes.len > 0
+        return Err(RunWordsError.VfPublish)
     req.image = words[at]
     at += 1
     if at < words.len and words[at].eq("--")
@@ -136,7 +145,8 @@ fn switch(req: @&RunRequest, flag: StrView) -> bool
 
 fn is_valued(flag: StrView) -> bool
     match flag
-        "-e" | "-w" | "-v" | "-p" | "--name" | "--entrypoint" | "--memory" | "--cpus" => true
+        "-e" | "-w" | "-v" | "-p" | "--name" | "--net" => true
+        "--entrypoint" | "--memory" | "--cpus" => true
         _ => false
 
 fn valued(req: @&RunRequest, flag: StrView, value: StrView) -> Result<(), RunWordsError>
@@ -145,6 +155,10 @@ fn valued(req: @&RunRequest, flag: StrView, value: StrView) -> Result<(), RunWor
         "-w" => req.flags.set_working_dir(value)
         "-v" => req.flags.push_volume(value)
         "-p" => req.flags.push_publish(value)
+        "--net" =>
+            if not value.eq(NET_VF)
+                return Err(RunWordsError.BadNet(value))
+            req.on_vf = true
         "--name" =>
             if not is_hostname(value)
                 return Err(RunWordsError.BadName(value))
@@ -174,11 +188,17 @@ pub struct PortWords
     hostname: StrView
     peers: [Peer]
 
+# How an island reaches the network.
+pub enum IslandNet
+    Uplink                      # netd's own address
+    Port(PortWords)             # a port of its own on the lx0 bridge
+    Vf(StrView)                 # an SR-IOV virtual function, under this hostname
+
 # The words that run `cfg` in an island over `rootfs`, owned: `lx --root`,
-# its flags, the bridge port's when `port` asks for one, `--`, the
+# its flags, those of its network `net`, `--`, the
 # program, then the container's whole argv (lx's PATH ARGS, whose ARGS
 # start at argv[0]).
-pub fn island_words(cfg: @IslandConfig, rootfs: StrView, port: Option<PortWords>) -> Vec<String>
+pub fn island_words(cfg: @IslandConfig, rootfs: StrView, net: IslandNet) -> Vec<String>
     var out: Vec<String> = vec_new<String>()
     out.push(string_from(LX_PATH))
     flag(@&out, "--root", rootfs)
@@ -202,8 +222,8 @@ pub fn island_words(cfg: @IslandConfig, rootfs: StrView, port: Option<PortWords>
         flag(@&out, "-e", cfg.env[i].as_view())
     if cfg.working_dir.len() > 0
         flag(@&out, "-w", cfg.working_dir.as_view())
-    match port
-        Some(p) =>
+    match net
+        Port(p) =>
             flag(@&out, "--port-file", p.address_file)
             flag(@&out, "--hostname", p.hostname)
             for peer in p.peers
@@ -212,7 +232,10 @@ pub fn island_words(cfg: @IslandConfig, rootfs: StrView, port: Option<PortWords>
                 word.push(':')
                 peer.addr.write_into(@&word)
                 flag(@&out, "--add-host", word.as_view())
-        None => pass
+        Vf(hostname) =>
+            flag(@&out, "--net", NET_VF)
+            flag(@&out, "--hostname", hostname)
+        Uplink => pass
     out.push(string_from("--"))
     if cfg.argv.len > 0
         out.push(string_from(cfg.argv[0].as_view()))

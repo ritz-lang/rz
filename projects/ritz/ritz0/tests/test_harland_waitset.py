@@ -261,6 +261,18 @@ fn main() -> i32
     # The device's DMA domain (AGAST #4724): none until bound; a binding
     # names one object; an unregistered id binds nothing; re-registering
     # starts with none.
+    # The vector a vCPU is bound by (vm/call.ritz): none for a stranger, nor
+    # for an object only the kernel posts to.
+    match irq_object_vector(OBJ_A)
+        Some(v) =>
+            if v != VEC_A
+                return 40
+        None => return 41
+    if irq_object_vector(OBJ_A + 1).is_some()
+        return 42
+    if not irq_object_register(OBJ_A + 7, IRQ_NO_VECTOR) or irq_object_vector(OBJ_A + 7).is_some()
+        return 43
+    irq_object_unregister(OBJ_A + 7)
     if irq_object_domain(OBJ_A) != 0 or irq_object_bind_domain(OBJ_A + 1, 2) or irq_object_domain(OBJ_A + 1) != 0
         return 28
     if not irq_object_bind_domain(OBJ_A, 2) or irq_object_domain(OBJ_A) != 2 or irq_object_domain(OBJ_B) != 0

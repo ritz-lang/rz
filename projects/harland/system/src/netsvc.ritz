@@ -158,7 +158,7 @@ import netstack.tcp.conn {
     Conn, AppCommand, Actions, Reply, Event, Rng,
     OUR_MSS, RCV_CAP_MAX, RCV_ARENA, APP_ETIMEDOUT, APP_EHOSTUNREACH, APP_EADDRNOTAVAIL,
     MAX_REPLIES,
-    rst_actions, earlier,
+    rst_actions, earlier, send_pool_use,
 }
 import netstack.tcp.table {
     ConnTable, Routed, OpenError, MAX_CONN, MAX_LISTENERS, MAX_HALF_OPEN, table_open_active,
@@ -572,6 +572,22 @@ const TCP_MSS_MAX: i64 = 65535
 # retransmit.
 pub const TCP_RCV_CAP: i64 = 4 * 1024 * 1024
 pub const TCP_HOLD: i64 = 4 * 1024 * 1024
+# What each connection may hold in each direction: its hold's length and
+# the window it offers. tcp_buffers_use sets a smaller one.
+pub var g_tcp_ring: i64 = TCP_HOLD
+
+# Keep the connections' unsent bytes in `send` and their holds in `hold`,
+# an equal part for each connection, and offer windows no larger: a stack
+# in a guest kernel, which has no memory to map on demand. Call it before
+# the first connection. False, with nothing changed, when the two differ in
+# length or a part would not hold a segment.
+pub fn tcp_buffers_use(send: [u8], hold: [u8]) -> bool
+    if send.len != hold.len or not send_pool_use(send)
+        return false
+    g_hold_buf = hold
+    g_tcp_ring = hold.len / MAX_CONN
+    true
+
 
 # The TCP wiring's bookkeeping for one connection slot: the attachment
 # that owns it (-1: free), the id of an outstanding APP_CONNECT (0: none),
@@ -1135,6 +1151,10 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         else
             self.tx_unsent(t)
 
+    # The leased subnet's mask, None without a lease or when it named none.
+    pub fn netmask(self: @NetSvc<N, C, W>) -> Option<u32>
+        self.dhcp.config().netmask
+
     # The leased address, the one netd's last record carries as
     # configured; None once DHCP has cleared the lease (link down, NAK,
     # expiry).
@@ -1321,7 +1341,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
 
     # A count that grows with every frame received, sent or queued and
     # every app request taken or event posted.
-    fn progress(self: @NetSvc<N, C, W>) -> u64
+    pub fn progress(self: @NetSvc<N, C, W>) -> u64
         self.counters.rx_frames + self.counters.tx_frames + self.counters.tx_queued + self.app_moves + self.lx0_moves
 
     # Whether the last pass stopped at its last flush point: netd yields
@@ -2594,8 +2614,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.tcp_slots[slot].abort = false
         self.tcp_slots[slot].closing = false
         self.tcp_slots[slot].eof_due = false
-        g_tcp.conn(slot).set_recv_cap(TCP_RCV_CAP)
-        g_tcp.conn(slot).set_send_cap(TCP_RCV_CAP)
+        g_tcp.conn(slot).set_recv_cap(g_tcp_ring)
+        g_tcp.conn(slot).set_send_cap(g_tcp_ring)
         g_hold_off[slot] = 0
         g_hold_len[slot] = 0
         self.tcp.note_passive_open()
@@ -2952,24 +2972,24 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             return true
         if nbytes <= 0
             return free >= 1
-        g_hold_buf.len > 0 and TCP_HOLD - g_hold_len[slot] >= nbytes
+        g_hold_buf.len > 0 and g_tcp_ring - g_hold_len[slot] >= nbytes
 
     # Copy `bytes` onto connection `slot`'s hold. The caller has already
     # checked that they fit.
     fn hold_append(self: @&NetSvc<N, C, W>, slot: i64, bytes: [u8])
         let n = bytes.len
-        if n <= 0 or n > TCP_HOLD - g_hold_len[slot]
+        if n <= 0 or n > g_tcp_ring - g_hold_len[slot]
             return
-        let base = slot * TCP_HOLD
+        let base = slot * g_tcp_ring
         var at = g_hold_off[slot] + g_hold_len[slot]
-        if at >= TCP_HOLD
-            at = at - TCP_HOLD
+        if at >= g_tcp_ring
+            at = at - g_tcp_ring
         let hold: [u8] = g_hold_buf
-        if at + n <= TCP_HOLD
+        if at + n <= g_tcp_ring
             hold[base + at..base + at + n].copy_from(bytes)
         else
-            let first = TCP_HOLD - at
-            hold[base + at..base + TCP_HOLD].copy_from(bytes[0..first])
+            let first = g_tcp_ring - at
+            hold[base + at..base + g_tcp_ring].copy_from(bytes[0..first])
             hold[base..base + n - first].copy_from(bytes[first..n])
         g_hold_len[slot] = g_hold_len[slot] + n
 
@@ -3034,8 +3054,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         var chunk: [32768]u8 = [0; 32768]   # one APP_SLOT, for a hold that wraps
         let stored: [u8] = @chunk
         let hold: [u8] = g_hold_buf
-        let first = TCP_HOLD - off
-        stored[0..first].copy_from(hold[base + off..base + TCP_HOLD])
+        let first = g_tcp_ring - off
+        stored[0..first].copy_from(hold[base + off..base + g_tcp_ring])
         stored[first..n].copy_from(hold[base..base + n - first])
         self.post_stream_piece(slot, handle, stored[0..n])
 
@@ -3047,9 +3067,9 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             var n = g_hold_len[slot]
             if n > APP_SLOT as i64
                 n = APP_SLOT as i64
-            let base = slot * TCP_HOLD
+            let base = slot * g_tcp_ring
             let off = g_hold_off[slot]
-            if off + n <= TCP_HOLD
+            if off + n <= g_tcp_ring
                 let hold: [u8] = g_hold_buf
                 let piece: [u8] = hold[(base + off)..(base + off + n)]
                 if not self.post_stream_piece(slot, handle, piece)
@@ -3059,8 +3079,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                 self.commit_events(a)
                 return
             var next = off + n
-            if next >= TCP_HOLD
-                next = next - TCP_HOLD
+            if next >= g_tcp_ring
+                next = next - g_tcp_ring
             g_hold_off[slot] = next
             g_hold_len[slot] = g_hold_len[slot] - n
         # One write_idx store makes the staged bytes visible, then a deferred FIN.
@@ -3181,7 +3201,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
     fn tcp_rx_cap(self: @&NetSvc<N, C, W>, a: i64) -> i64
         if a < 0 or not self.apps[a].live
             return 0
-        TCP_RCV_CAP
+        g_tcp_ring
 
     # Every connection's due timers, a pending write's retry, and the
     # reset of an attachment that went away.
@@ -3347,8 +3367,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.tcp_slots[slot].abort = false
         self.tcp_slots[slot].closing = false
         self.tcp_slots[slot].eof_due = false
-        g_tcp.conn(slot).set_recv_cap(TCP_RCV_CAP)
-        g_tcp.conn(slot).set_send_cap(TCP_RCV_CAP)
+        g_tcp.conn(slot).set_recv_cap(g_tcp_ring)
+        g_tcp.conn(slot).set_send_cap(g_tcp_ring)
         g_hold_off[slot] = 0
         g_hold_len[slot] = 0
         self.tcp.note_active_open()

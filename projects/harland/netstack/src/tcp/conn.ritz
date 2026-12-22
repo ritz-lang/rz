@@ -52,7 +52,10 @@ import netstack.ipv4 { IPV4_HEADER_MIN }
 import netstack.ipv6 { IPV6_HEADER_LEN }
 import netstack.tcp.rto { RtoEstimator, Handshake, RFC_MIN_RTO_MS, MAX_RTO_MS }
 import netstack.tcp.congestion { Congestion, NewReno, SendState, LossAction, Timeout }
+import ritzlib.errno { Errno }
+import ritzlib.mapping { mmap_anon }
 import ritzlib.net_addr { IpAddr }
+import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
 
 # ---------------------------------------------------------------------------
@@ -60,8 +63,8 @@ import ritzlib.span { span_from_ptr }
 
 pub const SND_CAP: i64 = 262144          # default unacknowledged app bytes per conn
 pub const SND_CAP_MAX: i64 = 4 * 1024 * 1024  # the most set_send_cap allows
-# One send buffer per connection slot: table.ritz's MAX_CONN is this. The
-# buffers are .bss, so a slot costs memory only where its ring was written.
+# One send buffer per connection slot: table.ritz's MAX_CONN is this. A
+# slot costs memory only where its ring was written.
 pub const SEND_SLOTS: i64 = 256
 pub const RCV_CAP: i64 = 32768           # default receive window, in bytes
 pub const RCV_CAP_MAX: i64 = 4 * 1024 * 1024  # the most set_recv_cap allows
@@ -86,9 +89,32 @@ var g_ext_len: i64 = 0
 # Unacknowledged send bytes, one slot per connection. The Conn carries the
 # slot index, not the bytes. The table releases a slot when it removes the
 # connection; a sender with no free slot reuses the oldest.
-var g_send_buf: [SEND_SLOTS * SND_CAP_MAX]u8
+# The buffers are one pool of SEND_SLOTS equal parts, `g_send_part` bytes
+# each: send_pool_use's, or anonymous memory mapped at the first append.
+var g_send_buf: [u8]
+var g_send_part: i64 = SND_CAP_MAX
 var g_send_owner: [SEND_SLOTS]i64
 var g_send_gen: i64 = 1
+
+# Keep the connections' unacknowledged bytes in `pool`, an equal part for
+# each of the SEND_SLOTS, and let no connection hold more than its part. A
+# guest kernel, which cannot map memory on demand, calls this before the
+# first connection; `pool` outlives them all. False, with nothing changed,
+# when a part would hold less than one segment or more than SND_CAP_MAX.
+pub fn send_pool_use(pool: [u8]) -> bool
+    let part: i64 = pool.len / SEND_SLOTS
+    if part < MAX_SEG or part > SND_CAP_MAX
+        return false
+    g_send_buf = pool
+    g_send_part = part
+    true
+
+# Map the default pool: a gigabyte of address space, a frame where a ring
+# was written. Err(the kernel's errno) when it can't be had.
+pub fn send_pool_map() -> Result<(), Errno>
+    if g_send_buf.len == 0
+        g_send_buf = mmap_anon(SEND_SLOTS * SND_CAP_MAX)?
+    Ok(())
 
 fn alloc_send_slot() -> i64
     var free: i64 = -1
@@ -431,18 +457,21 @@ impl SendBuf
         self.slot = -1
         self.off = 0
         self.len = 0
-        self.cap = SND_CAP
+        self.cap = if SND_CAP < g_send_part then SND_CAP else g_send_part
 
     # This connection's send bytes. `slot` is live.
     fn storage(self: @SendBuf) -> [u8]
-        let all: [u8] = @g_send_buf
-        let base = self.slot * SND_CAP_MAX
+        let all: [u8] = g_send_buf
+        let base = self.slot * g_send_part
         all[base..base + self.cap]
 
     # Append app bytes, compacting first when the tail is full. Returns how
     # many were accepted, at most bytes.len.
     fn append(self: @&SendBuf, bytes: [u8]) -> i64
         if self.slot < 0
+            match send_pool_map()
+                Ok(_) => pass
+                Err(_) => return 0
             self.slot = alloc_send_slot()
         if self.len == self.cap
             return 0
@@ -831,8 +860,8 @@ impl Conn
     # already queued stays at that length.
     pub fn set_send_cap(self: @&Conn, bytes: i64)
         var cap = bytes
-        if cap > SND_CAP_MAX
-            cap = SND_CAP_MAX
+        if cap > g_send_part
+            cap = g_send_part
         if cap < 1
             cap = 1
         if cap < self.send.len
@@ -861,10 +890,10 @@ impl Conn
     # The unacknowledged send bytes, oldest first, as a view into the send
     # buffer. Valid until the next write.
     pub fn send_unacked(self: @Conn) -> [u8]
-        let all: [u8] = @g_send_buf
+        let all: [u8] = g_send_buf
         if self.send.slot < 0 or self.send.len == 0
             return all[0..0]
-        let at = self.send.slot * SND_CAP_MAX + self.send.off
+        let at = self.send.slot * g_send_part + self.send.off
         all[at..at + self.send.len]
 
     # Queue `bytes` as unacknowledged data, as a restore does: no segment is
@@ -946,7 +975,7 @@ impl Conn
     # The bytes Reply `r` carries, as a view into the send buffer. Valid
     # until the next entry-point call.
     pub fn reply_payload(self: @Conn, r: @Reply) -> [u8]
-        let all: [u8] = @g_send_buf
+        let all: [u8] = g_send_buf
         if r.len <= 0 or self.send.slot < 0
             return all[0..0]
         let buf: [u8] = self.send.storage()

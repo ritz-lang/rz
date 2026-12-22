@@ -1,0 +1,163 @@
+# vfhost: /bin/lx's side of a guest on an SR-IOV virtual function (harland
+# docs/NETWORK_FASTPATH.md section 3, tier 3g).
+#
+# lx takes a VF from netd before the guest starts, as any app does: its
+# interrupt and registers land in lx's capability table, and its DMA in the
+# VF's own domain. Everything the VF can reach is one DMA run, and the
+# guest gets that run, the registers, the stack that drives them
+# (vf/main.ritz) and the interrupt, which goes into its boot vCPU. A guest
+# with nothing to run parks, and lx sleeps on the interrupt for it. The VF
+# goes back when lx exits.
+
+import ritzlib.driver { drv_mmio_map, drv_notify_wait }
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.mapping { mmap_anon }
+import ritzlib.option { Option }
+import ritzlib.random { random_nonzero_u32 }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview, span_of_bytes }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.vm { vcpu_bind_irq, vm_map }
+
+import driver_abi.wait { WaitEvent, WaitRequest, DEVICE_WAIT_MS }
+import libnet.error { VfRefusal }
+import nic.igb_ring { igb_pool_bytes, igb_ring_bytes }
+import nic.igbvf { VfLease }
+import libvm.load { Image, ImageError, plan_image, relocate }
+import libvm.machine { PAGE }
+import nic.nic { DmaRun }
+import system.nicmap { MapError, dma_run }
+import system.tscrate { measure_tsc_per_ms }
+
+import lib.layout {
+    EXCHANGE_GPA, VF_DMA_GPA, VF_GPA, VF_IMAGE_LIMIT, VF_MEMORY_BYTES, VF_REGS_GPA, VF_REGS_MAX,
+}
+import lib.vfsetup { VfSetup }
+
+pub const VF_IMAGE_PATH: StrView = "/bin/lxvf.elf"
+
+# Why a guest has no virtual function.
+pub enum VfHostError
+    NoNetwork                   # netd holds no lease, or this process could not attach
+    Refused(VfRefusal)          # netd's answer
+    TimedOut                    # netd did not answer in time
+    BadLease                    # netd's record names no VF this build drives
+    NoStack(Errno)              # the stack's image is missing or unreadable
+    BadStack(ImageError)        # the stack's image does not load
+    Memory(Errno)               # no memory for the stack
+    Registers(Errno)            # the VF's registers would not map
+    Dma(Errno)                  # no DMA run in the VF's domain
+    Guest(Errno)                # the kernel refused the guest its memory or interrupt
+    Seed(Errno)                 # no entropy
+    Clock                       # the TSC did not advance against the kernel's clock
+
+impl VfHostError
+    # One line: what went wrong.
+    pub fn message(self: VfHostError) -> StrView
+        match self
+            NoNetwork => "netd has no network for this process"
+            Refused(why) => why.message()
+            TimedOut => "netd did not answer"
+            BadLease => "netd's lease names no VF lx can drive"
+            NoStack(_) => "/bin/lxvf.elf cannot be read"
+            BadStack(_) => "/bin/lxvf.elf does not load"
+            Memory(e) => e.message()
+            Registers(e) => e.message()
+            Dma(e) => e.message()
+            Guest(e) => e.message()
+            Seed(e) => e.message()
+            Clock => "the TSC did not advance"
+
+# A VF this process holds, and the stack its guest runs on it.
+pub struct GuestVf
+    lease: VfLease
+    memory: [u8]                # what the guest finds from EXCHANGE_GPA, the stack placed in it
+    entry: u64                  # the stack's entry, a guest address
+
+impl GuestVf
+    # The VF `lease` names, for the guest `run` starts next. Reads the
+    # stack's image, so call it before lx confines itself.
+    pub fn new(lease: VfLease) -> Result<GuestVf, VfHostError>
+        let file: String = match read_file(VF_IMAGE_PATH)
+            Ok(text) => text
+            Err(e) => return Err(VfHostError.NoStack(e))
+        let memory: [u8] = match mmap_anon(VF_MEMORY_BYTES as i64)
+            Ok(m) => m
+            Err(e) => return Err(VfHostError.Memory(e))
+        let entry: u64 = place_stack(span_from_strview(file.as_view()), memory)?
+        Ok(GuestVf { lease: lease, memory: memory, entry: entry })
+
+    # Map the VF into guest `vm`: the stack's image and buffers with the
+    # exchange it serves, the VF's DMA run, then its registers. The record
+    # lxk starts it by.
+    pub fn map_into(self: @GuestVf, vm: i64, dns: Option<[4]u8>) -> Result<VfSetup, VfHostError>
+        if self.lease.regs_len > VF_REGS_MAX
+            return Err(VfHostError.BadLease)
+        lend(vm, EXCHANGE_GPA, self.memory.ptr as u64, VF_MEMORY_BYTES)?
+        let bytes: u64 = pages_of(2 * igb_ring_bytes() + 2 * igb_pool_bytes())
+        let run: DmaRun = match dma_run(self.lease.irq, bytes)
+            Ok(r) => r
+            Err(e) => return Err(dma_refusal(e))
+        lend(vm, VF_DMA_GPA, run.virt, bytes)?
+        let regs: u64 = match drv_mmio_map(self.lease.regs)
+            Ok(va) => va
+            Err(e) => return Err(VfHostError.Registers(e))
+        lend(vm, VF_REGS_GPA, regs, pages_of(self.lease.regs_len))?
+        let seed: u32 = match random_nonzero_u32()
+            Ok(v) => v
+            Err(e) => return Err(VfHostError.Seed(e))
+        let rate: u64 = match measure_tsc_per_ms()
+            Some(r) => r
+            None => return Err(VfHostError.Clock)
+        Ok(VfSetup {
+            entry: self.entry, vf: self.lease.vf, mac: self.lease.mac, seed: seed,
+            tsc_per_ms: rate, iova: run.iova, dns: dns,
+        })
+
+    # Put the VF's interrupt into `vcpu` as `vector` from now on.
+    pub fn interrupt(self: @GuestVf, vcpu: i64, vector: u8) -> Result<(), Errno>
+        vcpu_bind_irq(vcpu, self.lease.irq, vector)
+
+    # Sleep until the VF interrupts, at most `ms` milliseconds.
+    pub fn park(self: @GuestVf, ms: u64) -> Result<(), Errno>
+        var event = WaitEvent { handle: 0, bits: 0, grant: 0 }
+        var req = WaitRequest {
+            sources: null, source_count: 0, out_cap: 1, out: @event,
+            deadline: if ms > DEVICE_WAIT_MS then DEVICE_WAIT_MS else ms, out_count: 0, flags: 0,
+        }
+        let none: [0]WaitEvent = []
+        drv_notify_wait<WaitEvent>(self.lease.irq, span_of_bytes<WaitRequest>(@&req), @none)?
+        Ok(())
+
+fn dma_refusal(e: MapError) -> VfHostError
+    match e
+        Dma(why) => VfHostError.Dma(why)
+        Mmio(why) => VfHostError.Registers(why)
+        Window => VfHostError.BadLease
+
+fn pages_of(bytes: u64) -> u64
+    (bytes + PAGE - 1) / PAGE * PAGE
+
+fn lend(vm: i64, gpa: u64, user: u64, bytes: u64) -> Result<(), VfHostError>
+    match vm_map(vm, gpa, user, bytes)
+        Ok(_) => Ok(())
+        Err(e) => Err(VfHostError.Guest(e))
+
+# The stack's image in `memory`, whose byte 0 is EXCHANGE_GPA, relocated to
+# VF_GPA. Its entry's guest address.
+fn place_stack(file: [u8], memory: [u8]) -> Result<u64, VfHostError>
+    let at: i64 = (VF_GPA - EXCHANGE_GPA) as i64
+    let room: [u8] = memory[at..at + (VF_IMAGE_LIMIT - VF_GPA) as i64]
+    match load_at(file, room, VF_GPA)
+        Ok(entry) => Ok(entry)
+        Err(e) => Err(VfHostError.BadStack(e))
+
+fn load_at(file: [u8], room: [u8], base: u64) -> Result<u64, ImageError>
+    let image: Image = plan_image(file, base)?
+    image.within(base, base + room.len as u64)?
+    for i in 0..image.loads
+        image.segs[i].place(room, base, file)?
+    relocate(file, room, base)?
+    Ok(image.entry)

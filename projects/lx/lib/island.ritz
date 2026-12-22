@@ -3,7 +3,8 @@
 #
 #     lx [--cpus N] [--memory MIB] [--user root] [--root DIR [-v HOST:GUEST]...
 #        [-e NAME=VALUE]... [-w DIR] [--port-file FILE [--hostname NAME]
-#        [--add-host NAME:ADDR]...]] [--] PATH [ARGS...]
+#        [--add-host NAME:ADDR]...] [--net vf [--hostname NAME]]] [--]
+#        PATH [ARGS...]
 #
 # In an island PATH is the guest's: a word with no slash is looked up in
 # the guest's PATH, and links are the root's (lib.rootpath). -e adds to or
@@ -14,6 +15,8 @@
 # path; the guest's sockets are bound to that address. --hostname is what
 # the island calls itself (`island` when not given), and each --add-host
 # another island's name for its /etc/hosts (lib.etcnet).
+# --net vf runs the island on an SR-IOV virtual function of the NIC's, its
+# own MAC and DHCP address on the wire, netd serving none of its sockets.
 # --user root starts the program as the island's root (uid 0), which rules
 # the guest's tasks and clocks and nothing of the host's.
 #
@@ -53,6 +56,9 @@ const BIND_FLAG: StrView = "-v"
 const ENV_FLAG: StrView = "-e"
 const CWD_FLAG: StrView = "-w"
 const PORT_FILE_FLAG: StrView = "--port-file"
+const NET_FLAG: StrView = "--net"
+# --net's one value: a virtual function of the island's own.
+pub const NET_VF: StrView = "vf"
 const HOSTNAME_FLAG: StrView = "--hostname"
 const ADD_HOST_FLAG: StrView = "--add-host"
 # What an island on the bridge calls itself when --hostname names nothing.
@@ -84,8 +90,10 @@ pub enum IslandError
     BadBind(StrView)            # -v's text, not HOST:GUEST
     TooManyBinds                # more than BINDS_MAX
     TooManyEnv(i64)             # more environment strings than the guest takes: how many
-    BindsNeedRoot               # -v, -e, -w or --port-file without --root
-    NamesNeedPort               # --hostname or --add-host without --port-file
+    BindsNeedRoot               # -v, -e, -w, --port-file or --net without --root
+    NamesNeedPort               # --add-host without --port-file, --hostname without it or --net
+    BadNet(StrView)             # --net's text, not `vf`
+    TwoNetworks                 # --net with --port-file
     BadHostname(StrView)        # --hostname's text, no hostname (lib.etcnet is_hostname)
     BadPeer(HostWordError)      # --add-host's text, not NAME:ADDR
     BadEnv(StrView)             # -e's text, not NAME=VALUE with a name
@@ -112,8 +120,10 @@ impl IslandError
             TooManyEnv(n) =>
                 format_into(@&out, "{n} environment strings; the guest takes at most {ENV_CAP}")
             BindsNeedRoot =>
-                format_into(@&out, "-v, -e, -w and --port-file are an island's: give --root")
+                format_into(@&out, "-v, -e, -w, --port-file and --net are an island's: give --root")
             NamesNeedPort => format_into(@&out, "--hostname and --add-host need --port-file")
+            BadNet(text) => format_into(@&out, "--net takes vf: {text}")
+            TwoNetworks => format_into(@&out, "give --net vf or --port-file, not both")
             BadHostname(text) => format_into(@&out, "--hostname {text}: not a hostname")
             BadPeer(e) => out.push_str(e.describe().as_view())
             BadEnv(text) => format_into(@&out, "-e {text}: not NAME=VALUE")
@@ -141,6 +151,7 @@ pub struct LxRun
     env: Vec<StrView>           # -e, in order: views of the caller's words
     cwd: Option<PathBuf>        # -w, absolute and normal
     bridge: Option<BridgePort>  # --port-file and its names; None keeps netd's uplink
+    vf: Option<StrView>         # --net vf: run on a virtual function, under this hostname
     words: Span<StrView>        # the program's path, then its arguments: a view of the caller's
 
 impl LxRun
@@ -249,7 +260,8 @@ fn value_after(args: Span<StrView>, at: i64) -> Result<StrView, IslandError>
 fn known_flag(flag: StrView) -> bool
     let run_flag: bool = flag.eq(CPUS_FLAG) or flag.eq(MEMORY_FLAG) or flag.eq(USER_FLAG)
     let island_flag: bool = flag.eq(ROOT_FLAG) or flag.eq(BIND_FLAG) or flag.eq(ENV_FLAG)
-    let net_flag: bool = flag.eq(PORT_FILE_FLAG) or flag.eq(HOSTNAME_FLAG) or flag.eq(ADD_HOST_FLAG)
+    let port_flag: bool = flag.eq(PORT_FILE_FLAG) or flag.eq(ADD_HOST_FLAG)
+    let net_flag: bool = port_flag or flag.eq(HOSTNAME_FLAG) or flag.eq(NET_FLAG)
     run_flag or island_flag or net_flag or flag.eq(CWD_FLAG)
 
 # `NAME=VALUE` with a name, as -e takes it.
@@ -264,9 +276,10 @@ fn env_line(text: StrView) -> Result<StrView, IslandError>
 pub fn parse_lx(args: Span<StrView>) -> Result<LxRun, IslandError>
     var run = LxRun {
         cpus: 1, memory: GUEST_BYTES_DEFAULT, user: GuestUser.Session, root: None, binds: Binds {},
-        env: vec_new<StrView>(), cwd: None, bridge: None, words: args,
+        env: vec_new<StrView>(), cwd: None, bridge: None, vf: None, words: args,
     }
     var port_file: Option<PathBuf> = None
+    var on_vf: bool = false
     var hostname: Option<StrView> = None
     var peers: Vec<HostEntry> = vec_new<HostEntry>()
     var at: i64 = 0
@@ -298,6 +311,10 @@ pub fn parse_lx(args: Span<StrView>) -> Result<LxRun, IslandError>
             run.cwd = Some(guest_dir(value)?)
         else if flag.eq(PORT_FILE_FLAG)
             port_file = Some(island_dir(value)?)
+        else if flag.eq(NET_FLAG)
+            if not value.eq(NET_VF)
+                return Err(IslandError.BadNet(value))
+            on_vf = true
         else if flag.eq(HOSTNAME_FLAG)
             if not is_hostname(value)
                 return Err(IslandError.BadHostname(value))
@@ -312,16 +329,22 @@ pub fn parse_lx(args: Span<StrView>) -> Result<LxRun, IslandError>
     if at >= args.len
         return Err(IslandError.NoProgram)
     let named: bool = hostname.is_some() or peers.len() > 0
+    if on_vf
+        if port_file.is_some()
+            return Err(IslandError.TwoNetworks)
+        if peers.len() > 0
+            return Err(IslandError.NamesNeedPort)
+        run.vf = Some(hostname.unwrap_or(DEFAULT_HOSTNAME))
     match port_file
         Some(file) =>
             run.bridge = Some(BridgePort {
                 address_file: file, hostname: hostname.unwrap_or(DEFAULT_HOSTNAME), peers: peers,
             })
         None =>
-            if named
+            if named and not on_vf
                 return Err(IslandError.NamesNeedPort)
     let island_only: bool = run.binds.len > 0 or run.env.len() > 0 or run.cwd.is_some()
-    if (island_only or run.bridge.is_some()) and run.root.is_none()
+    if (island_only or run.bridge.is_some() or on_vf) and run.root.is_none()
         return Err(IslandError.BindsNeedRoot)
     run.words = args.slice(at, args.len)
     Ok(run)

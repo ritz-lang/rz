@@ -1,8 +1,12 @@
 # load: planning an ELF image and placing its segments.
-import ritzlib.endian { endian_write_u16_le, endian_write_u32_le, endian_write_u64_le }
+import ritzlib.endian {
+    endian_read_u64_le, endian_write_u16_le, endian_write_u32_le, endian_write_u64_le,
+}
 import ritzlib.strview { StrView }
 
-import libvm.load { plan_image, plan_with, load_bias, copy_bytes, Segment }
+import libvm.load {
+    ImageError, Segment, copy_bytes, load_bias, plan_image, plan_with, relocate,
+}
 
 fn write_hdr(buf: [u8], kind: i64, machine: i64, entry: u64, phoff: u64, phnum: i64, phentsize: i64)
     buf[0] = 0x7F
@@ -27,24 +31,29 @@ fn write_phdr(buf: [u8], at: i64, p_type: u64, offset: u64, vaddr: u64, filesz: 
     endian_write_u64_le(buf, at + 32, filesz)
     endian_write_u64_le(buf, at + 40, memsz)
 
-# Why planning failed, or 0 when it did not. The numbers are this test's.
+# A refusal's number: this test's own.
+[[test_helper]]
+fn error_number(e: ImageError) -> i64
+    match e
+        Truncated => 1
+        BadMagic => 2
+        NotElf64 => 3
+        NotLittle => 4
+        NotExec => 5
+        BadMachine => 6
+        NoLoad => 7
+        BadPhdr => 8
+        TooMany => 9
+        Interp => 10
+        Outside => 11
+        BadReloc => 12
+
+# Why planning failed, or 0 when it did not.
 [[test_helper]]
 fn image_error(file: [u8], bias: u64) -> i64
     match plan_image(file, bias)
         Ok(_) => 0
-        Err(e) =>
-            match e
-                Truncated => 1
-                BadMagic => 2
-                NotElf64 => 3
-                NotLittle => 4
-                NotExec => 5
-                BadMachine => 6
-                NoLoad => 7
-                BadPhdr => 8
-                TooMany => 9
-                Interp => 10
-                Outside => 11
+        Err(e) => error_number(e)
 
 fn one_load(buf: [u8], kind: i64, entry: u64, vaddr: u64, filesz: u64, memsz: u64)
     write_hdr(buf, kind, 62, entry, 64, 1, 56)
@@ -153,7 +162,7 @@ fn test_place_copies_the_file_and_zeros_the_rest() -> i32
         Err(e) =>
             match e
                 Outside => pass
-                Truncated | BadPhdr | BadMagic | NotElf64 | NotLittle | NotExec | BadMachine | NoLoad | TooMany | Interp =>
+                Truncated | BadPhdr | BadMagic | NotElf64 | NotLittle | NotExec | BadMachine | NoLoad | TooMany | Interp | BadReloc =>
                     assert false, "a low address is outside"
         Ok(_) =>
             assert false, "a low address is refused"
@@ -197,7 +206,7 @@ fn test_within_requires_the_user_window() -> i32
                 Err(e) =>
                     match e
                         Outside => pass
-                        Truncated | BadPhdr | BadMagic | NotElf64 | NotLittle | NotExec | BadMachine | NoLoad | TooMany | Interp =>
+                        Truncated | BadPhdr | BadMagic | NotElf64 | NotLittle | NotExec | BadMachine | NoLoad | TooMany | Interp | BadReloc =>
                             assert false, "a low load is outside"
                 Ok(_) =>
                     assert false, "a low load is refused"
@@ -234,7 +243,7 @@ fn test_plan_records_an_interpreter_path() -> i32
         Err(e) =>
             match e
                 Truncated => pass
-                BadMagic | NotElf64 | NotLittle | NotExec | BadMachine | NoLoad | BadPhdr | TooMany | Interp | Outside =>
+                BadMagic | NotElf64 | NotLittle | NotExec | BadMachine | NoLoad | BadPhdr | TooMany | Interp | Outside | BadReloc =>
                     assert false, "the buffer does not hold the load"
         Ok(_) =>
             assert false, "the buffer does not hold the load"
@@ -269,4 +278,46 @@ fn test_load_bias_places_a_pie_at_the_floor() -> i32
         None => pass
         Some(_) =>
             assert false, "a short file has no bias"
+    0
+
+# A PIE of one load at 0 whose dynamic table names one relocation of type
+# `kind`: the word at `place` becomes the bias plus 0x10.
+[[test_helper]]
+fn one_reloc(buf: [u8], kind: u64, place: u64)
+    write_hdr(buf, 3, 62, 0, 64, 2, 56)
+    write_phdr(buf, 64, 1, 0, 0, 512, 512)
+    write_phdr(buf, 120, 2, 256, 256, 48, 48)
+    endian_write_u64_le(buf, 256, 7)            # DT_RELA
+    endian_write_u64_le(buf, 264, 320)
+    endian_write_u64_le(buf, 272, 8)            # DT_RELASZ
+    endian_write_u64_le(buf, 280, 24)
+    endian_write_u64_le(buf, 320, place)
+    endian_write_u64_le(buf, 328, kind)
+    endian_write_u64_le(buf, 336, 0x10)
+
+[[test]]
+fn test_relocate_adds_the_bias_and_refuses_what_it_cannot_apply() -> i32
+    let bias: u64 = 0x101000000
+    var file: [512]u8 = [0; 512]
+    one_reloc(@file, 8, 400)
+    var dest: [512]u8 = file
+    match relocate(@file, @dest, bias)
+        Ok(_) =>
+            assert endian_read_u64_le(@dest, 400) == bias + 0x10, "the bias and the addend"
+        Err(_) =>
+            assert false, "a relative relocation applies"
+    one_reloc(@file, 6, 400)
+    var other: [512]u8 = file
+    match relocate(@file, @other, bias)
+        Err(e) =>
+            assert error_number(e) == 12, "only relative ones"
+        Ok(_) =>
+            assert false, "a symbol's relocation is refused"
+    one_reloc(@file, 8, 508)
+    var past: [512]u8 = file
+    match relocate(@file, @past, bias)
+        Err(e) =>
+            assert error_number(e) == 11, "a word past the image"
+        Ok(_) =>
+            assert false, "a write outside is refused"
     0

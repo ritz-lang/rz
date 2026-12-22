@@ -128,6 +128,7 @@ import lib.layout {
     FX_QWORDS, PC_CPU, PC_CUR, PC_FX, PC_KSTACK, PC_PF_CR2, PC_PF_ERR, PC_PF_RIP, PC_SAVE, PC_SELF,
     PC_TABLES, PC_TLB_SEEN, PC_USER_SAVE, kstack_top, MSR_GS_BASE, MSR_KERNEL_GS_BASE, PC_IDLE,
     EXCHANGE_GPA, NATIVE_SHM_NOTIFY, NET_MAP_GPA, NET_STATE_BYTES, NET_STATE_GPA,
+    IPI_VECTOR, VF_SETUP_GPA, VF_STACK_TOP,
 }
 import lib.linux {
     class_perm, creation_mode,
@@ -161,6 +162,8 @@ import lib.epoll {
     EpollTable, Watch, EPOLL_CLOEXEC, EPOLL_CTL_DEL, EPOLL_EVENT_BYTES, EPOLL_WATCH,
     LINUX_EPOLL_CREATE, LINUX_EPOLL_CREATE1, LINUX_EPOLL_CTL, LINUX_EPOLL_PWAIT, LINUX_EPOLL_WAIT,
 }
+import lib.vfpace { VfPace }
+import lib.vfsetup { VfCall, VfSetup, VF_SETUP_BYTES }
 import lib.netmap { Doorbell, GuestLink, MapRecord, MAP_RECORD_BYTES, SPIN_MS, map_record_load }
 import lib.netsvc { NetService, WAIT_SLICE_MS, net_close, net_serve }
 import lib.dgram { Inbox, Taken }
@@ -178,7 +181,7 @@ import lib.netcall {
 }
 import lib.sockopt { OptValue, SockOpts, SOL_SOCKET, SO_TYPE }
 import lib.rtnl {
-    AF_NETLINK, NETLINK_ROUTE, SOCKADDR_NL_BYTES, RtnlReply, RtnlRequest, interface_count,
+    EthLink, AF_NETLINK, NETLINK_ROUTE, SOCKADDR_NL_BYTES, RtnlReply, RtnlRequest, interface_count,
     parse_rtnl_request, parse_sockaddr_nl, txqlen_of, write_ifreq, write_sockaddr_nl,
 }
 import lib.proc {
@@ -206,7 +209,6 @@ const SYSCALL_LEN: u64 = 2
 # The slice timer: its IDT vector, and the TSC cycles a task runs before
 # another may have the vCPU. Harland caps the wait it grants.
 const TIMER_VECTOR: i64 = 32
-const IPI_VECTOR: i64 = 0xF0          # the vector a sibling vCPU's IPI injects
 const SLICE_CYCLES: i64 = 10000000
 
 # Keep the return target and SIMD state in supervisor memory. A user
@@ -5870,7 +5872,7 @@ fn doom_task(slot: i64, sig: i64)
 
 # Send the IPI that brings vCPU `cpu`'s task in ring 3 into lxk.
 fn kick_vcpu(cpu: i64)
-    let _sent: i64 = hypercall(Syscall.VmIpi as i64, cpu, IPI_VECTOR, 0, 0)
+    let _sent: i64 = hypercall(Syscall.VmIpi as i64, cpu, IPI_VECTOR as i64, 0, 0)
 
 # End this vCPU's task, killed from another vCPU (Task.doom), and plant the
 # next one.
@@ -7399,7 +7401,7 @@ fn install_idt()
     write_gate(13, gp_entry as u64)
     write_gate(6, ud_entry as u64)
     write_gate(TIMER_VECTOR, timer_entry as u64)
-    write_gate(IPI_VECTOR, ipi_entry as u64)
+    write_gate(IPI_VECTOR as i64, ipi_entry as u64)
     put_byte(IDTR_GPA, 0xFF as u8)
     put_byte(IDTR_GPA + 1, 0x0F as u8)
     store_u64(IDTR_GPA + 2, IDT_GPA)
@@ -8535,7 +8537,10 @@ fn apply_ring()
                     net_mapped(slot.result)
                     continue
                 if slot.op == OP_NET_PARK
+                    # The VF's interrupt or its stack's deadline ended it. The
+                    # vector itself waits for ring 3, which may be far off.
                     g_net_park_posted = false
+                    g_vf_pace.nudge()
                     continue
                 let task: i64 = slot.task as i64
                 if task_ok(task)
@@ -8771,11 +8776,100 @@ impl Doorbell for LxkBell
         if hypercall(NATIVE_SHM_NOTIFY, handle as i64, EVENT_DATA as i64, 0, 0) < 0
             pass                # a gone netd shows on the next call
 
+    # On a VF the service is this guest's own stack: a pass is the wait.
     fn relax(self: @&LxkBell)
-        cpu_relax()
+        if not vf_pass()
+            cpu_relax()
 
 fn now_ms() -> i64
     (now_ns(CLOCK_MONOTONIC) / (NS_PER_MS as u64)) as i64
+
+# The guest's own network stack on a virtual function (lib.vfsetup), or
+# None for a guest whose sockets are netd's.
+var g_vf: Option<VfSetup> = None
+var g_vf_pace: VfPace
+# How long the stack may take to get a DHCP lease before the first program
+# starts without one.
+const VF_LEASE_MS: i64 = 60000
+const ETHERNET_MTU: u32 = 1500
+
+# Call the VF stack at `entry`, on its own stack: a pass needs more than
+# lxk's shares of the kernel stack hold. The kernel lock is held, so one
+# vCPU at a time is on it.
+[[noinline]]
+fn vf_enter(entry: u64, call: VfCall) -> i64
+    var result: i64 = entry as i64
+    var number: u64 = call as u64
+    var top: u64 = VF_STACK_TOP
+    asm x86_64 (inout result: rax, inout number: rdi, inout top: rsi, clobber rbx, clobber rcx, clobber rdx, clobber r8, clobber r9, clobber r10, clobber r11):
+        movq %rsp, %rbx
+        movq %rsi, %rsp
+        callq *%rax
+        movq %rbx, %rsp
+    result
+
+# One pass of the VF's stack: true when it found work, false too when the
+# guest has no VF.
+fn vf_pass() -> bool
+    match g_vf
+        Some(vf) =>
+            g_vf_pace.passed()
+            vf_enter(vf.entry, VfCall.Pass) > 0
+        None => false
+
+# The VF's turn, on lxk's way back to a task or to sleep: a pass when one is
+# wanted, and after one that found nothing, the interrupt armed.
+fn vf_turn()
+    match g_vf
+        Some(vf) =>
+            if g_vf_pace.wants_pass() and not vf_pass()
+                g_vf_pace.arm_looked(vf_enter(vf.entry, VfCall.Arm) > 0)
+        None => pass
+
+# With a VF, bring its stack up and wait for its DHCP lease, then answer
+# every socket call over its exchange. The leased address is the guest's
+# own. False when the VF or its lease did not come up: the guest was asked
+# to run on it, so it does not start.
+fn vf_start() -> bool
+    let vf: VfSetup = match VfSetup.load(span_at(VF_SETUP_GPA, VF_SETUP_BYTES))
+        Some(s) => s
+        None => return true
+    if not net_state_fits()
+        return false
+    if vf_enter(vf.entry, VfCall.Start) != 0
+        log_text("lx: the virtual function did not come up\n")
+        return false
+    g_vf = Some(vf)
+    let until: i64 = now_ms() + VF_LEASE_MS
+    var addr: i64 = 0
+    while addr == 0
+        if not vf_pass()
+            cpu_relax()
+        addr = vf_enter(vf.entry, VfCall.Address)
+        if addr == 0 and now_ms() >= until
+            log_text("lx: the virtual function got no DHCP lease\n")
+            return false
+    let ip: [4]u8 = [
+        ((addr >> 24) & 0xFF) as u8, ((addr >> 16) & 0xFF) as u8, ((addr >> 8) & 0xFF) as u8,
+        (addr & 0xFF) as u8,
+    ]
+    let prefix: i64 = vf_enter(vf.entry, VfCall.Prefix)
+    g_eth = Some(EthLink { ip: ip, prefix: prefix as u8, mac: vf.mac })
+    lay_link(MapRecord { handle: 0, dns: vf.dns, mtu: Some(ETHERNET_MTU) })
+    true
+
+# How long the VF's stack lets the guest sleep, at most `limit`
+# milliseconds and not at all before its interrupt is armed; `limit` for a
+# guest without one.
+fn vf_park_ms(limit: i64) -> i64
+    match g_vf
+        Some(vf) =>
+            vf_turn()
+            if g_vf_pace.wants_pass()
+                return 0
+            let due: i64 = vf_enter(vf.entry, VfCall.ParkMs)
+            if due < limit then due else limit
+        None => limit
 
 # Where the link sits in the state pages: after the service, on a page.
 fn net_link_gpa() -> u64
@@ -8804,13 +8898,16 @@ fn net_mapped(result: i64)
     g_net_path = NetPath.Hypercall
     if result == 0
         match map_record_load(span_at(NET_MAP_GPA, MAP_RECORD_BYTES))
-            Some(rec) =>
-                g_mnet = NET_STATE_GPA as *NetService
-                g_mlink = net_link_gpa() as *GuestLink<LxkBell>
-                g_mlink[0].init(EXCHANGE_GPA, rec)
-                g_net_path = NetPath.Mapped
+            Some(rec) => lay_link(rec)
             None => pass
     wake_retry()
+
+# Answer socket calls here from now on, over the exchange at EXCHANGE_GPA.
+fn lay_link(rec: MapRecord)
+    g_mnet = NET_STATE_GPA as *NetService
+    g_mlink = net_link_gpa() as *GuestLink<LxkBell>
+    g_mlink[0].init(EXCHANGE_GPA, rec)
+    g_net_path = NetPath.Mapped
 
 # Answer `task`'s staged call over the mapped exchange. A Wait that finds
 # nothing stays posted, and poll_net_waits answers it.
@@ -8828,6 +8925,7 @@ fn serve_mapped(task: i64, head: StageHead)
 
 fn answer_mapped(task: i64)
     let _result: i64 = net_serve<GuestLink<LxkBell>>(@&g_mnet[0], @&g_mlink[0], stage_of(task))
+    g_vf_pace.nudge()
     g_tasks[task].stage = StageState.Done
     g_rerun = true
 
@@ -8869,6 +8967,7 @@ fn poll_net_waits()
     match g_net_path
         NetPath.Mapped => pass
         NetPath.Unasked | NetPath.Asking | NetPath.Hypercall => return
+    vf_turn()
     for t in 0..g_task_top
         if stage_posted(t) and wait_answered(t, WaitLook.Glance)
             net_answered(t)
@@ -8886,9 +8985,9 @@ fn net_waiting() -> bool
 # Nothing here can run and a Wait waits for netd: ask the host to sleep
 # until netd posts to the exchange, or a slice passes while a task sleeps.
 fn post_net_park()
-    if g_net_park_posted or not net_waiting()
+    if g_net_park_posted or not (net_waiting() or g_vf.is_some())
         return
-    let limit: i64 = if anyone_sleeping() then SLICE_MS else WAIT_SLICE_MS
+    let limit: i64 = vf_park_ms(if anyone_sleeping() then SLICE_MS else WAIT_SLICE_MS)
     match ring_submit(ring_mem(), RING_COUNT, OP_NET_PARK, 0, 0, limit as u64, NET_RING_TASK)
         Some(_) =>
             g_net_park_posted = true
@@ -8908,6 +9007,7 @@ fn post_closes()
                 NetPath.Mapped =>
                     net_close<GuestLink<LxkBell>>(@&g_mnet[0], @&g_mlink[0], id)
                     g_socks.closed(id)
+                    g_vf_pace.nudge()
                     wake_retry()
                     continue
                 NetPath.Unasked | NetPath.Asking | NetPath.Hypercall => pass
@@ -9182,8 +9282,9 @@ fn dgram_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: 
                 return EAGAIN
             wait_for_input(recv_limit(id))
 
-# The island's own address on netd's lx0 bridge, from the setup page.
-var g_bridge: Option<[4]u8>
+# The island's own eth0: its address on netd's lx0 bridge, from the setup
+# page, or its virtual function's lease.
+var g_eth: Option<EthLink> = None
 # Whose accounts /etc/passwd and /etc/group are (the setup page's).
 var g_accounts: Accounts
 
@@ -9317,7 +9418,7 @@ fn netlink_send(id: i64, port: u32, src: UserBuf) -> i64
 fn netlink_answer(id: i64, port: u32, req: @RtnlRequest)
     var reply: [NL_REPLY_BYTES]u8
     let out: [u8] = @reply
-    let answer: RtnlReply = match req.answer(port, g_bridge, out)
+    let answer: RtnlReply = match req.answer(port, g_eth, out)
         Ok(r) => r
         Err(_) => return
     if answer.dump > 0
@@ -10195,7 +10296,7 @@ fn list_interfaces(conf: u64) -> i64
     let buf: u64 = match load_user_u64(conf + IFCONF_BUF)
         Ok(va) => va
         Err(e) => return e
-    let count: i64 = interface_count(g_bridge)
+    let count: i64 = interface_count(g_eth)
     if buf == 0
         return store_user_i32(conf + IFCONF_LEN, count * IFREQ_BYTES)
     var used: i64 = 0
@@ -10203,7 +10304,7 @@ fn list_interfaces(conf: u64) -> i64
         if room - used < IFREQ_BYTES
             break
         var rec: [IFREQ_BYTES]u8 = [0; IFREQ_BYTES]
-        if not write_ifreq(index, g_bridge, @rec)
+        if not write_ifreq(index, g_eth, @rec)
             return EFAULT
         let wrote: i64 = copy_to_user_at(buf + (used as u64), @rec, 0, IFREQ_BYTES)
         if wrote < 0
@@ -10217,7 +10318,7 @@ fn interface_txqlen(ifr: u64) -> i64
     let got: i64 = copy_from_user(ifr, @name, IFNAMSIZ)
     if got < 0
         return got
-    match txqlen_of(@name, g_bridge)
+    match txqlen_of(@name, g_eth)
         Some(qlen) => store_user_i32(ifr + IFR_QLEN, qlen as i64)
         None => ENODEV
 
@@ -12864,6 +12965,7 @@ pub fn lxk_on_tick() -> i64
     g_wall_wake = None
     g_sleep_end = SleepEnd.Done
     g_cpus[g_cpu].slice_armed = false
+    g_vf_pace.nudge()
     capture()
     if task_ok(g_cur)
         g_tasks[g_cur].retry = false
@@ -12887,8 +12989,9 @@ pub fn lxk_on_tick() -> i64
 # A sibling vCPU's IPI interrupted this vCPU's task in ring 3: a kill from
 # that vCPU ends the task now, a stop sends lxk to another task, a caught
 # signal's handler starts as lxk plants the task again, and a task readied
-# here gets the slice that will preempt for it. The value is ipi_entry's
-# calling convention, as lxk_on_tick's is: always 0.
+# here gets the slice that will preempt for it. A virtual function's
+# interrupt comes the same way, and its stack runs at once. The value is
+# ipi_entry's calling convention, as lxk_on_tick's is: always 0.
 pub fn lxk_on_ipi() -> i64
     lock_kernel()
     g_yield = false
@@ -12902,6 +13005,9 @@ pub fn lxk_on_ipi() -> i64
     # with retry set would step rip back past that instruction.
     if task_ok(g_cur)
         g_tasks[g_cur].retry = false
+    # The vector is the VF's interrupt too.
+    g_vf_pace.nudge()
+    poll_net_waits()
     if doomed()
         end_doomed()
     else
@@ -12914,9 +13020,10 @@ pub fn lxk_on_ipi() -> i64
 
 # True when the running task must be interrupted: another task could use
 # the vCPU, now or once a sleep or a host call ends, or a timer is armed,
-# whose expiry is only seen when lxk runs.
+# whose expiry is only seen when lxk runs, or a virtual function's stack has
+# timers of its own.
 fn contended() -> bool
-    if anyone_sleeping() or busy_elsewhere()
+    if g_vf.is_some() or anyone_sleeping() or busy_elsewhere()
         return true
     for i in 0..g_task_top
         if i != g_cur
@@ -13335,8 +13442,13 @@ fn boot_guest() -> i64
     g_default_owner = Owner { uid: g_tasks[0].creds.euid, gid: g_tasks[0].creds.egid }
     load_owners()
     match read_bridge(setup_page)
-        Ok(addr) => g_bridge = addr
+        Ok(addr) =>
+            match addr
+                Some(ip) => g_eth = Some(EthLink.on_bridge(ip))
+                None => pass
         Err(_) => return stop()
+    if not vf_start()
+        return stop()
     match read_account_source(setup_page)
         Ok(whose) => g_accounts = whose
         Err(_) => return stop()

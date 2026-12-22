@@ -233,7 +233,7 @@ OUTSIDE_RUNTIME = {
     "vm.call": [
         "sys_vm_create_handler", "sys_vcpu_create_handler", "sys_vm_map_handler",
         "sys_vm_destroy_handler", "sys_vcpu_run_handler", "sys_vcpu_regs_handler",
-        "sys_vcpu_inject_handler", "sys_vm_timer_handler", "sys_vcpu_start_handler",
+        "sys_vcpu_inject_handler", "sys_vcpu_irq_handler", "sys_vm_timer_handler", "sys_vcpu_start_handler",
         "sys_vcpu_wait_handler", "sys_vm_guest_only_handler",
     ],
 }
@@ -369,8 +369,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # QUEUE holder); 133 with TraceRead (0xB13, one process's syscall
     # events); 134 with PanicTest (0xF05, the boot-suite runner's crash
     # suite); 135 with HomeKeyLoad (0xB14, a home key held for a job);
-    # 136 with VfGrant (0x80C, an SR-IOV VF given to a VF holder).
-    assert len(regs) == 136, regs
+    # 136 with VfGrant (0x80C, an SR-IOV VF given to a VF holder); 137 with
+    # VcpuIrq (0xC0D, a device interrupt that goes into a vCPU).
+    assert len(regs) == 137, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

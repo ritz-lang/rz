@@ -17,9 +17,15 @@
 #   7   `c8: ready for the host`: the script curls lease:8080 through QEMU's
 #       hostfwd, which netd's DNAT rule delivers to web's port 80
 #
+# With the word `net=vf` it runs test_lx_vf_boot.sh's steps instead: pull
+# alpine:3.20, then `lx run --net vf` one that shows its address and
+# answers on port 8080, a virtual function's own, until the script has
+# connected to it, then serves the script's rperf clients.
+#
 # Each step prints `c8: ...` on the serial line; the first to fail is
 # `c8: FAIL <what>`, and init exits 1. After step 7 init waits on web.
 
+import ritzlib.cap { CAP_TYPE_VF, seed_of_type }
 import ritzlib.command { Child, Command, command }
 import ritzlib.fd { Pipe, pipe }
 import ritzlib.fs { mkdir_all, read_file, write_file }
@@ -59,6 +65,15 @@ const WORKERS_UP: StrView = "start worker process "
 # What tools/test_lx_net_boot.sh's fixture serves at /c8.txt.
 const FIXTURE_TEXT: StrView = "c8 host fixture"
 const OWN_ADDRESS: StrView = "inet 10.88."
+const NET_KEY: StrView = "net"
+const ON_VF: StrView = "vf"
+# What a container on a virtual function runs: its address, then a line to
+# whoever connects, beside a loop that never enters the guest kernel: the
+# VF's interrupt has to. Once that line is read, it measures: the Linux
+# rperf's servers, one after another.
+const VF_SERVER: StrView = "ip addr; while :; do :; done & echo c8 vf container | nc -l -p 8080; kill $!; /bench/rperf -s -p 5201; /bench/rperf -s -p 5201 --rr tcp; /bench/rperf -s -p 5201 --rr udp; echo c8: vf measured"
+const BENCH_MOUNT: StrView = "/bench:/bench"
+const VF_ADDRESS: StrView = "inet 10.0.2."
 const LEASE_WAIT_MS: i64 = 60000
 # Polls of 20 ms: a pull, an unpack or a guest's start under an emulated
 # CPU take minutes.
@@ -67,6 +82,20 @@ const RUN_POLLS: i64 = 30000
 const ADDRESS_POLLS: i64 = 30000
 const CLIENT_MEMORY: StrView = "128"
 const WEB_MEMORY: StrView = "256"
+
+# Init's `key=` word is `want`.
+fn word_is(key: StrView, want: StrView) -> bool
+    let line: String = match read_file(CMDLINE)
+        Ok(t) => t
+        Err(_) => return false
+    var words: CmdlineWords = cmdline_init_words(line.as_view())
+    loop
+        let word: StrView = match words.next()
+            Some(w) => w
+            None => return false
+        match word_value(word, key)
+            Some(v) => return v.eq(want)
+            None => pass
 
 # Init's `key=` word as a port, or None.
 fn port_word(key: StrView) -> Option<u16>
@@ -116,6 +145,12 @@ fn spawn_lx(words: [StrView]) -> Option<Run>
     cmd.stdin_from(@ends.read)
     cmd.stdout_to(pty.slave_fd())
     cmd.stderr_to(pty.slave_fd())
+    match seed_of_type(CAP_TYPE_VF)
+        Some(right) =>
+            match cmd.seed_cap(@right)
+                Ok(_) => pass
+                Err(_) => return None
+        None => pass
     let child: Child = match cmd.spawn()
         Ok(c) => c
         Err(_) => return None
@@ -143,13 +178,34 @@ fn ran(words: [StrView], want: StrView, polls: i64) -> bool
         Ok(code) => code == 0
         Err(_) => false
 
+fn pull_client() -> Result<(), StrView>
+    var client: [3]StrView = [LX, "pull", CLIENT_IMAGE]
+    if not ran(@client, "alpine:3.20 sha256:", PULL_POLLS)
+        return Err("lx pull alpine:3.20")
+    Ok(())
+
+# The container on a virtual function, once it has shown its address.
+fn vf_steps() -> Result<Run, StrView>
+    set_mirror()?
+    pull_client()?
+    eprint("\nc8: pulled alpine:3.20\n")
+    var argv: [13]StrView = [
+        LX, "run", "--net", ON_VF, "--memory", CLIENT_MEMORY, "-v", BENCH_MOUNT, CLIENT_IMAGE,
+        "--", "sh", "-c", VF_SERVER,
+    ]
+    var server: Run = match spawn_lx(@argv)
+        Some(r) => r
+        None => return Err("spawn lx run --net vf")
+    var seen: Transcript = Transcript.new()
+    if not seen.wait_text(server.pty.master_fd(), VF_ADDRESS, RUN_POLLS)
+        return Err("the container on a virtual function showed no address")
+    Ok(server)
+
 fn pull_both() -> Result<(), StrView>
     var web: [3]StrView = [LX, "pull", WEB_IMAGE]
     if not ran(@web, "nginx:alpine sha256:", PULL_POLLS)
         return Err("lx pull nginx:alpine")
-    var client: [3]StrView = [LX, "pull", CLIENT_IMAGE]
-    if not ran(@client, "alpine:3.20 sha256:", PULL_POLLS)
-        return Err("lx pull alpine:3.20")
+    pull_client()?
     eprint("\nc8: pulled nginx:alpine and alpine:3.20\n")
     Ok(())
 
@@ -247,7 +303,8 @@ fn steps() -> Result<Run, StrView>
 
 pub fn main(_args: Span<StrView>) -> i32
     eprint("c8: start\n")
-    var web: Run = match steps()
+    let ran_steps: Result<Run, StrView> = if word_is(NET_KEY, ON_VF) then vf_steps() else steps()
+    var web: Run = match ran_steps
         Ok(r) => r
         Err(what) =>
             eprint("\nc8: FAIL {what}\n")
