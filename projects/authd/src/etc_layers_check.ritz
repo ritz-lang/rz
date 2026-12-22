@@ -1,0 +1,136 @@
+# etc_layers_check: /etc is read-only and its overrides work on a booted
+# system (harland docs/PERSISTENT_TREE.md), for tools/test_login_boot.sh.
+#
+#   1   /etc refuses a new file and a rewrite of its own with RoFs
+#   2   /etc/hostname reads as the image's, then as the /var/etc override,
+#       then as the /run/etc one; each removal brings the next back
+#   3   both overrides are left for the next boot, which has only /var/etc's
+#   4   the account ACCOUNT is added to the system's store, as authd adds one
+#
+# Then it syncs, so the next boot has what was written. Exit 0 only if every
+# step holds; a step number is the failure.
+
+import ritzlib.config { config_read }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_CREAT, O_TRUNC, O_WRONLY, fd_open }
+import ritzlib.fs { mkdir_all, sync, unlink, write_file }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import cryptosec.argon2 { Argon2Params }
+
+import lib.authd { authd_new }
+import lib.cli { run_adduser }
+import lib.client { auth_client }
+import lib.local { LocalChannel, local_channel }
+import lib.store { AccountStore, StoreDirs }
+import lib.system_host { SystemHost, system_host }
+
+const NAME_FILE: StrView = "/etc/hostname"
+const RUN_NAME: StrView = "/run/etc/hostname"
+const VAR_NAME: StrView = "/var/etc/hostname"
+# What tools/test_login_boot.sh looks for after the reboot.
+const TEMPORARY: StrView = "temporary-node\n"
+const PERSISTENT: StrView = "persistent-node\n"
+
+# The image's administrator, and the account added with their password.
+const ADMIN: StrView = "operator"
+const ACCOUNT: StrView = "newcomer"
+const PASSWORDS: StrView = "newcomer-pw\noperator-pw\n"
+
+const MODE_0644: i32 = 420
+
+fn fail(step: i32, what: StrView, why: StrView) -> i32
+    eprint("etc_layers_check: FAIL step {step}: {what}: {why}\n")
+    step
+
+# 0 when opening `path` with `flags` to write is refused RoFs, else step 1.
+fn refuses(path: StrView, flags: i32) -> i32
+    match fd_open(path, flags, MODE_0644)
+        Ok(file) =>
+            var opened: Fd = file
+            opened.close_quiet()
+            fail(1, path, "opened for writing")
+        Err(e) =>
+            match e
+                RoFs => 0
+                _ => fail(1, path, e.message())
+
+# 0 when NAME_FILE reads as `want`, else step 2.
+fn hostname_reads(want: StrView) -> i32
+    match config_read(NAME_FILE)
+        Ok(text) =>
+            if text.eq(want)
+                return 0
+            fail(2, want.trim(), "is not what /etc/hostname read")
+        Err(e) => fail(2, NAME_FILE, e.message())
+
+fn write_override(path: StrView, text: StrView, step: i32) -> i32
+    match write_file(path, text)
+        Ok(_) => 0
+        Err(e) => fail(step, path, e.message())
+
+fn write_overrides(step: i32) -> i32
+    let failed: i32 = write_override(VAR_NAME, PERSISTENT, step)
+    if failed != 0
+        return failed
+    write_override(RUN_NAME, TEMPORARY, step)
+
+# Remove the override `path`; NAME_FILE then reads as `want`.
+fn falls_back(path: StrView, want: StrView) -> i32
+    match unlink(path)
+        Ok(_) => hostname_reads(want)
+        Err(e) => fail(2, path, e.message())
+
+fn check_layers() -> i32
+    let default: String = match config_read(NAME_FILE)
+        Ok(text) => text
+        Err(e) => return fail(2, NAME_FILE, e.message())
+    let dirs: [2]StrView = ["/var/etc", "/run/etc"]
+    for dir in dirs
+        match mkdir_all(dir)
+            Ok(_) => pass
+            Err(e) => return fail(2, dir, e.message())
+    var step: i32 = write_override(VAR_NAME, PERSISTENT, 2)
+    if step == 0
+        step = hostname_reads(PERSISTENT)
+    if step == 0
+        step = write_override(RUN_NAME, TEMPORARY, 2)
+    if step == 0
+        step = hostname_reads(TEMPORARY)
+    if step == 0
+        step = falls_back(RUN_NAME, PERSISTENT)
+    if step == 0
+        step = falls_back(VAR_NAME, default.as_view())
+    step
+
+fn add_account() -> i32
+    let dirs = StoreDirs.system()
+    let store: AccountStore = match AccountStore.open_in(@dirs)
+        Ok(s) => s
+        Err(e) => return fail(4, "the image's accounts", e.describe().as_view())
+    let authd = authd_new<SystemHost>(system_host(), store, Argon2Params.new())
+    var client = auth_client<LocalChannel<SystemHost>>(local_channel<SystemHost>(authd))
+    match run_adduser(@&client, ["--as", ADMIN, ACCOUNT], PASSWORDS)
+        Ok(_) => 0
+        Err(e) => fail(4, ACCOUNT, e.message())
+
+pub fn main() -> i32
+    var step: i32 = refuses("/etc/etc_layers_check", O_WRONLY | O_CREAT)
+    if step == 0
+        step = refuses(NAME_FILE, O_WRONLY | O_TRUNC)
+    if step == 0
+        step = check_layers()
+    if step == 0
+        step = write_overrides(3)
+    if step == 0
+        step = add_account()
+    if step != 0
+        return step
+    match sync()
+        Ok(_) => pass
+        Err(e) => return fail(4, "sync", e.message())
+    print("[etc_layers_check] PASS: /etc is read-only, ")
+    print("its overrides win in order, {ACCOUNT} added\n")
+    0

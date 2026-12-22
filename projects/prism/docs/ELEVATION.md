@@ -288,7 +288,7 @@ real.
 `sudo` is a small CLI (D-E6 is the name):
 
 ```
-$ sudo --ns /etc --rw -- edit /etc/hosts
+$ sudo --ns /var/etc --rw -- edit /var/etc/hosts
 waiting for approval on the secure prompt…
 ```
 

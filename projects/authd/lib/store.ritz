@@ -1,6 +1,11 @@
-# store: the account store, one text file in authd's directory.
+# store: the account store, one text file.
 #
-# `<dir>/accounts` is a version line, the next id to hand out, and one line
+# The system's store is /var/lib/authd/accounts, on the persistent tree;
+# until the first save makes it, the accounts are the image's defaults in
+# /etc/authd (StoreDirs). It holds secrets, so it is state, not
+# configuration: ritzlib.config's override layers do not apply to it.
+#
+# `accounts` is a version line, the next id to hand out, and one line
 # per account, its fields separated by tabs:
 #
 #     authd-accounts 3
@@ -16,23 +21,29 @@
 # Ids are never reused: the next id is stored, not derived from the
 # accounts that are left. A save writes `accounts.new`, makes it readable
 # by its owner only and renames it over `accounts`, so a crash leaves the
-# old store or the new one, never half of either.
+# old store or the new one, never half of either; a save that returns Ok
+# survives a power loss where there is a storage device.
 
 import ritzlib.errno { Errno }
-import ritzlib.fs { chmod, path_join, read_file, rename, write_file }
+import ritzlib.fd { Fd, fd_open }
+import ritzlib.fs { mkdir_all, path_join, read_file, rename }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.sys { O_CREAT, O_DIRECTORY, O_RDONLY, O_TRUNC, O_WRONLY }
 
 import lib.account { Account, AccountId, Bundle, FIRST_ACCOUNT_ID, NameError }
 import lib.account { check_display_name, check_name, check_phrase, parse_bundle }
 import lib.keys { KeyRecord, encode_public_key, parse_public_key, parse_sealed_keys }
 import lib.password { parse_password_hash }
 
-# The live store's directory. No session reaches it (lib/view.ritz).
-pub const STORE_DIR: StrView = "/etc/authd"
+# Where the system's accounts are saved, and where the image ships its own.
+# No session reaches either (lib/view.ritz).
+const SAVED_DIR: StrView = "/var/lib/authd"
+pub const DEFAULTS_DIR: StrView = "/etc/authd"
+
 const STORE_FILE: StrView = "accounts"
 const STORE_TEMP: StrView = "accounts.new"
 const VERSION_LINE: StrView = "authd-accounts 3"
@@ -86,6 +97,24 @@ impl StoreError
             IdsExhausted => out.push_str("account store: no account ids left")
         out
 
+# Where a store is read from and saved to.
+pub struct StoreDirs
+    saved: String
+    defaults: Option<String>    # read while `saved` holds no store
+
+impl StoreDirs
+    # The running system's: /var/lib/authd over the image's /etc/authd.
+    pub fn system() -> StoreDirs
+        StoreDirs.with_defaults(SAVED_DIR, DEFAULTS_DIR)
+
+    # The single directory `dir`, for a store no image stands behind.
+    pub fn only(dir: StrView) -> StoreDirs
+        StoreDirs { saved: string_from(dir), defaults: None }
+
+    # `saved`, with `defaults` read until the first save.
+    pub fn with_defaults(saved: StrView, defaults: StrView) -> StoreDirs
+        StoreDirs { saved: string_from(saved), defaults: Some(string_from(defaults)) }
+
 # The accounts, and the directory they are saved in.
 pub struct AccountStore
     dir: String
@@ -100,13 +129,23 @@ impl AccountStore
 
     # The store saved in `dir`; an empty one when `dir` holds none yet.
     pub fn open(dir: StrView) -> Result<AccountStore, StoreError>
-        let path = path_join(dir, STORE_FILE)
-        match read_file(path.as_view())
-            Ok(text) => parse_store(dir, text.as_view())
-            Err(e) =>
-                match e
-                    NoEnt => Ok(AccountStore.empty(dir))
-                    _ => Err(StoreError.Io(e))
+        let dirs = StoreDirs.only(dir)
+        AccountStore.open_in(@dirs)
+
+    # The saved store of `dirs`, else its defaults, else an empty one; saves
+    # go to `dirs.saved` whichever was read. A saved store that cannot be
+    # read is an error: the defaults would bring back changed passwords.
+    pub fn open_in(dirs: @StoreDirs) -> Result<AccountStore, StoreError>
+        let saved: StrView = dirs.saved.as_view()
+        match read_store(saved)?
+            Some(text) => return parse_store(saved, text.as_view())
+            None => pass
+        match dirs.defaults
+            Some(defaults) =>
+                match read_store(defaults.as_view())?
+                    Some(text) => parse_store(saved, text.as_view())
+                    None => Ok(AccountStore.empty(saved))
+            None => Ok(AccountStore.empty(saved))
 
     pub fn len(self: @AccountStore) -> i64
         self.accounts.len()
@@ -177,20 +216,53 @@ impl AccountStore
             format_into(@&out, "{a.display.as_view()}\t{phrase}\n")
         out
 
-    # Write the store to its directory, replacing the saved one whole.
+    # Write the store to its directory, made if missing, replacing the
+    # saved one whole.
     pub fn save(self: @AccountStore) -> Result<(), StoreError>
-        let temp = path_join(self.dir.as_view(), STORE_TEMP)
-        let path = path_join(self.dir.as_view(), STORE_FILE)
         let text = self.render()
-        match write_file(temp.as_view(), text.as_view())
-            Ok(_) => pass
-            Err(e) => return Err(StoreError.Io(e))
-        match chmod(temp.as_view(), OWNER_READ_WRITE)
-            Ok(_) => pass
-            Err(e) => return Err(StoreError.Io(e))
-        match rename(temp.as_view(), path.as_view())
+        match replace_store(self.dir.as_view(), text.as_view())
             Ok(_) => Ok(())
             Err(e) => Err(StoreError.Io(e))
+
+# The text of the store in `dir`; None when it holds none.
+fn read_store(dir: StrView) -> Result<Option<String>, StoreError>
+    let path = path_join(dir, STORE_FILE)
+    match read_file(path.as_view())
+        Ok(text) => Ok(Some(text))
+        Err(e) =>
+            match e
+                NoEnt => Ok(None)
+                _ => Err(StoreError.Io(e))
+
+# Make `text` the store in `dir`: written beside it, flushed, renamed over
+# it, and the rename flushed. The directory is opened first: once the rename
+# is done, sshd reads the new store, so only its flush may still fail.
+fn replace_store(dir: StrView, text: StrView) -> Result<(), Errno>
+    mkdir_all(dir)?
+    let entries: Fd = fd_open(dir, O_RDONLY | O_DIRECTORY, 0)?
+    let temp = path_join(dir, STORE_TEMP)
+    let path = path_join(dir, STORE_FILE)
+    write_flushed(temp.as_view(), text)?
+    rename(temp.as_view(), path.as_view())?
+    flushed(@entries)
+
+fn write_flushed(path: StrView, text: StrView) -> Result<(), Errno>
+    var file: Fd = fd_open(path, O_WRONLY | O_CREAT | O_TRUNC, OWNER_READ_WRITE)?
+    # An `accounts.new` a crash left keeps the mode it had.
+    file.chmod(OWNER_READ_WRITE)?
+    file.write_str(text)?
+    flushed(@file)?
+    file.close()
+
+# Flush `file` to storage. A machine with none keeps the store until it
+# powers off.
+fn flushed(file: @Fd) -> Result<(), Errno>
+    match file.fsync()
+        Ok(_) => Ok(())
+        Err(e) =>
+            match e
+                NoDev => Ok(())
+                _ => Err(e)
 
 # A store from its text, saving into `dir`. Every line is checked; the first
 # bad one is the error.

@@ -1,0 +1,160 @@
+# ritzlib/config.ritz - configuration files, overrides first: /run/etc, /var/etc, /etc
+#
+# /etc holds the image's defaults and is read-only on Harland
+# (projects/harland/docs/PERSISTENT_TREE.md). A file changes by an override
+# at the same path in another layer, and the first layer that has it wins:
+#
+#   /run/etc/<path>   temporary: gone at the next boot
+#   /var/etc/<path>   persistent
+#   /etc/<path>       the default
+#
+# A program names the /etc path and asks here; removing the override brings
+# the default back.
+#
+#   config_read(path)   -> Result<String, ConfigFileError>        the winning file's bytes
+#   config_open(path)   -> Result<Fd, ConfigFileError>            the same, open for reading
+#   config_find(path)   -> Result<String, ConfigFileError>        the winning file's path
+#   config_names(dir)   -> Result<Vec<String>, ConfigFileError>   the names in every layer's `dir`
+#
+# A path that is not below /etc, or that has a `..` in it, has one place:
+# itself. So a path a setting names may be passed here as it is.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_RDONLY, fd_open }
+import ritzlib.fs { list_dir, read_file, stat }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.sort { sort }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+const ETC_DIR: StrView = "/etc"
+# Each layer's stand-in for ETC_DIR, the winner first.
+const LAYERS: [3]StrView = ["/run/etc", "/var/etc", "/etc"]
+
+# Why a configuration path gave nothing.
+pub enum ConfigFileError
+    NotFound                    # no layer has it
+    Unreadable(Errno)           # the first layer that has it can't be read
+
+impl ConfigFileError
+    # The failure as one errno: NoEnt for NotFound.
+    pub fn errno(self: ConfigFileError) -> Errno
+        match self
+            NotFound => Errno.NoEnt
+            Unreadable(e) => e
+
+    pub fn message(self: ConfigFileError) -> StrView
+        match self
+            NotFound => "not in /run/etc, /var/etc or /etc"
+            Unreadable(e) => e.message()
+
+# Ok when `e` says a layer does not have the path, so the next one is asked.
+# Any other error is the answer: an override that can't be read must not
+# pass for the default.
+fn absent(e: Errno) -> Result<(), ConfigFileError>
+    match e
+        NoEnt => Ok(())
+        NotDir => Ok(())
+        _ => Err(ConfigFileError.Unreadable(e))
+
+# Whether `path` is ETC_DIR or below it, with no `..` to lead out of a layer.
+fn is_layered(path: StrView) -> bool
+    if not path.starts_with(ETC_DIR)
+        return false
+    let below: StrView = path.skip(ETC_DIR.len)
+    if not below.is_empty() and not below.starts_with("/")
+        return false
+    not below.ends_with("/..") and not below.contains("/../")
+
+# The three layers below one root directory.
+pub struct ConfigTree
+    root: String                # before each layer's path: empty for the machine's own
+
+impl ConfigTree
+    # The running machine's layers.
+    pub fn system() -> ConfigTree
+        ConfigTree.under("")
+
+    # The layers of the tree at `root`, such as one a test lays out.
+    pub fn under(root: StrView) -> ConfigTree
+        ConfigTree { root: string_from(root) }
+
+    # Where `path` may be, the winner first.
+    fn places(self: @ConfigTree, path: StrView) -> Vec<String>
+        var places: Vec<String> = vec_new<String>()
+        if not is_layered(path)
+            places.push(string_from(path))
+            return places
+        for layer in LAYERS
+            var place: String = self.root.clone()
+            place.push_str(layer)
+            place.push_str(path.skip(ETC_DIR.len))
+            places.push(place)
+        places
+
+    # The path of the file or directory that stands for `path`. It can be
+    # gone by the time the caller opens it: `read` and `open` have no gap.
+    pub fn find(self: @ConfigTree, path: StrView) -> Result<String, ConfigFileError>
+        for place in self.places(path)
+            match stat(place.as_view())
+                Ok(_) => return Ok(place.clone())
+                Err(e) => absent(e)?
+        Err(ConfigFileError.NotFound)
+
+    # The file that stands for `path`, open for reading.
+    pub fn open(self: @ConfigTree, path: StrView) -> Result<Fd, ConfigFileError>
+        for place in self.places(path)
+            match fd_open(place.as_view(), O_RDONLY, 0)
+                Ok(file) => return Ok(file)
+                Err(e) => absent(e)?
+        Err(ConfigFileError.NotFound)
+
+    # The whole contents of the file that stands for `path`.
+    pub fn read(self: @ConfigTree, path: StrView) -> Result<String, ConfigFileError>
+        for place in self.places(path)
+            match read_file(place.as_view())
+                Ok(text) => return Ok(text)
+                Err(e) => absent(e)?
+        Err(ConfigFileError.NotFound)
+
+    # The names in directory `dir` of every layer that has it, each once,
+    # in byte order. NotFound when no layer has it.
+    pub fn names(self: @ConfigTree, dir: StrView) -> Result<Vec<String>, ConfigFileError>
+        var names: Vec<String> = vec_new<String>()
+        var found: bool = false
+        for place in self.places(dir)
+            match list_dir(place.as_view())
+                Ok(listed) =>
+                    found = true
+                    for name in listed
+                        if not holds(@names, name.as_view())
+                            names.push(name.clone())
+                Err(e) => absent(e)?
+        if not found
+            return Err(ConfigFileError.NotFound)
+        sort<String>(@&names)
+        Ok(names)
+
+# Whether `names` holds `name`.
+fn holds(names: @Vec<String>, name: StrView) -> bool
+    for held in names
+        if held.eq(name)
+            return true
+    false
+
+# ConfigTree.find on the running machine's layers.
+pub fn config_find(path: StrView) -> Result<String, ConfigFileError>
+    ConfigTree.system().find(path)
+
+# ConfigTree.open on the running machine's layers.
+pub fn config_open(path: StrView) -> Result<Fd, ConfigFileError>
+    ConfigTree.system().open(path)
+
+# ConfigTree.read on the running machine's layers.
+pub fn config_read(path: StrView) -> Result<String, ConfigFileError>
+    ConfigTree.system().read(path)
+
+# ConfigTree.names on the running machine's layers.
+pub fn config_names(dir: StrView) -> Result<Vec<String>, ConfigFileError>
+    ConfigTree.system().names(dir)

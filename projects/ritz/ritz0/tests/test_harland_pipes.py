@@ -451,7 +451,7 @@ def test_pipe_and_spawn_io_match_the_native_numbers():
 def test_spawn_io_record_is_mirrored_field_for_field():
     # The kernel copies the caller's SpawnIo by value (sizeof in
     # uptr_check_read) and the userland ritzlib mirror builds it, so the two
-    # definitions must have the same shape: stdio, the cap count and sixteen
+    # definitions must have the same shape: stdio, the cap count and twenty-four
     # packed handles, the job, the environment's count, the flags, then the
     # environment's pointer.
 

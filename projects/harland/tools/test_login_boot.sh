@@ -4,9 +4,12 @@
 # --console and /bin/login; a login starts a session whose rzsh runs on the
 # console in the session's job, and its logout brings the prompt back.
 #
-# The image carries one account, harland (password harland), made on the
-# host by authd's adduser into /etc/authd. tools/login_session.py drives the
-# console:
+# The image carries two accounts made on the host by authd's adduser into
+# /etc/authd: operator, an administrator, and harland (password harland).
+#
+# Four boots share a storage disk, blank at the first
+# (docs/PERSISTENT_TREE.md). In boot 1 harland logs in from the image's
+# defaults. tools/login_session.py drives the console:
 #
 #   - `login: ` appears;
 #   - a wrong password is refused with `Login incorrect`, no sooner than
@@ -17,18 +20,26 @@
 #     that job, and `ps` and dash list every process, the machine's too;
 #   - the shell has the account's HOME, USER, LOGNAME and SHELL;
 #   - /dev/null is listed in /dev, reads empty and takes a `>` redirection;
-#   - `ls /`, `ls /home` and `ls /sys` list only the names that lead to the
-#     session's mounts, and what is beside them is refused;
+#   - `ls` of `/`, /home, /sys, /sys/cpu, /run and /var lists only the names
+#     that lead to the session's mounts, and what is beside them is refused;
 #   - the login builds a package in its home with the image's toolchain
 #     (/bin, /lib, /share and /src/rz, the dev box's) and runs it;
-#   - the home is a dataset of the storage disk under the account's key:
-#     made at the first boot's login, where ~/keepsake is written, locked at
-#     its logout, and opened at a second boot's login, which reads the file
-#     back and counts two boots in /var/boots. The disk holds neither the
-#     file's name nor its text in the clear, and `goliath2 check` finds
-#     nothing wrong with it without the key;
+#   - the home is a dataset of the storage disk under the account's key, made
+#     at the login, where ~/keepsake is written, and locked at its logout;
 #   - `exit` ends the session, its job's end wipes the home key, authd
 #     reports `authd: session job J ended` and `login: ` comes back.
+#
+# Then, on the same disk:
+#
+#   - boot 2 logs harland in again: the key opens the home's dataset, and
+#     ~/keepsake reads back;
+#   - boot 3 runs /test/etc_layers_check: /etc refuses writes, /run/etc and
+#     /var/etc override it in that order, both are left holding a hostname,
+#     and the account newcomer is added to the store in /var/lib/authd;
+#   - boot 4 logs newcomer in, as boot 1 does harland. The session reads the
+#     /var/etc hostname, and /run/etc's is gone;
+#   - the disk holds neither the kept file's name nor its text in the clear,
+#     and `goliath2 check` finds nothing wrong with it without the keys.
 #
 #   bash projects/harland/tools/test_login_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
@@ -51,6 +62,8 @@ GOLIATH2="$PROJECTS_DIR/goliath/build/debug/goliath2"
 START_OBJECT="$PROJECTS_DIR/ritz/runtime/ritz_start.harland.x86_64.o"
 LINK_SCRIPT="$PROJECTS_DIR/ritz/runtime/harland/linker_pie.ld"
 ACCOUNT=harland
+ADMIN=operator
+LAYERS_CHECK=/test/etc_layers_check
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -83,14 +96,14 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 # Written straight into KEEP_WORK: the gate SIGKILLs a step at its timeout,
 # and no trap runs then.
-LOGS="$WORK"
-if [ -n "${KEEP_WORK:-}" ]; then
-    mkdir -p "$KEEP_WORK"
-    LOGS="$KEEP_WORK"
-fi
+LOGS="${KEEP_WORK:-$WORK}"
+mkdir -p "$LOGS"
 
 mkdir -p "$WORK/authd"
-printf '%s\n' "$ACCOUNT" | "$ADDUSER" --store "$WORK/authd" "$ACCOUNT" >/dev/null \
+printf '%s\n' "$ADMIN-pw" | "$ADDUSER" --store "$WORK/authd" --admin "$ADMIN" >/dev/null \
+    || { echo "FAIL: adduser could not make the $ADMIN account"; exit 1; }
+printf '%s\n' "$ACCOUNT" "$ADMIN-pw" \
+    | "$ADDUSER" --store "$WORK/authd" --as "$ADMIN" "$ACCOUNT" >/dev/null \
     || { echo "FAIL: adduser could not make the $ACCOUNT account"; exit 1; }
 python3 "$PROJECTS_DIR/indium/tools/src_layer.py" stage --root "$ROOT_DIR" --out "$WORK/src" \
     > "$WORK/src.log" 2>&1
@@ -131,7 +144,6 @@ done
 STORAGE="$WORK/storage.img"
 truncate -s 256M "$STORAGE"
 
-# login_session.py adds the serial port (a unix socket it listens on).
 QEMU=(qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G
     -display none -no-reboot -monitor none
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}"
@@ -140,29 +152,69 @@ QEMU=(qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G
     -device virtio-blk-pci,drive=storage
     -drive "file=$STORAGE,format=raw,if=none,id=storage")
 
-for boot in 1 2; do
-    LOG="$LOGS/login$boot.log"
-    echo "=== Boot $boot: mode=login, authd and /bin/login on the console"
-    python3 "$SCRIPT_DIR/login_session.py" "$LOG" "$TIMEOUT" "$boot" -- "${QEMU[@]}"
-    rc=$?
+# boot_words WORDS: the kernel command line of the next boot.
+boot_words() {
+    printf '%s\n' "-- $1" > "$WORK/cmdline"
+    python3 "$HARLAND_DIR/inventory/esp_image.py" put "$WORK/esp.img" harland/cmdline "$WORK/cmdline" \
+        >/dev/null || { echo "FAIL: writing the boot's command line to the ESP failed"; exit 1; }
+}
+
+# finish LOG RC: end the test unless the boot passed and its kernel ran clean.
+finish() {
+    local log="$1" rc="$2"
     [ "$rc" -eq "$EXIT_SETUP" ] && setup_error "QEMU could not be started"
-    if grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$LOG" 2>/dev/null; then
-        sed -n '/EXCEPTION/,/CR2/p' "$LOG" | head -20
+    if grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$log" 2>/dev/null; then
+        sed -n '/EXCEPTION/,/CR2/p' "$log" | head -20
         echo "FAIL: kernel exception or panic on the serial console"
         rc=1
     fi
-    bash "$SCRIPT_DIR/kernel_complaints.sh" "$LOG" || rc=1
-    if [ "$rc" -ne 0 ]; then
-        echo "--- serial (authd, login, session, init) ---"
-        tr -d '\r' <"$LOG" | grep -aE "^(\[init\]|authd:|login:|session:|kfs:)" | tail -n 40
-        echo "--- serial (tail) ---"
-        tail -c 1500 "$LOG" | tr -d '\r'
-        echo
-        exit 1
-    fi
-done
+    bash "$SCRIPT_DIR/kernel_complaints.sh" "$log" || rc=1
+    [ "$rc" -eq 0 ] && return
+    echo "--- serial (authd, login, session, init) ---"
+    tr -d '\r' <"$log" | grep -aE "^(\[init\]|authd:|login:|session:|kfs:|etc_layers_check:)" | tail -n 40
+    echo "--- serial (tail) ---"
+    tail -c 1500 "$log" | tr -d '\r'
+    echo
+    exit 1
+}
 
-echo "=== The storage disk, without the key"
+# login LOG BOOT WORDS...: one mode=login boot driven by login_session.py,
+# which adds the serial port (a unix socket it listens on).
+login() {
+    local log="$1"
+    shift
+    boot_words "mode=login"
+    python3 "$SCRIPT_DIR/login_session.py" "$log" "$TIMEOUT" "$@" -- "${QEMU[@]}"
+    finish "$log" "$?"
+}
+
+echo "=== Boot 1: mode=login on a blank storage disk, the image's accounts"
+login "$LOGS/login1.log" 1
+
+echo "=== Boot 2: mode=login, the home boot 1 made"
+login "$LOGS/login2.log" 2 --home kept
+
+echo "=== Boot 3: $LAYERS_CHECK"
+boot_words "run=$LAYERS_CHECK"
+timeout "$TIMEOUT" "${QEMU[@]}" -serial "file:$LOGS/layers.log"
+qrc=$?
+rc=1
+if [ "$qrc" -ne 0 ]; then
+    echo "FAIL: QEMU exited $qrc (124: no power off within ${TIMEOUT}s)"
+elif ! grep -aq "\[init\] run $LAYERS_CHECK exited 0" "$LOGS/layers.log"; then
+    echo "FAIL: $LAYERS_CHECK did not exit 0"
+elif ! grep -aq "\[OK\] Persistent storage" "$LOGS/layers.log"; then
+    echo "FAIL: the storage disk did not mount"
+else
+    grep -aoE "\[etc_layers_check\] PASS[^[:cntrl:]]*" "$LOGS/layers.log" | head -1
+    rc=0
+fi
+finish "$LOGS/layers.log" "$rc"
+
+echo "=== Boot 4: mode=login, the account boot 3 added"
+login "$LOGS/login4.log" 4 --user newcomer --password newcomer-pw --node persistent-node
+
+echo "=== The storage disk, without the keys"
 "$GOLIATH2" check "$STORAGE" || { echo "FAIL: goliath2 check of the storage disk"; exit 1; }
 for text in keepsake still-here-after-the-reboot; do
     if grep -aq "$text" "$STORAGE"; then
@@ -170,5 +222,5 @@ for text in keepsake still-here-after-the-reboot; do
         exit 1
     fi
 done
-echo "PASS: log in on the console through authd with the home key held for the session's job, run rzsh in it with the account's environment and /dev/null, list only the way to its mounts, build and run a package in the home, log out to the prompt with the key wiped and the home locked, and find the home's file again after a reboot"
+echo "PASS: log in on the console through authd with the home key held for the session's job, run rzsh in it with the account's environment and /dev/null, list only the way to its mounts, build and run a package in the home, log out to the prompt with the key wiped and the home locked, and find the home's file again after a reboot; an account added at run time and a /var/etc override outlive a reboot, a /run/etc override does not"
 exit 0

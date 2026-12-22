@@ -11,7 +11,8 @@
 #    non-root disks). The cmdline `root=ID -- run=/test/root_pool_check`:
 #    init, loaded from the pool, runs root_pool_check
 #    (tier1/src/root_pool_check.ritz), which reads every /bin program whole,
-#    checks /bin, /share and /src refuse writes with EROFS and /etc was seeded.
+#    checks /bin, /share, /src and /etc refuse writes with EROFS and /etc was
+#    seeded.
 # 2. The rescue boot. The same cmdline with the root disk left out: the
 #    kernel says `[!!] Root pool` and loads /boot/bin/sh as PID 1. The boot
 #    is stopped once that shell is loaded.
