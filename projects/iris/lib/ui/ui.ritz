@@ -32,7 +32,7 @@ import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
 import imaging.image { Image }
 import iris.core.canvas { CanvasPixels }
 import iris.core.diff { reconcile }
-import iris.core.geom { Insets, LayoutAxis, Point, Rect, Size, larger, smaller }
+import iris.core.geom { Insets, LayoutAxis, Length, Point, Rect, Size, larger, smaller }
 import iris.core.layout { Measure, layout, measure_node }
 import iris.core.page { TextPage }
 import iris.core.paint { Damage, PaintKey, PaintList, PaintOp }
@@ -48,7 +48,8 @@ import iris.ui.compose { Composed }
 import iris.ui.elide { elided, ink_width, last_char_start }
 import iris.ui.key { Key }
 import iris.ui.preedit { Preedit }
-import iris.ui.node { Node, Role, Truncate, Widget }
+import iris.ui.lists { KeyAnswer, LaidList, LaidOption, Lists }
+import iris.ui.node { Choices, Node, OPTION_PAD, Role, Truncate, Widget }
 import iris.ui.scrolls { LaidScroll, ScrollRange, Scrolls, Seen, ShownBox }
 import iris.ui.sizes { SizeReports }
 
@@ -149,6 +150,7 @@ pub struct Ui<M, G>
     resizes: SizeReports<M>     # the `on_resize` canvases and what they were told
     canvases: Canvases
     scrolls: Scrolls
+    lists: Lists<M>
     shown: Vec<ShownBox>        # where each element shows, by element index
     leaves: LeafSizes           # each leaf's measure, for probing the tree
     tree: LayoutTree
@@ -179,6 +181,7 @@ impl<M, G: GlyphSource> Ui<M, G>
             resizes: SizeReports.new(),
             canvases: Canvases.new(),
             scrolls: Scrolls.new(),
+            lists: Lists.new(),
             shown: vec_new<ShownBox>(),
             leaves: LeafSizes { sizes: vec_new<LeafSize>() },
             tree: layout_tree_new(),
@@ -212,6 +215,7 @@ impl<M, G: GlyphSource> Ui<M, G>
         self.editors.clear()
         self.sizes.clear()
         self.resizes.clear()
+        self.lists.clear()
         var next: LayoutTree = layout_tree_new()
         var sizes: LeafSizes = LeafSizes { sizes: vec_new<LeafSize>() }
         let next_root: NodeId = self.lower(@&next, @&sizes, view, None, ROOT_ID, 0)
@@ -230,6 +234,8 @@ impl<M, G: GlyphSource> Ui<M, G>
         self.note_sizes()
         self.elide()
         self.settle_focus()
+        for selected in self.lists.moved_selections(self.whole)
+            self.reveal(selected)
         self.drop_stale_preedit()
         self.repaint()
 
@@ -446,13 +452,24 @@ impl<M, G: GlyphSource> Ui<M, G>
         let id: u64 = self.elements[i].id
         self.pressed = Some(id)
         self.hovered = Some(id)
-        if self.elements[i].focusable
-            self.focus = Some(id)
-            self.drop_stale_preedit()
+        match self.focus_stop(i)
+            Some(stop) =>
+                self.focus = Some(self.elements[stop].id)
+                self.drop_stale_preedit()
+            None => pass
         self.repaint()
         let slot: i64 = self.elements[i].press?
         let local: Point = self.bounds(UiNode { index: i }).local(Point { x: x, y: y })
         Some((self.pressers[slot])(local))
+
+    # The element a press on element `i` focuses: itself, or the list it is
+    # an option of. None when neither takes focus.
+    fn focus_stop(self: @Ui<M, G>, i: i64) -> Option<i64>
+        if self.elements[i].focusable
+            return Some(i)
+        let around: i64 = self.elements[i].parent?
+        let _slot: i64 = self.lists.slot(around)?
+        if self.elements[around].focusable then Some(around) else None
 
     # Where physical surface pixel (`x`, `y`), as prismd reports a pointer,
     # is in the logical pixels `pointer_down` and `pointer_up` take.
@@ -552,8 +569,9 @@ impl<M, G: GlyphSource> Ui<M, G>
     # takes them; a character or Backspace in a focused text field sends the
     # text it would make; Enter or Space on a focused button clicks it; any
     # other key bubbles from the focused node up to the first `on_key` that
-    # wants it, and PageUp, PageDown, Home and End to the first scroll with
-    # more content than shows. Returns the message it made, if any.
+    # wants it, a list for the keys that move or choose its selection, and
+    # PageUp, PageDown, Home and End to the first scroll with more content
+    # than shows. Returns the message it made, if any.
     pub fn key(self: @&Ui<M, G>, key: Key) -> Option<M>
         if not self.focus_takes_tab()
             match key
@@ -989,14 +1007,35 @@ impl<M, G: GlyphSource> Ui<M, G>
             truncate: n.truncate
         }
         self.elements.push(el)
+        let choices: Option<Choices<M>> = n.choices
+        var holder: NodeId = box
+        if choices.is_some()
+            holder = tree.column(Style.new().gap(style.gap))
+            tree.add_child(box, holder)
+        var selected: Option<LaidOption> = None
         var kids: Vec<Node<M>> = n.children
         var position: i64 = 0
         while kids.len() > 0
-            let child: Node<M> = kids.remove(0)
+            var child: Node<M> = kids.remove(0)
             let child_id: u64 = identity(id, child.key, position, @child.widget)
+            match @choices
+                Some(c) =>
+                    child.on_click = Some((c.chose)(position))
+                    if position == c.selected
+                        child.surface = Some(Surface.Selected)
+                        let element: i64 = self.elements.len()
+                        selected = Some(LaidOption { id: child_id, element: element, index: position })
+                None => pass
             let child_box: NodeId = self.lower(tree, sizes, child, Some(index), child_id, depth + 1)
-            tree.add_child(box, child_box)
+            tree.add_child(holder, child_box)
             position += 1
+        match choices
+            Some(c) =>
+                self.lists.add(LaidList<M> {
+                    id: id, element: index, parent: parent, choices: c, options: position,
+                    selected: selected
+                })
+            None => pass
         box
 
     # `n`'s layout style, its theme spacing resolved to logical pixels.
@@ -1008,7 +1047,22 @@ impl<M, G: GlyphSource> Ui<M, G>
         match n.gap
             Some(space) => style = style.gap(self.theme.space(space))
             None => pass
+        match @n.choices
+            Some(c) =>
+                match c.visible_rows
+                    Some(rows) =>
+                        let most: f32 = self.rows_height(rows, @style)
+                        style = style.max_height(Length.Px(most))
+                    None => pass
+            None => pass
         style
+
+    # How tall a list of style `style` is with `rows` options of one line of
+    # body text.
+    fn rows_height(self: @Ui<M, G>, rows: i64, style: @Style) -> f32
+        let option: f32 = self.theme.line_height(TypeRole.Body) + 2.0 * self.theme.space(OPTION_PAD)
+        let edges: f32 = style.pad.top + style.pad.bottom
+        rows as f32 * (option + style.gap) - style.gap + edges
 
     # The line box of `content` in `role`'s type: its glyphs' advances wide.
     fn text_size(self: @&Ui<M, G>, content: StrView, role: TypeRole) -> Size
@@ -1092,9 +1146,10 @@ impl<M, G: GlyphSource> Ui<M, G>
                 None => pass
             at = self.elements[around].parent
 
-    # The message of the first `on_key` handler that wants `key`, asking node
-    # `from` and then each of its ancestors in turn. None when none does, or
-    # when a scroll among them took the key first.
+    # The message of the first `on_key` handler or list that wants `key`,
+    # asking node `from` and then each of its ancestors in turn, and after
+    # each the list that hears its keys. None when none does, or when a
+    # scroll or a list among them took the key and sends nothing.
     fn bubble(self: @&Ui<M, G>, from: i64, key: Key) -> Option<M>
         var at: Option<i64> = Some(from)
         loop
@@ -1105,14 +1160,44 @@ impl<M, G: GlyphSource> Ui<M, G>
                         Some(msg) => return Some(msg)
                         None => pass
                 None => pass
-            match self.scrolls.slot(i)
-                Some(slot) =>
-                    if self.scrolls.press(slot, key, self.theme.line_height(TypeRole.Body))
-                        self.settle_places()
-                        self.repaint()
-                        return None
+            match self.offer(i, key)
+                Took(msg) => return msg
+                Passed => pass
+            match self.lists.hearing(i)
+                Some(list) =>
+                    match self.offer(list, key)
+                        Took(msg) => return msg
+                        Passed => pass
                 None => pass
             at = self.elements[i].parent
+
+    # What element `i` does with `key` as a list, then as a scroll.
+    fn offer(self: @&Ui<M, G>, i: i64, key: Key) -> KeyAnswer<M>
+        match self.lists.slot(i)
+            Some(slot) =>
+                match self.lists.press(slot, key)
+                    Took(sent) =>
+                        self.show_selection(slot)
+                        return Took(sent)
+                    Passed => pass
+            None => pass
+        let slot: i64 = match self.scrolls.slot(i)
+            Some(s) => s
+            None => return Passed
+        if not self.scrolls.press(slot, key, self.theme.line_height(TypeRole.Body))
+            return Passed
+        self.settle_places()
+        self.repaint()
+        Took(None)
+
+    # Scrolls list `slot`'s selected option into view, as a key it takes
+    # does even when the selection stays.
+    fn show_selection(self: @&Ui<M, G>, slot: i64)
+        match self.lists.selected(slot)
+            Some(selected) =>
+                self.reveal(selected)
+                self.repaint()
+            None => pass
 
     fn is_focus(self: @Ui<M, G>, id: u64) -> bool
         match self.focus
