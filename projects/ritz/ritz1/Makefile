@@ -64,6 +64,7 @@ SOURCES = \
 	tuple_scope \
 	ast_stmt_syntax \
 	child_block \
+	comparison_chain \
 	ast_query \
 	unreachable_call \
 	async_ast \

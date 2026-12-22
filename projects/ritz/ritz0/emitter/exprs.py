@@ -309,8 +309,10 @@ class ExprEmitter:
         width, integer literals in the neighbour's type.  Returns
         `(left, right, wider_slot)`."""
         op = expr.op
-        left = self._emit_expr(expr.left)
+        left = self._chain_operand if expr.shares_left else self._emit_expr(expr.left)
         right = self._emit_expr(expr.right)
+        # A chain's next link starts right here (rast.next_chain_link).
+        self._chain_operand = right
         self._check_bool_operands(expr, left, right)
         self._reject_struct_operand(expr, left, right)
         self._reject_pointer_strlit_compare(expr, left, right)

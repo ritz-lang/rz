@@ -25,7 +25,7 @@ ritz0 is the oracle.
 import pytest
 
 import ritz_ast as rast
-from parser import parse
+from parser import ParseError, parse
 
 import test_ritz1_for_header as for_header
 
@@ -127,9 +127,10 @@ def test_lt_comma_gt_in_call_args_is_two_comparisons():
 
 @pytest.mark.unit
 def test_cast_lt_geq_is_still_a_comparison():
-    # `>=` would split into `>` `=`; a cast never ends in `=`.
-    e = _ret_expr("a as Sz < b >= c")
-    assert isinstance(e, rast.BinOp) and e.op == ">=", e
+    # `>=` would split into `>` `=`; a cast never ends in `=`.  So this is two
+    # comparisons, which no chain mixes.
+    with pytest.raises(ParseError, match="a comparison chain runs one way"):
+        _ret_expr("a as Sz < b >= c")
 
 
 # ---------------------------------------------------------------------------

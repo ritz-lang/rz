@@ -653,7 +653,8 @@ class ViewLife:
         return NONE if isinstance(self.types.resolve(expr.target), rast.PtrType) else roots
 
     def _binop(self, expr: rast.BinOp) -> Roots:
-        self._settle(self._expr(expr.left))
+        if not expr.shares_left:
+            self._settle(self._expr(expr.left))
         self._settle(self._expr(expr.right))
         return NONE
 
