@@ -7,9 +7,10 @@
 # and its bytes; the environment, a u64 count and records shaped like the
 # arguments; the binds, a u64 count and, for each, its guest and its host
 # directory, each a u64 length and its bytes; then the first process's
-# user as a u64 (0 the session's user, 1 root); then the island's address
-# on the lx0 bridge as a u64, 0 for none, else BRIDGE_SET with the four
-# octets in its low 32 bits, first octet highest; then whose accounts the
+# user as a u64 (0 the session's user, 1 root); then the guest's `eth0`
+# as a u64, 0 for none, else NIC_SET with the address's four octets in its
+# low 32 bits, first octet highest, and the prefix length in the byte at
+# NIC_PREFIX_SHIFT; then whose accounts the
 # guest's /etc/passwd and /etc/group are, a u64 (0 the session's, 1 the
 # root's own). A page with no setup reads as an empty one: the host maps
 # the page zeroed.
@@ -21,6 +22,7 @@ import ritzlib.span { Span }
 import ritzlib.strview { StrView, strview_from_bytes }
 
 import lib.guestpath { BINDS_MAX }
+import lib.nic { Nic }
 
 # Maximum argument count at launch and exec, subject to the stack page limit.
 pub const ARGV_CAP: i64 = 32
@@ -28,13 +30,16 @@ pub const ARGV_CAP: i64 = 32
 # The most environment strings the setup carries.
 pub const ENV_CAP: i64 = 16
 
-# The bridge word's mark that an address follows in its low 32 bits.
-const BRIDGE_SET: u64 = 0x1_0000_0000
+# The interface word's mark that an address follows in its low 32 bits.
+const NIC_SET: u64 = 0x1_0000_0000
+const NIC_PREFIX_SHIFT: u64 = 40
+const IPV4_PREFIX_MAX: u64 = 32
 
 # Why the block could not be written or read.
 pub enum ArgError
     Short
     Count
+    Nic                     # an interface word with a prefix past 32
 
 # Count 0. Err(Short) when `page` cannot hold the count.
 pub fn write_no_args(page: [u8]) -> Result<(), ArgError>
@@ -119,7 +124,7 @@ pub struct GuestSetup
     binds: [Bind]           # at most BINDS_MAX
     memory: u64             # guest memory in bytes, at most libvm.memory's GUEST_BYTES_MAX
     user: GuestUser
-    bridge: Option<[4]u8>   # the island's own address on lx0; None on netd's uplink
+    nic: Option<Nic>        # eth0: an island's own on lx0, or the host's lease; None for `lo` alone
     accounts: Accounts
 
 # Pack `setup` at `at`, the offset write_launch_path gave. Err(Count)
@@ -144,19 +149,19 @@ pub fn write_setup(page: [u8], at: i64, setup: @GuestSetup) -> Result<(), ArgErr
         Session => 0
         Root => 1
     endian_write_u64_le(page, end, user)
-    endian_write_u64_le(page, end + 8, bridge_word(setup.bridge))
+    endian_write_u64_le(page, end + 8, nic_word(setup.nic))
     let accounts: u64 = match setup.accounts
         Session => 0
         Image => 1
     endian_write_u64_le(page, end + 16, accounts)
     Ok(())
 
-fn bridge_word(bridge: Option<[4]u8>) -> u64
-    match bridge
-        Some(a) =>
-            var word: u64 = BRIDGE_SET
+fn nic_word(nic: Option<Nic>) -> u64
+    match nic
+        Some(n) =>
+            var word: u64 = NIC_SET | ((n.prefix as u64) << NIC_PREFIX_SHIFT)
             for i in 0..4
-                word = word | ((a[i] as u64) << (24 - 8 * i as u64))
+                word = word | ((n.ip[i] as u64) << (24 - 8 * i as u64))
             word
         None => 0
 
@@ -255,19 +260,22 @@ pub fn read_user(page: [u8]) -> Result<GuestUser, ArgError>
         return Ok(GuestUser.Session)
     Ok(if endian_read_u64_le(page, at) == 1 then GuestUser.Root else GuestUser.Session)
 
-# The island's address on the lx0 bridge: None when the page ends before
-# the word or holds none. Errors as read_bind.
-pub fn read_bridge(page: [u8]) -> Result<Option<[4]u8>, ArgError>
+# The guest's `eth0`: None when the page ends before the word or holds 0.
+# Err(Nic) for a prefix past 32; otherwise errors as read_bind.
+pub fn read_nic(page: [u8]) -> Result<Option<Nic>, ArgError>
     let at: i64 = user_at(page)? + 8
     if at < 0 or at > page.len - 8
         return Ok(None)
     let word: u64 = endian_read_u64_le(page, at)
-    if (word & BRIDGE_SET) == 0
+    if (word & NIC_SET) == 0
         return Ok(None)
+    let prefix: u64 = (word >> NIC_PREFIX_SHIFT) & 0xFF
+    if prefix > IPV4_PREFIX_MAX
+        return Err(ArgError.Nic)
     var octets: [4]u8 = [0; 4]
     for i in 0..4
         octets[i] = ((word >> (24 - 8 * i as u64)) & 0xFF) as u8
-    Ok(Some(octets))
+    Ok(Some(Nic { ip: octets, prefix: prefix as u8 }))
 
 # Whose accounts the guest lists: the session's when the page ends before
 # the word or holds 0. Errors as read_bind.

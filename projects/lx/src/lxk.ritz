@@ -31,7 +31,7 @@ import libvm.stub { mail_read, write_tss_desc }
 
 import lib.args {
     ARGV_CAP, Accounts, GuestUser, read_account_source, read_arg, read_arg_count, read_bind,
-    read_bind_count, read_bridge, read_cwd, read_env, read_env_count, read_launch_path, read_root,
+    read_bind_count, read_nic, read_cwd, read_env, read_env_count, read_launch_path, read_root,
     read_user, ENV_CAP,
 }
 import lib.fd {
@@ -77,8 +77,8 @@ import lib.owners {
 }
 import lib.synth {
     PID_LIMIT, MapRow, Node, NodeClass, SynthHit, TaskView, fd_dirents, proc_self_fd, readlink_bytes, synth_dirents,
-    synth_lookup_for, synth_text, proc_pid_path, ProcState, write_maps, write_meminfo, write_stat,
-    write_status, write_uptime,
+    synth_lookup_for, synth_text, proc_pid_path, ProcState, write_maps, write_meminfo,
+    write_net_dev, write_stat, write_status, write_uptime,
 }
 import lib.layout {
     ANON_LO, ARCH_GET_FS, ARCH_SET_FS, ARG_BYTES, ARG_GPA, AT_EMPTY_PATH, AT_FDCWD,
@@ -177,9 +177,11 @@ import lib.netcall {
     STAGE_NONBLOCK, SOCK_CAP, WAIT_NO_LIMIT, OP_NET, OP_NET_CLOSE, OP_NET_MAP, OP_NET_PARK,
 }
 import lib.sockopt { OptValue, SockOpts, SOL_SOCKET, SO_TYPE }
+import lib.nic { Nic }
 import lib.rtnl {
-    AF_NETLINK, NETLINK_ROUTE, SOCKADDR_NL_BYTES, RtnlReply, RtnlRequest, interface_count,
-    parse_rtnl_request, parse_sockaddr_nl, txqlen_of, write_ifreq, write_sockaddr_nl,
+    AF_NETLINK, NETLINK_ROUTE, SOCKADDR_NL_BYTES, IfReq, IfreqError, RtnlReply, RtnlRequest,
+    interface_count, parse_rtnl_request, parse_sockaddr_nl, write_ifreq,
+    write_sockaddr_nl,
 }
 import lib.proc {
     next_cpu, next_after, next_run, pick_wait, sig_fate, signal_exit_code, status_exited,
@@ -9182,8 +9184,8 @@ fn dgram_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: 
                 return EAGAIN
             wait_for_input(recv_limit(id))
 
-# The island's own address on netd's lx0 bridge, from the setup page.
-var g_bridge: Option<[4]u8>
+# The guest's `eth0`, from the setup page: None for `lo` alone.
+var g_nic: Option<Nic>
 # Whose accounts /etc/passwd and /etc/group are (the setup page's).
 var g_accounts: Accounts
 
@@ -9317,7 +9319,7 @@ fn netlink_send(id: i64, port: u32, src: UserBuf) -> i64
 fn netlink_answer(id: i64, port: u32, req: @RtnlRequest)
     var reply: [NL_REPLY_BYTES]u8
     let out: [u8] = @reply
-    let answer: RtnlReply = match req.answer(port, g_bridge, out)
+    let answer: RtnlReply = match req.answer(port, g_nic, out)
         Ok(r) => r
         Err(_) => return
     if answer.dump > 0
@@ -10181,13 +10183,9 @@ const SIOCGIFCONF: u64 = 0x8912
 const IFCONF_LEN: u64 = 0
 const IFCONF_BUF: u64 = 8
 
-const SIOCGIFTXQLEN: u64 = 0x8942
-const IFNAMSIZ: i64 = 16
-const IFR_QLEN: u64 = 16                    # struct ifreq's ifr_qlen, after the name
-
-# SIOCGIFCONF: the guest's interfaces, `lo` and, with a bridge address,
-# `eth0`. A null buffer asks for the length the list needs; the records
-# that do not fit the buffer are left out.
+# SIOCGIFCONF: the guest's interfaces, `lo` and, with a Nic, `eth0`. A
+# null buffer asks for the length the list needs; the records that do not
+# fit the buffer are left out.
 fn list_interfaces(conf: u64) -> i64
     let room: i64 = match read_user_int(conf + IFCONF_LEN)
         Ok(n) => n
@@ -10195,7 +10193,7 @@ fn list_interfaces(conf: u64) -> i64
     let buf: u64 = match load_user_u64(conf + IFCONF_BUF)
         Ok(va) => va
         Err(e) => return e
-    let count: i64 = interface_count(g_bridge)
+    let count: i64 = interface_count(g_nic)
     if buf == 0
         return store_user_i32(conf + IFCONF_LEN, count * IFREQ_BYTES)
     var used: i64 = 0
@@ -10203,7 +10201,7 @@ fn list_interfaces(conf: u64) -> i64
         if room - used < IFREQ_BYTES
             break
         var rec: [IFREQ_BYTES]u8 = [0; IFREQ_BYTES]
-        if not write_ifreq(index, g_bridge, @rec)
+        if not write_ifreq(index, g_nic, @rec)
             return EFAULT
         let wrote: i64 = copy_to_user_at(buf + (used as u64), @rec, 0, IFREQ_BYTES)
         if wrote < 0
@@ -10211,21 +10209,28 @@ fn list_interfaces(conf: u64) -> i64
         used += IFREQ_BYTES
     store_user_i32(conf + IFCONF_LEN, used)
 
-# SIOCGIFTXQLEN: the queue length of the interface the ifreq at `ifr` names.
-fn interface_txqlen(ifr: u64) -> i64
-    var name: [IFNAMSIZ]u8 = [0; IFNAMSIZ]
-    let got: i64 = copy_from_user(ifr, @name, IFNAMSIZ)
+# One of the ifreq requests on the ifreq at `ifr`: what Linux answers about
+# the interface it names, copied back. ENODEV for no such interface.
+fn interface_ioctl(request: IfReq, ifr: u64) -> i64
+    var rec: [IFREQ_BYTES]u8 = [0; IFREQ_BYTES]
+    let got: i64 = copy_from_user(ifr, @rec, IFREQ_BYTES)
     if got < 0
         return got
-    match txqlen_of(@name, g_bridge)
-        Some(qlen) => store_user_i32(ifr + IFR_QLEN, qlen as i64)
-        None => ENODEV
+    match request.answer(@rec, g_nic)
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                IfreqError.NoDevice => return ENODEV
+                IfreqError.Short => unreachable("the record is a whole ifreq")
+    let wrote: i64 = copy_to_user_at(ifr, @rec, 0, IFREQ_BYTES)
+    if wrote < 0 then wrote else 0
 
 fn sock_ioctl(id: i64, request: u64, arg: u64) -> i64
     if request == SIOCGIFCONF
         return list_interfaces(arg)
-    if request == SIOCGIFTXQLEN
-        return interface_txqlen(arg)
+    match IfReq.from(request)
+        Some(r) => return interface_ioctl(r, arg)
+        None => pass
     if request != FIONBIO
         return ENOTTY
     match read_user_int(arg)
@@ -10469,8 +10474,9 @@ fn render(node: Node, slot: i64) -> i64
                     let total: u64 = STACK_LO - ANON_LO
                     write_meminfo(@&out, total, total)
                 ProcUptime => write_uptime(@&out, (now_ns(CLOCK_MONOTONIC) / (NS_PER_MS as u64)) as i64)
+                ProcNetDev => write_net_dev(@&out, g_nic)
                 ProcCpuinfo | ProcMounts | ProcPidMax | ProcOvercommit => unreachable("fixed text renders above")
-                ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm => unreachable("a directory does not render")
+                ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcNet => unreachable("a directory does not render")
                 Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory does not render")
                 ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
                 DevNull | DevZero | DevFull | DevRandom | DevUrandom => unreachable("a device does not render")
@@ -10515,9 +10521,9 @@ fn read_synth(fd: i64, va: u64, count: u64) -> i64
         DevNull => 0
         DevZero | DevFull => read_zeros(va, count)
         DevRandom | DevUrandom => linux_getrandom(va, count, 0)
-        ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime => read_rendered(fd, node, va, count)
+        ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime | ProcNetDev => read_rendered(fd, node, va, count)
         ProcCpuinfo | ProcMounts | ProcPidMax | ProcOvercommit => read_rendered(fd, node, va, count)
-        ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm => unreachable("a directory is EISDIR above")
+        ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcNet => unreachable("a directory is EISDIR above")
         Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory is EISDIR above")
         ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
 
@@ -10529,9 +10535,9 @@ fn write_synth(fd: i64, count: u64) -> i64
             match node
                 DevNull | DevZero | DevRandom | DevUrandom => as_count(count)
                 DevFull => ENOSPC
-                ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime => EBADF
+                ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime | ProcNetDev => EBADF
                 ProcCpuinfo | ProcMounts | ProcPidMax | ProcOvercommit | EtcPasswd | EtcGroup => EBADF
-                ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm => EBADF
+                ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcNet => EBADF
                 Dev | DevPts | Sys | SysFs | SysCgroup => EBADF
                 ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
         None => EBADF
@@ -10568,9 +10574,9 @@ fn open_node(node: Node, n: i64, flags: u64, mode: u64) -> i64
             if kept <= 0
                 return ENOENT
             host_open(kept, flags, mode)
-        ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime => install_node(node, n)
+        ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime | ProcNetDev => install_node(node, n)
         ProcCpuinfo | ProcMounts | ProcPidMax | ProcOvercommit => install_node(node, n)
-        ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm => install_node(node, n)
+        ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcNet => install_node(node, n)
         Dev | DevPts | Sys | SysFs | SysCgroup => install_node(node, n)
         DevNull | DevZero | DevFull | DevRandom | DevUrandom => install_node(node, n)
 
@@ -13334,8 +13340,8 @@ fn boot_guest() -> i64
         Err(_) => return stop()
     g_default_owner = Owner { uid: g_tasks[0].creds.euid, gid: g_tasks[0].creds.egid }
     load_owners()
-    match read_bridge(setup_page)
-        Ok(addr) => g_bridge = addr
+    match read_nic(setup_page)
+        Ok(nic) => g_nic = nic
         Err(_) => return stop()
     match read_account_source(setup_page)
         Ok(whose) => g_accounts = whose

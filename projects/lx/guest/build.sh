@@ -26,3 +26,6 @@ musl-gcc -Wall -Wextra -Werror -static -no-pie -O2 -s -pthread -o l4test l4test.
 # smptest needs linux-headers too (linux/futex.h): harland's
 # test_lx_smp_boot.sh runs it.
 musl-gcc -Wall -Wextra -Werror -static -no-pie -O2 -s -pthread -o smptest smptest.c
+# nettest is raw syscalls too: harland's test_lx_linux_boot.sh runs it.
+gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -ffreestanding -Wall -Wextra -s \
+    -o nettest nettest.c

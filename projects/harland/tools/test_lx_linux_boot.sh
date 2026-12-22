@@ -19,7 +19,9 @@
 # `linux tree /etc/apk` again: the root is not made again and the mirror
 # serves no package.
 #
-# Boot 3 (`-- stage=net`), the same disk again: `linux apk add git curl`
+# Boot 3 (`-- stage=net`), the same disk again: lx/guest/nettest checks
+# /proc/net/dev and the interface ioctls, and `linux ip addr` and `linux
+# ifconfig` show eth0 at netd's lease; then `linux apk add git curl`
 # (the mirror serves them and what they need), then `curl` and `wget` fetch a file
 # over HTTPS from tools/lx_net_fixture.py on the host's
 # 127.0.0.1:FIXTURE_PORT and `git clone` copies a C project. make builds it with tcc and ar,
@@ -207,6 +209,7 @@ mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$BINDIR" --init linuxinit \
     --file "$LXK_ELF:/bin/lxk.elf" \
     --file "$ROOTFS:/usr/share/linux/alpine-minirootfs.tar.gz" \
+    --file "$PROJECTS_DIR/lx/guest/nettest:/usr/share/lx/nettest" \
     --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
@@ -363,6 +366,10 @@ if stage == "install":
 elif stage == "net":
     marks = [
         b"linuxinit: start",
+        b"nettest: done 18/18",
+        b"inet 10.0.2.15/24 brd 10.0.2.255 scope global eth0",
+        b"inet addr:10.0.2.15  Bcast:10.0.2.255  Mask:255.255.255.0",
+        b"linuxinit: interfaces ok",
         b"linuxinit: net tools ok",
         b"lx-https-ok",
         b"linuxinit: curl ok",
@@ -385,6 +392,8 @@ elif stage == "net":
                  b"GET /alpine/main/x86_64/musl-dev-", b"GET /alpine/main/x86_64/python3-"):
         if want not in served:
             bad("the mirror served no " + want.decode().rsplit("/", 1)[1].rstrip("-"))
+    if b"error fetching interface information" in log:
+        bad("ifconfig could not read an interface")
     if b"GET /hello.txt 200" not in fixture:
         bad("curl fetched nothing from the fixture")
     if b"GET /repo.git/info/refs" not in fixture:

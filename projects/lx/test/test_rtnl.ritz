@@ -4,17 +4,24 @@
 # endian, with every attribute padded to four bytes.
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.strview { StrView }
 
 import lib.rtnl {
-    RtnlError, RtnlReply, RtnlRequest, interface_count, parse_rtnl_request, parse_sockaddr_nl,
-    txqlen_of, write_ifreq, write_sockaddr_nl, SOCKADDR_NL_BYTES,
+    IfReq, IfreqError, RtnlError, RtnlReply, RtnlRequest, interface_count,
+    interface_name, parse_rtnl_request, parse_sockaddr_nl, write_ifreq, write_sockaddr_nl,
+    SOCKADDR_NL_BYTES,
 }
+import lib.nic { BRIDGE_PREFIX, Nic }
 
 const SEQ: u32 = 7
 const PORT: u32 = 1234                  # 0x04D2
 
-fn bridge() -> Option<[4]u8>
-    Some([10, 88, 0, 5])
+fn bridge() -> Option<Nic>
+    Some(Nic { ip: [10, 88, 0, 5], prefix: BRIDGE_PREFIX })
+
+# QEMU's user network leases the host 10.0.2.15/24.
+fn uplink() -> Option<Nic>
+    Some(Nic { ip: [10, 0, 2, 15], prefix: 24 })
 
 # busybox's xrtnl_wilddump_request: an nlmsghdr and a struct rtgenmsg,
 # padded to 20, NLM_F_REQUEST | NLM_F_ROOT | NLM_F_MATCH, nlmsg_pid 0.
@@ -100,8 +107,8 @@ fn parsed(bytes: [u8]) -> RtnlRequest
             RtnlRequest {}
 
 [[test_helper]]
-fn answered(req: @RtnlRequest, bridge_addr: Option<[4]u8>, out: [u8]) -> RtnlReply
-    match req.answer(PORT, bridge_addr, out)
+fn answered(req: @RtnlRequest, nic: Option<Nic>, out: [u8]) -> RtnlReply
+    match req.answer(PORT, nic, out)
         Ok(a) => a
         Err(_) =>
             assert false, "the answer fits"
@@ -307,23 +314,192 @@ fn test_ifreqs_list_lo_then_eth0() -> i32
     assert not write_ifreq(0, None, whole[0..39]), "a short record"
     0
 
+# NEWADDR for the host's 10.0.2.15/24 on eth0: IFA_BROADCAST 10.0.2.255.
+const UPLINK_ADDR: [80]u8 = [
+    80, 0, 0, 0, 20, 0, 2, 0, 7, 0, 0, 0, 0xD2, 0x04, 0, 0,
+    2, 24, 0x80, 0, 2, 0, 0, 0,
+    8, 0, 1, 0, 10, 0, 2, 15,
+    8, 0, 2, 0, 10, 0, 2, 15,
+    8, 0, 4, 0, 10, 0, 2, 255,
+    9, 0, 3, 0, 'e', 't', 'h', '0', 0, 0, 0, 0,
+    20, 0, 6, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0
+]
+
 [[test]]
-fn test_txqlen_by_name() -> i32
-    var name: [16]u8 = [0; 16]
-    name[0] = 'e'
-    name[1] = 't'
-    name[2] = 'h'
-    name[3] = '0'
-    match txqlen_of(@name, bridge())
-        Some(q) =>
-            assert q == 1000
+fn test_addr_dump_gives_the_uplink_its_own_prefix() -> i32
+    var out: [512]u8 = [0; 512]
+    let buf: [u8] = @out
+    let wire: [20]u8 = dump_request(GETADDR, INET)
+    let got: RtnlReply = answered(@parsed(@wire), uplink(), buf)
+    assert got.dump == 148
+    same(buf[68..148], @UPLINK_ADDR)
+    0
+
+[[test]]
+fn test_interface_names_by_index() -> i32
+    match interface_name(0, None)
+        Some(n) =>
+            assert n.eq("lo")
         None =>
-            assert false, "eth0 has a queue"
-    assert txqlen_of(@name, None).is_none(), "no eth0 without a bridge"
-    let lo: [16]u8 = ['l', 'o', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    assert txqlen_of(@lo, None).is_some(), "lo always"
-    let unterminated: [16]u8 = [
-        'l', 'o', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x'
-    ]
-    assert txqlen_of(@unterminated, bridge()).is_none(), "no such interface"
+            assert false, "lo is always there"
+    match interface_name(1, uplink())
+        Some(n) =>
+            assert n.eq("eth0")
+        None =>
+            assert false, "eth0 with an address"
+    assert interface_name(1, None).is_none(), "no eth0 without an address"
+    assert interface_name(2, uplink()).is_none(), "two interfaces at most"
+    assert interface_name(-1, uplink()).is_none(), "no negative index"
+    0
+
+# An ifreq naming `name`, its union filled with 0xAA.
+fn ifreq_named(name: StrView) -> [40]u8
+    var rec: [40]u8 = [0xAA; 40]
+    for i in 0..16
+        rec[i] = 0
+    for j in 0..name.len
+        rec[j] = name.get(j)
+    rec
+
+# `request` answered for the ifreq naming `name` on the uplink.
+[[test_helper]]
+fn asked(request: IfReq, name: StrView) -> [40]u8
+    var rec: [40]u8 = ifreq_named(name)
+    match request.answer(@rec, uplink())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the interface answers"
+    rec
+
+[[test]]
+fn test_ifreq_numbers_are_linuxs() -> i32
+    assert (IfReq.Name as u64) == 0x8910
+    assert (IfReq.Flags as u64) == 0x8913
+    assert (IfReq.Addr as u64) == 0x8915
+    assert (IfReq.DstAddr as u64) == 0x8917
+    assert (IfReq.BrdAddr as u64) == 0x8919
+    assert (IfReq.Netmask as u64) == 0x891B
+    assert (IfReq.Metric as u64) == 0x891D
+    assert (IfReq.Mtu as u64) == 0x8921
+    assert (IfReq.HwAddr as u64) == 0x8927
+    assert (IfReq.Index as u64) == 0x8933
+    assert (IfReq.TxQLen as u64) == 0x8942
+    assert (IfReq.Map as u64) == 0x8970
+    assert IfReq.from(0x8912).is_none(), "SIOCGIFCONF takes an ifconf, not an ifreq"
+    assert IfReq.from(0x5401).is_none(), "TCGETS is no interface request"
+    0
+
+[[test]]
+fn test_ifreq_flags_mtu_metric_index_txqlen() -> i32
+    # IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST: a short, LOWER_UP cut off.
+    let flags: [40]u8 = asked(IfReq.Flags, "eth0")
+    assert flags[16] == 0x43 and flags[17] == 0x10
+    let lo_flags: [40]u8 = asked(IfReq.Flags, "lo")
+    assert lo_flags[16] == 0x49 and lo_flags[17] == 0x00, "UP | LOOPBACK | RUNNING"
+    let mtu: [40]u8 = asked(IfReq.Mtu, "eth0")
+    assert mtu[16] == 0xDC and mtu[17] == 0x05 and mtu[18] == 0 and mtu[19] == 0, "1500"
+    let lo_mtu: [40]u8 = asked(IfReq.Mtu, "lo")
+    assert lo_mtu[16] == 0 and lo_mtu[17] == 0 and lo_mtu[18] == 1 and lo_mtu[19] == 0, "65536"
+    let metric: [40]u8 = asked(IfReq.Metric, "eth0")
+    assert metric[16] == 0 and metric[17] == 0 and metric[18] == 0 and metric[19] == 0
+    let index: [40]u8 = asked(IfReq.Index, "eth0")
+    assert index[16] == 2 and index[17] == 0 and index[18] == 0 and index[19] == 0
+    let qlen: [40]u8 = asked(IfReq.TxQLen, "eth0")
+    assert qlen[16] == 0xE8 and qlen[17] == 0x03 and qlen[18] == 0 and qlen[19] == 0, "1000"
+    assert qlen[0] == 'e' and qlen[3] == '0' and qlen[4] == 0, "the name is left as it was"
+    0
+
+[[test]]
+fn test_ifreq_addresses_are_sockaddr_in() -> i32
+    let want_addr: [16]u8 = [2, 0, 0, 0, 10, 0, 2, 15, 0, 0, 0, 0, 0, 0, 0, 0]
+    let addr: [40]u8 = asked(IfReq.Addr, "eth0")
+    let a: [u8] = @addr
+    same(a[16..32], @want_addr)
+    let dst: [40]u8 = asked(IfReq.DstAddr, "eth0")
+    let d: [u8] = @dst
+    same(d[16..32], @want_addr)
+    let mask: [40]u8 = asked(IfReq.Netmask, "eth0")
+    let m: [u8] = @mask
+    let want_mask: [16]u8 = [2, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    same(m[16..32], @want_mask)
+    let brd: [40]u8 = asked(IfReq.BrdAddr, "eth0")
+    let b: [u8] = @brd
+    let want_brd: [16]u8 = [2, 0, 0, 0, 10, 0, 2, 255, 0, 0, 0, 0, 0, 0, 0, 0]
+    same(b[16..32], @want_brd)
+    let lo_brd: [40]u8 = asked(IfReq.BrdAddr, "lo")
+    let lb: [u8] = @lo_brd
+    let want_none: [16]u8 = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    same(lb[16..32], @want_none)
+    let lo_mask: [40]u8 = asked(IfReq.Netmask, "lo")
+    assert lo_mask[20] == 255 and lo_mask[21] == 0, "127.0.0.1/8"
+    0
+
+[[test]]
+fn test_ifreq_hwaddr_and_map() -> i32
+    let hw: [40]u8 = asked(IfReq.HwAddr, "eth0")
+    let h: [u8] = @hw
+    let want: [8]u8 = [1, 0, 0x02, 0x42, 10, 0, 2, 15]
+    same(h[16..24], @want)
+    let lo_hw: [40]u8 = asked(IfReq.HwAddr, "lo")
+    assert lo_hw[16] == 0x04 and lo_hw[17] == 0x03, "ARPHRD_LOOPBACK"
+    assert lo_hw[18] == 0 and lo_hw[23] == 0, "no MAC"
+    let map: [40]u8 = asked(IfReq.Map, "eth0")
+    for i in 16..40
+        assert map[i] == 0, "an ifmap with nothing in it"
+    0
+
+[[test]]
+fn test_ifreq_name_by_index() -> i32
+    var rec: [40]u8 = [0xAA; 40]
+    rec[16] = 2
+    rec[17] = 0
+    rec[18] = 0
+    rec[19] = 0
+    match IfReq.Name.answer(@rec, uplink())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "index 2 is eth0"
+    assert rec[0] == 'e' and rec[3] == '0' and rec[4] == 0 and rec[15] == 0
+    rec[16] = 3
+    match IfReq.Name.answer(@rec, uplink())
+        Err(e) =>
+            assert e == IfreqError.NoDevice
+        Ok(_) =>
+            assert false, "no index 3"
+    rec[16] = 2
+    match IfReq.Name.answer(@rec, None)
+        Err(e) =>
+            assert e == IfreqError.NoDevice
+        Ok(_) =>
+            assert false, "no eth0 without an address"
+    0
+
+[[test]]
+fn test_ifreq_refuses_unknown_names_and_short_records() -> i32
+    var rec: [40]u8 = ifreq_named("eth1")
+    match IfReq.Flags.answer(@rec, uplink())
+        Err(e) =>
+            assert e == IfreqError.NoDevice
+        Ok(_) =>
+            assert false, "no eth1"
+    var eth0: [40]u8 = ifreq_named("eth0")
+    match IfReq.Addr.answer(@eth0, None)
+        Err(e) =>
+            assert e == IfreqError.NoDevice
+        Ok(_) =>
+            assert false, "no eth0 without an address"
+    var unterminated: [40]u8 = [0; 40]
+    for i in 0..16
+        unterminated[i] = 'x'
+    match IfReq.Flags.answer(@unterminated, uplink())
+        Err(e) =>
+            assert e == IfreqError.NoDevice
+        Ok(_) =>
+            assert false, "fifteen x and no NUL name no interface"
+    let whole: [u8] = @eth0
+    match IfReq.Flags.answer(whole[0..39], uplink())
+        Err(e) =>
+            assert e == IfreqError.Short
+        Ok(_) =>
+            assert false, "39 bytes are no ifreq"
     0
