@@ -1,14 +1,18 @@
 # checkpoints: what a file held before the session's write tools changed
 # it, prompt by prompt, so /rewind can put the files back as they were
 # when a prompt was typed. Only Write, Edit, MultiEdit and NotebookEdit are
-# seen; a change Bash makes is not.
+# seen; a change Bash makes is not. A file is read and put back as the write
+# tools reach it: through a confined root, never through a symlink.
 
-import ritzlib.errno { Errno }
-import ritzlib.fs { read_file, stat, unlink, write_file_bytes_mode }
+import ritzlib.confined { ConfinedRoot, confined_root_open }
+import ritzlib.fd { Fd }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
-import ritzlib.string { String, string_from }
+import ritzlib.path { path_below }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+
+import lib.tool_core { is_missing }
 
 # The permission bits of a mode, and those of a file that had none to keep.
 const PERMISSION_BITS: i32 = 4095
@@ -17,7 +21,8 @@ const NEW_FILE_MODE: i32 = 420
 # One file as it was before the first change a prompt's turn made to it.
 struct Saved
     prompt: i64                 # the conversation index of the prompt
-    path: String
+    workspace: String           # the root it was reached under
+    path: String                # absolute
     before: Option<String>      # its text; None when it did not exist
     mode: i32                   # its permission bits
 
@@ -38,23 +43,41 @@ impl Checkpoints
     pub fn begin(self: @&Checkpoints, prompt: i64)
         self.prompt = prompt
 
-    # Keep `path` as it is now, before a write tool changes it: once per
-    # prompt. A file that will not read for another reason than being
-    # absent is not kept, and /rewind leaves it.
-    pub fn keep(self: @&Checkpoints, path: StrView)
+    # Keep the absolute `path` as it is now, before a write tool changes it:
+    # once per prompt. `workspace` is the root it is reached under when it
+    # lies there. A file that will not read for another reason than being
+    # absent (a symlink on the way, say) is not kept, and /rewind leaves it.
+    pub fn keep(self: @&Checkpoints, workspace: StrView, path: StrView)
         for i in 0..self.saved.len()
             if self.saved[i].prompt == self.prompt and self.saved[i].path.as_view().eq(path)
                 return
-        let mode: i32 = match stat(path)
-            Ok(st) => st.type_mode() & PERMISSION_BITS
-            Err(_) => NEW_FILE_MODE
-        let before: Option<String> = match read_file(path)
-            Ok(text) => Some(text)
+        let place: Place = match place_of(workspace, path)
+            Some(p) => p
+            None => return
+        var file: Fd = match place.root.open_read(place.rel)
+            Ok(fd) => fd
             Err(e) =>
-                match e
-                    Errno.NoEnt => None
-                    _ => return
-        self.saved.push(Saved { prompt: self.prompt, path: string_from(path), before: before, mode: mode })
+                if is_missing(@e)
+                    self.save(workspace, path, None, NEW_FILE_MODE)
+                return
+        defer file.close()
+        let mode: i32 = match file.stat()
+            Ok(st) => st.type_mode() & PERMISSION_BITS
+            Err(_) => return
+        var text: String = string_new()
+        match file.read_to_end(@&text)
+            Ok(_) => self.save(workspace, path, Some(text), mode)
+            Err(_) => pass
+
+    fn save(self: @&Checkpoints, workspace: StrView, path: StrView,
+            before: Option<String>, mode: i32)
+        self.saved.push(Saved {
+            prompt: self.prompt,
+            workspace: string_from(workspace),
+            path: string_from(path),
+            before: before,
+            mode: mode,
+        })
 
     # Put back every file changed from the prompt at conversation index
     # `prompt` on, as it was before that prompt; the paths, newest change
@@ -67,9 +90,7 @@ impl Checkpoints
             if self.saved[i].prompt < prompt
                 continue
             let path: StrView = self.saved[i].path.as_view()
-            let put: bool = match @self.saved[i].before
-                Some(text) => put_back(path, text.as_view(), self.saved[i].mode)
-                None => unlink(path).is_ok()
+            let put: bool = put_back(@self.saved[i])
             var line: String = string_from(path)
             if not put
                 line.push_str(" (could not be put back)")
@@ -107,9 +128,38 @@ impl Checkpoints
                 n += 1
         n
 
-# Write `text` back to `path` with the permission bits `mode`. True when it was.
-fn put_back(path: StrView, text: StrView, mode: i32) -> bool
-    match unlink(path)
-        Ok(_) => pass
-        Err(_) => pass
-    write_file_bytes_mode(path, text.as_bytes(), mode).is_ok()
+# A kept file's root, opened, and its path relative to it: the workspace
+# when the file lies under it, `/` for one the user let a tool write outside.
+struct Place
+    root: ConfinedRoot
+    rel: StrView                # a view into the kept path
+
+fn place_of(workspace: StrView, path: StrView) -> Option<Place>
+    var dir: StrView = "/"
+    var rel: StrView = path.skip(1)
+    match path_below(workspace, path)
+        Some(below) =>
+            dir = workspace
+            rel = below
+        None =>
+            if not path.starts_with("/")
+                return None
+    match confined_root_open(dir)
+        Ok(root) => Some(Place { root: root, rel: rel })
+        Err(_) => None
+
+# Put `kept` back as it was: its text with its permission bits, or no file.
+# True when it was.
+fn put_back(kept: @Saved) -> bool
+    let place: Place = match place_of(kept.workspace.as_view(), kept.path.as_view())
+        Some(p) => p
+        None => return false
+    let removed: bool = place.root.remove(place.rel).is_ok()
+    match @kept.before
+        Some(text) =>
+            var file: Fd = match place.root.create(place.rel, kept.mode)
+                Ok(fd) => fd
+                Err(_) => return false
+            defer file.close()
+            file.chmod(kept.mode).is_ok() and file.write_all(text.as_view().as_bytes()).is_ok()
+        None => removed

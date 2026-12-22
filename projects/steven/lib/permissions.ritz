@@ -2,9 +2,13 @@
 #
 # A rule is a tool name, alone or with a specifier in parentheses:
 #   Bash                    every command
-#   Bash(npm test)          that command;  Bash(npm run:*)  any it starts
+#   Bash(npm test)          that command;  Bash(npm run:*)  any it starts.
+#                           A line of several commands is held to each:
+#                           deny and ask name it when one matches, allow
+#                           when every one does.
 #   Edit(src/**)            a path glob, relative to the workspace; `//`
 #                           opens an absolute one and `~/` one in $HOME.
+#                           A path is matched once `.` and `..` are resolved.
 #                           Edit covers every tool that writes a file, and
 #                           Read covers Read, Glob and Grep.
 #   WebFetch(domain:x.com)  a fetch of that host
@@ -17,6 +21,7 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.json { Json }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get }
+import ritzlib.path { path_resolve }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.url { Url }
@@ -106,7 +111,7 @@ impl Permissions
             return Verdict.Allow
         if any_matches(@self.ask, name, input, workspace)
             return Verdict.Ask
-        if any_matches(@self.allow, name, input, workspace)
+        if all_allowed(@self.allow, name, input, workspace)
             return Verdict.Allow
         Verdict.Unruled
 
@@ -166,6 +171,24 @@ fn any_matches(rules: @Vec<Rule>, name: StrView, input: @Json, workspace: StrVie
             return true
     false
 
+# True when the allow rules cover the call: for Bash, each command of its
+# line by one rule or another.
+fn all_allowed(rules: @Vec<Rule>, name: StrView, input: @Json, workspace: StrView) -> bool
+    if not name.eq("Bash")
+        return any_matches(rules, name, input, workspace)
+    let commands: Vec<StrView> = commands_of(input.string_field("command").unwrap_or(""))
+    for c in 0..commands.len()
+        var covered: bool = false
+        for i in 0..rules.len()
+            let rule: @Rule = @rules[i]
+            let spec: StrView = rule.spec.as_view()
+            if rule.tool.as_view().eq("Bash") and (spec.is_empty() or command_matches(spec, commands[c]))
+                covered = true
+                break
+        if not covered
+            return false
+    true
+
 fn matches(rule: @Rule, name: StrView, input: @Json, workspace: StrView) -> bool
     let tool: StrView = rule.tool.as_view()
     if not covers(tool, name)
@@ -174,11 +197,14 @@ fn matches(rule: @Rule, name: StrView, input: @Json, workspace: StrView) -> bool
     if spec.is_empty()
         return true
     if tool.eq("Bash")
-        return command_matches(spec, input.string_field("command").unwrap_or(""))
+        return any_command_matches(spec, input.string_field("command").unwrap_or(""))
     if tool.eq("WebFetch")
         return domain_matches(spec, input.string_field("url").unwrap_or(""))
     match target_path(name, input, workspace)
-        Some(path) => path_matches(pattern_path(spec, workspace).as_view(), path.as_view())
+        Some(path) =>
+            match pattern_path(spec, workspace)
+                Some(pattern) => path_matches(pattern.as_view(), path.as_view())
+                None => false
         None => false
 
 # True when `path` matches `pattern`; a pattern over everything under a
@@ -205,8 +231,69 @@ pub fn names_server_of(rule: StrView, name: StrView) -> bool
 
 fn command_matches(spec: StrView, command: StrView) -> bool
     if spec.ends_with(":*")
-        return command.trim().starts_with(spec.take(spec.len() - 2))
-    command.trim().eq(spec)
+        return command.starts_with(spec.take(spec.len() - 2))
+    command.eq(spec)
+
+fn any_command_matches(spec: StrView, line: StrView) -> bool
+    let commands: Vec<StrView> = commands_of(line)
+    for c in 0..commands.len()
+        if command_matches(spec, commands[c])
+            return true
+    false
+
+# The commands of a shell line, trimmed, as views into it: the line split at
+# `;`, `&`, `|` and newlines outside quotes, and at `(`, `)` and a backquote
+# outside single quotes, so a subshell or a command substitution is a
+# command of its own. Splitting too often only makes an allow rule ask and a
+# deny rule look at one more piece. A line with no command is the one empty
+# command.
+fn commands_of(line: StrView) -> Vec<StrView>
+    var out: Vec<StrView> = vec_new<StrView>()
+    var single: bool = false
+    var double: bool = false
+    var escaped: bool = false
+    var start: i64 = 0
+    for i in 0..line.len()
+        let b: u8 = line.get(i)
+        if escaped
+            escaped = false
+        else if single
+            single = b != '\''
+        else if b == '\\'
+            escaped = true
+        else if b == '\'' and not double
+            single = true
+        else if b == '"'
+            double = not double
+        else if splits_at(line, i, double)
+            push_command(@&out, line.slice(start, i))
+            start = i + 1
+    push_command(@&out, line.skip(start))
+    if out.len() == 0
+        out.push(line.trim())
+    out
+
+# True when the byte at `i` of `line` ends a command; `quoted` inside double
+# quotes. `&` and `|` next to a `<` or `>` are part of a redirection (`2>&1`,
+# `&>f`, `>|f`).
+fn splits_at(line: StrView, i: i64, quoted: bool) -> bool
+    let b: u8 = line.get(i)
+    if b == '(' or b == ')' or b == '`'
+        return true
+    if quoted
+        return false
+    if b == ';' or b == '\n'
+        return true
+    if b != '&' and b != '|'
+        return false
+    let after_redirect: bool = i > 0 and (line.get(i - 1) == '>' or line.get(i - 1) == '<')
+    let before_redirect: bool = b == '&' and i + 1 < line.len() and line.get(i + 1) == '>'
+    not after_redirect and not before_redirect
+
+fn push_command(out: @&Vec<StrView>, piece: StrView)
+    let command: StrView = piece.trim()
+    if not command.is_empty()
+        out.push(command)
 
 fn domain_matches(spec: StrView, url: StrView) -> bool
     if not spec.starts_with("domain:")
@@ -224,27 +311,26 @@ fn target_path(name: StrView, input: @Json, workspace: StrView) -> Option<String
     let keys: [3]StrView = ["file_path", "notebook_path", "path"]
     for key in keys
         match input.string_field(key)
-            Some(p) => return Some(absolute(p, workspace))
+            Some(p) => return resolved(p, workspace)
             None => pass
     if name.eq("Glob") or name.eq("Grep")
-        return Some(string_from(workspace))
+        return resolved(".", workspace)
     None
 
-fn absolute(path: StrView, workspace: StrView) -> String
-    if path.starts_with("/")
-        return string_from(path)
-    var out: String = string_from(workspace)
-    if not workspace.ends_with("/")
-        out.push('/')
-    out.push_str(if path.starts_with("./") then path.skip(2) else path)
-    out
+# `path` in its normal absolute form, `.` and `..` resolved as the tools
+# resolve them, an empty one the workspace; None when it does not resolve,
+# and the tool refuses it too.
+fn resolved(path: StrView, workspace: StrView) -> Option<String>
+    match path_resolve(workspace, if path.is_empty() then "." else path)
+        Ok(p) => Some(p)
+        Err(_) => None
 
-# A rule's path pattern as an absolute glob.
-fn pattern_path(spec: StrView, workspace: StrView) -> String
+# A rule's path pattern as a normal absolute glob.
+fn pattern_path(spec: StrView, workspace: StrView) -> Option<String>
     if spec.starts_with("//")
-        return string_from(spec.skip(1))
+        return resolved(spec.skip(1), "/")
     if spec.starts_with("~/")
         var home: String = string_from(env_get("HOME").unwrap_or(""))
         home.push_str(spec.skip(1))
-        return home
-    absolute(if spec.starts_with("/") then spec.skip(1) else spec, workspace)
+        return resolved(home.as_view(), "/")
+    resolved(if spec.starts_with("/") then spec.skip(1) else spec, workspace)

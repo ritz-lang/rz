@@ -1,0 +1,154 @@
+# Security: the permission rules and /rewind against paths and command
+# lines built to slip past them.
+import ritzlib.fs { path_basename, path_exists, path_join, remove_dir_all, rename, symlink }
+import ritzlib.gvec { Vec }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.api { Turn }
+import lib.ask { Question }
+import lib.checkpoints { Checkpoints, checkpoints_new }
+import lib.hooks { hooks_new }
+import lib.permissions { Permissions, Verdict, permissions_new }
+import lib.scripted { Scripted, scripted_new }
+import lib.session { Session, run_user_turn_traced, session_new }
+import lib.trace { Approval, TurnTrace, allowed_by, permission_question }
+
+import test.support.workspace { put, scratch }
+
+const WS: StrView = "/w/proj"
+const DONE: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"stop_reason\":\"end_turn\"}"
+
+# No one at the keyboard: every question goes unanswered.
+struct Nobody
+    asked: i64
+
+impl TurnTrace for Nobody
+    fn permit(self: @&Nobody, name: StrView, input: @Json) -> Option<bool>
+        let question: Question = permission_question(name, input)
+        allowed_by(self.ask(@question))
+
+    fn interrupted(self: @&Nobody) -> bool
+        false
+
+    fn on_turn(self: @&Nobody, turn: @Turn, parent: StrView)
+        pass
+
+    fn on_tool(self: @&Nobody, name: StrView, detail: StrView, failed: bool)
+        pass
+
+    fn approve(self: @&Nobody, name: StrView, path: StrView) -> Approval
+        self.asked += 1
+        Approval.Unasked
+
+    fn on_text(self: @&Nobody, text: StrView)
+        pass
+
+    fn ask(self: @&Nobody, question: @Question) -> Option<String>
+        self.asked += 1
+        None
+
+# What the rules say about `name` with `input` (JSON text) in WS.
+[[test_helper]]
+fn says(p: @Permissions, name: StrView, input: StrView) -> StrView
+    match json_parse(input)
+        Ok(j) =>
+            match p.verdict(name, @j, WS)
+                Verdict.Allow => "allow"
+                Verdict.Ask => "ask"
+                Verdict.Deny => "deny"
+                Verdict.Unruled => "-"
+        Err(_) =>
+            assert false, "the input is JSON"
+            "?"
+
+# What the rules say about the Bash command line `line`, which holds no `"`.
+[[test_helper]]
+fn says_bash(p: @Permissions, line: StrView) -> StrView
+    var input: String = string_from("{\"command\":\"")
+    input.push_str(line)
+    input.push_str("\"}")
+    says(p, "Bash", input.as_view())
+
+[[test]]
+fn test_write_refuses_a_dotdot_path_out_of_an_allowed_folder() -> i32
+    let ws: String = scratch("sec-dotdot-ws")
+    defer remove_dir_all(ws.as_view())
+    let outside: String = scratch("sec-dotdot-out")
+    defer remove_dir_all(outside.as_view())
+    var rules: Permissions = permissions_new()
+    rules.allow_listed("Edit(src/**)")
+    var session: Session = session_new("test-model", 64, 8)
+    session.set_root(ws.as_view())
+    session.add_coding_tools()
+    session.set_settings(rules, hooks_new())
+    var call: String = string_from("{\"content\":[{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"Write\",\"input\":{\"file_path\":\"src/../../")
+    call.push_str(path_basename(outside.as_view()))
+    call.push_str("/o.txt\",\"content\":\"escaped\"}}],\"stop_reason\":\"tool_use\"}")
+    var transport: Scripted = scripted_new()
+    transport.push_reply(call.as_view())
+    transport.push_reply(DONE)
+    var nobody: Nobody = Nobody { asked: 0 }
+    let _: bool = run_user_turn_traced(@&session, @&transport, "go", @&nobody).is_ok()
+    let escaped: String = path_join(outside.as_view(), "o.txt")
+    assert not path_exists(escaped.as_view()), "src/** does not reach past the workspace"
+    0
+
+[[test]]
+fn test_verdict_refuses_to_let_dotdot_dodge_a_deny_rule() -> i32
+    var p: Permissions = permissions_new()
+    p.deny_listed("Read(secret/**)")
+    assert says(@p, "Read", "{\"file_path\":\"src/../secret/key\"}").eq("deny"), "the resolved path is denied"
+    assert says(@p, "Read", "{\"file_path\":\"./src/./../secret/key\"}").eq("deny"), "with `.` too"
+    assert says(@p, "Read", "{\"file_path\":\"/w/proj/src/../secret/key\"}").eq("deny"), "absolute"
+    assert says(@p, "Grep", "{\"pattern\":\"x\",\"path\":\"src/../secret\"}").eq("deny"), "the folder itself"
+    assert says(@p, "Read", "{\"file_path\":\"secret/../src/a\"}").eq("-"), "out of it again"
+    var all: Permissions = permissions_new()
+    all.deny_listed("Grep(./**)")
+    assert says(@all, "Grep", "{\"pattern\":\"x\",\"path\":\"\"}").eq("deny"), "an empty path is the workspace"
+    0
+
+[[test]]
+fn test_verdict_refuses_a_denied_command_later_on_the_line() -> i32
+    var p: Permissions = permissions_new()
+    p.deny_listed("Bash(rm:*)")
+    let lines: [8]StrView = [
+        "true; rm x", "true && rm x", "false || rm x", "ls | rm x",
+        "sleep 1 & rm x", "true\\nrm x", "echo $(rm x)", "echo `rm x`",
+    ]
+    for line in lines
+        assert says_bash(@p, line).eq("deny"), "any one command a deny rule names"
+    var allow: Permissions = permissions_new()
+    allow.allow_listed("Bash(echo:*) Bash(git log:*)")
+    assert says_bash(@allow, "echo a; rm x").eq("-"), "allow needs every command"
+    assert says_bash(@allow, "echo $(rm x)").eq("-"), "a substitution is a command"
+    assert says_bash(@allow, "git log | echo x").eq("allow"), "each by some allow rule"
+    assert says_bash(@allow, "echo 'a; rm x'").eq("allow"), "a separator in quotes is text"
+    assert says_bash(@allow, "echo a 2>&1 >|f &>g").eq("allow"), "a redirection is not a separator"
+    assert says_bash(@allow, "").eq("-"), "an empty line is no echo"
+    0
+
+[[test]]
+fn test_rewind_refuses_to_write_through_a_swapped_in_symlink() -> i32
+    let ws: String = scratch("sec-rewind-ws")
+    defer remove_dir_all(ws.as_view())
+    let outside: String = scratch("sec-rewind-out")
+    defer remove_dir_all(outside.as_view())
+    put(ws.as_view(), "d/f", "before")
+    let f: String = path_join(ws.as_view(), "d/f")
+    let d: String = path_join(ws.as_view(), "d")
+    let aside: String = path_join(ws.as_view(), "aside")
+    var kept: Checkpoints = checkpoints_new()
+    kept.begin(0)
+    kept.keep(ws.as_view(), f.as_view())
+    put(ws.as_view(), "d/f", "after")
+    assert rename(d.as_view(), aside.as_view()).is_ok(), "d moved aside"
+    assert symlink(outside.as_view(), d.as_view()).is_ok(), "d links out"
+    let back: Vec<String> = kept.rewind(0)
+    assert back.len() == 1, "one file named"
+    let through: String = path_join(outside.as_view(), "f")
+    assert not path_exists(through.as_view()), "nothing written through the link"
+    assert back[0].as_view().ends_with("(could not be put back)"), "and it says so"
+    0
