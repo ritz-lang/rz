@@ -1404,7 +1404,7 @@ stage_vkcube_gpu() {
     mkdir -p "$WORK/vkcube-gpu"
     out="$(boot vkcube-gpu "file:$WORK/vkcube-gpu/serial.log" vkcube-gpu)" || rc=1
     printf '%s\n' "$out"
-    for marker in "VKGPU DEVICE" "VKGPU SPLIT" "VKGPU SPIN turned" "VKGPU RATE" "VKGPU FRAMES" "VKGPU RESIZED" "VKGPU CLOSED" "VKGPU KILLED" "VKGPU ALIVE"; do
+    for marker in "VKGPU DEVICE" "VKGPU SPLIT" "VKGPU SPIN turned" "VKGPU SHARP" "VKGPU RATE" "VKGPU FRAMES" "VKGPU RESIZED" "VKGPU CLOSED" "VKGPU KILLED" "VKGPU ALIVE"; do
         if ! printf '%s\n' "$out" | grep -qF "$marker"; then
             echo "FAIL: the vkcube-gpu boot did not report '$marker' (AGAST #6359)" >&2
             rc=1

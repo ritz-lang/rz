@@ -92,7 +92,9 @@ walk has no repeat gap. Prints `DOOM MENU`, `DOOM WALK`, `DOOM FRAMES`,
 Venus device on the terminal and shares the frames the host GPU draws with
 the session's guest tile. The tile must hold the GPU's clear colour and a
 face shaded across many colours (the session's own rasterizer draws six
-flat ones), and two frames a second apart must differ. For VKGPU_RATE_S
+flat ones), and two frames a second apart must differ, the second drawn
+at the tile's own side, not scaled up (its colour changes at
+VKGPU_SHARP_SHARE of the cube's columns and rows). For VKGPU_RATE_S
 every screen read off the display (`--vnc`) must show the cube (none
 blank) from one frame (none torn: the renderer stamps its frame number into
 the square's top-left and bottom-right pixels, and the two must agree), and
@@ -104,9 +106,9 @@ again once per way it can end (VKGPU_ENDS): Ctrl-C while it opens the
 device and at three points in the stream, `--frames N`, and `kill` of it
 as a background job, whose tile keeps its last frame until `vkcube --off`.
 After each the session must still draw: an `echo` comes back under a fresh
-prompt. Prints `VKGPU DEVICE`, `VKGPU SPLIT`, `VKGPU SPIN`, `VKGPU RATE`,
-`VKGPU FRAMES`, `VKGPU RESIZED`, a `VKGPU CLOSED` per end, `VKGPU KILLED`,
-`VKGPU ALIVE` and `PASS`.
+prompt. Prints `VKGPU DEVICE`, `VKGPU SPLIT`, `VKGPU SPIN`, `VKGPU SHARP`,
+`VKGPU RATE`, `VKGPU FRAMES`, `VKGPU RESIZED`, a `VKGPU CLOSED` per end,
+`VKGPU KILLED`, `VKGPU ALIVE` and `PASS`.
 
 `--vulkan-sweep` runs the GPU scenario instead, on a machine with a Venus
 virtio-gpu (test_prism_boot.sh's vulkan stage): after the login,
@@ -621,6 +623,11 @@ def vkgpu_end_name(end: tuple | None) -> str:
 # The blue of a stamped corner: the clear colour's, plus the frame number
 # mod 4 (vulkan-samples cube_run stamp_frame).
 VKGPU_STAMPS = range(VKGPU_CLEAR[2], VKGPU_CLEAR[2] + 4)
+# The share of the cube's columns and rows whose colour must change for the
+# tile to be a frame drawn at its side: the lit cube's shade changes at
+# nearly every pixel, and a frame scaled up by 4/3 or more changes at no
+# more than 3/4 of them.
+VKGPU_SHARP_SHARE = 0.75
 # The DOOM scenario (`--doom`): a fullscreen program run from the terminal
 # takes the frame and must get the keyboard. Enter picks NEW GAME; Left
 # turns the player, so each turn is a new picture.
@@ -2417,6 +2424,68 @@ def frame_stamps(
             return None
         stamps.append(b - VKGPU_CLEAR[2])
     return stamps[0], stamps[1]
+
+
+def change_lines(rgb: bytes, width: int, rect: tuple[int, int, int, int]) -> tuple[int, int]:
+    """(columns, rows) of `rect` at which some pixel differs from its left or
+    upper neighbour. A frame of side n scaled up changes only on its n - 1
+    block edges, so it shows at most n - 1 of each."""
+    x, y, w, h = rect
+    cols: set[int] = set()
+    rows = 0
+    above = None
+    for row in range(y, y + h):
+        at = (row * width + x) * 3
+        line = rgb[at:at + w * 3]
+        for i in range(3, len(line), 3):
+            if line[i:i + 3] != line[i - 3:i]:
+                cols.add(i)
+        if above is not None and line != above:
+            rows += 1
+        above = line
+    return len(cols), rows
+
+
+def _behind_cube(p: tuple[int, int, int]) -> bool:
+    """Whether `p` is Venus's clear colour or a corner's frame stamp."""
+    return p[:2] == VKGPU_CLEAR[:2] and p[2] in VKGPU_STAMPS
+
+
+def cube_box(
+    rgb: bytes, width: int, rect: tuple[int, int, int, int]
+) -> tuple[int, int, int, int] | None:
+    """(x, y, w, h) bounding every pixel of `rect` that is neither the clear
+    colour nor a stamp: the drawn cube. None when there is none."""
+    x0, y0, w, h = rect
+    left, top, right, bottom = x0 + w, y0 + h, -1, -1
+    for y in range(y0, y0 + h):
+        for x in range(x0, x0 + w):
+            if not _behind_cube(pixel(rgb, width, x, y)):
+                left, right = min(left, x), max(right, x)
+                top, bottom = min(top, y), max(bottom, y)
+    if right < 0:
+        return None
+    return left, top, right - left + 1, bottom - top + 1
+
+
+def gpu_sharpness(
+    rgb: bytes, width: int, rect: tuple[int, int, int, int]
+) -> tuple[int, int, int, int] | None:
+    """(columns, rows, box width, box height): the change_lines of the cube's
+    box in `rect`, and the box's size. None when no cube is drawn."""
+    box = cube_box(rgb, width, rect)
+    if box is None:
+        return None
+    cols, rows = change_lines(rgb, width, box)
+    return cols, rows, box[2], box[3]
+
+
+def gpu_sharp(sharp: tuple[int, int, int, int]) -> bool:
+    """Whether a gpu_sharpness reading is a frame drawn at the tile's own
+    side: its colour changes at VKGPU_SHARP_SHARE of the cube's columns and
+    rows. A frame scaled up by f changes at about 1/f of them."""
+    cols, rows, w, h = sharp
+    return cols >= VKGPU_SHARP_SHARE * (w - 1) and rows >= VKGPU_SHARP_SHARE * (h - 1)
 
 
 def gpu_rates(
@@ -5244,6 +5313,17 @@ def watch(args: argparse.Namespace) -> int:
                     if gpu_drawn(tile) and tile[2] != vk_spin_sig:
                         save(shots, "vkgpu-spin", shot, note)
                         print("VKGPU SPIN turned")
+                        left, top, side = tile_square(content_rect(pane))
+                        sharp = gpu_sharpness(rgb, width, (left, top, side, side))
+                        if sharp is None or not gpu_sharp(sharp):
+                            why = (f"the {side}-pixel GPU tile is a smaller frame scaled up: "
+                                   f"colour changes at {sharp and sharp[0]} columns and "
+                                   f"{sharp and sharp[1]} rows of the cube's "
+                                   f"{sharp and sharp[2]}x{sharp and sharp[3]}, under "
+                                   f"{VKGPU_SHARP_SHARE:.0%} of each")
+                            break
+                        print(f"VKGPU SHARP {side}-pixel tile: colour changes at {sharp[0]} columns "
+                              f"and {sharp[1]} rows of the cube's {sharp[2]}x{sharp[3]}")
                         phase_at = time.monotonic()
                         vk_frames = vk_torn = vk_blank = vk_host = 0
                         phase = "vkgpu-rate"

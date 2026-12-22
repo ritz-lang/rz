@@ -3465,26 +3465,6 @@ def vkwin_rates(text: str) -> list[tuple[float, float, float, float]]:
     return [tuple(float(g) for g in m.groups()) for m in _VKWIN_RATE.finditer(text)]
 
 
-def change_lines(rgb: bytes, width: int, rect: tuple[int, int, int, int]) -> tuple[int, int]:
-    """(columns, rows) of `rect` at which some pixel differs from its left or
-    upper neighbour. A frame of side n scaled up changes only on its n - 1
-    block edges, so it shows at most n - 1 of each."""
-    x, y, w, h = rect
-    cols: set[int] = set()
-    rows = 0
-    above = None
-    for row in range(y, y + h):
-        at = (row * width + x) * 3
-        line = rgb[at:at + w * 3]
-        for i in range(3, len(line), 3):
-            if line[i:i + 3] != line[i - 3:i]:
-                cols.add(i)
-        if above is not None and line != above:
-            rows += 1
-        above = line
-    return len(cols), rows
-
-
 def _vkwin_selftest() -> bool:
     text = ("vkcube: window 59.5 fps, worst gap 21.5 ms, renderer 6.2 ms, show 4.1 ms a frame\n"
             "prism: guest tile 50.0 fps, worst gap 30.0 ms, renderer 1.0 ms, show 1.0 ms a frame\n")
@@ -3499,10 +3479,11 @@ def _vkwin_selftest() -> bool:
     # ramp changes on every one.
     quad = bytes([(10 * ((x // 3) + 2 * (y // 3))) for y in range(6) for x in range(6) for _ in range(3)])
     ramp = bytes([x + 6 * y for y in range(6) for x in range(6) for _ in range(3)])
-    if change_lines(quad, 6, (0, 0, 6, 6)) != (1, 1) or change_lines(ramp, 6, (0, 0, 6, 6)) != (5, 5):
+    lines = prism_session.change_lines
+    if lines(quad, 6, (0, 0, 6, 6)) != (1, 1) or lines(ramp, 6, (0, 0, 6, 6)) != (5, 5):
         print("FAIL: selftest change lines")
         return False
-    if change_lines(ramp, 6, (1, 1, 2, 2)) != (1, 1):
+    if lines(ramp, 6, (1, 1, 2, 2)) != (1, 1):
         print("FAIL: selftest change lines of a sub-rect")
         return False
     return True
@@ -3621,7 +3602,7 @@ def _vkcube_window(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
                         lambda f: prism_session.gpu_tile(f.rgb, f.width, rect)[2] != signature) is None:
         return False
     print("VKWIN SPIN turned")
-    cols, rows = change_lines(first.rgb, first.width, rect)
+    cols, rows = prism_session.change_lines(first.rgb, first.width, rect)
     (state.shots / "vkwin.ppm").write_bytes(_ppm(first.width, first.height, first.rgb))
     print(f"VKWIN SHARP colour changes at {cols} columns and {rows} rows "
           f"(a {UPSCALE_SIDE}-pixel frame scaled up: at most {UPSCALE_SIDE - 1} of each)")

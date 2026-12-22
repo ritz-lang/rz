@@ -20,10 +20,10 @@ through Venus (on a `make prism GPU=venus` machine). rzsh runs
 
 1. It creates a shared object of `GUEST_FRAME_BYTES` laid out as a
    `GuestFrame` (`protocol/guest_frame.ritz`: a header, then three RGBA8
-   slots of up to 512×512), grants it to the session named by the
-   `PRISM_SESSION` variable every pane's shell gets
-   (`session/pane_env.ritz`), and writes `ESC ] 5465 ; vkcube-gpu ;
-   <handle> BEL` on its terminal.
+   slots of up to 1024×1024, the square the Venus frame window reads
+   back), grants it to the session named by the `PRISM_SESSION` variable
+   every pane's shell gets (`session/pane_env.ritz`), and writes
+   `ESC ] 5465 ; vkcube-gpu ; <handle> BEL` on its terminal.
 2. The session maps the handle (`session/shared_guest.ritz`), opens the
    guest tile on it, and writes the side the tile wants into the header.
 3. Each frame the program draws the cube at that side through
@@ -53,14 +53,18 @@ A side change rebuilds the device's objects at the new size, as a
 swapchain rebuild would. The frame is copied by the CPU twice (the
 publish into a slot and the session's blit); scanning out the GPU image
 directly is the compositor's job (GPU.md, #5825). A guest frame's slot holds
-512×512 at most, so a tile larger than that shows the frame scaled up.
+1024×1024, more than a 1600×900 screen's tile, so the tile shows the frame
+pixel for pixel.
 
 test_prism_boot.sh's `vkcube-gpu` stage proves it on a Venus host: the
 tile shows Venus's clear colour and a lit face's many colours, it changes
-between frames, it stays the GPU's after `Ctrl-T`, and for six seconds
-every frame read from the display (QEMU's VNC server) carries one frame
-number in both stamped corners (none torn) and is not blank. The session's
-rate lines must reach `VKGPU_MIN_FPS`; Harland wakes a sleeper only on its
+between frames, it is drawn at the tile's own side (its colour changes at
+three quarters or more of the cube's columns and rows; a frame scaled up to
+the tile changes at no more than its own side's share), it stays the GPU's
+after `Ctrl-T`, and for six seconds every frame read from the display
+(QEMU's VNC server) carries one frame number in both stamped corners (none
+torn) and is not blank. The session's rate lines must reach
+`VKGPU_MIN_FPS`; Harland wakes a sleeper only on its
 100 Hz tick, which holds the tile near 50 fps (#6442). `Ctrl-C` then
 stops the renderer, and the tile closes with it: rzsh writes `vkcube-off`
 once the renderer has gone, however it ended.
