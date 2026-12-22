@@ -1,0 +1,148 @@
+# venus_ring: bring a Venus ring up on a virtio-gpu device.
+#
+# The ring is a mapped HOST3D blob: a header, then the command stream.
+# SUBMIT_3D of vkCreateRingMESA publishes it to the host's renderer, and
+# SUBMIT_3D of vkNotifyRingMESA tells the host commands are waiting. The
+# transport is borrowed for each call; the ring's bytes stay in the guest
+# mapping.
+
+import ritzlib.endian { endian_write_u64_le }
+import ritzlib.option { Option }
+
+import transport { GpuTransport, capset_is_venus, map_resource, no_entries, submit_call }
+import venus_cs {
+    encode_vk_create_ring_mesa, encode_vk_notify_ring_mesa, ring_create_info_mesa,
+}
+import wire { Cs }
+import virtio_abi.gpu { CtrlHeader, MemEntries }
+import virtio_abi.gpu3d {
+    Gpu3dRequest, VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE, VIRTIO_GPU_BLOB_MEM_HOST3D,
+    VIRTIO_GPU_CAPSET_VENUS,
+}
+
+# The ring blob: a header, then the command stream at RING_COMMAND.
+const RING_BYTES: i64 = 8192
+const RING_COMMAND: i64 = 64
+const RING_HEAD_AT: i64 = 0
+const RING_TAIL_AT: i64 = 8
+const RING_STATUS_AT: i64 = 16
+
+const CTX_ID: u32 = 1
+const RING_RESOURCE: u32 = 3
+const RING_ID: u64 = 0x201
+
+# A ring the host's renderer knows about. `at` is its byte offset in the
+# guest mapping passed to `open_ring`.
+pub struct VenusRing
+    at: u64
+
+impl VenusRing
+    # Where the ring sits in the guest mapping, header included.
+    pub fn mapped_at(self: @VenusRing) -> u64
+        self.at
+
+    # The command area of the ring, in the `guest` mapping it was opened
+    # with. None when `guest` is too short to hold the ring.
+    pub fn commands(self: @VenusRing, guest: [u8]) -> Option<[u8]>
+        match guest_at(guest, self.at, RING_BYTES)
+            Some(ring) => Some(ring[RING_COMMAND..RING_BYTES])
+            None => None
+
+# Tell the host that `n` bytes at the start of `ring`'s command area are
+# ready. False when `n` is out of range, `guest` does not hold the ring or
+# the device refuses the notify.
+pub fn publish_commands<T: GpuTransport>(transport: @&T, ring: @VenusRing, guest: [u8],
+        n: i64) -> bool
+    if n < 0 or n > RING_BYTES - RING_COMMAND
+        return false
+    match guest_at(guest, ring.at, RING_BYTES)
+        Some(bytes) => endian_write_u64_le(bytes, RING_TAIL_AT, n as u64)
+        None => return false
+    submit_ring_notify(transport, context_header())
+
+fn context_header() -> CtrlHeader
+    CtrlHeader { flags: 0u32, fence_id: 0u64, ctx_id: CTX_ID, ring_idx: 0u8 }
+
+# Open a Venus context on `transport` with a ring mapped into `guest`.
+# None when the device has no Venus capset, refuses a command, or `guest`
+# cannot hold the ring at the offset the device mapped it to.
+pub fn open_ring<T: GpuTransport>(transport: @&T, guest: [u8]) -> Option<VenusRing>
+    if not capset_is_venus(transport)
+        return None
+    let plain: CtrlHeader = CtrlHeader.plain()
+    let capset: Gpu3dRequest = Gpu3dRequest.GetCapset { id: VIRTIO_GPU_CAPSET_VENUS, version: 0u32 }
+    if not submit_call(transport, plain, capset)
+        return None
+    var name_buf: [1]u8 = [0; 1]
+    let name_all: [u8] = @name_buf
+    let ctx: CtrlHeader = context_header()
+    if not submit_call(transport, ctx, Gpu3dRequest.CtxCreate {
+        nlen: 0u32,
+        context_init: VIRTIO_GPU_CAPSET_VENUS,
+        name: name_all[0..0],
+    })
+        return None
+    var scratch: [8]u8 = [0; 8]
+    let entries: MemEntries = match no_entries(@scratch)
+        Some(found) => found
+        None => return None
+    if not submit_call(transport, ctx, Gpu3dRequest.ResourceCreateBlob {
+        resource: RING_RESOURCE,
+        mem: VIRTIO_GPU_BLOB_MEM_HOST3D,
+        flags: VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE,
+        blob_id: 0u64,
+        size: RING_BYTES as u64,
+        entries: entries,
+    })
+        return None
+    if not submit_call(transport, ctx, Gpu3dRequest.CtxAttachResource(RING_RESOURCE))
+        return None
+    let at: u64 = match map_resource(transport, ctx, RING_RESOURCE)
+        Some(off) => off
+        None => return None
+    if not submit_ring_create(transport, ctx)
+        return None
+    if guest_at(guest, at, RING_BYTES).is_none()
+        return None
+    Some(VenusRing { at: at })
+
+# `n` bytes of `guest` at `offset`, or None when that window does not fit.
+fn guest_at(guest: [u8], offset: u64, n: i64) -> Option<[u8]>
+    if n < 0 or offset > 9223372036854775807u64
+        return None
+    let at: i64 = offset as i64
+    if at > guest.len() or n > guest.len() - at
+        return None
+    Some(guest[at..at + n])
+
+fn submit_ring_create<T: GpuTransport>(transport: @&T, header: CtrlHeader) -> bool
+    var raw: [256]u8 = [0; 256]
+    var cs: Cs = Cs.new(@raw)
+    let info: ring_create_info_mesa = ring_create_info_mesa {
+        flags: 0u32,
+        resource_id: RING_RESOURCE,
+        offset: 0u64,
+        size: RING_BYTES as u64,
+        idle_timeout: 0u64,
+        head_offset: RING_HEAD_AT as u64,
+        tail_offset: RING_TAIL_AT as u64,
+        status_offset: RING_STATUS_AT as u64,
+        buffer_offset: RING_COMMAND as u64,
+        buffer_size: (RING_BYTES - RING_COMMAND) as u64,
+        extra_offset: 0u64,
+        extra_size: 0u64,
+    }
+    encode_vk_create_ring_mesa(@&cs, RING_ID, @info)
+    if cs.failed()
+        return false
+    let all: [u8] = @raw
+    submit_call(transport, header, Gpu3dRequest.Submit3d { bytes: all[0..cs.written()] })
+
+fn submit_ring_notify<T: GpuTransport>(transport: @&T, header: CtrlHeader) -> bool
+    var raw: [32]u8 = [0; 32]
+    var cs: Cs = Cs.new(@raw)
+    encode_vk_notify_ring_mesa(@&cs, RING_ID, 1u32, 0u32)
+    if cs.failed()
+        return false
+    let all: [u8] = @raw
+    submit_call(transport, header, Gpu3dRequest.Submit3d { bytes: all[0..cs.written()] })

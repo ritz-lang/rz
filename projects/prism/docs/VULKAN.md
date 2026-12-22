@@ -125,8 +125,8 @@ one vertex stage, one fragment stage, and an offscreen readback.
 | `gpu/shaders.ritz` | the two SPIR-V modules, written by `tools/gen_cube_spirv.py` |
 | `gpu/frame.ritz` | a read-back frame, its tally, and the check against a yaw; no device |
 | `gpu/report.ritz` | the text of `report.txt`; no device |
-| `gpu/vk_enums.ritz`, `gpu/vk_types.ritz` | the Vulkan 1.0 enums, flags and structs, sizes locked by `test/test_cube.ritz`: the ABI a hardware backend will take |
-| `gpu/vk_call.ritz` | `DrawError` and its description |
+| `venus.vk_enums`, `venus.vk_types` (`projects/venus`) | the Vulkan 1.0 enums, flags and structs, sizes locked by `test/test_cube.ritz`: the ABI a hardware backend will take |
+| `venus.vk_call` | `DrawError` and its description |
 | `gpu/instance.ritz` | the software instance, its one CPU physical device, and the logical device's reported identity |
 | `gpu/pipeline.ritz` | the fixed-function state a draw honors: R8G8B8A8 color, D32 depth, a less-than depth test and a 24-byte vertex |
 | `gpu/raster.ritz` | the CPU rasterizer: viewport transform, pixel-center coverage, depth test and flat face colors |
