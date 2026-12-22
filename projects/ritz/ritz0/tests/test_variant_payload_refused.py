@@ -106,6 +106,11 @@ LITERALS = {
     "second_field": (_P + "fn f(p: P) -> i32\n    match p\n        Two(a, 0) => a\n"
                      "        _ => 2\nfn main() -> i32\n    f(P.Two(1, 5))\n",
                      7, 16, "0", "Two"),
+    # A literal in a field the variant doesn't have is still a literal.
+    "surplus_field": (_opt("i32", "Some(a, 0)", "1"), 3, 17, "0", "Some"),
+    "on_a_bare_variant": (_P + "fn f(p: P) -> i32\n    match p\n        Z(0) => 1\n"
+                          "        _ => 2\nfn main() -> i32\n    f(P.Z)\n",
+                          7, 11, "0", "Z"),
     "qualified_arm": (_P + "fn f(p: P) -> i32\n    match p\n        P.One(0) => 1\n"
                       "        _ => 2\nfn main() -> i32\n    f(P.One(5))\n",
                       7, 15, "0", "One"),
@@ -401,20 +406,11 @@ def _ritz1(request, compiler, tmp_path, source):
     return proc, ll
 
 
-# name -> why ritz1's parse stops before this row's literal, so its refusal is
-# the plain parse error there (test_ritz1_cannot_parse_a_payload_that_tests).
-LITERAL_NOT_REACHED_ON_RITZ1 = {
-    "second_field": "its grammar takes one field in a variant, so it stops at the `,`",
-}
-
-
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", ["ritz0"] + RITZ1S)
 @pytest.mark.parametrize("name", sorted(REFUSED))
 def test_a_literal_payload_is_refused(request, tmp_path, compiler, name):
     """R76: one message at the literal, and no IR."""
-    if compiler != "ritz0" and name in LITERAL_NOT_REACHED_ON_RITZ1:
-        return
     source, line, col, _, _ = REFUSED[name]
     proc, ll = _compile(request, compiler, tmp_path, source)
     out = proc.stdout + proc.stderr
@@ -449,10 +445,10 @@ def test_ritz0_still_runs_a_payload_that_binds(tmp_path, name):
 
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", RITZ1S)
-@pytest.mark.parametrize("name", sorted({**TYPES, **{n: LITERALS[n] for n in LITERAL_NOT_REACHED_ON_RITZ1}}))
+@pytest.mark.parametrize("name", sorted(TYPES))
 def test_ritz1_cannot_parse_a_payload_that_tests(request, tmp_path, compiler, name):
     """Goes red when ritz1 learns one, which must then refuse it or compile it."""
-    proc, ll = _ritz1(request, compiler, tmp_path, {**LITERALS, **TYPES}[name][0])
+    proc, ll = _ritz1(request, compiler, tmp_path, TYPES[name][0])
     out = proc.stdout + proc.stderr
     assert proc.returncode != 0 and "failed to parse" in out, f"{compiler}, {name}:\n{out[-800:]}"
     assert not ll.exists(), f"{compiler} wrote IR for {name}"

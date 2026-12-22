@@ -1739,7 +1739,7 @@ count += 1            # OK (compound assignment)
 
 **Removed in RERITZ:** `let mut`. Mutability is spelled `var`:
 
-```ritz body expect-error="Expected IDENT, got MUT"
+```ritz body expect-error="unexpected 'mut'"
 let mut x = 5
 ```
 
@@ -2248,7 +2248,7 @@ fn main() -> i32
 **Removed in RERITZ:** the free-standing `fn Type.method(...)` declaration
 form. It is a parse error today:
 
-```ritz expect-error="Expected LPAREN, got DOT"
+```ritz expect-error="unexpected '.'"
 struct Point
     x: i32
     y: i32

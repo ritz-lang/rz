@@ -145,7 +145,7 @@ class TestNumericLiteralSuffixes:
         from lexer import tokenize
 
         tokens = tokenize("0u32")
-        assert len(tokens) == 2, tokens  # INT, EOF
+        assert len(tokens) == 3, tokens  # INT, NEWLINE, EOF
         assert tokens[0].value == 0
         assert tokens[0].suffix == "u32"
 
@@ -160,7 +160,7 @@ class TestNumericLiteralSuffixes:
         from lexer import tokenize
 
         tokens = tokenize("0x64u8")
-        assert len(tokens) == 2, tokens
+        assert len(tokens) == 3, tokens  # INT, NEWLINE, EOF
         assert tokens[0].value == 0x64
         assert tokens[0].suffix == "u8"
 

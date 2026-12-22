@@ -259,6 +259,25 @@ def test_unprintable_is_a_compile_error_in_both(tmp_path, case):
             assert re.search(rf"\.ritz:{line}:\d+: error: ", comp.stderr), comp.stderr
 
 
+NOT_ONE_EXPR = ("invalid interpolation expression: a `{...}` placeholder must hold "
+                "exactly one expression (write `{{` for a literal brace)")
+
+
+@pytest.mark.parametrize("case", ["bad_expr", "keyword", "empty"])
+def test_placeholder_not_one_expression_is_worded_alike(tmp_path, case):
+    """Both compilers say what a placeholder must hold, in the same words."""
+    program = (
+        "import ritzlib.strview\n\npub fn main() -> i32\n    "
+        + REJECT[case]
+        + "\n    return 0\n"
+    )
+    for compiler in ("ritz0", "ritz1_bootstrap"):
+        comp, _ = _compile(compiler, tmp_path, f"words_{case}", program)
+        out = comp.stdout + comp.stderr
+        assert re.search(rf"\.ritz:4:11: (error: )?{re.escape(NOT_ONE_EXPR)}$", out, re.MULTILINE), \
+            f"{compiler} ({case}):\n{out[-1500:]}"
+
+
 def test_cstring_braces_outside_print_stay_opaque(tmp_path):
     """The self-hosting guard from #1394: ritz1 emits inline-asm constraint
     strings like this one. Only print's lowering may look at braces."""

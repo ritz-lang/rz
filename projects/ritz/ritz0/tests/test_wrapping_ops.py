@@ -40,7 +40,7 @@ COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 @pytest.mark.unit
 def test_each_wrapping_operator_is_one_token():
-    got = [(t.type, t.value) for t in tokenize("+% -% *% +%= -%= *%=")][:-1]
+    got = [(t.type, t.value) for t in tokenize("+% -% *% +%= -%= *%=")][:-2]
     assert got == [
         (TokenType.PLUSPCT, "+%"), (TokenType.MINUSPCT, "-%"), (TokenType.STARPCT, "*%"),
         (TokenType.PLUSPCTEQ, "+%="), (TokenType.MINUSPCTEQ, "-%="), (TokenType.STARPCTEQ, "*%="),

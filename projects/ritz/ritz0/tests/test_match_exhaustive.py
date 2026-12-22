@@ -210,15 +210,6 @@ UNTYPED_BUT_COVERED = {
             "        None => 9\n", 3),
 }
 
-# ritz1 parses none of these; RITZ1_CANNOT_PARSE pins that.
-# (`value_call_argument`, `id(match n` ..., left with LARB R46a:
-# a block can't open inside `(`. Bound to a `let` first it is `value_let`.)
-REJECTED_RITZ0_ONLY = {
-    # `Some(0)` covers one value of `Some`, so it does not cover `Some`.
-    "literal_payload": (_OPT + "fn f(o: Option<i32>) -> i32\n    match o\n"
-                        "        Some(0) => 1\n        None => 2\n" + _MAIN, 3, 5, "Some"),
-}
-
 # name -> (source, exit code[, extra files]); None compiles without running,
 # because ritz1 compiles a module at a time and `pick` lives in another.
 ACCEPTED = {
@@ -322,8 +313,6 @@ ACCEPTED_RITZ0_ONLY = {
                           "fn f(w: W<i32>) -> i32\n    match w\n        A(x) => x\n"
                           "        Bb => 9\nfn main() -> i32\n    f(mk())\n", 7),
 }
-
-RITZ1_CANNOT_PARSE = ("literal_payload",)
 
 # --- Every arm must be reachable (LARB R13) ------------------------
 #
@@ -600,26 +589,9 @@ def test_an_untyped_scrutinee_never_takes_the_wrong_arm(request, tmp_path, compi
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(REJECTED_RITZ0_ONLY))
-def test_ritz0_only_shapes_that_miss(request, tmp_path, name):
-    _assert_rejected(request, "ritz0", tmp_path, name, REJECTED_RITZ0_ONLY[name])
-
-
-@pytest.mark.integration
 @pytest.mark.parametrize("name", sorted(ACCEPTED_RITZ0_ONLY))
 def test_ritz0_only_shapes_that_cover(request, tmp_path, name):
     _assert_runs(request, "ritz0", tmp_path, name, ACCEPTED_RITZ0_ONLY[name])
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("compiler", RITZ1S)
-@pytest.mark.parametrize("name", RITZ1_CANNOT_PARSE)
-def test_ritz1_still_cannot_parse_the_held_back_cases(request, tmp_path, compiler, name):
-    """Goes red when ritz1 learns a shape, so it joins the shared table."""
-    source = REJECTED_RITZ0_ONLY[name][0]
-    proc, _ = _compile(request, compiler, tmp_path, source, {})
-    out = proc.stdout + proc.stderr
-    assert proc.returncode != 0 and "failed to parse" in out, f"{compiler}, {name}:\n{out[-800:]}"
 
 
 @pytest.mark.integration
