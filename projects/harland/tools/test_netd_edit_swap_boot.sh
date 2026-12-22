@@ -1,7 +1,8 @@
 #!/bin/bash
-# Boot the developer image in mode=shell with sshd on and the /src/rz layer,
-# and take netd through the whole loop inside it (docs/NETD_LIVE_SWAP.md
-# section 7): on the serial console, edit NETD_VERSION in Buddhafinger,
+# Boot the developer image in mode=shell with sshd on and the storage disk's
+# copy of the monorepo (tools/work_tree.sh), and take netd through the whole
+# loop inside it (docs/NETD_LIVE_SWAP.md section 7): on the serial console,
+# edit NETD_VERSION in Buddhafinger,
 # `rz build --release` netd, sign it with the image's development key,
 # rehearse it and `svc swap netd --binary` it, while the host's OpenSSH
 # client holds a session on the guest's sshd that answers a `date` every
@@ -57,6 +58,9 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
+# shellcheck source=SCRIPTDIR/work_tree.sh
+. "$HARLAND_DIR/tools/work_tree.sh"
+work_tree_need_goliath2
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" "$INITRAMFS_BIN/svcd.elf" \
          "$INITRAMFS_BIN/svc.elf" "$INITRAMFS_BIN/pkgsign.elf" "$INITRAMFS_BIN/netd.elf" \
          "$INITRAMFS_BIN/sshd.elf" "$INITRAMFS_BIN/rzsh.elf" "$INITRAMFS_BIN/buddhafinger.elf" \
@@ -86,14 +90,15 @@ if [ "$src_rc" -ne 0 ]; then
     exit 1
 fi
 
-mkdir -p "$WORK/authd" "$WORK/home/$ACCOUNT/.ssh"
+mkdir -p "$WORK/authd" "$WORK/ssh-keys"
 printf '%s\n' "$ACCOUNT" | "$ADDUSER" --store "$WORK/authd" "$ACCOUNT" >/dev/null \
     || { echo "FAIL: adduser could not make the $ACCOUNT account"; exit 1; }
 ssh-keygen -q -t ed25519 -N "" -C edit-swap -f "$WORK/key" || setup_error "ssh-keygen failed"
-cp "$WORK/key.pub" "$WORK/home/$ACCOUNT/.ssh/authorized_keys"
+# init copies it into the account's home, which is on the storage disk.
+cp "$WORK/key.pub" "$WORK/ssh-keys/$ACCOUNT"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --file "$SHIM:/lib/ritz_start.o" --file "$LINK_SCRIPT:/lib/linker_pie.ld" \
-    --dev-keys "$WORK/keys" --dir "$WORK/authd:/etc/authd" --dir "$WORK/home:/home" \
+    --dev-keys "$WORK/keys" --dir "$WORK/authd:/etc/authd" --dir "$WORK/ssh-keys:/etc/sshd/authorized_keys" \
     --layer "$WORK/src/src.tar" --output "$WORK/initramfs.tar" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
 printf '%s\n' "-- mode=shell sshd=on services-log=console" > "$WORK/cmdline"
@@ -111,6 +116,9 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
         break
     fi
 done
+# kfs keeps /var and /home on virtio-blk device 1; device 0 is the ESP the
+# firmware boots.
+work_tree_disk "$WORK/src/src.tar" "$WORK/data.img" 1G || exit 1
 
 PORT=$(python3 -I -c 'import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -129,6 +137,8 @@ python3 "$SCRIPT_DIR/netd_edit_session.py" "$LOG" "$TIMEOUT" "$PORT" "$ACCOUNT" 
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
     -drive "file=$WORK/esp.img,format=raw,if=none,id=esp" \
     -device virtio-blk-pci,drive=esp,disable-legacy=on,bootindex=0 \
+    -drive "file=$WORK/data.img,format=raw,if=none,id=data" \
+    -device virtio-blk-pci,drive=data,disable-legacy=on \
     -device virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$PORT-:22"
 rc=$?

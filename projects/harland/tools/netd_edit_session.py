@@ -4,12 +4,12 @@
     netd_edit_session.py LOG TIMEOUT SSH_PORT ACCOUNT KEY -- QEMU_ARGV...
 
 test_netd_edit_swap_boot.sh boots the developer image in mode=shell with
-sshd on and /src/rz packed; the host reaches the guest's sshd at
+sshd on and the monorepo on its storage disk; the host reaches the guest's sshd at
 127.0.0.1:SSH_PORT. The serial console is the Indium terminal. On it the
 session:
 
   - reads /sys/net/version: the image's netd;
-  - changes NETD_VERSION in /src/rz with Buddhafinger, on its screen;
+  - changes NETD_VERSION in the monorepo with Buddhafinger, on its screen;
   - builds netd with `rz build --release`, signs it with the image's
     development key, and rehearses it on a copy of the live state;
   - swaps it in with `svc swap netd --binary`;
@@ -42,7 +42,8 @@ sys.path.insert(0, os.path.join(TOOLS, "..", "..", "buddhafinger", "tools"))
 from deckard_session import boot_and_check  # noqa: E402
 from harland_console import Editor, Phases, TimedConsole  # noqa: E402
 
-PACKAGE = "/src/rz/projects/harland/system"
+# tools/work_tree.sh puts the monorepo here: /src/rz is read-only.
+PACKAGE = "/home/harland/rz/projects/harland/system"
 SOURCE = f"{PACKAGE}/src/version.ritz"
 BUILT = f"{PACKAGE}/build/release/netd"
 SIGNER = "/etc/keys/dev-signer"
@@ -128,13 +129,18 @@ class SshTicks:
 
 
 def edit_version(con: TimedConsole, timeout: float, old: str, new: str) -> bool:
-    """Replace `old` with `new` in SOURCE on Buddhafinger's screen and `:wq`."""
+    """Replace `old` with `new` in SOURCE on Buddhafinger's screen, save and
+    quit. False when the screen does not show `new` or the save is refused."""
     editor = Editor(con, timeout)
     if not editor.start(SOURCE):
         return False
     editor.keys(f":%s/{re.escape(old)}/{new}/\r".encode())
     shown = any(new in row for row in editor.scr.text())
-    return editor.quit(b":wq\r") is not None and shown
+    message = editor.save()
+    saved = "written" in message and "not written" not in message
+    if not saved:
+        print(f"the editor says: {message}")
+    return editor.quit(b":q!\r") is not None and shown and saved
 
 
 def session(con: TimedConsole, run, verdict, timeout: float, ssh: list[str]) -> None:
@@ -158,8 +164,10 @@ def session(con: TimedConsole, run, verdict, timeout: float, ssh: list[str]) -> 
         if not ticks.answering(LOGIN_S):
             verdict(False, "the ssh session answers", ticks.output.decode(errors="replace"))
             return
-        verdict(edit_version(con, timeout, shipped, EDITED),
-                f"Buddhafinger changes the version to {EDITED} and saves it")
+        edited = edit_version(con, timeout, shipped, EDITED)
+        verdict(edited, f"Buddhafinger changes the version to {EDITED} and saves it")
+        if not edited:
+            return
         run(f"cat {SOURCE}", "the source on the guest holds the edited version",
             lambda ls: f'pub const NETD_VERSION: StrView = "{EDITED}"' in ls)
         began = time.monotonic()
