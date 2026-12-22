@@ -35,6 +35,11 @@ or staged.
                                   <test-dir> (/test); both are emptied first
   indium_build.py stage --build-only
                                   build, stage nothing
+  indium_build.py host PACKAGE BIN
+                                  build one hosted bin, a program the image's
+                                  recipe runs on this machine, at
+                                  PACKAGE/build/debug/BIN, with the compiler
+                                  `stage` builds PACKAGE with
 
   --no-build       stage what is already built; a package with nothing
                    built is skipped with a note instead of failing
@@ -314,42 +319,70 @@ class Stager:
             return shlex.split(cmd)
         return ["make", "-C", str(self.root / "projects" / "ritz"), PIN_MAKE_TARGET]
 
-    def build_all(self) -> int:
+    def pkgs_root(self) -> Path:
+        return Path(self.env.get("PKGS_ROOT", str(self.root / "projects")))
+
+    def begin(self, packages: tuple[Package, ...]) -> int:
+        """Start the build's clock, and bring ritz1 up to date when a pin of
+        `packages` applies."""
         self.env["RZ_TIMING_ORIGIN"] = str(phase.origin(self.env, time.monotonic_ns()))
-        compilers = [self.compiler_for(p)[0] for p in self.plan.packages]
-        if any(self.pin_applies(p) for p in self.plan.packages):
+        if any(self.pin_applies(p) for p in packages):
             self.say(f"=== Bringing {PIN_COMPILER} up to date ===")
             if subprocess.run(self.ritz1_make(), env=self.env).returncode != 0:
                 print(f"FAIL: {PIN_COMPILER} did not build", flush=True)
                 return EXIT_FAIL
+        return 0
+
+    def build_package(self, pkg: Package, select: list[str], log: list[str]) -> int:
+        """`rz build` the bins of `pkg` that the `select` options name; its
+        output is echoed and added to `log`."""
+        compiler = self.compiler_for(pkg)[0]
+        self.say(f"=== Building {pkg.name}{f' with {compiler}' if compiler else ''} ===")
         rz = self.env.get("RZ_CLI", str(self.root / "rz"))
+        cmd = ([rz, "build", pkg.name] + (["--compiler", compiler] if compiler else [])
+               + select)
+        proc = subprocess.Popen(cmd, env=self.env, stdout=subprocess.PIPE, text=True)
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            log.append(line.rstrip("\n"))
+        sys.stdout.flush()
+        rc = proc.wait()
+        if rc == EXIT_SETUP:
+            print(f"SETUP ERROR: build of {pkg.name}: a toolchain binary is missing",
+                  file=sys.stderr, flush=True)
+            return EXIT_SETUP
+        if rc != 0:
+            print(f"FAIL: build of {pkg.name} failed", flush=True)
+            return EXIT_FAIL
+        return 0
+
+    def build_all(self) -> int:
+        rc = self.begin(self.plan.packages)
+        if rc != 0:
+            return rc
         times: list[str] = []
         log: list[str] = []
-        for pkg, compiler in zip(self.plan.packages, compilers):
-            self.say(f"=== Building {pkg.name}{f' with {compiler}' if compiler else ''} ===")
+        for pkg in self.plan.packages:
             began = time.monotonic_ns()
-            cmd = ([rz, "build", pkg.name] + (["--compiler", compiler] if compiler else [])
-                   + ["--target-os", TARGET_OS])
-            proc = subprocess.Popen(cmd, env=self.env, stdout=subprocess.PIPE, text=True)
-            for line in proc.stdout:
-                sys.stdout.write(line)
-                log.append(line.rstrip("\n"))
-            sys.stdout.flush()
-            rc = proc.wait()
+            rc = self.build_package(pkg, ["--target-os", TARGET_OS], log)
             times.append(f"{pkg.name} {phase.seconds(time.monotonic_ns() - began)}")
-            if rc == EXIT_SETUP:
-                print(f"SETUP ERROR: build of {pkg.name}: a toolchain binary is missing",
-                      file=sys.stderr, flush=True)
-                return EXIT_SETUP
             if rc != 0:
-                print(f"FAIL: build of {pkg.name} failed", flush=True)
-                return EXIT_FAIL
+                return rc
         for line in phase.summary("initramfs", times, log):
             print(line)
         return 0
 
+    def build_host(self, pkg: Package, bin_name: str) -> int:
+        rc = self.begin((pkg,)) or self.build_package(pkg, ["--bin", bin_name], [])
+        if rc != 0:
+            return rc
+        if not (self.pkgs_root() / pkg.name / "build" / "debug" / bin_name).is_file():
+            print(f"FAIL: {pkg.name} built no {bin_name}")
+            return EXIT_FAIL
+        return 0
+
     def stage_all(self, out: dict[str, Path]) -> int:
-        pkgs_root = Path(self.env.get("PKGS_ROOT", str(self.root / "projects")))
+        pkgs_root = self.pkgs_root()
         pins = {p.name: self.compiler_for(p)[1] for p in self.plan.packages}
         rc = 0
         for unit in self.plan.units:
@@ -396,7 +429,7 @@ def stage_one(src: Path, dest: Path, want: str) -> bool:
 
 USAGE = ("usage: indium_build.py plan [--json] | packages | "
          "stage [--no-build] [--check-compiler NAME] <bin-dir> <test-dir> | "
-         "stage --build-only | release check | release pack ...")
+         "stage --build-only | host PACKAGE BIN | release check | release pack ...")
 
 
 def usage() -> int:
@@ -437,6 +470,17 @@ def cmd_stage(plan: Plan, root: Path, args: list[str]) -> int:
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir(parents=True)
     return stager.stage_all({BIN_DIR: dirs[0], TEST_DIR: dirs[1]})
+
+
+def cmd_host(plan: Plan, root: Path, args: list[str]) -> int:
+    if len(args) != 2 or any(a.startswith("-") for a in args):
+        return usage()
+    name, bin_name = args
+    pkg = next((p for p in plan.packages if p.name == name), None)
+    if pkg is None:
+        print(f"FAIL: {name} is not a package of the Indium plan", file=sys.stderr)
+        return EXIT_FAIL
+    return Stager(plan, root, dict(os.environ), build=True, check="").build_host(pkg, bin_name)
 
 
 # --- the release -------------------------------------------------------------
@@ -736,6 +780,8 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "stage":
         return cmd_stage(plan, root, rest)
+    if cmd == "host":
+        return cmd_host(plan, root, rest)
     return usage()
 
 

@@ -638,8 +638,9 @@ SSH_PUBKEY ?= $(firstword $(wildcard $(HOME)/.ssh/id_ed25519.pub))
 SSH_SEED = $(BUILD_DIR)/ssh-seed
 SSH_SEED_STAMP = $(SSH_SEED).stamp
 SSH_SEED_FLAG = $(SSH_SEED).flag
-# authd's hosted adduser, built by `./rz build authd`; without it NET=bridge
-# names the dependency. SSH_ADDUSER overrides the path.
+# authd's hosted adduser. The split session's image builds it; otherwise
+# `./rz build authd` does, and NET=bridge without it names the dependency.
+# SSH_ADDUSER overrides the path.
 SSH_ADDUSER ?= $(REPO_ROOT)/projects/authd/build/debug/adduser
 SSH_SEED_FILES = $(if $(filter bridge,$(NET)),--dir $(SSH_SEED)/authd:/etc/authd --dir $(SSH_SEED)/keys:/etc/sshd/authorized_keys)
 
@@ -651,8 +652,9 @@ $(DESKTOP_AUTH)/accounts: | $(SSH_ADDUSER)
 	mkdir -p $(@D)
 	printf '%s\n' "$(SSH_USER_PASSWORD)" | "$(SSH_ADDUSER)" --store $(@D) --power $(SSH_USER) >/dev/null
 
-$(SSH_ADDUSER): ../authd/lib/cli.ritz ../authd/src/tool.ritz
-	../../rz build authd --compiler $(COMPILER)
+# After the stage, which builds authd's Harland bins in the same build/debug.
+$(SSH_ADDUSER): ../authd/lib/cli.ritz ../authd/src/tool.ritz | initramfs-bin
+	COMPILER=$(COMPILER) python3 ./tools/indium_build.py host authd adduser
 endif
 
 $(INDIUM_TAR): $(IMAGE_INPUTS) $(IMGVIEW_GATE_FIXTURES) $(SSH_SEED_STAMP)

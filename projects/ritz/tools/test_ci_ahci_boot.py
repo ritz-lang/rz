@@ -32,6 +32,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import ci_local  # noqa: E402
+from case_table import assert_rows  # noqa: E402
 
 REPO = ci_local.REPO_ROOT
 AHCI_SCRIPT = "projects/harland/tools/test_ahci_boot.sh"
@@ -88,6 +89,8 @@ DATA_LINE = (
     "512-byte sectors, write cache\n"
 )
 SUMMARY = "[ahci] 00:1f.2: 2 disks\n"
+# kernel/src/fs/g2.ritz finish_mount: what opening the pool read.
+MOUNT_READ = "[g2] Pool opened after reading 1284 KiB\n"
 
 # A stand-in for goliath2 with the two commands the boot runs, on a "pool"
 # that is the 4 KiB block at the end of the label gap, "STUBPOOL\n" and then
@@ -123,6 +126,7 @@ def _persist_serial(boot: int) -> str:
         lines += ROOT_LINE + DATA_LINE + SUMMARY
         lines += f"[ahci] 00:1f.2 port 1: LBA 1-200 fnv1a={fnv}\n"
         lines += "[initramfs] Loaded 4 files\n"
+    lines += MOUNT_READ
     lines += f"  [OK] Persistent storage (goliath image: boot {boot}, 1 blobs)\n"
     lines += _msi_lines(boot)
     lines += "ALL TESTS PASSED\n"
@@ -191,6 +195,7 @@ def tree(tmp_path):
     (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
     shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
+    shutil.copy(REPO / "projects/harland/tools/qemu_epoll.sh", tools / "qemu_epoll.sh")
     shutil.copy(REPO / "projects/harland/tools/pattern_disk.sh", tools / "pattern_disk.sh")
     goliath2 = root / "projects/goliath/build/debug/goliath2"
     goliath2.parent.mkdir(parents=True)
@@ -324,6 +329,21 @@ def test_intremap_boot_without_an_irte_fails(tree):
     })
     assert r.returncode == 1, r.stdout + r.stderr
     assert "FAIL: no 'MSI on, vector V, IRTE h' line on the intremap boot" in r.stdout
+
+
+@pytest.mark.integration
+def test_second_boot_without_a_mount_read_count_fails(tree):
+    def check(line):
+        r = _run(tree, _persist_serial(1), env_extra={
+            "FAKE_SERIAL2": _persist_serial(2).replace(MOUNT_READ, line),
+            "FAKE_PERSIST": "1",
+        })
+        assert r.returncode == 1, r.stdout + r.stderr
+        fails = [ln for ln in r.stdout.splitlines() if ln.startswith("FAIL")]
+        assert fails == ["FAIL: missing Goliath mount read count on second boot"]
+
+    assert_rows(check, [("absent", ("",)),
+                        ("zero", (MOUNT_READ.replace("1284", "0"),))])
 
 
 @pytest.mark.integration
