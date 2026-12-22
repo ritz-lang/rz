@@ -2,7 +2,10 @@
 # USER, STATE, CPU, MEM, I/O, NET and COMMAND, each in its own column. A started CPU is a bar of its
 # last interval; memory is whole megabytes. The network block sits under
 # the table, or beside it when the screen is wide, and breaks only between
-# fields.
+# fields. A source that could not be read is named as unavailable, never
+# drawn as an empty gauge or table.
+import ritzlib.net_addr { Ipv4Addr }
+import ritzlib.option { Option }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
@@ -56,7 +59,9 @@ pub fn render_console(view: @ConsoleView, size: Size) -> Frame
         if row >= body
             break
         draw_cpu(@&frame, row, left_stop, @view.cpus[i])
-    let natural = 2 + view.cpus.len()
+    if view.cpus.len() == 0 and body > 2
+        frame.put_text(2, 0, "CPU unavailable", left_stop, pen(C_DIM))
+    let natural = 2 + cpu_rows(view)
     if wide
         let right = split + 1
         let width = if edge > right then edge - right else 0
@@ -77,6 +82,10 @@ pub fn render_console(view: @ConsoleView, size: Size) -> Frame
         if net_at < body
             draw_network(@&frame, view, 0, net_at, edge, body)
     frame
+
+# Rows the CPU block takes: one per CPU, or the line that says there are none.
+fn cpu_rows(view: @ConsoleView) -> i64
+    if view.cpus.len() == 0 then 1 else view.cpus.len()
 
 # Where the process table ends on a screen `cols` wide: the left half when
 # the network block sits beside it.
@@ -111,17 +120,16 @@ fn stacked_at(header: i64, body: i64, net_rows: i64) -> i64
 fn network_height(view: @ConsoleView, width: i64) -> i64
     if width <= 0
         return 0
-    1 + link_height(@view.link, width) + ifaces_height(view, width)
+    1 + link_height(view, width) + ifaces_height(view, width)
 
-fn link_height(link: @LinkState, width: i64) -> i64
-    match link.lease
+fn link_height(view: @ConsoleView, width: i64) -> i64
+    match view.link
         None => 1
-        Some(addr) =>
-            let state = if link.up then "link up" else "link down"
+        Some(link) =>
+            let state = link_label(link.up)
             let mtu = mtu_label(link.mtu)
-            let text = addr.to_string()
-            let lens: [3]i64 = [state.len, mtu.len(), text.len()]
-            flow_rows(width, @lens)
+            let lease = lease_label(link.lease)
+            flow_rows(width, [state.len, mtu.len(), lease.len()])
 
 fn ifaces_height(view: @ConsoleView, width: i64) -> i64
     match view.net
@@ -197,6 +205,9 @@ impl Cursor
         self.col = at.next_col
 
 fn draw_console_memory(frame: @&Frame, row: i64, stop: i64, used: i64, total: i64)
+    if total == 0
+        frame.put_text(row, 0, "mem unavailable", stop, pen(C_DIM))
+        return
     let used_mb = whole_mb(used)
     let total_mb = whole_mb(total)
     var text = string_new()
@@ -230,6 +241,9 @@ fn draw_cpu(frame: @&Frame, row: i64, stop: i64, cpu: @CpuState)
 
 fn draw_procs(frame: @&Frame, view: @ConsoleView, stop: i64, header: i64, stop_row: i64)
     if header >= stop_row
+        return
+    if view.procs.len() == 0
+        frame.put_text(header, 0, "processes unavailable", stop, pen(C_DIM))
         return
     let cols = proc_columns(@view.procs, stop)
     put_right(frame, header, cols.pid_digits, "PID", bold_pen(C_HEAD))
@@ -275,32 +289,33 @@ fn draw_network(frame: @&Frame, view: @ConsoleView, left: i64, row: i64, stop: i
     if row >= stop_row or stop <= left
         return
     frame.put_text(row, left, "network", stop, bold_pen(C_TITLE))
-    let after_link = draw_link_flow(frame, @view.link, row + 1, left, stop, stop_row)
+    let after_link = draw_link_flow(frame, view, row + 1, left, stop, stop_row)
     draw_ifaces(frame, view, after_link, left, stop, stop_row)
 
 fn draw_link_flow(
-    frame: @&Frame, link: @LinkState, row: i64, left: i64, stop: i64, stop_row: i64
+    frame: @&Frame, view: @ConsoleView, row: i64, left: i64, stop: i64, stop_row: i64
 ) -> i64
     if row >= stop_row
         return row
     var cur = Cursor { row: row, col: left }
-    match link.lease
-        None => cur.lay(frame, left, stop, stop_row, "not up", pen(C_HIGH))
-        Some(addr) =>
-            let state = if link.up then "link up" else "link down"
+    match view.link
+        None => cur.lay(frame, left, stop, stop_row, "link unknown", pen(C_DIM))
+        Some(link) =>
             let mtu = mtu_label(link.mtu)
-            let text = addr.to_string()
-            let ink = bold_pen(C_MEM)
-            cur.lay(frame, left, stop, stop_row, state, ink)
+            let lease = lease_label(link.lease)
+            let lease_color = match link.lease
+                Some(_) => C_ADDR
+                None => C_HIGH
+            cur.lay(frame, left, stop, stop_row, link_label(link.up), bold_pen(C_MEM))
             cur.lay(frame, left, stop, stop_row, mtu.as_view(), pen(C_DIM))
-            cur.lay(frame, left, stop, stop_row, text.as_view(), pen(C_ADDR))
+            cur.lay(frame, left, stop, stop_row, lease.as_view(), pen(lease_color))
     cur.row + 1
 
 fn draw_ifaces(frame: @&Frame, view: @ConsoleView, row: i64, left: i64, stop: i64, stop_row: i64)
     if row >= stop_row
         return
     match view.net
-        None => frame.put_text(row, left, "no network", stop, pen(C_HIGH))
+        None => frame.put_text(row, left, "traffic unavailable", stop, pen(C_DIM))
         Some(rows) =>
             if rows.len() == 0
                 frame.put_text(row, left, "no interfaces", stop, pen(C_DIM))
@@ -326,6 +341,14 @@ fn draw_iface(frame: @&Frame, net: @NetRow, row: i64, left: i64, stop: i64, stop
     cur.lay(frame, left, stop, stop_row, rx.as_view(), pen(C_LOW))
     cur.lay(frame, left, stop, stop_row, tx.as_view(), pen(C_TX))
     cur.row + 1
+
+fn link_label(up: bool) -> StrView
+    if up then "link up" else "link down"
+
+fn lease_label(lease: Option<Ipv4Addr>) -> String
+    match lease
+        Some(addr) => addr.to_string()
+        None => string_from("no IPv4 lease")
 
 fn mtu_label(mtu: i64) -> String
     var text = string_new()
