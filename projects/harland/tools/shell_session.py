@@ -916,8 +916,8 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     entries = _entries(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
     # resolvd's /sys/net/dns is a mount nested in netd's: it is
     # listed once resolvd is up, and the resolvd boot checks it.
-    fails += _ok(entries - {"dns"} == {"eth0", "arp", "ndp", "sockets", "tcp", "procs", "links"},
-                 "`ls -1 /sys/net` lists eth0, arp, ndp, sockets, tcp, procs and links", out)
+    fails += _ok(entries - {"dns"} == {"eth0", "arp", "ndp", "sockets", "tcp", "procs", "links", "version"},
+                 "`ls -1 /sys/net` lists eth0, arp, ndp, sockets, tcp, procs, links and version", out)
     # links is every interface's counters in one read: "name rx_bytes
     # rx_packets tx_bytes tx_packets drops", one line per interface.
     con.type_line("cat /sys/net/links")

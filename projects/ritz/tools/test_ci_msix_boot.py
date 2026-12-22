@@ -196,7 +196,7 @@ def run(cmd):
     if argv == ["ip", "-4", "neigh"]:
         return ["10.0.2.2 dev eth0 lladdr 52:55:0a:00:02:02 REACHABLE"], 0
     if argv == ["ls", "-1", "/sys/net"]:
-        return ["arp", "eth0", "links", "ndp", "procs", "sockets", "tcp"], 0
+        return ["arp", "eth0", "links", "ndp", "procs", "sockets", "tcp", "version"], 0
     if argv == ["cat", "/sys/net/links"]:
         return ["eth0 1680 14 1024 12 0"], 0
     if argv == ["ls", "-1", "/sys"]:

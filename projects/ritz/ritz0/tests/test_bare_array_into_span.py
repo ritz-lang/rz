@@ -14,10 +14,10 @@ the same `line:col: message`, whatever the element type.
 
 import pytest
 
-from array_rules import ELEMENT_MISMATCH, LITERAL_SPAN_ESCAPES
+from array_rules import ELEMENT_MISMATCH, LITERAL_SPAN_ESCAPES, VEC_ELEMENT_MISMATCH
 from ref_rules import REF_TO_OTHER_TYPE, VALUE_INTO_SHARED_REF, lent_temp_escapes
 from test_ref_into_value import COMPILERS, _main
-from test_table_rows import assert_refusals, assert_runs
+from test_table_rows import Row, Run, assert_refusals, assert_ritzlib_rows, assert_runs
 
 pytestmark = pytest.mark.integration
 
@@ -41,6 +41,7 @@ var ONE: P = P { x: 1 }
 var TWO: P = P { x: 2 }
 var OTHER: Q = Q { x: 3 }
 var TEXT: StrView = "a"
+var BYTES: [2]u8 = [1, 2]
 
 """
 
@@ -196,6 +197,14 @@ WITH_SPAN_READ_BACK = {
     "struct-pointer": READ_BACK["struct-pointer"],
     "enum": READ_BACK["enum"],
     "text-as-bytes": ('fn seen(xs: Span<Span<u8>>) -> i64\n    xs[1].len\n\nfn f() -> i64\n    seen(["a", "bcd"])\n', 3),
+    "arrays-as-spans": ("fn seen(xs: Span<Span<i64>>) -> i64\n    xs[0][0] * 10 + xs[1].len\n\nfn f() -> i64\n"
+                        "    let a: [2]i64 = [4, 5]\n    let b: [3]i64 = [6, 7, 8]\n    seen([@a, @b])\n", 43),
+    "arrays-as-spans-let": ("fn f() -> i64\n    let a: [2]i64 = [4, 5]\n    let b: [3]i64 = [6, 7, 8]\n"
+                            "    let xs: []Span<i64> = [@a, @b]\n"
+                            "    let first: Span<i64> = xs[0]\n    first[0] * 10 + xs[1].len\n", 43),
+    "text-arrays-as-spans-let": ('fn f() -> i64\n    let a: []StrView = ["ab", "c"]\n    let b: []StrView = ["d"]\n'
+                                 "    let xs: []Span<StrView> = [@a, @b]\n"
+                                 "    let first: Span<StrView> = xs[0]\n    first[0].len * 10 + xs[1].len\n", 21),
     "narrow-integer": ("fn seen(xs: [u8]) -> i64\n    xs[1] as i64\n\nfn f() -> i64\n    seen([1, 2])\n", 2),
     "enum-drops-once": (DROPS + "fn seen(xs: [Slot]) -> i64\n    xs.len\n\n"
                         "fn f() -> i64\n    let n: i64 = seen([Slot.Free, Slot.Full(Held { n: 30 })])\n    n + DROPPED\n", 32),
@@ -231,6 +240,7 @@ WRONG = {
     "integer-text": ("i32", '[^"a", 2]', "a string literal does not fit in `i32`"),
     "pointer-text": ("*u8", '[^"a", @BYTE]', TEXT_INTO_POINTER),
     "pointer-strview": ("*u8", "[^TEXT, @BYTE]", STRVIEW_INTO_POINTER),
+    "span-other-array": ("Span<i64>", "[^@BYTES, @BYTES]", ELEMENT_MISMATCH),
     "option-integer": ("Option<i64>", "[^1, 2]", _not_element(0)),
     "option-enum": ("Option<i64>", "[^Step.Stay, Step.Stay]", _not_element(0)),
 }
@@ -310,6 +320,28 @@ def test_a_fill_of_none_or_an_untyped_empty_literal_is_refused(tmp_path, compile
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_lent_literals_elements_are_the_slots(tmp_path, compiler):
     assert_runs(compiler, tmp_path, _read_back_rows())
+
+
+# A borrowed Vec is a `Span` of its elements as an element too (§13).
+VECS = """\
+import ritzlib.span
+import ritzlib.gvec { Vec, vec_new }
+
+fn f() -> i64
+    var v: Vec<%s> = vec_new<%s>()
+    v.push(4)
+    v.push(5)
+    let xs: []Span<i64> = [^@v]
+    xs[0].len
+"""
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_borrowed_vec_is_a_span_element(tmp_path, compiler, ritz1_bin):
+    fits = _main(VECS.replace("^", "") % ("i64", "i64"), "    f() as i32\n")
+    assert_ritzlib_rows(compiler, [Row("vec_as_span", (compiler,), Run(fits, 2))], ritz1_bin, tmp_path)
+    other = _main(VECS % ("u8", "u8"), "    f() as i32\n")
+    assert_refusals(compiler, tmp_path, {"vec_of_another_element": (other, VEC_ELEMENT_MISMATCH)})
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
