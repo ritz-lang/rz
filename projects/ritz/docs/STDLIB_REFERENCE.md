@@ -856,6 +856,9 @@ over `sys_mmap` / `sys_munmap` (which return `-errno` in a pointer and an
 | `mmap_anon_shared` | `fn(len: i64) -> Result<Span<u8>, Errno>` | `len` zeroed, read-write bytes shared with processes forked after the call (a child's store is the parent's); `Err(Inval)` for `len <= 0` |
 | `munmap` | `fn(m: Span<u8>) -> Result<(), Errno>` | Unmap what an `mmap_*` returned; `Err(Inval)` for an unaligned start |
 | `map_anon_shared` | `fn(len: i64) -> Result<SharedMapping, Errno>` | `mmap_anon_shared`'s bytes, owned: unmapped when the `SharedMapping` is dropped (after a fork, each process drops its own view); the same errors |
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
 | `m.bytes()` | `fn() -> Span<u8>` | The `SharedMapping`'s bytes, a view that must not outlive it |
 
 #### file_mapping
