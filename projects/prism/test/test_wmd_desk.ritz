@@ -4,8 +4,10 @@
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 
-import api.display_protocol { ClientMessage, SurfaceAssign, SurfacePlace }
+import api.display_protocol { BorderDrag, ClientMessage, SurfaceAssign, SurfacePlace }
 import input.chords { ChordAction }
+import protocol.event { KeyCode }
+import types.border { TileBorder }
 import types.hints { SizeHints }
 import types.rect { Rect, Size }
 import wm.layout { Preset }
@@ -287,7 +289,7 @@ fn test_a_fixed_size_toplevel_floats_centred() -> i32
     0
 
 [[test]]
-fn test_the_launcher_resize_and_quit_chords_are_not_the_desks() -> i32
+fn test_the_launcher_and_quit_chords_are_not_the_desks() -> i32
     var d: Desk = desk()
     match d.chord(ChordAction.ToggleLauncher)
         Chorded.Ignored => pass
@@ -338,3 +340,232 @@ fn test_a_resized_screen_retiles_the_shown_panes() -> i32
     assert rect(@out, 1).height <= 600, "and the new height"
     assert out.focused == 2, "the focus stays"
     0
+
+# --- resize mode and border drags ---------------------------------------------
+
+# What the Desk asks of prismd's input after an event.
+struct Input
+    keys: Option<bool>              # the GrabKeys sent, if one was
+    borders: Option<Vec<TileBorder>>
+
+[[test_helper]]
+fn input(d: @&Desk) -> Input
+    var left: Vec<ClientMessage> = d.input_changes()
+    var out: Input = Input { keys: None, borders: None }
+    while left.len() > 0
+        match left.remove(0)
+            ClientMessage.GrabKeys(on) => out.keys = Some(on)
+            ClientMessage.SetBorders(borders) => out.borders = Some(borders)
+            _ =>
+                assert false, "only the grab and the borders"
+    out
+
+# The borders the Desk names now; the test fails when it names none.
+[[test_helper]]
+fn named(d: @&Desk) -> Vec<TileBorder>
+    match input(d).borders
+        Some(borders) => borders
+        None =>
+            assert false, "the borders changed"
+            vec_new<TileBorder>()
+
+fn marks(borders: @Vec<TileBorder>) -> i64
+    var n: i64 = 0
+    for border in borders
+        if border.mark.is_some()
+            n += 1
+    n
+
+# `1 | (2 over 3)`, pane 3 focused, as Alt+Enter and Alt+Shift+Enter make it.
+[[test_helper]]
+fn column_and_stack() -> Desk
+    var d: Desk = desk()
+    let _one = map(@&d, 1)
+    let _beside = d.chord(ChordAction.NewTerminal)
+    let _two = map(@&d, 2)
+    let _below = d.chord(ChordAction.NewTerminalBelow)
+    let _three = map(@&d, 3)
+    let _told = d.input_changes()
+    d
+
+fn drag(d: @&Desk, x: i32, y: i32, held: bool) -> Sent
+    let at: BorderDrag = BorderDrag { x: x, y: y, held: held }
+    drain(d.dragged(@at))
+
+[[test]]
+fn test_a_split_takes_half_of_the_selected_tile_only() -> i32
+    var d: Desk = desk()
+    let _one = map(@&d, 1)
+    let _two = map(@&d, 2)
+    let _select_first = sent(@&d, ChordAction.NextPane)
+    let _below = d.chord(ChordAction.NewTerminalBelow)
+    let out: Sent = map(@&d, 3)
+    assert rect(@out, 3).x == rect(@out, 1).x, "the new pane is under the selected one"
+    assert rect(@out, 3).y > rect(@out, 1).y, "below it"
+    assert rect(@out, 2).height == SCREEN_H, "the other column keeps its height"
+    0
+
+[[test]]
+fn test_alt_v_grabs_the_keys_and_marks_the_selected_border() -> i32
+    var d: Desk = column_and_stack()
+    let entered: Sent = sent(@&d, ChordAction.ResizeMode)
+    assert entered.kinds.len() == 0, "no pane moves"
+    assert d.is_resizing(), "resize mode is on"
+    let on: Input = input(@&d)
+    assert on.keys.unwrap_or(false), "the keys come to the WM"
+    match on.borders
+        Some(borders) =>
+            assert borders.len() == 2, "both borders are named"
+            assert borders.get(1).mark.is_some(), "the one above pane 3 is marked"
+            assert marks(@borders) == 1, "and no other"
+        None =>
+            assert false, "the borders, one marked"
+    assert d.input_changes().len() == 0, "nothing more to say until it changes"
+    let _next = sent(@&d, ChordAction.ResizeMode)
+    let again: Vec<TileBorder> = named(@&d)
+    assert again.get(0).mark.is_some() and marks(@again) == 1, "Alt+V again: the left border"
+    0
+
+[[test]]
+fn test_alt_v_with_one_pane_grabs_nothing() -> i32
+    var d: Desk = desk()
+    let _one = map(@&d, 1)
+    let _told = d.input_changes()
+    let _tried = sent(@&d, ChordAction.ResizeMode)
+    assert not d.is_resizing(), "a lone pane has no border"
+    assert d.input_changes().len() == 0, "no grab"
+    0
+
+[[test]]
+fn test_an_arrow_moves_the_selected_border_and_places_only_its_tiles() -> i32
+    var d: Desk = column_and_stack()
+    let before: Rect = rect(@drain(d.resized(Rect.full(SCREEN_W, SCREEN_H))), 3)
+    let _mode = sent(@&d, ChordAction.ResizeMode)
+    let down: Sent = drain(d.key(KeyCode.Down, false))
+    assert down.count(Kind.Place) == 2, "the two tiles it divides"
+    assert down.kinds.len() == 2, "and nothing else: no focus, no assign"
+    let step: i32 = rect(@down, 3).y - before.y
+    assert step > 0, "Down moves it down"
+    let far: Sent = drain(d.key(KeyCode.Down, true))
+    let shifted: i32 = rect(@far, 3).y - rect(@down, 3).y
+    assert shifted >= 4 * step - 1 and shifted <= 4 * step + 1, "Shift moves it four steps"
+    let up: Sent = drain(d.key(KeyCode.Up, true))
+    assert rect(@up, 3).y < rect(@far, 3).y, "Up moves it back"
+    assert d.key(KeyCode.Left, false).len() == 0, "an arrow along it moves nothing"
+    assert d.key(KeyCode.A, false).len() == 0, "any other key is swallowed"
+    assert d.is_resizing(), "and leaves the mode on"
+    0
+
+[[test]]
+fn test_an_alt_arrow_in_resize_mode_moves_the_border_and_not_the_focus() -> i32
+    var d: Desk = column_and_stack()
+    let _mode = sent(@&d, ChordAction.ResizeMode)
+    let down: Sent = sent(@&d, ChordAction.SelectDown)
+    assert down.kinds.len() == 2, "the two tiles the border divides, and no focus"
+    let far: Sent = sent(@&d, ChordAction.SwapDown)
+    assert far.kinds.len() == 2, "with Shift too: no swap"
+    assert rect(@far, 3).y > rect(@down, 3).y, "further down"
+    let along: Sent = sent(@&d, ChordAction.SelectLeft)
+    assert along.kinds.len() == 0, "an arrow along the border does nothing"
+    assert d.is_resizing(), "the mode stays on"
+    let _leave = d.key(KeyCode.Escape, false)
+    assert sent(@&d, ChordAction.SelectUp).focused == 2, "after it, Alt+Up selects the pane above"
+    0
+
+[[test]]
+fn test_escape_and_enter_leave_resize_mode() -> i32
+    let keys: [2]KeyCode = [KeyCode.Escape, KeyCode.Enter]
+    for key in keys
+        var d: Desk = column_and_stack()
+        let _mode = sent(@&d, ChordAction.ResizeMode)
+        let _on = d.input_changes()
+        let _left = d.key(key, false)
+        assert not d.is_resizing(), "the mode is off"
+        let off: Input = input(@&d)
+        assert not off.keys.unwrap_or(true), "the keys go back to the panes"
+        match off.borders
+            Some(borders) =>
+                assert marks(@borders) == 0, "no border is marked"
+            None =>
+                assert false, "the unmarked borders"
+        assert d.key(KeyCode.Down, false).len() == 0, "an arrow moves nothing now"
+    0
+
+[[test]]
+fn test_any_other_chord_leaves_resize_mode() -> i32
+    let chords: [5]ChordAction = [
+        ChordAction.NewTerminal, ChordAction.NextPane, ChordAction.Desktop1,
+        ChordAction.ToggleLauncher, ChordAction.Quit,
+    ]
+    for chord in chords
+        var d: Desk = column_and_stack()
+        let _mode = sent(@&d, ChordAction.ResizeMode)
+        let _other = d.chord(chord)
+        assert not d.is_resizing(), "the chord left the mode"
+    0
+
+[[test]]
+fn test_a_drag_moves_its_border_with_the_pointer_and_keeps_the_focus() -> i32
+    var d: Desk = column_and_stack()
+    let gap: Rect = gap_of(@&d, 0)
+    let x: i32 = gap.x + 3
+    assert drag(@&d, x, 200, true).kinds.len() == 0, "the press moves nothing"
+    assert d.is_dragging(), "and holds the border"
+    let moved: Sent = drag(@&d, x + 100, 300, true)
+    assert rect(@moved, 2).x == gap.right() + 100, "the right column starts 100 pixels on"
+    assert rect(@moved, 1).width as i32 == gap.x + 100, "the left one is that much wider"
+    assert moved.count(Kind.Focus) == 0, "the drag moves no focus"
+    let _up = drag(@&d, x + 100, 300, false)
+    assert not d.is_dragging(), "the release lets go"
+    assert drag(@&d, x + 100, 300, false).kinds.len() == 0, "and later samples move nothing"
+    0
+
+[[test]]
+fn test_a_drag_undoes_an_arrows_resize() -> i32
+    var d: Desk = column_and_stack()
+    let was: Rect = gap_of(@&d, 1)
+    let _mode = d.chord(ChordAction.ResizeMode)
+    let down: Sent = drain(d.key(KeyCode.Down, false))
+    let by: i32 = rect(@down, 3).y - was.bottom()
+    assert by > 0, "Down moves the border below pane 2"
+    let _leave = d.key(KeyCode.Escape, false)
+    let y: i32 = was.y + by + 4
+    let _press = drag(@&d, was.x + 100, y, true)
+    let first: Sent = drag(@&d, was.x + 100, y - 2, true)
+    assert rect(@first, 3).y == was.bottom() + by - 2, "the border follows two pixels"
+    let last: Sent = drag(@&d, was.x + 100, y - by, true)
+    assert rect(@last, 2).height as i32 == was.y, "and the rest of the way back"
+    0
+
+[[test]]
+fn test_a_drag_that_missed_its_border_never_picks_one_up() -> i32
+    var d: Desk = column_and_stack()
+    let gap: Rect = gap_of(@&d, 0)
+    let _press = drag(@&d, 100, 100, true)
+    let _onto = drag(@&d, gap.x + 3, 100, true)
+    assert drag(@&d, gap.x + 90, 100, true).kinds.len() == 0, "crossing one grips nothing"
+    0
+
+[[test]]
+fn test_a_pressed_pane_is_the_selected_one() -> i32
+    var d: Desk = column_and_stack()
+    assert d.pressed(APP, 1), "a pane of the shown desktop"
+    match d.focused()
+        Some(f) =>
+            assert f.surface == 1, "is selected"
+        None =>
+            assert false, "a focused pane"
+    assert d.pressed(APP, 1), "pressed again it stays so"
+    assert not d.pressed(APP, 9), "a surface that is no pane selects nothing"
+    let _away = sent(@&d, ChordAction.Desktop2)
+    assert not d.pressed(APP, 1), "nor does a pane of a desktop not shown"
+    0
+
+# The gap of the Desk's border `i`.
+[[test_helper]]
+fn gap_of(d: @&Desk, i: i64) -> Rect
+    let _mode = d.chord(ChordAction.ResizeMode)
+    let borders: Vec<TileBorder> = named(d)
+    let _out = d.key(KeyCode.Escape, false)
+    let _told = d.input_changes()
+    borders.get(i).gap

@@ -10,6 +10,9 @@
 # Alt+Enter and Alt+Shift+Enter ask the session for a terminal, the other
 # chords cycle the layout, move the focus and the panes, and switch desktops,
 # each answered with the Assign, Place and FocusSurface messages that show it.
+# Alt+V puts the Desk in resize mode, for which prismd sends the WM every key,
+# and the pointer drags a border between tiles; of the drag samples one turn
+# brings only the last moves the border, so the terminals redraw once for them.
 # Any other toplevel that sets a fixed size hint is floated at that size and
 # framed (wmd/frames): a title strip, an Iris app on a surface of the WM's
 # own, sits directly above it, the two centred as one column, and prismd
@@ -40,7 +43,7 @@ import ritzlib.time { duration_ms }
 
 import api.display_client { DisplayClient, SurfaceSpec }
 import api.display_protocol {
-    ClientMessage, CreateBuffer, GrabChord, Key, MAX_CONTROL_MESSAGE, MOD_ALT,
+    BorderDrag, ClientMessage, CreateBuffer, GrabChord, Key, MAX_CONTROL_MESSAGE, MOD_ALT,
     PROTOCOL_VERSION, Pointer, Role, ServerMessage, SurfaceAssign, SurfaceRef,
     ToplevelHint,
 }
@@ -105,6 +108,8 @@ struct Wm
     resident: Resident              # the panels' surface, and which is up
     buffers: Vec<Mapped>            # that surface's buffers
     dirty: bool                     # it changed since the last commit
+    resizing: bool                  # resize mode, as last logged
+    drag: Option<BorderDrag>        # the last motion of a border drag, not yet acted on
     asked: Option<Instant>          # when the shown panel was asked for, until its first frame
 
 impl Wm
@@ -122,6 +127,8 @@ impl Wm
             match self.link.client.receive(received[0..n])
                 Ok(msg) => self.handle(msg)
                 Err(_) => pass
+        self.finish_drag()
+        self.tell_input()
         self.framer.pump(@&self.link)
         self.pump_index()
         self.draw()
@@ -153,6 +160,8 @@ impl Wm
                 self.tiled(self.desk.gone(r.client, r.surface))
             ToplevelTitle(t) => self.framer.titled(@t)
             ToplevelGone(r) => self.framer.unframe(@&self.link, r)
+            BorderDrag(d) => self.dragged(@d)
+            SurfacePressed(r) => self.pressed(@r)
             Pointer(p) => self.pointer(@p)
             DisplayChanged(d) =>
                 self.area = d.area()
@@ -175,14 +184,52 @@ impl Wm
                 print("prism-wm: an unknown chord {g.action}\n")
                 return
         print("prism-wm: chord {g.action}\n")
-        if action == ChordAction.ToggleLauncher
-            self.toggle()
-            return
         match self.desk.chord(action)
             Chorded.Terminal(_) =>
                 self.ask_session(ControlRequest.Launch { app: String.from(TERMINAL_APP) })
             Chorded.Send(out) => self.tiled(out)
-            Chorded.Ignored => print("prism-wm: chord {g.action} does nothing in this session\n")
+            Chorded.Ignored =>
+                if action == ChordAction.ToggleLauncher
+                    self.toggle()
+                else
+                    print("prism-wm: chord {g.action} does nothing in this session\n")
+
+    # One sample of a border drag. A motion waits for the turn's end, when
+    # only the last one counts; the press and the release do not wait.
+    fn dragged(self: @&Wm, at: @BorderDrag)
+        if at.held and self.desk.is_dragging()
+            self.drag = Some(*at)
+            return
+        self.finish_drag()
+        self.send_all(self.desk.dragged(at))
+
+    # Move the dragged border to the last motion waiting.
+    fn finish_drag(self: @&Wm)
+        let waiting: Option<BorderDrag> = self.drag
+        self.drag = None
+        match waiting
+            Some(at) => self.send_all(self.desk.dragged(@at))
+            None => pass
+
+    # A press gave `r` the keyboard: a tiled pane is the selected one now.
+    fn pressed(self: @&Wm, r: @SurfaceRef)
+        if self.desk.pressed(r.client, r.surface)
+            self.framer.unfocus(@&self.link)
+            self.say_shown()
+
+    # Tell prismd where resize mode and the borders stand, when they changed.
+    fn tell_input(self: @&Wm)
+        let was: bool = self.resizing
+        self.resizing = self.desk.is_resizing()
+        if self.resizing != was
+            let state: StrView = if self.resizing then "on" else "off"
+            print("prism-wm: resize mode is {state}\n")
+        self.send_all(self.desk.input_changes())
+
+    fn send_all(self: @&Wm, out: Vec<ClientMessage>)
+        var left: Vec<ClientMessage> = out
+        while left.len() > 0
+            self.link.send(left.remove(0))
 
     # Send prismd the Desk's messages, then say what the shown desktop holds.
     # A pane given the keyboard takes it from every framed window.
@@ -198,6 +245,10 @@ impl Wm
             self.link.send(msg)
         if refocused
             self.framer.unfocus(@&self.link)
+        self.say_shown()
+
+    # Log what the shown desktop holds.
+    fn say_shown(self: @Wm)
         let desktop: i64 = self.desk.active() + 1
         let panes: i64 = self.desk.shown_panes()
         let layout: StrView = self.desk.preset().name()
@@ -311,15 +362,20 @@ impl Wm
                 self.dirty = true
             None => pass
 
-    # One key while a panel is up, to the one that is: what it asks for,
-    # done.
+    # One key: resize mode's while it is on, else the panel's that is up,
+    # and what it asks for, done.
     fn key(self: @&Wm, k: @Key)
-        if not self.resident.is_up() or not k.pressed or k.code > MAX_KEY_CODE
+        if not k.pressed or k.code > MAX_KEY_CODE
             return
         let code: KeyCode = match keycode(k.code as u16)
             Some(c) => c
             None => return
         let mods: Modifiers = modifiers_from(k.mods)
+        if self.desk.is_resizing()
+            self.send_all(self.desk.key(code, mods.shift))
+            return
+        if not self.resident.is_up()
+            return
         if self.resident.is_choosing()
             let effect: Effect = self.chooser.key(code, mods)
             self.act(chooser_ask(effect, self.chooser.app().path()))
@@ -488,6 +544,8 @@ pub fn main(args: Span<StrView>) -> i32
         resident: Resident.new(),
         buffers: vec_new<Mapped>(),
         dirty: false,
+        drag: None,
+        resizing: false,
         asked: None,
     }
     wm.link.send(ClientMessage.ClaimChords(MOD_ALT))

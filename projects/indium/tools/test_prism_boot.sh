@@ -178,6 +178,10 @@
 #                        edit (the split session: `prism-open` of a text
 #                        file at the prompt opens buddhafinger in its own
 #                        window, which takes `:wq` and saves),
+#                        tile (the split session: Alt+Enter and
+#                        Alt+Shift+Enter make three terminals, Alt+V, Down
+#                        and Alt+Down move the border between two, and a
+#                        pointer drag moves it back),
 #                        music (the split session: Music from prism-wm's
 #                        launcher takes its opens, a WAV from the
 #                        launcher's file rows plays in that Music, the HD
@@ -248,7 +252,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # the gate runs them as several steps its boot pool overlaps. The pool is
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven split gpu launch edit music prismd home home-rebuild"
+ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven split gpu launch edit tile music prismd home home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan vkcube-gpu vkcube-window"
@@ -311,7 +315,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven vulkan vkcube-gpu vkcube-window m1 gpu launch edit music home-write home-read; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven vulkan vkcube-gpu vkcube-window m1 gpu launch edit tile music home-write home-read; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out" "$WORK/$b/serial.log"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -334,6 +338,9 @@ cleanup() {
         fi
         if [ -e "$WORK/launch-serial.log" ]; then
             cp "$WORK/launch-serial.log" "$KEEP_WORK/prism-launch-serial.log"
+        fi
+        if [ -e "$WORK/tile-serial.log" ]; then
+            cp "$WORK/tile-serial.log" "$KEEP_WORK/prism-tile-serial.log"
         fi
         if [ -e "$WORK/music-serial.log" ]; then
             cp "$WORK/music-serial.log" "$KEEP_WORK/prism-music-serial.log"
@@ -765,6 +772,17 @@ boot_edit() {
     printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_m1.py" edit --qmp "$dir/qmp.sock" \
         --serial "$WORK/edit-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
+        qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
+}
+
+# The split session to its first prompt, then three terminals and a border
+# between two of them moved by keys and by the pointer (prism_m1.py tile).
+boot_tile() {
+    local dir="$WORK/tile"
+    mkdir -p "$dir"
+    printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
+    python3 "$SCRIPT_DIR/prism_m1.py" tile --qmp "$dir/qmp.sock" \
+        --serial "$WORK/tile-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
         qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
 }
 
@@ -1556,6 +1574,29 @@ stage_edit() {
     fi
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: in the split session, prism-open opened a file in buddhafinger's own window, which took :wq and saved it; text copied in one terminal was pasted at another's prompt without running, and put in buddhafinger with \"+p"
+}
+
+stage_tile() {
+    local rc=0 out marker
+    out="$(boot_tile)" || rc=1
+    printf '%s\n' "$out"
+    boot_times tile "$WORK/tile-serial.log"
+    if [ "$rc" -eq 0 ]; then
+        for marker in "SPLIT " "MODE " "RESIZE " "ARROW " "LEAVE " "CURSOR " "DRAG " "ONCE "; do
+            if ! printf '%s\n' "$out" | grep -qF "$marker"; then
+                echo "FAIL: the tile boot did not report '$marker'" >&2
+                rc=1
+            fi
+        done
+    fi
+    if [ "$rc" -ne 0 ] && [ -f "$WORK/tile-serial.log" ]; then
+        echo "----- tile boot serial log (tail) -----" >&2
+        grep -aE "prism-wm|prismd: (placed|connection|surface|refused)|session: (launched|control)" \
+            "$WORK/tile-serial.log" | tail -40 | sed 's/^/  tile: /' >&2
+        tail -20 "$WORK/tile-serial.log" | sed 's/^/  tile: /' >&2
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: in the split session, Alt+Enter and Alt+Shift+Enter split the selected terminal, Alt+V, Down and Alt+Down moved the marked border, and a pointer drag moved it back, each chord once"
 }
 
 stage_music() {

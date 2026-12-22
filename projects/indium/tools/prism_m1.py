@@ -99,6 +99,30 @@ A failure in DOOM to RUN also names its step: `FAIL: M6 <STEP>`.
           file at the prompt shows the text, so the keys reached the editor
           and not the shell.
 
+  prism_m1.py tile --qmp SOCK --serial LOG --shots DIR --timeout S \
+      -- QEMU ARGV...
+
+`tile` boots to the first prompt, then:
+
+  SPLIT   Alt+Enter splits the login's terminal into two columns and
+          Alt+Shift+Enter splits the new one into two rows: three terminals,
+          placed as those splits say.
+  MODE    Alt+V: prism-wm is in resize mode and has the keys, and the border
+          under the selected terminal's top edge is marked on the screen.
+  RESIZE  Down moves that border down: both its tiles are placed again, one
+          grown and one shrunk by the same amount, the column beside them is
+          not, and the mark is drawn where the border now is.
+  ARROW   Alt+Down, a chord outside the mode, moves it down again and leaves
+          the selected terminal selected.
+  LEAVE   Escape ends the mode and takes the mark off the screen; `echo
+          kept` typed next shows in the selected terminal, whose prompt no
+          key of the mode reached.
+  CURSOR  the pointer moved onto the border is the up-down arrow.
+  DRAG    a left press there, a move and the release put the border back
+          where it was; the pointer moving on moves nothing, and the
+          selected terminal is the same one.
+  ONCE    prism-wm was sent each of the four chords once.
+
 Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
 
   READY   prismd logs a line naming `prismd` and `ready` on the serial
@@ -539,7 +563,9 @@ VIEW_GIF_JITTER_S = (0.0, 0.13, 0.29, 0.41)
 # prism-wm's line for each chord it is sent, and for what the shown desktop
 # holds after each change (src/prism_wm.ritz).
 _WM_CHORD = re.compile(r"prism-wm: chord (\d+)$", re.M)
-_WM_SHOWN = re.compile(r"prism-wm: desktop (\d+) (\w+), (\d+) panes(?:, focus (\d+) of (\d+))?")
+# A whole line only: the log is read while the guest writes it, and a line
+# cut short of its focus would read as a desktop with none.
+_WM_SHOWN = re.compile(r"prism-wm: desktop (\d+) (\w+), (\d+) panes(?:, focus (\d+) of (\d+))?\r?\n")
 TERMINAL_ASKED = "prism-wm: asked the session: launch prismterm"
 # The launcher's file leg: prism-wm's line once its file index answered the
 # search for the typed text, and the request Enter on the WAD's row sends.
@@ -709,6 +735,93 @@ _REVOKED = re.compile(r"prismd: connection (\d+) revoked")
 # prismd's line for a surface it made: where it put it, for which connection.
 # A toplevel no WM places stays there, centred on the screen.
 _MADE = re.compile(r"prismd: surface \d+ (\d+)x(\d+) .*\bconnection (\d+) at (-?\d+),(-?\d+)")
+
+
+# The tile stage: the chords that split a terminal, prism-wm's and prismd's lines as resize mode starts and
+# ends, and what is typed once it has.
+SPLIT_STEPS = tuple(step for step in CHORD_STEPS if step.action in (1, 2))
+RESIZE_CHORD = "alt-v"
+RESIZE_ACTION = 19
+ALT_DOWN = next(step for step in CHORD_STEPS if step.keys == "alt-down")
+RESIZE_ON = "prism-wm: resize mode is on"
+RESIZE_OFF = "prism-wm: resize mode is off"
+_KEYS_HELD = re.compile(r"prismd: connection \d+ holds the keys")
+_KEYS_BACK = re.compile(r"prismd: connection \d+ gave back the keys")
+KEPT_COMMAND = "echo kept"
+KEPT_TEXT = "kept"
+# The up-down cursor (compositor/cursor.ritz) through its hotspot: this many
+# fill pixels between two of outline.
+CURSOR_SHAFT = 15
+CURSOR_FILL = (0xFF, 0xFF, 0xFF)
+CURSOR_OUTLINE = (0, 0, 0)
+DRAG_STEPS = 6
+DRAG_QUIET_S = 1.0
+# How far from the mark's ends its colour is read, clear of the tiles' rims.
+MARK_INSET = 24
+
+Rect = tuple[int, int, int, int]
+
+
+@dataclass(frozen=True)
+class Tiles:
+    """Three terminals: one on the left, two stacked beside it."""
+    left: Rect
+    upper: Rect
+    lower: Rect
+
+    def split_as_asked(self) -> bool:
+        """Whether they stand as Alt+Enter, then Alt+Shift+Enter split them."""
+        lx, ly, lw, lh = self.left
+        ux, uy, uw, uh = self.upper
+        bx, by, bw, bh = self.lower
+        return (lx + lw < ux and ux == bx and uw == bw
+                and uy + uh < by and ly == uy and ly + lh == by + bh)
+
+    def grip(self) -> tuple[int, int]:
+        """The middle of the border between the stacked two."""
+        x, y, w, h = self.upper
+        return (x + w // 2, (y + h + self.lower[1]) // 2)
+
+    def moved_down(self, was: "Tiles") -> int | None:
+        """How far the border went down since `was`, the outer edges and the
+        gap kept; None when anything else changed."""
+        by = self.lower[1] - was.lower[1]
+        ux, uy, uw, uh = was.upper
+        bx, y, bw, bh = was.lower
+        want = Tiles(was.left, (ux, uy, uw, uh + by), (bx, y + by, bw, bh - by))
+        return by if self == want else None
+
+
+def tiles_of(text: str, panes: list[tuple[int, int]]) -> Tiles | None:
+    """Where prismd last placed the three (surface, client) `panes`, or
+    None before it placed each."""
+    rects = [placed_rect(text, (str(surface), str(client))) for surface, client in panes]
+    return None if None in rects else Tiles(*rects)
+
+
+def mark_colour(frame: "Frame", tiles: Tiles) -> Rgb | None:
+    """The one colour along the middle of the stacked tiles' border, as a
+    mark over it is; None when the border shows several."""
+    x, _, w, _ = tiles.upper
+    y = tiles.grip()[1]
+    seen = {_rgb_at(frame.rgb, frame.width, at, y) for at in range(x + MARK_INSET, x + w - MARK_INSET)}
+    return seen.pop() if len(seen) == 1 else None
+
+
+def kept_in(lines: list[str]) -> bool:
+    """Whether a terminal ran KEPT_COMMAND at a prompt no other key reached.
+    The wallpaper behind the glass may read as characters after the text."""
+    typed = any(line.startswith(f"rzsh> {KEPT_COMMAND}") for line in lines)
+    return typed and any(line.split()[:1] == [KEPT_TEXT] for line in lines)
+
+
+def row_cursor_at(frame: "Frame", at: tuple[int, int]) -> bool:
+    """Whether the pointer at `at` is drawn as the up-down arrow."""
+    x, y = at
+    half = CURSOR_SHAFT // 2
+    ends = [_rgb_at(frame.rgb, frame.width, x, y + d) for d in (-half - 1, half + 1)]
+    shaft = [_rgb_at(frame.rgb, frame.width, x, y + d) for d in range(-half, half + 1)]
+    return ends == [CURSOR_OUTLINE] * 2 and shaft == [CURSOR_FILL] * CURSOR_SHAFT
 
 
 def wm_screen(text: str) -> tuple[int, int] | None:
@@ -1841,6 +1954,10 @@ def selftest() -> int:
     if chords_fired(wm_log) != [1, 9] or chords_fired("prism-wm: chord 12 does nothing in this session\n"):
         print(f"FAIL: selftest chords fired {chords_fired(wm_log)}")
         return EXIT_FAIL
+    cut_short = "prism-wm: desktop 1 tiled, 3 panes, focus 1 of 17"
+    if any(last_shown(cut_short[:n]) is not None for n in range(len(cut_short) + 1)):
+        print("FAIL: selftest last shown: a line the guest is still writing says nothing yet")
+        return EXIT_FAIL
     if last_shown(wm_log) != Shown(2, "tiled", 0, None) or last_shown("") is not None:
         print(f"FAIL: selftest last shown {last_shown(wm_log)}")
         return EXIT_FAIL
@@ -1926,6 +2043,8 @@ def selftest() -> int:
     if doom_menu_shown(Frame(64, 48, halves)):
         print("FAIL: selftest doom_menu_shown: two halves of a screen are no menu")
         return EXIT_FAIL
+    if not _tile_selftest():
+        return EXIT_FAIL
     if greeter_screen(Frame(64, 48, bytes(_blank_rgb(64, 48, prism_session.FBCON_BG)))) is not None:
         print("FAIL: selftest greeter_screen: a bare console is neither the splash nor the login")
         return EXIT_FAIL
@@ -1984,7 +2103,7 @@ def selftest() -> int:
     if track_sent(16) != f"session: sent `open {TRACK_WAV}` to pid 16":
         print(f"FAIL: selftest track sent {track_sent(16)!r}")
         return EXIT_FAIL
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, pane gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, clipboard copy and paste, launcher files, launcher frame, doom's menu, a window's face, music opens)")
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, pane gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, clipboard copy and paste, launcher files, launcher frame, doom's menu, a window's face, music opens, tiled borders)")
     return 0
 
 
@@ -2055,6 +2174,50 @@ def _view_selftest() -> bool:
         gif.append(Frame(240, 200, bytes(rgb)))
     if [gif_frame_shown(f) for f in gif] != [None, 0, 1]:
         print(f"FAIL: selftest gif_frame_shown: got {[gif_frame_shown(f) for f in gif]}, want [None, 0, 1]")
+        return False
+    return True
+
+
+def _tile_selftest() -> bool:
+    """The tile stage's reading of prismd's places and of the border's pixels."""
+    log = ("prismd: placed surface 1 of 7 at 8,8 40x80\n"
+           "prismd: placed surface 1 of 8 at 56,8 60x36\n"
+           "prismd: placed surface 1 of 9 at 56,52 60x36\n")
+    panes = [(1, 7), (1, 8), (1, 9)]
+    was = Tiles((8, 8, 40, 80), (56, 8, 60, 36), (56, 52, 60, 36))
+    down = Tiles(was.left, (56, 8, 60, 40), (56, 56, 60, 32))
+    if tiles_of(log, panes) != was:
+        print(f"FAIL: selftest tiles {tiles_of(log, panes)}")
+        return False
+    if tiles_of(log.splitlines()[0], panes) is not None:
+        print("FAIL: selftest tiles of a log that places one of three")
+        return False
+    if not was.split_as_asked() or Tiles(was.left, was.lower, was.upper).split_as_asked():
+        print("FAIL: selftest split: the later terminal is the lower one")
+        return False
+    if down.moved_down(was) != 4 or was.moved_down(was) != 0:
+        print(f"FAIL: selftest border moved {down.moved_down(was)}, not 4")
+        return False
+    if Tiles((8, 8, 41, 80), down.upper, down.lower).moved_down(was) is not None:
+        print("FAIL: selftest a resize that changed the left tile too")
+        return False
+    if not kept_in(["rzsh> echo kept   ??", "kept  ?"]) or kept_in(["rzsh> jecho kept", "kept"]):
+        print("FAIL: selftest echo kept at a prompt a stray key reached")
+        return False
+    width, height = 124, 96
+    ink = (10, 20, 30)
+    rgb = _blank_rgb(width, height, ink)
+    marked = Frame(width, height, bytes(rgb))
+    x, y = was.grip()
+    for d in range(-8, 9):
+        at = ((y + d) * width + x) * 3
+        rgb[at:at + 3] = bytes(CURSOR_OUTLINE if abs(d) == 8 else CURSOR_FILL)
+    frame = Frame(width, height, bytes(rgb))
+    if not row_cursor_at(frame, (x, y)) or row_cursor_at(frame, (x, y + 1)):
+        print("FAIL: selftest the up-down cursor is not read at its hotspot")
+        return False
+    if mark_colour(marked, was) != ink or mark_colour(frame, was) is not None:
+        print(f"FAIL: selftest mark colour {mark_colour(marked, was)} and {mark_colour(frame, was)}")
         return False
     return True
 
@@ -2874,16 +3037,26 @@ def _launch_calc(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
             and _close_calc(state, qmp, screen, rect, floated))
 
 
-def click(qmp: fbcon_screen.Qmp, screen: tuple[int, int], at: tuple[int, int]) -> None:
-    """Move the virtio tablet to `at` and click the left button there."""
+def point(qmp: fbcon_screen.Qmp, screen: tuple[int, int], at: tuple[int, int]) -> None:
+    """Move the virtio tablet to `at`."""
     qmp.call("input-send-event", events=[
         {"type": "abs", "data": {"axis": "x", "value": tablet_value(at[0], screen[0])}},
         {"type": "abs", "data": {"axis": "y", "value": tablet_value(at[1], screen[1])}},
     ])
-    for down in (True, False):
-        time.sleep(CLICK_STEP_S)
-        qmp.call("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": "left"}}])
     time.sleep(CLICK_STEP_S)
+
+
+def left_button(qmp: fbcon_screen.Qmp, down: bool) -> None:
+    """Press or release the left button where the pointer is."""
+    qmp.call("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": "left"}}])
+    time.sleep(CLICK_STEP_S)
+
+
+def click(qmp: fbcon_screen.Qmp, screen: tuple[int, int], at: tuple[int, int]) -> None:
+    """Move the virtio tablet to `at` and click the left button there."""
+    point(qmp, screen, at)
+    for down in (True, False):
+        left_button(qmp, down)
 
 
 def _click_calc(state: Watch, qmp: fbcon_screen.Qmp, screen: tuple[int, int],
@@ -3290,6 +3463,194 @@ def _chords(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
         return False
     print(f"CHORD {len(want)} chords typed, {len(sent)} sent to prism-wm, each once")
     return True
+
+
+def _split_twice(state: Watch, qmp: fbcon_screen.Qmp, since: int) -> tuple[list[tuple[int, int]], Tiles] | None:
+    """SPLIT: the three terminals, in the order they opened, and their tiles."""
+    start = state.wait(qmp, "prism-wm to tile the login's terminal",
+                       lambda _q: last_shown(_serial(state.serial_path)))
+    if start is None:
+        return None
+    if start.panes != 1:
+        print(f"FAIL: SPLIT the login's desktop shows {start}, not one pane")
+        return None
+    history = [start]
+    for step in SPLIT_STEPS:
+        now = _chord(state, qmp, step, since, history)
+        if now is None:
+            return None
+        history.append(now)
+    panes = [shown.focus for shown in history]
+
+    def placed(_q) -> Tiles | None:
+        tiles = tiles_of(_serial(state.serial_path), panes)
+        return tiles if tiles is not None and tiles.split_as_asked() else None
+
+    tiles = state.wait(qmp, "the three terminals placed as they were split", placed)
+    if tiles is None:
+        print(f"FAIL: SPLIT the terminals are at {tiles_of(_serial(state.serial_path), panes)}")
+        return None
+    print(f"SPLIT Alt+Enter and Alt+Shift+Enter: three terminals, at {tiles.left}, {tiles.upper} and {tiles.lower}")
+    return panes, tiles
+
+
+def _resize_by_keys(state: Watch, qmp: fbcon_screen.Qmp, panes: list[tuple[int, int]],
+                    was: Tiles) -> Tiles | None:
+    """MODE, RESIZE, ARROW and LEAVE: the tiles once Down and Alt+Down moved the border."""
+    serial = state.serial_path
+    since = len(_serial(serial))
+    if _settled(state, qmp, "the three terminals to settle") is None:
+        return None
+    plain = state.shot(qmp)
+    if plain is None:
+        print("FAIL: MODE no screendump of the three terminals")
+        return None
+    unmarked = mark_colour(plain, was)
+    state.send(qmp, RESIZE_CHORD)
+    if not _wait_line(state, qmp, RESIZE_ON, since):
+        return None
+    if state.wait(qmp, "prismd to give prism-wm the keys",
+                  lambda _q: _KEYS_HELD.search(_serial_since(state, since))) is None:
+        return None
+
+    def marked(tiles: Tiles):
+        return lambda frame: mark_colour(frame, tiles) not in (None, unmarked)
+
+    frame = state.wait_frame(qmp, "the selected border's mark", marked(was))
+    if frame is None:
+        return None
+    mark = mark_colour(frame, was)
+    print(f"MODE Alt+V marked the border at y {was.grip()[1]} in {mark}")
+
+    state.send(qmp, "down")
+
+    def moved(_q) -> Tiles | None:
+        tiles = tiles_of(_serial(serial), panes)
+        return tiles if tiles is not None and (tiles.moved_down(was) or 0) > 0 else None
+
+    now = state.wait(qmp, "Down to move the border down", moved)
+    if now is None:
+        print(f"FAIL: RESIZE the tiles went from {was} to {tiles_of(_serial(serial), panes)}")
+        return None
+    if state.wait_frame(qmp, "the mark over the moved border",
+                        lambda f: mark_colour(f, now) == mark and mark_colour(f, was) != mark) is None:
+        return None
+    print(f"RESIZE Down moved the border {now.moved_down(was)} pixels down, to y {now.grip()[1]}, its mark with it")
+
+    focus = last_shown(_serial(serial)).focus
+    state.send(qmp, ALT_DOWN.keys)
+
+    def moved_on(_q) -> Tiles | None:
+        tiles = tiles_of(_serial(serial), panes)
+        return tiles if tiles is not None and (tiles.moved_down(now) or 0) > 0 else None
+
+    further = state.wait(qmp, "Alt+Down to move the border further", moved_on)
+    if further is None:
+        print(f"FAIL: ARROW the tiles went from {now} to {tiles_of(_serial(serial), panes)}")
+        return None
+    if last_shown(_serial(serial)).focus != focus:
+        print(f"FAIL: ARROW the selection went from {focus} to {last_shown(_serial(serial)).focus}")
+        return None
+    if state.wait_frame(qmp, "the mark over the border Alt+Down moved",
+                        lambda f: mark_colour(f, further) == mark and mark_colour(f, now) != mark) is None:
+        return None
+    print(f"ARROW Alt+Down moved it {further.moved_down(now)} pixels more, to y {further.grip()[1]}, "
+          "the same terminal selected")
+    now = further
+
+    state.send(qmp, "esc")
+    if not _wait_line(state, qmp, RESIZE_OFF, since):
+        return None
+    if state.wait(qmp, "prismd to give the keys back",
+                  lambda _q: _KEYS_BACK.search(_serial_since(state, since))) is None:
+        return None
+    if state.wait_frame(qmp, "the border without its mark", lambda f: mark_colour(f, now) != mark) is None:
+        return None
+    state.send(qmp, type_keys(KEPT_COMMAND) + " ret")
+    if state.wait_frame(qmp, f"{KEPT_COMMAND!r} in the selected terminal",
+                        lambda f: kept_in(window_lines(f, now.lower))) is None:
+        return None
+    print("LEAVE Escape gave the keys back and took the mark away: echo kept shows in the selected terminal")
+    return now
+
+
+def _drag_back(state: Watch, qmp: fbcon_screen.Qmp, panes: list[tuple[int, int]],
+               now: Tiles, home: Tiles) -> bool:
+    """CURSOR and DRAG: a pointer drag takes the border from `now` to `home`."""
+    serial = state.serial_path
+    screen = wm_screen(_serial(serial))
+    if screen is None:
+        print("FAIL: DRAG prism-wm never named its screen")
+        return False
+    focus = last_shown(_serial(serial)).focus
+    x, y = now.grip()
+    end = home.grip()[1]
+    point(qmp, screen, (x, y))
+    if state.wait_frame(qmp, "the up-down cursor over the border", lambda f: row_cursor_at(f, (x, y))) is None:
+        return False
+    print(f"CURSOR the pointer over the border at {x},{y} is the up-down arrow")
+    left_button(qmp, True)
+    for step in range(1, DRAG_STEPS + 1):
+        point(qmp, screen, (x, y + (end - y) * step // DRAG_STEPS))
+    left_button(qmp, False)
+    if state.wait(qmp, "the drag to put the border back",
+                  lambda _q: tiles_of(_serial(serial), panes) == home) is None:
+        print(f"FAIL: DRAG the tiles are {tiles_of(_serial(serial), panes)}, not {home}")
+        return False
+    point(qmp, screen, (x, y))
+    time.sleep(DRAG_QUIET_S)
+    after = tiles_of(_serial(serial), panes)
+    if after != home:
+        print(f"FAIL: DRAG the border followed the pointer after the release, to {after}")
+        return False
+    if last_shown(_serial(serial)).focus != focus:
+        print(f"FAIL: DRAG the drag moved the selection from {focus} to {last_shown(_serial(serial)).focus}")
+        return False
+    print(f"DRAG a left drag from y {y} to y {end} put the border back, and the release let it go")
+    return True
+
+
+def _tile(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """SPLIT, MODE, RESIZE, ARROW, LEAVE, CURSOR, DRAG and ONCE."""
+    since = len(_serial(state.serial_path))
+    split = _split_twice(state, qmp, since)
+    if split is None:
+        return False
+    panes, home = split
+    now = _resize_by_keys(state, qmp, panes, home)
+    if now is None or not _drag_back(state, qmp, panes, now, home):
+        return False
+    sent = chords_fired(_serial_since(state, since))
+    want = [step.action for step in SPLIT_STEPS] + [RESIZE_ACTION, ALT_DOWN.action]
+    if sent != want:
+        print(f"FAIL: ONCE prism-wm was sent {sent}, not each chord once: {want}")
+        return False
+    print("ONCE Alt+Enter, Alt+Shift+Enter, Alt+V and Alt+Down each reached prism-wm once")
+    return True
+
+
+def tile(args: argparse.Namespace) -> int:
+    state = _start(args)
+    if state is None:
+        return EXIT_SETUP
+    qemu = state.qemu
+    try:
+        qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
+        if not _to_prompt(state, qmp):
+            return EXIT_FAIL
+        if not _tile(state, qmp):
+            return EXIT_FAIL
+        print("PASS: Alt+Enter and Alt+Shift+Enter split the selected terminal, Alt+V, Down and Alt+Down "
+              "moved a border, and a pointer drag moved it back")
+        return 0
+    except (OSError, ConnectionError) as e:
+        print(f"FAIL: QMP: {e}")
+        return EXIT_FAIL
+    finally:
+        state.timeline.enter("stop")
+        qemu.kill()
+        qemu.wait()
+        print(state.timeline.report(state.shots))
 
 
 def window_rect(text: str, conn: int, pid: int) -> tuple[int, int, int, int] | None:
@@ -4130,6 +4491,8 @@ def main(argv: list[str]) -> int:
     _live_args(lc)
     ed = sub.add_parser("edit", help="boot QEMU to a prompt, prism-open a file in buddhafinger's window, copy and paste")
     _live_args(ed)
+    ti = sub.add_parser("tile", help="boot QEMU to a prompt, split terminals and move their border by keys and pointer")
+    _live_args(ti)
     mu = sub.add_parser("music", help="boot QEMU to a prompt, start Music and play a WAV from the launcher")
     _live_args(mu)
     vk = sub.add_parser("vkcube-gpu", help="boot the Venus machine to a prompt and run vkcube --gpu in a window")
@@ -4148,6 +4511,8 @@ def main(argv: list[str]) -> int:
         return launch(args)
     if args.cmd == "edit":
         return edit(args)
+    if args.cmd == "tile":
+        return tile(args)
     if args.cmd == "music":
         return music(args)
     if args.cmd == "vkcube-gpu":

@@ -41,6 +41,8 @@
 #   Assign         u32 client, u32 surface, u32 desktop, bool visible
 #   Offer          u32 count, str mime[count]
 #   Receive        str mime
+#   GrabKeys       bool on
+#   SetBorders     u32 count, then Rect gap and u32 mark for each
 #
 # Server messages ("Server -> client"):
 #
@@ -70,6 +72,8 @@
 #   ReceiveReady   str mime, u64 handle
 #   ReceiveRefused u8 reason
 #   SelectionLost  (no body)
+#   BorderDrag     i32 x, i32 y, bool held
+#   SurfacePressed u32 client, u32 surface
 #
 # CreateSurface carries the client-chosen surface id: every later message
 # names a surface, and the server has no separate reply to assign one.
@@ -109,6 +113,17 @@
 # CloseAck reaches the WM as CloseAcked. FocusSurface gives the surface the
 # keyboard focus, and Assign puts it on a desktop and says whether it is
 # drawn.
+# GrabKeys and SetBorders are the WM's alone and serve its resizes. While
+# GrabKeys is on, each key press that is no chord, and each repeat of a held
+# chord, goes to the connection holding the chord table as a Key; releases
+# stay the focused surface's.
+# SetBorders names the shown desktop's borders between tiles, at most
+# MAX_BORDERS, in place of the last list: each one's gap on the screen, and
+# the 0xAARRGGBB colour prismd marks it in, 0 for no mark. A left press on a
+# gap grips it, and BorderDrag tells the WM where on the screen the pointer
+# is at that press, at each sample after it, and at the release, the one
+# that is not held. SurfacePressed tells the WM a press gave a client's
+# surface the keyboard.
 # PaneMapped and PaneGone tell the WM a pane was created and that it went,
 # so it can tile each. ToplevelTitle tells it a toplevel's title, when the
 # toplevel is made and on each SetTitle, so it can draw the title on the
@@ -131,6 +146,7 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView, strview_from_bytes }
+import types.border { TileBorder }
 import types.frame { Frame }
 import types.hints { SizeHints }
 import types.rect { Rect, Size }
@@ -194,6 +210,8 @@ const OP_FOCUS_SURFACE: u8 = 20
 const OP_ASSIGN: u8 = 21
 const OP_OFFER: u8 = 22
 const OP_RECEIVE: u8 = 23
+const OP_GRAB_KEYS: u8 = 24
+const OP_SET_BORDERS: u8 = 25
 
 const OP_WELCOME: u8 = 1
 const OP_CREATE_BUFFER: u8 = 2
@@ -220,9 +238,17 @@ const OP_SEND_SELECTION: u8 = 22
 const OP_RECEIVE_READY: u8 = 23
 const OP_RECEIVE_REFUSED: u8 = 24
 const OP_SELECTION_LOST: u8 = 25
+const OP_BORDER_DRAG: u8 = 26
+const OP_SURFACE_PRESSED: u8 = 27
 
 # The most mime types one Offer lists.
 pub const MAX_OFFER_MIMES: i64 = 8
+
+# The most borders one SetBorders names.
+pub const MAX_BORDERS: i64 = 16
+
+# The mark of a border that has none.
+const UNMARKED: u32 = 0
 
 const RECT_WIRE_BYTES: i64 = 16
 
@@ -246,6 +272,7 @@ pub enum ProtocolError
     BadMimeCount(u32)            # an Offer listing 0 or above MAX_OFFER_MIMES types
     BadMime                      # a mime type empty or with a byte outside printable ASCII
     BadRefusal(u8)               # a ReceiveRefused reason outside ClipRefusal
+    TooManyBorders(u32)          # a SetBorders above MAX_BORDERS
 
 # A surface's role (docs/ARCHITECTURE_V2.md, Roles), as the wire spells it.
 pub enum Role: u8
@@ -411,6 +438,8 @@ pub enum ClientMessage
     Assign(SurfaceAssign)
     Offer(Offer)
     Receive(StrView)            # the mime type wanted, into the frame
+    GrabKeys(bool)              # on: key presses that are no chord go to the WM
+    SetBorders(Vec<TileBorder>)     # the shown desktop's, at most MAX_BORDERS
 
 # --- Server -> client ---
 
@@ -477,6 +506,13 @@ pub struct GrabChord
     action: u32
     mods: u32
 
+# To the WM only: the pointer's place on the screen while it holds a border
+# between tiles.
+pub struct BorderDrag
+    x: i32
+    y: i32
+    held: bool                  # false at the release, which ends the drag
+
 # The display changed size: the screen is now `width` by `height` pixels.
 # prismd tells the WM, which lays its surfaces out in the new area.
 pub struct DisplayChanged
@@ -530,6 +566,8 @@ pub enum ServerMessage
     ReceiveReady(Transfer)      # to the receiver: read the selection from `handle`
     ReceiveRefused(ClipRefusal)
     SelectionLost               # to the owner: another Offer replaced its own
+    BorderDrag(BorderDrag)
+    SurfacePressed(SurfaceRef)  # to the WM: a press gave this surface the keyboard
 
 # The size hint a client set on its toplevel, for the WM.
 pub struct ToplevelHint
@@ -749,6 +787,17 @@ pub fn client_encode(msg: ClientMessage, out: [u8]) -> Result<i64, ProtocolError
         ClientMessage.Receive(mime) =>
             w.put_u8(OP_RECEIVE)?
             w.put_mime(mime)?
+        ClientMessage.GrabKeys(on) =>
+            w.put_u8(OP_GRAB_KEYS)?
+            w.put_bool(on)?
+        ClientMessage.SetBorders(borders) =>
+            if borders.len() > MAX_BORDERS
+                return Err(ProtocolError.TooManyBorders(borders.len() as u32))
+            w.put_u8(OP_SET_BORDERS)?
+            w.put_u32(borders.len() as u32)?
+            for border in borders
+                w.put_rect(border.gap)?
+                w.put_u32(border.mark.unwrap_or(UNMARKED))?
     Ok(w.at)
 
 # The frame `msg` encodes to, written into `out`; its length.
@@ -858,6 +907,15 @@ pub fn server_encode(msg: ServerMessage, out: [u8]) -> Result<i64, ProtocolError
             w.put_u8(why as u8)?
         ServerMessage.SelectionLost =>
             w.put_u8(OP_SELECTION_LOST)?
+        ServerMessage.BorderDrag(d) =>
+            w.put_u8(OP_BORDER_DRAG)?
+            w.put_i32(d.x)?
+            w.put_i32(d.y)?
+            w.put_bool(d.held)?
+        ServerMessage.SurfacePressed(p) =>
+            w.put_u8(OP_SURFACE_PRESSED)?
+            w.put_u32(p.client)?
+            w.put_u32(p.surface)?
     Ok(w.at)
 
 # --- Decoding ---
@@ -928,6 +986,11 @@ impl Reader
     fn read_limit(self: @&Reader) -> Result<Option<u32>, ProtocolError>
         let raw: u32 = self.read_u32()?
         Ok(if raw == UNBOUNDED then None else Some(raw))
+
+    # A border's mark: None for UNMARKED.
+    fn read_mark(self: @&Reader) -> Result<Option<u32>, ProtocolError>
+        let raw: u32 = self.read_u32()?
+        Ok(if raw == UNMARKED then None else Some(raw))
 
     fn read_rect(self: @&Reader) -> Result<Rect, ProtocolError>
         let x: i32 = self.read_i32()?
@@ -1098,6 +1161,16 @@ pub fn client_decode(frame: [u8]) -> Result<ClientMessage, ProtocolError>
             ClientMessage.Offer(Offer { mimes: mimes })
         OP_RECEIVE =>
             ClientMessage.Receive(r.read_mime()?)
+        OP_GRAB_KEYS =>
+            ClientMessage.GrabKeys(r.read_bool()?)
+        OP_SET_BORDERS =>
+            let count: u32 = r.read_u32()?
+            if count as i64 > MAX_BORDERS
+                return Err(ProtocolError.TooManyBorders(count))
+            var borders: Vec<TileBorder> = vec_new<TileBorder>()
+            for _ in 0..count as i64
+                borders.push(TileBorder { gap: r.read_rect()?, mark: r.read_mark()? })
+            ClientMessage.SetBorders(borders)
         _ =>
             return Err(ProtocolError.UnknownOp(op))
     if not r.done()
@@ -1223,6 +1296,17 @@ pub fn server_decode(frame: [u8]) -> Result<ServerMessage, ProtocolError>
                 None => return Err(ProtocolError.BadRefusal(raw))
         OP_SELECTION_LOST =>
             ServerMessage.SelectionLost
+        OP_BORDER_DRAG =>
+            ServerMessage.BorderDrag(BorderDrag {
+                x: r.read_i32()?,
+                y: r.read_i32()?,
+                held: r.read_bool()?,
+            })
+        OP_SURFACE_PRESSED =>
+            ServerMessage.SurfacePressed(SurfaceRef {
+                client: r.read_u32()?,
+                surface: r.read_u32()?,
+            })
         _ =>
             return Err(ProtocolError.UnknownOp(op))
     if not r.done()

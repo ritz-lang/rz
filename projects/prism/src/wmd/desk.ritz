@@ -8,17 +8,25 @@
 # pane is drawn, Place for its tile, FocusSurface for the pane that has the
 # keyboard. A chord that opens a terminal answers with the split to ask the
 # session for; the pane itself opens when the terminal's surface arrives.
+# A resize, by resize mode's keys or by dragging a border, answers with a
+# Place for each tile it changed. After any event `input_changes` says what
+# prismd's input must be told: whether resize mode has the keys, and where
+# the borders now are.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 
-import api.display_protocol { ClientMessage, SurfaceAssign, SurfacePlace, SurfaceRef }
+import api.display_protocol { BorderDrag, ClientMessage, SurfaceAssign, SurfacePlace, SurfaceRef }
 import input.chords { ChordAction }
+import iris.core.theme { Theme }
 import prismd.switch { SwitchTo }
+import protocol.event { KeyCode }
+import types.border { TileBorder }
 import types.hints { SizeHints }
 import types.id { SurfaceId }
 import types.rect { Rect }
-import wm.actions { TileChange, apply }
+import wm.actions { TileChange, apply, resize_key }
+import wm.chrome { ring }
 import wm.desktops { transition_between }
 import wm.layout { Place, Preset }
 import wm.splits { SplitDir }
@@ -36,12 +44,15 @@ struct Window
     client: u32
     surface: u32
 
-# The tiling, the windows it holds, and the terminals asked for whose
-# panes have not arrived.
+# The tiling, the windows it holds, the terminals asked for whose panes
+# have not arrived, and what prismd's input was last told.
 pub struct Desk
     tiling: Tiling
     windows: Vec<Window>
     asked: Vec<SplitDir>
+    dragging: bool                  # the pointer's press on a border is still down
+    keys_told: bool                 # prismd was told to send the WM every key
+    borders_told: Vec<TileBorder>
 
 impl Desk
     # An empty Desk over `area`, the screen.
@@ -50,6 +61,9 @@ impl Desk
             tiling: Tiling.new(area),
             windows: vec_new<Window>(),
             asked: vec_new<SplitDir>(),
+            dragging: false,
+            keys_told: false,
+            borders_told: vec_new<TileBorder>(),
         }
 
     # The desktop shown, 0 for desktop 1.
@@ -80,7 +94,16 @@ impl Desk
     pub fn tiles(self: @Desk, client: u32, surface: u32) -> bool
         self.window_of(client, surface).is_some()
 
-    # What chord `action` does.
+    # Whether resize mode is on: every key is the Desk's (`key`).
+    pub fn is_resizing(self: @Desk) -> bool
+        self.tiling.resizing().is_some()
+
+    # Whether the pointer's press on a border is still down.
+    pub fn is_dragging(self: @Desk) -> bool
+        self.dragging
+
+    # What chord `action` does. In resize mode an arrow chord moves the
+    # selected border, and any other but Alt+V leaves the mode.
     pub fn chord(self: @&Desk, action: ChordAction) -> Chorded
         match action.desktop()
             Some(desktop) => return self.switch(desktop)
@@ -101,28 +124,118 @@ impl Desk
             ChordAction.SwapRight => self.tiled(action)
             ChordAction.SwapUp => self.tiled(action)
             ChordAction.SwapDown => self.tiled(action)
-            ChordAction.ToggleLauncher => Chorded.Ignored
-            ChordAction.ResizeMode => Chorded.Ignored
-            ChordAction.Quit => Chorded.Ignored
+            ChordAction.ToggleLauncher => self.ignored()
+            ChordAction.ResizeMode => self.tiled(action)
+            ChordAction.Quit => self.ignored()
             _ => unreachable("every desktop chord switched above")
+
+    # A chord that is not the Desk's: it only ends resize mode.
+    fn ignored(self: @&Desk) -> Chorded
+        let _left: bool = self.tiling.leave_resize()
+        Chorded.Ignored
 
     # A terminal's split, unless the shown desktop is full.
     fn ask(self: @&Desk, dir: SplitDir) -> Chorded
+        let _left: bool = self.tiling.leave_resize()
         if self.shown_panes() >= MAX_DESKTOP_PANES
             return Chorded.Send(vec_new<ClientMessage>())
         self.asked.push(dir)
         Chorded.Terminal(dir)
 
-    # A chord that cycles the layout, or moves the focus or a pane.
+    # A chord that cycles the layout, moves the focus or a pane, turns
+    # resize mode on, or moves a border in it. `apply` ends the mode for the
+    # chords that do.
     fn tiled(self: @&Desk, action: ChordAction) -> Chorded
+        let was: Vec<Place> = self.tiling.places()
         match apply(@&self.tiling, action)
             TileChange.Cycled(_) => Chorded.Send(self.arrange())
             TileChange.Focused => Chorded.Send(self.arrange())
             TileChange.Moved => Chorded.Send(self.arrange())
+            TileChange.Resized => Chorded.Send(self.places_since(@was))
+            TileChange.Resizing => Chorded.Send(vec_new<ClientMessage>())
             TileChange.Unchanged => Chorded.Send(vec_new<ClientMessage>())
-            _ => unreachable("a layout, focus or move chord only cycles, focuses or moves")
+            _ => unreachable("these chords only cycle, focus, move or resize")
+
+    # One key press in resize mode: an arrow moves the selected border,
+    # further with `shift`; Escape and Enter leave the mode.
+    pub fn key(self: @&Desk, key: KeyCode, shift: bool) -> Vec<ClientMessage>
+        let was: Vec<Place> = self.tiling.places()
+        match resize_key(@&self.tiling, key, shift)
+            TileChange.Resized => self.places_since(@was)
+            _ => vec_new<ClientMessage>()
+
+    # One sample of a border drag: the press grips the border under it, the
+    # rest move that border until the release. A press that finds no border,
+    # one that moved away meanwhile, starts nothing.
+    pub fn dragged(self: @&Desk, at: @BorderDrag) -> Vec<ClientMessage>
+        let pressed: bool = at.held and not self.dragging
+        self.dragging = at.held
+        let x: i64 = at.x as i64
+        let y: i64 = at.y as i64
+        if not at.held
+            let _ended: bool = self.tiling.end_drag()
+            return vec_new<ClientMessage>()
+        if pressed
+            let _gripped: bool = self.tiling.start_drag(x, y)
+            return vec_new<ClientMessage>()
+        let was: Vec<Place> = self.tiling.places()
+        if not self.tiling.drag_to(x, y)
+            return vec_new<ClientMessage>()
+        self.places_since(@was)
+
+    # A press gave client `client`'s `surface` the keyboard: a pane of the
+    # shown desktop is the selected one from now on. False for any other
+    # surface.
+    pub fn pressed(self: @&Desk, client: u32, surface: u32) -> bool
+        let i: i64 = match self.window_of(client, surface)
+            Some(found) => found
+            None => return false
+        let pane: SurfaceId = self.windows.get(i).pane
+        if self.tiling.desktop_holding(pane).unwrap_or(-1) != self.tiling.active()
+            return false
+        let _moved: bool = self.tiling.focus_on(pane)
+        true
+
+    # What prismd's input must be told since the last call: a GrabKeys when
+    # resize mode began or ended, and a SetBorders when a border moved,
+    # came, went, or is selected now.
+    pub fn input_changes(self: @&Desk) -> Vec<ClientMessage>
+        var out: Vec<ClientMessage> = vec_new<ClientMessage>()
+        let resizing: bool = self.is_resizing()
+        if resizing != self.keys_told
+            self.keys_told = resizing
+            out.push(ClientMessage.GrabKeys(resizing))
+        let borders: Vec<TileBorder> = self.borders()
+        if not same_borders(@borders, @self.borders_told)
+            self.borders_told = borders.clone()
+            out.push(ClientMessage.SetBorders(borders))
+        out
+
+    # The shown desktop's borders, the one resize mode selected marked in
+    # the focus ring's colour.
+    fn borders(self: @Desk) -> Vec<TileBorder>
+        let selected: Option<Rect> = self.tiling.resize_border()
+        let colour: u32 = ring(@Theme.default(), true).rim
+        var out: Vec<TileBorder> = vec_new<TileBorder>()
+        for gap in self.tiling.border_gaps()
+            let marked: bool = match selected
+                Some(s) => s.eq(gap)
+                None => false
+            out.push(TileBorder { gap: gap, mark: if marked then Some(colour) else None })
+        out
+
+    # A Place for each shown pane whose tile is not where `was` had it.
+    fn places_since(self: @Desk, was: @Vec<Place>) -> Vec<ClientMessage>
+        var out: Vec<ClientMessage> = vec_new<ClientMessage>()
+        for place in self.tiling.places()
+            if place.visible() and not is_placed(was, @place)
+                match self.window_holding(place.surface())
+                    Some(i) => out.push(place_message(self.windows.get(i), @place))
+                    None => pass
+        out
 
     fn switch(self: @&Desk, desktop: i64) -> Chorded
+        let _left: bool = self.tiling.leave_resize()
         let from: i64 = self.tiling.active()
         if not self.tiling.switch_to(desktop)
             return Chorded.Send(vec_new<ClientMessage>())
@@ -187,9 +300,7 @@ impl Desk
                 desktop: desktop, visible: place.visible(),
             }))
             if place.visible()
-                out.push(ClientMessage.Place(SurfacePlace {
-                    client: window.client, surface: window.surface, rect: place.rect(),
-                }))
+                out.push(place_message(window, @place))
         match self.focused()
             Some(f) => out.push(ClientMessage.FocusSurface(f))
             None => pass
@@ -207,3 +318,23 @@ impl Desk
             if self.windows.get(i).pane.raw() == pane.raw()
                 return Some(i)
         None
+
+fn place_message(window: Window, place: @Place) -> ClientMessage
+    ClientMessage.Place(SurfacePlace {
+        client: window.client, surface: window.surface, rect: place.rect(),
+    })
+
+# True when `places` shows `place`'s pane at the same rect.
+fn is_placed(places: @Vec<Place>, place: @Place) -> bool
+    for old in places
+        if old.surface().raw() == place.surface().raw()
+            return old.visible() and old.rect().eq(place.rect())
+    false
+
+fn same_borders(a: @Vec<TileBorder>, b: @Vec<TileBorder>) -> bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if not a.get(i).eq(@b[i])
+            return false
+    true
