@@ -21,6 +21,7 @@ Run with:
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -38,19 +39,10 @@ WRITTEN_CMDLINE = re.compile(
 
 # boot tool -> the session (or the tool itself) whose wait reads the line.
 BOOTS = {
-    "projects/harland/tools/test_dig_boot.sh": "dig_session.py",
-    "projects/harland/tools/test_dns_acceptance_boot.sh": "dns_acceptance_session.py",
-    "projects/harland/tools/test_grab_boot.sh": "grab_session.py",
     "projects/harland/tools/test_lx_net2g_boot.sh": "lx_net2g_session.py",
-    "projects/harland/tools/test_resolve_boot.sh": "resolve_session.py",
-    "projects/harland/tools/test_resolvd_boot.sh": "resolvd_session.py",
-    "projects/harland/tools/test_deckard_boot.sh": "deckard_session.py",
-    "projects/harland/tools/test_deckard_ssh_boot.sh": "deckard_ssh_session.py",
     "projects/harland/tools/test_deckard_monorepo_boot.sh": "deckard_monorepo_session.py",
     "projects/harland/tools/test_msix_boot.sh": "shell_session.py --net",
-    "projects/rperf/tools/test_indium_boot.sh": "indium_session.py",
     "projects/rperf/tools/matrix.py": "matrix.py",
-    "projects/tempest/tools/test_indium_boot.sh": "dump_session.py",
 }
 
 
@@ -66,6 +58,11 @@ def test_boots_keep_services_on_the_console():
             bad.append(f"{boot}'s session ({session}) waits on `[netd] configured`, "
                        f"but these command lines leave svcd's netd writing to "
                        f"/run/svcd.log; add `{CONSOLE_WORD}`: {missing}")
+    sys.path.insert(0, str(ROOT / "projects/harland/tools"))
+    import session_suite
+    bad += [f"session suite {name} waits on it too: add `{CONSOLE_WORD}`"
+            for name, suite in session_suite.SUITES.items()
+            if suite.nic and CONSOLE_WORD not in suite.words]
     assert not bad, "\n".join(bad)
 
 

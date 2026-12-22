@@ -1063,12 +1063,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
     console (#5115; projects/indium/tools/test_prism_boot.sh, held to it by
     test_ci_indium_prism.py), and Buddhafinger on harland's serial console
     (#4833, a step of its own since #4920; tools/test_harland_console.sh
-    exits 3 only for a missing tool), and ritz1 and ritz-lsp on Harland
-    (#4959; tools/test_ritz1_boot.sh likewise, SKIP without KVM), and the
-    whole toolchain on Harland building and running a program (#5094;
-    tools/test_toolchain_boot.sh likewise), and the self-host image carrying
-    the compiler sources, verified on the guest (#5233;
-    tools/test_selfhost_boot.sh likewise), and ritz1 built on the guest
+    exits 3 only for a missing tool), and the session suites
+    (tools/session_suite.sh likewise), and ritz1 built on the guest
     and copied out (#5688; tools/test_selfbuild_boot.sh likewise), and
     netd rebuilt on the guest and restarted signed under svcd (#6210;
     tools/test_netd_restart_boot.sh likewise), and netd edited on the guest
@@ -1127,20 +1123,20 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_wx_boot.sh vmx",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_esp_initramfs_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_shell_boot.sh",
         # Its two shards.
         *2 * ['KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 EXPECT_FAIL=smoke/fail '
               "EXPECT_CRASH=crash/panic KERNEL_WORDS=panic-on-request "
               "bash projects/harland/tools/boot_suite.sh smoke,core,crash"],
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_dig_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_grab_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_deckard_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_deckard_ssh_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/console" SKIP_BUILD=1 '
+        "bash projects/harland/tools/session_suite.sh console",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/net" SKIP_BUILD=1 '
+        "bash projects/harland/tools/session_suite.sh net",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/net-e1000e" SKIP_BUILD=1 '
+        "bash projects/harland/tools/session_suite.sh net-e1000e",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/lan" SKIP_BUILD=1 '
+        "bash projects/harland/tools/session_suite.sh lan",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/lan-e1000e" SKIP_BUILD=1 '
+        "bash projects/harland/tools/session_suite.sh lan-e1000e",
         'STAGES=install,reboot,storm KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-vmx-install" '
         "SKIP_BUILD=1 bash projects/harland/tools/test_lx_linux_boot.sh vmx",
         'STAGES=install,net,prism KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-vmx-net" '
@@ -1160,14 +1156,6 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/indium/tools/test_fde_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        "bash projects/rperf/tools/test_indium_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_resolvd_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_resolve_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_svcd_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_netd_svcd_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/dev-services" SKIP_BUILD=1 '
         "bash projects/indium/tools/test_dev_services_boot.sh",
@@ -1185,14 +1173,6 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_exchange_handover_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/netd-swap" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_netd_swap_live_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_login_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        "bash projects/ssh/tools/test_sshd_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        "bash projects/tempest/tools/test_indium_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_dns_acceptance_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_fbcon_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -1241,12 +1221,6 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_usb_boot.sh keyboard-hub",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/buddhafinger" SKIP_BUILD=1 '
         "bash projects/buddhafinger/tools/test_harland_console.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/ritz1" REQUIRE_KVM=1 SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_ritz1_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/toolchain" REQUIRE_KVM=1 SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_toolchain_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/selfhost" REQUIRE_KVM=1 SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_selfhost_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/selfbuild" REQUIRE_KVM=1 SKIP_BUILD=1 '
         "bash projects/harland/tools/test_selfbuild_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/selfbuild-netd" REQUIRE_KVM=1 SKIP_BUILD=1 '
@@ -2213,7 +2187,8 @@ def test_boot_steps_without_a_diff_base_all_run(boots, capsys):
 
 def test_is_boot_step_matches_the_workflows_boot_steps():
     """Every `Boot ...` step is a boot step, "Bootstrap ..." is not, and there
-    are 78 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
+    are 69 of them, sixteen of those listed here since folded into the five
+    session suites (AGAST #5060's "~21", plus the toolchain boot #5094,
     #5115's Prism boots, seven steps since #6124, the self-host image boot
     #5233, the dig boot #5123, the resolvd boot #5130, the two-profile resolve boot #5131, the DNS
     acceptance boot on fakelan #5133, the guest's ritz1 build #5688 and its
@@ -2252,7 +2227,7 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     under wx on VMX #6866, and netd edited on the guest and swapped live
     under ssh #6211)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 80, names
+    assert len(names) == 69, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -2763,6 +2738,46 @@ def test_a_boot_suite_reports_no_rows_a_previous_run_left(tmp_path, monkeypatch,
     out = capsys.readouterr().out
     assert "[build-all] Boot suites (exit 1)" in out
     assert "old/test" not in out
+
+
+# Each boot step the session suites replaced: the tests that carry it, which
+# ci_local reports by these names, and its script, which still runs it alone.
+H = "projects/harland/tools/"
+FOLDED_BOOTS = [
+    ("rzsh-prompt", ["console/shell", "console/reboot", "net/exit"], None),
+    ("dig-against-hermetic-dns", ["net/dig", "net-e1000e/dig", "lan/dig-lease"], H + "test_dig_boot.sh"),
+    ("grab-against-hermetic-http", ["net/grab"], H + "test_grab_boot.sh"),
+    ("clone-fetch-deckard", ["net/deckard"], H + "test_deckard_boot.sh"),
+    ("deckard-ssh", ["net/deckard-ssh"], H + "test_deckard_ssh_boot.sh"),
+    ("indium-rperf-rzsh", ["net/rperf"], "projects/rperf/tools/test_indium_boot.sh"),
+    ("resolve-through-resolvd-against", ["net/resolvd", "net-e1000e/resolvd"], H + "test_resolvd_boot.sh"),
+    ("resolve-name-resolver-profiles", ["net/resolve"], H + "test_resolve_boot.sh"),
+    ("svcd-supervising-service-manifest", ["console/svcd"], H + "test_svcd_boot.sh"),
+    ("console-login-authd", ["net-e1000e/login"], H + "test_login_boot.sh"),
+    ("indium-sshd", ["net/sshd"], "projects/ssh/tools/test_sshd_boot.sh"),
+    ("indium-dump-page-tempest", ["net/tempest"], "projects/tempest/tools/test_indium_boot.sh"),
+    ("fakelan-dns", ["lan/dns-acceptance", "lan-e1000e/dns-acceptance"], None),
+    ("ritz1-ritz-lsp", ["console/ritz1"], H + "test_ritz1_boot.sh"),
+    ("toolchain-ritz1-rllvm-rld", ["console/toolchain"], H + "test_toolchain_boot.sh"),
+    ("compiler-sources-src-rz", ["console/selfhost"], H + "test_selfhost_boot.sh"),
+]
+
+
+def test_every_folded_boot_is_a_test_of_a_suite_the_gate_boots():
+    sys.path.insert(0, str(ci_local.REPO_ROOT / H))
+    import session_suite
+    booted = {s.run.split()[-1] for s in ci_local.load_steps() if "session_suite.sh" in s.run}
+    real = {f"{suite}/{t.name}" for suite in booted for t in session_suite.SUITES[suite].tests}
+
+    def check(_step, tests, script):
+        assert set(tests) <= real, sorted(real)
+        if script is not None:
+            text = (ci_local.REPO_ROOT / script).read_text()
+            assert "session_suite.sh" in text
+            assert all(re.search(rf"(?<![\w/-]){t}(?![\w-])", text) for t in tests), text
+
+    assert booted == set(session_suite.SUITES), "every suite is a step"
+    assert_rows(check, [(row[0], row) for row in FOLDED_BOOTS])
 
 
 PARALLEL_BOOT_WF = """\
@@ -3710,12 +3725,12 @@ BOOT_STAGE_BOOTS = [
     'Boot harland with a VMX guest (hypercalls, timer, EPT)',
     'Boot harland and run ntk under wx on VMX',
     'Boot harland with the initramfs on the ESP (no virtio-blk)',
-    'Boot harland to an rzsh prompt (scripted serial session)',
     'Boot harland and run the smoke, core and crash suites (a result per test)',
-    'Boot harland and run /bin/dig against a hermetic DNS fixture',
-    'Boot harland and run /bin/grab against a hermetic HTTP(S) fixture',
-    'Boot harland and clone and fetch with /bin/deckard',
-    'Boot harland and clone, fetch and push over ssh with /bin/deckard',
+    'Boot the console suite (rzsh, svcd, ritz1, the toolchain, reboot)',
+    'Boot the net suite (dig, resolvd, resolve, tempest, grab, rperf, sshd, deckard)',
+    'Boot the net-e1000e suite (dig, resolvd, the console login)',
+    'Boot the lan suite (dig and DNS end to end on fakelan)',
+    'Boot the lan-e1000e suite (DNS end to end on fakelan)',
     "Boot harland and run Alpine's apk under lx on VMX (install, reboot, vfork storm)",
     'Boot harland and run apk, curl, wget, git, nc -l and a Prism build under lx on VMX',
     "Boot harland and run lx's vCPUs from runner APs on SVM (install, vfork storm)",
@@ -3725,10 +3740,6 @@ BOOT_STAGE_BOOTS = [
     "Boot make shell's machine and run linux, then on a CPU with no VMX or SVM",
     'Boot a 20G desktop disk and check df shows it on /home and /var',
     'Boot indium on an encrypted volume (right and wrong passphrase, plain disk)',
-    'Boot indium and run /bin/rperf from rzsh against the host',
-    'Boot harland and resolve through resolvd against a hermetic DNS fixture',
-    'Boot harland and resolve one name under two resolver profiles',
-    'Boot harland with svcd supervising a service from its manifest',
     'Boot harland with svcd supervising and restarting netd',
     'Boot the developer image with svcd in the shell and desktop modes',
     'Boot harland with netd on an igb PF and 2 SR-IOV VFs',
@@ -3738,10 +3749,6 @@ BOOT_STAGE_BOOTS = [
     'Boot harland handing the NIC between two processes without a reset',
     "Boot harland handing a service's app exchanges over with the NIC",
     'Boot harland swapping netd live under traffic',
-    'Boot harland to the console login and log in through authd',
-    "Boot indium with sshd and log in from the host's OpenSSH client",
-    'Boot indium and dump a page with /bin/tempest-dump from rzsh',
-    'Boot harland on fakelan and check DNS end to end',
     'Boot harland with no serial port (framebuffer console, panic screen)',
     "Boot harland with the loader's splash and quiet (splash kept, panic screen)",
     'Boot into Prism (the session, no serial console)',
@@ -3766,9 +3773,6 @@ BOOT_STAGE_BOOTS = [
     'Boot harland and type into rzsh on a USB keyboard polled from the tick',
     'Boot harland and type into rzsh on a USB keyboard behind a hub',
     "Boot Buddhafinger on harland's serial console (edit, save, reboot)",
-    'Boot ritz1 and ritz-lsp on harland (KVM, diagnostics over a pipe)',
-    'Boot the Harland toolchain (ritz1 -> rllvm -> rld builds and runs a program)',
-    'Boot harland with the compiler sources at /src/rz (guest sha256 manifest)',
     "Boot the dev box and build ritz1 on the guest (ritz1 -> rllvm -> rld), byte-identical to the host's build",
     "Boot the dev box and build netd on the guest, byte-identical to the host's build",
     "Boot the dev box and build release netd on the guest, byte-identical to the host's build",

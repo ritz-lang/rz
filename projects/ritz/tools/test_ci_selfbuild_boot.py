@@ -16,7 +16,7 @@ guest's size and sha256.
 These tests pin:
 
   * the wiring and the script's contract, in one table: the step runs after
-    the self-host boot and before the log upload, gates for real, SKIPs
+    the console suite and before the log upload, gates for real, SKIPs
     without KVM and has a timeout; the script consumes out/ read-only,
     stages the dev-box inputs, boots the guest program with a data disk and
     hands the log and the disk to the copy-out;
@@ -46,7 +46,7 @@ from case_table import assert_rows  # noqa: E402
 
 REPO = ci_local.REPO_ROOT
 SCRIPT = "projects/harland/tools/test_selfbuild_boot.sh"
-SELFHOST = "projects/harland/tools/test_selfhost_boot.sh"
+SUITES = "projects/harland/tools/session_suite.sh console"
 COPYOUT = REPO / "projects/harland/tools/selfbuild_copyout.py"
 GUEST = REPO / "projects/harland/tier1/src/selfbuild_check.ritz"
 
@@ -87,7 +87,7 @@ def _indices(steps: list[dict], script: str) -> list[int]:
 
 
 def test_the_step_script_and_guest_keep_their_contract():
-    """The step: after the self-host boot, before the log upload; a real gate
+    """The step: after the console suite (its selfhost test), before the log upload; a real gate
     that SKIPs without KVM; the script's own cap ends a hung guest before the
     step's timeout kills it, so the serial tail is printed.
 
@@ -105,7 +105,7 @@ def test_the_step_script_and_guest_keep_their_contract():
     guest = GUEST.read_text()
     steps = _build_all()
     [boot, netd, release] = _indices(steps, SCRIPT)
-    [selfhost] = _indices(steps, SELFHOST)
+    [console] = _indices(steps, SUITES)
     step = steps[boot]
     uploads = [i for i, s in enumerate(steps) if "upload-artifact" in str(s.get("uses", ""))]
     default = int(script.split("BOOT_TIMEOUT:-", 1)[1].split("}", 1)[0])
@@ -115,7 +115,7 @@ def test_the_step_script_and_guest_keep_their_contract():
         assert ok, why
 
     assert_rows(check, [
-        ("order", (boot > selfhost, "runs after the self-host boot")),
+        ("order", (boot > console, "runs after the suite that checks /src/rz")),
         ("upload", (bool(uploads) and min(uploads) > release, "selfbuild.log is uploaded")),
         ("netd", (netd == boot + 1 and steps[netd]["run"].rstrip().endswith("test_selfbuild_boot.sh netd")
                   and "boot-logs/selfbuild-netd" in steps[netd]["run"],

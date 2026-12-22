@@ -510,6 +510,7 @@ For QEMU it is a directory per mode; for EC2 it is a GPT disk
 | `mode=shell` | resolvd, then `rzsh` on the console, seeded POWER |
 | `mode=prism` / `prism-session` | the v1 desktop |
 | `mode=prism-v2` | the split session: prismd, authd, prism-session |
+| `mode=shell then=login` | `mode=shell`, then `mode=login` once its shell exits |
 | `mode=login` | authd, then `/bin/login` on the console; a login runs rzsh in its session's job |
 | `mode=test [suite=NAME]` (the default) | the Tier-1 suite, then power-off |
 | `run=PATH ARGS...` | one program, then power-off |

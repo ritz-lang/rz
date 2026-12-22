@@ -309,7 +309,8 @@ def test_the_guest_clones_the_monorepo_after_a_merge_and_the_slice_on_every_trai
         return {job: s for job, spec in jobs.items() for s in spec.get("steps") or []
                 if f"harland/tools/{script}" in str(s.get("run", ""))}
 
-    assert set(running("test_deckard_boot.sh")) == {"boots"}
+    # The slice is the net suite's `deckard` test (test_ci_local.py FOLDED_BOOTS).
+    assert set(running("session_suite.sh")) == {"boots"}
     guest = running("test_deckard_monorepo_boot.sh")
     assert set(guest) == {"deckard-monorepo-guest"}
     job, step = jobs["deckard-monorepo-guest"], guest["deckard-monorepo-guest"]

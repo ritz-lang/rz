@@ -190,10 +190,11 @@ def test_finished_aps_stay_alive_for_the_ap_call_ipi():
     order = [idle.index(s) for s in ("cpu_idle_begin()", "idle_take(cpu)", "cpu_idle_sleep()")]
     assert order == sorted(order), idle
     assert "idle_ready(cpu)" in _body(sched, "idle_take")
+    # The mailbox before a process: a process that never leaves its syscalls
+    # would otherwise keep the loop from the wakes its syscalls post.
     ready = _body(sched, "idle_ready")
-    order = [ready.index(s) for s in ("proc_pick_next()", "cpu_idle_cancel()",
-                                      "sched_switch_to(next)", "mbox_has_work(cpu)",
-                                      "mbox_drain()")]
+    order = [ready.index(s) for s in ("mbox_has_work(cpu)", "mbox_drain()",
+                                      "proc_pick_next()", "sched_switch_to(next)")]
     assert order == sorted(order), ready
     run = _body(smp, "smp_ap_run")
     assert "kstack_set_current(cpu_stack_top(cpu_idx, CPU_IST1))" in run

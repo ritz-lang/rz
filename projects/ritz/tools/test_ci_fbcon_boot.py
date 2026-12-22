@@ -38,7 +38,7 @@ import ci_local
 
 REPO = ci_local.REPO_ROOT
 FBCON_SCRIPT = "projects/harland/tools/test_fbcon_boot.sh"
-SHELL_SCRIPT = "projects/harland/tools/test_shell_boot.sh"
+SUITE_SCRIPT = "projects/harland/tools/session_suite.sh"
 DECODER = REPO / "projects/harland/tools/fbcon_screen.py"
 
 sys.path.insert(0, str(DECODER.parent))
@@ -64,11 +64,11 @@ def _indices(steps: list[dict], script: str) -> list[int]:
     return [i for i, s in enumerate(steps) if script in str(s.get("run", ""))]
 
 
-def test_fbcon_boot_runs_after_the_shell_boot_and_before_the_log_upload():
+def test_fbcon_boot_runs_after_the_session_suites_and_before_the_log_upload():
     assert (REPO / FBCON_SCRIPT).is_file()
     steps = _build_all()
     [fbcon] = _indices(steps, FBCON_SCRIPT)
-    assert fbcon > max(_indices(steps, SHELL_SCRIPT))
+    assert fbcon > max(_indices(steps, SUITE_SCRIPT))
     uploads = [
         i for i, s in enumerate(steps) if "upload-artifact" in str(s.get("uses", ""))
     ]

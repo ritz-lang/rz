@@ -868,7 +868,10 @@ REAL_DRIVER_ROWS = [
     # jamz-window's: the script and the driver it runs.
     ("projects/jamz/tools/test_jamz_window_boot.sh", True),
     ("projects/jamz/tools/jamz_window.py", True),
+    # A session suite's, its session's page server and the grab test's server.
     ("projects/tempest/tools/dump_session.py", True),
+    ("projects/tempest/test/page_server.py", True),
+    ("projects/grab/test/tls_fixture_server.py", True),
     ("projects/ritz/tools/check_test_budget.py", False),
     ("projects/ritz/tools/ci_local.py", False),
 ]
