@@ -296,6 +296,7 @@ def os_tree(tmp_path):
     (root / "projects/indium/tools/indium_build.py").write_text(STAGE_STUB)
     (root / "projects/indium/tools/indium_version.py").write_text(VERSION_STUB)
     (root / "projects/harland/tools/check_no_avx.py").write_text(NO_AVX_STUB)
+    (root / "projects/harland/tools/check_call_paths.py").write_text("import sys\nsys.exit(0)\n")
     # A clean git HEAD, so the source-tree key is non-empty and the build's
     # own output (ignored, as in the real tree) does not dirty it.
     (root / ".gitignore").write_text("build/\nout/\n")

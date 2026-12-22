@@ -47,7 +47,7 @@ import ritzlib.result
 import ritzlib.option
 import syscall.errno { Errno, errno_rc }
 import goliath.path { GOLIATH_PATH_MAX }
-import syscall.runtime.upath { user_path, user_path_following, user_cstr }
+import syscall.runtime.upath { UserPath, user_path_in, user_cstr_in, user_path_following }
 import fs.links { Follow }
 import syscall.runtime.process { current_pid }
 import syscall.numbers { Syscall }
@@ -197,6 +197,7 @@ fn stat_path(rdi: u64, rsi: u64, rdx: u64, follow: Follow, nr: u64) -> i64
 # path asks the caller to forward. The walk is the caller's to bracket
 # with the publication gate.
 fn stat_body(rdi: u64, rsi: u64, rdx: u64, follow: Follow, sys_here: bool) -> PathAttempt
+    # On the stack: stat runs on an AP, and the kernel heap is the BSP's.
     var path_buf: [GOLIATH_PATH_MAX]u8
     let path: StrView = match user_path_following(rdi, rsi, follow, @path_buf)
         Ok(p) => p
@@ -279,9 +280,9 @@ pub fn sys_mkdir_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_CREATE)
         klog("[syscall] mkdir denied (no namespace capability)\n")
         return Errno.Perm as i64
-    var path_buf: [GOLIATH_PATH_MAX]u8
-    match user_path_following(rdi, rsi, Follow.Parents, @path_buf)
-        Ok(path) =>
+    match user_path_in(rdi, rsi, Follow.Parents)
+        Ok(path_arg) =>
+            let path: StrView = path_arg.view()
             if not cap_ns_allows(current_pid(), path, CAP_RIGHT_CREATE)
                 return Errno.Perm as i64
             sys_mkdir(path)
@@ -397,9 +398,9 @@ pub fn sys_unlink_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_DELETE)
         klog("[syscall] unlink denied (no namespace capability)\n")
         return Errno.Perm as i64
-    var path_buf: [GOLIATH_PATH_MAX]u8
-    match user_path_following(rdi, rsi, Follow.Parents, @path_buf)
-        Ok(path) =>
+    match user_path_in(rdi, rsi, Follow.Parents)
+        Ok(path_arg) =>
+            let path: StrView = path_arg.view()
             if not cap_ns_allows(current_pid(), path, CAP_RIGHT_DELETE)
                 return Errno.Perm as i64
             errno_rc(sys_unlink(path))
@@ -409,9 +410,9 @@ pub fn sys_rmdir_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_DELETE)
         klog("[syscall] rmdir denied (no namespace capability)\n")
         return Errno.Perm as i64
-    var path_buf: [GOLIATH_PATH_MAX]u8
-    match user_path_following(rdi, rsi, Follow.Parents, @path_buf)
-        Ok(path) =>
+    match user_path_in(rdi, rsi, Follow.Parents)
+        Ok(path_arg) =>
+            let path: StrView = path_arg.view()
             if not cap_ns_allows(current_pid(), path, CAP_RIGHT_DELETE)
                 return Errno.Perm as i64
             errno_rc(sys_rmdir(path))
@@ -425,13 +426,13 @@ pub fn sys_rename_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not cap_process_has(pid, CAP_TYPE_NAMESPACE, CAP_RIGHT_DELETE) or not cap_process_has(pid, CAP_TYPE_NAMESPACE, CAP_RIGHT_CREATE)
         klog("[syscall] rename denied (no namespace capability)\n")
         return Errno.Perm as i64
-    var from_buf: [GOLIATH_PATH_MAX]u8
-    var to_buf: [GOLIATH_PATH_MAX]u8
-    let from: StrView = match user_path_following(rdi, rsi, Follow.Parents, @from_buf)
+    let from_arg: UserPath = match user_path_in(rdi, rsi, Follow.Parents)
         Ok(p) => p
         Err(e) => return e as i64
-    match user_path_following(rdx, r10, Follow.Parents, @to_buf)
-        Ok(to) =>
+    let from: StrView = from_arg.view()
+    match user_path_in(rdx, r10, Follow.Parents)
+        Ok(to_arg) =>
+            let to: StrView = to_arg.view()
             let moves: bool = cap_ns_allows(pid, from, CAP_RIGHT_DELETE)
             if not moves or not cap_ns_allows(pid, to, CAP_RIGHT_CREATE)
                 return Errno.Perm as i64
@@ -452,10 +453,10 @@ pub fn sys_symlink_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if uptr_check_read(rdi as *u8, rsi) != 0
         return Errno.Fault as i64
     let target: StrView = StrView { ptr: rdi as *u8, len: rsi as i64 }
-    var path_buf: [GOLIATH_PATH_MAX]u8
-    let path: StrView = match user_path_following(rdx, r10, Follow.Parents, @path_buf)
+    let path_arg: UserPath = match user_path_in(rdx, r10, Follow.Parents)
         Ok(p) => p
         Err(e) => return e as i64
+    let path: StrView = path_arg.view()
     if route_is_sys(path) or not cap_ns_allows(current_pid(), path, CAP_RIGHT_CREATE)
         return Errno.Perm as i64
     errno_rc(kfs_symlink(path, target))
@@ -490,6 +491,7 @@ fn readlink_forward(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
 # publication gate is dropped. `sys_here` answers
 # /sys here; otherwise a /sys path asks the caller to forward.
 fn readlink_body(rdi: u64, rsi: u64, rdx: u64, r10: u64, sys_here: bool) -> PathAttempt
+    # On the stack, as stat_body's.
     var path_buf: [GOLIATH_PATH_MAX]u8
     let path: StrView = match user_path_following(rdi, rsi, Follow.Parents, @path_buf)
         Ok(p) => p
@@ -523,10 +525,10 @@ pub fn sys_ftruncate_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
 pub fn sys_chmod_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_WRITE)
         return Errno.Perm as i64
-    var path_buf: [GOLIATH_PATH_MAX]u8
-    let path: StrView = match user_path_following(rdi, rsi, Follow.Last, @path_buf)
+    let path_arg: UserPath = match user_path_in(rdi, rsi, Follow.Last)
         Ok(p) => p
         Err(e) => return e as i64
+    let path: StrView = path_arg.view()
     if not cap_ns_allows(current_pid(), path, CAP_RIGHT_WRITE)
         return Errno.Perm as i64
     errno_rc(sys_chmod(path, rdx as u32))
@@ -542,13 +544,13 @@ pub fn sys_link_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_CREATE)
         klog("[syscall] link denied (no namespace capability)\n")
         return Errno.Perm as i64
-    var from_buf: [GOLIATH_PATH_MAX]u8
-    var to_buf: [GOLIATH_PATH_MAX]u8
-    let from: StrView = match user_path_following(rdi, rsi, Follow.Parents, @from_buf)
+    let from_arg: UserPath = match user_path_in(rdi, rsi, Follow.Parents)
         Ok(p) => p
         Err(e) => return e as i64
-    match user_path_following(rdx, r10, Follow.Parents, @to_buf)
-        Ok(to) =>
+    let from: StrView = from_arg.view()
+    match user_path_in(rdx, r10, Follow.Parents)
+        Ok(to_arg) =>
+            let to: StrView = to_arg.view()
             let pid: u32 = current_pid()
             let writes: bool = cap_ns_allows(pid, from, CAP_RIGHT_WRITE)
             if not writes or not cap_ns_allows(pid, to, CAP_RIGHT_CREATE)
@@ -570,11 +572,11 @@ pub fn sys_utimensat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let flags: i32 = r10 as i32
     if flags != 0 and flags != AT_SYMLINK_NOFOLLOW
         return Errno.Inval as i64
-    var path_buf: [GOLIATH_PATH_MAX]u8
     let follow: Follow = if flags == AT_SYMLINK_NOFOLLOW then Follow.Parents else Follow.Last
-    let path: StrView = match user_cstr(rsi, follow, @path_buf)
+    let path_arg: UserPath = match user_cstr_in(rsi, follow)
         Ok(p) => p
         Err(e) => return e as i64
+    let path: StrView = path_arg.view()
     if not cap_ns_allows(current_pid(), path, CAP_RIGHT_WRITE)
         return Errno.Perm as i64
     var when: SetModified = SetModified.Now
@@ -599,10 +601,10 @@ pub fn sys_statfs_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)
         klog("[syscall] statfs denied (no namespace capability)\n")
         return Errno.Perm as i64
-    var path_buf: [GOLIATH_PATH_MAX]u8
-    let path: StrView = match user_path(rdi, rsi, @path_buf)
+    let path_arg: UserPath = match user_path_in(rdi, rsi, Follow.Last)
         Ok(p) => p
         Err(e) => return e as i64
+    let path: StrView = path_arg.view()
     if not cap_ns_allows(current_pid(), path, CAP_RIGHT_READ)
         return Errno.Perm as i64
     if uptr_check_write(rdx as *u8, sizeof(Statfs) as u64) != 0
@@ -724,10 +726,10 @@ pub fn sys_readdir_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         klog("[syscall] readdir denied (no namespace capability)\n")
         return Errno.Perm as i64
     # The path, resolved against this process's cwd, and the output buffer.
-    var path_buf: [GOLIATH_PATH_MAX]u8
-    let path: StrView = match user_cstr(rdi, Follow.Last, @path_buf)
+    let path_arg: UserPath = match user_cstr_in(rdi, Follow.Last)
         Ok(p) => p
         Err(e) => return e as i64
+    let path: StrView = path_arg.view()
     let view: NsView = cap_ns_view(current_pid(), path, CAP_RIGHT_LIST)
     if view == NsView.Outside
         return Errno.Perm as i64

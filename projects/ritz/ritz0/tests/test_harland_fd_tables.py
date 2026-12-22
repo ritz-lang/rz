@@ -124,6 +124,14 @@ pub fn kfree(ptr: *u8) -> i32
 
 pub fn heap_live() -> i64
     g_live
+
+# ritzlib.memory's page source, as the kernel's platform.ritz gives it:
+# the kernel heap. The arena starts zeroed and is never reused.
+pub fn ritz_platform_page_map(len: i64) -> *u8
+    kalloc(len as u64)
+
+pub fn ritz_platform_page_unmap(p: *u8, len: i64) -> i32
+    kfree(p)
 """
 
 # Blob n (1-based) is file n's bytes; its id is hash[0] = n.
@@ -756,7 +764,9 @@ FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "goliath/blob_id.ritz"
               # strview's byte classes.
               str(RITZ_ROOT / "ritzlib" / "ascii.ritz"),
               # fs/syscall.ritz's rename hands a path to span_from_strview.
-              str(RITZ_ROOT / "ritzlib" / "span.ritz")]
+              str(RITZ_ROOT / "ritzlib" / "span.ritz"),
+              # fs/syscall.ritz looks a linked file's name up in a Vec.
+              str(RITZ_ROOT / "ritzlib" / "memory.ritz")]
 
 # --- per-process tables (fs/syscall.ritz) -----------------------------------------
 
@@ -769,6 +779,11 @@ import fs.vfs { O_RDONLY, O_WRONLY, O_CREAT, O_DIRECTORY }
 import ritzlib.span { span_from_ptr }
 import mm.heap { heap_live }
 import goliath.namespace { stub_writes, stub_holds, stub_open_holds }
+
+# open(2) of `path`, with the room its links are followed in.
+fn open_path(path: StrView, flags: i32, mode: u32) -> i64
+    var room: [4096]u8
+    sys_open(path, @room, flags, mode)
 
 fn reads(fd: i32, want: *u8, n: u64) -> bool
     var buf: [16]u8
@@ -792,15 +807,15 @@ fn main() -> i32
     let base: i64 = heap_live()
     if fs_process_start(1) != 0
         return 1
-    if sys_open(c"/a", 2, O_RDONLY, 420) != 3
+    if open_path("/a", O_RDONLY, 420) != 3
         return 2
     if fs_process_start(2) != 0 or fs_process_pid() != 2
         return 3
-    if sys_open(c"/b", 2, O_RDONLY, 420) != 3
+    if open_path("/b", O_RDONLY, 420) != 3
         return 4
     if not reads(3, c"bravo", 5)
         return 5
-    if sys_open(c"/w", 2, O_WRONLY | O_CREAT, 420) != 4 or sys_fs_write(4, c"hello", 5) != 5
+    if open_path("/w", O_WRONLY | O_CREAT, 420) != 4 or sys_fs_write(4, c"hello", 5) != 5
         return 6
     let writes: i32 = stub_writes()
     if fs_process_end() != 2
@@ -813,7 +828,7 @@ fn main() -> i32
         return 10
     if is_fs_fd(4) or sys_close(4) != Errno.BadF as i64
         return 11
-    if sys_open(c"/b", 2, O_RDONLY, 420) != 4
+    if open_path("/b", O_RDONLY, 420) != 4
         return 12
     if fs_process_end() != 2 or fs_process_pid() != 0 or fs_process_count() != 0
         return 13
@@ -860,14 +875,14 @@ fn main() -> i32
     let base: i64 = heap_live()
     if fs_process_start(1) != 0
         return 1
-    let d: i64 = sys_open(c"/d", 2, O_RDONLY | O_DIRECTORY, 0)
+    let d: i64 = open_path("/d", O_RDONLY | O_DIRECTORY, 0)
     if d != 3 or stub_open_holds() != 1
         return 2
-    if sys_open(c"/a", 2, O_RDONLY | O_DIRECTORY, 0) != Errno.NotDir as i64
+    if open_path("/a", O_RDONLY | O_DIRECTORY, 0) != Errno.NotDir as i64
         return 3
-    if sys_open(c"/d", 2, O_WRONLY | O_DIRECTORY, 0) != Errno.Inval as i64
+    if open_path("/d", O_WRONLY | O_DIRECTORY, 0) != Errno.Inval as i64
         return 4
-    if sys_open(c"/nope", 5, O_RDONLY | O_DIRECTORY, 0) != Errno.NoEnt as i64
+    if open_path("/nope", O_RDONLY | O_DIRECTORY, 0) != Errno.NoEnt as i64
         return 5
     var buf: [16]u8
     if sys_fs_read(d as i32, @buf[0], 16) != Errno.IsDir as i64
@@ -877,7 +892,7 @@ fn main() -> i32
         return 7
     if listed(d as i32, out) != 0
         return 8
-    let f: i64 = sys_open(c"/a", 2, O_RDONLY, 0)
+    let f: i64 = open_path("/a", O_RDONLY, 0)
     if listed(f as i32, out) != Errno.NotDir as i64
         return 9
     if listed(40, out) != Errno.BadF as i64
@@ -885,7 +900,7 @@ fn main() -> i32
     if sys_close(d as i32) != 0 or sys_close(f as i32) != 0 or stub_open_holds() != 0
         return 11
     # The slot's next file is a file again: no directory flag left behind
-    if sys_open(c"/a", 2, O_RDONLY, 0) != 3 or not reads(3, c"alpha", 5)
+    if open_path("/a", O_RDONLY, 0) != 3 or not reads(3, c"alpha", 5)
         return 12
     if fs_process_end() != 1 or heap_live() != base
         return 13
@@ -923,7 +938,7 @@ fn main() -> i32
     let base_live: i64 = heap_live()
     if fs_process_start(1) != 0
         return 2
-    let d: i64 = sys_open(c"/d", 2, O_RDONLY | O_DIRECTORY, 0)
+    let d: i64 = open_path("/d", O_RDONLY | O_DIRECTORY, 0)
     if d != 3
         return 3
     let dpath: StrView = match fs_dir_abs_path(d as i32)
@@ -1009,7 +1024,7 @@ fn main() -> i32
     while i < FS_MAX_PROCS + 8
         if fs_process_start(2) != 0
             return 2
-        if sys_open(c"/a", 2, O_RDONLY, 420) != 3
+        if open_path("/a", O_RDONLY, 420) != 3
             return 3
         if fs_process_end() != 1
             return 4
@@ -1044,17 +1059,17 @@ fn main() -> i32
         return 1
     var want: i64 = 3
     while want < FD_TABLE_CAP as i64
-        if sys_open(c"/a", 2, O_RDONLY, 420) != want
+        if open_path("/a", O_RDONLY, 420) != want
             return 2
         want = want + 1
-    if sys_open(c"/a", 2, O_RDONLY, 420) != Errno.MFile as i64
+    if open_path("/a", O_RDONLY, 420) != Errno.MFile as i64
         return 3
     var fd: i32 = 3
     while fd < FD_TABLE_CAP
         if sys_close(fd) != 0
             return 4
         fd = fd + 1
-    if sys_open(c"/a", 2, O_RDONLY, 420) != 3
+    if open_path("/a", O_RDONLY, 420) != 3
         return 5
     # stdio is not a filesystem fd
     if is_fs_fd(0) or is_fs_fd(2) or sys_close(1) != Errno.BadF as i64
@@ -1089,7 +1104,7 @@ fn main() -> i32
     let base: i64 = heap_live()
     if fs_process_start(1) != 0
         return 1
-    if sys_open(c"/a", 2, O_RDONLY, 420) != 3 or sys_dup(3) != 4
+    if open_path("/a", O_RDONLY, 420) != 3 or sys_dup(3) != 4
         return 2
     if not reads(4, c"al", 2) or not reads(3, c"pha", 3)
         return 3
@@ -1099,7 +1114,7 @@ fn main() -> i32
         return 5
     if sys_close(4) != 0 or is_fs_fd(4) or sys_close(4) != Errno.BadF as i64
         return 6
-    if sys_open(c"/w", 2, O_WRONLY | O_CREAT, 420) != 3 or sys_dup(3) != 4
+    if open_path("/w", O_WRONLY | O_CREAT, 420) != 3 or sys_dup(3) != 4
         return 7
     if sys_fs_write(3, c"he", 2) != 2 or sys_fs_write(4, c"llo", 3) != 3
         return 8
@@ -1110,7 +1125,7 @@ fn main() -> i32
         return 10
     if sys_dup(1) != Errno.BadF as i64 or sys_dup(9) != Errno.BadF as i64
         return 11
-    if sys_open(c"/a", 2, O_RDONLY, 420) != 3 or sys_dup(3) != 4
+    if open_path("/a", O_RDONLY, 420) != 3 or sys_dup(3) != 4
         return 12
     if fs_process_end() != 2 or heap_live() != base
         return 13
@@ -1146,9 +1161,9 @@ fn main() -> i32
     let base: i64 = heap_live()
     if fs_process_start(1) != 0
         return 1
-    if sys_open(c"/a", 2, O_RDONLY, 420) != 3 or not fs_close_is_local(3)
+    if open_path("/a", O_RDONLY, 420) != 3 or not fs_close_is_local(3)
         return 2
-    if sys_open(c"/w", 2, O_WRONLY | O_CREAT, 420) != 4 or fs_close_is_local(4)
+    if open_path("/w", O_WRONLY | O_CREAT, 420) != 4 or fs_close_is_local(4)
         return 3
     let held: i32 = stub_open_holds()
     if sys_close_parked(3) != 0 or is_fs_fd(3) or stub_open_holds() != held
@@ -1158,9 +1173,9 @@ fn main() -> i32
     if fs_close_is_local(40) or sys_close_parked(40) != Errno.BadF as i64
         return 6
     for n in 0..16
-        if sys_open(c"/a", 2, O_RDONLY, 420) != 3 or sys_close_parked(3) != 0
+        if open_path("/a", O_RDONLY, 420) != 3 or sys_close_parked(3) != 0
             return 7
-    if sys_open(c"/a", 2, O_RDONLY, 420) != 3 or fs_close_is_local(3)
+    if open_path("/a", O_RDONLY, 420) != 3 or fs_close_is_local(3)
         return 8
     if fs_process_end() != 2 or heap_live() != base or stub_open_holds() != 0
         return 9
@@ -1192,11 +1207,11 @@ fn main() -> i32
     let base: i64 = heap_live()
     if fs_process_start(1) != 0
         return 1
-    if sys_open(c"/a", 2, O_WRONLY, 420) != 3 or sys_dup(3) != 4
+    if open_path("/a", O_WRONLY, 420) != 3 or sys_dup(3) != 4
         return 2
-    if sys_open(c"/b", 2, O_WRONLY, 420) != 5
+    if open_path("/b", O_WRONLY, 420) != 5
         return 3
-    if fs_process_start(2) != 0 or sys_open(c"/a", 2, O_WRONLY, 420) != 3
+    if fs_process_start(2) != 0 or open_path("/a", O_WRONLY, 420) != 3
         return 4
     if sys_fs_write(3, c"kid", 3) != 3
         return 5

@@ -287,7 +287,7 @@ fn main() -> i32
     if put(1, "x") != Errno.BadF as i64 or sys_fs_read(3, @g_out[0], 1) != Errno.BadF as i64
         return 7
     # an open file is not a pipe
-    if sys_open(c"/a", 2, O_RDONLY, 420) != 5 or is_pipe_fd(5) or put(5, "x") != Errno.BadF as i64
+    if open_path("/a", O_RDONLY, 420) != 5 or is_pipe_fd(5) or put(5, "x") != Errno.BadF as i64
         return 8
     if put(4, "bye") != 3 or sys_close(4) != 0 or is_pipe_fd(4)
         return 9
@@ -378,7 +378,7 @@ fn main() -> i32
         return 11
     if fs_process_select(2) != 0 or fs_process_end() != 0 or fs_process_select(1) != 0
         return 12
-    if sys_open(c"/a", 2, O_RDONLY, 420) != 4
+    if open_path("/a", O_RDONLY, 420) != 4
         return 13
     let g: PipeFds = open_pipe()
     if spawn_with(2, SpawnStdio { stdin: g.read, stdout: 4, stderr: 2 })

@@ -464,6 +464,11 @@ if [ "$rc" -eq "$EXIT_SETUP" ]; then
     exit "$EXIT_SETUP"
 fi
 bash "$HARLAND_TOOLS/kernel_complaints.sh" "$LOG" || rc=1
+# The session is the deepest the gate boots: a syscall path past half the
+# stack fails here, while it still fits.
+if [ -f "$LOG" ]; then
+    bash "$HARLAND_TOOLS/stack_budget.sh" "$LOG" 50 || rc=1
+fi
 if [ "$rc" -ne 0 ]; then
     if grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$LOG" 2>/dev/null; then
         echo "FAIL: kernel exception or panic on the serial console"

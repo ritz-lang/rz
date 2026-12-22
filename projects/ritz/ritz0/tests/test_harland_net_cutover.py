@@ -204,7 +204,7 @@ def test_no_kernel_path_spawns_the_driver_binary():
 D9_CUTOVER_ROWS = (
     ("netd's protocol timers ride on DrvIrqWait, which reads WaitRequest.deadline as ShmWait does",
      DRIVER, "drv_irq_wait",
-     ("deadline_after_us(device_wait_ms(checked.deadline_ms) * US_PER_MS)",),
+     ("deadline_after_us(device_wait_ms(out.deadline_ms) * US_PER_MS)",),
      ("deadline_after_us(DEVICE_WAIT_MS",)),
     ("the deadline is capped at DEVICE_WAIT_MS", DRIVER, "device_wait_ms",
      ("if requested > DEVICE_WAIT_MS\n        return DEVICE_WAIT_MS",), ()),

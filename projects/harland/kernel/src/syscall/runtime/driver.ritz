@@ -230,29 +230,32 @@ fn fds_ready(plan: @WaitPlan) -> bool
             SourceKind.Shm | SourceKind.Channel => pass
     false
 
-# What copy_request found: the plan, with the listed sources resolved to
-# their objects, or the errno. Not a Result: VtdDma and goliath's
-# ErrorCode, both in this module's import closure, declare `Ok` too, so a
-# bare `Ok(x)` is ambiguous here and Result has no qualified constructor.
+# What copy_request found: where the records go, or the errno. Not a
+# Result: VtdDma and goliath's ErrorCode, both in this module's import
+# closure, declare `Ok` too, so a bare `Ok(x)` is ambiguous here and Result
+# has no qualified constructor.
 enum RequestCheck
-    Valid(CheckedRequest)
+    Valid(RequestOut)
     Refused(Errno)
 
-# A request copied into kernel memory and checked.
-struct CheckedRequest
-    plan: WaitPlan
+# A checked request's out range and deadline. The plan stays with the
+# caller: at WAIT_SOURCE_CAP sources it is too big to return by value, and
+# each copy is another frame's worth of a driver's syscall stack.
+struct RequestOut
     out: *WaitEvent         # the caller's out range, checked writable
     out_cap: u32
     _pad: u32
     deadline_ms: u64        # WaitRequest.deadline: ShmWait's, and DrvIrqWait's capped
 
-# The caller's request (`ureq`), copied into kernel memory and checked
-# against `plan` (the IRQ, or none), or the errno that refuses it: Fault,
-# Inval or Perm (above). Each listed source is copied before its handle is
-# checked, so the check reads the kernel's copy and never a second read of
-# the user array. The out range is checked too, so storing the result
-# cannot fault. Nothing is consumed here.
-fn copy_request(pid: u32, ureq: *WaitRequest, plan: WaitPlan) -> RequestCheck
+# The caller's request (`ureq`), copied into kernel memory and checked, its
+# listed sources added to `plan` (which holds the IRQ, or none), or the
+# errno that refuses it: Fault, Inval or Perm (above). A refused request
+# may have added some sources: the caller drops that plan. Each listed
+# source is copied before its handle is checked, so the check reads the
+# kernel's copy and never a second read of the user array. The out range
+# is checked too, so storing the result cannot fault. Nothing is consumed
+# here.
+fn copy_request(pid: u32, ureq: *WaitRequest, plan: @&WaitPlan) -> RequestCheck
     # Writable, for out_count.
     if uptr_check_write(ureq as *u8, sizeof(WaitRequest) as u64) != 0
         return RequestCheck.Refused(Errno.Fault)
@@ -264,16 +267,14 @@ fn copy_request(pid: u32, ureq: *WaitRequest, plan: WaitPlan) -> RequestCheck
     let count: u64 = req.source_count as u64
     if count > 0 and uptr_check_read(req.sources as *u8, count * sizeof(WaitSource) as u64) != 0
         return RequestCheck.Refused(Errno.Fault)
-    var checked: CheckedRequest
-    checked.plan = plan
     var i: u64 = 0
     while i < count
         let source: WaitSource = *(req.sources + i)
         if source.kind == SOURCE_FD
             match fd_source(source.handle)
                 Some(fd) =>
-                    let _listed: bool = checked.plan.add_fd(fd)
-                    checked.plan.watch_ptys(fd_pty_bit(fd))
+                    let _listed: bool = plan.add_fd(fd)
+                    plan.watch_ptys(fd_pty_bit(fd))
                 None => return RequestCheck.Refused(Errno.BadF)
             i = i + 1
             continue
@@ -281,10 +282,10 @@ fn copy_request(pid: u32, ureq: *WaitRequest, plan: WaitPlan) -> RequestCheck
             return RequestCheck.Refused(Errno.Inval)
         # A shm object's latch, else a channel endpoint; neither is Perm.
         let listed: bool = match held_object(pid, source.handle, CAP_TYPE_SHM)
-            Some(id) => wait_plan_add(@checked.plan, source.handle, id, source.mask)
+            Some(id) => wait_plan_add(plan, source.handle, id, source.mask)
             None =>
                 match held_endpoint(pid, source.handle)
-                    Some(id) => checked.plan.add_channel(source.handle, id)
+                    Some(id) => plan.add_channel(source.handle, id)
                     None => false
         if not listed
             return RequestCheck.Refused(Errno.Perm)
@@ -292,19 +293,20 @@ fn copy_request(pid: u32, ureq: *WaitRequest, plan: WaitPlan) -> RequestCheck
     if (req.flags & WAIT_INPUT) != 0
         if not cap_process_has(pid, CAP_TYPE_INPUT, CAP_RIGHT_READ)
             return RequestCheck.Refused(Errno.Perm)
-        checked.plan.add_input()
+        plan.add_input()
     if (req.flags & WAIT_STDIN) != 0
-        checked.plan.add_stdin()
-        checked.plan.watch_ptys(fd_pty_bit(0))
+        plan.add_stdin()
+        plan.watch_ptys(fd_pty_bit(0))
     if (req.flags & WAIT_CHILD) != 0
-        checked.plan.add_children()
+        plan.add_children()
     if uptr_check_write(req.out as *u8, req.out_cap as u64 * sizeof(WaitEvent) as u64) != 0
         return RequestCheck.Refused(Errno.Fault)
-    checked.out = req.out
-    checked.out_cap = req.out_cap
-    checked._pad = 0
-    checked.deadline_ms = req.deadline
-    RequestCheck.Valid(checked)
+    RequestCheck.Valid(RequestOut {
+        out: req.out,
+        out_cap: req.out_cap,
+        _pad: 0,
+        deadline_ms: req.deadline,
+    })
 
 # An ATTACH record copied out for an object that is already retired (an
 # app that exited before the service mapped its exchange): the record still
@@ -321,12 +323,13 @@ fn drop_if_retired(pid: u32, event: WaitEvent)
         let generation: u32 = (event.handle >> 32) as u32
         cap_revoke(cap_table_get(pid), cap_handle_init(index, generation))
 
-# Collect for the calling process (`pid`) under `checked`, parking on its
-# wait set until something matches or TSC `deadline` passes: 0 (the IRQ
+# Collect for the calling process (`pid`) under `plan` into `out`, parking
+# on its wait set until something matches or TSC `deadline` passes: 0 (the IRQ
 # record was copied), 2 (events without the IRQ) or 1 (the deadline), with
 # out_count written; Errno.Again when this CPU cannot park or the process
 # is marked to exit (nothing consumed; its return to user exits instead).
-fn wait_collect(pid: u32, ureq: *WaitRequest, checked: *CheckedRequest, deadline: u64) -> i64
+fn wait_collect(pid: u32, ureq: *WaitRequest, plan: @WaitPlan, out: RequestOut,
+        deadline: u64) -> i64
     disable_interrupts()
     if not waitq_can_park()
         enable_interrupts()
@@ -345,18 +348,18 @@ fn wait_collect(pid: u32, ureq: *WaitRequest, checked: *CheckedRequest, deadline
         # SMP_USER.md §2).
         if cpu_index() == PROC_BSP_CPU
             shm_detach_expired()
-        var got: Collected = waitset_collect(@checked.plan, pid as u64, checked.out_cap)
-        if checked.plan.with_input and input_records_pending()
-            let _ = got.add(0, EVENT_INPUT, checked.out_cap)
-        if checked.plan.with_stdin and stdin_readable()
-            let _ = got.add(0, EVENT_STDIN, checked.out_cap)
-        if checked.plan.with_children and proc_take_child_exit()
-            let _ = got.add(0, EVENT_CHILD, checked.out_cap)
-        collect_fds(@checked.plan, @&got, checked.out_cap)
+        var got: Collected = waitset_collect(plan, pid as u64, out.out_cap)
+        if plan.with_input and input_records_pending()
+            let _ = got.add(0, EVENT_INPUT, out.out_cap)
+        if plan.with_stdin and stdin_readable()
+            let _ = got.add(0, EVENT_STDIN, out.out_cap)
+        if plan.with_children and proc_take_child_exit()
+            let _ = got.add(0, EVENT_CHILD, out.out_cap)
+        collect_fds(plan, @&got, out.out_cap)
         if got.count > 0
             var i: u32 = 0
             while i < got.count
-                *(checked.out + i as u64) = got.events[i as i32]
+                *(out.out + i as u64) = got.events[i as i32]
                 drop_if_retired(pid, got.events[i as i32])
                 i = i + 1
             (*ureq).out_count = got.count
@@ -367,16 +370,16 @@ fn wait_collect(pid: u32, ureq: *WaitRequest, checked: *CheckedRequest, deadline
             result = 1
             break
         waitset_arm(slot, deadline)
-        waitset_watch_plan(slot, @checked.plan)
+        waitset_watch_plan(slot, plan)
         drv_irq_wait_parks = drv_irq_wait_parks + 1
         # The eventcount sleep (SMP_USER.md §4): announce BLOCKED with a
         # locked xchg, then re-check; a post that landed after the collect
         # above keeps it running ("sleep.announce", "sleep.recheck").
-        proc_block(BLOCK_WAIT, if checked.plan.with_children then WAIT_SET_CHILDREN else 0)
-        let input: bool = checked.plan.with_input and input_records_pending()
-        let stdin: bool = checked.plan.with_stdin and stdin_readable()
-        let child: bool = checked.plan.with_children and proc_child_exit_pending()
-        let sources: bool = fds_ready(@checked.plan) or waitset_pending(@checked.plan, pid as u64)
+        proc_block(BLOCK_WAIT, if plan.with_children then WAIT_SET_CHILDREN else 0)
+        let input: bool = plan.with_input and input_records_pending()
+        let stdin: bool = plan.with_stdin and stdin_readable()
+        let child: bool = plan.with_children and proc_child_exit_pending()
+        let sources: bool = fds_ready(plan) or waitset_pending(plan, pid as u64)
         if input or stdin or child or sources
             proc_unblock_current()
         sched_block()
@@ -390,12 +393,14 @@ fn drv_irq_wait(pid: u32, irq_handle: u64, ureq: *WaitRequest) -> i64
     let object_id: u64 = match held_object(pid, irq_handle, CAP_TYPE_IRQ)
         Some(id) => id
         None => return Errno.Perm as i64
-    var checked: CheckedRequest = match copy_request(pid, ureq, wait_plan_irq(irq_handle, object_id))
-        RequestCheck.Valid(c) => c
+    var plan: WaitPlan = wait_plan_irq(irq_handle, object_id)
+    let out: RequestOut = match copy_request(pid, ureq, @&plan)
+        RequestCheck.Valid(o) => o
         RequestCheck.Refused(e) => return e as i64
     if not irq_object_known(object_id)
         return Errno.NoDev as i64
-    wait_collect(pid, ureq, @checked, deadline_after_us(device_wait_ms(checked.deadline_ms) * US_PER_MS))
+    let deadline: u64 = deadline_after_us(device_wait_ms(out.deadline_ms) * US_PER_MS)
+    wait_collect(pid, ureq, @plan, out, deadline)
 
 # DrvIrqWait's wait: the caller's deadline in ms, at most DEVICE_WAIT_MS.
 pub fn device_wait_ms(requested: u64) -> u64
@@ -417,23 +422,24 @@ struct CheckedNotifies
 
 # What copy_notifies found (not a Result: see RequestCheck).
 enum NotifyCheck
-    Valid(CheckedNotifies)
+    Valid
     Refused(Errno)
 
-# The caller's `count` notifies at `unotes`, copied and checked (above):
-# Inval, Fault or Perm, or the list to post. Each entry is copied before its
-# handle and bits are checked; nothing is posted here. A pointer and a
-# count, not a [WaitEvent]: they are the caller's registers, user memory
-# that is no slice until uptr_check_read has passed, as copy_request's
-# `ureq`.
-fn copy_notifies(pid: u32, unotes: *WaitEvent, count: u64) -> NotifyCheck
+# The caller's `count` notifies at `unotes`, copied into `notes` and checked
+# (above): Valid with the list to post in `notes`, or Inval, Fault or Perm,
+# with `notes` to be dropped. The list stays with the caller: at
+# WAIT_NOTIFY_CAP entries it is too big to return by value, as
+# copy_request's plan is. Each entry is copied before its handle and bits are
+# checked; nothing is posted here. A pointer and a count, not a
+# [WaitEvent]: they are the caller's registers, user memory that is no
+# slice until uptr_check_read has passed, as copy_request's `ureq`.
+fn copy_notifies(pid: u32, unotes: *WaitEvent, count: u64, notes: @&CheckedNotifies) -> NotifyCheck
     if count > WAIT_NOTIFY_CAP as u64
         return NotifyCheck.Refused(Errno.Inval)
     if count > 0 and uptr_check_read(unotes as *u8, count * sizeof(WaitEvent) as u64) != 0
         return NotifyCheck.Refused(Errno.Fault)
-    var checked: CheckedNotifies
-    checked.count = count as u32
-    checked._pad = 0
+    notes.count = count as u32
+    notes._pad = 0
     var i: u64 = 0
     while i < count
         let note: WaitEvent = *(unotes + i)
@@ -442,10 +448,10 @@ fn copy_notifies(pid: u32, unotes: *WaitEvent, count: u64) -> NotifyCheck
             None => return NotifyCheck.Refused(Errno.Perm)
         if not notify_bits_ok(note.bits)
             return NotifyCheck.Refused(Errno.Inval)
-        checked.objects[i as i32] = object_id
-        checked.bits[i as i32] = note.bits
+        notes.objects[i as i32] = object_id
+        notes.bits[i as i32] = note.bits
         i = i + 1
-    NotifyCheck.Valid(checked)
+    NotifyCheck.Valid
 
 # drv_notify_wait for process `pid` (above): every check, then the posts,
 # then DrvIrqWait's wait. The i64 is the syscall table's return (a value or
@@ -454,11 +460,13 @@ fn drv_notify_wait(pid: u32, irq_handle: u64, ureq: *WaitRequest, unotes: *WaitE
     let object_id: u64 = match held_object(pid, irq_handle, CAP_TYPE_IRQ)
         Some(id) => id
         None => return Errno.Perm as i64
-    var checked: CheckedRequest = match copy_request(pid, ureq, wait_plan_irq(irq_handle, object_id))
-        RequestCheck.Valid(c) => c
+    var plan: WaitPlan = wait_plan_irq(irq_handle, object_id)
+    let out: RequestOut = match copy_request(pid, ureq, @&plan)
+        RequestCheck.Valid(o) => o
         RequestCheck.Refused(e) => return e as i64
-    let notes: CheckedNotifies = match copy_notifies(pid, unotes, count)
-        NotifyCheck.Valid(n) => n
+    var notes: CheckedNotifies
+    match copy_notifies(pid, unotes, count, @&notes)
+        NotifyCheck.Valid => pass
         NotifyCheck.Refused(e) => return e as i64
     if not irq_object_known(object_id)
         return Errno.NoDev as i64
@@ -470,7 +478,8 @@ fn drv_notify_wait(pid: u32, irq_handle: u64, ureq: *WaitRequest, unotes: *WaitE
         shm_notify(notes.objects[i as i32], pid as u64, notes.bits[i as i32])
         i = i + 1
     enable_interrupts()
-    wait_collect(pid, ureq, @checked, deadline_after_us(device_wait_ms(checked.deadline_ms) * US_PER_MS))
+    let deadline: u64 = deadline_after_us(device_wait_ms(out.deadline_ms) * US_PER_MS)
+    wait_collect(pid, ureq, @plan, out, deadline)
 
 # drv_notify_wait(irq_handle, request, notifies, count): the caller's page
 # table is loaded.
@@ -1075,13 +1084,14 @@ const SHM_WAIT_MAX_MS: u64 = 0xFFFFFFFFFFFFFFFF / US_PER_MS
 
 # shm_wait for process `pid` (above). `ureq` is the caller's request.
 fn shm_wait(pid: u32, ureq: *WaitRequest) -> i64
-    var checked: CheckedRequest = match copy_request(pid, ureq, wait_plan_new())
-        RequestCheck.Valid(c) => c
+    var plan: WaitPlan = wait_plan_new()
+    let out: RequestOut = match copy_request(pid, ureq, @&plan)
+        RequestCheck.Valid(o) => o
         RequestCheck.Refused(e) => return e as i64
-    var ms: u64 = checked.deadline_ms
+    var ms: u64 = out.deadline_ms
     if ms > SHM_WAIT_MAX_MS
         ms = SHM_WAIT_MAX_MS
-    wait_collect(pid, ureq, @checked, deadline_after_us(ms * US_PER_MS))
+    wait_collect(pid, ureq, @plan, out, deadline_after_us(ms * US_PER_MS))
 
 # shm_notify for process `pid` (above). `bits` is the caller's whole
 # register: a bit above the low 32 is no event bit either (Errno.Inval).

@@ -18,7 +18,6 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.path_norm { path_normalize_into }
 import goliath.namespace { LinkHit }
-import goliath.path { GOLIATH_PATH_MAX }
 
 # How many links one path may pass through before it is a loop: Linux's
 # MAXSYMLINKS.
@@ -46,22 +45,23 @@ pub trait LinkTable
 
 # `path` with its links followed as `follow` says, written into `buf`. The
 # view is `buf`'s. `path` must be absolute and normal, and may itself be a
-# view into `buf`.
+# view into `buf`. Each link is spliced and normalised in `buf` itself, so
+# a resolution holds no second path's worth of stack above the pool walk a
+# table may do.
 pub fn resolve_links<T: LinkTable>(table: @&T, path: StrView, follow: Follow, buf: [u8]) -> Result<StrView, LinkError>
     let follow_last: bool = match follow
         Last => true
         Parents => false
-    var scratch: [GOLIATH_PATH_MAX]u8
     var current: StrView = path
     var links: i64 = 0
     loop
         let hit: LinkHit = match table.first_link(current, follow_last)?
             Some(h) => h
-            None => return Ok(copied_into(current, buf)?)
+            None => return copied_into(current, buf)
         links += 1
         if links > LINKS_MAX
             return Err(LinkError.Loop)
-        let joined: StrView = splice(current, hit, @scratch)?
+        let joined: StrView = spliced(copied_into(current, buf)?, hit, buf)?
         current = match path_normalize_into("/", joined, buf)
             Ok(normal) => normal
             Err(_) => return Err(LinkError.TooLong)
@@ -76,19 +76,34 @@ fn copied_into(path: StrView, buf: [u8]) -> Result<StrView, LinkError>
         buf[i] = path.get(i)
     Ok(StrView { ptr: buf.ptr, len: path.len })
 
-# `path` with the link that ends at `hit.end` replaced by its target, into
-# `out`: the target, under the link's directory when it is relative, then
-# the rest of the path.
-fn splice(path: StrView, hit: LinkHit, out: [u8]) -> Result<StrView, LinkError>
+# `path`, a view of the start of `buf`, with the link that ends at
+# `hit.end` replaced by its target, in place: the target, under the link's
+# directory when it is relative, then the rest of the path. The target is
+# the table's, never a view of `buf`.
+fn spliced(path: StrView, hit: LinkHit, buf: [u8]) -> Result<StrView, LinkError>
     if hit.end < 1 or hit.end > path.len
         return Err(LinkError.TooLong)
-    var w: Appender = Appender { out: out, len: 0 }
-    if not hit.target.starts_with("/")
-        w.push(link_dir(path.take(hit.end)))?
-        w.push("/")?
-    w.push(hit.target)?
-    w.push(path.skip(hit.end))?
-    Ok(StrView { ptr: out.ptr, len: w.len })
+    # The link's directory and its `/` stay where they are.
+    let kept: i64 = if hit.target.starts_with("/") then 0 else link_dir(path.take(hit.end)).len + 1
+    let rest: i64 = path.len - hit.end
+    if hit.target.len > buf.len - kept - rest
+        return Err(LinkError.TooLong)
+    let rest_to: i64 = kept + hit.target.len
+    moved_within(buf, hit.end, rest_to, rest)
+    for i in 0..hit.target.len
+        buf[kept + i] = hit.target.get(i)
+    Ok(StrView { ptr: buf.ptr, len: rest_to + rest })
+
+# Move `n` bytes of `buf` from `from` to `to`, which may overlap.
+fn moved_within(buf: [u8], from: i64, to: i64, n: i64)
+    if to > from
+        var i: i64 = n
+        while i > 0
+            i -= 1
+            buf[to + i] = buf[from + i]
+    else
+        for i in 0..n
+            buf[to + i] = buf[from + i]
 
 # The directory holding the link at the end of `link_path`: the names
 # before its last `/`, which may be none (the root).
@@ -97,17 +112,3 @@ fn link_dir(link_path: StrView) -> StrView
     while slash > 0 and link_path.get(slash) != '/'
         slash -= 1
     link_path.take(slash)
-
-# Bytes appended to a fixed buffer.
-struct Appender
-    out: [u8]
-    len: i64
-
-impl Appender
-    fn push(self: @&Appender, text: StrView) -> Result<(), LinkError>
-        if text.len > self.out.len - self.len
-            return Err(LinkError.TooLong)
-        for i in 0..text.len
-            self.out[self.len + i] = text.get(i)
-        self.len += text.len
-        Ok(())

@@ -133,6 +133,7 @@ LOCAL_MODULES = {
     "indium_version",  # projects/indium/tools/, the image's one version
     "mkec2disk",  # projects/indium/tools/, the EC2 and release disk packer
     "mkinitramfs",  # projects/harland/tools/, the initramfs packer
+    "check_call_paths",  # projects/harland/tools/, the kernel's banned call paths
 }
 
 # Packages under tools/ whose modules are scanned too. smoke_stack is a package

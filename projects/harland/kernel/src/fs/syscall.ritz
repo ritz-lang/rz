@@ -42,7 +42,8 @@ import goliath.namespace {
 }
 import ritzlib.result
 import ritzlib.option
-import ritzlib.span { Span, span_from_ptr, span_from_strview }
+import ritzlib.span { Span, span_from_ptr, span_from_strview, span_from_vec }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import goliath.blob_id { blob_id_eq, BlobId, blob_id_zero, blob_id_is_zero, blob_id_copy }
 import goliath.blob_store { MemoryBlobStore, memory_store_get, memory_store_get_size }
 import mm.heap { kalloc, kfree }
@@ -489,8 +490,9 @@ fn sys_open_sys(p: *FsProc, path: StrView, flags: i32) -> i64
 # ============================================================================
 #
 # Arguments:
-#   path_ptr: pointer to path string
-#   path_len: length of path
+#   path: the path, absolute and normal; may be a view of `buf`
+#   buf: where its symbolic links are followed (AT_PATH_MAX bytes at least),
+#        so open holds no second path's worth of stack
 #   flags: open flags (O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, etc.)
 #   mode: with O_CREAT, the permission bits (07777 of it) a file this open
 #         creates gets; an existing file keeps its own
@@ -499,8 +501,8 @@ fn sys_open_sys(p: *FsProc, path: StrView, flags: i32) -> i64
 #   >= 0: file descriptor
 #   < 0: error code
 
-pub fn sys_open(path_ptr: *u8, path_len: u64, flags: i32, mode: u32) -> i64
-    sys_open_view(StrView { ptr: path_ptr, len: path_len as i64 }, flags, mode)
+pub fn sys_open(path: StrView, buf: [u8], flags: i32, mode: u32) -> i64
+    sys_open_view(path, buf, flags, mode)
 
 # Whether an open with `flags` gives an fd that can change the file.
 fn open_writes(flags: i32) -> bool
@@ -518,14 +520,13 @@ fn open_rights(flags: i32) -> u32
     rights
 
 # sys_open of a path already converted from the caller's registers; openat's
-# composed path arrives here too.
-fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
+# composed path arrives here too. `named` is resolved into `buf`, which it
+# may be a view of.
+fn sys_open_view(named: StrView, buf: [u8], flags: i32, mode: u32) -> i64
     let p: *FsProc = fs_current_proc()
     if p == 0 as *FsProc
         return Errno.Srch as i64
-    var link_buf: [4096]u8
-    let link_span: Span<u8> = span_from_ptr<u8>(@link_buf[0], AT_PATH_MAX)
-    let path: StrView = match open_target(named, flags, link_span)
+    let path: StrView = match open_target(named, flags, buf)
         Ok(target) => target
         Err(e) => return e as i64
     match cap_ns_view(p.pid as u32, path, open_rights(flags))
@@ -873,11 +874,12 @@ fn at_compose(base: StrView, path: StrView, out: Span<u8>) -> Result<i64, Errno>
 # through the same open as sys_open: the open flags and O_CREAT's mode. The
 # fd or an Errno as i64.
 pub fn sys_open_at(base: StrView, path: StrView, flags: i32, mode: u32) -> i64
-    var buf: [4096]u8
-    let n: i64 = match at_compose(base, path, span_from_ptr<u8>(@buf[0], AT_PATH_MAX))
+    var buf: [AT_PATH_MAX]u8
+    let room: [u8] = @buf
+    let n: i64 = match at_compose(base, path, room)
         Ok(len) => len
         Err(e) => return e as i64
-    sys_open_view(StrView { ptr: @buf[0], len: n }, flags, mode)
+    sys_open_view(StrView { ptr: room.ptr, len: n }, room, flags, mode)
 
 # The entry at `path` in `ns` as an fd opened on it records it. The path
 # resolved a moment ago, so a failure here is not expected: then a regular
@@ -1304,15 +1306,21 @@ fn fs_commit_bytes(old: Span<u8>, pending: Span<u8>, wpos: u64) -> Result<Commit
             kfree(merged)
             Err(Errno.Io)
 
-# The name f's commits write through, into `buf`: a file opened before or
-# after it was linked commits to whichever of its names is still there, so
-# a write through an fd whose name was unlinked reaches the others. A file
-# never linked commits to the path it was opened by. None once every name
-# of a linked file is gone: its bytes then reach no file.
-fn fs_commit_target(f: *FsFile, buf: [u8]) -> Option<StrView>
+# The name f's commits write through: a file opened before or after it was
+# linked commits to whichever of its names is still there, so a write
+# through an fd whose name was unlinked reaches the others. A file never
+# linked commits to the path it was opened by. None once every name of a
+# linked file is gone: its bytes then reach no file. A linked file's name
+# is looked up into `room`, a heap buffer rather than a path's worth of the
+# stack, since a close deep in a process's exit commits through here;
+# NoMem when there is none.
+fn fs_commit_target(f: *FsFile, room: @&Vec<u8>) -> Result<Option<StrView>, Errno>
     if f.meta.file == 0
-        return Some(StrView { ptr: f.path, len: f.path_len as i64 })
-    namespace_name_of(f.ns, f.meta.file, buf)
+        return Ok(Some(StrView { ptr: f.path, len: f.path_len as i64 }))
+    *room = vec_zeroed<u8>(AT_PATH_MAX)
+    if room.len == 0
+        return Err(Errno.NoMem)
+    Ok(namespace_name_of(f.ns, f.meta.file, span_from_vec<u8>(room)))
 
 # Write `bytes` back as f's file at `path` (fs_commit_target) through the
 # path routing: the persistent subtree at or below /var, the runtime tree
@@ -1353,13 +1361,16 @@ fn fs_flush_write_buffer(f: *FsFile, by: CloseBy) -> i32
                 var bytes: Span<u8> = c.bytes
                 if bytes.len == 0
                     bytes = span_from_ptr<u8>(@empty, 0)
-                var name_buf: [4096]u8
-                result = match fs_commit_target(f, span_from_ptr<u8>(@name_buf[0], AT_PATH_MAX))
-                    Some(path) =>
-                        match fs_commit_to_path(f, path, bytes)
-                            Ok(_) => 0
-                            Err(e) => e as i32
-                    None => 0
+                var name: Vec<u8> = vec_new<u8>()
+                result = match fs_commit_target(f, @&name)
+                    Ok(target) =>
+                        match target
+                            Some(path) =>
+                                match fs_commit_to_path(f, path, bytes)
+                                    Ok(_) => 0
+                                    Err(e) => e as i32
+                            None => 0
+                    Err(e) => e as i32
                 if c.owned != 0 as *u8
                     kfree(c.owned)
     if wbuf != 0 as *u8
@@ -1740,9 +1751,9 @@ fn fs_unit(rc: i32) -> Result<(), Errno>
 # every name is gone commits nothing and keeps its run, so the fd still
 # reads what it wrote.
 fn fs_commit_open(f: *FsFile, bytes: Span<u8>) -> Result<(), Errno>
-    var name_buf: [4096]u8
-    let path: StrView = match fs_commit_target(f, span_from_ptr<u8>(@name_buf[0], AT_PATH_MAX))
-        Some(name) => name
+    var name: Vec<u8> = vec_new<u8>()
+    let path: StrView = match fs_commit_target(f, @&name)?
+        Some(target) => target
         None => return Ok(())
     fs_commit_to_path(f, path, bytes)?
     # Holding the new blob before releasing the old one keeps the bytes

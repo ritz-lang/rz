@@ -39,8 +39,10 @@
 # With no foreground named, one for a process outside it (init always)
 # only drops the line.
 # The kill happens
-#   * in the IRQ 4 handler, when the interrupt came from a process (any
-#     non-zero CPL: a program computing in a loop), after its EOI;
+#   * on the return to user of the IRQ 4 handler, when the interrupt came
+#     from a process (any non-zero CPL: a program computing in a loop): the
+#     handler marks it to exit, and the return exits it on its own kernel
+#     stack, never on the IRQ's;
 #   * at the end of the syscall it interrupted (syscall_handler calls
 #     tty_console_check_intr), e.g. a program printing in a loop;
 #   * in read(0), which the interrupt wakes.
@@ -56,7 +58,10 @@ import tty.restore { tty_restore_set_attrs, tty_restore_set_fg, tty_restore_set_
 import ritzlib.option
 import ritzlib.result { Result }
 import syscall.errno { Errno }
-import proc.table { BLOCK_TTY, BLOCK_WAIT, proc_block, proc_wake, proc_current, proc_current_slot, proc_reap_pending }
+import proc.table {
+    BLOCK_TTY, BLOCK_WAIT, proc_block, proc_wake, proc_current, proc_current_pid,
+    proc_current_slot, proc_reap_pending, proc_mark_exit_as,
+}
 import proc.waitset {
     waitset_arm, waitset_disarm, waitset_watch_console, waitset_console_ready,
     waitset_input_changed,
@@ -162,7 +167,8 @@ fn tty_console_intr_due() -> bool
         return false
     true
 
-# Kill the foreground process for a Ctrl-C. Never returns.
+# Kill the foreground process for a Ctrl-C, from a syscall on its own
+# kernel stack. Never returns.
 fn tty_console_kill_foreground()
     g_ldisc.take_intr()
     process_kill_current(TTY_INTR_STATUS)
@@ -174,8 +180,17 @@ fn tty_console_kill_foreground()
 pub fn tty_console_irq(from_user: bool) -> bool
     tty_console_pull(from_user)
 
+# An IRQ handler's Ctrl-C for the process it interrupted at a non-zero CPL:
+# the process is marked to exit with TTY_INTR_STATUS, and the interrupt's
+# return to user exits it (isr_stubs.s irq_common, reap_if_marked) on its
+# own kernel stack. Its exit closes its files, far deeper than the 4 KiB
+# IRQ stack the handler runs on. Returns.
 pub fn tty_console_irq_kill()
-    tty_console_kill_foreground()
+    g_ldisc.take_intr()
+    match proc_mark_exit_as(proc_current_pid(), TTY_INTR_STATUS)
+        Ok(_) => pass
+        # init, which a Ctrl-C never ends (tty/fg.ritz), or no process.
+        Err(_) => pass
 
 # At the end of every syscall: deliver a Ctrl-C that arrived during it.
 pub fn tty_console_check_intr()

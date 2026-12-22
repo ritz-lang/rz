@@ -111,6 +111,10 @@ cp "$PROJECTS_DIR/harland/build/debug/HWINV.EFI" "$OUT_DIR/HWINV.EFI" || exit 1
 # qemu64 too): a VEX/EVEX instruction there is #UD, so no image holds one.
 python3 -I "$PROJECTS_DIR/harland/tools/check_no_avx.py" "$OUT_DIR/harland.elf" "$OUT_DIR/BOOTX64.EFI" "$OUT_DIR/HWINV.EFI" \
     || { echo "FAIL: the $COMPILER image holds AVX code"; exit 1; }
+# No IRQ handler reaches a process's exit (a 4 KiB stack), and no call an AP
+# runs puts a path on the BSP's heap.
+python3 -I "$PROJECTS_DIR/harland/tools/check_call_paths.py" "$OUT_DIR/harland.elf" \
+    || { echo "FAIL: the $COMPILER kernel calls what its call site cannot hold"; exit 1; }
 COMPILER="$COMPILER" python3 "$SCRIPT_DIR/indium_build.py" stage --no-build \
     --check-compiler "$COMPILER" "$OUT_DIR/initramfs" "$OUT_DIR/initramfs-test" \
     || { echo "FAIL: staging the initramfs packages failed"; exit 1; }
