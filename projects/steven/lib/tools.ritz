@@ -20,7 +20,7 @@ import lib.tool_core { Reach, ToolOutcome, outside_target, tool_ok }
 import lib.tool_fs { Seen, run_edit, run_multi_edit, run_read, run_write, seen_new }
 import lib.tool_grep { run_grep }
 import lib.checkpoints { Checkpoints, checkpoints_new }
-import lib.sandbox { Sandbox, sandbox_off }
+import lib.sandbox { Sandbox, copy_dirs, sandbox_off }
 import lib.progress { Progress, progress_off }
 import lib.tool_run { Shells, run_bash, shells_new }
 import lib.tool_walk { run_glob }
@@ -28,6 +28,7 @@ import lib.agents { Agent, find_agent, load_agents, task_description, task_schem
 import lib.mcp { Mcp, mcp_new }
 import lib.mcp_http { HttpLink }
 import lib.mcp_wire { McpError, ServerSpec }
+import lib.permissions { names_server_of }
 import lib.notebook { run_notebook_edit }
 import lib.todo { TodoList, todo_list_new }
 import lib.web { Web }
@@ -227,6 +228,7 @@ pub struct Registry
     grants: Vec<String>         # directories outside the root the user let writes into
     shells: Shells              # Bash's background shells
     mcp: Mcp                    # MCP servers' tools, listed after the kinds
+    mcp_kept: Option<Vec<i64>>  # the indexes in mcp of those keep_only left; None for all
     agents: Vec<Agent>          # the custom subagents Task may start
     task_text: String           # Task's description and schema with the
     task_shape: String          # agents named; empty while there are none
@@ -246,6 +248,7 @@ pub fn registry_new() -> Registry
         grants: vec_new<String>(),
         shells: shells_new(),
         mcp: mcp_new(),
+        mcp_kept: None,
         agents: vec_new<Agent>(),
         task_text: string_new(),
         task_shape: string_new(),
@@ -257,16 +260,16 @@ pub fn registry_new() -> Registry
 impl Registry
     # How many tools a request will list.
     pub fn len(self: @Registry) -> i64
-        self.kinds.len() + self.mcp.len()
+        self.kinds.len() + self.mcp_count()
 
     pub fn name_at(self: @Registry, i: i64) -> StrView
         if i >= self.kinds.len()
-            return self.mcp.name_at(i - self.kinds.len())
+            return self.mcp.name_at(self.mcp_index(i - self.kinds.len()))
         self.kinds[i].name()
 
     pub fn description_at(self: @Registry, i: i64) -> StrView
         if i >= self.kinds.len()
-            return self.mcp.description_at(i - self.kinds.len())
+            return self.mcp.description_at(self.mcp_index(i - self.kinds.len()))
         let kind: ToolKind = self.kinds[i]
         if kind == ToolKind.Task and not self.task_text.is_empty()
             return self.task_text.as_view()
@@ -275,7 +278,7 @@ impl Registry
     # The input_schema object, as JSON text.
     pub fn schema_at(self: @Registry, i: i64) -> StrView
         if i >= self.kinds.len()
-            return self.mcp.schema_at(i - self.kinds.len())
+            return self.mcp.schema_at(self.mcp_index(i - self.kinds.len()))
         let kind: ToolKind = self.kinds[i]
         if kind == ToolKind.Task and not self.task_shape.is_empty()
             return self.task_shape.as_view()
@@ -309,11 +312,29 @@ impl Registry
     pub fn has(self: @Registry, name: StrView) -> bool
         match tool_kind(name)
             Some(kind) => self.offers(kind)
-            None => self.mcp.has(name)
+            None => self.offers_mcp(name)
 
     pub fn offers(self: @Registry, kind: ToolKind) -> bool
         for i in 0..self.kinds.len()
             if self.kinds[i] == kind
+                return true
+        false
+
+    # How many MCP tools are offered.
+    fn mcp_count(self: @Registry) -> i64
+        match @self.mcp_kept
+            Some(kept) => kept.len()
+            None => self.mcp.len()
+
+    # The index in `mcp` of the `i`th MCP tool offered.
+    fn mcp_index(self: @Registry, i: i64) -> i64
+        match @self.mcp_kept
+            Some(kept) => kept[i]
+            None => i
+
+    fn offers_mcp(self: @Registry, name: StrView) -> bool
+        for i in 0..self.mcp_count()
+            if self.mcp.name_at(self.mcp_index(i)).eq(name)
                 return true
         false
 
@@ -345,15 +366,45 @@ impl Registry
     pub fn agent(self: @Registry, name: StrView) -> Option<@Agent>
         find_agent(@self.agents, name)
 
-    # Offer only the tools `names` lists, of those offered now.
+    # Offer only the tools `names` lists, of those offered now;
+    # `mcp__<server>` lists every tool of that MCP server.
     pub fn keep_only(self: @&Registry, names: @Vec<String>)
         var kept: Vec<ToolKind> = vec_new<ToolKind>()
         for i in 0..self.kinds.len()
             let kind: ToolKind = self.kinds[i]
-            for j in 0..names.len()
-                if names[j].as_view().eq(kind.name())
-                    kept.push(kind)
+            if lists(names, kind.name())
+                kept.push(kind)
+        var kept_mcp: Vec<i64> = vec_new<i64>()
+        for i in 0..self.mcp_count()
+            let at: i64 = self.mcp_index(i)
+            if lists(names, self.mcp.name_at(at))
+                kept_mcp.push(at)
         self.kinds = kept
+        self.mcp_kept = Some(kept_mcp)
+
+    # Give `child`, a subagent's registry, what this one may reach: a copy
+    # of the sandbox and the grants, and the running MCP servers and the
+    # checkpoints themselves, which are away until take_back.
+    pub fn lend_to(self: @&Registry, child: @&Registry)
+        child.sandbox = self.sandbox.clone()
+        child.grants = copy_dirs(@self.grants)
+        child.mcp = self.mcp.take()
+        child.checkpoints = self.checkpoints.take()
+        let resource_tools: [2]ToolKind = [ToolKind.ListMcpResources, ToolKind.ReadMcpResource]
+        for kind in resource_tools
+            if self.offers(kind)
+                child.add(kind)
+
+    # Take the MCP servers and the checkpoints back from `child`, with what
+    # the subagent's calls did to them.
+    pub fn take_back(self: @&Registry, child: @&Registry)
+        self.mcp = child.mcp.take()
+        self.checkpoints = child.checkpoints.take()
+
+    # Call the MCP tool `name` for the session itself, whichever tools the
+    # model is offered.
+    pub fn call_mcp(self: @&Registry, name: StrView, input: @Json) -> ToolOutcome
+        self.mcp.call(name, input)
 
     # Offer `kind`. A tool already offered is not listed twice.
     pub fn add(self: @&Registry, kind: ToolKind)
@@ -431,7 +482,7 @@ impl Registry
         let kind: ToolKind = match tool_kind(name)
             Some(k) => k
             None =>
-                if self.mcp.has(name)
+                if self.offers_mcp(name)
                     return self.mcp.call(name, input)
                 return unknown(name)
         if not self.offers(kind)
@@ -476,6 +527,14 @@ impl Registry
         match @self.web
             Some(web) => web.run(input)
             None => ToolOutcome { text: string_from("this build cannot fetch web pages"), is_error: true, attachment: None }
+
+# True when `names` lists the tool `name`, or the MCP server it is from.
+fn lists(names: @Vec<String>, name: StrView) -> bool
+    for i in 0..names.len()
+        let listed: StrView = names[i].as_view()
+        if listed.eq(name) or names_server_of(listed, name)
+            return true
+    false
 
 fn unknown(name: StrView) -> ToolOutcome
     var text: String = string_new()
