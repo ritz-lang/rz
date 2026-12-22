@@ -465,8 +465,8 @@ A `Key` is a press after the layout: `Char(c)` for a key that types, the
 rest by name. Modifiers are carried only where an app has a use for them,
 each as its own variant, so a widget that matches `Left` never sees
 Shift+Left: Shift+Tab is `BackTab`, Alt+Up and Alt+Down are `AltUp` and
-`AltDown`, Ctrl with a key that types is `Ctrl(c)` of the lower case of
-what it types, Alt with one is `Alt(c)`, Alt with Enter, Tab, Backspace
+`AltDown`, Ctrl+Up and Ctrl+Down are `CtrlUp` and `CtrlDown`, Ctrl with a
+key that types is `Ctrl(c)` of the lower case of what it types, Alt with one is `Alt(c)`, Alt with Enter, Tab, Backspace
 or Escape is `Alt` of the key's control code (`ENTER_CODE`, `TAB_CODE`,
 `BACKSPACE_CODE`, `ESCAPE_CODE`), F1..F12 are `F(n)`, Insert is `Insert`, a
 modifier pressed on its own is `Mod(m)`, and Shift with a navigation key is
