@@ -815,6 +815,25 @@ so each lookup is a random read of an index that outgrows memory.
   Ordinary writes stop at the first. Unlink and truncate may use the
   second. Snapshot and dataset destruction may use the third, and are
   built so that each step releases more than it consumes.
+- **The tiers** (`src/tier.ritz`). `Tier.leaves` gives the headroom an
+  operation of each tier must leave: `Write` 1/64 of the pool, at least 256
+  blocks (1 MiB) and at most an eighth of a pool too small for that;
+  `Reclaim` a quarter of what `Write` leaves; `Destroy` none. `Reclaim`
+  serves unlink, rmdir, a truncate that does not grow the file, an empty
+  write over a file, the reaper's steps, a scrub's cursor and damage
+  records, and the dataset record entry a key load adds, without which a
+  full keyed dataset could not be opened to be emptied. Everything else is
+  `Write`. `NoSpace` carries the tier that refused.
+- **An operation of the `Reclaim` tier waits before it is refused.** The
+  nodes it replaces come back only `FREE_DELAY` groups later, so many
+  unlinks in one group can use the tier up. The volume then commits, and
+  tries again, until the operation fits or `FREE_DELAY` commits in a row
+  reaped nothing. Each commit makes the changes before the operation
+  durable, as any commit does.
+- **A step of the reaper gains space.** It removes and shrinks items, so it
+  splits no node: every node it writes replaces one it frees, and the
+  records it drops are the gain. An item rewritten shorter merges its leaf
+  as a remove does, so inline files cut to nothing give back their nodes.
 - A full pool can therefore always be emptied. Deleting files that a
   snapshot still holds releases nothing and can exhaust the second tier;
   the error then says that a snapshot must go.

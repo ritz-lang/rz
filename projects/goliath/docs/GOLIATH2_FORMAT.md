@@ -393,8 +393,8 @@ device, and the uberblock names both devices. A Mirror(2) stays writable
 with one device absent (section 2, degraded commits): every block goes to
 the present stripe only, and the absent device's stripe is brought back by
 the resilver its commit marker bounds. `dump` prints the labels,
-the valid ring slots, each chunk's use, profile and stripes (`--chunks`),
-and the tree in a stable text form (`test/snapshots/test_pool_dump_*`).
+the valid ring slots, each chunk's use, profile and stripes and what each
+space tier leaves of the pool (`--chunks`), and the tree in a stable text form (`test/snapshots/test_pool_dump_*`).
 
 ## 4. Pointers: Ref and Place
 

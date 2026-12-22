@@ -44,6 +44,7 @@ import goliath.tree {
 }
 import goliath.pool_key { KeyError, Keyring, Sealer, SealTag, RecordKeys }
 import goliath.record_cache { RecordCache }
+import goliath.tier { Tier }
 import goliath.gang { GangHeader, GangPiece, GangError, GANG_MAX_PIECES, GANG_HEADER_BLOCKS }
 
 # Groups between a free and the reuse of the block.
@@ -99,12 +100,14 @@ impl SpaceSeal
 # releases `due`, then returns the blocks to write before the group's flush:
 # the record shows `due` free and holds the group's last allocation.
 # `free_blocks` is what `alloc` can still hand out (a block waiting in a
-# deferred free is not); `seal_blocks`, what the next `seal` allocates.
+# deferred free is not); `total_blocks`, the pool's size, free or not;
+# `seal_blocks`, what the next `seal` allocates.
 pub trait Space
     fn alloc(self: @&Self, blocks: u64, purpose: ChunkUse) -> Option<Laddr>
     fn release(self: @&Self, at: Laddr, blocks: u64)
     fn seal(self: @&Self, txg: u64, due: [FreeRun]) -> Result<SpaceSeal, TxgError>
     fn free_blocks(self: @Self) -> i64
+    fn total_blocks(self: @Self) -> i64
     fn seal_blocks(self: @Self) -> i64
 
 # Why one copy of a record could not be believed.
@@ -150,7 +153,7 @@ pub trait RootSink
 pub enum TxgError
     Tree(TreeError)
     Store(StoreError)       # a flush or the root commit failed
-    NoSpace                 # no free run for a dirty node or the space map's table
+    NoSpace(Tier)           # the tier that stopped a reservation; Destroy when no free run is left
     Space(SpaceError)       # the space map could not record the group
     Table(TableError)       # nor encode its chunk table
     Keys(FormatError)       # nor encode its key table
@@ -500,11 +503,11 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     pub fn promise(self: @&Groups<D, A>, blocks: i64)
         self.promised = blocks
 
-    # The blocks an operation may still reserve: the free blocks less what
-    # the open and quiesced groups' commits allocate (their dirty nodes, as
-    # gangs at worst, and their seals), what is promised, and the seals of
-    # the HELD_STATES groups after them, whose tables come back only then.
-    # Negative when more is owed than is free.
+    # The blocks nothing is owed, what the tiers leave included: the free
+    # blocks less what the open and quiesced groups' commits allocate (their
+    # dirty nodes, as gangs at worst, and their seals), what is promised, and
+    # the seals of the HELD_STATES groups after them, whose tables come back
+    # only then. Negative when more is owed than is free.
     pub fn headroom(self: @Groups<D, A>) -> i64
         var nodes: i64 = self.dirty_nodes(self.tree.root())
         var seals: i64 = 1 + HELD_STATES as i64
@@ -519,15 +522,20 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     fn dirty_nodes(self: @Groups<D, A>, root: NodeId) -> i64
         if self.locked then 0 else self.tree.dirty_postorder(root).len()
 
-    # Reserve `blocks`, the most an operation can allocate and dirty, before
-    # it changes anything: NoSpace, holding nothing, past the headroom. What
-    # the operation allocates or dirties then leaves the headroom by itself,
-    # so a grant is never given back.
-    pub fn reserve(self: @&Groups<D, A>, blocks: i64) -> Result<(), TxgError>
+    # The blocks an operation of `tier` may still reserve: the headroom less
+    # what the tier must leave. Negative once the pool is past its line.
+    pub fn room(self: @Groups<D, A>, tier: Tier) -> i64
+        self.headroom() - tier.leaves(self.space.total_blocks())
+
+    # Reserve `blocks`, the most an operation of `tier` can allocate and
+    # dirty, before it changes anything: NoSpace(tier), holding nothing, past
+    # the tier's room. What the operation allocates or dirties then leaves
+    # the headroom by itself, so a grant is never given back.
+    pub fn reserve(self: @&Groups<D, A>, blocks: i64, tier: Tier) -> Result<(), TxgError>
         self.check_writable()?
         self.check_usable()?
-        if blocks > self.headroom()
-            return Err(TxgError.NoSpace)
+        if blocks > self.room(tier)
+            return Err(TxgError.NoSpace(tier))
         Ok(())
 
     # True when the open group should close: it holds a change and is
@@ -689,7 +697,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
             let hash: u8 = self.tree.hash as u8
             let placed: Placed = match place_alloc(@&self.space, NODE_BLOCKS, hash, ChunkUse.Meta)
                 Some(p) => p
-                None => return Err(TxgError.NoSpace)
+                None => return Err(TxgError.NoSpace(Tier.Destroy))
             self.tree.set_address(dirty[i], placed.address())
             match placed
                 Placed.Run(_) => pass

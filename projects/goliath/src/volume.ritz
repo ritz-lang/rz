@@ -20,6 +20,11 @@
 # or a commit. A logged volume keeps the log's blocks for what it buffered
 # promised to its groups, so nothing else takes them.
 #
+# An unlink, an rmdir and a cut reserve from the room ordinary changes must
+# leave (tier.ritz), and one that finds even that taken commits until the
+# frees of the groups before it come back: a full pool can be emptied, in
+# one group or in many.
+#
 # Inode numbers are handed out above the largest one the volume holds at
 # open. Permissions are stored and reported, never checked (decision 7).
 # Symbolic links are never followed here: a path through one is refused with
@@ -62,7 +67,8 @@ import goliath.names { NameError, SipNames }
 import goliath.ref { Laddr }
 import goliath.record { RecordSize, KIND_EXTENT, link_key }
 import goliath.tree { NodeStore, Item, StoreError }
-import goliath.txg { Groups, Committed, Space, RootSink, RecordStore, TxgError }
+import goliath.tier { Tier }
+import goliath.txg { Groups, Committed, Space, RootSink, RecordStore, TxgError, FREE_DELAY }
 import goliath.reaper { Holds, Reaped, REAP_RECORDS, reap, next_intent }
 import goliath.reserve { Reserve, TreeChanges, groups_reserve, log_blocks }
 import goliath.op_cost { Cost, op_cost, record_bytes, write_cost, truncate_cost }
@@ -111,7 +117,7 @@ pub enum VolumeError
     Full                    # too many names share one hash for one item
     TooManyLinks
     TooLarge
-    NoSpace
+    NoSpace(Tier)           # the tier that had no room; Destroy when no block is left at all
     Io
     NotOpen                 # a file handle already closed
     ReadOnly                # the pool is mounted read-only
@@ -144,7 +150,7 @@ impl VolumeError
             VolumeError.Full => "too many names share one hash"
             VolumeError.TooManyLinks => "too many links"
             VolumeError.TooLarge => "the file is too large"
-            VolumeError.NoSpace => "the pool is full"
+            VolumeError.NoSpace(tier) => tier.refusal()
             VolumeError.Io => "the pool's devices could not be read"
             VolumeError.NotOpen => "the file is not open"
             VolumeError.ReadOnly => "the pool is mounted read-only"
@@ -198,7 +204,7 @@ struct Round
 
 fn txg_error(why: TxgError) -> VolumeError
     match why
-        TxgError.NoSpace => VolumeError.NoSpace
+        TxgError.NoSpace(tier) => VolumeError.NoSpace(tier)
         TxgError.ReadOnly => VolumeError.ReadOnly
         TxgError.Locked => VolumeError.Locked
         _ => VolumeError.Io
@@ -210,7 +216,7 @@ fn file_error(why: FileError) -> VolumeError
         FileError.NotAFile(_) => VolumeError.NotAFile
         FileError.NotALink(_) => VolumeError.NotALink
         FileError.TooLarge => VolumeError.TooLarge
-        FileError.NoSpace => VolumeError.NoSpace
+        FileError.NoSpace => VolumeError.NoSpace(Tier.Destroy)
         FileError.Busy(_) => VolumeError.Io
         FileError.Txg(t) => txg_error(t)
         FileError.Damaged(d) => VolumeError.Damaged(d.offset)
@@ -263,7 +269,7 @@ fn log_error(why: LogError) -> VolumeError
         LogError.File(f) => file_error(f)
         LogError.Dir(d) => dir_error(d)
         LogError.Txg(t) => txg_error(t)
-        LogError.NoSpace => VolumeError.NoSpace
+        LogError.NoSpace => VolumeError.NoSpace(Tier.Destroy)
         LogError.Store(_) => VolumeError.Io
         LogError.Format(_) => VolumeError.Io
         LogError.Key(k) =>
@@ -274,6 +280,15 @@ fn log_error(why: LogError) -> VolumeError
         LogError.Plain => VolumeError.LogDamaged
         LogError.Broken(_) => VolumeError.LogDamaged
         LogError.Failed => VolumeError.Io
+
+# Commits that reap nothing before every free made ahead of them is back.
+const FREE_WAIT: i64 = FREE_DELAY as i64
+
+# True when `why` refuses an operation of the Reclaim tier for space.
+fn reclaims(why: @VolumeError) -> bool
+    match *why
+        VolumeError.NoSpace(tier) => tier == Tier.Reclaim
+        _ => false
 
 # True when `why` refuses a file until a truncate's drop finishes.
 fn busy(why: @LogError) -> bool
@@ -605,24 +620,31 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     # Commit until no truncate has records left to drop, or until the
     # reaper has no room to drop any: a write into those records waits.
     fn settle(self: @&Volume<D, A>) -> Result<(), VolumeError>
-        while via_file<Option<u64>>(next_intent(@&self.g, 0))?.is_some()
-            let round: Round = self.commit_round()?
-            if round.reaped.starved and round.reaped.records == 0
-                break
+        var idle: i64 = 0
+        while idle < FREE_WAIT and via_file<Option<u64>>(next_intent(@&self.g, 0))?.is_some()
+            idle = self.reap_round(idle)?
         Ok(())
+
+    # Commit once; the commits in a row, `idle` before this one, that
+    # reaped nothing. At FREE_WAIT every earlier free is back, and waiting
+    # longer frees no more.
+    fn reap_round(self: @&Volume<D, A>, idle: i64) -> Result<i64, VolumeError>
+        let round: Round = self.commit_round()?
+        Ok(if round.reaped.is_idle() then idle + 1 else 0)
 
     # Run `op` on the open group, through the log when the volume has one,
     # its worst case reserved first.
     fn run(self: @&Volume<D, A>, op: LogOp) -> Result<(), VolumeError>
         self.unlocked()?
         let cost: Cost = via_file<Cost>(op_cost(@&self.g, @op))?
-        self.reserve(@cost)?
+        self.reserve_waiting(@cost)?
         self.run_reserved(@cost, op)
 
     # Run `op`, which a reservation of `cost` covers. An op refused Busy
     # waits for the reaper: commit, reserve `cost` again and run it again;
     # NoSpace when the reaper has no room to drop a record.
     fn run_reserved(self: @&Volume<D, A>, cost: @Cost, op: LogOp) -> Result<(), VolumeError>
+        var idle: i64 = 0
         loop
             let ran: Result<(), LogError> = if self.logged
                 log_run(@&self.log, @&self.g, @self.names, @op)
@@ -635,10 +657,23 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
                 Err(why) =>
                     if not busy(@why)
                         return Err(log_error(why))
-            let round: Round = self.commit_round()?
-            if round.reaped.starved and round.reaped.records == 0
-                return Err(VolumeError.NoSpace)
-            self.reserve(cost)?
+            idle = self.reap_round(idle)?
+            if idle == FREE_WAIT
+                return Err(VolumeError.NoSpace(Tier.Reclaim))
+            self.reserve_waiting(cost)?
+
+    # Reserve `cost`. One of the Reclaim tier that does not fit waits for
+    # the space earlier groups freed: it commits until it fits, or until no
+    # more comes back.
+    fn reserve_waiting(self: @&Volume<D, A>, cost: @Cost) -> Result<(), VolumeError>
+        var idle: i64 = 0
+        loop
+            let why: VolumeError = match self.reserve(cost)
+                Ok(_) => return Ok(())
+                Err(e) => e
+            if idle == FREE_WAIT or not reclaims(@why)
+                return Err(why)
+            idle = self.reap_round(idle)?
 
     # Reserve `cost` in the open group, with the log blocks it takes:
     # NoSpace, changing nothing, when it does not fit.
@@ -648,7 +683,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         var blocks: i64 = r.bound(cost.changes, cost.data).total()
         if self.logged
             blocks += log_blocks(cost.log)
-        via_txg<()>(self.g.reserve(blocks))
+        via_txg<()>(self.g.reserve(blocks, cost.tier))
 
     # Promise the groups the blocks the log takes for what it buffered and
     # the group's GroupClosed, the nodes of its head item, which the commit
@@ -951,7 +986,8 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         let keys: RecordKeys = via_key<RecordKeys>(record.writers(key, index))?
         let value: Vec<u8> = record.encode(key)
         let item: [17]u8 = dataset_record_key()
-        let cost: Cost = Cost { changes: TreeChanges.of(1, 0), data: 0, log: 0 }
+        # A full pool's dataset must unlock before anything in it can go.
+        let cost: Cost = Cost { changes: TreeChanges.of(1, 0), data: 0, log: 0, tier: Tier.Reclaim }
         self.reserve(@cost)?
         via_txg<()>(self.g.insert(@item, value[0..value.len()]))?
         self.loads.push(index)
@@ -1326,7 +1362,8 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     # with `mode` (0644 if None) when it is not there; with `excl` an
     # existing file is refused with Exists. A given `mode` is also set on
     # an existing file. The bytes are written before the old tail is cut, so
-    # a refused write leaves the old bytes at their length.
+    # a refused write leaves the old bytes at their length. No bytes over an
+    # existing file is a cut, which a full pool still takes.
     pub fn write(
         self: @&Volume<D, A>,
         path: StrView,
@@ -1362,7 +1399,9 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         match mode
             Some(_) => cost = cost.with(Cost.tree(TreeChanges.setattr()))
             None => pass
-        self.reserve(@cost)?
+        if found.is_some() and data.len == 0
+            cost = cost.from_tier(Tier.Reclaim)
+        self.reserve_waiting(@cost)?
         let ino: u64 = match found
             Some(existing) => existing
             None =>
@@ -1512,7 +1551,7 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
                 return Err(VolumeError.ReplayDue)
         let inserts: i64 = edit.puts.len() + (if rekeyed then 1 else 0)
         let changes: TreeChanges = TreeChanges.of(inserts, edit.removes.len())
-        let cost: Cost = Cost { changes: changes, data: 0, log: 0 }
+        let cost: Cost = Cost { changes: changes, data: 0, log: 0, tier: Tier.Write }
         match self.reserve(@cost)
             Ok(_) => pass
             Err(why) =>
