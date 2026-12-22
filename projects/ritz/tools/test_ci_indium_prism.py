@@ -915,17 +915,21 @@ def test_the_steven_boot_volume_is_a_disk_image():
 
 
 @pytest.mark.integration
-def test_boot_driver_reports_a_qemu_that_never_started(tmp_path):
-    """QEMU refusing its command line fails the boot at once, in its words."""
+def test_boot_driver_reports_a_qemu_that_never_started(tmp_path, monkeypatch, capsys):
+    """QEMU refusing its command line fails the boot at once, in its words.
+
+    The faces are stubs: load_faces builds angelo before the launch, which on
+    a host with no built compiler takes minutes, and no frame is read here."""
+    ps = _prism_session()
+    monkeypatch.setattr(ps, "load_faces", lambda: (0, {"SMALL": (8, 16, {}), "LARGE": (16, 32, {})}))
     began = time.monotonic()
-    r = subprocess.run(
-        [sys.executable, str(INDIUM / "tools" / "prism_session.py"), "watch",
-         "--qmp", str(tmp_path / "qmp.sock"), "--shots", str(tmp_path / "shots"),
+    rc = ps.main(
+        ["watch", "--qmp", str(tmp_path / "qmp.sock"), "--shots", str(tmp_path / "shots"),
          "--timeout", "60", "--",
-         sys.executable, "-c", "import sys; sys.exit('Directory does not fit in FAT16')"],
-        capture_output=True, text=True, timeout=120)
-    assert r.returncode == 1, (r.stdout, r.stderr)
-    assert "QEMU exited (1): Directory does not fit in FAT16 (phase splash)" in r.stdout, r.stdout
+         sys.executable, "-c", "import sys; sys.exit('Directory does not fit in FAT16')"])
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert "QEMU exited (1): Directory does not fit in FAT16 (phase splash)" in out, out
     assert time.monotonic() - began < 30, "it waited for the deadline"
 
 
