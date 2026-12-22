@@ -1,31 +1,41 @@
 import ritzlib.option { Option }
-import lib.tscclock { TscClock }
+import lib.tscclock { Reading, TscClock }
 
 const GHZ3: u64 = 3                     # ticks per nanosecond on a 3 GHz counter
 const SECOND: u64 = 1000000000
+const MS: u64 = 1000000
+
+# The host read `ns` between ticks `asked` and `answered`.
+fn sync_at(c: @&TscClock, asked: u64, answered: u64, ns: u64) -> u64
+    let reading: Reading = Reading { asked: asked, answered: answered, ns: ns }
+    c.sync(@reading)
+
+# The host read `ns` at tick `tsc`, in a call that took no time.
+fn prompt(c: @&TscClock, tsc: u64, ns: u64) -> u64
+    sync_at(c, tsc, tsc, ns)
 
 # A clock that has seen the host at tick 0 (time 5 s) and one second later.
 fn calibrated() -> TscClock
     var c: TscClock = TscClock.new()
-    let _first: u64 = c.sync(0, 5 * SECOND)
-    let _second: u64 = c.sync(SECOND * GHZ3, 6 * SECOND)
+    let _first: u64 = prompt(@&c, 0, 5 * SECOND)
+    let _second: u64 = prompt(@&c, SECOND * GHZ3, 6 * SECOND)
     c
 
 [[test]]
 fn test_tsc_clock_asks_the_host_until_it_knows_the_rate() -> i32
     var c: TscClock = TscClock.new()
     assert c.read(100).is_none(), "nothing known yet"
-    let _first: u64 = c.sync(0, 5 * SECOND)
+    let _first: u64 = prompt(@&c, 0, 5 * SECOND)
     assert c.read(100).is_none(), "one reading gives no rate"
     0
 
 [[test]]
 fn test_tsc_clock_keeps_its_anchor_while_readings_are_close() -> i32
     var c: TscClock = TscClock.new()
-    let _a: u64 = c.sync(0, 0)
-    let _b: u64 = c.sync(3000, 1000)
+    let _a: u64 = prompt(@&c, 0, 0)
+    let _b: u64 = prompt(@&c, 3000, 1000)
     assert c.read(3000).is_none(), "a microsecond apart is too close to time the counter"
-    let _c: u64 = c.sync(30000000, 10000000)
+    let _c: u64 = prompt(@&c, 30000000, 10000000)
     match c.read(60000000)
         Some(ns) =>
             assert ns == 20000000, "3 ticks a nanosecond, from the first reading"
@@ -53,7 +63,7 @@ fn test_tsc_clock_asks_the_host_once_its_reading_is_old() -> i32
 fn test_tsc_clock_never_goes_back() -> i32
     var c: TscClock = calibrated()
     let _ahead: Option<u64> = c.read(SECOND * GHZ3 + 200000000 * GHZ3)
-    let answer: u64 = c.sync(SECOND * GHZ3 + 210000000 * GHZ3, 6 * SECOND + 100000000)
+    let answer: u64 = prompt(@&c, 1210 * MS * GHZ3, 6 * SECOND + 100000000)
     assert answer == 6 * SECOND + 200000000, "the host ran slow: hold at what was answered"
     match c.read(SECOND * GHZ3 + 210000000 * GHZ3)
         Some(ns) =>
@@ -70,4 +80,113 @@ fn test_tsc_clock_survives_a_counter_behind_its_base() -> i32
             assert ns == 6 * SECOND, "an earlier tick reads as the base, not a wrap"
         None =>
             assert false, "fresh"
+    0
+
+# The host's reading of a clock that started with the counter: asked at
+# `asked` ms, read by the host at `read` ms, answered at `answered` ms.
+fn reading(c: @&TscClock, asked: u64, read: u64, answered: u64) -> u64
+    sync_at(c, asked * MS * GHZ3, answered * MS * GHZ3, read * MS)
+
+[[test]]
+fn test_tsc_clock_is_not_timed_by_a_stalled_reading() -> i32
+    var c: TscClock = TscClock.new()
+    let _first: u64 = reading(@&c, 100, 100, 100)
+    let stalled: u64 = reading(@&c, 111, 111, 411)
+    assert stalled == 111 * MS, "all that is known is the host's own answer"
+    assert c.read(420 * MS * GHZ3).is_none(), "11 ms of host time over 161 to 311 ms of counter"
+    let _later: u64 = reading(@&c, 420, 420, 420)
+    match c.read(520 * MS * GHZ3)
+        Some(ns) =>
+            assert ns == 520 * MS, "timed from the first reading, past the stalled one"
+        None =>
+            assert false, "320 ms between two prompt readings time the counter"
+    0
+
+[[test]]
+fn test_tsc_clock_counts_the_first_window_too() -> i32
+    var c: TscClock = TscClock.new()
+    let _first: u64 = reading(@&c, 0, 20, 20)
+    let _second: u64 = reading(@&c, 1005, 1005, 1015)
+    assert c.read(1016 * MS * GHZ3).is_none(), "1 s is 64 times the second window, not both"
+    0
+
+[[test]]
+fn test_tsc_clock_drops_a_stalled_first_reading_for_a_prompt_one() -> i32
+    var c: TscClock = TscClock.new()
+    let _stalled: u64 = reading(@&c, 0, 0, 300)
+    let _prompt: u64 = reading(@&c, 310, 310, 310)
+    let _second: u64 = reading(@&c, 330, 330, 330)
+    match c.read(430 * MS * GHZ3)
+        Some(ns) =>
+            assert ns == 430 * MS, "timed between the two prompt readings"
+        None =>
+            assert false, "two prompt readings 20 ms apart"
+    0
+
+[[test]]
+fn test_tsc_clock_counts_through_a_stalled_reading() -> i32
+    var c: TscClock = TscClock.new()
+    let _first: u64 = reading(@&c, 0, 0, 0)
+    let _second: u64 = reading(@&c, 1000, 1000, 1000)
+    let early: u64 = reading(@&c, 1300, 1300, 1500)
+    assert early == 1500 * MS, "the host read it as the call began: 200 ms have passed since"
+    match c.read(1700 * MS * GHZ3)
+        Some(ns) =>
+            assert ns == 1700 * MS, "counted on from the prompt reading, not the stalled one"
+        None =>
+            assert false, "a reading that agrees with the count keeps it fresh"
+    let late: u64 = reading(@&c, 1760, 1960, 1960)
+    assert late == 1960 * MS, "the host read it as the call ended"
+    0
+
+[[test]]
+fn test_tsc_clock_answers_inside_the_window_of_a_reading() -> i32
+    var c: TscClock = calibrated()
+    let window: u64 = 200 * MS * GHZ3
+    let asked: u64 = SECOND * GHZ3 + 300 * MS * GHZ3
+    let ahead: u64 = sync_at(@&c, asked, asked + window, 7 * SECOND)
+    assert ahead == 7 * SECOND, "never earlier than the host's answer"
+    var slow: TscClock = calibrated()
+    let behind: u64 = sync_at(@&slow, asked, asked + window, 6 * SECOND + 100 * MS)
+    assert behind == 6 * SECOND + 300 * MS, "nor later than that answer plus the call"
+    assert slow.read(asked + window).is_none(), "a count the host contradicts is not fresh"
+    0
+
+[[test]]
+fn test_tsc_clock_survives_a_reading_stalled_for_seconds() -> i32
+    var c: TscClock = calibrated()
+    let asked: u64 = SECOND * GHZ3 + SECOND * GHZ3
+    let answer: u64 = sync_at(@&c, asked, asked + 60 * SECOND * GHZ3, 7 * SECOND)
+    assert answer == 67 * SECOND, "a minute counted on the old rate"
+    0
+
+[[test]]
+fn test_tsc_clock_asks_every_time_when_the_counter_steps_back() -> i32
+    var c: TscClock = TscClock.new()
+    let _ahead: u64 = reading(@&c, 5000, 1000, 5000)
+    let _behind: u64 = reading(@&c, 100, 1100, 100)
+    assert c.read(110 * MS * GHZ3).is_none(), "a counter that went back times nothing"
+    0
+
+[[test]]
+fn test_tsc_clock_takes_a_reading_at_the_middle_of_its_window() -> i32
+    var c: TscClock = TscClock.new()
+    let _first: u64 = reading(@&c, 0, 0, 0)
+    let _second: u64 = reading(@&c, 1000, 1005, 1010)
+    match c.read(1105 * MS * GHZ3)
+        Some(ns) =>
+            assert ns == 1105 * MS, "counted from 1005 ms, not from the call's start or end"
+        None =>
+            assert false, "10 ms is a small window for a second"
+    0
+
+[[test]]
+fn test_tsc_clock_keeps_its_rate_over_a_long_idle() -> i32
+    var c: TscClock = calibrated()
+    let _woken: u64 = prompt(@&c, 11 * SECOND * GHZ3, 16 * SECOND)
+    match c.read(11 * SECOND * GHZ3 + 100 * MS * GHZ3)
+        Some(ns) =>
+            assert ns == 16 * SECOND + 100 * MS, "ten seconds overflow the fixed point"
+        None =>
+            assert false, "just synced"
     0
