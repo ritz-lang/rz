@@ -443,6 +443,10 @@ Harland is POSIX-*shaped*, not POSIX. The strategy is
   - `linux` opens an Alpine shell; `linux CMD...` runs one command;
   - the Alpine root is `/home/.linux/alpine`, and the host's `/home` is
     visible at the same path.
+- **Running Windows programs on Harland.** [`../../wx`](../../wx) is the
+  start of the personality: `wx` creates a VM on `libvm` and runs `ntk`, a
+  guest kernel written in Ritz, which prints one line and exits
+  (`tools/test_wx_boot.sh`). It loads no Windows program yet.
 
 ## 6. Indium, the distribution
 

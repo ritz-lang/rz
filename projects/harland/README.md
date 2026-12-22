@@ -126,7 +126,7 @@ Source layout:
   `boot_abi/test/test_layout.ritz` pins the field offsets. Change the
   handoff by appending fields and bumping `HARLAND_BOOT_VERSION`.
 - `libvm/`: a library package for programs that run a guest kernel in a VM
-  (`lx`), and for the guest kernels themselves: the guest-physical layout
+  (`lx`, `wx`), and for the guest kernels themselves: the guest-physical layout
   (`libvm.machine`), boot memory (`libvm.boot`), the vCPU run loop
   (`libvm.guest`) and the hypercall ring (`libvm.hyring`, `libvm.serve`).
   What a guest asks of its own host program goes through
