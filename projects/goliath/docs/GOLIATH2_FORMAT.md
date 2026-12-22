@@ -961,6 +961,12 @@ work.
     7  wake sync waiters; queue N's frees
 ```
 
+A block group N+1 takes while N syncs is free in the bitmaps step 3 writes:
+nothing N reaches is in it, and a crash before N+1 commits must not leave it
+held by nobody. Group N+1's own pages record it. The intent log's blocks
+among them are held at mount like any the space map does not record yet
+("The intent log" below).
+
 Three invariants make this safe at every instant:
 
 - **I1.** No block reachable from the last three committed roots is
@@ -1366,6 +1372,23 @@ what it has been shown not to do.
   last sync or commit acknowledged or of the one after it, compared byte
   for byte with the model at each; the mount then finishes every orphan and
   every truncate's drop, and the pool checks clean again.
+- **Crash enumeration over every path.** `test/test_crash_paths_*.ritz`
+  run one script over the paths that keep a pool consistent, together, on
+  a pool about full: log syncs while a group is syncing, the reap of a
+  file unlinked while open and a truncate's drop, each over several
+  groups, a fill to NoSpace, a scrub that meets a rotted copy, and the
+  emptying through the reserve. The device at fault stops after a write
+  and the power goes: its unflushed writes are lost, kept, kept in part
+  or kept with the next one torn, or, on a mirror, it comes back as it
+  was before the script. Each of its flushes lies in turn too, the power
+  going at each of the four after it. Every state mounts, replays its log
+  and holds the files as an operation from the last acknowledged on left
+  them; check names nothing but the rotted copy and what a lying side
+  lost, a scrub leaves neither, and every file then unlinks and the pool
+  checks clean. A single device that lied may lose more: its mount is
+  refused naming the damage, or its files are as some operation left them,
+  a lost range reading as damage. The tests take every eighth write and
+  flush, the faults in turn; `Extent.Every` runs all of them by hand.
 - **The intent log.** `test/test_zil.ritz` syncs operations and cuts the
   power: what a sync covered is replayed and what it did not is lost
   whole, a sync with no committed head commits, a second mount replays

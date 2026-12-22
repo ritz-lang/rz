@@ -61,8 +61,10 @@ pub struct SimDevice
     write_budget: i64         # sectors that may still be written; -1 unlimited
     write_calls: i64          # write calls that may still land; -1 unlimited
     writes: i64               # write calls that landed
-    torn: bool                # the write that runs out tears its sector
+    torn: bool                # the write that runs out lands in part
     lose_next_flush: bool     # the next flush acknowledges but does not commit
+    lie_in: i64               # flushes until one lies, 1 the next; 0 none does
+    flushed_at: Vec<i64>      # write calls that had landed at each flush
     lied: bool                # a flush lied: clean sectors may differ from the media
     rot_at: i64               # byte offset a read flips, or SIM_NO_ROT
     rot_mask: u8
@@ -82,6 +84,8 @@ pub fn sim_new(sectors: i64) -> SimDevice
         writes: 0,
         torn: false,
         lose_next_flush: false,
+        lie_in: 0,
+        flushed_at: vec_new<i64>(),
         lied: false,
         rot_at: SIM_NO_ROT,
         rot_mask: 0,
@@ -123,11 +127,20 @@ impl SimDevice
     pub fn write_count(self: @SimDevice) -> i64
         self.writes
 
+    # Whether the write a budget or a call limit runs out in tears.
     pub fn set_torn(self: @&SimDevice, torn: bool)
         self.torn = torn
 
     pub fn set_lose_next_flush(self: @&SimDevice, lie: bool)
         self.lose_next_flush = lie
+
+    # The `n`th flush from now, 1 the next, acknowledges without committing.
+    pub fn lose_flush(self: @&SimDevice, n: i64)
+        self.lie_in = n
+
+    # The write calls that had landed at each flush so far, in order.
+    pub fn flush_points(self: @SimDevice) -> Vec<i64>
+        self.flushed_at.clone()
 
     # Flip `mask` in the byte at `byte_off` every time it is read.
     pub fn rot_byte(self: @&SimDevice, byte_off: i64, mask: u8)
@@ -241,6 +254,19 @@ impl SimDevice
                     dst[j] = src[j]
         self.power_loss()
 
+    # A power cut on a cache that wrote back an arbitrary part of what was
+    # written since the last flush: each such sector reached the media or
+    # not by a coin `seed` fixes.
+    pub fn power_loss_keeping_some(self: @&SimDevice, seed: i64)
+        var state: u64 = seed as u64
+        var keep: Vec<i64> = vec_new<i64>()
+        for lba in 0..self.sectors
+            if self.dirty.get(lba) != 0
+                state = state *% 6364136223846793005 +% 1442695040888963407
+                if (state >> 63) == 1
+                    keep.push(lba)
+        self.power_loss_keeping(keep[0..keep.len()])
+
     # A power cut after a cache that wrote back every sector written since
     # the last flush: all of them reached the media.
     pub fn power_loss_keeping_all(self: @&SimDevice)
@@ -281,6 +307,8 @@ impl SimDevice
         if aimed > self.sectors - count
             return Err(IoError.OutOfRange)
         if self.write_calls == 0
+            if self.torn
+                self.tear(aimed, from)
             return Err(IoError.Failed)
         if self.write_calls > 0
             self.write_calls -= 1
@@ -307,10 +335,27 @@ impl SimDevice
                 self.write_budget = self.write_budget - 1
         Ok(())
 
+    # Land the first half of `from` at sector `lba`, ending inside a sector,
+    # as the write the power went out in; no later write tears.
+    fn tear(self: @&SimDevice, lba: i64, from: [u8])
+        self.torn = false
+        let landed: i64 = from.len / 2 + SIM_SECTOR_SIZE / 2
+        let base: i64 = lba * SIM_SECTOR_SIZE
+        let count: i64 = if landed < from.len then landed else from.len / 2
+        for i in 0..count
+            self.cache.set(base + i, from[i])
+        for s in 0..(count + SIM_SECTOR_SIZE - 1) / SIM_SECTOR_SIZE
+            self.dirty.set(lba + s, 1)
+
     pub fn flush(self: @&SimDevice) -> Result<(), IoError>
         if self.offline
             return Err(IoError.Offline)
         self.flushes = self.flushes + 1
+        self.flushed_at.push(self.writes)
+        if self.lie_in > 0
+            self.lie_in -= 1
+            if self.lie_in == 0
+                self.lose_next_flush = true
         if self.lose_next_flush
             # A flush that lies: the sectors never reach the media and the
             # cache is not trusted. A later power loss loses them.
