@@ -72,6 +72,9 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-di
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
 printf '%s\n' "$SHELL_CMDLINE" > "$ESP/harland/cmdline"
+# print-shell-qemu's machine boots SHELL_BOOT.img.
+python3 "$HARLAND_DIR/inventory/esp_image.py" build "$ESP.img" --no-readme --label HARLAND --dir "$ESP" >/dev/null \
+    || { echo "FAIL: building the boot volume failed"; exit 1; }
 
 # shell_argv ACCEL STORAGE: print-shell-qemu's words for a machine on
 # ACCEL, booting this ESP with STORAGE as its disk, into SHELL_ARGV.

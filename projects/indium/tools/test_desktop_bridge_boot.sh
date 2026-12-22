@@ -103,6 +103,9 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-di
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
 printf '%s\n' "-- mode=shell sshd=on" >"$ESP/harland/cmdline"
+# print-shell-qemu's machine boots SHELL_BOOT.img.
+python3 "$HARLAND_DIR/inventory/esp_image.py" build "$ESP.img" --no-readme --label HARLAND --dir "$ESP" >/dev/null \
+    || { echo "FAIL: building the boot volume failed"; exit 1; }
 
 # The desktop's disk and MAC, by the Makefile's rules for them.
 DISK="$WORK/desktop-home.qcow2"

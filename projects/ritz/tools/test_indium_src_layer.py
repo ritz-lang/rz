@@ -312,16 +312,19 @@ def test_cli_stage_refuses_an_exclusion_that_drops_a_package(repo, tmp_path):
     assert "rz list" in r.stderr
 
 
-def test_the_shipped_exclude_file_keeps_every_package():
-    """projects/indium/src.exclude against this checkout: the guard passes."""
-    src_layer = _load(SRC_LAYER, "indium_src_layer_real")
+def test_the_shipped_layer_leaves_out_no_tracked_file():
+    """docs/DISTRIBUTION.md section 6.5: programs open files at their
+    /src/rz paths (/bin/panda its assets), so an entry in src.exclude breaks
+    the program and not the build."""
+    src_layer = _load(SRC_LAYER, "indium_src_layer_whole")
     patterns = src_layer.read_exclude(REPO / "projects/indium/src.exclude")
-    files = src_layer.tracked(REPO, patterns)
-    for must in ("rz.toml", "projects/ritz/ritzlib/sys.ritz",
-                 "projects/ritz/runtime/harland/linker_pie.ld",
-                 "projects/indium/test/fixtures/devbox-pkg/ritz.toml",
-                 "projects/rz/testdata/fixtures/harland-workspace/rz.toml"):
-        assert must in {f.rel for f in files}, must
+    everything = {f.rel for f in src_layer.tracked(REPO, [])}
+    shipped = {f.rel for f in src_layer.tracked(REPO, patterns)}
+    assert sorted(everything - shipped) == []
+    panda = (REPO / "projects/panic-panda/src/harland.ritz").read_text()
+    root = re.search(r'^const ASSETS: StrView = "/src/rz/([^"]+)"$', panda, re.M)
+    assert root, "panda's asset path is not under /src/rz"
+    assert any(rel.startswith(root.group(1) + "/") for rel in shipped), root.group(1)
 
 
 def test_stage_refuses_a_directory_goliath_cannot_hold(src_layer, repo, tmp_path, monkeypatch):

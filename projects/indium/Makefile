@@ -47,8 +47,9 @@ INDIUM_TAR = $(BUILD_DIR)/indium-initramfs.tar
 # layer. `make release` and the EC2 disk pack it; every test boot keeps
 # INDIUM_TAR (`indium-test`).
 RELEASE_TAR = $(BUILD_DIR)/release-initramfs.tar
-# Each mode boots a QEMU vvfat directory: links to the one loader, kernel and
-# INDIUM_TAR, and its own harland/cmdline. Switching mode packs nothing.
+# Each mode's boot volume: a directory of links to the one loader, kernel and
+# INDIUM_TAR with its own harland/cmdline, and <directory>.img, the FAT32 disk
+# image of it that QEMU boots.
 BOOT_VOLUMES = $(BUILD_DIR)/boot
 SHELL_BOOT = $(BOOT_VOLUMES)/shell
 PRISM_BOOT = $(BOOT_VOLUMES)/prism
@@ -744,10 +745,12 @@ $(ALPINE_MINIROOTFS): $(ALPINE_TREE)
 print-alpine-file: $(ALPINE_MINIROOTFS)
 	@echo $(ALPINE_IMAGE_FILE)
 
-# A mode's boot volume (SHELL_BOOT, PRISM_BOOT, UNLOCK_BOOT): a directory QEMU serves as a
-# FAT disk, holding links to the loader, the kernel and the one image, and
-# the mode's command line, CMDLINE_<mode>. Explicit targets, not a pattern
-# under BOOT_VOLUMES, so a volume passed in at another path still builds.
+# A mode's boot volume (SHELL_BOOT, PRISM_BOOT, UNLOCK_BOOT): a directory
+# holding links to the loader, the kernel and the one image, and the mode's
+# command line, CMDLINE_<mode>, packed as $@.img for QEMU. An image, not
+# QEMU's own FAT view of the directory, which is FAT16 and holds 516 MB. The
+# rename leaves a running guest the disk it booted. Explicit targets, not a
+# pattern under BOOT_VOLUMES, so a volume passed in at another path still builds.
 $(SHELL_BOOT): MODE = shell
 $(PRISM_BOOT): MODE = prism
 $(UNLOCK_BOOT): MODE = unlock
@@ -759,7 +762,9 @@ $(SHELL_BOOT) $(PRISM_BOOT) $(UNLOCK_BOOT): kernel $(INDIUM_TAR) FORCE
 	printf '%s\n' '$(CMDLINE_$(MODE))' > $@/harland/cmdline
 	printf '@echo -off\nFS0:\\EFI\\BOOT\\BOOTX64.EFI\n' > $@/startup.nsh
 	$(if $(filter prism,$(MODE)),ln -sfr $(BOOT_SPLASH_DIR)/splash-*.xrgb $@/harland/)
-	@echo "boot volume $@: $$(cat $@/harland/cmdline)"
+	python3 $(HARLAND_DIR)/inventory/esp_image.py build $@.img.new --no-readme --label HARLAND --dir $@
+	mv -f $@.img.new $@.img
+	@echo "boot volume $@.img: $$(cat $@/harland/cmdline)"
 
 # Only prism's volume has the splash (linked above): the shell boots to the
 # console as it always has, over the loader's gradient.
@@ -814,7 +819,7 @@ $(FDE_TEST_STORAGE): tools/fde_image.py $(FDE_TEST_PASSPHRASE)
 # disk first, so the shell only needs one other disk for persistent /var.
 SHELL_QEMU = $(QEMU) $(QEMU_ACCEL) -smp 4 -m $(SHELL_RAM) $(QEMU_MACHINE) $(QEMU_IOMMU) \
 	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
-	-drive file=fat:$(SHELL_BOOT),format=raw,if=none,id=boot,readonly=on \
+	-drive file=$(SHELL_BOOT).img,format=raw,if=none,id=boot,readonly=on \
 	-device virtio-blk-pci,drive=boot,bootindex=1 \
 	-drive file=$(SHELL_STORAGE),format=qcow2,if=none,id=storage \
 	-device virtio-blk-pci,drive=storage \
@@ -873,7 +878,7 @@ PRISM_QEMU = $(QEMU) -smp 4 -m $(PRISM_RAM) $(QEMU_MACHINE) $(QEMU_IOMMU) \
 	-device ivshmem-plain,memdev=panda-mb \
 	-qmp unix:$(PANDA_QMP),server,nowait \
 	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
-	-drive file=fat:$(PRISM_BOOT),format=raw,if=none,id=boot,readonly=on \
+	-drive file=$(PRISM_BOOT).img,format=raw,if=none,id=boot,readonly=on \
 	-device virtio-blk-pci,drive=boot,bootindex=1 \
 	-drive file=$(PRISM_STORAGE),format=qcow2,if=none,id=storage \
 	-device virtio-blk-pci,drive=storage \
@@ -933,7 +938,7 @@ FDE_QEMU = $(QEMU) $(QEMU_ACCEL) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
 	$(PRISM_VIDEO_vga) -device $(PRISM_KEYBOARD) \
 	-qmp unix:$(FDE_QMP),server=on,wait=off \
 	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
-	-drive file=fat:$(FDE_BOOT),format=raw,if=none,id=boot,readonly=on \
+	-drive file=$(FDE_BOOT).img,format=raw,if=none,id=boot,readonly=on \
 	-device virtio-blk-pci,drive=boot,bootindex=1 \
 	-drive file=$(FDE_VOLUME),format=raw,if=none,id=storage \
 	-device virtio-blk-pci,drive=storage \

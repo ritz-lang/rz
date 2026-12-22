@@ -45,8 +45,9 @@
 # the whole hold: the pane reports the release, so there is no
 # keyboard-repeat gap. A panda boot
 # runs /bin/panda from the terminal on a machine with `make prism`'s ivshmem
-# window, its own ESP's image carrying panic-panda's assets at the
-# /src/rz path panda opens. prism_session.py's fake renderer answers each
+# window, its own image carrying the src layer every Indium image ships,
+# where panda opens its assets: one src.exclude drops fails this boot.
+# prism_session.py's fake renderer answers each
 # request with a solid frame (no host Vulkan): the frame must fill the
 # centered third, a pointer drag across it must leave at most three rows of
 # text on the terminal (panda reads its pty raw, so the session's `P x y b`
@@ -543,18 +544,19 @@ qemu_home+=(
 )
 
 # The panda machine: `make prism`'s ivshmem window, a 64 MiB
-# host file the fake renderer in prism_session.py fills, and its own ESP.
-# /bin/panda opens its assets under /src/rz, the src layer `make prism`'s
-# image carries and this run's image does not: the panda ESP's image adds
-# panic-panda's assets there, so no other boot packs 30 MB it never reads.
-PANDA_ESP="$WORK/panda-esp"
+# host file the fake renderer in prism_session.py fills, and its own boot
+# volume. /bin/panda opens its assets under /src/rz, the src layer `make
+# prism`'s image carries and this run's shared image does not. The panda
+# image adds that layer as src_layer.py ships it, so an asset missing from
+# the real image is missing here. Its volume is a FAT32 image: a `fat:rw:`
+# directory is FAT16, which holds 516 MB.
+PANDA_ESP_IMG="$WORK/panda-esp.img"
 PANDA_SHM="$WORK/panda-shm"
-PANDA_ASSETS="/src/rz/projects/panic-panda/assets"
 qemu_panda=()
 for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
     if [ "${qemu_machine[$i]}" = "-drive" ] \
             && [ "${qemu_machine[$((i + 1))]:-}" = "format=raw,file=fat:rw:$WORK/esp" ]; then
-        qemu_panda+=(-drive "format=raw,file=fat:rw:$PANDA_ESP")
+        qemu_panda+=(-drive "format=raw,file=$PANDA_ESP_IMG")
         i=$((i + 1))
         continue
     fi
@@ -1282,19 +1284,23 @@ stage_idle() {
     echo "PASS: the idle desktop, dash and netd each stay under their syscall budget"
 }
 
-# The panda boot: its ESP is the shared one's loader and
-# kernel with an image that also carries panda's assets, and its ivshmem
+# The panda boot: its volume is the shared one's loader and
+# kernel with an image that also carries the src layer, and its ivshmem
 # window starts empty, so no request is acked before panda publishes one.
 stage_panda() {
     local rc=0 out marker
     [ -f "$INITRAMFS_BIN/panda.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/panda.elf" >&2; return 1; }
-    mkdir -p "$PANDA_ESP/EFI/BOOT" "$PANDA_ESP/harland"
-    pack_initramfs "$PANDA_ESP/harland/initramfs.tar" \
-            --dir "$PROJECTS_DIR/panic-panda/assets:$PANDA_ASSETS" \
+    python3 "$INDIUM_DIR/tools/src_layer.py" stage --root "$ROOT_DIR" --out "$WORK/panda-src" >/dev/null \
+        || { echo "FAIL: the /src/rz layer did not stage" >&2; return 1; }
+    pack_initramfs "$WORK/panda-initramfs.tar" --layer "$WORK/panda-src/src.tar" \
         || { echo "FAIL: mkinitramfs failed for the panda image" >&2; return 1; }
-    cp "$LOADER_EFI" "$PANDA_ESP/EFI/BOOT/BOOTX64.EFI"
-    cp "$KERNEL_ELF" "$PANDA_ESP/harland/kernel.elf"
-    printf '%s\n' "$PRISM_CMDLINE" > "$PANDA_ESP/harland/cmdline"
+    printf '%s\n' "$PRISM_CMDLINE" > "$WORK/panda-cmdline"
+    python3 "$PROJECTS_DIR/harland/inventory/esp_image.py" build "$PANDA_ESP_IMG" --no-readme --label HARLAND \
+            --file "EFI/BOOT/BOOTX64.EFI=$LOADER_EFI" \
+            --file "harland/kernel.elf=$KERNEL_ELF" \
+            --file "harland/initramfs.tar=$WORK/panda-initramfs.tar" \
+            --file "harland/cmdline=$WORK/panda-cmdline" >/dev/null \
+        || { echo "FAIL: building the panda boot volume failed" >&2; return 1; }
     rm -f "$PANDA_SHM"
     truncate -s 64M "$PANDA_SHM"
     out="$(boot panda none panda)" || rc=1

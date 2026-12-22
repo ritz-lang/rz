@@ -140,7 +140,7 @@ passphrase still only ever comes from a file.
 | Variable | Default | What it is |
 |---|---|---|
 | `FDE_VOLUME` | `build/fde/storage.raw` | the storage disk, attached `format=raw` |
-| `FDE_BOOT` | `build/boot/unlock` | the boot volume (`mode=unlock`, `make unlock-image`) |
+| `FDE_BOOT` | `build/boot/unlock` | the boot volume (`mode=unlock`, `make unlock-image`); QEMU boots `$(FDE_BOOT).img`, packed from that directory |
 | `FDE_QMP` | `build/fde.qmp` | the QMP socket |
 | `QEMU_DISPLAY` | a window | `-display none` for a headless run |
 

@@ -167,7 +167,7 @@ def test_prism_target_boots_the_translating_machine_on_a_display():
     assert f"-device {NET_DEV}" in qemu, qemu
     assert "iommu_platform=on" in qemu and "disable-legacy=on" in qemu
     # Prism's boot volume, not the shell's or the BIOS image.
-    assert "file=fat:build/boot/prism," in qemu, qemu
+    assert "file=build/boot/prism.img,format=raw,if=none,id=boot,readonly=on" in qemu, qemu
     assert "build/boot/shell" not in qemu and "indium.iso" not in qemu, qemu
     assert "-cdrom" not in qemu, qemu
     # The GOP mode is the virtio-gpu's EDID, and QEMU's default std VGA
@@ -341,17 +341,41 @@ def test_prism_boots_the_one_image_in_prism_mode():
     assert "prism-initramfs.tar" not in r.stdout, r.stdout
 
 
+@pytest.mark.unit
+def test_the_panda_boot_reads_its_assets_from_the_shipped_src_layer():
+    """/bin/panda opens its assets under /src/rz. The boot packs the layer
+    every image ships, so an asset src.exclude drops fails it; packing the
+    assets from the checkout would hide that."""
+    script = BOOT_SCRIPT.read_text()
+    stage = script[script.index("stage_panda() {"):script.index("# steven from the terminal:")]
+    assert 'src_layer.py" stage' in stage and '--layer "$WORK/panda-src/src.tar"' in stage, stage
+    assert "panic-panda/assets" not in stage and "PANDA_ASSETS" not in script, stage
+    assert 'inventory/esp_image.py" build "$PANDA_ESP_IMG"' in stage, stage
+    machine = script[script.index("qemu_panda=()"):script.index("# The steven boot:")]
+    assert 'format=raw,file=$PANDA_ESP_IMG' in machine and "fat:rw:$PANDA" not in script, machine
+
+
 @pytest.mark.integration
-def test_shell_and_prism_boot_one_image():
-    """docs/DISTRIBUTION.md section 7.2: the two modes differ in their
-    command line, never in the image."""
-    shell = _make("build/boot/shell", force=True)
-    prism = _make("build/boot/prism", force=True)
-    assert shell.returncode == 0 and prism.returncode == 0, shell.stderr + prism.stderr
-    link = "ln -sfr build/indium-initramfs.tar build/boot/{}/harland/initramfs.tar"
-    assert link.format("shell") in shell.stdout, shell.stdout
-    assert link.format("prism") in prism.stdout, prism.stdout
-    assert "'-- mode=shell'" in shell.stdout, shell.stdout
+def test_every_mode_boots_one_image_from_a_disk_image():
+    """docs/DISTRIBUTION.md section 7.2: the modes differ in their command
+    line, never in the image. Each volume is packed as a FAT32 disk: QEMU's
+    `fat:` directories are FAT16 and stop at 516 MB, and the image, with
+    /src/rz in it, grows with the tree. The new disk replaces the old by
+    rename, so a guest booted from the old one keeps it."""
+    for mode, line in (("shell", "-- mode=shell"), ("prism", "quiet -- mode=prism"),
+                       ("unlock", "-- mode=unlock")):
+        volume = f"build/boot/{mode}"
+        r = _make(volume, force=True)
+        assert r.returncode == 0, r.stderr
+        out = r.stdout
+        assert f"ln -sfr build/indium-initramfs.tar {volume}/harland/initramfs.tar" in out, out
+        cmdline = f"'{line}' > {volume}/harland/cmdline"
+        pack = (f"inventory/esp_image.py build {volume}.img.new --no-readme --label HARLAND "
+                f"--dir {volume}")
+        assert cmdline in out and pack in out, out
+        assert out.index(cmdline) < out.index(pack), out
+        assert f"mv -f {volume}.img.new {volume}.img" in out, out
+    assert "fat:" not in (INDIUM / "Makefile").read_text()
 
 
 # --------------------------------------------------------------------------
