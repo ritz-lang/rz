@@ -1,0 +1,69 @@
+# ntkrun: boot ntk in a VM of its own and run it to its exit code.
+
+import ritzlib.errno { Errno }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import libvm.boot { BootMemory }
+import libvm.error { VmError }
+import libvm.guest { Guest, OnPark, run_to_exit }
+import libvm.hyring { HySlot }
+import libvm.load { Image, ImageError, plan_image }
+import libvm.machine { KERNEL_GPA, KERNEL_LIMIT, KSTACK_END, WINDOW_GPA }
+import libvm.serve { ExitHandler, Served }
+import libvm.window { GuestMemory }
+
+# Where an image carries ntk.
+pub const NTK_PATH: StrView = "/bin/ntk.elf"
+
+# ntk uses only libvm's fixed layout.
+const GUEST_BYTES: u64 = KSTACK_END - WINDOW_GPA
+const VCPUS: i64 = 1
+
+# Why ntk did not run to an exit code.
+pub enum NtkError
+    Unreadable(Errno)       # NTK_PATH could not be read
+    BadImage(ImageError)    # it is not a kernel a guest can hold
+    Vm(VmError)             # the guest could not be built or run
+
+impl NtkError
+    # The failure as one line of text, without a newline.
+    pub fn describe(self: NtkError) -> String
+        var out: String = string_new()
+        match self
+            Unreadable(e) => format_into(@&out, "cannot read {NTK_PATH}: {e.message()}")
+            BadImage(e) => format_into(@&out, "{NTK_PATH} {e.describe()}")
+            Vm(e) => out.push_str(e.describe().as_view())
+        out
+
+# ntk posts nothing on the hypercall ring: every request is unknown.
+struct NoRequests
+
+impl ExitHandler for NoRequests
+    fn serve(self: @&NoRequests, memory: @GuestMemory, slot: @HySlot) -> Served
+        Served.Unknown
+
+# The loads of `ntk`. Err(Outside) when one is not in the room a guest
+# gives its kernel.
+fn plan_kernel(ntk: [u8]) -> Result<Image, ImageError>
+    let image: Image = plan_image(ntk, 0)?
+    image.within(KERNEL_GPA, KERNEL_LIMIT)?
+    Ok(image)
+
+fn boot(image: @Image, ntk: [u8]) -> Result<i32, VmError>
+    var memory: BootMemory = BootMemory.new(GUEST_BYTES)?
+    memory.load_kernel(image, ntk)?
+    var guest: Guest = Guest.new(memory.window, VCPUS)?
+    var handler = NoRequests {}
+    run_to_exit(@&guest, @&handler, OnPark.Fail)
+
+# Boot the kernel whose ELF file is `ntk`. The value is its exit code.
+# Err(BadImage) before any VM is made, Err(Vm) after.
+pub fn run_ntk(ntk: [u8]) -> Result<i32, NtkError>
+    let image: Image = match plan_kernel(ntk)
+        Ok(planned) => planned
+        Err(e) => return Err(NtkError.BadImage(e))
+    match boot(@image, ntk)
+        Ok(code) => Ok(code)
+        Err(e) => Err(NtkError.Vm(e))

@@ -1122,6 +1122,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_vm_boot.sh vmx",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_wx_boot.sh vmx",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_esp_initramfs_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_shell_boot.sh",
@@ -2238,13 +2240,14 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     playing that playlist from its window on Prism #6617, the suites'
     boot run as two shards #6724, /bin/deckard cloning, fetching and
     pushing over ssh #6632, the developer image's svcd in the shell
-    and desktop modes #6762, netd swapped live under traffic #6206, and
+    and desktop modes #6762, netd swapped live under traffic #6206,
     lx's L4 threads with a blocked pipe read on SVM #6770, two rperf
     servers each on an SR-IOV VF of its own #6215, the desktop on a
-    bridged LAN, leased by DHCP and logged into over ssh #6814, and
-    the encrypted volume, right and wrong passphrase #5606)."""
+    bridged LAN, leased by DHCP and logged into over ssh #6814, the
+    encrypted volume, right and wrong passphrase #5606, and ntk
+    under wx on VMX #6866)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 78, names
+    assert len(names) == 79, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -3700,6 +3703,7 @@ BOOT_STAGE_BOOTS = [
     'Boot harland on 2 CPUs (AP-issued NVMe command, per-CPU MSI-X)',
     'Boot harland with an SVM guest (hypercalls, timer, NPF, GIF)',
     'Boot harland with a VMX guest (hypercalls, timer, EPT)',
+    'Boot harland and run ntk under wx on VMX',
     'Boot harland with the initramfs on the ESP (no virtio-blk)',
     'Boot harland to an rzsh prompt (scripted serial session)',
     'Boot harland and run the smoke, core and crash suites (a result per test)',
