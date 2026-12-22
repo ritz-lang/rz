@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Set, Tuple
 
 import ritz_ast as rast
+from match_place import Matched, write_reaches
 from move_state import OwnershipError, _is_lending_param, _type_key
 from ref_rules import view_outlives
 
@@ -44,6 +45,8 @@ class _Binding:
     scrutinee: str = ""
     # A payload of `match @x`: a reference into x, whatever its type reads.
     lent: bool = False
+    # The match that bound it, for a payload.
+    matched: Optional[Matched] = None
 
 
 @dataclass(frozen=True)
@@ -443,9 +446,19 @@ class ViewLife:
         if b is None:
             return roots
         root_ty = self.types.resolve(b.ty) if b.ty is not None else self._type(root)
-        if b.lent or self._is_ref(root_ty) or self._is_view(root_ty) or self._through_pointer(place):
+        if (b.lent and not self._reads_copy(b, place)) or self._is_ref(root_ty) or self._is_view(root_ty) or self._through_pointer(place):
             return roots
         return _union(roots, ((b, None),))
+
+    def _reads_copy(self, b: Optional[_Binding], use: rast.Expr) -> bool:
+        """`@b` at `use` is lent payload `b`'s own copy: its place, or the
+        place that is in, may have been written by then."""
+        while b is not None and b.lent:
+            if write_reaches(b.matched, use):
+                return True
+            root = self._root_ident(b.matched.scrutinee)
+            b = self.scope.lookup(root.name) if isinstance(root, rast.Ident) else None
+        return False
 
     def _through_pointer(self, place: rast.Expr) -> bool:
         """A step of `place` reads through a reference or pointer."""
@@ -702,6 +715,7 @@ class ViewLife:
             for name in self._pattern_names(arm.pattern):
                 b = self._define(name, None, scrut)
                 b.scrutinee, b.lent = hint, lent
+                b.matched = Matched(arm, expr.expr)
             if isinstance(arm.body, rast.Block):
                 tail = self._block(arm.body)
                 last = self._last_span(arm.body)

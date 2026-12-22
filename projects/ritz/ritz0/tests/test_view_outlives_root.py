@@ -36,6 +36,9 @@ import ritzlib.option
 struct Holder
     text: StrView
 
+struct Slot
+    n: Option<i64>
+
 fn make() -> String
     string_from("abcd")
 
@@ -54,6 +57,19 @@ REASSIGNED = "reassigned at {at}"
 
 # Each: (body of `fn f(n: i64) -> i64`, view, root, how, scrutinee).
 REFUSED = {
+    # `@k` after a write of the place `k` matched: the arm's own copy.
+    "payload_of_a_written_place": ("    var s = Slot { n: Some(n) }\n"
+                                   "    let r: @&Slot = @&s\n"
+                                   "    var kept: Option<@i64> = None\n"
+                                   "    match r.n\n"
+                                   "        Some(k) =>\n"
+                                   "            r.n = None\n"
+                                   "            ~kept = Some(@k)\n"
+                                   "        None => pass\n"
+                                   "    match ^kept\n"
+                                   "        Some(k) => 1\n"
+                                   "        None => 0\n",
+                                   "kept", "k", ARM, ""),
     # 's dash: the String moves into the arm, whose end drops it.
     "match_arm_payload": ("    let cmdline: Option<String> = Some(make())\n"
                           "    let args: Option<StrView> = match cmdline\n"

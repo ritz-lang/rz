@@ -32,6 +32,7 @@ import ast
 import ast_expr_syntax   # arm_bind_count, arm_select_bind
 import ast_helpers       # param_is_self, enum_find_node
 import ast_query         # span_view_base, find_field_index, get_field_type
+import match_place       # Matched
 import diag              # diag_span, diag_file_view, diag_inst_notes_into
 import sema
 import sema_type
@@ -281,6 +282,7 @@ struct VlBind
     class: i64           # its type's VL_* bits
     scrutinee: StrView   # a match payload bound by value: the scrutinee to name
     lent: bool           # a payload of `match @x`, or one reached through a reference
+    matched: Matched     # ... and the match that bound it
 
 # A value borrows `root` (a VlBind index), which went at `gone` (a VlGone
 # index), or VL_LIVE.
@@ -832,7 +834,7 @@ impl ViewLife
             ExprKind.If =>
                 self.walk_settled(e.left)
                 let arms: *MatchArm = e.args as *MatchArm
-                return self.walk_arms(arms, vl_none(), VlHow.BlockEnd, "", false, false)
+                return self.walk_arms(arms, vl_none(), VlHow.BlockEnd, "", false, null)
             ExprKind.Match =>
                 return self.walk_match(e.left, e.args as *MatchArm)
             ExprKind.StringLit =>
@@ -882,12 +884,27 @@ impl ViewLife
         var class: i64 = vb.class
         if (class & VL_TYPED) == 0
             class = vl_fact(self.sm, base)
-        if vb.lent or (class & (VL_REF | VL_VIEW)) != 0 or self.through_pointer(place)
+        let in_place: bool = vb.lent and not self.reads_copy(vb, place)
+        if in_place or (class & (VL_REF | VL_VIEW)) != 0 or self.through_pointer(place)
             return roots
         let own: VlRoot = VlRoot { root: b, gone: VL_LIVE }
         if not vl_has_root(@roots, own)
             roots.push(own)
         roots
+
+    # `@b` at `use` is lent payload `b`'s own copy: its place, or the place
+    # that is in, may have been written by then.
+    fn reads_copy(self: @ViewLife, b: VlBind, use: *Expr) -> bool
+        if not b.lent
+            return false
+        if b.matched.write_reaches(use)
+            return true
+        match b.matched.root()
+            Some(root) =>
+                match self.lookup(root)
+                    Some(outer) => self.reads_copy(self.binds.get(outer as i64), use)
+                    None => false
+            None => false
 
     # A step of `place` reads through a reference or a pointer.
     fn through_pointer(self: @ViewLife, place: *Expr) -> bool
@@ -1004,12 +1021,13 @@ impl ViewLife
                 lent = true
             if scrut.kind == ExprKind.Ident and not lent
                 hint = scrut.ident
-        self.walk_arms(arms, scrut_roots, VlHow.ArmEnd, hint, lent, true)
+        self.walk_arms(arms, scrut_roots, VlHow.ArmEnd, hint, lent, scrut)
 
     # Each arm from the state before them, joined after: what their values
-    # borrow.  `binds`: a match's arms bind its payloads, an if's don't.
+    # borrow.  `scrutinee`: a match's, whose arms bind its payloads; null for
+    # an if's.
     fn walk_arms(self: @&ViewLife, first: *MatchArm, scrut: Vec<VlRoot>, how: VlHow, hint: StrView,
-                 lent: bool, binds: bool) -> Vec<VlRoot>
+                 lent: bool, scrutinee: *Expr) -> Vec<VlRoot>
         var value: Vec<VlRoot> = vl_none()
         if first == null
             return value
@@ -1019,8 +1037,8 @@ impl ViewLife
         while arm != null
             self.state = before.copy()
             self.open()
-            if binds
-                self.bind_arm(arm, @scrut, hint, lent)
+            if scrutinee != null
+                self.bind_arm(Matched { arm: arm, scrutinee: scrutinee }, @scrut, hint, lent)
             self.stmts(arm.body_stmts)
             var tail: Vec<VlRoot> = vl_none()
             if arm.body != null and not arm.is_pass
@@ -1032,21 +1050,22 @@ impl ViewLife
         self.state = after
         value
 
-    fn bind_arm(self: @&ViewLife, arm: *MatchArm, scrut: @Vec<VlRoot>, hint: StrView, lent: bool)
+    fn bind_arm(self: @&ViewLife, by: Matched, scrut: @Vec<VlRoot>, hint: StrView, lent: bool)
+        let arm: *MatchArm = by.arm
         match arm.pattern_kind
             Variant =>
                 for k in 0..arm_bind_count(arm)
                     arm_select_bind(arm, k)
                     if arm.pattern_inner_kind == PatKind.Ident
-                        self.bind_payload(arm.pattern_inner_name, scrut, hint, lent)
+                        self.bind_payload(arm.pattern_inner_name, by, scrut, hint, lent)
                 arm_select_bind(arm, 0)
             Ident =>
                 if arm.qualifier.len == 0
-                    self.bind_payload(arm.pattern_name, scrut, hint, lent)
+                    self.bind_payload(arm.pattern_name, by, scrut, hint, lent)
             IntLit | Wildcard | Bool | Str | Char => pass
 
-    fn bind_payload(self: @&ViewLife, name: StrView, scrut: @Vec<VlRoot>, hint: StrView, lent: bool)
-        self.define(VlBind { name: name, class: VL_MAY, scrutinee: hint, lent: lent }, scrut)
+    fn bind_payload(self: @&ViewLife, name: StrView, by: Matched, scrut: @Vec<VlRoot>, hint: StrView, lent: bool)
+        self.define(VlBind { name: name, class: VL_MAY, scrutinee: hint, lent: lent, matched: by }, scrut)
 
 # --- Errors ---------------------------------------------------------------------------
 

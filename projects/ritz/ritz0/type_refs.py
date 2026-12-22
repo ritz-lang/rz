@@ -10,6 +10,7 @@ import array_rules
 import enum_rules
 import ref_rules
 import ritz_ast as rast
+from match_place import Matched, write_reaches
 from monomorph import mangle_generic_name
 from type_queries import _unsigned_as_signed
 
@@ -538,9 +539,10 @@ class RefChecksMixin:
     # unjudged. ritz1's twins are in ref_check.ritz, and
     # ritz0/test_return_local_ref.py holds all three compilers to them.
 
-    def _local_root(self, place: rast.Expr) -> Optional[str]:
+    def _local_root(self, place: rast.Expr, use: Optional[rast.Expr] = None) -> Optional[str]:
         """The local root `place` is in: its own storage, and not the caller's,
-        which a `:&` param is. A by-value `self` is a local root (#2393)."""
+        which a `:&` param is. A by-value `self` is a local root (#2393).
+        `use` is where the program names it, `place` itself unless given."""
         name = self._own_storage(place)
         if name is None:
             return None
@@ -549,8 +551,12 @@ class RefChecksMixin:
             return None
         in_place = self._in_place.get(name)
         if in_place is not None and in_place[0] is held:
-            # A payload with a place is in its scrutinee's place.
-            return None if in_place[1] is None else self._local_root(in_place[1])
+            # A payload with a place is in its scrutinee's place, until the
+            # arm writes it (match_place).
+            use = place if use is None else use
+            if write_reaches(in_place[2], use):
+                return name
+            return None if in_place[1] is None else self._local_root(in_place[1], use)
         return name
 
     def _in_place_origin(self, scrut: rast.Expr) -> Optional[tuple]:
@@ -576,8 +582,10 @@ class RefChecksMixin:
                 return (scrut,)
         return None
 
-    def _note_in_place(self, pattern: rast.Pattern, origin: Optional[rast.Expr]) -> None:
-        """The names `pattern` just bound are payloads in `origin`'s place."""
+    def _note_in_place(self, pattern: rast.Pattern, origin: Optional[rast.Expr],
+                       matched: Matched) -> None:
+        """The names `pattern` just bound, by `matched`, are payloads in
+        `origin`'s place."""
         if isinstance(pattern, rast.IdentPattern):
             names = [pattern.name]
         elif isinstance(pattern, rast.VariantPattern):
@@ -588,7 +596,7 @@ class RefChecksMixin:
             names = []
         for name in names:
             if name in self.locals:
-                self._in_place[name] = (self.locals[name], origin)
+                self._in_place[name] = (self.locals[name], origin, matched)
 
     def _referent(self, expr: rast.Expr) -> Optional[str]:
         """The local root `expr` definitely refers to: `@x` of one, or a binding

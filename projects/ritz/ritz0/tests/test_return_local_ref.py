@@ -136,6 +136,10 @@ ADDRESSES = {
     # A payload with a place (§8.2) is in its scrutinee's place.
     "pattern_binding_in_place": ("fn f(e: E) -> @C\n    match @e\n        V(c) => return ^@c\n"
                                  "        N => return null\n", "e"),
+    # Once the arm has written the place, `@c` is the binding's own copy.
+    "pattern_binding_place_written": ("fn f(e: @&E) -> @C\n    match *e\n        V(c) =>\n"
+                                      "            *e = E.N\n            return ^@c\n"
+                                      "        N => return null\n", "c"),
     "loop_binding": ("fn f(a: [2]C) -> @C\n    for c in a\n        return ^@c\n    null\n", "c"),
     "grouped": ("fn f() -> @C\n" + C1 + "    return (^@c)\n", "c"),
     "method": ("impl C\n    fn g(self: @C, d: C) -> @C\n        return ^@d\n", "d"),
