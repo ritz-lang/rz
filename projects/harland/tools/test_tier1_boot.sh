@@ -601,12 +601,17 @@ entropy_source_ok() {
 # register dump or panic message included. A panic before init has no suite
 # output for boot's tail to show, and its message is no EXCEPTION line:
 # printing only an EXCEPTION..CR2 range would leave a panic as a bare FAIL
-# line.
+# line. Boot-test mode panics only once every self-test has run, so a failed
+# self-test's lines are printed too, wherever they are.
 no_exception() {
     local log="$WORK/$1.log" first
     first="$(grep -anE "EXCEPTION|KERNEL PANIC" "$log" | head -1)"
     [ -n "$first" ] || return 0
     local n="${first%%:*}"
+    if grep -aq "\[boot-test\] FAIL" "$log"; then
+        echo "----- $1 boot: failed self-tests, each with the 12 lines before it -----"
+        grep -a -B 12 "\[boot-test\] FAIL" "$log" | tr -d '\r' | sed 's/^/      /'
+    fi
     local from=$((n > 20 ? n - 20 : 1))
     echo "----- $1 boot: serial lines $from-$((n + 40)), around the first EXCEPTION or KERNEL PANIC -----"
     sed -n "${from},$((n + 40))p" "$log" | tr -d '\r' | sed 's/^/      /'

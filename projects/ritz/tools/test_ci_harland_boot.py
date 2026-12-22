@@ -1130,6 +1130,25 @@ def test_kernel_panic_prints_the_panic_and_the_boot_lines_before_it(tree):
 
 
 @pytest.mark.integration
+def test_failed_self_test_is_named_when_the_panic_comes_much_later(tree):
+    """A failed boot self-test panics only once every self-test has run, so
+    its own lines are far above the panic's: they are printed as well."""
+    later = "".join(rf"[boot-test] PASS later-{i}\n" for i in range(40))
+    r = _run(
+        tree,
+        r"Testing Kernel Heap...\n  short growth: free blocks 8160 more\n"
+        r"[boot-test] FAIL heap\n" + later +
+        r"[boot-test] 40 passed, 1 failed\n*** KERNEL PANIC ***\n"
+        r"boot-test mode: a kernel self-test failed\n",
+        poweroff=False,
+    )
+    assert r.returncode == 1, r.stdout + r.stderr
+    report = r.stdout.split("FAIL (native): kernel panic during boot", 1)[0]
+    assert "short growth: free blocks 8160 more" in report, r.stdout
+    assert "[boot-test] FAIL heap" in report, r.stdout
+
+
+@pytest.mark.integration
 def test_exception_prints_its_register_dump(tree):
     """An exception other than a page fault has no CR2 line: its dump runs
     to the registers, and so must what the step prints (AGAST #4856)."""
