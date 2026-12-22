@@ -11,3 +11,10 @@ same text (ritz1/src/qualified_access.ritz).
 def module_item_access_removed(qualifier: str, name: str) -> str:
     return (f"`{qualifier}.{name}`: there is no `module.item` access (LANGUAGE_SPEC §15.3). "
             f"Imported names share one namespace, so write `{name}`")
+
+
+def coloncolon_removed(qualifier: str, name: str) -> str:
+    """The refusal of `a::b`, an expression or a type."""
+    return (f"`{qualifier}::{name}`: `::` was removed in RERITZ (LANGUAGE_SPEC §15.3). "
+            f"Imported names share one namespace, so write `{name}`; "
+            f"an enum variant is `{qualifier}.{name}`")

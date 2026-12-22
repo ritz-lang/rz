@@ -139,9 +139,9 @@ def test_non_ascii_char_literal_refused(tmp_path, compiler):
     proc, _ = _compile(compiler, tmp_path, "char", CHAR_PROGRAM)
     out = proc.stdout + proc.stderr
     assert proc.returncode != 0, f"{compiler} accepted '€' as a u8:\n{out[-1500:]}"
-    assert f"char_{compiler}.ritz:2:" in out, out[-1500:]
-    if compiler == "ritz0":
-        assert "'€' is 3 bytes in UTF-8" in out, out[-1500:]
+    assert f"char_{compiler}.ritz:2:17: " in out, out[-1500:]
+    assert ("character literal '€' is 3 bytes in UTF-8; a character literal is one "
+            "byte (u8): use a \"...\" string for non-ASCII text") in out, out[-1500:]
 
 
 # LARB R49: the String let is refused, on both, even

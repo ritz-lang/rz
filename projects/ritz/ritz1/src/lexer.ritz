@@ -28,6 +28,7 @@ import ritzlib.memory
 import compile_arena     # cooked literals and plain digits, which tokens point at
 import ritzlib.gvec      # Vec<i8>: the cooked-string scratch
 import ritzlib.strview   # strview_empty
+import ritzlib.string    # lexer_wide_char's message
 import ritzlib.result    # lexer_cook_escape_at's Result
 
 # Maximum indentation depth (nested blocks): the size of Lexer.indent_stack.
@@ -770,8 +771,8 @@ fn lexer_token(lex: *Lexer, kind: i32, start: i64, len: i32, line: i32, col: i32
 #   TOK_NUMBER (`0u8`, `0x10i32`), unless an identifier byte follows it
 #   (`5usize_max` is `5` + ident).  int_literal_value (ast_helpers) trims it again.
 #   `f32` / `f64` is part of a TOK_FLOAT (`2.5f32`); expr_float
-#   casts the literal to it.  No follow-byte guard: `2.5f32x` lexes as
-#   `2.5f32` + `x`, a parse error either way.
+#   casts the literal to it, unless an identifier byte follows it, as for
+#   an integer: `2.5f32x` is `2.5` + `f32x`, refused at the `f32x`.
 fn lexer_number_suffix(lex: *Lexer, m: Lexeme) -> Lexeme
   if m.kind == TOK_FLOAT and lex.last_kind == TOK_DOT
     return Lexeme { kind: TOK_NUMBER, len: lexer_run_sep(lex, lex.pos, ByteClass.Digit) as i32 }
@@ -784,7 +785,8 @@ fn lexer_number_suffix(lex: *Lexer, m: Lexeme) -> Lexeme
     let f2: i32 = lexer_at(lex, at + 2).unwrap_or(-1)
     # f32 | f64
     if lexer_at(lex, at).unwrap_or(-1) == 102 and ((f1 == 51 and f2 == 50) or (f1 == 54 and f2 == 52))
-      len = len + 3
+      if not lexer_in_class(lexer_at(lex, at + 3).unwrap_or(-1), ByteClass.Ident)
+        len = len + 3
   Lexeme { kind: m.kind, len: len }
 
 # The length of the typed integer suffix at `at`, or 0.  Each
@@ -858,15 +860,21 @@ fn lexer_drop_separators(tok: *Token)
   tok.text = compile_keep(digits.as_view()).take(n)
 
 # Track bracket depth for a token of `kind` at `start` (no NEWLINE / INDENT /
-# DEDENT inside brackets).  The fatal error when they nest too deep, else None.
+# DEDENT inside brackets).  `[[` opens two, which two `]` close.  The fatal
+# error when they nest too deep, else None.
 fn lexer_track_bracket(lex: *Lexer, kind: i32, start: i64, line: i32, col: i32) -> Option<Token>
+  var opens: i32 = 0
   if kind == TOK_LPAREN or kind == TOK_LBRACKET or kind == TOK_LBRACE
-    if lex.bracket_depth >= MAX_BRACKET_DEPTH
-      let err: Token = token_new(TOK_ERROR, lex.src.skip(start).take(1), line, col)
-      lex.error_msg = "brackets nested more than 64 levels deep"
-      lex.pos = lex.src.len
-      lex.pending_dedents = 0
-      return Some(err)
+    opens = 1
+  else if kind == TOK_LBRACKET2
+    opens = 2
+  if lex.bracket_depth + opens > MAX_BRACKET_DEPTH
+    let err: Token = token_new(TOK_ERROR, lex.src.skip(start).take(1), line, col)
+    lex.error_msg = "brackets nested more than 64 levels deep"
+    lex.pos = lex.src.len
+    lex.pending_dedents = 0
+    return Some(err)
+  for _ in 0..opens
     lex.bracket_kinds[lex.bracket_depth] = lex.src.get(start)
     lex.bracket_depth = lex.bracket_depth + 1
   if kind == TOK_RPAREN or kind == TOK_RBRACKET or kind == TOK_RBRACE
@@ -911,6 +919,27 @@ fn lexer_emit(lex: *Lexer, kind: i32, len: i32) -> Token
       None => pass
   tok
 
+# A char literal holding one non-ASCII character, `'€'`: more UTF-8 bytes
+# than the u8 it would be.  The located error at its quote, in ritz0's
+# words, or None for any other literal.
+fn lexer_wide_char(lex: *Lexer) -> Option<Token>
+  let lead: i32 = lexer_at(lex, lex.pos + 1).unwrap_or(-1)
+  var width: i64 = 0
+  if lead >= 0xC0 and lead <= 0xDF
+    width = 2
+  else if lead >= 0xE0 and lead <= 0xEF
+    width = 3
+  else if lead >= 0xF0 and lead <= 0xF7
+    width = 4
+  if width == 0 or lexer_at(lex, lex.pos + 1 + width).unwrap_or(-1) != 39
+    return None
+  let ch: StrView = lex.src.skip(lex.pos + 1).take(width)
+  var msg: String = string_new()
+  format_into(@&msg, "character literal '{ch}' is {width} bytes in UTF-8; ")
+  format_into(@&msg, "a character literal is one byte (u8): ")
+  format_into(@&msg, "use a \"...\" string for non-ASCII text")
+  Some(lexer_fail(lex, compile_keep(msg.as_view())))
+
 # One byte no token starts with, as TOK_ERROR ("unexpected character").
 fn lexer_bad_byte(lex: *Lexer) -> Token
   let tok: Token = lexer_token(lex, TOK_ERROR, lex.pos, 1, lex.line, lex.col)
@@ -931,6 +960,10 @@ fn lexer_scan_token(lex: *Lexer) -> Token
     return lexer_scan_string(lex, TOK_STRING, 1)
   if ch == 'c' and lexer_at(lex, lex.pos + 1).unwrap_or(-1) == 34
     return lexer_scan_string(lex, TOK_CSTRING, 2)
+  if ch == 39                                                       # '
+    match lexer_wide_char(lex)
+      Some(bad) => return bad
+      None => pass
   var m: Lexeme = Lexeme { kind: TOK_ERROR, len: 0 }
   match lexer_match(lex)
     Some(found) =>
@@ -1042,7 +1075,8 @@ fn lexer_next_token(lex: *Lexer) -> Token
   # break is no token.
   if lex.bracket_depth == 0 and lexer_ends_line_at_eof(lex.last_kind)
     return token_new(TOK_NEWLINE, lex.src.skip(lex.pos).take(0), lex.line, lex.col)
-  if lex.indent_depth > 1
+  # An open bracket closes no block: the file ends inside it.
+  if lex.indent_depth > 1 and lex.bracket_depth == 0
     lex.indent_depth = lex.indent_depth - 1
     return token_new(TOK_DEDENT, lex.src.skip(lex.pos).take(0), lex.line, lex.col)
   token_new(TOK_EOF, lex.src.skip(lex.pos).take(0), lex.line, lex.col)

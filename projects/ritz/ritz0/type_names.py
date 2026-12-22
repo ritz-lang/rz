@@ -18,10 +18,12 @@ are type positions too.  An `impl`'s target is check_unknown_impl_targets's
 import let_rules
 import ritz_ast as rast
 from name_resolver import NameResolver
+from qualified_access import coloncolon_removed
 
 
 def unknown_type(name: str) -> str:
-    return f"unknown type `{name}`"
+    qualifier, colons, item = name.partition("::")
+    return coloncolon_removed(qualifier, item) if colons else f"unknown type `{name}`"
 
 
 class _TypeNames(NameResolver):

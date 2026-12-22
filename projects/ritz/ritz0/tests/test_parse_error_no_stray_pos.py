@@ -66,10 +66,11 @@ def test_extern_var_init_one_error_line(compiler, tmp_path):
 def test_syntax_error_located_without_stray_pos(compiler, tmp_path):
     out = _stderr(compiler, tmp_path, SYNTAX_ERROR)
     assert "Parse error at pos" not in out, f"{compiler}: stray unlocated line:\n{out}"
-    # The located item error and the file-wide tally, nothing else.
+    # The located item error with its expected tokens and the file-wide
+    # tally, nothing else.
     lines = [ln for ln in out.splitlines() if ln.strip()]
-    assert len(lines) == 2, f"{compiler}: expected two error lines:\n{out}"
+    assert len(lines) == 3, f"{compiler}: expected three lines:\n{out}"
     assert re.match(r".*t\.ritz:3:1: error: cannot parse item starting at '\)'",
                     lines[0]), f"{compiler}: syntax error not located:\n{out}"
     assert re.match(r".*t\.ritz: error: 1 top-level item\(s\) failed to parse",
-                    lines[1]), f"{compiler}: no failure tally:\n{out}"
+                    lines[2]), f"{compiler}: no failure tally:\n{out}"

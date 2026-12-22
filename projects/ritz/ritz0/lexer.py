@@ -848,6 +848,15 @@ class Lexer:
 
         # Check for EOF
         if self._peek() == '\0':
+            # The last line ends without a newline of its own; inside a
+            # bracket nothing ends, and the bracket is what stays open.
+            if self.bracket_depth > 0:
+                self.indent_stack = self.indent_stack[:1]
+            elif self.last_token_type not in (None, TokenType.NEWLINE, TokenType.INDENT,
+                                              TokenType.DEDENT):
+                tok = Token(TokenType.NEWLINE, None, self._span())
+                self.last_token_type = tok.type
+                return tok
             # Emit remaining DEDENTs
             if len(self.indent_stack) > 1:
                 self.indent_stack.pop()
