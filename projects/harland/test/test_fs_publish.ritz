@@ -20,7 +20,7 @@
 
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.strview { StrView }
-import ritzlib.memory { Allocator, malloc, free }
+import ritzlib.memory { Allocator, PageSource, page_source_get }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import goliath.hosted { memory_store_new }
@@ -214,17 +214,23 @@ var g_allocs: i64 = 0
 fn gate_closed() -> bool
     (publish_load_gen(@g_live.gate) & 1) == 1
 
+# Where the watched blocks come from: each its own mapping, unmapped on free,
+# so a block the store touches after freeing it faults.
+var g_pages: PageSource
+var g_backing: Allocator
+
 fn watched_alloc(ctx: *u8, len: i64) -> *u8
     g_allocs += 1
     if not gate_closed()
         g_open_allocs += 1
-    malloc(len)
+    let alloc: fn(*u8, i64) -> *u8 = g_backing.alloc
+    alloc(g_backing.ctx, len)
 
 fn watched_free(ctx: *u8, p: *u8, len: i64) -> i32
     if not gate_closed()
         g_open_frees += 1
-    free(p)
-    0
+    let release: fn(*u8, *u8, i64) -> i32 = g_backing.free
+    release(g_backing.ctx, p, len)
 
 # chmod's mode in the linked-file test: rw for the owner only (0600).
 const OWNER_RW: u32 = 384
@@ -236,6 +242,8 @@ fn watch_reset()
 
 # The live tree on a store whose every block is watched.
 fn watched_live() -> Namespace
+    g_pages = page_source_get()
+    g_backing = g_pages.allocator()
     let watched: Allocator = Allocator { ctx: null, alloc: watched_alloc, free: watched_free }
     g_runtime_store = memory_store_new_in(watched)
     g_live = LiveGate.new(@g_runtime_store)
