@@ -23,6 +23,7 @@ import ritzlib.time { now_unix_ns }
 import ritzlib.result
 import ritzlib.errno
 import ritzlib.gvec
+import ritzlib.option
 import zeus.control
 import zeus.ring
 import zeus.shm
@@ -56,13 +57,31 @@ pub const WORKER_HEALTH_UNKNOWN: i32 = 3   # Cannot determine health
 # ============================================================================
 
 pub struct WorkerSlot
-    region: ShmRegion        # Shared memory region for this worker
+    region: Option<ShmRegion> # This worker's shared memory; None while EMPTY
     state: i32               # WORKER_SLOT_* state
     worker_pid: i32          # PID of worker process (0 if none)
     last_activity_ts: i64    # Timestamp of last activity (nanoseconds)
     busy_since_ts: i64       # When worker became busy (0 if not busy)
     requests_dispatched: u64 # Total requests sent to this worker
     responses_received: u64  # Total responses received
+
+impl WorkerSlot
+    # Give the slot `region` (None empties it), dropping (unmapping and
+    # closing) the one it held.
+    fn set_region(self: @&WorkerSlot, region: Option<ShmRegion>)
+        self.region = region
+
+# An EMPTY slot: no region, no worker.
+fn worker_slot_empty() -> WorkerSlot
+    WorkerSlot {
+        region: None,
+        state: WORKER_SLOT_EMPTY,
+        worker_pid: 0,
+        last_activity_ts: 0,
+        busy_since_ts: 0,
+        requests_dispatched: 0,
+        responses_received: 0
+    }
 
 # ============================================================================
 # Valet Configuration
@@ -114,8 +133,9 @@ pub fn valet_init(ctx: *ValetContext, cfg: *ValetConfig) -> i32
         config.ring_capacity = cfg.ring_capacity
         config.arena_size = cfg.arena_size
 
-    # Allocate worker slots array (zeroed: every slot starts EMPTY)
-    ctx.workers = vec_zeroed<WorkerSlot>(config.max_workers as i64)
+    ctx.workers = vec_with_cap<WorkerSlot>(config.max_workers as i64)
+    for _ in 0..config.max_workers
+        ctx.workers.push(worker_slot_empty())
     if config.max_workers <= 0 or ctx.workers.len() != config.max_workers as i64
         ctx.max_workers = 0
         return -1
@@ -130,18 +150,6 @@ pub fn valet_init(ctx: *ValetContext, cfg: *ValetConfig) -> i32
     ctx.shm_config.ring_capacity = config.ring_capacity
     ctx.shm_config.arena_size = config.arena_size
 
-    # Initialize all slots as empty
-    var i: i32 = 0
-    while i < config.max_workers
-        let slot: *WorkerSlot = ctx.workers.get_ptr(i as i64)
-        slot.state = WORKER_SLOT_EMPTY
-        slot.worker_pid = 0
-        slot.last_activity_ts = 0
-        slot.busy_since_ts = 0
-        slot.requests_dispatched = 0
-        slot.responses_received = 0
-        i = i + 1
-
     return 0
 
 # Destroy Valet context
@@ -149,15 +157,7 @@ pub fn valet_destroy(ctx: *ValetContext)
     if ctx.workers.len() == 0
         return
 
-    # Destroy all worker slots
-    var i: i32 = 0
-    while i < ctx.max_workers
-        let slot: *WorkerSlot = ctx.workers.get_ptr(i as i64)
-        if slot.state != WORKER_SLOT_EMPTY
-            shm_destroy(@slot.region)
-        i = i + 1
-
-    # Free worker array
+    # Dropping the slots unmaps and closes every worker's region
     ctx.workers.deinit()
     ctx.worker_count = 0
 
@@ -165,23 +165,20 @@ pub fn valet_destroy(ctx: *ValetContext)
 # Worker Slot Management
 # ============================================================================
 
-# Add a new worker slot (allocates shared memory)
-# Returns slot index on success, negative on error
-pub fn valet_add_worker_slot(ctx: *ValetContext) -> i32
-    if ctx.worker_count >= ctx.max_workers
-        return -1  # At capacity
+# Why valet_add_worker_slot gave no slot.
+pub enum AddSlotError
+    Full                    # every slot is in use
+    Shm(ShmError)           # the slot's shared memory could not be made
 
-    # Find first empty slot
-    var i: i32 = 0
-    while i < ctx.max_workers
+# Add a new worker slot with fresh shared memory: its index.
+pub fn valet_add_worker_slot(ctx: *ValetContext) -> Result<i32, AddSlotError>
+    for i in 0..ctx.max_workers
         let slot: *WorkerSlot = ctx.workers.get_ptr(i as i64)
         if slot.state == WORKER_SLOT_EMPTY
-            # Create shared memory region
-            let result: i32 = shm_create(@slot.region, @ctx.shm_config)
-            if result < 0
-                return result
+            match shm_create(@ctx.shm_config)
+                Ok(region) => slot.set_region(Some(region))
+                Err(e) => return Err(AddSlotError.Shm(e))
 
-            # Initialize slot
             slot.state = WORKER_SLOT_IDLE
             slot.worker_pid = 0
             slot.last_activity_ts = get_time_ns()
@@ -190,10 +187,9 @@ pub fn valet_add_worker_slot(ctx: *ValetContext) -> i32
             slot.responses_received = 0
 
             ctx.worker_count = ctx.worker_count + 1
-            return i
-        i = i + 1
+            return Ok(i)
 
-    return -1  # No empty slots (shouldn't happen if worker_count is accurate)
+    Err(AddSlotError.Full)
 
 # Remove a worker slot (frees shared memory)
 pub fn valet_remove_worker_slot(ctx: *ValetContext, slot_idx: i32)
@@ -204,8 +200,7 @@ pub fn valet_remove_worker_slot(ctx: *ValetContext, slot_idx: i32)
     if slot.state == WORKER_SLOT_EMPTY
         return
 
-    # Destroy shared memory
-    shm_destroy(@slot.region)
+    slot.set_region(None)
 
     # Mark slot as empty
     slot.state = WORKER_SLOT_EMPTY
@@ -269,15 +264,18 @@ pub fn valet_submit_request(ctx: *ValetContext, slot_idx: i32, req: *RequestSlot
     let slot: *WorkerSlot = ctx.workers.get_ptr(slot_idx as i64)
     if slot.state != WORKER_SLOT_RUNNING
         return -2  # Worker not running
+    let region: @ShmRegion = match @slot.region
+        Some(r) => @r
+        None => return -2
 
     # Get control block and check if ring is full
-    let cb: *ControlBlock = shm_get_control_block(@slot.region)
+    let cb: *ControlBlock = region.control_block()
     if control_block_req_full(cb) != 0
         return -3  # Ring full
 
     # Get request ring and target slot
-    let ring: *RequestSlot = shm_get_request_ring(@slot.region)
-    let ring_idx: i64 = control_block_slot_index(cb, cb.req_write_idx)
+    let ring: *RequestSlot = region.request_ring()
+    let ring_idx: i64 = region.slot_index(cb.req_write_idx)
     let target: *RequestSlot = ring + ring_idx
 
     # Copy request metadata
@@ -293,8 +291,7 @@ pub fn valet_submit_request(ctx: *ValetContext, slot_idx: i32, req: *RequestSlot
 
     # If body provided, copy to arena
     if body != null && body_len > 0
-        var arena: DataArena
-        shm_get_arena(@slot.region, @arena)
+        var arena: DataArena = region.arena()
         let dest: *u8 = data_arena_alloc(@arena, body_len)
         if dest != null
             # Copy body
@@ -327,13 +324,18 @@ pub fn valet_poll_response(ctx: *ValetContext, resp: *ResponseSlot, worker_idx: 
     var i: i32 = 0
     while i < ctx.max_workers
         let slot: *WorkerSlot = ctx.workers.get_ptr(i as i64)
+        let region: @ShmRegion = match @slot.region
+            Some(r) => @r
+            None =>
+                i = i + 1
+                continue
         if slot.state == WORKER_SLOT_RUNNING
-            let cb: *ControlBlock = shm_get_control_block(@slot.region)
+            let cb: *ControlBlock = region.control_block()
 
             if control_block_resp_empty(cb) == 0
                 # Found a response
-                let ring: *ResponseSlot = shm_get_response_ring(@slot.region)
-                let ring_idx: i64 = control_block_slot_index(cb, cb.resp_read_idx)
+                let ring: *ResponseSlot = region.response_ring()
+                let ring_idx: i64 = region.slot_index(cb.resp_read_idx)
                 let src: *ResponseSlot = ring + ring_idx
 
                 # Copy response
@@ -373,10 +375,11 @@ pub fn valet_check_worker_health_timeout(ctx: *ValetContext, slot_idx: i32, stuc
         return WORKER_HEALTH_UNKNOWN
 
     let slot: *WorkerSlot = ctx.workers.get_ptr(slot_idx as i64)
-    if slot.state == WORKER_SLOT_EMPTY
-        return WORKER_HEALTH_UNKNOWN
+    let region: @ShmRegion = match @slot.region
+        Some(r) => @r
+        None => return WORKER_HEALTH_UNKNOWN
 
-    let cb: *ControlBlock = shm_get_control_block(@slot.region)
+    let cb: *ControlBlock = region.control_block()
 
     # Check if worker PID is set
     if cb.worker_pid == 0
@@ -408,14 +411,15 @@ pub fn valet_restart_worker(ctx: *ValetContext, slot_idx: i32) -> i32
         return -1
 
     let slot: *WorkerSlot = ctx.workers.get_ptr(slot_idx as i64)
-    if slot.state == WORKER_SLOT_EMPTY
-        return -1
+    let region: @ShmRegion = match @slot.region
+        Some(r) => @r
+        None => return -1
 
     # Mark as restarting
     slot.state = WORKER_SLOT_RESTARTING
 
     # Signal worker to stop gracefully via control block
-    let cb: *ControlBlock = shm_get_control_block(@slot.region)
+    let cb: *ControlBlock = region.control_block()
     cb.state = WORKER_STATE_STOPPING
 
     return 0

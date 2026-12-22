@@ -9,18 +9,28 @@
 # Uses memfd_create for anonymous shared memory (Linux 3.17+).
 # The fd can be passed to worker processes via fork() or unix socket.
 
-import ritzlib.fd { Fd, fd_adopt, fd_borrow, memfd_create }
+import ritzlib.fd { Fd, fd_borrow, memfd_create }
 import ritzlib.span
-import ritzlib.mapping
-import ritzlib.file_mapping { mmap_shared }
+import ritzlib.option
+import ritzlib.file_mapping { MappedFile, map_shared }
 import ritzlib.result
 import ritzlib.errno
+import ritzlib.string { String, string_new }
 import zeus.control
 import zeus.ring
 import zeus.arena
 
 # memfd_create flags
 const MFD_CLOEXEC: i32 = 1
+
+# The most slots a ring may hold. A control block that claims more was not
+# written by shm_create, and its ring sizes would overflow the layout.
+pub const SHM_MAX_RING_CAPACITY: i64 = 1048576
+
+# The largest data arena a region may have: 1 TiB. Well above the floor a
+# maximal ring needs (SHM_MAX_RING_CAPACITY * ZEUS_MIN_SLOT_ARENA = 128 GiB),
+# and far enough below i64's range that page-aligning it cannot overflow.
+pub const SHM_MAX_ARENA_SIZE: i64 = 1099511627776
 
 # ============================================================================
 # Configuration
@@ -46,198 +56,295 @@ pub const ZEUS_MIN_SLOT_ARENA: i64 = 131072
 
 # Arena size a daemon should create for `ring_capacity` slots when the user
 # asked for `requested` bytes: the request, raised so that every slot gets at
-# least ZEUS_MIN_SLOT_ARENA.  `zeus -m 1048576` with 256 slots used to give
-# each slot 4 KB, and any page over ~4 KB failed to allocate.
-pub fn shm_arena_size_for(ring_capacity: i64, requested: i64) -> i64
+# least ZEUS_MIN_SLOT_ARENA. Both come from the command line, so both are
+# checked first: Err(BadRingCapacity) as shm_layout_for, Err(BadArenaSize)
+# for a request below 0 or above SHM_MAX_ARENA_SIZE.
+pub fn shm_arena_size_for(ring_capacity: i64, requested: i64) -> Result<i64, ShmError>
+    check_ring_capacity(ring_capacity)?
+    check_arena_size(requested)?
     let floor: i64 = ring_capacity * ZEUS_MIN_SLOT_ARENA
     if requested < floor
-        return floor
-    return requested
+        return Ok(floor)
+    Ok(requested)
 
 # Initialize config with custom values
 pub fn shm_config_init(cfg: *ShmConfig, ring_capacity: i64, arena_size: i64)
     cfg.ring_capacity = ring_capacity
     cfg.arena_size = arena_size
 
-# Calculate total shared memory size
-pub fn shm_calculate_size(cfg: *ShmConfig) -> i64
-    let cb_size: i64 = control_block_size()
-    let req_ring_size: i64 = cfg.ring_capacity * request_slot_size()
-    let resp_ring_size: i64 = cfg.ring_capacity * response_slot_size()
+# Total bytes of a region made for `cfg`: the control block, both rings and
+# the arena, each page-aligned. Err(BadRingCapacity) as shm_layout_for,
+# Err(BadArenaSize) for an arena below 0 or above SHM_MAX_ARENA_SIZE.
+pub fn shm_calculate_size(cfg: @ShmConfig) -> Result<i64, ShmError>
+    check_ring_capacity(cfg.ring_capacity)?
+    check_arena_size(cfg.arena_size)?
+    Ok(rings_end(cfg.ring_capacity) + page_align(cfg.arena_size))
 
-    # Align each section to page boundary for cleaner layout
-    let page_size: i64 = 4096
-    let cb_aligned: i64 = ((cb_size + page_size - 1) / page_size) * page_size
-    let req_aligned: i64 = ((req_ring_size + page_size - 1) / page_size) * page_size
-    let resp_aligned: i64 = ((resp_ring_size + page_size - 1) / page_size) * page_size
-    let arena_aligned: i64 = ((cfg.arena_size + page_size - 1) / page_size) * page_size
+# ============================================================================
+# Errors
+# ============================================================================
 
-    return cb_aligned + req_aligned + resp_aligned + arena_aligned
+# Why a region could not be made, adopted or attached.
+pub enum ShmError
+    Create(Errno)            # memfd_create refused
+    Resize(Errno)            # ftruncate refused
+    Stat(Errno)              # fstat of the memfd refused
+    Map(Errno)               # mmap refused
+    PastEnd(i64)             # the size asked to map, beyond the memfd's end
+    TooSmall(i64)            # the region size given, too small for its layout
+    BadRingCapacity(i64)     # the ring capacity: not a power of two in 1..SHM_MAX_RING_CAPACITY
+    BadArenaSize(i64)        # the arena size: below 0 or above SHM_MAX_ARENA_SIZE
+
+impl ShmError
+    pub fn describe(self: ShmError) -> String
+        var out: String = string_new()
+        match self
+            Create(e) => format_into(@&out, "cannot create the memfd: {e.message()}")
+            Resize(e) => format_into(@&out, "cannot size the memfd: {e.message()}")
+            Stat(e) => format_into(@&out, "cannot stat the memfd: {e.message()}")
+            Map(e) => format_into(@&out, "cannot map the region: {e.message()}")
+            PastEnd(size) => format_into(@&out, "{size} bytes runs past the end of the memfd")
+            TooSmall(size) => format_into(@&out, "{size} bytes is too small for its layout")
+            BadRingCapacity(n) => format_into(@&out, "{n} is not a ring capacity")
+            BadArenaSize(n) => format_into(@&out, "{n} is not an arena size")
+        out
+
+# ============================================================================
+# Layout
+# ============================================================================
+
+const PAGE_SIZE: i64 = 4096
+
+# Where each part of a region lies, for rings of `ring_capacity` slots.
+pub struct ShmLayout
+    ring_capacity: i64
+    req_ring_offset: i64
+    resp_ring_offset: i64
+    arena_offset: i64
+    arena_size: i64          # bytes from arena_offset to the region's end
+
+impl ShmLayout
+    # The ring slot a sequence number lands in. The mask comes from the
+    # checked capacity, never from the control block, which the other
+    # process can rewrite.
+    pub fn slot_index(self: @ShmLayout, seq: i64) -> i64
+        seq & (self.ring_capacity - 1)
+
+fn page_align(n: i64) -> i64
+    ((n + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE
+
+# A capacity the rings can be indexed by mask, and whose ring sizes fit an i64.
+fn check_ring_capacity(ring_capacity: i64) -> Result<(), ShmError>
+    if ring_capacity <= 0 or ring_capacity > SHM_MAX_RING_CAPACITY
+        return Err(ShmError.BadRingCapacity(ring_capacity))
+    if (ring_capacity & (ring_capacity - 1)) != 0
+        return Err(ShmError.BadRingCapacity(ring_capacity))
+    Ok(())
+
+fn check_arena_size(arena_size: i64) -> Result<(), ShmError>
+    if arena_size < 0 or arena_size > SHM_MAX_ARENA_SIZE
+        return Err(ShmError.BadArenaSize(arena_size))
+    Ok(())
+
+# The offset of the response ring, for a checked capacity.
+fn resp_ring_start(ring_capacity: i64) -> i64
+    page_align(control_block_size()) + page_align(ring_capacity * request_slot_size())
+
+# The offset of the arena, for a checked capacity.
+fn rings_end(ring_capacity: i64) -> i64
+    resp_ring_start(ring_capacity) + page_align(ring_capacity * response_slot_size())
+
+# The layout of a `size`-byte region whose rings hold `ring_capacity` slots
+# each. Err(BadRingCapacity) unless the capacity is a power of two in
+# 1..SHM_MAX_RING_CAPACITY; Err(TooSmall(size)) when the rings leave no
+# room for an arena.
+pub fn shm_layout_for(ring_capacity: i64, size: i64) -> Result<ShmLayout, ShmError>
+    check_ring_capacity(ring_capacity)?
+    let arena_offset: i64 = rings_end(ring_capacity)
+    if size < arena_offset
+        return Err(ShmError.TooSmall(size))
+    let layout: ShmLayout = ShmLayout {
+        ring_capacity: ring_capacity,
+        req_ring_offset: page_align(control_block_size()),
+        resp_ring_offset: resp_ring_start(ring_capacity),
+        arena_offset: arena_offset,
+        arena_size: size - arena_offset
+    }
+    Ok(layout)
+
+# The layout the control block at the start of `bytes` describes, checked
+# against their length. The control block is memory another process writes,
+# so nothing in it is trusted: Err(TooSmall) when no control block fits,
+# Err(BadRingCapacity) when its capacity is refused or its ring_mask is not
+# capacity - 1, and shm_layout_for's errors.
+pub fn shm_layout_of(bytes: Span<u8>) -> Result<ShmLayout, ShmError>
+    if bytes.len < control_block_size()
+        return Err(ShmError.TooSmall(bytes.len))
+    let cb: *ControlBlock = bytes.as_ptr() as *ControlBlock
+    let ring_capacity: i64 = cb.ring_capacity
+    let layout: ShmLayout = shm_layout_for(ring_capacity, bytes.len)?
+    if cb.ring_mask != ring_capacity - 1
+        return Err(ShmError.BadRingCapacity(ring_capacity))
+    Ok(layout)
 
 # ============================================================================
 # Shared Memory Region
 # ============================================================================
 
 pub struct ShmRegion
-    mem: Span<u8>         # The mapped region (owned: shm_destroy/detach unmap it)
-    fd: i32               # File descriptor (memfd)
-    config: ShmConfig     # Configuration used to create this region
+    mapping: MappedFile   # The whole region; unmapped when the region drops
+    memfd: Option<Fd>     # Some when the region owns the memfd and closes it; None when attached
+    layout: ShmLayout     # Where the rings and the arena lie in `mapping`, checked
 
-    # Cached offsets for fast access
-    req_ring_offset: i64
-    resp_ring_offset: i64
-    arena_offset: i64
+impl ShmRegion
+    # The mapped bytes: a view that must not outlive the region.
+    pub fn bytes(self: @ShmRegion) -> Span<u8>
+        self.mapping.bytes()
+
+    # How many bytes are mapped.
+    pub fn len(self: @ShmRegion) -> i64
+        self.mapping.len()
+
+    # The memfd's number, to hand to a worker; ownership stays here. None
+    # for an attached region, which owns no memfd.
+    pub fn fd(self: @ShmRegion) -> Option<i32>
+        match self.memfd
+            Some(f) => Some(f.raw())
+            None => None
+
+    # The control block at the start of the region. Its fields are shared
+    # with the other process: read the ring geometry from `layout` instead.
+    pub fn control_block(self: @ShmRegion) -> *ControlBlock
+        self.bytes().as_ptr() as *ControlBlock
+
+    # The request ring: `layout.ring_capacity` RequestSlots.
+    pub fn request_ring(self: @ShmRegion) -> *RequestSlot
+        self.bytes().get_ptr(self.layout.req_ring_offset) as *RequestSlot
+
+    # The response ring: `layout.ring_capacity` ResponseSlots.
+    pub fn response_ring(self: @ShmRegion) -> *ResponseSlot
+        self.bytes().get_ptr(self.layout.resp_ring_offset) as *ResponseSlot
+
+    # The ring slot a sequence number lands in (ShmLayout.slot_index).
+    pub fn slot_index(self: @ShmRegion, seq: i64) -> i64
+        self.layout.slot_index(seq)
+
+    # The whole data arena: a view that must not outlive the region.
+    pub fn arena_bytes(self: @ShmRegion) -> Span<u8>
+        let start: i64 = self.layout.arena_offset
+        self.bytes().slice(start, start + self.layout.arena_size)
+
+    # An arena allocating from the start of the whole data arena.
+    pub fn arena(self: @ShmRegion) -> DataArena
+        DataArena { mem: self.arena_bytes(), offset: 0 }
+
+    # Bytes of arena per ring slot. The arena is divided into
+    # `ring_capacity` equal parts; ring slot N owns `[N*K, (N+1)*K)`, so
+    # requests in flight together never share arena bytes.
+    pub fn slot_arena_size(self: @ShmRegion) -> i64
+        self.layout.arena_size / self.layout.ring_capacity
+
+    # An arena allocating within ring slot `slot_idx`'s part: None for a
+    # slot outside 0..layout.ring_capacity. Offsets from
+    # data_arena_ptr_to_offset are global to the whole arena, so both
+    # processes read them the same way.
+    pub fn slot_arena(self: @ShmRegion, slot_idx: i64) -> Option<DataArena>
+        if slot_idx < 0 or slot_idx >= self.layout.ring_capacity
+            return None
+        let slot_size: i64 = self.slot_arena_size()
+        let slot_offset: i64 = slot_idx * slot_size
+        Some(DataArena { mem: self.arena_bytes().to(slot_offset + slot_size), offset: slot_offset })
+
+impl Drop for ShmRegion
+    # The mapping unmaps itself as the fields drop; an owned memfd is closed
+    # here, since Fd has no Drop.
+    fn drop(self: @&ShmRegion)
+        match self.memfd
+            Some(f) =>
+                var memfd: Fd = f
+                memfd.close_quiet()
+            None => pass
 
 # ============================================================================
 # Public API
 # ============================================================================
 
-# Create a new shared memory region (Valet side)
-# Returns 0 on success, negative error code on failure
-pub fn shm_create(region: *ShmRegion, cfg: *ShmConfig) -> i32
-    # Calculate sizes
-    let page_size: i64 = 4096
-    let cb_size: i64 = ((control_block_size() + page_size - 1) / page_size) * page_size
-    let req_ring_size: i64 = ((cfg.ring_capacity * request_slot_size() + page_size - 1) / page_size) * page_size
-    let resp_ring_size: i64 = ((cfg.ring_capacity * response_slot_size() + page_size - 1) / page_size) * page_size
-    let arena_size: i64 = ((cfg.arena_size + page_size - 1) / page_size) * page_size
+# Create a new shared memory region (Valet side): a memfd sized for `cfg`,
+# mapped, with its control block initialized and its rings zeroed. The
+# region owns the memfd and closes it when dropped. Err is
+# shm_calculate_size's, or Create, Resize or Map for the system call that
+# refused.
+pub fn shm_create(cfg: @ShmConfig) -> Result<ShmRegion, ShmError>
+    let total_size: i64 = shm_calculate_size(cfg)?
+    let layout: ShmLayout = shm_layout_for(cfg.ring_capacity, total_size)?
 
-    let total_size: i64 = cb_size + req_ring_size + resp_ring_size + arena_size
-
-    # Create memfd. A refusal is the errno, negative, as this function returns.
     var memfd: Fd = match memfd_create("zeus_shm", MFD_CLOEXEC)
         Ok(f) => f
-        Err(e) => return -e.code()
-
-    # Set size
+        Err(e) => return Err(ShmError.Create(e))
     match memfd.truncate(total_size)
         Ok(_) => pass
         Err(e) =>
-            memfd.close()
-            return -e.code()
+            memfd.close_quiet()
+            return Err(ShmError.Resize(e))
 
-    # Map the memory
-    match mmap_shared(@memfd, total_size)
-        Ok(m) => region.mem = m
-        Err(_) =>
-            memfd.close()
-            return -1
+    let mapped: MappedFile = match map_shared(@memfd, total_size)
+        Ok(m) => m
+        Err(e) =>
+            memfd.close_quiet()
+            return Err(ShmError.Map(e))
 
-    # Store region info
-    region.fd = memfd.raw()
-    region.config.ring_capacity = cfg.ring_capacity
-    region.config.arena_size = cfg.arena_size
+    let region: ShmRegion = ShmRegion { mapping: mapped, memfd: Some(memfd), layout: layout }
 
-    # Calculate offsets
-    region.req_ring_offset = cb_size
-    region.resp_ring_offset = cb_size + req_ring_size
-    region.arena_offset = cb_size + req_ring_size + resp_ring_size
-
-    # Initialize control block
-    let cb: *ControlBlock = shm_get_control_block(region)
+    let cb: *ControlBlock = region.control_block()
     control_block_init(cb)
-    cb.ring_capacity = cfg.ring_capacity
-    cb.ring_mask = cfg.ring_capacity - 1
+    cb.ring_capacity = layout.ring_capacity
+    cb.ring_mask = layout.ring_capacity - 1
 
-    # Zero out ring buffers
-    var rings: Span<u8> = region.mem[region.req_ring_offset..region.arena_offset]
+    let mem: Span<u8> = region.bytes()
+    var rings: Span<u8> = mem[layout.req_ring_offset..layout.arena_offset]
     rings.zero()
 
-    return 0
+    Ok(region)
 
-# Attach to an existing shared memory region (Worker side)
-# Takes fd received from Valet
-pub fn shm_attach(region: *ShmRegion, fd: i32, size: i64) -> i32
-    # Map the shared memory
+# `size` bytes of `memfd`, mapped shared. Err(TooSmall) when no control
+# block fits, Err(Stat) when fstat refuses, Err(PastEnd) when `size` runs
+# past the memfd's end (touching those pages would SIGBUS), Err(Map) when
+# mmap refuses.
+fn map_region(memfd: @Fd, size: i64) -> Result<MappedFile, ShmError>
+    if size < control_block_size()
+        return Err(ShmError.TooSmall(size))
+    let file_size: i64 = match memfd.stat()
+        Ok(st) => st.byte_size()
+        Err(e) => return Err(ShmError.Stat(e))
+    if size > file_size
+        return Err(ShmError.PastEnd(size))
+    match map_shared(memfd, size)
+        Ok(m) => Ok(m)
+        Err(e) => Err(ShmError.Map(e))
+
+# Attach to an existing shared memory region (Worker side): map `size`
+# bytes of the memfd `fd` received from Valet, which the region does not
+# own. Err is map_region's, or shm_layout_of's for what the control block
+# describes.
+pub fn shm_attach(fd: i32, size: i64) -> Result<ShmRegion, ShmError>
     let memfd: Fd = fd_borrow(fd)
-    match mmap_shared(@memfd, size)
-        Ok(m) => region.mem = m
-        Err(_) => return -1
+    let mapped: MappedFile = map_region(@memfd, size)?
+    let layout: ShmLayout = shm_layout_of(mapped.bytes())?
+    Ok(ShmRegion { mapping: mapped, memfd: None, layout: layout })
 
-    # Read config from control block
-    let cb: *ControlBlock = shm_get_control_block(region)
-
-    region.fd = fd
-    region.config.ring_capacity = cb.ring_capacity
-    region.config.arena_size = 0  # Will calculate from offsets
-
-    # Calculate offsets (must match shm_create layout)
-    let page_size: i64 = 4096
-    let cb_size: i64 = ((control_block_size() + page_size - 1) / page_size) * page_size
-    let req_ring_size: i64 = ((cb.ring_capacity * request_slot_size() + page_size - 1) / page_size) * page_size
-    let resp_ring_size: i64 = ((cb.ring_capacity * response_slot_size() + page_size - 1) / page_size) * page_size
-
-    region.req_ring_offset = cb_size
-    region.resp_ring_offset = cb_size + req_ring_size
-    region.arena_offset = cb_size + req_ring_size + resp_ring_size
-    region.config.arena_size = size - region.arena_offset
-    if region.config.arena_size < 0
-        # Too small for the layout the control block describes
-        shm_detach(region)
-        return -1
-
-    return 0
-
-# Destroy a shared memory region (Valet side - owns the fd)
-pub fn shm_destroy(region: *ShmRegion)
-    shm_unmap(region)
-    # region.fd stays an i32: shm_attach stores a number it does not own
-    var memfd: Fd = fd_adopt(region.fd)
-    memfd.close()
-    region.fd = -1
-
-# Detach from a shared memory region (Worker side - doesn't own fd)
-pub fn shm_detach(region: *ShmRegion)
-    shm_unmap(region)
-    # Don't close fd - we don't own it
-
-# Unmap the region's mapping (once: it is left empty)
-fn shm_unmap(region: *ShmRegion)
-    if region.mem.len > 0
-        munmap(region.mem)
-    region.mem = span_empty<u8>()
-
-# ============================================================================
-# Accessors
-# ============================================================================
-
-# Get pointer to control block
-pub fn shm_get_control_block(region: *ShmRegion) -> *ControlBlock
-    return region.mem.as_ptr() as *ControlBlock
-
-# Get pointer to request ring (array of RequestSlot)
-pub fn shm_get_request_ring(region: *ShmRegion) -> *RequestSlot
-    return region.mem.get_ptr(region.req_ring_offset) as *RequestSlot
-
-# Get pointer to response ring (array of ResponseSlot)
-pub fn shm_get_response_ring(region: *ShmRegion) -> *ResponseSlot
-    return region.mem.get_ptr(region.resp_ring_offset) as *ResponseSlot
-
-# Initialize a DataArena pointing to the arena region
-pub fn shm_get_arena(region: *ShmRegion, arena: *DataArena)
-    data_arena_attach(arena, shm_arena_bytes(region))
-
-# The whole data arena region of the mapping
-pub fn shm_arena_bytes(region: *ShmRegion) -> Span<u8>
-    region.mem.slice(region.arena_offset, region.arena_offset + region.config.arena_size)
-
-# Compute the per-slot arena partition size.
-#
-# The arena is divided into `ring_capacity` equal-size slots; ring slot
-# index N owns arena bytes `[N*K, (N+1)*K)` where K = arena_size /
-# ring_capacity.  This enables concurrent in-flight requests without
-# arena overlap (the original `shm_get_arena` resets offset to 0, which
-# makes pipelining clobber its own allocations).
-pub fn shm_slot_arena_size(region: *ShmRegion) -> i64
-    return region.config.arena_size / region.config.ring_capacity
-
-# Initialize a DataArena view that allocates within a fixed ring slot's
-# arena partition.  The producer determines `slot_idx` before submitting
-# (`cb.req_write_idx & ring_mask`); the worker uses
-# `ctx.current_req_idx & ring_mask`.  Both sides see the same bytes and
-# offsets — `data_arena_ptr_to_offset` returns a GLOBAL offset that can
-# be passed across the IPC boundary unchanged.
-pub fn shm_get_slot_arena(region: *ShmRegion, slot_idx: i64, arena: *DataArena)
-    let slot_size: i64 = shm_slot_arena_size(region)
-    let slot_offset: i64 = slot_idx * slot_size
-    data_arena_attach_slot(arena, shm_arena_bytes(region), slot_offset, slot_size)
+# Take ownership of `fd`, a memfd another process made (the daemon, through
+# SCM_RIGHTS), and map `size` bytes of it. The region closes the fd when it
+# drops; on Err it is closed before returning. Err as shm_attach.
+pub fn shm_adopt(fd: Fd, size: i64) -> Result<ShmRegion, ShmError>
+    var memfd: Fd = fd
+    let mapped: MappedFile = match map_region(@memfd, size)
+        Ok(m) => m
+        Err(e) =>
+            memfd.close_quiet()
+            return Err(e)
+    let layout: ShmLayout = match shm_layout_of(mapped.bytes())
+        Ok(l) => l
+        Err(e) =>
+            memfd.close_quiet()
+            return Err(e)
+    Ok(ShmRegion { mapping: mapped, memfd: Some(memfd), layout: layout })

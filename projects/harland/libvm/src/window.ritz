@@ -3,7 +3,7 @@
 
 import ritzlib.endian { endian_read_u64_le, endian_write_u64_le }
 import ritzlib.errno { Errno }
-import ritzlib.mapping { mmap_anon }
+import ritzlib.mapping { MappedMemory, mmap_anon }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
@@ -15,38 +15,42 @@ import libvm.machine { KSTACK_END, PAGE, WINDOW_GPA }
 
 const WORD_BYTES: i64 = 8
 
-# The host's view of guest memory from WINDOW_GPA. It holds at least the
-# fixed layout, to KSTACK_END.
+# Guest memory from WINDOW_GPA, unmapped when dropped: a VM it is mapped
+# into must be gone by then. It holds at least the fixed layout, to
+# KSTACK_END.
 pub struct Window
-    bytes: Span<u8>
+    memory: MappedMemory
+
+# True when `bytes` can be guest memory: they start on a page and hold the
+# fixed layout.
+pub fn holds_layout(bytes: Span<u8>) -> bool
+    ((bytes.ptr as u64) & (PAGE - 1)) == 0 and (bytes.len as u64) >= KSTACK_END - WINDOW_GPA
 
 impl Window
-    # The window over `bytes`, which outlive it. None when they do not start
-    # on a page or are too few for the fixed layout.
-    pub fn over(bytes: Span<u8>) -> Option<Window>
-        if ((bytes.ptr as u64) & (PAGE - 1)) != 0 or (bytes.len as u64) < KSTACK_END - WINDOW_GPA
-            return None
-        Some(Window { bytes: bytes })
-
-    # `len` bytes of fresh zeroed guest memory, mapped until the process
-    # exits: a VM uses the pages for as long as it lives.
+    # `len` bytes of fresh zeroed guest memory. Err(Host) when the host maps
+    # none, Err(Guest) when `len` is too few for the fixed layout.
     pub fn mapped(len: u64) -> Result<Window, VmError>
-        let bytes: Span<u8> = match mmap_anon(len as i64)
+        let memory: MappedMemory = match mmap_anon(len as i64)
             Ok(m) => m
             Err(e) => return Err(VmError.Host("the guest window", e))
-        match Window.over(bytes)
-            Some(w) => Ok(w)
-            None => Err(VmError.Guest("the guest window is not whole pages of the fixed layout"))
+        if not holds_layout(memory.bytes())
+            return Err(VmError.Guest("the guest window is not whole pages of the fixed layout"))
+        Ok(Window { memory: memory })
+
+    # All of guest memory: a view that must not outlive the window.
+    pub fn bytes(self: @Window) -> Span<u8>
+        self.memory.bytes()
 
     # The `len` bytes at `gpa`, or None when they are not all in guest
     # memory.
     pub fn within(self: @Window, gpa: u64, len: i64) -> Option<Span<u8>>
-        if gpa < WINDOW_GPA or len < 0 or len > self.bytes.len
+        let bytes: Span<u8> = self.bytes()
+        if gpa < WINDOW_GPA or len < 0 or len > bytes.len
             return None
         let off: u64 = gpa - WINDOW_GPA
-        if off > ((self.bytes.len - len) as u64)
+        if off > ((bytes.len - len) as u64)
             return None
-        Some(self.bytes.slice(off as i64, off as i64 + len))
+        Some(bytes.slice(off as i64, off as i64 + len))
 
     # The `len` bytes at `gpa`, a range of the fixed layout.
     pub fn fixed(self: @Window, gpa: u64, len: i64) -> Span<u8>

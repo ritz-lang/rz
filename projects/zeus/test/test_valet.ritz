@@ -10,6 +10,7 @@
 import ritzlib.sys
 import ritzlib.io
 import ritzlib.process { process_id }
+import ritzlib.fd { fd_borrow }
 import zeus.valet
 import zeus.control
 import zeus.ring
@@ -18,6 +19,24 @@ import zeus.shm
 # ============================================================================
 # Test: ValetContext Initialization
 # ============================================================================
+
+# The index valet_add_worker_slot gives a new slot.
+[[test_helper]]
+fn add_slot(ctx: *ValetContext) -> i32
+    match valet_add_worker_slot(ctx)
+        Ok(i) => i
+        Err(_) =>
+            assert false, "valet_add_worker_slot"
+            -1
+
+# The region of a slot that has one.
+[[test_helper]]
+fn region_of(slot: *WorkerSlot) -> @ShmRegion
+    match @slot.region
+        Some(r) => @r
+        None =>
+            assert false, "the slot has a region"
+            unreachable("the assert stops the test")
 
 [[test]]
 fn test_valet_init_default_config() -> i32
@@ -64,7 +83,7 @@ fn test_valet_add_worker_slot() -> i32
     var ctx = ValetContext {}
     valet_init(@ctx, null)
 
-    let slot_idx: i32 = valet_add_worker_slot(@ctx)
+    let slot_idx: i32 = add_slot(@ctx)
     if slot_idx < 0
         prints("FAIL: should allocate slot\n")
         valet_destroy(@ctx)
@@ -79,12 +98,12 @@ fn test_valet_add_worker_slot() -> i32
         valet_destroy(@ctx)
         return 1
 
-    if slot.region.fd < 0
-        prints("FAIL: should have valid fd\n")
-        valet_destroy(@ctx)
-        return 1
-
-    assert slot.region.mem.len > 0
+    match region_of(slot).fd()
+        Some(fd) =>
+            assert fd >= 0, "the region holds its memfd"
+        None =>
+            assert false, "the region owns its memfd"
+    assert region_of(slot).len() > 0
     assert slot.state == WORKER_SLOT_IDLE
 
     valet_destroy(@ctx)
@@ -98,23 +117,16 @@ fn test_valet_max_workers_limit() -> i32
     valet_config_init(@cfg, 2, 64, 4096)  # Max 2 workers
     valet_init(@ctx, @cfg)
 
-    let slot0: i32 = valet_add_worker_slot(@ctx)
-    if slot0 != 0
-        prints("FAIL: first slot should be 0\n")
-        valet_destroy(@ctx)
-        return 1
-
-    let slot1: i32 = valet_add_worker_slot(@ctx)
-    if slot1 != 1
-        prints("FAIL: second slot should be 1\n")
-        valet_destroy(@ctx)
-        return 1
-
-    let slot2: i32 = valet_add_worker_slot(@ctx)
-    if slot2 >= 0
-        prints("FAIL: third slot should fail\n")
-        valet_destroy(@ctx)
-        return 1
+    assert add_slot(@ctx) == 0, "the first slot is 0"
+    assert add_slot(@ctx) == 1, "the second slot is 1"
+    match valet_add_worker_slot(@ctx)
+        Ok(_) =>
+            assert false, "a third slot is refused"
+        Err(e) =>
+            match e
+                Full => pass
+                Shm(_) =>
+                    assert false, "refused as Full"
 
     assert ctx.worker_count == 2
 
@@ -122,11 +134,29 @@ fn test_valet_max_workers_limit() -> i32
     return 0
 
 [[test]]
+fn test_valet_add_worker_slot_reports_the_shm_error() -> i32
+    var ctx = ValetContext {}
+    var cfg: ValetConfig
+    valet_config_init(@cfg, 2, 3, 4096)  # 3 is not a ring capacity
+    valet_init(@ctx, @cfg)
+    match valet_add_worker_slot(@ctx)
+        Ok(_) =>
+            assert false, "no region for a 3-slot ring"
+        Err(e) =>
+            match e
+                Shm(_) => pass
+                Full =>
+                    assert false, "refused for its shm"
+    assert ctx.worker_count == 0, "nothing was added"
+    valet_destroy(@ctx)
+    0
+
+[[test]]
 fn test_valet_remove_worker_slot() -> i32
     var ctx = ValetContext {}
     valet_init(@ctx, null)
 
-    let slot_idx: i32 = valet_add_worker_slot(@ctx)
+    let slot_idx: i32 = add_slot(@ctx)
     let slot: *WorkerSlot = valet_get_worker_slot(@ctx, slot_idx)
 
     valet_remove_worker_slot(@ctx, slot_idx)
@@ -137,6 +167,32 @@ fn test_valet_remove_worker_slot() -> i32
 
     valet_destroy(@ctx)
     return 0
+
+[[test]]
+fn test_valet_remove_worker_slot_closes_its_memfd() -> i32
+    var ctx = ValetContext {}
+    valet_init(@ctx, null)
+
+    let slot_idx: i32 = add_slot(@ctx)
+    let slot: *WorkerSlot = valet_get_worker_slot(@ctx, slot_idx)
+    let raw: i32 = match region_of(slot).fd()
+        Some(fd) => fd
+        None =>
+            assert false, "the slot holds a memfd"
+            -1
+
+    valet_remove_worker_slot(@ctx, slot_idx)
+    match @slot.region
+        Some(_) =>
+            assert false, "the region is dropped"
+        None => pass
+    match fd_borrow(raw).stat()
+        Ok(_) =>
+            assert false, "the removed slot's memfd is closed"
+        Err(_) => pass
+
+    valet_destroy(@ctx)
+    0
 
 # ============================================================================
 # Test: Round-Robin Dispatch
@@ -153,7 +209,7 @@ fn test_valet_round_robin_dispatch() -> i32
     # Add 4 worker slots and mark them running
     var i: i32 = 0
     while i < 4
-        let idx: i32 = valet_add_worker_slot(@ctx)
+        let idx: i32 = add_slot(@ctx)
         valet_mark_worker_running(@ctx, idx)
         i = i + 1
 
@@ -202,7 +258,7 @@ fn test_valet_skip_non_running_workers() -> i32
     # Add 4 slots, only mark 0 and 2 as running
     var i: i32 = 0
     while i < 4
-        valet_add_worker_slot(@ctx)
+        add_slot(@ctx)
         i = i + 1
 
     valet_mark_worker_running(@ctx, 0)
@@ -253,7 +309,7 @@ fn test_valet_submit_request() -> i32
     var ctx = ValetContext {}
     valet_init(@ctx, null)
 
-    let slot_idx: i32 = valet_add_worker_slot(@ctx)
+    let slot_idx: i32 = add_slot(@ctx)
     valet_mark_worker_running(@ctx, slot_idx)
 
     # Submit a request
@@ -270,7 +326,7 @@ fn test_valet_submit_request() -> i32
 
     # Verify it's in the ring buffer
     let slot: *WorkerSlot = valet_get_worker_slot(@ctx, slot_idx)
-    let cb: *ControlBlock = shm_get_control_block(@slot.region)
+    let cb: *ControlBlock = region_of(slot).control_block()
 
     let count: i64 = control_block_req_count(cb)
     if count != 1
@@ -278,7 +334,7 @@ fn test_valet_submit_request() -> i32
         valet_destroy(@ctx)
         return 1
 
-    let ring: *RequestSlot = shm_get_request_ring(@slot.region)
+    let ring: *RequestSlot = region_of(slot).request_ring()
 
     assert ring[0].id == 42
 
@@ -299,13 +355,13 @@ fn test_valet_poll_response() -> i32
     var ctx = ValetContext {}
     valet_init(@ctx, null)
 
-    let slot_idx: i32 = valet_add_worker_slot(@ctx)
+    let slot_idx: i32 = add_slot(@ctx)
     valet_mark_worker_running(@ctx, slot_idx)
 
     # Simulate worker writing a response
     let slot: *WorkerSlot = valet_get_worker_slot(@ctx, slot_idx)
-    let cb: *ControlBlock = shm_get_control_block(@slot.region)
-    let ring: *ResponseSlot = shm_get_response_ring(@slot.region)
+    let cb: *ControlBlock = region_of(slot).control_block()
+    let ring: *ResponseSlot = region_of(slot).response_ring()
 
     response_slot_init(@ring[0])
     ring[0].id = 42
@@ -339,7 +395,7 @@ fn test_valet_poll_response_empty() -> i32
     var ctx = ValetContext {}
     valet_init(@ctx, null)
 
-    let slot_idx: i32 = valet_add_worker_slot(@ctx)
+    let slot_idx: i32 = add_slot(@ctx)
     valet_mark_worker_running(@ctx, slot_idx)
 
     var resp: ResponseSlot
@@ -363,12 +419,12 @@ fn test_valet_health_check_ok() -> i32
     var ctx = ValetContext {}
     valet_init(@ctx, null)
 
-    let slot_idx: i32 = valet_add_worker_slot(@ctx)
+    let slot_idx: i32 = add_slot(@ctx)
     valet_mark_worker_running(@ctx, slot_idx)
 
     # Set a valid worker PID (use our own PID for testing)
     let slot: *WorkerSlot = valet_get_worker_slot(@ctx, slot_idx)
-    let cb: *ControlBlock = shm_get_control_block(@slot.region)
+    let cb: *ControlBlock = region_of(slot).control_block()
     cb.worker_pid = process_id()
     cb.state = WORKER_STATE_RUNNING
 
@@ -386,12 +442,12 @@ fn test_valet_health_check_dead() -> i32
     var ctx = ValetContext {}
     valet_init(@ctx, null)
 
-    let slot_idx: i32 = valet_add_worker_slot(@ctx)
+    let slot_idx: i32 = add_slot(@ctx)
     valet_mark_worker_running(@ctx, slot_idx)
 
     # Set an invalid PID (0 means no worker)
     let slot: *WorkerSlot = valet_get_worker_slot(@ctx, slot_idx)
-    let cb: *ControlBlock = shm_get_control_block(@slot.region)
+    let cb: *ControlBlock = region_of(slot).control_block()
     cb.worker_pid = 0
     cb.state = WORKER_STATE_RUNNING
 
@@ -409,12 +465,12 @@ fn test_valet_health_check_stuck() -> i32
     var ctx = ValetContext {}
     valet_init(@ctx, null)
 
-    let slot_idx: i32 = valet_add_worker_slot(@ctx)
+    let slot_idx: i32 = add_slot(@ctx)
     valet_mark_worker_running(@ctx, slot_idx)
 
     # Set up a worker that's been busy "too long"
     let slot: *WorkerSlot = valet_get_worker_slot(@ctx, slot_idx)
-    let cb: *ControlBlock = shm_get_control_block(@slot.region)
+    let cb: *ControlBlock = region_of(slot).control_block()
     cb.worker_pid = process_id()
     cb.state = WORKER_STATE_BUSY
 
@@ -441,7 +497,7 @@ fn test_valet_restart_worker() -> i32
     var ctx = ValetContext {}
     valet_init(@ctx, null)
 
-    let slot_idx: i32 = valet_add_worker_slot(@ctx)
+    let slot_idx: i32 = add_slot(@ctx)
     valet_mark_worker_running(@ctx, slot_idx)
 
     let result: i32 = valet_restart_worker(@ctx, slot_idx)
@@ -470,7 +526,7 @@ fn test_valet_get_active_worker_count() -> i32
     # Add 4 slots, mark 2 as running
     var i: i32 = 0
     while i < 4
-        valet_add_worker_slot(@ctx)
+        add_slot(@ctx)
         i = i + 1
 
     valet_mark_worker_running(@ctx, 0)

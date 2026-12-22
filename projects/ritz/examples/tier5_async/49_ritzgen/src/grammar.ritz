@@ -7,7 +7,9 @@ import ritzlib.io
 import ritzlib.fmt
 import ritzlib.strview
 import ritzlib.span
-import ritzlib.mapping
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
 
 import tokens
 import utils
@@ -22,7 +24,7 @@ struct GrammarParser
     pos: i64
     line: i32
     col: i32
-    in_skip_section: i32  # 1 if in %skip section
+    in_skip_section: bool
 
 pub fn gp_init(gp: *GrammarParser, input: *u8, len: i64) -> i32
     gp.input = input
@@ -30,7 +32,7 @@ pub fn gp_init(gp: *GrammarParser, input: *u8, len: i64) -> i32
     gp.pos = 0
     gp.line = 1
     gp.col = 1
-    gp.in_skip_section = 0
+    gp.in_skip_section = false
     return 0
 
 fn gp_peek(gp: *GrammarParser) -> u8
@@ -72,103 +74,60 @@ fn gp_at_eol(gp: *GrammarParser) -> i32
 
 # Note: is_alpha, is_alnum, is_terminal_name are provided by utils.ritz
 
-# A NUL-terminated copy of `src` in fresh (zeroed) memory, which the grammar
-# keeps for the life of the run; null if the mapping fails.
-fn dup_str(src: StrView) -> *u8
-    var p: *u8 = null
-    match mmap_anon(src.len + 1)
-        Ok(m) =>
-            var dst: Span<u8> = m
-            dst.copy_from(Span<u8> { ptr: src.ptr, len: src.len })
-            p = m.ptr
-        Err(_) => p = null
-    p
-
-# Parse identifier (token name)
-fn gp_parse_ident(gp: *GrammarParser, out: *u8, max_len: i32) -> i32
-    var len: i32 = 0
+# The identifier at the cursor, as a view into the grammar text; empty when
+# there is none.
+fn gp_parse_ident(gp: *GrammarParser) -> StrView
+    let start: i64 = gp.pos
     while gp.pos < gp.len and is_alnum(gp_peek(gp)) != 0
-        if len < max_len - 1
-            *(out + len) = gp_advance(gp)
-            len += 1
-        else
-            gp_advance(gp)
-    *(out + len) = 0
-    return len
+        gp_advance(gp)
+    StrView { ptr: gp.input + start, len: gp.pos - start }
 
-# Parse quoted string literal "..."
-fn gp_parse_string(gp: *GrammarParser, out: *u8, max_len: i32) -> i32
-    if gp_peek(gp) != 34  # '"'
-        return -1
-    gp_advance(gp)  # consume opening quote
+# The byte a `\c` escape in a string literal stands for.
+fn unescape(c: u8) -> u8
+    match c
+        'n' => '\n'
+        't' => '\t'
+        'r' => '\r'
+        _ => c
 
-    var len: i32 = 0
+# A quoted literal "..." with its escapes resolved; None when the cursor is
+# not at a quote or the literal is unterminated.
+fn gp_parse_string(gp: *GrammarParser) -> Option<Pattern>
+    if gp_peek(gp) != '"'
+        return None
+    gp_advance(gp)
+
+    var text: String = string_new()
     while gp.pos < gp.len
-        let c: u8 = gp_peek(gp)
-        if c == '"'  # closing quote
-            gp_advance(gp)
-            *(out + len) = 0
-            return len
-        if c == '\\'  # backslash
-            gp_advance(gp)
-            let ec: u8 = gp_advance(gp)
-            if len < max_len - 1
-                # Handle escape sequences
-                if ec == 'n'  # \n
-                    *(out + len) = 10
-                else if ec == 't'  # \t
-                    *(out + len) = 9
-                else if ec == 'r'  # \r
-                    *(out + len) = 13
-                else
-                    *(out + len) = ec
-                len += 1
+        let c: u8 = gp_advance(gp)
+        if c == '"'
+            return Some(Pattern.Literal(text))
+        if c == '\\'
+            text.push(unescape(gp_advance(gp)))
         else
-            if len < max_len - 1
-                *(out + len) = gp_advance(gp)
-                len += 1
-            else
-                gp_advance(gp)
-    return -1  # Unterminated string
+            text.push(c)
+    None
 
-# Parse regex pattern /.../
-fn gp_parse_regex(gp: *GrammarParser, out: *u8, max_len: i32) -> i32
-    if gp_peek(gp) != 47  # '/'
-        return -1
-    gp_advance(gp)  # consume opening /
+# A regex /.../ as written, escapes kept; None when the cursor is not at a
+# slash or the regex is unterminated.
+fn gp_parse_regex(gp: *GrammarParser) -> Option<Pattern>
+    if gp_peek(gp) != '/'
+        return None
+    gp_advance(gp)
 
-    var len: i32 = 0
+    var text: String = string_new()
     while gp.pos < gp.len
-        let c: u8 = gp_peek(gp)
-        if c == '/'  # closing /
-            gp_advance(gp)
-            *(out + len) = 0
-            return len
-        if c == '\\'  # backslash - escape next char
-            if len < max_len - 1
-                *(out + len) = gp_advance(gp)
-                len += 1
-            else
-                gp_advance(gp)
-            if len < max_len - 1 and gp.pos < gp.len
-                *(out + len) = gp_advance(gp)
-                len += 1
-            else if gp.pos < gp.len
-                gp_advance(gp)
-        else
-            if len < max_len - 1
-                *(out + len) = gp_advance(gp)
-                len += 1
-            else
-                gp_advance(gp)
-    return -1  # Unterminated regex
+        let c: u8 = gp_advance(gp)
+        if c == '/'
+            return Some(Pattern.Regex(text))
+        text.push(c)
+        if c == '\\' and gp.pos < gp.len
+            text.push(gp_advance(gp))
+    None
 
 # Parse grammar file and populate token definitions
 # Returns: 0 = success (no grammar section), 1 = success (hit %grammar), -1 = error
-pub fn parse_grammar(gp: *GrammarParser, defs: *TokenDefs) -> i32
-    defs.count = 0
-    defs.next_id = 10  # Start user tokens at 10
-
+pub fn parse_grammar(gp: *GrammarParser, defs: @&TokenDefs) -> i32
     while gp.pos < gp.len
         gp_skip_ws(gp)
         let c: u8 = gp_peek(gp)
@@ -177,85 +136,58 @@ pub fn parse_grammar(gp: *GrammarParser, defs: *TokenDefs) -> i32
         if c == '\n'
             gp_advance(gp)
             continue
-        if c == '#'  # '#'
+        if c == '#'
             gp_skip_line(gp)
             continue
         if c == 0
             break
 
-        # Check for directives
-        if c == 37  # '%'
+        if c == '%'
             gp_advance(gp)
-            var directive: [32]u8
-            let dlen: i32 = gp_parse_ident(gp, @directive[0], 32)
-
-            # Check directive type
-            if StrView { ptr: @directive[0], len: dlen as i64 }.eq("tokens")
-                gp.in_skip_section = 0
-                gp_skip_line(gp)
-                continue
-            if StrView { ptr: @directive[0], len: dlen as i64 }.eq("skip")
-                gp.in_skip_section = 1
-                gp_skip_line(gp)
-                continue
-            if StrView { ptr: @directive[0], len: dlen as i64 }.eq("grammar")
+            let directive: StrView = gp_parse_ident(gp)
+            if directive.eq("tokens")
+                gp.in_skip_section = false
+            else if directive.eq("skip")
+                gp.in_skip_section = true
+            else if directive.eq("grammar")
                 gp_skip_line(gp)
                 return 1  # Signal that grammar section follows
-
-            # Unknown directive - skip line
             gp_skip_line(gp)
             continue
 
         # Parse token definition: NAME = "literal" or NAME = /pattern/
         if is_alpha(c) != 0
-            var name: [64]u8
-            let nlen: i32 = gp_parse_ident(gp, @name[0], 64)
+            let name: StrView = gp_parse_ident(gp)
 
             gp_skip_ws(gp)
-
-            # Expect '='
-            if gp_peek(gp) != 61
+            if gp_peek(gp) != '='
                 eprint("Error: expected '=' after token name\n")
                 return -1
             gp_advance(gp)
             gp_skip_ws(gp)
 
-            # Parse value (string or regex)
-            var pattern: [256]u8
-            var plen: i32 = 0
-            var is_literal: i32 = 0
-
-            if gp_peek(gp) == '"'  # '"'
-                plen = gp_parse_string(gp, @pattern[0], 256)
-                is_literal = 1
-            else if gp_peek(gp) == '/'  # '/'
-                plen = gp_parse_regex(gp, @pattern[0], 256)
-                is_literal = 0
+            var parsed: Option<Pattern> = None
+            if gp_peek(gp) == '"'
+                parsed = gp_parse_string(gp)
+            else if gp_peek(gp) == '/'
+                parsed = gp_parse_regex(gp)
             else
                 eprint("Error: expected string or regex after '='\n")
                 return -1
 
-            if plen < 0
-                eprint("Error: unterminated string or regex\n")
-                return -1
-
-            # Add token definition
-            if defs.count < 256
-                let def: *TokenDef = @defs.defs[defs.count]
-
-                # Copy name
-                def.name = dup_str(StrView { ptr: @name[0], len: nlen as i64 })
-                def.name_len = nlen
-
-                # Copy pattern
-                def.pattern = dup_str(StrView { ptr: @pattern[0], len: plen as i64 })
-                def.pattern_len = plen
-
-                def.is_literal = is_literal
-                def.is_skip = gp.in_skip_section
-                def.token_id = defs.next_id
-                defs.next_id = defs.next_id + 1
-                defs.count = defs.count + 1
+            match parsed
+                Some(pattern) =>
+                    if defs.defs.len < MAX_TOKEN_DEFS
+                        defs.defs.push(TokenDef {
+                            name: string_from(name),
+                            pattern: pattern,
+                            is_skip: gp.in_skip_section,
+                            token_id: defs.next_id
+                        })
+                        defs.next_id = defs.next_id + 1
+                None =>
+                    eprint("Error: unterminated string or regex\n")
+                    return -1
 
             gp_skip_line(gp)
             continue
@@ -269,142 +201,94 @@ pub fn parse_grammar(gp: *GrammarParser, defs: *TokenDefs) -> i32
 # Grammar rule parsing
 # =============================================================================
 
-# Parse a single symbol (terminal, nonterminal, or grouped expression)
-fn gp_parse_symbol(gp: *GrammarParser, sym: *GrammarSymbol) -> i32
+# `kind`, or the kind a following quantifier (*, + or ?) makes it, which is
+# consumed.
+fn gp_parse_quantifier(gp: *GrammarParser, kind: SymbolKind) -> SymbolKind
+    gp_skip_ws(gp)
+    let qc: u8 = gp_peek(gp)
+    if qc == '*'
+        gp_advance(gp)
+        return SymbolKind.Star
+    if qc == '+'
+        gp_advance(gp)
+        return SymbolKind.Plus
+    if qc == '?'
+        gp_advance(gp)
+        return SymbolKind.Optional
+    kind
+
+# A single symbol (terminal, nonterminal, or grouped expression); None when
+# the cursor is at neither.
+fn gp_parse_symbol(gp: *GrammarParser) -> Option<GrammarSymbol>
     gp_skip_ws(gp)
 
     let c: u8 = gp_peek(gp)
 
-    # Handle grouping: (...)
-    if c == 40  # '('
+    # A group's contents are skipped: it is kept as an unnamed symbol.
+    if c == '('
         gp_advance(gp)
         var depth: i32 = 1
         while gp.pos < gp.len and depth > 0
             let gc: u8 = gp_advance(gp)
-            if gc == 40
+            if gc == '('
                 depth += 1
-            else if gc == 41
+            else if gc == ')'
                 depth -= 1
-        sym.kind = SYM_GROUP
-        sym.name = null
-        sym.name_len = 0
-        sym.group_alts = null
-        sym.group_alt_count = 0
-        # Check for quantifier
-        gp_skip_ws(gp)
-        let qc: u8 = gp_peek(gp)
-        if qc == '*'  # '*'
-            gp_advance(gp)
-            sym.kind = SYM_STAR
-        else if qc == '+'  # '+'
-            gp_advance(gp)
-            sym.kind = SYM_PLUS
-        else if qc == 63  # '?'
-            gp_advance(gp)
-            sym.kind = SYM_OPTIONAL
-        return 1
+        let group: SymbolKind = gp_parse_quantifier(gp, SymbolKind.Group)
+        return Some(GrammarSymbol { kind: group, name: string_new() })
 
-    # Handle identifier (terminal or nonterminal)
     if is_alpha(c) != 0
-        var name: [64]u8
-        let nlen: i32 = gp_parse_ident(gp, @name[0], 64)
+        let name: StrView = gp_parse_ident(gp)
+        var kind: SymbolKind = SymbolKind.Nonterminal
+        if is_terminal_name(name)
+            kind = SymbolKind.Terminal
+        kind = gp_parse_quantifier(gp, kind)
+        return Some(GrammarSymbol { kind: kind, name: string_from(name) })
 
-        # Allocate and copy name
-        sym.name = dup_str(StrView { ptr: @name[0], len: nlen as i64 })
-        sym.name_len = nlen
-        sym.group_alts = null
-        sym.group_alt_count = 0
+    None
 
-        # Determine if terminal or nonterminal
-        if is_terminal_name(@name[0], nlen) != 0
-            sym.kind = SYM_TERMINAL
-        else
-            sym.kind = SYM_NONTERMINAL
+# The code of a semantic action block { ... }, braces dropped; empty when the
+# cursor is not at one.
+fn gp_parse_action(gp: *GrammarParser) -> String
+    var code: String = string_new()
+    if gp_peek(gp) != '{'
+        return code
+    gp_advance(gp)
 
-        # Check for quantifier
-        gp_skip_ws(gp)
-        let qc: u8 = gp_peek(gp)
-        if qc == '*'  # '*'
-            gp_advance(gp)
-            sym.kind = SYM_STAR
-        else if qc == '+'  # '+'
-            gp_advance(gp)
-            sym.kind = SYM_PLUS
-        else if qc == 63  # '?'
-            gp_advance(gp)
-            sym.kind = SYM_OPTIONAL
-
-        return 1
-
-    return 0  # No symbol found
-
-# Parse a semantic action block { ... }
-fn gp_parse_action(gp: *GrammarParser, out: *u8, max_len: i32) -> i32
-    if gp_peek(gp) != 123  # '{'
-        return 0
-    gp_advance(gp)  # consume opening {
-
-    var len: i32 = 0
     var depth: i32 = 1
-    while gp.pos < gp.len and depth > 0
-        let c: u8 = gp_peek(gp)
-        if c == '{'  # '{'
+    while gp.pos < gp.len
+        let c: u8 = gp_advance(gp)
+        if c == '{'
             depth += 1
-            if len < max_len - 1
-                *(out + len) = gp_advance(gp)
-                len += 1
-            else
-                gp_advance(gp)
-        else if c == '}'  # '}'
+        else if c == '}'
             depth -= 1
-            if depth > 0
-                if len < max_len - 1
-                    *(out + len) = gp_advance(gp)
-                    len += 1
-                else
-                    gp_advance(gp)
-            else
-                gp_advance(gp)  # consume closing }
-        else
-            if len < max_len - 1
-                *(out + len) = gp_advance(gp)
-                len += 1
-            else
-                gp_advance(gp)
-
-    *(out + len) = 0
-    return len
+            if depth == 0
+                break
+        code.push(c)
+    code
 
 # Parse an alternative (sequence of symbols)
-fn gp_parse_alt(gp: *GrammarParser, alt: *GrammarAlt) -> i32
-    alt.symbol_count = 0
-    alt.action = null
-    alt.action_len = 0
+fn gp_parse_alt(gp: *GrammarParser) -> GrammarAlt
+    var alt = GrammarAlt { symbols: vec_new<GrammarSymbol>(), action: string_new() }
 
     while gp.pos < gp.len
         gp_skip_ws(gp)
         let c: u8 = gp_peek(gp)
 
         # Stop at end of alternative (but check for action on next line first)
-        if c == 124 or c == ';' or c == 0  # '|', ';', EOF
+        if c == '|' or c == ';' or c == 0
             break
 
         # If newline, look ahead for action or alternative terminator
         if c == '\n'
-            # Save position
             let saved_pos: i64 = gp.pos
             let saved_line: i32 = gp.line
             let saved_col: i32 = gp.col
-            gp_advance(gp)  # consume newline
+            gp_advance(gp)
             gp_skip_ws(gp)
-            let next_c: u8 = gp_peek(gp)
             # If next line starts with {, it's an action
-            if next_c == '{'  # '{'
-                var action_buf: [512]u8
-                let alen: i32 = gp_parse_action(gp, @action_buf[0], 512)
-                if alen > 0
-                    alt.action = dup_str(StrView { ptr: @action_buf[0], len: alen as i64 })
-                    alt.action_len = alen
+            if gp_peek(gp) == '{'
+                alt.action = gp_parse_action(gp)
                 break
             # Otherwise restore position and stop
             gp.pos = saved_pos
@@ -412,94 +296,58 @@ fn gp_parse_alt(gp: *GrammarParser, alt: *GrammarAlt) -> i32
             gp.col = saved_col
             break
 
-        # Check for semantic action { ... }
-        if c == '{'  # '{'
-            var action_buf: [512]u8
-            let alen: i32 = gp_parse_action(gp, @action_buf[0], 512)
-            if alen > 0
-                alt.action = dup_str(StrView { ptr: @action_buf[0], len: alen as i64 })
-                alt.action_len = alen
-            break  # Action ends the alternative
+        # A semantic action { ... } ends the alternative
+        if c == '{'
+            alt.action = gp_parse_action(gp)
+            break
 
-        # Parse symbol
-        if alt.symbol_count < 16
-            var sym: GrammarSymbol
-            if gp_parse_symbol(gp, @sym) != 0
-                alt.symbols[alt.symbol_count] = sym
-                alt.symbol_count = alt.symbol_count + 1
-            else
+        if alt.symbols.len >= MAX_SYMBOLS
+            break
+        match gp_parse_symbol(gp)
+            Some(sym) =>
+                alt.symbols.push(sym)
+            None =>
                 break
-        else
-            break
 
-    return alt.symbol_count
+    alt
 
-# Parse return type annotation: -> Type
-fn gp_parse_return_type(gp: *GrammarParser, out: *u8, max_len: i32) -> i32
+# The type after a `-> ` annotation (pointer prefix and name, e.g. "*Expr");
+# empty when there is none.
+fn gp_parse_return_type(gp: *GrammarParser) -> String
+    var ty: String = string_new()
     gp_skip_ws(gp)
 
-    # Check for '->'
-    if gp_peek(gp) != 45  # '-'
-        return 0
+    if gp_peek(gp) != '-'
+        return ty
     gp_advance(gp)
-    if gp_peek(gp) != 62  # '>'
-        return -1  # Error: incomplete ->
+    if gp_peek(gp) != '>'
+        return ty
     gp_advance(gp)
     gp_skip_ws(gp)
 
-    # Parse the type (pointer prefix + identifier)
-    var len: i32 = 0
+    while gp_peek(gp) == '*'
+        ty.push(gp_advance(gp))
+    while gp.pos < gp.len and is_alnum(gp_peek(gp)) != 0
+        ty.push(gp_advance(gp))
+    ty
 
-    # Handle pointer prefix (*, **)
-    while gp_peek(gp) == '*'  # '*'
-        if len < max_len - 1
-            *(out + len) = gp_advance(gp)
-            len += 1
-        else
-            gp_advance(gp)
-
-    # Parse type name
-    while gp.pos < gp.len
-        let c: u8 = gp_peek(gp)
-        if is_alnum(c) != 0
-            if len < max_len - 1
-                *(out + len) = gp_advance(gp)
-                len += 1
-            else
-                gp_advance(gp)
-        else
-            break
-
-    *(out + len) = 0
-    return len
-
-# Parse a grammar rule (name and alternatives)
-fn gp_parse_rule(gp: *GrammarParser, rule: *GrammarRule) -> i32
+# A grammar rule (name and alternatives); None when the cursor is not at one.
+fn gp_parse_rule(gp: *GrammarParser) -> Option<GrammarRule>
     gp_skip_ws(gp)
 
-    # Parse rule name
     if is_alpha(gp_peek(gp)) == 0
-        return 0
+        return None
 
-    var name: [64]u8
-    let nlen: i32 = gp_parse_ident(gp, @name[0], 64)
-
-    # Allocate and copy name
-    rule.name = dup_str(StrView { ptr: @name[0], len: nlen as i64 })
-    rule.name_len = nlen
-    rule.alt_count = 0
-    rule.return_type = null
-    rule.return_type_len = 0
+    let name: StrView = gp_parse_ident(gp)
+    var rule = GrammarRule {
+        name: string_from(name),
+        alts: vec_new<GrammarAlt>(),
+        return_type: string_new()
+    }
 
     gp_skip_ws(gp)
-
-    # Check for optional return type annotation: -> Type
-    if gp_peek(gp) == '-'  # '-'
-        var ret_type: [64]u8
-        let rlen: i32 = gp_parse_return_type(gp, @ret_type[0], 64)
-        if rlen > 0
-            rule.return_type = dup_str(StrView { ptr: @ret_type[0], len: rlen as i64 })
-            rule.return_type_len = rlen
+    if gp_peek(gp) == '-'
+        rule.return_type = gp_parse_return_type(gp)
 
     # Skip to ':'
     gp_skip_ws(gp)
@@ -507,12 +355,11 @@ fn gp_parse_rule(gp: *GrammarParser, rule: *GrammarRule) -> i32
         gp_advance(gp)
         gp_skip_ws(gp)
 
-    if gp_peek(gp) != 58  # ':'
-        return 0
+    if gp_peek(gp) != ':'
+        return None
     gp_advance(gp)
 
-    # Parse alternatives (max 16 per rule)
-    while gp.pos < gp.len and rule.alt_count < 16
+    while gp.pos < gp.len and rule.alts.len < MAX_ALTS
         gp_skip_ws(gp)
 
         # Skip newlines
@@ -523,29 +370,25 @@ fn gp_parse_rule(gp: *GrammarParser, rule: *GrammarRule) -> i32
         let c: u8 = gp_peek(gp)
 
         # End of rule
-        if c == ';'  # ';'
+        if c == ';'
             gp_advance(gp)
             break
 
         # Skip leading '|' for alternatives after the first
-        if c == 124  # '|'
+        if c == '|'
             gp_advance(gp)
             gp_skip_ws(gp)
 
-        # Parse alternative (an alternative is valid if it has symbols OR an action)
-        gp_parse_alt(gp, @rule.alts[rule.alt_count])
-        let alt: *GrammarAlt = @rule.alts[rule.alt_count]
-        if alt.symbol_count > 0 or alt.action != null
-            rule.alt_count = rule.alt_count + 1
-        else
+        # An alternative is valid if it has symbols or an action
+        let alt: GrammarAlt = gp_parse_alt(gp)
+        if alt.symbols.len == 0 and alt.action.is_empty()
             break
+        rule.alts.push(alt)
 
-    return 1
+    Some(rule)
 
 # Parse all grammar rules after %grammar directive
-pub fn parse_grammar_rules(gp: *GrammarParser, grammar: *Grammar) -> i32
-    grammar.rule_count = 0
-
+pub fn parse_grammar_rules(gp: *GrammarParser, grammar: @&Grammar)
     while gp.pos < gp.len
         gp_skip_ws(gp)
 
@@ -554,63 +397,51 @@ pub fn parse_grammar_rules(gp: *GrammarParser, grammar: *Grammar) -> i32
         if c == '\n'
             gp_advance(gp)
             continue
-        if c == '#'  # '#'
+        if c == '#'
             gp_skip_line(gp)
             continue
         if c == 0
             break
 
-        # Parse rule
-        if is_alpha(c) != 0 and grammar.rule_count < 64
-            if gp_parse_rule(gp, @grammar.rules[grammar.rule_count]) != 0
-                grammar.rule_count = grammar.rule_count + 1
-            else
-                gp_skip_line(gp)
-        else
+        if is_alpha(c) == 0 or grammar.rules.len >= MAX_RULES
             gp_skip_line(gp)
-
-    return 0
+            continue
+        match gp_parse_rule(gp)
+            Some(rule) =>
+                grammar.rules.push(rule)
+            None =>
+                gp_skip_line(gp)
 
 # Print grammar for debugging
-pub fn print_grammar(grammar: *Grammar)
-    print("\nGrammar rules ({grammar.rule_count}):\n")
+pub fn print_grammar(grammar: @Grammar)
+    print("\nGrammar rules ({grammar.rules.len}):\n")
 
-    var i: i32 = 0
-    while i < grammar.rule_count
-        let rule: *GrammarRule = @grammar.rules[i]
-        print("  {rule.name}")
-        if rule.return_type != null
-            print(" -> {rule.return_type}")
+    for i in 0..grammar.rules.len
+        let rule: @GrammarRule = @grammar.rules[i]
+        print("  {rule.name.as_view()}")
+        if not rule.return_type.is_empty()
+            print(" -> {rule.return_type.as_view()}")
         print("\n")
 
-        var j: i32 = 0
-        while j < rule.alt_count
-            let alt: *GrammarAlt = @rule.alts[j]
-            print("    ")
+        for j in 0..rule.alts.len
+            let alt: @GrammarAlt = @rule.alts[j]
             if j == 0
-                print(": ")
+                print("    : ")
             else
-                print("| ")
+                print("    | ")
 
-            var k: i32 = 0
-            while k < alt.symbol_count
-                let sym: *GrammarSymbol = @alt.symbols[k]
-                if sym.name != null
-                    print("{sym.name}")
-                else
+            for k in 0..alt.symbols.len
+                let sym: @GrammarSymbol = @alt.symbols[k]
+                if sym.name.is_empty()
                     print("(...)")
-                if sym.kind == SYM_STAR
-                    print("*")
-                else if sym.kind == SYM_PLUS
-                    print("+")
-                else if sym.kind == SYM_OPTIONAL
-                    print("?")
-                print(" ")
-                k += 1
-            # Show action if present
-            if alt.action != null
-                print("\{ {alt.action} \}")
+                else
+                    print("{sym.name.as_view()}")
+                match sym.kind
+                    Star => print("* ")
+                    Plus => print("+ ")
+                    Optional => print("? ")
+                    _ => print(" ")
+            if not alt.action.is_empty()
+                print("\{ {alt.action.as_view()} \}")
             print("\n")
-            j += 1
         print("    ;\n")
-        i += 1
