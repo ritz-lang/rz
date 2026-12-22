@@ -2984,35 +2984,6 @@ def _pane_gpu(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return True
 
 
-def gpu(args: argparse.Namespace) -> int:
-    state = _start(args)
-    if state is None:
-        return EXIT_SETUP
-    qemu = state.qemu
-    try:
-        qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
-        if not _to_prompt(state, qmp):
-            return EXIT_FAIL
-        if not _gpu_probe(state, qmp, GPU_PROBE_APP, True, "GPUGRANT"):
-            return EXIT_FAIL
-        if not _gpu_probe(state, qmp, GPU_PLAIN_APP, False, "GPUREFUSE"):
-            return EXIT_FAIL
-        if not _pane_gpu(state, qmp):
-            return EXIT_FAIL
-        print("PASS: a session app with no GPU asked the session for it and submitted; "
-              "one whose entry lacks gpu was refused by name; a program in the terminal "
-              "got it through prismterm")
-        return 0
-    except (OSError, ConnectionError) as e:
-        print(f"FAIL: QMP: {e}")
-        return EXIT_FAIL
-    finally:
-        state.timeline.enter("stop")
-        qemu.kill()
-        qemu.wait()
-        print(state.timeline.report(state.shots))
-
-
 def _run(state: Watch, qmp: fbcon_screen.Qmp, command: str, *wants: str) -> Screen | None:
     """Type `command` at a cleared screen and wait for every line of `wants`
     and the next prompt."""
@@ -3889,7 +3860,7 @@ def _open_window(state: Watch, qmp: fbcon_screen.Qmp, what: str, before: int, si
 
 def _clipboard(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     """COPY, PASTE and PUT: one terminal's text, through prismd, at another
-    terminal's prompt and in the editor."""
+    terminal's prompt and in the editor. Both windows it opens are closed."""
     state.begin("COPY")
     serial = state.serial_path
     start = last_shown(_serial(serial))
@@ -3910,7 +3881,7 @@ def _clipboard(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     second = _open_window(state, qmp, "the second terminal", before, since, None)
     if second is None:
         return False
-    conn, rect = second
+    pasted, rect = second
     if _window_shows(state, qmp, "the second terminal's prompt", rect, terminal_lines,
                      lambda lines: any(line.startswith(PROMPT) for line in lines)) is None:
         return False
@@ -3922,7 +3893,7 @@ def _clipboard(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     if _window_shows(state, qmp, "the pasted text to stay unrun", rect, terminal_lines,
                      pasted_at_prompt) is None:
         return False
-    print(f"PASTE Ctrl+Shift+V in connection {conn.id}'s terminal typed the first terminal's "
+    print(f"PASTE Ctrl+Shift+V in connection {pasted.id}'s terminal typed the first terminal's "
           "lines at its prompt, and ran none of them")
 
     state.begin("PUT")
@@ -3947,7 +3918,11 @@ def _clipboard(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
                      lambda lines: any(CLIP_WORD in line for line in lines)) is None:
         return False
     print(f'PUT "+p in {EDIT_APP}, connection {conn.id}, put the first terminal\'s text')
-    return True
+    state.send(qmp, type_keys(":wq") + " ret")
+    if not _connection_gone(state, qmp, EDIT_APP, since, conn):
+        return False
+    state.send(qmp, type_keys("exit") + " ret")
+    return _connection_gone(state, qmp, "the second terminal", since, pasted)
 
 
 @dataclass
@@ -4276,34 +4251,6 @@ def _lone_pane(state: Watch) -> Shown | None:
     return shown if shown is not None and shown.panes == 1 and shown.focus is not None else None
 
 
-def edit(args: argparse.Namespace) -> int:
-    state = _start(args)
-    if state is None:
-        return EXIT_SETUP
-    qemu = state.qemu
-    try:
-        qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
-        if not _to_prompt(state, qmp):
-            return EXIT_FAIL
-        # The note wants the terminal alone; the clipboard leaves windows open.
-        if not (_edit(state, qmp) and _edit_note(state, qmp) and _clipboard(state, qmp)):
-            return EXIT_FAIL
-        print(f"PASS: prism-open opened {EDIT_FILE} in {EDIT_APP}'s own window, "
-              f"which took the keys, saved and quit; the launcher opened {NOTE_FILE} there, "
-              "edited with the mouse and the keyboard; one terminal's text was pasted at "
-              f"another's prompt, unrun, and put in {EDIT_APP}")
-        return 0
-    except (OSError, ConnectionError) as e:
-        print(f"FAIL: QMP: {e}")
-        return EXIT_FAIL
-    finally:
-        state.timeline.enter("stop")
-        qemu.kill()
-        qemu.wait()
-        state.write_marks()
-        print(state.timeline.report(state.shots))
-
-
 def _launcher_query(state: Watch, qmp: fbcon_screen.Qmp, query: str, files: bool) -> int | None:
     """Alt+` and `query` in the launcher; with `files`, wait for its file
     rows. The serial log's length before the chord, or None."""
@@ -4588,31 +4535,6 @@ def _music(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return True
 
 
-def music(args: argparse.Namespace) -> int:
-    state = _start(args)
-    if state is None:
-        return EXIT_SETUP
-    qemu = state.qemu
-    qmp = None
-    try:
-        qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
-        if not _to_prompt(state, qmp):
-            return EXIT_FAIL
-        if not _music(state, qmp):
-            return EXIT_FAIL
-        print(f"PASS: Music started from prism-wm's launcher; {TRACK_QUERY}.wav from the "
-              "launcher's file rows played to its end in that Music; /bin/jamz in the terminal "
-              "was refused the audio output")
-        return 0
-    except (OSError, ConnectionError) as e:
-        print(f"FAIL: QMP: {e}")
-        return EXIT_FAIL
-    finally:
-        state.timeline.enter("stop")
-        quit_qemu(qemu, qmp)
-        print(state.timeline.report(state.shots))
-
-
 # How long QEMU gets to close its audiodev after `quit` before it is killed.
 QUIT_TIMEOUT_S = 10.0
 
@@ -4865,39 +4787,86 @@ def quit_qemu(qemu: subprocess.Popen, qmp: "fbcon_screen.Qmp | None") -> None:
     qemu.wait()
 
 
-def launch(args: argparse.Namespace) -> int:
+def _live_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--qmp", required=True)
+    p.add_argument("--serial", required=True)
+    p.add_argument("--shots", required=True)
+    p.add_argument("--timeout", type=float, default=300)
+    p.add_argument("--key-budget-ms", type=float, default=None,
+                   help="key-to-frame budget (default 250 under TCG, 100 under KVM)")
+    p.add_argument("qemu", nargs=argparse.REMAINDER)
+
+
+def _gpu(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """GPUGRANT, GPUREFUSE and GPUPANE."""
+    return (_gpu_probe(state, qmp, GPU_PROBE_APP, True, "GPUGRANT")
+            and _gpu_probe(state, qmp, GPU_PLAIN_APP, False, "GPUREFUSE")
+            and _pane_gpu(state, qmp))
+
+
+def _launch(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """The image viewer, calc, the M3 chords, and M6's gate."""
+    return (_view_images(state, qmp) and _launch_calc(state, qmp)
+            and _chords(state, qmp) and _m6(state, qmp))
+
+
+def _edit_all(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """A file from prism-open, a note from the launcher, then the clipboard."""
+    return _edit(state, qmp) and _edit_note(state, qmp) and _clipboard(state, qmp)
+
+
+# What `apps` does in one login, in this order. Each part starts at the
+# prompt of a cleared terminal alone on desktop 1 and leaves one there;
+# `launch` is last, because its chords leave the terminals tiled.
+APP_PARTS = {"gpu": _gpu, "edit": _edit_all, "music": _music, "launch": _launch}
+
+
+def run_parts(names: list[str], play, at_prompt) -> str | None:
+    """Play `names` in order, each from a prompt `at_prompt` saw, printing
+    a PART line for each that passed; the name of the first that failed."""
+    for name in names:
+        if not at_prompt(name) or not play(name):
+            print(f"FAIL: PART {name}")
+            return name
+        print(f"PART {name} passed")
+    return None
+
+
+def apps(args: argparse.Namespace) -> int:
+    names = args.parts.split()
+    unknown = [name for name in names if name not in APP_PARTS]
+    if unknown or not names:
+        print(f"SETUP ERROR: --parts {args.parts!r}: the parts are {' '.join(APP_PARTS)}", file=sys.stderr)
+        return EXIT_SETUP
     state = _start(args)
     if state is None:
         return EXIT_SETUP
-    qemu = state.qemu
+    qmp = None
     try:
         qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
         if not _to_prompt(state, qmp):
             return EXIT_FAIL
-        if not _view_images(state, qmp):
+
+        def at_prompt(name: str) -> bool:
+            """The prompt back, then the terminal cleared: a part's windows
+            must not cover the rows it reads."""
+            if state.wait_screen(qmp, f"the prompt before {name}", lambda s: s.prompt_ready()) is None:
+                return False
+            state.send(qmp, type_keys("clear") + " ret")
+            return state.wait_screen(qmp, f"the terminal cleared for {name}",
+                                     lambda s: s.prompt_ready() and not s.has("clear")) is not None
+
+        if run_parts(names, lambda name: APP_PARTS[name](state, qmp), at_prompt) is not None:
             return EXIT_FAIL
-        if not _launch_calc(state, qmp):
-            return EXIT_FAIL
-        if not _chords(state, qmp):
-            return EXIT_FAIL
-        if not _m6(state, qmp):
-            return EXIT_FAIL
-        print("PASS: Alt+` and `calc` launched calc from prism-wm's launcher, floating "
-              "and centred at its fixed size, and 12*3 showed 36, typed and clicked; a click "
-              "on the terminal took the keyboard back; `open` showed a PNG in "
-              "the image viewer, Right showed a JPEG, = zoomed and Escape quit it; every "
-              "M3 chord reached prism-wm once and tiled, focused, moved and switched; "
-              "from Alt+`, `doom` started DOOM, Ctrl+Enter on hello.txt opened it in the chooser's "
-              "Buddhafinger, `e1m1` found DOOM's WAD and Enter opened it in DOOM, and `echo m6-ok` "
-              "ran in a pane that kept its output")
+        print(f"PASS: one login ran {', '.join(names)}")
         return 0
     except (OSError, ConnectionError) as e:
         print(f"FAIL: QMP: {e}")
         return EXIT_FAIL
     finally:
         state.timeline.enter("stop")
-        qemu.kill()
-        qemu.wait()
+        quit_qemu(state.qemu, qmp)
+        state.write_marks()
         print(state.timeline.report(state.shots))
 
 
@@ -4917,16 +4886,11 @@ def main(argv: list[str]) -> int:
     sub.add_parser("selftest", help="exercise the harness without a guest")
     w = sub.add_parser("watch", help="boot QEMU and run the live phases")
     _live_args(w)
-    g = sub.add_parser("gpu", help="boot QEMU to a prompt and ask for the GPU from two apps")
-    _live_args(g)
     el = sub.add_parser("elevate", help="boot QEMU to a prompt and elevate commands with sudo")
     _live_args(el)
-    lc = sub.add_parser("launch", help="boot QEMU to a prompt and launch calc from prism-wm's launcher")
-    _live_args(lc)
-    ed = sub.add_parser("edit", help="boot QEMU to a prompt, prism-open a file in buddhafinger's window, copy and paste")
-    _live_args(ed)
-    mu = sub.add_parser("music", help="boot QEMU to a prompt, start Music and play a WAV from the launcher")
-    _live_args(mu)
+    parts = sub.add_parser("apps", help="boot QEMU to a prompt and run the session's app checks in one login")
+    parts.add_argument("--parts", default=" ".join(APP_PARTS), help="which, in order (default: %(default)s)")
+    _live_args(parts)
     vk = sub.add_parser("vkcube-gpu", help="boot the Venus machine to a prompt and run vkcube --gpu in a window")
     vk.add_argument("--vnc", required=True, help="the VNC server's unix socket")
     _live_args(vk)
@@ -4937,16 +4901,10 @@ def main(argv: list[str]) -> int:
         args.qemu = args.qemu[1:]
     if not args.qemu:
         ap.error(f"{args.cmd} needs -- QEMU ARGV")
-    if args.cmd == "gpu":
-        return gpu(args)
     if args.cmd == "elevate":
         return elevate(args)
-    if args.cmd == "launch":
-        return launch(args)
-    if args.cmd == "edit":
-        return edit(args)
-    if args.cmd == "music":
-        return music(args)
+    if args.cmd == "apps":
+        return apps(args)
     if args.cmd == "vkcube-gpu":
         return vkcube_gpu(args)
     return watch(args)

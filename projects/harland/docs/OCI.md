@@ -84,7 +84,7 @@ the session must already be able to reach `host`.
   host, by `..` or a link. lxk places guest paths under the root and each
   bind's guest directory on its host directory (`lx/lib/guestpath.ritz`).
   `linux`'s Alpine root is an island with `/home` bound. Boot test:
-  `tools/test_lx_island_boot.sh`.
+  `tools/boot_suite.sh lx`'s `island`.
 - lxk synthesizes `/proc`, `/dev` (null, zero, full, random, urandom, tty,
   ptmx and pts) and a minimal `/sys`; lx writes `/etc/hosts`,
   `/etc/resolv.conf` and `/etc/hostname` into the root (section 5).

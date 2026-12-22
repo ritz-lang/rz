@@ -14,6 +14,10 @@
 # fresh boot. boot_suite.py's header has the order, the reset between tests
 # and how the reruns are reported.
 #
+# The suites of one boot share one machine: tools/suite_machine.sh names each
+# suite's and the files it needs in the image. Tests that boot alone, and
+# why each does, are in tools/boot_suites.md.
+#
 # Shared fixtures start once, before the boot, and stop after it: each
 # FIXTURE word is a command run in the background with the work directory as
 # its cwd (BOOT_SUITE_WORK in its environment).
@@ -30,7 +34,8 @@
 #                                      inside the shard
 #        EXPECT_CRASH="SUITE/TEST ..." tests that must kill the guest (the
 #                                      crash suite's: crash/panic)
-#        KERNEL_WORDS="..."            the kernel's words, before `--`
+#        KERNEL_WORDS="..."            the kernel's words, before `--`, in
+#                                      place of the machine's
 #                                      (the crash suite needs panic-on-request)
 #        IDLE_SECS=N    seconds of serial silence that are a dead guest
 #                       (default 60; TCG: x4). Longer than any test's timeout.
@@ -38,10 +43,12 @@
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N seconds each boot may take (default 300; TCG: x4)
 #        KEEP_WORK=DIR  copy the serial log (boot-suite.log), each test's
-#                       excerpt (SUITE.TEST.log) and suite-results.tsv, the
+#                       excerpt (SUITE.TEST.log), its sound when the machine
+#                       records it (sound.SUITE.TEST.wav) and suite-results.tsv, the
 #                       rows ci_local.py reports as a step each, into DIR
 #        OVMF_CODE=F    OVMF firmware (default: search the usual paths)
-#        ACCEL=kvm|tcg  the accelerator (default: KVM where it works)
+#        ACCEL=kvm|tcg  the accelerator (default: the machine's, else KVM
+#                       where it works)
 #
 # Exit: 0 every test did what it should; 1 a test or a suite did not, the
 # boot failed or a build failed; 3 a required tool is missing (SETUP ERROR).
@@ -68,11 +75,13 @@ else
 fi
 
 . "$SCRIPT_DIR/accel.sh"
-accel_setup
+. "$HARLAND_DIR/tools/os_out.sh"
+. "$SCRIPT_DIR/suite_machine.sh"
+suite_machine "$SUITES"
+suite_machine_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 IDLE=$(accel_timeout "${IDLE_SECS:-60}")
 
-. "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 
 WORK="$(mktemp -d)"
@@ -81,7 +90,7 @@ cleanup() {
     [ -n "$FIXTURE_PID" ] && kill "$FIXTURE_PID" 2>/dev/null
     if [ -n "${KEEP_WORK:-}" ]; then
         mkdir -p "$KEEP_WORK"
-        cp "$WORK"/*.log "$WORK"/out/* "$KEEP_WORK"/ 2>/dev/null
+        cp "$WORK"/sound*.wav "$WORK"/*.log "$WORK"/out/* "$KEEP_WORK"/ 2>/dev/null
     fi
     rm -rf "$WORK"
 }
@@ -99,8 +108,10 @@ if [ -z "$SUITES" ]; then
     exit 0
 fi
 
+suite_machine_args "$WORK"
+suite_image "$SUITES" "$WORK"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    --suites-dir "$WORK/suites" \
+    --suites-dir "$WORK/suites" "${IMAGE_ARGS[@]}" \
     --output "$WORK/initramfs.pristine.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 
 ESP="$WORK/esp"
@@ -125,12 +136,12 @@ fi
 expect=()
 for t in ${EXPECT_FAIL:-}; do expect+=(--expect-fail "$t"); done
 for t in ${EXPECT_CRASH:-}; do expect+=(--expect-crash "$t"); done
-echo "--- shard $SHARD: suite=$SUITES ($ACCEL, ${TIMEOUT}s a boot, dead after ${IDLE}s of silence)"
+echo "--- shard $SHARD: suite=$SUITES (machine $MACHINE, $ACCEL, ${TIMEOUT}s a boot, dead after ${IDLE}s of silence)"
 python3 "$SCRIPT_DIR/boot_suite.py" run --suites "$SUITES" "${expect[@]}" \
-    --kernel-words "${KERNEL_WORDS:-}" --cmdline "$ESP/harland/cmdline" \
+    --kernel-words "${KERNEL_WORDS:-$MACHINE_WORDS}" --cmdline "$ESP/harland/cmdline" \
     --fresh "$WORK/initramfs.pristine.qcow2" "$WORK/initramfs.qcow2" \
     --logs "$WORK" --out "$WORK/out" --idle-secs "$IDLE" --boot-timeout "$TIMEOUT" -- \
-    qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 2 -m 2G \
+    qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" "${MACHINE_ARGS[@]}" \
     -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
     -drive "format=raw,file=fat:rw:$ESP" \

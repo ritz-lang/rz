@@ -21,7 +21,7 @@ ISO = $(BUILD_DIR)/harland.iso
 # Phony targets
 # ============================================================================
 
-.PHONY: all build clean test test-smp test-tier1 test-entropy-absent test-entropy-both test-usb test-usb-kbd test-usb-msi test-usb-poll test-usb-hub test-usb-mouse test-hda test-jamz-play test-jamz-playlist test-crash-export test-crash-usb net-latency kernel iso help inventory-img test-inventory image-selfhost test-selfhost laptop-img test-laptop laptop-prism-img test-laptop-prism
+.PHONY: all build clean test test-smp test-tier1 test-entropy-absent test-entropy-both test-usb test-usb-kbd test-usb-msi test-usb-poll test-hda test-crash-export test-crash-usb net-latency kernel iso help inventory-img test-inventory image-selfhost test-selfhost laptop-img test-laptop laptop-prism-img test-laptop-prism test-prismd-suite test-lx-suite test-pointer
 
 all: kernel
 
@@ -105,16 +105,15 @@ test-usb:
 test-hda:
 	./tools/test_hda_boot.sh msi
 
-# jamz plays an MP3 on the same machine: jamz_play_boot as /init plays the
-# audio package's 48 kHz fixture through the player loop, and the captured
-# wav holds its decode, every frame, each sample within one step.
-test-jamz-play:
-	./tools/test_jamz_play_boot.sh
+# prismd's clients in one boot, HD Audio captured (tools/boot_suites.md):
+# jamz plays an MP3 and a WAV + FLAC playlist sample for sample, jamz-window
+# the same playlist, and imgview, richtext and vidz are driven and checked.
+test-prismd-suite:
+	./tools/boot_suite.sh prismd
 
-# jamz plays a WAV then a FLAC, both 44.1 kHz, and the captured wav holds
-# the two resampled to 48 kHz and joined with no gap, sample for sample.
-test-jamz-playlist:
-	./tools/test_jamz_play_boot.sh playlist
+# The vm self-tests and lx's programs in one boot, SVM under TCG.
+test-lx-suite:
+	./tools/boot_suite.sh lx
 
 # The panic path exports the crash ring off the machine (docs/CRASH_EXPORT.md):
 # a boot with a NIC raises a #UD once the stack is up, and a host fixture
@@ -129,7 +128,7 @@ test-crash-usb:
 
 # The USB keyboard types into rzsh: no COM1, the screen read over QMP;
 # it is on the second of two controllers, and is unplugged and replugged
-# over QMP before typing again.
+# over QMP before typing again, on a root port and then behind a hub.
 test-usb-kbd:
 	./tools/test_usb_boot.sh keyboard
 
@@ -142,16 +141,11 @@ test-usb-msi:
 test-usb-poll:
 	./tools/test_usb_boot.sh keyboard-poll
 
-# The hub: the keyboard boot with the keyboard behind QEMU's usb-hub.
-# Typing and Ctrl-C work through it; the hub is unplugged with the keyboard
-# on it and both are plugged back before typing again.
-test-usb-hub:
-	./tools/test_usb_boot.sh keyboard-hub
-
-# A USB HID boot mouse beside the keyboard: its motion, buttons and wheel
-# through the input syscalls, and its held button released at unplug.
-test-usb-mouse:
-	./tools/test_usb_mouse_boot.sh
+# The pointers in one boot: a USB HID boot mouse, whose held button is
+# released at unplug, then a virtio tablet and mouse, through the input
+# syscalls.
+test-pointer:
+	./tools/test_pointer_boot.sh
 
 # Hardware-inventory USB stick: HWINV.EFI on a GPT + FAT32
 # image for `dd` or Etcher. See inventory/README.md.

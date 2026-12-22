@@ -72,8 +72,9 @@ POSTINIT_ENTRIES = {
     "boot_self_tests": ["vmm_self_test", "higher_half_self_test", "heap_self_test", "ipc_self_test",
                         "channel_close_self_test", "channel_debug_print", "test_elf_loader",
                         "virtio_blk_boot_tests"],
-    "boot_process_tests": ["proc_create_init_self_test", "process_create_init", "kstack_call",
-                           "process_destroy_init"],
+    "boot_process_tests": ["proc_create_init_self_test", "process_create_init",
+                           "process_destroy_init", "run_as_pid1"],
+    "boot_vm_tests": ["run_as_pid1"],
     "postinit_diagnostics": ["pci_print_all_devices", "network_dhcp_ping", "virtio_blk_check"],
 }
 POSTINIT_FNS = {"vmm_self_test", "higher_half_self_test", "heap_self_test", "ipc_self_test",
@@ -115,9 +116,10 @@ MAIN_SLOC_BEFORE = 595
 # virtual memory is up, before SMP); the fault-nvme boot option adds
 # its two (the nvme import and the arm call before the block devices come
 # up); the boot stages add five (the import and a call after each of the
-# loader, core, driver and filesystem phases); the cap holds the rest of
+# loader, core, driver and filesystem phases); the vm-test boot option adds
+# its two (the test of the option and the call); the cap holds the rest of
 # main.ritz at 381.
-MAIN_SLOC_AFTER_MAX = 400
+MAIN_SLOC_AFTER_MAX = 402
 
 
 def _code(path):
@@ -179,14 +181,17 @@ def test_postinit_module_defines_the_self_tests():
     assert '"channel-close", channel_close_self_test(pair)' in body
     # channel_debug_print returns nothing: it passes by returning.
     assert body.index("channel_debug_print()") < body.index('"channel-debug-print", true')
-    # The summary and the fail-halt end the last phase, boot_process_tests
-    # -- the gate reads one summary for both phases.
+    # The summary and the fail-halt end the last phase, run_as_pid1 -- the
+    # gate reads one summary for both phases.
     assert "boot_tests_failed != 0" not in body
     body = _body(code, "boot_process_tests")
     assert '"proc-create-init", proc_create_init_self_test()' in body
-    # The driver-* tests run as pid 1 on its own kernel stack, since
-    # the identity-mapped boot stack is absent from a child's page table.
-    assert "kstack_call(driver_process_tests as u64, kstack_top(proc_current_slot()))" in body
+    # The driver-* tests, and vm-test's, run as pid 1 on its own kernel stack,
+    # since the identity-mapped boot stack is absent from a child's page table.
+    assert "run_as_pid1(driver_process_tests)" in body
+    assert "run_as_pid1(vm_process_tests)" in _body(code, "boot_vm_tests")
+    body = _body(code, "run_as_pid1")
+    assert "kstack_call(tests as u64, kstack_top(proc_current_slot()))" in body
     _calls_in_order(_body(code, "driver_process_tests"),
                     ["driver_enter_self_test", "driver_fault_self_test", "driver_preempt_self_test"])
     assert body.index('" passed, "') < body.index("if boot_tests_failed != 0") < body.index("halt_loop()")
@@ -254,7 +259,7 @@ def test_main_imports_what_it_calls():
     assert _imports_from(code, "klog") == {"ring_clear", "ring_dump", "klog_banner", "klog", "klog_dec", "klog_hex",
                                              "klog_irqsave", "klog_console_handoff"}
     assert _imports_from(code, "postinit") == {"boot_self_tests", "boot_process_tests",
-                                                  "postinit_diagnostics"}
+                                                  "boot_vm_tests", "postinit_diagnostics"}
 
 
 def test_kernel_main_keeps_the_boot_order():

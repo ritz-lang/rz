@@ -149,7 +149,7 @@ def test_timer_is_calibrated_against_the_tsc_not_a_second_pit_gate():
     assert "lapic_timer_calibrate()" in start and "lapic_timer_initial(" in start
     # the rate is logged, and the tick is periodic on vector 32
     assert "[timer] LAPIC timer " in APIC.read_text()
-    program = _body(apic, "lapic_timer_program")
+    program = re.search(r"^impl TimerRegs for LapicTimerRegs\n(?:(?: .*)?\n)+", apic, re.M).group(0)
     assert "LAPIC_TIMER_VECTOR | LAPIC_TIMER_PERIODIC" in program
     assert re.search(r"LAPIC_TIMER_PERIODIC: u32 = 0x20000\b", apic)
     # The driver watchdog does not own vector 32: its one-shot

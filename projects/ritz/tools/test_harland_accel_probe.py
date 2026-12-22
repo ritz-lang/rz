@@ -29,13 +29,16 @@ import pytest
 HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parents[1] / "harland" / "tools"
 ACCEL_SH = TOOLS / "accel.sh"
+# The boot suites' machines, one of them the SVM CPU.
+SUITE_MACHINE = TOOLS / "suite_machine.sh"
 # Boot scripts outside harland/tools held to the same rules.
 OTHER_BOOTS = tuple(HERE.parents[1] / "indium" / "tools" / name
                     for name in ("test_prism_boot.sh", "test_linux_boot.sh"))
 
 SOURCES = re.compile(
     r'^\s*\. "\$(SCRIPT_DIR|PROJECTS_DIR/harland/tools)/accel\.sh"\s*$', re.M)
-SETUP = re.compile(r"^\s*accel_setup\b", re.M)
+# accel_vmx is KVM or a SKIP that says why.
+SETUP = re.compile(r"^\s*accel_(?:setup|vmx)\b", re.M)
 TCG = re.compile(r'^\s*accel_tcg\s+"([^"]+)"', re.M)
 CAP_USE = re.compile(r"\$\{BOOT_TIMEOUT\b")
 WEAK_PROBE = re.compile(r"\[\s*-r\s+/dev/kvm\s*\]")
@@ -155,7 +158,7 @@ def test_accel_sh_chooses_and_announces_the_mode(tmp_path):
 # runs qemu64 plus svm and npt.  Every harland binary, lxk the guest kernel
 # included, compiles for build_pipeline.HARLAND_MARCH, and TCG raises #UD on
 # an instruction whose CPUID bit the vCPU lacks: lxk's `pinsrb` (SSE4.1) in
-# stat_user stopped test_lx_l2 at its first guest.  So the SVM CPU names
+# stat_user stopped lx at its first guest.  So the SVM CPU names
 # each feature the march compiles for, defined once in accel.sh.
 QEMU_FLAG_OF_V2 = {
     # x86-64-v2 feature: the QEMU -cpu flag that turns it on.
@@ -187,7 +190,7 @@ def test_svm_cpu_has_every_feature_harland_compiles_for():
 def test_every_svm_boot_uses_the_shared_cpu():
     # A script that hand-writes qemu64 drifts from the march; l2 did.
     offenders = []
-    for p in _boot_scripts():
+    for p in [*_boot_scripts(), SUITE_MACHINE]:
         for cpu in re.findall(r'^\s*accel_\w+\s+"[^"]*"\s+"([^"]*)"', _code(p), re.MULTILINE):
             if "qemu64" in cpu or ("svm" in cpu and not cpu.startswith(SVM_CPU_VAR)):
                 offenders.append(f"{p.name}: {cpu!r} is not {SVM_CPU_VAR}[,+extra]")

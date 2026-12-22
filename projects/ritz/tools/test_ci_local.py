@@ -1119,10 +1119,10 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "AHCI_EMPTY=1 SKIP_BUILD=1 bash projects/harland/tools/test_ahci_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_nvme_ap_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx" SKIP_BUILD=1 '
+        "bash projects/harland/tools/boot_suite.sh lx",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_vm_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_vm_boot.sh vmx",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_wx_boot.sh vmx",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -1147,8 +1147,6 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "SKIP_BUILD=1 bash projects/harland/tools/test_lx_linux_boot.sh vmx",
         'STAGES=install,storm KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-svm" '
         "SKIP_BUILD=1 bash projects/harland/tools/test_lx_linux_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-l4" SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_lx_l4_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-svm-all" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_lx_linux_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -1202,15 +1200,11 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         'PRISM_STAGES=serial bash projects/indium/tools/test_prism_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        'PRISM_STAGES="ps2 split resize launch edit music" bash projects/indium/tools/test_prism_boot.sh',
+        'PRISM_STAGES="ps2 split resize apps" bash projects/indium/tools/test_prism_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        'PRISM_STAGES="vga gpu elevate doom prismd" bash projects/indium/tools/test_prism_boot.sh',
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/vidz" SKIP_BUILD=1 '
-        'bash projects/vidz/tools/test_vidz_boot.sh',
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/imgview" SKIP_BUILD=1 '
-        'bash projects/imgview/tools/test_imgview_boot.sh',
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/richtext" SKIP_BUILD=1 '
-        'bash projects/richtext/tools/test_richtext_boot.sh',
+        'PRISM_STAGES="vga elevate doom prismd" bash projects/indium/tools/test_prism_boot.sh',
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/prismd" SKIP_BUILD=1 '
+        "bash projects/harland/tools/boot_suite.sh prismd",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         'PRISM_STAGES="home vkcube panda" bash projects/indium/tools/test_prism_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -1222,23 +1216,15 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_irq_dest_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_jamz_play_boot.sh mp3",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        "bash projects/jamz/tools/test_jamz_window_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_usb_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_virtio_pointer_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_usb_mouse_boot.sh",
+        "bash projects/harland/tools/test_pointer_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_usb_boot.sh keyboard",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_usb_boot.sh keyboard-msi",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_usb_boot.sh keyboard-poll",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        "bash projects/harland/tools/test_usb_boot.sh keyboard-hub",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/buddhafinger" SKIP_BUILD=1 '
         "bash projects/buddhafinger/tools/test_harland_console.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/ritz1" REQUIRE_KVM=1 SKIP_BUILD=1 '
@@ -2212,47 +2198,12 @@ def test_boot_steps_without_a_diff_base_all_run(boots, capsys):
 
 
 def test_is_boot_step_matches_the_workflows_boot_steps():
-    """Every `Boot ...` step is a boot step, "Bootstrap ..." is not, and there
-    are 78 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
-    #5115's Prism boots, seven steps since #6124, the self-host image boot
-    #5233, the dig boot #5123, the resolvd boot #5130, the two-profile resolve boot #5131, the DNS
-    acceptance boot on fakelan #5133, the guest's ritz1 build #5688 and its
-    netd build, debug and release #6267,
-    Prism's ping by name on fakelan #5726, /bin/rperf from rzsh #5742 and
-    /bin/grab against its HTTP(S) fixture #5167, and the virtio tablet and
-    mouse through the input syscalls #5890, the USB mouse on xHCI #5891,
-    the SVM guest #6255, /bin/tempest-dump from rzsh #5977, less the second
-    self-hosted image's Tier-1 boot #6107, plus the loader's splash under
-    quiet #5957, svcd supervising a service from its manifest #6011, the
-    VMX guest #6044, vidz playing a clip in sync on Prism #5873, imgview
-    showing a picture on prismd #6496, Alpine
-    under lx #6317, the console login through authd #5952,
-    /bin/deckard cloning and fetching over TLS #6331, and `linux` on a
-    booted Indium #6348, and svcd restarting netd and the NIC handed
-    over whole #6204, lx on `make shell`'s own machine and on a CPU
-    with no VMX or SVM #6495, and the host's OpenSSH logging in to
-    sshd #6494, jamz playing a WAV + FLAC playlist and an MP3 #5867,
-    richtext editing and saving Markdown on prismd #6590, netd on
-    an igb PF with 2 SR-IOV VFs #6214, netd restarted from its
-    guest build, signed #6210, and a service's app exchange handed
-    over with the NIC #6205, rperf on a NIC queue pair of its own
-    #6213, a 20G desktop disk whole on /home and /var #6748, one
-    boot of the smoke and core suites, a result per test #6720, and
-    Alpine under lx split into two VMX steps, an SVM runner step and the
-    release tier's every-stage SVM step #6643, and the Tier-1 boot split
-    into a native, a grub and a grub-reboot step #6757, jamz-window
-    playing that playlist from its window on Prism #6617, the suites'
-    boot run as two shards #6724, /bin/deckard cloning, fetching and
-    pushing over ssh #6632, the developer image's svcd in the shell
-    and desktop modes #6762, netd swapped live under traffic #6206,
-    lx's L4 threads with a blocked pipe read on SVM #6770, two rperf
-    servers each on an SR-IOV VF of its own #6215, the desktop on a
-    bridged LAN, leased by DHCP and logged into over ssh #6814, the
-    encrypted volume, right and wrong passphrase #5606, ntk
-    under wx on VMX #6866, and netd edited on the guest and swapped live
-    under ssh #6211)."""
+    """Every `Boot ...` step is a boot step, "Bootstrap ..." is not. The count
+    is pinned: a test that shares a machine joins its suite
+    (projects/harland/tools/boot_suites.md), and a new step is a test that
+    needs a boot of its own, listed there with why."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 80, names
+    assert len(names) == 73, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -3706,7 +3657,7 @@ BOOT_STAGE_BOOTS = [
     'Boot harland from AHCI (initramfs, Tier-1, persist)',
     'Boot harland with an empty AHCI controller',
     'Boot harland on 2 CPUs (AP-issued NVMe command, per-CPU MSI-X)',
-    'Boot harland with an SVM guest (hypercalls, timer, NPF, GIF)',
+    "Boot harland on an SVM CPU and run the vm self-tests and lx's suite (a result per test)",
     'Boot harland with a VMX guest (hypercalls, timer, EPT)',
     'Boot harland and run ntk under wx on VMX',
     'Boot harland with the initramfs on the ESP (no virtio-blk)',
@@ -3719,7 +3670,6 @@ BOOT_STAGE_BOOTS = [
     "Boot harland and run Alpine's apk under lx on VMX (install, reboot, vfork storm)",
     'Boot harland and run apk, curl, wget, git, nc -l and a Prism build under lx on VMX',
     "Boot harland and run lx's vCPUs from runner APs on SVM (install, vfork storm)",
-    "Boot harland and run lx's L4 threads, futex and a blocked pipe read on SVM",
     "Boot harland and run Alpine's apk, curl, wget, git and nc -l under lx on SVM (every stage)",
     'Boot Indium and open an Alpine shell with linux',
     "Boot make shell's machine and run linux, then on a CPU with no VMX or SVM",
@@ -3746,25 +3696,19 @@ BOOT_STAGE_BOOTS = [
     "Boot harland with the loader's splash and quiet (splash kept, panic screen)",
     'Boot into Prism (the session, no serial console)',
     'Boot into Prism (the session with COM1 on a file)',
-    'Boot into Prism (the PS/2 session, the M1.5 split session, calc from its launcher, and a file opened in buddhafinger)',
-    'Boot into Prism (VGA fallback, an app asks for the GPU, sudo through the trusted prompt, DOOM and prismd)',
-    'Boot into Prism (vidz plays an MJPEG AVI with audio in sync)',
-    'Boot into Prism (imgview shows a picture)',
-    'Boot into Prism (richtext edits and saves Markdown)',
+    "Boot into Prism (the PS/2 session, the M1.5 split session, a live resize, and the app checks in one login)",
+    "Boot into Prism (VGA fallback, sudo through the trusted prompt, DOOM and prismd)",
+    "Boot into Prism (prismd's clients jamz, jamz-window, imgview, richtext and vidz, a result per test)",
     'Boot into Prism (/home across a reboot, vkcube and panda)',
     'Boot into Prism (the prism-image rebuild and dash)',
     'Boot into Prism (a scripted steven session builds the weather app)',
     'Boot into Prism on fakelan and ping a name from the terminal',
     'Boot harland with an APIC ID 256 CPU (MSI-X / I/O APIC destinations, VT-d and AMD-Vi remapping)',
-    'Boot harland and play a WAV + FLAC playlist and an MP3 with jamz (HD Audio capture)',
-    'Boot into Prism (jamz-window plays a WAV + FLAC playlist from its window)',
     'Boot harland with xHCI + USB keyboards (enumeration on MSI-X events)',
-    'Boot harland and read a virtio tablet and mouse through the input syscalls',
-    'Boot harland and read a USB mouse on xHCI through the input syscalls',
-    'Boot harland and type into rzsh on a USB keyboard (no COM1)',
+    "Boot harland and read a USB mouse, a virtio tablet and a virtio mouse through the input syscalls",
+    "Boot harland and type into rzsh on a USB keyboard, on a root port and behind a hub (no COM1)",
     'Boot harland and type into rzsh on a USB keyboard on plain MSI',
     'Boot harland and type into rzsh on a USB keyboard polled from the tick',
-    'Boot harland and type into rzsh on a USB keyboard behind a hub',
     "Boot Buddhafinger on harland's serial console (edit, save, reboot)",
     'Boot ritz1 and ritz-lsp on harland (KVM, diagnostics over a pipe)',
     'Boot the Harland toolchain (ritz1 -> rllvm -> rld builds and runs a program)',

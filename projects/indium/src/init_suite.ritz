@@ -7,7 +7,7 @@
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.fs { chdir, is_dir, list_dir, read_file, remove_dir_all, unlink }
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec }
 import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -16,12 +16,13 @@ import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import ritzlib.time { Duration, duration_ns }
 import ritzlib.timer { now_nanos }
-import boot_abi.cmdline { CmdlineWords }
 import boot_files { read_boot_entry_ns }
+import boot_mode { RunCommand }
 import boot_suite {
-    Secs, SuiteTest, TestPick, TestVerdict, secs_of, suite_manifest_path, suite_tests, verdict_of,
+    Secs, SuiteTest, TestPick, TestStart, TestVerdict, secs_of, suite_manifest_path, suite_tests,
+    verdict_of,
 }
-import init_modes { exit_within }
+import init_modes { argv_of, exit_within, run_prismd_client, spawn_with_audio }
 
 const TMP_DIR: StrView = "/tmp"
 const TEST_CWD: StrView = "/"
@@ -91,19 +92,30 @@ fn run_suite_test(t: @SuiteTest) -> TestVerdict
 # Run `t`'s program and wait for it until its timeout: its exit status, or
 # None when it was still running and init stopped it.
 fn run_bounded(t: @SuiteTest) -> Result<Option<i32>, Errno>
-    var argv: Vec<StrView> = vec_new<StrView>()
-    argv.push(t.path)
-    var rest: CmdlineWords = t.args
-    while true
-        match rest.next()
-            Some(arg) => argv.push(arg)
-            None => break
-    let cmd: Command = command(t.path, span_from_vec<StrView>(@argv))
-    var child: Child = cmd.spawn()?
-    match exit_within(@&child, t.timeout_secs * MILLIS_PER_SEC)
+    let cmd: RunCommand = RunCommand { path: t.path, args: t.args }
+    let limit_ms: i64 = t.timeout_secs * MILLIS_PER_SEC
+    match t.start
+        Plain => wait_bounded(spawn_plain(@cmd)?, limit_ms)
+        WithAudio => wait_bounded(spawn_with_audio(@cmd)?, limit_ms)
+        PrismdClient =>
+            match run_prismd_client(@cmd, Some(limit_ms))
+                Exited(code) => Ok(Some(code))
+                Stopped => Ok(None)
+                NotStarted => Err(Errno.Io)     # what did not start is on the serial line
+
+fn spawn_plain(cmd: @RunCommand) -> Result<Child, Errno>
+    let argv: Vec<StrView> = argv_of(cmd)
+    let launched: Command = command(cmd.path, span_from_vec<StrView>(@argv))
+    launched.spawn()
+
+# `child`'s exit status, or None when it was still running after `limit_ms`
+# and init stopped it.
+fn wait_bounded(child: Child, limit_ms: i64) -> Result<Option<i32>, Errno>
+    var running: Child = child
+    match exit_within(@&running, limit_ms)
         Some(code) => Ok(Some(code))
         None =>
-            stop(@&child)
+            stop(@&running)
             Ok(None)
 
 # Kill `child` and reap it, so a stopped test leaves no zombie.

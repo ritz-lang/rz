@@ -264,7 +264,6 @@ GUEST_TMP_NAMES = {
     "projects/indium/tools/test_desktop_storage_boot.sh": {"big", "chunk"},
     "projects/indium/tools/test_linux_boot.sh": {"excl"},
     "projects/prism/tools/venus_linux_smoke.sh": {".X11-unix"},
-    "projects/richtext/tools/test_richtext_boot.sh": {"note.md"},
 }
 
 # The first component below a literal /tmp: `/tmp/<name>`.

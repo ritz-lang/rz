@@ -16,7 +16,7 @@
  *   smp: done
  *
  * `smptest work` runs only the workers and prints only the work line:
- * test_lx_smp_boot.sh runs it on one vCPU, then the whole test on four,
+ * the boot suite lx runs it on one vCPU, then the whole test on four,
  * and compares the two times.
  *
  * A failed check prints "smp: FAIL <what>" and exits 1.

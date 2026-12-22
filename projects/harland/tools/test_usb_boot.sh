@@ -53,6 +53,16 @@
 #     are released and its port is detached (endpoints stopped, Disable
 #     Slot completed), and after device_add it is ready again and
 #     `echo back` types;
+#   - behind a hub (docs/USB.md "Hubs"): unplugged again, the keyboard comes
+#     back on port 1 of QEMU's usb-hub (full speed, 8 ports), itself plugged
+#     into the second controller's root port 1. The hub is driven (hub
+#     descriptor, Configure Endpoint as a hub, its ports powered), the
+#     keyboard is enumerated by route string ("hc1 port 5.1": QEMU's bus
+#     port 1 is the controller's first USB 2 root port, after its four USB 3
+#     ones), `echo hub` types and Ctrl-C kills `/test/spin` again ($? = 130);
+#   - after device_del of the hub, both it and the keyboard below it are
+#     detached (each slot disabled) and the keyboard's keys released; after
+#     device_add of both, `echo again` types;
 #   - no panic or exception on screen.
 #
 # keyboard-msi and keyboard-poll (docs/USB.md "Polling
@@ -65,23 +75,7 @@
 # controller is seen running any other way, `echo hi` types, and Ctrl-C
 # kills `/test/spin` ($? = 130: on the poll, the kill is the tick's).
 #
-# keyboard-hub (docs/USB.md "Hubs"): the keyboard boot with
-# the keyboard behind a hub, QEMU's usb-hub (a full-speed hub, 8 ports) on
-# the second controller's root port 1 and usb-kbd on its port 1. Passes
-# only if:
-#   - the hub is driven (hub descriptor, Configure Endpoint as a hub, its
-#     ports powered) and the keyboard behind it is enumerated by route
-#     string ("hc1 port 5.1": QEMU's bus port 1 is the controller's first
-#     USB 2 root port, after its four USB 3 ones) and ready: "hc1 slot 2: keyboard ready";
-#   - `echo hi` + Enter at rzsh's prompt shows `hi` under it, and Ctrl-C
-#     kills `/test/spin` (`echo $?` shows 130);
-#   - after QMP device_del of the hub, both it and the keyboard below it
-#     are detached (each slot disabled) and the keyboard's keys released;
-#   - after device_add of the hub and of the keyboard on its port 1, the
-#     keyboard is ready again and `echo back` types;
-#   - no panic or exception on screen.
-#
-# Usage: tools/test_usb_boot.sh [enumerate|keyboard|keyboard-msi|keyboard-poll|keyboard-hub]
+# Usage: tools/test_usb_boot.sh [enumerate|keyboard|keyboard-msi|keyboard-poll]
 #                                                       (default enumerate)
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N seconds for the boot (default 120; TCG: x4)
@@ -99,12 +93,11 @@ set -u
 
 MODE="${1:-enumerate}"
 case "$MODE" in
-    enumerate|keyboard|keyboard-msi|keyboard-poll|keyboard-hub) ;;
-    *) echo "usage: $0 [enumerate|keyboard|keyboard-msi|keyboard-poll|keyboard-hub]" >&2; exit 2 ;;
+    enumerate|keyboard|keyboard-msi|keyboard-poll) ;;
+    *) echo "usage: $0 [enumerate|keyboard|keyboard-msi|keyboard-poll]" >&2; exit 2 ;;
 esac
 # Every keyboard boot types into rzsh on the screen; keyboard-msi and
-# keyboard-poll differ only in the boot option and what they type, and
-# keyboard-hub in where the keyboard is.
+# keyboard-poll differ only in the boot option and what they type.
 KBD=0
 case "$MODE" in keyboard*) KBD=1 ;; esac
 
@@ -185,18 +178,14 @@ if [ "$KBD" = 1 ]; then
     XHCI_OPT=""
     [ "$MODE" = keyboard-msi ] && XHCI_OPT=",msi=on"
     case "$MODE" in
-        keyboard|keyboard-hub) VIA=MSI-X ;;
+        keyboard) VIA=MSI-X ;;
         keyboard-msi) VIA=MSI ;;
         keyboard-poll) VIA=polled ;;
     esac
-    # The keyboard's slot: behind the hub it is the second device.
-    KSLOT=1
-    [ "$MODE" = keyboard-hub ] && KSLOT=2
-    # The keyboard can come up after rzsh's prompt (behind the hub, under
-    # KVM), and the kernel's USB log then lands on the prompt's line: once
+    # The keyboard can come up after rzsh's prompt, and the kernel's USB log then lands on the prompt's line: once
     # it is ready, Enter gives a prompt on a line of its own.
     common=(
-        --send "\\[usb\\] hc1 slot $KSLOT: keyboard ready \\(endpoint 0x81, interval [0-9]+, $VIA\\)" 'ret'
+        --send "\\[usb\\] hc1 slot 1: keyboard ready \\(endpoint 0x81, interval [0-9]+, $VIA\\)" 'ret'
         --send '(?m)^rzsh>$' 'e c h o spc h i ret'
         --expect '(?m)^rzsh> echo hi\nhi$'
         --send '(?m)^hi\nrzsh>$' 'slash t e s t slash s p i n ret'
@@ -204,6 +193,15 @@ if [ "$KBD" = 1 ]; then
         --send '(?m)^\^C\nrzsh>$' 'e c h o spc shift-4 shift-slash ret'
         --expect '(?m)^rzsh> echo \$\?\n130$'
     )
+    # The USB log's lines for a hub on hc1's root port and the keyboard on
+    # the hub's port 1, addressed by route string.
+    CLEARED='(?s)\Arzsh>\s*\Z'
+    KBD_GONE='(?s:.*)\[usb\] hc1 slot [0-9]+: keyboard gone, keys released(?s:.*)'
+    GONE="$KBD_GONE"'\[usb\] hc1 port [0-9]+: detached \(slot [0-9]+ disabled\)'
+    HUB_UP='\[usb\] hc1 slot [0-9]+: hub ready \(8 ports, endpoint 0x81, interval [0-9]+\)(?s:.*)'
+    BEHIND_HUB='\[usb\] hc1 port [0-9]+\.1: connected, full speed(?s:.*)\[usb\] hc1 slot [0-9]+ addressed: port [0-9]+\.1, address [1-9][0-9]*, EP0 8 bytes(?s:.*)'
+    READY='\[usb\] hc1 slot [0-9]+: keyboard ready[^\n]*\n'
+    HUB_GONE='\[usb\] hc1 port [0-9]+\.1: detached \(slot [0-9]+ disabled\)(?s:.*)\[usb\] hc1 port [0-9]+: detached \(slot [0-9]+ disabled\)(?s:.*)'
     case "$MODE" in
     keyboard)
         steps=(
@@ -217,34 +215,34 @@ if [ "$KBD" = 1 ]; then
             --qmp-do '\[usb\] hc1 port [0-9]+: detached \(slot [0-9]+ disabled\)' 'device_add driver=usb-kbd id=kbd bus=xhci1.0'
             --send '(?s)hc1 port [0-9]+: detached \(slot [0-9]+ disabled\).*\[usb\] hc1 slot [0-9]+: keyboard ready[^\n]*\n' 'e c h o spc b a c k ret'
             --expect '(?m)^echo back\nback$'
+            # Unplugged once more, and back behind a hub: the hub on bus
+            # port 1, the keyboard on the hub's port 1. Each round starts on
+            # a cleared screen, so its patterns see only its own lines.
+            --send '(?m)^back\nrzsh>$' 'c l e a r ret'
+            --qmp-do "$CLEARED" 'device_del id=kbd'
+            --qmp-do "$GONE" 'device_add driver=usb-hub id=hub bus=xhci1.0 port=1'
+            --qmp-do "$HUB_UP" 'device_add driver=usb-kbd id=kbd bus=xhci1.0 port=1.1'
+            --send "$HUB_UP$BEHIND_HUB$READY" 'e c h o spc h u b ret'
+            --send '(?m)^echo hub\nhub\nrzsh>$' 'slash t e s t slash s p i n ret'
+            --send '(?m)^hub\nrzsh> /test/spin\nspin: running, Ctrl-C stops me$' 'ctrl-c'
+            --send '(?m)^\^C\nrzsh>$' 'e c h o spc shift-4 shift-slash ret'
+            --send '(?m)^rzsh> echo \$\?\n130\nrzsh>$' 'c l e a r ret'
+            # The hub goes with the keyboard on it, then both come back.
+            --qmp-do "$CLEARED" 'device_del id=hub'
+            --expect '\[usb\] hc1 slot [0-9]+: hub gone'
+            --qmp-do "$KBD_GONE$HUB_GONE" 'device_add driver=usb-hub id=hub bus=xhci1.0 port=1'
+            --qmp-do "$HUB_GONE$HUB_UP" 'device_add driver=usb-kbd id=kbd bus=xhci1.0 port=1.1'
+            --send "$HUB_GONE$HUB_UP$BEHIND_HUB$READY" 'e c h o spc a g a i n ret'
+            --expect '(?m)^echo again\nagain$'
         )
-        how="a USB keyboard" ;;
+        how="a USB keyboard, on a root port and behind a hub" ;;
     keyboard-msi)
         steps=("${common[@]}" --absent '\[xhci\] hc[01] running: (MSI-X vector|no vector)')
         how="a USB keyboard on plain MSI (MSI-X off)" ;;
     keyboard-poll)
         steps=("${common[@]}" --absent '\[xhci\] hc[01] running: MSI(-X)? vector')
         how="a USB keyboard polled from the BSP tick (no vector)" ;;
-    keyboard-hub)
-        # The hub is unplugged with the keyboard on it, then both come
-        # back: the hub on bus port 1, the keyboard on the hub's port 1.
-        steps=(
-            --expect '(?s)\[usb\] hc1 slot 1: hub ready \(8 ports, endpoint 0x81, interval [0-9]+\).*\[usb\] hc1 port [0-9]+\.1: connected, full speed'
-            --expect '\[usb\] hc1 slot 2 addressed: port [0-9]+\.1, address [1-9][0-9]*, EP0 8 bytes'
-            "${common[@]}"
-            --qmp-do '(?m)^130\nrzsh>$' 'device_del id=hub'
-            --expect '\[usb\] hc1 slot 2: keyboard gone, keys released'
-            --expect '\[usb\] hc1 slot 1: hub gone'
-            --qmp-do '(?s)hc1 port [0-9]+\.1: detached \(slot 2 disabled\).*hc1 port [0-9]+: detached \(slot 1 disabled\)' 'device_add driver=usb-hub id=hub bus=xhci1.0 port=1'
-            --qmp-do '(?s)hc1 port [0-9]+: detached \(slot 1 disabled\)' 'device_add driver=usb-kbd id=kbd bus=xhci1.0 port=1.1'
-            --send '(?s)hc1 port [0-9]+: detached \(slot 1 disabled\).*\[usb\] hc1 port [0-9]+\.1: connected, full speed.*\[usb\] hc1 slot [0-9]+: keyboard ready[^\n]*\n' 'e c h o spc b a c k ret'
-            --expect '(?m)^echo back\nback$'
-        )
-        how="a USB keyboard behind a hub" ;;
     esac
-    # Where the keyboard is: on hc1's root port, or behind a hub there.
-    kbd_dev=(-device usb-kbd,id=kbd,bus=xhci1.0)
-    [ "$MODE" = keyboard-hub ] && kbd_dev=(-device usb-hub,id=hub,bus=xhci1.0,port=1 -device usb-kbd,id=kbd,bus=xhci1.0,port=1.1)
     python3 "$SCRIPT_DIR/fbcon_screen.py" watch --qmp "$WORK/qmp.sock" --shots "$WORK/kbd" \
         --timeout "$TIMEOUT" "${steps[@]}" \
         --absent 'KERNEL PANIC|!!! EXCEPTION !!!' -- \
@@ -252,7 +250,7 @@ if [ "$KBD" = 1 ]; then
         -machine q35,i8042=off -serial none -display none -vga std -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -drive "format=raw,file=fat:rw:$ESP" \
-        -device "qemu-xhci,id=xhci0$XHCI_OPT" -device "qemu-xhci,id=xhci1$XHCI_OPT" "${kbd_dev[@]}"
+        -device "qemu-xhci,id=xhci0$XHCI_OPT" -device "qemu-xhci,id=xhci1$XHCI_OPT" -device usb-kbd,id=kbd,bus=xhci1.0
     rc=$?
     [ "$rc" -eq "$EXIT_SETUP" ] && setup_error "QEMU could not be started"
     if [ "$rc" -ne 0 ]; then
