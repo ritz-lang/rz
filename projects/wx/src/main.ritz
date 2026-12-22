@@ -1,0 +1,116 @@
+# wx-syscalls: make the syscall table ntk and the Wine fork share, and write
+# it out for each of them (wine/README.md).
+import ritzlib.fs { path_join, read_file, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import enums { enum_module }
+import error { ToolError }
+import header { renumber }
+import numbering { Sources, add_service }
+import table { Service, Syscall, SyscallTable, parse_table, table_from }
+
+const EXIT_FAILED: i32 = 1
+const EXIT_USAGE: i32 = 2
+
+const NT_CSV: StrView = "nt.csv"
+const WIN32K_CSV: StrView = "win32k.csv"
+const NT_MODULE: StrView = "nt_calls.ritz"
+const WIN32K_MODULE: StrView = "win32k_calls.ritz"
+const NT_HEADER: StrView = "dlls/ntdll/ntsyscalls.h"
+const WIN32K_HEADER: StrView = "dlls/win32u/win32syscalls.h"
+
+const USAGE: StrView = "usage: wx-syscalls import CSV_DIR VERSION WINE_DIR TABLE\n       wx-syscalls ritz TABLE LIB_DIR\n       wx-syscalls wine TABLE WINE_DIR\n\n  import  number upstream Wine's calls as VERSION of Windows does\n  ritz    write the table as ntk's enums\n  wine    write the table's numbers into Wine's headers\n"
+
+fn load(path: StrView) -> Result<String, ToolError>
+    match read_file(path)
+        Ok(text) => Ok(text)
+        Err(e) => Err(ToolError.Unreadable(string_from(path), e))
+
+fn load_in(dir: StrView, name: StrView) -> Result<String, ToolError>
+    let path: String = path_join(dir, name)
+    load(path.as_view())
+
+fn save(path: StrView, text: @String) -> Result<(), ToolError>
+    match write_file(path, text.as_view())
+        Ok(_) => Ok(())
+        Err(e) => Err(ToolError.Unwritable(string_from(path), e))
+
+fn save_in(dir: StrView, name: StrView, text: @String) -> Result<(), ToolError>
+    let path: String = path_join(dir, name)
+    save(path.as_view(), text)
+
+# Number upstream Wine's calls as `version` of Windows does, into `out_path`.
+fn import_table(
+    csv_dir: StrView, version: StrView, wine_dir: StrView, out_path: StrView
+) -> Result<(), ToolError>
+    let nt_csv: String = load_in(csv_dir, NT_CSV)?
+    let win32k_csv: String = load_in(csv_dir, WIN32K_CSV)?
+    let nt_header: String = load_in(wine_dir, NT_HEADER)?
+    let win32k_header: String = load_in(wine_dir, WIN32K_HEADER)?
+    var calls: Vec<Syscall> = vec_new<Syscall>()
+    let nt = Sources { service: Service.Nt, csv: nt_csv.as_view(), header: nt_header.as_view() }
+    let win32k = Sources {
+        service: Service.Win32k, csv: win32k_csv.as_view(), header: win32k_header.as_view()
+    }
+    add_service(@&calls, nt, version)?
+    add_service(@&calls, win32k, version)?
+    let table: SyscallTable = table_from(calls)?
+    var out: String = string_new()
+    format_into(@&out, "# The syscalls of {version}, and Wine's own from 0x0800 and 0x1800.\n")
+    out.push_str("# number, name, the Wine DLLs that call it (README.md)\n")
+    table.write_rows(@&out)
+    save(out_path, @out)
+
+# Write ntk's enums into `lib_dir`.
+fn write_ritz(table_path: StrView, lib_dir: StrView) -> Result<(), ToolError>
+    let text: String = load(table_path)?
+    let table: SyscallTable = parse_table(text.as_view())?
+    let nt: String = enum_module(@table, Service.Nt)
+    let win32k: String = enum_module(@table, Service.Win32k)
+    save_in(lib_dir, NT_MODULE, @nt)?
+    save_in(lib_dir, WIN32K_MODULE, @win32k)
+
+# Write the table's numbers into the headers of the Wine tree at `wine_dir`.
+fn write_wine(table_path: StrView, wine_dir: StrView) -> Result<(), ToolError>
+    let text: String = load(table_path)?
+    let table: SyscallTable = parse_table(text.as_view())?
+    let nt_header: String = load_in(wine_dir, NT_HEADER)?
+    let win32k_header: String = load_in(wine_dir, WIN32K_HEADER)?
+    let nt: String = renumber(nt_header.as_view(), @table)?
+    let win32k: String = renumber(win32k_header.as_view(), @table)?
+    save_in(wine_dir, NT_HEADER, @nt)?
+    save_in(wine_dir, WIN32K_HEADER, @win32k)
+
+fn usage_error() -> i32
+    eprint("{USAGE}")
+    EXIT_USAGE
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len < 2
+        return usage_error()
+    let done: Result<(), ToolError> = match args[1]
+        "import" =>
+            if args.len != 6
+                return usage_error()
+            import_table(args[2], args[3], args[4], args[5])
+        "ritz" =>
+            if args.len != 4
+                return usage_error()
+            write_ritz(args[2], args[3])
+        "wine" =>
+            if args.len != 4
+                return usage_error()
+            write_wine(args[2], args[3])
+        "-h" | "--help" =>
+            print("{USAGE}")
+            return 0
+        _ => return usage_error()
+    match done
+        Ok(_) => 0
+        Err(e) =>
+            eprint("wx-syscalls: {e.describe().as_view()}\n")
+            EXIT_FAILED
