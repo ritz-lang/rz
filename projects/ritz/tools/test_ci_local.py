@@ -1071,7 +1071,9 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
     tools/test_selfhost_boot.sh likewise), and ritz1 built on the guest
     and copied out (#5688; tools/test_selfbuild_boot.sh likewise), and
     netd rebuilt on the guest and restarted signed under svcd (#6210;
-    tools/test_netd_restart_boot.sh likewise). So does
+    tools/test_netd_restart_boot.sh likewise), and netd edited on the guest
+    and swapped live under an ssh session (#6211;
+    tools/test_netd_edit_swap_boot.sh likewise). So does
     seeding the toolchain job's build (#6103: the ritz1_bootstrap the boots
     stage Buddhafinger with, #4834, #5039; toolchain-handoff.sh exits 1 or
     2), and ritz1's Harland ELF (#4959: `./rz build ritz/ritz1`). A new step
@@ -1249,6 +1251,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'SKIP_BUILD=1 bash projects/harland/tools/test_selfbuild_boot.sh netd-release',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/netd-restart" REQUIRE_KVM=1 SKIP_BUILD=1 '
         "bash projects/harland/tools/test_netd_restart_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/netd-edit-swap" REQUIRE_KVM=1 SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_netd_edit_swap_boot.sh",
     ]
 
 
@@ -2238,10 +2242,11 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     pushing over ssh #6632, the developer image's svcd in the shell
     and desktop modes #6762, netd swapped live under traffic #6206, and
     lx's L4 threads with a blocked pipe read on SVM #6770, two rperf
-    servers each on an SR-IOV VF of its own #6215, and the desktop
-    on a bridged LAN, leased by DHCP and logged into over ssh #6814)."""
+    servers each on an SR-IOV VF of its own #6215, the desktop
+    on a bridged LAN, leased by DHCP and logged into over ssh #6814, and
+    netd edited on the guest and swapped live under ssh #6211)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 77, names
+    assert len(names) == 78, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -3760,6 +3765,7 @@ BOOT_STAGE_BOOTS = [
     "Boot the dev box and build netd on the guest, byte-identical to the host's build",
     "Boot the dev box and build release netd on the guest, byte-identical to the host's build",
     'Boot the dev box, build netd on the guest and restart netd with it signed',
+    'Boot the dev box, edit netd on the guest and swap it live under an ssh session',
 ]
 
 

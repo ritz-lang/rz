@@ -1,6 +1,6 @@
 #!/bin/bash
 # Boot Harland in mode=services with a virtio-net NIC: svcd starts netd with
-# a control page, and three /test/swap_check services beside it, and netd is
+# a control page, and four /test/swap_check services beside it, and netd is
 # swapped live three times (docs/NETD_LIVE_SWAP.md sections 3, 4 and 9)
 # while two connections through it carry traffic:
 #
@@ -9,7 +9,9 @@
 #     byte and the count;
 #   - echo: the host's ticker on 10.0.2.2:8092 sends a line every 100 ms
 #     and times each line's echo: the longest wait is what a terminal
-#     session through netd would see.
+#     session through netd would see;
+#   - sysfs: the guest reads /sys/net/version without a pause, so a read is
+#     in flight at every swap.
 #
 # Once the stream runs, swap_check asks `svc swap netd --binary PATH
 # --skip-rehearsal`, a second apart, to:
@@ -33,6 +35,7 @@
 # stream as sent, and the host saw no reset; every tick echoed, and no echo
 # waited longer than the longest blackout plus 250 ms of slack (the echo
 # shares the guest's CPUs with the stream's checker);
+# every read of /sys/net/version answered;
 # netd was started once and never restarted, and no adopt failed. Under
 # KVM each blackout is under the 20 ms budget; under TCG the freeze limit
 # is looser and the budget is not checked, only logged.
@@ -110,7 +113,7 @@ cleanup() {
 trap cleanup EXIT
 
 # The manifests: netd with its device and a control page, and swap_check's
-# three roles. The swap role starts /bin/svc in its own job with its
+# four roles. The swap role starts /bin/svc in its own job with its
 # namespace; the stream role writes its marks under /tmp.
 MANIFESTS="$WORK/services"
 mkdir -p "$MANIFESTS"
@@ -141,6 +144,7 @@ TOML
 }
 role swap_stream "\"stream\", \"$STREAM_BYTES\"" false
 role swap_echo "\"echo\"" false
+role swap_sysfs "\"sysfs\"" false
 role swap_swap "\"swap\", \"$FREEZE_MS\"$(printf ', "%s"' "${STEPS[@]}")" true
 
 python3 "$HARLAND_DIR/tools/pkgkeys.py" dev-root --dir "$WORK/keys" >/dev/null \
@@ -362,6 +366,9 @@ grep -aqE "^\[svcd\] (restarting netd|netd exited)" "$LOG" && fail "svcd restart
 # The stream: every byte as sent, and the host saw no reset.
 has "[swap_check] stream: $STREAM_BYTES bytes, every byte as sent" || fail "the stream did not arrive whole"
 grep -q "^sent $STREAM_BYTES bytes" "$WORK/stream.log" 2>/dev/null || fail "the host's stream did not end cleanly: $(tail -n1 "$WORK/stream.log" 2>/dev/null)"
+
+grep -aqE "^\[swap_check\] sysfs: [1-9][0-9]* reads answered" "$LOG" || fail "/sys/net did not answer through the swaps"
+grep -aE "^\[swap_check\] sysfs:" "$LOG" | sed 's/^/  /'
 
 # The ticker: every tick echoed, none waiting past the worst blackout and
 # ECHO_SLACK_MS: the echo service shares the guest's CPUs with the stream's

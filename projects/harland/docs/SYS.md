@@ -245,8 +245,8 @@ answer gives an `Errno`, never a hang. One owner per prefix, registered with
 [`VFS.md`](VFS.md).
 
 netd owns `/sys/net`: `eth0`'s `addr`, `mac`, `rx_packets`, `tx_packets`,
-`rx_bytes`, `tx_bytes` and `drops`, plus `arp`, `ndp`, `sockets`, `tcp`, `procs` and
-`links` (one `name rx_bytes rx_packets tx_bytes tx_packets drops` line per
+`rx_bytes`, `tx_bytes` and `drops`, plus `version` (the running netd's), `arp`,
+`ndp`, `sockets`, `tcp`, `procs` and `links` (one `name rx_bytes rx_packets tx_bytes tx_packets drops` line per
 interface, for a monitor that reads them every refresh). Its formats
 are the table in [`VFS.md`](VFS.md). A registered prefix is a child of the
 directory above it, so `ls /sys` names `net` while netd serves it — the

@@ -95,7 +95,7 @@ import net.latency { LatencyMark, NET_LATENCY_WINDOW_US, latency_open, latency_c
 import net.ring { SeatOpen, Send, SeatIndexes, ring_seat_open, ring_seat_object, ring_send_once, ring_seat_handoff }
 import net.dhcp { Release, dhcp_release_frame, dhcp_print_lease }
 import net.stack { net_stack_release }
-import fs.sysservice { sysfs_stat }
+import fs.sysservice { MountMove, sysfs_stat }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import syscall.runtime.net { net_link_register, ring_driver_published, net_addr_register, net_service_register, net_handoff_arm, net_handoff_ready, net_handoff_done }
 import syscall.runtime.net {
@@ -699,6 +699,7 @@ pub enum AssignError
     Grants                           # the device grants or the link page were not made
     Page                             # the address page was not made
     Exchanges                        # the caller's table has no room for the owner's exchanges
+    Mounts                           # nor for its /sys prefixes
 
 # The process `pid` takes the NIC: the caller of DeviceAssign, holding a
 # DEVICE capability with ASSIGN, before it has mapped any shared object.
@@ -709,10 +710,11 @@ pub enum AssignError
 #     runs move to the caller at the same addresses, the domain and the
 #     device untouched, no reset (net_device_hand_over), and with them the
 #     server end of every app exchange it serves (ExchangeMove.stage, then
-#     commit), listed in the caller's address page. When the caller's table
-#     has no room for the exchanges, nothing moves: Exchanges, the owner
-#     still owns the device, frozen. If the DMA runs can't all
-#     move, the exchanges stay and the owner is told to exit, as below.
+#     commit), listed in the caller's address page, and its /sys prefixes
+#     (MountMove). When the caller's table has no room for them, nothing
+#     moves: Exchanges or Mounts, the owner still owns the device, frozen.
+#     If the DMA runs can't all move, the exchanges and prefixes stay and
+#     the owner is told to exit, as below.
 #   - Otherwise a new owner: a live owner is told to exit (Leaving: call
 #     again), and once it is gone the device goes over only if every
 #     quiesce confirmed its reset and quarantined nothing. The caller's
@@ -743,11 +745,20 @@ pub fn net_device_assign(pid: u64, mode: AssignMode) -> Result<(), AssignError>
             Err(e) =>
                 exchanges_refused(owner, pid, e)
                 return Err(AssignError.Exchanges)
+        let prefixes: MountMove = match MountMove.stage(owner as u32, pid as u32)
+            Ok(m) => m
+            Err(_) =>
+                moving.unstage()
+                mounts_refused(owner, pid)
+                return Err(AssignError.Mounts)
         match net_device_hand_over(owner, pid)
             Some(runs) =>
                 let handed: HandedExchanges = moving.commit()
+                prefixes.commit()
                 return ring1_take(pid, Taken.HandedOver(runs), @handed)
-            None => moving.unstage()
+            None =>
+                moving.unstage()
+                prefixes.unstage()
     if current != 0
         net_device_evict(current, pid)
         return Err(AssignError.Leaving)
@@ -769,6 +780,15 @@ fn exchanges_refused(owner: u64, taker: u64, e: StageError)
             klog(" exchanges of pid ")
             klog_dec(owner as i64)
             klog("; nothing moved\n")
+
+# Logs "[device] nic: not handed over to pid P: no room for the /sys
+# prefixes of pid A; nothing moved".
+fn mounts_refused(owner: u64, taker: u64)
+    klog("[device] nic: not handed over to pid ")
+    klog_dec(taker as i64)
+    klog(": no room for the /sys prefixes of pid ")
+    klog_dec(owner as i64)
+    klog("; nothing moved\n")
 
 # How the device came to its new owner.
 enum Taken

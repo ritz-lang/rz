@@ -698,6 +698,10 @@ const FREEZE_ANSWER_LIMIT_MS: i64 = 2000
 const NS_PER_MS: i64 = 1000000
 const ADOPT_LIMIT_MS: i64 = 5000
 const FREEZE_LIMIT_MS: i64 = 5
+# How often a service late to freeze is asked, and how long it serves
+# between: one CPU busy elsewhere for `freeze_ms` is enough to be late.
+const FREEZE_TRIES: i64 = 10
+const FREEZE_RETRY_MS: i64 = 20
 const THAW_LIMIT_MS: i64 = 5000
 # How long svcd waits for a successor that refused Adopt to exit, in ms.
 const SUCCESSOR_EXIT_MS: i64 = 2000
@@ -853,9 +857,11 @@ struct Snapshot
 # too small before it freezes anything. A smaller buffer is quicker for
 # both sides to map, inside the blackout. The service holds itself to the
 # `freeze_ms` deadline (refused Late, nothing frozen, when it cannot): svcd
-# only waits, FREEZE_ANSWER_LIMIT_MS, for a service that does not answer.
+# only waits, FREEZE_ANSWER_LIMIT_MS, for a service that does not answer. A
+# late service has served on, so it is asked again, FREEZE_TRIES times.
 fn freeze_live(page: @ControlShm, pid: i32, freeze_ms: i64) -> Result<Snapshot, SwapError>
     var bytes: i64 = SNAPSHOT_FIRST_BYTES
+    var late: i64 = 0
     loop
         var buffer: Shm = match Shm.create(bytes)
             Ok(b) => b
@@ -873,9 +879,17 @@ fn freeze_live(page: @ControlShm, pid: i32, freeze_ms: i64) -> Result<Snapshot, 
                 return Ok(Snapshot { buffer: buffer, bytes: bytes, len: len, asked_at: asked_at })
             Err(e) =>
                 let _ = buffer.revoke()
-                if bytes >= STATE_COPY_BYTES or not too_small(@e)
+                let why: ControlRefusal = match e.refusal()
+                    Some(w) => w
+                    None => return Err(SwapError.NotFrozen(e))
+                if why == ControlRefusal.TooSmall and bytes < STATE_COPY_BYTES
+                    bytes = STATE_COPY_BYTES
+                else if why == ControlRefusal.Late and late + 1 < FREEZE_TRIES
+                    late += 1
+                    print("[svcd] pid {pid} was late to freeze, {late} of {FREEZE_TRIES} tries\n")
+                    sleep_ms(FREEZE_RETRY_MS)
+                else
                     return Err(SwapError.NotFrozen(e))
-                bytes = STATE_COPY_BYTES
 
 # The live service never answered the Freeze: it may have frozen since.
 fn unanswered(e: @SwapError) -> bool
@@ -892,17 +906,6 @@ fn unanswered(e: @SwapError) -> bool
         NotReady => false
         NotAdopted(_) => false
         Lost(_) => false
-
-# The service refused because its state does not fit the buffer.
-fn too_small(e: @CopyError) -> bool
-    match *e
-        Answer(a) =>
-            match a
-                Refused(why) => why == ControlRefusal.TooSmall
-                BadStatus(_) => false
-        Buffer(_) => false
-        Notify(_) => false
-        NoAnswer(_) => false
 
 # The control page of a process started with one: `control = true` is why
 # live_swap was called, and start_service makes the successor's.

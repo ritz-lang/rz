@@ -18,8 +18,6 @@ protocol), which today says netd "drops state, `stop-start`" (§8). netd runs un
 - **App exchanges die with netd.** The kernel retires every exchange, and a new
   netd does not resume them (RING2_NET.md:600). libnet does not handle
   `PEER_CLOSE` at all, so an app parked on a dead exchange hangs (X1).
-- **There is no SSH server.** `projects/ssh` is a client. The test is the
-  Harland `ssh` client logged in to a host sshd.
 
 ## 2. The idea: serialize the running netd, deserialize it into the new one
 
@@ -118,7 +116,7 @@ session sees a keystroke arrive a few ms late.
   virtio-net's queues (`nic.virtio VirtioFrozen`, tag 0x80 in
   `system/src/nic_snapshot.ritz`), then calls DeviceFreeze, unless the
   deadline has passed, when it refuses `Late` with nothing frozen and
-  keeps serving. DeviceFreeze is `SYS_LOCAL` (SMP_USER.md section 2): it
+  keeps serving; svcd asks again, 10 times at most, before it gives the swap up. DeviceFreeze is `SYS_LOCAL` (SMP_USER.md section 2): it
   must not wait for the BSP.
 - **Adopt.** A's freeze lets B's DeviceAssign through: the device, its
   DMA runs and every app exchange move. svcd grants B the buffer and
@@ -127,10 +125,19 @@ session sees a keystroke arrive a few ms late.
   select), takes its address page, restores, serves each handed exchange
   in the attachment restored for its app's pid (`NetSvc.adopt_exchanges`),
   publishes, makes one pass and answers. svcd ends A's job.
+- **`/sys/net` moves too.** The same DeviceAssign hands A's `/sys` mounts to
+  B (`fs.sysservice MountMove`), or refuses with nothing moved when B has no
+  room. A read A had not answered is asked again of B, which keeps what
+  arrives before it serves and answers it once it does.
 - **Logged.** svcd's line names the blackout, from Freeze to B's answer,
   and each step of both sides. Nothing writes to the console inside it:
   the kernel's freeze and handover lines go out through `klog_soon`
   (COM1's interrupt-drained ring, not the screen).
+
+The steps before Freeze must not stall the machine either: the kernel does
+not preempt a syscall, so reserving B's tables (about 1 GiB of address space,
+in its .bss and its hold mapping) goes a page table at a time, and svcd's copy
+of the binary is stored unhashed.
 
 Measured under KVM (`tools/test_netd_swap_live_boot.sh`, three swaps
 under a 1 GiB stream): blackouts of 9.5-10.5 ms. Writing A's state takes
@@ -247,10 +254,11 @@ bytes are exact and that no segment was retransmitted (W2).
    own copy of the bytes it checked (SUPERVISOR.md §14, "What runs
    today"). `tools/test_netd_restart_boot.sh` builds netd in the guest,
    is refused unsigned, restarts it signed, and grabs through it.
-3. **N3:** `svc rehearse netd --binary <path>` (W8), then
-   `svc swap netd --binary <path>` does a live swap. In the boot test,
-   an Indium terminal edits netd, builds it, swaps it, and the SSH session
-   stays up.
+3. **N3 (done):** `svc rehearse netd --binary <path>` (W8), then
+   `svc swap netd --binary <path>` does a live swap.
+   `tools/test_netd_edit_swap_boot.sh` edits `NETD_VERSION` in Buddhafinger
+   on an Indium terminal, builds, signs, rehearses and swaps netd, reads the
+   new string in `/sys/net/version`, and holds the SSH session throughout.
 
 ## 8. Decisions
 
@@ -269,5 +277,10 @@ byte-exact, and no connection resets.
 `tools/test_netd_swap_live_boot.sh` covers this today with stand-ins:
 three swaps, to the same build, to one a field newer and back, under a 1 GiB byte-checked stream and a
 100 ms ticker echoed through netd (the longest echo wait measured on the
-host), every blackout under 20 ms. The SSH session and the third swap
-from a guest build are not in it yet.
+host), with `/sys/net/version` read nonstop, every blackout under 20 ms.
+`tools/test_netd_edit_swap_boot.sh` covers the SSH session and the swap to a
+guest build: the host's OpenSSH client is logged in to Indium's own sshd,
+the other way round from the test above, and types a `date` every 100 ms.
+Its longest gap around the swap must stay within that tick, the logged
+blackout and 100 ms of scheduling slack; measured, 102-128 ms, no longer
+than the quiet seconds before the swap.
