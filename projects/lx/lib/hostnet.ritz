@@ -3,7 +3,8 @@
 #
 # The sockets reach netd over its exchange mapped into the guest
 # (lib.netmap, tier 2g) once lxk asks; LX_NET=1g in the environment keeps
-# them on the ring (tier 1g).
+# them on the ring (tier 1g). A guest on a virtual function (lib.vfhost, tier
+# 3g) serves its own: the host only sleeps for it.
 
 import ritzlib.ipc { Watch }
 import ritzlib.mapping { MappedMemory, mmap_anon }
@@ -16,13 +17,14 @@ import ritzlib.strview { StrView }
 import ritzlib.timer { now_millis }
 
 import libvm.hyring { HySlot }
-import libvm.machine { RING_COUNT }
+import libvm.machine { IPI_VECTOR, RING_COUNT }
 import libvm.serve { ExitHandler, Served, refusal }
 import libvm.window { GuestMemory }
 import libnet.records { link_mtu }
+import nic.igbvf { VfLease }
 
 import lib.layout {
-    EFAULT, EXCHANGE_GPA, NET_MAP_GPA, NET_STATE_BYTES, NET_STATE_GPA,
+    EFAULT, EXCHANGE_GPA, NET_MAP_GPA, NET_STATE_BYTES, NET_STATE_GPA, VF_SETUP_GPA,
 }
 import lib.netcall {
     EISCONN, ENETDOWN, EOPNOTSUPP, NET_PARK_ROOM, NetVerb, OP_NET, OP_NET_CLOSE, OP_NET_MAP,
@@ -34,9 +36,12 @@ import lib.netsvc {
     NetService, PostedWait, WAIT_SLICE_MS, attach_service, look_wait, net_close,
     net_close_all, net_serve,
 }
+import lib.vfhost { GuestVf, VfHostError }
+import lib.vfsetup { VfSetup, VF_SETUP_BYTES }
 
-# How long an island waits for netd to make it a bridge port: an attach
-# and one answer, slow only under an emulated CPU.
+# How long an island waits for netd to make it a bridge port or give it a
+# virtual function: an attach and one answer, slow only under an emulated
+# CPU.
 const BRIDGE_WAIT_MS: i64 = 60000
 
 # The guest's sockets and the link to netd that serves them. Both are
@@ -51,6 +56,13 @@ var g_link: HarlandLink
 pub fn join_bridge() -> Result<Ipv4Addr, BridgeError>
     g_link.join_lx0(BRIDGE_WAIT_MS)
 
+# Take a virtual function from netd for this process's guest: its sockets,
+# MAC and address are its own, and netd's exchange serves none of them. Call
+# it before the guest starts, and before lx confines itself.
+pub fn take_vf() -> Result<GuestVf, VfHostError>
+    let lease: VfLease = g_link.take_vf(BRIDGE_WAIT_MS)?
+    GuestVf.new(lease)
+
 # How long before a Wait is looked at again although netd posted nothing, in
 # ms: its own limit, and netd's going away, are found by a look.
 const LOOK_AGAIN_MS: i64 = 10
@@ -62,13 +74,14 @@ enum SlotWait
     Parked(bool)            # an OP_NET_PARK; true for one that hears of room too
 
 # Serves one guest's socket requests from this process's netd attachment.
-# It must outlive the guest's VM, which uses `state`.
+# It must outlive the guest's VM, which uses `state` and the VF's memory.
 pub struct HostNet
     # The guest's exchange is mapped (OP_NET_MAP): lxk owns its rings, and
     # the host's link only parks on it.
     mapped: bool
     state: Option<MappedMemory>     # lxk's socket state, once it is in the guest
     waits: [RING_COUNT]SlotWait
+    vf: Option<GuestVf>             # the guest's virtual function, when it runs on one
 
 # The Wait staged in `stage`, or None for any other call.
 fn staged_wait(stage: [u8]) -> Option<StageHead>
@@ -79,13 +92,34 @@ fn staged_wait(stage: [u8]) -> Option<StageHead>
         NetVerb.Listen | NetVerb.Accept | NetVerb.Bind => None
 
 impl HostNet
-    # A guest whose sockets are still on the ring.
-    pub fn new() -> HostNet
-        HostNet { mapped: false, state: None, waits: [SlotWait.Unseen; RING_COUNT] }
+    # A guest whose sockets are still on the ring, or, given `vf` (take_vf),
+    # on that virtual function, which it holds until it is dropped.
+    pub fn new(vf: Option<GuestVf>) -> HostNet
+        HostNet { mapped: false, state: None, waits: [SlotWait.Unseen; RING_COUNT], vf: vf }
 
-    # Which way the guest's sockets went: "2g" over the mapped exchange,
-    # else "1g".
+    # The guest runs on a virtual function: its boot tables map VF_GPA's span.
+    pub fn on_vf(self: @HostNet) -> bool
+        self.vf.is_some()
+
+    # With a virtual function, map it into the guest, leave lxk its record
+    # and give `boot`, the vCPU lxk starts on, its interrupt.
+    pub fn lend_vf(self: @HostNet, memory: @GuestMemory, boot: i64) -> Result<(), VfHostError>
+        match @self.vf
+            Some(vf) =>
+                match vf.interrupt(boot, IPI_VECTOR)
+                    Ok(_) => pass
+                    Err(e) => return Err(VfHostError.Guest(e))
+                let setup: VfSetup = vf.map_into(memory.vm, lease_dns_server())?
+                if not setup.store(memory.window.fixed(VF_SETUP_GPA, VF_SETUP_BYTES))
+                    unreachable("fixed gave VF_SETUP_BYTES")
+            None => pass
+        Ok(())
+
+    # Which way the guest's sockets went: "3g" on its virtual function, "2g"
+    # over the mapped exchange, else "1g".
     pub fn tier(self: @HostNet) -> StrView
+        if self.on_vf()
+            return "3g"
         if self.mapped then "2g" else "1g"
 
     # Release every socket the guest left open.
@@ -154,7 +188,7 @@ impl HostNet
     fn park(self: @&HostNet, index: i64, limit: u64, room: bool) -> Served
         let over: bool = match self.waits[index]
             Parked(_) => true
-            Unseen | Asked => not self.mapped
+            Unseen | Asked => not (self.mapped or self.on_vf())
         if over
             self.waits[index] = SlotWait.Unseen
             return Served.Answered(0)
@@ -193,3 +227,7 @@ impl ExitHandler for HostNet
 
     fn watch(self: @&HostNet, watch: @&Watch)
         g_link.watch(watch, self.wants_room())
+        match @self.vf
+            Some(vf) =>
+                let _listed: bool = watch.add_irq(vf.irq())
+            None => pass

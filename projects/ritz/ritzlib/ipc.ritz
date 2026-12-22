@@ -23,7 +23,7 @@
 
 import ritzlib.sys {
     syscall1, syscall2, syscall3, sys_poll, PollFd, POLLIN, POLLOUT,
-    SYS_IPC_SEND, SYS_IPC_RECV, SYS_IPC_CLOSE, SYS_SHM_WAIT,
+    SYS_IPC_SEND, SYS_IPC_RECV, SYS_IPC_CLOSE, SYS_SHM_WAIT, SYS_DRV_IRQ_WAIT,
 }
 import ritzlib.errno { Errno, errno_check }
 import ritzlib.gvec { Vec, vec_new }
@@ -223,8 +223,9 @@ pub struct Client
     service: u32            # the service it asked for: the id service_serve gave
 
 # What a wait watches: channel endpoints this process receives on, its pipe
-# and pty fds, shared memory it holds, a virtual machine it made, and
-# optionally its fd 0, the input device and its children's exits.
+# and pty fds, shared memory it holds, a virtual machine it made, a device
+# interrupt it owns, and optionally its fd 0, the input device and its
+# children's exits.
 pub struct Watch
     endpoints: [WAIT_ENDPOINTS_MAX]u64     # packed handles
     count: i64
@@ -233,6 +234,7 @@ pub struct Watch
     shared: [WAIT_SHARED_MAX]WatchedShm
     shared_count: i64
     vm: Option<i64>
+    irq: Option<u64>                        # a CAP_TYPE_IRQ handle
     stdin: bool
     input: bool
     children: bool
@@ -256,7 +258,7 @@ impl Watch
             endpoints: [0; WAIT_ENDPOINTS_MAX], count: 0,
             fds: [WatchedFd { fd: -1, room: false }; WAIT_FDS_MAX], fd_count: 0,
             shared: [WatchedShm { handle: 0, bits: 0 }; WAIT_SHARED_MAX], shared_count: 0,
-            vm: None, stdin: false, input: false, children: false,
+            vm: None, irq: None, stdin: false, input: false, children: false,
         }
 
     # How many of the kernel's sources the watch lists.
@@ -316,6 +318,17 @@ impl Watch
         if self.vm.is_some() or self.sources() >= WAIT_SOURCES_MAX
             return false
         self.vm = Some(vm)
+        true
+
+    # Watch the device interrupt behind IRQ handle `irq` too: one that
+    # lands wakes the wait once, as a post. The wait is then a driver's
+    # (DrvIrqWait), whose deadline is at most driver_abi's DEVICE_WAIT_MS,
+    # and the handle is not one of its sources. False, and nothing added,
+    # when the watch has one.
+    pub fn add_irq(self: @&Watch, irq: u64) -> bool
+        if self.irq.is_some()
+            return false
+        self.irq = Some(irq)
         true
 
     # How many fds the watch holds.
@@ -488,7 +501,10 @@ fn platform_wait(watch: @Watch, deadline_ms: i64, flags: u32) -> Result<Woke, Er
         out_cap: WAIT_RECORDS_MAX as u32, out: @out[0],
         deadline: deadline_ms as u64, out_count: 0, flags: flags,
     }
-    errno_check(syscall1(SYS_SHM_WAIT, @&req as i64))?
+    let raw: i64 = match watch.irq
+        Some(irq) => syscall2(SYS_DRV_IRQ_WAIT, irq as i64, @&req as i64)
+        None => syscall1(SYS_SHM_WAIT, @&req as i64)
+    errno_check(raw)?
     var woke: Woke = woke_by_nothing()
     for i in 0..(req.out_count as i64)
         note_event(watch, out[i], @&woke.by)
@@ -523,7 +539,8 @@ const POLL_MS_MAX: i64 = 0x7FFF_FFFF
 
 [[target_os = "linux"]]
 fn platform_wait(watch: @Watch, deadline_ms: i64, _flags: u32) -> Result<Woke, Errno>
-    let capabilities: bool = watch.count + watch.shared_count > 0 or watch.vm.is_some()
+    let machine: bool = watch.vm.is_some() or watch.irq.is_some()
+    let capabilities: bool = watch.count + watch.shared_count > 0 or machine
     let fds: bool = watch.fd_count > 0 or watch.stdin
     if capabilities or watch.input or watch.children or not fds
         return Err(Errno.NoSys)

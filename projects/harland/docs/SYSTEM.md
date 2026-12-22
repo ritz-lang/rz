@@ -222,6 +222,8 @@ serve, parks it; the owner's `VcpuWait` serves the call and reports the halt, an
 vector it waits for the guest's IF) and `VmIdle` (sleep until one comes; it returns at
 once while one is pending, so an idle loop sets IF to take it) are served on the vCPU's
 own CPU (`vm-runner` boot test: two siblings on two APs take turns by IPI).
+`VcpuIrq` binds a device interrupt the owner holds to a vCPU: each one goes in the same
+way (`lx run --net vf`, `tools/test_lx_vf_boot.sh`).
 lx runs each of its vCPUs this way, all at once when each has a runner CPU of its own:
 a new thread takes the next vCPU, and lxk's page-table changes reach a sibling running
 the same tables by IPI before the call returns (the lx suite's `smp`: four threads on

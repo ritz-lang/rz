@@ -21,6 +21,7 @@ import lib.guestprog { CommandSpace, GuestProgram }
 import lib.engine { lx_daemon }
 import lib.images { lx_images, lx_ps, lx_pull, lx_rm, lx_rmi, lx_run, lx_start }
 import lib.etcnet { HostEntry, IslandNames }
+import lib.hostnet { take_vf }
 import lib.ident { AccountFiles }
 import lib.island { BridgePort, LxRun, island_env, parse_lx, path_in }
 import lib.launch {
@@ -34,6 +35,7 @@ import lib.memplan { GUEST_BYTES_DEFAULT }
 
 import lib.netlink { lease_dns_server, uplink_nic }
 import lib.vmrun { GuestReport, run }
+import lib.vfhost { GuestVf }
 
 # Ours, as a shell's: the program named is not in the island.
 const EXIT_NOT_FOUND: i32 = 127
@@ -53,7 +55,7 @@ fn run_reported(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: 
 fn run_sized(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrView, report: GuestReport, memory: u64) -> i32
     let setup: GuestSetup = plain_setup(memory)
     let files: AccountFiles = account_files(setup.accounts)
-    match run(lxk_bytes, elf_bytes, args, exe, @setup, @files, report)
+    match run(lxk_bytes, elf_bytes, args, exe, @setup, @files, report, None)
         Ok(code) => code
         Err(e) =>
             eprint("lx: {e.describe().as_view()}\n")
@@ -194,7 +196,7 @@ fn launch_host(run: @LxRun, alpine: @Option<AlpineHome>) -> Result<i32, LinuxErr
     let etc: IslandEtc = match alpine
         Some(login) => alpine_etc(@login, None)
         None => IslandEtc.Untouched
-    run_in_terminal(lxk.as_view(), elf.as_view(), words, plan.exe, @setup, @etc)
+    run_in_terminal(lxk.as_view(), elf.as_view(), words, plan.exe, @setup, @etc, None)
 
 fn launch_island(run: @LxRun, root: StrView) -> Result<i32, LinuxError>
     let words: Span<StrView> = argv_of(run.words)?
@@ -218,7 +220,7 @@ fn launch_island(run: @LxRun, root: StrView) -> Result<i32, LinuxError>
     let setup = GuestSetup {
         cpus: run.cpus, root: root, cwd: start_in.view(), env: span_from_vec<StrView>(@env_views),
         binds: span_from_vec<Bind>(@bind_views), memory: run.memory, user: run.user,
-        nic: uplink_nic(),
+        nic: if run.vf.is_some() then None else uplink_nic(),
         accounts: Accounts.Image,
     }
     let argv: Vec<StrView> = program.words()
@@ -228,11 +230,34 @@ fn launch_island(run: @LxRun, root: StrView) -> Result<i32, LinuxError>
 fn start_island(
     run: @LxRun, lxk: StrView, elf: StrView, words: [StrView], exe: StrView, setup: GuestSetup
 ) -> Result<i32, LinuxError>
+    match run.vf
+        Some(hostname) => return run_on_vf(lxk, elf, words, exe, @setup, hostname)
+        None => pass
     match run.bridge
         Some(port) => run_as_port(lxk, elf, words, exe, setup, @port)
         None =>
             let etc = IslandEtc.Untouched
-            run_in_terminal(lxk, elf, words, exe, @setup, @etc)
+            run_in_terminal(lxk, elf, words, exe, @setup, @etc, None)
+
+# What an island on a virtual function calls itself by in /etc/hosts: its
+# address comes from DHCP once the guest runs.
+const SELF_ADDR: [4]u8 = [127, 0, 1, 1]
+
+# Run the island on a virtual function of its own (lib.vfhost). lxk gives
+# the guest its eth0 from the VF's lease.
+fn run_on_vf(
+    lxk: StrView, elf: StrView, words: [StrView], exe: StrView, setup: @GuestSetup,
+    hostname: StrView,
+) -> Result<i32, LinuxError>
+    let vf: GuestVf = match take_vf()
+        Ok(v) => v
+        Err(e) => return Err(LinuxError.Vf(e))
+    let names = IslandNames {
+        addr: Ipv4Addr.from_octets(SELF_ADDR), hostname: hostname, peers: span_empty<HostEntry>(),
+        dns: lease_dns_server(),
+    }
+    let etc = IslandEtc.Container(names)
+    run_in_terminal(lxk, elf, words, exe, setup, @etc, Some(vf))
 
 # Run the island as its own port on netd's lx0 bridge, its resolver files
 # naming it and its peers.
@@ -248,7 +273,7 @@ fn run_as_port(
         dns: lease_dns_server(),
     }
     let etc = IslandEtc.Container(names)
-    run_in_terminal(lxk, elf, words, exe, @setup, @etc)
+    run_in_terminal(lxk, elf, words, exe, @setup, @etc, None)
 
 # lx's container commands, by the first word.
 fn subcommand(args: Span<StrView>) -> Option<i32>

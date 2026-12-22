@@ -15,7 +15,7 @@ import ritzlib.timer { now_millis }
 
 import driver_abi.link { NetAddr }
 import driver_abi.wait { EVENT_DATA, EVENT_SPACE }
-import libnet.client { NetExchange, PortOutcome, PublishOutcome, PublishProto }
+import libnet.client { NetExchange, PortOutcome, PublishOutcome, PublishProto, VfResult }
 import libnet.error { Lx0Error }
 import libnet.records { link_mtu }
 import libnet.ring { AppBytes, app_ev_ring, app_req_ring }
@@ -25,6 +25,8 @@ import lib.exlink {
     ex_udp_bind, ex_udp_close, ex_udp_recv, ex_udp_send,
 }
 import lib.netcall { Inet4 }
+import nic.igbvf { VfLease }
+import lib.vfhost { VfHostError }
 import lib.netsvc { Incoming, Listening, NetLink, ReadOnce, Step }
 import lib.nic { Nic, prefix_of_netmask }
 
@@ -136,7 +138,7 @@ pub fn uplink_nic() -> Option<Nic>
 pub fn guest_nic<S: LeaseSource>(source: @&S) -> Option<Nic>
     let rec: NetAddr = await_lease(source, GUEST_LEASE_WAIT_MS)?
     let prefix: u8 = prefix_of_netmask(rec.netmask)?
-    Some(Nic { ip: rec.address, prefix: prefix })
+    Some(Nic.new(rec.address, prefix))
 
 # True once netd holds a lease, waiting at most `wait_ms` for one.
 pub fn network_up(wait_ms: i64) -> bool
@@ -306,6 +308,25 @@ impl HarlandLink
                 PublishOutcome.Failed(e) => return Err(BridgeError.Refused(e))
                 PublishOutcome.Pending => pass
             self.await_bridge(until)?
+
+    # A virtual function of the NIC's for this process, from netd. Waits at
+    # most `wait_ms` for netd.
+    pub fn take_vf(self: @&HarlandLink, wait_ms: i64) -> Result<VfLease, VfHostError>
+        if not self.attach(wait_ms)
+            return Err(VfHostError.NoNetwork)
+        let until: i64 = now_millis() + wait_ms
+        loop
+            match self.exchange.net_vf(@&self.dgram)
+                VfResult.Granted(n) =>
+                    let record: [u8] = @self.dgram
+                    return match VfLease.parse(record[0..n as i64])
+                        Some(lease) => Ok(lease)
+                        None => Err(VfHostError.BadLease)
+                VfResult.Refused(why) => return Err(VfHostError.Refused(why))
+                VfResult.Pending => pass
+            match self.await_bridge(until)
+                Ok(_) => pass
+                Err(_) => return Err(VfHostError.TimedOut)
 
     # Wake netd for the request just made and park for its answer, until
     # `until` on the millisecond clock.

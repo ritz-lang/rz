@@ -160,6 +160,16 @@ def _lx_accelerator():
     assert mx.lx_machine("kvm", "vmx flags\t: x\n") == tcg, "only the flags line counts"
 
 
+def _row_accelerator():
+    vmx = "flags\t\t: fpu vmx sse\n"
+    row = mx.ROW_BY_KEY
+    assert mx.row_accel(row["harland-linux"], "kvm", vmx) == "kvm", "a plain row: the bench's"
+    assert mx.row_accel(row["native-lx"], "kvm", vmx) == "kvm", "lx on VMX"
+    assert mx.row_accel(row["native-lx"], "kvm", "flags\t\t: svm\n") == "tcg", "lx with no VMX"
+    # test_lx_vf_boot.sh forces TCG: a VF's interrupt binds to SVM's vCPUs only.
+    assert mx.row_accel(row[mx.LX_VF_KEY], "kvm", vmx) == "tcg", "the VF row is always TCG"
+
+
 @pytest.mark.unit
 def test_output_parsing():
     assert_rows(lambda check: check(), [
@@ -173,6 +183,7 @@ def test_output_parsing():
         ("arguments per mode", (_arguments_per_mode,)),
         ("a host under a hypervisor is nested", (_nested_host,)),
         ("the accelerator lx runs on", (_lx_accelerator,)),
+        ("the accelerator a row reports", (_row_accelerator,)),
         ("a background server's first line", (_background_server,)),
     ])
 

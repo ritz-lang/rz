@@ -52,7 +52,7 @@ os_out_require() {
 
 os_out_build() {
     if [ "${SKIP_BUILD:-0}" != "1" ]; then
-        bash "$PROJECTS_DIR/indium/tools/build_os.sh" "$OS_COMPILER"
+        PROFILE="$OS_PROFILE" bash "$PROJECTS_DIR/indium/tools/build_os.sh" "$OS_COMPILER"
         local brc=$?
         [ "$brc" -eq 3 ] && { echo "SETUP ERROR: building the OS: a toolchain binary is missing" >&2; exit 3; }
         [ "$brc" -eq 0 ] || { echo "FAIL: building the OS failed"; exit 1; }

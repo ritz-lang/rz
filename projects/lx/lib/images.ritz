@@ -21,8 +21,11 @@
 # else its short id) and every running named container. This process
 # publishes each `-p HOST:CTR[/udp]` to that address once it is there: the
 # session's right to listen on HOST, which a port lacks. The rules last
-# while this process does, as long as the container runs.
+# while this process does, as long as the container runs. With --net vf
+# the container has a virtual function of the NIC's instead: its own MAC
+# and DHCP address on the wire, and no ports to publish.
 
+import ritzlib.cap { CAP_TYPE_VF, seed_of_type }
 import ritzlib.config { config_read }
 import ritzlib.errno { Errno }
 import ritzlib.command { Child, Command, command }
@@ -46,8 +49,8 @@ import oci.pull { ImageRef, PullOutcome, parse_image, pull }
 import oci.unpack { UnpackError, UnpackResult, caps_default, unpack_gzip_from }
 
 import lib.container {
-    Container, ContainerError, ContainerSpec, ContainerStore, Peer, PortWords, RunRequest,
-    RunWordsError, Status,
+    Container, ContainerError, ContainerSpec, ContainerStore, IslandNet, Peer, PortWords,
+    RunRequest, RunWordsError, Status,
     LX_PATH, ROOT_USER, SHORT_ID, island_words, lx_settings, parse_run,
 }
 import lib.islandfs { IslandFs }
@@ -71,6 +74,7 @@ pub enum ImagesError
     MirrorUnreadable(Errno)         # the mirror setting exists and cannot be read
     User(String)                    # an image user other than root, which lx cannot start as yet
     Start(Errno)                    # the island's lx did not start
+    NoVfRight                       # --net vf, and this process may take no virtual function
     Publish(PublishError)           # the island did not run with its ports published
     InUse(StrView, i64)             # rmi of an image that many containers were made from
     NoImage(StrView)                # rmi of a tag the store does not hold
@@ -91,6 +95,7 @@ impl ImagesError
                 let who: StrView = name.as_view()
                 format_into(@&out, "the image runs as `{who}`; lx runs containers as root only")
             Start(e) => format_into(@&out, "{LX_PATH} did not start: {e.message()}")
+            NoVfRight => format_into(@&out, "--net vf: this session holds no VF capability")
             Publish(e) => out.push_string(@e.describe())
             InUse(image, n) =>
                 format_into(@&out, "{image} is used by {n} container(s); lx rm them, or lx rmi -f")
@@ -363,7 +368,8 @@ fn island(
         address_file: address_file.as_view(), hostname: req.name.unwrap_or(id.take(SHORT_ID)),
         peers: span_from_vec<Peer>(@peers),
     }
-    let words: Vec<String> = island_words(cfg, rootfs.as_view(), Some(port))
+    let net: IslandNet = if req.on_vf then IslandNet.Vf(port.hostname) else IslandNet.Port(port)
+    let words: Vec<String> = island_words(cfg, rootfs.as_view(), net)
     var argv: Vec<StrView> = vec_new<StrView>()
     for i in 0..words.len
         argv.push(words[i].as_view())
@@ -375,6 +381,8 @@ fn island(
         Err(e) => return Err(ImagesError.Start(e))
     if not req.stdin_open
         cmd.stdin_from(@empty.read)
+    if req.on_vf
+        lend_vf(@&cmd)?
     let spawned: Result<Child, Errno> = cmd.spawn()
     match empty.write.close()
         Ok(_) => pass
@@ -389,6 +397,16 @@ fn island(
     match run_published(@&child, address_file.as_view(), publishes)
         Ok(code) => Ok(code)
         Err(e) => Err(ImagesError.Publish(e))
+
+# Seed the island's lx with this process's right to a virtual function:
+# a VF capability is never inherited.
+fn lend_vf(cmd: @&Command) -> Result<(), ImagesError>
+    match seed_of_type(CAP_TYPE_VF)
+        Some(right) =>
+            match cmd.seed_cap(@right)
+                Ok(_) => Ok(())
+                Err(e) => Err(ImagesError.Start(e))
+        None => Err(ImagesError.NoVfRight)
 
 # Ok when the image's user is root, by name or uid, or unset.
 fn as_root(user: @RunUser) -> Result<(), ImagesError>

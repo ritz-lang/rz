@@ -4197,12 +4197,13 @@ pub struct Client
 | `w.add_room(fd)` | `fn(@Fd) -> bool` | Watch a pipe's write end or a pty end for room to write, or its other side gone; counts with `add_fd`'s |
 | `w.add_shared(handle, bits)` | `fn(u64, u32) -> bool` | Watch shared memory for another holder's `shm_notify` of any of `bits`, or its exit; the wait takes the post. False past `WAIT_SHARED_MAX` (2) |
 | `w.add_vm(vm)` | `fn(i64) -> bool` | Watch a VM for a started vCPU that needs its owner (`vcpu_look`); false for a second one |
+| `w.add_irq(irq)` | `fn(u64) -> bool` | Watch the device interrupt behind a `CAP_TYPE_IRQ` handle too: one that lands wakes the wait once, as `posted`. The wait becomes DrvIrqWait, its timeout capped at `DEVICE_WAIT_MS` (1 s); false for a second one |
 | `w.add_input()` | `fn()` | Watch the input device too (needs the input capability) |
 | `w.add_stdin()` | `fn()` | Watch fd 0 too, whatever it is: a console byte, or bytes or a hang-up on a pty or pipe. Needs no capability |
 | `w.add_children()` | `fn()` | Watch this process's children too: an exit wakes the wait once; `Child.try_wait` reaps |
 | `w.endpoints()` | `fn() -> i64` | How many endpoints are watched |
 | `w.fds()` | `fn() -> i64` | How many fds are watched |
-| `w.wait(timeout)` | `fn(Duration) -> Result<bool, Errno>` | Park until an endpoint has a message or lost its peer, an fd or stdin can be read (bytes, or the other side gone), a room fd can be written, shared memory is posted, a VM needs its owner, input has a record, or a watched child has exited (`Ok(true)`), or the timeout (`Ok(false)`); takes nothing but shared memory's post. `Err(Perm)` for an endpoint without RECV, a VM this process has no capability for or input without the capability, `Err(BadF)` for an fd that is no pipe end or pty. On Linux only fds can be watched, else `Err(NoSys)`. A client that connects to a service this process serves does not end it and is not lost |
+| `w.wait(timeout)` | `fn(Duration) -> Result<bool, Errno>` | Park until an endpoint has a message or lost its peer, an fd or stdin can be read (bytes, or the other side gone), a room fd can be written, shared memory is posted, a VM needs its owner, a watched interrupt lands, input has a record, or a watched child has exited (`Ok(true)`), or the timeout (`Ok(false)`); takes nothing but shared memory's post. `Err(Perm)` for an endpoint without RECV, a VM this process has no capability for or input without the capability, `Err(BadF)` for an fd that is no pipe end or pty. On Linux only fds can be watched, else `Err(NoSys)`. A client that connects to a service this process serves does not end it and is not lost |
 | `w.wait_which(timeout)` | `fn(Duration) -> Result<WokenBy, Errno>` | `wait`, saying what was ready: `WokenBy.vm`, `.fd` (fd 0 among them) and `.posted` (an endpoint, shared memory, input or a child); `timed_out()` when none |
 | `w.wait_clients(timeout)` | `fn(Duration) -> Result<Vec<Client>, Errno>` | `wait`, ended by a client's connecting too: the clients that did, in order, and none when something else ended the wait. Each `Client` has its `channel`, now the server's to close, the `grant` word of the capability it connected with, and the `service` id `service_serve` gave |
 
@@ -4542,6 +4543,7 @@ fn open_vm() -> i32
 | `vcpu_run_shared` | `fn(vcpu: i64) -> Result<(), Errno>` | As `vcpu_run`, on this CPU, but the host's other processes run whenever they want it. `NoDev` where this CPU cannot hold a guest beside the others (QEMU TCG's BSP): start it on a runner instead. `NoSys` on Linux |
 | `vcpu_look` | `fn(vm: i64) -> Result<Option<i64>, Errno>` | Serve the hypercalls `vm`'s started vCPUs are stopped at, without waiting: the ordinal of one that halted, or `None`. `Watch.add_vm` says when to look again. `NoSys` on Linux |
 | `vcpu_inject` | `fn(vcpu: i64, vector: u8) -> Result<(), Errno>` | Interrupt the vCPU with `vector`; a started one wakes from VmIdle to take it. `NoSys` on Linux |
+| `vcpu_bind_irq` | `fn(vcpu: i64, irq: u64, vector: u8) -> Result<(), Errno>` | From now on the device interrupt behind IRQ handle `irq` also goes into the vCPU as `vector`; vector 0 ends that. `Perm` without the handle, `NoDev` once the device is gone, `Busy` while another device's goes in. `NoSys` on Linux |
 | `vcpu_exits` | `fn(vcpu: i64) -> Result<u64, Errno>` | How many exits the vCPU's guest has made: its hypercalls, halts and faults, not the host's interrupts. `NoSys` on Linux |
 
 ---

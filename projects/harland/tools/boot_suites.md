@@ -126,4 +126,5 @@ In no gate, run by hand:
 | `test_abi_note_boot.sh`, `test_bridge_boot.sh`, `test_net_capacity_boot.sh`, `test_ntp_boot.sh`, `test_tcp_boot.sh`, `test_valet_boot.sh`, `test_prof_boot.sh` | the test is `/bin/init` |
 | `test_netd_rehearse_boot.sh` | services of its own |
 | `test_lx_net_boot.sh`, `test_lx_net2g_boot.sh`, `test_lx_oci_boot.sh`, `test_lx_docker_boot.sh`, `test_lx_l9_boot.sh` | lx with a NIC, a registry, or an image the caller names (`lx_posix.py`, `lx_hosted.py`) |
+| `test_lx_vf_boot.sh` | an igb PF whose VF lx hands to a container, and QEMU's monitor forwarding a host port to the VF's own address |
 | `test_deckard_monorepo_boot.sh`, `ssh/tools/test_ssh_boot.sh` | typed at rzsh against a host fixture |

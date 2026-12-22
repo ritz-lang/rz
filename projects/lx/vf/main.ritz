@@ -1,0 +1,145 @@
+# The network stack of a guest on an SR-IOV virtual function (harland
+# docs/NETWORK_FASTPATH.md section 3, tier 3g): netd's own stack
+# (system.netsvc) over the VF's queue pair (nic.igbvf), in the guest's
+# kernel mode.
+#
+# /bin/lx places this image at layout.VF_GPA beside lxk, with the VF's
+# registers, its DMA run and the stack's buffers mapped after it. lxk calls
+# vf_entry under its kernel lock, on this image's own stack
+# (layout.VF_STACK_TOP), and never from two vCPUs at once. The sockets are
+# the app exchange at layout.EXCHANGE_GPA: lxk is its app and a pass is its
+# service, so frames move between the NIC and the guest with no VM exit.
+#
+# Nothing here makes a system call: memory, the seed and the clock's rate
+# come in the VfSetup.
+
+import ritzlib.cpu { read_tsc }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_ptr }
+
+import driver_abi.link { NetInfo }
+import netstack.clock { NetClock }
+import nic.igb_ring { IgbDma, igb_ring_bytes, igb_pool_bytes }
+import nic.igbvf { IgbVfNic }
+import nic.mmio { MmioRegs }
+import nic.nic { DmaRun, NicControl }
+import system.netsvc { AppWake, NetSvc, tcp_buffers_use }
+import system.tsc { ns_from_ticks }
+
+import lib.layout {
+    EXCHANGE_GPA, VF_BUFFER_BYTES, VF_DMA_GPA, VF_HOLD_GPA, VF_REGS_GPA, VF_SEND_GPA, VF_SETUP_GPA,
+}
+import lib.vfsetup { VfCall, VfSetup, VF_SETUP_BYTES }
+
+# The handle and pid the stack knows lxk's exchange by: nothing is ever
+# notified through them.
+const LOCAL_HANDLE: u64 = 1
+const LOCAL_PID: u32 = 1
+# Passes between two looks at the link.
+const LINK_EVERY: u64 = 1024
+
+struct TscClock
+    per_ms: u64
+
+impl NetClock for TscClock
+    fn mono_ns(self: @TscClock) -> u64
+        ns_from_ticks(read_tsc(), self.per_ms)
+
+    # No wall clock: the stack is given no NTP server.
+    fn wall_ns(self: @&TscClock) -> Option<u64>
+        None
+
+    fn cycles(self: @&TscClock) -> u64
+        read_tsc()
+
+# lxk runs the passes itself: there is nobody to wake.
+struct InGuest
+
+impl AppWake for InGuest
+    fn wake(self: @&InGuest, handle: u64, bits: u32)
+        pass
+
+var g_svc: NetSvc<IgbVfNic<MmioRegs>, TscClock, InGuest>
+var g_page: [512]u64
+var g_passes: u64
+var g_link_up: u8
+
+# The VF's rings and frame pools, one after another in its one DMA run.
+fn dma_of(iova: u64) -> IgbDma
+    let rings: u64 = igb_ring_bytes()
+    let pools: u64 = igb_pool_bytes()
+    IgbDma {
+        rx_ring: run_at(iova, 0),
+        tx_ring: run_at(iova, rings),
+        rx_pool: run_at(iova, 2 * rings),
+        tx_pool: run_at(iova, 2 * rings + pools),
+    }
+
+fn run_at(iova: u64, off: u64) -> DmaRun
+    DmaRun { virt: VF_DMA_GPA + off, iova: iova + off }
+
+# `bytes` of the guest's memory at `gpa`, which the host mapped for the
+# guest's lifetime.
+fn memory_at(gpa: u64, bytes: u64) -> [u8]
+    span_from_ptr<u8>(gpa as *u8, bytes as i64)
+
+fn start() -> bool
+    let setup: VfSetup = match VfSetup.load(memory_at(VF_SETUP_GPA, VF_SETUP_BYTES as u64))
+        Some(s) => s
+        None => return false
+    let send: [u8] = memory_at(VF_SEND_GPA, VF_BUFFER_BYTES)
+    if not tcp_buffers_use(send, memory_at(VF_HOLD_GPA, VF_BUFFER_BYTES))
+        return false
+    let regs = MmioRegs { base: VF_REGS_GPA }
+    let link: NetInfo = match g_svc.nic.up(regs, setup.mac, dma_of(setup.iova))
+        Ok(l) => l
+        Err(_) => return false
+    g_svc.clock = TscClock { per_ms: setup.tsc_per_ms }
+    g_svc.wake = InGuest {}
+    g_svc.init(@g_page as u64, setup.seed)
+    g_svc.ready(link)
+    g_svc.set_link(link)
+    g_link_up = link.link_up
+    g_svc.nic.kick()
+    g_svc.attach(LOCAL_HANDLE, EXCHANGE_GPA, LOCAL_PID)
+
+const HOST_MASK: u32 = 0xFFFFFFFF
+
+# The leading ones of `mask`.
+fn prefix_of(mask: u32) -> i64
+    var length: i64 = 0
+    while length < 32 and (mask & (0x80000000 >> (length as u32))) != 0
+        length += 1
+    length
+
+fn one_pass() -> bool
+    let worked: bool = g_svc.poll()
+    g_passes += 1
+    if g_passes % LINK_EVERY == 0
+        let link: NetInfo = g_svc.nic.link()
+        if link.link_up != g_link_up
+            g_link_up = link.link_up
+            g_svc.set_link(link)
+    worked
+
+# A pass that ends with the interrupt armed. True when it found work, which
+# lxk's waits have not seen.
+fn arm() -> bool
+    let before: u64 = g_svc.progress()
+    g_svc.service()
+    g_svc.progress() != before
+
+# lxk's one way in: `call` is a VfCall's number, in rdi. The answer is in rax,
+# as VfCall says: the two images share registers, no types. -1 for a number
+# that is none.
+pub fn vf_entry(call: u64) -> i64
+    match VfCall.from(call)
+        Some(c) =>
+            match c
+                VfCall.Start => if start() then 0 else -1
+                VfCall.Pass => if one_pass() then 1 else 0
+                VfCall.Address => g_svc.address().unwrap_or(0) as i64
+                VfCall.ParkMs => g_svc.deadline() as i64
+                VfCall.Arm => if arm() then 1 else 0
+                VfCall.Prefix => prefix_of(g_svc.netmask().unwrap_or(HOST_MASK))
+        None => -1

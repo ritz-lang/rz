@@ -1,5 +1,7 @@
 # hostnet: which requests on the hypercall ring are lx's, and what they
 # get with no netd to serve them.
+import ritzlib.ipc { Watch }
+import ritzlib.mapping { MappedMemory, mmap_anon }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
@@ -7,10 +9,13 @@ import libvm.hyring { HySlot, OP_INPUT, OP_ROOM, OP_TIMER }
 import libvm.machine { KSTACK_END, WINDOW_GPA }
 import libvm.serve { ExitHandler, Served }
 import libvm.window { GuestMemory, Window }
+import nic.igbvf { VfLease }
 
 import lib.hostnet { HostNet }
-import lib.layout { EFAULT }
+import lib.layout { EFAULT, VF_SETUP_GPA }
 import lib.netcall { ENETDOWN, OP_NET, OP_NET_CLOSE, OP_NET_MAP, OP_NET_PARK }
+import lib.vfhost { GuestVf }
+import lib.vfsetup { VfSetup, VF_SETUP_BYTES }
 
 fn guest_memory() -> GuestMemory
     match Window.mapped(KSTACK_END - WINDOW_GPA)
@@ -34,7 +39,7 @@ fn answer(served: Served) -> i64
 [[test]]
 fn test_socket_requests_are_answered_without_netd() -> i32
     let memory: GuestMemory = guest_memory()
-    var net: HostNet = HostNet.new()
+    var net: HostNet = HostNet.new(None)
     assert answer(net.serve(@memory, 0, @request(OP_NET))) == EFAULT, "a stage outside the guest"
     assert answer(net.serve(@memory, 0, @request(OP_NET_MAP))) == ENETDOWN, "no netd to attach to"
     assert answer(net.serve(@memory, 0, @request(OP_NET_PARK))) == 0, "nothing to wait for"
@@ -44,7 +49,7 @@ fn test_socket_requests_are_answered_without_netd() -> i32
 [[test]]
 fn test_a_close_is_done_at_once() -> i32
     let memory: GuestMemory = guest_memory()
-    var net: HostNet = HostNet.new()
+    var net: HostNet = HostNet.new(None)
     assert answer(net.serve(@memory, 0, @request(OP_NET_CLOSE))) == 0, "closed"
     net.close()
     0
@@ -52,10 +57,65 @@ fn test_a_close_is_done_at_once() -> i32
 [[test]]
 fn test_other_operations_are_not_lxs() -> i32
     let memory: GuestMemory = guest_memory()
-    var net: HostNet = HostNet.new()
+    var net: HostNet = HostNet.new(None)
     for op in [OP_INPUT, OP_ROOM, OP_TIMER, OP_NET_PARK + 1]
         match net.serve(@memory, 0, @request(op))
             Unknown => pass
             Answered | Pending =>
                 assert false, "lx has no such operation"
+    0
+
+[[test]]
+fn test_a_guest_without_a_virtual_function_is_lent_none() -> i32
+    let memory: GuestMemory = guest_memory()
+    let net: HostNet = HostNet.new(None)
+    assert not net.on_vf(), "take_vf was not called"
+    match net.lend_vf(@memory, 0)
+        Ok(_) =>
+            let record: Span<u8> = memory.window.fixed(VF_SETUP_GPA, VF_SETUP_BYTES)
+            assert VfSetup.load(record).is_none(), "lxk finds no record"
+        Err(_) =>
+            assert false, "there is nothing to lend"
+    0
+
+# The IRQ handle of the lease a_vf makes.
+const VF_IRQ: u64 = 0x5005
+
+# A virtual function the host holds no capability for: enough to serve a
+# guest's park, never to map.
+fn a_vf() -> GuestVf
+    let memory: MappedMemory = match mmap_anon(4096)
+        Ok(m) => m
+        Err(_) => unreachable("a page maps")
+    let mac: [6]u8 = [0x52, 0x54, 0, 0x12, 0x34, 0x56]
+    let lease = VfLease { vf: 1, mac: mac, irq: VF_IRQ, regs: 0, regs_len: 0 }
+    GuestVf { lease: lease, memory: memory, entry: 0 }
+
+# The first offer of a park on a virtual function waits, so the host's wait
+# can hear the VF's interrupt; the second ends it.
+[[test]]
+fn test_a_guest_on_a_virtual_function_parks_until_its_interrupt() -> i32
+    let memory: GuestMemory = guest_memory()
+    var net: HostNet = HostNet.new(Some(a_vf()))
+    assert net.on_vf(), "a virtual function"
+    assert net.tier().eq("3g"), "its own tier"
+    let park = HySlot { op: OP_NET_PARK, fd: 0, gpa: 0, len: 5 }
+    match net.serve(@memory, 0, @park)
+        Pending(ms) =>
+            assert ms == 5, "at most the park's limit"
+        Answered | Unknown =>
+            assert false, "the first offer waits"
+    assert answer(net.serve(@memory, 0, @park)) == 0, "the second ends it"
+    0
+
+[[test]]
+fn test_the_hosts_wait_watches_the_virtual_functions_interrupt() -> i32
+    var net: HostNet = HostNet.new(Some(a_vf()))
+    var watch: Watch = Watch.new()
+    net.watch(@&watch)
+    assert not watch.add_irq(VF_IRQ + 1), "the VF's interrupt holds the watch's one"
+    var plain: HostNet = HostNet.new(None)
+    var nothing: Watch = Watch.new()
+    plain.watch(@&nothing)
+    assert nothing.add_irq(VF_IRQ), "no interrupt without a VF"
     0

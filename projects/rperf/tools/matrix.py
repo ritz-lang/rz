@@ -878,6 +878,18 @@ def run_harland_linux_vf(b: Bench, mode: str, client: int) -> list[dict]:
     return rig_run(mode, "host Linux → Harland", work, failed, f"client-{client}.log")
 
 
+# The tier 3g row's rig (harland's tools/test_lx_vf_boot.sh): the Linux
+# rperf in an Alpine container on a VF of its own.
+LX_VF_KEY = "harland-linux-vf-lx"
+LX_VF_BOOT = ROOT_DIR / "projects" / "harland" / "tools" / "test_lx_vf_boot.sh"
+
+
+def run_harland_linux_vf_lx(b: Bench, mode: str) -> list[dict]:
+    """host Linux → the container on its VF."""
+    work, failed = rig_logs(b, LX_VF_BOOT, "lx-vf-rig", "3g")
+    return rig_run(mode, "host Linux → lx guest", work, failed, f"client-{mode}.log")
+
+
 @dataclass(frozen=True)
 class Row:
     key: str
@@ -912,6 +924,9 @@ ROWS = (
     Row("harland-linux-vf-2", "Harland ↔ host Linux", "3",
         f"{VF_TOPOLOGY}: rperf with its own stack on VF 1, once VF 0's server has stopped",
         correctness_only=True, modes=("udp-rr",)),
+    Row(LX_VF_KEY, "host Linux ↔ lx guest", "3g",
+        f"{VF_TOPOLOGY}: the Linux rperf in `lx run --net vf alpine`, the stack in its guest kernel",
+        correctness_only=True),
     Row("bridge-harland-host", "Harland ↔ host Linux (tap bridge)", "1",
         "tap bridge with vhost, virtio-net + IOMMU, no slirp"),
     Row("bridge-harland-harland", "Harland ↔ Harland (tap bridge)", "1",
@@ -924,6 +939,18 @@ ROWS = (
         "host Linux to the remote Linux, the guest's path"),
 )
 ROW_BY_KEY = {r.key: r for r in ROWS}
+
+
+def row_accel(row: Row, accel: str, cpuinfo: str) -> str:
+    """The accelerator a row's guests ran on, for its result document: the
+    bench's, except where lx is in the guest. The VF row's rig
+    (test_lx_vf_boot.sh) always forces TCG: a VF's interrupt binds only to
+    an SVM vCPU, and TCG is the SVM that a VMX host has."""
+    if row.key == LX_VF_KEY:
+        return "tcg"
+    if row.lx_net is not None:
+        return lx_machine(accel, cpuinfo)[0]
+    return accel
 
 
 def _self():
@@ -962,6 +989,8 @@ def run_row(b: Bench, row: Row, modes: tuple[str, ...], peer=None) -> list[dict]
                     got = run_harland_linux_mq(b, mode, MQ_PORTS[row.key])
                 elif row.key in VF_CLIENTS:
                     got = run_harland_linux_vf(b, mode, VF_CLIENTS[row.key])
+                elif row.key == LX_VF_KEY:
+                    got = run_harland_linux_vf_lx(b, mode)
                 elif row.lx_net is not None:
                     assert shell is not None
                     got = run_native_lx(b, mode, shell)
@@ -1091,9 +1120,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         row = ROW_BY_KEY[key]
         started = _dt.datetime.now(_dt.timezone.utc)
         runs = run_row(b, row, tuple(m for m in modes if m in row.modes), peer)
-        virt_host = host
-        if row.lx_net is not None:
-            virt_host = dict(host, accel=lx_machine(accel, read_text("/proc/cpuinfo"))[0])
+        virt_host = dict(host, accel=row_accel(row, accel, read_text("/proc/cpuinfo")))
         topology = row.topology
         if row.key.startswith("internet-") and peer is not None:
             topology = f"{row.topology} ({peer_label(args.peer_name, args.peer_ssh)})"
