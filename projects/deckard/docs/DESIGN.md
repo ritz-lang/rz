@@ -698,7 +698,7 @@ id are the first work the milestone files when it starts.
 | DM3 working tree | #5190 | P2 confined paths #5199 and D1 line diff #5198; then index, refs, config, `add`/`status`/`commit`/`checkout`/`branch`/`tag`/`log`/`diff`, path-safety tests |
 | DM4 merging | #5191 | merge-base (incl. criss-cross); tree-level 3-way merge; line-level merge with diff3 conflict markers and index stages 1/2/3; `rebase` and `cherry-pick` |
 | DM5 remotes | #5192 | Shipped: pkt-line and protocol v2 (ls-refs, fetch negotiation, side-band-64k) as a sans-IO library; three transports, smart HTTP(S) on grab's client, SSH (`git-upload-pack`/`git-receive-pack` over projects/ssh, host keys checked against known_hosts) and `git://` (git daemon); `remote`/`clone`/`fetch`/`pull`/`push`; a fetched pack spooled to a file and verified (index-pack's checks) before any ref moves; git's credential protocol (ask on 401, store/erase, the helper list, URL-scoped helpers, nothing logged); every length on the wire capped (§4). The live Gitea SSH-clone and push checks were waived for their hermetic twins (a throwaway sshd, `git http-backend`, `git daemon`) |
-| DM6 Harland | #5193 | Deckard in Harland's `/bin`; TCP #5137, DNS #5116 and TLS wired through the same sans-IO core; `clone` on the guest matches a Linux checkout byte for byte |
+| DM6 Harland | #5193 | Shipped: Deckard in Harland's `/bin`; `clone`, `fetch` and `push` from the guest over HTTP(S) and SSH through the same sans-IO core, on netd's TCP; the remote dialled by host name (resolvd) and TLS verified against that name; HTTPS credentials from the URL, the built-in store or a helper; SSH host keys checked against known_hosts; symlinks in a checkout; shallow clone (`--depth`, `--shallow-since`, `--single-branch`) for a small guest; the whole monorepo cloned into the persistent `/home`, matching git's checkout path for path (§6). Acceptance is hermetic: a slice of the clone boots on every train (`test_deckard_boot.sh`, `test_deckard_ssh_boot.sh`), the whole monorepo after every merge (`test_deckard_monorepo_boot.sh`). Still open: one clone from the live Gitea on the guest, by hand, compared with a Linux clone |
 
 DM1's "done" is `hash-object`/`cat-file` matching real git and `git fsck`
 accepting a repository we wrote. DM2's is `git verify-pack` and `index-pack`
@@ -708,8 +708,8 @@ is the same merges producing the same trees or conflict set as git, and
 conflicted index stages git understands. DM5's is `clone` of this monorepo
 whose checkout matches git's byte for byte, over HTTPS and SSH; after every
 merge, `tools/monorepo_clone_check.sh` clones a localhost mirror of the commit
-with both and fails on any difference. DM6's is that
-clone on the guest.
+with both and fails on any difference. DM6's is that clone on the guest, which
+`projects/harland/tools/test_deckard_monorepo_boot.sh` checks the same way.
 
 ## 8. Out of scope
 

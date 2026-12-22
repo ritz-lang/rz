@@ -2541,6 +2541,69 @@ jobs:
           bash projects/deckard/tools/monorepo_clone_check.sh | tee "$RUNNER_TEMP/monorepo.log"
           grep -E '^(deckard|git) clone:|^monorepo_clone_check: (PASS|FAIL)' "$RUNNER_TEMP/monorepo.log" >> "$GITHUB_STEP_SUMMARY"
 
+  # deckard-monorepo's clone on a Harland guest: /bin/deckard clones a mirror
+  # of this commit into /home over verified HTTPS, and every path's bytes,
+  # type, mode and symlink target must be git's; then fsck and status. Its
+  # wall times and peak memory go to the summary. Beside builder-matrix, not
+  # in the train gate: the boot takes many minutes even under KVM. A slice of
+  # the same clone boots on every train (clone-fetch-deckard, above). The OS
+  # image is build-all's, unpacked as a boot shard does; it waits on the
+  # shards, so an image that does not boot fails there first.
+  deckard-monorepo-guest:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [build-all, boots]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python, toolchain and ritz0 dependencies
+        uses: ./.github/actions/setup
+        with:
+          clang-version: ${{ env.CLANG_VERSION }}
+
+      - name: Download build-all's build
+        uses: actions/download-artifact@v4
+        with:
+          name: rz-boot-handoff
+          path: ${{ runner.temp }}/rz-boot-handoff
+
+      - name: Unpack build-all's build
+        run: bash projects/ritz/scripts/boot-handoff.sh unpack "$RUNNER_TEMP/rz-boot-handoff"
+
+      - name: Install test tools (QEMU, OVMF for the monorepo-clone boot)
+        run: bash .github/scripts/install_boot_tools.sh
+        timeout-minutes: 10
+
+      - name: Install test tools (KVM access for the monorepo-clone boot)
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # ACCEL=kvm: a runner without KVM fails here at once. Under TCG the
+      # clone would outlast the job.
+      - name: Clone the whole monorepo with /bin/deckard on a Harland guest
+        run: |
+          set -o pipefail
+          mkdir -p projects/harland/build/boot-logs
+          KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 bash projects/harland/tools/test_deckard_monorepo_boot.sh | tee "$RUNNER_TEMP/monorepo-guest.log"
+          grep -E '^(memory|wall): |^PASS: /bin/deckard' "$RUNNER_TEMP/monorepo-guest.log" >> "$GITHUB_STEP_SUMMARY"
+        timeout-minutes: 60
+        env:
+          ACCEL: kvm
+          CLONE_TIMEOUT: '1800'
+
+      - name: Upload the monorepo-clone boot's logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: harland-deckard-monorepo-logs
+          path: projects/harland/build/boot-logs
+          if-no-files-found: ignore
+
   # AGAST #4315. The gate skips "Regression harness self-tests" and
   # "Differential corpus regression" when a change touches nothing in their
   # read sets (HARNESS and REGRESSION in projects/ritz/tools/ritz0_scope.py,
