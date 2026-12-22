@@ -450,7 +450,7 @@ a = p.parse_args()
 if a.shard_plan:
     print(json.dumps({"jobs": a.job, "shards": [{"jobs": [j], "seconds": 1} for j in a.job]}))
     sys.exit()
-if "/.trees/" in os.getcwd():
+if Path.cwd().is_relative_to(os.environ["T_TREES"]):  # the remote shard
     Path(os.environ["T_STARTED"]).touch()
     time.sleep(300)
 bad = os.environ["T_FAILS"]
@@ -495,8 +495,11 @@ exec bash -c "$1"
 def test_a_shard_gate_killed_mid_run_ends_in_the_reruns_verdict(
         tmp_path, host_down, fails, want):
     bin_, units, home = (tmp_path / d for d in ("bin", "units", "home"))
-    for d in (bin_, units, home):
-        d.mkdir()
+    # run-gate.sh's own layout: a gate's TMPDIR, so shard 0's worktree, is
+    # under a .trees too.
+    gates, tmpdir = tmp_path / "gates", tmp_path / "outer/.trees/ritz-gate-t.tmp"
+    for d in (bin_, units, home, tmpdir):
+        d.mkdir(parents=True)
     for name, text in (("systemd-run", SYSTEMD_RUN_STUB), ("systemctl", SYSTEMCTL_STUB),
                        ("fake-ssh", SSH_STUB)):
         (bin_ / name).write_text(text)
@@ -518,10 +521,11 @@ def test_a_shard_gate_killed_mid_run_ends_in_the_reruns_verdict(
     env = {k: v for k, v in os.environ.items() if not k.startswith(("RZ_", "RITZ"))}
     env.update(
         HOME=str(home), PATH=f"{bin_}:{env['PATH']}", RZ_SHARD_REPO=str(repo),
-        RZ_GATE_DIR=str(tmp_path / "gates"), RZ_HOST_ENV=str(tmp_path / "none"),
+        TMPDIR=str(tmpdir), RZ_GATE_DIR=str(gates), RZ_HOST_ENV=str(tmp_path / "none"),
         RZ_GATE_POLL="0.1", RZ_GATE_DSTATE_MAX="0", RZ_GATE_SHARD_MARGIN_S="0",
         RZ_TRAIN_SSH=str(bin_ / "fake-ssh"), RZ_TRAIN_SSH_RETRY="0",
-        T_UNITS=str(units), T_STARTED=str(started), T_DOWN=str(down), T_FAILS=fails)
+        T_UNITS=str(units), T_TREES=str(gates / ".trees"),
+        T_STARTED=str(started), T_DOWN=str(down), T_FAILS=fails)
     log = tmp_path / "gate.log"
     with log.open("wb") as f:
         gate_ = subprocess.Popen(
