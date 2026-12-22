@@ -148,7 +148,8 @@ class _HiddenUses(NameResolver):
 
     def _check_expr(self, expr: rast.Expr, scope: Scope):
         if isinstance(expr, rast.Ident) and not scope.contains(expr.name):
-            self._use(expr.name, expr.span)
+            # `sizeof(T)` and `T.make()` name the type parameter T.
+            self._check_type_name(expr.name, expr.span)
         elif (isinstance(expr, rast.Call) and isinstance(expr.func, rast.Ident)
               and expr.func.name != 'sizeof'
               and not scope.contains(expr.func.name)):

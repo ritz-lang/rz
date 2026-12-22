@@ -56,7 +56,7 @@ input.ritz
   │         a bare call to an async fn is refused (§16.2)
   ▼
 [pre-mono checks]  impls on unknown/built-in types (main), binder_check,
-  │                type_name_check, reachability — judged once per generic fn, used or not
+  │                name_check, type_name_check, reachability — judged once per generic fn, used or not
   ▼
 [monomorph] generic_infer fills in type args from call arguments;
   │         monomorph specialises generic fns/structs and (with
@@ -165,6 +165,7 @@ an entry here, and every entry names a module that exists (`--check`).
 |---|---|
 | `main_abi` | The program entry ABI (§5.7, AGAST #200): which shape `main` is, its three refusals, and the text of the adapter and span runtime (byte-identical to ritz0/main_abi.py). main.lower_main parses that text into the file's module before its fns are marked local. |
 | `main` | CLI, the pipeline above, import resolution and merging, duplicate fn/const detection. |
+| `body_names` | The names a fn's body uses that are not its locals, each with where it is and what it is used as, print placeholders included on request. `name_check` and `private_fn` read it. |
 | `private_fn` | main's keep_one_fn moves a private fn that must stay beside another file's fn of its name to `__priv_<file tag>_<name>`, renaming its file's calls with the locals' scopes (a local shadows a fn), so an imported generic's instance reaches its own file's fn (§15.2, #1858). `FnDef.written` keeps the symbol. |
 | `fn_cache` | Sig file per source: a snapshot of emitted IR plus what it depends on; the no-op rebuild fast path. |
 | `iface_text` | The interface text an import is parsed from (`<t>.rzi.ritz`), built from the tokens on a miss, byte-identical to ritz0's (module_interface.interface_text), and stored atomically; fn_cache's sig records imports by it, so a body-only edit of an import keeps the fast path (AGAST #2113). Its store key is `ritzlib.sha256`'s digest, the same one ritz0 writes. |
@@ -265,8 +266,9 @@ empty. A note that belongs to a move goes on that check's own entry.
 
 - `import_vis` — a plain `import` is private (§15.4, R54, #3891): a name
   that reaches the input only through another module's plain `import` is an
-  error at its use. main records each loaded module and import edge before
-  merging; `sema_walk` asks `vis_hidden` at each use in the input's own fns.
+  error at its use, as is one a `pub import t { x }` on the way leaves out.
+  main records each loaded module and import edge before merging;
+  `name_check` asks `vis_hidden` at each use in the input's own fns.
   Over the same tables, `vis_selective_check` refuses a name in the input's
   `import m { … }` that `m` doesn't define, at the name (§15.1, R54, #3467),
   once imports are resolved and before any later pass.
@@ -297,6 +299,12 @@ empty. A note that belongs to a move goes on that check's own entry.
   becomes `c"..."`, and a `/` / `%` records its wider slot (`Expr.slot_type`).
 
 - `must_use` — a discarded call to a `[[must_use]]` fn (§17.8).
+
+- `name_check` — each name the input writes is one it may use (§15.1), a
+  generic's body included whether or not the file instantiates it: a name an
+  import hides (`import_vis`), then, in a template, one that names nothing
+  (Sema's `call_check` says that of every other fn). Run by main after
+  `binder_check`, on the source.
 
 - `narrowing` — implicit narrowing in a typed let/var (§7.5). Its rule is also read
   mid-lowering (sizeof), from the emitter's own table of written types;
