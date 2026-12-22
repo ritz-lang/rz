@@ -105,6 +105,10 @@ pub struct PciDevice
     bar_is_io: [6]u8
     bar_is_64bit: [6]u8
 
+impl PciDevice
+    pub fn log(self: @PciDevice)
+        return
+
 var g_dev: PciDevice
 
 pub fn pci_find_virtio_nth(virtio_device_id: u16, n: i32) -> *PciDevice

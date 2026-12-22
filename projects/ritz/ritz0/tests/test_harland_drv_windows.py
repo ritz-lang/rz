@@ -34,6 +34,8 @@ KERNEL_SRC = RITZ_ROOT.parent / "harland" / "kernel" / "src"
 WINDOW = KERNEL_SRC / "drivers" / "virtio" / "window.ritz"
 COMMON = KERNEL_SRC / "drivers" / "virtio" / "common.ritz"
 MSIX = KERNEL_SRC / "drivers" / "msix.ritz"
+BLK = KERNEL_SRC / "drivers" / "virtio" / "blk.ritz"
+INPUT = KERNEL_SRC / "drivers" / "virtio" / "input.ritz"
 DRIVER = KERNEL_SRC / "syscall" / "runtime" / "driver.ritz"
 
 
@@ -156,9 +158,9 @@ fn main() -> i32
     let again: u64 = add(BAR, 16)
     if again == below or again == 0
         return 12
-    # 13: sixteen records fill the table; the seventeenth is refused
+    # 13: MAX_WINDOWS records fill the table; one more is refused
     var n: i32 = 7                  # live: common .. bare and isr, less below, plus again
-    while n < 16
+    while n < MAX_WINDOWS
         if add(BAR, 16) == 0
             return 13
         n = n + 1
@@ -193,6 +195,26 @@ def test_probe_records_every_window():
     # With the queue-address registers and the requester
     assert "vio_common_range(pci_dev)" in note and "pci_dev_sid(pci_dev)" in note
     assert "VIRTIO_PCI_CAP_COMMON_CFG" in _body(src, "vio_common_range")
+
+
+def _const(path, name):
+    m = re.search(rf"^(?:pub )?const {name}: \w+ = (\d+)", path.read_text(), re.M)
+    assert m, f"no const {name} in {path.name}"
+    return int(m.group(1))
+
+
+def test_the_table_holds_every_device_the_kernel_drives():
+    """Each virtio device records four windows (common, notify, ISR, device):
+    a GPU, a NIC and every input and block device must all fit, with the two
+    windows the drv-mmio-map boot test adds."""
+    devices = 2 + _const(INPUT, "MAX_INPUT_DEVICES") + _const(BLK, "MAX_BLK_DEVICES")
+    assert _const(WINDOW, "MAX_WINDOWS") >= 4 * devices + 2
+
+
+def test_a_full_table_is_an_error_naming_the_device():
+    none_arm = _body(COMMON.read_text(), "vio_note_window").split("None =>", 1)[1]
+    assert "[virtio] ERROR: window table full" in none_arm
+    assert "pci_dev.log()" in none_arm
 
 
 def test_queue_register_grant_needs_an_isolated_device():
