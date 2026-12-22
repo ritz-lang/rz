@@ -342,11 +342,16 @@ its modules on the same `-j` ceiling (`src/build_compile.ritz`), with each
 worker's output replayed in module order; under `--all` a package worker
 compiles one module at a time, so the sweep's `-j` stays the ceiling.
 
+`test` resolves the same count and hands it to every `build.py` run as
+`RITZ_BUILD_JOBS`, the package's `[test] needs` builds included. An exported
+`RITZ_BUILD_JOBS` outranks `-j` there. Under `test --all -j N` with N above 1
+each unit gets 1, exported or not.
+
 | rz                                 | runs                                                 |
 |------------------------------------|------------------------------------------------------|
 | `build <p> [-j N] [--release]`     | the native pipeline (`src/build_one.ritz`)           |
 | `build --all [-j N]`               | the native scheduler; each package through `build_one` |
-| `test <p>` / `test --all`          | native: discovery, per-file runs, Σ, known-failures; builds through `projects/ritz/build.py` (the R7 seam) |
+| `test <p> [-j N]` / `test --all`   | native: discovery, per-file runs, Σ, known-failures; builds through `projects/ritz/build.py` (the R7 seam) |
 | `test --all [-j N] [--jobs-file F]` | the sweep on `-j N` workers; with `--jobs-file`, the worker count is re-read from F (a decimal, at most once a second), so the gate can widen it as its other jobs exit |
 | `run <p> [--release] [-- ARGS]`    | the native pipeline, then exec the program it built  |
 | `clean <p>` / `clean --all`        | nothing: native (removes `projects/<id>/build`)      |

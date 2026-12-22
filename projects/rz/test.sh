@@ -255,6 +255,56 @@ for mode in check update; do
     fi
 done
 
+# --- every build.py run is told how many modules to compile at once ---------
+# A fake build.py logs `<verb> <package> <RITZ_BUILD_JOBS>`. One package's run
+# takes -j, else rz.toml's max_jobs, and an exported RITZ_BUILD_JOBS outranks
+# both; a unit of the sweep's pool compiles one module at a time.
+JOBSWS=$TMP/jobsws
+mkdir -p "$JOBSWS/projects/ritz" "$JOBSWS/projects/apkg/test" "$JOBSWS/projects/need" "$JOBSWS/tmp"
+cp "$BIN" "$JOBSWS/bin-rz"
+cat >"$JOBSWS/projects/ritz/build.py" <<'PY'
+#!/usr/bin/env python3
+"""Fake build.py: log the verb, the package and the job count it was given."""
+import json, os, sys
+
+argv = sys.argv
+with open(os.environ["JOBS_LOG"], "a") as f:
+    f.write(f"{argv[1]} {os.path.basename(argv[2])} {os.environ.get('RITZ_BUILD_JOBS')}\n")
+if "--unit-result" in argv:
+    with open(argv[argv.index("--unit-result") + 1], "w") as f:
+        f.write(json.dumps({"status": "pass", "passed": 1, "failed": 0,
+                            "skipped": 0, "wall_ms": 1}))
+PY
+printf '%s\n' '[package]' 'name = "apkg"' 'version = "0.1.0"' '[test]' 'needs = ["../need"]' \
+    >"$JOBSWS/projects/apkg/ritz.toml"
+printf '%s\n' '[package]' 'name = "need"' 'version = "0.1.0"' >"$JOBSWS/projects/need/ritz.toml"
+printf '%s\n' '[[test]]' 'fn t() -> i32' '    0' >"$JOBSWS/projects/apkg/test/test_one.ritz"
+printf '%s\n' '[workspace]' 'name = "jobsfixture"' 'version = "0.1.0"' \
+    'members = ["projects/*"]' '[build]' 'max_jobs = 3' >"$JOBSWS/rz.toml"
+# expect_jobs NAME EXPORTED WANT ARG...: `rz test ARG...` with RITZ_BUILD_JOBS
+# exported as EXPORTED ("" for unset) hands WANT to both builds and the file run.
+expect_jobs() {
+    local name=$1 exported=$2 want=$3 out rc got; shift 3
+    : >"$JOBSWS/log"
+    out=$(cd "$JOBSWS" && unset RITZ_BUILD_JOBS && { [ -z "$exported" ] || export RITZ_BUILD_JOBS=$exported; } \
+        && JOBS_LOG=$JOBSWS/log TMPDIR=$JOBSWS/tmp "$JOBSWS/bin-rz" test "$@" 2>&1 </dev/null); rc=$?
+    got=$(sort -u "$JOBSWS/log")
+    if [ $rc -eq 0 ] && [ "$got" = "$(printf '%s\n' "build apkg $want" "build need $want" "test apkg $want")" ]; then
+        echo "ok: test-build-jobs-$name"
+    else
+        echo "FAIL: test-build-jobs-$name: rc=$rc want $want each, got: $(tr '\n' ';' <<<"$got"): $out"
+        fails=$((fails+1))
+    fi
+}
+expect_jobs cli "" 5 apkg -j5
+expect_jobs config "" 3 apkg
+expect_jobs exported 2 2 apkg -j5
+expect_jobs pool "" 1 --all -j4
+expect_jobs pool-exported 2 1 --all -j4
+expect_jobs serial-sweep "" 1 --all -j1
+expect test-bad-jobs 2 '^rz: -j must be a positive integer$' \
+    -- env -C "$JOBSWS" "$JOBSWS/bin-rz" test apkg -j0
+
 # --- concurrent runs must not share one outcome file ------------------------
 # Every file run writes its verdict to $TMPDIR/rz-test/unit-result*.json, and
 # ci-local's parallel jobs share one TMPDIR. A fixed path let one `rz test`
