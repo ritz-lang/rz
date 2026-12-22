@@ -4,24 +4,31 @@
 # stream, a bound UDP handle for a guest datagram socket.
 #
 # The guest's vCPU is stopped while a call is answered, so no call waits
-# long: a Recv never waits, and a Wait gives up after WAIT_SLICE_MS and says
-# how much of its limit is left, for lxk to ask again. A Wait's payload is
+# long: a Send or Recv never waits, and a Wait gives up after WAIT_SLICE_MS
+# and says how much of its limit is left, for lxk to ask again. A Wait's payload is
 # the ids of the sockets it waits on, one byte each; the answer puts each
-# one's READY_* bits after them. Connect and Send wait
-# for netd, each within its own bound.
+# one's READY_* bits after them. Connect, and a datagram's Send, wait for
+# netd, each within its own bound.
 #
 # A socket has its handle from its first connect or send, or from a listen
 # or a datagram bind. Input a Wait found is kept per socket until the guest
 # reads it; for a listener, that is one connection, until the guest accepts
 # it.
+#
+# Datagram sockets bound to one port with SO_REUSEADDR share its handle. A
+# datagram read off it goes to the socket connected to its sender, else to
+# the unconnected socket bound last, as on Linux; one read on behalf of
+# another socket waits in that socket's inbox.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
+import lib.dgram { Inbox }
 import lib.netcall {
-    Answer, DnsRoute, Inet4, NetVerb, SockKind, StageHead, stage_answer, stage_load,
-    EAGAIN, EINVAL, EIO, EISCONN, ENETDOWN, ENOTCONN, ETIMEDOUT,
-    READY_ERR, READY_HUP, READY_IN, SOCK_CAP, STAGE_HEAD_BYTES, WAIT_NO_LIMIT,
+    Answer, DnsRoute, Inet4, NetVerb, SockKind, StageHead, stage_answer, stage_load, stage_store,
+    EADDRINUSE, EAGAIN, EINVAL, EIO, EISCONN, ENETDOWN, ENOTCONN, ETIMEDOUT,
+    READY_ERR, READY_HUP, READY_IN, READY_OUT, SOCK_CAP, STAGE_HEAD_BYTES, STAGE_REUSE,
+    WAIT_NO_LIMIT, WAIT_ROOM,
 }
 
 # One wait on netd lasts at most this long.
@@ -78,9 +85,14 @@ pub trait NetLink
     # Wake netd for the requests made so far, then wait at most `ms` for it
     # to answer (`writer`: or to take requests). False when netd is gone.
     fn wait(self: @&Self, ms: i64, writer: bool) -> bool
+    # Called when no socket waited on has input: move another stream's
+    # unread bytes out of their way. True when a request to netd was made.
+    fn unblock(self: @&Self) -> bool
     fn tcp_connect(self: @&Self, peer: Inet4) -> Step
     fn tcp_read(self: @&Self, handle: u32, out: [u8]) -> ReadOnce
+    # Done(n): n bytes taken, maybe none; tcp_writable says when to retry.
     fn tcp_write(self: @&Self, handle: u32, bytes: [u8]) -> Step
+    fn tcp_writable(self: @Self, handle: u32) -> bool
     fn tcp_shutdown(self: @&Self, handle: u32) -> Step
     fn tcp_release(self: @&Self, handle: u32)
     fn tcp_listen(self: @&Self, local: Inet4) -> Listening
@@ -124,12 +136,31 @@ enum ReadAhead
     Empty
     Held(Ahead)
 
+# Whose datagrams a datagram socket hears. Anyone first, so a zeroed
+# socket is unconnected.
+enum Hears
+    Anyone
+    Peer(Inet4)             # connected
+
+# Whether a bound port admits another socket.
+enum PortUse
+    Alone
+    Reused                  # by any that also asks
+
+# A datagram socket's own port. All zero is a port netd picked, or none.
+struct UdpPort
+    number: u16             # the port it was bound to, or 0
+    use: PortUse
+    order: i64              # later binds have higher ones
+
 struct HostSock
     state: HostState
     health: Health
     ahead: ReadAhead
     route: DnsRoute
     backlog: Option<Conn>
+    hears: Hears
+    port: UdpPort
 
 impl HostSock
     fn is_datagram(self: @HostSock) -> bool
@@ -152,10 +183,13 @@ struct WaitEnd
     left_ms: u64
 
 # Every guest socket's host state. All zero is a service with no socket
-# open, so /bin/linux keeps one in static memory: it is over 128 KiB.
+# open, so /bin/linux keeps one in static memory: it is over 256 KiB.
 pub struct NetService
     socks: [SOCK_CAP]HostSock
     pend: [PEND_ALL]u8
+    inbox: [SOCK_CAP]Inbox  # datagrams another socket on the port read
+    binds: i64              # datagram ports bound so far
+    handed: i64             # datagrams put in an inbox so far
     attached: bool
 
 fn fresh_sock() -> HostSock
@@ -165,6 +199,8 @@ fn fresh_sock() -> HostSock
         ahead: ReadAhead.Empty,
         route: DnsRoute { asked: Inet4.any(), routed: Inet4.any() },
         backlog: None,
+        hears: Hears.Anyone,
+        port: UdpPort { number: 0, use: PortUse.Alone, order: 0 },
     }
 
 # True once `link` is attached, waiting at most SERVICE_MS for netd's lease
@@ -206,6 +242,20 @@ fn connect<L: NetLink>(svc: @&NetService, link: @&L, id: i64, addr: Inet4) -> i6
         if not park(link, deadline, false)
             return ETIMEDOUT
 
+# Datagram socket `id` hears only `addr` from now on.
+fn connect_dgram(svc: @&NetService, id: i64, addr: Inet4) -> i64
+    match svc.socks[id].state
+        HostState.Fresh | HostState.Udp => svc.socks[id].hears = Hears.Peer(addr)
+        HostState.Tcp | HostState.Listener => return EINVAL
+    0
+
+# Give socket `id`, which has no handle yet, handle `h`; it stays connected.
+fn open_dgram(svc: @&NetService, id: i64, h: u32)
+    let hears: Hears = svc.socks[id].hears
+    svc.socks[id] = fresh_sock()
+    svc.socks[id].state = HostState.Udp(h)
+    svc.socks[id].hears = hears
+
 # A datagram socket's handle, bound on its first use.
 fn udp_handle<L: NetLink>(svc: @&NetService, link: @&L, id: i64, port: u16) -> Step
     match svc.socks[id].state
@@ -219,32 +269,29 @@ fn udp_handle<L: NetLink>(svc: @&NetService, link: @&L, id: i64, port: u16) -> S
     loop
         match link.udp_bind(port)
             Step.Done(h) =>
-                svc.socks[id] = fresh_sock()
-                svc.socks[id].state = HostState.Udp(h as u32)
+                open_dgram(svc, id, h as u32)
                 return Step.Done(h)
             Step.Later => pass
             Step.Failed(e) => return Step.Failed(e)
         if not park(link, deadline, false)
             return Step.Failed(ETIMEDOUT)
 
+# As much of `bytes` as netd has room for now, or EAGAIN for none.
 fn send_tcp<L: NetLink>(link: @&L, h: u32, bytes: [u8]) -> i64
     var sent: i64 = 0
-    let deadline: i64 = link.now_ms() + SEND_MS
     while sent < bytes.len
         match link.tcp_write(h, bytes[sent..bytes.len])
             Step.Done(n) =>
+                if n == 0
+                    break
                 sent += n
-                if n == 0 and not park(link, deadline, true)
-                    break
-            Step.Later =>
-                if not park(link, deadline, true)
-                    break
+            Step.Later => break
             Step.Failed(e) =>
-                if sent > 0
-                    return sent
-                return e
+                if sent == 0
+                    return e
+                break
     if sent == 0 and bytes.len > 0
-        return ETIMEDOUT
+        return EAGAIN
     kick(link)
     sent
 
@@ -298,6 +345,50 @@ fn take_ahead(svc: @&NetService, id: i64, ahead: Ahead, out: [u8]) -> Got
         HostState.Listener(_) => pass
     Got { n: n, from: ahead.from }
 
+# The socket a datagram from `from` on handle `h` is for: the one connected
+# to its sender, else the unconnected one bound last. None when every
+# socket on the port is connected elsewhere.
+fn owner_of(svc: @&NetService, h: u32, from: Inet4) -> Option<i64>
+    var open: Option<i64> = None
+    var newest: i64 = -1
+    for id in 0..SOCK_CAP
+        let sock = @svc.socks[id]
+        let here: bool = match sock.state
+            HostState.Udp(at) => at == h
+            HostState.Fresh | HostState.Tcp | HostState.Listener => false
+        if not here
+            continue
+        match sock.hears
+            Peer(peer) =>
+                if peer.eq(sock.route.source_of(from))
+                    return Some(id)
+            Anyone =>
+                if sock.port.order > newest
+                    newest = sock.port.order
+                    open = Some(id)
+    open
+
+# Datagram socket `id`'s next datagram, into `out`. `out` holds a whole
+# one: it may be another socket's, which gets it in its inbox.
+fn next_dgram<L: NetLink>(svc: @&NetService, link: @&L, id: i64, h: u32, out: [u8]) -> ReadOnce
+    match svc.inbox[id].take(out)
+        Some(t) => return ReadOnce.Got(Got { n: t.copied, from: t.from })
+        None => pass
+    loop
+        let got: Got = match link.udp_recv(h, out)
+            ReadOnce.Got(g) => g
+            ReadOnce.Nothing => return ReadOnce.Nothing
+            ReadOnce.Failed(e) => return ReadOnce.Failed(e)
+        match owner_of(svc, h, got.from)
+            Some(owner) =>
+                let from: Inet4 = svc.socks[owner].route.source_of(got.from)
+                if owner == id
+                    return ReadOnce.Got(Got { n: got.n, from: from })
+                # A full inbox drops it, as a full receive buffer does.
+                if svc.inbox[owner].put(from, out[0..got.n])
+                    svc.handed += 1
+            None => pass
+
 # One look at the socket's input, into `out`.
 fn read_once<L: NetLink>(svc: @&NetService, link: @&L, id: i64, out: [u8]) -> ReadOnce
     match svc.socks[id].state
@@ -313,9 +404,11 @@ fn read_once<L: NetLink>(svc: @&NetService, link: @&L, id: i64, out: [u8]) -> Re
                 ReadOnce.Nothing => pass
             got
         HostState.Udp(h) =>
-            match link.udp_recv(h, out)
+            let whole: [u8] = pend_of(svc, id)
+            match next_dgram(svc, link, id, h, whole)
                 ReadOnce.Got(g) =>
-                    ReadOnce.Got(Got { n: g.n, from: svc.socks[id].route.source_of(g.from) })
+                    let ahead: Ahead = Ahead { at: 0, len: g.n, from: g.from }
+                    ReadOnce.Got(take_ahead(svc, id, ahead, out))
                 ReadOnce.Nothing => ReadOnce.Nothing
                 ReadOnce.Failed(e) => ReadOnce.Failed(e)
 
@@ -338,7 +431,7 @@ fn recv<L: NetLink>(svc: @&NetService, link: @&L, id: i64, out: [u8]) -> ReadOnc
     read_once(svc, link, id, out)
 
 fn ready_bits(svc: @&NetService, id: i64) -> i64
-    if svc.socks[id].holds_input()
+    if svc.socks[id].holds_input() or svc.inbox[id].ready()
         return READY_IN
     match svc.socks[id].health
         Health.Ended => READY_IN | READY_HUP
@@ -369,21 +462,45 @@ fn read_ahead<L: NetLink>(svc: @&NetService, link: @&L, id: i64)
         ReadOnce.Failed(e) => svc.socks[id].health = Health.Failed(e)
         ReadOnce.Nothing => pass
 
-# Each listed socket's READY_* bits into `bits`, in order: how many have
-# any. An id out of range reads READY_ERR.
-fn ready_of(svc: @&NetService, ids: [u8], bits: [u8]) -> i64
+# One entry of a Wait's payload.
+struct Wanted
+    id: i64
+    room: bool              # room to send, not input
+
+fn wanted_of(entry: u8) -> Wanted
+    Wanted { id: (entry & ~WAIT_ROOM) as i64, room: (entry & WAIT_ROOM) != 0 }
+
+# True when any entry of a Wait's payload waits for room to send.
+pub fn wants_room(entries: [u8]) -> bool
+    for e in entries
+        if wanted_of(e).room
+            return true
+    false
+
+# READY_OUT when a send on the socket would not wait. Only a stream netd
+# has no room for makes one wait.
+fn room_bits<L: NetLink>(svc: @&NetService, link: @&L, id: i64) -> i64
+    match svc.socks[id].state
+        HostState.Tcp(h) => if link.tcp_writable(h) then READY_OUT else 0
+        HostState.Fresh | HostState.Udp | HostState.Listener => READY_OUT
+
+# Each entry's READY_* bits into `bits`, in order: how many have any. An id
+# out of range reads READY_ERR.
+fn ready_of<L: NetLink>(svc: @&NetService, link: @&L, entries: [u8], bits: [u8]) -> i64
     var ready: i64 = 0
-    for i in 0..ids.len
-        let id: i64 = ids[i] as i64
-        let b: i64 = if id < SOCK_CAP then ready_bits(svc, id) else READY_ERR
+    for i in 0..entries.len
+        let want: Wanted = wanted_of(entries[i])
+        var b: i64 = READY_ERR
+        if want.id < SOCK_CAP
+            b = if want.room then room_bits(svc, link, want.id) else ready_bits(svc, want.id)
         bits[i] = b as u8
         if b != 0
             ready += 1
     ready
 
-fn any_open(svc: @&NetService, ids: [u8]) -> bool
-    for i in 0..ids.len
-        let id: i64 = ids[i] as i64
+fn any_open(svc: @&NetService, entries: [u8]) -> bool
+    for e in entries
+        let id: i64 = wanted_of(e).id
         if id < SOCK_CAP
             match svc.socks[id].state
                 HostState.Fresh => pass
@@ -392,27 +509,31 @@ fn any_open(svc: @&NetService, ids: [u8]) -> bool
                 HostState.Listener(_) => return true
     false
 
-# Read ahead on the listed sockets until one has input or WAIT_SLICE_MS,
+# Read ahead on the listed sockets until one is ready or WAIT_SLICE_MS,
 # or `limit` milliseconds, pass. `bits` gets each one's READY_* bits;
 # `ready` is how many have any.
 fn wait<L: NetLink>(svc: @&NetService, link: @&L, ids: [u8], bits: [u8], limit: u64) -> WaitEnd
     let span: i64 = if limit > (WAIT_SLICE_MS as u64) then WAIT_SLICE_MS else limit as i64
     let start: i64 = link.now_ms()
     let deadline: i64 = start + span
+    let handed: i64 = svc.handed
     loop
-        if ready_of(svc, ids, bits) > 0
+        for e in ids
+            let want: Wanted = wanted_of(e)
+            if want.id < SOCK_CAP and not want.room
+                read_ahead(svc, link, want.id)
+        if ready_of(svc, link, ids, bits) > 0
             break
         if not any_open(svc, ids)
             if not link.wait(span, false)
                 pass                # nothing to read either way
             break
-        for i in 0..ids.len
-            let id: i64 = ids[i] as i64
-            if id < SOCK_CAP
-                read_ahead(svc, link, id)
-        if ready_of(svc, ids, bits) == 0 and not park(link, deadline, false)
+        if link.unblock()
+            kick(link)
+        # Once this call yields, another socket's can take what it was handed.
+        if svc.handed != handed or not park(link, deadline, wants_room(ids))
             break
-    let ready: i64 = ready_of(svc, ids, bits)
+    let ready: i64 = ready_of(svc, link, ids, bits)
     if ready != 0
         return WaitEnd { ready: ready, left_ms: 0 }
     if limit == WAIT_NO_LIMIT
@@ -420,6 +541,39 @@ fn wait<L: NetLink>(svc: @&NetService, link: @&L, ids: [u8], bits: [u8], limit: 
     let spent: i64 = link.now_ms() - start
     let left: u64 = if spent < 0 or (spent as u64) >= limit then 0 else limit - (spent as u64)
     WaitEnd { ready: 0, left_ms: left }
+
+# A staged Wait left unanswered while the guest runs on: when it was asked,
+# and the limit it asked for.
+pub struct PostedWait
+    since: i64
+    limit: u64
+
+# One look for the Wait staged in `stage`, waiting at most `spin` ms. True
+# when it is answered: a socket is ready, its limit passed, or WAIT_SLICE_MS
+# passed, with the milliseconds of its limit left in the stage.
+pub fn look_wait<L: NetLink>(
+    svc: @&NetService, link: @&L, stage: [u8], asked: @PostedWait, spin: u64
+) -> bool
+    var head: StageHead = match stage_load(stage)
+        Some(h) => h
+        None => return true
+    head.arg = if asked.limit < spin then asked.limit else spin
+    if not stage_store(stage, head)
+        return true
+    let ready: i64 = net_serve(svc, link, stage)
+    let gone: i64 = link.now_ms() - asked.since
+    let spent: u64 = if gone < 0 then 0 else gone as u64
+    let over: bool = asked.limit != WAIT_NO_LIMIT and spent >= asked.limit
+    if ready == 0 and not over and spent < WAIT_SLICE_MS as u64
+        return false
+    var answered: StageHead = match stage_load(stage)
+        Some(h) => h
+        None => return true
+    let left: u64 = if over then 0 else asked.limit - spent
+    answered.arg = if asked.limit == WAIT_NO_LIMIT then WAIT_NO_LIMIT else left
+    if not stage_store(stage, answered)
+        pass                    # it held this record a moment ago
+    true
 
 fn shutdown<L: NetLink>(svc: @&NetService, link: @&L, id: i64) -> i64
     let h: u32 = match svc.socks[id].state
@@ -490,17 +644,61 @@ fn accept<L: NetLink>(svc: @&NetService, link: @&L, id: i64, into: i64) -> Resul
     kick(link)
     Ok(conn.peer)
 
-# Bind datagram socket `id`'s handle to `local`'s port.
-fn bind<L: NetLink>(svc: @&NetService, link: @&L, id: i64, local: Inet4) -> i64
+# A bound datagram port: its handle, and whether it admits another socket.
+struct Holder
+    handle: u32
+    use: PortUse
+
+# Who has port `number` in this guest, or None.
+fn holder_of(svc: @&NetService, number: u16) -> Option<Holder>
+    if number == 0
+        return None
+    for id in 0..SOCK_CAP
+        let port: UdpPort = svc.socks[id].port
+        if port.number != number
+            continue
+        match svc.socks[id].state
+            HostState.Udp(h) => return Some(Holder { handle: h, use: port.use })
+            HostState.Fresh | HostState.Tcp | HostState.Listener => pass
+    None
+
+fn is_reused(use: PortUse) -> bool
+    match use
+        PortUse.Reused => true
+        PortUse.Alone => false
+
+# Bind datagram socket `id`'s handle to `local`'s port, or share the handle
+# of the socket there when both ask to.
+fn bind<L: NetLink>(svc: @&NetService, link: @&L, id: i64, local: Inet4, use: PortUse) -> i64
     match svc.socks[id].state
         HostState.Fresh => pass
         HostState.Tcp(_) => return EINVAL
         HostState.Udp(_) => return EINVAL
         HostState.Listener(_) => return EINVAL
-    match udp_handle(svc, link, id, local.port)
-        Step.Done(_) => 0
-        Step.Later => ETIMEDOUT
-        Step.Failed(e) => e
+    match holder_of(svc, local.port)
+        Some(held) =>
+            if not is_reused(use) or not is_reused(held.use)
+                return EADDRINUSE
+            open_dgram(svc, id, held.handle)
+        None =>
+            match udp_handle(svc, link, id, local.port)
+                Step.Done(_) => pass
+                Step.Later => return ETIMEDOUT
+                Step.Failed(e) => return e
+    svc.binds += 1
+    svc.socks[id].port = UdpPort { number: local.port, use: use, order: svc.binds }
+    0
+
+# How many datagram sockets have handle `h`.
+fn sharers(svc: @&NetService, h: u32) -> i64
+    var n: i64 = 0
+    for id in 0..SOCK_CAP
+        match svc.socks[id].state
+            HostState.Udp(at) =>
+                if at == h
+                    n += 1
+            HostState.Fresh | HostState.Tcp | HostState.Listener => pass
+    n
 
 # Release socket `id`'s handle; the id has no host state after.
 pub fn net_close<L: NetLink>(svc: @&NetService, link: @&L, id: i64)
@@ -519,13 +717,14 @@ pub fn net_close<L: NetLink>(svc: @&NetService, link: @&L, id: i64)
             kick(link)
         HostState.Udp(h) =>
             let deadline: i64 = link.now_ms() + CLOSE_MS
-            loop
+            while sharers(svc, h) == 1
                 match link.udp_close(h)
                     Step.Done(_) => break
                     Step.Failed(_) => break
                     Step.Later => pass
                 if not park(link, deadline, false)
                     break
+    svc.inbox[id] = Inbox.empty()
     svc.socks[id] = fresh_sock()
 
 # Release every handle the guest left open, and the link.
@@ -548,7 +747,10 @@ pub fn net_serve<L: NetLink>(svc: @&NetService, link: @&L, stage: [u8]) -> i64
     let data: [u8] = stage[STAGE_HEAD_BYTES..stage.len]
     var answer: Answer = Answer { result: 0, from: head.addr, data_len: 0, left_ms: None }
     match head.verb
-        NetVerb.Connect => answer.result = connect(svc, link, id, head.addr)
+        NetVerb.Connect =>
+            match head.kind
+                SockKind.Stream => answer.result = connect(svc, link, id, head.addr)
+                SockKind.Dgram => answer.result = connect_dgram(svc, id, head.addr)
         NetVerb.Send =>
             if head.data_len < 0 or head.data_len > data.len
                 answer.result = EINVAL
@@ -584,7 +786,10 @@ pub fn net_serve<L: NetLink>(svc: @&NetService, link: @&L, stage: [u8]) -> i64
                 Err(e) => answer.result = e
         NetVerb.Bind =>
             match head.kind
-                SockKind.Dgram => answer.result = bind(svc, link, id, head.addr)
+                SockKind.Dgram =>
+                    let shared: bool = (head.flags & STAGE_REUSE) != 0
+                    let use: PortUse = if shared then PortUse.Reused else PortUse.Alone
+                    answer.result = bind(svc, link, id, head.addr, use)
                 SockKind.Stream => answer.result = EINVAL
     if not stage_answer(stage, answer)
         return EIO

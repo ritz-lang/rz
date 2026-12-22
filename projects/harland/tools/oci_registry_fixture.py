@@ -10,10 +10,15 @@ user network shows the guest as 10.0.2.2:PORT.
 
   oci_registry_fixture.py fetch NAME
       print the cached path of transcript NAME, downloading it on a miss
-  oci_registry_fixture.py serve --port PORT --log FILE --transcript PATH
-                                [--repo NAME:TAG] [--lifetime S]
+  oci_registry_fixture.py fetch-image NAME:TAG@sha256:HEX
+      fill the same cache with the amd64 image Docker Hub holds under that
+      digest: its index, manifest, config and layers, each checked
+  oci_registry_fixture.py serve --port PORT --log FILE [--transcript PATH]
+                                [--repo NAME:TAG] [--image NAME:TAG@sha256:HEX]
+                                [--lifetime S]
       each --transcript is served as the --repo in the same place (default
-      library/alpine:3.20 for the first), so one registry holds several
+      library/alpine:3.20 for the first), and each --image from the cache
+      fetch-image filled, so one registry holds several
 
 `serve` prints `ready` once it listens. Every request is logged to FILE as
 `GET <path> <status> <bytes>`. Exit 3 when PORT is taken or the transcript
@@ -23,6 +28,7 @@ cannot be had, 1 on any other failure.
 import argparse
 import hashlib
 import http.server
+import json
 import os
 import pathlib
 import sys
@@ -69,6 +75,88 @@ def fetch(name):
     tmp.write_bytes(body)
     tmp.replace(path)
     return path
+
+
+def split_image(ref):
+    """(name, tag, digest) of NAME:TAG@sha256:HEX."""
+    named, _, digest = ref.partition("@")
+    name, _, tag = named.rpartition(":")
+    if not name or not tag or not digest.startswith("sha256:"):
+        raise SystemExit("%s: not NAME:TAG@sha256:HEX" % ref)
+    return name, tag, digest
+
+
+def blob_path(digest):
+    return cache_root() / "sha256" / digest.partition(":")[2]
+
+
+def cached_blob(digest):
+    """The cached bytes whose sha256 is `digest`, or None."""
+    path = blob_path(digest)
+    if not path.is_file():
+        return None
+    body = path.read_bytes()
+    return body if "sha256:" + hashlib.sha256(body).hexdigest() == digest else None
+
+
+class DockerHub:
+    """Anonymous, digest-checked reads of one Docker Hub repository."""
+
+    def __init__(self, name):
+        self.name = name
+        self.token = None
+
+    def blob(self, kind, digest):
+        """The bytes of `digest`, a `manifests` or `blobs` path, from the
+        cache or else from Docker Hub into it."""
+        body = cached_blob(digest)
+        if body is not None:
+            return body
+        if self.token is None:
+            auth = ("https://auth.docker.io/token?service=registry.docker.io"
+                    "&scope=repository:%s:pull" % self.name)
+            with urllib.request.urlopen(auth, timeout=60) as resp:
+                self.token = json.load(resp)["token"]
+        req = urllib.request.Request("https://registry-1.docker.io/v2/%s/%s/%s" % (self.name, kind, digest))
+        # Unredirected: a layer's storage host refuses a second credential.
+        req.add_unredirected_header("Authorization", "Bearer " + self.token)
+        req.add_header("Accept", ", ".join(INDEX_TYPES + MANIFEST_TYPES))
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            body = resp.read()
+        if "sha256:" + hashlib.sha256(body).hexdigest() != digest:
+            raise SystemExit("%s: the download is not %s" % (self.name, digest))
+        path = blob_path(digest)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".part")
+        tmp.write_bytes(body)
+        tmp.replace(path)
+        return body
+
+
+def image_docs(digest, read):
+    """What a pull of the amd64 image under `digest` asks for, as catalog
+    gives it. `read(kind, digest)` returns a document's bytes."""
+    top = read("manifests", digest)
+    doc = json.loads(top)
+    docs = {digest: (doc["mediaType"], top)}
+    if doc["mediaType"] in INDEX_TYPES:
+        amd64 = [m["digest"] for m in doc["manifests"]
+                 if m.get("platform", {}).get("architecture") == "amd64"]
+        if not amd64:
+            raise SystemExit("%s: no amd64 image" % digest)
+        body = read("manifests", amd64[0])
+        doc = json.loads(body)
+        docs[amd64[0]] = (doc["mediaType"], body)
+    for part in [doc["config"], *doc["layers"]]:
+        docs[part["digest"]] = ("application/octet-stream", read("blobs", part["digest"]))
+    return docs
+
+
+def from_cache(_kind, digest):
+    body = cached_blob(digest)
+    if body is None:
+        raise SystemExit("%s is not cached: run fetch-image" % digest)
+    return body
 
 
 def responses(data):
@@ -170,7 +258,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def serve(args):
-    names = args.repo or ["library/alpine:3.20"]
+    names = args.repo or (["library/alpine:3.20"] if args.transcript else [])
     if len(names) != len(args.transcript):
         print("give one --repo for each --transcript", file=sys.stderr)
         return 1
@@ -184,6 +272,12 @@ def serve(args):
         docs, top = catalog(data)
         name, _, tag = repo.rpartition(":")
         repos[name] = (docs, top, tag)
+    for ref in args.image:
+        name, tag, digest = split_image(ref)
+        repos[name] = (image_docs(digest, from_cache), digest, tag)
+    if not repos:
+        print("nothing to serve", file=sys.stderr)
+        return 1
     try:
         server = Registry(args.port, repos, args.log)
     except OSError as e:
@@ -201,11 +295,14 @@ def main():
     sub = parser.add_subparsers(dest="cmd", required=True)
     f = sub.add_parser("fetch")
     f.add_argument("name")
+    i = sub.add_parser("fetch-image")
+    i.add_argument("image")
     s = sub.add_parser("serve")
     s.add_argument("--port", type=int, required=True)
     s.add_argument("--log", required=True)
-    s.add_argument("--transcript", required=True, action="append")
+    s.add_argument("--transcript", action="append", default=[])
     s.add_argument("--repo", action="append")
+    s.add_argument("--image", action="append", default=[])
     s.add_argument("--lifetime", type=int, default=3600)
     args = parser.parse_args()
     if args.cmd == "fetch":
@@ -213,6 +310,14 @@ def main():
             print(fetch(args.name))
         except (OSError, SystemExit) as e:
             print("fetch: %s" % e, file=sys.stderr)
+            return EXIT_SETUP
+        return 0
+    if args.cmd == "fetch-image":
+        try:
+            name, _, digest = split_image(args.image)
+            image_docs(digest, DockerHub(name).blob)
+        except (OSError, SystemExit) as e:
+            print("fetch-image: %s" % e, file=sys.stderr)
             return EXIT_SETUP
         return 0
     return serve(args)

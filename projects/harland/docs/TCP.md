@@ -111,6 +111,7 @@ Requests, app to service:
 | `APP_ACCEPT` | 9 | Take the next completed connection of a listener; the reply is `EV_ACCEPTED`, whose handle and addr are the stream and the peer. |
 | `APP_SHUTDOWN` | 10 | Half-close: no more app bytes, emit FIN; the reply is `EV_CLOSED` when the send side and the peer's are done. |
 | `APP_KEEPALIVE` | 11 | Turn keepalive on or off for a stream handle; the payload is `AppKeepalive`. No reply on success; `EV_ERROR` `-22` for a malformed payload, `-9` for an unknown handle. |
+| `APP_HOLD` | 16 | Where a stream's unread bytes wait; `port` says which. `APP_HOLD_KEEP` (1): netd takes the handle's unread `EV_STREAM` and `EV_EOF` events back off the ring, rewrites each to `EV_VOID`, and posts no more for it. `APP_HOLD_DELIVER` (0): it posts them again, in order. No reply on success; when netd cannot take the events back it sets the first one's status to `-16` (`EBUSY`) and leaves them. |
 
 `APP_KEEPALIVE`'s payload is `APP_KEEPALIVE_BYTES` (12) little-endian
 bytes, `net_abi.app.AppKeepalive`:
@@ -134,6 +135,21 @@ Events, service to app:
 | `EV_ACCEPTED` | 23 | A stream from a listener; handle, peer addr and port. |
 | `EV_WRITABLE` | 24 | The peer advertised window reopened; the app may write again. |
 | `EV_EOF` | 25 | The peer's FIN was received and acknowledged, after every byte before it was posted in order. |
+| `EV_VOID` | 29 | An event `APP_HOLD` took back. Skip it. |
+
+The event ring is one queue for every handle, so a stream its app does not
+read would stop the events behind it. `libnet` queues what it can beside the
+ring; when a stream's event has sat at the head for `UNREAD_STALL_MS` (20 ms)
+while the app waits on another handle, it sends `APP_HOLD_KEEP`, and
+`APP_HOLD_DELIVER` once that stream is read again. The bytes stay in netd's
+hold meanwhile, inside the receive window, so a slow reader slows its own peer
+and nobody else.
+
+The request ring is one queue too. An `APP_WRITE` netd cannot place would stay
+at its head, so an app sends no more than netd has room for: the region's send
+limits (`RING2_NET.md`) say, for each stream, the total number of bytes its app
+may have written since it opened. netd raises a stream's limit as its send
+buffer drains.
 
 A failure is `EV_ERROR` with a negative status, the same `Errno` numbers
 `RING2_NET.md` uses elsewhere:

@@ -4,11 +4,11 @@ import ritzlib.strview { StrView }
 
 import lib.netcall {
     Inet4, NetVerb, SockKind, StageHead, stage_load, stage_store,
-    EAGAIN, EINVAL, EISCONN, ENOTCONN, ETIMEDOUT, READY_HUP, READY_IN, STAGE_BYTES, STAGE_HEAD_BYTES,
-    WAIT_NO_LIMIT,
+    EADDRINUSE, EAGAIN, EINVAL, EISCONN, ENOTCONN, ETIMEDOUT, READY_HUP, READY_IN, READY_OUT, WAIT_ROOM, STAGE_BYTES, STAGE_HEAD_BYTES,
+    STAGE_REUSE, WAIT_NO_LIMIT,
 }
 import lib.netsvc {
-    Got, Incoming, Listening, NetLink, NetService, ReadOnce, Step, WAIT_SLICE_MS, net_close,
+    Got, Incoming, Listening, NetLink, NetService, PostedWait, ReadOnce, Step, WAIT_SLICE_MS, look_wait, wants_room, net_close,
     net_close_all, net_serve,
 }
 
@@ -19,6 +19,8 @@ const FAKE_CAP: i64 = 64
 struct FakeLink
     clock: i64
     waits: i64
+    kicks: i64                      # waits of no time: netd woken
+    stalled: bool                   # another stream's bytes stand in the way
     attached: bool
     connects_later: bool            # tcp_connect never completes
     released: i64
@@ -31,10 +33,12 @@ struct FakeLink
     empty_dgram: bool               # an empty datagram waits
     sent_to: Inet4
     sent_len: i64
+    room: i64                       # bytes tcp_write still takes
     listened: Inet4                 # the address tcp_listen was asked for
     incoming: Option<Inet4>         # a connection waiting for tcp_accept
     accepts: i64
     udp_port: u16                   # the port udp_bind was asked for
+    udp_binds: i64
 
 impl NetLink for FakeLink
     fn attach(self: @&FakeLink, wait_ms: i64) -> bool
@@ -50,7 +54,14 @@ impl NetLink for FakeLink
     fn wait(self: @&FakeLink, ms: i64, writer: bool) -> bool
         self.clock += ms
         self.waits += 1
+        if ms == 0
+            self.kicks += 1
         true
+
+    fn unblock(self: @&FakeLink) -> bool
+        let was: bool = self.stalled
+        self.stalled = false
+        was
 
     fn tcp_connect(self: @&FakeLink, peer: Inet4) -> Step
         if self.connects_later
@@ -71,8 +82,13 @@ impl NetLink for FakeLink
         ReadOnce.Got(Got { n: n, from: Inet4.any() })
 
     fn tcp_write(self: @&FakeLink, handle: u32, bytes: [u8]) -> Step
-        self.sent_len += bytes.len
-        Step.Done(bytes.len)
+        let n: i64 = if bytes.len < self.room then bytes.len else self.room
+        self.sent_len += n
+        self.room -= n
+        Step.Done(n)
+
+    fn tcp_writable(self: @FakeLink, handle: u32) -> bool
+        self.room > 0
 
     fn tcp_shutdown(self: @&FakeLink, handle: u32) -> Step
         Step.Done(0)
@@ -95,6 +111,7 @@ impl NetLink for FakeLink
 
     fn udp_bind(self: @&FakeLink, port: u16) -> Step
         self.udp_port = port
+        self.udp_binds += 1
         Step.Done(9)
 
     fn udp_send(self: @&FakeLink, handle: u32, bytes: [u8], to: Inet4) -> Step
@@ -125,6 +142,8 @@ fn fake() -> FakeLink
     FakeLink {
         clock: 0,
         waits: 0,
+        kicks: 0,
+        stalled: false,
         attached: false,
         connects_later: false,
         released: 0,
@@ -137,10 +156,12 @@ fn fake() -> FakeLink
         empty_dgram: false,
         sent_to: Inet4.any(),
         sent_len: 0,
+        room: 1 << 20,
         listened: Inet4.any(),
         incoming: None,
         accepts: 0,
         udp_port: 0,
+        udp_binds: 0,
     }
 
 fn web() -> Inet4
@@ -452,4 +473,222 @@ fn test_net_serve_bind_binds_a_datagram_port() -> i32
     assert r.addr.eq(client()), "from its sender"
     let again: StageHead = serve(@&svc, @&link, @stage, NetVerb.Bind, 2, SockKind.Dgram, 0, here)
     assert again.result == EINVAL, "bound once"
+    0
+
+const PORT: Inet4 = Inet4 { ip: [0, 0, 0, 0], port: 5201 }
+
+# Bind datagram socket `id` to PORT with SO_REUSEADDR's flag: the result.
+[[test_helper]]
+fn bind_reusing(svc: @&NetService, link: @&FakeLink, id: i64) -> i64
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    var head: StageHead = StageHead.ask(NetVerb.Bind, id, SockKind.Dgram)
+    head.addr = PORT
+    head.flags = STAGE_REUSE
+    assert stage_store(@stage, head), "fits"
+    net_serve(svc, link, @stage)
+
+# A datagram of `n` bytes from `from` reaches netd.
+fn arrive(link: @&FakeLink, from: Inet4, n: i64)
+    link.dgram_len = n
+    link.dgram_from = from
+
+# Sockets 1 and 2 on PORT, 1 connected to client(): iperf3 -s's shape,
+# where each stream's socket gives up its port to the next listener.
+[[test_helper]]
+fn share_port(svc: @&NetService, link: @&FakeLink, stage: [u8])
+    assert bind_reusing(svc, link, 1) == 0, "the first bind"
+    let c: StageHead = serve(svc, link, stage, NetVerb.Connect, 1, SockKind.Dgram, 0, client())
+    assert c.result == 0, "a datagram socket connects"
+    assert bind_reusing(svc, link, 2) == 0, "the second bind"
+    assert link.udp_binds == 1, "one port on netd"
+
+[[test]]
+fn test_a_shared_port_gives_each_datagram_to_the_socket_connected_to_its_sender() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    share_port(@&svc, @&link, @stage)
+    arrive(@&link, client(), 40)
+    let other: StageHead = serve(@&svc, @&link, @stage, NetVerb.Recv, 2, SockKind.Dgram, 1, PORT)
+    assert other.result == EAGAIN, "not the listener's"
+    let own: StageHead = serve(@&svc, @&link, @stage, NetVerb.Recv, 1, SockKind.Dgram, 64, PORT)
+    assert own.result == 40, "whole, whoever read it off netd"
+    assert own.addr.eq(client()), "from its sender"
+    arrive(@&link, web(), 7)
+    let wrong: StageHead = serve(@&svc, @&link, @stage, NetVerb.Recv, 1, SockKind.Dgram, 64, PORT)
+    assert wrong.result == EAGAIN, "not the connected socket's"
+    let new: StageHead = serve(@&svc, @&link, @stage, NetVerb.Recv, 2, SockKind.Dgram, 64, PORT)
+    assert new.result == 7 and new.addr.eq(web()), "a stranger's goes to the listener"
+    0
+
+[[test]]
+fn test_a_wait_ends_when_its_read_fills_another_sockets_inbox() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    share_port(@&svc, @&link, @stage)
+    arrive(@&link, client(), 40)
+    let start: i64 = link.clock
+    let w: StageHead = serve(@&svc, @&link, @stage, NetVerb.Wait, 2, SockKind.Dgram, WAIT_NO_LIMIT, PORT)
+    assert w.result == 0 and w.arg == WAIT_NO_LIMIT, "nothing of its own: wait again"
+    assert link.clock == start, "at once, so the other socket's call can run"
+    let r: StageHead = serve(@&svc, @&link, @stage, NetVerb.Wait, 1, SockKind.Dgram, WAIT_NO_LIMIT, PORT)
+    assert r.result == 1, "which has input"
+    0
+
+[[test]]
+fn test_a_shared_port_closes_with_its_last_socket() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    share_port(@&svc, @&link, @stage)
+    arrive(@&link, client(), 40)
+    let _r: StageHead = serve(@&svc, @&link, @stage, NetVerb.Recv, 2, SockKind.Dgram, 64, PORT)
+    net_close(@&svc, @&link, 1)
+    assert link.released == 0, "socket 2 still has it"
+    let reused: StageHead = serve(@&svc, @&link, @stage, NetVerb.Recv, 1, SockKind.Dgram, 64, PORT)
+    assert reused.result == ENOTCONN, "the id keeps nothing of the old socket"
+    net_close(@&svc, @&link, 2)
+    assert link.released == 1, "the last one releases it"
+    0
+
+[[test]]
+fn test_a_port_is_shared_only_when_both_sockets_ask() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    assert bind_reusing(@&svc, @&link, 1) == 0, "the first bind"
+    let plain: StageHead = serve(@&svc, @&link, @stage, NetVerb.Bind, 2, SockKind.Dgram, 0, PORT)
+    assert plain.result == EADDRINUSE, "the second does not ask"
+    net_close(@&svc, @&link, 1)
+    let alone: StageHead = serve(@&svc, @&link, @stage, NetVerb.Bind, 2, SockKind.Dgram, 0, PORT)
+    assert alone.result == 0, "free once closed"
+    assert bind_reusing(@&svc, @&link, 1) == EADDRINUSE, "the first did not ask"
+    0
+
+[[test]]
+fn test_a_connected_datagram_socket_hears_only_its_peer() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    let c: StageHead = serve(@&svc, @&link, @stage, NetVerb.Connect, 4, SockKind.Dgram, 0, client())
+    assert c.result == 0, "connected before it has a port"
+    let b: StageHead = serve(@&svc, @&link, @stage, NetVerb.Bind, 4, SockKind.Dgram, 0, PORT)
+    assert b.result == 0, "bound"
+    arrive(@&link, web(), 5)
+    let none: StageHead = serve(@&svc, @&link, @stage, NetVerb.Recv, 4, SockKind.Dgram, 64, PORT)
+    assert none.result == EAGAIN, "a stranger's datagram is dropped"
+    arrive(@&link, client(), 6)
+    let got: StageHead = serve(@&svc, @&link, @stage, NetVerb.Recv, 4, SockKind.Dgram, 64, PORT)
+    assert got.result == 6, "its peer's is not"
+    0
+
+[[test]]
+fn test_a_wait_that_finds_nothing_asks_netd_to_clear_the_way() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    let _c: StageHead = serve(@&svc, @&link, @stage, NetVerb.Connect, 1, SockKind.Stream, 0, web())
+    link.stalled = true
+    let before: i64 = link.kicks
+    let w: StageHead = serve(@&svc, @&link, @stage, NetVerb.Wait, 1, SockKind.Stream, 0, Inet4.any())
+    assert w.result == 0, "nothing yet"
+    assert not link.stalled, "asked"
+    assert link.kicks == before + 1, "and netd is woken for it, even by a wait of no time"
+    0
+
+[[test]]
+fn test_a_posted_wait_is_answered_by_input_or_its_limit_or_a_slice() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    let staged: [u8] = @stage
+    let _c: StageHead = serve(@&svc, @&link, staged, NetVerb.Connect, 1, SockKind.Stream, 0, web())
+    var ask: StageHead = StageHead.ask(NetVerb.Wait, 1, SockKind.Stream)
+    ask.arg = 5000
+    ask.data_len = 1
+    assert stage_store(staged, ask), "fits"
+    staged[STAGE_HEAD_BYTES] = 1
+    let start: i64 = link.clock
+    let long: PostedWait = PostedWait { since: start, limit: 5000 }
+    assert not look_wait(@&svc, @&link, staged, @long, 0), "nothing yet"
+    assert link.clock == start, "a look takes no time"
+    link.clock = start + WAIT_SLICE_MS
+    assert look_wait(@&svc, @&link, staged, @long, 0), "a slice has passed"
+    match stage_load(staged)
+        Some(h) =>
+            assert h.arg == (5000 - WAIT_SLICE_MS) as u64, "the rest of the limit"
+        None =>
+            assert false, "a record"
+    let short: PostedWait = PostedWait { since: link.clock - 300, limit: 300 }
+    assert stage_store(staged, ask), "fits"
+    assert look_wait(@&svc, @&link, staged, @short, 0), "its limit has passed"
+    let open: PostedWait = PostedWait { since: link.clock, limit: WAIT_NO_LIMIT }
+    assert stage_store(staged, ask), "fits"
+    assert not look_wait(@&svc, @&link, staged, @open, 0), "still nothing"
+    link.stream_len = 1
+    assert look_wait(@&svc, @&link, staged, @open, 0), "input answers it"
+    0
+
+# A stream connected as socket 1 whose peer reads nothing more.
+fn blocked_stream(svc: @&NetService, link: @&FakeLink, stage: [u8])
+    let _c: StageHead = serve(svc, link, stage, NetVerb.Connect, 1, SockKind.Stream, 0, web())
+    link.room = 0
+
+# Post a Wait on `entries` with no time to wait, and its count of ready ones.
+fn ready_now(svc: @&NetService, link: @&FakeLink, stage: [u8], entries: [u8]) -> i64
+    var ask: StageHead = StageHead.ask(NetVerb.Wait, 1, SockKind.Stream)
+    ask.data_len = entries.len
+    if not stage_store(stage, ask)
+        return -1
+    stage[STAGE_HEAD_BYTES..STAGE_HEAD_BYTES + entries.len].copy_from(entries)
+    net_serve(svc, link, stage)
+
+[[test]]
+fn test_a_send_netd_has_no_room_for_never_waits() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    blocked_stream(@&svc, @&link, @stage)
+    let start: i64 = link.clock
+    var head: StageHead = StageHead.ask(NetVerb.Send, 1, SockKind.Stream)
+    head.data_len = 100
+    assert stage_store(@stage, head), "fits"
+    assert net_serve(@&svc, @&link, @stage) == EAGAIN, "no room"
+    link.room = 40
+    assert stage_store(@stage, head), "fits"
+    assert net_serve(@&svc, @&link, @stage) == 40, "what there is room for"
+    assert link.clock == start, "the guest was never held"
+    0
+
+[[test]]
+fn test_a_wait_for_room_ends_when_the_stream_takes_more() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    let room: [1]u8 = [1 | WAIT_ROOM]
+    blocked_stream(@&svc, @&link, @stage)
+    assert wants_room(@room), "for room"
+    assert ready_now(@&svc, @&link, @stage, @room) == 0, "none yet"
+    link.stream_len = 1
+    assert ready_now(@&svc, @&link, @stage, @room) == 0, "input is not room"
+    link.room = 1
+    assert ready_now(@&svc, @&link, @stage, @room) == 1, "there is"
+    assert stage[STAGE_HEAD_BYTES + 1] == READY_OUT as u8, "to send"
+    0
+
+[[test]]
+fn test_a_wait_for_input_and_room_reports_both() -> i32
+    var svc: NetService = NetService {}
+    var link: FakeLink = fake()
+    var stage: [STAGE_BYTES]u8 = [0; STAGE_BYTES]
+    let both: [2]u8 = [1 | WAIT_ROOM, 1]
+    let input: [1]u8 = [1]
+    assert not wants_room(@input), "input alone"
+    blocked_stream(@&svc, @&link, @stage)
+    link.room = 1
+    link.stream_len = 1
+    assert ready_now(@&svc, @&link, @stage, @both) == 2, "room does not hide the input"
+    assert stage[STAGE_HEAD_BYTES + 2] == READY_OUT as u8, "the first entry"
+    assert stage[STAGE_HEAD_BYTES + 3] == READY_IN as u8, "the second"
     0

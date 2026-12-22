@@ -12,8 +12,10 @@ import ritzlib.os.env { env_get }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.strview { StrView }
+import ritzlib.timer { now_millis }
 
 import libvm.hyring { HySlot }
+import libvm.machine { RING_COUNT }
 import libvm.serve { ExitHandler, Served, WAIT_SLICE_CAP_MS, refusal }
 import libvm.window { GuestMemory }
 
@@ -21,11 +23,14 @@ import lib.layout {
     EFAULT, EXCHANGE_GPA, NET_MAP_GPA, NET_STATE_BYTES, NET_STATE_GPA,
 }
 import lib.netcall {
-    EISCONN, ENETDOWN, EOPNOTSUPP, OP_NET, OP_NET_CLOSE, OP_NET_MAP, OP_NET_PARK, STAGE_BYTES,
+    EISCONN, ENETDOWN, EOPNOTSUPP, NET_PARK_ROOM, NetVerb, OP_NET, OP_NET_CLOSE, OP_NET_MAP,
+    OP_NET_PARK, STAGE_BYTES, StageHead, stage_load,
 }
 import lib.netlink { BridgeError, HarlandLink, lease_dns_server, link_mtu }
 import lib.netmap { MapRecord, MAP_RECORD_BYTES, map_record_store }
-import lib.netsvc { NetService, attach_service, net_close, net_close_all, net_serve }
+import lib.netsvc {
+    NetService, PostedWait, attach_service, look_wait, net_close, net_close_all, net_serve,
+}
 
 # How long an island waits for netd to make it a bridge port: an attach
 # and one answer, slow only under an emulated CPU.
@@ -43,16 +48,30 @@ var g_link: HarlandLink
 pub fn join_bridge() -> Result<Ipv4Addr, BridgeError>
     g_link.join_lx0(BRIDGE_WAIT_MS)
 
+# What a ring slot's Wait has had so far.
+enum SlotWait
+    Unseen
+    Asked(PostedWait)
+
 # Serves one guest's socket requests from this process's netd attachment.
 pub struct HostNet
     # The guest's exchange is mapped (OP_NET_MAP): lxk owns its rings, and
     # the host's link only parks on it.
     mapped: bool
+    waits: [RING_COUNT]SlotWait
+
+# The Wait staged in `stage`, or None for any other call.
+fn staged_wait(stage: [u8]) -> Option<StageHead>
+    let head: StageHead = stage_load(stage)?
+    match head.verb
+        NetVerb.Wait => Some(head)
+        NetVerb.Connect | NetVerb.Send | NetVerb.Recv | NetVerb.Shutdown => None
+        NetVerb.Listen | NetVerb.Accept | NetVerb.Bind => None
 
 impl HostNet
     # A guest whose sockets are still on the ring.
     pub fn new() -> HostNet
-        HostNet { mapped: false }
+        HostNet { mapped: false, waits: [SlotWait.Unseen; RING_COUNT] }
 
     # Which way the guest's sockets went: "2g" over the mapped exchange,
     # else "1g".
@@ -63,13 +82,29 @@ impl HostNet
     pub fn close(self: @HostNet)
         net_close_all(@&g_net, @&g_link)
 
-    # Answer the socket call staged at `gpa`, in the stage.
-    fn call(self: @HostNet, memory: @GuestMemory, gpa: u64) -> i64
+    # Answer the socket call staged at `gpa`, in the stage. A Wait netd has
+    # no answer for stays posted in slot `index`, so the guest's other tasks
+    # run on.
+    fn call(self: @&HostNet, memory: @GuestMemory, index: i64, gpa: u64) -> Served
         if self.mapped
-            return EOPNOTSUPP
-        match memory.window.within(gpa, STAGE_BYTES)
-            Some(stage) => net_serve(@&g_net, @&g_link, stage)
-            None => EFAULT
+            return Served.Answered(EOPNOTSUPP)
+        let stage: Span<u8> = match memory.window.within(gpa, STAGE_BYTES)
+            Some(s) => s
+            None => return Served.Answered(EFAULT)
+        match staged_wait(stage)
+            Some(head) => self.look(index, stage, head)
+            None => Served.Answered(net_serve(@&g_net, @&g_link, stage))
+
+    # One look for the Wait `head`, staged in `stage` from slot `index`.
+    fn look(self: @&HostNet, index: i64, stage: [u8], head: StageHead) -> Served
+        let asked: PostedWait = match self.waits[index]
+            Asked(w) => w
+            Unseen => PostedWait { since: now_millis(), limit: head.arg }
+        self.waits[index] = SlotWait.Asked(asked)
+        if not look_wait(@&g_net, @&g_link, stage, @asked, 0)
+            return Served.Pending
+        self.waits[index] = SlotWait.Unseen
+        Served.Answered(0)
 
     # Map netd's exchange and fresh pages for lxk's socket state into the
     # guest, and leave the MapRecord; the guest's calls go to netd directly
@@ -102,19 +137,19 @@ impl HostNet
         self.mapped = true
         Ok(())
 
-    # Sleep until netd posts to the mapped exchange, or `limit` milliseconds
-    # pass.
-    fn park(self: @HostNet, limit: u64)
+    # Sleep until netd posts to the mapped exchange (`room`: or takes
+    # requests), or `limit` milliseconds pass.
+    fn park(self: @HostNet, limit: u64, room: bool)
         let cap: u64 = WAIT_SLICE_CAP_MS as u64
         let ms: i64 = if limit > cap then cap as i64 else limit as i64
         if self.mapped
-            if not g_link.wait(ms, false)
+            if not g_link.wait(ms, room)
                 pass                        # netd is gone: the guest's next call says so
 
 impl ExitHandler for HostNet
-    fn serve(self: @&HostNet, memory: @GuestMemory, slot: @HySlot) -> Served
+    fn serve(self: @&HostNet, memory: @GuestMemory, index: i64, slot: @HySlot) -> Served
         match slot.op
-            OP_NET => Served.Answered(self.call(memory, slot.gpa))
+            OP_NET => self.call(memory, index, slot.gpa)
             OP_NET_CLOSE =>
                 # Over the mapped exchange lxk is the request ring's one
                 # producer and closes its own sockets: the host's close
@@ -127,6 +162,9 @@ impl ExitHandler for HostNet
                     Ok(_) => Served.Answered(0)
                     Err(errno) => Served.Answered(errno)
             OP_NET_PARK =>
-                self.park(slot.len)
+                self.park(slot.len, slot.fd == NET_PARK_ROOM)
                 Served.Answered(0)
             _ => Served.Unknown
+
+    fn wait(self: @&HostNet, ms: i64) -> bool
+        g_link.wait(ms, true)
