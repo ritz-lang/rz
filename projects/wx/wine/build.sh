@@ -5,7 +5,7 @@
 #   build.sh WX_SYSCALLS [WORK_DIR]
 #
 # WX_SYSCALLS is the built wx-syscalls tool. In WORK_DIR (default
-# ../build/wine): src/ is the fork (prepare.sh), obj/ the build tree, and
+# ../build/wine): src/ is the fork (projects/rosetta), obj/ the build tree, and
 # x86_64-windows/ the result, with a MANIFEST naming the fork commit, the
 # compiler and every file's sha256. RZ_WINE_JOBS sets make's job count.
 #
@@ -13,7 +13,8 @@
 # toolchain gives the same bytes wherever WORK_DIR is.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-. "$here/pin.sh"
+rosetta="$here/../../rosetta"
+. "$rosetta/pin.sh"
 [ $# -eq 1 ] || [ $# -eq 2 ] || { echo "usage: build.sh WX_SYSCALLS [WORK_DIR]" >&2; exit 2; }
 tool="$(realpath "$1")"
 work="${2:-$here/../build/wine}"
@@ -25,7 +26,7 @@ done
 
 mkdir -p "$work"
 work="$(cd "$work" && pwd)"
-"$here/prepare.sh" "$work/src" "$tool"
+"$rosetta/prepare.sh" "$work/src" "$tool" "$here/syscalls.tsv"
 
 # The timestamps in PE headers and type libraries.
 SOURCE_DATE_EPOCH="$(git -C "$work/src" show -s --format=%ct "$WINE_COMMIT")"

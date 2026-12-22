@@ -1,7 +1,8 @@
-# The Wine fork
+# Wine's DLLs for ntk
 
-ntk runs Wine's Windows-side DLLs. This directory makes them: a pinned Wine
-release, our patches, and the syscall numbers ntk answers to.
+ntk runs Wine's Windows-side DLLs. This directory builds them from our Wine
+fork, [`projects/rosetta`](../../rosetta/README.md), and holds the syscall
+numbers ntk answers to.
 
 ```bash
 ./rz build wx
@@ -17,11 +18,8 @@ repository, such as a local clone.
 
 | File | What |
 |---|---|
-| `pin.sh` | the Wine release, and the commit the fork must come out as |
-| `patches/` | our changes, applied in order with `git am` |
 | `syscalls.tsv` | the syscall table, the one source of every number |
-| `prepare.sh` | upstream + patches + numbers = the fork, refused unless it is `FORK_COMMIT` |
-| `build.sh` | the fork's PE files, then `check_thunks.py` on them |
+| `build.sh` | makes the fork with rosetta's `prepare.sh`, builds its PE files, then `check_thunks.py` on them |
 | `check_thunks.py` | disassembles `ntdll.dll` and `win32u.dll`: each thunk is Windows' own, with the table's number |
 
 ## The syscall table
@@ -48,19 +46,15 @@ moved.
   before any code in it runs. Calls to a DLL's Unix side go through it and not
   through a syscall.
 
-The fork's Unix side is neither built nor able to run: its tables assume
-numbers without gaps, and nothing in it answers a real `syscall`.
+## Changing the table
 
-## Changing the pin
-
-For another Windows version, run `import` on an unpatched checkout of
-`WINE_COMMIT` with that CSV column's name. For another Wine release, set
-`WINE_TAG` and `WINE_COMMIT` first and rebase `patches/`.
+For another Windows version, run `import` on an unpatched checkout of rosetta's
+`WINE_COMMIT` with that CSV column's name.
 
 ```bash
 wx-syscalls import windows-syscalls/x64/csv "Windows 10 (22H2)" WINE_DIR projects/wx/wine/syscalls.tsv
 wx-syscalls ritz projects/wx/wine/syscalls.tsv projects/wx/lib
 ```
 
-Then run `build.sh`. It stops and prints the fork's new commit: put it in
-`pin.sh` as `FORK_COMMIT` and run it again.
+The table's numbers are part of the fork, so its commit changes too: see
+rosetta's README, "Changing the pin".

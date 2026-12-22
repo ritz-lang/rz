@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
 # Make the Wine fork's source tree: the pinned upstream commit, patches/, and
-# our syscall numbers, as commits whose ids are the same on every host.
+# the syscall table's numbers, as commits whose ids are the same on every host.
 #
-#   prepare.sh SRC_DIR WX_SYSCALLS
+#   prepare.sh SRC_DIR WX_SYSCALLS TABLE
 #
 # SRC_DIR is created, or reset if an earlier run made it. WX_SYSCALLS is the
-# built wx-syscalls tool. RZ_WINE_URL names another repository to fetch the
-# pinned commit from, such as a local clone. Fails unless the result is
-# pin.sh's FORK_COMMIT.
+# built wx-syscalls tool and TABLE the syscalls.tsv it numbers the fork from.
+# RZ_WINE_URL names another repository to fetch the pinned commit from, such as
+# a local clone. Fails unless the result is pin.sh's FORK_COMMIT.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$here/pin.sh"
-[ $# -eq 2 ] || { echo "usage: prepare.sh SRC_DIR WX_SYSCALLS" >&2; exit 2; }
+[ $# -eq 3 ] || { echo "usage: prepare.sh SRC_DIR WX_SYSCALLS TABLE" >&2; exit 2; }
 src="$1"
 tool="$2"
+table="$3"
 marker=rz-wine-fork     # in .git: this tree is ours to reset
 
 if [ -e "$src" ] && [ ! -e "$src/.git/$marker" ]; then
@@ -38,7 +39,7 @@ fork checkout -q -f --detach "$WINE_COMMIT"
 fork clean -qfdx
 fork am -q --committer-date-is-author-date "$here"/patches/*.patch
 
-"$tool" wine "$here/syscalls.tsv" "$src"
+"$tool" wine "$table" "$src"
 date="$(fork show -s --format=%aI HEAD)"
 GIT_AUTHOR_DATE="$date" GIT_COMMITTER_DATE="$date" \
     fork commit -q -a -m "ntdll, win32u: Number the syscalls as rz's syscall table does."
