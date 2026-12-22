@@ -1,0 +1,376 @@
+# test/test_ui_scroll.ritz - `scroll`: a viewport onto a longer child. The
+# wheel, the page keys and a moving focus scroll it, its offset stays in its
+# range, and nothing of the child draws, takes the pointer or damages the
+# surface outside the viewport.
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import imaging.image { Image }
+import iris.core.color { Color }
+import iris.core.geom { Point, Rect, Size }
+import iris.core.paint { Damage }
+import iris.core.pixels { PixelBuffer, PixelRect, RGBA_BYTES }
+import iris.core.text { AngeloFace }
+import iris.core.theme { Theme }
+import iris.ui.app { App, Effect }
+import iris.ui.key { Key }
+import iris.ui.node { Role }
+import iris.ui.scrolls { ScrollRange }
+import iris.ui.testui { TEST_HEIGHT, TEST_WIDTH, TestUi, paint_test_canvases }
+import iris.ui.ui { ContentSize, Ui, UiNode }
+
+import support.golden { face, matches_golden }
+import support.scrolled {
+    COLUMN_W, HEADER_H, Msg, PICTURE, PICTURE_H, PORT_H, ROW_H, Screen, Scrolled, row_name,
+    scrolled
+}
+
+# Ten rows in a viewport of two and a half: 400 of content, 300 of it hidden.
+const ROWS: i64 = 10
+const HIDDEN: f32 = 300.0
+
+type Shown = TestUi<Scrolled, Msg>
+
+fn showing(screen: Screen) -> Shown
+    var ui: Shown = TestUi.new(scrolled(screen, ROWS))
+    let _first: Damage = ui.render()
+    ui
+
+# The scroll named `name`. Fails the calling test when there is none.
+[[test_helper]]
+fn port_named(ui: @Shown, name: StrView) -> UiNode
+    match ui.find(Role.Scroll, name)
+        Some(n) => n
+        None =>
+            assert false, "the scroll is on show"
+            UiNode { index: 0 }
+
+# How far the scroll named `name` is scrolled, in logical pixels.
+[[test_helper]]
+fn offset_of(ui: @Shown, name: StrView) -> f32
+    match ui.ui().scroll_range(port_named(ui, name))
+        Some(range) => range.offset
+        None =>
+            assert false, "a scroll has a range"
+            -1.0
+
+# Where row `i` is on the surface.
+[[test_helper]]
+fn row_box(ui: @Shown, i: i64) -> Rect
+    match ui.find(Role.Button, row_name(i).as_view())
+        Some(n) => ui.ui().bounds(n)
+        None =>
+            assert false, "the row is in the tree"
+            Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+
+# The viewport of the List screen, in pixels.
+fn list_port() -> PixelRect
+    let top: i64 = HEADER_H as i64
+    PixelRect.new(0, top, TEST_WIDTH as i64, top + PORT_H as i64)
+
+[[test]]
+fn test_scroll_offset_stops_at_both_ends() -> i32
+    var ui: Shown = showing(Screen.List)
+    let port: UiNode = port_named(@ui, "list")
+    match ui.ui().scroll_range(port)
+        Some(range) =>
+            assert range.offset == 0.0, "it starts at its start"
+            assert range.most == HIDDEN, "it can go as far as what is hidden"
+        None =>
+            assert false, "a scroll has a range"
+    assert ui.ui().scroll_range(UiNode { index: 0 }).is_none(), "the column is no scroll"
+    ui.wheel_on(port, -1)
+    assert offset_of(@ui, "list") == 0.0, "not past its start"
+    ui.wheel_on(port, 1)
+    let notch: f32 = offset_of(@ui, "list")
+    assert notch > 0.0 and notch < HIDDEN, "part of the way"
+    assert row_box(@ui, 0).y == HEADER_H - notch, "the rows moved by as much"
+    ui.wheel_on(port, 100)
+    assert offset_of(@ui, "list") == HIDDEN, "not past its end"
+    assert row_box(@ui, 9).y + ROW_H == HEADER_H + PORT_H, "the last row ends the viewport"
+    ui.wheel_on(port, -100)
+    assert offset_of(@ui, "list") == 0.0, "and back"
+    0
+
+[[test]]
+fn test_scroll_wheel_off_it_scrolls_nothing() -> i32
+    var ui: Shown = showing(Screen.List)
+    ui.wheel(10.0, HEADER_H - 1.0, 1)
+    ui.wheel(10.0, HEADER_H + PORT_H + 1.0, 1)
+    assert offset_of(@ui, "list") == 0.0, "over the header, and over a row's box below the viewport"
+    0
+
+[[test]]
+fn test_scroll_wheel_over_a_nested_scroll_moves_only_the_inner_one() -> i32
+    var ui: Shown = showing(Screen.Nested)
+    ui.wheel(10.0, HEADER_H + 10.0, 1)
+    assert offset_of(@ui, "list") > 0.0, "the inner one"
+    assert offset_of(@ui, "outer") == 0.0, "not the one around it"
+    ui.wheel(10.0, HEADER_H + 10.0, 100)
+    ui.wheel(10.0, HEADER_H + 10.0, 1)
+    assert offset_of(@ui, "outer") == 0.0, "nor once the inner one is at its end"
+    ui.wheel(10.0, HEADER_H + PORT_H + 10.0, 1)
+    assert offset_of(@ui, "outer") > 0.0, "beside the inner one, the outer"
+    assert offset_of(@ui, "list") == HIDDEN, "and only it"
+    0
+
+[[test]]
+fn test_scroll_with_nothing_hidden_leaves_the_wheel_to_the_one_around_it() -> i32
+    var ui: Shown = showing(Screen.Nested)
+    let _ = ui.ui_send(Msg.Rows(2))
+    ui.wheel(10.0, HEADER_H + 10.0, 1)
+    assert offset_of(@ui, "outer") > 0.0, "the inner one shows both its rows"
+    0
+
+[[test]]
+fn test_scroll_tab_to_a_hidden_child_brings_it_into_view() -> i32
+    var ui: Shown = showing(Screen.List)
+    let _ = ui.press(Key.Tab)
+    let _ = ui.press(Key.Tab)
+    assert offset_of(@ui, "list") == 0.0, "the second row already shows"
+    let _ = ui.press(Key.Tab)
+    assert offset_of(@ui, "list") == 3.0 * ROW_H - PORT_H, "the least that shows all of the third"
+    let _ = ui.press(Key.BackTab)
+    let _ = ui.press(Key.BackTab)
+    assert offset_of(@ui, "list") == 0.0, "back up to the first row's top"
+    let _ = ui.press(Key.BackTab)
+    assert offset_of(@ui, "list") == HIDDEN, "round to the last"
+    0
+
+[[test]]
+fn test_scroll_tab_reveals_through_every_scroll_around_the_child() -> i32
+    var ui: Shown = showing(Screen.Nested)
+    ui.wheel(10.0, HEADER_H + PORT_H + 10.0, 100)
+    assert row_box(@ui, 0).y < 0.0, "the inner scroll is scrolled out of the outer"
+    for _ in 0..3
+        let _ = ui.press(Key.Tab)
+    let third: Rect = row_box(@ui, 2)
+    assert third.y >= HEADER_H and third.y + ROW_H <= HEADER_H + PORT_H, "the third row shows"
+    0
+
+[[test]]
+fn test_scroll_shows_the_child_focus_starts_on() -> i32
+    var app: Scrolled = scrolled(Screen.List, ROWS)
+    app.focus_row = Some(5)
+    let ui: Shown = TestUi.new(app)
+    assert offset_of(@ui, "list") == 6.0 * ROW_H - PORT_H, "the sixth row ends the viewport"
+    0
+
+[[test]]
+fn test_scroll_page_keys_scroll_the_one_focus_is_in() -> i32
+    var ui: Shown = showing(Screen.List)
+    let _ = ui.press(Key.End)
+    assert offset_of(@ui, "list") == 0.0, "no focus, no scroll"
+    let _ = ui.press(Key.Tab)
+    let _ = ui.press(Key.PageDown)
+    let page: f32 = offset_of(@ui, "list")
+    assert page > PORT_H / 2.0 and page < PORT_H, "a page, less what stays on show"
+    let _ = ui.press(Key.End)
+    assert offset_of(@ui, "list") == HIDDEN
+    let _ = ui.press(Key.PageDown)
+    assert offset_of(@ui, "list") == HIDDEN, "no further"
+    let _ = ui.press(Key.PageUp)
+    assert offset_of(@ui, "list") == HIDDEN - page
+    let _ = ui.press(Key.Home)
+    assert offset_of(@ui, "list") == 0.0
+    0
+
+[[test]]
+fn test_scroll_leaves_a_page_key_to_a_handler_nearer_the_focus() -> i32
+    var app: Scrolled = scrolled(Screen.List, ROWS)
+    app.keeps_page_up = true
+    var ui: Shown = TestUi.new(app)
+    let _ = ui.press(Key.Tab)
+    let _ = ui.press(Key.End)
+    let _ = ui.press(Key.PageUp)
+    assert ui.app().paged == 1, "the handler inside the scroll took it"
+    assert offset_of(@ui, "list") == HIDDEN, "so the scroll did not"
+    0
+
+[[test]]
+fn test_scroll_damage_stays_in_the_viewport() -> i32
+    var ui: Shown = showing(Screen.List)
+    ui.wheel_on(port_named(@ui, "list"), 1)
+    let d: Damage = ui.render()
+    assert not d.is_empty(), "the rows moved"
+    assert d.bounds().union(@list_port()).eq(@list_port()), "nothing outside the viewport"
+    ui.wheel_on(port_named(@ui, "list"), -100)
+    let _back: Damage = ui.render()
+    ui.wheel_on(port_named(@ui, "list"), -1)
+    assert ui.render().is_empty(), "a turn that moves nothing repaints nothing"
+    0
+
+[[test]]
+fn test_scroll_focus_ring_is_cut_to_the_viewport() -> i32
+    var ui: Shown = showing(Screen.List)
+    let _ = ui.press(Key.Tab)
+    let _ring: Damage = ui.render()
+    ui.wheel_on(port_named(@ui, "list"), 1)
+    let d: Damage = ui.render()
+    assert d.bounds().union(@list_port()).eq(@list_port()), "the ring left through the top"
+    0
+
+[[test]]
+fn test_scroll_clicks_only_what_shows() -> i32
+    var ui: Shown = showing(Screen.List)
+    let below: f32 = HEADER_H + PORT_H + 2.0
+    assert row_box(@ui, 2).contains(Point { x: 10.0, y: below }), "the third row runs on below"
+    let _ = ui.tap(10.0, below)
+    assert ui.app().picked.is_none(), "where it does not show"
+    ui.wheel_on(port_named(@ui, "list"), 100)
+    let _ = ui.tap(10.0, HEADER_H + PORT_H - 1.0)
+    assert ui.app().picked.unwrap_or(-1) == 9, "the last row, scrolled there"
+    0
+
+[[test]]
+fn test_scroll_cut_by_the_one_around_it_shows_nothing_past_either() -> i32
+    var ui: Shown = showing(Screen.Nested)
+    ui.wheel(10.0, HEADER_H + PORT_H + 10.0, 1)
+    assert row_box(@ui, 0).y < HEADER_H, "the inner scroll starts above the outer's viewport"
+    let _ = ui.tap(10.0, HEADER_H - 2.0)
+    assert ui.app().picked.is_none(), "a row under the header takes no click"
+    0
+
+[[test]]
+fn test_scroll_a_click_where_a_node_is_cut_off_is_outside_it() -> i32
+    var ui: Shown = showing(Screen.Padded)
+    let _ = ui.tap(20.0, HEADER_H + PORT_H + 2.0)
+    assert ui.app().outside == 1, "over the card's box, below the viewport"
+    0
+
+[[test]]
+fn test_scroll_wheel_hovers_the_row_it_brings_under_the_pointer() -> i32
+    var ui: Shown = showing(Screen.List)
+    ui.move_to(10.0, HEADER_H + 5.0)
+    ui.wheel(10.0, HEADER_H + 5.0, 100)
+    match ui.find(Role.Button, "row 7")
+        Some(n) =>
+            assert ui.ui().is_hovered(n), "300 down, the eighth row is at the top"
+        None =>
+            assert false, "the row is in the tree"
+    0
+
+[[test]]
+fn test_scroll_horizontal_scrolls_across() -> i32
+    var ui: Shown = showing(Screen.Sideways)
+    ui.wheel(10.0, HEADER_H + 5.0, 100)
+    let hidden: f32 = COLUMN_W * ROWS as f32 - TEST_WIDTH
+    assert offset_of(@ui, "list") == hidden, "to its end"
+    assert row_box(@ui, 0).x == -hidden, "to the left"
+    assert row_box(@ui, 0).y == HEADER_H, "and not up"
+    for _ in 0..3
+        let _ = ui.press(Key.Tab)
+    let third: Rect = row_box(@ui, 2)
+    assert third.x + third.width == TEST_WIDTH, "focus brings the third column in from the right"
+    0
+
+[[test]]
+fn test_scroll_keeps_its_offset_across_frames_and_in_its_range() -> i32
+    var ui: Shown = showing(Screen.List)
+    ui.wheel_on(port_named(@ui, "list"), 100)
+    let _ = ui.ui_send(Msg.Rows(20))
+    assert offset_of(@ui, "list") == HIDDEN, "more rows below move nothing"
+    let _ = ui.ui_send(Msg.Rows(5))
+    assert offset_of(@ui, "list") == 5.0 * ROW_H - PORT_H, "held to the end of fewer"
+    let _ = ui.ui_send(Msg.Rows(1))
+    assert offset_of(@ui, "list") == 0.0, "all of one row shows"
+    0
+
+[[test]]
+fn test_scroll_gives_up_room_before_its_siblings() -> i32
+    var ui: Shown = TestUi.new(scrolled(Screen.Tall, 100))
+    let port: Rect = ui.ui().bounds(port_named(@ui, "list"))
+    assert port.y == HEADER_H, "the header keeps its height"
+    assert port.height == TEST_HEIGHT - HEADER_H, "the scroll takes what is left"
+    0
+
+[[test]]
+fn test_scroll_does_not_hold_a_window_to_its_content() -> i32
+    let size: Size = Size { width: TEST_WIDTH, height: TEST_HEIGHT }
+    let app: Scrolled = scrolled(Screen.Tall, ROWS)
+    var ui: Ui<Msg, AngeloFace> = Ui.new(face(), Theme.default(), size, 1.0)
+    ui.show(app.view())
+    match ui.content_size()
+        Some(content) =>
+            assert content.min.height == HEADER_H, "it can shrink to nothing"
+            let all: f32 = HEADER_H + ROW_H * ROWS as f32
+            assert content.preferred.height == all, "and would show it all"
+        None =>
+            assert false, "a frame is on show"
+    0
+
+[[test]]
+fn test_scroll_describes_its_role_and_range() -> i32
+    var ui: Shown = showing(Screen.List)
+    ui.wheel_on(port_named(@ui, "list"), 100)
+    let tree: String = ui.ui().describe()
+    assert tree.as_view().contains("scroll \"list\" at 300 of 300\n"), "how far it is and can be"
+    0
+
+[[test]]
+fn test_scroll_painted_extent_is_what_shows() -> i32
+    let ui: Shown = showing(Screen.Padded)
+    let r: Rect = ui.ui().painted()
+    assert r.y == HEADER_H + 8.0, "the card starts inside the padding"
+    assert r.height == PORT_H - 16.0, "and is cut at the padding below"
+    0
+
+[[test]]
+fn test_scroll_cuts_a_canvas_and_keeps_its_pixels() -> i32
+    var ui: Shown = showing(Screen.Picture)
+    let _ = ui.ui_send(Msg.Dot(5, 150))
+    paint_test_canvases(@&ui)
+    assert ui.render().is_empty(), "drawn where the canvas is cut off"
+    ui.wheel_on(port_named(@ui, "list"), 100)
+    let _shown: Damage = ui.render()
+    let y: i64 = (HEADER_H + PORT_H - PICTURE_H) as i64 + 150
+    let drawn: Color = ui.surface_pixel(5, y).unwrap_or(Color.transparent())
+    assert drawn.eq(@Color.hex(0xff2040)), "scrolled in"
+    let _ = ui.ui_send(Msg.Dot(7, 150))
+    paint_test_canvases(@&ui)
+    let d: Damage = ui.render()
+    assert d.len() == 1, "one mark"
+    assert d.get(0).eq(@PixelRect.new(7, y, 8, y + 1)), "where it shows"
+    match ui.canvas(PICTURE)
+        Some(c) =>
+            assert c.height() == 160, "its pixels are its whole box"
+        None =>
+            assert false, "the canvas is on show"
+    0
+
+# The padded list, scrolled part way with a row focused, in the fixture
+# font at `scale`.
+[[test_helper]]
+fn rendered(scale: i64) -> Image
+    let size: Size = Size { width: 120.0, height: 140.0 }
+    let app: Scrolled = scrolled(Screen.Padded, ROWS)
+    var ui: Ui<Msg, AngeloFace> = Ui.new(face(), Theme.default(), size, scale as f32)
+    ui.show(app.view())
+    for _ in 0..3
+        let _: Option<Msg> = ui.key(Key.Tab)
+    ui.wheel(20.0, HEADER_H + 20.0, 1)
+    let w: i64 = ui.pixel_width()
+    let h: i64 = ui.pixel_height()
+    var bytes: Vec<u8> = vec_zeroed<u8>(w * h * RGBA_BYTES)
+    let images: Vec<Image> = vec_new<Image>()
+    match PixelBuffer.lend(bytes[0..bytes.len()], w, h, scale as f32)
+        Ok(lent) =>
+            var out: PixelBuffer = lent
+            let _all: Damage = ui.render(images[0..0], @&out)
+        Err(_) =>
+            assert false, "the buffer lends"
+    Image { width: w, height: h, pixels: bytes }
+
+[[test]]
+fn test_golden_scroll_at_1x() -> i32
+    let img: Image = rendered(1)
+    matches_golden(@img, "test/golden/scroll_1x.png")
+    0
+
+[[test]]
+fn test_golden_scroll_at_2x() -> i32
+    let img: Image = rendered(2)
+    matches_golden(@img, "test/golden/scroll_2x.png")
+    0

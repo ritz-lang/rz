@@ -260,6 +260,12 @@ state is what the app means; visual state is what the toolkit draws. If an app
 needs one of these as data (for example, "scroll to the selection"), it states
 it as a prop (`.scroll_to(index)`), and Iris applies it.
 
+A `scroll` is the first: layout places its child whole, from the viewport's
+start, and the runtime (`iris.ui.scrolls`) holds how far it is scrolled and
+works out where each node shows. So scrolling lays nothing out again, and
+hit testing, paint, damage and `Ui.bounds` all read the same moved box and
+clip.
+
 ## 5. Layout
 
 ### 5.1 Model
@@ -310,6 +316,13 @@ aligned by `.align_self`. A popover is a `stack` with the popup aligned to an
 coordinate. The launcher's "a quarter of the way down the screen" is a
 column with a `Fr(1)` spacer above and a `Fr(3)` spacer below.
 
+`scroll()` is a stack whose content box is as long as its child asks on one
+axis (down, or across with `.horizontal()`). The child is measured with that
+axis unbounded, so a percentage of it is sized by content. The scroll itself
+is as long as its content where there is room and gives up room before its
+siblings do, so a header over it keeps its height, and a window's min-content
+size counts none of what it hides.
+
 ### 5.5 Intrinsic size
 
 Layout is two passes over dirty subtrees: **measure** (min-content and
@@ -359,7 +372,8 @@ them. Lists that reorder must set `.key`. The diff reports a missing key on a
 
 Paint walks dirty nodes into a paint list (fill rect, rounded rect, border,
 glyph run, image blit, canvas) and rasterises it into the surface's buffer,
-clipped to the damaged rects. The union of the rects that changed is sent to
+clipped to the damaged rects. An item inside a `scroll` carries the viewport as
+its clip: it neither draws nor damages anything outside it. The union of the rects that changed is sent to
 prismd with the buffer (#5731's damage model). The greeter's rule from #5724
 holds for every Iris app: park on events, not timers, and damage only what
 changed. A caret blink or a hover damages one small rect.
@@ -401,7 +415,9 @@ updates hover and pressed state (visual state, §4.6) and fires the node's
 `.on_press(fn(Point) -> M)` message on the press, with the point from the
 node's top-left, and its `.on_click` / `.on_scroll` / `.on_drag` message
 after. `Ui.point_at_pixel` turns prismd's physical surface pixel into the
-logical point the runtime takes. A press captures the pointer to
+logical point the runtime takes. The wheel (`Ui.wheel`) scrolls the
+innermost `scroll` under the pointer that has more content than shows, and
+only it, even at its end. A press captures the pointer to
 its node until release. A click outside every node of a `.modal()` root
 fires that root's `.on_outside(Msg)`; the launcher's dismiss uses this.
 
@@ -413,7 +429,9 @@ through it, and `.focus_scope()` traps it inside a popup. A widget handles
 the keys that are its job: a field edits text, moves the caret and selects;
 a button takes Space and Enter; a `list` moves its active option with
 Up/Down/Home/End/PageUp/PageDown and reports the change as a message. Keys
-it doesn't use bubble up to `.on_key`. A node marked `.takes_tab()` gets Tab
+it doesn't use bubble up to `.on_key`, and PageUp, PageDown, Home and End to
+the nearest `scroll` with more content than shows. Focus moving to a node a
+`scroll` hides scrolls it into view, by the least that shows it. A node marked `.takes_tab()` gets Tab
 and Shift+Tab through its `.on_key` while it has focus, and focus stays: an
 editor's page, where Tab is text; one marked `.draws_focus()` shows its
 focus itself, as the page's cursor does, and gets no ring. `.autofocus()` says where focus starts
@@ -455,7 +473,9 @@ it from the tree it already has. It serves two consumers:
 A text field's node reports its text as its value (`ui.value(node)`). A
 password field's is a `Role.Password` node with no value: it reports only
 how many masks it shows (`ui.masks(node)`), and with no `.label` it has no
-name, never its text. `ui.describe()` prints the whole tree, a line a node,
+name, never its text. A `scroll` is a
+`Role.Scroll` node that reports its offset and the most it can be
+(`ui.scroll_range(node)`). `ui.describe()` prints the whole tree, a line a node,
 so a test can assert over everything the tree exposes.
 
 ### 7.4 IME and compose
@@ -677,7 +697,7 @@ size in physical pixels (`iris.core.canvas`), tells the app through
 draw into after each update (`paint_canvases`; prism's `step_canvases`). Only
 the boxes the app marks become damage (`PaintOp.Canvas`), so a frame that
 marks nothing on a canvas never repaints it, and one that marks nothing at all
-commits nothing. `TestUi` lends its canvases too (`canvas`, `canvas_mut`,
+commits nothing. `scroll` is built (§4.6, §5.4). `TestUi` lends its canvases too (`canvas`, `canvas_mut`,
 `paint_test_canvases`) and renders to a surface a test can read. `text_page` is a leaf for an app that sets its own text, as an editor does: runs, each with its pen position, baseline, size and look (bold, italic, underline), and marks such as a caret over them (`PaintOp.Page`, `iris.core.page`). A key pressed with Ctrl and a key that types reaches an app as `Key.Ctrl` of the lower case of what it types, and with Alt as `Key.Alt` of it. A canvas app may draw through its own surface over `CanvasPixels.rows()`, every row's bytes at once. One difference from §4 remains until the language catches up: a builder
 names its message type, `column<Msg>()`, `text<Msg>(..)`, because a generic
 call's type parameter is not yet inferred from the expected type.
