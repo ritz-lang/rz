@@ -3,13 +3,14 @@
 #   linux                 an interactive shell, prompt `alpine:~# `
 #   linux CMD [ARGS...]   run CMD in the Alpine root; its exit code is ours
 #
-# The guest's `/` is the Alpine root under /home, made from the image's
-# minirootfs on the first run. /home is the host's, at the same path, and
-# the guest starts in the host's working directory when it can see it.
-# The terminal is raw while the guest runs: lxk is its line discipline,
-# so Ctrl-C and job control reach Linux. A terminal that understands it
-# is told when Linux takes the foreground and when the native shell has
-# it back. A failure to start is named, with its fix, and exits 125.
+# The guest's `/` is the login's Alpine root (lib.linuxcmd alpine_home),
+# made from the image's minirootfs on the first run. The login's home is at
+# the same path, and the guest starts in the host's working directory when
+# it can see it. The terminal is raw while the guest runs: lxk is its
+# line discipline, so Ctrl-C and job control reach Linux. A terminal that
+# understands it is told when Linux takes the foreground and when the
+# native shell has it back. A failure to start is named, with its fix, and
+# exits 125.
 
 import ritzlib.fs { path_join, cwd, is_file, mkdir_all, read_file, write_file }
 import ritzlib.os.env { env_get }
@@ -20,19 +21,18 @@ import ritzlib.span { Span, span_from_strview }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
-import lib.args { Accounts, GuestSetup, GuestUser }
+import lib.args { Accounts, Bind, GuestSetup, GuestUser }
 import lib.guestpath { Binds, PathBuf, guest_absolute, host_path }
 import lib.linuxcmd {
-    Invocation, LinuxError, EXIT_NOT_STARTED, LXK_PATH, MEMORY_VAR, MINIROOTFS, RESOLV_CONF,
-    ROOT_DIR, ROOT_MARK, SHELL, alpine_bind_table, alpine_binds, guest_cwd, guest_home, guest_memory_of, package_to_fetch,
-    parse_invocation,
+    AlpineHome, Invocation, LinuxError, EXIT_NOT_STARTED, LXK_PATH, MEMORY_VAR, MINIROOTFS,
+    RESOLV_CONF, ROOT_MARK, SHELL, alpine_home, guest_memory_of, package_to_fetch, parse_invocation,
 }
 import lib.owners { OwnerTable, OWNERS_NAME }
 import lib.rootfs { inflate_rootfs, seed_owners, unpack_rootfs, write_owners }
 
 import lib.etcnet { resolv_conf }
 import lib.netlink { lease_dns_server, network_up, uplink_nic }
-import lib.launch { GuestEnv, guest_env, run_in_terminal }
+import lib.launch { GuestEnv, guest_env, require_vm, run_in_terminal }
 
 # How long `linux apk add` waits for netd's lease before it says there is
 # no network.
@@ -41,14 +41,22 @@ const LEASE_WAIT_MS: i64 = 5000
 var g_owners: OwnerTable
 
 pub fn main(args: Span<StrView>) -> i32
-    match start(args)
+    # Held here because an error from start may name its directories.
+    let login: AlpineHome = match alpine_home(env_get("HOME"))
+        Ok(l) => l
+        Err(e) => return not_started(@e)
+    match start(args, @login)
         Ok(code) => code
-        Err(e) =>
-            eprint("linux: {e.describe().as_view()}\n{e.fix()}\n")
-            EXIT_NOT_STARTED
+        Err(e) => not_started(@e)
 
-fn start(args: Span<StrView>) -> Result<i32, LinuxError>
+fn not_started(e: @LinuxError) -> i32
+    eprint("linux: {e.describe().as_view()}\n{e.fix()}\n")
+    EXIT_NOT_STARTED
+
+fn start(args: Span<StrView>, login: @AlpineHome) -> Result<i32, LinuxError>
+    let root: StrView = login.root.as_view()
     let invocation: Invocation = parse_invocation(args)?
+    require_vm()?
     var shell_argv: [2]StrView = ["sh", "-i"]
     let shell_words: Span<StrView> = @shell_argv
     let words: Span<StrView> = match invocation
@@ -59,25 +67,25 @@ fn start(args: Span<StrView>) -> Result<i32, LinuxError>
             if not network_up(LEASE_WAIT_MS)
                 return Err(LinuxError.FetchFailed(pkg))
         None => pass
-    ensure_root()?
-    let shared: String = path_join(ROOT_DIR, "dev/shm")
-    match mkdir_all(shared.as_view())
-        Ok(_) => pass
-        Err(e) => return Err(LinuxError.MakeRoot(e))
-    name_resolver()
+    ensure_root(root)?
+    for dir in [path_join(root, "dev/shm"), login.mount_point()]
+        match mkdir_all(dir.as_view())
+            Ok(_) => pass
+            Err(e) => return Err(LinuxError.MakeRoot(root, e))
+    name_resolver(root)
     let host_cwd: String = match cwd()
         Ok(path) => path
         Err(_) => string_new()
-    let start_in: StrView = guest_cwd(host_cwd.as_view())
+    let start_in: StrView = login.guest_cwd(host_cwd.as_view())
     let exe: PathBuf = match invocation
-        Invocation.Shell => command_path(SHELL, start_in)?
-        Invocation.Run(_) => command_path(words[0], start_in)?
-    let env: GuestEnv = guest_env(guest_home(env_get("HOME"), host_cwd.as_view()))
+        Invocation.Shell => command_path(login, SHELL, start_in)?
+        Invocation.Run(_) => command_path(login, words[0], start_in)?
+    let env: GuestEnv = guest_env(login.home.as_view())
     var env_views: [5]StrView = env.views()
     let memory: u64 = guest_memory_of(env_get(MEMORY_VAR))?
-    var binds = alpine_binds()
+    let binds: [1]Bind = [login.bind()]
     let setup = GuestSetup {
-        cpus: 2, root: ROOT_DIR, cwd: start_in, env: @env_views, binds: @binds, memory: memory,
+        cpus: 2, root: root, cwd: start_in, env: @env_views, binds: @binds, memory: memory,
         user: GuestUser.Root,
         nic: uplink_nic(),
         accounts: Accounts.Session,
@@ -85,7 +93,7 @@ fn start(args: Span<StrView>) -> Result<i32, LinuxError>
     let lxk: String = match read_file(LXK_PATH)
         Ok(text) => text
         Err(_) => return Err(LinuxError.NoLx(LXK_PATH))
-    let elf_path: PathBuf = match on_host(exe.view())
+    let elf_path: PathBuf = match on_host(login, exe.view())
         Some(hp) => hp
         None => return Err(LinuxError.NotFound(words[0]))
     let elf: String = match read_file(elf_path.view())
@@ -93,13 +101,14 @@ fn start(args: Span<StrView>) -> Result<i32, LinuxError>
         Err(_) => return Err(LinuxError.NotFound(words[0]))
     run_in_terminal(lxk.as_view(), elf.as_view(), words, exe.view(), @setup)
 
-# Unpack the image's minirootfs into ROOT_DIR unless a whole root is
+# Unpack the image's minirootfs into `root` unless a whole root is
 # already there, then mark it whole. A root with no owner table is given
 # the one the minirootfs seeds; without a minirootfs it stays without one,
 # and lxk gives its files the default user.
-fn ensure_root() -> Result<(), LinuxError>
-    let ready: bool = is_file(ROOT_MARK)
-    let table: String = path_join(ROOT_DIR, OWNERS_NAME)
+fn ensure_root(root: StrView) -> Result<(), LinuxError>
+    let mark: String = path_join(root, ROOT_MARK)
+    let ready: bool = is_file(mark.as_view())
+    let table: String = path_join(root, OWNERS_NAME)
     if ready and is_file(table.as_view())
         return Ok(())
     let gz: String = match read_file(MINIROOTFS)
@@ -107,59 +116,63 @@ fn ensure_root() -> Result<(), LinuxError>
         Err(_) => return if ready then Ok(()) else Err(LinuxError.NoRoot)
     let tar: Vec<u8> = match inflate_rootfs(span_from_strview(gz.as_view()))
         Ok(bytes) => bytes
-        Err(e) => return Err(LinuxError.Unpack(e))
+        Err(e) => return Err(LinuxError.Unpack(root, e))
     if not ready
-        eprint("linux: making the Alpine root in {ROOT_DIR}\n")
-        match mkdir_all(ROOT_DIR)
+        eprint("linux: making the Alpine root in {root}\n")
+        match mkdir_all(root)
             Ok(_) => pass
-            Err(e) => return Err(LinuxError.MakeRoot(e))
-        match unpack_rootfs(@tar, ROOT_DIR)
+            Err(e) => return Err(LinuxError.MakeRoot(root, e))
+        match unpack_rootfs(@tar, root)
             Ok(_) => pass
-            Err(e) => return Err(LinuxError.Unpack(e))
+            Err(e) => return Err(LinuxError.Unpack(root, e))
     match seed_owners(@tar, @&g_owners)
         Ok(_) => pass
-        Err(e) => return Err(LinuxError.Unpack(e))
-    match write_owners(ROOT_DIR, @g_owners)
+        Err(e) => return Err(LinuxError.Unpack(root, e))
+    match write_owners(root, @g_owners)
         Ok(_) => pass
-        Err(e) => return Err(LinuxError.MakeRoot(e))
+        Err(e) => return Err(LinuxError.MakeRoot(root, e))
     if ready
         return Ok(())
-    match write_file(ROOT_MARK, "")
+    match write_file(mark.as_view(), "")
         Ok(_) => Ok(())
-        Err(e) => Err(LinuxError.MakeRoot(e))
+        Err(e) => Err(LinuxError.MakeRoot(root, e))
 
 # Point the guest's resolver at netd's DNS server, as a container runtime
 # writes a container's. With no lease the file is left as it is.
-fn name_resolver()
+fn name_resolver(root: StrView)
     match lease_dns_server()
         Some(dns) =>
             let text: String = resolv_conf(dns)
-            match write_file(RESOLV_CONF, text.as_view())
+            let conf: String = path_join(root, RESOLV_CONF)
+            match write_file(conf.as_view(), text.as_view())
                 Ok(_) => pass
-                Err(e) => eprint("linux: {RESOLV_CONF}: {e.message()}\n")
+                Err(e) => eprint("linux: {conf.as_view()}: {e.message()}\n")
         None => pass
 
-# Where the guest path lives on the host; None when that path is too long.
-fn on_host(guest: StrView) -> Option<PathBuf>
-    let home: Binds = alpine_bind_table()
-    match host_path(ROOT_DIR, @home, guest)
+# Where the guest path lives on the host, for a guest of `login`; None when
+# that path is too long.
+fn on_host(login: @AlpineHome, guest: StrView) -> Option<PathBuf>
+    let home: Binds = login.bind_table()
+    match host_path(login.root.as_view(), @home, guest)
         Ok(hp) => Some(hp)
         Err(_) => None
 
 # True when the guest path names a file in the root.
-fn in_root(guest: StrView) -> bool
-    match on_host(guest)
+fn in_root(login: @AlpineHome, guest: StrView) -> bool
+    match on_host(login, guest)
         Some(hp) => is_file(hp.view())
         None => false
 
 # The guest path of `name`: itself (made absolute against `start_in`) when
 # it has a slash, else the first PATH directory holding a file of that name.
-fn command_path(name: StrView, start_in: StrView) -> Result<PathBuf, LinuxError>
+fn command_path(
+    login: @AlpineHome, name: StrView, start_in: StrView
+) -> Result<PathBuf, LinuxError>
     if name.find_byte('/') < name.len
         let path: PathBuf = match guest_absolute(start_in, name)
             Ok(p) => p
             Err(_) => return Err(LinuxError.NotFound(name))
-        if not in_root(path.view())
+        if not in_root(login, path.view())
             return Err(LinuxError.NotFound(name))
         return Ok(path)
     var dirs: StrView = GUEST_PATH
@@ -168,7 +181,7 @@ fn command_path(name: StrView, start_in: StrView) -> Result<PathBuf, LinuxError>
         let joined: PathBuf = match guest_absolute(dirs.take(colon), name)
             Ok(p) => p
             Err(_) => return Err(LinuxError.NotFound(name))
-        if in_root(joined.view())
+        if in_root(login, joined.view())
             return Ok(joined)
         dirs = dirs.skip(colon + 1)
     Err(LinuxError.NotFound(name))

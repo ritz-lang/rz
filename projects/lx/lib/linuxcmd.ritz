@@ -2,7 +2,7 @@
 # working directory and home, and the failures it names with their fix.
 #
 # `linux` alone is an Alpine shell; `linux CMD ARGS...` runs one command.
-# Both run in the Alpine root, with the host's /home at the same path.
+# Both run in the login's Alpine root, with its home at the same path.
 
 import ritzlib.errno { Errno }
 import ritzlib.fs { path_join }
@@ -15,7 +15,7 @@ import ritzlib.strview { StrView }
 import libvm.memory { memory_of_mib }
 
 import lib.args { ARGV_CAP, Bind }
-import lib.guestpath { Binds }
+import lib.guestpath { Binds, PathBuf, guest_absolute }
 import ritzlib.path_norm { path_holds }
 import lib.etcnet { NamesError }
 import lib.island { IslandError, DEFAULT_PATH }
@@ -24,22 +24,21 @@ import lib.memplan { GUEST_BYTES_DEFAULT }
 import lib.rootfs { RootfsError }
 import lib.vmrun { RunError }
 
-# The host directory that is the guest's `/`. Under /home, so the root
-# lives on the persistent tree and an installed package outlives a reboot.
-pub const ROOT_DIR: StrView = "/home/.linux/alpine"
-# Written once the whole minirootfs is unpacked: the root is ready when it
-# exists, and a root an interrupted unpack left behind is made again.
-pub const ROOT_MARK: StrView = "/home/.linux/alpine/.lx-ready"
+# A login's Alpine root, in its home: on the persistent tree, so an
+# installed package outlives a reboot.
+const ROOT_IN_HOME: StrView = ".linux/alpine"
+# A file in the root, written once the whole minirootfs is unpacked: the
+# root is ready when it exists, and a root an interrupted unpack left behind
+# is made again.
+pub const ROOT_MARK: StrView = ".lx-ready"
 # Where the image carries Alpine's minirootfs.
 pub const MINIROOTFS: StrView = "/usr/share/linux/alpine-minirootfs.tar.gz"
-# The guest's resolver configuration, on the host. musl reads it for
-# every lookup.
-pub const RESOLV_CONF: StrView = "/home/.linux/alpine/etc/resolv.conf"
-# The host directory users' homes are in, which the Alpine root binds.
+# The guest's resolver configuration, in the root. musl reads it for every
+# lookup.
+pub const RESOLV_CONF: StrView = "etc/resolv.conf"
+# The host directory users' homes are in.
 const HOME_DIR: StrView = "/home"
 const HOME_PREFIX: StrView = "/home/"
-# A login's Alpine root, under its HOME.
-const LOGIN_ROOT: StrView = ".linux/alpine"
 # Where the guest searches for a command, as Alpine's /etc/profile has it.
 pub const GUEST_PATH: StrView = DEFAULT_PATH
 # The shell `linux` opens, and its prompt: `alpine:~# ` at home, as the
@@ -48,6 +47,7 @@ pub const SHELL: StrView = "/bin/sh"
 pub const PROMPT: StrView = "alpine:\\w\\$ "
 # The guest kernel `lx` and `linux` load.
 pub const LXK_PATH: StrView = "/bin/lxk.elf"
+const HOME_FIX: StrView = "fix: log in, or set HOME to your directory in /home"
 const ISLAND_FIX: StrView = "fix: lx --root DIR [-v HOST:GUEST]... PATH, in directories you reach"
 # Ours, not the guest's: as `env` and container runners do, a failure to
 # start is 125, apart from every code a Linux program exits with.
@@ -62,9 +62,11 @@ pub enum Invocation
 
 # Why `linux` did not start the guest, or why the guest did not run.
 pub enum LinuxError
+    NoHome                      # HOME is unset or empty
+    BadHome(StrView)            # HOME is not a directory's path in /home: its text
     NoRoot                      # no Alpine root yet, and no minirootfs to make one
-    MakeRoot(Errno)             # the root's directory or its mark could not be written
-    Unpack(RootfsError)         # the minirootfs did not unpack
+    MakeRoot(StrView, Errno)    # this root's directory or its mark could not be written
+    Unpack(StrView, RootfsError)    # the minirootfs did not unpack into this root
     NoVirt(Errno)               # the host refused a VM: no SVM or VMX, or it is out of VMs
     NoLx(StrView)               # a part of lx is missing from the image: which file
     FetchFailed(StrView)        # apk would have to download this package, and there is no network
@@ -83,10 +85,14 @@ impl LinuxError
     pub fn describe(self: @LinuxError) -> String
         var out: String = string_new()
         match self
+            NoHome => format_into(@&out, "HOME is not set, and Alpine Linux is installed in it")
+            BadHome(home) => format_into(@&out, "HOME is {home}, not a directory in {HOME_DIR}")
             NoRoot =>
                 format_into(@&out, "Alpine Linux is not installed: this image has no {MINIROOTFS}")
-            MakeRoot(e) => format_into(@&out, "{ROOT_DIR}: {e.message()}")
-            Unpack(e) => format_into(@&out, "the Alpine root did not unpack: {e.describe().as_view()}")
+            MakeRoot(root, e) => format_into(@&out, "{root}: {e.message()}")
+            Unpack(root, e) =>
+                let why: String = e.describe()
+                format_into(@&out, "the Alpine root {root} did not unpack: {why.as_view()}")
             NoVirt(e) => format_into(@&out, "lx is unavailable: no virtual machine ({e.message()}); the CPU may offer no SVM or VMX")
             NoLx(file) => format_into(@&out, "lx is not installed: {file} is missing")
             FetchFailed(pkg) => format_into(@&out, "package fetch failed: {pkg} needs a download, and the network is down (netd has no lease)")
@@ -104,12 +110,14 @@ impl LinuxError
     # One line: what to do about it.
     pub fn fix(self: @LinuxError) -> StrView
         match self
+            NoHome => HOME_FIX
+            BadHome(_) => HOME_FIX
             NoRoot => "fix: install an Indium image that includes Alpine Linux"
-            MakeRoot(_) => "fix: check that /home is writable and has room"
-            Unpack(_) => "fix: remove /home/.linux/alpine and run `linux` again"
+            MakeRoot(_, _) => "fix: check that your home is writable and has room"
+            Unpack(_, _) => "fix: remove that directory and run `linux` again"
             NoVirt(_) => "fix: turn on virtualization in the firmware, or give qemu `-cpu host` (KVM) or `+svm,+npt` (TCG)"
             NoLx(_) => "fix: rebuild the image with projects/lx"
-            FetchFailed(_) => "fix: connect the network, or copy the .apk into /home and run `linux apk add --allow-untrusted /home/<path>.apk`"
+            FetchFailed(_) => "fix: connect the network, or copy the .apk into your home and run `linux apk add --allow-untrusted ~/<file>.apk`"
             NotFound(_) => "fix: install it with `linux apk add`, or name it by its path"
             Unreadable(_, _) => "fix: check the file exists and is readable"
             TooManyArgs(_) => "fix: pass fewer arguments, or run them from `linux sh -c '...'`"
@@ -154,23 +162,51 @@ pub fn package_to_fetch(words: [StrView]) -> Option<StrView>
             adding = true
     None
 
-# The Alpine root's one bind: the host's /home at the same path.
-pub fn alpine_binds() -> [1]Bind
-    [Bind { host: HOME_DIR, guest: HOME_DIR }]
+# A login's home and its Alpine root. The guest has the home at the same
+# path and nothing else of /home, which a login cannot reach.
+pub struct AlpineHome
+    home: String            # absolute and normal
+    root: String            # the host directory that is the guest's `/`
 
-# alpine_binds as lxk places paths with them.
-pub fn alpine_bind_table() -> Binds
-    var table = Binds {}
-    match table.add(HOME_DIR, HOME_DIR)
-        Ok(_) => table
-        Err(_) => unreachable("one bind of an absolute directory that is not `/` fits")
+impl AlpineHome
+    # The guest's one bind: the home at the same path.
+    pub fn bind(self: @AlpineHome) -> Bind
+        Bind { host: self.home.as_view(), guest: self.home.as_view() }
 
-# The guest's working directory for the host's `host_cwd`: the same path
-# when the guest can see it (under /home), else the guest's `/`.
-pub fn guest_cwd(host_cwd: StrView) -> StrView
-    if path_holds(HOME_DIR, host_cwd)
-        return host_cwd
-    "/"
+    # bind() as lxk places paths with them.
+    pub fn bind_table(self: @AlpineHome) -> Binds
+        var table = Binds {}
+        match table.add(self.home.as_view(), self.home.as_view())
+            Ok(_) => table
+            Err(_) => unreachable("one bind of a home alpine_home accepted fits")
+
+    # The guest's working directory for the host's `host_cwd`: the same path
+    # when the guest can see it (in the home), else the guest's `/`.
+    pub fn guest_cwd(self: @AlpineHome, host_cwd: StrView) -> StrView
+        if path_holds(self.home.as_view(), host_cwd)
+            return host_cwd
+        "/"
+
+    # Where the home is mounted: its path in the root.
+    pub fn mount_point(self: @AlpineHome) -> String
+        var dir: String = string_new()
+        format_into(@&dir, "{self.root.as_view()}{self.home.as_view()}")
+        dir
+
+# The home and Alpine root of a login whose HOME is `home`. Err(NoHome)
+# when HOME is unset or empty; Err(BadHome) when it is relative, too long
+# for a guest path, /home itself or outside /home, where a root would not
+# persist.
+pub fn alpine_home(home: Option<StrView>) -> Result<AlpineHome, LinuxError>
+    let text: StrView = home.unwrap_or("")
+    if text.len == 0
+        return Err(LinuxError.NoHome)
+    let dir: PathBuf = match guest_absolute("", text)
+        Ok(path) => path
+        Err(_) => return Err(LinuxError.BadHome(text))
+    if dir.view().eq(HOME_DIR) or not path_holds(HOME_DIR, dir.view())
+        return Err(LinuxError.BadHome(text))
+    Ok(AlpineHome { home: string_from(dir.view()), root: path_join(dir.view(), ROOT_IN_HOME) })
 
 # The guest's HOME: the host's when it is set, else the user directory
 # the working directory is in (`/home/<user>`), else `/root`.
@@ -187,16 +223,3 @@ pub fn guest_home(host_home: Option<StrView>, host_cwd: StrView) -> StrView
     if slash == 0
         return "/root"
     host_cwd.take(HOME_PREFIX.len + slash)
-
-# The Alpine root of the login whose HOME is `home`: `<home>/.linux/alpine`,
-# or ROOT_DIR when HOME is unset, empty, relative or `/`.
-pub fn alpine_root(home: Option<StrView>) -> String
-    let dir: StrView = match home
-        Some(h) => h
-        None => return string_from(ROOT_DIR)
-    var end: i64 = dir.len
-    while end > 0 and dir.get(end - 1) == '/'
-        end -= 1
-    if end == 0 or dir.get(0) != '/'
-        return string_from(ROOT_DIR)
-    path_join(dir.take(end), LOGIN_ROOT)

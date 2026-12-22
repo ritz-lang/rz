@@ -122,14 +122,16 @@ can be a job; and Prism can tell which job a window's client belongs to.
 - `authd` owns the account store: name, account id (u32, stable, never
   reused), display name, Argon2id password hash, home path, and the login
   bundle (which capabilities a session of this user gets).
-- The store lives at `/etc/authd/`. authd holds a NAMESPACE capability
-  narrowed to that directory, and nothing else does.
+- The store lives at `/etc/authd/`, which no session reaches. authd, sshd,
+  init and svcd hold the whole tree, and so can.
 - authd holds JOB CREATE on a `users` job under root. It is the only way a
   password becomes a session.
 - authd answers "which user owns these jobs?" for `ps`, dash and Prism.
 - There is no root account. Processes started before any login (init,
   drivers, netd, prismd) belong to system jobs and have no user. An admin
-  is a user whose bundle includes POWER and CLOCK. Anything more goes
+  is a user whose bundle includes POWER and CLOCK. HYPERVISOR (making
+  virtual machines, which `linux` needs) is a grant of its own, which an
+  administrator has only when given it. Anything more goes
   through #5896's trusted prompt, as a capability that is limited in scope
   and expires.
 
@@ -212,7 +214,8 @@ subtree, a subset of its rights. Every path syscall checks the resolved
 path (`..` folded, links followed) against the caller's NAMESPACE entries,
 and needs one entry that reaches it with every right the call needs. A root
 narrowed from the whole tree is a mount, and a narrower capability above it
-does not reach into it: a read-only `/etc` does not reach `/etc/authd`.
+does not reach into it: a read-only `/etc` does not reach `/etc/authd` once
+authd's `session_view` has narrowed the tree to it, as it does first.
 authd's `session_view` (`authd/lib/view.ritz`) makes the eight mounts a
 session is spawned with, exact-caps: `/bin`, `/usr`, `/etc` and `/share`
 read-only; `/dev` (a terminal's pty), the home and `/tmp` read-write; and

@@ -1,7 +1,8 @@
-# tool: adduser and passwd on a store directory, with no authd running.
+# tool: adduser, passwd and grant on a store directory, with no authd running.
 #
-#     adduser --store DIR [--admin|--power] [--display NAME] [--phrase PHRASE] USER
+#     adduser --store DIR [--admin|--power|--hypervisor]... [--display NAME] [--phrase PHRASE] USER
 #     passwd --store DIR [--recover] USER
+#     grant --store DIR [--as ADMIN] (--admin|--power|--hypervisor)... USER
 #
 # Each serves its one request in-process (lib/local.ritz), so an image's
 # first account can be made before it boots. ToolHost.serve is the whole
@@ -16,8 +17,8 @@ import ritzlib.strview { StrView }
 
 import cryptosec.argon2 { Argon2Params }
 
-import lib.authd { Added, Host, authd_new }
-import lib.cli { CliError, run_adduser, run_passwd }
+import lib.authd { Added, Authd, Host, authd_new }
+import lib.cli { CliError, GrantError, run_adduser, run_grant, run_passwd }
 import lib.client { auth_client }
 import lib.local { LocalChannel, local_channel }
 import lib.store { AccountStore }
@@ -28,10 +29,11 @@ const EXIT_OK: i32 = 0
 const EXIT_REFUSED: i32 = 1
 const EXIT_USAGE: i32 = 2
 
-# Which of the two programs is running.
+# Which of the three programs is running.
 pub enum Tool
     AddUser
     Passwd
+    Grant
 
 # What one run printed, and the status it exits with. `out` can hold a
 # recovery code, so it is wiped when the outcome drops.
@@ -70,8 +72,21 @@ impl Tool
     # The usage line this tool answers `--help` with.
     fn usage(self: Tool) -> StrView
         match self
-            AddUser => "usage: adduser --store DIR [--admin|--power] [--display NAME] [--phrase P] USER\n"
+            AddUser => "usage: adduser --store DIR [--admin|--power|--hypervisor]... [--display NAME] [--phrase P] USER\n"
             Passwd => "usage: passwd --store DIR [--recover] USER\n"
+            Grant => "usage: grant --store DIR [--as ADMIN] (--admin|--power|--hypervisor)... USER\n"
+
+    # Whether the tool, run with `args` (without the program name), takes a
+    # password on standard input. grant takes only an administrator's.
+    pub fn reads_input(self: Tool, args: [StrView]) -> bool
+        match self
+            AddUser => true
+            Passwd => true
+            Grant =>
+                for arg in args
+                    if arg.eq("--as")
+                        return true
+                false
 
     # Run with the process's arguments: the exit status.
     pub fn run(self: Tool, args: Span<StrView>) -> i32
@@ -80,13 +95,15 @@ impl Tool
             return EXIT_OK
         var input: Vec<u8> = vec_new<u8>()
         defer span_from_vec(@input).secure_zero()
-        match fd_stdin().read_to_vec(@&input)
-            Ok(_) => pass
-            Err(e) =>
-                eprint("cannot read standard input: {e.message()}\n")
-                return EXIT_REFUSED
+        let words: [StrView] = args.slice(1, args.len)
+        if self.reads_input(words)
+            match fd_stdin().read_to_vec(@&input)
+                Ok(_) => pass
+                Err(e) =>
+                    eprint("cannot read standard input: {e.message()}\n")
+                    return EXIT_REFUSED
         let host = tool_host<SystemHost>(system_host(), Tool.params())
-        let outcome = host.serve(self, args.slice(1, args.len), input.as_view())
+        let outcome = host.serve(self, words, input.as_view())
         prints(outcome.out.as_view())
         eprint("{outcome.err.as_view()}")
         outcome.code
@@ -110,11 +127,15 @@ impl<H: Host> ToolHost<H>
         let store: AccountStore = match AccountStore.open(args[1])
             Ok(s) => s
             Err(e) => return Outcome.refusal(EXIT_REFUSED, e.describe().as_view())
-        let authd = authd_new<H>(self.host, store, self.params)
-        var client = auth_client<LocalChannel<H>>(local_channel<H>(authd))
+        var authd: Authd<H> = authd_new<H>(self.host, store, self.params)
         match tool
-            AddUser => adduser_outcome(run_adduser(@&client, rest, input))
-            Passwd => passwd_outcome(run_passwd(@&client, rest, input))
+            AddUser =>
+                var client = auth_client<LocalChannel<H>>(local_channel<H>(authd))
+                adduser_outcome(run_adduser(@&client, rest, input))
+            Passwd =>
+                var client = auth_client<LocalChannel<H>>(local_channel<H>(authd))
+                passwd_outcome(run_passwd(@&client, rest, input))
+            Grant => grant_outcome(run_grant<H>(@&authd, rest, input))
 
 # What adduser says for `result`: the new id and its recovery code.
 fn adduser_outcome(result: Result<Added, CliError>) -> Outcome
@@ -133,6 +154,15 @@ fn passwd_outcome(result: Result<(), CliError>) -> Outcome
     match result
         Ok(_) => Outcome.success(string_from("password changed\n"))
         Err(e) => refused(e)
+
+# What grant says for `result`.
+fn grant_outcome(result: Result<(), GrantError>) -> Outcome
+    match result
+        Ok(_) => Outcome.success(string_from("granted\n"))
+        Err(e) =>
+            match e
+                Cli(why) => refused(why)
+                Auth(why) => Outcome.refusal(EXIT_REFUSED, why.describe().as_view())
 
 # `e` said, with its exit status.
 fn refused(e: CliError) -> Outcome

@@ -796,11 +796,15 @@ def test_the_other_image_targets_use_the_one_compiler(ritz1_bin, target):
 
 
 @pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
-def test_the_split_desktop_gets_its_login_tool_from_the_planner(ritz1_bin, tmp_path):
-    """After the stage, which builds the same package with the same compiler:
-    two builds of one build/debug must not run at once."""
-    out = _make_n("build/desktop-authd/accounts", "PRISM_SESSION=split", "-B",
+def test_the_split_desktop_gets_its_account_tools_from_the_planner(ritz1_bin, tmp_path):
+    """After the stage, which builds the same package with the same compiler,
+    and one after the other: two builds of one build/debug must not run at
+    once."""
+    out = _make_n("build/desktop-grants.stamp", "PRISM_SESSION=split", "-B",
                   f"RITZ1_BIN={ritz1_bin}", f"SSH_ADDUSER={tmp_path / 'adduser'}")
-    host = "COMPILER=ritz1 python3 ./tools/indium_build.py host authd adduser"
-    assert out.count(host) == 1, out
-    assert out.index("indium_build.py stage") < out.index(host) < out.index("--power harland"), out
+    host = "COMPILER=ritz1 python3 ./tools/indium_build.py host authd "
+    steps = ["indium_build.py stage", f"{host}adduser\n", f"{host}grant\n",
+             "--store build/desktop-authd harland", "--power --hypervisor harland"]
+    assert [out.count(step) for step in steps[1:]] == [1, 1, 1, 1], out
+    at = [out.index(step) for step in steps]
+    assert at == sorted(at), out

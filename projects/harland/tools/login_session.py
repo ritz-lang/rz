@@ -16,7 +16,9 @@ shell_session.py does (its Console types a byte at a time). The session:
      console`, and rzsh prompts.
   4. `pid`: the shell is the pid the session started
      (`session: shell is pid P`); `cat /sys/proc/P/job` is refused, as the
-     session's filesystem view has only /sys/boot of /sys.
+     session's filesystem view has only /sys/boot of /sys. So are listing
+     and reading authd's account store, /etc/authd, below the view's
+     read-only /etc, and making a file there.
   5. The shell has the account's environment: `echo $HOME $USER $LOGNAME
      $SHELL` prints `/home/harland harland harland /bin/rzsh`.
   6. /dev/null: `ls /dev` lists it, `cat /dev/null` prints nothing,
@@ -58,6 +60,8 @@ PID = re.compile(rb"PID: (\d+)")
 USER = "harland"
 PASSWORD = "harland"
 LOGIN_ENV = f"/home/{USER} {USER} {USER} /bin/rzsh"
+# authd's account store (projects/authd/lib/store.ritz).
+STORE = "/etc/authd"
 # The names `ls` prints in the directories above the session's mounts
 # (projects/authd/lib/view.ritz session_mounts). /share is a mount too, but
 # it is not in this image, so it is not listed.
@@ -182,6 +186,17 @@ class Session:
             out = self.expect(PROMPT)
             self.check(out is not None and b"Operation not permitted" in out,
                        f"`{cat}`: refused, the session's view has no /sys/proc", out)
+
+        self.run_line(f"ls {STORE}", lambda p: p == [f"ls: cannot access '{STORE}'"],
+                      "refused, the account store is no session's to list")
+        self.run_line(f"cat {STORE}/accounts",
+                      lambda p: p == [f"cat: {STORE}/accounts: Operation not permitted"],
+                      "refused, nor to read")
+        self.run_line(f"echo forged > {STORE}/accounts.new",
+                      lambda p: p == [f"rzsh: cannot create {STORE}/accounts.new"],
+                      "refused, a session makes no file there")
+        self.run_line("cat /etc/sshd/sshd.toml", lambda p: 'name = "sshd"' in p,
+                      "the rest of /etc is readable")
 
         self.run_line("echo $HOME $USER $LOGNAME $SHELL",
                       lambda p: p == [LOGIN_ENV],

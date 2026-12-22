@@ -15,6 +15,16 @@ the framebuffer, not by trusting a process's word.
       -- QEMU ARGV...
   prism_m1.py launch --qmp SOCK --serial LOG --shots DIR --timeout S \
       -- QEMU ARGV...
+  prism_m1.py linux --repository URL --package NAME --qmp SOCK \
+      --serial LOG --shots DIR --timeout S -- QEMU ARGV...
+
+`linux` boots to the first prompt, as the account that logged in, then:
+
+  CONFINED `ls /home` lists the login's own home and nothing else.
+  ALPINE  `linux` makes the Alpine root in that home and shows ash's prompt.
+  APK     `apk add NAME` from URL installs the package in that shell.
+  RAN     the package runs there, and `exit` brings rzsh's prompt back.
+  HOME    natively, the package's file is in the login's home.
 
 `launch` boots to the first prompt (READY .. JOB below), then:
 
@@ -745,6 +755,10 @@ CHORD_STEPS: tuple[ChordStep, ...] = (
 # not there yet (its status line is bold, which the decoder does not read).
 EDIT_APP = "buddhafinger"
 EDIT_FILE = "/tmp/native.txt"
+# What `ls /home` shows the account the greeter logs in.
+LINUX_HOME = "harland/"
+# Where `linux` installs Alpine for the account the greeter logs in.
+LINUX_ROOT = "/home/harland/.linux/alpine"
 EDIT_TEXT = "native"
 EDIT_OPENED = f'"{EDIT_FILE}" [New]'
 # The clipboard leg of the edit stage: a terminal's screen copied, pasted at
@@ -4845,6 +4859,84 @@ def vkcube_gpu(args: argparse.Namespace) -> int:
         print(state.timeline.report(state.shots))
 
 
+def _type_screen(state: Watch, qmp: fbcon_screen.Qmp, line: str, what: str, predicate) -> bool:
+    """Type `line` on a cleared screen and wait for one `predicate` accepts,
+    printing the last screen when none comes."""
+    state.send(qmp, type_keys(f"clear; {line}") + " ret")
+    if state.wait_screen(qmp, what, predicate) is not None:
+        return True
+    frame = state.shot(qmp)
+    for row in frame.screen().lines if frame is not None else []:
+        if row:
+            print(f"  | {row}")
+    return False
+
+
+def _shows(text: str):
+    """A row that has `text`, other than the command line that names it."""
+    return lambda s: any(text in row and "clear;" not in row for row in s.lines)
+
+
+def _printed_rows(lines: list[str]) -> list[str] | None:
+    """What a command printed on the screen it cleared: the rows with text
+    above the prompt that followed. None before that prompt."""
+    rows = [row.strip() for row in lines if row.strip()]
+    if not rows or not rows[-1].startswith("rzsh>") or "clear;" in rows[-1]:
+        return None
+    return rows[:-1]
+
+
+def _linux(state: Watch, qmp: fbcon_screen.Qmp, repository: str, package: str) -> bool:
+    """CONFINED, ALPINE, APK, RAN and HOME."""
+    installed = f"{LINUX_ROOT}/usr/bin/{package}"
+    if not _type_screen(state, qmp, "ls /home", "`ls /home` to list only the login's home",
+                        lambda s: _printed_rows(s.lines) == [LINUX_HOME]):
+        return False
+    print("CONFINED /home shows the session its own home only")
+    if not _type_screen(state, qmp, "linux", "ash's prompt",
+                        lambda s: any(row.startswith("alpine:") for row in s.lines)):
+        return False
+    print("ALPINE linux opened ash")
+    if not _type_screen(state, qmp, f"echo {repository} > /etc/apk/repositories; "
+                        f"apk add --no-progress {package}", f"apk to install {package}",
+                        _shows(f"Installing {package} ")):
+        return False
+    print(f"APK installed {package}")
+    if not _type_screen(state, qmp, f"{package} /etc/apk", f"{package} to run", _shows("directories")):
+        return False
+    state.send(qmp, "e x i t ret")
+    if state.wait_screen(qmp, "rzsh's prompt after ash", lambda s: s.prompt_ready()) is None:
+        return False
+    print(f"RAN {package}, and exit came back to rzsh")
+    if not _type_screen(state, qmp, f"ls {installed}", f"{package} in the login's home",
+                        lambda s: any(row.strip() == installed for row in s.lines)):
+        return False
+    print(f"HOME {installed} is in the login's home")
+    return True
+
+
+def linux(args: argparse.Namespace) -> int:
+    state = _start(args)
+    if state is None:
+        return EXIT_SETUP
+    qemu = state.qemu
+    try:
+        qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
+        if not _to_prompt(state, qmp) or not _linux(state, qmp, args.repository, args.package):
+            return EXIT_FAIL
+        print(f"PASS: a desktop login's `linux` opened Alpine in {LINUX_ROOT}, "
+              f"and apk installed {args.package} there")
+        return 0
+    except (OSError, ConnectionError) as e:
+        print(f"FAIL: QMP: {e}")
+        return EXIT_FAIL
+    finally:
+        state.timeline.enter("stop")
+        qemu.kill()
+        qemu.wait()
+        print(state.timeline.report(state.shots))
+
+
 def quit_qemu(qemu: subprocess.Popen, qmp: "fbcon_screen.Qmp | None") -> None:
     """Stop QEMU with QMP `quit` on the scenario's own connection (QEMU
     serves one QMP client), so its wav audiodev writes the capture's header
@@ -4925,6 +5017,10 @@ def main(argv: list[str]) -> int:
     _live_args(lc)
     ed = sub.add_parser("edit", help="boot QEMU to a prompt, prism-open a file in buddhafinger's window, copy and paste")
     _live_args(ed)
+    li = sub.add_parser("linux", help="boot QEMU to a prompt, open Alpine with linux and apk add a package")
+    li.add_argument("--repository", required=True, help="the apk repository's URL, as the guest reaches it")
+    li.add_argument("--package", required=True, help="the package to install, a program of the same name")
+    _live_args(li)
     mu = sub.add_parser("music", help="boot QEMU to a prompt, start Music and play a WAV from the launcher")
     _live_args(mu)
     vk = sub.add_parser("vkcube-gpu", help="boot the Venus machine to a prompt and run vkcube --gpu in a window")
@@ -4945,6 +5041,8 @@ def main(argv: list[str]) -> int:
         return launch(args)
     if args.cmd == "edit":
         return edit(args)
+    if args.cmd == "linux":
+        return linux(args)
     if args.cmd == "music":
         return music(args)
     if args.cmd == "vkcube-gpu":
