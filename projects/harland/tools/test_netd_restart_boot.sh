@@ -102,14 +102,16 @@ files=(
     --services "$MANIFESTS"
     --dev-keys "$WORK/keys"
 )
-ESP="$WORK/esp"
-mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     "${files[@]}" --layer "$WORK/src/src.tar" \
-    --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
-cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
-cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
-printf '%s\n' "-- mode=services" > "$ESP/harland/cmdline"
+    --output "$WORK/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
+printf '%s\n' "-- mode=services" > "$WORK/cmdline"
+python3 "$HARLAND_DIR/inventory/esp_image.py" build "$WORK/esp.img" --no-readme --label HARLAND \
+    --file "EFI/BOOT/BOOTX64.EFI=$LOADER_EFI" \
+    --file "harland/kernel.elf=$KERNEL_ELF" \
+    --file "harland/initramfs.tar=$WORK/initramfs.tar" \
+    --file "harland/cmdline=$WORK/cmdline" >/dev/null || { echo "FAIL: building the ESP image failed"; exit 1; }
+rm -f "$WORK/initramfs.tar"
 vars=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then
@@ -118,9 +120,8 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
         break
     fi
 done
-# kfs keeps /var on virtio-blk device 1; device 0 stands in for the
-# initramfs disk this boot doesn't use (the image is the ESP's TAR).
-truncate -s 1M "$WORK/placeholder.img"
+# kfs keeps /var on virtio-blk device 1; device 0 is the ESP the firmware
+# boots.
 truncate -s 256M "$WORK/data.img"
 
 python3 - "$WORK/fixture.log" <<'PY' &
@@ -173,9 +174,8 @@ qemu-system-x86_64 -audio none \
     -device intel-iommu,intremap=on,eim=on \
     -display none -vga none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
-    -drive "format=raw,file=fat:rw:$ESP" \
-    -drive "file=$WORK/placeholder.img,format=raw,if=none,id=placeholder" \
-    -device virtio-blk-pci,drive=placeholder,disable-legacy=on \
+    -drive "file=$WORK/esp.img,format=raw,if=none,id=esp" \
+    -device virtio-blk-pci,drive=esp,disable-legacy=on,bootindex=0 \
     -drive "file=$WORK/data.img,format=raw,if=none,id=data" \
     -device virtio-blk-pci,drive=data,disable-legacy=on \
     -device virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on \
@@ -193,9 +193,12 @@ while kill -0 "$QEMU_PID" 2>/dev/null; do
     sleep 1
     waited=$((waited + 1))
 done
+qemu_exited=0
+kill -0 "$QEMU_PID" 2>/dev/null || qemu_exited=1
 sleep 1
 kill "$QEMU_PID" 2>/dev/null
 wait "$QEMU_PID" 2>/dev/null
+qemu_rc=$?
 QEMU_PID=""
 wall=$(( $(date +%s) - started ))
 tr -d '\r' <"$SERIAL" >"$WORK/serial.clean.log"
@@ -204,6 +207,11 @@ LOG="$WORK/serial.clean.log"
 ok=1
 fail() { echo "FAIL: $*"; ok=0; }
 has() { grep -aqF -- "$1" "$LOG"; }
+
+if [ "$qemu_exited" -eq 1 ]; then
+    fail "QEMU exited $qemu_rc before the check's verdict"
+    tail -n 20 "$WORK/qemu.log" | sed 's/^/  qemu: /'
+fi
 
 grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$LOG" && fail "kernel exception or panic"
 grep -aqF "[fault]" "$LOG" && fail "a process faulted: $(grep -aF "[fault]" "$LOG" | head -1)"

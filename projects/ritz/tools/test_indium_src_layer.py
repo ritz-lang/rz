@@ -418,3 +418,32 @@ def test_shell_image_packs_the_src_layer_and_nothing_it_supersedes():
     for lib in (":/lib/ritz_start.o", ":/lib/linker_pie.ld", ":/lib/isr_stubs.s",
                 ":/lib/isr_stubs.linux.o"):
         assert lib in out, f"the shell image is missing {lib}"
+
+
+# --- the harland boots that pack the layer ------------------------------
+
+def _layer_boots() -> dict[str, str]:
+    """{name: text} of each harland boot script whose image holds the layer."""
+    scripts = {p.name: p.read_text() for p in sorted((REPO / "projects/harland/tools").glob("*.sh"))}
+    return {name: text for name, text in scripts.items()
+            if "--layer " in text and "qemu-system-x86_64" in text}
+
+
+def test_no_layer_boot_uses_a_vvfat_esp():
+    """QEMU's `fat:` directory is FAT16 and holds 516 MB: past it QEMU exits
+    before the guest starts. An image with the layer grows with the tree, so
+    its ESP is a FAT32 image sized to its files."""
+    boots = _layer_boots()
+    assert set(boots) >= {"test_netd_restart_boot.sh", "test_oom_build_boot.sh",
+                          "test_rz_test_boot.sh", "test_selfbuild_boot.sh"}
+    assert [name for name, text in boots.items() if "fat:rw:" in text] == []
+    assert [name for name, text in boots.items() if 'inventory/esp_image.py" build' not in text] == []
+
+
+def test_netd_restart_boot_reports_a_qemu_that_exited():
+    """A QEMU that ends before the check's verdict is a failure of its own,
+    printed with what QEMU said."""
+    text = (REPO / "projects/harland/tools/test_netd_restart_boot.sh").read_text()
+    report = text[text.index('if [ "$qemu_exited" -eq 1 ]'):]
+    report = report[:report.index("\nfi\n")]
+    assert 'fail "QEMU exited $qemu_rc' in report and '"$WORK/qemu.log"' in report
