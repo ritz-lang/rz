@@ -211,7 +211,7 @@ import core.layout { Dir, Layout, Rect, Split, Tiling, layout_new, rect }
 import core.modes { Mode }
 import core.normal { Action, Keymap, Motion, NormalCommand, NormalKeys, Operator, Shape, Step, WindowCommand, normal_keys_new }
 import core.options { Options, options_new }
-import core.registers { REGISTER_ORDER, RegKind, Register, Registers, is_writable, register_of, registers_new }
+import core.registers { ClipChord, REGISTER_ORDER, RegKind, Register, Registers, is_clipboard, is_writable, register_of, registers_new }
 import core.substitute { MSG_INVALID_RANGE, MSG_MARK_NOT_SET, MSG_NO_PREVIOUS_RE, SubSpec, Substitution, expand_tilde, parse_substitute, substitution_new, substitution_over }
 import core.screen { BLOCK_EOL, ByteRange, LineSource, SIGN_COLS, SelShape, Selection, Size, Status, View, byte_of_cell, bytes_over, cells_before, cells_in, cells_of, gutter_width, wrap_row_of, wrap_rows, wrap_starts }
 import core.theme { Theme, theme_by_name, theme_dark }
@@ -1156,8 +1156,11 @@ impl Editor
     pub fn insert_key(self: @&Editor, key: Key)
         if self.ctrl_r
             self.ctrl_r = false
-            match self.register_named(ascii_of(key))
+            let name: u8 = ascii_of(key)
+            match self.register_named(name)
                 Some(r) =>
+                    if r.is_empty() and is_clipboard(name)
+                        self.say_empty(name)
                     self.note_typed(r.view())
                     self.type_text(r.view())
                 None => pass
@@ -1309,6 +1312,28 @@ impl Editor
     # What another program copied becomes the clipboard register.
     pub fn set_clipboard(self: @&Editor, text: [u8])
         self.regs.set_clipboard(text)
+
+    # What another program copied could not be read, and `why`, for the next
+    # paste to say.
+    pub fn clipboard_unread(self: @&Editor, why: StrView)
+        self.regs.clipboard_unread(why)
+
+    # The keys Vim has for `chord` in this mode: "+y or "+p on a selection,
+    # Ctrl-R + in Insert mode. Empty where there is nothing to copy or
+    # nowhere to paste. pub for handle_clip_key<F> (see say()).
+    pub fn clip_keys(self: @Editor, chord: ClipChord) -> StrView
+        match chord
+            ClipChord.Copy => if self.selecting() then "\"+y" else ""
+            ClipChord.Paste =>
+                if self.selecting()
+                    return "\"+p"
+                if self.mode == Mode.Insert then "\x12+" else ""
+
+    # A chord comes: a command or a Ctrl-R half typed is dropped. pub for
+    # handle_clip_key<F> (see say()).
+    pub fn drop_half_typed(self: @&Editor)
+        self.keys.reset()
+        self.ctrl_r = false
 
     # Lines a..=b as a register holds them: their bytes and terminators,
     # the last line's own or, for the last line of the text, which has
@@ -1550,7 +1575,7 @@ impl Editor
             self.put(after, times, reg)
 
     # Register `reg` (None: the unnamed), for a put. None for "_; None,
-    # failing, when it is empty (E353).
+    # failing, when it is empty (say_empty).
     fn put_register(self: @&Editor, reg: Option<u8>) -> Option<Register>
         let name = reg.unwrap_or('"')
         let r: Register = match self.register_named(name)
@@ -1559,11 +1584,21 @@ impl Editor
                 self.fail()
                 return None
         if r.is_empty()
-            var msg = string_from("E353: Nothing in register ")
-            msg.push(name)
-            self.err(msg.as_view())
+            self.say_empty(name)
             return None
         Some(r)
+
+    # Register `"name` is empty, an error: E353, or why the clipboard could
+    # not be read.
+    fn say_empty(self: @&Editor, name: u8)
+        let why: StrView = self.regs.unread_reason()
+        var msg: String = string_new()
+        if is_clipboard(name) and not why.is_empty()
+            format_into(@&msg, "Clipboard: {why}")
+        else
+            msg.push_str("E353: Nothing in register ")
+            msg.push(name)
+        self.err(msg.as_view())
 
     # Register `r` `times` over, for a put of lines or characters; None,
     # failing, for more than MAX_PUT bytes.
@@ -2939,8 +2974,7 @@ impl Editor
     # closed, one undo step, and another opens at `at`. A drag selects
     # from here until release_pointer.
     pub fn press_at(self: @&Editor, w: i64, at: Pos)
-        self.keys.reset()
-        self.ctrl_r = false
+        self.drop_half_typed()
         if self.selecting()
             self.leave_visual()
         let session = self.mode
@@ -3332,6 +3366,19 @@ pub fn handle_key<F: FileStore>(ed: @&Editor, files: @&F, key: Key)
 # are applied as what they map to now, or as typed.
 pub fn handle_timeout<F: FileStore>(ed: @&Editor, files: @&F)
     typed_keys<F>(ed, files, true)
+
+# A clipboard chord, as the keys Vim has for it (Editor.clip_keys): recorded
+# as those keys, and never mapped. Keys waiting for the rest of a mapping are
+# taken as typed first.
+pub fn handle_clip_key<F: FileStore>(ed: @&Editor, files: @&F, chord: ClipChord)
+    typed_keys<F>(ed, files, true)
+    ed.drop_half_typed()
+    let keys: Vec<Key> = keys_of(ed.clip_keys(chord).as_bytes())
+    for i in 0..keys.len()
+        let key: Key = keys.get(i)
+        if ed.recorder.is_some()
+            ed.note_key(key)
+        step<F>(ed, files, key)
 
 # The typed keys in the typeahead applied, then the macros they played.
 fn typed_keys<F: FileStore>(ed: @&Editor, files: @&F, timed_out: bool)
