@@ -1,0 +1,186 @@
+# The guest's /etc/passwd and /etc/group, from authd's store text.
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.args { ArgError, read_account_file, write_account_file }
+import lib.ident { AccountFiles, StoreRefusal }
+
+const ROOM: i64 = 4096
+const VERSION_2: StrView = "authd-accounts 2\nnext-id 1002\n"
+const VERSION_3: StrView = "authd-accounts 3\nnext-id 1002\n"
+const SECRETS: StrView = "-\thash\tpublic\tsealed\tsealed"
+const ROOT_PASSWD: StrView = "root:x:0:0:root:/root:/bin/sh\n"
+const FIXED_PASSWD: StrView = "root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1000:user:/home/user:/bin/sh\n"
+const ADA_PASSWD: StrView = "root:x:0:0:root:/root:/bin/sh\nada:x:1001:1001:Ada L:/home/ada:/bin/sh\n"
+
+# An account line up to its display name, with no newline.
+fn add_account(store: @&String, name: StrView, id: StrView, display: StrView)
+    format_into(store, "{name}\t{id}\t/home/{name}\t{SECRETS}\t{display}")
+
+[[test_helper]]
+fn files_of(store: @String, limit: i64) -> AccountFiles
+    match AccountFiles.from_store(store.as_view(), limit)
+        Ok(files) => files
+        Err(_) =>
+            assert false, "the store is read"
+            AccountFiles.none()
+
+[[test]]
+fn test_version_2_store_lists_its_accounts() -> i32
+    var store: String = string_from(VERSION_2)
+    add_account(@&store, "ada", "1001", "Ada L")
+    store.push_str("\n")
+    let files = files_of(@store, ROOM)
+    assert files.passwd.eq(ADA_PASSWD), "passwd"
+    assert files.group.eq("root:x:0:\nada:x:1001:\n"), "group"
+    assert files.left_out == 0, "every line is listed"
+    0
+
+[[test]]
+fn test_version_3_store_lists_accounts_with_and_without_a_phrase() -> i32
+    var store: String = string_from(VERSION_3)
+    add_account(@&store, "ada", "1001", "Ada L")
+    store.push_str("\tblue heron\n")
+    add_account(@&store, "bob", "1002", "Bob")
+    store.push_str("\t\n")
+    let files = files_of(@store, ROOM)
+    assert files.passwd.starts_with(ADA_PASSWD), "a phrase"
+    assert files.passwd.ends_with("\nbob:x:1002:1002:Bob:/home/bob:/bin/sh\n"), "no phrase"
+    assert files.group.eq("root:x:0:\nada:x:1001:\nbob:x:1002:\n"), "group"
+    assert not files.passwd.contains("heron"), "the phrase stays with the host"
+    assert not files.passwd.contains("hash"), "and so do the secrets"
+    assert files.left_out == 0, "every line is listed"
+    0
+
+[[test_helper]]
+fn refused(store: StrView) -> bool
+    match AccountFiles.from_store(store, ROOM)
+        Ok(_) => false
+        Err(e) =>
+            match e
+                UnknownVersion => true
+
+[[test]]
+fn test_unknown_version_is_refused() -> i32
+    assert refused("authd-accounts 4\nnext-id 1000\n"), "a later version"
+    assert refused("authd-accounts 1\nnext-id 1000\n"), "an earlier one"
+    assert refused("authd-accounts 30\nnext-id 1000\n"), "a longer number"
+    assert refused("nope\n"), "another file"
+    assert refused("authd-accounts 3"), "a cut version line"
+    assert refused(""), "an empty file"
+    0
+
+[[test]]
+fn test_line_cut_short_is_left_out() -> i32
+    var store: String = string_from(VERSION_3)
+    add_account(@&store, "ada", "1001", "Ada L")
+    store.push_str("\t\n")
+    add_account(@&store, "bob", "10012", "Bob")
+    store.push_str("\theron")
+    let whole = files_of(@store, ROOM)
+    assert whole.passwd.eq(ADA_PASSWD), "a line with every field but no newline"
+    assert whole.left_out == 1, "it is counted"
+    var cut: String = string_from(VERSION_3)
+    cut.push_str("bob\t1001")
+    let files = files_of(@cut, ROOM)
+    assert files.passwd.eq(FIXED_PASSWD), "an id cut short names nobody"
+    assert files.left_out == 1, "it is counted"
+    0
+
+# A store of one version 3 account line for `name`, `id` and `display`.
+fn one_account(name: StrView, id: StrView, display: StrView) -> String
+    var store: String = string_from(VERSION_3)
+    add_account(@&store, name, id, display)
+    store.push_str("\t\n")
+    store
+
+[[test_helper]]
+fn check_left_out(store: String)
+    let files = files_of(@store, ROOM)
+    assert files.passwd.eq(FIXED_PASSWD), "the fixed session user"
+    assert files.left_out == 1, "the line is counted"
+
+[[test]]
+fn test_malformed_accounts_are_left_out() -> i32
+    check_left_out(one_account("low", "999", "Low"))
+    check_left_out(one_account("nobody", "4294967295", "No user"))
+    check_left_out(one_account("word", "ten", "Word"))
+    check_left_out(one_account("ada", "1001", "Ada: L"))
+    check_left_out(one_account("", "1001", "Nameless"))
+    check_left_out(one_account("ada", "1001", "Ada\tL"))
+    var short: String = string_from(VERSION_3)
+    add_account(@&short, "ada", "1001", "Ada L")
+    short.push_str("\n")
+    check_left_out(short)
+    0
+
+[[test]]
+fn test_store_with_no_accounts_lists_the_session_user() -> i32
+    let store: String = string_from(VERSION_3)
+    let files = files_of(@store, ROOM)
+    assert files.passwd.eq(FIXED_PASSWD), "passwd"
+    assert files.group.eq("root:x:0:\nuser:x:1000:\n"), "group"
+    assert files.left_out == 0, "nothing was left out"
+    0
+
+[[test]]
+fn test_every_account_of_a_long_store_is_listed() -> i32
+    var store: String = string_from(VERSION_3)
+    for i in 0..40
+        let id: i64 = 1001 + i
+        format_into(@&store, "user{i}\t{id}\t/home/user{i}\t{SECRETS}\tUser {i}\t\n")
+    assert store.len() > 2048, "longer than one short read"
+    let files = files_of(@store, ROOM)
+    assert files.passwd.ends_with("\nuser39:x:1040:1040:User 39:/home/user39:/bin/sh\n"), "the last"
+    assert files.left_out == 0, "all of them"
+    0
+
+[[test]]
+fn test_accounts_past_the_limit_are_left_out_whole() -> i32
+    var store: String = one_account("ada", "1001", "Ada L")
+    add_account(@&store, "bob", "1002", "Bob")
+    store.push_str("\t\n")
+    let exact = files_of(@store, ADA_PASSWD.len)
+    assert exact.passwd.eq(ADA_PASSWD), "ada fits exactly"
+    assert exact.group.eq("root:x:0:\nada:x:1001:\n"), "group lists the same accounts"
+    assert exact.left_out == 1, "bob does not"
+    0
+
+[[test]]
+fn test_an_images_own_files_get_no_text() -> i32
+    let files = AccountFiles.none()
+    assert files.passwd.is_empty() and files.group.is_empty(), "no text"
+    0
+
+[[test]]
+fn test_account_file_crosses_to_the_guest() -> i32
+    var page: [64]u8 = [0; 64]
+    match read_account_file(@page)
+        Ok(text) =>
+            assert text.is_empty(), "a page the host never wrote"
+        Err(_) =>
+            assert false, "a zeroed page reads"
+    match write_account_file(@page, ROOT_PASSWD)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "it fits"
+    match read_account_file(@page)
+        Ok(text) =>
+            assert text.eq(ROOT_PASSWD), "the same text"
+        Err(_) =>
+            assert false, "it reads"
+    match write_account_file(@page, ADA_PASSWD)
+        Ok(_) =>
+            assert false, "67 bytes do not fit 56"
+        Err(e) =>
+            match e
+                Short => pass
+                Count | Nic =>
+                    assert false, "Short"
+    page[7] = 0x80
+    match read_account_file(@page)
+        Ok(_) =>
+            assert false, "a length past the page"
+        Err(_) => pass
+    0
