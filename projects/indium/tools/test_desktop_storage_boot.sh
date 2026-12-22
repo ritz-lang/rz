@@ -75,6 +75,9 @@ python3 "$HARLAND_TOOLS/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
 printf '%s\n' "$SHELL_CMDLINE" > "$ESP/harland/cmdline"
+# print-shell-qemu's machine boots SHELL_BOOT.img.
+python3 "$HARLAND_DIR/inventory/esp_image.py" build "$ESP.img" --no-readme --label HARLAND --dir "$ESP" >/dev/null \
+    || { echo "FAIL: building the boot volume failed"; exit 1; }
 
 virtual_size() {
     qemu-img info --output=json "$1" | python3 -c 'import json, sys; print(json.load(sys.stdin)["virtual-size"])'

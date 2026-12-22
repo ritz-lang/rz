@@ -916,8 +916,8 @@ Two things C5 was to bring landed here, because the layer needs them:
 hard-link entries (the kernel's loader accepts them: `/share/ritzlib` is
 394 links into `/src/rz/projects/ritz/ritzlib`, and a tracked symlink to a
 file becomes a link) and a `mkuefi.py` disk sized from what it holds (the
-shell and prism boot volumes are vvfat directories, section 7, and need no
-size). The compressed container did not: the image carries the layer
+shell, prism and unlock boot volumes are FAT32 images `esp_image.py` sizes
+the same way, section 7). The compressed container did not: the image carries the layer
 uncompressed, and every mode boots the one image, so prism as well as the
 shell pays its size in guest RAM at every boot until C5 lands it.
 
@@ -1002,12 +1002,14 @@ The change:
 - **Marker files** keep working during the migration (the loader ORs them
   in), then each boot script writes words instead and the twenty lookups go.
 - **Userland** reads the line at `/sys/boot/cmdline`.
-- **The boot volume.** The boot scripts already boot a QEMU vvfat directory
-  (`projects/harland/tools/test_tier1_boot.sh:61, 228`). `make shell` and
-  `make prism` do the same: a directory per mode holding links to the one
-  loader, kernel and `initramfs.tar`, and a `harland/cmdline` text file.
-  Switching mode writes that file. A real disk image (EC2, laptop, ISO) is
-  packed once with the command line it should boot with.
+- **The boot volume.** `make shell` and `make prism` lay out a directory per
+  mode, holding links to the one loader, kernel and `initramfs.tar`, and a
+  `harland/cmdline` text file, and pack it as `<directory>.img`, the FAT32
+  disk QEMU boots. QEMU can serve the directory itself (`fat:`), but as
+  FAT16, which holds 516 MB; the image outgrew it. A boot script whose image
+  has no `src` layer may still boot a directory
+  (`projects/harland/tools/test_tier1_boot.sh`). A real disk image (EC2,
+  laptop, ISO) is packed once with the command line it should boot with.
 
 ### 7.4 The grammar
 

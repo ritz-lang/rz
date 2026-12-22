@@ -122,6 +122,33 @@ def test_build_writes_the_image_without_copies_of_its_payload(tmp_path):
     assert esp_image.read_files(out)["harland/initramfs.tar"] == payload
 
 
+def test_build_dir_puts_a_directory_tree_on_the_esp(tmp_path, capsys):
+    """Indium's boot volumes are directories of links: --dir follows them."""
+    kernel = tmp_path / "kernel.elf"
+    kernel.write_bytes(b"\x7fELF-kernel")
+    tree = tmp_path / "volume"
+    (tree / "harland").mkdir(parents=True)
+    (tree / "harland/kernel.elf").symlink_to(kernel)
+    (tree / "harland/splash-1600x900.xrgb").write_bytes(b"pixels")
+    (tree / "startup.nsh").write_bytes(b"@echo -off\n")
+    out = tmp_path / "volume.img"
+    assert esp_image.main(["build", str(out), "--no-readme", "--dir", str(tree)]) == 0
+    assert esp_image.read_files(out) == {
+        "harland/kernel.elf": b"\x7fELF-kernel",
+        "harland/splash-1600x900.xrgb": b"pixels",
+        "startup.nsh": b"@echo -off\n",
+    }
+
+    # A tree it cannot read whole builds nothing.
+    (tree / "dangling").symlink_to(tmp_path / "absent")
+    for broken in (tree, tmp_path / "no-such-directory"):
+        refused = tmp_path / "refused.img"
+        with pytest.raises(SystemExit):
+            esp_image.main(["build", str(refused), "--no-readme", "--dir", str(broken)])
+        assert f"--dir {broken}: " in capsys.readouterr().err
+        assert not refused.exists()
+
+
 def test_an_explicit_size_too_small_is_refused_with_the_size_needed(tmp_path, capsys):
     src = tmp_path / "big.tar"
     src.write_bytes(bytes(80 * MIB))

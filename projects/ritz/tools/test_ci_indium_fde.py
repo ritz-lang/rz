@@ -537,9 +537,9 @@ def test_print_fde_qemu_defaults_to_make_fde_volume_and_the_unlock_boot():
     drives = _drives(argv)
     assert "file=build/fde/storage.raw" in drives["storage"].split(","), drives
     # The split session (mode=unlock); FDE_BOOT=build/boot/shell unlocks into rzsh.
-    assert "file=fat:build/boot/unlock" in drives["boot"].split(","), drives
+    assert "file=build/boot/unlock.img" in drives["boot"].split(","), drives
     shell = _print_fde_qemu("FDE_BOOT=build/boot/shell")
-    assert "file=fat:build/boot/shell" in _drives(shell)["boot"].split(",")
+    assert "file=build/boot/shell.img" in _drives(shell)["boot"].split(",")
 
 
 @pytest.mark.integration
@@ -570,7 +570,7 @@ def test_fde_shell_boots_the_volume_interactively_without_the_passphrase():
                      "RITZ1_BIN=/nonexistent/ritz1", "ACCEL=tcg",
                      "AUDIO=none", force=True)
     qemu = [ln for ln in recipe.splitlines() if "qemu-system-x86_64" in ln
-            and "fat:" in ln]
+            and "build/boot/unlock.img" in ln]
     assert len(qemu) == 1, recipe
     assert "passphrase" not in qemu[0], qemu[0]
     # Interactive: COM1 on this terminal, the QMP socket fresh each boot,

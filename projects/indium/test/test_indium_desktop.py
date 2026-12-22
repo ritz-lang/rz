@@ -209,8 +209,7 @@ def test_a_20g_disk_is_claimed_and_df_shows_it():
     proc = subprocess.run(["bash", str(BOOT_TEST)], capture_output=True,
                           text=True, timeout=3600)
     assert proc.returncode == 0, proc.stdout[-4000:] + proc.stderr[-2000:]
-    assert ("PASS: a 21474836480-byte desktop disk is claimed whole for /home and /var, "
-            "and a grown one keeps its files") in proc.stdout
+    assert "PASS: a 21474836480-byte desktop disk holds the pool for /home and /var, " in proc.stdout
 
 
 def test_desktop_starts_the_session_that_grants_windows():

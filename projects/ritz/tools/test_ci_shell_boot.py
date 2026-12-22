@@ -360,7 +360,7 @@ def test_make_shell_boots_shell_mode_on_a_serial_stdio_console():
     assert "isa-serial" in r.stdout
     assert "-serial none" in r.stdout
     assert "-display none" in r.stdout
-    assert "file=fat:build/boot/shell," in r.stdout
+    assert "file=build/boot/shell.img," in r.stdout
     assert "shell-storage.qcow2" in r.stdout
 
 

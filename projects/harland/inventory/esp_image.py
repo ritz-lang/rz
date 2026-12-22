@@ -7,7 +7,8 @@ FAT32. By default it holds \\EFI\\BOOT\\BOOTX64.EFI (the removable-media
 default path, so any UEFI machine boots it from its boot menu with no NVRAM
 entry) and the inventory stick's README.TXT (AGAST #3406). `--file DEST=SRC`
 puts more files on the ESP (the laptop boot stick's kernel and initramfs,
-AGAST #5294), and `extract` copies everything back out on any host.
+AGAST #5294), `--dir` a whole directory tree, and `extract` copies everything
+back out on any host.
 
 Pure Python on purpose: no mtools, dosfstools (/usr/sbin, off a room's
 PATH), losetup or root. The writer takes long names: each is stored with a
@@ -23,6 +24,7 @@ the firmware writes there (the harland loader's \\harland-boot.log).
 Usage:
     esp_image.py build OUT.img --efi HWINV.EFI [--size-mib N] [--label NAME]
     esp_image.py build OUT.img --file DEST=SRC ... [--no-readme]
+    esp_image.py build OUT.img --dir TREE [--no-readme]
     esp_image.py extract IMG DESTDIR
     esp_image.py read IMG PATH          (print one file's bytes)
     esp_image.py put IMG DEST SRC       (add or replace one file)
@@ -544,6 +546,16 @@ def _parse_file_spec(spec):
     return dest, Path(src).read_bytes()
 
 
+def _read_tree(root):
+    """{path below root: bytes} for every file under the directory `root`,
+    links followed. Raises OSError if root or a link's target is missing."""
+    root = Path(root)
+    if not root.is_dir():
+        raise NotADirectoryError(f"{root} is not a directory")
+    return {p.relative_to(root).as_posix(): p.read_bytes()
+            for p in sorted(root.rglob("*")) if not p.is_dir()}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -552,6 +564,8 @@ def main(argv=None):
     b.add_argument("--efi", help="the UEFI app, installed as \\EFI\\BOOT\\BOOTX64.EFI")
     b.add_argument("--file", action="append", default=[], metavar="DEST=SRC",
                    help="add one host file at ESP path DEST (repeatable)")
+    b.add_argument("--dir", metavar="TREE",
+                   help="add every file under the host directory TREE, links followed")
     b.add_argument("--no-readme", action="store_true",
                    help="omit the inventory stick's README.TXT")
     b.add_argument("--label", default="HWINV", help="FAT volume label (default HWINV)")
@@ -570,6 +584,11 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.cmd == "build":
         files = {}
+        if args.dir:
+            try:
+                files = _read_tree(args.dir)
+            except OSError as e:
+                ap.error(f"--dir {args.dir}: {e}")
         if args.efi:
             files["EFI/BOOT/BOOTX64.EFI"] = Path(args.efi).read_bytes()
         for spec in args.file:
@@ -578,7 +597,7 @@ def main(argv=None):
                 ap.error(f"duplicate ESP path: {dest}")
             files[dest] = data
         if not files:
-            ap.error("nothing to add: give --efi and/or --file")
+            ap.error("nothing to add: give --efi, --file and/or --dir")
         if not args.no_readme:
             files["README.TXT"] = README
         size_mib = args.size_mib or fit_size_mib(files)
