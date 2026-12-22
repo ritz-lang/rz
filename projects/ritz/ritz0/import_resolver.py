@@ -28,7 +28,7 @@ import os
 import sys
 import ritz_ast as rast
 import module_interface
-from binder_names import private_name, rename_fn_uses
+from binder_names import private_name, rename_fn_uses, uses_fn
 from metadata import MetadataCache, extract_metadata, ModuleMetadata
 from emitter.fn_cache import read_current_sig, source_file_hash, check_source_hash
 
@@ -200,19 +200,6 @@ def _qualify_variants(node, owner: Dict[str, str], unit: Set[str], types: Set[st
             setattr(node, attr, new)
             child = new
         _qualify_variants(child, owner, unit, types, seen)
-
-
-def _calls(node, name: str) -> bool:
-    """Does the AST under `node` call the free fn `name`?"""
-    if isinstance(node, rast.Call) and isinstance(node.func, rast.Ident) \
-            and node.func.name == name:
-        return True
-    if isinstance(node, (list, tuple)):
-        return any(_calls(x, name) for x in node)
-    if hasattr(node, '__dataclass_fields__'):
-        return any(_calls(getattr(node, f), name)
-                   for f in node.__dataclass_fields__)
-    return False
 
 
 def parse_type_string(type_str: str) -> rast.Type:
@@ -1493,7 +1480,7 @@ class ImportResolver:
           generic bodies emitted here call it by it (§15.1); otherwise the
           private fn captured an imported generic's call (session's `start`
           shadowed transport's).
-        - another file's private fn that a generic of its file calls, since
+        - another file's private fn that a generic of its file names, since
           the instance emitted here must reach it, not the kept one (#1858).
 
         The other fns are other files' private fns, which this file can't
@@ -1513,7 +1500,7 @@ class ImportResolver:
                 moved = []
             for dropped in ungated:
                 if (dropped is not keep and dropped is not own
-                        and self._generic_caller(dropped.source_file, name)):
+                        and self._generic_uses(dropped.source_file, name)):
                     moved.append(self._rename_private_fn(name, dropped))
             for renamed in moved:
                 self.functions[renamed.name] = [renamed]
@@ -1550,24 +1537,24 @@ class ImportResolver:
             for method in block.methods:
                 yield method
 
-    def _generic_caller(self, path: str, name: str) -> Optional[str]:
-        """The first generic fn or generic impl method of the module at
-        `path` whose body calls `name`, if any."""
+    def _generic_uses(self, path: str, name: str) -> bool:
+        """Does a generic fn or generic impl method of the module at `path`
+        name its file's fn `name`, to call it or as a value?"""
         if path == self._main_source:
-            return None  # its own instances are emitted with its own fns
+            return False  # its own instances are emitted with its own fns
         module = self.loaded_modules.get(path)
         if module is None:
-            return None  # registered from metadata: no generics (see above)
+            return False  # registered from metadata: no generics (see above)
         for item in module.items:
-            bodies = []
             if isinstance(item, rast.FnDef) and item.type_params:
-                bodies.append((item.name, item.body))
+                templates = [item]
             elif isinstance(item, rast.ImplBlock) and item.type_params:
-                bodies.extend((m.name, m.body) for m in item.methods)
-            for fn_name, body in bodies:
-                if _calls(body, name):
-                    return fn_name
-        return None
+                templates = item.methods
+            else:
+                continue
+            if any(uses_fn(fn, name) for fn in templates):
+                return True
+        return False
 
     def _twin_of(self, item: rast.Item, existing: List[rast.Item],
                  source_file: str) -> bool:

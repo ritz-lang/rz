@@ -206,8 +206,9 @@ def _children(node) -> Iterator:
                 yield item
 
 
-class _UseRenamer:
-    """Rewrite a free fn's uses while a local of its name keeps the local's.
+class _FnUses:
+    """The uses of a free fn, each renamed to `new` when there is one, while
+    a local of its name keeps the local's.
 
     Walks a fn's body with the scopes `_Judge` walks, so a use the fn's own
     file shadows with a local stays the local (LANGUAGE_SPEC §4.3: a local
@@ -215,9 +216,10 @@ class _UseRenamer:
     to rename; a `FnDef`'s name field is not a use.
     """
 
-    def __init__(self, old: str, new: str):
+    def __init__(self, old: str, new: Optional[str] = None):
         self.old = old
         self.new = new
+        self.found = False
         self.frames: List[Set[str]] = []
 
     def shadowed(self) -> bool:
@@ -278,7 +280,9 @@ class _UseRenamer:
             self.frames.pop()
         elif isinstance(node, rast.Ident):
             if node.name == self.old and not self.shadowed():
-                node.name = self.new
+                self.found = True
+                if self.new is not None:
+                    node.name = self.new
         else:
             for child in _children(node):
                 self.walk(child)
@@ -287,7 +291,15 @@ class _UseRenamer:
 def rename_fn_uses(node, old: str, new: str) -> None:
     """Every use of the free fn `old` under `node` names `new`, but for one a
     local in scope shadows (import_resolver._rename_private_fn)."""
-    _UseRenamer(old, new).walk(node)
+    _FnUses(old, new).walk(node)
+
+
+def uses_fn(node, name: str) -> bool:
+    """Does anything under `node` name the free fn `name`, to call it or as a
+    value, but for a use a local in scope shadows?"""
+    uses = _FnUses(name)
+    uses.walk(node)
+    return uses.found
 
 
 def _judged_fns(module: rast.Module, source_path: Optional[str]) -> Iterator[rast.FnDef]:
