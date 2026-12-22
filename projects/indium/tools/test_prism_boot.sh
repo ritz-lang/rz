@@ -561,7 +561,9 @@ qemu_panda+=(
 # toolchain's /lib inputs and the monorepo at /src/rz) with steven's share
 # directory and the scripted weather session, and its network forwards
 # 10.0.2.100:80 to weather_responder.py on the host, one run per connection.
-STEVEN_ESP="$WORK/steven-esp"
+# Its boot volume is a FAT32 image: a `fat:rw:` directory is FAT16, which
+# holds 516 MB, and this image has no such bound.
+STEVEN_ESP_IMG="$WORK/steven-esp.img"
 STEVEN_FORWARD="guestfwd=tcp:10.0.2.100:80-cmd:python3 $SCRIPT_DIR/weather_responder.py"
 # The session compiles the app and the libraries it imports (grab, http,
 # cryptosec, libnet) on the guest: about a minute under KVM, a quarter of an
@@ -571,7 +573,7 @@ qemu_steven=()
 for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
     if [ "${qemu_machine[$i]}" = "-drive" ] \
             && [ "${qemu_machine[$((i + 1))]:-}" = "format=raw,file=fat:rw:$WORK/esp" ]; then
-        qemu_steven+=(-drive "format=raw,file=fat:rw:$STEVEN_ESP")
+        qemu_steven+=(-drive "format=raw,file=$STEVEN_ESP_IMG")
         i=$((i + 1))
         continue
     fi
@@ -1315,7 +1317,7 @@ stage_steven() {
         STEVEN_SESSION_S=3600
         build_timeout=1800
     fi
-    mkdir -p "$STEVEN_ESP/EFI/BOOT" "$STEVEN_ESP/harland" "$WORK/steven-weather"
+    mkdir -p "$WORK/steven-weather"
     python3 "$PROJECTS_DIR/steven/tools/stage_share.py" --out "$WORK/steven-share" \
         || { echo "FAIL: steven's share directory did not stage" >&2; return 1; }
     python3 "$PROJECTS_DIR/steven/tools/weather_session.py" --out "$WORK/steven-weather" \
@@ -1323,16 +1325,21 @@ stage_steven() {
         || { echo "FAIL: the scripted weather session was not written" >&2; return 1; }
     python3 "$INDIUM_DIR/tools/src_layer.py" stage --root "$PROJECTS_DIR/.." --out "$WORK/steven-src" >/dev/null \
         || { echo "FAIL: the /src/rz layer did not stage" >&2; return 1; }
-    pack_initramfs "$STEVEN_ESP/harland/initramfs.tar" \
+    pack_initramfs "$WORK/steven-initramfs.tar" \
             --file "$PROJECTS_DIR/ritz/runtime/ritz_start.harland.x86_64.o:/lib/ritz_start.o" \
             --file "$PROJECTS_DIR/ritz/runtime/harland/linker_pie.ld:/lib/linker_pie.ld" \
             --dir "$WORK/steven-share:/usr/share/steven" \
             --dir "$WORK/steven-weather:/test/steven-weather" \
             --layer "$WORK/steven-src/src.tar" \
         || { echo "FAIL: mkinitramfs failed for the steven image" >&2; return 1; }
-    cp "$LOADER_EFI" "$STEVEN_ESP/EFI/BOOT/BOOTX64.EFI"
-    cp "$KERNEL_ELF" "$STEVEN_ESP/harland/kernel.elf"
-    printf '%s\n' "$PRISM_CMDLINE" > "$STEVEN_ESP/harland/cmdline"
+    printf '%s\n' "$PRISM_CMDLINE" > "$WORK/steven-cmdline"
+    python3 "$PROJECTS_DIR/harland/inventory/esp_image.py" build "$STEVEN_ESP_IMG" --no-readme --label HARLAND \
+            --file "EFI/BOOT/BOOTX64.EFI=$LOADER_EFI" \
+            --file "harland/kernel.elf=$KERNEL_ELF" \
+            --file "harland/initramfs.tar=$WORK/steven-initramfs.tar" \
+            --file "harland/cmdline=$WORK/steven-cmdline" >/dev/null \
+        || { echo "FAIL: building the steven boot volume failed" >&2; return 1; }
+    rm -f "$WORK/steven-initramfs.tar"
     out="$(boot steven none steven)" || rc=1
     printf '%s\n' "$out"
     for marker in "STEVEN SESSION" "STEVEN WEATHER"; do

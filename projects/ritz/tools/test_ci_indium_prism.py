@@ -879,6 +879,33 @@ def test_prism_boot_script_boots_the_split_session_to_prismterm_on_prismd():
 
 
 @pytest.mark.unit
+def test_the_steven_boot_volume_is_a_disk_image():
+    """The steven image carries /src/rz, and QEMU's `fat:` directories stop
+    at FAT16's 516 MB: its boot volume is a FAT32 image sized to its files."""
+    script = BOOT_SCRIPT.read_text()
+    machine = script[script.index("qemu_steven=()"):script.index("# One boot: name")]
+    assert 'format=raw,file=$STEVEN_ESP_IMG' in machine, machine
+    assert "fat:rw:$STEVEN" not in script
+    stage = script[script.index("stage_steven() {"):script.index("stage_vulkan() {")]
+    assert 'inventory/esp_image.py" build "$STEVEN_ESP_IMG"' in stage, stage
+
+
+@pytest.mark.integration
+def test_boot_driver_reports_a_qemu_that_never_started(tmp_path):
+    """QEMU refusing its command line fails the boot at once, in its words."""
+    began = time.monotonic()
+    r = subprocess.run(
+        [sys.executable, str(INDIUM / "tools" / "prism_session.py"), "watch",
+         "--qmp", str(tmp_path / "qmp.sock"), "--shots", str(tmp_path / "shots"),
+         "--timeout", "60", "--",
+         sys.executable, "-c", "import sys; sys.exit('Directory does not fit in FAT16')"],
+        capture_output=True, text=True, timeout=120)
+    assert r.returncode == 1, (r.stdout, r.stderr)
+    assert "QEMU exited (1): Directory does not fit in FAT16 (phase splash)" in r.stdout, r.stdout
+    assert time.monotonic() - began < 30, "it waited for the deadline"
+
+
+@pytest.mark.unit
 def test_prism_boot_script_asks_for_the_large_gop_mode():
     """AGAST #5459: the script boots the same machine at an EDID mode of
     at least 1400x900, with the size overridable like the Makefile's, and

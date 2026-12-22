@@ -25,6 +25,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -208,6 +209,21 @@ def test_watch_without_qemu_is_a_setup_error(tmp_path):
     )
     assert r.returncode == 3
     assert "SETUP ERROR" in r.stderr
+
+
+@pytest.mark.integration
+def test_qmp_stops_waiting_for_a_qemu_that_exited(tmp_path):
+    """A QEMU that refuses its command line leaves no socket: the wait ends
+    with its exit code and last words, not at the boot's deadline."""
+    out = tmp_path / "qemu.out"
+    with out.open("wb") as qemu_out:
+        qemu = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.exit('warning: x\\nDirectory does not fit in FAT16')"],
+            stdout=qemu_out, stderr=subprocess.STDOUT)
+    began = time.monotonic()
+    with pytest.raises(ConnectionError, match=r"QEMU exited \(1\): Directory does not fit in FAT16$"):
+        fbcon_screen.Qmp(str(tmp_path / "qmp.sock"), began + 60, qemu=qemu, qemu_out=out)
+    assert time.monotonic() - began < 30, "it waited for the deadline"
 
 
 def test_send_keys_parse_chords_and_hold_times():
