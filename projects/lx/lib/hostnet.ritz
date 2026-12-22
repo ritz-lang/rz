@@ -1,0 +1,132 @@
+# hostnet: the host's side of the guest's sockets, as the requests lxk
+# posts on the hypercall ring.
+#
+# The sockets reach netd over its exchange mapped into the guest
+# (lib.netmap, tier 2g) once lxk asks; LX_NET=1g in the environment keeps
+# them on the ring (tier 1g).
+
+import ritzlib.mapping { mmap_anon }
+import ritzlib.net_addr { Ipv4Addr }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+import libvm.hyring { HySlot }
+import libvm.serve { ExitHandler, Served, WAIT_SLICE_CAP_MS, refusal }
+import libvm.window { GuestMemory }
+
+import lib.layout {
+    EFAULT, EXCHANGE_GPA, NET_MAP_GPA, NET_STATE_BYTES, NET_STATE_GPA,
+}
+import lib.netcall {
+    EISCONN, ENETDOWN, EOPNOTSUPP, OP_NET, OP_NET_CLOSE, OP_NET_MAP, OP_NET_PARK, STAGE_BYTES,
+}
+import lib.netlink { BridgeError, HarlandLink, lease_dns_server, link_mtu }
+import lib.netmap { MapRecord, MAP_RECORD_BYTES, map_record_store }
+import lib.netsvc { NetService, attach_service, net_close, net_close_all, net_serve }
+
+# How long an island waits for netd to make it a bridge port: an attach
+# and one answer, slow only under an emulated CPU.
+const BRIDGE_WAIT_MS: i64 = 60000
+
+# The guest's sockets and the link to netd that serves them. Both are
+# large (the link's exchange is over 1 MiB) and valid all zero, so they are
+# static rather than on the stack; only join_bridge and HostNet reach them.
+var g_net: NetService
+var g_link: HarlandLink
+
+# Make this process's netd attachment, the one its guest's sockets use, a
+# port on the lx0 bridge: the address they are bound to. Call it before the
+# guest starts.
+pub fn join_bridge() -> Result<Ipv4Addr, BridgeError>
+    g_link.join_lx0(BRIDGE_WAIT_MS)
+
+# Serves one guest's socket requests from this process's netd attachment.
+pub struct HostNet
+    # The guest's exchange is mapped (OP_NET_MAP): lxk owns its rings, and
+    # the host's link only parks on it.
+    mapped: bool
+
+impl HostNet
+    # A guest whose sockets are still on the ring.
+    pub fn new() -> HostNet
+        HostNet { mapped: false }
+
+    # Which way the guest's sockets went: "2g" over the mapped exchange,
+    # else "1g".
+    pub fn tier(self: @HostNet) -> StrView
+        if self.mapped then "2g" else "1g"
+
+    # Release every socket the guest left open.
+    pub fn close(self: @HostNet)
+        net_close_all(@&g_net, @&g_link)
+
+    # Answer the socket call staged at `gpa`, in the stage.
+    fn call(self: @HostNet, memory: @GuestMemory, gpa: u64) -> i64
+        if self.mapped
+            return EOPNOTSUPP
+        match memory.window.within(gpa, STAGE_BYTES)
+            Some(stage) => net_serve(@&g_net, @&g_link, stage)
+            None => EFAULT
+
+    # Map netd's exchange and fresh pages for lxk's socket state into the
+    # guest, and leave the MapRecord; the guest's calls go to netd directly
+    # from then on. Err is the negative errno of the refusal.
+    fn map_exchange(self: @&HostNet, memory: @GuestMemory) -> Result<(), i64>
+        match env_get("LX_NET")
+            Some(tier) =>
+                if tier.eq("1g")
+                    return Err(EOPNOTSUPP)
+            None => pass
+        if self.mapped
+            return Err(EISCONN)
+        if not attach_service(@&g_net, @&g_link)
+            return Err(ENETDOWN)
+        let state: Span<u8> = match mmap_anon(NET_STATE_BYTES as i64)
+            Ok(m) => m
+            Err(e) => return Err(refusal(e))
+        match memory.map(NET_STATE_GPA, state)
+            Ok(_) => pass
+            Err(e) => return Err(refusal(e))      # the pages go with the process
+        # The exchange last: a guest refused here never saw it.
+        match memory.map(EXCHANGE_GPA, g_link.session.bytes())
+            Ok(_) => pass
+            Err(e) => return Err(refusal(e))
+        let rec = MapRecord {
+            handle: g_link.session.handle, dns: lease_dns_server(), mtu: link_mtu(),
+        }
+        if not map_record_store(memory.window.fixed(NET_MAP_GPA, MAP_RECORD_BYTES), rec)
+            return Err(EFAULT)
+        self.mapped = true
+        Ok(())
+
+    # Sleep until netd posts to the mapped exchange, or `limit` milliseconds
+    # pass.
+    fn park(self: @HostNet, limit: u64)
+        let cap: u64 = WAIT_SLICE_CAP_MS as u64
+        let ms: i64 = if limit > cap then cap as i64 else limit as i64
+        if self.mapped
+            if not g_link.wait(ms, false)
+                pass                        # netd is gone: the guest's next call says so
+
+impl ExitHandler for HostNet
+    fn serve(self: @&HostNet, memory: @GuestMemory, slot: @HySlot) -> Served
+        match slot.op
+            OP_NET => Served.Answered(self.call(memory, slot.gpa))
+            OP_NET_CLOSE =>
+                # Over the mapped exchange lxk is the request ring's one
+                # producer and closes its own sockets: the host's close
+                # would be a second producer.
+                if not self.mapped
+                    net_close(@&g_net, @&g_link, slot.fd as i64)
+                Served.Unawaited
+            OP_NET_MAP =>
+                match self.map_exchange(memory)
+                    Ok(_) => Served.Answered(0)
+                    Err(errno) => Served.Answered(errno)
+            OP_NET_PARK =>
+                self.park(slot.len)
+                Served.Answered(0)
+            _ => Served.Unknown

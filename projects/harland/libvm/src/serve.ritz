@@ -1,0 +1,171 @@
+# serve: answer the requests a guest kernel leaves on its hypercall ring.
+#
+# Reads and waits for input are libvm's. Every other operation is the
+# personality's, behind ExitHandler.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_borrow }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.timedread { wait_readable }
+
+import libvm.hyring {
+    HySlot, OP_READ, OP_WAIT, STATE_SUBMITTED, WAIT_FOREVER, ring_complete, slot_load,
+}
+import libvm.machine { RING_COUNT, RING_GPA, RING_STRIDE }
+import libvm.window { GuestMemory, Window }
+
+const HOST_READ_MAX: i64 = 256
+const INPUT_SLICE_MS: i32 = 50
+# The longest bounded wait served at once.
+pub const WAIT_SLICE_CAP_MS: i32 = 1000
+
+# What a personality did with a request.
+pub enum Served
+    Unknown             # no operation of its own: the request stays posted
+    Answered(i64)       # done, and a guest task waits for this result
+    Unawaited           # done, and nobody waits for the result, 0
+
+# A personality's side of the hypercall ring.
+pub trait ExitHandler
+    # Serve `slot`, whose operation is not one of libvm's. The vCPU that
+    # posted it has halted; others may be running.
+    fn serve(self: @&Self, memory: @GuestMemory, slot: @HySlot) -> Served
+
+# How long the host may wait for a guest's terminal input. Taking turns,
+# the guest is stopped anyway, so until input comes; with its vCPUs running
+# at once, one slice, so the host gets back to restarting the other vCPU.
+pub enum InputWait
+    Block
+    Slice
+
+# What one pass over the ring did.
+pub struct RingPass
+    served: bool            # a slot was completed
+    waiting: bool           # a read or wait is left posted: no input within the InputWait
+
+# `e` as the negative errno a guest reads.
+pub fn refusal(e: Errno) -> i64
+    -(e.code() as i64)
+
+# Wait until `fd` has input, a slice at a time. A read that sleeps on a pty
+# was seen not to wake for a later write from the master, while a poll
+# does: so a read runs only once there is something to read.
+fn await_input(fd: @Fd)
+    loop
+        match wait_readable(fd, INPUT_SLICE_MS)
+            Ok(ready) =>
+                if ready
+                    return
+            Err(_) => return            # not pollable: the read decides
+
+# True when `fd` has input, or is not pollable (the read decides), within
+# what `wait` allows.
+fn input_ready(fd: @Fd, wait: InputWait) -> bool
+    match wait
+        Block =>
+            await_input(fd)
+            true
+        Slice =>
+            match wait_readable(fd, INPUT_SLICE_MS)
+                Ok(ready) => ready
+                Err(_) => true
+
+# The result of the read `slot` asks for, or None with no input within
+# `wait`. The host read blocks, so the kernel can run the other end of the
+# pipe.
+fn finish_read(window: @Window, slot: @HySlot, wait: InputWait) -> Option<i64>
+    if slot.len == 0
+        return Some(0)
+    let n: i64 = if slot.len < (HOST_READ_MAX as u64) then slot.len as i64 else HOST_READ_MAX
+    let fd: Fd = fd_borrow(slot.fd as i32)
+    if not input_ready(@fd, wait)
+        return None
+    var buf: [HOST_READ_MAX]u8 = [0; HOST_READ_MAX]
+    let room: [u8] = @buf
+    match fd.read(room[0..n])
+        Ok(got) =>
+            if got == 0 or window.write(slot.gpa, room[0..got])
+                return Some(got)
+            Some(refusal(Errno.Fault))
+        Err(e) => Some(refusal(e))
+
+# True once the slot's fd has input, or its limit in milliseconds passed. A
+# wait for ever that `wait` cuts short is false.
+fn finish_wait(slot: @HySlot, wait: InputWait) -> bool
+    let fd: Fd = fd_borrow(slot.fd as i32)
+    if slot.len == WAIT_FOREVER
+        return input_ready(@fd, wait)
+    let cap: u64 = WAIT_SLICE_CAP_MS as u64
+    let ms: i32 = if slot.len > cap then WAIT_SLICE_CAP_MS else slot.len as i32
+    match wait_readable(@fd, ms)
+        Ok(_) => true
+        Err(_) => true                  # the guest polls again on the next pass
+
+# The request posted in slot `index`, or None when it holds none.
+fn posted(ring: [u8], index: i64) -> Option<HySlot>
+    let at: i64 = index * (RING_STRIDE as i64)
+    let slot: HySlot = slot_load(ring[at..ring.len])?
+    if slot.state == STATE_SUBMITTED then Some(slot) else None
+
+# What one personality request came to.
+enum Outcome
+    Left                # not completed: the request stays posted
+    Finished            # completed, and nobody waits for the result
+    Awaited             # completed, and a guest task waits for the result
+
+# Have `handler` serve the request `slot`, posted in slot `index`.
+fn serve_personality<H: ExitHandler>(
+    memory: @GuestMemory, handler: @&H, ring: [u8], index: i64, slot: @HySlot,
+) -> Outcome
+    match handler.serve(memory, slot)
+        Unknown => Outcome.Left
+        Answered(result) =>
+            ring_complete(ring, index, result)
+            Outcome.Awaited
+        Unawaited =>
+            ring_complete(ring, index, 0)
+            Outcome.Finished
+
+# The result of the input request `slot`, or None with no input within
+# `wait`.
+fn finish_input(window: @Window, slot: @HySlot, wait: InputWait) -> Option<i64>
+    if slot.op == OP_READ
+        return finish_read(window, slot, wait)
+    if finish_wait(slot, wait) then Some(0) else None
+
+# Serve every request on the ring once: the handler's first, since a
+# terminal wait may last until a key, and a guest that posted another
+# request is waiting on it, not on the terminal. An OP_WAIT is put off to
+# the next pass when a guest task has an answer to run with.
+pub fn service_ring<H: ExitHandler>(memory: @GuestMemory, handler: @&H, wait: InputWait) -> RingPass
+    let ring: Span<u8> = memory.window.fixed(RING_GPA, RING_COUNT * (RING_STRIDE as i64))
+    var pass = RingPass { served: false, waiting: false }
+    var answered: bool = false
+    for i in 0..RING_COUNT
+        let slot: HySlot = match posted(ring, i)
+            Some(s) => s
+            None => continue
+        if slot.op == OP_READ or slot.op == OP_WAIT
+            continue
+        match serve_personality(memory, handler, ring, i, @slot)
+            Left => pass
+            Finished =>
+                pass.served = true
+            Awaited =>
+                pass.served = true
+                answered = true
+    for i in 0..RING_COUNT
+        let slot: HySlot = match posted(ring, i)
+            Some(s) => s
+            None => continue
+        if slot.op != OP_READ and (slot.op != OP_WAIT or answered)
+            continue
+        match finish_input(@memory.window, @slot, wait)
+            Some(result) =>
+                ring_complete(ring, i, result)
+                pass.served = true
+            None =>
+                pass.waiting = true
+    pass

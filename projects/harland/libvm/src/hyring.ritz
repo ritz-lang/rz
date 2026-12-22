@@ -1,8 +1,9 @@
 # hyring: one slot of the hypercall ring the host completes.
 #
-# The guest posts a read, or a wait for input, while it is running. The host writes the result
+# The guest posts a request while it is running. The host writes the result
 # only after that vCPU has stopped, then the guest takes the slot back.
 
+import ritzlib.endian { endian_read_u64_le, endian_write_u64_le }
 import ritzlib.option { Option }
 
 pub const SLOT_BYTES: i64 = 56
@@ -15,16 +16,9 @@ pub const OP_READ: u64 = 1
 # limit. Nothing is read: the guest reads what came without blocking.
 pub const OP_WAIT: u64 = 2
 pub const WAIT_FOREVER: u64 = 18446744073709551615
-# A socket call staged at `gpa` (lib.netcall's StageHead); the answer is
-# written into the stage.
-pub const OP_NET: u64 = 3
-# Release socket `fd`'s host handle. Nobody waits for it.
-pub const OP_NET_CLOSE: u64 = 4
-# Map netd's exchange into the guest (lib.netmap); the host writes a
-# MapRecord at `gpa`. The result is 0 or the negative errno of a refusal.
-pub const OP_NET_MAP: u64 = 5
-# Wait until netd posts to the mapped exchange or `len` milliseconds pass.
-pub const OP_NET_PARK: u64 = 6
+# The first operation of a personality's own (libvm.serve's ExitHandler):
+# libvm serves those below it.
+pub const OP_PERSONALITY: u64 = 3
 
 const OFF_STATE: i64 = 0
 const OFF_OP: i64 = 8
@@ -44,40 +38,17 @@ pub struct HySlot
     task: u64
     result: i64
 
-fn fits(buf: [u8], at: i64) -> bool
-    at >= 0 and buf.len >= 8 and at <= buf.len - 8
-
-fn put_u64(buf: [u8], at: i64, value: u64)
-    if not fits(buf, at)
-        return
-    var n: u64 = value
-    var i: i64 = 0
-    while i < 8
-        buf[at + i] = (n & 0xFF) as u8
-        n = n >> 8
-        i += 1
-
-fn get_u64(buf: [u8], at: i64) -> u64
-    if not fits(buf, at)
-        return 0
-    var v: u64 = 0
-    var i: i64 = 0
-    while i < 8
-        v = v | ((buf[at + i] as u64) << ((i as u64) * 8))
-        i += 1
-    v
-
 # Store `slot` at the start of `buf`. False when `buf` is shorter than a slot.
 pub fn slot_store(buf: [u8], slot: HySlot) -> bool
     if buf.len < SLOT_BYTES
         return false
-    put_u64(buf, OFF_STATE, slot.state)
-    put_u64(buf, OFF_OP, slot.op)
-    put_u64(buf, OFF_FD, slot.fd)
-    put_u64(buf, OFF_GPA, slot.gpa)
-    put_u64(buf, OFF_LEN, slot.len)
-    put_u64(buf, OFF_TASK, slot.task)
-    put_u64(buf, OFF_RESULT, slot.result as u64)
+    endian_write_u64_le(buf, OFF_STATE, slot.state)
+    endian_write_u64_le(buf, OFF_OP, slot.op)
+    endian_write_u64_le(buf, OFF_FD, slot.fd)
+    endian_write_u64_le(buf, OFF_GPA, slot.gpa)
+    endian_write_u64_le(buf, OFF_LEN, slot.len)
+    endian_write_u64_le(buf, OFF_TASK, slot.task)
+    endian_write_u64_le(buf, OFF_RESULT, slot.result as u64)
     true
 
 # The slot at the start of `buf`, or None when `buf` is short.
@@ -85,13 +56,13 @@ pub fn slot_load(buf: [u8]) -> Option<HySlot>
     if buf.len < SLOT_BYTES
         return None
     Some(HySlot {
-        state: get_u64(buf, OFF_STATE),
-        op: get_u64(buf, OFF_OP),
-        fd: get_u64(buf, OFF_FD),
-        gpa: get_u64(buf, OFF_GPA),
-        len: get_u64(buf, OFF_LEN),
-        task: get_u64(buf, OFF_TASK),
-        result: get_u64(buf, OFF_RESULT) as i64,
+        state: endian_read_u64_le(buf, OFF_STATE),
+        op: endian_read_u64_le(buf, OFF_OP),
+        fd: endian_read_u64_le(buf, OFF_FD),
+        gpa: endian_read_u64_le(buf, OFF_GPA),
+        len: endian_read_u64_le(buf, OFF_LEN),
+        task: endian_read_u64_le(buf, OFF_TASK),
+        result: endian_read_u64_le(buf, OFF_RESULT) as i64,
     })
 
 fn slot_at(index: i64) -> i64
@@ -107,17 +78,17 @@ pub fn ring_submit(ring: [u8], slots: i64, op: u64, fd: u64, gpa: u64, len: u64,
         let off: i64 = slot_at(i)
         if off < 0 or ring.len < SLOT_BYTES or off > ring.len - SLOT_BYTES
             return None
-        if get_u64(ring, off + OFF_STATE) == STATE_EMPTY
-            put_u64(ring, off + OFF_OP, op)
-            put_u64(ring, off + OFF_FD, fd)
-            put_u64(ring, off + OFF_GPA, gpa)
-            put_u64(ring, off + OFF_LEN, len)
-            put_u64(ring, off + OFF_TASK, task)
-            put_u64(ring, off + OFF_RESULT, 0)
+        if endian_read_u64_le(ring, off + OFF_STATE) == STATE_EMPTY
+            endian_write_u64_le(ring, off + OFF_OP, op)
+            endian_write_u64_le(ring, off + OFF_FD, fd)
+            endian_write_u64_le(ring, off + OFF_GPA, gpa)
+            endian_write_u64_le(ring, off + OFF_LEN, len)
+            endian_write_u64_le(ring, off + OFF_TASK, task)
+            endian_write_u64_le(ring, off + OFF_RESULT, 0)
             # The host may scan the ring while this vCPU runs: the state is
             # written last, so a submitted slot is a whole one.
             fence()
-            put_u64(ring, off + OFF_STATE, STATE_SUBMITTED)
+            endian_write_u64_le(ring, off + OFF_STATE, STATE_SUBMITTED)
             return Some(i)
         i += 1
     None
@@ -129,11 +100,11 @@ pub fn ring_complete(ring: [u8], index: i64, result: i64) -> bool
     let off: i64 = slot_at(index)
     if off < 0 or ring.len < SLOT_BYTES or off > ring.len - SLOT_BYTES
         return false
-    if get_u64(ring, off + OFF_STATE) != STATE_SUBMITTED
+    if endian_read_u64_le(ring, off + OFF_STATE) != STATE_SUBMITTED
         return false
-    put_u64(ring, off + OFF_RESULT, result as u64)
+    endian_write_u64_le(ring, off + OFF_RESULT, result as u64)
     fence()
-    put_u64(ring, off + OFF_STATE, STATE_DONE)
+    endian_write_u64_le(ring, off + OFF_STATE, STATE_DONE)
     true
 
 # True when any of the first `slots` entries is waiting for the host.
@@ -145,7 +116,7 @@ pub fn ring_pending(ring: [u8], slots: i64) -> bool
         let off: i64 = slot_at(i)
         if off < 0 or ring.len < SLOT_BYTES or off > ring.len - SLOT_BYTES
             return false
-        if get_u64(ring, off + OFF_STATE) == STATE_SUBMITTED
+        if endian_read_u64_le(ring, off + OFF_STATE) == STATE_SUBMITTED
             return true
         i += 1
     false
@@ -159,14 +130,14 @@ pub fn ring_take_done(ring: [u8], slots: i64) -> Option<HySlot>
         let off: i64 = slot_at(i)
         if off < 0 or ring.len < SLOT_BYTES or off > ring.len - SLOT_BYTES
             return None
-        if get_u64(ring, off + OFF_STATE) == STATE_DONE
+        if endian_read_u64_le(ring, off + OFF_STATE) == STATE_DONE
             var buf: [56]u8 = [0; 56]
             var b: i64 = 0
             while b < SLOT_BYTES
                 buf[b] = ring[off + b]
                 b += 1
             let loaded: Option<HySlot> = slot_load(@buf)
-            put_u64(ring, off + OFF_STATE, STATE_EMPTY)
+            endian_write_u64_le(ring, off + OFF_STATE, STATE_EMPTY)
             return loaded
         i += 1
     None

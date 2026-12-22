@@ -1,0 +1,97 @@
+# boot: guest memory as a guest kernel starts in it: the kernel's image,
+# the boot page tables, the GDT, the long-mode stub and the words the host
+# and the kernel exchange.
+
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+
+import libvm.error { VmError }
+import libvm.load { Image }
+import libvm.machine {
+    GDTR_GPA, GDT_GPA, GDT_LEN, KSTACK_END, KSTACK_GPA, MAIL_GPA, MAIL_LEN, PAGE, PT_GPA, PT_PAGES,
+    STUB_GPA, STUB_LEN, WINDOW_GPA,
+}
+import libvm.pt { MapError, Tables, tables_new }
+import libvm.stub { Mail, StubError, mail_write, write_gdt, write_gdtr, write_stub }
+import libvm.window { Window }
+
+# The 6-byte GDTR and the 2 bytes after it.
+const GDTR_BYTES: i64 = 8
+
+# Guest memory before the guest has run. The boot tables identity-map what
+# its methods map, for the supervisor.
+pub struct BootMemory
+    window: Window
+    tables: Tables
+
+fn mapped(done: Result<(), MapError>) -> Result<(), VmError>
+    match done
+        Ok(_) => Ok(())
+        Err(_) => Err(VmError.Guest("guest map failed"))
+
+fn fitted(done: Result<(), StubError>, what: VmError) -> Result<(), VmError>
+    match done
+        Ok(_) => Ok(())
+        Err(_) => Err(what)
+
+# Load the GDT, enter long mode on the boot tables and jump to `entry`: the
+# stub, written at `gpa`.
+pub fn place_stub(window: @Window, gpa: u64, entry: u64) -> Result<(), VmError>
+    let stub: Span<u8> = window.fixed(gpa, STUB_LEN)
+    fitted(write_stub(stub, GDTR_GPA, PT_GPA, entry), VmError.Guest("stub does not fit"))
+
+impl BootMemory
+    # `bytes` of fresh guest memory, a whole number of pages, with
+    # everything below the kernel's image mapped.
+    pub fn new(bytes: u64) -> Result<BootMemory, VmError>
+        BootMemory.in_window(Window.mapped(bytes)?)
+
+    # The same in `window`, whose bytes are all zero.
+    pub fn in_window(window: Window) -> Result<BootMemory, VmError>
+        let pool: Span<u8> = window.fixed(PT_GPA, PT_PAGES * (PAGE as i64))
+        var boot = BootMemory {
+            window: window, tables: tables_new(pool.ptr as u64, PT_GPA, PT_PAGES),
+        }
+        boot.map(WINDOW_GPA, PT_GPA + (PT_PAGES as u64) * PAGE - WINDOW_GPA)?
+        Ok(boot)
+
+    # Map `[gpa, gpa + bytes)` in 4 KiB pages. Err(Guest) when the boot
+    # tables' pool is full or the range wraps.
+    pub fn map(self: @&BootMemory, gpa: u64, bytes: u64) -> Result<(), VmError>
+        mapped(self.tables.map_span(gpa, bytes, false))
+
+    # Map `[gpa, gpa + bytes)`, whole 2 MiB pages, in large pages.
+    # Err(Guest) as map, or when either is not a multiple of LARGE_PAGE.
+    pub fn map_large(self: @&BootMemory, gpa: u64, bytes: u64) -> Result<(), VmError>
+        mapped(self.tables.map_large_span(gpa, bytes))
+
+    # Load the kernel `image` planned from `file`, map it and its stacks,
+    # and leave vCPU 0 to enter it from STUB_GPA. The caller has checked that
+    # the image lies in KERNEL_GPA to KERNEL_LIMIT.
+    pub fn load_kernel(self: @&BootMemory, image: @Image, file: [u8]) -> Result<(), VmError>
+        for i in 0..image.loads
+            let seg = image.segs[i]
+            let start: u64 = seg.vaddr & ~(PAGE - 1)
+            self.map(start, seg.vaddr + seg.memsz - start)?
+            match seg.place(self.window.bytes, WINDOW_GPA, file)
+                Ok(_) => pass
+                Err(_) => return Err(VmError.Guest("a load does not fit"))
+        self.map(KSTACK_GPA, KSTACK_END - KSTACK_GPA)?
+        let gdt: Span<u8> = self.window.fixed(GDT_GPA, GDT_LEN)
+        fitted(write_gdt(gdt), VmError.Guest("gdt does not fit"))?
+        let gdtr: Span<u8> = self.window.fixed(GDTR_GPA, GDTR_BYTES)
+        fitted(write_gdtr(gdtr, GDT_GPA), VmError.Guest("gdtr does not fit"))?
+        place_stub(@self.window, STUB_GPA, image.entry)
+
+    # Tell the kernel where the first program's file is, how much memory it
+    # has, and where the boot tables' pool is free: call it after the last
+    # map.
+    pub fn post(
+        self: @&BootMemory, elf_gpa: u64, elf_len: i64, guest_bytes: u64,
+    ) -> Result<(), VmError>
+        let note = Mail {
+            elf_gpa: elf_gpa, elf_len: elf_len as u64,
+            pt_next: self.tables.pages_used() as u64, guest_bytes: guest_bytes,
+        }
+        let mail: Span<u8> = self.window.fixed(MAIL_GPA, MAIL_LEN)
+        fitted(mail_write(mail, @note), VmError.Guest("mail does not fit"))

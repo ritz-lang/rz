@@ -18,6 +18,17 @@ import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.strview { StrView, strview_from_bytes }
 
+import libvm.hyring { ring_pending, ring_submit, ring_take_done, OP_READ, OP_WAIT, WAIT_FOREVER }
+import libvm.load { plan_with, load_bias, Image }
+import libvm.machine {
+    CONCURRENT_GPA, EXIT_GPA, EXIT_MAGIC, GDT_GPA, GDT_LEN, LARGE_PAGE, MAIL_GPA, MAIL_LEN, PAGE,
+    PARK_GPA, PARK_IDLE, PARK_SLICE, PC_PARK, PC_TSS, PT_GPA, PT_PAGES, RESUME_GPA, RING_COUNT,
+    RING_GPA, RING_STRIDE, TSS_BYTES, TSS_IOMAP, TSS_RSP0, TSS_SEL, U64_MAX, VCPU_COUNT_GPA,
+    VCPU_MAX, percpu_page,
+}
+import libvm.pt { LEAF_SUP, PTE_ADDR, PTE_P, PTE_PS, PTE_U, TABLE_FLAGS, Tables, tables_at }
+import libvm.stub { mail_read, write_tss_desc }
+
 import lib.args {
     ARGV_CAP, Accounts, GuestUser, read_account_source, read_arg, read_arg_count, read_bind,
     read_bind_count, read_bridge, read_cwd, read_env, read_env_count, read_launch_path, read_root,
@@ -70,57 +81,53 @@ import lib.synth {
     write_status, write_uptime,
 }
 import lib.layout {
-    ANON_LO, ARCH_GET_FS, ARCH_SET_FS, ARG_BYTES, ARG_GPA, AT_EMPTY_PATH,
-    AT_FDCWD, AT_SYMLINK_NOFOLLOW, E2BIG, ERANGE, LINUX_CHDIR, LINUX_FCHDIR, EAGAIN, EBADF, ECHILD,
-    EALREADY, EDEADLK, EEXIST, EFAULT, EINPROGRESS, ELOOP, EPERM,
-    EPIPE, EINVAL, EISDIR, ELF_FILE_GPA, ELF_FILE_MAX, EACCES, EMFILE, ENFILE, ENAMETOOLONG,
-    EBUSY, ENODEV, ENOENT, ENOLCK,
-    ENOMEM, ENOSYS, ENOTDIR, ENOTTY, ESPIPE, ESRCH, EXIT_GPA, EXIT_MAGIC,
-    F_DUPFD, F_DUPFD_CLOEXEC, FIOCLEX, FIONCLEX, F_GETFD, F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA,
-    IDTR_GPA, LINUX_ARCH_PRCTL, LINUX_BRK, LINUX_CLOSE, LINUX_DUP,
-    LINUX_DUP2, LINUX_EXECVE, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_FCNTL, LINUX_FLOCK, LINUX_FSYNC, LINUX_FDATASYNC,
-    LINUX_FORK, LINUX_TKILL, LINUX_TGKILL, LINUX_VFORK, LINUX_SETUID, LINUX_SETGID, LINUX_FSTAT, LINUX_FUTEX, LINUX_GETDENTS, LINUX_GETEGID, LINUX_GETEUID,
-    LINUX_GETGID, LINUX_GETPGID, LINUX_GETPGRP, LINUX_GETPID, LINUX_GETPPID,
-    LINUX_GETTID, LINUX_GETUID, LINUX_IOCTL, LINUX_KILL, LINUX_LSTAT, LINUX_MMAP,
-    LINUX_LINK, LINUX_TEE, LINUX_CLOCK_NANOSLEEP,
-    LINUX_MPROTECT, LINUX_MUNMAP, LINUX_NANOSLEEP, LINUX_NEWFSTATAT, LINUX_OPEN,
-    LINUX_OPENAT, LINUX_PIPE, LINUX_PIPE2, LINUX_POLL, LINUX_PPOLL, LINUX_SELECT,
-    LINUX_CHMOD, LINUX_FCHMOD, LINUX_FCHMODAT, LINUX_FCHMODAT2, LINUX_RMDIR,
-    LINUX_CHOWN, LINUX_FCHOWN, LINUX_LCHOWN, LINUX_FCHOWNAT, LINUX_SYMLINK, LINUX_SYMLINKAT, ENOEXEC, LINUX_READ, LINUX_RT_SIGACTION,
-    LINUX_RT_SIGPROCMASK, LINUX_SCHED_SETSCHEDULER, LINUX_SCHED_GETPARAM, LINUX_SCHED_GETSCHEDULER, LINUX_SCHED_YIELD, LINUX_SET_ROBUST,
-    LINUX_GETRUSAGE, LINUX_TIMES, LINUX_MLOCK, LINUX_MLOCK2, LINUX_MLOCKALL, LINUX_MUNLOCK,
-    LINUX_MUNLOCKALL, LINUX_SCHED_SETPARAM, LINUX_SCHED_GET_PRIORITY_MAX, LINUX_SCHED_GET_PRIORITY_MIN,
-    LINUX_SCHED_RR_GET_INTERVAL,
-    LINUX_SET_TID, LINUX_SETPGID, LINUX_SETSID, LINUX_STAT,
-    LINUX_UNAME, LINUX_WAIT4, LINUX_WRITE, LINUX_WRITEV, LINUX_CLONE, LINUX_MSYNC,
-    LINUX_GETRLIMIT, LINUX_SETREUID, LINUX_SETREGID, LINUX_GETGROUPS, LINUX_SETGROUPS, LINUX_SETRESUID,
+    ANON_LO, ARCH_GET_FS, ARCH_SET_FS, ARG_BYTES, ARG_GPA, AT_EMPTY_PATH, AT_FDCWD,
+    AT_SYMLINK_NOFOLLOW, E2BIG, ERANGE, LINUX_CHDIR, LINUX_FCHDIR, EAGAIN, EBADF, ECHILD, EALREADY,
+    EDEADLK, EEXIST, EFAULT, EINPROGRESS, ELOOP, EPERM, EPIPE, EINVAL, EISDIR, ELF_FILE_GPA,
+    ELF_FILE_MAX, EACCES, EMFILE, ENFILE, ENAMETOOLONG, EBUSY, ENODEV, ENOENT, ENOLCK, ENOMEM,
+    ENOSYS, ENOTDIR, ENOTTY, ESPIPE, ESRCH, F_DUPFD, F_DUPFD_CLOEXEC, FIOCLEX, FIONCLEX, F_GETFD,
+    F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA, IDTR_GPA, LINUX_ARCH_PRCTL, LINUX_BRK, LINUX_CLOSE,
+    LINUX_DUP, LINUX_DUP2, LINUX_EXECVE, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_FCNTL, LINUX_FLOCK,
+    LINUX_FSYNC, LINUX_FDATASYNC, LINUX_FORK, LINUX_TKILL, LINUX_TGKILL, LINUX_VFORK, LINUX_SETUID,
+    LINUX_SETGID, LINUX_FSTAT, LINUX_FUTEX, LINUX_GETDENTS, LINUX_GETEGID, LINUX_GETEUID,
+    LINUX_GETGID, LINUX_GETPGID, LINUX_GETPGRP, LINUX_GETPID, LINUX_GETPPID, LINUX_GETTID,
+    LINUX_GETUID, LINUX_IOCTL, LINUX_KILL, LINUX_LSTAT, LINUX_MMAP, LINUX_LINK, LINUX_TEE,
+    LINUX_CLOCK_NANOSLEEP, LINUX_MPROTECT, LINUX_MUNMAP, LINUX_NANOSLEEP, LINUX_NEWFSTATAT,
+    LINUX_OPEN, LINUX_OPENAT, LINUX_PIPE, LINUX_PIPE2, LINUX_POLL, LINUX_PPOLL, LINUX_SELECT,
+    LINUX_CHMOD, LINUX_FCHMOD, LINUX_FCHMODAT, LINUX_FCHMODAT2, LINUX_RMDIR, LINUX_CHOWN,
+    LINUX_FCHOWN, LINUX_LCHOWN, LINUX_FCHOWNAT, LINUX_SYMLINK, LINUX_SYMLINKAT, ENOEXEC, LINUX_READ,
+    LINUX_RT_SIGACTION, LINUX_RT_SIGPROCMASK, LINUX_SCHED_SETSCHEDULER, LINUX_SCHED_GETPARAM,
+    LINUX_SCHED_GETSCHEDULER, LINUX_SCHED_YIELD, LINUX_SET_ROBUST, LINUX_GETRUSAGE, LINUX_TIMES,
+    LINUX_MLOCK, LINUX_MLOCK2, LINUX_MLOCKALL, LINUX_MUNLOCK, LINUX_MUNLOCKALL,
+    LINUX_SCHED_SETPARAM, LINUX_SCHED_GET_PRIORITY_MAX, LINUX_SCHED_GET_PRIORITY_MIN,
+    LINUX_SCHED_RR_GET_INTERVAL, LINUX_SET_TID, LINUX_SETPGID, LINUX_SETSID, LINUX_STAT,
+    LINUX_UNAME, LINUX_WAIT4, LINUX_WRITE, LINUX_WRITEV, LINUX_CLONE, LINUX_MSYNC, LINUX_GETRLIMIT,
+    LINUX_SETREUID, LINUX_SETREGID, LINUX_GETGROUPS, LINUX_SETGROUPS, LINUX_SETRESUID,
     LINUX_GETRESUID, LINUX_SETRESGID, LINUX_GETRESGID, LINUX_SETFSUID, LINUX_SETFSGID, LINUX_PRCTL,
-    LINUX_SETRLIMIT, LINUX_SCHED_GETAFFINITY, LINUX_SCHED_SETAFFINITY,
-    LINUX_SIGNALFD, LINUX_TIMERFD_CREATE, LINUX_EVENTFD,
-    LINUX_TIMERFD_SETTIME, LINUX_TIMERFD_GETTIME, LINUX_TIMER_CREATE, LINUX_TIMER_SETTIME,
-    LINUX_TIMER_GETTIME, LINUX_TIMER_GETOVERRUN, LINUX_TIMER_DELETE,
-    LINUX_SIGNALFD4, LINUX_EVENTFD2, LINUX_PRLIMIT64, ENXIO, ENOSPC, EOVERFLOW,
-    LINUX_RT_SIGPENDING, LINUX_RT_SIGQUEUEINFO, LINUX_RT_SIGTIMEDWAIT, LINUX_STATFS, LINUX_CREAT, LINUX_FTRUNCATE, NATIVE_FTRUNCATE,
-    LINUX_PREAD64, LINUX_PWRITE64, LINUX_READV, LINUX_MREMAP, LINUX_MADVISE, LINUX_RT_SIGSUSPEND, LINUX_IO_SETUP,
-    LINUX_PREADV, LINUX_PWRITEV, LINUX_PREADV2, LINUX_PWRITEV2, LINUX_PIDFD_OPEN, LINUX_IO_URING_SETUP, EINTR,
-    LINUX_GETCWD, LINUX_LSEEK, LINUX_MKDIR, LINUX_MKDIRAT, LINUX_READLINK, LINUX_READLINKAT, LINUX_SYMLINK, LINUX_SYMLINKAT, LINUX_RENAME, LINUX_RENAMEAT, LINUX_SYSINFO, LINUX_UNLINK, LINUX_UNLINKAT, LINUX_CLOCK_GETTIME, LINUX_GETRANDOM, LINUX_ACCESS, LINUX_FACCESSAT, LINUX_FSTATFS, LINUX_LINKAT, LINUX_UMASK, LINUX_UTIMENSAT, LOG_GPA, MAIL_GPA,
-    MAIL_LEN, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MSR_FS_BASE, MSR_LSTAR, MSR_SFMASK,
-    MSR_STAR, NATIVE_CLOSE, NATIVE_CLOCK, NATIVE_EXIT, NATIVE_FSTAT,
-    NATIVE_GETDENTS, NATIVE_GETRANDOM,
-    NATIVE_CHMOD, NATIVE_FCHMOD, NATIVE_FSYNC, NATIVE_LINK, NATIVE_LSEEK, NATIVE_LSTAT, NATIVE_READLINK, NATIVE_SYMLINK, NATIVE_MKDIR, NATIVE_OPEN, NATIVE_POLL, NATIVE_READ, NATIVE_RENAME, NATIVE_RMDIR, NATIVE_STAT, NATIVE_STATFS, NATIVE_UNLINK, NATIVE_UTIMENSAT, NATIVE_WRITE, O_CLOEXEC, STATFS_BYTES,
-    PAGE, GDT_GPA, PARK_GPA, PARK_IDLE, PARK_SLICE, PT_GPA,
-    PT_PAGES, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
-    SAVE_NR, SAVE_R10, SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX, SAVE_RIP, SAVE_RFLAGS,
-    NATIVE_VM_TIMER, USER_FLAG_BITS,
-    SAVE_RDI, SAVE_RDX, SAVE_RSI, SAVE_RSP, SESSION_UID, SFMASK, STACK_HI,
-    EXEC_STACK_LO, STACK_LO, STAR, TCGETS, TCSETS, TIOCGPGRP, TIOCSPGRP, TIOCGWINSZ,
-    I64_MAX, U32_MAX, U64_MAX, USER_HI, USER_LO, USER_RFLAGS, VCPU_COUNT_GPA, WNOHANG,
-    FX_FCW_RESET, FX_MXCSR_OFF, FX_MXCSR_RESET, FX_QWORDS, GDT_LEN, LXK_CPUS,
-    PC_CPU, PC_CUR, PC_FX, PC_KSTACK, PC_PF_CR2, PC_PF_ERR, PC_PF_RIP, PC_SAVE, PC_SELF, PC_TSS,
-    PC_TABLES, PC_TLB_SEEN, PC_USER_SAVE, TSS_BYTES, TSS_IOMAP, TSS_RSP0, TSS_SEL, kstack_top,
-    percpu_page, MSR_GS_BASE,
-    MSR_KERNEL_GS_BASE, PC_IDLE, PC_PARK, CONCURRENT_GPA, EXCHANGE_GPA, NATIVE_SHM_NOTIFY,
-    NET_MAP_GPA, NET_STATE_BYTES, NET_STATE_GPA,
+    LINUX_SETRLIMIT, LINUX_SCHED_GETAFFINITY, LINUX_SCHED_SETAFFINITY, LINUX_SIGNALFD,
+    LINUX_TIMERFD_CREATE, LINUX_EVENTFD, LINUX_TIMERFD_SETTIME, LINUX_TIMERFD_GETTIME,
+    LINUX_TIMER_CREATE, LINUX_TIMER_SETTIME, LINUX_TIMER_GETTIME, LINUX_TIMER_GETOVERRUN,
+    LINUX_TIMER_DELETE, LINUX_SIGNALFD4, LINUX_EVENTFD2, LINUX_PRLIMIT64, ENXIO, ENOSPC, EOVERFLOW,
+    LINUX_RT_SIGPENDING, LINUX_RT_SIGQUEUEINFO, LINUX_RT_SIGTIMEDWAIT, LINUX_STATFS, LINUX_CREAT,
+    LINUX_FTRUNCATE, NATIVE_FTRUNCATE, LINUX_PREAD64, LINUX_PWRITE64, LINUX_READV, LINUX_MREMAP,
+    LINUX_MADVISE, LINUX_RT_SIGSUSPEND, LINUX_IO_SETUP, LINUX_PREADV, LINUX_PWRITEV, LINUX_PREADV2,
+    LINUX_PWRITEV2, LINUX_PIDFD_OPEN, LINUX_IO_URING_SETUP, EINTR, LINUX_GETCWD, LINUX_LSEEK,
+    LINUX_MKDIR, LINUX_MKDIRAT, LINUX_READLINK, LINUX_READLINKAT, LINUX_SYMLINK, LINUX_SYMLINKAT,
+    LINUX_RENAME, LINUX_RENAMEAT, LINUX_SYSINFO, LINUX_UNLINK, LINUX_UNLINKAT, LINUX_CLOCK_GETTIME,
+    LINUX_GETRANDOM, LINUX_ACCESS, LINUX_FACCESSAT, LINUX_FSTATFS, LINUX_LINKAT, LINUX_UMASK,
+    LINUX_UTIMENSAT, LOG_GPA, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MSR_FS_BASE,
+    MSR_LSTAR, MSR_SFMASK, MSR_STAR, NATIVE_CLOSE, NATIVE_CLOCK, NATIVE_EXIT, NATIVE_FSTAT,
+    NATIVE_GETDENTS, NATIVE_GETRANDOM, NATIVE_CHMOD, NATIVE_FCHMOD, NATIVE_FSYNC, NATIVE_LINK,
+    NATIVE_LSEEK, NATIVE_LSTAT, NATIVE_READLINK, NATIVE_SYMLINK, NATIVE_MKDIR, NATIVE_OPEN,
+    NATIVE_POLL, NATIVE_READ, NATIVE_RENAME, NATIVE_RMDIR, NATIVE_STAT, NATIVE_STATFS,
+    NATIVE_UNLINK, NATIVE_UTIMENSAT, NATIVE_WRITE, O_CLOEXEC, STATFS_BYTES, SAVE_NR, SAVE_R10,
+    SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX, SAVE_RIP, SAVE_RFLAGS, NATIVE_VM_TIMER,
+    USER_FLAG_BITS, SAVE_RDI, SAVE_RDX, SAVE_RSI, SAVE_RSP, SESSION_UID, SFMASK, STACK_HI,
+    EXEC_STACK_LO, STACK_LO, STAR, TCGETS, TCSETS, TIOCGPGRP, TIOCSPGRP, TIOCGWINSZ, I64_MAX,
+    U32_MAX, USER_HI, USER_LO, USER_RFLAGS, WNOHANG, FX_FCW_RESET, FX_MXCSR_OFF, FX_MXCSR_RESET,
+    FX_QWORDS, PC_CPU, PC_CUR, PC_FX, PC_KSTACK, PC_PF_CR2, PC_PF_ERR, PC_PF_RIP, PC_SAVE, PC_SELF,
+    PC_TABLES, PC_TLB_SEEN, PC_USER_SAVE, kstack_top, MSR_GS_BASE, MSR_KERNEL_GS_BASE, PC_IDLE,
+    EXCHANGE_GPA, NATIVE_SHM_NOTIFY, NET_MAP_GPA, NET_STATE_BYTES, NET_STATE_GPA,
 }
 import lib.linux {
     class_perm, creation_mode,
@@ -133,10 +140,8 @@ import lib.guestpath {
     Binds, PathBuf, PathError, GUEST_PATH_CAP, PATH_BUF_CAP, guest_absolute, guest_link_target,
     host_link_target, host_path, link_destination,
 }
-import lib.load { plan_with, load_bias, Image }
 import lib.fcache { Dropped, FileCache, LineSync, page_key }
 import lib.names { FileNames }
-import lib.pt { tables_at, Tables }
 import lib.shmnames { ShmNames }
 import lib.space { AnonPlace, AnonRange, anon_bytes, AnonError, AnonSpace, GuestBreak, SLOT_CAP }
 import lib.shebang { Shebang, SHEBANG_LINE_MAX, parse_shebang }
@@ -146,7 +151,7 @@ import lib.cow {
     fault_plan, past_eof, pte_private, pte_protect, pte_share, user_leaf, FaultPlan, PTE_COW,
     PTE_LEAF, PTE_PAST_EOF, PTE_SHARED, PTE_W,
 }
-import lib.memplan { guest_plan, GuestPlan, LARGE_PAGE, TaskRoot, PIPE_SLOTS, TASK_CAP, TASK_SLOT_BYTES }
+import lib.memplan { guest_plan, GuestPlan, TaskRoot, PIPE_SLOTS, TASK_CAP, TASK_SLOT_BYTES }
 import lib.cloneask { CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_VM, decode_clone }
 import lib.futex {
     decode_futex, has_waiter, park_waiter, pi_handoff, pi_lock, plan_requeue, plan_wake,
@@ -156,26 +161,20 @@ import lib.epoll {
     EpollTable, Watch, EPOLL_CLOEXEC, EPOLL_CTL_DEL, EPOLL_EVENT_BYTES, EPOLL_WATCH,
     LINUX_EPOLL_CREATE, LINUX_EPOLL_CREATE1, LINUX_EPOLL_CTL, LINUX_EPOLL_PWAIT, LINUX_EPOLL_WAIT,
 }
-import lib.hyring {
-    ring_pending, ring_submit, ring_take_done, OP_NET, OP_NET_CLOSE, OP_NET_MAP, OP_NET_PARK,
-    OP_READ, OP_WAIT, WAIT_FOREVER,
-}
 import lib.netmap { Doorbell, GuestLink, MapRecord, MAP_RECORD_BYTES, SPIN_MS, map_record_load }
 import lib.netsvc { NetService, WAIT_SLICE_MS, net_close, net_serve }
 import lib.dgram { Inbox, Taken }
 import lib.flock { FlockResult, FlockRow, FlockTable, FLOCK_ROWS }
 import lib.loopsock { Backlog, LoopSock, LoopStream }
 import lib.netcall {
-    ECONNREFUSED,
-    ETIMEDOUT, IFREQ_BYTES, Inet4, NetVerb, Release, SockKind, SockTable, StageHead, inet4_parse,
-    open_kind, pair_kind, ENOPROTOOPT, EPROTONOSUPPORT,
-    stage_load, stage_store,
+    ECONNREFUSED, ETIMEDOUT, IFREQ_BYTES, Inet4, NetVerb, Release, SockKind, SockTable, StageHead,
+    inet4_parse, open_kind, pair_kind, ENOPROTOOPT, EPROTONOSUPPORT, stage_load, stage_store,
     EDESTADDRREQ, EISCONN, EMSGSIZE, ENOTCONN, ENOTSOCK, EOPNOTSUPP, LINUX_ACCEPT, LINUX_ACCEPT4,
     LINUX_BIND, LINUX_CONNECT, LINUX_GETPEERNAME, LINUX_GETSOCKNAME, LINUX_GETSOCKOPT, LINUX_LISTEN,
     LINUX_RECVFROM, LINUX_RECVMSG, LINUX_SENDMSG, LINUX_SENDTO, LINUX_SETSOCKOPT, LINUX_SHUTDOWN,
     LINUX_SOCKET, LINUX_SOCKETPAIR, READY_ERR, READY_HUP, READY_IN, SOCK_CLOEXEC, SOCK_DGRAM,
-    SOCK_NONBLOCK, SOCK_STREAM, SOCKADDR_IN_BYTES, STAGE_BYTES, STAGE_DATA,
-    STAGE_HEAD_BYTES, STAGE_NONBLOCK, SOCK_CAP, WAIT_NO_LIMIT,
+    SOCK_NONBLOCK, SOCK_STREAM, SOCKADDR_IN_BYTES, STAGE_BYTES, STAGE_DATA, STAGE_HEAD_BYTES,
+    STAGE_NONBLOCK, SOCK_CAP, WAIT_NO_LIMIT, OP_NET, OP_NET_CLOSE, OP_NET_MAP, OP_NET_PARK,
 }
 import lib.sockopt { OptValue, SockOpts, SOL_SOCKET, SO_TYPE }
 import lib.rtnl {
@@ -183,13 +182,12 @@ import lib.rtnl {
     parse_rtnl_request, parse_sockaddr_nl, txqlen_of, write_ifreq, write_sockaddr_nl,
 }
 import lib.proc {
-    CPU_LIMIT, next_cpu, next_after, next_run, pick_wait, sig_fate, signal_exit_code,
-    status_exited, status_signaled, status_stopped, child_signal, c_int,
-    ChildState, NextRun, RunKind, SigFate, WaitFor, WaitPick, WaitRow, STATUS_CONTINUED,
+    next_cpu, next_after, next_run, pick_wait, sig_fate, signal_exit_code, status_exited,
+    status_signaled, status_stopped, child_signal, c_int, ChildState, NextRun, RunKind, SigFate,
+    WaitFor, WaitPick, WaitRow, STATUS_CONTINUED,
 }
 import lib.ttyline { is_terminal, line_event, LFLAG_ECHO, LFLAG_ICANON, LineEvent }
 import lib.ident { write_group, write_passwd }
-import lib.stub { mail_read, write_tss_desc }
 import driver_abi.wait { EVENT_DATA }
 
 extern var __bss_start: u8
@@ -391,7 +389,7 @@ impl CpuState
     fn fresh() -> CpuState
         CpuState { slice_armed: false, fs_live: None, rt_budget: RtBudget.fresh() }
 
-var g_cpus: [CPU_LIMIT]CpuState
+var g_cpus: [VCPU_MAX]CpuState
 # Changes lxk has made to page tables. invlpg drops a stale entry only on
 # the vCPU that runs it, and every vCPU runs as one guest address space: one
 # whose TLB has seen fewer (its PC_TLB_SEEN) reloads CR3 before it runs a
@@ -442,7 +440,6 @@ const RING_BYTES: i64 = 224
 const POLL_MAX: i64 = 16
 const POLL_FD: i64 = 8
 const POLL_NVAL: u8 = 0x20
-const HOST_READ_MAX: u64 = 256
 const FUTEX_VM_SHIFT: u64 = 48
 const FUTEX_ADDR_MASK: u64 = 0x0000FFFFFFFFFFFF
 const SIG_CAP: i64 = 65
@@ -451,13 +448,6 @@ const TTY_CAP: i64 = 1024
 # words, c_line and c_cc[19]. libc's own struct is larger; glibc passes
 # this one, on its stack.
 const TERM_BYTES: i64 = 36
-const PTE_P: u64 = 1
-const PTE_U: u64 = 4
-# A page-directory entry that is a 2 MiB page, not a table.
-const PTE_PS: u64 = 0x80
-const PTE_ADDR: u64 = 0x000FFFFFFFFFF000
-const TABLE_FLAGS: u64 = 0x27
-const LEAF_SUP: u64 = 0x63
 const POLLIN_BIT: u8 = 1
 const POLLOUT_BIT: u8 = 4
 const POLL_ERR_BIT: u8 = 8
@@ -4566,7 +4556,7 @@ fn invlpg(va: u64)
 fn tlb_seen_of(cpu: i64) -> *u64
     match percpu_page(cpu)
         Some(page) => (page + PC_TLB_SEEN) as *u64
-        None => unreachable("every vCPU below LXK_CPUS has a page")
+        None => unreachable("every vCPU below VCPU_MAX has a page")
 
 # Wait until no other vCPU runs ring 3 on `tables` with a TLB older than
 # lxk's last change. Each one that does gets the IPI, which brings it into
@@ -4580,7 +4570,7 @@ fn shoot_down(tables: u64)
         if cpu != g_cpu
             let page: u64 = match percpu_page(cpu)
                 Some(p) => p
-                None => unreachable("every vCPU below LXK_CPUS has a page")
+                None => unreachable("every vCPU below VCPU_MAX has a page")
             if stale_in_user(page, tables, changes)
                 kick_vcpu(cpu)
                 while stale_in_user(page, tables, changes)
@@ -7237,7 +7227,7 @@ fn boot_task(elf_len: u64)
     g_tasks[0].cpu_timers = [TimerFd.new(); CPU_TIMERS]
     g_tasks[0].cpu_warned = None
     g_tasks[0].altstack = AltStack.none()
-    for cpu in 0..CPU_LIMIT
+    for cpu in 0..VCPU_MAX
         g_cpus[cpu] = CpuState.fresh()
     g_tasks[0].poll_mask = None
     g_tasks[0].sig_wait = 0
@@ -7417,13 +7407,13 @@ fn install_idt()
 # Fill every vCPU's page: its own address and number, the top of its kernel
 # stack, and a task state whose ring-0 stack is that stack.
 fn init_percpu()
-    for cpu in 0..LXK_CPUS
+    for cpu in 0..VCPU_MAX
         let page: u64 = match percpu_page(cpu)
             Some(p) => p
-            None => unreachable("every vCPU below LXK_CPUS has a page")
+            None => unreachable("every vCPU below VCPU_MAX has a page")
         let top: u64 = match kstack_top(cpu)
             Some(t) => t
-            None => unreachable("every vCPU below LXK_CPUS has a stack")
+            None => unreachable("every vCPU below VCPU_MAX has a stack")
         zero_page(page)
         store_u64(page + PC_SELF, page)
         store_u64(page + PC_CPU, cpu as u64)
@@ -7498,7 +7488,7 @@ fn wake_vcpus()
         if cpu != g_cpu and g_entered[cpu] and ready_on(cpu)
             let page: u64 = match percpu_page(cpu)
                 Some(p) => p
-                None => unreachable("every vCPU below LXK_CPUS has a page")
+                None => unreachable("every vCPU below VCPU_MAX has a page")
             if load_u32(page + PC_IDLE) != 0
                 store_u32(page + PC_IDLE, 0)
                 kick_vcpu(cpu)
@@ -7506,7 +7496,7 @@ fn wake_vcpus()
                 kick_vcpu(cpu)
 
 # The vCPUs that have entered lxk, from the host's first start of each.
-var g_entered: [LXK_CPUS]bool
+var g_entered: [VCPU_MAX]bool
 
 # True when a vCPU the host has yet to start has a task: the host starts
 # it only at a park.
@@ -13367,7 +13357,7 @@ pub fn lxk_main() -> i64
     if g_handler == 0
         return stop()
     g_cpu_count = load_u64(VCPU_COUNT_GPA) as i64
-    if g_cpu_count < 1 or g_cpu_count > LXK_CPUS
+    if g_cpu_count < 1 or g_cpu_count > VCPU_MAX
         return stop()
     init_percpu()
     install_idt()
@@ -13595,7 +13585,7 @@ pub fn fault_to_user()
 # entry. A vCPU keeps its GS base (its page) across parks, since with the
 # vCPUs running at once CPU_GPA may name another; on its first entry it has
 # none, and takes the page of the vCPU the host names at CPU_GPA (masked to
-# LXK_CPUS - 1), leaving CPU_TAKEN there for the host. It loads lxk's IDT
+# VCPU_MAX - 1), leaving CPU_TAKEN there for the host. It loads lxk's IDT
 # (IDTR_GPA) before it waits for the kernel lock, so a vector that reaches it there finds lxk's
 # gates and not the host's start-up table, takes that page's kernel stack,
 # applies finished reads, and returns into whichever task schedule planted.

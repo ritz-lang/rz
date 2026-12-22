@@ -1,0 +1,186 @@
+# serve: which requests on the ring are libvm's, which are the
+# personality's, and what each leaves in its slot.
+import ritzlib.errno { Errno }
+import ritzlib.fd { Pipe, pipe }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+
+import libvm.hyring {
+    HySlot, OP_PERSONALITY, OP_READ, OP_WAIT, RING_SLOTS, STATE_DONE, STATE_SUBMITTED,
+    WAIT_FOREVER, ring_submit, slot_load,
+}
+import libvm.machine { KERNEL_GPA, RING_COUNT, RING_GPA, RING_STRIDE }
+import libvm.serve { ExitHandler, InputWait, RingPass, Served, service_ring }
+import libvm.window { GuestMemory }
+
+import test.support.guest_window { fresh_window }
+
+const OP_ANSWER: u64 = OP_PERSONALITY
+const OP_RELEASE: u64 = OP_PERSONALITY + 1
+const OP_STRANGE: u64 = OP_PERSONALITY + 2
+const BUFFER: u64 = KERNEL_GPA
+
+# A personality that knows two operations, and what it was asked.
+struct FakeHandler
+    calls: i64
+    last_fd: u64
+
+impl ExitHandler for FakeHandler
+    fn serve(self: @&FakeHandler, memory: @GuestMemory, slot: @HySlot) -> Served
+        self.calls += 1
+        self.last_fd = slot.fd
+        match slot.op
+            OP_ANSWER => Served.Answered(slot.len as i64 + 1)
+            OP_RELEASE => Served.Unawaited
+            _ => Served.Unknown
+
+fn ring_of(memory: @GuestMemory) -> Span<u8>
+    memory.window.fixed(RING_GPA, RING_COUNT * (RING_STRIDE as i64))
+
+fn guest_memory() -> GuestMemory
+    GuestMemory { vm: 0, window: fresh_window() }
+
+# Post a request, as the guest kernel does: its slot.
+[[test_helper]]
+fn post(memory: @GuestMemory, op: u64, fd: i32, gpa: u64, len: u64) -> i64
+    match ring_submit(ring_of(memory), RING_SLOTS, op, fd as u64, gpa, len, 0)
+        Some(at) => at
+        None =>
+            assert false, "a free slot"
+            0
+
+[[test_helper]]
+fn slot_of(memory: @GuestMemory, index: i64) -> HySlot
+    let ring: Span<u8> = ring_of(memory)
+    match slot_load(ring.slice(index * (RING_STRIDE as i64), ring.len))
+        Some(slot) => slot
+        None =>
+            assert false, "a whole slot"
+            HySlot {}
+
+[[test_helper]]
+fn fresh_pipe() -> Pipe
+    match pipe()
+        Ok(p) => p
+        Err(_) =>
+            assert false, "a pipe"
+            Pipe {}
+
+[[test]]
+fn test_an_empty_ring_does_nothing() -> i32
+    let memory: GuestMemory = guest_memory()
+    var handler = FakeHandler { calls: 0, last_fd: 0 }
+    let done: RingPass = service_ring(@memory, @&handler, InputWait.Slice)
+    assert not done.served and not done.waiting, "nothing posted"
+    assert handler.calls == 0, "nobody asked"
+    0
+
+[[test]]
+fn test_a_personality_request_gets_the_handlers_result() -> i32
+    let memory: GuestMemory = guest_memory()
+    var handler = FakeHandler { calls: 0, last_fd: 0 }
+    let answer: i64 = post(@memory, OP_ANSWER, 7, 0, 41)
+    let release: i64 = post(@memory, OP_RELEASE, 9, 0, 5)
+    let done: RingPass = service_ring(@memory, @&handler, InputWait.Slice)
+    assert done.served and not done.waiting, "both completed"
+    assert handler.calls == 2, "one call each"
+    assert handler.last_fd == 9, "in the order of their slots"
+    let answered: HySlot = slot_of(@memory, answer)
+    assert answered.state == STATE_DONE, "done"
+    assert answered.result == 42, "the handler's result"
+    let released: HySlot = slot_of(@memory, release)
+    assert released.state == STATE_DONE and released.result == 0, "done, with nothing to tell"
+    0
+
+[[test]]
+fn test_a_request_nobody_knows_stays_posted() -> i32
+    let memory: GuestMemory = guest_memory()
+    var handler = FakeHandler { calls: 0, last_fd: 0 }
+    let at: i64 = post(@memory, OP_STRANGE, 0, 0, 0)
+    let done: RingPass = service_ring(@memory, @&handler, InputWait.Slice)
+    assert not done.served and not done.waiting, "no progress"
+    assert slot_of(@memory, at).state == STATE_SUBMITTED, "still there"
+    0
+
+[[test]]
+fn test_a_read_lands_in_guest_memory() -> i32
+    let memory: GuestMemory = guest_memory()
+    var handler = FakeHandler { calls: 0, last_fd: 0 }
+    var p: Pipe = fresh_pipe()
+    defer p.read.close()
+    assert p.write.write_all("hello").is_ok(), "input"
+    p.write.close()
+    let short: i64 = post(@memory, OP_READ, p.read.raw(), BUFFER, 3)
+    assert service_ring(@memory, @&handler, InputWait.Block).served, "input is there"
+    assert slot_of(@memory, short).result == 3, "no more than it asked for"
+    assert memory.window.fixed(BUFFER, 3)[2] == 'l', "the bytes"
+    let outside: i64 = post(@memory, OP_READ, p.read.raw(), 0, 1)
+    assert service_ring(@memory, @&handler, InputWait.Block).served, "refused is served"
+    assert slot_of(@memory, outside).result == -(Errno.Fault.code() as i64), "not guest memory"
+    let rest: i64 = post(@memory, OP_READ, p.read.raw(), BUFFER, 4096)
+    assert service_ring(@memory, @&handler, InputWait.Block).served, "the last byte"
+    assert slot_of(@memory, rest).result == 1, "what there is"
+    let end: i64 = post(@memory, OP_READ, p.read.raw(), BUFFER, 8)
+    assert service_ring(@memory, @&handler, InputWait.Block).served, "the writer is gone"
+    assert slot_of(@memory, end).result == 0, "end of input"
+    assert handler.calls == 0, "a read is libvm's own"
+    0
+
+[[test]]
+fn test_a_read_with_no_descriptor_or_no_room_ends_at_once() -> i32
+    let memory: GuestMemory = guest_memory()
+    var handler = FakeHandler { calls: 0, last_fd: 0 }
+    let bad: i64 = post(@memory, OP_READ, -1, BUFFER, 8)
+    let none: i64 = post(@memory, OP_READ, -1, BUFFER, 0)
+    assert service_ring(@memory, @&handler, InputWait.Block).served, "both end"
+    assert slot_of(@memory, bad).result == -(Errno.BadF.code() as i64), "the host's errno"
+    assert slot_of(@memory, none).result == 0, "a read of nothing touches no descriptor"
+    0
+
+[[test]]
+fn test_a_slice_with_no_input_leaves_reads_and_waits_posted() -> i32
+    let memory: GuestMemory = guest_memory()
+    var handler = FakeHandler { calls: 0, last_fd: 0 }
+    var p: Pipe = fresh_pipe()
+    defer p.read.close()
+    defer p.write.close()
+    let read: i64 = post(@memory, OP_READ, p.read.raw(), BUFFER, 8)
+    let wait: i64 = post(@memory, OP_WAIT, p.read.raw(), 0, WAIT_FOREVER)
+    let done: RingPass = service_ring(@memory, @&handler, InputWait.Slice)
+    assert done.waiting and not done.served, "waiting is not progress"
+    assert slot_of(@memory, read).state == STATE_SUBMITTED, "the read is still posted"
+    assert slot_of(@memory, wait).state == STATE_SUBMITTED, "and the wait"
+    0
+
+[[test]]
+fn test_a_wait_ends_with_input_or_its_limit_and_reads_nothing() -> i32
+    let memory: GuestMemory = guest_memory()
+    var handler = FakeHandler { calls: 0, last_fd: 0 }
+    var p: Pipe = fresh_pipe()
+    defer p.read.close()
+    defer p.write.close()
+    let limited: i64 = post(@memory, OP_WAIT, p.read.raw(), 0, 1)
+    assert service_ring(@memory, @&handler, InputWait.Slice).served, "a millisecond passed"
+    assert slot_of(@memory, limited).state == STATE_DONE, "with no input"
+    assert p.write.write_all("k").is_ok(), "a key"
+    let forever: i64 = post(@memory, OP_WAIT, p.read.raw(), 0, WAIT_FOREVER)
+    let read: i64 = post(@memory, OP_READ, p.read.raw(), BUFFER, 8)
+    assert service_ring(@memory, @&handler, InputWait.Slice).served, "input ends it"
+    assert slot_of(@memory, forever).state == STATE_DONE, "the wait"
+    assert slot_of(@memory, read).result == 1, "the key was left for the read"
+    0
+
+[[test]]
+fn test_an_answer_puts_off_waits_but_not_an_unawaited_request() -> i32
+    let memory: GuestMemory = guest_memory()
+    var handler = FakeHandler { calls: 0, last_fd: 0 }
+    let wait: i64 = post(@memory, OP_WAIT, -1, 0, WAIT_FOREVER)
+    post(@memory, OP_ANSWER, 0, 0, 0)
+    let first: RingPass = service_ring(@memory, @&handler, InputWait.Block)
+    assert first.served and not first.waiting, "the answer alone"
+    assert slot_of(@memory, wait).state == STATE_SUBMITTED, "a task waits for the answer first"
+    post(@memory, OP_RELEASE, 0, 0, 0)
+    assert service_ring(@memory, @&handler, InputWait.Block).served, "the next pass"
+    assert slot_of(@memory, wait).state == STATE_DONE, "nobody waits for a release"
+    0

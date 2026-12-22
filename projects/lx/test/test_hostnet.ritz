@@ -1,0 +1,72 @@
+# hostnet: which requests on the hypercall ring are lx's, and what they
+# get with no netd to serve them.
+import ritzlib.mapping { mmap_anon }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+
+import libvm.hyring { HySlot, OP_READ, OP_WAIT }
+import libvm.machine { KSTACK_END, WINDOW_GPA }
+import libvm.serve { ExitHandler, Served }
+import libvm.window { GuestMemory, Window }
+
+import lib.hostnet { HostNet }
+import lib.layout { EFAULT }
+import lib.netcall { ENETDOWN, OP_NET, OP_NET_CLOSE, OP_NET_MAP, OP_NET_PARK }
+
+[[test_helper]]
+fn guest_memory() -> GuestMemory
+    let bytes: Span<u8> = match mmap_anon((KSTACK_END - WINDOW_GPA) as i64)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "memory for a window"
+            return GuestMemory {}
+    GuestMemory { vm: 0, window: Window { bytes: bytes } }
+
+fn request(op: u64) -> HySlot
+    HySlot { op: op, fd: 3, gpa: 0, len: 0 }
+
+[[test_helper]]
+fn answer(served: Served) -> i64
+    match served
+        Answered(result) => result
+        Unawaited =>
+            assert false, "a task waits for it"
+            0
+        Unknown =>
+            assert false, "it is lx's"
+            0
+
+[[test]]
+fn test_socket_requests_are_answered_without_netd() -> i32
+    let memory: GuestMemory = guest_memory()
+    var net: HostNet = HostNet.new()
+    assert answer(net.serve(@memory, @request(OP_NET))) == EFAULT, "a stage outside the guest"
+    assert answer(net.serve(@memory, @request(OP_NET_MAP))) == ENETDOWN, "no netd to attach to"
+    assert answer(net.serve(@memory, @request(OP_NET_PARK))) == 0, "nothing to wait for"
+    assert net.tier().eq("1g"), "a refused map leaves the calls on the ring"
+    0
+
+[[test]]
+fn test_a_close_is_awaited_by_nobody() -> i32
+    let memory: GuestMemory = guest_memory()
+    var net: HostNet = HostNet.new()
+    match net.serve(@memory, @request(OP_NET_CLOSE))
+        Unawaited => pass
+        Answered(_) =>
+            assert false, "no task waits for a close"
+        Unknown =>
+            assert false, "it is lx's"
+    net.close()
+    0
+
+[[test]]
+fn test_other_operations_are_not_lxs() -> i32
+    let memory: GuestMemory = guest_memory()
+    var net: HostNet = HostNet.new()
+    for op in [OP_READ, OP_WAIT, OP_NET_PARK + 1]
+        match net.serve(@memory, @request(op))
+            Unknown => pass
+            Answered | Unawaited =>
+                assert false, "lx has no such operation"
+    0
