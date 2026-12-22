@@ -612,6 +612,32 @@ def test_build_only_stages_nothing(ws):
     assert not ws["bin"].exists()
 
 
+def test_a_build_line_reaches_the_log_while_its_package_builds(ws, tmp_path):
+    # A CI log is a pipe: a line held back until its package finishes is a
+    # step that looks hung for as long as its slowest package builds.
+    go = tmp_path / "go"
+    _exe(ws["root"] / "rz", f'echo "compiling $2"\n'
+         f'for _ in $(seq 100); do [ -e {go} ] && exit 0; sleep 0.1; done\nexit 1\n')
+    proc = subprocess.Popen(
+        [sys.executable, str(ws["root"] / "projects/indium/tools/indium_build.py"),
+         "stage", "--build-only"],
+        env={**{k: v for k, v in ws["env"].items() if k != "PYTHONUNBUFFERED"},
+             "RITZ1_MAKE": "true"},
+        stdout=subprocess.PIPE, text=True)
+    try:
+        seen = []
+        while not go.exists():
+            line = proc.stdout.readline()
+            assert line, f"rz exited before its line reached the log: {seen}"
+            seen.append(line)
+            if line.startswith("compiling "):
+                go.touch()
+    finally:
+        go.touch()
+        proc.communicate(timeout=60)
+    assert proc.returncode == 0
+
+
 def test_stage_fails_when_a_planned_elf_is_missing(ws):
     _exe(ws["root"] / "rz", "exit 0\n")
     r = stage(ws)

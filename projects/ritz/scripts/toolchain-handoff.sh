@@ -12,8 +12,9 @@
 # `seed` installs it with fresh mtimes (tools/toolchain_gate.py seed), so the
 # job's `make ritz1-bootstrap` is a no-op instead of a second bootstrap.
 # The native rz goes with them (rz-<key>.tar: projects/rz/build, the
-# binaries `./rz` builds with ritz0 and the key it stamps them with), so a
-# job's first `./rz` runs it instead of building rz and rz.harland.
+# binaries `./rz` builds with ritz0 and the key it stamps them with, and
+# the projects/ritz/runtime shim objects that build lowered), so a job's
+# first `./rz` runs it instead of building rz and rz.harland.
 #
 # The hand-off directory is $RZ_TOOLCHAIN_HANDOFF, else
 # $RUNNER_TEMP/rz-toolchain-handoff (CI, where actions/upload-artifact and
@@ -41,6 +42,7 @@ else
 fi
 BUILD=projects/ritz/ritz1/build
 NATIVE=projects/rz/build
+RUNTIME=projects/ritz/runtime
 
 case "$1" in
 pack)
@@ -64,7 +66,11 @@ pack)
     cp -al "$BUILD" "$stage/rz/$BUILD" 2>/dev/null || cp -a "$BUILD" "$stage/rz/$BUILD"
     python3 projects/ritz/tools/toolchain_tarball.py pack \
         --rz "$stage/rz" --toolchain "$stage/toolchain" --key "$KEY" --out "$DIR" >/dev/null
-    tar -cf "$DIR/rz-$KEY.tar" "$NATIVE"
+    # With it, the runtime shim objects it lowered and their records: a
+    # seeded rz.harland is current, so no seeded `./rz` lowers them again.
+    shopt -s nullglob
+    shims=("$RUNTIME"/*.o "$RUNTIME"/*.o.source "$RUNTIME"/*.o.producer)
+    tar -cf "$DIR/rz-$KEY.tar" "$NATIVE" "${shims[@]}"
     echo "=== Handed off toolchain-$KEY to $DIR ==="
     ;;
 seed)

@@ -2775,6 +2775,28 @@ fn f(t: T) -> T
         MoveChecker().check_instances(module)
         assert fns and all(not hasattr(fn, 'field_moves') for fn in fns)
 
+    def test_the_module_is_registered_once_for_all_its_instances(self, monkeypatch):
+        """Registering the module is most of a check's cost: once per
+        instance made a module's check its instances times its size."""
+        from type_checker import TypeChecker
+        module, _ = self.instances("""
+fn twice<X>(x: X) -> i32
+    return eat<X>(x) + eat<X>(x)
+
+fn thrice<X>(x: X) -> i32
+    return eat<X>(x) + eat<X>(x) + eat<X>(x)
+
+fn f(t: T, u: T) -> i32
+    return twice<T>(t) + thrice<T>(u)
+""")
+        registered = []
+        register = TypeChecker._register
+        monkeypatch.setattr(TypeChecker, '_register',
+                            lambda self, m: registered.append(m) or register(self, m))
+        errors = MoveChecker().check_instances(module)
+        assert len(registered) == 1
+        assert sorted(e.reason.count("use of moved value: `x`") for e in errors) == [1, 1, 1]
+
 
 class TestMoveOutOfArrayElement:
     """A by-value read of a move-only `a[i]`, or of a move-only field of one,

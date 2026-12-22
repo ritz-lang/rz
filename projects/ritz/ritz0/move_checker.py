@@ -141,16 +141,19 @@ class MoveChecker(MoveWalk):
                 fns.extend(item.methods)
         impls = {id(m): item for item in module.items
                  if isinstance(item, rast.ImplBlock) for m in item.methods}
-        for fn in fns:
-            if any(self.types.is_move_only(a) for a in getattr(fn, 'instance_args', ())):
-                body = copy.deepcopy(fn)
-                # The copy's own types: the table holds the original's nodes.
-                self.typed = typed.type_bodies(module, [(body, impls.get(id(fn)))])
-                first_error = len(self.errors)
-                self._check_fn(body)
-                # Each names where the instance was instantiated.
-                for error in self.errors[first_error:]:
-                    add_notes(error, fn)
+        pairs = [(fn, copy.deepcopy(fn)) for fn in fns
+                 if any(self.types.is_move_only(a) for a in getattr(fn, 'instance_args', ()))]
+        if pairs:
+            # The copies' own types, typed together against one registration
+            # of the module's declarations.
+            self.typed = typed.type_bodies(
+                module, [(body, impls.get(id(fn))) for fn, body in pairs])
+        for fn, body in pairs:
+            first_error = len(self.errors)
+            self._check_fn(body)
+            # Each names where the instance was instantiated.
+            for error in self.errors[first_error:]:
+                add_notes(error, fn)
         kept = (ref_rules.MOVE_OUT_OF_REF, array_rules.FILL_MOVE_ONLY,
                 array_rules.MOVE_OUT_OF_ELEMENT)
         self.errors = [e for e in self.errors if e.reason in kept or e.after_move]

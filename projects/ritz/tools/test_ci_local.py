@@ -3016,6 +3016,49 @@ def test_the_handoff_script_refuses_what_it_cannot_hand_off(tmp_path):
 
 
 @pytest.mark.integration
+def test_the_handoff_carries_the_runtime_shims_the_native_rz_lowered(tmp_path):
+    # The seeded rz.harland is current, so a seeded job's `./rz` never
+    # lowers runtime/ritz_start.harland.x86_64.ll; whatever links that
+    # object itself (rz's test_harland_ritzunit) needs the toolchain job's.
+    script = HERE.parent / "scripts" / "toolchain-handoff.sh"
+    repo = tmp_path / "repo"
+    tools = repo / "projects/ritz/tools"
+    tools.mkdir(parents=True)
+    _git(repo, "init", "-q")
+    # The key, the tarball and the seed are toolchain_tarball's and
+    # toolchain_gate's own tests; here they only name the one key.
+    (tools / "builder_src_key.py").write_text("print('k1')\n")
+    (tools / "toolchain_tarball.py").write_text(
+        "import pathlib, sys\n"
+        "out = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])\n"
+        "(out / 'toolchain-k1.json').write_text('{}')\n")
+    (tools / "toolchain_gate.py").write_text("")
+    built = {"projects/ritz/ritz1/build/ritz1_bootstrap": "bootstrap",
+             "projects/ritz/ritz1/build/ritz1": "ritz1",
+             "projects/rz/build/debug/rz": "rz",
+             "projects/rz/build/.native-key": "k1"}
+    shims = {f"projects/ritz/runtime/{shim}{suffix}": f"{shim}{suffix}"
+             for shim in ("ritz_start.harland.x86_64.o", "ritz_start.x86_64.clang.o")
+             for suffix in ("", ".source", ".producer")}
+    for rel, text in {**built, **shims}.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text)
+        (repo / rel).chmod(0o755)
+    (repo / "projects/ritz/runtime/ritz_start.harland.x86_64.ll").write_text("tracked")
+    env = {**{k: v for k, v in os.environ.items() if k != "RUNNER_TEMP"},
+           "RZ_TOOLCHAIN_HANDOFF": str(tmp_path / "handoff")}
+    r = subprocess.run(["bash", str(script), "pack"], cwd=repo, env=env,
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    for rel in shims:
+        (repo / rel).unlink()
+    r = subprocess.run(["bash", str(script), "seed"], cwd=repo, env=env,
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert {rel: (repo / rel).read_text() for rel in shims if (repo / rel).exists()} == shims
+
+
+@pytest.mark.integration
 def test_parallel_runs_a_job_after_its_needs_with_a_share_and_the_handoff(
         tmp_path, monkeypatch, capsys):
     # first and loner start together on 12: 6 each.  left and right start

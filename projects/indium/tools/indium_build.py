@@ -343,9 +343,11 @@ class Stager:
                + select)
         proc = subprocess.Popen(cmd, env=self.env, stdout=subprocess.PIPE, text=True)
         for line in proc.stdout:
+            # Line by line: a CI log is a pipe, which would hold the
+            # package's whole build back until it finished.
             sys.stdout.write(line)
+            sys.stdout.flush()
             log.append(line.rstrip("\n"))
-        sys.stdout.flush()
         rc = proc.wait()
         if rc == EXIT_SETUP:
             print(f"SETUP ERROR: build of {pkg.name}: a toolchain binary is missing",

@@ -456,7 +456,10 @@ def test_toolchain_build_takes_rz_toolchain_seed_key(tmp_path):
     _published_toolchain(tmp_path, KEY)
     result, calls = _toolchain_build(tmp_path, RZ_TOOLCHAIN_SEED="fedcba9876543210")
     assert result.returncode == 0, result.stderr
-    assert calls == ["-C projects/ritz ritz1-bootstrap SEED=fedcba9876543210|"]
+    # A job handed the build has no cache to resolve the key from: the
+    # build keeps its seed, or that job's make rebuilds ritz1 with ritz0.
+    assert calls == ["-C projects/ritz ritz1-bootstrap SEED=fedcba9876543210|",
+                     "-s -C projects/ritz/ritz1 pin-seed SEED=fedcba9876543210|"]
 
 
 def test_toolchain_build_seeds_from_the_base_when_nothing_is_published(tmp_path):
@@ -502,7 +505,9 @@ def test_toolchain_build_prefers_a_published_seed_to_the_base(tmp_path):
     _published_toolchain(tmp_path, KEY)
     result, calls = _toolchain_build(tmp_path, RZ_TOOLCHAIN_SEED_BASE="HEAD")
     assert result.returncode == 0, result.stderr
-    assert [c.split("|")[0] for c in calls] == [f"-C projects/ritz ritz1-bootstrap SEED={KEY}"]
+    assert [c.split("|")[0] for c in calls] == [
+        f"-C projects/ritz ritz1-bootstrap SEED={KEY}",
+        f"-s -C projects/ritz/ritz1 pin-seed SEED={KEY}"]
 
 
 def test_toolchain_build_fails_when_the_base_seed_does_not_build(tmp_path):
