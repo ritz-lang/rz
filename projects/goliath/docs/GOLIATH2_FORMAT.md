@@ -1339,6 +1339,9 @@ what it has been shown not to do.
   datasets apart, locks one while the other is read, replays one's log past
   commits of the other, destroys one locked and one open with every block
   back, rotates one's key, and scrubs and checks them without a key.
+  `test/test_dataset_key_table.ritz` loads a key more times than its table
+  has entries, in one mount and across mounts, and cuts the power after every
+  write of a load that shortens the table.
   `test/test_dataset_crash.ritz` cuts the power after every write of a
   commit and of a sync that touch both: each comes back whole and of the
   same group. `test/test_sec_datasets.ritz` stores what a disk writer
@@ -1528,6 +1531,30 @@ nodes of a dataset beside the system one, `goliath2 node`, so no
 same load drops every entry that no node, record or log block of the held
 states names (the mount's walk) and that no earlier load of the volume
 added. A read-only load adds nothing and opens with every entry.
+
+**The table stays short.** A load that leaves more than 32 entries
+(`DATASET_KEYS_KEPT`) shortens the table once it has caught up
+(`Volume.shorten_table`), so 64 bounds neither the loads of a mount nor the
+mounts whose blocks are still reached:
+
+1. It walks the dataset's tree and counts the blocks of the nodes and
+   records under each entry (`src/key_usage.ritz`).
+2. While more than 16 entries seal something, it writes what the smallest of
+   them seal again, under the entry it just added: at most 64 MiB in one
+   load, or, past 48 entries, whatever leaves 48. The small remains of many
+   sessions merge, and an entry that holds most of the dataset is left alone.
+3. It stores the record without the entries that no longer seal anything.
+
+Each step is an ordinary group. The record drops an entry in the group that
+holds the last block written again from under it, or a later one, so every
+committed state's record has each entry its own tree names, and a cut leaves
+a longer table for the next load. The salts of the entries that stay do not
+change and a dropped entry's key seals nothing more, so no (key, nonce) pair
+repeats. A pool with no room to write blocks again still drops the entries
+that seal nothing. A volume opened without its log also keeps every entry
+the mount's walk found, since a waiting log's blocks may be under them. A
+record no copy holds keeps its entry, and a tree with a node no copy holds
+is not shortened, for what is under it is unknown.
 
 The records of the dataset open only under its key: the machine key alone
 names a dataset index it does not hold (`KeyError.NoEntry`), and an
