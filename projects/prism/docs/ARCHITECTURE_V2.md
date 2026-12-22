@@ -629,7 +629,7 @@ its apps and `PATH`, and its files join the rows when the answer comes.
 | Executable | spawn in a new terminal pane |
 | Directory | not listed |
 | File | the session-control request `open PATH`: `prism-session` spawns the app registered for it. The single-process desktop, with no `prism-session`, runs that app on the file in a new pane |
-| Command line with arguments or no match | the session-control request `run LINE`: `prism-session` starts the registry's terminal as `prismterm -e LINE`, which runs `rzsh -c LINE`. The single-process desktop runs the same `rzsh -c LINE` in a new pane |
+| Command line with arguments or no match | the session-control request `run LINE`: `prism-session` starts the registry's terminal as `prismterm --hold -e LINE`, which runs `rzsh -c LINE` and keeps what it printed on the screen until a key is typed; a line that leaves the screen blank, as a full-screen program does, closes its pane when it exits. The single-process desktop runs the same `rzsh -c LINE` in a new pane |
 
 `Ctrl+Enter` on a file opens the **"Open with"** chooser instead of the
 default handler. The chooser lists handlers registered for the file's
@@ -732,7 +732,7 @@ Verified against the tree at the time of writing.
 | **M3** | `prism-wm`: layout tree, focus, the ALT chords, ten desktops, the wallpaper | every chord in the table works once, and repeats are ignored; selecting a pane never reorders the tiles, and moving one stops at either end; `mode=prism` boots the split session again |
 | **M4** | Terminal performance and alpha | streaming bench meets its budget; a semitransparent theme composites correctly |
 | **M5** | Application precedent: DOOM and the browser as clients | DOOM fullscreen at native scale; two clients composited |
-| **M6** | Launcher, file index, `prism-open`, Buddhafinger graphical driver | `Alt+\`` finds a file, opens it in the chosen app |
+| **M6** | Launcher, file index, `prism-open`, Buddhafinger graphical driver | `Alt+\`` finds a file, opens it in the chosen app, starts DOOM and runs a command line, on `mode=prism-v2` (`test_prism_boot.sh`'s `launch` stage) |
 | **M7** | Carousel and GPU | workspace transitions render offscreen; virtio-gpu page flip |
 
 M0 is first because every later slice depends on clients holding real

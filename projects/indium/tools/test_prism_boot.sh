@@ -166,9 +166,13 @@
 #                        the BMP, r turns it, 1 and the arrows pan it, 0
 #                        fits it, and Escape quits; after it, each
 #                        M3 chord reaches prism-wm once and tiles,
-#                        focuses, moves or switches desktops; last, Alt+`
-#                        and `e1m1` list DOOM's WAD from prism-wm's file
-#                        index and Enter opens it in DOOM),
+#                        focuses, moves or switches desktops; last, from
+#                        Alt+`: `doom` starts DOOM, Ctrl+Enter on
+#                        hello.txt opens it in Buddhafinger from the "Open
+#                        with" chooser, `e1m1` lists DOOM's WAD from
+#                        prism-wm's file index and Enter opens it in DOOM,
+#                        and `echo m6-ok` runs in a terminal pane that
+#                        keeps its output),
 #                        edit (the split session: `prism-open` of a text
 #                        file at the prompt opens buddhafinger in its own
 #                        window, which takes `:wq` and saves),
@@ -326,6 +330,9 @@ cleanup() {
         if [ -e "$WORK/vkcube-window-serial.log" ]; then
             cp "$WORK/vkcube-window-serial.log" "$KEEP_WORK/prism-vkcube-window-serial.log"
         fi
+        if [ -e "$WORK/launch-serial.log" ]; then
+            cp "$WORK/launch-serial.log" "$KEEP_WORK/prism-launch-serial.log"
+        fi
         if [ -e "$WORK/music-serial.log" ]; then
             cp "$WORK/music-serial.log" "$KEEP_WORK/prism-music-serial.log"
             cp "$WORK/music/out.wav" "$KEEP_WORK/music/" 2>/dev/null
@@ -370,6 +377,7 @@ pack_initramfs() {
         --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
         --file "$INDIUM_DIR/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png" \
         --dir "$PROJECTS_DIR/imgview/test/gate:/share/imgview" \
+        --dir "$INDIUM_DIR/test/fixtures/m6:/share/m6" \
         --file "$WORK/jamzgate.wav:/share/jamz/jamzgate.wav" \
         "$@" --output "$out" >/dev/null
 }
@@ -728,8 +736,9 @@ boot_gpu_grant() {
 }
 
 # The split session to its first prompt, then calc from prism-wm's
-# launcher, every M3 chord, and DOOM's WAD found in the launcher's file
-# rows and opened (prism_m1.py launch).
+# launcher, every M3 chord, and M6's gate from the launcher: DOOM by name, a
+# text file in the chooser's app, DOOM's WAD and a command line
+# (prism_m1.py launch).
 boot_launch() {
     local dir="$WORK/launch"
     mkdir -p "$dir"
@@ -1482,7 +1491,11 @@ stage_launch() {
     printf '%s\n' "$out"
     boot_times launch "$WORK/launch-serial.log"
     if [ "$rc" -eq 0 ]; then
-        for marker in "WM " "LAUNCHER " "FLOAT " "CALC " "CLICK " "FOCUS " "TITLE " "CLOSE " "BACK " "VIEW " "VIEW BMP " "VIEW GIF " "VIEW PREVIOUS " "VIEW ROTATE " "VIEW PAN " "VIEW FIT " "CHORD Alt+Enter" "CHORD Alt+2 changed" "CHORD Alt+1 changed" "CHORD 20 chords" "FIND " "OPEN "; do
+        for marker in "WM " "LAUNCHER " "FLOAT " "CALC " "CLICK " "FOCUS " "TITLE " "CLOSE " "BACK " "VIEW " "VIEW BMP " "VIEW GIF " "VIEW PREVIOUS " "VIEW ROTATE " "VIEW PAN " "VIEW FIT " "CHORD Alt+Enter" "CHORD Alt+2 changed" "CHORD Alt+1 changed" "CHORD 20 chords" \
+                      "DOOM DOOM's game is up" "DOOM Escape and the menu's QUIT ended DOOM" \
+                      "FIND hello.txt " "CHOOSE Ctrl+Enter " "CHOOSE Enter " "CHOOSE buddhafinger " "CHOOSE :q " \
+                      "FIND e1m1 " "OPEN Enter " "OPEN DOOM's game is up" "OPEN Escape and the menu's QUIT ended DOOM" \
+                      "RUN Enter " "RUN the new terminal pane shows m6-ok" "RUN a key closed "; do
             if ! printf '%s\n' "$out" | grep -qF "$marker"; then
                 echo "FAIL: the launch boot did not report '$marker'" >&2
                 rc=1
@@ -1496,7 +1509,7 @@ stage_launch() {
         tail -20 "$WORK/launch-serial.log" | sed 's/^/  launch: /' >&2
     fi
     [ "$rc" -eq 0 ] || return 1
-    echo "PASS: in the split session, Alt+\` and calc in prism-wm's launcher started calc floating, centred at its fixed size; 12*3 showed 36, typed and then clicked on its buttons; a click on the terminal took the keyboard back from calc; open showed a PNG in the image viewer, Right showed a JPEG, = zoomed, Right a BMP and an animated GIF that plays, Left the BMP again, r turned it, 1 and the arrows panned it at 1:1, 0 fitted it, Escape quit it; each M3 chord reached prism-wm once and tiled, focused, moved and switched desktops; Alt+\` and e1m1 listed DOOM's WAD from prism-wm's file index and Enter opened it in DOOM"
+    echo "PASS: in the split session, Alt+\` and calc in prism-wm's launcher started calc floating, centred at its fixed size; 12*3 showed 36, typed and then clicked on its buttons; a click on the terminal took the keyboard back from calc; open showed a PNG in the image viewer, Right showed a JPEG, = zoomed, Right a BMP and an animated GIF that plays, Left the BMP again, r turned it, 1 and the arrows panned it at 1:1, 0 fitted it, Escape quit it; each M3 chord reached prism-wm once and tiled, focused, moved and switched desktops; from Alt+\`, doom started DOOM, Ctrl+Enter on hello.txt opened it in Buddhafinger from the chooser, e1m1 listed DOOM's WAD from prism-wm's file index and Enter opened it in DOOM, and echo m6-ok ran in a terminal pane that kept its output"
 }
 
 stage_edit() {
