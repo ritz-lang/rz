@@ -414,10 +414,10 @@ pub fn namespace_drop(fork: *Namespace)
     if not blob_id_is_zero(@root)
         release(fork, @root)
 
-# Name every directory of the tree by its content, so the root is the hash
-# of the whole tree (an image's root: goliath.image). Directories already
-# named so are kept; the drafts they replace are freed. OutOfMemory, with the
-# tree as it was, when a directory can't be stored.
+# Name every directory and draft file of the tree by its content, so the root
+# is the hash of the whole tree (an image's root: goliath.image). Blobs
+# already named so are kept; the drafts they replace are freed. OutOfMemory,
+# with the tree as it was, when a blob can't be stored.
 pub fn namespace_seal(ns: @&Namespace) -> ErrorCode
     if not ns.store.is_draft(@ns.root)
         return ErrorCode.Ok
@@ -461,13 +461,25 @@ fn release_each(ns: *Namespace, ids: @Vec<BlobId>)
     for i in 0..ids.len
         release(ns, @ids[i])
 
-# Seal the subdirectories the `count` entries in `buf` name, renaming each
-# entry; `subs` takes the reference each sealed one comes with.
+# Draft file `file` named by its content: one reference for the caller.
+fn sealed_file(ns: @&Namespace, file: @BlobId) -> Result<BlobId, ErrorCode>
+    let bytes: Span<u8> = memory_store_get_span(ns.store, file)
+    let id: BlobId = memory_store_put(ns.store, bytes.ptr, bytes.len as u64)
+    if blob_id_is_zero(@id)
+        return Err(ErrorCode.OutOfMemory)
+    Ok(id)
+
+# Seal the drafts the `count` entries in `buf` name, renaming each entry;
+# `subs` takes the reference each sealed one comes with.
 fn seal_entries(ns: *Namespace, buf: *u8, count: i32, subs: @&Vec<BlobId>) -> Result<(), ErrorCode>
     for i in 0..count
         var entry: NsEntry = dir_entry_deserialize(dir_entry_at(buf, i))
-        if dir_entry_is_dir(@entry) and ns.store.is_draft(@entry.blob_id)
-            let sub: BlobId = sealed(ns, @entry.blob_id)?
+        if ns.store.is_draft(@entry.blob_id)
+            let named: Result<BlobId, ErrorCode> = if dir_entry_is_dir(@entry)
+                sealed(ns, @entry.blob_id)
+            else
+                sealed_file(ns, @entry.blob_id)
+            let sub: BlobId = named?
             if not subs.push(sub)
                 release(ns, @sub)
                 return Err(ErrorCode.OutOfMemory)
@@ -827,11 +839,12 @@ pub fn namespace_file_size(ns: *Namespace, path: StrView) -> u64
         return 0
     memory_store_get_size((*ns).store, @id)
 
-# Where a write's bytes are kept: copied and hashed (content-addressed), or
-# adopted from their owner where they lie (borrowed, see
-# memory_store_put_borrowed).
+# Where a write's bytes are kept: copied and hashed (content-addressed),
+# copied as a draft (MemoryBlobStore.put_draft), or adopted from their owner
+# where they lie (borrowed, see memory_store_put_borrowed).
 enum WriteStorage
     Content
+    Draft
     Borrowed
 
 # Write/create a file. Its directory must exist; a directory can't be
@@ -860,6 +873,21 @@ pub fn namespace_write_mode(ns: *Namespace, path: StrView, data: @Span<u8>, mode
     }
     write_change(ns, path, data, @change, WriteStorage.Content)
 
+# Write/create a file without hashing its bytes: a draft, so equal files are
+# not stored once, and the write costs one copy. For a tree in RAM only;
+# namespace_seal names the file by its content if one is imaged after all.
+# `mode` is as for namespace_write_mode, or None to keep the file's (0644
+# for a new one).
+pub fn namespace_write_draft(
+    ns: @&Namespace, path: StrView, data: [u8], mode: Option<u32>, modified: u64,
+) -> ErrorCode
+    var change: Change = Change {
+        op: OP_WRITE, kind: ENTRY_FILE, id: blob_id_zero(), size: data.len as u64,
+        modified: modified, mode: mode.unwrap_or(MODE_FILE_DEFAULT) & MODE_PERM_MASK,
+        keep_mode: mode.is_none(), file: 0
+    }
+    write_change(ns, path, @data, @change, WriteStorage.Draft)
+
 # Write/create a file whose bytes are adopted where they lie: `data` stays
 # with its owner (the boot image), copied nowhere and hashed not at all. The
 # blob is a borrowed one (memory_store_put_borrowed), so `data` must outlive
@@ -881,6 +909,7 @@ fn write_change(ns: *Namespace, path: StrView, data: @Span<u8>, change: *Change,
         return ErrorCode.NotAFile
     (*change).id = match storage
         Content => memory_store_put((*ns).store, data.ptr, data.len as u64)
+        Draft => ns.store.put_draft(*data)
         Borrowed => memory_store_put_borrowed((*ns).store, data.ptr, data.len as u64)
     if blob_id_is_zero(@(*change).id)
         return ErrorCode.OutOfMemory

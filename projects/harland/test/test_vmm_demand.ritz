@@ -6,6 +6,7 @@
 # a table in it. Every leaf here is kernel-only: a PTE_USER leaf flushes the
 # TLB with invlpg, which a hosted test can't run.
 
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import mm.pmm {
     PAGE_SIZE, pmm_init, pmm_irqsave, pmm_mark_region_free, pmm_alloc_page,
@@ -14,6 +15,7 @@ import mm.pmm {
 import mm.vmm {
     DemandError, PTE_PRESENT, PTE_WRITABLE, PTE_DEMAND, PTE_NO_EXECUTE,
     vmm_set_physmap_offset, vmm_set_walk_pml4, vmm_reserve_demand_page,
+    vmm_reserve_demand_pages, vmm_first_in_use,
     vmm_is_demand_page, vmm_leaf_in_use, vmm_fault_in, vmm_unmap_page,
     vmm_virt_to_phys, vmm_pte_in, phys_to_virt
 }
@@ -160,4 +162,69 @@ fn test_unmap_clears_an_untouched_reservation() -> i32
             assert false, "an unmapped reservation faulted in"
         Err(e) =>
             assert e == DemandError.NotDemand, "NotDemand after unmap"
+    0
+
+# A run crossing two page-table boundaries: 3 pages, a whole table, 5 pages.
+const PTES: u64 = 512
+const RUN_VA: u64 = VA + (PTES - 3) * PAGE_SIZE
+const RUN_PAGES: u64 = 3 + PTES + 5
+
+[[test]]
+fn test_a_run_reserves_every_page_and_builds_each_table_once() -> i32
+    let pml4: u64 = fresh()
+    let before: u64 = pmm_get_free_pages()
+    assert vmm_reserve_demand_pages(RUN_VA, RUN_PAGES, FLAGS) == RUN_PAGES, "all of it"
+    # The PDPT, the PD and three PTs.
+    assert before - pmm_get_free_pages() == 5, "tables only"
+    for i in 0..RUN_PAGES
+        assert vmm_is_demand_page(RUN_VA + i * PAGE_SIZE), "every page"
+    assert not vmm_leaf_in_use(RUN_VA - PAGE_SIZE), "none before it"
+    assert not vmm_leaf_in_use(RUN_VA + RUN_PAGES * PAGE_SIZE), "none after it"
+    assert vmm_reserve_demand_pages(VA, 0, FLAGS) == 0, "an empty run"
+    match vmm_fault_in(RUN_VA + PAGE_SIZE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a page of the run faults in"
+    let pte: u64 = vmm_pte_in(pml4, RUN_VA + PAGE_SIZE)
+    assert (pte & (PTE_PRESENT | FLAGS)) == (PTE_PRESENT | FLAGS), "its flags"
+    0
+
+[[test]]
+fn test_a_run_stops_at_a_page_in_use() -> i32
+    let pml4: u64 = fresh()
+    let taken: u64 = RUN_VA + (PTES + 4) * PAGE_SIZE
+    assert reserve(taken), "reserve"
+    match vmm_fault_in(taken)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "fault-in"
+    let leaf: u64 = vmm_pte_in(pml4, taken)
+    assert vmm_reserve_demand_pages(RUN_VA, RUN_PAGES, FLAGS) == PTES + 4, "up to the mapped page"
+    assert vmm_pte_in(pml4, taken) == leaf, "which is left alone"
+    assert not vmm_leaf_in_use(taken + PAGE_SIZE), "nothing past it"
+    assert vmm_reserve_demand_pages(RUN_VA, 1, FLAGS) == 0, "a reserved page is in use too"
+    0
+
+[[test]]
+fn test_a_run_with_no_table_left_says_how_far_it_got() -> i32
+    fresh()
+    # The PDPT, the PD and the first PT; none for the second.
+    pmm_fail_allocs_after(3)
+    let got: u64 = vmm_reserve_demand_pages(RUN_VA, RUN_PAGES, FLAGS)
+    pmm_fail_allocs_off()
+    assert got == 3, "the first table's pages"
+    0
+
+[[test]]
+fn test_first_in_use_finds_mapped_and_reserved_pages() -> i32
+    fresh()
+    assert vmm_first_in_use(RUN_VA, RUN_PAGES).is_none(), "no tables: free"
+    assert reserve(RUN_VA + (PTES + 4) * PAGE_SIZE), "reserve"
+    assert vmm_first_in_use(RUN_VA, RUN_PAGES).unwrap_or(0) == PTES + 4, "past a missing table"
+    assert vmm_first_in_use(RUN_VA, PTES + 4).is_none(), "the range ends before it"
+    match vmm_fault_in(RUN_VA + (PTES + 4) * PAGE_SIZE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "fault-in"
+    assert vmm_first_in_use(RUN_VA, RUN_PAGES).unwrap_or(0) == PTES + 4, "mapped"
     0

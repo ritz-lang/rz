@@ -1,0 +1,127 @@
+# The /sys mount registry's handover (fs/sysservice.ritz MountMove,
+# docs/NETD_LIVE_SWAP.md section 3): a live swap's successor owns the
+# prefixes the frozen service did, or nothing moves.
+#
+# The registry outlives a test, so each test registers its own prefix from
+# its own pids and ends by exiting them.
+
+import cap.table {
+    CAP_ENTRIES, CapTable, cap_table_alloc, cap_table_install, cap_table_insert,
+}
+import cap.types { CAP_RIGHT_READ, CAP_TYPE_SERVICE, CapHandle }
+import fs.sysservice { MountMove, sysfs_has_mount, sysfs_register, sysfs_service_exited }
+import proc.table { MAX_PROCS }
+import ritzlib.strview { StrView }
+import syscall.errno { Errno }
+
+# The tables the kernel takes from its heap.
+var g_cap_tables: [MAX_PROCS]CapTable
+const NO_HANDLE: u32 = 0xFFFFFFFF
+# An object id no registration has.
+const FILLER: u64 = 1_000_000
+
+# What the modules under the registry declare and the kernel defines. One
+# CPU, no device, nothing parked.
+pub fn cpu_index() -> i32
+    0
+
+pub fn cpu_kick(cpu: i32)
+    return
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    return
+
+pub fn sched_yield()
+    return
+
+pub fn driver_quiesce_object(pid: u32, object_id: u64)
+    return
+
+pub fn net_publish_serve(pid: u64, handle: u64)
+    return
+
+pub fn lapic_send_fixed_ipi(dest_apic: u32, vector: u8)
+    return
+
+pub fn lapic_eoi()
+    return
+
+pub fn ap_call_run(kind: u32) -> i32
+    -1
+
+# Empty capability tables for the two pids.
+fn processes(from: u32, to: u32)
+    cap_table_install(@g_cap_tables[0])
+    cap_table_alloc(from)
+    cap_table_alloc(to)
+
+# The handle `pid` gets for `prefix`. Fails the calling test when refused.
+[[test_helper]]
+fn registered(pid: u32, prefix: StrView) -> u64
+    match sysfs_register(pid, prefix)
+        Ok(h) => h
+        Err(_) =>
+            assert false, "the prefix registers"
+            0
+
+[[test_helper]]
+fn refused_as_taken(pid: u32, prefix: StrView)
+    match sysfs_register(pid, prefix)
+        Ok(_) =>
+            assert false, "another process owns the prefix"
+        Err(e) =>
+            assert e == Errno.Exist, "Exist"
+
+fn staged(from: u32, to: u32) -> MountMove
+    match MountMove.stage(from, to)
+        Ok(m) => m
+        Err(_) => unreachable("the successor's table has room")
+
+[[test]]
+fn test_a_committed_move_leaves_the_successor_owning_the_prefix() -> i32
+    processes(101, 102)
+    registered(101, "/sys/moved")
+    staged(101, 102).commit()
+    sysfs_service_exited(101)
+    assert sysfs_has_mount("/sys/moved/file"), "served through the old owner's exit"
+    refused_as_taken(101, "/sys/moved")
+    registered(102, "/sys/moved")
+    sysfs_service_exited(102)
+    assert not sysfs_has_mount("/sys/moved/file"), "gone with its new owner"
+    0
+
+[[test]]
+fn test_registering_an_owned_prefix_again_answers_the_same_handle() -> i32
+    processes(103, 104)
+    let first: u64 = registered(103, "/sys/twice")
+    assert registered(103, "/sys/twice") == first, "one registration, one handle"
+    sysfs_service_exited(103)
+    assert not sysfs_has_mount("/sys/twice"), "one slot"
+    0
+
+[[test]]
+fn test_an_unstaged_move_changes_no_owner() -> i32
+    processes(105, 106)
+    registered(105, "/sys/stays")
+    staged(105, 106).unstage()
+    refused_as_taken(106, "/sys/stays")
+    sysfs_service_exited(106)
+    assert sysfs_has_mount("/sys/stays"), "still the first owner's"
+    sysfs_service_exited(105)
+    assert not sysfs_has_mount("/sys/stays"), "and freed by its exit"
+    0
+
+[[test]]
+fn test_a_successor_with_a_full_table_is_refused_and_nothing_moves() -> i32
+    cap_table_install(@g_cap_tables[0])
+    cap_table_alloc(107)
+    let full: *CapTable = cap_table_alloc(108)
+    registered(107, "/sys/noroom")
+    for i in 0..CAP_ENTRIES
+        let h: CapHandle = cap_table_insert(full, CAP_TYPE_SERVICE, CAP_RIGHT_READ, FILLER)
+        assert h.index != NO_HANDLE, "the table fills"
+    assert MountMove.stage(107, 108).is_err(), "no room"
+    refused_as_taken(108, "/sys/noroom")
+    sysfs_service_exited(107)
+    assert not sysfs_has_mount("/sys/noroom"), "the first owner's to the end"
+    0

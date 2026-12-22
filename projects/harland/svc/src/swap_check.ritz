@@ -8,6 +8,9 @@
 #                  the end.
 #   echo           send back each byte the host's ticker (10.0.2.2:8092)
 #                  sends, so the host can time the longest wait.
+#   sysfs          read /sys/net/version over and over until the stream
+#                  ends, so a read is in flight at each swap: every one must
+#                  answer, none waiting SYSFS_LIMIT_MS.
 #   swap MS STEP.. once the stream runs, one `svc swap netd --binary PATH
 #                  --skip-rehearsal --freeze-ms MS` for each STEP, a second
 #                  apart, each through /bin/svc, refusing to count one made
@@ -18,13 +21,14 @@
 # when something goes wrong. A role that is done idles: svcd restarts a
 # service that exits.
 
-import ritzlib.fs { path_exists, write_file }
+import ritzlib.fs { path_exists, read_file, write_file }
 import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
 import libnet.blocking { BlockingTcp }
 import netd_attach { NetdAttachError, attach_supervised_netd }
 import run_svc { run_svc }
@@ -47,6 +51,10 @@ const POLL_MS: i64 = 100
 const START_WAITS: i64 = 600
 const END_WAITS: i64 = 6000
 const BETWEEN_SWAPS_MS: i64 = 1000
+const SYSFS_FILE: StrView = "/sys/net/version"
+# Under the kernel's 2 s wait for a service's answer: a read that a swap
+# lost waits all of that.
+const SYSFS_LIMIT_MS: i64 = 1000
 const IDLE_MS: i64 = 60000
 const EXIT_FAIL: i32 = 1
 # svc's exit statuses (src/svc.ritz).
@@ -56,11 +64,12 @@ const EXIT_USAGE: i32 = 2
 
 pub fn main(args: Span<StrView>) -> i32
     if args.len < 2
-        print("[swap_check] FAIL: usage: swap_check stream BYTES | echo | swap MS STEP..\n")
+        print("[swap_check] FAIL: usage: swap_check stream BYTES | echo | sysfs | swap MS STEP..\n")
         return EXIT_USAGE
     let passed: bool = match args[1]
         "stream" => stream(number_at(args, 2))
         "echo" => echo()
+        "sysfs" => sysfs()
         "swap" => args.len > 3 and swaps(args[2], args[3..args.len])
         _ =>
             print("[swap_check] FAIL: no role `{args[1]}`\n")
@@ -153,6 +162,30 @@ fn echo() -> bool
                 print("[swap_check] FAIL: echo: the write after {echoed} bytes failed\n")
                 return false
     print("[swap_check] echo: {echoed} bytes echoed\n")
+    true
+
+# Read SYSFS_FILE from the stream's start to its end.
+fn sysfs() -> bool
+    if not await_path(STREAMING, START_WAITS)
+        print("[swap_check] FAIL: sysfs: the stream never started\n")
+        return false
+    var reads: i64 = 0
+    var longest: i64 = 0
+    while not path_exists(STREAM_DONE)
+        let began: i64 = now_millis()
+        match read_file(SYSFS_FILE)
+            Ok(_) => pass
+            Err(e) =>
+                print("[swap_check] FAIL: sysfs: read {reads} of {SYSFS_FILE}: {e.name()}\n")
+                return false
+        reads += 1
+        let waited: i64 = now_millis() - began
+        if waited > longest
+            longest = waited
+    if longest >= SYSFS_LIMIT_MS
+        print("[swap_check] FAIL: sysfs: a read waited {longest} ms\n")
+        return false
+    print("[swap_check] sysfs: {reads} reads answered, the longest in {longest} ms\n")
     true
 
 fn mark(path: StrView)
