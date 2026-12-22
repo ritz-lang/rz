@@ -215,6 +215,11 @@ ALT_SHIFT_ENTER = "alt-shift-ret"
 ALT_BRACKET_LEFT = "alt-bracket_left"
 ALT_BRACKET_RIGHT = "alt-bracket_right"
 ALT_SHIFT_BRACKET_RIGHT = "alt-shift-bracket_right"
+ALT_DOWN = "alt-down"
+ALT_RIGHT = "alt-right"
+ALT_UP = "alt-up"
+ALT_SHIFT_DOWN = "alt-shift-down"
+ALT_SHIFT_UP = "alt-shift-up"
 ALT_BACKSLASH = "alt-backslash"
 ALT_V = "alt-v"
 RESIZE_UP = "up"
@@ -232,6 +237,11 @@ M9_SPLIT_BESIDE = "CHORD Alt+Enter split the lower pane, the new one beside it"
 M9_SELECT_PREV = "CHORD Alt+[ selected the pane before, no tile moved"
 M9_SELECT_NEXT = "CHORD Alt+] selected the pane after, no tile moved"
 M9_SELECT_WRAP = "CHORD Alt+] wrapped to the first pane, no tile moved"
+M9_ARROW_DOWN = "CHORD Alt+Down selected the lower-left tile, no tile moved"
+M9_ARROW_RIGHT = "CHORD Alt+Right selected the tile to its right, no tile moved"
+M9_ARROW_UP = "CHORD Alt+Up selected the top tile, no tile moved"
+M9_SWAP_DOWN = "CHORD Alt+Shift+Down swapped the top tile with the lower-left one"
+M9_SWAP_UP = "CHORD Alt+Shift+Up swapped them back"
 M9_MOVE_LATER = "CHORD Alt+Shift+] moved the selected pane one place later"
 M9_RESIZE_TOP = "CHORD Alt+V selected the lower-left pane's top border"
 M9_RESIZE_UP = "CHORD Up moved the border one step up"
@@ -243,6 +253,7 @@ M9_CYCLE_BACKSLASH = "CHORD Alt+Backslash showed rows, the overlay named it"
 M9_CLOSED = "CHORD exit closed desktop 10's three panes"
 M9_MARKERS = (
     M9_SPLIT_BELOW, M9_SPLIT_BESIDE, M9_SELECT_PREV, M9_SELECT_NEXT, M9_SELECT_WRAP,
+    M9_ARROW_DOWN, M9_ARROW_RIGHT, M9_ARROW_UP, M9_SWAP_DOWN, M9_SWAP_UP,
     M9_MOVE_LATER, M9_RESIZE_TOP, M9_RESIZE_UP, M9_RESIZE_SIDE, M9_RESIZE_RIGHT,
     M9_RESIZE_DONE, M9_CYCLE_SPACE, M9_CYCLE_BACKSLASH, M9_CLOSED,
 )
@@ -1082,15 +1093,21 @@ OSD_INSET, OSD_BORDER, OSD_PANEL = load_osd()
 RESIZE_STEP = int(float(re.search(
     r"space: SpaceScale \{[^}]*\bm: ([\d.]+)", THEME_SRC.read_text()).group(1)))
 # The word each pane of the M9 tree echoes, in tile order [top, lower
-# left, lower right], before and after the top pane moves one place later.
+# left, lower right], before and after the top pane trades places with the
+# lower left.
 M9_WORDS = ("one", "two", "ten")
 M9_MOVED_WORDS = ("two", "one", "ten")
-# The selection steps: phase -> (the tile its chord focused, its marker,
-# the next chord, the next phase).
+# The selection and swap steps: phase -> (the tile its chord focused, its
+# marker, the next chord, the words the tiles show, the next phase).
 M9_SELECTS = {
-    "m9-prev": (1, M9_SELECT_PREV, ALT_BRACKET_RIGHT, "m9-next"),
-    "m9-next": (2, M9_SELECT_NEXT, ALT_BRACKET_RIGHT, "m9-wrap"),
-    "m9-wrap": (0, M9_SELECT_WRAP, ALT_SHIFT_BRACKET_RIGHT, "m9-move"),
+    "m9-prev": (1, M9_SELECT_PREV, ALT_BRACKET_RIGHT, M9_WORDS, "m9-next"),
+    "m9-next": (2, M9_SELECT_NEXT, ALT_BRACKET_RIGHT, M9_WORDS, "m9-wrap"),
+    "m9-wrap": (0, M9_SELECT_WRAP, ALT_DOWN, M9_WORDS, "m9-arrow-down"),
+    "m9-arrow-down": (1, M9_ARROW_DOWN, ALT_RIGHT, M9_WORDS, "m9-arrow-right"),
+    "m9-arrow-right": (2, M9_ARROW_RIGHT, ALT_UP, M9_WORDS, "m9-arrow-up"),
+    "m9-arrow-up": (0, M9_ARROW_UP, ALT_SHIFT_DOWN, M9_WORDS, "m9-swap-down"),
+    "m9-swap-down": (1, M9_SWAP_DOWN, ALT_SHIFT_UP, M9_MOVED_WORDS, "m9-swap-up"),
+    "m9-swap-up": (0, M9_SWAP_UP, ALT_SHIFT_BRACKET_RIGHT, M9_WORDS, "m9-move"),
 }
 # The resize steps, the lower-left tile focused throughout: phase -> (how
 # far the rows' and the columns' borders have moved, the gaps the selected
@@ -4712,11 +4729,14 @@ def watch(args: argparse.Namespace) -> int:
                 continue
             # Alt+[ from C selects B (twice would reach A), Alt+] goes back
             # to C, and Alt+] again wraps to A; no word leaves its tile.
+            # Alt+Down from A selects B, the first of the two below it,
+            # Alt+Right C and Alt+Up A. Alt+Shift+Down trades A with B, the
+            # focus going with A, and Alt+Shift+Up trades them back.
             if phase in M9_SELECTS:
-                focused, marker, keys, after = M9_SELECTS[phase]
+                focused, marker, keys, words, after = M9_SELECTS[phase]
                 rects = shaped_rects(width, height)
                 if tree_problem(width, height, rgb, rects, focused) is None \
-                        and panes_show(width, height, rgb, faces, large_at, rects, M9_WORDS):
+                        and panes_show(width, height, rgb, faces, large_at, rects, words):
                     save(shots, phase, shot, text)
                     print(marker)
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(keys))

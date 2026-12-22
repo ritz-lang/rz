@@ -390,13 +390,15 @@ so it must be rebindable and the serial path needs either a prefix key
 | **Alt+Shift+C** | *(reserved, not yet bound)* re-centre the focused floating window (WM_COMPONENTS.md §8 D5). Every float is centred today; the chord comes with D5's cascade |
 | **Alt+]** | focus the next pane in the workspace's order, wrapping; `Alt+[` the previous. Focus never reorders the panes, in any preset |
 | **Alt+Shift+]** | move the focused pane one place later in the order; `Alt+Shift+[` one place earlier. The focus follows it; the ends do not wrap, and in `bento` the first pane is the master. In `tiled` the order is the tree's leaves, left to right and top to bottom: the pane trades places with its neighbour there and takes that slot's size, and the tree's shape and weights stay as they were |
+| **Alt+arrows** | focus the nearest tile across that edge of the focused one: of the tiles there, the one sharing the most of the edge, then the first in the order. Nothing happens at the edge of the workspace, from a floating window or in `full` |
+| **Alt+Shift+arrows** | the focused pane trades places with the tile `Alt+`arrow would focus. The focus follows it and each slot keeps its size, as with `Alt+Shift+]` |
 | **Alt+Tab** | an alias of `Alt+]`; `Alt+Shift+Tab` of `Alt+[` |
 | **Alt+1..9, Alt+0** | switch to desktop 1..9, 10 |
 | **Alt+`** | toggle the launcher |
-| **Alt+V** | resize mode: select the pane's bottom border (else top, right, left); arrows move it one spacing step, Shift four; Alt+V again picks the next border; Esc or Enter leaves, and every other key is swallowed |
+| **Alt+V** | resize mode: select the pane's bottom border (else top, right, left); arrows (with Alt still held or not) move it one spacing step, Shift four; Alt+V again picks the next border; Esc or Enter leaves, and every other key is swallowed |
 | **Alt+Shift+Q** | quit: log out. Every program the session started is stopped and the greeter comes back. Shift keeps `Alt+Q` a key a program can read |
 
-Repeats of a chord are ignored; in `full`, `Alt+]` and `Alt+[` change which
+Repeats of a chord are ignored, but for an arrow held in resize mode; in `full`, `Alt+]` and `Alt+[` change which
 pane is shown.
 
 Resize mode follows the focused pane. Hovering does not move the focus
@@ -517,7 +519,7 @@ pane joins it whichever preset is shown. `vsplit` and `hsplit` are root
 presets; `bento` is a fixed tree (1 fills,
 2 side-by-side, 3 = master left with two stacked right, 4 = 2×2, 5+ =
 two balanced rows) over the panes in their order, so the first pane is
-the master and only `Alt+Shift+[`/`]` changes which; `full` is a flag that
+the master and only `Alt+Shift+[`/`]` and `Alt+Shift+`arrows change which; `full` is a flag that
 shows one leaf and keeps the others alive and configured.
 
 A resize (`Alt+V`, or a pointer drag on a gap; "Input and the mega key")

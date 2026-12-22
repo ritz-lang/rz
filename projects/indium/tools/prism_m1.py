@@ -60,7 +60,9 @@ the framebuffer, not by trusting a process's word.
           it names: Alt+Enter and Alt+Shift+Enter add a terminal pane,
           Alt+Space and Alt+\\ cycle the layout, Alt+] Alt+[ Alt+Tab and
           Alt+Shift+Tab move the focus, Alt+Shift+[ and Alt+Shift+] move the
-          focused pane, Alt+2..Alt+0 show each empty desktop (the screen
+          focused pane, Alt+Up and Alt+Down focus the row above and below,
+          Alt+Shift+Up and Alt+Shift+Down swap the focused row with them,
+          Alt+2..Alt+0 show each empty desktop (the screen
           changes on the first) and Alt+1 brings desktop 1's panes back.
   DOOM    Alt+`, `doom` and Enter ask the session for `launch doom`; its
           menu and then a game over the status bar are on the screen, and
@@ -674,6 +676,10 @@ CHORD_STEPS: tuple[ChordStep, ...] = (
     ChordStep("Alt+Shift+Tab", "alt-shift-tab", 5, _focus_back),
     ChordStep("Alt+Shift+[", "alt-shift-bracket_left", 7, _pane_moved),
     ChordStep("Alt+Shift+]", "alt-shift-bracket_right", 6, _pane_moved),
+    ChordStep("Alt+Up", "alt-up", 23, _focus_moved),
+    ChordStep("Alt+Down", "alt-down", 24, _focus_back),
+    ChordStep("Alt+Shift+Up", "alt-shift-up", 27, _pane_moved),
+    ChordStep("Alt+Shift+Down", "alt-shift-down", 28, _pane_moved),
 ) + tuple(
     ChordStep(f"Alt+{n % 10}", f"alt-{n % 10}", 8 + n - 1, _empty_desktop(n)) for n in range(2, 11)
 ) + (
@@ -1847,8 +1853,8 @@ def selftest() -> int:
         (CHORD_STEPS[4], two, [two], Shown(1, "tiled", 2, (1, 12)), True),         # the focus moved
         (CHORD_STEPS[5], Shown(1, "tiled", 2, (1, 12)), [two, Shown(1, "tiled", 2, (1, 12))], two, True),
         (CHORD_STEPS[8], two, [two], two, True),                                   # moved, focus kept
-        (CHORD_STEPS[10], two, [two], Shown(2, "tiled", 0, None), True),           # Alt+2
-        (CHORD_STEPS[10], two, [two], Shown(3, "tiled", 0, None), False),
+        (CHORD_STEPS[14], two, [two], Shown(2, "tiled", 0, None), True),           # Alt+2
+        (CHORD_STEPS[14], two, [two], Shown(3, "tiled", 0, None), False),
         (CHORD_STEPS[-1], Shown(10, "tiled", 0, None), [two, Shown(10, "tiled", 0, None)], two, True),
         (CHORD_STEPS[-1], Shown(10, "tiled", 0, None), [two, Shown(10, "tiled", 0, None)], one, False),
     ]
@@ -1856,11 +1862,11 @@ def selftest() -> int:
         if step.expect(before, history, now) != want:
             print(f"FAIL: selftest chord step {step.label} {before} -> {now}: want {want}")
             return EXIT_FAIL
-    if [s.action for s in CHORD_STEPS[10:]] != list(range(9, 18)) + [8]:
-        print(f"FAIL: selftest desktop chord values {[s.action for s in CHORD_STEPS[10:]]}")
+    if [s.action for s in CHORD_STEPS[14:]] != list(range(9, 18)) + [8]:
+        print(f"FAIL: selftest desktop chord values {[s.action for s in CHORD_STEPS[14:]]}")
         return EXIT_FAIL
-    if [s.keys for s in CHORD_STEPS[10:]] != [f"alt-{n}" for n in (2, 3, 4, 5, 6, 7, 8, 9, 0, 1)]:
-        print(f"FAIL: selftest desktop chord keys {[s.keys for s in CHORD_STEPS[10:]]}")
+    if [s.keys for s in CHORD_STEPS[14:]] != [f"alt-{n}" for n in (2, 3, 4, 5, 6, 7, 8, 9, 0, 1)]:
+        print(f"FAIL: selftest desktop chord keys {[s.keys for s in CHORD_STEPS[14:]]}")
         return EXIT_FAIL
     canvas = _blank_rgb(8, 8, (10, 20, 30))
     if drawn_in(8, bytes(canvas), (2, 2, 3, 3)):
