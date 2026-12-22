@@ -1,0 +1,263 @@
+# body_names.ritz - the names a fn's body uses that are not its locals
+#
+# One walk over a body as it was written, before any pass rewrites it, for the
+# passes that ask about names and not types: name_check (is each one the
+# file's to use?) and private_fn (which ones call this fn?).
+#
+# A local wins over any other name in its scope (LANGUAGE_SPEC §4.3), so a use
+# a param, `let`, loop variable or arm binding shadows is not in the list.  A
+# method's name and a field's are none either: they are found through a type.
+
+import ritzlib.gvec
+import ritzlib.option
+import ritzlib.strview
+
+import ast
+import ast_helpers       # ParseCtx
+import ast_expr_syntax   # arm_bind_count, arm_select_bind
+import interp            # interp_parse_expr
+import interp_text       # which literals hold placeholders, and where
+
+# What a name is used as.
+pub enum NameRole
+    Value                # `x`
+    Callee               # the `f` of `f(..)`, whose Call is the use's node
+    Qualifier(StrView)   # the `x` of `x.item`, a value or a type
+    ArmEnum(StrView)     # the `E` of an arm's `E.item`
+    Store                # the `x` of `x = v`, `x.f = v`, `x[i] = v`
+    SizeofOperand        # the `x` of `sizeof(x)`, a type or a value
+    Struct               # the `S` of `S { .. }`
+    TypeName             # a `let`'s type or `sizeof([N]S)`'s, where an alias
+                         # reads as its target
+
+pub struct NameUse
+    name: StrView
+    at: SrcSpan
+    role: NameRole
+    node: Option<*Expr>   # the expression holding the name; None where a
+                          # statement or an arm does
+
+struct BodyWalk
+    literals: Option<*ParseCtx>   # to parse print placeholders with, if they are read
+    uses: Vec<NameUse>    # in source order
+    scope: Vec<StrView>   # the locals in scope, innermost last
+
+impl BodyWalk
+    fn is_local(self: @BodyWalk, name: StrView) -> bool
+        for i in 0..self.scope.len()
+            if self.scope.get(i).eq(name)
+                return true
+        false
+
+    fn bind(self: @&BodyWalk, name: StrView)
+        if name.len > 0
+            self.scope.push(name)
+
+    fn note(self: @&BodyWalk, name: StrView, at: SrcSpan, role: NameRole, node: Option<*Expr>)
+        if name.len == 0 or self.is_local(name)
+            return
+        self.uses.push(NameUse { name: name, at: at, role: role, node: node })
+
+    fn ident(self: @&BodyWalk, e: *Expr, role: NameRole)
+        self.note(e.ident, e.span, role, Some(e))
+
+    fn exprs(self: @&BodyWalk, first: *Expr)
+        var e: *Expr = first
+        while e != null
+            self.expr(e)
+            e = e.next
+
+    # The `x` of `x.item`.
+    fn owner(self: @&BodyWalk, x: *Expr, item: StrView)
+        if x != null and x.kind == ExprKind.Ident
+            self.ident(x, NameRole.Qualifier(item))
+        else
+            self.expr(x)
+
+    fn call(self: @&BodyWalk, e: *Expr)
+        if e.func_name.len == 0
+            self.expr(e.left)      # `fs[i](..)`
+        else
+            self.note(e.func_name, e.span, NameRole.Callee, Some(e))
+        if e.func_name.eq("sizeof")
+            self.sizeof_operand(e.args)
+            return
+        match self.literals
+            Some(ctx) =>
+                match interp_split_literal(e)
+                    Some(literal) => self.placeholders(ctx, literal)
+                    None => pass
+            None => pass
+        self.exprs(e.args)
+
+    fn sizeof_operand(self: @&BodyWalk, operand: *Expr)
+        if operand == null
+            return
+        match operand.kind
+            ExprKind.Ident =>
+                self.ident(operand, NameRole.SizeofOperand)
+            ExprKind.TypeOperand =>
+                self.ident(operand, NameRole.TypeName)
+            _ =>
+                self.expr(operand)
+
+    # The names in `literal`'s `{expr}`s, each at the literal, as its errors
+    # are.  Text that is no expression is interp_check's to refuse.
+    fn placeholders(self: @&BodyWalk, ctx: *ParseCtx, literal: *Expr)
+        let body: StrView = interp_body(literal)
+        var from: i32 = 0
+        loop
+            let slot: InterpSlot = match interp_next_slot(body, from)
+                Some(found) => found
+                None => break
+            let text: StrView = interp_slot_expr(body, slot)
+            match interp_parse_expr(ctx, text, literal.span.line, literal.span.col)
+                Some(value) => self.expr(value)
+                None => pass
+            from = slot.close + 1
+
+    fn expr(self: @&BodyWalk, e: *Expr)
+        if e == null
+            return
+        match e.kind
+            ExprKind.Ident =>
+                self.ident(e, NameRole.Value)
+            ExprKind.Call =>
+                self.call(e)
+            ExprKind.Method =>
+                self.owner(e.left, e.ident)
+                self.exprs(e.args)
+            ExprKind.Member =>
+                self.owner(e.left, e.ident)
+            ExprKind.ArrayLit =>
+                self.expr(e.left)
+                self.exprs(e.args)
+            ExprKind.Match | ExprKind.If =>
+                self.expr(e.left)
+                self.arms(e.args as *MatchArm)
+            ExprKind.StructLit =>
+                # The name as written: named_variants_resolve has renamed a
+                # literal through an alias (`LPt { .. }`) to its struct.
+                let written: StrView = if e.alias_name.ptr != null then e.alias_name else e.ident
+                self.note(written, e.span, NameRole.Struct, Some(e))
+                var fi: *FieldInit = e.args as *FieldInit
+                while fi != null
+                    self.expr(fi.value)
+                    fi = fi.next
+            ExprKind.Unary | ExprKind.Await =>
+                self.expr(e.operand)
+            _ =>
+                if not e.shares_left    # `a < b < c` writes its `b` once
+                    self.expr(e.left)
+                self.expr(e.right)
+
+    # The enum each alternative of an arm's pattern names, `A.X | B.Y`.
+    fn arm_enums(self: @&BodyWalk, arm: *MatchArm)
+        var alt: *MatchArm = arm
+        while alt != null
+            self.note(alt.qualifier, alt.head_span, NameRole.ArmEnum(alt.pattern_name), None)
+            alt = alt.or_next
+
+    fn arm_bindings(self: @&BodyWalk, arm: *MatchArm)
+        match arm.pattern_kind
+            Variant =>
+                for k in 0..arm_bind_count(arm)
+                    arm_select_bind(arm, k)
+                    if arm.pattern_inner_kind == PatKind.Ident
+                        self.bind(arm.pattern_inner_name)
+                arm_select_bind(arm, 0)
+            Ident =>
+                if arm.qualifier.len == 0
+                    self.bind(arm.pattern_name)
+            IntLit | Wildcard | Bool | Str | Char => pass
+
+    fn arms(self: @&BodyWalk, first: *MatchArm)
+        var arm: *MatchArm = first
+        while arm != null
+            let mark: i64 = self.scope.len()
+            self.arm_enums(arm)
+            self.arm_bindings(arm)
+            # The arm's `let`s stay in scope for its trailing expression.
+            self.stmts(arm.body_stmts)
+            self.expr(arm.body)
+            self.scope.truncate(mark)
+            arm = arm.next
+
+    # A block: what it binds goes out of scope at its end.
+    fn block(self: @&BodyWalk, first: *Stmt)
+        let mark: i64 = self.scope.len()
+        self.stmts(first)
+        self.scope.truncate(mark)
+
+    fn stmts(self: @&BodyWalk, first: *Stmt)
+        var s: *Stmt = first
+        while s != null
+            self.stmt(s)
+            s = s.next
+
+    fn stmt(self: @&BodyWalk, s: *Stmt)
+        match s.kind
+            StmtKind.VarDecl =>
+                if s.var_declared_type != TypeKind.Void
+                    self.note(s.var_type_name, s.span, NameRole.TypeName, None)
+                self.expr(s.var_init)
+                self.bind(s.var_name)
+            StmtKind.TupleDecl =>
+                self.expr(s.var_init)
+                self.bind(s.var_name)
+                self.bind(s.assign_target)
+                var tn: *TupleName = s.tuple_more
+                while tn != null
+                    self.bind(tn.name)
+                    tn = tn.next
+            StmtKind.For =>
+                self.expr(s.for_start)
+                self.expr(s.for_end)
+                let mark: i64 = self.scope.len()
+                self.bind(s.for_var)
+                self.block(s.for_body)
+                self.scope.truncate(mark)
+            StmtKind.If =>
+                self.expr(s.if_cond)
+                self.block(s.if_then)
+                self.block(s.if_else)
+            StmtKind.While =>
+                self.expr(s.while_cond)
+                self.block(s.while_body)
+            StmtKind.Loop | StmtKind.Defer | StmtKind.Unsafe =>
+                self.block(s.while_body)
+            StmtKind.Match =>
+                self.expr(s.if_cond)
+                self.arms(s.if_then as *MatchArm)
+            StmtKind.Return =>
+                self.expr(s.return_value)
+            StmtKind.Expr =>
+                self.expr(s.expr)
+            StmtKind.Assert =>
+                self.expr(s.if_cond)
+            StmtKind.Assign | StmtKind.IndexAssign =>
+                self.store(s, s.assign_target)
+            StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
+                self.store(s, s.var_name)
+            StmtKind.MemberAssign | StmtKind.MemberIndexAssign =>
+                self.store(s, "")
+            _ => pass
+
+    # An assignment through `name`, or, when that is empty, the place `if_cond`.
+    fn store(self: @&BodyWalk, s: *Stmt, name: StrView)
+        self.note(name, s.span, NameRole.Store, None)
+        self.expr(s.if_cond)
+        self.expr(s.while_cond)    # an index
+        self.expr(s.assign_value)
+
+# Every use in `f`'s body of a name that is no local there, in source order.
+# `literals` is the parse state to read print placeholders with; None leaves
+# them out.
+pub fn body_name_uses(f: *FnDef, literals: Option<*ParseCtx>) -> Vec<NameUse>
+    var walk = BodyWalk { literals: literals, uses: vec_new<NameUse>(), scope: vec_new<StrView>() }
+    var p: *Param = f.params
+    while p != null
+        walk.bind(p.name)
+        p = p.next
+    walk.block(f.body)
+    walk.uses

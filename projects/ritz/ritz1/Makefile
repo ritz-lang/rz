@@ -108,6 +108,7 @@ SOURCES = \
 	emitter_ir \
 	frame_limit \
 	binder_check \
+	body_names \
 	private_fn \
 	keep_one \
 	fn_conflicts \
@@ -161,6 +162,7 @@ SOURCES = \
 	view_type \
 	view_life \
 	own_check \
+	name_check \
 	sema_walk \
 	bool_check \
 	array_len \

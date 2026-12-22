@@ -10,11 +10,11 @@
 #
 # resolve_imports records each module it loads (vis_names, before the module's
 # own imports are merged into it) and every import edge (vis_edge), including
-# one to a module already loaded.  vis_compute then marks the visible modules
-# (the input's direct imports, and what they `pub import`, transitively) and
-# tables every name declared only in the others, with the nearest plain
-# import that brings it in (breadth first from the input).  sema_walk asks
-# vis_hidden at each use in the input's own fns.
+# one to a module already loaded.  vis_compute then tables the names the
+# input's direct imports define (their own, and what they `pub import`: all of
+# a module, or a `pub import t { x }`'s list), and every other name with the
+# nearest import that brings it in (breadth first from the input).  name_check
+# asks vis_hidden at each use in the input's own fns.
 #
 # Covered: fns, structs, consts and globals, the items a Module lists, and
 # enums and type aliases: those live in the parser's global
@@ -62,7 +62,6 @@ pub fn vis_module(ctx: @&ParseCtx, key: StrView) -> *VisMod
     vm.key = compile_keep(key)
     vm.place = if ctx.vis_mods == null then 0 else ctx.vis_mods.place + 1
     vm.shown = None
-    vm.via = None
     vm.next = ctx.vis_mods
     ctx.vis_mods = vm
     vm
@@ -204,11 +203,12 @@ fn vis_is_builtin(name: StrView) -> bool
         return true
     name.eq("Some") or name.eq("None") or name.eq("Ok") or name.eq("Err")
 
-fn vis_put_all(ctx: @&ParseCtx, vm: *VisMod, hidden: i32)
+# Table the names `vm` declares.
+fn vis_put_own(ctx: @&ParseCtx, vm: *VisMod, hidden: i32, origin: Option<StrView>, via: Option<StrView>)
     var n: *VisName = vm.names
     while n != null
         if hidden == 0 or not vis_is_builtin(n.name)
-            vis_put(ctx, n.name, hidden, vm.shown, vm.via)
+            vis_put(ctx, n.name, hidden, origin, via)
         n = n.next
 
 # A listed name, visible with what is called by a name made from it: its
@@ -222,75 +222,55 @@ fn vis_put_with_methods(ctx: @&ParseCtx, name: StrView)
             vis_put(ctx, compile_join3(vi.ty, "_", vi.method), 0, None, None)
         vi = vi.next
 
-# Hide what a selective import of `vm`, written `shown`, leaves out of its
-# list: `vm`'s names and those it `pub import`s.  Their hint is the list.
-fn vis_put_listed(ctx: @&ParseCtx, vm: *VisMod, shown: StrView)
-    if vm.listed
+# Table what `vm` defines, the names it declares and those it re-exports, as
+# brought in by import `e`: of `vm`, or of a module that `pub import`s it
+# whole.  A hidden one's hint is e in the module `via`, or, when that is None,
+# e's own list.
+fn vis_put_defined(ctx: @&ParseCtx, vm: *VisMod, e: *VisEdge, hidden: i32, via: Option<StrView>)
+    if vm.tabled
         return
-    vm.listed = true
-    var n: *VisName = vm.names
-    while n != null
-        if not vis_is_builtin(n.name)
-            vis_put(ctx, n.name, 1, Some(shown), None)
-        n = n.next
+    vm.tabled = true
+    vis_put_own(ctx, vm, hidden, Some(e.shown), via)
     var pe: *VisEdge = vm.edges
     while pe != null
-        if pe.is_pub
-            vis_put_listed(ctx, pe.target, shown)
+        if pe.is_pub and pe.decl.items == null
+            vis_put_defined(ctx, pe.target, e, hidden, via)
+        else if pe.is_pub
+            var item: *ImportItem = pe.decl.items
+            while item != null
+                if hidden == 0
+                    vis_put_with_methods(ctx, item.name)
+                else if not vis_is_builtin(item.name)
+                    vis_put(ctx, item.name, 1, Some(e.shown), via)
+                item = item.next
         pe = pe.next
 
-# Table the input's selective imports: each listed name visible, and what a
-# list leaves out of a module no plain import makes visible hidden.
-fn vis_put_lists(ctx: @&ParseCtx, main: *VisMod)
-    var fresh: *VisMod = ctx.vis_mods
-    while fresh != null
-        fresh.listed = false
-        fresh = fresh.next
-    var se: *VisEdge = main.edges
-    while se != null
-        var item: *ImportItem = se.decl.items
-        while item != null
-            vis_put_with_methods(ctx, item.name)
-            item = item.next
-        se = se.next
-    var le: *VisEdge = main.edges
-    while le != null
-        if le.decl.items != null and not le.target.visible
-            vis_put_listed(ctx, le.target, le.shown)
-        le = le.next
-
 # Table the input's names: `main` is its module, already given its names.
+# The first entry for a name stands, so the visible ones go first.
 pub fn vis_compute(ctx: @&ParseCtx, main: *VisMod)
     ctx.vis_names = compile_new_n<*VisEntry>(VIS_BUCKETS as i64)
-    # Visible: the input, its direct plain imports, and their `pub import`s.
-    # A selective import brings in only its list (LANGUAGE_SPEC §15.1).
-    main.visible = true
+    vis_put_own(ctx, main, 0, None, None)
+    var fresh: *VisMod = ctx.vis_mods
+    while fresh != null
+        fresh.tabled = false
+        fresh = fresh.next
     var e: *VisEdge = main.edges
     while e != null
         if e.decl.items == null
-            e.target.visible = true
+            vis_put_defined(ctx, e.target, e, 0, None)
+        var item: *ImportItem = e.decl.items
+        while item != null
+            vis_put_with_methods(ctx, item.name)
+            item = item.next
         e = e.next
-    var grew: i32 = 1
-    while grew == 1
-        grew = 0
-        var vm: *VisMod = ctx.vis_mods
-        while vm != null
-            if vm.visible
-                var pe: *VisEdge = vm.edges
-                while pe != null
-                    if pe.is_pub and not pe.target.visible
-                        pe.target.visible = true
-                        grew = 1
-                    pe = pe.next
-            vm = vm.next
-    var vm2: *VisMod = ctx.vis_mods
-    while vm2 != null
-        if vm2.visible
-            vis_put_all(ctx, vm2, 0)
-        vm2 = vm2.next
-    vis_put_lists(ctx, main)
+    # What a selective import leaves out of its list.
+    var le: *VisEdge = main.edges
+    while le != null
+        if le.decl.items != null
+            vis_put_defined(ctx, le.target, le, 1, None)
+        le = le.next
     # The rest, breadth first from the input: a name's hint is the nearest
-    # plain import that brings it in.
+    # import that brings it in.
     main.reached = 1
     var head: *VisMod = main
     var tail: *VisMod = main
@@ -301,12 +281,11 @@ pub fn vis_compute(ctx: @&ParseCtx, main: *VisMod)
             if t.reached == 0
                 t.reached = 1
                 t.shown = Some(qe.shown)
-                t.via = head.shown
                 tail.queued = t
                 tail = t
+            if head != main
+                vis_put_defined(ctx, t, qe, 1, head.shown)
             qe = qe.next
-        if not head.visible
-            vis_put_all(ctx, head, 1)
         head = head.queued
     # `T_m()` is T's method by its mangled name, hidden when T
     # is, unless some visible module declares that name itself.
