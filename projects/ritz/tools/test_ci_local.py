@@ -1130,6 +1130,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
               "EXPECT_CRASH=crash/panic KERNEL_WORDS=panic-on-request "
               "bash projects/harland/tools/boot_suite.sh smoke,core,crash"],
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_g2_powercut_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_dig_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_grab_boot.sh",
@@ -2207,7 +2209,7 @@ def test_boot_steps_without_a_diff_base_all_run(boots, capsys):
 
 def test_is_boot_step_matches_the_workflows_boot_steps():
     """Every `Boot ...` step is a boot step, "Bootstrap ..." is not, and there
-    are 78 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
+    are 79 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
     #5115's Prism boots, seven steps since #6124, the self-host image boot
     #5233, the dig boot #5123, the resolvd boot #5130, the two-profile resolve boot #5131, the DNS
     acceptance boot on fakelan #5133, the guest's ritz1 build #5688 and its
@@ -2241,10 +2243,11 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     and desktop modes #6762, netd swapped live under traffic #6206, and
     lx's L4 threads with a blocked pipe read on SVM #6770, two rperf
     servers each on an SR-IOV VF of its own #6215, the desktop on a
-    bridged LAN, leased by DHCP and logged into over ssh #6814, and
-    the encrypted volume, right and wrong passphrase #5606)."""
+    bridged LAN, leased by DHCP and logged into over ssh #6814, the
+    encrypted volume, right and wrong passphrase #5606, and /var under
+    power cuts #6487)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 78, names
+    assert len(names) == 79, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -3703,6 +3706,7 @@ BOOT_STAGE_BOOTS = [
     'Boot harland with the initramfs on the ESP (no virtio-blk)',
     'Boot harland to an rzsh prompt (scripted serial session)',
     'Boot harland and run the smoke, core and crash suites (a result per test)',
+    'Boot harland under power cuts (/var intact after each, scrub repairs a flipped block)',
     'Boot harland and run /bin/dig against a hermetic DNS fixture',
     'Boot harland and run /bin/grab against a hermetic HTTP(S) fixture',
     'Boot harland and clone and fetch with /bin/deckard',

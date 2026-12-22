@@ -98,6 +98,8 @@ pub struct PoolSpace
     migrating: Vec<Laddr>       # metadata blocks in a Data chunk, still allocated
     keys: Option<SpaceKeys>     # None for a plain pool
     handed: Allocated
+    ahead: bool                 # allocations are for the group after the next seal's
+    taken: Vec<FreeRun>         # the runs so allocated, until that seal
 
 # True for a use whose blocks belong in a metadata chunk.
 fn is_meta(purpose: ChunkUse) -> bool
@@ -193,6 +195,49 @@ impl PoolSpace
             Some(k) => Ok(Some(k.table_write(at, txg)?))
             None => Ok(None)
 
+    fn note_alloc(self: @&PoolSpace, at: Laddr, blocks: u64, purpose: ChunkUse)
+        self.handed.count(blocks, purpose)
+        if self.ahead
+            self.taken.push(FreeRun { at: at, blocks: blocks })
+
+    # Take the run at `at`, now released, out of `taken`.
+    fn untake(self: @&PoolSpace, at: Laddr, blocks: u64)
+        let end: u64 = at.block + blocks
+        for i in 0..self.taken.len()
+            let run: FreeRun = self.taken[i]
+            let run_end: u64 = run.at.block + run.blocks
+            if end <= run.at.block or run_end <= at.block
+                continue
+            self.taken.remove_at(i)
+            if run.at.block < at.block
+                self.taken.push(FreeRun { at: run.at, blocks: at.block - run.at.block })
+            if end < run_end
+                self.taken.push(FreeRun { at: Laddr { block: end }, blocks: run_end - end })
+            return
+
+    # Free the taken runs in the bitmaps, for the pages a seal writes.
+    fn free_taken(self: @&PoolSpace) -> Result<(), TxgError>
+        for i in 0..self.taken.len()
+            let run: FreeRun = self.taken[i]
+            let b: i64 = run.at.block as i64
+            let freed: Result<(), SpaceError> = match self.chunk_of(b)
+                Some(c) => self.bitmaps[c].free(b - self.chunk_start(c), run.blocks as i64)
+                None => Err(SpaceError.OutOfRange(b))
+            match freed
+                Ok(_) => pass
+                Err(why) => return Err(TxgError.Space(why))
+        Ok(())
+
+    # Hold the taken runs again once the pages are made: the next seal
+    # records them.
+    fn hold_taken(self: @&PoolSpace) -> Result<(), TxgError>
+        for i in 0..self.taken.len()
+            match self.hold(self.taken[i].at, self.taken[i].blocks)
+                Ok(_) => pass
+                Err(why) => return Err(TxgError.Space(why))
+        self.taken.clear()
+        Ok(())
+
 impl Space for PoolSpace
     # A run from the lowest chunk of `purpose`'s kind with room, else from
     # the lowest of the other kind with room.
@@ -200,16 +245,20 @@ impl Space for PoolSpace
         let meta: bool = is_meta(purpose)
         match self.alloc_in(blocks, meta)
             Some(at) =>
-                self.handed.count(blocks, purpose)
+                self.note_alloc(at, blocks, purpose)
                 return Some(at)
             None => pass
         let at: Laddr = self.alloc_in(blocks, not meta)?
-        self.handed.count(blocks, purpose)
+        self.note_alloc(at, blocks, purpose)
         if meta
             self.migrating.push(at)
         Some(at)
 
+    fn set_ahead(self: @&PoolSpace, ahead: bool)
+        self.ahead = ahead
+
     fn release(self: @&PoolSpace, at: Laddr, blocks: u64)
+        self.untake(at, blocks)
         for i in 0..self.migrating.len()
             if self.migrating[i].block == at.block
                 self.migrating.remove_at(i)
@@ -269,6 +318,7 @@ impl Space for PoolSpace
                     None => pass
                 blocks.push(w.block)
             None => pass
+        self.free_taken()?
         for c in 0..self.bitmaps.len()
             let start: i64 = self.chunk_start(c)
             for p in 0..self.bitmaps[c].page_count()
@@ -288,6 +338,7 @@ impl Space for PoolSpace
         match self.table.seal(encoded[0..table_len], writing(@&self.keys))
             Ok(_) => pass
             Err(why) => return Err(TxgError.Table(why))
+        self.hold_taken()?
         blocks.push(SpaceBlock { at: table_at.at, bytes: encoded })
         match self.table_at
             Some(old) => retired.push(old)

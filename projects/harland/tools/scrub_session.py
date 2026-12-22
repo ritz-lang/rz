@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from shell_session import EXIT_MARKERS, PROMPT, Console, _in_order, _listing, _lines  # noqa: E402
@@ -49,6 +50,10 @@ POLL_S = 0.5
 
 # A line the kernel logged: it shares the console with the programs.
 KERNEL_LINE = re.compile(r"^\[\s*\d+\.\d+\] ")
+
+
+Phase = Callable[[Console, float], None]
+Session = Callable[[Console, subprocess.Popen, float], None]
 
 
 class Check(Exception):
@@ -101,16 +106,21 @@ def write(con: Console, timeout: float) -> None:
         _reads_as_written(con, path, timeout)
 
 
-def repair(con: Console, timeout: float) -> None:
-    for path in FILES:
-        _reads_as_written(con, path, timeout)
+def first_pass(con: Console, timeout: float) -> dict[str, int]:
+    """What /sys/storage counts once the first scrub pass has ended."""
     deadline = time.monotonic() + timeout
     while _storage(con, "scrub_passes", timeout) == 0:
         if time.monotonic() > deadline:
             raise Check(f"a scrub pass ends within {timeout:.0f}s")
         time.sleep(POLL_S)
-    seen = {n: _storage(con, f"scrub_{n}", timeout)
+    return {n: _storage(con, f"scrub_{n}", timeout)
             for n in ("passes", "txg", "blocks", "repaired", "damaged", "lost")}
+
+
+def repair(con: Console, timeout: float) -> None:
+    for path in FILES:
+        _reads_as_written(con, path, timeout)
+    seen = first_pass(con, timeout)
     _want("the first scrub pass repaired both flipped copies",
           seen["passes"] == 1 and seen["repaired"] == 2, seen)
     _want("it found nothing damaged or lost", seen["damaged"] == 0 and seen["lost"] == 0, seen)
@@ -163,7 +173,21 @@ def main(argv: list[str]) -> int:
         print("usage: scrub_session.py write|repair|damage|readonly LOG TIMEOUT -- QEMU_ARGV...",
               file=sys.stderr)
         return 2
-    phase, log_path, timeout, qemu = PHASES[argv[0]], argv[1], float(argv[2]), argv[4:]
+    return drive(argv[1], float(argv[2]), argv[4:], orderly(PHASES[argv[0]]))
+
+
+def orderly(phase: Phase) -> Session:
+    """`phase`, then `exit` and the power-off in order."""
+    def then_off(con: Console, proc: subprocess.Popen, timeout: float) -> None:
+        phase(con, timeout)
+        power_off(con, proc, timeout)
+    return then_off
+
+
+def drive(log_path: str, timeout: float, qemu: list[str], session: Session,
+          at_prompt: bool = True) -> int:
+    """Start `qemu` with COM1 on a socket and play `session` on it, from the
+    first rzsh prompt unless `at_prompt` is false; the script's exit status."""
     # Under /tmp, not $TMPDIR: sun_path is 107 bytes. SOCK_DIR overrides it.
     sock_dir = tempfile.mkdtemp(prefix="rz_scrub_", dir=os.environ.get("SOCK_DIR", "/tmp"))
     sock_path = os.path.join(sock_dir, "con.sock")
@@ -188,10 +212,9 @@ def main(argv: list[str]) -> int:
             return 1
         with open(log_path, "wb") as log:
             con = Console(conn, log)
-            if con.expect(PROMPT, timeout) is None:
+            if at_prompt and con.expect(PROMPT, timeout) is None:
                 raise Check(f"no rzsh prompt within {timeout:.0f}s; got {con.buf[-300:]!r}")
-            phase(con, timeout)
-            power_off(con, proc, timeout)
+            session(con, proc, timeout)
             return 0
     except Check as why:
         print(f"FAIL: {why}")

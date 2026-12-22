@@ -84,6 +84,7 @@ BOOT_CONSUMERS = tuple(
         "test_rz_test_boot.sh",
         "test_netd_restart_boot.sh",
         "test_prof_boot.sh", "test_intent_log_boot.sh", "test_scrub_boot.sh",
+        "test_g2_powercut_boot.sh",
         "build_selfhost_image.sh",
     )
 ) + (
