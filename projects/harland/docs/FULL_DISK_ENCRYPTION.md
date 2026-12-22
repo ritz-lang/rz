@@ -359,8 +359,9 @@ The kernel side is `fs/key_end.ritz`: ACPI poweroff, the reboot
 store and the mounted volume's crypt layer (its key schedules zeroed, every
 later transfer refused) first, after the owed save; a panic wipes before
 its report reaches the crash ring. Each logs
-`[fde] block keys wiped before <end>`. `tools/test_shell_boot.sh` checks
-the line on poweroff and, on its second boot, on reboot, before the reset;
+`[fde] block keys wiped before <end>`. The session suites
+(`tools/session_suite.py`) check the line on poweroff (`net/exit`) and on
+reboot, before the reset (`console/reboot`);
 `tools/test_crash_export_boot.sh` panics holding a marker key and checks
 that the wipe ran before the report and that no byte of the key reached
 serial or the export.

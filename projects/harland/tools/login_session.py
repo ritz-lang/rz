@@ -1,10 +1,7 @@
-#!/usr/bin/env python3
-"""Drive the console login (init's mode=login) over a guest's serial console.
+"""The console login test, typed at init's login prompt (session_suite.py).
 
-    login_session.py LOG TIMEOUT BOOT -- QEMU_ARGV...
-
-QEMU's first serial port is connected to a unix socket this listens on, as
-shell_session.py does (its Console types a byte at a time). The session:
+Init serves logins in mode=login, or once mode=shell's shell has exited
+under `then=login`. The session:
 
   1. `login: ` appears: init started authd and /bin/login.
   2. harland with a wrong password: `Login incorrect`, no sooner than
@@ -35,19 +32,11 @@ shell_session.py does (its Console types a byte at a time). The session:
   9. `exit`: the job's end wipes the home key (`[keys] job J ended: 1 home
      key(s) wiped of 1 held`) and locks the home, authd reports `authd: session job J ended`,
      and `login: ` comes back.
-
-Exit 0 when every step passed, 1 when one failed, 3 when QEMU could not be
-started.
 """
 
 from __future__ import annotations
 
-import os
 import re
-import socket
-import subprocess
-import sys
-import tempfile
 import time
 
 from shell_session import Console, PROMPT
@@ -183,8 +172,10 @@ class Session:
         out = self.expect(LOGIN_PROMPT)
         if not self.check(out is not None, "`login: ` on the serial console", self.con.buf):
             return 1
+        # The kernel says it before the prompt this session began at.
         counted = f"Persistent storage (goliath image: boot {self.boot},".encode()
-        self.check(counted in out, f"/var/boots on the storage disk counts boot {self.boot}", out)
+        self.check(counted in self.con.seen,
+                   f"/var/boots on the storage disk counts boot {self.boot}", self.con.seen)
 
         sent = self.answer(USER, "wrong-password")
         if not self.check(sent is not None, "login asks for the password", self.con.buf):
@@ -287,48 +278,3 @@ class Session:
         out = self.expect(LOGIN_PROMPT)
         self.check(out is not None, "`login: ` comes back after the logout", self.con.buf)
         return 1 if self.failed else 0
-
-
-def main(argv: list[str]) -> int:
-    if len(argv) < 5 or argv[2] not in ("1", "2") or argv[3] != "--":
-        print("usage: login_session.py LOG TIMEOUT BOOT -- QEMU_ARGV...", file=sys.stderr)
-        return 2
-    log_path, timeout, boot, qemu = argv[0], float(argv[1]), int(argv[2]), argv[4:]
-    # Under /tmp, as shell_session.py: sun_path holds 107 bytes.
-    sock_dir = tempfile.mkdtemp(prefix="rz_login_", dir=os.environ.get("SOCK_DIR", "/tmp"))
-    sock_path = os.path.join(sock_dir, "con.sock")
-    srv = socket.socket(socket.AF_UNIX)
-    srv.bind(sock_path)
-    srv.listen(1)
-    srv.settimeout(30)
-    qemu += ["-chardev", f"socket,id=con,path={sock_path}",
-             "-serial", "none",
-             "-device", "isa-serial,chardev=con,iobase=0x3f8,irq=4,baudbase=921600"]
-    try:
-        proc = subprocess.Popen(qemu, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    except OSError as e:
-        print(f"SETUP ERROR: could not start QEMU: {e}", file=sys.stderr)
-        return 3
-    try:
-        try:
-            conn, _ = srv.accept()
-        except TimeoutError:
-            err = proc.stderr.read().decode(errors="replace") if proc.poll() is not None else ""
-            print(f"FAIL: QEMU never connected its serial port {err.strip()}")
-            return 1
-        with open(log_path, "wb") as log:
-            return Session(Console(conn, log), timeout, boot).run()
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
-        srv.close()
-        try:
-            os.unlink(sock_path)
-            os.rmdir(sock_dir)
-        except OSError:
-            pass
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))

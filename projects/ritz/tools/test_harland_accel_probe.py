@@ -48,9 +48,11 @@ TCG_FACTOR = 4
 
 
 def _boot_scripts() -> list[Path]:
-    scripts = sorted(TOOLS.glob("test_*boot*.sh"))
+    """The scripts that start QEMU: a test_*boot*.sh that only names tests
+    of session_suite.sh starts it there."""
+    scripts = [p for p in sorted(TOOLS.glob("test_*boot*.sh")) if "/session_suite.sh" not in _code(p)]
     assert len(scripts) >= 28, "expected harland's boot scripts"
-    return scripts + list(OTHER_BOOTS)
+    return [TOOLS / "session_suite.sh", *scripts] + list(OTHER_BOOTS)
 
 
 def _code(path: Path) -> str:

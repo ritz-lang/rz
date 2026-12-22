@@ -3,7 +3,8 @@
 A QEMU boot costs 9 to 20 s before a test starts, so tests that need the
 same machine share a boot. `boot_suite.sh SUITE[,SUITE]` boots once and
 gives each test of the suites a verdict, a time and a log of its own
-(`boot_suite.py`). A new boot test joins a suite. It gets a boot of its own
+(`boot_suite.py`). Tests typed at rzsh share boots the same way
+(`session_suite.sh`, below). A new boot test joins a suite. It gets a boot of its own
 only for a reason in the second table's kind, and a row there:
 `projects/ritz/tools/test_harland_suite_drivers.py` fails on a boot script
 this page does not name.
@@ -20,6 +21,32 @@ this page does not name.
 `suite_checks.py` judges a test's log on the host, `suite_drivers.py` types
 at one, looks at its screen and compares its sound. Both can fail a test the
 guest passed.
+
+## Session suites
+
+`session_suite.sh SUITE[/TEST]...` boots the standard image once and plays
+each test at rzsh over the serial console, with the host servers it needs
+beside it. `SUITES` in `session_suite.py` has each suite's machine, tests and
+their order. Results, reruns and logs are `boot_suite.py`'s.
+
+| Suite | Machine | Tests |
+|---|---|---|
+| `console` | no network | the shell session, svcd, ritz1 and ritz-lsp, the toolchain, the compiler sources, `reboot` |
+| `net` | virtio-net on QEMU's user network, `sshd=on` | dig, resolvd, resolve, tempest, grab, rperf, sshd, deckard over HTTP(S) and over ssh, `exit` |
+| `net-e1000e` | an e1000e | dig, resolvd, then the console login, which boots its storage disk a second time |
+| `lan` | virtio-net on fakelan | dig against the lease's server, DNS end to end |
+| `lan-e1000e` | an e1000e on fakelan | DNS end to end |
+
+These scripts each run their own test of a suite and nothing else, for
+debugging; no gate step calls them: `test_svcd_boot.sh`,
+`test_ritz1_boot.sh`, `test_toolchain_boot.sh`, `test_selfhost_boot.sh`,
+`test_dig_boot.sh`, `test_resolvd_boot.sh`, `test_resolve_boot.sh`,
+`test_grab_boot.sh`, `test_deckard_boot.sh`, `test_deckard_ssh_boot.sh`,
+`test_dns_acceptance_boot.sh`, `test_login_boot.sh`,
+`ssh/tools/test_sshd_boot.sh`, `rperf/tools/test_indium_boot.sh` and
+`tempest/tools/test_indium_boot.sh`.
+
+## Scripts with several tests in a boot
 
 Three more scripts are one boot for several tests, driven from the host:
 
@@ -69,18 +96,17 @@ In the gate:
 | `test_prism_ping_boot.sh` | the desktop on fakelan's LAN: the display's machine and the network fixture's at once |
 | `test_netd_svcd_boot.sh` with `NIC=igb` | an igb PF with SR-IOV VFs behind an IOMMU |
 | `rperf/tools/test_vf_boot.sh` | the same PF in `mode=services`, a VF granted to each of two servers |
-| `test_netd_svcd_boot.sh`, `test_svcd_boot.sh`, `test_nic_handover_boot.sh`, `test_exchange_handover_boot.sh`, `test_netd_swap_live_boot.sh`, `test_netd_restart_boot.sh` | `mode=services`: svcd is started once, from each test's own manifests |
+| `test_netd_svcd_boot.sh`, `test_nic_handover_boot.sh`, `test_exchange_handover_boot.sh`, `test_netd_swap_live_boot.sh`, `test_netd_restart_boot.sh` | `mode=services`: svcd is started once, from each test's own manifests |
 | `test_queue_boot.sh` | a multi-queue NIC, with a queue pair given away |
-| `test_login_boot.sh`, `test_sshd_boot.sh` | the mode under test is what init boots into: the console login, sshd |
-| `test_shell_boot.sh` | init's shell mode, to its exit and the power-off |
-| `test_dig_boot.sh`, `test_grab_boot.sh`, `test_deckard_boot.sh`, `test_deckard_ssh_boot.sh`, `test_resolvd_boot.sh`, `test_resolve_boot.sh`, `test_dns_acceptance_boot.sh`, `rperf/tools/test_indium_boot.sh`, `tempest/tools/test_indium_boot.sh`, `ssh/tools/test_ssh_shell_boot.sh` | typed at rzsh against a host network fixture of their own |
+| `ssh/tools/test_ssh_shell_boot.sh` | typed at rzsh against an sshd of its own on the host, with no key and no `known_hosts` |
 | `test_harland_console.sh` | saves on a disk, and reboots to read it back |
-| `test_ritz1_boot.sh`, `test_toolchain_boot.sh`, `test_selfhost_boot.sh`, `test_selfbuild_boot.sh` | the compiler's image, with the sources on it |
+| `test_selfbuild_boot.sh` | the dev box's image, with the sources on it |
 
 In no gate, run by hand:
 
 | Script | Why it has its own boot |
 |---|---|
+| `test_shell_boot.sh` | init's shell mode, to its exit and the power-off: the `console` and `net` suites' sessions, alone |
 | `test_crash_export_boot.sh`, `test_crash_usb_boot.sh` | a deliberate panic, and what it exports |
 | `test_ps2_boot.sh`, `test_virtio_keyboard_boot.sh`, `test_hda_boot.sh` | one input or sound device alone; HD Audio with and without MSI |
 | `test_laptop_boot.sh`, `test_laptop_prism_boot.sh`, `test_release_boot.sh`, `test_root_pool_boot.sh` | the disk image a user boots |

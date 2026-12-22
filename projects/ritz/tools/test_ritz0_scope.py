@@ -868,7 +868,10 @@ REAL_DRIVER_ROWS = [
     ("projects/imgview/tools/imgview_screen.py", True),
     ("projects/richtext/tools/richtext_keys.py", True),
     ("projects/jamz/tools/jamz_window.py", True),
+    # A session suite's, its session's page server and the grab test's server.
     ("projects/tempest/tools/dump_session.py", True),
+    ("projects/tempest/test/page_server.py", True),
+    ("projects/grab/test/tls_fixture_server.py", True),
     ("projects/ritz/tools/check_test_budget.py", False),
     ("projects/ritz/tools/ci_local.py", False),
 ]

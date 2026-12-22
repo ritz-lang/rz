@@ -586,6 +586,8 @@ WORKFLOW = ".github/workflows/main.yml"
 # The files a driver can run others from.
 _DRIVER_SUFFIXES = (".sh", ".py")
 _REPO_PATH = re.compile(r"projects/[\w.+@-]+(?:/[\w.+@-]+)+")
+# A module a Python driver imports, which may be a file of its package.
+_IMPORT = re.compile(r"^\s*(?:import|from)\s+(\w+)", re.M)
 
 
 def _workflow_commands(repo: Path, prefix: str) -> list[str]:
@@ -610,7 +612,7 @@ def drivers(repo: Path, prefix: str) -> frozenset[str]:
     """The host-side files the `prefix` steps read: every repo file their
     commands name, and to a fixpoint every file a driver script (.sh, .py)
     names in its code: by basename in its own package
-    (`"$SCRIPT_DIR/vidz_clip.py"`) or by path anywhere."""
+    (`"$SCRIPT_DIR/vidz_clip.py"`, `import vidz_clip`) or by path anywhere."""
     tracked = _git(repo, "ls-files", "-z", "--cached", "--others",
                    "--exclude-standard", "--", "projects").split("\0")
     by_pkg: dict[str, dict[str, list[str]]] = {}
@@ -630,14 +632,18 @@ def drivers(repo: Path, prefix: str) -> frozenset[str]:
             if PurePosixPath(rel).suffix not in _DRIVER_SUFFIXES:
                 continue  # read, but runs nothing: a leaf
             try:
-                code = _code(rel, (repo / rel).read_text(errors="replace"))
+                text = (repo / rel).read_text(errors="replace")
             except OSError:
                 continue
+            code = _code(rel, text)
             named |= {p for p in _REPO_PATH.findall(code) if p in exists}
             names = by_pkg.get(rel.split("/")[1], {})
             if names:
                 for base in _found(_refs(names), code):
                     named.update(names[base])
+                if rel.endswith(".py"):
+                    for module in _IMPORT.findall(text):
+                        named.update(names.get(f"{module}.py", ()))
         frontier = named - found
     return frozenset(found)
 

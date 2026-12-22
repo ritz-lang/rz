@@ -42,6 +42,7 @@ from case_table import assert_rows  # noqa: E402
 
 REPO = ci_local.REPO_ROOT
 SHELL_SCRIPT = "projects/harland/tools/test_shell_boot.sh"
+SUITE_SCRIPT = "projects/harland/tools/session_suite.sh"
 NVME_SCRIPT = "projects/harland/tools/test_nvme_boot.sh"
 
 # A guest on the serial socket: connects to the -chardev socket path, prints
@@ -333,25 +334,21 @@ def _indices(steps: list[dict], script: str) -> list[int]:
     return [i for i, s in enumerate(steps) if script in str(s.get("run", ""))]
 
 
-def test_shell_boot_runs_after_the_nvme_boots_and_before_the_log_upload():
-    assert (REPO / SHELL_SCRIPT).is_file()
+def test_the_session_suites_are_real_gates_after_the_nvme_boots():
+    """The scripted session is the console suite's first test."""
     steps = _build_all()
-    [shell] = _indices(steps, SHELL_SCRIPT)
-    assert shell > max(_indices(steps, NVME_SCRIPT))
+    suites = _indices(steps, SUITE_SCRIPT)
     uploads = [i for i, s in enumerate(steps) if "upload-artifact" in str(s.get("uses", ""))]
-    assert uploads and min(uploads) > shell, "shell.log must be uploaded too"
-
-
-def test_shell_step_is_a_real_gate_with_a_timeout():
-    steps = _build_all()
-    [step] = [steps[i] for i in _indices(steps, SHELL_SCRIPT)]
-    assert "continue-on-error" not in step
-    assert "|| true" not in step["run"]
-    assert step.get("timeout-minutes")
-    assert "boot-logs" in step["run"]
-    assert "SKIP_BUILD=1" in step["run"], "the step must consume the OS image, not build it"
-    parsed = [s for s in ci_local.load_steps() if SHELL_SCRIPT in s.run]
-    assert len(parsed) == 1 and not parsed[0].is_setup
+    assert suites and min(suites) > max(_indices(steps, NVME_SCRIPT))
+    assert uploads and min(uploads) > max(suites), "the serial logs must be uploaded too"
+    for step in (steps[i] for i in suites):
+        assert "continue-on-error" not in step
+        assert "|| true" not in step["run"]
+        assert step.get("timeout-minutes")
+        assert "boot-logs/" in step["run"], "each suite's results in a directory of its own"
+        assert "SKIP_BUILD=1" in step["run"], "the step must consume the OS image, not build it"
+    parsed = [s for s in ci_local.load_steps() if SUITE_SCRIPT in s.run]
+    assert len(parsed) == len(suites) and not any(s.is_setup for s in parsed)
 
 
 @pytest.mark.integration

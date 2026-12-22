@@ -296,6 +296,16 @@ HOME_SESSION = [
      _only("?? seen")),
 ]
 
+SVCD_LOG = "cat /run/svcd.log"
+
+
+def services_step(count: int) -> tuple:
+    """The SESSION step for an image with `count` services: the svcd beside
+    mode=shell writes to its log, through svclog, and not over the shell."""
+    return (SVCD_LOG, "the services' svcd logs to /run/svcd.log",
+            lambda ls: f"[svcd] supervising {count} service(s)" in _listing(ls))
+
+
 # (command, description, check(lines) -> bool[, prompt[, wait]]). Each
 # command's output is what the guest sent between the typed line and the next
 # prompt: PROMPT (prompt None or absent), or the step's own when a command
@@ -338,10 +348,7 @@ SESSION = [
      _table_has_forwards),
     ("ps", "ps lists the processes from /sys/proc",
      lambda ls: any("rzsh" in line for line in ls)),
-    # The services' svcd beside mode=shell writes to its log, through
-    # svclog, and not over the shell.
-    ("cat /run/svcd.log", "the services' svcd logs to /run/svcd.log",
-     lambda ls: "[svcd] supervising 1 service(s)" in _listing(ls)),
+    services_step(1),
     ("ls -1 /sys/pci", "ls lists the guest's PCI devices under /sys/pci",
      lambda ls: any(line.startswith("0000:") for line in _listing(ls))),
     ("ping --help", "prints usage",
@@ -491,6 +498,12 @@ class Console:
         self.log = log
         self.buf = b""
         self.seen = b""                   # every byte received, for markers
+        self.conn.settimeout(0.5)
+
+    def plug(self, conn: socket.socket) -> None:
+        """Go on with the console of a machine started again: what the last
+        one left unread is dropped."""
+        self.conn, self.buf = conn, b""
         self.conn.settimeout(0.5)
 
     def _recv(self) -> bool:
@@ -1138,6 +1151,23 @@ def cmdline_session(con: "Console", timeout: float) -> int:
     return fails
 
 
+def scripted_session(con: "Console", timeout: float, services: int = 1) -> int | None:
+    """The whole session but `exit`: SESSION on an image with `services`
+    services, then the process, terminal, paste and progress checks. The
+    number of failed checks; None when a SESSION command never came back to
+    its prompt."""
+    steps = [services_step(services) if step[0] == SVCD_LOG else step for step in SESSION]
+    fails, answered = play_steps(con, steps, timeout)
+    if not answered:
+        return None
+    fails += cmdline_session(con, timeout)
+    fails += tty_session(con, timeout)
+    fails += paste_session(con, timeout)
+    if PROGRESS:
+        fails += progress_session(con, timeout)
+    return fails
+
+
 def rdb_serial(base: str | None) -> list[str]:
     """COM2 on the FIFOs BASE.in (to the guest) and BASE.out (from it), made
     here when missing; nothing when base is unset or empty (RDB_PIPE)."""
@@ -1249,17 +1279,10 @@ def main(argv: list[str]) -> int:
                 if net_session(con, host, timeout):
                     rc = 1
             else:
-                rc, answered = play_steps(con, SESSION, timeout)
-                if not answered:
+                fails = scripted_session(con, timeout)
+                if fails is None:
                     return 1
-                if cmdline_session(con, timeout):
-                    rc = 1
-                if tty_session(con, timeout):
-                    rc = 1
-                if paste_session(con, timeout):
-                    rc = 1
-                if PROGRESS and progress_session(con, timeout):
-                    rc = 1
+                rc = 1 if fails else 0
             con.type_line("exit")
             tail = con.drain(timeout)
             ok_exit = _in_order(tail, EXIT_MARKERS)

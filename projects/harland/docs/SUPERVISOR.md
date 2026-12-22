@@ -686,7 +686,8 @@ The stages:
 | S3 | The swap: standby, `ServiceHandover`, `Activate`/`Drain`, the watch window and rollback; `ServiceConn` in ritzlib; authd's persisted map and request ids. Gate: authd swapped while a session stays logged in, then rolled back | #6013 |
 | S4 | `updated`, the `update` CLI, `svcd.admin`, the prompt's package and capability view; boot-dataset confirmation (§9.3) | #6014 |
 
-What runs today (`mode=services`, `tools/test_svcd_boot.sh`): init starts
+What runs today (`mode=services`, `tools/test_netd_svcd_boot.sh`; beside the
+shell under `mode=shell`, `tools/test_svcd_boot.sh`): init starts
 `svcd` (`harland/svc/src/svcd.ritz`) in a `system` job, seeded with that job,
 CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE and VF, and restarts it on the §5.3
 backoff and budget. svcd parses each manifest

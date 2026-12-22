@@ -1,9 +1,6 @@
-#!/usr/bin/env python3
-"""Drive /bin/deckard on a booted Harland guest against git over ssh.
+"""The deckard-over-ssh test, typed at rzsh (session_suite.py).
 
-    deckard_ssh_session.py LOG TIMEOUT SSH_PORT SSH_USER BARE SRC -- QEMU_ARGV...
-
-test_deckard_ssh_boot.sh starts a hermetic OpenSSH sshd on the host's
+`ssh_checks` runs /bin/deckard against a hermetic OpenSSH sshd on the host's
 loopback (projects/ssh/test/harness/harness.py) whose user's shell runs
 git-upload-pack and git-receive-pack on BARE, a bare repository built from
 SRC; the guest reaches it at 10.0.2.2:SSH_PORT through QEMU's user network.
@@ -24,19 +21,14 @@ The checks, each one PASS or FAIL line:
   - with no known_hosts entry for the server, strict checking refuses the
     clone in ssh's words, deckard exits 128 as git does and leaves no
     directory.
-
-Exit 0 when every check passed, 1 otherwise, 3 when QEMU could not be
-started.
 """
 
 from __future__ import annotations
 
 import os
-import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from deckard_session import (  # noqa: E402
-    GUEST_EMAIL, GUEST_NAME, _ends, boot_and_check, checkout_matches, git,
+from deckard_session import (
+    GUEST_EMAIL, GUEST_NAME, _ends, checkout_matches, git,
     guest_commit, links, links_match, manifest, pushed_as_committed,
 )
 
@@ -112,21 +104,3 @@ def ssh_checks(run, verdict, port: int, user: str, bare: str, src: str, work: st
         lambda ls: HOST_KEY_REFUSAL in ls and _ends(ls, [GIT_HANGUP_LAST, EXIT_FATAL]))
     run("stat -c %N /tmp/unknown; echo $?", "the refused clone leaves no directory",
         lambda ls: ls[-1] != "0" and not any(line.startswith("'/tmp/") for line in ls))
-
-
-def main(argv: list[str]) -> int:
-    if len(argv) < 8 or argv[6] != "--":
-        print("usage: deckard_ssh_session.py LOG TIMEOUT SSH_PORT SSH_USER BARE SRC -- QEMU_ARGV...",
-              file=sys.stderr)
-        return 2
-    log_path, timeout = argv[0], float(argv[1])
-    port, user, bare, src = int(argv[2]), argv[3], argv[4], argv[5]
-
-    def checks(run, verdict, work: str) -> None:
-        ssh_checks(run, verdict, port, user, bare, src, work)
-
-    return boot_and_check(log_path, timeout, argv[7:], checks)
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))

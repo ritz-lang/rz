@@ -13,12 +13,14 @@ init prints, for each suite a `mode=test suite=...` boot runs
 from __future__ import annotations
 
 import sys
+import types
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "projects" / "harland" / "tools"))
 import boot_suite  # noqa: E402
+import session_suite  # noqa: E402
 import suite_checks  # noqa: E402
 from case_table import assert_rows  # noqa: E402
 
@@ -539,3 +541,111 @@ def test_each_shard_resumes_past_its_own_crash_and_reruns_its_own_failures():
     assert words == [["mode=test suite=crash", "mode=test suite=crash skip=1"],
                      ["mode=test suite=crash", "mode=test suite=crash only=four"]]
     assert seen == {f"crash/{t}" for t, _ in FAKE_SUITES["crash"]}, "every test, once"
+
+
+# --------------------------------------------------------------------------
+# session_suite.py: the same results from tests the host types, here at a
+# stub guest that prints what each test tells it to.
+# --------------------------------------------------------------------------
+
+
+class StubGuest(session_suite.Guest):
+    """A guest at a prompt; `dead` once a test has killed it."""
+
+    def __init__(self, log_path):
+        self.con = types.SimpleNamespace(seen=b"rzsh> ")
+        self.failed, self.dead, self.timeout, self.log_path = 0, False, 1.0, log_path
+
+    def settle(self):
+        pass
+
+    def close(self):
+        pass
+
+    def typed(self, command, wait=None):
+        if self.dead:
+            raise session_suite.NoPrompt(command)
+        self.con.seen += f"{command}\n".encode()
+        return b"rzsh> "
+
+    def prompt_again(self):
+        return not self.dead
+
+
+def _passes(guest, _host):
+    guest.verdict(True, "it works")
+
+
+def _fails(guest, _host):
+    guest.verdict(False, "it works")
+
+
+def _panics(guest, _host):
+    guest.con.seen += b"KERNEL PANIC: stub\n"
+    guest.dead = True
+    guest.typed("anything")
+
+
+def _fills_a_mailbox(guest, _host):
+    guest.con.seen += b"[mbox] full: cpu 0\n"
+
+
+@pytest.mark.integration
+def test_a_session_suite_pins_each_failure_on_its_own_test(tmp_path, monkeypatch, capsys):
+    """Four tests, the second as each row says: it alone is reported, the
+    ones after it run, and a dead guest is booted past, not run again."""
+    monkeypatch.setattr(session_suite, "machine", lambda *_: [])
+    monkeypatch.setattr(session_suite, "stage", lambda *_: None)
+    monkeypatch.setattr(session_suite.Guest, "boot", lambda _qemu, log, _timeout: StubGuest(log))
+    image = session_suite.Image(*[tmp_path] * 5, None, [])
+
+    def check(play, second, boots):
+        tests = [session_suite.Test("a", _passes), session_suite.Test("b", play),
+                 session_suite.Test("c", _passes), session_suite.Test("d", _passes)]
+        monkeypatch.setitem(session_suite.SUITES, "stub", session_suite.Suite(tuple(tests)))
+        work = tmp_path / play.__name__
+        out = work / "out"
+        out.mkdir(parents=True)
+        run = boot_suite.run_suites(
+            session_suite.booter(image, "stub", tests, work, out, 1.0), ["stub"], {})
+        rc = boot_suite.report(run.boot, run.results, out, run.alone)
+        rows = [ln.split("\t") for ln in (out / "suite-results.tsv").read_text().splitlines()]
+        assert [(r[0], r[1], r[3]) for r in rows] == [
+            ("stub/a", "PASS", "ok"), ("stub/b", second, "ok" if second == "PASS" else "bad"),
+            ("stub/c", "PASS", "ok"), ("stub/d", "PASS", "ok")]
+        assert rc == (0 if second == "PASS" else 1)
+        said = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("--- stub")]
+        assert said == boots
+
+    assert_rows(check, [
+        ("all pass", (_passes, "PASS", ["--- stub: a, b, c, d"])),
+        ("a failed check reruns alone", (_fails, "FAIL, alone FAIL", ["--- stub: a, b, c, d", "--- stub.2: b"])),
+        ("so does a kernel complaint",
+         (_fills_a_mailbox, "FAIL, alone FAIL", ["--- stub: a, b, c, d", "--- stub.2: b"])),
+        ("a dead guest is booted past",
+         (_panics, "CRASH, alone CRASH", ["--- stub: a, b, c, d", "--- stub.2: c, d", "--- stub.3: b"])),
+    ])
+
+
+@pytest.mark.unit
+def test_a_session_suite_runs_what_is_named_and_what_the_host_can(monkeypatch):
+    def names(*picks):
+        return {s: [t.name for t in ts] for s, ts in session_suite.chosen(picks).items()}
+
+    assert names("net/grab", "net/dig", "lan") == {
+        "net": ["dig", "grab"], "lan": ["dig-lease", "dns-acceptance"]}, "in the suite's order"
+    for wrong in ("nope", "net/nope", "/dig"):
+        with pytest.raises(ValueError):
+            session_suite.chosen([wrong])
+
+    def check(accel, allow, ran):
+        monkeypatch.setenv("ACCEL", accel)
+        monkeypatch.setenv("ALLOW_TCG", allow)
+        tests = session_suite.chosen(["console/svcd", "console/ritz1"])["console"]
+        assert [t.name for t in session_suite.runnable("console", tests)] == ran
+
+    assert_rows(check, [
+        ("KVM", ("kvm", "0", ["svcd", "ritz1"])),
+        ("TCG", ("tcg", "0", ["svcd"])),
+        ("TCG allowed", ("tcg", "1", ["svcd", "ritz1"])),
+    ])

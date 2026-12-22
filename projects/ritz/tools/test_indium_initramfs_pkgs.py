@@ -67,19 +67,15 @@ CONSUMERS = (
 BOOT_CONSUMERS = tuple(
     HARLAND_TOOLS / name
     for name in (
-        "test_tier1_boot.sh", "test_shell_boot.sh", "test_dig_boot.sh",
-        "test_grab_boot.sh", "test_deckard_boot.sh", "test_deckard_ssh_boot.sh",
+        "session_suite.sh", "test_tier1_boot.sh", "test_shell_boot.sh",
         "test_deckard_monorepo_boot.sh",
-        "test_resolvd_boot.sh", "test_resolve_boot.sh", "test_svcd_boot.sh",
         "test_netd_svcd_boot.sh", "test_nic_handover_boot.sh", "test_exchange_handover_boot.sh",
         "test_netd_swap_live_boot.sh", "test_netd_crash_boot.sh",
-        "test_login_boot.sh",
         "test_fbcon_boot.sh", "test_splash_boot.sh", "test_ps2_boot.sh", "test_usb_boot.sh",
         "test_hda_boot.sh", "test_msix_boot.sh",
         "test_virtio_keyboard_boot.sh", "test_pointer_boot.sh", "boot_suite.sh",
         "test_esp_initramfs_boot.sh", "test_ahci_boot.sh", "test_nvme_boot.sh",
-        "test_nvme_ap_boot.sh", "test_irq_dest_boot.sh", "test_ritz1_boot.sh",
-        "test_toolchain_boot.sh", "test_selfhost_boot.sh", "test_selfbuild_boot.sh",
+        "test_nvme_ap_boot.sh", "test_irq_dest_boot.sh", "test_selfbuild_boot.sh",
         "test_rz_test_boot.sh",
         "test_netd_restart_boot.sh", "test_netd_edit_swap_boot.sh",
         "test_prof_boot.sh", "test_intent_log_boot.sh", "test_scrub_boot.sh",
@@ -90,9 +86,7 @@ BOOT_CONSUMERS = tuple(
     INDIUM_TOOLS / "test_prism_boot.sh",
     INDIUM_TOOLS / "test_dev_services_boot.sh",
     PROJECTS / "buddhafinger" / "tools" / "test_harland_console.sh",
-    PROJECTS / "rperf" / "tools" / "test_indium_boot.sh",
     PROJECTS / "ssh" / "tools" / "test_ssh_shell_boot.sh",
-    PROJECTS / "tempest" / "tools" / "test_indium_boot.sh",
 )
 
 # Where the guest's programs name an image path, as `"/bin/NAME"`.

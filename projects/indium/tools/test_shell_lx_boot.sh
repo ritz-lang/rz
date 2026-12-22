@@ -193,6 +193,7 @@ session() {
     python3 - "$@" "$HARLAND_DIR/tools" "$EXPECT_BACKEND" "$NO_VIRT" <<'PY'
 import re
 import sys
+from pathlib import Path
 
 log, timeout, argv_file, case, tools_dir, backend, no_virt = sys.argv[1:8]
 sys.path.insert(0, tools_dir)
@@ -255,16 +256,18 @@ print(s.getsockname()[1])')"
     exit 1
 }
 
-# login_boot: the login boot, driven as login_session.py drives its own.
+# login_boot: the login boot, typed at a session_guest.py Guest.
 login_boot() {
     python3 - "$WORK/shell_lx_login.log" "$TIMEOUT" "$WORK/login.argv" "$HARLAND_DIR/tools" \
         "$ACCOUNT" "$MIRROR_PORT" "$PACKAGE" "$UNGRANTED" <<'PY'
 import re
 import sys
+from pathlib import Path
 
 log, timeout, argv_file, tools_dir, account, mirror_port, package, ungranted = sys.argv[1:9]
 sys.path.insert(0, tools_dir)
 import login_session as login
+from session_guest import BootFailed, Guest, QemuMissing
 from shell_session import NETD_CONFIGURED, PROMPT
 
 HOME = f"/home/{account}"
@@ -291,8 +294,6 @@ class LinuxLogin(login.Session):
         return self.check(out is not None and ok(printed), f"`{line}`: {what}", out)
 
     def run(self):
-        if not self.check(self.expect(login.LOGIN_PROMPT) is not None, "`login: `", self.con.buf):
-            return 1
         self.answer(account, account)
         if not self.check(self.expect(PROMPT) is not None, f"{account} logs in", self.con.buf):
             return 1
@@ -342,10 +343,20 @@ class LinuxLogin(login.Session):
                       lambda ls: any("cannot access" in row for row in ls), "made no root")
 
 
-login.Session = LinuxLogin
-# BOOT is login_session.py's boot number; LinuxLogin's run() reads none of its
-# storage checks, so this login is its first boot.
-sys.exit(login.main([log, timeout, "1", "--", *open(argv_file).read().splitlines()]))
+try:
+    guest = Guest.boot(open(argv_file).read().splitlines(), Path(log), float(timeout),
+                       login.LOGIN_PROMPT)
+except QemuMissing as e:
+    print(f"SETUP ERROR: could not start QEMU: {e}", file=sys.stderr)
+    sys.exit(3)
+except BootFailed as e:
+    print(f"FAIL: {e}")
+    sys.exit(1)
+try:
+    # Session's boot number is for its storage checks, which run() has none of.
+    sys.exit(LinuxLogin(guest.con, guest.timeout, boot=1).run())
+finally:
+    guest.close()
 PY
 }
 
