@@ -556,6 +556,8 @@ import syscall.errno { Errno }
 import fs.stat { Stat }
 import fs.dirent { DirentFill }
 
+pub const SYS_DIR_PERM: u32 = 493
+
 pub struct SysSnapshot
     ptr: *u8
     len: u64
@@ -594,8 +596,30 @@ pub enum Follow
 CAP_NAMESPACE_STUB = """\
 import ritzlib.strview { StrView }
 
+pub enum NsView
+    Reached
+    Passage
+    Outside
+
 pub fn cap_ns_allows(pid: u32, path: StrView, rights: u32) -> bool
     true
+
+pub fn cap_ns_view(pid: u32, path: StrView, rights: u32) -> NsView
+    NsView.Reached
+"""
+
+# fs/passage_tree.ritz lists the directories above a narrowed view's mounts;
+# the stub gate has none, so it is never called (harland/test/test_passage.ritz
+# tests the listing).
+PASSAGE_TREE_STUB = """\
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import ritzlib.result
+import syscall.errno { Errno }
+import fs.dirent { DirentFill }
+
+pub fn tree_passage_fill(pid: u32, dir: StrView, start: i32, out: Span<u8>) -> Result<DirentFill, Errno>
+    Err(Errno.NotDir)
 """
 
 POOL_FD_STUB = """\
@@ -673,6 +697,7 @@ STUBS = {
     "fs/kfs.ritz": KFS_STUB,
     "goliath/error.ritz": ERROR_STUB,
     "fs/dirent.ritz": DIRENT_STUB,
+    "fs/passage_tree.ritz": PASSAGE_TREE_STUB,
     "fs/sysdata.ritz": SYSDATA_STUB,
     "fs/pool_fd.ritz": POOL_FD_STUB,
 }
@@ -718,7 +743,7 @@ FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "goliath/blob_id.ritz"
               "goliath/error.ritz", "goliath/namespace.ritz", "fs/kfs.ritz", "fs/links.ritz", "fs/dirent.ritz", "fs/fd.ritz",
               "fs/pipe.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz",
               "fs/open_plan.ritz", "fs/parked.ritz",
-              "fs/route.ritz", "fs/sysdata.ritz", "fs/pool_fd.ritz", "syscall/errno.ritz",
+              "fs/route.ritz", "fs/passage_tree.ritz", "fs/sysdata.ritz", "fs/pool_fd.ritz", "syscall/errno.ritz",
               # fs/syscall.ritz's open and mkdirat ask the subtree gate.
               "cap/namespace.ritz", "cap/types.ritz",
               # fs/syscall.ritz binds pty ends.

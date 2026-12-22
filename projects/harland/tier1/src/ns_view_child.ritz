@@ -1,7 +1,6 @@
 # ns_view_child: a session of `alice`, spawned by ns_view_test with exactly
-# her view (authd lib/view.ritz): /bin, /usr and /etc read-only,
-# /home/alice and /tmp read-write, seeded at indices 0-4. It checks what
-# that view reaches:
+# her view (authd lib/view.ritz), seeded in session_mounts' order. It checks
+# what that view reaches:
 #
 #   1   /etc/motd reads
 #   2   /etc takes no new file, and its files do not open for writing
@@ -13,20 +12,30 @@
 #       refused, and so is a cwd in bob's home
 #   8   a link in her home to bob's file is refused
 #   9   her mounts narrow to no path outside them
-#   10  `/` itself is outside the view: stat is refused
+#   10  `/`, /home and /sys stat as read-only directories, and list only the
+#       names that lead to her mounts, through an fd and through readdir
+#   11  a name beside the way to a mount is refused, by its own path and
+#       from a cwd on the way
+#   12  nothing is made, removed or renamed beside her mounts
 #
 # Exit 0 only if every step holds; a step number is the failure.
 
 import ritzlib.cap { CapHandle, CAP_RIGHT_READ, seeded_handle }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, O_WRONLY, fd_open }
-import ritzlib.fs { chdir, read_file, stat, symlink, write_file }
+import ritzlib.fs { chdir, list_dir, mkdir, read_file, rename, rmdir, stat, symlink, write_file }
+import ritzlib.gvec { Vec }
+import ritzlib.harland.abi { FileKind }
 import ritzlib.result { Result }
-import ritzlib.string { String }
+import ritzlib.span { Bytes, Span }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.sys { sys_readdir }
 
 const ETC_MOUNT: u32 = 2
-const HOME_MOUNT: u32 = 3
+const HOME_MOUNT: u32 = 5
+const PASSAGE_PERM: u32 = 365       # 0555
+const DIR_MODE: i32 = 493           # 0755
 
 # `step` when `path` reads, else 0: what the view must refuse.
 fn refused(path: StrView, step: i32) -> i32
@@ -126,13 +135,115 @@ fn check_mounts_stay_put() -> i32
         step = narrows_nowhere(HOME_MOUNT, "/home", 9)
     if step == 0
         step = narrows_nowhere(ETC_MOUNT, "/etc/authd", 9)
-    if step != 0
+    step
+
+# `step` unless `path` stats as a directory with only its read and search
+# bits set and lists exactly `names`, by getdents64 and by readdir alike.
+fn lists_only(path: StrView, names: [StrView], step: i32) -> i32
+    match stat(path)
+        Ok(st) =>
+            if st.kind != FileKind.Dir or st.perm != PASSAGE_PERM
+                eprint("ns_view_child: {path} is no read-only directory\n")
+                return step
+        Err(e) =>
+            eprint("ns_view_child: stat {path}: {e.message()}\n")
+            return step
+    let found: Vec<String> = match list_dir(path)
+        Ok(v) => v
+        Err(e) =>
+            eprint("ns_view_child: list {path}: {e.message()}\n")
+            return step
+    if found.len() != names.len
+        eprint("ns_view_child: {path} lists {found.len()} names, not {names.len}\n")
         return step
-    match stat("/")
+    for i in 0..names.len
+        if not found[i].as_view().eq(names[i])
+            eprint("ns_view_child: {path} lists {found[i].as_view()}\n")
+            return step
+    readdir_gives(path, names, step)
+
+# `step` unless readdir gives exactly `names` in `path`, each ending in a NUL.
+fn readdir_gives(path: StrView, names: [StrView], step: i32) -> i32
+    var wanted: String = string_new()
+    for name in names
+        wanted.push_str(name)
+        wanted.push('\0')
+    var absolute: String = string_from(path)
+    var buf: [256]u8
+    let out: Span<u8> = @buf
+    let n: i64 = sys_readdir(absolute.as_ptr(), out.ptr, out.len)
+    if n < 0 or n > out.len or not out.to(n).as_strview().eq(wanted.as_view())
+        eprint("ns_view_child: readdir {path} answered {n}, not the names\n")
+        return step
+    0
+
+fn check_passages() -> i32
+    # /share is a mount too, but the test image has none, so it is not listed.
+    let top: [7]StrView = ["bin", "usr", "etc", "dev", "home", "tmp", "sys"]
+    var step: i32 = lists_only("/", @top, 10)
+    if step == 0
+        step = lists_only("/home", ["alice"], 10)
+    if step == 0
+        step = lists_only("/sys", ["boot"], 10)
+    step
+
+# `step` when `path` stats or lists, or fails with anything but Perm.
+fn hidden(path: StrView, step: i32) -> i32
+    match stat(path)
         Ok(_) =>
-            eprint("ns_view_child: `/` is outside the view, yet stat answered\n")
-            10
+            eprint("ns_view_child: stat {path} answered\n")
+            return step
+        Err(e) =>
+            if e.code() != Errno.Perm.code()
+                eprint("ns_view_child: stat {path}: {e.message()}, not Perm\n")
+                return step
+    match list_dir(path)
+        Ok(_) =>
+            eprint("ns_view_child: {path} listed\n")
+            step
         Err(_) => 0
+
+fn check_siblings() -> i32
+    let beside: []StrView = [
+        "/home/bob", "/home/nobody", "/sys/proc", "/var", "/lib", "/etc/authd",
+    ]
+    for path in beside
+        if hidden(path, 11) != 0
+            return 11
+    match chdir("/home")
+        Ok(_) => pass
+        Err(e) =>
+            eprint("ns_view_child: chdir /home: {e.message()}\n")
+            return 11
+    var step: i32 = refused("bob/secret", 11)
+    if step == 0
+        step = hidden("bob", 11)
+    if step == 0
+        step = refused("/sys/klog", 11)
+    step
+
+# `step` when `changed`, what a change beside the mounts answered, is Ok.
+fn unchanged<T>(what: StrView, changed: Result<T, Errno>, step: i32) -> i32
+    match changed
+        Ok(_) =>
+            eprint("ns_view_child: {what} was allowed\n")
+            step
+        Err(_) => 0
+
+fn check_no_changes() -> i32
+    let steps: [7]i32 = [
+        unchanged("a new file in /", write_file("/new", "x"), 12),
+        unchanged("a new file in /home", write_file("/home/new", "x"), 12),
+        unchanged("a new directory in /", mkdir("/new", DIR_MODE), 12),
+        unchanged("a new home", mkdir("/home/eve", DIR_MODE), 12),
+        unchanged("removing /home", rmdir("/home"), 12),
+        unchanged("renaming /home", rename("/home", "/tmp/home"), 12),
+        unchanged("a link in /", symlink("/tmp", "/new"), 12),
+    ]
+    for step in steps
+        if step != 0
+            return step
+    0
 
 pub fn main() -> i32
     var step: i32 = check_reads_and_writes()
@@ -140,6 +251,12 @@ pub fn main() -> i32
         step = check_other_users()
     if step == 0
         step = check_mounts_stay_put()
+    if step == 0
+        step = check_passages()
+    if step == 0
+        step = check_siblings()
+    if step == 0
+        step = check_no_changes()
     if step != 0
         return step
     print("[ns_view_child] PASS: the session sees only its view\n")

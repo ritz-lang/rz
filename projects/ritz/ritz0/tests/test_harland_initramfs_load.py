@@ -54,6 +54,9 @@ pub fn klog(s: StrView) -> i32
 pub fn klog_cstr(s: *u8) -> i32
     return 0
 
+pub fn klog_uptime_ns() -> u64
+    0
+
 pub fn klog_dec(n: i64) -> i32
     return 0
 

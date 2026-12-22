@@ -14,9 +14,11 @@
 #   - harland/harland reaches `rzsh> ` with the kernel holding
 #     /home/harland's key for the session's job; login and the session name one job,
 #     rzsh is the shell the session started, and the session's view has no
-#     /sys (`cat /sys/proc/<pid>/job` is refused);
+#     /sys/proc (`cat /sys/proc/<pid>/job` is refused);
 #   - the shell has the account's HOME, USER, LOGNAME and SHELL;
 #   - /dev/null is listed in /dev, reads empty and takes a `>` redirection;
+#   - `ls /`, `ls /home` and `ls /sys` list only the names that lead to the
+#     session's mounts, and what is beside them is refused;
 #   - `exit` ends the session, its job's end wipes the home key, authd
 #     reports `authd: session job J ended` and `login: ` comes back.
 #
@@ -121,5 +123,5 @@ if [ "$rc" -ne 0 ]; then
     echo
     exit 1
 fi
-echo "PASS: log in on the console through authd with the home key held for the session's job, run rzsh in it with the account's environment and /dev/null, log out to the prompt with the key wiped"
+echo "PASS: log in on the console through authd with the home key held for the session's job, run rzsh in it with the account's environment and /dev/null, list only the way to its mounts, log out to the prompt with the key wiped"
 exit 0

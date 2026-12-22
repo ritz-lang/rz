@@ -1,0 +1,152 @@
+# A passage's entries (kernel/src/fs/passage.ritz): the directories above a
+# process's mounts list, as getdents64 records and as readdir names, only
+# the names that lead to a mount that is there.
+#
+# The cap tables are the hosted copy cap/table.ritz installs; each test uses
+# its own pid, since the registry outlives each test function.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, Bytes }
+import ritzlib.strview { StrView }
+import cap.namespace { cap_ns_narrow }
+import cap.table { CapTable, cap_table_alloc, cap_table_install, cap_table_insert }
+import cap.types { CapHandle, CAP_TYPE_NAMESPACE, CAP_RIGHT_ALL, CAP_RIGHT_LIST, CAP_RIGHT_READ }
+import fs.dirent { DirentFill, DIRENT_NAME_OFFSET, DT_DIR, DT_REG }
+import fs.passage { passage_fill, passage_names }
+import proc.table { MAX_PROCS }
+import syscall.errno { Errno }
+
+var g_cap_tables: [MAX_PROCS]CapTable
+
+# The kernel symbols cap/table.ritz's imports declare; on the host there is
+# one CPU, no device and no other CPU to ask (test_cap_policy.ritz's set).
+pub fn driver_quiesce_object(pid: u32, object_id: u64)
+    return
+
+pub fn net_publish_serve(pid: u64, handle: u64)
+    return
+
+pub fn cpu_index() -> i32
+    0
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    return
+
+pub fn cpu_kick(cpu: i32)
+    return
+
+pub fn lapic_send_fixed_ipi(dest_apic: u32, vector: u8)
+    return
+
+pub fn lapic_eoi()
+    return
+
+pub fn ap_call_run(kind: u32) -> i32
+    -1
+
+# The tree the tests' mounts are in: /etc/hosts is a file, /gone is not
+# there, everything else is a directory.
+fn kind_at(path: StrView) -> Option<u8>
+    match path
+        "/gone" => None
+        "/etc/hosts" => Some(DT_REG)
+        _ => Some(DT_DIR)
+
+# `pid` holding exactly /usr, /gone, /home/alice and /etc/hosts.
+[[test_helper]]
+fn make_view(pid: u32)
+    cap_table_install(@g_cap_tables[0])
+    let table: *CapTable = cap_table_alloc(pid)
+    let whole: CapHandle = cap_table_insert(table, CAP_TYPE_NAMESPACE, CAP_RIGHT_ALL, 0)
+    let roots: [4]StrView = ["/usr", "/gone", "/home/alice", "/etc/hosts"]
+    for root in roots
+        match cap_ns_narrow(pid, whole, root, CAP_RIGHT_READ | CAP_RIGHT_LIST)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the narrow is allowed"
+    table.entries[whole.index as i64].cap_type = 0
+
+# The name in the record at `buf[at..]`.
+fn name_at(buf: Span<u8>, at: i64) -> StrView
+    let from: i64 = at + DIRENT_NAME_OFFSET
+    var end: i64 = from
+    while buf.get(end) != 0
+        end += 1
+    buf.slice(from, end).as_strview()
+
+# What one fill of `out` from `start` wrote.
+[[test_helper]]
+fn filled(pid: u32, dir: StrView, start: i32, out: Span<u8>) -> DirentFill
+    match passage_fill(pid, dir, start, kind_at, out)
+        Ok(f) => f
+        Err(_) =>
+            assert false, "the passage lists"
+            DirentFill { bytes: 0, next: 0 }
+
+[[test]]
+fn test_passage_names_lists_the_mounts_that_exist() -> i32
+    let pid: u32 = 40
+    make_view(pid)
+    var buf: [64]u8
+    let n: i64 = passage_names(pid, "/", kind_at, @buf)
+    assert n == 13, "usr, home and etc, each with its NUL"
+    let out: Span<u8> = @buf
+    assert out.to(n).as_strview().eq("usr\0home\0etc\0"), "/gone is not listed"
+    0
+
+[[test]]
+fn test_passage_names_stops_at_the_last_whole_name() -> i32
+    let pid: u32 = 41
+    make_view(pid)
+    var buf: [8]u8
+    assert passage_names(pid, "/", kind_at, @buf) == 4, "usr fits, home does not"
+    0
+
+[[test]]
+fn test_passage_fill_resumes_where_the_buffer_ended() -> i32
+    let pid: u32 = 42
+    make_view(pid)
+    var buf: [24]u8
+    let first: DirentFill = filled(pid, "/", 0, @buf)
+    assert first.bytes == 24, "one record"
+    assert name_at(@buf, 0).eq("usr"), "the first name"
+    let second: DirentFill = filled(pid, "/", first.next, @buf)
+    assert name_at(@buf, 0).eq("home"), "the next that exists"
+    let third: DirentFill = filled(pid, "/", second.next, @buf)
+    assert name_at(@buf, 0).eq("etc"), "the last"
+    assert filled(pid, "/", third.next, @buf).bytes == 0, "the end"
+    0
+
+[[test]]
+fn test_passage_fill_types_a_file_mount_as_a_file() -> i32
+    let pid: u32 = 43
+    make_view(pid)
+    var buf: [64]u8
+    filled(pid, "/etc", 0, @buf)
+    assert name_at(@buf, 0).eq("hosts"), "the mount's name"
+    assert buf[18] == DT_REG, "d_type"
+    filled(pid, "/", 0, @buf)
+    assert buf[18] == DT_DIR, "a directory's d_type"
+    0
+
+[[test]]
+fn test_passage_fill_refuses_a_buffer_too_small_for_one_record() -> i32
+    let pid: u32 = 44
+    make_view(pid)
+    var buf: [16]u8
+    match passage_fill(pid, "/", 0, kind_at, @buf)
+        Ok(_) =>
+            assert false, "no record fits 16 bytes"
+        Err(e) =>
+            assert e == Errno.Inval, "Linux's EINVAL"
+    0
+
+[[test]]
+fn test_passage_fill_ends_for_a_position_outside_the_table() -> i32
+    let pid: u32 = 45
+    make_view(pid)
+    var buf: [64]u8
+    assert filled(pid, "/", -1, @buf).bytes == 0, "a seek that wraps negative"
+    assert filled(pid, "/", 2147483647, @buf).bytes == 0, "the largest position"
+    0

@@ -28,9 +28,12 @@ import fs.pool_fd { PoolFd, PoolOpen, PoolList, PoolWrite, pool_fd_open, pool_fd
 import fs.links { Follow }
 import fs.open_plan { WriteMode, OpenPlan, open_plan, link_rule }
 import fs.wcommit { rename_write, WriteRun, WriteBuffer, write_run, write_stays_in_buffer, commit_size, commit_merge, read_window }
-import fs.stat { Stat, stat_of_entry, stat_of_pool_entry, stat_console, stat_null, stat_pipe, stat_pty }
+import fs.stat { PASSAGE_PERM, Stat, stat_of_entry, stat_of_pool_entry, stat_console, stat_null }
+import fs.stat { stat_pipe, stat_pty }
 import fs.dirent { dirent_fill, DirentFill }
+import fs.passage_tree { tree_passage_fill }
 import fs.route { route_is_sys, route_is_null }
+import fs.sysdata { SYS_DIR_PERM }
 import fs.sysdata { sys_is_dir, sys_snapshot, sys_stat_of, sys_dirent_fill, SysSnapshot }
 import goliath.namespace {
     Namespace, NsStat, namespace_resolve, namespace_store, namespace_hold, namespace_unhold,
@@ -42,7 +45,7 @@ import ritzlib.span { Span, span_from_ptr, span_from_strview }
 import goliath.blob_id { blob_id_eq, BlobId, blob_id_zero, blob_id_is_zero, blob_id_copy }
 import goliath.blob_store { MemoryBlobStore, memory_store_get, memory_store_get_size }
 import mm.heap { kalloc, kfree }
-import cap.namespace { cap_ns_allows }
+import cap.namespace { cap_ns_allows, cap_ns_view }
 import cap.types { CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_CREATE, CAP_RIGHT_DELETE }
 
 # Syscall numbers are `enum Syscall` in syscall/numbers.ritz; main.ritz
@@ -66,6 +69,12 @@ import cap.types { CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_CREATE, CAP_RIGHT_
 # An FsProc and its fd table come from the kernel heap only while its
 # process lives, so the BSS holds just the FS_MAX_PROCS pointers.
 
+# Where a directory fd's getdents64 entries come from, when it is no pool's.
+enum DirSource
+    Held                    # the directory's blob, held since the open
+    Sys                     # /sys's live children (fs/sysdata.ritz)
+    Passage                 # the way to the process's mounts (fs/passage.ritz)
+
 # One open file.
 struct FsFile
     ns: *Namespace         # The namespace holding the blob (persistent under /var)
@@ -85,8 +94,8 @@ struct FsFile
     dir: bool               # An O_DIRECTORY fd: blob_id is the directory's,
                             # position the index of the next entry getdents64 lists
     sys: bool               # A /sys file: data_ptr is a heap snapshot freed on close
-    sysdir: bool            # A /sys directory: path holds its /sys path, position
-                            # the index of the next child getdents64/readdir lists
+    entries: DirSource      # A directory fd's: Sys and Passage list `path` as it
+                            # is at each call, from `position` on
     sync_mark: SyncMark     # The failed syncs its fsync has yet to report
     pool: PoolFd            # A /var or /home file or directory: its handles in the
                             # pool (fs/pool_fd.ritz); the blob fields go unused
@@ -369,6 +378,53 @@ pub fn fs_process_count() -> i32
         i = i + 1
     n
 
+# An fd on directory `path`, whose entries `source` makes at each
+# getdents64. The fd keeps its own copy of `path`, openat's base too.
+fn open_live_dir(
+    p: *FsProc, path: StrView, flags: i32, source: DirSource, mode: u32
+) -> Result<i32, Errno>
+    let copy: *u8 = kalloc(path.len as u64 + 1)
+    if copy == null
+        return Err(Errno.NoMem)
+    let name: Span<u8> = span_from_ptr<u8>(copy, path.len + 1)
+    name.to(path.len).copy_from(span_from_strview(path))
+    name[path.len] = 0
+    let fd: i32 = match p.fds.alloc()
+        Ok(n) => n
+        Err(e) =>
+            kfree(copy)
+            return Err(e)
+    let f: *FsFile = fs_file(p, fd)
+    f.ns = null
+    f.blob_id = blob_id_zero()
+    f.data_ptr = null
+    f.size = 0
+    f.position = 0
+    f.flags = flags
+    f.pool = PoolFd.NotPool
+    f.wbuf = null
+    f.wbuf_pos = 0
+    f.wbuf_size = 0
+    f.wbuf_cap = 0
+    f.path = copy
+    f.path_len = path.len as u64
+    f.meta = NsStat {
+        is_dir: true, is_link: false, size: 0, modified: 0, mode: mode, file: 0, links: 1
+    }
+    f.create = WriteMode.Keep
+    f.dir = true
+    f.sys = false
+    f.entries = source
+    f.sync_mark = kfs_sync_mark()
+    Ok(fd)
+
+# open(2) of a passage: with O_DIRECTORY, an fd that lists the names on the
+# way to the process's mounts; IsDir without it.
+fn fs_open_passage(p: *FsProc, path: StrView, flags: i32) -> Result<i32, Errno>
+    if (flags & O_DIRECTORY) == 0
+        return Err(Errno.IsDir)
+    open_live_dir(p, path, flags, DirSource.Passage, PASSAGE_PERM)
+
 # open(2) of a /sys path. The kernel view is read-only: a write,
 # create, truncate or append flag is Perm, before anything else. A file's
 # one value is snapshotted now, into a heap buffer the fd reads (so one read
@@ -388,6 +444,10 @@ fn sys_open_sys(p: *FsProc, path: StrView, flags: i32) -> i64
             Err(e) => return e as i64
     if not want_dir and is_dir
         return Errno.IsDir as i64
+    if want_dir
+        return match open_live_dir(p, path, flags, DirSource.Sys, SYS_DIR_PERM)
+            Ok(fd) => fd as i64
+            Err(e) => e as i64
 
     let fd: i32 = match p.fds.alloc()
         Ok(n) => n
@@ -404,29 +464,7 @@ fn sys_open_sys(p: *FsProc, path: StrView, flags: i32) -> i64
     (*f).wbuf_cap = 0
     (*f).create = WriteMode.Keep
     (*f).sys = false
-    (*f).sysdir = false
-
-    if want_dir
-        let copy: *u8 = kalloc(path.len as u64 + 1)
-        if copy == 0 as *u8
-            fs_unopen(p, fd)
-            return Errno.NoMem as i64
-        var i: i64 = 0
-        while i < path.len
-            *(copy + i) = path.get(i)
-            i = i + 1
-        *(copy + path.len) = 0
-        (*f).data_ptr = 0 as *u8
-        (*f).size = 0
-        (*f).path = copy
-        (*f).path_len = path.len as u64
-        (*f).meta = NsStat {
-            is_dir: true, is_link: false, size: 0, modified: 0,
-            mode: 493, file: 0, links: 1
-        }
-        (*f).dir = true
-        (*f).sysdir = true
-        return fd as i64
+    (*f).entries = DirSource.Held
 
     let snap: SysSnapshot = match sys_snapshot(reader, path)
         Ok(s) => s
@@ -489,8 +527,13 @@ fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
     let path: StrView = match open_target(named, flags, link_span)
         Ok(target) => target
         Err(e) => return e as i64
-    if not cap_ns_allows(p.pid as u32, path, open_rights(flags))
-        return Errno.Perm as i64
+    match cap_ns_view(p.pid as u32, path, open_rights(flags))
+        Reached => pass
+        Passage =>
+            return match fs_open_passage(p, path, flags)
+                Ok(fd) => fd as i64
+                Err(e) => e as i64
+        Outside => return Errno.Perm as i64
 
     if route_is_null(path)
         return match fs_open_null(p, flags)
@@ -576,7 +619,7 @@ fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
     (*f).create = create
     (*f).dir = false
     (*f).sys = false
-    (*f).sysdir = false
+    (*f).entries = DirSource.Held
     (*f).sync_mark = kfs_sync_mark()
     if deferred
         # What the close will create: an empty regular file of this mode
@@ -672,7 +715,7 @@ fn fs_open_pool(p: *FsProc, path: StrView, flags: i32, mode: u32) -> i64
     (*f).create = WriteMode.Keep
     (*f).dir = is_dir
     (*f).sys = false
-    (*f).sysdir = false
+    (*f).entries = DirSource.Held
     (*f).sync_mark = kfs_sync_mark()
     (*f).pool = opened
     fd as i64
@@ -739,7 +782,7 @@ fn fs_open_dir(p: *FsProc, ns: *Namespace, path: StrView, flags: i32) -> i64
     (*f).create = WriteMode.Keep
     (*f).dir = true
     (*f).sys = false
-    (*f).sysdir = false
+    (*f).entries = DirSource.Held
     (*f).sync_mark = kfs_sync_mark()
     fd as i64
 
@@ -990,7 +1033,7 @@ fn fs_close_file(p: *FsProc, fd: i32, by: CloseBy) -> i32
     if (*f).sys and (*f).data_ptr != 0 as *u8
         kfree((*f).data_ptr)
     (*f).sys = false
-    (*f).sysdir = false
+    (*f).entries = DirSource.Held
     (*f).ns = 0 as *Namespace
     (*f).data_ptr = 0 as *u8
     (*f).position = 0
@@ -1332,6 +1375,9 @@ fn fs_flush_write_buffer(f: *FsFile, by: CloseBy) -> i32
 # Err(BadF) for no open fd, NotDir for a file fd, Inval if `out` can't hold
 # the next record. The handler turns it into the syscall's return.
 
+# The largest index a directory's entries are counted with, an i32.
+const MAX_DIR_INDEX: u64 = 2147483647
+
 pub fn sys_getdents64(fd: i32, out: Span<u8>) -> Result<i64, Errno>
     let f: *FsFile = fs_file(fs_current_proc(), fd)
     if f == 0 as *FsFile
@@ -1348,20 +1394,18 @@ pub fn sys_getdents64(fd: i32, out: Span<u8>) -> Result<i64, Errno>
             return Ok(fill.bytes)
         File(_) => return Err(Errno.NotDir)
         NotPool => pass
-    # A /sys directory lists its live children, not a held blob.
-    if (*f).sysdir
-        let reader: u64 = fs_current_proc().pid
-        let path: StrView = StrView { ptr: (*f).path, len: (*f).path_len as i64 }
-        match sys_dirent_fill(reader, path, (*f).position as i32, out)
-            Ok(fill) =>
-                (*f).position = fill.next as u64
-                return Ok(fill.bytes)
-            Err(e) => return Err(e)
-    match dirent_fill((*f).ns, @(*f).blob_id, (*f).position as i32, out)
-        Ok(fill) =>
-            (*f).position = fill.next as u64
-            Ok(fill.bytes)
-        Err(e) => Err(e)
+    let reader: u64 = fs_current_proc().pid
+    let path: StrView = StrView { ptr: f.path, len: f.path_len as i64 }
+    # A seek past every index is past the end.
+    if f.position > MAX_DIR_INDEX
+        return Ok(0)
+    let from: i32 = f.position as i32
+    let fill: DirentFill = match f.entries
+        Held => dirent_fill(f.ns, @f.blob_id, from, out)?
+        Sys => sys_dirent_fill(reader, path, from, out)?
+        Passage => tree_passage_fill(reader as u32, path, from, out)?
+    f.position = fill.next as u64
+    Ok(fill.bytes)
 
 # ============================================================================
 # sys_lseek - Seek in a file
@@ -1841,7 +1885,7 @@ pub fn sys_fchmod(fd: i32, mode: u32) -> Result<(), Errno>
     let f: *FsFile = fs_file(p, fd)
     if f == 0 as *FsFile
         return Err(Errno.BadF)
-    if f.path == 0 as *u8 or f.sys or f.sysdir
+    if f.path == 0 as *u8 or f.sys or f.entries != DirSource.Held
         return Err(Errno.Perm)
     let path: StrView = StrView { ptr: f.path, len: f.path_len as i64 }
     if not cap_ns_allows(p.pid as u32, path, CAP_RIGHT_WRITE)
@@ -1941,7 +1985,7 @@ pub fn fs_close_is_local(fd: i32) -> bool
         NotPool => pass
         File(_) => return false
         Dir(_) => return false
-    f.path == 0 as *u8 and f.wbuf == 0 as *u8 and not f.sys and not f.sysdir and
+    f.path == 0 as *u8 and f.wbuf == 0 as *u8 and not f.sys and
         not fs_deferred(f) and p.parked.has_room()
 
 # Whether fd is the null device: a read of it ends at once, a write of it

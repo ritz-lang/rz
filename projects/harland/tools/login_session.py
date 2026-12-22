@@ -16,13 +16,16 @@ shell_session.py does (its Console types a byte at a time). The session:
      console`, and rzsh prompts.
   4. `pid`: the shell is the pid the session started
      (`session: shell is pid P`); `cat /sys/proc/P/job` is refused, as the
-     session's filesystem view has no /sys.
+     session's filesystem view has only /sys/boot of /sys.
   5. The shell has the account's environment: `echo $HOME $USER $LOGNAME
      $SHELL` prints `/home/harland harland harland /bin/rzsh`.
   6. /dev/null: `ls /dev` lists it, `cat /dev/null` prints nothing,
      `echo discarded > /dev/null` is accepted and prints nothing, and a
      second `cat /dev/null` still prints nothing.
-  7. `exit`: the job's end wipes the home key (`[keys] job J ended: 1 home
+  7. The directories above the session's mounts: `ls /`, `ls /home` and
+     `ls /sys` list only the names that lead to a mount; another user's
+     home, a file of /sys outside /sys/boot and a new file in / are refused.
+  8. `exit`: the job's end wipes the home key (`[keys] job J ended: 1 home
      key(s) wiped of 1 held`), authd reports `authd: session job J ended`,
      and `login: ` comes back.
 
@@ -55,6 +58,23 @@ PID = re.compile(rb"PID: (\d+)")
 USER = "harland"
 PASSWORD = "harland"
 LOGIN_ENV = f"/home/{USER} {USER} {USER} /bin/rzsh"
+# The names `ls` prints in the directories above the session's mounts
+# (projects/authd/lib/view.ritz session_mounts). /share is a mount too, but
+# it is not in this image, so it is not listed.
+PASSAGES = {
+    "/": ["bin/", "dev/", "etc/", "home/", "sys/", "tmp/", "usr/"],
+    "/home": [f"{USER}/"],
+    "/sys": ["boot/"],
+}
+# Beside the way to a mount. Another user's home gets the same answer whether
+# or not it is there.
+REFUSED = {
+    "ls /home/root": "ls: cannot access '/home/root'",
+    "ls /sys/proc": "ls: cannot access '/sys/proc'",
+    "ls /var": "ls: cannot access '/var'",
+    "cat /sys/klog": "cat: /sys/klog: Operation not permitted",
+    "echo x > /new": "rzsh: cannot create /new",
+}
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -161,7 +181,7 @@ class Session:
             self.con.type_line(cat)
             out = self.expect(PROMPT)
             self.check(out is not None and b"Operation not permitted" in out,
-                       f"`{cat}`: refused, the session's view has no /sys", out)
+                       f"`{cat}`: refused, the session's view has no /sys/proc", out)
 
         self.run_line("echo $HOME $USER $LOGNAME $SHELL",
                       lambda p: p == [LOGIN_ENV],
@@ -173,6 +193,13 @@ class Session:
                       "accepted, and prints nothing")
         self.run_line("cat /dev/null", lambda p: p == [],
                       "/dev/null kept nothing of the write")
+
+        for path, names in PASSAGES.items():
+            self.run_line(f"ls {path}",
+                          lambda p, names=names: sorted(" ".join(p).split()) == names,
+                          f"lists exactly {' '.join(names)}")
+        for line, refusal in REFUSED.items():
+            self.run_line(line, lambda p, refusal=refusal: p == [refusal], "refused")
 
         self.con.type_line("exit")
         number = job.decode() if job else "?"

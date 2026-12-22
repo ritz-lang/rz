@@ -7,6 +7,7 @@
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import proc.table { MAX_PROCS }
 import cap.table { CapTable, cap_table_install, cap_table_alloc, cap_table_insert, cap_table_get }
@@ -15,7 +16,8 @@ import cap.types {
     CAP_RIGHT_WRITE, CAP_RIGHT_CREATE, CAP_RIGHT_LIST, CAP_RIGHT_DERIVE,
 }
 import cap.namespace {
-    NsNarrowError, NS_ROOT_PATH_MAX, ns_root_holds, ns_root_path, cap_ns_allows, cap_ns_narrow,
+    NsNarrowError, NsName, NsView, NS_ROOT_PATH_MAX, ns_root_holds, ns_root_path, cap_ns_allows,
+    cap_ns_narrow, cap_ns_next_name, cap_ns_view,
 }
 
 var g_cap_tables: [MAX_PROCS]CapTable
@@ -224,4 +226,132 @@ fn test_ns_narrow_from_a_view_hides_nothing() -> i32
     narrowed(pid, home, "/home/dave/docs", RO)
     keep_only(pid, home)
     assert cap_ns_allows(pid, "/home/dave/docs/a", CAP_RIGHT_WRITE), "a sandbox makes no mount"
+    0
+
+# A login session's kind of view for `pid`: /usr read-only, and alice's home
+# and /sys/boot, whose parents hold more than the view names.
+[[test_helper]]
+fn session_of_alice(pid: u32)
+    let whole: CapHandle = whole_tree(pid)
+    narrowed(pid, whole, "/usr", RO)
+    narrowed(pid, whole, "/home/alice", RW)
+    narrowed(pid, whole, "/sys/boot", RO)
+    let table: *CapTable = cap_table_get(pid)
+    table.entries[whole.index as i64].cap_type = 0
+
+# The names `pid`'s view has in `dir`, each followed by a space.
+fn names_in(pid: u32, dir: StrView) -> String
+    var names: String = string_new()
+    var slot: i64 = 0
+    loop
+        match cap_ns_next_name(pid, dir, slot)
+            Some(found) =>
+                names.push_str(found.name)
+                names.push(' ')
+                slot = found.slot + 1
+            None => return names
+
+[[test]]
+fn test_ns_view_the_directories_above_a_mount_are_passages() -> i32
+    cap_table_install(@g_cap_tables[0])
+    let pid: u32 = 30
+    session_of_alice(pid)
+    assert cap_ns_view(pid, "/", CAP_RIGHT_READ) == NsView.Passage, "the root"
+    assert cap_ns_view(pid, "/home", CAP_RIGHT_LIST) == NsView.Passage, "above the home"
+    assert cap_ns_view(pid, "/sys", CAP_RIGHT_READ) == NsView.Passage, "above /sys/boot"
+    assert cap_ns_view(pid, "/home/alice", CAP_RIGHT_READ) == NsView.Reached, "a mount"
+    assert cap_ns_view(pid, "/usr/lib", CAP_RIGHT_LIST) == NsView.Reached, "below a mount"
+    0
+
+[[test]]
+fn test_ns_view_a_sibling_of_the_way_to_a_mount_is_outside() -> i32
+    cap_table_install(@g_cap_tables[0])
+    let pid: u32 = 31
+    session_of_alice(pid)
+    let outside: [6]StrView = ["/home/bob", "/home/al", "/hom", "/sys/proc", "/var", "/etc"]
+    for path in outside
+        assert cap_ns_view(pid, path, CAP_RIGHT_READ) == NsView.Outside, "a name no mount is under"
+    0
+
+[[test]]
+fn test_ns_view_a_passage_only_reads_and_lists() -> i32
+    cap_table_install(@g_cap_tables[0])
+    let pid: u32 = 32
+    session_of_alice(pid)
+    let changes: [3]u32 = [CAP_RIGHT_WRITE, CAP_RIGHT_CREATE, CAP_RIGHT_READ | CAP_RIGHT_WRITE]
+    for rights in changes
+        assert cap_ns_view(pid, "/home", rights) == NsView.Outside, "a change above a writable home"
+    assert not cap_ns_allows(pid, "/home", CAP_RIGHT_READ), "a passage is no part of a mount"
+    0
+
+[[test]]
+fn test_ns_view_a_passage_needs_the_right_in_the_mount_below() -> i32
+    cap_table_install(@g_cap_tables[0])
+    let pid: u32 = 33
+    let whole: CapHandle = whole_tree(pid)
+    let blind: CapHandle = narrowed(pid, whole, "/home/alice", CAP_RIGHT_READ)
+    keep_only(pid, blind)
+    assert cap_ns_view(pid, "/home", CAP_RIGHT_READ) == NsView.Passage, "READ passes"
+    assert cap_ns_view(pid, "/home", CAP_RIGHT_LIST) == NsView.Outside, "no LIST, no listing"
+    assert names_in(pid, "/home").as_view().eq(""), "and no names"
+    0
+
+[[test]]
+fn test_ns_next_name_gives_only_the_names_that_lead_to_a_mount() -> i32
+    cap_table_install(@g_cap_tables[0])
+    let pid: u32 = 34
+    session_of_alice(pid)
+    assert names_in(pid, "/").as_view().eq("usr home sys "), "the root's"
+    assert names_in(pid, "/home").as_view().eq("alice "), "no other user"
+    assert names_in(pid, "/sys").as_view().eq("boot "), "nothing else of /sys"
+    assert names_in(pid, "/home/alice").as_view().eq(""), "nothing below a mount"
+    assert names_in(pid, "/hom").as_view().eq(""), "a prefix that is no component"
+    0
+
+[[test]]
+fn test_ns_next_name_gives_a_shared_name_once() -> i32
+    cap_table_install(@g_cap_tables[0])
+    let pid: u32 = 35
+    let whole: CapHandle = whole_tree(pid)
+    narrowed(pid, whole, "/srv/a", RO)
+    narrowed(pid, whole, "/srv/b/c", RO)
+    narrowed(pid, whole, "/srv/b/d", RO)
+    let table: *CapTable = cap_table_get(pid)
+    table.entries[whole.index as i64].cap_type = 0
+    assert names_in(pid, "/").as_view().eq("srv "), "one srv for three mounts"
+    assert names_in(pid, "/srv").as_view().eq("a b "), "one b for two mounts"
+    0
+
+[[test]]
+fn test_ns_next_name_says_where_the_name_is_and_whether_a_mount_is_there() -> i32
+    cap_table_install(@g_cap_tables[0])
+    let pid: u32 = 36
+    session_of_alice(pid)
+    match cap_ns_next_name(pid, "/home", 0)
+        Some(found) =>
+            assert found.path.eq("/home/alice"), "its path"
+            assert found.is_mount, "the mount itself"
+        None =>
+            assert false, "the home is named"
+    match cap_ns_next_name(pid, "/", 0)
+        Some(found) =>
+            assert found.path.eq("/usr"), "directly under the root"
+            match cap_ns_next_name(pid, "/", found.slot + 1)
+                Some(home) =>
+                    assert home.path.eq("/home"), "part of the way"
+                    assert not home.is_mount, "a passage"
+                None =>
+                    assert false, "/home follows"
+        None =>
+            assert false, "/usr is named"
+    0
+
+[[test]]
+fn test_ns_next_name_refuses_a_slot_outside_the_table() -> i32
+    cap_table_install(@g_cap_tables[0])
+    let pid: u32 = 37
+    session_of_alice(pid)
+    assert cap_ns_next_name(pid, "/", -1).is_none(), "below the table"
+    assert cap_ns_next_name(pid, "/", 128).is_none(), "past the table"
+    assert cap_ns_next_name(pid, "/", 9223372036854775807).is_none(), "the largest seek"
     0
