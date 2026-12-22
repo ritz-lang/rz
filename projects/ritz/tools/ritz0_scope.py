@@ -77,9 +77,9 @@ OS packages and their transitive library dependencies, plus ritzlib, the
 compilers (with their grammar and runtime) and the one tools/ file a boot
 script sources.  Their host-side drivers are read wherever they live:
 the files each step's command names and, through the scripts
-among them, what those run (test_vidz_boot.sh -> vidz_clip.py).  A change
-that can reach none of those (docs, tools, a non-OS library) skips the
-boots; anything unknown, an unparseable main.yml included, still runs them.
+among them, what those run (boot_suite.sh -> suite_drivers.py ->
+vidz_clip.py).  A change that can reach none of those (docs, tools, a
+non-OS library) skips the boots; anything unknown, an unparseable main.yml included, still runs them.
 
     python3 tools/ritz0_scope.py <base>      print the verdict; exit 0 = skip
     python3 tools/ritz0_scope.py <base> --all            every scoped step's
@@ -351,7 +351,7 @@ BOOTS = Step(
     packages=BOOT_SEED,
     lists_packages=False,
     # ci_local.is_boot_step's rule.  A driver outside the OS packages
-    # (projects/vidz/tools/test_vidz_boot.sh -> vidz_clip.py) is read too.
+    # (projects/vidz/tools/vidz_clip.py, by suite_drivers.py) is read too.
     driver_steps="Boot ")
 
 # Every step a gate may scope, in no particular order; RITZ0 first.

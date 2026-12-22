@@ -1,0 +1,92 @@
+# Boot suites, and the tests that boot alone
+
+A QEMU boot costs 9 to 20 s before a test starts, so tests that need the
+same machine share a boot. `boot_suite.sh SUITE[,SUITE]` boots once and
+gives each test of the suites a verdict, a time and a log of its own
+(`boot_suite.py`). A new boot test joins a suite. It gets a boot of its own
+only for a reason in the second table's kind, and a row there:
+`projects/ritz/tools/test_harland_suite_drivers.py` fails on a boot script
+this page does not name.
+
+## Suites
+
+| Suite | Machine (`suite_machine.sh`) | Tests (`projects/indium/suites/`) |
+|---|---|---|
+| `smoke`, `core`, `crash` | default: KVM, 2 CPUs | the runner's own, the core tools, a panic and the resume after it |
+| `lx` | TCG on a CPU with SVM, 6 CPUs, kernel word `vm-test` | the kernel's vm self-tests (`lx/boot`), then a static ELF, BusyBox, a job-controlled shell, threads, container calls, the caps, an island, four vCPUs at once |
+| `lx-alpine` | the same | Alpine's python, apk and tcc. In no gate: its packages are fetched |
+| `prismd` | q35, a 1600x900 display, virtio keyboard and tablet, HD Audio to a wav | jamz (an MP3, a WAV + FLAC playlist), jamz-window, imgview, richtext and vidz, each prismd's one client |
+
+`suite_checks.py` judges a test's log on the host, `suite_drivers.py` types
+at one, looks at its screen and compares its sound. Both can fail a test the
+guest passed.
+
+Three more scripts are one boot for several tests, driven from the host:
+
+- `test_pointer_boot.sh`: a USB mouse, then a virtio tablet and mouse. All
+  their input is injected before init's one read of it.
+- `test_usb_boot.sh keyboard`: the keyboard on a root port, replugged, then
+  behind a hub.
+- `test_prism_boot.sh`'s `apps` stage: the GPU grant, prism-open, Music, tile
+  borders, the launcher and logging out in one login (`PRISM_APPS`). The
+  launcher is next to last, because its window chords leave the terminals
+  tiled; logging out ends the login.
+
+On an idle KVM host (TCG for `lx`), one boot each: `lx` about 110 s (30 of
+them `threads` waiting for a netd the machine does not have), `prismd` 29 s,
+`test_pointer_boot.sh` 10 s, `test_usb_boot.sh keyboard` 66 s, the `apps`
+stage 148 s (measured on a busy host).
+
+## Tests that boot alone
+
+In the gate:
+
+| Script | Why it has its own boot |
+|---|---|
+| `test_tier1_boot.sh` | the boot is the test: firmware, loader, GRUB, a reboot |
+| `test_esp_initramfs_boot.sh` | the loader, with no block device |
+| `test_splash_boot.sh` | the loader's splash, and a deliberate panic |
+| `test_fbcon_boot.sh` | no serial port, and a deliberate panic |
+| `test_laptop_klog_boot.sh` | the laptop's stick, with no keyboard and no serial port, read back after a power cut |
+| `inventory/test.sh` | boots HWINV.EFI, not the kernel |
+| `test_nvme_boot.sh`, `test_ahci_boot.sh` | boots from the disk under test, and reboots on it |
+| `test_nvme_ap_boot.sh` | counts one disk's interrupts from the first command |
+| `test_msix_boot.sh`, `test_irq_dest_boot.sh` | the interrupt routing the kernel sets up as it boots, on several machines (e1000e, APIC ID 256, VT-d, AMD-Vi) |
+| `test_vm_boot.sh` | VMX needs KVM, and the SVM suite needs TCG |
+| `test_wx_boot.sh` | the test is `/bin/init`, on VMX |
+| `test_usb_boot.sh` (enumerate, `keyboard-msi`, `keyboard-poll`) | kernel options: `fault-usb`, `usb-no-msix`, `usb-poll` |
+| `test_lx_linux_boot.sh` | installs Alpine on a disk, then reboots on it |
+| `test_linux_boot.sh` | an image that carries Alpine |
+| `test_shell_lx_boot.sh` | `make shell`'s own machine, and one with no SVM or VMX |
+| `test_desktop_storage_boot.sh` | a blank disk's first boot, then the disk grown |
+| `test_fde_boot.sh` | an encrypted disk, reopened across four boots |
+| `test_g2_powercut_boot.sh` | QEMU is killed at random instants, and its disk checked between boots |
+| `test_desktop_bridge_boot.sh` | a bridged LAN and its DHCP server |
+| `test_dev_services_boot.sh` | the developer image, once in each mode |
+| `test_netd_crash_boot.sh` | netd killed over and over under rperf and a host sshd |
+| `test_netd_edit_swap_boot.sh` | the developer image, its netd replaced under a host ssh session |
+| `test_prism_boot.sh`'s other stages | a display, a keyboard or a disk of their own (`vga`, `ps2`, `resize`, `home`, `home-move`, `panda`), or a session from login to logout (`session`, `serial`, `split`); `elevate` has an app registry of its own and ends by powering the machine off |
+| `test_prism_ping_boot.sh` | the desktop on fakelan's LAN: the display's machine and the network fixture's at once |
+| `test_netd_svcd_boot.sh` with `NIC=igb` | an igb PF with SR-IOV VFs behind an IOMMU |
+| `rperf/tools/test_vf_boot.sh` | the same PF in `mode=services`, a VF granted to each of two servers |
+| `test_netd_svcd_boot.sh`, `test_svcd_boot.sh`, `test_nic_handover_boot.sh`, `test_exchange_handover_boot.sh`, `test_netd_swap_live_boot.sh`, `test_netd_restart_boot.sh` | `mode=services`: svcd is started once, from each test's own manifests |
+| `test_queue_boot.sh` | a multi-queue NIC, with a queue pair given away |
+| `test_login_boot.sh`, `test_sshd_boot.sh` | the mode under test is what init boots into: the console login, sshd |
+| `test_shell_boot.sh` | init's shell mode, to its exit and the power-off |
+| `test_dig_boot.sh`, `test_grab_boot.sh`, `test_deckard_boot.sh`, `test_deckard_ssh_boot.sh`, `test_resolvd_boot.sh`, `test_resolve_boot.sh`, `test_dns_acceptance_boot.sh`, `rperf/tools/test_indium_boot.sh`, `tempest/tools/test_indium_boot.sh`, `ssh/tools/test_ssh_shell_boot.sh` | typed at rzsh against a host network fixture of their own |
+| `test_harland_console.sh` | saves on a disk, and reboots to read it back |
+| `test_ritz1_boot.sh`, `test_toolchain_boot.sh`, `test_selfhost_boot.sh`, `test_selfbuild_boot.sh` | the compiler's image, with the sources on it |
+
+In no gate, run by hand:
+
+| Script | Why it has its own boot |
+|---|---|
+| `test_crash_export_boot.sh`, `test_crash_usb_boot.sh` | a deliberate panic, and what it exports |
+| `test_ps2_boot.sh`, `test_virtio_keyboard_boot.sh`, `test_hda_boot.sh` | one input or sound device alone; HD Audio with and without MSI |
+| `test_laptop_boot.sh`, `test_laptop_prism_boot.sh`, `test_release_boot.sh`, `test_root_pool_boot.sh` | the disk image a user boots |
+| `test_scrub_boot.sh` | the host damages its disk between boots |
+| `test_intent_log_boot.sh`, `test_pool_scale_boot.sh`, `test_oom_build_boot.sh` | hard kills, a disk or a memory size of their own |
+| `test_abi_note_boot.sh`, `test_bridge_boot.sh`, `test_net_capacity_boot.sh`, `test_ntp_boot.sh`, `test_tcp_boot.sh`, `test_valet_boot.sh`, `test_prof_boot.sh`, `test_rz_test_boot.sh` | the test is `/bin/init` |
+| `test_netd_rehearse_boot.sh` | services of its own |
+| `test_lx_net_boot.sh`, `test_lx_net2g_boot.sh`, `test_lx_oci_boot.sh`, `test_lx_docker_boot.sh`, `test_lx_l9_boot.sh` | lx with a NIC, a registry, or an image the caller names (`lx_posix.py`, `lx_hosted.py`) |
+| `test_deckard_monorepo_boot.sh`, `ssh/tools/test_ssh_boot.sh` | typed at rzsh against a host fixture |

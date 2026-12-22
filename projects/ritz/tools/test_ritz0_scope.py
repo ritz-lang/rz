@@ -862,11 +862,11 @@ DRIVER_ROWS = [
 ]
 
 REAL_DRIVER_ROWS = [
-    # The vidz boot driver and the script it runs.
-    ("projects/vidz/tools/test_vidz_boot.sh", True),
+    # The boot suites' runner, and the apps' checks its drivers import.
+    ("projects/harland/tools/boot_suite.sh", True),
     ("projects/vidz/tools/vidz_clip.py", True),
-    # jamz-window's: the script and the driver it runs.
-    ("projects/jamz/tools/test_jamz_window_boot.sh", True),
+    ("projects/imgview/tools/imgview_screen.py", True),
+    ("projects/richtext/tools/richtext_keys.py", True),
     ("projects/jamz/tools/jamz_window.py", True),
     ("projects/tempest/tools/dump_session.py", True),
     ("projects/ritz/tools/check_test_budget.py", False),

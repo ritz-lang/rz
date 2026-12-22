@@ -1,13 +1,12 @@
-"""CI boots Prism and plays a WAV + FLAC playlist from jamz-window.
+"""jamz-window's checks in the prismd boot suite.
 
-projects/jamz/tools/test_jamz_window_boot.sh boots prismd with jamz-window as
-its one client; tools/jamz_window.py types Ctrl+D and Escape over QMP and
-reads the window's accessibility tree back off serial. These pin main.yml's
-wiring beside the terminal player's boot, and the tree check's verdicts on
-trees shaped as iris prints them.
+projects/harland/tools/suite_drivers.py types Ctrl+D and Escape at the
+window over QMP and reads its accessibility tree back off serial;
+projects/jamz/tools/jamz_window.py judges the tree. These pin the
+judgement on trees shaped as iris prints them.
 
 Run with:
-    python3 -m pytest projects/ritz/tools/test_ci_jamz_window_boot.py -q
+    python3 -m pytest projects/ritz/tools/test_harland_jamz_window.py -q
 """
 
 import importlib.util
@@ -16,14 +15,7 @@ from pathlib import Path
 
 import pytest
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-
-import ci_local  # noqa: E402
-
-REPO = ci_local.REPO_ROOT
-SCRIPT = "projects/jamz/tools/test_jamz_window_boot.sh"
-PLAY_SCRIPT = "projects/harland/tools/test_jamz_play_boot.sh"
+REPO = Path(__file__).resolve().parents[3]
 DRIVER = REPO / "projects" / "jamz" / "tools" / "jamz_window.py"
 
 
@@ -37,31 +29,6 @@ def _driver():
 
 
 jw = _driver()
-
-
-def _build_all() -> list[dict]:
-    return ci_local.workflow_job_steps("build-all")
-
-
-def _step_index(steps: list[dict], script: str) -> int:
-    hits = [i for i, s in enumerate(steps) if script in str(s.get("run", ""))]
-    assert len(hits) == 1, f"want exactly one build-all step running {script}, got {hits}"
-    return hits[0]
-
-
-@pytest.mark.unit
-def test_the_window_boot_runs_on_the_built_image_beside_the_player_boot():
-    steps = _build_all()
-    i = _step_index(steps, SCRIPT)
-    assert i == _step_index(steps, PLAY_SCRIPT) + 1, "right after the terminal player's boot"
-    uploads = [j for j, s in enumerate(steps) if "upload-artifact" in str(s.get("uses", ""))]
-    assert uploads and min(uploads) > i, "its logs must be uploaded too"
-    step = steps[i]
-    assert ci_local.is_boot_step(step["name"]), "judged with the other boots"
-    assert "continue-on-error" not in step and "|| true" not in step["run"]
-    assert step.get("timeout-minutes")
-    assert "SKIP_BUILD=1" in step["run"], "the step must consume the OS image, not build it"
-    assert "boot-logs" in step["run"]
 
 
 # A tree as Prism's host prints it two seconds into "one", with a line the

@@ -64,13 +64,15 @@ with Linux for both shells and both sets of utilities.
 ## Guest smoke tests
 
 ```sh
-bash "$tools/test_lx_l4_boot.sh"
-bash "$tools/test_lx_smp_boot.sh"
+bash "$tools/boot_suite.sh" lx
+bash "$tools/boot_suite.sh" lx-alpine
 KEEP_WORK="$work/linux" bash "$tools/test_lx_linux_boot.sh"
 ```
 
-The pthread test updates the recorded serial transcript. The SMP test runs
-the threads of one process on two vCPUs at once. The network test
-uses three boots on one scratch disk. Its mirror serves signed Alpine
+The `lx` suite is one boot: the kernel's vm self-tests, then a static ELF,
+BusyBox, a job-controlled shell, threads, container calls, the caps, an
+island and one process's threads on four vCPUs at once, a result per test
+(`boot_suites.md`). `lx-alpine` runs Alpine's python, apk and tcc the same
+way; no gate runs it, since its packages are fetched. The network test uses three boots on one scratch disk. Its mirror serves signed Alpine
 packages. Its local HTTPS fixture serves the C project and probes the guest
 listener. The boot driver uses a pseudo-terminal.

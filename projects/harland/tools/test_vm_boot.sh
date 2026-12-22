@@ -1,6 +1,5 @@
 #!/bin/bash
-# V1 guest on either hypervisor backend (POSIX_PERSONALITY.md §3): SVM with
-# nested paging under TCG, or VMX with EPT under KVM.
+# V1 guest on the VMX backend with EPT (POSIX_PERSONALITY.md §3), under KVM.
 #
 # The kernel's boot-test mode runs a one-page guest: it prints through a
 # Write hypercall, sleeps on the one-shot timer, halts, tries a hypercall
@@ -8,17 +7,14 @@
 # owner is still alive after that last run ends the VM. Before the guest,
 # a destroyed VM's capabilities are refused once its slot is reused; after
 # it, vm-grant sees a process without HYPERVISOR refused, and vm-exit sees
-# a process's exit free the VMs it held. A CPU without SVM
-# logs no vm line. The svm backend forces TCG's qemu64 with svm and npt,
-# because KVM on an Intel host is the host CPU and that CPU has no SVM. The
-# vmx backend needs KVM, since TCG does not implement VMX, and a host CPU
-# with VMX (nested, when this host is itself a VM); without them it prints
-# SKIP and exits 0.
+# a process's exit free the VMs it held.
 #
-# The tier-1 list does not name vm. Haswell, which that boot uses, would
-# fail a required vm line.
+# KVM, since TCG does not implement VMX, and a host CPU with VMX (nested,
+# when this host is itself a VM); without them it prints SKIP and exits 0.
+# The SVM backend's guests, these and the multi-CPU ones, run under TCG in
+# the lx suite's boot (tools/boot_suite.sh lx, judged by suite_checks.py).
 #
-# Usage: tools/test_vm_boot.sh [svm|vmx]    (default svm)
+# Usage: tools/test_vm_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
 #        BOOT_TIMEOUT=N seconds the boot may take (default 600; TCG: x4)
 #        KEEP_WORK=DIR  copy the serial log there
@@ -48,20 +44,8 @@ else
     [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
 fi
 
-BACKEND="${1:-svm}"
-case "$BACKEND" in
-    svm|vmx) ;;
-    *) echo "usage: $0 [svm|vmx] (got '$BACKEND')" >&2; exit 2 ;;
-esac
-
 . "$SCRIPT_DIR/accel.sh"
-if [ "$BACKEND" = svm ]; then
-    # KVM would pass -cpu host. An Intel host has no SVM, so the guest would
-    # never run and the boot would log nothing about it.
-    accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU"
-else
-    accel_vmx
-fi
+accel_vmx
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
@@ -72,7 +56,7 @@ for f in "$KERNEL_ELF" "$LOADER_EFI"; do
 done
 
 WORK="$(mktemp -d)"
-if [ "$BACKEND" = svm ]; then LOG_NAME=vm_boot.log; else LOG_NAME="vm_boot_$BACKEND.log"; fi
+LOG_NAME=vm_boot_vmx.log
 LOG="$WORK/$LOG_NAME"
 cleanup() {
     if [ -n "${qpid:-}" ] && kill -0 "$qpid" 2>/dev/null; then
@@ -105,7 +89,7 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     fi
 done
 
-echo "--- boot: vm guest on $BACKEND (timeout ${TIMEOUT}s, ${ACCEL_ARGS[*]})"
+echo "--- boot: vm guest on VMX (timeout ${TIMEOUT}s, ${ACCEL_ARGS[*]})"
 qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
     -display none -no-reboot -monitor none -serial "file:$LOG" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
@@ -124,13 +108,7 @@ while [ "$i" -lt "$TIMEOUT" ]; do
         && grep -aqF "vm-woke" "$LOG" \
         && grep -aqF "[vm] owner survived" "$LOG" \
         && grep -aqF "[boot-test] PASS vm-grant" "$LOG" \
-        && grep -aqF "[boot-test] PASS vm-exit" "$LOG" \
-        && { [ "$BACKEND" != svm ] || { grep -aqF "[boot-test] PASS vm-smp" "$LOG" \
-            && grep -aqF "[boot-test] PASS vm-masked" "$LOG" \
-            && grep -aqF "[boot-test] PASS vm-hlt-iret" "$LOG" \
-            && grep -aqF "[boot-test] PASS vm-smp-intr" "$LOG" \
-            && grep -aqF "[boot-test] PASS vm-runner-stop" "$LOG" \
-            && grep -aqE '\[boot-test\] PASS vm-runner([^-]|$)' "$LOG"; }; }; then
+        && grep -aqF "[boot-test] PASS vm-exit" "$LOG"; then
         kill "$qpid" 2>/dev/null || true
         wait "$qpid" 2>/dev/null || true
         qpid=
@@ -175,24 +153,6 @@ fi
 if ! grep -aqF "[boot-test] PASS vm-exit" "$LOG"; then
     fail "a process's exit did not free the VMs it held, or its quota did not hold"
 fi
-if [ "$BACKEND" = svm ] && ! grep -aqF "[boot-test] PASS vm-smp" "$LOG"; then
-    fail "two vCPUs on two CPUs did not each arm and take their own timers while a vCPU was allocated"
-fi
-if [ "$BACKEND" = svm ] && ! grep -aqF "[boot-test] PASS vm-masked" "$LOG"; then
-    fail "a vector sent with IF clear reached the guest before its sti, or not as its shadow ended"
-fi
-if [ "$BACKEND" = svm ] && ! grep -aqF "[boot-test] PASS vm-hlt-iret" "$LOG"; then
-    fail "a timer that ended a halt did not return past the hlt"
-fi
-if [ "$BACKEND" = svm ] && ! grep -aqF "[boot-test] PASS vm-smp-intr" "$LOG"; then
-    fail "a kick to the AP did not reach its host handler while its guest ran with IF set, or reached the guest"
-fi
-if [ "$BACKEND" = svm ] && ! grep -aqF "[boot-test] PASS vm-runner-stop" "$LOG"; then
-    fail "a VM freed while its vCPUs ran on runners was refused, or a vCPU outlived it"
-fi
-if [ "$BACKEND" = svm ] && ! grep -aqE '\[boot-test\] PASS vm-runner([^-]|$)' "$LOG"; then
-    fail "two sibling vCPUs started on runners did not take turns by VmIpi and VmIdle and each halt once"
-fi
 if grep -aqF "[boot-test] FAIL vm" "$LOG"; then
     fail "a vm boot test failed"
 fi
@@ -200,6 +160,6 @@ if grep -aqF "KERNEL PANIC" "$LOG"; then
     fail "kernel panic on the serial console"
 fi
 if [ "$rc" -eq 0 ]; then
-    echo "PASS: $BACKEND vm guest printed, woke, the owner survived, and VM caps, grant and exit held"
+    echo "PASS: the VMX guest printed, woke, the owner survived, and VM caps, grant and exit held"
 fi
 exit "$rc"

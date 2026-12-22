@@ -47,8 +47,8 @@ that record. The frames must each show within their frame of the audio,
 with the pixels they were drawn with, and a clock that wakes late must drop
 frames rather than show them late.
 
-`tools/test_vidz_boot.sh` is the QEMU gate (CI's "vidz plays an MJPEG AVI
-with audio in sync" step). `tools/vidz_clip.py make` writes its five-second
+The `prismd` boot suite's `vidz` (`harland/tools/boot_suite.sh prismd`) is
+the QEMU gate. `tools/vidz_clip.py make` writes its five-second
 clip with the standard library alone: grey frames whose 8x8 blocks are each
 one flat level, coded as a DC coefficient alone, so every conforming decoder
 reproduces them exactly, the frame number in binary across the top, and a
@@ -60,4 +60,3 @@ within 40 ms of the audio the capture played at that moment. A loaded host
 runs QEMU's audio timer late and the play position then jumps 21-64 ms at
 once, so a frame may read up to 100 ms late, at most three in a row; no
 frame may be early.
-`VIDZ_BOOTS=5` boots five times, each checked.

@@ -1,0 +1,190 @@
+"""What the host reads in a boot suite's serial log beyond the exit codes.
+
+init passes a test when its program exits with the status its manifest
+names. Some of what a test proves never reaches that status: which vCPUs a
+guest's threads ran on, that a refused read printed nothing secret, that no
+Linux call was answered ENOSYS. boot_suite.py hands such a test's log to its
+check here, keyed `suite/test`; a check returns what is wrong, one line a
+problem, and any problem fails the test.
+
+A check in BOOT_CHECKS, keyed by suite, reads what the kernel printed
+before the suite began: its boot self-tests, which run when the boot has the
+kernel word `vm-test`.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Callable, Sequence
+
+Check = Callable[[list[str]], list[str]]
+
+# smptest: four CPU-bound workers on four vCPUs take under this per mille of
+# their time on one. 250 is a perfect quarter and vCPUs that took turns
+# measure 1000. Each vCPU is a QEMU thread, and one of them can run ~1.7x
+# slower than the rest on a loaded or hybrid host.
+SCALE_LIMIT = 500
+# A worker on four vCPUs does a quarter of the one-vCPU run's work. One that
+# took under a third of its share, 3x for the host's core speeds, was timed by
+# a guest clock running at another rate.
+CLOCK_FACTOR = 3
+# Fewer checks than this and c6test stopped short of its list.
+CALLS_MIN = 50
+
+
+def in_order(log: Sequence[str], marks: Sequence[str]) -> list[str]:
+    """The first of `marks`, regexes that each match one whole line, that
+    is not in `log` after the one before it; [] when all are, in order."""
+    at = 0
+    for mark in marks:
+        found = next((i for i in range(at, len(log)) if re.fullmatch(mark, log[i])), None)
+        if found is None:
+            return [f"no line {mark!r}" + (" after the marks before it" if at else "")]
+        at = found + 1
+    return []
+
+
+def absent(log: Sequence[str], words: Sequence[str]) -> list[str]:
+    """A problem for each line of `log` that holds one of `words`."""
+    return [f"found {line!r}" for line in log if any(w in line for w in words)]
+
+
+# What no lx test may print: the backend's report of an exit it does not
+# handle, and lxk's of a guest that faulted.
+_LX_BAD = ("[vm] exit", "lx: guest halted")
+
+
+def _lx(marks: Sequence[str], bad: Sequence[str] = ()) -> Check:
+    return lambda log: absent(log, [*_LX_BAD, *bad]) + in_order(log, marks)
+
+
+def _lx_calls(log: list[str]) -> list[str]:
+    problems = absent(log, [*_LX_BAD, "enosys ", " FAIL "])
+    done = next((m for line in log if (m := re.fullmatch(r"c6: done (\d+)/(\d+)", line))), None)
+    if done is None:
+        return [*problems, "c6test did not finish"]
+    if done[1] != done[2] or int(done[2]) < CALLS_MIN:
+        problems.append(f"c6test passed {done[1]} of {done[2]}, of at least {CALLS_MIN}")
+    return problems
+
+
+def _lx_smp(log: list[str]) -> list[str]:
+    problems = absent(log, [*_LX_BAD, "enosys ", "smp: FAIL"])
+    problems += in_order(log, [r"smp: spread .*"]) + in_order(log, [r"smp: futex 10000 \d+ \d+.*"])
+    problems += in_order(log, [r"smp: shootdown ok"]) + in_order(log, [r"smp: done"])
+    text = "\n".join(log)
+    if m := re.search(r"^smp: spread ([\d ]+)$", text, re.M):
+        cpus = m[1].split()
+        if len(cpus) != 4 or len(set(cpus)) != 4:
+            problems.append(f"the workers did not run on four vCPUs: {m[1]}")
+    problems += _smp_times(text)
+    if [text.count(line) for line in ("smp: done", "smpinit: lx exited 0")] != [2, 2]:
+        problems.append("smptest did not finish, or lx did not exit 0, in both runs")
+    return problems
+
+
+def _smp_times(text: str) -> list[str]:
+    """What is wrong with the workers' times, on one vCPU and then on four:
+    each run's `smp: workers` lines come before its `smp: work`."""
+    total: dict[int, int] = {}          # vCPUs: the four workers' time, us
+    fastest: dict[int, int] = {}        # vCPUs: the least time one took, ms
+    each: list[int] = []
+    for line in text.splitlines():
+        if m := re.match(r"smp: workers((?: \d+:\d+)+)", line):
+            each += [int(w.split(":")[1]) for w in m[1].split()]
+        elif m := re.match(r"smp: work (\d+) 4 (\d+)", line):
+            total[int(m[1])] = int(m[2])
+            fastest[int(m[1])] = min(each, default=0)
+            each = []
+    if not {1, 4} <= total.keys():
+        return [f"no work time from both the one-vCPU and the four-vCPU run: {total}"]
+    if fastest[4] * 1000 * 4 * CLOCK_FACTOR < total[1]:
+        return [f"the guest clock disagrees with itself: a worker on four vCPUs took {fastest[4]} ms, "
+                f"four on one vCPU {total[1] // 1000} ms"]
+    if total[4] * 1000 >= SCALE_LIMIT * total[1]:
+        return [f"four workers on four vCPUs took {total[4] * 1000 // total[1]} per mille of their time "
+                f"on one; the limit is {SCALE_LIMIT} per mille (host load {os.getloadavg()[0]:.1f})"]
+    return []
+
+
+# Kernel lines no passing boot prints: a program built for another syscall
+# table, and children dying until the process table is full.
+_COMPLAINTS = ("[syscall] unknown:", "No child process slot")
+
+
+def _client(*marks: str) -> Check:
+    """A prismd client that printed `marks`, then left its server to stop."""
+    return lambda log: absent(log, _COMPLAINTS) + in_order(
+        log, [*marks, r"\[init_prismd\] client exited 0", r"\[init_prismd\] prismd exited 0"])
+
+
+def _player(*paths: str) -> Check:
+    """jamz named each of `paths` as it played it, then said it had."""
+    names = [p.rsplit("/", 1)[1].split(".")[0] for p in paths]
+    status = [rf"\[{i}/{len(paths)}\] {name}  " for i, name in enumerate(names, 1)]
+    return lambda log: (absent(log, _COMPLAINTS)
+                        + [f"no status line {s!r}" for s in status if not re.search(s, "\n".join(log))]
+                        + in_order(log, [re.escape(f"jamz: played {p}") for p in paths]))
+
+
+_WC = r" *1 +1 +6"
+
+CHECKS: dict[str, Check] = {
+    "lx/hello": _lx([r"enosys 999", r"hello"]),
+    # `ls` prints the image's /test in columns; msg is six bytes, one word.
+    "lx/busybox": _lx([r"(.*\s)?busybox(\s.*)?", r"alpha", _WC + r" /test/msg", r"a", r"b",
+                       r"cat: can't open '/no/such/outside': No such file or directory",
+                       r"Pid:\s+1", r"lx: done"]),
+    "lx/shell": _lx([r"l3: ash", _WC, r"\[1\]\+ +Running +sleep 10", r"alive", r"l3: pipe",
+                     _WC, r"l3: done"], bad=["can't access tty"]),
+    "lx/threads": _lx([
+        r"l4: child SIGILL ok", r"l4: child SIGALRM ok", r"l4: child SIGSEGV ok",
+        r"l4: munmap isolated", r"l4: preempted ok", r"l4: signal return ok",
+        r"l4: handler context ok", r"l4: cancelled ok", r"l4: four vcpus ok",
+        r"l4: stress 4000 ok", r"l4: sync ok", r"l4: futex 1000 [1-9]\d*", r"l4: resumed ok",
+        r"l4: other", r"l4: got abcd", r"l4: busy sibling ok", r"l4: done"]),
+    "lx/calls": _lx_calls,
+    "lx/caps": _lx([
+        r"cap: start", r"cap: fds 1024 then EMFILE", r"cap: tasks 1024 then EAGAIN",
+        r"cap: memory 762 MiB held", r"cap: done", r"cap: memory refused ENOMEM",
+        r"cap: memory toucher killed", r"cap: done", r"cap: all done"], bad=["cap: FAIL"]),
+    # A check prints the secret when a path reached it.
+    "lx/island": _lx([
+        r'PRETTY_NAME="island rootfs"', r"island: dotdot refused", r"island: link refused",
+        r"island: relative link refused", r"island-bound", r"island: bind written",
+        r"island: guest done", r"island: host sees the bind's write", r"island: all done"],
+        bad=["island: FAIL", "island-secret"]),
+    "lx/smp": _lx_smp,
+    "lx-alpine/python": _lx([r"l5-busybox", r"l5: busybox ok", r"1",
+                             r"l5-mmap eacces keep", r"l5: python ok"]),
+    "lx-alpine/apk": _lx([r"\(1/1\) Installing l6hello \(1\.0\.0-r0\)", r"l6: apk ok",
+                          r"hello", r"l6: hello ok"]),
+    "lx-alpine/tcc": _lx([r"l8: tcc ok", r"l8-hello", r"l8: hello ok"]),
+}
+CHECKS |= {
+    "prismd/jamz-mp3": _player("/test/jamz/song.mp3"),
+    "prismd/jamz-playlist": _player("/test/jamz/short/one.wav", "/test/jamz/two.flac"),
+    "prismd/imgview": _client(),
+    "prismd/richtext": _client(r"richtext_boot: ready"),
+    "prismd/vidz": _client(r"vidz: playing /test/vidz/clip\.avi, 160x120.*", r"vidz: done, .*"),
+    "prismd/jamz-window": _client(r"jamz: play 0 one", r"jamz: play 1 two", r"jamz: end"),
+}
+
+# The vm boot self-tests the SVM backend must pass.
+_VM_TESTS = ("vm", "vm-grant", "vm-exit", "vm-smp", "vm-masked", "vm-hlt-iret", "vm-smp-intr",
+             "vm-runner-stop", "vm-runner")
+
+
+def vm_self_tests(log: list[str]) -> list[str]:
+    """The kernel's vm self-tests on `log`: each passed, the guest's own two
+    lines reached the console, and none of the kernel's self-tests failed."""
+    text = "\n".join(log)
+    problems = [f"no [boot-test] PASS {t}" for t in _VM_TESTS
+                if re.search(rf"\[boot-test\] PASS {t}$", text, re.M) is None]
+    problems += [f"no {w!r}" for w in ("vm-guest", "vm-woke", "[vm] owner survived")
+                 if w not in text]
+    return problems + absent(log, ["[boot-test] FAIL"])
+
+
+BOOT_CHECKS: dict[str, Check] = {"lx": vm_self_tests}
