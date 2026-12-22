@@ -474,7 +474,8 @@ prism_build() {
     local indium="$PROJECTS_DIR/indium"
     local cmdline
     cmdline=$(make -s --no-print-directory -C "$indium" print-prism-cmdline) || return 1
-    printf '%s\n' "$cmdline" > "$ESP/harland/cmdline"
+    # log-input: prism_session.py times the splash keys by the kernel's key lines.
+    printf '%s\n' "log-input $cmdline" > "$ESP/harland/cmdline"
     python3 "$indium/tools/prism_art.py" xrgb "$indium/assets/indium.png" "$WORK/indium.xrgb" || return 1
     python3 "$SCRIPT_DIR/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
         --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \

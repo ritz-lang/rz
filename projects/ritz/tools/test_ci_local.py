@@ -1154,6 +1154,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/indium/tools/test_desktop_storage_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/indium/tools/test_fde_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/rperf/tools/test_indium_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_resolvd_boot.sh",
@@ -2205,7 +2207,7 @@ def test_boot_steps_without_a_diff_base_all_run(boots, capsys):
 
 def test_is_boot_step_matches_the_workflows_boot_steps():
     """Every `Boot ...` step is a boot step, "Bootstrap ..." is not, and there
-    are 69 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
+    are 78 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
     #5115's Prism boots, seven steps since #6124, the self-host image boot
     #5233, the dig boot #5123, the resolvd boot #5130, the two-profile resolve boot #5131, the DNS
     acceptance boot on fakelan #5133, the guest's ritz1 build #5688 and its
@@ -2238,10 +2240,11 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     pushing over ssh #6632, the developer image's svcd in the shell
     and desktop modes #6762, netd swapped live under traffic #6206, and
     lx's L4 threads with a blocked pipe read on SVM #6770, two rperf
-    servers each on an SR-IOV VF of its own #6215, and the desktop
-    on a bridged LAN, leased by DHCP and logged into over ssh #6814)."""
+    servers each on an SR-IOV VF of its own #6215, the desktop on a
+    bridged LAN, leased by DHCP and logged into over ssh #6814, and
+    the encrypted volume, right and wrong passphrase #5606)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 77, names
+    assert len(names) == 78, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -3712,6 +3715,7 @@ BOOT_STAGE_BOOTS = [
     'Boot Indium and open an Alpine shell with linux',
     "Boot make shell's machine and run linux, then on a CPU with no VMX or SVM",
     'Boot a 20G desktop disk and check df shows it on /home and /var',
+    'Boot indium on an encrypted volume (right and wrong passphrase, plain disk)',
     'Boot indium and run /bin/rperf from rzsh against the host',
     'Boot harland and resolve through resolvd against a hermetic DNS fixture',
     'Boot harland and resolve one name under two resolver profiles',

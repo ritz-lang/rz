@@ -381,8 +381,8 @@ FDE_TEST_COST = --kdf-memory-kib 8192 --kdf-passes 1 --kdf-lanes 1 --test-volume
 
 # The machine that boots an encrypted volume (`make fde-shell`,
 # `make print-fde-qemu`): FDE_VOLUME is its storage disk, FDE_BOOT the boot
-# volume. FDE_BOOT is the FDE boot order's (mode=unlock) until the shell mode
-# runs the unlock stage too. FDE_QMP is the socket a test sends keys and takes
+# volume: every disk-backed mode runs the unlock stage first, so SHELL_BOOT
+# unlocks into rzsh where UNLOCK_BOOT goes on to Prism. FDE_QMP is the socket a test sends keys and takes
 # screendumps through.
 FDE_VOLUME ?= $(FDE_STORAGE)
 FDE_BOOT ?= $(UNLOCK_BOOT)
@@ -402,7 +402,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean release compiler kernel userspace initramfs-bin iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test fde-shell print-fde-qemu debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline print-prism-video help
+.PHONY: all clean release compiler kernel userspace initramfs-bin iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test fde-shell fde-boot-test print-fde-qemu debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline print-prism-video help
 
 all: iso
 
@@ -956,6 +956,12 @@ fde-shell: $(FDE_BOOT) $(FDE_VOLUME) $(LIBSLIRP_SO)
 	rm -f $(FDE_QMP)
 	$(FDE_QEMU) $(call audiodev,$(AUDIO_BACKEND)) $(SERIAL_MON) $(QEMU_DISPLAY) -no-reboot
 
+# Boot the encrypted volume headless with its passphrase typed at the prompt,
+# with three wrong ones, and a plain disk (tools/test_fde_boot.sh). The script
+# builds the OS image and the formatter; SKIP_BUILD=1 takes them as they are.
+fde-boot-test:
+	bash ./tools/test_fde_boot.sh
+
 # The FDE machine's argv, one word per line, silent, for a script's
 # `mapfile -t qemu < <(make -s -C projects/indium print-fde-qemu ...)`.
 print-fde-qemu:
@@ -1076,6 +1082,7 @@ help:
 	@echo "  run-uefi    - Boot in QEMU (UEFI, translating IOMMU); headless: QEMU_DISPLAY=\"-display none\""
 	@echo "  shell       - Boot to an rzsh prompt on this terminal (UEFI + IOMMU; Ctrl-A x quits); try ping 10.0.2.2; jamz plays on the host (AUDIO=pipewire|pa|alsa|none overrides the pick)"
 	@echo "  fde-shell   - Boot the encrypted volume (FDE_VOLUME, default build/fde/storage.raw) to the unlock prompt: serial on this terminal, a window to type the passphrase; QMP socket FDE_QMP"
+	@echo "  fde-boot-test - Boot the known-key encrypted volume headless with the right passphrase and with three wrong ones, then a plain disk"
 	@echo "  native-check - Build prism-image under strace: no clang, no ritz0, no hosted link after the bootstrap (a clean checkout)"
 	@echo "  devbox-smoke - Boot the same image headless and check /bin, rz, a guest hello build and rz new/build/run"
 	@echo "  rdb-smoke    - Boot the same image and debug /test/hello from the host with rdb"

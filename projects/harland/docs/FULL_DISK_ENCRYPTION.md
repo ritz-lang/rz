@@ -321,7 +321,10 @@ unread state may hide a locked volume. The suite, `run=`,
 wrong passphrases (`MAX_ATTEMPTS`, cryptsetup's default; prism
 `src/fde_attempts.ritz`) end the client with `fde_unlock: wrong passphrase
 3 times; halting` and a non-zero exit, and init powers off with no key
-installed.
+installed. The kernel logs no key typed at the prompt; only the `log-input`
+boot word, which tests use, makes it. `make -C projects/indium
+fde-boot-test` boots all of this in QEMU
+([`FDE_IMAGE.md`](../../indium/docs/FDE_IMAGE.md), "The boot gate").
 
 The alternative is a prompt in the UEFI loader with the derived key
 handed through the boot ABI. It keeps the kernel's boot order unchanged,
