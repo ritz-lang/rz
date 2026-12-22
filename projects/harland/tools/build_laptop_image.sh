@@ -17,6 +17,12 @@
 #          loader's boot splash at \harland\splash-*.xrgb (splash_art.py),
 #          as `make -C projects/indium prism-image` lays them out.
 #
+# The stick keeps the kernel's log, for a machine with no serial port and no
+# keyboard: \harland\kernel-log asks the kernel to write it, over the
+# \harland\kernel.log reserved here, once the shell is up (or 30 s after init
+# starts) and after each USB hotplug (docs/CRASH_EXPORT.md). Read it back with
+# `inventory/esp_image.py read IMG harland/kernel.log`, or mount the stick.
+#
 # It consumes the OS layer projects/indium/tools/build_os.sh stages in
 # out/<compiler>/<profile>/; the same files every boot test
 # boots, so the rehearsal and CI see what Aaron writes.
@@ -57,6 +63,9 @@ size_args=()
 TAR="$HARLAND_DIR/build/laptop-$LAPTOP_MODE-initramfs.tar"
 CMDLINE="$HARLAND_DIR/build/laptop-$LAPTOP_MODE-cmdline"
 ART="$HARLAND_DIR/build/laptop-art"
+KLOG_MARKER="$HARLAND_DIR/build/laptop-kernel-log"
+KLOG_FILE="$HARLAND_DIR/build/laptop-kernel.log"
+KLOG_BYTES=49152                # the kernel's whole log ring (klog.ritz RING_BUFFER_SIZE)
 
 # out/<compiler>/<profile>/: the kernel, the loader and the staged /bin ELFs.
 . "$HARLAND_DIR/tools/os_out.sh"
@@ -96,6 +105,8 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" \
     "${art_files[@]}" --output "$TAR" >/dev/null \
     || { echo "FAIL: building the initramfs failed" >&2; exit 1; }
 printf '%s\n' "$BOOT_LINE" > "$CMDLINE"
+: > "$KLOG_MARKER"
+head -c "$KLOG_BYTES" /dev/zero > "$KLOG_FILE"
 
 python3 "$HARLAND_DIR/inventory/esp_image.py" build "$OUT" "${size_args[@]}" \
     --label RITZBOOT --no-readme \
@@ -103,6 +114,8 @@ python3 "$HARLAND_DIR/inventory/esp_image.py" build "$OUT" "${size_args[@]}" \
     --file "harland/kernel.elf=$KERNEL_ELF" \
     --file "harland/initramfs.tar=$TAR" \
     --file "harland/cmdline=$CMDLINE" \
+    --file "harland/kernel-log=$KLOG_MARKER" \
+    --file "harland/kernel.log=$KLOG_FILE" \
     "${esp_art[@]}" \
     || { echo "FAIL: building the stick image failed" >&2; exit 1; }
 

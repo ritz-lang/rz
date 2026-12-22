@@ -4,7 +4,7 @@
 |---|---|
 | Status | Decided (AGAST #5453); the boot-stick sink built (AGAST #5468) |
 | Audience | Harland kernel, boot tests |
-| Seat | `net/crash_export.ritz` sends; `drivers/usb/crash_usb.ritz` writes the stick; `klog.ritz` owns the ring and the hooks |
+| Seat | `net/crash_export.ritz` sends; `drivers/usb/crash_usb.ritz` writes the stick on a panic, `drivers/usb/kernel_log.ritz` without one; `klog.ritz` owns the ring and the hooks |
 
 A panic ends the machine, but the crash ring — the log up to the halt
 banner — is the evidence the next boot needs. This document records which
@@ -92,7 +92,8 @@ found, the seat handoff included, and needs no network.
   with host tests) takes a superfloppy volume, an MBR or a GPT partition,
   walks FAT32 directories to the file and returns the sectors it occupies.
   The log says `crash file \harland\crash.log ready (N bytes at LBA L, E
-  extent(s))`; a stick without it is left alone.
+  extent(s))`. It then looks for `\harland\kernel.log` the same way (below);
+  a stick with neither is left alone.
 - **The panic writes, polling.** `drivers/usb/crash_usb.ritz` is klog's
   second sink. It snapshots the newest ring bytes, at most the file's size
   (and at most 64 KiB), and `msc_crash_write` sends WRITE (10)s of up to
@@ -106,6 +107,35 @@ found, the seat handoff included, and needs no network.
   the BSP is the CPU that panicked. A panic inside the driver itself (the
   BSP mid-event) is written on a best-effort basis: the rings may be
   mid-update.
+
+## The log of a boot that did not panic
+
+A laptop with no serial port and no working keyboard can neither show its
+log nor be asked for it, and it need not panic. `\harland\kernel-log` (GRUB
+word `kernel-log`) makes the kernel save its log to the stick by itself.
+
+- **The file** is `\harland\kernel.log`, reserved with the image as the crash
+  file is, and overwritten in place under the same rules. `make laptop-img`
+  and `laptop-prism-img` put the marker and 48 KiB, the whole ring, on the
+  stick. It holds the newest log bytes, oldest first, then zeros.
+- **When** (`drivers/usb/log_save_timer.ritz`, host-tested): once a process
+  sleeps in a console read, which is the shell at its prompt; 30 s after init
+  starts, if no shell is up by then (a desktop boot has none), and again when
+  one does come up; and 2 s after a USB port changes, so the save holds what
+  the device logged as it enumerated. A save that falls due with no stick to
+  take it waits for one.
+- **How.** The BSP's tick copies the ring under `klog_lock` and starts the
+  first WRITE (10); each CSW's event starts the next. Nothing waits for the
+  stick and interrupts stay on between commands. A panic during a save lets
+  the command in flight finish, then writes the crash file.
+- **Reading it.** Give the machine 40 s at the prompt, or 5 s after a hotplug,
+  power it off, and mount the stick elsewhere. The save says so only in the
+  log (`\harland\kernel.log written (N bytes)`), not on the screen, where the
+  line would land on the prompt. The line follows its own save, so the file
+  shows it only for the save before.
+
+A failed write stops the stick until it is plugged in again, which is itself
+a hotplug and saves the log.
 
 ## Boot option
 
@@ -149,6 +179,12 @@ report and the `[crash-usb]` trigger line, ends with `System halted.`,
 and its last 12 non-empty lines each appear in the serial log, byte for
 byte.
 
+`tools/test_laptop_klog_boot.sh` (`make test-laptop-klog`) boots a copy of the
+laptop stick on the Acer's machine with no keyboard and no serial port. It
+polls `\harland\kernel.log` in the image until it holds the `[i8042]` probe
+line and rzsh waiting for input, plugs a USB mouse in and waits for the
+mouse's lines, then kills QEMU and checks the file again.
+
 The framing's chunk count, chunk length and header bytes are host tests:
 `test/test_crash_export_frame.ritz`. The klog hooks (both sinks run, in
 order; a full table refuses) are `test/test_klog.ritz`. The BOT and SCSI
@@ -161,4 +197,5 @@ encoding is `usb_abi/test/test_msc.ritz`; the FAT32 locator is
 - [`USB.md`](USB.md) — the xHCI driver, and the stick under "Mass storage"
 - [`TCP.md`](TCP.md) — netd's TCP, unavailable to a halted kernel
 - `kernel/src/net/crash_export.ritz`, `crash_export_frame.ritz`, `klog.ritz`,
-  `arch/x86_64/exceptions.ritz`, `drivers/usb/msc.ritz`, `drivers/usb/crash_usb.ritz`
+  `arch/x86_64/exceptions.ritz`, `drivers/usb/msc.ritz`, `drivers/usb/crash_usb.ritz`,
+  `drivers/usb/kernel_log.ritz`, `drivers/usb/log_save_timer.ritz`

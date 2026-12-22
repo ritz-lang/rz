@@ -3358,7 +3358,6 @@ about are `CAP_TYPE_CHANNEL` (2), `CAP_TYPE_NAMESPACE` (7),
 | `h.narrow(rights)` | `fn(u32) -> Result<CapHandle, Errno>` | A new handle on the same object holding only `rights` of this one's, to seed into a child that should do less. `Err(BadF)` without `CAP_RIGHT_DERIVE`, `Err(NoMem)` when the table is full |
 | `pair.close()` | `fn() -> Result<(), Errno>` | Drop both of the caller's handles of this `ChannelPair`, leaving the ends it granted with their holders. Both are tried; the first error is returned |
 | `end.exchange()` | `fn() -> Result<CapHandle, Errno>` | The caller's exchange of this `ResolverAttach` end. `Err(Perm)` without the capability, `Err(Again)` when the inbox is full, `Other(19)` for the kernel's ENODEV |
-| `pair.close()` | `fn() -> Result<(), Errno>` | Drop both handles of this `ChannelPair`, leaving the ends it granted with their holders. Both are tried; the first error is returned |
 
 ```ritz
 import ritzlib.cap

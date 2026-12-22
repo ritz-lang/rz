@@ -99,7 +99,7 @@ The stick and a dry run of the same image are the agent half (#5294); this
 is Aaron's hands-on step. Build and rehearse it before touching chungus:
 
 ```bash
-make -C projects/harland laptop-img     # build/laptop.img (sized to fit, >= 64 MiB)
+make -C projects/harland laptop-img     # build/laptop.img (sized to fit: about 370 MiB)
 make -C projects/harland test-laptop    # boots that exact image as below
 ```
 
@@ -109,6 +109,10 @@ EPYC-Rome CPU (Zen 2: the Mendocino core), a `qemu-xhci` + `usb-kbd` with the
 i8042 off, the stick on a second `qemu-xhci` as USB mass storage, and
 `-serial none`. It types `ls /` and `echo hi` into rzsh and checks the
 framebuffer. It must pass before the real boot.
+
+The stick also records the kernel's log in `\harland\kernel.log`, with nothing
+typed (`docs/CRASH_EXPORT.md`, "The log of a boot that did not panic").
+`make -C projects/harland test-laptop-klog` rehearses that with no keyboard.
 
 ### The Prism desktop stick
 
@@ -211,6 +215,12 @@ square names where a boot stopped:
 | `… page tables ready` / `… boot info ready` | the loader stopped in the remaining setup or in ExitBootServices |
 | the white square, no kernel banner | the loader jumped; the kernel's early init (PMM, VMM, the framebuffer map) stopped before `init_display` |
 | the kernel banner | the kernel's framebuffer console took over |
+
+**With no working keyboard**, wait 40 s after the `rzsh>` prompt appears, hold
+the power button, and read the log on another machine: mount the stick and
+open `harland/kernel.log`. It holds the `[i8042]`, `[amdvi]` and `[ioapic]`
+lines that scrolled off the screen. Plugging a USB device in saves the log
+again 2 s later, with that device's lines.
 
 ### 5. Restore
 

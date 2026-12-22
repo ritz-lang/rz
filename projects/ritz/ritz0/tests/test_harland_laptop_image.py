@@ -61,6 +61,26 @@ def test_the_rehearsal_boots_the_image_file_with_the_acer_machine():
     assert "'e c h o spc h i ret'" in script
 
 
+@pytest.mark.integration
+def test_make_laptop_img_leaves_the_size_to_the_files():
+    env = {k: v for k, v in os.environ.items() if k != "LAPTOP_MIB"}
+    r = subprocess.run(["make", "-n", "-C", str(HARLAND), "laptop-img"],
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    build = [line.split() for line in r.stdout.splitlines() if "build_laptop_image.sh" in line]
+    assert [len(words) for words in build] == [3], "bash, the script and the image: no size"
+
+
+def test_the_keyboardless_rehearsal_has_no_keyboard_and_reads_the_stick_back():
+    mk = (HARLAND / "Makefile").read_text()
+    assert "\ntest-laptop-klog:\n" in mk
+    assert "test-laptop-klog" in mk.split("help:", 1)[1]
+    script = (HARLAND / "tools/test_laptop_klog_boot.sh").read_text()
+    assert "-machine q35,i8042=off" in script and "-serial none" in script
+    assert "-device usb-kbd" not in script
+    assert "harland/kernel.log" in script
+
+
 def _fake_tree(tmp_path):
     root = tmp_path / "repo"
     tools = root / "projects" / "harland" / "tools"
@@ -112,6 +132,12 @@ def test_build_laptop_image_assembles_the_esp(tmp_path):
     assert files["EFI/BOOT/BOOTX64.EFI"] == b"MZ-loader"
     assert files["harland/kernel.elf"] == b"\x7fELF-kernel"
     assert "README.TXT" not in files, "the laptop stick carries no inventory README"
+    # The kernel's log: the marker that asks for it, and a file that holds the
+    # whole ring, since the kernel never grows it.
+    ring = re.search(r"^pub const RING_BUFFER_SIZE: u64 = (\d+)$",
+                     (HARLAND / "kernel/src/klog.ritz").read_text(), re.M)
+    assert "harland/kernel-log" in files
+    assert files["harland/kernel.log"] == bytes(int(ring.group(1)))
     with tarfile.open(fileobj=io.BytesIO(files["harland/initramfs.tar"])) as tar:
         names = set(tar.getnames())
     assert "./bin/init" in names, "the default init is /bin/init"
