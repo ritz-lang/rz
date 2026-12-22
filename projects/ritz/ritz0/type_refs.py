@@ -73,9 +73,9 @@ class RefChecksMixin:
         is returned as it is."""
         arg = args[i]
         slot = self._resolve_alias(slot) if slot is not None else None
-        if not (isinstance(slot, rast.NamedType) and slot.name == 'Span' and len(slot.args) == 1):
+        elem = self._span_element(slot)
+        if elem is None:
             return arg
-        elem = slot.args[0]
         if type_params and type_args and len(type_params) == len(type_args):
             elem = _substitute(elem, dict(zip(type_params, type_args)))
         if _names_any(elem, set(type_params or ())):
@@ -90,6 +90,18 @@ class RefChecksMixin:
             addr = rast.UnaryOp(arg.span, '@', arg)
             args[i] = addr
         return addr
+
+    def _span_element(self, slot: Optional[rast.Type]) -> Optional[rast.Type]:
+        """T of a `Span<T>` slot; None for any other. Monomorphisation leaves
+        an instance (`Span$ptr_P`) without its argument, and its `ptr: *T`
+        field is where T is still a type."""
+        if not isinstance(slot, rast.NamedType) or not self._is_span(slot):
+            return None
+        if len(slot.args) == 1:
+            return slot.args[0]
+        info = self.structs.get(slot.name)
+        data = dict(info.fields).get('ptr') if info is not None else None
+        return data.inner if isinstance(data, rast.PtrType) else None
 
     def _points_at_array(self, actual: rast.Type) -> bool:
         """`actual` is the type of `@p` with `p` a `*[N]T`, `@[N]T` or `@&[N]T`."""

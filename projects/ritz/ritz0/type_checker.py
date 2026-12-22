@@ -840,7 +840,10 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         slot_type = getattr(expr.operand, 'slot_type', None)
         if slot_type is not None:
             # A literal lent to a `[T]` slot is the `[N]T` _lend_literal gave it.
+            # Its elements land in the array, not in the call.
+            depth, self._arg_depth = self._arg_depth, 0
             self._infer_into(expr.operand, slot_type)
+            self._arg_depth = depth
             operand_type = copy.copy(slot_type)
         else:
             operand_type = self._infer_type(expr.operand)
