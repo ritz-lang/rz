@@ -337,14 +337,37 @@ fn part_new() -> Part
 # index is refused before a part is made for it.
 const MAX_BLOCKS: i64 = 256
 
+# What a reply has brought so far, in the order it came.
+pub enum News
+    Text(String)                # more of the reply's text
+    Kept(Json)                  # a whole block kept as it came (Block.Raw)
+
 struct Assemble
     parts: Vec<Part>
     stop_text: String
     usage: Usage
-    fresh: String               # text deltas not yet taken by the reader's user
+    news: Vec<News>             # not yet taken by the reader's user
 
 fn assemble_new() -> Assemble
-    Assemble { parts: vec_new<Part>(), stop_text: string_new(), usage: usage_none(), fresh: string_new() }
+    Assemble {
+        parts: vec_new<Part>(),
+        stop_text: string_new(),
+        usage: usage_none(),
+        news: vec_new<News>(),
+    }
+
+# Add `text` to the news, joined to the text it follows on from.
+fn tell_text(state: @&Assemble, text: StrView)
+    if text.is_empty()
+        return
+    let last: i64 = state.news.len() - 1
+    if last >= 0
+        match @&state.news[last]
+            News.Text(so_far) =>
+                so_far.push_str(text)
+                return
+            News.Kept(_) => pass
+    state.news.push(News.Text(string_from(text)))
 
 fn ensure_part(state: @&Assemble, index: i64)
     while state.parts.len() <= index
@@ -372,6 +395,8 @@ fn apply_event(state: @&Assemble, data: StrView) -> Result<(), ApiError>
         return apply_start(state, @root)
     if kind.eq("content_block_delta")
         return apply_delta(state, @root)
+    if kind.eq("content_block_stop")
+        return apply_block_stop(state, @root)
     if kind.eq("message_start")
         apply_start_usage(state, @root)
     if kind.eq("message_delta")
@@ -416,7 +441,7 @@ fn apply_start(state: @&Assemble, root: @Json) -> Result<(), ApiError>
     else if kind.eq("text")
         let text: StrView = block.string_field("text").unwrap_or("")
         part.buf.push_str(text)
-        state.fresh.push_str(text)
+        tell_text(state, text)
     else
         part.raw = block.to_string()
     Ok(())
@@ -434,11 +459,20 @@ fn apply_delta(state: @&Assemble, root: @Json) -> Result<(), ApiError>
     if kind.eq("text_delta")
         let text: StrView = delta.string_field("text").unwrap_or("")
         state.parts[index].buf.push_str(text)
-        state.fresh.push_str(text)
+        tell_text(state, text)
     else if kind.eq("input_json_delta")
         state.parts[index].buf.push_str(delta.string_field("partial_json").unwrap_or(""))
     else
         grow_fields(@&state.parts[index], delta)
+    Ok(())
+
+# A block is whole: one kept as it came is news.
+fn apply_block_stop(state: @&Assemble, root: @Json) -> Result<(), ApiError>
+    let index: i64 = block_index(root)?
+    if index >= state.parts.len()
+        return Err(ApiError.BadShape("block stop"))
+    if not state.parts[index].raw.is_empty()
+        state.news.push(News.Kept(state.parts[index].kept()?))
     Ok(())
 
 # Add each string member of `delta` but its type to the field of the same
@@ -495,12 +529,16 @@ impl Part
             })
         if self.raw.is_empty()
             return Ok(Block.Text(string_from(self.buf.as_view())))
+        Ok(Block.Raw(self.kept()?))
+
+    # The finished JSON of a block kept as it came.
+    fn kept(self: @Part) -> Result<Json, ApiError>
         var block: Json = parse_json(self.raw.as_view())?
         for i in 0..self.grown.len()
             let _: bool = block.set_field(self.grown[i].key.as_view(), self.grown[i].value.clone())
         if not self.buf.is_empty()
             let _: bool = block.set_field("input", parse_json(self.buf.as_view())?)
-        Ok(Block.Raw(block))
+        Ok(block)
 
     fn input_text(self: @Part) -> StrView
         if self.buf.is_empty()
@@ -514,8 +552,9 @@ enum Framing
     Events                      # an SSE stream
 
 # A reply read as it arrives. feed() takes each piece of the body; with
-# an SSE stream, the text deltas so far are taken with take_text(), and
-# finish() gives the whole reply. A JSON body is read whole at finish().
+# an SSE stream, what has come so far is taken with next_news(), and
+# finish() gives the whole reply. A JSON body is read whole at finish(),
+# and its kept blocks are news only then; its text is in the reply alone.
 pub struct ReplyReader
     framing: Framing
     pending: String             # the JSON body, or the stream's unfinished line
@@ -547,16 +586,22 @@ impl ReplyReader
             Framing.Json => Ok(())
             Framing.Events => self.read_lines()
 
-    # The text that arrived since the last call.
-    pub fn take_text(self: @&ReplyReader) -> String
-        let out: String = string_from(self.state.fresh.as_view())
-        self.state.fresh.clear()
-        out
+    # The oldest news not yet taken, or None when there is no more for now.
+    pub fn next_news(self: @&ReplyReader) -> Option<News>
+        if self.state.news.is_empty()
+            return None
+        Some(self.state.news.remove(0))
 
     # The whole reply, once the body has ended.
     pub fn finish(self: @&ReplyReader) -> Result<Reply, ApiError>
         match self.framing
-            Framing.Json => return parse_reply(self.pending.as_view())
+            Framing.Json =>
+                let reply: Reply = parse_reply(self.pending.as_view())?
+                for i in 0..reply.blocks.len()
+                    match @reply.blocks[i]
+                        Block.Raw(json) => self.state.news.push(News.Kept(json.clone()))
+                        _ => pass
+                return Ok(reply)
             Framing.Unknown => return Err(ApiError.BadShape("empty reply"))
             Framing.Events => pass
         self.pending.push('\n')
