@@ -343,7 +343,9 @@ class LinuxLogin(login.Session):
 
 
 login.Session = LinuxLogin
-sys.exit(login.main([log, timeout, "--", *open(argv_file).read().splitlines()]))
+# BOOT is login_session.py's boot number; LinuxLogin's run() reads none of its
+# storage checks, so this login is its first boot.
+sys.exit(login.main([log, timeout, "1", "--", *open(argv_file).read().splitlines()]))
 PY
 }
 
