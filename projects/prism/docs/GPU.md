@@ -137,6 +137,14 @@ alone in group 0. Passthrough is still the wrong path:
 Venus gives the same shader hardware through one stable, documented
 protocol, and it works under any QEMU host with a Vulkan driver.
 
+### What the Venus device exposes
+
+`harland/docs/VENUS_FEATURES.md` has the Venus device's version,
+extensions, features and limits on both GPUs, checked against what DXVK and
+VKD3D-Proton need (`MODE=features tools/venus_linux_smoke.sh`, then
+`tools/venus_gaps.py`). It also has the NVIDIA readback finding below in
+detail: only the uncached host-visible memory type reads GPU writes stale.
+
 ### Venus Linux-guest smoke
 
 `tools/venus_linux_smoke.sh` reproduces this. It boots bangerang's own
