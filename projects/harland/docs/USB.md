@@ -288,14 +288,14 @@ device whose configuration has a hub interface (class 9) is handed to
 ## Mass storage
 
 A Bulk-Only SCSI stick (class 8, subclass 6, protocol 0x50) is the boot
-stick's crash file and nothing more: no block device, no filesystem for
+stick's two log files and nothing more: no block device, no filesystem for
 processes. `usb.ritz` offers a configured device to the keyboard driver,
 then the hub driver, then `msc.ritz`, which brings it up on events: Configure
 Endpoint for the bulk IN and OUT pair, TEST UNIT READY (a failure gets
 REQUEST SENSE and another try, five in all), READ CAPACITY (10) (512-byte
 blocks only), then one READ (10) per sector `fat_abi`'s locator asks for
-until it finds `\harland\crash.log`. A stick with the file is Ready; one
-without is left alone. Each command is the CBW on the OUT ring (with a
+until it has looked for `\harland\crash.log` and `\harland\kernel.log`. A
+stick with either is Ready; one with neither is left alone. Each command is the CBW on the OUT ring (with a
 write's data), a read's data on the IN ring, and only once the data stage
 is done the CSW on the IN ring, whose event ends it: QEMU's usb-storage
 never answers a CSW read queued behind the data it is still producing. A failed bulk transfer stops the stick (no
@@ -304,7 +304,8 @@ and frees its four pages as a keyboard's are.
 
 The panic path writes the crash ring over the file with `msc_crash_write`,
 polling the event ring; docs/CRASH_EXPORT.md "The boot stick" has the
-design.
+design. On a `kernel-log` boot `msc_log_write` writes `kernel.log` on events
+instead ("The log of a boot that did not panic" there).
 
 ## Hot-plug
 

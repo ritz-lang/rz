@@ -1,0 +1,67 @@
+# drivers/usb/kernel_log.ritz: the kernel log on the boot stick, for a boot
+# that did not panic (docs/CRASH_EXPORT.md "The log of a boot that did not
+# panic").
+#
+# On a boot with \harland\kernel-log, the BSP's tick copies the ring and has
+# drivers/usb/msc.ritz write it over the stick's reserved \harland\kernel.log,
+# when log_save_timer.ritz says so. The write runs on the controller's
+# events, so nothing waits for the stick.
+#
+# BSP-owned with no lock, as the rest of drivers/usb: everything here runs
+# with interrupts off, from usb_boot, usb_tick or an xHCI event.
+
+import klog {
+    ring_snapshot, klog_pid1_is_boot_thread, klog_soon, klog_line, KlogLine, RING_BUFFER_SIZE
+}
+import arch.x86_64.tsc { time_ns }
+import proc.table { proc_console_reader, proc_name }
+import ritzlib.strview { StrView }
+import drivers.usb.log_save_timer { LogSaveTimer }
+import drivers.usb.msc { msc_log_bytes, msc_log_write }
+
+const LOG_BYTES: i64 = RING_BUFFER_SIZE as i64
+
+var log_armed: bool = false
+var log_timer: LogSaveTimer
+# What the stick is being given: msc.ritz reads it until the write ends.
+var log_copy: [LOG_BYTES]u8
+
+# Save the log on this boot (the kernel-log boot option).
+pub fn kernel_log_arm()
+    log_timer = LogSaveTimer.new()
+    log_armed = true
+
+# A USB device was plugged in or pulled out.
+pub fn kernel_log_hotplug()
+    if log_armed
+        log_timer.hotplug(time_ns())
+
+# The line that dates the shell in the saved log. Not on the screen, where it
+# would land on the prompt.
+fn log_shell(slot: i32)
+    var line: KlogLine = klog_line()
+    line.text("[kernel-log] ")
+    line.text(proc_name(slot))
+    line.text(" waits for console input\n")
+    klog_soon(line.view())
+
+# The BSP's tick: start the save that is due, once a stick can take it.
+pub fn kernel_log_tick()
+    if not log_armed or klog_pid1_is_boot_thread()
+        return
+    let now: u64 = time_ns()
+    log_timer.init_started(now)
+    if log_timer.awaits_shell()
+        match proc_console_reader()
+            Some(slot) =>
+                log_shell(slot)
+                log_timer.shell_up(now)
+            None => pass
+    let room: i64 = match msc_log_bytes()
+        Some(n) => if n < LOG_BYTES then n else LOG_BYTES
+        None => return
+    if not log_timer.take(now)
+        return
+    let buf: [u8] = @log_copy
+    let n: i64 = ring_snapshot(buf[0..room])
+    msc_log_write(buf[0..n])
