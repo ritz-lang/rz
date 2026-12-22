@@ -155,7 +155,8 @@
 #        PRISM_STAGES=S  run only these stages, in this order (default all):
 #                        session (no serial port), serial (COM1 on a file),
 #                        ps2, vga (the std VGA's GOP fallback), resize
-#                        (the window resized live, smaller then larger),
+#                        (the window resized live, smaller then larger,
+#                        under the v1 session and under the greeter),
 #                        vkcube, doom, dash, idle (dash and sysrate
 #                        in two panes: every idle process under its
 #                        syscall budget), panda
@@ -380,6 +381,9 @@ cleanup() {
         fi
         if [ -e "$WORK/vga-serial.log" ]; then
             cp "$WORK/vga-serial.log" "$KEEP_WORK/prism-vga-serial.log"
+        fi
+        if [ -e "$WORK/resize-greeter/serial.log" ]; then
+            cp "$WORK/resize-greeter/serial.log" "$KEEP_WORK/prism-resize-greeter-serial.log"
         fi
         if [ -e "$WORK/resize/serial.log" ]; then
             cp "$WORK/resize/serial.log" "$KEEP_WORK/prism-resize-serial.log"
@@ -1305,16 +1309,26 @@ stage_vga() {
 # smaller mode, which keeps the frame, then a larger one, which needs a new
 # frame. Each time the kernel must rescan and re-scanout, the display server
 # must read the change, and the session must paint the new mode
-# (tools/vgpu_resize.py; prism/docs/DISPLAY_RESIZE.md).
+# (tools/vgpu_resize.py; prism/docs/DISPLAY_RESIZE.md). A second boot,
+# `-- mode=prism-v2`, resizes under the greeter, smaller then larger and
+# back: each screendump must be the greeter laid out at the new size, not
+# left at the old one in a corner (--greeter); the larger mode outgrows its
+# buffers, so prismd must grant it bigger ones.
 RESIZE_SIZES="1280x720,1920x1200"
-stage_resize() {
-    local rc=0 out dir="$WORK/resize"
+GREETER_RESIZE_SIZES="1280x720,1920x1200,1600x900"
+resize_boot() {
+    local dir="$1" cmdline="$2" sizes="$3"
+    shift 3
     mkdir -p "$dir"
-    printf '%s\n' "$PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
-    out="$(python3 "$SCRIPT_DIR/vgpu_resize.py" --serial "$dir/serial.log" --qmp "$dir/qmp.sock" \
-        --shots "$dir" --sizes "$RESIZE_SIZES" --timeout "$TIMEOUT" -- \
+    printf '%s\n' "$cmdline" > "$WORK/esp/harland/cmdline"
+    python3 "$SCRIPT_DIR/vgpu_resize.py" --serial "$dir/serial.log" --qmp "$dir/qmp.sock" \
+        --shots "$dir" --sizes "$sizes" --timeout "$TIMEOUT" "$@" -- \
         qemu-system-x86_64 -audio none ${accel[@]+"${accel[@]}"} "${qemu_machine[@]}" \
-        -serial "file:$dir/serial.log")" || rc=$?
+        -serial "file:$dir/serial.log"
+}
+stage_resize() {
+    local rc=0 out dir="$WORK/resize" greeter="$WORK/resize-greeter"
+    out="$(resize_boot "$dir" "$PRISM_CMDLINE" "$RESIZE_SIZES")" || rc=$?
     printf '%s\n' "$out"
     [ "$rc" -eq 3 ] && setup_error "the resize stage needs dbus-daemon and gdbus"
     if [ "$rc" -ne 0 ]; then
@@ -1322,6 +1336,14 @@ stage_resize() {
         return 1
     fi
     echo "PASS: the virtio-gpu window resized live to $RESIZE_SIZES: rescanned, re-scanned out, followed by the session"
+    out="$(resize_boot "$greeter" "-- mode=prism-v2" "$GREETER_RESIZE_SIZES" --greeter)" || rc=$?
+    printf '%s\n' "$out"
+    if [ "$rc" -ne 0 ]; then
+        grep -aE "virtio-gpu|\[display\]|prismd: (the display|surface|buffer|refused)" "$greeter/serial.log" \
+            | sed 's/^/  greeter serial: /' >&2
+        return 1
+    fi
+    echo "PASS: under -- mode=prism-v2 the greeter followed the window to $GREETER_RESIZE_SIZES, laid out at each size"
 }
 
 # The guest-surface boot: `vkcube` splits the screen into the terminal and

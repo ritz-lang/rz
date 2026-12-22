@@ -4,14 +4,18 @@
 import ritzlib.gvec { Vec, vec_with_cap }
 import ritzlib.span { Span, span_from_vec }
 
-import prismd.slots { BufferSlots, SlotError, Swap }
+import prismd.slots { BufferSlots, MAX_HELD_BUFFERS, Shape, SlotError, Swap }
+
+# The shape of every buffer here: four pixels in one row.
+fn row_of_four() -> Shape
+    Shape { width: 4, height: 1, stride: 4 }
 
 # A surface holding buffers 10 and 11 over `a` and `b`.
 [[test_helper]]
 fn two_slots(a: @Vec<u32>, b: @Vec<u32>) -> BufferSlots
     var slots: BufferSlots = BufferSlots.new()
-    assert slots.add(10, span_from_vec(a)), "the first buffer"
-    assert slots.add(11, span_from_vec(b)), "the second buffer"
+    assert slots.add(10, span_from_vec(a), row_of_four()), "the first buffer"
+    assert slots.add(11, span_from_vec(b), row_of_four()), "the second buffer"
     slots
 
 fn words(n: i64, px: u32) -> Vec<u32>
@@ -121,7 +125,7 @@ fn test_attach_refuses_a_buffer_the_surface_does_not_hold() -> i32
             match e
                 SlotError.NotOwn(buffer) =>
                     assert buffer == 12, "names the buffer"
-                SlotError.NothingAttached =>
+                _ =>
                     assert false, "NotOwn"
     assert not slots.is_releasable(12), "never release another surface's buffer"
     0
@@ -138,13 +142,94 @@ fn test_commit_without_attach_is_refused_and_a_commit_takes_the_attach() -> i32
     0
 
 [[test]]
-fn test_a_surface_holds_at_most_three_buffers() -> i32
+fn test_a_surface_holds_its_buffers_and_a_grown_set_beside_them() -> i32
     let pixels: Vec<u32> = words(4, 0)
     var slots: BufferSlots = BufferSlots.new()
-    for id in 1..4
-        assert slots.add(id as u32, span_from_vec(@pixels)), "up to three"
-    assert not slots.add(4, span_from_vec(@pixels)), "not a fourth"
-    assert slots.len() == 3, "three held"
+    for id in 0..MAX_HELD_BUFFERS
+        assert slots.add((id + 1) as u32, span_from_vec(@pixels), row_of_four()), "up to six"
+    assert not slots.add(7, span_from_vec(@pixels), row_of_four()), "not a seventh"
+    assert slots.len() == 6, "six held"
     assert slots.buffer(2).unwrap_or(0) == 3, "in the order granted"
-    assert slots.buffer(3).is_none(), "no fourth"
+    assert slots.buffer(6).is_none(), "no seventh"
+    0
+
+[[test]]
+fn test_a_commit_carries_the_shape_of_the_buffer_it_samples() -> i32
+    let small: Vec<u32> = words(4, 1)
+    let big: Vec<u32> = words(16, 2)
+    var slots: BufferSlots = BufferSlots.new()
+    let wide: Shape = Shape { width: 8, height: 2, stride: 8 }
+    assert slots.add(10, span_from_vec(@small), row_of_four()), "the first buffer"
+    assert slots.add(20, span_from_vec(@big), wide), "a bigger one"
+    assert slots.sampled_shape().is_none(), "nothing on screen"
+    let swap: Swap = committed(@&slots, 20, 1)
+    assert swap.shape.width == 8, "the bigger buffer's width"
+    assert swap.shape.stride == 8, "and its stride"
+    match slots.sampled_shape()
+        Some(shape) =>
+            assert shape.height == 2, "the shape on screen"
+        None =>
+            assert false, "a buffer is on screen"
+    0
+
+[[test]]
+fn test_removing_an_idle_buffer_keeps_the_one_on_screen_and_the_attach() -> i32
+    let a: Vec<u32> = words(4, 1)
+    let b: Vec<u32> = words(4, 2)
+    let c: Vec<u32> = words(4, 3)
+    var slots: BufferSlots = two_slots(@a, @b)
+    assert slots.add(12, span_from_vec(@c), row_of_four()), "a third"
+    let _shown: Swap = committed(@&slots, 11, 1)
+    assert slots.attach(12, 2).is_ok(), "attach the third"
+    assert slots.remove(10).is_ok(), "the idle buffer goes"
+    assert slots.len() == 2, "two left"
+    assert not slots.owns(10), "not held"
+    let d: Vec<u32> = words(4, 4)
+    assert slots.add(13, span_from_vec(@d), row_of_four()), "a buffer in the freed slot"
+    assert on_screen(@slots) == 11, "the buffer on screen stays on screen"
+    assert slots.attached().unwrap_or(0) == 12, "the attach still names its buffer"
+    let swap: Swap = match slots.commit()
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the attach commits"
+            return 1
+    assert swap.pixels.get(0) == 3, "the third buffer's pixels"
+    assert released(@swap) == 11, "the one it replaced"
+    0
+
+[[test]]
+fn test_a_buffer_on_screen_or_attached_is_not_removed() -> i32
+    let a: Vec<u32> = words(4, 1)
+    let b: Vec<u32> = words(4, 2)
+    var slots: BufferSlots = two_slots(@a, @b)
+    let _shown: Swap = committed(@&slots, 10, 1)
+    assert slots.attach(11, 2).is_ok(), "attach the other"
+    match slots.remove(10)
+        Ok(_) =>
+            assert false, "the buffer on screen stays"
+        Err(e) =>
+            match e
+                SlotError.Busy(buffer) =>
+                    assert buffer == 10, "names it"
+                _ =>
+                    assert false, "Busy"
+    match slots.remove(11)
+        Ok(_) =>
+            assert false, "the attached buffer stays"
+        Err(e) =>
+            match e
+                SlotError.Busy(buffer) =>
+                    assert buffer == 11, "names it"
+                _ =>
+                    assert false, "Busy"
+    match slots.remove(99)
+        Ok(_) =>
+            assert false, "not the surface's"
+        Err(e) =>
+            match e
+                SlotError.NotOwn(buffer) =>
+                    assert buffer == 99, "names it"
+                _ =>
+                    assert false, "NotOwn"
+    assert slots.len() == 2, "both kept"
     0

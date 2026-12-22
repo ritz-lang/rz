@@ -16,6 +16,10 @@ socket, waits for the display server to map the frame (the kernel's
 "[virtio-gpu] scanout 0: WxH" line, the display owner reading the change
 ("[display] the display owner read WxH"), and a screendump of exactly WxH
 that the session has painted to its bottom-right corner (not one colour).
+With --greeter (a `mode=prism-v2` boot) it first waits for the greeter on
+the boot's own mode, and then each size's screendump must be the greeter
+laid out at that size, its splash or its login (prism_m1.greeter_screen),
+not the greeter left at its old size in a corner of the new frame.
 Prints `RESIZE WxH` per size and exits 0; prints why and exits 1 otherwise.
 """
 
@@ -34,6 +38,7 @@ FBCON_TOOLS = Path(__file__).resolve().parents[2] / "harland" / "tools"
 sys.path.insert(0, str(FBCON_TOOLS))
 
 import fbcon_screen  # noqa: E402
+import prism_m1  # noqa: E402
 
 CONSOLE_PATH = "/org/qemu/Display1/Console_0"
 SET_UI_INFO = "org.qemu.Display1.Console.SetUIInfo"
@@ -89,6 +94,26 @@ def screendump(qmp: fbcon_screen.Qmp, path: Path) -> tuple[int, int, bytes] | No
     return fbcon_screen.read_ppm(path.read_bytes())
 
 
+def shows_greeter(frame: tuple[int, int, bytes]) -> bool:
+    """True when `frame` is the greeter laid out at the frame's whole size."""
+    width, height, rgb = frame
+    return prism_m1.greeter_screen(prism_m1.Frame(width, height, rgb)) is not None
+
+
+def wait_greeter(args, qmp, qemu) -> str | None:
+    """Wait for the greeter on the boot's mode. Returns why not, or None."""
+    shot = args.shots / "resize-greeter-boot.ppm"
+    deadline = time.monotonic() + args.timeout
+    while time.monotonic() < deadline:
+        if qemu.poll() is not None:
+            return "QEMU exited before the greeter showed"
+        frame = screendump(qmp, shot)
+        if frame is not None and shows_greeter(frame):
+            return None
+        time.sleep(POLL_S)
+    return "the greeter never showed on the boot's mode"
+
+
 def resize(env: dict[str, str], width: int, height: int) -> str | None:
     """Ask for width x height as a host window would. Returns why not."""
     done = subprocess.run(
@@ -121,10 +146,13 @@ def follow(args, env, qmp, qemu, width: int, height: int) -> str | None:
         if frame is not None:
             last = frame[:2]
             if frame[:2] == (width, height) and corner_painted(*frame):
-                return None
+                if not args.greeter or shows_greeter(frame):
+                    return None
         time.sleep(POLL_S)
     if last != (width, height):
         return f"the scanout is {last}, not {width}x{height}"
+    if args.greeter:
+        return f"the {width}x{height} frame is not the greeter laid out at that size"
     return f"the session did not paint the {width}x{height} frame's bottom-right quarter"
 
 
@@ -134,6 +162,8 @@ def main() -> int:
     ap.add_argument("--qmp", required=True, help="the QMP socket to create")
     ap.add_argument("--shots", type=Path, required=True, help="where screendumps go")
     ap.add_argument("--sizes", required=True, help="WxH,WxH,...: the window sizes, in order")
+    ap.add_argument("--greeter", action="store_true",
+                    help="each frame must be the greeter at the new size (mode=prism-v2)")
     ap.add_argument("--timeout", type=float, default=300.0, help="seconds for each wait")
     ap.add_argument("qemu", nargs=argparse.REMAINDER, help="-- then the QEMU command line")
     args = ap.parse_args()
@@ -168,6 +198,12 @@ def main() -> int:
                 print(f"FAIL: the display server never mapped the frame ('{MAPPED}')")
                 return 1
             qmp = fbcon_screen.Qmp(args.qmp, deadline)
+            if args.greeter:
+                why = wait_greeter(args, qmp, qemu)
+                if why:
+                    print(f"FAIL: {why}")
+                    return 1
+                print("GREETER boot mode")
             for width, height in sizes:
                 why = follow(args, env, qmp, qemu, width, height)
                 if why:

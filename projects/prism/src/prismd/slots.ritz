@@ -7,6 +7,11 @@
 # composite has run without it: the Commit names it, and the caller sends
 # its BufferRelease after that composite, if `is_releasable` still says so
 # then (a later Commit may have put it back on screen).
+#
+# When the display outgrows a screen-sized surface, prismd grants it a new
+# set of buffers at the new size beside the old ones; the client gives each
+# old one back (`remove`) once it is idle. So a surface holds up to twice
+# MAX_SURFACE_BUFFERS, each with its own shape.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -14,16 +19,29 @@ import ritzlib.span { Span, span_empty }
 
 import api.display_protocol { MAX_SURFACE_BUFFERS }
 
-# Why an Attach or a Commit was refused.
+# The most buffers a surface holds: its own and the set a grown display
+# grants in their place.
+pub const MAX_HELD_BUFFERS: i64 = 2 * MAX_SURFACE_BUFFERS
+
+# Why an Attach, a Commit or a removal was refused.
 pub enum SlotError
     NotOwn(u32)                 # the buffer is not one of this surface's
     NothingAttached             # a Commit with no Attach before it
+    Busy(u32)                   # the buffer is on screen or attached
+
+# A buffer's pixel size and the pixels from one row to the next.
+pub struct Shape
+    width: i64
+    height: i64
+    stride: i64
 
 # What a Commit did: the serial its FrameCallback echoes, the pixels the
-# scene samples from now on, and the buffer it stopped sampling.
+# scene samples from now on and their shape, and the buffer it stopped
+# sampling.
 pub struct Swap
     serial: u32
     pixels: Span<u32>
+    shape: Shape
     released: Option<u32>
 
 # A buffer an Attach named, waiting for its Commit.
@@ -31,13 +49,14 @@ struct Attached
     slot: i64
     serial: u32
 
-# A surface's buffers: their ids, their pixels, which one the scene
-# samples, and the one attached for the next Commit. The wire caps a
-# surface at MAX_SURFACE_BUFFERS, so the slots are fixed arrays and the
-# whole is a plain value the server's surface list copies.
+# A surface's buffers: their ids, their pixels and shapes, which one the
+# scene samples, and the one attached for the next Commit. A surface holds
+# at most MAX_HELD_BUFFERS, so the slots are fixed arrays and the whole is a
+# plain value the server's surface list copies.
 pub struct BufferSlots
-    ids: [MAX_SURFACE_BUFFERS]u32
-    pixels: [MAX_SURFACE_BUFFERS]Span<u32>
+    ids: [MAX_HELD_BUFFERS]u32
+    pixels: [MAX_HELD_BUFFERS]Span<u32>
+    shapes: [MAX_HELD_BUFFERS]Shape
     count: i64
     sampled: Option<i64>
     attached: Option<Attached>
@@ -46,22 +65,64 @@ impl BufferSlots
     # A surface with no buffer yet.
     pub fn new() -> BufferSlots
         BufferSlots {
-            ids: [0; MAX_SURFACE_BUFFERS],
-            pixels: [span_empty<u32>(); MAX_SURFACE_BUFFERS],
+            ids: [0; MAX_HELD_BUFFERS],
+            pixels: [span_empty<u32>(); MAX_HELD_BUFFERS],
+            shapes: [Shape { width: 0, height: 0, stride: 0 }; MAX_HELD_BUFFERS],
             count: 0,
             sampled: None,
             attached: None,
         }
 
-    # Hold `buffer`, whose pixels are `pixels`. False when the surface
-    # already holds MAX_SURFACE_BUFFERS.
-    pub fn add(self: @&BufferSlots, buffer: u32, pixels: Span<u32>) -> bool
-        if self.count >= MAX_SURFACE_BUFFERS
+    # Hold `buffer`, whose pixels are `pixels` in `shape`. False when the
+    # surface already holds MAX_HELD_BUFFERS.
+    pub fn add(self: @&BufferSlots, buffer: u32, pixels: Span<u32>, shape: Shape) -> bool
+        if self.count >= MAX_HELD_BUFFERS
             return false
         self.ids[self.count] = buffer
         self.pixels[self.count] = pixels
+        self.shapes[self.count] = shape
         self.count += 1
         true
+
+    # Let go of `buffer`, which is neither on screen nor attached; the
+    # others keep their order. The caller revokes it.
+    pub fn remove(self: @&BufferSlots, buffer: u32) -> Result<(), SlotError>
+        let slot: i64 = match self.slot_of(buffer)
+            Some(found) => found
+            None => return Err(SlotError.NotOwn(buffer))
+        if self.holds_slot(slot)
+            return Err(SlotError.Busy(buffer))
+        match self.sampled
+            Some(on) => self.sampled = Some(if on > slot then on - 1 else on)
+            None => pass
+        match self.attached
+            Some(a) =>
+                let moved: i64 = if a.slot > slot then a.slot - 1 else a.slot
+                self.attached = Some(Attached { slot: moved, serial: a.serial })
+            None => pass
+        for i in slot..self.count - 1
+            self.ids[i] = self.ids[i + 1]
+            self.pixels[i] = self.pixels[i + 1]
+            self.shapes[i] = self.shapes[i + 1]
+        self.count -= 1
+        Ok(())
+
+    # True when slot `slot` is on screen or attached.
+    fn holds_slot(self: @BufferSlots, slot: i64) -> bool
+        let on_screen: bool = match self.sampled
+            Some(on) => on == slot
+            None => false
+        let attached: bool = match self.attached
+            Some(a) => a.slot == slot
+            None => false
+        on_screen or attached
+
+    # The shape of the buffer the scene samples, or None before the first
+    # Commit.
+    pub fn sampled_shape(self: @BufferSlots) -> Option<Shape>
+        match self.sampled
+            Some(slot) => Some(self.shapes[slot])
+            None => None
 
     # How many buffers the surface holds.
     pub fn len(self: @BufferSlots) -> i64
@@ -108,7 +169,12 @@ impl BufferSlots
             Some(slot) => if slot == next.slot then None else Some(self.ids[slot])
             None => None
         self.sampled = Some(next.slot)
-        Ok(Swap { serial: next.serial, pixels: self.pixels[next.slot], released: released })
+        Ok(Swap {
+            serial: next.serial,
+            pixels: self.pixels[next.slot],
+            shape: self.shapes[next.slot],
+            released: released,
+        })
 
     # True when the client may have `buffer` back: it is this surface's
     # and the scene does not sample it.

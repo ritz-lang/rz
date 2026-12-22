@@ -52,7 +52,7 @@
 # locked: no key, button or pointer reaches any surface but the layer's,
 # shown or not.
 
-import ritzlib.int_ops { int_clamp }
+import ritzlib.int_ops { int_clamp, int_min }
 import ritzlib.cap { CapHandle }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_stdin }
@@ -83,7 +83,7 @@ import prismd.clipboard {
     ClipGrant, ReceivePace, Selection, TransferEnds, clip_holder, open_transfer,
 }
 import prismd.close { CloseRefusal, SurfaceHolder, close_target }
-import prismd.slots { BufferSlots, Swap }
+import prismd.slots { BufferSlots, Shape, Swap }
 import backend.gop { Gop }
 import backend.harland_fb { present }
 import backend.scanout { Scanout }
@@ -91,7 +91,7 @@ import input.axes { read_axis }
 import input.deliver { axis_pixel, is_pointer_button }
 import input.display_follow { DisplayFollower, is_display_event }
 import prismd.damage_stage { DamageStage }
-import prismd.display { resize_scene }
+import prismd.display { ScreenFit, outgrown, resize_scene, screen_fit, shown_size }
 import prismd.frame { open_frame }
 import prismd.framing { FrameRefusal, HeldNode, apply_frame }
 import prismd.gpu_composite { BootQueue, composite_gpu }
@@ -151,7 +151,9 @@ struct HeldSurface
     y: i64
     width: i64
     height: i64
-    room: Size                  # its buffers' size: the most a Place can show
+    room: Size                  # its newest buffers' size: the most a Place can show
+    fit: ScreenFit              # how it follows the display
+    buffers: i64                # how many buffers it asked for: a grown display's set
     toplevel: bool              # the WM places it
     pane: bool                  # the WM tiles it, and hears it come and go
     slots: BufferSlots          # its buffers, and the one the scene samples
@@ -577,6 +579,7 @@ impl Server
             ClientMessage.Assign(a) => self.assign(conn, @a)
             ClientMessage.Offer(o) => self.offer(conn, @o)
             ClientMessage.Receive(mime) => self.receive(conn, mime)
+            ClientMessage.DestroyBuffer(buffer) => self.destroy_buffer(conn, buffer)
 
     fn connect(self: @&Server, conn: u32, sender: u32)
         if not self.conns.set_peer(conn, sender)
@@ -730,7 +733,7 @@ impl Server
         if width > held.room.width as i64 or height > held.room.height as i64
             print("prismd: refused Place of surface {id}: {width}x{height} is past its buffers\n")
             return
-        if not self.scene.set_size(held.node, width, height)
+        if width <= 0 or height <= 0
             print("prismd: refused Place of surface {id}: {width}x{height}\n")
             return
         let _ = self.scene.set_position(held.node, rect.x as i64, rect.y as i64)
@@ -739,6 +742,7 @@ impl Server
         entry.y = rect.y as i64
         entry.width = width
         entry.height = height
+        self.show_size(i)
         self.redraw = true
         let client: u32 = wire.client
         print("prismd: placed surface {id} of {client} at {rect.x},{rect.y} {width}x{height}\n")
@@ -916,41 +920,27 @@ impl Server
                         print("prismd: surface {c.surface} is modal over unknown surface {id}\n")
                         return
             None => None
-        let fullscreen: bool = match c.role
-            Role.Fullscreen => true
-            Role.Pane => true
-            Role.Layer => self.conn_fullscreen(conn)
-            _ => false
-        let asked_w: i64 = if fullscreen then self.gop.width() else c.width as i64
-        let asked_h: i64 = if fullscreen then self.gop.height() else c.height as i64
-        let width: i64 = int_clamp(asked_w, 1, MAX_SURFACE_EDGE)
-        let height: i64 = int_clamp(asked_h, 1, MAX_SURFACE_EDGE)
-        let stride: u32 = match stride_for(width as u32)
-            Ok(s) => s
-            Err(_) =>
+        let fit: ScreenFit = screen_fit(c.role, self.conn_fullscreen(conn))
+        let screen: Size = self.screen()
+        let asked: Size = match fit
+            ScreenFit.Own => Size.new(
+                int_clamp(c.width as i64, 1, MAX_SURFACE_EDGE) as u32,
+                int_clamp(c.height as i64, 1, MAX_SURFACE_EDGE) as u32)
+            ScreenFit.Room => screen
+            ScreenFit.Fill => screen
+        let width: i64 = asked.width as i64
+        let height: i64 = asked.height as i64
+        let layout: BufferLayout = match layout_of(asked)
+            Some(l) => l
+            None =>
                 print("prismd: refused a {width}x{height} surface\n")
                 return
-        let size: u64 = match buffer_size(width as u32, height as u32)
-            Ok(n) => n
-            Err(_) =>
-                print("prismd: refused a {width}x{height} surface\n")
-                return
-        let layout: BufferLayout = BufferLayout {
-            width: width as u32, height: height as u32, stride: stride, bytes: size,
-        }
         var slots: BufferSlots = BufferSlots.new()
         var grants: Vec<CreateBuffer> = vec_new<CreateBuffer>()
-        for _ in 0..c.buffers as i64
-            match self.buffers.grant(peer, @layout)
-                Ok(granted) =>
-                    let _ = slots.add(granted.grant.buffer, granted.pixels)
-                    grants.push(granted.grant)
-                Err(e) =>
-                    let errno: i32 = e.errno().code()
-                    print("prismd: cannot {e.step()} the surface buffer (errno {errno})\n")
-                    self.revoke_slots(@slots)
-                    return
-        let row_pixels: i64 = (stride / BYTES_PER_PIXEL) as i64
+        if not self.grant_set(peer, @layout, c.buffers as i64, @&slots, @&grants)
+            self.revoke_slots(@slots)
+            return
+        let row_pixels: i64 = (layout.stride / BYTES_PER_PIXEL) as i64
         let role: u32 = scene_role(c.role)
         let view: SurfaceView = SurfaceView.new(
             width, height, row_pixels, span_empty<u32>(), role, c.opaque,
@@ -978,7 +968,7 @@ impl Server
         let pane: bool = toplevel and c.role == Role.Pane
         self.held.push(HeldSurface {
             conn: conn, id: c.surface, node: node, x: x, y: y, width: width, height: height,
-            room: Size.new(width as u32, height as u32), toplevel: toplevel, pane: pane,
+            room: asked, fit: fit, buffers: c.buffers as i64, toplevel: toplevel, pane: pane,
             slots: slots, modal_over: c.modal_over, popup: popup,
         })
         if self.secure.wants(conn)
@@ -990,6 +980,7 @@ impl Server
             self.tell_title(conn, c.surface)
         let n: i64 = grants.len()
         let id: u32 = c.surface
+        let stride: u32 = layout.stride
         print("prismd: surface {id} {width}x{height} role {role} stride {stride} buffers {n}, connection {conn} at {x},{y}\n")
         for grant in grants
             self.send(conn, ServerMessage.CreateBuffer(grant))
@@ -1011,6 +1002,46 @@ impl Server
                     self.staged.forget(buffer)
                     let _ = self.buffers.revoke(buffer)
                 None => pass
+
+    # Grant `count` buffers of `layout` to `peer`, each held in `slots` and
+    # its CreateBuffer added to `grants`. False, with the failure logged,
+    # when one could not be made; those granted stay in `slots`.
+    fn grant_set(self: @&Server, peer: u32, layout: @BufferLayout, count: i64,
+                 slots: @&BufferSlots, grants: @&Vec<CreateBuffer>) -> bool
+        let shape: Shape = Shape {
+            width: layout.width as i64,
+            height: layout.height as i64,
+            stride: (layout.stride / BYTES_PER_PIXEL) as i64,
+        }
+        for _ in 0..count
+            match self.buffers.grant(peer, layout)
+                Ok(granted) =>
+                    if not slots.add(granted.grant.buffer, granted.pixels, shape)
+                        let _ = self.buffers.revoke(granted.grant.buffer)
+                        print("prismd: a surface holds no more buffers\n")
+                        return false
+                    grants.push(granted.grant)
+                Err(e) =>
+                    let errno: i32 = e.errno().code()
+                    print("prismd: cannot {e.step()} the surface buffer (errno {errno})\n")
+                    return false
+        true
+
+    # The client gives back an idle buffer of one of its surfaces: prismd
+    # revokes it. One on screen, attached or not the client's is kept.
+    fn destroy_buffer(self: @&Server, conn: u32, buffer: u32)
+        for i in 0..self.held.len()
+            if self.held.get(i).conn != conn or not self.held.get(i).slots.owns(buffer)
+                continue
+            let held: *HeldSurface = self.held.get_ptr(i)
+            match held.slots.remove(buffer)
+                Ok(_) =>
+                    self.staged.forget(buffer)
+                    let _ = self.buffers.revoke(buffer)
+                    print("prismd: buffer {buffer} given back\n")
+                Err(_) => print("prismd: refused to take back buffer {buffer}: it is in use\n")
+            return
+        print("prismd: refused to take back buffer {buffer}: not the client's\n")
 
     # Take a surface off the screen and give its buffers back. The modals
     # over it close first, and the client is told each one is gone.
@@ -1153,15 +1184,22 @@ impl Server
             None =>
                 print("prismd: commit with nothing attached on surface {id}\n")
                 return
-        let first: bool = held.slots.sampled().is_none()
+        let before: Option<Shape> = held.slots.sampled_shape()
         let swap: Swap = match held.slots.commit()
             Ok(s) => s
             Err(_) => return
         let node: u64 = held.node
         let areas: Vec<Rect> = self.staged.take(buffer)
-        let _ = self.scene.set_pixels(node, swap.pixels)
+        let reshaped: bool = match before
+            Some(shape) => shape.stride != swap.shape.stride or shape.height != swap.shape.height
+            None => true
+        if reshaped
+            let _ = self.scene.set_buffer(node, swap.pixels, swap.shape.stride)
+            self.show_size(i)
+        else
+            let _ = self.scene.set_pixels(node, swap.pixels)
         var damaged: bool = false
-        if first
+        if reshaped
             damaged = self.scene.damage_surface(node)
         else
             damaged = self.scene.damage_surface_areas(node, areas[0..areas.len()])
@@ -1252,11 +1290,97 @@ impl Server
                 print("prismd: the display is {width}x{height}\n")
                 let mode: DisplayChanged = DisplayChanged.new(width as u32, height as u32)
                 let change: ServerMessage = resize_scene(@&self.scene, mode)
+                self.follow_screen()
                 self.send_wm(change)
                 self.pointer_x = int_clamp(self.pointer_x, 0, width - 1)
                 self.pointer_y = int_clamp(self.pointer_y, 0, height - 1)
                 self.redraw = true
             Err(e) => print("prismd: the display changed: {e.describe().as_view()}\n")
+
+    # The screen's size now.
+    fn screen(self: @Server) -> Size
+        Size.new(self.gop.width() as u32, self.gop.height() as u32)
+
+    # After a display change: each screen-sized surface the new size
+    # outgrows is granted a set of buffers that holds it, and each that
+    # fills the screen is configured to it. A pane gets its size from the
+    # WM's Place, which the DisplayChanged sent after this asks for.
+    fn follow_screen(self: @&Server)
+        let screen: Size = self.screen()
+        for i in 0..self.held.len()
+            let held: HeldSurface = self.held.get(i)
+            match held.fit
+                ScreenFit.Own => continue
+                ScreenFit.Room => pass
+                ScreenFit.Fill => pass
+            match outgrown(held.room, screen)
+                Some(size) => self.regrant(i, size)
+                None => pass
+            match held.fit
+                ScreenFit.Fill => self.fill_screen(i, screen)
+                ScreenFit.Room => pass
+                ScreenFit.Own => pass
+
+    # Grant surface `i` a new set of buffers of `size` beside its own; the
+    # client gives the old ones back. On a failure the surface keeps the
+    # buffers it has and what it grants is revoked.
+    fn regrant(self: @&Server, i: i64, size: Size)
+        let held: HeldSurface = self.held.get(i)
+        let peer: u32 = match self.conns.peer(held.conn)
+            Some(pid) => pid
+            None => return
+        let layout: BufferLayout = match layout_of(size)
+            Some(l) => l
+            None => return
+        var slots: BufferSlots = held.slots
+        var grants: Vec<CreateBuffer> = vec_new<CreateBuffer>()
+        if not self.grant_set(peer, @layout, held.buffers, @&slots, @&grants)
+            for grant in grants
+                let _ = slots.remove(grant.buffer)
+                let _ = self.buffers.revoke(grant.buffer)
+            return
+        let entry: *HeldSurface = self.held.get_ptr(i)
+        entry.slots = slots
+        entry.room = size
+        let n: i64 = grants.len()
+        print("prismd: surface {held.id} granted {n} buffers at {size.width}x{size.height}\n")
+        for grant in grants
+            self.send(held.conn, ServerMessage.CreateBuffer(grant))
+
+    # Cover the screen with surface `i`, as many pixels as its buffers
+    # hold, and configure it to that.
+    fn fill_screen(self: @&Server, i: i64, screen: Size)
+        let held: HeldSurface = self.held.get(i)
+        let want: Size = Size.new(
+            int_min(screen.width, held.room.width), int_min(screen.height, held.room.height))
+        let whole: Rect = Rect.full(screen.width, screen.height)
+        let place: Rect = centred_in(whole, want.width, want.height)
+        let _ = self.scene.set_position(held.node, place.x as i64, place.y as i64)
+        let entry: *HeldSurface = self.held.get_ptr(i)
+        entry.x = place.x as i64
+        entry.y = place.y as i64
+        entry.width = want.width as i64
+        entry.height = want.height as i64
+        self.show_size(i)
+        self.redraw = true
+        let serial: u32 = self.next_serial
+        self.next_serial += 1
+        print("prismd: surface {held.id} fills the screen at {want.width}x{want.height}\n")
+        self.send(held.conn, ServerMessage.Configure(Configure {
+            surface: held.id, width: want.width, height: want.height, scale: 1, serial: serial,
+        }))
+
+    # Show surface `i` at the size it was configured to, as much of it as
+    # the buffer on screen holds; a buffer committed later shows the rest.
+    fn show_size(self: @&Server, i: i64)
+        let held: HeldSurface = self.held.get(i)
+        let want: Size = Size.new(held.width as u32, held.height as u32)
+        match held.slots.sampled_shape()
+            Some(shape) =>
+                let shown: Size = shown_size(want, shape)
+                let _ = self.scene.set_size(held.node, shown.width as i64, shown.height as i64)
+            None =>
+                let _ = self.scene.set_size(held.node, held.width, held.height)
 
     # Queue `message` for each client with the WM authority.
     fn send_wm(self: @&Server, message: ServerMessage)
@@ -1529,6 +1653,16 @@ fn load_wallpaper() -> Picture
         Err(e) =>
             print("prismd: no wallpaper: {WALLPAPER_ART}: {e.describe().as_view()}\n")
             Picture.solid(0, 0, 0)
+
+# The layout of a buffer of `size`, or None for a size no buffer can be.
+fn layout_of(size: Size) -> Option<BufferLayout>
+    let stride: u32 = match stride_for(size.width)
+        Ok(st) => st
+        Err(_) => return None
+    let bytes: u64 = match buffer_size(size.width, size.height)
+        Ok(n) => n
+        Err(_) => return None
+    Some(BufferLayout { width: size.width, height: size.height, stride: stride, bytes: bytes })
 
 # The scene's number for a wire role.
 fn scene_role(role: Role) -> u32
