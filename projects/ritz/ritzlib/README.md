@@ -100,7 +100,7 @@ pub fn main() -> i32
 | `endian.ritz` | `ritzlib.endian` | big- and little-endian integers in a byte span |
 | `errno.ritz` | `ritzlib.errno` | `Errno`, a typed kernel error code |
 | `fd.ritz` | `ritzlib.fd` | Fd, an owned file descriptor with Result methods; pipe() |
-| `file_mapping.ritz` | `ritzlib.file_mapping` | mmap_read and mmap_shared: a file's bytes mapped |
+| `file_mapping.ritz` | `ritzlib.file_mapping` | a file's bytes as a MappedFile, unmapped on drop |
 | `float.ritz` | `ritzlib.float` | f64 to and from decimal text, exactly |
 | `fmt.ritz` | `ritzlib.fmt` | formatting and printing: the one import |
 | `fmt/digits.ritz` | `ritzlib.fmt.digits` | the one integer-to-text digit routine |
@@ -142,7 +142,7 @@ pub fn main() -> i32
 | `keyflags.ritz` | `ritzlib.keyflags` | The kitty keyboard protocol's flags and key transitions |
 | `literal_search.ritz` | `ritzlib.literal_search` | LiteralSearch: a compiled byte substring search |
 | `ls.ritz` | `ritzlib.ls` | a POSIX-style `ls`: listing and formatting |
-| `mapping.ritz` | `ritzlib.mapping` | mmap_anon, mmap_anon_shared and munmap: anonymous mappings |
+| `mapping.ritz` | `ritzlib.mapping` | mapped memory as a MappedMemory, unmapped on drop |
 | `math/bits.ritz` | `ritzlib.math.bits` | IEEE-754 float bit primitives and 2^n scaling |
 | `math/exp.ritz` | `ritzlib.math.exp` | exponential and logarithm family for f64 |
 | `math/f32.ritz` | `ritzlib.math.f32` | f32 rounding, min, max and clamp for layout math |

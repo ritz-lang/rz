@@ -1,13 +1,12 @@
-# Tests for ritzlib.mapping: anonymous mmap as Result<Span<u8>, Errno>,
-# the typed layer over sys_mmap's -errno-in-a-pointer return.
+# Tests for ritzlib.mapping: anonymous memory as an owning MappedMemory, the typed
+# layer over sys_mmap's -errno-in-a-pointer return.
 
 import ritzlib.mapping
 import ritzlib.span
 import ritzlib.errno
 import ritzlib.result
 import ritzlib.fd
-import ritzlib.fs { read_file, unlink, write_file }
-import ritzlib.hex { hex_push_u64 }
+import ritzlib.fs { unlink, write_file }
 import ritzlib.string
 import ritzlib.strview { StrView }
 import ritzlib.testlib
@@ -16,13 +15,13 @@ import ritzlib.testlib
 fn test_mmap_anon_is_zeroed_and_writable() -> i32
     match mmap_anon(8192)
         Ok(m) =>
-            var s: Span<u8> = m
+            var s: Span<u8> = m.bytes()
             assert s.len == 8192
+            assert m.len() == 8192
             assert s.get(0) == 0
             assert s.get(8191) == 0
             s.fill(0x5A)
-            assert s.get(4096) == 0x5A
-            assert munmap(s).is_ok()
+            assert m.bytes().get(4096) == 0x5A
         Err(e) =>
             return 1
     0
@@ -48,23 +47,6 @@ fn test_mmap_anon_negative_length_is_err() -> i32
     0
 
 [[test]]
-fn test_munmap_unaligned_is_inval() -> i32
-    match mmap_anon(4096)
-        Ok(m) =>
-            var s: Span<u8> = m
-            # munmap(2) needs a page-aligned address: one byte in is EINVAL.
-            let bad: Span<u8> = s.from(1)
-            match munmap(bad)
-                Ok(u) =>
-                    return 2
-                Err(e) =>
-                    assert e.code() == 22
-            assert munmap(s).is_ok()
-        Err(e) =>
-            return 1
-    0
-
-[[test]]
 fn test_mmap_anon_kernel_error_is_decoded() -> i32
     # 2^62 bytes exceeds any user address space: the kernel returns -ENOMEM
     # in the pointer, which must come back as Err(NoMem), not Ok of a
@@ -74,6 +56,71 @@ fn test_mmap_anon_kernel_error_is_decoded() -> i32
             return 1
         Err(e) =>
             assert e.code() == 12
+    0
+
+[[test]]
+fn test_release_gives_back_only_whole_pages() -> i32
+    match mmap_anon(3 * 4096)
+        Ok(m) =>
+            var s: Span<u8> = m.bytes()
+            s.fill(7)
+            # Bytes [100, 2 * 4096 + 100) hold one whole page: the second.
+            assert m.release(100, 2 * 4096 + 100).is_ok()
+            assert s[4095] == 7, "the first page is only partly inside"
+            assert s[4096] == 0, "an anonymous page given back reads zero"
+            assert s[2 * 4096 - 1] == 0, "the whole second page went"
+            assert s[2 * 4096] == 7, "the third page is only partly inside"
+        Err(_) =>
+            assert false, "mmap_anon of three pages"
+    0
+
+[[test]]
+fn test_release_clamps_to_the_mapping_and_counts_its_last_page_whole() -> i32
+    match mmap_anon(4096 + 10)
+        Ok(m) =>
+            var s: Span<u8> = m.bytes()
+            s.fill(7)
+            assert m.release(0 - 5, 4096 + 999).is_ok(), "a range past both ends"
+            assert s[0] == 0, "the first page went"
+            assert s[4096 + 9] == 0, "the short last page went"
+            assert m.release(10, 10).is_ok(), "an empty range"
+            assert m.release(20, 10).is_ok(), "a backwards range"
+        Err(_) =>
+            assert false, "mmap_anon of a page and a bit"
+    0
+
+[[test]]
+fn test_of_file_maps_as_access_says_and_reports_errors() -> i32
+    let path: String = sandbox_path("mapping", "of_file")
+    assert write_file(path.as_view(), "of_file bytes").is_ok()
+    var file: Fd = match fd_open(path.as_view(), O_RDONLY, 0)
+        Ok(f) => f
+        Err(_) =>
+            assert unlink(path.as_view()).is_ok()
+            assert false, "open the scratch file"
+            unreachable("the assert stops the test")
+    assert unlink(path.as_view()).is_ok()
+    match MappedMemory.of_file(file.raw(), 13, FileAccess.ReadPrivate)
+        Ok(m) =>
+            assert m.bytes()[0] == 'o', "the file's first byte"
+        Err(_) =>
+            assert false, "a read-only fd maps private"
+    match MappedMemory.of_file(file.raw(), 0, FileAccess.ReadPrivate)
+        Ok(_) =>
+            assert false, "a length of 0"
+        Err(e) =>
+            assert e.code() == 22
+    match MappedMemory.of_file(file.raw(), 13, FileAccess.ReadWriteShared)
+        Ok(_) =>
+            assert false, "a read-only fd can't map shared read-write"
+        Err(e) =>
+            assert e.code() == 13
+    assert file.close().is_ok()
+    match MappedMemory.of_file(file.raw(), 13, FileAccess.ReadPrivate)
+        Ok(_) =>
+            assert false, "a closed fd"
+        Err(e) =>
+            assert e.code() == 9
     0
 
 # The child's store goes through this, so no value has to be captured: a
@@ -88,14 +135,13 @@ fn write_through_shared_cell() -> i32
 fn test_mmap_anon_shared_reaches_the_child() -> i32
     match mmap_anon_shared(4096)
         Ok(m) =>
-            g_shared_cell = m.ptr as *u64
+            g_shared_cell = m.bytes().ptr as *u64
             *g_shared_cell = 7
             match capture(write_through_shared_cell)
                 Ok(_) =>
                     assert *g_shared_cell == 42, "the child's store is in the parent's mapping"
                 Err(_) =>
                     assert false, "capture starts a child"
-            assert munmap(m).is_ok()
         Err(e) =>
             return 1
     0
@@ -109,74 +155,38 @@ fn test_mmap_anon_shared_zero_length_is_inval() -> i32
             assert e.code() == 22
     0
 
-# SharedMapping: the owning form of mmap_anon_shared.
-
-[[test]]
-fn test_shared_mapping_lends_zeroed_bytes() -> i32
-    match map_anon_shared(8192)
-        Ok(m) =>
-            var s: Span<u8> = m.bytes()
-            assert s.len == 8192
-            assert s.get(0) == 0
-            assert s.get(8191) == 0
-            s.fill(0x5A)
-            assert m.bytes().get(4096) == 0x5A, "bytes() lends the same mapping each time"
-        Err(e) =>
-            return 1
-    0
-
-[[test]]
-fn test_shared_mapping_reaches_the_child() -> i32
-    match map_anon_shared(4096)
-        Ok(m) =>
-            g_shared_cell = m.bytes().ptr as *u64
-            *g_shared_cell = 7
-            match capture(write_through_shared_cell)
-                Ok(_) =>
-                    assert *g_shared_cell == 42, "the child's store is in the parent's mapping"
-                Err(_) =>
-                    assert false, "capture starts a child"
-        Err(e) =>
-            return 1
-    0
-
-[[test]]
-fn test_shared_mapping_zero_length_is_inval() -> i32
-    match map_anon_shared(0)
-        Ok(m) =>
-            return 1
-        Err(e) =>
-            assert e.code() == 22
-    0
-
-# Whether this process still has the one-page shared mapping at `addr`: a
-# line of /proc/self/maps for exactly that page, shared ("s"). Reading the
-# file allocates, and a private mapping may reuse the freed address, which
-# is why the range and the flag are both checked.
+# The address of a mapping that was dropped when this returned.
 [[test_helper]]
-fn mapped_at(addr: i64) -> bool
-    var line: String = string_new()
-    hex_push_u64(@&line, addr as u64, 1)
-    line.push_str("-")
-    hex_push_u64(@&line, (addr + 4096) as u64, 1)
-    line.push_str(" rw-s")
-    let maps: String = match read_file("/proc/self/maps")
-        Ok(m) => m
-        Err(_) => unreachable("a Linux process can read its own /proc/self/maps")
-    maps.as_view().contains(line.as_view())
-
-# Where a SharedMapping was, once it has been dropped.
-[[test_helper]]
-fn shared_mapping_scope() -> i64
-    let m: SharedMapping = match map_anon_shared(4096)
-        Ok(sm) => sm
-        Err(_) => unreachable("one page maps")
-    let addr: i64 = m.bytes().ptr as i64
-    assert mapped_at(addr), "mapped while the SharedMapping lives"
-    addr
+fn address_of_a_dropped_mapping() -> i64
+    match mmap_anon(3 * 4096)
+        Ok(m) =>
+            let addr: i64 = m.bytes().ptr as i64
+            assert is_mapped(addr, 3 * 4096), "mapped while the MappedMemory lives"
+            addr
+        Err(_) =>
+            assert false, "map"
+            0
 
 [[test]]
-fn test_shared_mapping_drop_unmaps() -> i32
-    let addr: i64 = shared_mapping_scope()
-    assert not mapped_at(addr), "dropping the SharedMapping unmaps it"
+fn test_mapping_is_unmapped_on_drop() -> i32
+    let addr: i64 = address_of_a_dropped_mapping()
+    assert not is_mapped(addr, 4096), "the first page is gone"
+    assert not is_mapped(addr + 2 * 4096, 4096), "the last page is gone"
+    0
+
+# The address of a shared mapping that was dropped when this returned.
+[[test_helper]]
+fn address_of_a_dropped_shared_mapping() -> i64
+    match mmap_anon_shared(4096)
+        Ok(m) =>
+            let addr: i64 = m.bytes().ptr as i64
+            assert is_mapped(addr, 4096), "mapped while the MappedMemory lives"
+            addr
+        Err(_) =>
+            assert false, "map"
+            0
+
+[[test]]
+fn test_shared_mapping_is_unmapped_on_drop() -> i32
+    assert not is_mapped(address_of_a_dropped_shared_mapping(), 4096)
     0

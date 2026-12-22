@@ -8,6 +8,7 @@ import ritzlib.gvec
 import ritzlib.span
 import ritzlib.strview
 import ritzlib.string
+import ritzlib.option { Option }
 
 import tokens
 import utils
@@ -28,33 +29,16 @@ fn cg_init(cg: *CodeGen, out: *Vec<u8>, defs: *TokenDefs, grammar: *Grammar)
     cg.defs = defs
     cg.grammar = grammar
 
-# Views of the grammar's names and types
-fn rule_name(rule: *GrammarRule) -> StrView
-    StrView { ptr: rule.name, len: rule.name_len as i64 }
-
-fn rule_type(rule: *GrammarRule) -> StrView
-    StrView { ptr: rule.return_type, len: rule.return_type_len as i64 }
-
-fn sym_name(sym: *GrammarSymbol) -> StrView
-    StrView { ptr: sym.name, len: sym.name_len as i64 }
-
-fn def_name(def: *TokenDef) -> StrView
-    StrView { ptr: def.name, len: def.name_len as i64 }
-
-# Look up a rule by name and return its full return type string (e.g., "*Param", "i32")
-fn lookup_rule_type(g: *Grammar, name: StrView) -> StrView
-    var i: i32 = 0
-    while i < g.rule_count
-        let rule: *GrammarRule = @g.rules[i]
-        if rule_name(rule).eq(name)
-            # Found the rule - return its return type as-is
-            if rule.return_type_len > 0
-                return rule_type(rule)
-            # No return type - default to void/i32
-            return "i32"
-        i += 1
-    # Rule not found - return generic type
-    "i32"
+# The return type of the rule named `name`; None when there is no such rule
+# or it declares none.
+fn referenced_type(g: *Grammar, name: StrView) -> Option<StrView>
+    for i in 0..g.rules.len
+        let rule: @GrammarRule = @g.rules[i]
+        if rule.name.eq(name)
+            if rule.return_type.is_empty()
+                return None
+            return Some(rule.return_type.as_view())
+    None
 
 fn cg_indent(cg: *CodeGen)
     var i: i32 = 0
@@ -74,59 +58,13 @@ fn cg_nl(cg: *CodeGen)
     cg.out.push('\n')
 
 # n in decimal; digits from ritzlib.fmt.
-fn cg_emit_int(cg: *CodeGen, n: i32)
-    let digits: String = string_from_i64(n as i64)
+fn cg_emit_int(cg: *CodeGen, n: i64)
+    let digits: String = string_from_i64(n)
     cg_emit(cg, digits.as_view())
 
 # =============================================================================
 # Helper functions
 # =============================================================================
-
-# Find a rule by name
-fn find_rule(grammar: *Grammar, name: *u8, len: i32) -> *GrammarRule
-    var i: i32 = 0
-    while i < grammar.rule_count
-        let rule: *GrammarRule = @grammar.rules[i]
-        if rule.name_len == len
-            var is_match: i32 = 1
-            var j: i32 = 0
-            while j < len
-                if *(rule.name + j) != *(name + j)
-                    is_match = 0
-                    break
-                j += 1
-            if is_match != 0
-                return rule
-        i += 1
-    return null
-
-# Get token ID by name
-fn get_token_id(defs: *TokenDefs, name: *u8, len: i32) -> i32
-    var i: i32 = 0
-    while i < defs.count
-        let def: *TokenDef = @defs.defs[i]
-        if def.name_len == len
-            var is_match: i32 = 1
-            var j: i32 = 0
-            while j < len
-                if *(def.name + j) != *(name + j)
-                    is_match = 0
-                    break
-                j += 1
-            if is_match != 0
-                return def.token_id
-        i += 1
-    # Check built-in tokens
-    let v = StrView { ptr: name, len: len as i64 }
-    if v.eq("INDENT")
-        return TOK_INDENT
-    if v.eq("DEDENT")
-        return TOK_DEDENT
-    if v.eq("NEWLINE")
-        return TOK_NEWLINE
-    if v.eq("EOF")
-        return TOK_EOF
-    return -1
 
 # NOTE: is_terminal_name is now in utils.ritz
 
@@ -213,56 +151,41 @@ fn emit_parser_header(cg: *CodeGen)
 # Rule parser generation
 # =============================================================================
 
-# Check if a rule has a return type (AST mode)
-fn rule_has_return_type(rule: *GrammarRule) -> i32
-    if rule.return_type != null and rule.return_type_len > 0
-        return 1
-    return 0
+# True when the rule declares a return type, so its parser builds an AST.
+fn rule_has_return_type(rule: @GrammarRule) -> bool
+    not rule.return_type.is_empty()
 
-# Check if a return type is a pointer type (starts with '*')
-fn is_pointer_type(return_type: *u8, len: i32) -> i32
-    if len > 0 and *return_type == '*'  # '*'
-        return 1
-    return 0
+fn is_pointer_type(return_type: StrView) -> bool
+    return_type.starts_with("*")
 
-# Check if a return type is a primitive type (i32, i64, u8, u64, bool)
-fn is_primitive_type(return_type: *u8, len: i32) -> i32
-    if len == 3 and *return_type == 105  # 'i32'
-        if *(return_type + 1) == 51 and *(return_type + 2) == 50
-            return 1
-    if len == 3 and *return_type == 105  # 'i64'
-        if *(return_type + 1) == 54 and *(return_type + 2) == 52
-            return 1
-    if len == 2 and *return_type == 117  # 'u8'
-        if *(return_type + 1) == 56
-            return 1
-    if len == 3 and *return_type == 117  # 'u64'
-        if *(return_type + 1) == 54 and *(return_type + 2) == 52
-            return 1
-    if len == 4 and *return_type == 'b'  # 'bool'
-        if *(return_type + 1) == 111 and *(return_type + 2) == 111 and *(return_type + 3) == 108
-            return 1
-    return 0
+fn is_primitive_type(return_type: StrView) -> bool
+    match return_type
+        "i32" => true
+        "i64" => true
+        "u8" => true
+        "u64" => true
+        "bool" => true
+        _ => false
 
 # Emit semantic action with $N substitution
 # $N -> result_N (the captured value for symbol N)
 # $N.field -> result_N.field (token field access)
-fn emit_action_with_substitutions(cg: *CodeGen, action: *u8, action_len: i32)
-    var i: i32 = 0
-    while i < action_len
-        let c: u8 = *(action + i)
+fn emit_action_with_substitutions(cg: *CodeGen, action: StrView)
+    var i: i64 = 0
+    while i < action.len
+        let c: u8 = action.get(i)
         if c == 36  # '$'
             # Parse number after $
             i += 1
-            if i < action_len
-                let digit: u8 = *(action + i)
+            if i < action.len
+                let digit: u8 = action.get(i)
                 if digit >= '0' and digit <= '9'  # '0'-'9'
                     # Collect all digits
-                    var num: i32 = 0
-                    while i < action_len
-                        let d: u8 = *(action + i)
+                    var num: i64 = 0
+                    while i < action.len
+                        let d: u8 = action.get(i)
                         if d >= '0' and d <= '9'
-                            num = num * 10 + (d as i32 - 48)
+                            num = num * 10 + (d - '0') as i64
                             i += 1
                         else
                             break
@@ -280,22 +203,22 @@ fn emit_action_with_substitutions(cg: *CodeGen, action: *u8, action_len: i32)
 
 # Emit semantic action with $N substitution for non-AST rules
 # $N -> result_aN_M (includes alternative index to avoid name clashes)
-fn emit_action_with_substitutions_alt(cg: *CodeGen, action: *u8, action_len: i32, alt_num: i32)
-    var i: i32 = 0
-    while i < action_len
-        let c: u8 = *(action + i)
+fn emit_action_with_substitutions_alt(cg: *CodeGen, action: StrView, alt_num: i64)
+    var i: i64 = 0
+    while i < action.len
+        let c: u8 = action.get(i)
         if c == 36  # '$'
             # Parse number after $
             i += 1
-            if i < action_len
-                let digit: u8 = *(action + i)
+            if i < action.len
+                let digit: u8 = action.get(i)
                 if digit >= '0' and digit <= '9'  # '0'-'9'
                     # Collect all digits
-                    var num: i32 = 0
-                    while i < action_len
-                        let d: u8 = *(action + i)
+                    var num: i64 = 0
+                    while i < action.len
+                        let d: u8 = action.get(i)
                         if d >= '0' and d <= '9'
-                            num = num * 10 + (d as i32 - 48)
+                            num = num * 10 + (d - '0') as i64
                             i += 1
                         else
                             break
@@ -313,13 +236,68 @@ fn emit_action_with_substitutions_alt(cg: *CodeGen, action: *u8, action_len: i32
             cg.out.push(c)
             i += 1
 
+# The type of the result a nonterminal `sym` in `rule` captures: the
+# referenced rule's return type, or `rule`'s own when it declares none.
+fn result_type(cg: *CodeGen, rule: @GrammarRule, sym: @GrammarSymbol) -> StrView
+    referenced_type(cg.grammar, sym.name.as_view()).unwrap_or(rule.return_type.as_view())
+
+# The first, required match of a `sym+`. On failure it backtracks when
+# `more_alts`, else fails the rule; `nested` guards it on the earlier symbols.
+fn emit_plus_first(cg: *CodeGen, sym: @GrammarSymbol, nested: bool, more_alts: bool)
+    if nested
+        cg_emit_line(cg, "if p.error == 0")
+        cg.indent_level = cg.indent_level + 1
+    cg_indent(cg)
+    if is_terminal_name(sym.name.as_view())
+        cg_emit(cg, "if p_expect(p, TOK_")
+        cg_emit(cg, sym.name.as_view())
+        cg_emit(cg, ") == 0")
+    else
+        cg_emit(cg, "if parse_")
+        cg_emit(cg, sym.name.as_view())
+        cg_emit(cg, "(p) == 0")
+    cg_nl(cg)
+    cg.indent_level = cg.indent_level + 1
+    if more_alts
+        cg_emit_line(cg, "p.pos = start_pos")
+    else
+        cg_emit_line(cg, "p.error = 1")
+    cg.indent_level = cg.indent_level - 1
+    if nested
+        cg.indent_level = cg.indent_level - 1
+
+# The loop that takes every further match of `sym`. With `clear_error`, a rule
+# call that fails to match one more does not leave the error set.
+fn emit_repeat_loop(cg: *CodeGen, sym: @GrammarSymbol, clear_error: bool)
+    cg_emit_line(cg, "if p.error == 0")
+    cg.indent_level = cg.indent_level + 1
+    cg_emit_line(cg, "while 1 == 1")
+    cg.indent_level = cg.indent_level + 1
+    cg_indent(cg)
+    if is_terminal_name(sym.name.as_view())
+        cg_emit(cg, "if p_expect(p, TOK_")
+        cg_emit(cg, sym.name.as_view())
+        cg_emit(cg, ") == 0")
+        cg_nl(cg)
+        cg.indent_level = cg.indent_level + 1
+    else
+        cg_emit(cg, "if parse_")
+        cg_emit(cg, sym.name.as_view())
+        cg_emit(cg, "(p) == 0")
+        cg_nl(cg)
+        cg.indent_level = cg.indent_level + 1
+        if clear_error
+            cg_emit_line(cg, "p.error = 0")
+    cg_emit_line(cg, "break")
+    cg.indent_level = cg.indent_level - 3
+
 # Emit AST-building rule parser (when rule has return type)
-fn emit_rule_parser_ast(cg: *CodeGen, rule: *GrammarRule)
+fn emit_rule_parser_ast(cg: *CodeGen, rule: @GrammarRule)
     cg_indent(cg)
     cg_emit(cg, "fn parse_")
-    cg_emit(cg, rule_name(rule))
+    cg_emit(cg, rule.name.as_view())
     cg_emit(cg, "(p: *Parser) -> ")
-    cg_emit(cg, rule_type(rule))
+    cg_emit(cg, rule.return_type.as_view())
     cg_nl(cg)
     cg.indent_level = cg.indent_level + 1
 
@@ -328,9 +306,9 @@ fn emit_rule_parser_ast(cg: *CodeGen, rule: *GrammarRule)
     cg_nl(cg)
 
     # Try each alternative
-    var alt_idx: i32 = 0
-    while alt_idx < rule.alt_count
-        let alt: *GrammarAlt = @rule.alts[alt_idx]
+    var alt_idx: i64 = 0
+    while alt_idx < rule.alts.len
+        let alt: @GrammarAlt = @rule.alts[alt_idx]
 
         if alt_idx > 0
             cg_emit_line(cg, "# Try next alternative")
@@ -344,52 +322,44 @@ fn emit_rule_parser_ast(cg: *CodeGen, rule: *GrammarRule)
         cg_nl(cg)
 
         # Declare result variables for each symbol
-        var sym_idx: i32 = 0
-        while sym_idx < alt.symbol_count
-            let sym: *GrammarSymbol = @alt.symbols[sym_idx]
+        var sym_idx: i64 = 0
+        while sym_idx < alt.symbols.len
+            let sym: @GrammarSymbol = @alt.symbols[sym_idx]
 
-            if sym.kind == SYM_TERMINAL
-                # Terminals capture the token
-                cg_indent(cg)
-                cg_emit(cg, "var result_")
-                cg_emit_int(cg, sym_idx + 1)
-                cg_emit(cg, ": Token")
-                cg_nl(cg)
-
-            else if sym.kind == SYM_NONTERMINAL
-                # Non-terminals - look up actual return type from grammar
-                let ref_rule: *GrammarRule = find_rule(cg.grammar, sym.name, sym.name_len)
-                cg_indent(cg)
-                cg_emit(cg, "var result_")
-                cg_emit_int(cg, sym_idx + 1)
-                cg_emit(cg, ": ")
-                if ref_rule != null and rule_has_return_type(ref_rule) != 0
-                    cg_emit(cg, rule_type(ref_rule))
-                else
-                    cg_emit(cg, rule_type(rule))
-                cg_nl(cg)
-
-            else if sym.kind == SYM_OPTIONAL
-                # Optional symbols - look up return type of referenced rule
-                let ref_rule: *GrammarRule = find_rule(cg.grammar, sym.name, sym.name_len)
-                if is_terminal_name(sym.name, sym.name_len) != 0
-                    # Optional terminal - store as Token
+            match sym.kind
+                Terminal =>
+                    # Terminals capture the token
                     cg_indent(cg)
                     cg_emit(cg, "var result_")
                     cg_emit_int(cg, sym_idx + 1)
                     cg_emit(cg, ": Token")
                     cg_nl(cg)
-                else
-                    # Optional non-terminal
+                Nonterminal =>
+                    # Non-terminals - look up actual return type from grammar
                     cg_indent(cg)
                     cg_emit(cg, "var result_")
                     cg_emit_int(cg, sym_idx + 1)
                     cg_emit(cg, ": ")
-                    if ref_rule != null and rule_has_return_type(ref_rule) != 0
-                        cg_emit(cg, rule_type(ref_rule))
-                    else
-                        cg_emit(cg, rule_type(rule))
+                    cg_emit(cg, result_type(cg, rule, sym))
                     cg_nl(cg)
+                Optional =>
+                    # Optional symbols - look up return type of referenced rule
+                    if is_terminal_name(sym.name.as_view())
+                        # Optional terminal - store as Token
+                        cg_indent(cg)
+                        cg_emit(cg, "var result_")
+                        cg_emit_int(cg, sym_idx + 1)
+                        cg_emit(cg, ": Token")
+                        cg_nl(cg)
+                    else
+                        # Optional non-terminal
+                        cg_indent(cg)
+                        cg_emit(cg, "var result_")
+                        cg_emit_int(cg, sym_idx + 1)
+                        cg_emit(cg, ": ")
+                        cg_emit(cg, result_type(cg, rule, sym))
+                        cg_nl(cg)
+                _ => pass
 
             sym_idx += 1
 
@@ -398,193 +368,138 @@ fn emit_rule_parser_ast(cg: *CodeGen, rule: *GrammarRule)
         # Generate code for each symbol in the alternative
         sym_idx = 0
         var first_sym: i32 = 1
-        while sym_idx < alt.symbol_count
-            let sym: *GrammarSymbol = @alt.symbols[sym_idx]
+        while sym_idx < alt.symbols.len
+            let sym: @GrammarSymbol = @alt.symbols[sym_idx]
 
-            if sym.kind == SYM_TERMINAL
-                if first_sym == 0
-                    cg_emit_line(cg, "if p.error == 0")
-                    cg.indent_level = cg.indent_level + 1
+            match sym.kind
+                Terminal =>
+                    if first_sym == 0
+                        cg_emit_line(cg, "if p.error == 0")
+                        cg.indent_level = cg.indent_level + 1
 
-                # Save current token before consuming
-                cg_indent(cg)
-                cg_emit(cg, "result_")
-                cg_emit_int(cg, sym_idx + 1)
-                cg_emit(cg, " = p_current_token(p)")
-                cg_nl(cg)
-
-                cg_indent(cg)
-                cg_emit(cg, "if p_expect(p, TOK_")
-                cg_emit(cg, sym_name(sym))
-                cg_emit(cg, ") == 0")
-                cg_nl(cg)
-                cg.indent_level = cg.indent_level + 1
-                # Always set error when terminal fails - prevents fallthrough
-                cg_emit_line(cg, "p.error = 1")
-                if alt_idx < rule.alt_count - 1
-                    # For non-final alternatives, also reset pos for backtracking
-                    cg_emit_line(cg, "p.pos = start_pos")
-                cg.indent_level = cg.indent_level - 1
-                if first_sym == 0
-                    cg.indent_level = cg.indent_level - 1
-
-            else if sym.kind == SYM_NONTERMINAL
-                if first_sym == 0
-                    cg_emit_line(cg, "if p.error == 0")
-                    cg.indent_level = cg.indent_level + 1
-
-                cg_indent(cg)
-                cg_emit(cg, "result_")
-                cg_emit_int(cg, sym_idx + 1)
-                cg_emit(cg, " = parse_")
-                cg_emit(cg, sym_name(sym))
-                cg_emit(cg, "(p)")
-                cg_nl(cg)
-
-                # Check if parse set error (not the return value - NULL can be valid)
-                # For non-final alternatives, reset position for backtracking
-                if alt_idx < rule.alt_count - 1
-                    cg_indent(cg)
-                    cg_emit(cg, "if p.error != 0")
-                    cg_nl(cg)
-                    cg.indent_level = cg.indent_level + 1
-                    cg_emit_line(cg, "p.pos = start_pos")
-                    cg.indent_level = cg.indent_level - 1
-                # For final alternative, callee already set error if it failed
-                if first_sym == 0
-                    cg.indent_level = cg.indent_level - 1
-
-            else if sym.kind == SYM_OPTIONAL
-                # Optional symbols - try to parse but don't fail if missing
-                # Initialize result to null/0 first (since it may not be assigned if error)
-                cg_indent(cg)
-                cg_emit(cg, "result_")
-                cg_emit_int(cg, sym_idx + 1)
-                if is_terminal_name(sym.name, sym.name_len) != 0
-                    cg_emit(cg, ".kind = 0")  # Initialize token kind to 0
-                else
-                    cg_emit(cg, " = 0 as ")
-                    cg_emit(cg, lookup_rule_type(cg.grammar, sym_name(sym)))
-                cg_nl(cg)
-
-                if first_sym == 0
-                    cg_emit_line(cg, "if p.error == 0")
-                    cg.indent_level = cg.indent_level + 1
-
-                if is_terminal_name(sym.name, sym.name_len) != 0
-                    # Terminal - save token if matched
+                    # Save current token before consuming
                     cg_indent(cg)
                     cg_emit(cg, "result_")
                     cg_emit_int(cg, sym_idx + 1)
                     cg_emit(cg, " = p_current_token(p)")
                     cg_nl(cg)
+
                     cg_indent(cg)
-                    cg_emit(cg, "p_expect(p, TOK_")
-                    cg_emit(cg, sym_name(sym))
-                    cg_emit(cg, ")  # optional")
+                    cg_emit(cg, "if p_expect(p, TOK_")
+                    cg_emit(cg, sym.name.as_view())
+                    cg_emit(cg, ") == 0")
                     cg_nl(cg)
-                else
-                    # Non-terminal - call parser and store result (may be null)
+                    cg.indent_level = cg.indent_level + 1
+                    # Always set error when terminal fails - prevents fallthrough
+                    cg_emit_line(cg, "p.error = 1")
+                    if alt_idx < rule.alts.len - 1
+                        # For non-final alternatives, also reset pos for backtracking
+                        cg_emit_line(cg, "p.pos = start_pos")
+                    cg.indent_level = cg.indent_level - 1
+                    if first_sym == 0
+                        cg.indent_level = cg.indent_level - 1
+                Nonterminal =>
+                    if first_sym == 0
+                        cg_emit_line(cg, "if p.error == 0")
+                        cg.indent_level = cg.indent_level + 1
+
                     cg_indent(cg)
                     cg_emit(cg, "result_")
                     cg_emit_int(cg, sym_idx + 1)
                     cg_emit(cg, " = parse_")
-                    cg_emit(cg, sym_name(sym))
-                    cg_emit(cg, "(p)  # optional")
+                    cg_emit(cg, sym.name.as_view())
+                    cg_emit(cg, "(p)")
                     cg_nl(cg)
-                    # Reset error if optional parse failed
-                    cg_emit_line(cg, "p.error = 0")
 
-                if first_sym == 0
-                    cg.indent_level = cg.indent_level - 1
+                    # Check if parse set error (not the return value - NULL can be valid)
+                    # For non-final alternatives, reset position for backtracking
+                    if alt_idx < rule.alts.len - 1
+                        cg_indent(cg)
+                        cg_emit(cg, "if p.error != 0")
+                        cg_nl(cg)
+                        cg.indent_level = cg.indent_level + 1
+                        cg_emit_line(cg, "p.pos = start_pos")
+                        cg.indent_level = cg.indent_level - 1
+                    # For final alternative, callee already set error if it failed
+                    if first_sym == 0
+                        cg.indent_level = cg.indent_level - 1
+                Optional =>
+                    # Optional symbols - try to parse but don't fail if missing
+                    # Initialize result to null/0 first (since it may not be assigned if error)
+                    cg_indent(cg)
+                    cg_emit(cg, "result_")
+                    cg_emit_int(cg, sym_idx + 1)
+                    if is_terminal_name(sym.name.as_view())
+                        cg_emit(cg, ".kind = 0")  # Initialize token kind to 0
+                    else
+                        cg_emit(cg, " = 0 as ")
+                        let named: StrView = sym.name.as_view()
+                        let ty: StrView = referenced_type(cg.grammar, named).unwrap_or("i32")
+                        cg_emit(cg, ty)
+                    cg_nl(cg)
 
-            else if sym.kind == SYM_STAR or sym.kind == SYM_PLUS
-                # Handle quantified symbols (zero-or-more, one-or-more)
-                if sym.kind == SYM_PLUS
-                    # At least one required - parse first occurrence
                     if first_sym == 0
                         cg_emit_line(cg, "if p.error == 0")
                         cg.indent_level = cg.indent_level + 1
-                    if is_terminal_name(sym.name, sym.name_len) != 0
+
+                    if is_terminal_name(sym.name.as_view())
+                        # Terminal - save token if matched
                         cg_indent(cg)
-                        cg_emit(cg, "if p_expect(p, TOK_")
-                        cg_emit(cg, sym_name(sym))
-                        cg_emit(cg, ") == 0")
+                        cg_emit(cg, "result_")
+                        cg_emit_int(cg, sym_idx + 1)
+                        cg_emit(cg, " = p_current_token(p)")
                         cg_nl(cg)
-                        cg.indent_level = cg.indent_level + 1
-                        if alt_idx < rule.alt_count - 1
-                            cg_emit_line(cg, "p.pos = start_pos")
-                        else
-                            cg_emit_line(cg, "p.error = 1")
-                        cg.indent_level = cg.indent_level - 1
+                        cg_indent(cg)
+                        cg_emit(cg, "p_expect(p, TOK_")
+                        cg_emit(cg, sym.name.as_view())
+                        cg_emit(cg, ")  # optional")
+                        cg_nl(cg)
                     else
+                        # Non-terminal - call parser and store result (may be null)
                         cg_indent(cg)
-                        cg_emit(cg, "if parse_")
-                        cg_emit(cg, sym_name(sym))
-                        cg_emit(cg, "(p) == 0")
+                        cg_emit(cg, "result_")
+                        cg_emit_int(cg, sym_idx + 1)
+                        cg_emit(cg, " = parse_")
+                        cg_emit(cg, sym.name.as_view())
+                        cg_emit(cg, "(p)  # optional")
                         cg_nl(cg)
-                        cg.indent_level = cg.indent_level + 1
-                        if alt_idx < rule.alt_count - 1
-                            cg_emit_line(cg, "p.pos = start_pos")
-                        else
-                            cg_emit_line(cg, "p.error = 1")
-                        cg.indent_level = cg.indent_level - 1
+                        # Reset error if optional parse failed
+                        cg_emit_line(cg, "p.error = 0")
+
                     if first_sym == 0
                         cg.indent_level = cg.indent_level - 1
-
-                # Zero or more (after first for PLUS) - generate while loop
-                cg_emit_line(cg, "if p.error == 0")
-                cg.indent_level = cg.indent_level + 1
-                cg_emit_line(cg, "while 1 == 1")
-                cg.indent_level = cg.indent_level + 1
-                if is_terminal_name(sym.name, sym.name_len) != 0
-                    cg_indent(cg)
-                    cg_emit(cg, "if p_expect(p, TOK_")
-                    cg_emit(cg, sym_name(sym))
-                    cg_emit(cg, ") == 0")
-                    cg_nl(cg)
-                    cg.indent_level = cg.indent_level + 1
-                    cg_emit_line(cg, "break")
-                    cg.indent_level = cg.indent_level - 1
-                else
-                    cg_indent(cg)
-                    cg_emit(cg, "if parse_")
-                    cg_emit(cg, sym_name(sym))
-                    cg_emit(cg, "(p) == 0")
-                    cg_nl(cg)
-                    cg.indent_level = cg.indent_level + 1
-                    # Clear error - failing to match more items is expected
-                    cg_emit_line(cg, "p.error = 0")
-                    cg_emit_line(cg, "break")
-                    cg.indent_level = cg.indent_level - 1
-                cg.indent_level = cg.indent_level - 1
-                cg.indent_level = cg.indent_level - 1
+                Star =>
+                    emit_repeat_loop(cg, sym, true)
+                Plus =>
+                    emit_plus_first(cg, sym, first_sym == 0, alt_idx < rule.alts.len - 1)
+                    emit_repeat_loop(cg, sym, true)
+                Group => pass
 
             first_sym = 0
             sym_idx += 1
 
         # Execute semantic action if present
-        if alt.action != null and alt.action_len > 0
+        if not alt.action.is_empty()
             cg_emit_line(cg, "if p.error == 0")
             cg.indent_level = cg.indent_level + 1
             cg_indent(cg)
             cg_emit(cg, "return ")
-            emit_action_with_substitutions(cg, alt.action, alt.action_len)
+            emit_action_with_substitutions(cg, alt.action.as_view())
             cg_nl(cg)
             cg.indent_level = cg.indent_level - 1
         else
             # No action, just check if we matched and return result_1 if available
-            if alt_idx < rule.alt_count - 1
+            if alt_idx < rule.alts.len - 1
                 cg_emit_line(cg, "if p.pos > start_pos")
                 cg.indent_level = cg.indent_level + 1
-                if alt.symbol_count > 0
+                if alt.symbols.len > 0
                     cg_indent(cg)
                     cg_emit(cg, "return result_1")
                     cg_nl(cg)
                 else
                     cg_indent(cg)
                     cg_emit(cg, "return 0 as ")
-                    cg_emit(cg, rule_type(rule))
+                    cg_emit(cg, rule.return_type.as_view())
                     cg_nl(cg)
                 cg.indent_level = cg.indent_level - 1
 
@@ -596,33 +511,31 @@ fn emit_rule_parser_ast(cg: *CodeGen, rule: *GrammarRule)
     # For struct types (like Token), return result_1 which is always declared
     cg_emit_line(cg, "if p.error == 0")
     cg.indent_level = cg.indent_level + 1
-    if rule.alt_count > 0
-        let last_alt: *GrammarAlt = @rule.alts[rule.alt_count - 1]
-        if last_alt.action == null and last_alt.symbol_count > 0
+    if rule.alts.len > 0
+        let last_alt: @GrammarAlt = @rule.alts[rule.alts.len - 1]
+        if last_alt.action.is_empty() and last_alt.symbols.len > 0
             cg_emit_line(cg, "return result_1")
         else
-            if is_pointer_type(rule.return_type, rule.return_type_len) != 0
+            if is_pointer_type(rule.return_type.as_view())
                 cg_indent(cg)
                 cg_emit(cg, "return 0 as ")
-                cg_emit(cg, rule_type(rule))
+                cg_emit(cg, rule.return_type.as_view())
                 cg_nl(cg)
             else
                 # For primitive types return 0, for struct types return result_1
-                let prim_check: i32 = is_primitive_type(rule.return_type, rule.return_type_len)
-                if prim_check != 0
+                if is_primitive_type(rule.return_type.as_view())
                     cg_emit_line(cg, "return 0")
                 else
                     cg_emit_line(cg, "return result_1")
     cg.indent_level = cg.indent_level - 1
-    if is_pointer_type(rule.return_type, rule.return_type_len) != 0
+    if is_pointer_type(rule.return_type.as_view())
         cg_indent(cg)
         cg_emit(cg, "return 0 as ")
-        cg_emit(cg, rule_type(rule))
+        cg_emit(cg, rule.return_type.as_view())
         cg_nl(cg)
     else
         # For primitive types return 0, for struct types return result_1
-        let prim_check2: i32 = is_primitive_type(rule.return_type, rule.return_type_len)
-        if prim_check2 != 0
+        if is_primitive_type(rule.return_type.as_view())
             cg_emit_line(cg, "return 0")
         else
             cg_emit_line(cg, "return result_1")
@@ -630,15 +543,15 @@ fn emit_rule_parser_ast(cg: *CodeGen, rule: *GrammarRule)
     cg.indent_level = cg.indent_level - 1
     cg_nl(cg)
 
-fn emit_rule_parser(cg: *CodeGen, rule: *GrammarRule)
+fn emit_rule_parser(cg: *CodeGen, rule: @GrammarRule)
     # Check if this rule should generate AST-building code
-    if rule_has_return_type(rule) != 0
+    if rule_has_return_type(rule)
         emit_rule_parser_ast(cg, rule)
         return
 
     cg_indent(cg)
     cg_emit(cg, "fn parse_")
-    cg_emit(cg, rule_name(rule))
+    cg_emit(cg, rule.name.as_view())
     cg_emit(cg, "(p: *Parser) -> i32")
     cg_nl(cg)
     cg.indent_level = cg.indent_level + 1
@@ -648,9 +561,9 @@ fn emit_rule_parser(cg: *CodeGen, rule: *GrammarRule)
     cg_nl(cg)
 
     # Try each alternative
-    var alt_idx: i32 = 0
-    while alt_idx < rule.alt_count
-        let alt: *GrammarAlt = @rule.alts[alt_idx]
+    var alt_idx: i64 = 0
+    while alt_idx < rule.alts.len
+        let alt: @GrammarAlt = @rule.alts[alt_idx]
 
         if alt_idx > 0
             cg_emit_line(cg, "# Try next alternative")
@@ -664,171 +577,116 @@ fn emit_rule_parser(cg: *CodeGen, rule: *GrammarRule)
         cg_nl(cg)
 
         # Check if this alternative has an action that needs captured results
-        let has_action: bool = alt.action != null and alt.action_len > 0
+        let has_action: bool = not alt.action.is_empty()
 
         # Declare result variables for non-terminals with return types
         # (only needed if there's a semantic action that references $N)
         # Use alt_idx to make variable names unique across alternatives
         if has_action
-            var decl_idx: i32 = 0
-            while decl_idx < alt.symbol_count
-                let sym: *GrammarSymbol = @alt.symbols[decl_idx]
-                if sym.kind == SYM_NONTERMINAL
-                    let ref_rule: *GrammarRule = find_rule(cg.grammar, sym.name, sym.name_len)
-                    if ref_rule != null and rule_has_return_type(ref_rule) != 0
+            var decl_idx: i64 = 0
+            while decl_idx < alt.symbols.len
+                let sym: @GrammarSymbol = @alt.symbols[decl_idx]
+                let declared: Option<StrView> = match sym.kind
+                    Nonterminal => referenced_type(cg.grammar, sym.name.as_view())
+                    _ => None
+                match declared
+                    Some(ty) =>
                         cg_indent(cg)
                         cg_emit(cg, "var result_a")
                         cg_emit_int(cg, alt_idx + 1)
                         cg_emit(cg, "_")
                         cg_emit_int(cg, decl_idx + 1)
                         cg_emit(cg, ": ")
-                        cg_emit(cg, rule_type(ref_rule))
+                        cg_emit(cg, ty)
                         cg_nl(cg)
+                    None => pass
                 decl_idx += 1
             cg_nl(cg)
 
         # Generate code for each symbol in the alternative
-        var sym_idx: i32 = 0
+        var sym_idx: i64 = 0
         var first_sym: i32 = 1
-        while sym_idx < alt.symbol_count
-            let sym: *GrammarSymbol = @alt.symbols[sym_idx]
+        while sym_idx < alt.symbols.len
+            let sym: @GrammarSymbol = @alt.symbols[sym_idx]
 
-            if sym.kind == SYM_TERMINAL
-                let tok_id: i32 = get_token_id(cg.defs, sym.name, sym.name_len)
-                if first_sym == 0
-                    cg_emit_line(cg, "if p.error == 0")
-                    cg.indent_level = cg.indent_level + 1
-                cg_indent(cg)
-                cg_emit(cg, "if p_expect(p, TOK_")
-                cg_emit(cg, sym_name(sym))
-                cg_emit(cg, ") == 0")
-                cg_nl(cg)
-                cg.indent_level = cg.indent_level + 1
-                if alt_idx < rule.alt_count - 1
-                    cg_emit_line(cg, "p.pos = start_pos")
-                else
-                    cg_emit_line(cg, "p.error = 1")
-                cg.indent_level = cg.indent_level - 1
-                if first_sym == 0
-                    cg.indent_level = cg.indent_level - 1
-
-            else if sym.kind == SYM_NONTERMINAL
-                if first_sym == 0
-                    cg_emit_line(cg, "if p.error == 0")
-                    cg.indent_level = cg.indent_level + 1
-
-                # Check if the referenced rule has a return type and we need to capture it
-                let ref_rule: *GrammarRule = find_rule(cg.grammar, sym.name, sym.name_len)
-                if has_action and ref_rule != null and rule_has_return_type(ref_rule) != 0
-                    # Capture result for semantic action
-                    cg_indent(cg)
-                    cg_emit(cg, "result_a")
-                    cg_emit_int(cg, alt_idx + 1)
-                    cg_emit(cg, "_")
-                    cg_emit_int(cg, sym_idx + 1)
-                    cg_emit(cg, " = parse_")
-                    cg_emit(cg, sym_name(sym))
-                    cg_emit(cg, "(p)")
-                    cg_nl(cg)
-                else
-                    # No capture needed, just call parser
-                    cg_indent(cg)
-                    cg_emit(cg, "parse_")
-                    cg_emit(cg, sym_name(sym))
-                    cg_emit(cg, "(p)")
-                    cg_nl(cg)
-
-                # Check if parse set error (not the return value - NULL can be valid)
-                # For non-final alternatives, reset position for backtracking
-                if alt_idx < rule.alt_count - 1
-                    cg_indent(cg)
-                    cg_emit(cg, "if p.error != 0")
-                    cg_nl(cg)
-                    cg.indent_level = cg.indent_level + 1
-                    cg_emit_line(cg, "p.pos = start_pos")
-                    cg.indent_level = cg.indent_level - 1
-                # For final alternative, callee already set error if it failed
-                if first_sym == 0
-                    cg.indent_level = cg.indent_level - 1
-
-            else if sym.kind == SYM_STAR or sym.kind == SYM_PLUS or sym.kind == SYM_OPTIONAL
-                # Handle quantified symbols
-                if sym.kind == SYM_PLUS
-                    # At least one required
+            match sym.kind
+                Terminal =>
                     if first_sym == 0
                         cg_emit_line(cg, "if p.error == 0")
                         cg.indent_level = cg.indent_level + 1
-                    if is_terminal_name(sym.name, sym.name_len) != 0
-                        cg_indent(cg)
-                        cg_emit(cg, "if p_expect(p, TOK_")
-                        cg_emit(cg, sym_name(sym))
-                        cg_emit(cg, ") == 0")
-                        cg_nl(cg)
-                        cg.indent_level = cg.indent_level + 1
-                        if alt_idx < rule.alt_count - 1
-                            cg_emit_line(cg, "p.pos = start_pos")
-                        else
-                            cg_emit_line(cg, "p.error = 1")
-                        cg.indent_level = cg.indent_level - 1
+                    cg_indent(cg)
+                    cg_emit(cg, "if p_expect(p, TOK_")
+                    cg_emit(cg, sym.name.as_view())
+                    cg_emit(cg, ") == 0")
+                    cg_nl(cg)
+                    cg.indent_level = cg.indent_level + 1
+                    if alt_idx < rule.alts.len - 1
+                        cg_emit_line(cg, "p.pos = start_pos")
                     else
-                        cg_indent(cg)
-                        cg_emit(cg, "if parse_")
-                        cg_emit(cg, sym_name(sym))
-                        cg_emit(cg, "(p) == 0")
-                        cg_nl(cg)
-                        cg.indent_level = cg.indent_level + 1
-                        if alt_idx < rule.alt_count - 1
-                            cg_emit_line(cg, "p.pos = start_pos")
-                        else
-                            cg_emit_line(cg, "p.error = 1")
-                        cg.indent_level = cg.indent_level - 1
+                        cg_emit_line(cg, "p.error = 1")
+                    cg.indent_level = cg.indent_level - 1
                     if first_sym == 0
                         cg.indent_level = cg.indent_level - 1
-
-                if sym.kind == SYM_STAR or sym.kind == SYM_PLUS
-                    # Zero or more (after first for PLUS)
-                    cg_emit_line(cg, "if p.error == 0")
-                    cg.indent_level = cg.indent_level + 1
-                    cg_emit_line(cg, "while 1 == 1")
-                    cg.indent_level = cg.indent_level + 1
-                    if is_terminal_name(sym.name, sym.name_len) != 0
-                        cg_indent(cg)
-                        cg_emit(cg, "if p_expect(p, TOK_")
-                        cg_emit(cg, sym_name(sym))
-                        cg_emit(cg, ") == 0")
-                        cg_nl(cg)
+                Nonterminal =>
+                    if first_sym == 0
+                        cg_emit_line(cg, "if p.error == 0")
                         cg.indent_level = cg.indent_level + 1
-                        cg_emit_line(cg, "break")
-                        cg.indent_level = cg.indent_level - 1
+
+                    # Check if the referenced rule has a return type and we need to capture it
+                    if has_action and referenced_type(cg.grammar, sym.name.as_view()).is_some()
+                        # Capture result for semantic action
+                        cg_indent(cg)
+                        cg_emit(cg, "result_a")
+                        cg_emit_int(cg, alt_idx + 1)
+                        cg_emit(cg, "_")
+                        cg_emit_int(cg, sym_idx + 1)
+                        cg_emit(cg, " = parse_")
+                        cg_emit(cg, sym.name.as_view())
+                        cg_emit(cg, "(p)")
+                        cg_nl(cg)
                     else
+                        # No capture needed, just call parser
                         cg_indent(cg)
-                        cg_emit(cg, "if parse_")
-                        cg_emit(cg, sym_name(sym))
-                        cg_emit(cg, "(p) == 0")
+                        cg_emit(cg, "parse_")
+                        cg_emit(cg, sym.name.as_view())
+                        cg_emit(cg, "(p)")
+                        cg_nl(cg)
+
+                    # Check if parse set error (not the return value - NULL can be valid)
+                    # For non-final alternatives, reset position for backtracking
+                    if alt_idx < rule.alts.len - 1
+                        cg_indent(cg)
+                        cg_emit(cg, "if p.error != 0")
                         cg_nl(cg)
                         cg.indent_level = cg.indent_level + 1
-                        cg_emit_line(cg, "break")
+                        cg_emit_line(cg, "p.pos = start_pos")
                         cg.indent_level = cg.indent_level - 1
-                    cg.indent_level = cg.indent_level - 1
-                    cg.indent_level = cg.indent_level - 1
-
-                if sym.kind == SYM_OPTIONAL
+                    # For final alternative, callee already set error if it failed
+                    if first_sym == 0
+                        cg.indent_level = cg.indent_level - 1
+                Star =>
+                    emit_repeat_loop(cg, sym, false)
+                Plus =>
+                    emit_plus_first(cg, sym, first_sym == 0, alt_idx < rule.alts.len - 1)
+                    emit_repeat_loop(cg, sym, false)
+                Optional =>
                     # Optional - try but don't fail
                     cg_emit_line(cg, "if p.error == 0")
                     cg.indent_level = cg.indent_level + 1
-                    if is_terminal_name(sym.name, sym.name_len) != 0
+                    if is_terminal_name(sym.name.as_view())
                         cg_indent(cg)
                         cg_emit(cg, "p_expect(p, TOK_")
-                        cg_emit(cg, sym_name(sym))
+                        cg_emit(cg, sym.name.as_view())
                         cg_emit(cg, ")")
                         cg_nl(cg)
                     else
                         cg_indent(cg)
                         cg_emit(cg, "parse_")
-                        cg_emit(cg, sym_name(sym))
+                        cg_emit(cg, sym.name.as_view())
                         cg_emit(cg, "(p)")
                         cg_nl(cg)
                     cg.indent_level = cg.indent_level - 1
+                Group => pass
 
             first_sym = 0
             sym_idx += 1
@@ -838,12 +696,12 @@ fn emit_rule_parser(cg: *CodeGen, rule: *GrammarRule)
             cg_emit_line(cg, "if p.error == 0")
             cg.indent_level = cg.indent_level + 1
             cg_indent(cg)
-            emit_action_with_substitutions_alt(cg, alt.action, alt.action_len, alt_idx + 1)
+            emit_action_with_substitutions_alt(cg, alt.action.as_view(), alt_idx + 1)
             cg_nl(cg)
             cg.indent_level = cg.indent_level - 1
 
         # Check if this alternative succeeded
-        if alt_idx < rule.alt_count - 1
+        if alt_idx < rule.alts.len - 1
             cg_emit_line(cg, "if p.pos > start_pos")
             cg.indent_level = cg.indent_level + 1
             cg_emit_line(cg, "return 1")
@@ -874,19 +732,17 @@ pub fn generate_parser(defs: *TokenDefs, grammar: *Grammar, out: *Vec<u8>)
     emit_parser_header(@cg)
 
     # Emit parse functions for each rule
-    var i: i32 = 0
-    while i < grammar.rule_count
+    for i in 0..grammar.rules.len
         emit_rule_parser(@cg, @grammar.rules[i])
-        i += 1
 
     # Emit main parse entry point
     cg_emit_line(@cg, "# Entry point - parse starting from first rule")
-    if grammar.rule_count > 0
-        let first_rule: *GrammarRule = @grammar.rules[0]
+    if grammar.rules.len > 0
+        let first_rule: @GrammarRule = @grammar.rules[0]
         cg_indent(@cg)
         cg_emit(@cg, "fn parse(tokens: *Token, count: i32, heap: *u8) -> ")
-        if rule_has_return_type(first_rule) != 0
-            cg_emit(@cg, rule_type(first_rule))
+        if rule_has_return_type(first_rule)
+            cg_emit(@cg, first_rule.return_type.as_view())
         else
             cg_emit(@cg, "i32")
         cg_nl(@cg)
@@ -895,7 +751,7 @@ pub fn generate_parser(defs: *TokenDefs, grammar: *Grammar, out: *Vec<u8>)
         cg_emit_line(@cg, "parser_init(@p, tokens, count, heap)")
         cg_indent(@cg)
         cg_emit(@cg, "return parse_")
-        cg_emit(@cg, rule_name(@grammar.rules[0]))
+        cg_emit(@cg, first_rule.name.as_view())
         cg_emit(@cg, "(@p)")
         cg_nl(@cg)
         cg.indent_level = cg.indent_level - 1
@@ -903,6 +759,15 @@ pub fn generate_parser(defs: *TokenDefs, grammar: *Grammar, out: *Vec<u8>)
 # =============================================================================
 # Lexer setup generation
 # =============================================================================
+
+# NEWLINE, INDENT and DEDENT: the lexer makes these itself, so the generated
+# code neither declares nor registers them.
+fn is_builtin_token(name: StrView) -> bool
+    match name
+        "NEWLINE" => true
+        "INDENT" => true
+        "DEDENT" => true
+        _ => false
 
 # Generate token constants file (shared by lexer and parser)
 pub fn generate_tokens(defs: *TokenDefs, out: *Vec<u8>)
@@ -923,26 +788,17 @@ pub fn generate_tokens(defs: *TokenDefs, out: *Vec<u8>)
     cg_nl(@cg)
 
     cg_emit_line(@cg, "# User-defined token types")
-    var i: i32 = 0
-    while i < defs.count
-        let def: *TokenDef = @defs.defs[i]
+    for i in 0..defs.defs.len
+        let def: @TokenDef = @defs.defs[i]
         # Skip tokens that are already defined as built-ins
-        if def_name(def).eq("NEWLINE")
-            i += 1
-            continue
-        if def_name(def).eq("INDENT")
-            i += 1
-            continue
-        if def_name(def).eq("DEDENT")
-            i += 1
+        if is_builtin_token(def.name.as_view())
             continue
         cg_indent(@cg)
         cg_emit(@cg, "const TOK_")
-        cg_emit(@cg, def_name(def))
+        cg_emit(@cg, def.name.as_view())
         cg_emit(@cg, ": i32 = ")
-        cg_emit_int(@cg, def.token_id)
+        cg_emit_int(@cg, def.token_id as i64)
         cg_nl(@cg)
-        i += 1
 
     cg_nl(@cg)
     cg_emit_line(@cg, "# Token structure")
@@ -1003,45 +859,33 @@ pub fn generate_lexer_setup(defs: *TokenDefs, out: *Vec<u8>)
     cg_nl(@cg)
 
     # Emit pattern registrations for each token
-    var i: i32 = 0
-    while i < defs.count
-        let def: *TokenDef = @defs.defs[i]
+    for i in 0..defs.defs.len
+        let def: @TokenDef = @defs.defs[i]
 
         # Skip built-in tokens that are handled specially by the lexer
-        if def_name(def).eq("NEWLINE")
-            i += 1
-            continue
-        if def_name(def).eq("INDENT")
-            i += 1
-            continue
-        if def_name(def).eq("DEDENT")
-            i += 1
+        if is_builtin_token(def.name.as_view())
             continue
 
         cg_indent(@cg)
         cg_emit(@cg, "lexer_add_pattern(lex, \"")
 
         # Emit the pattern - need to escape special chars
-        var j: i32 = 0
-        while j < def.pattern_len
-            let ch: u8 = *(def.pattern + j)
-            if ch == '"'  # quote
+        for ch in def.pattern.text()
+            if ch == '"'
                 cg_emit(@cg, "\\\"")
-            else if ch == '\\'  # backslash
+            else if ch == '\\'
                 cg_emit(@cg, "\\\\")
             else
-                let _: bool = cg.out.push(ch)
-            j += 1
+                cg.out.push(ch)
 
         cg_emit(@cg, "\", ")
-        cg_emit_int(@cg, def.pattern_len)
+        cg_emit_int(@cg, def.pattern.text().len)
         cg_emit(@cg, ", TOK_")
-        cg_emit(@cg, def_name(def))
+        cg_emit(@cg, def.name.as_view())
         cg_emit(@cg, ", ")
-        cg_emit_int(@cg, def.is_literal)
+        cg_emit_int(@cg, if def.pattern.is_literal() then 1 else 0)
         cg_emit(@cg, ")")
         cg_nl(@cg)
-        i += 1
 
     cg_nl(@cg)
     cg_emit_line(@cg, "# Add whitespace as skip token")

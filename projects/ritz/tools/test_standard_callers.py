@@ -55,16 +55,8 @@ PROJECTS = RITZ_ROOT.parent
 
 PINS = {
     "angelo": 0,
-    # deckard: ritzlib.file_mapping's mmap_read x1 + ritzlib.mapping's munmap x1,
-    # lib/pack/mapped.ritz.
-    # MappedFile is the one owner of the pack and index mappings; the reader
-    # and the index parse spans over it.
-    "deckard": 2,
-    # cryptosec: ritzlib.mapping's munmap x1, lib/ca_store.ritz
-    # ca_store_destroy: the certificate arena is an mmap_anon mapping that
-    # hands out *X509Certificate slots by bump allocation; munmap(span) is
-    # its release, the ritzlib.mapping pair of mmap_anon.
-    "cryptosec": 1,
+    "deckard": 0,
+    "cryptosec": 0,
     # coreutils: ritzlib.time's sleep x1, src/sleep.ritz: the sleep tool's own
     # wait. sleep(Duration) is time's API, exempt only for being a free fn.
     "coreutils": 1,
@@ -111,13 +103,7 @@ PINS = {
     # named per the policy above.
     "rythoz": 1,
     "ritz-lsp": 0,
-    # ritzunit: ritzlib.process.spawn_env_stdin x1 in difftest.ritz (exempt
-    # for the envp block it owns), and
-    # ritzlib.mapping.mmap_anon_shared x1 in src/fuzz_coverage.ritz: the
-    # shared edge table the forked fuzz child increments, and the ritzlib
-    # wrapper the fuzzer needs. Both count because this commit newly exempts
-    # them, named per the policy above — the one reason to raise a pin.
-    "ritzunit": 2,
+    "ritzunit": 0,
     # rz: build_proc's two child spawns (spawn_env_merged, spawn_env_stdin)
     # take a custom environment so every compiler/list_deps child sees the
     # RITZ_PATH rz0's child_env would give it. These are the only env-taking
@@ -136,20 +122,11 @@ PINS = {
     # tome: net.socket_from_raw x2 (raw-fd-param exempt), the listener the
     # server opened, adopted as a Socket.
     "tome": 2,
-    # valet: ritzlib.mapping's munmap x2, lib/valet.ritz: the request/response
-    # heap buffers (BigBuf, up to 16 MB, handed to io_uring) and the TLS
-    # per-task state reached through task.user_data are mmap_anon mappings;
-    # munmap(span) is their release, the ritzlib.mapping pair of mmap_anon.
-    "valet": 2,
-    # zeus: ritzlib.mapping's mmap_shared x4 + munmap x4: the memfd rings
-    # are mmap_shared mappings (lib/shm.ritz region x2, lib/zeus_client.ritz
-    # attached worker, test_zeus_client's received fd) and lib/arena.ritz's
-    # private test arena an mmap_anon one; munmap(span) is their release.
-    # mmap_shared is exempt (mapping.ritz is the mmap owner, as
-    # for munmap), so its calls count. ritzlib.time's sleep
-    # x1, lib/worker.ritz: the 50us back-off while the response ring is full;
-    # sleep(Duration) is time's API, exempt only for being a free fn.
-    "zeus": 9,
+    "valet": 0,
+    # zeus: ritzlib.time's sleep x1, lib/worker.ritz: the 50us back-off while
+    # the response ring is full; sleep(Duration) is time's API, exempt only
+    # for being a free fn.
+    "zeus": 1,
 }
 
 
@@ -182,13 +159,9 @@ RITZLIB_TEST_PINS = {
     # String.into_view hands its buffer to the caller, who frees it with
     # free(result.ptr): each test frees the view it took.
     "test_string_into_view.ritz": 6,
-    # ritzlib.mapping's munmap and mmap_anon_shared: the mmap owner's own
-    # API, tested directly; mmap_anon_shared is the shared mapping that
-    # carries the fuzz child's edge table.
-    "test_mapping.ritz": 6,
-    # ritzlib.file_mapping's mmap_read / mmap_shared and their munmap
-    # (mmap_read's tests), moved out of test_mapping.ritz.
-    "test_file_mapping.ritz": 8,
+    # MappedMemory.of_file (raw-fd-param exempt: it takes the descriptor's
+    # number), tested directly.
+    "test_mapping.ritz": 4,
     # spawn_env / spawn_env_merged (exempt: they own the argv/envp blocks),
     # plus spawn_env_inherit (newly exempt) tested three times: the
     # environment, inherited stderr and exit, and a missing command.
@@ -202,10 +175,6 @@ RITZLIB_TEST_PINS = {
     "test_process_fork.ritz": 4,
     # strview_from_cstr / strview_from_ptr, each tested once.
     "test_strview.ritz": 2,
-    # mmap_anon_shared and its munmap x2: the shared mapping that holds the
-    # futex word a parent and its forked child wait and wake on, the
-    # subject of the test.
-    "test_futex.ritz": 3,
     # time.sleep (exempt only as a free fn): its own tests.
     "test_time.ritz": 2,
     # toml_write (exempt only as a free fn, the document-level pair of

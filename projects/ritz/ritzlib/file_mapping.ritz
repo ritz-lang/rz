@@ -1,19 +1,22 @@
-# ritzlib/file_mapping.ritz - mmap_read and mmap_shared: a file's bytes mapped
-# as Result<Span<u8>, Errno>
+# ritzlib/file_mapping.ritz - a file's bytes as a MappedFile, unmapped on drop
 #
-# The file-backed half of ritzlib.mapping, apart so a program that maps
-# only anonymous memory does not import ritzlib.fd. A mapping is a Span<u8>
-# that carries its own length; release it whole, once, with ritzlib.mapping's
-# munmap. A caller outside ritzlib holds a MappedFile instead (map_read), which
-# unmaps itself when dropped.
+# map_read maps it read-only, map_shared read-write.
+#
+# A MappedFile is a MappedMemory (ritzlib.mapping's of_file) that a program
+# only reads, writes and releases: its pages are a file's.
 
 import ritzlib.sys
 import ritzlib.span
 import ritzlib.result
 import ritzlib.fd { Fd, SEEK_SET }
-import ritzlib.mapping { mmap_anon, munmap }
+import ritzlib.mapping { MappedMemory, FileAccess, mmap_anon }
 # Errno is part of this API (every Err), so importers get it too.
 pub import ritzlib.errno
+
+# A file's bytes mapped for as long as the value lives. Dropping it unmaps
+# the bytes, so the caller never holds a raw mapping or unmaps one by hand.
+pub struct MappedFile
+    mapping: MappedMemory
 
 # The first `len` bytes of the file behind `fd`, mapped private and
 # read-only: the caller reads a file it must not change, and any number of
@@ -21,33 +24,20 @@ pub import ritzlib.errno
 # allowed too, but the mapping still refuses a store. Err(Inval) for a length
 # of 0 or less, else the kernel's error: BadF for a closed fd, Acces for one
 # opened write-only.
-# standard-exempt: raw-alloc: ritzlib.file_mapping owns the file mmap; mmap_read maps
 [[target_os = "linux"]]
-pub fn mmap_read(fd: @Fd, len: i64) -> Result<Span<u8>, Errno>
-    if len <= 0
-        return Err(Errno.Inval)
-    file_mapped(sys_mmap(0, len, PROT_READ, MAP_PRIVATE, fd.raw(), 0), len)
+pub fn map_read(fd: @Fd, len: i64) -> Result<MappedFile, Errno>
+    Ok(MappedFile { mapping: MappedMemory.of_file(fd.raw(), len, FileAccess.ReadPrivate)? })
 
 # Harland's mmap maps no file, so the first `len` bytes of the file behind
-# `fd` are read into a private anonymous mapping instead: the same Span to
-# munmap once, a copy no other process shares, and Err(Io) for a file
-# shorter than `len`. It reads from offset 0 and leaves the fd there + len.
-# standard-exempt: raw-alloc: ritzlib.file_mapping owns the file mmap; mmap_read maps
+# `fd` are read into a private anonymous mapping instead: a copy no other
+# process shares, and Err(Io) for a file shorter than `len`. It reads from
+# offset 0 and leaves the fd there + len.
 [[target_os = "harland"]]
-pub fn mmap_read(fd: @Fd, len: i64) -> Result<Span<u8>, Errno>
-    let m: Span<u8> = mmap_anon(len)?
-    match fill_from_start(fd, m)
-        Ok(_) => Ok(m)
-        Err(e) =>
-            match munmap(m)
-                Ok(_) => pass
-                Err(_) => pass
-            Err(e)
-
-[[target_os = "harland"]]
-fn fill_from_start(fd: @Fd, m: Span<u8>) -> Result<(), Errno>
+pub fn map_read(fd: @Fd, len: i64) -> Result<MappedFile, Errno>
+    let m: MappedMemory = mmap_anon(len)?
     fd.seek(0, SEEK_SET)?
-    fd.read_exact(m)
+    fd.read_exact(m.bytes())?
+    Ok(MappedFile { mapping: m })
 
 # The first `len` bytes of the file behind `fd`, mapped shared and
 # read-write: a store reaches the file, and every other mapping of it (a
@@ -56,39 +46,18 @@ fn fill_from_start(fd: @Fd, m: Span<u8>) -> Result<(), Errno>
 # Acces for one not open read-write. A mapping past the file's end is
 # allowed, but touching a page wholly past it raises SIGBUS: size the file
 # first (Fd.truncate).
-# standard-exempt: raw-alloc: ritzlib.file_mapping owns the file mmap: mmap_shared makes the mapping munmap releases
 [[target_os = "linux"]]
-pub fn mmap_shared(fd: @Fd, len: i64) -> Result<Span<u8>, Errno>
-    if len <= 0
-        return Err(Errno.Inval)
-    file_mapped(sys_mmap(0, len, PROT_READ + PROT_WRITE, MAP_SHARED, fd.raw(), 0), len)
-
-# What sys_mmap returned for `len` bytes, as a Result.
-fn file_mapped(p: *u8, len: i64) -> Result<Span<u8>, Errno>
-    let raw: i64 = p as i64
-    # Linux returns -errno in [-4095, -1]; harland -errno too. No user
-    # mapping is at 0 or in the top 4095 addresses (memory.mmap_failed).
-    if raw <= 0
-        if raw == 0
-            return Err(Errno.NoMem)
-        return Err(errno_from_raw(raw as i32))
-    Ok(span_from_ptr<u8>(p, len))
-
-# A file's bytes mapped read-only for as long as the value lives: the owning
-# form of mmap_read. Dropping it unmaps the bytes, so the caller never holds
-# a raw mapping or calls munmap.
-pub struct MappedFile
-    bytes: Span<u8>
-
-# The first `len` bytes of the file behind `fd`, mapped as mmap_read maps them
-# and unmapped when the MappedFile is dropped. The same errors as mmap_read.
-pub fn map_read(fd: @Fd, len: i64) -> Result<MappedFile, Errno>
-    Ok(MappedFile { bytes: mmap_read(fd, len)? })
+pub fn map_shared(fd: @Fd, len: i64) -> Result<MappedFile, Errno>
+    Ok(MappedFile { mapping: MappedMemory.of_file(fd.raw(), len, FileAccess.ReadWriteShared)? })
 
 impl MappedFile
     # The mapped bytes: a view that must not outlive this MappedFile.
     pub fn bytes(self: @MappedFile) -> Span<u8>
-        self.bytes
+        self.mapping.bytes()
+
+    # How many bytes are mapped.
+    pub fn len(self: @MappedFile) -> i64
+        self.mapping.len()
 
     # Give back the memory holding bytes [start, end) without changing what
     # they read: the pages leave this process's resident set and are read
@@ -97,43 +66,4 @@ impl MappedFile
     # the range go; a range past the bytes is clamped to them. Err from
     # madvise(2).
     pub fn release(self: @MappedFile, start: i64, end: i64) -> Result<(), Errno>
-        release_pages(self.bytes, start, end)
-
-const RELEASE_PAGE_SIZE: i64 = 4096
-
-# The whole pages of `m` inside [start, end), given back with MADV_DONTNEED.
-# The mapping's last page counts as whole: nothing follows it.
-[[target_os = "linux"]]
-fn release_pages(m: Span<u8>, start: i64, end: i64) -> Result<(), Errno>
-    let base: i64 = m.ptr as i64
-    let from: i64 = if start < 0 then 0 else start
-    let to: i64 = if end > m.len then m.len else end
-    if to <= from
-        return Ok(())
-    let lo: i64 = page_up(base + from)
-    let hi: i64 = if to == m.len then page_up(base + to) else page_down(base + to)
-    if hi <= lo
-        return Ok(())
-    let rc: i64 = syscall3(SYS_MADVISE, lo, hi - lo, MADV_DONTNEED as i64)
-    if rc < 0
-        return Err(errno_from_raw(rc as i32))
-    Ok(())
-
-# Harland's mapping is a private copy with no file behind it to read the
-# pages back from, so there is nothing to give back.
-[[target_os = "harland"]]
-fn release_pages(m: Span<u8>, start: i64, end: i64) -> Result<(), Errno>
-    Ok(())
-
-fn page_up(addr: i64) -> i64
-    page_down(addr + RELEASE_PAGE_SIZE - 1)
-
-fn page_down(addr: i64) -> i64
-    addr - addr % RELEASE_PAGE_SIZE
-
-impl Drop for MappedFile
-    # The whole mapping, once; an unmap that fails leaves nothing to retry.
-    fn drop(self: @&MappedFile)
-        match munmap(self.bytes)
-            Ok(_) => pass
-            Err(_) => pass
+        self.mapping.release(start, end)

@@ -4229,6 +4229,19 @@ def _vec_case(body, want, allocs, frees):
 
 
 VEC_CASES = {
+    # `heap v` moves `v` onto the heap: the end of `build` must not free its
+    # buffer under the heap copy, which `back` takes out and frees once.
+    "vec_moved_onto_the_heap": _vec_case("""\
+import ritzlib.ptr { ptr_read }
+
+fn build(a: *Allocator) -> i64
+    var v: Vec<u8> = vec_with_cap_in<u8>(a, 8)
+    v.push(5)
+    let p = heap v
+    let back: Vec<u8> = ptr_read<Vec<u8>>(p)
+    return back.len()
+""", 1, 1, 1),
+
     # A Vec of bytes built with room for 8 stays at one allocation; the drop
     # at the end of `build` returns that block.
     "vec_scope_end": _vec_case("""\

@@ -15,7 +15,9 @@ import ritzlib.fd { Fd, Pipe, fd_adopt, pipe }
 import ritzlib.fs { unlink }
 import ritzlib.span
 import ritzlib.strview
+import ritzlib.string { String, string_from }
 import ritzlib.gvec
+import ritzlib.option
 import ritzlib.result
 import ritzlib.errno
 import ritzlib.net { unix_listen }
@@ -79,17 +81,25 @@ pub fn daemon_config_init(cfg: *DaemonConfig)
 pub struct WorkerSlot
     state: i32                  # 0: Slot state
     pid: i32                    # 4: Worker process ID
-    shm: ShmRegion              # 8: Shared memory region
+    shm: Option<ShmRegion>      # The worker's shared memory; None while FREE
     start_time: i64             # 56: When worker started
     request_count: i64          # 64: Requests processed
 
-# Initialize worker slot
-fn worker_slot_init(slot: *WorkerSlot)
-    slot.state = WORKER_SLOT_FREE
-    slot.pid = 0
-    slot.start_time = 0
-    slot.request_count = 0
-    # shm will be initialized when allocated
+# A free slot: no worker, no shm.
+fn worker_slot_free() -> WorkerSlot
+    WorkerSlot {
+        state: WORKER_SLOT_FREE,
+        pid: 0,
+        shm: None,
+        start_time: 0,
+        request_count: 0
+    }
+
+impl WorkerSlot
+    # Give the slot `shm` (None frees it), dropping (unmapping and closing)
+    # the region it held.
+    fn set_shm(self: @&WorkerSlot, shm: Option<ShmRegion>)
+        self.shm = shm
 
 # ============================================================================
 # Daemon Context
@@ -131,15 +141,11 @@ pub fn daemon_init(ctx: *DaemonContext, cfg: *DaemonConfig) -> i32
     ctx.max_workers = cfg.worker_count
     ctx.listen_fd = fd_adopt(-1)
 
-    # Allocate worker slots (zeroed, then each initialized)
-    ctx.workers = vec_zeroed<WorkerSlot>(MAX_WORKERS as i64)
+    ctx.workers = vec_with_cap<WorkerSlot>(MAX_WORKERS as i64)
+    for _ in 0..MAX_WORKERS
+        ctx.workers.push(worker_slot_free())
     if ctx.workers.len() != MAX_WORKERS as i64
         return -1
-
-    var i: i32 = 0
-    while i < MAX_WORKERS
-        worker_slot_init(ctx.workers.get_ptr(i as i64))
-        i = i + 1
 
     # Create signal pipe
     match pipe()
@@ -162,17 +168,7 @@ pub fn daemon_init(ctx: *DaemonContext, cfg: *DaemonConfig) -> i32
 
 # Destroy daemon context
 pub fn daemon_destroy(ctx: *DaemonContext)
-    # Stop all workers
-    var i: i32 = 0
-    while i < ctx.workers.len() as i32
-        let slot: *WorkerSlot = ctx.workers.get_ptr(i as i64)
-        if slot.state != WORKER_SLOT_FREE
-            if slot.shm.fd >= 0
-                shm_destroy(@slot.shm)
-            slot.state = WORKER_SLOT_FREE
-        i = i + 1
-
-    # Free worker slots
+    # Dropping the slots unmaps and closes every worker's shm
     ctx.workers.deinit()
 
     # Close socket
@@ -204,33 +200,45 @@ pub fn daemon_stop(ctx: *DaemonContext)
 # Worker Slot Management
 # ============================================================================
 
-# Allocate a worker slot
-pub fn daemon_alloc_worker_slot(ctx: *DaemonContext) -> i32
-    if ctx.worker_count >= ctx.max_workers
-        return -1
+# Why daemon_alloc_worker_slot gave no slot.
+pub enum AllocSlotError
+    Full                    # max_workers slots are in use
+    Shm(ShmError)           # the slot's shared memory could not be made (-r, -m)
 
-    # Find free slot
-    var i: i32 = 0
-    while i < MAX_WORKERS
+impl AllocSlotError
+    pub fn describe(self: AllocSlotError) -> String
+        match self
+            Full => string_from("every worker slot is in use")
+            Shm(e) => e.describe()
+
+# Allocate a worker slot with fresh shared memory: its index.
+pub fn daemon_alloc_worker_slot(ctx: *DaemonContext) -> Result<i32, AllocSlotError>
+    if ctx.worker_count >= ctx.max_workers
+        return Err(AllocSlotError.Full)
+
+    for i in 0..MAX_WORKERS
         let slot: *WorkerSlot = ctx.workers.get_ptr(i as i64)
         if slot.state == WORKER_SLOT_FREE
-            # Create shm for this worker
-            var shm_cfg: ShmConfig
             # -m is raised so each ring slot's arena can hold a full
             # request + response (ZEUS_MIN_SLOT_ARENA).
-            let arena_size: i64 = shm_arena_size_for(ctx.config.ring_capacity, ctx.config.shm_size)
-            shm_config_init(@shm_cfg, ctx.config.ring_capacity, arena_size)
+            let ring_capacity: i64 = ctx.config.ring_capacity
+            let arena_size: i64 = match shm_arena_size_for(ring_capacity, ctx.config.shm_size)
+                Ok(n) => n
+                Err(e) => return Err(AllocSlotError.Shm(e))
+            let shm_cfg: ShmConfig = ShmConfig {
+                ring_capacity: ring_capacity,
+                arena_size: arena_size
+            }
 
-            let result: i32 = shm_create(@slot.shm, @shm_cfg)
-            if result < 0
-                return -1
+            match shm_create(@shm_cfg)
+                Ok(region) => slot.set_shm(Some(region))
+                Err(e) => return Err(AllocSlotError.Shm(e))
 
             slot.state = WORKER_SLOT_ALLOCATED
             ctx.worker_count = ctx.worker_count + 1
-            return i
-        i = i + 1
+            return Ok(i)
 
-    return -1
+    Err(AllocSlotError.Full)
 
 # Free a worker slot
 pub fn daemon_free_worker_slot(ctx: *DaemonContext, slot_idx: i32)
@@ -241,10 +249,7 @@ pub fn daemon_free_worker_slot(ctx: *DaemonContext, slot_idx: i32)
     if slot.state == WORKER_SLOT_FREE
         return
 
-    # Destroy shm
-    if slot.shm.fd >= 0
-        shm_destroy(@slot.shm)
-
+    slot.set_shm(None)
     slot.state = WORKER_SLOT_FREE
     slot.pid = 0
     ctx.worker_count = ctx.worker_count - 1
@@ -273,12 +278,16 @@ pub fn daemon_prepare_worker(ctx: *DaemonContext, slot_idx: i32) -> i32
     if slot.state != WORKER_SLOT_ALLOCATED && !reaped
         return -1
 
+    let shm: @ShmRegion = match @slot.shm
+        Some(r) => @r
+        None => return -1
+
     # Initialize control block, keeping the ring geometry shm_create gave it
     # (control_block_init assumes the 256-slot default).
-    let cb: *ControlBlock = shm_get_control_block(@slot.shm)
+    let cb: *ControlBlock = shm.control_block()
     control_block_init(cb)
-    cb.ring_capacity = slot.shm.config.ring_capacity
-    cb.ring_mask = slot.shm.config.ring_capacity - 1
+    cb.ring_capacity = shm.layout.ring_capacity
+    cb.ring_mask = shm.layout.ring_capacity - 1
 
     slot.state = WORKER_SLOT_PREPARED
     return 0
@@ -305,8 +314,11 @@ pub fn daemon_request_worker_stop(ctx: *DaemonContext, slot_idx: i32)
     slot.state = WORKER_SLOT_STOPPING
 
     # Signal via control block
-    let cb: *ControlBlock = shm_get_control_block(@slot.shm)
-    cb.state = WORKER_STATE_STOPPING
+    match @slot.shm
+        Some(shm) =>
+            let cb: *ControlBlock = shm.control_block()
+            cb.state = WORKER_STATE_STOPPING
+        None => pass
 
 # Record that the slot's process has exited and been waited for. The slot
 # keeps its shm; daemon_prepare_worker can then make it ready for a
@@ -362,18 +374,14 @@ pub fn daemon_notify_signal(ctx: *DaemonContext, signum: i32)
 # Worker Info for Valet
 # ============================================================================
 
-# Get worker's shm fd (for passing to Valet)
-pub fn daemon_get_worker_shm_fd(ctx: *DaemonContext, slot_idx: i32) -> i32
-    if slot_idx < 0 || slot_idx >= MAX_WORKERS
-        return -1
+# The shared memory of worker slot `slot_idx`, to hand its memfd and size to
+# Valet or a new worker: None for a slot out of range or with no shm. The
+# reference must not outlive the slot's shm.
+pub fn daemon_worker_shm(ctx: *DaemonContext, slot_idx: i32) -> Option<@ShmRegion>
+    if slot_idx < 0 or slot_idx >= MAX_WORKERS
+        return None
 
     let slot: *WorkerSlot = ctx.workers.get_ptr(slot_idx as i64)
-    return slot.shm.fd
-
-# Get worker's shm size (for Valet to attach)
-pub fn daemon_get_worker_shm_size(ctx: *DaemonContext, slot_idx: i32) -> i64
-    if slot_idx < 0 || slot_idx >= MAX_WORKERS
-        return -1
-
-    let slot: *WorkerSlot = ctx.workers.get_ptr(slot_idx as i64)
-    return slot.shm.mem.len
+    match @slot.shm
+        Some(shm) => Some(@shm)
+        None => None

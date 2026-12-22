@@ -24,8 +24,7 @@ import ritzlib.fd { Fd, fd_adopt, fd_borrow }
 import ritzlib.span
 import ritzlib.strview
 import ritzlib.gvec
-import ritzlib.mapping
-import ritzlib.file_mapping { mmap_shared }
+import ritzlib.option
 import ritzlib.result
 import ritzlib.errno
 import ritzlib.net { unix_connect, unix_recv_fd, unix_send_fd }
@@ -91,27 +90,68 @@ pub fn zeus_client_config_init(cfg: *ZeusClientConfig, max_workers: i32, connect
 # Worker Handle
 # ============================================================================
 
+# A worker the client has attached to: the daemon's slot number and the
+# region adopted from the memfd it sent, which closes the fd and unmaps when
+# this drops.
+pub struct AttachedWorker
+    slot_idx: i32
+    region: ShmRegion
+
 pub struct WorkerHandle
-    slot_idx: i32               # Slot index from daemon
-    shm_fd: Fd                  # Shared memory fd (received via SCM_RIGHTS)
-    shm: Span<u8>               # The mapped region (empty until attached)
-    attached: i32               # 1 if attached to shm, 0 otherwise
+    worker: Option<AttachedWorker>   # None until attached
 
-pub fn worker_handle_init(handle: *WorkerHandle)
-    handle.slot_idx = -1
-    handle.shm_fd = fd_adopt(-1)
-    handle.shm = span_empty<u8>()
-    handle.attached = 0
+impl WorkerHandle
+    # Whether the handle has mapped its worker's region.
+    pub fn is_attached(self: @WorkerHandle) -> bool
+        match @self.worker
+            Some(_) => true
+            None => false
 
-pub fn worker_handle_destroy(handle: *WorkerHandle)
-    if handle.attached != 0 && handle.shm.len > 0
-        munmap(handle.shm)
-        handle.shm = span_empty<u8>()
-        handle.attached = 0
+    # The daemon's slot number for the attached worker.
+    pub fn slot_idx(self: @WorkerHandle) -> Option<i32>
+        match @self.worker
+            Some(w) => Some(w.slot_idx)
+            None => None
 
-    handle.shm_fd.close()
+    # The attached worker's region: a reference that must not outlive the
+    # attachment.
+    pub fn region(self: @WorkerHandle) -> Option<@ShmRegion>
+        match @self.worker
+            Some(w) => Some(@w.region)
+            None => None
 
-    handle.slot_idx = -1
+    # An arena over the attached worker's whole data arena.
+    pub fn arena(self: @WorkerHandle) -> Option<DataArena>
+        match self.region()
+            Some(r) => Some(r.arena())
+            None => None
+
+    # An arena within ring slot `slot_idx`'s part of the attached worker's
+    # data arena (ShmRegion.slot_arena): None when detached or for a slot
+    # outside the ring. Pair it with
+    # zeus_client_peek_request_slot to allocate a request's path and body
+    # in the slot it will be submitted to.
+    pub fn slot_arena(self: @WorkerHandle, slot_idx: i64) -> Option<DataArena>
+        match self.region()
+            Some(r) => r.slot_arena(slot_idx)
+            None => None
+
+    # Take on daemon slot `slot_idx` through `fd`, the memfd the daemon sent,
+    # mapping `size` bytes of it; the handle now owns the fd, and any worker
+    # it held is dropped (unmapped and closed). Err is shm_adopt's; the fd is
+    # closed then too.
+    pub fn attach(self: @&WorkerHandle, slot_idx: i32, fd: Fd, size: i64) -> Result<(), ShmError>
+        let region: ShmRegion = shm_adopt(fd, size)?
+        self.worker = Some(AttachedWorker { slot_idx: slot_idx, region: region })
+        Ok(())
+
+    # Unmap the handle's region, close its fd and leave it with no worker.
+    pub fn detach(self: @&WorkerHandle)
+        self.worker = None
+
+# A handle with no worker.
+pub fn worker_handle_new() -> WorkerHandle
+    WorkerHandle { worker: None }
 
 # ============================================================================
 # Valet Client
@@ -147,16 +187,12 @@ pub fn zeus_client_init(client: *ZeusClient, cfg: *ZeusClientConfig) -> i32
     client.next_request_id = 1
     client.next_dispatch_idx = 0
 
-    # Allocate worker handles (zeroed, then each initialized)
-    client.workers = vec_zeroed<WorkerHandle>(cfg.max_workers as i64)
+    client.workers = vec_with_cap<WorkerHandle>(cfg.max_workers as i64)
+    for _ in 0..cfg.max_workers
+        client.workers.push(worker_handle_new())
     if client.workers.len() != cfg.max_workers as i64
         client.max_workers = 0
         return -1
-
-    var i: i32 = 0
-    while i < cfg.max_workers
-        worker_handle_init(client.workers.get_ptr(i as i64))
-        i = i + 1
 
     return 0
 
@@ -164,7 +200,7 @@ pub fn zeus_client_destroy(client: *ZeusClient)
     # Destroy all worker handles
     var i: i32 = 0
     while i < client.max_workers
-        worker_handle_destroy(client.workers.get_ptr(i as i64))
+        client.workers[i as i64].detach()
         i = i + 1
 
     # Free worker handle array
@@ -373,18 +409,10 @@ pub fn zeus_client_recv_worker(client: *ZeusClient) -> i32
     var i: i32 = 0
     while i < client.max_workers
         let handle: *WorkerHandle = client.workers.get_ptr(i as i64)
-        if handle.slot_idx < 0
-            # Attach to shm
-            match mmap_shared(@shm, msg.shm_size)
-                Ok(m) => handle.shm = m
-                Err(_) =>
-                    shm.close()
-                    return -1
-
-            handle.slot_idx = msg.worker_idx
-            handle.shm_fd = shm
-            handle.attached = 1
-
+        if not handle.is_attached()
+            match handle.attach(msg.worker_idx, shm, msg.shm_size)
+                Ok(_) => pass
+                Err(_) => return -1
             client.worker_count = client.worker_count + 1
             return i
         i = i + 1
@@ -399,7 +427,7 @@ pub fn zeus_client_get_worker(client: *ZeusClient, idx: i32) -> *WorkerHandle
         return null
 
     let handle: *WorkerHandle = client.workers.get_ptr(idx as i64)
-    if handle.slot_idx < 0
+    if not handle.is_attached()
         return null
 
     return handle
@@ -419,7 +447,7 @@ pub fn zeus_client_select_worker(client: *ZeusClient) -> i32
         client.next_dispatch_idx = (client.next_dispatch_idx + 1) % client.max_workers
 
         let handle: *WorkerHandle = client.workers.get_ptr(idx as i64)
-        if handle.slot_idx >= 0 && handle.attached != 0
+        if handle.is_attached()
             return idx
 
         attempts = attempts + 1
@@ -435,58 +463,6 @@ pub fn zeus_client_next_request_id(client: *ZeusClient) -> u64
 # ============================================================================
 # Shared Memory Access
 # ============================================================================
-
-# Calculate offsets (must match shm.ritz layout)
-fn calculate_req_ring_offset(cb: *ControlBlock) -> i64
-    let page_size: i64 = 4096
-    let cb_size: i64 = ((control_block_size() + page_size - 1) / page_size) * page_size
-    return cb_size
-
-fn calculate_resp_ring_offset(cb: *ControlBlock) -> i64
-    let page_size: i64 = 4096
-    let cb_size: i64 = ((control_block_size() + page_size - 1) / page_size) * page_size
-    let req_ring_size: i64 = ((cb.ring_capacity * request_slot_size() + page_size - 1) / page_size) * page_size
-    return cb_size + req_ring_size
-
-fn calculate_arena_offset(cb: *ControlBlock) -> i64
-    let page_size: i64 = 4096
-    let cb_size: i64 = ((control_block_size() + page_size - 1) / page_size) * page_size
-    let req_ring_size: i64 = ((cb.ring_capacity * request_slot_size() + page_size - 1) / page_size) * page_size
-    let resp_ring_size: i64 = ((cb.ring_capacity * response_slot_size() + page_size - 1) / page_size) * page_size
-    return cb_size + req_ring_size + resp_ring_size
-
-# Get control block for a worker
-pub fn worker_handle_get_control_block(handle: *WorkerHandle) -> *ControlBlock
-    if handle.shm.len == 0
-        return null
-    return handle.shm.as_ptr() as *ControlBlock
-
-# Get request ring for a worker
-pub fn worker_handle_get_request_ring(handle: *WorkerHandle) -> *RequestSlot
-    let cb: *ControlBlock = worker_handle_get_control_block(handle)
-    if cb == null
-        return null
-    return handle.shm.get_ptr(calculate_req_ring_offset(cb)) as *RequestSlot
-
-# Get response ring for a worker
-pub fn worker_handle_get_response_ring(handle: *WorkerHandle) -> *ResponseSlot
-    let cb: *ControlBlock = worker_handle_get_control_block(handle)
-    if cb == null
-        return null
-    return handle.shm.get_ptr(calculate_resp_ring_offset(cb)) as *ResponseSlot
-
-# Get arena for a worker
-pub fn worker_handle_get_arena(handle: *WorkerHandle, arena: *DataArena)
-    data_arena_attach(arena, worker_handle_arena_bytes(handle))
-
-# The handle's whole data arena region: from the arena offset the control
-# block's ring geometry gives to the end of the mapping (empty if detached)
-fn worker_handle_arena_bytes(handle: *WorkerHandle) -> Span<u8>
-    let cb: *ControlBlock = worker_handle_get_control_block(handle)
-    if cb == null
-        return span_empty<u8>()
-    handle.shm.from(calculate_arena_offset(cb))
-
 
 # Get the slot index that the next call to `zeus_client_submit_request`
 # will write into (assuming the ring isn't full).  Used by callers that
@@ -504,32 +480,14 @@ pub fn zeus_client_peek_request_slot(client: *ZeusClient, worker_idx: i32) -> i6
     let handle: *WorkerHandle = zeus_client_get_worker(client, worker_idx)
     if handle == null
         return -1
-    let cb: *ControlBlock = worker_handle_get_control_block(handle)
-    if cb == null
-        return -1
+    let region: @ShmRegion = match handle.region()
+        Some(r) => r
+        None => return -1
+    let cb: *ControlBlock = region.control_block()
     if control_block_req_full(cb) != 0
         return -1
-    return control_block_slot_index(cb, cb.req_write_idx)
+    return region.slot_index(cb.req_write_idx)
 
-
-# Get the per-slot arena partition for a worker handle.  See
-# `shm_get_slot_arena` in shm.ritz — same semantics, but driven from
-# the client-side WorkerHandle (which doesn't have a ShmRegion struct).
-#
-# Use this in tandem with `zeus_client_peek_request_slot` to pick where
-# you'll write, then allocate path / body bytes inside that slot's
-# region before submitting.
-pub fn worker_handle_get_slot_arena(handle: *WorkerHandle, slot_idx: i64, arena: *DataArena)
-    let cb: *ControlBlock = worker_handle_get_control_block(handle)
-    if cb == null
-        data_arena_detach(arena)
-        return
-
-    let whole: Span<u8> = worker_handle_arena_bytes(handle)
-    let slot_size: i64 = whole.len / cb.ring_capacity
-    let slot_offset: i64 = slot_idx * slot_size
-
-    data_arena_attach_slot(arena, whole, slot_offset, slot_size)
 
 # ============================================================================
 # Request/Response Operations
@@ -541,17 +499,18 @@ pub fn zeus_client_submit_request(client: *ZeusClient, worker_idx: i32, req: *Re
     if handle == null
         return -1
 
-    let cb: *ControlBlock = worker_handle_get_control_block(handle)
-    if cb == null
-        return -1
+    let region: @ShmRegion = match handle.region()
+        Some(r) => r
+        None => return -1
+    let cb: *ControlBlock = region.control_block()
 
     # Check if ring is full
     if control_block_req_full(cb) != 0
         return -2  # Ring full
 
     # Get target slot
-    let ring: *RequestSlot = worker_handle_get_request_ring(handle)
-    let ring_idx: i64 = control_block_slot_index(cb, cb.req_write_idx)
+    let ring: *RequestSlot = region.request_ring()
+    let ring_idx: i64 = region.slot_index(cb.req_write_idx)
     let target: *RequestSlot = ring + ring_idx
 
     # Copy request
@@ -585,12 +544,10 @@ pub fn zeus_client_wait_response(client: *ZeusClient, worker_idx: i32, resp: *Re
     let handle: *WorkerHandle = zeus_client_get_worker(client, worker_idx)
     if handle == null
         return -1
-    if handle.attached == 0
-        return -1
-
-    let cb: *ControlBlock = worker_handle_get_control_block(handle)
-    if cb == null
-        return -1
+    let region: @ShmRegion = match handle.region()
+        Some(r) => r
+        None => return -1
+    let cb: *ControlBlock = region.control_block()
 
     # Block on the response futex for this specific worker.  Returns 0 if
     # a response is available, -1 on timeout.  Either way we then try to
@@ -604,28 +561,33 @@ pub fn zeus_client_poll_response(client: *ZeusClient, resp: *ResponseSlot, worke
     var i: i32 = 0
     while i < client.max_workers
         let handle: *WorkerHandle = client.workers.get_ptr(i as i64)
-        if handle.slot_idx >= 0 && handle.attached != 0
-            let cb: *ControlBlock = worker_handle_get_control_block(handle)
-            if cb != null && control_block_resp_empty(cb) == 0
-                # Found a response
-                let ring: *ResponseSlot = worker_handle_get_response_ring(handle)
-                let ring_idx: i64 = control_block_slot_index(cb, cb.resp_read_idx)
-                let src: *ResponseSlot = ring + ring_idx
+        let attached: Option<@ShmRegion> = handle.region()
+        let region: @ShmRegion = match attached
+            Some(r) => r
+            None =>
+                i = i + 1
+                continue
+        let cb: *ControlBlock = region.control_block()
+        if control_block_resp_empty(cb) == 0
+            # Found a response
+            let ring: *ResponseSlot = region.response_ring()
+            let ring_idx: i64 = region.slot_index(cb.resp_read_idx)
+            let src: *ResponseSlot = ring + ring_idx
 
-                # Copy response
-                resp.id = src.id
-                resp.status = src.status
-                resp.flags = src.flags
-                resp.headers_offset = src.headers_offset
-                resp.headers_len = src.headers_len
-                resp.body_offset = src.body_offset
-                resp.body_len = src.body_len
+            # Copy response
+            resp.id = src.id
+            resp.status = src.status
+            resp.flags = src.flags
+            resp.headers_offset = src.headers_offset
+            resp.headers_len = src.headers_len
+            resp.body_offset = src.body_offset
+            resp.body_len = src.body_len
 
-                # Advance read index
-                control_block_resp_read_inc(cb)
+            # Advance read index
+            control_block_resp_read_inc(cb)
 
-                *worker_idx = i
-                return 0
+            *worker_idx = i
+            return 0
         i = i + 1
 
     return -1  # No responses
@@ -651,15 +613,16 @@ pub fn zeus_client_peek_response(client: *ZeusClient, worker_idx: i32, expected_
     if handle == null
         return -1
 
-    let cb: *ControlBlock = worker_handle_get_control_block(handle)
-    if cb == null
-        return -1
+    let region: @ShmRegion = match handle.region()
+        Some(r) => r
+        None => return -1
+    let cb: *ControlBlock = region.control_block()
 
     if control_block_resp_empty(cb) != 0
         return 0  # ring empty
 
-    let ring: *ResponseSlot = worker_handle_get_response_ring(handle)
-    let ring_idx: i64 = control_block_slot_index(cb, cb.resp_read_idx)
+    let ring: *ResponseSlot = region.response_ring()
+    let ring_idx: i64 = region.slot_index(cb.resp_read_idx)
     let src: *ResponseSlot = ring + ring_idx
 
     if src.id != expected_id
@@ -715,14 +678,13 @@ pub fn zeus_client_peek_response_slot(client: *ZeusClient, worker_idx: i32, slot
     if handle == null
         return -1
 
-    let cb: *ControlBlock = worker_handle_get_control_block(handle)
-    if cb == null
+    let region: @ShmRegion = match handle.region()
+        Some(r) => r
+        None => return -1
+    if slot_idx < 0 or slot_idx >= region.layout.ring_capacity
         return -1
 
-    if slot_idx < 0 or slot_idx >= cb.ring_capacity
-        return -1
-
-    let ring: *ResponseSlot = worker_handle_get_response_ring(handle)
+    let ring: *ResponseSlot = region.response_ring()
     let src: *ResponseSlot = ring + slot_idx
 
     if src.id != expected_id
@@ -770,17 +732,18 @@ pub fn zeus_client_sweep_resp_ring(client: *ZeusClient, worker_idx: i32) -> i64
     if handle == null
         return 0
 
-    let cb: *ControlBlock = worker_handle_get_control_block(handle)
-    if cb == null
-        return 0
+    let region: @ShmRegion = match handle.region()
+        Some(r) => r
+        None => return 0
+    let cb: *ControlBlock = region.control_block()
 
-    let ring: *ResponseSlot = worker_handle_get_response_ring(handle)
+    let ring: *ResponseSlot = region.response_ring()
     var swept: i64 = 0
     # The condition `resp_read_idx < resp_write_idx` guarantees we never
     # inspect a slot the worker may be mid-writing — the worker advances
     # resp_write_idx only AFTER fully populating the slot.
     while cb.resp_read_idx < cb.resp_write_idx
-        let idx: i64 = control_block_slot_index(cb, cb.resp_read_idx)
+        let idx: i64 = region.slot_index(cb.resp_read_idx)
         let slot: *ResponseSlot = ring + idx
         if slot.id != 0
             break  # this slot is still claimed by some other in-flight task

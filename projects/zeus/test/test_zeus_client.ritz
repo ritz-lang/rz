@@ -10,13 +10,13 @@
 #   4. Socket serves as wakeup mechanism when rings are empty
 
 import ritzlib.io
-import ritzlib.fd { Fd, fd_adopt }
+import ritzlib.fd { Fd, fd_adopt, fd_borrow, memfd_create }
 import ritzlib.net { UnixPair, unix_socketpair }
 import ritzlib.result
 import ritzlib.errno
 import ritzlib.span
-import ritzlib.mapping
-import ritzlib.file_mapping { mmap_shared }
+import ritzlib.file_mapping { MappedFile, map_shared }
+import ritzlib.option
 
 # Import our library
 import zeus.zeus_client
@@ -24,6 +24,7 @@ import zeus.shm
 import zeus.control
 import zeus.ring
 import zeus.arena
+import test.support.regions
 
 # ============================================================================
 # Client Configuration Tests
@@ -78,15 +79,155 @@ fn test_zeus_client_init_destroy() -> i32
 # ============================================================================
 
 [[test]]
-fn test_worker_handle_init() -> i32
-    var handle: WorkerHandle
-    worker_handle_init(@handle)
+fn test_worker_handle_new_is_unattached() -> i32
+    let handle: WorkerHandle = worker_handle_new()
 
-    assert handle.slot_idx == -1
-    assert handle.shm_fd.raw() == -1
-    assert handle.shm.len == 0
+    match handle.slot_idx()
+        Some(_) =>
+            assert false, "no slot"
+        None => pass
+    assert not handle.is_attached()
+    assert mapped_len(@handle) == 0
 
     return 0
+
+# The daemon slot number the attach tests hand a handle.
+const ATTACH_SLOT: i32 = 3
+
+[[test_helper]]
+fn default_shm_size() -> i64
+    var cfg: ShmConfig
+    shm_config_default(@cfg)
+    match shm_calculate_size(@cfg)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the default config has a size"
+            -1
+
+[[test_helper]]
+fn map_of(fd: @Fd, size: i64) -> MappedFile
+    match map_shared(fd, size)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "map_shared"
+            unreachable("the assert stops the test")
+
+# How many bytes of its worker's region the handle has mapped.
+[[test_helper]]
+fn mapped_len(handle: @WorkerHandle) -> i64
+    match handle.region()
+        Some(r) => r.len()
+        None => 0
+
+# A memfd of `size` bytes holding a fresh control block for rings of
+# `ring_capacity` slots, as the daemon sends.
+[[test_helper]]
+fn worker_memfd(size: i64, ring_capacity: i64) -> Fd
+    var memfd: Fd = match memfd_create("zeus_test_worker", 0)
+        Ok(f) => f
+        Err(_) =>
+            assert false, "memfd_create"
+            unreachable("the assert stops the test")
+    match memfd.truncate(size)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "truncate"
+    let mapping: MappedFile = map_of(@memfd, size)
+    let cb: *ControlBlock = mapping.bytes().as_ptr() as *ControlBlock
+    control_block_init(cb)
+    cb.ring_capacity = ring_capacity
+    cb.ring_mask = ring_capacity - 1
+    memfd
+
+[[test_helper]]
+fn attach(handle: @&WorkerHandle, fd: Fd, size: i64)
+    match handle.attach(ATTACH_SLOT, fd, size)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "attach"
+
+[[test_helper]]
+fn assert_closed(raw: i32)
+    match fd_borrow(raw).stat()
+        Ok(_) =>
+            assert false, "the fd is closed"
+        Err(_) => pass
+
+[[test]]
+fn test_worker_handle_attach_then_detach_closes_the_fd() -> i32
+    let size: i64 = default_shm_size()
+    let memfd: Fd = worker_memfd(size, 256)
+    var handle: WorkerHandle = worker_handle_new()
+    attach(@&handle, memfd, size)
+    assert handle.is_attached(), "attached"
+    match handle.slot_idx()
+        Some(n) =>
+            assert n == ATTACH_SLOT, "the daemon's slot number"
+        None =>
+            assert false, "attached to a slot"
+    assert mapped_len(@handle) == size, "the whole region is mapped"
+
+    handle.detach()
+    assert not handle.is_attached(), "detached"
+    assert_closed(memfd.raw())
+    0
+
+[[test]]
+fn test_worker_handle_reattach_closes_the_first_fd() -> i32
+    let size: i64 = default_shm_size()
+    let first: Fd = worker_memfd(size, 256)
+    let second: Fd = worker_memfd(size, 256)
+    var handle: WorkerHandle = worker_handle_new()
+    attach(@&handle, first, size)
+    attach(@&handle, second, size)
+    assert_closed(first.raw())
+    handle.detach()
+    0
+
+[[test]]
+fn test_worker_handle_arenas_follow_the_attachment() -> i32
+    let size: i64 = default_shm_size()
+    var handle: WorkerHandle = worker_handle_new()
+    match handle.arena()
+        Some(_) =>
+            assert false, "a detached handle has no arena"
+        None => pass
+    attach(@&handle, worker_memfd(size, 256), size)
+    match handle.arena()
+        Some(a) =>
+            assert a.mem.len > 0, "the whole data arena"
+            assert a.offset == 0, "allocating from its start"
+        None =>
+            assert false, "an attached handle has an arena"
+    match handle.slot_arena(1)
+        Some(a) =>
+            assert a.offset > 0, "slot 1 starts past slot 0"
+            assert a.mem.len > a.offset, "and has room"
+        None =>
+            assert false, "an attached handle has slot arenas"
+    match handle.slot_arena(256)
+        Some(_) =>
+            assert false, "no slot past the ring"
+        None => pass
+    0
+
+[[test]]
+fn test_worker_handle_refused_attach_closes_the_fd() -> i32
+    let size: i64 = default_shm_size()
+    let memfd: Fd = worker_memfd(size, 3)
+    var handle: WorkerHandle = worker_handle_new()
+    match handle.attach(ATTACH_SLOT, memfd, size)
+        Ok(_) =>
+            assert false, "3 is not a ring capacity"
+        Err(e) =>
+            match e
+                BadRingCapacity(n) =>
+                    assert n == 3, "the refused capacity is reported"
+                _ =>
+                    assert false, "BadRingCapacity"
+    assert not handle.is_attached(), "nothing attached"
+    assert_closed(memfd.raw())
+    0
 
 # ============================================================================
 # Message Protocol Tests
@@ -126,30 +267,29 @@ fn test_client_can_use_attached_shm() -> i32
     var shm_cfg: ShmConfig
     shm_config_default(@shm_cfg)
 
-    var region: ShmRegion
-    let result: i32 = shm_create(@region, @shm_cfg)
-    if result != 0
-        prints("FAIL: shm_create failed\n")
-        return 1
+    let region: ShmRegion = match shm_create(@shm_cfg)
+        Ok(r) => r
+        Err(_) =>
+            prints("FAIL: shm_create failed\n")
+            return 1
 
     # Simulate client attaching (normally via received fd)
-    var client_region: ShmRegion
-    let attach_result: i32 = shm_attach(@client_region, region.fd, region.mem.len)
-    if attach_result != 0
-        prints("FAIL: shm_attach failed\n")
-        shm_destroy(@region)
-        return 1
+    let client_region: ShmRegion = match shm_attach(memfd_of(@region), region.len())
+        Ok(r) => r
+        Err(_) =>
+            prints("FAIL: shm_attach failed\n")
+            return 1
 
     # Client can access control block
-    let cb: *ControlBlock = shm_get_control_block(@client_region)
+    let cb: *ControlBlock = client_region.control_block()
     assert cb != null
 
     # Client can access request ring
-    let req_ring: *RequestSlot = shm_get_request_ring(@client_region)
+    let req_ring: *RequestSlot = client_region.request_ring()
     assert req_ring != null
 
     # Client can write a request
-    let ring_idx: i64 = control_block_slot_index(cb, cb.req_write_idx)
+    let ring_idx: i64 = client_region.slot_index(cb.req_write_idx)
     let slot: *RequestSlot = req_ring + ring_idx
     request_slot_init(slot)
     slot.id = 1
@@ -159,12 +299,8 @@ fn test_client_can_use_attached_shm() -> i32
     # Verify request is readable
     if control_block_req_empty(cb) != 0
         prints("FAIL: request ring should not be empty\n")
-        shm_detach(@client_region)
-        shm_destroy(@region)
         return 1
 
-    shm_detach(@client_region)
-    shm_destroy(@region)
     return 0
 
 # ============================================================================
@@ -245,22 +381,22 @@ fn test_scm_rights_send_recv_fd() -> i32
     var shm_cfg: ShmConfig
     shm_config_default(@shm_cfg)
 
-    var region: ShmRegion
-    let create_result: i32 = shm_create(@region, @shm_cfg)
-    if create_result < 0
-        prints("FAIL: shm_create failed\n")
-        end0.close()
-        end1.close()
-        return 1
+    let region: ShmRegion = match shm_create(@shm_cfg)
+        Ok(r) => r
+        Err(_) =>
+            prints("FAIL: shm_create failed\n")
+            end0.close()
+            end1.close()
+            return 1
 
     # Write magic byte to the shm region
-    region.mem[0] = 0x42  # Magic byte
+    var sent_data: Span<u8> = region.bytes()
+    sent_data[0] = 0x42  # Magic byte
 
     # Send the fd via SCM_RIGHTS
-    let send_result: i32 = scm_rights_send_fd(end0.raw(), region.fd)
+    let send_result: i32 = scm_rights_send_fd(end0.raw(), memfd_of(@region))
     if send_result < 0
         prints("FAIL: scm_rights_send_fd failed\n")
-        shm_destroy(@region)
         end0.close()
         end1.close()
         return 1
@@ -270,7 +406,6 @@ fn test_scm_rights_send_recv_fd() -> i32
     let recv_result: i32 = scm_rights_recv_fd(end1.raw(), @received_fd)
     if recv_result < 0
         prints("FAIL: scm_rights_recv_fd failed\n")
-        shm_destroy(@region)
         end0.close()
         end1.close()
         return 1
@@ -278,37 +413,31 @@ fn test_scm_rights_send_recv_fd() -> i32
     # Verify we got a valid fd
     if received_fd < 0
         prints("FAIL: received_fd is invalid\n")
-        shm_destroy(@region)
         end0.close()
         end1.close()
         return 1
     var received: Fd = fd_adopt(received_fd)
 
     # Map the received fd and check the magic byte
-    var recv_data: Span<u8> = span_empty<u8>()
-    match mmap_shared(@received, region.mem.len)
-        Ok(m) => recv_data = m
+    let recv_map: MappedFile = match map_shared(@received, region.len())
+        Ok(m) => m
         Err(_) =>
             prints("FAIL: mmap of received fd failed\n")
             received.close()
-            shm_destroy(@region)
             end0.close()
             end1.close()
             return 1
 
-    let magic: u8 = recv_data[0]
-    munmap(recv_data)
+    let magic: u8 = recv_map.bytes().get(0)
     if magic != 0x42
         prints("FAIL: magic byte mismatch\n")
         received.close()
-        shm_destroy(@region)
         end0.close()
         end1.close()
         return 1
 
     # Cleanup
     received.close()
-    shm_destroy(@region)
     end0.close()
     end1.close()
     return 0
