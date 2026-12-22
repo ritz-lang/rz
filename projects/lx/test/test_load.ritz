@@ -1,50 +1,24 @@
-# The loader, the initial stack, the guest page tables and the long-mode stub.
+# The guest layout, the initial stack, and the images lx loads.
 import ritzlib.fs { read_file }
 import ritzlib.span { Span, span_from_strview }
-import ritzlib.strview { StrView }
+
+import libvm.load { plan_image }
+import libvm.machine {
+    EXIT_BYTES, EXIT_GPA, GDTR_GPA, GDTR_LIMIT, GDT_GPA, GDT_LEN, KERNEL_GPA, KERNEL_LIMIT,
+    KSTACK_GPA, MAIL_GPA, MAIL_LEN, PAGE, PC_PARK, PC_TSS, PERCPU_BYTES, PERCPU_GPA, PT_GPA,
+    PT_PAGES, RING_COUNT, RING_GPA, RING_STRIDE, STUB_GPA, STUB_LEN, TSS_BYTES, TSS_SEL, VCPU_MAX,
+    VCPU_STUB_GPA, WINDOW_GPA,
+}
 
 import lib.layout {
-    ELF_FILE_GPA, ELF_FILE_MAX, GDT_GPA, GDT_LEN, GDTR_GPA,
-    GDTR_LIMIT, KERNEL_SS, KSTACK_GPA, KSTACK_RSP, LOG_GPA, LXK_GPA,
-    LXK_LIMIT, MAIL_GPA, MAIL_LEN, PAGE, PT_GPA, PT_PAGES, SAVE_NR, U64_MAX,
-    SAVE_R10, SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX, SAVE_RIP, SAVE_RFLAGS, SAVE_RDX,
-    SAVE_RDI,
-    SAVE_RSI, SAVE_RSP, SFMASK, STACK_HI, STACK_LO, EXEC_STACK_LO, STAR, STUB_GPA, STUB_LEN,
-    USER_CS, USER_HI, USER_LO, USER_RFLAGS, USER_SS, VCPU_STUB_GPA, WINDOW_GPA,
-    ANON_LO, ARG_BYTES, ARG_GPA, EXIT_BYTES, EXIT_GPA,
-    IDT_GPA, IDT_BYTES,
-    TSS_BYTES, IDTR_GPA, TSS_SEL,
-    FX_BYTES, FX_MXCSR_OFF, FX_QWORDS, LOG_BYTES,
-    KSTACK_EACH, LXK_CPUS, PC_CALLEE, PC_FX, PC_KSTACK, PC_PF_CR2, PC_PF_ERR, PC_PF_RIP, PC_SAVE,
-    PC_SELF, PC_TSS, PC_USER_SAVE, PERCPU_BYTES, PERCPU_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
-    kstack_top, percpu_page, PC_CPU, PC_CUR, PC_IDLE, PC_PARK,
+    ELF_FILE_GPA, ELF_FILE_MAX, KERNEL_SS, KSTACK_RSP, LOG_GPA, SAVE_NR, SAVE_R10, SAVE_R11,
+    SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX, SAVE_RIP, SAVE_RFLAGS, SAVE_RDX, SAVE_RDI, SAVE_RSI,
+    SAVE_RSP, SFMASK, STACK_HI, STACK_LO, EXEC_STACK_LO, STAR, USER_CS, USER_HI, USER_LO,
+    USER_RFLAGS, USER_SS, ANON_LO, ARG_BYTES, ARG_GPA, IDT_GPA, IDT_BYTES, IDTR_GPA, FX_BYTES,
+    FX_MXCSR_OFF, FX_QWORDS, LOG_BYTES, KSTACK_EACH, PC_CALLEE, PC_FX, PC_KSTACK, PC_PF_CR2,
+    PC_PF_ERR, PC_PF_RIP, PC_SAVE, PC_SELF, PC_USER_SAVE, kstack_top, PC_CPU, PC_CUR, PC_IDLE,
 }
-import lib.load { plan_image, plan_with, load_bias, copy_bytes, Segment }
-import lib.pt { tables_new, tables_at, or_user, Tables }
 import lib.stack { write_linux_stack }
-import lib.stub {
-    write_gdt, write_gdtr, write_stub, write_tss_desc, mail_write, mail_read, Mail, StubError,
-}
-
-fn put_u16(buf: [u8], at: i64, v: i64)
-    buf[at] = (v & 0xFF) as u8
-    buf[at + 1] = ((v >> 8) & 0xFF) as u8
-
-fn put_u32(buf: [u8], at: i64, v: u64)
-    var i: i64 = 0
-    var n: u64 = v
-    while i < 4
-        buf[at + i] = (n & 0xFF) as u8
-        n = n >> 8
-        i += 1
-
-fn put_u64(buf: [u8], at: i64, v: u64)
-    var i: i64 = 0
-    var n: u64 = v
-    while i < 8
-        buf[at + i] = (n & 0xFF) as u8
-        n = n >> 8
-        i += 1
 
 fn word_at(buf: [u8], at: i64) -> u64
     var v: u64 = 0
@@ -53,56 +27,6 @@ fn word_at(buf: [u8], at: i64) -> u64
         v = v | ((buf[at + i] as u64) << ((i as u64) * 8))
         i += 1
     v
-
-fn u32_at(buf: [u8], at: i64) -> u64
-    var v: u64 = 0
-    var i: i64 = 0
-    while i < 4
-        v = v | ((buf[at + i] as u64) << ((i as u64) * 8))
-        i += 1
-    v
-
-fn write_hdr(buf: [u8], kind: i64, machine: i64, entry: u64, phoff: u64, phnum: i64, phentsize: i64)
-    buf[0] = 0x7F
-    buf[1] = 0x45
-    buf[2] = 0x4C
-    buf[3] = 0x46
-    buf[4] = 2
-    buf[5] = 1
-    put_u16(buf, 16, kind)
-    put_u16(buf, 18, machine)
-    put_u64(buf, 24, entry)
-    put_u64(buf, 32, phoff)
-    put_u16(buf, 54, phentsize)
-    put_u16(buf, 56, phnum)
-
-fn write_phdr(buf: [u8], at: i64, p_type: u64, offset: u64, vaddr: u64, filesz: u64, memsz: u64)
-    put_u32(buf, at, p_type)
-    put_u32(buf, at + 4, 5)
-    put_u64(buf, at + 8, offset)
-    put_u64(buf, at + 16, vaddr)
-    put_u64(buf, at + 24, vaddr)
-    put_u64(buf, at + 32, filesz)
-    put_u64(buf, at + 40, memsz)
-
-# Why planning failed, or 0 when it did not. The numbers are this test's.
-[[test_helper]]
-fn image_error(file: [u8], bias: u64) -> i64
-    match plan_image(file, bias)
-        Ok(_) => 0
-        Err(e) =>
-            match e
-                Truncated => 1
-                BadMagic => 2
-                NotElf64 => 3
-                NotLittle => 4
-                NotExec => 5
-                BadMachine => 6
-                NoLoad => 7
-                BadPhdr => 8
-                TooMany => 9
-                Interp => 10
-                Outside => 11
 
 [[test]]
 fn test_layout_matches_the_machine_code() -> i32
@@ -167,8 +91,8 @@ fn test_layout_matches_the_machine_code() -> i32
     assert LOG_GPA + LOG_BYTES <= ARG_GPA, "the arguments follow the log"
     assert LOG_GPA + (32 as u64) <= (0x101000 as u64), "log stays in the first page"
     assert (0x101000 as u64) <= PT_GPA, "page tables follow the first page"
-    assert PT_GPA + (PT_PAGES as u64) * PAGE == LXK_GPA, "lxk follows the boot pool"
-    assert LXK_LIMIT == KSTACK_GPA, "the kernel stack follows lxk"
+    assert PT_GPA + (PT_PAGES as u64) * PAGE == KERNEL_GPA, "lxk follows the boot pool"
+    assert KERNEL_LIMIT == KSTACK_GPA, "the kernel stack follows lxk"
     assert KSTACK_RSP < USER_LO, "the kernel stack is below the user window"
     assert USER_LO < USER_HI, "the user window"
     assert USER_HI == ELF_FILE_GPA, "the file follows the user window"
@@ -198,57 +122,12 @@ fn test_layout_percpu_page_holds_one_vcpus_entry_state() -> i32
     assert (PC_FX & (15 as u64)) == (0 as u64), "fxsave needs 16-byte alignment"
     assert PC_FX + FX_BYTES <= PERCPU_BYTES, "the image ends inside the page"
     assert PERCPU_BYTES == PAGE, "one page each"
-    assert LXK_CPUS == 4, "the resume stub masks the host's vCPU number with $3"
+    assert VCPU_MAX == 4, "the resume stub masks the host's vCPU number with $3"
     assert PERCPU_GPA == (0x104000 as u64), "the resume stub's page base"
     assert (PERCPU_GPA & (PAGE - (1 as u64))) == (0 as u64), "page aligned"
     assert PERCPU_GPA >= RING_GPA + RING_STRIDE * (RING_COUNT as u64), "after the read ring"
-    let pages_end: u64 = PERCPU_GPA + (LXK_CPUS as u64) * PERCPU_BYTES
+    let pages_end: u64 = PERCPU_GPA + (VCPU_MAX as u64) * PERCPU_BYTES
     assert pages_end <= PT_GPA, "every page before the page tables"
-    0
-
-[[test]]
-fn test_write_tss_desc_points_at_a_vcpus_task_state() -> i32
-    var gdt: [72]u8 = [0xEE; 72]
-    let base: u64 = 0x0000_1234_8765_4321
-    match write_tss_desc(@gdt, 56, base)
-        Ok(_) => pass
-        Err(_) =>
-            assert false, "the descriptor fits"
-    assert gdt[56] == 0x67 and gdt[57] == 0x00, "a 104-byte limit"
-    assert gdt[58] == 0x21 and gdt[59] == 0x43 and gdt[60] == 0x65, "base bits 0-23"
-    assert gdt[61] == 0x89, "an available task, never busy"
-    assert gdt[62] == 0x00, "byte granular"
-    assert gdt[63] == 0x87, "base bits 24-31"
-    assert u32_at(@gdt, 64) == (0x1234 as u64), "base bits 32-63"
-    assert u32_at(@gdt, 68) == (0 as u64), "the reserved dword is clear"
-    assert gdt[55] == 0xEE, "the descriptor before is untouched"
-    0
-
-[[test]]
-fn test_write_tss_desc_refuses_a_short_table() -> i32
-    var gdt: [72]u8 = [0; 72]
-    match write_tss_desc(@gdt, 57, PERCPU_GPA)
-        Ok(_) =>
-            assert false, "16 bytes from 57 run past 72"
-        Err(e) =>
-            match e
-                StubError.Short => pass
-                StubError.Range =>
-                    assert false, "a short table is Short"
-    match write_tss_desc(@gdt, -1, PERCPU_GPA)
-        Ok(_) =>
-            assert false, "a negative offset"
-        Err(_) => pass
-    0
-
-[[test]]
-fn test_layout_percpu_page_is_one_page_per_vcpu() -> i32
-    assert percpu_page(0).unwrap_or(0) == PERCPU_GPA, "vCPU 0 has the first page"
-    assert percpu_page(1).unwrap_or(0) == PERCPU_GPA + PERCPU_BYTES, "vCPU 1 the next"
-    let last: u64 = PERCPU_GPA + ((LXK_CPUS - 1) as u64) * PERCPU_BYTES
-    assert percpu_page(LXK_CPUS - 1).unwrap_or(0) == last, "the last"
-    assert percpu_page(LXK_CPUS).is_none(), "one past the last vCPU has none"
-    assert percpu_page(-1).is_none(), "a negative vCPU has none"
     0
 
 [[test]]
@@ -256,82 +135,16 @@ fn test_layout_kstack_top_splits_the_stack_per_vcpu() -> i32
     let boot_top: u64 = KSTACK_RSP - (8 as u64)
     assert kstack_top(0).unwrap_or(0) == boot_top, "vCPU 0 keeps the boot stack's top"
     assert kstack_top(1).unwrap_or(0) == boot_top - KSTACK_EACH, "vCPU 1 starts one share down"
-    for cpu in 0..LXK_CPUS
+    for cpu in 0..VCPU_MAX
         let top: u64 = kstack_top(cpu).unwrap_or(0)
         assert (top & (15 as u64)) == (0 as u64), "16-byte aligned before the call"
         let share_lo: u64 = top + (16 as u64) - KSTACK_EACH
         assert share_lo >= KSTACK_GPA, "each share lies inside the stack region"
-    let shares_end: u64 = KSTACK_GPA + (LXK_CPUS as u64) * KSTACK_EACH
+    let shares_end: u64 = KSTACK_GPA + (VCPU_MAX as u64) * KSTACK_EACH
     assert shares_end == USER_LO, "the shares fill the stack region"
     assert KSTACK_EACH >= (0x10000 as u64), "lxk has run 31 KiB deep; a share keeps twice that"
-    assert kstack_top(LXK_CPUS).is_none(), "one past the last vCPU has none"
+    assert kstack_top(VCPU_MAX).is_none(), "one past the last vCPU has none"
     assert kstack_top(-1).is_none(), "a negative vCPU has none"
-    0
-
-[[test]]
-fn test_stub_enters_long_mode_at_the_patched_entry() -> i32
-    var buf: [64]u8 = [0; 64]
-    match write_stub(@buf, 0x100500, 0x110000, 0x200100)
-        Ok(_) => pass
-        Err(_) =>
-            assert false, "the stub fits"
-    assert buf[48] == 0xEA, "far jump"
-    assert buf[53] == 0x10 and buf[54] == 0x00, "kernel code"
-    assert u32_at(@buf, 8) == (0x620 as u64), "cr4"
-    assert u32_at(@buf, 3) == (0x100500 as u64), "gdtr"
-    assert u32_at(@buf, 16) == (0x110000 as u64), "pml4"
-    assert u32_at(@buf, 49) == (0x200100 as u64), "entry"
-    match write_stub(@buf, 0x100000000, 0, 0)
-        Err(e) =>
-            match e
-                Range => pass
-                Short =>
-                    assert false, "a high address is range"
-        Ok(_) =>
-            assert false, "a high address is refused"
-    var short: [8]u8 = [0; 8]
-    match write_stub(@short, 0, 0, 0)
-        Err(e) =>
-            match e
-                Short => pass
-                Range =>
-                    assert false, "a short buffer is short"
-        Ok(_) =>
-            assert false, "a short buffer is refused"
-    var gdt: [72]u8 = [0; 72]
-    match write_gdt(@gdt)
-        Ok(_) => pass
-        Err(_) =>
-            assert false, "the gdt fits"
-    assert gdt[21] == 0x9B and gdt[22] == 0xAF, "kernel code"
-    assert gdt[53] == 0xFB and gdt[54] == 0xAF, "user code"
-    assert gdt[56] == 0x67 and gdt[57] == 0x00, "task limit"
-    assert gdt[58] == 0x00 and gdt[59] == 0x41 and gdt[60] == 0x10, "vCPU 0's task state"
-    assert gdt[61] == 0x89, "available task"
-    var gdtr: [8]u8 = [0; 8]
-    match write_gdtr(@gdtr, GDT_GPA)
-        Ok(_) => pass
-        Err(_) =>
-            assert false, "the gdtr fits"
-    assert gdtr[0] == 71 and gdtr[1] == 0, "limit"
-    assert u32_at(@gdtr, 2) == GDT_GPA, "base"
-    var slot: [32]u8 = [0; 32]
-    let sent = Mail { elf_gpa: ELF_FILE_GPA, elf_len: 13384, pt_next: 6, guest_bytes: 0x40000000 }
-    match mail_write(@slot, @sent)
-        Ok(_) => pass
-        Err(_) =>
-            assert false, "the mail fits"
-    match mail_read(@slot)
-        Ok(m) =>
-            assert m.elf_gpa == ELF_FILE_GPA, "elf"
-            assert m.elf_len == (13384 as u64), "length"
-            assert m.pt_next == (6 as u64), "next table"
-            assert m.guest_bytes == (0x40000000 as u64), "guest memory"
-        Err(_) =>
-            assert false, "the mail reads back"
-    var old_slot: [24]u8 = [0; 24]
-    assert mail_write(@old_slot, @sent).is_err(), "the guest size does not fit"
-    assert mail_read(@old_slot).is_err(), "a short slot has no guest size"
     0
 
 [[test]]
@@ -400,79 +213,6 @@ fn test_linux_stack_points_at_hello_and_the_aux_vector() -> i32
     0
 
 [[test]]
-fn test_page_table_maps_a_user_leaf_and_refuses_the_rest() -> i32
-    var raw: [4096]u8 = [0; 4096]
-    raw[0] = 0x5A
-    let one: u64 = @raw[0] as u64
-    var kept: Tables = tables_at(one, one, 1, 1)
-    assert raw[0] == 0x5A, "tables_at does not write"
-    assert kept.pages_used() == 1, "the pool continues"
-    var fresh: Tables = tables_new(one, one, 1)
-    assert raw[0] == 0, "tables_new zeros the pool"
-    assert fresh.pages_used() == 1, "page 0 is the pml4"
-    # The pool's guest-physical base has to be a page: a non-leaf entry
-    # stores that address, and the walk masks off the low 12 bits.
-    var mem: [36864]u8 = [0; 36864]
-    let raw_addr: u64 = @mem[0] as u64
-    let virt: u64 = (raw_addr + PAGE - 1) & (U64_MAX - (PAGE - 1))
-    var tables: Tables = tables_new(virt, virt, 8)
-    match tables.map4k(0x200000, 0x200000, false)
-        Ok(_) => pass
-        Err(_) =>
-            assert false, "one supervisor page maps"
-    assert tables.pages_used() == 4, "pml4, pdpt, pd and one pt"
-    assert tables.leaf(0x200000) == ((0x200000 as u64) | (0x63 as u64)), "supervisor leaf"
-    assert or_user(0x63) == (0x67 as u64), "the user bit"
-    match tables.map4k(0x400000, 0x400000, true)
-        Ok(_) => pass
-        Err(_) =>
-            assert false, "a second region maps"
-    assert tables.pages_used() == 5, "the new region takes one pt"
-    assert tables.leaf(0x400000) == ((0x400000 as u64) | (0x67 as u64)), "user leaf"
-    match tables.translate(0x200000)
-        Some(gpa) =>
-            assert gpa == (0x200000 as u64), "supervisor translation"
-        None =>
-            assert false, "the supervisor page translates"
-    assert tables.translate_user(0x200000, 1).is_none(), "ring 3 cannot read a supervisor page"
-    match tables.translate_user(0x400000, 16)
-        Some(gpa) =>
-            assert gpa == (0x400000 as u64), "a user byte"
-        None =>
-            assert false, "a user page translates"
-    assert tables.translate_user(0x400000, 0).is_none(), "an empty range"
-    assert tables.translate_user(0x400000, 4097).is_none(), "longer than a page"
-    assert tables.translate_user(0x400FFF, 2).is_none(), "a range that crosses a page"
-    match tables.map_span(0, 0, false)
-        Ok(_) => pass
-        Err(_) =>
-            assert false, "an empty span"
-    match tables.map_span(0x600000, 8192, true)
-        Ok(_) => pass
-        Err(_) =>
-            assert false, "two pages of one span"
-    assert tables.pages_used() == 6, "the span takes one table"
-    assert tables.leaf(0x600000) == ((0x600000 as u64) | (0x67 as u64)), "the first page of the span"
-    assert tables.leaf(0x601000) == ((0x601000 as u64) | (0x67 as u64)), "the second page of the span"
-    match tables.map_span(U64_MAX - 10, 100, false)
-        Err(e) =>
-            match e
-                Overflow => pass
-                Align | Full =>
-                    assert false, "a wrapping span overflows"
-        Ok(_) =>
-            assert false, "a wrapping span is refused"
-    match tables.map4k(1, 0x200000, false)
-        Err(e) =>
-            match e
-                Align => pass
-                Full | Overflow =>
-                    assert false, "a misaligned address is align"
-        Ok(_) =>
-            assert false, "a misaligned address is refused"
-    0
-
-[[test]]
 fn test_plan_image_reads_the_musl_hello() -> i32
     match read_file("guest/hello-musl")
         Err(_) =>
@@ -503,132 +243,8 @@ fn test_plan_image_reads_the_musl_hello() -> i32
                             assert false, "the hello fits the user window"
     0
 
-fn one_load(buf: [u8], kind: i64, entry: u64, vaddr: u64, filesz: u64, memsz: u64)
-    write_hdr(buf, kind, 62, entry, 64, 1, 56)
-    write_phdr(buf, 64, 1, 0, vaddr, filesz, memsz)
-
 [[test]]
-fn test_plan_image_slides_a_dynamic_image_and_not_an_executable() -> i32
-    var buf: [128]u8 = [0; 128]
-    one_load(@buf, 3, 0x1000, 0x1000, 128, 128)
-    match plan_image(@buf, 0x400000)
-        Err(_) =>
-            assert false, "a dynamic image plans"
-        Ok(image) =>
-            assert image.entry == (0x401000 as u64), "the entry slides"
-            assert image.segs[0].vaddr == (0x401000 as u64), "the load slides"
-            assert image.phdr == (0x401040 as u64), "the phdr slides"
-    one_load(@buf, 2, 0x1000, 0x1000, 128, 128)
-    match plan_image(@buf, 0x400000)
-        Err(_) =>
-            assert false, "an executable plans"
-        Ok(image) =>
-            assert image.entry == (0x1000 as u64), "an executable ignores the bias"
-            assert image.segs[0].vaddr == (0x1000 as u64), "the load stays"
-    0
-
-[[test]]
-fn test_plan_image_refuses_a_file_that_is_not_a_static_image() -> i32
-    var tiny: [32]u8 = [0; 32]
-    assert image_error(@tiny, 0) == 1, "a short file"
-    var buf: [128]u8 = [0; 128]
-    assert image_error(@buf, 0) == 2, "no magic"
-    write_hdr(@buf, 2, 62, 0, 64, 1, 56)
-    buf[4] = 1
-    assert image_error(@buf, 0) == 3, "not elf64"
-    buf[4] = 2
-    buf[5] = 2
-    assert image_error(@buf, 0) == 4, "not little endian"
-    write_hdr(@buf, 1, 62, 0, 64, 1, 56)
-    assert image_error(@buf, 0) == 5, "not an executable"
-    write_hdr(@buf, 2, 3, 0, 64, 1, 56)
-    assert image_error(@buf, 0) == 6, "not x86-64"
-    write_hdr(@buf, 2, 62, 0, 0, 0, 56)
-    assert image_error(@buf, 0) == 7, "no load"
-    write_hdr(@buf, 2, 62, 0, 64, 1, 32)
-    assert image_error(@buf, 0) == 8, "a bad phentsize"
-    write_hdr(@buf, 2, 62, 0, 64, 65, 56)
-    assert image_error(@buf, 0) == 8, "too many program headers"
-    var short_table: [64]u8 = [0; 64]
-    write_hdr(@short_table, 2, 62, 0, 64, 2, 56)
-    assert image_error(@short_table, 0) == 1, "the table runs past the file"
-    one_load(@buf, 2, 0x1000, 0x1000, 4, 1)
-    assert image_error(@buf, 0) == 8, "filesz past memsz"
-    write_hdr(@buf, 2, 62, 0, 64, 1, 56)
-    write_phdr(@buf, 64, 3, 0, 0, 0, 0)
-    assert image_error(@buf, 0) == 10, "an interpreter"
-    write_phdr(@buf, 64, 3, 0, 0, 129, 0)
-    assert image_error(@buf, 0) == 10, "an overlong interpreter"
-    one_load(@buf, 2, 0, 0xFFFFFFFFFFFFFFFF, 0, 2)
-    assert image_error(@buf, 0) == 11, "an address that wraps"
-    var many: [568]u8 = [0; 568]
-    write_hdr(@many, 2, 62, 0x1000, 64, 9, 56)
-    var n: i64 = 0
-    while n < 9
-        let at: i64 = 64 + n * 56
-        write_phdr(@many, at, 1, 0, (0x10000 as u64) + ((n as u64) * (0x1000 as u64)), 0, 1)
-        n += 1
-    assert image_error(@many, 0) == 9, "a ninth load"
-    var both: [192]u8 = [0; 192]
-    write_hdr(@both, 2, 62, 0x401000, 64, 2, 56)
-    write_phdr(@both, 64, 1, 0, 0x400000, 128, 128)
-    write_phdr(@both, 120, 0x6474e551, 0, 0, 0, 0)
-    match plan_image(@both, 0)
-        Ok(image) =>
-            assert image.loads == 1, "GNU_STACK is not a load"
-        Err(_) =>
-            assert false, "a stack header is ignored"
-    0
-
-[[test]]
-fn test_place_copies_the_file_and_zeros_the_rest() -> i32
-    var dest: [8]u8 = [0; 8]
-    var i: i64 = 0
-    while i < 8
-        dest[i] = 0xFF
-        i += 1
-    var file: [4]u8 = [0; 4]
-    file[0] = 0xAB
-    let seg: Segment = Segment { offset: 0, vaddr: 0x400000, filesz: 1, memsz: 4, flags: 0 }
-    match seg.place(@dest, 0x400000, @file)
-        Ok(_) =>
-            assert dest[0] == 0xAB, "the file byte"
-            assert dest[1] == 0, "the first zero"
-            assert dest[3] == 0, "the last zero"
-            assert dest[4] == 0xFF, "past memsz"
-        Err(_) =>
-            assert false, "the segment fits"
-    let low: Segment = Segment { offset: 0, vaddr: 0x3FFFF0, filesz: 1, memsz: 1, flags: 0 }
-    match low.place(@dest, 0x400000, @file)
-        Err(e) =>
-            match e
-                Outside => pass
-                Truncated | BadPhdr | BadMagic | NotElf64 | NotLittle | NotExec | BadMachine | NoLoad | TooMany | Interp =>
-                    assert false, "a low address is outside"
-        Ok(_) =>
-            assert false, "a low address is refused"
-    var out: [4]u8 = [0; 4]
-    var src: [4]u8 = [0; 4]
-    src[0] = 9
-    src[1] = 8
-    assert not copy_bytes(@out, 2, @src, 0, 3), "past the end"
-    assert copy_bytes(@out, 1, @src, 0, 2), "two bytes"
-    assert out[1] == 9 and out[2] == 8, "the bytes landed"
-    0
-
-[[test]]
-fn test_plan_image_accepts_headers_that_are_not_in_a_load() -> i32
-    var buf: [256]u8 = [0; 256]
-    write_hdr(@buf, 2, 62, 0x200000, 64, 1, 56)
-    write_phdr(@buf, 64, 1, 128, 0x200000, 64, 64)
-    match plan_image(@buf, 0)
-        Err(_) =>
-            assert false, "headers outside the load still plan"
-        Ok(image) =>
-            assert image.phdr == 0, "no guest address for the table"
-            assert image.loads == 1, "the one load"
-            assert image.entry == (0x200000 as u64), "entry"
-            assert image.segs[0].vaddr == (0x200000 as u64), "the load"
+fn test_lxk_lies_in_the_kernels_region() -> i32
     match read_file("build/debug/lxk.elf")
         Err(_) =>
             assert false, "lxk is built"
@@ -638,135 +254,8 @@ fn test_plan_image_accepts_headers_that_are_not_in_a_load() -> i32
                 Err(_) =>
                     assert false, "lxk plans"
                 Ok(image) =>
-                    match image.within(LXK_GPA, LXK_LIMIT)
+                    match image.within(KERNEL_GPA, KERNEL_LIMIT)
                         Ok(_) => pass
                         Err(_) =>
                             assert false, "lxk lies in the guest window"
-    0
-
-[[test]]
-fn test_within_requires_the_user_window() -> i32
-    var buf: [128]u8 = [0; 128]
-    one_load(@buf, 2, 0x401000, 0x400000, 128, 128)
-    match plan_image(@buf, 0)
-        Err(_) =>
-            assert false, "the image plans"
-        Ok(image) =>
-            match image.within(USER_LO, USER_HI)
-                Ok(_) => pass
-                Err(_) =>
-                    assert false, "0x400000 is inside the user window"
-            match image.within(0x500000, USER_HI)
-                Err(e) =>
-                    match e
-                        Outside => pass
-                        Truncated | BadPhdr | BadMagic | NotElf64 | NotLittle | NotExec | BadMachine | NoLoad | TooMany | Interp =>
-                            assert false, "a low load is outside"
-                Ok(_) =>
-                    assert false, "a low load is refused"
-    0
-
-fn put_text(buf: [u8], at: i64, text: StrView)
-    var i: i64 = 0
-    while i < text.len
-        buf[at + i] = text.get(i)
-        i += 1
-    buf[at + text.len] = 0
-
-[[test]]
-fn test_plan_records_an_interpreter_path() -> i32
-    let path: StrView = "/lib/ld-musl-x86_64.so.1"
-    let path_n: u64 = (path.len + 1) as u64
-    var buf: [320]u8 = [0; 320]
-    write_hdr(@buf, 2, 62, 0x401000, 64, 3, 56)
-    write_phdr(@buf, 64, 3, 232, 0, path_n, 0)
-    write_phdr(@buf, 120, 1, 0, 0x400000, 64, 64)
-    write_phdr(@buf, 176, 3, 260, 0, 2, 0)
-    put_text(@buf, 232, path)
-    buf[260] = 'a'
-    buf[261] = 0
-    match plan_image(@buf, 0)
-        Err(_) =>
-            assert false, "a real interpreter plans"
-        Ok(image) =>
-            assert image.interp_off == (232 as u64), "the first path"
-            assert image.interp_len == path_n, "the path and its NUL"
-            assert image.loads == 1, "the load"
-    var hdr: [128]u8 = [0; 128]
-    one_load(@hdr, 3, 0, 0, 4096, 4096)
-    match plan_with(@hdr, 4096, 0)
-        Err(_) =>
-            assert false, "the file is longer than the header"
-        Ok(image) =>
-            assert image.loads == 1, "the load is in the file"
-            assert image.segs[0].filesz == (4096 as u64), "filesz is the file's"
-    match plan_image(@hdr, 0)
-        Err(e) =>
-            match e
-                Truncated => pass
-                BadMagic | NotElf64 | NotLittle | NotExec | BadMachine | NoLoad | BadPhdr | TooMany | Interp | Outside =>
-                    assert false, "the buffer does not hold the load"
-        Ok(_) =>
-            assert false, "the buffer does not hold the load"
-    0
-
-[[test]]
-fn test_load_bias_places_a_pie_at_the_floor() -> i32
-    var buf: [128]u8 = [0; 128]
-    one_load(@buf, 3, 0, 0, 128, 128)
-    match load_bias(@buf, 128, 0x400000)
-        Some(bias) =>
-            assert bias == (0x400000 as u64), "vaddr 0 slides to the floor"
-        None =>
-            assert false, "a pie has a bias"
-    match load_bias(@buf, 128, 0x400001)
-        None => pass
-        Some(_) =>
-            assert false, "the floor is a page"
-    one_load(@buf, 2, 0x401000, 0x400000, 128, 128)
-    match load_bias(@buf, 128, 0x400000)
-        Some(bias) =>
-            assert bias == 0, "an executable stays"
-        None =>
-            assert false, "an executable has a bias"
-    one_load(@buf, 3, 0x500000, 0x500000, 128, 128)
-    match load_bias(@buf, 128, 0x400000)
-        None => pass
-        Some(_) =>
-            assert false, "the floor is below the load"
-    var tiny: [32]u8 = [0; 32]
-    match load_bias(@tiny, 32, 0x400000)
-        None => pass
-        Some(_) =>
-            assert false, "a short file has no bias"
-    0
-
-[[test]]
-fn test_large_span_maps_the_pool_in_two_mebibyte_pages() -> i32
-    var mem: [24576]u8 = [0; 24576]
-    let raw_addr: u64 = @mem[0] as u64
-    let virt: u64 = (raw_addr + PAGE - 1) & (U64_MAX - (PAGE - 1))
-    var tables: Tables = tables_new(virt, virt, 5)
-    match tables.map_large_span(0x4000000, 0x40000000 - 0x4000000)
-        Ok(_) => pass
-        Err(_) =>
-            assert false, "the pool maps"
-    assert tables.pages_used() == 3, "pml4, pdpt and one pd: no leaf tables"
-    assert tables.leaf(0x4000000) == ((0x4000000 as u64) | (0x63 as u64)), "the first page, as a 4 KiB leaf"
-    assert tables.leaf(0x3FFFF000) == ((0x3FFFF000 as u64) | (0x63 as u64)), "the last page"
-    assert tables.leaf(0x40000000) == 0, "past the span"
-    match tables.translate(0x4123456)
-        Some(gpa) =>
-            assert gpa == (0x4123456 as u64), "identity inside a large page"
-        None =>
-            assert false, "a pool byte translates"
-    assert tables.translate_user(0x4000000, 1).is_none(), "ring 3 cannot read the pool"
-    match tables.map_large_span(0x4100000, 0x200000)
-        Ok(_) =>
-            assert false, "a start off a large page"
-        Err(_) => pass
-    match tables.map_large_span(0x4000000, 0x100000)
-        Ok(_) =>
-            assert false, "a length off a large page"
-        Err(_) => pass
     0

@@ -1,0 +1,107 @@
+# pt: the boot page tables.
+
+import libvm.machine { PAGE, U64_MAX }
+import libvm.pt { tables_new, tables_at, or_user, Tables }
+
+[[test]]
+fn test_page_table_maps_a_user_leaf_and_refuses_the_rest() -> i32
+    var raw: [4096]u8 = [0; 4096]
+    raw[0] = 0x5A
+    let one: u64 = @raw[0] as u64
+    var kept: Tables = tables_at(one, one, 1, 1)
+    assert raw[0] == 0x5A, "tables_at does not write"
+    assert kept.pages_used() == 1, "the pool continues"
+    var fresh: Tables = tables_new(one, one, 1)
+    assert raw[0] == 0, "tables_new zeros the pool"
+    assert fresh.pages_used() == 1, "page 0 is the pml4"
+    # The pool's guest-physical base has to be a page: a non-leaf entry
+    # stores that address, and the walk masks off the low 12 bits.
+    var mem: [36864]u8 = [0; 36864]
+    let raw_addr: u64 = @mem[0] as u64
+    let virt: u64 = (raw_addr + PAGE - 1) & (U64_MAX - (PAGE - 1))
+    var tables: Tables = tables_new(virt, virt, 8)
+    match tables.map4k(0x200000, 0x200000, false)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "one supervisor page maps"
+    assert tables.pages_used() == 4, "pml4, pdpt, pd and one pt"
+    assert tables.leaf(0x200000) == ((0x200000 as u64) | (0x63 as u64)), "supervisor leaf"
+    assert or_user(0x63) == (0x67 as u64), "the user bit"
+    match tables.map4k(0x400000, 0x400000, true)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a second region maps"
+    assert tables.pages_used() == 5, "the new region takes one pt"
+    assert tables.leaf(0x400000) == ((0x400000 as u64) | (0x67 as u64)), "user leaf"
+    match tables.translate(0x200000)
+        Some(gpa) =>
+            assert gpa == (0x200000 as u64), "supervisor translation"
+        None =>
+            assert false, "the supervisor page translates"
+    assert tables.translate_user(0x200000, 1).is_none(), "ring 3 cannot read a supervisor page"
+    match tables.translate_user(0x400000, 16)
+        Some(gpa) =>
+            assert gpa == (0x400000 as u64), "a user byte"
+        None =>
+            assert false, "a user page translates"
+    assert tables.translate_user(0x400000, 0).is_none(), "an empty range"
+    assert tables.translate_user(0x400000, 4097).is_none(), "longer than a page"
+    assert tables.translate_user(0x400FFF, 2).is_none(), "a range that crosses a page"
+    match tables.map_span(0, 0, false)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an empty span"
+    match tables.map_span(0x600000, 8192, true)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "two pages of one span"
+    assert tables.pages_used() == 6, "the span takes one table"
+    assert tables.leaf(0x600000) == ((0x600000 as u64) | (0x67 as u64)), "the first page of the span"
+    assert tables.leaf(0x601000) == ((0x601000 as u64) | (0x67 as u64)), "the second page of the span"
+    match tables.map_span(U64_MAX - 10, 100, false)
+        Err(e) =>
+            match e
+                Overflow => pass
+                Align | Full =>
+                    assert false, "a wrapping span overflows"
+        Ok(_) =>
+            assert false, "a wrapping span is refused"
+    match tables.map4k(1, 0x200000, false)
+        Err(e) =>
+            match e
+                Align => pass
+                Full | Overflow =>
+                    assert false, "a misaligned address is align"
+        Ok(_) =>
+            assert false, "a misaligned address is refused"
+    0
+
+[[test]]
+fn test_large_span_maps_the_pool_in_two_mebibyte_pages() -> i32
+    var mem: [24576]u8 = [0; 24576]
+    let raw_addr: u64 = @mem[0] as u64
+    let virt: u64 = (raw_addr + PAGE - 1) & (U64_MAX - (PAGE - 1))
+    var tables: Tables = tables_new(virt, virt, 5)
+    match tables.map_large_span(0x4000000, 0x40000000 - 0x4000000)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the pool maps"
+    assert tables.pages_used() == 3, "pml4, pdpt and one pd: no leaf tables"
+    assert tables.leaf(0x4000000) == ((0x4000000 as u64) | (0x63 as u64)), "the first page, as a 4 KiB leaf"
+    assert tables.leaf(0x3FFFF000) == ((0x3FFFF000 as u64) | (0x63 as u64)), "the last page"
+    assert tables.leaf(0x40000000) == 0, "past the span"
+    match tables.translate(0x4123456)
+        Some(gpa) =>
+            assert gpa == (0x4123456 as u64), "identity inside a large page"
+        None =>
+            assert false, "a pool byte translates"
+    assert tables.translate_user(0x4000000, 1).is_none(), "ring 3 cannot read the pool"
+    match tables.map_large_span(0x4100000, 0x200000)
+        Ok(_) =>
+            assert false, "a start off a large page"
+        Err(_) => pass
+    match tables.map_large_span(0x4000000, 0x100000)
+        Ok(_) =>
+            assert false, "a length off a large page"
+        Err(_) => pass
+    0

@@ -435,6 +435,9 @@ Harland is POSIX-*shaped*, not POSIX. The strategy is
   - `lx` is a native program that creates a VM and runs `lxk`, a small
     Linux-ABI guest kernel written in Ritz (not Linux), with the Linux
     binaries at guest ring 3;
+  - the VM itself (boot memory, vCPUs, the run loop, the hypercall ring) is
+    [`../libvm`](../libvm), which knows nothing of Linux: `lx` answers its
+    guest's own requests through `libvm.serve`'s `ExitHandler`;
   - `linux` opens an Alpine shell; `linux CMD...` runs one command;
   - the Alpine root is `/home/.linux/alpine`, and the host's `/home` is
     visible at the same path.

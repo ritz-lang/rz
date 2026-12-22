@@ -1,0 +1,93 @@
+# window: guest memory by guest-physical address.
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+
+import libvm.error { VmError }
+import libvm.machine { CPU_GPA, WINDOW_GPA }
+import libvm.window { GuestMemory, Window }
+
+import test.support.guest_window { WINDOW_BYTES, fresh_bytes, fresh_window }
+
+const END: u64 = WINDOW_GPA + WINDOW_BYTES
+
+[[test]]
+fn test_over_takes_whole_pages_that_hold_the_fixed_layout() -> i32
+    let bytes: Span<u8> = fresh_bytes()
+    assert Window.over(bytes).is_some(), "the smallest window"
+    assert Window.over(bytes.slice(0, bytes.len - 1)).is_none(), "a byte short"
+    assert Window.over(bytes.slice(1, bytes.len)).is_none(), "off a page"
+    0
+
+[[test]]
+fn test_mapped_is_zeroed_and_refuses_a_size_that_is_no_window() -> i32
+    match Window.mapped(WINDOW_BYTES)
+        Ok(w) =>
+            assert w.word(CPU_GPA) == 0, "fresh memory is zero"
+        Err(_) =>
+            assert false, "the smallest window maps"
+    match Window.mapped(4096)
+        Ok(_) =>
+            assert false, "a page holds no guest"
+        Err(e) =>
+            match e
+                Guest(_) => pass
+                NoHardware | NoVirt | Host =>
+                    assert false, "too small is the guest's fault"
+    match Window.mapped(0)
+        Ok(_) =>
+            assert false, "nothing to map"
+        Err(e) =>
+            match e
+                Host(what, why) =>
+                    assert what.eq("the guest window") and why.code() == Errno.Inval.code(), "mmap's refusal"
+                NoHardware | NoVirt | Guest =>
+                    assert false, "mmap refused it"
+    0
+
+[[test]]
+fn test_within_is_only_ranges_wholly_in_guest_memory() -> i32
+    let w: Window = fresh_window()
+    match w.within(END - 8, 8)
+        Some(range) =>
+            assert range.len == 8, "the last 8 bytes"
+            assert range.ptr as u64 == w.bytes.ptr as u64 + WINDOW_BYTES - 8, "where they are"
+        None =>
+            assert false, "the last word is guest memory"
+    assert w.within(END - 7, 8).is_none(), "one byte past the end"
+    assert w.within(WINDOW_GPA - 1, 8).is_none(), "below the window"
+    assert w.within(WINDOW_GPA, -1).is_none(), "a negative length"
+    assert w.within(WINDOW_GPA, w.bytes.len + 1).is_none(), "longer than guest memory"
+    assert w.within(0xFFFF_FFFF_FFFF_FFFF, 8).is_none(), "an address that would wrap"
+    0
+
+[[test]]
+fn test_words_are_little_endian_at_their_address() -> i32
+    let w: Window = fresh_window()
+    w.set_word(CPU_GPA, 0x1122_3344_5566_7788)
+    assert w.word(CPU_GPA) == 0x1122_3344_5566_7788, "round trip"
+    let raw: Span<u8> = w.fixed(CPU_GPA, 8)
+    assert raw[0] == 0x88 and raw[7] == 0x11, "the guest's byte order"
+    assert w.word(CPU_GPA + 8) == 0 and w.word(CPU_GPA - 8) == 0, "its neighbours are untouched"
+    0
+
+[[test]]
+fn test_write_copies_all_or_nothing() -> i32
+    let w: Window = fresh_window()
+    assert w.write(END - 3, "abc"), "it just fits"
+    assert w.bytes[w.bytes.len - 3] == 'a' and w.bytes[w.bytes.len - 1] == 'c', "the bytes"
+    assert not w.write(END - 2, "xyz"), "one byte too many"
+    assert w.bytes[w.bytes.len - 2] == 'b', "nothing was written"
+    assert not w.write(0, "abc"), "below the window"
+    0
+
+[[test]]
+fn test_map_passes_the_hosts_refusal_on() -> i32
+    let memory = GuestMemory { vm: 0, window: fresh_window() }
+    match memory.map(END, memory.window.fixed(WINDOW_GPA, 4096))
+        Ok(_) =>
+            assert false, "Linux has no VM to map into"
+        Err(e) =>
+            assert e.code() == Errno.NoSys.code(), "why"
+    0

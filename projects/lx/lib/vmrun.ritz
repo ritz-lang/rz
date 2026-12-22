@@ -1,122 +1,69 @@
-# Run one Linux image in its own VM: build the guest windows, load lxk and
-# the image, and drive the vCPUs until the guest leaves an exit word.
+# Run one Linux image in its own VM: put lxk, the image and its setup in
+# guest memory, and drive the vCPUs (libvm.guest) until the guest leaves an
+# exit word.
 #
-# The guest's sockets reach netd over its exchange mapped into the guest
-# (lib.netmap, tier 2g) once lxk asks; LX_NET=1g in the environment keeps
-# them on the hypercall ring (tier 1g). With LX_EXITS set, the VM exits the
-# guest made are printed on stderr when it ends.
+# With LX_EXITS set, the VM exits the guest made are printed on stderr when
+# it ends.
 
-import ritzlib.errno { Errno }
-import ritzlib.fd { Fd, fd_borrow }
-import ritzlib.mapping { mmap_anon }
-import ritzlib.net_addr { Ipv4Addr }
+import ritzlib.option { Option }
 import ritzlib.os.env { env_get }
 import ritzlib.result { Result }
-import ritzlib.span { Span, span_from_ptr }
+import ritzlib.span { Span }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.time { sleep_ms }
-import ritzlib.timedread { wait_readable }
-import ritzlib.vm {
-    vm_create, vcpu_create, vm_destroy, vm_map, vcpu_exits, vcpu_set_rip, vcpu_run_shared,
-    vcpu_start, vcpu_wait,
-}
 
-import lib.proc { CPU_LIMIT }
+import libvm.boot { BootMemory }
+import libvm.error { VmError }
+import libvm.guest { Guest, OnPark, run_to_exit }
+import libvm.load { Image, plan_image }
+import libvm.machine { KERNEL_GPA, KERNEL_LIMIT }
+
 import lib.args { GuestSetup, write_arg_block, write_launch_path, write_no_args, write_setup }
-import lib.hyring {
-    OP_NET, OP_NET_CLOSE, OP_NET_MAP, OP_NET_PARK, OP_READ, OP_WAIT, STATE_DONE, STATE_SUBMITTED,
-    WAIT_FOREVER,
-}
+import lib.hostnet { HostNet }
 import lib.layout {
-    ARG_BYTES, ARG_GPA, CPU_GPA, CPU_TAKEN, EFAULT, ELF_FILE_GPA,
-    ELF_FILE_MAX, EXIT_GPA, EXIT_MAGIC, GDT_GPA, GDT_LEN, GDTR_GPA, KSTACK_GPA,
-    LXK_GPA, LXK_LIMIT, MAIL_GPA, MAIL_LEN, PAGE, PARK_GPA, PARK_SLICE,
-    PT_GPA, PT_PAGES, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
-    STUB_GPA, STUB_LEN, USER_LO, VCPU_COUNT_GPA, VCPU_STUB_GPA, WINDOW_GPA,
-    CONCURRENT_GPA, PC_PARK, PERCPU_BYTES, PERCPU_GPA,
-    EXCHANGE_BYTES, EXCHANGE_GPA, NET_MAP_GPA, NET_SPAN_BYTES, NET_STATE_BYTES, NET_STATE_GPA,
+    ARG_BYTES, ARG_GPA, ELF_FILE_GPA, ELF_FILE_MAX, EXCHANGE_GPA, NET_SPAN_BYTES,
 }
-import lib.load { plan_image, copy_bytes, Image }
-import lib.memplan { guest_plan, GuestPlan, PlanError, POOL_GPA }
-import lib.netcall { EISCONN, ENETDOWN, EOPNOTSUPP, STAGE_BYTES }
-import lib.netlink { BridgeError, HarlandLink, lease_dns_server, link_mtu }
-import lib.netmap { MapRecord, MAP_RECORD_BYTES, map_record_store }
-import lib.netsvc { NetService, attach_service, net_close, net_close_all, net_serve }
-import lib.pt { tables_new, Tables }
-import lib.stub { write_gdt, write_gdtr, write_stub, mail_write, Mail }
+import lib.memplan { GuestPlan, PlanError, POOL_GPA, guest_plan }
 
 # Why a guest did not run to an exit code.
 pub enum RunError
-    NoHardware              # the host's CPU has no SVM or VMX at all
-    NoVirt(Errno)           # the host refused a VM: why
     Memory(u64, PlanError)  # the guest memory asked for, in bytes, has no plan
-    Guest(StrView)          # the guest could not be built, or stopped without an exit word
-    Host(StrView, Errno)    # a host call failed: which one, and why
+    Vm(VmError)             # the guest could not be built or run
+
+# Where the block that write_no_args leaves ends.
+const NO_ARGS_BYTES: i64 = 8
 
 const MISMATCH_FIX: StrView = "fix: rebuild the image so /bin/linux and /bin/lxk.elf come from one lx"
-const NO_HARDWARE: StrView = "this machine has no hardware virtualisation (VMX or SVM); lx needs one"
 const NO_HARDWARE_FIX: StrView = "fix: run on a CPU with VMX or SVM: under qemu, `-accel kvm -cpu host`, or `+svm,+npt` on TCG"
-
-# Why the host refused a VM. The kernel answers NoDev on a CPU with
-# neither SVM nor VMX.
-pub fn vm_refused(e: Errno) -> RunError
-    match e
-        Errno.NoDev => RunError.NoHardware
-        _ => RunError.NoVirt(e)
-
-# Why the host refused a vCPU of a VM it made.
-pub fn vcpu_refused(e: Errno) -> RunError
-    match e
-        Errno.NoDev => RunError.NoHardware
-        _ => RunError.Host("vcpu create", e)
 
 impl RunError
     pub fn describe(self: RunError) -> String
         var out: String = string_new()
         match self
-            NoHardware => out.push_str(NO_HARDWARE)
-            NoVirt(e) => format_into(@&out, "no virtual machine: {e.message()}")
             Memory(bytes, e) =>
                 match e
                     TooSmall =>
                         format_into(@&out, "guest memory of {bytes} bytes is too small for lxk's pool")
                     TooLarge =>
                         format_into(@&out, "guest memory of {bytes} bytes is above the host's cap")
-            Guest(what) => out.push_str(what)
-            Host(what, e) =>
-                if self.guest_stopped()
-                    format_into(@&out, "the guest kernel stopped: {what} failed: {e.message()}")
-                else
-                    format_into(@&out, "{what} failed: {e.message()}")
+            Vm(e) =>
+                out.push_str(e.describe().as_view())
+                match e
+                    NoHardware => out.push_str("; lx needs one")
+                    NoVirt | Guest | Host => pass
         out
 
     # One line: what to do about it.
     pub fn fix(self: RunError) -> StrView
-        if self.guest_stopped()
-            return "fix: the host's serial log has its `[vm] exit` line; report it with that"
         match self
-            NoHardware => NO_HARDWARE_FIX
-            NoVirt(_) => "fix: turn on SVM or VMX, or give qemu `+svm,+npt`"
             Memory(_, _) => "fix: set LX_MEMORY_MIB to whole MiB from 1 to 1024, or unset it"
-            Guest(_) => MISMATCH_FIX
-            Host(_, _) => MISMATCH_FIX
-
-    # Whether the host ended the guest's VM: a run that fails with EIO or
-    # EFAULT is lxk crashing or touching memory it was not given, not a
-    # mismatch of the image's parts.
-    fn guest_stopped(self: RunError) -> bool
-        match self
-            Host(what, e) =>
-                if not what.eq("run")
-                    return false
+            Vm(e) =>
+                if e.guest_stopped()
+                    return "fix: the host's serial log has its `[vm] exit` line; report it with that"
                 match e
-                    Errno.Io | Errno.Fault => true
-                    _ => false
-            NoHardware => false
-            NoVirt(_) => false
-            Memory(_, _) => false
-            Guest(_) => false
+                    NoHardware => NO_HARDWARE_FIX
+                    NoVirt(_) => "fix: turn on SVM or VMX, or give qemu `+svm,+npt`"
+                    Guest | Host => MISMATCH_FIX
 
 # Talk prints the guest banner on stdout. Quiet keeps a pipe stage's stdout
 # for the guest alone.
@@ -124,677 +71,86 @@ pub enum GuestReport
     Talk
     Quiet
 
-fn at_gpa(window: Span<u8>, gpa: u64, len: i64) -> Span<u8>
-    let off: i64 = (gpa - WINDOW_GPA) as i64
-    window.slice(off, off + len)
+# The program lxk starts: its file, the guest path it came from and its
+# argument words, none for lxk's own test program.
+struct Program
+    elf: Span<u8>
+    exe: StrView
+    args: [StrView]
 
-# Map the pages `vaddr` occupies. `vaddr + memsz` does not wrap: the
-# planner already refused an image where it would.
-fn map_load(tables: @&Tables, vaddr: u64, memsz: u64, user: bool) -> Result<(), RunError>
-    let start: u64 = vaddr - (vaddr & (PAGE - 1))
-    let end: u64 = vaddr + memsz
-    match tables.map_span(start, end - start, user)
-        Ok(_) => Ok(())
-        Err(_) => Err(RunError.Guest("guest map failed"))
-
-fn place_loads(tables: @&Tables, window: Span<u8>, image: @Image, file: Span<u8>, user: bool) -> Result<(), RunError>
-    var i: i64 = 0
-    while i < image.loads
-        let seg = image.segs[i]
-        map_load(tables, seg.vaddr, seg.memsz, user)?
-        match seg.place(window, WINDOW_GPA, file)
-            Ok(_) => pass
-            Err(_) => return Err(RunError.Guest("a load does not fit"))
-        i += 1
-    Ok(())
-
-fn u64_at(window: Span<u8>, gpa: u64) -> u64
-    let off: i64 = (gpa - WINDOW_GPA) as i64
-    if off < 0 or off > window.len - 8
-        return 0
-    var v: u64 = 0
-    var i: i64 = 0
-    while i < 8
-        v = v | ((window[off + i] as u64) << ((i as u64) * 8))
-        i += 1
-    v
-
-# The guest's sockets and the link to netd that serves them. Both are
-# large (the link's exchange is over 1 MiB) and valid all zero, so they are
-# static rather than on the stack; only run reaches them.
-var g_net: NetService
-var g_link: HarlandLink
-# The guest's exchange is mapped (OP_NET_MAP): lxk owns its rings, and the
-# host's link only parks on it.
-var g_mapped: bool
-
-const HOST_READ_MAX: i64 = 256
-const SPIN_CAP: i64 = 10000
-const PARK_BYTES: i64 = 4              # layout.PC_PARK is a u32
-const INPUT_SLICE_MS: i32 = 50
-# The longest bounded wait served at once.
-const WAIT_SLICE_CAP_MS: i32 = 1000
-
-fn put_u64_at(window: Span<u8>, gpa: u64, value: u64)
-    let off: i64 = (gpa - WINDOW_GPA) as i64
-    if off < 0 or off > window.len - 8
-        return
-    var n: u64 = value
-    var i: i64 = 0
-    while i < 8
-        window[off + i] = (n & 0xFF) as u8
-        n = n >> 8
-        i += 1
-
-fn write_user(window: Span<u8>, gpa: u64, src: [u8], n: i64) -> bool
-    if gpa < WINDOW_GPA or n < 0 or n > src.len
-        return false
-    let off_u: u64 = gpa - WINDOW_GPA
-    if off_u > 9223372036854775807
-        return false
-    let off: i64 = off_u as i64
-    if n > window.len or off > window.len - n
-        return false
-    var i: i64 = 0
-    while i < n
-        window[off + i] = src[i]
-        i += 1
-    true
-
-# How long the host may wait for a guest's terminal input. Taking turns,
-# the guest is stopped anyway, so until input comes; with its vCPUs running
-# at once, one slice, so the host gets back to restarting the other vCPU.
-enum InputWait
-    Block
-    Slice
-
-# True when `fd` has input, or is not pollable (the read decides), within
-# what `wait` allows.
-fn input_ready(fd: @Fd, wait: InputWait) -> bool
-    match wait
-        InputWait.Block =>
-            await_input(fd)
-            true
-        InputWait.Slice =>
-            match wait_readable(fd, INPUT_SLICE_MS)
-                Ok(ready) => ready
-                Err(_) => true
-
-# Finish the read posted at the slot `base`, or, with no input within
-# `wait`, leave it posted: false then. The host read blocks, so the kernel
-# can run the other end of the pipe.
-fn finish_read(window: Span<u8>, base: u64, wait: InputWait) -> bool
-    let fd_u: u64 = u64_at(window, base + 16)
-    let gpa: u64 = u64_at(window, base + 24)
-    let len_u: u64 = u64_at(window, base + 32)
-    var n: i64 = HOST_READ_MAX
-    if len_u < (HOST_READ_MAX as u64)
-        n = len_u as i64
-    if n < 0
-        n = 0
-    var buf: [256]u8 = [0; 256]
-    let borrowed = fd_borrow(fd_u as i32)
-    var result: i64 = EFAULT
-    if n == 0
-        result = 0
-    else
-        if not input_ready(@borrowed, wait)
-            return false
-        match borrowed.read(span_from_ptr<u8>(@buf[0], n))
-            Ok(got) =>
-                if got > 0
-                    if write_user(window, gpa, @buf, got)
-                        result = got
-                    else
-                        result = EFAULT
-                else
-                    result = got
-            Err(e) => result = -(e.code() as i64)
-    put_u64_at(window, base + 48, result as u64)
-    put_u64_at(window, base, STATE_DONE)
-    true
-
-# Wait until `fd` has input, a slice at a time. A read that sleeps on a pty
-# was seen not to wake for a later write from the master, while a poll
-# does: so the read below runs only once there is something to read.
-fn await_input(fd: @Fd)
-    loop
-        match wait_readable(fd, INPUT_SLICE_MS)
-            Ok(ready) =>
-                if ready
-                    return
-            Err(_) => return            # not pollable: the read decides
-
-# Wait until the slot's fd has input, or its limit in milliseconds passes.
-# A wait for ever that `wait` cuts short stays posted: false then.
-fn finish_wait(window: Span<u8>, base: u64, wait: InputWait) -> bool
-    let fd: Fd = fd_borrow(u64_at(window, base + 16) as i32)
-    let limit: u64 = u64_at(window, base + 32)
-    if limit == WAIT_FOREVER
-        if not input_ready(@fd, wait)
-            return false
-    else
-        let ms: i32 = if limit > (WAIT_SLICE_CAP_MS as u64) then WAIT_SLICE_CAP_MS else limit as i32
-        match wait_readable(@fd, ms)
-            Ok(_) => pass
-            Err(_) => pass              # the guest polls again on the next pass
-    put_u64_at(window, base + 48, 0)
-    put_u64_at(window, base, STATE_DONE)
-    true
-
-# How long an island waits for netd to make it a bridge port: an attach
-# and one answer, slow only under an emulated CPU.
-const BRIDGE_WAIT_MS: i64 = 60000
-
-# Make this process's netd attachment, the one its guest's sockets use, a
-# port on the lx0 bridge: the address they are bound to. Call it before the
-# guest starts.
-pub fn join_bridge() -> Result<Ipv4Addr, BridgeError>
-    g_link.join_lx0(BRIDGE_WAIT_MS)
-
-# Answer the socket call staged at the slot's address, in the stage.
-fn finish_net(window: Span<u8>, base: u64)
-    let gpa: u64 = u64_at(window, base + 24)
-    let end: u64 = WINDOW_GPA + (window.len as u64)
-    let inside: bool = gpa >= WINDOW_GPA and gpa <= end - (STAGE_BYTES as u64)
-    var result: i64 = EFAULT
-    if g_mapped
-        result = EOPNOTSUPP
-    else if inside
-        result = net_serve(@&g_net, @&g_link, at_gpa(window, gpa, STAGE_BYTES))
-    put_u64_at(window, base + 48, result as u64)
-    put_u64_at(window, base, STATE_DONE)
-
-# Map netd's exchange and fresh pages for lxk's socket state into the
-# guest, and answer with the MapRecord; the guest's calls go to netd
-# directly from then on. LX_NET=1g keeps them on the ring.
-fn finish_net_map(window: Span<u8>, base: u64, vm: i64)
-    let result: i64 = match map_exchange(window, vm)
-        Ok(_) => 0
-        Err(e) => e
-    put_u64_at(window, base + 48, result as u64)
-    put_u64_at(window, base, STATE_DONE)
-
-fn map_exchange(window: Span<u8>, vm: i64) -> Result<(), i64>
-    match env_get("LX_NET")
-        Some(tier) =>
-            if tier.eq("1g")
-                return Err(EOPNOTSUPP)
-        None => pass
-    if g_mapped
-        return Err(EISCONN)
-    if not attach_service(@&g_net, @&g_link)
-        return Err(ENETDOWN)
-    let state: Span<u8> = match mmap_anon(NET_STATE_BYTES as i64)
-        Ok(m) => m
-        Err(e) => return Err(-(e.code() as i64))
-    match vm_map(vm, NET_STATE_GPA, state.ptr as u64, NET_STATE_BYTES)
-        Ok(_) => pass
-        Err(e) => return Err(-(e.code() as i64))      # the pages go with the process
-    # The exchange last: a guest refused here never saw it.
-    match vm_map(vm, EXCHANGE_GPA, g_link.session.region, EXCHANGE_BYTES)
-        Ok(_) => pass
-        Err(e) => return Err(-(e.code() as i64))
-    let rec = MapRecord { handle: g_link.session.handle, dns: lease_dns_server(), mtu: link_mtu() }
-    if not map_record_store(at_gpa(window, NET_MAP_GPA, MAP_RECORD_BYTES), rec)
-        return Err(EFAULT)
-    g_mapped = true
-    Ok(())
-
-# Sleep until netd posts to the mapped exchange, or the slot's limit in
-# milliseconds passes.
-fn finish_net_park(window: Span<u8>, base: u64)
-    let limit: u64 = u64_at(window, base + 32)
-    let cap: u64 = WAIT_SLICE_CAP_MS as u64
-    let ms: i64 = if limit > cap then cap as i64 else limit as i64
-    if g_mapped
-        if not g_link.wait(ms, false)
-            pass                        # netd is gone: the guest's next call says so
-    put_u64_at(window, base + 48, 0)
-    put_u64_at(window, base, STATE_DONE)
-
-# Over the mapped exchange lxk is the request ring's one producer and
-# closes its own sockets: the host's close would be a second producer.
-fn finish_net_close(window: Span<u8>, base: u64)
-    if not g_mapped
-        net_close(@&g_net, @&g_link, u64_at(window, base + 16) as i64)
-    put_u64_at(window, base + 48, 0)
-    put_u64_at(window, base, STATE_DONE)
-
-# What one pass over the ring did.
-struct RingPass
-    served: bool            # a slot was completed
-    waiting: bool           # a read or wait is left posted: no input within the InputWait
-
-# Socket calls first: a terminal wait may last until a key, and a guest
-# that posted a socket call is waiting on it, not on the terminal.
-fn service_ring(window: Span<u8>, vm: i64, wait: InputWait) -> RingPass
-    var served: bool = false
-    var waiting: bool = false
-    var served_net: bool = false
-    for i in 0..RING_COUNT
-        let base: u64 = RING_GPA + (i as u64) * RING_STRIDE
-        if u64_at(window, base) == STATE_SUBMITTED
-            let op: u64 = u64_at(window, base + 8)
-            if op == OP_NET
-                finish_net(window, base)
-                served = true
-                served_net = true
-            else if op == OP_NET_CLOSE
-                finish_net_close(window, base)
-                served = true
-            else if op == OP_NET_MAP
-                finish_net_map(window, base, vm)
-                served = true
-                served_net = true
-            else if op == OP_NET_PARK
-                finish_net_park(window, base)
-                served = true
-                served_net = true
-    for j in 0..RING_COUNT
-        let base: u64 = RING_GPA + (j as u64) * RING_STRIDE
-        let state: u64 = u64_at(window, base)
-        let op: u64 = u64_at(window, base + 8)
-        if state == STATE_SUBMITTED and op == OP_READ
-            if finish_read(window, base, wait)
-                served = true
-            else
-                waiting = true
-        else if state == STATE_SUBMITTED and op == OP_WAIT and not served_net
-            if finish_wait(window, base, wait)
-                served = true
-            else
-                waiting = true
-    RingPass { served: served, waiting: waiting }
-
-fn guest_code(window: Span<u8>) -> i32
-    let magic: u64 = u64_at(window, EXIT_GPA)
-    let code: u64 = u64_at(window, EXIT_GPA + 8)
-    if magic == EXIT_MAGIC and code <= 255
-        return code as i32
-    -1
-
-# How the guest's vCPUs run.
-pub enum Drive
-    AtOnce              # each on a runner CPU of its own, at once (VcpuStart, VcpuWait)
-    InTurn              # on runners, one at a time, each until it parks
-    Here                # one at a time on this process's CPU (VcpuRun): one vCPU, or VMX
-
-# The drive for a guest of `vcpus` vCPUs, from the host's answer to the
-# first vcpu_start. Two or more run at once only on a runner CPU each: on
-# a shared CPU a vCPU that waits for a sibling (lxk's lock) waits until the
-# host preempts it. Err is any refusal but NoSys.
-pub fn drive_for(started: Result<i64, Errno>, vcpus: i64) -> Result<Drive, Errno>
-    match started
-        Ok(spread) =>
-            if vcpus >= 2 and spread >= vcpus
-                return Ok(Drive.AtOnce)
-            Ok(Drive.InTurn)
-        Err(e) =>
-            match e
-                Errno.NoSys => Ok(Drive.Here)
-                _ => Err(e)
-
-# The drive of a one-vCPU guest whose probe the host ran on this CPU,
-# sharing it (`ran`): Here, so its hypercalls are served inline, not by a
-# runner parking for this process. None when the host refused it there:
-# the runners decide (drive_for).
-pub fn probed_drive(ran: Result<(), Errno>) -> Option<Drive>
-    match ran
-        Ok(_) => Some(Drive.Here)
-        Err(_) => None
-
-# x86 HLT: the drive probe's one instruction.
-const HLT: u8 = 0xF4
-
-# The guest's VM and its vCPUs, how they run, and its memory.
-struct Guest
-    vm: i64
-    vcpus: [i64]            # the caller's ids, vCPU 0 first
-    drive: Drive
-    window: Span<u8>
-
-impl Guest
-    # Settle the drive before the guest's first instruction, which reads
-    # CONCURRENT_GPA: vCPU 0 is run (one vCPU) or started at a lone HLT in
-    # the vCPU stub (rewritten before a sibling runs it), so the host's
-    # answer arrives with no guest code run. vCPU 0 is left to enter at
-    # `entry`.
-    fn settle(self: @&Guest, entry: u64) -> Result<(), RunError>
-        let probe: Span<u8> = at_gpa(self.window, VCPU_STUB_GPA, 1)
-        probe[0] = HLT
-        match vcpu_set_rip(self.vcpus[0], VCPU_STUB_GPA)
-            Ok(_) => pass
-            Err(e) => return Err(RunError.Host("rip", e))
-        self.drive = self.probe()?
-        let at_once: u64 = match self.drive
-            Drive.AtOnce => 1
-            Drive.InTurn | Drive.Here => 0
-        match self.drive
-            Drive.AtOnce | Drive.InTurn => self.halted(0)?
-            Drive.Here => pass
-        put_u64_at(self.window, CONCURRENT_GPA, at_once)
-        match vcpu_set_rip(self.vcpus[0], entry)
-            Ok(_) => Ok(())
-            Err(e) => Err(RunError.Host("rip", e))
-
-    # How vCPU 0's run at the probe HLT says the vCPUs run: Here for one
-    # vCPU the host ran on this CPU, else from the first vcpu_start.
-    fn probe(self: @Guest) -> Result<Drive, RunError>
-        if self.vcpus.len == 1
-            match probed_drive(vcpu_run_shared(self.vcpus[0]))
-                Some(d) => return Ok(d)
-                None => pass
-        match drive_for(vcpu_start(self.vcpus[0]), self.vcpus.len)
-            Ok(d) => Ok(d)
-            Err(e) => Err(RunError.Host("start", e))
-
-    # Run vCPU `k` until it halts.
-    fn run(self: @&Guest, k: i64) -> Result<(), RunError>
-        match self.drive
-            Drive.Here =>
-                match vcpu_run_shared(self.vcpus[k])
-                    Ok(_) => Ok(())
-                    Err(e) => Err(RunError.Host("run", e))
-            Drive.AtOnce | Drive.InTurn =>
-                self.start(k)?
-                self.halted(k)
-
-    # Start vCPU `k` on its runner.
-    fn start(self: @Guest, k: i64) -> Result<(), RunError>
-        match vcpu_start(self.vcpus[k])
-            Ok(_) => Ok(())
-            Err(e) => Err(RunError.Host("start", e))
-
-    # The vCPU of the next halt, of any started one.
-    fn any_halted(self: @Guest) -> Result<i64, RunError>
-        match vcpu_wait(self.vm)
-            Ok(seen) => Ok(seen)
-            Err(e) => Err(RunError.Host("run", e))
-
-    # Wait for the halt of vCPU `k`, the only one started.
-    fn halted(self: @Guest, k: i64) -> Result<(), RunError>
-        if self.any_halted()? != k
-            return Err(RunError.Guest("the other vCPU halted"))
-        Ok(())
-
-# Settle how the vCPUs run, run vCPU 0 from the boot stub, then the guest
-# until its exit word.
-fn booted(window: Span<u8>, args: [StrView], guest: @&Guest) -> Result<i32, RunError>
-    guest.settle(STUB_GPA)?
-    guest.run(0)?
-    match guest.drive
-        Drive.AtOnce => resumed_at_once(window, args, guest)
-        Drive.InTurn | Drive.Here => resumed_in_turn(window, args, guest)
-
-# vCPU `k` halted: why it parked (PARK_IDLE or PARK_SLICE), its park word
-# then cleared; 0 for a halt that was no park, the guest's end without an
-# exit word.
-fn take_park(window: Span<u8>, k: i64) -> u64
-    let page: u64 = PERCPU_GPA + (k as u64) * PERCPU_BYTES
-    let word: Span<u8> = at_gpa(window, page + PC_PARK, PARK_BYTES)
-    var why: u64 = 0
-    for i in 0..PARK_BYTES
-        why = why | ((word[i] as u64) << ((i as u64) * 8))
-        word[i] = 0
-    put_u64_at(window, PARK_GPA, 0)
-    why
-
-# How long a sibling may take to read its number at CPU_GPA, in polls a
-# millisecond apart.
-const TAKE_POLLS: i64 = 30000
-
-# Start every vCPU but 0 for the first time, into lxk at `resume` through
-# the vCPU stub. CPU_GPA names one vCPU at a time: each is started once the
-# last has taken its number (CPU_TAKEN).
-fn start_siblings(window: Span<u8>, guest: @Guest, resume: u64) -> Result<(), RunError>
-    let stub: Span<u8> = at_gpa(window, VCPU_STUB_GPA, STUB_LEN)
-    match write_stub(stub, GDTR_GPA, PT_GPA, resume)
-        Ok(_) => pass
-        Err(_) => return Err(RunError.Guest("vcpu stub"))
-    for k in 1..guest.vcpus.len
-        put_u64_at(window, CPU_GPA, k as u64)
-        match vcpu_set_rip(guest.vcpus[k], VCPU_STUB_GPA)
-            Ok(_) => pass
-            Err(e) => return Err(RunError.Host("rip", e))
-        guest.start(k)?
-        var polls: i64 = 0
-        while u64_at(window, CPU_GPA) != CPU_TAKEN
-            if polls == TAKE_POLLS
-                return Err(RunError.Guest("a sibling did not take its number"))
-            sleep_ms(1)
-            polls += 1
-    Ok(())
-
-# The vCPUs run at once, each on its runner: each park is served and that
-# vCPU restarted while the others run on. The siblings start at vCPU 0's
-# first park. vCPU 0 has just halted.
-fn resumed_at_once(window: Span<u8>, args: [StrView], guest: @Guest) -> Result<i32, RunError>
-    var spins: i64 = 0
-    var siblings_started: bool = false
-    var k: i64 = 0
-    loop
-        let coded: i32 = guest_code(window)
-        if coded >= 0
-            return Ok(coded)
-        if args.len == 0 or k < 0 or k >= guest.vcpus.len
-            return Err(RunError.Guest("guest halted"))
-        let why: u64 = take_park(window, k)
-        if why == 0
-            return Err(RunError.Guest("guest halted"))
-        let resume: u64 = u64_at(window, RESUME_GPA)
-        if resume == 0
-            return Err(RunError.Guest("guest halted"))
-        if not siblings_started
-            start_siblings(window, guest, resume)?
-            siblings_started = true
-        # A completed request is progress, and so is a slice that ran out;
-        # a park spent waiting for input is not a spin.
-        let pass: RingPass = service_ring(window, guest.vm, InputWait.Slice)
-        if pass.served or why == PARK_SLICE
-            spins = 0
-        else if not pass.waiting
-            spins += 1
-            if spins > SPIN_CAP
-                return Err(RunError.Guest("guest halted"))
-        match vcpu_set_rip(guest.vcpus[k], resume)
-            Ok(_) => pass
-            Err(e) => return Err(RunError.Host("rip", e))
-        guest.start(k)?
-        k = guest.any_halted()?
-
-# The vCPUs take turns: vCPU 0 until it parks, then each sibling from that
-# park until its own, then the host serves the ring.
-fn resumed_in_turn(window: Span<u8>, args: [StrView], guest: @&Guest) -> Result<i32, RunError>
-    var spins: i64 = 0
-    var entered: [CPU_LIMIT]bool = [false; CPU_LIMIT]
-    loop
-        let coded: i32 = guest_code(window)
-        if coded >= 0
-            return Ok(coded)
-        if args.len == 0
-            return Err(RunError.Guest("guest halted"))
-        let parked: u64 = u64_at(window, PARK_GPA)
-        if parked == 0
-            return Err(RunError.Guest("guest halted"))
-        put_u64_at(window, PARK_GPA, 0)
-        var progressed: bool = parked == PARK_SLICE
-        spins += 1
-        if spins > SPIN_CAP
-            return Err(RunError.Guest("guest halted"))
-        let resume: u64 = u64_at(window, RESUME_GPA)
-        if resume == 0
-            return Err(RunError.Guest("guest halted"))
-        for cpu in 1..guest.vcpus.len
-            put_u64_at(window, CPU_GPA, cpu as u64)
-            var entry: u64 = resume
-            if not entered[cpu]
-                let stub: Span<u8> = at_gpa(window, VCPU_STUB_GPA, STUB_LEN)
-                match write_stub(stub, GDTR_GPA, PT_GPA, resume)
-                    Ok(_) => pass
-                    Err(_) => return Err(RunError.Guest("vcpu stub"))
-                entry = VCPU_STUB_GPA
-            match vcpu_set_rip(guest.vcpus[cpu], entry)
-                Ok(_) => pass
-                Err(e) =>
-                    return Err(RunError.Host("rip", e))
-            guest.run(cpu)?
-            entered[cpu] = true
-            let coded_b: i32 = guest_code(window)
-            if coded_b >= 0
-                return Ok(coded_b)
-            if u64_at(window, PARK_GPA) == PARK_SLICE
-                progressed = true
-            put_u64_at(window, PARK_GPA, 0)
-        # Every completed request is progress, and so is a slice that ran
-        # out. Long downloads and long computations can take more than
-        # SPIN_CAP round trips without a single empty park.
-        let pass: RingPass = service_ring(window, guest.vm, InputWait.Block)
-        if pass.served or progressed
-            spins = 0
-        put_u64_at(window, CPU_GPA, 0)
-        match vcpu_set_rip(guest.vcpus[0], resume)
-            Ok(_) => pass
-            Err(e) =>
-                return Err(RunError.Host("rip", e))
-        guest.run(0)?
+# lxk's image, checked against the room the guest gives its kernel, and
+# `elf_bytes` against its staging area.
+fn plan_lxk(lxk_bytes: Span<u8>, elf_bytes: Span<u8>) -> Result<Image, VmError>
+    if (elf_bytes.len as u64) > ELF_FILE_MAX
+        return Err(VmError.Guest("elf is too large"))
+    let lxk: Image = match plan_image(lxk_bytes, 0)
+        Ok(image) => image
+        Err(_) => return Err(VmError.Guest("lxk does not plan"))
+    match lxk.within(KERNEL_GPA, KERNEL_LIMIT)
+        Ok(_) => Ok(lxk)
+        Err(_) => Err(VmError.Guest("lxk is not a guest"))
 
 # Run `elf_bytes` under lxk with `args` and the guest `setup`. `exe` is the
 # guest path the image came from. The value is the guest's exit code.
 pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrView, setup: @GuestSetup, report: GuestReport) -> Result<i32, RunError>
-    if (elf_bytes.len as u64) > ELF_FILE_MAX
-        return Err(RunError.Guest("elf is too large"))
-    let lxk: Image = match plan_image(lxk_bytes, 0)
+    let lxk: Image = match plan_lxk(lxk_bytes, elf_bytes)
         Ok(image) => image
-        Err(_) => return Err(RunError.Guest("lxk does not plan"))
-    match lxk.within(LXK_GPA, LXK_LIMIT)
-        Ok(_) => pass
-        Err(_) => return Err(RunError.Guest("lxk is not a guest"))
+        Err(e) => return Err(RunError.Vm(e))
     let plan: GuestPlan = match guest_plan(setup.memory)
         Ok(p) => p
         Err(e) => return Err(RunError.Memory(setup.memory, e))
-    let mapped: Span<u8> = match mmap_anon(plan.window_bytes() as i64)
-        Ok(m) => m
-        Err(e) =>
-            return Err(RunError.Host("the guest window", e))
-    if mapped.ptr == 0 as *u8 or ((mapped.ptr as u64) & (PAGE - 1)) != 0
-        return Err(RunError.Guest("window is not a page"))
-    let pt_virt: u64 = (mapped.ptr as u64) + (PT_GPA - WINDOW_GPA)
-    var tables: Tables = tables_new(pt_virt, PT_GPA, PT_PAGES)
-    let low: u64 = (PT_GPA + (PT_PAGES as u64) * PAGE) - WINDOW_GPA
-    match tables.map_span(WINDOW_GPA, low, false)
-        Ok(_) => pass
-        Err(_) => return Err(RunError.Guest("guest map failed"))
-    place_loads(@&tables, mapped, @lxk, lxk_bytes, false)?
-    match tables.map_span(KSTACK_GPA, USER_LO - KSTACK_GPA, false)
-        Ok(_) => pass
-        Err(_) => return Err(RunError.Guest("guest map failed"))
-    match tables.map_large_span(POOL_GPA, plan.end - POOL_GPA)
-        Ok(_) => pass
-        Err(_) => return Err(RunError.Guest("guest map failed"))
-    match tables.map_large_span(EXCHANGE_GPA, NET_SPAN_BYTES)
-        Ok(_) => pass
-        Err(_) => return Err(RunError.Guest("guest map failed"))
+    let program = Program { elf: elf_bytes, exe: exe, args: args }
+    match run_planned(@lxk, lxk_bytes, @plan, @program, setup, report)
+        Ok(code) => Ok(code)
+        Err(e) => Err(RunError.Vm(e))
+
+fn run_planned(
+    lxk: @Image, lxk_bytes: Span<u8>, plan: @GuestPlan, program: @Program, setup: @GuestSetup,
+    report: GuestReport,
+) -> Result<i32, VmError>
+    var boot: BootMemory = BootMemory.new(plan.window_bytes())?
+    boot.load_kernel(lxk, lxk_bytes)?
+    boot.map_large(POOL_GPA, plan.end - POOL_GPA)?
+    boot.map_large(EXCHANGE_GPA, NET_SPAN_BYTES)?
     # An exec stages any image up to ELF_FILE_MAX there, not only this one.
-    match tables.map_span(ELF_FILE_GPA, ELF_FILE_MAX, false)
-        Ok(_) => pass
-        Err(_) => return Err(RunError.Guest("guest map failed"))
-    let elf_at: i64 = (ELF_FILE_GPA - WINDOW_GPA) as i64
-    if not copy_bytes(mapped, elf_at, elf_bytes, 0, elf_bytes.len)
-        return Err(RunError.Guest("elf does not fit"))
-    let gdt: Span<u8> = at_gpa(mapped, GDT_GPA, GDT_LEN)
-    match write_gdt(gdt)
-        Ok(_) => pass
-        Err(_) => return Err(RunError.Guest("gdt does not fit"))
-    let gdtr: Span<u8> = at_gpa(mapped, GDTR_GPA, 8)
-    match write_gdtr(gdtr, GDT_GPA)
-        Ok(_) => pass
-        Err(_) => return Err(RunError.Guest("gdtr does not fit"))
-    let stub: Span<u8> = at_gpa(mapped, STUB_GPA, STUB_LEN)
-    match write_stub(stub, GDTR_GPA, PT_GPA, lxk.entry)
-        Ok(_) => pass
-        Err(_) => return Err(RunError.Guest("stub does not fit"))
-    let mail: Span<u8> = at_gpa(mapped, MAIL_GPA, MAIL_LEN)
-    let note = Mail {
-        elf_gpa: ELF_FILE_GPA, elf_len: elf_bytes.len as u64,
-        pt_next: tables.pages_used() as u64, guest_bytes: setup.memory,
-    }
-    match mail_write(mail, @note)
-        Ok(_) => pass
-        Err(_) => return Err(RunError.Guest("mail does not fit"))
-    let arg_page: Span<u8> = at_gpa(mapped, ARG_GPA, ARG_BYTES)
-    if args.len == 0
-        match write_no_args(arg_page)
-            Ok(_) => pass
-            Err(_) => return Err(RunError.Guest("args do not fit"))
-        write_guest_text(arg_page, 8, exe, setup)?
-    else
-        let packed: i64 = match write_arg_block(arg_page, args)
-            Ok(at) => at
-            Err(_) => return Err(RunError.Guest("args do not fit"))
-        write_guest_text(arg_page, packed, exe, setup)?
-    put_u64_at(mapped, EXIT_GPA, 0)
-    put_u64_at(mapped, EXIT_GPA + 8, 0)
-    put_u64_at(mapped, PARK_GPA, 0)
-    put_u64_at(mapped, CPU_GPA, 0)
-    if setup.cpus < 1 or setup.cpus > CPU_LIMIT
-        return Err(RunError.Guest("invalid CPU count"))
-    put_u64_at(mapped, VCPU_COUNT_GPA, setup.cpus as u64)
-    put_u64_at(mapped, RESUME_GPA, 0)
-    # Taking turns until Guest.settle hears the host's runners.
-    put_u64_at(mapped, CONCURRENT_GPA, 0)
-    let vm: i64 = match vm_create()
-        Ok(id) => id
-        Err(e) => return Err(vm_refused(e))
-    defer release_vm(vm)
-    var handles: [CPU_LIMIT]i64
-    let all: [i64] = @handles
-    let cpus: [i64] = all[0..setup.cpus]
-    for cpu in 0..cpus.len
-        cpus[cpu] = match vcpu_create(vm)
-            Ok(id) => id
-            Err(e) => return Err(vcpu_refused(e))
-    match vm_map(vm, WINDOW_GPA, mapped.ptr as u64, plan.window_bytes())
-        Ok(_) => pass
-        Err(e) =>
-            return Err(RunError.Host("vm map", e))
+    boot.map(ELF_FILE_GPA, ELF_FILE_MAX)?
+    if not boot.window.write(ELF_FILE_GPA, program.elf)
+        return Err(VmError.Guest("elf does not fit"))
+    boot.post(ELF_FILE_GPA, program.elf.len, setup.memory)?
+    write_arguments(boot.window.fixed(ARG_GPA, ARG_BYTES as i64), program, setup)?
+    var guest: Guest = Guest.new(boot.window, setup.cpus)?
     match report
         GuestReport.Talk => print("lx: guest\n")
         GuestReport.Quiet => pass
-    var guest = Guest { vm: vm, vcpus: cpus, drive: Drive.Here, window: mapped }
-    g_mapped = false
-    let ran: Result<i32, RunError> = booted(mapped, args, @&guest)
-    report_exits(@guest)
-    net_close_all(@&g_net, @&g_link)
+    var net: HostNet = HostNet.new()
+    let on_park: OnPark = if program.args.len == 0 then OnPark.Fail else OnPark.Resume
+    let ran: Result<i32, VmError> = run_to_exit(@&guest, @&net, on_park)
+    report_exits(@guest, @net)
+    net.close()
     ran
 
 # With LX_EXITS set, the VM exits the guest made, all vCPUs together, and
 # which way its sockets went: a benchmark's measure of a network tier.
-fn report_exits(guest: @Guest)
+fn report_exits(guest: @Guest, net: @HostNet)
     match env_get("LX_EXITS")
-        Some(_) => pass
-        None => return
-    var total: u64 = 0
-    for k in 0..guest.vcpus.len
-        match vcpu_exits(guest.vcpus[k])
-            Ok(n) =>
-                total += n
-            Err(_) => pass
-    let tier: StrView = if g_mapped then "2g" else "1g"
-    eprint("lx: vm exits {total} net {tier}\n")
+        Some(_) => eprint("lx: vm exits {guest.exits()} net {net.tier()}\n")
+        None => pass
 
-# Give the guest's VM and its vCPUs back: the kernel has few. A refusal
-# leaves them to the kernel.
-fn release_vm(vm: i64)
-    match vm_destroy(vm)
-        Ok(_) => pass
-        Err(_) => pass
-
-# The launch path and the setup after the argument block at `at`.
-fn write_guest_text(page: Span<u8>, at: i64, exe: StrView, setup: @GuestSetup) -> Result<(), RunError>
-    let after: i64 = match write_launch_path(page, at, exe)
+# The argument block lxk reads: the words, the launch path and the setup.
+fn write_arguments(page: Span<u8>, program: @Program, setup: @GuestSetup) -> Result<(), VmError>
+    let too_long: VmError = VmError.Guest("args do not fit")
+    var at: i64 = NO_ARGS_BYTES
+    if program.args.len == 0
+        match write_no_args(page)
+            Ok(_) => pass
+            Err(_) => return Err(too_long)
+    else
+        at = match write_arg_block(page, program.args)
+            Ok(n) => n
+            Err(_) => return Err(too_long)
+    let after: i64 = match write_launch_path(page, at, program.exe)
         Ok(n) => n
-        Err(_) => return Err(RunError.Guest("args do not fit"))
+        Err(_) => return Err(too_long)
     match write_setup(page, after, setup)
         Ok(_) => Ok(())
-        Err(_) => Err(RunError.Guest("the guest setup does not fit"))
+        Err(_) => Err(VmError.Guest("the guest setup does not fit"))
