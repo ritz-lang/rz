@@ -796,7 +796,7 @@ the plan's names with the names staged before the change.
 | `net_attach`, `dig_transport` | the attach prologue and the DNS transport, shared with `init`, `resolvd` and the TCP boot tests | `libnet`, as `libnet.attach` and `libnet.dns_transport` (done) |
 | `dig`, `dig_cli` | the DNS client; its codec is `projects/dns` | `projects/dns/harland`, a package of its own beside dns's Linux `dig`, as `dig.harland`: `libnet` depends on `dns`, so `dns` cannot depend on `libnet` (done) |
 | `resolvd`, `resolvd_probe`, `resolve`, `resolvctl`, `confine`, with `dns_sys`, `sys_mount`, `resolvctl_channel`, `resolve_cli`, `confine_cli` | the DNS resolver service, its clients and its boot-test probe; the resolver core is `projects/dns` | `projects/dns/harland`, beside `dig.harland`, at the same image paths (done) |
-| `jamz` | the music player: WAV, FLAC and MP3 on the HDA output | its own package, `projects/jamz` |
+| `jamz` | the music player: WAV, FLAC, MP3 and Ogg Vorbis on the HDA output | its own package, `projects/jamz` |
 | `linker.ld`, `linker_pie.ld`, `linker_spawned.ld`, `user.ld` | what a Harland link reads | `projects/ritz/runtime/harland/`, beside `ritz_start.harland.*` |
 | `libharland.ritz`, `portable_hello.ritz` | built and imported by nothing | deleted |
 | `test/test_dig_cli.ritz`, `test_net_show.ritz`, `test_ping_cli.ritz`, `test_confine_cli.ritz`, `test_dns_sys.ritz`, `test_resolvctl_limits.ritz`, `test_resolve_cli.ritz` | host tests of the above | with their modules (done) |

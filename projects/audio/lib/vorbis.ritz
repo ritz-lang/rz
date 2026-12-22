@@ -17,7 +17,7 @@ import ritzlib.math.trig { sin }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
-import decoder { AudioFormat, Decoder, DecodeError }
+import decoder { AudioFormat, Decoder, DecodeError, MAX_RATE, MIN_RATE }
 import sample { SampleEncoding, float_to_s16 }
 import vorbis_bits { VorbisBits, vorbis_ilog }
 import vorbis_codebook { VorbisError, vorbis_field, vorbis_flag }
@@ -31,7 +31,8 @@ import vorbis_setup {
 
 const HALF_PI: f64 = 1.57079632679489661923
 const FLOOR1_MAX_VALUES: i64 = 65
-const HEADER_PACKETS: i64 = 3
+# The packets before a stream's audio: identification, comment, setup.
+pub const HEADER_PACKETS: i64 = 3
 const MAX_CHANNELS: i64 = 2
 # The identification header's channel count is 8 bits.
 const MAX_STREAM_CHANNELS: i64 = 256
@@ -70,6 +71,7 @@ pub struct VorbisSynth
     prev_n: i64                 # its size; 0 before the first block
     pcm: Vec<i16>               # the last packet's output, interleaved
     pcm_frames: i64
+    taken: i64                  # how many of them `take` and `skip` have passed
 
 
 impl VorbisSynth
@@ -110,7 +112,8 @@ impl VorbisSynth
             prev: vec_zeroed<f64>(channels * long),
             prev_n: 0,
             pcm: vec_zeroed<i16>(channels * long),
-            pcm_frames: 0
+            pcm_frames: 0,
+            taken: 0
         }
 
     # Forgets the block before, as at the start of the stream: the next
@@ -118,6 +121,7 @@ impl VorbisSynth
     pub fn reset(self: @&VorbisSynth)
         self.prev_n = 0
         self.pcm_frames = 0
+        self.taken = 0
 
     # The size of the block audio packet `packet` codes. NotAudio for a
     # header packet, MissingMode for a mode the setup lacks, Truncated when
@@ -137,13 +141,42 @@ impl VorbisSynth
         self.decode_spectrum(@&r, mapping_at, shape.n)?
         self.uncouple(mapping_at, shape.n / 2)
         self.synthesize(@shape)
-        let frames: i64 = if self.prev_n == 0 then 0 else self.prev_n / 4 + shape.n / 4
+        let frames: i64 = overlap_frames(self.prev_n, shape.n)
         self.overlap(shape.n)
         Ok(frames)
 
     # The last packet's output: `frames` frames of interleaved s16.
     pub fn pcm(self: @VorbisSynth) -> [i16]
         self.pcm[0..(self.pcm_frames * self.setup.ident.channels)]
+
+    # The frames of the last packet's output not yet taken or skipped.
+    pub fn left(self: @VorbisSynth) -> i64
+        self.pcm_frames - self.taken
+
+    # Moves the next frames of the last packet's output into the front of
+    # `out`: as many as are left, as `out` holds whole, and at most `most`.
+    # Returns the frames moved.
+    pub fn take(self: @&VorbisSynth, out: [i16], most: i64) -> i64
+        let channels: i64 = self.setup.ident.channels
+        let room: i64 = out.len / channels
+        var frames: i64 = self.left()
+        if room < frames
+            frames = room
+        if most < frames
+            frames = most
+        let from: i64 = self.taken * channels
+        for i in 0..(frames * channels)
+            out[i] = self.pcm[from + i]
+        self.taken += frames
+        frames
+
+    # Passes over up to `most` frames of the last packet's output. Returns
+    # the frames passed.
+    pub fn skip(self: @&VorbisSynth, most: i64) -> i64
+        let left: i64 = self.left()
+        let frames: i64 = if most < left then most else left
+        self.taken += frames
+        frames
 
     fn read_shape(self: @VorbisSynth, r: @&VorbisBits) -> Result<BlockShape, VorbisError>
         if vorbis_flag(r)?
@@ -298,11 +331,12 @@ impl VorbisSynth
         let channels: i64 = self.setup.ident.channels
         let long: i64 = self.setup.ident.blocksize_long
         let pn: i64 = self.prev_n
+        self.taken = 0
         if pn != 0
             # Where this block starts, in the block before's samples.
             let start: i64 = (3 * pn) / 4 - n / 4
             let from: i64 = pn / 2
-            let frames: i64 = pn / 4 + n / 4
+            let frames: i64 = overlap_frames(pn, n)
             for f in 0..frames
                 let t: i64 = from + f
                 for c in 0..channels
@@ -318,6 +352,12 @@ impl VorbisSynth
         for i in 0..(channels * long)
             self.prev[i] = self.block[i]
         self.prev_n = n
+
+
+# The frames a block of `n` samples adds after one of `prev`: from the
+# centre of one to the centre of the other. 0 when there is none before it.
+pub fn overlap_frames(prev: i64, n: i64) -> i64
+    if prev == 0 then 0 else prev / 4 + n / 4
 
 
 # The floor channel `c` of `mapping` uses.
@@ -343,7 +383,6 @@ pub struct VorbisDecoder
     next_packet: i64            # the next packet to decode
     format: AudioFormat
     pos: i64                    # the next stream frame `read` returns
-    pcm_next: i64               # the next frame of synth's output `read` returns
 
 
 impl VorbisDecoder
@@ -351,27 +390,19 @@ impl VorbisDecoder
     # headers first. `last_granule`, the granule position of the stream's
     # last page when the container gives one, is its length in frames: the
     # last block is cut there. Err names the first header that does not
-    # parse, or a stream of more than two channels.
+    # parse, or a stream whose channels or rate are not supported.
     pub fn new(packets: Vec<[u8]>, last_granule: Option<i64>) -> Result<VorbisDecoder, DecodeError>
         if packets.len < HEADER_PACKETS
             return Err(DecodeError.Truncated)
-        let ident: VorbisIdent = header(parse_vorbis_ident(packets[0]))?
-        if ident.channels > MAX_CHANNELS
-            return Err(DecodeError.UnsupportedChannels(ident.channels))
-        header(parse_vorbis_comments(packets[1]))?
-        let setup: VorbisSetup = header(parse_vorbis_setup(packets[2], @ident))?
+        let ident: VorbisIdent = playable_ident(packets[0])?
+        vorbis_header(parse_vorbis_comments(packets[1]))?
+        let setup: VorbisSetup = vorbis_header(parse_vorbis_setup(packets[2], @ident))?
         var dec = VorbisDecoder {
             synth: VorbisSynth.new(setup),
             packets: packets,
             next_packet: HEADER_PACKETS,
-            format: AudioFormat {
-                rate: ident.rate,
-                channels: ident.channels,
-                frames: 0,
-                encoding: SampleEncoding.Vorbis
-            },
-            pos: 0,
-            pcm_next: 0
+            format: vorbis_format(@ident, 0),
+            pos: 0
         }
         let decodable: i64 = dec.count_frames()
         dec.format.frames = match last_granule
@@ -387,8 +418,7 @@ impl VorbisDecoder
         for i in HEADER_PACKETS..self.packets.len
             match self.synth.block_size(self.packets[i])
                 Ok(n) =>
-                    if prev != 0
-                        total += prev / 4 + n / 4
+                    total += overlap_frames(prev, n)
                     prev = n
                 Err(_) => pass
         total
@@ -402,7 +432,6 @@ impl VorbisDecoder
             match self.synth.decode(packet)
                 Ok(frames) =>
                     if frames > 0
-                        self.pcm_next = 0
                         return true
                 Err(_) => pass
         false
@@ -416,25 +445,15 @@ impl Decoder for VorbisDecoder
         let channels: i64 = self.format.channels
         if self.pos == self.format.frames
             return Ok(0)
-        let fit: i64 = out.len / channels
-        if fit == 0
+        if out.len < channels
             return Err(DecodeError.BufferTooSmall(out.len))
-        if self.pcm_next == self.synth.pcm_frames
+        if self.synth.left() == 0
             if not self.next_block()
                 self.format.frames = self.pos
                 return Ok(0)
-        var take: i64 = self.synth.pcm_frames - self.pcm_next
-        if fit < take
-            take = fit
-        if self.format.frames - self.pos < take
-            take = self.format.frames - self.pos
-        let from: i64 = self.pcm_next * channels
-        let pcm: [i16] = self.synth.pcm()
-        for i in 0..(take * channels)
-            out[i] = pcm[from + i]
-        self.pcm_next += take
-        self.pos += take
-        Ok(take * channels)
+        let taken: i64 = self.synth.take(out, self.format.frames - self.pos)
+        self.pos += taken
+        Ok(taken * channels)
 
     # Decodes again from the first audio packet up to `frame`.
     fn seek(self: @&VorbisDecoder, frame: i64) -> Result<(), DecodeError>
@@ -442,23 +461,38 @@ impl Decoder for VorbisDecoder
             return Err(DecodeError.SeekPastEnd(frame))
         self.synth.reset()
         self.next_packet = HEADER_PACKETS
-        self.pcm_next = 0
         self.pos = 0
         while self.pos < frame
             if not self.next_block()
                 return Err(DecodeError.SeekPastEnd(frame))
-            let left: i64 = frame - self.pos
-            if left < self.synth.pcm_frames
-                self.pcm_next = left
-                self.pos = frame
-            else
-                self.pcm_next = self.synth.pcm_frames
-                self.pos += self.synth.pcm_frames
+            self.pos += self.synth.skip(frame - self.pos)
         Ok(())
 
 
+# The identification header `packet`, when this decoder plays what it
+# describes: UnsupportedChannels or UnsupportedRate otherwise, BadVorbis when
+# it does not parse.
+pub fn playable_ident(packet: [u8]) -> Result<VorbisIdent, DecodeError>
+    let ident: VorbisIdent = vorbis_header(parse_vorbis_ident(packet))?
+    if ident.channels > MAX_CHANNELS
+        return Err(DecodeError.UnsupportedChannels(ident.channels))
+    if ident.rate < MIN_RATE or ident.rate > MAX_RATE
+        return Err(DecodeError.UnsupportedRate(ident.rate))
+    Ok(ident)
+
+
+# The format of `ident`'s stream, `frames` long.
+pub fn vorbis_format(ident: @VorbisIdent, frames: i64) -> AudioFormat
+    AudioFormat {
+        rate: ident.rate,
+        channels: ident.channels,
+        frames: frames,
+        encoding: SampleEncoding.Vorbis
+    }
+
+
 # A header's parse, its error named as the stream's.
-fn header<T>(parsed: Result<T, VorbisError>) -> Result<T, DecodeError>
+pub fn vorbis_header<T>(parsed: Result<T, VorbisError>) -> Result<T, DecodeError>
     match parsed
         Ok(v) => Ok(v)
         Err(e) => Err(DecodeError.BadVorbis(e))

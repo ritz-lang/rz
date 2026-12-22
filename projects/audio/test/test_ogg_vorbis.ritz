@@ -1,0 +1,439 @@
+# test/test_ogg_vorbis.ritz - Ogg Vorbis files: libvorbis's own files decode
+# to its own decode within one s16 step; a seek gives exactly what reading
+# through gives, however the packets lie in the pages; and what is damaged,
+# cut or not Vorbis is refused by name.
+
+import ritzlib.gvec { Vec, vec_from_span, vec_new, vec_zeroed }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import audio.decoder { AudioFormat, Decoder, DecodeError, OggCodec }
+import audio.ogg_vorbis { OggVorbisDecoder }
+import media.ogg { OggReader }
+import test.support.fixture { fixture, fixture_file }
+import test.support.ogg { BOS, EOS, OggWriter, Stream, stream_of }
+
+const LONG: StrView = "vorbis_long.ogg"
+const LONG_FRAMES: i64 = 88200
+const READ_BUFFER: i64 = 1000
+const AFTER_SEEK: i64 = 300
+const SEEK_STEP: i64 = 997
+const TOLERANCE: i64 = 1
+# Over 255 bytes, so a packet can lie over two pages.
+const PADDED: i64 = 300
+const SERIAL: u32 = 7
+# A Theora stream's first packet: its type byte is not text.
+const THEORA_PACKET: [8]u8 = [0x80, 't', 'h', 'e', 'o', 'r', 'a', 3]
+const OTHER_SERIAL: u32 = 8
+
+
+[[test_helper]]
+fn opened(ogg: [u8]) -> OggVorbisDecoder
+    match OggVorbisDecoder.new(ogg)
+        Ok(d) => d
+        Err(e) =>
+            let why: String = e.describe()
+            eprint("{why.as_view()}\n")
+            assert false, "the file opens"
+            unreachable("the assert stops the test")
+
+
+# Why `ogg` does not open, in words.
+[[test_helper]]
+fn refusal(ogg: [u8]) -> String
+    match OggVorbisDecoder.new(ogg)
+        Ok(_) =>
+            assert false, "the file is refused"
+            String.from("")
+        Err(e) => e.describe()
+
+
+# Every sample `dec` has left, read `chunk` samples at a time.
+[[test_helper]]
+fn read_all(dec: @&OggVorbisDecoder, chunk: i64) -> Vec<i16>
+    var out: Vec<i16> = vec_new<i16>()
+    var buf: [READ_BUFFER]i16 = [0; READ_BUFFER]
+    let window: [i16] = @buf
+    loop
+        match dec.read(window[0..chunk])
+            Ok(n) =>
+                if n == 0
+                    break
+                out.push_span(window[0..n])
+            Err(_) =>
+                assert false, "every read succeeds"
+                break
+    out
+
+
+[[test_helper]]
+fn seek_to(dec: @&OggVorbisDecoder, frame: i64)
+    match dec.seek(frame)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the seek succeeds"
+
+
+# `ogg` reads through as `want`, and gives the same samples from every
+# SEEK_STEP-th frame, back to front, and from each end.
+[[test_helper]]
+fn seeks_like_reading(ogg: [u8], want: @Vec<i16>)
+    var dec: OggVorbisDecoder = opened(ogg)
+    let channels: i64 = dec.format().channels
+    let frames: i64 = dec.format().frames
+    assert frames * channels == want.len(), "the length it gives"
+    let all: Vec<i16> = read_all(@&dec, READ_BUFFER)
+    assert all.len() == want.len(), "is what it reads"
+    for i in 0..all.len()
+        assert all[i] == want[i], "every sample from the start"
+    var buf: [AFTER_SEEK]i16 = [0; AFTER_SEEK]
+    var frame: i64 = frames
+    while frame >= 0
+        seek_to(@&dec, frame)
+        var at: i64 = frame * channels
+        while at < want.len() and at < (frame + AFTER_SEEK) * channels
+            match dec.read(@buf)
+                Ok(n) =>
+                    assert n > 0, "samples up to the end"
+                    for i in 0..n
+                        assert buf[i] == want[at + i], "the sample a full read gives"
+                    at += n
+                Err(_) =>
+                    assert false, "a read after the seek succeeds"
+                    return
+        frame = if frame == 0 then -1 else if frame < SEEK_STEP then 0 else frame - SEEK_STEP
+
+
+[[test_helper]]
+fn decodes_like_libvorbis(name: StrView, rate: i64, channels: i64, chunk: i64)
+    let ogg: String = fixture_file(name, ".ogg")
+    let raw: String = fixture_file(name, ".s16")
+    let want: [u8] = raw.as_view().as_bytes()
+    var dec: OggVorbisDecoder = opened(ogg.as_view().as_bytes())
+    let info: AudioFormat = dec.format()
+    assert info.rate == rate, "rate"
+    assert info.channels == channels, "channels"
+    let got: Vec<i16> = read_all(@&dec, chunk)
+    assert got.len() * 2 == want.len, "every sample"
+    assert info.frames * channels == got.len(), "the length it gave"
+    for i in 0..got.len()
+        let sample: i16 = ((want[2 * i] as u16) | ((want[2 * i + 1] as u16) << 8)) as i16
+        let d: i64 = (got[i] as i64) - (sample as i64)
+        assert d <= TOLERANCE and d >= 0 - TOLERANCE, "within one step of libvorbis"
+
+
+# The long fixture, its bytes and its packets.
+[[test_helper]]
+fn long_stream(least: i64) -> Stream
+    let ogg: String = fixture(LONG)
+    stream_of(ogg.as_view().as_bytes(), least)
+
+
+[[test_helper]]
+fn long_samples() -> Vec<i16>
+    let ogg: String = fixture(LONG)
+    var dec: OggVorbisDecoder = opened(ogg.as_view().as_bytes())
+    read_all(@&dec, READ_BUFFER)
+
+
+[[test]]
+fn test_ogg_vorbis_decodes_like_libvorbis() -> i32
+    decodes_like_libvorbis("vorbis_a_mono_44k", 44100, 1, 7)
+    decodes_like_libvorbis("vorbis_a_stereo_48k", 48000, 2, READ_BUFFER)
+    0
+
+
+[[test]]
+fn test_ogg_vorbis_seek_matches_reading_through() -> i32
+    let ogg: String = fixture(LONG)
+    let want: Vec<i16> = long_samples()
+    assert want.len() == LONG_FRAMES, "the last granule's length"
+    seeks_like_reading(ogg.as_view().as_bytes(), @want)
+    let stereo: String = fixture("vorbis_a_stereo_48k.ogg")
+    var dec: OggVorbisDecoder = opened(stereo.as_view().as_bytes())
+    let all: Vec<i16> = read_all(@&dec, READ_BUFFER)
+    seeks_like_reading(stereo.as_view().as_bytes(), @all)
+    0
+
+
+[[test]]
+fn test_ogg_vorbis_seek_with_a_page_per_packet() -> i32
+    var w = OggWriter.new(SERIAL)
+    let s: Stream = long_stream(0)
+    w.whole_packets(@s, 1, 0, s.end() - LONG_FRAMES)
+    seeks_like_reading(w.bytes(), @long_samples())
+    0
+
+
+# No page but the last has a whole packet, so a page's first granule comes
+# with a packet a seek there cannot decode.
+[[test]]
+fn test_ogg_vorbis_seek_with_every_packet_over_two_pages() -> i32
+    var w = OggWriter.new(SERIAL)
+    let s: Stream = long_stream(PADDED)
+    w.split_packets(@s, 0, s.end() - LONG_FRAMES)
+    seeks_like_reading(w.bytes(), @long_samples())
+    0
+
+
+# From the page before the last, the next granule is the end's, which is cut
+# short and so places nothing: the seek must start a page sooner. Damage near
+# the start shows it does not fall back on decoding from there.
+[[test]]
+fn test_ogg_vorbis_seek_into_a_cut_last_page_starts_a_page_sooner() -> i32
+    let s: Stream = long_stream(PADDED)
+    let cut: i64 = s.end() - LONG_FRAMES
+    assert cut > 0, "the last granule cuts a block"
+    var w = OggWriter.new(SERIAL)
+    w.split_packets(@s, 5, cut)
+    seeks_like_reading(w.bytes(), @long_samples())
+    var file: Vec<u8> = vec_from_span<u8>(w.bytes())
+    let bad: i64 = page_after(w.bytes(), file.len() / 2)
+    file[bad + 60] = file[bad + 60] ^ 0xFF
+    var dec: OggVorbisDecoder = opened(@file)
+    seek_to(@&dec, LONG_FRAMES)
+    let target: i64 = LONG_FRAMES - 10
+    seek_to(@&dec, target)
+    let got: Vec<i16> = read_all(@&dec, READ_BUFFER)
+    let want: Vec<i16> = long_samples()
+    assert got.len() == 10, "up to the end"
+    for i in 0..got.len()
+        assert got[i] == want[target + i], "the frames a full read gives"
+    0
+
+
+[[test]]
+fn test_ogg_vorbis_counts_frames_from_the_first_page_of_a_cut_stream() -> i32
+    var w = OggWriter.new(SERIAL)
+    let s: Stream = long_stream(0)
+    w.whole_packets(@s, 4, 1000000, s.end() - LONG_FRAMES)
+    seeks_like_reading(w.bytes(), @long_samples())
+    0
+
+
+[[test]]
+fn test_ogg_vorbis_trims_a_start_before_granule_0() -> i32
+    let trim: i64 = 100
+    var w = OggWriter.new(SERIAL)
+    let s: Stream = long_stream(0)
+    w.whole_packets(@s, 4, 0 - trim, s.end() - LONG_FRAMES)
+    let all: Vec<i16> = long_samples()
+    let want: Vec<i16> = vec_from_span<i16>(all[trim..all.len()])
+    seeks_like_reading(w.bytes(), @want)
+    0
+
+
+[[test]]
+fn test_ogg_vorbis_chain_plays_its_first_stream() -> i32
+    let s: Stream = long_stream(0)
+    let want: Vec<i16> = long_samples()
+    let serials: [2]u32 = [OTHER_SERIAL, SERIAL]
+    for second in serials
+        var w = OggWriter.new(SERIAL)
+        w.whole_packets(@s, 4, 0, s.end() - LONG_FRAMES)
+        w.start(second)
+        # Granules that would lengthen the first stream if they were read.
+        w.whole_packets(@s, 4, s.end(), 0)
+        seeks_like_reading(w.bytes(), @want)
+    0
+
+
+[[test]]
+fn test_ogg_vorbis_plays_beside_another_stream() -> i32
+    let s: Stream = long_stream(0)
+    var w = OggWriter.new(OTHER_SERIAL)
+    w.put(@THEORA_PACKET, true)
+    w.page(BOS, 0)
+    w.start(SERIAL)
+    w.whole_packets(@s, 4, 0, s.end() - LONG_FRAMES)
+    seeks_like_reading(w.bytes(), @long_samples())
+    0
+
+
+# An Ogg file whose one packet is `head`.
+fn lone_packet(head: [u8]) -> OggWriter
+    var w = OggWriter.new(SERIAL)
+    w.put(head, true)
+    w.page(BOS | EOS, 0)
+    w
+
+
+[[test_helper]]
+fn refuses_codec(head: [u8], want: OggCodec)
+    let w: OggWriter = lone_packet(head)
+    match OggVorbisDecoder.new(w.bytes())
+        Ok(_) =>
+            assert false, "only Vorbis opens"
+        Err(e) =>
+            match e
+                UnsupportedOggCodec(codec) =>
+                    assert codec == want, "the codec named"
+                _ =>
+                    assert false, "UnsupportedOggCodec"
+
+
+[[test]]
+fn test_ogg_vorbis_refuses_other_codecs_by_name() -> i32
+    refuses_codec("OpusHead\x01\x02".as_bytes(), OggCodec.Opus)
+    refuses_codec("\x7FFLAC\x01\x00".as_bytes(), OggCodec.Flac)
+    refuses_codec("Speex   1.2".as_bytes(), OggCodec.Speex)
+    refuses_codec(@THEORA_PACKET, OggCodec.Theora)
+    refuses_codec("fishead\x00".as_bytes(), OggCodec.Unknown)
+    refuses_codec("".as_bytes(), OggCodec.Unknown)
+    let opus: OggWriter = lone_packet("OpusHead\x01\x02".as_bytes())
+    let words: String = refusal(opus.bytes())
+    assert words.as_view().eq("Opus in Ogg is not supported: only Vorbis"), "for a person"
+    assert OggCodec.Vorbis.name().eq("Vorbis")
+    assert OggCodec.Flac.name().eq("FLAC")
+    assert OggCodec.Speex.name().eq("Speex")
+    assert OggCodec.Theora.name().eq("Theora")
+    assert OggCodec.Unknown.name().eq("unrecognised")
+    0
+
+
+[[test]]
+fn test_ogg_vorbis_refuses_bad_headers() -> i32
+    let words: String = refusal("OggS\x00".as_bytes())
+    assert words.as_view().eq("a bad Ogg stream: the page or packet at 0 runs past the end")
+    let broken: OggWriter = lone_packet("\x01vorbis".as_bytes())
+    let why: String = refusal(broken.bytes())
+    assert why.as_view().starts_with("a bad Vorbis header: "), "the Vorbis parser's words"
+    let s: Stream = long_stream(0)
+    var w = OggWriter.new(SERIAL)
+    w.put(s.packet(0), true)
+    w.page(BOS | EOS, 0)
+    match OggVorbisDecoder.new(w.bytes())
+        Ok(_) =>
+            assert false, "two headers are missing"
+        Err(e) =>
+            match e
+                Truncated => pass
+                _ =>
+                    assert false, "Truncated"
+    0
+
+
+# The offset of the long fixture's page at or after `from`.
+[[test_helper]]
+fn page_after(ogg: [u8], from: i64) -> i64
+    var r = OggReader.new(ogg)
+    match r.seek_page(from)
+        Some(pg) => pg.at
+        None =>
+            assert false, "a page there"
+            0
+
+
+[[test]]
+fn test_ogg_vorbis_damaged_page_stops_reading_but_not_seeking_past_it() -> i32
+    var w = OggWriter.new(SERIAL)
+    let s: Stream = long_stream(0)
+    w.whole_packets(@s, 4, 0, s.end() - LONG_FRAMES)
+    var file: Vec<u8> = vec_from_span<u8>(w.bytes())
+    let bad: i64 = page_after(w.bytes(), file.len() / 2)
+    file[bad + 60] = file[bad + 60] ^ 0xFF
+    let want: Vec<i16> = long_samples()
+    var dec: OggVorbisDecoder = opened(@file)
+    assert dec.format().frames == LONG_FRAMES, "the length is unchanged"
+    var buf: [READ_BUFFER]i16 = [0; READ_BUFFER]
+    var read: i64 = 0
+    loop
+        match dec.read(@buf)
+            Ok(n) =>
+                assert n > 0, "damage is not the end"
+                for i in 0..n
+                    assert buf[i] == want[read + i], "the frames before the damage"
+                read += n
+            Err(e) =>
+                let words: String = e.describe()
+                assert words.as_view().contains("fails its CRC"), "the damage named"
+                break
+    assert read > LONG_FRAMES / 5 and read < LONG_FRAMES * 2 / 3, "every frame before it"
+    let target: i64 = LONG_FRAMES * 3 / 4
+    seek_to(@&dec, target)
+    match dec.read(@buf)
+        Ok(n) =>
+            for i in 0..n
+                assert buf[i] == want[target + i], "the frames after the damage"
+        Err(_) =>
+            assert false, "the audio past the damage reads"
+    0
+
+
+[[test]]
+fn test_ogg_vorbis_cut_file_plays_its_whole_pages() -> i32
+    let ogg: String = fixture(LONG)
+    let file: [u8] = ogg.as_view().as_bytes()
+    let all: Vec<i16> = long_samples()
+    let cut: [u8] = file[0..(file.len - 2000)]
+    var dec: OggVorbisDecoder = opened(cut)
+    let frames: i64 = dec.format().frames
+    assert frames > 0 and frames < LONG_FRAMES, "up to the last whole page"
+    let want: Vec<i16> = vec_from_span<i16>(all[0..frames])
+    let got: Vec<i16> = read_all(@&dec, READ_BUFFER)
+    assert got.len() == frames, "and it reads them all"
+    seeks_like_reading(cut, @want)
+    0
+
+
+[[test]]
+fn test_ogg_vorbis_last_granule_past_the_audio_is_bounded() -> i32
+    let s: Stream = long_stream(0)
+    var w = OggWriter.new(SERIAL)
+    w.whole_packets(@s, 4, 0, s.end() - 0x7FFFFFFFFFFFFFFF)
+    var dec: OggVorbisDecoder = opened(w.bytes())
+    assert dec.format().frames <= w.bytes().len * 4096, "no more than the packets could make"
+    match dec.seek(dec.format().frames)
+        Ok(_) =>
+            assert false, "the audio ends first"
+        Err(e) =>
+            match e
+                SeekPastEnd(_) => pass
+                _ =>
+                    assert false, "SeekPastEnd"
+    assert dec.format().frames == s.end(), "the real length, once found"
+    seek_to(@&dec, 0)
+    let got: Vec<i16> = read_all(@&dec, READ_BUFFER)
+    assert got.len() == s.end(), "every block"
+    0
+
+
+[[test]]
+fn test_ogg_vorbis_headers_alone_are_an_empty_stream() -> i32
+    let s: Stream = long_stream(0)
+    var w = OggWriter.new(SERIAL)
+    w.headers(@s)
+    var dec: OggVorbisDecoder = opened(w.bytes())
+    assert dec.format().frames == 0, "no audio"
+    var buf: [2]i16 = [0; 2]
+    assert dec.read(@buf).unwrap_or(-1) == 0, "the end at once"
+    seek_to(@&dec, 0)
+    0
+
+
+[[test]]
+fn test_ogg_vorbis_refuses_a_seek_outside_and_a_tiny_buffer() -> i32
+    let ogg: String = fixture("vorbis_a_stereo_48k.ogg")
+    var dec: OggVorbisDecoder = opened(ogg.as_view().as_bytes())
+    let outside: [2]i64 = [-1, dec.format().frames + 1]
+    for frame in outside
+        match dec.seek(frame)
+            Ok(_) =>
+                assert false, "outside the stream"
+            Err(e) =>
+                match e
+                    SeekPastEnd(at) =>
+                        assert at == frame, "the frame asked for"
+                    _ =>
+                        assert false, "SeekPastEnd"
+    var one: [1]i16 = [0]
+    match dec.read(@one)
+        Ok(_) =>
+            assert false, "half a frame"
+        Err(e) =>
+            match e
+                BufferTooSmall(len) =>
+                    assert len == 1, "the buffer's length"
+                _ =>
+                    assert false, "BufferTooSmall"
+    0
