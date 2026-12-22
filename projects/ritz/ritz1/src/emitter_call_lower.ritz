@@ -41,7 +41,7 @@ import emitter_asm   # emit_asm_block
 import tail_value   # tail_stmts_diverge
 import text_bridge   # no_name / unnamed
 
-pub fn call_reg_slots(args: *Expr, min: i32) -> *i32
+pub fn call_reg_slots(s: *EmitterState, args: *Expr, min: i32) -> *i32
     var n: i32 = 0
     var a: *Expr = args
     while a != null
@@ -51,7 +51,7 @@ pub fn call_reg_slots(args: *Expr, min: i32) -> *i32
         n = min
     if n < 1
         n = 1
-    emit_array<i32>(n as i64)
+    emit_array<i32>(s, n as i64)
 
 # =============================================================================
 # Method-dispatch helpers (ported from ritz0 Wave-1 commit 0278a27).
@@ -238,7 +238,7 @@ pub fn refuse_no_method(s: *EmitterState, e: *Expr, type_name: StrView) -> bool
         return false
     format_into(s, "  ; ERROR: no method (AGAST #3244)\n")
     if e.range_slice and type_name.starts_with("Vec$")
-        diag_error_at(emitter_error_file(), e.span)
+        diag_error_at(s.sym.mono.pctx, emitter_error_file(s), e.span)
         eprints("Vec slicing requires `impl Vec<T>` with `slice` ")
         eprints("to be defined (import ritzlib.gvec)\n")
         s.diag.error_count = s.diag.error_count + 1
@@ -247,7 +247,7 @@ pub fn refuse_no_method(s: *EmitterState, e: *Expr, type_name: StrView) -> bool
     var at: SrcSpan = e.span
     if e.bracket.line > 0
         at = e.bracket
-    diag_error_at(emitter_error_file(), at)
+    diag_error_at(s.sym.mono.pctx, emitter_error_file(s), at)
     eprints("no method `")
     eprint_bytes(ident_sv(e))
     eprints("` on `")
@@ -966,8 +966,8 @@ fn place_fits_borrow(s: *EmitterState, arg: *Expr, pl: PlaceType, p: *Param) -> 
     pl.kind == pt
 
 # does `arg` name a by-value `@&U` param of the fn being emitted?
-fn ident_is_ref_param(arg: *Expr) -> bool
-    let f: *FnDef = emitter_current_fn()
+fn ident_is_ref_param(s: *EmitterState, arg: *Expr) -> bool
+    let f: *FnDef = emitter_current_fn(s)
     if arg.kind != ExprKind.Ident or f == null
         return false
     var q: *Param = f.params
@@ -993,7 +993,7 @@ fn pointer_place_kind(s: *EmitterState, arg: *Expr, pl: PlaceType, p: *Param) ->
     # place `:& *U`, `:& @&U` (and `:& T` at T = `@&U`) borrow, as on ritz0.
     # An `@U` one never gets here: place_behind_shared_ref refused it.  An
     # `@&U` param is no place: ritz0 gives it no storage to borrow.
-    if pl.kind != TypeKind.Ptr and (pl.kind != TypeKind.MutRef or ident_is_ref_param(arg))
+    if pl.kind != TypeKind.Ptr and (pl.kind != TypeKind.MutRef or ident_is_ref_param(s, arg))
         return BorrowKind.Misfit
     if pointer_place_fits(s, arg, pl, p)
         return BorrowKind.Place
@@ -1077,16 +1077,13 @@ pub fn spill_byval_arg(s: *EmitterState, arg: *Expr, reg: i32, p: *Param) -> i32
     emit_struct_store_or_copy(s, TypeKind.Struct, param_type_sv(p), val, slot)
     return slot
 
-# The constructor emit_ctor_type_error last refused.
-pub var g_ctor_refused: *Expr = null
-
 # "this constructor's type can't be inferred here", at `ctor`, once: a let or
 # arms that couldn't name the enum say so, and then the constructor, emitted
 # with none, reaches the fallback below.
 pub fn emit_ctor_type_error(s: *EmitterState, ctor: *Expr)
-    if ctor == g_ctor_refused
+    if ctor == s.diag.ctor_refused
         return
-    g_ctor_refused = ctor
+    s.diag.ctor_refused = ctor
     emit_nd_error_sv(s, ctor.span.line, ctor.span.col, "this constructor's type can't be inferred here: bind it with a typed `let` first")
 
 # a Some/None/Ok/Err that nothing gives an enum is a located
@@ -1724,7 +1721,7 @@ fn sizeof_expr_size(s: *EmitterState, e: *Expr, depth: i32) -> Option<i64>
 # write the output.
 fn sizeof_error(s: *EmitterState, e: *Expr, name: StrView)
     format_into(s, "  ; ERROR: sizeof operand\n")
-    diag_error_at(emitter_error_file(), e.span)
+    diag_error_at(s.sym.mono.pctx, emitter_error_file(s), e.span)
     if unnamed(name)
         eprints("sizeof: cannot determine the type of this expression\n")
     else
@@ -1869,10 +1866,6 @@ pub fn emit_unwrap_tag_trap(s: *EmitterState, tag_reg: i32)
     format_into(s, "  call void @llvm.trap()  ; unwrap of None / Err\n  unreachable\n")
     begin_block(s, l_ok)
 
-# Intrinsic declarations referenced by the current module: bit
-# (method_id * 4 + width_index).  Cleared once emitted.
-pub var g_bitops_decl_mask: i64 = 0
-
 # A BitOps integer method and the `llvm.*` intrinsic it lowers to.  Its index
 # is the method id (bitops_method_id).
 struct BitOp
@@ -1914,8 +1907,8 @@ pub fn int_method_recv_type(s: *EmitterState, e: *Expr) -> TypeKind
 pub fn emit_bitops_intrinsic_name(s: *EmitterState, mid: i32, bits: i32)
     format_into(s, "@llvm.{BIT_OPS[mid].intrinsic}.i{bits}")
 
-# Emit `declare`s for every BitOps intrinsic this module called.  Called from
-# emit_module's trailer; the mask is reset so a later module starts clean.
+# Emit `declare`s for every BitOps intrinsic this module called, from
+# emit_module's trailer: bit (method_id * 4 + width_index) of bitops_decls.
 # The rotates (fshl / fshr) take three operands, ctlz / cttz an i1 flag after
 # theirs.
 pub fn emit_bitops_intrinsic_decls(s: *EmitterState)
@@ -1924,7 +1917,7 @@ pub fn emit_bitops_intrinsic_decls(s: *EmitterState)
         for wi in 0..4
             let bit: i64 = (mid * 4) as i64 + wi
             let bits: i32 = (8 << wi) as i32
-            if ((g_bitops_decl_mask >> bit) & 1) == 1
+            if ((s.ir.bitops_decls >> bit) & 1) == 1
                 format_into(s, "declare i{bits} ")
                 emit_bitops_intrinsic_name(s, mid, bits)
                 if mid <= 1
@@ -1933,12 +1926,6 @@ pub fn emit_bitops_intrinsic_decls(s: *EmitterState)
                     format_into(s, "(i{bits}, i1)\n")
                 else
                     format_into(s, "(i{bits})\n")
-    g_bitops_decl_mask = 0
-
-# The float intrinsics the current module calls: bit 0 llvm.fabs.f32, bit 1
-# llvm.fabs.f64, bit 2 llvm.copysign.f32, bit 3 llvm.copysign.f64.  Cleared
-# once declared.
-pub var g_float_decl_mask: i64 = 0
 
 # The LLVM type of float kind `ft`: `float` for an f32, else `double`.
 fn float_llvm_ty(ft: TypeKind) -> StrView
@@ -1947,28 +1934,23 @@ fn float_llvm_ty(ft: TypeKind) -> StrView
 pub fn emit_float_llvm_ty(s: *EmitterState, ft: TypeKind)
     format_into(s, "{float_llvm_ty(ft)}")
 
-# Emit `declare`s for every float intrinsic this module called.  Called from
-# emit_module's trailer, beside emit_bitops_intrinsic_decls.
+# Emit `declare`s for every float intrinsic this module called, beside
+# emit_bitops_intrinsic_decls: float_decls is bit 0 llvm.fabs.f32, bit 1
+# llvm.fabs.f64, bit 2 llvm.copysign.f32, bit 3 llvm.copysign.f64, and
+# fptoi_sat_decls a bit per fptoi_sat_key.
 pub fn emit_float_intrinsic_decls(s: *EmitterState)
-    if (g_float_decl_mask & 1) == 1
+    if (s.ir.float_decls & 1) == 1
         format_into(s, "declare float @llvm.fabs.f32(float)\n")
-    if (g_float_decl_mask & 2) == 2
+    if (s.ir.float_decls & 2) == 2
         format_into(s, "declare double @llvm.fabs.f64(double)\n")
-    if (g_float_decl_mask & 4) == 4
+    if (s.ir.float_decls & 4) == 4
         format_into(s, "declare float @llvm.copysign.f32(float, float)\n")
-    if (g_float_decl_mask & 8) == 8
+    if (s.ir.float_decls & 8) == 8
         format_into(s, "declare double @llvm.copysign.f64(double, double)\n")
-    g_float_decl_mask = 0
     for k in 0..16
-        if ((g_fptoi_sat_mask >> k) & 1) == 1
+        if ((s.ir.fptoi_sat_decls >> k) & 1) == 1
             let sat: FptoiSat = fptoi_sat_of(k as i32)
             format_into(s, "declare i{sat.bits} @llvm.fpto{sat.sign}i.sat.i{sat.bits}.{sat.src}({sat.src_ty})\n")
-    g_fptoi_sat_mask = 0
-
-# llvm.fpto[su]i.sat declarations referenced by the current module, one bit per
-# (source width, signedness, target width): see fptoi_sat_key.  Cleared once
-# emitted, by emit_float_intrinsic_decls.
-pub var g_fptoi_sat_mask: i64 = 0
 
 # Bit index for a saturating conversion: bit 3 = f64 source, bit 2 = unsigned,
 # bits 0-1 = log2(target bits / 8).
@@ -2010,7 +1992,7 @@ pub fn emit_float_to_int_sat(s: *EmitterState, ft: TypeKind, x: i32, target_ty: 
     let bits: i32 = shape.bits
     let unsigned: bool = shape.unsigned or target_ty == TypeKind.U64
     let k: i32 = fptoi_sat_key(ft, bits, unsigned)
-    g_fptoi_sat_mask = g_fptoi_sat_mask | (1 << k)
+    s.ir.fptoi_sat_decls = s.ir.fptoi_sat_decls | (1 << k)
     let sat: FptoiSat = fptoi_sat_of(k)
     let r: i32 = next_reg(s)
     format_into(s, "  %.{r} = call i{sat.bits} @llvm.fpto{sat.sign}i.sat.i{sat.bits}.{sat.src}({float_llvm_ty(ft)} %.{x})\n")
@@ -2049,7 +2031,7 @@ pub fn try_emit_enum_from(s: *EmitterState, e: *Expr) -> Option<i32>
     if find_local(s, en).is_some() or find_global(s, en) != null
         return None
     format_into(s, "  ; ERROR: enum has no from\n")
-    diag_error_at(emitter_error_file(), e.span)
+    diag_error_at(s.sym.mono.pctx, emitter_error_file(s), e.span)
     eprints("enum '")
     eprint_bytes(en)
     eprints("' has no 'from': that needs a representation type ('enum ")
@@ -2069,7 +2051,7 @@ pub fn static_call_of_self_error(s: *EmitterState, e: *Expr, m: *FnDef)
     let ty: StrView = ident_sv(e.left)
     let method: StrView = m.name
     format_into(s, "  ; ERROR: static call of a `self` method (AGAST #2292)\n")
-    diag_error_at(emitter_error_file(), e.span)
+    diag_error_at(s.sym.mono.pctx, emitter_error_file(s), e.span)
     eprints("Static method call Type.method() but method '")
     eprint_bytes(method)
     # The hint, as ritz0 words it: `c.get()` or `C_get(@&c)` (`C_get(c)` of a
@@ -2112,7 +2094,7 @@ pub fn refuse_receiver_short_of_self(s: *EmitterState, recv: *Expr, mfn: *FnDef,
     if recv_levels + 1 == want and arg_is_place(s, recv)
         return false
     format_into(s, "  ; ERROR: receiver short of `self` (AGAST #2403)\n")
-    diag_error_at(emitter_error_file(), recv.span)
+    diag_error_at(s.sym.mono.pctx, emitter_error_file(s), recv.span)
     eprints("a receiver of a pointer `self` must be a place one level short of it, or have its levels\n")
     s.diag.error_count = s.diag.error_count + 1
     true
@@ -2219,7 +2201,7 @@ pub fn method_float_arg(s: *EmitterState, p: *Param, arg: *Expr, reg: i32) -> i3
     if arg != null
         src_ty = float_arg_src_type(s, arg, p.param_type)
     if src_ty != TypeKind.F32 and src_ty != TypeKind.F64
-        return emit_int_into_float_slot(s, reg, float_slot_unsigned(arg), p.param_type)
+        return emit_int_into_float_slot(s, reg, float_slot_unsigned(s.sym.mono.pctx, arg), p.param_type)
     emit_float_coerce(s, reg, src_ty, p.param_type)
 
 # The type of argument `arg`'s register for a float param of type `pft`.  An

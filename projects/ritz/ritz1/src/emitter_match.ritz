@@ -512,12 +512,12 @@ pub fn emit_match_arm_stmts(s: *EmitterState, stmts: *Stmt)
             clear_last_expr(s)
         st = st.next
 
-pub fn match_result_init(r: *MatchResult, n_arms: i32)
+pub fn match_result_init(s: *EmitterState, r: *MatchResult, n_arms: i32)
     var n: i64 = n_arms as i64
     if n < 1
         n = 1
-    r.values = emit_array<i32>(n)
-    r.labels = emit_array<i32>(n)
+    r.values = emit_array<i32>(s, n)
+    r.labels = emit_array<i32>(s, n)
     r.count = 0
     r.agg_name = strview_empty()
     r.float_ty = TypeKind.Void
@@ -531,7 +531,7 @@ pub fn match_result_init(r: *MatchResult, n_arms: i32)
     r.into = null
     r.slot = 0
     r.slot_misses = 0
-    r.discarded = 0
+    r.discarded = false
 
 # take the caller's "value discarded" flag (match_no_value) and
 # clear it so no nested match / if sees it.  Returns 1 if the value is wanted.
@@ -540,19 +540,14 @@ fn take_match_wants_value(s: *EmitterState) -> i32
     s.fcx.match_no_value = 0
     1 - discard
 
-# Set just before a match or an `if` expression whose value
-# nothing reads is emitted (a statement that isn't its block's last, an arm
-# of such a match), and taken by emit_match_arms / emit_if_expr before
-# anything else is.
-var MATCH_DISCARDED: i32 = 0
+# The value of the match or `if` expression emitted next is not read.
+pub fn match_discard_next(s: *EmitterState)
+    s.fcx.match_discarded = true
 
-pub fn match_discard_next()
-    MATCH_DISCARDED = 1
-
-fn take_match_discarded() -> i32
-    let d: i32 = MATCH_DISCARDED
-    MATCH_DISCARDED = 0
-    d
+fn take_match_discarded(s: *EmitterState) -> bool
+    let discarded: bool = s.fcx.match_discarded
+    s.fcx.match_discarded = false
+    discarded
 
 # Mark `st`, the tail statement of a block whose value nothing reads: a
 # statement `match` or an `if` expression there joins its arms without a
@@ -562,11 +557,11 @@ pub fn discard_tail_stmt(s: *EmitterState, st: *Stmt)
     if st == null
         return
     if st.kind == StmtKind.Match
-        match_discard_next()
+        match_discard_next(s)
         return
     if st.kind == StmtKind.Expr and st.expr != null
         if st.expr.kind == ExprKind.Match or st.expr.kind == ExprKind.If
-            match_discard_next()
+            match_discard_next(s)
             return
     s.fcx.if_stmt_discarded = st
 
@@ -579,7 +574,7 @@ fn match_void_arms_settle(s: *EmitterState, result: *MatchResult, wants_value: i
     s.fcx.void_arm_col = result.void_col
     if wants_value == 0
         return
-    eprints(diag_file_view(emitter_error_file()))
+    eprints(diag_file_view(emitter_error_file(s)))
     eprint_char(':')
     eprint_i64(result.void_line as i64)
     eprint_char(':')
@@ -985,9 +980,9 @@ fn emit_match_arm_body(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut_s
         # An arm's value is the match's own, so it is discarded when the
         # match's is -- a block arm's tail value too, which must then not
         # join its arms.
-        let discarded: bool = result.discarded == 1
+        let discarded: bool = result.discarded
         if discarded and nested
-            match_discard_next()
+            match_discard_next(s)
         own_arm_moves(s, arm.body)   # the arm's value moves out
         # a `c:& C` arm's value is the referent, as in ritz0.
         # It read as the pointer, so the phi was an i64 over `ptr`s.
@@ -1311,7 +1306,7 @@ pub fn emit_enum_to_int(s: *EmitterState, cast: *Expr, raw_reg: i32) -> Option<E
     for vi in 0..n
         if enum_variant_kind(s.sym.mono.pctx, ei, vi) != VariantShape.Unit
             var vf: *StructField = enum_variant_fields(s.sym.mono.pctx, ei, vi)
-            diag_error_at(emitter_error_file(), cast.span)
+            diag_error_at(s.sym.mono.pctx, emitter_error_file(s), cast.span)
             eprints("cannot convert enum '")
             eprint_bytes(en)
             eprints("' to an integer: variant '")
@@ -1571,7 +1566,7 @@ fn match_refuse_ambiguous_arms(s: *EmitterState, scr: *Expr, arms: *MatchArm) ->
     let arm: *MatchArm = match_arms_enum_arm(s, scr, arms)
     if arm == null or user_enums_declaring(s.sym.mono.pctx, arm.pattern_name) < 2
         return false
-    eprints(emitter_error_file())
+    eprints(emitter_error_file(s))
     eprint_char(':')
     eprint_i64(arm.head_span.line as i64)
     eprint_char(':')
@@ -1609,17 +1604,15 @@ fn match_scrutinee_is_ctor(s: *EmitterState, e: *Expr) -> bool
         return true
     bare_unit_variant(s, e).is_some()
 
-var g_gctor_refused: *Expr = null   # the scrutinee generic_ctor_scrutinee_enum refused
-
 # "can't infer `T` for `Gone`: give the binding a type", at the constructor.
 fn generic_ctor_error(s: *EmitterState, e: *Expr, tp: *TypeParam, name: StrView)
-    let head: StrView = ctor_join("can't infer `", tp.name, "` for `")
-    let msg: StrView = ctor_join(head, name, "`: give the binding a type")
+    let head: StrView = ctor_join(s, "can't infer `", tp.name, "` for `")
+    let msg: StrView = ctor_join(s, head, name, "`: give the binding a type")
     emit_nd_error_sv(s, e.span.line, e.span.col, msg)
-    g_gctor_refused = e
+    s.diag.generic_ctor_refused = e
 
 # The instance `scr` builds, recorded and queued for its type decl; `no_name()`
-# when `scr` is no such constructor, or it was refused (g_gctor_refused).
+# when `scr` is no such constructor, or it was refused (Diag.generic_ctor_refused).
 fn generic_ctor_scrutinee_enum(s: *EmitterState, scr: *Expr) -> StrView
     var ei: i32 = 0
     var vi: i32 = 0
@@ -1661,14 +1654,14 @@ fn generic_ctor_scrutinee_enum(s: *EmitterState, scr: *Expr) -> StrView
         f = f.next
         arg = arg.next
     let en: StrView = enum_name_view(s.sym.mono.pctx, ei)
-    var full_sv: StrView = ctor_join(en, "", "")
+    var full_sv: StrView = ctor_join(s, en, "", "")
     var tp: *TypeParam = tps
     var i: i32 = 0
     while tp != null
         if clash.get(i as i64) or unnamed(names.get(i as i64))
             generic_ctor_error(s, scr, tp, ctor_name)
             return no_name()
-        full_sv = ctor_join(full_sv, "$", names.get(i as i64))
+        full_sv = ctor_join(s, full_sv, "$", names.get(i as i64))
         tp = tp.next
         i = i + 1
     add_enum_instance(s.sym.mono, s.sym.module, full_sv, en.len as i32)
@@ -1727,14 +1720,14 @@ fn resolve_match_enum(s: *EmitterState, scr: *Expr, arms: *MatchArm) -> Option<M
 # `file:line:col: error: ` (bespoke callers: dynamic content
 # follows on the same line, so emit_nd_error_begin's IR comment is added by
 # the caller once it knows which).
-fn match_err_prefix(line: i32, col: i32)
+fn match_err_prefix(s: *EmitterState, line: i32, col: i32)
     # Through diag, so an instance's error names its instantiation.
-    diag_error_at(emitter_error_file(), diag_span(line, col))
+    diag_error_at(s.sym.mono.pctx, emitter_error_file(s), diag_span(line, col))
 
 # The first name opens the error; `count` says how many went before.
-fn match_gap_name(line: i32, col: i32, count: *i32, name: StrView)
+fn match_gap_name(s: *EmitterState, line: i32, col: i32, count: *i32, name: StrView)
     if *count == 0
-        match_err_prefix(line, col)
+        match_err_prefix(s, line, col)
         eprints("non-exhaustive match: missing ")
     else
         eprints(", ")
@@ -1783,7 +1776,7 @@ fn match_check_enum(s: *EmitterState, arms: *MatchArm, ei: i32, line: i32, col: 
     for vi in 0..enum_variant_count(s.sym.mono.pctx, ei)
         let vname_sv: StrView = enum_variant_name(s.sym.mono.pctx, ei, vi)
         if not match_arms_name(arms, vname_sv)
-            match_gap_name(line, col, @count, vname_sv)
+            match_gap_name(s, line, col, @count, vname_sv)
     match_gap_end(s, count)
 
 fn match_check_bool(s: *EmitterState, arms: *MatchArm, line: i32, col: i32)
@@ -1802,9 +1795,9 @@ fn match_check_bool(s: *EmitterState, arms: *MatchArm, line: i32, col: i32)
         pats.advance()
     var count: i32 = 0
     if not has_true
-        match_gap_name(line, col, @count, "true")
+        match_gap_name(s, line, col, @count, "true")
     if not has_false
-        match_gap_name(line, col, @count, "false")
+        match_gap_name(s, line, col, @count, "false")
     match_gap_end(s, count)
 
 fn match_check_scalar(s: *EmitterState, arms: *MatchArm, line: i32, col: i32)
@@ -1814,7 +1807,7 @@ fn match_check_scalar(s: *EmitterState, arms: *MatchArm, line: i32, col: i32)
             return
         arm = arm.next
     var count: i32 = 0
-    match_gap_name(line, col, @count, "a catch-all")
+    match_gap_name(s, line, col, @count, "a catch-all")
     match_gap_end(s, count)
 
 # Option and Result need no import, so the enum tracker may never have seen them.
@@ -1845,9 +1838,9 @@ fn match_check_pair(s: *EmitterState, arms: *MatchArm, a: StrView, b: StrView, l
         arm = arm.next
     var count: i32 = 0
     if not match_arms_name(arms, a)
-        match_gap_name(line, col, @count, a)
+        match_gap_name(s, line, col, @count, a)
     if not match_arms_name(arms, b)
-        match_gap_name(line, col, @count, b)
+        match_gap_name(s, line, col, @count, b)
     match_gap_end(s, count)
 
 # The enum a `Name$args` instantiation, or a plain name, was declared as.
@@ -1890,7 +1883,7 @@ fn match_refuse_arm_names(s: *EmitterState, arms: *MatchArm, ei: i32, builtin: i
             match binder_module_value_kind(s.sym.mono.pctx, arm_name(arm))
                 Some(kind) =>
                     let at: SrcSpan = arm.pattern_span
-                    binder_report(emitter_error_file(), at.line, at.col, arm_name(arm), kind)
+                    binder_report(emitter_error_file(s), at.line, at.col, arm_name(arm), kind)
                     format_into(s, "  ; ERROR: a match arm binds a module value's name\n")
                     s.diag.error_count = s.diag.error_count + 1
                     refused = refused + 1
@@ -1931,7 +1924,7 @@ fn match_refuse_foreign_arms(s: *EmitterState, arms: *MatchArm, name: StrView) -
     while pats.pat != null
         let pat: *MatchArm = pats.pat
         if match_arm_names_a_variant(pat) and not match_arm_name_tests(s, pat, ei, builtin)
-            eprints(emitter_error_file())
+            eprints(emitter_error_file(s))
             eprint_char(':')
             eprint_i64(pat.head_span.line as i64)
             eprint_char(':')
@@ -2021,7 +2014,7 @@ fn match_refuse_field_counts(s: *EmitterState, arms: *MatchArm, ei: i32, builtin
             let has: i32 = match_variant_field_count(s.sym.mono.pctx, ei, builtin, arm_name(arm)).unwrap_or(-1)
             let lists: i32 = arm_bind_count(arm)
             if has >= 0 and has != lists
-                eprints(emitter_error_file())
+                eprints(emitter_error_file(s))
                 eprint_char(':')
                 eprint_i64(arm.head_span.line as i64)
                 eprint_char(':')
@@ -2087,13 +2080,13 @@ fn match_arm_int_value(s: *EmitterState, arm: *MatchArm) -> Option<i64>
 
 # `file:line:col: error: <what>` at `at`, one error counted.
 fn match_report_at(s: *EmitterState, at: SrcSpan, what: StrView, ir_note: StrView)
-    match_err_prefix(at.line, at.col)
+    match_err_prefix(s, at.line, at.col)
     eprints(what)
     format_into(s, "{ir_note}")
     s.diag.error_count = s.diag.error_count + 1
 
 fn match_report_unreachable(s: *EmitterState, arm: *MatchArm, cover: *MatchArm)
-    match_err_prefix(arm.head_span.line, arm.head_span.col)
+    match_err_prefix(s, arm.head_span.line, arm.head_span.col)
     eprints("unreachable match arm: the arm at line ")
     eprint_i64(cover.head_span.line as i64)
     eprints(" covers it\n")
@@ -2207,7 +2200,7 @@ fn match_check_coverage(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, enu
                 emit_module_item_error(s, pat.qualifier, pat.pattern_name, pat.head_span.line, pat.head_span.col)
                 return
         if scalar and (pat.pattern_kind == PatKind.Variant or qualified)
-            match_err_prefix(pat.head_span.line, pat.head_span.col)
+            match_err_prefix(s, pat.head_span.line, pat.head_span.col)
             eprints("a variant pattern needs an enum scrutinee\n")
             format_into(s, "  ; ERROR: variant pattern on a non-enum scrutinee\n")
             s.diag.error_count = s.diag.error_count + 1
@@ -2234,13 +2227,13 @@ fn match_check_coverage(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, enu
             match_report_at(s, pat.head_span, what, "  ; ERROR: literal pattern on a non-integer\n")
             return
         if pat.pattern_kind == PatKind.IntLit and ei >= 0
-            match_err_prefix(pat.head_span.line, pat.head_span.col)
+            match_err_prefix(s, pat.head_span.line, pat.head_span.col)
             eprints("a literal pattern needs an integer scrutinee\n")
             format_into(s, "  ; ERROR: literal pattern on an enum scrutinee\n")
             s.diag.error_count = s.diag.error_count + 1
             return
         if pat.pattern_kind == PatKind.Bool and not is_bool
-            match_err_prefix(pat.bool_span.line, pat.bool_span.col)
+            match_err_prefix(s, pat.bool_span.line, pat.bool_span.col)
             eprints("a `true` or `false` pattern needs a bool scrutinee\n")
             format_into(s, "  ; ERROR: bool pattern on a non-bool scrutinee\n")
             s.diag.error_count = s.diag.error_count + 1
@@ -2499,7 +2492,7 @@ pub fn emit_match_into(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span
 
 fn emit_match_arms(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span: SrcSpan, into: *ArrayInto) -> i32
     let wants_value: i32 = take_match_wants_value(s)
-    let discarded: i32 = take_match_discarded()
+    let discarded: bool = take_match_discarded(s)
     # Taken before the scrutinee, so a match there
     # can't see it.
     let float_hint: TypeKind = take_match_float_hint(s)
@@ -2538,7 +2531,7 @@ fn emit_match_arms(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span: Sr
     if not is_enum and is_tagged_ctor(s, typed)
         emit_ctor_type_error(s, typed)
         return 0
-    if not is_enum and typed == g_gctor_refused   # reported
+    if not is_enum and typed == s.diag.generic_ctor_refused   # reported
         return 0
     # no guess between two enums that declare an arm's name.
     if not is_enum and match_refuse_ambiguous_arms(s, typed, arms)
@@ -2621,7 +2614,7 @@ fn emit_match_arms(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span: Sr
         n_arms = n_arms + 1
         counted = counted.next
     var result: MatchResult
-    match_result_init(@result, n_arms)
+    match_result_init(s, @result, n_arms)
     result.agg_hint = agg_hint
     result.float_ty = float_hint
     result.hint_ty = float_hint
@@ -2659,7 +2652,7 @@ fn emit_match_arms(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span: Sr
     if unnamed(result.agg_name) and not result.ptr_ty and result.float_ty == TypeKind.Void and result.int_arms == 0 and agg_hint.len > 0
         result.agg_name = agg_hint
     publish_match_type(s, @result)
-    if result.void_arms > 0 or discarded == 1
+    if result.void_arms > 0 or discarded
         # an arm yields no value (a void call), so the match is
         # a statement: join at match.end with no phi and no value (register
         # 0, as for a void call).  A struct/float type an earlier arm fixed
@@ -2684,7 +2677,7 @@ fn emit_match_arms(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span: Sr
         # No arm phi: the match's value is this register itself.
         let no_arm_reg: i32 = next_reg(s)
         format_into(s, "  %.{no_arm_reg} = add i64 0, 0  ; match: no arm yields a value\n")
-        if edge_counters_on()
+        if edge_counters_on(s)
             emit_edge_probe(s)
         own_match_end(s, own_old)
         return no_arm_reg
@@ -2695,7 +2688,7 @@ fn emit_match_arms(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span: Sr
         # first-class %T where the store site emits a pointer copy.
         own_match_end(s, own_old)
         let slot_reg: i32 = match_merge_slot(s, @result)
-        if edge_counters_on()
+        if edge_counters_on(s)
             emit_edge_probe(s)
         return slot_reg
     let phi_reg: i32 = next_reg(s)
@@ -2711,7 +2704,7 @@ fn emit_match_arms(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span: Sr
         format_into(s, ", %L{result.labels[i]} ]")
         i = i + 1
     format_into(s, "\n")
-    if edge_counters_on()
+    if edge_counters_on(s)
         emit_edge_probe(s)
     own_match_end(s, own_old)
     return phi_reg
@@ -2761,7 +2754,7 @@ fn nested_arms_all_leave(e: *Expr) -> bool
 # `%StrView` / `%Point` rather than i64.  Returns the phi register.
 pub fn emit_if_expr(s: *EmitterState, e: *Expr) -> i32
     let wants_value: i32 = take_match_wants_value(s)
-    let discarded: i32 = take_match_discarded()
+    let discarded: bool = take_match_discarded(s)
     # Taken before the condition, so a match there
     # can't see it.
     let float_hint: TypeKind = take_match_float_hint(s)
@@ -2778,7 +2771,7 @@ pub fn emit_if_expr(s: *EmitterState, e: *Expr) -> i32
     format_into(s, "  br i1 %.{cond_i1}, label %L{then_label}, label %L{else_label}\n")
 
     var result: MatchResult
-    match_result_init(@result, 2)
+    match_result_init(s, @result, 2)
     result.float_ty = float_hint
     result.hint_ty = float_hint
     result.ptr_ty = arms_ptr_valued(s, then_arm)
@@ -2790,14 +2783,14 @@ pub fn emit_if_expr(s: *EmitterState, e: *Expr) -> i32
     # A PHI must open the merge block, so the edge probe waits until after it.
     begin_block_before_phi(s, end_label)
 
-    if result.void_arms > 0 or discarded == 1
+    if result.void_arms > 0 or discarded
         # an arm is a void call, so the if has no value: no phi
         # (as emit_match), and an error if the value is wanted.
         # Nor has one whose value nothing reads: its arms needn't agree.
         s.fcx.last_match_agg_name = strview_empty()
         s.fcx.last_match_float_ty = TypeKind.Void
         match_void_arms_settle(s, @result, wants_value)
-        if edge_counters_on()
+        if edge_counters_on(s)
             emit_edge_probe(s)
         return 0
 
@@ -2807,7 +2800,7 @@ pub fn emit_if_expr(s: *EmitterState, e: *Expr) -> i32
 
     let slot_reg: i32 = match_merge_slot(s, @result)
     if slot_reg != 0
-        if edge_counters_on()
+        if edge_counters_on(s)
             emit_edge_probe(s)
         return slot_reg
 
@@ -2823,6 +2816,6 @@ pub fn emit_if_expr(s: *EmitterState, e: *Expr) -> i32
         format_into(s, ", %L{result.labels[i]} ]")
         i = i + 1
     format_into(s, "\n")
-    if edge_counters_on()
+    if edge_counters_on(s)
         emit_edge_probe(s)
     return phi_reg

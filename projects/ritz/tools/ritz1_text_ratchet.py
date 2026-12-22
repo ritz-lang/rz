@@ -33,6 +33,8 @@ hand-written file under ritz1/src, what is left of the old form:
     out_params   a parameter a fn writes its result back through: the
                  standard_report out-param rule, applied to every fn, a
                  private one included (S-RESULT-3: return the value)
+    globals      a module-level `var`         (S-ORG-4: state is a field of the
+                 context it belongs to, passed to what reads it)
 
 Each count may go down and may not go up: porting a file lowers its row (lower
 the baseline when you do).  A file with no baseline row is pinned at 0.  A
@@ -81,6 +83,7 @@ COLUMNS = (
     "memmove",
     "i32_flags",
     "out_params",
+    "globals",
 )
 
 _FN_LINE = re.compile(r"^\s*(?:pub\s+)?fn\s")
@@ -97,6 +100,9 @@ _U8_DECL = re.compile(r"(?:^|;)\s*(?:pub\s+)?(?:var|let)\s+\w+\s*:\s*\*u8\b")
 # A field: an indented `name: <type>` alone on its line (no `=`, no struct
 # literal's `{`), whose type names `*u8` anywhere: `p: *u8`, `f: fn(*u8) -> i32`.
 _U8_FIELD = re.compile(r"^\s+\w+\s*:\s*[^={]*\*u8\b[^={]*$")
+
+# Module state: a `var` in column 0.
+_GLOBAL = re.compile(r"^(?:pub\s+)?var\s")
 
 # What a flag is called: an `is_`/`has_`/`in_` question, or one of the words
 # ritz1 uses for a yes/no state.  A counter, index or register goes by another
@@ -245,6 +251,7 @@ def count_file(text: str) -> dict[str, int]:
         out["free"] += len(_FREE.findall(line))
         for name, call in _RAW_CALLS.items():
             out[name] += len(call.findall(line))
+        out["globals"] += 1 if _GLOBAL.match(line) else 0
         if _FN_LINE.match(line):
             out["u8_params"] += line.count("*u8")
         else:

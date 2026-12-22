@@ -22,6 +22,7 @@ import ritzlib.io
 import ritzlib.memory
 import ritzlib.gvec   # Vec<T> for the growable tables
 import ritzlib.str
+import ritzlib.gvec
 import ritzlib.string  # si_shown builds the spelling in a String
 
 import ast
@@ -42,18 +43,12 @@ impl IndexTraits
     pub fn is_empty(self: @IndexTraits) -> bool
         not (self.index or self.index_mut or self.index_set)
 
-var g_si_errors: i32 = 0
-var g_si_file: StrView
-
-pub fn struct_index_set_file(path: StrView)
-    g_si_file = path
-
-# The main file's path (monomorph's errors are located in it).
-pub fn struct_index_file() -> StrView
-    g_si_file
-
-pub fn struct_index_errors() -> i32
-    g_si_errors
+# What rewriting `m[k]` into its Index / IndexMut / IndexSet call found
+# (MonoCtx.index_uses).
+struct IndexUses
+    errors: i32
+    file: StrView        # the main file's path (monomorph's errors are located in it)
+    once: Vec<SiOnce>    # the calls evaluated once (si_once_add)
 
 # The length of `name` up to its first `$`: `Pair` of `Pair$i64`.
 fn si_head_len(name: StrView) -> i32
@@ -186,9 +181,9 @@ pub fn si_eprint_needs_index(type_name: StrView)
     eprints("` can't be indexed: it doesn't implement `Index` (§7.8)\n")
 
 # Count a refusal and print its `<file>:<line>:<col>: error: ` (diag).
-fn si_error_at(line: i32, col: i32)
-    g_si_errors = g_si_errors + 1
-    diag_error_at(g_si_file, diag_span(line, col))
+fn si_error_at(ctx: *ParseCtx, uses: *IndexUses, line: i32, col: i32)
+    uses.errors = uses.errors + 1
+    diag_error_at(ctx, uses.file, diag_span(line, col))
 
 # `Index`, `Index` and `IndexSet`, `Index`, `IndexMut` and `IndexSet`.
 fn si_print_listed(traits: @IndexTraits)
@@ -215,14 +210,15 @@ fn si_print_listed(traits: @IndexTraits)
 
 # True when `use` of `m[k]` on `type_name`, which implements `traits`, is
 # allowed; else the located refusal, and false.  (ritz0: index_rules.message.)
-pub fn si_check(line: i32, col: i32, type_name: StrView, traits: @IndexTraits, use: IndexUse) -> bool
+pub fn si_check(ctx: *ParseCtx, uses: *IndexUses, line: i32, col: i32, type_name: StrView,
+                traits: @IndexTraits, use: IndexUse) -> bool
     let ok: bool = match use
         Read => traits.index
         Assign => traits.index_set or traits.index_mut
         AddrMut | Compound | FieldStore => traits.index_mut
     if ok
         return true
-    si_error_at(line, col)
+    si_error_at(ctx, uses, line, col)
     if traits.is_empty()
         si_eprint_needs_index(type_name)
         return false
@@ -242,16 +238,16 @@ pub fn si_check(line: i32, col: i32, type_name: StrView, traits: @IndexTraits, u
 
 # `p[k] = v` and the other writes with `p` an `@M` (§3.2): ref_check's words,
 # which it can't say itself once the store is a method call.
-pub fn si_refuse_write_through(line: i32, col: i32)
-    si_error_at(line, col)
+pub fn si_refuse_write_through(ctx: *ParseCtx, uses: *IndexUses, line: i32, col: i32)
+    si_error_at(ctx, uses, line, col)
     eprintln("cannot write through an `@T`: make it `@&T`")
 
 # `m[k]` on a by-value call's result `base`: `@base` (`@&base` when
 # `mutable`) would lend a temporary to `index` / `index_mut`, which return a
 # reference into it.  ritz0's ref_rules.lent_temp_escapes words, at `base`
 # (Aaron's ruling on).
-pub fn si_refuse_lent(base: *Expr, mutable: i32)
-    si_error_at(base.span.line, base.span.col)
+pub fn si_refuse_lent(ctx: *ParseCtx, uses: *IndexUses, base: *Expr, mutable: i32)
+    si_error_at(ctx, uses, base.span.line, base.span.col)
     eprints("this call returns a reference, and `")
     if mutable == 1
         eprints("@&")
@@ -319,41 +315,32 @@ pub fn si_deref(e: *Expr, line: i32, col: i32) -> *Expr
 # comes as such a pair, so the second of each clears the entry.
 # ----------------------------------------------------------------------------
 
-# One call evaluated once (a Vec, not two parallel `*T` arrays
-# with a count and a `_cap`).  Behind a pointer because a module-level value of
-# a Drop type is refused; it lives until the compiler exits.
+# One call evaluated once.
 struct SiOnce
     node: *Expr
     reg: i32
 
-var g_si_once: *Vec<SiOnce> = null
-
-fn si_once_list() -> *Vec<SiOnce>
-    if g_si_once == null
-        g_si_once = heap vec_new<SiOnce>()
-    g_si_once
-
-pub fn si_once_add(e: *Expr)
+pub fn si_once_add(uses: *IndexUses, e: *Expr)
     var it: SiOnce
     it.node = e
     it.reg = -1
-    let _: bool = si_once_list().push(it)
+    let _: bool = uses.once.push(it)
 
 # The slot of `e` among the calls evaluated once, or None.
-pub fn si_once_find(e: *Expr) -> Option<i32>
+pub fn si_once_find(uses: *IndexUses, e: *Expr) -> Option<i32>
     var i: i32 = 0
-    while i < (si_once_list().len() as i32)
-        if si_once_list().get(i as i64).node == e
+    while i < (uses.once.len() as i32)
+        if uses.once.get(i as i64).node == e
             return Some(i)
         i += 1
     None
 
 # The register an earlier emission of slot `i` left, or -1 when this is the
 # first of the pair (record it with si_once_set).  Reading it clears the slot.
-pub fn si_once_take(i: i32) -> i32
-    let r: i32 = si_once_list().get(i as i64).reg
-    si_once_list().get_ptr(i as i64).reg = -1
+pub fn si_once_take(uses: *IndexUses, i: i32) -> i32
+    let r: i32 = uses.once.get(i as i64).reg
+    uses.once.get_ptr(i as i64).reg = -1
     r
 
-pub fn si_once_set(i: i32, reg: i32)
-    si_once_list().get_ptr(i as i64).reg = reg
+pub fn si_once_set(uses: *IndexUses, i: i32, reg: i32)
+    uses.once.get_ptr(i as i64).reg = reg

@@ -16,6 +16,7 @@ import ritzlib.hash
 import ritzlib.hashmap
 
 import ast
+import check_state { SemaProbe }
 import diag            # diag_error_at, fn_display_name
 import path_memo { SymbolKeys, symbol_file_tag }
 import types           # the one primitive type table
@@ -123,6 +124,11 @@ impl DbgNode
 # entry-block redirect, the deferred loads, and the per-module sets of what
 # has been emitted or must be defined at the module tail (EmitterState.ir).
 struct IrBuf
+    # The module's Arena, which the emitter's temporaries come from as well as
+    # its IR: the names it makes up, the nodes it builds, its scratch arrays.
+    # Each lives until the module is written and goes back with the arena,
+    # never one by one.  Null is the process heap.
+    arena: *Allocator
     # The IR text.  A String drawn from the module's Arena (main.ritz), written
     # through format_into(s, "...") (EmitterState.push_bytes).  Points at
     # entry_allocas while a redirect is in effect.
@@ -195,6 +201,35 @@ struct IrBuf
     dbg_col: i32
     dbg_funcs: Vec<DbgFunc>
     dbg_locs: Vec<DbgLoc>
+    # The numbers of the names the emitter makes up: fmt_name's, a call's
+    # spilled array (`#aK`), a spilled base (`#K`), an edge probe.
+    fmt_seq: i32
+    call_array_spills: i32
+    base_spills: i32
+    edge_serial: i64
+    # What the module tail must define or declare: the fd Writer's sink, the
+    # match trap, the overflow helpers (a bit per operator and width, and
+    # OVF_TRAP_USED), and the BitOps, float and float-to-int intrinsics (see
+    # their emit_*_decls for the bits).
+    fmt_writer_used: bool
+    match_trap_used: bool
+    ovf_used: i32
+    bitops_decls: i64
+    float_decls: i64
+    fptoi_sat_decls: i64
+    # LARB R60: how deep a const's value is being inlined into another's
+    # (`const D: In = C`).  A chain that returns to itself is a circular
+    # definition, reported rather than recursed forever.
+    const_inline_depth: i32
+    # The file whose const or global initialiser is being written; empty
+    # outside one (emitter_consts.ritz const_names).
+    const_file: StrView
+    # A nameless tuple literal, by address -> the *StrView tuple_lit_name gave
+    # it.  One emission lowers a literal more than once, and the first name
+    # must stand.
+    tuple_names: HashMapI64
+    # Uses of a multi-dimensional array elem_mem_llvm could not lower.
+    nd_elem_leaks: i32
 
 # The fn being emitted: registers and labels, locals, the
 # context hints a nested expression reads, and the per-fn tables (narrowing,
@@ -202,6 +237,7 @@ struct IrBuf
 # (locals, packed marks, frame marks) are kept for the next fn
 # (EmitterState.fcx).
 struct FnCtx
+    cur_fn: *FnDef    # null outside a fn: a module-level error names the input
     reg_counter: i32
     label_counter: i32
     # The LocalVars of the fn being emitted, in declaration order (AGAST
@@ -304,6 +340,15 @@ struct FnCtx
     # on entry, as with match_float_hint.  Clear = the value is wanted, and
     # a valueless arm (a void call) is a located error.
     match_no_value: i32
+    # Set just before a match or an `if` expression whose value nothing reads
+    # is emitted (a statement that isn't its block's last, an arm of such a
+    # match), and taken by emit_match_arms / emit_if_expr before anything else
+    # is.
+    match_discarded: bool
+    # index_through_element's answer: what an element that is itself a Vec,
+    # Span or String is, for `v[i][j]`.  Only its type_name and var_type are
+    # read, before the reader emits.
+    through_elem: LocalVar
     # the statement-`if` arm's trailing StmtKind.Expr being emitted
     # (emit_if_stmt_arm), or null.  A `c:& C` there is the arm's value, so it
     # reads the referent.
@@ -415,6 +460,19 @@ struct Diag
     # member access rule, or the literal rule for `String`), so one
     # mistake is one error; see unknown_struct_member_refused.
     unknown_struct_name: StrView
+    # The places a missing field was reported at (df_no_field_once).
+    no_field_at: Vec<i64>
+    # How many of error_count's were printed without a file:line:col: only
+    # those with no source construct to point at (the multi-dimensional leak
+    # tally, a source `StrView` / `Span$u8` of the wrong layout).
+    unlocated: i32
+    # The constructors last refused by emit_ctor_type_error and by
+    # generic_ctor_error, each said once.
+    ctor_refused: *Expr
+    generic_ctor_refused: *Expr
+    # Where ref_array_error last reported, in this fn: one report per place.
+    array_line: i32
+    array_col: i32
 
 # How a match binds its payloads (LANGUAGE_SPEC §8.2).
 pub enum PayloadBind
@@ -424,6 +482,35 @@ pub enum PayloadBind
     InPlace(i32, *Expr)
     Lend        # `match @&place`: an `@&T` into the place
 
+# What the command line asks of emission.
+pub struct EmitOptions
+    source_file: StrView     # the object's input
+    target: StrView          # `--target`; empty for the hosted default
+    # The root of a harness binary: its table is emitted and no source `main`,
+    # which the driver supplies.
+    test_table: bool         # `--test-table`
+    bench_table: bool        # `--bench-table`
+    fuzz_table: bool         # `--fuzz-table`: also the edge-counter slots
+    fuzz_counters: bool      # `--fuzz-counters`: count basic-block edges
+    stack_protector: bool    # `--stack-protector`: LLVM's sspstrong
+    # `--no-red-zone`: every define, Ritz fns and hand-written helpers alike,
+    # carries LLVM's noredzone.  clang's -mno-red-zone is a frontend flag that
+    # does nothing for .ll input, so the attribute has to travel with the IR.
+    no_red_zone: bool
+    probe: *SemaProbe        # RITZ1_SEMA_PROBE's record; null when off
+
+impl EmitOptions
+    # True for the root of a harness binary (test, bench or fuzz): the driver
+    # supplies `main` and the platform hooks.
+    pub fn is_harness(self: @EmitOptions) -> bool
+        self.test_table or self.bench_table or self.fuzz_table
+
+# What emission refused: every error, and those among them printed without a
+# file:line:col.
+pub struct EmitErrors
+    total: i32
+    unlocated: i32
+
 # The emitter: four parts, the dispatch seam and the two
 # hooks into modules emitter_core does not import.
 struct EmitterState
@@ -431,6 +518,7 @@ struct EmitterState
     fcx: FnCtx
     sym: SymTab
     diag: Diag
+    opts: EmitOptions
     # Move checking and drop insertion (ownership.ritz).
     # Allocated by own_init in emit_module.
     own: *OwnState
@@ -620,23 +708,20 @@ struct OwnState
     # of the fn being emitted, kept until the fn's end: a binding is a plain
     # value that own_assign_begin's handles copy, so no one copy owns them.
     path_tables: Vec<Vec<OwnPath>>
+    # The slots of the temporaries lent to a call being emitted, newest last
+    # (own_lend_temps).
+    lent: Vec<i32>
+    # The statement-`if` arm's trailing StmtKind.Expr whose value the `if`
+    # hands on, or null (own_mark_if_arm_moves).
+    if_arm_moves: *Stmt
 
 # =============================================================================
 # Helpers
 # =============================================================================
 
-# `--no-red-zone`: every define ritz1 writes, Ritz fns
-# (emitter.ritz's emit_fn_attrs) and hand-written helpers alike, carries
-# LLVM's noredzone.  clang's -mno-red-zone is a frontend flag that does
-# nothing for .ll input, so the attribute has to travel with the IR.
-var g_no_red_zone: i32 = 0
-
-pub fn set_no_red_zone_attr(on: i32)
-    g_no_red_zone = on
-
 # ` noredzone` after a define's `)` (or its other attributes), when on.
 pub fn emit_no_red_zone_attr(s: *EmitterState)
-    if g_no_red_zone == 1
+    if s.opts.no_red_zone
         format_into(s, " noredzone")
 
 # =============================================================================
@@ -687,39 +772,30 @@ pub fn arena_string(a: *Allocator, cap: i64) -> *String
     *at = string_with_cap_in(a, cap)
     at
 
-# The module's Arena, which the emitter's temporaries come from as well as its
-# IR: the names it makes up, the nodes it builds, its scratch arrays.  Each
-# lives until the module is written and goes back with the arena, never one by
-# one.  Set by emit_module; null (the process heap) outside one.
-var g_emit_arena: *Allocator = null
-
-pub fn emit_arena_set(a: *Allocator)
-    g_emit_arena = a
-
 # `n` zeroed Ts on the module's Arena (a scratch array the emitter indexes), at
 # least one.  A full arena stops ritz1, as a full IR buffer does.
-pub fn emit_array<T>(n: i64) -> *T
+pub fn emit_array<T>(s: *EmitterState, n: i64) -> *T
     let count: i64 = if n < 1 then 1 else n
-    let p: *T = g_emit_arena.calloc(count, sizeof(T)) as *T
+    let p: *T = s.ir.arena.calloc(count, sizeof(T)) as *T
     if p == null
         out_of_memory_exit()
     p
 
 # A zeroed T on the module's Arena.
-pub fn emit_new<T>() -> *T
-    emit_array<T>(1)
+pub fn emit_new<T>(s: *EmitterState) -> *T
+    emit_array<T>(s, 1)
 
 # A String of `cap` bytes on the module's Arena.  It never grows past `cap`, so
 # a view into it stays valid for the rest of the module.
-pub fn emit_string(cap: i64) -> *String
-    arena_string(g_emit_arena, cap)
+pub fn emit_string(s: *EmitterState, cap: i64) -> *String
+    arena_string(s.ir.arena, cap)
 
 # `text` copied onto the module's Arena, for a name or spelling the emitter
 # built in a String that is gone before the tables holding it are.
-pub fn emit_keep(text: StrView) -> StrView
+pub fn emit_keep(s: *EmitterState, text: StrView) -> StrView
     if text.len <= 0
         return strview_empty()
-    let kept: *String = emit_string(text.len)
+    let kept: *String = emit_string(s, text.len)
     let _: bool = kept.push_str(text)
     kept.as_view()
 
@@ -1018,23 +1094,10 @@ pub fn ir_name(name: StrView) -> String
             seen_dollar = true
     out
 
-# how many counted errors were printed WITHOUT a file:line:col,
-# out of s.diag.error_count.  The emit_ir_error family is located, so
-# only the errors that have no source construct to point at count here (in
-# emitter.ritz: the multi-dimensional global leak tally, and a source
-# `struct StrView` / `Span$u8` of the wrong layout, since a StructDef
-# records no position).  main prints its
-# "emitted N unlowerable expression(s)" summary only when this is non-zero:
-# after a located error it is noise.  emit_module runs once per process.
-var g_emit_unlocated: i32 = 0
-
-pub fn emit_unlocated_errors() -> i32
-    g_emit_unlocated
-
-# Count `n` unlocated errors, both in s.diag.error_count and in g_emit_unlocated.
+# Count `n` errors printed without a place (Diag.unlocated).
 pub fn count_unlocated_error(s: *EmitterState, n: i32)
     s.diag.error_count = s.diag.error_count + n
-    g_emit_unlocated = g_emit_unlocated + n
+    s.diag.unlocated = s.diag.unlocated + n
 
 # Record that the emitter could not lower something.
 #
@@ -1065,7 +1128,7 @@ pub fn emit_ir_error_sv(s: *EmitterState, span: SrcSpan, msg: StrView)
 # The caller follows this with emit_ir_error_end, which counts the error.
 pub fn emit_ir_error_begin(s: *EmitterState, span: SrcSpan, msg: StrView)
     format_into(s, "  ; ERROR: {msg}")
-    diag_error_at(emitter_error_file(), span)
+    diag_error_at(s.sym.mono.pctx, emitter_error_file(s), span)
     eprints("ritz1 cannot emit: ")
     eprints(msg)
 
@@ -1115,33 +1178,25 @@ pub fn emit_nd_error_sv(s: *EmitterState, line: i32, col: i32, msg: StrView)
 # prints the rest, then a newline): `<file>:<line>:<col>: error: `, counted.
 pub fn emit_nd_error_begin(s: *EmitterState, line: i32, col: i32)
     format_into(s, "  ; ERROR\n")
-    diag_error_at(emitter_error_file(), diag_span(line, col))
+    diag_error_at(s.sym.mono.pctx, emitter_error_file(s), diag_span(line, col))
     s.diag.error_count = s.diag.error_count + 1
 
-# Where the emitter is, for its located errors: the input
-# file and the function being emitted (set by emit_fn).  The file itself
-# moved to diag, so a check module can read it without
-# importing the emitter; these names stay as wrappers for emitter call sites.
-var g_emit_fn: *FnDef = null
+# Where the emitter is, for its located errors: in `f`, or (null) in no fn.
+pub fn emitter_set_current_fn(s: *EmitterState, f: *FnDef)
+    s.fcx.cur_fn = f
+    diag_enter_fn(s.sym.mono.pctx, f)   # an error in an instance names its instantiation
 
-pub fn emitter_set_source_file(path: StrView)
-    diag_set_source_file(path)
-
-pub fn emitter_set_current_fn(f: *FnDef)
-    g_emit_fn = f
-    diag_enter_fn(f)   # an error in an instance names its instantiation
-
-pub fn emitter_source_file() -> StrView
-    diag_source_file()
+pub fn emitter_source_file(s: *EmitterState) -> StrView
+    s.opts.source_file
 
 # The file the emitter's located errors name: the fn being emitted's own
 # (an instance of an imported generic is in the generic's file), else the
 # input.  emitter_source_file is the object's input, for symbols and asserts.
-pub fn emitter_error_file() -> StrView
-    diag_fn_source_file(g_emit_fn)
+pub fn emitter_error_file(s: *EmitterState) -> StrView
+    diag_fn_source_file(s.sym.mono.pctx, s.fcx.cur_fn)
 
-pub fn emitter_current_fn() -> *FnDef
-    g_emit_fn
+pub fn emitter_current_fn(s: *EmitterState) -> *FnDef
+    s.fcx.cur_fn
 
 # The fn being emitted, to `assert` (FnCtx.fn_assert_kind).
 pub enum AssertFnKind
@@ -1275,8 +1330,8 @@ pub fn dload_add(s: *EmitterState, reg: i32, ty: StrView, src_reg: i32, src_name
     r.reg = reg
     r.off = s.ir.out.data.len
     r.src_reg = src_reg
-    r.src_name = emit_keep(src_name)
-    r.ty = emit_keep(ty)
+    r.src_name = emit_keep(s, src_name)
+    r.ty = emit_keep(s, ty)
     r.state = DeferredLoadState.Pending
     r.used = 0
     let _: bool = s.ir.dloads.push(r)
@@ -1464,7 +1519,7 @@ pub fn next_label(s: *EmitterState) -> i32
 pub fn begin_block(s: *EmitterState, label: i32)
     format_into(s, "L{label}:\n")
     s.fcx.current_label = label
-    if g_fuzz_counters == 1
+    if s.opts.fuzz_counters
         emit_edge_probe(s)
 
 # A block whose first instruction is a PHI: the label and insertion point,
@@ -1479,22 +1534,17 @@ pub fn begin_block_before_phi(s: *EmitterState, label: i32)
 # target, so a probe that runs before the driver's child enables counting
 # (the driver's own process, its argument parsing, waiting for a child) is
 # harmless and outside the campaign's measurement.
-var g_fuzz_counters: i32 = 0
-var g_edge_serial: i64 = 1
-
-pub fn edge_set_fuzz_counters(on: i32)
-    g_fuzz_counters = on
-
+#
 # True while a --fuzz-counters compile instruments basic blocks.
-pub fn edge_counters_on() -> bool
-    g_fuzz_counters == 1
+pub fn edge_counters_on(s: *EmitterState) -> bool
+    s.opts.fuzz_counters
 
 # Count one block's edge: hash the previous block's id with `id` and
 # increment that cell. Uses the shared table when this process is enabled
 # (the forked child), the private scratch table otherwise (the driver).
 pub fn emit_edge_probe(s: *EmitterState)
-    let id: i64 = g_edge_serial
-    g_edge_serial = id + 1
+    let id: i64 = s.ir.edge_serial
+    s.ir.edge_serial = id + 1
     let half: i64 = id / 2
     format_into(s, "  %__rzc{id} = load ptr, ptr @__ritz_edges_cells\n")
     format_into(s, "  %__rzp{id} = load ptr, ptr @__ritz_edges_prev\n")
@@ -1933,7 +1983,7 @@ pub fn deref_array_view(s: *EmitterState, d: *Expr, loc: *LocalVar) -> *LocalVar
 pub fn unscoped_array_view(s: *EmitterState, root: *Expr, elem: TypeKind, name_sv: StrView, elem_pointee: TypeKind) -> *LocalVar
     if not array_view_elem_ok(s, elem, name_sv)
         return null
-    let v: *LocalVar = emit_new<LocalVar>()
+    let v: *LocalVar = emit_new<LocalVar>(s)
     lv_loc_init(v, strview_empty(), TypeKind.Ptr, name_sv, elem, 0, TypeKind.Void)
     lv_mark_array_view(v)
     lv_set_array_view(v, root)
@@ -2012,8 +2062,8 @@ pub fn find_fn(s: *EmitterState, name_sv: StrView) -> *FnDef
 # The file a fn's lines belong to: a specialised generic may come from an import.
 # The body moved to diag; kept here for the emitter modules that
 # import only emitter_core.
-pub fn fn_source_file(f: *FnDef) -> StrView
-    diag_fn_source_file(f)
+pub fn fn_source_file(ctx: *ParseCtx, f: *FnDef) -> StrView
+    diag_fn_source_file(ctx, f)
 
 # 1 for a file's private free fn -- one whose IR symbol carries
 # its defining file.  As ritz0's LLVMEmitter._private_free:
@@ -2156,7 +2206,7 @@ pub fn const_symbol(s: *EmitterState, c: *ConstEntry) -> StrView
     if c.is_pub or c.is_global or c.def_file.is_empty()
         return c.name
     let def_abs: StrView = file_abs(c.def_file)
-    if def_abs.eq(file_abs(emitter_source_file()))
+    if def_abs.eq(file_abs(emitter_source_file(s)))
         return c.name
     let tag: String = emitted_file_tag(s, def_abs)
     compile_join3(c.name, "__", tag.as_view())
@@ -2270,7 +2320,7 @@ pub fn want_stmt_values(s: *EmitterState, stmt: *Stmt, ret_type: TypeKind)
 pub fn reject_procedure_value(s: *EmitterState, e: *Expr, name_sv: StrView)
     if not value_wanted(s, e)
         return
-    eprints(emitter_error_file())
+    eprints(emitter_error_file(s))
     eprint_char(':')
     eprint_i64(e.span.line as i64)
     eprint_char(':')
@@ -2433,8 +2483,8 @@ pub fn find_const(s: *EmitterState, name_sv: StrView) -> i64
 # (LANGUAGE_SPEC §15.2).  A fn's body reads its own file's, then a `pub`
 # one, then the first of the name.
 pub fn find_const_entry(s: *EmitterState, name_sv: StrView) -> *ConstEntry
-    let f: *FnDef = emitter_current_fn()
-    let file: StrView = if f != null then fn_source_file(f) else strview_empty()
+    let f: *FnDef = emitter_current_fn(s)
+    let file: StrView = if f != null then fn_source_file(s.sym.mono.pctx, f) else strview_empty()
     const_seen_from(s.sym.module.constants, name_sv, file)
 
 pub fn is_const(s: *EmitterState, name_sv: StrView) -> bool
@@ -2489,14 +2539,6 @@ pub fn build_symbol_maps(s: *EmitterState)
             s.sym.struct_map.insert(ks, st as i64)
         st = st.next
 
-# times a multi-dimensional array's TypeKind.Array element reached
-# a 1-D element-type helper (elem_mem_llvm), i.e. an N-D array use ritz1 does
-# not lower.  Reported (and failed) by emit_module.
-var g_nd_elem_leaks: i32 = 0
-
-pub fn nd_elem_leaks() -> i32
-    g_nd_elem_leaks
-
 # The LLVM type of ONE element of a non-struct `[N]T` -- a local, global or
 # const array, a struct field array, or the pointee of a `*T` -- and so of
 # every GEP / load / store over it: types.ritz's memory spelling (ritz0's
@@ -2506,13 +2548,13 @@ pub fn nd_elem_leaks() -> i32
 # primitives (u16/i16/u32, fields, f32/f64, bool).
 # A struct element is spelled `%T` by its caller; anything else unknown is
 # an i64 slot.
-pub fn elem_mem_llvm(t: TypeKind) -> StrView
+pub fn elem_mem_llvm(s: *EmitterState, t: TypeKind) -> StrView
     if t == TypeKind.Array
         # every lowered N-D access goes through
         # emit_nd_index_ptr / emit_array_shape_llvm; anything else would
         # treat the inner array as one i64 and miscompile silently.
         # emit_module turns the count into a hard error.
-        g_nd_elem_leaks = g_nd_elem_leaks + 1
+        s.ir.nd_elem_leaks = s.ir.nd_elem_leaks + 1
         return "i64"
     if ty_is_value_ptr(t)
         return "ptr"
@@ -2532,7 +2574,7 @@ pub fn emit_array_shape_llvm(s: *EmitterState, sh: *ArrayShape, from: i32)
     if sh.leaf_type == TypeKind.Struct and sh.leaf_name.len > 0
         emit_llvm_type_struct(s, TypeKind.Struct, sh.leaf_name)
     else
-        emit_sv(s, elem_mem_llvm(sh.leaf_type))
+        emit_sv(s, elem_mem_llvm(s, sh.leaf_type))
     for d in from..sh.rank
         format_into(s, "]")
 
@@ -2587,7 +2629,7 @@ pub fn emit_ptr_field_elem_addr(s: *EmitterState, field_slot: i32, field: *Struc
     if kind == TypeKind.Struct
         emit_llvm_type_struct(s, TypeKind.Struct, field.field_type_name)
     else
-        emit_sv(s, elem_mem_llvm(kind))
+        emit_sv(s, elem_mem_llvm(s, kind))
     format_into(s, ", ptr %.{base}, i64 %.{idx}\n")
     return elem_ptr
 
@@ -3398,7 +3440,7 @@ pub fn qualified_variant_enum(s: *EmitterState, e: *Expr) -> StrView
 # with no slot to type it: any `Type.method` call fits.
 pub fn emit_qualified_variant_error_sv(s: *EmitterState, e: *Expr, msg: StrView) -> i32
     format_into(s, "  ; ERROR: qualified variant {msg}\n")
-    diag_error_at(emitter_error_file(), e.span)
+    diag_error_at(s.sym.mono.pctx, emitter_error_file(s), e.span)
     eprints("'")
     eprint_bytes(e.left.ident)
     eprints(".")
@@ -3440,7 +3482,7 @@ pub fn is_module_item(s: *EmitterState, q: StrView, n: StrView) -> bool
 # emit_ir_error, so no output is written.  Returns a dummy register.
 pub fn emit_module_item_error(s: *EmitterState, q: StrView, n: StrView, line: i32, col: i32) -> i32
     format_into(s, "  ; ERROR: module.item access\n")
-    diag_error_at(emitter_error_file(), diag_span(line, col))
+    diag_error_at(s.sym.mono.pctx, emitter_error_file(s), diag_span(line, col))
     eprint_char('`')
     eprint_bytes(q)
     eprints(".")
@@ -3465,7 +3507,7 @@ pub fn emit_ambiguous_variant_error(s: *EmitterState, name_sv: StrView, span: Sr
     format_into(s, "  ; ERROR: ambiguous enum variant '")
     emit_name(s, name_sv)
     format_into(s, "'\n")
-    diag_error_at(emitter_error_file(), span)
+    diag_error_at(s.sym.mono.pctx, emitter_error_file(s), span)
     eprints("ambiguous enum variant '")
     eprint_bytes(name_sv)
     eprints("': declared by enum '")
@@ -3619,7 +3661,7 @@ pub fn emit_load_ptr(s: *EmitterState, slot_reg: i32) -> i32
 # `text` as a string-table entry the emitter composed itself: kept on the
 # module's Arena, since the table holds it for the whole module.
 pub fn intern_string(s: *EmitterState, text: StrView) -> i32
-    add_string(s, emit_keep(text))
+    add_string(s, emit_keep(s, text))
 
 pub fn add_string(s: *EmitterState, data_sv: StrView) -> i32
     let idx: i32 = namelist_count(@s.ir.strings)
@@ -3939,7 +3981,7 @@ pub fn lent_struct_local(s: *EmitterState, e: *Expr) -> *LocalVar
 # `<file>:<line>:<col>: error: <builtin name> <msg>`.
 pub fn mem_builtin_error(s: *EmitterState, e: *Expr, msg: StrView)
     format_into(s, "  ; ERROR: memory builtin\n")
-    diag_error_at(emitter_error_file(), e.span)
+    diag_error_at(s.sym.mono.pctx, emitter_error_file(s), e.span)
     eprint_bytes(e.func_name)
     eprints(" ")
     eprints(msg)
@@ -3995,7 +4037,7 @@ pub fn emit_field_llvm_type(s: *EmitterState, f: *StructField)
             format_into(s, "%")
             emit_name(s, elem_name)
         else
-            emit_sv(s, elem_mem_llvm(f.array_elem_type))
+            emit_sv(s, elem_mem_llvm(s, f.array_elem_type))
         format_into(s, "]")
     else
         format_into(s, "i64")

@@ -39,72 +39,21 @@ import ast_helpers   # the enum / alias / trait declaration logs
 import diag          # R54's located errors
 import ritzlib.fs { path_basename }
 
-struct VisName
-    name: StrView
-    fd: *FnDef        # the fn this name declares, else null (R54's private fn)
-    owner: *VisMod    # the module that declares it; null for a trait
-    next: *VisName
-
-struct VisEdge
-    target: *VisMod
-    shown: StrView    # the import's path as written: `c`, `ritzlib.str`
-    is_pub: bool
-    decl: *ImportDecl # the import itself: R54 reads its list
-    next: *VisEdge
-
-struct VisMod
-    key: StrView      # the canonical path (import_key)
-    names: *VisName
-    edges: *VisEdge
-    visible: bool
-    reached: i32
-    shown: Option<StrView>  # how the nearest importer wrote it; None for the input
-    via: Option<StrView>    # that importer, as it was written; None for the input
-                            # and for what it imports
-    queued: *VisMod   # the breadth-first queue's link
-    traits: *VisName  # its traits and its items gated out for this target:
-                      # R54 only, never tabled
-    r54_active: i32   # vis_defined is inside this module (a `pub import` cycle)
-    next: *VisMod
-
-# A name of the merged module: hidden, with where it comes from, or visible.
-struct VisEntry
-    name: StrView
-    hidden: i32
-    origin: Option<StrView>  # its module, as written (VisMod.shown)
-    via: Option<StrView>     # the module that imports that (VisMod.via)
-    next: *VisEntry
-
-# An impl's method, for its mangled name `T_m`.
-struct VisImpl
-    ty: StrView
-    method: StrView
-    next: *VisImpl
-
 const VIS_BUCKETS: i32 = 4096
 
-var g_vis_mods: *VisMod = null
-var g_vis_tab: **VisEntry = null
-var g_vis_impls: *VisImpl = null
-# The input's own type-alias uses: ast_helpers' alias-use log from .._from
-# up to .._to.  The last parse_program's, so a second parse
-# pass replaces the first's.
-var g_vis_alias_from: i32 = 0
-var g_vis_alias_to: i32 = 0
+pub fn vis_alias_uses_set(ctx: *ParseCtx, from: i32, to: i32)
+    ctx.vis_alias_from = from
+    ctx.vis_alias_to = to
 
-pub fn vis_alias_uses_set(from: i32, to: i32)
-    g_vis_alias_from = from
-    g_vis_alias_to = to
+pub fn vis_alias_uses_from(ctx: *ParseCtx) -> i32
+    ctx.vis_alias_from
 
-pub fn vis_alias_uses_from() -> i32
-    g_vis_alias_from
-
-pub fn vis_alias_uses_to() -> i32
-    g_vis_alias_to
+pub fn vis_alias_uses_to(ctx: *ParseCtx) -> i32
+    ctx.vis_alias_to
 
 # The module of canonical path `key`, made on first sight.
-pub fn vis_module(key: StrView) -> *VisMod
-    var vm: *VisMod = g_vis_mods
+pub fn vis_module(ctx: *ParseCtx, key: StrView) -> *VisMod
+    var vm: *VisMod = ctx.vis_mods
     while vm != null
         if vm.key.eq(key)
             return vm
@@ -113,8 +62,8 @@ pub fn vis_module(key: StrView) -> *VisMod
     vm.key = compile_keep(key)
     vm.shown = None
     vm.via = None
-    vm.next = g_vis_mods
-    g_vis_mods = vm
+    vm.next = ctx.vis_mods
+    ctx.vis_mods = vm
     vm
 
 fn vis_new_name(name_sv: StrView, fd: *FnDef, rest: *VisName) -> *VisName
@@ -129,7 +78,7 @@ fn vis_add_name(vm: *VisMod, name_sv: StrView)
     vm.names.owner = vm
 
 # What `m` declares itself: call before its imports are merged into it.
-pub fn vis_names(vm: *VisMod, m: *Module)
+pub fn vis_names(ctx: *ParseCtx, vm: *VisMod, m: *Module)
     var f: *FnDef = m.functions
     while f != null
         vm.names = vis_new_name(f.name, f, vm.names)
@@ -154,8 +103,8 @@ pub fn vis_names(vm: *VisMod, m: *Module)
             let vi: *VisImpl = compile_new<VisImpl>()
             vi.ty = ib.type_name
             vi.method = meth.name
-            vi.next = g_vis_impls
-            g_vis_impls = vi
+            vi.next = ctx.vis_impls
+            ctx.vis_impls = vi
             meth = meth.next
         ib = ib.next
 
@@ -192,9 +141,9 @@ pub fn vis_edges_reset(vm: *VisMod)
     vm.edges = null
 
 # `from`'s import of the module at canonical path `key`, written `imp`.
-pub fn vis_edge(from: *VisMod, key: StrView, imp: *ImportDecl)
+pub fn vis_edge(ctx: *ParseCtx, from: *VisMod, key: StrView, imp: *ImportDecl)
     let e: *VisEdge = compile_new<VisEdge>()
-    e.target = vis_module(key)
+    e.target = vis_module(ctx, key)
     var shown: String = string_new()
     var seg: *ImportPath = imp.path
     while seg != null
@@ -217,18 +166,19 @@ pub fn vis_edge(from: *VisMod, key: StrView, imp: *ImportDecl)
 fn vis_bucket(name: StrView) -> i64
     (fnv1a_str(span_from_strview(name)) % (VIS_BUCKETS as u64)) as i64
 
-fn vis_find(name_sv: StrView) -> *VisEntry
-    if g_vis_tab == null
+fn vis_find(ctx: *ParseCtx, name_sv: StrView) -> *VisEntry
+    if ctx.vis_names == null
         return null
-    var e: *VisEntry = g_vis_tab[vis_bucket(name_sv)]
+    var e: *VisEntry = ctx.vis_names[vis_bucket(name_sv)]
     while e != null
         if e.name.eq(name_sv)
             return e
         e = e.next
     null
 
-fn vis_put(name_sv: StrView, hidden: i32, origin: Option<StrView>, via: Option<StrView>)
-    if vis_find(name_sv) != null
+fn vis_put(ctx: *ParseCtx, name_sv: StrView, hidden: i32, origin: Option<StrView>,
+           via: Option<StrView>)
+    if vis_find(ctx, name_sv) != null
         return
     let e: *VisEntry = compile_new<VisEntry>()
     e.name = name_sv
@@ -236,8 +186,8 @@ fn vis_put(name_sv: StrView, hidden: i32, origin: Option<StrView>, via: Option<S
     e.origin = origin
     e.via = via
     let b: i64 = vis_bucket(name_sv)
-    e.next = g_vis_tab[b]
-    g_vis_tab[b] = e
+    e.next = ctx.vis_names[b]
+    ctx.vis_names[b] = e
 
 fn vis_is_builtin(name: StrView) -> bool
     # Everywhere even where ritzlib declares them (name_resolver's
@@ -246,16 +196,16 @@ fn vis_is_builtin(name: StrView) -> bool
         return true
     name.eq("Some") or name.eq("None") or name.eq("Ok") or name.eq("Err")
 
-fn vis_put_all(vm: *VisMod, hidden: i32)
+fn vis_put_all(ctx: *ParseCtx, vm: *VisMod, hidden: i32)
     var n: *VisName = vm.names
     while n != null
         if hidden == 0 or not vis_is_builtin(n.name)
-            vis_put(n.name, hidden, vm.shown, vm.via)
+            vis_put(ctx, n.name, hidden, vm.shown, vm.via)
         n = n.next
 
 # Table the input's names: `main` is its module, already given its names.
-pub fn vis_compute(main: *VisMod)
-    g_vis_tab = compile_new_n<*VisEntry>(VIS_BUCKETS as i64)
+pub fn vis_compute(ctx: *ParseCtx, main: *VisMod)
+    ctx.vis_names = compile_new_n<*VisEntry>(VIS_BUCKETS as i64)
     # Visible: the input, its direct imports, and their `pub import`s.
     main.visible = true
     var e: *VisEdge = main.edges
@@ -265,7 +215,7 @@ pub fn vis_compute(main: *VisMod)
     var grew: i32 = 1
     while grew == 1
         grew = 0
-        var vm: *VisMod = g_vis_mods
+        var vm: *VisMod = ctx.vis_mods
         while vm != null
             if vm.visible
                 var pe: *VisEdge = vm.edges
@@ -275,10 +225,10 @@ pub fn vis_compute(main: *VisMod)
                         grew = 1
                     pe = pe.next
             vm = vm.next
-    var vm2: *VisMod = g_vis_mods
+    var vm2: *VisMod = ctx.vis_mods
     while vm2 != null
         if vm2.visible
-            vis_put_all(vm2, 0)
+            vis_put_all(ctx, vm2, 0)
         vm2 = vm2.next
     # The rest, breadth first from the input: a name's hint is the nearest
     # plain import that brings it in.
@@ -297,22 +247,22 @@ pub fn vis_compute(main: *VisMod)
                 tail = t
             qe = qe.next
         if not head.visible
-            vis_put_all(head, 1)
+            vis_put_all(ctx, head, 1)
         head = head.queued
     # `T_m()` is T's method by its mangled name, hidden when T
     # is, unless some visible module declares that name itself.
-    var vi: *VisImpl = g_vis_impls
+    var vi: *VisImpl = ctx.vis_impls
     while vi != null
-        let t: *VisEntry = vis_find(vi.ty)
+        let t: *VisEntry = vis_find(ctx, vi.ty)
         if t != null and t.hidden == 1
             # Type_method,
-            vis_put(compile_join3(vi.ty, "_", vi.method), 1, t.origin, t.via)
+            vis_put(ctx, compile_join3(vi.ty, "_", vi.method), 1, t.origin, t.via)
         vi = vi.next
 
 # The hidden entry for `name`, or null when it is visible, unknown or no
 # input was tabled.
-pub fn vis_hidden(name_sv: StrView) -> *VisEntry
-    let e: *VisEntry = vis_find(name_sv)
+pub fn vis_hidden(ctx: *ParseCtx, name_sv: StrView) -> *VisEntry
+    let e: *VisEntry = vis_find(ctx, name_sv)
     if e == null or e.hidden == 0
         return null
     e
@@ -399,8 +349,8 @@ fn vis_defined(vm: *VisMod, name_sv: StrView) -> *VisName
 # that does).  main.ritz fns_coexist asks this.  Every edge of
 # a module is recorded before an import of it is merged, and the input's up
 # to the import being merged, which is the one that brings `fd` in.
-pub fn vis_sees(key: StrView, fd: *FnDef) -> bool
-    let vm: *VisMod = vis_module(key)
+pub fn vis_sees(ctx: *ParseCtx, key: StrView, fd: *FnDef) -> bool
+    let vm: *VisMod = vis_module(ctx, key)
     var e: *VisEdge = vm.edges
     while e != null
         let n: *VisName = vis_defined(e.target, fd.name)
@@ -437,8 +387,8 @@ pub fn vis_sees_name(vm: *VisMod, name_sv: StrView) -> bool
     false
 
 # Every module recorded, in no order: the closure's.
-pub fn vis_mods_head() -> *VisMod
-    g_vis_mods
+pub fn vis_mods_head(ctx: *ParseCtx) -> *VisMod
+    ctx.vis_mods
 
 fn vis_eprint(p: StrView)
     for i in 0..(p.len as i32)
@@ -446,7 +396,7 @@ fn vis_eprint(p: StrView)
 
 # Check the input's selective lists; `main` is its module, `file` its path as
 # diagnostics name it.  The number of errors reported.
-pub fn vis_selective_check(main: *VisMod, file: StrView) -> i32
+pub fn vis_selective_check(ctx: *ParseCtx, main: *VisMod, file: StrView) -> i32
     var errors: i32 = 0
     var e: *VisEdge = main.edges
     while e != null
@@ -454,7 +404,7 @@ pub fn vis_selective_check(main: *VisMod, file: StrView) -> i32
         while it != null
             let d: *VisName = vis_defined(e.target, it.name)
             if d == null
-                diag_error_at(file, diag_span(it.line, it.col))
+                diag_error_at(ctx, file, diag_span(it.line, it.col))
                 eprint_char('`')
                 vis_eprint(it.name)
                 eprints("` is not defined in ")
@@ -462,7 +412,7 @@ pub fn vis_selective_check(main: *VisMod, file: StrView) -> i32
                 eprint_char('\n')
                 errors = errors + 1
             else if vis_private_fn(d.fd)
-                diag_error_at(file, diag_span(it.line, it.col))
+                diag_error_at(ctx, file, diag_span(it.line, it.col))
                 eprint_char('`')
                 vis_eprint(it.name)
                 eprints("` is private to ")

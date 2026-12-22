@@ -443,9 +443,8 @@ fn collect_instantiations_from_module(mono: *MonoCtx, m: *Module)
 
     # Walk global variable types — `var g: Vec<String>` at module scope
     # needs Vec$String instantiated just like a let-binding does.  Without
-    # this, idiomatic main.ritz's `var g_processed: Vec<String>` left
-    # Vec$String un-instantiated and the self-hosted bootstrap died with
-    # "ERROR: unhandled EXPR_MEMBER" inside vec_len$String.
+    # this, `var names: Vec<String>` leaves Vec$String un-instantiated, and
+    # vec_len$String can't be emitted.
     var g: *GlobalVarDef = m.globals
     while g != null
         if g.type_name.ptr != null
@@ -510,7 +509,7 @@ fn collect_from_fn_body(mono: *MonoCtx, m: *Module, body: *Stmt)
 
 fn collect_from_stmt(mono: *MonoCtx, m: *Module, s: *Stmt)
     rewrite_struct_index_stmt(mono, m, s)
-    note_compound_calls(s)            # after the rewrite above
+    note_compound_calls(mono.index_uses, s)            # after the rewrite above
     let k: StmtKind = s.kind
     match k
         StmtKind.Expr =>
@@ -889,7 +888,7 @@ fn si_refuse_shared_write(mono: *MonoCtx, m: *Module, base: *Expr) -> bool
     let idx: i32 = find_local_var_idx(mono, root.ident).unwrap_or(-1)
     if idx < 0 or mono.locals.get(idx as i64).shared != 1
         return false
-    si_refuse_write_through(root.span.line, root.span.col)
+    si_refuse_write_through(mono.pctx, mono.index_uses, root.span.line, root.span.col)
     true
 
 # A read of `m[k]` (`*m.index(k)`), `@m[k]` (`m.index(k)`) or `@&m[k]`
@@ -908,11 +907,11 @@ fn rewrite_struct_index(mono: *MonoCtx, m: *Module, e: *Expr)
     let b: IndexBase = match si_base_struct(mono, m, x.left)
         Some(found) => found
         None => return
-    if not si_check_shown(m, si_index_line(x), si_index_col(x), @b, use)
+    if not si_check_shown(mono.pctx, mono.index_uses, m, si_index_line(x), si_index_col(x), @b, use)
         return
     if use == IndexUse.AddrMut and si_refuse_shared_write(mono, m, b.recv)
         return
-    if si_refuse_lent_temporary(b.how, x.left, (use == IndexUse.AddrMut) as i32)
+    if si_refuse_lent_temporary(mono.pctx, mono.index_uses, b.how, x.left, (use == IndexUse.AddrMut) as i32)
         return
     let key: *Expr = x.right
     if x == e
@@ -942,7 +941,7 @@ fn rewrite_struct_index(mono: *MonoCtx, m: *Module, e: *Expr)
 # ----------------------------------------------------------------------------
 
 # Where each store form keeps the place's shared operands (ast_helpers.ritz).
-fn note_compound_calls(s: *Stmt)
+fn note_compound_calls(uses: *IndexUses, s: *Stmt)
     let k: StmtKind = s.kind
     if not is_store_stmt(k)
         return
@@ -964,7 +963,7 @@ fn note_compound_calls(s: *Stmt)
                 a = s.if_cond
             else
                 return
-    note_shared_calls(v.left, a, b)
+    note_shared_calls(uses, v.left, a, b)
 
 # `s`, a store to `base[key]` of `value`, as `index_set` or a store through
 # `index_mut`; `m[k] op= x` (compound) through one `index_mut` call.
@@ -979,7 +978,7 @@ fn si_rewrite_assign(mono: *MonoCtx, m: *Module, s: *Stmt, base: *Expr, key: *Ex
     var use: IndexUse = IndexUse.Assign
     if compound == 1
         use = IndexUse.Compound
-    if not si_check_shown(m, line, col, @b, use)
+    if not si_check_shown(mono.pctx, mono.index_uses, m, line, col, @b, use)
         return false
     if si_refuse_shared_write(mono, m, b.recv)
         return false
@@ -991,13 +990,13 @@ fn si_rewrite_assign(mono: *MonoCtx, m: *Module, s: *Stmt, base: *Expr, key: *Ex
         s.expr = si_method(b.recv, "index_set", key, line, col)
         si_mark(s.expr, place, use, 0, s.span.line, s.span.col)
         return true
-    if si_refuse_lent_temporary(b.how, base, 1)
+    if si_refuse_lent_temporary(mono.pctx, mono.index_uses, b.how, base, 1)
         return false
     let call: *Expr = si_method(b.recv, "index_mut", key, line, col)
     si_mark(call, place, use, 0, s.span.line, s.span.col)
     if compound == 1
         # The read `m[k]` of `m[k] = m[k] op x` shares the call.
-        si_once_add(call)
+        si_once_add(mono.index_uses, call)
         value.left = si_deref(call, line, col)
     s.kind = StmtKind.Assign
     s.if_cond = si_deref(call, line, col)
@@ -1069,11 +1068,11 @@ fn rewrite_struct_index_stmt(mono: *MonoCtx, m: *Module, s: *Stmt)
     let b: IndexBase = match si_base_struct(mono, m, root.left)
         Some(found) => found
         None => return
-    if not si_check_shown(m, si_index_line(root), si_index_col(root), @b, IndexUse.FieldStore)
+    if not si_check_shown(mono.pctx, mono.index_uses, m, si_index_line(root), si_index_col(root), @b, IndexUse.FieldStore)
         return
     if si_refuse_shared_write(mono, m, b.recv)
         return
-    if si_refuse_lent_temporary(b.how, root.left, 1)
+    if si_refuse_lent_temporary(mono.pctx, mono.index_uses, b.how, root.left, 1)
         return
     let key: *Expr = root.right
     key.next = null
@@ -1081,7 +1080,7 @@ fn rewrite_struct_index_stmt(mono: *MonoCtx, m: *Module, s: *Stmt)
     let call: *Expr = si_method(b.recv, "index_mut", key, root.span.line, root.span.col)
     si_mark(call, place, IndexUse.FieldStore, 0, s.span.line, s.span.col)
     if compound == 1
-        si_once_add(call)
+        si_once_add(mono.index_uses, call)
     si_into_deref(root, call)
     collect_from_expr(mono, m, key)
 
@@ -1162,7 +1161,7 @@ fn rewrite_value_slice(mono: *MonoCtx, m: *Module, e: *Expr)
         # evaluated once (otherwise `s[idx()..0].len()` is an index
         # nothing can type), and any other bound must be safe to reread.
         if lo.kind == ExprKind.Call or lo.kind == ExprKind.Method
-            si_once_add(lo)
+            si_once_add(mono.index_uses, lo)
         else if not slice_bound_rereadable(lo)
             return
         span_view_in_place(e, view_ptr_name(), suf)
@@ -1245,7 +1244,7 @@ fn slice_into_span_slot(mono: *MonoCtx, m: *Module, e: *Expr, tn: StrView) -> bo
         return false
     let lo: *Expr = e.right.left
     if lo.kind == ExprKind.Call or lo.kind == ExprKind.Method
-        si_once_add(lo)
+        si_once_add(mono.index_uses, lo)
     else if not slice_bound_rereadable(lo)
         return true
     e.left = base
@@ -2472,7 +2471,7 @@ fn clone_stmt(mono: *MonoCtx, s: *Stmt, type_param_sv: StrView, subst_type: Type
     mono.clone_memo.truncate(memo_base as i64)
     # A specialised body isn't walked by collect_from_stmt: note its calls here.
     if is_store_stmt(k)
-        note_compound_calls(cloned)
+        note_compound_calls(mono.index_uses, cloned)
     return cloned
 
 # `sizeof(T)` with T := subst: one value of the concrete kind,

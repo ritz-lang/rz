@@ -30,7 +30,7 @@
 #   diag_file_error_at  `<file>: error: `, for a file-wide error with no line
 #
 # None of these count the error: each pass keeps its own count (s.diag.error_count,
-# g_si_errors, ...) and bumps it at the call.
+# MonoCtx.index_uses.errors, ...) and bumps it at the call.
 #
 # an error inside a generic's instance (cell_get$T, the
 # Vec$T.get method) is located in the generic's file, which doesn't say
@@ -60,44 +60,13 @@ import path_memo { SymbolKeys, Canon, DirMark, PackageMark }
 import compile_arena { compile_keep }
 import ritzlib.path { path_absolute }
 
-# the input file, for located diagnostics from modules that do
-# not import the emitter.  The driver sets it once (main.ritz); emitter_core
-# exposes the old emitter_set_source_file / emitter_source_file names as
-# wrappers over it, so emitter call sites are unchanged.  A path is a StrView
-# from argv on; empty until the driver sets it.
-var g_source_file: StrView
-# the fn the checking pass is in, and the one whose notes the
-# error being printed still owes.
-var g_diag_fn: *FnDef = null
-var g_diag_pending: *FnDef = null
-# The input's path for a note's site in one of its fns, set before Sema runs
-# (g_source_file is set only for emission).
-var g_note_file: StrView = StrView { ptr: (null), len: (0) as i64 }
-# The import search path, `-I` and RITZ_PATH as main merges them
-# (colon-separated), for diag_symbol_file_key.  Empty until the driver sets it.
-var g_search_path: StrView = StrView { ptr: (null), len: (0) as i64 }
-
-# Set the import search path diag_symbol_file_key names an uninstalled
-# file against.  The view must outlive every key computed after it.
-pub fn diag_set_search_path(path: StrView)
-    g_search_path = path
-
-pub fn diag_set_note_file(path: StrView)
-    g_note_file = path
-
-pub fn diag_set_source_file(path: StrView)
-    g_source_file = path
-
-pub fn diag_source_file() -> StrView
-    g_source_file
-
 # The file a fn's lines belong to: a specialised generic may come from an
 # import, so its def_file wins; else the driver's input path.
-pub fn diag_fn_source_file(f: *FnDef) -> StrView
+pub fn diag_fn_source_file(ctx: *ParseCtx, f: *FnDef) -> StrView
     if f != null and f.def_file.len > 0
         return f.def_file
-    if g_source_file.len > 0
-        return g_source_file
+    if ctx.diag.source_file.len > 0
+        return ctx.diag.source_file
     "<input>"
 
 # A span from a (line, col) pair, for callers that carry the two separately.
@@ -121,37 +90,37 @@ pub fn diag_file_view(file: StrView) -> StrView
     file
 
 # `<file>:<line>:<col>: error: ` -- the prefix of every ritz1 error.
-pub fn diag_error_at(file: StrView, span: SrcSpan)
-    diag_flush_notes()
+pub fn diag_error_at(ctx: *ParseCtx, file: StrView, span: SrcSpan)
+    diag_flush_notes(ctx)
     diag_loc(file, span)
     eprints(": error: ")
-    if g_diag_fn != null and g_diag_fn.inst_site != null
-        g_diag_pending = g_diag_fn
+    if ctx.diag.in_fn != null and ctx.diag.in_fn.inst_site != null
+        ctx.diag.owing = ctx.diag.in_fn
 
 # the checking pass is now in `f`'s body (null: in none).  The
 # last error's notes, if it owes any, go first.
-pub fn diag_enter_fn(f: *FnDef)
-    diag_flush_notes()
-    g_diag_fn = f
+pub fn diag_enter_fn(ctx: *ParseCtx, f: *FnDef)
+    diag_flush_notes(ctx)
+    ctx.diag.in_fn = f
 
 # The notes the last error owes, if any: its message has ended.
-pub fn diag_flush_notes()
-    if g_diag_pending == null
+pub fn diag_flush_notes(ctx: *ParseCtx)
+    if ctx.diag.owing == null
         return
-    let f: *FnDef = g_diag_pending
-    g_diag_pending = null
-    diag_inst_notes(f)
+    let f: *FnDef = ctx.diag.owing
+    ctx.diag.owing = null
+    diag_inst_notes(ctx, f)
 
 # One `<file>:<line>:<col>: note: ...` line per instantiation step from
 # instance `f` out, innermost first, ending at the first non-generic body.
-pub fn diag_inst_notes(f: *FnDef)
+pub fn diag_inst_notes(ctx: *ParseCtx, f: *FnDef)
     var m: String = string_new()
-    diag_inst_notes_into(@&m, f)
+    diag_inst_notes_into(ctx, @&m, f)
     eprint_string(@m)
 
 # diag_inst_notes' lines, appended to `out`: own_check holds its errors in a
 # buffer until the module's walk is done, and their notes go with them.
-pub fn diag_inst_notes_into(out: @&String, f: *FnDef)
+pub fn diag_inst_notes_into(ctx: *ParseCtx, out: @&String, f: *FnDef)
     var at: *FnDef = f
     var depth: i32 = 0
     while at != null and at.inst_site != null and depth < 64   # MAX_INSTANCE_DEPTH
@@ -161,16 +130,16 @@ pub fn diag_inst_notes_into(out: @&String, f: *FnDef)
             from = site.from_site.inst
         if from == null or site.line <= 0
             return   # named by no body (a trait impl, a type): nothing to point at
-        diag_inst_note(out, site, from)
+        diag_inst_note(ctx, out, site, from)
         at = from
         depth += 1
 
 # `<file>:<line>:<col>: note: `<instance>` instantiated here`, the site in
 # `from`'s file, plus "(and N more)" when other places name it too.
-fn diag_inst_note(out: @&String, site: *InstSite, from: *FnDef)
-    var file: StrView = g_note_file
+fn diag_inst_note(ctx: *ParseCtx, out: @&String, site: *InstSite, from: *FnDef)
+    var file: StrView = ctx.diag.note_file
     if from.def_file.len > 0 or file.len == 0
-        file = diag_file_view(diag_fn_source_file(from))
+        file = diag_file_view(diag_fn_source_file(ctx, from))
     let line: i32 = site.line
     let col: i32 = site.col
     let name: StrView = site.name
@@ -207,21 +176,22 @@ pub fn diag_file_error_at(file: StrView)
     eprints(": error: ")
 
 # `<file>:<line>:<col>: error: <msg>`, one line.
-pub fn diag_error(file: StrView, span: SrcSpan, msg: StrView)
-    diag_error_at(file, span)
+pub fn diag_error(ctx: *ParseCtx, file: StrView, span: SrcSpan, msg: StrView)
+    diag_error_at(ctx, file, span)
     eprints(msg)
     eprint_char('\n')
-    diag_flush_notes()
+    diag_flush_notes(ctx)
 
 # `<file>:<line>:<col>: error: <head><name><tail>`, one line: the common
 # "`x` ..." shape, `name` a token or identifier from the source.
-pub fn diag_error_name(file: StrView, span: SrcSpan, head: StrView, name: StrView, tail: StrView)
-    diag_error_at(file, span)
+pub fn diag_error_name(ctx: *ParseCtx, file: StrView, span: SrcSpan, head: StrView, name: StrView,
+                       tail: StrView)
+    diag_error_at(ctx, file, span)
     eprints(head)
     eprints(name)
     eprints(tail)
     eprint_char('\n')
-    diag_flush_notes()
+    diag_flush_notes(ctx)
 
 # The name a diagnostic shows for fn `f`.  main_abi_rename
 # renames an adapted main `__ritz_main`, but the user wrote `main`, so every
@@ -243,11 +213,11 @@ pub fn fn_display_name(f: *FnDef) -> StrView
 
 # `<file>:<line>:<col>: error: <msg's bytes>`, one line; `msg` is typically
 # built with format_into.
-pub fn diag_error_buf(file: StrView, span: SrcSpan, msg: @String)
-    diag_error_at(file, span)
+pub fn diag_error_buf(ctx: *ParseCtx, file: StrView, span: SrcSpan, msg: @String)
+    diag_error_at(ctx, file, span)
     eprint_string(msg)
     eprint_char('\n')
-    diag_flush_notes()
+    diag_flush_notes(ctx)
 
 # `e` as written, for naming a lent argument: ritz0's _render_lent.  Shared by
 # ref_check and struct_index.
@@ -468,19 +438,19 @@ fn diag_below_search_entry(keys: @&SymbolKeys, abs: StrView, path: StrView) -> O
 # ritzlib, the builder image's `git archive` and a checkout -- must spell it
 # the same, or one declares a `helper__<hash>` the other's object does not
 # define.  Here, not in emitter_core, which the M1.3 large-file ratchet holds.
-pub fn diag_symbol_file_key(path: StrView) -> String
-    var keys: SymbolKeys = SymbolKeys.new()
+pub fn diag_symbol_file_key(path: StrView, search_path: StrView) -> String
+    var keys: SymbolKeys = SymbolKeys.new(search_path)
     string_from_strview(diag_symbol_file_key_in(@&keys, path))
 
 # diag_symbol_file_key, remembered in `keys` with the walk that decided it,
 # so the files of one directory walk its ancestors once. The view lives on
 # the compile's Arena.
 pub fn diag_symbol_file_key_in(keys: @&SymbolKeys, path: StrView) -> StrView
-    match keys.get(path, g_search_path)
+    match keys.get(path)
         Some(key) => return key
         None => pass
     let key: String = symbol_file_key_walk(keys, path)
-    keys.remember(path, g_search_path, key.as_view())
+    keys.remember(path, key.as_view())
 
 fn symbol_file_key_walk(keys: @&SymbolKeys, path: StrView) -> String
     if path.len + 18 > 4096   # "/ritz-package.toml"
@@ -498,7 +468,7 @@ fn symbol_file_key_walk(keys: @&SymbolKeys, path: StrView) -> String
                 return key
             Root(root) => return string_from_strview(abs.skip(root.len + 1))
             Unmarked => pass
-    let below: StrView = diag_below_search_entry(keys, abs, g_search_path).unwrap_or(abs)
+    let below: StrView = diag_below_search_entry(keys, abs, keys.search_path).unwrap_or(abs)
     string_from_strview(below)
 
 # The mark of the real directory `dir` ("" is `/`): its own package or root

@@ -37,6 +37,7 @@ TOOLS = Path(__file__).resolve().parent
 SRC = TOOLS.parent / "ritz1" / "src"
 LOCALVAR = SRC / "ast_query.ritz"
 REF_CHECK = SRC / "ref_check.ritz"
+CHECK_STATE = SRC / "check_state.ritz"
 
 # Deleted from LocalVar, with the Sema home of the fact they carried.
 GONE = {
@@ -78,8 +79,8 @@ def test_nothing_in_ritz1_reads_the_deleted_fields():
 @pytest.mark.unit
 def test_the_deleted_facts_live_on_sema():
     ref = REF_CHECK.read_text()
-    m = re.search(r"^(?:pub )?struct RsNote\n((?:[ \t]+.*\n|\n)*)", ref, re.MULTILINE)
-    assert m, "struct RsNote not found in ref_check.ritz"
+    m = re.search(r"^(?:pub )?struct RsNote\n((?:[ \t]+.*\n|\n)*)", CHECK_STATE.read_text(), re.MULTILINE)
+    assert m, "struct RsNote not found in check_state.ritz"
     for name, home in GONE.items():
         field = home.split(".")[1]
         assert re.search(r"^    " + re.escape(field) + r":", m.group(1), re.MULTILINE), \

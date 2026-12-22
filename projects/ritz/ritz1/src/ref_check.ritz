@@ -34,45 +34,15 @@ import types           # ty_int_in
 import emitter_core
 import emitter_types   # type inference moved out of emitter_core
 import let_check           # let_through_elem
-import match_place         # Matched
 import ritzlib.memory
 import ritzlib.str
 import sema
+pub import check_state   # RefTy, RsNote
 import sema_type
 import bool_check          # sbk_global, sbk_method_def
 import text_bridge   # no_name / unnamed
 import ritzlib.strview
 import ritzlib.gvec      # Vec: the notes
-import compile_arena     # compile_new: the notes' Vec
-
-# What an expression or a slot holds.
-pub struct RefTy
-    kind: TypeKind       # TYPE_*
-    pointee: TypeKind    # TYPE_* behind a pointer kind, or an array's element
-    name: StrView       # the struct: kind's own, or the pointee's
-    elem_pointee: TypeKind     # U for an array's `*U` element; TypeKind.Void if unknown
-    shape: *ArrayShape    # a multi-dimensional array's, else null
-    returned: i32         # 1 for a slot that leaves the fn as a pointer or reference
-    ref_size: i32         # N for a pointer kind to `[N]T`; 0 if unknown
-    ref_elem: TypeKind         # its T's kind (a struct T is `name`); TypeKind.Void if unknown
-    # the `[N][M]..T` a pointer kind points at, else null. A
-    # `*[N][M]T` records the flat count and the leaf in ref_size / ref_elem,
-    # so two N-D referents are judged by shape instead.
-    ref_shape: *ArrayShape
-    name_only: i32        # 1 for a `-> *X` return: only a name, maybe a stale one
-    # U when the pointee is a `*U` (pointee == TypeKind.Ptr), as
-    # Param.param_ref_ptr_pointee keeps it; TypeKind.Void if unknown.  A scalar U
-    # has no name, so without it `@&*i32` and `@&*i64` were one type.
-    ptr_pointee: TypeKind
-    # a `**T` slot's T, as ptr_pointee keeps its kind; only
-    # ref_ptr_ptr_slot sets it, and only a struct T has one.
-    held_name: StrView
-    # (LARB R42): N for an array kind, d0 for `[d0][d1]..T`, which
-    # a literal landing here must be as long as; 0 if unknown.
-    array_len: i32
-
-var REF_LAST_LINE: i32 = 0
-var REF_LAST_COL: i32 = 0
 
 pub fn ref_new(kind: TypeKind, pointee: TypeKind, name_sv: StrView) -> RefTy
     RefTy { kind: kind, pointee: pointee, name: name_sv, elem_pointee: TypeKind.Void, shape: null, returned: 0, ref_size: 0, ref_elem: TypeKind.Void, ref_shape: null, name_only: 0, ptr_pointee: TypeKind.Void, held_name: strview_empty(), array_len: 0 }
@@ -512,64 +482,12 @@ pub fn ref_env_of(env: *RefEnv, s: *EmitterState, sm: *Sema) -> *RefEnv
     env.sm = sm
     env
 
-# What Sema can't read off a SemaVar, kept per scope slot by ref_value.ritz's
-# hooks as the emitter keeps it on LocalVar.  A note counts only for the binding
-# it was made for: `name` is that binding's, and a slot reused by another
-# binding (a match arm's, a `for`'s) has none: `same_source`, not equal text.
-pub struct RsNote
-    name: StrView
-    # TypeKind.Ref / TypeKind.MutRef for an un-annotated `let p = @c` / `@&c` (or a
-    # copy of one) the emitter types as a reference (type_ref_view_let), or a
-    # match payload of an `@T` / `@&T` variant field; TypeKind.Void otherwise.  What
-    # it points at stays: an `@*C` of `let p = @q` keeps its `*C`.
-    ref_kind: TypeKind
-    ref_pointee: TypeKind
-    ref_name: StrView
-    inner_ref: InnerRef        # Param.param_inner_ref / Stmt.var_inner_ref
-    # The `q#` view's T when emit_var_decl's inference makes an un-annotated
-    # `let q = h(p)` a `*[N]T` (infer_array_ptr_let), which index_elem, from
-    # what's written, can't know; TypeKind.Void otherwise.
-    infer_view: TypeKind
-    caller_place: bool    # a `:&` param's `@x` names the caller's
-    # A match payload bound in place (ref_value_note_in_place): it is in
-    # `in_place_of`'s place, or the caller's when that is null.
-    in_place: bool
-    in_place_of: *Expr
-    in_place_by: Matched   # the match that bound it
-    # U for an `@*U` / `@&*U` param or local
-    # (Param.param_ref_ptr_pointee, ref_decl_ptr_pointee), TypeKind.Void otherwise.
-    # ref_of_ident_in copies it onto the RefTy; the emitter never read it.
-    ptr_pointee: TypeKind
-    # LocalVar.ref_root*: the local root this binding definitely
-    # refers to, how many loops it was declared in, and what it points at.
-    root: StrView
-    root_loops: i32
-    root_pointee: TypeKind
-    root_name: StrView
-    # the LocalVar the emitter will make for this binding, as far
-    # as ref_check's typing reads it (ref_local_in); has_loc 0 when none is.
-    has_loc: bool
-    loc: LocalVar
-    # The fn type a declared local or a param holds (LocalVar.fn_sig, which
-    # emit_call calls through); has_fn 0 when no hook made it.
-    fn_sig: *FnDef
-    has_fn: bool
-
-# The notes, indexed as Sema's scope; behind a pointer since a global can't
-# hold a Drop type, made on first use and kept for the compile.
-var RS_NOTES: *Vec<RsNote> = null
-
-fn rs_notes() -> *Vec<RsNote>
-    if RS_NOTES == null
-        RS_NOTES = compile_new<Vec<RsNote>>()
-    RS_NOTES
-
 # The note on `v`, a binding in Sema's scope; null if none was made for it.
 pub fn rs_note(sm: *Sema, v: *SemaVar) -> *RsNote
     if v == null
         return null
     let i: i64 = (v as i64 - sm.scope.data as i64) / sizeof(SemaVar)
-    let notes: *Vec<RsNote> = rs_notes()
+    let notes: *Vec<RsNote> = @sm.ref_notes
     if i < 0 or i >= notes.len()
         return null
     let n: *RsNote = notes.get_ptr(i)
@@ -580,7 +498,7 @@ pub fn rs_note(sm: *Sema, v: *SemaVar) -> *RsNote
 # A fresh note on `v`, the binding just made.
 pub fn rs_note_new(sm: *Sema, v: *SemaVar) -> *RsNote
     let i: i64 = (v as i64 - sm.scope.data as i64) / sizeof(SemaVar)
-    let notes: *Vec<RsNote> = rs_notes()
+    let notes: *Vec<RsNote> = @sm.ref_notes
     # The slots below `i` no binding has noted yet hold a note for none.
     while notes.len() <= i
         notes.push(RsNote { name: strview_empty() })
@@ -590,8 +508,8 @@ pub fn rs_note_new(sm: *Sema, v: *SemaVar) -> *RsNote
     n
 
 # A fn begins: no note is for any of its bindings yet.
-pub fn rs_notes_clear()
-    rs_notes().clear()
+pub fn rs_notes_clear(sm: *Sema)
+    sm.ref_notes.clear()
 
 # The field `e` (ExprKind.Member) names.
 fn ref_field_in(env: *RefEnv, e: *Expr) -> *StructField
@@ -1022,23 +940,23 @@ fn rs_base_array_kind(sm: *Sema, root: *Expr) -> TypeKind
 # that file (through diag, as every ritz1 error is).:
 # the fn being emitted owns the line, and an instance of an imported generic
 # (span.ritz's span_get<T>) carries its module's def_file.
-fn ref_error_at(line: i32, col: i32)
-    diag_error_at(emitter_error_file(), diag_span(line, col))
+fn ref_error_at(s: *EmitterState, line: i32, col: i32)
+    diag_error_at(s.sym.mono.pctx, emitter_error_file(s), diag_span(line, col))
 
 # 1 the first time this place is reported (ref_array_error).
-pub fn ref_first_report(line: i32, col: i32) -> bool
-    if line == REF_LAST_LINE and col == REF_LAST_COL
+pub fn ref_first_report(s: *EmitterState, line: i32, col: i32) -> bool
+    if line == s.diag.array_line and col == s.diag.array_col
         return false
-    REF_LAST_LINE = line
-    REF_LAST_COL = col
+    s.diag.array_line = line
+    s.diag.array_col = col
     true
 
 # `e` is a non-literal array of another element type than its slot's, which
 # Sema's slot checks (ref_value.ritz) couldn't name.
 pub fn ref_array_error(s: *EmitterState, e: *Expr)
-    if not ref_first_report(e.span.line, e.span.col)
+    if not ref_first_report(s, e.span.line, e.span.col)
         return
-    ref_error_at(e.span.line, e.span.col)
+    ref_error_at(s, e.span.line, e.span.col)
     eprints("an array only fits a slot of the same element type: write a loop to convert it\n")
     s.diag.error_count = s.diag.error_count + 1
 
@@ -1140,8 +1058,8 @@ pub fn ref_cast_reads_referent(s: *EmitterState, e: *Expr) -> bool
 
 # A fn's body is about to be emitted, its params bound.
 pub fn ref_begin_fn(s: *EmitterState, f: *FnDef)
-    REF_LAST_LINE = 0
-    REF_LAST_COL = 0
+    s.diag.array_line = 0
+    s.diag.array_col = 0
 
 # U for a local declared `@*U` / `@&*U`; TypeKind.Void otherwise.
 pub fn ref_decl_ptr_pointee(stmt: *Stmt) -> TypeKind

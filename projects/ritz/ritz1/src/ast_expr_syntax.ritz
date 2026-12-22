@@ -347,26 +347,25 @@ pub fn const_wrap_to_type(ty: TypeKind, v: i64) -> i64
         _ => pass
     v
 
-# The file whose const or global initialiser is being evaluated; empty outside
-# one.  A bare name there means that file's own const (LANGUAGE_SPEC §15.2),
-# though the merged module holds every import's private consts too.
-var g_const_scope: StrView
+# The consts an initialiser's names are looked up in, as `file` sees them: a
+# bare name means that file's own const (LANGUAGE_SPEC §15.2), though the
+# merged module holds every import's private consts too.  With no file, a name
+# is the first const so named.
+pub struct ConstNames
+    list: *ConstEntry
+    file: StrView
 
-# Evaluate names as `file` sees them until const_scope_leave is given the
-# scope this returns.
-pub fn const_scope_enter(file: StrView) -> StrView
-    let outer: StrView = g_const_scope
-    g_const_scope = file
-    outer
+pub fn const_names_in(list: *ConstEntry, file: StrView) -> ConstNames
+    ConstNames { list: list, file: file }
 
-pub fn const_scope_leave(outer: StrView)
-    g_const_scope = outer
+pub fn const_names_first(list: *ConstEntry) -> ConstNames
+    ConstNames { list: list, file: strview_empty() }
 
-# The const the name `name` reads in the initialiser being evaluated, or null.
-pub fn const_in_scope(consts: *ConstEntry, name: StrView) -> *ConstEntry
-    if g_const_scope.len > 0
-        return const_seen_from(consts, name, g_const_scope)
-    var c: *ConstEntry = consts
+# The const `name` reads among `names`, or null.
+pub fn const_in_scope(names: ConstNames, name: StrView) -> *ConstEntry
+    if names.file.len > 0
+        return const_seen_from(names.list, name, names.file)
+    var c: *ConstEntry = names.list
     while c != null
         if c.name.eq(name)
             return c
@@ -398,10 +397,7 @@ pub fn const_resolve(consts: *ConstEntry, c: *ConstEntry) -> bool
         Active | Bad => return false
         Pending => c.fold_state = ConstFold.Active
     if c.value_expr != null
-        let outer: StrView = const_scope_enter(c.def_file)
-        let folded: Option<i64> = const_fold_int(consts, c.value_expr, 1)
-        const_scope_leave(outer)
-        match folded
+        match const_fold_int(const_names_in(consts, c.def_file), c.value_expr, 1)
             Some(v) =>
                 c.value = const_wrap_to_type(c.const_type, v)
                 c.fold_state = ConstFold.Done
@@ -410,17 +406,17 @@ pub fn const_resolve(consts: *ConstEntry, c: *ConstEntry) -> bool
     c.fold_state = ConstFold.Bad
     false
 
-# The value of the integer const `name` in `consts` (const_in_scope).
+# The value of the integer const `name` among `names` (const_in_scope).
 # With resolve == 0 (parse time) only an
 # already-folded const counts; with resolve == 1 (emit time, every module
 # merged) a PENDING one is resolved first.  None when the name is no
 # folded integer const.
-fn const_fold_ident(consts: *ConstEntry, name_sv: StrView, resolve: i32) -> Option<i64>
-    let c: *ConstEntry = const_in_scope(consts, name_sv)
+fn const_fold_ident(names: ConstNames, name_sv: StrView, resolve: i32) -> Option<i64>
+    let c: *ConstEntry = const_in_scope(names, name_sv)
     if c == null
         return None
     if c.fold_state == ConstFold.Pending and resolve == 1
-        const_resolve(consts, c)
+        const_resolve(names.list, c)
     # A float/struct const's `value` is not its value.
     if c.fold_state != ConstFold.Done or not is_int_const_type(c.const_type)
         return None
@@ -429,24 +425,24 @@ fn const_fold_ident(consts: *ConstEntry, name_sv: StrView, resolve: i32) -> Opti
 # The value of a constant integer expression: int / char / bool literals,
 # unary - ~ !, `as` casts to an integer type (the value is kept; the const's
 # own type governs its use), binary arithmetic, bitwise, shift, comparison
-# and logical operators, and references to integer consts in `consts`.  None
+# and logical operators, and references to integer consts in `names`.  None
 # if `e` is not such an expression (a call, an unknown name, division by
 # zero, an out-of-range shift, ...).
-pub fn const_fold_int(consts: *ConstEntry, e: *Expr, resolve: i32) -> Option<i64>
+pub fn const_fold_int(names: ConstNames, e: *Expr, resolve: i32) -> Option<i64>
     if e == null
         return None
     match e.kind
         ExprKind.IntLit | ExprKind.CharLit =>
             return Some(e.int_val)
         ExprKind.Ident =>
-            return const_fold_ident(consts, e.ident, resolve)
+            return const_fold_ident(names, e.ident, resolve)
         ExprKind.Cast =>
             # A cast to a float makes the expression a float one (const_fold_f64).
             if e.type_kind == TypeKind.F32 or e.type_kind == TypeKind.F64
                 return None
-            return const_fold_int(consts, e.left, resolve)
+            return const_fold_int(names, e.left, resolve)
         ExprKind.Unary =>
-            let x: i64 = const_fold_int(consts, e.operand, resolve)?
+            let x: i64 = const_fold_int(names, e.operand, resolve)?
             # The i64 holds u64 values too (0x8000000000000000 is i64::MIN), so
             # negation is two's complement and wraps by design (LARB R63).
             match e.op
@@ -461,16 +457,16 @@ pub fn const_fold_int(consts: *ConstEntry, e: *Expr, resolve: i32) -> Option<i64
                 _ => pass
             return None
         ExprKind.Binary =>
-            let a: i64 = const_fold_int(consts, e.left, resolve)?
-            let b: i64 = const_fold_int(consts, e.right, resolve)?
+            let a: i64 = const_fold_int(names, e.left, resolve)?
+            let b: i64 = const_fold_int(names, e.right, resolve)?
             # The i64 `a` has lost whether it was a u64.
-            if e.op == OpKind.Shr and b >= 0 and b <= 63 and const_expr_is_u64(consts, e.left)
+            if e.op == OpKind.Shr and b >= 0 and b <= 63 and const_expr_is_u64(names, e.left)
                 return Some(((a as u64) >> (b as u64)) as i64)
             # So are `/`, `%` and the ordering compares over a u64.
             if const_fold_unsigned_op(e.op)
-                if const_expr_is_u64(consts, e.left) or const_expr_is_u64(consts, e.right)
+                if const_expr_is_u64(names, e.left) or const_expr_is_u64(names, e.right)
                     return const_fold_unsigned(e.op, a as u64, b as u64)
-            if const_fold_traps(consts, e, a, b)
+            if const_fold_traps(names, e, a, b)
                 return None   # LARB R63: const_overflow_site names it
             return const_fold_binary(e.op, a, b)
         _ => pass
@@ -539,11 +535,11 @@ pub fn int_op_overflows(op: OpKind, a: i64, b: i64, bits: i32, uns: i32) -> bool
 
 # 1 when folding `e` (operands `a` and `b`, already folded) is an overflow:
 # a plain `+ - *` outside i64 (u64 over a u64 operand), or signed MIN / -1.
-fn const_fold_traps(consts: *ConstEntry, e: *Expr, a: i64, b: i64) -> bool
+fn const_fold_traps(names: ConstNames, e: *Expr, a: i64, b: i64) -> bool
     if e.wrapping
         return false
     var uns: i32 = 0
-    if const_expr_is_u64(consts, e.left) or const_expr_is_u64(consts, e.right)
+    if const_expr_is_u64(names, e.left) or const_expr_is_u64(names, e.right)
         uns = 1
     match e.op
         OpKind.Add | OpKind.Sub | OpKind.Mul =>
@@ -555,37 +551,37 @@ fn const_fold_traps(consts: *ConstEntry, e: *Expr, a: i64, b: i64) -> bool
 
 # The operation in constant expression `e` whose overflow keeps it from
 # folding (const_fold_traps), innermost first; null if there is none.
-pub fn const_overflow_site(consts: *ConstEntry, e: *Expr, resolve: i32) -> *Expr
+pub fn const_overflow_site(names: ConstNames, e: *Expr, resolve: i32) -> *Expr
     if e == null
         return null
     match e.kind
         ExprKind.Unary =>
-            return const_overflow_site(consts, e.operand, resolve)
+            return const_overflow_site(names, e.operand, resolve)
         ExprKind.Cast =>
-            return const_overflow_site(consts, e.left, resolve)
+            return const_overflow_site(names, e.left, resolve)
         ExprKind.Binary => pass
         _ =>
             return null
-    let inner: *Expr = const_overflow_site(consts, e.left, resolve)
+    let inner: *Expr = const_overflow_site(names, e.left, resolve)
     if inner != null
         return inner
-    let inner_r: *Expr = const_overflow_site(consts, e.right, resolve)
+    let inner_r: *Expr = const_overflow_site(names, e.right, resolve)
     if inner_r != null
         return inner_r
-    let a: i64 = match const_fold_int(consts, e.left, resolve)
+    let a: i64 = match const_fold_int(names, e.left, resolve)
         Some(v) => v
         None => return null
-    let b: i64 = match const_fold_int(consts, e.right, resolve)
+    let b: i64 = match const_fold_int(names, e.right, resolve)
         Some(v) => v
         None => return null
-    if const_fold_traps(consts, e, a, b)
+    if const_fold_traps(names, e, a, b)
         return e
     null
 
 # `<file>:<line>:<col>: error: integer overflow in `+` in constant
 # expression`, ritz0's ConstEvalError text, at the operation.
-pub fn const_overflow_report(file: StrView, site: *Expr)
-    diag_error_at(file, diag_span(site.span.line, site.span.col))
+pub fn const_overflow_report(ctx: *ParseCtx, file: StrView, site: *Expr)
+    diag_error_at(ctx, file, diag_span(site.span.line, site.span.col))
     eprints("integer overflow in `")
     eprints(arith_op_cstr(site.op))
     eprints("` in constant expression\n")
@@ -593,7 +589,7 @@ pub fn const_overflow_report(file: StrView, site: *Expr)
 # Is constant expression `e` a u64?  The rule of int_operand_shape in
 # emitter_expr_arith.ritz, for the two widths a fold can tell apart: a literal
 # only a u64 can hold, a u64 const, `as u64`, and any operator over those.
-fn const_expr_is_u64(consts: *ConstEntry, e: *Expr) -> bool
+fn const_expr_is_u64(names: ConstNames, e: *Expr) -> bool
     match e.kind
         ExprKind.IntLit =>
             if e.int_val < 0
@@ -604,16 +600,16 @@ fn const_expr_is_u64(consts: *ConstEntry, e: *Expr) -> bool
                 return true
             return false
         ExprKind.Ident =>
-            let c: *ConstEntry = const_in_scope(consts, e.ident)
+            let c: *ConstEntry = const_in_scope(names, e.ident)
             return c != null and c.const_type == TypeKind.U64
         ExprKind.Unary =>
-            return const_expr_is_u64(consts, e.operand)
+            return const_expr_is_u64(names, e.operand)
         _ => pass
     if e.kind == ExprKind.Binary
-        if const_expr_is_u64(consts, e.left)
+        if const_expr_is_u64(names, e.left)
             return true
         if e.op != OpKind.Shl and e.op != OpKind.Shr
-            return const_expr_is_u64(consts, e.right)
+            return const_expr_is_u64(names, e.right)
     false
 
 # 1 for the operators whose result depends on the operands' signedness
@@ -1123,12 +1119,12 @@ pub fn type_array_expr(p: *Parser, len_expr: *Expr, line: i32, col: i32, elem: *
 # const the first pass merged).  0 after reporting one that is out of range
 # or no constant, at (line, col).
 fn array_len_fold(p: *Parser, len_expr: *Expr, line: i32, col: i32) -> i64
-    var folded: Option<i64> = const_fold_int(p.module.constants, len_expr, 0)
+    var folded: Option<i64> = const_fold_int(const_names_first(p.module.constants), len_expr, 0)
     match folded
         Some(_) => pass
         None =>
             if p.ctx.array_len_seed != null
-                folded = const_fold_int(p.ctx.array_len_seed, len_expr, 1)
+                folded = const_fold_int(const_names_first(p.ctx.array_len_seed), len_expr, 1)
     var v: i64 = 0
     match folded
         Some(n) =>
@@ -1150,16 +1146,16 @@ fn array_len_fold(p: *Parser, len_expr: *Expr, line: i32, col: i32) -> i64
 # LARB R63: a length that overflows, `[9223372036854775807 + 1]u8`,
 # says so at the operation, as ritz0's const evaluator does.  1 if reported.
 fn array_len_overflow(p: *Parser, len_expr: *Expr) -> bool
-    var site: *Expr = const_overflow_site(p.module.constants, len_expr, 0)
+    var site: *Expr = const_overflow_site(const_names_first(p.module.constants), len_expr, 0)
     if site == null and p.ctx.array_len_seed != null
-        site = const_overflow_site(p.ctx.array_len_seed, len_expr, 1)
+        site = const_overflow_site(const_names_first(p.ctx.array_len_seed), len_expr, 1)
     if site == null
         return false
     if site.span.line != p.ctx.array_len_line or site.span.col != p.ctx.array_len_col
         p.ctx.array_len_line = site.span.line
         p.ctx.array_len_col = site.span.col
         p.ctx.attr_errors = p.ctx.attr_errors + 1
-        const_overflow_report(p.ctx.parse_file, site)
+        const_overflow_report(p.ctx, p.ctx.parse_file, site)
     true
 
 fn array_len_report(ctx: *ParseCtx, line: i32, col: i32, why: StrView)
@@ -1168,7 +1164,7 @@ fn array_len_report(ctx: *ParseCtx, line: i32, col: i32, why: StrView)
     ctx.array_len_line = line
     ctx.array_len_col = col
     ctx.attr_errors = ctx.attr_errors + 1
-    diag_error_at(ctx.parse_file, diag_span(line, col))
+    diag_error_at(ctx, ctx.parse_file, diag_span(line, col))
     eprints("array length ")
     eprintln(why)
 
@@ -1232,7 +1228,7 @@ fn array_shape_prepend_type(p: *Parser, size: i32, elem: *TypeRef) -> *ArrayShap
         sh.leaf_pointee = tr_elem_pointee(elem)
         return sh
     if inner.rank >= MAX_ARRAY_RANK
-        diag_error(p.ctx.parse_file, parse_span_at(p, p.pos), "array type has more than 8 dimensions")
+        diag_error(p.ctx, p.ctx.parse_file, parse_span_at(p, p.pos), "array type has more than 8 dimensions")
         p.ctx.attr_errors = p.ctx.attr_errors + 1
         return null
     sh.rank = inner.rank + 1

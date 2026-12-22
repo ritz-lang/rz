@@ -442,3 +442,17 @@ def test_the_ported_helpers_have_no_out_param():
     left = {fn for p in rt.DEFAULT_SRC.glob("*.ritz") for fn in rt.out_param_fns(p.read_text())}
     assert sorted(ported & left) == []
     assert rt.load(rt.DEFAULT_BASELINE).get("emitter_ir", {}).get("out_params", 0) == 0
+
+
+# A module-level `var` is state no signature shows.  The two left are what an
+# allocator and a hook that takes no argument need.
+_OWNED_BY_THE_PROCESS = {"compile_arena": 1, "out_of_memory": 1}
+
+
+def test_a_module_level_var_is_counted_and_a_local_or_const_is_not():
+    text = "var g_n: i32 = 0\npub var RV_SEEN: *u8 = null\nconst N: i32 = 1\nfn f()\n    var n: i32 = 0\n# var g_old: i32\n"
+    assert rt.count_file(text)["globals"] == 2
+
+
+def test_ritz1s_state_is_owned_by_the_compile():
+    assert {name: row["globals"] for name, row in rt.measure(rt.DEFAULT_SRC).items() if row["globals"]} == _OWNED_BY_THE_PROCESS

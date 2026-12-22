@@ -76,17 +76,26 @@ SEMA_TYPE = SRC / "sema_type.ritz"
 # - sym.file_keys, each source file's symbol key, remembered for the private
 #   fn, var and const symbols the emitter names (path_memo.ritz SymbolKeys):
 #   lowering's own cache of a filesystem answer, not a fact Sema knows.
+# - opts, what the command line asks of emission, and ir.arena;
+# - in ir, what the module has used and must declare or define at its tail
+#   (fmt_writer_used, match_trap_used, ovf_used, bitops_decls, float_decls,
+#   fptoi_sat_decls), the numbers of the names it makes up (fmt_seq,
+#   call_array_spills, base_spills, edge_serial), const_inline_depth
+#   and const_file (whose consts an initialiser's names are), tuple_names and nd_elem_leaks;
+# - fcx.cur_fn, fcx.match_discarded and fcx.through_elem;
+# - in diag, how many errors had no place (unlocated) and where the last
+#   constructor and array errors were, so each is said once.
 #
 # The count is EmitterState's own fields plus those of its four parts (PARTS),
 # so moving a field between parts is not a new field, and a new one counts
 # wherever it lands.  A FnCtx name is one StrView, not a `*u8` + `_len` pair,
 # and so is Diag.unknown_struct_name.
-MEASURED_FIELDS = 91
+MEASURED_FIELDS = 116
 
 # EmitterState is these four parts (field -> struct), the
-# dispatch seam and the hooks.  Each part is a struct in emitter_core.ritz.
+# dispatch seam, the options and the hooks.  Each part is a struct in emitter_core.ritz.
 PARTS = {"ir": "IrBuf", "fcx": "FnCtx", "sym": "SymTab", "diag": "Diag"}
-TOP_FIELDS = ("own", "emit", "own_before_ret_fn", "ref_cast_reads_referent_fn")
+TOP_FIELDS = ("opts", "own", "emit", "own_before_ret_fn", "ref_cast_reads_referent_fn")
 
 # The three names the superseded acceptance grep counted (101 hits on main).
 # They are lowering state: every file that touches them is emitter-side.

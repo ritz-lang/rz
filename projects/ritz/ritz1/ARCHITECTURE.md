@@ -88,6 +88,25 @@ the importer's IR. An import may be read from its cached interface text
 instead of its source (`load_and_parse`, `fn_cache`); on a miss ritz1 stores
 that text itself (`iface_text`).
 
+## Where state lives
+
+A module has no `var` of its own (STANDARD.md S-ORG-4). What a pass must
+remember is a field of the context whose life it shares, and a fn that reads
+it takes that context:
+
+| Life | Context |
+|---|---|
+| the compile: the parse and what later passes read of it | `ParseCtx` (`paths`, `diag`, `decl_notes`, ...) |
+| monomorphisation through emission | `MonoCtx` |
+| the checking phase | `Sema`, one field per check (`check_state`) |
+| one emitted module, one fn, its errors, its drops | `EmitterState`'s `ir`, `fcx`, `diag`, `own` |
+| one pass alone | a struct the pass makes (`AsyncLower`, `GiWalk`) |
+
+What the command line asks of emission is `EmitOptions`, passed to
+`emit_module`. The two exceptions belong to the process, not to a compile:
+`compile_arena`'s Arena and the module name `out_of_memory`'s malloc hook
+reports. `ritz1_text_ratchet.py`'s `globals` column pins them.
+
 ## Where a new check goes
 
 A semantic check (a rule that refuses a program) goes on **Sema**, never on
@@ -151,8 +170,9 @@ an entry here, and every entry names a module that exists (`--check`).
 | `types` | The one table of primitive type facts (AGAST #1889): LLVM spelling in memory and as a value, store size, alignment, bit width, signedness, Ritz name, name→kind. Struct/enum kinds answer "unknown"; the emitter's struct table sizes them. Also the one definition of the compiler-supplied `{ ptr, len }` view (AGAST #4545): `view_struct_new` builds it and `view_ptr_name` / `view_len_name` expose its field names, so the emitter's fallback, Sema's copy, monomorph's `Span<T>` template and `v[lo..hi]` lowering cannot drift. |
 | `out_of_memory` | A refused allocation as a named error: `out_of_memory_report_for(module)` installs ritzlib's malloc hook, and `out_of_memory_exit()` (the arenas call it too) writes "error: ritz1: out of memory compiling <module>" straight to fd 2 and exits 70, instead of going on with a null. |
 | `compile_arena` | The compile's Arena: `compile_new<T>`, `compile_new_n<T>` and `compile_keep` for what a pass builds after the parse and keeps until ritz1 exits (a cloned or synthesised node, a made-up name, a side table's header). Chunked; nothing on it is freed one by one. Scratch that dies with its pass is a `Vec` or a `String` instead. |
-| `path_memo` | A compile's remembered filesystem answers, in maps its contexts own: `PathMemo` (canonical paths, resolved imports, and each source's text and interface text as first read, `ParseCtx.paths`) and `SymbolKeys` (each file's symbol key, each directory's real path and each real directory's walk up to its package or root, `ParseCtx.paths.keys` and `SymTab.file_keys`). Answers hold for the compile and live on its Arena. |
-| `diag` | Located diagnostics: one `<file>:<line>:<col>: error: <message>` line per error, and the input-file global (`diag_source_file`, #4319) that locates them. |
+| `path_memo` | A compile's remembered filesystem answers, in maps its contexts own: `PathMemo` (canonical paths, resolved imports, and each source's text and interface text as first read, `ParseCtx.paths`) and `SymbolKeys` (each file's symbol key, each directory's real path and each real directory's walk up to its package or root, `ParseCtx.paths.keys` and `SymTab.file_keys`). Also the import resolver's inputs and record: the `--dep` and `--source-root` lists, the files merged, and what was read and missed (`DepRecord`). Answers hold for the compile and live on its Arena. |
+| `decl_notes` | What the parser notes of each type and gated-out fn it parses (`ParseCtx.decl_notes`), kept or not: data only, judged by `struct_variants` and `type_twins`. |
+| `diag` | Located diagnostics: one `<file>:<line>:<col>: error: <message>` line per error, placed by the state in `ParseCtx.diag` (the fn being checked, the input's path), with an instance's `instantiated here` notes. |
 | `async_lower` | `async fn` / `await` lowered, AST to AST, to ritz0's state machine (`<f>$Future`, `<f>`, `<f>$poll`; `async fn main` polled by a sync `main`), and a bare call to an async fn refused (§16.2). Run by main once, after imports merge. |
 | `async_try` | `?` in an async fn (AGAST #5022): before `async_lower` builds the state machine, each `e?` in an async fn's body becomes the §14.2 match (`Ok(v) => v`, `Err(e) => return Err(e)`; the `Some` / `None` form for an Option-returning fn), in place, so its `return` is the future's Ready through the active defers. Its first arm carries the declared result type, which `emitter_try_check` checks the scrutinee's carrier against. |
 | `async_ast` | `async_lower`'s node builders and names: the AST nodes the lowering writes (`self.<field>`, `let`, `if`, a call, a generated fn) and the names it makes (`<f>$Future`, `<f>$poll`, `__poll_<k>`). Leaf code, reading only `ast`. |
@@ -186,6 +206,7 @@ an entry here, and every entry names a module that exists (`--check`).
 | Module | Responsibility |
 |---|---|
 | `sema` | The `Sema` context: typed scope, name lookup, error reporting. |
+| `check_state` | What the checks keep while they walk, one struct per check, each a field of `Sema` (`own`, `loans`, `rv`, `calls`, `floats`, `arms`, ...), and `SemaProbe`. Data only, so `sema` can hold the fields and each check its rules. |
 | `sema_type` | Types an expression from the AST and Sema's scope alone, including what `x[i]` holds (the through-index views' type facts, in `emitter_types` since #1818: a Vec, Span, String or `*[N]T` element, an `[N]*T` element's pointee). |
 | `sema_walk` | Walks the module and calls each Sema check. |
 | `sema_probe` | Test-only: compares Sema's typing with the emitter's (`RITZ1_SEMA_PROBE`). |
@@ -330,6 +351,10 @@ empty. A note that belongs to a move goes on that check's own entry.
   nothing rescans the finished body for them.
 
 - `pass_value` — `pass` has no value (§2.4, §6.1).
+
+- `path_sets` — sets of a binding's path numbers, which `own_check` and
+  `ownership` keep: an i32 bitmask up to path 30, past it an entry of the
+  compile's interned pool (`ParseCtx.path_sets`).
 
 - `payload_check` — a variant's payload fits its fields: a float is no
   integer (§7.5), so `Json.Number(1.0)`, Number an i64, is refused at the
