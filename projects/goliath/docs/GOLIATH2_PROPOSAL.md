@@ -1615,8 +1615,8 @@ Each stage ends with something usable. The format is final from stage 1.
    salvage. Landed. Two tests hold them together: the crash enumeration of
    `test/test_crash_paths_*.ritz` runs every one of these paths on a pool
    about full, on one device and on a Mirror(2), under each fault of
-   section 10 (the package's tests take every eighth cut, the whole of it
-   runs by hand); and harland's `tools/test_g2_powercut_boot.sh` kills a
+   section 10 (the package's tests take every eighth cut, and
+   `tools/test_crash_soak.sh` runs the whole of it); and harland's `tools/test_g2_powercut_boot.sh` kills a
    machine writing to `/var` at random points and checks every file and the
    pool after each. One gap is open (#6942): a single device that lied about
    a flush can cost the pool its mount, not only its newest state.

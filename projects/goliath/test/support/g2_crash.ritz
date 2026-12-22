@@ -19,7 +19,9 @@
 # bytes.
 
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprintln }
 import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
 import ritzlib.result { Result }
 import ritzlib.string { String }
 import goliath.chunk_bitmap { SpaceError }
@@ -255,8 +257,9 @@ fn lied_then_cut(p: @Prepared, side: i64, lie: i64, k: i64)
     let held: Option<i64> = state_held(@&after, @h, 0, Reads.OrDamaged)
     assert held.is_some(), "files some operation left, or damage named"
 
-# Which cuts a test makes: those numbered `part` modulo `parts`, of the ones
-# an Extent of the enumeration takes.
+# Which cuts a test makes. The steps of an enumeration are numbered in one
+# run, its write cuts and then its lies, and a test takes those numbered
+# `part` modulo `parts`.
 pub struct Share
     part: i64
     parts: i64
@@ -266,13 +269,34 @@ pub enum Extent
     Sampled(i64)            # each n-th write and flush, the faults in turn
     Every                   # each write under each fault, each lie with each cut after it
 
+impl Extent
+    # Writes and flushes between one step and the next.
+    fn stride(self: @Extent) -> i64
+        match *self
+            Extent.Sampled(n) => n
+            Extent.Every => 1
+
+# Writes and flushes the package's tests pass over between steps, and one
+# more. A sampled step is a single cut, and each test takes at most one.
+const SUITE_EVERY: i64 = 8
+
+# The extent test_crash_paths_*.ritz run: every SUITE_EVERY-th cut, or the
+# whole enumeration when G2_CRASH_EXTENT is "every", as
+# tools/test_crash_soak.sh sets it.
+pub fn extent() -> Extent
+    match env_get("G2_CRASH_EXTENT")
+        Some(v) => if v.eq("every") then Extent.Every else Extent.Sampled(SUITE_EVERY)
+        None => Extent.Sampled(SUITE_EVERY)
+
+# The first n from 0 whose step, `from` + n, is one of `share`'s.
+fn first_step(share: Share, from: i64) -> i64
+    ((share.part - from) % share.parts + share.parts) % share.parts
+
 [[test_helper]]
-fn write_cuts(p: @Prepared, side: i64, writes: i64, faults: [Fault], share: Share, extent: Extent)
-    let every: i64 = match extent
-        Extent.Sampled(n) => n
-        Extent.Every => 1
-    var n: i64 = share.part
-    while n * every <= writes
+fn write_cuts(p: @Prepared, side: i64, steps: i64, faults: [Fault], share: Share, extent: Extent)
+    let every: i64 = extent.stride()
+    var n: i64 = first_step(share, 0)
+    while n < steps
         match extent
             Extent.Sampled(_) => cut_after(p, side, n * every, faults[n % faults.len])
             Extent.Every =>
@@ -280,13 +304,20 @@ fn write_cuts(p: @Prepared, side: i64, writes: i64, faults: [Fault], share: Shar
                     cut_after(p, side, n, f)
         n += share.parts
 
+# The lies of `share`, their steps numbered from `from`.
 [[test_helper]]
-fn lie_cuts(p: @Prepared, side: i64, flushes: @Vec<i64>, share: Share, extent: Extent)
-    let every: i64 = match extent
-        Extent.Sampled(n) => n
-        Extent.Every => 1
-    var n: i64 = share.part
-    while n * every < flushes.len()
+fn lie_cuts(
+    p: @Prepared,
+    side: i64,
+    flushes: @Vec<i64>,
+    steps: i64,
+    from: i64,
+    share: Share,
+    extent: Extent,
+)
+    let every: i64 = extent.stride()
+    var n: i64 = first_step(share, from)
+    while n < steps
         let lie: i64 = n * every
         for past in 1..LIE_REACH + 1
             let taken: bool = match extent
@@ -296,12 +327,21 @@ fn lie_cuts(p: @Prepared, side: i64, flushes: @Vec<i64>, share: Share, extent: E
                 lied_then_cut(p, side, lie + 1, flushes.get(lie + past))
         n += share.parts
 
-# The enumeration on `devices` devices, the one at `side` at fault.
+# The enumeration on `devices` devices, the one at `side` at fault. A
+# sampled enumeration is refused a share that would make a test take more
+# than one cut.
 [[test_helper]]
 pub fn crash_paths(devices: i64, side: i64, share: Share, extent: Extent)
     let p: Prepared = prepared(devices)
     let trace: Trace = traced(@p, side)
     assert trace.writes > 100, "the script writes its log, nodes, records, bitmaps and rings"
+    let every: i64 = extent.stride()
+    let write_steps: i64 = trace.writes / every + 1
+    let lie_steps: i64 = (trace.flushes.len() + every - 1) / every
+    match extent
+        Extent.Sampled(_) =>
+            assert write_steps + lie_steps <= share.parts, "one cut a test: more parts"
+        Extent.Every => pass
     let shared: [Fault] = [
         Fault.LosesUnflushed, Fault.KeepsEverything, Fault.KeepsSome, Fault.Tears
     ]
@@ -309,5 +349,5 @@ pub fn crash_paths(devices: i64, side: i64, share: Share, extent: Extent)
         Fault.LosesUnflushed, Fault.KeepsEverything, Fault.KeepsSome, Fault.Tears, Fault.Vanishes
     ]
     let faults: [Fault] = if devices == 1 then shared else mirrored
-    write_cuts(@p, side, trace.writes, faults, share, extent)
-    lie_cuts(@p, side, @trace.flushes, share, extent)
+    write_cuts(@p, side, write_steps, faults, share, extent)
+    lie_cuts(@p, side, @trace.flushes, lie_steps, write_steps, share, extent)

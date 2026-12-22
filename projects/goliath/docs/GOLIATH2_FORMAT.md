@@ -1411,7 +1411,8 @@ what it has been shown not to do.
   checks clean. A single device that lied may lose more: its mount is
   refused naming the damage, or its files are as some operation left them,
   a lost range reading as damage. The tests take every eighth write and
-  flush, the faults in turn; `Extent.Every` runs all of them by hand.
+  flush, the faults in turn, one cut a test; `tools/test_crash_soak.sh`
+  runs all 7157 cuts, in most of an hour of CPU.
 - **The intent log.** `test/test_zil.ritz` syncs operations and cuts the
   power: what a sync covered is replayed and what it did not is lost
   whole, a sync with no committed head commits, a second mount replays
