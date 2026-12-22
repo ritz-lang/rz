@@ -1,12 +1,14 @@
 # launch: what `lx` and `linux` share to run a Linux program in this
 # terminal: where it runs (root, working directory, its guest path), the
-# environment it starts with, and the terminal handed to it while it runs.
+# environment and the accounts it starts with, and the terminal handed to
+# it while it runs.
 #
 # A native shell runs a Linux ELF as `lx PATH ARGS...`: in the Alpine root
 # once `linux` has made it, else in the host's own tree.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_borrow, fd_stdin, fd_stdout }
+import ritzlib.fs { read_file }
 import ritzlib.os.env { env_get }
 import ritzlib.option { Option }
 import ritzlib.path_norm { path_holds }
@@ -19,9 +21,11 @@ import ritzlib.tty { is_terminal }
 
 import libvm.guest { check_vm }
 
-import lib.args { GuestSetup }
+import lib.args { Accounts, GuestSetup }
 import lib.etcnet { IslandNames, write_island_names }
+import lib.ident { AccountFiles }
 import lib.island { confine }
+import lib.layout { ACCOUNT_FILE_BYTES }
 import lib.linuxcmd { AlpineHome, LinuxError, GUEST_PATH, PROMPT, SHELL }
 import lib.vmrun { GuestReport, RunError, run }
 
@@ -30,6 +34,12 @@ import lib.vmrun { GuestReport, RunError, run }
 const OSC_LINUX: StrView = "\e]5465;linux\x07"
 const OSC_NATIVE: StrView = "\e]5465;native\x07"
 const STDOUT: i32 = 1
+
+# authd's account store, and the image's, which stands in until the first
+# save (projects/authd/lib/store.ritz StoreDirs).
+const ACCOUNT_STORES: [2]StrView = ["/var/lib/authd/accounts", "/etc/authd/accounts"]
+# The most text one of the guest's account files holds, past its length.
+const ACCOUNT_TEXT_MAX: i64 = ACCOUNT_FILE_BYTES as i64 - 8
 
 # Where a launched program runs. The views are the caller's or constants.
 pub struct Launch
@@ -85,6 +95,44 @@ pub fn guest_env(home: StrView) -> GuestEnv
     format_into(@&env.shell, "SHELL={SHELL}")
     env
 
+# The account files of a guest that lists `accounts`. Read them before the
+# process confines itself to the guest's root: the store is outside it.
+pub fn account_files(accounts: Accounts) -> AccountFiles
+    match accounts
+        Session => session_account_files(@ACCOUNT_STORES)
+        Image => AccountFiles.none()
+
+# The account files made from the first of `stores` that is there, or for
+# the fixed session user when this process can reach none, as a login
+# session cannot.
+pub fn session_account_files(stores: [StrView]) -> AccountFiles
+    for path in stores
+        match store_account_files(path)
+            Some(files) => return files
+            None => pass
+    AccountFiles.session_user()
+
+# The account files made from the store at `path`; None when there is none
+# or it is out of reach. A store that can't be used gives the session user's
+# files, and it or the accounts left out are named on stderr.
+fn store_account_files(path: StrView) -> Option<AccountFiles>
+    let text: String = match read_file(path)
+        Ok(t) => t
+        Err(e) =>
+            match e
+                NoEnt | Perm => return None
+                _ => return Some(unusable_store(path, e.message()))
+    match AccountFiles.from_store(text.as_view(), ACCOUNT_TEXT_MAX)
+        Ok(files) =>
+            if files.left_out > 0
+                eprint("lx: {path}: {files.left_out} lines left out of the guest's /etc/passwd\n")
+            Some(files)
+        Err(e) => Some(unusable_store(path, e.message()))
+
+fn unusable_store(path: StrView, why: StrView) -> AccountFiles
+    eprint("lx: {path}: {why}; the guest lists only `user`\n")
+    AccountFiles.session_user()
+
 # Run the guest with the terminal raw and the foreground marked Linux: lxk
 # is the line discipline, so Ctrl-C reaches the guest. A guest with a root
 # runs with this process confined to the root and the binds' host
@@ -94,8 +142,9 @@ pub fn guest_env(home: StrView) -> GuestEnv
 pub fn run_in_terminal(
     lxk: StrView, elf: StrView, words: [StrView], exe: StrView, setup: @GuestSetup
 ) -> Result<i32, LinuxError>
+    let files: AccountFiles = account_files(setup.accounts)
     confine_to(setup)?
-    run_confined(lxk, elf, words, exe, setup)
+    run_confined(lxk, elf, words, exe, setup, @files)
 
 # As run_in_terminal, for an island that is its own port on netd's lx0
 # bridge: `names` are written into its root as its resolver files once lx
@@ -105,11 +154,12 @@ pub fn run_bridged(
     lxk: StrView, elf: StrView, words: [StrView], exe: StrView, setup: @GuestSetup,
     names: @IslandNames,
 ) -> Result<i32, LinuxError>
+    let files: AccountFiles = account_files(setup.accounts)
     confine_to(setup)?
     match write_island_names(setup.root, names)
         Ok(_) => pass
         Err(e) => return Err(LinuxError.Names(e))
-    run_confined(lxk, elf, words, exe, setup)
+    run_confined(lxk, elf, words, exe, setup, @files)
 
 fn confine_to(setup: @GuestSetup) -> Result<(), LinuxError>
     if setup.root.len == 0
@@ -119,7 +169,8 @@ fn confine_to(setup: @GuestSetup) -> Result<(), LinuxError>
         Err(e) => Err(LinuxError.Island(e))
 
 fn run_confined(
-    lxk: StrView, elf: StrView, words: [StrView], exe: StrView, setup: @GuestSetup
+    lxk: StrView, elf: StrView, words: [StrView], exe: StrView, setup: @GuestSetup,
+    files: @AccountFiles,
 ) -> Result<i32, LinuxError>
     # Held to the end of this fn, which restores the terminal. An Err is a
     # stdin that is no terminal (a pipe): it needs no raw mode.
@@ -128,7 +179,8 @@ fn run_confined(
     if marked
         say(OSC_LINUX)
     let ran: Result<i32, RunError> = run(
-        span_from_strview(lxk), span_from_strview(elf), words, exe, setup, GuestReport.Quiet)
+        span_from_strview(lxk), span_from_strview(elf), words, exe, setup, files,
+        GuestReport.Quiet)
     if marked
         say(OSC_NATIVE)
     match ran

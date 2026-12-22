@@ -18,11 +18,16 @@ import libvm.error { VmError }
 import libvm.guest { Guest, OnPark, run_to_exit }
 import libvm.load { Image, plan_image }
 import libvm.machine { KERNEL_GPA, KERNEL_LIMIT }
+import libvm.window { Window }
 
-import lib.args { GuestSetup, write_arg_block, write_launch_path, write_no_args, write_setup }
+import lib.args {
+    GuestSetup, write_account_file, write_arg_block, write_launch_path, write_no_args, write_setup,
+}
 import lib.hostnet { HostNet }
+import lib.ident { AccountFiles }
 import lib.layout {
-    ARG_BYTES, ARG_GPA, ELF_FILE_GPA, ELF_FILE_MAX, EXCHANGE_GPA, NET_SPAN_BYTES,
+    ACCOUNT_FILE_BYTES, ARG_BYTES, ARG_GPA, ELF_FILE_GPA, ELF_FILE_MAX, EXCHANGE_GPA, GROUP_GPA,
+    NET_SPAN_BYTES, PASSWD_GPA,
 }
 import lib.memplan { GuestPlan, PlanError, POOL_GPA, guest_plan }
 
@@ -91,9 +96,13 @@ fn plan_lxk(lxk_bytes: Span<u8>) -> Result<Image, VmError>
         Ok(_) => Ok(lxk)
         Err(_) => Err(VmError.Guest("lxk is not a guest"))
 
-# Run `elf_bytes` under lxk with `args` and the guest `setup`. `exe` is the
+# Run `elf_bytes` under lxk with `args`, the guest `setup` and, for a guest
+# that lists the session's accounts, its account `files`. `exe` is the
 # guest path the image came from. The value is the guest's exit code.
-pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrView, setup: @GuestSetup, report: GuestReport) -> Result<i32, RunError>
+pub fn run(
+    lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrView, setup: @GuestSetup,
+    files: @AccountFiles, report: GuestReport,
+) -> Result<i32, RunError>
     let lxk: Image = match plan_lxk(lxk_bytes)
         Ok(image) => image
         Err(e) => return Err(RunError.Vm(e))
@@ -101,13 +110,13 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
         Ok(p) => p
         Err(e) => return Err(RunError.Memory(setup.memory, e))
     let program = Program { elf: elf_bytes, exe: exe, args: args }
-    match run_planned(@lxk, lxk_bytes, @plan, @program, setup, report)
+    match run_planned(@lxk, lxk_bytes, @plan, @program, setup, files, report)
         Ok(code) => Ok(code)
         Err(e) => Err(RunError.Vm(e))
 
 fn run_planned(
     lxk: @Image, lxk_bytes: Span<u8>, plan: @GuestPlan, program: @Program, setup: @GuestSetup,
-    report: GuestReport,
+    files: @AccountFiles, report: GuestReport,
 ) -> Result<i32, VmError>
     var boot: BootMemory = BootMemory.new(plan.window_bytes())?
     boot.load_kernel(lxk, lxk_bytes)?
@@ -120,6 +129,7 @@ fn run_planned(
         return Err(VmError.Guest("elf does not fit"))
     boot.post(ELF_FILE_GPA, program.elf.len, setup.memory)?
     write_arguments(boot.window.fixed(ARG_GPA, ARG_BYTES as i64), program, setup)?
+    write_accounts(@boot.window, files)?
     # Declared before the guest, so its pages are unmapped after the VM is gone.
     var net: HostNet = HostNet.new()
     var guest: Guest = Guest.new(boot.window, setup.cpus)?
@@ -138,6 +148,16 @@ fn report_exits(guest: @Guest, net: @HostNet)
     match env_get("LX_EXITS")
         Some(_) => eprint("lx: vm exits {guest.exits()} net {net.tier()}\n")
         None => pass
+
+# The guest's /etc/passwd and /etc/group.
+fn write_accounts(window: @Window, files: @AccountFiles) -> Result<(), VmError>
+    write_account(window.fixed(PASSWD_GPA, ACCOUNT_FILE_BYTES as i64), files.passwd.as_view())?
+    write_account(window.fixed(GROUP_GPA, ACCOUNT_FILE_BYTES as i64), files.group.as_view())
+
+fn write_account(page: Span<u8>, text: StrView) -> Result<(), VmError>
+    match write_account_file(page, text)
+        Ok(_) => Ok(())
+        Err(_) => Err(VmError.Guest("the account files do not fit"))
 
 # The argument block lxk reads: the words, the launch path and the setup.
 fn write_arguments(page: Span<u8>, program: @Program, setup: @GuestSetup) -> Result<(), VmError>

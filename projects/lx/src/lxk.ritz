@@ -30,9 +30,9 @@ import libvm.pt { LEAF_SUP, PTE_ADDR, PTE_P, PTE_PS, PTE_U, TABLE_FLAGS, Tables,
 import libvm.stub { mail_read, write_tss_desc }
 
 import lib.args {
-    ARGV_CAP, Accounts, GuestUser, read_account_source, read_arg, read_arg_count, read_bind,
-    read_bind_count, read_nic, read_cwd, read_env, read_env_count, read_launch_path, read_root,
-    read_user, ENV_CAP,
+    ARGV_CAP, Accounts, GuestUser, read_account_file, read_account_source, read_arg,
+    read_arg_count, read_bind, read_bind_count, read_nic, read_cwd, read_env,
+    read_env_count, read_launch_path, read_root, read_user, ENV_CAP,
 }
 import lib.fd {
     ClosePlan, DupResult, FdChunks, FdFail, FdKind, FdSlot, FdTable, HostRefs, SyncPlan,
@@ -81,6 +81,7 @@ import lib.synth {
     write_net_dev, write_stat, write_status, write_uptime,
 }
 import lib.layout {
+    ACCOUNT_FILE_BYTES, GROUP_GPA, PASSWD_GPA,
     ANON_LO, ARCH_GET_FS, ARCH_SET_FS, ARG_BYTES, ARG_GPA, AT_EMPTY_PATH, AT_FDCWD,
     AT_SYMLINK_NOFOLLOW, E2BIG, ERANGE, LINUX_CHDIR, LINUX_FCHDIR, EAGAIN, EBADF, ECHILD, EALREADY,
     EDEADLK, EEXIST, EFAULT, EINPROGRESS, ELOOP, EPERM, EPIPE, EINVAL, EISDIR, ELF_FILE_GPA,
@@ -195,7 +196,6 @@ import lib.proc {
     WaitFor, WaitPick, WaitRow, STATUS_CONTINUED,
 }
 import lib.ttyline { is_terminal, line_event, LFLAG_ECHO, LFLAG_ICANON, LineEvent }
-import lib.ident { write_group, write_passwd }
 import driver_abi.wait { EVENT_DATA }
 
 extern var __bss_start: u8
@@ -416,10 +416,6 @@ var g_tty_posted: bool
 # Whether the host's stdin is a terminal, which the line buffer reads. Any
 # other stdin is read only by the guest's own reads of it.
 var g_stdin_tty: bool
-var g_passwd: [1024]u8
-var g_group: [1024]u8
-var g_passwd_len: i64
-var g_group_len: i64
 # A synthesized file's bytes, made afresh for each read.
 var g_synth: [4096]u8
 var g_objs: ObjTable
@@ -1362,8 +1358,8 @@ fn stat_class_of(class: NodeClass) -> StatClass
 # the account files report what a read returns.
 fn synth_stat(node: Node, statbuf: StatTarget) -> i64
     let size: u64 = match node
-        EtcPasswd => g_passwd_len as u64
-        EtcGroup => g_group_len as u64
+        EtcPasswd => passwd_bytes().len as u64
+        EtcGroup => group_bytes().len as u64
         _ => 0
     var raw: [144]u8 = [0; 144]
     if not write_linux_stat(@raw, stat_class_of(node.class()), None, node.ino(), size, 0, 0)
@@ -7149,47 +7145,18 @@ fn script_argv(sb: @Shebang, script_n: i64, store: [u8], lens: [i64], argc: i64)
         return E2BIG
     lead + rest
 
-fn read_accounts(dest: [u8]) -> i64
-    if dest.len <= 0
-        return 0
-    var path: [24]u8 = [0; 24]
-    let text: StrView = "/etc/authd/accounts"
-    if text.len > path.len
-        return 0
-    var i: i64 = 0
-    while i < text.len
-        path[i] = text.get(i)
-        i += 1
-    let fd: i64 = hypercall(NATIVE_OPEN, @path[0] as i64, text.len, 0, 0)
-    if fd < 0
-        return 0
-    let got: i64 = hypercall(NATIVE_READ, fd, @dest[0] as i64, dest.len, 0)
-    let closed: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
-    if closed < 0 or got < 0
-        return 0
-    if got > dest.len
-        return dest.len
-    got
+# The guest's /etc/passwd, as the host wrote it before the guest started.
+fn passwd_bytes() -> [u8]
+    account_bytes(PASSWD_GPA)
 
-fn open_ident(passwd: bool, n: i64) -> i64
-    var store: [2048]u8 = [0; 2048]
-    let got: i64 = read_accounts(@store)
-    var view_n: i64 = got
-    if view_n < 0 or view_n > store.len
-        view_n = 0
-    let all: [u8] = @store
-    let view: StrView = strview_from_bytes(all[0..view_n])
-    if passwd
-        let wrote: i64 = write_passwd(view, @g_passwd)
-        if wrote < 0
-            return EFAULT
-        g_passwd_len = wrote
-        return install_node(Node.EtcPasswd, n)
-    let wrote: i64 = write_group(view, @g_group)
-    if wrote < 0
-        return EFAULT
-    g_group_len = wrote
-    install_node(Node.EtcGroup, n)
+# The guest's /etc/group, likewise.
+fn group_bytes() -> [u8]
+    account_bytes(GROUP_GPA)
+
+fn account_bytes(gpa: u64) -> [u8]
+    match read_account_file(span_at(gpa, ACCOUNT_FILE_BYTES as i64))
+        Ok(text) => text.as_bytes()
+        Err(_) => unreachable("the host wrote an account file longer than its pages")
 
 fn read_stored(src: [u8], total: i64, fd: i64, va: u64, count: u64) -> i64
     if count == 0
@@ -10674,8 +10641,8 @@ fn read_synth(fd: i64, va: u64, count: u64) -> i64
         Dir => return EISDIR
         File | Chr | Link => pass
     match node
-        EtcPasswd => read_stored(@g_passwd, g_passwd_len, fd, va, count)
-        EtcGroup => read_stored(@g_group, g_group_len, fd, va, count)
+        EtcPasswd => read_stored(passwd_bytes(), passwd_bytes().len, fd, va, count)
+        EtcGroup => read_stored(group_bytes(), group_bytes().len, fd, va, count)
         DevNull => 0
         DevZero | DevFull => read_zeros(va, count)
         DevRandom | DevUrandom => linux_getrandom(va, count, 0)
@@ -10720,8 +10687,8 @@ fn open_tty() -> i64
 
 fn open_node(node: Node, n: i64, flags: u64, mode: u64) -> i64
     match node
-        EtcPasswd => open_ident(true, n)
-        EtcGroup => open_ident(false, n)
+        EtcPasswd => install_node(Node.EtcPasswd, n)
+        EtcGroup => install_node(Node.EtcGroup, n)
         DevTty => open_tty()
         DevStdin => linux_dup(0)
         DevStdout => linux_dup(1)
