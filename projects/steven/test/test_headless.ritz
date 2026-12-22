@@ -11,7 +11,7 @@ import ritzlib.testlib { exec_capture }
 
 import lib.encode { turn_json }
 import lib.api { ApiError, HTTP_OVERLOADED, Role, Turn, status_error, turn_text }
-import lib.control { InputLines, StreamInput, control_success, stream_input }
+import lib.control { InputLines, StreamInput, control_success, control_success_with, stream_input }
 import lib.headless { Answer, print_prompt, run_headless, run_streamed, stream_line }
 import lib.launch { INTERACTIVE_TOKENS, Launch, Mode, launch_from }
 import lib.repl { Dirs, open_transcript }
@@ -443,6 +443,8 @@ fn test_stream_json_input_lines() -> i32
         _ =>
             assert false, "not a message"
     assert control_success("req_1").as_view().eq("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"req_1\",\"response\":{}}}"), "success"
+    let answered: String = control_success_with("req_2", "{\"n\":1}")
+    assert answered.as_view().contains("\"request_id\":\"req_2\",\"response\":{\"n\":1}}}"), "success with an answer"
     let alone: [5]StrView = ["steven", "-p", "--input-format", "stream-json", "go"]
     assert refusal(@alone).as_view().eq("--input-format does not take 'stream-json'"), "only with stream-json output"
     let both: [6]StrView = ["steven", "-p", "--input-format", "stream-json", "--output-format", "stream-json"]
@@ -647,6 +649,25 @@ fn test_run_streamed_saves_the_transcript_after_each_turn() -> i32
     assert input.saved_turns == 2, "the first turn's question and answer are on disk before the second is read"
     0
 
+# With a file where the sessions directory goes, each save fails and says so
+# on stderr, which sdk_run reads into the same pipe as stdout: where the
+# note falls among the lines is when the save was made.
+[[test]]
+fn test_a_turn_is_saved_before_its_result_is_printed() -> i32
+    let ws: String = scratch("headless-save-order")
+    defer remove_dir_all(ws.as_view())
+    put(ws.as_view(), "cfg/sessions", "a file, not a directory")
+    let replies: [1]StrView = [DONE]
+    let flags: [0]StrView = []
+    let ran: SdkRun = sdk_run(ws.as_view(), @flags, @replies, "{\"type\":\"user\",\"message\":{\"content\":\"go\"}}\n")
+    let out: StrView = ran.out.as_view()
+    let saved: i64 = out.find("steven: transcript: ")
+    let result: i64 = out.find("{\"type\":\"result\"")
+    assert saved < out.len, "the save is tried, and fails"
+    assert result < out.len, "the turn still gives its result"
+    assert saved < result, "the save comes before the result"
+    0
+
 const ASK_CALL: StrView ="{\"content\":[{\"type\":\"tool_use\",\"id\":\"q1\",\"name\":\"AskUserQuestion\",\"input\":{\"questions\":[{\"question\":\"Which colour?\",\"header\":\"Colour\",\"options\":[{\"label\":\"Red\",\"description\":\"warm\"},{\"label\":\"Blue\",\"description\":\"cool\"}],\"multiSelect\":false}]}}],\"stop_reason\":\"tool_use\"}"
 
 [[test]]
@@ -743,6 +764,83 @@ fn test_the_init_line_names_the_mcp_servers_and_the_skills() -> i32
     assert skills[0].get_string().unwrap_or("").eq("tidy"), "the skill's name"
     0
 
+
+const INITIALIZE: StrView = "{\"type\":\"control_request\",\"request_id\":\"i1\",\"request\":{\"subtype\":\"initialize\"}}\n"
+
+# A skill file `name`, described as `about`.
+fn skill_text(name: StrView, about: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "---\nname: {name}\ndescription: {about}\n---\nDo it.\n")
+    out
+
+# The commands in the control_response to request `id` in `out`.
+[[test_helper]]
+fn commands_answered(out: StrView, id: StrView) -> Json
+    let lines: Vec<StrView> = lines_of(out)
+    for line in lines
+        if not line.starts_with("{\"type\":\"control_response\"")
+            continue
+        let root: Json = match json_parse(line)
+            Ok(v) => v
+            Err(_) =>
+                assert false, "the control response is JSON"
+                Json.Null
+        match root.get_field("response")
+            Some(response) =>
+                assert response.string_field("subtype").unwrap_or("").eq("success"), "initialize succeeds"
+                assert response.string_field("request_id").unwrap_or("").eq(id), "the request answered"
+                match response.get_field("response")
+                    Some(body) =>
+                        match body.get_field("commands")
+                            Some(list) => return list.clone()
+                            None => pass
+                    None => pass
+            None => pass
+    assert false, "initialize is answered with a commands list"
+    Json.Null
+
+# Assert that `row` is the command `name`, described as `about`, from `source`.
+[[test_helper]]
+fn assert_command(row: @Json, name: StrView, about: StrView, source: StrView)
+    assert row.string_field("name").unwrap_or("").eq(name), "the command's name"
+    assert row.string_field("description").unwrap_or("").eq(about), "its description"
+    assert row.string_field("source").unwrap_or("").eq(source), "where it was found"
+
+# One skill in each place skills come from, and one in a plugin the
+# settings leave off. sdk_run's config and share directories are both cfg,
+# so the share's skill is found first as the user's.
+[[test]]
+fn test_initialize_answers_with_the_commands_and_their_sources() -> i32
+    let ws: String = scratch("headless-commands")
+    defer remove_dir_all(ws.as_view())
+    put(ws.as_view(), "ws/.claude/skills/tidy/SKILL.md", skill_text("tidy", "Say \"tidy\"").as_view())
+    put(ws.as_view(), "cfg/mine.md", skill_text("mine", "Key sk-ant-abc123").as_view())
+    put(ws.as_view(), "cfg/settings.json", "{\"enabledPlugins\":{\"on\":true}}")
+    put(ws.as_view(), "cfg/plugins/on/.claude-plugin/plugin.json", "{\"name\":\"on\"}")
+    put(ws.as_view(), "cfg/plugins/on/skills/wave/SKILL.md", skill_text("wave", "Wave").as_view())
+    put(ws.as_view(), "cfg/plugins/off/.claude-plugin/plugin.json", "{\"name\":\"off\"}")
+    put(ws.as_view(), "cfg/plugins/off/skills/hide/SKILL.md", skill_text("hide", "Hide").as_view())
+    let replies: [0]StrView = []
+    let flags: [0]StrView = []
+    let ran: SdkRun = sdk_run(ws.as_view(), @flags, @replies, INITIALIZE)
+    assert ran.status == 0, "it exits 0"
+    let commands: Json = commands_answered(ran.out.as_view(), "i1")
+    let rows: [Json] = commands.items()
+    assert rows.len == 3, "a row per skill, none for the plugin left off"
+    assert_command(@rows[0], "tidy", "Say \"tidy\"", "project")
+    assert_command(@rows[1], "mine", "Key [redacted]", "user")
+    assert_command(@rows[2], "wave", "Wave", "plugin")
+    0
+
+[[test]]
+fn test_initialize_with_no_skills_answers_an_empty_list() -> i32
+    let ws: String = scratch("headless-no-commands")
+    defer remove_dir_all(ws.as_view())
+    let replies: [0]StrView = []
+    let flags: [0]StrView = []
+    let ran: SdkRun = sdk_run(ws.as_view(), @flags, @replies, INITIALIZE)
+    assert ran.out.as_view().contains("\"request_id\":\"i1\",\"response\":{\"commands\":[]}"), "an empty list, not a missing one"
+    0
 
 # Run the binary as an SDK caller does: -p with stream-json both ways,
 # `flags` after those, `input` on stdin, the replies `replies` scripted.

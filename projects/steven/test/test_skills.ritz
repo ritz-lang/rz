@@ -1,12 +1,16 @@
 # A skill file's body is instructions, and only for a turn that names it.
+import ritzlib.fs { path_join, remove_dir_all }
 import ritzlib.json { Json, json_parse }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
+import lib.repl { Dirs, arm_session }
 import lib.session { Session, run_user_turn, session_new }
 import lib.scripted { Scripted, scripted_new }
-import lib.skills { SkillBook, parse_skill, skill_book_new }
+import lib.skills { Shelved, SkillBook, SkillSource, parse_skill, skill_book_new }
 import lib.tools { ToolKind }
+
+import test.support.workspace { put, scratch }
 
 const REVIEW: StrView = "---\nname: review\ndescription: Review a change\n---\nINSTRUCTIONS_FOR_REVIEW_SKILL\n"
 const NOTE: StrView = "This file has no frontmatter.\nINSTRUCTIONS_WITHOUT_FRONTMATTER\n"
@@ -39,8 +43,8 @@ fn run_once(session: @&Session, user: StrView) -> Scripted
 [[test]]
 fn test_skill_body_joins_only_the_selected_turn() -> i32
     var selected: Session = session_new("test-model", 16, 2)
-    assert selected.add_skill(REVIEW), "frontmatter is a skill"
-    assert not selected.add_skill(NOTE), "a file without frontmatter is not a skill"
+    assert selected.add_skill(REVIEW, SkillSource.Project), "frontmatter is a skill"
+    assert not selected.add_skill(NOTE, SkillSource.Project), "a file without frontmatter is not a skill"
     let selected_run: Scripted = run_once(@&selected, "/review the change")
     match json_parse(selected_run.request(0))
         Ok(root) =>
@@ -50,7 +54,7 @@ fn test_skill_body_joins_only_the_selected_turn() -> i32
         Err(_) =>
             assert false, "the selected request is json"
     var plain: Session = session_new("test-model", 16, 2)
-    assert plain.add_skill(REVIEW), "the same skill is loaded"
+    assert plain.add_skill(REVIEW, SkillSource.Project), "the same skill is loaded"
     let plain_run: Scripted = run_once(@&plain, "look at the change")
     match json_parse(plain_run.request(0))
         Ok(root) =>
@@ -91,10 +95,13 @@ const SKILL_CALL: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"k1\",
 [[test]]
 fn test_skill_book_keeps_the_first_skill_of_a_name_and_lists_each() -> i32
     var book: SkillBook = skill_book_new()
-    assert book.add_text(REVIEW), "the first review is kept"
-    assert not book.add_text(REVIEW_AGAIN), "a later skill of the same name is not"
-    assert book.add_text(QUOTED), "another name is kept"
+    assert book.add_text(REVIEW, SkillSource.Project), "the first review is kept"
+    assert not book.add_text(REVIEW_AGAIN, SkillSource.Builtin), "a later skill of the same name is not"
+    assert book.add_text(QUOTED, SkillSource.Plugin), "another name is kept"
     assert book.len() == 2
+    let shelf: [Shelved] = book.shelved()
+    assert shelf[0].source.name().eq("project"), "the kept review keeps where it was found"
+    assert shelf[1].source.name().eq("plugin"), "each skill its own source"
     match book.find("review")
         Some(skill) =>
             assert skill.body.as_view().eq("INSTRUCTIONS_FOR_REVIEW_SKILL"), "the first body"
@@ -113,7 +120,7 @@ fn test_skill_book_keeps_the_first_skill_of_a_name_and_lists_each() -> i32
 fn test_skill_tool_returns_the_body_and_refuses_an_unknown_name() -> i32
     var session: Session = session_new("test-model", 16, 3)
     session.add_tool(ToolKind.Skill)
-    assert session.add_skill(REVIEW), "review is a skill"
+    assert session.add_skill(REVIEW, SkillSource.User), "review is a skill"
     assert session.skill_listing().as_view().eq("- review: Review a change\n")
     var transport: Scripted = scripted_new()
     transport.push_reply(SKILL_CALL)
@@ -190,3 +197,25 @@ fn answer_of(root: @Json, id: StrView) -> ToolAnswer
             None => false
         return ToolAnswer { text: string_from(text), is_error: failed }
     none
+
+[[test]]
+fn test_arm_session_marks_each_skill_with_the_directory_it_is_in() -> i32
+    let top: String = scratch("skill-sources")
+    defer remove_dir_all(top.as_view())
+    put(top.as_view(), "ws/.steven/skills/a.md", "---\nname: local\ndescription: d\n---\nB\n")
+    put(top.as_view(), "ws/.claude/skills/b/SKILL.md", "---\nname: claude\ndescription: d\n---\nB\n")
+    put(top.as_view(), "cfg/c.md", "---\nname: mine\ndescription: d\n---\nB\n")
+    put(top.as_view(), "share/skills/d.md", "---\nname: shipped\ndescription: d\n---\nB\n")
+    let ws: String = path_join(top.as_view(), "ws")
+    let cfg: String = path_join(top.as_view(), "cfg")
+    let share: String = path_join(top.as_view(), "share")
+    let dirs: Dirs = Dirs { workspace: ws.as_view(), config: cfg.as_view(), share: share.as_view() }
+    var session: Session = session_new("test-model", 16, 2)
+    assert arm_session(@&session, @dirs) == 4, "one skill in each directory"
+    let shelf: [Shelved] = session.skills.shelved()
+    let names: []StrView = ["local", "claude", "mine", "shipped"]
+    let sources: []StrView = ["project", "project", "user", "builtin"]
+    for i in 0..4
+        assert shelf[i].skill.name.as_view().eq(names[i]), "in load order"
+        assert shelf[i].source.name().eq(sources[i]), "marked with where it is"
+    0
