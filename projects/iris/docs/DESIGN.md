@@ -208,15 +208,11 @@ before any Iris code uses it (§10).
 ### 4.4 Components are functions
 
 ```ritz
-# One result row. `index` is what a click on it reports.
-fn hit_row(hit: @LaunchItem, selected: bool, index: i64) -> Node<Msg>
-    row()
+# One result of a `list`, which marks it when it is selected and sends its
+# index when it is chosen.
+fn hit_option(hit: @LaunchItem, index: i64) -> Node<Msg>
+    option(hit.label())
         .key(index)
-        .gap(Space.S)
-        .pad(Space.S)
-        .surface(if selected then Surface.Selected else Surface.Plain)
-        .on_click(Msg.Pick(index))
-        .role(Role.Option)
         text(hit.label()).grow(1)
         text(hit.command()).tone(Tone.Muted).truncate(Truncate.Middle)
 ```
@@ -243,8 +239,8 @@ event carries a **message value**, not a callback:
   before the release, with the point from the node's own top-left in logical
   pixels: the node's offset and the surface's scale are already taken off.
 - A key the focused widget doesn't consume bubbles up to the nearest
-  `.on_key(fn(Key) -> Option<M>)`. That is how a list gets Up/Down and an app
-  gets Escape.
+  `.on_key(fn(Key) -> Option<M>)`. That is how an app gets Escape, and how a
+  `list` marked `.hears_keys()` gets Up/Down from the field above it (§7.2).
 - A node's `.on_size(fn(Size) -> M)` tells the app the size layout gave it,
   after the first frame and after each that changes it: how a page that
   scrolls itself learns its viewport. Its messages are delivered by
@@ -423,13 +419,19 @@ fires that root's `.on_outside(Msg)`; the launcher's dismiss uses this.
 
 ### 7.2 Focus and the keyboard
 
-Focusable widgets (fields, buttons, list options, anything marked
+Focusable widgets (fields, buttons, lists, anything marked
 `.focusable()`) form a focus order in tree order. Tab and Shift+Tab move
 through it, and `.focus_scope()` traps it inside a popup. A widget handles
 the keys that are its job: a field edits text, moves the caret and selects;
-a button takes Space and Enter; a `list` moves its active option with
-Up/Down/Home/End/PageUp/PageDown and reports the change as a message. Keys
-it doesn't use bubble up to `.on_key`, and PageUp, PageDown, Home and End to
+a button takes Space and Enter; a `list` is one stop, whose Enter
+sends `chose(index)`, as a click on an option does, and whose Up, Down, Home
+and End send `.on_move` the index they move to. The app holds the selection:
+the list marks the option at `selected` and scrolls it into view when it
+moves. Up and Down stop at the ends, or go round with `.wraps()`. A list
+marked `.hears_keys()` is no focus stop: it takes the keys that bubble to its
+parent unused, after the parent's own `.on_key`, so the launcher's field keeps
+focus while the arrow keys move the results under it. Keys
+a widget doesn't use bubble up to `.on_key`, and PageUp, PageDown, Home and End to
 the nearest `scroll` with more content than shows. Focus moving to a node a
 `scroll` hides scrolls it into view, by the least that shows it. A node marked `.takes_tab()` gets Tab
 and Shift+Tab through its `.on_key` while it has focus, and focus stays: an
@@ -458,12 +460,12 @@ modifiers to these; `TestUi.press` takes them directly.
 
 ### 7.3 The accessibility tree
 
-Every node has a role (`Button`, `TextField`, `List`, `Option`, `Heading`, `Image`,
+Every node has a role (`Button`, `TextField`, `List`, `Choice` for its options, `Heading`, `Image`,
 ...), an accessible name (its text, or `.label(...)` where there's no visible
 text), and state (focused, selected, disabled, expanded, value). Iris derives
 it from the tree it already has. It serves two consumers:
 
-1. **Tests.** `ui.find(Role.Option, "Terminal")`, `ui.focused()`,
+1. **Tests.** `ui.find(Role.Choice, "Terminal")`, `ui.focused()`,
    `ui.press(Key.Down)`, `ui.click(node)` drive an app headlessly, by meaning
    rather than coordinates; `ui.click_at(node, Point { x, y })` presses at a
    point measured from a node's top-left, for an app that asks where. This is the API every Iris consumer's tests use.
@@ -530,7 +532,6 @@ launch is an `Effect.Request("launch", command)` the session answers.
 impl App<Msg> for Launcher
     # A card a quarter of the way down: the field over the hits.
     fn view(self: @Launcher) -> Node<Msg>
-        let shown: Window = rows_around(self.hits.len(), self.active, VISIBLE_ROWS)
         column<Msg>().align(Align.Center)
             spacer<Msg>(1.0)
             column<Msg>()
@@ -545,25 +546,28 @@ impl App<Msg> for Launcher
                     .max_len(MAX_QUERY)
                     .autofocus()
                     .label("Run")
-                for i in shown.first..(shown.first + shown.count)
-                    hit_row(@self.hits[i], i, i == self.active)
+                list<Msg>(self.active, Msg.Choose)
+                    .on_move(Msg.Select)
+                    .wraps()
+                    .hears_keys()
+                    .visible_rows(VISIBLE_ROWS)
+                    .key(self.files.generation())
+                    .label("Results")
+                    for i in 0..self.hits.len()
+                        hit_option(@self.hits[i], i)
             spacer<Msg>(3.0)
 
     fn update(self: @&Launcher, msg: Msg) -> Effect
         match msg
             Open => ...
             QueryChanged(text) => ...
-            Move(by) => ...
-            Run => self.launch(self.active)
-            Choose(i) => self.launch(i)
+            Select(i) => ...
+            Choose(i) => self.launch(i, Modifiers.none())
+            OpenWith => self.launch(self.active, Modifiers.none().with_ctrl())
             Dismiss => Effect.Close
 
-fn hit_row(hit: @LaunchItem, index: i64, active: bool) -> Node<Msg>
-    row<Msg>()
-        .key(index).role(Role.Choice).label(hit.label())
-        .gap(Space.M).pad(Space.S)
-        .selected(active)
-        .on_click(Msg.Choose(index))
+fn hit_option(hit: @LaunchItem, index: i64) -> Node<Msg>
+    option<Msg>(hit.label()).key(index)
         text<Msg>(hit.label()).grow(1.0)
         text<Msg>(hit.command()).tone(Tone.Muted)
 ```
@@ -571,12 +575,12 @@ fn hit_row(hit: @LaunchItem, index: i64, active: bool) -> Node<Msg>
 What changed in the API against the sketch this section first held, because
 the launcher needed it to be shorter and clearer:
 
-- No `list`/`option` widgets. A row is a `row()` with `.selected(bool)` and
-  `.on_click`, as §4.4 shows, and `rows_around` (`iris.ui.window`) picks the
-  visible window of a long list. A list widget returns when a second consumer
-  needs scrolling that this does not give.
-- Up, Down and Enter are `Move(+-1)` and `Run` from one `on_key` on the card
-  (the §4.1 shape), not a `list` that takes them while focus stays elsewhere.
+- `list(selected, chose)` holds `option(name)`s: Up, Down and Enter are its
+  own, `Select(i)` and `Choose(i)` the messages it makes of them. The list
+  hears those keys while focus stays in the field (`.hears_keys()`, §7.2), and
+  the card's `on_key` is left with Escape and Ctrl+Enter.
+- `.visible_rows(8)` caps the list's height; the rest scroll. Keyed by the
+  search's generation, it starts each new search at its top.
 - `text_field(value, edited)` is real: typing, Backspace and `Ui.paste` send
   the text the field would hold, `.max_len` bounds it, `.placeholder` shows
   when empty (after the caret, in `.placeholder_tone`), and `Ui.copy` gives
