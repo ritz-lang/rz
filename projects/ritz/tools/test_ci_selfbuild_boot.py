@@ -4,8 +4,9 @@
 projects/harland/tools/test_selfbuild_boot.sh boots the dev-box image (the
 OS build in out/, the toolchain's link inputs in /lib, the monorepo at
 /src/rz with /share/ritzlib linked into it) with `-- run=/test/selfbuild_check`.
-The guest's rz builds /src/rz/projects/ritz/ritz1 with ritz1_bootstrap ->
-rllvm -> rld, prints the ELF's sha256 as `SELFBUILD_SHA256 <hex>` and saves
+/src is read-only, so the guest's rz builds projects/ritz/ritz1 in the storage
+disk's copy of the monorepo, at /home/harland/rz (tools/work_tree.sh), with
+ritz1_bootstrap -> rllvm -> rld, prints the ELF's sha256 as `SELFBUILD_SHA256 <hex>` and saves
 the ELF to /var, which kfs writes to the boot's data disk. The host builds
 the same layer with the guest's plan (`rz build --image-root`) and the Linux
 tools, and the two sha256s must match. tools/selfbuild_copyout.py takes the
@@ -61,7 +62,7 @@ def transcript(elf: bytes, *, sha: str | None = None, size: int | None = None,
     """A serial log as selfbuild_check writes it."""
     digest = sha or hashlib.sha256(elf).hexdigest()
     lines = [
-        "[selfbuild] building ritz1.harland of /src/rz/projects/ritz/ritz1 on the guest",
+        "[selfbuild] building ritz1.harland of /home/harland/rz/projects/ritz/ritz1 on the guest",
         "Building ritz1",
         "[selfbuild] build ok in 123456 ms",
         f"[selfbuild] elf {size if size is not None else len(elf)} bytes sha256 {digest}",
@@ -94,8 +95,8 @@ def test_the_step_script_and_guest_keep_their_contract():
     host's reference from the same layer with the guest's plan while the
     guest boots, boots the
     guest program at the dev box's 2G, holds the boot's peak memory use (the
-    kernel's free pages at boot less its low water) to a budget, gives it a
-    blank data disk as virtio-blk device 1, boots the ESP from a disk image
+    kernel's free pages at boot less its low water) to a budget, gives it the
+    monorepo's writable copy on virtio-blk device 1, boots the ESP from a disk image
     on virtio-blk device 0 (a vvfat directory on IDE spent 44 s of the
     boot reading the initramfs), prints where its wall time went, compares the guest's sha256 with
     the reference's and reads the ELF off that disk; the guest builds ritz1
@@ -138,14 +139,15 @@ def test_the_step_script_and_guest_keep_their_contract():
         *[(f"script {w}", (script, w)) for w in (
             "os_out.sh", "accel_setup", "src_layer.py", "--layer",
             ":/lib/ritz_start.o", ":/lib/linker_pie.ld",
-            "run=/test/selfbuild_check /src/rz/$PACKAGE $BIN", "selfbuild_copyout.py",
+            "run=/test/selfbuild_check $WORK_TREE/$PACKAGE $BIN", "selfbuild_copyout.py",
             "PACKAGE=projects/ritz/ritz1; BIN=ritz1.harland",
             "PACKAGE=projects/harland/system; BIN=netd", '--bin "$BIN"', '--name "$BIN"',
             "netd-release)", "PROFILE=release", '"${RZ_PROFILE[@]}"', "build/$PROFILE/$BIN",
             "$BIN$GUEST_PROFILE",
             "GUEST_MEM=2G", '-m "$GUEST_MEM"', "Free pages:", "-vga none",
             "[exit] free pages low water", "PEAK_BUDGET_MIB",
-            "data.img", "drive=data", '--goliath2 "$GOLIATH2"',
+            "tools/work_tree.sh", "work_tree_disk", "data.img", "drive=data",
+            "[selfbuild] /src is read-only", '--goliath2 "$GOLIATH2"',
             "build --image-root", "SELFBUILD_SHA256",
             "guest sha256 $guest_sha, host sha256 $REF_SHA",
             "inventory/esp_image.py", "drive=esp,disable-legacy=on,bootindex=0",

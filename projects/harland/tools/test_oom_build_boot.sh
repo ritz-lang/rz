@@ -3,7 +3,7 @@
 # which the guest's rz builds deckard's Harland binary with four parallel
 # steps,
 #
-#   rz build /src/rz/projects/deckard --bin deckard.harland -j 4
+#   rz build /home/harland/rz/projects/deckard --bin deckard.harland -j 4
 #
 # on a guest of GUEST_MEM. Four ritz1 steps hold 260-406 MiB each at their
 # peak (406 MiB on main_harland, measured on Linux), so a guest with too
@@ -24,7 +24,9 @@
 # off.
 #
 # The image is the one test_selfbuild_boot.sh boots (the OS build's /bin
-# and /test, the runtime's link inputs, and /src/rz, every tracked file);
+# and /test, the runtime's link inputs, and /src/rz, every tracked file),
+# with a writable copy of the monorepo on the storage disk
+# (tools/work_tree.sh);
 # \harland\cmdline runs /bin/rz in init's run mode, which prints
 # "[init] run /bin/rz exited N" and powers off.
 #
@@ -76,6 +78,9 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-900}")
 # shellcheck source=SCRIPTDIR/os_out.sh
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
+# shellcheck source=SCRIPTDIR/work_tree.sh
+. "$HARLAND_DIR/tools/work_tree.sh"
+work_tree_need_goliath2
 
 for f in "$KERNEL_ELF" "$LOADER_EFI"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
@@ -106,7 +111,7 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-di
     --file "$LINK_SCRIPT:/lib/linker_pie.ld" \
     --layer "$WORK/src/src.tar" \
     --output "$WORK/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
-printf '%s\n' "-- run=/bin/rz build /src/rz/$PACKAGE --bin $BIN -j $JOBS" > "$WORK/cmdline"
+printf '%s\n' "-- run=/bin/rz build $WORK_TREE/$PACKAGE --bin $BIN -j $JOBS" > "$WORK/cmdline"
 python3 "$HARLAND_DIR/inventory/esp_image.py" build "$WORK/esp.img" --no-readme --label HARLAND \
     --file "EFI/BOOT/BOOTX64.EFI=$LOADER_EFI" \
     --file "harland/kernel.elf=$KERNEL_ELF" \
@@ -122,6 +127,10 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     fi
 done
 
+# kfs keeps /home on virtio-blk device 1; device 0 is the ESP the firmware
+# boots.
+work_tree_disk "$WORK/src/src.tar" "$WORK/data.img" 1G || exit 1
+
 LOG="$WORK/oom_build.log"
 echo "--- boot: rz build $PACKAGE --bin $BIN -j $JOBS on -m $GUEST_MEM (timeout ${TIMEOUT}s)"
 started=$(date +%s)
@@ -129,7 +138,9 @@ timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m "
     -display none -vga none -no-reboot -monitor none -serial "file:$LOG" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
     -drive "file=$WORK/esp.img,format=raw,if=none,id=esp" \
-    -device virtio-blk-pci,drive=esp,disable-legacy=on,bootindex=0
+    -device virtio-blk-pci,drive=esp,disable-legacy=on,bootindex=0 \
+    -drive "file=$WORK/data.img,format=raw,if=none,id=data" \
+    -device virtio-blk-pci,drive=data,disable-legacy=on
 qrc=$?
 wall=$(( $(date +%s) - started ))
 

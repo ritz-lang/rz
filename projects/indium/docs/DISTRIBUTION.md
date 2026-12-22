@@ -825,6 +825,8 @@ runtime directory, `target_os = "harland"` can imply all of them.
 
 - **Path:** `/src/rz`, the workspace root. It is where the self-host subset
   lives today and where the guest's `rz` looks.
+- **Read-only** on the guest (EROFS): a build runs in a copy under
+  `/home/<user>/rz`.
 - **Content:** the files git tracks, with their work-tree bytes, at their
   repository paths. Relative paths in manifests keep working, and `.git`,
   `build/`, `out/`, `.ritz-cache/`, `__pycache__` and anything untracked are
@@ -938,7 +940,7 @@ The whole tree exposed two limits of goliath, the guest's filesystem:
 `devbox-smoke` checks the result on the guest: `rz list` in `/src/rz` shows
 every project the host shows, `/test/src_check` verifies every file against
 `MANIFEST.sha256`, and the guest builds and runs the `rz` fixture workspace
-under `/src/rz` with its own toolchain.
+of its copy at `/home/harland/rz` with its own toolchain.
 
 ## 7. One image, boot parameters (C6)
 
