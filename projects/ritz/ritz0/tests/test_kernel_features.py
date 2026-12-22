@@ -220,6 +220,68 @@ def test_atomics_run(compiler, tmp_path):
     assert _run(compiler, tmp_path, ATOMICS) == 0x20
 
 
+# --- a field of an element behind a pointer ---------------------------------
+#
+# `@(*d)[i].f` with `d: *[N]D` names the field's own slot: each builtin
+# accesses it at the field's width, and the fields beside it keep their
+# bytes.
+
+ELEM_FIELD = """\
+struct D
+    a: i8
+    h: i16
+    w: i32
+    tail: i64
+
+fn poke(d: *[2]D, i: i64) -> i32
+    volatile_store(@(*d)[i].a, -5)
+    volatile_store(@(*d)[i].h, -300)
+    volatile_store(@(*d)[i].w, 70000)
+    if volatile_load(@(*d)[i].a) != -5 or volatile_load(@(*d)[i].h) != -300 or volatile_load(@(*d)[i].w) != 70000
+        return 1
+    atomic_store(@(*d)[i].h, 40)
+    if atomic_load(@(*d)[i].h) != 40
+        return 2
+    if atomic_fetch_add(@(*d)[i].a, 2) != -5
+        return 3
+    if atomic_cmpxchg(@(*d)[i].w, 70000, 9) != 70000
+        return 4
+    0
+
+fn main() -> i32
+    var arr: [2]D
+    for k in 0..2
+        arr[k] = D { a: 11, h: 22, w: 33, tail: 44 }
+    let bad: i32 = poke(@arr, 1)
+    if bad != 0
+        return bad
+    if arr[1].a != -3 or arr[1].h != 40 or arr[1].w != 9 or arr[1].tail != 44
+        return 5
+    if arr[0].a != 11 or arr[0].h != 22 or arr[0].w != 33 or arr[0].tail != 44
+        return 6
+    0
+"""
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_elem_field_widths_ir(compiler, tmp_path):
+    ir = _ir(compiler, tmp_path, ELEM_FIELD).read_text()
+    assert not re.search(r"(volatile|atomic) i64|i64 [^,]+ seq_cst|cmpxchg [^,]+, i64", ir), \
+        f"{compiler}: a builtin on a narrow field widened to i64"
+    for width in ("i8", "i16", "i32"):
+        assert re.search(rf"store volatile {width} ", ir), f"{compiler}: no volatile {width} store"
+        assert re.search(rf"load volatile {width}, ", ir), f"{compiler}: no volatile {width} load"
+    assert re.search(r"store atomic i16 ", ir), f"{compiler}: atomic_store not i16"
+    assert re.search(r"load atomic i16, ", ir), f"{compiler}: atomic_load not i16"
+    assert re.search(r"atomicrmw add [^,]+, i8 ", ir), f"{compiler}: fetch_add not i8"
+    assert re.search(r"cmpxchg [^,]+, i32 [^,]+, i32 ", ir), f"{compiler}: cmpxchg not i32"
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_elem_field_widths_run(compiler, tmp_path):
+    assert _run(compiler, tmp_path, ELEM_FIELD) == 0
+
+
 # --- extern data symbols ----------------------------------------------------
 
 EXTERN_VAR = """\
@@ -444,6 +506,19 @@ fn main() -> i32
     let v: S = volatile_load(p)
     0
 """, "needs a pointer to an integer", "t.ritz:7"),
+    # An integer is no pointer: no width to guess, so the call is refused.
+    "volatile_int_addr": ("""\
+fn main() -> i32
+    let addr: i64 = 4096
+    volatile_store(addr, 1)
+    0
+""", "needs a pointer to an integer", "t.ritz:3"),
+    "atomic_int_addr": ("""\
+fn main() -> i32
+    let addr: i64 = 4096
+    let v: i64 = atomic_load(addr)
+    v as i32
+""", "needs a pointer to an integer", "t.ritz:3"),
     "atomic_arity": ("""\
 fn main() -> i32
     var x: i64 = 0
