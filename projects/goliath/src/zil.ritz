@@ -18,6 +18,10 @@
 # exact state the records were made on, so records need not be idempotent.
 # An operation that needs a file record no copy holds changes nothing; the
 # record's range is recorded Damaged (damage.ritz) and replay carries on.
+# A block of a sync that returned which no copy holds any more refuses the
+# replay (`LogError.Broken`), unless the mounted group holds the records
+# after it. A last block that may be a torn write is dropped and reported
+# (`LogReplay.torn`).
 #
 # A Groups that seals its records seals its log blocks too, under the same
 # owner's key (zil_block.ritz): the machine key's, or the dataset's when it
@@ -48,7 +52,7 @@ import goliath.zil_block {
     LogHead, LogBlock, LogSealError, SealedPayload, LOG_RECORDS_MAX, log_head_key, log_head_decode
 }
 import goliath.zil_record { LogOp, LogEntry, LogRecords, Written, Pointed, Attrs, LOG_WRITE_MAX }
-import goliath.zil_chain { CopySource, LogWalk, WalkedBlock, log_walk }
+import goliath.zil_chain { CopySource, LogEnd, LogGap, LogWalk, WalkedBlock, log_walk }
 
 # The sequence of a pool's first log block.
 pub const FIRST_SEQUENCE: u64 = 1
@@ -62,6 +66,7 @@ pub enum LogError
     Format(FormatError)     # a record does not encode, or a replayed one does not decode
     Key(KeyError)           # a block did not seal, or a replayed one did not open, under its key
     Plain                   # a replayed block is plain in the log of a pool under the machine key
+    Broken(Laddr)           # the block here was made durable by a sync, and no copy verifies
     NoSpace                 # no free block for the next log block
     Failed                  # a log write failed: nothing more is logged until a commit
 
@@ -92,6 +97,7 @@ enum BatchPart
 pub struct LogReplay
     log: IntentLog
     applied: i64
+    torn: Option<Laddr>     # the chain's last block, dropped: it did not verify
 
 impl IntentLog
     # A log that is never written: what a volume opened without its log
@@ -415,6 +421,8 @@ pub fn log_commit<D: NodeStore + RootSink + RecordStore, A: Space>(
 # record that does not decode or an operation replay refuses ends it with
 # that error, the state left as the mount found it on the device; an
 # operation that meets a damaged file record is passed over, not counted.
+# Broken, with nothing applied, when the chain is damaged before operations
+# the mounted state lacks.
 pub fn log_replay<D: NodeStore + RootSink + RecordStore + CopySource, A: Space, H: NameHash>(
     g: @&Groups<D, A>,
     h: @H,
@@ -432,6 +440,11 @@ pub fn log_replay<D: NodeStore + RootSink + RecordStore + CopySource, A: Space, 
     let mounted: u64 = match g.last_committed()
         Some(c) => c.txg
         None => 0
+    match @walk.stop
+        LogEnd.Broken(gap) =>
+            if holds_newer(g, @gap.after, mounted, @pool_id)?
+                return Err(LogError.Broken(gap.at))
+        Torn | Reserved => pass
     let applied: i64 = replay_walk(g, h, @walk, mounted, @pool_id)?
     var log: IntentLog = IntentLog {
         pool_id: pool_id,
@@ -446,7 +459,7 @@ pub fn log_replay<D: NodeStore + RootSink + RecordStore + CopySource, A: Space, 
     }
     if walk.blocks.len() > 0
         log_commit(@&log, g)?
-    Ok(LogReplay { log: log, applied: applied })
+    Ok(LogReplay { log: log, applied: applied, torn: walk.torn() })
 
 # A log for a state that holds no head: its first block reserved, and no
 # committed head naming it until the first commit.
@@ -470,7 +483,7 @@ fn fresh_log<D: NodeStore + RootSink + RecordStore, A: Space>(
         anchored: false,
         failed: false,
     }
-    Ok(LogReplay { log: log, applied: 0 })
+    Ok(LogReplay { log: log, applied: 0, torn: None })
 
 # Apply one replayed operation; false when it met a record no copy holds.
 # That record's range is already recorded Damaged and the operation changed
@@ -516,6 +529,30 @@ fn opened_records<D: NodeStore + RootSink + RecordStore, A: Space>(
     match g.open_log(@parts.tag, @aad, ct, records[0..records.len()])
         Ok(_) => Ok(Some(records))
         Err(why) => Err(LogError.Key(why))
+
+# True when `block` holds a record of a group after `mounted`: one that a
+# replay ending before the block would lose.
+fn holds_newer<D: NodeStore + RootSink + RecordStore, A: Space>(
+    g: @&Groups<D, A>,
+    block: @WalkedBlock,
+    mounted: u64,
+    pool_id: [u8],
+) -> Result<bool, LogError>
+    match opened_records(g, block, pool_id)?
+        Some(plain) => any_newer(span_from_vec<u8>(@plain), mounted)
+        None => any_newer(span_from_vec<u8>(@block.payload), mounted)
+
+fn any_newer(records: [u8], mounted: u64) -> Result<bool, LogError>
+    var each: LogRecords = LogRecords.new(records)
+    loop
+        match each.next()
+            Ok(found) =>
+                match found
+                    Some(rec) =>
+                        if rec.txg > mounted
+                            return Ok(true)
+                    None => return Ok(false)
+            Err(why) => return Err(LogError.Format(why))
 
 # Where a replay is: the group it applies, and the operations applied.
 struct Replaying

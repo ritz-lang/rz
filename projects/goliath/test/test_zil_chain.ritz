@@ -4,18 +4,21 @@
 # copy that holds it so.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.strview { StrView }
 import goliath.format { BLOCK_SIZE, Hash256, hash256_zero }
 import goliath.ref { Laddr }
 import goliath.tree { StoreError }
-import goliath.zil_block { LogHead, LogBlock }
-import goliath.zil_chain { CopySource, LogWalk, log_walk }
+import goliath.zil_block { LogHead, LogBlock, LOG_HEADER_SIZE, LOG_NEXT_OFF, LOG_PREVIOUS_OFF }
+import goliath.zil_chain { CopySource, LogEnd, LogWalk, log_walk }
 
 const BLOCKS: i64 = 16
 
 # Copies of a small device, each a run of BLOCKS blocks in memory.
 struct Copies
     copies: Vec<Vec<u8>>
+    unreadable: Option<u64>     # a block every read of fails
 
 impl CopySource for Copies
     fn copy_count(self: @&Copies, at: Laddr) -> i64
@@ -24,6 +27,11 @@ impl CopySource for Copies
     fn read_copy(self: @&Copies, copy: i64, at: Laddr, into: [u8]) -> Result<(), StoreError>
         if at.block >= BLOCKS as u64
             return Err(StoreError.OutOfRange)
+        match self.unreadable
+            Some(bad) =>
+                if bad == at.block
+                    return Err(StoreError.Io)
+            None => pass
         let from: i64 = at.block as i64 * BLOCK_SIZE
         for i in 0..into.len
             into[i] = self.copies[copy].get(from + i)
@@ -33,7 +41,7 @@ fn device_set(n: i64) -> Copies
     var copies: Vec<Vec<u8>> = vec_new<Vec<u8>>()
     for _ in 0..n
         copies.push(vec_zeroed<u8>(BLOCKS * BLOCK_SIZE))
-    Copies { copies: copies }
+    Copies { copies: copies, unreadable: None }
 
 fn pool(flip: u8) -> [16]u8
     var id: [16]u8 = [0; 16]
@@ -54,9 +62,23 @@ fn put(
     next: u64,
     flip: u8,
 ) -> Hash256
+    put_batch(set, copy, at, seq, previous, next, flip, 1)
+
+# `put` of the only block of batch `batch`.
+[[test_helper]]
+fn put_batch(
+    set: @&Copies,
+    copy: i64,
+    at: u64,
+    seq: u64,
+    previous: Hash256,
+    next: u64,
+    flip: u8,
+    batch: u64,
+) -> Hash256
     let h: LogBlock = LogBlock {
         sequence: seq,
-        batch: 1,
+        batch: batch,
         ends_batch: true,
         next: Laddr { block: next },
         previous: previous,
@@ -149,4 +171,126 @@ fn test_zil_chain_ends_at_a_next_past_the_device() -> i32
     let walk: LogWalk = walked(@&set, @head)
     assert walk.blocks.len() == 1, "the block, then nothing to read"
     assert walk.end.at.block == 1000, "the next block, unread"
+    assert end_name(@walk).eq("reserved"), "no block is there to be damaged"
+    0
+
+# A flip in the zero tail of block `at`: its header stays as written.
+fn rot(set: @&Copies, copy: i64, at: u64)
+    let byte: i64 = at as i64 * BLOCK_SIZE + BLOCK_SIZE - 1
+    set.copies[copy].set(byte, 1)
+
+# How a walk ended, as a test names it.
+fn end_name(walk: @LogWalk) -> StrView
+    match @walk.stop
+        LogEnd.Reserved => "reserved"
+        LogEnd.Torn(_) => "torn"
+        LogEnd.Broken(_) => "broken"
+
+[[test]]
+fn test_zil_chain_damage_before_a_later_batch_is_broken() -> i32
+    var set: Copies = device_set(1)
+    let a: Hash256 = put_batch(@&set, 0, 3, 5, hash256_zero(), 9, 0, 1)
+    let b: Hash256 = put_batch(@&set, 0, 9, 6, a, 4, 0, 2)
+    put_batch(@&set, 0, 4, 7, b, 6, 0, 3)
+    rot(@&set, 0, 9)
+    let head: LogHead = head_at(3, 5)
+    let walk: LogWalk = walked(@&set, @head)
+    assert walk.blocks.len() == 1, "the block before the damage"
+    match @walk.stop
+        LogEnd.Broken(gap) =>
+            assert gap.at.block == 9, "the damaged block"
+            assert gap.after.at.block == 4, "the block that proves it was flushed"
+        Torn | Reserved =>
+            assert false, "broken"
+    0
+
+# Blocks of one batch reach the device in any order, so a whole block after
+# a bad one of its own batch proves no flush.
+[[test]]
+fn test_zil_chain_damage_before_its_own_batch_only_is_torn() -> i32
+    var set: Copies = device_set(1)
+    let a: Hash256 = put_batch(@&set, 0, 3, 5, hash256_zero(), 9, 0, 1)
+    put_batch(@&set, 0, 9, 6, a, 4, 0, 1)
+    rot(@&set, 0, 3)
+    let head: LogHead = head_at(3, 5)
+    let walk: LogWalk = walked(@&set, @head)
+    assert end_name(@walk).eq("torn"), "a batch whose flush never returned"
+    0
+
+[[test]]
+fn test_zil_chain_a_stale_block_at_the_end_is_the_reserved_end() -> i32
+    var set: Copies = device_set(1)
+    put_batch(@&set, 0, 3, 5, hash256_zero(), 9, 0, 1)
+    let other: Hash256 = put_batch(@&set, 0, 12, 5, hash256_zero(), 13, 0, 4)
+    let stale: Hash256 = put_batch(@&set, 0, 9, 6, other, 4, 0, 5)
+    put_batch(@&set, 0, 4, 7, stale, 6, 0, 6)
+    rot(@&set, 0, 9)
+    let head: LogHead = head_at(3, 5)
+    let walk: LogWalk = walked(@&set, @head)
+    assert end_name(@walk).eq("reserved"), "another chain's block, damaged or not, is no part of it"
+    0
+
+[[test]]
+fn test_zil_chain_a_damaged_copy_beside_a_good_one_is_not_broken() -> i32
+    var set: Copies = device_set(2)
+    for c in 0..2
+        let a: Hash256 = put_batch(@&set, c, 3, 5, hash256_zero(), 9, 0, 1)
+        put_batch(@&set, c, 9, 6, a, 4, 0, 2)
+    rot(@&set, 0, 3)
+    let head: LogHead = head_at(3, 5)
+    let walk: LogWalk = walked(@&set, @head)
+    assert walk.blocks.len() == 2, "the second copy carries the chain"
+    assert end_name(@walk).eq("reserved"), "and it ends where the next block goes"
+    0
+
+# Flip a bit of the byte at `off` of block 9, the second of three synced
+# batches, and name how the walk ends.
+fn end_with_flip(off: i64) -> StrView
+    var set: Copies = device_set(1)
+    let a: Hash256 = put_batch(@&set, 0, 3, 5, hash256_zero(), 9, 0, 1)
+    let b: Hash256 = put_batch(@&set, 0, 9, 6, a, 4, 0, 2)
+    put_batch(@&set, 0, 4, 7, b, 6, 0, 3)
+    let byte: i64 = 9 * BLOCK_SIZE + off
+    set.copies[0].set(byte, set.copies[0].get(byte) ^ 0x10)
+    let head: LogHead = head_at(3, 5)
+    let walk: LogWalk = walked(@&set, @head)
+    end_name(@walk)
+
+# The block after proves the damage wherever it is, but for the field that
+# leads to that block: without it the damage is still named.
+[[test]]
+fn test_zil_chain_damage_to_any_header_byte_is_never_the_reserved_end() -> i32
+    for off in 0..LOG_HEADER_SIZE
+        let got: StrView = end_with_flip(off)
+        if off >= LOG_NEXT_OFF and off < LOG_PREVIOUS_OFF
+            assert got.eq("torn"), "a lost next is reported"
+        else
+            assert got.eq("broken"), "a synced block with a damaged header"
+    0
+
+[[test]]
+fn test_zil_chain_a_block_no_copy_reads_is_torn() -> i32
+    var set: Copies = device_set(2)
+    for c in 0..2
+        let a: Hash256 = put_batch(@&set, c, 3, 5, hash256_zero(), 9, 0, 1)
+        put_batch(@&set, c, 9, 6, a, 4, 0, 2)
+    set.unreadable = Some(9)
+    let head: LogHead = head_at(3, 5)
+    let walk: LogWalk = walked(@&set, @head)
+    assert walk.blocks.len() == 1, "the block before it"
+    assert end_name(@walk).eq("torn"), "what cannot be read may have been a synced block"
+    0
+
+# A device writer can point damaged blocks at each other: the sequence the
+# walk expects rises at each step, so it comes back to none of them.
+[[test]]
+fn test_zil_chain_survives_damaged_blocks_that_name_each_other() -> i32
+    var set: Copies = device_set(1)
+    let a: Hash256 = put_batch(@&set, 0, 3, 5, hash256_zero(), 9, 0, 1)
+    put_batch(@&set, 0, 9, 6, a, 3, 0, 1)
+    rot(@&set, 0, 3)
+    rot(@&set, 0, 9)
+    let head: LogHead = head_at(3, 5)
+    let walk: LogWalk = walked(@&set, @head)
+    assert end_name(@walk).eq("torn"), "two damaged blocks and nothing after them"
     0

@@ -1,0 +1,653 @@
+# Tampering with a pool under per-dataset keys (docs/GOLIATH2_FORMAT.md
+# section 12): one byte of ciphertext flipped, in every copy, of a user
+# dataset's record, a tree node, the dataset record's node, an intent log
+# block and each kind of machine-key pool metadata. Each read or mount
+# fails with an error that names the damage, no forged byte reaches the
+# caller, and a scrub finds a user's damaged record without the user's key.
+# Every case reads its target clean first, so a refusal is the flip's doing.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.cmp { Ordering }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.strview { StrView }
+import cryptosec.hash { hash_256 }
+import goliath.chunk { Stripe }
+import goliath.chunk_bitmap { ChunkBitmap, SpaceError }
+import goliath.chunk_map { ChunkMap, device_index, table_copy }
+import goliath.chunk_table { TableError }
+import goliath.damage { Damage }
+import goliath.dataset_key { dataset_record_key }
+import goliath.format { BLOCK_SIZE, HASH_LEN, TAG_LEN }
+import goliath.file_records { extent_of }
+import goliath.node { NodeView }
+import goliath.pool { POOL_TREE, PoolError }
+import goliath.pool_finding { Finding }
+import goliath.pool_key { MachineKey, DATASET_INDEX_BIT }
+import goliath.pool_mount { MountError, PoolDevices, pool_open_sealed, pool_rollback_sealed }
+import goliath.pool_read { node_verified }
+import goliath.pool_space { PoolSpace }
+import goliath.ref { Edge, Laddr, HASH_ALG_DEFAULT }
+import goliath.scrub { ScrubStep, scrub_pass }
+import goliath.tree { TreeError }
+import goliath.tree_block { BlockFault, VerifiedNode }
+import goliath.tree_body { decode_branch_body, key_order }
+import goliath.txg { Groups, TxgError }
+import goliath.uberblock { Uberblock }
+import goliath.volume { FileHandle, ShareEdit, Volume, VolumeError, volume_open_logged }
+import goliath.zil_block { LOG_HASH_OFF, LOG_HEADER_SIZE, LOG_NEXT_OFF }
+import test.support.file_volume { bytes_of, same }
+import test.support.sealed_pool {
+    SealedVol, crashed_sealed, logged_on, machine_key, read_path, salt_of, sealed_findings,
+    sealed_set, state_on, unlocked, user_key, vol_commit, vol_ok
+}
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { damage_copy }
+
+type Pool = Groups<PoolDevices<SimLabels>, PoolSpace>
+
+const NOW: i64 = 2
+
+# Past the inline limit, so each file has a record of its own.
+const FILE_LEN: i64 = 5000
+
+# Files enough for the tree to have more than one leaf.
+const FILLER_FILES: i64 = 60
+const FILLER_LEN: i64 = 400
+
+# A byte no file here holds: what a buffer keeps when a read fails.
+const UNTOUCHED: u8 = 0
+
+# A byte inside a sealed node's or table's ciphertext, past its header.
+const BODY_BYTE: i64 = 200
+
+const SCRUB_BUDGET: i64 = 64
+
+# A second set of devices holding what `devs` holds.
+fn copied(devs: @Vec<SimLabels>) -> Vec<SimLabels>
+    var out: Vec<SimLabels> = vec_new<SimLabels>()
+    for i in 0..devs.len()
+        out.push(SimLabels { sim: devs[i].sim.copy() })
+    out
+
+# Flip a bit of byte `offset` of the block at `at` in every copy.
+[[test_helper]]
+fn flip(devs: @Vec<SimLabels>, map: @ChunkMap, at: Laddr, offset: i64)
+    for c in 0..map.copies(at)
+        damage_copy(span_from_vec<SimLabels>(devs), map, c, at, offset)
+
+[[test_helper]]
+fn write_file(v: @&SealedVol, path: StrView, data: @Vec<u8>)
+    vol_ok(v.write(path, data[0..data.len()], None, false, NOW))
+
+# The record of the file at `path`.
+[[test_helper]]
+fn record_of(v: @&SealedVol, path: StrView) -> Edge
+    let ino: u64 = match v.stat(path)
+        Ok(st) => st.ino
+        Err(_) =>
+            assert false, "stat"
+            0
+    match extent_of(v.groups(), ino, 0)
+        Ok(found) =>
+            match found
+                Some(edge) => return edge
+                None =>
+                    assert false, "the file has a record"
+        Err(_) =>
+            assert false, "the extent reads"
+    unreachable("asserted")
+
+# The leaf under `edge` where a tree keeps `key`.
+[[test_helper]]
+fn leaf_for(g: @&Pool, edge: @Edge, key: [u8]) -> Laddr
+    var at: Edge = *edge
+    loop
+        let node: VerifiedNode = match node_verified(g.device(), @at, g.tree().sealer())
+            Ok(n) => n
+            Err(_) =>
+                assert false, "the node verifies"
+                unreachable("asserted")
+        let view: NodeView = match node.view(POOL_TREE)
+            Ok(v) => v
+            Err(_) =>
+                assert false, "the node opens"
+                unreachable("asserted")
+        if view.header.level == 0
+            return at.hint.at
+        match decode_branch_body(view.body, view.places, view.header.count as i64)
+            Ok(children) =>
+                var next: i64 = 0
+                for i in 1..children.len()
+                    if key_order(children[i].key, key) != Ordering.Greater
+                        next = i
+                at = Edge { want: children[next].want, hint: children[next].hint }
+            Err(_) =>
+                assert false, "the branch decodes"
+
+# A committed pool holding a user's keyed dataset with the files "/a" and
+# "/b" of a record each, and where what the tests flip lies.
+struct Target
+    devs: Vec<SimLabels>
+    map: ChunkMap
+    a: Vec<u8>
+    b: Vec<u8>
+    record_a: Edge
+    record_b: Edge
+    record_leaf: Laddr          # the tree leaf holding the dataset record
+    file_leaf: Laddr            # the tree leaf holding the item of "/b"'s record
+    page: Laddr                 # the first bitmap page of chunk 0
+    ino_a: u64
+
+[[test_helper]]
+fn target() -> Target
+    var v: SealedVol = logged_on(unlocked(sealed_set(1), 2))
+    vol_ok(v.assign_key(user_key(), salt_of(100)))
+    let filler: Vec<u8> = bytes_of(FILLER_LEN, 3)
+    for i in 0..FILLER_FILES
+        var name: [3]u8 = ['/', 'A' + (i / 26) as u8, 'A' + (i % 26) as u8]
+        let path: [u8] = @name
+        write_file(@&v, path.as_strview(), @filler)
+    let a: Vec<u8> = bytes_of(FILE_LEN, 1)
+    let b: Vec<u8> = bytes_of(FILE_LEN, 2)
+    write_file(@&v, "/a", @a)
+    write_file(@&v, "/b", @b)
+    vol_commit(@&v)
+    let record_a: Edge = record_of(@&v, "/a")
+    let record_b: Edge = record_of(@&v, "/b")
+    let ino_a: u64 = match v.stat("/a")
+        Ok(st) => st.ino
+        Err(_) =>
+            assert false, "stat"
+            0
+    var last: [17]u8 = [0xFF; 17]
+    let root: Edge = v.groups().device().newest().root
+    let item: [17]u8 = dataset_record_key()
+    let record_leaf: Laddr = leaf_for(v.groups(), @root, @item)
+    let file_leaf: Laddr = leaf_for(v.groups(), @root, @last)
+    assert record_leaf.block != file_leaf.block, "the tree has more than one leaf"
+    let map: ChunkMap = v.groups().device().chunk_map()
+    var devs: Vec<SimLabels> = v.into_groups().close().close()
+    var again: Pool = unlocked(copied(@devs), 3)
+    let space: @&PoolSpace = again.space()
+    let bits: @ChunkBitmap = @space.bitmaps[0]
+    let page: Laddr = Laddr { block: (space.chunk_start(0) + bits.loaded_block(0)) as u64 }
+    Target {
+        devs: devs,
+        map: map,
+        a: a,
+        b: b,
+        record_a: record_a,
+        record_b: record_b,
+        record_leaf: record_leaf,
+        file_leaf: file_leaf,
+        page: page,
+        ino_a: ino_a,
+    }
+
+# The user's volume on `devs`, its key loaded.
+[[test_helper]]
+fn logged_in(devs: Vec<SimLabels>, salt: u8) -> SealedVol
+    var v: SealedVol = logged_on(unlocked(devs, salt))
+    assert v.is_locked(), "a keyed dataset mounts locked"
+    vol_ok(v.load_key(user_key(), salt_of(100 + salt)))
+    v
+
+# A read of the file at `path` is refused as Damaged at its first byte, and
+# leaves the caller's buffer as it was.
+[[test_helper]]
+fn reads_damaged(v: @&SealedVol, path: StrView)
+    let h: FileHandle = match v.open_file(path)
+        Ok(handle) => handle
+        Err(_) =>
+            assert false, "the file opens: its node is sound"
+            unreachable("asserted")
+    var out: Vec<u8> = vec_zeroed<u8>(FILE_LEN)
+    match v.read_at(@h, 0, out[0..FILE_LEN])
+        Ok(_) =>
+            assert false, "a flipped byte is not read as the file"
+        Err(why) =>
+            match why
+                VolumeError.Damaged(from) =>
+                    assert from == 0, "from the record's first byte"
+                _ =>
+                    assert false, "Damaged"
+    for i in 0..FILE_LEN
+        assert out[i] == UNTOUCHED, "no byte of the damaged record reaches the caller"
+
+[[test]]
+fn test_tamper_record_byte_reads_as_damaged_and_gives_no_byte() -> i32
+    let t: Target = target()
+    var clean: SealedVol = logged_in(copied(@t.devs), 4)
+    same(@read_path(@&clean, "/a"), @t.a)
+    let stored: i64 = t.record_a.want.stored_len as i64
+    let offsets: []i64 = [0, stored / 2, stored - TAG_LEN - 1, stored - TAG_LEN, stored - 1]
+    for offset in offsets
+        let devs: Vec<SimLabels> = copied(@t.devs)
+        flip(@devs, @t.map, t.record_a.hint.at, offset)
+        var v: SealedVol = logged_in(devs, 4)
+        reads_damaged(@&v, "/a")
+        same(@read_path(@&v, "/b"), @t.b)
+    0
+
+# Two records of one dataset are sealed under one key, so each opens under
+# it; exchanged on the media, neither is the record its file names.
+[[test]]
+fn test_tamper_records_exchanged_on_the_media_read_as_damaged() -> i32
+    let t: Target = target()
+    let devs: Vec<SimLabels> = copied(@t.devs)
+    var g: Pool = unlocked(devs, 4)
+    let len: i64 = t.record_a.want.stored_len as i64
+    let whole: i64 = (len + BLOCK_SIZE - 1) / BLOCK_SIZE * BLOCK_SIZE
+    var a: Vec<u8> = vec_zeroed<u8>(whole)
+    var b: Vec<u8> = vec_zeroed<u8>(whole)
+    assert g.device().read_blocks(0, t.record_a.hint.at, a[0..whole]).is_ok(), "read /a's record"
+    assert g.device().read_blocks(0, t.record_b.hint.at, b[0..whole]).is_ok(), "read /b's record"
+    assert g.device().write_blocks(t.record_a.hint.at, b[0..whole]).is_ok(), "write it over /a's"
+    assert g.device().write_blocks(t.record_b.hint.at, a[0..whole]).is_ok(), "and /a's over it"
+    var v: SealedVol = logged_in(g.close().close(), 5)
+    reads_damaged(@&v, "/a")
+    reads_damaged(@&v, "/b")
+    0
+
+[[test]]
+fn test_tamper_scrub_reports_a_users_record_without_the_users_key() -> i32
+    let t: Target = target()
+    let devs: Vec<SimLabels> = copied(@t.devs)
+    let at: Laddr = t.record_a.hint.at
+    flip(@devs, @t.map, at, BODY_BYTE)
+    let found: Vec<Finding> = sealed_findings(span_from_vec<SimLabels>(@devs))
+    assert found.len() == t.map.copies(at), "check names each copy, and nothing else"
+    for i in 0..found.len()
+        match found[i]
+            Finding.Record(_, where) =>
+                assert where.block == at.block, "the user's record"
+            _ =>
+                assert false, "a record finding"
+    var g: Pool = unlocked(devs, 4)
+    let step: ScrubStep = match scrub_pass<SimLabels>(@&g, SCRUB_BUDGET)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a scrub needs no user key"
+            unreachable("asserted")
+    assert step.totals.damaged == 1, "one record lost"
+    assert step.damaged.len() == 1, "and named"
+    let lost: Damage = step.damaged[0]
+    assert lost.ino == t.ino_a and lost.offset == 0, "by its file and offset"
+    assert g.commit().is_ok(), "the report is committed"
+    var v: SealedVol = logged_in(g.close().close(), 5)
+    match v.damage()
+        Ok(list) =>
+            assert list.len() == 1, "the user sees one damaged range"
+            match @list[0].path
+                Some(path) =>
+                    assert path.as_view().eq("/a"), "by path"
+                None =>
+                    assert false, "a path"
+        Err(_) =>
+            assert false, "the damage list reads"
+    reads_damaged(@&v, "/a")
+    0
+
+# Mounting `devs` read-write is refused, the first fault a node at `at`
+# that does not hash to its parent's Ref.
+[[test_helper]]
+fn mount_names_node(devs: Vec<SimLabels>, at: Laddr)
+    let why: MountError = mount_refusal(devs)
+    match why
+        MountError.Damaged(fault) =>
+            match fault
+                Finding.Node(_, where, how) =>
+                    assert where.block == at.block, "the node that was flipped"
+                    match how
+                        BlockFault.Hash => pass
+                        _ =>
+                            assert false, "Hash"
+                _ =>
+                    assert false, "a node finding"
+        _ =>
+            assert false, "MountError.Damaged"
+
+[[test_helper]]
+fn mount_refusal(devs: Vec<SimLabels>) -> MountError
+    let key: MachineKey = machine_key()
+    match pool_open_sealed<SimLabels>(devs, @key, salt_of(4))
+        Ok(_) =>
+            assert false, "a damaged pool does not mount as if it were whole"
+            unreachable("asserted")
+        Err(why) =>
+            eprintln("mount: {why.message().as_view()}")
+            why
+
+[[test]]
+fn test_tamper_node_byte_refuses_the_mount_and_names_the_node() -> i32
+    let t: Target = target()
+    let devs: Vec<SimLabels> = copied(@t.devs)
+    flip(@devs, @t.map, t.file_leaf, BODY_BYTE)
+    mount_names_node(devs, t.file_leaf)
+    0
+
+[[test]]
+fn test_tamper_dataset_record_byte_refuses_the_mount_and_names_its_node() -> i32
+    let t: Target = target()
+    let devs: Vec<SimLabels> = copied(@t.devs)
+    flip(@devs, @t.map, t.record_leaf, BODY_BYTE)
+    mount_names_node(devs, t.record_leaf)
+    0
+
+# A node flipped under a mounted pool: a tree read again after the key was
+# unloaded does not take it from the device unchecked.
+[[test]]
+fn test_tamper_dataset_record_byte_under_a_mounted_pool_is_a_named_node_fault() -> i32
+    let t: Target = target()
+    var g: Pool = unlocked(copied(@t.devs), 4)
+    let item: [17]u8 = dataset_record_key()
+    assert g.get(@item).is_ok(), "the dataset record reads"
+    assert g.lock().is_ok(), "the tree is wiped"
+    for c in 0..t.map.copies(t.record_leaf)
+        damage_copy(g.device().all(), @t.map, c, t.record_leaf, BODY_BYTE)
+    assert g.unlock().is_ok(), "the root is sound"
+    match g.get(@item)
+        Ok(_) =>
+            assert false, "a flipped dataset record is not believed"
+        Err(why) =>
+            match why
+                TxgError.Tree(fault) =>
+                    match fault
+                        TreeError.Damaged(at, _) =>
+                            assert at.block == t.record_leaf.block, "the node that was flipped"
+                        _ =>
+                            assert false, "TreeError.Damaged"
+                _ =>
+                    assert false, "a tree error"
+    0
+
+[[test]]
+fn test_tamper_chunk_table_byte_refuses_the_mount_by_name() -> i32
+    let t: Target = target()
+    let devs: Vec<SimLabels> = copied(@t.devs)
+    let state: Uberblock = state_on(span_from_vec<SimLabels>(@devs))
+    for i in 0..state.bootstrap_count as i64
+        let copy: Stripe = table_copy(@state, i)
+        let d: i64 = device_index(copy.device).unwrap_or(devs.len())
+        assert d < devs.len(), "the copy is on a device of the set"
+        devs[d].sim.damage_byte(copy.block as i64 * BLOCK_SIZE + BODY_BYTE, 1)
+    match mount_refusal(devs)
+        MountError.Pool(why) =>
+            match why
+                PoolError.Table(fault) =>
+                    match fault
+                        TableError.Hash => pass
+                        _ =>
+                            assert false, "TableError.Hash"
+                _ =>
+                    assert false, "PoolError.Table"
+        _ =>
+            assert false, "MountError.Pool"
+    0
+
+[[test]]
+fn test_tamper_bitmap_byte_refuses_the_mount_by_name() -> i32
+    let t: Target = target()
+    let devs: Vec<SimLabels> = copied(@t.devs)
+    flip(@devs, @t.map, t.page, BODY_BYTE)
+    match mount_refusal(devs)
+        MountError.Pool(why) =>
+            match why
+                PoolError.Space(fault) =>
+                    match fault
+                        SpaceError.Stale(page) =>
+                            assert page == 0, "the page that was flipped"
+                        _ =>
+                            assert false, "SpaceError.Stale"
+                _ =>
+                    assert false, "PoolError.Space"
+        _ =>
+            assert false, "MountError.Pool"
+    0
+
+[[test]]
+fn test_tamper_key_table_byte_refuses_the_mount_by_name() -> i32
+    let t: Target = target()
+    let devs: Vec<SimLabels> = copied(@t.devs)
+    match state_on(span_from_vec<SimLabels>(@devs)).key_table
+        Some(edge) => flip(@devs, @t.map, edge.hint.at, 20)
+        None =>
+            assert false, "a sealed pool names its key table"
+    match mount_refusal(devs)
+        MountError.Pool(why) =>
+            match why
+                PoolError.KeyTableHash => pass
+                _ =>
+                    assert false, "PoolError.KeyTableHash"
+        _ =>
+            assert false, "MountError.Pool"
+    0
+
+# The files three syncs made after the last commit, one log block each.
+const SYNCED: [3]StrView = ["/one", "/two", "/three"]
+
+# A volume whose log holds a batch for each of SYNCED, past a commit of
+# "/kept", and where each batch's block is.
+struct Logged
+    v: SealedVol
+    map: ChunkMap
+    blocks: [3]Laddr
+
+# Whose key seals the log.
+enum LogKey
+    Machine
+    User
+
+[[test_helper]]
+fn synced_log(key: LogKey) -> Logged
+    var v: SealedVol = logged_on(unlocked(sealed_set(1), 2))
+    match key
+        LogKey.User => vol_ok(v.assign_key(user_key(), salt_of(100)))
+        LogKey.Machine => pass
+    write_file(@&v, "/first", @bytes_of(50, 7))
+    vol_commit(@&v)
+    write_file(@&v, "/kept", @bytes_of(100, 8))
+    vol_commit(@&v)
+    var blocks: [3]Laddr = [Laddr { block: 0 }; 3]
+    for i in 0..3
+        blocks[i] = v.log.at.at
+        write_file(@&v, SYNCED[i], @bytes_of(100, i))
+        vol_ok(v.sync())
+    let map: ChunkMap = v.groups().device().chunk_map()
+    Logged { v: v, map: map, blocks: blocks }
+
+# A byte of a log block's ciphertext, past the counter that starts its payload.
+const LOG_BYTE: i64 = LOG_HEADER_SIZE + 20
+
+[[test_helper]]
+fn flip_log(l: @&Logged, i: i64)
+    flip_log_at(l, i, LOG_BYTE)
+
+[[test_helper]]
+fn flip_log_at(l: @&Logged, i: i64, offset: i64)
+    for c in 0..l.map.copies(l.blocks[i])
+        damage_copy(l.v.groups().device().all(), @l.map, c, l.blocks[i], offset)
+
+[[test_helper]]
+fn log_damaged<T>(r: Result<T, VolumeError>)
+    match r
+        Ok(_) =>
+            assert false, "a sync that returned is not dropped in silence"
+        Err(why) =>
+            match why
+                VolumeError.LogDamaged => pass
+                _ =>
+                    assert false, "LogDamaged"
+
+[[test_helper]]
+fn is_missing(v: @&SealedVol, path: StrView)
+    match v.stat(path)
+        Ok(_) =>
+            assert false, "the file is not there"
+        Err(why) =>
+            match why
+                VolumeError.NotFound => pass
+                _ =>
+                    assert false, "NotFound"
+
+[[test]]
+fn test_tamper_users_log_byte_refuses_the_load_by_name() -> i32
+    for i in 0..2
+        var l: Logged = synced_log(LogKey.User)
+        flip_log(@&l, i)
+        var v: SealedVol = logged_on(crashed_sealed(l.v, 3))
+        log_damaged<()>(v.load_key(user_key(), salt_of(103)))
+        assert v.read("/one").is_err(), "the volume serves nothing after the refusal"
+    0
+
+[[test]]
+fn test_tamper_machine_log_byte_refuses_the_open_by_name() -> i32
+    var l: Logged = synced_log(LogKey.Machine)
+    flip_log(@&l, 1)
+    var g: Pool = crashed_sealed(l.v, 3)
+    let id: [16]u8 = g.device().pool_id()
+    log_damaged<SealedVol>(volume_open_logged(g, NOW, id))
+    0
+
+# The top byte of a block's `next` sends the walk 2^56 blocks away: past
+# every device, where nothing is read. The blocks after it are out of
+# reach, so the damage is reported and not refused.
+[[test]]
+fn test_tamper_a_log_next_past_every_device_is_reported() -> i32
+    var l: Logged = synced_log(LogKey.Machine)
+    flip_log_at(@&l, 1, LOG_NEXT_OFF + 7)
+    let damaged: Laddr = l.blocks[1]
+    var v: SealedVol = logged_on(crashed_sealed(l.v, 3))
+    same(@read_path(@&v, "/one"), @bytes_of(100, 0))
+    is_missing(@&v, "/two")
+    match v.torn_log()
+        Some(at) =>
+            assert at.block == damaged.block, "the damaged block"
+        None =>
+            assert false, "a dropped log block is reported"
+    0
+
+# The mount keeps the key a later block of the damaged log is sealed under:
+# a load that took its index again could not tell what the damage lost.
+[[test]]
+fn test_tamper_a_damaged_log_keeps_the_key_its_later_blocks_name() -> i32
+    var l: Logged = synced_log(LogKey.User)
+    flip_log(@&l, 0)
+    var g: Pool = crashed_sealed(l.v, 3)
+    let named: Vec<u32> = g.device().named_keys()
+    var kept: bool = false
+    for i in 0..named.len()
+        if named[i] == DATASET_INDEX_BIT
+            kept = true
+    assert kept, "the dataset's first load is still named"
+    0
+
+# An edit of a locked dataset commits a group, which would put the log's
+# operations behind it: one that keeps damage waiting is refused as well.
+[[test]]
+fn test_tamper_a_locked_dataset_with_a_damaged_log_takes_no_edit() -> i32
+    var l: Logged = synced_log(LogKey.User)
+    flip_log(@&l, 0)
+    var v: SealedVol = logged_on(crashed_sealed(l.v, 3))
+    match v.share_change(ShareEdit.new())
+        Ok(_) =>
+            assert false, "the edit is refused"
+        Err(why) =>
+            match why
+                VolumeError.ReplayDue => pass
+                _ =>
+                    assert false, "ReplayDue"
+    0
+
+# The refusal costs no committed file: opened read-only, without its log,
+# the dataset reads as its last commit left it.
+[[test]]
+fn test_tamper_a_dataset_with_a_damaged_log_still_reads_its_last_commit() -> i32
+    var l: Logged = synced_log(LogKey.User)
+    flip_log(@&l, 0)
+    var g: Pool = crashed_sealed(l.v, 3)
+    g.refuse_writes()
+    var v: SealedVol = match Volume.open(g, NOW)
+        Ok(opened) => opened
+        Err(_) =>
+            assert false, "the volume opens without its log"
+            unreachable("asserted")
+    vol_ok(v.load_key(user_key(), salt_of(103)))
+    same(@read_path(@&v, "/kept"), @bytes_of(100, 8))
+    is_missing(@&v, "/one")
+    0
+
+# A rollback commits a group past every record the damaged log holds, so
+# the log has nothing left to lose and the pool writes again.
+[[test]]
+fn test_tamper_a_rollback_clears_a_damaged_log() -> i32
+    var l: Logged = synced_log(LogKey.Machine)
+    flip_log(@&l, 0)
+    var g: Pool = crashed_sealed(l.v, 3)
+    let newest: u64 = g.device().newest().txg
+    let key: MachineKey = machine_key()
+    match pool_rollback_sealed<SimLabels>(g.close().close(), newest - 1, @key, salt_of(4))
+        Ok(back) =>
+            var v: SealedVol = logged_on(back)
+            same(@read_path(@&v, "/first"), @bytes_of(50, 7))
+            is_missing(@&v, "/kept")
+            write_file(@&v, "/new", @bytes_of(80, 9))
+            vol_commit(@&v)
+            let devs: Vec<SimLabels> = v.into_groups().close().close()
+            let found: Vec<Finding> = sealed_findings(span_from_vec<SimLabels>(@devs))
+            assert found.len() == 0, "clean after the rollback"
+        Err(why) =>
+            eprintln("rollback: {why.message().as_view()}")
+            assert false, "the rollback commits"
+    0
+
+# The last batch may be a write the power cut tore: it is dropped, and the
+# volume says so.
+[[test]]
+fn test_tamper_last_log_block_is_reported_and_never_replayed_forged() -> i32
+    var users: Logged = synced_log(LogKey.User)
+    flip_log(@&users, 2)
+    let users_last: Laddr = users.blocks[2]
+    var loaded: SealedVol = logged_in(users.v.into_groups().close().close(), 3)
+    keeps_all_but_the_last(@&loaded, users_last)
+    var machine: Logged = synced_log(LogKey.Machine)
+    flip_log(@&machine, 2)
+    let machine_last: Laddr = machine.blocks[2]
+    var opened: SealedVol = logged_on(crashed_sealed(machine.v, 3))
+    keeps_all_but_the_last(@&opened, machine_last)
+    0
+
+# `v` holds the first two syncs of SYNCED and reports the block at `last`,
+# the third's, as dropped.
+[[test_helper]]
+fn keeps_all_but_the_last(v: @&SealedVol, last: Laddr)
+    same(@read_path(v, "/one"), @bytes_of(100, 0))
+    same(@read_path(v, "/two"), @bytes_of(100, 1))
+    is_missing(v, "/three")
+    match v.torn_log()
+        Some(at) =>
+            assert at.block == last.block, "the block that was dropped"
+        None =>
+            assert false, "a dropped log block is reported"
+
+# The hash of a log block is no secret: a writer without the key can make a
+# flipped block hash right again, and then the tag refuses it.
+[[test]]
+fn test_tamper_log_byte_hashed_again_is_refused_by_its_tag() -> i32
+    var l: Logged = synced_log(LogKey.User)
+    let at: Laddr = l.blocks[2]
+    var block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    let bytes: [u8] = block[0..BLOCK_SIZE]
+    assert l.v.groups().device().read_copy(0, at, bytes).is_ok(), "the last block reads"
+    bytes[LOG_BYTE] = bytes[LOG_BYTE] ^ 1
+    bytes[LOG_HASH_OFF..LOG_HASH_OFF + HASH_LEN].zero()
+    var digest: [32]u8 = [0; 32]
+    assert hash_256(HASH_ALG_DEFAULT, bytes, @digest).is_ok(), "hashed again"
+    for i in 0..HASH_LEN
+        bytes[LOG_HASH_OFF + i] = digest[i]
+    assert l.v.groups().device().write_blocks(at, bytes).is_ok(), "the forged block is written"
+    var v: SealedVol = logged_on(unlocked(l.v.into_groups().close().close(), 3))
+    log_damaged<()>(v.load_key(user_key(), salt_of(103)))
+    0

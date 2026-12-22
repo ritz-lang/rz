@@ -227,24 +227,106 @@ fn test_zil_a_batch_cut_short_is_not_replayed() -> i32
     checks_clean(back.device().all())
     0
 
-[[test]]
-fn test_zil_a_block_rotted_in_every_copy_ends_the_chain() -> i32
+# Flip a payload byte of the log block at `at` in every copy.
+[[test_helper]]
+fn rot_log_block(g: @&Pool, at: Laddr)
+    let map: ChunkMap = g.device().chunk_map()
+    for c in 0..map.copies(at)
+        damage_copy(g.device().all(), @map, c, at, 200)
+
+# A pool whose log holds three batches of a sync each, files 2, 3 and 4,
+# and where each batch's block is.
+struct ThreeSyncs
+    pool: Pool
+    blocks: [3]Laddr
+
+[[test_helper]]
+fn three_syncs() -> ThreeSyncs
     var g: Pool = anchored(1)
     var log: IntentLog = replayed(@&g, 0)
+    var blocks: [3]Laddr = [Laddr { block: 0 }; 3]
+    for i in 0..3
+        blocks[i] = log.at.at
+        ran(@&log, @&g, new_file(i as u64 + 2, i + 1))
+        synced(@&log, @&g)
+    ThreeSyncs { pool: g, blocks: blocks }
+
+# The block the replay of the pool `g`'s log names as damaged.
+[[test_helper]]
+fn broken_at(g: @&Pool) -> Laddr
+    let h: SipNames = names()
+    let id: [16]u8 = g.device().pool_id()
+    match log_replay(g, @h, id)
+        Ok(_) =>
+            assert false, "a sync that returned is not dropped in silence"
+        Err(why) =>
+            match why
+                LogError.Broken(at) => return at
+                _ =>
+                    assert false, "Broken"
+    unreachable("asserted")
+
+[[test]]
+fn test_zil_a_rotted_block_with_a_later_sync_after_it_is_refused_and_named() -> i32
+    for damaged in 0..2
+        var set: ThreeSyncs = three_syncs()
+        rot_log_block(@&set.pool, set.blocks[damaged])
+        var back: Pool = crashed(set.pool)
+        assert broken_at(@&back).block == set.blocks[damaged].block, "the damaged block"
+        assert not has(@&back, 2), "nothing is applied, not even the sync before the damage"
+    0
+
+# The block after the damage starts with records of the mounted group and
+# goes on into the next: those are what a replay that stopped short would
+# lose.
+[[test]]
+fn test_zil_damage_before_a_block_of_two_groups_is_refused() -> i32
+    var g: Pool = anchored(1)
+    var log: IntentLog = replayed(@&g, 0)
+    let damaged: Laddr = log.at.at
     ran(@&log, @&g, new_file(2, 1))
     synced(@&log, @&g)
-    let second: Laddr = log.at.at
     ran(@&log, @&g, new_file(3, 2))
-    synced(@&log, @&g)
+    assert g.quiesce().is_ok(), "the first group closes"
     ran(@&log, @&g, new_file(4, 3))
     synced(@&log, @&g)
-    let map: ChunkMap = g.device().chunk_map()
-    for c in 0..map.copies(second)
-        damage_copy(g.device().all(), @map, c, second, 200)
+    assert g.sync().is_ok(), "the first group commits"
+    rot_log_block(@&g, damaged)
     var back: Pool = crashed(g)
-    replayed(@&back, 1)
-    assert has(@&back, 2), "the block before the rot"
-    assert not has(@&back, 3) and not has(@&back, 4), "nothing past it"
+    assert has(@&back, 3) and not has(@&back, 4), "the mounted group is the first"
+    assert broken_at(@&back).block == damaged.block, "the damaged block"
+    0
+
+[[test]]
+fn test_zil_two_rotted_blocks_in_a_row_are_refused_at_the_first() -> i32
+    var set: ThreeSyncs = three_syncs()
+    rot_log_block(@&set.pool, set.blocks[0])
+    rot_log_block(@&set.pool, set.blocks[1])
+    var back: Pool = crashed(set.pool)
+    assert broken_at(@&back).block == set.blocks[0].block, "the first damaged block"
+    0
+
+# The last batch's block may be a write the power cut tore, so its loss is
+# reported beside the replay of what came before it, not as an error.
+[[test]]
+fn test_zil_a_rotted_last_block_replays_what_came_before_and_is_reported() -> i32
+    var set: ThreeSyncs = three_syncs()
+    rot_log_block(@&set.pool, set.blocks[2])
+    var back: Pool = crashed(set.pool)
+    let h: SipNames = names()
+    let id: [16]u8 = back.device().pool_id()
+    match log_replay(@&back, @h, id)
+        Ok(r) =>
+            assert r.applied == 2, "the syncs before it"
+            match r.torn
+                Some(at) =>
+                    assert at.block == set.blocks[2].block, "the block that did not verify"
+                None =>
+                    assert false, "the dropped block is reported"
+        Err(_) =>
+            assert false, "a torn last write does not stop a mount"
+    assert has(@&back, 2) and has(@&back, 3), "the files before it"
+    assert not has(@&back, 4), "nothing of the block that did not verify"
     0
 
 [[test]]

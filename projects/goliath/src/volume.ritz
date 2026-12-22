@@ -59,6 +59,7 @@ import goliath.file_records { FileError }
 import goliath.pool_key { KeyError, RecordKeys }
 import goliath.inode { Inode, InodeKind, INLINE_MAX, inode_decode, inode_key_decode }
 import goliath.names { NameError, SipNames }
+import goliath.ref { Laddr }
 import goliath.record { RecordSize, KIND_EXTENT, link_key }
 import goliath.tree { NodeStore, Item, StoreError }
 import goliath.txg { Groups, Committed, Space, RootSink, RecordStore, TxgError }
@@ -122,6 +123,7 @@ pub enum VolumeError
     KeyLoaded               # the dataset's key is already loaded
     Forged                  # the key is right, and the dataset record is not what it last wrote
     Keys(KeyError)          # the dataset's record keys could not be made
+    LogDamaged              # the intent log lost a synced change, or holds one no key holder wrote
     ReplayDue               # a locked dataset's log holds operations: only a load may change it
     NotAShareItem           # the key is not one of the items share.ritz keeps
 
@@ -154,6 +156,7 @@ impl VolumeError
             VolumeError.KeyLoaded => "the dataset's key is already loaded"
             VolumeError.Forged => "the dataset record does not carry its key's MAC"
             VolumeError.Keys(_) => "the dataset's record keys could not be made"
+            VolumeError.LogDamaged => "the intent log is damaged: a synced change is lost"
             VolumeError.ReplayDue => "the locked dataset's intent log waits for its key"
             VolumeError.NotAShareItem => "the item is not a share item"
 
@@ -266,8 +269,10 @@ fn log_error(why: LogError) -> VolumeError
         LogError.Key(k) =>
             match k
                 KeyError.Locked => VolumeError.Locked
+                KeyError.Refused => VolumeError.LogDamaged
                 _ => VolumeError.Io
-        LogError.Plain => VolumeError.Io
+        LogError.Plain => VolumeError.LogDamaged
+        LogError.Broken(_) => VolumeError.LogDamaged
         LogError.Failed => VolumeError.Io
 
 # True when `why` refuses a file until a truncate's drop finishes.
@@ -404,6 +409,7 @@ pub struct Volume<D, A>
     pool_id: [16]u8
     key: KeyState
     replay_due: bool            # the log waits for the key
+    torn_log: Option<Laddr>     # the last log block, when its replay dropped it as torn
     loads: Vec<u32>             # the key indices this volume's loads added to the record
 
 # Where a pass that writes every record again (share.ritz) has got to: its
@@ -488,6 +494,8 @@ enum KeyState
 # The volume over `g`, the pool's open groups, its intent log replayed first:
 # the operations the log holds past the newest state are applied and
 # committed. Every change after runs through the log. `pool_id` is the pool's.
+# LogDamaged when the log lost a synced operation: the pool still opens
+# read-only at its last commit (`Groups.refuse_writes`, then `Volume.open`).
 # A pool that seals its records seals its log records too.
 pub fn volume_open_logged<D: NodeStore + RootSink + RecordStore + CopySource, A: Space>(
     g: Groups<D, A>,
@@ -505,7 +513,10 @@ pub fn volume_open_logged<D: NodeStore + RootSink + RecordStore + CopySource, A:
         None => pass
     let names: SipNames = names_key()
     let replay: LogReplay = via_log<LogReplay>(log_replay(@&groups, @names, pool_id))?
-    Volume.assemble(groups, now, replay.log, true, replay.applied, pool_id)
+    let torn: Option<Laddr> = replay.torn
+    var v: Volume<D, A> = Volume.assemble(groups, now, replay.log, true, replay.applied, pool_id)?
+    v.torn_log = torn
+    Ok(v)
 
 # The record of `g`'s dataset, if it has a key.
 fn stored_record<D: NodeStore + RootSink, A: Space>(
@@ -566,6 +577,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
             pool_id: pool_id,
             key: KeyState.Plain,
             replay_due: false,
+            torn_log: None,
             loads: vec_new<u32>(),
         }
 
@@ -661,6 +673,12 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     # The operations the log replayed when the volume opened.
     pub fn replayed(self: @Volume<D, A>) -> i64
         self.replayed
+
+    # The last block of the log the volume replayed, when it did not verify
+    # and was dropped: a write a power cut tore, which no sync returned for,
+    # or one the device damaged since. The two look the same.
+    pub fn torn_log(self: @Volume<D, A>) -> Option<Laddr>
+        self.torn_log
 
     # The groups, for the pool's commit control and state.
     pub fn groups(self: @&Volume<D, A>) -> @&Groups<D, A>
@@ -885,6 +903,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
             match log_replay(@&self.g, @self.names, self.pool_id)
                 Ok(replay) =>
                     self.log = replay.log
+                    self.torn_log = replay.torn
                     self.replayed = replay.applied
                     self.replay_due = false
                 Err(why) =>
@@ -1539,4 +1558,4 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
             Ok(h) => h
             Err(_) => return Err(VolumeError.Io)
         let walk: LogWalk = log_walk<D>(self.g.device(), @self.pool_id, @head)
-        Ok(walk.blocks.len() > 0)
+        Ok(walk.holds_blocks())

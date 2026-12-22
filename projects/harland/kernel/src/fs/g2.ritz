@@ -190,23 +190,45 @@ fn open_pool(disk: KernelDisk) -> Result<Mounted<PoolDisk>, G2Error>
 # The volume on the pool `disk` holds. A pool whose newest state is damaged
 # mounts at the one before it, read-only, and the reason is logged: every
 # change is refused with VolumeError.ReadOnly (Errno.RoFs at /var) until
-# `goliath2 rollback`.
-fn volume_of(disk: KernelDisk, now: i64) -> Result<KernelVolume, G2Error>
-    var mounted: Mounted<PoolDisk> = open_pool(disk)?
+# `goliath2 rollback`. So does one whose intent log lost a synced change,
+# at its newest state.
+fn volume_of(dev: *BlockDevice, now: i64) -> Result<KernelVolume, G2Error>
+    var mounted: Mounted<PoolDisk> = open_pool(KernelDisk.new(dev))?
     let reason: String = mounted.mode.message()
     match mounted.mode
         MountMode.ReadOnly(_) => read_only_volume(mounted.groups, reason.as_view(), now)
         MountMode.ReadWrite =>
             let pool_id: [16]u8 = mounted.groups.device().pool_id()
             match volume_open_logged(mounted.groups, now, pool_id)
-                Ok(opened) => Ok(KernelVolume { v: opened, read_only: false })
-                Err(_) => Err(G2Error.Damaged)
+                Ok(opened) =>
+                    log_torn_write(@opened)
+                    Ok(KernelVolume { v: opened, read_only: false })
+                Err(why) =>
+                    match why
+                        VolumeError.LogDamaged => unreplayed_volume(dev, why.phrase(), now)
+                        _ => Err(G2Error.Damaged)
+
+# The pool on `dev` read-only at its last commit, its damaged log left as it
+# is on the disk.
+fn unreplayed_volume(dev: *BlockDevice, why: StrView, now: i64) -> Result<KernelVolume, G2Error>
+    var mounted: Mounted<PoolDisk> = open_pool(KernelDisk.new(dev))?
+    mounted.groups.refuse_writes()
+    read_only_volume(mounted.groups, why, now)
+
+# Say when a replay dropped the log's last block.
+fn log_torn_write(v: @Volume<PoolDevices<PoolDisk>, PoolSpace>)
+    match v.torn_log()
+        Some(at) =>
+            klog("[g2] intent log: dropped its last block, torn or damaged, at ")
+            klog_dec(at.block)
+            klog("\n")
+        None => pass
 
 # The pool on `dev`, opened at its newest state with its log replayed over
 # it. NoPool when no label of the disk verifies, which is what a blank disk
 # and a Goliath 1 image look like.
 pub fn g2_open(dev: *BlockDevice, now: i64) -> Result<KernelVolume, G2Error>
-    volume_of(KernelDisk.new(dev), now)
+    volume_of(dev, now)
 
 # A new, empty pool on all of `dev`, replacing whatever it held, opened.
 pub fn g2_format(dev: *BlockDevice, now: i64) -> Result<KernelVolume, G2Error>
@@ -224,7 +246,7 @@ pub fn g2_format(dev: *BlockDevice, now: i64) -> Result<KernelVolume, G2Error>
                 PoolError.TooSmall(_) => return Err(G2Error.TooSmall)
                 PoolError.Io(_) => return Err(G2Error.Io)
                 _ => return Err(G2Error.Damaged)
-    volume_of(KernelDisk.new(dev), now)
+    volume_of(dev, now)
 
 # The id of the pool on `dev`: the first of its labels that verifies. None
 # when none does: a blank disk, an ESP, an initramfs image.
