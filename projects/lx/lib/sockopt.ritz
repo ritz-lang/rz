@@ -1,5 +1,6 @@
 # sockopt: the socket options a guest socket keeps, as getsockopt reads
-# them back. The on/off options and the two timeouts are kept; any other
+# them back. The on/off options, the two timeouts and the two buffer sizes
+# are kept, though netd sizes the real buffers; any other
 # option is taken and reads as 0, the value of most options a program
 # sets and never reads.
 import ritzlib.endian { endian_read_u32_le, endian_read_u64_le }
@@ -22,6 +23,14 @@ pub const SO_REUSEPORT: u64 = 15
 pub const SO_RCVTIMEO: u64 = 20
 pub const SO_SNDTIMEO: u64 = 21
 pub const TCP_NODELAY: u64 = 1
+
+# A socket's buffer size until it is set, and the most a program may ask for
+# (Linux's rmem_default and rmem_max).
+const BUF_DEFAULT: i64 = 212992
+const BUF_MAX: i64 = 212992
+# The smallest sizes kept (SOCK_MIN_SNDBUF, SOCK_MIN_RCVBUF).
+const SEND_BUF_MIN: i64 = 4608
+const RECV_BUF_MIN: i64 = 2304
 
 const INT_BYTES: i64 = 4
 const TIMEVAL_BYTES: i64 = 16
@@ -51,6 +60,8 @@ pub struct SockOpts
     flags: u64              # one bit per on/off option, by flag_bit
     recv_ns: u64            # SO_RCVTIMEO; 0 waits forever
     send_ns: u64            # SO_SNDTIMEO
+    recv_buf: i64           # SO_RCVBUF as it reads back; 0 is BUF_DEFAULT
+    send_buf: i64           # SO_SNDBUF
 
 # The bit of an on/off option, or None for any other option.
 fn flag_bit(level: u64, name: u64) -> Option<u64>
@@ -80,10 +91,20 @@ fn timeval_ns(raw: [u8]) -> Result<u64, OptError>
     let whole: u64 = if sec > TIMEOUT_MAX_SEC then TIMEOUT_MAX_SEC else sec
     Ok(whole * USEC_PER_SEC * NS_PER_USEC + usec * NS_PER_USEC)
 
+# What a buffer size of `asked` reads back as: twice that, room for the
+# kernel's own bookkeeping, within the limits.
+fn kept_buf(asked: u32, least: i64) -> i64
+    let want: i64 = asked as i64
+    let twice: i64 = 2 * (if want > BUF_MAX then BUF_MAX else want)
+    if twice < least then least else twice
+
+fn buf_or_default(kept: i64) -> i64
+    if kept == 0 then BUF_DEFAULT else kept
+
 impl SockOpts
     # A new socket's options: every flag off, no timeouts.
     pub fn none() -> SockOpts
-        SockOpts { flags: 0, recv_ns: 0, send_ns: 0 }
+        SockOpts { flags: 0, recv_ns: 0, send_ns: 0, recv_buf: 0, send_buf: 0 }
 
     # Take setsockopt's `raw` value for option `name` at `level`.
     pub fn set(self: @&SockOpts, level: u64, name: u64, raw: [u8]) -> Result<(), OptError>
@@ -93,6 +114,15 @@ impl SockOpts
                 self.recv_ns = ns
             else
                 self.send_ns = ns
+            return Ok(())
+        if level == SOL_SOCKET and (name == SO_RCVBUF or name == SO_SNDBUF)
+            if raw.len < INT_BYTES
+                return Err(OptError.Short)
+            let asked: u32 = endian_read_u32_le(raw, 0)
+            if name == SO_RCVBUF
+                self.recv_buf = kept_buf(asked, RECV_BUF_MIN)
+            else
+                self.send_buf = kept_buf(asked, SEND_BUF_MIN)
             return Ok(())
         match flag_bit(level, name)
             Some(bit) =>
@@ -111,10 +141,27 @@ impl SockOpts
             return OptValue.Time(self.recv_ns)
         if level == SOL_SOCKET and name == SO_SNDTIMEO
             return OptValue.Time(self.send_ns)
+        if level == SOL_SOCKET and name == SO_RCVBUF
+            return OptValue.Int(buf_or_default(self.recv_buf))
+        if level == SOL_SOCKET and name == SO_SNDBUF
+            return OptValue.Int(buf_or_default(self.send_buf))
         match flag_bit(level, name)
             Some(bit) => OptValue.Int(if (self.flags & bit) != 0 then 1 else 0)
             None => OptValue.Int(0)
 
+    # True when a bind may share its port with another socket that asks to.
+    pub fn shares_port(self: @SockOpts) -> bool
+        match flag_bit(SOL_SOCKET, SO_REUSEADDR)
+            Some(addr) =>
+                match flag_bit(SOL_SOCKET, SO_REUSEPORT)
+                    Some(port) => (self.flags & (addr | port)) != 0
+                    None => false
+            None => false
+
     # How long a blocking receive waits, or None to wait until data comes.
     pub fn recv_timeout(self: @SockOpts) -> Option<u64>
         if self.recv_ns == 0 then None else Some(self.recv_ns)
+
+    # How long a blocking send waits for room, or None to wait until there is.
+    pub fn send_timeout(self: @SockOpts) -> Option<u64>
+        if self.send_ns == 0 then None else Some(self.send_ns)

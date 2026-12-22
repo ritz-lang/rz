@@ -11,7 +11,7 @@ import libvm.hyring {
     WAIT_FOREVER, ring_submit, slot_load,
 }
 import libvm.machine { KERNEL_GPA, RING_COUNT, RING_GPA, RING_STRIDE }
-import libvm.serve { ExitHandler, InputWait, RingPass, Served, service_ring }
+import libvm.serve { ExitHandler, InputWait, RingPass, Served, service_ring, wait_after }
 import libvm.window { GuestMemory }
 
 import test.support.guest_window { fresh_window }
@@ -19,21 +19,34 @@ import test.support.guest_window { fresh_window }
 const OP_ANSWER: u64 = OP_PERSONALITY
 const OP_RELEASE: u64 = OP_PERSONALITY + 1
 const OP_STRANGE: u64 = OP_PERSONALITY + 2
+const OP_LATER: u64 = OP_PERSONALITY + 3
 const BUFFER: u64 = KERNEL_GPA
 
-# A personality that knows two operations, and what it was asked.
+# A personality that knows three operations, and what it was asked.
 struct FakeHandler
     calls: i64
     last_fd: u64
+    ready: bool             # OP_LATER has its answer
+    comes: bool             # a wait brings it
+    waits: i64
 
 impl ExitHandler for FakeHandler
-    fn serve(self: @&FakeHandler, memory: @GuestMemory, slot: @HySlot) -> Served
+    fn serve(self: @&FakeHandler, memory: @GuestMemory, index: i64, slot: @HySlot) -> Served
         self.calls += 1
         self.last_fd = slot.fd
         match slot.op
             OP_ANSWER => Served.Answered(slot.len as i64 + 1)
             OP_RELEASE => Served.Unawaited
+            OP_LATER => if self.ready then Served.Answered(index) else Served.Pending
             _ => Served.Unknown
+
+    fn wait(self: @&FakeHandler, ms: i64) -> bool
+        self.waits += 1
+        self.ready = self.comes
+        self.comes
+
+fn fresh_handler() -> FakeHandler
+    FakeHandler { calls: 0, last_fd: 0, ready: false, comes: false, waits: 0 }
 
 fn ring_of(memory: @GuestMemory) -> Span<u8>
     memory.window.fixed(RING_GPA, RING_COUNT * (RING_STRIDE as i64))
@@ -70,8 +83,8 @@ fn fresh_pipe() -> Pipe
 [[test]]
 fn test_an_empty_ring_does_nothing() -> i32
     let memory: GuestMemory = guest_memory()
-    var handler = FakeHandler { calls: 0, last_fd: 0 }
-    let done: RingPass = service_ring(@memory, @&handler, InputWait.Slice)
+    var handler = fresh_handler()
+    let done: RingPass = service_ring(@memory, @&handler, InputWait.Slice, true)
     assert not done.served and not done.waiting, "nothing posted"
     assert handler.calls == 0, "nobody asked"
     0
@@ -79,10 +92,10 @@ fn test_an_empty_ring_does_nothing() -> i32
 [[test]]
 fn test_a_personality_request_gets_the_handlers_result() -> i32
     let memory: GuestMemory = guest_memory()
-    var handler = FakeHandler { calls: 0, last_fd: 0 }
+    var handler = fresh_handler()
     let answer: i64 = post(@memory, OP_ANSWER, 7, 0, 41)
     let release: i64 = post(@memory, OP_RELEASE, 9, 0, 5)
-    let done: RingPass = service_ring(@memory, @&handler, InputWait.Slice)
+    let done: RingPass = service_ring(@memory, @&handler, InputWait.Slice, true)
     assert done.served and not done.waiting, "both completed"
     assert handler.calls == 2, "one call each"
     assert handler.last_fd == 9, "in the order of their slots"
@@ -96,9 +109,9 @@ fn test_a_personality_request_gets_the_handlers_result() -> i32
 [[test]]
 fn test_a_request_nobody_knows_stays_posted() -> i32
     let memory: GuestMemory = guest_memory()
-    var handler = FakeHandler { calls: 0, last_fd: 0 }
+    var handler = fresh_handler()
     let at: i64 = post(@memory, OP_STRANGE, 0, 0, 0)
-    let done: RingPass = service_ring(@memory, @&handler, InputWait.Slice)
+    let done: RingPass = service_ring(@memory, @&handler, InputWait.Slice, true)
     assert not done.served and not done.waiting, "no progress"
     assert slot_of(@memory, at).state == STATE_SUBMITTED, "still there"
     0
@@ -106,23 +119,23 @@ fn test_a_request_nobody_knows_stays_posted() -> i32
 [[test]]
 fn test_a_read_lands_in_guest_memory() -> i32
     let memory: GuestMemory = guest_memory()
-    var handler = FakeHandler { calls: 0, last_fd: 0 }
+    var handler = fresh_handler()
     var p: Pipe = fresh_pipe()
     defer p.read.close()
     assert p.write.write_all("hello").is_ok(), "input"
     p.write.close()
     let short: i64 = post(@memory, OP_READ, p.read.raw(), BUFFER, 3)
-    assert service_ring(@memory, @&handler, InputWait.Block).served, "input is there"
+    assert service_ring(@memory, @&handler, InputWait.Block, true).served, "input is there"
     assert slot_of(@memory, short).result == 3, "no more than it asked for"
     assert memory.window.fixed(BUFFER, 3)[2] == 'l', "the bytes"
     let outside: i64 = post(@memory, OP_READ, p.read.raw(), 0, 1)
-    assert service_ring(@memory, @&handler, InputWait.Block).served, "refused is served"
+    assert service_ring(@memory, @&handler, InputWait.Block, true).served, "refused is served"
     assert slot_of(@memory, outside).result == -(Errno.Fault.code() as i64), "not guest memory"
     let rest: i64 = post(@memory, OP_READ, p.read.raw(), BUFFER, 4096)
-    assert service_ring(@memory, @&handler, InputWait.Block).served, "the last byte"
+    assert service_ring(@memory, @&handler, InputWait.Block, true).served, "the last byte"
     assert slot_of(@memory, rest).result == 1, "what there is"
     let end: i64 = post(@memory, OP_READ, p.read.raw(), BUFFER, 8)
-    assert service_ring(@memory, @&handler, InputWait.Block).served, "the writer is gone"
+    assert service_ring(@memory, @&handler, InputWait.Block, true).served, "the writer is gone"
     assert slot_of(@memory, end).result == 0, "end of input"
     assert handler.calls == 0, "a read is libvm's own"
     0
@@ -130,10 +143,10 @@ fn test_a_read_lands_in_guest_memory() -> i32
 [[test]]
 fn test_a_read_with_no_descriptor_or_no_room_ends_at_once() -> i32
     let memory: GuestMemory = guest_memory()
-    var handler = FakeHandler { calls: 0, last_fd: 0 }
+    var handler = fresh_handler()
     let bad: i64 = post(@memory, OP_READ, -1, BUFFER, 8)
     let none: i64 = post(@memory, OP_READ, -1, BUFFER, 0)
-    assert service_ring(@memory, @&handler, InputWait.Block).served, "both end"
+    assert service_ring(@memory, @&handler, InputWait.Block, true).served, "both end"
     assert slot_of(@memory, bad).result == -(Errno.BadF.code() as i64), "the host's errno"
     assert slot_of(@memory, none).result == 0, "a read of nothing touches no descriptor"
     0
@@ -141,13 +154,13 @@ fn test_a_read_with_no_descriptor_or_no_room_ends_at_once() -> i32
 [[test]]
 fn test_a_slice_with_no_input_leaves_reads_and_waits_posted() -> i32
     let memory: GuestMemory = guest_memory()
-    var handler = FakeHandler { calls: 0, last_fd: 0 }
+    var handler = fresh_handler()
     var p: Pipe = fresh_pipe()
     defer p.read.close()
     defer p.write.close()
     let read: i64 = post(@memory, OP_READ, p.read.raw(), BUFFER, 8)
     let wait: i64 = post(@memory, OP_WAIT, p.read.raw(), 0, WAIT_FOREVER)
-    let done: RingPass = service_ring(@memory, @&handler, InputWait.Slice)
+    let done: RingPass = service_ring(@memory, @&handler, InputWait.Slice, true)
     assert done.waiting and not done.served, "waiting is not progress"
     assert slot_of(@memory, read).state == STATE_SUBMITTED, "the read is still posted"
     assert slot_of(@memory, wait).state == STATE_SUBMITTED, "and the wait"
@@ -156,31 +169,103 @@ fn test_a_slice_with_no_input_leaves_reads_and_waits_posted() -> i32
 [[test]]
 fn test_a_wait_ends_with_input_or_its_limit_and_reads_nothing() -> i32
     let memory: GuestMemory = guest_memory()
-    var handler = FakeHandler { calls: 0, last_fd: 0 }
+    var handler = fresh_handler()
     var p: Pipe = fresh_pipe()
     defer p.read.close()
     defer p.write.close()
     let limited: i64 = post(@memory, OP_WAIT, p.read.raw(), 0, 1)
-    assert service_ring(@memory, @&handler, InputWait.Slice).served, "a millisecond passed"
+    assert service_ring(@memory, @&handler, InputWait.Slice, true).served, "a millisecond passed"
     assert slot_of(@memory, limited).state == STATE_DONE, "with no input"
     assert p.write.write_all("k").is_ok(), "a key"
     let forever: i64 = post(@memory, OP_WAIT, p.read.raw(), 0, WAIT_FOREVER)
     let read: i64 = post(@memory, OP_READ, p.read.raw(), BUFFER, 8)
-    assert service_ring(@memory, @&handler, InputWait.Slice).served, "input ends it"
+    assert service_ring(@memory, @&handler, InputWait.Slice, true).served, "input ends it"
     assert slot_of(@memory, forever).state == STATE_DONE, "the wait"
     assert slot_of(@memory, read).result == 1, "the key was left for the read"
     0
 
+# Left posted, the wait would outlive the answer beside it, and the host's
+# next pass would sit on it past the guest's timers.
 [[test]]
-fn test_an_answer_puts_off_waits_but_not_an_unawaited_request() -> i32
+fn test_an_answer_cuts_a_wait_short_but_leaves_a_read_posted() -> i32
     let memory: GuestMemory = guest_memory()
-    var handler = FakeHandler { calls: 0, last_fd: 0 }
-    let wait: i64 = post(@memory, OP_WAIT, -1, 0, WAIT_FOREVER)
+    var handler = fresh_handler()
+    var p: Pipe = fresh_pipe()
+    defer p.read.close()
+    defer p.write.close()
+    let wait: i64 = post(@memory, OP_WAIT, p.read.raw(), 0, WAIT_FOREVER)
+    let read: i64 = post(@memory, OP_READ, p.read.raw(), BUFFER, 8)
     post(@memory, OP_ANSWER, 0, 0, 0)
-    let first: RingPass = service_ring(@memory, @&handler, InputWait.Block)
-    assert first.served and not first.waiting, "the answer alone"
-    assert slot_of(@memory, wait).state == STATE_SUBMITTED, "a task waits for the answer first"
+    let first: RingPass = service_ring(@memory, @&handler, InputWait.Slice, true)
+    assert first.served and first.waiting, "the answer; the read waits on"
+    assert slot_of(@memory, wait).state == STATE_DONE, "the guest polls again"
+    assert slot_of(@memory, read).state == STATE_SUBMITTED, "no input for the read"
+    0
+
+[[test]]
+fn test_an_unawaited_request_does_not_cut_a_wait_short() -> i32
+    let memory: GuestMemory = guest_memory()
+    var handler = fresh_handler()
+    var p: Pipe = fresh_pipe()
+    defer p.read.close()
+    defer p.write.close()
+    let wait: i64 = post(@memory, OP_WAIT, p.read.raw(), 0, WAIT_FOREVER)
     post(@memory, OP_RELEASE, 0, 0, 0)
-    assert service_ring(@memory, @&handler, InputWait.Block).served, "the next pass"
-    assert slot_of(@memory, wait).state == STATE_DONE, "nobody waits for a release"
+    let done: RingPass = service_ring(@memory, @&handler, InputWait.Slice, true)
+    assert done.served and done.waiting, "nobody has an answer to run with"
+    assert slot_of(@memory, wait).state == STATE_SUBMITTED, "no input yet"
+    0
+
+[[test]]
+fn test_a_busy_guest_never_waits_for_input() -> i32
+    let memory: GuestMemory = guest_memory()
+    var handler = fresh_handler()
+    var p: Pipe = fresh_pipe()
+    defer p.read.close()
+    defer p.write.close()
+    let wait: i64 = post(@memory, OP_WAIT, p.read.raw(), 0, WAIT_FOREVER)
+    let input: InputWait = wait_after(true, InputWait.Block)
+    assert service_ring(@memory, @&handler, input, false).served, "a look ends at once"
+    assert slot_of(@memory, wait).state == STATE_DONE, "with no input"
+    let idle: i64 = post(@memory, OP_WAIT, p.read.raw(), 0, WAIT_FOREVER)
+    let slice: InputWait = wait_after(false, InputWait.Slice)
+    assert service_ring(@memory, @&handler, slice, true).waiting, "nothing to run: the slice"
+    assert slot_of(@memory, idle).state == STATE_SUBMITTED, "and the wait stays"
+    0
+
+[[test]]
+fn test_a_pending_request_is_slept_for_only_when_the_guest_is_idle() -> i32
+    let memory: GuestMemory = guest_memory()
+    var handler = fresh_handler()
+    let at: i64 = post(@memory, OP_LATER, 0, 0, 0)
+    let busy: RingPass = service_ring(@memory, @&handler, InputWait.Look, false)
+    assert busy.waiting and not busy.served, "left posted"
+    assert handler.waits == 0, "a task is ready to run on"
+    assert slot_of(@memory, at).state == STATE_SUBMITTED, "still there"
+    post(@memory, OP_ANSWER, 0, 0, 0)
+    assert service_ring(@memory, @&handler, InputWait.Block, true).served, "the other request"
+    assert handler.waits == 0, "its task has an answer to run with"
+    let idle: RingPass = service_ring(@memory, @&handler, InputWait.Block, true)
+    assert idle.waiting and handler.waits == 1, "nothing else to do"
+    handler.comes = true
+    let done: RingPass = service_ring(@memory, @&handler, InputWait.Block, true)
+    assert done.served and not done.waiting, "offered again once the wait ends"
+    assert slot_of(@memory, at).state == STATE_DONE, "done"
+    assert slot_of(@memory, at).result == at, "the handler knows which slot"
+    0
+
+# With InputWait.Block a terminal wait that was not cut to a look would
+# never return.
+[[test]]
+fn test_a_pending_request_cuts_a_terminal_wait_to_a_look() -> i32
+    let memory: GuestMemory = guest_memory()
+    var handler = fresh_handler()
+    var p: Pipe = fresh_pipe()
+    defer p.read.close()
+    defer p.write.close()
+    post(@memory, OP_LATER, 0, 0, 0)
+    let wait: i64 = post(@memory, OP_WAIT, p.read.raw(), 0, WAIT_FOREVER)
+    let done: RingPass = service_ring(@memory, @&handler, InputWait.Block, true)
+    assert done.waiting and done.served, "the look alone"
+    assert slot_of(@memory, wait).state == STATE_DONE, "the guest polls again"
     0

@@ -25,7 +25,7 @@ import ritzlib.snapshot { SnapError, SnapWriter, snap_reader, snap_writer }
 import ritzlib.span { span_from_ptr }
 import ritzlib.strview { StrView }
 import driver_abi.frame_ring { FRAME_MAX }
-import net_abi.app { AppAddr }
+import net_abi.app { AppAddr, APP_EV_SLOT, MAX_ENDPOINTS }
 import netstack.app { APP_ATTACH_CAP }
 import netstack.dhcp { DhcpClient }
 import netstack.neighbor { NEIGHBOR_CACHE_CAP, NEIGHBOR_ROUTER_CAP }
@@ -143,9 +143,12 @@ const T_PEND_LEN: i64 = 6
 const T_POSTED_HEAD: i64 = 7
 const T_POSTED_COUNT: i64 = 8
 const T_PEND_DATA: i64 = 9
-const TCP_SLOT_FIELDS: [9]StrView = [
+const T_TAKEN: i64 = 10
+const T_LIMIT: i64 = 11
+const T_LIMIT_AT: i64 = 12
+const TCP_SLOT_FIELDS: [12]StrView = [
     "slot", "att", "req", "flags", "pend_at", "pend_len", "posted_head", "posted_count",
-    "pend_data",
+    "pend_data", "taken", "limit", "limit_at",
 ]
 
 const P_SLOT: i64 = 1
@@ -158,6 +161,11 @@ const SLOT_ACCEPTED: u64 = 2
 const SLOT_ABORT: u64 = 4
 const SLOT_CLOSING: u64 = 8
 const SLOT_EOF_DUE: u64 = 16
+const SLOT_KEPT: u64 = 32
+
+# More bytes than a stream can write. The send limit adds a buffer's room to
+# the count, which must not overflow.
+const TAKEN_MAX: u64 = 1 << 62
 
 fn ping_code(p: PingState) -> u64
     match p
@@ -365,11 +373,15 @@ fn svc_slot_snapshot<N: Queue + NicControl, C: NetClock, W: AppWake>(
     put_u64(w, T_REQ, s.req as u64)?
     let flags = flag_bit(s.ready, SLOT_READY) | flag_bit(s.accepted, SLOT_ACCEPTED)
     let more = flag_bit(s.abort, SLOT_ABORT) | flag_bit(s.closing, SLOT_CLOSING)
-    put_u64(w, T_FLAGS, flags | more | flag_bit(s.eof_due, SLOT_EOF_DUE))?
+    let held = flag_bit(s.eof_due, SLOT_EOF_DUE) | flag_bit(s.kept, SLOT_KEPT)
+    put_u64(w, T_FLAGS, flags | more | held)?
     put_u64(w, T_PEND_AT, s.pend_at as u64)?
     put_u64(w, T_PEND_LEN, s.pend_len as u64)?
     put_u64(w, T_POSTED_HEAD, s.posted_head as u64)?
     put_u64(w, T_POSTED_COUNT, s.posted_count as u64)?
+    put_u64(w, T_TAKEN, s.taken)?
+    put_u64(w, T_LIMIT, s.limit)?
+    put_u64(w, T_LIMIT_AT, (s.limit_at + 1) as u64)?
     if s.pend_len > 0
         let base = i * TCP_PEND_ROW + s.pend_at
         let tail: [u8] = @svc.tcp_pend
@@ -579,11 +591,18 @@ fn svc_slot_restore<N: Queue + NicControl, C: NetClock, W: AppWake>(
     let pend_at = f.num(T_PEND_AT, 0)
     let pend_len = f.num(T_PEND_LEN, 0)
     let head = f.num(T_POSTED_HEAD, 0)
-    if pend_at + pend_len > TCP_PEND_ROW as u64 or head >= TCP_POSTED_ROW as u64
+    if pend_len > TCP_PEND_ROW as u64 or pend_at > TCP_PEND_ROW as u64 - pend_len
+        return Err(RestoreError.BufferBounds)
+    if head >= TCP_POSTED_ROW as u64 or f.num(T_TAKEN, 0) > TAKEN_MAX
         return Err(RestoreError.BufferBounds)
     if f.num(T_ATT, 0) > APP_ATTACH_CAP as u64
         return Err(RestoreError.BufferBounds)
+    if f.num(T_LIMIT_AT, 0) > MAX_ENDPOINTS as u64
+        return Err(RestoreError.BufferBounds)
     let s = @&svc.tcp_slots[i as i64]
+    s.taken = f.num(T_TAKEN, 0)
+    s.limit = f.num(T_LIMIT, 0)
+    s.limit_at = f.num(T_LIMIT_AT, 0) as i64 - 1
     s.att = f.num(T_ATT, 0) as i64 - 1
     s.req = f.num(T_REQ, 0) as u32
     let flags = f.num(T_FLAGS, 0)
@@ -592,6 +611,7 @@ fn svc_slot_restore<N: Queue + NicControl, C: NetClock, W: AppWake>(
     s.abort = (flags & SLOT_ABORT) != 0
     s.closing = (flags & SLOT_CLOSING) != 0
     s.eof_due = (flags & SLOT_EOF_DUE) != 0
+    s.kept = (flags & SLOT_KEPT) != 0
     s.pend_at = pend_at as i64
     s.pend_len = pend_len as u32
     s.posted_head = head as i64
@@ -622,6 +642,9 @@ fn svc_posted_restore<N: Queue + NicControl, C: NetClock, W: AppWake>(
         return Err(RestoreError.Orphan)
     let s = @&svc.tcp_slots[i as i64]
     if s.posted_count >= TCP_POSTED_ROW
+        return Err(RestoreError.BufferBounds)
+    # netd reads the event's bytes back from its slot when it takes it back.
+    if f.num(P_BYTES, 0) > APP_EV_SLOT
         return Err(RestoreError.BufferBounds)
     let at = i as i64 * TCP_POSTED_ROW + (s.posted_head + s.posted_count) % TCP_POSTED_ROW
     g_tcp_posted[at].index = f.num(P_INDEX, 0)
@@ -803,4 +826,8 @@ fn svc_restore_all<N: Queue + NicControl, C: NetClock, W: AppWake>(
             None => break
         svc_record(svc, rec.type_tag, rec.body, now_ms, pend)?
     table_restore_finish(@g_tcp, pend)?
-    svc_check(svc)
+    svc_check(svc)?
+    for i in 0..MAX_LISTENERS
+        if svc.listeners[i].live
+            svc.ports.mark_listener(svc.listeners[i].att, svc.listeners[i].handle)
+    Ok(())

@@ -46,7 +46,7 @@ import lib.sched {
 }
 import lib.clocks { CpuClock, WallClock, clock_ticks, cpu_clock }
 import lib.sigframe {
-    AltStack, TaskRegs, restarts, write_mcontext, SA_RESTART, FRAME_BYTES, FRAME_MASK,
+    AltStack, TaskRegs, restarts, read_mcontext, write_mcontext, SA_RESTART, FRAME_BYTES, FRAME_MASK,
     FRAME_MCONTEXT, FRAME_SIGINFO, FRAME_STACK, STACK_T_BYTES,
 }
 import lib.tscclock { TscClock }
@@ -162,19 +162,20 @@ import lib.epoll {
     LINUX_EPOLL_CREATE, LINUX_EPOLL_CREATE1, LINUX_EPOLL_CTL, LINUX_EPOLL_PWAIT, LINUX_EPOLL_WAIT,
 }
 import lib.netmap { Doorbell, GuestLink, MapRecord, MAP_RECORD_BYTES, SPIN_MS, map_record_load }
-import lib.netsvc { NetService, WAIT_SLICE_MS, net_close, net_serve }
+import lib.netsvc { NetService, PostedWait, WAIT_SLICE_MS, look_wait, net_close, net_serve, wants_room }
 import lib.dgram { Inbox, Taken }
 import lib.flock { FlockResult, FlockRow, FlockTable, FLOCK_ROWS }
 import lib.loopsock { Backlog, LoopSock, LoopStream }
 import lib.netcall {
-    ECONNREFUSED, ETIMEDOUT, IFREQ_BYTES, Inet4, NetVerb, Release, SockKind, SockTable, StageHead,
+    EADDRINUSE, ECONNREFUSED, ETIMEDOUT, IFREQ_BYTES, Inet4, NetVerb, Release, SockKind, SockTable, StageHead,
     inet4_parse, open_kind, pair_kind, ENOPROTOOPT, EPROTONOSUPPORT, stage_load, stage_store,
     EDESTADDRREQ, EISCONN, EMSGSIZE, ENOTCONN, ENOTSOCK, EOPNOTSUPP, LINUX_ACCEPT, LINUX_ACCEPT4,
     LINUX_BIND, LINUX_CONNECT, LINUX_GETPEERNAME, LINUX_GETSOCKNAME, LINUX_GETSOCKOPT, LINUX_LISTEN,
     LINUX_RECVFROM, LINUX_RECVMSG, LINUX_SENDMSG, LINUX_SENDTO, LINUX_SETSOCKOPT, LINUX_SHUTDOWN,
-    LINUX_SOCKET, LINUX_SOCKETPAIR, READY_ERR, READY_HUP, READY_IN, SOCK_CLOEXEC, SOCK_DGRAM,
+    LINUX_SOCKET, LINUX_SOCKETPAIR, READY_ERR, READY_HUP, READY_IN, READY_OUT, SOCK_CLOEXEC, SOCK_DGRAM,
     SOCK_NONBLOCK, SOCK_STREAM, SOCKADDR_IN_BYTES, STAGE_BYTES, STAGE_DATA, STAGE_HEAD_BYTES,
-    STAGE_NONBLOCK, SOCK_CAP, WAIT_NO_LIMIT, OP_NET, OP_NET_CLOSE, OP_NET_MAP, OP_NET_PARK,
+    STAGE_NONBLOCK, STAGE_REUSE, SOCK_CAP, WAIT_NO_LIMIT, WAIT_ROOM, OP_NET, OP_NET_CLOSE, OP_NET_MAP,
+    OP_NET_PARK, NET_PARK_ROOM,
 }
 import lib.sockopt { OptValue, SockOpts, SOL_SOCKET, SO_TYPE }
 import lib.rtnl {
@@ -209,12 +210,10 @@ const TIMER_VECTOR: i64 = 32
 const IPI_VECTOR: i64 = 0xF0          # the vector a sibling vCPU's IPI injects
 const SLICE_CYCLES: i64 = 10000000
 
-# Keep the return target and SIMD state in supervisor memory. A user
-# restorer may not supply the flags or instruction pointer for SYSRET.
+# What a handler interrupted: rt_sigreturn takes the x87/SSE state from
+# here and the rest from the frame, where the handler may have changed it.
 struct SignalReturn
     regs: TaskRegs
-    mask: u64
-    retry: bool
 
 # One guest. The page tables and the register file live with it. The
 # running task's file table is also in g_fds, and a switch copies it back.
@@ -438,6 +437,7 @@ const SEEK_END: i64 = 2
 const O_WRONLY: u64 = 1
 const RING_BYTES: i64 = 224
 const POLL_MAX: i64 = 16
+const POLL_WANTS: i64 = 32               # each entry may want input and room
 const POLL_FD: i64 = 8
 const POLL_NVAL: u8 = 0x20
 const FUTEX_VM_SHIFT: u64 = 48
@@ -4106,7 +4106,12 @@ fn enter_handler(slot: i64, sig: i64, cause: Option<Fault>) -> bool
         g_tasks[slot].regs.rax = EINTR as u64
         g_tasks[slot].retry = false
         g_tasks[slot].mq_receiver = None
-    let saved: TaskRegs = g_tasks[slot].regs
+    var saved: TaskRegs = g_tasks[slot].regs
+    # A call that runs again shows as stopped at its `syscall` instruction,
+    # as on Linux: pthread_cancel's handler tells by it that the call has
+    # not finished.
+    if g_tasks[slot].retry and saved.rip >= SYSCALL_LEN
+        saved.rip -= SYSCALL_LEN
     let alt: AltStack = g_tasks[slot].altstack
     var below: u64 = if saved.rsp > RED_ZONE then saved.rsp - RED_ZONE else 0
     if (action.flags & SA_ONSTACK) != 0
@@ -4133,8 +4138,7 @@ fn enter_handler(slot: i64, sig: i64, cause: Option<Fault>) -> bool
     consume_notice(slot, sig)
     let running: u64 = g_tasks[slot].mask
     g_tasks[slot].poll_mask = None
-    let retry: bool = g_tasks[slot].retry
-    let resume: SignalReturn = SignalReturn { regs: saved, mask: restored, retry: retry }
+    let resume: SignalReturn = SignalReturn { regs: saved }
     g_tasks[slot].returns[depth] = resume
     g_tasks[slot].nesting = depth + 1
     g_tasks[slot].retry = false
@@ -4152,16 +4156,28 @@ fn enter_handler(slot: i64, sig: i64, cause: Option<Fault>) -> bool
     g_tasks[slot].regs.rax = 0
     true
 
+# rt_sigreturn: resume from the frame the handler was entered on, just
+# below the stack pointer once its return has popped the restorer.
 fn return_from_handler(slot: i64)
-    if g_tasks[slot].nesting == 0
+    let above: u64 = g_tasks[slot].regs.rsp
+    if g_tasks[slot].nesting == 0 or above < 8
+        user_segv()
+        return
+    var frame: [FRAME_BYTES]u8 = [0; FRAME_BYTES]
+    if copy_from_user(above - 8, @frame, FRAME_BYTES) < 0
         user_segv()
         return
     g_tasks[slot].nesting -= 1
     let depth: i64 = g_tasks[slot].nesting
     let resume: SignalReturn = g_tasks[slot].returns[depth]
-    g_tasks[slot].regs = resume.regs
-    g_tasks[slot].mask = resume.mask
-    g_tasks[slot].retry = resume.retry
+    let regs: TaskRegs = match read_mcontext(@frame, @resume.regs)
+        Some(r) => r
+        None =>
+            user_segv()
+            return
+    g_tasks[slot].regs = regs
+    g_tasks[slot].mask = u64_at(@frame, FRAME_MASK) & (U64_MAX ^ (SIGKILL_BIT | SIGSTOP_BIT))
+    g_tasks[slot].retry = false
     deliver_unmasked(slot)
     schedule()
 
@@ -8199,7 +8215,7 @@ fn linux_itimer(nr: u64, which: u64, new_va: u64, old_va: u64) -> i64
 # how many are ready. None while the call waits on a socket.
 fn poll_entries(nfds: i64, timeout_ms: i64) -> Option<i64>
     var nvalid: i64 = 0
-    var wants: [POLL_MAX]PollSock = [PollSock { sock: 0, at: 0 }; POLL_MAX]
+    var wants: [POLL_WANTS]PollSock = [PollSock { sock: 0, room: false, at: 0 }; POLL_WANTS]
     var nwant: i64 = 0
     var i: i64 = 0
     while i < nfds
@@ -8225,9 +8241,11 @@ fn poll_entries(nfds: i64, timeout_ms: i64) -> Option<i64>
                     match loop_revents(id, events)
                         Some(bits) => g_pfds[at + 6] = bits
                         None =>
-                            g_pfds[at + 6] = events & POLLOUT_BIT
-                            if (events & POLLIN_BIT) != 0 and nwant < POLL_MAX
-                                wants[nwant] = PollSock { sock: id, at: at }
+                            if (events & POLLOUT_BIT) != 0
+                                wants[nwant] = PollSock { sock: id, room: true, at: at }
+                                nwant += 1
+                            if (events & POLLIN_BIT) != 0
+                                wants[nwant] = PollSock { sock: id, room: false, at: at }
                                 nwant += 1
                 None => pass
         else if g_fds.pipe_end(guest_fd) >= 0
@@ -8597,8 +8615,9 @@ pub fn lxk_on_resume() -> i64
 # their libnet handles. A call the host must answer is staged in the task's
 # stage record and posted as OP_NET; the task waits to run the call
 # again, and its next run finishes from the answer (take_answer). A
-# blocking read is a Wait, which the host gives up after a slice, then a
-# Recv that never waits: no host call holds the guest stopped for long.
+# blocking read is a Wait, which the host leaves posted while it has no
+# answer and gives up after a slice, then a Recv that never waits: no host
+# call holds the guest stopped for long.
 
 # Where a task's staged socket call stands.
 enum StageState
@@ -8624,9 +8643,10 @@ struct MsgHdr
     iov: u64
     iovlen: u64
 
-# A poll entry for a socket that wants input.
+# What a poll entry wants of a socket.
 struct PollSock
     sock: i64
+    room: bool              # for room to send, not input
     at: i64                 # the entry's offset in g_pfds
 
 const NET_NOBODY: u64 = 0xFFFE          # the ring task of a close nobody waits for
@@ -8836,33 +8856,15 @@ enum WaitLook
     Spin                    # up to SPIN_MS: the call's first look, while netd may be answering
     Glance                  # no wait: a later look, from the scheduler
 
-# One look for `task`'s staged Wait. True when it is answered: a socket is
-# ready, its limit passed, or a slice of WAIT_SLICE_MS passed, as the
-# host's answer would say, with the milliseconds of its limit left.
+# One look for `task`'s staged Wait. True when it is answered.
 fn wait_answered(task: i64, look: WaitLook) -> bool
-    let stage: [u8] = stage_of(task)
-    var head: StageHead = match stage_load(stage)
-        Some(h) => h
-        None => return true
-    let limit: u64 = g_tasks[task].net_limit
     let spin: u64 = match look
         WaitLook.Spin => SPIN_MS as u64
         WaitLook.Glance => 0
-    head.arg = if limit < spin then limit else spin
-    if not stage_store(stage, head)
-        return true
-    let ready: i64 = net_serve<GuestLink<LxkBell>>(@&g_mnet[0], @&g_mlink[0], stage)
-    let spent: i64 = now_ms() - g_tasks[task].net_since
-    let spent_u: u64 = if spent < 0 then 0 else spent as u64
-    let over: bool = limit != WAIT_NO_LIMIT and spent_u >= limit
-    if ready == 0 and not over and spent < WAIT_SLICE_MS
-        return false
-    var answered: StageHead = match stage_load(stage)
-        Some(h) => h
-        None => return true
-    let left: u64 = if over then 0 else limit - spent_u
-    answered.arg = if limit == WAIT_NO_LIMIT then WAIT_NO_LIMIT else left
-    stage_store(stage, answered)
+    let asked: PostedWait = PostedWait {
+        since: g_tasks[task].net_since, limit: g_tasks[task].net_limit,
+    }
+    look_wait<GuestLink<LxkBell>>(@&g_mnet[0], @&g_mlink[0], stage_of(task), @asked, spin)
 
 # Answer each mapped Wait that has input or has run out of time.
 fn poll_net_waits()
@@ -8883,13 +8885,26 @@ fn net_waiting() -> bool
             return true
     false
 
+# True while a mapped Wait waits for room to send.
+fn sender_waiting() -> bool
+    for t in 0..g_task_top
+        if stage_posted(t)
+            match stage_load(stage_of(t))
+                Some(head) =>
+                    let entries: [u8] = stage_data(t)
+                    if wants_room(entries[0..head.data_len])
+                        return true
+                None => pass
+    false
+
 # Nothing here can run and a Wait waits for netd: ask the host to sleep
 # until netd posts to the exchange, or a slice passes while a task sleeps.
 fn post_net_park()
     if g_net_park_posted or not net_waiting()
         return
     let limit: i64 = if anyone_sleeping() then SLICE_MS else WAIT_SLICE_MS
-    match ring_submit(ring_mem(), RING_COUNT, OP_NET_PARK, 0, 0, limit as u64, NET_RING_TASK)
+    let until: u64 = if sender_waiting() then NET_PARK_ROOM else 0
+    match ring_submit(ring_mem(), RING_COUNT, OP_NET_PARK, until, 0, limit as u64, NET_RING_TASK)
         Some(_) =>
             g_net_park_posted = true
         None => pass
@@ -8918,7 +8933,6 @@ fn post_closes()
 
 # SOCK_CAP sockets in the plan's guest memory, set by adopt_plan.
 var g_loopback: [LoopSock]
-const EADDRINUSE: i64 = -98
 
 fn local_listener(id: i64) -> bool
     if not g_socks.is_listening(id)
@@ -9584,8 +9598,8 @@ fn install_sock(id: i64, kind: u64) -> i64
             let _freed: bool = drop_sock(id)
             fd_errno(fail)
 
-# A stream connects on the host, and the call waits for the handshake. A
-# datagram socket only remembers its peer.
+# A stream connects on the host, and the call waits for the handshake. The
+# host drops what a connected datagram socket's peer did not send.
 fn linux_connect(fd: u64, va: u64, len: u64) -> i64
     let id: i64 = match sock_id(fd)
         Ok(n) => n
@@ -9618,8 +9632,11 @@ fn linux_connect(fd: u64, va: u64, len: u64) -> i64
                 match bind_loopback(id)
                     Ok(_) => pass
                     Err(e) => return e
-            g_socks.set_peer(id, addr)
-            0
+                g_socks.set_peer(id, addr)
+                return 0
+            var head: StageHead = StageHead.ask(NetVerb.Connect, id, kind)
+            head.addr = addr
+            stage_call(head)
         SockKind.Stream =>
             if addr.ip[0] == 127
                 return loop_dial(id, addr)
@@ -9645,7 +9662,8 @@ fn sock_send(id: i64, src: UserBuf, dest: Option<Inet4>, flags: u64) -> i64
     match loopback_target(id, dest)
         Some(to) => return dgram_send(id, src, to)
         None => pass
-    let target: SendTo = match send_step(id, dest)
+    let nowait: bool = g_socks.nonblock_of(id) or (flags & MSG_DONTWAIT) != 0
+    let target: SendTo = match send_step(id, dest, nowait)
         SendStep.Done(result) => return result
         SendStep.Post(t) => t
     let kind: SockKind = target.kind
@@ -9676,14 +9694,25 @@ enum SendStep
     Done(i64)
     Post(SendTo)
 
-fn send_step(id: i64, dest: Option<Inet4>) -> SendStep
+# A stream netd has no room for answers EAGAIN: with `nowait` that is the
+# send's result, else the task waits for room and sends again.
+fn send_step(id: i64, dest: Option<Inet4>, nowait: bool) -> SendStep
     match answer_for(id)
         Some(head) =>
             match head.verb
                 NetVerb.Send =>
                     taken()
-                    return SendStep.Done(head.result)
-                NetVerb.Connect | NetVerb.Recv | NetVerb.Wait | NetVerb.Shutdown | NetVerb.Listen | NetVerb.Accept | NetVerb.Bind => pass
+                    if head.result != EAGAIN or nowait
+                        return SendStep.Done(head.result)
+                    return SendStep.Done(stage_wait(id, head.kind, true, send_limit(id)))
+                NetVerb.Wait =>
+                    taken()
+                    if head.result == 0 and head.arg == 0
+                        return SendStep.Done(EAGAIN)
+                    if head.result == 0
+                        return SendStep.Done(stage_wait(id, head.kind, true, head.arg))
+                NetVerb.Connect | NetVerb.Recv | NetVerb.Shutdown => pass
+                NetVerb.Listen | NetVerb.Accept | NetVerb.Bind => pass
         None => pass
     if still_posted()
         return SendStep.Done(0)
@@ -9715,7 +9744,7 @@ fn send_staged(id: i64, target: SendTo, n: i64) -> i64
 fn sendfile_to_socket(id: i64, host: i64, want: u64) -> i64
     if netlink_port(id).is_some() or g_loopback[id].stream.is_some()
         return EINVAL
-    let target: SendTo = match send_step(id, None)
+    let target: SendTo = match send_step(id, None, g_socks.nonblock_of(id))
         SendStep.Done(result) => return result
         SendStep.Post(t) => t
     match target.kind
@@ -9734,11 +9763,15 @@ fn stage_recv(id: i64, kind: SockKind, max: u64) -> i64
     head.flags = STAGE_NONBLOCK
     stage_call(head)
 
-fn stage_wait(id: i64, kind: SockKind, limit: u64) -> i64
+# A Wait's payload byte for socket `id`: for room to send, or for input.
+fn wait_entry(id: i64, room: bool) -> u8
+    if room then (id as u8) | WAIT_ROOM else id as u8
+
+fn stage_wait(id: i64, kind: SockKind, room: bool, limit: u64) -> i64
     if not task_ok(g_cur)
         return ESRCH
     let data: [u8] = stage_data(g_cur)
-    data[0] = id as u8
+    data[0] = wait_entry(id, room)
     var head: StageHead = StageHead.ask(NetVerb.Wait, id, kind)
     head.arg = limit
     head.data_len = 1
@@ -9769,7 +9802,7 @@ fn sock_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: u
                 NetVerb.Recv =>
                     taken()
                     if head.result == EAGAIN and blocking
-                        return stage_wait(id, kind, recv_limit(id))
+                        return stage_wait(id, kind, false, recv_limit(id))
                     if head.result > 0
                         let copied: i64 = scatter(dst, stage_data(g_cur), head.result)
                         if copied < 0
@@ -9787,7 +9820,7 @@ fn sock_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: u
                     if head.result == 0
                         if head.arg == 0
                             return EAGAIN
-                        return stage_wait(id, kind, head.arg)
+                        return stage_wait(id, kind, false, head.arg)
                     return stage_recv(id, kind, max)
                 NetVerb.Connect | NetVerb.Send | NetVerb.Shutdown | NetVerb.Listen | NetVerb.Accept | NetVerb.Bind => pass
         None => pass
@@ -9796,7 +9829,7 @@ fn sock_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: u
     if want == 0
         return 0
     if blocking
-        return stage_wait(id, kind, recv_limit(id))
+        return stage_wait(id, kind, false, recv_limit(id))
     stage_recv(id, kind, max)
 
 # How long a blocking receive on `id` waits for input, in ms: SO_RCVTIMEO
@@ -9805,7 +9838,16 @@ fn recv_limit(id: i64) -> u64
     let opts: SockOpts = match g_socks.options_of(id)
         Some(o) => o
         None => return WAIT_NO_LIMIT
-    match opts.recv_timeout()
+    limit_ms(opts.recv_timeout())
+
+# How long a blocking send on socket `id` waits for room, as recv_limit.
+fn send_limit(id: i64) -> u64
+    match g_socks.options_of(id)
+        Some(o) => limit_ms(o.send_timeout())
+        None => WAIT_NO_LIMIT
+
+fn limit_ms(timeout_ns: Option<u64>) -> u64
+    match timeout_ns
         Some(ns) => (ns + (NS_PER_MS as u64) - 1) / (NS_PER_MS as u64)
         None => WAIT_NO_LIMIT
 
@@ -9935,6 +9977,11 @@ fn linux_bind(fd: u64, va: u64, len: u64) -> i64
                 return 0
             var head: StageHead = StageHead.ask(NetVerb.Bind, id, kind)
             head.addr = addr
+            match g_socks.options_of(id)
+                Some(opts) =>
+                    if opts.shares_port()
+                        head.flags = STAGE_REUSE
+                None => pass
             stage_call(head)
 
 # Bind datagram socket `id` to loopback address `addr`, a free port when
@@ -10056,19 +10103,19 @@ fn linux_accept(fd: u64, addr_va: u64, len_va: u64, flags: u64) -> i64
             if into != id and g_socks.peer_of(into).is_none()
                 g_socks.discard(into)
             if head.result == EAGAIN and blocking
-                return stage_wait(id, SockKind.Stream, WAIT_NO_LIMIT)
+                return stage_wait(id, SockKind.Stream, false, WAIT_NO_LIMIT)
             return head.result
         None => pass
     match take_answer(id, NetVerb.Wait)
         Some(head) =>
             if head.result == 0
-                return stage_wait(id, SockKind.Stream, WAIT_NO_LIMIT)
+                return stage_wait(id, SockKind.Stream, false, WAIT_NO_LIMIT)
             return stage_accept(id, flags)
         None => pass
     if still_posted()
         return 0
     if blocking
-        return stage_wait(id, SockKind.Stream, WAIT_NO_LIMIT)
+        return stage_wait(id, SockKind.Stream, false, WAIT_NO_LIMIT)
     stage_accept(id, flags)
 
 fn linux_sockname(fd: u64, va: u64, len_va: u64, peer: bool) -> i64
@@ -10243,25 +10290,27 @@ fn revents_of(ready: i64) -> u8
         revents = revents | POLLIN_BIT | POLLHUP_BIT
     if (ready & READY_ERR) != 0
         revents = revents | POLLERR_BIT
+    if (ready & READY_OUT) != 0
+        revents = revents | POLLOUT_BIT
     revents
 
 # Post a Wait on the first `n` sockets of `wants`. The host reads no kind
 # for a Wait.
-fn post_poll_wait(wants: @[POLL_MAX]PollSock, n: i64, limit: u64)
+fn post_poll_wait(wants: @[POLL_WANTS]PollSock, n: i64, limit: u64)
     if not task_ok(g_cur)
         return
     let data: [u8] = stage_data(g_cur)
     for k in 0..n
-        data[k] = wants[k].sock as u8
+        data[k] = wait_entry(wants[k].sock, wants[k].room)
     var head: StageHead = StageHead.ask(NetVerb.Wait, wants[0].sock, SockKind.Stream)
     head.arg = limit
     head.data_len = n
     let _posted: i64 = stage_call(head)
 
-# poll's part for the first `n` sockets of `wants`, which want input: wait
-# on the host until one is readable or `timeout_ms` passes (negative: no
+# poll's part for the first `n` sockets of `wants`: wait on the host until
+# one is ready or `timeout_ms` passes (negative: no
 # limit). True once their revents are in g_pfds; false while the call waits.
-fn sock_poll_wait(wants: @[POLL_MAX]PollSock, n: i64, timeout_ms: i64) -> bool
+fn sock_poll_wait(wants: @[POLL_WANTS]PollSock, n: i64, timeout_ms: i64) -> bool
     match answer_for(wants[0].sock)
         Some(head) =>
             match head.verb
@@ -12875,8 +12924,9 @@ pub fn lxk_on_tick() -> i64
     pump_tty()
     note_line()
     # The host runs one vCPU at a time, each until it parks: tasks on the
-    # others, and their sleeps, move only once this one gives way.
-    if busy_elsewhere()
+    # others, and their sleeps, move only once this one gives way. So does
+    # a call posted on the ring by a task this one shares the vCPU with.
+    if busy_elsewhere() or ring_is_pending()
         snapshot()
         let _parked: i64 = park_halt(PARK_SLICE)
     schedule()

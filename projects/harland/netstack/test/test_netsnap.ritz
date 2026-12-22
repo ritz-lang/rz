@@ -10,9 +10,11 @@ import net_abi.app { MAX_ENDPOINTS }
 import netstack.app { AppPorts }
 import netstack.arp { ArpTable, ARP_PENDING_CAP }
 import netstack.dhcp { DhcpClient, DhcpLease, DhcpState, AddrList, DnsSearch }
+import netstack.nat { NatProto }
 import netstack.neighbor { NeighborTable, NeighborState, neighbor_table_new }
+import netstack.snap { RestoreError }
 import netstack.netsnap {
-    arp_snapshot, arp_restore, ports_snapshot, ports_restore, dhcp_snapshot, dhcp_restore,
+    TAG_PORT, TAG_PORT_ATT, arp_snapshot, arp_restore, ports_snapshot, ports_restore, dhcp_snapshot, dhcp_restore,
     neighbor_snapshot, neighbor_restore, slaac_snapshot, slaac_restore,
 }
 import netstack.ndp { RouterPreference }
@@ -130,17 +132,39 @@ fn test_arp_restore_refuses_more_pending_sends_than_the_cap() -> i32
 fn test_ports_restore_keeps_endpoints_handles_and_next_handle() -> i32
     g_ports.init(77)
     g_ports.attach(2)
-    let first = g_ports.bind(2, 5353).unwrap()
-    let second = g_ports.bind(2, 0).unwrap()
+    let first = g_ports.bind(2, 5353, NatProto.Udp).unwrap()
+    let second = g_ports.bind(2, 0, NatProto.Udp).unwrap()
     var w = writer()
     assert ports_snapshot(@g_ports, @&w).is_ok(), "writes"
     let snap = sealed(@&w)
     assert ports_restore(@&g_ports2, snap, 1).is_ok(), "restores"
-    assert g_ports2.owner(5353).is_some(), "the bound port is owned"
-    assert g_ports2.owner(second.port).is_some(), "the ephemeral port is owned"
+    assert g_ports2.owner(5353, NatProto.Udp).is_some(), "the bound port is owned"
+    assert g_ports2.owner(second.port, NatProto.Udp).is_some(), "the ephemeral port is owned"
     assert g_ports2.live_count(2) == 2, "both endpoints"
     assert g_ports2.alloc_handle(2) == g_ports.alloc_handle(2), "handles continue where they were"
     assert first.handle != second.handle, "distinct handles"
+    0
+
+[[test]]
+fn test_ports_restore_keeps_one_port_of_each_protocol() -> i32
+    g_ports.init(1)
+    g_ports.attach(0)
+    let stream = g_ports.bind(0, 5201, NatProto.Tcp).unwrap()
+    let dgram = g_ports.bind(0, 5201, NatProto.Udp).unwrap()
+    var w = writer()
+    assert ports_snapshot(@g_ports, @&w).is_ok(), "writes"
+    let snap = sealed(@&w)
+    assert ports_restore(@&g_ports2, snap, 1).is_ok(), "restores"
+    match g_ports2.owner(5201, NatProto.Tcp)
+        Some(o) =>
+            assert o.handle == stream.handle, "TCP's endpoint"
+        None =>
+            assert false, "TCP 5201 is kept"
+    match g_ports2.owner(5201, NatProto.Udp)
+        Some(o) =>
+            assert o.handle == dgram.handle, "UDP's endpoint"
+        None =>
+            assert false, "UDP 5201 is kept"
     0
 
 [[test]]
@@ -148,8 +172,8 @@ fn test_ports_restore_refuses_a_port_bound_twice() -> i32
     g_ports.init(1)
     g_ports.attach(0)
     g_ports.attach(1)
-    let a = g_ports.bind(0, 4000).unwrap()
-    let b = g_ports.bind(1, 4001).unwrap()
+    let a = g_ports.bind(0, 4000, NatProto.Udp).unwrap()
+    let b = g_ports.bind(1, 4001, NatProto.Udp).unwrap()
     g_ports.eps[1].port = 4000
     var w = writer()
     assert ports_snapshot(@g_ports, @&w).is_ok(), "writes"
@@ -162,7 +186,7 @@ fn test_ports_restore_refuses_a_port_bound_twice() -> i32
                     assert false, "DuplicateTuple"
         Ok(_) =>
             assert false, "refused"
-    assert g_ports2.owner(4000).is_none(), "nothing was kept"
+    assert g_ports2.owner(4000, NatProto.Udp).is_none(), "nothing was kept"
     assert a.handle > 0 and b.handle > 0, "handles"
     0
 
@@ -170,7 +194,7 @@ fn test_ports_restore_refuses_a_port_bound_twice() -> i32
 fn test_ports_restore_refuses_a_handle_its_attachment_would_reissue() -> i32
     g_ports.init(1)
     g_ports.attach(0)
-    let a = g_ports.bind(0, 4000).unwrap()
+    let a = g_ports.bind(0, 4000, NatProto.Udp).unwrap()
     g_ports.next_handle[0] = a.handle
     var w = writer()
     assert ports_snapshot(@g_ports, @&w).is_ok(), "writes"
@@ -374,6 +398,7 @@ fn test_ports_restore_refuses_more_endpoints_than_one_attachment_may_hold() -> i
         g_ports.eps[i].att = 0
         g_ports.eps[i].handle = (i + 1) as u32
         g_ports.eps[i].port = (4000 + i) as u16
+        g_ports.eps[i].proto = NatProto.Udp
         g_ports.eps[i].live = true
     g_ports.next_handle[0] = 100
     var w = writer()
@@ -388,4 +413,25 @@ fn test_ports_restore_refuses_more_endpoints_than_one_attachment_may_hold() -> i
         Ok(_) =>
             assert false, "refused"
     assert g_ports2.live_count(0) == 0, "nothing was kept"
+    0
+
+# A port record's protocol: ICMP has no ports, and 273 is UDP's 17 only in
+# its low byte.
+[[test]]
+fn test_ports_restore_refuses_a_protocol_without_ports() -> i32
+    for proto in [1, 273]
+        var w = writer()
+        assert w.begin(TAG_PORT_ATT).is_ok(), "the attachment's record"
+        assert w.put_num(1, 0).is_ok() and w.put_num(2, 2).is_ok(), "attachment, next handle"
+        assert w.end().is_ok(), "closed"
+        assert w.begin(TAG_PORT).is_ok(), "a record"
+        assert w.put_num(1, 0).is_ok() and w.put_num(2, 1).is_ok(), "attachment, handle"
+        assert w.put_num(3, 5201).is_ok() and w.put_num(4, proto as u64).is_ok(), "port, protocol"
+        assert w.end().is_ok(), "closed"
+        let snap = sealed(@&w)
+        match ports_restore(@&g_ports2, snap, 1)
+            Err(e) =>
+                assert e.name().eq(RestoreError.BadState.name()), "the refusal is named"
+            Ok(_) =>
+                assert false, "refused"
     0

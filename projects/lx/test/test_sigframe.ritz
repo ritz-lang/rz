@@ -1,8 +1,8 @@
 # Tests for lib.sigframe: the mcontext a handler and an unwinder read.
 import ritzlib.endian { endian_read_u64_le, endian_write_u64_le }
 import lib.sigframe {
-    AltStack, TaskRegs, restarts, write_mcontext, FRAME_BYTES, MINSIGSTKSZ, SA_RESTART,
-    SS_AUTODISARM, SS_DISABLE, SS_ONSTACK, STACK_T_BYTES,
+    AltStack, TaskRegs, read_mcontext, restarts, write_mcontext, FRAME_BYTES, MINSIGSTKSZ,
+    SA_RESTART, SS_AUTODISARM, SS_DISABLE, SS_ONSTACK, STACK_T_BYTES,
 }
 
 # struct sigcontext's offsets, from the start of the rt_sigframe (Linux
@@ -36,6 +36,47 @@ fn test_write_mcontext_puts_each_register_where_linux_does() -> i32
     assert endian_read_u64_le(out, 184) == 0x246, "eflags"
     assert endian_read_u64_le(out, 0) == 0, "the restorer is the caller's"
     assert FRAME_BYTES == 448, "the frame's size"
+    0
+
+# A handler that edits its ucontext resumes where it says: pthread_cancel
+# moves the instruction pointer this way.
+[[test]]
+fn test_read_mcontext_takes_the_registers_the_handler_left() -> i32
+    var regs: TaskRegs = TaskRegs {}
+    regs.r8 = 8
+    regs.rbx = 0xB0
+    regs.rsp = 0x5000
+    regs.rip = 0x401000
+    regs.rflags = 0x246
+    regs.simd[3] = 0x33
+    var frame: [FRAME_BYTES]u8 = [0; FRAME_BYTES]
+    let out: [u8] = @frame
+    write_mcontext(out, @regs)
+    endian_write_u64_le(out, 176, 0x402000)
+    endian_write_u64_le(out, 152, 42)
+    match read_mcontext(out, @regs)
+        Some(back) =>
+            assert back.rip == 0x402000, "the handler's rip"
+            assert back.rax == 42, "the handler's rax"
+            assert back.r8 == 8 and back.rbx == 0xB0 and back.rsp == 0x5000, "the rest as written"
+            assert back.rflags == 0x246, "eflags"
+            assert back.simd[3] == 0x33, "the x87/SSE state is the interrupted task's"
+        None =>
+            assert false, "a user rip"
+    0
+
+# SYSRET to a non-canonical rip faults in the kernel.
+[[test]]
+fn test_read_mcontext_refuses_a_rip_outside_user_space() -> i32
+    let regs: TaskRegs = TaskRegs {}
+    var frame: [FRAME_BYTES]u8 = [0; FRAME_BYTES]
+    let out: [u8] = @frame
+    let bad: [3]u64 = [0x800000000000, 0xFFFF800000000000, 0xFFFFFFFFFFFFFFFF]
+    for rip in bad
+        endian_write_u64_le(out, 176, rip)
+        assert read_mcontext(out, @regs).is_none(), "outside user space"
+    endian_write_u64_le(out, 176, 0x7FFFFFFFFFFF)
+    assert read_mcontext(out, @regs).is_some(), "the last user address"
     0
 
 # A stack_t: ss_sp, ss_flags, ss_size.
