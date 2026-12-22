@@ -1,18 +1,20 @@
 #!/bin/bash
 # `rz test` on Harland: one boot of the dev-box image in which init runs the
-# guest's own rz on one package's tests, built from /src/rz with the image's
+# guest's own rz on one package's tests, built from the monorepo with the image's
 # ritz1 -> rllvm -> rld and run in the guest.
 #
 #   tools/test_rz_test_boot.sh PACKAGE [PATTERN...] [-k EXPR]
 #
-# PACKAGE is a directory below /src/rz (projects/ssh); the rest is rz test's
+# PACKAGE is a directory of the monorepo (projects/ssh); the rest is rz test's
 # own: the test files PATTERN names and the tests EXPR selects. With no
 # arguments it runs `projects/ssh test_connection`.
 #
 # The image is the dev box's, as test_selfbuild_boot.sh assembles it: /bin
 # and /test from out/<compiler>/<profile>, the runtime's link inputs in /lib,
-# and the monorepo at /src/rz (projects/indium/tools/src_layer.py).
-# \harland\cmdline is `-- run=/bin/rz test /src/rz/PACKAGE PATTERN...`, so
+# and the monorepo at /src/rz (projects/indium/tools/src_layer.py), which is
+# read-only. The guest builds in a copy of it on its storage disk, at
+# /home/harland/rz (tools/work_tree.sh).
+# \harland\cmdline is `-- run=/bin/rz test /home/harland/rz/PACKAGE PATTERN...`, so
 # init starts rz, prints "[init] run /bin/rz exited N" and powers off.
 #
 # The boot passes when rz exits 0, the machine powers off, and no kernel
@@ -47,7 +49,6 @@ fi
 PACKAGE="$1"
 shift
 [ -f "$ROOT_DIR/$PACKAGE/ritz.toml" ] || { echo "usage: $0 PACKAGE [PATTERN...] [-k EXPR]" >&2; exit 2; }
-RZ_ARGS="test /src/rz/$PACKAGE${*:+ $*}"
 
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
 command -v python3 >/dev/null || setup_error "python3 not found"
@@ -72,6 +73,10 @@ GUEST_MEM=2G
 # shellcheck source=SCRIPTDIR/os_out.sh
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
+# shellcheck source=SCRIPTDIR/work_tree.sh
+. "$HARLAND_DIR/tools/work_tree.sh"
+work_tree_need_goliath2
+RZ_ARGS="test $WORK_TREE/$PACKAGE${*:+ $*}"
 
 for name in rz ritz1 rllvm rld; do
     [ -f "$INITRAMFS_BIN/$name.elf" ] || { echo "FAIL: not in the packaged image: /bin/$name"; exit 1; }
@@ -114,9 +119,9 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
         break
     fi
 done
-# kfs keeps /var on virtio-blk device 1, as test_selfbuild_boot.sh lays
-# the disks out; device 0 is the ESP the firmware boots.
-truncate -s 64M "$WORK/data.img"
+# kfs keeps /var and /home on virtio-blk device 1, as test_selfbuild_boot.sh
+# lays the disks out; device 0 is the ESP the firmware boots.
+work_tree_disk "$WORK/src/src.tar" "$WORK/data.img" 1G || exit 1
 
 LOG="$WORK/rz_test.log"
 echo "--- boot: rz $RZ_ARGS (timeout ${TIMEOUT}s)"

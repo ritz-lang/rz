@@ -19,9 +19,12 @@
 #   rz --version                  -> rz 0.1.0
 #   cd /src/rz; rz list           -> Projects (N): every project the host lists
 #   /test/src_check               -> every file matches MANIFEST.sha256
+#   mkdir /src/rz/build           -> refused: the shipped sources are read-only.
+#                                    What follows builds in the storage disk's
+#                                    copy, /home/harland/rz
 #   cd $FIXTURES/harland-workspace; rz list -> Projects (3): alpha, beta, hello
 #   rz build hello; rz run hello -> the guest builds and runs the fixture
-#   cd /src/rz/projects/prism; rz build --target-os harland
+#   cd /home/harland/rz/projects/prism; rz build --target-os harland
 #                                 -> prism and prism_vk skipped as host [[bin]]s,
 #                                    every Harland [[bin]] built, exit 0, back at
 #                                    the prompt within the prompt timeout
@@ -43,7 +46,7 @@
 #   cd /home; rz new greet --lib; cd greet; rz build
 #                                 -> Created greet (lib), and
 #                                    ✓ build/debug/libgreet.a
-#   cd /src/rz/projects/ritz/ritzlib; rz build
+#   cd /home/harland/rz/projects/ritz/ritzlib; rz build
 #                                 -> ✓ build/debug/libritzlib.a: the guest's own
 #                                    deterministic ar writer, and ♻ N of M: the
 #                                    modules devbox-pkg's build (run from /)
@@ -67,7 +70,8 @@
 #
 # Usage: tools/devbox_smoke.sh
 #        SKIP_BUILD=1      consume build/boot/shell and its storage disk (the
-#                          session boots a blank disk of its size)
+#                          session boots a disk of its size that holds
+#                          only the monorepo, at /home/harland/rz)
 #        BOOT_TIMEOUT=N    seconds to wait for each prompt (default 300;
 #                          TCG: x4)
 #        KEEP_WORK=DIR     copy the serial transcript (devbox.log) into DIR
@@ -115,19 +119,27 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
 fi
 [ -f "$SHELL_BOOT.img" ] || { echo "FAIL: not built: $SHELL_BOOT.img (run make shell-image)"; exit 1; }
 [ -f "$SHELL_STORAGE" ] || { echo "FAIL: not built: $SHELL_STORAGE (run make shell-image)"; exit 1; }
+# shellcheck source=SCRIPTDIR/../../harland/tools/work_tree.sh
+. "$HARLAND_TOOLS/work_tree.sh"
+work_tree_need_goliath2
 
 WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && mkdir -p "$KEEP_WORK" && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 
-# The session's persistent disk: a blank one of SHELL_STORAGE's size, so
-# what it makes under /home (persistent, like /var) starts from nothing on
-# every run and never reaches the disk `make shell` keeps.
+# The session's persistent disk: one of SHELL_STORAGE's size holding only the
+# monorepo's writable copy (harland's tools/work_tree.sh), so what the session
+# makes under /home (persistent, like /var) starts from the same tree on every
+# run and never reaches the disk `make shell` keeps.
 command -v qemu-img >/dev/null || setup_error "qemu-img not found"
 SESSION_STORAGE="$WORK/storage.qcow2"
 STORAGE_BYTES=$(qemu-img info --output=json "$SHELL_STORAGE" | python3 -c 'import json, sys; print(json.load(sys.stdin)["virtual-size"])') \
     || { echo "FAIL: qemu-img info $SHELL_STORAGE failed"; exit 1; }
-qemu-img create -q -f qcow2 "$SESSION_STORAGE" "$STORAGE_BYTES" \
-    || { echo "FAIL: qemu-img create failed"; exit 1; }
+SRC_TAR="$INDIUM_DIR/build/src/src.tar"
+[ -f "$SRC_TAR" ] || { echo "FAIL: not built: $SRC_TAR (run make shell-image)"; exit 1; }
+work_tree_disk "$SRC_TAR" "$WORK/storage.raw" "$STORAGE_BYTES" || exit 1
+qemu-img convert -q -f raw -O qcow2 "$WORK/storage.raw" "$SESSION_STORAGE" \
+    || { echo "FAIL: qemu-img convert failed"; exit 1; }
+rm -f "$WORK/storage.raw"
 
 # The machine: `make print-shell-qemu` is one command line, so a hand-run
 # `make shell` and this script boot the same guest. It has no display or
@@ -160,7 +172,6 @@ printf '%s\n' "${QEMU_ARGV[@]}" > "$ARGV_FILE"
 # counts for this checkout (src_layer.py refuses a layer whose staged tree
 # lists anything else).
 REPO_ROOT="$(dirname "$PROJECTS_DIR")"
-SRC_TAR="$INDIUM_DIR/build/src/src.tar"
 PROJECTS="$(RZ_ROOT="$REPO_ROOT" python3 "$REPO_ROOT/rz0" list \
     | sed -n 's/^Projects (\([0-9]*\)):.*/\1/p')"
 [ -n "$PROJECTS" ] || { echo "FAIL: rz0 list on $REPO_ROOT printed no project count"; exit 1; }
@@ -170,7 +181,7 @@ PRISM_HARLAND_BINS="$(grep -c '^target_os = "harland"' "$PROJECTS_DIR/prism/ritz
 [ "$PRISM_HARLAND_BINS" -gt 0 ] || { echo "FAIL: prism's ritz.toml names no Harland [[bin]]"; exit 1; }
 
 echo "--- boot: dev-box shell (timeout ${TIMEOUT}s per prompt)"
-SHELL_TYPE_DELAY="${SHELL_TYPE_DELAY:-0.01}" python3 - "$LOG" "$TIMEOUT" "$ARGV_FILE" "$HARLAND_TOOLS" "$PROJECTS" "$PRISM_HARLAND_BINS" <<'PY'
+SHELL_TYPE_DELAY="${SHELL_TYPE_DELAY:-0.01}" python3 - "$LOG" "$TIMEOUT" "$ARGV_FILE" "$HARLAND_TOOLS" "$PROJECTS" "$PRISM_HARLAND_BINS" "$WORK_TREE" <<'PY'
 import re
 import sys
 
@@ -267,10 +278,12 @@ def du_nested(ls):
             and "/src/rz/projects/indium/test/fixtures/devbox-pkg/src/main.ritz" in paths)
 
 
-INDIUM = "/src/rz/projects/indium"
+# The storage disk's writable copy of the monorepo (harland's work_tree.sh).
+WORK_TREE = sys.argv[7]
+INDIUM = f"{WORK_TREE}/projects/indium"
 # How the guest names a [[bin]] with no target_os.
 HOST_BIN = "no target_os (a host [[bin]]), not harland"
-RZ_FIXTURE = "/src/rz/projects/rz/testdata/fixtures/harland-workspace"
+RZ_FIXTURE = f"{WORK_TREE}/projects/rz/testdata/fixtures/harland-workspace"
 # A quarter second of LAME-encoded audio from the decoder's own fixtures.
 JAMZ_SONG = "/src/rz/projects/audio/test/fixtures/l3_48k_320.mp3"
 
@@ -296,7 +309,9 @@ DEVBOX_SESSION = [
     ("/test/src_check", "every file under /src/rz matches its MANIFEST.sha256",
      contains("[src_check] OK ")),
     ("echo $?", "src_check exits 0", only("0")),
-    (f"cd {RZ_FIXTURE}", "enters the rz fixture workspace inside /src/rz",
+    ("mkdir /src/rz/build", "the shipped sources are read-only",
+     contains("Read-only file system")),
+    (f"cd {RZ_FIXTURE}", "enters the rz fixture workspace in /home",
      no_error("cd:")),
     ("rz list", "the Harland rz lists the fixture's three projects",
      lambda ls: "Projects (3):" in ls
@@ -313,7 +328,7 @@ DEVBOX_SESSION = [
     # A workspace package with host [[bin]]s beside its Harland ones: the
     # guest skips the host ones by name, builds the rest, and comes back to
     # the prompt (a hang fails as no prompt within the timeout).
-    ("cd /src/rz/projects/prism", "enters prism", no_error("cd:")),
+    (f"cd {WORK_TREE}/projects/prism", "enters prism", no_error("cd:")),
     ("rz build --target-os harland", "the guest builds every Harland [[bin]] of prism",
      lambda ls: contains_all(f"⏭ prism skipped: {HOST_BIN}", f"⏭ prism_vk skipped: {HOST_BIN}",
                              f"⏱ prism: {prism_harland_bins} targets, ")(ls)
@@ -373,7 +388,7 @@ DEVBOX_SESSION = [
     # [[lib]] (libritzlib.a, written by rz itself since the image has no ar),
     # then links a program against that archive instead of the module
     # sources, so rld has to pull the members the program uses out of it.
-    ("cd /src/rz/projects/ritz/ritzlib", "enters the ritzlib package", no_error("cd:")),
+    (f"cd {WORK_TREE}/projects/ritz/ritzlib", "enters the ritzlib package", no_error("cd:")),
     # devbox-pkg's build above, run from /, compiled the ritzlib modules it
     # imports: this build, run from inside the workspace, copies those
     # objects from the machine's shared store instead of compiling them again.
@@ -389,7 +404,7 @@ DEVBOX_SESSION = [
      lambda ls: not any("error" in line.lower() for line in ls)),
     ("echo $?", "rllvm exits 0", only("0")),
     ("rld --pie --no-dynamic-linker -T /lib/linker_pie.ld -o /tmp/pkg "
-     "/lib/ritz_start.o /tmp/pkg.o /src/rz/projects/ritz/ritzlib/build/debug/libritzlib.a",
+     f"/lib/ritz_start.o /tmp/pkg.o {WORK_TREE}/projects/ritz/ritzlib/build/debug/libritzlib.a",
      "rld resolves the program from libritzlib.a",
      lambda ls: not any("error" in line.lower() for line in ls)),
     ("echo $?", "the archive link exits 0", only("0")),
@@ -416,7 +431,7 @@ ss.paste_session = lambda con, t: 0
 # line at all.
 LS_BIG = "/src/rz/projects/ritz/ritz0/tests"
 ss.PROGRESS = [
-    ("find / -name SOURCE_COMMIT", b"\n/src/rz/SOURCE_COMMIT",
+    ("find / -name SOURCE_COMMIT", f"\n{WORK_TREE}/SOURCE_COMMIT".encode(),
      "find -name prints its first match while the walk goes on"),
     ("du /", b"\t/",
      "du prints its first finished directory while the walk goes on"),

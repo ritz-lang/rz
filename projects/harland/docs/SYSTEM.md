@@ -312,7 +312,7 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
 
 | Tree | Paths | Backing | Survives reboot |
 |---|---|---|---|
-| Runtime | `/` and everything not below | RAM: the initramfs, plus what processes write. `/bin`, `/lib`, `/share` and `/usr` are the shipped image, read-only (EROFS). `/tmp` (mode 01777, `TMPDIR` for every process) lives here, capped at 1/8 of RAM (ENOSPC) | no |
+| Runtime | `/` and everything not below | RAM: the initramfs, plus what processes write. `/bin`, `/lib`, `/share`, `/src` and `/usr` are the shipped image, read-only (EROFS). `/tmp` (mode 01777, `TMPDIR` for every process) lives here, capped at 1/8 of RAM (ENOSPC) | no |
 | System | `/bin`, `/lib`, `/share`, `/src`, `/test`, when the boot config's `root=<pool id>` names a disk that holds that pool | a Goliath 2 pool mounted read-only before PID 1, read on demand; its `/etc` is copied into the runtime tree at mount. No disk: PID 1 is the rescue shell `/boot/bin/sh` ([`ROOT_POOL.md`](ROOT_POOL.md)) | yes (read-only) |
 | Persist | `/var` and `/home`, both, as the two top-level directories of one pool | a Goliath 2 pool on storage device 1 (block device 1, or the first disk after the root pool's), read on demand: RAM holds a bounded cache, never the tree ([`PERSISTENT_TREE.md`](PERSISTENT_TREE.md)) | yes |
 | Sys | `/sys` | generated on read by the kernel and by registered services | n/a |
@@ -475,7 +475,7 @@ image, `/bin/init`, `/etc` and the layout. Other projects own the programs.
 | `/test` | Tier-1 fixtures and boot checks (test image only) |
 | `/etc` | `hostname`, `motd`, the CA bundle, `localtime` |
 | `/usr/share` | `zoneinfo`, fonts, `indium` art, the Alpine minirootfs `linux` unpacks (`linux/`; the release and its sha256 are pinned in `tools/alpine_tree.py`) |
-| `/lib`, `/share/ritzlib`, `/src/rz` | the dev-box layer: runtime objects and linker scripts, ritzlib, and the monorepo, so the system can rebuild itself |
+| `/lib`, `/share/ritzlib`, `/src/rz` | the dev-box layer: runtime objects and linker scripts, ritzlib, and the monorepo, so the system can rebuild itself. Read-only: build in a copy under `/home`, as the boot tests do in `/home/harland/rz` ([`tools/work_tree.sh`](../tools/work_tree.sh)) |
 | `/tmp` | RAM scratch |
 | `/var` or `/home` | the persistent subtree (section 3) |
 
