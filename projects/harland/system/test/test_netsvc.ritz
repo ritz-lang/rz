@@ -58,12 +58,13 @@ import system.version { NETD_VERSION }
 import net_abi.app {
     AppDesc, AppAddr, app_addr_none, app_addr_v4, app_addr_v6, APP_ADDR_V4,
     APP_ADDR_V6, APP_DEPTH, APP_REQ_DEPTH, APP_REQ_SLOT, APP_REQ_DESC_OFF, APP_REQ_ARENA_OFF, APP_REGION_SIZE, APP_BIND, APP_SEND_TO, APP_PING,
-    APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_KEEPALIVE,
+    APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE,
+    APP_HOLD, APP_HOLD_DELIVER, APP_HOLD_KEEP, EV_VOID,
     AppKeepalive, EV_DATAGRAM,
     EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED,
     EV_ACCEPTED, EV_EOF, PING_DEADLINE_MS, APP_SLOT,
 }
-import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppBytes, APP_COPY_MAX, app_req_ring, app_ev_ring, app_service_parked }
+import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppBytes, APP_COPY_MAX, app_req_ring, app_ev_ring, app_send_limit, app_service_parked }
 import ritzlib.strview { StrView }
 
 const SERVER_IP: u32 = 0x0A000202      # 10.0.2.2, also the router
@@ -4193,6 +4194,106 @@ fn test_tcp_fin_waits_until_held_bytes_are_posted() -> i32
     assert not trailing.eof and trailing.bytes == 0, "EOF is the end of the stream"
     0
 
+fn app_hold(id: u32, handle: u32, where: u16) -> bool
+    let none: [u8] = @g_evbuf
+    app_req(APP_HOLD, id, handle, where, no_addr(), none[0..0])
+
+# The events waiting now, all of which must be void, up to one that is
+# neither void nor for a stream: that one's kind, or 0 when none waits.
+fn first_past_void() -> u16
+    while app_event()
+        if g_evd.kind != EV_VOID
+            return g_evd.kind
+    0
+
+# `segs` peer segments of the FIN pattern, then a FIN, none of them read.
+# The time of the last pass.
+fn unread_stream(svc: @&TestSvc, st: @TcpTestStream, segs: i64) -> u64
+    let base = seq_add(st.peer_iss, 1)
+    var now: u64 = 20
+    for k in 0..segs
+        fin_seg(st, base, k)
+        at(svc, now).service()
+        drv_take_all()
+        now += SLOW_STEP_MS
+    let empty: [0]u8 = []
+    let end = seq_add(base, (segs * FIN_SEG) as u32)
+    drv_tcp(80, st.local_port, end, seq_add(st.our_iss, 1), TCP_ACK | TCP_FIN, 8192, @empty)
+    at(svc, now).service()
+    drv_take_all()
+    now
+
+# Every byte of `total` past `from`, then EOF, over as many passes as it takes.
+fn delivered_from(svc: @&TestSvc, now: u64, from: i64, total: i64) -> bool
+    var got: i64 = from
+    for _ in 0..8
+        let more = read_fin(got)
+        got += more.bytes
+        if more.bad
+            return false
+        if more.eof
+            return got == total
+        at(svc, now).service()
+    false
+
+[[test]]
+fn test_a_kept_streams_events_let_the_ones_behind_them_through() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None =>
+            assert false, "established"
+            return 1
+    let now = unread_stream(svc, @st, 4)
+    assert app_bind(9, 5000), "a bind behind the unread stream"
+    at(svc, now).service()
+    # The app reads the first segment, so only the rest is unread.
+    assert app_event() and g_evd.kind == EV_STREAM, "the first segment"
+    assert app_hold(10, st.handle, APP_HOLD_KEEP), "asked"
+    at(svc, now).service()
+    assert first_past_void() == EV_BOUND, "the bind's answer is next to read"
+    at(svc, now).service()
+    assert not app_event_ready(), "nothing of the stream is posted while it is kept"
+    assert app_hold(11, st.handle, APP_HOLD_DELIVER), "asked again"
+    at(svc, now).service()
+    assert app_event_ready(), "posted by the pass that took the request, after which netd may park"
+    assert delivered_from(svc, now, FIN_SEG, 4 * FIN_SEG), "the unread bytes, in order, then the end"
+    0
+
+[[test]]
+fn test_bytes_already_held_follow_the_ones_taken_back() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None =>
+            assert false, "established"
+            return 1
+    let now = unread_stream(svc, @st, FIN_SEGS)
+    assert app_hold(10, st.handle, APP_HOLD_KEEP), "asked"
+    at(svc, now).service()
+    assert first_past_void() == 0, "the full ring is void"
+    assert app_hold(11, st.handle, APP_HOLD_DELIVER), "asked again"
+    at(svc, now).service()
+    assert delivered_from(svc, now, 0, FIN_TOTAL), "the ring's bytes, then the hold's, then the end"
+    0
+
+[[test]]
+fn test_a_hold_on_an_unknown_stream_changes_no_event() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None =>
+            assert false, "established"
+            return 1
+    let now = unread_stream(svc, @st, 2)
+    assert app_hold(10, st.handle + 1, APP_HOLD_KEEP), "a stream nobody has"
+    at(svc, now).service()
+    assert delivered_from(svc, now, 0, 2 * FIN_SEG), "the stream's own events stand"
+    0
+
 # A burst wakes the app on the first posted frame and every STREAM_NOTIFY
 # frames after that, while the pass is still receiving.
 [[test]]
@@ -5730,4 +5831,125 @@ fn test_park_announce_with_no_deadline_leaves_the_app_awake() -> i32
     at(svc, 1).service()
     assert svc.park_announce(0) == 0, "a check stays a check"
     assert not app_service_parked(r), "a check does not sleep, so it is not a park"
+    0
+
+# What the app may still write on `st`, having written `written`; -1 when
+# netd set no limit.
+fn room_after(region: u64, st: @TcpTestStream, written: i64) -> i64
+    match app_send_limit(region, st.handle)
+        Some(limit) => limit as i64 - written
+        None => -1
+
+[[test]]
+fn test_a_streams_send_limit_is_the_room_netd_has_for_it() -> i32
+    let svc = bound(10)
+    let region = app_attach(svc)
+    let st = match establish_shut(svc, 8100)
+        Some(s) => s
+        None =>
+            assert false, "established with a shut window"
+            return 1
+    at(svc, 20).service()
+    let room: i64 = room_after(region, @st, 0)
+    assert room == TCP_RCV_CAP, "an empty send buffer"
+    assert publish_held(st.handle, HELD_MSS * 3), "three segments are published"
+    at(svc, 30).service()
+    assert room_after(region, @st, HELD_MSS * 3) == room - HELD_MSS * 3, "the shut window keeps them"
+    assert open_shut_window(8100, @st), "the window opens"
+    at(svc, 40).service()
+    let empty: [0]u8 = []
+    let all: u32 = seq_add(st.our_iss, 1 + (HELD_MSS * 3) as u32)
+    assert drv_tcp(8100, st.local_port, seq_add(st.peer_iss, 1), all, TCP_ACK, 65535, @empty), "acknowledged"
+    at(svc, 50).service()
+    assert room_after(region, @st, HELD_MSS * 3) == room, "and the room is back"
+    0
+
+# A send that names a TCP listener's handle. TCP and UDP ports are separate,
+# so the listener's number may be another app's UDP port.
+[[test]]
+fn test_send_to_refuses_a_listeners_handle() -> i32
+    let svc = bound(0)
+    cache_peer(svc, 1)
+    app_attach(svc)
+    let listener = bound_listener(svc, 1, 5201)
+    drv_take_all()
+    let body: [u8] = "abc"
+    assert app_req(APP_SEND_TO, 0, listener, 7000, app_addr_v4([10, 0, 2, 3]), body), "asked"
+    at(svc, 20).service()
+    assert drv_take() == 0, "no datagram leaves from the listener's port"
+    let a = svc.app_slot(APP_H).unwrap()
+    assert svc.apps[a].counters.send_drops == 1, "counted as a drop"
+    0
+
+# An app with unread stream bytes, kept or not, breaks its request ring, so
+# netd closes it inside a pass. The next app gets its attachment slot before
+# the pass that resets the old connection. The new app's exchange is g_app2.
+[[test_helper]]
+fn succeeded_mid_stream(keep: bool) -> @&TestSvc
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None =>
+            assert false, "established"
+            return svc
+    let now = unread_stream(svc, @st, FIN_SEGS)
+    if keep
+        assert app_hold(10, st.handle, APP_HOLD_KEEP), "asked"
+        at(svc, now).service()
+    let write_idx = (@g_app as u64) as *u64
+    atomic_store(write_idx, atomic_load(write_idx) + APP_REQ_DEPTH + 1)
+    at(svc, now).service()
+    assert svc.app_slot(APP_H).is_none(), "the first app is closed"
+    assert svc.take_revoke().is_some(), "and its slot is free"
+    let r2: u64 = @g_app2 as u64
+    zero_app(r2)
+    g_req = AppProducer.new(app_req_ring(r2))
+    g_ev = AppConsumer.new(app_ev_ring(r2))
+    assert svc.attach(APP_H2, r2, APP_PID + 1), "the second app attaches"
+    at(svc, now + 1).service()
+    at(svc, now + 2).service()
+    svc
+
+[[test]]
+fn test_attach_refuses_the_last_apps_held_bytes() -> i32
+    succeeded_mid_stream(false)
+    assert not app_event_ready(), "the new app reads nothing of the old one's stream"
+    0
+
+[[test]]
+fn test_attach_refuses_the_last_apps_kept_stream() -> i32
+    let svc = succeeded_mid_stream(true)
+    assert svc.tcp_live_connections() == 0, "the old app's connection is reset and freed"
+    assert not app_event_ready(), "the new app reads nothing of it"
+    0
+
+# The peer's FIN is the only unread event when the stream is kept, and the
+# connection closes before the app asks for its events again.
+[[test]]
+fn test_a_kept_end_of_stream_survives_the_connection() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None =>
+            assert false, "established"
+            return 1
+    let now = unread_stream(svc, @st, 0)
+    let none: [0]u8 = []
+    assert app_hold(10, st.handle, APP_HOLD_KEEP), "asked"
+    assert app_req(APP_SHUTDOWN, 11, st.handle, 0, no_addr(), @none), "our side ends too"
+    at(svc, now).service()
+    let fin_acked = seq_add(st.our_iss, 2)
+    let seq = seq_add(st.peer_iss, 2)
+    assert drv_tcp(80, st.local_port, seq, fin_acked, TCP_ACK, 8192, @none), "the peer acknowledges it"
+    at(svc, now + 1).service()
+    assert app_hold(12, st.handle, APP_HOLD_DELIVER), "asked again"
+    at(svc, now + 2).service()
+    var ended = false
+    while app_event()
+        if g_evd.kind == EV_EOF
+            ended = true
+    assert ended, "the end of the stream is delivered"
+    assert svc.tcp_live_connections() == 0, "and the slot is free"
     0

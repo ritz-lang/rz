@@ -160,7 +160,7 @@ images.
   root's `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf`
   (`lx/lib/etcnet.ritz`). The hostname is `--name`, else the short id;
   `/etc/hosts` also names every running named container. `lx run` then
-  publishes each `-p HOST:CTR` (TCP) to that address from its own
+  publishes each `-p HOST:CTR[/udp]` (TCP without the suffix) to that address from its own
   attachment, a session's, and holds the rules until the container exits.
   lxk answers `ip addr` with `lo` and `eth0` (an rtnetlink socket).
   Host tests: `lx/test/test_etcnet.ritz`, `test_container.ritz`,

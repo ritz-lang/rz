@@ -26,12 +26,17 @@ pub enum Served
     Unknown             # no operation of its own: the request stays posted
     Answered(i64)       # done, and a guest task waits for this result
     Unawaited           # done, and nobody waits for the result, 0
+    Pending             # no answer yet: posted still, and offered again
 
 # A personality's side of the hypercall ring.
 pub trait ExitHandler
-    # Serve `slot`, whose operation is not one of libvm's. The vCPU that
-    # posted it has halted; others may be running.
-    fn serve(self: @&Self, memory: @GuestMemory, slot: @HySlot) -> Served
+    # Serve `slot`, posted in ring slot `index`, whose operation is not one
+    # of libvm's. The vCPU that posted it has halted; others may be running.
+    # It never waits long: Pending leaves the guest's other tasks to run on.
+    fn serve(self: @&Self, memory: @GuestMemory, index: i64, slot: @HySlot) -> Served
+    # Sleep until a Pending request may have its answer, at most `ms`
+    # milliseconds. False when nothing came.
+    fn wait(self: @&Self, ms: i64) -> bool
 
 # How long the host may wait for a guest's terminal input. Taking turns,
 # the guest is stopped anyway, so until input comes; with its vCPUs running
@@ -39,11 +44,28 @@ pub trait ExitHandler
 pub enum InputWait
     Block
     Slice
+    Look                # none: another vCPU's or task's request is waiting too
+
+# How long the host may wait for input after the vCPUs parked: `idle`, or
+# not at all when one parked at the end of a slice (`busy`), its task ready
+# to run on.
+pub fn wait_after(busy: bool, idle: InputWait) -> InputWait
+    if busy then InputWait.Look else idle
+
+fn is_look(wait: InputWait) -> bool
+    match wait
+        Look => true
+        Block | Slice => false
+
+# The longest the host waits for a personality's Pending request. The
+# guest's timers and its other tasks' terminal waits are looked at between
+# two.
+const PENDING_WAIT_MS: i64 = 10
 
 # What one pass over the ring did.
 pub struct RingPass
     served: bool            # a slot was completed
-    waiting: bool           # a read or wait is left posted: no input within the InputWait
+    waiting: bool           # a read, a wait or a Pending request is left posted
 
 # `e` as the negative errno a guest reads.
 pub fn refusal(e: Errno) -> i64
@@ -61,16 +83,20 @@ fn await_input(fd: @Fd)
             Err(_) => return            # not pollable: the read decides
 
 # True when `fd` has input, or is not pollable (the read decides), within
-# what `wait` allows.
+# `ms` milliseconds.
+fn ready_within(fd: @Fd, ms: i32) -> bool
+    match wait_readable(fd, ms)
+        Ok(ready) => ready
+        Err(_) => true
+
+# The same, within what `wait` allows.
 fn input_ready(fd: @Fd, wait: InputWait) -> bool
     match wait
         Block =>
             await_input(fd)
             true
-        Slice =>
-            match wait_readable(fd, INPUT_SLICE_MS)
-                Ok(ready) => ready
-                Err(_) => true
+        Slice => ready_within(fd, INPUT_SLICE_MS)
+        Look => ready_within(fd, 0)
 
 # The result of the read `slot` asks for, or None with no input within
 # `wait`. The host read blocks, so the kernel can run the other end of the
@@ -92,8 +118,12 @@ fn finish_read(window: @Window, slot: @HySlot, wait: InputWait) -> Option<i64>
         Err(e) => Some(refusal(e))
 
 # True once the slot's fd has input, or its limit in milliseconds passed. A
-# wait for ever that `wait` cuts short is false.
+# wait for ever that a slice cuts short is false. A look is always true:
+# left posted, the wait would outlive the request beside it, and the next
+# pass would sit on it past a sleep the guest has begun since.
 fn finish_wait(slot: @HySlot, wait: InputWait) -> bool
+    if is_look(wait)
+        return true                     # the guest polls again
     let fd: Fd = fd_borrow(slot.fd as i32)
     if slot.len == WAIT_FOREVER
         return input_ready(@fd, wait)
@@ -112,6 +142,7 @@ fn posted(ring: [u8], index: i64) -> Option<HySlot>
 # What one personality request came to.
 enum Outcome
     Left                # not completed: the request stays posted
+    Later               # the same, and the handler wants it offered again
     Finished            # completed, and nobody waits for the result
     Awaited             # completed, and a guest task waits for the result
 
@@ -119,8 +150,9 @@ enum Outcome
 fn serve_personality<H: ExitHandler>(
     memory: @GuestMemory, handler: @&H, ring: [u8], index: i64, slot: @HySlot,
 ) -> Outcome
-    match handler.serve(memory, slot)
+    match handler.serve(memory, index, slot)
         Unknown => Outcome.Left
+        Pending => Outcome.Later
         Answered(result) =>
             ring_complete(ring, index, result)
             Outcome.Awaited
@@ -135,14 +167,15 @@ fn finish_input(window: @Window, slot: @HySlot, wait: InputWait) -> Option<i64>
         return finish_read(window, slot, wait)
     if finish_wait(slot, wait) then Some(0) else None
 
-# Serve every request on the ring once: the handler's first, since a
-# terminal wait may last until a key, and a guest that posted another
-# request is waiting on it, not on the terminal. An OP_WAIT is put off to
-# the next pass when a guest task has an answer to run with.
-pub fn service_ring<H: ExitHandler>(memory: @GuestMemory, handler: @&H, wait: InputWait) -> RingPass
-    let ring: Span<u8> = memory.window.fixed(RING_GPA, RING_COUNT * (RING_STRIDE as i64))
-    var outcome = RingPass { served: false, waiting: false }
-    var answered: bool = false
+# What offering the handler its requests came to.
+struct Offered
+    served: bool            # one was completed
+    answered: bool          # a guest task has an answer to run with
+    pending: bool           # one is left Pending
+
+# Offer `handler` every request on the ring that is not libvm's, once.
+fn offer<H: ExitHandler>(memory: @GuestMemory, handler: @&H, ring: [u8]) -> Offered
+    var o = Offered { served: false, answered: false, pending: false }
     for i in 0..RING_COUNT
         let slot: HySlot = match posted(ring, i)
             Some(s) => s
@@ -151,21 +184,44 @@ pub fn service_ring<H: ExitHandler>(memory: @GuestMemory, handler: @&H, wait: In
             continue
         match serve_personality(memory, handler, ring, i, @slot)
             Left => pass
+            Later =>
+                o.pending = true
             Finished =>
-                outcome.served = true
+                o.served = true
             Awaited =>
-                outcome.served = true
-                answered = true
+                o.served = true
+                o.answered = true
+    o
+
+# Serve every request on the ring once: the handler's first, since a
+# terminal wait may last until a key, and a guest that posted another
+# request is waiting on it, not on the terminal. The host sleeps for a
+# Pending one only when the guest is `idle` and nothing else was served.
+# Beside a Pending request the terminal gets a look alone, and so does an
+# OP_WAIT once a guest task has an answer to run with.
+pub fn service_ring<H: ExitHandler>(
+    memory: @GuestMemory, handler: @&H, wait: InputWait, idle: bool,
+) -> RingPass
+    let ring: Span<u8> = memory.window.fixed(RING_GPA, RING_COUNT * (RING_STRIDE as i64))
+    var offered: Offered = offer(memory, handler, ring)
+    if offered.pending and idle and not offered.served
+        if handler.wait(PENDING_WAIT_MS)
+            offered = offer(memory, handler, ring)
+    var outcome = RingPass { served: offered.served, waiting: offered.pending }
+    var answered: bool = offered.answered
+    let input: InputWait = wait_after(offered.pending, wait)
     for i in 0..RING_COUNT
         let slot: HySlot = match posted(ring, i)
             Some(s) => s
             None => continue
-        if slot.op != OP_READ and (slot.op != OP_WAIT or answered)
+        if slot.op != OP_READ and slot.op != OP_WAIT
             continue
-        match finish_input(@memory.window, @slot, wait)
+        let allowed: InputWait = if slot.op == OP_WAIT then wait_after(answered, input) else input
+        match finish_input(@memory.window, @slot, allowed)
             Some(result) =>
                 ring_complete(ring, i, result)
                 outcome.served = true
+                answered = true
             None =>
                 outcome.waiting = true
     outcome

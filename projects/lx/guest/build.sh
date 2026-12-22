@@ -10,6 +10,13 @@
 # FEATURE_SH_STANDALONE stay off: the shell must not fork and must not
 # re-exec /proc/self/exe. `make -j8 CC='musl-gcc' HOSTCC='gcc'`.
 #
+# iperf3-musl is iperf 3.17.1 (iperf-3.17.1.tar.gz from downloads.es.net,
+# sha256 84404ca8431b595e86c473d8f23d8bb102810001f15feaf610effd3b318788aa)
+# built in alpine:3.20 with gcc, musl-dev, make and linux-headers:
+#   ./configure --enable-static --disable-shared --without-openssl --without-sctp \
+#       CFLAGS='-O2 -no-pie -fno-pie' LDFLAGS='-static -no-pie --static'
+#   make -C src iperf3 LDFLAGS='-all-static -no-pie' && strip src/iperf3
+#
 # captest uses no libc: plain gcc builds it with the command below.
 set -eu
 cd "$(dirname "$0")"

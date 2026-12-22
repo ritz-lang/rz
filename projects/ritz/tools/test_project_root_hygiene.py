@@ -112,14 +112,16 @@ ELF_FIXTURES: frozenset[str] = frozenset({
     # harland/tools/test_lx_cap_boot.sh, c6test by
     # harland/tools/test_lx_c6_boot.sh, forkstorm (no libc) by
     # harland/tools/test_lx_l9_boot.sh, smptest by
-    # harland/tools/test_lx_smp_boot.sh, and nettest (no libc) by
-    # harland/tools/test_lx_linux_boot.sh.
+    # harland/tools/test_lx_smp_boot.sh, nettest (no libc) by
+    # harland/tools/test_lx_linux_boot.sh, and iperf3-musl by
+    # rperf/tools/iperf3.py.
     "projects/lx/guest/busybox-job",
     "projects/lx/guest/busybox-musl",
     "projects/lx/guest/c6test",
     "projects/lx/guest/captest",
     "projects/lx/guest/forkstorm",
     "projects/lx/guest/hello-musl",
+    "projects/lx/guest/iperf3-musl",
     "projects/lx/guest/l4test",
     "projects/lx/guest/nettest",
     "projects/lx/guest/smptest",

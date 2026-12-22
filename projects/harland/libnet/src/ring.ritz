@@ -22,7 +22,7 @@
 # or an Empty poll, so the actual wait (ShmWait, 229) is not this
 # module's concern.
 
-import net_abi.app { AppDesc, AppAddr, APP_DESC_CAP, APP_ARENA_SIZE, APP_REQ_DEPTH, APP_REQ_SLOT, APP_DEPTH, APP_SLOT, APP_F_NONE, APP_REQ_CTRL_OFF, APP_REQ_DESC_OFF, APP_REQ_ARENA_OFF, APP_EV_CTRL_OFF, APP_EV_DESC_OFF, APP_EV_ARENA_OFF, APP_SERVICE_PARK_OFF, APP_SERVICE_AWAKE, APP_SERVICE_PARKED }
+import net_abi.app { AppDesc, AppAddr, AppSendLimit, MAX_ENDPOINTS, APP_SEND_LIMITS_OFF, APP_DESC_CAP, APP_ARENA_SIZE, APP_REQ_DEPTH, APP_REQ_SLOT, APP_DEPTH, APP_SLOT, APP_F_NONE, APP_REQ_CTRL_OFF, APP_REQ_DESC_OFF, APP_REQ_ARENA_OFF, APP_EV_CTRL_OFF, APP_EV_DESC_OFF, APP_EV_ARENA_OFF, APP_SERVICE_PARK_OFF, APP_SERVICE_AWAKE, APP_SERVICE_PARKED }
 import driver_abi.frame_ring { SpscCtrl }
 import ritzlib.span { span_from_ptr }
 
@@ -114,6 +114,11 @@ pub fn app_req_ring(region: u64) -> AppRing
         slot: APP_REQ_SLOT
     }
 
+impl AppRing
+    # The region a request ring starts.
+    pub fn region(self: @AppRing) -> u64
+        self.ctrl as u64 - APP_REQ_CTRL_OFF
+
 # The event ring of an app-exchange region at `region`.
 pub fn app_ev_ring(region: u64) -> AppRing
     AppRing {
@@ -136,6 +141,29 @@ pub fn app_service_parked(region: u64) -> bool
 pub fn app_mark_service(region: u64, parked: bool)
     let word: u32 = if parked then APP_SERVICE_PARKED else APP_SERVICE_AWAKE
     atomic_store((region + APP_SERVICE_PARK_OFF) as *u32, word)
+
+fn send_limit_at(region: u64, entry: u64) -> *AppSendLimit
+    (region + APP_SEND_LIMITS_OFF + entry * sizeof(AppSendLimit) as u64) as *AppSendLimit
+
+# How many bytes in all stream `handle` may write on the exchange at
+# `region` (net_abi's AppSendLimit). None: the service set no limit.
+pub fn app_send_limit(region: u64, handle: u32) -> Option<u64>
+    for i in 0..MAX_ENDPOINTS as u64
+        let at: *AppSendLimit = send_limit_at(region, i)
+        let owner: *u32 = @at.handle
+        if atomic_load(owner) == handle
+            let limit: *u64 = @at.limit
+            return Some(atomic_load(limit))
+    None
+
+# Set entry `entry` (below MAX_ENDPOINTS) for `handle`; handle 0 frees it.
+# Only the service stores it.
+pub fn app_set_send_limit(region: u64, entry: i64, handle: u32, limit: u64)
+    let at: *AppSendLimit = send_limit_at(region, entry as u64)
+    let bytes: *u64 = @at.limit
+    let owner: *u32 = @at.handle
+    atomic_store(bytes, limit)
+    atomic_store(owner, handle)
 
 # Validate a private copy of the descriptor for sequence `seq`. Ok is the
 # validated length; the caller copies exactly that many bytes from the
@@ -251,6 +279,29 @@ impl AppProducer
         if self.staged > before
             self.commit()
         r
+
+    # The published descriptor at sequence `seq`, which the consumer has not
+    # released: a private copy, as the peer may have rewritten it.
+    pub fn posted_desc(self: @AppProducer, seq: u64) -> AppDesc
+        (*self.ring.descs)[seq & (self.ring.depth - 1)]
+
+    # The first `len` bytes of the slot at sequence `seq`, not a copy. The
+    # caller has checked that `len` fits the ring's slot.
+    pub fn posted_bytes(self: @AppProducer, seq: u64, len: i64) -> [u8]
+        let off: u64 = app_slot_off(seq, self.ring.depth, self.ring.slot)
+        span_from_ptr<u8>(@(*self.ring.arena)[off], len)
+
+    # Rewrite an unreleased event's kind or status in place. The consumer
+    # may be reading the descriptor: each store is one whole field.
+    pub fn set_kind(self: @AppProducer, seq: u64, kind: u16)
+        volatile_store(@(*self.ring.descs)[seq & (self.ring.depth - 1)].kind, kind)
+
+    pub fn set_status(self: @AppProducer, seq: u64, status: i16)
+        volatile_store(@(*self.ring.descs)[seq & (self.ring.depth - 1)].status, status)
+
+    # Wake the consumer with nothing new published.
+    pub fn nudge(self: @AppProducer)
+        atomic_fetch_add(@self.ring.ctrl.wake, 1)
 
 # How many released slots share one read_idx store. A bulk drain tells
 # the producer about free slots in groups of this size, and flush_read
