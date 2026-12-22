@@ -1037,6 +1037,13 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             f"(stopped after {MAX_INSTANCE_DEPTH})",
             where)
 
+    def _add_instance_names(self, struct_manglings: Dict[str, Dict[Tuple[str, ...], str]]) -> None:
+        """Give `struct_manglings` every instance registered so far, structs
+        and enums alike: a type can be the first to name either."""
+        for instances in (self.struct_instantiations, self.enum_instantiations):
+            for (base_name, type_args_key), mangled in instances.items():
+                struct_manglings.setdefault(base_name, {}).setdefault(type_args_key, mangled)
+
     def _register_field_instances(self, generic_def: rast.StructDef,
                                   mapping: Dict[str, rast.Type],
                                   struct_manglings: Dict[str, Dict[Tuple[str, ...], str]]) -> None:
@@ -1048,8 +1055,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         bare = TypeSubstitution(mapping)
         for _, field_type in generic_def.fields:
             self._visit_type(bare.apply(field_type))
-        for (base_name, type_args_key), mangled in self.struct_instantiations.items():
-            struct_manglings.setdefault(base_name, {}).setdefault(type_args_key, mangled)
+        self._add_instance_names(struct_manglings)
 
     def _register_enum_payload_instances(self, generic_def: rast.EnumDef,
                                          mapping: Dict[str, rast.Type],
@@ -1057,17 +1063,13 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         """Register each generic instance a variant payload names under `mapping`.
 
         An enum's payload is a field of the specialised enum, so it needs what
-        `_register_field_instances` gives a struct's fields.  A payload can name
-        an enum instance as readily as a struct one, so both tables are copied
-        into `struct_manglings`, as `_register_body_instances` does.
+        `_register_field_instances` gives a struct's fields.
         """
         bare = TypeSubstitution(mapping)
         for variant in generic_def.variants:
             for field_type in variant.fields:
                 self._visit_type(bare.apply(field_type))
-        for instances in (self.struct_instantiations, self.enum_instantiations):
-            for (base_name, type_args_key), mangled in instances.items():
-                struct_manglings.setdefault(base_name, {}).setdefault(type_args_key, mangled)
+        self._add_instance_names(struct_manglings)
 
     def _register_body_instances(self, fn: rast.FnDef, subst: TypeSubstitution) -> None:
         """Register each generic instance a type in `fn` names under `subst`.
@@ -1093,10 +1095,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             return ty
 
         walk(fn)
-        for instances in (self.struct_instantiations, self.enum_instantiations):
-            for (base_name, type_args_key), mangled in instances.items():
-                subst.struct_manglings.setdefault(base_name, {}).setdefault(
-                    type_args_key, mangled)
+        self._add_instance_names(subst.struct_manglings)
 
     def _scan_for_new_instantiations(self, fn: rast.FnDef) -> None:
         """Scan a specialized function for new generic instantiations.
