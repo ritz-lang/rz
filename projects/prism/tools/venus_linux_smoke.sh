@@ -16,9 +16,15 @@
 # feedback the host writes into host-visible memory, so the first run hangs
 # until its timeout.
 #
+# With MODE=features the guest skips Xorg and vkcube and writes
+# `vulkaninfo --json` for the Venus device to OUT_DIR/venus-<host>.json, and
+# the host's own profile of the same driver goes to OUT_DIR/host-<host>.json:
+# the input of tools/venus_gaps.py (harland/docs/VENUS_FEATURES.md).
+#
 # Usage: tools/venus_linux_smoke.sh [OUT_DIR]
 #        OUT_DIR   serial logs, guest logs and screenshots
 #                  (default: out/venus-linux-smoke)
+#        MODE=smoke|features  what the guest runs (default smoke)
 #        HOSTS="anv nvidia"   the host drivers to run on: anv pins
 #                  renderD128 (Intel), nvidia renderD129; set RENDER_anv /
 #                  RENDER_nvidia to override a node
@@ -31,7 +37,8 @@
 # memfd-backed: QEMU 10.2.1 segfaults with memfd RAM when a blob is freed.
 #
 # Exit: 0 every host passed vulkaninfo and a vkcube run (the default run, or
-# the no_fence_feedback one); 1 a host failed; 3 SETUP ERROR.
+# the no_fence_feedback one), or under MODE=features wrote its profile; 1 a
+# host failed; 3 SETUP ERROR.
 
 set -u
 
@@ -42,6 +49,8 @@ ROOT_DIR="$(dirname "$(dirname "$(dirname "$SCRIPT_DIR")")")"
 OUT="$(realpath -m "${1:-$ROOT_DIR/out/venus-linux-smoke}")"
 HOSTS="${HOSTS:-anv nvidia}"
 CUBE_TIMEOUT="${CUBE_TIMEOUT:-60}"
+MODE="${MODE:-smoke}"
+case "$MODE" in smoke|features) ;; *) echo "SETUP ERROR: MODE=$MODE (smoke, features)" >&2; exit 3;; esac
 KREL="$(uname -r)"
 KERNEL="/boot/vmlinuz-$KREL"
 MODS="/lib/modules/$KREL/kernel"
@@ -101,6 +110,7 @@ chmod +x "$WORK/ir/init"
 # results back.
 cat > "$OUT/guest.sh" <<EOF
 CUBE_TIMEOUT=$CUBE_TIMEOUT
+MODE=$MODE
 EOF
 cat >> "$OUT/guest.sh" <<'EOF'
 export HOME=/root XDG_RUNTIME_DIR=/tmp PATH=/usr/bin:/usr/sbin
@@ -113,6 +123,12 @@ dmesg | grep -E '\[drm\] (features|cap set|Host memory)'
 echo "== vulkaninfo --summary"
 vulkaninfo --summary 2>&1 | sed -n '/^Devices:/,$p'
 echo "RESULT vulkaninfo rc=${PIPESTATUS[0]}"
+if [ "$MODE" = features ]; then
+    rm -f "/out/venus-$TAG.json"
+    vulkaninfo --json=0 -o "/out/venus-$TAG.json" >/dev/null
+    echo "RESULT features rc=$?"
+    exit 0
+fi
 /usr/lib/xorg/Xorg :0 -nolisten tcp -noreset -novtswitch -sharevts \
     -logfile /var/log/Xorg.0.log >/var/log/xorg.out 2>&1 &
 for i in $(seq 50); do xdpyinfo -display :0 >/dev/null 2>&1 && break; sleep 0.2; done
@@ -143,7 +159,12 @@ for host in $HOSTS; do
     esac
     rn_var="RENDER_$host"; rn="${!rn_var:-$rn_default}"
     [ -r "$rn" ] || setup_error "$rn is not readable"
-    rm -f "$OUT/guest-$host.log" "$OUT"/cube-"$host"-*.png
+    rm -f "$OUT/guest-$host.log" "$OUT"/cube-"$host"-*.png "$OUT/venus-$host.json"
+    if [ "$MODE" = features ]; then
+        # The host driver behind the device, for venus_gaps.py's blame.
+        VK_LOADER_DRIVERS_SELECT="$select" vulkaninfo --json=0 -o "$OUT/host-$host.json" >/dev/null 2>&1 \
+            || setup_error "host vulkaninfo --json failed for $host"
+    fi
     echo "== $host: $rn, VK_LOADER_DRIVERS_SELECT=$select"
     # VK_LOADER_DRIVERS_SELECT reaches virgl_render_server, which QEMU starts.
     VK_LOADER_DRIVERS_SELECT="$select" timeout $((CUBE_TIMEOUT * 2 + 180)) \
@@ -167,6 +188,12 @@ for host in $HOSTS; do
         echo "FAIL $host: qemu exited $qemu_rc ($OUT/serial-$host.log)"; FAIL=1
     elif ! grep -q 'RESULT vulkaninfo rc=0' "$log"; then
         echo "FAIL $host: vulkaninfo"; FAIL=1
+    elif [ "$MODE" = features ]; then
+        if grep -q 'RESULT features rc=0' "$log" && [ -s "$OUT/venus-$host.json" ]; then
+            echo "PASS $host: $OUT/venus-$host.json"
+        else
+            echo "FAIL $host: vulkaninfo --json"; FAIL=1
+        fi
     elif ! grep -qE 'RESULT vkcube-[a-z-]+ rc=0 ' "$log"; then
         echo "FAIL $host: vkcube, with and without fence feedback"; FAIL=1
     else
