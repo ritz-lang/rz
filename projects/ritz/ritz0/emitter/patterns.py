@@ -17,6 +17,7 @@ from monomorph import resolve_alias_in
 from tail_value import arm_diverges, value_tails
 import bool_rules
 import match_coverage
+from match_place import Matched
 import binder_names
 from name_resolver import BUILTIN_ENUM_VARIANTS
 from emitter.common import (EmitError, NoValue, _PASS_ARM, has_no_value)
@@ -56,7 +57,8 @@ class PatternEmitter:
     """Pattern and match emission for `LLVMEmitter`; mixed in with its bases."""
 
     def _bind_arm_name(self, name: str, val: ir.Value, ty: ir.Type,
-                       place: Optional[ir.Value] = None) -> None:
+                       place: Optional[ir.Value] = None,
+                       matched: Optional[Matched] = None) -> None:
         """Bind an arm's name (a payload's, or the arm's own) for its body.
 
         Name lookup tries `self.locals` (the `var`s) before `self.params`, and a
@@ -71,14 +73,15 @@ class PatternEmitter:
         it for _let_place.
 
         `place` is the payload's own address when the match binds in place
-        (_enum_match_slot): `@name` is then that address, while `name`
-        itself reads the copy `val`.
+        (_enum_match_slot): `@name` is then that address, until the arm
+        `matched` names writes the place (_arm_place), while `name` itself
+        reads the copy `val`.
         """
         self.locals.pop(name, None)
         self.params[name] = (val, ty)
         self._arm_values[name] = val
         if place is not None:
-            self._arm_places[name] = (val, place)
+            self._arm_places[name] = (val, place, matched)
 
     def _emit_match(self, expr: rast.Match) -> ir.Value:
         """Emit a match expression.
@@ -160,20 +163,22 @@ class PatternEmitter:
     def _through_ref(self, place: rast.Expr) -> bool:
         """A field step of `place` reads through a reference or pointer, or
         it starts at `*r` or at a payload with a place."""
+        use = place
         while isinstance(place, (rast.Field, rast.Grouped)):
             if isinstance(self._infer_ritz_type(place.expr), (rast.RefType, rast.PtrType)):
                 return True
             place = place.expr
         if isinstance(place, rast.Ident):
-            return self._arm_place(place.name) is not None
+            return self._arm_place(place.name, use) is not None
         return isinstance(place, rast.UnaryOp) and place.op == '*'
 
     def _rooted_at_arm_place(self, place: rast.Expr) -> bool:
         """`place` is a payload with a place, or a field of one: its value
         is that binding's copy, which the live place may no longer hold."""
+        use = place
         while isinstance(place, (rast.Field, rast.Grouped)):
             place = place.expr
-        return isinstance(place, rast.Ident) and self._arm_place(place.name) is not None
+        return isinstance(place, rast.Ident) and self._arm_place(place.name, use) is not None
 
     def _lent_scrutinee_place(self, scrut: rast.Expr) -> Optional[ir.Value]:
         """The address of an enum scrutinee reached through a reference
@@ -1077,6 +1082,7 @@ class PatternEmitter:
         for i, (arm, arm_block) in enumerate(zip(expr.arms, arm_blocks)):
             self.builder.position_at_end(arm_block)
             pattern = arm.pattern
+            matched = Matched(arm, expr.expr)
             # The arm's payload bindings drop at its end.
             if scrut_flag is not None:
                 self._push_drop_scope()
@@ -1110,7 +1116,7 @@ class PatternEmitter:
                         field_place = None if held is None else self._enum_field_ptr(
                             held, data_index, field_offsets[j], llvm_field_type)
                         self._bind_arm_name(field_pattern.name, field_val, llvm_field_type,
-                                            field_place)
+                                            field_place, matched)
                         # Also store the Ritz type for field access on reference types
                         self.ritz_types[field_pattern.name] = field_type
                         if scrut_flag is not None and takes:
@@ -1135,7 +1141,7 @@ class PatternEmitter:
                     None, rast.NamedType(None, enum_name, []), mutable=True)
             elif binds_scrutinee:
                 scrut_val = self.builder.load(enum_alloca)
-                self._bind_arm_name(pattern.name, scrut_val, enum_type, held)
+                self._bind_arm_name(pattern.name, scrut_val, enum_type, held, matched)
                 self.ritz_types[pattern.name] = rast.NamedType(None, enum_name, [])
                 if scrut_flag is not None and takes:
                     # The binding took the scrutinee (its drop flag is

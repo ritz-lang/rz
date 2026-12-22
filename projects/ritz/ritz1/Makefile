@@ -65,6 +65,7 @@ SOURCES = \
 	ast_stmt_syntax \
 	child_block \
 	ast_query \
+	match_place \
 	unreachable_call \
 	async_ast \
 	async_try \

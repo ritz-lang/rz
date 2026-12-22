@@ -27,6 +27,7 @@ import future_rules
 import ref_rules
 import ritz_ast as rast
 from instance_site import add_notes
+from match_place import Matched
 from monomorph import bind_type_params, mangle_generic_name, TypeSubstitution
 from monomorph_core import display_generic_name, instance_display_name
 from name_resolver import (BUILTIN_GENERICS, BUILTIN_VARIANTS, INTRINSICS,
@@ -1852,7 +1853,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             self._push_scope()
             self._check_pattern(arm.pattern, match_type, expr.lends_payload)
             if in_place is not None:
-                self._note_in_place(arm.pattern, in_place[0])
+                self._note_in_place(arm.pattern, in_place[0], Matched(arm, expr.expr))
             if arm.guard:
                 guard_type = self._infer_type(arm.guard)
                 if not self._is_bool_or_opaque(guard_type):

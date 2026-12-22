@@ -50,13 +50,13 @@ class ExprEmitter:
         if span is not None:
             self._emit_span = span   # where its temporaries are
         # A value read inside an address (`@p.a[q.i]`'s `q.i`) reads copies.
-        saved_addressing = self._addressing_place
-        self._addressing_place = False
+        saved_use = self._place_use
+        self._place_use = None
         try:
             val = self._emit_expr_core(expr)
         finally:
             self._emit_span = saved_span
-            self._addressing_place = saved_addressing
+            self._place_use = saved_use
         if getattr(expr, 'drop_temp', None) is not None:
             self._own_temporary(expr, val)
         self._value_origin[id(val)] = (val, expr)

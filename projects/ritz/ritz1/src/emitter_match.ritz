@@ -51,6 +51,8 @@ import types
 import ast_helpers
 import tokens_gen
 import emitter_core
+import match_place    # ArmPlace, Matched
+import compile_arena  # compile_new
 import emitter_seam   # emit_expr / emit_stmt / ...: the emit table
 import text_bridge      # StrView views of the older *u8 text APIs
 import emitter_abi   # sret / byval moved out of emitter_core
@@ -364,7 +366,7 @@ fn emit_struct_payload_bind(s: *EmitterState, arm: *MatchArm, slot_reg: i32, enu
     add_local_struct(s, arm_inner_name(arm), alloca_reg, TypeKind.Struct, st_name)
     let base: i32 = match_place_base(s)
     if base != 0
-        last_local_at(s, emit_payload_ptr(s, base, enum_name, sel))
+        last_local_at(s, arm, emit_payload_ptr(s, base, enum_name, sel))
 
 # bind `V(a)` / `Some(a)` to a copy of an array payload, at the
 # `[N]T` the variant declares (variant_array_type), as a `let a: [N]T` is
@@ -867,7 +869,7 @@ fn emit_arm_payload_bind(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut
     emit_store_typed(s, bind_llvm, payload_reg, alloca_reg)
     add_local(s, arm_inner_name(arm), alloca_reg, bind_type)
     if place_ptr != 0
-        last_local_at(s, place_ptr)
+        last_local_at(s, arm, place_ptr)
     narrow_note_binding(s, arm_inner_name(arm), bind_it)
     # A fn-typed payload (`Paint(fn(@&Buf))`) binds a callee: its calls take
     # the variant field's signature, not i64s.
@@ -949,7 +951,7 @@ fn emit_match_arm_body(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut_s
             bind_scrutinee_copy(s, arm_name(arm), enum_name, scrut_reg)
             let whole_at: i32 = match_place_base(s)
             if whole_at != 0
-                last_local_at(s, whole_at)
+                last_local_at(s, arm, whole_at)
             # of a move-only scrutinee the match owns, the
             # binding takes it (the scrutinee's flag clears): it drops once.
             own_match_payload(s, arm_name(arm))
@@ -2279,7 +2281,7 @@ fn match_keep_place(s: *EmitterState, typed: *Expr, slot: i32, via_lvalue: bool)
     if via_lvalue and placed_root_local(s, typed).is_some()
         base = emit_place_addr(s, typed).unwrap_or(0)
     if base > 0
-        s.fcx.match_binds = PayloadBind.InPlace(base)
+        s.fcx.match_binds = PayloadBind.InPlace(base, typed)
 
 # The root of a field chain: `r` of `r.a.b`.
 fn member_root(e: *Expr) -> *Expr
@@ -2288,14 +2290,28 @@ fn member_root(e: *Expr) -> *Expr
         root = root.left
     root
 
-# The local a field chain starts at, when that local is a match binding
-# with a place (LocalVar.place).
+# `loc`'s place (LocalVar.place), or the place that is in, may have been
+# written by `use`.
+fn place_written(s: *EmitterState, loc: *LocalVar, use: *Expr) -> bool
+    if loc == null or not lv_has_place(loc)
+        return false
+    if loc.place.matched.write_reaches(use)
+        return true
+    match loc.place.matched.root()
+        Some(root) => place_written(s, find_local_struct_name(s, root), use)
+        None => false
+
+# The local the field chain `e` starts at, when that local is a match binding
+# with a place, and `e` is in it: not where the arm may have written the place
+# first, but for a move-only payload, whose copy holds what the write dropped.
 fn placed_root_local(s: *EmitterState, e: *Expr) -> Option<*LocalVar>
     let root: *Expr = member_root(e)
     if root.kind != ExprKind.Ident
         return None
     let loc: *LocalVar = find_local_struct_name(s, ident_sv(root))
     if loc == null or not lv_has_place(loc)
+        return None
+    if place_written(s, loc, e) and not own_type_is_move_only(s, lv_name(loc))
         return None
     Some(loc)
 
@@ -2308,20 +2324,26 @@ pub fn emit_place_addr(s: *EmitterState, op: *Expr) -> Option<i32>
         None => return emit_lvalue_ptr(s, op)
     let name: StrView = loc.name
     let copy_reg: i32 = loc.reg
-    loc.reg = loc.place
+    loc.reg = loc.place.reg
     let addr: Option<i32> = emit_lvalue_ptr(s, op)
     # emitting may grow the locals, moving `loc`: find it again.
     find_local_struct_name(s, name).reg = copy_reg
     addr
 
-# Record `place` as the newest local's place (LocalVar.place).
-fn last_local_at(s: *EmitterState, place: i32)
-    local_at(s, (s.fcx.locals.len() as i32) - 1).place = place
+# Record `reg` as the place of the newest local, which `arm` bound
+# (LocalVar.place).
+fn last_local_at(s: *EmitterState, arm: *MatchArm, reg: i32)
+    match s.fcx.match_binds
+        PayloadBind.InPlace(_, scrutinee) =>
+            let place: *ArmPlace = compile_new<ArmPlace>()
+            *place = ArmPlace { reg: reg, matched: Matched { arm: arm, scrutinee: scrutinee } }
+            local_at(s, (s.fcx.locals.len() as i32) - 1).place = place
+        PayloadBind.Copy | PayloadBind.Lend => pass
 
 # The scrutinee's place the match keeps for its payloads, or 0.
 fn match_place_base(s: *EmitterState) -> i32
     match s.fcx.match_binds
-        PayloadBind.InPlace(base) => base
+        PayloadBind.InPlace(base, _) => base
         PayloadBind.Copy | PayloadBind.Lend => 0
 
 # The match is `match @&place`: its payloads are `@&T` into the place.
@@ -2341,7 +2363,7 @@ fn match_reached_through_ref(s: *EmitterState, e: *Expr) -> bool
     let loc: *LocalVar = find_local_struct_name(s, ident_sv(root))
     if loc == null
         return false
-    if lv_has_place(loc)
+    if placed_root_local(s, e).is_some()
         return true
     let k: TypeKind = lv_var_type(loc)
     root != e and (k == TypeKind.Ref or k == TypeKind.MutRef or k == TypeKind.Ptr)

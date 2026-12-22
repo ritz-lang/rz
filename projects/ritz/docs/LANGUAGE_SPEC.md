@@ -4900,8 +4900,8 @@ fn main() -> i32
 `match @place` reads the place without moving it. Its payloads bind as copies,
 as a plain `match`'s do, taken when the arm starts: an arm that writes the
 place (`self.held = None`) still reads the payload it matched. The address of
-a payload is not the copy's, though: `@c` is the payload inside the place. So
-it is for a match on a place reached through a reference (`match r` for
+a payload is not the copy's, though: `@c` is the payload inside the place,
+until the arm writes that place (below). So it is for a match on a place reached through a reference (`match r` for
 `r: @E`, `match *r`, `match r.f`) and for a match on such a payload, so a
 reference into a value nested in an enum the caller lent can be returned:
 
@@ -4929,6 +4929,72 @@ fn main() -> i32
         Some(c) => c.n as i32
         None => 0
 ```
+
+Once the arm may have written the place, `@c` is the binding's own copy, so it
+lends the value the arm matched, as reading `c` does. A write is an assignment of
+the place or of anything that holds it (`self.a = v` for a match on `self.a.b`;
+any two indexes count as equal), or an `@&` of the place. It counts at each `@c`
+that some path reaches from it: a branch that writes and then returns changes
+nothing after it. The copy ends with the arm, so returning that `@c` is an error
+(§13.5):
+
+```ritz
+import ritzlib.option
+
+struct Grab
+    x: i32
+
+struct Pointer
+    grab: Option<Grab>
+
+fn x_of(g: @Grab) -> i32
+    g.x
+
+impl Pointer
+    fn release(self: @&Pointer) -> i32
+        match self.grab
+            Some(g) =>
+                self.grab = None
+                x_of(@g)            # the grab the arm matched
+            None => 0
+
+    fn held(self: @&Pointer, expired: bool) -> Option<@Grab>
+        match self.grab
+            Some(g) =>
+                if expired
+                    self.grab = None
+                    return None
+                Some(@g)            # the grab in `self`
+            None => None
+
+fn main() -> i32
+    var p = Pointer { grab: Some(Grab { x: 7 }) }
+    p.release()
+```
+
+```ritz expect-error="cannot return a reference to local `g`: it ends with the fn"
+import ritzlib.option
+
+struct Grab
+    x: i32
+
+struct Pointer
+    grab: Option<Grab>
+
+fn take(p: @&Pointer) -> @Grab
+    match p.grab
+        Some(g) =>
+            p.grab = None
+            return @g
+        None => unreachable("no grab")
+
+fn main() -> i32
+    0
+```
+
+Two things are not covered. A write made by a call the arm makes (`self.reset()`)
+isn't seen. And `@c` of a move-only payload is always the payload in the place:
+writing the place drops the matched value, so its copy holds nothing to lend.
 
 ---
 
