@@ -831,8 +831,10 @@ def test_hand_built_spans_counts_a_view_of_a_local_array_only(tmp_path):
         "    read(span_from_ptr<u8>(v.data, v.len))\n"       # no local array
         "    read(span_from_ptr<u8>(@other[0], 3))\n"        # not declared here
         "    # span_from_ptr<u8>(@buf[0], 1)\n"              # a comment
+        "    let words: []StrView = [\"a\", \"b\"]\n"
+        "    run(span_from_ptr<StrView>(@words[0], 1))\n"    # counted: a `[]T` local
     )
-    assert count_hand_built_spans(text) == [(4, "argv"), (5, "buf")]
+    assert count_hand_built_spans(text) == [(4, "argv"), (5, "buf"), (10, "words")]
     # Totalled per project; a `[]T` local lent with `@b` is not counted.
     _tree(tmp_path, {
         "proj/a/m.ritz": "fn f()\n    var b: [2]u8 = [0; 2]\n    g(span_from_ptr<u8>(@b[0], 2))\n",

@@ -135,11 +135,11 @@ HAND-BUILT SPANS (#6808)
 
 ``--hand-built-spans`` counts calls ``span_from_ptr(@x[0], n)`` (``@&x``, and
 ``span_from_ptr<T>``, too) whose ``x`` is declared in the same file as an
-array local, ``let x: [N]T`` or ``var x: [N]T``, grouped by project like
+array local (``let`` or ``var``, ``[N]T`` or ``[]T``), grouped by project like
 ``--c-literals``.  STANDARD.md S-PTR-8: a run of values is an array literal,
 a ``[]T`` local or a ``Vec``, lent as ``@x`` or passed straight to a
 ``[T]`` slot, never elements stored by hand beside a count kept in step.
-tools/test_standard_callers.py pins the count per project, down only.
+tools/test_standard_callers.py holds the count at 0 in every project.
 """
 
 from __future__ import annotations
@@ -848,12 +848,12 @@ def c_literals_by_project(roots: list[Path]) -> dict[str, int]:
 
 
 HAND_SPAN_RE = re.compile(r"(?<![\w.])span_from_ptr\s*(?:<[^>()]*>)?\s*\(\s*@&?\s*(\w+)\s*\[\s*0\s*\]")
-ARRAY_LOCAL_RE = re.compile(r"^\s*(?:let|var)\s+(\w+)\s*:\s*\[[^\]]+\]")
+ARRAY_LOCAL_RE = re.compile(r"^\s*(?:let|var)\s+(\w+)\s*:\s*\[[^\]]*\]")
 
 
 def count_hand_built_spans(text: str) -> list[tuple[int, str]]:
     """(line, name) of each `span_from_ptr(@x[0], n)` in `text` whose `x` the
-    same file declares as an `[N]T` local (S-PTR-8)."""
+    same file declares as an `[N]T` or `[]T` local (S-PTR-8)."""
     lines = text.split("\n")
     arrays = {m.group(1) for ln in lines if (m := ARRAY_LOCAL_RE.match(strip_comment(ln)))}
     return [(i, m.group(1)) for i, ln in enumerate(lines, 1)

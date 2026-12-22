@@ -540,9 +540,9 @@ as a `[T]` view, or held as a `[]T` array whose length is the literal's
 `span_from_ptr(@argv[0], argc)` on: the count and the stores have to be kept in
 step by hand, and the slots past the count are garbage a later edit will read.
 
-Enforced by: `make tools-ratchets`. `tools/test_standard_callers.py` pins each
-project's count of `span_from_ptr(@x[0], n)` over a local array
-(`standard_report.py --hand-built-spans`) down-only. A whole local array is
+Enforced by: `make tools-ratchets`. `tools/test_standard_callers.py` allows no
+`span_from_ptr(@x[0], n)` over a local array in any project
+(`standard_report.py --hand-built-spans`). A whole local array is
 `@x` (`@&x` for a callee that fills it); a prefix of it is a slice of that
 span, `let all: [u8] = @buf` then `all[0..n]`.
 

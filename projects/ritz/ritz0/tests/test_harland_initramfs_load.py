@@ -71,9 +71,6 @@ pub fn klog_hex_width(n: u64, width: i32) -> i32
 
 pub fn klog_hex_prefix(n: u64) -> i32
     return 0
-
-pub fn klog_uptime_ns() -> u64
-    return 0
 """
 
 # initramfs_load "panics" through halt_loop; here it returns and counts the
