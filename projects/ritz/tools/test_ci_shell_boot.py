@@ -186,8 +186,9 @@ open(out, "wb").close()
 
 REPLIES = {
     "echo hi": "hi\n",
-    # SESSION's pwd, then PATH_SESSION's, in the order they run.
-    "pwd": ["/\n", "/etc\n", "/\n", "/\n", "/bin\n", "/etc\n", "/etc\n", "/x\n", "/x\n"],
+    # SESSION's pwd, then PATH_SESSION's and HOME_SESSION's, in the order they run.
+    "pwd": ["/\n", "/etc\n", "/\n", "/\n", "/bin\n", "/etc\n", "/etc\n", "/x\n", "/x\n",
+            "/home/harland\n"],
     "ls": "cat   init  rzsh\n",
     "ls -1": "cat\ninit\nrzsh\n",
     # The standalone /bin/ls: a long line for -l and a column
@@ -216,6 +217,11 @@ REPLIES = {
     "./cat ./../etc//hostname": "harland\n",
     "ls ..": "bin  etc\n",
     "cd nowhere": "cd: nowhere: cannot change directory\n",
+    # The default account's environment, and the programs that find ~ by it.
+    "echo $HOME $USER $LOGNAME $SHELL": "/home/harland harland harland /bin/rzsh\n",
+    "ssh-keygen -l": "ssh-keygen: cannot read key file /home/harland/.ssh/id_ed25519: No such file or directory\n",
+    "deckard init -q /tmp/home-repo; echo $?": "0\n",
+    "deckard -C /tmp/home-repo status --short": "?? seen\n",
     "echo after-cat": "after-cat\n",
     # A background sleep's job notice names its pid, and the kernel keeps its
     # argv: cmdline_session reads it back, NUL-separated.

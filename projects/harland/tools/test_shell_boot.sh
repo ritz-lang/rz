@@ -22,6 +22,10 @@
 #                         pwd` and more: shell_session.py's PATH_SESSION
 #                         (userspace resolves, the kernel takes absolute
 #                         paths only)
+#     echo $HOME $USER $LOGNAME $SHELL
+#                      -> /home/harland harland harland /bin/rzsh; `cd`,
+#                         ssh-keygen and `deckard status` then find ~ with no
+#                         export: shell_session.py's HOME_SESSION
 #     echo after-cat   -> after-cat (the shell survives a child's exit)
 #     rz --version     -> rz 0.1.0
 #     rz --help        -> the usage text

@@ -8,6 +8,7 @@ NAMESPACE that reaches `/etc/authd/`.
 | Module | What it is |
 |---|---|
 | `lib/account.ritz` | an account: name, stable id, display name, home, login bundle, password hash, keys, personal phrase |
+| `lib/login_env.ritz` | the environment every session starts with, `/home/<name>`, and the image's default account |
 | `lib/password.ritz` | Argon2id hashes (cryptosec) and their PHC string form |
 | `lib/keys.ritz` | an account's X25519 key pair and home key, sealed under the password and the recovery code |
 | `lib/store.ritz` | the store: `/etc/authd/accounts`, saved whole by rename, mode 0600 |

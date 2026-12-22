@@ -3310,7 +3310,6 @@ pub struct ChannelPair
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `channel_create` | `fn() -> Result<ChannelPair, Errno>` | A new channel pair, both endpoints in the caller's table with SEND, RECV and GRANT. `Err(Perm)` without a channel capability, `Err(NoMem)` when the table is full |
-| `ChannelPair.close` | `fn(self: @ChannelPair) -> Result<(), Errno>` | Drop both of the caller's handles, leaving the ends it granted with their holders. Both are tried; the first error is returned |
 | `resolver_narrow` | `fn(Option<u32>) -> Result<(), Errno>` | Replace every resolver capability with one READ-only capability for the profile, or drop them all for `None`. `Err(Inval)` above `0xFFFF`, `Err(Perm)` without one or when a narrowed one is asked for another profile, `Err(NoMem)` when the table is full |
 | `sysfs_register` | `fn(StrView) -> Result<CapHandle, Errno>` | Register a `/sys` prefix this process serves and return the service handle. `Err(Inval)` when it is empty, longer than 64 bytes, not under `/sys`, `/sys` itself, or ends in `/`; `Err(Exist)` when the kernel or another service owns it; `Err(Perm)` without a table; `Err(NoMem)` with no slot |
 | `serve_resolver` | `fn() -> Result<(), Errno>` | Take the resolver service. `Err(Perm)` without GRANT on a resolver capability, `Err(Exist)` while another live process serves |
@@ -3339,6 +3338,7 @@ about are `CAP_TYPE_CHANNEL` (2), `CAP_TYPE_NAMESPACE` (7),
 | `h.rights()` | `fn() -> Option<u32>` | The rights the caller holds it with; `None` when it does not hold it, and on Linux |
 | `h.narrow(rights)` | `fn(u32) -> Result<CapHandle, Errno>` | A new handle on the same object holding only `rights` of this one's, to seed into a child that should do less. `Err(BadF)` without `CAP_RIGHT_DERIVE`, `Err(NoMem)` when the table is full |
 | `end.exchange()` | `fn() -> Result<CapHandle, Errno>` | The caller's exchange of this `ResolverAttach` end. `Err(Perm)` without the capability, `Err(Again)` when the inbox is full, `Other(19)` for the kernel's ENODEV |
+| `pair.close()` | `fn() -> Result<(), Errno>` | Drop both of the caller's handles, leaving the ends it granted with their holders. Both are tried; the first error is returned |
 
 ```ritz
 import ritzlib.cap

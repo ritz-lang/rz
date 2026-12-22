@@ -672,7 +672,7 @@ boot_home() {
 # The /home-persistence gate: a fresh
 # qcow2 disk, a boot that writes a token under /home/harland, a second boot
 # of the SAME disk that reads it back. Without a persistent /home (or
-# without ensure_home_dir's mkdir) the write boot's /home/harland does not
+# without init's mkdir of the home) the write boot's /home/harland does not
 # exist on the mounted pool, so nothing survives to the second
 # boot; a disk that was wrongly reformatted on the second boot would lose it
 # the same way. Either failure shows up as the read boot's `cat` printing
@@ -1036,6 +1036,7 @@ stage_session() {
     if [ "$rc" -eq 0 ]; then
         for marker in "TILE one terminal tile inside the margin" \
                       "ECHO before Enter" "MIDLINE insert at the caret" "CLEAR" \
+                      'TOOL echo $HOME $USER $LOGNAME $SHELL' "TOOL ssh-keygen -l" \
                       "TOOL /bin/deckard --help" "TOOL /bin/grab --help" "TOOL /bin/ssh-keygen -h" \
                       "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen" \
                       "${CHORD_MARKERS[@]}" \
@@ -1060,6 +1061,7 @@ stage_session() {
     echo "PASS: one Ctrl-C stopped a running ping and returned the prompt"
     echo "PASS: the login opens an empty desktop with its clock, the last terminal's exit keeps the session, and Alt+Shift+Q logs out"
     echo "PASS: Alt+Enter tiles terminals, Alt+Space cycles the layout, Alt+1..Alt+0 switch among ten desktops, exit retiles, and Alt+\` launches into a tile"
+    echo "PASS: the terminal has the default account's HOME, USER, LOGNAME and SHELL, and ssh-keygen finds ~/.ssh"
     echo "PASS: deckard --help, grab --help and ssh-keygen -h ran from the shell"
     echo "PASS: Indium renders at $(resolution "$out") (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
     echo "Indium first frame, no serial: $(frame_time "$out")s"
