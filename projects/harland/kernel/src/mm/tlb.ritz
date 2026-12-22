@@ -30,11 +30,12 @@
 #   waits for every acknowledgement before the frame is reused.
 # - Mapping needs no message: x86 caches no not-present translation.
 #
-# No deadlock (§2): only the BSP sends requests and busy-waits, taking only
-# replies to its own request; an AP serves its mailbox at every safe point
-# and never waits on another CPU. The wait has no deadline: giving up would
-# free a frame another CPU may still reach. It logs once if the owner is
-# slow, and keeps waiting.
+# No deadlock (§2): only the BSP sends UNMAP; any CPU may ask for a
+# KERNEL_INVLPG, as a kfree that trims the heap does on an AP. A CPU that
+# waits for a reply answers the KERNEL_INVLPGs it meets (sync/mbox.ritz
+# mbox_set_aside), so two CPUs that wait for each other both get their ack.
+# The wait has no deadline: giving up would free a frame another CPU may
+# still reach. It logs once if the owner is slow, and keeps waiting.
 
 import ritzlib.option
 import ritzlib.result
@@ -42,7 +43,7 @@ import ritzlib.strview { StrView }
 import klog { klog }
 import io { cpu_pause }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
-import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_map_started }
+import arch.x86_64.cpu_map { BSP_CPU, MAX_CPUS, num_cpus, cpu_map_started }
 import sync.mbox { MboxMsg, MBOX_UNMAP, MBOX_UNMAP_DONE, MBOX_KERNEL_INVLPG, MBOX_KERNEL_INVLPG_DONE, mbox_msg, mbox_post, mbox_take, mbox_drop_stray, mbox_set_aside }
 import mm.pmm { PAGE_SIZE }
 import mm.vmm { vmm_clear_leaf_in, vmm_quarantine_leaf_in, vmm_flush_space, vmm_unmap_kernel_page, vmm_flush_tlb, vmm_flush_tlb_all, vmm_pcid_enabled }
@@ -60,9 +61,9 @@ pub const TLB_INVLPG_MAX: u64 = 32
 # The wait logs once after this long without a reply (and keeps waiting).
 const TLB_SLOW_US: u64 = 10000000   # 10 s
 
-# The id of the last request this CPU sent: a reply carrying another is a
-# late one and is dropped. Only the BSP sends requests (§2).
-var tlb_request_id: u64 = 0
+# The id of the last request each CPU sent (the sender alone writes its
+# own): a reply carrying another is a late one and is dropped.
+var tlb_request_id: [64]u64     # MAX_CPUS
 
 # Flush `pages` kernel-half pages from `vaddr` on this CPU. Without PCID:
 # one invlpg each up to TLB_INVLPG_MAX, else (or with `pages` 0) a CR3
@@ -110,11 +111,15 @@ pub fn tlb_serve(kind: u32, pml4: u64, vaddr: u64, pages: u64, mode: u64) -> u64
     0
 
 # A CPU other than this one that can serve a request: a valid, started index.
+# The BSP always can: it runs from power-on, but is flagged started only once
+# the scheduler is (proc/sched.ritz sched_start).
 fn is_remote(cpu: i32) -> bool
-    cpu >= 0 and cpu < MAX_CPUS and cpu != cpu_index() and cpu_map_started(cpu) != 0
+    if cpu < 0 or cpu >= MAX_CPUS or cpu == cpu_index()
+        return false
+    cpu == BSP_CPU or cpu_map_started(cpu) != 0
 
 # The next `kind` message in this CPU's mailbox, waiting for it as long as
-# it takes (anything else is a late reply, dropped). `what` names the wait
+# it takes (anything else is set aside). `what` names the wait
 # in the one log line a slow one gets.
 fn tlb_next_reply(kind: u32, what: StrView) -> MboxMsg
     let me: i32 = cpu_index()
@@ -145,11 +150,13 @@ fn tlb_wait_unmap_done(from: i32, id: u64) -> MboxMsg
 
 # Post request `msg` (its arg[0] set to a new id) to `cpu`; the id.
 fn tlb_post(cpu: i32, msg: MboxMsg) -> u64
-    tlb_request_id = tlb_request_id + 1
+    let me: i32 = cpu_index()
+    let id: u64 = tlb_request_id[me] + 1
+    tlb_request_id[me] = id
     var m: MboxMsg = msg
-    m.arg[0] = tlb_request_id
+    m.arg[0] = id
     mbox_post(cpu, m)
-    tlb_request_id
+    id
 
 # Clear (TLB_CLEAR) or quarantine (TLB_QUARANTINE) `pages` 4 KiB leaves from
 # `vaddr` in process `pid`'s page table `pml4`, on `cpu`, the CPU the
@@ -201,7 +208,7 @@ pub fn tlb_kernel_shootdown(vaddr: u64, pages: u64) -> i32
 
 # Flush `pages` kernel-half pages from `vaddr` on every started CPU, this
 # one included, and wait for each: after it no CPU can reach a frame through
-# a leaf the caller cleared there. The BSP only, as every request.
+# a leaf the caller cleared there. Any CPU may call it.
 pub fn tlb_kernel_flush_everywhere(vaddr: u64, pages: u64)
     tlb_flush_here(vaddr, pages)
     tlb_kernel_shootdown(vaddr, pages)

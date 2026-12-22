@@ -67,7 +67,8 @@ extern fn net_publish_serve(pid: u64, handle: u64)
 # Every mailbox post sends it.
 pub const KICK_VECTOR: u8 = 240
 
-# Message kinds. Requests come from the BSP; each reply goes to `from`.
+# Message kinds. Requests come from the BSP, but KERNEL_INVLPG from any CPU
+# (a kfree on an AP can trim the heap); each reply goes to `from`.
 pub const MBOX_CALL: u32 = 1        # run AP call arg[1]; reply CALL_DONE
 pub const MBOX_CALL_DONE: u32 = 2   # arg[0] the request id, arg[1] the status (i64)
 pub const MBOX_PING: u32 = 3        # reply PONG echoing arg[0]
@@ -151,6 +152,9 @@ var mbox_full_waits: [64]u64
 # alone). One per CPU is enough: its sender (net.ritz) keeps at most one in
 # flight across the machine.
 var mbox_kept_publish: [64]Option<MboxMsg>
+# A request a reply wait took, kept the same way. One per CPU is enough: only
+# the BSP sends the kinds kept here, one at a time.
+var mbox_kept_request: [64]Option<MboxMsg>
 
 # A message of `kind` from this CPU, arguments zero.
 pub fn mbox_msg(kind: u32) -> MboxMsg
@@ -186,6 +190,7 @@ pub fn mbox_init()
         mbox_full_episode[cpu] = 0
         mbox_full_waits[cpu] = 0
         mbox_kept_publish[cpu] = None
+        mbox_kept_request[cpu] = None
         var i: u64 = 0
         while i < MBOX_SLOTS
             (*slot_of(cpu, i)).seq = i
@@ -276,11 +281,13 @@ pub fn mbox_take(cpu: i32) -> Option<MboxMsg>
     Some(msg)
 
 # Work for CPU `cpu`'s safe point: a published message at the head, a kick
-# not drained since, or a NET_PUBLISH a reply wait kept.
+# not drained since, or a message a reply wait kept.
 pub fn mbox_has_work(cpu: i32) -> bool
     if not valid_cpu(cpu)
         return false
-    if atomic_load(@pc_kick_pending[cpu]) != 0 or mbox_kept_publish[cpu].is_some()
+    if atomic_load(@pc_kick_pending[cpu]) != 0
+        return true
+    if mbox_kept_publish[cpu].is_some() or mbox_kept_request[cpu].is_some()
         return true
     atomic_load(@(*slot_of(cpu, mbox_head[cpu])).seq) == mbox_head[cpu] + 1
 
@@ -302,14 +309,14 @@ pub fn mbox_kicks_taken(cpu: i32) -> u64
         return 0
     atomic_load(@mbox_kicks[cpu])
 
-# A reply nobody waits for (a late CALL_DONE or PONG after its waiter timed
-# out): dropped and counted on this CPU.
+# A message nobody here can use (a late CALL_DONE or PONG after its waiter
+# timed out): dropped and counted on this CPU.
 pub fn mbox_drop_stray(msg: MboxMsg)
     let me: i32 = cpu_index()
     if not valid_cpu(me)
         return
     mbox_strays[me] = mbox_strays[me] + 1
-    klog("[mbox] dropped a late reply: kind ")
+    klog("[mbox] dropped a stray: kind ")
     klog_dec(msg.kind as i64)
     klog(" from cpu ")
     klog_dec(msg.from as i64)
@@ -345,7 +352,11 @@ fn count_move()
 # the move it is (a process forwarded to this CPU while it waited); a
 # NET_PUBLISH is kept for the next drain, as the wait runs inside kernel code
 # that is no safe point to serve it, and dropping it would leave its
-# sender's gate shut; anything else is a stray.
+# sender's gate shut. A KERNEL_INVLPG is answered here: its sender waits for
+# this CPU, which may be waiting for its sender, and the flush touches only
+# this CPU's TLB, so it is safe in the middle of kernel code. Any other
+# request is kept for the next drain, as it changes state this code may be
+# halfway through. What is left is a stray.
 pub fn mbox_set_aside(msg: MboxMsg)
     if msg.kind == MBOX_FORWARD or msg.kind == MBOX_RETURN
         count_move()
@@ -353,8 +364,22 @@ pub fn mbox_set_aside(msg: MboxMsg)
         let me: i32 = cpu_index()
         if valid_cpu(me)
             mbox_kept_publish[me] = Some(msg)
+    else if msg.kind == MBOX_KERNEL_INVLPG
+        mbox_handle(msg)
+    else if is_kept_request(msg.kind)
+        mbox_keep_request(msg)
     else
         mbox_drop_stray(msg)
+
+fn is_kept_request(kind: u32) -> bool
+    kind == MBOX_CALL or kind == MBOX_PING or kind == MBOX_UNMAP or kind == MBOX_CAP_INSERT
+
+fn mbox_keep_request(msg: MboxMsg)
+    let me: i32 = cpu_index()
+    if not valid_cpu(me) or mbox_kept_request[me].is_some()
+        mbox_drop_stray(msg)
+        return
+    mbox_kept_request[me] = Some(msg)
 
 # Spins of mbox_wait_reply before its one log line (several seconds).
 const WAIT_SLOW_SPINS: u64 = 0x40000000
@@ -426,7 +451,7 @@ fn mbox_handle(msg: MboxMsg)
         mbox_drop_stray(msg)
 
 # Drain this CPU's mailbox at a safe point: clear the pending kick, serve a
-# kept NET_PUBLISH, then take and handle every message. The kick is cleared
+# kept request and NET_PUBLISH, then take and handle every message. The kick is cleared
 # first, so one that lands after the last take stays pending for the next
 # safe point. A drain reached from inside a handler returns at once.
 pub fn mbox_drain()
@@ -435,9 +460,14 @@ pub fn mbox_drain()
         return
     mbox_draining[me] = true
     atomic_store(@pc_kick_pending[me], 0)
-    let kept: Option<MboxMsg> = mbox_kept_publish[me]
+    let request: Option<MboxMsg> = mbox_kept_request[me]
+    mbox_kept_request[me] = None
+    match request
+        Some(msg) => mbox_handle(msg)
+        None => pass
+    let publish: Option<MboxMsg> = mbox_kept_publish[me]
     mbox_kept_publish[me] = None
-    match kept
+    match publish
         Some(msg) => mbox_handle(msg)
         None => pass
     while true
