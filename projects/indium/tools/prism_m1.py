@@ -98,6 +98,34 @@ A failure in DOOM to RUN also names its step: `FAIL: M6 <STEP>`.
           saves, quits and gives its connection back, and `cat` of the
           file at the prompt shows the text, so the keys reached the editor
           and not the shell.
+  NOTE    the image's note, copied into /home, is found by Alt+` in
+          prism-wm's file index and opened by Enter: a second buddhafinger
+          window shows its first lines.
+  CLICK   the virtio tablet clicks a word: the block cursor is on its first
+          letter's cell and nowhere else.
+  DRAG    a press, a drag along a line and a release select exactly the
+          cells from the one to the other.
+  WHEEL   two notches down show the lines two notches on, two up the first.
+  FKEY    `:nmap <F5> G`, then F5: the note's last line is shown, the
+          cursor on it.
+  ARROWS  Shift+Down and Shift+Right move the cursor as the bare arrows do.
+  TYPED   a click, `i`, text and Esc put the text in the clicked line, and
+          `:w` says the file is written.
+  HOLLOW  a click on the terminal leaves the editor's cursor a hollow
+          outline on the same cell; `echo focused` goes to the terminal and
+          changes nothing in the editor.
+  FOCUSED a click back in the editor fills its cursor again, on the cell
+          clicked.
+  READ    `:q` quits (nothing is unsaved), the terminal shows the echo, and
+          the guest's `sha256sum` of the file is that of the note with the
+          typed text in its line.
+  COPY    Ctrl+Shift+C in the terminal, showing one word and a prompt.
+  PASTE   Alt+Enter adds a terminal; Ctrl+Shift+V there types the copied
+          lines at its prompt and runs none of them.
+  PUT     `"+p` puts the word in a new buddhafinger window.
+
+Each of these steps leaves `gate: step NAME` in the serial log where it
+began, and its failure names it.
 
 Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
 
@@ -228,6 +256,7 @@ required tool could not be started (a SETUP ERROR, as the boot scripts).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import math
 import re
 import string
@@ -246,6 +275,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(FBCON_TOOLS))
 sys.path.insert(0, str(ROOT / "projects" / "imgview" / "tools"))
 
+import editor_screen  # noqa: E402  (buddhafinger's cells, cursor and selection)
 import fbcon_screen  # noqa: E402  (QMP, PPM, send-key)
 import make_gate_fixtures as gate  # noqa: E402  (the viewer gate's pictures)
 import prism_art  # noqa: E402  (the bar's blend)
@@ -705,6 +735,22 @@ CLIP_FILE = "/tmp/clip.txt"
 EDITOR_REGISTER = "shift-apostrophe shift-equal"
 EDITOR_PUT = "p"
 CLIP_ARRIVES_S = 0.5
+# The note the mouse and key steps edit: the image's copy, the guest file the
+# launcher opens, and what is typed to find it.
+NOTE_SHIPPED = "/share/buddhafinger/gatenote.txt"
+NOTE_FIND = "bfedit"
+NOTE_FILE = f"/home/harland/{NOTE_FIND}.txt"
+NOTE_ASKED = f"prism-wm: asked the session: open {NOTE_FILE}"
+NOTE_COPIED = "copied"
+# The note's lines (1-based) and words each step aims at.
+CLICK_LINE, CLICK_WORD = 5, "charlie"
+DRAG_LINE, DRAG_WORDS = 8, "bravo charlie"
+TYPED_LINE, TYPED_WORD, TYPED_TEXT = 3, "alpha", "gated "
+FOCUSED_LINE, FOCUSED_WORD = 6, "delta"
+WHEEL_NOTCHES = 2
+FKEY_MAP, FKEY = ":nmap <F5> G", "f5"
+ARROWS_DOWN, ARROWS_RIGHT = 2, 5
+HOLLOW_ECHO = "focused"
 _REVOKED = re.compile(r"prismd: connection (\d+) revoked")
 # prismd's line for a surface it made: where it put it, for which connection.
 # A toplevel no WM places stays there, centred on the screen.
@@ -1256,6 +1302,8 @@ _TEXT_KEYS = {
     ",": "comma",
     "=": "equal",
     ":": "shift-semicolon",
+    "<": "shift-comma",
+    ">": "shift-dot",
     "~": "shift-grave_accent",
     "_": "shift-minus",
 }
@@ -1909,6 +1957,10 @@ def selftest() -> int:
         return EXIT_FAIL
     if not _vkwin_selftest():
         return EXIT_FAIL
+    wrong = editor_screen.selftest() or _note_selftest()
+    if wrong is not None:
+        print(f"FAIL: selftest editor window: {wrong}")
+        return EXIT_FAIL
     if not _view_selftest():
         return EXIT_FAIL
     if readable(["m6-ok", ""]) <= readable(["????? ??", "?  ???", "??"]):
@@ -1984,7 +2036,7 @@ def selftest() -> int:
     if track_sent(16) != f"session: sent `open {TRACK_WAV}` to pid 16":
         print(f"FAIL: selftest track sent {track_sent(16)!r}")
         return EXIT_FAIL
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, pane gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, clipboard copy and paste, launcher files, launcher frame, doom's menu, a window's face, music opens)")
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, pane gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, the note's cells, cursor, selection and serial marks, clipboard copy and paste, launcher files, launcher frame, doom's menu, a window's face, music opens)")
     return 0
 
 
@@ -2153,6 +2205,8 @@ class Watch:
     key_budget_ms: float = KEY_BUDGET_TCG_MS
     qemu: subprocess.Popen = field(init=False)
     timeline: prism_session.Timeline = field(init=False)
+    # Each step begun with `begin`: the serial log's size then, and its name.
+    marks: list[tuple[int, str]] = field(default_factory=list, init=False)
     # The display read over VNC instead of screendumps (`--vnc`).
     vnc: "vnc_screen.VncScreen | None" = field(default=None, init=False)
 
@@ -2167,6 +2221,16 @@ class Watch:
         if "error" in reply or not path.exists():
             return None
         return Frame.read(path)
+
+    def begin(self, step: str) -> None:
+        """Mark `step` as starting at this point of the serial log."""
+        self.marks.append((self.serial_path.stat().st_size, step))
+
+    def write_marks(self) -> None:
+        """Put the steps' lines in the serial log, once QEMU has exited."""
+        if self.marks and self.serial_path.exists():
+            self.serial_path.write_bytes(
+                editor_screen.marked_serial(self.serial_path.read_bytes(), self.marks))
 
     def send(self, qmp: fbcon_screen.Qmp, keys: str) -> None:
         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(keys))
@@ -3321,20 +3385,28 @@ def readable(lines: list[str]) -> int:
     return sum(c not in " ?" for line in lines for c in line)
 
 
-def window_lines(frame: Frame, rect: tuple[int, int, int, int],
-                 paper: bytes | None = None) -> list[str]:
-    """The text drawn inside `rect` of `frame`, read in whichever of prism's
+def window_grid(frame: Frame, rect: tuple[int, int, int, int],
+                paper: bytes | None = None) -> editor_screen.Grid:
+    """The cells inside `rect` of `frame`, read in whichever of prism's
     faces reads the most: a window picks its face from its own width, not
     the screen's. `paper` is what its blank cells show when they are glass
     (`glass_paper`)."""
     x, y, w, h = rect
-    return max((
-        prism_session.decode(
-            frame.width, frame.height, frame.rgb, (fw, fh, glyphs),
+    grids = []
+    for face in _faces()[1].values():
+        fw, fh, _ = face
+        lines = prism_session.decode(
+            frame.width, frame.height, frame.rgb, face,
             origin=(x, y), cols=max(w // fw, 1), rows=max(h // fh, 1), paper=paper,
         )
-        for fw, fh, glyphs in _faces()[1].values()
-    ), key=readable)
+        grids.append(editor_screen.Grid(frame.width, frame.rgb, rect, face, lines))
+    return max(grids, key=lambda grid: readable(grid.lines))
+
+
+def window_lines(frame: Frame, rect: tuple[int, int, int, int],
+                 paper: bytes | None = None) -> list[str]:
+    """The text `window_grid` reads inside `rect` of `frame`."""
+    return window_grid(frame, rect, paper).lines
 
 
 def _edit(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
@@ -3444,6 +3516,7 @@ def _open_window(state: Watch, qmp: fbcon_screen.Qmp, what: str, before: int, si
 def _clipboard(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     """COPY, PASTE and PUT: one terminal's text, through prismd, at another
     terminal's prompt and in the editor."""
+    state.begin("COPY")
     serial = state.serial_path
     start = last_shown(_serial(serial))
     if start is None:
@@ -3455,6 +3528,7 @@ def _clipboard(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     state.send(qmp, COPY_KEYS)
     print(f"COPY Ctrl+Shift+C in the first terminal, showing {CLIP_WORD!r} and a prompt")
 
+    state.begin("PASTE")
     since = len(_serial(serial))
     before = len(prismd_connections(_serial(serial)))
     if _chord(state, qmp, CHORD_STEPS[0], since, [start]) is None:
@@ -3477,6 +3551,7 @@ def _clipboard(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     print(f"PASTE Ctrl+Shift+V in connection {conn.id}'s terminal typed the first terminal's "
           "lines at its prompt, and ran none of them")
 
+    state.begin("PUT")
     since = len(_serial(serial))
     before = len(prismd_connections(_serial(serial)))
     state.send(qmp, "ctrl-c " + type_keys(f"prism-open {CLIP_FILE}") + " ret")
@@ -3501,6 +3576,332 @@ def _clipboard(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return True
 
 
+@dataclass
+class NoteWindow:
+    """buddhafinger's window on the note, driven a step at a time: every
+    wait is named by the step that is running."""
+
+    state: Watch
+    qmp: fbcon_screen.Qmp
+    screen: tuple[int, int]
+    conn: Connection
+    since: int                  # the serial log's length before it was launched
+    step: str = "NOTE"
+    seen: editor_screen.Grid | None = field(default=None, init=False)
+
+    def begin(self, step: str) -> None:
+        self.step = step
+        self.state.begin(step)
+
+    def rect(self) -> tuple[int, int, int, int] | None:
+        """Where prismd last placed the window."""
+        return window_rect(_serial_since(self.state, self.since), self.conn.id, self.conn.pid)
+
+    def expect(self, what: str, check) -> editor_screen.Grid | None:
+        """The window once `check` holds of its cells; None, saying what the
+        window showed instead, when it never does."""
+        def shown(_q) -> editor_screen.Grid | None:
+            frame, rect = self.state.shot(self.qmp), self.rect()
+            if frame is None or rect is None:
+                return None
+            self.seen = window_grid(frame, rect)
+            return self.seen if check(self.seen) else None
+
+        grid = self.state.wait(self.qmp, f"{self.step}: {what}", shown)
+        if grid is None and self.seen is not None:
+            print(f"FAIL: {self.step} the window at {self.seen.rect} shows filled cells "
+                  f"{sorted(self.seen.filled())[:40]}, hollow {sorted(self.seen.hollow())}, and:")
+            for line in self.seen.lines:
+                print(f"  | {line}")
+        return grid
+
+    def expect_cursor(self, what: str, cell: tuple[int, int]) -> editor_screen.Grid | None:
+        """The window with its block cursor on `cell` and nothing selected."""
+        return self.expect(f"{what}, the cursor on row {cell[0]} column {cell[1]}",
+                           lambda g: g.filled() == {cell} and not g.hollow())
+
+    def pointer(self, at: tuple[int, int], button: bool | None = None) -> None:
+        prism_session.pointer_to(self.qmp, *self.screen, *at, button)
+        time.sleep(CLICK_STEP_S)
+
+    def park(self) -> None:
+        """Rest the pointer on the window's status line, off the cells read."""
+        x, y, w, h = self.seen.rect
+        self.pointer((x + w - PARK_INSET, y + h - PARK_INSET))
+
+    def put_away(self) -> None:
+        """Rest the pointer in the screen's corner, below every terminal's
+        last row: over a cell, its arrow reads as a character."""
+        self.pointer((self.screen[0] - 1, self.screen[1] - 1))
+
+    def click(self, cell: tuple[int, int]) -> None:
+        at = self.seen.centre(cell)
+        for button in (None, True, False):
+            self.pointer(at, button)
+        self.park()
+
+    def drag(self, cells: list[tuple[int, int]]) -> None:
+        """Press on the first of `cells`, move through the rest, release."""
+        ends = [self.seen.centre(cell) for cell in cells]
+        self.pointer(ends[0])
+        self.pointer(ends[0], True)
+        for at in ends[1:]:
+            self.pointer(at)
+        self.pointer(ends[-1], False)
+        self.park()
+
+    def wheel(self, cell: tuple[int, int], button: str, notches: int) -> None:
+        self.pointer(self.seen.centre(cell))
+        for _ in range(notches):
+            for down in (True, False):
+                reply = self.qmp.call("input-send-event", events=[
+                    {"type": "btn", "data": {"down": down, "button": button}}])
+                if "error" in reply:
+                    raise ConnectionError(f"input-send-event {button}: {reply['error']}")
+            time.sleep(CLICK_STEP_S)
+        self.park()
+
+    def type(self, text: str, then: str) -> None:
+        self.state.send(self.qmp, f"{type_keys(text)} {then}")
+
+
+# How far inside the window's bottom-right corner the pointer is parked.
+PARK_INSET = 4
+
+
+def _open_note(state: Watch, qmp: fbcon_screen.Qmp, screen: tuple[int, int]) -> NoteWindow | None:
+    """NOTE: the note, copied into /home, opened from the launcher."""
+    state.begin("NOTE")
+    # The shell reads the echo once cp has ended.
+    for command in (f"cp {NOTE_SHIPPED} {NOTE_FILE}", f"echo {NOTE_COPIED}"):
+        state.send(qmp, type_keys(command) + " ret")
+    if state.wait_screen(qmp, f"NOTE: the note copied to {NOTE_FILE}",
+                         lambda s: s.has(NOTE_COPIED)) is None:
+        return None
+    serial = state.serial_path
+    since = len(_serial(serial))
+    before = len(prismd_connections(_serial(serial)))
+    state.send(qmp, LAUNCHER_CHORD)
+    if not _wait_line(state, qmp, LAUNCHER_UP, since):
+        return None
+    state.send(qmp, type_keys(NOTE_FIND))
+    if state.wait(qmp, f"NOTE: prism-wm's file index to list {NOTE_FIND}",
+                  lambda _q: files_listed(_serial_since(state, since), NOTE_FIND) or None) is None:
+        return None
+    state.send(qmp, "ret")
+    if not (_wait_line(state, qmp, NOTE_ASKED, since) and _wait_line(state, qmp, LAUNCHER_DOWN, since)):
+        return None
+    launched = state.wait(qmp, f"NOTE: prism-session to launch {EDIT_APP}",
+                          lambda _q: parse_launched(_serial_since(state, since), EDIT_APP))
+    if launched is None:
+        return None
+    editor = _open_window(state, qmp, f"NOTE: {EDIT_APP}", before, since, launched.pid)
+    if editor is None:
+        return None
+    note = NoteWindow(state, qmp, screen, editor[0], since)
+    lines = editor_screen.note_lines()
+    grid = note.expect("the note's first lines in the editor's window",
+                       lambda g: g.row_of(lines[0]) == 0 and len(g.filled()) == 1)
+    if grid is None:
+        return None
+    print(f"NOTE Alt+` and {NOTE_FIND} opened {NOTE_FILE} in {EDIT_APP}'s window at "
+          f"{grid.rect[0]},{grid.rect[1]} {grid.rect[2]}x{grid.rect[3]}")
+    return note
+
+
+def _note_pointer(note: NoteWindow) -> bool:
+    """CLICK, DRAG and WHEEL: the virtio tablet in the editor's window."""
+    lines = editor_screen.note_lines()
+    note.begin("CLICK")
+    cell = note.seen.cell_of(lines[CLICK_LINE - 1], CLICK_WORD)
+    if cell is None:
+        print(f"FAIL: CLICK line {CLICK_LINE} of the note is not on the screen")
+        return False
+    note.click(cell)
+    if note.expect_cursor(f"a click on {CLICK_WORD}", cell) is None:
+        return False
+    print(f"CLICK a click on {CLICK_WORD!r} in line {CLICK_LINE} put the cursor on "
+          f"row {cell[0]} column {cell[1]}")
+
+    note.begin("DRAG")
+    row, first = note.seen.cell_of(lines[DRAG_LINE - 1], DRAG_WORDS)
+    last = first + len(DRAG_WORDS) - 1
+    selected = {(row, col) for col in range(first, last + 1)}
+    note.drag([(row, first), (row, (first + last) // 2), (row, last)])
+    if note.expect(f"a drag to select {DRAG_WORDS!r}", lambda g: g.filled() == selected) is None:
+        return False
+    print(f"DRAG a drag along line {DRAG_LINE} selected {DRAG_WORDS!r}: row {row}, "
+          f"columns {first} to {last}, and no other cell")
+    note.state.send(note.qmp, "esc")
+    if note.expect_cursor("Escape to drop the selection", (row, last)) is None:
+        return False
+
+    note.begin("WHEEL")
+    by = WHEEL_NOTCHES * editor_screen.WHEEL_LINES
+    for button, top in (("wheel-down", by), ("wheel-up", 0)):
+        note.wheel((row, first), button, WHEEL_NOTCHES)
+        if note.expect(f"{WHEEL_NOTCHES} notches of {button} to show line {top + 1} first",
+                       lambda g: g.row_of(lines[top]) == 0) is None:
+            return False
+    print(f"WHEEL {WHEEL_NOTCHES} notches down showed line {by + 1} first, {WHEEL_NOTCHES} up line 1")
+    return True
+
+
+def _note_keys(note: NoteWindow) -> bool:
+    """FKEY and ARROWS: the keys a terminal's bytes would blur."""
+    lines = editor_screen.note_lines()
+    note.begin("FKEY")
+    note.type(FKEY_MAP, "ret")
+    note.state.send(note.qmp, FKEY)
+
+    def on_last(g: editor_screen.Grid) -> bool:
+        row = g.row_of(lines[-1])
+        return row is not None and {r for r, _ in g.filled()} == {row}
+
+    if note.expect("F5, mapped to G, to show the last line under the cursor", on_last) is None:
+        return False
+    print(f"FKEY F5, mapped by `{FKEY_MAP}`, took the cursor to line {len(lines)}")
+
+    note.begin("ARROWS")
+    note.state.send(note.qmp, "g g 0")
+    home = note.expect("gg0 to show the first line under the cursor",
+                       lambda g: g.cell_of(lines[0], lines[0]) is not None
+                       and g.filled() == {g.cell_of(lines[0], lines[0])})
+    if home is None:
+        return False
+    row, col = home.cell_of(lines[0], lines[0])
+    note.state.send(note.qmp, " ".join(["shift-down"] * ARROWS_DOWN + ["shift-right"] * ARROWS_RIGHT))
+    if note.expect_cursor("Shift+Down and Shift+Right", (row + ARROWS_DOWN, col + ARROWS_RIGHT)) is None:
+        return False
+    print(f"ARROWS Shift+Down x{ARROWS_DOWN} and Shift+Right x{ARROWS_RIGHT} moved the cursor "
+          f"{ARROWS_DOWN} rows down and {ARROWS_RIGHT} columns right")
+    return True
+
+
+def edited_note() -> list[str]:
+    """The note's lines after TYPED."""
+    lines = editor_screen.note_lines()
+    lines[TYPED_LINE - 1] = lines[TYPED_LINE - 1].replace(TYPED_WORD, TYPED_TEXT + TYPED_WORD, 1)
+    return lines
+
+
+def _note_typed(note: NoteWindow) -> tuple[int, int] | None:
+    """TYPED: text typed at a click, and `:w`. The cell the cursor is left
+    on, the last one typed."""
+    note.begin("TYPED")
+    was, now = editor_screen.note_lines()[TYPED_LINE - 1], edited_note()[TYPED_LINE - 1]
+    at = note.seen.cell_of(was, TYPED_WORD)
+    if at is None:
+        print(f"FAIL: TYPED line {TYPED_LINE} of the note is not on the screen")
+        return None
+    note.click(at)
+    if note.expect_cursor(f"a click on {TYPED_WORD}", at) is None:
+        return None
+    note.type("i" + TYPED_TEXT, "esc")
+    cursor = (at[0], at[1] + len(TYPED_TEXT) - 1)
+    if note.expect(f"{now!r} on row {at[0]}, the cursor on column {cursor[1]}",
+                   lambda g: g.row_of(now) == at[0] and g.filled() == {cursor}) is None:
+        return None
+    note.type(":w", "ret")
+    if note.expect(":w to say the file is written",
+                   lambda g: any(f'"{NOTE_FILE}"' in line and "written" in line
+                                 and "not written" not in line for line in g.lines)) is None:
+        return None
+    print(f"TYPED i{TYPED_TEXT!r} at the click made line {TYPED_LINE} {now!r}, and :w wrote it")
+    return cursor
+
+
+def _note_focus(note: NoteWindow, terminal: tuple[int, int], cursor: tuple[int, int]) -> bool:
+    """HOLLOW and FOCUSED: the cursor follows the keyboard's focus.
+    `terminal` is prism-wm's (surface, client) of the shell's pane."""
+    note.begin("HOLLOW")
+    surface = (str(terminal[0]), str(terminal[1]))
+    pane = placed_rect(_serial(note.state.serial_path), surface)
+    at = None if pane is None else outside_point(note.screen, pane, note.seen.rect)
+    if at is None:
+        print(f"FAIL: HOLLOW no point of the terminal at {pane} is clear of the editor at {note.seen.rect}")
+        return False
+    click(note.qmp, note.screen, at)
+
+    def hollow(g: editor_screen.Grid) -> bool:
+        return g.hollow() == {cursor} and not g.filled()
+
+    before = note.expect("a click on the terminal to leave the cursor hollow", hollow)
+    if before is None:
+        return False
+    note.type(f"echo {HOLLOW_ECHO}", "ret")
+    # The editor covers the rest of the row the terminal prints it on.
+    if note.state.wait_screen(note.qmp, f"HOLLOW: echo {HOLLOW_ECHO} in the terminal",
+                              lambda s: any(line.startswith(HOLLOW_ECHO) for line in s.lines)) is None:
+        return False
+    after = note.expect("the cursor still hollow after the terminal's keys", hollow)
+    if after is None:
+        return False
+    if after.lines != before.lines:
+        print("FAIL: HOLLOW keys typed at the terminal changed the editor")
+        return False
+    print(f"HOLLOW a click on the terminal left the cursor an outline on row {cursor[0]} "
+          f"column {cursor[1]}; echo {HOLLOW_ECHO} went to the terminal alone")
+
+    note.begin("FOCUSED")
+    cell = note.seen.cell_of(editor_screen.note_lines()[FOCUSED_LINE - 1], FOCUSED_WORD)
+    note.click(cell)
+    if note.expect_cursor("a click back in the editor", cell) is None:
+        return False
+    print(f"FOCUSED a click back filled the cursor on row {cell[0]} column {cell[1]}")
+    return True
+
+
+def _note_read(note: NoteWindow) -> bool:
+    """READ: `:q`, then the file as the guest reads it."""
+    note.begin("READ")
+    note.put_away()
+    state, qmp = note.state, note.qmp
+    note.type(":q", "ret")
+    if state.wait(qmp, f"READ: {EDIT_APP} to give its connection back",
+                  lambda _q: revoked(_serial_since(state, note.since), note.conn.id) or None) is None:
+        return False
+    if state.wait_screen(qmp, "READ: the prompt after the editor quit",
+                         lambda s: s.has(HOLLOW_ECHO) and s.prompt_ready()) is None:
+        return False
+    want = hashlib.sha256("".join(line + "\n" for line in edited_note()).encode()).hexdigest()
+    state.send(qmp, type_keys(f"sha256sum {NOTE_FILE}") + " ret")
+    shown = state.wait_screen(qmp, f"READ: sha256sum of {NOTE_FILE}",
+                              lambda s: _sum_shown(s.lines) is not None)
+    if shown is None:
+        return False
+    got = _sum_shown(shown.lines)
+    if got != want:
+        print(f"FAIL: READ {NOTE_FILE} is {got} in the guest, not the edited note's {want}")
+        return False
+    print(f"READ :q quit, and the guest's {NOTE_FILE} is the note with {TYPED_TEXT!r} in line "
+          f"{TYPED_LINE}: sha256 {got[:12]}")
+    return True
+
+
+def _sum_shown(lines: list[str]) -> str | None:
+    """The sha256 a `sha256sum` output line names, or None."""
+    return next((m.group(0) for line in lines if (m := re.match(r"[0-9a-f]{64}\b", line))), None)
+
+
+def _edit_note(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """NOTE to READ: the note edited with the mouse and the keyboard."""
+    screen = state.wait(qmp, "prism-wm's start", lambda _q: wm_screen(_serial(state.serial_path)))
+    shown = state.wait(qmp, "the terminal alone on the desktop", lambda _q: _lone_pane(state))
+    if screen is None or shown is None:
+        return False
+    note = _open_note(state, qmp, screen)
+    if note is None or not (_note_pointer(note) and _note_keys(note)):
+        return False
+    cursor = _note_typed(note)
+    return cursor is not None and _note_focus(note, shown.focus, cursor) and _note_read(note)
+
+
+def _lone_pane(state: Watch) -> Shown | None:
+    shown = last_shown(_serial(state.serial_path))
+    return shown if shown is not None and shown.panes == 1 and shown.focus is not None else None
+
+
 def edit(args: argparse.Namespace) -> int:
     state = _start(args)
     if state is None:
@@ -3510,12 +3911,12 @@ def edit(args: argparse.Namespace) -> int:
         qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
         if not _to_prompt(state, qmp):
             return EXIT_FAIL
-        if not _edit(state, qmp):
-            return EXIT_FAIL
-        if not _clipboard(state, qmp):
+        # The note wants the terminal alone; the clipboard leaves windows open.
+        if not (_edit(state, qmp) and _edit_note(state, qmp) and _clipboard(state, qmp)):
             return EXIT_FAIL
         print(f"PASS: prism-open opened {EDIT_FILE} in {EDIT_APP}'s own window, "
-              "which took the keys, saved and quit; one terminal's text was pasted at "
+              f"which took the keys, saved and quit; the launcher opened {NOTE_FILE} there, "
+              "edited with the mouse and the keyboard; one terminal's text was pasted at "
               f"another's prompt, unrun, and put in {EDIT_APP}")
         return 0
     except (OSError, ConnectionError) as e:
@@ -3525,6 +3926,7 @@ def edit(args: argparse.Namespace) -> int:
         state.timeline.enter("stop")
         qemu.kill()
         qemu.wait()
+        state.write_marks()
         print(state.timeline.report(state.shots))
 
 
@@ -3857,6 +4259,23 @@ UPSCALE_SIDE = 128
 def vkwin_rates(text: str) -> list[tuple[float, float, float, float]]:
     """(fps, worst gap ms, renderer ms, show ms) of each rate line in `text`."""
     return [tuple(float(g) for g in m.groups()) for m in _VKWIN_RATE.finditer(text)]
+
+
+def _note_selftest() -> str | None:
+    """What is wrong with the note's steps' own arithmetic, or None."""
+    lines, edited = editor_screen.note_lines(), edited_note()
+    changed = [n for n, (a, b) in enumerate(zip(lines, edited), start=1) if a != b]
+    if changed != [TYPED_LINE] or TYPED_TEXT not in edited[TYPED_LINE - 1]:
+        return f"the edited note differs from the note on lines {changed}"
+    for line, word in ((CLICK_LINE, CLICK_WORD), (DRAG_LINE, DRAG_WORDS), (FOCUSED_LINE, FOCUSED_WORD)):
+        if word not in lines[line - 1]:
+            return f"line {line} of the note has no {word!r}"
+    digest = "ab" * 32
+    if _sum_shown(["rzsh> sha256sum x", f"{digest}  x"]) != digest or _sum_shown(["rzsh>"]) is not None:
+        return "_sum_shown reads the sum's line and no other"
+    if type_keys(FKEY_MAP).split()[5:9] != ["spc", "shift-comma", "shift-f", "5"]:
+        return f"the mapping's keys: {type_keys(FKEY_MAP)}"
+    return None
 
 
 def _vkwin_selftest() -> bool:
