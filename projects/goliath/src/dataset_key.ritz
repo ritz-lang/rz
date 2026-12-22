@@ -42,8 +42,8 @@ import ritzlib.endian {
 import cryptosec.hmac { hmac_sha256 }
 import goliath.format { FormatError }
 import goliath.pool_key {
-    KeyEntry, KeyError, KeyTable, Master, RecordKeys, DATASET_INDEX_BIT, KEY_ENTRY_SIZE,
-    KEY_ENTRY_GENERATION_IN, KEY_ENTRY_SALT_IN, SALT_LEN
+    KeyEntry, KeyError, KeyPurpose, KeyTable, Master, RecordKeys, Sealer, DATASET_INDEX_BIT,
+    KEY_ENTRY_SIZE, KEY_ENTRY_GENERATION_IN, KEY_ENTRY_SALT_IN, SALT_LEN
 }
 import goliath.record { link_key }
 import goliath.zil_block { LOG_OBJECT }
@@ -108,14 +108,18 @@ pub struct DatasetKey
 
 impl Drop for DatasetKey
     fn drop(self: @&DatasetKey)
-        let view: [u8] = @self.bytes
-        view.secure_zero()
+        self.wipe()
 
 # What the pool stores to recognise a key.
 pub struct KeyCheck
     mac: [32]u8
 
 impl DatasetKey
+    # Zero the key where it lies.
+    pub fn wipe(self: @&DatasetKey)
+        let view: [u8] = @self.bytes
+        view.secure_zero()
+
     # The key whose bytes are `bytes`, which the caller still owns and wipes.
     pub fn from_bytes(bytes: [u8]) -> Result<DatasetKey, DatasetKeyError>
         if bytes.len != DATASET_KEY_LEN
@@ -283,15 +287,9 @@ impl DatasetRecord
     # Record keys under `key` that open every entry of its generation and
     # of the key it retires.
     pub fn readers(self: @DatasetRecord, key: @DatasetKey) -> Result<RecordKeys, KeyError>
-        let newest: Master = Master { ikm: @key.bytes, generation: self.generation }
-        match self.retiring_key(key)
-            Some(old) =>
-                let retiring: Master = Master { ikm: @old.bytes, generation: self.generation - 1 }
-                let both: []Master = [newest, retiring]
-                RecordKeys.reader(@both, @self.table)
-            None =>
-                let one: []Master = [newest]
-                RecordKeys.reader(@one, @self.table)
+        let keys: Vec<DatasetKey> = self.keys_under(key)
+        let held: Vec<Master> = self.masters(@keys)
+        RecordKeys.reader(held[0..held.len()], @self.table)
 
     # `readers` that also seal under entry `index`, of the key's generation.
     pub fn writers(
@@ -299,15 +297,39 @@ impl DatasetRecord
         key: @DatasetKey,
         index: u32,
     ) -> Result<RecordKeys, KeyError>
-        let newest: Master = Master { ikm: @key.bytes, generation: self.generation }
+        let keys: Vec<DatasetKey> = self.keys_under(key)
+        let held: Vec<Master> = self.masters(@keys)
+        RecordKeys.writer(held[0..held.len()], @self.table, index)
+
+    # The sealer of the nodes of the dataset's own tree: it opens what
+    # `readers` would, and with Some(index) seals under that entry too.
+    pub fn node_sealer(
+        self: @DatasetRecord,
+        key: @DatasetKey,
+        index: Option<u32>,
+    ) -> Result<Sealer, KeyError>
+        let keys: Vec<DatasetKey> = self.keys_under(key)
+        let held: Vec<Master> = self.masters(@keys)
+        let masters: [Master] = held[0..held.len()]
+        match index
+            Some(i) => Sealer.writer_under(masters, @self.table, KeyPurpose.Node, i)
+            None => Sealer.reader_under(masters, @self.table, KeyPurpose.Node)
+
+    # The keys `key` gives: it, then the one a rotation retires.
+    fn keys_under(self: @DatasetRecord, key: @DatasetKey) -> Vec<DatasetKey>
+        var out: Vec<DatasetKey> = vec_new<DatasetKey>()
+        out.push(key.clone())
         match self.retiring_key(key)
-            Some(old) =>
-                let retiring: Master = Master { ikm: @old.bytes, generation: self.generation - 1 }
-                let both: []Master = [newest, retiring]
-                RecordKeys.writer(@both, @self.table, index)
-            None =>
-                let one: []Master = [newest]
-                RecordKeys.writer(@one, @self.table, index)
+            Some(old) => out.push(old)
+            None => pass
+        out
+
+    # `keys` (keys_under), each with its generation: views into it.
+    fn masters(self: @DatasetRecord, keys: @Vec<DatasetKey>) -> Vec<Master>
+        var out: Vec<Master> = vec_new<Master>()
+        for i in 0..keys.len()
+            out.push(Master { ikm: @keys[i].bytes, generation: self.generation - i as u32 })
+        out
 
     # The record as the dataset item's value, its MAC under `key`.
     pub fn encode(self: @DatasetRecord, key: @DatasetKey) -> Vec<u8>

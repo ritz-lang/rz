@@ -22,7 +22,13 @@
 #     again from the device: the next caller reopens it at its last
 #     committed state with its log replayed (on the Persist's `deep`
 #     stack), losing the changes since the last commit or sync. Handles
-#     opened before the reopen are refused (EBADF).
+#     opened before the reopen keep their files.
+#
+# Datasets (fs/homes.ritz): /home/<name> is a dataset of its own once its
+# key has arrived (unlock_home), and each call on a path goes to the
+# dataset the path is in (Persist.aim), a handle's to the one it was
+# opened in. While the key is away the home reads as Acces, all but its
+# name. Commits and syncs cover every dataset whose key is loaded.
 #
 # The runtime tree's own changes (fs/kfs.ritz) share this module's checks:
 # remove_entry, rename_entry, link_entry, symlink_entry and
@@ -47,8 +53,14 @@ import goliath.namespace {
 import goliath.error { ErrorCode }
 import goliath.names { NameError }
 import goliath.volume {
-    VolumeError, VolumeStat, VolumeEntry, VolumeLink, FileHandle, DirHandle, EntriesPage
+    Carried, VolumeError, VolumeStat, VolumeEntry, VolumeLink, FileHandle, DirHandle, EntriesPage,
+    MODE_DIR
 }
+import goliath.dataset_item { SYSTEM_DATASET }
+import goliath.dataset_key { DatasetKey }
+import fs.homes { Move, home_clear, home_fill, home_of_path }
+import fs.home_keys { home_name_of }
+import fs.route { HOME_DIR }
 import fs.g2 { KernelVolume, g2_open, g2_bytes_written }
 import goliath.block_store { BlockDevice }
 import goliath.txg { Committed, NODES_UNBOUNDED }
@@ -102,8 +114,8 @@ pub fn volume_errno(why: VolumeError) -> Errno
         VolumeError.NotOpen => Errno.BadF
         VolumeError.ReadOnly => Errno.RoFs
         VolumeError.Damaged(_) => Errno.Io
-        VolumeError.Locked => Errno.Io
-        VolumeError.WrongKey => Errno.Inval
+        VolumeError.Locked => Errno.Acces
+        VolumeError.WrongKey => Errno.Acces
         VolumeError.NoKey => Errno.Inval
         VolumeError.Keyed => Errno.Inval
         VolumeError.KeyLoaded => Errno.Inval
@@ -111,6 +123,7 @@ pub fn volume_errno(why: VolumeError) -> Errno
         VolumeError.Keys(_) => Errno.Io
         VolumeError.ReplayDue => Errno.Again
         VolumeError.NotAShareItem => Errno.Inval
+        VolumeError.HandlesOpen => Errno.Busy
 
 # A change's outcome on `p`: on Ok the commit is owed.
 fn changed<T>(p: @&Persist, r: Result<T, VolumeError>) -> Result<T, Errno>
@@ -195,11 +208,31 @@ pub struct Persist
     sync_failures: u64          # syncs that failed, for each handle's SyncMark
     shadows: u64                # the last shadow file's number (SHADOW_DIR)
     node_budget: i64            # the volume's tree node budget, kept across a reopen
+    # Draws the salt of a key load from the system's random source; None
+    # when it has none, and then no home key loads.
+    salt: fn() -> Option<[16]u8>
+    unlocking: Option<*HomeUnlock>  # what unlock_home hands its body on the `deep` stack
     # Fault injection (the fault-persist and fault-sync boot options):
     # every change fails EIO before it changes anything; every save and
     # sync fails EIO before it writes.
     fault_persist: bool
     fault_sync: bool
+
+# A home being unlocked, and how that went.
+struct HomeUnlock
+    home: StrView
+    key: DatasetKey
+    outcome: Result<HomeState, Errno>
+
+# What a key load made of a home.
+pub enum HomeState
+    Unlocked                    # its dataset is readable
+    Moved(i64)                  # its dataset was made or completed, with this many files
+    Plain                       # it stays a plain directory of the system dataset
+
+# A Persist's `salt` until its owner gives it one.
+fn no_salt() -> Option<[16]u8>
+    None
 
 # A Persist's `deep` until its owner gives it another: `body` on this stack.
 fn run_here(body: fn(@&Persist), p: @&Persist) -> Result<(), Errno>
@@ -251,6 +284,10 @@ pub struct PublishAs
     keep: bool                  # a handle on the published file comes back
     excl: bool                  # a file already at the path is Exist
 
+# True for a home's own path, /home/<name>.
+fn is_home(path: StrView) -> bool
+    home_name_of(path).is_some()
+
 # The path of shadow `id`, in `buf`.
 fn shadow_path(id: u64, buf: @&[40]u8) -> StrView
     var digits: [20]u8
@@ -289,27 +326,44 @@ pub fn persist_new(vol: *KernelVolume, dev: *BlockDevice, gate: SaveGate, clock:
         sync_failures: 0,
         shadows: 0,
         node_budget: NODES_UNBOUNDED,
+        salt: no_salt,
+        unlocking: None,
         fault_persist: false,
         fault_sync: false
     }
 
 # A reopen's body: the volume opened again from the device, its log
-# replayed, holding the handles the old one held and under its node
-# budget; `reopen_due` stays set when it does not open.
+# replayed, holding the handles and the datasets the old one held, their
+# keys with them, under its node budget; `reopen_due` stays set when it
+# does not open. A home whose key does not load again is locked.
 fn reopen(p: @&Persist)
-    let now: i64 = p.now()
-    let handles: Vec<FileHandle> = p.vol.v.open_handles()
-    match g2_open(p.dev, now)
-        Ok(fresh) =>
-            var opened: KernelVolume = fresh
-            opened.v.adopt_handles(@handles)
-            opened.v.groups().set_node_budget(p.node_budget)
-            # Stored through a borrow, so the volume it replaces is dropped
-            # with what it buffered: a store through `vol` drops nothing.
-            let live: @&KernelVolume = @&*p.vol
-            *live = opened
-            p.reopen_due = false
-        Err(_) => pass
+    var carried: Carried = p.vol.v.carried()
+    loop
+        var opened: KernelVolume = match g2_open(p.dev, p.now())
+            Ok(fresh) => fresh
+            Err(_) => return
+        opened.v.groups().set_node_budget(p.node_budget)
+        match opened.v.adopt(@carried, p.salt)
+            Ok(_) =>
+                p.vol.v.wipe()
+                # Stored through a borrow, so the volume it replaces is
+                # dropped: a store through `vol` drops nothing.
+                let live: @&KernelVolume = @&*p.vol
+                *live = opened
+                p.reopen_due = false
+                return
+            Err(id) =>
+                opened.v.wipe()
+                if not carried.forget_key(id)
+                    return
+
+# unlock_home's body, on the `deep` stack.
+fn unlock(p: @&Persist)
+    match p.unlocking
+        Some(asked) =>
+            let due: @&HomeUnlock = @&*asked
+            due.outcome = p.unlock_held(due.home, @due.key)
+        None => pass
 
 impl Persist
     # The file clock's reading: a change's time.
@@ -337,6 +391,165 @@ impl Persist
         self.volume()
 
     # ------------------------------------------------------------------
+    # Homes
+    # ------------------------------------------------------------------
+
+    # Send the next call on `vol` to the dataset `path` is in, and say
+    # which: a home's, when the pool has one for it, else the system one.
+    fn aim(self: @Persist, vol: *KernelVolume, path: StrView) -> Result<u64, Errno>
+        checked<()>(vol.v.select(SYSTEM_DATASET))?
+        let name: StrView = match home_of_path(path)
+            Some(home) => home_name_of(home).unwrap_or("")
+            None => return Ok(SYSTEM_DATASET)
+        match checked<Option<u64>>(vol.v.open_dataset(name))?
+            Some(id) => Ok(id)
+            None => Ok(SYSTEM_DATASET)
+
+    # `aim` for a call that only looks at `path`'s name: the mount point of
+    # a locked home stands in for it, so /home lists and stats whole.
+    fn aim_look(self: @Persist, vol: *KernelVolume, path: StrView) -> Result<(), Errno>
+        self.aim(vol, path)?
+        if vol.v.is_locked() and is_home(path)
+            checked<()>(vol.v.select(SYSTEM_DATASET))?
+        Ok(())
+
+    # `aim` for a call that removes, replaces or moves the entry at `path`:
+    # Busy for a home with a dataset, which is mounted there.
+    fn aim_name(self: @Persist, vol: *KernelVolume, path: StrView) -> Result<u64, Errno>
+        let id: u64 = self.aim(vol, path)?
+        if id != SYSTEM_DATASET and is_home(path)
+            return Err(Errno.Busy)
+        Ok(id)
+
+    # Load `key` for the home `home` (/home/<name>) from here until
+    # lock_home. Its dataset is opened, or made when the pool has none, and
+    # a plain directory there is moved into it (fs/homes.ritz). A home whose
+    # dataset can't be made or filled stays the plain directory it was, and
+    # its files stay readable: Plain. Acces when `key` is not the dataset's;
+    # on an Err the home reads as locked. Without a storage pool a home is
+    # in the runtime tree: Plain.
+    pub fn unlock_home(self: @&Persist, home: StrView, key: DatasetKey) -> Result<HomeState, Errno>
+        if self.vol == 0 as *KernelVolume
+            return Ok(HomeState.Plain)
+        self.gate.enter()?
+        defer self.gate.leave()
+        self.volume()?
+        var due: HomeUnlock = HomeUnlock { home: home, key: key, outcome: Err(Errno.Io) }
+        self.unlocking = Some(@&due)
+        let deep = self.deep
+        let ran: Result<(), Errno> = deep(unlock, self)
+        self.unlocking = None
+        ran?
+        due.outcome
+
+    # unlock_home's steps, under the gate. A home whose dataset is loaded was
+    # settled when it was: whatever fails here drops the key. What the pool
+    # has unsaved is saved first, since a failure loses it.
+    fn unlock_held(self: @&Persist, home: StrView, key: @DatasetKey) -> Result<HomeState, Errno>
+        let vol: *KernelVolume = self.vol
+        let draw: fn() -> Option<[16]u8> = self.salt
+        if self.aim(vol, home)? != SYSTEM_DATASET and not vol.v.is_locked()
+            return if vol.v.holds_key(key) then Ok(HomeState.Unlocked) else Err(Errno.Acces)
+        if not vol.read_only
+            self.save_held()?
+        let id: u64 = self.aim(vol, home)?
+        if id == SYSTEM_DATASET and vol.read_only
+            return Ok(HomeState.Plain)
+        let salt: [16]u8 = match draw()
+            Some(s) => s
+            None => return Err(Errno.NoDev)
+        if id == SYSTEM_DATASET
+            return self.make_home(vol, home, key, salt)
+        match vol.v.load_key(key.clone(), salt)
+            Ok(_) => pass
+            Err(why) =>
+                if vol.v.is_poisoned()
+                    self.reopen_due = true
+                return Err(volume_errno(why))
+        if vol.read_only
+            return Ok(HomeState.Unlocked)
+        match self.settle_home(vol, id, home)
+            Ok(moved) =>
+                if moved > 0 then Ok(HomeState.Moved(moved)) else Ok(HomeState.Unlocked)
+            Err(e) =>
+                self.drop_home(vol, home)
+                Err(e)
+
+    # A dataset for `home`, which has none, filled from the plain directory
+    # there; Plain, and nothing changed, when it can't be made or filled. On
+    # an Err the home is locked, and the next key load goes on from there: a
+    # part-filled dataset could not be taken back, or a filled one still has
+    # plain files to remove.
+    fn make_home(self: @&Persist, vol: *KernelVolume, home: StrView, key: @DatasetKey,
+                 salt: [16]u8) -> Result<HomeState, Errno>
+        let name: StrView = home_name_of(home).unwrap_or("")
+        let id: u64 = match vol.v.create_dataset(name, key.clone(), salt, MODE_DIR, self.now())
+            Ok(made) => made
+            Err(why) =>
+                if not vol.v.is_poisoned()
+                    return Ok(HomeState.Plain)
+                self.reopen_due = true
+                return Err(volume_errno(why))
+        match home_fill(@&*vol, id, home, self.now())
+            Ok(move) =>
+                match self.finish_home(vol, id, @move)
+                    Ok(moved) => Ok(HomeState.Moved(moved))
+                    Err(e) =>
+                        self.drop_home(vol, home)
+                        Err(e)
+            Err(_) =>
+                match vol.v.destroy_dataset(name)
+                    Ok(_) => Ok(HomeState.Plain)
+                    Err(why) =>
+                        self.drop_home(vol, home)
+                        Err(volume_errno(why))
+
+    # The unlocked dataset `id` as the home `home`, a move an earlier key
+    # load left unfinished finished: how many files moved into it.
+    fn settle_home(self: @&Persist, vol: *KernelVolume, id: u64,
+                   home: StrView) -> Result<i64, Errno>
+        let move: Move = checked<Move>(home_fill(@&*vol, id, home, self.now()))?
+        self.finish_home(vol, id, @move)
+
+    # The plain files `move` copied into dataset `id` removed and the
+    # dataset's shadow directory empty: how many files moved.
+    fn finish_home(self: @&Persist, vol: *KernelVolume, id: u64, move: @Move) -> Result<i64, Errno>
+        checked<()>(home_clear(@&*vol, move, self.now()))?
+        checked<()>(vol.v.select(id))?
+        self.empty_shadows(vol)?
+        Ok(move.files)
+
+    # Wipe the key of every home `held` says no session holds one for: each
+    # one's changes are committed and it reads as locked from here. A home
+    # whose commit fails loses its changes since the last sync, and its key
+    # all the same: a volume waiting to be opened again gives up its keys
+    # before it is. How many were locked.
+    pub fn lock_homes(self: @&Persist, held: fn(home: StrView) -> bool) -> Result<i64, Errno>
+        if self.vol == 0 as *KernelVolume
+            return Ok(0)
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.vol
+        let names: Vec<String> = vol.v.loaded()
+        var locked: i64 = 0
+        for i in 0..names.len()
+            var home: String = string_from(HOME_DIR)
+            home.push('/')
+            home.push_str(names[i].as_view())
+            if not held(home.as_view())
+                self.drop_home(vol, home.as_view())
+                locked += 1
+        Ok(locked)
+
+    # Lock `home`'s dataset; the volume is opened again first when the
+    # commit that goes with it fails.
+    fn drop_home(self: @&Persist, vol: *KernelVolume, home: StrView)
+        let name: StrView = home_name_of(home).unwrap_or("")
+        let dropped: Result<(), VolumeError> = vol.v.unload_dataset(name)
+        if dropped.is_err() or vol.v.is_poisoned()
+            self.reopen_due = true
+
+    # ------------------------------------------------------------------
     # Saves and syncs
     # ------------------------------------------------------------------
 
@@ -345,6 +558,7 @@ impl Persist
         if self.fault_sync
             return Err(Errno.Io)
         let vol: *KernelVolume = self.volume()?
+        checked<()>(vol.v.select(SYSTEM_DATASET))?
         let clock: fn() -> u64 = self.clock
         let began: u64 = clock()
         let saved: Result<Committed, VolumeError> = vol.v.commit()
@@ -371,11 +585,15 @@ impl Persist
         var r: Result<(), Errno> = Err(Errno.Io)
         if not self.fault_sync
             r = match self.volume()
-                Ok(vol) => checked<()>(vol.v.sync())
+                Ok(vol) => self.sync_all(vol)
                 Err(e) => Err(e)
         if r.is_err()
             self.sync_failures += 1
         r
+
+    fn sync_all(self: @Persist, vol: *KernelVolume) -> Result<(), Errno>
+        checked<()>(vol.v.select(SYSTEM_DATASET))?
+        checked<()>(vol.v.sync())
 
     # Commit the open group now (Sync, the boot count). A failed save
     # leaves `pending` set: a later save commits what this one didn't.
@@ -474,6 +692,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
+        self.aim(vol, c.path)?
         let mode: Option<u32> = match c.mode
             Keep => None
             Set(m) => Some(m)
@@ -495,6 +714,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
+        self.aim(vol, path)?
         match vol.v.stat(path)
             Ok(st) =>
                 if excl
@@ -516,6 +736,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
+        self.aim(vol, path)?
         checked<FileHandle>(vol.v.open_file(path))
 
     # A second handle on the file `h` holds (a dup into another process).
@@ -579,6 +800,11 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
+        checked<()>(vol.v.select(SYSTEM_DATASET))?
+        self.empty_shadows(vol)
+
+    # clear_shadows in the selected dataset. The caller holds the gate.
+    fn empty_shadows(self: @&Persist, vol: *KernelVolume) -> Result<(), Errno>
         match vol.v.make_dir(SHADOW_DIR, MKDIR_MODE, self.now())
             Ok(_) =>
                 self.pending = true
@@ -595,18 +821,20 @@ impl Persist
             changed<()>(self, vol.v.remove(path.as_view(), self.now()))?
         Ok(())
 
-    # A new, empty shadow file with permission bits `mode`, open.
-    pub fn shadow_new(self: @&Persist, mode: u32) -> Result<Shadow, Errno>
+    # A new, empty shadow file with permission bits `mode`, open, in the
+    # dataset `path` is in: what it will be published over.
+    pub fn shadow_new(self: @&Persist, path: StrView, mode: u32) -> Result<Shadow, Errno>
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
+        self.aim(vol, path)?
         self.shadows += 1
         let id: u64 = self.shadows
         var buf: [40]u8
-        let path: StrView = shadow_path(id, @&buf)
+        let file: StrView = shadow_path(id, @&buf)
         let empty: Vec<u8> = vec_new<u8>()
-        changed<()>(self, vol.v.write(path, empty[0..0], Some(mode), true, self.now()))?
-        let h: FileHandle = checked<FileHandle>(vol.v.open_file(path))?
+        changed<()>(self, vol.v.write(file, empty[0..0], Some(mode), true, self.now()))?
+        let h: FileHandle = checked<FileHandle>(vol.v.open_file(file))?
         Ok(Shadow { id: id, h: h })
 
     # Give the shadow up: its handle closed and its file removed.
@@ -614,6 +842,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
+        checked<()>(vol.v.select(s.h.dataset))?
         var buf: [40]u8
         let path: StrView = shadow_path(s.id, @&buf)
         let closed: Result<(), Errno> = checked<()>(vol.v.close_file(s.h))
@@ -644,7 +873,7 @@ impl Persist
                 # fault-persist nothing changes: the next mount's
                 # clear_shadows takes the file.
                 let _ = vol.v.close_file(s.h)
-                if not self.fault_persist
+                if not self.fault_persist and vol.v.select(s.h.dataset).is_ok()
                     let _ = changed<()>(self, vol.v.remove(from, self.now()))
                 Err(e)
 
@@ -655,6 +884,9 @@ impl Persist
             return Err(Errno.Io)
         if how.durable
             self.sync_held()?
+        # A home made since the shadow's open is another dataset
+        if self.aim_name(vol, path)? != s.h.dataset
+            return Err(Errno.Xdev)
         var linked: bool = false
         match vol.v.stat(path)
             Ok(st) =>
@@ -681,6 +913,7 @@ impl Persist
         if not how.keep
             return Ok(None)
         if linked
+            self.aim(vol, path)?
             return Ok(Some(checked<FileHandle>(vol.v.open_file(path))?))
         Ok(Some(s.h))
 
@@ -715,6 +948,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
+        self.aim_look(vol, path)?
         checked<VolumeStat>(vol.v.stat(path))
 
     # The target of the link at `path`: Inval for a file or directory.
@@ -722,6 +956,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
+        self.aim(vol, path)?
         checked<Vec<u8>>(vol.v.read_link(path))
 
     # The first link on `path`: every name but the last, and the last when
@@ -730,6 +965,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
+        self.aim_look(vol, path)?
         checked<Option<VolumeLink>>(vol.v.first_link(path, follow_last))
 
     # The directory at `path`, to list a page at a time.
@@ -737,6 +973,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
+        self.aim(vol, path)?
         checked<DirHandle>(vol.v.open_dir(path))
 
     # Up to `max` entries of `d` from the cookie `from`, and the next cookie.
@@ -751,6 +988,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
+        self.aim(vol, path)?
         checked<Vec<VolumeEntry>>(vol.v.entries(path))
 
     # mkdir with permission bits `mode`. A directory already there is Ok.
@@ -758,6 +996,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
+        self.aim_look(vol, path)?
         match vol.v.make_dir(path, mode, self.now())
             Ok(_) =>
                 self.pending = true
@@ -778,6 +1017,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
+        self.aim_name(vol, path)?
         let st: VolumeStat = checked<VolumeStat>(vol.v.stat(path))?
         match kind
             RemoveKind.File =>
@@ -794,6 +1034,9 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
+        let home: u64 = self.aim_name(vol, from)?
+        if self.aim_name(vol, to)? != home
+            return Err(Errno.Xdev)
         if from.eq(to)
             checked<VolumeStat>(vol.v.stat(from))?
             return Ok(())
@@ -804,6 +1047,9 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
+        let home: u64 = self.aim(vol, from)?
+        if self.aim(vol, to)? != home
+            return Err(Errno.Xdev)
         let st: VolumeStat = checked<VolumeStat>(vol.v.stat(from))?
         match st.kind
             Directory => return Err(Errno.Perm)
@@ -818,6 +1064,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
+        self.aim(vol, path)?
         changed<()>(self, vol.v.make_symlink(path, target, modified as i64))
 
     # chmod(2) of `path`.
@@ -825,6 +1072,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
+        self.aim(vol, path)?
         changed<()>(self, vol.v.set_mode(path, mode, self.now()))
 
     # utimensat(2): `modified` as the modification time of `path`.
@@ -832,6 +1080,7 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
+        self.aim(vol, path)?
         changed<()>(self, vol.v.set_mtime(path, modified as i64))
 
     # The pool's size (the blocks its chunks hold) and free bytes, for
@@ -848,6 +1097,15 @@ impl Persist
         self.node_budget = nodes
         if self.vol != 0 as *KernelVolume
             self.vol.v.groups().set_node_budget(nodes)
+
+    # The newest modification time the open home `home` held when its key
+    # was loaded, in ns.
+    pub fn home_newest_ns(self: @&Persist, home: StrView) -> Result<i64, Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.volume()?
+        self.aim(vol, home)?
+        Ok(vol.v.newest_ns())
 
     # The newest modification time the pool held when it opened, in ns.
     pub fn newest_ns(self: @Persist) -> i64

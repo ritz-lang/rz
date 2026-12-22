@@ -23,15 +23,27 @@
 # holds exactly the blocks roots N, N - 1 and N - 2 reach, and those three
 # are whole on the device whenever N is its newest state.
 #
+# The root tree, dataset 0, is the one the uberblock names. Each other
+# dataset is a tree of its own beside it, under its own key, whose root is an
+# item of the root tree (dataset_item.ritz). `quiesce` writes every other
+# dataset the group changed, children first, and puts its new root in the
+# root tree before that is frozen: one uberblock commits them all, or none.
+# Operations go to the dataset `select` chose; one whose key is not loaded
+# stays as it was committed while the others go on.
+#
 # A failed sync leaves the volume's last committed state on the device and
 # poisons the Groups: nothing more is written until the volume is opened
 # again from the device.
 
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed, vec_from_span }
+import ritzlib.hashmap { HashMapI64, hashmap_i64_new }
+import ritzlib.int_ops { checked_add }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.strview { StrView }
 import cryptosec.hash { HashId }
-import goliath.format { FormatError }
+import goliath.format { FormatError, NODE_SIZE }
 import goliath.ref { Edge, Laddr }
 import goliath.chunk { ChunkUse }
 import goliath.chunk_bitmap { SpaceError }
@@ -39,8 +51,15 @@ import goliath.chunk_table { TableError }
 import goliath.node { TreeKind }
 import goliath.tree {
     Tree, NodeId, Item, NodeStore, StoreError, TreeError, PlaceError, NODE_BLOCKS, tree_new,
-    tree_open, tree_reload, tree_get, tree_insert, tree_remove, tree_seek, tree_write_node,
-    gang_header_any, gang_header_write
+    tree_open, tree_reload, tree_unread, tree_get, tree_insert, tree_remove, tree_seek, tree_touch,
+    tree_write_node, gang_header_any, gang_header_write, place_read
+}
+import goliath.tree_block { SealedEdges, VerifiedNode, node_verify_sealed }
+import goliath.record { record_blocks }
+import goliath.dataset_item {
+    DatasetKind, NameItem, TreeItem, SYSTEM_DATASET, is_item_of, is_public_key, name_item_decode,
+    name_item_encode, name_item_key, public_item_key, public_item_own_key, tree_item_id,
+    tree_item_key
 }
 import goliath.pool_key { KeyError, Keyring, Sealer, SealTag, RecordKeys }
 import goliath.record_cache { RecordCache }
@@ -102,6 +121,8 @@ impl SpaceSeal
 # deferred free is not); `seal_blocks`, what the next `seal` allocates.
 pub trait Space
     fn alloc(self: @&Self, blocks: u64, purpose: ChunkUse) -> Option<Laddr>
+    # True when every one of the `blocks` blocks at `at` is allocated.
+    fn holds(self: @Self, at: Laddr, blocks: u64) -> bool
     fn release(self: @&Self, at: Laddr, blocks: u64)
     fn seal(self: @&Self, txg: u64, due: [FreeRun]) -> Result<SpaceSeal, TxgError>
     fn free_blocks(self: @Self) -> i64
@@ -119,9 +140,10 @@ pub enum RecordFault
 # names it, so the group's flush makes it durable ahead of the root that
 # reaches it.
 pub trait RecordStore
-    # Each key index a node, record or log block of the committed states
-    # the store held when it was opened names: what a key table keeps.
-    fn named_keys(self: @&Self) -> Vec<u32>
+    # Each key index a node, record or log block of `dataset` in the
+    # committed states the store held when it was opened names: what a key
+    # table keeps. The machine key's are the root tree's, SYSTEM_DATASET.
+    fn named_keys(self: @&Self, dataset: u64) -> Vec<u32>
     # How many copies the blocks at `at` have.
     fn record_copies(self: @&Self, at: Laddr) -> i64
     # Read copy `copy`, below record_copies(at), of the blocks at `at`.
@@ -137,6 +159,9 @@ pub trait RecordStore
 # uberblock named.
 pub trait RootSink
     fn flush(self: @&Self) -> Result<(), StoreError>
+    # Record on the device that the pool may hold more than one dataset, so a
+    # reader that knows of only one refuses it.
+    fn mark_datasets(self: @&Self) -> Result<(), StoreError>
     fn write_block(self: @&Self, at: Laddr, from: [u8]) -> Result<(), StoreError>
     fn commit_root(
         self: @&Self,
@@ -161,6 +186,10 @@ pub enum TxgError
     ReadOnly                # the pool is mounted read-only: nothing may change
     Locked                  # the tree was wiped by `lock`; `unlock` reads it again
     Unsaved                 # `lock` with changes no commit made durable
+    Item(FormatError)       # a dataset's item of the root tree does not decode or encode
+    NoDataset(u64)          # no dataset of this id is open here
+    NoId                    # the pool's last dataset id is taken
+    NameTaken               # a dataset of the pool has that name, or one hashing alike
 
 # Where a block of some blocks was given room: one run, or, when no free
 # run is long enough, a gang (gang.ritz) whose header is still to write.
@@ -266,21 +295,31 @@ struct DeferredFree
     at: Laddr
     blocks: u64
 
-# One tree and its groups, over a device `D` and a space map `A`.
+# One dataset's tree and what is loaded of it.
+pub struct DatasetTree
+    id: u64
+    kind: DatasetKind
+    created: u64            # the group that made it
+    tree: Tree
+    root: Option<Edge>      # the root its record names; None before its first commit
+    dirty_bytes: i64
+    promised: i64           # blocks promised to its intent log, beside the tree's
+    locked: bool            # the tree is wiped or was never read; only `unlock` reads it
+    keys: Keyring
+    node_budget: i64        # loaded nodes the tree keeps between operations (`set_node_budget`)
+
+# The datasets of one pool and their groups, over a device `D` and a space
+# map `A`. The root tree is `sets[0]`; the others are those opened here.
 pub struct Groups<D, A>
     dev: D
     space: A
-    tree: Tree
+    sets: Vec<DatasetTree>
+    at: i64                 # the dataset operations go to: an index of `sets`
     frozen: Option<Frozen>
     last: Option<Committed>
     frees: Vec<DeferredFree>
-    dirty_bytes: i64
-    promised: i64           # blocks promised to the intent log, beside the tree's
     poisoned: bool
     read_only: bool
-    locked: bool            # the tree is wiped; only `unlock` reads it again
-    keys: Keyring
-    node_budget: i64        # loaded nodes the tree keeps between operations (`set_node_budget`)
     records: RecordCache    # file records already read and checked
 
 # How a file record was written: as it is, or sealed under the data key.
@@ -296,20 +335,35 @@ pub fn groups_create<D: NodeStore + RootSink, A: Space>(
     kind: TreeKind,
     hash: HashId,
 ) -> Groups<D, A>
+    groups_of(dev, space, system_tree(tree_new(kind, hash, 1), Keyring.plain()), None)
+
+fn system_tree(tree: Tree, keys: Keyring) -> DatasetTree
+    DatasetTree {
+        id: SYSTEM_DATASET,
+        kind: DatasetKind.System,
+        created: 0,
+        tree: tree,
+        root: None,
+        dirty_bytes: 0,
+        promised: 0,
+        locked: false,
+        keys: keys,
+        node_budget: NODES_UNBOUNDED,
+    }
+
+fn groups_of<D, A>(dev: D, space: A, system: DatasetTree, last: Option<Committed>) -> Groups<D, A>
+    var sets: Vec<DatasetTree> = vec_new<DatasetTree>()
+    sets.push(system)
     Groups {
         dev: dev,
         space: space,
-        tree: tree_new(kind, hash, 1),
+        sets: sets,
+        at: 0,
         frozen: None,
-        last: None,
+        last: last,
         frees: vec_new<DeferredFree>(),
-        dirty_bytes: 0,
-        promised: 0,
         poisoned: false,
         read_only: false,
-        locked: false,
-        keys: Keyring.plain(),
-        node_budget: NODES_UNBOUNDED,
         records: RecordCache.new(),
     }
 
@@ -350,22 +404,13 @@ fn groups_open_under<D: NodeStore + RootSink, A: Space>(
     let tree: Tree = match tree_open(@&device, kind, hash, last.root, last.txg + 1, node)
         Ok(t) => t
         Err(e) => return Err(TxgError.Tree(e))
-    Ok(Groups {
-        dev: device,
-        space: space,
-        tree: tree,
-        frozen: None,
-        last: Some(last),
-        frees: vec_new<DeferredFree>(),
-        dirty_bytes: 0,
-        promised: 0,
-        poisoned: false,
-        read_only: false,
-        locked: false,
-        keys: keys,
-        node_budget: NODES_UNBOUNDED,
-        records: RecordCache.new(),
-    })
+    Ok(groups_of(device, space, system_tree(tree, keys), Some(last)))
+
+# A dataset's loaded nodes and record keys, or their absence: what
+# `load_keys` puts in place of what is there.
+pub struct TreeKeys
+    records: RecordKeys
+    node: Option<Sealer>    # its own tree's; None for the root tree, whose nodes are the pool's
 
 impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # Refuse every change from now on: each write, free and commit fails
@@ -381,18 +426,19 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # True when file records and log records are written sealed: under the
     # machine key or the dataset's, or locked without the dataset's.
     pub fn seals_data(self: @Groups<D, A>) -> bool
-        self.keys.seals()
+        self.sets[self.at].keys.seals()
 
     # True when a plain record is refused: the pool is under the machine
-    # key, so whatever wrote one did not hold it.
+    # key, or the dataset has been under its own since it was made, so
+    # whatever wrote one did not hold the key.
     pub fn refuses_plain(self: @Groups<D, A>) -> bool
-        self.keys.refuses_plain()
+        self.at != 0 or self.sets[0].keys.refuses_plain()
 
     # Seal a file record's `pt` into `ct` under the data key: Plain for a
     # plain pool, whose records are written as they are, and Locked when the
     # dataset's key is not loaded.
     pub fn seal_data(self: @&Groups<D, A>, pt: [u8], ct: [u8]) -> Result<Sealing, KeyError>
-        match self.keys.writer()?
+        match self.sets[self.at].keys.writer()?
             Some(k) => Ok(Sealing.Sealed(k.data.seal("", pt, ct)?))
             None => Ok(Sealing.Plain)
 
@@ -400,12 +446,12 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # Locked when that key is the dataset's and it is not loaded, NoEntry
     # when no key of that table is held.
     pub fn open_data(self: @Groups<D, A>, tag: @SealTag, ct: [u8], pt: [u8]) -> Result<(), KeyError>
-        self.keys.opener(tag.key_index)?.data.open(tag, "", ct, pt)
+        self.sets[self.at].keys.opener(tag.key_index)?.data.open(tag, "", ct, pt)
 
     # The sealer new log records are sealed with: None when they are
     # written plain, Locked when the dataset's key is not loaded.
     pub fn log_sealer(self: @&Groups<D, A>) -> Result<Option<@&Sealer>, KeyError>
-        match self.keys.writer()?
+        match self.sets[self.at].keys.writer()?
             Some(k) => Ok(Some(@&k.log))
             None => Ok(None)
 
@@ -418,21 +464,47 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         ct: [u8],
         pt: [u8],
     ) -> Result<(), KeyError>
-        self.keys.opener(tag.key_index)?.log.open(tag, aad, ct, pt)
+        self.sets[self.at].keys.opener(tag.key_index)?.log.open(tag, aad, ct, pt)
 
     # Seal and open the dataset's records with `keys` from now on, or, with
     # None, lock them: a record under the dataset's key then neither reads
     # nor is written. Records under the machine key still read.
     pub fn load_data_key(self: @&Groups<D, A>, keys: Option<RecordKeys>)
-        self.keys.load(keys)
+        self.sets[self.at].keys.load(keys)
 
-    # The group changes go to.
+    # `load_data_key` with the keys of the dataset's own nodes, or without
+    # any: a dataset beside the root tree then holds no key at all.
+    pub fn load_keys(self: @&Groups<D, A>, keys: Option<TreeKeys>)
+        match keys
+            Some(k) =>
+                match k.node
+                    Some(sealer) => self.sets[self.at].tree.seal_under(sealer)
+                    None => pass
+                self.sets[self.at].keys.load(Some(k.records))
+            None =>
+                self.sets[self.at].keys.load(None)
+                if self.at != 0
+                    self.sets[self.at].tree.drop_sealer()
+
+    # The group changes go to, in every dataset.
     pub fn open_txg(self: @Groups<D, A>) -> u64
-        self.tree.open_txg()
+        self.sets[0].tree.open_txg()
 
     # The newest group this Groups committed or was opened at.
     pub fn last_committed(self: @Groups<D, A>) -> Option<Committed>
         self.last
+
+    # The newest group that committed a change of the selected dataset, 0
+    # before its first: its intent log's operations past it are not in its
+    # tree yet. Another dataset's commits do not move it.
+    pub fn dataset_txg(self: @Groups<D, A>) -> u64
+        if self.at == 0
+            return match self.last
+                Some(c) => c.txg
+                None => 0
+        match self.sets[self.at].root
+            Some(e) => e.hint.written.raw
+            None => 0
 
     # The quiesced group awaiting sync.
     pub fn quiesced_txg(self: @Groups<D, A>) -> Option<u64>
@@ -460,18 +532,22 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         @&self.space
 
     pub fn tree(self: @Groups<D, A>) -> @Tree
-        @self.tree
+        @self.sets[self.at].tree
+
+    # The sealer the root tree opens its nodes with, whatever is selected.
+    pub fn root_sealer(self: @Groups<D, A>) -> Option<@Sealer>
+        self.sets[0].tree.sealer()
 
     # The algorithm the tree's nodes, and the records beside them, hash with.
     pub fn hash_id(self: @Groups<D, A>) -> HashId
-        self.tree.hash
+        self.sets[0].tree.hash
 
     # Free the `blocks`-block block at `at`, which the open group stopped
     # reaching, once no tree among the three newest committed can reach it:
     # every run of a gang, read from its header now.
     pub fn free_later(self: @&Groups<D, A>, at: Laddr, blocks: u64) -> Result<(), TxgError>
         self.check_writable()?
-        self.free_place_in(self.tree.open_txg(), at, blocks)
+        self.free_place_in(self.open_txg(), at, blocks)
 
     # Give back at once the `blocks`-block block at `at`, which no tree
     # reaches: every run of a gang, read from its header.
@@ -496,9 +572,9 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
 
     # Blocks promised beside the tree: what the intent log will write for
     # the operations it buffered, and its head item's nodes. Each promise
-    # replaces the one before.
+    # replaces the dataset's one before; each dataset has its own.
     pub fn promise(self: @&Groups<D, A>, blocks: i64)
-        self.promised = blocks
+        self.sets[self.at].promised = blocks
 
     # The blocks an operation may still reserve: the free blocks less what
     # the open and quiesced groups' commits allocate (their dirty nodes, as
@@ -506,18 +582,39 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # the HELD_STATES groups after them, whose tables come back only then.
     # Negative when more is owed than is free.
     pub fn headroom(self: @Groups<D, A>) -> i64
-        var nodes: i64 = self.dirty_nodes(self.tree.root())
+        var nodes: i64 = 0
+        var promised: i64 = 0
+        for i in 0..self.sets.len()
+            promised += self.sets[i].promised
+            let dirty: i64 = self.dirty_nodes(i, self.sets[i].tree.root())
+            nodes += dirty
+            if i != 0 and dirty > 0
+                nodes += self.root_path_nodes()
         var seals: i64 = 1 + HELD_STATES as i64
         match self.frozen
             Some(f) =>
-                nodes += self.dirty_nodes(f.root)
+                nodes += self.dirty_nodes(0, f.root)
                 seals += 1
             None => pass
         let owed: i64 = nodes * node_place_blocks() + seals * self.space.seal_blocks()
-        self.space.free_blocks() - owed - self.promised
+        self.space.free_blocks() - owed - promised
 
-    fn dirty_nodes(self: @Groups<D, A>, root: NodeId) -> i64
-        if self.locked then 0 else self.tree.dirty_postorder(root).len()
+    fn dirty_nodes(self: @Groups<D, A>, i: i64, root: NodeId) -> i64
+        if self.sets[i].locked then 0 else self.sets[i].tree.dirty_postorder(root).len()
+
+    # The most root tree nodes a commit dirties to store one dataset's new
+    # root: its record, never longer than the one it replaces.
+    fn root_path_nodes(self: @Groups<D, A>) -> i64
+        if self.sets[0].locked then 0 else self.sets[0].tree.height() as i64 + 1
+
+    # The height a reservation for the selected dataset prices a change at:
+    # its own tree's or, since its public items are there, the root tree's.
+    pub fn reserve_height(self: @Groups<D, A>) -> i64
+        let mine: i64 = if self.is_locked() then 0 else self.tree().height() as i64
+        if self.at == 0 or self.sets[0].locked
+            return mine
+        let root: i64 = self.sets[0].tree.height() as i64
+        if mine > root then mine else root
 
     # Reserve `blocks`, the most an operation can allocate and dirty, before
     # it changes anything: NoSpace, holding nothing, past the headroom. What
@@ -525,17 +622,31 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # so a grant is never given back.
     pub fn reserve(self: @&Groups<D, A>, blocks: i64) -> Result<(), TxgError>
         self.check_writable()?
-        self.check_usable()?
-        if blocks > self.headroom()
+        self.check_storable()?
+        let path: i64 = if self.at == 0 then 0 else self.root_path_nodes() * node_place_blocks()
+        if blocks + path > self.headroom()
             return Err(TxgError.NoSpace)
         Ok(())
 
     # True when the open group should close: it holds a change and is
     # `age_ns` old past the interval, or its changes passed the limit.
     pub fn close_due(self: @Groups<D, A>, age_ns: i64) -> bool
-        if self.locked or not self.tree.is_dirty(self.tree.root())
-            return false
-        age_ns >= GROUP_INTERVAL_NS or self.dirty_bytes >= DIRTY_LIMIT
+        var dirty: bool = false
+        var bytes: i64 = 0
+        for i in 0..self.sets.len()
+            if self.set_dirty(i)
+                dirty = true
+                bytes += self.sets[i].dirty_bytes
+        dirty and (age_ns >= GROUP_INTERVAL_NS or bytes >= DIRTY_LIMIT)
+
+    # True when dataset `i` of `sets` holds a change no commit wrote.
+    fn set_dirty(self: @Groups<D, A>, i: i64) -> bool
+        let set: @DatasetTree = @self.sets[i]
+        not set.locked and set.tree.is_dirty(set.tree.root())
+
+    # True when the selected dataset holds a change no commit wrote.
+    pub fn is_dirty(self: @Groups<D, A>) -> bool
+        self.set_dirty(self.at)
 
     # Keep at most `nodes` loaded tree nodes between operations, the
     # root and the open group's dirty paths excepted: past it, the nodes
@@ -543,78 +654,439 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # the device when next needed. What a tree reads is bounded by this,
     # not by the size of the tree.
     pub fn set_node_budget(self: @&Groups<D, A>, nodes: i64)
-        self.node_budget = nodes
+        for i in 0..self.sets.len()
+            self.sets[i].node_budget = nodes
         self.trim()
 
     # Loaded nodes the tree holds now.
     pub fn resident_nodes(self: @Groups<D, A>) -> i64
-        self.tree.resident()
+        self.sets[self.at].tree.resident()
 
     # Shed loaded nodes past the budget, unless a quiesced group's frozen
     # tree shares them.
     fn trim(self: @&Groups<D, A>)
-        if self.frozen.is_none() and self.tree.resident() > self.node_budget
-            self.tree.shed(self.node_budget)
+        for i in 0..self.sets.len()
+            let keep: i64 = self.sets[i].node_budget
+            if (i != 0 or self.frozen.is_none()) and self.sets[i].tree.resident() > keep
+                self.sets[i].tree.shed(keep)
 
+    # The value of the selected dataset's item `key`. Its public items
+    # (dataset_item.ritz) are read from the root tree, its key loaded or not.
     pub fn get(self: @&Groups<D, A>, key: [u8]) -> Result<Option<Vec<u8>>, TxgError>
-        self.check_usable()?
-        let found: Result<Option<Vec<u8>>, TreeError> = tree_get(@&self.tree, @&self.dev, key)
-        self.trim()
-        match found
-            Ok(v) => Ok(v)
-            Err(e) => Err(TxgError.Tree(e))
+        if self.in_root(key)
+            let stored: [26]u8 = public_item_key(self.dataset(), key)
+            return self.get_in(0, @stored)
+        self.get_in(self.at, key)
 
-    # The first item whose key is not below `from`.
+    # The selected dataset's first item whose key is not below `from`; its
+    # public items are found only from the key of one, and nothing else is
+    # from there.
     pub fn seek(self: @&Groups<D, A>, from: [u8]) -> Result<Option<Item>, TxgError>
-        self.check_usable()?
-        let found: Result<Option<Item>, TreeError> = tree_seek(@&self.tree, @&self.dev, from)
-        self.trim()
-        match found
-            Ok(v) => Ok(v)
-            Err(e) => Err(TxgError.Tree(e))
+        if not self.in_root(from)
+            return self.seek_in(self.at, from)
+        let id: u64 = self.dataset()
+        let stored: [26]u8 = public_item_key(id, from)
+        let item: Item = match self.seek_in(0, @stored)?
+            Some(it) => it
+            None => return Ok(None)
+        match public_item_own_key(id, item.key[0..item.key.len()])
+            Some(own) => Ok(Some(Item { key: vec_from_span<u8>(@own), value: item.value }))
+            None => Ok(None)
 
     # Store `value` under `key` in the open group.
     pub fn insert(self: @&Groups<D, A>, key: [u8], value: [u8]) -> Result<(), TxgError>
+        if self.in_root(key)
+            let stored: [26]u8 = public_item_key(self.dataset(), key)
+            return self.insert_in(0, @stored, value)
+        self.insert_in(self.at, key, value)
+
+    # Remove `key` in the open group; false when it was not there.
+    pub fn remove(self: @&Groups<D, A>, key: [u8]) -> Result<bool, TxgError>
+        if self.in_root(key)
+            let stored: [26]u8 = public_item_key(self.dataset(), key)
+            return self.remove_in(0, @stored)
+        self.remove_in(self.at, key)
+
+    # True for a key of the selected dataset kept in the root tree.
+    fn in_root(self: @Groups<D, A>, key: [u8]) -> bool
+        self.at != 0 and is_public_key(key)
+
+    fn get_in(self: @&Groups<D, A>, i: i64, key: [u8]) -> Result<Option<Vec<u8>>, TxgError>
+        self.check_set(i)?
+        let tree: @&Tree = @&self.sets[i].tree
+        let found: Result<Option<Vec<u8>>, TreeError> = tree_get(tree, @&self.dev, key)
+        self.trim()
+        match found
+            Ok(v) => Ok(v)
+            Err(e) => Err(TxgError.Tree(e))
+
+    fn seek_in(self: @&Groups<D, A>, i: i64, from: [u8]) -> Result<Option<Item>, TxgError>
+        self.check_set(i)?
+        let tree: @&Tree = @&self.sets[i].tree
+        let found: Result<Option<Item>, TreeError> = tree_seek(tree, @&self.dev, from)
+        self.trim()
+        match found
+            Ok(v) => Ok(v)
+            Err(e) => Err(TxgError.Tree(e))
+
+    fn insert_in(self: @&Groups<D, A>, i: i64, key: [u8], value: [u8]) -> Result<(), TxgError>
         self.check_writable()?
-        self.check_usable()?
-        let stored: Result<(), TreeError> = tree_insert(@&self.tree, @&self.dev, key, value)
+        self.check_set(i)?
+        let stored: Result<(), TreeError> = tree_insert(@&self.sets[i].tree, @&self.dev, key, value)
         self.trim()
         match stored
             Ok(_) => pass
             Err(e) => return Err(TxgError.Tree(e))
-        self.dirty_bytes += key.len + value.len
+        self.sets[i].dirty_bytes += key.len + value.len
         Ok(())
 
-    # Remove `key` in the open group; false when it was not there.
-    pub fn remove(self: @&Groups<D, A>, key: [u8]) -> Result<bool, TxgError>
+    fn remove_in(self: @&Groups<D, A>, i: i64, key: [u8]) -> Result<bool, TxgError>
         self.check_writable()?
-        self.check_usable()?
-        let removed: Result<bool, TreeError> = tree_remove(@&self.tree, @&self.dev, key)
+        self.check_set(i)?
+        let removed: Result<bool, TreeError> = tree_remove(@&self.sets[i].tree, @&self.dev, key)
         self.trim()
         match removed
             Ok(found) =>
                 if found
-                    self.dirty_bytes += key.len
+                    self.sets[i].dirty_bytes += key.len
                 Ok(found)
             Err(e) => Err(TxgError.Tree(e))
 
-    # Close the open group and open the next. The closed group's tree is
-    # frozen until `sync` writes it. Its number is returned.
-    pub fn quiesce(self: @&Groups<D, A>) -> Result<u64, TxgError>
+    # Have the open group write the leaf that covers `key`, and the nodes
+    # above it, again: sealed under the key loaded now. The first key of the
+    # leaf after it; None after the last.
+    pub fn touch(self: @&Groups<D, A>, key: [u8]) -> Result<Option<Vec<u8>>, TxgError>
         self.check_writable()?
         self.check_usable()?
+        let tree: @&Tree = @&self.sets[self.at].tree
+        let touched: Result<Option<Vec<u8>>, TreeError> = tree_touch(tree, @&self.dev, key)
+        self.trim()
+        match touched
+            Ok(next) => Ok(next)
+            Err(e) => Err(TxgError.Tree(e))
+
+    # ------------------------------------------------------------------
+    # Datasets
+    # ------------------------------------------------------------------
+
+    # The dataset operations go to.
+    pub fn dataset(self: @Groups<D, A>) -> u64
+        self.sets[self.at].id
+
+    # Send operations to dataset `id`, one opened here or SYSTEM_DATASET.
+    pub fn select(self: @&Groups<D, A>, id: u64) -> Result<(), TxgError>
+        match self.index_of(id)
+            Some(i) =>
+                self.at = i
+                Ok(())
+            None => Err(TxgError.NoDataset(id))
+
+    fn index_of(self: @Groups<D, A>, id: u64) -> Option<i64>
+        for i in 0..self.sets.len()
+            if self.sets[i].id == id
+                return Some(i)
+        None
+
+    # The dataset named `name`, whose hash is `hash`, under dataset
+    # `parent`; None when no dataset has that name.
+    pub fn find_dataset(
+        self: @&Groups<D, A>,
+        parent: u64,
+        hash: u64,
+        name: StrView,
+    ) -> Result<Option<u64>, TxgError>
+        let key: [25]u8 = name_item_key(parent, hash)
+        let value: Vec<u8> = match self.get_in(0, @key)?
+            Some(v) => v
+            None => return Ok(None)
+        let item: NameItem = match name_item_decode(value[0..value.len()])
+            Ok(found) => found
+            Err(why) => return Err(TxgError.Item(why))
+        let wanted: [u8] = span_from_strview(name)
+        if not item.name.eq(@wanted)
+            return Ok(None)
+        if item.id == SYSTEM_DATASET
+            return Err(TxgError.Item(FormatError.Reserved))
+        Ok(Some(item.id))
+
+    # Make an empty dataset of `kind` named `name` under `parent`, selected
+    # and in the open group: it has no key yet, and no commit takes it until
+    # `load_keys` gives it one. NameTaken when the name is. A device that
+    # does not take the feature bit fails the Groups, as in a sync.
+    pub fn create_dataset(
+        self: @&Groups<D, A>,
+        kind: DatasetKind,
+        parent: u64,
+        hash: u64,
+        name: StrView,
+    ) -> Result<u64, TxgError>
+        self.check_writable()?
+        self.check_set(0)?
+        let key: [25]u8 = name_item_key(parent, hash)
+        if self.get_in(0, @key)?.is_some()
+            return Err(TxgError.NameTaken)
+        let id: u64 = self.next_dataset()?
+        match self.dev.mark_datasets()
+            Ok(_) => pass
+            Err(why) =>
+                self.poisoned = true
+                return Err(TxgError.Store(why))
+        let value: Vec<u8> = name_item_encode(id, name)
+        self.insert_in(0, @key, value[0..value.len()])?
+        let txg: u64 = self.open_txg()
+        self.adopt(id, kind, txg, tree_new(TreeKind.Dataset, self.hash_id(), txg), None)
+        Ok(id)
+
+    # Hold a dataset's tree here, selected: locked when it was committed
+    # (`root`), since nothing of it is read yet.
+    fn adopt(
+        self: @&Groups<D, A>,
+        id: u64,
+        kind: DatasetKind,
+        created: u64,
+        tree: Tree,
+        root: Option<Edge>,
+    )
+        let locked: bool = root.is_some()
+        var keys: Keyring = Keyring.plain()
+        keys.load(None)
+        let budget: i64 = self.sets[0].node_budget
+        self.sets.push(DatasetTree {
+            id: id,
+            kind: kind,
+            created: created,
+            tree: tree,
+            root: root,
+            dirty_bytes: 0,
+            promised: 0,
+            locked: locked,
+            keys: keys,
+            node_budget: budget,
+        })
+        self.at = self.sets.len() - 1
+
+    # One past the highest dataset id of the pool.
+    fn next_dataset(self: @&Groups<D, A>) -> Result<u64, TxgError>
+        let all: Vec<u64> = self.dataset_ids()?
+        var last: u64 = SYSTEM_DATASET
+        for i in 0..all.len()
+            last = all[i]
+        for i in 0..self.sets.len()
+            if self.sets[i].id > last
+                last = self.sets[i].id
+        match checked_add<u64>(last, 1)
+            Some(id) => Ok(id)
+            None => Err(TxgError.NoId)
+
+    # The id of every committed dataset beside the root tree, increasing.
+    pub fn dataset_ids(self: @&Groups<D, A>) -> Result<Vec<u64>, TxgError>
+        var out: Vec<u64> = vec_new<u64>()
+        var id: u64 = SYSTEM_DATASET + 1
+        loop
+            let from: [17]u8 = tree_item_key(id)
+            let item: Item = match self.seek_in(0, @from)?
+                Some(it) => it
+                None => return Ok(out)
+            let found: u64 = match tree_item_id(item.key[0..item.key.len()])
+                Some(n) => n
+                None => return Ok(out)
+            out.push(found)
+            if found == 0xFFFFFFFFFFFFFFFF
+                return Ok(out)
+            id = found + 1
+
+    # Hold dataset `id` here and select it, locked and unread when it was
+    # not held already: its record in the root tree is all it needs.
+    # NoDataset when the pool has none of that id.
+    pub fn open_dataset(self: @&Groups<D, A>, id: u64) -> Result<(), TxgError>
+        if self.index_of(id).is_some()
+            return self.select(id)
+        let key: [17]u8 = tree_item_key(id)
+        let value: Vec<u8> = match self.get_in(0, @key)?
+            Some(v) => v
+            None => return Err(TxgError.NoDataset(id))
+        let item: TreeItem = match TreeItem.decode(value[0..value.len()])
+            Ok(found) => found
+            Err(why) => return Err(TxgError.Item(why))
+        let tree: Tree = tree_unread(TreeKind.Dataset, self.hash_id(), self.open_txg())
+        self.adopt(id, item.kind, item.created, tree, Some(item.root))
+        Ok(())
+
+    # Drop the selected dataset, which holds no uncommitted change, from the
+    # pool in the open group, its key loaded or not, and select the root
+    # tree: every item the root tree has of it and its name go, and every
+    # node and file record its committed tree reaches is freed. Its intent
+    # log's blocks are the caller's to free. Nothing changes when a node of
+    # it does not read: what is below it is unknown.
+    pub fn destroy_dataset(self: @&Groups<D, A>, parent: u64, hash: u64) -> Result<(), TxgError>
+        self.check_writable()?
+        self.check_set(0)?
+        let id: u64 = self.dataset()
+        if self.at == 0
+            return Err(TxgError.NoDataset(id))
+        if self.frozen.is_some() or self.is_dirty()
+            return Err(TxgError.Unsaved)
+        let runs: Vec<FreeRun> = match self.sets[self.at].root
+            Some(edge) => self.dataset_runs(edge)?
+            None => return Err(TxgError.Unsaved)
+        let items: Vec<Vec<u8>> = self.dataset_items()?
+        match self.remove_items(parent, hash, @items)
+            Ok(_) => pass
+            Err(why) =>
+                self.poisoned = true
+                return Err(why)
+        self.sets[self.at].tree.wipe()
+        self.sets.remove_at(self.at)
+        self.at = 0
+        let txg: u64 = self.open_txg()
+        for i in 0..runs.len()
+            self.free_made_in(txg, runs[i].at, runs[i].blocks)
+        self.dev.forget_kept()
+        self.records.clear()
+        Ok(())
+
+    # Drop the name `hash` under `parent` and `items` from the root tree.
+    fn remove_items(
+        self: @&Groups<D, A>,
+        parent: u64,
+        hash: u64,
+        items: @Vec<Vec<u8>>,
+    ) -> Result<(), TxgError>
+        let name: [25]u8 = name_item_key(parent, hash)
+        self.remove_in(0, @name)?
+        for i in 0..items.len()
+            let key: @Vec<u8> = @items[i]
+            self.remove_in(0, key[0..key.len()])?
+        Ok(())
+
+    # The root tree's keys of the selected dataset's record and public items.
+    pub fn dataset_items(self: @&Groups<D, A>) -> Result<Vec<Vec<u8>>, TxgError>
+        let id: u64 = self.dataset()
+        let first: [17]u8 = tree_item_key(id)
+        var from: Vec<u8> = vec_from_span<u8>(@first)
+        var out: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+        loop
+            let item: Item = match self.seek_in(0, from[0..from.len()])?
+                Some(it) => it
+                None => return Ok(out)
+            if not is_item_of(id, item.key[0..item.key.len()])
+                return Ok(out)
+            from = item.key.clone()
+            from.push(0)
+            out.push(item.key)
+
+    # Every run the committed tree at `root` of a dataset beside the root
+    # tree holds, followed by its nodes' plaintext copies. Corrupt for a tree
+    # that names a block twice or one that is not allocated: those copies are
+    # what the disk says, and freeing such a block would free another's.
+    fn dataset_runs(self: @&Groups<D, A>, root: Edge) -> Result<Vec<FreeRun>, TxgError>
+        var out: Vec<FreeRun> = vec_new<FreeRun>()
+        var seen: HashMapI64 = hashmap_i64_new()
+        var todo: Vec<Edge> = vec_new<Edge>()
+        self.claim(@&seen, @&out, root.hint.at, NODE_BLOCKS)?
+        todo.push(root)
+        while todo.len() > 0
+            let edge: Edge = todo.pop()
+            let found: SealedEdges = self.sealed_edges(@edge)?
+            for i in 0..found.edges.len()
+                let below: Edge = found.edges[i]
+                if found.level > 0
+                    self.claim(@&seen, @&out, below.hint.at, NODE_BLOCKS)?
+                    todo.push(below)
+                else
+                    self.claim(@&seen, @&out, below.hint.at, record_blocks(@below.want))?
+        Ok(out)
+
+    # Add the runs of the `blocks`-block block at `at` to `out`.
+    fn claim(
+        self: @&Groups<D, A>,
+        seen: @&HashMapI64,
+        out: @&Vec<FreeRun>,
+        at: Laddr,
+        blocks: u64,
+    ) -> Result<(), TxgError>
+        let runs: Vec<FreeRun> = place_runs(@&self.dev, at, blocks)?
+        for i in 0..runs.len()
+            let first: i64 = runs[i].at.block as i64
+            if seen.contains(first) or not self.space.holds(runs[i].at, runs[i].blocks)
+                return Err(TxgError.Tree(TreeError.Corrupt(at)))
+            seen.insert(first, 1)
+            out.push(runs[i])
+        Ok(())
+
+    # True when a group failed: everything is refused until the pool is
+    # opened again.
+    pub fn is_poisoned(self: @Groups<D, A>) -> bool
+        self.poisoned
+
+    # Zero what is in memory of every dataset's tree, for a Groups that is
+    # about to be dropped: it refuses everything after.
+    pub fn wipe(self: @&Groups<D, A>)
+        self.poisoned = true
+        for i in 0..self.sets.len()
+            self.sets[i].tree.wipe()
+            self.sets[i].locked = true
+        self.dev.forget_kept()
+        self.records.clear()
+
+    # What the sealed node `edge` points at names, read from the first of its
+    # copies that verifies.
+    fn sealed_edges(self: @&Groups<D, A>, edge: @Edge) -> Result<SealedEdges, TxgError>
+        let at: Laddr = edge.hint.at
+        for c in 0..self.dev.node_copies(at)
+            var block: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
+            if place_read(@&self.dev, c, at, block[0..NODE_SIZE]).is_err()
+                continue
+            match node_verify_sealed(block, @edge.want, at)
+                Ok(node) =>
+                    return match node.edges()
+                        Ok(found) => Ok(found)
+                        Err(why) => Err(TxgError.Item(why))
+                Err(_) => pass
+        Err(TxgError.Tree(TreeError.Corrupt(at)))
+
+    # Close the open group and open the next. The closed group's root tree
+    # is frozen until `sync` writes it; every other dataset it changed is
+    # written here, its new root in the root tree the group commits. Its
+    # number is returned. A dataset that does not write poisons the groups.
+    pub fn quiesce(self: @&Groups<D, A>) -> Result<u64, TxgError>
+        self.check_writable()?
+        self.check_set(0)?
         if self.frozen.is_some()
             return Err(TxgError.Busy)
-        let txg: u64 = self.tree.open_txg()
-        self.frozen = Some(Frozen { txg: txg, root: self.tree.root() })
-        self.tree.advance(txg + 1)
-        self.dirty_bytes = 0
+        let txg: u64 = self.open_txg()
+        for i in 1..self.sets.len()
+            if self.set_dirty(i)
+                match self.write_dataset(i, txg)
+                    Ok(_) => pass
+                    Err(why) =>
+                        self.poisoned = true
+                        return Err(why)
+        self.frozen = Some(Frozen { txg: txg, root: self.sets[0].tree.root() })
+        for i in 0..self.sets.len()
+            self.sets[i].tree.advance(txg + 1)
+            self.sets[i].dirty_bytes = 0
         Ok(txg)
+
+    # Write dataset `i`'s dirty nodes as part of group `txg` and store its new
+    # root in its record. Locked when it was never given a key: nothing of a
+    # dataset beside the root tree is written plain.
+    fn write_dataset(self: @&Groups<D, A>, i: i64, txg: u64) -> Result<(), TxgError>
+        if not self.sets[i].tree.is_sealed()
+            return Err(TxgError.Locked)
+        let root: Edge = self.write_tree(i, self.sets[i].tree.root(), txg)?
+        self.sets[i].root = Some(root)
+        let item = TreeItem { kind: self.sets[i].kind, created: self.sets[i].created, root: root }
+        let value: Vec<u8> = match item.encode()
+            Ok(v) => v
+            Err(why) => return Err(TxgError.Item(why))
+        let key: [17]u8 = tree_item_key(self.sets[i].id)
+        self.insert_in(0, @key, value[0..value.len()])
 
     # Write the quiesced group and make it the committed state.
     pub fn sync(self: @&Groups<D, A>) -> Result<Committed, TxgError>
         self.check_writable()?
-        self.check_usable()?
+        self.check_set(0)?
         let frozen: Frozen = match self.frozen
             Some(f) => f
             None => return Err(TxgError.Idle)
@@ -640,73 +1112,135 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         Ok(())
 
     fn check_usable(self: @Groups<D, A>) -> Result<(), TxgError>
+        self.check_set(self.at)
+
+    # Ok when an item of the selected dataset can be stored: its public
+    # items need only the root tree.
+    fn check_storable(self: @Groups<D, A>) -> Result<(), TxgError>
+        self.check_set(if self.at != 0 and self.is_locked() then 0 else self.at)
+
+    fn check_set(self: @Groups<D, A>, i: i64) -> Result<(), TxgError>
         if self.poisoned
             return Err(TxgError.Poisoned)
-        if self.locked
+        if self.sets[i].locked
             return Err(TxgError.Locked)
         Ok(())
 
-    # Wipe the tree from memory, and every node the device kept for it,
-    # leaving only the committed root's Edge: what a dataset keeps while its
-    # key is away. Every tree operation fails with Locked until `unlock`.
-    # Unsaved when a change is not yet committed, or nothing ever was.
+    # Wipe the selected dataset's tree from memory, and every node and file
+    # record the pool kept, leaving only its committed root's Edge: what a
+    # dataset keeps while its key is away. Every operation on its tree fails
+    # with Locked until `unlock`. Unsaved when a change is not yet committed,
+    # or nothing ever was.
     pub fn lock(self: @&Groups<D, A>) -> Result<(), TxgError>
         self.check_usable()?
-        if self.frozen.is_some() or self.tree.is_dirty(self.tree.root()) or self.last.is_none()
+        if self.frozen.is_some() or self.is_dirty() or self.committed_root().is_none()
             return Err(TxgError.Unsaved)
-        self.tree.wipe()
+        self.sets[self.at].tree.wipe()
         self.dev.forget_kept()
         self.records.clear()
-        self.locked = true
+        self.sets[self.at].locked = true
+        self.sets[self.at].promised = 0
         Ok(())
 
-    # Read the committed tree again after `lock`, its root verified as at
-    # mount. A root that does not read leaves the groups locked.
+    # `lock` for a dataset whose changes could not be committed: they are
+    # dropped, and the Groups, whose other datasets may hold blocks of the
+    # failed group, refuses everything until the pool is opened again.
+    pub fn abandon(self: @&Groups<D, A>)
+        self.poisoned = true
+        self.sets[self.at].tree.wipe()
+        self.dev.forget_kept()
+        self.records.clear()
+        self.sets[self.at].locked = true
+        self.sets[self.at].promised = 0
+
+    # The selected dataset's root in the newest committed state.
+    fn committed_root(self: @Groups<D, A>) -> Option<Edge>
+        if self.at != 0
+            return self.sets[self.at].root
+        match self.last
+            Some(c) => Some(c.root)
+            None => None
+
+    # Read the selected dataset's committed tree again after `lock`, or for
+    # the first time after `open_dataset`, its root verified as at mount. A
+    # root that does not read leaves it locked.
     pub fn unlock(self: @&Groups<D, A>) -> Result<(), TxgError>
-        if not self.locked
+        if not self.is_locked()
             return Ok(())
-        let last: Committed = match self.last
-            Some(c) => c
-            None => unreachable("lock refuses groups that never committed")
-        match tree_reload(@&self.tree, @&self.dev, last.root, last.txg + 1)
+        let root: Edge = match self.committed_root()
+            Some(e) => e
+            None => unreachable("a locked dataset was committed")
+        let open: u64 = self.open_txg()
+        match tree_reload(@&self.sets[self.at].tree, @&self.dev, root, open)
             Ok(_) => pass
             Err(e) => return Err(TxgError.Tree(e))
-        self.locked = false
+        self.sets[self.at].locked = false
         Ok(())
+
+    # Make the selected dataset's public items readable while it is locked:
+    # the root tree's own are in the tree itself, which is read for them;
+    # any other dataset's are there already. `close_public` undoes it.
+    pub fn open_public(self: @&Groups<D, A>) -> Result<(), TxgError>
+        if self.at != 0
+            return Ok(())
+        self.unlock()
+
+    pub fn close_public(self: @&Groups<D, A>) -> Result<(), TxgError>
+        if self.at != 0
+            return Ok(())
+        self.lock()
 
     # Refuse every operation from here, as a failed sync does: what is in
     # memory is not a state any commit may make durable.
     pub fn poison(self: @&Groups<D, A>)
         self.poisoned = true
 
-    # True between `lock` and `unlock`.
-    pub fn is_locked(self: @Groups<D, A>) -> bool
-        self.locked
+    # Zero every dataset's keys where they lie, allocating and freeing
+    # nothing, and refuse every change from now on: for a machine that is
+    # ending. The root tree's own sealer is the machine key's, not one of
+    # these.
+    pub fn wipe_keys(self: @&Groups<D, A>)
+        self.poisoned = true
+        for i in 0..self.sets.len()
+            self.sets[i].keys.wipe()
+            if i != 0
+                self.sets[i].tree.wipe_sealer()
 
-    fn write_group(self: @&Groups<D, A>, frozen: Frozen) -> Result<Committed, TxgError>
-        let dirty: Vec<NodeId> = self.tree.dirty_postorder(frozen.root)
-        for i in 0..dirty.len()
-            let hash: u8 = self.tree.hash as u8
+    # True while the selected dataset's tree is wiped or unread.
+    pub fn is_locked(self: @Groups<D, A>) -> bool
+        self.sets[self.at].locked
+
+    # Give every dirty node of dataset `i` under `top` an address and write
+    # it, children first, as part of group `txg`; free the nodes the group
+    # replaced. The tree's Edge.
+    fn write_tree(self: @&Groups<D, A>, i: i64, top: NodeId, txg: u64) -> Result<Edge, TxgError>
+        let dirty: Vec<NodeId> = self.sets[i].tree.dirty_postorder(top)
+        let hash: u8 = self.sets[i].tree.hash as u8
+        for n in 0..dirty.len()
             let placed: Placed = match place_alloc(@&self.space, NODE_BLOCKS, hash, ChunkUse.Meta)
                 Some(p) => p
                 None => return Err(TxgError.NoSpace)
-            self.tree.set_address(dirty[i], placed.address())
+            self.sets[i].tree.set_address(dirty[n], placed.address())
             match placed
                 Placed.Run(_) => pass
                 Placed.Gang(header, h) =>
                     match gang_header_write(@&self.dev, header, @h)
                         Ok(_) => pass
                         Err(why) => return Err(txg_place_error(header, why))
-        for i in 0..dirty.len()
-            match tree_write_node(@&self.tree, @&self.dev, dirty[i], frozen.txg)
+        for n in 0..dirty.len()
+            match tree_write_node(@&self.sets[i].tree, @&self.dev, dirty[n], txg)
                 Ok(_) => pass
                 Err(e) => return Err(TxgError.Tree(e))
-        let root: Edge = match self.tree.edge_of(frozen.root)
+        let root: Edge = match self.sets[i].tree.edge_of(top)
             Some(e) => e
             None => return Err(TxgError.Tree(TreeError.Unwritten))
-        let freed: Vec<Laddr> = self.tree.take_retired(frozen.txg)
-        for i in 0..freed.len()
-            self.free_place_in(frozen.txg, freed[i], NODE_BLOCKS)?
+        let freed: Vec<Laddr> = self.sets[i].tree.take_retired(txg)
+        for n in 0..freed.len()
+            self.free_place_in(txg, freed[n], NODE_BLOCKS)?
+        Ok(root)
+
+    fn write_group(self: @&Groups<D, A>, frozen: Frozen) -> Result<Committed, TxgError>
+        let root: Edge = self.write_tree(0, frozen.root, frozen.txg)?
         let due: Vec<FreeRun> = self.take_due(frozen.txg)
         let sealed: SpaceSeal = self.space.seal(frozen.txg, due[0..due.len()])?
         for i in 0..sealed.blocks.len()

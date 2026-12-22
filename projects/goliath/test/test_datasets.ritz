@@ -1,0 +1,676 @@
+# Datasets beside the system one (docs/GOLIATH2_FORMAT.md section 6.1): each
+# a tree under its own key in one pool, unlocked, locked, committed,
+# replayed and destroyed without the others noticing.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import goliath.txg { Groups, FREE_DELAY }
+import goliath.uberblock { Uberblock }
+import goliath.volume { Volume, Carried, FileHandle, RecordAt, ShareEdit, MODE_DIR }
+import goliath.chunk_map { ChunkMap }
+import goliath.dataset_item { TreeItem, tree_item_key }
+import goliath.label { FEATURE_DATASETS }
+import goliath.pool_finding { Finding }
+import goliath.pool_mount { PoolDevices, pool_label }
+import goliath.pool_space { PoolSpace }
+import goliath.pool_walk { Held, state_runs }
+import goliath.ref { Laddr }
+import goliath.scrub { ScrubTotals, scrub_pass }
+import test.support.file_volume { bytes_of }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { formatted_set, opened, checks_clean, damage_copy, findings }
+import test.support.homes {
+    Pool, Vol, KEY_A, KEY_B, IO, LOCKED, NOT_FOUND, T1, T2, key_of, salt, logged, ok, refused,
+    commit_now, made, held, put, holds, two_homes, crashed, powered_off, clean
+}
+
+[[test]]
+fn test_datasets_have_namespaces_of_their_own() -> i32
+    var v: Vol = two_homes(1)
+    assert v.dataset() == 0, "the system dataset is selected"
+    holds(@&v, "/s", 5000, 1)
+    refused(v.stat("/f"), NOT_FOUND)
+    let a: u64 = held(@&v, "a")
+    holds(@&v, "/f", 9000, 2)
+    refused(v.stat("/s"), NOT_FOUND)
+    let b: u64 = held(@&v, "b")
+    holds(@&v, "/f", 9000, 3)
+    assert a != b and a != 0 and b != 0, "three datasets"
+    ok(v.select(a))
+    assert v.dataset() == a
+    holds(@&v, "/f", 9000, 2)
+    refused(v.select(77), NOT_FOUND)
+    assert v.dataset() == a, "a refused select changes nothing"
+    clean(v)
+    0
+
+[[test]]
+fn test_datasets_unloading_one_leaves_the_others_readable() -> i32
+    var v: Vol = two_homes(1)
+    let a: u64 = held(@&v, "a")
+    ok(v.unload_key())
+    assert v.is_locked(), "a's key went away"
+    refused(v.read("/f"), LOCKED)
+    refused(v.stat("/"), LOCKED)
+    let b: u64 = held(@&v, "b")
+    assert not v.is_locked(), "b's did not"
+    holds(@&v, "/f", 9000, 3)
+    put(@&v, "/g", 7000, 4)
+    commit_now(@&v)
+    ok(v.select(0))
+    holds(@&v, "/s", 5000, 1)
+    put(@&v, "/t", 300, 5)
+    commit_now(@&v)
+    ok(v.select(a))
+    refused(v.read("/f"), LOCKED)
+    ok(v.load_key(key_of(KEY_A), salt(51)))
+    holds(@&v, "/f", 9000, 2)
+    ok(v.select(b))
+    holds(@&v, "/g", 7000, 4)
+    clean(v)
+    0
+
+[[test]]
+fn test_datasets_mount_locked_and_open_with_their_own_key_only() -> i32
+    var v: Vol = crashed(two_homes(1))
+    holds(@&v, "/s", 5000, 1)
+    held(@&v, "a")
+    assert v.is_locked(), "a mounts locked"
+    refused(v.read("/f"), LOCKED)
+    refused(v.load_key(key_of(KEY_B), salt(60)), "the key is not the dataset's")
+    assert v.is_locked(), "b's key opens nothing of a"
+    ok(v.load_key(key_of(KEY_A), salt(61)))
+    holds(@&v, "/f", 9000, 2)
+    held(@&v, "b")
+    assert v.is_locked(), "b waits for its own key"
+    ok(v.load_key(key_of(KEY_B), salt(62)))
+    holds(@&v, "/f", 9000, 3)
+    clean(v)
+    0
+
+[[test]]
+fn test_datasets_log_replays_past_commits_of_the_others() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    put(@&v, "/logged", 200, 6)
+    ok(v.sync())
+    var w: Vol = crashed(v)
+    held(@&w, "a")
+    held(@&w, "b")
+    ok(w.load_key(key_of(KEY_B), salt(70)))
+    for i in 0..5
+        put(@&w, "/n", 100, i)
+        commit_now(@&w)
+    var x: Vol = crashed(w)
+    held(@&x, "a")
+    ok(x.load_key(key_of(KEY_A), salt(71)))
+    assert x.replayed() > 0, "a's log waited for its key"
+    holds(@&x, "/logged", 200, 6)
+    holds(@&x, "/f", 9000, 2)
+    clean(x)
+    0
+
+[[test]]
+fn test_datasets_commit_takes_every_loaded_one() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    put(@&v, "/x", 5000, 7)
+    held(@&v, "b")
+    put(@&v, "/x", 5000, 8)
+    ok(v.select(0))
+    commit_now(@&v)
+    var w: Vol = crashed(v)
+    held(@&w, "a")
+    ok(w.load_key(key_of(KEY_A), salt(80)))
+    assert w.replayed() == 0, "the commit has a's change"
+    holds(@&w, "/x", 5000, 7)
+    held(@&w, "b")
+    ok(w.load_key(key_of(KEY_B), salt(81)))
+    assert w.replayed() == 0, "and b's"
+    holds(@&w, "/x", 5000, 8)
+    clean(w)
+    0
+
+# True when any flushed byte run of `devs` holds `text`.
+[[test_helper]]
+fn on_disk(devs: @&Vec<SimLabels>, text: [u8]) -> bool
+    let size: i64 = devs[0].sim.byte_count()
+    var block: [65536]u8 = [0; 65536]
+    var at: i64 = 0
+    while at + 65536 <= size
+        assert devs[0].sim.read(at / 512, @block).is_ok(), "the device reads"
+        let run: [u8] = @block
+        if run.contains(@text)
+            return true
+        at += 65536
+    false
+
+[[test]]
+fn test_datasets_keep_names_and_bytes_off_the_disk() -> i32
+    var v: Vol = two_homes(1)
+    let marker: [u8] = span_from_strview("system-dataset-plaintext")
+    ok(v.write("/plain", marker, None, false, T2))
+    held(@&v, "a")
+    ok(v.make_dir("/a-secret-directory-name", MODE_DIR, T2))
+    let secret: [u8] = span_from_strview("the-contents-of-a-small-file")
+    ok(v.write("/a-secret-directory-name/s", secret, None, false, T2))
+    ok(v.sync())
+    commit_now(@&v)
+    var devs: Vec<SimLabels> = powered_off(v)
+    assert on_disk(@&devs, marker), "the search finds what is in the clear"
+    assert not on_disk(@&devs, span_from_strview("a-secret-directory-name")), "a name"
+    assert not on_disk(@&devs, secret), "a file's bytes"
+    0
+
+[[test]]
+fn test_datasets_create_refuses_a_taken_or_bad_name() -> i32
+    var v: Vol = two_homes(1)
+    refused(v.create_dataset("a", key_of(9), salt(9), MODE_DIR, T1), "the path already exists")
+    assert v.dataset() == 0, "a refused create selects nothing"
+    let bad: StrView = "a name in the path is not a valid name"
+    refused(v.create_dataset("", key_of(9), salt(9), MODE_DIR, T1), bad)
+    match v.open_dataset("carol")
+        Ok(found) =>
+            assert found.is_none(), "the pool has no such dataset"
+        Err(_) =>
+            assert false, "the lookup reads"
+    holds(@&v, "/s", 5000, 1)
+    clean(v)
+    0
+
+[[test_helper]]
+fn incompat_of(v: @&Vol) -> u64
+    match pool_label<SimLabels>(v.groups().device().all())
+        Ok(l) => l.incompat
+        Err(_) =>
+            assert false, "the pool has a label"
+            0
+
+[[test]]
+fn test_datasets_mark_the_label() -> i32
+    var plain: Vol = logged(opened(formatted_set(2)))
+    assert (incompat_of(@&plain) & FEATURE_DATASETS) == 0, "a fresh pool"
+    var v: Vol = two_homes(2)
+    assert (incompat_of(@&v) & FEATURE_DATASETS) != 0, "a pool with datasets"
+    var w: Vol = crashed(v)
+    assert (incompat_of(@&w) & FEATURE_DATASETS) != 0, "and on disk"
+    0
+
+[[test_helper]]
+fn free_blocks(v: @&Vol) -> i64
+    for _ in 0..12
+        commit_now(v)
+    v.groups().space().free_blocks()
+
+[[test_helper]]
+fn destroyed_frees(unlocked: bool)
+    var v: Vol = two_homes(1)
+    let before: i64 = free_blocks(@&v)
+    made(@&v, "carol", 7)
+    for i in 0..6
+        let name: [2]u8 = ['/', 'a' +% i as u8]
+        put(@&v, strview_from_bytes(@name), 40000, i)
+    commit_now(@&v)
+    put(@&v, "/tail", 500, 9)
+    ok(v.sync())
+    ok(v.select(0))
+    assert free_blocks(@&v) < before, "c holds blocks"
+    if not unlocked
+        v = crashed(v)
+    ok(v.destroy_dataset("carol"))
+    assert v.dataset() == 0
+    match v.open_dataset("carol")
+        Ok(found) =>
+            assert found.is_none(), "c is gone"
+        Err(_) =>
+            assert false, "the lookup reads"
+    assert free_blocks(@&v) == before, "every block of it is free"
+    var w: Vol = crashed(v)
+    held(@&w, "a")
+    ok(w.load_key(key_of(KEY_A), salt(90)))
+    holds(@&w, "/f", 9000, 2)
+    clean(w)
+
+[[test]]
+fn test_datasets_destroy_frees_an_unlocked_one() -> i32
+    destroyed_frees(true)
+    0
+
+[[test]]
+fn test_datasets_destroy_frees_a_locked_one_with_its_log() -> i32
+    destroyed_frees(false)
+    0
+
+[[test]]
+fn test_datasets_destroy_waits_for_open_files() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    let h: FileHandle = match v.open_file("/f")
+        Ok(handle) => handle
+        Err(_) =>
+            assert false, "the file opens"
+            unreachable("the assert stops the test")
+    refused(v.destroy_dataset("a"), "the dataset has open files")
+    held(@&v, "a")
+    ok(v.close_file(h))
+    ok(v.destroy_dataset("a"))
+    refused(v.destroy_dataset("a"), NOT_FOUND)
+    clean(v)
+    0
+
+# Every block the newest state of `g` reaches, in every dataset.
+[[test_helper]]
+fn reached_by(g: @&Pool) -> Held
+    var seen: Vec<Finding> = vec_new<Finding>()
+    var runs: Held = Held.new()
+    let map: ChunkMap = g.device().chunk_map()
+    let newest: Uberblock = g.device().newest()
+    state_runs<SimLabels>(g.device().all(), @map, 0, @newest, None, @&seen, @&runs)
+    assert seen.len() == 0, "the newest state verifies without a key"
+    runs
+
+[[test_helper]]
+fn scrubbed(g: @&Pool) -> ScrubTotals
+    let totals: ScrubTotals = match scrub_pass<SimLabels>(g, 16)
+        Ok(step) => step.totals
+        Err(_) =>
+            assert false, "the scrub runs"
+            unreachable("asserted")
+    assert g.commit().is_ok(), "the scrub commits"
+    totals
+
+[[test]]
+fn test_datasets_scrub_repairs_locked_ones() -> i32
+    var v: Vol = two_homes(2)
+    held(@&v, "a")
+    put(@&v, "/tail", 3000, 6)
+    ok(v.sync())
+    var w: Vol = crashed(v)
+    held(@&w, "a")
+    assert w.is_locked(), "the scrub has no key"
+    let g: @&Pool = w.groups()
+    let runs: Held = reached_by(g)
+    let map: ChunkMap = g.device().chunk_map()
+    for r in runs.runs
+        damage_copy(g.device().all(), @map, 1, Laddr { block: r.start as u64 }, 200)
+    let totals: ScrubTotals = scrubbed(g)
+    assert totals.repaired_copies() >= 7, "a node and a record of each dataset, and a's log tail"
+    assert totals.lost == 0 and totals.damaged == 0, "the other copy had each"
+    assert scrubbed(g).is_clean(), "a second pass finds nothing"
+    assert g.dataset() != 0, "the scrub leaves the selection"
+    checks_clean(g.device().all())
+    ok(w.load_key(key_of(KEY_A), salt(41)))
+    holds(@&w, "/tail", 3000, 6)
+    holds(@&w, "/f", 9000, 2)
+    clean(w)
+    0
+
+# A healthy pool scrubbed `budget` blocks a step: no step finds anything.
+[[test_helper]]
+fn scrubs_clean_by(v: @&Vol, budget: i64)
+    match scrub_pass<SimLabels>(v.groups(), budget)
+        Ok(step) =>
+            assert step.findings.len() == 0, "nothing is wrong with it"
+        Err(_) =>
+            assert false, "the scrub runs"
+
+[[test]]
+fn test_datasets_scrub_in_steps_of_any_size_finds_nothing_wrong() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    for i in 0..60
+        var path: String = string_new()
+        format_into(@&path, "/file{i}")
+        put(@&v, path.as_view(), 5000, i)
+    commit_now(@&v)
+    put(@&v, "/tail", 3000, 6)
+    ok(v.sync())
+    for budget in 1..12
+        scrubs_clean_by(@&v, budget)
+    0
+
+# The root node of dataset `name`'s tree, as its record in the root tree
+# names it.
+[[test_helper]]
+fn tree_root(v: @&Vol, name: StrView) -> Laddr
+    let id: u64 = held(v, name)
+    ok(v.select(0))
+    let key: [17]u8 = tree_item_key(id)
+    match v.groups().get(@key)
+        Ok(found) =>
+            match found
+                Some(value) =>
+                    match TreeItem.decode(value[0..value.len()])
+                        Ok(item) => return item.root.hint.at
+                        Err(_) => pass
+                None => pass
+        Err(_) => pass
+    assert false, "the root tree has the dataset's record"
+    unreachable("asserted")
+
+[[test]]
+fn test_datasets_check_and_scrub_report_a_lost_node_of_a_locked_one() -> i32
+    var v: Vol = crashed(two_homes(2))
+    let root: Laddr = tree_root(@&v, "a")
+    let g: @&Pool = v.groups()
+    let map: ChunkMap = g.device().chunk_map()
+    damage_copy(g.device().all(), @map, 0, root, 200)
+    damage_copy(g.device().all(), @map, 1, root, 200)
+    var named: bool = false
+    let found: Vec<Finding> = findings(g.device().all())
+    for i in 0..found.len()
+        match found[i]
+            Finding.Node(_, at, _) =>
+                if at.block == root.block
+                    named = true
+            _ => pass
+    assert named, "check names the node"
+    let totals: ScrubTotals = scrubbed(g)
+    assert totals.lost == 2, "each copy of the node is lost"
+    assert totals.damaged == 0, "with no path to note"
+    holds(@&v, "/s", 5000, 1)
+    held(@&v, "b")
+    ok(v.load_key(key_of(KEY_B), salt(43)))
+    holds(@&v, "/f", 9000, 3)
+    held(@&v, "a")
+    assert v.load_key(key_of(KEY_A), salt(44)).is_err(), "a is lost"
+    0
+
+[[test]]
+fn test_datasets_rotation_reseals_every_node() -> i32
+    var v: Vol = two_homes(1)
+    let a: u64 = held(@&v, "a")
+    for i in 0..60
+        let name: [3]u8 = ['/', 'a' +% (i % 26) as u8, 'a' +% (i / 26) as u8]
+        put(@&v, strview_from_bytes(@name), 1500, i)
+    commit_now(@&v)
+    var rotate: ShareEdit = ShareEdit.new()
+    rotate.rotate(key_of(30), salt(30))
+    ok(v.share_change(rotate))
+    ok(v.select(a))
+    var from: RecordAt = RecordAt { ino: 0, index: 0 }
+    loop
+        match v.reseal_records(from, 64)
+            Ok(next) =>
+                match next
+                    Some(n) => from = n
+                    None => break
+            Err(why) =>
+                eprintln("refused: {why.phrase()}")
+                assert false, "the records seal again"
+                break
+    var retire: ShareEdit = ShareEdit.new()
+    retire.retire(salt(31))
+    ok(v.share_change(retire))
+    var w: Vol = crashed(v)
+    held(@&w, "a")
+    refused(w.load_key(key_of(KEY_A), salt(32)), "the key is not the dataset's")
+    ok(w.load_key(key_of(30), salt(33)))
+    holds(@&w, "/f", 9000, 2)
+    holds(@&w, "/aa", 1500, 0)
+    holds(@&w, "/hc", 1500, 59)
+    clean(w)
+    0
+
+[[test_helper]]
+fn opened_file(v: @&Vol, path: StrView) -> FileHandle
+    match v.open_file(path)
+        Ok(h) => h
+        Err(_) =>
+            assert false, "the file opens"
+            unreachable("asserted")
+
+[[test]]
+fn test_datasets_a_handle_goes_to_its_own_dataset() -> i32
+    var v: Vol = two_homes(1)
+    let s: FileHandle = opened_file(@&v, "/s")
+    held(@&v, "a")
+    let a: FileHandle = opened_file(@&v, "/f")
+    held(@&v, "b")
+    let b: FileHandle = opened_file(@&v, "/f")
+    assert a.ino == b.ino, "both trees number their files alike"
+    ok(v.write_at(@a, 0, "from a", T2))
+    ok(v.write_at(@b, 0, "from b", T2))
+    ok(v.write_at(@s, 0, "from s", T2))
+    var buf: [6]u8 = [0; 6]
+    let got: [u8] = @buf
+    let want: [u8] = "from a"
+    match v.read_at(@a, 0, got)
+        Ok(n) =>
+            assert n == 6 and got.eq(@want), "a's bytes, whatever was selected"
+        Err(_) =>
+            assert false, "the handle reads"
+    held(@&v, "b")
+    ok(v.close_file(a))
+    held(@&v, "b")
+    ok(v.close_file(b))
+    ok(v.close_file(s))
+    clean(v)
+    0
+
+[[test]]
+fn test_datasets_sync_makes_every_loaded_one_durable() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    put(@&v, "/x", 400, 7)
+    held(@&v, "b")
+    put(@&v, "/x", 400, 8)
+    ok(v.select(0))
+    ok(v.sync())
+    var w: Vol = crashed(v)
+    held(@&w, "a")
+    ok(w.load_key(key_of(KEY_A), salt(33)))
+    holds(@&w, "/x", 400, 7)
+    held(@&w, "b")
+    ok(w.load_key(key_of(KEY_B), salt(34)))
+    holds(@&w, "/x", 400, 8)
+    clean(w)
+    0
+
+[[test]]
+fn test_datasets_unload_drops_the_key_when_its_commit_fails() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    put(@&v, "/x", 400, 7)
+    v.groups().device().device(0).sim.set_write_calls(0)
+    refused(v.unload_key(), IO)
+    assert v.is_locked(), "the key went all the same"
+    assert v.plaintext_resident() == 0, "and its plaintext"
+    refused(v.read("/f"), LOCKED)
+    var w: Vol = crashed(v)
+    held(@&w, "a")
+    ok(w.load_key(key_of(KEY_A), salt(36)))
+    holds(@&w, "/f", 9000, 2)
+    clean(w)
+    0
+
+[[test]]
+fn test_datasets_a_load_that_fails_leaves_the_dataset_locked() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    put(@&v, "/tail", 3000, 6)
+    ok(v.sync())
+    v = crashed(v)
+    held(@&v, "a")
+    v.groups().device().device(0).sim.set_write_calls(0)
+    refused(v.load_key(key_of(KEY_A), salt(37)), IO)
+    assert v.is_locked(), "no half-loaded dataset"
+    assert v.plaintext_resident() == 0, "and nothing read under its key"
+    assert v.is_poisoned(), "the pool is to be opened again"
+    assert v.carried().sets[0].key.is_none(), "a reopen does not carry the key"
+    var w: Vol = crashed(v)
+    held(@&w, "a")
+    ok(w.load_key(key_of(KEY_A), salt(38)))
+    holds(@&w, "/tail", 3000, 6)
+    clean(w)
+    0
+
+[[test]]
+fn test_datasets_every_key_goes_from_a_volume_that_refuses_everything() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    put(@&v, "/x", 400, 7)
+    held(@&v, "b")
+    put(@&v, "/x", 400, 8)
+    v.groups().device().device(0).sim.set_write_calls(0)
+    assert v.unload_dataset("a").is_err(), "its commit fails"
+    refused(v.open_dataset("b"), IO)
+    assert v.unload_dataset("b").is_err(), "nothing commits any more"
+    assert v.loaded().len() == 0, "neither key is left"
+    ok(v.unload_dataset("b"))
+    ok(v.unload_dataset("nobody"))
+    0
+
+fn adopting_salt() -> Option<[16]u8>
+    Some(salt(200))
+
+[[test]]
+fn test_datasets_carry_over_a_reopen_with_their_keys_and_handles() -> i32
+    var v: Vol = two_homes(1)
+    let a: u64 = held(@&v, "a")
+    let h: FileHandle = opened_file(@&v, "/f")
+    ok(v.sync())
+    let b: u64 = held(@&v, "b")
+    ok(v.unload_key())
+    ok(v.select(0))
+    let carried: Carried = v.carried()
+    var w: Vol = crashed(v)
+    refused(w.select(a), NOT_FOUND)
+    assert w.adopt(@carried, adopting_salt).is_ok(), "every key loads"
+    assert w.dataset() == 0
+    ok(w.select(a))
+    holds(@&w, "/f", 9000, 2)
+    match w.stat_handle(@h)
+        Ok(st) =>
+            assert st.size == 9000, "the handle came along"
+        Err(_) =>
+            assert false, "the handle stats"
+    ok(w.close_file(h))
+    ok(w.select(b))
+    assert w.is_locked(), "a locked one is held locked"
+    clean(w)
+    0
+
+[[test]]
+fn test_datasets_a_reopen_keeps_an_unlinked_open_file_of_the_system() -> i32
+    var v: Vol = two_homes(1)
+    let h: FileHandle = opened_file(@&v, "/s")
+    ok(v.remove("/s", T2))
+    held(@&v, "a")
+    ok(v.sync())
+    let carried: Carried = v.carried()
+    var w: Vol = crashed(v)
+    assert w.adopt(@carried, adopting_salt).is_ok(), "every key loads"
+    match w.stat_handle(@h)
+        Ok(st) =>
+            assert st.size == 5000 and st.links == 0, "the file outlives its name"
+        Err(_) =>
+            assert false, "loading a key does not reap it"
+    ok(w.close_file(h))
+    clean(w)
+    0
+
+[[test]]
+fn test_datasets_a_reopen_names_the_key_that_does_not_load() -> i32
+    var v: Vol = two_homes(1)
+    let a: u64 = held(@&v, "a")
+    var carried: Carried = v.carried()
+    var w: Vol = crashed(v)
+    w.groups().device().device(0).sim.set_write_calls(0)
+    match w.adopt(@carried, adopting_salt)
+        Ok(_) =>
+            assert false, "a's load does not commit"
+        Err(id) =>
+            assert id == a, "the one to leave out"
+    assert carried.forget_key(a), "its key was carried"
+    assert not carried.forget_key(a), "and is gone"
+    var x: Vol = crashed(w)
+    assert x.adopt(@carried, adopting_salt).is_ok(), "the rest load"
+    ok(x.select(a))
+    assert x.is_locked(), "a is held locked"
+    0
+
+# Files of `len` bytes named with `prefix` until the pool is full: how many.
+[[test_helper]]
+fn filled(v: @&Vol, prefix: StrView, len: i64) -> i64
+    let data: Vec<u8> = bytes_of(len, 5)
+    for i in 0..MANY
+        var path: String = string_new()
+        format_into(@&path, "/{prefix}{i}")
+        data[0] = (i % 256) as u8
+        if v.write(path.as_view(), data[0..len], None, false, T2).is_err()
+            return i
+        commit_now(v)
+    assert false, "the pool fills"
+    0
+
+const MANY: i64 = 5000
+
+# In a pool with less and less room missing, a dataset is made or refused:
+# never half made.
+[[test]]
+fn test_datasets_create_without_room_changes_nothing() -> i32
+    var v: Vol = two_homes(1)
+    filled(@&v, "big", 1000000)
+    let small: i64 = filled(@&v, "small", 8192)
+    assert small > 0, "small files fill what is left"
+    for i in 0..small
+        match v.create_dataset("late", key_of(9), salt(9), MODE_DIR, T2)
+            Ok(_) =>
+                assert i > 0, "a full pool has no room for one"
+                put(@&v, "/f", 100, 1)
+                ok(v.select(0))
+                clean(v)
+                return 0
+            Err(why) =>
+                assert why.phrase().eq("the pool is full"), "refused for want of room"
+        assert not v.is_poisoned(), "and the pool still works"
+        assert v.dataset() == 0, "with what was selected"
+        var path: String = string_new()
+        format_into(@&path, "/small{i}")
+        ok(v.remove(path.as_view(), T2))
+        for _ in 0..FREE_DELAY as i64 + 1
+            commit_now(@&v)
+    assert false, "room was made"
+    0
+
+# A volume that writes no log frees the log the dataset left.
+[[test]]
+fn test_datasets_destroy_without_a_log_frees_the_datasets_log() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    put(@&v, "/tail", 3000, 6)
+    ok(v.sync())
+    var w: Vol = match Volume.open(opened(powered_off(v)), T1)
+        Ok(plain) => plain
+        Err(_) =>
+            assert false, "the volume opens without its log"
+            unreachable("asserted")
+    ok(w.destroy_dataset("a"))
+    clean(w)
+    0
+
+[[test]]
+fn test_datasets_wiped_keys_change_and_open_nothing_more() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    v.wipe_keys()
+    refused(v.make_dir("/late", MODE_DIR, T2), IO)
+    let zero: [32]u8 = [0; 32]
+    match v.carried().sets[0].key
+        Some(k) =>
+            let zeros: [u8] = @zero
+            assert k.secret().eq(@zeros), "the key is zero"
+        None =>
+            assert false, "the dataset is still held"
+    let left: Vec<SimLabels> = v.into_groups().close().close()
+    checks_clean(left[0..left.len()])
+    var w: Vol = logged(opened(left))
+    held(@&w, "a")
+    ok(w.load_key(key_of(KEY_A), salt(35)))
+    holds(@&w, "/f", 9000, 2)
+    0

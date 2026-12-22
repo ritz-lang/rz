@@ -1,0 +1,804 @@
+# Harland - each home a keyed dataset of the storage pool (fs/homes.ritz,
+# fs/persist.ritz unlock_home and lock_homes)
+#
+# On a RAM disk: a home's key makes its dataset and moves the plain
+# directory there into it, a power cut anywhere in that leaves every file,
+# the home reads as locked while its key is away and the rest of the pool
+# does not notice, and nothing is linked or renamed across a home's edge.
+
+import ritzlib.box { Box, box_empty, box_new }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import goliath.block_store { BlockDevice }
+import goliath.dataset_key { DatasetKey }
+import goliath.inode { InodeKind }
+import goliath.volume { FileHandle, VolumeEntry, VolumeStat }
+import fs.g2 { KernelVolume, g2_format, g2_open }
+import fs.homes { home_of_path }
+import fs.open_plan { WriteMode }
+import fs.persist {
+    FileCommit, HomeState, Persist, PublishAs, RemoveKind, SaveGate, Shadow, SyncMark, persist_new
+}
+import syscall.errno { Errno }
+
+const AARON: StrView = "/home/aaron"
+const JIMMY: StrView = "/home/jimmy"
+const AARON_KEY: u8 = 0x11
+const JIMMY_KEY: u8 = 0x22
+
+# A pool holds a whole 16 MiB chunk and its labels.
+const POOL_SECTORS: u64 = 40960
+const SECTOR_BYTES: u64 = 512
+const UNLIMITED: i64 = -1
+const NEVER: i64 = -1
+
+struct RamDisk
+    data: Vec<u8>
+    writes: i64
+    allowed: i64                # writes that still land; UNLIMITED for all
+    reads: i64
+    bad_read: i64               # the read that fails, by number; NEVER for none
+
+fn ram_run(dev: *u8, lba: u64, count: u32) -> Option<[u8]>
+    let d: *RamDisk = dev as *RamDisk
+    if lba + count as u64 > POOL_SECTORS
+        return None
+    Some(d.data[(lba * SECTOR_BYTES) as i64..((lba + count as u64) * SECTOR_BYTES) as i64])
+
+fn ram_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let d: *RamDisk = dev as *RamDisk
+    d.reads += 1
+    if d.reads - 1 == d.bad_read
+        return -5
+    match ram_run(dev, lba, count)
+        Some(disk) =>
+            for i in 0..disk.len
+                *(buf + i) = disk[i]
+            0
+        None => -5
+
+fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let d: *RamDisk = dev as *RamDisk
+    if d.allowed == 0
+        return -5
+    if d.allowed > 0
+        d.allowed -= 1
+    d.writes += 1
+    match ram_run(dev, lba, count)
+        Some(disk) =>
+            for i in 0..disk.len
+                disk[i] = *(buf + i)
+            0
+        None => -5
+
+fn ram_flush(dev: *u8) -> i32
+    0
+
+fn ram_device(disk: *RamDisk) -> BlockDevice
+    BlockDevice {
+        dev: disk as *u8, sectors: POOL_SECTORS, read: ram_read, write: ram_write, flush: ram_flush
+    }
+
+# The gate is never contended here: one caller.
+fn no_park() -> bool
+    false
+
+fn no_wake()
+    pass
+
+fn clock() -> u64
+    7
+
+# Salts no two loads of a test share.
+var g_salts: u8 = 0
+
+fn next_salt() -> Option<[16]u8>
+    g_salts = g_salts +% 1
+    Some([g_salts; 16])
+
+fn no_entropy() -> Option<[16]u8>
+    None
+
+# A pool on a RAM disk, wired in place so the pointers into it hold.
+struct Rig
+    dev: BlockDevice
+    disk: RamDisk
+    vol: Box<KernelVolume>
+
+fn rig_on(data: Vec<u8>) -> Rig
+    Rig {
+        dev: ram_device(null),
+        disk: RamDisk { data: data, writes: 0, allowed: UNLIMITED, reads: 0, bad_read: NEVER },
+        vol: box_empty<KernelVolume>()
+    }
+
+fn rig_new() -> Rig
+    rig_on(vec_zeroed<u8>((POOL_SECTORS * SECTOR_BYTES) as i64))
+
+# What a power cut now would leave of `r`'s disk.
+fn rig_cut(r: *Rig) -> Rig
+    rig_on(r.disk.data.clone())
+
+[[test_helper]]
+fn booted(r: *Rig) -> Persist
+    r.dev = ram_device(@r.disk)
+    match g2_open(@r.dev, 1)
+        Ok(v) => r.vol = box_new<KernelVolume>(v)
+        Err(_) =>
+            assert false, "the pool opens"
+    persist_on(r)
+
+fn persist_on(r: *Rig) -> Persist
+    let gate: SaveGate = SaveGate { held: false, waits: 0, park: no_park, wake: no_wake }
+    var p: Persist = persist_new(r.vol.as_ptr(), @r.dev, gate, clock, clock)
+    p.salt = next_salt
+    p
+
+# A new pool, /home and /var in it, committed.
+[[test_helper]]
+fn formatted(r: *Rig) -> Persist
+    r.dev = ram_device(@r.disk)
+    match g2_format(@r.dev, 1)
+        Ok(v) => r.vol = box_new<KernelVolume>(v)
+        Err(_) =>
+            assert false, "the pool formats"
+    var p: Persist = persist_on(r)
+    ok(p.clear_shadows())
+    ok(p.mkdir("/home", 493))
+    ok(p.mkdir("/var", 493))
+    ok(p.save())
+    p
+
+[[test_helper]]
+fn ok(r: Result<(), Errno>)
+    match r
+        Ok(_) => pass
+        Err(e) =>
+            let code: i64 = e as i64
+            eprintln("errno {code}")
+            assert false, "the call works"
+
+[[test_helper]]
+fn refused<T>(r: Result<T, Errno>, want: Errno)
+    match r
+        Ok(_) =>
+            assert false, "the call is refused"
+        Err(e) =>
+            assert e as i64 == want as i64, "with the errno expected"
+
+[[test_helper]]
+fn put(p: @&Persist, path: StrView, text: StrView)
+    let c: FileCommit = FileCommit {
+        path: path, data: span_from_strview(text), mode: WriteMode.Set(384), mtime: 7, excl: false
+    }
+    ok(p.write_file(@c))
+
+fn text_at(p: @&Persist, path: StrView) -> Result<String, Errno>
+    let h: FileHandle = p.open(path)?
+    let size: i64 = p.stat_handle(@h)?.size as i64
+    var bytes: Vec<u8> = vec_zeroed<u8>(size)
+    let n: i64 = p.read_at(@h, 0, bytes[0..size])?
+    p.close(h)?
+    var out: String = string_new()
+    out.push_bytes(bytes[0..n])
+    Ok(out)
+
+[[test_helper]]
+fn reads(p: @&Persist, path: StrView, want: StrView)
+    match text_at(p, path)
+        Ok(got) =>
+            assert got.as_view().eq(want), "the file's text"
+        Err(e) =>
+            let code: i64 = e as i64
+            eprintln("errno {code} at {path}")
+            assert false, "the file reads"
+
+fn key_of(fill: u8) -> DatasetKey
+    let raw: [32]u8 = [fill; 32]
+    match DatasetKey.from_bytes(@raw)
+        Ok(k) => k
+        Err(_) => unreachable("32 bytes are a key")
+
+fn state_name(s: HomeState) -> StrView
+    match s
+        HomeState.Unlocked => "unlocked"
+        HomeState.Moved(_) => "moved"
+        HomeState.Plain => "plain"
+
+[[test_helper]]
+fn unlocked(p: @&Persist, home: StrView, key: u8, want: StrView)
+    match p.unlock_home(home, key_of(key))
+        Ok(state) =>
+            assert state_name(state).eq(want), "what the load made of the home"
+        Err(e) =>
+            let code: i64 = e as i64
+            eprintln("errno {code}")
+            assert false, "the home unlocks"
+
+fn nobody(home: StrView) -> bool
+    false
+
+fn only_aaron(home: StrView) -> bool
+    home.eq(AARON)
+
+[[test_helper]]
+fn locked(p: @&Persist, held: fn(home: StrView) -> bool, want: i64)
+    match p.lock_homes(held)
+        Ok(n) =>
+            assert n == want, "how many homes locked"
+        Err(_) =>
+            assert false, "the homes lock"
+
+# The names of `path`'s entries, a space after each.
+[[test_helper]]
+fn names_in(p: @&Persist, path: StrView) -> String
+    var out: String = string_new()
+    match p.entries(path)
+        Ok(found) =>
+            for i in 0..found.len()
+                out.push_bytes(span_from_vec<u8>(@found[i].name))
+                out.push(' ')
+        Err(_) =>
+            assert false, "the directory lists"
+    out
+
+# Whether any byte run of the disk is `text`.
+fn on_disk(r: *Rig, text: StrView) -> bool
+    let all: [u8] = r.disk.data[0..r.disk.data.len()]
+    let needle: [u8] = span_from_strview(text)
+    all.contains(@needle)
+
+[[test]]
+fn test_home_of_path_is_the_home_a_path_is_in() -> i32
+    let inside: [3]StrView = ["/home/aaron", "/home/aaron/", "/home/aaron/.ssh/id"]
+    for path in inside
+        match home_of_path(path)
+            Some(home) =>
+                assert home.eq(AARON), "/home/aaron"
+            None =>
+                assert false, "a path in a home"
+    let outside: [5]StrView = ["/home", "/home/", "/homes/aaron", "/var/home/aaron", "/"]
+    for path in outside
+        assert home_of_path(path).is_none(), "no home's path"
+    0
+
+[[test]]
+fn test_a_new_home_is_a_dataset_and_reads_as_locked_without_its_key() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    put(@&p, "/var/log", "in the clear")
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    put(@&p, "/home/aaron/diary", "aaron-secret-text")
+    ok(p.mkdir("/home/aaron/secret-directory", 448))
+    unlocked(@&p, JIMMY, JIMMY_KEY, "moved")
+    put(@&p, "/home/jimmy/diary", "jimmy-secret-text")
+    locked(@&p, only_aaron, 1)
+    reads(@&p, "/home/aaron/diary", "aaron-secret-text")
+    refused(text_at(@&p, "/home/jimmy/diary"), Errno.Acces)
+    refused(p.entries(JIMMY), Errno.Acces)
+    refused(p.open_dir(JIMMY), Errno.Acces)
+    refused(p.stat("/home/jimmy/diary"), Errno.Acces)
+    refused(p.mkdir("/home/jimmy/new", 448), Errno.Acces)
+    refused(p.shadow_new("/home/jimmy/diary", 420), Errno.Acces)
+    assert p.stat(JIMMY).is_ok(), "the name of a locked home stays"
+    let homes: String = names_in(@&p, "/home")
+    let listed: StrView = homes.as_view()
+    assert listed.len() == 12, "two names"
+    assert listed.contains("aaron ") and listed.contains("jimmy "), "/home lists both"
+    reads(@&p, "/var/log", "in the clear")
+    ok(p.save())
+    assert on_disk(@r, "in the clear"), "the search finds plain text"
+    assert not on_disk(@r, "aaron-secret-text") and not on_disk(@r, "jimmy-secret-text"), "bytes"
+    assert not on_disk(@r, "secret-directory"), "names"
+    0
+
+[[test]]
+fn test_a_home_and_var_survive_a_reboot() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    put(@&p, "/home/aaron/f", "kept")
+    put(@&p, "/var/f", "kept too")
+    var mark: SyncMark = p.sync_mark()
+    ok(p.fsync(@&mark))
+    var again: Rig = rig_cut(@r)
+    var q: Persist = booted(@again)
+    reads(@&q, "/var/f", "kept too")
+    refused(text_at(@&q, "/home/aaron/f"), Errno.Acces)
+    refused(q.unlock_home(AARON, key_of(JIMMY_KEY)), Errno.Acces)
+    refused(text_at(@&q, "/home/aaron/f"), Errno.Acces)
+    unlocked(@&q, AARON, AARON_KEY, "unlocked")
+    reads(@&q, "/home/aaron/f", "kept")
+    unlocked(@&q, AARON, AARON_KEY, "unlocked")
+    0
+
+# A plain home as a pool from before datasets holds it.
+[[test_helper]]
+fn plain_home(p: @&Persist)
+    ok(p.mkdir(AARON, 448))
+    ok(p.mkdir("/home/aaron/src", 493))
+    ok(p.mkdir("/home/aaron/src/deep", 448))
+    put(p, "/home/aaron/.profile", "profile")
+    put(p, "/home/aaron/src/main", "main")
+    put(p, "/home/aaron/src/deep/leaf", "leaf")
+    match p.link("/home/aaron/src/main", "/home/aaron/second")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the link is made"
+    ok(p.symlink("/home/aaron/link", "src/main", 9))
+    ok(p.set_modified("/home/aaron/.profile", 1234))
+    ok(p.save())
+
+[[test_helper]]
+fn plain_home_moved(p: @&Persist)
+    reads(p, "/home/aaron/.profile", "profile")
+    reads(p, "/home/aaron/src/main", "main")
+    reads(p, "/home/aaron/src/deep/leaf", "leaf")
+    reads(p, "/home/aaron/second", "main")
+    match p.stat("/home/aaron/second")
+        Ok(st) =>
+            assert st.links == 2, "still one file under two names"
+        Err(_) =>
+            assert false, "the second name stats"
+    match p.read_link("/home/aaron/link")
+        Ok(target) =>
+            assert strview_from_bytes(span_from_vec<u8>(@target)).eq("src/main"), "the link"
+        Err(_) =>
+            assert false, "the link reads"
+    match p.stat("/home/aaron/.profile")
+        Ok(st) =>
+            assert st.mtime_ns == 1234 and (st.mode & 511) == 384, "its time and mode"
+        Err(_) =>
+            assert false, "the file stats"
+    match p.stat(AARON)
+        Ok(st) =>
+            assert (st.mode & 511) == 448, "the home's mode"
+        Err(_) =>
+            assert false, "the home stats"
+
+# What the system dataset still has below aaron's home.
+[[test_helper]]
+fn plain_left(r: *Rig) -> i64
+    let vol: @&KernelVolume = @&*r.vol.as_ptr()
+    assert vol.v.select(0).is_ok(), "the system dataset"
+    match vol.v.entries(AARON)
+        Ok(found) => found.len()
+        Err(_) =>
+            assert false, "the mount point is there"
+            -1
+
+[[test]]
+fn test_a_plain_home_moves_into_its_dataset() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    plain_home(@&p)
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    plain_home_moved(@&p)
+    assert plain_left(@r) == 0, "nothing is left in the clear"
+    locked(@&p, nobody, 1)
+    refused(text_at(@&p, "/home/aaron/.profile"), Errno.Acces)
+    var again: Rig = rig_cut(@r)
+    var q: Persist = booted(@again)
+    unlocked(@&q, AARON, AARON_KEY, "unlocked")
+    plain_home_moved(@&q)
+    0
+
+[[test]]
+fn test_a_large_file_moves_whole() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    ok(p.mkdir(AARON, 448))
+    let size: i64 = 2500000
+    var big: Vec<u8> = vec_zeroed<u8>(size)
+    for i in 0..size
+        big[i] = ((i * 31 + i / 4096) & 0xFF) as u8
+    let c: FileCommit = FileCommit {
+        path: "/home/aaron/big", data: big[0..size], mode: WriteMode.Keep, mtime: 7, excl: false
+    }
+    ok(p.write_file(@c))
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    match text_at(@&p, "/home/aaron/big")
+        Ok(got) =>
+            let want: [u8] = big[0..size]
+            assert got.as_view().as_bytes().eq(@want), "every byte"
+        Err(_) =>
+            assert false, "the file reads"
+    0
+
+# Cut the power after write `k` of the move of a plain home, boot, and load
+# the key again: the home is whole either way. The writes the move took.
+[[test_helper]]
+fn cut_move(base: *Rig, k: i64) -> i64
+    var r: Rig = rig_cut(base)
+    var p: Persist = booted(@r)
+    let before: i64 = r.disk.writes
+    r.disk.allowed = k
+    let _ = p.unlock_home(AARON, key_of(AARON_KEY))
+    let took: i64 = r.disk.writes - before
+    var after: Rig = rig_cut(@r)
+    var q: Persist = booted(@after)
+    match q.unlock_home(AARON, key_of(AARON_KEY))
+        Ok(_) => pass
+        Err(e) =>
+            let code: i64 = e as i64
+            eprintln("cut {k}: errno {code}")
+            assert false, "the home opens after the cut"
+    plain_home_moved(@&q)
+    assert plain_left(@after) == 0, "the move is finished"
+    took
+
+[[test]]
+fn test_a_power_cut_anywhere_in_the_move_loses_nothing() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    plain_home(@&p)
+    let total: i64 = cut_move(@r, UNLIMITED)
+    assert total > 20, "the move writes a dataset"
+    for k in 0..total
+        cut_move(@r, k)
+    0
+
+# Fail read `k` of the move of a plain home and nothing else, then load the
+# key again: whatever the failed load answered, the home is whole. The reads
+# the move took.
+[[test_helper]]
+fn misread_move(base: *Rig, k: i64) -> i64
+    var r: Rig = rig_cut(base)
+    var p: Persist = booted(@r)
+    p.set_node_budget(1)
+    let before: i64 = r.disk.reads
+    r.disk.bad_read = if k == NEVER then NEVER else before + k
+    let _ = p.unlock_home(AARON, key_of(AARON_KEY))
+    let took: i64 = r.disk.reads - before
+    r.disk.bad_read = NEVER
+    match p.unlock_home(AARON, key_of(AARON_KEY))
+        Ok(_) => pass
+        Err(e) =>
+            let code: i64 = e as i64
+            eprintln("read {k}: errno {code}")
+            assert false, "the home opens after the bad read"
+    plain_home_moved(@&p)
+    each_small_file(@&p, reads)
+    took
+
+# Reads of the move that fail in turn, spread evenly over it.
+const MISREADS: i64 = 15
+const SMALL_FILES: i64 = 100
+
+# `each` on every one of the files that spread a home over many tree nodes.
+[[test_helper]]
+fn each_small_file(p: @&Persist, each: fn(p: @&Persist, path: StrView, text: StrView))
+    for i in 0..SMALL_FILES
+        var path: String = string_new()
+        format_into(@&path, "/home/aaron/src/small{i}")
+        each(p, path.as_view(), "small")
+
+[[test]]
+fn test_a_failed_read_anywhere_in_the_move_loses_nothing() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    plain_home(@&p)
+    each_small_file(@&p, put)
+    ok(p.save())
+    let total: i64 = misread_move(@r, NEVER)
+    assert total > 20, "the move reads the plain home"
+    var k: i64 = 0
+    while k < total
+        misread_move(@r, k)
+        k += total / MISREADS + 1
+    0
+
+# Fail every write after the first `k` of the move of a plain home, then load
+# the key again on the same machine: the home is whole, and what is written
+# in it afterwards is not lost to a plain copy left behind.
+[[test_helper]]
+fn unwritten_move(base: *Rig, k: i64)
+    var r: Rig = rig_cut(base)
+    var p: Persist = booted(@r)
+    r.disk.allowed = k
+    let _ = p.unlock_home(AARON, key_of(AARON_KEY))
+    r.disk.allowed = UNLIMITED
+    match p.unlock_home(AARON, key_of(AARON_KEY))
+        Ok(_) => pass
+        Err(e) =>
+            let code: i64 = e as i64
+            eprintln("write {k}: errno {code}")
+            assert false, "the home opens after the failed write"
+    plain_home_moved(@&p)
+    put(@&p, "/home/aaron/src/main", "edited")
+    locked(@&p, nobody, 1)
+    unlocked(@&p, AARON, AARON_KEY, "unlocked")
+    reads(@&p, "/home/aaron/src/main", "edited")
+
+# The disk of `base` after write `k` of the move of its plain home.
+[[test_helper]]
+fn cut_at(base: *Rig, k: i64) -> Rig
+    var r: Rig = rig_cut(base)
+    var p: Persist = booted(@r)
+    r.disk.allowed = k
+    let _ = p.unlock_home(AARON, key_of(AARON_KEY))
+    rig_cut(@r)
+
+# The plain home's entries a boot from the disk of `r` finds.
+[[test_helper]]
+fn left_after_boot(r: *Rig) -> i64
+    var again: Rig = rig_cut(r)
+    booted(@again)
+    plain_left(@again)
+
+[[test]]
+fn test_a_failed_write_anywhere_in_the_move_loses_nothing() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    plain_home(@&p)
+    let total: i64 = cut_move(@r, UNLIMITED)
+    for k in 0..total
+        unwritten_move(@r, k)
+    # And of the rest of a move a power cut stopped once it had copied
+    var cut: i64 = total - 1
+    while cut > 0
+        var half: Rig = cut_at(@r, cut)
+        if left_after_boot(@half) > 0
+            for k in 0..total
+                unwritten_move(@half, k)
+            return 0
+        cut -= 1
+    assert false, "some cut leaves the plain files and the copy"
+    0
+
+[[test]]
+fn test_a_home_that_can_not_be_made_stays_plain_and_readable() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    plain_home(@&p)
+    p.salt = no_entropy
+    refused(p.unlock_home(AARON, key_of(AARON_KEY)), Errno.NoDev)
+    plain_home_moved(@&p)
+    # Too full for a copy of what the home holds
+    p.salt = next_salt
+    var filler: Vec<u8> = vec_zeroed<u8>(1000000)
+    for i in 0..filler.len()
+        filler[i] = ((i * 7 + i / 512) & 0xFF) as u8
+    let c: FileCommit = FileCommit {
+        path: "/home/aaron/filler", data: filler[0..1000000], mode: WriteMode.Keep, mtime: 7,
+        excl: false
+    }
+    ok(p.write_file(@c))
+    var i: i64 = 0
+    while i < 40
+        var path: String = string_new()
+        format_into(@&path, "/var/fill{i}")
+        filler[0] = i as u8
+        let more: FileCommit = FileCommit {
+            path: path.as_view(), data: filler[0..1000000], mode: WriteMode.Keep, mtime: 7,
+            excl: false
+        }
+        if p.write_file(@more).is_err()
+            break
+        ok(p.save())
+        i += 1
+    assert i < 40, "the pool fills"
+    unlocked(@&p, AARON, AARON_KEY, "plain")
+    assert not p.reopen_due, "a refusal costs the pool nothing it had not saved"
+    plain_home_moved(@&p)
+    0
+
+[[test]]
+fn test_nothing_crosses_a_homes_edge() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    unlocked(@&p, JIMMY, JIMMY_KEY, "moved")
+    put(@&p, "/home/aaron/f", "f")
+    put(@&p, "/var/f", "v")
+    refused(p.rename("/home/aaron/f", "/var/g"), Errno.Xdev)
+    refused(p.rename("/var/f", "/home/aaron/g"), Errno.Xdev)
+    refused(p.rename("/home/aaron/f", "/home/jimmy/f"), Errno.Xdev)
+    refused(p.link("/home/aaron/f", "/var/g"), Errno.Xdev)
+    ok(p.rename("/home/aaron/f", "/home/aaron/g"))
+    refused(p.rename(AARON, "/home/other"), Errno.Busy)
+    refused(p.rename("/home/aaron/g", JIMMY), Errno.Busy)
+    refused(p.remove(AARON, RemoveKind.Dir), Errno.Busy)
+    ok(p.mkdir(AARON, 448))
+    reads(@&p, "/home/aaron/g", "f")
+    reads(@&p, "/var/f", "v")
+    0
+
+[[test]]
+fn test_a_shadow_is_published_in_its_own_home() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    put(@&p, "/home/aaron/f", "old")
+    let shadows: [2]StrView = ["/home/aaron/f", "/var/f"]
+    for path in shadows
+        match p.shadow_new(path, 420)
+            Ok(s) =>
+                ok(p.write_at(@s.h, 0, "shadow-text"))
+                let how: PublishAs = PublishAs { durable: true, keep: false, excl: false }
+                assert p.publish(s, path, how).is_ok(), "the shadow is published"
+            Err(_) =>
+                assert false, "the shadow is made"
+        reads(@&p, path, "shadow-text")
+    assert names_in(@&p, AARON).as_view().eq("f "), "no shadow directory in the home"
+    0
+
+[[test]]
+fn test_a_shadow_opened_before_its_home_had_a_dataset_is_not_published() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    ok(p.mkdir(AARON, 448))
+    put(@&p, "/home/aaron/f", "old")
+    let s: Shadow = match p.shadow_new("/home/aaron/f", 420)
+        Ok(made) => made
+        Err(_) =>
+            assert false, "the shadow is made"
+            unreachable("asserted")
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    let how: PublishAs = PublishAs { durable: false, keep: false, excl: false }
+    refused(p.publish(s, "/home/aaron/f", how), Errno.Xdev)
+    reads(@&p, "/home/aaron/f", "old")
+    0
+
+[[test]]
+fn test_an_open_file_of_a_home_reads_again_after_its_key_returns() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    put(@&p, "/home/aaron/f", "text")
+    let h: FileHandle = match p.open("/home/aaron/f")
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the file opens"
+            unreachable("asserted")
+    locked(@&p, nobody, 1)
+    var buf: [4]u8 = [0; 4]
+    refused(p.read_at(@h, 0, @buf), Errno.Acces)
+    refused(p.write_at(@h, 0, "late"), Errno.Acces)
+    unlocked(@&p, AARON, AARON_KEY, "unlocked")
+    match p.read_at(@h, 0, @buf)
+        Ok(n) =>
+            assert n == 4 and buf[0] == 't', "the bytes it had"
+        Err(_) =>
+            assert false, "the handle reads"
+    ok(p.close(h))
+    0
+
+[[test]]
+fn test_a_reopen_keeps_loaded_homes_open_and_locked_ones_locked() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    unlocked(@&p, JIMMY, JIMMY_KEY, "moved")
+    put(@&p, "/home/aaron/f", "aaron")
+    put(@&p, "/home/jimmy/f", "jimmy")
+    ok(p.save())
+    locked(@&p, only_aaron, 1)
+    put(@&p, "/home/aaron/g", "synced")
+    var mark: SyncMark = p.sync_mark()
+    ok(p.fsync(@&mark))
+    p.reopen_due = true
+    reads(@&p, "/home/aaron/f", "aaron")
+    reads(@&p, "/home/aaron/g", "synced")
+    refused(text_at(@&p, "/home/jimmy/f"), Errno.Acces)
+    0
+
+[[test]]
+fn test_a_home_locks_even_when_its_changes_can_not_be_saved() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    put(@&p, "/home/aaron/f", "saved")
+    ok(p.save())
+    put(@&p, "/home/aaron/f", "lost")
+    r.disk.allowed = 0
+    locked(@&p, nobody, 1)
+    r.disk.allowed = UNLIMITED
+    refused(text_at(@&p, "/home/aaron/f"), Errno.Acces)
+    unlocked(@&p, AARON, AARON_KEY, "unlocked")
+    reads(@&p, "/home/aaron/f", "saved")
+    0
+
+[[test]]
+fn test_every_home_locks_when_no_change_can_be_saved() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    unlocked(@&p, JIMMY, JIMMY_KEY, "moved")
+    put(@&p, "/home/aaron/f", "aaron")
+    put(@&p, "/home/jimmy/f", "jimmy")
+    ok(p.save())
+    put(@&p, "/home/aaron/f", "lost")
+    r.disk.allowed = 0
+    locked(@&p, nobody, 2)
+    r.disk.allowed = UNLIMITED
+    refused(text_at(@&p, "/home/aaron/f"), Errno.Acces)
+    refused(text_at(@&p, "/home/jimmy/f"), Errno.Acces)
+    unlocked(@&p, JIMMY, JIMMY_KEY, "unlocked")
+    reads(@&p, "/home/jimmy/f", "jimmy")
+    0
+
+[[test]]
+fn test_an_open_home_takes_no_other_key() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    refused(p.unlock_home(AARON, key_of(JIMMY_KEY)), Errno.Acces)
+    unlocked(@&p, AARON, AARON_KEY, "unlocked")
+    0
+
+# Load the key of a home with synced changes to replay, every write past the
+# first `k` failing: the rest of the pool goes on, and the home opens with
+# those changes at the next try.
+[[test_helper]]
+fn unwritten_unlock(base: *Rig, k: i64)
+    var r: Rig = rig_cut(base)
+    var p: Persist = booted(@r)
+    r.disk.allowed = k
+    let _ = p.unlock_home(AARON, key_of(AARON_KEY))
+    r.disk.allowed = UNLIMITED
+    reads(@&p, "/var/f", "var")
+    put(@&p, "/var/f", "again")
+    unlocked(@&p, AARON, AARON_KEY, "unlocked")
+    reads(@&p, "/home/aaron/f", "synced")
+
+[[test]]
+fn test_a_home_that_fails_to_open_leaves_the_pool_usable() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    put(@&p, "/var/f", "var")
+    ok(p.save())
+    var mark: SyncMark = p.sync_mark()
+    put(@&p, "/home/aaron/f", "synced")
+    ok(p.fsync(@&mark))
+    for k in 0..12
+        unwritten_unlock(@r, k)
+    0
+
+[[test]]
+fn test_a_reopen_keeps_an_unlinked_open_file_of_var() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    put(@&p, "/var/f", "held")
+    let h: FileHandle = match p.open("/var/f")
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the file opens"
+            unreachable("asserted")
+    ok(p.remove("/var/f", RemoveKind.File))
+    var mark: SyncMark = p.sync_mark()
+    ok(p.fsync(@&mark))
+    p.reopen_due = true
+    reads_nothing_at(@&p, "/var/f")
+    match p.stat_handle(@h)
+        Ok(st) =>
+            assert st.size == 4, "the handle still has its file"
+        Err(_) =>
+            assert false, "the handle outlives the reopen"
+    ok(p.close(h))
+    0
+
+[[test_helper]]
+fn reads_nothing_at(p: @&Persist, path: StrView)
+    refused(text_at(p, path), Errno.NoEnt)
+
+[[test]]
+fn test_a_reopen_goes_on_without_a_key_that_does_not_load() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    put(@&p, "/var/f", "var")
+    ok(p.save())
+    p.reopen_due = true
+    r.disk.allowed = 0
+    reads(@&p, "/var/f", "var")
+    refused(text_at(@&p, "/home/aaron/f"), Errno.Acces)
+    r.disk.allowed = UNLIMITED
+    unlocked(@&p, AARON, AARON_KEY, "unlocked")
+    0
