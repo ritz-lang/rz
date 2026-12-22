@@ -8,6 +8,8 @@
 #   linux                          an interactive ash: ls, uname -m, a busy
 #                                  loop and then a sleep that Ctrl-C ends
 #                                  (status 130), exit
+#   linux id ada                   the last account of the image's authd
+#                                  store, over 2048 bytes long, by its id
 #   linux sh -c 'echo ... > /etc/apk/repositories'
 #   linux apk add --no-progress tree   fetched from tools/alpine_mirror.py
 #   linux tree /etc/apk            the package runs
@@ -42,7 +44,9 @@
 # `fixture=` words, so two runs on one host do not collide. The mirror serves the real signed index of the minirootfs's release
 # and the package's .apk, both cached under ~/.cache/ritz/alpine.
 #
-# The image carries Alpine's minirootfs where an Indium image does. Every
+# The image carries Alpine's minirootfs where an Indium image does, and an
+# account store made by authd's host adduser, which the gate builds with
+# every other package before its boots. Every
 # pty transcript is copied to the serial line.
 #
 # `svm` (the default) runs harland's SVM backend on TCG's HARLAND_SVM_CPU
@@ -84,6 +88,12 @@ PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 
 # linuxinit's PACKAGE names this package.
 PACKAGE=tree
+ADDUSER="$PROJECTS_DIR/authd/build/debug/adduser"
+# The store's accounts, whose ids count up from 1000. linuxinit's ACCOUNT is
+# the last.
+ACCOUNTS="operator ben cai dee eve ada"
+# The guest must list accounts past the first 2 KiB of the store.
+STORE_MIN_BYTES=2048
 NET_PACKAGES="git curl make tcc musl-dev binutils python3"
 # linuxinit's SERVE listens on GUEST_SERVE_PORT, which QEMU forwards from
 # SERVE_PORT.
@@ -197,6 +207,18 @@ if [ -z "$ROOTFS" ]; then
 fi
 [ -f "$ROOTFS" ] || { echo "FAIL: no minirootfs at $ROOTFS"; exit 1; }
 
+[ -x "$ADDUSER" ] || { echo "FAIL: not built: $ADDUSER (./rz build authd)"; exit 1; }
+mkdir -p "$WORK/authd"
+for name in $ACCOUNTS; do
+    if [ "$name" = operator ]; then
+        printf '%s\n' "operator-pw" | "$ADDUSER" --store "$WORK/authd" --admin operator >/dev/null
+    else
+        printf '%s\n' "$name-pw" "operator-pw" | "$ADDUSER" --store "$WORK/authd" --as operator "$name" >/dev/null
+    fi || { echo "FAIL: adduser could not make the $name account"; exit 1; }
+done
+[ "$(stat -c %s "$WORK/authd/accounts")" -gt "$STORE_MIN_BYTES" ] \
+    || { echo "FAIL: the account store is no longer than $STORE_MIN_BYTES bytes"; exit 1; }
+
 BINDIR="$WORK/bindir"
 mkdir -p "$BINDIR"
 cp "$INIT_ELF" "$BINDIR/linuxinit.elf"
@@ -210,6 +232,7 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$BINDIR" --init linuxinit
     --file "$LXK_ELF:/bin/lxk.elf" \
     --file "$ROOTFS:/usr/share/linux/alpine-minirootfs.tar.gz" \
     --file "$PROJECTS_DIR/lx/guest/nettest:/usr/share/lx/nettest" \
+    --dir "$WORK/authd:/etc/authd" \
     --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
@@ -346,6 +369,8 @@ if stage == "install":
         b"x86_64",
         b"status-130",
         b"linuxinit: shell ok",
+        b"uid=1005(ada) gid=1005(ada)",
+        b"linuxinit: accounts ok",
         b"repository-set",
         b"Installing " + package,
         b"linuxinit: apk ok",

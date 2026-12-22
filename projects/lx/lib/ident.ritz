@@ -1,222 +1,160 @@
-# `/etc/passwd` and `/etc/group` for the session.
+# ident: the guest's /etc/passwd and /etc/group, made from authd's account
+# store (projects/authd/lib/store.ritz) or for the fixed session user.
 #
-# An authd accounts file contributes one line per account, with that
-# account's id as the uid and the gid. Anything else is the fixed session
-# user, uid 1000. root is always there.
+# The store holds password hashes and sealed keys, so the host program reads
+# it and only what these two files list reaches the guest: each account's
+# name, id, display name and home. root is always listed.
 
-import ritzlib.strview { StrView }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { SplitIter, StrView }
+
+import lib.layout { SESSION_UID }
 
 const SHELL: StrView = "/bin/sh"
-const HEADER: StrView = "authd-accounts 2\n"
-# The display name's field on an account line (projects/authd/lib/store.ritz).
+# The ids authd gives accounts. The highest u32 is Linux's "no user".
+const FIRST_ACCOUNT_ID: i64 = 1000
+const LAST_ACCOUNT_ID: i64 = 0xFFFFFFFE
+
+# An account line's tab-separated fields, by position.
+const NAME_FIELD: i64 = 0
+const ID_FIELD: i64 = 1
+const HOME_FIELD: i64 = 2
 const DISPLAY_FIELD: i64 = 8
+const MAX_FIELDS: i64 = 10
 
-fn plant(out: [u8], at: i64, text: StrView) -> i64
-    if at < 0 or text.len > out.len - at
-        return -1
-    var i: i64 = 0
-    while i < text.len
-        out[at + i] = text.get(i)
-        i += 1
-    at + text.len
+# The store layouts read here.
+enum StoreVersion
+    Two                         # an account line ends at the display name
+    Three                       # the personal phrase follows it
 
-fn plant_bytes(out: [u8], at: i64, bytes: [u8], n: i64) -> i64
-    if at < 0 or n < 0 or n > bytes.len or n > out.len - at
-        return -1
-    var i: i64 = 0
-    while i < n
-        out[at + i] = bytes[i]
-        i += 1
-    at + n
+impl StoreVersion
+    # The version a store's first line names; None for one not read here.
+    fn named(line: StrView) -> Option<StoreVersion>
+        match line
+            "authd-accounts 2" => Some(StoreVersion.Two)
+            "authd-accounts 3" => Some(StoreVersion.Three)
+            _ => None
 
-fn put_dec(buf: [u8], n: i64) -> i64
-    if n < 0
-        return -1
-    if n == 0
-        buf[0] = 0x30 as u8
-        return 1
-    var tmp: [16]u8 = [0; 16]
-    var v: i64 = n
-    var nd: i64 = 0
-    while v != 0 and nd < tmp.len
-        tmp[nd] = ((v % 10) + 48) as u8
-        nd += 1
-        v = v / 10
-    var i: i64 = 0
-    while i < nd
-        buf[i] = tmp[nd - 1 - i]
-        i += 1
-    nd
+    fn fields(self: StoreVersion) -> i64
+        match self
+            Two => MAX_FIELDS - 1
+            Three => MAX_FIELDS
 
-fn line_end(text: StrView, at: i64) -> i64
-    var i: i64 = at
-    while i < text.len and text.get(i) != (0x0A as u8)
-        i += 1
-    i
+# Why a store was not read.
+pub enum StoreRefusal
+    UnknownVersion              # its first line is no version read here
 
-fn nth_field(line: StrView, n: i64) -> StrView
-    var rest: StrView = line
-    var i: i64 = 0
-    while i < n
-        match rest.split_once(0x09 as u8)
-            Some(pair) => rest = pair.after
-            None => return ""
-        i += 1
-    match rest.split_once(0x09 as u8)
-        Some(pair) => pair.before
-        None => rest
+impl StoreRefusal
+    pub fn message(self: StoreRefusal) -> StrView
+        match self
+            UnknownVersion => "not a version 2 or 3 authd account store"
 
-fn bad_text(text: StrView) -> bool
-    var i: i64 = 0
-    while i < text.len
-        let b: u8 = text.get(i)
-        if b == (0x3A as u8) or b == (0x0A as u8) or b < (0x20 as u8)
+# One account, viewing its line of the store.
+struct Listed
+    name: StrView
+    id: i64
+    display: StrView
+    home: StrView
+
+# The text of the guest's two account files.
+pub struct AccountFiles
+    passwd: String
+    group: String
+    left_out: i64               # store lines that name no account listed here
+
+impl AccountFiles
+    # No text: the guest's root ships its own files.
+    pub fn none() -> AccountFiles
+        AccountFiles { passwd: string_new(), group: string_new(), left_out: 0 }
+
+    # root and the fixed session user, `user`.
+    pub fn session_user() -> AccountFiles
+        var files = AccountFiles.with_root()
+        files.list(Listed { name: "user", id: SESSION_UID, display: "user", home: "/home/user" })
+        files
+
+    # root and each account of `store`, the text of an account store, while
+    # both files stay within `limit` bytes; the session user when it lists
+    # none. A line that is malformed, does not fit or has no newline (its
+    # end was cut off) is counted in `left_out`.
+    pub fn from_store(store: StrView, limit: i64) -> Result<AccountFiles, StoreRefusal>
+        let head = match store.split_once('\n')
+            Some(p) => p
+            None => return Err(StoreRefusal.UnknownVersion)
+        let version: StoreVersion = match StoreVersion.named(head.before)
+            Some(v) => v
+            None => return Err(StoreRefusal.UnknownVersion)
+        var rest: StrView = match head.after.split_once('\n')
+            Some(next_id) => next_id.after
+            None => ""
+        var files = AccountFiles.with_root()
+        var listed: i64 = 0
+        while not rest.is_empty()
+            let line = match rest.split_once('\n')
+                Some(p) => p
+                None =>
+                    files.left_out += 1
+                    break
+            rest = line.after
+            match parse_account(line.before, version)
+                Some(account) =>
+                    if files.list_within(account, limit)
+                        listed += 1
+                    else
+                        files.left_out += 1
+                None =>
+                    files.left_out += 1
+        if listed == 0
+            let left_out: i64 = files.left_out
+            files = AccountFiles.session_user()
+            files.left_out = left_out
+        Ok(files)
+
+    fn with_root() -> AccountFiles
+        var files = AccountFiles.none()
+        files.list(Listed { name: "root", id: 0, display: "root", home: "/root" })
+        files
+
+    fn list(self: @&AccountFiles, a: Listed)
+        format_into(@&self.passwd, "{a.name}:x:{a.id}:{a.id}:{a.display}:{a.home}:{SHELL}\n")
+        format_into(@&self.group, "{a.name}:x:{a.id}:\n")
+
+    # List `a` unless that takes a file past `limit` bytes: whether it did.
+    fn list_within(self: @&AccountFiles, a: Listed, limit: i64) -> bool
+        let passwd_len: i64 = self.passwd.len()
+        let group_len: i64 = self.group.len()
+        self.list(a)
+        if self.passwd.len() <= limit and self.group.len() <= limit
             return true
-        i += 1
-    false
+        self.passwd.remove_range(passwd_len, self.passwd.len())
+        self.group.remove_range(group_len, self.group.len())
+        false
 
-fn account_line(out: [u8], at: i64, name: StrView, id: i64, display: StrView, home: StrView) -> i64
-    var cursor: i64 = plant(out, at, name)
-    if cursor < 0
-        return -1
-    cursor = plant(out, cursor, ":x:")
-    if cursor < 0
-        return -1
-    var num: [16]u8 = [0; 16]
-    let nd: i64 = put_dec(@num, id)
-    if nd < 0
-        return -1
-    cursor = plant_bytes(out, cursor, @num, nd)
-    if cursor < 0
-        return -1
-    cursor = plant(out, cursor, ":")
-    if cursor < 0
-        return -1
-    cursor = plant_bytes(out, cursor, @num, nd)
-    if cursor < 0
-        return -1
-    cursor = plant(out, cursor, ":")
-    if cursor < 0
-        return -1
-    cursor = plant(out, cursor, display)
-    if cursor < 0
-        return -1
-    cursor = plant(out, cursor, ":")
-    if cursor < 0
-        return -1
-    cursor = plant(out, cursor, home)
-    if cursor < 0
-        return -1
-    cursor = plant(out, cursor, ":")
-    if cursor < 0
-        return -1
-    plant(out, cursor, SHELL)
+# The account `line` of a `version` store names; None when the line is not
+# one, or its text cannot stand in a passwd line.
+fn parse_account(line: StrView, version: StoreVersion) -> Option<Listed>
+    var fields: [MAX_FIELDS]StrView = [""; MAX_FIELDS]
+    var pieces: SplitIter = line.split('\t')
+    for i in 0..version.fields()
+        fields[i] = pieces.next()?
+    if pieces.next().is_some()
+        return None
+    let id: i64 = fields[ID_FIELD].parse_i64()?
+    if id < FIRST_ACCOUNT_ID or id > LAST_ACCOUNT_ID
+        return None
+    let name: StrView = fields[NAME_FIELD]
+    let home: StrView = fields[HOME_FIELD]
+    let display: StrView = fields[DISPLAY_FIELD]
+    if name.is_empty() or not fits_passwd(name) or not fits_passwd(home) or not fits_passwd(display)
+        return None
+    Some(Listed { name: name, id: id, display: display, home: home })
 
-fn group_line(out: [u8], at: i64, name: StrView, id: i64) -> i64
-    var cursor: i64 = plant(out, at, name)
-    if cursor < 0
-        return -1
-    cursor = plant(out, cursor, ":x:")
-    if cursor < 0
-        return -1
-    var num: [16]u8 = [0; 16]
-    let nd: i64 = put_dec(@num, id)
-    if nd < 0
-        return -1
-    cursor = plant_bytes(out, cursor, @num, nd)
-    if cursor < 0
-        return -1
-    plant(out, cursor, ":\n")
-
-fn skip_header(text: StrView) -> i64
-    let first: i64 = line_end(text, 0)
-    if first >= text.len
-        return -1
-    let second: i64 = line_end(text, first + 1)
-    if second >= text.len
-        return text.len
-    second + 1
-
-# Passwd bytes from an authd accounts file. A file that does not start
-# with the accounts header is the fixed session user. -1 when `out` is
-# too short.
-pub fn write_passwd(store: StrView, out: [u8]) -> i64
-    var at: i64 = account_line(out, 0, "root", 0, "root", "/root")
-    if at < 0
-        return -1
-    at = plant(out, at, "\n")
-    if at < 0
-        return -1
-    if not store.starts_with(HEADER)
-        let fixed: i64 = account_line(out, at, "user", 1000, "user", "/home/user")
-        if fixed < 0
-            return -1
-        return plant(out, fixed, "\n")
-    var pos: i64 = skip_header(store)
-    if pos < 0
-        return -1
-    var accounts: i64 = 0
-    while pos < store.len
-        let end: i64 = line_end(store, pos)
-        let line: StrView = store.slice(pos, end)
-        pos = end + 1
-        if line.len == 0
-            continue
-        let name: StrView = nth_field(line, 0)
-        let id_text: StrView = nth_field(line, 1)
-        let home: StrView = nth_field(line, 2)
-        let display: StrView = nth_field(line, DISPLAY_FIELD)
-        if name.len == 0 or bad_text(name) or bad_text(home) or bad_text(display)
-            continue
-        let id: i64 = match id_text.parse_i64()
-            Some(n) => n
-            None => continue
-        if id < 1000
-            continue
-        let wrote: i64 = account_line(out, at, name, id, display, home)
-        if wrote < 0
-            return -1
-        at = plant(out, wrote, "\n")
-        if at < 0
-            return -1
-        accounts += 1
-    if accounts == 0
-        let fixed: i64 = account_line(out, at, "user", 1000, "user", "/home/user")
-        if fixed < 0
-            return -1
-        return plant(out, fixed, "\n")
-    at
-
-# Group bytes for the same accounts. -1 when `out` is too short.
-pub fn write_group(store: StrView, out: [u8]) -> i64
-    var at: i64 = group_line(out, 0, "root", 0)
-    if at < 0
-        return -1
-    if not store.starts_with(HEADER)
-        return group_line(out, at, "user", 1000)
-    var pos: i64 = skip_header(store)
-    if pos < 0
-        return -1
-    var accounts: i64 = 0
-    while pos < store.len
-        let end: i64 = line_end(store, pos)
-        let line: StrView = store.slice(pos, end)
-        pos = end + 1
-        if line.len == 0
-            continue
-        let name: StrView = nth_field(line, 0)
-        let id_text: StrView = nth_field(line, 1)
-        if name.len == 0 or bad_text(name)
-            continue
-        let id: i64 = match id_text.parse_i64()
-            Some(n) => n
-            None => continue
-        if id < 1000
-            continue
-        at = group_line(out, at, name, id)
-        if at < 0
-            return -1
-        accounts += 1
-    if accounts == 0
-        return group_line(out, at, "user", 1000)
-    at
+# Whether `text` can be a field of a passwd line: no separator, no control
+# byte.
+fn fits_passwd(text: StrView) -> bool
+    for b in text
+        if b == ':' or b < ' '
+            return false
+    true
