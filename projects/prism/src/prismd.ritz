@@ -75,12 +75,12 @@ import api.display_protocol {
     Attach, ClientMessage, Configure, CreateBuffer, CreateSurface,
     CloseAcked, DesktopSwitch, DisplayChanged, FrameCallback, GrabChord, SurfaceDesktop,
     SurfaceAssign, SurfaceFrame, SurfaceHint, SurfacePlace, SurfaceRef, Key, MSG_DISPLAY, Pointer,
-    ClipRefusal, Offer, PointerEntered, Role,
+    ClipRefusal, Focus, Offer, PointerEntered, Role,
     ServerMessage, Transfer, SetTitle, TextAnchor, ToplevelHint, ToplevelTitle, Welcome,
 }
 import prismd.buffers { BufferLayout, BufferPool }
 import prismd.clipboard {
-    ClipGrant, OfferRefusal, Selection, TransferEnds, clip_holder, open_transfer,
+    ClipGrant, ReceivePace, Selection, TransferEnds, clip_holder, open_transfer,
 }
 import prismd.close { CloseRefusal, SurfaceHolder, close_target }
 import prismd.slots { BufferSlots, Swap }
@@ -99,6 +99,7 @@ import prismd.grabs { ClaimError, Grabs, KeyGrab }
 import prismd.handles { GrantError, Mode, parse_mode, read_granted }
 import prismd.conns { Conns, RecvFailure, recv_failure }
 import prismd.peers { BrokerLink, BrokerPoll, ClientEnd }
+import prismd.key_focus { KeyFocus, KeyboardStep }
 import prismd.pointer_focus { PointerFocus, PointerStep }
 import prismd.pointer_sprite { PointerSprite }
 import api.pointer_buttons { POINTER_LEFT, POINTER_MIDDLE, POINTER_RIGHT }
@@ -184,6 +185,7 @@ struct Server
     buttons: u32
     display: DisplayFollower        # a display change's width, until its height
     focus: PointerFocus             # the surface under the pointer, or grabbed by it
+    keyboard: KeyFocus              # the surface last told it has the keyboard
     sprite: PointerSprite           # the arrow, in the scene from the first motion
     frame: u32
     next_serial: u32
@@ -202,6 +204,7 @@ struct Server
     started: Instant                # the clock the secure layer's arm delay runs on
     notice: Option<Notice>          # the pixels of the notice while it is shown
     selection: Selection            # the clipboard's owner and its mime types
+    pace: ReceivePace               # how often the client pasting asks
     chosen: Option<u32>             # the connection the user last gave a key, a press or the WM's focus
 
 impl Server
@@ -237,6 +240,7 @@ impl Server
             buttons: 0,
             display: DisplayFollower.new(),
             focus: PointerFocus.new(),
+            keyboard: KeyFocus.new(),
             sprite: PointerSprite.new(),
             frame: 0,
             next_serial: 1,
@@ -255,6 +259,7 @@ impl Server
             started: Instant.now(),
             notice: None,
             selection: Selection.new(),
+            pace: ReceivePace.new(),
             chosen: None,
         }
 
@@ -272,6 +277,7 @@ impl Server
             self.pump()
             self.route_input()
             self.paint()
+            self.tell_keyboard()
             self.send_queued()
             if self.running
                 self.idle()
@@ -597,6 +603,33 @@ impl Server
             None => None
         clip_holder(focused, self.chosen, secure)
 
+    # The surface keys go to: the secure layer's while it is up, and none
+    # under a notice or a lock.
+    fn keyboard_holder(self: @Server) -> Option<u64>
+        match self.secure.node()
+            Some(node) => return Some(node)
+            None => pass
+        if self.secure.notice().is_some() or self.secure.is_locked()
+            return None
+        self.scene.focus()
+
+    # Tell the surfaces the keyboard left and reached since the last turn.
+    fn tell_keyboard(self: @&Server)
+        let steps: Vec<KeyboardStep> = self.keyboard.move_to(self.keyboard_holder())
+        for i in 0..steps.len()
+            match steps.get(i)
+                Lost(node) => self.send_focus(node, false)
+                Gained(node) => self.send_focus(node, true)
+
+    # A surface that is gone hears nothing.
+    fn send_focus(self: @&Server, node: u64, focused: bool)
+        match self.held_on(node)
+            Some(i) =>
+                let held: HeldSurface = self.held.get(i)
+                let told: Focus = Focus { surface: held.id, focused: focused }
+                self.send(held.conn, ServerMessage.Focus(told))
+            None => pass
+
     # The connection whose surface the scene shows as `node`, or None.
     fn conn_on(self: @Server, node: u64) -> Option<u32>
         match self.held_on(node)
@@ -610,12 +643,8 @@ impl Server
                 match lost
                     Some(old) => self.send(old, ServerMessage.SelectionLost)
                     None => pass
-            Err(why) =>
-                match why
-                    OfferRefusal.NotFocused =>
-                        print("prismd: refused Offer from connection {conn}: not focused\n")
-                    OfferRefusal.TooManyMimes =>
-                        print("prismd: refused Offer from connection {conn}: too many mime types\n")
+            Err(_) =>
+                print("prismd: refused Offer from connection {conn}: not focused\n")
 
     # The focused client pastes: one channel, its ends granted to the owner
     # to write and to the asker to read.
@@ -626,6 +655,11 @@ impl Server
                 self.send(conn, ServerMessage.ReceiveRefused(why))
                 return
         let owner: u32 = granted.owner
+        let now: i64 = self.now_ms()
+        let backlog: bool = self.conns.is_behind(owner) or self.conns.is_behind(conn)
+        if backlog or not self.pace.admit(conn, now)
+            self.send(conn, ServerMessage.ReceiveRefused(ClipRefusal.Busy))
+            return
         let owner_pid: u32 = self.conns.peer(owner).unwrap_or(0)
         let asker_pid: u32 = self.conns.peer(conn).unwrap_or(0)
         let ends: TransferEnds = match open_transfer(owner_pid, asker_pid)

@@ -218,7 +218,7 @@ Welcome { client_id, seat }
 Configure { surface, width, height, scale, serial }
 FrameCallback { surface, serial }
 BufferRelease { buffer }
-Focus { surface, focused }
+Focus { surface, focused }          # when keys start or stop going to the surface
 Close { surface }
 Key { code, mods, pressed, repeat }
 Pointer { x, y, buttons, axis }
@@ -235,7 +235,7 @@ DisplayChanged { width, height }    # to the WM, on connect and each mode change
 SessionState { attached: bool }     # to displays that care
 SendSelection { mime, handle }      # to the owner: write the selection on `handle`
 ReceiveReady { mime, handle }       # to the asker: read the selection from `handle`
-ReceiveRefused { reason }           # NotFocused, Empty, NoSuchMime or Failed
+ReceiveRefused { reason }           # NotFocused, Empty, NoSuchMime, Failed or Busy
 SelectionLost                       # to the owner: a later Offer replaced its own
 ```
 
@@ -301,11 +301,22 @@ the bytes:
 Policy stays minimal: prismd takes an `Offer` or a `Receive` only from the
 client whose surface has the keyboard focus, so a background client can
 neither read the clipboard nor replace it; a refused `Receive` gets
-`ReceiveRefused { NotFocused }`. A transfer is capped at 16 MiB
-(`TooLarge`), and either side waiting 2 s on the other, or a transfer
-running past 10 s, gives `Stalled`;
-an owner closing before the end gives `Broken`. There is no primary
-selection and no history.
+`ReceiveRefused { NotFocused }`. A client that asks more than 8 times in a
+second, or whose own or whose owner's outbox is full, gets `Busy`.
+
+Neither side waits: the client library moves a transfer along each time the
+app polls, so a stalled peer never holds up its keys or its frames. A
+transfer is capped at 16 MiB (`TooLarge`), and either side silent for 2 s, or
+a transfer running past 10 s, gives `Stalled`; an owner closing before the
+end gives `Broken`.
+
+prismterm types a paste as the program on its pty expects one: line ends as
+Enter, every other control character and every byte that is not UTF-8
+dropped, and between the bracketed-paste marks (`CSI 200 ~`, `CSI 201 ~`)
+when the program turned them on (`CSI ? 2004 h`). It goes in 1 KiB a turn, so
+a program that is not reading holds up neither the terminal nor its keys. rzsh does, wherever `TERM` names a terminal that is not
+`dumb`, and a pasted line end is a space there: nothing pasted runs before
+the user presses Enter. There is no primary selection and no history.
 
 ### Configuration
 

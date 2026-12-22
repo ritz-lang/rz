@@ -14,8 +14,8 @@
 
 import ritzlib.keyflags { KeyTransition }
 import ritzlib.option { Option }
-import ritzlib.span { Span, span_from_strview, span_from_vec }
-import ritzlib.string { String }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 
@@ -28,6 +28,7 @@ import term.display {
 import protocol.control { GpuAnswer }
 import protocol.event { KeyCode }
 import term.font { Face, ScreenFaces, px_for }
+import term.paste { paste_bytes }
 import term.render { Paint, Renderer, Surface, Theme }
 import term.request_osc { gpu_answer_osc }
 import term.screen { Cells }
@@ -147,13 +148,14 @@ impl TermApp
         if changed
             self.terminal.resize(c, r)
 
-    # Drain the shell's ready output into the grid and answer any query it
-    # asked. True when a byte reached the grid.
+    # Type what waits for the shell, drain its ready output into the grid and
+    # answer any query it asked. True when a byte reached the grid.
     pub fn pump(self: @&TermApp) -> bool
         var buf: [READ_CHUNK]u8
         let chunk: Span<u8> = Span<u8> { ptr: @buf[0], len: READ_CHUNK }
         var changed: bool = false
         var total: i64 = 0
+        let _typed: bool = self.terminal.type_more()
         loop
             match self.terminal.read(chunk)
                 TerminalRead.Bytes(n) =>
@@ -199,6 +201,19 @@ impl TermApp
             self.cells.scroll(ScrollKey.Bottom)
         let bytes: Span<u8> = Span<u8> { ptr: @typed.bytes[0], len: typed.len }
         self.terminal.write(bytes)
+
+    # A copy of the selection when it is this terminal's own, which needs no
+    # transfer to paste.
+    fn own_selection(self: @TermApp) -> Option<String>
+        match @self.copied
+            Some(text) => Some(string_from(text.as_view()))
+            None => None
+
+    # Type `text`, pasted, into the pty at the live bottom. True when it was.
+    fn paste(self: @&TermApp, text: StrView) -> bool
+        self.cells.scroll(ScrollKey.Bottom)
+        let typed: String = paste_bytes(text, self.cells.marks_pastes())
+        self.terminal.write_str(typed.as_view())
 
     # Log a request `control` refused. That there is no channel at all is
     # said once, not once per request.
@@ -269,12 +284,8 @@ fn clip_press<D: DisplayPort>(app: @&TermApp, display: @&D, key: @KeyInput, acti
             display.offer_text()
             false
         ClipKey.Paste =>
-            match @app.copied
-                Some(t) =>
-                    # The selection is this terminal's own: prismd would ask
-                    # this loop to write it while the same loop waits to read.
-                    app.cells.scroll(ScrollKey.Bottom)
-                    app.terminal.write(span_from_strview(t.as_view()))
+            match app.own_selection()
+                Some(text) => app.paste(text.as_view())
                 None =>
                     display.request_text()
                     false
@@ -291,9 +302,7 @@ fn clip_send<D: DisplayPort>(app: @TermApp, display: @&D, channel: u64)
 # Type the selection read from `channel` into the pty. True when it was.
 fn clip_paste<D: DisplayPort>(app: @&TermApp, display: @&D, channel: u64) -> bool
     match display.receive_text(channel)
-        Ok(text) =>
-            app.cells.scroll(ScrollKey.Bottom)
-            app.terminal.write(span_from_strview(text.as_view()))
+        Ok(text) => app.paste(text.as_view())
         Err(e) =>
             eprint("prismterm: paste: {e.describe()}\n")
             false

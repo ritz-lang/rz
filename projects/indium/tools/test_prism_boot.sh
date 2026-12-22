@@ -740,7 +740,8 @@ boot_launch() {
 }
 
 # The split session to its first prompt, then a file prism-open hands
-# buddhafinger, edited in its own window (prism_m1.py edit).
+# buddhafinger, edited in its own window, and a terminal's text copied to
+# another terminal and to buddhafinger (prism_m1.py edit).
 boot_edit() {
     local dir="$WORK/edit"
     mkdir -p "$dir"
@@ -1505,7 +1506,7 @@ stage_edit() {
     printf '%s\n' "$out"
     boot_times edit "$WORK/edit-serial.log"
     if [ "$rc" -eq 0 ]; then
-        for marker in "OPEN " "WINDOW " "SAVED "; do
+        for marker in "OPEN " "WINDOW " "SAVED " "COPY " "PASTE " "PUT "; do
             if ! printf '%s\n' "$out" | grep -qF "$marker"; then
                 echo "FAIL: the edit boot did not report '$marker'" >&2
                 rc=1
@@ -1514,12 +1515,12 @@ stage_edit() {
     fi
     if [ "$rc" -ne 0 ] && [ -f "$WORK/edit-serial.log" ]; then
         echo "----- edit boot serial log (tail) -----" >&2
-        grep -aE "prism-wm|buddhafinger|prismd: (placed|connection|surface|refused)|session: (launched|control)" \
+        grep -aE "prism-wm|buddhafinger|prismd: (placed|connection|surface|refused|no clipboard)|prismterm: |session: (launched|control)" \
             "$WORK/edit-serial.log" | tail -40 | sed 's/^/  edit: /' >&2
         tail -20 "$WORK/edit-serial.log" | sed 's/^/  edit: /' >&2
     fi
     [ "$rc" -eq 0 ] || return 1
-    echo "PASS: in the split session, prism-open opened a file in buddhafinger's own window, which took :wq and saved it"
+    echo "PASS: in the split session, prism-open opened a file in buddhafinger's own window, which took :wq and saved it; text copied in one terminal was pasted at another's prompt without running, and put in buddhafinger with \"+p"
 }
 
 stage_music() {
