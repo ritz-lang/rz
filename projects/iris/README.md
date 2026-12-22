@@ -70,6 +70,14 @@ the point a press landed on, from the node's top-left in logical pixels,
 whatever the node's offset or the surface's scale. A test presses there
 with `TestUi.click_at(node, Point { x: 30.0, y: 20.0 })`.
 
+A node that zooms and pans, as an image viewer's canvas, takes the wheel,
+drags and double-clicks with their points the same way:
+`.on_wheel(Msg.Zoom)` gets a `WheelAt` (the point and the notches),
+`.on_drag(Msg.Pan)` each `DragStep` (`Start(Point)`, `To(Point)`, `End`) and
+`.on_double_click(Msg.Fit)` a `Point`. A drag does not click. Tests drive
+them by accessible name: `TestUi.wheel_at("photo", at, 1)`,
+`TestUi.drag("photo", from, to)` and `TestUi.double_click("photo", at)`.
+
 ## Building and testing
 
 ```bash

@@ -242,6 +242,11 @@ event carries a **message value**, not a callback:
   a canvas) takes `.on_press(fn(Point) -> M)`. Iris calls it on every press,
   before the release, with the point from the node's own top-left in logical
   pixels: the node's offset and the surface's scale are already taken off.
+- A canvas that zooms and pans takes `.on_wheel(fn(WheelAt) -> M)`,
+  `.on_drag(fn(DragStep) -> M)` and `.on_double_click(fn(Point) -> M)`
+  (`iris.ui.gesture`), their points measured as `on_press`'s is. `WheelAt` is
+  a point and the notches turned; `DragStep` is `Start(Point)`, `To(Point)`
+  or `End`. §7.1 says which node gets each.
 - A key the focused widget doesn't consume bubbles up to the nearest
   `.on_key(fn(Key) -> Option<M>)`. That is how a list gets Up/Down and an app
   gets Escape.
@@ -391,6 +396,7 @@ pub struct Theme
     radius: RadiusScale
     type_ramp: TypeRamp         # Body, Small, Title, Mono: face + size
     focus_ring: Color
+    press_limits: PressLimits   # a double-click's interval, a still press's slop
 ```
 
 Components refer to **roles** (`Surface.Selected`, `Tone.Muted`, `Space.M`),
@@ -413,13 +419,26 @@ prismd delivers pointer events in surface coordinates. Iris hit-tests the
 retained layout, top-most first and respecting clips and `stack` order. It
 updates hover and pressed state (visual state, §4.6) and fires the node's
 `.on_press(fn(Point) -> M)` message on the press, with the point from the
-node's top-left, and its `.on_click` / `.on_scroll` / `.on_drag` message
-after. `Ui.point_at_pixel` turns prismd's physical surface pixel into the
-logical point the runtime takes. The wheel (`Ui.wheel`) scrolls the
-innermost `scroll` under the pointer that has more content than shows, and
-only it, even at its end. A press captures the pointer to
-its node until release. A click outside every node of a `.modal()` root
-fires that root's `.on_outside(Msg)`; the launcher's dismiss uses this.
+node's top-left, and its `.on_click` or `.on_drag` messages after.
+`Ui.point_at_pixel` turns prismd's physical surface pixel into the logical
+point the runtime takes. The wheel (`Ui.wheel`) goes to the
+innermost node under the pointer that takes it, and only to it: one with an
+`.on_wheel`, or a `scroll` that has more content than shows, even at its end.
+A press captures the pointer to its node until release.
+
+A press on an `.on_drag` node becomes a drag once the pointer strays past
+the theme's slop (`press_limits`). It then sends `Start` with where the press
+landed, `To` for each place the pointer moves to, on the node, off it or off
+the surface (where prismd clips the point to the surface's edge), and `End`
+at the release, which clicks nothing. A press that never strays that far is
+a click. A node that leaves the view in mid-drag gets no more `To`, but its
+`End` still comes. Two presses on one node within the theme's interval and
+slop are a double-click: the second sends `.on_double_click` in place of
+`.on_press`, and each still clicks on its release. The host gives a press its
+time (`Ui.pointer_down_at`).
+
+A click outside every node of a `.modal()` root fires that root's
+`.on_outside(Msg)`; the launcher's dismiss uses this.
 
 ### 7.2 Focus and the keyboard
 
@@ -704,8 +723,9 @@ call's type parameter is not yet inferred from the expected type.
 
 The runner on a prismd surface through `DisplayPort` is prism's
 `apphost/run.ritz`: it lays an app out at each size prismd configures,
-turns keys into messages and the left button's press and release into
-`on_press` and `on_click`, lights the node under the pointer in the theme's
+turns keys into messages, the left button's presses, motion and releases into
+`on_press`, `on_double_click`, `on_drag` and `on_click` and the wheel into
+`on_wheel` or a scroll, lights the node under the pointer in the theme's
 `Surface.Hovered` fill as the pointer moves (repainting only the node it
 left and the node it reached), renders the images the app's image nodes
 index, and commits only frames that changed. `TestUi.move_to` hovers as

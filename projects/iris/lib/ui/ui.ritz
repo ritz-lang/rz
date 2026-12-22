@@ -46,6 +46,7 @@ import iris.ui.art { Art, LeafSize }
 import iris.ui.canvases { Canvases, LaidCanvas }
 import iris.ui.compose { Composed }
 import iris.ui.elide { elided, ink_width, last_char_start }
+import iris.ui.gesture { DragStep, Gestures, Press, WheelAt }
 import iris.ui.key { Key }
 import iris.ui.preedit { Preedit }
 import iris.ui.node { Node, Role, Truncate, Widget }
@@ -102,6 +103,9 @@ struct Element<M>
     rounded: bool
     click: Option<i64>          # its slot in `Ui.messages`
     press: Option<i64>          # its slot in `Ui.pressers`
+    double_click: Option<fn(Point) -> M>
+    drag: Option<fn(DragStep) -> M>
+    wheel: Option<fn(WheelAt) -> M>
     on_key: Option<i64>         # its slot in `Ui.handlers`
     edit: Option<i64>           # its slot in `Ui.editors`
     outside: Option<i64>        # its slot in `Ui.messages`
@@ -119,6 +123,12 @@ struct Element<M>
     takes_tab: bool
     draws_focus: bool
     truncate: Option<Truncate>  # how `content` is elided to fit its box after layout
+
+impl<M> Element<M>
+    # True when a press on it sends or starts something.
+    fn takes_pointer(self: @Element<M>) -> bool
+        let pressed: bool = self.click.is_some() or self.press.is_some()
+        pressed or self.double_click.is_some() or self.drag.is_some()
 
 # Each leaf's measure, by element index: what layout asks a leaf.
 struct LeafSizes
@@ -156,6 +166,7 @@ pub struct Ui<M, G>
     focus: Option<u64>
     pressed: Option<u64>
     hovered: Option<u64>        # the node under the pointer that takes it
+    gestures: Gestures<M>
     preedit: Option<Preedit>    # the focused field's, while an input method composes
     paint: PaintList
     pending: Damage             # changed since the last `render`
@@ -186,6 +197,7 @@ impl<M, G: GlyphSource> Ui<M, G>
             focus: None,
             pressed: None,
             hovered: None,
+            gestures: Gestures.new(),
             preedit: None,
             paint: PaintList.new(),
             pending: Damage.none(),
@@ -434,11 +446,22 @@ impl<M, G: GlyphSource> Ui<M, G>
     # A press at (`x`, `y`), in logical pixels: the top-most node under it
     # that takes the pointer is pressed, and takes focus if it can. Returns
     # the message its `on_press` makes of the point from its top-left, or
-    # None when it has no `on_press` or nothing is under the press.
+    # None when it has no `on_press` or nothing is under the press. A press
+    # with no time is never part of a double-click: `pointer_down_at` is.
     pub fn pointer_down(self: @&Ui<M, G>, x: f32, y: f32) -> Option<M>
-        let i: i64 = match self.hit(x, y)
-            Some(at) => at
+        self.press_down(Point { x: x, y: y }, None)
+
+    # As `pointer_down`, for a press at `now_ms` on a monotonic clock in
+    # milliseconds. The second press of a double-click on a node with an
+    # `on_double_click` returns that handler's message, not `on_press`'s.
+    pub fn pointer_down_at(self: @&Ui<M, G>, x: f32, y: f32, now_ms: i64) -> Option<M>
+        self.press_down(Point { x: x, y: y }, Some(now_ms))
+
+    fn press_down(self: @&Ui<M, G>, at: Point, time_ms: Option<i64>) -> Option<M>
+        let i: i64 = match self.hit(at.x, at.y)
+            Some(under) => under
             None =>
+                self.gestures.clear()
                 self.pressed = None
                 self.hovered = None
                 self.repaint()
@@ -450,8 +473,17 @@ impl<M, G: GlyphSource> Ui<M, G>
             self.focus = Some(id)
             self.drop_stale_preedit()
         self.repaint()
+        let local: Point = self.shown[i].rect.local(at)
+        let press: Press = Press { node: id, at: at, time_ms: time_ms }
+        let doubles: bool = self.gestures.press(press, self.theme.press_limits)
+        match self.elements[i].drag
+            Some(handler) => self.gestures.hold(press, local, handler)
+            None => pass
+        if doubles
+            match self.elements[i].double_click
+                Some(handler) => return Some(handler(local))
+                None => pass
         let slot: i64 = self.elements[i].press?
-        let local: Point = self.bounds(UiNode { index: i }).local(Point { x: x, y: y })
         Some((self.pressers[slot])(local))
 
     # Where physical surface pixel (`x`, `y`), as prismd reports a pointer,
@@ -459,14 +491,19 @@ impl<M, G: GlyphSource> Ui<M, G>
     pub fn point_at_pixel(self: @Ui<M, G>, x: i64, y: i64) -> Point
         Point { x: (x as f32) / self.scale, y: (y as f32) / self.scale }
 
-    # A release at (`x`, `y`): a click when it is over the node the press
-    # was, whose message it returns; else the `on_outside` message of the
-    # first node the point is outside of. A frame hands each message out once.
+    # A release at (`x`, `y`), where the pointer last moved: the end of a
+    # drag, whose message it returns; else a click when it is over the node
+    # the press was, whose message it returns; else the `on_outside` message
+    # of the first node the point is outside of. A frame hands each click and
+    # `on_outside` message out once.
     pub fn pointer_up(self: @&Ui<M, G>, x: f32, y: f32) -> Option<M>
         let was: Option<u64> = self.pressed
         self.pressed = None
         self.hovered = self.hit_id(x, y)
         self.repaint()
+        match self.gestures.release()
+            Some(end) => return Some(end)
+            None => pass
         match self.hit(x, y)
             Some(i) =>
                 let pressed: u64 = was?
@@ -476,12 +513,16 @@ impl<M, G: GlyphSource> Ui<M, G>
             None => self.outside(x, y)
 
     # A release off the surface, where a press dragged out of it ended: it
-    # clicks nothing, and is outside every node, so the first `on_outside`
-    # node's message is returned, as `pointer_up` would there.
+    # clicks nothing. Returns the message of a drag's end; else, as it is
+    # outside every node, the first `on_outside` node's, as `pointer_up` would
+    # there.
     pub fn pointer_up_outside(self: @&Ui<M, G>) -> Option<M>
         self.pressed = None
         self.hovered = None
         self.repaint()
+        match self.gestures.release()
+            Some(end) => return Some(end)
+            None => pass
         for i in 0..self.elements.len()
             match self.elements[i].outside
                 Some(slot) => return self.take_slot(slot)
@@ -492,8 +533,33 @@ impl<M, G: GlyphSource> Ui<M, G>
     # going down or up: the top-most node under it that takes the pointer
     # is hovered. While a press is held only its own node can be, so a drag
     # lights nothing else. Repaints only when the hovered node changes.
-    pub fn pointer_move(self: @&Ui<M, G>, x: f32, y: f32)
+    # Returns the messages of the drag steps the motion makes, in order: the
+    # one that starts a drag makes two.
+    pub fn pointer_move(self: @&Ui<M, G>, x: f32, y: f32) -> Vec<M>
         self.set_hovered(self.hoverable(x, y))
+        self.drag_to(Point { x: x, y: y })
+
+    # The pointer moved off the surface under a held press, which a display
+    # reports at (`x`, `y`): nothing is hovered, and a drag goes on there.
+    # Returns the messages `pointer_move` does.
+    pub fn pointer_move_outside(self: @&Ui<M, G>, x: f32, y: f32) -> Vec<M>
+        self.set_hovered(None)
+        self.drag_to(Point { x: x, y: y })
+
+    # Moves the held press's drag, if its node takes them, to `at`.
+    fn drag_to(self: @&Ui<M, G>, at: Point) -> Vec<M>
+        let box: Option<Rect> = match self.gestures.dragged()
+            Some(id) => self.box_of(id)
+            None => return vec_new<M>()
+        self.gestures.move_to(at, box, self.theme.press_limits)
+
+    # Where the node with identity `id` shows, or None when it is not in the
+    # frame.
+    fn box_of(self: @Ui<M, G>, id: u64) -> Option<Rect>
+        for i in 0..self.elements.len()
+            if self.elements[i].id == id
+                return Some(self.shown[i].rect)
+        None
 
     # The node a pointer at (`x`, `y`) hovers.
     fn hoverable(self: @Ui<M, G>, x: f32, y: f32) -> Option<u64>
@@ -503,31 +569,40 @@ impl<M, G: GlyphSource> Ui<M, G>
             None => over
 
     # The wheel turned `notches` over (`x`, `y`), in logical pixels, toward
-    # the end when positive: the innermost scroll there with more content
-    # than shows scrolls, even at the end it is turned toward, and no other.
-    # The node that lands under the pointer is hovered.
-    pub fn wheel(self: @&Ui<M, G>, x: f32, y: f32, notches: i64)
-        let slot: i64 = match self.scroll_at(Point { x: x, y: y })
-            Some(s) => s
-            None => return
+    # the end when positive. The innermost node there that takes it does, and
+    # no other: one with an `on_wheel`, whose message is returned, or a scroll
+    # with more content than shows, which scrolls, even at the end it is
+    # turned toward. The node a scroll brings under the pointer is hovered.
+    pub fn wheel(self: @&Ui<M, G>, x: f32, y: f32, notches: i64) -> Option<M>
+        let at: Point = Point { x: x, y: y }
+        let i: i64 = self.wheel_target(at)?
+        match self.elements[i].wheel
+            Some(handler) =>
+                let point: Point = self.shown[i].rect.local(at)
+                return Some(handler(WheelAt { point: point, notches: notches }))
+            None => pass
+        let slot: i64 = self.scrolls.slot(i)?
         self.scrolls.turn(slot, notches, self.theme.line_height(TypeRole.Body))
         self.settle_places()
         self.hovered = self.hoverable(x, y)
         self.repaint()
+        None
 
-    # The slot of the innermost scroll showing at `p` that has more content
-    # than shows, or None.
-    fn scroll_at(self: @Ui<M, G>, p: Point) -> Option<i64>
+    # The innermost node showing at `p` that takes the wheel: one with an
+    # `on_wheel`, or a scroll with more content than shows.
+    fn wheel_target(self: @Ui<M, G>, p: Point) -> Option<i64>
         var i: i64 = self.elements.len()
         while i > 0
             i -= 1
             if not self.shown[i].covers(p)
                 continue
+            if self.elements[i].wheel.is_some()
+                return Some(i)
             let slot: i64 = match self.scrolls.slot(i)
                 Some(s) => s
                 None => continue
             if self.scrolls.range(slot).most > 0.0
-                return Some(slot)
+                return Some(i)
         None
 
     # The pointer left the surface: nothing is hovered. A held press stays.
@@ -540,8 +615,8 @@ impl<M, G: GlyphSource> Ui<M, G>
         self.hovered = over
         self.repaint()
 
-    # The top-most node at (`x`, `y`) that a click or a press sends from,
-    # or None.
+    # The top-most node at (`x`, `y`) that a click, a press, a double-click or
+    # a drag sends from, or None.
     pub fn hit_test(self: @Ui<M, G>, x: f32, y: f32) -> Option<UiNode>
         let i: i64 = self.hit(x, y)?
         Some(UiNode { index: i })
@@ -711,6 +786,13 @@ impl<M, G: GlyphSource> Ui<M, G>
         for i in 0..self.elements.len()
             let el: @Element<M> = @self.elements[i]
             if el.role == role and el.name.as_view().eq(name)
+                return Some(UiNode { index: i })
+        None
+
+    # The first node, in tree order, with accessible name `name`.
+    pub fn find_named(self: @Ui<M, G>, name: StrView) -> Option<UiNode>
+        for i in 0..self.elements.len()
+            if self.elements[i].name.as_view().eq(name)
                 return Some(UiNode { index: i })
         None
 
@@ -970,6 +1052,9 @@ impl<M, G: GlyphSource> Ui<M, G>
             rounded: rounded,
             click: click,
             press: press,
+            double_click: n.on_double_click,
+            drag: n.on_drag,
+            wheel: n.on_wheel,
             on_key: on_key,
             edit: edit,
             outside: outside,
@@ -1136,7 +1221,7 @@ impl<M, G: GlyphSource> Ui<M, G>
         while i > 0
             i -= 1
             let el: @Element<M> = @self.elements[i]
-            if el.click.is_none() and el.press.is_none()
+            if not el.takes_pointer()
                 continue
             if self.shown[i].covers(Point { x: x, y: y })
                 return Some(i)
