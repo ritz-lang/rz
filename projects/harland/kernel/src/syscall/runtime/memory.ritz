@@ -15,7 +15,8 @@ import mm.pmm {
 import mm.vmm {
     PTE_WRITABLE, PTE_USER, DRV_RING_BASE, DRV_DMA_BASE, DRV_MMIO_BASE,
     DemandError, vmm_map_page, vmm_unmap_page, vmm_virt_to_phys, vmm_nx_flag,
-    vmm_zero_frame, vmm_reserve_demand_page, vmm_leaf_in_use, vmm_is_demand_page, vmm_fault_in
+    vmm_zero_frame, vmm_reserve_demand_pages, vmm_first_in_use, vmm_leaf_in_use,
+    vmm_is_demand_page, vmm_fault_in
 }
 import fs.syscall { fs_process_pid, fs_process_mmap_next, fs_process_set_mmap_next }
 import syscall.errno { Errno }
@@ -96,16 +97,11 @@ fn mmap_cursor_pick(next: u64, num_pages: u64) -> u64
     var addr: u64 = next
     if addr == 0
         addr = USER_MMAP_START
-    var i: u64 = 0
-    while i < num_pages
-        if addr >= USER_MMAP_END or num_pages > (USER_MMAP_END - addr) / PAGE_SIZE
-            return addr
-        if vmm_leaf_in_use(addr + i * PAGE_SIZE)
-            addr = addr + (i + 1) * PAGE_SIZE
-            i = 0
-        else
-            i = i + 1
-    return addr
+    while addr < USER_MMAP_END and num_pages <= (USER_MMAP_END - addr) / PAGE_SIZE
+        match vmm_first_in_use(addr, num_pages)
+            Some(i) => addr = addr + (i + 1) * PAGE_SIZE
+            None => return addr
+    addr
 
 # ============================================================================
 # User Stack Allocation Helper
@@ -179,12 +175,7 @@ fn mmap_hint_taken(addr: u64, num_pages: u64) -> bool
         return false
     if num_pages > (USER_MMAP_END - addr) / PAGE_SIZE
         return false
-    var i: u64 = 0
-    while i < num_pages
-        if vmm_leaf_in_use(addr + i * PAGE_SIZE)
-            return true
-        i = i + 1
-    return false
+    vmm_first_in_use(addr, num_pages).is_some()
 
 # `num_pages` free pages in this process's mmap region. The cursor stays
 # where it is: the caller moves it after the pages are mapped, and leaves
@@ -314,18 +305,13 @@ fn sys_mmap_impl(addr_hint: u64, length: u64, prot: u64, flags: u64) -> i64
 
     # Reserve each page; its frame comes on first touch. Only a page table
     # can run out here.
-    var i: u64 = 0
-    while i < num_pages
-        let page_virt: u64 = map_addr + (i * PAGE_SIZE)
-        match vmm_reserve_demand_page(page_virt, pte_flags)
-            Ok(_) => pass
-            Err(_) =>
-                klog("[mmap] ERROR: no page table for 0x")
-                klog_hex(page_virt)
-                klog("\n")
-                unmap_user_pages(map_addr, i)
-                return Errno.NoMem as i64
-        i = i + 1
+    let reserved: u64 = vmm_reserve_demand_pages(map_addr, num_pages, pte_flags)
+    if reserved < num_pages
+        klog("[mmap] ERROR: no page table for 0x")
+        klog_hex(map_addr + reserved * PAGE_SIZE)
+        klog("\n")
+        unmap_user_pages(map_addr, reserved)
+        return Errno.NoMem as i64
 
     if kernel_chose
         fs_process_set_mmap_next(map_addr + num_pages * PAGE_SIZE)

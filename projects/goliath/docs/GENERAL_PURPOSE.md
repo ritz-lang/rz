@@ -33,8 +33,10 @@ Only the `/var` and `/home` subtrees are written to the storage device, as
 two top-level directories of one Goliath 2 pool (`fs/g2.ritz`,
 `fs/layout.ritz`, `fs/route.ritz`).
 
-A file blob is the SHA-256 of its bytes. A directory blob is a draft, named
-by a counter until `namespace_seal` names it by content (`blob_store.ritz`).
+A file blob is the SHA-256 of its bytes, except in the runtime tree, which no
+image carries: its files are drafts (`namespace_write_draft`), so a write
+hashes nothing. A directory blob is a draft too, named by a counter until
+`namespace_seal` names it by content (`blob_store.ritz`).
 A blob lives in `MemoryBlobStore` while
 anything holds it. Reclamation is by reference count, not mark and sweep: a
 blob's count is the entries in live directory blobs that name it, plus one

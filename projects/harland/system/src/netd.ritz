@@ -262,6 +262,11 @@ struct EarlyAttach
 # App exchanges that arrived in the wait that brought the address page.
 var g_early: [8]EarlyAttach
 var g_early_count: i64 = 0
+# A successor's /sys/net requests from before it serves: the prefix comes
+# with the device. One reader waits on each.
+const EARLY_SYS_MAX: i64 = 8
+var g_early_sys: [EARLY_SYS_MAX]u64
+var g_early_sys_count: i64 = 0
 # The first received frame's DMA was logged (once per boot).
 var g_dma_logged: bool = false
 
@@ -840,6 +845,16 @@ fn seat_attach(h: u64, pid: u32)
             g_addr_va = va
         Err(_) => cap_revoke(h)
 
+# An inbox record that comes to a successor before it serves: an ATTACH, or
+# a /sys/net request kept for serve_early_sys. A request past EARLY_SYS_MAX
+# goes unanswered, and its reader gets Io.
+fn successor_note(ev: @WaitEvent)
+    if (ev.bits & EVENT_ATTACH) != 0
+        seat_attach(ev.handle, ev.grant)
+    else if (ev.bits & EVENT_SYS) != 0 and g_early_sys_count < EARLY_SYS_MAX
+        g_early_sys[g_early_sys_count] = ev.handle
+        g_early_sys_count += 1
+
 # The seat's frame object retired (the kernel seat let go without a
 # handoff): stop using it.
 fn seat_detach()
@@ -1032,6 +1047,11 @@ fn serve_sys<N: Queue + NicControl>(svc: @&NetSvc<N, NetdClock, ShmWake>, h: u64
     match shm_map(h)
         Ok(va) => svc.sys_serve(va)
         Err(_) => pass
+
+fn serve_early_sys<N: Queue + NicControl>(svc: @&NetSvc<N, NetdClock, ShmWake>)
+    for i in 0..g_early_sys_count
+        serve_sys(svc, g_early_sys[i])
+    g_early_sys_count = 0
 
 # "[netd] configured a.b.c.d" when the bound address changes, once each.
 # 0 for none: 0.0.0.0 is never a lease's address.
@@ -1456,9 +1476,7 @@ fn adopt_ask(link: @&ControlLink) -> Option<AdoptAsk>
             Some(a) => return Some(a)
             None => pass
         match wait_control(link.handle)
-            Some(ev) =>
-                if (ev.bits & EVENT_ATTACH) != 0
-                    seat_attach(ev.handle, ev.grant)
+            Some(ev) => successor_note(@ev)
             None => pass
     None
 
@@ -1496,6 +1514,7 @@ fn adopt(link: @ControlLink, ask: AdoptAsk, laps: @&Laps) -> Result<Adopted, Ado
     for i in 0..g_early_count
         attach(svc, g_early[i].handle, g_early[i].pid)
     g_early_count = 0
+    serve_early_sys(svc)
     laps.lap()
     let link_now: NetInfo = svc.nic.link()
     svc.republish(link_now)
@@ -1548,8 +1567,7 @@ fn take_address_page() -> Result<(), AdoptError>
         match wait_once(0, DEVICE_WAIT_MS, none[0..0])
             Ok(events) =>
                 for i in 0..events.len
-                    if (events[i].bits & EVENT_ATTACH) != 0
-                        seat_attach(events[i].handle, events[i].grant)
+                    successor_note(@events[i])
             Err(_) => pass
         if g_addr != 0
             g_tsc_per_ms = g_service.tsc_hz / 1000

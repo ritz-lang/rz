@@ -9,7 +9,8 @@
 #     CAP_TYPE_SERVICE handle; the handle, held by the service, is the token
 #     the kernel checks before every forward. The prefix must be under /sys
 #     and must not overlap the kernel's own names or another mount. The
-#     registration is dropped when its owner exits (sysfs_service_exited).
+#     registration is dropped when its owner exits (sysfs_service_exited),
+#     and moves with the device in a live swap (MountMove).
 #
 #   * A forwarded read is a one-page request (sys_abi.sys): the kernel makes
 #     a ShmObject, grants the service a read-write handle, maps it, writes
@@ -63,6 +64,7 @@ struct Mount
     _pad: [3]u8
     owner: u32
     object_id: u64          # the CAP_TYPE_SERVICE handle's object id
+    handle: CapHandle       # the owner's CAP_TYPE_SERVICE handle
     prefix_len: i64
     prefix: [64]u8          # PREFIX_MAX
 
@@ -153,7 +155,8 @@ fn packed(h: CapHandle) -> u64
 
 # Register `prefix` for process `pid` (above). The CAP_TYPE_SERVICE handle
 # is inserted into the caller's table and returned packed; False paths leave
-# nothing registered. Errno:
+# nothing registered. A prefix the caller already owns, by registering it or
+# from a MountMove, answers the handle it has. Errno:
 #   Inval  the prefix is not under /sys, is "/sys" itself, ends in '/',
 #          or is longer than PREFIX_MAX
 #   Perm   the caller has no capability table
@@ -174,6 +177,9 @@ pub fn sysfs_register(pid: u32, prefix: StrView) -> Result<u64, Errno>
     if table == 0 as *CapTable
         return Err(Errno.Perm)
     let prefixes: [4]StrView = mount_prefixes()
+    for i in 0..MOUNT_MAX
+        if owned_by(i, pid) and prefix.eq(prefixes[i])
+            return Ok(packed(mounts[i].handle))
     if mount_taken(prefix, @prefixes)
         return Err(Errno.Exist)
     var slot: i32 = -1
@@ -190,6 +196,7 @@ pub fn sysfs_register(pid: u32, prefix: StrView) -> Result<u64, Errno>
     mounts[slot].in_use = true
     mounts[slot].owner = pid
     mounts[slot].object_id = id
+    mounts[slot].handle = h
     mounts[slot].prefix_len = prefix.len
     for k in 0..prefix.len
         mounts[slot].prefix[k] = prefix.get(k)
@@ -200,8 +207,68 @@ pub fn sysfs_register(pid: u32, prefix: StrView) -> Result<u64, Errno>
 # restarted service registers the same prefix.
 pub fn sysfs_service_exited(pid: u32)
     for i in 0..MOUNT_MAX
-        if mounts[i].in_use and mounts[i].owner == pid
+        if owned_by(i, pid)
             mounts[i].in_use = false
+
+fn owned_by(i: i32, pid: u32) -> bool
+    mounts[i].in_use and mounts[i].owner == pid
+
+# ============================================================================
+# The handover (docs/NETD_LIVE_SWAP.md section 3)
+# ============================================================================
+
+# The mounts a live swap moves from a frozen service to its successor, in
+# the two steps ExchangeMove takes (syscall/runtime/net.ritz): stage gives
+# the successor a handle for each, and commit, once the device has moved,
+# makes it their owner.
+pub struct MountMove
+    from: u32
+    to: u32
+    count: i32
+    slots: [4]i32           # MOUNT_MAX
+    handles: [4]CapHandle   # MOUNT_MAX: the successor's, by slot in `slots`
+
+# Why a handover's mounts could not be staged: nothing was granted.
+pub enum MountStageError
+    NoRoom                  # the successor's table is full
+
+impl MountMove
+    # A handle in `to`'s table for every prefix `from` owns. The registry is
+    # unchanged: `from` still serves them.
+    pub fn stage(from: u32, to: u32) -> Result<MountMove, MountStageError>
+        var m: MountMove
+        m.from = from
+        m.to = to
+        m.count = 0
+        let table: *CapTable = cap_table_get(to)
+        if table == null
+            return Err(MountStageError.NoRoom)
+        for i in 0..MOUNT_MAX
+            if owned_by(i, from)
+                let id: u64 = mounts[i].object_id
+                let h: CapHandle = cap_table_insert(table, CAP_TYPE_SERVICE, CAP_RIGHT_READ, id)
+                if h.index == 0xFFFFFFFF
+                    m.unstage()
+                    return Err(MountStageError.NoRoom)
+                m.slots[m.count] = i
+                m.handles[m.count] = h
+                m.count = m.count + 1
+        Ok(m)
+
+    # Undo stage: the successor's handles go.
+    pub fn unstage(self: @MountMove)
+        for k in 0..self.count
+            cap_revoke(cap_table_get(self.to), self.handles[k])
+
+    # The successor owns each staged prefix, and the old owner's handle goes,
+    # so a read still waiting on the old owner is sent again (forward).
+    pub fn commit(self: @MountMove)
+        for k in 0..self.count
+            let i: i32 = self.slots[k]
+            let old: CapHandle = mounts[i].handle
+            mounts[i].owner = self.to
+            mounts[i].handle = self.handles[k]
+            cap_revoke(cap_table_get(self.from), old)
 
 # ============================================================================
 # A forwarded request
@@ -233,14 +300,24 @@ fn status_errno(status: i32) -> Errno
         Some(e) => e
         None => Errno.Io
 
-# Send `path`/`op` to the service owning `path` and wait for its reply. On
-# every failure the page is already released; on success the caller must
-# release(f) after copying the reply.
+# Send `path`/`op` to the service owning `path` and wait for its reply. A
+# request the owner left unanswered when its mount moved goes to the new
+# owner. On every failure the page is already released; on success the
+# caller must release(f) after copying the reply.
 fn forward(reader: u64, path: StrView, op: u32) -> Result<Forward, Errno>
-    let idx: i64 = match mount_for(path)
-        Some(i) => i
-        None => return Err(Errno.NoEnt)
-    let reg: Mount = mounts[idx]
+    loop
+        let idx: i64 = match mount_for(path)
+            Some(i) => i
+            None => return Err(Errno.NoEnt)
+        let asked: u32 = mounts[idx].owner
+        match ask(mounts[idx], path, op)
+            Ok(f) => return Ok(f)
+            Err(e) =>
+                if mounts[idx].owner == asked
+                    return Err(e)
+
+# One request to the owner of the mount `reg`, as forward.
+fn ask(reg: Mount, path: StrView, op: u32) -> Result<Forward, Errno>
     let service: u32 = reg.owner
     # The registration's capability is the authority: a dead owner (or a
     # revoked registration) serves nothing.
