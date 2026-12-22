@@ -3035,6 +3035,71 @@ let half = (a ^ z) / 2     # 9223372036854775804
 let third = (~s) / 3       # 82
 ```
 
+#### Comparison chains
+
+`a < b < c` means `a < b and b < c` with `b` evaluated once. A chain is two or
+more comparisons that all run one way: every operator is `<` or `<=`, or every
+one is `>` or `>=`. Strict and non-strict mix.
+
+```ritz
+fn in_half_open(lo: i64, x: i64, hi: i64) -> bool
+    lo <= x < hi
+
+fn in_closed(lo: i64, x: i64, hi: i64) -> bool
+    hi >= x >= lo
+
+fn ascending(a: i64, b: i64, c: i64, d: i64) -> bool
+    a < b <= c < d
+```
+
+- Each operand is evaluated at most once, left to right, and evaluation stops at
+  the first false link, as `and`'s does: in `a() < b() < c()`, `b` runs once, and
+  `c` runs only when `a() < b()`.
+- Each adjacent pair is an ordinary comparison with its own types: in
+  `100 < small < wide`, with `small: u8` and `wide: u64`, the first link compares
+  `u8`s and the second `u64`s.
+- A chain binds as one comparison does: looser than the shifts and arithmetic,
+  tighter than the bitwise operators, `and` and `or`. `lo <= x + 1 < hi and ok`
+  is `(lo <= (x + 1) < hi) and ok`.
+
+All six comparison operators sit at that one level, so a run that mixes
+directions, or holds `==` or `!=`, is an error at the first operator that breaks
+the chain:
+
+```ritz body expect-error="a comparison chain runs one way, all `<` / `<=` or all `>` / `>=`: write `and` between the comparisons"
+let a = 1
+let b = 3
+let c = 2
+let peak = a < b > c
+```
+
+```ritz body expect-error="a comparison chain runs one way, all `<` / `<=` or all `>` / `>=`: write `and` between the comparisons"
+let a = 1
+let b = 1
+let c = 1
+let same = a == b == c
+```
+
+Parentheses end a chain: `(a < b) == (c < d)` compares two `bool`s.
+
+In an `async fn`, when a later operand awaits, the ones before it are kept in the
+fn's future until it is ready. So each needs a type an untyped `let` in an
+`async fn` could infer (§16.2); bind it to a typed `let` first when it has none:
+
+```ritz expect-error="cannot infer the type of the comparison chain's operand, which `below`'s future holds across an `await`: bind it to a typed `let` first"
+struct Meter
+    level: i64
+
+async fn limit() -> i64
+    10
+
+async fn below(m: Meter) -> bool
+    0 < m.level < await limit()
+
+fn main() -> i32
+    if await below(Meter { level: 5 }) then 0 else 1
+```
+
 #### NaN
 
 Float comparisons follow IEEE 754, as C's do. A NaN is unordered: `==`, `<`,

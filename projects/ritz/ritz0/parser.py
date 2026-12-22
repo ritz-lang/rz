@@ -208,6 +208,24 @@ def _defer_escape(node, in_loop: bool) -> Optional[str]:
     return None
 
 
+_COMPARISONS = (TokenType.EQEQ, TokenType.NEQ, TokenType.LT, TokenType.GT,
+                TokenType.LEQ, TokenType.GEQ)
+# The operators one comparison chain may mix.
+_CHAIN_WAYS = (("<", "<="), (">", ">="))
+# ritz1 prints the same words (comparison_chain.ritz).
+COMPARISON_CHAIN_REFUSED = ("a comparison chain runs one way, all `<` / `<=` or all `>` / `>=`: "
+                            "write `and` between the comparisons")
+
+
+def _comparison_chain(links: List[rast.BinOp]) -> rast.BinOp:
+    """`links` joined by `and`, nested to the right, so each link's operands
+    are computed where every later link can read them."""
+    chain = links[-1]
+    for link in reversed(links[:-1]):
+        chain = rast.BinOp(link.span, 'and', link, chain)
+    return chain
+
+
 # LARB R52: the old union type and type-name pattern.
 UNION_TYPE_REFUSED = ("`A | B` isn't a type: declare an enum with a payload "
                       "per kind (LANGUAGE_SPEC §3.8)")
@@ -1253,8 +1271,9 @@ class Parser:
         TokenType.PIPE: 3,       # |
         TokenType.CARET: 4,      # ^
         TokenType.AMP: 5,        # &
-        TokenType.EQEQ: 6,       # ==
-        TokenType.NEQ: 6,        # !=
+        # One level, so a chain's links meet in one loop (_comparison_link).
+        TokenType.EQEQ: 7,       # ==
+        TokenType.NEQ: 7,        # !=
         TokenType.LT: 7,         # <
         TokenType.GT: 7,         # >
         TokenType.LEQ: 7,        # <=
@@ -1300,6 +1319,8 @@ class Parser:
         if isinstance(left, (rast.If, rast.Match)) and not grouped:
             return left
 
+        # The comparisons `left` is made of, when it ends in one.
+        links: List[rast.BinOp] = []
         while True:
             # A block operand (`5 + if c` … `else` … `2`, `-match x` …) ends
             # in a DEDENT with no NEWLINE after it, so the next line's first
@@ -1333,6 +1354,9 @@ class Parser:
             elif op_tok.type == TokenType.DOTDOTEQ:
                 right = self.parse_expr(prec)
                 left = rast.Range(left.span, left, right, True)  # inclusive=True
+            elif op_tok.type in _COMPARISONS:
+                links.append(self._comparison_link(links, left, op_tok, self.parse_expr(prec)))
+                left = _comparison_chain(links)
             else:
                 right = self.parse_expr(prec)
                 wrap_op = _WRAPPING_OPS.get(op_tok.type)
@@ -1342,6 +1366,21 @@ class Parser:
                     left = rast.BinOp(left.span, op_tok.value, left, right)
 
         return left
+
+    def _comparison_link(self, links: List[rast.BinOp], left: rast.Expr,
+                         op_tok: Token, right: rast.Expr) -> rast.BinOp:
+        """`left op right`, or the next link of the chain `links`, which
+        compares the last link's right operand (LANGUAGE_SPEC §7.2)."""
+        if not links:
+            return rast.BinOp(left.span, op_tok.value, left, right)
+        shared = links[-1].right
+        # `b.conv<i32>(3)` reads as a run too.  A type is no value, so it is
+        # refused later: where `conv<T>` is declared, or as an unknown `i32`.
+        type_argument = isinstance(shared, rast.Ident) and shared.name in index_rules.SCALARS
+        one_way = any(links[0].op in way and op_tok.value in way for way in _CHAIN_WAYS)
+        if not one_way and not type_argument:
+            raise ParseError(COMPARISON_CHAIN_REFUSED, op_tok.span)
+        return rast.BinOp(shared.span, op_tok.value, shared, right, shares_left=True)
 
     def _check_unmatched_indent(self, up_to_line: int | None) -> None:
         """Raise the lexer's deferred unindent error, if any is left.

@@ -148,6 +148,17 @@ def _literal_operand(expr: rast.Expr) -> bool:
     return _untyped_int_literal(expr) or fold_literal_i64(expr) is not None
 
 
+def _literal_only(expr: rast.Expr) -> bool:
+    """Whether `expr` is built from literals alone: it has no effects, and
+    beside each neighbour it takes that neighbour's type."""
+    expr = _ungroup(expr)
+    if isinstance(expr, rast.UnaryOp):
+        return expr.op in ('-', '~') and _literal_only(expr.operand)
+    if isinstance(expr, rast.BinOp):
+        return expr.op not in _BOOL_BINOPS and _literal_only(expr.left) and _literal_only(expr.right)
+    return isinstance(expr, (rast.IntLit, rast.CharLit, rast.FloatLit))
+
+
 def poll_source_refusal(called: str, name: str) -> str:
     """The words for `await called(..)` of a sync fn or method `name` that is no
     poll source (AGAST #4558, #4604); ritz1's al_not_source says the same."""
@@ -494,7 +505,8 @@ class AsyncAnalyzer:
             self.await_index += 1
 
         elif isinstance(expr, rast.BinOp):
-            self._analyze_expr(expr.left)
+            if not expr.shares_left:
+                self._analyze_expr(expr.left)
             self._analyze_expr(expr.right)
         elif isinstance(expr, rast.UnaryOp):
             self._analyze_expr(expr.operand)
@@ -696,8 +708,11 @@ class PollAbi:
 
 def _child_nodes(node):
     """`node`'s direct children, in field (evaluation) order: expressions,
-    statements and blocks, not types or patterns."""
+    statements and blocks, not types or patterns.  An operand a comparison
+    chain shares is the earlier link's child alone."""
     for f in fields(node):
+        if f.name == 'left' and isinstance(node, rast.BinOp) and node.shares_left:
+            continue
         val = getattr(node, f.name)
         items = val if isinstance(val, (list, tuple)) else (val,)
         for item in items:
@@ -913,6 +928,9 @@ class SimpleBodyTransformer:
         self.abi = abi
         self.unit = unit
         self.await_results = await_results if await_results is not None else {}
+        # The links of a chain that start a state: the operand they share is
+        # read from its field, by id.
+        self.split_links: Set[int] = set()
         # A name read through another field: an awaiting `for`'s var.
         self.renames: Dict[str, str] = {}
 
@@ -991,6 +1009,10 @@ class SimpleBodyTransformer:
                 setattr(new, f.name, [(k, self.rewrite(v)) for k, v in val])
             else:
                 setattr(new, f.name, self.rewrite(val))
+        if id(node) in self.split_links:
+            new.shares_left = False
+        else:
+            rast.relink_chain(new)
         return new
 
     def result(self, span) -> Optional[rast.Field]:
@@ -1050,6 +1072,7 @@ class _CfgBuilder:
         self.cur: Optional[int] = None
         self.n_awaits = 0
         self.n_shorts = 0
+        self.n_chains = 0
         self.n_ifs = 0
         self.n_fors = 0
         self.n_matches = 0
@@ -1482,9 +1505,6 @@ class _CfgBuilder:
             if under is None and _has_await(node.right):
                 self._short_circuit(node)
                 return
-            self._hoist(node.left, under)
-            self._hoist(node.right, under)
-            return
         if isinstance(node, rast.Block):
             under = under or "a block inside an expression"
         for child in _child_nodes(node):
@@ -1499,6 +1519,9 @@ class _CfgBuilder:
           R: __short_K = r                         # r's awaits in states
           J: ... the expression reads __short_K"""
         self._hoist(node.left, None)
+        link = rast.next_chain_link(node)
+        if link is not None:
+            self._split_chain(node.left, link)
         tmp = self._add_field(f"__short_{self.n_shorts}", self.gen._make_named_type('bool'))
         self.n_shorts += 1
         self.emit(rast.AssignStmt(span=node.span, target=self.rw.self_field(tmp, node.span),
@@ -1516,7 +1539,34 @@ class _CfgBuilder:
         self.cur = join
         self.rw.await_results[id(node)] = tmp
 
-    def _if_type(self, node: rast.If) -> Optional[rast.Type]:
+    def _split_chain(self, first: rast.BinOp, link: rast.BinOp):
+        """`link` runs in a later state than `first`, so the operand they
+        share is kept in a field.  `first`'s other operand is too: it runs
+        before the shared one.  ritz1's al_split_chain."""
+        self.rw.split_links.add(id(link))
+        for operand in (first.left, first.right):
+            self._keep_operand(operand)
+        kept = self.rw.await_results.get(id(first.right))
+        if kept is not None:
+            self.rw.await_results[id(link.left)] = kept
+
+    def _keep_operand(self, operand: rast.Expr):
+        """`__chain_K = operand`, which every later read of it reads."""
+        if _literal_only(operand) or id(operand) in self.rw.await_results:
+            return
+        ty = self._value_type(operand)
+        if ty is None:
+            raise AsyncLoweringError(
+                f"cannot infer the type of the comparison chain's operand, which "
+                f"`{self.gen.fn_def.name}`'s future holds across an `await`: bind it to a typed "
+                f"`let` first", operand.span)
+        tmp = self._add_field(f"__chain_{self.n_chains}", ty)
+        self.n_chains += 1
+        self.emit(rast.AssignStmt(span=operand.span, target=self.rw.self_field(tmp, operand.span),
+                                  value=self.rw.rewrite(operand)))
+        self.rw.await_results[id(operand)] = tmp
+
+    def _value_type(self, node: rast.Expr) -> Optional[rast.Type]:
         typer = _IfTyper(self.gen.fn_sigs)
         typer.current_locals = dict(self.gen.analysis.all_locals)
         return typer._infer_type(node)
@@ -1537,7 +1587,7 @@ class _CfgBuilder:
             raise AsyncLoweringError(
                 "`break` / `continue` inside an expression of an async fn's loop that awaits "
                 "is not supported yet (AGAST #4013)", jump.span)
-        ty = self._if_type(node)
+        ty = self._value_type(node)
         if ty is None:
             raise AsyncLoweringError(
                 f"cannot infer the type of the `if`'s value, which `{self.gen.fn_def.name}`'s future holds "
@@ -1931,6 +1981,7 @@ def lower_try_ops(fn_def: rast.FnDef) -> rast.FnDef:
         for f in fields(node):
             setattr(new, f.name, walk(getattr(node, f.name)))
         # Children first: `f(g()?)?`'s inner `?` is inside the outer's operand.
+        rast.relink_chain(new)
         return lowered(new) if isinstance(new, rast.TryOp) else new
 
     out = copy.copy(fn_def)

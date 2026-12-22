@@ -65,6 +65,7 @@ import ast
 import diag
 import async_ast       # its node builders and names (al_expr, al_decl, al_fn)
 import async_try       # `?` in an async fn, as a match
+import comparison_chain   # next_chain_link
 import compile_arena
 
 # ---------------------------------------------------------------------------
@@ -223,6 +224,7 @@ struct AlFn
     cur: *AlBlock       # the open state; null after a jump
     nawaits: i32        # awaits lowered so far
     nshorts: i32        # `&&` / `||` with an awaiting right operand, so far
+    nchains: i32        # comparison chain operands kept in a field so far
     nifs: i32           # awaiting `if` operands lowered so far
     extra: *AlLocal     # the fields it adds, in order
     renames: *AlRename  # innermost first
@@ -245,6 +247,7 @@ fn al_fn_init(a: *AlFn, f: *FnDef, sync: i32)
     a.cur = null
     a.nawaits = 0
     a.nshorts = 0
+    a.nchains = 0
     a.nifs = 0
     a.extra = null
     a.renames = null
@@ -694,7 +697,8 @@ fn al_an_expr(a: *AlFn, e: *Expr)
                 al_check_source(a, e)
             a.npoints += 1
         ExprKind.Binary | ExprKind.Range | ExprKind.Index =>
-            al_an_expr(a, e.left)
+            if not e.shares_left
+                al_an_expr(a, e.left)
             al_an_expr(a, e.right)
         ExprKind.Unary =>
             al_an_expr(a, e.operand)
@@ -902,54 +906,58 @@ fn al_is_lent(a: *AlFn, name_sv: StrView) -> bool
 fn al_rw_expr(a: *AlFn, e: *Expr) -> *Expr
     if e == null
         return null
+    let p: *AlPoint = al_point_of(a, e)
+    if p != null
+        # A state already drove it (an await, a short-circuit whose right
+        # operand awaits, an awaiting `if` operand, or an operand of a chain
+        # over two states): its value is stored.
+        let m: *Expr = al_self_field(p.result, e.span)
+        m.next = e.next
+        return m
     let k: ExprKind = e.kind
-    if k == ExprKind.Ident
-        let r: *AlRename = al_rename_of(a, e.ident)
-        if r != null and r.field.ptr == null
+    match k
+        ExprKind.Ident =>
+            let r: *AlRename = al_rename_of(a, e.ident)
+            if r != null and r.field.ptr == null
+                return e
+            if r != null
+                let m: *Expr = al_self_field(r.field, e.span)
+                m.next = e.next
+                return m
+            if al_is_field(a, e.ident)
+                let m: *Expr = al_field_place(a, e.ident, e.span)
+                m.next = e.next
+                return m
             return e
-        if r != null
-            let m: *Expr = al_self_field(r.field, e.span)
-            m.next = e.next
-            return m
-        if al_is_field(a, e.ident)
-            let m: *Expr = al_field_place(a, e.ident, e.span)
-            m.next = e.next
-            return m
-        return e
-    if k == ExprKind.Await or k == ExprKind.If or (k == ExprKind.Binary and (e.op == OpKind.And or e.op == OpKind.Or))
-        let p: *AlPoint = al_point_of(a, e)
-        if p != null
-            # A state already drove it (an await, a short-circuit whose right
-            # operand awaits, or an awaiting `if` operand): its value is stored.
-            let m: *Expr = al_self_field(p.result, e.span)
-            m.next = e.next
-            return m
-    if k == ExprKind.Await
-        var op: *Expr = al_rw_expr(a, e.operand)
-        let g: *AlAsync = al_call_of_async(op)
-        if g != null
-            let h: *FnDef = al_await_helper(g, e.span)
-            op.func_name = h.name
+        ExprKind.Await =>
+            var op: *Expr = al_rw_expr(a, e.operand)
+            let g: *AlAsync = al_call_of_async(op)
+            if g != null
+                let h: *FnDef = al_await_helper(g, e.span)
+                op.func_name = h.name
+                op.next = e.next
+                return op
+            # `await p`, p a held future: drive it in place, then read its result.
+            let h: *AlAsync = al_held_async(a, op)
+            if h != null
+                let hf: *FnDef = al_held_helper(h, e.span)
+                let call: *Expr = al_call(hf.name, al_addr_of(op.ident, e.span), e.span)
+                call.func_name.len = hf.name.len
+                call.next = e.next
+                return call
+            # Anything else is a poll source, which only an async fn can await:
+            # it may be Pending, and nothing here can suspend.
+            var m: String = string_new()
+            m.push_str("`await` of a poll source outside an async fn: a poll source can only be awaited in an async fn, which can suspend while it is Pending")
+            al_refuse(a, @&m, e.span)
             op.next = e.next
             return op
-        # `await p`, p a held future: drive it in place, then read its result.
-        let h: *AlAsync = al_held_async(a, op)
-        if h != null
-            let hf: *FnDef = al_held_helper(h, e.span)
-            let call: *Expr = al_call(hf.name, al_addr_of(op.ident, e.span), e.span)
-            call.func_name.len = hf.name.len
-            call.next = e.next
-            return call
-        # Anything else is a poll source, which only an async fn can await:
-        # it may be Pending, and nothing here can suspend.
-        var m: String = string_new()
-        m.push_str("`await` of a poll source outside an async fn: a poll source can only be awaited in an async fn, which can suspend while it is Pending")
-        al_refuse(a, @&m, e.span)
-        op.next = e.next
-        return op
-    match k
         ExprKind.Binary | ExprKind.Range | ExprKind.Index =>
-            e.left = al_rw_expr(a, e.left)
+            let link: *Expr = if e.op == OpKind.And then next_chain_link(e) else null
+            if not e.shares_left
+                e.left = al_rw_expr(a, e.left)
+            if link != null
+                link.left = e.left.right
             e.right = al_rw_expr(a, e.right)
         ExprKind.Unary =>
             e.operand = al_rw_expr(a, e.operand)
@@ -1314,7 +1322,8 @@ fn al_await_in(e: *Expr) -> *Expr
     var r: *Expr = null
     match k
         ExprKind.Binary | ExprKind.Range | ExprKind.Index =>
-            r = al_await_in(e.left)
+            if not e.shares_left
+                r = al_await_in(e.left)
             if r == null
                 r = al_await_in(e.right)
         ExprKind.Unary =>
@@ -1924,7 +1933,7 @@ fn al_hoist_arms(a: *AlFn, arm: *MatchArm, under: StrView)
 # `under`: what the await would be inside, which has no state edge for it
 # (empty: nothing).
 fn al_hoist_walk(a: *AlFn, e: *Expr, under: StrView)
-    if e == null
+    if e == null or al_point_of(a, e) != null
         return
     let k: ExprKind = e.kind
     if k == ExprKind.Await
@@ -1979,7 +1988,8 @@ fn al_hoist_walk(a: *AlFn, e: *Expr, under: StrView)
     else
         match k
             ExprKind.Binary | ExprKind.Range | ExprKind.Index =>
-                al_hoist_walk(a, e.left, under)
+                if not e.shares_left
+                    al_hoist_walk(a, e.left, under)
                 al_hoist_walk(a, e.right, under)
             ExprKind.Unary =>
                 al_hoist_walk(a, e.operand, under)
@@ -2013,6 +2023,10 @@ fn al_hoist_walk(a: *AlFn, e: *Expr, under: StrView)
 #   J: ... the expression reads __short_K
 fn al_short_circuit(a: *AlFn, e: *Expr)
     al_hoist_walk(a, e.left, "")
+    if e.op == OpKind.And
+        let link: *Expr = next_chain_link(e)
+        if link != null
+            al_split_chain(a, e.left, link)
     let tmp: StrView = al_numbered("__short_", a.nshorts)
     a.nshorts += 1
     al_set_scalar(al_extra(a, tmp), TypeKind.Bool)
@@ -2033,6 +2047,41 @@ fn al_short_circuit(a: *AlFn, e: *Expr)
     al_goto(a, join, e.span)
     a.cur = join
     al_add_point(a, e, tmp)
+
+# `link` runs in a later state than `first`, so the operand they share is kept
+# in a field.  `first`'s other operand is too: it runs before the shared one.
+# ritz0's _split_chain.
+fn al_split_chain(a: *AlFn, first: *Expr, link: *Expr)
+    link.shares_left = false
+    al_keep_operand(a, first.left)
+    al_keep_operand(a, first.right)
+
+# Is `e` built from literals alone?  It has no effects, and beside each
+# neighbour it takes that neighbour's type.
+fn al_literal_only(e: *Expr) -> bool
+    match e.kind
+        ExprKind.IntLit | ExprKind.CharLit | ExprKind.FloatLit => true
+        ExprKind.Unary => (e.op == OpKind.Neg or e.op == OpKind.BitNot) and al_literal_only(e.operand)
+        ExprKind.Binary => not op_is_cmp_or_logic(e.op) and al_literal_only(e.left) and al_literal_only(e.right)
+        _ => false
+
+# `__chain_K = operand`, which every later read of it reads.
+fn al_keep_operand(a: *AlFn, operand: *Expr)
+    if al_literal_only(operand) or al_point_of(a, operand) != null
+        return
+    var t: AlLocal
+    if not al_value_type(a, operand, @t)
+        var m: String = string_new()
+        format_into(@&m, "cannot infer the type of the comparison chain's operand, which `{a.f.name}`'s future holds across an `await`: bind it to a typed `let` first")
+        al_refuse(a, @&m, operand.span)
+        return
+    let tmp: StrView = al_numbered("__chain_", a.nchains)
+    a.nchains += 1
+    al_value_type(a, operand, al_extra(a, tmp))
+    let value: *Expr = al_rw_expr(a, operand)
+    value.next = null
+    al_emit(a, al_assign_self(tmp, value, operand.span))
+    al_add_point(a, operand, tmp)
 
 # A value's type into `l`, as al_infer tells it, read also through a value
 # `if` (al_if_type) and the arithmetic over one: an awaiting `if` operand's

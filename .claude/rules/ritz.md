@@ -33,6 +33,7 @@ here, and most of it does not compile. Two habits to drop first:
 | `let mut x` | `var x` (`let` unless it is reassigned) | §4.2 |
 | `Color::Red`, `Type::new()`, `io::prints` | `Color.Red`, `Type.new()`, bare `prints`: imports share one flat namespace, there is no `module.item` | §10.2, §15.3 |
 | `&&`, `\|\|`, `!x` | `and`, `or`, `not x` | S-FMT-6 |
+| `x >= lo && x < hi`; `a == b == c` | `lo <= x < hi`, `x` evaluated once. A chain runs one way: all `<` / `<=` or all `>` / `>=`, never `==` or `!=` | §7.2, S-FMT-7 |
 | `if n`, `if p`, `x as bool`, `flag == true` | `if n != 0`, `if p != null`, `if flag`: only a `bool` is a condition | S-BOOL-1 |
 | `{ ... }` blocks, `;`, tabs, `//` | indentation (4 spaces), one statement per line, `#` comments | §2.2 |
 | `\|x\| x + 1` closures | none: a named `fn` passed by name; captured state goes in a struct | §5.6 |

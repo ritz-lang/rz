@@ -99,7 +99,7 @@ name, including the C ctype spelling `is<letters>` (`isdigit`, `isspace`).
 
 ```ritz
 fn is_digit(c: u8) -> bool
-    c >= '0' and c <= '9'
+    '0' <= c <= '9'
 
 fn all_digits(s: StrView) -> bool
     for i in 0..s.len
@@ -1042,9 +1042,21 @@ house style. In ritzlib, ritz1 and examples they outnumbered the symbols
 
 ```ritz
 fn in_window(x: i64, lo: i64, hi: i64, closed: bool) -> bool
-    if x > lo and x < hi
+    if lo < x < hi
         return true
     closed and (x == lo or x == hi)
+```
+
+#### S-FMT-7 A range check is a chain
+
+**Status: ADVISORY**
+
+Write `lo <= x < hi`, not `x >= lo and x < hi`. It reads as the range it tests,
+names `x` once and evaluates it once (LANGUAGE_SPEC §7.2). Put the low end first.
+
+```ritz
+fn is_port(n: i64) -> bool
+    1 <= n <= 65535
 ```
 
 ## 11. Files

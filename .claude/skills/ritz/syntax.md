@@ -156,6 +156,7 @@ pub fn main(args: Span<StrView>) -> i32
 | ``there is no `module.item` access`` | `io.prints(..)` | `prints(..)` |
 | ``if condition must be bool, got an integer: write `x != 0` `` | truthiness | compare explicitly |
 | ``cannot use bool as an integer: write `b as i32` `` | a predicate returning `i32` | return `bool` |
+| ``a comparison chain runs one way, all `<` / `<=` or all `>` / `>=`: write `and` between the comparisons`` | `a == b == c`, `a < b > c` | `a == b and b == c`; a range check is `lo <= x < hi` |
 | `Expected expression, got EQ` at `x %= 3` | no such operator | `x = x % 3` |
 | `Expected expression, got LET` at `if let` | no `if let` | `match` |
 | `a compound assignment goes in a block arm: put it on its own line under the arm` | `0 => n += 1` | `0 =>`, then `n += 1` indented under it |

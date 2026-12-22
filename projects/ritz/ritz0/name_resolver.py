@@ -479,7 +479,8 @@ class NameResolver:
                 self._check_expr(arg, scope)
 
         elif isinstance(expr, rast.BinOp):
-            self._check_expr(expr.left, scope)
+            if not expr.shares_left:
+                self._check_expr(expr.left, scope)
             self._check_expr(expr.right, scope)
 
         elif isinstance(expr, rast.UnaryOp):

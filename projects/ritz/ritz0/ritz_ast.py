@@ -350,11 +350,36 @@ class BinOp(Expr):
     `a +% b` is `BinOp('+', wrapping=True)`, and so for `-%` and `*%` (LARB
     R63, AGAST #3485): every rule for `+` applies to it, and the few that
     differ (a wider slot doesn't widen it; it needs integers) read the flag.
+
+    `a < b < c` is `a < b and b < c` (LANGUAGE_SPEC §7.2), nested to the
+    right. Its second `b` is the first one's node, and that link has
+    `shares_left`: `b`'s value is already computed, so nothing evaluates,
+    moves or awaits it again.
     """
     op: str
     left: Expr
     right: Expr
     wrapping: bool = False
+    shares_left: bool = False
+
+
+def next_chain_link(node: BinOp) -> Optional[BinOp]:
+    """The link after `node.left` when `node` is the `and` of a comparison
+    chain; None for any other operator."""
+    link = node.right
+    if isinstance(link, BinOp) and not link.shares_left:
+        link = link.left
+    if isinstance(link, BinOp) and link.shares_left:
+        return link
+    return None
+
+
+def relink_chain(node: Expr) -> None:
+    """After a pass rebuilt `node`'s operands: a chain's next link names the
+    rebuilt operand it shares."""
+    link = next_chain_link(node) if isinstance(node, BinOp) else None
+    if link is not None:
+        link.left = node.left.right
 
 
 @dataclass
