@@ -55,7 +55,7 @@ The desktop machine has the Venus virtio-gpu (`GPU=venus`, 1920x1080 in a GL win
 
 #### Sizes
 
-Every machine's size is a make variable the environment or the command line overrides: `PRISM_RAM` (2G, `make prism`), `SHELL_RAM` (2G, `make shell`, `run-uefi`, `debug-uefi`), `ISO_RAM` (4G, `run-iso`, `debug`), `STORAGE_SIZE` (512M, the size a storage disk is created at), and the desktop's `DESKTOP_RAM` (4G) and `DESKTOP_STORAGE_SIZE` (20G).
+Every machine's size is a make variable the environment or the command line overrides: `PRISM_RAM` (2G, `make prism`), `SHELL_RAM` (2G, `make shell`, `run-uefi`, `debug-uefi`), `ISO_RAM` (4G, `run-iso`, `debug`), `STORAGE_SIZE` (512M, the size a storage disk is created at), `make shell`'s `SHELL_STORAGE_SIZE` (2G: the dev-box session builds ritzlib and prism on it), and the desktop's `DESKTOP_RAM` (4G) and `DESKTOP_STORAGE_SIZE` (20G).
 
 `STORAGE_SIZE` applies only when the disk is created. Growing an existing disk while the guest is off keeps `/home` and `/var` and their files, and the next boot grows the pool onto the new room; `df` reports the larger pool:
 

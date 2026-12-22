@@ -36,6 +36,10 @@ STORAGE_SIZE ?= 512M
 # file, so `make prism` and its tests never see it.
 DESKTOP_STORAGE ?= $(BUILD_DIR)/desktop-home.qcow2
 DESKTOP_STORAGE_SIZE ?= 20G
+# `make shell`'s storage disk, which the dev-box session (tools/devbox_smoke.sh)
+# copies the monorepo onto and builds ritzlib and prism in: STORAGE_SIZE's
+# 512M fills before the ritzlib archive is written.
+SHELL_STORAGE_SIZE ?= 2G
 DESKTOP_RAM ?= 4G
 
 # The Indium image (docs/DISTRIBUTION.md section 7): one initramfs that
@@ -529,6 +533,7 @@ $(INITRAMFS): $(BUILD_DIR)/initramfs.tar
 		--output $(INITRAMFS)
 
 $(DESKTOP_STORAGE): STORAGE_SIZE = $(DESKTOP_STORAGE_SIZE)
+$(SHELL_STORAGE): STORAGE_SIZE = $(SHELL_STORAGE_SIZE)
 $(sort $(STORAGE) $(SHELL_STORAGE) $(PRISM_STORAGE) $(DESKTOP_STORAGE)):
 	@mkdir -p "$(@D)"
 	qemu-img create -f qcow2 "$@" $(STORAGE_SIZE)
@@ -1101,7 +1106,7 @@ help:
 	@echo "  prism-reset-home - Wipe prism's persistent /home (deletes PRISM_STORAGE); a rebuild never does"
 	@echo "  indium-desktop - prism on the Venus GPU with DESKTOP_RAM (4G) and one sparse DESKTOP_STORAGE_SIZE (20G) disk for /home and /var (DESKTOP_STORAGE)"
 	@echo "  indium-desktop-reset-home - Wipe the desktop's /home and /var (deletes DESKTOP_STORAGE)"
-	@echo "  Sizes: PRISM_RAM, SHELL_RAM, ISO_RAM, STORAGE_SIZE (a new disk's size; README.md \"Sizes\" grows one)"
+	@echo "  Sizes: PRISM_RAM, SHELL_RAM, ISO_RAM, STORAGE_SIZE (a new disk's size; README.md \"Sizes\" grows one), SHELL_STORAGE_SIZE (make shell's, 2G)"
 	@echo "  debug       - Boot with GDB server on :1234 (BIOS; no ring-3 networking)"
 	@echo "  debug-uefi  - Boot with GDB server on :1234 (UEFI, translating IOMMU)"
 	@echo ""

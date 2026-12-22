@@ -642,6 +642,8 @@ Proper malloc/free with size classes (no need to track sizes when freeing).
 | `free_count` | `fn() -> u64` | Blocks `free` has given back to the global heap in this process, a moving `realloc`'s old block included; `free(null)` and other `Allocator`s leave it alone. `malloc_count() - free_count()` is the live block count |
 | `out_of_memory_hook_set` | `fn(hook: fn(i64))` | Call `hook(size)` whenever `malloc` (`realloc` and `calloc` too) is about to return null because the page source refused it; the hook ends the program or returns, and `malloc` then returns null. Not armed while it runs |
 | `out_of_memory_hook_clear` | `fn()` | Remove the hook: a refused `malloc` returns null and calls nothing |
+| `heap_use_hook_set` | `fn(hook: fn())` | Call `hook()` at the start of every `malloc` and `free` of the global heap (`realloc` and `calloc` through those), before the heap is touched; `malloc(0)`, `free(null)` and other `Allocator`s' blocks do not call it. A kernel that gives the heap to one CPU checks the caller here |
+| `heap_use_hook_clear` | `fn()` | Remove the hook: `malloc` and `free` call nothing |
 
 A program whose callers cannot report a null (a `Vec`'s grow, `heap e`)
 names the failure instead, before the null is used:

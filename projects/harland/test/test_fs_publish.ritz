@@ -12,14 +12,25 @@
 # by the namespace: a fork shares the live tree's store, so a fork's write
 # can grow the store a reader is walking. The tests below register the
 # kernel's hook shape with goliath and drive real forks.
+#
+# Every change the live tree's store sees happens with the gate closed:
+# a mkdir's and a write's blob put before their commit and their release
+# after it, a linked file's spread, and the names index a lookup builds.
+# A walk where the tree may not change (an AP's) builds no index at all.
 
 import ritzlib.span { Span, span_from_strview }
+import ritzlib.strview { StrView }
+import ritzlib.memory { Allocator, malloc, free }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
 import goliath.hosted { memory_store_new }
-import goliath.blob_store { MemoryBlobStore }
+import goliath.blob_store { MemoryBlobStore, memory_store_new_in }
+import goliath.blob_id { BlobId }
 import goliath.error { ErrorCode }
 import goliath.namespace {
     Namespace, namespace_new, namespace_fork, namespace_drop, namespace_write,
-    namespace_set_publish, namespace_store
+    namespace_set_publish, namespace_store, namespace_mkdir, namespace_chmod,
+    namespace_link, namespace_stat, namespace_resolve, NsStat
 }
 import fs.publish {
     Publish, LiveGate, publish_admit, publish_begin, publish_end,
@@ -118,11 +129,18 @@ fn gate_begin(ns: *Namespace)
 fn gate_end(ns: *Namespace)
     g_live.end(namespace_store(ns))
 
+# Whether this context may change the live tree: the BSP's answer, or an
+# AP's when a test sets it false.
+var g_may_change: bool = true
+
+fn may_change() -> bool
+    g_may_change
+
 fn gate_setup()
     g_runtime_store = memory_store_new()
     g_scratch_store = memory_store_new()
     g_live = LiveGate.new(@g_runtime_store)
-    namespace_set_publish(gate_begin, gate_end)
+    namespace_set_publish(gate_begin, gate_end, may_change)
 
 [[test]]
 fn test_live_gate_keys_on_the_store() -> i32
@@ -181,4 +199,126 @@ fn test_live_gate_a_reader_holds_the_writer_off() -> i32
     g_live.end(@g_runtime_store)
     assert g_live.enter(), "reopened"
     g_live.leave()
+    0
+
+# ============================================================================
+# Every change to the live store is made with the gate closed
+# ============================================================================
+
+# Blocks the live store took or gave back while its gate was open, and all
+# it took: an AP walking the open tree would see them change under it.
+var g_open_allocs: i64 = 0
+var g_open_frees: i64 = 0
+var g_allocs: i64 = 0
+
+fn gate_closed() -> bool
+    (publish_load_gen(@g_live.gate) & 1) == 1
+
+fn watched_alloc(ctx: *u8, len: i64) -> *u8
+    g_allocs += 1
+    if not gate_closed()
+        g_open_allocs += 1
+    malloc(len)
+
+fn watched_free(ctx: *u8, p: *u8, len: i64) -> i32
+    if not gate_closed()
+        g_open_frees += 1
+    free(p)
+    0
+
+# chmod's mode in the linked-file test: rw for the owner only (0600).
+const OWNER_RW: u32 = 384
+
+fn watch_reset()
+    g_open_allocs = 0
+    g_open_frees = 0
+    g_allocs = 0
+
+# The live tree on a store whose every block is watched.
+fn watched_live() -> Namespace
+    let watched: Allocator = Allocator { ctx: null, alloc: watched_alloc, free: watched_free }
+    g_runtime_store = memory_store_new_in(watched)
+    g_live = LiveGate.new(@g_runtime_store)
+    namespace_set_publish(gate_begin, gate_end, may_change)
+    g_may_change = true
+    namespace_new(@g_runtime_store)
+
+fn put_file(ns: *Namespace, path: StrView, text: StrView) -> bool
+    let data: Span<u8> = span_from_strview(text)
+    namespace_write(ns, path, @data) == ErrorCode.Ok
+
+[[test]]
+fn test_live_gate_a_mkdir_changes_the_store_only_inside_the_gate() -> i32
+    var live: Namespace = watched_live()
+    assert namespace_mkdir(@live, "/d") == ErrorCode.Ok, "the parent"
+    watch_reset()
+    assert namespace_mkdir(@live, "/d/e") == ErrorCode.Ok, "mkdir"
+    assert g_allocs > 0, "the mkdir stored a directory blob"
+    assert g_open_allocs == 0, "none of its blocks was taken with the gate open"
+    assert g_open_frees == 0, "none was given back with the gate open"
+    0
+
+[[test]]
+fn test_live_gate_a_write_changes_the_store_only_inside_the_gate() -> i32
+    var live: Namespace = watched_live()
+    assert put_file(@live, "/f", "first"), "the file"
+    watch_reset()
+    assert put_file(@live, "/f", "second, longer"), "a rewrite"
+    assert g_allocs > 0, "the rewrite stored a blob"
+    assert g_open_allocs == 0, "the new blob was put with the gate closed"
+    assert g_open_frees == 0, "the old one was freed with the gate closed"
+    0
+
+[[test]]
+fn test_live_gate_a_linked_files_change_is_made_inside_the_gate() -> i32
+    var live: Namespace = watched_live()
+    assert put_file(@live, "/a", "shared"), "the file"
+    match namespace_link(@live, "/a", "/b")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the second name"
+    watch_reset()
+    assert namespace_chmod(@live, "/a", OWNER_RW) == ErrorCode.Ok, "chmod through one name"
+    assert put_file(@live, "/b", "rewritten through the other"), "a write through the other"
+    assert g_allocs > 0, "both spread a new tree"
+    assert g_open_allocs == 0, "with the gate closed"
+    assert g_open_frees == 0, "and freed the old one with it closed"
+    0
+
+# /w holding the twelve files /w/f0 .. /w/fb, with no names index kept for
+# it: wide enough that a lookup in it would build one.
+[[test_helper]]
+fn wide_dir(ns: *Namespace) -> BlobId
+    assert namespace_mkdir(ns, "/w") == ErrorCode.Ok
+    let names: [12]StrView = ["/w/f0", "/w/f1", "/w/f2", "/w/f3", "/w/f4", "/w/f5",
+        "/w/f6", "/w/f7", "/w/f8", "/w/f9", "/w/fa", "/w/fb"]
+    for name in names
+        assert put_file(ns, name, "x")
+    var id: BlobId = namespace_resolve(ns, "/w")
+    g_runtime_store.drop_names(@id)
+    id
+
+[[test]]
+fn test_live_gate_a_walk_that_may_not_change_the_tree_builds_no_index() -> i32
+    var live: Namespace = watched_live()
+    var dir: BlobId = wide_dir(@live)
+    g_may_change = false
+    watch_reset()
+    let found: Result<NsStat, ErrorCode> = namespace_stat(@live, "/w/fb")
+    g_may_change = true
+    assert found.is_ok(), "the walk finds the name by scanning"
+    assert g_allocs == 0, "it took no block"
+    assert g_runtime_store.names(@dir).is_none(), "and kept no index"
+    0
+
+[[test]]
+fn test_live_gate_a_walk_that_may_change_the_tree_builds_its_index_inside_the_gate() -> i32
+    var live: Namespace = watched_live()
+    var dir: BlobId = wide_dir(@live)
+    watch_reset()
+    let found: Result<NsStat, ErrorCode> = namespace_stat(@live, "/w/fb")
+    assert found.is_ok(), "the walk finds the name"
+    assert g_runtime_store.names(@dir).is_some(), "and keeps an index of the wide directory"
+    assert g_allocs > 0, "the index took a block"
+    assert g_open_allocs == 0, "with the gate closed"
     0

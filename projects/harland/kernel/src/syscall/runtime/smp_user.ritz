@@ -63,11 +63,15 @@
 #     wall-clock reads before the spawn and after its exit.
 #   [smp-user] fs OK: cpu K lstat forwarded 0, read forwarded 0, close forwarded 0
 #     the stub's MODE_FS. The kernel plants /tmp/smp-fs first (kfs_write,
-#     not a syscall). A process on AP K opens it, Lstats it four times,
-#     Reads it four times and Closes it. Lstat's, Read's and Close's
-#     forwarded counts do not move. Its next forwarded call (OP_FS_HOLDS)
-#     finds the close's parked hold already released: the blob's refcount
-#     is what it was before the spawn. Open and Exit still forward.
+#     not a syscall), beside enough other files that /tmp is a wide
+#     directory, and drops /tmp's names index. A process on AP K Lstats it
+#     four times, opens it, Reads it four times and Closes it. Lstat's,
+#     Read's and Close's forwarded counts do not move. Its next forwarded
+#     call (OP_FS_HOLDS) finds the close's parked hold already released: the
+#     blob's refcount is what it was before the spawn. Open and Exit still
+#     forward. The Lstats run before the Open, so they walk /tmp unindexed:
+#     a lookup there keeps no index from the AP, and nothing used the heap
+#     from the AP (heap_foreign_uses).
 #
 # isolated_core_selftest, its own boot test, runs after it
 # (docs/NETWORK_FASTPATH.md F5, the boot carrying `isolate=K`):
@@ -113,15 +117,15 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_with_cap }
 import syscall.runtime.process { process_spawn_image_on, process_spawn_image_ns, process_spawn_program_on, process_wait }
-import fs.kfs { kfs_get, kfs_write }
+import fs.kfs { kfs_get, kfs_write, kfs_unlink }
 import goliath.namespace { Namespace, namespace_resolve, namespace_store }
 import goliath.blob_id { BlobId }
-import goliath.blob_store { memory_store_refs }
+import goliath.blob_store { MemoryBlobStore, memory_store_refs }
 import syscall.numbers { Syscall }
 import proc.forwards { forwards_of_process }
 import drivers.rtc { realtime_ns_now }
 import fs.sysdata { SysSnapshot, sys_snapshot }
-import mm.heap { kfree }
+import mm.heap { kfree, heap_foreign_uses }
 
 extern fn smp_user_stub_start()
 extern fn smp_user_stub_end()
@@ -798,6 +802,31 @@ fn plant_fs_file() -> bool
     let text: StrView = "smp-fs"
     kfs_write(kfs_get(), "/tmp/smp-fs", text.ptr, text.len as u64) == 0
 
+# Files planted beside /tmp/smp-fs: with them /tmp is past the 8 entries a
+# lookup indexes a directory from (goliath.namespace INDEXED_ENTRIES), so an
+# AP's walk of it is the one that once built that index from the AP.
+const TMP_PADS: [8]StrView = [
+    "/tmp/smp-pad-0", "/tmp/smp-pad-1", "/tmp/smp-pad-2", "/tmp/smp-pad-3",
+    "/tmp/smp-pad-4", "/tmp/smp-pad-5", "/tmp/smp-pad-6", "/tmp/smp-pad-7"
+]
+
+fn plant_tmp_pads() -> bool
+    let text: StrView = "pad"
+    for pad in TMP_PADS
+        if kfs_write(kfs_get(), pad, text.ptr, text.len as u64) != 0
+            return false
+    true
+
+fn remove_tmp_pads()
+    for pad in TMP_PADS
+        let _ = kfs_unlink(pad)
+
+# Drop /tmp's names index, so the next lookup in it would build one.
+fn drop_tmp_index()
+    let ns: *Namespace = kfs_get()
+    var tmp: BlobId = namespace_resolve(ns, "/tmp")
+    namespace_store(ns).drop_names(@tmp)
+
 # The references to /tmp/smp-fs's blob: the tree's, and one per hold an
 # open fd or a parked close still has.
 fn fs_file_refs() -> i32
@@ -817,8 +846,10 @@ fn spawn_fs(cpu: i32) -> u64
 # forward nothing, and the close's hold is released by the process's next
 # forwarded call.
 fn fs_local(ap: i32) -> bool
-    if not plant_fs_file()
-        return fail("the fs-test file was not planted")
+    if not plant_fs_file() or not plant_tmp_pads()
+        return fail("the fs-test files were not planted")
+    defer remove_tmp_pads()
+    let foreign_before: u64 = heap_foreign_uses()
     let refs_before: i32 = fs_file_refs()
     let close_before: u64 = match fs_forwarded(Syscall.Close)
         Some(n) => n
@@ -829,6 +860,8 @@ fn fs_local(ap: i32) -> bool
     let read_before: u64 = match fs_forwarded(Syscall.Read)
         Some(n) => n
         None => return fail("Read's forwarded count did not read")
+    # Last before the spawn: a BSP lookup in /tmp builds the index again.
+    drop_tmp_index()
     sched_start(proc_current_slot())
     let pid: u64 = spawn_fs(ap)
     var status: i64 = -1
@@ -856,6 +889,8 @@ fn fs_local(ap: i32) -> bool
         return fail("an AP Close's hold was not released before its next forwarded call")
     if fs_file_refs() != refs_before
         return fail("the fs-test process left a hold on its file")
+    if heap_foreign_uses() != foreign_before
+        return fail("the fs-test process used the heap from its AP")
     klog("[smp-user] fs OK: cpu ")
     klog_dec(ap as i64)
     klog(" lstat forwarded 0, read forwarded 0, close forwarded 0\n")

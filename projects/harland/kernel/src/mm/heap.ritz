@@ -23,10 +23,18 @@
 # runs on the BSP's behalf (arch/x86_64/apcall.ritz) frees only small
 # blocks.
 #
+# The heap has no lock: it is the BSP's (docs/SMP_USER.md §2), lent to an
+# AP only for an AP call. So is ritzlib's global heap (malloc and free,
+# behind the kernel's Vec, String and goliath), whose slabs come from here.
+# Every kalloc, kfree, malloc and free notes its CPU (heap_note_use), and a
+# use from any other is counted and logged: two CPUs in either heap at once
+# corrupt it, and the count shows the path that did it long before the
+# corruption would.
+#
 # Depends on the PMM for frames and the VMM for mapping them.
 
 import ritzlib.result { Result }
-import klog { klog, klog_hex }
+import klog { klog, klog_hex, klog_dec }
 import serial { StrView }
 import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page, pmm_get_free_pages }
 import mm.vmm {
@@ -104,6 +112,19 @@ const PAGE_DIRECTORY_SPAN: u64 = 0x40000000
 # The arena grows by at least this many pages at a time.
 const ARENA_GROWTH_MIN_PAGES: u64 = 4
 
+const BSP_CPU: i32 = 0
+# The CPU the heap is lent to for an AP call; the BSP's own when not lent.
+var g_heap_lent_to: i32 = BSP_CPU
+# Uses of either heap from a CPU that does not own it, and how many of
+# them have been logged: the first FOREIGN_LOGGED, so a hot path cannot
+# flood the log.
+var g_heap_foreign_uses: u64 = 0
+const FOREIGN_LOGGED: u64 = 4
+
+# The cpu-index hook (arch/x86_64/percpu.ritz): the heap sits below the SMP
+# layer, as the PMM does.
+extern fn cpu_index() -> i32
+
 # ============================================================================
 # Heap Initialization
 # ============================================================================
@@ -135,6 +156,43 @@ pub fn kheap_init(initial_pages: u64) -> Result<(), HeapInitError>
     g_large = VRanges.new(HEAP_LARGE_BASE, HEAP_END)
     heap_initialized = true
     Ok(())
+
+# ============================================================================
+# Ownership
+# ============================================================================
+
+# Lend the heap to CPU `cpu` for one AP call, which the BSP waits on
+# (arch/x86_64/apcall.ritz): its uses are its owner's until heap_lend_end.
+pub fn heap_lend(cpu: i32)
+    atomic_store(@g_heap_lent_to, cpu)
+
+# The AP call is over: the heap is the BSP's alone again.
+pub fn heap_lend_end()
+    atomic_store(@g_heap_lent_to, BSP_CPU)
+
+# Uses of the kernel heap or ritzlib's global heap from a CPU that did not
+# own it, since boot. Each one is a bug: 0 is the only right answer.
+pub fn heap_foreign_uses() -> u64
+    atomic_load(@g_heap_foreign_uses)
+
+# Note one use of a heap by this CPU, `what` naming the call: counted and
+# logged when the CPU is neither the BSP nor the one the heap is lent to.
+fn heap_note_use(what: StrView)
+    let cpu: i32 = cpu_index()
+    if cpu == BSP_CPU or cpu == atomic_load(@g_heap_lent_to)
+        return
+    let seen: u64 = atomic_fetch_add(@g_heap_foreign_uses, 1)
+    if seen < FOREIGN_LOGGED
+        klog("[heap] ")
+        klog(what)
+        klog(" on cpu ")
+        klog_dec(cpu as i64)
+        klog(": the heap is the BSP's\n")
+
+# Note one malloc or free of ritzlib's global heap (platform.ritz installs
+# this as its heap use hook).
+pub fn heap_note_malloc_use()
+    heap_note_use("malloc/free")
 
 # Flush freed large blocks with `flush`, which takes a kernel-half address
 # and a page count off every CPU's TLB and returns once they all have.
@@ -240,6 +298,7 @@ pub fn heap_large_pages() -> u64
 pub fn kalloc(size: u64) -> *u8
     if not heap_initialized or size > HEAP_MAX_SIZE
         return null
+    heap_note_use("kalloc")
     if size >= HEAP_LARGE_MIN
         return large_alloc(size)
     match g_arena.alloc(size)
@@ -315,6 +374,7 @@ fn large_release(start: u64, mapped: u64, pages: u64)
 pub fn kfree(ptr: *u8) -> i32
     if ptr == null or not heap_initialized
         return -1
+    heap_note_use("kfree")
     let addr: u64 = ptr as u64
     if addr >= HEAP_LARGE_BASE and addr < HEAP_END
         return large_free(addr)
