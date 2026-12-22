@@ -16,10 +16,11 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.int_ops { int_clamp }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span, span_from_strview }
+import ritzlib.span { Span }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
-import ritzlib.time { Duration, sleep_ms }
+import ritzlib.time { Duration, duration_ms, sleep_ms }
+import ritzlib.timer { now_millis }
 
 import api.display_client {
     BufferStatus, ClientError, DisplayClient, SurfaceSpec,
@@ -28,7 +29,7 @@ import api.display_protocol {
     CreateBuffer, Key, MAX_CONTROL_MESSAGE, MOD_ALT, MOD_CTRL, MOD_META,
     MOD_SHIFT, PROTOCOL_VERSION, Pointer, ServerMessage,
 }
-import api.clipboard { ClipError, MIME_TEXT, clipboard_read, clipboard_write }
+import api.clipboard { ClipError, ClipTransfers, GrantedPipe, MIME_TEXT }
 import api.pointer_buttons { POINTER_LEFT, POINTER_MIDDLE, POINTER_RIGHT }
 import input.key_event { keycode }
 import protocol.event { Modifiers }
@@ -41,6 +42,10 @@ import types.rect { Rect, Size }
 
 # How many 1 ms turns `open` waits for the handshake before giving up.
 const HANDSHAKE_TRIES: i64 = 2000
+
+# The longest park while a clipboard transfer is under way: nothing wakes
+# the link for a transfer's own channel.
+const CLIP_WAIT_MS: i64 = 5
 
 # Why a frame did not reach prismd.
 pub enum ChannelError
@@ -101,6 +106,7 @@ pub struct DisplayLink<C: FrameChannel, M: BufferSource>
     events: Vec<DisplayEvent>       # received, not yet returned by poll
     next: i64                       # the first unreturned event
     pointer_in: bool                # an Enter was queued and no Leave since
+    clips: ClipTransfers<GrantedPipe>   # copies and pastes under way
 
 impl<C: FrameChannel, M: BufferSource> DisplayLink<C, M>
     # A link that holds `channel` and `memory` but has not connected yet.
@@ -114,6 +120,7 @@ impl<C: FrameChannel, M: BufferSource> DisplayLink<C, M>
             events: vec_new<DisplayEvent>(),
             next: 0,
             pointer_in: false,
+            clips: ClipTransfers.new(),
         }
 
     # Connect over the channel, wait for Welcome, and create the pane's
@@ -239,7 +246,7 @@ impl<C: FrameChannel, M: BufferSource> DisplayLink<C, M>
                     self.pointer_in = false
                     self.events.push(DisplayEvent.Pointer(PointerInput.Leave))
             SendSelection(t) => self.events.push(DisplayEvent.ClipboardSend(t.handle))
-            ReceiveReady(t) => self.events.push(DisplayEvent.ClipboardReady(t.handle))
+            ReceiveReady(t) => self.clips.read(t.handle, GrantedPipe.new(t.handle), now_millis())
             ReceiveRefused(why) => self.events.push(DisplayEvent.ClipboardRefused(why))
             SelectionLost => self.events.push(DisplayEvent.ClipboardLost)
             _ => pass
@@ -405,13 +412,16 @@ impl<C: FrameChannel, M: BufferSource> DisplayPort for DisplayLink<C, M>
                 Some(n) =>
                     if n > 0
                         self.absorb(received[0..n])
-                None => return None
+                None =>
+                    let channel: u64 = self.clips.turn(now_millis())?
+                    return Some(DisplayEvent.ClipboardReady(channel))
 
     # Queued events are ready now; otherwise park on the channel.
     fn wait(self: @&DisplayLink<C, M>, timeout: Duration)
         if self.next < self.events.len()
             return
-        self.channel.wait(timeout)
+        let soon: bool = self.clips.busy() and timeout.as_millis() > CLIP_WAIT_MS
+        self.channel.wait(if soon then duration_ms(CLIP_WAIT_MS) else timeout)
 
     fn ack_configure(self: @&DisplayLink<C, M>, _serial: u32)
         if self.surface == 0
@@ -484,10 +494,10 @@ impl<C: FrameChannel, M: BufferSource> DisplayPort for DisplayLink<C, M>
             Err(_) => pass
 
     fn send_text(self: @&DisplayLink<C, M>, channel: u64, text: StrView) -> Result<(), ClipError>
-        clipboard_write(channel, span_from_strview(text))
+        self.clips.write(GrantedPipe.new(channel), text, now_millis())
 
     fn receive_text(self: @&DisplayLink<C, M>, channel: u64) -> Result<String, ClipError>
-        clipboard_read(channel)
+        self.clips.take(channel)
 
     fn ack_close(self: @&DisplayLink<C, M>)
         if self.surface == 0

@@ -3,17 +3,21 @@
 # The kernel holds a handful of messages for a reader (CHANNEL_QUEUE_MAX).
 # A client busy drawing a frame stops reading, and a burst of keys fills its
 # queue: that is back-pressure, not a lost client. The outbox keeps what did
-# not fit and sends it, in order, at the next flush. Only input is ever
-# dropped, and only once the outbox is OUTBOX_INPUT_LIMIT deep: a client
-# that misses a Configure, a FrameCallback or a BufferRelease never draws
-# again, so those always wait their turn.
+# not fit and sends it, in order, at the next flush. Only input and a
+# refused paste are ever dropped, and only once the outbox is
+# OUTBOX_INPUT_LIMIT deep: a client that misses a Configure, a
+# FrameCallback or a BufferRelease never draws again, so those always wait
+# their turn.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
 
-import api.display_protocol { ServerMessage }
+import api.display_protocol { ServerMessage, Transfer }
 
-# How many messages may wait before new key and pointer events are dropped.
+# How many messages may wait before new key and pointer events and refused
+# pastes are dropped.
 pub const OUTBOX_INPUT_LIMIT: i64 = 256
 
 # Why one message did not reach the client.
@@ -31,24 +35,52 @@ pub enum Flush
     Pending                     # the client's queue filled; the rest waits
     Gone                        # the client cannot be reached
 
+# One message waiting, and the mime type it names: the frame that named it
+# is gone before the message is sent.
+struct Owed
+    msg: ServerMessage
+    mime: String                # empty for a message that names none
+
+impl Owed
+    # The message to send, its mime type viewing this one's own copy.
+    fn message(self: @Owed) -> ServerMessage
+        let mime: StrView = self.mime.as_view()
+        match self.msg
+            ServerMessage.SendSelection(t) =>
+                ServerMessage.SendSelection(Transfer { mime: mime, handle: t.handle })
+            ServerMessage.ReceiveReady(t) =>
+                ServerMessage.ReceiveReady(Transfer { mime: mime, handle: t.handle })
+            _ => self.msg
+
+# The mime type `msg` names, copied; empty for none.
+fn mime_of(msg: @ServerMessage) -> String
+    match *msg
+        ServerMessage.SendSelection(t) => string_from(t.mime)
+        ServerMessage.ReceiveReady(t) => string_from(t.mime)
+        _ => string_new()
+
 # Messages for the client, oldest first.
 pub struct Outbox
-    queued: Vec<ServerMessage>
+    queued: Vec<Owed>
 
 impl Outbox
     pub fn new() -> Outbox
-        Outbox { queued: vec_new<ServerMessage>() }
+        Outbox { queued: vec_new<Owed>() }
 
     # How many messages wait.
     pub fn len(self: @Outbox) -> i64
         self.queued.len()
 
-    # Queue `msg` behind the rest. False when it is input arriving at a full
-    # outbox and was dropped.
+    # True when so many messages wait that the client is not keeping up.
+    pub fn is_behind(self: @Outbox) -> bool
+        self.queued.len() >= OUTBOX_INPUT_LIMIT
+
+    # Queue `msg` behind the rest, with its own copy of any mime type it
+    # names. False when it may be dropped, the client is behind, and it was.
     pub fn push(self: @&Outbox, msg: ServerMessage) -> bool
-        if self.queued.len() >= OUTBOX_INPUT_LIMIT and is_input(@msg)
+        if self.is_behind() and may_drop(@msg)
             return false
-        self.queued.push(msg)
+        self.queued.push(Owed { msg: msg, mime: mime_of(@msg) })
         true
 
 # Send what `outbox` holds to `sink`, oldest first, until the client's
@@ -57,7 +89,7 @@ pub fn flush<S: Sink>(outbox: @&Outbox, sink: @&S) -> Flush
     var sent: i64 = 0
     var result: Flush = Flush.Drained
     while sent < outbox.queued.len()
-        match sink.deliver(outbox.queued.get(sent))
+        match sink.deliver(outbox.queued[sent].message())
             Ok(_) =>
                 sent += 1
             Err(e) =>
@@ -69,10 +101,11 @@ pub fn flush<S: Sink>(outbox: @&Outbox, sink: @&S) -> Flush
         let _ = outbox.queued.remove(0)
     result
 
-# True for a message that reports input: one more or fewer changes no state
-# the client depends on.
-fn is_input(msg: @ServerMessage) -> bool
+# True for a message that reports input or a refused paste: one more or
+# fewer changes no state the client depends on.
+fn may_drop(msg: @ServerMessage) -> bool
     match *msg
         ServerMessage.Key(_) => true
         ServerMessage.Pointer(_) => true
+        ServerMessage.ReceiveRefused(_) => true
         _ => false
