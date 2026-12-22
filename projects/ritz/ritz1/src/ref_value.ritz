@@ -71,6 +71,7 @@ import ritzlib.memory
 import ritzlib.gvec    # Vec: the tails
 
 import ast
+import types              # ty_bits
 import ast_helpers
 import diag   # diag_error_at, diag_eprint_lent
 import ast_query          # eprint_*, LocalVar and its naming helpers,
@@ -79,6 +80,7 @@ import ast_query          # eprint_*, LocalVar and its naming helpers,
                           # through emitter_core/emitter_expr/emitter_expr_call)
 import sema
 import sema_type
+import if_arm_value       # array_misfit_hold, array_lit_value_misfits
 import bool_check         # sbk_global, sbk_static_call
 import deref_field        # df_is_step
 import match_place        # Matched
@@ -976,16 +978,9 @@ fn rv_into(sm: *Sema, e: *Expr, slot: *RefTy)
         return
     if slot.kind == TypeKind.Array
         rv_literal_length(sm, e, slot)
-    if e.kind == ExprKind.ArrayLit and slot.kind == TypeKind.Array
-        var part: RefTy = rv_element(slot)
-        var el: *Expr = e.args
-        while el != null
-            rv_into(sm, el, @part)
-            el = el.next
-        return
-    if e.kind == ExprKind.ArrayFill and slot.kind == TypeKind.Array
-        var fill: RefTy = rv_element(slot)
-        rv_into(sm, e.left, @fill)
+    if rv_is_array_literal(e) and slot.kind == TypeKind.Array
+        let part: RefTy = rv_element(slot)
+        rv_elements(sm, e, @part)
         return
     if rv_literal_into_span(sm, e, slot)
         return
@@ -1009,8 +1004,7 @@ fn rv_into(sm: *Sema, e: *Expr, slot: *RefTy)
 # it is whatever its elements are: ref_ty_in can't type every literal (one of
 # StrViews or structs) as an Array.
 fn rv_literal_into_span(sm: *Sema, e: *Expr, slot: *RefTy) -> bool
-    let literal: bool = e.kind == ExprKind.ArrayLit or e.kind == ExprKind.ArrayFill
-    if not literal or not rv_is_span(slot)
+    if not rv_is_array_literal(e) or not rv_is_span(slot)
         return false
     rv_error_at(sm, e, "an array literal fits a `[T]` slot only as a call's argument or a `let` or `var`'s value: anywhere else its copy would be gone\n")
     true
@@ -1021,7 +1015,58 @@ fn rv_element(slot: *RefTy) -> RefTy
         match ref_row(*slot)
             Some(row) => return row
             None => pass
-    ref_new(slot.pointee, TypeKind.Void, slot.name)
+    let elem: TypeKind = slot.pointee
+    let pointee: TypeKind = if ref_is_pointer(elem) then slot.elem_pointee else TypeKind.Void
+    ref_new(elem, pointee, slot.name)
+
+fn rv_is_array_literal(e: *Expr) -> bool
+    e.kind == ExprKind.ArrayLit or e.kind == ExprKind.ArrayFill
+
+# Each element of the array literal or fill `lit` lands in a `part`.
+fn rv_elements(sm: *Sema, lit: *Expr, part: *RefTy)
+    if lit.kind == ExprKind.ArrayFill
+        if rv_element_misfits(sm, lit.left, part)
+            array_misfit_hold(sm, lit.span, ArrayMisfit.Fill)
+        rv_into(sm, lit.left, part)
+        return
+    var i: i32 = 0
+    var el: *Expr = lit.args
+    while el != null
+        if rv_element_misfits(sm, el, part)
+            array_misfit_hold(sm, el.span, ArrayMisfit.Element(i))
+        rv_into(sm, el, part)
+        i += 1
+        el = el.next
+
+# True when the array element `el` is known to be no `part` and rv_into has no
+# words for it: a value of another type, or a pointer where a struct or an enum
+# goes that isn't one to that very type.
+fn rv_element_misfits(sm: *Sema, el: *Expr, part: *RefTy) -> bool
+    if rv_text_has_words(sm, el, part)
+        return false
+    if array_lit_value_misfits(sm, el, part.kind, part.name)
+        return true
+    if part.kind != TypeKind.Struct
+        return false
+    match rv_ty(sm, el)
+        Some(found) => ref_is_pointer(found.kind) and not ref_same_pointee(@found, part)
+        None => false
+
+# True when literal_slot.ritz judges the text `el` in `slot`: a `"..."` fits a
+# `Span<u8>` and is refused by a number, and any text is refused by a `*u8`.
+fn rv_text_has_words(sm: *Sema, el: *Expr, slot: *RefTy) -> bool
+    let literal: bool = el.kind == ExprKind.StringLit
+    if slot.kind == TypeKind.Ptr and slot.pointee == TypeKind.U8
+        return literal or rv_holds_text(sm, el)
+    literal and (slot.name.eq("Span$u8") or ty_bits(slot.kind) > 1)
+
+fn rv_holds_text(sm: *Sema, el: *Expr) -> bool
+    match rv_ty(sm, el)
+        Some(found) => rv_is_text(@found)
+        None => false
+
+fn rv_is_text(t: *RefTy) -> bool
+    t.kind == TypeKind.Struct and (t.name.eq("StrView") or t.name.eq("String"))
 
 # `Some(x)`, `Ok(x)` or `Err(x)` into an instance of Option or Result: its name
 # says what the payload is, for a struct.
@@ -1056,7 +1101,10 @@ fn rv_of_mangled_ref(sm: *Sema, name: StrView) -> Option<RefTy>
         k = 7
     else if name.len <= 4 or not name.starts_with("ref_")
         return None
-    let r: StrView = name.skip(k)
+    rv_of_mangled_referent(sm, kind, name.skip(k))
+
+# The `kind` pointer or reference slot to the type mangled `r`.
+fn rv_of_mangled_referent(sm: *Sema, kind: TypeKind, r: StrView) -> Option<RefTy>
     let prim: TypeKind = primitive_type_from_name(r)
     if prim != TypeKind.Void
         return Some(ref_new(kind, prim, strview_empty()))
@@ -1068,9 +1116,30 @@ fn rv_of_mangled_ref(sm: *Sema, name: StrView) -> Option<RefTy>
     match rv_mangled_array(kind, r)
         Some(arr) => return Some(arr)
         None => pass
-    if sema_find_struct(sm, r) == null
+    if not rv_names_type(sm, r)
         return None
     Some(ref_new(kind, TypeKind.Struct, r))
+
+# True when `name` is a struct, or an enum (a generic's instance included).
+fn rv_names_type(sm: *Sema, name: StrView) -> bool
+    if sema_find_struct(sm, name) != null or is_tagged_enum_type(name)
+        return true
+    enum_find(sm.pctx, name).is_some()
+
+# What an element of a `Span$<elem>` lands in.  A fn, or a pointer to what this
+# can't name, is a pointer with its pointee unjudged; None for any other such T.
+fn rv_span_element(sm: *Sema, elem: StrView) -> Option<RefTy>
+    let prim: TypeKind = primitive_type_from_name(elem)
+    if prim != TypeKind.Void
+        return Some(ref_new(prim, TypeKind.Void, strview_empty()))
+    if rv_names_type(sm, elem)
+        return Some(ref_new(TypeKind.Struct, TypeKind.Void, elem))
+    let unjudged: RefTy = ref_new(TypeKind.Ptr, TypeKind.Void, strview_empty())
+    if is_fn_type_spelling(elem)
+        return Some(unjudged)
+    if not elem.starts_with("ptr_")
+        return rv_of_mangled_ref(sm, elem)
+    Some(rv_of_mangled_referent(sm, TypeKind.Ptr, elem.skip("ptr_".len)).unwrap_or(unjudged))
 
 # "arr" N "_" E with E a primitive: a `kind` reference to `[N]E`.  None if not.
 fn rv_mangled_array(kind: TypeKind, r: StrView) -> Option<RefTy>
@@ -1217,9 +1286,8 @@ fn rv_cast_value_to_ref(sm: *Sema, e: *Expr)
         None => return
     if a.kind != TypeKind.Struct and a.kind != TypeKind.Array
         return
-    if e.type_kind == TypeKind.Ptr and a.kind == TypeKind.Struct
-        if a.name.eq("StrView") or a.name.eq("String")
-            return
+    if e.type_kind == TypeKind.Ptr and rv_is_text(@a)
+        return
     var target: RefTy = ref_new(e.type_kind, TypeKind.Void, strview_empty())
     rv_error_value(sm, e.left, @target)
 
@@ -1425,7 +1493,6 @@ fn rv_args(sm: *Sema, a0: *Expr, f: *FnDef, p0: *Param)
                 match ref_of_param(p)
                     Some(found) =>
                         var slot: RefTy = found
-                        rv_lend_literal(sm, a, @slot)
                         RV_IN_ARG = RV_IN_ARG + 1
                         rv_into(sm, a, @slot)
                         RV_IN_ARG = RV_IN_ARG - 1
@@ -1439,6 +1506,18 @@ fn rv_args(sm: *Sema, a0: *Expr, f: *FnDef, p0: *Param)
         RV_ARG_EXPR = held
         a = a.next
 
+# Lends each literal among the arguments `a0` to its `[T]` param, from `p0`.
+fn rv_lend_literals(sm: *Sema, a0: *Expr, p0: *Param)
+    var a: *Expr = a0
+    var p: *Param = p0
+    while a != null and p != null
+        if not p.is_borrow
+            match ref_of_param(p)
+                Some(slot) => rv_lend_literal(sm, a, @slot)
+                None => pass
+        a = a.next
+        p = p.next
+
 # An array literal or fill in a `[T]` param's slot is lent to the call
 # (LANGUAGE_SPEC §3.4): `f([a, b])` is `f(@[a, b])`, the literal an `[N]T` of
 # the param's T, taken element by element.  `a` is rewritten in place, so the
@@ -1449,19 +1528,18 @@ fn rv_lend_literal(sm: *Sema, a: *Expr, slot: *RefTy)
         return
     let lent: bool = a.kind == ExprKind.Unary and a.op == OpKind.Addr and a.operand != null
     let lit: *Expr = if lent then a.operand else a
-    if lit.kind != ExprKind.ArrayLit and lit.kind != ExprKind.ArrayFill
+    if not rv_is_array_literal(lit)
         return
-    let elem: StrView = slot.name.skip("Span$".len)
-    var kind: TypeKind = primitive_type_from_name(elem)
-    if kind == TypeKind.Void
-        if sema_find_struct(sm, elem) != null
-            kind = TypeKind.Struct
-            lit.lent_elem_name = elem
-        else if lit.kind == ExprKind.ArrayLit and lit.args == null
-            kind = TypeKind.Ptr   # `[]` stores no element, so any slot type does
-        else
-            return
-    lit.lent_elem = kind
+    let empty: bool = lit.kind == ExprKind.ArrayLit and lit.args == null
+    let named: Option<RefTy> = rv_span_element(sm, slot.name.skip("Span$".len))
+    if named.is_none() and not empty
+        return
+    # `[]` stores no element, so a pointer stands in for a T with no name here.
+    let part: RefTy = named.unwrap_or(ref_new(TypeKind.Ptr, TypeKind.Void, strview_empty()))
+    lit.lent_elem = part.kind
+    lit.lent_elem_pointee = part.pointee
+    lit.lent_elem_name = part.name
+    rv_elements(sm, lit, @part)
     if lent
         return
     let copy: *Expr = compile_new<Expr>()
@@ -1559,6 +1637,7 @@ fn rv_walk(sm: *Sema, e: *Expr)
             var p: *Param = null
             if f != null
                 p = f.params
+            rv_lend_literals(sm, e.args, p)
             rv_check_lent_escape(sm, e.args, f)
             rv_args(sm, e.args, f, p)
         ExprKind.Method =>
@@ -1586,6 +1665,7 @@ fn rv_walk(sm: *Sema, e: *Expr)
                     if mp != null
                         rv_value_args(sm, e.args, mp.next)
                     mp = null
+            rv_lend_literals(sm, e.args, mp)
             rv_check_lent_escape(sm, e.args, m)
             rv_args(sm, e.args, null, mp)
         ExprKind.StructLit =>

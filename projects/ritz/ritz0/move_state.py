@@ -331,7 +331,7 @@ class MoveTypes:
             subst = dict(zip(ed.type_params or [], ty.args))
             return any(self.holds_reference(_subst(t, subst), seen)
                        for v in ed.variants for t in v.fields)
-        return False
+        return ty.name == 'Span'    # a `[T]` with ritzlib.span not imported
 
     def variant_value_type(self, expr: rast.Expr, is_binding) -> Optional[rast.Type]:
         """The enum type of a qualified variant value, `E.V` or `E.V(...)`,

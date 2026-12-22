@@ -14,13 +14,35 @@ the same `line:col: message`, whatever the element type.
 
 import pytest
 
-from array_rules import LITERAL_SPAN_ESCAPES
+from array_rules import ELEMENT_MISMATCH, LITERAL_SPAN_ESCAPES
+from ref_rules import REF_TO_OTHER_TYPE, VALUE_INTO_SHARED_REF, lent_temp_escapes
 from test_ref_into_value import COMPILERS, _main
 from test_table_rows import assert_refusals, assert_runs
 
 pytestmark = pytest.mark.integration
 
-HEAD = "struct P\n    x: i32\n\n"
+HEAD = """\
+struct P
+    x: i32
+
+struct Q
+    x: i32
+
+enum Step
+    Stay
+    Go(i32)
+
+enum Turn
+    Left
+    Right(i32)
+
+var BYTE: u8 = 5
+var ONE: P = P { x: 1 }
+var TWO: P = P { x: 2 }
+var OTHER: Q = Q { x: 3 }
+var TEXT: StrView = "a"
+
+"""
 
 # Each element type and a two-element literal of it.
 ELEMENTS = {
@@ -28,6 +50,11 @@ ELEMENTS = {
     "u8": ("u8", "[1 as u8, 2 as u8]"),
     "strview": ("StrView", '["a", "b"]'),
     "struct": ("P", "[P { x: 1 }, P { x: 2 }]"),
+    "enum": ("Step", "[Step.Stay, Step.Go(2)]"),
+    "pointer": ("*u8", "[@BYTE, @BYTE]"),
+    "struct-pointer": ("*P", "[@ONE, @TWO]"),
+    "reference": ("@P", "[@ONE, @TWO]"),
+    "mutable-reference": ("@&P", "[@&ONE, @&TWO]"),
 }
 
 # `{T}` is the element type, `{L}` the literal; `^` marks where the error lands.
@@ -97,6 +124,124 @@ EMPTY_ELSEWHERE = {
     "fn-value": "fn seen(xs: [i64]) -> i64\n    xs.len() + 7\n\nfn f() -> i64\n    let g: fn([i64]) -> i64 = seen\n    g([])\n",
 }
 
+WITH_SPAN = "import ritzlib.option { Option }\nimport ritzlib.span { Span }\n\n"
+
+STEPS = """\
+fn steps(xs: [Step]) -> i64
+    var n: i64 = 0
+    for x in xs
+        match x
+            Stay => n = n + 10
+            Go(by) => n = n + by as i64
+    n
+
+"""
+
+# Each element is read back, so one stored at another width or tag shows.
+READ_BACK = {
+    "enum": (STEPS + "fn f() -> i64\n    steps([Step.Go(3), Step.Stay])\n", 13),
+    "enum-lent": (STEPS + "fn f() -> i64\n    steps(@[Step.Go(3), Step.Stay])\n", 13),
+    "enum-bare-variant": (STEPS + "fn f() -> i64\n    steps([Go(3), Stay])\n", 13),
+    "enum-local": (STEPS + "fn f() -> i64\n    let s: Step = Step.Go(4)\n    steps([s, s])\n", 8),
+    "enum-fill": (STEPS + "fn f() -> i64\n    steps([Step.Go(4); 3])\n", 12),
+    "enum-if-arm": (STEPS + "fn f() -> i64\n    let c: bool = ONE.x == 1\n"
+                    "    steps([if c then Step.Go(1) else Step.Stay, Step.Go(2)])\n", 3),
+    "enum-method": ("struct M\n    k: i64\n\nimpl M\n    fn seen(self: @M, xs: [Step]) -> i64\n        self.k + xs.len\n\n"
+                    "fn f() -> i64\n    let m = M { k: 7 }\n    m.seen([Step.Stay, Step.Stay])\n", 9),
+    "enum-type-argument": ("fn seen<T>(xs: [T]) -> i64\n    xs.len\n\n"
+                           "fn f() -> i64\n    seen<Step>([Step.Stay, Step.Go(1)])\n", 2),
+    "pointer": ("fn sum(xs: [*u8]) -> i64\n    *xs[0] as i64 + *xs[1] as i64\n\nfn f() -> i64\n    sum([@BYTE, @BYTE])\n", 10),
+    "struct-pointer": ("fn sum(xs: [*P]) -> i64\n    xs[0].x as i64 * 10 + xs[1].x as i64\n\nfn f() -> i64\n    sum([@ONE, @TWO])\n", 12),
+    "reference": ("fn sum(xs: [@P]) -> i64\n    xs[0].x as i64 * 10 + xs[1].x as i64\n\nfn f() -> i64\n    sum([@ONE, @TWO])\n", 12),
+    "mutable-reference": ("fn clear(xs: [@&P])\n    xs[1].x = 9\n\n"
+                          "fn f() -> i64\n    var p: P = P { x: 1 }\n    clear([@&ONE, @&p])\n    p.x as i64\n", 9),
+    "enum-pointer": ("fn seen(xs: [*Step]) -> i64\n    xs.len\n\nfn f() -> i64\n    let s: Step = Step.Stay\n    seen([@s, @s])\n", 2),
+    "fn": ("fn inc(n: i64) -> i64\n    n + 1\n\nfn call(xs: [fn(i64) -> i64]) -> i64\n    let g: fn(i64) -> i64 = xs[1]\n    g(4)\n\n"
+           "fn f() -> i64\n    call([inc, inc])\n", 5),
+}
+
+SUM_OPTIONS = """\
+fn sum(xs: Span<Option<i64>>) -> i64
+    var n: i64 = 0
+    for x in xs
+        match x
+            Some(v) => n = n + v
+            None => n = n + 10
+    n
+
+"""
+
+DROPS = """\
+var DROPPED: i64 = 0
+
+struct Held
+    n: i64
+
+impl Drop for Held
+    fn drop(self: @&Held)
+        DROPPED += self.n
+
+enum Slot
+    Free
+    Full(Held)
+
+"""
+
+# With ritzlib.span in scope the slot is an instance, `Span$ptr_P`, by the time
+# the literal reaches it.
+WITH_SPAN_READ_BACK = {
+    "option": (SUM_OPTIONS + "fn f() -> i64\n    sum([Some(5), None])\n", 15),
+    "option-none-first": (SUM_OPTIONS + "fn f() -> i64\n    sum([None, Some(5)])\n", 15),
+    "option-let": (SUM_OPTIONS + "fn f() -> i64\n    let xs: Span<Option<i64>> = [Some(5), None]\n    sum(xs)\n", 15),
+    "struct-pointer": READ_BACK["struct-pointer"],
+    "enum": READ_BACK["enum"],
+    "text-as-bytes": ('fn seen(xs: Span<Span<u8>>) -> i64\n    xs[1].len\n\nfn f() -> i64\n    seen(["a", "bcd"])\n', 3),
+    "narrow-integer": ("fn seen(xs: [u8]) -> i64\n    xs[1] as i64\n\nfn f() -> i64\n    seen([1, 2])\n", 2),
+    "enum-drops-once": (DROPS + "fn seen(xs: [Slot]) -> i64\n    xs.len\n\n"
+                        "fn f() -> i64\n    let n: i64 = seen([Slot.Free, Slot.Full(Held { n: 30 })])\n    n + DROPPED\n", 32),
+    "option-drops-once": (DROPS + "fn seen(xs: Span<Option<Held>>) -> i64\n    xs.len\n\n"
+                          "fn f() -> i64\n    let n: i64 = seen([None, Some(Held { n: 30 })])\n    n + DROPPED\n", 32),
+}
+
+
+def _not_element(i):
+    return f"array literal element {i} is not the array's element type"
+
+
+TEXT_INTO_POINTER = (
+    'a string literal is a `StrView`; a `*u8` slot takes `c"..."` (C interop only)'
+    " — or use a `StrView` API (S-TEXT-1)")
+STRVIEW_INTO_POINTER = "a StrView is not a `*u8`: write `.ptr` if you know it is NUL-terminated"
+
+# A literal with an element that is no T, and where it is refused.
+WRONG = {
+    "enum-integer": ("Step", "[^1, 2]", _not_element(0)),
+    "enum-other-enum": ("Step", "[Step.Stay, ^Turn.Left]", _not_element(1)),
+    "enum-struct": ("Step", "[^ONE, TWO]", _not_element(0)),
+    "enum-text": ("Step", '[^"a", "b"]', _not_element(0)),
+    "enum-pointer": ("Step", "[^@ONE, @TWO]", _not_element(0)),
+    "enum-fill": ("Step", "^[1; 2]", ELEMENT_MISMATCH),
+    "struct-other-struct": ("P", "[^OTHER, OTHER]", _not_element(0)),
+    "pointer-enum": ("*u8", "[^Step.Stay, Step.Stay]", _not_element(0)),
+    "pointer-value": ("*u8", "[@BYTE, ^BYTE]", VALUE_INTO_SHARED_REF),
+    "pointer-other-pointee": ("*u8", "[@BYTE, ^@ONE]", REF_TO_OTHER_TYPE),
+    "struct-pointer-other-pointee": ("*P", "[@ONE, ^@OTHER]", REF_TO_OTHER_TYPE),
+    "reference-value": ("@P", "[^ONE, TWO]", VALUE_INTO_SHARED_REF),
+    "reference-other-referent": ("@P", "[@ONE, ^@OTHER]", REF_TO_OTHER_TYPE),
+    "integer-text": ("i32", '[^"a", 2]', "a string literal does not fit in `i32`"),
+    "pointer-text": ("*u8", '[^"a", @BYTE]', TEXT_INTO_POINTER),
+    "pointer-strview": ("*u8", "[^TEXT, @BYTE]", STRVIEW_INTO_POINTER),
+    "option-integer": ("Option<i64>", "[^1, 2]", _not_element(0)),
+    "option-enum": ("Option<i64>", "[^Step.Stay, Step.Stay]", _not_element(0)),
+}
+
+WRONG_SITES = {
+    "argument": "fn count(xs: Span<{T}>) -> i64\n    xs.len\n\nfn f() -> i64\n    count({L})\n",
+    "let": "fn f() -> i64\n    let xs: Span<{T}> = {L}\n    xs.len\n",
+}
+
+ESCAPE = "fn same(xs: [{T}]) -> [{T}]\n    xs\n\nfn f() -> i64\n    let s: [{T}] = same(^{L})\n    s.len\n"
+
 
 def _fill(site_src, element):
     ty, lit = ELEMENTS[element]
@@ -107,6 +252,24 @@ def _refusal_rows():
     return {f"bare_literal[{element}-{site}]":
             (_main(_fill(SITES[site], element), "    0\n"), LITERAL_SPAN_ESCAPES)
             for element in sorted(ELEMENTS) for site in sorted(SITES)}
+
+
+def _wrong_rows():
+    return {f"wrong_element[{element}-{site}]":
+            (_main(HEAD + src.replace("{T}", ty).replace("{L}", lit), "    f() as i32\n"), message)
+            for element, (ty, lit, message) in WRONG.items() for site, src in WRONG_SITES.items()}
+
+
+def _escape_rows():
+    return {f"escaping_literal[{element}]": (_main(_fill(ESCAPE, element), "    f() as i32\n"), lent_temp_escapes("@.."))
+            for element in ("i64", "enum", "struct-pointer")}
+
+
+def _read_back_rows():
+    rows = {f"read_back[{name}]": (_main(HEAD + src, "    f() as i32\n"), want)
+            for name, (src, want) in READ_BACK.items()}
+    return rows | {f"read_back_with_span[{name}]": (_main(WITH_SPAN + HEAD + src, "    f() as i32\n"), want)
+                   for name, (src, want) in WITH_SPAN_READ_BACK.items()}
 
 
 def _run_rows():
@@ -142,3 +305,18 @@ def test_an_empty_literal_is_an_empty_view_of_the_slots_element(tmp_path, compil
 def test_a_fill_of_none_or_an_untyped_empty_literal_is_refused(tmp_path, compiler):
     assert_refusals(compiler, tmp_path, {f"not_empty[{site}]": (_main(src, "    f() as i32\n"), message)
                                          for site, (src, message) in NOT_EMPTY.items()})
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_lent_literals_elements_are_the_slots(tmp_path, compiler):
+    assert_runs(compiler, tmp_path, _read_back_rows())
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_an_element_of_another_type_is_refused_at_the_element(tmp_path, compiler):
+    assert_refusals(compiler, tmp_path, _wrong_rows())
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_literal_lent_to_a_call_that_returns_its_view_is_refused(tmp_path, compiler):
+    assert_refusals(compiler, tmp_path, _escape_rows())

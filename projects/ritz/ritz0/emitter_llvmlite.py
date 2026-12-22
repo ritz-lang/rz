@@ -11432,6 +11432,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             declared_elem = self._ritz_type_to_llvm(expected.inner)
             self._check_element_narrowing(expr.value, val.type, declared_elem, expected.inner)
             val = self._convert_type(val, declared_elem, expr.value)
+            if val.type != declared_elem:
+                raise EmitError(array_rules.ELEMENT_MISMATCH, expr.span)
         elem_type = val.type
 
         # Create array type
