@@ -618,7 +618,10 @@ still to drop (u64, little-endian). A value of another length, an unknown
 kind or a reserved byte set is refused. `Scrub` is kind 11, the one item
 keyed (0, 11, 0): the cursor of a scrub pass in progress ("Scrub", below).
 Kinds 12 to 16 are a shared dataset's and a drop box's items ("Share
-items", below). The other kinds take their numbers when the dataset tree
+items", below). `Reseal` is kind 19, the one item keyed (0, 19, 0) in a
+dataset a graft brought records into (section 6.1, "Grafting a
+directory"); its value (`src/graft.ritz`) is 24 bytes: version u64 (1),
+then the next record to seal again, its inode u64 and index u64. The other kinds take their numbers when the dataset tree
 first encodes them, and that change adds them to this table.
 
 **Share items** (`src/share.ritz`, proposal 6.16 "How a master key is
@@ -875,8 +878,8 @@ tree is plain, so these items are whatever the last writer of the disk left
 there. The walk of a state believes none of the following, and the state is
 damaged, so a mount does not open it for writing:
 
-- a block claimed by two datasets, or by a tree and a log, whole or in part
-  (`Finding.Shared`);
+- a block claimed by two datasets of one state, or by a tree and a log,
+  whole or in part (`Finding.Shared`);
 - a dataset with two names, or a name of the system dataset
   (`Finding.DatasetName`), which a lookup refuses too;
 - a root written after the state that names it (`Finding.Dataset`): the
@@ -889,6 +892,26 @@ key holder wrote.
 
 A pool whose first dataset beside the system one is about to be made sets
 label feature bit 2 (`FEATURE_DATASETS`, section 2) first.
+
+**Grafting a directory** (`Volume.graft`, `src/graft.ritz`). A directory
+of the system dataset moves into the same directory of a keyed dataset
+without its bytes being written again: every item of each object below it
+(inode, links, entries, extents, damage and intent items) is removed from
+the system tree and inserted in the dataset's under a new inode number,
+the directory's own entries merged into the one the dataset has (a plain
+entry replaces the dataset's of the same name; one only the dataset has
+stays). It runs in one group, so a state holds the directory on one side or
+the other, and it is refused, nothing changed, while a file below it is
+open or has a name outside it. Its cost is the nodes it dirties, so it is
+priced by doing it and dropped from the open group when the pool has no
+room for them. The records keep the seal they were written under, the
+machine key's or none: the graft stores the `Reseal` item, and while the
+dataset holds it, the dataset reads those records as the system dataset
+would, beside its own. A background pass seals them again under the
+dataset's key a few at a time, moves the item's cursor at each step, and
+removes the item when none is left. The walk of each state (below) judges
+the blocks of that state only, since a graft hands them from one dataset
+to another between two states.
 
 ## 7. File data
 

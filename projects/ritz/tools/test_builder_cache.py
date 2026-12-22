@@ -350,7 +350,7 @@ def test_cache_mounts_the_directory_writable_and_names_it(tmp_path):
 @pytest.mark.integration
 def test_no_cache_flag_mounts_no_cache(tmp_path):
     [call] = _run_package(tmp_path)
-    assert "/cache" not in call and "RZ_BUILDER_CACHE" not in call, call
+    assert ":/cache " not in call and "RZ_BUILDER_CACHE" not in call, call
 
 
 # --- main.yml: the hosted fallback keeps the store in actions/cache ------------

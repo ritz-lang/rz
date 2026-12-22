@@ -93,7 +93,9 @@ pub struct Held
     runs: Vec<BlockRun>
     written: Vec<u64>           # per run, the group its Place says it was written; 0 for none
     starts: HashMapI64          # first block of each run, to its length
-    owners: HashMapI64          # first block of each run, to its owner's index in `known`
+    # First block of each run, to its owner's index in `known` times two,
+    # plus one for a file record (Held.held_as).
+    owners: HashMapI64
     known: Vec<Owner>           # the last is the owner of the runs added now
     shared: Vec<u64>            # blocks named by an owner other than the one holding them
     log_runs: Vec<BlockRun>     # the runs of `runs` that are intent log blocks
@@ -106,7 +108,7 @@ pub struct Held
 impl Held
     pub fn new() -> Held
         var known: Vec<Owner> = vec_new<Owner>()
-        known.push(Owner { dataset: SYSTEM_DATASET, log: false, next: false })
+        known.push(Owner { dataset: SYSTEM_DATASET, log: false, next: false, state: 0 })
         Held {
             runs: vec_new<BlockRun>(),
             written: vec_new<u64>(),
@@ -126,9 +128,10 @@ impl Held
     pub fn has(self: @Held, block: i64) -> bool
         self.starts.contains(block)
 
-    # The runs added from here belong to `dataset`'s tree, or to its `log`.
-    fn own(self: @&Held, dataset: u64, log: bool)
-        self.known.push(Owner { dataset: dataset, log: log, next: false })
+    # The runs added from here belong to `dataset`'s tree, or to its `log`,
+    # in held state `state`.
+    fn own(self: @&Held, dataset: u64, log: bool, state: i64)
+        self.known.push(Owner { dataset: dataset, log: log, next: false, state: state })
 
     # The run added next is what the present owner's chain names next.
     fn own_next(self: @&Held)
@@ -136,27 +139,37 @@ impl Held
         now.next = true
         self.known.push(now)
 
-    # `has`, noting a block another owner than the present one holds.
-    fn names(self: @&Held, block: i64) -> bool
+    # `has`, noting a block another owner than the present one holds, the
+    # present one naming it as `used`.
+    fn names(self: @&Held, block: i64, used: HeldUse) -> bool
         match self.owners.get(block)
-            Some(i) =>
-                let holder: @Owner = @self.known[i]
+            Some(code) =>
+                let holder: @Owner = @self.known[code / 2]
                 let now: @Owner = @self.known[self.known.len() - 1]
-                if holder.excludes(now)
+                let records: bool = (code % 2) == 1 and used.is_record()
+                if holder.excludes(now, records)
                     self.shared.push(block as u64)
                 true
             None => false
 
+    # What the run starting at `start`, which is held, was held as.
+    fn held_as(self: @Held, start: i64) -> HeldUse
+        match self.owners.get(start)
+            Some(code) => if (code % 2) == 1 then HeldUse.Record else HeldUse.Node
+            None => unreachable("a held run has an owner")
+
     # Add the run; false when one starting there was already held.
     fn add(self: @&Held, start: i64, count: i64) -> bool
-        self.add_written(start, count, 0)
+        self.add_written(start, count, 0, HeldUse.Node)
 
-    # Add the run, written in group `written`; false as `add`.
-    fn add_written(self: @&Held, start: i64, count: i64, written: u64) -> bool
-        if self.names(start)
+    # Add the run, written in group `written` and held as `used`; false as
+    # `add`.
+    fn add_written(self: @&Held, start: i64, count: i64, written: u64, used: HeldUse) -> bool
+        if self.names(start, used)
             return false
         self.starts.insert(start, count)
-        self.owners.insert(start, self.known.len() - 1)
+        let owner: i64 = self.known.len() - 1
+        self.owners.insert(start, owner * 2 + (if used.is_record() then 1 else 0))
         self.runs.push(BlockRun { start: start, count: count })
         self.written.push(written)
         true
@@ -164,7 +177,9 @@ impl Held
     # Add every run of `other` not held yet, log runs as such.
     pub fn merge(self: @&Held, other: @Held)
         for i in 0..other.runs.len()
-            self.add_written(other.runs[i].start, other.runs[i].count, other.written[i])
+            let start: i64 = other.runs[i].start
+            let used: HeldUse = other.held_as(start)
+            self.add_written(start, other.runs[i].count, other.written[i], used)
         for i in 0..other.log_runs.len()
             self.log_runs.push(other.log_runs[i])
         for i in 0..other.chain.len()
@@ -195,11 +210,26 @@ struct Owner
     dataset: u64
     log: bool                   # its intent log, not its tree
     next: bool                  # the block an older state's chain names next: not held for sure
+    state: i64                  # the held state, newest 0, whose walk named it
+
+# What a held run is to the walk that reached it.
+enum HeldUse
+    Node                        # a tree node, a log block or a table
+    Record                      # a file record an Extent item names
+
+impl HeldUse
+    fn is_record(self: HeldUse) -> bool
+        match self
+            Record => true
+            Node => false
 
 impl Owner
-    # True when `self` and `other` cannot both name a block.
-    fn excludes(self: @Owner, other: @Owner) -> bool
-        if self.next or other.next
+    # True when `self` and `other` cannot both name a block, a file record
+    # to both when `records`. Owners of two states may name one record: a
+    # graft (graft.ritz) moves records from one dataset to another in a
+    # commit, and nothing else.
+    fn excludes(self: @Owner, other: @Owner, records: bool) -> bool
+        if self.next or other.next or (records and self.state != other.state)
             return false
         self.dataset != other.dataset or self.log != other.log
 
@@ -233,19 +263,22 @@ fn hold_place<D: LabelDevice>(
     d: i64,
     place: @Place,
     blocks: i64,
+    used: HeldUse,
     findings: @&Vec<Finding>,
     held: @&Held,
 ) -> Hold
     let at: Laddr = place.at
     let written: u64 = place.written.raw
     if not at.is_gang()
-        return if held.add_written(at.block as i64, blocks, written) then Hold.Run else Hold.Seen
-    if not held.add_written(at.base().block as i64, 1, written)
+        let run: bool = held.add_written(at.block as i64, blocks, written, used)
+        return if run then Hold.Run else Hold.Seen
+    if not held.add_written(at.base().block as i64, 1, written, used)
         return Hold.Seen
     match gang_header_read(store, 0, at, blocks as u64)
         Ok(h) =>
             for i in 0..h.pieces.len()
-                held.add_written(h.pieces[i].at.block as i64, h.pieces[i].blocks as i64, written)
+                let piece: @GangPiece = @h.pieces[i]
+                held.add_written(piece.at.block as i64, piece.blocks as i64, written, used)
             Hold.Gang(h)
         Err(why) =>
             if store.owns(at)
@@ -534,7 +567,7 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
         self.since = if at_start then self.states[0].txg else at.since
         self.visited = 0
         self.named.clear()
-        self.held.own(self.dataset, false)
+        self.held.own(self.dataset, false, self.state)
         self.spot = spot
         let found: bool = match spot
             Spot.Table | Spot.KeyTable | Spot.End => true
@@ -660,7 +693,7 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
 
     fn at_table(self: @&PoolWalk<D>, room: @&Budget) -> bool
         self.named.clear()
-        self.held.own(self.dataset, false)
+        self.held.own(self.dataset, false, self.state)
         let uber: Uberblock = self.states[self.state]
         if uber.bootstrap_count > 0
             let block: i64 = uber.bootstrap[0].block as i64
@@ -688,7 +721,7 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
 
     fn at_root(self: @&PoolWalk<D>, room: @&Budget, findings: @&Vec<Finding>) -> bool
         self.visited = 0
-        self.held.own(self.dataset, false)
+        self.held.own(self.dataset, false, self.state)
         if not self.root_fresh()
             self.next_in_tree()
             return true
@@ -805,7 +838,9 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
         let at: Laddr = edge.hint.at
         let mine: bool = self.store.owns(at)
         var lost: bool = false
-        match hold_place<D>(@&self.store, d, @edge.hint, NODE_BLOCKS as i64, findings, @&self.held)
+        let node_blocks: i64 = NODE_BLOCKS as i64
+        let held: @&Held = @&self.held
+        match hold_place<D>(@&self.store, d, @edge.hint, node_blocks, HeldUse.Node, findings, held)
             Hold.Run => pass
             Hold.Gang(_) => pass
             Hold.Seen =>
@@ -932,7 +967,8 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
                 return false
             if self.metadata_only
                 let blocks: i64 = record_blocks(@record.want) as i64
-                hold_place<D>(@&self.store, d, @record.hint, blocks, findings, @&self.held)
+                let held: @&Held = @&self.held
+                hold_place<D>(@&self.store, d, @record.hint, blocks, HeldUse.Record, findings, held)
                 continue
             let named = Faulted.Record(record, None)
             let fault = Fault { copy: d, dataset: self.dataset, block: named }
@@ -995,7 +1031,9 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
                                     if self.metadata_only
                                         # Gang headers still name allocations outside the leaf.
                                         let blocks: i64 = record_blocks(@r.want) as i64
-                                        hold_place<D>(store, d, @r.hint, blocks, findings, seen)
+                                        let used: HeldUse = HeldUse.Record
+                                        let hint: @Place = @r.hint
+                                        hold_place<D>(store, d, hint, blocks, used, findings, seen)
                                     else
                                         record_visit<D>(store, at, r, @fault, findings, seen, faults)
                             Err(why) => findings.push(Finding.Extent(d, at, why))
@@ -1132,7 +1170,7 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
     # The blocks the state's log reaches, and those the newer states' logs
     # reach when the walk did not walk them itself.
     fn enter_log(self: @&PoolWalk<D>)
-        self.held.own(self.dataset, true)
+        self.held.own(self.dataset, true, self.state)
         self.log = self.state_log(self.state)
         self.newer_log.clear()
         if self.whole
@@ -1212,7 +1250,10 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
     # walk's to visit: not held yet, and when the walk did not walk the
     # newer states itself, reached by none of their trees.
     fn fresh(self: @&PoolWalk<D>, target: Target, key: [u8], at: Laddr) -> bool
-        if self.held.names(at.base().block as i64)
+        let used: HeldUse = match target
+            Node(_) => HeldUse.Node
+            Item => HeldUse.Record
+        if self.held.names(at.base().block as i64, used)
             return false
         if self.whole
             return true
@@ -1227,7 +1268,7 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
             Some(e) => e
             None => return false
         let at: Laddr = root.hint.at
-        if self.held.names(at.base().block as i64)
+        if self.held.names(at.base().block as i64, HeldUse.Node)
             return false
         if self.whole
             return true
@@ -1286,7 +1327,7 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
 
     # True when a log block is the walk's to visit.
     fn log_fresh(self: @&PoolWalk<D>, block: i64) -> bool
-        if self.held.names(block)
+        if self.held.names(block, HeldUse.Node)
             return false
         for i in 0..self.newer_log.len()
             if self.newer_log[i].block as i64 == block
@@ -1850,7 +1891,7 @@ fn record_visit<D: LabelDevice + NodeStore>(
     let at: Laddr = edge.hint.at
     let blocks: i64 = record_blocks(@edge.want) as i64
     var runs: Vec<GangPiece> = vec_new<GangPiece>()
-    match hold_place<D>(store, d, @edge.hint, blocks, findings, held)
+    match hold_place<D>(store, d, @edge.hint, blocks, HeldUse.Record, findings, held)
         Hold.Run => runs.push(GangPiece { at: at, blocks: blocks as u64 })
         Hold.Gang(h) => runs = h.pieces
         Hold.Seen => return

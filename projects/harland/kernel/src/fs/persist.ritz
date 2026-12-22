@@ -64,12 +64,13 @@ import goliath.volume {
 import goliath.dataset_item { SYSTEM_DATASET }
 import goliath.dataset_key { DatasetKey }
 import goliath.scrub { ScrubError, ScrubTotals }
-import fs.homes { Move, home_clear, home_fill, home_of_path }
+import fs.homes { home_graft, home_of_path }
 import fs.home_keys { home_name_of }
 import fs.route { HOME_DIR }
 import fs.g2 { KernelVolume, g2_open, g2_bytes_written, log_lost_write, log_torn_write }
 import fs.scrub_pace {
-    ScrubPace, ScrubReport, SCRUB_PASS_NS, SCRUB_STEP_BLOCKS, damaged_name, push_damage_line
+    ScrubPace, ResealPace, ScrubReport, SCRUB_PASS_NS, SCRUB_STEP_BLOCKS, damaged_name,
+    push_damage_line
 }
 import goliath.block_store { BlockDevice }
 import goliath.txg { Committed, NODES_UNBOUNDED }
@@ -134,6 +135,8 @@ pub fn volume_errno(why: VolumeError) -> Errno
         VolumeError.ReplayDue => Errno.Again
         VolumeError.NotAShareItem => Errno.Inval
         VolumeError.HandlesOpen => Errno.Busy
+        VolumeError.LinkedOutside => Errno.Busy
+        VolumeError.TooManyToMove => Errno.NoMem
 
 # A change's outcome on `p`: on Ok the commit is owed.
 fn changed<T>(p: @&Persist, r: Result<T, VolumeError>) -> Result<T, Errno>
@@ -229,6 +232,7 @@ pub struct Persist
     shadows: u64                # the last shadow file's number (SHADOW_DIR)
     node_budget: i64            # the volume's tree node budget, kept across a reopen
     scrub_pace: ScrubPace       # when the next scrub step is due
+    reseal_pace: ResealPace     # when the next step of sealing grafted records again is due
     scrub_report: ScrubReport   # what the last pass to end found
     scrub_failing: bool         # the last scrub step could not run, and that is logged
     damage_logged: Option<DamagedAt>    # the last refused range the log names
@@ -241,6 +245,11 @@ pub struct Persist
     # sync fails EIO before it writes.
     fault_persist: bool
     fault_sync: bool
+
+# Records a reseal step writes again under a home's key: 512 KiB of the
+# default 128 KiB records, so a program waits on a step no longer than on a
+# small write.
+const RESEAL_STEP_RECORDS: i64 = 4
 
 # A home being unlocked, and how that went.
 struct HomeUnlock
@@ -357,6 +366,7 @@ pub fn persist_new(vol: *KernelVolume, dev: *BlockDevice, gate: SaveGate, clock:
         shadows: 0,
         node_budget: NODES_UNBOUNDED,
         scrub_pace: ScrubPace.new(mounted_at, SCRUB_PASS_NS),
+        reseal_pace: ResealPace.new(mounted_at),
         scrub_report: ScrubReport.none(),
         scrub_failing: false,
         damage_logged: None,
@@ -477,6 +487,41 @@ impl Persist
                 return Err(e)
         let deep = self.deep
         deep(scrub_body, self)
+
+    # A reseal_step, if one is due at the pace of fs/scrub_pace.ritz
+    # ResealPace: what kfs's tick calls beside the scrub.
+    pub fn reseal_later(self: @&Persist) -> Result<(), Errno>
+        let clock: fn() -> u64 = self.clock
+        let began: u64 = clock()
+        if not self.reseal_pace.is_due(began)
+            return Ok(())
+        match self.reseal_step()
+            Ok(more) =>
+                let ended: u64 = clock()
+                self.reseal_pace.stepped(ended, elapsed(ended, began), more)
+                Ok(())
+            Err(e) =>
+                self.reseal_pace.failed(clock())
+                Err(e)
+
+    # Seal again, under each open home's key, up to RESEAL_STEP_RECORDS of
+    # the records a graft brought into it (fs/homes.ritz), the commit owed.
+    # True while some are left.
+    pub fn reseal_step(self: @&Persist) -> Result<bool, Errno>
+        if self.vol == 0 as *KernelVolume or self.is_read_only()
+            return Ok(false)
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.volume()?
+        let homes: Vec<String> = vol.v.loaded()
+        var more: bool = false
+        for i in 0..homes.len()
+            checked<Option<u64>>(vol.v.open_dataset(homes[i].as_view()))?
+            if vol.v.holds_grafted()
+                if changed<bool>(self, vol.v.reseal_grafted(RESEAL_STEP_RECORDS))?
+                    more = true
+        checked<()>(vol.v.select(SYSTEM_DATASET))?
+        Ok(more)
 
     fn scrub_due(self: @Persist) -> bool
         if self.vol == 0 as *KernelVolume or self.is_read_only()
@@ -621,9 +666,9 @@ impl Persist
 
     # Load `key` for the home `home` (/home/<name>) from here until
     # lock_home. Its dataset is opened, or made when the pool has none, and
-    # a plain directory there is moved into it (fs/homes.ritz). A home whose
-    # dataset can't be made or filled stays the plain directory it was, and
-    # its files stay readable: Plain. Acces when `key` is not the dataset's;
+    # a plain directory there is grafted into it (fs/homes.ritz). A home
+    # whose dataset can't be made or grafted into stays the plain directory
+    # it was, and its files stay readable: Plain. Acces when `key` is not the dataset's;
     # on an Err the home reads as locked. Without a storage pool a home is
     # in the runtime tree: Plain.
     pub fn unlock_home(self: @&Persist, home: StrView, key: DatasetKey) -> Result<HomeState, Errno>
@@ -638,7 +683,10 @@ impl Persist
         let ran: Result<(), Errno> = deep(unlock, self)
         self.unlocking = None
         ran?
-        due.outcome
+        let state: HomeState = due.outcome?
+        let clock: fn() -> u64 = self.clock
+        self.reseal_pace.wake(clock())
+        Ok(state)
 
     # unlock_home's steps, under the gate. A home whose dataset is loaded was
     # settled when it was: whatever fails here drops the key. What the pool
@@ -676,11 +724,9 @@ impl Persist
                 self.drop_home(vol, home)
                 Err(e)
 
-    # A dataset for `home`, which has none, filled from the plain directory
-    # there; Plain, and nothing changed, when it can't be made or filled. On
-    # an Err the home is locked, and the next key load goes on from there: a
-    # part-filled dataset could not be taken back, or a filled one still has
-    # plain files to remove.
+    # A dataset for `home`, which has none, with the plain directory there
+    # grafted in; Plain, and nothing changed, when it can't be made or the
+    # graft is refused. On an Err the home is locked.
     fn make_home(self: @&Persist, vol: *KernelVolume, home: StrView, key: @DatasetKey,
                  salt: [16]u8) -> Result<HomeState, Errno>
         let name: StrView = home_name_of(home).unwrap_or("")
@@ -691,34 +737,36 @@ impl Persist
                     return Ok(HomeState.Plain)
                 self.reopen_due = true
                 return Err(volume_errno(why))
-        match home_fill(@&*vol, id, home, self.now())
-            Ok(move) =>
-                match self.finish_home(vol, id, @move)
-                    Ok(moved) => Ok(HomeState.Moved(moved))
+        match home_graft(@&*vol, id, home, self.now())
+            Ok(moved) =>
+                match self.finish_home(vol, id, moved)
+                    Ok(n) => Ok(HomeState.Moved(n))
                     Err(e) =>
                         self.drop_home(vol, home)
                         Err(e)
-            Err(_) =>
+            Err(why) =>
+                if vol.v.is_poisoned()
+                    self.drop_home(vol, home)
+                    return Err(volume_errno(why))
                 match vol.v.destroy_dataset(name)
                     Ok(_) => Ok(HomeState.Plain)
-                    Err(why) =>
+                    Err(gone) =>
                         self.drop_home(vol, home)
-                        Err(volume_errno(why))
+                        Err(volume_errno(gone))
 
-    # The unlocked dataset `id` as the home `home`, a move an earlier key
-    # load left unfinished finished: how many files moved into it.
+    # The unlocked dataset `id` as the home `home`, a plain entry a copy cut
+    # short left grafted in: how many inodes moved into it.
     fn settle_home(self: @&Persist, vol: *KernelVolume, id: u64,
                    home: StrView) -> Result<i64, Errno>
-        let move: Move = checked<Move>(home_fill(@&*vol, id, home, self.now()))?
-        self.finish_home(vol, id, @move)
+        let moved: i64 = checked<i64>(home_graft(@&*vol, id, home, self.now()))?
+        self.finish_home(vol, id, moved)
 
-    # The plain files `move` copied into dataset `id` removed and the
-    # dataset's shadow directory empty: how many files moved.
-    fn finish_home(self: @&Persist, vol: *KernelVolume, id: u64, move: @Move) -> Result<i64, Errno>
-        checked<()>(home_clear(@&*vol, move, self.now()))?
+    # The dataset `id`, which took `moved` inodes, with its shadow directory
+    # empty: `moved` again.
+    fn finish_home(self: @&Persist, vol: *KernelVolume, id: u64, moved: i64) -> Result<i64, Errno>
         checked<()>(vol.v.select(id))?
         self.empty_shadows(vol)?
-        Ok(move.files)
+        Ok(moved)
 
     # Wipe the key of every home `held` says no session holds one for: each
     # one's changes are committed and it reads as locked from here. A home

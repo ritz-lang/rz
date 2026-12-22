@@ -206,7 +206,10 @@
 #                        /bin/jamz in the terminal is refused the output),
 #                        prismd (`-- mode=prismd`, the stress
 #                        run with PRISMD_BOOTS), home (a write and a
-#                        read-back across a reboot of one /home disk) and
+#                        read-back across a reboot of one /home disk),
+#                        home-move (a login onto a storage disk's large
+#                        plain home moves it into its dataset well within
+#                        the greeter's patience) and
 #                        home-rebuild (rebuilding prism-image
 #                        must not touch PRISM_STORAGE). Not in the
 #                        default list: vulkan (`vulkan-samples sweep` from
@@ -287,7 +290,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # the gate runs them as several steps its boot pool overlaps. The pool is
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven split gpu elevate launch edit music prismd home home-rebuild"
+ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven split gpu elevate launch edit music prismd home home-move home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan vkcube-gpu vkcube-window vkmem"
@@ -370,7 +373,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven vulkan vkcube-gpu vkcube-window vkmem m1 gpu elevate launch edit music home-write home-read; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven vulkan vkcube-gpu vkcube-window vkmem m1 gpu elevate launch edit music home-write home-read home-move; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out" "$WORK/$b/serial.log"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -1774,6 +1777,60 @@ stage_prismd() {
 
 stage_home() {
     run_home_persist_stage
+}
+
+# The home-move gate: a login onto a storage disk whose plain
+# /home/harland holds more than the greeter can wait for a copy of (a
+# HOME_MOVE_BIG random file, random because a record of zeros is not
+# stored, and HOME_MOVE_FILES small ones). The login makes the home its own
+# keyed dataset, which must move it, not copy it: kfs says every file moved
+# within a quarter of the greeter's patience, the prompt comes within two
+# thirds of it, and a file of the home reads back from the dataset
+# (prism_m1.py home-move). The split stage's
+# machine has no storage disk, so its homes stay plain and nothing moves.
+HOME_MOVE_POOL_ID=686f6d652d6d6f76652d2d2d2d2d2d2d
+HOME_MOVE_BIG=320M
+HOME_MOVE_FILES=2000
+HOME_MOVE_PROBE=/home/harland/probe
+run_home_move_stage() {
+    local goliath2="$PROJECTS_DIR/goliath/build/debug/goliath2"
+    local root="$WORK/home-move.root" raw="$WORK/home-move.raw" disk="$WORK/home-move.qcow2"
+    local dir="$WORK/home-move" sha out rc=0
+    [ -x "$goliath2" ] || { echo "FAIL: $goliath2 is not built (build_os.sh builds it)" >&2; return 1; }
+    rm -rf "$root" "$raw" "$disk"
+    mkdir -p "$root/home/harland/many" "$dir"
+    head -c "$HOME_MOVE_BIG" /dev/urandom > "$root/home/harland/big" \
+        && head -c 4M /dev/urandom > "$root$HOME_MOVE_PROBE" \
+        && python3 -c 'import sys; [open(f"{sys.argv[1]}/f{i}", "w").write(f"small {i}\n") for i in range(int(sys.argv[2]))]' \
+            "$root/home/harland/many" "$HOME_MOVE_FILES" \
+        || { echo "FAIL: could not stage the plain home" >&2; return 1; }
+    sha="$(sha256sum "$root$HOME_MOVE_PROBE" | cut -d' ' -f1)"
+    "$goliath2" pack "$raw" --size 1G --pool-id "$HOME_MOVE_POOL_ID" "$root" >/dev/null \
+        && qemu-img convert -q -f raw -O qcow2 "$raw" "$disk" \
+        || { echo "FAIL: could not pack the plain home into the storage disk" >&2; return 1; }
+    rm -rf "$root" "$raw"
+    local machine=() word
+    for word in "${qemu_home[@]}"; do
+        machine+=("${word/file=$HOME_QCOW2,/file=$disk,}")
+    done
+    printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
+    out="$(python3 "$SCRIPT_DIR/prism_m1.py" home-move --qmp "$dir/qmp.sock" \
+        --serial "$dir/serial.log" --shots "$dir" --timeout "$TIMEOUT" \
+        --home /home/harland --files "$HOME_MOVE_FILES" \
+        --probe "$HOME_MOVE_PROBE" --probe-sha256 "$sha" -- \
+        qemu-system-x86_64 -audio none "${machine[@]}" -display none)" || rc=1
+    printf '%s\n' "$out"
+    if [ "$rc" -ne 0 ] && [ -f "$dir/serial.log" ]; then
+        echo "----- home-move serial log (kfs and the greeter) -----" >&2
+        grep -aE "kfs:|greeter|authd" "$dir/serial.log" | tail -40 | sed 's/^/  home-move: /' >&2
+    fi
+    rm -f "$disk"
+    return "$rc"
+}
+
+stage_home_move() {
+    run_home_move_stage || return 1
+    echo "PASS: a login onto a large plain home moves it into its dataset within the greeter's patience"
 }
 
 stage_home_rebuild() {

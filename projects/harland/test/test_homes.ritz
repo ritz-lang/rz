@@ -43,10 +43,16 @@ const POOL_SECTORS: u64 = 40960
 const SECTOR_BYTES: u64 = 512
 const UNLIMITED: i64 = -1
 const NEVER: i64 = -1
+# Small files a test removes to leave a full pool room for a dataset, not for
+# a copy of a 1 MB file: 8 of 64 KB.
+const GIVEN_BACK: i64 = 15
+# More reseal steps than a 4 MB file takes.
+const MANY_STEPS: i64 = 100
 
 struct RamDisk
     data: Vec<u8>
     writes: i64
+    sectors: u64                # sectors written
     allowed: i64                # writes that still land; UNLIMITED for all
     reads: i64
     bad_read: i64               # the read that fails, by number; NEVER for none
@@ -76,6 +82,7 @@ fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     if d.allowed > 0
         d.allowed -= 1
     d.writes += 1
+    d.sectors += count as u64
     match ram_run(dev, lba, count)
         Some(disk) =>
             for i in 0..disk.len
@@ -120,7 +127,9 @@ struct Rig
 fn rig_on(data: Vec<u8>) -> Rig
     Rig {
         dev: ram_device(null),
-        disk: RamDisk { data: data, writes: 0, allowed: UNLIMITED, reads: 0, bad_read: NEVER },
+        disk: RamDisk {
+            data: data, writes: 0, sectors: 0, allowed: UNLIMITED, reads: 0, bad_read: NEVER
+        },
         vol: box_empty<KernelVolume>()
     }
 
@@ -417,6 +426,122 @@ fn test_a_large_file_moves_whole() -> i32
             assert false, "the file reads"
     0
 
+# A big plain file, written and saved in aaron's home: its bytes.
+[[test_helper]]
+fn big_file(p: @&Persist, size: i64) -> Vec<u8>
+    var big: Vec<u8> = vec_zeroed<u8>(size)
+    for i in 0..size
+        big[i] = ((i * 31 + i / 4096) & 0xFF) as u8
+    let c: FileCommit = FileCommit {
+        path: "/home/aaron/big", data: big[0..size], mode: WriteMode.Keep, mtime: 7, excl: false
+    }
+    ok(p.write_file(@c))
+    ok(p.save())
+    big
+
+# The move takes the home's items, not its bytes: what a login waits for
+# does not grow with what the home holds.
+[[test]]
+fn test_a_large_home_moves_without_its_bytes_written_again() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    ok(p.mkdir(AARON, 448))
+    let size: i64 = 4000000
+    let big: Vec<u8> = big_file(@&p, size)
+    let before: u64 = r.disk.sectors
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    let moved: u64 = r.disk.sectors - before
+    assert moved < (size / 4) as u64 / SECTOR_BYTES, "a fraction of the file's sectors"
+    match text_at(@&p, "/home/aaron/big")
+        Ok(got) =>
+            let want: [u8] = big[0..size]
+            assert got.as_view().as_bytes().eq(@want), "every byte"
+        Err(_) =>
+            assert false, "the file reads"
+    0
+
+# Steps of the reseal of the homes' moved files until none is left: how
+# many there were.
+[[test_helper]]
+fn resealed(p: @&Persist) -> i64
+    var steps: i64 = 0
+    loop
+        steps += 1
+        match p.reseal_step()
+            Ok(more) =>
+                ok(p.save())
+                if not more
+                    return steps
+            Err(_) =>
+                assert false, "the reseal step runs"
+                return steps
+
+# Once the moved files are sealed again under the home's key the dataset
+# takes no plain record: a home that reads after a reboot has none.
+[[test]]
+fn test_a_moved_home_is_sealed_again_under_its_key() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    plain_home(@&p)
+    let size: i64 = 4000000
+    let big: Vec<u8> = big_file(@&p, size)
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    resealed(@&p)
+    assert resealed(@&p) == 1, "nothing is left"
+    locked(@&p, nobody, 1)
+    var again: Rig = rig_cut(@r)
+    var q: Persist = booted(@again)
+    unlocked(@&q, AARON, AARON_KEY, "unlocked")
+    plain_home_moved(@&q)
+    match text_at(@&q, "/home/aaron/big")
+        Ok(got) =>
+            let want: [u8] = big[0..size]
+            assert got.as_view().as_bytes().eq(@want), "every byte"
+        Err(_) =>
+            assert false, "the file reads"
+    0
+
+# True when a paced reseal at `now` took a step, which leaves a change owed;
+# the change is saved.
+[[test_helper]]
+fn reseal_stepped_at(p: @&Persist, now: u64) -> bool
+    g_now = now
+    ok(p.save())
+    ok(p.reseal_later())
+    let stepped: bool = p.pending
+    ok(p.save())
+    stepped
+
+# The kernel's tick seals a moved home again a small step at a time, each
+# followed by a rest, and is idle once nothing is left.
+[[test]]
+fn test_a_moved_home_is_sealed_again_at_a_pace() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    g_now = SECOND_NS
+    p.clock = manual_clock
+    plain_home(@&p)
+    big_file(@&p, 4000000)
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    assert reseal_stepped_at(@&p, SECOND_NS), "the unlock makes a step due"
+    assert not reseal_stepped_at(@&p, SECOND_NS), "then a rest"
+    var now: u64 = SECOND_NS
+    var steps: i64 = 1
+    while steps < MANY_STEPS
+        now += SECOND_NS
+        if not reseal_stepped_at(@&p, now)
+            break
+        steps += 1
+    assert 2 < steps < MANY_STEPS, "a 4 MB file takes several steps, then the pass ends"
+    let later: u64 = now + 1000 * SECOND_NS
+    assert not reseal_stepped_at(@&p, later), "idle with nothing left"
+    match p.unlock_home(JIMMY, key_of(JIMMY_KEY))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "jimmy's home unlocks"
+    assert p.reseal_pace.is_due(later), "an unlock wakes the pass"
+    0
+
 # Cut the power after write `k` of the move of a plain home, boot, and load
 # the key again: the home is whole either way. The writes the move took.
 [[test_helper]]
@@ -566,8 +691,15 @@ fn test_a_home_that_can_not_be_made_stays_plain_and_readable() -> i32
     p.salt = no_entropy
     refused(p.unlock_home(AARON, key_of(AARON_KEY)), Errno.NoDev)
     plain_home_moved(@&p)
-    # Too full for a copy of what the home holds
-    p.salt = next_salt
+    0
+
+# A move writes no copy of the home's bytes, so a pool too full for one
+# still moves it.
+[[test]]
+fn test_a_home_moves_in_a_pool_too_full_for_a_copy_of_it() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    plain_home(@&p)
     var filler: Vec<u8> = vec_zeroed<u8>(1000000)
     for i in 0..filler.len()
         filler[i] = ((i * 7 + i / 512) & 0xFF) as u8
@@ -590,8 +722,29 @@ fn test_a_home_that_can_not_be_made_stays_plain_and_readable() -> i32
         ok(p.save())
         i += 1
     assert i < 40, "the pool fills"
-    unlocked(@&p, AARON, AARON_KEY, "plain")
-    assert not p.reopen_due, "a refusal costs the pool nothing it had not saved"
+    # Then with small files, GIVEN_BACK of which are given back: room
+    # for the dataset, half what a copy of the filler needs
+    var n: i64 = 0
+    while n < 200
+        var path: String = string_new()
+        format_into(@&path, "/var/small{n}")
+        let small: FileCommit = FileCommit {
+            path: path.as_view(), data: filler[0..65536], mode: WriteMode.Keep, mtime: 7,
+            excl: false
+        }
+        if p.write_file(@small).is_err()
+            break
+        ok(p.save())
+        n += 1
+    assert GIVEN_BACK <= n < 200, "the small files fill what is left"
+    for k in 0..GIVEN_BACK
+        var gone: String = string_new()
+        format_into(@&gone, "/var/small{k}")
+        ok(p.remove(gone.as_view(), RemoveKind.File))
+    for _ in 0..4
+        ok(p.save())
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    assert not p.reopen_due, "the move costs the pool nothing it had not saved"
     plain_home_moved(@&p)
     0
 

@@ -343,6 +343,46 @@ def _authd_reject_delay_ms(src: Path = AUTHD_SRC) -> int:
 
 AUTHD_REJECT_DELAY_MS = _authd_reject_delay_ms()
 
+# authd's channel waits this long for each reply; the greeter gives a login
+# up after it (projects/authd/lib/ipc_channel.ritz), read so the two cannot
+# drift.
+AUTHD_CHANNEL_SRC = AUTHD_SRC.parent / "ipc_channel.ritz"
+
+
+def _authd_patience_ms(src: Path = AUTHD_CHANNEL_SRC) -> int:
+    m = re.search(r"^pub const DEFAULT_PATIENCE_MS: i64 = (\d+)$", src.read_text(), re.M)
+    if m is None:
+        raise SystemExit(f"no DEFAULT_PATIENCE_MS in {src}")
+    return int(m.group(1))
+
+
+AUTHD_PATIENCE_MS = _authd_patience_ms()
+# A home's move into its dataset takes at most a quarter of the greeter's
+# patience on the guest's clock, which a loaded host stretches least: a
+# move that copies the home's bytes fails here. The login's prompt comes
+# within two thirds of it on the host's, so the greeter never gave up.
+HOME_MOVE_MAX_MS = AUTHD_PATIENCE_MS // 4
+HOME_MOVE_BOUND_S = AUTHD_PATIENCE_MS * 2 / 3 / 1000
+GREETER_GAVE_UP = "prism-greeter: authd did not answer"
+_HOME_MOVED = re.compile(
+    r"kfs: (/home/[^:\s]+): its own dataset now, (\d+) files moved in, (\d+) ms")
+
+
+@dataclass(frozen=True)
+class HomeMoved:
+    files: int
+    ms: int
+
+
+def home_moved(text: str, home: str) -> HomeMoved | None:
+    """How many files kfs says moved into `home`'s dataset in `text`, and
+    how long the unlock that moved them took; None when it says nothing of
+    `home`."""
+    for m in _HOME_MOVED.finditer(text):
+        if m.group(1) == home:
+            return HomeMoved(int(m.group(2)), int(m.group(3)))
+    return None
+
 Rgb = tuple[int, int, int]
 
 # prismterm's glass. Theme.terminal() is Theme.translucent()
@@ -2207,7 +2247,13 @@ def selftest() -> int:
     if track_sent(16) != f"session: sent `open {TRACK_WAV}` to pid 16":
         print(f"FAIL: selftest track sent {track_sent(16)!r}")
         return EXIT_FAIL
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, pane gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, the note's cells, cursor, selection and serial marks, clipboard copy and paste, launcher files, launcher frame, doom's menu, a window's face, music opens)")
+    moved_log = ("kfs: /home/jimmy: unlocked\n"
+                 "kfs: /home/harland: its own dataset now, 2104 files moved in, 812 ms\n")
+    if (home_moved(moved_log, "/home/harland") != HomeMoved(2104, 812)
+            or home_moved(moved_log, "/home/jimmy") is not None):
+        print(f"FAIL: selftest home moved {moved_log!r}")
+        return EXIT_FAIL
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, pane gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, the note's cells, cursor, selection and serial marks, clipboard copy and paste, launcher files, launcher frame, doom's menu, a window's face, music opens, a home moved)")
     return 0
 
 
@@ -5003,6 +5049,88 @@ def _live_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("qemu", nargs=argparse.REMAINDER)
 
 
+def _login_onto_moved_home(state: Watch, qmp: fbcon_screen.Qmp) -> float | None:
+    """The name and the right password at the greeter, then the prompt:
+    the seconds from the password's Enter to the prompt, None when the
+    prompt takes past HOME_MOVE_BOUND_S or the greeter gave the login up."""
+    ready = state.wait(qmp, "prismd's ready line", lambda _q: parse_ready(_serial(state.serial_path)))
+    if ready is None:
+        return None
+    print(f"READY {ready.strip()}")
+    art = _art()
+    if state.wait_frame(qmp, "the greeter's login",
+                        lambda f: login_field(f) == art.k.name_prompt) is None:
+        return None
+    if not state.give_name(qmp, "HOMEMOVE"):
+        return None
+    since = len(_serial(state.serial_path))
+    state.send(qmp, prism_session.PASSWORD)
+    entered = time.monotonic()
+    while time.monotonic() - entered < HOME_MOVE_BOUND_S:
+        if GREETER_GAVE_UP in _serial_since(state, since):
+            print(f"FAIL: HOMEMOVE: the greeter gave the login up ({GREETER_GAVE_UP!r}) "
+                  f"after {time.monotonic() - entered:.1f} s")
+            return None
+        frame = state.shot(qmp)
+        if frame is not None and frame.screen().prompt_ready():
+            return time.monotonic() - entered
+        time.sleep(POLL_S)
+    print(f"FAIL: HOMEMOVE: no prompt {HOME_MOVE_BOUND_S:.0f} s after the password "
+          f"(two thirds of the greeter's {AUTHD_PATIENCE_MS} ms patience)")
+    return None
+
+
+def home_move(args: argparse.Namespace) -> int:
+    """HOMEMOVE: a login onto a plain home of `--files` files or more that
+    moves into its own dataset reaches the prompt within HOME_MOVE_BOUND_S,
+    kfs says the files moved within HOME_MOVE_MAX_MS, and `--probe`, one of
+    them, reads back with SHA-256 `--probe-sha256` from the dataset."""
+    state = _start(args)
+    if state is None:
+        return EXIT_SETUP
+    qemu = state.qemu
+    try:
+        qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
+        took = _login_onto_moved_home(state, qmp)
+        if took is None:
+            return EXIT_FAIL
+        print(f"HOMEMOVE the prompt came {took:.1f} s after the password "
+              f"(bound {HOME_MOVE_BOUND_S:.0f} s)")
+        moved = state.wait(qmp, f"kfs to move {args.home} into its dataset",
+                           lambda _q: home_moved(_serial(state.serial_path), args.home))
+        if moved is None:
+            return EXIT_FAIL
+        if moved.files < args.files:
+            print(f"FAIL: HOMEMOVE: kfs moved {moved.files} files into {args.home}'s dataset, "
+                  f"not the {args.files} or more the disk holds")
+            return EXIT_FAIL
+        if moved.ms > HOME_MOVE_MAX_MS:
+            print(f"FAIL: HOMEMOVE: the move took {moved.ms} ms, past {HOME_MOVE_MAX_MS} ms "
+                  f"(a quarter of the greeter's patience)")
+            return EXIT_FAIL
+        print(f"HOMEMOVE kfs moved {moved.files} files into {args.home}'s dataset "
+              f"in {moved.ms} ms (bound {HOME_MOVE_MAX_MS} ms)")
+        if _run(state, qmp, f"sha256sum {args.probe}", f"{args.probe_sha256}  {args.probe}") is None:
+            frame = state.shot(qmp)
+            if frame is not None:
+                for line in frame.screen().lines:
+                    if line.strip():
+                        print(f"  screen: {line}")
+            return EXIT_FAIL
+        print(f"HOMEMOVE {args.probe} reads back from the dataset")
+        print(f"PASS: a login onto a {args.files}-file home moved it into its dataset "
+              f"in {moved.ms} ms, the prompt within {HOME_MOVE_BOUND_S:.0f} s")
+        return 0
+    except (OSError, ConnectionError) as e:
+        print(f"FAIL: QMP: {e}")
+        return EXIT_FAIL
+    finally:
+        state.timeline.enter("stop")
+        qemu.kill()
+        qemu.wait()
+        print(state.timeline.report(state.shots))
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -5021,6 +5149,12 @@ def main(argv: list[str]) -> int:
     li.add_argument("--repository", required=True, help="the apk repository's URL, as the guest reaches it")
     li.add_argument("--package", required=True, help="the package to install, a program of the same name")
     _live_args(li)
+    hm = sub.add_parser("home-move", help="boot QEMU, log in onto a plain home that moves into its dataset")
+    hm.add_argument("--home", required=True, help="the home kfs moves, /home/<name>")
+    hm.add_argument("--files", type=int, required=True, help="the fewest files the home holds")
+    hm.add_argument("--probe", required=True, help="a file of the home the guest hashes")
+    hm.add_argument("--probe-sha256", required=True, help="its SHA-256, as sha256sum prints it")
+    _live_args(hm)
     mu = sub.add_parser("music", help="boot QEMU to a prompt, start Music and play a WAV from the launcher")
     _live_args(mu)
     vk = sub.add_parser("vkcube-gpu", help="boot the Venus machine to a prompt and run vkcube --gpu in a window")
@@ -5045,6 +5179,8 @@ def main(argv: list[str]) -> int:
         return linux(args)
     if args.cmd == "music":
         return music(args)
+    if args.cmd == "home-move":
+        return home_move(args)
     if args.cmd == "vkcube-gpu":
         return vkcube_gpu(args)
     return watch(args)

@@ -61,7 +61,7 @@ import goliath.dataset_item {
     name_item_encode, name_item_key, public_item_key, public_item_own_key, tree_item_id,
     tree_item_key
 }
-import goliath.pool_key { KeyError, Keyring, Sealer, SealTag, RecordKeys }
+import goliath.pool_key { KeyError, Keyring, Sealer, SealTag, RecordKeys, DATASET_INDEX_BIT }
 import goliath.record_cache { RecordCache }
 import goliath.tier { Tier }
 import goliath.gang { GangHeader, GangPiece, GangError, GANG_MAX_PIECES, GANG_HEADER_BLOCKS }
@@ -314,6 +314,7 @@ pub struct DatasetTree
     locked: bool            # the tree is wiped or was never read; only `unlock` reads it
     keys: Keyring
     node_budget: i64        # loaded nodes the tree keeps between operations (`set_node_budget`)
+    grafted: bool           # holds records a graft brought, sealed as the system dataset's are
 
 # The datasets of one pool and their groups, over a device `D` and a space
 # map `A`. The root tree is `sets[0]`; the others are those opened here.
@@ -357,6 +358,7 @@ fn system_tree(tree: Tree, keys: Keyring) -> DatasetTree
         locked: false,
         keys: keys,
         node_budget: NODES_UNBOUNDED,
+        grafted: false,
     }
 
 fn groups_of<D, A>(dev: D, space: A, system: DatasetTree, last: Option<Committed>) -> Groups<D, A>
@@ -439,9 +441,20 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
 
     # True when a plain record is refused: the pool is under the machine
     # key, or the dataset has been under its own since it was made, so
-    # whatever wrote one did not hold the key.
+    # whatever wrote one did not hold the key. A dataset that took a graft
+    # takes the system dataset's plain records until they are sealed again:
+    # its sealed leaves hold each record's hash.
     pub fn refuses_plain(self: @Groups<D, A>) -> bool
-        self.at != 0 or self.sets[0].keys.refuses_plain()
+        (self.at != 0 and not self.sets[self.at].grafted) or self.sets[0].keys.refuses_plain()
+
+    # True when the selected dataset holds records a graft brought.
+    pub fn is_grafted(self: @Groups<D, A>) -> bool
+        self.sets[self.at].grafted
+
+    # Mark the selected dataset as holding records a graft brought, or, with
+    # false, as holding none any more.
+    pub fn set_grafted(self: @&Groups<D, A>, grafted: bool)
+        self.sets[self.at].grafted = grafted
 
     # Seal a file record's `pt` into `ct` under the data key: Plain for a
     # plain pool, whose records are written as they are, and Locked when the
@@ -455,7 +468,14 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # Locked when that key is the dataset's and it is not loaded, NoEntry
     # when no key of that table is held.
     pub fn open_data(self: @Groups<D, A>, tag: @SealTag, ct: [u8], pt: [u8]) -> Result<(), KeyError>
-        self.sets[self.at].keys.opener(tag.key_index)?.data.open(tag, "", ct, pt)
+        self.ring_for(tag.key_index).opener(tag.key_index)?.data.open(tag, "", ct, pt)
+
+    # The keyring that opens a record under key index `index`: a grafted
+    # record under the machine key opens with the system dataset's.
+    fn ring_for(self: @Groups<D, A>, index: u32) -> @Keyring
+        if self.sets[self.at].grafted and index < DATASET_INDEX_BIT
+            return @self.sets[0].keys
+        @self.sets[self.at].keys
 
     # The sealer new log records are sealed with: None when they are
     # written plain, Locked when the dataset's key is not loaded.
@@ -881,6 +901,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
             locked: locked,
             keys: keys,
             node_budget: budget,
+            grafted: false,
         })
         self.at = self.sets.len() - 1
 
@@ -1175,8 +1196,12 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
 
     # The selected dataset's root in the newest committed state.
     fn committed_root(self: @Groups<D, A>) -> Option<Edge>
-        if self.at != 0
-            return self.sets[self.at].root
+        self.committed_root_of(self.at)
+
+    # Dataset `i`'s root in the newest committed state.
+    fn committed_root_of(self: @Groups<D, A>, i: i64) -> Option<Edge>
+        if i != 0
+            return self.sets[i].root
         match self.last
             Some(c) => Some(c.root)
             None => None
@@ -1209,6 +1234,36 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         if self.at != 0
             return Ok(())
         self.lock()
+
+    # Drop every change of the open group, for an operation that ran on a
+    # pool it found saved and changed nothing but trees: each dataset it
+    # changed is read again from its committed root. Unsaved, changing
+    # nothing, when a quiesced group waits, the open group freed a block or
+    # a changed dataset was never committed; a root that does not read
+    # poisons the groups. What a dataset holds beside its tree (its grafted
+    # mark, what is promised it) is the caller's to put back.
+    pub fn rewind(self: @&Groups<D, A>) -> Result<(), TxgError>
+        if self.frozen.is_some()
+            return Err(TxgError.Unsaved)
+        let open: u64 = self.open_txg()
+        for i in 0..self.frees.len()
+            if self.frees[i].txg == open
+                return Err(TxgError.Unsaved)
+        for i in 0..self.sets.len()
+            if self.set_dirty(i) and self.committed_root_of(i).is_none()
+                return Err(TxgError.Unsaved)
+        for i in 0..self.sets.len()
+            if self.set_dirty(i)
+                let root: Edge = match self.committed_root_of(i)
+                    Some(e) => e
+                    None => unreachable("checked above")
+                match tree_reload(@&self.sets[i].tree, @&self.dev, root, open)
+                    Ok(_) => pass
+                    Err(e) =>
+                        self.poisoned = true
+                        return Err(TxgError.Tree(e))
+                self.sets[i].dirty_bytes = 0
+        Ok(())
 
     # Refuse every operation from here, as a failed sync does: what is in
     # memory is not a state any commit may make durable.

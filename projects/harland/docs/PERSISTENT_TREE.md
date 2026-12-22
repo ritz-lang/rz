@@ -222,14 +222,25 @@ rest of the pool, `/var` among it, is the system dataset.
   without it. A key load that fails leaves the home locked in the same way,
   and the pool in use; before one the pool is saved. After a boot every home starts
   locked.
-- **Moving in.** A home that was a plain directory is copied into its new
-  dataset, committed, and then removed from the system dataset, before the
-  login goes on. A cut anywhere in that loses nothing, and the next login
-  finishes it. If the pool has no room for the copy, or the copy fails, the
-  dataset is taken back and the home stays the plain directory it was: the
-  login works, and the kernel log says `kept as a plain directory`. The
-  blocks the plain files held are freed, not erased: they keep their bytes
-  until something is written over them.
+- **Moving in.** A home that was a plain directory is grafted into its new
+  dataset before the login goes on (Goliath's `Volume.graft`): its files'
+  items move from the system dataset's tree into the dataset's in one
+  commit, and no file's bytes are written again, so the move costs about
+  what the home's metadata does, not its size. A cut leaves the home whole,
+  either all plain or all moved, and the kernel log says how many files
+  moved and how long that took. What an older kernel's copy left in the
+  dataset when a cut stopped it is finished: the plain entries replace
+  their copies, and a file only the dataset has stays.
+  If the pool has no room for the move, or it fails, the dataset is taken
+  back and the home stays the plain directory it was: the login works, and
+  the kernel log says `kept as a plain directory`.
+- **Sealed again.** The moved files keep the machine key's seal until a
+  background pass, a step of a few records at a time from the kernel's
+  tick, each followed by a rest nine times its length, seals them under the
+  home's key; the pass resumes from its cursor after a reboot. Until it
+  ends, a reader of the disk with the machine key can read those files; the
+  blocks they held before are freed, not erased, and keep their bytes until
+  something is written over them.
 - **Reading a locked home.** A program that needs a file of a home before
   its login, as sshd needs `~/.ssh/authorized_keys`, cannot read it once
   that home is a dataset.

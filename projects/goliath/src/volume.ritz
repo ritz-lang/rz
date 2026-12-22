@@ -70,12 +70,15 @@ import goliath.dataset_key {
 }
 import goliath.file_data { Owner, Stamp, file_stat, file_read, file_reseal, symlink_read }
 import goliath.file_records { FileError }
+import goliath.graft {
+    Graft, GraftError, ResealItem, graft_apply, graft_plan, reseal_key
+}
 import goliath.dataset_item { DatasetKind, SYSTEM_DATASET }
-import goliath.pool_key { KeyError, RecordKeys, Sealer }
-import goliath.ref { Laddr }
+import goliath.pool_key { KeyError, RecordKeys, Sealer, DATASET_INDEX_BIT }
+import goliath.ref { Laddr, FLAG_ENCRYPTED, edge_decode }
 import goliath.inode { Inode, InodeKind, INLINE_MAX, inode_decode, inode_key_decode }
 import goliath.names { NameError, NameHash, SipNames, name_check }
-import goliath.record { RecordSize, KIND_EXTENT, link_key }
+import goliath.record { RecordAt, RecordSize, KIND_EXTENT, link_key }
 import goliath.tree { NodeStore, Item, StoreError }
 import goliath.tier { Tier }
 import goliath.txg {
@@ -156,7 +159,9 @@ pub enum VolumeError
     LogDamaged              # the intent log lost a synced change, or holds one no key holder wrote
     ReplayDue               # a locked dataset's log holds operations: only a load may change it
     NotAShareItem           # the key is not one of the items share.ritz keeps
-    HandlesOpen             # a dataset with open files is not destroyed
+    HandlesOpen             # open files: no dataset destroyed, no file of a graft moved
+    LinkedOutside           # a file below the directory a graft moves has a name outside it
+    TooManyToMove           # more files below the directory than the graft was let move
 
 impl VolumeError
     # What went wrong, as a tool prints it: "no such file", "the pool is full".
@@ -191,6 +196,8 @@ impl VolumeError
             VolumeError.ReplayDue => "the locked dataset's intent log waits for its key"
             VolumeError.NotAShareItem => "the item is not a share item"
             VolumeError.HandlesOpen => "the dataset has open files"
+            VolumeError.LinkedOutside => "a file below the directory has a name outside it"
+            VolumeError.TooManyToMove => "the directory holds more files than one graft moves"
 
 # What a path is.
 pub struct VolumeStat
@@ -276,6 +283,35 @@ fn dir_error(why: DirError) -> VolumeError
         DirError.Full => VolumeError.Full
         DirError.TooManyLinks => VolumeError.TooManyLinks
         DirError.File(f) => file_error(f)
+
+fn graft_error(why: GraftError) -> VolumeError
+    match why
+        GraftError.LinkedOutside => VolumeError.LinkedOutside
+        GraftError.TooMany => VolumeError.TooManyToMove
+        GraftError.Dir(d) => dir_error(d)
+        GraftError.Txg(t) => txg_error(t)
+        GraftError.Format(_) => VolumeError.Io
+
+fn via_graft<T>(r: Result<T, GraftError>) -> Result<T, VolumeError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(graft_error(why))
+
+# True for an Extent value whose record is sealed under a dataset's own key.
+fn own_sealed(value: [u8]) -> bool
+    match edge_decode(value)
+        Ok(edge) =>
+            let sealed: bool = (edge.want.flags & FLAG_ENCRYPTED) != 0
+            sealed and edge.want.key_index >= DATASET_INDEX_BIT
+        Err(_) => false
+
+# The record after record `index` of inode `ino`; inode 0 past the last.
+fn record_after(ino: u64, index: u64) -> RecordAt
+    if index != 0xFFFFFFFFFFFFFFFF
+        return RecordAt { ino: ino, index: index + 1 }
+    if ino == 0xFFFFFFFFFFFFFFFF
+        return RecordAt { ino: 0, index: 0 }
+    RecordAt { ino: ino + 1, index: 0 }
 
 fn via_dir<T>(r: Result<T, DirError>) -> Result<T, VolumeError>
     match r
@@ -506,12 +542,6 @@ pub struct Volume<D, A>
     at: i64                     # the dataset operations go to: an index of `sets`, and `g`'s choice
     logged: bool                # changes run through each `log`; without it, straight to `g`
     pool_id: [16]u8
-
-# Where a pass that writes every record again (share.ritz) has got to: its
-# next record is the first at or after record `index` of inode `ino`.
-pub struct RecordAt
-    ino: u64
-    index: u64
 
 # A change to a dataset's share items (share.ritz), made durable at once:
 # each item put, each key removed, and, with Some, the dataset's new key.
@@ -1342,11 +1372,24 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
                 self.g.load_keys(None)
                 return Err(txg_error(why))
         self.sets[self.at].key = KeyState.Loaded(key)
+        match self.note_graft()
+            Ok(_) => pass
+            Err(why) =>
+                self.drop_key()
+                return Err(why)
         match self.catch_up()
             Ok(_) => Ok(())
             Err(why) =>
                 self.drop_key()
                 Err(why)
+
+    # Take the records a graft brought while the dataset's reseal cursor
+    # says some are left (graft.ritz).
+    fn note_graft(self: @&Volume<D, A>) -> Result<(), VolumeError>
+        let key: [17]u8 = reseal_key()
+        let found: Option<Vec<u8>> = via_txg<Option<Vec<u8>>>(self.g.get(@key))?
+        self.g.set_grafted(found.is_some())
+        Ok(())
 
     # Bring the dataset whose key was just loaded to where an open leaves
     # one: its waiting log replayed, its inodes seen, its truncates finished.
@@ -1492,6 +1535,47 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
         from: RecordAt,
         budget: i64,
     ) -> Result<Option<RecordAt>, VolumeError>
+        self.reseal_from(from, budget, false)
+
+    # True while the selected dataset holds records a graft brought that
+    # are not sealed under its key yet (`reseal_grafted`).
+    pub fn holds_grafted(self: @Volume<D, A>) -> bool
+        self.g.is_grafted()
+
+    # Seal again under the selected dataset's key, in the open group, up to
+    # `budget` of the records a graft brought, from its reseal cursor: true
+    # while some are left, false once the cursor is gone. The step that
+    # reaches the end removes the cursor, and the dataset refuses plain
+    # records from then on. Locked while the key is not loaded.
+    pub fn reseal_grafted(self: @&Volume<D, A>, budget: i64) -> Result<bool, VolumeError>
+        self.unlocked()?
+        let key: [17]u8 = reseal_key()
+        let value: Vec<u8> = match via_txg<Option<Vec<u8>>>(self.g.get(@key))?
+            Some(v) => v
+            None => return Ok(false)
+        let cursor: ResealItem = match ResealItem.decode(value[0..value.len()])
+            Ok(found) => found
+            Err(_) => return Err(VolumeError.Io)
+        let cost: Cost = Cost { changes: TreeChanges.of(1, 1), data: 0, log: 0, tier: Tier.Write }
+        self.reserve(@cost)?
+        match self.reseal_from(cursor.next, budget, true)?
+            Some(next) =>
+                let moved: [24]u8 = ResealItem { next: next }.encode()
+                via_txg<()>(self.g.insert(@key, @moved))?
+                Ok(true)
+            None =>
+                via_txg<bool>(self.g.remove(@key))?
+                self.g.set_grafted(false)
+                Ok(false)
+
+    # `reseal_records`, passing over, when `foreign` is set, every record
+    # already sealed under one of the dataset's own keys.
+    fn reseal_from(
+        self: @&Volume<D, A>,
+        from: RecordAt,
+        budget: i64,
+        foreign: bool,
+    ) -> Result<Option<RecordAt>, VolumeError>
         self.unlocked()?
         var at: RecordAt = from
         var done: i64 = 0
@@ -1513,6 +1597,12 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
                 at = RecordAt { ino: at.ino + 1, index: 0 }
                 continue
             let index: u64 = endian_read_u64_be(key, 9)
+            if foreign and own_sealed(item.value[0..item.value.len()])
+                done += 1
+                at = record_after(ino, index)
+                if at.ino == 0
+                    return Ok(None)
+                continue
             let r: i64 = via_file<i64>(record_bytes(@&self.g, ino, self.records))?
             let cost: Cost = write_cost(@&self.g, r, 0, r)
             self.reserve(@cost)?
@@ -1530,6 +1620,77 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
             else
                 at = RecordAt { ino: ino, index: index + 1 }
         Ok(Some(at))
+
+    # Move what the system dataset holds below directory `dir` into the
+    # same directory of the selected dataset, whose key is loaded, and
+    # commit (graft.ritz): records are not written again, and keep the keys
+    # they were sealed under. The system's `dir` is left empty; an entry
+    # the dataset has of the same name is replaced, a directory merged into.
+    # How many inodes moved. Refused, nothing changed, with Locked, NoKey
+    # for the system dataset itself, NotADirectory, HandlesOpen while a
+    # file below `dir` is open, LinkedOutside when one has a name outside
+    # it and NoSpace when the pool has no room for the nodes it changes. A
+    # power cut leaves the directory whole on one side.
+    pub fn graft(
+        self: @&Volume<D, A>,
+        dir: StrView,
+        most: i64,
+        now: i64,
+    ) -> Result<i64, VolumeError>
+        if self.at == 0
+            return Err(VolumeError.NoKey)
+        let target: i64 = self.at
+        let to: Child = self.resolve(dir)?
+        self.go(0)
+        let from: Result<Child, VolumeError> = self.resolve(dir)
+        self.go(target)
+        let source: Child = from?
+        if not to.kind.is_directory() or not source.kind.is_directory()
+            return Err(VolumeError.NotADirectory)
+        self.commit()?
+        let planned: Result<Graft, GraftError> = graft_plan(
+            @&self.g, @self.names, SYSTEM_DATASET, source.ino, self.sets[target].id, to.ino,
+            self.sets[target].next_ino, most,
+        )
+        self.go(target)
+        let plan: Graft = via_graft<Graft>(planned)?
+        let moved: [u64] = plan.moved()
+        for i in 0..moved.len
+            if self.sets[0].open.counts.contains(moved[i] as i64)
+                return Err(VolumeError.HandlesOpen)
+        # Priced by what it did, not by the worst case of each item, which a
+        # home of many files would never fit: the open group holds only the
+        # graft, so the nodes it left dirty are its exact cost, and what does
+        # not fit is dropped. The source gives back what the target takes, so
+        # a full pool still grafts.
+        let stamp: Stamp = self.stamp(now)
+        let applied: Result<(), GraftError> = graft_apply(@plan, @&self.g, @self.names, stamp)
+        self.go(target)
+        match applied
+            Ok(_) => pass
+            Err(why) =>
+                self.rewind_graft()?
+                return Err(graft_error(why))
+        if self.g.room(Tier.Reclaim) < 0
+            self.rewind_graft()?
+            return Err(VolumeError.NoSpace(Tier.Reclaim))
+        self.sets[target].next_ino = plan.next_ino()
+        match self.commit()
+            Ok(_) => Ok(moved.len)
+            Err(why) =>
+                self.g.poison()
+                Err(why)
+
+    # Drop a graft that did not complete, the selected dataset its target.
+    # What cannot be dropped poisons the volume: the open group holds part
+    # of the graft.
+    fn rewind_graft(self: @&Volume<D, A>) -> Result<(), VolumeError>
+        match self.g.rewind()
+            Ok(_) => pass
+            Err(why) =>
+                self.g.poison()
+                return Err(txg_error(why))
+        self.note_graft()
 
     # True when the dataset has a key, loaded or not.
     pub fn has_key(self: @Volume<D, A>) -> bool

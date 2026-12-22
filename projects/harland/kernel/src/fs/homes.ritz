@@ -7,32 +7,28 @@
 # home at the path it is mounted at, so a path means the same in either
 # tree, and its own shadow directory lies outside every home.
 #
-# A home that was a plain directory of the system dataset is moved into its
-# dataset when the key first arrives: every entry is copied and committed,
-# then the plain ones are removed. A plain entry left in a home that has a
-# dataset therefore means the move was cut short, and the next key load
-# finishes it. The dataset holds nothing a program wrote until then. A file
-# with two names, one of them removed before the cut, comes out as two files.
+# A home that was a plain directory of the system dataset is grafted into
+# its dataset when the key first arrives (goliath's Volume.graft): its items
+# move in one commit and its records stay where they are, so the login waits
+# for the home's metadata, not its bytes, and a power cut leaves it whole on
+# one side. A plain entry left in a home that has a dataset is one a copy
+# cut short left; the next key load grafts it, replacing its copy. The
+# records the graft brought are sealed again under the home's key
+# afterwards, a step at a time (Persist.reseal_step).
 #
 # Pure (goliath only), so test/test_homes.ritz runs it on a RAM disk.
 
-import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { span_from_vec }
-import ritzlib.string { String, string_from }
-import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.strview { StrView }
 import goliath.dataset_item { SYSTEM_DATASET }
-import goliath.volume { FileHandle, VolumeEntry, VolumeStat, VolumeError }
+import goliath.volume { VolumeError, VolumeStat }
 import fs.g2 { KernelVolume }
 import fs.home_keys { home_keys_wipe_with, home_name_of }
 import fs.route { HOME_DIR }
 
 # The bits of a home made with its dataset, 0755, as adduser makes one.
 const HOME_MODE: u32 = 493
-
-# Bytes of a file moved at a time.
-const MOVE_PIECE: i64 = 1048576
 
 # The home `path` is at or below: a view of its /home/<name>. None for
 # /home itself and anything outside it.
@@ -46,45 +42,28 @@ pub fn home_of_path(path: StrView) -> Option<StrView>
         return None
     Some(home)
 
-# A file with several names, moved under its first.
-struct MovedLink
-    ino: u64
-    path: String
-
-# A home being moved from the system dataset into its own, `id`.
-pub struct Move
-    id: u64
-    dirs: Vec<String>           # every directory of the plain home, parents first
-    links: Vec<MovedLink>
-    files: i64
+# The most inodes a home's graft moves. The move holds both trees' changed
+# nodes in the kernel heap until its commit, about 2 KiB an inode,
+# so this bounds that near 400 MiB; a larger home stays plain.
+const HOME_GRAFT_INODES_MAX: i64 = 200_000
 
 # Make the held, unlocked dataset `id` the home at `home`: its directories
-# made, and what the system dataset has below that path copied in and
-# committed. The plain home is untouched, so on an Err a dataset made for
-# this can be destroyed. From an Ok on the dataset is the home: `home_clear`
-# removes what it copied.
-pub fn home_fill(vol: @&KernelVolume, id: u64, home: StrView, now: i64) -> Result<Move, VolumeError>
-    var move: Move = Move { id: id, dirs: vec_new<String>(), links: vec_new<MovedLink>(), files: 0 }
+# made, with the plain home's mode and time, and what the system dataset
+# has below that path grafted in, committed. How many inodes moved; on an
+# Err nothing moved and a dataset made for this can be destroyed.
+pub fn home_graft(vol: @&KernelVolume, id: u64, home: StrView, now: i64) -> Result<i64, VolumeError>
     vol.v.select(SYSTEM_DATASET)?
     made_dir(vol, home, HOME_MODE, now)?
-    let mode: u32 = vol.v.stat(home)?.mode
+    let plain: VolumeStat = vol.v.stat(home)?
     let left: bool = vol.v.entries(home)?.len() > 0
     vol.v.select(id)?
     made_dir(vol, HOME_DIR, HOME_MODE, now)?
-    if made_dir(vol, home, mode, now)? or left
-        move.dirs.push(string_from(home))
-        move.copy_in(vol, now)?
+    if made_dir(vol, home, plain.mode, now)?
+        vol.v.set_mtime(home, plain.mtime_ns)?
+    if not left
         vol.v.commit()?
-    Ok(move)
-
-# Remove the plain files `move` copied, committed on return. An Err leaves
-# some of them, which the next `home_fill` of the home finds.
-pub fn home_clear(vol: @&KernelVolume, move: @Move, now: i64) -> Result<(), VolumeError>
-    if move.dirs.len() == 0
-        return Ok(())
-    move.clear_plain(vol, now)?
-    vol.v.commit()?
-    Ok(())
+        return Ok(0)
+    vol.v.graft(home, HOME_GRAFT_INODES_MAX, now)
 
 # mkdir `path` in the selected dataset; false when something is there, found
 # without reserving a new directory's space: a full pool's home still opens.
@@ -97,152 +76,6 @@ fn made_dir(vol: @&KernelVolume, path: StrView, mode: u32, now: i64) -> Result<b
                 _ => return Err(why)
     vol.v.make_dir(path, mode, now)?
     Ok(true)
-
-fn joined(dir: StrView, name: @Vec<u8>) -> String
-    var path: String = string_from(dir)
-    path.push('/')
-    path.push_bytes(span_from_vec<u8>(name))
-    path
-
-# The entries of directory `dir` of dataset `id`.
-fn entries_in(vol: @&KernelVolume, id: u64, dir: StrView) -> Result<Vec<VolumeEntry>, VolumeError>
-    vol.v.select(id)?
-    vol.v.entries(dir)
-
-impl Move
-    # Copy everything below `dirs[0]`, listing each directory found in
-    # `dirs`. What an earlier, cut move left is written over.
-    fn copy_in(self: @&Move, vol: @&KernelVolume, now: i64) -> Result<(), VolumeError>
-        var next: i64 = 0
-        while next < self.dirs.len()
-            let dir: String = self.dirs[next].clone()
-            let found: Vec<VolumeEntry> = entries_in(vol, SYSTEM_DATASET, dir.as_view())?
-            for i in 0..found.len()
-                let path: String = joined(dir.as_view(), @found[i].name)
-                self.copy_entry(vol, path.as_view(), @found[i].stat, now)?
-                if vol.v.close_due(0)
-                    vol.v.commit()?
-            next += 1
-        # A directory's time moved with each entry made in it.
-        for d in 0..self.dirs.len()
-            vol.v.select(SYSTEM_DATASET)?
-            let was: VolumeStat = vol.v.stat(self.dirs[d].as_view())?
-            vol.v.select(self.id)?
-            vol.v.set_mtime(self.dirs[d].as_view(), was.mtime_ns)?
-        Ok(())
-
-    fn copy_entry(
-        self: @&Move,
-        vol: @&KernelVolume,
-        path: StrView,
-        st: @VolumeStat,
-        now: i64,
-    ) -> Result<(), VolumeError>
-        match st.kind
-            Directory =>
-                vol.v.select(self.id)?
-                if not made_dir(vol, path, st.mode, now)?
-                    vol.v.set_mode(path, st.mode, now)?
-                self.dirs.push(string_from(path))
-                Ok(())
-            Symlink =>
-                vol.v.select(SYSTEM_DATASET)?
-                let target: Vec<u8> = vol.v.read_link(path)?
-                self.take_name(vol, path, now)?
-                let to: StrView = strview_from_bytes(span_from_vec<u8>(@target))
-                vol.v.make_symlink(path, to, st.mtime_ns)
-            File =>
-                if st.links > 1
-                    for i in 0..self.links.len()
-                        if self.links[i].ino == st.ino
-                            self.take_name(vol, path, now)?
-                            return vol.v.hard_link(self.links[i].path.as_view(), path, now)
-                    self.links.push(MovedLink { ino: st.ino, path: string_from(path) })
-                self.files += 1
-                self.copy_file(vol, path, st, now)
-
-    # Select the home's dataset with nothing at `path` in it: a link is made
-    # anew, not written over.
-    fn take_name(
-        self: @Move,
-        vol: @&KernelVolume,
-        path: StrView,
-        now: i64,
-    ) -> Result<(), VolumeError>
-        vol.v.select(self.id)?
-        match vol.v.remove(path, now)
-            Ok(_) => Ok(())
-            Err(why) =>
-                match why
-                    VolumeError.NotFound => Ok(())
-                    _ => Err(why)
-
-    fn copy_file(
-        self: @Move,
-        vol: @&KernelVolume,
-        path: StrView,
-        st: @VolumeStat,
-        now: i64,
-    ) -> Result<(), VolumeError>
-        self.take_name(vol, path, now)?
-        let empty: Vec<u8> = vec_new<u8>()
-        vol.v.write(path, empty[0..0], Some(st.mode), true, now)?
-        let to: FileHandle = vol.v.open_file(path)?
-        let r: Result<(), VolumeError> = self.copy_bytes(vol, path, @to, now)
-        vol.v.close_file(to)?
-        r?
-        vol.v.select(self.id)?
-        vol.v.set_mtime(path, st.mtime_ns)
-
-    # The bytes of the plain file at `path` into the file `to` holds.
-    fn copy_bytes(
-        self: @Move,
-        vol: @&KernelVolume,
-        path: StrView,
-        to: @FileHandle,
-        now: i64,
-    ) -> Result<(), VolumeError>
-        vol.v.select(SYSTEM_DATASET)?
-        let from: FileHandle = vol.v.open_file(path)?
-        let r: Result<(), VolumeError> = pump(vol, @from, to, now)
-        vol.v.close_file(from)?
-        r
-
-    # Remove the plain home's entries, each directory after what it holds;
-    # the home's own directory stays, as the mount point.
-    fn clear_plain(self: @Move, vol: @&KernelVolume, now: i64) -> Result<(), VolumeError>
-        var d: i64 = self.dirs.len() - 1
-        while d >= 0
-            let dir: StrView = self.dirs[d].as_view()
-            let found: Vec<VolumeEntry> = entries_in(vol, SYSTEM_DATASET, dir)?
-            for i in 0..found.len()
-                let path: String = joined(dir, @found[i].name)
-                vol.v.remove(path.as_view(), now)?
-                if vol.v.close_due(0)
-                    vol.v.commit()?
-            if d > 0
-                vol.v.remove_dir(dir, now)?
-            d -= 1
-        Ok(())
-
-# Copy every byte of the file `from` holds into the one `to` holds, the
-# group committed as it fills.
-fn pump(
-    vol: @&KernelVolume,
-    from: @FileHandle,
-    to: @FileHandle,
-    now: i64,
-) -> Result<(), VolumeError>
-    var piece: Vec<u8> = vec_zeroed<u8>(MOVE_PIECE)
-    var off: u64 = 0
-    loop
-        let n: i64 = vol.v.read_at(from, off, piece[0..MOVE_PIECE])?
-        if n == 0
-            return Ok(())
-        vol.v.write_at(to, off, piece[0..n], now)?
-        off += n as u64
-        if vol.v.close_due(0)
-            vol.v.commit()?
 
 # The storage pool's volume, once kfs has mounted it. Module state because
 # the machine's end, a panic included, must reach its keys with nothing in
