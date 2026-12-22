@@ -1167,14 +1167,21 @@ element type is one of:
 
 - an integer (`[N]u32`, `[N]u64`, ...), each element a constant expression
   (§4.3), hex literals with the top bit set included;
-- `StrView`, each element a `"..."`: the form for a table of text;
+- `StrView`, each element a `"..."` or a `StrView` const: the form for a table
+  of text;
 - `*u8`, each element a string literal or `null`; the element points at the
   literal's NUL-terminated bytes. This is for a table handed to C, such as an
   argv array for `execve`, and belongs in the ritzlib wrapper for that call;
-- a struct `S`, each element an `S { ... }` literal whose fields are constants of
-  the field's type: an integer, a `bool`, a float, `null`, a `"..."` into a
-  `StrView` or `Span<u8>` field, a string into a `*u8` field, or a nested struct
-  literal.
+- a struct `S`, each element an `S` const or an `S { ... }` literal whose fields
+  are constants of the field's type: an integer, a `bool`, a float, `null`, a
+  `"..."` into a `StrView` or `Span<u8>` field, a string into a `*u8` field, a
+  nested struct literal, or a `StrView`, struct, enum or array const of the
+  field's own type.
+
+A name stands for that const's value, wherever in the module it is declared. In
+an imported table it is the const the table's own file sees, whatever the
+importer calls its own (§15.2). An element that isn't a constant is an error at
+the element.
 
 ```ritz
 import ritzlib.span
@@ -1198,7 +1205,8 @@ const HEADERS: [2]Header = [
     Header { name: "age", value: "" }
 ]
 
-const DAYS: [2]StrView = ["Mon", "Tue"]
+const TUESDAY: StrView = "Tue"
+const DAYS: [2]StrView = ["Mon", TUESDAY]
 const K: [2]u32 = [0x428a2f98, 0xb5c0fbcf]
 
 fn reason(code: i32) -> StrView
@@ -1213,7 +1221,7 @@ fn main() -> i32
 ```
 
 An integer, `*u8` or `StrView` table can also be a fill, `[v; N]`; a `StrView`
-fill's `v` is a `"..."`, and every element views the same bytes. Any other
+fill's `v` is a `"..."` or a `StrView` const, and every element views the same bytes. Any other
 struct table can't be a fill: write its elements out.
 
 ```ritz

@@ -821,8 +821,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # What a local may not be named: binder_names.module_values.
         self._module_values: Dict[str, str] = {}
         self.const_arrays: Dict[str, Tuple[ir.GlobalVariable, ir.Type]] = {}  # name -> (gvar, type)
-        # LARB R60: struct and enum consts, lowered to read-only data (kept in
-        # const_arrays, as R48 has a const array) once scalar consts fold.
+        self.const_strviews: Dict[str, ir.GlobalVariable] = {}
+        # Array, struct and enum consts, lowered to read-only data (kept in
+        # const_arrays) once scalar consts fold, each when first named.
         self._pending_const_data: Dict[str, rast.ConstDef] = {}
         self._lowering_const_data: Set[str] = set()
         # name -> declared Ritz type of a scalar const. The LLVM type in
@@ -1890,13 +1891,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             raise EmitError(f"{site} {why}", getattr(expr, "span", None))
 
         if isinstance(expr, rast.Ident) and self._is_const_data(expr.name):
-            # A const's value: a struct, enum or array const is read-only
-            # data whose initializer is that value.
-            gvar = self._const_data_global(expr.name)
-            if gvar.type.pointee != llvm_type:
-                refuse(f"names const `{expr.name}`, which is not a "
-                       f"`{self._show_type(ritz_type)}`")
-            return gvar.initializer
+            return self._const_data_value(expr.name, ritz_type, llvm_type, refuse)
         if isinstance(llvm_type, ir.IntType):
             return self._const_init_int(expr, llvm_type, refuse)
         if isinstance(llvm_type, (ir.FloatType, ir.DoubleType)):
@@ -2001,12 +1996,17 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return ir.Constant(llvm_type, [fill] * count)
         refuse(_GLOBAL_NON_CONSTANT)
 
+    def _struct_lit_name(self, lit: rast.StructLit) -> str:
+        """The struct a literal builds: `Pt { .. }` under `type Pt = P` is a P."""
+        target = self._resolve_const_field_alias(rast.NamedType(lit.span, lit.name, []))
+        return target.name if isinstance(target, rast.NamedType) else lit.name
+
     def _const_init_struct(self, expr: rast.Expr, name: str, llvm_type: ir.Type,
                            site: _ConstSite, refuse) -> ir.Constant:
         """`S { f: v, ... }`: every field, each a constant of its own type."""
         if not isinstance(expr, rast.StructLit):
             refuse(_GLOBAL_NON_CONSTANT)
-        if expr.name != name:
+        if self._struct_lit_name(expr) != name:
             refuse(f"is a `{expr.name}` literal for a `{name}`")
         given = dict(expr.fields)
         declared = self.struct_fields[name]
@@ -2053,13 +2053,35 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         return isinstance(ty, rast.NamedType) and not ty.args and ty.name in self.enum_types
 
     def _is_const_data(self, name: str) -> bool:
-        """Is `name` a const kept as read-only data (an array, struct or enum
-        const), lowered or still pending?"""
-        return name in self.const_arrays or name in self._pending_const_data
+        """Is `name` a const kept as read-only data (a StrView, array, struct
+        or enum const), lowered or still pending?"""
+        return (name in self.const_strviews or name in self.const_arrays
+                or name in self._pending_const_data)
+
+    def _const_data_value(self, name: str, ritz_type: rast.Type, llvm_type: ir.Type,
+                          refuse) -> ir.Constant:
+        """The value of read-only data const `name` in a slot of `ritz_type`,
+        which must be the const's own type."""
+        gvar = self._const_data_global(name)
+        if (gvar.type.pointee != llvm_type
+                or not self._same_array_leaf(self.const_ritz_types[name], ritz_type)):
+            refuse(f"names const `{name}`, which is not a `{self._show_type(ritz_type)}`")
+        return gvar.initializer
+
+    def _same_array_leaf(self, a: rast.Type, b: rast.Type) -> bool:
+        """Do two types of one LLVM shape agree on an array's element type,
+        which LLVM's `i32` leaves open between `i32` and `u32`?"""
+        def leaf(ty: rast.Type) -> str:
+            ty = self._resolve_const_field_alias(ty)
+            return leaf(ty.inner) if isinstance(ty, rast.ArrayType) else self._show_type(ty)
+
+        return leaf(a) == leaf(b)
 
     def _const_data_global(self, name: str) -> ir.GlobalVariable:
-        """The read-only global of struct or enum const `name`, lowering it
-        now if no one has yet: a const may name one declared later."""
+        """The read-only global of data const `name`, lowering it now if no
+        one has yet: a const may name one declared later."""
+        if name in self.const_strviews:
+            return self.const_strviews[name]
         if name in self.const_arrays:
             return self.const_arrays[name][0]
         item = self._pending_const_data[name]
@@ -2067,6 +2089,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             raise EmitError(f"const '{name}': value is not a constant expression "
                             f"(circular definition)", item.value.span)
         self._lowering_const_data.add(name)
+        if isinstance(item.value, (rast.ArrayLit, rast.ArrayFill)):
+            self._emit_const_array(name, item.type, item.value)
+            self._lowering_const_data.discard(name)
+            del self._pending_const_data[name]
+            return self.const_arrays[name][0]
         value = self._const_init(item.value, item.type, _ConstSite(f"const '{name}'"))
         self._lowering_const_data.discard(name)
         gvar = ir.GlobalVariable(self.module, value.type, name=name)
@@ -2131,8 +2158,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                   and (isinstance(elem_type, (ir.FloatType, ir.DoubleType))
                        or isinstance(elem_type, ir.ArrayType)
                        or self._names_enum(ritz_type.inner)))
+        site = _ConstSite(f"const '{name}'")
         if shared and isinstance(value, (rast.ArrayLit, rast.ArrayFill)):
-            elements = list(self._const_init(value, ritz_type, _ConstSite(f"const '{name}'")).constant)
+            elements = list(self._const_init(value, ritz_type, site).constant)
         elif isinstance(value, rast.ArrayLit):
             elements = []
             for elem in value.elements:
@@ -2140,16 +2168,19 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     elements.append(self._make_const_strview_value(elem.value, f"{name}.arr", elem_type))
                 elif is_ptr_array:
                     elements.append(self._const_ptr_table_elem(name, len(elements), elem, elem_type))
-                elif isinstance(elem, rast.StructLit):
+                elif (isinstance(elem, rast.StructLit)
+                        and self.struct_types.get(self._struct_lit_name(elem), elem_type) == elem_type):
                     elements.append(self._make_const_struct_value(
                         elem, elem_type, f"{name}.arr", (name, len(elements), "")))
+                elif isinstance(elem_type, ir.BaseStructType):
+                    elements.append(self._const_init(
+                        elem, ritz_type.inner, site.at(len(elements))))
                 else:
                     elem_val = self._fold_const_array_elem(name, len(elements), elem, elem_type)
                     elements.append(ir.Constant(elem_type, elem_val))
         elif isinstance(value, rast.ArrayFill):
-            if isinstance(value.value, rast.StringLit) and is_strview_array:
-                fill = self._make_const_strview_value(value.value.value, f"{name}.fill", elem_type)
-                elements = [fill] * value.count
+            if is_strview_array:
+                elements = [self._const_init(value.value, ritz_type.inner, site.at(0))] * value.count
             elif is_ptr_array:
                 elements = [self._const_ptr_table_elem(name, 0, value.value, elem_type)] * value.count
             elif isinstance(elem_type, ir.BaseStructType):
@@ -2247,11 +2278,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         ("" for the element itself); its fields then lower or are refused as
         ritz1's are (`_const_struct_field`).
         """
-        if expr.name not in self.struct_fields:
+        struct_name = self._struct_lit_name(expr)
+        if struct_name not in self.struct_fields:
             raise self._err(f"Unknown struct in const literal: {expr.name}", expr.span)
 
         field_exprs = {fname: fexpr for fname, fexpr in expr.fields}
-        field_types = self.struct_fields[expr.name]
+        field_types = self.struct_fields[struct_name]
         field_constants = []
         for field_name, field_ritz_type in field_types:
             if field_name not in field_exprs:
@@ -2295,7 +2327,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             raise EmitError(f"const '{const_name}' element {index} field '{path}' {why}",
                             getattr(expr, "span", None))
 
+        while isinstance(expr, rast.Grouped):
+            expr = expr.expr
         ritz_type = self._resolve_const_field_alias(ritz_type)
+        if isinstance(expr, rast.Ident) and self._is_const_data(expr.name):
+            return self._const_data_value(expr.name, ritz_type, llvm_type, refuse)
         named = ritz_type.name if isinstance(ritz_type, rast.NamedType) and not ritz_type.args else None
         if named in self._CONST_INT_FIELD_TYPES:
             return ir.Constant(llvm_type, self._fold_const_struct_field(expr, llvm_type, field_of))
@@ -2594,9 +2630,6 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         gvar.initializer = strview_const
         gvar.linkage = "internal"
 
-        # Store in const_strviews for lookup
-        if not hasattr(self, 'const_strviews'):
-            self.const_strviews = {}
         self.const_strviews[name] = gvar
 
     @staticmethod
@@ -2610,7 +2643,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         refused as any other non-constant initialiser is."""
         pending = list(aliases)
         while pending:
-            known = getattr(self, 'const_strviews', {})
+            known = self.const_strviews
             ready = [item for item in pending if item.value.name in known]
             if not ready:
                 item = pending[0]
@@ -2936,7 +2969,6 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 self._process_type_alias(item)
 
         # Third pass: collect constants, module-level vars, and extern declarations
-        const_arrays = []
         const_exprs = []
         strview_aliases = []
         global_vars = []
@@ -2963,9 +2995,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                         and isinstance(item.value.operand, rast.FloatLit)):
                     self._define_const(item.name, (-item.value.operand.value, ty))
                 elif isinstance(item.value, (rast.ArrayLit, rast.ArrayFill)):
-                    # Array constants - emitted once every scalar const is
-                    # known, so an element may name a const declared later.
-                    const_arrays.append(item)
+                    self._pending_const_data[item.name] = item
                 elif isinstance(item.value, rast.CStringLit):
                     gvar = ir.GlobalVariable(self.module, ty, name=item.name)
                     gvar.global_constant = True
@@ -2998,8 +3028,6 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # After every scalar const is folded, so `var g: i32 = MAX` reads
         # MAX's value even when MAX is declared later or derived,
         # and before the globals, which may name any const (LARB R60).
-        for item in const_arrays:
-            self._emit_const_array(item.name, item.type, item.value)
         for name in list(self._pending_const_data):
             if name in self._pending_const_data:
                 self._const_data_global(name)
@@ -12991,7 +13019,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             or name in self.ritz_types
             or name in self.constants
             or name in self.const_arrays
-            or (hasattr(self, 'const_strviews') and name in self.const_strviews)
+            or name in self.const_strviews
             or name in self.functions
             or name in self.struct_types
             or name in self.enum_types
@@ -13006,7 +13034,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 or any(ty == qualifier for (_, ty) in self.impls)):
             return False
         return (name in self.constants or name in self.const_arrays
-                or name in getattr(self, 'const_strviews', {})
+                or name in self.const_strviews
                 or name in self.globals or name in self.functions)
 
     def _refuse_module_item(self, qualifier: str, name: str, span) -> None:
