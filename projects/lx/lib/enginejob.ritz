@@ -1,0 +1,81 @@
+# enginejob: an lx command that lx daemon runs and reads the output of
+# (lib.engine). Harland only.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+import ritzlib.timedread { wait_readable }
+
+import lib.container { LX_PATH }
+import lib.engineapi { Channel }
+
+# The code of a job whose exit cannot be read.
+const EXIT_UNKNOWN: i32 = 1
+
+# A child whose output is read here.
+pub struct Job
+    child: Child
+    out: Option<Fd>             # None once it ended
+    err: Option<Fd>
+
+impl Job
+    # `/bin/lx` with `words` after its name.
+    pub fn start(words: [StrView]) -> Result<Job, Errno>
+        var argv: Vec<StrView> = vec_new<StrView>()
+        argv.push(LX_PATH)
+        for word in words
+            argv.push(word)
+        var out: Pipe = pipe()?
+        var err: Pipe = match pipe()
+            Ok(p) => p
+            Err(e) =>
+                out.close_quiet()
+                return Err(e)
+        var cmd: Command = command(LX_PATH, span_from_vec<StrView>(@argv))
+        cmd.stdout_to(@out.write)
+        cmd.stderr_to(@err.write)
+        let spawned: Result<Child, Errno> = cmd.spawn()
+        # The child has its own: these would hide its end.
+        out.write.close_quiet()
+        err.write.close_quiet()
+        match spawned
+            Ok(child) => Ok(Job { child: child, out: Some(out.read), err: Some(err.read) })
+            Err(e) =>
+                out.read.close_quiet()
+                err.read.close_quiet()
+                Err(e)
+
+    # What is waiting on `channel`, into `buf`, without waiting for more: the
+    # count, 0 for nothing.
+    pub fn read(self: @&Job, channel: Channel, buf: [u8]) -> i64
+        let from: Option<Fd> = match channel
+            Stdout => self.out
+            Stderr => self.err
+        var fd: Fd = match from
+            Some(end) => end
+            None => return 0
+        match wait_readable(@fd, 0)
+            Ok(ready) =>
+                if not ready
+                    return 0
+            Err(_) => pass
+        let n: i64 = fd.read(buf).unwrap_or(0)
+        if n == 0
+            fd.close_quiet()
+            match channel
+                Stdout => self.out = None
+                Stderr => self.err = None
+        n
+
+    # Its exit code, once it has exited and all it wrote is read.
+    pub fn finished(self: @&Job) -> Option<i32>
+        if self.out.is_some() or self.err.is_some()
+            return None
+        match self.child.try_wait()
+            Ok(code) => code
+            Err(_) => Some(EXIT_UNKNOWN)

@@ -1,0 +1,122 @@
+# c10init: Alpine's docker CLI under lx against `lx daemon`, in harland's
+# test_lx_docker_boot.sh (docs/OCI.md section 7). Its `registry=` word is
+# the host port of tools/oci_registry_fixture.py. The CLI is at
+# /test/docker, and each `docker ...` below is
+#
+#     lx run --rm -v /test:/test -v /run/docker.sock:/var/run/docker.sock \
+#         cli:3.20 /test/docker ...
+#
+#   1   name the registry as lx's mirror, wait for netd's lease, pull cli
+#   2   `lx daemon`, until it says it serves
+#   3   `docker run --rm alpine echo hi`: alpine is not here yet, so the CLI
+#       has the daemon pull it; it prints hi, exits 0 and leaves no container
+#   4   `docker pull alpine` and `docker images`
+#   5   `docker run --name job alpine sh -c ...` exits 3 as its command does,
+#       and `docker ps -a` and `docker logs job` say so and what it wrote
+#   6   `docker rm job` leaves no container
+#
+# Each step prints `c10: ...` on the serial line; the first to fail is
+# `c10: FAIL <what>`, and init exits 1.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+
+import oci.pull { DEFAULT_ROOT }
+
+import lib.container { ContainerStore }
+import lib.initrun { Input, LX, PtyRun, ran, set_mirror, spawn_lx }
+import lib.transcript { Transcript }
+
+const CLI_IMAGE: StrView = "cli:3.20"
+const CLI_MEMORY: StrView = "512"
+# Polls of 20 ms: a pull, an unpack or a Go program's start under an
+# emulated CPU take minutes.
+const POLLS: i64 = 60000
+const JOB_EXIT: i32 = 3
+
+fn start_daemon() -> Result<PtyRun, StrView>
+    var daemon: PtyRun = match spawn_lx([LX, "daemon"], Input.Empty)
+        Some(r) => r
+        None => return Err("spawn lx daemon")
+    var seen: Transcript = Transcript.new()
+    if not seen.wait_text(daemon.pty.master_fd(), "serving at /run/docker.sock", POLLS)
+        return Err("lx daemon does not serve")
+    eprint("\nc10: lx daemon serves\n")
+    Ok(daemon)
+
+# True when `docker WORDS...` printed `want` and exited `code`.
+fn docker(words: [StrView], want: StrView, code: i32) -> bool
+    let cli: [StrView] = [
+        LX, "run", "--rm", "--memory", CLI_MEMORY, "-v", "/test:/test",
+        "-v", "/run/docker.sock:/var/run/docker.sock", CLI_IMAGE, "/test/docker",
+    ]
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push_span(cli)
+    argv.push_span(words)
+    ran(span_from_vec<StrView>(@argv), want, POLLS, code)
+
+fn containers_left() -> Option<i64>
+    match ContainerStore.at(DEFAULT_ROOT).list()
+        Ok(list) => Some(list.len)
+        Err(_) => None
+
+fn no_container_left() -> Result<(), StrView>
+    match containers_left()
+        Some(n) => if n == 0 then Ok(()) else Err("a container is left")
+        None => Err("list the containers")
+
+fn run_hi() -> Result<(), StrView>
+    if not docker(["run", "--rm", "alpine", "echo", "hi"], "\nhi", 0)
+        return Err("docker run --rm alpine echo hi")
+    no_container_left()?
+    eprint("\nc10: docker run pulled alpine, said hi and left no container\n")
+    Ok(())
+
+fn pull_and_list() -> Result<(), StrView>
+    if not docker(["pull", "alpine"], "docker.io/library/alpine:latest", 0)
+        return Err("docker pull alpine")
+    if not docker(["images"], "alpine       latest", 0)
+        return Err("docker images does not list alpine latest")
+    eprint("\nc10: docker pull and docker images know alpine\n")
+    Ok(())
+
+fn run_job() -> Result<(), StrView>
+    let job: [StrView] = [
+        "run", "--name", "job", "alpine", "sh", "-c", "echo one; echo two >&2; exit 3",
+    ]
+    if not docker(job, "one", JOB_EXIT)
+        return Err("docker run did not exit 3")
+    if not docker(["ps", "-a"], "Exited (3)", 0)
+        return Err("docker ps -a does not list the job's exit")
+    if not docker(["logs", "job"], "two", 0)
+        return Err("docker logs job")
+    eprint("\nc10: docker ps and docker logs know the job\n")
+    if not docker(["rm", "job"], "job", 0)
+        return Err("docker rm job")
+    no_container_left()?
+    eprint("\nc10: docker rm left no container\n")
+    Ok(())
+
+fn steps() -> Result<(), StrView>
+    let port: u16 = set_mirror()?
+    eprint("\nc10: mirror http://10.0.2.2:{port}\n")
+    if not ran([LX, "pull", CLI_IMAGE], "cli:3.20 sha256:", POLLS, 0)
+        return Err("lx pull cli:3.20")
+    # Held to the end: the daemon keeps its terminal.
+    let _daemon: PtyRun = start_daemon()?
+    run_hi()?
+    pull_and_list()?
+    run_job()
+
+pub fn main(_args: Span<StrView>) -> i32
+    eprint("c10: start\n")
+    match steps()
+        Ok(_) =>
+            eprint("c10: all done\n")
+            0
+        Err(what) =>
+            eprint("\nc10: FAIL {what}\n")
+            1

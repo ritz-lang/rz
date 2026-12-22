@@ -1,0 +1,571 @@
+# engine: `lx daemon`, Docker's Engine API over lx's containers (docs/OCI.md
+# section 7).
+#
+#     lx daemon [SOCKET]            serve at SOCKET, /run/docker.sock
+#
+# One loop serves every client: a TCP listener on netd whose address and key
+# are in the socket file (lib.sockfile). Whoever can read that file is as
+# powerful as this process, as with Docker's socket; a connection that does
+# not start with the key is dropped unanswered (lib.engineconn). Each
+# connection carries one request. What takes long runs as a child: `lx pull` for a pull and `lx
+# start` for a container, their output read here and passed on as it comes.
+# lib.engineapi reads the requests and writes the answers. Harland only.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_CREAT, O_TRUNC, O_WRONLY, fd_open }
+import ritzlib.fs { read_file, unlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import http.message { Method, Request }
+import http.server_request { Received, take_request }
+import libnet.blocking { g_exchange, g_net_session, net_attach }
+import libnet.error { NetError }
+import libnet.session { ParkNotice, Session }
+import libnet.tcp { TcpListener, TcpStream }
+import net_abi.app { MAX_ENDPOINTS }
+import oci.image { StoredImage, Tagged, read_tags, stored_image }
+import oci.pull { DEFAULT_ROOT }
+
+import lib.container {
+    Container, ContainerError, ContainerStore, LX_PATH, RunRequest, Status, parse_run,
+}
+import lib.engineapi {
+    ApiError, Call, Channel, ImageRow, Streams, WaitFor, call_of, container_json,
+    containers_json, copy_frames, created_json, images_json, progress_line, pull_error_line,
+    push_frame, version_json, waited_json,
+}
+import lib.engineconn { Conn, PARK_MS, Phase, listen, on_lx0, publish }
+import lib.enginecreate { run_words }
+import lib.enginejob { Job }
+import lib.images { Absent, ImagesError, create_container, shown_name }
+
+const DEFAULT_SOCKET: StrView = "/run/docker.sock"
+const LOG_MODE: i32 = 384
+const EXIT_USAGE: i32 = 2
+const EXIT_FAILED: i32 = 1
+
+# netd gives a process MAX_ENDPOINTS handles. One is the listener's, and one
+# stays free for the connection netd may hand over next: an accept that finds
+# no handle free fails the listener.
+const MAX_CONNECTIONS: i64 = (MAX_ENDPOINTS as i64) - 2
+const MAX_BODY: i64 = 1024 * 1024
+const READ_CHUNK: i64 = 16384
+# A container's output is read only while less than this waits for each
+# client attached to it, so a fast writer cannot grow the daemon.
+const MAX_BACKLOG: i64 = 262_144
+const JSON: StrView = "application/json"
+const FRAMES: StrView = "application/vnd.docker.multiplexed-stream"
+
+# A container this daemon runs.
+struct Run
+    id: String
+    job: Job
+    log: Option<Fd>             # None when its log could not be made
+    remove: bool                # --rm
+
+# A pull a client waits for.
+struct Pull
+    conn: i64
+    image: String
+    job: Job
+    said: String                # its stdout, one line
+    why: String                 # its stderr
+
+struct Daemon
+    store: ContainerStore
+    key: String
+    conns: Vec<Conn>
+    runs: Vec<Run>
+    pulls: Vec<Pull>
+    next_conn: i64
+
+# `lx daemon [SOCKET]`: serves until netd goes away.
+pub fn lx_daemon(words: Span<StrView>) -> i32
+    if words.len > 1 or (words.len == 1 and not words[0].starts_with("/"))
+        eprint("usage: lx daemon [SOCKET]\n")
+        return EXIT_USAGE
+    let path: StrView = if words.len == 1 then words[0] else DEFAULT_SOCKET
+    match net_attach()
+        Ok(_) => pass
+        Err(e) =>
+            eprint("lx: daemon: {e.message()}\n")
+            return EXIT_FAILED
+    let net: Session = g_net_session
+    let listener: TcpListener = match listen(@net)
+        Ok(l) => l
+        Err(e) =>
+            eprint("lx: daemon: cannot listen: {e.message()}\n")
+            return EXIT_FAILED
+    let key: String = match publish(path, listener.local_addr().port())
+        Ok(k) => k
+        Err(e) =>
+            eprint("lx: daemon: {path}: {e.message()}\n")
+            return EXIT_FAILED
+    print("lx: daemon: serving at {path}\n")
+    var daemon = Daemon {
+        store: ContainerStore.at(DEFAULT_ROOT), key: key, conns: vec_new<Conn>(),
+        runs: vec_new<Run>(), pulls: vec_new<Pull>(), next_conn: 0,
+    }
+    let why: NetError = daemon.serve(@net, @listener)
+    eprint("lx: daemon: {why.message()}\n")
+    let _gone: Result<i32, Errno> = unlink(path)
+    EXIT_FAILED
+
+impl Daemon
+    # Serve until the network fails: why it did.
+    fn serve(self: @&Daemon, net: @Session, listener: @TcpListener) -> NetError
+        var chunk: [READ_CHUNK]u8 = [0; READ_CHUNK]
+        let buf: [u8] = @chunk
+        loop
+            var moved: bool = match self.admit(listener)
+                Ok(came) => came
+                Err(e) => return e
+            for i in 0..self.conns.len
+                if self.hear(i, buf)
+                    moved = true
+            if self.follow_runs(buf)
+                moved = true
+            if self.follow_pulls(buf)
+                moved = true
+            self.send_all()
+            net.wake(g_exchange.take_published())
+            if not moved
+                match net.park(PARK_MS)
+                    ServiceGone => return NetError.ServiceGone
+                    Inbox(_) => pass
+                    Woke => pass
+
+    # Let in a client that waits: true when one did. With every place taken
+    # it gets the oldest of those that have not sent the key yet, so that
+    # nobody without it can keep the others out.
+    fn admit(self: @&Daemon, listener: @TcpListener) -> Result<bool, NetError>
+        let full: bool = self.conns.len >= MAX_CONNECTIONS
+        let keyless: Option<i64> = self.oldest_keyless()
+        if full and keyless.is_none()
+            return Ok(false)
+        let stream: TcpStream = match listener.accept()?
+            Some(s) => s
+            None => return Ok(false)
+        if not on_lx0(@stream.peer())
+            return Ok(true)
+        match keyless
+            Some(i) =>
+                if full
+                    self.conns.remove_at(i)
+            None => pass
+        self.conns.push(Conn.new(self.next_conn, stream))
+        self.next_conn += 1
+        Ok(true)
+
+    fn oldest_keyless(self: @Daemon) -> Option<i64>
+        for i in 0..self.conns.len
+            if not self.conns[i].keyed
+                return Some(i)
+        None
+
+    # Send each connection what it is owed, and drop those that are over.
+    fn send_all(self: @&Daemon)
+        var i: i64 = self.conns.len
+        while i > 0
+            i -= 1
+            self.conns[i].flush()
+            if self.conns[i].done()
+                self.conns.remove_at(i)
+
+    # Read what connection `i` sent and act on its request once that is
+    # whole. True when anything came.
+    fn hear(self: @&Daemon, i: i64, buf: [u8]) -> bool
+        match self.conns[i].phase
+            Reading => pass
+            Waiting | Pulling => return self.conns[i].listen_for_end(buf)
+            # The CLI ends its side of an attach it sends no stdin on.
+            Attached | Closing => return false
+        if not self.conns[i].receive(buf)
+            return false
+        if self.conns[i].gone or not self.conns[i].unlock(self.key.as_view())
+            return true
+        let input: [u8] = span_from_vec<u8>(@self.conns[i].input)
+        let received: Received = match take_request(input, MAX_BODY)
+            Ok(got) => got
+            Err(e) =>
+                let why: ApiError = ApiError.BadParameter(string_from(e.message()))
+                self.conns[i].answer(e.status(), why.body().as_view())
+                return true
+        match received
+            Partial => pass
+            Whole(request, _) =>
+                match self.carry_out(i, @request)
+                    Ok(_) => pass
+                    Err(e) => self.conns[i].refuse(@e)
+        true
+
+    # Do what `request` asks for connection `i`: answer it, or leave it in
+    # the phase that will.
+    fn carry_out(self: @&Daemon, i: i64, request: @Request) -> Result<(), ApiError>
+        match call_of(request.method(), request.target())?
+            Ping =>
+                self.conns[i].begin(200, "text/plain")
+                if not request.method().is_head()
+                    self.conns[i].push_text("OK")
+                self.conns[i].phase = Phase.Closing
+            Version => self.conns[i].answer(200, version_json("lx").as_view())
+            ListImages => self.conns[i].answer(200, list_images()?.as_view())
+            PullImage(image) => self.pull(i, image.as_view())?
+            Create(name) =>
+                let wanted: Option<StrView> = match @name
+                    Some(text) => Some(text.as_view())
+                    None => None
+                let id: String = self.create(strview_from_bytes(request.body()), wanted)?
+                self.conns[i].answer(201, created_json(id.as_view()).as_view())
+            Start(name) => self.start(i, name.as_view())?
+            Wait(name, until) => self.wait_for(i, name.as_view(), until)?
+            Attach(name, want) => self.attach(i, name.as_view(), want)?
+            Logs(name, want, follow) => self.logs(i, name.as_view(), want, follow)?
+            Inspect(name) =>
+                let c: Container = self.find(name.as_view())?
+                self.conns[i].answer(200, container_json(@c).as_view())
+            ListContainers(all) =>
+                let rows: Vec<Container> = self.list(all)?
+                let text: String = containers_json(span_from_vec<Container>(@rows))
+                self.conns[i].answer(200, text.as_view())
+            Remove(name, force) => self.remove(i, name.as_view(), force)?
+        Ok(())
+
+    # The run of container `id`, if this daemon has one.
+    fn run_of(self: @Daemon, id: StrView) -> Option<i64>
+        for r in 0..self.runs.len
+            if self.runs[r].id.as_view().eq(id)
+                return Some(r)
+        None
+
+    # Container `name`. One started here runs from then on, though its `lx
+    # start` has not said so yet.
+    fn find(self: @Daemon, name: StrView) -> Result<Container, ApiError>
+        var found: Container = match self.store.find(name)
+            Ok(c) => c
+            Err(e) => return Err(store_error(@e))
+        if self.run_of(found.id.as_view()).is_some()
+            found.status = Status.Running
+        Ok(found)
+
+    fn list(self: @Daemon, all: bool) -> Result<Vec<Container>, ApiError>
+        var held: Vec<Container> = match self.store.list()
+            Ok(l) => l
+            Err(e) => return Err(store_error(@e))
+        var out: Vec<Container> = vec_new<Container>()
+        while held.len > 0
+            var c: Container = held.remove(held.len - 1)
+            if self.run_of(c.id.as_view()).is_some()
+                c.status = Status.Running
+            if all or is_running(c.status)
+                out.push(c)
+        Ok(out)
+
+    fn create(self: @Daemon, body: StrView, name: Option<StrView>) -> Result<String, ApiError>
+        let words: Vec<String> = run_words(body, name)?
+        let views: Vec<StrView> = views_of(@words)
+        match create_container(@self.store, span_from_vec<StrView>(@views), Absent.Refuse)
+            Ok(id) => Ok(id)
+            Err(e) => Err(create_error(@e))
+
+    fn start(self: @&Daemon, i: i64, name: StrView) -> Result<(), ApiError>
+        let c: Container = self.find(name)?
+        match c.status
+            Created => pass
+            Running =>
+                self.conns[i].begin(304, "")
+                self.conns[i].phase = Phase.Closing
+                return Ok(())
+            Exited | Dead =>
+                return Err(ApiError.Unsupported(string_from("starting a container again")))
+        let id: StrView = c.id.as_view()
+        let words: Vec<String> = match self.store.words(id)
+            Ok(w) => w
+            Err(e) => return Err(store_error(@e))
+        let views: Vec<StrView> = views_of(@words)
+        let remove: bool = match parse_run(span_from_vec<StrView>(@views))
+            Ok(req) => req.remove
+            Err(e) => return Err(ApiError.Failed(e.describe()))
+        let job: Job = started(Job.start(["start", id]))?
+        let path: String = self.store.log_file(id)
+        let log: Option<Fd> = match fd_open(path.as_view(), O_WRONLY | O_CREAT | O_TRUNC, LOG_MODE)
+            Ok(fd) => Some(fd)
+            Err(e) =>
+                eprint("lx: daemon: no log for {id}: {e.message()}\n")
+                None
+        self.runs.push(Run { id: string_from(id), job: job, log: log, remove: remove })
+        self.conns[i].begin(204, "")
+        self.conns[i].phase = Phase.Closing
+        Ok(())
+
+    fn wait_for(self: @&Daemon, i: i64, name: StrView, until: WaitFor) -> Result<(), ApiError>
+        let c: Container = self.find(name)?
+        let here: bool = self.run_of(c.id.as_view()).is_some()
+        if is_running(c.status) and not here
+            return Err(elsewhere())
+        let now: bool = match until
+            NotRunning => not here
+            NextExit => false
+        # The client starts the container only once it has the head.
+        self.conns[i].begin(200, JSON)
+        if now
+            let code: i32 = match c.status
+                Exited(n) => n
+                Created | Running | Dead => 0
+            self.conns[i].push_text(waited_json(code).as_view())
+            self.conns[i].phase = Phase.Closing
+        else
+            self.conns[i].phase = Phase.Waiting(string_from(c.id.as_view()))
+        Ok(())
+
+    fn attach(self: @&Daemon, i: i64, name: StrView, want: Streams) -> Result<(), ApiError>
+        let c: Container = self.find(name)?
+        if is_running(c.status) and self.run_of(c.id.as_view()).is_none()
+            return Err(elsewhere())
+        self.conns[i].push_text("HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n")
+        self.conns[i].push_text("Content-Type: application/vnd.docker.multiplexed-stream\r\n\r\n")
+        self.conns[i].phase = match c.status
+            Created | Running => Phase.Attached(string_from(c.id.as_view()), want)
+            Exited | Dead => Phase.Closing
+        Ok(())
+
+    # The output so far, and with `follow` the rest as it comes.
+    fn logs(
+        self: @&Daemon, i: i64, name: StrView, want: Streams, follow: bool
+    ) -> Result<(), ApiError>
+        let c: Container = self.find(name)?
+        let id: StrView = c.id.as_view()
+        self.conns[i].begin(200, FRAMES)
+        match read_file(self.store.log_file(id).as_view())
+            Ok(text) => copy_frames(@&self.conns[i].out, span_from_strview(text.as_view()), @want)
+            Err(e) =>
+                match e
+                    # Not started here: nothing was kept.
+                    Errno.NoEnt => pass
+                    _ => eprint("lx: daemon: the log of {id}: {e.message()}\n")
+        let more: bool = follow and self.run_of(id).is_some()
+        self.conns[i].phase = if more then Phase.Attached(string_from(id), want) else Phase.Closing
+        Ok(())
+
+    fn remove(self: @&Daemon, i: i64, name: StrView, force: bool) -> Result<(), ApiError>
+        let c: Container = self.find(name)?
+        if is_running(c.status)
+            if force
+                return Err(ApiError.Unsupported(string_from("removing a running container")))
+            return Err(ApiError.Conflict(string_from("the container is running")))
+        match self.store.remove(c.id.as_view(), false)
+            Ok(_) => pass
+            Err(e) => return Err(store_error(@e))
+        self.conns[i].begin(204, "")
+        self.conns[i].phase = Phase.Closing
+        Ok(())
+
+    fn pull(self: @&Daemon, i: i64, image: StrView) -> Result<(), ApiError>
+        let job: Job = started(Job.start(["pull", image]))?
+        self.pulls.push(Pull {
+            conn: self.conns[i].id, image: string_from(image), job: job, said: string_new(),
+            why: string_new(),
+        })
+        self.conns[i].begin(200, JSON)
+        var line: String = string_new()
+        format_into(@&line, "Pulling {image}")
+        self.conns[i].push_text(progress_line(line.as_view()).as_view())
+        self.conns[i].phase = Phase.Pulling
+        Ok(())
+
+    # Pass on what each run wrote, and end those that exited. True when
+    # anything moved.
+    fn follow_runs(self: @&Daemon, buf: [u8]) -> bool
+        var moved: bool = false
+        var r: i64 = self.runs.len
+        while r > 0
+            r -= 1
+            if self.backlogged(self.runs[r].id.as_view())
+                continue
+            let channels: [2]Channel = [Channel.Stdout, Channel.Stderr]
+            for channel in channels
+                let n: i64 = self.runs[r].job.read(channel, buf)
+                if n > 0
+                    self.pass_on(r, channel, buf[0..n])
+                    moved = true
+            match self.runs[r].job.finished()
+                Some(code) =>
+                    self.end_run(r, code)
+                    moved = true
+                None => pass
+        moved
+
+    fn backlogged(self: @Daemon, id: StrView) -> bool
+        for i in 0..self.conns.len
+            if self.conns[i].backlog() > MAX_BACKLOG and follows(@self.conns[i].phase, id).is_some()
+                return true
+        false
+
+    fn pass_on(self: @&Daemon, r: i64, channel: Channel, data: [u8])
+        var frame: Vec<u8> = vec_new<u8>()
+        push_frame(@&frame, channel, data)
+        let bytes: [u8] = span_from_vec<u8>(@frame)
+        let id: StrView = self.runs[r].id.as_view()
+        for i in 0..self.conns.len
+            match follows(@self.conns[i].phase, id)
+                Some(want) =>
+                    if want.wants(channel)
+                        self.conns[i].out.push_span(bytes)
+                None => pass
+        match self.runs[r].log
+            Some(fd) =>
+                match fd.write_all(bytes)
+                    Ok(_) => pass
+                    Err(e) =>
+                        eprint("lx: daemon: the log of {id} stops: {e.message()}\n")
+                        var end: Fd = fd
+                        end.close_quiet()
+                        self.runs[r].log = None
+            None => pass
+
+    # Run `r` exited with `code`: remove a --rm container, then answer
+    # everyone who waited for it.
+    fn end_run(self: @&Daemon, r: i64, code: i32)
+        var run: Run = self.runs.remove(r)
+        match @&run.log
+            Some(fd) => fd.close_quiet()
+            None => pass
+        let id: StrView = run.id.as_view()
+        let settled: Result<(), ContainerError> = self.settle(id, code, run.remove)
+        match settled
+            Ok(_) => pass
+            Err(e) => eprint("lx: daemon: {e.describe().as_view()}\n")
+        for i in 0..self.conns.len
+            let waited: bool = match @self.conns[i].phase
+                Waiting(name) => name.as_view().eq(id)
+                Reading | Attached | Pulling | Closing => false
+            if waited
+                self.conns[i].push_text(waited_json(code).as_view())
+            if waited or follows(@self.conns[i].phase, id).is_some()
+                self.conns[i].phase = Phase.Closing
+
+    # Container `id` as its run leaves it. An `lx start` that was killed
+    # has not marked the exit itself.
+    fn settle(self: @Daemon, id: StrView, code: i32, remove: bool) -> Result<(), ContainerError>
+        if remove
+            self.store.remove(id, true)?
+            return Ok(())
+        match self.store.find(id)?.status
+            Exited(_) => Ok(())
+            Created | Running | Dead => self.store.exited(id, code)
+
+    # Gather what each pull says and end those that are over.
+    fn follow_pulls(self: @&Daemon, buf: [u8]) -> bool
+        var moved: bool = false
+        var p: i64 = self.pulls.len
+        while p > 0
+            p -= 1
+            let said: i64 = self.pulls[p].job.read(Channel.Stdout, buf)
+            self.pulls[p].said.push_str(strview_from_bytes(buf[0..said]))
+            let why: i64 = self.pulls[p].job.read(Channel.Stderr, buf)
+            self.pulls[p].why.push_str(strview_from_bytes(buf[0..why]))
+            if said + why > 0
+                moved = true
+            match self.pulls[p].job.finished()
+                Some(code) =>
+                    let over: Pull = self.pulls.remove(p)
+                    self.end_pull(@over, code)
+                    moved = true
+                None => pass
+        moved
+
+    fn end_pull(self: @&Daemon, pull: @Pull, code: i32)
+        var text: String = string_new()
+        if code == 0
+            # `lx pull` prints `name:tag digest`.
+            let line: StrView = pull.said.as_view().trim()
+            var digest: String = string_new()
+            format_into(@&digest, "Digest: {line.skip(line.find_byte(' ') + 1)}")
+            text.push_string(@progress_line(digest.as_view()))
+            var status: String = string_new()
+            format_into(@&status, "Status: Downloaded newer image for {pull.image.as_view()}")
+            text.push_string(@progress_line(status.as_view()))
+        else
+            text.push_string(@pull_error_line(last_line(pull.why.as_view())))
+        for i in 0..self.conns.len
+            if self.conns[i].id == pull.conn
+                self.conns[i].push_text(text.as_view())
+                self.conns[i].phase = Phase.Closing
+
+# The streams a connection in `phase` takes of container `id`'s output.
+fn follows(phase: @Phase, id: StrView) -> Option<Streams>
+    match phase
+        Attached(name, want) => if name.as_view().eq(id) then Some(want) else None
+        Reading | Waiting | Pulling | Closing => None
+
+fn is_running(status: Status) -> bool
+    match status
+        Running => true
+        Created | Exited | Dead => false
+
+fn views_of(words: @Vec<String>) -> Vec<StrView>
+    var out: Vec<StrView> = vec_new<StrView>()
+    for i in 0..words.len
+        out.push(words[i].as_view())
+    out
+
+# The last line of an lx command's stderr, without its `lx: `.
+fn last_line(text: StrView) -> StrView
+    let trimmed: StrView = text.trim()
+    let nl: i64 = trimmed.rfind("\n")
+    let line: StrView = if nl < trimmed.len then trimmed.skip(nl + 1) else trimmed
+    if line.starts_with("lx: ") then line.skip("lx: ".len) else line
+
+fn list_images() -> Result<String, ApiError>
+    let tags: Vec<Tagged> = match read_tags(DEFAULT_ROOT)
+        Ok(t) => t
+        Err(e) => return Err(ApiError.Failed(e.describe()))
+    var rows: Vec<ImageRow> = vec_new<ImageRow>()
+    for i in 0..tags.len
+        let tag: @Tagged = @tags[i]
+        let image: StoredImage = match stored_image(DEFAULT_ROOT, tag.digest())
+            Ok(found) => found
+            Err(e) => return Err(ApiError.Failed(e.describe()))
+        rows.push(ImageRow {
+            name: shown_name(tag.name()), tag: tag.tag(), digest: tag.digest(),
+            created: image.created, bytes: image.bytes,
+        })
+    Ok(images_json(span_from_vec<ImageRow>(@rows)))
+
+fn elsewhere() -> ApiError
+    ApiError.Conflict(string_from("the container was started by another lx, not this daemon"))
+
+fn started(job: Result<Job, Errno>) -> Result<Job, ApiError>
+    match job
+        Ok(j) => Ok(j)
+        Err(e) =>
+            var why: String = string_new()
+            format_into(@&why, "{LX_PATH} did not start: {e.message()}")
+            Err(ApiError.Failed(why))
+
+fn store_error(e: @ContainerError) -> ApiError
+    match e
+        NoSuch(name) =>
+            var what: String = string_new()
+            format_into(@&what, "container: {name.as_view()}")
+            ApiError.NoSuch(what)
+        Ambiguous => ApiError.BadParameter(e.describe())
+        NameTaken | Running => ApiError.Conflict(e.describe())
+        Io | BadState => ApiError.Failed(e.describe())
+
+fn create_error(e: @ImagesError) -> ApiError
+    match e
+        # The CLI pulls the image and asks again on this 404.
+        NoImage(image) =>
+            var what: String = string_new()
+            format_into(@&what, "image: {image}")
+            ApiError.NoSuch(what)
+        Store(why) => store_error(@why)
+        Words | Config | User => ApiError.BadParameter(e.describe())
+        Pull | Unpack | Mirror | MirrorUnreadable | Start | NoAddress | Publish | InUse =>
+            ApiError.Failed(e.describe())

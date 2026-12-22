@@ -1,0 +1,218 @@
+# enginecreate: the body of Docker's `/containers/create` as the words
+# `lx run` would take (lib.engineapi has the rest of the API).
+#
+# An option that is set and not one lx honours is refused by name, known
+# here or not: a container that quietly lost its --read-only is worse than
+# no container.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, JsonMember, json_parse }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.engineapi { ApiError }
+
+const NANO: i64 = 1_000_000_000
+const MIB: i64 = 1024 * 1024
+
+# The fields read below, and those that ask nothing of a container started
+# with its output attached: which streams the client will attach, and ports
+# that are exposed and not published.
+const HONOURED: []StrView = [
+    "Image", "User", "Env", "WorkingDir", "Entrypoint", "Cmd", "HostConfig",
+    "AttachStdin", "AttachStdout", "AttachStderr", "ExposedPorts",
+]
+# The same of HostConfig. ConsoleSize is for a terminal, which Tty asks for,
+# and ContainerIDFile is a file the client writes.
+const HOST_HONOURED: []StrView = [
+    "NetworkMode", "RestartPolicy", "AutoRemove", "Binds", "Memory", "NanoCpus", "PortBindings",
+    "MemorySwappiness", "ConsoleSize", "ContainerIDFile",
+]
+# MemorySwappiness when the client did not say.
+const SWAPPINESS_UNSET: i64 = -1
+
+# The words `lx run` would take for the container `body` describes, called
+# `name`. The image is the word after the flags.
+pub fn run_words(body: StrView, name: Option<StrView>) -> Result<Vec<String>, ApiError>
+    let doc: Json = match json_parse(body)
+        Ok(d) => d
+        Err(e) => return Err(ApiError.BadParameter(string_from(e.message())))
+    refuse_others(@doc, @HONOURED)?
+    let image: StrView = text_field(@doc, "Image")?
+    if image.len == 0 or image.starts_with("-")
+        return Err(ApiError.BadParameter(string_from("no image")))
+    let user: StrView = text_field(@doc, "User")?
+    match user
+        "" | "0" | "root" | "0:0" | "root:root" => pass
+        _ => return Err(ApiError.Unsupported(string_from("a user other than root")))
+    var out: Vec<String> = vec_new<String>()
+    match name
+        Some(text) => add_flag(@&out, "--name", text)
+        None => pass
+    let env: Vec<String> = texts(@doc, "Env")?
+    for i in 0..env.len
+        add_flag(@&out, "-e", env[i].as_view())
+    let dir: StrView = text_field(@doc, "WorkingDir")?
+    if dir.len > 0
+        add_flag(@&out, "-w", dir)
+    match doc.get_field("HostConfig")
+        Some(host) => host_words(host, @&out)?
+        None => pass
+    let entry: Vec<String> = texts(@doc, "Entrypoint")?
+    if entry.len > 0
+        add_flag(@&out, "--entrypoint", entry[0].as_view())
+    out.push(string_from(image))
+    out.push(string_from("--"))
+    for i in 1..entry.len
+        out.push(string_from(entry[i].as_view()))
+    let cmd: Vec<String> = texts(@doc, "Cmd")?
+    for i in 0..cmd.len
+        out.push(string_from(cmd[i].as_view()))
+    Ok(out)
+
+fn host_words(host: @Json, out: @&Vec<String>) -> Result<(), ApiError>
+    refuse_others(host, @HOST_HONOURED)?
+    match number_field(host, "MemorySwappiness")?
+        0 | SWAPPINESS_UNSET => pass
+        _ => return Err(ApiError.Unsupported(string_from("MemorySwappiness")))
+    let network: StrView = text_field(host, "NetworkMode")?
+    match network
+        "" | "default" | "bridge" => pass
+        _ => return Err(ApiError.Unsupported(string_from("a network other than bridge")))
+    match host.get_field("RestartPolicy")
+        Some(policy) =>
+            let restart: StrView = text_field(policy, "Name")?
+            match restart
+                "" | "no" => pass
+                _ => return Err(ApiError.Unsupported(string_from("a restart policy")))
+        None => pass
+    if bool_field(host, "AutoRemove")?
+        out.push(string_from("--rm"))
+    let binds: Vec<String> = texts(host, "Binds")?
+    for i in 0..binds.len
+        add_flag(out, "-v", binds[i].as_view())
+    let memory: i64 = number_field(host, "Memory")?
+    if memory != 0
+        var mib: String = string_new()
+        format_into(@&mib, "{memory / MIB}")
+        add_flag(out, "--memory", mib.as_view())
+    let nanos: i64 = number_field(host, "NanoCpus")?
+    if nanos != 0
+        if nanos % NANO != 0
+            return Err(ApiError.Unsupported(string_from("a fraction of a CPU")))
+        var cpus: String = string_new()
+        format_into(@&cpus, "{nanos / NANO}")
+        add_flag(out, "--cpus", cpus.as_view())
+    match host.get_field("PortBindings")
+        Some(ports) => port_words(ports, out)
+        None => Ok(())
+
+# `{"80/tcp": [{"HostIp": "", "HostPort": "8080"}]}` as `-p 8080:80`.
+fn port_words(ports: @Json, out: @&Vec<String>) -> Result<(), ApiError>
+    let members: Span<JsonMember> = ports.members()
+    for i in 0..members.len
+        let inside: StrView = members[i].key.as_view()
+        if not inside.ends_with("/tcp")
+            return Err(ApiError.Unsupported(string_from("publishing a port that is not TCP")))
+        let rules: Span<Json> = members[i].value.items()
+        for k in 0..rules.len
+            let on: StrView = text_field(@rules[k], "HostIp")?
+            match on
+                "" | "0.0.0.0" => pass
+                _ => return Err(ApiError.Unsupported(string_from("publishing on one address")))
+            let outside: StrView = text_field(@rules[k], "HostPort")?
+            if outside.len == 0 or outside.eq("0")
+                return Err(ApiError.Unsupported(string_from("publishing on a port it picks")))
+            var rule: String = string_from(outside)
+            rule.push(':')
+            rule.push_str(inside.take(inside.len - "/tcp".len))
+            add_flag(out, "-p", rule.as_view())
+    Ok(())
+
+fn add_flag(out: @&Vec<String>, flag: StrView, value: StrView)
+    out.push(string_from(flag))
+    out.push(string_from(value))
+
+# Err(Unsupported) for the first field of `of` that is set and not in `known`.
+fn refuse_others(of: @Json, known: [StrView]) -> Result<(), ApiError>
+    let members: Span<JsonMember> = of.members()
+    for i in 0..members.len
+        let key: StrView = members[i].key.as_view()
+        if not is_one_of(key, known) and not is_unset(@members[i].value)
+            return Err(ApiError.Unsupported(string_from(key)))
+    Ok(())
+
+fn is_one_of(key: StrView, names: [StrView]) -> bool
+    for name in names
+        if name.eq(key)
+            return true
+    false
+
+# True for a value that asks nothing: null, false, 0, "", or a list or an
+# object of only such values.
+fn is_unset(value: @Json) -> bool
+    match value
+        Null => true
+        Bool(on) => not on
+        Number(n) => n == 0
+        Str(text) => text.len() == 0
+        Array(items) =>
+            for i in 0..items.len
+                if not is_unset(@items[i])
+                    return false
+            true
+        Object(fields) =>
+            for i in 0..fields.len
+                if not is_unset(@fields[i].value)
+                    return false
+            true
+
+# The text of `key`, empty when it is absent or null.
+fn text_field(of: @Json, key: StrView) -> Result<StrView, ApiError>
+    match of.get_field(key)
+        Some(v) =>
+            match v.get_string()
+                Some(text) => Ok(text)
+                None => if v.is_null() then Ok("") else Err(wrong_shape(key, "a string"))
+        None => Ok("")
+
+fn bool_field(of: @Json, key: StrView) -> Result<bool, ApiError>
+    match of.get_field(key)
+        Some(v) =>
+            match v.get_bool()
+                Some(on) => Ok(on)
+                None => if v.is_null() then Ok(false) else Err(wrong_shape(key, "true or false"))
+        None => Ok(false)
+
+fn number_field(of: @Json, key: StrView) -> Result<i64, ApiError>
+    match of.get_field(key)
+        Some(v) =>
+            match v.get_number()
+                Some(n) => Ok(n)
+                None => if v.is_null() then Ok(0) else Err(wrong_shape(key, "a number"))
+        None => Ok(0)
+
+# The strings of array `key`; none when it is absent or null.
+fn texts(of: @Json, key: StrView) -> Result<Vec<String>, ApiError>
+    var out: Vec<String> = vec_new<String>()
+    let list: @Json = match of.get_field(key)
+        Some(v) => v
+        None => return Ok(out)
+    if list.is_null()
+        return Ok(out)
+    let items: Span<Json> = list.items()
+    if not list.is_array()
+        return Err(wrong_shape(key, "a list of strings"))
+    for i in 0..items.len
+        match items[i].get_string()
+            Some(text) => out.push(string_from(text))
+            None => return Err(wrong_shape(key, "a list of strings"))
+    Ok(out)
+
+fn wrong_shape(key: StrView, wanted: StrView) -> ApiError
+    var why: String = string_new()
+    format_into(@&why, "{key} is not {wanted}")
+    ApiError.BadParameter(why)

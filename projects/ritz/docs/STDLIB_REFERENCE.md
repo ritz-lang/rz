@@ -6825,7 +6825,8 @@ struct JsonMember               # one "key": value pair
 
 enum JsonErrorKind
     UnexpectedChar, UnterminatedString, ExpectedColon, ExpectedBracket,
-    ExpectedBrace, OutOfMemory, InvalidEscape, ControlChar
+    ExpectedBrace, OutOfMemory, InvalidEscape, ControlChar,
+    TooDeep                     # more than MAX_JSON_DEPTH (256) open
 
 struct JsonError
     kind: JsonErrorKind
@@ -6836,7 +6837,7 @@ struct JsonError
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `json_parse` | `fn(input: StrView) -> Result<Json, JsonError>` | Parse the first JSON value in `input`; trailing input is ignored |
+| `json_parse` | `fn(input: StrView) -> Result<Json, JsonError>` | Parse the first JSON value in `input`; trailing input is ignored; `Err` with kind `TooDeep` past `MAX_JSON_DEPTH` nested arrays and objects |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|

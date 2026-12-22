@@ -124,7 +124,7 @@ import lib.layout {
     SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX, SAVE_RIP, SAVE_RFLAGS, NATIVE_VM_TIMER,
     USER_FLAG_BITS, SAVE_RDI, SAVE_RDX, SAVE_RSI, SAVE_RSP, SESSION_UID, SFMASK, STACK_HI,
     EXEC_STACK_LO, STACK_LO, STAR, TCGETS, TCSETS, TIOCGPGRP, TIOCSPGRP, TIOCGWINSZ, I64_MAX,
-    U32_MAX, USER_HI, USER_LO, USER_RFLAGS, WNOHANG, FX_FCW_RESET, FX_MXCSR_OFF, FX_MXCSR_RESET,
+    U32_MAX, IMAGE_HI, USER_HI, USER_LO, USER_RFLAGS, WNOHANG, FX_FCW_RESET, FX_MXCSR_OFF, FX_MXCSR_RESET,
     FX_QWORDS, PC_CPU, PC_CUR, PC_FX, PC_KSTACK, PC_PF_CR2, PC_PF_ERR, PC_PF_RIP, PC_SAVE, PC_SELF,
     PC_TABLES, PC_TLB_SEEN, PC_USER_SAVE, kstack_top, MSR_GS_BASE, MSR_KERNEL_GS_BASE, PC_IDLE,
     EXCHANGE_GPA, NATIVE_SHM_NOTIFY, NET_MAP_GPA, NET_STATE_BYTES, NET_STATE_GPA,
@@ -151,7 +151,9 @@ import lib.cow {
     fault_plan, past_eof, pte_private, pte_protect, pte_share, user_leaf, FaultPlan, PTE_COW,
     PTE_LEAF, PTE_PAST_EOF, PTE_SHARED, PTE_W,
 }
-import lib.memplan { guest_plan, GuestPlan, TaskRoot, PIPE_SLOTS, TASK_CAP, TASK_SLOT_BYTES }
+import lib.memplan {
+    guest_plan, GuestPlan, TaskRoot, PIPE_SLOTS, TASK_CAP, TASK_SLOT_BYTES, UserRoom,
+}
 import lib.cloneask { CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_VM, decode_clone }
 import lib.futex {
     decode_futex, has_waiter, park_waiter, pi_handoff, pi_lock, plan_requeue, plan_wake,
@@ -166,8 +168,11 @@ import lib.netsvc { NetService, WAIT_SLICE_MS, net_close, net_serve }
 import lib.dgram { Inbox, Taken }
 import lib.flock { FlockResult, FlockRow, FlockTable, FLOCK_ROWS }
 import lib.loopsock { Backlog, LoopSock, LoopStream }
+import lib.sockfile {
+    KEY_BYTES, SOCKADDR_UN_MAX, SOCK_FILE_MAX, SockFile, UnixName, parse_sock_file, unix_name,
+}
 import lib.netcall {
-    ECONNREFUSED, ETIMEDOUT, IFREQ_BYTES, Inet4, NetVerb, Release, SockKind, SockTable, StageHead,
+    AF_UNIX, ECONNREFUSED, ETIMEDOUT, IFREQ_BYTES, Inet4, NetVerb, Release, SockFamily, SockKind, SockTable, StageHead,
     inet4_parse, open_kind, pair_kind, ENOPROTOOPT, EPROTONOSUPPORT, stage_load, stage_store,
     EDESTADDRREQ, EISCONN, EMSGSIZE, ENOTCONN, ENOTSOCK, EOPNOTSUPP, LINUX_ACCEPT, LINUX_ACCEPT4,
     LINUX_BIND, LINUX_CONNECT, LINUX_GETPEERNAME, LINUX_GETSOCKNAME, LINUX_GETSOCKOPT, LINUX_LISTEN,
@@ -315,7 +320,6 @@ var g_exe_len: i64
 var g_argc: i64
 # The pipes' buffers and the message queues are in the pool (lib.memplan).
 var g_pipes: *PipeBuf
-var g_elf_len: u64
 var g_cur: i64
 var g_next_pid: i64
 var g_yield: bool
@@ -1958,18 +1962,26 @@ fn clear_mapping(start: u64, bytes: u64, shared: bool) -> bool
         at += PAGE
     true
 
-fn mmap_anon(addr: u64, len: u64, bytes: u64, flags: u64) -> i64
+fn mmap_anon(addr: u64, len: u64, bytes: u64, prot: u64, flags: u64) -> i64
     let fixed: bool = (flags & MAP_FIXED) != 0
     let shared: bool = (flags & MAP_SHARED) != 0
     if not space_allows(bytes)
         return ENOMEM
-    let spot: AnonPlace = match g_anon.place(addr, len, fixed, g_break.floor, g_break.current)
+    let placed: Result<AnonPlace, AnonError> = if prot == PROT_NONE and not fixed and not shared
+        g_anon.reserve(len)
+    else
+        g_anon.place(addr, len, fixed, g_break.floor, g_break.current)
+    let spot: AnonPlace = match placed
         Err(fail) => return mmap_refused(fail, len, fixed)
         Ok(place) => place
     match spot
         AnonPlace.Kept(got) =>
             if got < g_break.floor or got >= g_break.current
-                if not map_user_range(got, bytes) or not clear_mapping(got, bytes, shared)
+                # Dropping the old pages is enough for a private map: its
+                # next touch backs a zeroed one.
+                if not shared
+                    unmap_pages(AnonRange { start: got, end: got + bytes })
+                else if not map_user_range(got, bytes) or not clear_mapping(got, bytes, shared)
                     return ENOMEM
             got as i64
         AnonPlace.Fresh(got) =>
@@ -2288,7 +2300,7 @@ fn map_ring(id: i64, opened: IoRing, addr: u64, bytes: u64, flags: u64, off: u64
     var ring: IoRing = opened
     if (flags & MAP_SHARED) == 0 or not ring.map(off, 0, bytes)
         return EINVAL
-    let result: i64 = mmap_anon(addr, bytes, bytes, flags)
+    let result: i64 = mmap_anon(addr, bytes, bytes, PROT_READ | PROT_WRITE, flags)
     if result < 0
         return result
     let va: u64 = result as u64
@@ -2590,7 +2602,7 @@ fn restrict_leaves(start: u64, end: u64, prot: u64)
 fn map_any(addr: u64, len: u64, bytes: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64
     let fixed: bool = (flags & MAP_FIXED) != 0
     if (flags & MAP_ANONYMOUS) != 0 or maps_zeros(fd)
-        return mmap_anon(addr, len, bytes, flags | MAP_ANONYMOUS)
+        return mmap_anon(addr, len, bytes, prot, flags | MAP_ANONYMOUS)
     match ring_description(fd)
         Some(pair) => return map_ring(pair.0, pair.1, addr, bytes, flags, off)
         None => pass
@@ -6682,45 +6694,6 @@ fn path_is(n: i64, text: StrView) -> bool
         i += 1
     true
 
-fn fill_page(page: u64, page_va: u64, vaddr: u64, offset: u64, filesz: u64)
-    if filesz == 0 or vaddr > U64_MAX - filesz
-        return
-    let file_end: u64 = vaddr + filesz
-    var lo: u64 = page_va
-    if lo < vaddr
-        lo = vaddr
-    var hi: u64 = page_va + PAGE
-    if hi > file_end
-        hi = file_end
-    if lo >= hi
-        return
-    let dest: u64 = page + (lo - page_va)
-    let src: u64 = ELF_FILE_GPA + offset + (lo - vaddr)
-    var i: u64 = 0
-    let n: u64 = hi - lo
-    while i < n
-        put_byte(dest + i, load_byte(src + i))
-        i += 1
-
-fn place_seg(cr3: u64, vaddr: u64, offset: u64, filesz: u64, memsz: u64) -> bool
-    if memsz == 0
-        return true
-    if vaddr > U64_MAX - (memsz - 1)
-        return false
-    let first: u64 = vaddr & PTE_ADDR
-    let last: u64 = (vaddr + (memsz - 1)) & PTE_ADDR
-    var p: u64 = first
-    loop
-        let page: u64 = private_page(cr3, p)
-        if page == 0
-            return false
-        fill_page(page, p, vaddr, offset, filesz)
-        if p == last
-            return true
-        if p > U64_MAX - PAGE
-            return false
-        p += PAGE
-
 # The private page that backs `va`: the one already mapped when an earlier
 # load shares this page, else a fresh zeroed one. 0 when the pool or the
 # arena is spent.
@@ -6748,6 +6721,12 @@ fn place_seg_fd(cr3: u64, fd: i64, vaddr: u64, offset: u64, filesz: u64, memsz: 
     let file_end: u64 = vaddr + filesz
     let first: u64 = vaddr & PTE_ADDR
     let last: u64 = (vaddr + (memsz - 1)) & PTE_ADDR
+    let at: i64 = match fits_i64(offset)
+        Some(v) => v
+        None => return false
+    if hypercall(NATIVE_LSEEK, fd, at, SEEK_SET, 0) < 0
+        return false
+    # The reads below follow one another in the file, so one seek serves.
     var p: u64 = first
     loop
         let page: u64 = private_page(cr3, p)
@@ -6755,14 +6734,8 @@ fn place_seg_fd(cr3: u64, fd: i64, vaddr: u64, offset: u64, filesz: u64, memsz: 
             return false
         let lo: u64 = if p < vaddr then vaddr else p
         let hi: u64 = if p + PAGE < file_end then p + PAGE else file_end
-        if lo < hi
-            let at: i64 = match fits_i64(offset + (lo - vaddr))
-                Some(v) => v
-                None => return false
-            if hypercall(NATIVE_LSEEK, fd, at, SEEK_SET, 0) < 0
-                return false
-            if not read_exact(fd, page + (lo - p), hi - lo)
-                return false
+        if lo < hi and not read_exact(fd, page + (lo - p), hi - lo)
+            return false
         if p == last
             return true
         if p > U64_MAX - PAGE
@@ -6857,39 +6830,76 @@ fn write_exec_stack(page: u64, image: @Image, base: u64, store: [u8], lens: [i64
         Ok(sp) => sp
         Err(_) => 0
 
-fn stage_elf(n: i64) -> i64
-    let host: PathBuf = match host_of(n)
-        Ok(hp) => hp
-        Err(e) => return e
+# A program file open on the host, its first bytes in g_hdr.
+struct Program
+    fd: i64
+    file_len: u64
+    head_len: i64
+
+impl Program
+    # The bytes of g_hdr that are the file's. Another file read there ends
+    # the view.
+    fn head(self: @Program) -> Span<u8>
+        span_from_ptr<u8>(@g_hdr[0] as *u8, self.head_len)
+
+impl Drop for Program
+    fn drop(self: @&Program)
+        close_native(self.fd)
+
+# The file open on `fd`, taken over: closed with the Program. An errno when
+# it does not read.
+fn program_of(fd: i64) -> Result<Program, i64>
+    var program = Program { fd: fd, file_len: 0, head_len: 0 }
+    let end: i64 = hypercall(NATIVE_LSEEK, fd, 0, SEEK_END, 0)
+    if end < 0
+        return Err(end)
+    let back: i64 = hypercall(NATIVE_LSEEK, fd, 0, SEEK_SET, 0)
+    if back < 0
+        return Err(back)
+    let want: i64 = if end < g_hdr.len then end else g_hdr.len
+    let got: i64 = hypercall(NATIVE_READ, fd, @g_hdr[0] as i64, want, 0)
+    if got < 0
+        return Err(got)
+    if got != want
+        return Err(EIO)
+    program.file_len = end as u64
+    program.head_len = got
+    Ok(program)
+
+# The program at the guest path `path`.
+fn open_program(path: StrView) -> Result<Program, i64>
+    let host: PathBuf = host_of_view(path)?
     let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, 0, 0)
     if fd < 0
-        return fd
-    var off: u64 = 0
-    loop
-        if off >= ELF_FILE_MAX
-            let _full: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
-            return ENOMEM
-        let room: u64 = ELF_FILE_MAX - off
-        var chunk: u64 = PAGE
-        if room < chunk
-            chunk = room
-        let got: i64 = hypercall(NATIVE_READ, fd, (ELF_FILE_GPA + off) as i64, chunk as i64, 0)
-        if got < 0
-            let _bad: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
-            return got
-        if got == 0
-            break
-        off += got as u64
-    let closed: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
-    if closed < 0
-        return closed
-    if off == 0
-        return ENOENT
-    g_elf_len = off
-    0
+        return Err(fd)
+    let program: Program = program_of(fd)?
+    if program.file_len == 0
+        return Err(ENOENT)
+    Ok(program)
 
-fn commit_image(image: Image, store: [u8], lens: [i64], argc: i64, path_n: i64, envc: i64) -> i64
-    match image.within(USER_LO, USER_HI)
+# `image`, read from `program`, and the interpreter it names, in private
+# pages under `cr3`.
+fn load_program(cr3: u64, program: @Program, image: @Image, brk_floor: u64) -> Option<Planted>
+    for s in 0..image.loads
+        let seg = image.segs[s]
+        if not place_seg_fd(cr3, program.fd, seg.vaddr, seg.offset, seg.filesz, seg.memsz)
+            return None
+    if image.interp_len <= 1
+        return Some(Planted { entry: image.entry, base: 0, brk: brk_floor })
+    var name: [GUEST_PATH_CAP]u8 = [0; GUEST_PATH_CAP]
+    let store: [u8] = @name
+    if image.interp_len > (store.len as u64)
+        return None
+    let at: i64 = fits_i64(image.interp_off)?
+    if hypercall(NATIVE_LSEEK, program.fd, at, SEEK_SET, 0) < 0
+        return None
+    if not read_exact(program.fd, @name[0] as u64, image.interp_len)
+        return None
+    let interp: Program = open_interp(store[0..(image.interp_len as i64)])?
+    place_interp(cr3, @interp, round_up_page(brk_floor))
+
+fn commit_image(program: @Program, image: Image, store: [u8], lens: [i64], argc: i64, path_n: i64, envc: i64) -> i64
+    match image.within(USER_LO, IMAGE_HI)
         Ok(_) => pass
         Err(_) => return EINVAL
     let brk_floor: u64 = match image.program_break()
@@ -6911,29 +6921,13 @@ fn commit_image(image: Image, store: [u8], lens: [i64], argc: i64, path_n: i64, 
         drop_level(cr3 & PTE_ADDR, 0)
         tables_changed()
         seat_supervisor(PT_GPA, cr3)
-    var s: i64 = 0
-    while s < image.loads
-        let vaddr: u64 = image.segs[s].vaddr
-        let offset: u64 = image.segs[s].offset
-        let filesz: u64 = image.segs[s].filesz
-        let memsz: u64 = image.segs[s].memsz
-        if not place_seg(cr3, vaddr, offset, filesz, memsz)
-            return fail_exec()
-        s += 1
-    var rip: u64 = image.entry
-    var at_base: u64 = 0
-    var pair_brk: u64 = brk_floor
-    if image.interp_len > 1
-        match place_interp(cr3, @image, brk_floor)
-            Some(planted) =>
-                rip = planted.entry
-                at_base = planted.base
-                pair_brk = planted.brk
-            None => return fail_exec()
+    let planted: Planted = match load_program(cr3, program, @image, brk_floor)
+        Some(placed) => placed
+        None => return fail_exec()
     let page: u64 = map_stack_top(cr3)
     if page == 0
         return fail_exec()
-    let sp: u64 = write_exec_stack(page, @image, at_base, store, lens, argc, path_n, envc)
+    let sp: u64 = write_exec_stack(page, @image, planted.base, store, lens, argc, path_n, envc)
     if sp == 0
         return fail_exec()
     close_cloexec()
@@ -6941,12 +6935,11 @@ fn commit_image(image: Image, store: [u8], lens: [i64], argc: i64, path_n: i64, 
     if task_ok(g_cur)
         g_tasks[g_tasks[g_cur].vm].locks = LockSet.empty()
         g_tasks[g_tasks[g_cur].vm].prots = ProtMap.empty()
-    *g_break = GuestBreak.start(pair_brk, USER_HI)
-    *g_anon = g_plan.anon_space()
+    start_memory(planted.brk)
     clear_handlers()
     if task_ok(g_cur)
         g_tasks[g_cur].persona.name_from_path(bytes_view(@g_exe, g_exe_len))
-    arm_exec(rip, sp)
+    arm_exec(planted.entry, sp)
     if borrowed
         move_on_exec()
     0
@@ -6964,25 +6957,26 @@ fn move_on_exec()
     # Running here again, where it no longer runs.
     g_handed = true
 
-# The interpreter `image` names, loaded from its file into private pages
-# above `floor`. None when the path, the file or its loads are unusable.
-fn place_interp(cr3: u64, image: @Image, floor: u64) -> Option<Planted>
-    let fd: i64 = open_interp(ELF_FILE_GPA, image.interp_off, image.interp_len, g_elf_len)?
-    let planted: Option<Planted> = place_interp_fd(cr3, fd, round_up_page(floor))
-    close_native(fd)
-    planted
+# An empty break and empty anonymous maps for a program whose loads end at
+# `image_end`.
+fn start_memory(image_end: u64)
+    let room: UserRoom = g_plan.user_room(image_end)
+    *g_break = GuestBreak.start(image_end, room.break_top)
+    *g_anon = room.anon
 
 fn round_up_page(addr: u64) -> u64
     if addr > U64_MAX - (PAGE - 1)
         return addr & PTE_ADDR
     (addr + (PAGE - 1)) & (U64_MAX ^ (PAGE - 1))
 
-fn place_interp_fd(cr3: u64, fd: i64, floor: u64) -> Option<Planted>
-    let plan: InterpPlan = interp_plan(fd, floor)?
+# The interpreter's loads in private pages above `floor`. None when the
+# file or its loads are unusable.
+fn place_interp(cr3: u64, interp: @Program, floor: u64) -> Option<Planted>
+    let plan: InterpPlan = interp_plan(interp, floor)?
     var s: i64 = 0
     while s < plan.image.loads
         let seg = plan.image.segs[s]
-        if not place_seg_fd(cr3, fd, seg.vaddr, seg.offset, seg.filesz, seg.memsz)
+        if not place_seg_fd(cr3, interp.fd, seg.vaddr, seg.offset, seg.filesz, seg.memsz)
             return None
         s += 1
     Some(plan.planted())
@@ -7043,37 +7037,38 @@ fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
     var argn: i64 = argc
     var exe_n: i64 = n
     if path_is(n, "/proc/self/exe")
-        if g_elf_len == 0
-            return ENOENT
+        for i in 0..g_exe_len
+            g_path[i] = g_exe[i]
+        exe_n = g_exe_len
     else
         let runnable: i64 = access_copied(n, X_OK, AT_EACCESS)
         if runnable < 0
             return runnable
-        let staged: i64 = stage_elf(n)
-        if staged < 0
-            return staged
-        let head_len: i64 = if g_elf_len < (SHEBANG_LINE_MAX as u64) then g_elf_len as i64 else SHEBANG_LINE_MAX
-        match parse_shebang(span_at(ELF_FILE_GPA, head_len))
-            Some(sb) =>
-                argn = script_argv(@sb, n, @store, @lens, argc)
-                if argn < 0
-                    return argn
-                exe_n = lens[0]
-                for i in 0..exe_n
-                    g_path[i] = store[i]
-                let restaged: i64 = stage_elf(exe_n)
-                if restaged < 0
-                    return restaged
-            None => pass
-        remember_exe(exe_n)
-    let file: Span<u8> = span_at(ELF_FILE_GPA, g_elf_len as i64)
-    let bias: u64 = match load_bias(file, g_elf_len, USER_LO)
+    var program: Program = match open_program(bytes_view(@g_path, exe_n))
+        Ok(p) => p
+        Err(e) => return e
+    let line: i64 = if program.head_len < SHEBANG_LINE_MAX then program.head_len else SHEBANG_LINE_MAX
+    let head: [u8] = program.head()
+    match parse_shebang(head[0..line])
+        Some(sb) =>
+            argn = script_argv(@sb, exe_n, @store, @lens, argc)
+            if argn < 0
+                return argn
+            exe_n = lens[0]
+            for i in 0..exe_n
+                g_path[i] = store[i]
+            program = match open_program(bytes_view(@g_path, exe_n))
+                Ok(p) => p
+                Err(e) => return e
+        None => pass
+    remember_exe(exe_n)
+    let bias: u64 = match load_bias(program.head(), program.file_len, USER_LO)
         Some(b) => b
         None => return EINVAL
-    let image: Image = match plan_with(file, g_elf_len, bias)
+    let image: Image = match plan_with(program.head(), program.file_len, bias)
         Ok(parsed) => parsed
         Err(_) => return EINVAL
-    commit_image(image, @store, @lens, argn, exe_n, envc)
+    commit_image(@program, image, @store, @lens, argn, exe_n, envc)
 
 # Put one argument word in slot `slot` of an exec's argument store.
 fn put_arg(store: [u8], lens: [i64], slot: i64, word: [u8]) -> bool
@@ -7211,11 +7206,10 @@ fn ioctl_tty(request: u64, arg: u64) -> i64
         return 0
     EINVAL
 
-fn boot_task(elf_len: u64)
+fn boot_task()
     g_cur = 0
     g_next_pid = 2
     g_fg = 1
-    g_elf_len = elf_len
     set_kind(0, RunKind.Running)
     set_sched(0, SchedParam.normal())
     g_tasks[0].limits = Limits.defaults(FD_SLOTS, STACK_LIMIT)
@@ -9571,6 +9565,8 @@ fn linux_socket(domain: u64, kind: u64, protocol: u64) -> i64
         NewSock.Opened(n) => n
         NewSock.Wait => return 0
         NewSock.Failed(e) => return e
+    if domain == AF_UNIX
+        g_socks.set_family(id, SockFamily.Unix(false))
     install_sock(id, kind)
 
 # A descriptor for new socket `id`, close-on-exec when socket()'s `kind`
@@ -9594,6 +9590,8 @@ fn linux_connect(fd: u64, va: u64, len: u64) -> i64
         return match read_netlink_name(va, len)
             Ok(_) => 0
             Err(e) => e
+    if g_socks.is_unix(id)
+        return unix_connect(id, va, len)
     match answer_for(id)
         Some(head) =>
             match head.verb
@@ -9629,6 +9627,86 @@ fn linux_connect(fd: u64, va: u64, len: u64) -> i64
                     var head: StageHead = StageHead.ask(NetVerb.Connect, id, kind)
                     head.addr = addr
                     stage_call(head)
+
+# connect(2) on a unix stream: dial the server its socket file names, then
+# send the file's key. Each run finishes from the answer to the last one's
+# request, and the file is read again for the key.
+fn unix_connect(id: i64, va: u64, len: u64) -> i64
+    match take_answer(id, NetVerb.Send)
+        Some(head) =>
+            if head.result != KEY_BYTES
+                return ECONNREFUSED
+            g_socks.set_family(id, SockFamily.Unix(true))
+            return 0
+        None => pass
+    match take_answer(id, NetVerb.Connect)
+        Some(head) =>
+            if head.result != 0
+                return ECONNREFUSED
+            g_socks.set_peer(id, head.addr)
+        None => pass
+    if still_posted()
+        return 0
+    match g_socks.family_of(id)
+        Unix(keyed) =>
+            if keyed
+                return EISCONN
+        Inet => pass
+    match unix_server(va, len)
+        Ok(file) =>
+            if g_socks.peer_of(id).is_some()
+                return send_key(id, @file)
+            var head: StageHead = StageHead.ask(NetVerb.Connect, id, SockKind.Stream)
+            head.addr = file.addr
+            stage_call(head)
+        Err(e) => e
+
+fn send_key(id: i64, file: @SockFile) -> i64
+    let data: [u8] = stage_data(g_cur)
+    for i in 0..KEY_BYTES
+        data[i] = file.key[i]
+    send_staged(id, SendTo { kind: SockKind.Stream, to: file.addr }, KEY_BYTES)
+
+# The server the guest's sockaddr_un at `va` names. ENOENT when nothing is
+# at its path, ECONNREFUSED when that is no socket file, EACCES when the
+# task may not write it.
+fn unix_server(va: u64, len: u64) -> Result<SockFile, i64>
+    if va == 0
+        return Err(EFAULT)
+    if len > (SOCKADDR_UN_MAX as u64)
+        return Err(EINVAL)
+    let n: i64 = len as i64
+    var raw: [SOCKADDR_UN_MAX]u8 = [0; SOCKADDR_UN_MAX]
+    let got: i64 = copy_from_user(va, @raw, n)
+    if got < 0
+        return Err(got)
+    let bytes: [u8] = @raw
+    match unix_name(bytes[0..n])
+        Path(name) => read_sock_file(name)
+        Unbound => Err(ECONNREFUSED)
+        Malformed => Err(EINVAL)
+
+fn read_sock_file(name: StrView) -> Result<SockFile, i64>
+    let path: PathBuf = absolute_from(cwd_view(), name)?
+    let n: i64 = keep_path(@path)
+    if n < 0
+        return Err(n)
+    let writable: i64 = access_copied(n, W_OK, AT_EACCESS)
+    if writable < 0
+        return Err(writable)
+    let host: PathBuf = host_of_view(path.view())?
+    let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, 0, 0)
+    if fd < 0
+        return Err(fd)
+    # One byte over, so a longer file is not mistaken for its start.
+    var text: [SOCK_FILE_MAX + 1]u8 = [0; SOCK_FILE_MAX + 1]
+    let got: i64 = hypercall(NATIVE_READ, fd, @text[0] as i64, text.len, 0)
+    close_native(fd)
+    if got < 0
+        return Err(got)
+    match parse_sock_file(bytes_view(@text, got))
+        Some(file) => Ok(file)
+        None => Err(ECONNREFUSED)
 
 # Send what `src` holds, to `dest` or the socket's peer. One stage's worth
 # goes at a time; a stream's caller sends the rest.
@@ -9898,6 +9976,9 @@ fn linux_bind(fd: u64, va: u64, len: u64) -> i64
     match netlink_port(id)
         Some(port) => return netlink_bind(id, port, va, len)
         None => pass
+    # A guest cannot serve a unix socket: no other process would find it.
+    if g_socks.is_unix(id)
+        return EOPNOTSUPP
     match take_answer(id, NetVerb.Bind)
         Some(head) =>
             if head.result == 0
@@ -10078,11 +10159,31 @@ fn linux_sockname(fd: u64, va: u64, len_va: u64, peer: bool) -> i64
     match netlink_port(id)
         Some(port) => return write_netlink_name(va, len_va, if peer then NL_KERNEL_PORT else port)
         None => pass
+    if g_socks.is_unix(id)
+        if peer and g_socks.peer_of(id).is_none()
+            return ENOTCONN
+        return write_unix_name(va, len_va)
     if not peer
         return write_sockaddr(va, len_va, g_socks.local_of(id).unwrap_or(Inet4.any()))
     match g_socks.peer_of(id)
         Some(p) => write_sockaddr(va, len_va, p)
         None => ENOTCONN
+
+# An unnamed AF_UNIX address, which is its family alone.
+fn write_unix_name(va: u64, len_va: u64) -> i64
+    if va == 0 or len_va == 0
+        return EFAULT
+    let room: i64 = match read_user_int(len_va)
+        Ok(n) => n
+        Err(e) => return e
+    if room < 0
+        return EINVAL
+    var family: [2]u8 = [AF_UNIX as u8, 0]
+    let n: i64 = if room < family.len then room else family.len
+    let wrote: i64 = copy_to_user_at(va, @family, 0, n)
+    if wrote < 0
+        return wrote
+    store_user_i32(len_va, family.len)
 
 # Every option reads as taken. SO_ERROR reads 0: a failed connect is its
 # call's error. SO_TYPE reads the kind; anything else reads 0.
@@ -13075,34 +13176,15 @@ fn load_segment(fd: i64, vaddr: u64, offset: u64, filesz: u64, memsz: u64) -> bo
     zero_span(vaddr + filesz, vaddr + memsz)
     true
 
-# The interpreter path an image names at `off` of the file staged at
-# `base`, without its NUL, in `dest`. None when it is empty, too long, or
-# not NUL-terminated inside the staged file.
-fn interp_path(base: u64, off: u64, len: u64, elf_len: u64, dest: [u8]) -> Option<i64>
-    if len <= 1 or len > (dest.len as u64)
+# The interpreter whose NUL-terminated path is `name`. None when the path
+# is empty or not terminated, or the file does not open.
+fn open_interp(name: [u8]) -> Option<Program>
+    let n: i64 = name.len - 1
+    if n < 1 or name[n] != 0
         return None
-    if off > elf_len or len > elf_len - off
-        return None
-    if base > U64_MAX - off
-        return None
-    let n: i64 = (len - 1) as i64
-    for i in 0..n
-        dest[i] = load_byte(base + off + (i as u64))
-    if load_byte(base + off + (n as u64)) != 0
-        return None
-    Some(n)
-
-# The interpreter an image names, open on the host: its descriptor.
-fn open_interp(base: u64, off: u64, len: u64, elf_len: u64) -> Option<i64>
-    var path: [GUEST_PATH_CAP]u8 = [0; GUEST_PATH_CAP]
-    let n: i64 = interp_path(base, off, len, elf_len, @path)?
-    let host: PathBuf = match host_of_view(bytes_view(@path, n))
-        Ok(hp) => hp
-        Err(_) => return None
-    let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, 0, 0)
-    if fd < 0
-        return None
-    Some(fd)
+    match open_program(bytes_view(name, n))
+        Ok(program) => Some(program)
+        Err(_) => None
 
 # Where the interpreter was planted. `base` is the address of its vaddr 0.
 struct Planted
@@ -13120,47 +13202,30 @@ impl InterpPlan
     fn planted(self: @InterpPlan) -> Planted
         Planted { entry: self.image.entry, base: self.base, brk: self.brk }
 
-# Plan the interpreter open on `fd` above `floor`. Only its header is read,
-# into g_hdr; the loads stay in the file.
-fn interp_plan(fd: i64, floor: u64) -> Option<InterpPlan>
-    let end: i64 = hypercall(NATIVE_LSEEK, fd, 0, SEEK_END, 0)
-    if end < 64
-        return None
-    if hypercall(NATIVE_LSEEK, fd, 0, SEEK_SET, 0) < 0
-        return None
-    let want: i64 = if end < g_hdr.len then end else g_hdr.len
-    let got: i64 = hypercall(NATIVE_READ, fd, @g_hdr[0] as i64, want, 0)
-    if got < 64 or got > g_hdr.len
-        return None
-    let hdr: Span<u8> = span_from_ptr<u8>(@g_hdr[0] as *u8, got)
-    let file_len: u64 = end as u64
+# Plan `interp` above `floor`, from its header; the loads stay in the file.
+fn interp_plan(interp: @Program, floor: u64) -> Option<InterpPlan>
+    let hdr: Span<u8> = interp.head()
+    let file_len: u64 = interp.file_len
     let bias: u64 = load_bias(hdr, file_len, floor)?
     let image: Image = match plan_with(hdr, file_len, bias)
         Ok(parsed) => parsed
         Err(_) => return None
-    match image.within(USER_LO, USER_HI)
+    match image.within(USER_LO, IMAGE_HI)
         Ok(_) => pass
         Err(_) => return None
     let ibrk: u64 = image.program_break()?
     let brk: u64 = if ibrk > floor then ibrk else floor
     Some(InterpPlan { image: image, base: bias, brk: brk })
 
-# Load the interpreter named in the staged image, above `floor`, into the
-# boot tables.
-fn plant_interp(tables: @&Tables, elf_gpa: u64, off: u64, len: u64, floor: u64, elf_len: u64) -> Option<Planted>
-    let fd: i64 = open_interp(elf_gpa, off, len, elf_len)?
-    let planted: Option<Planted> = plant_interp_fd(tables, fd, floor)
-    close_native(fd)
-    planted
-
-fn plant_interp_fd(tables: @&Tables, fd: i64, floor: u64) -> Option<Planted>
-    let plan: InterpPlan = interp_plan(fd, floor)?
+# The interpreter's loads above `floor`, in the boot tables.
+fn plant_interp(tables: @&Tables, interp: @Program, floor: u64) -> Option<Planted>
+    let plan: InterpPlan = interp_plan(interp, floor)?
     var s: i64 = 0
     while s < plan.image.loads
         let seg = plan.image.segs[s]
         if not map_user_span(tables, seg.vaddr, seg.memsz)
             return None
-        if not load_segment(fd, seg.vaddr, seg.offset, seg.filesz, seg.memsz)
+        if not load_segment(interp.fd, seg.vaddr, seg.offset, seg.filesz, seg.memsz)
             return None
         s += 1
     Some(plan.planted())
@@ -13227,12 +13292,51 @@ fn adopt_binds(setup_page: Span<u8>) -> bool
             Err(_) => return false
     true
 
+# The first image and its interpreter in the boot tables. One that lies
+# inside the user window comes from `file`, the staged bytes, into identity
+# pages; a larger one is read from the host's file into private pages.
+fn boot_image(tables: @&Tables, file: [u8], file_len: u64, image: @Image, brk_floor: u64) -> Option<Planted>
+    let small: bool = match image.within(USER_LO, USER_HI)
+        Ok(_) => file_len <= (file.len as u64)
+        Err(_) => false
+    if not small
+        match image.within(USER_LO, IMAGE_HI)
+            Ok(_) => pass
+            Err(_) => return None
+        match open_program(bytes_view(@g_exe, g_exe_len))
+            Ok(program) => return load_program(PT_GPA, @program, image, brk_floor)
+            Err(_) => return None
+    let dest: Span<u8> = span_at(USER_LO, (USER_HI - USER_LO) as i64)
+    for i in 0..image.loads
+        let seg = image.segs[i]
+        if not map_user_span(tables, seg.vaddr, seg.memsz)
+            return None
+        match seg.place(dest, USER_LO, file)
+            Ok(_) => pass
+            Err(_) => return None
+    if image.interp_len <= 1
+        return Some(Planted { entry: image.entry, base: 0, brk: brk_floor })
+    let at: i64 = image.interp_off as i64
+    let interp: Program = open_interp(file[at..at + (image.interp_len as i64)])?
+    plant_interp(tables, @interp, brk_floor)
+
+# Unmap the staged first image, whose addresses are a program's from now on.
+fn release_staging() -> bool
+    var at: u64 = ELF_FILE_GPA
+    while at < ELF_FILE_GPA + ELF_FILE_MAX
+        match find_leaf(PT_GPA, at)
+            Some(leaf) =>
+                if not user_leaf(leaf.raw)
+                    pte_store(leaf.table, leaf.slot, 0)
+            None => return false
+        at += PAGE
+    write_cr3(PT_GPA)
+    true
+
 fn boot_guest() -> i64
     let mail = match mail_read(span_at(MAIL_GPA, MAIL_LEN))
         Ok(m) => m
         Err(_) => return stop()
-    if mail.elf_len > ELF_FILE_MAX
-        return stop()
     if not adopt_plan(mail.guest_bytes)
         return stop()
     var tables: Tables = tables_at(PT_GPA, PT_GPA, PT_PAGES, mail.pt_next as i64)
@@ -13245,55 +13349,24 @@ fn boot_guest() -> i64
         Err(_) => return stop()
     if not adopt_binds(setup_page)
         return stop()
-    let file: Span<u8> = span_at(mail.elf_gpa, mail.elf_len as i64)
+    let staged: u64 = if mail.elf_len < ELF_FILE_MAX then mail.elf_len else ELF_FILE_MAX
+    let file: Span<u8> = span_at(mail.elf_gpa, staged as i64)
     let bias: u64 = match load_bias(file, mail.elf_len, USER_LO)
         Some(b) => b
         None => return stop()
     let image: Image = match plan_with(file, mail.elf_len, bias)
         Ok(parsed) => parsed
         Err(_) => return stop()
-    match image.within(USER_LO, USER_HI)
-        Ok(_) => pass
-        Err(_) => return stop()
     if image.phdr == 0
         return stop()
     let brk_floor: u64 = match image.program_break()
         Some(b) => b
         None => return stop()
-    if brk_floor > USER_HI
-        return stop()
-    let dest: Span<u8> = span_at(USER_LO, (USER_HI - USER_LO) as i64)
-    var i: i64 = 0
-    while i < image.loads
-        let seg = image.segs[i]
-        let start: u64 = seg.vaddr - (seg.vaddr & (PAGE - 1))
-        let end: u64 = seg.vaddr + seg.memsz
-        match tables.map_span(start, end - start, true)
-            Ok(_) => pass
-            Err(_) => return stop()
-        match seg.place(dest, USER_LO, file)
-            Ok(_) => pass
-            Err(_) => return stop()
-        i += 1
-    var rip: u64 = image.entry
-    var at_base: u64 = 0
-    var pair_brk: u64 = brk_floor
-    if image.interp_len > 1
-        match plant_interp(@&tables, mail.elf_gpa, image.interp_off, image.interp_len, brk_floor, mail.elf_len)
-            Some(planted) =>
-                rip = planted.entry
-                at_base = planted.base
-                pair_brk = planted.brk
-            None => return stop()
-    if pair_brk > USER_HI
-        return stop()
     match tables.map_span(STACK_LO, STACK_HI - STACK_LO, true)
         Ok(_) => pass
         Err(_) => return stop()
     g_break = @g_tasks[0].brk
     g_anon = @g_tasks[0].anon
-    *g_break = GuestBreak.start(pair_brk, USER_HI)
-    *g_anon = g_plan.anon_space()
     g_fds = @g_tasks[0].fds
     match g_fds.reset_stdio()
         Ok(_) => pass
@@ -13316,16 +13389,22 @@ fn boot_guest() -> i64
                 pi += 1
             g_exe_len = text.len
         Err(_) => return stop()
+    let planted: Planted = match boot_image(@&tables, file, mail.elf_len, @image, brk_floor)
+        Some(placed) => placed
+        None => return stop()
+    start_memory(planted.brk)
+    if not release_staging()
+        return stop()
     let page: Span<u8> = span_at(STACK_HI - PAGE, PAGE as i64)
-    let rsp: u64 = match build_stack(page, image.entry, image.phdr, image.phent, image.phnum, at_base)
+    let rsp: u64 = match build_stack(page, image.entry, image.phdr, image.phent, image.phnum, planted.base)
         Some(sp) => sp
         None => return stop()
     g_tables = tables
-    let kept: Option<u64> = user_gpa(rip, 1)
+    let kept: Option<u64> = user_gpa(planted.entry, 1)
     match kept
         Some(_) => pass
         None => return stop()
-    boot_task(mail.elf_len)
+    boot_task()
     match read_user(setup_page)
         Ok(user) =>
             match user
@@ -13348,7 +13427,7 @@ fn boot_guest() -> i64
                     Err(_) => return stop()
         Err(_) => return stop()
     unlock_kernel()
-    enter_user(rip, rsp)
+    enter_user(planted.entry, rsp)
     stop()
 
 pub fn lxk_main() -> i64

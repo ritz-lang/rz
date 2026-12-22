@@ -1,0 +1,186 @@
+# Docker's Engine API as lx daemon reads and answers it.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import http.message { Method }
+
+import lib.container { Container, Status }
+import lib.engineapi {
+    ApiError, Call, Channel, ImageRow, Streams, WaitFor, call_of, container_json, containers_json,
+    copy_frames, images_json, progress_line, pull_error_line, push_frame, version_json,
+}
+
+const ID: StrView = "0123456789ab0123456789ab0123456789ab0123456789ab0123456789abcdef"
+
+# `call` as one line, so a test can name it.
+fn shown(call: Result<Call, ApiError>) -> String
+    var out: String = string_new()
+    match call
+        Err(e) => format_into(@&out, "{e.status()}")
+        Ok(asked) =>
+            match asked
+                Ping => out.push_str("ping")
+                Version => out.push_str("version")
+                PullImage(name) => format_into(@&out, "pull {name.as_view()}")
+                ListImages => out.push_str("images")
+                Create(name) =>
+                    match name
+                        Some(text) => format_into(@&out, "create {text.as_view()}")
+                        None => out.push_str("create")
+                Start(id) => format_into(@&out, "start {id.as_view()}")
+                Wait(id, until) =>
+                    match until
+                        NotRunning => format_into(@&out, "wait {id.as_view()}")
+                        NextExit => format_into(@&out, "wait-exit {id.as_view()}")
+                Attach(id, want) =>
+                    format_into(@&out, "attach {id.as_view()} {want.stdout} {want.stderr}")
+                Logs(id, want, follow) =>
+                    format_into(@&out, "logs {id.as_view()} {want.stdout} {want.stderr} {follow}")
+                Inspect(id) => format_into(@&out, "inspect {id.as_view()}")
+                ListContainers(all) => format_into(@&out, "ps {all}")
+                Remove(id, force) => format_into(@&out, "rm {id.as_view()} {force}")
+    out
+
+fn asks(method: Method, target: StrView, want: StrView) -> bool
+    shown(call_of(method, target)).as_view().eq(want)
+
+[[test]]
+fn test_the_calls_the_docker_cli_makes() -> i32
+    assert asks(Method.Head, "/_ping", "ping"), "the first call"
+    assert asks(Method.Get, "/_ping", "ping"), "its fallback"
+    assert asks(Method.Get, "/v1.45/version", "version"), "version"
+    assert asks(Method.Post, "/v1.45/images/create?fromImage=alpine&tag=latest", "pull alpine:latest"), "26.1"
+    assert asks(Method.Post, "/v1.45/images/create?fromImage=docker.io%2Flibrary%2Falpine&tag=3.20",
+        "pull docker.io/library/alpine:3.20"), "29"
+    assert asks(Method.Get, "/v1.45/images/json", "images"), "images"
+    assert asks(Method.Post, "/v1.45/containers/create", "create"), "run"
+    assert asks(Method.Post, "/v1.45/containers/create?name=web", "create web"), "run --name"
+    assert asks(Method.Post, "/v1.45/containers/ab/attach?stderr=1&stdout=1&stream=1", "attach ab true true"), "attach"
+    assert asks(Method.Post, "/v1.45/containers/ab/wait?condition=removed", "wait-exit ab"), "run --rm"
+    assert asks(Method.Post, "/v1.45/containers/ab/wait?condition=next-exit", "wait-exit ab"), "run"
+    assert asks(Method.Post, "/v1.45/containers/ab/wait", "wait ab"), "wait"
+    assert asks(Method.Post, "/v1.45/containers/ab/start", "start ab"), "start"
+    assert asks(Method.Get, "/v1.45/containers/json", "ps false"), "ps"
+    assert asks(Method.Get, "/v1.45/containers/json?all=1", "ps true"), "ps -a"
+    assert asks(Method.Get, "/v1.45/containers/web/json", "inspect web"), "logs asks first"
+    assert asks(Method.Get, "/v1.45/containers/web/logs?stderr=1&stdout=1&tail=all", "logs web true true false"), "logs"
+    assert asks(Method.Get, "/containers/web/logs?stdout=1&follow=1", "logs web true false true"), "no version"
+    assert asks(Method.Delete, "/v1.45/containers/web?force=1", "rm web true"), "rm -f"
+    0
+
+[[test]]
+fn test_calls_outside_the_subset() -> i32
+    assert asks(Method.Get, "/v1.45/info", "404"), "no such endpoint"
+    assert asks(Method.Post, "/v1.45/version", "404"), "the wrong method"
+    assert asks(Method.Get, "/v1.45/containers//json", "404"), "no container"
+    assert asks(Method.Get, "/v1.45/containers/a/b/json", "404"), "two segments"
+    assert asks(Method.Get, "/v1.45", "404"), "a version alone"
+    assert asks(Method.Post, "/v1.45/containers/a/attach?stdin=1&stdout=1", "501"), "stdin"
+    assert asks(Method.Get, "/v1.45/containers/json?filters=%7B%22name%22%3A%7B%7D%7D", "501"), "a filter is not dropped"
+    assert asks(Method.Get, "/v1.45/containers/a/logs?stdout=1&tail=5", "501"), "nor a tail"
+    assert asks(Method.Post, "/v1.45/images/create?tag=latest", "400"), "no image"
+    assert asks(Method.Post, "/v1.45/images/create?fromImage=a&tag=sha256:ab", "501"), "a digest"
+    assert asks(Method.Post, "/v1.45/images/create?fromImage=%zz", "400"), "bad escape"
+    assert asks(Method.Post, "/v1.45/containers/a/wait?condition=never", "400"), "bad condition"
+    0
+
+fn number_at(doc: @Json, key: StrView) -> i64
+    match doc.get_field(key)
+        Some(v) => v.get_number().unwrap_or(-1)
+        None => -1
+
+fn is_false(doc: @Json, key: StrView) -> bool
+    match doc.get_field(key)
+        Some(v) =>
+            match v.get_bool()
+                Some(on) => not on
+                None => false
+        None => false
+
+fn first_text(list: @Json) -> StrView
+    match list.get_index(0)
+        Some(v) => v.get_string().unwrap_or("")
+        None => ""
+
+fn listed(status: Status, name: StrView) -> Vec<Container>
+    var rows: Vec<Container> = vec_new<Container>()
+    rows.push(Container {
+        id: string_from(ID), image: string_from("alpine"), command: string_from("echo \"hi\""),
+        status: status, created: 1721687203, digest: string_from("sha256:cd"), name: string_from(name),
+    })
+    rows
+
+[[test]]
+fn test_a_container_is_listed_as_docker_shows_it() -> i32
+    let rows: Vec<Container> = listed(Status.Exited(3), "")
+    let doc: Json = json_parse(containers_json(span_from_vec<Container>(@rows)).as_view()).unwrap()
+    let row: @Json = doc.get_index(0).unwrap()
+    assert row.string_field("Id").unwrap_or("").eq(ID), "the whole id"
+    assert row.string_field("State").unwrap_or("").eq("exited"), "the state"
+    assert row.string_field("Status").unwrap_or("").eq("Exited (3)"), "the status"
+    assert row.string_field("Command").unwrap_or("").eq("echo \"hi\""), "the command, escaped"
+    let names: @Json = row.get_field("Names").unwrap()
+    assert first_text(names).eq("/0123456789ab"), "a name in any case"
+    0
+
+[[test]]
+fn test_an_inspected_container_says_how_it_ended() -> i32
+    let rows: Vec<Container> = listed(Status.Exited(3), "web")
+    let doc: Json = json_parse(container_json(@rows[0]).as_view()).unwrap()
+    let state: @Json = doc.get_field("State").unwrap()
+    assert number_at(state, "ExitCode") == 3, "the exit code"
+    assert is_false(state, "Running"), "not running"
+    assert doc.string_field("Name").unwrap_or("").eq("/web"), "its name"
+    assert doc.string_field("Created").unwrap_or("").eq("2024-07-22T22:26:43Z"), "when"
+    let config: @Json = doc.get_field("Config").unwrap()
+    assert is_false(config, "Tty"), "docker logs reads this"
+    0
+
+[[test]]
+fn test_an_image_is_listed_by_its_tag() -> i32
+    let rows: [1]ImageRow = [ImageRow { name: "alpine", tag: "latest", digest: "sha256:cd", created: 5, bytes: 7 }]
+    let doc: Json = json_parse(images_json(@rows).as_view()).unwrap()
+    let row: @Json = doc.get_index(0).unwrap()
+    let tags: @Json = row.get_field("RepoTags").unwrap()
+    assert first_text(tags).eq("alpine:latest"), "tag"
+    assert number_at(row, "Size") == 7, "size"
+    0
+
+[[test]]
+fn test_the_small_bodies() -> i32
+    assert progress_line("Pulling").as_view().eq("{\"status\": \"Pulling\"}\r\n"), "a line of progress"
+    assert pull_error_line("no \"x\"").as_view().eq(
+        "{\"errorDetail\": {\"message\": \"no \\\"x\\\"\"}, \"error\": \"no \\\"x\\\"\"}\r\n"), "a failed pull"
+    let error: ApiError = ApiError.NoSuch(string_from("image: alpine"))
+    assert error.body().as_view().eq("{\"message\": \"No such image: alpine\"}"), "an error"
+    let version: Json = json_parse(version_json("0.1").as_view()).unwrap()
+    assert version.string_field("Os").unwrap_or("").eq("linux"), "the CLI reads Os"
+    0
+
+[[test]]
+fn test_frames_carry_the_channel_and_length() -> i32
+    var out: Vec<u8> = vec_new<u8>()
+    push_frame(@&out, Channel.Stdout, span_from_strview("hi\n"))
+    let want: [11]u8 = [1, 0, 0, 0, 0, 0, 0, 3, 'h', 'i', '\n']
+    assert strview_from_bytes(span_from_vec<u8>(@out)).eq(strview_from_bytes(@want)), "a frame"
+    0
+
+[[test]]
+fn test_a_log_is_read_back_by_channel() -> i32
+    var log: Vec<u8> = vec_new<u8>()
+    push_frame(@&log, Channel.Stdout, span_from_strview("out"))
+    push_frame(@&log, Channel.Stderr, span_from_strview("err"))
+    push_frame(@&log, Channel.Stdout, span_from_strview("cut"))
+    let whole: [u8] = span_from_vec<u8>(@log)
+    var got: Vec<u8> = vec_new<u8>()
+    copy_frames(@&got, whole[0..whole.len - 1], @Streams { stdout: false, stderr: true })
+    assert strview_from_bytes(span_from_vec<u8>(@got)).eq(strview_from_bytes(whole[11..22])), "stderr's frame only"
+    got.clear()
+    copy_frames(@&got, whole[0..whole.len - 1], @Streams { stdout: true, stderr: true })
+    assert got.len == 22, "not the frame cut short"
+    0

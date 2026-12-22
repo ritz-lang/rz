@@ -5,11 +5,13 @@
 #            [--cpus N] IMAGE [--] [ARGS...]
 #
 # Each container is a directory under `<store>/containers/<id>`: `rootfs`,
-# the image's layers unpacked; `state`, three `key value` lines (image,
-# command, status) and a fourth, `name`, when the run gave one; and, while
-# it runs, `address`, its address on netd's lx0 bridge. The id is 64 random
-# hex digits; a container is named by any unique prefix of it, as Docker's
-# are, and other containers reach a named one by its name.
+# the image's layers unpacked; `state`, `key value` lines (image, command,
+# status, when it was created, the image's digest, and `name` when the run
+# gave one); `words`, the run's words as a JSON array; `log`, what it wrote
+# when a daemon ran it (lib.engineapi frames); and, while it runs,
+# `address`, its address on netd's lx0 bridge. The id is 64 random hex
+# digits; a container is named by its name or any unique prefix of its id,
+# as Docker's are, and other containers reach a named one by its name.
 
 import ritzlib.errno { Errno }
 import ritzlib.fs {
@@ -18,6 +20,7 @@ import ritzlib.fs {
 }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hex { hex_encode }
+import ritzlib.json { Json, json_parse }
 import ritzlib.net_addr { Ipv4Addr }
 import ritzlib.option { Option }
 import ritzlib.random { random_fill }
@@ -25,6 +28,7 @@ import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.time { now }
 
 import oci.config { IslandConfig, RunFlags }
 import oci.pull { ImageRef, parse_image }
@@ -46,6 +50,10 @@ const CONTAINERS: StrView = "containers"
 const ROOTFS: StrView = "rootfs"
 const STATE: StrView = "state"
 const ADDRESS: StrView = "address"
+const WORDS: StrView = "words"
+const LOG: StrView = "log"
+const CREATED_KEY: StrView = "created "
+const DIGEST_KEY: StrView = "digest "
 const NAME_KEY: StrView = "name "
 const NAME_RULE: StrView = "a container name is letters, digits, `_`, `.` and `-`"
 # rwxr-xr-x for the rootfs (an image's own `/` mode comes with its layer),
@@ -234,7 +242,7 @@ pub enum ContainerError
     NoSuch(String)              # no container's id starts with this
     Ambiguous(String)           # more than one does
     Running(String)             # this container has not exited
-    BadState(String)            # this container's state file is not three lines
+    BadState(String)            # this container's state or words file does not read
     NameTaken(String)           # another container has this name
 
 impl ContainerError
@@ -254,6 +262,7 @@ impl ContainerError
 
 # Where a container is in its life.
 pub enum Status
+    Created                     # made, and not started yet
     Running
     Exited(i32)                 # the entrypoint's exit code
     # No readable state: damaged, or its lx stopped (or has not yet got)
@@ -266,13 +275,24 @@ pub struct Container
     image: String               # as the run named it, `alpine:3.20`
     command: String             # the argv, joined by spaces
     status: Status
+    created: i64                # Unix seconds; 0 when its state does not say
+    digest: String              # the image's manifest digest; empty likewise
     name: String                # --name; empty when the run gave none
+
+# What a new container is made from.
+pub struct ContainerSpec
+    image: StrView              # as the run named it
+    digest: StrView             # the manifest digest that named then
+    command: [StrView]          # its argv, the image's config merged in
+    words: [StrView]            # the words after `lx run`
+    name: Option<StrView>
 
 impl Container
     # `Up` or `Exited (N)`, as Docker words a status.
     pub fn status_text(self: @Container) -> String
         var out: String = string_new()
         match self.status
+            Created => out.push_str("Created")
             Running => out.push_str("Up")
             Exited(code) => format_into(@&out, "Exited ({code})")
             Dead => out.push_str("Dead")
@@ -287,17 +307,15 @@ impl ContainerStore
     pub fn at(store: StrView) -> ContainerStore
         ContainerStore { dir: path_join(store, CONTAINERS) }
 
-    # A new container of `image` that will run `command`, marked running,
-    # with an empty rootfs to unpack into. Its id. The command is kept for
-    # `lx ps` on one line: a newline in a word is shown as a space.
-    # Err(NameTaken) when another container, running or not, has `name`.
-    pub fn create(
-        self: @ContainerStore, image: StrView, command: [StrView], name: Option<StrView>
-    ) -> Result<String, ContainerError>
+    # A new container, not started, with an empty rootfs to unpack into. Its
+    # id. The command is kept for `lx ps` on one line: a newline in a word is
+    # shown as a space. Err(NameTaken) when another container, running or
+    # not, has the name.
+    pub fn create(self: @ContainerStore, spec: @ContainerSpec) -> Result<String, ContainerError>
         match mkdir_all(self.dir.as_view())
             Ok(_) => pass
             Err(e) => return Err(ContainerError.Io("create the container store", e))
-        let wanted: StrView = name.unwrap_or("")
+        let wanted: StrView = spec.name.unwrap_or("")
         if wanted.len > 0
             let all: Vec<Container> = self.list()?
             for i in 0..all.len
@@ -305,16 +323,17 @@ impl ContainerStore
                     return Err(ContainerError.NameTaken(string_from(wanted)))
         let id: String = self.fresh_dir()?
         var joined: String = string_new()
-        for word in command
+        for word in spec.command
             if joined.len() > 0
                 joined.push(' ')
             for b in word
                 joined.push(if b == '\n' then ' ' else b)
         let made = Container {
-            id: id, image: string_from(image), command: joined, status: Status.Running,
-            name: string_from(wanted),
+            id: id, image: string_from(spec.image), command: joined, status: Status.Created,
+            created: now().tv_sec, digest: string_from(spec.digest), name: string_from(wanted),
         }
         self.write_state(@made)?
+        self.write_words(made.id.as_view(), spec.words)?
         let rootfs: String = self.rootfs(made.id.as_view())
         match mkdir(rootfs.as_view(), ROOTFS_MODE)
             Ok(_) => Ok(made.id)
@@ -324,6 +343,42 @@ impl ContainerStore
     pub fn rootfs(self: @ContainerStore, id: StrView) -> String
         let dir: String = path_join(self.dir.as_view(), id)
         path_join(dir.as_view(), ROOTFS)
+
+    # The host file a daemon keeps the container's output in.
+    pub fn log_file(self: @ContainerStore, id: StrView) -> String
+        let dir: String = path_join(self.dir.as_view(), id)
+        path_join(dir.as_view(), LOG)
+
+    # The words of the `lx run` the container was made from.
+    pub fn words(self: @ContainerStore, id: StrView) -> Result<Vec<String>, ContainerError>
+        let dir: String = path_join(self.dir.as_view(), id)
+        let path: String = path_join(dir.as_view(), WORDS)
+        let text: String = match read_file(path.as_view())
+            Ok(t) => t
+            Err(e) => return Err(ContainerError.Io("read a container's words", e))
+        let doc: Json = match json_parse(text.as_view())
+            Ok(d) => d
+            Err(_) => return Err(ContainerError.BadState(string_from(id)))
+        var out: Vec<String> = vec_new<String>()
+        let items: Span<Json> = doc.items()
+        for i in 0..items.len
+            match items[i].get_string()
+                Some(word) => out.push(string_from(word))
+                None => return Err(ContainerError.BadState(string_from(id)))
+        Ok(out)
+
+    fn write_words(
+        self: @ContainerStore, id: StrView, words: [StrView]
+    ) -> Result<(), ContainerError>
+        var items: Vec<Json> = vec_new<Json>()
+        for word in words
+            items.push(Json.Str(string_from(word)))
+        let doc: Json = Json.Array(items)
+        let dir: String = path_join(self.dir.as_view(), id)
+        let path: String = path_join(dir.as_view(), WORDS)
+        match write_file(path.as_view(), doc.to_string().as_view())
+            Ok(_) => Ok(())
+            Err(e) => Err(ContainerError.Io("write a container's words", e))
 
     # The host file a running container's island writes its lx0 address to.
     pub fn address_file(self: @ContainerStore, id: StrView) -> String
@@ -340,6 +395,12 @@ impl ContainerStore
         match Ipv4Addr.parse(line.take(line.find_byte('\n')))
             Ok(addr) => Some(addr)
             Err(_) => None
+
+    # Mark the container running.
+    pub fn started(self: @ContainerStore, id: StrView) -> Result<(), ContainerError>
+        var found: Container = self.read(id)?
+        found.status = Status.Running
+        self.write_state(@found)
 
     # Mark the container exited with `code`. Its address goes with it.
     pub fn exited(self: @ContainerStore, id: StrView, code: i32) -> Result<(), ContainerError>
@@ -369,8 +430,7 @@ impl ContainerStore
     fn peer(self: @ContainerStore, c: @Container) -> Option<Peer>
         let running: bool = match c.status
             Running => true
-            Exited(_) => false
-            Dead => false
+            Created | Exited | Dead => false
         if not running or c.name.len() == 0
             return None
         let addr: Ipv4Addr = self.address(c.id.as_view())?
@@ -391,14 +451,17 @@ impl ContainerStore
                 Ok(c) => out.push(c)
                 Err(_) => out.push(Container {
                     id: string_from(id), image: string_new(), command: string_new(),
-                    status: Status.Dead, name: string_new(),
+                    status: Status.Dead, created: 0, digest: string_new(), name: string_new(),
                 })
         Ok(out)
 
-    # The one container whose id starts with `prefix`.
+    # The container named `prefix`, else the one whose id starts with it.
     pub fn find(self: @ContainerStore, prefix: StrView) -> Result<Container, ContainerError>
         var all: Vec<Container> = self.list()?
         var hit: Option<i64> = None
+        for i in 0..all.len
+            if prefix.len > 0 and all[i].name.as_view().eq(prefix)
+                return Ok(all.remove(i))
         for i in 0..all.len
             if prefix.len > 0 and all[i].id.as_view().starts_with(prefix)
                 if hit.is_some()
@@ -418,8 +481,7 @@ impl ContainerStore
             Running =>
                 if not force
                     return Err(ContainerError.Running(found.id))
-            Exited(_) => pass
-            Dead => pass
+            Created | Exited | Dead => pass
         let dir: String = path_join(self.dir.as_view(), found.id.as_view())
         match remove_dir_all(dir.as_view())
             Ok(_) => Ok(found.id)
@@ -456,9 +518,14 @@ impl ContainerStore
         let command: StrView = c.command.as_view()
         format_into(@&text, "image {image}\ncommand {command}\nstatus ")
         match c.status
+            Created => text.push_str("created\n")
             Running => text.push_str("running\n")
             Exited(code) => format_into(@&text, "{EXITED}{code}\n")
             Dead => unreachable("a Dead container is one with no state to write")
+        if c.created > 0
+            format_into(@&text, "{CREATED_KEY}{c.created}\n")
+        if c.digest.len() > 0
+            format_into(@&text, "{DIGEST_KEY}{c.digest.as_view()}\n")
         if c.name.len() > 0
             format_into(@&text, "{NAME_KEY}{c.name.as_view()}\n")
         match write_file(path.as_view(), text.as_view())
@@ -481,19 +548,23 @@ impl ContainerStore
                 Err(e) => return Err(ContainerError.Io("create the container", e))
 
 # The state file's lines as a container: image, command and status, then
-# a name when the run gave one. None when they are not.
+# whichever of the rest it has, in order. None when they are not.
 fn state_of(id: StrView, text: StrView) -> Option<Container>
     var rest: StrView = text
     let image: StrView = keyed(@&rest, "image ")?
     let command: StrView = keyed(@&rest, "command ")?
     let status_text: StrView = keyed(@&rest, "status ")?
     let status: Status = match status_text
+        "created" => Status.Created
         "running" => Status.Running
         _ => exit_status(status_text)?
+    let made: StrView = if rest.starts_with(CREATED_KEY) then keyed(@&rest, CREATED_KEY)? else "0"
+    let digest: StrView = if rest.starts_with(DIGEST_KEY) then keyed(@&rest, DIGEST_KEY)? else ""
     let name: StrView = if rest.len > 0 then keyed(@&rest, NAME_KEY)? else ""
     Some(Container {
         id: string_from(id), image: string_from(image), command: string_from(command),
-        status: status, name: string_from(name),
+        status: status, created: made.parse_i64()?, digest: string_from(digest),
+        name: string_from(name),
     })
 
 # `exited N` as a status.

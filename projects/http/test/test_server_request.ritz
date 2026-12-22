@@ -1,0 +1,107 @@
+# The server side's request parser: whole, partial and refused requests.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import lib.message { Method, Request }
+import lib.server_request { Received, RequestError, take_request }
+
+const LIMIT: i64 = 16
+const CREATE: StrView = "POST /v1.45/containers/create?name=a HTTP/1.1\r\nHost: api\r\nContent-Length: 4\r\n\r\n{ab}"
+
+fn take(text: StrView) -> Result<Received, RequestError>
+    take_request(span_from_strview(text), LIMIT)
+
+[[test]]
+fn test_a_whole_request_with_its_body() -> i32
+    match take(CREATE)
+        Ok(got) =>
+            match got
+                Whole(request, used) =>
+                    assert request.method() == Method.Post, "method"
+                    assert request.target().eq("/v1.45/containers/create?name=a"), "target"
+                    assert request.headers().find("host").unwrap_or("").eq("api"), "host"
+                    assert strview_from_bytes(request.body()).eq("{ab}"), "body"
+                    assert used == CREATE.len, "every byte is its own"
+                Partial =>
+                    assert false, "it is all there"
+        Err(_) =>
+            assert false, "it parses"
+    0
+
+[[test]]
+fn test_every_shorter_piece_is_partial() -> i32
+    for n in 0..CREATE.len
+        match take(CREATE.take(n))
+            Ok(got) =>
+                match got
+                    Partial => pass
+                    Whole(_, _) =>
+                        assert false, "a piece is no whole request"
+            Err(_) =>
+                assert false, "a piece is not refused"
+    0
+
+[[test]]
+fn test_the_bytes_after_a_request_are_left() -> i32
+    var text: String = string_from("GET /_ping HTTP/1.1\r\n\r\n")
+    let size: i64 = text.len()
+    text.push_str("GET /")
+    match take(text.as_view())
+        Ok(got) =>
+            match got
+                Whole(request, used) =>
+                    assert used == size and request.body().len == 0, "only the first"
+                Partial =>
+                    assert false, "whole"
+        Err(_) =>
+            assert false, "it parses"
+    0
+
+[[test_helper]]
+fn answered(text: StrView, status: i64)
+    match take(text)
+        Ok(_) =>
+            assert false, "refused"
+        Err(e) =>
+            assert e.status() == status, "the status"
+
+[[test]]
+fn test_malformed_requests_are_refused() -> i32
+    answered("GET\r\n\r\n", 400)
+    answered("GET /\r\n\r\n", 400)
+    answered("GET  HTTP/1.1\r\n\r\n", 400)
+    answered("GET /a b HTTP/1.1\r\n\r\n", 400)
+    answered("get / HTTP/1.1\r\n\r\n", 400)
+    answered("GET / HTTP/2.0\r\n\r\n", 400)
+    answered("GET / HTTP/1.1\r\nno colon\r\n\r\n", 400)
+    answered("GET / HTTP/1.1\r\nHost : a\r\n\r\n", 400)
+    answered("GET / HTTP/1.1\r\nA: 1\r\n folded\r\n\r\n", 400)
+    answered("GET / HTTP/1.1\r\nA: 1\nB: 2\r\n\r\n", 400)
+    0
+
+[[test]]
+fn test_framing_two_parsers_could_read_differently_is_refused() -> i32
+    answered("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", 501)
+    answered("POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx", 400)
+    answered("POST / HTTP/1.1\r\nContent-Length: +1\r\n\r\nx", 400)
+    answered("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n", 400)
+    answered("POST / HTTP/1.1\r\nContent-Length: \r\n\r\n", 400)
+    answered("POST / HTTP/1.1\r\nContent-Length: 9999999999999999999\r\n\r\n", 400)
+    0
+
+[[test]]
+fn test_a_request_past_its_limits_is_refused() -> i32
+    answered("POST / HTTP/1.1\r\nContent-Length: 17\r\n\r\n", 413)
+    var many: String = string_from("GET / HTTP/1.1\r\n")
+    for _ in 0..65
+        many.push_str("a: b\r\n")
+    many.push_str("\r\n")
+    answered(many.as_view(), 431)
+    var long: String = string_from("GET / HTTP/1.1\r\na: ")
+    for _ in 0..70000
+        long.push('x')
+    answered(long.as_view(), 431)
+    0
