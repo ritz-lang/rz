@@ -24,10 +24,11 @@
 # Lookup, insert, remove and seek are loops over a path of at most
 # MAX_HEIGHT nodes; nothing recurses over what the device supplied.
 #
-# A tree under the machine key (`tree_open`, `Tree.seal_under`) seals
-# every node it writes with its node sealer and opens every encrypted node
-# it reads (tree_block.ritz); its size rules count the tag and Ref copies a
-# sealed node stores, so a node that fits in memory fits on the device.
+# A tree under a key (`tree_open`, `Tree.seal_under`), the machine key or a
+# dataset's, seals every node it writes with its node sealer and opens every
+# encrypted node it reads (tree_block.ritz); its size rules count the tag
+# and the copies a sealed node stores, so a node that fits in memory fits on
+# the device.
 
 import ritzlib.cmp { Ordering }
 import ritzlib.gvec { Vec, vec_new, vec_with_cap, vec_zeroed }
@@ -36,7 +37,7 @@ import ritzlib.result { Result }
 import cryptosec.hash { HashId }
 import goliath.format { FormatError, BLOCK_SIZE, NODE_SIZE, MAX_HEIGHT, TAG_LEN }
 import goliath.ref {
-    Ref, Place, Edge, Laddr, Txg, Codec, PLACE_SIZE, REF_SIZE, place_encode, ref_encode
+    Ref, Place, Edge, Laddr, Txg, Codec, EDGE_SIZE, PLACE_SIZE, REF_SIZE, place_encode, ref_encode
 }
 import goliath.node {
     NodeHeader, NodeView, TreeKind, decode_node, NODE_HEADER_LEN, NODE_TRAILER_LEN, NODE_MAX_ITEMS
@@ -45,7 +46,7 @@ import goliath.tree_body {
     BodyError, LeafEntry, BranchEntry, TREE_KEY_MAX, key_order, leaf_item_len, branch_item_len,
     leaf_value_max, encode_leaf_item, encode_branch_item, decode_leaf_body, decode_branch_body
 }
-import goliath.tree_block { BlockFault, VerifiedNode, node_seal, node_verify }
+import goliath.tree_block { BlockFault, VerifiedNode, names_extent, node_seal, node_verify }
 import goliath.pool_key { Sealer }
 import goliath.gang { GangHeader, GangError }
 
@@ -165,7 +166,7 @@ pub struct Tree
     root: NodeId
     open: u64               # the group changes go to
     retired: Vec<Retired>
-    keys: Option<Sealer>    # the machine key's node sealer; None for a plain tree
+    keys: Option<Sealer>    # the node sealer of the tree's key; None for a plain tree
 
 fn owned_copy(src: [u8]) -> Vec<u8>
     var out: Vec<u8> = vec_with_cap<u8>(src.len)
@@ -248,6 +249,20 @@ pub fn tree_reload<S: NodeStore>(
     t.root = load_node(t, store, root, None, all_bytes(@lowest))?
     Ok(())
 
+# The committed tree at a root not read yet: a dataset whose key is not
+# loaded. `tree_reload` makes it usable.
+pub fn tree_unread(kind: TreeKind, hash: HashId, txg: u64) -> Tree
+    Tree {
+        kind: kind,
+        hash: hash,
+        nodes: vec_new<TreeNode>(),
+        spare: vec_new<i64>(),
+        root: NodeId { index: 0 },
+        open: txg,
+        retired: vec_new<Retired>(),
+        keys: None,
+    }
+
 impl Tree
     # The root of the open group's tree.
     pub fn root(self: @Tree) -> NodeId
@@ -258,9 +273,30 @@ impl Tree
     pub fn seal_under(self: @&Tree, keys: Sealer)
         self.keys = Some(keys)
 
-    # True when the tree seals its nodes under the machine key.
-    fn is_sealed(self: @Tree) -> bool
+    # Drop the node sealer, its keys wiped: the tree reads no sealed node
+    # until `seal_under`.
+    pub fn drop_sealer(self: @&Tree)
+        self.keys = None
+
+    # Zero the sealer's keys where they lie (Sealer.wipe).
+    pub fn wipe_sealer(self: @&Tree)
+        match self.sealer_mut()
+            Some(k) => k.wipe()
+            None => pass
+
+    # True when the tree seals its nodes.
+    pub fn is_sealed(self: @Tree) -> bool
         self.keys.is_some()
+
+    # The bytes a sealed node of this tree copies of leaf item `item`.
+    fn leaf_copy_len(self: @Tree, item: @Item) -> i64
+        if self.copies_extents() and names_extent(all_bytes(@item.key), all_bytes(@item.value))
+            return EDGE_SIZE
+        0
+
+    # True when a sealed leaf stores a plaintext Edge for each Extent item.
+    fn copies_extents(self: @Tree) -> bool
+        self.is_sealed() and self.kind as u8 == TreeKind.Dataset as u8
 
     # The sealer the tree opens its nodes with; None for a plain tree.
     pub fn sealer(self: @Tree) -> Option<@Sealer>
@@ -476,6 +512,7 @@ impl Tree
             total += TAG_LEN + n.branches.len() * REF_SIZE
         for i in 0..n.leaves.len()
             total += leaf_item_len(n.leaves[i].key.len(), n.leaves[i].value.len()) + PLACE_SIZE
+            total += self.leaf_copy_len(@n.leaves[i])
         for i in 0..n.branches.len()
             total += branch_item_len(n.branches[i].first.len()) + PLACE_SIZE
         total
@@ -533,7 +570,9 @@ impl Tree
     fn item_bytes(self: @Tree, node: NodeId, i: i64) -> i64
         let n: @TreeNode = @self.nodes[node.index]
         if n.level == 0
-            return leaf_item_len(n.leaves[i].key.len(), n.leaves[i].value.len()) + PLACE_SIZE
+            let item: @Item = @n.leaves[i]
+            let bytes: i64 = leaf_item_len(item.key.len(), item.value.len()) + PLACE_SIZE
+            return bytes + self.leaf_copy_len(item)
         let copy: i64 = if self.is_sealed() then REF_SIZE else 0
         branch_item_len(n.branches[i].first.len()) + PLACE_SIZE + copy
 
@@ -836,6 +875,24 @@ pub fn tree_insert<S: NodeStore>(
         t.nodes[d.leaf.index].leaves.insert(slot.index, item)
     t.settle_overflow(@path, d.depth, d.leaf)
 
+# Copy the path to `key`'s leaf into the open group with nothing changed, so
+# the group's sync writes it again, sealed under the key new nodes take: the
+# first key of the leaf after it, or None for the last leaf.
+pub fn tree_touch<S: NodeStore>(
+    t: @&Tree,
+    store: @&S,
+    key: [u8],
+) -> Result<Option<Vec<u8>>, TreeError>
+    var path: [8]Step
+    let d: Descent = descend_writable(t, store, key, @&path)?
+    var depth: i64 = d.depth
+    while depth > 0
+        depth -= 1
+        let n: @TreeNode = @t.nodes[path[depth].node.index]
+        if path[depth].index + 1 < n.branches.len()
+            return Ok(Some(n.branches[path[depth].index + 1].first.clone()))
+    Ok(None)
+
 # Remove `key` in the open group. False, and nothing copied, when the key
 # is not there.
 pub fn tree_remove<S: NodeStore>(t: @&Tree, store: @&S, key: [u8]) -> Result<bool, TreeError>
@@ -957,6 +1014,8 @@ pub fn tree_write_node<S: NodeStore>(
         for i in 0..count
             let item: @Item = @t.nodes[node.index].leaves[i]
             encode_leaf_item(@&body, all_bytes(@item.key), all_bytes(@item.value))
+            if t.leaf_copy_len(item) > 0
+                copies.push_span(all_bytes(@item.value))
     else
         for i in 0..count
             let child: Edge = match t.nodes[node.index].branches[i].child

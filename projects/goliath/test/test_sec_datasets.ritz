@@ -1,0 +1,592 @@
+# What a pool's datasets refuse from bytes no key holder wrote
+# (docs/GOLIATH2_FORMAT.md sections 6, 6.1, 8 and 12). The root tree of a
+# pool without a machine key is plain, so whoever writes the disk can store
+# any item in it with every hash right: a test does that by putting the
+# item in the open system dataset and committing.
+
+import cryptosec.hash { HashId, hash_256 }
+import ritzlib.endian { endian_write_u16_le, endian_write_u64_le }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.strview { StrView }
+import goliath.chunk { ChunkUse }
+import goliath.dataset_item {
+    TreeItem, name_item_encode, name_item_key, public_item_key, tree_item_key
+}
+import goliath.gang { GangHeader, GangPiece }
+import goliath.format { NODE_SIZE, HASH_LEN, TAG_LEN, hash256_zero }
+import goliath.names { SipNames, NameHash }
+import goliath.node { NodeHeader, TreeKind, NODE_BODY_OFF, decode_node }
+import goliath.pool { POOL_TREE }
+import goliath.pool_check { pool_check }
+import goliath.pool_finding { Finding }
+import goliath.pool_mount { MountError, pool_open }
+import goliath.pool_key { RecordKeys }
+import goliath.pool_space { PoolSpace }
+import goliath.ref {
+    Codec, Edge, Laddr, Place, Ref, Txg, EDGE_SIZE, FLAG_ENCRYPTED, PLACE_SIZE, REF_SIZE,
+    edge_decode, edge_encode, place_encode, ref_encode
+}
+import goliath.scrub { scrub_key, scrub_pass }
+import goliath.record { KIND_EXTENT, link_key }
+import goliath.tree { NodeStore, NODE_BLOCKS, gang_header_write }
+import goliath.tree_block { node_seal }
+import goliath.tree_body { encode_branch_item, encode_leaf_item }
+import goliath.txg { RootSink, Space }
+import goliath.volume { MODE_DIR }
+import goliath.zil_block { LogHead, log_head_key }
+import test.support.homes {
+    Pool, Vol, KEY_A, KEY_B, IO, T1, key_of, salt, ok, refused, commit_now, held, put, holds,
+    two_homes, crashed, powered_off
+}
+import test.support.sealers { dataset_writers }
+import test.support.sim_labels { SimLabels }
+
+# Commits after which a block freed before them can be handed out again.
+const FREED_BY: i64 = 6
+
+# The record's birth group in an Edge: a byte no mount has a use for.
+const BORN_AT: i64 = REF_SIZE + 8
+
+# A block address no pool of a test reaches.
+const OFF_POOL: u64 = 0x7FFFFFFFFFFFFFF0
+
+# The key volumes hash names under (volume.ritz).
+fn volume_names() -> SipNames
+    SipNames { k0: 0x474F4C4941544832, k1: 0x564F4C554D453031 }
+
+# ------------------------------------------------------------------
+# The disk writer's tools
+# ------------------------------------------------------------------
+
+# Store `value` under `key` in the root tree, committed.
+[[test_helper]]
+fn plant(v: @&Vol, key: [u8], value: [u8])
+    ok(v.select(0))
+    assert v.groups().insert(key, value).is_ok(), "the item is stored"
+    commit_now(v)
+
+[[test_helper]]
+fn record_of(v: @&Vol, id: u64) -> TreeItem
+    ok(v.select(0))
+    let key: [17]u8 = tree_item_key(id)
+    match v.groups().get(@key)
+        Ok(found) =>
+            match found
+                Some(value) =>
+                    match TreeItem.decode(value[0..value.len()])
+                        Ok(item) => return item
+                        Err(_) => pass
+                None => pass
+        Err(_) => pass
+    assert false, "the root tree has the dataset's record"
+    unreachable("asserted")
+
+# Make dataset `id`'s record name `root`.
+[[test_helper]]
+fn plant_root(v: @&Vol, id: u64, root: Edge)
+    var item: TreeItem = record_of(v, id)
+    item.root = root
+    let key: [17]u8 = tree_item_key(id)
+    match item.encode()
+        Ok(value) => plant(v, @key, value[0..value.len()])
+        Err(_) =>
+            assert false, "the record encodes"
+
+# Make dataset `id`'s log continue at `at`, where no block of it is.
+[[test_helper]]
+fn plant_log_head(v: @&Vol, id: u64, at: Laddr)
+    let head: LogHead = LogHead { at: at, sequence: 77, previous: hash256_zero() }
+    var value: [48]u8 = [0; 48]
+    assert head.encode(@value).is_ok(), "the head encodes"
+    let own: [17]u8 = log_head_key()
+    let key: [26]u8 = public_item_key(id, @own)
+    plant(v, @key, @value)
+
+# Point the name `name` at dataset `id`.
+[[test_helper]]
+fn plant_name(v: @&Vol, name: StrView, id: u64)
+    let names: SipNames = volume_names()
+    let key: [25]u8 = name_item_key(0, names.hash(name))
+    let value: Vec<u8> = name_item_encode(id, name)
+    plant(v, @key, value[0..value.len()])
+
+fn place_of(at: Laddr) -> Place
+    Place { at: at, born: Txg { raw: 1 }, written: Txg { raw: 1 } }
+
+# Write a node of `kind` at fresh blocks, sealed under a key no dataset has
+# when `copies` holds any, and give the Edge that names it.
+[[test_helper]]
+fn forge(g: @&Pool, header: NodeHeader, body: [u8], copies: [u8], places: [u8]) -> Edge
+    let at: Laddr = match g.space().alloc(NODE_BLOCKS, ChunkUse.Meta)
+        Some(found) => found
+        None =>
+            assert false, "the pool has room for a node"
+            unreachable("asserted")
+    var block: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
+    var keys: RecordKeys = dataset_writers(0x99, salt(0x99))
+    let out: [u8] = block[0..NODE_SIZE]
+    let sealed = if copies.len > 0
+        node_seal(HashId.Blake3, @header, body, copies, places, at, out, Some(@&keys.data))
+    else
+        node_seal(HashId.Blake3, @header, body, copies, places, at, out, None)
+    let want: Ref = match sealed
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the node encodes"
+            unreachable("asserted")
+    assert g.device().write_node(at, out).is_ok(), "the node is written"
+    Edge { want: want, hint: place_of(at) }
+
+fn header_of(kind: TreeKind, level: u8, count: i64, body_len: i64) -> NodeHeader
+    NodeHeader {
+        kind: kind,
+        level: level,
+        count: count as u16,
+        body_len: body_len as u32,
+        stored_body_len: body_len as u32,
+        codec: Codec.Raw,
+        encrypted: false,
+    }
+
+# A sealed leaf of one file record, `record`, whose items are noise.
+[[test_helper]]
+fn forged_leaf(g: @&Pool, record: @Edge) -> Edge
+    var copy: [80]u8 = [0; 80]
+    assert edge_encode(record, @copy).is_ok(), "the record's Edge encodes"
+    let places: [24]u8 = [0; 24]
+    forge(g, header_of(TreeKind.Dataset, 0, 1, 0), "", @copy, @places)
+
+# A sealed branch naming `child` `times` times, whose items are noise.
+[[test_helper]]
+fn forged_branch(g: @&Pool, level: u8, child: @Edge, times: i64) -> Edge
+    var copies: Vec<u8> = vec_zeroed<u8>(times * REF_SIZE)
+    var places: Vec<u8> = vec_zeroed<u8>(times * PLACE_SIZE)
+    for i in 0..times
+        assert ref_encode(@child.want, copies[i * REF_SIZE..(i + 1) * REF_SIZE]).is_ok(), "a Ref"
+        let at: i64 = i * PLACE_SIZE
+        assert place_encode(@child.hint, places[at..at + PLACE_SIZE]).is_ok(), "a Place"
+    let h: NodeHeader = header_of(TreeKind.Dataset, level, times, 0)
+    forge(g, h, "", copies[0..copies.len()], places[0..places.len()])
+
+# The Edge of a sealed 4 KiB file record at `at`, of bytes nobody has.
+fn made_up_record(at: Laddr) -> Edge
+    let want: Ref = Ref {
+        hash: hash256_zero(),
+        stored_len: 4112,
+        logical_len: 4096,
+        codec: Codec.Raw,
+        hash_alg: HashId.Blake3 as u8,
+        flags: FLAG_ENCRYPTED,
+        key_index: 0x80000000,
+        counter: 1,
+    }
+    Edge { want: want, hint: place_of(at) }
+
+# The pool of `v`, powered off and on, does not open for writing, and check
+# says why.
+[[test_helper]]
+fn no_mount(v: Vol)
+    let devs: Vec<SimLabels> = powered_off(v)
+    var named: bool = false
+    match pool_check<SimLabels>(devs[0..devs.len()])
+        Ok(found) =>
+            for i in 0..found.len()
+                match found[i]
+                    Finding.Shared(_, _) => named = true
+                    Finding.DatasetName(_, _) => named = true
+                    Finding.Dataset(_, _, _) => named = true
+                    Finding.LogHead(_, _, _) => named = true
+                    _ => pass
+        Err(_) =>
+            assert false, "the pool is checked"
+    assert named, "check names what was forged"
+    match pool_open<SimLabels>(devs)
+        Ok(_) =>
+            assert false, "the forged state is not opened"
+        Err(why) =>
+            match why
+                MountError.Damaged(_) => pass
+                _ =>
+                    assert false, "as a damaged one"
+
+[[test_helper]]
+fn id_of(v: @&Vol, name: StrView) -> u64
+    let id: u64 = held(v, name)
+    ok(v.select(0))
+    id
+
+# ------------------------------------------------------------------
+# The scrub cursor
+# ------------------------------------------------------------------
+
+# Scrub cursor offsets (docs/GOLIATH2_FORMAT.md section 6, "Scrub").
+const SPOT_AT: i64 = 24
+const SPOT_ARG_AT: i64 = 25
+const VISITED_AT: i64 = 33
+const KEY_LEN_AT: i64 = 97
+const DATASET_AT: i64 = 99
+const TREE_KEY_AT: i64 = 107
+
+const SPOT_NODE: u8 = 3
+const SPOT_LOG: u8 = 5
+const SPOT_BITMAP: u8 = 6
+
+# A cursor at spot `kind` of dataset `dataset`, its tree key `key`.
+fn cursor(kind: u8, arg: u64, dataset: u64, key: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_zeroed<u8>(TREE_KEY_AT + key.len)
+    cursor_into(out[0..out.len()], kind, arg, dataset, key)
+    out
+
+fn cursor_into(bytes: [u8], kind: u8, arg: u64, dataset: u64, key: [u8])
+    bytes[SPOT_AT] = kind
+    endian_write_u64_le(bytes, SPOT_ARG_AT, arg)
+    endian_write_u16_le(bytes, KEY_LEN_AT, key.len as u16)
+    endian_write_u64_le(bytes, DATASET_AT, dataset)
+    for i in 0..key.len
+        bytes[TREE_KEY_AT + i] = key[i]
+
+# A scrub of `v`'s pool from the planted cursor `value` runs to its end.
+[[test_helper]]
+fn scrubs_from(v: @&Vol, value: @Vec<u8>)
+    let key: [17]u8 = scrub_key()
+    plant(v, @key, value[0..value.len()])
+    match scrub_pass<SimLabels>(v.groups(), 16)
+        Ok(step) =>
+            assert step.done, "the pass ends"
+        Err(_) =>
+            assert false, "the scrub runs"
+
+# A log block index with its top bit set.
+[[test]]
+fn test_scrub_refuses_a_cursor_at_a_negative_log_block() -> i32
+    var v: Vol = two_homes(1)
+    let value: Vec<u8> = cursor(SPOT_LOG, 0xFFFFFF0000000000, 0, "")
+    scrubs_from(@&v, @value)
+    0
+
+# A chunk index with its top bit set.
+[[test]]
+fn test_scrub_refuses_a_cursor_at_a_negative_chunk() -> i32
+    var v: Vol = two_homes(1)
+    let value: Vec<u8> = cursor(SPOT_BITMAP, 0xFFFFFF0000000000, 0, "")
+    scrubs_from(@&v, @value)
+    0
+
+# Totals already at the largest count.
+[[test]]
+fn test_scrub_survives_a_cursor_whose_totals_are_full() -> i32
+    var v: Vol = two_homes(1)
+    var value: Vec<u8> = cursor(0, 0, 0, "")
+    endian_write_u64_le(value[0..value.len()], VISITED_AT, 0x7FFFFFFFFFFFFFFF)
+    scrubs_from(@&v, @value)
+    0
+
+# Level 255 in a sealed tree with a branch at its root.
+[[test]]
+fn test_scrub_refuses_a_cursor_at_level_255_of_a_sealed_tree() -> i32
+    var v: Vol = crashed(two_homes(1))
+    let a: u64 = id_of(@&v, "a")
+    let leaf: Edge = record_of(@&v, a).root
+    let branch: Edge = forged_branch(v.groups(), 1, @leaf, 1)
+    plant_root(@&v, a, branch)
+    let first_child: [2]u8 = [0, 0]
+    let value: Vec<u8> = cursor(SPOT_NODE, 255, a, @first_child)
+    scrubs_from(@&v, @value)
+    0
+
+# ------------------------------------------------------------------
+# Dataset records and names
+# ------------------------------------------------------------------
+
+# A record of the last id there is: no id is left for another.
+[[test]]
+fn test_create_dataset_refuses_when_the_last_id_is_taken() -> i32
+    var v: Vol = two_homes(1)
+    let a: u64 = id_of(@&v, "a")
+    let key: [17]u8 = tree_item_key(0xFFFFFFFFFFFFFFFF)
+    match record_of(@&v, a).encode()
+        Ok(value) => plant(@&v, @key, value[0..value.len()])
+        Err(_) =>
+            assert false, "the record encodes"
+    assert v.create_dataset("late", key_of(9), salt(9), MODE_DIR, T1).is_err(), "no id is left"
+    0
+
+# The name of a home pointed at the root tree's own dataset: a caller that
+# believes it writes the home's files there, in the clear.
+[[test]]
+fn test_open_dataset_refuses_a_name_of_the_system_dataset() -> i32
+    var v: Vol = crashed(two_homes(1))
+    plant_name(@&v, "a", 0)
+    refused(v.open_dataset("a"), IO)
+    no_mount(v)
+    0
+
+# The name of one dataset pointed at another.
+[[test]]
+fn test_mount_refuses_a_second_name_of_a_dataset() -> i32
+    var v: Vol = crashed(two_homes(1))
+    let b: u64 = id_of(@&v, "b")
+    plant_name(@&v, "a", b)
+    no_mount(v)
+    0
+
+# ------------------------------------------------------------------
+# One dataset's blocks under another's record
+# ------------------------------------------------------------------
+
+[[test]]
+fn test_mount_refuses_the_root_of_another_dataset() -> i32
+    var v: Vol = crashed(two_homes(1))
+    let a: u64 = id_of(@&v, "a")
+    let b: u64 = id_of(@&v, "b")
+    let theirs: Edge = record_of(@&v, b).root
+    plant_root(@&v, a, theirs)
+    no_mount(v)
+    0
+
+# The group a dataset's root says it was written in, which the log's replay
+# starts after, moved past every operation the log holds.
+[[test]]
+fn test_mount_refuses_a_root_written_after_its_state() -> i32
+    var v: Vol = two_homes(1)
+    let a: u64 = held(@&v, "a")
+    put(@&v, "/tail", 3000, 6)
+    ok(v.sync())
+    v = crashed(v)
+    var root: Edge = record_of(@&v, a).root
+    root.hint.written = Txg { raw: 1000000 }
+    plant_root(@&v, a, root)
+    no_mount(v)
+    0
+
+# ------------------------------------------------------------------
+# The log head
+# ------------------------------------------------------------------
+
+[[test]]
+fn test_mount_refuses_a_log_head_on_a_block_of_another_dataset() -> i32
+    var v: Vol = crashed(two_homes(1))
+    let a: u64 = id_of(@&v, "a")
+    let b: u64 = id_of(@&v, "b")
+    let theirs: Laddr = record_of(@&v, b).root.hint.at
+    plant_log_head(@&v, a, theirs)
+    no_mount(v)
+    0
+
+# The top bit set: an address that is negative as an i64.
+[[test]]
+fn test_mount_refuses_a_log_head_past_every_block() -> i32
+    var v: Vol = crashed(two_homes(1))
+    let a: u64 = id_of(@&v, "a")
+    plant_log_head(@&v, a, Laddr { block: 0x8000000000000000 })
+    no_mount(v)
+    0
+
+# A record of dataset `id`, one sealed leaf naming the file record `record`.
+[[test_helper]]
+fn plant_dataset(v: @&Vol, id: u64, record: @Edge)
+    let a: u64 = id_of(v, "a")
+    var item: TreeItem = record_of(v, a)
+    item.root = forged_leaf(v.groups(), record)
+    let key: [17]u8 = tree_item_key(id)
+    match item.encode()
+        Ok(value) => plant(v, @key, value[0..value.len()])
+        Err(_) =>
+            assert false, "the record encodes"
+
+# A file record of the system dataset under dataset 2^63, twice whose id is
+# the system dataset's.
+[[test]]
+fn test_mount_refuses_a_system_file_under_a_far_dataset() -> i32
+    var v: Vol = crashed(two_homes(1))
+    ok(v.select(0))
+    let ino: u64 = match v.stat("/s")
+        Ok(st) => st.ino
+        Err(_) =>
+            assert false, "/s stats"
+            0
+    let key: [17]u8 = link_key(ino, KIND_EXTENT, 0)
+    var theirs: Edge = made_up_record(Laddr { block: 0 })
+    match v.groups().get(@key)
+        Ok(found) =>
+            match found
+                Some(value) =>
+                    match edge_decode(value[0..value.len()])
+                        Ok(edge) => theirs = edge
+                        Err(_) =>
+                            assert false, "the item is an Edge"
+                None =>
+                    assert false, "/s has a record"
+        Err(_) =>
+            assert false, "the tree reads"
+    plant_dataset(@&v, 0x8000000000000000, @theirs)
+    no_mount(v)
+    0
+
+# A gang of a's whose first piece is where b's root starts.
+[[test]]
+fn test_mount_refuses_a_gang_piece_on_a_block_of_another_dataset() -> i32
+    var v: Vol = crashed(two_homes(1))
+    let b: u64 = id_of(@&v, "b")
+    let theirs: Laddr = record_of(@&v, b).root.hint.at
+    let g: @&Pool = v.groups()
+    var gang: GangHeader = GangHeader.new(HashId.Blake3 as u8)
+    gang.pieces.push(GangPiece { at: theirs, blocks: 1 })
+    gang.pieces.push(GangPiece { at: one_block(g), blocks: 1 })
+    let header: Laddr = one_block(g)
+    assert gang_header_write(g.device(), header, @gang).is_ok(), "the header is written"
+    let record: Edge = made_up_record(Laddr.gang(header))
+    let a: u64 = id_of(@&v, "a")
+    let leaf: Edge = forged_leaf(v.groups(), @record)
+    plant_root(@&v, a, leaf)
+    no_mount(v)
+    0
+
+[[test_helper]]
+fn one_block(g: @&Pool) -> Laddr
+    match g.space().alloc(1, ChunkUse.Data)
+        Some(at) => at
+        None =>
+            assert false, "the pool has a free block"
+            unreachable("asserted")
+
+# Not the node's first block, so no run of the two starts where the other
+# does.
+[[test]]
+fn test_mount_refuses_a_log_head_inside_a_node_of_another_dataset() -> i32
+    var v: Vol = crashed(two_homes(1))
+    let a: u64 = id_of(@&v, "a")
+    let b: u64 = id_of(@&v, "b")
+    let theirs: Laddr = record_of(@&v, b).root.hint.at
+    plant_log_head(@&v, a, Laddr { block: theirs.block + 1 })
+    no_mount(v)
+    0
+
+# A free block, so only the gang flag is wrong: a log block is never a gang.
+[[test]]
+fn test_mount_refuses_a_log_head_flagged_as_a_gang() -> i32
+    var v: Vol = crashed(two_homes(1))
+    let a: u64 = id_of(@&v, "a")
+    let free: Laddr = one_block(v.groups())
+    plant_log_head(@&v, a, Laddr.gang(free))
+    no_mount(v)
+    0
+
+# A dataset's own root, which its log would write over.
+[[test]]
+fn test_mount_refuses_a_log_head_on_its_own_datasets_root() -> i32
+    var v: Vol = crashed(two_homes(1))
+    let a: u64 = id_of(@&v, "a")
+    let mine: Laddr = record_of(@&v, a).root.hint.at
+    plant_log_head(@&v, a, mine)
+    no_mount(v)
+    0
+
+# ------------------------------------------------------------------
+# Plaintext Edge copies
+# ------------------------------------------------------------------
+
+# One byte of a leaf's Edge copy changed, every hash above it made right, and
+# the states that named the leaf before aged out.
+[[test]]
+fn test_load_key_refuses_a_leaf_whose_edge_copy_was_changed() -> i32
+    var v: Vol = crashed(two_homes(1))
+    let a: u64 = id_of(@&v, "a")
+    var root: Edge = record_of(@&v, a).root
+    var block: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
+    let bytes: [u8] = block[0..NODE_SIZE]
+    assert v.groups().device().read_node(0, root.hint.at, bytes).is_ok(), "the leaf reads"
+    match decode_node(bytes)
+        Ok(view) =>
+            let copies_at: i64 = NODE_BODY_OFF + view.header.body_len as i64 + TAG_LEN
+            let stored: i64 = NODE_BODY_OFF + view.header.stored_body_len as i64
+            assert view.header.level == 0, "the tree is one leaf"
+            assert stored - copies_at == EDGE_SIZE, "with one file record"
+            bytes[copies_at + BORN_AT] = bytes[copies_at + BORN_AT] ^ 1
+            var digest: [32]u8 = [0; 32]
+            assert hash_256(root.want.hash_alg, bytes[0..stored], @digest).is_ok(), "it hashes"
+            for i in 0..HASH_LEN
+                root.want.hash.bytes[i] = digest[i]
+        Err(_) =>
+            assert false, "the leaf decodes"
+    assert v.groups().device().write_node(root.hint.at, bytes).is_ok(), "the leaf is written"
+    plant_root(@&v, a, root)
+    for _ in 0..FREED_BY
+        commit_now(@&v)
+    v = crashed(v)
+    held(@&v, "a")
+    refused(v.load_key(key_of(KEY_A), salt(66)), IO)
+    0
+
+# A sealed leaf that names a file record past the pool's end: freeing it
+# must not stop every other dataset's commits.
+[[test]]
+fn test_destroy_dataset_survives_an_edge_copy_past_the_pool() -> i32
+    var v: Vol = crashed(two_homes(1))
+    let a: u64 = id_of(@&v, "a")
+    let record: Edge = made_up_record(Laddr { block: OFF_POOL })
+    let leaf: Edge = forged_leaf(v.groups(), @record)
+    plant_root(@&v, a, leaf)
+    v = crashed(v)
+    let _ = v.destroy_dataset("a")
+    ok(v.select(0))
+    for _ in 0..FREED_BY
+        commit_now(@&v)
+    0
+
+# Seven levels of branches, each naming one child 200 times: eight nodes on
+# the disk, 200^7 ways down.
+[[test]]
+fn test_destroy_dataset_caps_a_tree_whose_branches_repeat_a_child() -> i32
+    var v: Vol = crashed(two_homes(1))
+    let a: u64 = id_of(@&v, "a")
+    var top: Edge = record_of(@&v, a).root
+    for level in 1..8
+        top = forged_branch(v.groups(), level as u8, @top, 200)
+    plant_root(@&v, a, top)
+    v = crashed(v)
+    let _ = v.destroy_dataset("a")
+    0
+
+# ------------------------------------------------------------------
+# The root tree a walk looks datasets up in
+# ------------------------------------------------------------------
+
+# A plain root tree node with the items in `body`.
+[[test_helper]]
+fn root_node(g: @&Pool, level: u8, count: i64, body: @Vec<u8>, places: @Vec<u8>) -> Edge
+    let h: NodeHeader = header_of(POOL_TREE, level, count, body.len())
+    forge(g, h, body[0..body.len()], "", places[0..places.len()])
+
+# A root tree of forty branches, each naming the next twice, and a leaf with
+# no key past the dataset records.
+[[test]]
+fn test_pool_check_caps_a_root_tree_whose_branches_repeat_a_child() -> i32
+    var v: Vol = two_homes(1)
+    let g: @&Pool = v.groups()
+    var body: Vec<u8> = vec_new<u8>()
+    let low: [1]u8 = [0]
+    encode_leaf_item(@&body, @low, "x")
+    var places: Vec<u8> = vec_zeroed<u8>(PLACE_SIZE)
+    var top: Edge = root_node(g, 0, 1, @body, @places)
+    let pair: [2]u8 = [0xFE, 0xFF]
+    let keys: [u8] = @pair
+    for _ in 0..40
+        body = vec_new<u8>()
+        places = vec_zeroed<u8>(2 * PLACE_SIZE)
+        for k in 0..2
+            assert encode_branch_item(@&body, keys[k..k + 1], @top.want).is_ok(), "an item"
+            let at: i64 = k * PLACE_SIZE
+            assert place_encode(@top.hint, places[at..at + PLACE_SIZE]).is_ok(), "a Place"
+        top = root_node(g, 1, 2, @body, @places)
+    let txg: u64 = match g.last_committed()
+        Some(c) => c.txg + 1
+        None => 1
+    assert g.device().flush().is_ok(), "the nodes are durable"
+    assert g.device().commit_root(txg, @top, None, None).is_ok(), "the uberblock is written"
+    assert g.device().flush().is_ok(), "and durable"
+    match pool_check<SimLabels>(g.device().all())
+        Ok(found) =>
+            assert found.len() > 0, "the tree is refused"
+        Err(_) => pass
+    0

@@ -42,9 +42,10 @@ import mm.uptr { uptr_check_read, uptr_check_write }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
+import fs.kfs { kfs_home_unlock, kfs_homes_lock }
 import fs.home_keys {
     HomeKeyError, Released, HOME_KEY_BYTES, HOME_LEASES_MAX, home_keys_job_at, home_keys_load,
-    home_keys_release_job,
+    home_keys_has_lease, home_keys_release, home_keys_release_job,
 }
 import cap.namespace { ns_root_path }
 import syscall.errno { Errno }
@@ -154,7 +155,8 @@ fn wait_job_empty(job: u64, me: i32) -> bool
     left == 0
 
 # Free job `job` and the jobs under it, first wiping every home key held for
-# any of them, and log what was wiped.
+# any of them, logging what was wiped, and locking the homes no key is left
+# for.
 fn end_job(job: u64)
     for i in 0..HOME_LEASES_MAX
         match home_keys_job_at(i)
@@ -162,6 +164,7 @@ fn end_job(job: u64)
                 if g_jobs.within(holder, job)
                     log_released(holder, home_keys_release_job(holder))
             None => pass
+    kfs_homes_lock()
     g_jobs.finish_end(job)
 
 # "[keys] job J ended: W home key(s) wiped of L held", for a job that held
@@ -345,11 +348,13 @@ pub fn sys_process_ancestry_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i
 
 # home_key_load(home, job, key, len): hold the `len` bytes at `key` as the
 # key of the home dataset the NAMESPACE handle `home` is rooted at, while
-# the job `job` names lives. The bytes are copied into the kernel's store
-# and the staging copy wiped. 0; Errno.Inval for a length other than
-# HOME_KEY_BYTES, before anything is read; Errno.Fault for an unreadable
-# key; Errno.Perm without SPAWN on the job, or without a NAMESPACE handle
-# with WRITE rooted at /home/<name>; Errno.Srch for an ended job;
+# the job `job` names lives, and open that dataset with it
+# (kfs_home_unlock). The bytes are copied into the kernel's store and the
+# staging copy wiped. 0; Errno.Acces for a key that is not the dataset's;
+# Errno.Inval for a length other than HOME_KEY_BYTES, before anything is
+# read; Errno.Fault for an unreadable key; Errno.Perm without SPAWN on the
+# job, or without a NAMESPACE handle with WRITE rooted at /home/<name>;
+# Errno.Srch for an ended job; Errno.Io when the pool does not open it;
 # Errno.Busy when the home is held under another key; Errno.Again when no
 # lease is free.
 pub fn sys_home_key_load_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
@@ -366,8 +371,17 @@ pub fn sys_home_key_load_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     var staged: [32]u8 = [0; 32]
     let key: [u8] = @staged
     key.copy_from(span_from_ptr<u8>(rdx as *u8, HOME_KEY_BYTES))
+    let had: bool = home_keys_has_lease(home, job)
     let loaded: Result<(), HomeKeyError> = home_keys_load(home, job, key)
+    let opened: Result<(), Errno> = if loaded.is_ok() then kfs_home_unlock(home, key) else Ok(())
     key.secure_zero()
+    match opened
+        Ok(_) => pass
+        Err(e) =>
+            # A lease from an earlier load stays: the session still runs on it
+            if not had
+                home_keys_release(home, job)
+            return e as i64
     match loaded
         Ok(_) =>
             klog("[keys] ")

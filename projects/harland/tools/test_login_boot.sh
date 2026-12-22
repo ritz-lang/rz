@@ -19,6 +19,12 @@
 #   - /dev/null is listed in /dev, reads empty and takes a `>` redirection;
 #   - `ls /`, `ls /home` and `ls /sys` list only the names that lead to the
 #     session's mounts, and what is beside them is refused;
+#   - the home is a dataset of the storage disk under the account's key:
+#     made at the first boot's login, where ~/keepsake is written, locked at
+#     its logout, and opened at a second boot's login, which reads the file
+#     back and counts two boots in /var/boots. The disk holds neither the
+#     file's name nor its text in the clear, and `goliath2 check` finds
+#     nothing wrong with it without the key;
 #   - `exit` ends the session, its job's end wipes the home key, authd
 #     reports `authd: session job J ended` and `login: ` comes back.
 #
@@ -39,6 +45,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECTS_DIR="$(cd "$HARLAND_DIR/.." && pwd)"
 ADDUSER="$PROJECTS_DIR/authd/build/debug/adduser"
+GOLIATH2="$PROJECTS_DIR/goliath/build/debug/goliath2"
 ACCOUNT=harland
 
 EXIT_SETUP=3
@@ -63,7 +70,7 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 os_out_build
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" "$INITRAMFS_BIN/authd.elf" \
          "$INITRAMFS_BIN/login.elf" "$INITRAMFS_BIN/session.elf" "$INITRAMFS_BIN/rzsh.elf" \
-         "$ADDUSER"; do
+         "$ADDUSER" "$GOLIATH2"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -71,10 +78,10 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 # Written straight into KEEP_WORK: the gate SIGKILLs a step at its timeout,
 # and no trap runs then.
-LOG="$WORK/login.log"
+LOGS="$WORK"
 if [ -n "${KEEP_WORK:-}" ]; then
     mkdir -p "$KEEP_WORK"
-    LOG="$KEEP_WORK/login.log"
+    LOGS="$KEEP_WORK"
 fi
 
 mkdir -p "$WORK/authd" "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
@@ -97,31 +104,50 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     fi
 done
 
+# The storage disk, raw so its bytes can be searched. Blank: the first boot
+# formats it.
+STORAGE="$WORK/storage.img"
+truncate -s 64M "$STORAGE"
+
 # login_session.py adds the serial port (a unix socket it listens on).
 QEMU=(qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G
     -display none -no-reboot -monitor none
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}"
     -drive "format=raw,file=fat:rw:$WORK/esp"
     -device virtio-blk-pci,drive=initramfs
-    -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs")
+    -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs"
+    -device virtio-blk-pci,drive=storage
+    -drive "file=$STORAGE,format=raw,if=none,id=storage")
 
-echo "=== Boot: mode=login, authd and /bin/login on the console"
-python3 "$SCRIPT_DIR/login_session.py" "$LOG" "$TIMEOUT" -- "${QEMU[@]}"
-rc=$?
-[ "$rc" -eq "$EXIT_SETUP" ] && setup_error "QEMU could not be started"
-if grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$LOG" 2>/dev/null; then
-    sed -n '/EXCEPTION/,/CR2/p' "$LOG" | head -20
-    echo "FAIL: kernel exception or panic on the serial console"
-    rc=1
-fi
-bash "$SCRIPT_DIR/kernel_complaints.sh" "$LOG" || rc=1
-if [ "$rc" -ne 0 ]; then
-    echo "--- serial (authd, login, session, init) ---"
-    tr -d '\r' <"$LOG" | grep -aE "^(\[init\]|authd:|login:|session:)" | tail -n 40
-    echo "--- serial (tail) ---"
-    tail -c 1500 "$LOG" | tr -d '\r'
-    echo
-    exit 1
-fi
-echo "PASS: log in on the console through authd with the home key held for the session's job, run rzsh in it with the account's environment and /dev/null, list only the way to its mounts, log out to the prompt with the key wiped"
+for boot in 1 2; do
+    LOG="$LOGS/login$boot.log"
+    echo "=== Boot $boot: mode=login, authd and /bin/login on the console"
+    python3 "$SCRIPT_DIR/login_session.py" "$LOG" "$TIMEOUT" "$boot" -- "${QEMU[@]}"
+    rc=$?
+    [ "$rc" -eq "$EXIT_SETUP" ] && setup_error "QEMU could not be started"
+    if grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$LOG" 2>/dev/null; then
+        sed -n '/EXCEPTION/,/CR2/p' "$LOG" | head -20
+        echo "FAIL: kernel exception or panic on the serial console"
+        rc=1
+    fi
+    bash "$SCRIPT_DIR/kernel_complaints.sh" "$LOG" || rc=1
+    if [ "$rc" -ne 0 ]; then
+        echo "--- serial (authd, login, session, init) ---"
+        tr -d '\r' <"$LOG" | grep -aE "^(\[init\]|authd:|login:|session:|kfs:)" | tail -n 40
+        echo "--- serial (tail) ---"
+        tail -c 1500 "$LOG" | tr -d '\r'
+        echo
+        exit 1
+    fi
+done
+
+echo "=== The storage disk, without the key"
+"$GOLIATH2" check "$STORAGE" || { echo "FAIL: goliath2 check of the storage disk"; exit 1; }
+for text in keepsake still-here-after-the-reboot; do
+    if grep -aq "$text" "$STORAGE"; then
+        echo "FAIL: the storage disk holds \`$text\` in the clear"
+        exit 1
+    fi
+done
+echo "PASS: log in on the console through authd with the home key held for the session's job, run rzsh in it with the account's environment and /dev/null, list only the way to its mounts, log out to the prompt with the key wiped and the home locked, and find the home's file again after a reboot"
 exit 0

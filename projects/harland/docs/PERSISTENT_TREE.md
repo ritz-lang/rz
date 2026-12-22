@@ -183,7 +183,12 @@ reboots.
   of it, is `EIO` and never bytes. The refusal is logged by path, once while
   the same range is asked for again and again, and `/sys/storage/damage`
   lists every damaged record until its file is replaced, truncated or
-  removed, or the record is written whole.
+  removed, or the record is written whole. A file of a home (section 8) is
+  named by its home and inode, never its path: the log and the list are
+  every program's to read, and the log outlives the home's key.
+- The scrub reads and repairs a home without its key, open or locked. A
+  home's record with no good copy is counted lost, and noted as damage by
+  the first read of it; while the home is locked its damage is not listed.
 - A pool whose newest state is damaged mounts at the state before it,
   read-only, and one whose intent log lost a synced change at its last
   commit, read-only too: the boot logs `[!!] Persistent storage (read-only: ...)`,
@@ -193,6 +198,41 @@ reboots.
 
 [`tools/test_scrub_boot.sh`](../tools/test_scrub_boot.sh) damages a disk
 between boots and checks each of these.
+
+### 8. A home is a dataset
+
+`/home/<user>` becomes a dataset of the pool under the user's key
+(GOLIATH2_FORMAT.md section 6.1, USERS.md part 2b) when the kernel is first
+handed that key: `HomeKeyLoad`, which a login calls, runs
+`Persist.unlock_home` (`kernel/src/fs/persist.ritz`, `fs/homes.ritz`). The
+rest of the pool, `/var` among it, is the system dataset.
+
+- **Routing.** Each call on a path is sent to the dataset the path is in,
+  each call on a handle to the one it was opened in. The dataset's tree
+  holds the home at its own path (`/home/<user>/...`), with its own shadow
+  directory beside it, out of every path's reach. An empty directory of the
+  system dataset is the mount point, so `/home` lists every home. A rename
+  or link across a home's edge is `EXDEV`; removing or renaming the home
+  itself is `EBUSY`. One commit, and one sync, covers every open home.
+- **Locked.** When the last session holding the key ends, the home's changes
+  are committed and its key, keys derived from it and cached plaintext are
+  wiped. Everything in it is then `EACCES`, through paths and through handles
+  still open; its name still stats. If that commit fails the key goes all
+  the same, and what was not synced is lost: the pool is opened again
+  without it. A key load that fails leaves the home locked in the same way,
+  and the pool in use; before one the pool is saved. After a boot every home starts
+  locked.
+- **Moving in.** A home that was a plain directory is copied into its new
+  dataset, committed, and then removed from the system dataset, before the
+  login goes on. A cut anywhere in that loses nothing, and the next login
+  finishes it. If the pool has no room for the copy, or the copy fails, the
+  dataset is taken back and the home stays the plain directory it was: the
+  login works, and the kernel log says `kept as a plain directory`. The
+  blocks the plain files held are freed, not erased: they keep their bytes
+  until something is written over them.
+- **Reading a locked home.** A program that needs a file of a home before
+  its login, as sshd needs `~/.ssh/authorized_keys`, cannot read it once
+  that home is a dataset.
 
 ## Decided
 
