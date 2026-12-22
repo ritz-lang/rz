@@ -2635,6 +2635,43 @@ fn main() -> i32
     sum_to(4) - 10
 ```
 
+A range's bounds are each evaluated once, the start and then the end, before the
+first pass. A write in the body to something the end was computed from doesn't
+change the number of passes: `for i in 0..n` runs as many times as `n` said at the
+start, and a `push` in the body of `for i in 0..v.len()` adds none. To read a bound
+again on each pass, write a `while`.
+
+```ritz
+import ritzlib.gvec
+
+var calls: i32 = 0
+
+fn limit() -> i32
+    calls += 1
+    3
+
+fn main() -> i32
+    var passes: i32 = 0
+    for i in 0..limit()         # one call, not one per pass
+        passes += 1
+
+    var v: Vec<i32> = vec_new<i32>()
+    v.push(7)
+    for i in 0..v.len()         # one pass: the length as it was
+        v.push(v.get(i))
+
+    var at: i64 = 0
+    while at < v.len()          # read on every pass, so a push adds one
+        if v.len() < 5
+            v.push(0)
+        at += 1
+
+    if calls == 1 and passes == 3 and at == 5 then 0 else 1
+```
+
+A body that removes from `v` must leave the loop, as the bound still names the old
+length and `v.get(i)` isn't bounds-checked.
+
 A `for` also walks the elements of an array, a `Vec<T>`, a `Span<T>` or a
 `StrView` (its bytes, as `u8`):
 

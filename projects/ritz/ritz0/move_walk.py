@@ -732,6 +732,12 @@ class MoveWalk:
         elif is_move_context and self._moves_out_of_element(expr):
             self.errors.append(OwnershipError(array_rules.MOVE_OUT_OF_ELEMENT, expr.span))
 
+    def _expr_range(self, expr: rast.Range, is_move_context: bool) -> None:
+        """A `for`'s or a slice's bounds: each is read, not taken."""
+        for bound in (expr.start, expr.end):
+            if bound is not None:
+                self._check_expr(bound, is_move_context=False)
+
     def _expr_struct_lit(self, expr: rast.StructLit, is_move_context: bool) -> None:
         for _, value in expr.fields:
             self._check_expr(value, is_move_context=True)
@@ -960,6 +966,7 @@ class MoveWalk:
         rast.Grouped: _expr_grouped,
         rast.Field: _expr_field,
         rast.Index: _expr_index,
+        rast.Range: _expr_range,
         rast.StructLit: _expr_struct_lit,
         rast.ArrayLit: _expr_elements,
         rast.TupleLit: _expr_elements,
