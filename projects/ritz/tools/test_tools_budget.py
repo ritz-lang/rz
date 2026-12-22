@@ -103,9 +103,10 @@ def test_tools_budget_uses_the_same_reference_workload_as_ritz0():
 # growth still can (a suite of ~792 raw / 0.487 = ~1,627 normalised would be
 # caught).
 MEASURED_SUITE_CPU_S = 1407.0
-# Collected with `pytest --collect-only -q tools/`: 3,923 tests, with the cap
-# at 4,000 (tools_budget.toml).
-MEASURED_TESTS = 3923
+# Collected with `pytest --collect-only -q tools/`: 4,022 tests on train tip
+# f6db12afc107 (2026-12-22), with the cap
+# at 4,250 (tools_budget.toml).
+MEASURED_TESTS = 4022
 # The costliest file is test_cas_harness_and_inprocess_units.py: ~125 raw /
 # 0.485 = ~257.5 normalised, under the default, so it needs no override.
 # test_ci_msix_boot.py is the next hot one at ~132.
