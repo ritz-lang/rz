@@ -1480,7 +1480,8 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             return rast.BinOp(expr.span, expr.op,
                              self._specialize_expr(expr.left, subst),
                              self._specialize_expr(expr.right, subst),
-                             wrapping=expr.wrapping)
+                             wrapping=expr.wrapping,
+                             shares_left=expr.shares_left)
         elif isinstance(expr, rast.UnaryOp):
             return rast.UnaryOp(expr.span, expr.op,
                                self._specialize_expr(expr.operand, subst))

@@ -563,7 +563,8 @@ class MoveWalk:
 
     def _expr_binop(self, expr: rast.BinOp, is_move_context: bool) -> None:
         # Binary ops don't move their operands (they borrow or copy)
-        self._check_expr(expr.left, is_move_context=False)
+        if not expr.shares_left:
+            self._check_expr(expr.left, is_move_context=False)
         self._check_expr(expr.right, is_move_context=False)
 
     def _expr_unary(self, expr: rast.UnaryOp, is_move_context: bool) -> None:

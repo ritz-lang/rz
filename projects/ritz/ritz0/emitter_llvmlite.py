@@ -741,6 +741,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.target_os = target_os
         # the span new allocas carry (see frame_too_large).
         self._emit_span: Optional[rast.Span] = None
+        # The last binary operator's right operand, which a comparison
+        # chain's next link takes as its left one (_emit_binop_operands).
+        self._chain_operand: Optional[ir.Value] = None
         self.is_freestanding = target.endswith('-none-elf') or '-none-' in target
         # --stack-protector; see _add_stack_protector.
         self.stack_protector = False
