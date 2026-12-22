@@ -8,15 +8,23 @@
 # expects, so a stale block at a reused address ends the chain. A state
 # reaches its head's block, every block of the chain that verifies and the
 # block the last of them reserved (`LogWalk.reach`).
+#
+# The writer flushes each batch before it writes the next, so a block that
+# does not verify was durable once if a block of a later batch follows it:
+# the device lost it (`LogEnd.Broken`). With no such block, or no way to
+# find one, it may be a write a power cut tore, which no sync returned for
+# (`LogEnd.Torn`).
 
-import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.gvec { Vec, vec_from_span, vec_new, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Bytes }
 import goliath.format { BLOCK_SIZE, Hash256 }
 import goliath.ref { Laddr }
 import goliath.tree { StoreError }
-import goliath.zil_block { LogHead, LogBlock, LOG_HEADER_SIZE, log_block_open }
+import goliath.zil_block {
+    LogHead, LogBlock, LogClaim, LOG_HEADER_SIZE, log_block_claim, log_block_open
+}
 
 # Where a pool's blocks can be read one copy at a time.
 pub trait CopySource
@@ -30,16 +38,33 @@ pub struct WalkedBlock
     header: LogBlock
     payload: Vec<u8>
 
-# The chain from a head: every block that verified, in order, and where
-# the next block goes.
+# A damaged block of a chain, and a later batch's block that verifies after
+# it: the proof that the damaged one was flushed.
+pub struct LogGap
+    at: Laddr
+    after: WalkedBlock
+
+# What a walk found where its chain ends.
+pub enum LogEnd
+    Reserved                # nothing of this chain: where its next block goes
+    Torn(Laddr)             # the chain's next block, damaged or unreadable: torn, or rotted since
+    Broken(LogGap)          # the chain's next block, damaged after a sync made it durable
+
+# The chain from a head: every block that verified, in order, where the
+# next block goes, and what is there.
 pub struct LogWalk
     blocks: Vec<WalkedBlock>
     end: LogHead
+    stop: LogEnd
 
 fn same_hash(a: @Hash256, b: @Hash256) -> bool
     let x: [u8] = @a.bytes
     let y: [u8] = @b.bytes
     x.eq(@y)
+
+# True when `h` is the header of the block `want` expects.
+fn continues(h: @LogBlock, want: @LogHead) -> bool
+    h.sequence == want.sequence and same_hash(@h.previous, @want.previous)
 
 # The header of the block `want` expects, from the first copy that holds it.
 fn read_expected<S: CopySource>(
@@ -53,29 +78,138 @@ fn read_expected<S: CopySource>(
             continue
         match log_block_open(block, pool_id)
             Ok(h) =>
-                if h.sequence == want.sequence and same_hash(@h.previous, @want.previous)
+                if continues(@h, want)
                     return Some(h)
             Err(_) => pass
     None
 
+# What the damaged block at `want` claims, from the first copy that holds
+# the block `want` expects.
+fn read_claim<S: CopySource>(
+    src: @&S,
+    pool_id: [u8],
+    want: @LogHead,
+    block: [u8],
+) -> Option<LogClaim>
+    for c in 0..src.copy_count(want.at)
+        if src.read_copy(c, want.at, block).is_err()
+            continue
+        match log_block_claim(block, pool_id, want)
+            Some(claim) => return Some(claim)
+            None => pass
+    None
+
+# True when the device fails to read every copy of the block at `at`.
+fn unreadable<S: CopySource>(src: @&S, at: Laddr, block: [u8]) -> bool
+    let copies: i64 = src.copy_count(at)
+    for c in 0..copies
+        match src.read_copy(c, at, block)
+            Ok(_) => return false
+            Err(why) =>
+                match why
+                    StoreError.Io => pass
+                    StoreError.OutOfRange | StoreError.ReadOnly => return false
+    copies > 0
+
+# The verified block with header `h` at `at`, read into `block`.
+fn walked_block(at: Laddr, h: LogBlock, block: [u8]) -> WalkedBlock
+    WalkedBlock {
+        at: at,
+        header: h,
+        payload: vec_from_span<u8>(block[LOG_HEADER_SIZE..LOG_HEADER_SIZE + h.length]),
+    }
+
+# The two places a chain can go on after a damaged block of sequence
+# `sequence`: one for each hash it may have had.
+fn after_damage(claim: @LogClaim, sequence: u64) -> [2]LogHead
+    [
+        LogHead { at: claim.next, sequence: sequence +% 1, previous: claim.carried },
+        LogHead { at: claim.next, sequence: sequence +% 1, previous: claim.computed },
+    ]
+
+# What is at `want`, which no copy holds as its chain expects. A damaged
+# block's header is believed only as far as it leads: the block that proves
+# the damage verifies, and hashes the chain back to it.
+fn end_at<S: CopySource>(src: @&S, pool_id: [u8], want: @LogHead, block: [u8]) -> LogEnd
+    let damaged: LogClaim = match read_claim<S>(src, pool_id, want, block)
+        Some(claim) => claim
+        None =>
+            if unreadable<S>(src, want.at, block)
+                return LogEnd.Torn(want.at)
+            return LogEnd.Reserved
+    var heads: [2]LogHead = after_damage(@damaged, want.sequence)
+    loop
+        match read_either<S>(src, pool_id, @heads, block)
+            Step.Whole(h) =>
+                if h.batch != damaged.batch
+                    let after: WalkedBlock = walked_block(heads[0].at, h, block)
+                    return LogEnd.Broken(LogGap { at: want.at, after: after })
+                heads = [h.successor(); 2]
+            Step.Damaged(claim) => heads = after_damage(@claim, heads[0].sequence)
+            Step.Nothing => return LogEnd.Torn(want.at)
+
+# The next block past a damaged one.
+enum Step
+    Whole(LogBlock)
+    Damaged(LogClaim)
+    Nothing
+
+# The block at `heads`, which name one address: whole under either, or else
+# damaged under either.
+fn read_either<S: CopySource>(src: @&S, pool_id: [u8], heads: @[2]LogHead, block: [u8]) -> Step
+    for i in 0..2
+        match read_expected<S>(src, pool_id, @heads[i], block)
+            Some(h) => return Step.Whole(h)
+            None => pass
+    for i in 0..2
+        match read_claim<S>(src, pool_id, @heads[i], block)
+            Some(claim) => return Step.Damaged(claim)
+            None => pass
+    Step.Nothing
+
 # The chain of pool `pool_id` from `head`. It ends at the first block that
 # no copy holds as the chain expects; each block names its successor by a
-# sequence one higher, so no address is visited twice.
+# sequence one higher, so no address is visited twice. Where it ends in a
+# damaged block of the chain, `stop` says whether a sync made that durable.
 pub fn log_walk<S: CopySource>(src: @&S, pool_id: [u8], head: @LogHead) -> LogWalk
-    var walk: LogWalk = LogWalk { blocks: vec_new<WalkedBlock>(), end: *head }
+    var walk: LogWalk = LogWalk {
+        blocks: vec_new<WalkedBlock>(),
+        end: *head,
+        stop: LogEnd.Reserved,
+    }
     var block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
     loop
         let want: LogHead = walk.end
         let h: LogBlock = match read_expected<S>(src, pool_id, @want, block[0..BLOCK_SIZE])
             Some(found) => found
-            None => return walk
-        var payload: Vec<u8> = vec_zeroed<u8>(h.length)
-        for i in 0..h.length
-            payload.set(i, block.get(LOG_HEADER_SIZE + i))
-        walk.blocks.push(WalkedBlock { at: want.at, header: h, payload: payload })
-        walk.end = LogHead { at: h.next, sequence: h.sequence +% 1, previous: h.hash }
+            None =>
+                walk.stop = end_at<S>(src, pool_id, @want, block[0..BLOCK_SIZE])
+                return walk
+        walk.blocks.push(walked_block(want.at, h, block[0..BLOCK_SIZE]))
+        walk.end = h.successor()
 
 impl LogWalk
+    # True when the chain holds a block past its head, whole or damaged.
+    pub fn holds_blocks(self: @LogWalk) -> bool
+        if self.blocks.len() > 0
+            return true
+        match self.stop
+            Broken => true
+            Torn | Reserved => false
+
+    # The key index the block after a gap is sealed under: a replay opens it
+    # to tell whether the gap lost anything. 0 for a chain without a gap.
+    pub fn key_past_damage(self: @LogWalk) -> u32
+        match @self.stop
+            LogEnd.Broken(gap) => gap.after.header.key_index
+            Torn | Reserved => 0
+
+    # The chain's last block when it did not verify and may be a torn write.
+    pub fn torn(self: @LogWalk) -> Option<Laddr>
+        match self.stop
+            LogEnd.Torn(at) => Some(at)
+            LogEnd.Reserved | LogEnd.Broken => None
+
     # The blocks a state whose log head is `head`, the head this walk began
     # at, reaches through its log: the head's block, and the block each
     # verified block reserved.

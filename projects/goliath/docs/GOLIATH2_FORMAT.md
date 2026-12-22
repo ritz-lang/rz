@@ -1024,7 +1024,8 @@ blocks too, under the same owner's key: the machine key's (`goliath2
 log`), or the dataset's own (section 12.2). Replay opens each block under
 the key its index names, so a keyed dataset's log waits for its key, and
 on a pool under the machine key it refuses a plain block
-(`LogError.Plain`), which no key holder wrote.
+(`LogError.Plain`), which no key holder wrote; the volume reports it, and a
+block whose tag does not verify, as `VolumeError.LogDamaged`.
 
 A block is believed only when it hashes to its own hash, holds the pool's
 id, decodes, and carries the sequence and previous hash the chain expects
@@ -1036,6 +1037,23 @@ copies only; a read-write mount writes it to the others, and flushes them,
 before it writes anything else. So `pool_check` of a pool not mounted since
 does not name such a copy, and a scrub of a mounted one names it as a
 fault (`LogBlock`).
+
+**A damaged block.** The writer flushes each batch before it writes the
+next, so where the walk ends, what follows tells damage from the end of the
+log (`LogEnd`, `src/zil_chain.ritz`). A block that does not verify belongs to
+the chain when its header says so, or when it hashes to the hash it carries
+once its magic, version, pool id, sequence and previous hash are put right
+(`log_block_claim`). Any other block, blank or stale, is where the next one
+goes (`Reserved`). From a damaged block the walk follows `next` for a block
+that verifies and carries the damaged one's hash, and past further damaged
+blocks the same way:
+
+| Found | Then |
+|---|---|
+| a verified block of another batch | `Broken`: the damaged block was flushed, so a sync returned for it and the device lost it |
+| none, or only blocks of the same batch | `Torn`: a write a power cut tore, or damage to the last batch or to a block's `next`; the media does not tell them apart |
+
+A block whose every copy fails to read is `Torn` too.
 
 **A record** is a kind byte, a body length (u16), the group it changed
 (u64) and the body. A body holds every input of its operation, the time
@@ -1083,7 +1101,13 @@ written since the newest commit are not in its space map: `pool_open`
 holds them in the bitmaps it loads, and `pool_check` compares the bitmaps
 with them held, so a crash leaves no leak and no double allocation.
 
-**Replay**, on a pool just opened at group M: walk the chain, take the
+**Replay**, on a pool just opened at group M: walk the chain. When it is
+`Broken` and the block after the damage holds a record of a group after M, a synced operation is lost: replay applies nothing and is refused
+(`LogError.Broken`, `VolumeError.LogDamaged`). The pool still opens
+read-only at M (`Groups.refuse_writes`, then `Volume.open`), which is how
+Harland mounts it, and `goliath2 rollback` returns it to read-write. A
+`Torn` block ends the log; the volume reports it (`Volume.torn_log`) and
+Harland logs it. Otherwise take the
 blocks batch by batch, and apply a batch only when its last block is
 present, since an incomplete batch was never acknowledged. Skip records of
 groups up to M, apply those of M + 1, and those of each later group only
@@ -1235,11 +1259,19 @@ what it has been shown not to do.
   whole, a sync with no committed head commits, a second mount replays
   nothing again, a write larger than a block replays whole, records of a
   committed group are skipped, a batch missing its last block is not
-  replayed, a rotted block ends the chain on one device and is read from
-  the other copy on a mirror, a failed write refuses every sync until a
+  replayed, a rotted block with a later sync after it refuses the replay on
+  one device and is read from the other copy on a mirror, a rotted last
+  block is dropped and reported, a failed write refuses every sync until a
   commit, a group logged after a quiesced one replays after its
   GroupClosed, names, renames and unlinks replay, and a head that does not
   decode is refused by replay and named by `pool_check`.
+  `test/test_zil_chain.ritz` flips each header byte of a synced block: the
+  walk never takes it for the end of the log.
+- **Tampering.** `test/test_tamper.ritz` flips stored bytes of a pool whose
+  dataset has its own key: a file record (scrub names it without the key),
+  a node, the node that holds the dataset record, the chunk table, a bitmap,
+  the key table and a log block. Each read or mount is refused with an error
+  that names it, and no forged byte reaches the caller.
   `test/test_pool_mount.ritz` opens a pool on one device and on a mirror,
   reopens it with frees pending and ends with the space map of a pool
   that never closed, finishes a commit cut after some labels' copies,

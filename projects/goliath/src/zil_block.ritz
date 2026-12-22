@@ -31,9 +31,10 @@
 # zero, as associated data; the hash covers the stored bytes, so the
 # chain verifies without the key.
 
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Bytes }
-import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.gvec { Vec, vec_from_span, vec_zeroed }
 import ritzlib.endian {
     endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u16_le,
     endian_write_u32_le, endian_write_u64_le
@@ -75,6 +76,8 @@ pub const LOG_PREVIOUS_OFF: i64 = 56
 pub const LOG_HASH_OFF: i64 = 88
 pub const LOG_HEADER_SIZE: i64 = 120
 
+const POOL_ID_LEN: i64 = LOG_SEQUENCE_OFF - LOG_POOL_ID_OFF
+
 # The flag of a batch's last block.
 pub const LOG_FLAG_BATCH_END: u8 = 1
 
@@ -111,6 +114,15 @@ pub struct LogHead
     at: Laddr
     sequence: u64
     previous: Hash256
+
+# What a damaged log block says of the chain after it. The block after it
+# carries `carried` as its previous hash, or `computed` when the damage is
+# in the hash field itself.
+pub struct LogClaim
+    batch: u64
+    next: Laddr
+    carried: Hash256
+    computed: Hash256
 
 # A verified log block's header.
 pub struct LogBlock
@@ -162,6 +174,10 @@ fn block_digest(block: [u8]) -> Result<Hash256, FormatError>
         Err(_) => Err(FormatError.BadHashAlg(HASH_ALG_DEFAULT))
 
 impl LogBlock
+    # Where the chain goes after this block.
+    pub fn successor(self: @LogBlock) -> LogHead
+        LogHead { at: self.next, sequence: self.sequence +% 1, previous: self.hash }
+
     # Write `payload`, the records as they are, as a plain log block of pool
     # `pool_id` into `out`, BLOCK_SIZE bytes, with this header's fields; its
     # hash is filled in and returned.
@@ -338,3 +354,46 @@ pub fn log_block_open(block: [u8], pool_id: [u8]) -> Result<LogBlock, LogBlockEr
         length: length as i64,
         key_index: key_index,
     })
+
+# What the damaged block in `block` claims, when it is the one the chain
+# expects at `want`: its header says so, or it hashes to the hash it carries
+# once the fields the chain knows are put right. None for any other block, a
+# stale one of another chain included. Its payload is not to be read.
+pub fn log_block_claim(block: [u8], pool_id: [u8], want: @LogHead) -> Option<LogClaim>
+    if block.len != BLOCK_SIZE
+        return None
+    var mended: Vec<u8> = vec_from_span<u8>(block)
+    match expect_header(mended[0..BLOCK_SIZE], pool_id, want)
+        Ok(_) => pass
+        Err(_) => return None
+    let computed: Hash256 = match block_digest(mended[0..BLOCK_SIZE])
+        Ok(d) => d
+        Err(_) => return None
+    var carried: Hash256 = hash256_zero()
+    if hash256_read(@&carried, block, LOG_HASH_OFF).is_err()
+        return None
+    let expected: [u8] = mended[0..BLOCK_SIZE]
+    let says_so: bool = expected.eq(@block)
+    let mended_hash: [u8] = @computed.bytes
+    let stored: [u8] = @carried.bytes
+    let mends: bool = mended_hash.eq(@stored)
+    if not says_so and not mends
+        return None
+    Some(LogClaim {
+        batch: endian_read_u64_le(block, LOG_BATCH_OFF),
+        next: Laddr { block: endian_read_u64_le(block, LOG_NEXT_OFF) },
+        carried: carried,
+        computed: computed,
+    })
+
+# Write into `out` the header fields that the block of pool `pool_id` at
+# `want` must hold.
+fn expect_header(out: [u8], pool_id: [u8], want: @LogHead) -> Result<(), FormatError>
+    if pool_id.len != POOL_ID_LEN
+        return Err(FormatError.BadLength(pool_id.len as u32))
+    endian_write_u32_le(out, LOG_MAGIC_OFF, LOG_MAGIC)
+    endian_write_u16_le(out, LOG_VERSION_OFF, LOG_VERSION)
+    for i in 0..POOL_ID_LEN
+        out[LOG_POOL_ID_OFF + i] = pool_id[i]
+    endian_write_u64_le(out, LOG_SEQUENCE_OFF, want.sequence)
+    hash256_write(@want.previous, out, LOG_PREVIOUS_OFF)
