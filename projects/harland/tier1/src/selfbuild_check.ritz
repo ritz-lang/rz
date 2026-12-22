@@ -6,6 +6,7 @@
 # tree makes, and takes the ELF out of the disk's goliath image after
 # power-off (tools/selfbuild_copyout.py).
 #
+#   src read-only     a create and a mkdir under /src/rz are refused EROFS
 #   build             /bin/rz build PACKAGE --bin BIN (and --release when
 #                     asked), with the image's own ritz1 -> rllvm -> rld;
 #                     its progress goes to the console
@@ -23,6 +24,7 @@
 # "[selfbuild] FAIL <why>" and exit 1 otherwise.
 
 import ritzlib.command { Child, Command, command }
+import ritzlib.fd { O_WRONLY, O_CREAT, O_TRUNC }
 import ritzlib.fs { DirEntry, DirIter, dir_open, path_join, read_file, sync, write_file_bytes }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -34,9 +36,13 @@ import ritzlib.strview { StrView }
 import ritzlib.sys { DT_DIR }
 import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_nanos }
+import read_only_probe { ProbeError, create_is_refused, mkdir_is_refused }
 
 # The persistent disk, where the host reads the ELF after power-off.
 const VAR: StrView = "/var"
+# Changes to the shipped sources, which must be refused.
+const SRC_FILE: StrView = "/src/rz/selfbuild-erofs"
+const SRC_DIR: StrView = "/src/rz/build"
 const NS_PER_MS: i64 = 1000000
 const STATUS_OK: i32 = 0
 const STATUS_FAIL: i32 = 1
@@ -83,6 +89,7 @@ impl Target
 
 # Why the binary did not leave the guest.
 enum Failure
+    SrcWritable(ProbeError)     # /src takes a change
     Spawn(i32)          # the errno /bin/rz did not start with
     Wait(i32)           # the errno waiting for it failed with
     Build(i32)          # rz build's non-zero exit code
@@ -96,6 +103,7 @@ impl Failure
     # Print the "[selfbuild] FAIL" line the host reports.
     fn report(self: @Failure, target: @Target)
         match *self
+            SrcWritable(why) => print("[selfbuild] FAIL {why.describe().as_view()}\n")
             Spawn(errno) => print("[selfbuild] FAIL /bin/rz did not start: errno {errno}\n")
             Wait(errno) => print("[selfbuild] FAIL waiting for rz: errno {errno}\n")
             Build(code) => print("[selfbuild] FAIL rz build exited {code}\n")
@@ -106,6 +114,10 @@ impl Failure
             Save(errno) =>
                 print("[selfbuild] FAIL cannot write {target.saved().as_view()}: errno {errno}\n")
             Sync(errno) => print("[selfbuild] FAIL saving /var to the disk: errno {errno}\n")
+
+fn src_is_read_only() -> Result<(), ProbeError>
+    create_is_refused("a create in /src/rz", SRC_FILE, O_WRONLY | O_CREAT | O_TRUNC)?
+    mkdir_is_refused("a mkdir in /src/rz", SRC_DIR)
 
 fn elapsed_ms(since: i64) -> i64
     (now_nanos() - since) / NS_PER_MS
@@ -212,8 +224,12 @@ fn save(target: @Target, elf: [u8]) -> Result<(), Failure>
         Ok(_) => Ok(())
         Err(e) => Err(Failure.Sync(e.code()))
 
-# Build the target, print the ELF's size and sha256, then save it.
+# Check /src refuses changes, build the target, print the ELF's size and
+# sha256, then save it.
 fn run(target: @Target) -> Result<(), Failure>
+    match src_is_read_only()
+        Ok(_) => print("[selfbuild] /src is read-only\n")
+        Err(why) => return Err(Failure.SrcWritable(why))
     let build_start: i64 = now_nanos()
     build(target)?
     print("[selfbuild] build ok in {elapsed_ms(build_start)} ms\n")

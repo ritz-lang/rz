@@ -1,9 +1,10 @@
 #!/bin/bash
-# Boot Indium in mode=services with a virtio-net NIC and the /src/rz layer:
+# Boot Indium in mode=services with a virtio-net NIC and the monorepo:
 # svcd starts netd (projects/harland/svc/test/fixtures/services_netd_restart)
 # and /test/netd_restart_check beside it. The check builds netd in the
-# guest, asks `svc restart netd --binary` with the unsigned build, signs it
-# with the image's development key (/bin/pkgsign) and asks again. The checks:
+# guest, in the storage disk's copy of the monorepo (tools/work_tree.sh),
+# asks `svc restart netd --binary` with the unsigned build, signs it with
+# the image's development key (/bin/pkgsign) and asks again. The checks:
 #
 #   - svcd refused the unsigned build, naming why, and netd kept running;
 #   - svcd restarted netd from its own copy of the signed build;
@@ -62,6 +63,9 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
+# shellcheck source=SCRIPTDIR/work_tree.sh
+. "$HARLAND_DIR/tools/work_tree.sh"
+work_tree_need_goliath2
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" "$INITRAMFS_BIN/svcd.elf" \
          "$INITRAMFS_BIN/svc.elf" "$INITRAMFS_BIN/pkgsign.elf" "$INITRAMFS_BIN/netd.elf" \
          "$INITRAMFS_BIN/grab.elf" "$INITRAMFS_BIN/rz.elf" "$INITRAMFS_BIN/ritz1.elf" \
@@ -120,9 +124,9 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
         break
     fi
 done
-# kfs keeps /var on virtio-blk device 1; device 0 is the ESP the firmware
-# boots.
-truncate -s 256M "$WORK/data.img"
+# kfs keeps /var and /home on virtio-blk device 1; device 0 is the ESP the
+# firmware boots.
+work_tree_disk "$WORK/src/src.tar" "$WORK/data.img" 1G || exit 1
 
 python3 - "$WORK/fixture.log" <<'PY' &
 import socket, sys

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Harland builds its own programs: one boot of the dev-box image in which the
-# guest's own rz builds one [[bin]] from /src/rz with the image's
+# guest's own rz builds one [[bin]] of the monorepo with the image's
 # ritz1 -> rllvm -> rld, and the binary it makes is the one the
 # Linux toolchain makes from the same tree, byte for byte. The TARGET is
 #
@@ -21,34 +21,39 @@
 #   /lib/ritz_start.o    the runtime's _start and the PIE linker script, the
 #   /lib/linker_pie.ld   link inputs the guest's rz reads
 #   /src/rz              the monorepo, every tracked file, and /share/ritzlib
-#                        linked into it (projects/indium/tools/src_layer.py)
+#                        linked into it (projects/indium/tools/src_layer.py);
+#                        read-only
+#
+# The guest builds in a writable copy of the monorepo on its storage disk, at
+# /home/harland/rz (tools/work_tree.sh).
 #
 # The TAR is \harland\initramfs.tar on the ESP, as `make shell` boots it: the
 # loader keeps it in boot memory and the kernel adopts its files in place.
 # The ESP is a GPT/FAT32 disk image (inventory/esp_image.py) on virtio-blk
 # device 0, never a vvfat directory on IDE: OVMF reads the ~400 MB TAR
 # through virtio in under a second, through IDE in most of a minute.
-# \harland\cmdline is `-- run=/test/selfbuild_check /src/rz/PACKAGE BIN
-# [release]`, so init starts the program, prints "[init] run
+# \harland\cmdline is `-- run=/test/selfbuild_check
+# /home/harland/rz/PACKAGE BIN [release]`, so init starts the program, prints "[init] run
 # /test/selfbuild_check exited N" and powers off.
 #
-# selfbuild_check (projects/harland/tier1/src/selfbuild_check.ritz) runs
-# `rz build /src/rz/PACKAGE --bin BIN [--release]`, prints the linked ELF's size and
+# selfbuild_check (projects/harland/tier1/src/selfbuild_check.ritz) checks that
+# a change under /src/rz is refused EROFS, runs
+# `rz build /home/harland/rz/PACKAGE --bin BIN [--release]`, prints the linked ELF's size and
 # sha256 (the sha256 again alone, as "SELFBUILD_SHA256 <hex>"), writes it to
 # /var/BIN and syncs /var. While rz runs it samples /sys/proc: rz starts its
 # build steps as batch work (SPAWN_BATCH, docs/SMP_USER.md §5), so it fails
 # unless it saw one and no ritz1, rllvm or rld is homed on the BSP
 # (/sys/proc/<pid>/home; "[selfbuild] placement N build steps sampled, M
-# homed on the BSP"). kfs saves /var to
-# virtio-blk device 1, a blank raw disk here (device 0 is the ESP, which kfs
+# homed on the BSP"). kfs keeps /var and /home on
+# virtio-blk device 1, the disk with the copy (device 0 is the ESP, which kfs
 # leaves alone). After power-off
 # tools/selfbuild_copyout.py takes the file out of the disk's Goliath 2 pool
 # with the host goliath2 tool and refuses a copy whose size or sha256 is not
 # the guest's. COM1 carries the log only: 12 MB over a 16550 cost one VM
 # exit per byte, 414 s of a 739 s boot.
 #
-# The reference is built on the host before the boot: the same /src/rz
-# layer, unpacked, built by the Linux rz with `build --image-root`, which
+# The reference is built on the host before the boot: the same
+# monorepo, unpacked at the same path, built by the Linux rz with `build --image-root`, which
 # runs the guest's own build plan (projects/rz/src/guest_build.ritz) with
 # the Linux ritz1, rllvm and rld laid out as the image lays out
 # its toolchain. The two sha256s must be equal; a mismatch names both and
@@ -56,7 +61,7 @@
 #
 # What it measures, printed on the last lines: the guest's build time, the
 # time to save the ELF to /var, the ELF's size and both sha256s, the boot's
-# wall time, and where the step's own wall time went (staging /src/rz, the
+# wall time, and where the step's own wall time went (staging the monorepo, the
 # host's reference build, the image, the boot, the copy-out and checks).
 #
 # KVM where QEMU can start under it (tools/accel.sh), else TCG at four
@@ -84,7 +89,7 @@ ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 
-# PACKAGE (below /src/rz), BIN, its build PROFILE, and the known-failures/
+# PACKAGE (in the monorepo), BIN, its build PROFILE, and the known-failures/
 # unit of its hash.
 TARGET="${1:-ritz1}"
 PROFILE=debug
@@ -141,6 +146,9 @@ PEAK_BUDGET_MIB=640
 # shellcheck source=SCRIPTDIR/os_out.sh
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
+# shellcheck source=SCRIPTDIR/work_tree.sh
+. "$HARLAND_DIR/tools/work_tree.sh"
+work_tree_need_goliath2
 
 for f in "$KERNEL_ELF" "$LOADER_EFI"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
@@ -150,10 +158,6 @@ for name in rz ritz1 rllvm rld; do
 done
 [ -f "$INITRAMFS_TEST/selfbuild_check.elf" ] \
     || { echo "FAIL: not in the packaged image: /test/selfbuild_check"; exit 1; }
-# The host tool that reads the data disk's Goliath 2 pool, built with the OS
-# by build_os.sh.
-GOLIATH2="$PROJECTS_DIR/goliath/build/debug/goliath2"
-[ -x "$GOLIATH2" ] || setup_error "goliath2 not built: $GOLIATH2 (indium/tools/build_os.sh builds it)"
 SHIM="$PROJECTS_DIR/ritz/runtime/ritz_start.harland.x86_64.o"
 LINK_SCRIPT="$PROJECTS_DIR/ritz/runtime/harland/linker_pie.ld"
 [ -f "$SHIM" ] || setup_error "runtime shim not built: $SHIM (build the ritz1 Harland ELF first)"
@@ -190,8 +194,9 @@ fi
 phase stage
 
 # The reference: the layer the guest boots with, unpacked under $REF as the
-# image has it (/src/rz, /share/ritzlib), with the Linux tools at the
-# image's /bin and /lib paths, built by the guest's plan. It runs while the
+# image has it (/src/rz, /share/ritzlib) and at WORK_TREE as the storage disk
+# has it, with the Linux tools at the image's /bin and /lib paths, built by
+# the guest's plan. It runs while the
 # image is assembled and the guest boots, and is waited for after the boot;
 # $WORK/ref.log holds its output and why it failed.
 REF="$WORK/ref"
@@ -200,14 +205,15 @@ build_reference() {
     local began=$SECONDS
     mkdir -p "$REF/bin" "$REF/lib"
     tar -xf "$WORK/src/src.tar" -C "$REF" || { echo "unpacking the /src/rz layer failed"; return 1; }
+    work_tree_unpack "$WORK/src/src.tar" "$REF" || { echo "unpacking $WORK_TREE failed"; return 1; }
     ln -s "$HOST_COMPILER" "$REF/bin/ritz1"
     ln -s "$HOST_RLLVM" "$REF/bin/rllvm"
     ln -s "$HOST_RLD" "$REF/bin/rld"
     ln -s "$SHIM" "$REF/lib/ritz_start.o"
     ln -s "$LINK_SCRIPT" "$REF/lib/linker_pie.ld"
-    (cd "$REF/src/rz" && "$HOST_RZ" build --image-root "$REF" "$PACKAGE" --bin "$BIN" "${RZ_PROFILE[@]}") \
+    (cd "$REF$WORK_TREE" && "$HOST_RZ" build --image-root "$REF" "$PACKAGE" --bin "$BIN" "${RZ_PROFILE[@]}") \
         || { echo "the host's reference build of $BIN failed"; return 1; }
-    cp "$REF/src/rz/$PACKAGE/build/$PROFILE/$BIN" "$REFERENCE" || return 1
+    cp "$REF$WORK_TREE/$PACKAGE/build/$PROFILE/$BIN" "$REFERENCE" || return 1
     rm -rf "$REF"
     echo "built in $(( SECONDS - began )) s"
 }
@@ -215,7 +221,7 @@ build_reference > "$WORK/ref.log" 2>&1 &
 ref_pid=$!
 
 INITRAMFS="$WORK/initramfs.tar"
-printf '%s\n' "-- run=/test/selfbuild_check /src/rz/$PACKAGE $BIN$GUEST_PROFILE" > "$WORK/cmdline"
+printf '%s\n' "-- run=/test/selfbuild_check $WORK_TREE/$PACKAGE $BIN$GUEST_PROFILE" > "$WORK/cmdline"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --file "$SHIM:/lib/ritz_start.o" \
     --file "$LINK_SCRIPT:/lib/linker_pie.ld" \
@@ -238,9 +244,9 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     fi
 done
 
-# kfs keeps /var on virtio-blk device 1, sparse, with room for two images
-# of /var (block_store.ritz); device 0 is the ESP the firmware boots.
-truncate -s 256M "$WORK/data.img"
+# kfs keeps /var and /home on virtio-blk device 1, a sparse disk; device 0 is
+# the ESP the firmware boots.
+work_tree_disk "$WORK/src/src.tar" "$WORK/data.img" 1G || exit 1
 phase image
 
 LOG="$WORK/selfbuild.log"
@@ -301,6 +307,7 @@ else
     echo "FAIL: no \"Free pages:\" or \"[exit] free pages low water\" line on the serial console"
     rc=1
 fi
+grep -aqF "[selfbuild] /src is read-only" "$LOG" || { echo "FAIL: a change under /src was not refused EROFS"; rc=1; }
 grep -aqF "[selfbuild] ALL PASSED" "$LOG" || { echo "FAIL: selfbuild_check did not report ALL PASSED"; rc=1; }
 grep -aqF "[init] run /test/selfbuild_check exited 0" "$LOG" \
     || { echo "FAIL: init's run mode did not report selfbuild_check's exit 0"; rc=1; }

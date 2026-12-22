@@ -109,14 +109,17 @@ Three things hold RAM for the persistent tree, each bounded:
 
 The runtime tree stays the initramfs borrowed in place, but its system
 directories are read-only: a create, write-open, unlink, rename, mkdir,
-link, symlink, chmod or utimens at or below `/bin`, `/lib`, `/share` or
-`/usr` fails with EROFS (`fs/route.ritz` `route_is_image`). The list is
-one table; `/etc` and the shipped `/src` join it when their writers have
-somewhere else to write (decision cards below). What a program needs to
+link, symlink, chmod or utimens at or below `/bin`, `/lib`, `/share`, `/src`
+or `/usr` fails with EROFS (`fs/route.ritz` `route_is_image`). The list is
+one table; `/etc` joins it when its writers have somewhere else to write
+(the decision card below). What a program needs to
 change goes under `/var` or `/home` (kept) or `/tmp` (not kept).
 
 The writable work tree is the user's home: `deckard clone ... /home/<user>/rz`
-and builds there, on the pool. An overlay on `/src` (a writable upper layer
+and builds there, on the pool. A package there still imports the libraries
+of `/src/rz` by name: a build writes only in the package it builds. The boot
+tests that build on the guest pack the monorepo into their storage disk at
+`/home/harland/rz` (`tools/work_tree.sh`). An overlay on `/src` (a writable upper layer
 on the pool over the shipped lower) was considered and not chosen: it needs
 whiteouts, copy-up of large files on first write and a merged readdir, all
 new kernel code, to save a clone the user can make in one command; and a
@@ -191,15 +194,18 @@ reboots.
 [`tools/test_scrub_boot.sh`](../tools/test_scrub_boot.sh) damages a disk
 between boots and checks each of these.
 
+## Decided
+
+- **The shipped `/src` is read-only** (#6768, yes): the boot tests and `rz
+  test` on the guest build in `/home/<user>/rz`, a clone or a copy staged on
+  the test's disk.
+
 ## Open questions (needs-decision cards)
 
 - **`/etc` read-only** (#6767): authd's `adduser` writes `/etc/authd/accounts` at run
   time, and today the accounts are lost at reboot. Proposed: the account
   store moves to `/var/lib/authd` (persistent), the image ships the
   defaults, and `/etc` joins the read-only list.
-- **The shipped `/src` read-only** (#6768): the boot tests and `rz test` on the guest
-  build inside `/src/rz`. Proposed: they build in `/home/<user>/rz` (a
-  clone, or a copy staged on the test's disk), and `/src` joins the list.
 
 ## Stages
 
