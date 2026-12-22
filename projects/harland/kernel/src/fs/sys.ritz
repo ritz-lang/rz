@@ -92,7 +92,14 @@ pub enum SysFormat
     StorageLastSaveNs   # the last such save's duration
     StorageLastSaveBytes    # the image the last such save wrote
     StorageSubtrees     # the directories the saves carry
-    StorageState        # none, plain, locked, mounted or unusable
+    StorageState        # none, plain, locked, mounted, read-only or unusable
+    StorageScrubPasses         # scrub passes that ended since the mount
+    StorageScrubTxg            # the newest group when the last one ended
+    StorageScrubBlocks         # blocks it visited
+    StorageScrubRepaired       # copies it rewrote
+    StorageScrubDamaged        # file records it noted as damage
+    StorageScrubLost           # nodes and log blocks with no good copy
+    StorageDamage              # the damaged file records, by offset and path
     VmBackend           # "svm", "vmx" or "none": what the VM host runs guests on
     SyscallCount        # dispatches of one syscall
     SyscallForwarded    # those of them forwarded to the BSP
@@ -110,9 +117,9 @@ pub struct SysEntry
 
 # The row count (array lengths must be literals; the doc check keeps this
 # and the table's declared length in step).
-pub const SYS_TABLE_LEN: i64 = 66
+pub const SYS_TABLE_LEN: i64 = 73
 
-pub const SYS_TABLE: [66]SysEntry = [
+pub const SYS_TABLE: [73]SysEntry = [
     SysEntry { path: "/sys", kind: SysKind.Dir, format: SysFormat.Dir, doc: "the kernel view's root" },
     SysEntry { path: "/sys/klog", kind: SysKind.File, format: SysFormat.Klog, doc: "the whole kernel log ring, oldest first (dmesg)" },
     SysEntry { path: "/sys/proc", kind: SysKind.Dir, format: SysFormat.Dir, doc: "table, then one directory per live process, named by pid" },
@@ -167,12 +174,19 @@ pub const SYS_TABLE: [66]SysEntry = [
     SysEntry { path: "/sys/boot/progress", kind: SysKind.File, format: SysFormat.BootProgress, doc: "step and total, how far the boot has got: the kernel's stages, one step per service init starts, the session ready" },
     SysEntry { path: "/sys/boot/version", kind: SysKind.File, format: SysFormat.BootVersion, doc: "the kernel's image version line: `Harland <version> (<build id>)`" },
     SysEntry { path: "/sys/boot/entry_ns", kind: SysKind.File, format: SysFormat.BootEntryNs, doc: "CLOCK_MONOTONIC's reading, in ns, when the loader handed over to the kernel" },
-    SysEntry { path: "/sys/storage", kind: SysKind.Dir, format: SysFormat.Dir, doc: "the saves of /var and /home to the storage device" },
+    SysEntry { path: "/sys/storage", kind: SysKind.Dir, format: SysFormat.Dir, doc: "the saves of /var and /home to the storage device, and its scrub" },
     SysEntry { path: "/sys/storage/saves", kind: SysKind.File, format: SysFormat.StorageSaves, doc: "saves that returned Ok since boot, the mount's own included" },
     SysEntry { path: "/sys/storage/last_save_ns", kind: SysKind.File, format: SysFormat.StorageLastSaveNs, doc: "ns the last of them took, 0 before the first" },
     SysEntry { path: "/sys/storage/last_save_bytes", kind: SysKind.File, format: SysFormat.StorageLastSaveBytes, doc: "pool bytes the last of them made durable: all written since the save before" },
     SysEntry { path: "/sys/storage/subtrees", kind: SysKind.File, format: SysFormat.StorageSubtrees, doc: "`/var /home` with the storage pool mounted, else empty" },
-    SysEntry { path: "/sys/storage/state", kind: SysKind.File, format: SysFormat.StorageState, doc: "none, plain (not yet mounted), locked (encrypted, waiting for its key), mounted, or unusable (the mount refused the device)" },
+    SysEntry { path: "/sys/storage/state", kind: SysKind.File, format: SysFormat.StorageState, doc: "none, plain (not yet mounted), locked (encrypted, waiting for its key), mounted, read-only (the pool's newest state or its intent log is damaged), or unusable (the mount refused the device)" },
+    SysEntry { path: "/sys/storage/scrub_passes", kind: SysKind.File, format: SysFormat.StorageScrubPasses, doc: "scrub passes of the pool that ended since it was mounted" },
+    SysEntry { path: "/sys/storage/scrub_txg", kind: SysKind.File, format: SysFormat.StorageScrubTxg, doc: "the pool's newest group when the last of them ended, 0 before the first" },
+    SysEntry { path: "/sys/storage/scrub_blocks", kind: SysKind.File, format: SysFormat.StorageScrubBlocks, doc: "blocks it visited, every copy of each counted" },
+    SysEntry { path: "/sys/storage/scrub_repaired", kind: SysKind.File, format: SysFormat.StorageScrubRepaired, doc: "bad copies it rewrote from a good one" },
+    SysEntry { path: "/sys/storage/scrub_damaged", kind: SysKind.File, format: SysFormat.StorageScrubDamaged, doc: "file records it newly found no good copy of" },
+    SysEntry { path: "/sys/storage/scrub_lost", kind: SysKind.File, format: SysFormat.StorageScrubLost, doc: "tree nodes and log blocks it found no good copy of" },
+    SysEntry { path: "/sys/storage/damage", kind: SysKind.File, format: SysFormat.StorageDamage, doc: "every damaged record of a file, `<offset> <path>` a line: a read of it is EIO until it is written again" },
     SysEntry { path: "/sys/vm", kind: SysKind.Dir, format: SysFormat.Dir, doc: "the virtual machine host" },
     SysEntry { path: "/sys/vm/backend", kind: SysKind.File, format: SysFormat.VmBackend, doc: "the hardware virtualization guests run on: svm, vmx, or none when the CPU offers neither" },
     SysEntry { path: "/sys/syscall", kind: SysKind.Dir, format: SysFormat.Dir, doc: "one directory per registered syscall, named by its number" },
@@ -264,6 +278,13 @@ pub enum StorageField
     LastSaveBytes
     Subtrees
     State
+    ScrubPasses
+    ScrubTxg
+    ScrubBlocks
+    ScrubRepaired
+    ScrubDamaged
+    ScrubLost
+    Damage
 
 # The per-device files under /sys/pci/<addr>/.
 pub enum PciField
@@ -397,6 +418,13 @@ pub fn sys_format_of(p: SysPath) -> Option<SysFormat>
                 StorageField.LastSaveBytes => Some(SysFormat.StorageLastSaveBytes)
                 StorageField.Subtrees => Some(SysFormat.StorageSubtrees)
                 StorageField.State => Some(SysFormat.StorageState)
+                StorageField.ScrubPasses => Some(SysFormat.StorageScrubPasses)
+                StorageField.ScrubTxg => Some(SysFormat.StorageScrubTxg)
+                StorageField.ScrubBlocks => Some(SysFormat.StorageScrubBlocks)
+                StorageField.ScrubRepaired => Some(SysFormat.StorageScrubRepaired)
+                StorageField.ScrubDamaged => Some(SysFormat.StorageScrubDamaged)
+                StorageField.ScrubLost => Some(SysFormat.StorageScrubLost)
+                StorageField.Damage => Some(SysFormat.StorageDamage)
         VmRoot => Some(SysFormat.Dir)
         VmBackend => Some(SysFormat.VmBackend)
         SyscallRoot => Some(SysFormat.Dir)
@@ -486,6 +514,20 @@ pub fn storage_field_of(name: StrView) -> Option<StorageField>
         return Some(StorageField.Subtrees)
     if name.eq("state")
         return Some(StorageField.State)
+    if name.eq("scrub_passes")
+        return Some(StorageField.ScrubPasses)
+    if name.eq("scrub_txg")
+        return Some(StorageField.ScrubTxg)
+    if name.eq("scrub_blocks")
+        return Some(StorageField.ScrubBlocks)
+    if name.eq("scrub_repaired")
+        return Some(StorageField.ScrubRepaired)
+    if name.eq("scrub_damaged")
+        return Some(StorageField.ScrubDamaged)
+    if name.eq("scrub_lost")
+        return Some(StorageField.ScrubLost)
+    if name.eq("damage")
+        return Some(StorageField.Damage)
     None
 
 pub fn pci_field_of(name: StrView) -> Option<PciField>

@@ -18,6 +18,11 @@
 #     per window, sooner when the group passes its dirty or log limit.
 #   * a sync (fsync, an O_SYNC write) writes the intent log and flushes:
 #     every change so far survives a crash.
+#   * the scrub (Persist.scrub_later) is stepped by the same tick as the
+#     commit, at the pace of fs/scrub_pace.ritz: it reads every copy the
+#     pool holds and rewrites the bad ones from good ones. A file record no
+#     copy of which is good is damage: a read of it is EIO, and its path is
+#     logged and listed (damage_text) until the record is written again.
 #   * a commit that fails leaves the volume unusable until it is opened
 #     again from the device: the next caller reopens it at its last
 #     committed state with its log replayed (on the Persist's `deep`
@@ -47,9 +52,14 @@ import goliath.namespace {
 import goliath.error { ErrorCode }
 import goliath.names { NameError }
 import goliath.volume {
-    VolumeError, VolumeStat, VolumeEntry, VolumeLink, FileHandle, DirHandle, EntriesPage
+    VolumeError, VolumeStat, VolumeEntry, VolumeLink, FileHandle, DirHandle, EntriesPage,
+    DamagedPath
 }
 import fs.g2 { KernelVolume, g2_open, g2_bytes_written }
+import fs.scrub_pace {
+    ScrubPace, ScrubReport, SCRUB_PASS_NS, SCRUB_STEP_BLOCKS, damaged_name, push_damage_line
+}
+import goliath.scrub { ScrubError, ScrubTotals }
 import goliath.block_store { BlockDevice }
 import goliath.txg { Committed, NODES_UNBOUNDED }
 import ritzlib.fmt.digits { fmt_u64_into }
@@ -180,6 +190,11 @@ pub struct PoolSpaceBytes
     free: u64
     writable: u64
 
+# A damaged record of a file, as a refused read names it.
+struct DamagedAt
+    ino: u64
+    offset: u64
+
 pub struct Persist
     vol: *KernelVolume          # the pool's volume
     dev: *BlockDevice           # the device the volume is on, to open it again
@@ -193,11 +208,17 @@ pub struct Persist
     # holds, so kfs runs it on a stack of its own. Its Err is the caller's,
     # the body not run.
     deep: fn(body: fn(@&Persist), p: @&Persist) -> Result<(), Errno>
+    # Where the scrub and a refused read write their lines: kfs gives klog.
+    log: fn(StrView)
     stats: SaveStats
     written_at_save: u64        # g2_bytes_written when the last save ended Ok
     sync_failures: u64          # syncs that failed, for each handle's SyncMark
     shadows: u64                # the last shadow file's number (SHADOW_DIR)
     node_budget: i64            # the volume's tree node budget, kept across a reopen
+    scrub_pace: ScrubPace       # when the next scrub step is due
+    scrub_report: ScrubReport   # what the last pass to end found
+    scrub_failing: bool         # the last scrub step could not run, and that is logged
+    damage_logged: Option<DamagedAt>    # the last refused range the log names
     # Fault injection (the fault-persist and fault-sync boot options):
     # every change fails EIO before it changes anything; every save and
     # sync fails EIO before it writes.
@@ -208,6 +229,10 @@ pub struct Persist
 fn run_here(body: fn(@&Persist), p: @&Persist) -> Result<(), Errno>
     body(p)
     Ok(())
+
+# A Persist's `log` until its owner gives it another: nowhere.
+fn log_nothing(line: StrView)
+    pass
 
 # One file's whole new contents (kfs_persist_write, an O_SYNC create, the
 # boot count). `excl`: the write creates the file and fails EEXIST if it is
@@ -277,6 +302,7 @@ fn elapsed(now: u64, since: u64) -> u64
 # `files` stamps each change.
 pub fn persist_new(vol: *KernelVolume, dev: *BlockDevice, gate: SaveGate, clock: fn() -> u64,
                    files: fn() -> u64) -> Persist
+    let mounted_at: u64 = clock()
     Persist {
         vol: vol,
         dev: dev,
@@ -287,11 +313,16 @@ pub fn persist_new(vol: *KernelVolume, dev: *BlockDevice, gate: SaveGate, clock:
         clock: clock,
         files: files,
         deep: run_here,
+        log: log_nothing,
         stats: SaveStats { saves: 0, last_ns: 0, last_bytes: 0 },
         written_at_save: g2_bytes_written(),
         sync_failures: 0,
         shadows: 0,
         node_budget: NODES_UNBOUNDED,
+        scrub_pace: ScrubPace.new(mounted_at, SCRUB_PASS_NS),
+        scrub_report: ScrubReport.none(),
+        scrub_failing: false,
+        damage_logged: None,
         fault_persist: false,
         fault_sync: false
     }
@@ -314,7 +345,141 @@ fn reopen(p: @&Persist)
             p.reopen_due = false
         Err(_) => pass
 
+# A scrub step's body: SCRUB_STEP_BLOCKS blocks visited and the bad copies
+# among them queued for repair, the commit owed; the damage it noted is
+# logged, and a pass that ends is reported. The caller holds the gate and
+# has checked the volume.
+fn scrub_body(p: @&Persist)
+    let clock: fn() -> u64 = p.clock
+    let began: u64 = clock()
+    match p.vol.scrub(SCRUB_STEP_BLOCKS)
+        Ok(step) =>
+            p.pending = true
+            for d in step.damaged
+                p.log_damage(d.ino, d.offset)
+            if step.done
+                p.scrub_ended(@step.totals)
+            let ended: u64 = clock()
+            p.scrub_pace.stepped(ended, elapsed(ended, began), step.bytes, p.vol.held_bytes())
+            if p.scrub_failing
+                p.log_line("kfs: the scrub runs again\n")
+            p.scrub_failing = false
+        Err(why) =>
+            p.scrub_pace.failed(clock())
+            if not p.scrub_failing
+                var line: String = String.new()
+                format_into(@&line, "kfs: a scrub step failed: {scrub_failure(@why)}")
+                format_into(@&line, " (repeats not logged)\n")
+                p.log_line(line.as_view())
+            p.scrub_failing = true
+
+fn scrub_failure(why: @ScrubError) -> StrView
+    match *why
+        ScrubError.ReadOnly => "the pool is read-only"
+        ScrubError.NoSpace(_) => "no space for its cursor"
+        ScrubError.Txg(_) => "the pool's tree could not be changed"
+        ScrubError.File(_) => "a damaged file could not be read"
+        ScrubError.Space(_) => "a bitmap could not be changed"
+
 impl Persist
+    # Take a scrub step if one is due: what kfs's tick calls after the
+    # group's commit. A pool mounted read-only is not scrubbed: a repair is
+    # a write. Again when the gate or the deep stack is another's; the step
+    # stays due. The error of a pool that does not reopen; the step then
+    # waits as after any failure.
+    pub fn scrub_later(self: @&Persist) -> Result<(), Errno>
+        if not self.scrub_due()
+            return Ok(())
+        self.gate.enter()?
+        defer self.gate.leave()
+        if not self.scrub_due()
+            return Ok(())
+        match self.volume()
+            Ok(_) => pass
+            Err(e) =>
+                # A reopen is too costly for every tick to try
+                let clock: fn() -> u64 = self.clock
+                self.scrub_pace.failed(clock())
+                return Err(e)
+        let deep = self.deep
+        deep(scrub_body, self)
+
+    fn scrub_due(self: @Persist) -> bool
+        if self.vol == 0 as *KernelVolume or self.is_read_only()
+            return false
+        let clock: fn() -> u64 = self.clock
+        self.scrub_pace.is_due(clock())
+
+    # Spread a scrub pass over `pass_ns` from now on.
+    pub fn set_scrub_pass(self: @&Persist, pass_ns: u64)
+        let clock: fn() -> u64 = self.clock
+        self.scrub_pace = ScrubPace.new(clock(), pass_ns)
+
+    # A pass ended with `totals`: kept for /sys/storage, and logged.
+    fn scrub_ended(self: @&Persist, totals: @ScrubTotals)
+        self.scrub_report = ScrubReport {
+            passes: self.scrub_report.passes + 1,
+            txg: self.vol.newest_txg(),
+            blocks: totals.visited as u64,
+            repaired: totals.repaired_copies() as u64,
+            damaged: totals.damaged as u64,
+            lost: totals.lost as u64,
+        }
+        let report: @ScrubReport = @self.scrub_report
+        var line: String = String.new()
+        format_into(@&line, "kfs: scrub pass ended at txg {report.txg}: {report.blocks} blocks, ")
+        format_into(@&line, "{report.repaired} repaired, {report.damaged} damaged, ")
+        format_into(@&line, "{report.lost} lost\n")
+        self.log_line(line.as_view())
+
+    fn log_line(self: @Persist, line: StrView)
+        let log: fn(StrView) = self.log
+        log(line)
+
+    # Whether the pool is mounted read-only, its newest state or its intent
+    # log damaged: every change is refused.
+    pub fn is_read_only(self: @Persist) -> bool
+        self.vol != 0 as *KernelVolume and self.vol.read_only
+
+    # Log that the record of inode `ino` at `offset` is damaged, by path.
+    fn log_damage(self: @&Persist, ino: u64, offset: u64)
+        let path: Option<String> = match self.vol.v.path_of(ino)
+            Ok(found) => found
+            Err(_) => None
+        let name: String = damaged_name(@path, ino)
+        var line: String = String.new()
+        format_into(@&line, "kfs: damaged: {name.as_view()} at byte {offset}, ")
+        format_into(@&line, "no copy of it is good; reads of it fail\n")
+        self.log_line(line.as_view())
+
+    # A read or write through `h` failed with `why`. One refused for damage
+    # is logged by path, once while the same range is refused over and over,
+    # and the note the volume made of it is owed a commit.
+    fn refused(self: @&Persist, h: @FileHandle, why: VolumeError) -> Errno
+        match why
+            VolumeError.Damaged(offset) =>
+                if not self.is_read_only()
+                    self.pending = true
+                let known: bool = match self.damage_logged
+                    Some(last) => last.ino == h.ino and last.offset == offset
+                    None => false
+                if not known
+                    self.damage_logged = Some(DamagedAt { ino: h.ino, offset: offset })
+                    self.log_damage(h.ino, offset)
+            _ => pass
+        volume_errno(why)
+
+    # Every damaged range the pool has noted, a line each (push_damage_line).
+    pub fn damage_text(self: @&Persist) -> Result<String, Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        let vol: *KernelVolume = self.volume()?
+        let found: Vec<DamagedPath> = checked<Vec<DamagedPath>>(vol.v.damage())?
+        var out: String = String.new()
+        for i in 0..found.len()
+            push_damage_line(@&out, @found[i].path, found[i].ino, found[i].offset)
+        Ok(out)
+
     # The file clock's reading: a change's time.
     fn now(self: @Persist) -> i64
         let files: fn() -> u64 = self.files
@@ -542,14 +707,20 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
-        checked<i64>(vol.v.read_at(h, off, out))
+        match vol.v.read_at(h, off, out)
+            Ok(n) => Ok(n)
+            Err(why) => Err(self.refused(h, why))
 
     # Write `data` into the file at `off`, published now, the commit owed.
     pub fn write_at(self: @&Persist, h: @FileHandle, off: u64, data: [u8]) -> Result<(), Errno>
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.for_change()?
-        changed<()>(self, vol.v.write_at(h, off, data, self.now()))
+        match vol.v.write_at(h, off, data, self.now())
+            Ok(_) =>
+                self.pending = true
+                Ok(())
+            Err(why) => Err(self.refused(h, why))
 
     # Cut the file to `size` bytes, or grow it with zeros.
     pub fn truncate(self: @&Persist, h: @FileHandle, size: u64) -> Result<(), Errno>

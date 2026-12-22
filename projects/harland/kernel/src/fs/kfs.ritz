@@ -69,6 +69,8 @@ import goliath.blob_id { BlobId, blob_id_is_zero, blob_id_copy }
 import fs.publish { LiveGate }
 import goliath.block_store { BlockDevice }
 import fs.g2 { KernelVolume }
+pub import fs.scrub_pace { ScrubReport }
+import fs.scrub_pace { SCRUB_PASS_NS }
 import fs.root_pool { root_pool }
 import goliath.txg { GROUP_INTERVAL_NS }
 import ritzlib.result
@@ -80,6 +82,7 @@ import fs.persist {
     persist_new, remove_entry, rename_entry, link_entry, set_modified_entry, symlink_entry
 }
 import fs.links { LinkTable, LinkError, Follow, resolve_links }
+import boot_options { boot_cmdline, cmdline_scrub_pass }
 import fs.route {
     Tree, Mounts, route, route_is_persist, route_is_persist_root, route_is_read_only, route_is_tmp,
     VAR_DIR, HOME_DIR, TMP_DIR, TMP_MODE, DEV_DIR, NULL_DEVICE, NULL_MODE
@@ -355,12 +358,16 @@ fn mount_attach() -> i32
         None => pass
     g_kfs_persist = persist_new(g_kfs_vol, @g_kfs_dev, kfs_gate(), time_ns, kfs_clock)
     g_kfs_persist.deep = kfs_deep
+    g_kfs_persist.log = klog
     # This boot's file clock starts past every time the pool holds
     let newest: i64 = g_kfs_persist.newest_ns()
     g_kfs_clock = FileClock.new(if newest < 0 then 0 else newest as u64)
     if g_kfs_has_dev
         g_kfs_persist.set_node_budget(pool_node_budget())
-        kfs_lay_out()
+        g_kfs_persist.set_scrub_pass(scrub_pass_ns())
+        # A read-only pool is served as it is
+        if not g_kfs_persist.is_read_only()
+            kfs_lay_out()
     # The mount points, so readdir of / lists them. Without a claimed device
     # there are none, and a path under them is a runtime-tree path. The
     # initramfs may list them too; Exist is the same directory.
@@ -479,7 +486,8 @@ pub fn kfs_storage_refusal() -> StrView
 # The storage volume's state, as /sys/storage/state reads it.
 pub fn kfs_storage_state() -> StorageState
     let has_device: bool = g_kfs_initialized and g_kfs_storage != 0 as *VirtioBlkDevice
-    storage_state(has_device, g_kfs_mode, g_kfs_mounted, g_kfs_has_dev)
+    let read_only: bool = g_kfs_has_dev and g_kfs_persist.is_read_only()
+    storage_state(has_device, g_kfs_mode, g_kfs_mounted, g_kfs_has_dev, read_only)
 
 # Whether the namespace has a storage device to save to
 pub fn kfs_has_storage() -> bool
@@ -506,6 +514,28 @@ pub fn kfs_save() -> i32
 # all zero before the first, and with no storage device.
 pub fn kfs_save_stats() -> SaveStats
     g_kfs_persist.stats
+
+# What the last scrub pass since the mount found (/sys/storage).
+pub fn kfs_scrub_report() -> ScrubReport
+    g_kfs_persist.scrub_report
+
+# Every damaged range the storage pool has noted, a line each; empty
+# without storage. Again on an AP: the pool is the BSP's.
+pub fn kfs_damage() -> Result<String, Errno>
+    if cpu_index() != BSP_CPU
+        return Err(Errno.Again)
+    if not kfs_has_storage()
+        return Ok(String.new())
+    g_kfs_persist.damage_text()
+
+const NS_PER_SECOND: u64 = 1_000_000_000
+
+# How long a scrub pass of the storage pool takes: the scrub-pass boot
+# option's seconds, or the default.
+fn scrub_pass_ns() -> u64
+    match cmdline_scrub_pass(boot_cmdline())
+        Some(seconds) => seconds as u64 * NS_PER_SECOND
+        None => SCRUB_PASS_NS
 
 # Run the machine stop under the storage gate. Returns only on failure.
 pub fn kfs_shutdown(stop: fn() -> Errno) -> Errno
@@ -565,6 +595,15 @@ pub fn kfs_group_tick()
         klog_dec(0 - rc as i64)
         klog(" (repeats not logged)\n")
     g_kfs_tick_failure = rc
+
+# Take the storage pool's next scrub step if it is due (fs/persist.ritz
+# Persist.scrub_later), from the same syscalls as kfs_group_tick. The pool
+# reports a step that fails; one the gate or the deep stack turned away is
+# taken at a later tick.
+pub fn kfs_scrub_tick()
+    if not kfs_has_storage() or g_kfs_persist.gate.held
+        return
+    let _ = g_kfs_persist.scrub_later()
 
 # The SyncMark an fd opened now starts with (fs/persist.ritz).
 pub fn kfs_sync_mark() -> SyncMark
@@ -1149,6 +1188,10 @@ pub fn kfs_boot(storage_dev: *VirtioBlkDevice)
             klog(kfs_storage_refusal())
         else
             klog("\r  [..] Persistent storage (not found)\n")
+        return
+    if g_kfs_persist.is_read_only()
+        klog("\r  [!!] Persistent storage (read-only: the pool is damaged, ")
+        klog("as the [g2] line above says)\n")
         return
     let boots: i64 = kfs_record_boot()
     if boots > 0

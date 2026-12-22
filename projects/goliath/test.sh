@@ -255,6 +255,18 @@ expect g2_pack_none  nonzero 'cannot read'       -- "$G2" pack "$TMP/p.img" --si
 expect g2_pack_dir   0  'packed 3 files, 3 directories, 1 links' -- "$G2" pack "$TMP/p.img" --size 40M --pool-id $ID "$TMP/stage"
 expect g2_pack_check 0       ''                  -- "$G2" check "$TMP/p.img"
 expect g2_pack_ls    0       '^  /bin/link$'     -- "$G2" ls "$TMP/p.img"
+# locate names both copies of a file's inode node and of each record; bytes
+# zeroed at a copy's address (random data, so not zero already) are what
+# check then reports.
+expect g2_locate_use  nonzero 'locate takes'     -- "$G2" locate "$TMP/p.img"
+expect g2_locate_none nonzero 'no such file'     -- "$G2" locate "$TMP/p.img" /bin/nope
+expect g2_locate_ino  0 '^inode copy 1 device 0 byte [0-9]+$' -- "$G2" locate "$TMP/p.img" /bin/sh
+expect g2_locate_rec  0 '^record 1 copy 0 device 0 byte [0-9]+$' -- "$G2" locate "$TMP/p.img" /bin/sh
+byte=$("$G2" locate "$TMP/p.img" /bin/sh | sed -n 's/^record 0 copy 0 .* byte //p')
+cp "$TMP/p.img" "$TMP/rot.img"
+dd if=/dev/zero of="$TMP/rot.img" bs=1 count=16 seek="$byte" conv=notrunc status=none
+expect g2_locate_hits nonzero '^copy 0: record'  -- "$G2" check "$TMP/rot.img"
+rm -f "$TMP/rot.img"
 expect g2_pack_tar   0       'packed 3 files'    -- "$G2" pack "$TMP/t.img" --size 40M --pool-id $ID "$TMP/stage.tar"
 expect g2_pack_tchk  0       ''                  -- "$G2" check "$TMP/t.img"
 if "$G2" cat "$TMP/t.img" /bin/ls | cmp -s - "$TMP/stage/bin/sh"; then echo "ok: g2_pack_tar_bytes"
