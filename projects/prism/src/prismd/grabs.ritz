@@ -2,8 +2,11 @@
 #
 # Until a WM connection claims it, every key goes to the focused surface. Once
 # claimed, the table (input/chords.ritz) under the claimed mega key consumes
-# each chord and names the connection that hears it as a GrabChord. The
-# table goes when that connection does. Keys come in as prismd reads them:
+# each chord and names the connection that hears it as a GrabChord. While
+# that connection also grabs the keys, as its resize mode does, every other
+# press is its too, instead of the focused surface's, and so is a held
+# chord's repeat. The table and the key
+# grab go when the connection does. Keys come in as prismd reads them:
 # an evdev code and the wire's modifier mask.
 
 import ritzlib.option { Option }
@@ -26,13 +29,16 @@ pub enum ClaimError
 # What prismd does with a key press.
 pub enum KeyGrab
     Grab(u32, u32)          # send connection .0 a GrabChord for action .1
+    Key(u32)                # send connection .0 the key itself
     Swallow                 # consumed; nothing reaches a surface
     Pass                    # the focused surface gets the key
 
-# The table and the connection that claimed it.
+# The table, the connection that claimed it, and its grab of the other keys.
 struct Claim
     conn: u32
     table: GrabTable
+    keys: bool              # each press that is no chord is the connection's
+    taken: Option<u32>      # the last such press, whose repeats stay from the surface
 
 pub struct Grabs
     claim: Option<Claim>
@@ -51,8 +57,22 @@ impl Grabs
         let key: MegaKey = match mega_key(mega)
             Some(k) => k
             None => return Err(ClaimError.NotAMegaKey(mega))
-        self.claim = Some(Claim { conn: conn, table: GrabTable.new(key) })
+        self.claim = Some(Claim {
+            conn: conn, table: GrabTable.new(key), keys: false, taken: None,
+        })
         Ok(())
+
+    # Connection `conn` starts or ends its grab of every key that is no
+    # chord. False, changing nothing, when it does not hold the table.
+    pub fn grab_keys(self: @&Grabs, conn: u32, on: bool) -> bool
+        var held: Claim = match self.claim
+            Some(c) => c
+            None => return false
+        if held.conn != conn
+            return false
+        held.keys = on
+        self.claim = Some(held)
+        true
 
     # Connection `conn` is gone: if it held the table, the table goes too.
     pub fn forget(self: @&Grabs, conn: u32)
@@ -68,17 +88,38 @@ impl Grabs
         var held: Claim = match self.claim
             Some(c) => c
             None => return KeyGrab.Pass
-        if code > MAX_KEY_CODE
-            return KeyGrab.Pass
-        let key: KeyCode = match keycode(code as u16)
-            Some(k) => k
-            None => return KeyGrab.Pass
-        let dispatch: Dispatch = held.table.press(key, modifiers_from(mods), repeat)
-        self.claim = Some(held)
-        match dispatch
+        let dispatch: Dispatch = match named_key(code)
+            Some(key) => held.table.press(key, modifiers_from(mods), repeat)
+            None => Dispatch.Pass
+        let grab: KeyGrab = match dispatch
             Dispatch.Grab(action) => KeyGrab.Grab(held.conn, action.raw())
-            Dispatch.Swallow => KeyGrab.Swallow
-            Dispatch.Pass => KeyGrab.Pass
+            Dispatch.Swallow => held.chord_repeat()
+            Dispatch.Pass => held.other_key(code, repeat)
+        self.claim = Some(held)
+        grab
+
+impl Claim
+    # What a held chord's repeat does: during the grab it is the WM's key, so
+    # an Alt+arrow held in resize mode moves the border on.
+    fn chord_repeat(self: @Claim) -> KeyGrab
+        if self.keys then KeyGrab.Key(self.conn) else KeyGrab.Swallow
+
+    # What a press that is no chord does. The repeats of a key pressed
+    # during the grab are swallowed after it: the Escape that ended resize
+    # mode types nothing while it is still held.
+    fn other_key(self: @&Claim, code: u32, repeat: bool) -> KeyGrab
+        if self.keys
+            self.taken = Some(code)
+            return KeyGrab.Key(self.conn)
+        if not repeat
+            self.taken = None
+        match self.taken
+            Some(held) => if held == code then KeyGrab.Swallow else KeyGrab.Pass
+            None => KeyGrab.Pass
+
+# The key evdev `code` names, or None.
+fn named_key(code: u32) -> Option<KeyCode>
+    if code > MAX_KEY_CODE then None else keycode(code as u16)
 
 # The mega key whose modifiers are exactly `mask`, or None.
 fn mega_key(mask: u32) -> Option<MegaKey>

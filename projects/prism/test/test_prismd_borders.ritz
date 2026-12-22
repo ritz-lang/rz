@@ -1,0 +1,188 @@
+# prismd's borders: where a border takes the pointer, whose each sample of a
+# drag is, the pointer's shape over one, and the selected border's mark.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+
+import api.pointer_buttons { POINTER_LEFT, POINTER_RIGHT }
+import backend.scanout { RamFrame }
+import compositor.cursor { CursorShape }
+import prismd.borders { BorderMark, BorderRoute, Borders }
+import prismd.pointer_sprite { PointerSprite }
+import prismd.scene { BACKGROUND, Scene, composite }
+import types.border { BORDER_REACH, TileBorder, border_mark, border_reach }
+import types.rect { Rect, Size }
+
+const UPRIGHT: Rect = Rect { x: 100, y: 0, width: 8, height: 200 }
+const LEVEL: Rect = Rect { x: 108, y: 90, width: 192, height: 8 }
+const SCREEN: Size = Size { width: 300, height: 200 }
+const MARK: u32 = 0xFF3366CC
+
+fn plain(gap: Rect) -> TileBorder
+    TileBorder { gap: gap, mark: None }
+
+# `a | (b over c)`: an upright border, then a level one.
+fn borders() -> Borders
+    var named: Vec<TileBorder> = vec_new<TileBorder>()
+    named.push(plain(UPRIGHT))
+    named.push(plain(LEVEL))
+    var out: Borders = Borders.new()
+    out.set(@named, SCREEN)
+    out
+
+fn is_drag(route: BorderRoute, held: bool) -> bool
+    match route
+        BorderRoute.Drag(h) => h == held
+        _ => false
+
+fn is_hover(route: BorderRoute) -> bool
+    match route
+        BorderRoute.Hover => true
+        _ => false
+
+fn is_surfaces(route: BorderRoute) -> bool
+    match route
+        BorderRoute.Surfaces => true
+        _ => false
+
+[[test]]
+fn test_a_border_reaches_into_the_tiles_on_either_side_only() -> i32
+    let b: Borders = borders()
+    let first: i64 = UPRIGHT.x as i64 - BORDER_REACH
+    let last: i64 = UPRIGHT.x as i64 + UPRIGHT.width as i64 + BORDER_REACH - 1
+    assert b.under(first, 50).is_some(), "the first pixel of its reach"
+    assert b.under(first - 1, 50).is_none(), "one pixel short of it"
+    assert b.under(last, 50).is_some(), "the last pixel of its reach"
+    assert b.under(last + 1, 50).is_none(), "one pixel past it"
+    let level: Rect = border_reach(LEVEL)
+    assert level.y == LEVEL.y - BORDER_REACH as i32, "a level border reaches up"
+    assert level.x == LEVEL.x and level.width == LEVEL.width, "and not along itself"
+    0
+
+[[test]]
+fn test_a_border_not_wholly_on_the_screen_is_dropped() -> i32
+    var named: Vec<TileBorder> = vec_new<TileBorder>()
+    named.push(plain(Rect.new(-1, 0, 8, 200)))
+    named.push(plain(Rect.new(100, 0, 8, 201)))
+    named.push(plain(Rect.new(2147483647, 0, 4294967295, 4294967295)))
+    named.push(plain(Rect.new(292, 0, 8, 200)))
+    var b: Borders = Borders.new()
+    b.set(@named, SCREEN)
+    assert b.under(0, 50).is_none(), "one starting off the left edge"
+    assert b.under(104, 50).is_none(), "one a pixel too long"
+    assert b.under(295, 50).is_some(), "one that ends at the screen's edge stays"
+    0
+
+[[test]]
+fn test_the_pointers_shape_crosses_the_border_it_is_on() -> i32
+    let b: Borders = borders()
+    assert b.shape(b.under(104, 50)) == CursorShape.ResizeColumns, "left-right between columns"
+    assert b.shape(b.under(200, 94)) == CursorShape.ResizeRows, "up-down between rows"
+    assert b.shape(b.under(30, 30)) == CursorShape.Arrow, "the arrow away from both"
+    0
+
+[[test]]
+fn test_a_left_press_on_a_border_holds_every_sample_until_the_release() -> i32
+    var b: Borders = borders()
+    let on: Option<TileBorder> = b.under(104, 50)
+    assert is_hover(b.route(on, 0)), "motion onto it is no surface's"
+    assert is_drag(b.route(on, POINTER_LEFT), true), "the press grips it"
+    assert is_drag(b.route(None, POINTER_LEFT), true), "motion off it is still the WM's"
+    assert b.shape(None) == CursorShape.ResizeColumns, "and keeps the shape"
+    assert is_drag(b.route(None, 0), false), "the release ends the drag"
+    assert is_surfaces(b.route(None, 0)), "then the pointer is the surfaces'"
+    assert b.shape(None) == CursorShape.Arrow, "with its arrow back"
+    0
+
+[[test]]
+fn test_only_a_left_press_that_starts_on_a_border_grips_it() -> i32
+    var b: Borders = borders()
+    let on: Option<TileBorder> = b.under(104, 50)
+    assert is_hover(b.route(on, POINTER_RIGHT)), "a right press grips nothing"
+    let _up = b.route(None, 0)
+    assert is_surfaces(b.route(None, POINTER_LEFT)), "a press on a tile is the tile's"
+    assert is_hover(b.route(on, POINTER_LEFT)), "dragged onto the border it grips nothing"
+    0
+
+[[test]]
+fn test_the_borders_moving_under_a_drag_do_not_end_it() -> i32
+    var b: Borders = borders()
+    let _press = b.route(b.under(104, 50), POINTER_LEFT)
+    b.set(@vec_new<TileBorder>(), SCREEN)
+    assert b.under(104, 50).is_none(), "the old borders are gone"
+    assert is_drag(b.route(None, POINTER_LEFT), true), "the drag goes on"
+    0
+
+[[test]]
+fn test_release_lets_go_with_the_button_still_down() -> i32
+    var b: Borders = borders()
+    assert not b.release(), "nothing is held"
+    let on: Option<TileBorder> = b.under(104, 50)
+    let _press = b.route(on, POINTER_LEFT)
+    assert b.release(), "a border was held"
+    assert is_hover(b.route(on, POINTER_LEFT)), "the held button does not grip it again"
+    0
+
+[[test]]
+fn test_the_mark_lies_along_the_middle_of_the_gap() -> i32
+    let upright: Rect = border_mark(UPRIGHT)
+    assert upright.eq(Rect.new(102, 0, 4, 200)), "4 pixels centred in 8, the gap's height"
+    let level: Rect = border_mark(LEVEL)
+    assert level.eq(Rect.new(108, 92, 192, 4)), "and across for a level one"
+    0
+
+# The screen's pixel at (x, y) once `scene` is composited.
+fn shown(scene: @&Scene, x: i64, y: i64) -> u32
+    var out: RamFrame = RamFrame.new(300, 200)
+    scene.damage_all()
+    composite(scene, @&out)
+    out.pixel(x, y)
+
+[[test]]
+fn test_the_selected_borders_mark_is_drawn_and_taken_away() -> i32
+    var scene: Scene = Scene.new(300, 200)
+    var mark: BorderMark = BorderMark.new()
+    let selected: TileBorder = TileBorder { gap: UPRIGHT, mark: Some(MARK) }
+    assert mark.show(@&scene, Some(selected)), "a new mark changes the scene"
+    assert not mark.show(@&scene, Some(selected)), "the same one again does not"
+    assert shown(@&scene, 103, 50) == 0x003366CC, "in the WM's colour"
+    assert shown(@&scene, 100, 50) == BACKGROUND, "not over the gap's edge"
+    assert scene.hit_test(103, 50).is_none(), "the pointer goes through it"
+    let level: TileBorder = TileBorder { gap: LEVEL, mark: Some(MARK) }
+    assert mark.show(@&scene, Some(level)), "another border"
+    assert shown(@&scene, 103, 50) == BACKGROUND, "the first is unmarked"
+    assert shown(@&scene, 200, 94) == 0x003366CC, "the second marked"
+    assert mark.show(@&scene, None), "no border selected"
+    assert not mark.show(@&scene, None), "and none again changes nothing"
+    assert shown(@&scene, 200, 94) == BACKGROUND, "nothing marked"
+    0
+
+[[test]]
+fn test_the_marked_border_is_the_one_with_a_colour() -> i32
+    var b: Borders = borders()
+    assert b.marked().is_none(), "none selected"
+    var named: Vec<TileBorder> = vec_new<TileBorder>()
+    named.push(plain(UPRIGHT))
+    named.push(TileBorder { gap: LEVEL, mark: Some(MARK) })
+    b.set(@named, SCREEN)
+    match b.marked()
+        Some(m) =>
+            assert m.gap.eq(LEVEL), "the level one"
+        None =>
+            assert false, "a marked border"
+    0
+
+[[test]]
+fn test_the_sprite_takes_the_borders_shape_about_the_same_hotspot() -> i32
+    var scene: Scene = Scene.new(300, 200)
+    var sprite: PointerSprite = PointerSprite.new()
+    sprite.move_to(@&scene, 104, 50)
+    assert shown(@&scene, 104, 50) == 0, "the arrow's outlined tip is the hotspot"
+    assert sprite.set_shape(@&scene, CursorShape.ResizeColumns), "a new shape"
+    assert not sprite.set_shape(@&scene, CursorShape.ResizeColumns), "the same shape"
+    assert shown(@&scene, 104, 50) == 0x00FFFFFF, "the double arrow's shaft is over it"
+    assert shown(@&scene, 97, 50) == 0x00FFFFFF, "and reaches left"
+    sprite.move_to(@&scene, 204, 50)
+    assert shown(@&scene, 204, 50) == 0x00FFFFFF, "a move keeps the shape"
+    assert shown(@&scene, 104, 50) == BACKGROUND, "and leaves nothing behind"
+    0

@@ -207,6 +207,8 @@ CloseAck { surface }                # the surface's Close arrived
 RequestClose { client, surface }    # from the window manager: Close to its owner
 FocusSurface { client, surface }    # from the window manager
 Assign { client, surface, desktop, visible }   # from the window manager
+GrabKeys { on }                     # from the window manager: every key is its, until off
+SetBorders { borders: [gap, mark] } # from the window manager: what the pointer may drag
 Offer { mimes: [str] }              # copy: the sender's data is the selection
 Receive { mime }                    # paste: ask for the selection as `mime`
 ```
@@ -225,6 +227,8 @@ Pointer { x, y, buttons, axis }
 SurfaceEnter / SurfaceLeave
 GrabChord { action, mods }          # to the WM only
 PointerEntered { client, surface }  # to the WM only
+SurfacePressed { client, surface }  # to the WM only: a press on the surface began
+BorderDrag { x, y, held }           # to the WM only: the pointer, from a press on a border to its release
 ToplevelHint { client, surface, min, preferred, max }   # to the WM only
 CloseAcked { client, surface }      # to the WM only: the owner answered its Close
 PaneMapped { client, surface }      # to the WM only
@@ -368,6 +372,15 @@ and owns a **grab table** the WM registers:
   naming its mega key by modifier bits; the table goes when the WM's
   connection does (`prismd/grabs.ritz`).
 - A key matching a grab is consumed and sent to the WM as `GrabChord`.
+- While the WM holds the **key grab** (`GrabKeys`, which only the holder of
+  the chord table may ask for) every other key press goes to it as a `Key`
+  and to no client. Releases still go where their press went, so a key held
+  as the grab began does not stick down. The Secure Attention chord and the
+  secure layer come before the grab, and the grab goes with the WM's
+  connection. The grab is a message behind the chord that asks for it: a
+  key struck before prismd reads the `GrabKeys` still goes to the client,
+  and one struck before the grab's end is read still goes to the WM, which
+  drops it.
 - Everything else goes to the focused surface.
 - Key repeats are flagged; a grab fires on the initial press only.
 
@@ -450,11 +463,28 @@ through `wmd/placer.ritz`, framed (Chrome, below). `` Alt+` `` shows the launche
 goes to the session as `launch <id>`, `open <path>` or `run <line>`
 (`wmd/launch.ritz`). Every one of these
 messages is the WM's alone: prismd refuses it from any other connection.
-`Alt+V` (resize mode) and `Alt+Shift+Q` (log out) reach the WM and do
-nothing in this session yet, and the WM drags no tile border: both resizes
-live in the shared `wm/tiling.ritz` (resize mode's keys in
-`wm/actions.ritz`), which only the single-process workspace
-(`session/workspace.ritz`) drives so far.
+
+`Alt+V` puts the Desk in resize mode ("Input and the mega key"): the WM
+takes the key grab, so the arrows, Escape and Enter reach the Desk and no
+terminal, and gives it back when the mode ends. An arrow answers with a
+`Place` for the tiles it changed and no others. An arrow with Alt held is
+a chord and moves the border all the same; prismd sends its repeats to the
+WM as keys. Any chord but those and `Alt+V` ends the mode and then acts.
+
+The WM names the borders of the shown desktop with `SetBorders`: each
+border's gap, and the colour the selected one is marked in. prismd draws
+the mark above the windows and works the pointer over a border
+(`prismd/borders.ritz`): within a few pixels of the gap the pointer is the
+double arrow, and a left press there goes to no client. From that press to
+its release every sample goes to the WM as a `BorderDrag`, which moves the
+split in the shared `wm/tiling.ritz` and answers with `Place`. A window
+floating over the gap, a popup, a client holding the pointer and the secure
+layer each keep the pointer from the border, and a lock ends a drag. Of the
+samples one turn of the WM reads, only the last moves the border, so a
+terminal redraws once for them. The Desk also learns from `SurfacePressed`
+which terminal a click selected, so a split or a resize acts on that one.
+
+`Alt+Shift+Q` (log out) reaches the WM and does nothing in this session yet.
 
 ### Chrome
 

@@ -69,7 +69,7 @@ apps.conf ─► launcher ─► prism-session ─► app process ─► prismd 
    the channel ([`prismd/peers.ritz`](../src/prismd/peers.ritz)'s
    `ClientEnd`): whether a layer it creates covers the output, and whether
    it holds the WM authority that `Place`, `FocusSurface`, `Assign`,
-   `SwitchTo`, `SetFrame` and `ClaimChords` need.
+   `SwitchTo`, `SetFrame`, `SetBorders`, `ClaimChords` and `GrabKeys` need.
 4. **Create.** The runner sends `Connect`, `CreateSurface(app_id, title,
    Toplevel, width, height, flags)` with its preferred size, then
    `SetSizeHint` (§4). The surface exists but isn't shown. `flags` has

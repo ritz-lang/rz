@@ -16,7 +16,11 @@
 # The WM may claim the chord table (prismd/grabs): each chord then goes to it
 # as a GrabChord instead of to the focused surface. It hears each toplevel's
 # size hint, and a Place from it moves a toplevel and configures it to the
-# rect's size, within the buffers granted at its creation. A RequestClose
+# rect's size, within the buffers granted at its creation. While its
+# GrabKeys is on, every other key press is its too. It names the borders
+# between its tiles (prismd/borders): on one the pointer is a resize shape
+# and no surface's, and a left press drags it for the WM; a press on a
+# surface is the surface's, and the WM hears which it was. A RequestClose
 # from it sends Close to the client holding that surface (prismd/close). It
 # hears each toplevel's title (prismd/titles) and when one goes, so it can
 # frame the window.
@@ -72,12 +76,13 @@ import ritzlib.time { duration_ms, sleep_ms }
 
 import api.display_buffer { BYTES_PER_PIXEL, buffer_size, stride_for }
 import api.display_protocol {
-    Attach, ClientMessage, Configure, CreateBuffer, CreateSurface,
+    Attach, BorderDrag, ClientMessage, Configure, CreateBuffer, CreateSurface,
     CloseAcked, DesktopSwitch, DisplayChanged, FrameCallback, GrabChord, SurfaceDesktop,
     SurfaceAssign, SurfaceFrame, SurfaceHint, SurfacePlace, SurfaceRef, Key, MSG_DISPLAY, Pointer,
     ClipRefusal, Focus, Offer, PointerEntered, Role,
     ServerMessage, Transfer, SetTitle, TextAnchor, ToplevelHint, ToplevelTitle, Welcome,
 }
+import prismd.borders { BorderMark, BorderRoute, Borders }
 import prismd.buffers { BufferLayout, BufferPool }
 import prismd.clipboard {
     ClipGrant, ReceivePace, Selection, TransferEnds, clip_holder, open_transfer,
@@ -120,8 +125,9 @@ import prismd.wire { Modifiers, WireError, read_client }
 import protocol.broker { BrokerMessage, Connection }
 import session.art { WALLPAPER_ART, load_picture }
 import term.font { MONO_FONT_PATH, MonoFont, px_for }
+import types.border { TileBorder }
 import types.picture { Picture }
-import types.rect { Rect, Size }
+import types.rect { Point, Rect, Size }
 
 # The wait parks in whole milliseconds: a frame's wait rounds up to one,
 # not down to a spin.
@@ -188,7 +194,9 @@ struct Server
     display: DisplayFollower        # a display change's width, until its height
     focus: PointerFocus             # the surface under the pointer, or grabbed by it
     keyboard: KeyFocus              # the surface last told it has the keyboard
-    sprite: PointerSprite           # the arrow, in the scene from the first motion
+    sprite: PointerSprite           # the pointer's shape, in the scene from the first motion
+    borders: Borders                # the WM's borders between tiles, and the one gripped
+    mark: BorderMark                # the highlight over the border resize mode selected
     frame: u32
     next_serial: u32
     pending: Vec<Committed>         # commits waiting for the next composite
@@ -244,6 +252,8 @@ impl Server
             focus: PointerFocus.new(),
             keyboard: KeyFocus.new(),
             sprite: PointerSprite.new(),
+            borders: Borders.new(),
+            mark: BorderMark.new(),
             frame: 0,
             next_serial: 1,
             pending: vec_new<Committed>(),
@@ -406,6 +416,7 @@ impl Server
                     self.send_leave(over)
                     self.focus.forget(over)
             None => pass
+        self.end_border_drag()
         print("prismd: locked\n")
 
     # prism-session unlocks the session; the keys held now stay with the
@@ -435,6 +446,7 @@ impl Server
     # surface it was over.
     fn open_layer(self: @&Server, node: u64)
         let _ = self.scene.open_secure(node)
+        self.end_border_drag()
         match self.focus.over()
             Some(over) =>
                 if over != node
@@ -580,6 +592,8 @@ impl Server
             ClientMessage.Offer(o) => self.offer(conn, @o)
             ClientMessage.Receive(mime) => self.receive(conn, mime)
             ClientMessage.DestroyBuffer(buffer) => self.destroy_buffer(conn, buffer)
+            ClientMessage.GrabKeys(on) => self.grab_keys(conn, on)
+            ClientMessage.SetBorders(borders) => self.set_borders(conn, @borders)
 
     fn connect(self: @&Server, conn: u32, sender: u32)
         if not self.conns.set_peer(conn, sender)
@@ -599,12 +613,16 @@ impl Server
 
     # The connection that may use the clipboard now, or None.
     fn focused_conn(self: @Server) -> Option<u32>
-        let shown: bool = self.secure.node().is_some() or self.secure.notice().is_some()
-        let secure: bool = shown or self.secure.is_locked()
         let focused: Option<u32> = match self.scene.focus()
             Some(n) => self.conn_on(n)
             None => None
-        clip_holder(focused, self.chosen, secure)
+        clip_holder(focused, self.chosen, self.is_secured())
+
+    # Whether the secure layer has the input: it shows a prompt or a notice,
+    # or the session is locked.
+    fn is_secured(self: @Server) -> bool
+        let shown: bool = self.secure.node().is_some() or self.secure.notice().is_some()
+        shown or self.secure.is_locked()
 
     # The surface keys go to: the secure layer's while it is up, and none
     # under a notice or a lock.
@@ -694,6 +712,27 @@ impl Server
                         print("prismd: refused ClaimChords: {mask} is no mega key\n")
                     ClaimError.Held(holder) =>
                         print("prismd: refused ClaimChords: connection {holder} holds them\n")
+
+    # The WM starts or ends its grab of every key that is no chord.
+    fn grab_keys(self: @&Server, conn: u32, on: bool)
+        if self.grabs.grab_keys(conn, on)
+            let state: StrView = if on then "holds" else "gave back"
+            print("prismd: connection {conn} {state} the keys\n")
+        else
+            print("prismd: refused GrabKeys from connection {conn}: not the chords' holder\n")
+
+    # The WM names the borders between the tiles it shows.
+    fn set_borders(self: @&Server, conn: u32, borders: @Vec<TileBorder>)
+        if not self.is_wm(conn)
+            print("prismd: refused SetBorders from connection {conn}: not the WM\n")
+            return
+        self.show_borders(borders)
+
+    fn show_borders(self: @&Server, borders: @Vec<TileBorder>)
+        self.borders.set(borders, self.screen())
+        if self.mark.show(@&self.scene, self.borders.marked())
+            self.redraw = true
+        self.shape_sprite(self.border_under())
 
     # Tell the WM the size hint connection `conn` set on its toplevel.
     fn set_size_hint(self: @&Server, conn: u32, wire: @SurfaceHint)
@@ -1239,6 +1278,9 @@ impl Server
         self.owed.forget_connection(conn)
         let _ = self.secure.close_connection(conn)
         self.grabs.forget(conn)
+        if self.is_wm(conn)
+            let _held: bool = self.borders.release()
+            self.show_borders(@vec_new<TileBorder>())
         let _ = self.selection.forget(conn)
         match self.chosen
             Some(c) =>
@@ -1412,11 +1454,7 @@ impl Server
     # A press closes each shown popup it did not land on: its owner hears
     # Close, as from a close button.
     fn close_popups_outside(self: @&Server)
-        var shown: Vec<u64> = vec_new<u64>()
-        for i in 0..self.held.len()
-            let held: HeldSurface = self.held.get(i)
-            if held.popup and self.scene.is_shown(held.node)
-                shown.push(held.node)
+        let shown: Vec<u64> = self.shown_popups()
         let under: Option<u64> = self.scene.hit_test(self.pointer_x, self.pointer_y)
         let hit: Option<u64> = self.secure.pointer_target(under)
         for node in pressed_outside(shown[0..shown.len()], hit)
@@ -1427,19 +1465,78 @@ impl Server
                     self.send(held.conn, ServerMessage.Close(held.id))
                 None => pass
 
-    # The arrow follows the pointer: the scene damages where it was and
+    fn shown_popups(self: @Server) -> Vec<u64>
+        var shown: Vec<u64> = vec_new<u64>()
+        for i in 0..self.held.len()
+            let held: HeldSurface = self.held.get(i)
+            if held.popup and self.scene.is_shown(held.node)
+                shown.push(held.node)
+        shown
+
+    # The sprite follows the pointer: the scene damages where it was and
     # where it goes, and the next paint composites both.
     fn move_sprite(self: @&Server)
         self.sprite.move_to(@&self.scene, self.pointer_x, self.pointer_y)
         self.redraw = true
 
-    # Send what one pointer sample does: the leave and enter of a crossing
-    # and the sample itself, each to the surface it names, in the order
-    # PointerFocus gives. A press focuses the surface it grabbed. Buttons the
-    # secure layer drops are not seen down.
+    # Send one pointer sample to whoever has the pointer: the WM while it
+    # drags a border, no one over a border, else the surface under it.
     fn deliver_pointer(self: @&Server, axis: i32)
-        let under: Option<u64> = self.scene.hit_test(self.pointer_x, self.pointer_y)
-        let hit: Option<u64> = self.secure.pointer_target(under)
+        let over: Option<TileBorder> = self.border_under()
+        let route: BorderRoute = self.borders.route(over, self.buttons_seen())
+        self.shape_sprite(over)
+        match route
+            BorderRoute.Surfaces =>
+                let under: Option<u64> = self.scene.hit_test(self.pointer_x, self.pointer_y)
+                self.deliver_to(self.secure.pointer_target(under), axis)
+            BorderRoute.Hover => self.deliver_to(None, axis)
+            BorderRoute.Drag(held) =>
+                self.deliver_to(None, axis)
+                self.send_border_drag(held)
+
+    fn send_border_drag(self: @&Server, held: bool)
+        self.send_wm(ServerMessage.BorderDrag(BorderDrag {
+            x: self.pointer_x as i32, y: self.pointer_y as i32, held: held,
+        }))
+
+    # Let go of a border held while the session's input is taken away.
+    fn end_border_drag(self: @&Server)
+        if self.borders.release()
+            self.send_border_drag(false)
+        self.shape_sprite(None)
+
+    # Give the pointer the shape it has on border `over`, or on none.
+    fn shape_sprite(self: @&Server, over: Option<TileBorder>)
+        if self.sprite.set_shape(@&self.scene, self.borders.shape(over))
+            self.redraw = true
+
+    # The border the pointer is on, or None: while a surface holds the
+    # pointer, a popup is up or the secure layer has the input, and where a
+    # window covers the border. A tile reaches the gap's edge and no
+    # further, so whatever is over the gap beside the pointer is a window.
+    fn border_under(self: @Server) -> Option<TileBorder>
+        if self.focus.is_grabbed() or self.is_secured() or self.shown_popups().len() > 0
+            return None
+        let border: TileBorder = self.borders.under(self.pointer_x, self.pointer_y)?
+        let beside: Point = nearest_in(border.gap, self.pointer_x, self.pointer_y)
+        if self.scene.hit_test(beside.x as i64, beside.y as i64).is_some()
+            return None
+        match self.scene.hit_test(self.pointer_x, self.pointer_y)
+            Some(node) => if self.is_pane(node) then Some(border) else None
+            None => Some(border)
+
+    fn is_pane(self: @Server, node: u64) -> bool
+        match self.held_on(node)
+            Some(i) => self.held.get(i).pane
+            None => false
+
+    # Send what a sample with `hit` under the pointer does: the leave and
+    # enter of a crossing and the sample itself, each to the surface it
+    # names, in the order PointerFocus gives. A press focuses the surface it
+    # grabbed, and the WM hears of it. Buttons the secure layer drops are not
+    # seen down.
+    fn deliver_to(self: @&Server, hit: Option<u64>, axis: i32)
+        let was_grabbed: bool = self.focus.is_grabbed()
         let steps: Vec<PointerStep> = self.focus.route(hit, self.buttons_seen())
         for i in 0..steps.len()
             match steps.get(i)
@@ -1451,7 +1548,20 @@ impl Server
                 Some(node) =>
                     let _focused: bool = self.scene.set_focus(node)
                     self.chosen = self.conn_on(node)
+                    if not was_grabbed
+                        self.tell_pressed(node)
                 None => pass
+
+    # Tell the WM that a press gave the surface on `node` the keyboard.
+    fn tell_pressed(self: @&Server, node: u64)
+        let held: HeldSurface = match self.held_on(node)
+            Some(i) => self.held.get(i)
+            None => return
+        match self.conns.peer(held.conn)
+            Some(client) =>
+                let named: SurfaceRef = SurfaceRef { client: client, surface: held.id }
+                self.send_wm(ServerMessage.SurfacePressed(named))
+            None => pass
 
     # Tell the owner of the surface on `node` that it lost the pointer.
     fn send_leave(self: @&Server, node: u64)
@@ -1548,8 +1658,9 @@ impl Server
                 }))
             None => pass
 
-    # Whether the WM's chord table consumes this key: a chord goes to the
-    # WM as a GrabChord. Releases are never grabbed.
+    # Whether the WM consumes this key: a chord goes to it as a GrabChord,
+    # and while it grabs the keys any other as a Key. Releases are never
+    # grabbed, so a key held as the grab began does not stick down.
     fn grabbed(self: @&Server, code: u32, pressed: bool, repeat: bool) -> bool
         if not pressed
             return false
@@ -1558,6 +1669,11 @@ impl Server
                 print("prismd: chord {action} to connection {conn}\n")
                 self.send(conn, ServerMessage.GrabChord(GrabChord {
                     action: action, mods: self.mods.mask(),
+                }))
+                true
+            KeyGrab.Key(conn) =>
+                self.send(conn, ServerMessage.Key(Key {
+                    code: code, mods: self.mods.mask(), pressed: true, repeat: repeat,
                 }))
                 true
             KeyGrab.Swallow => true
@@ -1663,6 +1779,12 @@ fn layout_of(size: Size) -> Option<BufferLayout>
         Ok(n) => n
         Err(_) => return None
     Some(BufferLayout { width: size.width, height: size.height, stride: stride, bytes: bytes })
+
+# The point of `area` nearest to (x, y).
+fn nearest_in(area: Rect, x: i64, y: i64) -> Point
+    let near_x: i64 = int_clamp(x, area.left() as i64, area.right() as i64 - 1)
+    let near_y: i64 = int_clamp(y, area.top() as i64, area.bottom() as i64 - 1)
+    Point.new(near_x as i32, near_y as i32)
 
 # The scene's number for a wire role.
 fn scene_role(role: Role) -> u32
