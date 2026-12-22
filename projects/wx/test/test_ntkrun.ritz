@@ -1,0 +1,89 @@
+# ntkrun: which files wx takes for a guest kernel, and what it says when
+# one does not run.
+import ritzlib.endian { endian_write_u16_le, endian_write_u32_le, endian_write_u64_le }
+import ritzlib.errno { Errno }
+import ritzlib.result { Result }
+
+import libvm.error { VmError }
+import libvm.load { ImageError }
+import libvm.machine { KERNEL_GPA, KERNEL_LIMIT }
+
+import host.ntkrun { NtkError, run_ntk }
+
+const ELF_BYTES: i64 = 128
+
+# An executable of one load, `memsz` bytes at `vaddr`, entered at its start.
+fn write_kernel(buf: [u8], vaddr: u64, memsz: u64)
+    buf[0] = 0x7F
+    buf[1] = 'E'
+    buf[2] = 'L'
+    buf[3] = 'F'
+    buf[4] = 2                              # ELFCLASS64
+    buf[5] = 1                              # little-endian
+    endian_write_u16_le(buf, 16, 2)         # ET_EXEC
+    endian_write_u16_le(buf, 18, 62)        # EM_X86_64
+    endian_write_u64_le(buf, 24, vaddr)
+    endian_write_u64_le(buf, 32, 64)        # the program header follows this one
+    endian_write_u16_le(buf, 54, 56)
+    endian_write_u16_le(buf, 56, 1)
+    endian_write_u32_le(buf, 64, 1)         # PT_LOAD
+    endian_write_u64_le(buf, 80, vaddr)
+    endian_write_u64_le(buf, 96, ELF_BYTES as u64)
+    endian_write_u64_le(buf, 104, memsz)
+
+# Why wx does not boot `file`. Linux makes no Harland VM, so every file is
+# refused, a good kernel by the host.
+[[test_helper]]
+fn refusal_of(file: [u8]) -> NtkError
+    match run_ntk(file)
+        Ok(_) =>
+            assert false, "Linux makes no Harland VM"
+            NtkError.BadImage(ImageError.NoLoad)
+        Err(e) => e
+
+[[test_helper]]
+fn image_refusal(file: [u8]) -> ImageError
+    match refusal_of(file)
+        BadImage(e) => e
+        _ =>
+            assert false, "the image is refused"
+            ImageError.NoLoad
+
+[[test]]
+fn test_run_ntk_asks_the_host_for_a_vm_once_the_kernel_fills_its_room() -> i32
+    var buf: [ELF_BYTES]u8 = [0; ELF_BYTES]
+    write_kernel(@buf, KERNEL_GPA, KERNEL_LIMIT - KERNEL_GPA)
+    match refusal_of(@buf)
+        Vm(why) =>
+            match why
+                NoVirt(_) => pass
+                _ =>
+                    assert false, "the VM itself is refused"
+        _ =>
+            assert false, "the kernel plans"
+    0
+
+[[test]]
+fn test_run_ntk_refuses_a_kernel_outside_its_room() -> i32
+    var buf: [ELF_BYTES]u8 = [0; ELF_BYTES]
+    write_kernel(@buf, KERNEL_GPA, KERNEL_LIMIT - KERNEL_GPA + 1)
+    assert image_refusal(@buf) == ImageError.Outside, "one byte past the end"
+    write_kernel(@buf, KERNEL_GPA - 1, ELF_BYTES as u64)
+    assert image_refusal(@buf) == ImageError.Outside, "one byte before the start"
+    0
+
+[[test]]
+fn test_run_ntk_refuses_a_file_that_is_no_executable() -> i32
+    var buf: [ELF_BYTES]u8 = [0; ELF_BYTES]
+    assert image_refusal(@buf) == ImageError.BadMagic, "zeros"
+    0
+
+[[test]]
+fn test_describe_names_the_file_and_the_cause() -> i32
+    let unread: NtkError = NtkError.Unreadable(Errno.NoEnt)
+    assert unread.describe().as_view().starts_with("cannot read /bin/ntk.elf: "), "the path"
+    let bad: NtkError = NtkError.BadImage(ImageError.BadMagic)
+    assert bad.describe().as_view().eq("/bin/ntk.elf is not an ELF file"), "the image"
+    let halted: NtkError = NtkError.Vm(VmError.Guest("guest halted"))
+    assert halted.describe().as_view().eq("guest halted"), "libvm's own words"
+    0

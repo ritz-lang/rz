@@ -59,6 +59,8 @@ ASM_ALLOWED = {
         "reads the entry frame pointer to check the kernel's process-entry ABI",
     "projects/lx/src/lxk.ritz":
         "lxk, a guest kernel: long-mode entry, its syscall entry point and vmmcall",
+    "projects/wx/ntk/":
+        "ntk, a guest kernel: long-mode entry, hlt and vmmcall",
     "projects/rllvm/corpus-src/":
         "rllvm's codegen corpus: each asm block is a case of the inline-asm lowering under test",
 }
