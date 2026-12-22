@@ -294,14 +294,24 @@ host GPU again.
 ### The gate
 
 A Venus gate runs only on a host like bangerang: a render node, udmabuf,
-`virgl-server`, QEMU 10.2 or later, and kernel 6.13 or later. The
-QEMU line is:
+`virgl-server`, kernel 6.13 or later, and the QEMU of
+`projects/indium/tools/venus_qemu/build.sh`. The QEMU line is:
 
 ```
-qemu-system-x86_64 -machine q35,accel=kvm -m 2G \
+qemu-system-x86_64 -machine q35 -accel kvm,honor-guest-pat=on -m 2G \
   -display egl-headless,rendernode=/dev/dri/renderD128 \
   -device virtio-gpu-gl-pci,blob=on,hostmem=1G,venus=on ...
 ```
+
+`honor-guest-pat=on` clears KVM_X86_QUIRK_IGNORE_GUEST_PAT. Without it, KVM
+on a CPU with self-snoop maps all guest memory WB whatever the guest's PAT
+says, and a guest's WC or UC map of NVIDIA's host-visible, uncached memory
+reads stale lines: on bangerang's renderD129, type 2 read back 160 to 2240
+of a vkCmdFillBuffer's 16384 words, and every word with the switch. The
+switch came with QEMU 11.0. `venus_qemu/build.sh` backports it alone to
+10.2.1, the release every other boot runs, into a per-user cache; a Venus
+stage of `test_prism_boot.sh` refuses to start without that build
+(`VENUS_QEMU` names another).
 
 Guest RAM is not fd-backed. With `-object memory-backend-memfd ...
 -machine memory-backend=mem`, QEMU 10.2.1 segfaults on its RCU thread when

@@ -234,7 +234,11 @@
 #        VENUS_DISPLAY=D the vkcube-gpu stage's QEMU display (default
 #                        egl-headless on VENUS_RENDER_NODE); gtk,gl=on
 #                        runs it on `make prism GPU=venus`'s window
-#        ACCEL=kvm|tcg   the accelerator (default: KVM where QEMU can start
+#        VENUS_QEMU=Q    the QEMU every Venus stage runs (default: the build
+#                        of tools/venus_qemu/build.sh, which a Venus stage
+#                        needs). Under KVM it runs with the guest's PAT
+#                        honoured (tools/venus_qemu.sh)
+#        ACCEL=kvm|tcg  the accelerator (default: KVM where QEMU can start
 #                        under it, else TCG; harland's tools/accel.sh). A
 #                        login key's budget is 100 ms on KVM, 250 ms on TCG
 #        PRISM_DASH_NET=0 the dash stage skips its network half: by default
@@ -316,6 +320,15 @@ command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not 
 . "$PROJECTS_DIR/harland/tools/accel.sh"
 accel_setup
 TIMEOUT="$(accel_timeout "${BOOT_TIMEOUT:-120}")"
+VENUS_ACCEL_ARGS=("${ACCEL_ARGS[@]}")
+for stage in $HOST_STAGES; do
+    case " $stages " in
+        *" $stage "*)
+            . "$SCRIPT_DIR/venus_qemu.sh"
+            venus_qemu_setup || setup_error "a Venus stage needs a QEMU that honours the guest's PAT"
+            break ;;
+    esac
+done
 command -v python3 >/dev/null || setup_error "python3 not found"
 if [ -n "${OVMF_CODE:-}" ]; then
     [ -f "$OVMF_CODE" ] || setup_error "OVMF firmware not found: $OVMF_CODE"
@@ -546,9 +559,13 @@ done
 # blob's nameless region), and the kernel unmaps every blob of a GPU process
 # that exits. The kernel presents with 2D commands, not SET_SCANOUT_BLOB,
 # so no guest-memory blob needs a dma-buf.
+# It runs on the Venus QEMU (boot), on VENUS_ACCEL_ARGS in place of the
+# ACCEL_ARGS machine_head opens with: under KVM the guest's PAT holds, so a
+# blob the kernel maps WC or UC is not WB.
 VULKAN_ESP="$WORK/vulkan-esp"
 qemu_venus=()
-for word in "${machine_head[@]}" "${VENUS_VIDEO[@]}" "${machine_tail[@]}"; do
+for word in "${VENUS_ACCEL_ARGS[@]}" "${machine_head[@]:${#ACCEL_ARGS[@]}}" \
+            "${VENUS_VIDEO[@]}" "${machine_tail[@]}"; do
     if [ "$word" = "format=raw,file=fat:rw:$WORK/esp" ]; then
         word="format=raw,file=fat:rw:$VULKAN_ESP"
     fi
@@ -708,14 +725,19 @@ boot() {
         machine=("${qemu_steven[@]}")
         timeout=$((TIMEOUT + STEVEN_SESSION_S))
     fi
+    local qemu=(qemu-system-x86_64 -audio none) esp="$WORK/esp"
+    if [ "${machine[*]}" = "${qemu_venus[*]}" ]; then
+        qemu=("$VENUS_QEMU" -audio none)
+        esp="$VULKAN_ESP"
+    fi
     # The M1.5 and prismd stages rewrite the ESP's cmdline. With a serial log,
     # prism_session.py times the splash keys by the kernel's log-input lines.
     local words="$PRISM_CMDLINE"
     [ "$serial" = none ] || words="log-input $PRISM_CMDLINE"
-    printf '%s\n' "$words" > "$WORK/esp/harland/cmdline"
+    printf '%s\n' "$words" > "$esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
         --shots "$dir" --timeout "$timeout" ${vk[@]+"${vk[@]}"} -- \
-        qemu-system-x86_64 -audio none "${machine[@]}" -serial "$serial" "${display[@]}"
+        "${qemu[@]}" "${machine[@]}" -serial "$serial" "${display[@]}"
 }
 
 # One boot of the /home-persistence machine (qemu_home): `write` logs in and
@@ -1572,7 +1594,7 @@ stage_vkcube_window() {
     printf '%s\n' "-- mode=prism-v2" > "$VULKAN_ESP/harland/cmdline"
     out="$(python3 "$SCRIPT_DIR/prism_m1.py" vkcube-gpu --qmp "$dir/qmp.sock" --vnc "$dir/vnc.sock" \
         --serial "$WORK/vkcube-window-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
-        qemu-system-x86_64 -audio none "${qemu_venus[@]}" \
+        "$VENUS_QEMU" -audio none "${qemu_venus[@]}" \
         -display "${VENUS_DISPLAY:-egl-headless,rendernode=$VENUS_RENDER_NODE}" \
         -vnc "unix:$dir/vnc.sock")" || rc=1
     printf '%s\n' "$out"
