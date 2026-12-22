@@ -319,6 +319,10 @@ TLB_OK = "".join(f"[tlb] owner unmap OK: cpu {k} saw the unmap\n"
                  f"[tlb] kernel invlpg OK: cpu {k} saw the unmap\n"
                  for k in (1, 2, 3))
 TLB_NONE = "[tlb] no APs for the owner unmap\n"
+# Each AP freed a trim's worth of heap in an AP call and answered without
+# trimming: the trim's shootdown is the BSP's to send (apcall.ritz).
+HEAP_FREE_OK = "".join(f"[heap] AP free OK: cpu {k} freed 1179648 bytes\n" for k in (1, 2, 3))
+HEAP_FREE_NONE = "[heap] no APs for the AP free\n"
 # A process on the BSP and one pinned to the last AP (cpu 3) made forwarded
 # and local syscalls at once, every count exact (SMP_USER.md
 # §6); at one CPU the pinned spawn fell back to the BSP.
@@ -341,7 +345,7 @@ SMP_FS_OK = "[smp-user] fs OK: cpu 3 lstat forwarded 0, read forwarded 0, close 
 ISOLATED_OK = ("[isolated-core] OK: cpu 1 max gap 40 us, 0 long; shared cpu 3 max gap 10050 us,"
                " 998 long; cpu 1 ticks 0\n")
 ISOLATED_SKIP = "[isolated-core] skipped: no started AP is isolated\n"
-SMP_OK = SMP_OK + MBOX_OK + TLB_OK + SMP_USER_OK + SMP_COUNTERS_OK + SMP_WAKE_OK + SMP_CPUTIME_OK + SMP_CLOCK_OK + SMP_FS_OK + ISOLATED_OK
+SMP_OK = SMP_OK + MBOX_OK + TLB_OK + HEAP_FREE_OK + SMP_USER_OK + SMP_COUNTERS_OK + SMP_WAKE_OK + SMP_CPUTIME_OK + SMP_CLOCK_OK + SMP_FS_OK + ISOLATED_OK
 PREEMPT_OK = TIMER_OK + BUSY_OK + SCHED_OK
 # The native ESP carries \\harland\\klog-dump, so the kernel dumps its crash
 # ring before init: the dump must be exactly the kernel's serial output up to
@@ -798,10 +802,34 @@ def test_every_ap_must_see_the_unmap(tree, tlb, verdict):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("line, rc", [("[mbox] no APs to ping\n" + TLB_NONE + SMP_USER_NONE, 0),
-                                      ("[mbox] no APs to ping\n" + SMP_USER_NONE, 1),
-                                      ("[mbox] no APs to ping\n" + TLB_NONE, 1), ("", 1)],
-                         ids=["said", "tlb-silent", "smp-user-silent", "silent"])
+@pytest.mark.parametrize(
+    "heap, verdict",
+    [
+        (HEAP_FREE_OK.replace("[heap] AP free OK: cpu 3 freed 1179648 bytes\n", ""),
+         "2 of 3 APs finished their heap frees"),
+        (HEAP_FREE_OK.replace("[heap] AP free OK: cpu 2 freed 1179648 bytes\n",
+                              "[heap] AP free FAIL: cpu 2 trimmed the arena\n"),
+         "an AP's heap frees trimmed the arena or did not finish"),
+        (HEAP_FREE_OK.replace("[heap] AP free OK: cpu 3 freed 1179648 bytes\n",
+                              "[heap] AP free FAIL: cpu 3 did not answer\n"),
+         "an AP's heap frees trimmed the arena or did not finish"),
+    ],
+    ids=["missing-ap", "trimmed", "no-answer"],
+)
+def test_every_ap_must_free_without_trimming(tree, heap, verdict):
+    """Every AP -smp starts must free a trim's worth of heap in an AP call and
+    answer without trimming: one OK line per distinct AP, and no FAIL."""
+    r = _run(tree, PASSED.replace(HEAP_FREE_OK, heap))
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert verdict in r.stdout
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("line, rc", [("[mbox] no APs to ping\n" + TLB_NONE + HEAP_FREE_NONE + SMP_USER_NONE, 0),
+                                      ("[mbox] no APs to ping\n" + HEAP_FREE_NONE + SMP_USER_NONE, 1),
+                                      ("[mbox] no APs to ping\n" + TLB_NONE + HEAP_FREE_NONE, 1),
+                                      ("[mbox] no APs to ping\n" + TLB_NONE + SMP_USER_NONE, 1), ("", 1)],
+                         ids=["said", "tlb-silent", "smp-user-silent", "heap-free-silent", "silent"])
 def test_one_cpu_must_say_it_has_no_ap_to_ping(tree, line, rc):
     """At -smp 1 there is no AP: the kernel says so, and silence fails. Nor
     does it run the SMP syscall-stack self-test (init_smp needs an AP)."""
@@ -813,6 +841,7 @@ def test_one_cpu_must_say_it_has_no_ap_to_ping(tree, line, rc):
     if rc == 0:
         assert "PASS (native): one CPU, no AP to ping over the mailbox" in r.stdout
         assert "PASS (native): one CPU, no AP for the owner unmap" in r.stdout
+        assert "PASS (native): one CPU, no AP for the AP free" in r.stdout
         assert "PASS (native): one CPU, the pinned spawn ran on the BSP" in r.stdout
 
 

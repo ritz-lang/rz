@@ -1131,6 +1131,39 @@ tlb_owner_unmap() {
     return 1
 }
 
+# heap_ap_free NAME: pass only if every AP -smp starts freed more than a
+# heap trim's worth of small blocks in an AP call and answered
+# without trimming the arena (arch/x86_64/apcall.ritz
+# heap_ap_free_selftest_all): a trim's shootdown
+# is the BSP's to send, so the AP must leave it due rather than wait on the
+# BSP that waits on it. Per AP one "[heap] AP free OK: cpu K freed B bytes"
+# line, K distinct, and no FAIL. At one CPU the kernel must say
+# "[heap] no APs for the AP free" instead.
+heap_ap_free() {
+    local want=$((SMP_NCPUS - 1)) got
+    if grep -aq '\[heap\] AP free FAIL' "$WORK/$1.log"; then
+        grep -a '\[heap\] AP free\|\[apcall\]\|\[mbox\] dropped' "$WORK/$1.log" | head -5
+        echo "FAIL ($1): an AP's heap frees trimmed the arena or did not finish"
+        return 1
+    fi
+    if [ "$want" -le 0 ]; then
+        if grep -aq '\[heap\] no APs for the AP free' "$WORK/$1.log"; then
+            echo "PASS ($1): one CPU, no AP for the AP free"
+            return 0
+        fi
+        echo "FAIL ($1): one CPU, but no \"[heap] no APs for the AP free\" line"
+        return 1
+    fi
+    got="$(grep -aoE '\[heap\] AP free OK: cpu [0-9]+ freed' "$WORK/$1.log" | sort -u | wc -l)"
+    if [ "$got" = "$want" ]; then
+        echo "PASS ($1): all $want APs freed a trim's worth of heap and answered"
+        return 0
+    fi
+    grep -a '\[heap\] AP free' "$WORK/$1.log" | head -5
+    echo "FAIL ($1): $got of $want APs finished their heap frees"
+    return 1
+}
+
 # smp_user NAME: pass only if user processes ran pinned to an AP
 # (docs/SMP_USER.md §6; the boot carries \harland\smp-user or the
 # `smp-user` word). With APs, one on the BSP and one on the last AP (index
@@ -1291,6 +1324,7 @@ if [ "$MODE" = kvm ]; then
     # boot; check their verdicts here, where the tagged path is live.
     mbox_round_trip kvm || rc=1
     tlb_owner_unmap kvm || rc=1
+    heap_ap_free kvm || rc=1
     smp_user kvm || rc=1
     sysret_ring0 kvm || rc=1
     no_exception kvm || rc=1
@@ -1340,6 +1374,7 @@ if [ "$BOOT_NATIVE" = 1 ]; then
     smp_stacks native || rc=1
     mbox_round_trip native || rc=1
     tlb_owner_unmap native || rc=1
+    heap_ap_free native || rc=1
     smp_user native || rc=1
     ring_holds_boot native || rc=1
     blk_transport native modern || rc=1
@@ -1399,6 +1434,7 @@ if [ "$BOOT_GRUB" = 1 ]; then
     smp_stacks grub || rc=1
     mbox_round_trip grub || rc=1
     tlb_owner_unmap grub || rc=1
+    heap_ap_free grub || rc=1
     smp_user grub || rc=1
     blk_transport grub legacy || rc=1
     key_received grub || rc=1
@@ -1432,6 +1468,7 @@ if [ "$BOOT_GRUB_REBOOT" = 1 ]; then
     smp_stacks grub-reboot || rc=1
     mbox_round_trip grub-reboot || rc=1
     tlb_owner_unmap grub-reboot || rc=1
+    heap_ap_free grub-reboot || rc=1
     smp_user grub-reboot || rc=1
     persisted grub-reboot 2 || rc=1
     blk_no_timeout grub-reboot || rc=1

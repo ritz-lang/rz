@@ -21,7 +21,7 @@
 # reaches the APs (heap_set_kernel_flush): the heap sits below the SMP
 # layer. Like every shootdown that is the BSP's to send, so a callee an AP
 # runs on the BSP's behalf (arch/x86_64/apcall.ritz) frees only small
-# blocks.
+# blocks, and a trim falling due on its free waits for the BSP's next one.
 #
 # Depends on the PMM for frames and the VMM for mapping them.
 
@@ -81,6 +81,10 @@ var g_large_mapped_high: u64 = HEAP_LARGE_BASE
 # Flushes `pages` kernel-half pages from an address on every CPU that may
 # hold them (heap_set_kernel_flush); null until one is registered.
 var g_kernel_flush: fn(u64, u64) = null
+# Whether this CPU may send g_kernel_flush; registered with it.
+var g_flush_sender: fn() -> bool = null
+# Arena trims since boot (heap_trims).
+var g_trims: u64 = 0
 # PMM pages the heap holds beyond kheap_init's, large blocks aside: the
 # arena's frames and every page table either half has made
 # (heap_grown_pages). A trim makes it fall.
@@ -138,8 +142,18 @@ pub fn kheap_init(initial_pages: u64) -> Result<(), HeapInitError>
 
 # Flush freed large blocks with `flush`, which takes a kernel-half address
 # and a page count off every CPU's TLB and returns once they all have.
-pub fn heap_set_kernel_flush(flush: fn(u64, u64))
+# `sender` says whether the CPU it runs on may send that flush: on any
+# other, a trim due on a free waits for a free on one that may.
+pub fn heap_set_kernel_flush(flush: fn(u64, u64), sender: fn() -> bool)
     g_kernel_flush = flush
+    g_flush_sender = sender
+
+# Whether this CPU may flush the kernel half everywhere, as a trim does.
+fn may_flush_everywhere() -> bool
+    if g_flush_sender == null
+        return true
+    let sender: fn() -> bool = g_flush_sender
+    sender()
 
 # Flush every kernel-half translation on every CPU that may hold one.
 fn flush_everywhere(start: u64, pages: u64)
@@ -323,8 +337,8 @@ pub fn kfree(ptr: *u8) -> i32
         Err(e) =>
             klog_refused_free(addr, e)
             return -1
-    if g_arena.trim_due()
-        g_arena.trim()
+    if g_arena.trim_due() and may_flush_everywhere()
+        trim_arena()
     0
 
 # A pointer the arena refused is a caller's bug (a repeated or stray kfree):
@@ -340,9 +354,19 @@ fn klog_refused_free(addr: u64, why: ArenaFreeError)
 # Trim the arena now, whatever has been freed since the last trim: the free
 # pages go back to the PMM, and the next ARENA_TRIM_BYTES of frees start
 # from zero. A measurement that must see no trim inside it starts here.
+# On a CPU that may not flush everywhere (heap_set_kernel_flush) it does
+# nothing.
 pub fn heap_trim()
-    if heap_initialized
-        g_arena.trim()
+    if heap_initialized and may_flush_everywhere()
+        trim_arena()
+
+fn trim_arena()
+    g_trims += 1
+    g_arena.trim()
+
+# Arena trims since boot, each one a kernel-half flush everywhere.
+pub fn heap_trims() -> u64
+    g_trims
 
 fn large_free(addr: u64) -> i32
     let start: u64 = addr - ARENA_HEADER

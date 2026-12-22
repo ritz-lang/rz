@@ -29,6 +29,8 @@ import drivers.nvme.nvme { nvme_ap_probe }
 import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page }
 import mm.vmm { PTE_WRITABLE, PTE_WRITE_THROUGH, PTE_CACHE_DISABLE, PHYSMAP_BASE, phys_to_virt, vmm_create_user_pml4, vmm_free_pml4, vmm_map_page, vmm_map_page_in, vmm_map_mmio, vmm_switch_pml4, vmm_load_kernel_pml4, vmm_pml4_loaded_on, vmm_pcid_enabled, vmm_pcid_of, vmm_pcid_stale }
 import mm.tlb { TLB_CLEAR, tlb_unmap_on, tlb_unmap_kernel_page }
+import mm.heap { HEAP_LARGE_MIN, kalloc, kfree, heap_trims }
+import mm.heap_arena { ARENA_TRIM_BYTES }
 
 const AP_CALL_NVME: u32 = 1
 # The owner-unmap boot test's steps on the AP (tlb_selftest_all, below).
@@ -39,6 +41,8 @@ const AP_CALL_TLB_DROP: u32 = 5     # load the kernel's PML4 again
 const AP_CALL_TLB_RELOAD: u32 = 6   # load the test PML4 again, read the VA
 # The VM SMP boot test's vCPU on the AP (vm/smp.ritz), while the BSP runs its own.
 pub const AP_CALL_VM_SMP: u32 = 7
+# The AP-free boot test's step on the AP (heap_ap_free_selftest_all, below).
+const AP_CALL_HEAP_FREE: u32 = 8
 
 extern fn vm_smp_ap_run() -> i32
 
@@ -72,6 +76,8 @@ pub fn ap_call_run(kind: u32) -> i32
         status = tlb_test_step(kind)
     else if kind == AP_CALL_VM_SMP
         status = vm_smp_ap_run()
+    else if kind == AP_CALL_HEAP_FREE
+        status = heap_free_step()
     if not was_on
         disable_interrupts()
     status
@@ -179,7 +185,7 @@ fn ap_ping_one(cpu: i32) -> u64
 # or "[mbox] round trip FAIL: cpu K answered M of N pings", and with no AP
 # "[mbox] no APs to ping". tools/test_tier1_boot.sh wants an OK line from
 # every AP. Returns how many APs passed.
-pub fn ap_ping_all() -> i32
+fn ap_ping_all() -> i32
     var n: i32 = 0
     var aps: i32 = 0
     var i: i32 = 0
@@ -449,7 +455,7 @@ fn tlb_selftest_one(cpu: i32) -> bool
 
 # The boot's owner-unmap test on every started AP (SMP_USER.md §6), after the
 # mailbox round trip. How many APs passed.
-pub fn tlb_selftest_all() -> i32
+fn tlb_selftest_all() -> i32
     var n: i32 = 0
     var aps: i32 = 0
     var i: i32 = 0
@@ -462,3 +468,83 @@ pub fn tlb_selftest_all() -> i32
     if aps == 0
         klog("[tlb] no APs for the owner unmap\n")
     n
+
+# ============================================================================
+# The AP-free boot test
+# ============================================================================
+#
+# A callee an AP runs on the BSP's behalf frees heap blocks (nvme_ap_probe
+# does). Past ARENA_TRIM_BYTES of frees the arena trims, and a trim's
+# shootdown is the BSP's to send: sent from the AP while the BSP waits for
+# the CALL_DONE, it skips the BSP's TLB and waits on CPUs that may be
+# waiting themselves. For each started AP the step frees more than
+# ARENA_TRIM_BYTES in small blocks and must answer, having trimmed nothing.
+# Lines, per AP:
+#   [heap] AP free OK: cpu N freed B bytes
+# or "[heap] AP free FAIL: cpu N trimmed the arena" ("... found no
+# memory", "... did not answer").
+# With no AP: "[heap] no APs for the AP free".
+
+# One block: small (under HEAP_LARGE_MIN), so it comes from the arena.
+const HEAP_FREE_BLOCK: u64 = HEAP_LARGE_MIN / 2
+# Blocks freed: their bytes make a trim due at least once.
+const HEAP_FREE_BLOCKS: u64 = ARENA_TRIM_BYTES / HEAP_FREE_BLOCK + 2
+
+const HEAP_STEP_OK: i32 = 0
+const HEAP_STEP_NO_MEMORY: i32 = 1
+const HEAP_STEP_TRIMMED: i32 = 2
+
+# The step on the AP (ap_call_run, AP_CALL_HEAP_FREE).
+fn heap_free_step() -> i32
+    let trims_before: u64 = heap_trims()
+    for _ in 0..HEAP_FREE_BLOCKS
+        let p: *u8 = kalloc(HEAP_FREE_BLOCK)
+        if p == null
+            return HEAP_STEP_NO_MEMORY
+        kfree(p)
+    if heap_trims() != trims_before
+        return HEAP_STEP_TRIMMED
+    HEAP_STEP_OK
+
+# Log the AP-free verdict of `cpu` from its step's status (None: it did
+# not answer). True when it passed.
+fn heap_free_verdict(cpu: i32, status: Option<i64>) -> bool
+    let why: StrView = match status
+        Some(s) =>
+            if s == HEAP_STEP_OK as i64
+                klog("[heap] AP free OK: cpu ")
+                klog_dec(cpu as i64)
+                klog(" freed ")
+                klog_dec((HEAP_FREE_BLOCKS * HEAP_FREE_BLOCK) as i64)
+                klog(" bytes\n")
+                return true
+            if s == HEAP_STEP_TRIMMED as i64 then "trimmed the arena" else "found no memory"
+        None => "did not answer"
+    klog("[heap] AP free FAIL: cpu ")
+    klog_dec(cpu as i64)
+    klog(" ")
+    klog(why)
+    klog("\n")
+    false
+
+# The boot's AP-free test on every started AP. How many APs passed.
+fn heap_ap_free_selftest_all() -> i32
+    var n: i32 = 0
+    var aps: i32 = 0
+    var i: i32 = 0
+    while i < num_cpus as i32 and i < MAX_CPUS
+        if is_other_ap(i)
+            aps = aps + 1
+            if heap_free_verdict(i, ap_call_status(i, AP_CALL_HEAP_FREE))
+                n = n + 1
+        i = i + 1
+    if aps == 0
+        klog("[heap] no APs for the AP free\n")
+    n
+
+# The boot's AP self-tests, in order: the mailbox round trip, the owner
+# unmap and the AP free, each logging its verdict per started AP.
+pub fn ap_selftest_all()
+    ap_ping_all()
+    tlb_selftest_all()
+    heap_ap_free_selftest_all()
