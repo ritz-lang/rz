@@ -158,7 +158,8 @@ run_nic() {
     [ "$drc" -eq 0 ] || ok=0
     grep -aq "KERNEL PANIC\|EXCEPTION" "$serial" && ok=0
     # The kernel starts netd without svcd, so with no control page: it must
-    # bring its link up, configure through it, and never be restarted.
+    # bring its link up, configure through it, and die of nothing but svcd's
+    # takeover (status 137, told to exit).
     # Taking an SHM seed for a control page it was not given revokes its
     # link page, and its first link write faults. virtio-net logs its link
     # only when it changes, so a link already up at probe prints nothing;
@@ -168,8 +169,9 @@ run_nic() {
         ok=0
     fi
     grep -aqF "[netd] configured" "$serial" || { echo "FAIL ($name): netd never configured its link"; ok=0; }
-    if grep -aqF "[net] netd restart" "$serial"; then
-        echo "FAIL ($name): netd died after link-up and the kernel restarted it"
+    if grep -aE "\[net\] netd pid [0-9]+ died" "$serial" | grep -vqF "(status 137)"; then
+        echo "FAIL ($name): netd died of itself:"
+        grep -aE "\[net\] netd pid [0-9]+ died|\[fault\]" "$serial" | head -3
         ok=0
     fi
     # Each control page is a netd svcd started: one per start at most.

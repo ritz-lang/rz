@@ -204,9 +204,9 @@ def _check_drv_device_records_the_kind_and_quiesce_resets_by_it():
     assert "E1000eReset.Done => DeviceReset.Done" in reset
     assert "_ => DeviceReset.Stuck(e1000e_reset_name(end))" in reset
     assert 'klog("stuck: ")' in q
-    # netd's restart still asks only drv_device_fit: a stuck e1000e reset
+    # The next owner's grant asks only drv_device_fit: a stuck e1000e reset
     # leaves the device unfit, as a virtio status that never read 0 does.
-    assert "if not drv_device_fit(ring1_obj)\n        return Respawn.Unfit" in _fn_body(_code(RING1), "net_netd_respawn")
+    assert "if not drv_device_fit(ring1_obj)\n        return Err(AssignError.Unfit)" in _fn_body(_code(RING1), "net_device_assign")
 
 
 def _check_driver_boot_carries_the_kind():

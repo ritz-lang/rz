@@ -32,8 +32,7 @@
 #   Errno.NoDev  no stable generation is in the snapshot: none published
 #                yet, or the service exited or faulted (sys_exit_impl calls
 #                net_service_exited), until a new service is registered and
-#                publishes (the restart below), or for good once the
-#                restart budget is spent
+#                publishes
 #   Errno.Fault  the NetAddr is not the caller's writable memory
 #
 # NetAttach (228): net_attach() creates the caller's exchange with the
@@ -57,16 +56,14 @@
 # today the net-attach, net-info and net-addr boot tests); nothing else
 # sets them.
 #
-# The restart (RING2_NET.md "Service binary and respawn", "Drivers inside
-# netd (D9)"): once the frame seat is the
-# service's, ring1.ritz arms it. Under D9 the service is the NIC's driver
-# too, so its death is the one death path: driver_quiesce resets the NIC,
-# then the death counts toward NETD_RESTARTS per boot (net_service_death);
-# sys_exit_impl waits out net_restart_backoff_ms and ring1.ritz
-# net_netd_respawn spawns /bin/netd again with the device grants, a new
-# link page and a new address page (net_service_page, net_service_boot,
-# net_service_attach_page), before it runs. It makes no frame object. Each
-# handler is a `fn(rdi, rsi, rdx, r10) -> i64` registered in
+# The service's death: under D9 it is the NIC's driver too, so there is one
+# death path. driver_quiesce resets the NIC, its exchanges are retired and
+# net_service_exited clears the registration. The kernel starts no other:
+# svcd does, on its restart policy, and DeviceAssign (ring1.ritz) gives that
+# one the device, a new link page and a new address page (net_service_page,
+# net_service_boot, net_service_attach_page).
+#
+# Each handler is a `fn(rdi, rsi, rdx, r10) -> i64` registered in
 # syscall/runtime/entry.ritz: syscall_table_init.
 
 import ritzlib.option
@@ -189,9 +186,8 @@ pub fn snapshot_invalidate()
 # the snapshot is invalidated and, when `pid` holds the registered frame
 # object, that registration goes too. The object itself is retired by
 # cap_retire_held_shm (DRIVER_GONE); no replacement is made for it. Under
-# D9 the driver is netd, and whether it comes back is netd's
-# restart, decided by the device's fitness (driver.ritz drv_device_fit),
-# not here.
+# D9 the driver is netd, and whether another may have the device is
+# DeviceAssign's to decide (driver.ritz drv_device_fit), not this path's.
 pub fn net_driver_quiesced(pid: u32)
     snapshot_invalidate()
     if net_frame_object != 0 and cap_holds_object(pid, CAP_TYPE_SHM, net_frame_object)
@@ -272,9 +268,7 @@ fn link_publish_page(page: u64) -> i64
 # ============================================================================
 
 var addr_snapshot: NetAddr
-# The pid whose NetPublish committed the snapshot; 0 once it is invalidated
-# (pid 1's restart test kills only after this instance's own
-# configured publish).
+# The pid whose NetPublish committed the snapshot; 0 once it is invalidated.
 var addr_publisher: u32 = 0
 # The generation the snapshot was taken at; LINK_SEQ_UNPUBLISHED (0) until
 # the service's first publish and after it exits or faults.
@@ -666,7 +660,7 @@ fn revoke_packed(pid: u32, h: CapHandle)
         cap_revoke(cap_table_get(pid), cap_handle_init(index, generation))
 
 # A replacement frame object between a surviving ring-1 driver and a new
-# service. Under D9 netd's restart makes none (the driver is netd);
+# service. Under D9 a new netd gets none (the driver is netd);
 # the shm-retire boot test (postinit.ritz, mode 13) still drives this
 # primitive of the shared-object lifecycle. A replacement service
 # `service_pid` was spawned while driver `driver_pid` survives
@@ -716,61 +710,6 @@ pub fn net_frame_replace(service_pid: u32, driver_pid: u32, page_count: u64) -> 
 # The registered frame object's id, or 0.
 pub fn net_frame_object_id() -> u64
     net_frame_object
-
-# ============================================================================
-# The restart policy (RING2_NET.md "Service binary and respawn")
-# ============================================================================
-
-# Restarts per boot: one after each of the first three deaths.
-pub const NETD_RESTARTS: u32 = 3
-
-# A death of the registered service is restarted (or spends the budget):
-# set once the frame seat is the service's; never cleared.
-var net_restart_on: bool = false
-# Deaths of the armed service since boot. Never reset: the budget is per
-# boot, not per healthy stretch.
-var net_service_deaths: u32 = 0
-
-# Set by the first DeviceAssign: a DEVICE holder supervises netd, and the
-# kernel restarts none from then on, armed or not.
-var net_restart_retired: bool = false
-
-# Pid 1, once the frame seat is the service's (ring1.ritz
-# net_seat_handoff): its deaths are restarted from now on, unless a DEVICE
-# holder has taken the NIC.
-pub fn net_restart_arm()
-    net_restart_on = not net_restart_retired
-
-# The NIC has been assigned (ring1.ritz net_device_assign): no netd death
-# is restarted by the kernel again this boot.
-pub fn net_restart_retire()
-    net_restart_retired = true
-    net_restart_on = false
-
-# A service death would be restarted (or would spend the budget).
-pub fn net_restart_armed() -> bool
-    net_restart_on
-
-# The registered service has died (sys_exit_impl, after
-# net_service_exited): which death this is, counting from 1, or 0 when no
-# restart is armed (netd died before the handoff: the kernel seat sees
-# NoDriver and nothing restarts).
-pub fn net_service_death() -> u32
-    if not net_restart_on
-        return 0
-    net_service_deaths = net_service_deaths + 1
-    net_service_deaths
-
-# The backoff before the restart after death `n`: 250 ms, 500 ms, 1 s;
-# None once the budget is spent (and for 0).
-pub fn net_restart_backoff_ms(n: u32) -> Option<u64>
-    if n == 0 or n > NETD_RESTARTS
-        return None
-    if n == 1
-        return Some(250)
-    if n == 2
-        return Some(500)
-    Some(1000)
 
 # A service's address page: the object and the service's packed handle.
 pub struct ServicePage

@@ -2,8 +2,13 @@
 # on libnet's non-blocking streams.
 #
 # Every Ok(None), short write and full ring is retried until it makes
-# progress or the stall limit passes. The exchange is global because it is
-# larger than a stack frame, and it outlives every stream.
+# progress or the stall limit passes. The streams are on the process's one
+# exchange, libnet.blocking's, which outlives them all.
+#
+# When netd exits under a throughput run, its stream is over: rperf says
+# so, reconnects to the netd that replaces it and runs a whole new stream,
+# whose bytes and time alone are the result. A latency run ends instead: its
+# samples would have the outage in them.
 #
 # Run from a shell it reads its argv, as the Linux build does. Booted
 # directly as PID 1 (tools/cross.sh) it is started with an empty argv, and
@@ -19,17 +24,15 @@ import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_millis, now_nanos }
 import boot_abi.cmdline { cmdline_init_words }
-import libnet.attach { link_mtu }
+import libnet.blocking { ParkFor, g_exchange, net_attach, park_exchange, reconnect, wake_netd }
 import libnet.client {
-    BindResult, Datagram, NetExchange, QueueResult, RecvResult, SendResult, VfResult, socket_of,
+    BindResult, Datagram, QueueResult, RecvResult, SendResult, VfResult, socket_of,
 }
 import libnet.error { NetError, QueueRefusal, VfRefusal }
-import libnet.records { net_addr }
-import libnet.ring { AppBytes, APP_COPY_MAX, app_ev_ring, app_req_ring }
-import libnet.session { Session }
+import libnet.records { link_mtu }
+import libnet.ring { AppBytes, APP_COPY_MAX }
 import libnet.tcp { TcpListener, TcpStream }
 import lib.hist { Histogram, LatencyReport, cycles_per_packet, emit_latency, percentiles, report_of, samples_new }
 import lib.plan { DataPath, Plan, PlanError, Role, RunKind, Transport, parse_plan, MAX_RR_SIZE }
@@ -44,16 +47,12 @@ import lib.xfer { Pipe, XferError, EmptyStep, RecvPhase, drain, empty_step, recv
 const CHUNK: i64 = 65536
 const PARK_MS: u64 = 200
 const STALL_MS: i64 = 180000
-const SERVICE_POLL_MS: i64 = 10
-const SERVICE_POLLS: i64 = 12000
 const WORD_CAP: i64 = 32
 const BOOT_CMDLINE: StrView = "/sys/boot/cmdline"
 
-var g_exchange: NetExchange
-var g_session: Session
 # Who serves g_exchange.
 enum Server
-    Netd                             # netd, woken through the session
+    Netd                             # netd, woken and parked on through libnet.blocking
     # --vf, once the VF is up: this process's own stack, whose pass is the
     # wake and the park.
     OwnStack
@@ -71,34 +70,33 @@ fn from_net(err: NetError) -> XferError
         TimedOut => XferError.TimedOut
         Closed => XferError.Closed
         NoDev => XferError.NoService
-        ServiceGone => XferError.NoService
+        ServiceGone => XferError.ServiceGone
         Unreachable => XferError.Io
         Full => XferError.Io
         Io => XferError.Io
 
 fn wake()
     match g_server
-        Server.Netd => g_session.wake(g_exchange.take_published())
+        Server.Netd => wake_netd()
         Server.OwnStack =>
             vf_pass()
 
-fn park()
-    match g_server
-        Server.Netd =>
-            match g_session.park(PARK_MS)
-                Inbox(_) => pass
-                ServiceGone => pass
-                Woke => pass
-        Server.OwnStack => vf_idle()
+fn park() -> Result<(), XferError>
+    park_for(ParkFor.Events)
 
-fn park_write()
+fn park_write() -> Result<(), XferError>
+    park_for(ParkFor.RingSpace)
+
+# Err(ServiceGone) comes only from netd: a process's own stack ends with it.
+fn park_for(what: ParkFor) -> Result<(), XferError>
     match g_server
         Server.Netd =>
-            match g_session.park_writer(PARK_MS)
-                Inbox(_) => pass
-                ServiceGone => pass
-                Woke => pass
-        Server.OwnStack => vf_idle()
+            match park_exchange(PARK_MS, what)
+                Ok(_) => Ok(())
+                Err(e) => Err(from_net(e))
+        Server.OwnStack =>
+            vf_idle()
+            Ok(())
 
 fn stalled(started: i64) -> bool
     now_millis() - started > STALL_MS
@@ -120,7 +118,7 @@ impl Pipe for GuestPipe
                         return Ok(n)
                     if stalled_wait(@&since)
                         return Err(XferError.TimedOut)
-                    park_write()
+                    park_write()?
                 Err(e) => return Err(from_net(e))
 
     fn pull(self: @&GuestPipe, buf: [u8]) -> Result<Option<i64>, XferError>
@@ -143,7 +141,7 @@ impl Pipe for GuestPipe
                                     if stalled_wait(@&since)
                                         return Err(XferError.TimedOut)
                                     wake()
-                                    park()
+                                    park()?
                 Err(e) => return Err(from_net(e))
 
     fn half_close(self: @&GuestPipe) -> Result<bool, XferError>
@@ -159,7 +157,7 @@ impl Pipe for GuestPipe
                             if stalled_wait(@&since)
                                 return Err(XferError.TimedOut)
                             wake()
-                            park_write()
+                            park_write()?
                 Err(e) => return Err(from_net(e))
 
 fn fail(err: XferError) -> i32
@@ -167,26 +165,6 @@ fn fail(err: XferError) -> i32
     eprints(err.message())
     eprints("\n")
     1
-
-fn wait_for_service() -> bool
-    for _ in 0..SERVICE_POLLS
-        match net_addr()
-            Ok(rec) =>
-                if rec.configured != 0
-                    return true
-            Err(_) => pass
-        sleep_ms(SERVICE_POLL_MS)
-    false
-
-fn attach() -> Result<(), XferError>
-    if not wait_for_service()
-        return Err(XferError.NoService)
-    match Session.attach()
-        Ok(session) =>
-            g_exchange.init(app_req_ring(session.region), app_ev_ring(session.region))
-            g_session = session
-            Ok(())
-        Err(_) => Err(XferError.NoService)
 
 fn bind_one(addr: SocketAddr) -> Result<TcpListener, XferError>
     let started: i64 = now_millis()
@@ -201,7 +179,7 @@ fn bind_one(addr: SocketAddr) -> Result<TcpListener, XferError>
                         return Ok(listener)
                     None =>
                         wake()
-                        park()
+                        park()?
             Err(e) => return Err(from_net(e))
 
 fn accept_one(listener: @TcpListener) -> Result<TcpStream, XferError>
@@ -217,7 +195,7 @@ fn accept_one(listener: @TcpListener) -> Result<TcpStream, XferError>
                         return Ok(stream)
                     None =>
                         wake()
-                        park()
+                        park()?
             Err(e) => return Err(from_net(e))
 
 fn connect_one(addr: SocketAddr) -> Result<TcpStream, XferError>
@@ -233,12 +211,12 @@ fn connect_one(addr: SocketAddr) -> Result<TcpStream, XferError>
                         return Ok(stream)
                     None =>
                         wake()
-                        park()
+                        park()?
             Err(e) =>
                 wake()
                 match e
-                    Refused => park()
-                    TimedOut => park()
+                    Refused => park()?
+                    TimedOut => park()?
                     _ => return Err(from_net(e))
 
 fn serve(plan: @Plan) -> Result<Summary, XferError>
@@ -252,7 +230,8 @@ fn serve(plan: @Plan) -> Result<Summary, XferError>
     let report: Summary = recv_counted(@&pipe, view)?
     # The clock already closed the write side. Stay up one park so that
     # FIN is on the wire before this process exits and the machine powers off.
-    park()
+    # The report stands whatever ends that park.
+    let _ = park()
     Ok(report)
 
 fn send_to(plan: @Plan, host: Ipv4Addr) -> Result<Summary, XferError>
@@ -303,7 +282,7 @@ fn read_full(stream: @TcpStream, buf: [u8]) -> Result<bool, XferError>
                         if stalled_wait(@&since)
                             return Err(XferError.TimedOut)
                         wake()
-                        park()
+                        park()?
             Err(e) => return Err(from_net(e))
     Ok(true)
 
@@ -320,7 +299,7 @@ fn write_full(stream: @TcpStream, bytes: [u8]) -> Result<(), XferError>
                 else
                     if stalled_wait(@&since)
                         return Err(XferError.TimedOut)
-                    park_write()
+                    park_write()?
             Err(e) => return Err(from_net(e))
     Ok(())
 
@@ -337,7 +316,7 @@ fn shutdown_full(stream: @TcpStream) -> Result<(), XferError>
                         if stalled_wait(@&since)
                             return Err(XferError.TimedOut)
                         wake()
-                        park_write()
+                        park_write()?
             Err(e) => return Err(from_net(e))
 
 fn finish_guest(
@@ -451,7 +430,7 @@ fn udp_bind(port: u16) -> Result<u32, XferError>
                 return Ok(handle)
             BindResult.Pending =>
                 wake()
-                park()
+                park()?
             BindResult.Err(_) => return Err(XferError.Io)
 
 fn udp_send(handle: u32, bytes: [u8], peer: SocketAddr) -> Result<(), XferError>
@@ -466,7 +445,7 @@ fn udp_send(handle: u32, bytes: [u8], peer: SocketAddr) -> Result<(), XferError>
                 return Ok(())
             SendResult.Pending =>
                 wake()
-                park_write()
+                park_write()?
             SendResult.BadF => return Err(XferError.Closed)
             SendResult.Err(_) => return Err(XferError.Io)
 
@@ -479,7 +458,7 @@ fn udp_recv(handle: u32, dst: @&AppBytes, deadline_ms: i64) -> Result<Option<Dat
             RecvResult.Datagram(dgram) => return Ok(Some(dgram))
             RecvResult.Empty =>
                 wake()
-                park()
+                park()?
             RecvResult.BadF => return Err(XferError.Closed)
             RecvResult.Err(_) => return Err(XferError.Io)
 
@@ -567,7 +546,9 @@ fn request_queue(port: u16, dst: @&AppBytes) -> Result<i64, QueueRefusal>
             QueueResult.Granted(n) => return Ok(n as i64)
             QueueResult.Pending =>
                 wake()
-                park()
+                match park()
+                    Ok(_) => pass
+                    Err(_) => return Err(QueueRefusal.Io)
             QueueResult.Refused(why) => return Err(why)
 
 # `-s --rr udp --queue`: the server on a queue pair of its own, then its
@@ -602,7 +583,9 @@ fn request_vf(dst: @&AppBytes) -> Result<i64, VfRefusal>
             VfResult.Granted(n) => return Ok(n as i64)
             VfResult.Pending =>
                 wake()
-                park()
+                match park()
+                    Ok(_) => pass
+                    Err(_) => return Err(VfRefusal.Io)
             VfResult.Refused(why) => return Err(why)
 
 # How long DHCP on the VF may take, and the passes between two clock reads
@@ -696,10 +679,32 @@ fn run_latency(plan: Plan, transport: Transport) -> i32
                 Role.Listen => udp_rr_serve(plan)
                 Role.Connect(host) => udp_rr_client(plan, host)
 
+# One throughput stream, start to finish, in the plan's role.
+fn run_stream(plan: @Plan) -> Result<Summary, XferError>
+    match plan.role
+        Role.Listen => serve(plan)
+        Role.Connect(host) => send_to(plan, host)
+
+# Streams until one completes: a stream netd's exit ended is followed by a
+# new one, once a netd is back. Any other failure ends the run.
+fn run_throughput(plan: Plan) -> i32
+    loop
+        match run_stream(@plan)
+            Ok(report) =>
+                report.print()
+                return 0
+            Err(why) =>
+                match why
+                    ServiceGone => eprints("rperf: network service gone; starting a new stream\n")
+                    _ => return fail(why)
+        match reconnect()
+            Ok(_) => pass
+            Err(e) => return fail(from_net(e))
+
 fn execute(plan: Plan) -> i32
-    match attach()
+    match net_attach()
         Ok(_) => pass
-        Err(e) => return fail(e)
+        Err(e) => return fail(from_net(e))
     match plan.path
         DataPath.Netd => run_plan(plan)
         DataPath.Queue => udp_queue_serve(plan)
@@ -708,21 +713,8 @@ fn execute(plan: Plan) -> i32
 # `plan` on g_exchange, whoever serves it.
 fn run_plan(plan: Plan) -> i32
     match plan.kind
-        RunKind.Latency(transport) => return run_latency(plan, transport)
-        RunKind.Throughput => pass
-    match plan.role
-        Role.Listen =>
-            match serve(@plan)
-                Ok(report) =>
-                    report.print()
-                    0
-                Err(e) => fail(e)
-        Role.Connect(host) =>
-            match send_to(@plan, host)
-                Ok(report) =>
-                    report.print()
-                    0
-                Err(e) => fail(e)
+        RunKind.Latency(transport) => run_latency(plan, transport)
+        RunKind.Throughput => run_throughput(plan)
 
 fn run_cmdline() -> i32
     match read_file(BOOT_CMDLINE)

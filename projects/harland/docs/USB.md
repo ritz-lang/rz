@@ -54,7 +54,7 @@ domain spawns no netd, and the kernel keeps the NIC". Apply it to USB:
   anyway. Writing the CPL-3 version first would buy a second copy that the
   #4870 boot never runs.
 - **The keyboard is the console.** If the driver process dies, nothing can be
-  typed to restart anything. netd's restart budget makes sense for a NIC. For
+  typed to restart anything. svcd restarting netd makes sense for a NIC. For
   the only input device on the machine it does not.
 
 ### Why not a driver inside a service (D9)

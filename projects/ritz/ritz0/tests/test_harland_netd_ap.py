@@ -72,10 +72,6 @@ def test_netd_is_spawned_held_granted_aimed_then_started_on_its_home():
     assert "FIRST_PARK_YIELDS" not in body
     _in_order(body, "deadline_after_us(NETD_FIRST_PARK_US)", "ring1_parked(pid)",
               "deadline_passed(", "sched_yield()")
-    body = _fn_body(_code(RING1), "net_netd_respawn")
-    _in_order(body, 'process_spawn_program_held("/bin/netd")', "ring1_grant_to(",
-              "netd_service_page(pid, @none)", "process_start_on(pid, ring1_home)")
-    assert "process_spawn_program(" not in body
     body = _fn_body(_code(RING1), "ring1_grant_to")
     assert "boot.cpu = ring1_home as u32" in body
     # A netd the kernel pinned to the home polls there; one that took the
@@ -103,13 +99,12 @@ def test_netd_is_spawned_held_granted_aimed_then_started_on_its_home():
 
 
 @pytest.mark.unit
-def test_the_busy_bsp_window_runs_before_the_restart_test_with_interrupts_off():
-    # The restart test spends netd's restart budget and leaves the boot with
-    # no netd, so the busy window comes first. The BSP spins with IF=0: no
+def test_the_busy_bsp_window_runs_after_the_handoff_with_interrupts_off():
+    # The BSP spins with IF=0: no
     # kick, no forwarded syscall and no BSP-aimed interrupt is served, so only
     # an echo path that never touches the BSP answers.
     tail = _fn_body(_code(MAIN), "kernel_tail")
-    _in_order(tail, "net_seat_handoff()", "net_busy_bsp_window(", "net_netd_restart_test(")
+    _in_order(tail, "net_seat_handoff()", "net_busy_bsp_window(", "run_init()")
     body = _fn_body(_code(RING1), "net_busy_bsp_window")
     _in_order(body, 'latency_open("netd-busy"', "disable_interrupts()", "deadline_passed(",
               "enable_interrupts()", 'latency_close("netd-busy"')

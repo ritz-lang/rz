@@ -434,50 +434,19 @@ SEAT_RELEASE = r"[net] DHCPRELEASE sent for 10.0.2.15\n"
 SEAT_NETD = r"[net] seat -> netd pid 2\n"
 NETD_CONFIGURED = r"[netd] configured 10.0.2.15\n"
 SEAT_OK = SEAT_RELEASE + SEAT_NETD + NETD_CONFIGURED
-# netd's death and restart (the \\harland\\netd-restart
-# run): pid 1 kills each netd after its lease; its exit resets the NIC
-# (driver_quiesce, status read back 0) and the kernel invalidates NetAddr;
-# each replacement brings the NIC back to a lease; the fourth death spends
-# the budget.
-RESTART_SPENT = r"[net] netd restart budget spent: NetAddr stays NoDev until reboot\n"
-RESTART_SETTLED = (
-    r"[net-restart] NetAddr still NoDev 2000 ms after the budget was spent\n"
-    r"[net-restart] /sys/net is an Errno after netd died\n"
-)
+def crlf(lines: str) -> str:
+    """printf-escaped serial lines as the shell session's console sends them."""
+    return lines.replace(r"\n", "\r\n")
 
 
 def nic_reset(pid: int, status: int = 0) -> str:
     return rf"[quiesce] pid {pid} status {status}\n"
 
 
-def netd_killed(pid: int) -> str:
-    return (
-        rf"[net-restart] killing netd pid {pid} after its lease\n"
-        + nic_reset(pid)
-        + rf"[net] netd pid {pid} died (status 137): NetAddr NoDev, its NIC reset and its attachments retired\n"
-        rf"[net-restart] NetAddr NoDev after netd pid {pid} died\n"
-    )
-
-
-def netd_restarted(n: int, pid: int) -> str:
-    ms = 250 << (n - 1)
-    return (
-        rf"[net] netd restart {n} of 3 in {ms} ms\n"
-        rf"[net] netd restart {n}: pid {pid}\n" + NETD_CONFIGURED
-    )
-
-
-RESTART_OK = (
-    netd_killed(2)
-    + netd_restarted(1, 3)
-    + netd_killed(3)
-    + netd_restarted(2, 4)
-    + netd_killed(4)
-    + netd_restarted(3, 5)
-    + netd_killed(5)
-    + RESTART_SPENT
-    + RESTART_SETTLED
-)
+# A shell boot's svcd starts a netd of its own (pid 4), which takes the NIC
+# from the kernel's (pid 2) once that one's death has reset it.
+NIC_TAKEN = r"[device] nic -> pid 4: a new owner, its reset checked\n"
+TAKEOVER_OK = nic_reset(2) + NIC_TAKEN + NETD_CONFIGURED
 
 
 def driver_parks(p: int) -> str:
@@ -495,7 +464,7 @@ KERNEL_NIC_UP = r"[virtio-net] Initialization complete!\n"
 # handoff and netd's lease, which seat_checks and the net session wait for.
 # (The fixtures' r"\n" is for the serial stub's printf %b; this one is sent
 # as is.)
-SHELL_OK = (RING1_PARKED + SEAT_OK).replace(r"\n", "\r\n")
+SHELL_OK = (RING1_PARKED + SEAT_OK + TAKEOVER_OK).replace(r"\n", "\r\n")
 # /sys/pci reports the ring NIC's bound driver as netd; indium's
 # sys_test prints the device with its vendor ID, which separates the two NIC
 # kinds.
@@ -527,7 +496,6 @@ VTD_OK = (
     + blk_waits()
     + SEAT_OK
     + NETD_AP_OK
-    + RESTART_OK
     + SYS_NETD_VIRTIO
     + SYS_NET_TEST
     + SUITE_PASSED
@@ -538,7 +506,7 @@ VTD_OK = (
 # in the virtio-net's place. The kernel probes it (no virtio-net probe: one
 # NIC a boot), grants BAR0 as one window, and netd's e1000e library brings
 # it up; MSI-X, the domain, the fault probe, DHCP, the TX burst, the seat
-# and the restarts are the virtio boot's lines. No first-DMA line: E1000eNic
+# are the virtio boot's lines. No first-DMA line: E1000eNic
 # keeps no record of its first frame.
 E1000E_PROBE = r"[e1000e] Probing 8086:10D3 at 0:4.0 for the ring-1 driver\n"
 E1000E_BAR0 = r"[e1000e] BAR0 0x81020000 granted as one window of 128 KiB; the MSI-X table stays the kernel's\n"
@@ -590,12 +558,11 @@ E1000E_OK = (
     + blk_waits()
     + SEAT_OK
     + NETD_AP_OK
-    + RESTART_OK
     + SYS_NETD_E1000E
     + SYS_NET_TEST
     + SUITE_PASSED
 )
-SHELL_E1000E_OK = (RING1_PARKED + E1000E_UP + SEAT_OK).replace(r"\n", "\r\n")
+SHELL_E1000E_OK = (RING1_PARKED + E1000E_UP + SEAT_OK + TAKEOVER_OK).replace(r"\n", "\r\n")
 
 # The e1000e-msi boots: the e1000e boots with nic-msi, on the
 # X99's APIC mode. The 82574L's one MSI message in place of its MSI-X
@@ -611,7 +578,7 @@ E1000E_MSI_OK = LAPIC_XAPIC + E1000E_OK.replace(E1000E_ON, E1000E_MSI_ON).replac
     NETD_AIMED, NETD_MSI_AIMED
 )
 SHELL_E1000E_MSI_OK = (
-    LAPIC_XAPIC + IR_ON + E1000E_MSI_ON + RING1_PARKED + E1000E_UP + SEAT_OK
+    LAPIC_XAPIC + IR_ON + E1000E_MSI_ON + RING1_PARKED + E1000E_UP + SEAT_OK + TAKEOVER_OK
 ).replace(r"\n", "\r\n")
 
 
@@ -1657,13 +1624,10 @@ SEAT_HANDOFF_BREAKS = [
         "netd logged no lease of its own",
     ),
     # netd's lease must come after the seat moved: before it, the kernel
-    # still owned TX (and without the restart run, whose replacements
-    # log leases of their own after it)
+    # still owned TX
     (
         "lease-before-handoff",
-        VTD_OK.replace(RESTART_OK, "").replace(
-            SEAT_OK, NETD_CONFIGURED + SEAT_RELEASE + SEAT_NETD
-        ),
+        VTD_OK.replace(SEAT_OK, NETD_CONFIGURED + SEAT_RELEASE + SEAT_NETD),
         "netd logged no lease of its own",
     ),
 ]
@@ -1702,120 +1666,14 @@ def test_an_untranslated_boot_spawns_no_netd(tree):
 
 
 @pytest.mark.integration
-def test_netd_restart_passes_on_the_translating_boot(tree):
-    r = _run(tree, PASSED, boots="vtd")
-    assert r.returncode == 0, r.stdout + r.stderr
-    vtd = r.stdout.split("===== msix boot (vtd) =====")[1]
-    assert "PASS: NetAddr answered NoDev after each of netd's 4 deaths" in vtd
-    for n, ms in ((1, 250), (2, 500), (3, 1000)):
-        assert (
-            f"PASS: netd restart {n} after {ms} ms reached configured again: the NIC came back"
-            in vtd
-        )
-    for pid in (2, 3, 4, 5):
-        assert (
-            f"PASS: netd pid {pid}'s death reset the NIC (status read back 0) before its restart"
-            in vtd
-        )
-    assert "PASS: the restart budget was spent and NetAddr stayed NoDev" in vtd
-
-
-# test_netd_restart_check_fails: (row id, vtd, want).
-NETD_RESTART_BREAKS = [
-    ("no-kills", VTD_OK.replace(RESTART_OK, ""), "pid 1 killed netd 0 times"),
-    (
-        "no-nodev",
-        VTD_OK.replace(r"[net-restart] NetAddr NoDev after netd pid 4 died\n", ""),
-        "NetAddr answered NoDev after 3 of netd's 4 deaths",
-    ),
-    # D9: each death resets the NIC before the restart
-    (
-        "no-reset",
-        VTD_OK.replace(nic_reset(3), ""),
-        "netd pid 3's death (kill 2) did not quiesce the NIC",
-    ),
-    (
-        "reset-not-zero",
-        VTD_OK.replace(nic_reset(3), nic_reset(3, 2)),
-        "netd pid 3's NIC reset did not read back 0",
-    ),
-    (
-        "reset-after-restart",
-        VTD_OK.replace(
-            netd_killed(3) + netd_restarted(2, 4),
-            netd_killed(3).replace(nic_reset(3), "")
-            + netd_restarted(2, 4)
-            + nic_reset(3),
-        ),
-        "netd pid 3's NIC reset came after its restart line",
-    ),
-    # A replacement that never got a lease
-    (
-        "no-lease",
-        VTD_OK.replace(
-            netd_restarted(2, 4), netd_restarted(2, 4).replace(NETD_CONFIGURED, "")
-        ),
-        "netd restart 2 did not reach configured",
-    ),
-    # Restart 1 killed between its publish and its lease line
-    (
-        "lease-after-kill",
-        VTD_OK.replace(
-            netd_restarted(1, 3) + netd_killed(3),
-            netd_restarted(1, 3).replace(NETD_CONFIGURED, "")
-            + netd_killed(3)
-            + NETD_CONFIGURED,
-        ),
-        "netd restart 1 did not reach configured ([netd] configured A) before it was killed",
-    ),
-    # The second restart came after the wrong backoff
-    (
-        "wrong-backoff",
-        VTD_OK.replace("restart 2 of 3 in 500 ms", "restart 2 of 3 in 250 ms"),
-        'no "[net] netd restart 2 of 3 in 500 ms"',
-    ),
-    (
-        "no-budget-log",
-        VTD_OK.replace(RESTART_SPENT, ""),
-        "the kernel did not log the spent restart budget",
-    ),
-    ("no-settle", VTD_OK.replace(RESTART_SETTLED, ""), "NetAddr did not stay NoDev"),
-    (
-        "test-fail",
-        VTD_OK.replace(
-            RESTART_SETTLED,
-            r"[net-restart] FAIL: netd pid 6 never reached configured\n",
-        ),
-        "[net-restart] FAIL",
-    ),
-]
-
-
-@pytest.mark.integration
-def test_netd_restart_check_fails(tmp_path):
-    def check(work, vtd, want):
-        tree = _make_tree(work)
-        r = _run(tree, PASSED, env_extra={"FAKE_SERIAL_VTD": vtd}, boots="vtd")
-        assert r.returncode == 1, r.stdout + r.stderr
-        assert want in r.stdout
-
-    assert_rows(check, _isolated(tmp_path, NETD_RESTART_BREAKS))
-
-
-@pytest.mark.integration
-def test_an_untranslated_boot_runs_no_netd_restart(tree):
-    r = _run(tree, PASSED + netd_killed(2))
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert (
-        "FAIL: the pc machine ran the netd restart test: an untranslated boot has no netd"
-        in r.stdout
+def test_an_untranslated_boot_loses_no_netd(tree):
+    r = _run(
+        tree,
+        PASSED
+        + r"[net] netd pid 2 died (status 137): NetAddr NoDev, its NIC reset and its attachments retired\n",
     )
-
-
-@pytest.mark.unit
-def test_the_esp_asks_for_the_netd_restart_test():
-    text = (REPO / MSIX_SCRIPT).read_text()
-    assert ': > "$WORK/esp/harland/netd-restart"' in text
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "FAIL: a netd died on the pc machine: an untranslated boot has none" in r.stdout
 
 
 @pytest.mark.unit
@@ -1954,6 +1812,31 @@ VTD_SHELL_BREAKS = [
         "FAIL: the kernel did not hand the frame seat to /bin/netd",
     ),
     ("no-netd-lease", {"FAKE_SHELL_BANNER": ""}, "FAIL: netd logged no lease"),
+    # svcd's netd takes a NIC whose reset read back, and brings it up
+    (
+        "no-reset",
+        {"FAKE_SHELL_BANNER": SHELL_OK.replace(crlf(nic_reset(2)), "")},
+        "FAIL: the kernel's netd (pid 2) left without quiescing the NIC",
+    ),
+    (
+        "reset-not-zero",
+        {"FAKE_SHELL_BANNER": SHELL_OK.replace(crlf(nic_reset(2)), crlf(nic_reset(2, 2)))},
+        "FAIL: the kernel's netd's NIC reset did not read back 0",
+    ),
+    (
+        "taken-before-the-reset",
+        {
+            "FAKE_SHELL_BANNER": SHELL_OK.replace(
+                crlf(nic_reset(2) + NIC_TAKEN), crlf(NIC_TAKEN + nic_reset(2))
+            )
+        },
+        "FAIL: svcd's netd was not given the NIC after its reset was checked",
+    ),
+    (
+        "no-lease-after-the-takeover",
+        {"FAKE_SHELL_BANNER": SHELL_OK.replace(crlf(TAKEOVER_OK), crlf(nic_reset(2) + NIC_TAKEN))},
+        "FAIL: svcd's netd logged no lease on the NIC it took",
+    ),
 ]
 
 
@@ -2026,7 +1909,6 @@ def test_e1000e_boot_passes(tree):
         "PASS: the NIC's DMA to unmapped IOVA 0x1000006000 faulted with its source ID",
         "PASS: netd's e1000e library brought the NIC up",
         "PASS: netd parked 24 times in DrvIrqWait",
-        "PASS: the restart budget was spent and NetAddr stayed NoDev",
     ):
         assert want in e1k, want
     # virtio-net's own lines are not asked of an e1000e
@@ -2083,11 +1965,6 @@ E1000E_DROPS = [
     ),
     ("no-lease", DHCP_OK, "FAIL: DHCP got no lease over the e1000e NIC"),
     ("no-fault-probe", NIC_FAULT, "FAIL: no fault record with the NIC's source ID"),
-    (
-        "no-reset-before-restart",
-        nic_reset(3),
-        "FAIL: netd pid 3's death (kill 2) did not quiesce the NIC",
-    ),
 ]
 
 
@@ -2205,7 +2082,6 @@ def test_e1000e_msi_boot_passes(tree):
         # The one MSI message follows netd to its AP.
         "PASS: the NIC's MSI is aimed at netd's cpu 3",
         "PASS: netd on cpu 3 answered 10/10 echoes while the BSP spun with interrupts off",
-        "PASS: the restart budget was spent and NetAddr stayed NoDev",
     ):
         assert want in msi, want
     assert "FAIL" not in msi and "e1000e is in MSI-X mode" not in msi

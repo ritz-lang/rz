@@ -5,7 +5,15 @@
 # (docs/RING2_NET.md "Ring-3 app exchange"). A command-line client wants a
 # connect, a read and a write that return when they are done, so this module
 # owns the process's one exchange and does that waiting, each wait bounded by
-# the caller's deadline. Harland only: parking is a Harland system call.
+# the caller's deadline. A client that drives its streams itself uses the
+# same exchange (g_exchange) with wake_netd and park_exchange. Harland only:
+# parking is a Harland system call.
+#
+# netd can crash, and svcd then starts another. The kernel posts that once
+# on the exchange, and unmaps the dead netd's rings a second later. So the
+# park that hears it retires the exchange: every later call on its streams
+# is Err(ServiceGone) and reads no ring. The client drops those streams and
+# calls reconnect.
 
 import ritzlib.net_addr { SocketAddr }
 import ritzlib.option { Option }
@@ -36,7 +44,7 @@ const SERVICE_POLLS: i64 = 12000
 
 # Lay the process's exchange over the attached region. The session (and so
 # the region) must outlive every stream opened on it.
-pub fn net_init(session: @Session)
+fn net_init(session: @Session)
     g_net_session = *session
     g_exchange.init(app_req_ring(session.region), app_ev_ring(session.region))
     g_held = true
@@ -102,27 +110,35 @@ fn park_slice(deadline: Option<i64>) -> Option<u64>
         Some(PARK_MS as u64)
 
 # Wake netd for the requests published so far.
-fn wake()
-    g_net_session.wake(g_exchange.take_published())
+pub fn wake_netd()
+    if g_held
+        g_net_session.wake(g_exchange.take_published())
 
-# Wake netd, then park until it answers, the exchange is retired, or
-# `deadline` passes. Err(TimedOut) when the deadline has passed.
-# Err(ServiceGone) when netd's exit retired the exchange, which is then
-# detached: the next net_attach attaches afresh.
-fn wait_for_event(deadline: Option<i64>) -> Result<(), NetError>
-    wake()
-    wait_notice(deadline, false)
+# What a park on the process's exchange waits for.
+pub enum ParkFor
+    Events                           # an event or a reply from netd
+    RingSpace                        # those, or room in a full request ring
+    EventsOrStdin                    # those of Events, or input on fd 0
 
-# Park until the request ring drains, the exchange is retired, or `deadline`
-# passes.
-fn wait_for_writer(deadline: Option<i64>) -> Result<(), NetError>
-    wait_notice(deadline, true)
+# Hear of a netd that exited since the last park, without waiting: Err as
+# park_exchange. A call that starts work after its caller was busy elsewhere
+# (a prompt, another file) makes this first, because the dead netd's rings
+# may be unmapped by now.
+pub fn check_service() -> Result<(), NetError>
+    park_exchange(0, ParkFor.Events)
 
-fn wait_notice(deadline: Option<i64>, writer: bool) -> Result<(), NetError>
-    let ms: u64 = match park_slice(deadline)
-        Some(slice) => slice
-        None => return Err(NetError.TimedOut)
-    let notice: ParkNotice = if writer then g_net_session.park_writer(ms) else g_net_session.park(ms)
+# Park until what `what` names, or `ms` pass. Ok says only that the caller
+# may look again. Err(ServiceGone) when netd is gone: the exchange is
+# retired and let go of, so the caller drops its streams, then reconnects.
+# A client with no attachment gets the same, without parking. The inbox
+# records a park collects are dropped: this is for processes that serve none.
+pub fn park_exchange(ms: u64, what: ParkFor) -> Result<(), NetError>
+    if not g_held
+        return Err(NetError.ServiceGone)
+    let notice: ParkNotice = match what
+        Events => g_net_session.park(ms)
+        RingSpace => g_net_session.park_writer(ms)
+        EventsOrStdin => g_net_session.park_or_stdin(ms)
     match notice
         ParkNotice.ServiceGone =>
             detach()
@@ -130,16 +146,40 @@ fn wait_notice(deadline: Option<i64>, writer: bool) -> Result<(), NetError>
         ParkNotice.Inbox(_) => Ok(())
         ParkNotice.Woke => Ok(())
 
+# Wake netd, then park until it answers, the exchange is retired, or
+# `deadline` passes. Err(TimedOut) when the deadline has passed.
+# Err(ServiceGone) when netd's exit retired the exchange, which is then
+# detached: the next net_attach attaches afresh.
+fn wait_for_event(deadline: Option<i64>) -> Result<(), NetError>
+    wake_netd()
+    park_until(deadline, ParkFor.Events)
+
+# Park until the request ring drains, the exchange is retired, or `deadline`
+# passes.
+fn wait_for_writer(deadline: Option<i64>) -> Result<(), NetError>
+    park_until(deadline, ParkFor.RingSpace)
+
+fn park_until(deadline: Option<i64>, what: ParkFor) -> Result<(), NetError>
+    match park_slice(deadline)
+        Some(ms) => park_exchange(ms, what)
+        None => Err(NetError.TimedOut)
+
 # A TCP stream on the process's exchange whose read and write wait for netd.
 pub struct BlockingTcp
     stream: TcpStream
     timeout_ms: Option<i64>          # the bound on each read and write; None waits
+
+# The stream's own drop publishes a close, so netd's exit is heard first.
+impl Drop for BlockingTcp
+    fn drop(self: @&BlockingTcp)
+        let _ = check_service()
 
 impl BlockingTcp
     # A stream to `addr` once the handshake completes, or Err(TimedOut) when
     # it has not within `timeout_ms`. Every later read and write is bounded by
     # the same timeout. net_init must have run.
     pub fn connect(addr: SocketAddr, timeout_ms: Option<i64>) -> Result<BlockingTcp, NetError>
+        check_service()?
         let deadline: Option<i64> = deadline_after(timeout_ms)
         loop
             match TcpStream.connect(@&g_exchange, addr)
@@ -161,6 +201,8 @@ impl BlockingTcp
     pub fn read(self: @&BlockingTcp, buf: [u8]) -> Result<i64, NetError>
         if buf.len == 0
             return Ok(0)
+        # Gone or not, the bytes the stream already holds are read first.
+        let _ = check_service()
         let deadline: Option<i64> = deadline_after(self.timeout_ms)
         loop
             match self.stream.read(buf)
@@ -174,12 +216,13 @@ impl BlockingTcp
     # Queue every byte of `data`, waiting while the request ring is full.
     # Err(TimedOut) when the ring has not drained within the timeout.
     pub fn write_all(self: @&BlockingTcp, data: [u8]) -> Result<(), NetError>
+        check_service()?
         var sent: i64 = 0
         let deadline: Option<i64> = deadline_after(self.timeout_ms)
         while sent < data.len
             let n: i64 = self.stream.write_all(data[sent..data.len])?
             sent += n
-            wake()
+            wake_netd()
             if n == 0
                 wait_for_writer(deadline)?
         Ok(())
