@@ -191,6 +191,31 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
           the terminal's entry. This machine has no Venus, so the sample
           itself fails after the grant.
 
+`elevate` boots to the first prompt (READY to JOB) and then, with
+/bin/elevate-probe (prism's src/elevate_probe.ritz) as the program elevated:
+
+  PLAIN   a command typed at the shell holds no POWER, and the kernel
+          refuses its poweroff EPERM.
+  PROMPT  `sudo --power -- elevate-probe holds`: prism-prompt is on
+          prismd's secure layer over a dimmed screen, and Ctrl+Alt+Del
+          raises it.
+  WRONG   a command typed there is a wrong password: nothing is granted.
+  GRANT   the login's password grants it: the command holds POWER.
+  NOPASS  the program that command starts does not.
+  REVOKE  the grant is revoked when the command exits.
+  NOLEAK  what was typed at the prompt never reached the terminal.
+  EXPIRE  `sudo --power --for N`: POWER is taken from the running command
+          when its lease runs out.
+  REFUSE  a request for a DISPLAY is refused `not-allowed`, and one for a
+          kind the seat cannot grant `scope-unsupported`, with no prompt.
+  COVER   an app that raises the prompt and then opens the newest surface,
+          over the whole screen, stays under the scrim and the prompt, and
+          gets none of the keys typed; Ctrl+Alt+Del twice cancels its
+          request, and then the same surface fills the screen and gets the
+          next key.
+  LOG     the account's own elevation log holds these events.
+  POWEROFF `sudo --power -- elevate-probe poweroff` ends the machine.
+
 `vkcube-gpu` boots the split session on the Venus machine, its screen read
 over VNC (`--vnc`: a GL display's screendump has no surface), logs in
 without the timed legs `watch` proves, and then:
@@ -215,8 +240,8 @@ phase, named as its failure would name it.
 
 `prism_m1.py selftest` exercises the ready-line parser, the PPM
 readback/decoder, the text and colour assertions, the second-client verdict,
-the launch and connection parsers, the lock and unlock parsers and the key
-encoder without a guest; test_prism_boot.sh runs it before the
+the launch and connection parsers, the lock and unlock parsers, the
+elevation log's and the key encoder without a guest; test_prism_boot.sh runs it before the
 live boot.
 
 Exit: 0 pass (watch or selftest); 1 a phase failed or QEMU exited; 3 a
@@ -1233,6 +1258,103 @@ def leaked(lines: list[str]) -> bool:
     return any(LEAK_TEXT in line for line in lines)
 
 
+# The elevation gate. One line of the seat's audit log on the console
+# (prism's broker/audit.ritz); a request that did not parse names no kind.
+_ELEVATION = re.compile(
+    r"prism-session: elevation: t=\d+ event=(\w+)(?: outcome=([\w-]+))? "
+    r"app=(\S+) pid=(\d+) uid=\d+ session=\d+(?: kind=([\w-]+))?")
+_ELEVATION_PROMPT = re.compile(r"prism-session: elevation prompt pid (\d+) for job (\d+)")
+LOG_LOST = "prism-session: the elevation log took no line"
+PROMPT_RAISED = "prismd: Secure Attention: the prompt is raised"
+SECURE_ATTENTION = "ctrl-alt-delete"
+PROBE_APP = "elevate-probe"
+HOLDS_COMMAND = "elevate-probe holds"
+POWEROFF_COMMAND = "elevate-probe poweroff"
+POWEROFF_REFUSED = "elevate-probe: poweroff refused: EPERM"
+HOLDS_POWER = "elevate-probe: this program holds POWER"
+HOLDS_NONE = "elevate-probe: this program holds no POWER"
+CHILD_HOLDS = "elevate-probe: the program it started holds POWER"
+CHILD_NONE = "elevate-probe: the program it started holds no POWER"
+LEASE_S = 4
+LEASE_COMMAND = f"sudo --power --for {LEASE_S} -- elevate-probe lease"
+LEASE_RUNNING = "elevate-probe: the lease is running"
+LEASE_ENDED = "elevate-probe: the lease ended and took POWER back"
+DISPLAY_COMMAND = "elevate-probe display"
+DISPLAY_REFUSED = "elevate-probe: DISPLAY not-allowed"
+CLOCK_COMMAND = "sudo --clock -- elevate-probe holds"
+CLOCK_REFUSED = "sudo: refused: scope-unsupported"
+COVER_UP = "elevate-probe: its surface is up"
+COVER_KEY_EARLY = "elevate-probe: a key arrived while the prompt was up"
+COVER_KEY_LATE = "elevate-probe: a key arrived after the answer"
+COVER_CANCELLED = "elevate-probe: answered cancelled"
+COVER_RGB = (255, 0, 255)
+COVER_TOLERANCE = 6
+# The prompt over the cover is at least this many pixels.
+PROMPT_MIN_AREA = 40_000
+# The most of the screen the prompt and its frame may take.
+PROMPT_MAX_SHARE = 0.5
+THEME_SRC = ROOT / "projects" / "prism" / "src" / "prismd" / "theme.ritz"
+ELEVATION_LOG_COMMAND = "clear; cat $HOME/.local/state/prism/elevation.log"
+
+
+@dataclass(frozen=True)
+class Elevation:
+    """One event of the elevation audit log."""
+
+    event: str
+    outcome: str | None
+    app: str
+    pid: int
+    kind: str | None
+
+
+def elevations(text: str) -> list[Elevation]:
+    """The audit log's events in `text`, in order."""
+    return [Elevation(m.group(1), m.group(2), m.group(3), int(m.group(4)), m.group(5))
+            for m in _ELEVATION.finditer(text)]
+
+
+def elevated(text: str, event: str, outcome: str | None = None) -> Elevation | None:
+    """The first `event` in `text` with `outcome`."""
+    return next((e for e in elevations(text) if (e.event, e.outcome) == (event, outcome)), None)
+
+
+def elevation_prompt(text: str) -> int | None:
+    """The connection the elevation prompt that `text` shows starting has on
+    the secure layer; None until both lines are logged."""
+    if _ELEVATION_PROMPT.search(text) is None:
+        return None
+    secure = _SECURE_LAYER.search(text)
+    return int(secure.group(1)) if secure else None
+
+
+def scrim_percent(src: Path = THEME_SRC) -> int:
+    """prismd's default scrim, from its theme."""
+    m = re.search(r"DEFAULT_SCRIM_PERCENT: u8 = (\d+)", src.read_text())
+    if m is None:
+        raise ValueError(f"{src} names no DEFAULT_SCRIM_PERCENT")
+    return int(m.group(1))
+
+
+def under_scrim(rgb: Rgb) -> Rgb:
+    """`rgb` with prismd's black scrim over it."""
+    keep = 100 - scrim_percent()
+    return tuple(round(c * keep / 100) for c in rgb)
+
+
+def cover_verdict(frame: "Frame") -> tuple[bool, str]:
+    """Whether the attacking client's cover is wholly under the scrim and
+    under the prompt: none of it at its own colour, and what it leaves
+    uncovered is a prompt's size."""
+    total = frame.width * frame.height
+    bare = colour_count(frame.rgb, COVER_RGB, COVER_TOLERANCE)
+    dimmed = colour_count(frame.rgb, under_scrim(COVER_RGB), COVER_TOLERANCE)
+    prompt = total - bare - dimmed
+    line = f"{bare} pixels bare, {dimmed} under the scrim, {prompt} of the prompt"
+    ok = bare == 0 and PROMPT_MIN_AREA <= prompt <= total * PROMPT_MAX_SHARE
+    return ok, line
+
+
 # Typing for commands the high-level key strings do not spell out: the
 # colour probe is a printf format, so it needs quotes and a backslash.
 _TEXT_KEYS = {
@@ -1736,6 +1858,41 @@ def selftest() -> int:
         got = gpu_verdict(text, granted)
         if (got[0] if got else None) != want:
             print(f"FAIL: selftest gpu verdict granted={granted} {text!r}: got {got}, want {want}")
+            return EXIT_FAIL
+    who = "app=prismterm pid=41 uid=1000 session=9"
+    asked = f'prism-session: elevation: t=5 event=request {who} kind=power scope="" rights=0x4\n'
+    ended = f'prism-session: elevation: t=9 event=revoke outcome=holder-exited {who} kind=power scope=""\n'
+    garbled = f'prism-session: elevation: t=9 event=refuse outcome=not-allowed {who} malformed="no kind"\n'
+    if elevations(asked + ended + garbled) != [
+        Elevation("request", None, "prismterm", 41, "power"),
+        Elevation("revoke", "holder-exited", "prismterm", 41, "power"),
+        Elevation("refuse", "not-allowed", "prismterm", 41, None),
+    ]:
+        print(f"FAIL: selftest elevations {elevations(asked + ended + garbled)}")
+        return EXIT_FAIL
+    if elevated(asked + ended, "revoke") or not elevated(asked + ended, "revoke", "holder-exited"):
+        print("FAIL: selftest elevated matched an event without its outcome")
+        return EXIT_FAIL
+    raised = "prism-session: elevation prompt pid 50 for job 9\n"
+    layered = "prismd: connection 7 is on the secure layer\n"
+    if (elevation_prompt(raised + layered), elevation_prompt(raised), elevation_prompt(layered)) \
+            != (7, None, None):
+        print("FAIL: selftest elevation prompt")
+        return EXIT_FAIL
+    cover_cases = [
+        (under_scrim(COVER_RGB), 200, True),        # dimmed, around the prompt
+        (COVER_RGB, 200, False),                    # above the scrim
+        (under_scrim(COVER_RGB), 0, False),         # above the prompt
+        ((9, 9, 9), 0, False),                      # no cover on the screen
+    ]
+    for colour, side, want in cover_cases:
+        rgb = _blank_rgb(600, 400, colour)
+        for y in range(side):
+            at = y * 600 * 3
+            rgb[at:at + (side + 50) * 3] = bytes((20, 30, 40)) * (side + 50)
+        got = cover_verdict(Frame(600, 400, bytes(rgb)))
+        if got[0] != want:
+            print(f"FAIL: selftest cover {colour} with a {side}-pixel prompt: {got}, want {want}")
             return EXIT_FAIL
     pane_cases = [
         ("prismterm: relayed gpu 57\nsession: granted the GPU to pid 57 for pid 41\n", True),
@@ -2775,6 +2932,223 @@ def gpu(args: argparse.Namespace) -> int:
         print("PASS: a session app with no GPU asked the session for it and submitted; "
               "one whose entry lacks gpu was refused by name; a program in the terminal "
               "got it through prismterm")
+        return 0
+    except (OSError, ConnectionError) as e:
+        print(f"FAIL: QMP: {e}")
+        return EXIT_FAIL
+    finally:
+        state.timeline.enter("stop")
+        qemu.kill()
+        qemu.wait()
+        print(state.timeline.report(state.shots))
+
+
+def _run(state: Watch, qmp: fbcon_screen.Qmp, command: str, *wants: str) -> Screen | None:
+    """Type `command` at a cleared screen and wait for every line of `wants`
+    and the next prompt."""
+    state.send(qmp, type_keys(f"clear; {command}") + " ret")
+    return state.wait_screen(
+        qmp, f"`{command}` to print {' and '.join(wants)}",
+        lambda s: all(s.has(w) for w in wants) and s.prompt_ready(),
+    )
+
+
+def _wait_elevation(state: Watch, qmp: fbcon_screen.Qmp, since: int, event: str,
+                    outcome: str | None = None) -> Elevation | None:
+    named = f"{event} ({outcome})" if outcome else event
+    return state.wait(qmp, f"the elevation log to show {named}",
+                      lambda _q: elevated(_serial_since(state, since), event, outcome))
+
+
+def _raise_prompt(state: Watch, qmp: fbcon_screen.Qmp, since: int) -> int | None:
+    """Wait for the elevation prompt started after `since`, strike the
+    Secure Attention chord at it, and leave it armed: its connection."""
+    conn = state.wait(qmp, "the elevation prompt on prismd's secure layer",
+                      lambda _q: elevation_prompt(_serial_since(state, since)))
+    if conn is None:
+        return None
+    state.send(qmp, SECURE_ATTENTION)
+    if not _wait_line(state, qmp, PROMPT_RAISED, since):
+        return None
+    time.sleep(LOCK_ARM_S)
+    return conn
+
+
+def _elevate_plain(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    if _run(state, qmp, HOLDS_COMMAND, HOLDS_NONE, CHILD_NONE) is None:
+        return False
+    if _run(state, qmp, POWEROFF_COMMAND, POWEROFF_REFUSED) is None:
+        return False
+    print("PLAIN a command at the shell holds no POWER, and its poweroff is EPERM")
+    return True
+
+
+def _elevate_once(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """PROMPT, WRONG, GRANT, NOPASS, REVOKE and NOLEAK."""
+    since = len(_serial(state.serial_path))
+    state.send(qmp, type_keys(f"clear; sudo --power -- {HOLDS_COMMAND}") + " ret")
+    conn = _raise_prompt(state, qmp, since)
+    if conn is None:
+        return False
+    asked = elevated(_serial_since(state, since), "request")
+    if asked is None or (asked.app, asked.kind) != ("prismterm", "power"):
+        print(f"FAIL: the request in the elevation log is {asked}")
+        return False
+    print(f"PROMPT sudo's request put prism-prompt on the secure layer, connection {conn}, "
+          "and Ctrl+Alt+Del raised it")
+
+    state.send(qmp, type_keys(LEAK_COMMAND) + " ret")
+    job = session_jobs(_serial(state.serial_path))[0]
+    if state.wait(qmp, f"authd to reject the password for job {job}",
+                  lambda _q: unlock_log(_serial(state.serial_path), job, since).verdicts or None) != ("rejected",):
+        print("FAIL: authd did not reject the wrong password")
+        return False
+    if elevated(_serial_since(state, since), "grant") is not None:
+        print("FAIL: a wrong password was granted")
+        return False
+    print("WRONG a wrong password at the prompt granted nothing")
+
+    time.sleep(LOCK_ARM_S)
+    state.send(qmp, prism_session.PASSWORD)
+    granted = _wait_elevation(state, qmp, since, "grant")
+    if granted is None:
+        return False
+    screen = state.wait_screen(
+        qmp, "the elevated command to say what it holds",
+        lambda s: (s.has(HOLDS_POWER) or s.has(HOLDS_NONE)) and (s.has(CHILD_HOLDS) or s.has(CHILD_NONE))
+        and s.prompt_ready())
+    if screen is None:
+        return False
+    if not screen.has(HOLDS_POWER):
+        print("FAIL: the command sudo ran does not hold the POWER granted")
+        return False
+    print(f"GRANT the login's password granted power to sudo, pid {granted.pid}, and its command holds it")
+    if screen.has(CHILD_HOLDS):
+        print("FAIL: the program the elevated command started holds POWER too")
+        return False
+    print("NOPASS the program the elevated command started holds no POWER")
+    if _wait_elevation(state, qmp, since, "revoke", "holder-exited") is None:
+        return False
+    print("REVOKE the grant was revoked when the command exited")
+    if leaked(screen.lines):
+        print(f"FAIL: `{LEAK_COMMAND}`, typed at the prompt, reached the terminal")
+        return False
+    print("NOLEAK no key typed at the prompt reached the terminal")
+    return True
+
+
+def _elevate_lease(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    since = len(_serial(state.serial_path))
+    state.send(qmp, type_keys(f"clear; {LEASE_COMMAND}") + " ret")
+    if _raise_prompt(state, qmp, since) is None:
+        return False
+    state.send(qmp, prism_session.PASSWORD)
+    if state.wait_screen(qmp, "the leased command to lose POWER",
+                         lambda s: s.has(LEASE_RUNNING) and s.has(LEASE_ENDED) and s.prompt_ready()) is None:
+        return False
+    if _wait_elevation(state, qmp, since, "expire") is None:
+        return False
+    print(f"EXPIRE a {LEASE_S} s lease ended under the running command, and its POWER went with it")
+    return True
+
+
+def _elevate_refused(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    since = len(_serial(state.serial_path))
+    if _run(state, qmp, DISPLAY_COMMAND, DISPLAY_REFUSED) is None:
+        return False
+    if _run(state, qmp, CLOCK_COMMAND, CLOCK_REFUSED) is None:
+        return False
+    if _ELEVATION_PROMPT.search(_serial_since(state, since)):
+        print("FAIL: a refused request raised the prompt")
+        return False
+    print("REFUSE a DISPLAY is not-allowed and an ungrantable kind scope-unsupported, and neither prompted")
+    return True
+
+
+def _elevate_cover(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """COVER: the probe attacks the prompt it raised."""
+    since = len(_serial(state.serial_path))
+    state.send(qmp, type_keys(launch_line(PROBE_APP)) + " ret")
+    if _raise_prompt(state, qmp, since) is None:
+        return False
+    if not _wait_line(state, qmp, COVER_UP, since):
+        return False
+    state.send(qmp, type_keys(LEAK_COMMAND))
+    time.sleep(LOCK_ARM_S)
+    frame = state.shot(qmp)
+    if frame is None:
+        print("FAIL: no screendump of the attacked prompt")
+        return False
+    ok, line = cover_verdict(frame)
+    if not ok:
+        print(f"FAIL: the client's cover is not under the scrim and the prompt: {line}")
+        return False
+    # Typing at the prompt since the chord raised it does not disarm it: the
+    # next chord cancels, whatever was struck between.
+    state.send(qmp, SECURE_ATTENTION)
+    if not _wait_line(state, qmp, COVER_CANCELLED, since):
+        return False
+    if COVER_KEY_EARLY in _serial_since(state, since):
+        print("FAIL: a key typed at the prompt reached the client covering it")
+        return False
+    whole = state.wait_frame(
+        qmp, "the same surface to fill the screen once the prompt is gone",
+        lambda f: area_is(colour_count(f.rgb, COVER_RGB, COVER_TOLERANCE), f.width * f.height))
+    if whole is None:
+        return False
+    state.send(qmp, "x")
+    if not _wait_line(state, qmp, COVER_KEY_LATE, since):
+        return False
+    print(f"COVER the newest surface over the whole screen stayed under the scrim and the prompt ({line}) "
+          "and got no key; with the prompt cancelled it filled the screen and got the next one")
+    return state.wait_screen(qmp, "the terminal once the client is gone", lambda s: s.prompt_ready()) is not None
+
+
+def _elevate_log(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    if LOG_LOST in _serial(state.serial_path):
+        print("FAIL: a line did not reach the account's elevation log")
+        return False
+    wants = ("event=grant", "event=expire", "event=cancel")
+    state.send(qmp, type_keys(ELEVATION_LOG_COMMAND) + " ret")
+    if state.wait_screen(qmp, "the account's elevation log on the screen",
+                         lambda s: all(any(w in line for line in s.lines) for w in wants)
+                         and s.prompt_ready()) is None:
+        return False
+    print("LOG the account's elevation log holds the grant, the expiry and the cancel")
+    return True
+
+
+def _elevate_poweroff(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    since = len(_serial(state.serial_path))
+    state.send(qmp, type_keys(f"clear; sudo --power -- {POWEROFF_COMMAND}") + " ret")
+    if _raise_prompt(state, qmp, since) is None:
+        return False
+    state.send(qmp, prism_session.PASSWORD)
+    try:
+        status = state.qemu.wait(timeout=max(state.deadline - time.monotonic(), 1))
+    except subprocess.TimeoutExpired:
+        print("FAIL: the elevated command did not power the machine off")
+        return False
+    if status != 0 or elevated(_serial_since(state, since), "grant") is None:
+        print(f"FAIL: QEMU ended with {status}, not a poweroff the user granted")
+        return False
+    print("POWEROFF the kernel took the granted POWER: the elevated command powered the machine off")
+    return True
+
+
+def elevate(args: argparse.Namespace) -> int:
+    state = _start(args)
+    if state is None:
+        return EXIT_SETUP
+    qemu = state.qemu
+    try:
+        qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
+        for leg in (_to_prompt, _elevate_plain, _elevate_once, _elevate_lease, _elevate_refused,
+                    _elevate_cover, _elevate_log, _elevate_poweroff):
+            if not leg(state, qmp):
+                return EXIT_FAIL
+        print("PASS: sudo in the terminal ran a command with a capability the user granted at the "
+              "trusted prompt, and the grant ended with the command or its lease")
         return 0
     except (OSError, ConnectionError) as e:
         print(f"FAIL: QMP: {e}")
@@ -4120,6 +4494,8 @@ def main(argv: list[str]) -> int:
     _live_args(w)
     g = sub.add_parser("gpu", help="boot QEMU to a prompt and ask for the GPU from two apps")
     _live_args(g)
+    el = sub.add_parser("elevate", help="boot QEMU to a prompt and elevate commands with sudo")
+    _live_args(el)
     lc = sub.add_parser("launch", help="boot QEMU to a prompt and launch calc from prism-wm's launcher")
     _live_args(lc)
     ed = sub.add_parser("edit", help="boot QEMU to a prompt, prism-open a file in buddhafinger's window, copy and paste")
@@ -4138,6 +4514,8 @@ def main(argv: list[str]) -> int:
         ap.error(f"{args.cmd} needs -- QEMU ARGV")
     if args.cmd == "gpu":
         return gpu(args)
+    if args.cmd == "elevate":
+        return elevate(args)
     if args.cmd == "launch":
         return launch(args)
     if args.cmd == "edit":

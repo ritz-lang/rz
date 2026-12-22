@@ -129,6 +129,16 @@
 # prismterm, and the session grants the program in the pane the GPU under
 # the terminal's entry (GPUPANE); without Venus the sample then fails.
 #
+# The elevate stage boots the split session with /bin/elevate-probe in its
+# app registry and runs commands under `sudo` (prism_m1.py elevate): the
+# request raises prism-prompt on prismd's secure layer, Ctrl+Alt+Del raises
+# it again, the login's password grants the command POWER, the program that
+# command starts has none, and the grant is revoked when the command exits
+# or its lease runs out. A wrong password grants nothing, no key typed at
+# the prompt reaches the terminal, a DISPLAY is refused, and a client that
+# opens a surface over the whole screen stays under the scrim. The last
+# elevated command powers the machine off.
+#
 # Usage: tools/test_prism_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N  seconds each boot may take on KVM (default 120;
@@ -153,6 +163,8 @@
 #                        the weather app with the guest's rz), split (`-- mode=
 #                        prism-v2`), gpu (the split session on the
 #                        virtio-gpu machine: an app asks for the GPU),
+#                        elevate (the split session: `sudo` in the terminal
+#                        through the trusted prompt, granted, run, revoked),
 #                        launch (the split session: Alt+` and `calc` in
 #                        prism-wm's launcher start calc floating, framed
 #                        under its title strip, the two centred at its
@@ -247,7 +259,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # the gate runs them as several steps its boot pool overlaps. The pool is
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven split gpu launch edit music prismd home home-rebuild"
+ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven split gpu elevate launch edit music prismd home home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan vkcube-gpu vkcube-window"
@@ -300,6 +312,7 @@ for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/deckard.elf" "$INITRAMFS_BIN/grab.elf" \
          "$INITRAMFS_BIN/prismterm.elf" "$INITRAMFS_BIN/prism-session.elf" \
          "$INITRAMFS_BIN/prism-greeter.elf" "$INITRAMFS_BIN/gpu-probe.elf" \
+         "$INITRAMFS_BIN/elevate-probe.elf" "$INITRAMFS_BIN/sudo.elf" "$INITRAMFS_BIN/prism-prompt.elf" \
          "$INITRAMFS_BIN/prism-wm.elf" "$INITRAMFS_BIN/calc.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
@@ -310,7 +323,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven vulkan vkcube-gpu vkcube-window m1 gpu launch edit music home-write home-read; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven vulkan vkcube-gpu vkcube-window m1 gpu elevate launch edit music home-write home-read; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out" "$WORK/$b/serial.log"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -327,6 +340,9 @@ cleanup() {
         fi
         if [ -e "$WORK/m1-serial.log" ]; then
             cp "$WORK/m1-serial.log" "$KEEP_WORK/prism-m1-serial.log"
+        fi
+        if [ -e "$WORK/elevate-serial.log" ]; then
+            cp "$WORK/elevate-serial.log" "$KEEP_WORK/prism-elevate-serial.log"
         fi
         if [ -e "$WORK/vkcube-window-serial.log" ]; then
             cp "$WORK/vkcube-window-serial.log" "$KEEP_WORK/prism-vkcube-window-serial.log"
@@ -595,6 +611,16 @@ for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
     qemu_steven+=("${qemu_machine[$i]}")
 done
 
+# The elevate boot: its ESP's image adds an app registry whose elevate-probe
+# may ask for power, which no shipped registry allows a program but the
+# terminal.
+ELEVATE_ESP="$WORK/elevate-esp"
+qemu_elevate=()
+for word in "${qemu_machine[@]}"; do
+    [ "$word" = "format=raw,file=fat:rw:$WORK/esp" ] && word="format=raw,file=fat:rw:$ELEVATE_ESP"
+    qemu_elevate+=("$word")
+done
+
 # One boot: name, then the -serial argument. Prints prism_session.py's
 # `FRAME <seconds>` when the splash is up, `LOGIN one field under the
 # wordmark` when the login is up, `WALLPAPER behind the terminal` with the
@@ -740,6 +766,22 @@ boot_gpu_grant() {
     python3 "$SCRIPT_DIR/prism_m1.py" gpu --qmp "$dir/qmp.sock" \
         --serial "$WORK/gpu-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
         qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
+}
+
+# The split session to its first prompt, then commands elevated with `sudo`
+# (prism_m1.py elevate).
+boot_elevate() {
+    local dir="$WORK/elevate"
+    mkdir -p "$dir" "$ELEVATE_ESP/EFI/BOOT" "$ELEVATE_ESP/harland"
+    pack_initramfs "$ELEVATE_ESP/harland/initramfs.tar" \
+            --file "$SCRIPT_DIR/elevate_apps.conf:/etc/prism/apps.conf" \
+        || { echo "FAIL: mkinitramfs failed for the elevate image" >&2; return 1; }
+    cp "$LOADER_EFI" "$ELEVATE_ESP/EFI/BOOT/BOOTX64.EFI"
+    cp "$KERNEL_ELF" "$ELEVATE_ESP/harland/kernel.elf"
+    printf '%s\n' "-- mode=prism-v2" > "$ELEVATE_ESP/harland/cmdline"
+    python3 "$SCRIPT_DIR/prism_m1.py" elevate --qmp "$dir/qmp.sock" \
+        --serial "$WORK/elevate-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
+        qemu-system-x86_64 -audio none "${qemu_elevate[@]}" -display none
 }
 
 # The split session to its first prompt, then calc from prism-wm's
@@ -1500,6 +1542,32 @@ stage_gpu() {
     fi
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: on the virtio-gpu, an app with no GPU asked the session for it and submitted; one without gpu in its entry was refused"
+}
+
+stage_elevate() {
+    local rc=0 out marker
+    if ! python3 "$SCRIPT_DIR/prism_m1.py" selftest; then
+        echo "FAIL: the elevate stage's harness selftest failed" >&2
+        return 1
+    fi
+    out="$(boot_elevate)" || rc=1
+    printf '%s\n' "$out"
+    boot_times elevate "$WORK/elevate-serial.log"
+    if [ "$rc" -eq 0 ]; then
+        for marker in "PLAIN " "PROMPT " "WRONG " "GRANT " "NOPASS " "REVOKE " "NOLEAK " \
+                "EXPIRE " "REFUSE " "COVER " "LOG " "POWEROFF "; do
+            if ! printf '%s\n' "$out" | grep -q "^$marker"; then
+                echo "FAIL: the elevate boot did not report '$marker'" >&2
+                rc=1
+            fi
+        done
+    fi
+    if [ "$rc" -ne 0 ] && [ -f "$WORK/elevate-serial.log" ]; then
+        echo "----- elevate boot serial log (tail) -----" >&2
+        tail -60 "$WORK/elevate-serial.log" | sed 's/^/  elevate: /' >&2
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: sudo in the Prism terminal went through the trusted prompt: granted, run and revoked; no client drew above it or saw its keys"
 }
 
 stage_launch() {

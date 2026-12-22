@@ -8,16 +8,18 @@
 # authd grants prism-session the session's job (GRANT only, so it can hand
 # display connections to the session's processes) and one end of a new
 # line whose other end the session holds, and says SessionStarted with
-# where both landed and the account's personal phrase, which the seat's
-# trusted prompt shows and no session is ever told. When the session's
-# job has ended it says SessionEnded, and the greeter comes back. To unlock a locked session the seat sends
-# Unlock with the password typed, and authd answers UnlockAnswer with
-# whether it opens the account whose login made the job.
+# where both landed, the account's id and home, which the seat's elevation
+# log is attributed to and kept in, and the account's personal phrase, which
+# the seat's trusted prompt shows and no session is ever told. When the
+# session's job has ended it says SessionEnded, and the greeter comes back.
+# To check a password for a session, to unlock it or to elevate one of its
+# programs, the seat sends Unlock with the password typed, and authd answers
+# UnlockAnswer with whether it opens the account whose login made the job.
 #
 # A message is one op byte and little-endian fields. Every op's are fixed
 # but Unlock's, which ends in a password, and SessionStarted's, which ends
-# in the phrase: a length byte and that many bytes. decode checks each
-# frame's exact length before it reads a field.
+# in the home and the phrase: each a length byte and that many bytes. decode
+# checks each frame's exact length before it reads a field.
 
 import ritzlib.endian { endian_read_u32_le, endian_read_u64_le }
 import ritzlib.endian { endian_write_u32_le, endian_write_u64_le }
@@ -63,8 +65,11 @@ pub const MAX_UNLOCK_PASSWORD: i64 = 255
 # The byte after a frame's op and job id: an Unlock's password length,
 # whose bytes follow it, or an UnlockAnswer's verdict.
 const AFTER_JOB: i64 = 9
-# A SessionStarted's phrase length, after its fixed fields.
-const STARTED_PHRASE_LEN: i64 = 29
+# A SessionStarted's home length, after its fixed fields. The home's bytes
+# follow, then the phrase's length and bytes.
+const STARTED_HOME_LEN: i64 = 33
+# The longest home a SessionStarted carries: what its length byte holds.
+const MAX_HOME: i64 = 255
 
 # A seat message's op byte.
 enum SeatOp: u8
@@ -80,8 +85,9 @@ impl SeatOp
     fn fixed_len(self: SeatOp) -> i64
         match self
             Hello => 1
-            # job u64, pid u32, job handle u64, line handle u64, phrase length u8
-            Started => STARTED_PHRASE_LEN + 1
+            # job u64, pid u32, job handle u64, line handle u64, uid u32, and
+            # the home's and the phrase's length bytes
+            Started => STARTED_HOME_LEN + 2
             Ended => AFTER_JOB              # job u64
             Unlock => AFTER_JOB + 1         # job u64, password length u8
             UnlockAnswer => AFTER_JOB + 1   # job u64, verdict u8
@@ -93,6 +99,8 @@ pub struct NewSession
     session: u32        # the session process's pid
     job_handle: u64     # GRANT on the session's job
     line: u64           # the seat's end of the session's line
+    uid: u32            # the account's id
+    home: StrView       # the account's home directory, viewing as the phrase does
     phrase: Option<StrView>     # the account's personal phrase, viewing the frame or the sender's
 
 # A password to check for a locked session.
@@ -126,6 +134,7 @@ pub enum SeatError
     UnknownOp           # the first byte is no seat operation
     TooLong             # a password over MAX_UNLOCK_PASSWORD
     BadVerdict          # an UnlockAnswer's verdict byte is no verdict
+    BadHome             # a home over MAX_HOME bytes, or not an absolute path
     BadPhrase           # a phrase over MAX_PHRASE_LEN, or with a control byte
 
 impl SeatError
@@ -138,6 +147,7 @@ impl SeatError
             UnknownOp => "no seat message has that operation"
             TooLong => "the password is too long for a seat message"
             BadVerdict => "no unlock verdict has that value"
+            BadHome => "the home is too long or not an absolute path"
             BadPhrase => "the phrase is too long or has a control byte"
 
 impl SeatMessage
@@ -154,7 +164,8 @@ impl SeatMessage
                 if ask.password.len > MAX_UNLOCK_PASSWORD
                     return Err(SeatError.TooLong)
                 op.fixed_len() + ask.password.len
-            SessionStarted(s) => op.fixed_len() + sent_phrase(s.phrase)?.len
+            SessionStarted(s) =>
+                op.fixed_len() + checked_home(s.home)?.len + sent_phrase(s.phrase)?.len
             _ => op.fixed_len()
         if out.len < need
             return Err(SeatError.BufferTooSmall)
@@ -166,10 +177,9 @@ impl SeatMessage
                 endian_write_u32_le(out, 9, s.session)
                 endian_write_u64_le(out, 13, s.job_handle)
                 endian_write_u64_le(out, 21, s.line)
-                let phrase: StrView = s.phrase.unwrap_or("")
-                out[STARTED_PHRASE_LEN] = phrase.len as u8
-                for i in 0..phrase.len
-                    out[STARTED_PHRASE_LEN + 1 + i] = phrase.get(i)
+                endian_write_u32_le(out, 29, s.uid)
+                let after_home: i64 = put_counted(out, STARTED_HOME_LEN, s.home)
+                let _ = put_counted(out, after_home, s.phrase.unwrap_or(""))
             SessionEnded(job) => endian_write_u64_le(out, 1, job)
             Unlock(ask) =>
                 endian_write_u64_le(out, 1, ask.job)
@@ -211,7 +221,7 @@ pub fn decode_seat(frame: [u8]) -> Result<SeatMessage, SeatError>
         return Err(SeatError.BadLength)
     let variable: i64 = match op
         Unlock => frame[AFTER_JOB] as i64
-        Started => frame[STARTED_PHRASE_LEN] as i64
+        Started => started_text_len(frame)?
         Hello => 0
         Ended => 0
         UnlockAnswer => 0
@@ -219,13 +229,18 @@ pub fn decode_seat(frame: [u8]) -> Result<SeatMessage, SeatError>
         return Err(SeatError.BadLength)
     match op
         Hello => Ok(SeatMessage.Hello)
-        Started => Ok(SeatMessage.SessionStarted(NewSession {
-            job: endian_read_u64_le(frame, 1),
-            session: endian_read_u32_le(frame, 9),
-            job_handle: endian_read_u64_le(frame, 13),
-            line: endian_read_u64_le(frame, 21),
-            phrase: received_phrase(strview_from_bytes(frame[STARTED_PHRASE_LEN + 1..frame.len]))?,
-        }))
+        Started =>
+            let home: StrView = counted(frame, STARTED_HOME_LEN)
+            let phrase: StrView = counted(frame, STARTED_HOME_LEN + 1 + home.len)
+            Ok(SeatMessage.SessionStarted(NewSession {
+                job: endian_read_u64_le(frame, 1),
+                session: endian_read_u32_le(frame, 9),
+                job_handle: endian_read_u64_le(frame, 13),
+                line: endian_read_u64_le(frame, 21),
+                uid: endian_read_u32_le(frame, 29),
+                home: checked_home(home)?,
+                phrase: received_phrase(phrase)?,
+            }))
         Ended => Ok(SeatMessage.SessionEnded(endian_read_u64_le(frame, 1)))
         Unlock => Ok(SeatMessage.Unlock(UnlockAsk {
             job: endian_read_u64_le(frame, 1),
@@ -238,6 +253,36 @@ pub fn decode_seat(frame: [u8]) -> Result<SeatMessage, SeatError>
                     verdict: v,
                 }))
                 None => Err(SeatError.BadVerdict)
+
+# `text` as a length byte at `at` and its bytes after it: where the next
+# field starts. The caller has checked that `out` holds them.
+fn put_counted(out: [u8], at: i64, text: StrView) -> i64
+    out[at] = text.len as u8
+    for i in 0..text.len
+        out[at + 1 + i] = text.get(i)
+    at + 1 + text.len
+
+# The text whose length byte is at `at`, which the caller has checked
+# `frame` holds.
+fn counted(frame: [u8], at: i64) -> StrView
+    let len: i64 = frame[at] as i64
+    strview_from_bytes(frame[at + 1..at + 1 + len])
+
+# How many bytes of text a SessionStarted's two length bytes count. `frame`
+# holds the fixed part, so a home cut short is found before the phrase's
+# length is read past the end.
+fn started_text_len(frame: [u8]) -> Result<i64, SeatError>
+    let home_len: i64 = frame[STARTED_HOME_LEN] as i64
+    let phrase_at: i64 = STARTED_HOME_LEN + 1 + home_len
+    if phrase_at >= frame.len
+        return Err(SeatError.BadLength)
+    Ok(home_len + frame[phrase_at] as i64)
+
+# `home`, if it is an absolute path its length byte can count.
+fn checked_home(home: StrView) -> Result<StrView, SeatError>
+    if home.len > MAX_HOME or not home.starts_with("/")
+        return Err(SeatError.BadHome)
+    Ok(home)
 
 # The bytes a SessionStarted carries for `phrase`: none for None, else a
 # phrase check_phrase allows, which fits its length byte.

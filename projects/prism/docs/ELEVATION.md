@@ -56,9 +56,10 @@ Prism:
 - prism-prompt (§4.1, `prism_prompt.ritz`, `prompt/`) draws a request's
   header and takes the password over its prompt channel
   (`protocol/prompt.ritz`, `MSG_AUTH`, passwords of at most 255 bytes).
-  prism-session starts it only to unlock a locked session (`broker/lock.ritz`),
-  not yet for elevation (B4). No screen-capture path exists yet; the scene's
-  `capture` is the one any path must use.
+  prism-session starts it to unlock a locked session (`broker/lock.ritz`)
+  and for each elevation request (`broker/elevation.ritz`). No
+  screen-capture path exists yet; the scene's `capture` is the one any path
+  must use.
 - The Secure Attention chord of §5 is in prismd too: `SecureLayer.route_key`
   matches Ctrl+Alt+Del before any key reaches a surface, and so before the
   WM's grab table. `prismd/notice.ritz` draws the "No request is waiting"
@@ -67,7 +68,7 @@ Prism:
   greeter asks for it at an account's first login (authd's `SeatLogin`
   answers `NeedPhrase` until one is chosen), authd keeps it in its store
   and hands it to prism-session alone, in the seat line's
-  `SessionStarted`. The unlock prompt shows it. No reply on the login
+  `SessionStarted`. Both prompts show it. No reply on the login
   channel carries it, and a session never holds the seat line.
 - `fde_unlock.ritz` is the pre-Prism precedent: a process that owns the
   frame and keyboard outright, prompts, wipes the secret and exits.
@@ -79,12 +80,26 @@ Prism:
   `broker/audit.ritz`. Each registry entry has its `elevate` field, and a
   bundle says whether its app holds an elevation endpoint
   (`DisplayAccess.elevate`).
+- The seat runs one authority per session (`broker/elevation.ritz`). The
+  session asks for each such app's endpoint on its grant line
+  (`protocol/grant.ritz`, `Elevate`) and passes it to the app last in its
+  bundle; only that app's process and its descendants may ask on it. The
+  password goes to authd on the seat line, as an unlock's does, and while
+  the session is locked no elevation prompt is shown.
+- **Power is the only kind the seat grants.** init gives prism-session a
+  source of it. The others are refused `scope-unsupported` before any
+  prompt: a child inherits NAMESPACE and RESOLVER from its parent, so a
+  grant of either would not stop at the command it was made for;
+  prism-session holds no CLOCK; and services and other apps' jobs have
+  nothing to grant yet.
 - `sudo` (§6) is `prism_sudo.ritz` over `sudo/`: the flags, the request,
   the wait, the seeded command and its exit status, over a `SudoIo` trait
   that host tests drive against the real authority (`test_sudo`). It
   finds its endpoint as the spawn seed `PRISM_ELEVATE_SEED` names
-  (`protocol.elevate`); nothing seeds that endpoint into a terminal's
-  shell yet.
+  (`protocol.elevate`): prismterm seeds it into its shell, and rzsh into
+  each command. Commands of one terminal share the endpoint, so of two
+  `sudo`s waiting at once either may read the other's answer; a grant lands
+  in its requester's own table, so the wrong reader gains nothing.
 
 The users epic (#5948, `harland/docs/USERS.md`) designs what this one
 stands on: a uid for attribution and never for authority (U1 #5950), a
@@ -312,7 +327,7 @@ elevated, not the process. This is the cap-scoped equivalent of
 | Kind | Scope | Grantable rights | Notes |
 |---|---|---|---|
 | Namespace | a path subtree | READ, WRITE, CREATE, DELETE, LIST | needs scoped NAMESPACE (P3); `/` is refused |
-| Power | — | WRITE | power off or reboot |
+| Power | — | EXECUTE | power off or reboot |
 | Clock | — | WRITE | set the wall clock |
 | ResolverWrite | — | WRITE | change resolvd's configuration |
 | Service | a service name | EXECUTE | start, stop, restart (once services exist) |
@@ -359,7 +374,10 @@ records the password, the reason text verbatim (truncated, and marked as
 the requester's), or anything typed. Each line carries the requester's
 uid and session from U1, the attribution a uid exists for. The log is
 `~/.local/state/prism/elevation.log` until a system log service exists
-(D-E10). Apps get no capability for it; only prism-session writes it.
+(D-E10), and the console has every line too. Only prism-session is meant to
+write it, but a session's programs hold the whole home, so the file is the
+user's record and not evidence against a program of theirs. prism-session
+follows no link on the way to it, since it can write where they cannot.
 
 ## 8. Threat model
 
@@ -437,3 +455,5 @@ It is not a card here.
 - **B7 a QEMU gate** (#5995): `sudo` from a terminal, prompt via the chord, grant,
   the command runs, lease revoked. Negative cases: a client trying to draw
   above the scrim, keys that never reach the pty, a refused DISPLAY request.
+  It is the `elevate` stage of `indium/tools/test_prism_boot.sh`, whose
+  guest side is `/bin/elevate-probe` (`src/elevate_probe.ritz`).

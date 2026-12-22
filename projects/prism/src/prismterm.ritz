@@ -8,8 +8,11 @@
 # a key is typed: a line run from the launcher is there to be read.
 # A session process also gets a session-control channel. Its shell then
 # gets a fresh token in its environment, and the requests a program prints
-# quoting it (OSC 5466) are relayed there (term/control.ritz).
+# quoting it (OSC 5466) are relayed there (term/control.ritz). The elevation
+# endpoint that follows it, for a terminal that may elevate, is passed on to
+# the shell, for `sudo` to ask on (docs/ELEVATION.md §6).
 
+import ritzlib.cap { CapHandle }
 import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -17,12 +20,15 @@ import ritzlib.span { Span }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
+import prismd.handles { read_granted }
 import term.app { TermApp, run }
-import term.control { ControlChannel, ShellEnv, make_token }
+import term.control { ControlChannel, ShellEnv, ShellVars, make_token }
 import term.display_link { DisplayLink }
 import term.endpoint { EndpointChannel, GrantedMemory, open_display }
 import term.font { MONO_FONT_PATH, Face, MonoFont, ScreenFaces }
-import term.terminal { RZSH, Terminal, TerminalError, terminal_spawn }
+import term.terminal {
+    RZSH, Terminal, TerminalError, elevation_seed, terminal_spawn_elevating,
+}
 import types.rect { Size }
 
 # The size prismterm asks for; prismd's Configure gives the size it gets,
@@ -69,20 +75,36 @@ fn parse_args(args: Span<StrView>) -> Result<Command, ArgError>
         i += 1
     Ok(Command.Run(Options { shell: shell, line: line, hold: hold }))
 
-# `options` on a new pty sized to the grid the surface holds, given `token`
-# in its environment when there is one.
+# What the session granted the pane's program: the secret its requests must
+# quote, and the endpoint it asks for capabilities on.
+struct PaneGrants
+    token: Option<StrView>
+    elevation: Option<CapHandle>
+
+# `options` on a new pty sized to the grid the surface holds, given `grants`
+# and told of them in its environment.
 fn start(
-    options: Options, cols: i64, rows: i64, token: Option<StrView>
+    options: Options, cols: i64, rows: i64, grants: PaneGrants
 ) -> Result<Terminal, TerminalError>
-    let shell_env: ShellEnv = ShellEnv.new(token)
+    let seed: Option<u32> = match grants.elevation
+        Some(_) => Some(elevation_seed())
+        None => None
+    let shell_env: ShellEnv = ShellEnv.new(ShellVars { token: grants.token, elevation: seed })
     let env: Option<Span<StrView>> = Some(shell_env.entries())
     match options.line
         Some(line) =>
             let argv: [3]StrView = [options.shell, "-c", line]
-            terminal_spawn(options.shell, @argv, cols, rows, env)
+            terminal_spawn_elevating(options.shell, @argv, cols, rows, env, grants.elevation)
         None =>
             let argv: [1]StrView = [options.shell]
-            terminal_spawn(options.shell, @argv, cols, rows, env)
+            terminal_spawn_elevating(options.shell, @argv, cols, rows, env, grants.elevation)
+
+# The elevation endpoint the session sends on `from` after the control
+# channel; None when this terminal was given none.
+fn granted_elevation(from: @Fd) -> Option<CapHandle>
+    match read_granted(from)
+        Ok(endpoint) => Some(endpoint)
+        Err(_) => None
 
 # The secret the shell's requests must quote: none without a channel to
 # relay them on, or when the kernel has no random bytes to make one.
@@ -119,6 +141,7 @@ fn run_terminal(options: Options) -> i32
             eprint("{e.message()}\n")
             return 1
     var control: ControlChannel = ControlChannel.granted(@stdin)
+    let elevation: Option<CapHandle> = granted_elevation(@stdin)
     var font: MonoFont = match MonoFont.load(MONO_FONT_PATH)
         Ok(f) => f
         Err(e) =>
@@ -136,7 +159,8 @@ fn run_terminal(options: Options) -> i32
     let quoted: Option<StrView> = match @token
         Some(t) => Some(t.as_view())
         None => None
-    let terminal: Terminal = match start(options, cols, rows, quoted)
+    let grants = PaneGrants { token: quoted, elevation: elevation }
+    let terminal: Terminal = match start(options, cols, rows, grants)
         Ok(t) => t
         Err(e) =>
             eprint("{e.describe().as_view()}\n")
