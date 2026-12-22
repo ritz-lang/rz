@@ -1282,7 +1282,7 @@ fn main() -> i32
 
 An array literal or fill fits a `[T]` slot directly: it is a view of a copy of
 the literal, an `[N]T` whose T is the slot's and N the literal's count (LARB
-R82). How long the copy lives depends on the slot:
+R82). `[]` is the empty view. How long the copy lives depends on the slot:
 
 - **A call's argument**, `command(bin, ["-p", "--model", model])`: the copy is
   the call's temporary, as `@[..]` always was (§13.3), dropped when the
@@ -1300,7 +1300,7 @@ fn total(xs: [i64]) -> i64
 
 fn main() -> i32
     let tail: [i64] = [3, 4]
-    (total([1, 2]) + total(tail) + total([0; 3]) - 10) as i32
+    (total([1, 2]) + total(tail) + total([0; 3]) + total([]) - 10) as i32
 ```
 
 Anywhere else (a `return`, an `=`, a struct literal's field) the copy would

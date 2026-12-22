@@ -46,6 +46,57 @@ BORROWED = {
     "let": "fn f() -> i64\n    let a: [2]{T} = {L}\n    let xs: [{T}] = @a\n    xs.len\n",
 }
 
+# `[]` has no element to name its type: the slot's T is the only one there is.
+# A pointer and a reference are each a T the slot spells its own way.
+EMPTY_ELEMENTS = {
+    "i64": "i64",
+    "u8": "u8",
+    "bool": "bool",
+    "strview": "StrView",
+    "struct": "P",
+    "enum": "E",
+    "pointer": "*u8",
+    "reference": "@P",
+}
+
+EMPTY_HEAD = HEAD + "enum E\n    A\n    B(i32)\n\n"
+
+# Each reads 7 past the length and the loop, so a run that never gets there
+# can't pass for one that read 0.
+EMPTY = {
+    "argument": "fn seen(xs: [{T}]) -> i64\n    var n: i64 = xs.len() + 7\n    for x in xs\n        n += 100\n    n\n\n"
+                "fn f() -> i64\n    seen(@[])\n",
+    "bare-argument": "fn seen(xs: [{T}]) -> i64\n    var n: i64 = xs.len() + 7\n    for x in xs\n        n += 100\n    n\n\n"
+                     "fn f() -> i64\n    seen([])\n",
+    "between-arguments": "fn seen(a: i64, xs: [{T}], b: i64) -> i64\n    a + xs.len() + b\n\n"
+                         "fn f() -> i64\n    seen(3, [], 4)\n",
+    "method-argument": "struct M\n    k: i64\n\nimpl M\n    fn seen(self: @M, xs: [{T}]) -> i64\n        self.k + xs.len()\n\n"
+                       "fn f() -> i64\n    let m = M { k: 7 }\n    m.seen([])\n",
+    "bare-let": "fn f() -> i64\n    let xs: [{T}] = []\n    xs.len() + 7\n",
+    "inferred-length": "fn f() -> i64\n    let a: []{T} = []\n    let xs: [{T}] = @a\n    xs.len() + 7\n",
+}
+
+FILL_OF_NONE = "Array fill count must be positive"
+
+# What `[]` is not: a fill of none is refused in every slot, and `@[]` where no
+# slot names T has no type to be empty of.
+NOT_EMPTY = {
+    "fill-argument": ("fn seen(xs: [i64]) -> i64\n    xs.len()\n\nfn f() -> i64\n    seen(^[1; 0])\n", FILL_OF_NONE),
+    "fill-let": ("fn f() -> i64\n    let xs: [i64] = ^[1; 0]\n    xs.len()\n", FILL_OF_NONE),
+    "fill-array-let": ("fn f() -> i64\n    let a: [0]i64 = ^[1; 0]\n    7\n", FILL_OF_NONE),
+    "pointer-param": ("fn seen(p: *i64) -> i64\n    7\n\nfn f() -> i64\n    seen(@^[])\n",
+                      "Empty array literal needs a declared array type (e.g. `let a: [0]u8 = []`)"),
+}
+
+# Slots that spell their element another way: a generic's own T, a generic
+# instance, a span of spans, and a fn value's param.
+EMPTY_ELSEWHERE = {
+    "generic": "fn seen<T>(xs: [T]) -> i64\n    xs.len() + 7\n\nfn f() -> i64\n    seen<P>([])\n",
+    "generic-instance": "fn seen(xs: Span<Option<i64>>) -> i64\n    xs.len() + 7\n\nfn f() -> i64\n    seen([])\n",
+    "span-of-spans": "fn seen(xs: Span<Span<i64>>) -> i64\n    xs.len() + 7\n\nfn f() -> i64\n    seen([])\n",
+    "fn-value": "fn seen(xs: [i64]) -> i64\n    xs.len() + 7\n\nfn f() -> i64\n    let g: fn([i64]) -> i64 = seen\n    g([])\n",
+}
+
 
 def _fill(site_src, element):
     ty, lit = ELEMENTS[element]
@@ -64,6 +115,14 @@ def _run_rows():
             for element in sorted(ELEMENTS) for site in sorted(BORROWED)}
 
 
+def _empty_rows():
+    elsewhere = {f"empty_literal[{site}]": (_main(EMPTY_HEAD + src, "    f() as i32\n"), 7)
+                 for site, src in EMPTY_ELSEWHERE.items()}
+    return elsewhere | {f"empty_literal[{element}-{site}]":
+            (_main(EMPTY_HEAD + EMPTY[site].replace("{T}", EMPTY_ELEMENTS[element]), "    f() as i32\n"), 7)
+            for element in sorted(EMPTY_ELEMENTS) for site in sorted(EMPTY)}
+
+
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_bare_literal_is_refused_at_the_literal(tmp_path, compiler):
     assert_refusals(compiler, tmp_path, _refusal_rows())
@@ -72,3 +131,14 @@ def test_a_bare_literal_is_refused_at_the_literal(tmp_path, compiler):
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_borrowed_literal_runs(tmp_path, compiler):
     assert_runs(compiler, tmp_path, _run_rows())
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_an_empty_literal_is_an_empty_view_of_the_slots_element(tmp_path, compiler):
+    assert_runs(compiler, tmp_path, _empty_rows())
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_fill_of_none_or_an_untyped_empty_literal_is_refused(tmp_path, compiler):
+    assert_refusals(compiler, tmp_path, {f"not_empty[{site}]": (_main(src, "    f() as i32\n"), message)
+                                         for site, (src, message) in NOT_EMPTY.items()})
