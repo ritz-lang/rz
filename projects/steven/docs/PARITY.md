@@ -69,10 +69,10 @@ API with a real account, beyond the scripted tests every row has.
 | `--system-prompt`, `--append-system-prompt` | yes |
 | `--mcp-config FILE` | yes |
 | `--add-dir DIR` | yes |
-| `--input-format stream-json` | yes, live: a turn per user message; control requests answered with success |
+| `--input-format stream-json` | yes, live: a turn per user message; the transcript is saved before each result; control requests answered |
 | `--fallback-model MODEL` | yes, under `-p`: an overloaded (529) call is sent once more to MODEL |
 | `--settings FILE\|JSON`, `--verbose` | yes; `--verbose` reports each tool call on stderr under `-p` |
-| The SDK's control protocol | yes, live: `interrupt` stops the turn, `set_model` and `set_permission_mode` change the session, others answer success |
+| The SDK's control protocol | yes, live: `interrupt` stops the turn, `set_model` and `set_permission_mode` change the session, `initialize` answers with the commands (each skill, with its `source`), others answer success |
 | `--permission-prompt-tool stdio\|mcp__server__tool` | yes, live for stdio: a call a rule asks about is put to the caller as `can_use_tool`, or to the MCP tool |
 | `--replay-user-messages` | yes |
 | `--plugin-dir DIR` | yes |

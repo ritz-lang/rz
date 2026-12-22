@@ -12,6 +12,7 @@ import ritzlib.json { Json }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.sort { sorted_views }
+import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
@@ -20,19 +21,43 @@ const SKILL_FILE_MAX: i64 = 262144
 
 const ACCOUNT_FILE: StrView = "account.env"
 
+# What makes a directory a plugin or a marketplace (lib.plugins).
+const PLUGIN_MARK: StrView = ".claude-plugin"
+
 # One skill. `body` is the instructions below the frontmatter.
 pub struct Skill
     name: String
     description: String
     body: String
 
+# Where a skill was found.
+pub enum SkillSource
+    Project                     # the workspace's .steven/skills or .claude/skills
+    User                        # the config directory
+    Plugin
+    Builtin                     # the share directory Steven ships
+
+impl SkillSource
+    # The source as `initialize`'s commands list spells it.
+    pub fn name(self: SkillSource) -> StrView
+        match self
+            Project => "project"
+            User => "user"
+            Plugin => "plugin"
+            Builtin => "builtin"
+
+# A skill in the book, and where it was found.
+pub struct Shelved
+    skill: Skill
+    source: SkillSource
+
 # The skills a session can select.
 pub struct SkillBook
-    items: Vec<Skill>
+    items: Vec<Shelved>
 
 # An empty book.
 pub fn skill_book_new() -> SkillBook
-    SkillBook { items: vec_new<Skill>() }
+    SkillBook { items: vec_new<Shelved>() }
 
 # `text` as a skill, or None when it has no `name` and `description`
 # frontmatter. The body is the text after the closing `---`, trimmed.
@@ -155,10 +180,12 @@ pub fn skill_selected(user: StrView, name: StrView) -> bool
         i += 1
     false
 
-# Parse every skill file under `dir`, recursively, in name order.
-# `account.env` is skipped so the bearer is never copied into a skill.
-# Returns how many skills were added. A missing directory adds nothing.
-pub fn load_skill_tree(book: @&SkillBook, dir: StrView) -> i64
+# Parse every skill file under `dir`, recursively, in name order, as found
+# in `source`. `account.env` is skipped so the bearer is never copied into
+# a skill, and so is a plugin or marketplace below `dir`: a plugin's skills
+# are loaded with it, when it is enabled. Returns how many skills were
+# added. A missing directory adds nothing.
+pub fn load_skill_tree(book: @&SkillBook, dir: StrView, source: SkillSource) -> i64
     let names: Vec<String> = match list_dir(dir)
         Ok(found) => found
         Err(_) => return 0
@@ -171,18 +198,19 @@ pub fn load_skill_tree(book: @&SkillBook, dir: StrView) -> i64
         let child: String = path_join(dir, name)
         let path: StrView = child.as_view()
         if is_dir(path)
-            added += load_skill_tree(book, path)
+            if not is_dir(path_join(path, PLUGIN_MARK).as_view())
+                added += load_skill_tree(book, path, source)
         else if is_file(path)
-            added += load_one(book, path)
+            added += load_one(book, path, source)
     added
 
-fn load_one(book: @&SkillBook, path: StrView) -> i64
+fn load_one(book: @&SkillBook, path: StrView, source: SkillSource) -> i64
     let text: String = match read_file(path)
         Ok(got) => got
         Err(_) => return 0
     if text.len() > SKILL_FILE_MAX
         return 0
-    if book.add_text(text.as_view())
+    if book.add_text(text.as_view(), source)
         return 1
     0
 
@@ -207,25 +235,29 @@ impl SkillBook
 
     # The name of the `i`th skill, in load order.
     pub fn name_at(self: @SkillBook, i: i64) -> StrView
-        self.items[i].name.as_view()
+        self.items[i].skill.name.as_view()
 
-    # Parse `text` and keep it when it is a skill whose name the book does
-    # not hold yet. False when it is not a skill or the name is taken: the
-    # first directory loaded wins.
-    pub fn add_text(self: @&SkillBook, text: StrView) -> bool
+    # Every skill with where it was found, in load order.
+    pub fn shelved(self: @SkillBook) -> [Shelved]
+        span_from_vec<Shelved>(@self.items)
+
+    # Parse `text` and keep it, as found in `source`, when it is a skill
+    # whose name the book does not hold yet. False when it is not a skill or
+    # the name is taken: the first directory loaded wins.
+    pub fn add_text(self: @&SkillBook, text: StrView, source: SkillSource) -> bool
         match parse_skill(text)
             Some(skill) =>
                 if self.find(skill.name.as_view()).is_some()
                     return false
-                self.items.push(skill)
+                self.items.push(Shelved { skill: skill, source: source })
                 true
             None => false
 
     # The skill called `name`, borrowed from the book.
     pub fn find(self: @SkillBook, name: StrView) -> Option<@Skill>
         for i in 0..self.items.len()
-            if self.items[i].name.as_view().eq(name)
-                return Some(@self.items[i])
+            if self.items[i].skill.name.as_view().eq(name)
+                return Some(@self.items[i].skill)
         None
 
     # One `- name: description` line per skill, in load order. Empty when
@@ -233,13 +265,13 @@ impl SkillBook
     pub fn listing(self: @SkillBook) -> String
         var out: String = string_new()
         for i in 0..self.items.len()
-            let skill: @Skill = @self.items[i]
+            let skill: @Skill = @self.items[i].skill
             format_into(@&out, "- {skill.name.as_view()}: {skill.description.as_view()}\n")
         out
 
     # The first skill `user` selects, borrowed from the book.
     pub fn selected(self: @SkillBook, user: StrView) -> Option<@Skill>
         for i in 0..self.items.len()
-            if skill_selected(user, self.items[i].name.as_view())
-                return Some(@self.items[i])
+            if skill_selected(user, self.items[i].skill.name.as_view())
+                return Some(@self.items[i].skill)
         None
