@@ -87,7 +87,8 @@
 # rows back as they were; there the pointer turns into the resize arrow over
 # the first rows' gap, and a left drag moves that border with it, growing the
 # first row and shrinking the second, and back. Then `exit` empties desktop
-# 10 and retiles desktop 1 to two rows, then one pane. Alt+\` then shows the launcher: `term` and Enter run the
+# 10, where three more terminals are split, selected, swapped and resized by
+# their chords, and retiles desktop 1 to two rows, then one pane. Alt+\` then shows the launcher: `term` and Enter run the
 # Terminal app in a new tiled pane, whose `exit` retiles, and Escape puts
 # the launcher away.
 #
@@ -815,6 +816,11 @@ CHORD_MARKERS=(
     "CHORD Alt+[ selected the pane before, no tile moved"
     "CHORD Alt+] selected the pane after, no tile moved"
     "CHORD Alt+] wrapped to the first pane, no tile moved"
+    "CHORD Alt+Down selected the lower-left tile, no tile moved"
+    "CHORD Alt+Right selected the tile to its right, no tile moved"
+    "CHORD Alt+Up selected the top tile, no tile moved"
+    "CHORD Alt+Shift+Down swapped the top tile with the lower-left one"
+    "CHORD Alt+Shift+Up swapped them back"
     "CHORD Alt+Shift+] moved the selected pane one place later"
     "CHORD Alt+V selected the lower-left pane's top border"
     "CHORD Up moved the border one step up"
@@ -1504,7 +1510,7 @@ stage_launch() {
     printf '%s\n' "$out"
     boot_times launch "$WORK/launch-serial.log"
     if [ "$rc" -eq 0 ]; then
-        for marker in "WM " "LAUNCHER " "FLOAT " "CALC " "CLICK " "FOCUS " "TITLE " "CLOSE " "BACK " "VIEW " "VIEW BMP " "VIEW GIF " "VIEW PREVIOUS " "VIEW ROTATE " "VIEW PAN " "VIEW FIT " "CHORD Alt+Enter" "CHORD Alt+2 changed" "CHORD Alt+1 changed" "CHORD 20 chords" \
+        for marker in "WM " "LAUNCHER " "FLOAT " "CALC " "CLICK " "FOCUS " "TITLE " "CLOSE " "BACK " "VIEW " "VIEW BMP " "VIEW GIF " "VIEW PREVIOUS " "VIEW ROTATE " "VIEW PAN " "VIEW FIT " "CHORD Alt+Enter" "CHORD Alt+2 changed" "CHORD Alt+1 changed" "CHORD 24 chords" \
                       "DOOM DOOM's game is up" "DOOM Escape and the menu's QUIT ended DOOM" \
                       "FIND hello.txt " "CHOOSE Ctrl+Enter " "CHOOSE Enter " "CHOOSE buddhafinger " "CHOOSE :q " \
                       "FIND e1m1 " "OPEN Enter " "OPEN DOOM's game is up" "OPEN Escape and the menu's QUIT ended DOOM" \
