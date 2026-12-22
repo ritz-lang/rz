@@ -34,7 +34,7 @@ import ritzlib.endian { endian_read_u16_le, endian_read_u32_le, endian_read_u64_
 import goliath.format {
     FormatError, NODE_SIZE, MAX_HEIGHT, TAG_LEN, format_fits, format_transfer, format_zero
 }
-import goliath.ref { Codec, PLACE_SIZE, REF_SIZE }
+import goliath.ref { Codec, EDGE_SIZE, PLACE_SIZE, REF_SIZE }
 
 pub const NODE_MAGIC: u32 = 0x324E4C47
 pub const NODE_HEADER_LEN: i64 = 32
@@ -57,9 +57,10 @@ pub const NODE_TRAILER_HASH_IN: i64 = 8
 pub const NODE_TRAILER_RESERVED_IN: i64 = 24
 
 # Header flag bit 0: the stored body is the ciphertext of the items, the
-# 16-byte AEAD tag, and a plaintext copy of each Ref the items hold (one
-# per item of a branch, none in a leaf), so a walk without the key can still
-# follow the tree (format section 12, F2).
+# 16-byte AEAD tag, and a plaintext copy of what a walk without the key
+# follows the tree by (format section 12, F2): each Ref of a branch's items,
+# and in a leaf of a Dataset tree each Extent item's Edge. A leaf of the root
+# tree has none: whoever walks it holds the machine key.
 pub const NODE_FLAG_ENCRYPTED: u8 = 1
 
 # The tree a node belongs to. The object index is a hint tree (5.6).
@@ -102,6 +103,16 @@ pub fn node_total_len(h: @NodeHeader) -> i64
 pub fn node_seal_overhead(level: u8, count: i64) -> i64
     if level == 0 then TAG_LEN else TAG_LEN + count * REF_SIZE
 
+# True when an encrypted node may store `extra` bytes past its raw body:
+# `node_seal_overhead`, and in a leaf of a Dataset tree whole Edges besides,
+# at most one an item.
+pub fn node_seal_fits(kind: TreeKind, level: u8, count: i64, extra: i64) -> bool
+    let least: i64 = node_seal_overhead(level, count)
+    if level != 0 or kind as u8 != TreeKind.Dataset as u8
+        return extra == least
+    let edges: i64 = extra - least
+    edges >= 0 and edges % EDGE_SIZE == 0 and edges / EDGE_SIZE <= count
+
 # The largest body a node can hold, with no Places.
 pub fn node_max_body_len() -> i64
     NODE_SIZE - NODE_HEADER_LEN - NODE_TRAILER_LEN
@@ -139,7 +150,12 @@ pub fn decode_node_header(block: [u8]) -> Result<NodeHeader, FormatError>
     let stored: i64 = stored_body_len as i64
     match codec
         Raw =>
-            if stored != body_len as i64 + extra
+            let past: i64 = stored - body_len as i64
+            let fits: bool = if encrypted
+                node_seal_fits(kind, level, count as i64, past)
+            else
+                past == 0
+            if not fits
                 return Err(FormatError.BadLength(stored_body_len))
         Lz4 =>
             if stored > body_len as i64 + extra

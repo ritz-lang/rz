@@ -25,7 +25,10 @@
 # freeing it is a mount's work (pool_mount.ritz), not a live pool's.
 #
 # Records hash as stored, the ciphertext of a sealed one, so a scrub needs
-# no data key: a locked dataset's records are verified and repaired too.
+# no data key: a locked dataset's records are verified and repaired too. A
+# dataset beside the system one is scrubbed without its key, loaded or not:
+# a record of it no copy of which verifies has no path to note it under, so
+# it is counted lost, and the first read of it notes the damage.
 
 import ritzlib.endian {
     endian_read_u16_le, endian_read_u64_le, endian_write_u16_le, endian_write_u64_le
@@ -46,6 +49,9 @@ import goliath.chunk { Stripe }
 import goliath.chunk_map { ChunkMap, device_index }
 import goliath.chunk_bitmap { SpaceError }
 import goliath.tree { NodeStore, NodeFault, read_verified }
+import goliath.tree_block { VerifiedNode }
+import goliath.dataset_item { SYSTEM_DATASET }
+import goliath.pool_read { node_verified_sealed }
 import goliath.txg { Groups, RecordStore, RecordFault, TxgError }
 import goliath.reserve { TreeChanges, groups_reserve }
 import goliath.tier { Tier }
@@ -79,7 +85,8 @@ const CURSOR_DAMAGED_OFF: i64 = 73
 const CURSOR_BITMAPS_OFF: i64 = 81
 const CURSOR_RESTARTS_OFF: i64 = 89
 const CURSOR_KEY_LEN_OFF: i64 = 97      # u16
-const CURSOR_KEY_OFF: i64 = 99
+const CURSOR_DATASET_OFF: i64 = 99
+const CURSOR_KEY_OFF: i64 = 107
 
 # A walk spot as the cursor item stores it.
 enum SpotKind: u8
@@ -105,7 +112,7 @@ pub struct ScrubTotals
     visited: i64                # blocks visited: runs of the held states, and bitmaps
     bytes: i64                  # the bytes of those blocks
     repaired: [2]i64            # copies queued for rewrite, by device
-    lost: i64                   # nodes and log blocks no copy of which verifies
+    lost: i64                   # nodes, log blocks and sealed trees' records with no good copy
     damaged: i64                # file records no copy of which verifies, noted as damage
     bitmaps: i64                # chunk bitmaps rewritten, or given blocks they lacked
     restarts: i64               # times a copy's walk began again: its spot was gone
@@ -158,6 +165,23 @@ pub fn scrub_step<D: LabelDevice + NodeStore>(
 ) -> Result<ScrubStep, ScrubError>
     if g.is_read_only()
         return Err(ScrubError.ReadOnly)
+    let selected: u64 = g.dataset()
+    select_held<D>(g, SYSTEM_DATASET)
+    let step: Result<ScrubStep, ScrubError> = system_step<D>(g, budget)
+    select_held<D>(g, selected)
+    step
+
+# Send `g`'s operations to `id`, a dataset it holds.
+fn select_held<D: LabelDevice + NodeStore>(g: @&Groups<PoolDevices<D>, PoolSpace>, id: u64)
+    match g.select(id)
+        Ok(_) => pass
+        Err(_) => unreachable("the groups hold the dataset they had selected")
+
+# `scrub_step` with the system dataset, whose tree has the cursor, selected.
+fn system_step<D: LabelDevice + NodeStore>(
+    g: @&Groups<PoolDevices<D>, PoolSpace>,
+    budget: i64,
+) -> Result<ScrubStep, ScrubError>
     reserve_item<D>(g)?
     let key: [17]u8 = scrub_key()
     var saved: Option<Saved> = None
@@ -238,7 +262,7 @@ fn walk_step<D: LabelDevice + NodeStore>(
     let map: ChunkMap = g.device().chunk_map()
     let chunk_blocks: i64 = g.space().chunk_blocks
     let space: Option<@Sealer> = g.space().opener()
-    let nodes: Option<@Sealer> = g.tree().sealer()
+    let nodes: Option<@Sealer> = g.root_sealer()
     let states: Vec<Uberblock> = held_states<D>(devs, @newest)
     var walk: PoolWalk<D> = PoolWalk.new(devs, map, states, chunk_blocks, nodes, space)
     walk.verify_log_copies()
@@ -290,27 +314,28 @@ fn heal<D: LabelDevice + NodeStore>(
     damaged: @&Vec<Damage>,
 ) -> Result<(), ScrubError>
     match fault.block
-        Faulted.Node(edge) => heal_node<D>(g, fault.copy, @edge, totals)
+        Faulted.Node(edge) => heal_node<D>(g, fault, @edge, totals)
         Faulted.Record(edge, key) => heal_record<D>(g, fault.copy, @edge, key, totals, damaged)?
         Faulted.Log(at, want) => heal_log<D>(g, fault.copy, at, @want, totals)
     Ok(())
 
 fn heal_node<D: LabelDevice + NodeStore>(
     g: @&Groups<PoolDevices<D>, PoolSpace>,
-    copy: i64,
+    fault: @Fault,
     edge: @Edge,
     totals: @&ScrubTotals,
 )
+    let copy: i64 = fault.copy
     let at: Laddr = edge.hint.at
-    let keys: Option<@Sealer> = g.tree().sealer()
+    let keys: Option<@Sealer> = g.root_sealer()
     let dev: @&PoolDevices<D> = g.device()
-    let why: NodeFault = match read_verified(dev, copy, edge, POOL_TREE, keys)
+    let why: NodeFault = match node_copy<D>(dev, fault.dataset, copy, edge, keys)
         Ok(_) => return
-        Err(fault) => fault
+        Err(found) => found
     for c in 0..dev.node_copies(at)
         if c == copy
             continue
-        match read_verified(dev, c, edge, POOL_TREE, keys)
+        match node_copy<D>(dev, fault.dataset, c, edge, keys)
             Ok(node) =>
                 dev.node_copy_failed(copy, at, why, Some(node.bytes()))
                 count_repair(@dev.map, copy, at, totals)
@@ -319,11 +344,24 @@ fn heal_node<D: LabelDevice + NodeStore>(
     dev.node_copy_failed(copy, at, why, None)
     totals.lost += 1
 
+# Copy `copy` of the node of `dataset` that `edge` names, verified: opened
+# with `keys` in the root tree, left sealed in any other.
+fn node_copy<D: LabelDevice + NodeStore>(
+    dev: @&PoolDevices<D>,
+    dataset: u64,
+    copy: i64,
+    edge: @Edge,
+    keys: Option<@Sealer>,
+) -> Result<VerifiedNode, NodeFault>
+    if dataset == SYSTEM_DATASET
+        return read_verified(dev, copy, edge, POOL_TREE, keys)
+    node_verified_sealed<PoolDevices<D>>(dev, copy, edge)
+
 fn heal_record<D: LabelDevice + NodeStore>(
     g: @&Groups<PoolDevices<D>, PoolSpace>,
     copy: i64,
     edge: @Edge,
-    key: [17]u8,
+    key: Option<[17]u8>,
     totals: @&ScrubTotals,
     damaged: @&Vec<Damage>,
 ) -> Result<(), ScrubError>
@@ -353,7 +391,12 @@ fn heal_record<D: LabelDevice + NodeStore>(
                 count_repair(@dev.map, copy, at, totals)
                 return Ok(())
     dev.record_copy_failed(copy, at, fault, None)
-    let extent: ExtentKey = match extent_key_decode(@key)
+    let named: [17]u8 = match key
+        Some(k) => k
+        None =>
+            totals.lost += 1
+            return Ok(())
+    let extent: ExtentKey = match extent_key_decode(@named)
         Ok(k) => k
         Err(_) => return Ok(())
     let noted: [25]u8 = damage_key(extent.ino, extent.index)
@@ -470,7 +513,7 @@ fn hold_reached<D: LabelDevice + NodeStore>(
     let devs: [D] = g.device().all()
     let newest: Uberblock = g.device().newest()
     let map: ChunkMap = g.device().chunk_map()
-    let keys: Option<@Sealer> = g.tree().sealer()
+    let keys: Option<@Sealer> = g.root_sealer()
     let start: i64 = g.space().chunk_start(c)
     let end: i64 = start + g.space().chunk_blocks
     let states: Vec<Uberblock> = held_states<D>(devs, @newest)
@@ -526,8 +569,17 @@ fn saved_write(bytes: [u8], cursor: @WalkCursor, totals: @ScrubTotals)
     endian_write_u64_le(bytes, CURSOR_BITMAPS_OFF, totals.bitmaps as u64)
     endian_write_u64_le(bytes, CURSOR_RESTARTS_OFF, totals.restarts as u64)
     endian_write_u16_le(bytes, CURSOR_KEY_LEN_OFF, key_len as u16)
+    endian_write_u64_le(bytes, CURSOR_DATASET_OFF, cursor.dataset)
     for i in 0..key_len
         bytes[CURSOR_KEY_OFF + i] = cursor.key[i]
+
+# The largest total a cursor item is believed to hold: a pass adds to it.
+const TOTAL_MAX: u64 = 0x0FFF_FFFF_FFFF_FFFF
+
+# The total at `off`; None past what a pass counts to.
+fn saved_total(value: [u8], off: i64) -> Option<i64>
+    let n: u64 = endian_read_u64_le(value, off)
+    if n > TOTAL_MAX then None else Some(n as i64)
 
 # The cursor and totals a cursor item's value holds; None for one that
 # does not decode, which a scrub takes as no cursor: it starts a pass.
@@ -538,13 +590,15 @@ fn saved_decode(value: [u8]) -> Option<Saved>
     if value.len != CURSOR_KEY_OFF + key_len
         return None
     let arg: u64 = endian_read_u64_le(value, CURSOR_SPOT_ARG_OFF)
+    if arg > TOTAL_MAX
+        return None
     let kind: SpotKind = SpotKind.from(value[CURSOR_SPOT_OFF])?
     let spot: Spot = match kind
         SpotKind.Table => Spot.Table
         SpotKind.KeyTable => Spot.KeyTable
         SpotKind.Root => Spot.Root
         SpotKind.Node =>
-            if arg > 255
+            if arg >= MAX_HEIGHT as u64
                 return None
             Spot.Node(arg as u8)
         SpotKind.Item => Spot.Item
@@ -554,18 +608,19 @@ fn saved_decode(value: [u8]) -> Option<Saved>
     var key: Vec<u8> = vec_new<u8>()
     key.push_span(value[CURSOR_KEY_OFF..CURSOR_KEY_OFF + key_len])
     var totals: ScrubTotals = ScrubTotals.new()
-    totals.visited = endian_read_u64_le(value, CURSOR_VISITED_OFF) as i64
-    totals.bytes = endian_read_u64_le(value, CURSOR_BYTES_OFF) as i64
+    totals.visited = saved_total(value, CURSOR_VISITED_OFF)?
+    totals.bytes = saved_total(value, CURSOR_BYTES_OFF)?
     for d in 0..MIRROR_DEVICES
-        totals.repaired[d] = endian_read_u64_le(value, CURSOR_REPAIRED_OFF + d * 8) as i64
-    totals.lost = endian_read_u64_le(value, CURSOR_LOST_OFF) as i64
-    totals.damaged = endian_read_u64_le(value, CURSOR_DAMAGED_OFF) as i64
-    totals.bitmaps = endian_read_u64_le(value, CURSOR_BITMAPS_OFF) as i64
-    totals.restarts = endian_read_u64_le(value, CURSOR_RESTARTS_OFF) as i64
+        totals.repaired[d] = saved_total(value, CURSOR_REPAIRED_OFF + d * 8)?
+    totals.lost = saved_total(value, CURSOR_LOST_OFF)?
+    totals.damaged = saved_total(value, CURSOR_DAMAGED_OFF)?
+    totals.bitmaps = saved_total(value, CURSOR_BITMAPS_OFF)?
+    totals.restarts = saved_total(value, CURSOR_RESTARTS_OFF)?
     let cursor: WalkCursor = WalkCursor {
         copy: endian_read_u64_le(value, CURSOR_COPY_OFF) as i64,
         txg: endian_read_u64_le(value, CURSOR_TXG_OFF),
         since: endian_read_u64_le(value, CURSOR_SINCE_OFF),
+        dataset: endian_read_u64_le(value, CURSOR_DATASET_OFF),
         spot: spot,
         key: key,
     }

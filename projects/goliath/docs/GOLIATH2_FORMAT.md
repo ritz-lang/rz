@@ -90,12 +90,15 @@ map) (`BadSize`), and a non-zero reserved byte. Compatible and read-only
 compatible bits are returned, not judged: what an unknown one means for a
 mount is the mount's decision. `label_encode` refuses the same labels.
 
-Two incompatible feature bits are defined. Bit 0 (`FEATURE_ENCRYPTION`):
+Three incompatible feature bits are defined. Bit 0 (`FEATURE_ENCRYPTION`):
 the pool is sealed under a machine key (section 12). Bit 1
 (`FEATURE_COMMIT_MARKERS`): the uberblock carries a commit marker per device
 (below). `format` sets bit 1 on every new pool; a reader that does not know
 it refuses the pool rather than misread an uberblock whose marker region it
-takes for a non-zero reserved one.
+takes for a non-zero reserved one. Bit 2 (`FEATURE_DATASETS`): the pool
+holds, or once held, datasets beside the system one (section 6.1). It is
+set when the first is made; a reader that does not know it would take their
+blocks for leaked ones.
 
 The hash is computed over all 4,096 bytes with the hash field zero, under
 the hash id the label names, so a pool keeps verifying under the hash it
@@ -529,8 +532,8 @@ Keys are at most 255 bytes and compare byte by byte, a key before every
 longer key it prefixes. An item and its Place take at most a quarter of a
 node (`TREE_ITEM_MAX`, 4,096 bytes), so a split always leaves both halves
 inside a node. An internal item's key is the separator: no key in that
-child's subtree sorts below it. A leaf value holds no Ref in this
-revision, so a leaf's Places are zero and a non-zero one is refused.
+child's subtree sorts below it. A leaf value holds no Ref the tree itself
+follows, so a leaf's Places are zero and a non-zero one is refused.
 `decode_leaf_body` and `decode_branch_body` refuse an item past the body,
 a key too long, an item too big, keys that do not strictly increase,
 bytes after the last item, and (for a leaf) a non-zero Place.
@@ -550,7 +553,8 @@ the header and stored body, `32 + stored_body_len` bytes.
 kind, a level of 8 or more, a count past 1024, a raw or stored body
 length past the node, an unknown codec, a `Raw` node whose two lengths
 differ (or, encrypted, a stored length other than the raw length, the
-16-byte tag and a 56-byte Ref copy per child of a branch), an `Lz4` node
+16-byte tag and a 56-byte Ref copy per child of a branch, or, in a leaf of
+a dataset beside the system one, an 80-byte Edge copy per Extent item), an `Lz4` node
 whose stored length exceeds its raw length, any flag other than bit 0, and
 any non-zero reserved byte. A node whose flag disagrees with its parent
 Ref's encrypted flag is refused (`BlockFault.Flag`). `decode_node` additionally refuses a node
@@ -577,6 +581,11 @@ descent impossible to construct.
 | Dataset | (object, kind, offset) | everything in one dataset |
 | Refcount | address | extra references to a shared record |
 | Object | content id | (dataset, inode) of a sealed object, a hint |
+
+The table is the whole design. This revision encodes the root and dataset
+trees as section 6.1 says: the root tree is the system dataset's own tree,
+and deadlists, deferred frees, usage and the chunk, refcount and object
+trees take their items when their cards land.
 
 A dataset-tree key is (object u64, kind u8, offset u64), 17 bytes,
 big-endian, so byte order is key order. The byte layout implemented by
@@ -650,8 +659,8 @@ not removed while a pass runs (`ShareError.Rotating`). A locked dataset whose in
 **Damage records.** A file record no copy holds (every copy failed to
 read, hash or, for a gang, verify its header) is damage. The read that
 meets it returns no bytes: it fails `FileError.Damaged`, naming the inode,
-the record and why, and records the range in the open group, once. While
-the root and dataset trees share one tree, a damage record is keyed
+the record and why, and records the range in the open group, once, in the
+file's own dataset. A damage record is keyed
 (0, 8, ino, record index): object 0 is the dataset, as for Orphan items,
 and the key is 25 bytes, big-endian, so the records of a dataset lie in
 one run after its orphans. Its value is 25 bytes, little-endian
@@ -808,6 +817,69 @@ inode high-water marks, so a stamp or inode number seen before a rollback
 is never issued again. The name hash is SipHash-2-4 keyed per dataset, and
 is also the `readdir` cursor.
 
+### 6.1 The datasets of one pool
+
+The uberblock's root Edge names the root tree, which is the tree of the
+system dataset, id 0, as well: a pool with no other dataset is laid out as
+one always was. Every other dataset is a tree of its own, made with its key
+and never without one: its nodes, file records and log records are sealed
+under keys derived from that key (section 12.2), so nothing of it but the
+items below can be read or changed while the key is away. What the pool
+must find without the key is in the root tree, under object 0
+(`src/dataset_item.ritz`; integers in keys big-endian, in values
+little-endian):
+
+| Kind | Key | Value |
+|---|---|---|
+| 17 Dataset record | (0, 17, id u64): 17 bytes | version u16 (1), kind u8 (0 system, 1 user), 5 reserved zero bytes, the group that made it u64, the Edge of its tree's root (80): 96 bytes |
+| 17 Public item | (0, 17, id u64, kind u8, offset u64): 26 bytes | the dataset's own item (0, kind, offset), its value unchanged: the log head (6), the key record (9) and the share items (12 to 16) |
+| 18 Name | (0, 18, parent u64, name hash u64): 25 bytes | the dataset's id u64, then its name (at least one byte) |
+
+A dataset's record sorts just before its public items. The name hash is the
+root directory's (section 6, "The name hash"), the parent is 0 in this
+revision, and two names of one hash are not both taken
+(`TxgError.NameTaken`). An id is one past the highest in the root tree. A
+record of another length or version, an unknown kind, a reserved byte set or
+a bad Edge is refused, and check names the node that holds it
+(`Finding.Dataset`).
+
+A **commit** covers every dataset whose key is loaded: each changed tree is
+written, children first, and its record stored with the new root Edge; then
+the root tree is written and the uberblock names it. One uberblock
+therefore commits all of them or none. Creating a dataset stores its name,
+record, key record and log head in one group. Destroying one, which needs
+no key, frees every block its tree and its log reach and removes its items
+in one group.
+
+**Walks without the key.** Mount, check, scrub and destroy follow a sealed
+tree by the plaintext copies its nodes carry (section 12, F2): a branch's
+Ref copies, and in a leaf an Edge copy for each Extent item, which is how
+they reach the file records. A walk goes over the root tree and its log,
+then each dataset's tree and log in id order. It verifies every block of a
+locked dataset and can mend a copy from another. What it cannot do is name
+the file a lost record is of, so scrub counts such a record lost and the
+first read of it, with the key, notes the damage.
+
+**What the disk may not say.** On a pool without the machine key the root
+tree is plain, so these items are whatever the last writer of the disk left
+there. The walk of a state believes none of the following, and the state is
+damaged, so a mount does not open it for writing:
+
+- a block claimed by two datasets, or by a tree and a log, whole or in part
+  (`Finding.Shared`);
+- a dataset with two names, or a name of the system dataset
+  (`Finding.DatasetName`), which a lookup refuses too;
+- a root written after the state that names it (`Finding.Dataset`): the
+  replay of its log would skip what was synced.
+
+Destroy also refuses a tree that names a block twice or one that is not
+allocated, changing nothing. What a pool without a trusted root cannot tell
+is an older state of a dataset put back whole: every byte of it is one the
+key holder wrote.
+
+A pool whose first dataset beside the system one is about to be made sets
+label feature bit 2 (`FEATURE_DATASETS`, section 2) first.
+
 ## 7. File data
 
 - **Inline:** up to 3,072 bytes live in the inode item, after its header,
@@ -885,7 +957,8 @@ Three invariants make this safe at every instant:
   overwritten. Allocation takes only blocks free in all three: a free made
   in group N names blocks root N-1 reaches, and group N+2 releases it in
   step 3, after its last allocation, so group N+3 is the first that can
-  hand it out again.
+  hand it out again. A rollback's group leaves the states before it
+  behind, so it releases its own frees too.
 - **I2.** An uberblock is written only after everything it reaches is
   behind a completed flush.
 - **I3.** An uberblock is valid or ignored, and writing slot N mod 32
@@ -939,7 +1012,10 @@ intent log is not replayed, and nothing is written to the devices.
 `pool_rollback(devs, to)` (`goliath2 rollback IMAGE`) returns it to
 read-write: it opens that state, rebuilds the space map from the blocks it
 reaches, and commits group highest seen + 1 naming its root, with the
-lineage renewed. The held states then end at the lineage change
+lineage renewed. That group also cuts every dataset's log at the group
+returned to (section 8, "The head"), so none replays what came after it; a
+keyed dataset's log that waited for its key since before then still
+replays. The held states then end at the lineage change
 (`held_states`), so the abandoned states are not read again, and the blocks
 they held come back as free space in that commit. It holds, in the bitmaps it loaded, the intent
 log blocks those states reach that the newest space map does not yet
@@ -990,8 +1066,14 @@ past the state that holds it, 48 bytes:
 | 0 | 8 | block: where the chain's next block goes |
 | 8 | 8 | sequence: the sequence that block carries |
 | 16 | 32 | previous: the hash that block carries as `previous` |
+| 48 | 8 | only in a head a rollback cut: the last group whose records replay |
 
-A value of any other length is refused (`BadLength`).
+A value of any length but 48 and 56 is refused (`BadLength`). A chain's
+first block carries as `previous` the BLAKE3-256 of the dataset id and the
+group that started it, both u64, so a block an earlier chain left at that
+address, any dataset's, is not taken for it (`LogHead.starting`). The commit
+that follows the replay of a cut log writes a head that is not cut, past
+everything the cut left out.
 
 **A log block** is one 4,096-byte block:
 
@@ -1055,6 +1137,13 @@ blocks the same way:
 
 A block whose every copy fails to read is `Torn` too.
 
+The rest of the chain past a `Broken` block, to the block its last one
+reserved, stays allocated while the log waits (`LogGap.past`). A keyed
+dataset's log can wait through any number of the other datasets' commits,
+and a pool that reused the blocks that prove the gap would read it as
+`Torn`, or as the end of the log, at the next load. They are freed with the rest of the log when the dataset is
+destroyed, or a replay goes on past the gap.
+
 **A record** is a kind byte, a body length (u16), the group it changed
 (u64) and the body. A body holds every input of its operation, the time
 and change stamp included, so replay on the state it was made on gives the
@@ -1095,31 +1184,44 @@ sync until a commit, which starts a new chain at a fresh block. A commit
 through the log writes the head at the chain's end into the group, and
 frees the blocks before it as that group's frees (section 8).
 
-**What a state reaches.** A state reaches its head's block, each block of
-the chain that verifies and the block the last of them reserved. Blocks
-written since the newest commit are not in its space map: `pool_open`
-holds them in the bitmaps it loads, and `pool_check` compares the bitmaps
-with them held, so a crash leaves no leak and no double allocation.
+**What a state reaches.** A state reaches its head's block, each block of the
+chain that verifies, the block the last of them reserved, and the blocks past
+a gap. Blocks written since the newest commit are not in its space map:
+`pool_open` holds them in the bitmaps it loads, and `pool_check` compares the
+bitmaps with them held, so a crash leaves no leak and no double allocation.
+Damage can leave one: the block a `Torn` one had reserved, when another
+dataset's commit recorded it, stays allocated, since a damaged block's `next`
+is not proof of whose it is. `pool_check` names it.
 
 **Replay**, on a pool just opened at group M: walk the chain. When it is
-`Broken` and the block after the damage holds a record of a group after M, a synced operation is lost: replay applies nothing and is refused
-(`LogError.Broken`, `VolumeError.LogDamaged`). The pool still opens
-read-only at M (`Groups.refuse_writes`, then `Volume.open`), which is how
-Harland mounts it, and `goliath2 rollback` returns it to read-write. A
-`Torn` block ends the log; the volume reports it (`Volume.torn_log`) and
-Harland logs it. Otherwise take the
-blocks batch by batch, and apply a batch only when its last block is
-present, since an incomplete batch was never acknowledged. Skip records of
-groups up to M, apply those of M + 1, and those of each later group only
-after the GroupClosed of the one before it. Then commit, which moves the
-head past what was walked. A record that does not decode or an operation
-that is refused ends replay with that error and changes nothing durable,
-except an operation that needs a file record no copy holds: that record's
-range is recorded as damage (section 6), the operation changes nothing
-else, and replay carries on, since the operations after it were
-acknowledged too (the proposal's 6.2, step 4). Records written as copies of their bytes need no block outside the log;
-the proposal's `WriteRecord` and `ShareRecord`, which name a record
-already on the device, are not encoded by this revision.
+`Broken` and the block after the damage holds a record of a group after M, a
+synced operation is lost: replay applies nothing and is refused
+(`LogError.Broken`, `VolumeError.LogDamaged`). The pool still opens read-only
+at M (`Groups.refuse_writes`, then `Volume.open`), which is how Harland mounts
+it, and `goliath2 rollback` returns it to read-write. A keyed dataset's
+`Broken` log refuses only its own key: Harland leaves that home locked and
+says why in its log, and the rest of the pool goes on. When M holds everything
+past the gap, or a rollback cut the log, the gap ends the log instead, a cut
+one's reported as a `Torn` block is, and a new chain starts at a fresh block.
+In a cut log a block the dataset's key does not open ends the log and is
+reported the same way: a load after the group returned to sealed it under a
+key entry that state's record does not have. A `Torn` block ends the log; the
+volume reports it (`Volume.torn_log`) and Harland logs it. Otherwise take the
+blocks batch by batch, and apply a batch only when its last block is present,
+since an incomplete batch was never acknowledged. Skip records of groups up to
+M (of a dataset beside the system one, the group its own tree was last written
+in, since other datasets' commits move the pool's M and not its log), apply
+those of M + 1, and those of each later group only after the GroupClosed of
+the one before it. Then commit, which moves the head past what was walked.
+Such a dataset's first record applied starts at whatever later group first
+changed it. A record that does not decode or an operation that is refused ends
+replay with that error and changes nothing durable, except an operation that
+needs a file record no copy holds: that record's range is recorded as damage
+(section 6), the operation changes nothing else, and replay carries on, since
+the operations after it were acknowledged too (the proposal's 6.2, step 4).
+Records written as copies of their bytes need no block outside the log; the
+proposal's `WriteRecord` and `ShareRecord`, which name a record already on the
+device, are not encoded by this revision.
 
 ## 9. Versioning
 
@@ -1267,6 +1369,12 @@ what it has been shown not to do.
   decode is refused by replay and named by `pool_check`.
   `test/test_zil_chain.ritz` flips each header byte of a synced block: the
   walk never takes it for the end of the log.
+- **Damage beside other datasets.** `test/test_dataset_damage.ritz` damages
+  one dataset's log and checks that its load is refused by name, still so
+  after twelve commits of the others, that a rollback or a destroy clears
+  it and leaks nothing, that a rollback keeps a sync older than its target,
+  that a new log never continues a stale one, and that a dataset in a full pool opens, is emptied
+  and is destroyed.
 - **Tampering.** `test/test_tamper.ritz` flips stored bytes of a pool whose
   dataset has its own key: a file record (scrub names it without the key),
   a node, the node that holds the dataset record, the chunk table, a bitmap,
@@ -1290,6 +1398,17 @@ what it has been shown not to do.
   a locked dataset. Sealed bitmap pages, chunk tables and nodes round-trip
   and refuse a flipped ciphertext byte (hash) and a flipped tag (AEAD) in
   `test_chunk_bitmap.ritz`, `test_chunk_table.ritz` and `test_tree_block.ritz`.
+
+- **The datasets of one pool.** `test/test_dataset_item.ritz` pins the root
+  tree's items and their refusals. `test/test_datasets.ritz` keys two
+  datasets apart, locks one while the other is read, replays one's log past
+  commits of the other, destroys one locked and one open with every block
+  back, rotates one's key, and scrubs and checks them without a key.
+  `test/test_dataset_crash.ritz` cuts the power after every write of a
+  commit and of a sync that touch both: each comes back whole and of the
+  same group. `test/test_sec_datasets.ritz` stores what a disk writer
+  could: every refusal of section 6.1, a scrub cursor out of range, and a
+  leaf whose Edge copies differ from its items.
 
 - **Inline files over the groups.** `test/test_file_data.ritz` creates,
   writes, reads and truncates inline files through the groups and reads
@@ -1333,9 +1452,9 @@ metadata and the system dataset under the machine key, each user or shared
 dataset under its own master key. K2 encrypts pool metadata and the system
 dataset under the machine key (F1 to F4, F7; section 12.1), and a user
 dataset's file records and intent log under its own key (F6, F8; section
-12.2). A user dataset's tree nodes stay under the machine key until the
-root tree holds the dataset record and the dataset tree is a tree of its
-own; the rest is plain until its card lands. Each delta below is checked against what G1 already writes
+12.2). A dataset beside the system one has its tree nodes under its own key
+too (section 6.1); the system dataset's nodes are the root tree's, under the
+machine key when the pool has one, and plain when it does not. Each delta below is checked against what G1 already writes
 (`src/label.ritz`, `uberblock.ritz`, `ref.ritz`, `node.ritz`,
 `chunk.ritz`, `chunk_table.ritz`, `chunk_bitmap.ritz`). Each delta's card
 fixes its byte layout and changes this page, the decoder and its layout
@@ -1344,11 +1463,11 @@ test in the same commit (section 10).
 | # | Structure | Delta | Fits G1's format? | Card |
 |---|---|---|---|---|
 | F1 | Ref (section 4) | An encrypted Ref's stored bytes are the ciphertext and a 16-byte tag. `Raw`: stored = logical + 16. `Lz4`: stored ≤ logical + 16. `ref_decode` relaxes its length rule only when the encrypted flag is set. | Yes. The encrypted flag, key index and counter are already laid out and zero today | K2 #6004 |
-| F2 | Tree node (section 5) | Header flag bit 0, *encrypted*. The stored body is the ciphertext of the items, a 16-byte tag, and a plaintext copy of each Ref in the body (56 bytes each, in Place order). The parent's Ref covers all of it. A reader refuses a node whose decrypted Ref differs from its copy. Under the flag, a `Raw` node's stored length is its raw length + 16 + 56 × Refs. | Yes. The flags byte at 17 is refused when non-zero today, so an older reader refuses an encrypted node | K2 #6004 (pool trees and dataset trees) |
+| F2 | Tree node (section 5) | Header flag bit 0, *encrypted*. The stored body is the ciphertext of the items, a 16-byte tag, and a plaintext copy of each Ref in the body (56 bytes each, in Place order). The parent's Ref covers all of it. A reader refuses a node whose decrypted Ref differs from its copy. Under the flag, a `Raw` node's stored length is its raw length + 16 + 56 × Refs. A leaf of a dataset beside the system one carries an 80-byte Edge copy per Extent item, in item order, in the Refs' place: file records are what a walk without the key must reach. The copies are under the parent's Ref, and a reader with the key refuses a leaf whose items differ from them. | Yes. The flags byte at 17 is refused when non-zero today, so an older reader refuses an encrypted node | K2 #6004 (pool trees and dataset trees) |
 | F3 | Uberblock (section 2) | An Edge (80 bytes) to the machine key's key-table block, at the start of the reserved region (offset 400). | Yes. It takes 80 of the 560 reserved bytes | K2 #6004 |
 | F4 | Machine key table | A new plaintext block (magic `GKT2`): the header, then (key index u32, generation u32, salt [16]u8) per entry. It is copied on write like any block, and its hash is in the F3 Ref. | Yes. It is a new structure | K2 #6004 |
 | F5 | Pool label (section 2) | Incompatible feature bit 0, *encryption*. Machine-key keyslots (passphrase, recovery, TPM) in bytes 112 to 4,096, which are zero today and covered by the label hash. A keyslot change rewrites the four labels one at a time, and any one that verifies will do. | Yes. Bytes 112 to 4,096 are refused when non-zero today | K6 #6007 (passphrase and recovery slots), K7 #6008 (TPM slot) |
-| F6 | Root tree items (section 6) | The dataset record gains the key family id, the master key generation, a MAC under the dataset's key, and for a drop box the drop public key and an Edge to the staging tree. New items: a key table per key family, a member slot per (dataset, member key id) holding an X25519 sealed box, and the re-key cursor. | Yes. G1 encodes no root-tree item yet. Until the root tree exists, the record, with the family's key table inside it, is the dataset tree's item (0, 9, 0) (section 12.2) | K2 #6004 (record, key table). K5 #6006: member and drop slots, drop entries and the re-key cursor are encoded (section 6, "Share items"), items of the dataset tree until the root tree exists; the record carries the generation and, during a rotation, the retiring key |
+| F6 | Root tree items (section 6) | The dataset record gains the key family id, the master key generation, a MAC under the dataset's key, and for a drop box the drop public key and an Edge to the staging tree. New items: a key table per key family, a member slot per (dataset, member key id) holding an X25519 sealed box, and the re-key cursor. | Yes. The record, with the family's key table inside it, is the item (0, 9, 0) of the dataset (section 12.2), which for a dataset beside the system one is stored in the root tree (section 6.1) | K2 #6004 (record, key table). K5 #6006: member and drop slots, drop entries and the re-key cursor are encoded (section 6, "Share items"), stored where the record is; the record carries the generation and, during a rotation, the retiring key |
 | F7 | Chunk table and bitmap pages (section 3) | Encrypted under the machine key. A bitmap page is sealed in place: its slot in the chunk item carries the key index, the counter and the 16-byte tag, so the page stays one block. The chunk table's items are sealed with its header as associated data; the header carries the key index, counter and tag. Both hashes are over the stored bytes. | Not in G1: its 40-byte slot and 48-byte table header had no room for a key index, a nonce or a tag. Decision #6023 (Option A) revised the format: the slot is 68 bytes, the item 364, and the table is version 2 with an 80-byte header and its items after it, 11 to a block. G1 images are not migrated | K2 #6004 |
 | F8 | Intent log records (section 8) | Encrypted under the dataset's key, header plain, as section 6.16 says: the payload is the counter, the ciphertext and a 16-byte tag, the key index is in the header's word at 12 and its flag in bit 1, and the hash covers the stored bytes. | Yes. The word at 12 and bit 1 were refused when set | K2 #6004 |
 
@@ -1432,8 +1551,9 @@ Refs', so an entry a log still needs is not dropped before its replay.
 
 ### 12.2 A dataset's own key
 
-A dataset given a key (`Volume.assign_key`) seals its file records and
-log records under keys derived from its master key, and a mount opens it
+A dataset made with a key (`Volume.create_dataset`), or the system dataset
+given one (`Volume.assign_key`), seals its file records and log records
+under keys derived from its master key, and a mount opens it
 locked (`load_key` and `unload_key`, section 6). Its record (F6,
 `src/dataset_key.ritz`) is the value of item (0, 9, 0), integers
 little-endian:
@@ -1456,8 +1576,8 @@ or a length that is neither form's for the count, indices below
 generation or with its reserved field set. While the retiring key is held,
 an entry of its generation opens under keys derived from it: a rotation's
 records read until the re-key pass has written them again, across mounts.
-New entries name the record's generation, and the pass's last step drops
-the retiring key and every entry of another generation. A dataset table's indices start at `0x8000_0000`
+New entries name the record's generation, and the pass's last step writes every node of
+such a dataset again, then drops the retiring key and every entry of another generation. A dataset table's indices start at `0x8000_0000`
 and a machine table's stay below it, so the index a Ref or log block
 names says which table holds its salt. `load_key` refuses a key whose
 check does not match (`WrongKey`) and, with the right key, a record whose
@@ -1467,7 +1587,8 @@ Each load that writes (and `assign_key`) adds an entry with a salt from
 the system's random source, refusing one an entry already holds
 (`KeyError.SaltReused`), and commits the record before anything is sealed
 under it. Its keys are HKDF-SHA256 with the entry's salt, the dataset's
-master key and the purposes `goliath2 data` and `goliath2 log`, so no
+master key and the purposes `goliath2 data`, `goliath2 log` and, for the
+nodes of a dataset beside the system one, `goliath2 node`, so no
 (key, nonce) pair repeats across loads, mounts or copies of an image. The
 same load drops every entry that no node, record or log block of the held
 states names (the mount's walk) and that no earlier load of the volume

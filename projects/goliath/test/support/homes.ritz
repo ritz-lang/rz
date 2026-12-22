@@ -1,0 +1,157 @@
+# Pools holding keyed datasets beside the system one, named "a" and "b": the
+# helpers the dataset tests share.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import goliath.dataset_key { DatasetKey }
+import goliath.pool_mount { PoolDevices }
+import goliath.pool_space { PoolSpace }
+import goliath.txg { Groups }
+import goliath.volume { Volume, VolumeError, MODE_DIR, volume_open_logged }
+import test.support.file_volume { bytes_of, same }
+import test.support.sim_device { SIM_UNLIMITED }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { formatted_set, opened, checks_clean }
+
+pub type Pool = Groups<PoolDevices<SimLabels>, PoolSpace>
+pub type Vol = Volume<PoolDevices<SimLabels>, PoolSpace>
+
+pub const T1: i64 = 1000
+pub const T2: i64 = 2000
+
+pub const KEY_A: u8 = 1
+pub const KEY_B: u8 = 2
+
+# A key whose bytes are `seed`, `seed + 1`, ...
+pub fn key_of(seed: u8) -> DatasetKey
+    var raw: [32]u8 = [0; 32]
+    for i in 0..32
+        raw[i] = seed +% (i as u8)
+    match DatasetKey.from_bytes(@raw)
+        Ok(k) => k
+        Err(_) => unreachable("32 bytes are a dataset key")
+
+# A salt no other load in a test draws: `n` and a fixed tail.
+pub fn salt(n: u8) -> [16]u8
+    var out: [16]u8 = [0x5C; 16]
+    out[0] = n
+    out
+
+[[test_helper]]
+pub fn logged(g: Pool) -> Vol
+    let id: [16]u8 = g.device().pool_id()
+    match volume_open_logged(g, T1, id)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "the volume opens with its log"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+pub fn ok(r: Result<(), VolumeError>)
+    match r
+        Ok(_) => pass
+        Err(why) =>
+            eprintln("refused: {why.phrase()}")
+            assert false, "the operation runs"
+
+# The refusal of an operation that must not run.
+[[test_helper]]
+pub fn refused<T>(r: Result<T, VolumeError>, want: StrView)
+    match r
+        Ok(_) =>
+            assert false, "the operation is refused"
+        Err(why) =>
+            if not why.phrase().eq(want)
+                eprintln("refused: {why.phrase()}")
+            assert why.phrase().eq(want), "refused for the expected reason"
+
+pub const LOCKED: StrView = "the dataset is locked: its key is not loaded"
+pub const IO: StrView = "the pool's devices could not be read"
+pub const NOT_FOUND: StrView = "no such file"
+
+[[test_helper]]
+pub fn commit_now(v: @&Vol)
+    match v.commit()
+        Ok(_) => pass
+        Err(why) =>
+            eprintln("refused: {why.phrase()}")
+            assert false, "the volume commits"
+
+# Make the dataset `name` under key `seed`, selected.
+[[test_helper]]
+pub fn made(v: @&Vol, name: StrView, seed: u8) -> u64
+    match v.create_dataset(name, key_of(seed), salt(seed), MODE_DIR, T1)
+        Ok(id) => id
+        Err(why) =>
+            eprintln("refused: {why.phrase()}")
+            assert false, "the dataset is made"
+            0
+
+# Hold the dataset `name`, selected.
+[[test_helper]]
+pub fn held(v: @&Vol, name: StrView) -> u64
+    match v.open_dataset(name)
+        Ok(found) =>
+            match found
+                Some(id) => return id
+                None => pass
+        Err(why) => eprintln("refused: {why.phrase()}")
+    assert false, "the dataset opens"
+    0
+
+[[test_helper]]
+pub fn put(v: @&Vol, path: StrView, len: i64, seed: i64)
+    let data: Vec<u8> = bytes_of(len, seed)
+    ok(v.write(path, data[0..len], None, false, T2))
+
+# The file at `path` holds `bytes_of(len, seed)`.
+[[test_helper]]
+pub fn holds(v: @&Vol, path: StrView, len: i64, seed: i64)
+    let want: Vec<u8> = bytes_of(len, seed)
+    match v.read(path)
+        Ok(data) =>
+            same(@data, @want)
+        Err(why) =>
+            eprintln("refused: {why.phrase()}")
+            assert false, "the file reads"
+
+# A pool of `devices` devices whose system dataset holds /s and whose
+# datasets "a" and "b" hold /f, all committed; the system one is selected.
+[[test_helper]]
+pub fn two_homes(devices: i64) -> Vol
+    var v: Vol = logged(opened(formatted_set(devices)))
+    put(@&v, "/s", 5000, 1)
+    made(@&v, "a", KEY_A)
+    put(@&v, "/f", 9000, 2)
+    made(@&v, "b", KEY_B)
+    put(@&v, "/f", 9000, 3)
+    ok(v.select(0))
+    commit_now(@&v)
+    v
+
+# A second set of devices holding what `devs` holds.
+pub fn copied(devs: @Vec<SimLabels>) -> Vec<SimLabels>
+    var out: Vec<SimLabels> = vec_new<SimLabels>()
+    for i in 0..devs.len()
+        out.push(SimLabels { sim: devs[i].sim.copy() })
+    out
+
+# The devices of `v`, powered off and on again, losing what was not flushed.
+[[test_helper]]
+pub fn powered_off(v: Vol) -> Vec<SimLabels>
+    var devs: Vec<SimLabels> = v.into_groups().close().close()
+    for d in 0..devs.len()
+        devs[d].sim.power_loss()
+        devs[d].sim.set_write_calls(SIM_UNLIMITED)
+    devs
+
+[[test_helper]]
+pub fn crashed(v: Vol) -> Vol
+    logged(opened(powered_off(v)))
+
+[[test_helper]]
+pub fn clean(v: Vol)
+    let devs: Vec<SimLabels> = v.into_groups().close().close()
+    checks_clean(devs[0..devs.len()])

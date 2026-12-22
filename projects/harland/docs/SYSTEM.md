@@ -329,8 +329,11 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
   ([`K/fs/storage_claim.ritz`](../kernel/src/fs/storage_claim.ritz)).
 - **Layout** ([`K/fs/layout.ritz`](../kernel/src/fs/layout.ritz)): the
   pool's root holds `var` and `home` and nothing else, so a persistent
-  path names the same entry in the pool. They are directories of one
-  dataset, not two datasets: a Goliath 2 pool has one directory tree. A
+  path names the same entry in the pool. Both are directories of the
+  pool's system dataset; `/home/<user>` is a dataset of its own under the
+  user's key, from the first login that hands the kernel that key, and
+  reads as locked (`EACCES`) while no session holds it
+  ([`PERSISTENT_TREE.md`](PERSISTENT_TREE.md) section 7). A
   pool from before both persisted holds one subtree at its root; the mount
   moves it, once, under `/var`, or under `/home` when the command line
   still carries the older `home-mount` word, which routes nothing now.

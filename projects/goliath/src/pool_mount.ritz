@@ -58,7 +58,7 @@ import ritzlib.span { span_from_vec }
 import cryptosec.hash { HashId }
 import goliath.format { BLOCK_SIZE, LABEL_COUNT, Hash256 }
 import goliath.ref { Edge, Laddr }
-import goliath.label { PoolLabel, FEATURE_COMMIT_MARKERS, label_verify }
+import goliath.label { PoolLabel, FEATURE_COMMIT_MARKERS, FEATURE_DATASETS, label_verify }
 import goliath.uberblock { Uberblock }
 import goliath.uberblock_ring {
     DeviceError, LabelDevice, RingError, Ring, RingScan, label_byte, ring_import, ring_commit_on,
@@ -89,12 +89,13 @@ import goliath.pool_text { key_error_name }
 import goliath.pool_key { MachineKey, KeyTable, KeyError, PoolKeys, RecordKeys, Sealer }
 import goliath.pool_finding { Finding }
 import goliath.pool_check { held_states }
-import goliath.pool_walk { Held, ChainBlock }
+import goliath.dataset_item { SYSTEM_DATASET, public_item_key }
+import goliath.pool_walk { Held, ChainBlock, NamedKey }
 import goliath.pool_copies {
     PageCopy, Resilvered, StateRuns, finding_copy, runs_of, own_txg, resilver
 }
 import goliath.zil_chain { CopySource }
-import goliath.zil_block { log_block_open }
+import goliath.zil_block { log_block_open, log_head_cut, log_head_key }
 
 # Why a pool could not be opened.
 pub enum MountError
@@ -234,7 +235,7 @@ pub struct PoolDevices<D>
     renew_lineage: bool         # the next commit forks history: its lineage is the next one
     scanning: bool              # a block no copy holds is looked for by hash (salvage)
     scan: BlockScan
-    named_keys: Vec<u32>        # each key index a block of the held states names
+    named_keys: Vec<NamedKey>   # each key index a block of the held states names, by dataset
 
 impl<D: LabelDevice> PoolDevices<D>
     # The devices of a salvage mount of state `next`, its blocks placed by
@@ -259,7 +260,7 @@ impl<D: LabelDevice> PoolDevices<D>
             renew_lineage: false,
             scanning: scanning,
             scan: BlockScan.new(),
-            named_keys: vec_new<u32>(),
+            named_keys: vec_new<NamedKey>(),
         }
 
     pub fn count(self: @PoolDevices<D>) -> i64
@@ -564,16 +565,24 @@ impl<D: LabelDevice> CopySource for PoolDevices<D>
         self.read_one(copy, at, into)
 
 # Each key index a node, record or log block of the held states `reach` names.
-fn keys_named(reach: @Vec<StateRuns>) -> Vec<u32>
-    var named: Vec<u32> = vec_new<u32>()
+fn keys_named(reach: @Vec<StateRuns>) -> Vec<NamedKey>
+    var named: Vec<NamedKey> = vec_new<NamedKey>()
     for s in 0..reach.len()
         for k in reach[s].held.keys
             named.push(k)
     named
 
+# The key indices of `named` that blocks of `dataset` name.
+fn named_by(named: @Vec<NamedKey>, dataset: u64) -> Vec<u32>
+    var out: Vec<u32> = vec_new<u32>()
+    for i in 0..named.len()
+        if named[i].dataset == dataset
+            out.push(named[i].index)
+    out
+
 impl<D: LabelDevice> RecordStore for PoolDevices<D>
-    fn named_keys(self: @&PoolDevices<D>) -> Vec<u32>
-        self.named_keys.clone()
+    fn named_keys(self: @&PoolDevices<D>, dataset: u64) -> Vec<u32>
+        named_by(@self.named_keys, dataset)
 
     fn record_copies(self: @&PoolDevices<D>, at: Laddr) -> i64
         self.map.copies(at)
@@ -607,6 +616,28 @@ impl<D: LabelDevice> RootSink for PoolDevices<D>
     fn flush(self: @&PoolDevices<D>) -> Result<(), StoreError>
         self.write_repairs()?
         self.drop_unflushable()?
+        Ok(())
+
+    # FEATURE_DATASETS in every label of every present device, each in
+    # place. It is durable before the first commit that needs it: that
+    # commit's flush comes before its uberblock.
+    fn mark_datasets(self: @&PoolDevices<D>) -> Result<(), StoreError>
+        if self.read_only
+            return Err(StoreError.ReadOnly)
+        for d in 0..self.devs.len()
+            if not self.present[d]
+                continue
+            var label: PoolLabel = match device_label<D>(@&self.devs[d])
+                Ok(found) =>
+                    match found
+                        Some(l) => l
+                        None => return Err(StoreError.Io)
+                Err(_) => return Err(StoreError.Io)
+            if (label.incompat & FEATURE_DATASETS) != 0
+                continue
+            label.incompat = label.incompat | FEATURE_DATASETS
+            if pool_relabel<D>(@&self.devs[d], @label).is_err()
+                return Err(StoreError.Io)
         Ok(())
 
     fn write_block(self: @&PoolDevices<D>, at: Laddr, from: [u8]) -> Result<(), StoreError>
@@ -1295,8 +1326,9 @@ fn heal_log<D: LabelDevice>(
 # Return the pool on `devs` to read-write at the state of group `to`, one of
 # the held states older than the newest: commit a group numbered the highest
 # seen plus one that names that state's tree, in a new lineage, and return the
-# pool open at it. The states between and the damaged newest are history the
-# pool no longer has; their blocks are free space again after it.
+# pool open at it. A dataset's intent log replays nothing past group `to`. The
+# states between and the damaged newest are history the pool no longer has;
+# their blocks are free space again after it.
 pub fn pool_rollback<D: LabelDevice + NodeStore>(
     devs: Vec<D>,
     to: u64,
@@ -1372,9 +1404,42 @@ fn rollback_under<D: LabelDevice + NodeStore>(
     if target.bootstrap_count > 0
         let theirs: FreeRun = table_run(@target)
         g.free_made_in(0, theirs.at, theirs.blocks)
+    g.leave_older()
+    match cut_logs<D>(@&g, to)
+        Ok(_) => pass
+        Err(why) => return Err(MountError.Txg(why))
     match g.commit()
         Ok(_) => Ok(g)
         Err(why) => Err(MountError.Txg(why))
+
+# Cut every dataset's intent log in the open group at group `to`, no key
+# needed. A log that waited for its key since before `to` still holds syncs
+# the state returned to never committed: only what is past `to` goes.
+fn cut_logs<D: LabelDevice + NodeStore>(
+    g: @&Groups<PoolDevices<D>, PoolSpace>,
+    to: u64,
+) -> Result<(), TxgError>
+    let own: [17]u8 = log_head_key()
+    cut_log<D>(g, @own, to)?
+    let ids: Vec<u64> = g.dataset_ids()?
+    for i in 0..ids.len()
+        let key: [26]u8 = public_item_key(ids[i], @own)
+        cut_log<D>(g, @key, to)?
+    Ok(())
+
+# Cut the root tree's log head `key` at group `to`. One that does not decode
+# is left for `pool_check` to name.
+fn cut_log<D: LabelDevice + NodeStore>(
+    g: @&Groups<PoolDevices<D>, PoolSpace>,
+    key: [u8],
+    to: u64,
+) -> Result<(), TxgError>
+    let stored: Vec<u8> = match g.get(key)?
+        Some(v) => v
+        None => return Ok(())
+    match log_head_cut(stored[0..stored.len()], to)
+        Ok(cut) => g.insert(key, @cut)
+        Err(_) => Ok(())
 
 # The chunk table run `uber` names.
 fn table_run(uber: @Uberblock) -> FreeRun
@@ -1400,7 +1465,8 @@ fn rollback_key_tables(newest: @Uberblock, target: @Uberblock) -> Vec<Laddr>
 # records, and each chunk's bitmap pages in `table`. An entry no other
 # block names belongs to a mount whose blocks are all gone.
 fn keys_in_use(reach: @Vec<StateRuns>, table: @ChunkTable) -> Vec<u32>
-    var used: Vec<u32> = keys_named(reach)
+    let named: Vec<NamedKey> = keys_named(reach)
+    var used: Vec<u32> = named_by(@named, SYSTEM_DATASET)
     for c in 0..table.items.len()
         for p in 0..table.items[c].bitmap_page_count as i64
             used.push(table.items[c].bitmap_pages[p].key_index)

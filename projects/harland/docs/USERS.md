@@ -301,6 +301,10 @@ logout the session ends its job, then the key is unloaded and wiped, and
 cached plaintext for the dataset is dropped. Lock keeps the key loaded,
 because the session's processes are still running.
 
+The kernel's part: `HomeKeyLoad` opens `/home/<user>` as a dataset of the
+storage pool, making it and moving the plain directory in the first time,
+and the end of the key's last job locks it (PERSISTENT_TREE.md section 7).
+
 ### Sharing
 
 A shared dataset has its own random master key, stored once per member,

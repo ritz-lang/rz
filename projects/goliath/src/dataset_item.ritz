@@ -1,0 +1,183 @@
+# dataset_item: the root tree's items about the pool's other datasets
+# (docs/GOLIATH2_FORMAT.md section 6.1)
+#
+# The root tree, the one the uberblock names, is the system dataset's own
+# tree and dataset 0. Every other dataset is a tree of its own, sealed under
+# its own key, and what the pool must find without that key is an item of
+# the root tree. All are of object 0:
+#
+#   (0, 17, id)                     the dataset record: what the dataset is and where its tree is
+#   (0, 17, id, kind, offset)       the dataset's public item (kind, offset)
+#   (0, 18, parent, name hash)      the dataset of that name under dataset `parent`
+#
+# A public item is one the dataset itself names (LOG_OBJECT, kind, offset):
+# its log head, its key record and its share items. The values are the same
+# in either place. Integers in keys are big-endian, in values little-endian.
+#
+#   record     0  version u16 (1)     namespace  0  id   u64
+#              2  kind    u8                     8  name bytes
+#              3  reserved 5 x u8
+#              8  created u64 (group)
+#              16 root    Edge (80 bytes)
+
+import ritzlib.gvec { Vec, vec_with_cap, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.strview { StrView }
+import ritzlib.endian {
+    endian_read_u16_le, endian_read_u64_be, endian_read_u64_le, endian_write_u16_le,
+    endian_write_u64_be, endian_write_u64_le
+}
+import goliath.format { FormatError }
+import goliath.ref { Edge, EDGE_SIZE, edge_decode, edge_encode }
+import goliath.record { LINK_KEY_SIZE, link_key }
+import goliath.zil_block { LOG_OBJECT, KIND_LOG }
+import goliath.dataset_key { KIND_DATASET, KIND_SHARE, KIND_REKEY }
+
+# The root tree, which is also the system dataset's.
+pub const SYSTEM_DATASET: u64 = 0
+
+pub const KIND_TREE: u8 = 17
+pub const KIND_NAME: u8 = 18
+
+pub const PUBLIC_KEY_SIZE: i64 = 26
+pub const NAME_KEY_SIZE: i64 = 25
+
+const KEY_KIND_OFF: i64 = 8
+const KEY_ID_OFF: i64 = 9
+pub const PUBLIC_KIND_OFF: i64 = 17
+const KEY_PUBLIC_OFFSET_OFF: i64 = 18
+const KEY_NAME_HASH_OFF: i64 = 17
+
+pub const TREE_ITEM_VERSION: u16 = 1
+pub const TREE_ITEM_SIZE: i64 = 16 + EDGE_SIZE
+const ITEM_KIND_OFF: i64 = 2
+const ITEM_RESERVED_OFF: i64 = 3
+const ITEM_CREATED_OFF: i64 = 8
+const ITEM_ROOT_OFF: i64 = 16
+const NAME_VALUE_OFF: i64 = 8
+
+# What a dataset of the pool is for.
+pub enum DatasetKind: u8
+    System = 0
+    User = 1                    # a user's home
+
+# A dataset record.
+pub struct TreeItem
+    kind: DatasetKind
+    created: u64                # the group that made the dataset
+    root: Edge                  # its tree's committed root
+
+# The key of dataset `id`'s record.
+pub fn tree_item_key(id: u64) -> [17]u8
+    link_key(LOG_OBJECT, KIND_TREE, id)
+
+# The dataset whose record `key` is the key of.
+pub fn tree_item_id(key: [u8]) -> Option<u64>
+    if key.len != LINK_KEY_SIZE or not of_kind(key, KIND_TREE)
+        return None
+    Some(endian_read_u64_be(key, KEY_ID_OFF))
+
+fn of_kind(key: [u8], kind: u8) -> bool
+    endian_read_u64_be(key, 0) == LOG_OBJECT and key[KEY_KIND_OFF] == kind
+
+# True for the key a dataset gives one of its public items.
+pub fn is_public_key(key: [u8]) -> bool
+    if key.len != LINK_KEY_SIZE or endian_read_u64_be(key, 0) != LOG_OBJECT
+        return false
+    let kind: u8 = key[KEY_KIND_OFF]
+    kind == KIND_LOG or kind == KIND_DATASET or (kind >= KIND_SHARE and kind <= KIND_REKEY)
+
+# The root tree's key for dataset `id`'s public item `key` (is_public_key).
+pub fn public_item_key(id: u64, key: [u8]) -> [26]u8
+    var out: [26]u8 = [0; 26]
+    endian_write_u64_be(@out, 0, LOG_OBJECT)
+    out[KEY_KIND_OFF] = KIND_TREE
+    endian_write_u64_be(@out, KEY_ID_OFF, id)
+    out[PUBLIC_KIND_OFF] = key[KEY_KIND_OFF]
+    for i in 0..8
+        out[KEY_PUBLIC_OFFSET_OFF + i] = key[KEY_ID_OFF + i]
+    out
+
+# True for the root tree's key of some dataset's public item, whose kind is
+# byte PUBLIC_KIND_OFF of it.
+pub fn is_public_item(key: [u8]) -> bool
+    key.len == PUBLIC_KEY_SIZE and of_kind(key, KIND_TREE)
+
+# The key dataset `id` itself gives the public item stored under `key`;
+# None when `key` is not one of that dataset's.
+pub fn public_item_own_key(id: u64, key: [u8]) -> Option<[17]u8>
+    if not is_public_item(key)
+        return None
+    if endian_read_u64_be(key, KEY_ID_OFF) != id
+        return None
+    let offset: u64 = endian_read_u64_be(key, KEY_PUBLIC_OFFSET_OFF)
+    Some(link_key(LOG_OBJECT, key[PUBLIC_KIND_OFF], offset))
+
+# True when `key` is dataset `id`'s record or one of its public items.
+pub fn is_item_of(id: u64, key: [u8]) -> bool
+    if key.len != LINK_KEY_SIZE and key.len != PUBLIC_KEY_SIZE
+        return false
+    of_kind(key, KIND_TREE) and endian_read_u64_be(key, KEY_ID_OFF) == id
+
+# The key of the name hashing to `hash` under dataset `parent`.
+pub fn name_item_key(parent: u64, hash: u64) -> [25]u8
+    var out: [25]u8 = [0; 25]
+    endian_write_u64_be(@out, 0, LOG_OBJECT)
+    out[KEY_KIND_OFF] = KIND_NAME
+    endian_write_u64_be(@out, KEY_ID_OFF, parent)
+    endian_write_u64_be(@out, KEY_NAME_HASH_OFF, hash)
+    out
+
+pub fn is_name_key(key: [u8]) -> bool
+    key.len == NAME_KEY_SIZE and of_kind(key, KIND_NAME)
+
+# A namespace item's value: dataset `id` is named `name`.
+pub fn name_item_encode(id: u64, name: StrView) -> Vec<u8>
+    var out: Vec<u8> = vec_with_cap<u8>(NAME_VALUE_OFF + name.len())
+    var id_bytes: [8]u8 = [0; 8]
+    endian_write_u64_le(@id_bytes, 0, id)
+    out.push_span(@id_bytes)
+    out.push_span(span_from_strview(name))
+    out
+
+# A namespace item: a dataset and its name, a view into the item's value.
+pub struct NameItem
+    id: u64
+    name: [u8]
+
+# The namespace item in `value`; Short when it holds no name.
+pub fn name_item_decode(value: [u8]) -> Result<NameItem, FormatError>
+    if value.len <= NAME_VALUE_OFF
+        return Err(FormatError.Short)
+    Ok(NameItem { id: endian_read_u64_le(value, 0), name: value[NAME_VALUE_OFF..value.len] })
+
+impl TreeItem
+    pub fn encode(self: @TreeItem) -> Result<Vec<u8>, FormatError>
+        var out: Vec<u8> = vec_zeroed<u8>(TREE_ITEM_SIZE)
+        endian_write_u16_le(out[0..TREE_ITEM_SIZE], 0, TREE_ITEM_VERSION)
+        out[ITEM_KIND_OFF] = self.kind as u8
+        endian_write_u64_le(out[0..TREE_ITEM_SIZE], ITEM_CREATED_OFF, self.created)
+        edge_encode(@self.root, out[ITEM_ROOT_OFF..TREE_ITEM_SIZE])?
+        Ok(out)
+
+    # The dataset record in `value`. Refuses another length or version, a
+    # kind this reader does not know, a reserved byte set and a bad Edge.
+    pub fn decode(value: [u8]) -> Result<TreeItem, FormatError>
+        if value.len != TREE_ITEM_SIZE
+            return Err(FormatError.BadLength(value.len as u32))
+        let version: u16 = endian_read_u16_le(value, 0)
+        if version != TREE_ITEM_VERSION
+            return Err(FormatError.BadVersion(version))
+        let kind: DatasetKind = match DatasetKind.from(value[ITEM_KIND_OFF])
+            Some(k) => k
+            None => return Err(FormatError.BadKind(value[ITEM_KIND_OFF]))
+        for i in ITEM_RESERVED_OFF..ITEM_CREATED_OFF
+            if value[i] != 0
+                return Err(FormatError.Reserved)
+        Ok(TreeItem {
+            kind: kind,
+            created: endian_read_u64_le(value, ITEM_CREATED_OFF),
+            root: edge_decode(value[ITEM_ROOT_OFF..TREE_ITEM_SIZE])?,
+        })

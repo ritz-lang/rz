@@ -35,13 +35,22 @@
 # records a truncate has still to drop waits: the volume commits until they
 # are gone. An open finishes every pending truncate before it takes writes.
 #
+# A pool holds more than one dataset: the system dataset the volume opens on,
+# and any beside it, each a tree with its own paths, inode numbers, log and
+# key (`create_dataset`, `open_dataset`). Operations go to the one `select`
+# chose; a handle belongs to the dataset it was opened in. One commit takes
+# every dataset whose key is loaded, and one that is locked changes only once
+# it is loaded again. A dataset beside the system one is keyed from its first
+# block, so nothing of it but its shape is ever readable without the key.
+#
 # A keyed volume holds its dataset record (dataset_key.ritz) and opens
 # locked: its tree is not read past the record and its log is not replayed
 # until `load_key`. While locked, every operation in it fails with Locked,
 # handles opened before included. A loaded key seals the dataset's file
-# records and log records under keys of its own, so the machine key alone
-# opens neither; `unload_key` commits, wipes what the volume read and drops
-# the key and the keys derived from it.
+# records and log records under keys of its own, and beside the system
+# dataset its tree's nodes, so the machine key alone opens none of them;
+# `unload_key` commits, wipes what the volume read and drops the key and the
+# keys derived from it.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed, vec_from_span }
 import ritzlib.endian { endian_read_u64_be }
@@ -49,7 +58,7 @@ import ritzlib.hashmap { HashMapI64, hashmap_i64_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_strview, span_from_vec }
-import ritzlib.string { String, string_new }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import goliath.directory {
     DirError, DirPage, Child, Link, ROOT_INO, DEPTH_MAX, lookup, readdir, links_of
@@ -61,19 +70,23 @@ import goliath.dataset_key {
 }
 import goliath.file_data { Owner, Stamp, file_stat, file_read, file_reseal, symlink_read }
 import goliath.file_records { FileError }
-import goliath.pool_key { KeyError, RecordKeys }
-import goliath.inode { Inode, InodeKind, INLINE_MAX, inode_decode, inode_key_decode }
-import goliath.names { NameError, SipNames }
+import goliath.dataset_item { DatasetKind, SYSTEM_DATASET }
+import goliath.pool_key { KeyError, RecordKeys, Sealer }
 import goliath.ref { Laddr }
+import goliath.inode { Inode, InodeKind, INLINE_MAX, inode_decode, inode_key_decode }
+import goliath.names { NameError, NameHash, SipNames, name_check }
 import goliath.record { RecordSize, KIND_EXTENT, link_key }
 import goliath.tree { NodeStore, Item, StoreError }
 import goliath.tier { Tier }
-import goliath.txg { Groups, Committed, Space, RootSink, RecordStore, TxgError, FREE_DELAY }
+import goliath.txg {
+    Groups, Committed, Space, RootSink, RecordStore, TreeKeys, TxgError, FREE_DELAY
+}
 import goliath.reaper { Holds, Reaped, REAP_RECORDS, reap, next_intent }
 import goliath.reserve { Reserve, TreeChanges, groups_reserve, log_blocks }
 import goliath.op_cost { Cost, op_cost, record_bytes, write_cost, truncate_cost }
 import goliath.zil {
-    IntentLog, LogError, LogReplay, log_run, log_apply, log_sync, log_commit, log_replay
+    IntentLog, LogError, LogReplay, log_run, log_apply, log_sync, log_advance, log_committed,
+    log_replay, log_start
 }
 import goliath.zil_chain { CopySource, LogWalk, log_walk }
 import goliath.zil_block { LogHead, log_head_key, log_head_decode }
@@ -98,6 +111,17 @@ const SLASH: u8 = 47
 # a logged write's bytes stay in memory until a sync or a commit, so this
 # bounds what a long write costs.
 pub const LOG_LIMIT: i64 = 16 * 1024 * 1024
+
+# The root tree items making a dataset stores: its name, record, key record
+# and log head.
+const CREATE_ITEMS: i64 = 4
+
+# The log blocks a dataset's first group may take: the root directory's
+# record, the group's end, and the chain's first block and next.
+const CREATE_LOG: i64 = 4
+
+# Leaves a rotation's last step writes again in one group.
+const NODES_A_ROUND: i64 = 16
 
 # Directory entries asked of the tree at a time.
 const PAGE_ENTRIES: i64 = 64
@@ -132,6 +156,7 @@ pub enum VolumeError
     LogDamaged              # the intent log lost a synced change, or holds one no key holder wrote
     ReplayDue               # a locked dataset's log holds operations: only a load may change it
     NotAShareItem           # the key is not one of the items share.ritz keeps
+    HandlesOpen             # a dataset with open files is not destroyed
 
 impl VolumeError
     # What went wrong, as a tool prints it: "no such file", "the pool is full".
@@ -165,6 +190,7 @@ impl VolumeError
             VolumeError.LogDamaged => "the intent log is damaged: a synced change is lost"
             VolumeError.ReplayDue => "the locked dataset's intent log waits for its key"
             VolumeError.NotAShareItem => "the item is not a share item"
+            VolumeError.HandlesOpen => "the dataset has open files"
 
 # What a path is.
 pub struct VolumeStat
@@ -207,6 +233,8 @@ fn txg_error(why: TxgError) -> VolumeError
         TxgError.NoSpace(tier) => VolumeError.NoSpace(tier)
         TxgError.ReadOnly => VolumeError.ReadOnly
         TxgError.Locked => VolumeError.Locked
+        TxgError.NoDataset(_) => VolumeError.NotFound
+        TxgError.NameTaken => VolumeError.Exists
         _ => VolumeError.Io
 
 fn file_error(why: FileError) -> VolumeError
@@ -363,6 +391,7 @@ struct SplitPath
 
 # A directory being listed (Volume.entries_page).
 pub struct DirHandle
+    dataset: u64
     ino: u64
 
 # A page of a directory's entries and the cookie of the next page.
@@ -373,7 +402,28 @@ pub struct EntriesPage
 # An open regular file: reads through it keep working after its last name
 # goes, and the reaper leaves the file until the last handle is closed.
 pub struct FileHandle
+    dataset: u64                # the one it was opened in
     ino: u64
+
+# What a volume gives the one that replaces it (Volume.carried).
+pub struct Carried
+    handles: Vec<FileHandle>
+    sets: Vec<CarriedSet>
+
+impl Carried
+    # Forget the key of dataset `id`: whether there was one.
+    pub fn forget_key(self: @&Carried, id: u64) -> bool
+        for i in 0..self.sets.len()
+            if self.sets[i].id == id and self.sets[i].key.is_some()
+                self.sets[i].key = None
+                return true
+        false
+
+# A dataset held, and its key when it was loaded.
+struct CarriedSet
+    id: u64
+    name: String
+    key: Option<DatasetKey>
 
 # The inodes handles hold, each with its count of handles, in memory only:
 # none survives a crash or an unmount, so a mount reaps every orphan.
@@ -410,22 +460,52 @@ impl Holds for OpenFiles
 fn names_key() -> SipNames
     SipNames { k0: NAMES_K0, k1: NAMES_K1 }
 
-# The paths of one pool's directory tree, over its open groups `g`.
-pub struct Volume<D, A>
-    g: Groups<D, A>
-    names: SipNames
+# What a volume holds of one dataset.
+struct DatasetState
+    id: u64
+    name: String                # as it was opened or made; empty for the system dataset
     next_ino: u64
     newest_ns: i64
-    records: RecordSize
     open: OpenFiles
     log: IntentLog
-    logged: bool                # changes run through `log`; without it, straight to `g`
     replayed: i64
-    pool_id: [16]u8
     key: KeyState
     replay_due: bool            # the log waits for the key
     torn_log: Option<Laddr>     # the last log block, when its replay dropped it as torn
     loads: Vec<u32>             # the key indices this volume's loads added to the record
+
+impl DatasetState
+    fn new(id: u64, log: IntentLog, replayed: i64) -> DatasetState
+        DatasetState {
+            id: id,
+            name: string_new(),
+            next_ino: ROOT_INO + 1,
+            newest_ns: 0,
+            open: OpenFiles { counts: hashmap_i64_new(), inos: vec_new<u64>() },
+            log: log,
+            replayed: replayed,
+            key: KeyState.Plain,
+            replay_due: false,
+            torn_log: None,
+            loads: vec_new<u32>(),
+        }
+
+    # A dataset held locked, its log, when it has one, waiting for the key.
+    fn locked(id: u64, logged: bool) -> DatasetState
+        var state: DatasetState = DatasetState.new(id, IntentLog.detached(), 0)
+        state.key = KeyState.Locked
+        state.replay_due = logged
+        state
+
+# The paths of one pool's datasets, over its open groups `g`.
+pub struct Volume<D, A>
+    g: Groups<D, A>
+    names: SipNames
+    records: RecordSize
+    sets: Vec<DatasetState>     # the system dataset, then each opened beside it
+    at: i64                     # the dataset operations go to: an index of `sets`, and `g`'s choice
+    logged: bool                # changes run through each `log`; without it, straight to `g`
+    pool_id: [16]u8
 
 # Where a pass that writes every record again (share.ritz) has got to: its
 # next record is the first at or after record `index` of inode `ino`.
@@ -521,16 +601,14 @@ pub fn volume_open_logged<D: NodeStore + RootSink + RecordStore + CopySource, A:
     match stored_record(@&groups)?
         Some(_) =>
             lock_dataset(@&groups)?
-            var v: Volume<D, A> = Volume.blank(groups, IntentLog.detached(), true, 0, pool_id)
-            v.key = KeyState.Locked
-            v.replay_due = true
-            return Ok(v)
+            let locked: DatasetState = DatasetState.locked(SYSTEM_DATASET, true)
+            return Ok(Volume.blank(groups, locked, true, pool_id))
         None => pass
     let names: SipNames = names_key()
     let replay: LogReplay = via_log<LogReplay>(log_replay(@&groups, @names, pool_id))?
     let torn: Option<Laddr> = replay.torn
     var v: Volume<D, A> = Volume.assemble(groups, now, replay.log, true, replay.applied, pool_id)?
-    v.torn_log = torn
+    v.sets[0].torn_log = torn
     Ok(v)
 
 # The record of `g`'s dataset, if it has a key.
@@ -549,7 +627,7 @@ fn stored_record<D: NodeStore + RootSink, A: Space>(
 # Wipe the tree of a keyed dataset `g` and lock its records.
 fn lock_dataset<D: NodeStore + RootSink, A: Space>(g: @&Groups<D, A>) -> Result<(), VolumeError>
     via_txg<()>(g.lock())?
-    g.load_data_key(None)
+    g.load_keys(None)
     Ok(())
 
 fn refusal_error(why: RecordRefusal) -> VolumeError
@@ -557,7 +635,7 @@ fn refusal_error(why: RecordRefusal) -> VolumeError
         RecordRefusal.WrongKey => VolumeError.WrongKey
         RecordRefusal.Forged => VolumeError.Forged
 
-impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
+impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
     # The volume over `g`, the pool's open groups. An empty tree gets its
     # root directory, in the open group, stamped `now`; a keyed tree opens
     # locked.
@@ -566,34 +644,27 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         match stored_record(@&groups)?
             Some(_) =>
                 lock_dataset(@&groups)?
-                var v: Volume<D, A> = Volume.blank(groups, IntentLog.detached(), false, 0, [0; 16])
-                v.key = KeyState.Locked
-                return Ok(v)
+                let locked: DatasetState = DatasetState.locked(SYSTEM_DATASET, false)
+                return Ok(Volume.blank(groups, locked, false, [0; 16]))
             None => pass
         Volume.assemble(groups, now, IntentLog.detached(), false, 0, [0; 16])
 
     fn blank(
         g: Groups<D, A>,
-        log: IntentLog,
+        system: DatasetState,
         logged: bool,
-        replayed: i64,
         pool_id: [16]u8,
     ) -> Volume<D, A>
+        var sets: Vec<DatasetState> = vec_new<DatasetState>()
+        sets.push(system)
         Volume {
             g: g,
             names: names_key(),
-            next_ino: ROOT_INO + 1,
-            newest_ns: 0,
             records: RecordSize.standard(),
-            open: OpenFiles { counts: hashmap_i64_new(), inos: vec_new<u64>() },
-            log: log,
+            sets: sets,
+            at: 0,
             logged: logged,
-            replayed: replayed,
             pool_id: pool_id,
-            key: KeyState.Plain,
-            replay_due: false,
-            torn_log: None,
-            loads: vec_new<u32>(),
         }
 
     fn assemble(
@@ -604,18 +675,22 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         replayed: i64,
         pool_id: [16]u8,
     ) -> Result<Volume<D, A>, VolumeError>
-        var v: Volume<D, A> = Volume.blank(g, log, logged, replayed, pool_id)
+        let system: DatasetState = DatasetState.new(SYSTEM_DATASET, log, replayed)
+        var v: Volume<D, A> = Volume.blank(g, system, logged, pool_id)
         match file_stat(@&v.g, ROOT_INO)
             Ok(_) => pass
             Err(why) =>
                 match why
-                    FileError.NotFound(_) =>
-                        let at: Stamp = v.stamp(now)
-                        v.run(LogOp.RootCreate(Rooted { owner: owner_of(MODE_DIR), at: at }))?
+                    FileError.NotFound(_) => v.make_root(MODE_DIR, now)?
                     _ => return Err(file_error(why))
         v.scan()?
         v.settle()?
         Ok(v)
+
+    # The selected dataset's root directory, permission bits `mode`.
+    fn make_root(self: @&Volume<D, A>, mode: u32, now: i64) -> Result<(), VolumeError>
+        let at: Stamp = self.stamp(now)
+        self.run(LogOp.RootCreate(Rooted { owner: owner_of(mode), at: at }))
 
     # Commit until no truncate has records left to drop, or until the
     # reaper has no room to drop any: a write into those records waits.
@@ -647,7 +722,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         var idle: i64 = 0
         loop
             let ran: Result<(), LogError> = if self.logged
-                log_run(@&self.log, @&self.g, @self.names, @op)
+                log_run(@&self.sets[self.at].log, @&self.g, @self.names, @op)
             else
                 log_apply(@&self.g, @self.names, @op)
             match ran
@@ -692,7 +767,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         if not self.logged or self.is_locked()
             return
         let r: Reserve = groups_reserve(@self.g)
-        let records: i64 = self.log.pending_records() + 1
+        let records: i64 = self.sets[self.at].log.pending_records() + 1
         let head: i64 = r.meta(TreeChanges.of(1, 0))
         self.g.promise(log_blocks(records) + head + log_blocks(1))
 
@@ -703,17 +778,21 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     pub fn close_due(self: @Volume<D, A>, age_ns: i64) -> bool
         if self.g.close_due(age_ns)
             return true
-        self.logged and self.log.pending_bytes() >= LOG_LIMIT
+        var buffered: i64 = 0
+        for i in 0..self.sets.len()
+            buffered += self.sets[i].log.pending_bytes()
+        self.logged and buffered >= LOG_LIMIT
 
     # The operations the log replayed when the volume opened.
     pub fn replayed(self: @Volume<D, A>) -> i64
-        self.replayed
+        self.sets[self.at].replayed
 
-    # The last block of the log the volume replayed, when it did not verify
-    # and was dropped: a write a power cut tore, which no sync returned for,
-    # or one the device damaged since. The two look the same.
+    # Where the log the volume replayed ended in a block that did not verify,
+    # dropped with what followed it: a write a power cut tore, which no sync
+    # returned for, or one the device damaged since. The two look the same.
+    # After a rollback, also a block sealed past the state returned to.
     pub fn torn_log(self: @Volume<D, A>) -> Option<Laddr>
-        self.torn_log
+        self.sets[self.at].torn_log
 
     # The groups, for the pool's commit control and state.
     pub fn groups(self: @&Volume<D, A>) -> @&Groups<D, A>
@@ -725,7 +804,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
 
     # The newest modification time any inode held when the volume opened.
     pub fn newest_ns(self: @Volume<D, A>) -> i64
-        self.newest_ns
+        self.sets[self.at].newest_ns
 
     # Reap what pending truncates left past their files' ends and the
     # orphans no handle holds, REAP_RECORDS records at most, then
@@ -737,29 +816,274 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         let round: Round = self.commit_round()?
         Ok(round.committed)
 
+    # A commit and what the selected dataset's reaper did before it. Every
+    # other dataset whose key is loaded and that changed is reaped and its
+    # log advanced in the same group.
     fn commit_round(self: @&Volume<D, A>) -> Result<Round, VolumeError>
         self.unlocked()?
-        self.promise_log()
-        let reaped: Reaped = via_file<Reaped>(reap(@&self.g, @self.open, REAP_RECORDS))?
-        let committed: Committed = if self.logged
-            via_log<Committed>(log_commit(@&self.log, @&self.g))?
-        else
-            via_txg<Committed>(self.g.commit())?
-        self.promise_log()
+        let mine: i64 = self.at
+        var reaped: Reaped = self.prepare()?
+        var taken: Vec<i64> = vec_new<i64>()
+        taken.push(mine)
+        for i in 0..self.sets.len()
+            if i == mine
+                continue
+            self.go(i)
+            if self.is_locked() or not self.owes_commit()
+                continue
+            match self.prepare()
+                Ok(_) => taken.push(i)
+                Err(why) =>
+                    self.go(mine)
+                    return Err(why)
+        self.go(mine)
+        let committed: Committed = via_txg<Committed>(self.g.commit())?
+        for t in 0..taken.len()
+            self.go(taken[t])
+            if self.logged
+                log_committed(@&self.sets[self.at].log, @&self.g, committed.txg)
+            self.promise_log()
+        self.go(mine)
         Ok(Round { committed: committed, reaped: reaped })
 
-    # Make every change so far durable: one log write and flush when the
-    # volume has its log, a commit otherwise. A log write that fails is
-    # this sync's error; until a commit starts a new chain, each later sync
-    # is a commit.
-    pub fn sync(self: @&Volume<D, A>) -> Result<(), VolumeError>
-        self.unlocked()?
-        if self.logged and not self.log.is_failed()
-            via_log<()>(log_sync(@&self.log, @&self.g))?
-            self.promise_log()
-            return Ok(())
+    # Ready the selected dataset for a commit: a reaper's round, and its log
+    # head at the end of what is written.
+    fn prepare(self: @&Volume<D, A>) -> Result<Reaped, VolumeError>
+        self.promise_log()
+        let open: @OpenFiles = @self.sets[self.at].open
+        let reaped: Reaped = via_file<Reaped>(reap(@&self.g, open, REAP_RECORDS))?
+        if self.logged
+            via_log<()>(log_advance(@&self.sets[self.at].log, @&self.g))?
+        Ok(reaped)
+
+    # True when the selected dataset has something for a commit to take: a
+    # change in its tree, or records its log would keep.
+    fn owes_commit(self: @Volume<D, A>) -> bool
+        self.g.is_dirty() or (self.logged and self.sets[self.at].log.pending_records() > 0)
+
+    # Send operations to `sets[i]`.
+    fn go(self: @&Volume<D, A>, i: i64)
+        self.at = i
+        match self.g.select(self.sets[i].id)
+            Ok(_) => pass
+            Err(_) => unreachable("the groups hold every dataset the volume does")
+
+    # ------------------------------------------------------------------
+    # Datasets
+    # ------------------------------------------------------------------
+
+    # The dataset operations go to.
+    pub fn dataset(self: @Volume<D, A>) -> u64
+        self.sets[self.at].id
+
+    # Send operations to dataset `id`: SYSTEM_DATASET, or one `open_dataset`
+    # or `create_dataset` gave. NotFound for any other.
+    pub fn select(self: @&Volume<D, A>, id: u64) -> Result<(), VolumeError>
+        match self.index_of(id)
+            Some(i) =>
+                self.go(i)
+                Ok(())
+            None => Err(VolumeError.NotFound)
+
+    fn index_of(self: @Volume<D, A>, id: u64) -> Option<i64>
+        for i in 0..self.sets.len()
+            if self.sets[i].id == id
+                return Some(i)
+        None
+
+    # Ok when the root tree can be read and changed: a system dataset whose
+    # own key is away has a log to replay before anything else commits.
+    fn root_ready(self: @Volume<D, A>) -> Result<(), VolumeError>
+        match self.sets[0].key
+            KeyState.Locked => Err(VolumeError.Locked)
+            KeyState.Plain => Ok(())
+            KeyState.Loaded(_) => Ok(())
+
+    # The dataset named `name` beside the system dataset, held here and
+    # selected: locked until `load_key` when this volume did not hold it
+    # already. None, nothing selected anew, when the pool has none.
+    pub fn open_dataset(self: @&Volume<D, A>, name: StrView) -> Result<Option<u64>, VolumeError>
+        self.root_ready()?
+        let hash: u64 = self.names.hash(name)
+        let id: u64 = match via_txg<Option<u64>>(self.g.find_dataset(SYSTEM_DATASET, hash, name))?
+            Some(found) => found
+            None => return Ok(None)
+        self.hold_dataset(id, name)?
+        Ok(Some(id))
+
+    # Make the dataset `name` beside the system dataset, under `key`, loaded
+    # with `salt` from the system's random source, and select it: empty but
+    # for its root directory, permission bits `mode`, stamped `now`, and
+    # committed. Exists when the pool has one of that name, NoSpace, nothing
+    # changed, when it does not fit.
+    pub fn create_dataset(
+        self: @&Volume<D, A>,
+        name: StrView,
+        key: DatasetKey,
+        salt: [16]u8,
+        mode: u32,
+        now: i64,
+    ) -> Result<u64, VolumeError>
+        self.root_ready()?
+        match name_check(name)
+            Ok(_) => pass
+            Err(why) => return Err(VolumeError.Name(why))
+        if self.g.is_read_only()
+            return Err(VolumeError.ReadOnly)
+        let mine: i64 = self.at
+        self.go(0)
+        let hash: u64 = self.names.hash(name)
+        self.promise_log()
+        match via_txg<()>(self.g.reserve(self.create_blocks(), Tier.Write))
+            Ok(_) => pass
+            Err(why) =>
+                self.go(mine)
+                return Err(why)
+        let id: u64 = match self.g.create_dataset(DatasetKind.User, SYSTEM_DATASET, hash, name)
+            Ok(made) => made
+            Err(why) =>
+                self.go(mine)
+                return Err(txg_error(why))
+        var state: DatasetState = DatasetState.new(id, IntentLog.detached(), 0)
+        state.name = string_from(name)
+        self.sets.push(state)
+        self.at = self.sets.len() - 1
+        match self.start_dataset(key, salt, mode, now)
+            Ok(_) => Ok(id)
+            Err(why) =>
+                self.drop_key()
+                Err(why)
+
+    # The most blocks making a dataset takes: its items in the root tree,
+    # its own first nodes, and its log's first blocks.
+    fn create_blocks(self: @Volume<D, A>) -> i64
+        let r: Reserve = groups_reserve(@self.g)
+        let items: i64 = r.meta(TreeChanges.of(CREATE_ITEMS, CREATE_ITEMS))
+        let tree: i64 = r.meta(TreeChanges.create().with(TreeChanges.of(CREATE_ITEMS, 0)))
+        let log: i64 = 2 * (r.meta(TreeChanges.of(1, 0)) + log_blocks(CREATE_LOG))
+        items + tree + log
+
+    # Key the empty dataset just made, start its log and make its root.
+    fn start_dataset(
+        self: @&Volume<D, A>,
+        key: DatasetKey,
+        salt: [16]u8,
+        mode: u32,
+        now: i64,
+    ) -> Result<(), VolumeError>
+        var record: DatasetRecord = DatasetRecord.new(@key)
+        let keys: TreeKeys = self.add_load(@&record, @key, salt)?
+        self.g.load_keys(Some(keys))
+        self.sets[self.at].key = KeyState.Loaded(key)
+        if self.logged
+            let started: LogReplay = via_log<LogReplay>(log_start(@&self.g, self.pool_id))?
+            self.sets[self.at].log = started.log
+        self.make_root(mode, now)?
         self.commit()?
         Ok(())
+
+    # Remove the dataset `name` and everything in it, its key loaded or
+    # not, and select the system dataset: committed on return, its blocks
+    # free once no held state reaches them. NotFound when there is none,
+    # HandlesOpen while a file of it is open.
+    pub fn destroy_dataset(self: @&Volume<D, A>, name: StrView) -> Result<(), VolumeError>
+        if self.open_dataset(name)?.is_none()
+            return Err(VolumeError.NotFound)
+        if self.sets[self.at].open.inos.len() > 0
+            self.go(0)
+            return Err(VolumeError.HandlesOpen)
+        let gone: i64 = self.at
+        if self.is_locked()
+            self.go(0)
+        self.commit()?
+        self.go(gone)
+        let log_blocks_held: Vec<Laddr> = self.log_reach()?
+        for i in 0..log_blocks_held.len()
+            if not self.g.space().holds(log_blocks_held[i], 1)
+                return Err(VolumeError.Io)
+        let items: i64 = via_txg<Vec<Vec<u8>>>(self.g.dataset_items())?.len() + 1
+        self.go(0)
+        self.reserve(@Cost.tree(TreeChanges.of(0, items)).from_tier(Tier.Destroy))?
+        self.go(gone)
+        let hash: u64 = self.names.hash(name)
+        match self.g.destroy_dataset(SYSTEM_DATASET, hash)
+            Ok(_) => pass
+            Err(why) =>
+                self.go(0)
+                return Err(txg_error(why))
+        self.sets.remove_at(gone)
+        self.at = 0
+        let txg: u64 = self.g.open_txg()
+        for i in 0..log_blocks_held.len()
+            self.g.free_made_in(txg, log_blocks_held[i], 1)
+        self.commit()?
+        Ok(())
+
+    # The blocks the selected dataset's log holds: those its open log took,
+    # or, while it waits for the key or the volume writes no log, those its
+    # committed head reaches.
+    fn log_reach(self: @&Volume<D, A>) -> Result<Vec<Laddr>, VolumeError>
+        if self.logged and not self.sets[self.at].replay_due
+            return Ok(self.sets[self.at].log.held.clone())
+        match self.log_head()?
+            Some(head) =>
+                let walk: LogWalk = log_walk<D>(self.g.device(), @self.pool_id, @head)
+                Ok(walk.reach(@head))
+            None => Ok(vec_new<Laddr>())
+
+    # The selected dataset's committed log head.
+    fn log_head(self: @&Volume<D, A>) -> Result<Option<LogHead>, VolumeError>
+        let key: [17]u8 = log_head_key()
+        let stored: Vec<u8> = match via_txg<Option<Vec<u8>>>(self.g.get(@key))?
+            Some(v) => v
+            None => return Ok(None)
+        match log_head_decode(stored[0..stored.len()])
+            Ok(h) => Ok(Some(h))
+            Err(_) => Err(VolumeError.Io)
+
+    # Make every change so far durable, in the selected dataset and every
+    # other whose key is loaded: one log write and flush for each that
+    # changed when the volume has its log, a commit otherwise. A log write
+    # that fails is this sync's error; until a commit starts a new chain,
+    # each later sync is a commit.
+    pub fn sync(self: @&Volume<D, A>) -> Result<(), VolumeError>
+        self.unlocked()?
+        if not self.logged or self.log_failed()
+            self.commit()?
+            return Ok(())
+        let mine: i64 = self.at
+        var r: Result<(), VolumeError> = self.sync_log()
+        for i in 0..self.sets.len()
+            if i == mine or r.is_err()
+                continue
+            self.go(i)
+            if not self.is_locked() and self.sets[i].log.pending_records() > 0
+                r = self.sync_log()
+        self.go(mine)
+        r
+
+    fn sync_log(self: @&Volume<D, A>) -> Result<(), VolumeError>
+        via_log<()>(log_sync(@&self.sets[self.at].log, @&self.g))?
+        self.promise_log()
+        Ok(())
+
+    # True when a log write failed in a dataset whose key is loaded.
+    fn log_failed(self: @Volume<D, A>) -> bool
+        for i in 0..self.sets.len()
+            if self.sets[i].log.is_failed()
+                return true
+        false
+
+    # Select the dataset `h` is of: every handle call goes to its handle's
+    # own, whatever was selected. NotOpen when no handle on its file is open.
+    fn at_handle(self: @&Volume<D, A>, h: @FileHandle) -> Result<(), VolumeError>
+        match self.index_of(h.dataset)
+            Some(i) =>
+                if not self.sets[i].open.holds(h.ino)
+                    return Err(VolumeError.NotOpen)
+                self.go(i)
+                Ok(())
+            None => Err(VolumeError.NotOpen)
 
     # A handle on the regular file at `path`.
     pub fn open_file(self: @&Volume<D, A>, path: StrView) -> Result<FileHandle, VolumeError>
@@ -768,8 +1092,8 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
             File => pass
             Directory => return Err(VolumeError.IsADirectory)
             Symlink => return Err(VolumeError.NotAFile)
-        self.open.take(found.ino)
-        Ok(FileHandle { ino: found.ino })
+        self.sets[self.at].open.take(found.ino)
+        Ok(FileHandle { dataset: self.dataset(), ino: found.ino })
 
     # Copy the bytes of the file `h` holds from `off` into `out`; the count
     # copied, short at the end of the file. NotOpen once no handle on the
@@ -780,15 +1104,15 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         off: u64,
         out: [u8],
     ) -> Result<i64, VolumeError>
+        self.at_handle(h)?
         self.unlocked()?
-        if not self.open.holds(h.ino)
-            return Err(VolumeError.NotOpen)
         via_file<i64>(file_read(@&self.g, h.ino, off, out))
 
     # Give the handle back; NotOpen when no handle on its file is open. The
     # last one closed lets the reaper take a file whose names are gone.
     pub fn close_file(self: @&Volume<D, A>, h: FileHandle) -> Result<(), VolumeError>
-        if self.open.give_back(h.ino) then Ok(()) else Err(VolumeError.NotOpen)
+        self.at_handle(@h)?
+        if self.sets[self.at].open.give_back(h.ino) then Ok(()) else Err(VolumeError.NotOpen)
 
     # Write `data` into the file `h` holds at `off`, growing it past its
     # end; a gap before `off` reads as zeros. Its mtime becomes `now`.
@@ -801,8 +1125,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         data: [u8],
         now: i64,
     ) -> Result<(), VolumeError>
-        if not self.open.holds(h.ino)
-            return Err(VolumeError.NotOpen)
+        self.at_handle(h)?
         let at: Stamp = self.stamp(now)
         let records: RecordSize = self.records
         self.run(LogOp.Write(Written { ino: h.ino, offset: off, records: records, at: at, data: data }))
@@ -810,8 +1133,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     # Make the file `h` holds `size` bytes long: cut, or grown with zeros.
     # Its mtime becomes `now`. NotOpen once no handle on the file is open.
     pub fn truncate(self: @&Volume<D, A>, h: @FileHandle, size: u64, now: i64) -> Result<(), VolumeError>
-        if not self.open.holds(h.ino)
-            return Err(VolumeError.NotOpen)
+        self.at_handle(h)?
         let at: Stamp = self.stamp(now)
         let records: RecordSize = self.records
         self.run(LogOp.Truncate(Resized { ino: h.ino, size: size, records: records, at: at }))
@@ -819,49 +1141,123 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     # A second handle on the file `h` holds: a dup across processes. Each is
     # closed on its own. NotOpen once no handle on the file is open.
     pub fn hold(self: @&Volume<D, A>, h: @FileHandle) -> Result<FileHandle, VolumeError>
-        if not self.open.holds(h.ino)
-            return Err(VolumeError.NotOpen)
-        self.open.take(h.ino)
-        Ok(FileHandle { ino: h.ino })
+        self.at_handle(h)?
+        self.sets[self.at].open.take(h.ino)
+        Ok(FileHandle { dataset: h.dataset, ino: h.ino })
 
-    # One handle for each handle open on the volume: what a reopen of the
-    # pool hands to the volume that replaces this one (adopt_handles).
-    pub fn open_handles(self: @Volume<D, A>) -> Vec<FileHandle>
-        var out: Vec<FileHandle> = vec_new<FileHandle>()
-        for i in 0..self.open.inos.len()
-            let ino: u64 = self.open.inos[i]
-            let n: i64 = self.open.counts.get(ino as i64).unwrap_or(0)
-            for _ in 0..n
-                out.push(FileHandle { ino: ino })
+    # What a reopen of the pool hands to the volume that replaces this one:
+    # every open handle, and each dataset beside the system one held here,
+    # with its key while that is loaded.
+    pub fn carried(self: @Volume<D, A>) -> Carried
+        var out: Carried = Carried { handles: vec_new<FileHandle>(), sets: vec_new<CarriedSet>() }
+        for s in 0..self.sets.len()
+            let set: @DatasetState = @self.sets[s]
+            for i in 0..set.open.inos.len()
+                let ino: u64 = set.open.inos[i]
+                let n: i64 = set.open.counts.get(ino as i64).unwrap_or(0)
+                for _ in 0..n
+                    out.handles.push(FileHandle { dataset: set.id, ino: ino })
+            if set.id == SYSTEM_DATASET
+                continue
+            let key: Option<DatasetKey> = match @set.key
+                KeyState.Loaded(k) => Some(k.clone())
+                KeyState.Plain => None
+                KeyState.Locked => None
+            out.sets.push(CarriedSet { id: set.id, name: set.name.clone(), key: key })
         out
 
-    # Hold `handles` open here, opened on an earlier volume of this pool:
-    # each keeps its file from the reaper and keeps reading and writing it,
-    # as long as the file is in this volume's tree.
-    pub fn adopt_handles(self: @&Volume<D, A>, handles: @Vec<FileHandle>)
+    # Hold here what an earlier volume of this pool held: its handles, each
+    # keeping its file from the reaper as long as the file is in the tree,
+    # and its datasets, those it had the key of loaded again, each with a
+    # salt `salt` draws. A dataset whose key is refused stays locked, and
+    # one the pool lacks is not held. The system dataset is selected.
+    # Err(id) when loading the key of dataset `id` left the volume refusing
+    # everything: open the pool again and adopt without that key.
+    pub fn adopt(
+        self: @&Volume<D, A>,
+        from: @Carried,
+        salt: fn() -> Option<[16]u8>,
+    ) -> Result<(), u64>
+        # Every handle first: a load commits, and a commit reaps what none holds
+        self.adopt_handles(@from.handles, SYSTEM_DATASET)
+        for i in 0..from.sets.len()
+            let held: @CarriedSet = @from.sets[i]
+            if self.hold_dataset(held.id, held.name.as_view()).is_ok()
+                self.adopt_handles(@from.handles, held.id)
+        for i in 0..from.sets.len()
+            let held: @CarriedSet = @from.sets[i]
+            if self.select(held.id).is_err()
+                continue
+            match @held.key
+                Some(key) =>
+                    match salt()
+                        Some(fresh) =>
+                            if self.load_key(key.clone(), fresh).is_err() and self.g.is_poisoned()
+                                return Err(held.id)
+                        None => pass
+                None => pass
+        self.go(0)
+        Ok(())
+
+    # Hold those of `handles` that are of the selected dataset, `id`.
+    fn adopt_handles(self: @&Volume<D, A>, handles: @Vec<FileHandle>, id: u64)
         for i in 0..handles.len()
-            self.open.take(handles[i].ino)
+            if handles[i].dataset == id
+                self.sets[self.at].open.take(handles[i].ino)
+
+    # Hold dataset `id`, named `name`, and select it, locked unless it was
+    # held already.
+    fn hold_dataset(self: @&Volume<D, A>, id: u64, name: StrView) -> Result<(), VolumeError>
+        match self.index_of(id)
+            Some(i) =>
+                self.go(i)
+                return Ok(())
+            None => pass
+        via_txg<()>(self.g.open_dataset(id))?
+        var state: DatasetState = DatasetState.locked(id, self.logged)
+        state.name = string_from(name)
+        self.sets.push(state)
+        self.at = self.sets.len() - 1
+        Ok(())
+
+    # The name of each dataset beside the system one whose key is loaded.
+    pub fn loaded(self: @Volume<D, A>) -> Vec<String>
+        var out: Vec<String> = vec_new<String>()
+        for i in 1..self.sets.len()
+            match @self.sets[i].key
+                KeyState.Loaded(_) => out.push(self.sets[i].name.clone())
+                KeyState.Plain => pass
+                KeyState.Locked => pass
+        out
+
+    # Zero every dataset key where it lies, allocating and freeing nothing,
+    # and refuse every change from now on: for a machine that is ending.
+    pub fn wipe_keys(self: @&Volume<D, A>)
+        self.g.wipe_keys()
+        for i in 0..self.sets.len()
+            match @&self.sets[i].key
+                KeyState.Loaded(k) => k.wipe()
+                KeyState.Plain => pass
+                KeyState.Locked => pass
 
     # Set the permission bits of the file `h` holds (fchmod(2)), stamping
     # its change time with `now`. NotOpen once no handle on it is open.
     pub fn set_mode_handle(self: @&Volume<D, A>, h: @FileHandle, mode: u32, now: i64) -> Result<(), VolumeError>
-        if not self.open.holds(h.ino)
-            return Err(VolumeError.NotOpen)
+        self.at_handle(h)?
         let op: LogOp = self.mode_op(h.ino, mode, self.stamp(now))?
         self.run(op)
 
     # What the file `h` holds is now, its last name gone or not.
     pub fn stat_handle(self: @&Volume<D, A>, h: @FileHandle) -> Result<VolumeStat, VolumeError>
+        self.at_handle(h)?
         self.unlocked()?
-        if not self.open.holds(h.ino)
-            return Err(VolumeError.NotOpen)
         self.stat_ino(h.ino)
 
     # The directory at `path`, to list a page at a time.
     pub fn open_dir(self: @&Volume<D, A>, path: StrView) -> Result<DirHandle, VolumeError>
         let found: Child = self.resolve(path)?
         match found.kind
-            Directory => Ok(DirHandle { ino: found.ino })
+            Directory => Ok(DirHandle { dataset: self.dataset(), ino: found.ino })
             File | Symlink => Err(VolumeError.NotADirectory)
 
     # Up to `max` entries of the directory `d` names, each with its stat,
@@ -873,6 +1269,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         from: u64,
         max: i64,
     ) -> Result<EntriesPage, VolumeError>
+        self.select(d.dataset)?
         self.unlocked()?
         let page: DirPage = via_dir<DirPage>(readdir(@&self.g, d.ino, from, max))?
         var out: Vec<VolumeEntry> = vec_new<VolumeEntry>()
@@ -882,7 +1279,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
 
     # True while the dataset's key is not loaded.
     pub fn is_locked(self: @Volume<D, A>) -> bool
-        match self.key
+        match self.sets[self.at].key
             KeyState.Locked => true
             KeyState.Plain => false
             KeyState.Loaded(_) => false
@@ -900,15 +1297,15 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         key: DatasetKey,
         salt: [16]u8,
     ) -> Result<(), VolumeError>
-        match self.key
+        match self.sets[self.at].key
             KeyState.Plain => pass
             KeyState.Loaded(_) => return Err(VolumeError.Keyed)
             KeyState.Locked => return Err(VolumeError.Locked)
         var record: DatasetRecord = DatasetRecord.new(@key)
-        let keys: RecordKeys = self.add_load(@&record, @key, salt)?
-        self.g.load_data_key(Some(keys))
+        let keys: TreeKeys = self.add_load(@&record, @key, salt)?
+        self.g.load_keys(Some(keys))
         self.commit()?
-        self.key = KeyState.Loaded(key)
+        self.sets[self.at].key = KeyState.Loaded(key)
         Ok(())
 
     # Load the dataset's key: the tree is read again from the committed
@@ -919,31 +1316,45 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     # here under it. WrongKey, with the dataset still locked and nothing
     # read kept, when `key` is not its key; Forged when it is and the
     # record does not carry its MAC.
-    # A replay that fails leaves the volume refusing everything, as a failed
-    # sync does; the device and the log are as the mount found them.
+    # When the replay or a commit fails the dataset is locked again and the
+    # volume refuses everything until the pool is opened again; the log is
+    # as the mount found it.
     pub fn load_key(self: @&Volume<D, A>, key: DatasetKey, salt: [16]u8) -> Result<(), VolumeError>
-        match self.key
+        match self.sets[self.at].key
             KeyState.Locked => pass
             KeyState.Plain => return Err(VolumeError.NoKey)
             KeyState.Loaded(_) => return Err(VolumeError.KeyLoaded)
-        via_txg<()>(self.g.unlock())?
-        let keys: RecordKeys = match self.open_record(@key, salt)
+        self.root_ready_beside()?
+        via_txg<()>(self.g.open_public())?
+        let keys: TreeKeys = match self.open_record(@key, salt)
             Ok(k) => k
             Err(why) =>
-                via_txg<()>(self.g.lock())?
+                via_txg<()>(self.g.close_public())?
                 return Err(why)
-        self.g.load_data_key(Some(keys))
-        self.key = KeyState.Loaded(key)
-        if self.replay_due
+        self.g.load_keys(Some(keys))
+        match self.g.unlock()
+            Ok(_) => pass
+            Err(why) =>
+                self.g.load_keys(None)
+                return Err(txg_error(why))
+        self.sets[self.at].key = KeyState.Loaded(key)
+        match self.catch_up()
+            Ok(_) => Ok(())
+            Err(why) =>
+                self.drop_key()
+                Err(why)
+
+    # Bring the dataset whose key was just loaded to where an open leaves
+    # one: its waiting log replayed, its inodes seen, its truncates finished.
+    fn catch_up(self: @&Volume<D, A>) -> Result<(), VolumeError>
+        if self.sets[self.at].replay_due
             match log_replay(@&self.g, @self.names, self.pool_id)
                 Ok(replay) =>
-                    self.log = replay.log
-                    self.torn_log = replay.torn
-                    self.replayed = replay.applied
-                    self.replay_due = false
-                Err(why) =>
-                    self.g.poison()
-                    return Err(log_error(why))
+                    self.sets[self.at].log = replay.log
+                    self.sets[self.at].torn_log = replay.torn
+                    self.sets[self.at].replayed = replay.applied
+                    self.sets[self.at].replay_due = false
+                Err(why) => return Err(log_error(why))
         self.scan()?
         self.settle()?
         if self.g.is_read_only()
@@ -959,7 +1370,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         self: @&Volume<D, A>,
         key: @DatasetKey,
         salt: [16]u8,
-    ) -> Result<RecordKeys, VolumeError>
+    ) -> Result<TreeKeys, VolumeError>
         var record: DatasetRecord = match stored_record(@&self.g)?
             Some(r) => r
             None => return Err(VolumeError.Io)
@@ -967,10 +1378,11 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
             Ok(_) => pass
             Err(why) => return Err(refusal_error(why))
         if self.g.is_read_only()
-            return via_key<RecordKeys>(record.readers(key))
-        var keep: Vec<u32> = self.g.device().named_keys()
-        for i in 0..self.loads.len()
-            keep.push(self.loads[i])
+            return self.tree_keys(via_key<RecordKeys>(record.readers(key))?, @record, key, None)
+        let id: u64 = self.dataset()
+        var keep: Vec<u32> = self.g.device().named_keys(id)
+        for i in 0..self.sets[self.at].loads.len()
+            keep.push(self.sets[self.at].loads[i])
         record.retain(keep[0..keep.len()])
         self.add_load(@&record, key, salt)
 
@@ -981,7 +1393,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         record: @&DatasetRecord,
         key: @DatasetKey,
         salt: [16]u8,
-    ) -> Result<RecordKeys, VolumeError>
+    ) -> Result<TreeKeys, VolumeError>
         let index: u32 = via_key<u32>(record.add_load(salt))?
         let keys: RecordKeys = via_key<RecordKeys>(record.writers(key, index))?
         let value: Vec<u8> = record.encode(key)
@@ -990,23 +1402,82 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         let cost: Cost = Cost { changes: TreeChanges.of(1, 0), data: 0, log: 0, tier: Tier.Reclaim }
         self.reserve(@cost)?
         via_txg<()>(self.g.insert(@item, value[0..value.len()]))?
-        self.loads.push(index)
-        Ok(keys)
+        self.sets[self.at].loads.push(index)
+        self.tree_keys(keys, record, key, Some(index))
+
+    # `records` and, for a dataset beside the system one, the sealer of its
+    # nodes under `record`, sealing under entry `index` when there is one.
+    fn tree_keys(
+        self: @Volume<D, A>,
+        records: RecordKeys,
+        record: @DatasetRecord,
+        key: @DatasetKey,
+        index: Option<u32>,
+    ) -> Result<TreeKeys, VolumeError>
+        if self.at == 0
+            return Ok(TreeKeys { records: records, node: None })
+        let node: Sealer = via_key<Sealer>(record.node_sealer(key, index))?
+        Ok(TreeKeys { records: records, node: Some(node) })
+
+    # Ok for the system dataset; for another, when the root tree is ready.
+    fn root_ready_beside(self: @Volume<D, A>) -> Result<(), VolumeError>
+        if self.at == 0 then Ok(()) else self.root_ready()
 
     # Commit what the dataset holds (a read-only pool holds no change), wipe
     # its tree and every node the device kept, then wipe the key and the
     # record keys derived from it. NoKey for an unkeyed dataset, Locked when
-    # the key is already unloaded.
+    # the key is already unloaded. When the commit fails the key goes all
+    # the same, with the changes it could not save, and the volume refuses
+    # everything until the pool is opened again.
     pub fn unload_key(self: @&Volume<D, A>) -> Result<(), VolumeError>
-        match self.key
+        match self.sets[self.at].key
             KeyState.Loaded(_) => pass
             KeyState.Plain => return Err(VolumeError.NoKey)
             KeyState.Locked => return Err(VolumeError.Locked)
+        match self.save_and_lock()
+            Ok(_) =>
+                self.sets[self.at].key = KeyState.Locked
+                Ok(())
+            Err(why) =>
+                self.drop_key()
+                Err(why)
+
+    # `unload_key` for the dataset held here as `name`, whatever is
+    # selected: nothing is read to find it, so its key goes even from a
+    # volume that refuses everything. Ok when it holds no key of it.
+    pub fn unload_dataset(self: @&Volume<D, A>, name: StrView) -> Result<(), VolumeError>
+        for i in 1..self.sets.len()
+            if self.sets[i].name.as_view().eq(name)
+                self.go(i)
+                return if self.is_locked() then Ok(()) else self.unload_key()
+        Ok(())
+
+    # Wipe the selected dataset's key, what it derived and what was read
+    # under it, with every change no commit took: the groups refuse
+    # everything from here.
+    fn drop_key(self: @&Volume<D, A>)
+        self.g.abandon()
+        self.g.load_keys(None)
+        self.sets[self.at].log.wipe()
+        self.sets[self.at].key = KeyState.Locked
+
+    # True when a commit failed: everything is refused until the pool is
+    # opened again.
+    pub fn is_poisoned(self: @Volume<D, A>) -> bool
+        self.g.is_poisoned()
+
+    # Zero every key and what is in memory of every dataset, for a volume
+    # another is about to replace: it refuses everything after.
+    pub fn wipe(self: @&Volume<D, A>)
+        self.wipe_keys()
+        self.g.wipe()
+        for i in 0..self.sets.len()
+            self.sets[i].log.wipe()
+
+    fn save_and_lock(self: @&Volume<D, A>) -> Result<(), VolumeError>
         if not self.g.is_read_only()
             self.commit()?
-        lock_dataset(@&self.g)?
-        self.key = KeyState.Locked
-        Ok(())
+        lock_dataset(@&self.g)
 
     # Write up to `budget` records again, in key order from `from`, under
     # the data key loaded now, in the open group: where the next is, or None
@@ -1058,7 +1529,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
 
     # True when the dataset has a key, loaded or not.
     pub fn has_key(self: @Volume<D, A>) -> bool
-        match self.key
+        match self.sets[self.at].key
             KeyState.Plain => false
             KeyState.Loaded(_) => true
             KeyState.Locked => true
@@ -1068,17 +1539,17 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     pub fn key_generation(self: @&Volume<D, A>) -> Result<Option<u32>, VolumeError>
         let was_locked: bool = self.is_locked()
         if was_locked
-            via_txg<()>(self.g.unlock())?
+            via_txg<()>(self.g.open_public())?
         let found: Result<Option<DatasetRecord>, VolumeError> = stored_record(@&self.g)
         if was_locked
-            via_txg<()>(self.g.lock())?
+            via_txg<()>(self.g.close_public())?
         match found?
             Some(record) => Ok(Some(record.generation))
             None => Ok(None)
 
     # True when `key` is the dataset's loaded key, compared in constant time.
     pub fn holds_key(self: @Volume<D, A>, key: @DatasetKey) -> bool
-        match @self.key
+        match @self.sets[self.at].key
             KeyState.Loaded(mine) => mine.opens(@key.check())
             KeyState.Plain => false
             KeyState.Locked => false
@@ -1090,9 +1561,9 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
             return Err(VolumeError.NotAShareItem)
         if not self.is_locked()
             return via_txg<Option<Vec<u8>>>(self.g.get(key))
-        via_txg<()>(self.g.unlock())?
+        via_txg<()>(self.g.open_public())?
         let found: Result<Option<Vec<u8>>, TxgError> = self.g.get(key)
-        via_txg<()>(self.g.lock())?
+        via_txg<()>(self.g.close_public())?
         via_txg<Option<Vec<u8>>>(found)
 
     # The first share item at or after `from` whose key starts with
@@ -1102,10 +1573,10 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
             return Err(VolumeError.NotAShareItem)
         let was_locked: bool = self.is_locked()
         if was_locked
-            via_txg<()>(self.g.unlock())?
+            via_txg<()>(self.g.open_public())?
         let found: Result<Option<Item>, TxgError> = self.g.seek(from)
         if was_locked
-            via_txg<()>(self.g.lock())?
+            via_txg<()>(self.g.close_public())?
         let item: Item = match via_txg<Option<Item>>(found)?
             Some(it) => it
             None => return Ok(None)
@@ -1134,7 +1605,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         match @edit.key
             KeyChange.Keep => Ok(None)
             KeyChange.Assign(next) =>
-                match self.key
+                match self.sets[self.at].key
                     KeyState.Plain => pass
                     KeyState.Loaded(_) => return Err(VolumeError.Keyed)
                     KeyState.Locked => return Err(VolumeError.Locked)
@@ -1147,14 +1618,41 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
                 Ok(Some(Rekeyed { record: record, key: next.clone(), salt: edit.salt }))
             KeyChange.Retire =>
                 let key: DatasetKey = self.loaded_key()?
+                self.reseal_nodes()?
                 var record: DatasetRecord = self.verified_record(@key)?
                 record.retire()
                 Ok(Some(Rekeyed { record: record, key: key, salt: edit.salt }))
 
+    # Have every node of the selected dataset's own tree written again under
+    # the key loaded now, NODES_A_ROUND leaves a commit: the generation a
+    # rotation retires must name none. The system dataset's nodes are the
+    # machine key's, which no dataset's rotation retires.
+    fn reseal_nodes(self: @&Volume<D, A>) -> Result<(), VolumeError>
+        if self.at == 0
+            return Ok(())
+        var from: Vec<u8> = vec_new<u8>()
+        loop
+            self.reserve(@Cost.tree(TreeChanges.of(0, NODES_A_ROUND)))?
+            let next: Option<Vec<u8>> = self.touch_leaves(from[0..from.len()])?
+            self.commit()?
+            match next
+                Some(key) => from = key
+                None => return Ok(())
+
+    # Have the open group write NODES_A_ROUND leaves again, the first the one
+    # holding `from`; the first key past them, None past the last.
+    fn touch_leaves(self: @&Volume<D, A>, from: [u8]) -> Result<Option<Vec<u8>>, VolumeError>
+        var at_key: Vec<u8> = vec_from_span<u8>(from)
+        for _ in 0..NODES_A_ROUND
+            match via_txg<Option<Vec<u8>>>(self.g.touch(at_key[0..at_key.len()]))?
+                Some(key) => at_key = key
+                None => return Ok(None)
+        Ok(Some(at_key))
+
     # A copy of the loaded key: NoKey for an unkeyed dataset, Locked while
     # its key is not loaded.
     fn loaded_key(self: @Volume<D, A>) -> Result<DatasetKey, VolumeError>
-        match @self.key
+        match @self.sets[self.at].key
             KeyState.Loaded(k) => Ok(k.clone())
             KeyState.Plain => Err(VolumeError.NoKey)
             KeyState.Locked => Err(VolumeError.Locked)
@@ -1172,14 +1670,14 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     # dataset's records under it from now on; the key it is under.
     fn seal_record(self: @&Volume<D, A>, change: Rekeyed) -> Result<DatasetKey, VolumeError>
         var held: Rekeyed = change
-        let keys: RecordKeys = self.add_load(@&held.record, @held.key, held.salt)?
-        self.g.load_data_key(Some(keys))
+        let keys: TreeKeys = self.add_load(@&held.record, @held.key, held.salt)?
+        self.g.load_keys(Some(keys))
         Ok(held.key.clone())
 
     # Debugging: how many tree nodes and unwritten log records of the
     # dataset are in memory. Zero once the key is unloaded.
     pub fn plaintext_resident(self: @Volume<D, A>) -> i64
-        self.g.tree().resident() + self.log.pending_records()
+        self.g.tree().resident() + self.sets[self.at].log.pending_records()
 
     fn stamp(self: @Volume<D, A>, now: i64) -> Stamp
         Stamp { time_ns: now, change: self.g.open_txg() }
@@ -1197,20 +1695,20 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
                 Ok(_) =>
                     match inode_decode(item.value[0..item.value.len()])
                         Ok(node) =>
-                            if node.mtime_ns > self.newest_ns
-                                self.newest_ns = node.mtime_ns
+                            if node.mtime_ns > self.sets[self.at].newest_ns
+                                self.sets[self.at].newest_ns = node.mtime_ns
                         Err(_) => return Err(VolumeError.Io)
                 Err(_) => pass
-            if at >= self.next_ino
-                self.next_ino = at + 1
+            if at >= self.sets[self.at].next_ino
+                self.sets[self.at].next_ino = at + 1
             if at == 0xFFFFFFFFFFFFFFFF
                 break
             ino = at + 1
         Ok(())
 
     fn take_ino(self: @&Volume<D, A>) -> u64
-        let ino: u64 = self.next_ino
-        self.next_ino += 1
+        let ino: u64 = self.sets[self.at].next_ino
+        self.sets[self.at].next_ino += 1
         ino
 
     # The inode `path` names; no link is followed.
@@ -1545,9 +2043,9 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
         let rekeyed: bool = change.is_some()
         let was_locked: bool = self.is_locked()
         if was_locked
-            via_txg<()>(self.g.unlock())?
-            if self.log_waiting()?
-                via_txg<()>(self.g.lock())?
+            via_txg<()>(self.g.open_public())?
+            if self.at == 0 and self.log_waiting()?
+                via_txg<()>(self.g.close_public())?
                 return Err(VolumeError.ReplayDue)
         let inserts: i64 = edit.puts.len() + (if rekeyed then 1 else 0)
         let changes: TreeChanges = TreeChanges.of(inserts, edit.removes.len())
@@ -1556,7 +2054,7 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
             Ok(_) => pass
             Err(why) =>
                 if was_locked
-                    via_txg<()>(self.g.lock())?
+                    via_txg<()>(self.g.close_public())?
                 return Err(why)
         match self.apply_share(@edit)
             Ok(_) => pass
@@ -1569,7 +2067,7 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
                 Err(why) =>
                     self.g.poison()
                     return Err(txg_error(why))
-            return via_txg<()>(self.g.lock())
+            return via_txg<()>(self.g.close_public())
         let loaded: Option<DatasetKey> = match change
             Some(r) =>
                 match self.seal_record(r)
@@ -1580,21 +2078,17 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
             None => None
         self.commit()?
         match loaded
-            Some(k) => self.key = KeyState.Loaded(k)
+            Some(k) => self.sets[self.at].key = KeyState.Loaded(k)
             None => pass
         Ok(())
 
     # True when the dataset's intent log holds a block past its committed
     # head: operations a replay must apply first.
     fn log_waiting(self: @&Volume<D, A>) -> Result<bool, VolumeError>
-        if not self.logged or not self.replay_due
+        if not self.logged or not self.sets[self.at].replay_due
             return Ok(false)
-        let key: [17]u8 = log_head_key()
-        let stored: Vec<u8> = match via_txg<Option<Vec<u8>>>(self.g.get(@key))?
-            Some(v) => v
+        let head: LogHead = match self.log_head()?
+            Some(h) => h
             None => return Ok(false)
-        let head: LogHead = match log_head_decode(stored[0..stored.len()])
-            Ok(h) => h
-            Err(_) => return Err(VolumeError.Io)
         let walk: LogWalk = log_walk<D>(self.g.device(), @self.pool_id, @head)
         Ok(walk.holds_blocks())

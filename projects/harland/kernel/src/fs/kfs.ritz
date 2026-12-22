@@ -18,7 +18,8 @@
 #             of the pool (fs/layout.ritz). Every call on them is
 #             fs/persist.ritz (the save gate, saves and syncs, shadows),
 #             bound here to the device, the file clock and the wait queue,
-#             and made on the BSP only (kfs_pool_*)
+#             and made on the BSP only (kfs_pool_*). A home is a dataset
+#             of the pool under its user's key (fs/homes.ritz)
 #   * /tmp:   the runtime tree's scratch directory, made here at boot, mode
 #             01777; RAM only, so no save carries it (fs/route.ritz). Its
 #             files' bytes count against a cap (fs/tmp_cap.ritz)
@@ -79,6 +80,10 @@ import fs.persist {
     persist_checked, Persist, SaveGate, SaveStats, FileCommit, RemoveKind, Shadow, PoolSpaceBytes, PublishAs,
     persist_new, remove_entry, rename_entry, link_entry, set_modified_entry, symlink_entry
 }
+import fs.persist { HomeState }
+import fs.homes { homes_mounted }
+import fs.home_keys { home_keys_is_loaded }
+import goliath.dataset_key { DatasetKey }
 import fs.links { LinkTable, LinkError, Follow, resolve_links }
 import fs.route {
     Tree, Mounts, route, route_is_persist, route_is_persist_root, route_is_read_only, route_is_tmp,
@@ -355,6 +360,9 @@ fn mount_attach() -> i32
         None => pass
     g_kfs_persist = persist_new(g_kfs_vol, @g_kfs_dev, kfs_gate(), time_ns, kfs_clock)
     g_kfs_persist.deep = kfs_deep
+    g_kfs_persist.salt = drawn_salt
+    if g_kfs_vol != 0 as *KernelVolume
+        homes_mounted(g_kfs_vol)
     # This boot's file clock starts past every time the pool holds
     let newest: i64 = g_kfs_persist.newest_ns()
     g_kfs_clock = FileClock.new(if newest < 0 then 0 else newest as u64)
@@ -452,8 +460,10 @@ fn kfs_lay_out()
 
 # The boot's mount step: attach a plain volume now, and leave an encrypted
 # one for BlockKeyInstall, saying so. A mount failure is logged here because
-# the boot continues without persistent storage.
-pub fn kfs_mount_boot()
+# the boot continues without persistent storage. `draw` draws the salt of
+# every home key load from then on.
+pub fn kfs_mount_boot(draw: fn() -> Option<[16]u8>)
+    g_kfs_draw_salt = Some(draw)
     if g_kfs_mode == StorageMode.Encrypted
         klog("  [..] Persistent storage (encrypted; waiting for the volume key)\n" as StrView)
         return
@@ -787,7 +797,7 @@ pub fn kfs_rmdir(path: StrView) -> Result<(), Errno>
     kfs_remove(path, RemoveKind.Dir)
 
 # rename: the file or directory at `from` is at `to` instead, in one tree:
-# both persistent (owed a save; /var to /home is one pool, so it moves) or
+# both in one dataset of the pool (owed a save; Xdev across a home's edge) or
 # both in the runtime tree (/tmp's). Xdev across the two, as rename(2)
 # across filesystems; /var and /home themselves cannot move or be replaced
 # (Perm). RoFs when either end is in the shipped image.
@@ -1162,6 +1172,65 @@ pub fn kfs_boot(storage_dev: *VirtioBlkDevice)
         klog_dec(0 - boots)
         klog(")\n")
 # ============================================================================
+# Homes
+# ============================================================================
+
+# Draws a key load's salt: kfs_mount_boot's `draw`, so this module needs none
+# of the CPU's. None before the boot's mount step, when no home key loads.
+var g_kfs_draw_salt: Option<fn() -> Option<[16]u8>> = None
+
+fn drawn_salt() -> Option<[16]u8>
+    match g_kfs_draw_salt
+        Some(draw) => draw()
+        None => None
+
+# Open the home `home` (/home/<name>) with its 32-byte `key` until no
+# session holds the key (kfs_homes_lock): its dataset is loaded, or made and
+# the plain directory moved into it (fs/persist.ritz unlock_home). Acces
+# when the key is not the dataset's.
+pub fn kfs_home_unlock(home: StrView, key: [u8]) -> Result<(), Errno>
+    if not kfs_has_storage()
+        return Ok(())
+    let held: DatasetKey = match DatasetKey.from_bytes(key)
+        Ok(k) => k
+        Err(_) => return Err(Errno.Inval)
+    let state: HomeState = pool_of(Tree.Persist)?.unlock_home(home, held)?
+    # A clock that is behind is no reason to refuse the home
+    match pool_of(Tree.Persist)?.home_newest_ns(home)
+        Ok(newest) =>
+            if newest > 0
+                g_kfs_clock.raise(newest as u64)
+        Err(_) => pass
+    klog("kfs: ")
+    klog(home)
+    match state
+        HomeState.Unlocked => klog(": unlocked\n")
+        HomeState.Moved(files) =>
+            klog(": its own dataset now, ")
+            klog_dec(files)
+            klog(" files moved in\n")
+        HomeState.Plain => klog(": no dataset could be made; kept as a plain directory\n")
+    Ok(())
+
+# Lock every home whose key no session holds any more (fs/home_keys.ritz).
+pub fn kfs_homes_lock()
+    if not kfs_has_storage()
+        return
+    let locked: Result<i64, Errno> = match pool_of(Tree.Persist)
+        Ok(p) => p.lock_homes(home_keys_is_loaded)
+        Err(e) => Err(e)
+    match locked
+        Ok(n) =>
+            if n > 0
+                klog("kfs: ")
+                klog_dec(n)
+                klog(" home(s) locked\n")
+        Err(e) =>
+            klog("kfs: the homes could not be locked (errno ")
+            klog_dec(0 - e as i64)
+            klog(")\n")
+
+# ============================================================================
 # The persistent tree's files and directories, served from the pool
 # ============================================================================
 #
@@ -1267,10 +1336,10 @@ pub fn kfs_pool_create(path: StrView, mode: u32, excl: bool) -> Result<(), Errno
     refuse_image(path)?
     pool_at(path)?.create(path, mode, excl)
 
-# A truncating open's shadow: where its writes go until the close. Shadows
+# A truncating open's shadow for `path`: where its writes go until the close. Shadows
 # are the storage pool's: nothing writes the root pool.
-pub fn kfs_pool_shadow(mode: u32) -> Result<Shadow, Errno>
-    pool_of(Tree.Persist)?.shadow_new(mode)
+pub fn kfs_pool_shadow(path: StrView, mode: u32) -> Result<Shadow, Errno>
+    pool_of(Tree.Persist)?.shadow_new(path, mode)
 
 # The shadow's bytes as the file at `path` (fs/persist.ritz publish).
 pub fn kfs_pool_publish(s: Shadow, path: StrView, how: PublishAs) -> Result<Option<FileHandle>, Errno>
