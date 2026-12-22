@@ -64,6 +64,7 @@ pub struct PoolList
     cookie: u64                 # the page the next listing starts in
     skip: i64                   # entries of that page already listed
     done: bool                  # the last page was listed
+    listed: i32                 # entries given so far: the next one's index
 
 # Entries asked of the pool at a time by getdents.
 const LIST_PAGE: i64 = 64
@@ -120,7 +121,8 @@ pub fn pool_fd_open(path: StrView, flags: i32, mode: u32) -> Result<PoolFd, Errn
 
 fn open_list(path: StrView) -> Result<PoolFd, Errno>
     let d: DirHandle = kfs_pool_open_dir(path)?
-    Ok(PoolFd.Dir(PoolList { tree: kfs_pool_tree(path), d: d, cookie: 0, skip: 0, done: false }))
+    let tree: Tree = kfs_pool_tree(path)
+    Ok(PoolFd.Dir(PoolList { tree: tree, d: d, cookie: 0, skip: 0, done: false, listed: 0 }))
 
 fn open_target(path: StrView) -> Result<PoolFd, Errno>
     let h: FileHandle = kfs_pool_open(path)?
@@ -236,32 +238,33 @@ impl PoolOpen
 
 impl PoolList
     # getdents64: the records of the entries from where the last call
-    # stopped, as many as fit `out` (fs/dirent.ritz). `listed` counts the
-    # entries earlier calls gave, each record's d_off its successor's index.
-    # Ok({ 0, listed }) at the end; Inval when `out` can't hold the next.
-    pub fn fill(self: @&PoolList, out: Span<u8>, listed: i32) -> Result<DirentFill, Errno>
+    # stopped, as many as fit `out` (fs/dirent.ritz), each record's d_off
+    # its successor's index. The fd's position is the caller's to move
+    # (lseek), so the count is the list's own. Ok({ 0, listed }) at the end;
+    # Inval when `out` can't hold the next.
+    pub fn fill(self: @&PoolList, out: Span<u8>) -> Result<DirentFill, Errno>
         var at: i64 = 0
-        var index: i32 = listed
         while not self.done
             let page: EntriesPage = kfs_pool_entries(self.tree, @self.d, self.cookie, LIST_PAGE)?
             var taken: i64 = self.skip
             while taken < page.entries.len()
                 let e: @VolumeEntry = @page.entries[taken]
                 let name: StrView = strview_from_bytes(span_from_vec<u8>(@e.name))
-                match dirent_put(out, at, e.stat.ino, index as i64 + 1, pool_dirent_type(@e.stat), name)
+                let next: i64 = self.listed as i64 + 1
+                match dirent_put(out, at, e.stat.ino, next, pool_dirent_type(@e.stat), name)
                     Some(n) => at = at + n
                     None =>
                         self.skip = taken
                         if at == 0
                             return Err(Errno.Inval)
-                        return Ok(DirentFill { bytes: at, next: index })
-                index = index + 1
+                        return Ok(DirentFill { bytes: at, next: self.listed })
+                self.listed += 1
                 taken += 1
             self.skip = 0
             match page.next
                 Some(c) => self.cookie = c
                 None => self.done = true
-        Ok(DirentFill { bytes: at, next: index })
+        Ok(DirentFill { bytes: at, next: self.listed })
 
 # getdents64's d_type for a pool entry.
 fn pool_dirent_type(st: @VolumeStat) -> u8

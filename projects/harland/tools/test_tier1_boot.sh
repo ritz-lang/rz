@@ -925,6 +925,20 @@ dir_ok() {
     return 1
 }
 
+# seek_ok NAME: pass only if indium's seek_test checked /var as well as
+# /tmp: offsets that overflow a position are refused, and calls at the
+# largest one answer. As stat_ok: the /tmp leg alone doesn't pass a boot with
+# storage.
+seek_ok() {
+    if grep -aq "\[seek_test\] PASS: /tmp and /var" "$WORK/$1.log"; then
+        echo "PASS ($1): lseek refused overflowing offsets on /tmp and /var"
+        return 0
+    fi
+    grep -a "\[seek_test\]" "$WORK/$1.log" | head -3
+    echo "FAIL ($1): seek_test did not pass on both /tmp and /var"
+    return 1
+}
+
 # sys_ok NAME: pass only if indium's /test/sys_test reported PASS: /sys's
 # proc, klog, cpu, mem and pci (with each device's bound
 # driver) read through open/stat/getdents64, and the read-only rule refused
@@ -1303,6 +1317,7 @@ if [ "$MODE" = kvm ]; then
     spread_ok kvm || rc=1
     pty_poll_ok kvm || rc=1
     stat_ok kvm || rc=1
+    seek_ok kvm || rc=1
     boot kvm-reboot "$WORK/esp-native" ",disable-legacy=on,queue-size=1024" \
         "${KVM_STORAGE[@]}" || rc=1
     all_passed kvm-reboot || rc=1
@@ -1330,6 +1345,7 @@ if [ "$BOOT_NATIVE" = 1 ]; then
     stat_ok native || rc=1
     fsync_ok native || rc=1
     dir_ok native || rc=1
+    seek_ok native || rc=1
     tmp_ok native || rc=1
     persist_home_ok native || rc=1
     sys_ok native || rc=1
@@ -1390,6 +1406,7 @@ if [ "$BOOT_GRUB" = 1 ]; then
     stat_ok grub || rc=1
     fsync_ok grub || rc=1
     dir_ok grub || rc=1
+    seek_ok grub || rc=1
     tmp_ok grub || rc=1
     persist_home_ok grub || rc=1
     sys_ok grub || rc=1

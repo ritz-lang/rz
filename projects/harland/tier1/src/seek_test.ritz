@@ -1,0 +1,145 @@
+# seek_test: no lseek offset stops the kernel, and none leaves an fd at a
+# position that a later call stops it with.
+#
+# Steps, on /tmp and, when the boot has a storage disk, on /var:
+#   1  a small file, opened to read and write
+#   2  the largest offset is a position; one past it, by SEEK_CUR or
+#      SEEK_END, is EOVERFLOW
+#   3  a position before the start, or an unknown whence, is EINVAL
+#   4  no refused seek moved the fd
+#   5  a read at the largest position is the end of the file; a write there,
+#      or one that ends there, is refused
+#   6  the file is as it was
+#   7  a directory fd at the largest index getdents64 counts to, and at the
+#      largest position, still lists or ends
+#
+# Each exit code names the step that failed: 10 + step for /tmp, 20 + step
+# for /var. tools/test_tier1_boot.sh requires the PASS line to name /var.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_DIRECTORY, O_RDONLY, O_RDWR, SEEK_CUR, SEEK_END, SEEK_SET, fd_open }
+import ritzlib.fs { mkdir, read_file, unlink, write_file }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.sys { sys_getdents64 }
+
+const OFFSET_MAX: i64 = 0x7FFFFFFFFFFFFFFF
+const OFFSET_MIN: i64 = -0x7FFFFFFFFFFFFFFF - 1
+const DIR_INDEX_MAX: i64 = 0x7FFFFFFF
+const NO_WHENCE: i32 = 3
+const DIR_MODE: i32 = 493           # 0755
+const EOVERFLOW: i32 = 75
+const TEXT: StrView = "seek"
+
+fn fail(step: i32, what: StrView) -> i32
+    print("[seek_test] FAIL step {step}: {what}\n")
+    step
+
+fn lands(f: @Fd, offset: i64, whence: i32, want: i64) -> bool
+    match f.seek(offset, whence)
+        Ok(at) => at == want
+        Err(_) => false
+
+fn refused(f: @Fd, offset: i64, whence: i32, want: i32) -> bool
+    match f.seek(offset, whence)
+        Ok(_) => false
+        Err(e) => e.code() == want
+
+fn at_the_top(f: @Fd) -> bool
+    lands(f, 0, SEEK_CUR, OFFSET_MAX)
+
+fn reads_nothing(f: @Fd) -> bool
+    var buf: [16]u8 = [0; 16]
+    match f.read(@buf)
+        Ok(n) => n == 0
+        Err(_) => false
+
+fn file_steps(f: @Fd) -> i32
+    if not lands(f, OFFSET_MAX, SEEK_SET, OFFSET_MAX)
+        return fail(2, "the largest offset is not a position")
+    if not refused(f, 1, SEEK_CUR, EOVERFLOW)
+        return fail(2, "SEEK_CUR past the largest position is not EOVERFLOW")
+    if not refused(f, OFFSET_MAX, SEEK_END, EOVERFLOW)
+        return fail(2, "SEEK_END past the largest position is not EOVERFLOW")
+    let inval: i32 = Errno.Inval.code()
+    if not refused(f, -1, SEEK_SET, inval) or not refused(f, OFFSET_MIN, SEEK_CUR, inval)
+        return fail(3, "a position before the start is not EINVAL")
+    if not refused(f, 0, NO_WHENCE, inval)
+        return fail(3, "an unknown whence is not EINVAL")
+    if not at_the_top(f)
+        return fail(4, "a refused seek moved the fd")
+    if not reads_nothing(f)
+        return fail(5, "a read at the largest position is not the end of the file")
+    if f.write(span_from_strview(TEXT)).is_ok()
+        return fail(5, "a write at the largest position was taken")
+    if not at_the_top(f)
+        return fail(5, "the read or the refused write moved the fd")
+    if not lands(f, OFFSET_MAX - 1, SEEK_SET, OFFSET_MAX - 1)
+        return fail(5, "the position below the largest is not one")
+    if f.write(span_from_strview(TEXT).to(1)).is_ok()
+        return fail(5, "a byte ending at the largest position was taken")
+    0
+
+# Whether getdents64 answers for `dir` from `position`: records, or its end.
+fn lists_from(dir: StrView, position: i64) -> bool
+    let d: Fd = match fd_open(dir, O_RDONLY | O_DIRECTORY, 0)
+        Ok(fd) => fd
+        Err(_) => return false
+    if not lands(@d, position, SEEK_SET, position)
+        return false
+    var records: [1024]u8 = [0; 1024]
+    let out: Span<u8> = @records
+    sys_getdents64(d.raw(), out.ptr, out.len) >= 0
+
+# The steps in directory `dir`, which is made if it is missing; 0, or the
+# failing step.
+fn run_steps(dir: StrView) -> i32
+    match mkdir(dir, DIR_MODE)
+        Ok(_) => pass
+        Err(e) =>
+            if e.code() != Errno.Exist.code()
+                return fail(1, "mkdir failed")
+    var name: String = String.from(dir)
+    name.push_str("/file")
+    let path: StrView = name.as_view()
+    if write_file(path, TEXT).is_err()
+        return fail(1, "write_file failed")
+    var f: Fd = match fd_open(path, O_RDWR, 0)
+        Ok(fd) => fd
+        Err(_) => return fail(1, "open failed")
+    let step: i32 = file_steps(@f)
+    if step != 0
+        return step
+    if f.close().is_err()
+        return fail(6, "close failed")
+    match read_file(path)
+        Ok(back) =>
+            if not back.as_view().eq(TEXT)
+                return fail(6, "the file changed")
+        Err(_) => return fail(6, "the file does not read")
+    if not lists_from(dir, DIR_INDEX_MAX) or not lists_from(dir, OFFSET_MAX)
+        return fail(7, "getdents64 at a far position failed")
+    if unlink(path).is_err()
+        return fail(6, "unlink failed")
+    0
+
+# Whether this boot mounted a storage volume at /var.
+fn has_var() -> bool
+    match read_file("/sys/storage/state")
+        Ok(state) => state.as_view().eq("mounted\n")
+        Err(_) => false
+
+pub fn main() -> i32
+    let ram: i32 = run_steps("/tmp/seek_test")
+    if ram != 0
+        return 10 + ram
+    if not has_var()
+        print("[seek_test] PASS: /tmp (no storage disk, /var skipped)\n")
+        return 0
+    let stored: i32 = run_steps("/var/seek_test")
+    if stored != 0
+        return 20 + stored
+    print("[seek_test] PASS: /tmp and /var\n")
+    0
