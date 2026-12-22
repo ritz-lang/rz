@@ -3733,7 +3733,7 @@ def watch(args: argparse.Namespace) -> int:
     rc = EXIT_FAIL
     qmp = None
     try:
-        qmp = fbcon_screen.Qmp(args.qmp, deadline)
+        qmp = fbcon_screen.Qmp(args.qmp, deadline, qemu, shots / "qemu.out")
         if tail is not None:
             # The reader types them the moment it reads the marker: the
             # session keeps the splash up only SPLASH_FADE_MS after it, less

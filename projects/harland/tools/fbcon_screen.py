@@ -189,8 +189,20 @@ def decode_file_cells(
     return decode_cells(width, height, rgb, glyphs or load_font())
 
 
+def qemu_exit(qemu: subprocess.Popen, qemu_out: Path) -> str | None:
+    """How QEMU ended, with the last line it printed; None while it runs."""
+    if qemu.poll() is None:
+        return None
+    said = qemu_out.read_text(errors="replace").strip().splitlines()
+    return f"QEMU exited ({qemu.returncode})" + (f": {said[-1]}" if said else "")
+
+
 class Qmp:
-    def __init__(self, path: str, deadline: float):
+    """A QMP connection, waited for until `deadline`. Given the QEMU process
+    and its output file, the wait also ends when that QEMU has exited."""
+
+    def __init__(self, path: str, deadline: float,
+                 qemu: subprocess.Popen | None = None, qemu_out: Path | None = None):
         while True:
             try:
                 self.sock = socket.socket(socket.AF_UNIX)
@@ -198,6 +210,10 @@ class Qmp:
                 break
             except OSError:
                 self.sock.close()
+                if qemu is not None and qemu_out is not None:
+                    ended = qemu_exit(qemu, qemu_out)
+                    if ended is not None:
+                        raise ConnectionError(ended) from None
                 if time.monotonic() > deadline:
                     raise
                 time.sleep(0.2)
