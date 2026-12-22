@@ -465,23 +465,25 @@ fn sema_recv_user_enum(sm: *Sema, r: *SemaTy) -> bool
         return false
     not is_tagged_enum_type(r.name) and user_enum_index(sm.pctx, r.name).is_some()
 
-# The float `r.unwrap()` / `r.unwrap_or(d)` gives when `r` is an Option or
-# Result of f32 / f64: the `float` / `double` the emitter selects.  An
-# integer payload stays unknown (Void): the emitter widens it to an i64.
-fn sema_float_unwrap_ty(r: *SemaTy, e: *Expr) -> TypeKind
-    if r.kind != TypeKind.Struct
-        return TypeKind.Void
-    let is_unwrap: bool = e.args == null and e.ident.eq("unwrap")
-    let is_unwrap_or: bool = e.args != null and e.args.next == null and e.ident.eq("unwrap_or")
-    if not is_unwrap and not is_unwrap_or
-        return TypeKind.Void
-    let pk: TypeKind = sema_tagged_primitive_payload(r.name, false)
-    if pk == TypeKind.F32 or pk == TypeKind.F64
-        return pk
-    TypeKind.Void
+# True when `e` is `r.unwrap()` or `r.unwrap_or(d)`.
+fn sema_is_unwrap(e: *Expr) -> bool
+    if e.args == null
+        return e.ident.eq("unwrap")
+    e.args.next == null and e.ident.eq("unwrap_or")
+
+# The payload `r.unwrap()` / `r.unwrap_or(d)` gives when `r` is an Option or
+# Result: the one its `Some(v)` / `Ok(v)` binds.  An integer or bool payload
+# stays unknown: the emitter widens it to an i64.
+fn sema_unwrap_ty(sm: *Sema, r: *SemaTy, e: *Expr, t: *SemaTy) -> TypeKind
+    if r.kind != TypeKind.Struct or not is_tagged_enum_type(r.name) or not sema_is_unwrap(e)
+        return sema_ty_none(t)
+    let k: TypeKind = sema_carrier_payload_ty(sm, r.name, false, t)
+    if ty_is_int(k) or k == TypeKind.Bool
+        return sema_ty_none(t)
+    k
 
 # `x.m(..)`: the method's result, on a struct, a user enum or a pointer to
-# one, and the float an `Option`/`Result` of a float unwraps to; `E.V(..)`
+# one, and the payload an `Option`/`Result` unwraps to; `E.V(..)`
 # builds the enum E.
 fn sema_method_ty(sm: *Sema, e: *Expr, t: *SemaTy) -> TypeKind
     let el: *Expr = e.left
@@ -505,9 +507,8 @@ fn sema_method_ty(sm: *Sema, e: *Expr, t: *SemaTy) -> TypeKind
     # `Span$u8` the emitter lowers, as bool_check's bk_is_strview_as_bytes.
     if e.args == null and sema_recv_named(@r, "StrView") and e.ident.eq("as_bytes")
         return sema_ty_set(t, TypeKind.Struct, "Span$u8", TypeKind.Void, null)
-    let unwrapped: TypeKind = sema_float_unwrap_ty(@r, e)
-    if unwrapped != TypeKind.Void
-        return sema_ty_set(t, unwrapped, strview_empty(), TypeKind.Void, null)
+    if sema_unwrap_ty(sm, @r, e, t) != TypeKind.Unknown
+        return t.kind
     var st: *StructDef = sema_recv_struct(sm, @r)
     if st == null and el.kind == ExprKind.Ident and r.kind == TypeKind.Unknown and sema_find_local(sm, el.ident) == null
         # `T.f(..)`, a static method of the struct T.
@@ -640,15 +641,11 @@ fn sema_ptr_primitive_name(name: StrView) -> TypeKind
         return primitive_type_from_name(name.skip(4))
     TypeKind.Void
 
-# the primitive pointer kind `Option<*T>` / `Result<*T, E>`
-# carries in its Some / Ok (is_err 0) or Err (is_err 1) payload, or
-# TypeKind.Void.  The emitter binds such an arm's `n` as a `*T` local; without
-# this, Sema left the binding unknown and the checks read it as an i64.
-# The `ref_` / `refmut_` carrier argument of `name` for the `is_err` side
-# (`Option<@Node>` spells "ref_Node", `Result<T, @&S>`'s Err "refmut_S"), or an
-# empty view.  `Some(r)` / `Err(r)` of one binds `r` as that
+# The `ptr_` / `ref_` / `refmut_` carrier argument of `name` for the `is_err`
+# side (`Option<@Node>` spells "ref_Node", `Result<T, @&S>`'s Err "refmut_S"),
+# or an empty view.  `Some(r)` / `Err(r)` of one binds `r` as that pointer or
 # reference, as the emitter binds the local.
-fn sema_tagged_ref_arg(name: StrView, is_err: bool) -> StrView
+fn sema_tagged_indirect_arg(name: StrView, is_err: bool) -> StrView
     let d: i64 = name.find_byte('$')
     if d >= name.len
         return strview_empty()
@@ -669,10 +666,13 @@ fn sema_tagged_ref_arg(name: StrView, is_err: bool) -> StrView
             arg = sfx.skip(cut + 1)
     else
         return strview_empty()
-    if arg.starts_with("refmut_") or arg.starts_with("ref_")
+    if arg.starts_with("refmut_") or arg.starts_with("ref_") or arg.starts_with("ptr_")
         return arg
     strview_empty()
 
+# The primitive pointee of the pointer or reference `Option<*T>` /
+# `Result<*T, E>` carries in its Some / Ok, or its Err when `is_err`;
+# TypeKind.Void for any other payload.
 fn sema_tagged_pointer_payload(name: StrView, is_err: bool) -> TypeKind
     let d: i64 = name.find_byte('$')
     if d >= name.len
@@ -717,6 +717,42 @@ fn sema_lent_ty(t: *SemaTy) -> TypeKind
         return sema_ty_set(t, TypeKind.Ptr, strview_empty(), t.kind, null)
     t.kind
 
+# The payload the Option or Result named `name_sv` carries: its Some / Ok, or
+# its Err when `is_err`.
+fn sema_carrier_payload_ty(sm: *Sema, name_sv: StrView, is_err: bool, t: *SemaTy) -> TypeKind
+    # A pointer or reference to a struct or user enum; one to a primitive is
+    # sema_tagged_pointer_payload's, below.
+    let arg: StrView = sema_tagged_indirect_arg(name_sv, is_err)
+    if arg.len > 4
+        var pointee: StrView = arg.skip(4)
+        var kind: TypeKind = TypeKind.Ref
+        if arg.starts_with("refmut_")
+            pointee = arg.skip(7)
+            kind = TypeKind.MutRef
+        else if arg.starts_with("ptr_")
+            kind = TypeKind.Ptr
+        if sema_find_struct(sm, pointee) != null or user_enum_index(sm.pctx, pointee).is_some()
+            return sema_ty_set(t, kind, pointee, TypeKind.Struct, null)
+    let st: *StructDef = sema_tagged_payload(sm, name_sv, is_err)
+    if st != null
+        return sema_struct_ty(st, t)
+    # a user-enum payload is that enum, as a `let x: E` is.
+    let en_sv: StrView = sema_tagged_enum_payload(sm.pctx, name_sv, is_err)
+    if en_sv.ptr != null
+        return sema_ty_set(t, TypeKind.Struct, en_sv, TypeKind.Void, null)
+    # a one-level pointer payload (`Option<*u8>`'s
+    # `Some(n)`) is that `*T`, as the emitter binds the local.
+    let pk_ptr: TypeKind = sema_tagged_pointer_payload(name_sv, is_err)
+    if pk_ptr != TypeKind.Void
+        return sema_ty_set(t, TypeKind.Ptr, strview_empty(), pk_ptr, null)
+    # a primitive payload (`Option<f64>`'s `Some(v)`,
+    # `Result$i32$T`'s `Err(e)`) is that scalar.  The emitter binds the
+    # name as its slot, so `.` and the checks need it typed.
+    let pk: TypeKind = sema_tagged_primitive_payload(name_sv, is_err)
+    if pk != TypeKind.Void
+        return sema_ty_set(t, pk, strview_empty(), TypeKind.Void, null)
+    sema_ty_none(t)
+
 # The type of `arm`'s payload binding over a scrutinee of the type named
 # `name_sv` (`Option$T` / `Result$T$E` / a user enum). the
 # move check asks it with the type ref_check gave a scrutinee Sema can't.
@@ -726,41 +762,8 @@ pub fn sema_named_payload_ty(sm: *Sema, arm: *MatchArm, name_sv: StrView, t: *Se
     if s.name.ptr == null or s.name.len <= 0
         return sema_ty_none(t)
     if is_tagged_enum_type(s.name)
-        var is_err: bool = false
-        if arm.pattern_name.eq("Err") or arm.pattern_name.eq("None")
-            is_err = true
-        # A `ref_` / `refmut_` payload (`Option<@Node>`'s `Some(r)`) binds `r`
-        # as that reference to the struct or user enum, as the emitter binds
-        # it, so a `*r` load and the BK/Sema checks agree.  A primitive
-        # pointee is sema_tagged_pointer_payload's, below.
-        let ref_arg: StrView = sema_tagged_ref_arg(s.name, is_err)
-        if ref_arg.len > 4
-            var ref_pname: StrView = ref_arg.skip(4)
-            var ref_kind: TypeKind = TypeKind.Ref
-            if ref_arg.starts_with("refmut_")
-                ref_pname = ref_arg.skip(7)
-                ref_kind = TypeKind.MutRef
-            if sema_find_struct(sm, ref_pname) != null or user_enum_index(sm.pctx, ref_pname).is_some()
-                return sema_ty_set(t, ref_kind, ref_pname, TypeKind.Struct, null)
-        let st: *StructDef = sema_tagged_payload(sm, s.name, is_err)
-        if st != null
-            return sema_struct_ty(st, t)
-        # a user-enum payload is that enum, as a `let x: E` is.
-        let en_sv: StrView = sema_tagged_enum_payload(sm.pctx, s.name, is_err)
-        if en_sv.ptr != null
-            return sema_ty_set(t, TypeKind.Struct, en_sv, TypeKind.Void, null)
-        # a one-level pointer payload (`Option<*u8>`'s
-        # `Some(n)`) is that `*T`, as the emitter binds the local.
-        let pk_ptr: TypeKind = sema_tagged_pointer_payload(s.name, is_err)
-        if pk_ptr != TypeKind.Void
-            return sema_ty_set(t, TypeKind.Ptr, strview_empty(), pk_ptr, null)
-        # a primitive payload (`Option<f64>`'s `Some(v)`,
-        # `Result$i32$T`'s `Err(e)`) is that scalar.  The emitter binds the
-        # name as its slot, so `.` and the checks need it typed.
-        let pk: TypeKind = sema_tagged_primitive_payload(s.name, is_err)
-        if pk != TypeKind.Void
-            return sema_ty_set(t, pk, strview_empty(), TypeKind.Void, null)
-        return sema_ty_none(t)
+        let is_err: bool = arm.pattern_name.eq("Err") or arm.pattern_name.eq("None")
+        return sema_carrier_payload_ty(sm, s.name, is_err, t)
     if user_enum_index(sm.pctx, s.name).is_some()
         let uf: *StructField = user_enum_tuple_field(sm.pctx, s.name, arm_variant_sel(sm.pctx, s.name, arm))
         if uf != null
@@ -2004,9 +2007,9 @@ fn sx_method_float_ty(sm: *Sema, e: *Expr) -> TypeKind
                 return ft
     var r: SemaTy
     sema_expr_ty(sm, e.left, @r)
-    let unwrapped: TypeKind = sema_float_unwrap_ty(@r, e)
-    if unwrapped != TypeKind.Void
-        return unwrapped
+    var payload: SemaTy
+    if ty_is_float(sema_unwrap_ty(sm, @r, e, @payload))
+        return payload.kind
     let fd: *FnDef = sema_method_call_fn(sm, e)
     if fd == null
         return TypeKind.Void
