@@ -140,6 +140,7 @@ itself.
    - [fs.walk](#fswalk) - Recursive, sorted directory walk
    - [fs.copy](#fscopy) - Copying a directory tree
    - [fs.atomic](#fsatomic) - LockFile and crash-safe whole-file replacement
+   - [config](#config) - Configuration files: `/run/etc` over `/var/etc` over `/etc`
    - [fd](#fd) - Owned file descriptors, pipes
    - [iovec](#iovec) - Vectored I/O for scatter/gather writes
 7. [Networking](#networking)
@@ -4518,6 +4519,51 @@ fn save_streamed(path: StrView, first: Span<u8>, rest: Span<u8>) -> Result<(), E
     match lock.commit()
         Ok(_) => Ok(())
         Err(e) => Err(e.errno())
+```
+
+---
+
+### config
+
+**Module**: `ritzlib.config`
+
+Configuration files, overrides first. `/etc` holds the image's defaults and
+is read-only on Harland; a file is changed by one at the same path in
+`/run/etc` (until reboot) or `/var/etc` (kept). A program names the `/etc`
+path and gets the first of `/run/etc/<path>`, `/var/etc/<path>` and
+`/etc/<path>` that exists, the same on Linux; removing an override brings
+the default back. A path outside `/etc`, or one with a `..` in it, is read
+as it is, so a path the user chose can go through the same call.
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `config_read` | `fn(path: StrView) -> Result<String, ConfigFileError>` | The winning file's whole contents |
+| `config_open` | `fn(path: StrView) -> Result<Fd, ConfigFileError>` | The winning file, open for reading |
+| `config_find` | `fn(path: StrView) -> Result<String, ConfigFileError>` | The winning file's or directory's path |
+| `config_names` | `fn(dir: StrView) -> Result<Vec<String>, ConfigFileError>` | The names in `dir` of every layer, each once, in byte order |
+| `ConfigTree.under` | `fn(root: StrView) -> ConfigTree` | The three layers below `root`, with `find`, `open`, `read` and `names`: a test's own tree |
+| `ConfigFileError.errno` | `fn(self: ConfigFileError) -> Errno` | `NotFound` is `NoEnt`; `Unreadable(e)` is `e` |
+| `ConfigFileError.message` | `fn(self: ConfigFileError) -> StrView` | The failure in words |
+
+`NotFound` means no layer has the path. `Unreadable(e)` means the first
+layer that has it could not be read: a broken override is an error, never
+the default in disguise. Secrets and state (authd's accounts) are not
+configuration and do not go through here.
+
+```ritz
+import ritzlib.config { config_read }
+import ritzlib.errno { Errno }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+
+# This machine's name; `localhost` when no layer names one.
+fn host_name() -> Result<String, Errno>
+    match config_read("/etc/hostname")
+        Ok(text) => Ok(string_from(text.as_view().trim()))
+        Err(e) =>
+            match e
+                NotFound => Ok(string_from("localhost"))
+                Unreadable(why) => Err(why)
 ```
 
 ---

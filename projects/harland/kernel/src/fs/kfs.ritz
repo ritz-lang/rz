@@ -21,7 +21,7 @@
 #             and made on the BSP only (kfs_pool_*)
 #   * /tmp:   the runtime tree's scratch directory, made here at boot, mode
 #             01777; RAM only, so no save carries it (fs/route.ritz). Its
-#             files' bytes count against a cap (fs/tmp_cap.ritz)
+#             files' bytes count against a cap (fs/ram_cap.ritz)
 #   * /bin, /lib, /share, /usr: the shipped image, which the initramfs
 #             loader fills through the namespace; every user-facing change
 #             here refuses them with RoFs (fs/route.ritz route_is_read_only)
@@ -84,8 +84,8 @@ import fs.persist {
 import fs.links { LinkTable, LinkError, Follow, resolve_links }
 import boot_options { boot_cmdline, cmdline_scrub_pass }
 import fs.route {
-    Tree, Mounts, route, route_is_persist, route_is_persist_root, route_is_read_only, route_is_tmp,
-    VAR_DIR, HOME_DIR, TMP_DIR, TMP_MODE, DEV_DIR, NULL_DEVICE, NULL_MODE
+    Tree, Mounts, route, route_is_persist, route_is_persist_root, route_is_read_only, ram_mount_of, RamMount,
+    VAR_DIR, HOME_DIR, TMP_DIR, TMP_MODE, RUN_DIR, RUN_MODE, DEV_DIR, NULL_DEVICE, NULL_MODE
 }
 pub import fs.layout { OlderSubtree }
 import fs.layout { Layout, persist_layout }
@@ -94,7 +94,7 @@ import fs.block_key { BlockKey, block_key_take, block_key_wipe }
 import fs.crypt_block { CryptDevice, CryptError, SimdGuard }
 import fs.crypt_volume { CryptVolumeError, storage_volume_attach, storage_volume_wipe }
 import goliath.dir_entry { NsEntry, ENTRY_FILE, ENTRY_DIRECTORY }
-import fs.tmp_cap { TmpUsage, tmp_cap_for_ram }
+import fs.ram_cap { RamMounts, RamMove, RamUsage, same_mount }
 pub import fs.storage_detect { StorageMode, StorageState }
 import fs.storage_detect { SectorRead, DETECT_SECTOR_BYTES, detect_storage_mode, storage_state }
 
@@ -189,8 +189,9 @@ var g_kfs_clock: FileClock = FileClock { base: 0, last: 0 }
 # none: only the BSP reads it. Zero is published, keyed to no store;
 # kfs_init names the store.
 var g_live: LiveGate
-# The bytes /tmp's files hold, under the cap kfs_init sets from the RAM size.
-var g_tmp: TmpUsage = TmpUsage { used: 0, cap: 0 }
+# The bytes the files of /tmp and /run hold, under the caps kfs_init sets
+# from the RAM size.
+var g_ram: RamMounts
 
 # BSP side of the gate. An AP never calls this. Interrupts stay on, as
 # they do for every other BSP wait; a live commit is process context,
@@ -232,7 +233,7 @@ pub fn kfs_init(storage: *VirtioBlkDevice, format: bool, mode: StorageMode,
     g_kfs_format = format
     g_kfs_mode = mode
     g_kfs_older = older
-    g_tmp = TmpUsage.new(tmp_cap_for_ram(pmm_get_total_pages() * PAGE_SIZE))
+    g_ram = RamMounts.new(pmm_get_total_pages() * PAGE_SIZE)
     if older == OlderSubtree.Home
         klog("kfs: home-mount: /var and /home both persist; an older pool goes under /home\n")
     g_kfs_store = memory_store_new_in(kfs_allocator())
@@ -245,6 +246,8 @@ pub fn kfs_init(storage: *VirtioBlkDevice, format: bool, mode: StorageMode,
     # /tmp, every process's TMPDIR: in the runtime tree, so it starts empty
     # each boot. The initramfs may list it too; its mkdir then finds it.
     if kfs_errno(namespace_mkdir_mode(@g_kfs_ns, TMP_DIR, TMP_MODE)) != KFS_OK
+        return -1
+    if kfs_errno(namespace_mkdir_mode(@g_kfs_ns, RUN_DIR, RUN_MODE)) != KFS_OK
         return -1
     # /sys's mount point, so readdir of / lists it. The directory stays
     # empty: route_is_sys serves the children, and a write there is still
@@ -758,8 +761,8 @@ pub fn kfs_commit_durable(path: StrView, data: Span<u8>, mode: WriteMode, excl: 
     pool_at(path)?.write_file_durable(@c)
 
 # A plain commit: published now; under /var the save is owed. RoFs in the
-# shipped image; NoSpc, changing nothing, when a /tmp file's new size would
-# take /tmp past its cap.
+# shipped image; NoSpc, changing nothing, when the new size of a file in
+# /tmp or /run would take its mount past the cap.
 fn kfs_commit(path: StrView, data: Span<u8>, mode: WriteMode, excl: bool) -> Result<(), Errno>
     refuse_image(path)?
     let c: FileCommit = FileCommit { path: path, data: data, mode: mode, mtime: kfs_clock(), excl: excl }
@@ -767,17 +770,17 @@ fn kfs_commit(path: StrView, data: Span<u8>, mode: WriteMode, excl: bool) -> Res
         return pool_at(path)?.write_file(@c)
     if excl and namespace_exists(kfs_get(), path)
         return Err(Errno.Exist)
-    let in_tmp: bool = route_is_tmp(path)
-    let old: u64 = if in_tmp then runtime_file_size(path) else 0
-    let new: u64 = if in_tmp then data.len as u64 else 0
-    g_tmp.check(old, new)?
+    let mount: Option<RamMount> = ram_mount_of(path)
+    let old: u64 = if mount.is_some() then runtime_file_size(path) else 0
+    let new: u64 = data.len as u64
+    g_ram.check(mount, old, new)?
     let bits: Option<u32> = match mode
         Keep => None
         Set(m) => Some(m)
     # A draft: this runs with the kernel's lock held, and hashing a program's
     # megabytes would stop every process for as long.
     persist_checked(namespace_write_draft(kfs_get(), path, c.data, bits, c.mtime))?
-    g_tmp.apply(old, new)
+    g_ram.apply(mount, old, new)
     Ok(())
 
 # mkdir `path` as the running system sees it: the persistent namespace for
@@ -808,13 +811,15 @@ pub fn kfs_persist_mkdir_mode(path: StrView, mode: u32) -> i32
 # empty directory): under /var or /home from the persistent namespace, owed
 # a save (kfs_save_later), else from the runtime tree. /var and /home
 # themselves are never removed (Perm), nor anything in the shipped image
-# (RoFs). A /tmp file's last name gives its bytes back to the cap.
+# (RoFs). The last name of a file in /tmp or /run gives its bytes back to
+# the cap.
 fn kfs_remove(path: StrView, kind: RemoveKind) -> Result<(), Errno>
     refuse_image(path)?
     if not kfs_is_durable(path)
-        let freed: u64 = if route_is_tmp(path) then runtime_freed_by_unlink(path) else 0
+        let mount: Option<RamMount> = ram_mount_of(path)
+        let freed: u64 = if mount.is_some() then runtime_freed_by_unlink(path) else 0
         remove_entry(kfs_get(), path, kind)?
-        g_tmp.give_back(freed)
+        g_ram.apply(mount, freed, 0)
         return Ok(())
     if route_is_persist_root(path)
         return Err(Errno.Perm)
@@ -846,23 +851,25 @@ pub fn kfs_rename(from: StrView, to: StrView) -> Result<(), Errno>
     pool_at(from)?.rename(from, to)
 
 # A rename in the runtime tree. A file or directory moved into or out of
-# /tmp moves its files' bytes into or out of /tmp's count, and a /tmp file
-# it replaces gives its bytes back: NoSpc, changing nothing, when the move
-# in would take /tmp past its cap.
+# /tmp or /run moves its files' bytes into or out of that mount's count,
+# and a file it replaces there gives its bytes back: NoSpc, changing
+# nothing, when the move in would take the mount past its cap.
 fn rename_runtime(from: StrView, to: StrView) -> Result<(), Errno>
-    let from_tmp: bool = route_is_tmp(from)
-    let to_tmp: bool = route_is_tmp(to)
-    let moved: u64 = if from_tmp != to_tmp then runtime_tree_bytes(from) else 0
-    let replaced: u64 = if to_tmp and not from.eq(to) then runtime_freed_by_unlink(to) else 0
-    let old: u64 = (if from_tmp then moved else 0) + replaced
-    let new: u64 = if to_tmp then moved else 0
-    g_tmp.check(old, new)?
+    let into: Option<RamMount> = ram_mount_of(to)
+    let left: Option<RamMount> = ram_mount_of(from)
+    let change: RamMove = RamMove {
+        from: left,
+        to: into,
+        moved: if same_mount(left, into) then 0 else runtime_tree_bytes(from),
+        replaced: if into.is_some() and not from.eq(to) then runtime_freed_by_unlink(to) else 0,
+    }
+    g_ram.check_move(@change)?
     rename_entry(kfs_get(), from, to)?
-    g_tmp.apply(old, new)
+    g_ram.apply_move(@change)
     Ok(())
 
 # ============================================================================
-# The shipped image and /tmp's cap
+# The shipped image and the RAM mounts' caps
 # ============================================================================
 
 # RoFs for a path in the shipped image or the root pool (kfs_is_read_only).
@@ -871,13 +878,11 @@ fn refuse_image(path: StrView) -> Result<(), Errno>
         return Err(Errno.RoFs)
     Ok(())
 
-# Whether a /tmp file at `path` going from `old` to `new` bytes stays under
-# /tmp's cap: NoSpc when it does not, Ok for a path outside /tmp. Counts
+# Whether a file at `path` in /tmp or /run going from `old` to `new` bytes
+# stays under its mount's cap: NoSpc when it does not, Ok for a path in neither. Counts
 # nothing; the commit that makes the change does.
-pub fn kfs_tmp_check(path: StrView, old: u64, new: u64) -> Result<(), Errno>
-    if not route_is_tmp(path)
-        return Ok(())
-    g_tmp.check(old, new)
+pub fn kfs_ram_check(path: StrView, old: u64, new: u64) -> Result<(), Errno>
+    g_ram.check(ram_mount_of(path), old, new)
 
 # The size of the regular file at `path` in the runtime tree: 0 for a
 # directory, a symbolic link or nothing there.
@@ -887,10 +892,10 @@ fn runtime_file_size(path: StrView) -> u64
         Err(_) => 0
 
 # The bytes removing the name `path` frees: its file's size when it is the
-# file's last name, else 0. /tmp counts a file once, at its commits, under
-# whichever name it was written through, so a file linked across /tmp's
-# edge is counted by where it was last written and given back with its
-# last name: the count approximates /tmp's bytes then, and never drops
+# file's last name, else 0. A RAM mount counts a file once, at its commits,
+# under whichever name it was written through, so a file linked across the
+# mount's edge is counted by where it was last written and given back with
+# its last name: the count approximates the mount's bytes then, and never drops
 # below zero.
 fn runtime_freed_by_unlink(path: StrView) -> u64
     match namespace_stat(kfs_get(), path)
@@ -947,7 +952,7 @@ fn dir_file_bytes(ns: *Namespace, dir: *BlobId) -> u64
 # Give the file at `from` a second name `to` (link(2)): in one tree, Xdev
 # across the two as rename. The file's identity, or Perm for a directory,
 # Exist for a taken name, NoEnt for a missing source, RoFs when either end
-# is in the shipped image. A second name adds no bytes to /tmp's count.
+# is in the shipped image. A second name adds no bytes to a RAM mount's count.
 pub fn kfs_link(from: StrView, to: StrView) -> Result<u64, Errno>
     refuse_image(from)?
     refuse_image(to)?
@@ -1106,11 +1111,12 @@ fn runtime_space(store: *MemoryBlobStore) -> KfsSpace
     let available: u64 = pmm_get_free_pages() * PAGE_SIZE + heap_get_free()
     memory_space(ram, available, store_files(store))
 
-# The space of /tmp: memory, as the runtime tree's, but its cap as the
+# The space of /tmp or /run: memory, as the runtime tree's, but its cap as the
 # whole and what its files leave of the cap as free, so statfs shows how
 # much more a program may put there.
-fn tmp_space(store: *MemoryBlobStore) -> KfsSpace
-    memory_space(g_tmp.cap, g_tmp.free(), store_files(store))
+fn ram_mount_space(mount: RamMount, store: *MemoryBlobStore) -> KfsSpace
+    let usage: RamUsage = g_ram.usage(mount)
+    memory_space(usage.cap, usage.free(), store_files(store))
 
 # The persistent subtrees' space: the pool's size, its free blocks, and
 # those a write can still take. A pool has no fixed count of files: as many
@@ -1122,15 +1128,15 @@ fn persistent_space(path: StrView) -> Result<KfsSpace, Errno>
     Ok(pool_space(space.total, space.free, space.writable, files))
 
 # The space of the file system holding `path` (statfs(2)): the pool for
-# /var, /home and below, /tmp's cap for /tmp and below, else memory. Err
+# /var, /home and below, the mount's cap for /tmp, /run and below, else memory. Err
 # when `path` is not there, as stat's.
 pub fn kfs_space(path: StrView) -> Result<KfsSpace, Errno>
     kfs_check(path)?
     if kfs_is_durable(path)
         return persistent_space(path)
-    if route_is_tmp(path)
-        return Ok(tmp_space(namespace_store(kfs_get())))
-    Ok(runtime_space(namespace_store(kfs_get())))
+    match ram_mount_of(path)
+        Some(mount) => Ok(ram_mount_space(mount, namespace_store(kfs_get())))
+        None => Ok(runtime_space(namespace_store(kfs_get())))
 
 # ============================================================================
 # Boot record

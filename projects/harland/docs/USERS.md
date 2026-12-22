@@ -122,8 +122,9 @@ can be a job; and Prism can tell which job a window's client belongs to.
 - `authd` owns the account store: name, account id (u32, stable, never
   reused), display name, Argon2id password hash, home path, and the login
   bundle (which capabilities a session of this user gets).
-- The store lives at `/etc/authd/`. authd holds a NAMESPACE capability
-  narrowed to that directory, and nothing else does.
+- The store lives at `/var/lib/authd/`; until the first save, the image's
+  accounts in `/etc/authd/` stand in for it (PERSISTENT_TREE.md §8). No
+  session's view reaches either.
 - authd holds JOB CREATE on a `users` job under root. It is the only way a
   password becomes a session.
 - authd answers "which user owns these jobs?" for `ps`, dash and Prism.
@@ -213,11 +214,12 @@ path (`..` folded, links followed) against the caller's NAMESPACE entries,
 and needs one entry that reaches it with every right the call needs. A root
 narrowed from the whole tree is a mount, and a narrower capability above it
 does not reach into it: a read-only `/etc` does not reach `/etc/authd`.
-authd's `session_view` (`authd/lib/view.ritz`) makes the eight mounts a
+authd's `session_view` (`authd/lib/view.ritz`) makes the ten mounts a
 session is spawned with, exact-caps: `/bin`, `/usr`, `/etc` and `/share`
-read-only; `/dev` (a terminal's pty), the home and `/tmp` read-write; and
-`/sys/boot` read-only, for `uname`. sshd gives a login's session the same
-view. The directories above the mounts (`/`, `/home`, `/sys`) are
+read-only, with `/run/etc` and `/var/etc`, the overrides of `/etc`; `/dev`
+(a terminal's pty), the home and `/tmp` read-write; and `/sys/boot`
+read-only, for `uname`. sshd gives a login's session the same view. The
+directories above the mounts (`/`, `/home`, `/sys`, `/run`, `/var`) are
 *passages* (`cap_ns_view`): a session can stat, list and enter one, and sees
 in it only the names that lead to its mounts and exist. The names come from
 its own capabilities, never from the real directory, and a passage carries
@@ -350,7 +352,7 @@ and keyslots serve the machine key.
    no user key is involved.
 2. **A supervisor** runs each service in its own job, from a capability
    manifest that lists what the service may hold: authd gets
-   `/etc/authd` and the right to create user jobs; netd gets the network
+   `/var/lib/authd` and the right to create user jobs; netd gets the network
    card.
 3. **A swap** starts the new binary from the new snapshot in a fresh job
    with the same manifest. It registers under the same name, callers
@@ -370,7 +372,7 @@ and keyslots serve the machine key.
 |---|---|---|
 | U-D1 | Where does user identity live? | **Decided:** in userspace (authd). The kernel knows jobs, not users |
 | U-D2 | Is there a root user? | **Decided:** no. With no kernel uid, there's nothing for root to be. Admin is a bundle plus #5896 |
-| U-D3 | Where do accounts live? | Default: authd, Argon2id hashes and wrapped keys in `/etc/authd/`, reachable only by authd |
+| U-D3 | Where do accounts live? | Default: authd, Argon2id hashes and wrapped keys in `/var/lib/authd/`, reachable only by authd |
 | U-D4 | What is a session? | **Decided:** a userspace session process per login, holding a kernel job. Prism only draws |
 | U-D5 | Per-user filesystem view at login? | **Decided:** yes, a narrowed NAMESPACE over plain mounts |
 | U-D6 | File modes and owners? | **Decided:** neither. An owner protects nothing against a removed disk; keys do |

@@ -24,9 +24,9 @@ table (`K/fs/route.ritz`) from several sources:
 |---|---|---|
 | `/bin` `/lib` `/share` `/src` `/test` | the **root pool**: host-built, the same on every machine | refused, EROFS |
 | `/var` `/home` | the **storage pool**: per machine, optionally full-disk encrypted | yes, saved |
-| `/etc` | RAM, seeded at boot from the root pool's `/etc` | yes, gone at reboot (see D5) |
+| `/etc` | RAM, seeded at boot from the root pool's `/etc` | refused, EROFS (see D5) |
 | `/boot` | RAM, from the initramfs | refused |
-| `/tmp`, everything else | RAM | yes, gone at reboot |
+| `/tmp`, `/run`, everything else | RAM | yes, gone at reboot |
 | `/sys` | the kernel, generated on read | refused |
 
 A single pool holding a read-only system dataset next to the user's data
@@ -73,11 +73,10 @@ initramfs, as before this document.
 
 **D5. `/etc`.** `/etc` holds the image's defaults, shipped on the root
 pool, and the kernel copies it into the RAM tree when it mounts the root
-pool. It therefore behaves as it did before: writable, and gone at reboot.
-The persistent design is #6790: a read-only `/etc` of image defaults with
-a layered lookup (`/run/etc`, then `/var/etc`, then `/etc`) and authd's
-accounts under `/var/lib/authd`. This document's `/etc` is the bottom
-layer of that design.
+pool. It is read-only: a file is overridden in `/var/etc` or `/run/etc`,
+and authd's accounts are saved in `/var/lib/authd`
+([`PERSISTENT_TREE.md`](PERSISTENT_TREE.md) §8). This document's `/etc` is
+the bottom layer of that lookup.
 
 ## 3. Updates
 

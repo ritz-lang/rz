@@ -471,7 +471,7 @@ pub fn kfs_fsync(mark: @&SyncMark) -> Result<(), Errno>
 
 # No /var with storage here: every path is the stub namespace (#4835)
 # No /tmp cap here: every size fits.
-pub fn kfs_tmp_check(path: StrView, old: u64, new: u64) -> Result<(), Errno>
+pub fn kfs_ram_check(path: StrView, old: u64, new: u64) -> Result<(), Errno>
     Ok(())
 
 pub fn kfs_pool_stat(path: StrView) -> Result<NsStat, Errno>

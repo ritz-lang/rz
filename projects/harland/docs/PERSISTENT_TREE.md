@@ -1,4 +1,4 @@
-# The persistent tree on disk, the image read-only, /tmp capped
+# The persistent tree on disk, the image read-only, RAM mounts capped
 
 Status: accepted design, built in stages (the last section). It changes
 [`SYSTEM.md` §3](SYSTEM.md#3-filesystems) and replaces the "loaded whole
@@ -109,10 +109,9 @@ Three things hold RAM for the persistent tree, each bounded:
 
 The runtime tree stays the initramfs borrowed in place, but its system
 directories are read-only: a create, write-open, unlink, rename, mkdir,
-link, symlink, chmod or utimens at or below `/bin`, `/lib`, `/share`, `/src`
-or `/usr` fails with EROFS (`fs/route.ritz` `route_is_image`). The list is
-one table; `/etc` joins it when its writers have somewhere else to write
-(the decision card below). What a program needs to
+link, symlink, chmod or utimens at or below `/bin`, `/lib`, `/share`, `/src`,
+`/usr` or `/etc` fails with EROFS (`fs/route.ritz` `route_is_image`). The list
+is one table. `/etc` is changed by overrides (§8). What a program needs to
 change goes under `/var` or `/home` (kept) or `/tmp` (not kept).
 
 The writable work tree is the user's home: `deckard clone ... /home/<user>/rz`
@@ -126,13 +125,18 @@ new kernel code, to save a clone the user can make in one command; and a
 build's outputs in an overlay would still be on the pool, so it saves no
 disk either.
 
-### 4. /tmp has a cap
+### 4. /tmp and /run have caps
 
-`/tmp` stays RAM. Its files' bytes are counted (`TmpUsage` in
-`fs/tmp_cap.ritz`): a commit or a write that would take them past the cap
-fails ENOSPC, and an unlink, a truncate or a rename out of `/tmp` gives
-the bytes back. The cap is 1/8 of RAM (256 MiB on a 2 GB guest), at
-least 16 MiB; statfs on `/tmp` reports it as the size.
+`/tmp` and `/run` are RAM, both made by the kernel at boot. `/tmp` is
+anyone's scratch space (mode 01777). `/run` (0755) is what the running
+system keeps until reboot: svcd's log, binary copies and request queue, and
+the overrides in `/run/etc`.
+
+Each one's files' bytes are counted on their own (`RamMounts` in
+`fs/ram_cap.ritz`): a commit or a write that would take them past the cap
+fails ENOSPC, and an unlink, a truncate or a rename out gives the
+bytes back. Each cap is 1/8 of RAM (256 MiB on a 2 GB guest), at least
+16 MiB; statfs on either reports its cap as the size.
 
 ### 5. CPUs: the AP read gate and off-BSP reads
 
@@ -194,34 +198,109 @@ reboots.
 [`tools/test_scrub_boot.sh`](../tools/test_scrub_boot.sh) damages a disk
 between boots and checks each of these.
 
+### 8. /etc: read-only defaults, layered overrides
+
+`/etc` holds the image's defaults and nothing writes it. A configuration
+file is changed by a file at the same path in another layer, and the first
+layer that has it wins:
+
+| Order | Layer | Kept | For |
+|---|---|---|---|
+| 1 | `/run/etc/<path>` | until reboot (RAM) | a temporary change, or one an earlier step of the boot computes |
+| 2 | `/var/etc/<path>` | yes (the storage pool) | the machine's own configuration |
+| 3 | `/etc/<path>` | in the image | the default |
+
+Removing an override brings the next layer's file back. The lookup is a
+library's, not the kernel's: programs name the `/etc` path and read it
+through `ritzlib.config` (`config_read`, `config_open`, `config_find`,
+`config_names`), so there is no overlay mount, no whiteout and no copy-up.
+What that costs: a program that opens an `/etc` path directly sees only the
+default; an override replaces a whole file, never merges into it; and a
+default can be replaced but not hidden (a service manifest is turned off
+by an override that says so, not by deleting it).
+
+An override that exists but cannot be read is an error
+(`ConfigFileError.Unreadable`), never a silent return to the default. A
+path no layer has is `NotFound`. A directory's listing (`config_names`) is
+the union of the three layers'.
+
+A login session's view has `/run/etc` and `/var/etc` read-only beside
+`/etc` (`authd/lib/view.ritz`), so its programs read the same configuration
+as the system and cannot change it.
+
+**The readers.** Through `ritzlib.config`:
+
+| Reader | Paths below `/etc` |
+|---|---|
+| `dns` (`lookup_host`, `default_server`, resolvd, `confine`) | `resolv.conf`, `hosts`, `resolve.toml` and the hosts file it names |
+| `svcd` | `services/*.toml`, `sshd/*.toml` |
+| `indium` init (`ssh_seed`) | `sshd/authorized_keys/*` |
+| `prism` (wm, session, broker, `prism-open`) | `prism/apps.conf` |
+| `ssh` client | `ssh/ssh_config` and what it includes |
+| `cryptosec` (`CaStore.load_system`: `grab`, `deckard`, `lx pull`, ...) | the CA bundles, `ssl/certs/ca-certificates.crt` first |
+| `lx` | `lx/mirror` |
+| `deckard` | `gitconfig`, `hostname` |
+| `coreutils` (`uname`, `stat`), `rzsh`, `rperf` | `hostname`; `passwd` and `group` on Linux |
+| `ritzlib.tz` | `localtime` |
+
+netd reads nothing from `/etc`: its configuration is its manifest's
+arguments. login reads nothing either; it asks authd.
+
+Not through it, on purpose:
+
+| Reader | Path | Why |
+|---|---|---|
+| authd, sshd | `/etc/authd/accounts` | state, not configuration (below) |
+| svcd (`svc_trust.ritz`) | `/etc/keys/root`, `/etc/keys/dev` | the roots a service's signature is checked against: an override layer would let whoever writes it add a signer |
+| init (`boot_files.ritz`) | `/etc/os-release` | names the image that booted |
+| the boot suite and init's self-tests | `/etc/suites`, `/etc/motd` | test the image itself |
+
+**Accounts** are state and are saved in `/var/lib/authd/accounts`. The
+image ships its first accounts in `/etc/authd/accounts`; authd and sshd read
+those until the first save (an account added, a password changed) writes
+the whole store, defaults included, to `/var/lib/authd`
+(`authd/lib/store.ritz` `StoreDirs`). From then on the image's file is not
+read, so an account a later image adds does not appear on a machine that has
+a store. A saved store that cannot be read stops authd: falling back would
+bring back a password someone changed. No session reaches either directory:
+`/var/lib` is outside its view, and `session_view` makes `/etc/authd` a
+mount of its own, which the view's `/etc` does not reach.
+
+svcd's request queue for a services directory in `/etc` is
+`/run/svcd/requests/<that directory's path>`.
+
+`tools/test_login_boot.sh` is the acceptance: `/etc` refuses writes, both
+overrides win in order and fall back, and after a reboot the account added
+at run time logs in, the `/var/etc` override stands and the `/run/etc` one
+is gone.
+
 ## Decided
 
 - **The shipped `/src` is read-only** (#6768, yes): the boot tests and `rz
   test` on the guest build in `/home/<user>/rz`, a clone or a copy staged on
   the test's disk.
-
-## Open questions (needs-decision cards)
-
-- **`/etc` read-only** (#6767): authd's `adduser` writes `/etc/authd/accounts` at run
-  time, and today the accounts are lost at reboot. Proposed: the account
-  store moves to `/var/lib/authd` (persistent), the image ships the
-  defaults, and `/etc` joins the read-only list.
+- **`/etc` is read-only** (#6767, yes): the account store is
+  `/var/lib/authd`, the image ships the defaults, and overrides go in
+  `/run/etc` and `/var/etc` (§8).
 
 ## Stages
 
-All three are built:
+All four are built:
 
 1. goliath: `Tree.shed` and the node budget (`test_volume_budget`: a tree
    four times the budget read end to end, never more resident), the handle
    calls (`write_at`, `truncate`, `stat_handle`, `hold`, `set_mode_handle`,
    `open_dir`, `entries_page`, `open_handles` / `adopt_handles` for a
    reopen), and the log limit in `close_due` (`test_volume_handle`).
-2. kernel: the image read-only and the `/tmp` cap (`test_route_image`,
-   `test_tmp_cap`).
+2. kernel: the image read-only and the RAM mounts' caps
+   (`test_route_image`, `test_ram_cap`).
 3. kernel: the persistent tree served from the `Volume`
    (`fs/persist.ritz`, `fs/pool_fd.ritz`, `test_persist`), the RAM
    namespace and the mirror removed, AP calls on persistent paths
    forwarded.
+4. `/etc` read-only with layered overrides (`ritzlib.config`,
+   `test_config`), the accounts in `/var/lib/authd` (`test_store`,
+   `test_view`).
 
 `tools/test_pool_scale_boot.sh` is the acceptance: on a 2 GiB guest it
 writes more than the guest's RAM under `/home` and reads every byte back,

@@ -181,7 +181,7 @@ serves = ["authd"]           # the names it may take (§6)
 
 [[cap]]
 kind = "namespace"
-path = "/etc/authd"
+path = "/var/lib/authd"
 rights = ["read", "write", "create", "delete", "list"]
 
 [[cap]]
@@ -224,7 +224,7 @@ The rules:
 
 | Service | Holds | Notes |
 |---|---|---|
-| authd | NAMESPACE `/etc/authd` (rw); NAMESPACE `/bin/session` (read, execute); JOB CREATE on `users`; serves `authd`; connects to `prismd` | the only process that can make a session; `/etc/authd` is a state dataset (§9.1) |
+| authd | NAMESPACE `/var/lib/authd` (rw); NAMESPACE `/bin/session` (read, execute); JOB CREATE on `users`; serves `authd`; connects to `prismd` | the only process that can make a session; `/var/lib/authd` is a state dataset (§9.1) |
 | netd | DEVICE ASSIGN on the NIC, which gives it the IRQ, MMIO, DMA window and link page (§4.3); serves `net` | |
 | resolvd | connects to `net`; NAMESPACE `/etc/resolve.toml` (read); RESOLVER GRANT; serves `resolver`; sysfs prefix `/sys/net/dns` | its own restart loop goes: svcd does that |
 | prismd | DISPLAY (write); INPUT (read); serves `prismd` and `prismd.broker` | `swap = "stop-start"`: DISPLAY and INPUT can't be held twice |
@@ -434,12 +434,12 @@ after the clone is on the old side only, and lost when the new side
 becomes the system. So:
 
 **Decided: mutable state lives in per-service state datasets, never in
-the system dataset** (S-D3, #6026). `/etc/authd` is a mount of dataset `state/authd`,
-under the machine key; likewise `/var/lib/<svc>` for any other service
-with state. The system dataset holds what packages put there and nothing
+the system dataset** (S-D3, #6026). `/var/lib/authd` is a mount of dataset
+`state/authd`, under the machine key; likewise `/var/lib/<svc>` for any
+other service with state. The system dataset holds what packages put there and nothing
 else, and services see it read-only. This amends USERS.md part 2b's
-table: "/etc" there means the read-only configuration packages ship, and
-`/etc/authd` is a state dataset mounted inside it.
+table: "/etc" there means the read-only configuration packages ship, which
+`/var/etc` and `/run/etc` override (PERSISTENT_TREE.md §8).
 
 A state format is versioned in the data. A new build reads the old format
 and keeps writing it until the update is **confirmed** (§9.3); then it may
@@ -702,7 +702,8 @@ svcd can't adopt, so init ends `system` when svcd exits and the next svcd
 starts every service afresh.
 
 `svc restart <name> [--binary <path>]` (`harland/svc/src/svc.ritz`) queues
-a request in svcd's requests directory, `<services dir>/requests`, as
+a request in svcd's requests directory, `/run/svcd/requests/etc/services`
+(`<services dir>/requests` for a directory outside the read-only `/etc`), as
 `svc rehearse` and `svc swap` do (`svc_rehearse.ritz`, NETD_LIVE_SWAP.md
 section 4): the request is renamed into place whole, and svcd answers it
 in `<request>.verdict`, `passed` or `refused`. A restart ends the service's job
