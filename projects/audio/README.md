@@ -49,7 +49,7 @@ fn to_output(file: [u8]) -> Result<Vec<i16>, ConvertError>
 | `audio.resample` | `Resampler.new(rate, channels)`, `push(input, @&out)`, `finish(@&out)` (or `flush(@&out)`, which keeps it); `ResampleError`; `OUTPUT_RATE`, `OUTPUT_CHANNELS` |
 | `audio.convert` | `decode_to_output(@&decoder) -> Result<Vec<i16>, ConvertError>`; `OutputReader.new(decoder)`, `read(out)`, `seek(frame)`, `frames()`: the same output a buffer at a time |
 | `audio.probe` | `open_decoder(bytes) -> Result<AnyDecoder, DecodeError>`: the decoder the stream's signature names; `AnyDecoder` is a `Decoder`, with `format_name()` |
-| `audio.tags` | `read_tags(bytes) -> Result<Tags, TagError>`: the title, artist, album and track number from a file's ID3v2, FLAC VORBIS_COMMENT and ID3v1 tags |
+| `audio.tags` | `read_tags(bytes) -> Result<Tags, TagError>`: the title, artist, album, track number and date from a file's ID3v2, FLAC VORBIS_COMMENT, Ogg Vorbis comment header and ID3v1 tags |
 | `audio.sample` | `SampleEncoding`, and each encoding's conversion to s16 |
 | `audio.filter` | `SincTable`, the resampler's kernel bank |
 | `audio.eq` | `Equaliser.new(settings)`, `set(settings)`, `apply(samples)`: Winamp's ten peaking bands and preamp on 48 kHz stereo s16, flat a bit-exact pass-through; `EqSettings` (`flat()`, `set_band`, `set_preamp`, `band`), `EqError`, `BAND_HZ` |
@@ -170,9 +170,11 @@ past it plays on. A file cut short plays its whole pages.
 
 `read_tags` reads a whole file's tags without decoding any audio: every
 ID3v2.3 and ID3v2.4 tag at the front (TIT2, TPE1, TALB, TRCK), then, when
-a FLAC stream follows them, its VORBIS_COMMENT block (TITLE, ARTIST,
-ALBUM, TRACKNUMBER, keys in any case), then the ID3v1 tag in the last 128
-bytes. A field takes the first value found, so ID3v1 only fills in what
+a FLAC or Ogg Vorbis stream follows them, its Vorbis comments (TITLE,
+ARTIST, ALBUM, TRACKNUMBER, DATE, keys in any case), then the ID3v1 tag in
+the last 128 bytes. FLAC keeps the comments in its VORBIS_COMMENT block; in
+an Ogg file they are the second packet of the first Vorbis stream, and a
+file of other codecs only has none. A field takes the first value found, so ID3v1 only fills in what
 the others leave out. A file with no tags gives `Tags` with every field
 `None`.
 
@@ -186,6 +188,11 @@ version is skipped whole. Every size a tag declares is checked against
 what holds it: a frame past its tag, a tag past the file, or a comment
 past its block is `Truncated`; a size that is not syncsafe is
 `BadHeader`; a text encoding ID3v2 does not define is `BadEncoding`.
+More than `MAX_COMMENTS` (4096) Vorbis comments is `TooManyComments`, and a
+field's text over `MAX_COMMENT_TEXT` (4096 bytes) `TextTooLong`; comments
+read past, such as cover art, may be any length the block holds. An Ogg
+page damaged before the comment header ends is `BadOgg(why)`, and a Vorbis
+stream without a comment header `NoCommentHeader`.
 
 ## Resampling
 
@@ -206,6 +213,7 @@ and `finish` brings the output to `ceil(frames * 48000 / rate)` frames.
 ./rz fuzz audio flac        # ... and against the FLAC decoder
 ./rz fuzz audio mp3         # ... and against the MP3 decoder
 ./rz fuzz audio tags        # ... and against the tag reader
+./rz fuzz audio vorbis_tags  # ... and against its Ogg Vorbis comment reader
 ./rz fuzz audio vorbis_setup  # ... and against the Vorbis header parsers
 ./rz fuzz audio vorbis_audio  # ... and against the Vorbis audio decoder
 ./rz fuzz audio vorbis      # ... and against whole Ogg Vorbis files
