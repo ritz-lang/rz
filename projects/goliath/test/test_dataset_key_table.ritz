@@ -1,0 +1,361 @@
+# The key table of a dataset over its life (docs/GOLIATH2_FORMAT.md section
+# 12.2, "The table stays short"): each load adds an entry, and the entries
+# are resealed and dropped before the table can fill, whatever the loads
+# leave behind and wherever the power is cut.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import goliath.dataset_key {
+    DatasetRecord, DATASET_KEYS_KEPT, DATASET_MAX_KEYS, dataset_record_decode, dataset_record_key
+}
+import goliath.chunk_map { ChunkMap }
+import goliath.record { KIND_EXTENT, link_key }
+import goliath.ref { Laddr, edge_decode }
+import goliath.txg { Groups, FREE_DELAY }
+import goliath.volume { Volume, VolumeError }
+import test.support.file_volume { bytes_of }
+import test.support.sim_device { SIM_UNLIMITED }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { formatted_set, opened, checks_clean, damage_copy }
+import test.support.homes {
+    Vol, KEY_A, T1, T2, clean, commit_now, copied, crashed, held, holds, key_of, logged, made, ok,
+    powered_off, put, salt
+}
+
+# Loads past the most a table holds.
+const LOADS: i64 = DATASET_MAX_KEYS + 6
+const LEN: i64 = 9000
+
+# The first salt byte of the loads here; the helpers' datasets take 1 and 2.
+const FIRST_SALT: i64 = 10
+
+fn path_of(i: i64) -> String
+    var path: String = string_new()
+    format_into(@&path, "/m{i}")
+    path
+
+fn load_salt(i: i64) -> [16]u8
+    salt((FIRST_SALT + i) as u8)
+
+# The entries in the selected dataset's record.
+[[test_helper]]
+fn entries_of(v: @&Vol) -> i64
+    let key: [17]u8 = dataset_record_key()
+    match v.groups().get(@key)
+        Ok(found) =>
+            match found
+                Some(value) =>
+                    match dataset_record_decode(value[0..value.len()])
+                        Ok(record) => return record.table.len()
+                        Err(_) => pass
+                None => pass
+        Err(_) => pass
+    assert false, "the dataset has a record"
+    0
+
+# Every file `leave_file` left before the `n`th is whole.
+[[test_helper]]
+fn files_hold(v: @&Vol, n: i64)
+    for i in 0..n
+        let path: String = path_of(i)
+        holds(v, path.as_view(), LEN, i)
+
+[[test_helper]]
+fn leave_file(v: @&Vol, i: i64)
+    let path: String = path_of(i)
+    put(v, path.as_view(), LEN, i)
+    commit_now(v)
+
+# A pool whose dataset "a" was loaded in `mounts` mounts, each leaving a
+# file, powered off.
+[[test_helper]]
+fn loaded_often(mounts: i64) -> Vec<SimLabels>
+    var v: Vol = logged(opened(formatted_set(1)))
+    made(@&v, "a", KEY_A)
+    commit_now(@&v)
+    for i in 0..mounts
+        v = crashed(v)
+        held(@&v, "a")
+        ok(v.load_key(key_of(KEY_A), load_salt(i)))
+        leave_file(@&v, i)
+    powered_off(v)
+
+[[test]]
+fn test_dataset_key_table_takes_any_number_of_loads_in_one_mount() -> i32
+    var v: Vol = logged(opened(formatted_set(1)))
+    made(@&v, "a", KEY_A)
+    put(@&v, "/f", LEN, 2)
+    for i in 0..LOADS
+        ok(v.unload_key())
+        ok(v.load_key(key_of(KEY_A), load_salt(i)))
+        assert entries_of(@&v) <= DATASET_KEYS_KEPT, "the table stays short"
+    holds(@&v, "/f", LEN, 2)
+    v = crashed(v)
+    held(@&v, "a")
+    ok(v.load_key(key_of(KEY_A), load_salt(LOADS)))
+    holds(@&v, "/f", LEN, 2)
+    clean(v)
+    0
+
+[[test]]
+fn test_dataset_key_table_takes_any_number_of_mounts_that_leave_a_file() -> i32
+    var v: Vol = logged(opened(loaded_often(LOADS)))
+    held(@&v, "a")
+    ok(v.load_key(key_of(KEY_A), load_salt(LOADS)))
+    assert entries_of(@&v) <= DATASET_KEYS_KEPT, "the table stays short"
+    files_hold(@&v, LOADS)
+    clean(v)
+    0
+
+# The path of small file `n` of those load `i` leaves.
+fn small_path(i: i64, n: i64) -> String
+    var path: String = string_new()
+    format_into(@&path, "/s{i}-{n}")
+    path
+
+const SMALL_FILES: i64 = 8
+const SMALL_LEN: i64 = 2000
+
+# Files small enough to lie in the tree's leaves: each load fills one that
+# no later load writes.
+[[test]]
+fn test_dataset_key_table_takes_any_number_of_loads_that_leave_a_leaf() -> i32
+    var v: Vol = logged(opened(formatted_set(1)))
+    made(@&v, "a", KEY_A)
+    for i in 0..LOADS
+        for n in 0..SMALL_FILES
+            let path: String = small_path(i, n)
+            put(@&v, path.as_view(), SMALL_LEN, i + n)
+        ok(v.unload_key())
+        ok(v.load_key(key_of(KEY_A), load_salt(i)))
+        assert entries_of(@&v) <= DATASET_KEYS_KEPT, "the table stays short"
+    v = crashed(v)
+    held(@&v, "a")
+    ok(v.load_key(key_of(KEY_A), load_salt(LOADS)))
+    for i in 0..LOADS
+        for n in 0..SMALL_FILES
+            let path: String = small_path(i, n)
+            holds(@&v, path.as_view(), SMALL_LEN, i + n)
+    clean(v)
+    0
+
+[[test]]
+fn test_dataset_key_table_of_the_system_dataset_stays_short() -> i32
+    var v: Vol = logged(opened(formatted_set(1)))
+    ok(v.assign_key(key_of(KEY_A), salt(KEY_A)))
+    for i in 0..LOADS
+        leave_file(@&v, i)
+        ok(v.unload_key())
+        ok(v.load_key(key_of(KEY_A), load_salt(i)))
+        assert entries_of(@&v) <= DATASET_KEYS_KEPT, "the table stays short"
+    v = crashed(v)
+    ok(v.load_key(key_of(KEY_A), load_salt(LOADS)))
+    files_hold(@&v, LOADS)
+    clean(v)
+    0
+
+# A volume that writes no log leaves a waiting one as it is: the entry its
+# blocks are sealed under stays in the table.
+[[test]]
+fn test_dataset_key_table_keeps_the_entry_a_waiting_log_names() -> i32
+    var v: Vol = logged(opened(formatted_set(1)))
+    made(@&v, "a", KEY_A)
+    ok(v.unload_key())
+    ok(v.load_key(key_of(KEY_A), salt(3)))
+    put(@&v, "/logged", 200, 6)
+    ok(v.sync())
+    var w: Vol = match Volume.open(opened(powered_off(v)), T1)
+        Ok(plain) => plain
+        Err(_) =>
+            assert false, "the volume opens without its log"
+            unreachable("asserted")
+    held(@&w, "a")
+    for i in 0..LOADS
+        ok(w.load_key(key_of(KEY_A), load_salt(i)))
+        ok(w.unload_key())
+    assert entries_of(@&w) <= DATASET_KEYS_KEPT, "every other entry goes"
+    w = crashed(w)
+    held(@&w, "a")
+    ok(w.load_key(key_of(KEY_A), load_salt(LOADS)))
+    assert w.replayed() > 0, "the log opens"
+    holds(@&w, "/logged", 200, 6)
+    clean(w)
+    0
+
+# The first block of the record that file `path` of the selected dataset is.
+[[test_helper]]
+fn record_at(v: @&Vol, path: StrView) -> Laddr
+    match v.stat(path)
+        Ok(st) =>
+            let key: [17]u8 = link_key(st.ino, KIND_EXTENT, 0)
+            match v.groups().get(@key)
+                Ok(found) =>
+                    match found
+                        Some(value) =>
+                            match edge_decode(value[0..value.len()])
+                                Ok(edge) => return edge.hint.at
+                                Err(_) => pass
+                        None => pass
+                Err(_) => pass
+        Err(_) => pass
+    assert false, "the file has a record"
+    unreachable("asserted")
+
+# A byte of a record inside its stored bytes, however well it compressed.
+const RECORD_DAMAGE: i64 = 8
+
+# A record no copy holds can't be sealed again: its entry stays, and every
+# other goes on being merged.
+[[test]]
+fn test_dataset_key_table_keeps_the_entry_of_a_lost_record() -> i32
+    var v: Vol = logged(opened(formatted_set(1)))
+    made(@&v, "a", KEY_A)
+    leave_file(@&v, 0)
+    let at: Laddr = record_at(@&v, "/m0")
+    v = crashed(v)
+    let map: ChunkMap = v.groups().device().chunk_map()
+    for copy in 0..map.copies(at)
+        damage_copy(v.groups().device().all(), @map, copy, at, RECORD_DAMAGE)
+    held(@&v, "a")
+    for i in 1..LOADS
+        ok(v.load_key(key_of(KEY_A), load_salt(i)))
+        leave_file(@&v, i)
+        ok(v.unload_key())
+        assert entries_of(@&v) <= DATASET_KEYS_KEPT, "the table stays short"
+    ok(v.load_key(key_of(KEY_A), load_salt(LOADS)))
+    assert v.read("/m0").is_err(), "the record is lost"
+    for i in 1..LOADS
+        let path: String = path_of(i)
+        holds(@&v, path.as_view(), LEN, i)
+    0
+
+# Write files of `len` bytes until one is refused: how many were not.
+[[test_helper]]
+fn filled(v: @&Vol, prefix: StrView, len: i64) -> i64
+    let data: Vec<u8> = bytes_of(len, 5)
+    for i in 0..FILES_TO_FILL
+        var path: String = string_new()
+        format_into(@&path, "/{prefix}{i}")
+        # No two records alike, so none is stored once for all.
+        data[0] = (i % 256) as u8
+        data[1] = (i / 256) as u8
+        if v.write(path.as_view(), data[0..len], None, false, T2).is_err()
+            return i
+        commit_now(v)
+    assert false, "the pool fills"
+    0
+
+const FILES_TO_FILL: i64 = 5000
+
+# Fill the pool until not even what its last commits freed takes a file.
+[[test_helper]]
+fn fill(v: @&Vol)
+    filled(v, "big", 1000000)
+    for round in 0..FILES_TO_FILL
+        for _ in 0..FREE_DELAY as i64 + 1
+            commit_now(v)
+        var prefix: String = string_new()
+        format_into(@&prefix, "small{round}-")
+        if filled(v, prefix.as_view(), 4096) == 0
+            return
+    assert false, "the pool fills"
+
+[[test]]
+fn test_dataset_key_table_stays_short_in_a_full_pool() -> i32
+    var v: Vol = logged(opened(loaded_often(DATASET_KEYS_KEPT - 1)))
+    fill(@&v)
+    held(@&v, "a")
+    for i in 0..LOADS
+        ok(v.load_key(key_of(KEY_A), load_salt(DATASET_KEYS_KEPT + i)))
+        ok(v.unload_key())
+        assert entries_of(@&v) <= DATASET_KEYS_KEPT + 1, "entries that seal nothing go"
+    ok(v.load_key(key_of(KEY_A), load_salt(DATASET_KEYS_KEPT + LOADS)))
+    files_hold(@&v, DATASET_KEYS_KEPT - 1)
+    clean(v)
+    0
+
+# Cut the power after write `k` of the load that shortens the table on a
+# copy of `devs`, keeping what was not flushed or losing it: what is left
+# checks clean, loads, and has every file.
+[[test_helper]]
+fn cut_after(devs: @Vec<SimLabels>, files: i64, k: i64, keep: bool)
+    var v: Vol = logged(opened(copied(devs)))
+    held(@&v, "a")
+    v.groups().device().device(0).sim.set_write_calls(k)
+    # A record that does not write leaves its entry in the table and the
+    # load whole: the commit after it is what fails.
+    let loaded: bool = v.load_key(key_of(KEY_A), load_salt(files)).is_ok()
+    assert not loaded or v.commit().is_err(), "the cut stops the volume"
+    var left: Vec<SimLabels> = v.into_groups().close().close()
+    if keep
+        left[0].sim.power_loss_keeping_all()
+    else
+        left[0].sim.power_loss()
+    left[0].sim.set_write_calls(SIM_UNLIMITED)
+    var w: Vol = logged(opened(left))
+    checks_clean(w.groups().device().all())
+    held(@&w, "a")
+    ok(w.load_key(key_of(KEY_A), load_salt(files + 1)))
+    assert entries_of(@&w) <= DATASET_KEYS_KEPT, "the next load shortens the table"
+    files_hold(@&w, files)
+    clean(w)
+
+# The writes of the load that shortens the table of `devs`.
+[[test_helper]]
+fn writes_of(devs: @Vec<SimLabels>, files: i64) -> i64
+    var v: Vol = logged(opened(copied(devs)))
+    held(@&v, "a")
+    let before: i64 = v.groups().device().device(0).sim.write_count()
+    let entries: i64 = entries_of(@&v)
+    ok(v.load_key(key_of(KEY_A), load_salt(files)))
+    assert entries_of(@&v) < entries, "this load shortens the table"
+    v.groups().device().device(0).sim.write_count() - before
+
+# Cut after each write whose index is `part` modulo CUT_PARTS.
+[[test_helper]]
+fn cuts(part: i64)
+    let devs: Vec<SimLabels> = loaded_often(DATASET_KEYS_KEPT)
+    let total: i64 = writes_of(@devs, DATASET_KEYS_KEPT)
+    assert total > 20, "the load reseals records and nodes"
+    var k: i64 = part
+    while k < total
+        cut_after(@devs, DATASET_KEYS_KEPT, k, false)
+        cut_after(@devs, DATASET_KEYS_KEPT, k, true)
+        k += CUT_PARTS
+
+# Tests the cuts are shared between, each well inside the harness's CPU
+# limit for a test.
+const CUT_PARTS: i64 = 6
+
+[[test]]
+fn test_dataset_key_table_survives_cuts_1_of_6() -> i32
+    cuts(0)
+    0
+
+[[test]]
+fn test_dataset_key_table_survives_cuts_2_of_6() -> i32
+    cuts(1)
+    0
+
+[[test]]
+fn test_dataset_key_table_survives_cuts_3_of_6() -> i32
+    cuts(2)
+    0
+
+[[test]]
+fn test_dataset_key_table_survives_cuts_4_of_6() -> i32
+    cuts(3)
+    0
+
+[[test]]
+fn test_dataset_key_table_survives_cuts_5_of_6() -> i32
+    cuts(4)
+    0
+
+[[test]]
+fn test_dataset_key_table_survives_cuts_6_of_6() -> i32
+    cuts(5)
+    0

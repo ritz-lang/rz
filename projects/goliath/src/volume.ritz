@@ -65,8 +65,8 @@ import goliath.directory {
 }
 import goliath.damage { Damage, DamageError, damage_list }
 import goliath.dataset_key {
-    DatasetKey, DatasetRecord, RecordRefusal, KIND_SHARE, KIND_REKEY, dataset_record_key,
-    dataset_record_decode
+    DatasetKey, DatasetRecord, RecordRefusal, DATASET_KEYS_KEPT, KIND_SHARE, KIND_REKEY,
+    dataset_record_key, dataset_record_decode
 }
 import goliath.file_data { Owner, Stamp, file_stat, file_read, file_reseal, symlink_read }
 import goliath.file_records { FileError }
@@ -77,9 +77,10 @@ import goliath.dataset_item { DatasetKind, SYSTEM_DATASET }
 import goliath.pool_key { KeyError, RecordKeys, Sealer, DATASET_INDEX_BIT }
 import goliath.ref { Laddr, FLAG_ENCRYPTED, edge_decode }
 import goliath.inode { Inode, InodeKind, INLINE_MAX, inode_decode, inode_key_decode }
+import goliath.key_usage { KeyUsage, RecordUse, is_among, nodes_under, records_of }
 import goliath.names { NameError, NameHash, SipNames, name_check }
 import goliath.record { RecordAt, RecordSize, KIND_EXTENT, link_key }
-import goliath.tree { NodeStore, Item, StoreError }
+import goliath.tree { NodeStore, Item, StoreError, TreeLeaf }
 import goliath.tier { Tier }
 import goliath.txg {
     Groups, Committed, Space, RootSink, RecordStore, TreeKeys, TxgError, FREE_DELAY
@@ -125,6 +126,10 @@ const CREATE_LOG: i64 = 4
 
 # Leaves a rotation's last step writes again in one group.
 const NODES_A_ROUND: i64 = 16
+
+# Nodes and records a load that shortens the key table writes again in one
+# group.
+const RESEALS_A_ROUND: i64 = 64
 
 # Directory entries asked of the tree at a time.
 const PAGE_ENTRIES: i64 = 64
@@ -1347,9 +1352,11 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
     # truncate is finished, as an open does. A pool that takes writes adds
     # an entry for `salt`, drawn from the system's random source, to the
     # dataset record and commits it, and seals what the dataset writes from
-    # here under it. WrongKey, with the dataset still locked and nothing
-    # read kept, when `key` is not its key; Forged when it is and the
-    # record does not carry its MAC.
+    # here under it. When the table has grown long, what its smallest entries
+    # seal is sealed again, a bounded part of the dataset, and they go.
+    # WrongKey, with the dataset still locked and nothing read kept, when
+    # `key` is not its key; Forged when it is and the record does not carry
+    # its MAC.
     # When the replay or a commit fails the dataset is locked again and the
     # volume refuses everything until the pool is opened again; the log is
     # as the mount found it.
@@ -1407,7 +1414,94 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
         if self.g.is_read_only()
             return Ok(())
         self.commit()?
+        match self.shorten_table()
+            Ok(_) => Ok(())
+            Err(why) =>
+                # The dataset is whole and every entry it names is still
+                # held: only a volume that takes no more changes is a
+                # failed load. The next load tries again.
+                if self.g.is_poisoned() then Err(why) else Ok(())
+
+    # Once the dataset's key table holds more than DATASET_KEYS_KEPT entries,
+    # drop those that seal nothing, after sealing again what the smallest of
+    # the rest do (KeyUsage.to_reseal). Every change is in the dataset, so
+    # each group is a whole state: its record holds each entry its tree
+    # names. When the pool has no room to reseal, only the entries that seal
+    # nothing go.
+    fn shorten_table(self: @&Volume<D, A>) -> Result<(), VolumeError>
+        let key: DatasetKey = self.loaded_key()?
+        var record: DatasetRecord = self.verified_record(@key)?
+        let held: i64 = record.table.len()
+        if held <= DATASET_KEYS_KEPT
+            return Ok(())
+        let writer: u32 = match record.newest()
+            Some(index) => index
+            None => return Ok(())
+        var usage: KeyUsage = self.key_usage()?
+        let small: Vec<u32> = usage.to_reseal(writer)
+        if small.len() > 0
+            match self.reseal_under(small[0..small.len()])
+                Ok(_) => pass
+                Err(why) =>
+                    match why
+                        VolumeError.NoSpace(_) => pass
+                        _ => return Err(why)
+            usage = self.key_usage()?
+        var keep: Vec<u32> = usage.named()
+        keep.push(writer)
+        if not self.logged
+            # A log this volume does not replay may hold blocks under them.
+            let id: u64 = self.dataset()
+            let mounted: Vec<u32> = self.g.device().named_keys(id)
+            keep.push_span(mounted[0..mounted.len()])
+        record.retain(keep[0..keep.len()])
+        if record.table.len() == held
+            return Ok(())
+        self.store_record(@record, @key)?
+        self.commit()?
+        self.sets[self.at].loads = record.table.indices()
         Ok(())
+
+    # What each entry of the selected dataset's key table seals. A node the
+    # open group has still to write will be under the entry loaded now, and
+    # counts for none.
+    fn key_usage(self: @&Volume<D, A>) -> Result<KeyUsage, VolumeError>
+        var usage: KeyUsage = KeyUsage.new()
+        var from: Vec<u8> = vec_new<u8>()
+        loop
+            let leaf: TreeLeaf = via_txg<TreeLeaf>(self.g.leaf(from[0..from.len()]))?
+            match usage.add_leaf(@leaf)
+                Ok(_) => pass
+                Err(_) => return Err(VolumeError.Io)
+            match leaf.next
+                Some(key) => from = key
+                None => return Ok(usage)
+
+    # Write every node and record of the selected dataset sealed under one of
+    # `entries` again, RESEALS_A_ROUND at a time: they are sealed under the
+    # entry loaded now. A record no copy holds stays under its own.
+    fn reseal_under(self: @&Volume<D, A>, entries: [u32]) -> Result<(), VolumeError>
+        var from: Vec<u8> = vec_new<u8>()
+        var changed: i64 = 0
+        loop
+            let leaf: TreeLeaf = via_txg<TreeLeaf>(self.g.leaf(from[0..from.len()]))?
+            if nodes_under(@leaf, entries)
+                self.reserve(@Cost.tree(TreeChanges.of(0, 1)))?
+                via_txg<Option<Vec<u8>>>(self.g.touch(from[0..from.len()]))?
+                changed += 1
+            let records: Vec<RecordUse> = match records_of(@leaf)
+                Ok(found) => found
+                Err(_) => return Err(VolumeError.Io)
+            for i in 0..records.len()
+                if is_among(entries, records[i].index)
+                    self.reseal_record(records[i].ino, records[i].record)?
+                    changed += 1
+                if changed >= RESEALS_A_ROUND
+                    self.commit()?
+                    changed = 0
+            match leaf.next
+                Some(key) => from = key
+                None => return Ok(())
 
     # The record keys of the dataset under `key`, once its record verifies:
     # readers on a read-only pool; else writers under a new entry for
@@ -1443,14 +1537,22 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
     ) -> Result<TreeKeys, VolumeError>
         let index: u32 = via_key<u32>(record.add_load(salt))?
         let keys: RecordKeys = via_key<RecordKeys>(record.writers(key, index))?
+        self.store_record(record, key)?
+        self.sets[self.at].loads.push(index)
+        self.tree_keys(keys, record, key, Some(index))
+
+    # Store `record`, its MAC under `key`, in the open group.
+    fn store_record(
+        self: @&Volume<D, A>,
+        record: @DatasetRecord,
+        key: @DatasetKey,
+    ) -> Result<(), VolumeError>
         let value: Vec<u8> = record.encode(key)
         let item: [17]u8 = dataset_record_key()
         # A full pool's dataset must unlock before anything in it can go.
         let cost: Cost = Cost { changes: TreeChanges.of(1, 0), data: 0, log: 0, tier: Tier.Reclaim }
         self.reserve(@cost)?
-        via_txg<()>(self.g.insert(@item, value[0..value.len()]))?
-        self.sets[self.at].loads.push(index)
-        self.tree_keys(keys, record, key, Some(index))
+        via_txg<()>(self.g.insert(@item, value[0..value.len()]))
 
     # `records` and, for a dataset beside the system one, the sealer of its
     # nodes under `record`, sealing under entry `index` when there is one.
@@ -1603,15 +1705,7 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
                 if at.ino == 0
                     return Ok(None)
                 continue
-            let r: i64 = via_file<i64>(record_bytes(@&self.g, ino, self.records))?
-            let cost: Cost = write_cost(@&self.g, r, 0, r)
-            self.reserve(@cost)?
-            match file_reseal(@&self.g, ino, index)
-                Ok(_) => pass
-                Err(why) =>
-                    match why
-                        FileError.Damaged(_) => pass
-                        _ => return Err(file_error(why))
+            self.reseal_record(ino, index)?
             done += 1
             if index == 0xFFFFFFFFFFFFFFFF
                 if ino == 0xFFFFFFFFFFFFFFFF
@@ -1620,6 +1714,19 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
             else
                 at = RecordAt { ino: ino, index: index + 1 }
         Ok(Some(at))
+
+    # Write record `index` of inode `ino` again under the data key loaded
+    # now, in the open group. One no copy holds stays as it is.
+    fn reseal_record(self: @&Volume<D, A>, ino: u64, index: u64) -> Result<(), VolumeError>
+        let r: i64 = via_file<i64>(record_bytes(@&self.g, ino, self.records))?
+        let cost: Cost = write_cost(@&self.g, r, 0, r)
+        self.reserve(@cost)?
+        match file_reseal(@&self.g, ino, index)
+            Ok(_) => Ok(())
+            Err(why) =>
+                match why
+                    FileError.Damaged(_) => Ok(())
+                    _ => Err(file_error(why))
 
     # Move what the system dataset holds below directory `dir` into the
     # same directory of the selected dataset, whose key is loaded, and
