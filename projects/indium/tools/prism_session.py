@@ -410,9 +410,12 @@ MIDLINE = "e c h o spc x y z left left a ret"
 MIDLINE_OUTPUT = "xayz"
 # `clear` must blank the screen but for a fresh prompt.
 CLEAR = "c l e a r ret"
-# The tools the image ships for the user, each run from the shell on a clear
-# screen: the command typed and the first line of the help it must print.
-TOOL_HELP = (
+# What the shell runs, each command on a clear screen, with how the first line
+# it prints must start: the default account's environment, ssh-keygen finding
+# ~/.ssh through it, and the help of the tools the image ships for the user.
+SHELL_RUNS = (
+    ("echo $HOME $USER $LOGNAME $SHELL", "/home/harland harland harland /bin/rzsh"),
+    ("ssh-keygen -l", "ssh-keygen: cannot read key file /home/harland/.ssh/id_ed25519"),
     ("/bin/deckard --help", "usage: deckard"),
     ("/bin/grab --help", "usage: grab"),
     ("/bin/ssh-keygen -h", "Usage: ssh-keygen"),
@@ -2227,9 +2230,9 @@ def cleared(lines: list[str]) -> bool:
     return len(shown) == 1 and shown[0].startswith("rzsh>")
 
 
-def help_shown(lines: list[str], head: str) -> bool:
-    """A program's help, whose first line starts with `head`, ran to the
-    end: the shell's prompt is back below it."""
+def output_shown(lines: list[str], head: str) -> bool:
+    """A program printed a line that starts with `head` and ran to the end:
+    the shell's prompt is back below it."""
     return any(line.startswith(head) for line in lines) and lines_end_at_prompt(lines)
 
 
@@ -3795,7 +3798,7 @@ def watch(args: argparse.Namespace) -> int:
     progress_saved = False
     lowest_live = 0
     nested_at = 0.0
-    # Which of TOOL_HELP the shell is running.
+    # Which of SHELL_RUNS the shell is running.
     tool_index = 0
     prompt_base = 0
     ctrl_at = 0.0
@@ -5899,14 +5902,14 @@ def watch(args: argparse.Namespace) -> int:
                     save(shots, "clear", shot, text)
                     print("CLEAR")
                     tool_index = 0
-                    command, _ = TOOL_HELP[tool_index]
+                    command, _ = SHELL_RUNS[tool_index]
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(command)))
                     phase = "tool"
                 time.sleep(0.1)
                 continue
             if phase == "tool":
-                command, head = TOOL_HELP[tool_index]
-                if help_shown(lines, head):
+                command, head = SHELL_RUNS[tool_index]
+                if output_shown(lines, head):
                     save(shots, f"tool-{tool_index}", shot, text)
                     print(f"TOOL {command}")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CLEAR))
@@ -5916,8 +5919,8 @@ def watch(args: argparse.Namespace) -> int:
             if phase == "tool-clear":
                 if cleared(lines):
                     tool_index += 1
-                    if tool_index < len(TOOL_HELP):
-                        command, _ = TOOL_HELP[tool_index]
+                    if tool_index < len(SHELL_RUNS):
+                        command, _ = SHELL_RUNS[tool_index]
                         keys = typed_line(command)
                         phase = "tool"
                     else:

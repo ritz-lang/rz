@@ -1183,15 +1183,17 @@ def test_prism_boot_script_proves_the_tools_ship_without_running_at_boot():
 
 
 @pytest.mark.unit
-def test_prism_session_types_each_tools_help_in_the_shell():
-    """Each shipped tool's help runs from the shell, and the phase passes
-    only on its first line with the prompt back below it."""
+def test_prism_session_types_each_run_in_the_shell():
+    """The account's environment, ssh-keygen and each shipped tool's help run
+    from the shell, and the phase passes only on the first line of a run's
+    output with the prompt back below it."""
     ps = _prism_session()
-    commands = [command for command, _ in ps.TOOL_HELP]
-    assert commands == ["/bin/deckard --help", "/bin/grab --help", "/bin/ssh-keygen -h"]
-    assert ps.help_shown(["rzsh> /bin/grab --help", "usage: grab [OPTIONS] URL", "", "rzsh>"], "usage: grab")
-    assert not ps.help_shown(["rzsh> /bin/grab --help", "usage: grab [OPTIONS] URL"], "usage: grab")
-    assert not ps.help_shown(["rzsh> /bin/grab --help", "rzsh>"], "usage: grab")
+    commands = [command for command, _ in ps.SHELL_RUNS]
+    assert commands == ["echo $HOME $USER $LOGNAME $SHELL", "ssh-keygen -l",
+                        "/bin/deckard --help", "/bin/grab --help", "/bin/ssh-keygen -h"]
+    assert ps.output_shown(["rzsh> /bin/grab --help", "usage: grab [OPTIONS] URL", "", "rzsh>"], "usage: grab")
+    assert not ps.output_shown(["rzsh> /bin/grab --help", "usage: grab [OPTIONS] URL"], "usage: grab")
+    assert not ps.output_shown(["rzsh> /bin/grab --help", "rzsh>"], "usage: grab")
 
 
 @pytest.mark.integration

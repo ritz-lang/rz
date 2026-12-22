@@ -248,6 +248,27 @@ PATH_SESSION = [
     ("cd /", "returns to the root directory", _no_error("cd:")),
 ]
 
+# The default account's environment, which init gives rzsh with no login, and
+# the programs that find ~ through it with no export.
+HOME_SESSION = [
+    ("echo $HOME $USER $LOGNAME $SHELL", "the shell has the default account's environment",
+     _only("/home/harland harland harland /bin/rzsh")),
+    ("cd", "cd with no directory enters the home, which exists", _no_error("cd:")),
+    ("pwd", "the cwd is the account's home", _only("/home/harland")),
+    ("cd /", "returns to the root directory", _no_error("cd:")),
+    ("ssh-keygen -l", "ssh-keygen looks for the default key in ~/.ssh",
+     lambda ls: any("/home/harland/.ssh/id_ed25519" in line for line in _listing(ls))),
+    ("mkdir -p /home/harland/.config/git", "mkdir makes git's config directory in the home",
+     _no_error("mkdir:")),
+    ("echo skipped > /home/harland/.config/git/ignore", "echo writes the global ignore file",
+     _no_error("rzsh:")),
+    ("deckard init -q /tmp/home-repo; echo $?", "deckard makes a repository", _only("0")),
+    ("echo x > /tmp/home-repo/skipped; echo x > /tmp/home-repo/seen", "echo writes two files in it",
+     _no_error("rzsh:")),
+    ("deckard -C /tmp/home-repo status --short", "deckard status reads ~/.config/git/ignore",
+     _only("?? seen")),
+]
+
 # (command, description, check(lines) -> bool[, prompt[, wait]]). Each
 # command's output is what the guest sent between the typed line and the next
 # prompt: PROMPT (prompt None or absent), or the step's own when a command
@@ -321,7 +342,7 @@ SESSION = [
     ("cat /tmp/append-check", "cat reads the written line and the appended one",
      lambda ls: [ln for ln in _listing(ls)
                  if not ln.startswith(("[spawn]", "[spawn_args]"))] == ["b", "a"]),
-] + PATH_SESSION + [
+] + PATH_SESSION + HOME_SESSION + [
     # An exported variable reaches a spawned program's environment, alone
     # and in a pipeline, and an unexported one stays in the shell.
     ("export RZSH_SEEN=exported", "export sets a variable", _no_error("rzsh:")),

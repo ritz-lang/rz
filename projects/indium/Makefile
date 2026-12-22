@@ -145,7 +145,7 @@ DEVBOX_INITRAMFS = \
 	--file $(KERNEL_S):/lib/isr_stubs.s \
 	--file $(DEVBOX_ISR_O):/lib/isr_stubs.linux.o \
 	--dir $(DEVBOX_HOME):/home \
-	--dir $(STEVEN_HOME):/home/harland/.steven \
+	--dir $(STEVEN_HOME):/home/$(SSH_USER)/.steven \
 	--dir $(STEVEN_SHARE):/usr/share/steven \
 	--file $(DOOM_WAD):/share/doom/e1m1.wad \
 	--dir $(CUBE_SHADERS):/share/vulkan-samples/shaders/hello_triangle \
@@ -639,7 +639,12 @@ DEV_KEYS_DIR = $(BUILD_DIR)/dev-keys
 
 # The split desktop keeps its local login across image and network changes.
 # Bridge mode also seeds the SSH public key. Other images need neither.
-SSH_USER = harland
+# The name is authd's DEFAULT_ACCOUNT, whose environment init gives a shell
+# started without a login.
+SSH_USER := $(shell sed -n 's/^pub const DEFAULT_ACCOUNT: StrView = "\([^"]*\)"$$/\1/p' ../authd/lib/login_env.ritz)
+ifeq ($(SSH_USER),)
+$(error no DEFAULT_ACCOUNT in ../authd/lib/login_env.ritz)
+endif
 SSH_USER_PASSWORD = harland
 SSH_PUBKEY ?= $(firstword $(wildcard $(HOME)/.ssh/id_ed25519.pub))
 SSH_SEED = $(BUILD_DIR)/ssh-seed

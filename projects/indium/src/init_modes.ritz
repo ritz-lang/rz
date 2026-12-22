@@ -21,6 +21,7 @@ import ritzlib.job { Job }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec, span_of_bytes }
+import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import boot_abi.cmdline { CmdlineWords }
@@ -35,6 +36,7 @@ import svc.supervised_netd { kernel_netd_runs, wait_for_handover }
 import svc.svc_log { SERVICES_LOG }
 import svc.svc_restart { Restarts, Verdict, restarts_new }
 import libnet.attach { net_addr_snapshot }
+import lib.login_env { DEFAULT_ACCOUNT, home_of, login_environment }
 import ssh_seed { HOME_ROOT, SEED_DIR, SeedError, seed_authorized_keys }
 
 const SVCD_PATH: StrView = "/bin/svcd"
@@ -100,10 +102,22 @@ fn spawn_lending(cmd: @&Command, packed: u64, holder: Holder) -> Result<Child, E
     lent.seed_into(cmd)?
     cmd.spawn()
 
-# Spawn `cmd` as the first process of a user session, holding the
-# session's GPU and AUDIO.
-fn spawn_session(cmd: @&Command) -> Result<Child, Errno>
-    spawn_with_devices(cmd, Holder.Session)
+# Spawn `session` as the first process of a user session no one logged in to,
+# holding the session's GPU and AUDIO, with the environment a login of the
+# image's default account gets. The account's home is made when it is
+# missing; a session starts without one that can't be.
+fn spawn_session(session: Command) -> Result<Child, Errno>
+    let home: String = home_of(DEFAULT_ACCOUNT)
+    match mkdir_all(home.as_view())
+        Ok(_) => pass
+        Err(e) => print("[init] no home at {home.as_view()} (errno {e.code()})\n")
+    let entries: Vec<String> = login_environment(DEFAULT_ACCOUNT, home.as_view())
+    var env: Vec<StrView> = vec_new<StrView>()
+    for i in 0..entries.len()
+        env.push(entries[i].as_view())
+    var cmd: Command = session
+    cmd.environment(span_from_vec<StrView>(@env))
+    spawn_with_devices(@&cmd, Holder.Session)
 
 # Spawn authd, holding the GPU and AUDIO it seeds each session with.
 pub fn spawn_authd_with_devices(cmd: @&Command) -> Result<Child, Errno>
@@ -192,8 +206,7 @@ fn start_display_server(path: StrView) -> Result<Child, Errno>
     seed_display(@&cmd)?
     let input: CapHandle = CapHandle.from_packed(INIT_INPUT_HANDLE)
     cmd.seed_cap(@input)?
-    cmd.environment(@LOCAL_ENV)
-    spawn_session(@&cmd)
+    spawn_session(cmd)
 
 # The boot's progress as init reports it: the services it will start, then
 # one step per service started, and the session ready after the last. A
@@ -229,24 +242,16 @@ pub fn start_resolvd()
         Ok(_) => print("[init] resolvd started\n")
         Err(e) => print("[init] resolvd did not start (errno {e.code()})\n")
 
-# The home of a session no login started: the console shell, and the v1
-# desktop, whose one built-in account it is.
-const LOCAL_HOME: StrView = "/home/harland"
-const LOCAL_ENV: [1]StrView = ["HOME=/home/harland"]
-
 # Run rzsh on the console with init's POWER seeded at index 0: the person at
 # the console may restart the machine (rzsh's `reboot`). Its children do not
 # inherit it. rzsh is a user session, holding the session's GPU and AUDIO.
-# It has a HOME when the home can be made, which takes a storage disk.
 fn run_console_shell() -> Result<i32, Errno>
     let path: StrView = "/bin/rzsh"
     let args: [1]StrView = [path]
     var cmd: Command = command(path, @args)
     let power: CapHandle = CapHandle.from_packed(INIT_POWER_HANDLE)
     cmd.seed_cap(@power)?
-    if mkdir_all(LOCAL_HOME).is_ok()
-        cmd.environment(@LOCAL_ENV)
-    var child: Child = spawn_session(@&cmd)?
+    var child: Child = spawn_session(cmd)?
     child.wait()
 
 # mode=shell: the graphics demo, resolvd, then rzsh on the console. init
