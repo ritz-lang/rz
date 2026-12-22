@@ -205,11 +205,56 @@ container (IH-D3, C12):
   carry its files' entries, and the path's directories are not checked for
   search.
 
-## 7. Later
+## 7. Docker's API: `lx daemon`
 
-- A Docker Engine API subset on a unix socket, so the stock `docker` CLI
-  (a static Linux binary, run under lx) can `pull`, `run`, `ps` and `images` (C10).
-- zstd layers, image push, registry login, compose: not planned.
+`lx daemon [SOCKET]` serves a subset of the Docker Engine API (1.45) at
+`/run/docker.sock`, so a `docker` CLI run under lx drives lx's containers:
+
+```text
+lx daemon &
+lx run --rm --memory 512 -v /opt/docker:/opt/docker \
+    -v /run/docker.sock:/var/run/docker.sock alpine /opt/docker/docker run --rm alpine echo hi
+```
+
+| Endpoint | |
+|---|---|
+| `GET`/`HEAD /_ping`, `GET /version` | |
+| `POST /images/create`, `GET /images/json` | `docker pull`, `docker images` |
+| `POST /containers/create`, `/ID/attach`, `/ID/wait`, `/ID/start` | `docker run` |
+| `GET /containers/json`, `/ID/json`, `/ID/logs`; `DELETE /containers/ID` | `docker ps`, `inspect`, `logs`, `rm` |
+
+Anything else is a 404. A create option that is set and that lx does not
+honour is a 501 naming it, whether lx knows the option or not: `-t`, `-i`,
+`--read-only`, `--cap-drop`, `--label`, a user other than root, a network other
+than the default. So is `docker rm -f` of a running container; there is no
+`stop`, `kill`, `exec` or `build`.
+
+- **The socket.** Harland has no unix sockets. The file at the path is text:
+  `lxsock 10.88.0.1:PORT KEY`, the address of a TCP listener of the daemon's
+  on `lx0` and 64 random hex digits, mode 0600. When a guest connects an
+  `AF_UNIX` stream to a path, lxk reads the file there, dials the address and
+  sends the key before the guest's first byte. The daemon drops a peer that is not
+  on `lx0` or does not send the key. Whoever can write the file is as
+  powerful as the daemon, as with Docker's own socket. A guest cannot `bind`
+  a unix socket.
+- **Bind the socket's file**, as Docker's documentation does, and always the
+  file: a bind makes its host path a mount (a NAMESPACE root), and a later
+  bind of the directory above does not reach into it. A path that leads to a bind
+  through a link of the image's (`-v /run:/run`, opened as `/var/run/...`)
+  finds the image's own directory.
+- **Runs.** Each connection carries one request, and 14 may be open at once
+  (netd's handles for one process); a `docker run` holds two. When all are
+  taken, a client that has not sent the key makes way. `/start` spawns
+  `lx start ID`; its output goes to whoever is attached and to the
+  container's `log`, in Docker's frames. A container started by a plain
+  `lx run` is listed, but the daemon cannot attach to it or wait for it.
+- **The CLI.** Alpine's `docker-cli` package (a PIE, 26.1.5 in the boot test)
+  runs. Docker's own static binary does not load yet: it is linked at a
+  fixed address and reaches past where lxk keeps its page pool.
+
+Boot test: `tools/test_lx_docker_boot.sh`.
+
+Not planned: zstd layers, image push, registry login, compose.
 
 ## 8. Decisions
 

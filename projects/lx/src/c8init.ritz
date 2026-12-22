@@ -20,34 +20,22 @@
 # Each step prints `c8: ...` on the serial line; the first to fail is
 # `c8: FAIL <what>`, and init exits 1. After step 7 init waits on web.
 
-import ritzlib.command { Child, Command, command }
-import ritzlib.fd { Pipe, pipe }
-import ritzlib.fs { mkdir_all, read_file, write_file }
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.int_ops { parse_int }
 import ritzlib.net_addr { Ipv4Addr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.term { Pty }
 import ritzlib.time { sleep_ms }
 
-import boot_abi.cmdline { CmdlineWords, cmdline_init_words, word_value }
 import oci.pull { DEFAULT_ROOT }
 
 import lib.container { Container, ContainerStore }
-import lib.hostpty { guest_pty }
-import lib.netlink { network_up }
+import lib.initrun { Input, LX, PtyRun, port_word, ran, set_mirror, spawn_lx }
 import lib.transcript { Transcript }
 
-const LX: StrView = "/bin/lx"
-const CMDLINE: StrView = "/sys/boot/cmdline"
-const REGISTRY_KEY: StrView = "registry"
 const FIXTURE_KEY: StrView = "fixture"
-const MIRROR_DIR: StrView = "/etc/lx"
-const MIRROR_FILE: StrView = "/etc/lx/mirror"
 const WEB_IMAGE: StrView = "nginx:alpine"
 const CLIENT_IMAGE: StrView = "alpine:3.20"
 const WEB_NAME: StrView = "web"
@@ -59,7 +47,6 @@ const WORKERS_UP: StrView = "start worker process "
 # What tools/test_lx_net_boot.sh's fixture serves at /c8.txt.
 const FIXTURE_TEXT: StrView = "c8 host fixture"
 const OWN_ADDRESS: StrView = "inet 10.88."
-const LEASE_WAIT_MS: i64 = 60000
 # Polls of 20 ms: a pull, an unpack or a guest's start under an emulated
 # CPU take minutes.
 const PULL_POLLS: i64 = 90000
@@ -68,87 +55,12 @@ const ADDRESS_POLLS: i64 = 30000
 const CLIENT_MEMORY: StrView = "128"
 const WEB_MEMORY: StrView = "256"
 
-# Init's `key=` word as a port, or None.
-fn port_word(key: StrView) -> Option<u16>
-    let line: String = match read_file(CMDLINE)
-        Ok(t) => t
-        Err(_) => return None
-    var words: CmdlineWords = cmdline_init_words(line.as_view())
-    loop
-        let word: StrView = words.next()?
-        match word_value(word, key)
-            Some(v) =>
-                match parse_int<u16>(v, 10)
-                    Ok(port) => return Some(port)
-                    Err(_) => return None
-            None => pass
-
-fn set_mirror() -> Result<(), StrView>
-    let port: u16 = match port_word(REGISTRY_KEY)
-        Some(p) => p
-        None => return Err("init's registry= word names no port")
-    match mkdir_all(MIRROR_DIR)
-        Ok(_) => pass
-        Err(_) => return Err("mkdir /etc/lx")
-    var url: String = string_new()
-    format_into(@&url, "http://10.0.2.2:{port}\n")
-    match write_file(MIRROR_FILE, url.as_view())
-        Ok(_) => pass
-        Err(_) => return Err("write /etc/lx/mirror")
-    if not network_up(LEASE_WAIT_MS)
-        return Err("netd took no lease")
-    eprint("\nc8: mirror http://10.0.2.2:{port}\n")
-    Ok(())
-
-# An lx on a fresh pty, reading an empty stdin.
-struct Run
-    pty: Pty
-    child: Child
-
-fn spawn_lx(words: [StrView]) -> Option<Run>
-    var pty: Pty = match guest_pty()
-        Ok(p) => p
-        Err(_) => return None
-    var cmd: Command = command(LX, words)
-    var ends: Pipe = match pipe()
-        Ok(p) => p
-        Err(_) => return None
-    cmd.stdin_from(@ends.read)
-    cmd.stdout_to(pty.slave_fd())
-    cmd.stderr_to(pty.slave_fd())
-    let child: Child = match cmd.spawn()
-        Ok(c) => c
-        Err(_) => return None
-    match ends.read.close()
-        Ok(_) => pass
-        Err(_) => return None
-    match ends.write.close()
-        Ok(_) => pass
-        Err(_) => return None
-    match pty.close_slave()
-        Ok(_) => pass
-        Err(_) => return None
-    Some(Run { pty: pty, child: child })
-
-# True when `words` printed `want` and exited 0.
-fn ran(words: [StrView], want: StrView, polls: i64) -> bool
-    var run: Run = match spawn_lx(words)
-        Some(r) => r
-        None => return false
-    var seen: Transcript = Transcript.new()
-    if not seen.wait_text(run.pty.master_fd(), want, polls)
-        return false
-    seen.drain(run.pty.master_fd(), 10)
-    match run.child.wait()
-        Ok(code) => code == 0
-        Err(_) => false
-
 fn pull_both() -> Result<(), StrView>
     var web: [3]StrView = [LX, "pull", WEB_IMAGE]
-    if not ran(@web, "nginx:alpine sha256:", PULL_POLLS)
+    if not ran(@web, "nginx:alpine sha256:", PULL_POLLS, 0)
         return Err("lx pull nginx:alpine")
     var client: [3]StrView = [LX, "pull", CLIENT_IMAGE]
-    if not ran(@client, "alpine:3.20 sha256:", PULL_POLLS)
+    if not ran(@client, "alpine:3.20 sha256:", PULL_POLLS, 0)
         return Err("lx pull alpine:3.20")
     eprint("\nc8: pulled nginx:alpine and alpine:3.20\n")
     Ok(())
@@ -165,11 +77,11 @@ fn web_address() -> Option<Ipv4Addr>
     None
 
 # Start web and wait until nginx serves: the run, kept for init's end.
-fn start_web() -> Result<Run, StrView>
+fn start_web() -> Result<PtyRun, StrView>
     var argv: [9]StrView = [
         LX, "run", "-p", "8080:80", "--name", WEB_NAME, "--memory", WEB_MEMORY, WEB_IMAGE,
     ]
-    var web: Run = match spawn_lx(@argv)
+    var web: PtyRun = match spawn_lx(@argv, Input.Empty)
         Some(r) => r
         None => return Err("spawn lx run nginx:alpine")
     var seen: Transcript = Transcript.new()
@@ -198,7 +110,7 @@ fn client_ran(cmd: [StrView], want: StrView) -> bool
     argv.push("--")
     for word in cmd
         argv.push(word)
-    ran(span_from_vec<StrView>(@argv), want, RUN_POLLS)
+    ran(span_from_vec<StrView>(@argv), want, RUN_POLLS, 0)
 
 fn reach_web(addr: @Ipv4Addr) -> Result<(), StrView>
     var url: String = string_new()
@@ -234,10 +146,11 @@ fn reach_host() -> Result<(), StrView>
     eprint("\nc8: alpine reached the host through NAT\n")
     Ok(())
 
-fn steps() -> Result<Run, StrView>
-    set_mirror()?
+fn steps() -> Result<PtyRun, StrView>
+    let port: u16 = set_mirror()?
+    eprint("\nc8: mirror http://10.0.2.2:{port}\n")
     pull_both()?
-    var web: Run = start_web()?
+    var web: PtyRun = start_web()?
     let addr: Ipv4Addr = await_web_address()?
     eprint("\nc8: web is at {addr.to_string().as_view()}\n")
     reach_web(@addr)?
@@ -247,7 +160,7 @@ fn steps() -> Result<Run, StrView>
 
 pub fn main(_args: Span<StrView>) -> i32
     eprint("c8: start\n")
-    var web: Run = match steps()
+    var web: PtyRun = match steps()
         Ok(r) => r
         Err(what) =>
             eprint("\nc8: FAIL {what}\n")
@@ -258,7 +171,7 @@ pub fn main(_args: Span<StrView>) -> i32
 
 # Keep web's terminal drained while the script fetches through the published
 # port; the script ends the boot. Returns only when web exits first.
-fn serve_until_stopped(web: @&Run)
+fn serve_until_stopped(web: @&PtyRun)
     var seen: Transcript = Transcript.new()
     loop
         seen.drain(web.pty.master_fd(), 50)

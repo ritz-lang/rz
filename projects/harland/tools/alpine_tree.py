@@ -10,9 +10,10 @@ so a second run fetches nothing.
 
   alpine_tree.py packages DEST PKG...    unpack PKG and its dependencies
   alpine_tree.py minirootfs DEST.tar.gz  copy the pinned minirootfs there
+  alpine_tree.py docker-cli DEST         write the pinned docker CLI there
   alpine_tree.py check-image IMAGE.tar   the image carries it at IMAGE_PATH
 
-`packages` and `minirootfs` print what they leave. Exit 1 on any failure,
+`packages`, `minirootfs` and `docker-cli` print what they leave. Exit 1 on any failure,
 a digest that is not the pin among them.
 """
 
@@ -44,6 +45,13 @@ MINIROOTFS_NAME = "alpine-minirootfs-" + MINIROOTFS_VERSION + "-" + ARCH + ".tar
 MINIROOTFS_URL = ("https://dl-cdn.alpinelinux.org/alpine/v"
                   + ".".join(MINIROOTFS_VERSION.split(".")[:2])
                   + "/releases/" + ARCH + "/" + MINIROOTFS_NAME)
+# Alpine's docker CLI for the lx Engine API boot test, from a branch past its
+# end of life: its packages no longer change.
+DOCKER_CLI_NAME = "docker-cli-26.1.5-r0.apk"
+DOCKER_CLI_SHA256 = "9066bb821872bce6d8f0a0c603cc840a74fa573ff21bf954198e9d98f478d103"
+DOCKER_CLI_URL = ("https://dl-cdn.alpinelinux.org/alpine/v3.20/community/" + ARCH + "/"
+                  + DOCKER_CLI_NAME)
+DOCKER_CLI_MEMBER = "usr/bin/docker"
 # Where an image carries it: lx's MINIROOTFS (lib/linuxcmd.ritz), unrooted
 # as a tar member is.
 IMAGE_PATH = "usr/share/linux/alpine-minirootfs.tar.gz"
@@ -169,14 +177,32 @@ def sha256_of(path):
     return h.hexdigest()
 
 
+def fetch_pinned(url, name, pin):
+    """The cached file `name`, fetched from `url` once; exits 1 unless its
+    sha256 is `pin`."""
+    path = fetch(url, os.path.join(cache_dir(), name))
+    got = sha256_of(path)
+    if got != pin:
+        raise SystemExit(path + ": sha256 " + got + ", not the pinned " + pin
+                         + "; remove it to fetch it again")
+    return path
+
+
 def minirootfs(dest):
     """Copy the pinned minirootfs to dest, fetching it into the cache once."""
-    path = fetch(MINIROOTFS_URL, os.path.join(cache_dir(), MINIROOTFS_NAME))
-    got = sha256_of(path)
-    if got != MINIROOTFS_SHA256:
-        raise SystemExit(path + ": sha256 " + got + ", not the pinned " + MINIROOTFS_SHA256
-                         + " of Alpine " + MINIROOTFS_VERSION + "; remove it to fetch it again")
-    shutil.copyfile(path, dest)
+    shutil.copyfile(fetch_pinned(MINIROOTFS_URL, MINIROOTFS_NAME, MINIROOTFS_SHA256), dest)
+    return dest
+
+
+def docker_cli(dest):
+    """Write the pinned package's docker binary to dest, executable."""
+    path = fetch_pinned(DOCKER_CLI_URL, DOCKER_CLI_NAME, DOCKER_CLI_SHA256)
+    # An apk is gzip members end to end: the signature, the control data,
+    # the files. ignore_zeros reads past the first two tars' ends.
+    with tarfile.open(path, "r:gz", ignore_zeros=True) as tar:
+        with tar.extractfile(DOCKER_CLI_MEMBER) as member, open(dest, "wb") as out:
+            shutil.copyfileobj(member, out)
+    os.chmod(dest, 0o755)
     return dest
 
 
@@ -208,6 +234,9 @@ def main(argv):
         return 0
     if len(argv) == 3 and argv[1] == "minirootfs":
         print(minirootfs(argv[2]))
+        return 0
+    if len(argv) == 3 and argv[1] == "docker-cli":
+        print(docker_cli(argv[2]))
         return 0
     if len(argv) == 3 and argv[1] == "check-image":
         print(check_image(argv[2]) + ": Alpine " + MINIROOTFS_VERSION + " at /" + IMAGE_PATH)

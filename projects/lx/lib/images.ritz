@@ -6,6 +6,7 @@
 #     lx ps [-a]                                running containers; -a all
 #     lx rm [-f] CONTAINER...                   delete exited containers
 #     lx rmi [-f] IMAGE...                      untag, free unshared blobs
+#     lx start CONTAINER                        run one `lx daemon` created
 #
 # The store is oci's, /var/lib/lx. A run unpacks the image's layers into a
 # new container's rootfs, then starts `lx --root` on it, which confines
@@ -47,7 +48,8 @@ import oci.pull { DEFAULT_ROOT, ImageRef, PullOutcome, parse_image, pull }
 import oci.unpack { UnpackError, UnpackResult, caps_default, unpack_gzip_from }
 
 import lib.container {
-    Container, ContainerError, ContainerStore, Peer, PortWords, RunRequest, RunWordsError, Status,
+    Container, ContainerError, ContainerSpec, ContainerStore, Peer, PortWords, RunRequest,
+    RunWordsError, Status,
     LX_PATH, ROOT_USER, SHORT_ID, island_words, lx_settings, parse_run,
 }
 import lib.islandfs { IslandFs }
@@ -115,6 +117,26 @@ pub fn lx_run(words: Span<StrView>) -> i32
         Ok(code) => code
         Err(e) => said(@e, EXIT_NOT_STARTED)
 
+# `lx start CONTAINER`: run a created container and stay until it exits,
+# with its exit status. The container is kept, --rm or not: whoever made it
+# removes it.
+pub fn lx_start(words: Span<StrView>) -> i32
+    if words.len != 1
+        eprint("usage: lx start CONTAINER\n")
+        return EXIT_USAGE
+    let store: ContainerStore = ContainerStore.at(DEFAULT_ROOT)
+    let found: Container = match store.find(words[0])
+        Ok(c) => c
+        Err(e) => return said(@ImagesError.Store(e), EXIT_NOT_STARTED)
+    match found.status
+        Created => pass
+        Running | Exited | Dead =>
+            eprint("lx: container {words[0]} was already started\n")
+            return EXIT_NOT_STARTED
+    match start_container(@store, found.id.as_view())
+        Ok(code) => code
+        Err(e) => said(@e, EXIT_NOT_STARTED)
+
 # `lx pull IMAGE`.
 pub fn lx_pull(words: Span<StrView>) -> i32
     if words.len != 1
@@ -156,8 +178,7 @@ pub fn lx_ps(words: Span<StrView>) -> i32
         let c: @Container = @list[i]
         let running: bool = match c.status
             Running => true
-            Exited(_) => false
-            Dead => false
+            Created | Exited | Dead => false
         if not all and not running
             continue
         let id: StrView = c.id.as_view().take(SHORT_ID)
@@ -234,53 +255,95 @@ fn mirror_setting() -> Result<Option<Mirror>, ImagesError>
                 Ok(m) => Ok(Some(m))
                 Err(e) => Err(ImagesError.Mirror(e))
 
-# The manifest digest `image` is in the store under, pulled first when absent.
-fn image_digest(image: StrView) -> Result<String, ImagesError>
+# What to do about an image the store does not hold.
+pub enum Absent
+    Pull
+    Refuse                      # Err(NoImage)
+
+# The manifest digest `image` is in the store under.
+fn image_digest(image: StrView, absent: Absent) -> Result<String, ImagesError>
     let reference: ImageRef = pulled(parse_image(image))?
     match pulled(find_tag(DEFAULT_ROOT, reference.name(), reference.tag()))?
         Some(digest) => Ok(digest)
         None =>
-            let outcome: PullOutcome = fetch(image)?
-            Ok(string_from(outcome.manifest_digest()))
+            match absent
+                Pull =>
+                    let outcome: PullOutcome = fetch(image)?
+                    Ok(string_from(outcome.manifest_digest()))
+                Refuse => Err(ImagesError.NoImage(image))
 
 fn run_container(words: Span<StrView>) -> Result<i32, ImagesError>
-    let req: RunRequest = match parse_run(words)
-        Ok(r) => r
-        Err(e) => return Err(ImagesError.Words(e))
-    let digest: String = image_digest(req.image)?
-    let image: StoredImage = pulled(stored_image(DEFAULT_ROOT, digest.as_view()))?
-    var granted: Vec<StrView> = vec_new<StrView>()
-    for i in 0..req.flags.volumes.len
-        let text: StrView = req.flags.volumes[i].as_view()
-        granted.push(text.take(text.find_byte(':')))
-    let cfg: IslandConfig = match merge(@image.config, @req.flags, span_from_vec<StrView>(@granted))
-        Ok(c) => c
-        Err(e) => return Err(ImagesError.Config(e))
-    as_root(@cfg.user)?
-    var argv: Vec<StrView> = vec_new<StrView>()
-    for i in 0..cfg.argv.len
-        argv.push(cfg.argv[i].as_view())
+    let req: RunRequest = worded(parse_run(words))?
     let store: ContainerStore = ContainerStore.at(DEFAULT_ROOT)
-    let id: String = stored(store.create(req.image, span_from_vec<StrView>(@argv), req.name))?
-    # From here the container exists: it is marked exited however the run
-    # ends, 125 when it never started, and --rm removes it either way.
-    let outcome: Result<i32, ImagesError> = start(@image, @req, @cfg, @store, id.as_view())
-    let code: i32 = match @outcome
-        Ok(c) => c
-        Err(_) => EXIT_NOT_STARTED
-    stored(store.exited(id.as_view(), code))?
+    let id: String = create_from(@store, words, @req, Absent.Pull)?
+    # From here the container exists: --rm removes it however the run ends.
+    let outcome: Result<i32, ImagesError> = start_container(@store, id.as_view())
     if req.remove
         stored(store.remove(id.as_view(), true))?
     outcome
 
-# Unpack the image into container `id`'s rootfs, then run its island: the
+# A new container for the words after `lx run`, not started: its id. An
+# error may hold views into `words`.
+pub fn create_container(
+    store: @ContainerStore, words: [StrView], absent: Absent
+) -> Result<String, ImagesError>
+    let req: RunRequest = worded(parse_run(words))?
+    create_from(store, words, @req, absent)
+
+fn create_from(
+    store: @ContainerStore, words: [StrView], req: @RunRequest, absent: Absent
+) -> Result<String, ImagesError>
+    let digest: String = image_digest(req.image, absent)?
+    let image: StoredImage = pulled(stored_image(DEFAULT_ROOT, digest.as_view()))?
+    let cfg: IslandConfig = merged(@image, req)?
+    as_root(@cfg.user)?
+    var argv: Vec<StrView> = vec_new<StrView>()
+    for i in 0..cfg.argv.len
+        argv.push(cfg.argv[i].as_view())
+    let spec = ContainerSpec {
+        image: req.image, digest: digest.as_view(), command: span_from_vec<StrView>(@argv),
+        words: words, name: req.name,
+    }
+    stored(store.create(@spec))
+
+# The image's config with the run's flags over it.
+fn merged(image: @StoredImage, req: @RunRequest) -> Result<IslandConfig, ImagesError>
+    var granted: Vec<StrView> = vec_new<StrView>()
+    for i in 0..req.flags.volumes.len
+        let text: StrView = req.flags.volumes[i].as_view()
+        granted.push(text.take(text.find_byte(':')))
+    match merge(@image.config, @req.flags, span_from_vec<StrView>(@granted))
+        Ok(c) => Ok(c)
+        Err(e) => Err(ImagesError.Config(e))
+
+# Run container `id` until it exits: its exit code. It is marked running
+# now and exited however the run ends, 125 when it never started.
+fn start_container(store: @ContainerStore, id: StrView) -> Result<i32, ImagesError>
+    stored(store.started(id))?
+    let outcome: Result<i32, ImagesError> = start(store, id)
+    let code: i32 = match @outcome
+        Ok(c) => c
+        Err(_) => EXIT_NOT_STARTED
+    stored(store.exited(id, code))?
+    outcome
+
+# Unpack container `id`'s image into its rootfs, then run its island: the
 # exit code.
-fn start(
-    image: @StoredImage, req: @RunRequest, cfg: @IslandConfig, store: @ContainerStore, id: StrView
-) -> Result<i32, ImagesError>
+fn start(store: @ContainerStore, id: StrView) -> Result<i32, ImagesError>
+    let found: Container = stored(store.find(id))?
+    let kept: Vec<String> = stored(store.words(id))?
+    var words: Vec<StrView> = vec_new<StrView>()
+    for i in 0..kept.len
+        words.push(kept[i].as_view())
+    let req: RunRequest = match parse_run(span_from_vec<StrView>(@words))
+        Ok(r) => r
+        # The words parsed when the container was made.
+        Err(_) => return Err(ImagesError.Store(ContainerError.BadState(string_from(id))))
+    let image: StoredImage = pulled(stored_image(DEFAULT_ROOT, found.digest.as_view()))?
+    let cfg: IslandConfig = merged(@image, @req)?
     let rootfs: String = store.rootfs(id)
-    unpack_layers(image, rootfs.as_view())?
-    island(req, cfg, store, id)
+    unpack_layers(@image, rootfs.as_view())?
+    island(@req, @cfg, store, id)
 
 # Each layer, base first, applied to `rootfs` as it is read: a layer is never
 # held whole, compressed or not.
@@ -413,13 +476,18 @@ fn pulled<T>(r: Result<T, PullError>) -> Result<T, ImagesError>
         Ok(v) => Ok(v)
         Err(e) => Err(ImagesError.Pull(e))
 
+fn worded<T>(r: Result<T, RunWordsError>) -> Result<T, ImagesError>
+    match r
+        Ok(v) => Ok(v)
+        Err(e) => Err(ImagesError.Words(e))
+
 fn stored<T>(r: Result<T, ContainerError>) -> Result<T, ImagesError>
     match r
         Ok(v) => Ok(v)
         Err(e) => Err(ImagesError.Store(e))
 
 # A repository as Docker shows it: `alpine`, not `library/alpine`.
-fn shown_name(name: StrView) -> StrView
+pub fn shown_name(name: StrView) -> StrView
     if name.starts_with(OFFICIAL)
         return name.skip(OFFICIAL.len)
     name

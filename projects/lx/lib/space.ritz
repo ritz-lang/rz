@@ -56,12 +56,16 @@ pub struct GuestBreak
 
 # The bump pool. `next` is the first address not yet handed out.
 # `[gap_lo, gap_hi)` is skipped when `gap_hi` is above `gap_lo`.
+# `[reserve_lo, reserve_hi)` takes the maps nothing may touch yet; empty
+# when a space keeps none apart.
 pub struct AnonSpace
     lo: u64
     hi: u64
     next: u64
     gap_lo: u64
     gap_hi: u64
+    reserve_lo: u64
+    reserve_hi: u64
     slots: [SLOT_CAP]MapSlot
 
 # `len` rounded up to a page. None when `len` is 0 or the round wraps.
@@ -113,6 +117,13 @@ impl AnonSpace
     pub fn spanning(lo: u64, hi: u64, gap_lo: u64, gap_hi: u64) -> AnonSpace
         AnonSpace { lo: lo, hi: hi, next: lo, gap_lo: gap_lo, gap_hi: gap_hi }
 
+    # This space with `[lo, hi)`, which must lie outside it, for `reserve`.
+    pub fn reserving(self, lo: u64, hi: u64) -> AnonSpace
+        var space: AnonSpace = self
+        space.reserve_lo = lo
+        space.reserve_hi = hi
+        space
+
     fn free_slot(self: @AnonSpace) -> i64
         var i: i64 = 0
         while i < SLOT_CAP
@@ -129,9 +140,9 @@ impl AnonSpace
         None
 
     # Slots are unsorted. Each collision skips at least one occupied range.
-    fn hole(self: @AnonSpace, bytes: u64) -> Option<u64>
-        var addr: u64 = self.lo
-        while addr <= self.hi and bytes <= self.hi - addr
+    fn hole(self: @AnonSpace, lo: u64, hi: u64, bytes: u64) -> Option<u64>
+        var addr: u64 = lo
+        while addr <= hi and bytes <= hi - addr
             let end: u64 = addr + bytes
             var after: u64 = addr
             if self.gap_hi > self.gap_lo and addr < self.gap_hi and end > self.gap_lo
@@ -174,15 +185,34 @@ impl AnonSpace
             if inside or crosses
                 addr = self.gap_hi
         if addr > self.hi or self.hi - addr < bytes
-            addr = match self.hole(bytes)
+            addr = match self.hole(self.lo, self.hi, bytes)
                 Some(found) => found
                 None => return Err(AnonError.NoMem)
+        self.take(addr, bytes)?
+        if addr + bytes > self.next
+            self.next = addr + bytes
+        Ok(AnonPlace.Fresh(addr))
+
+    # `len` bytes of address space that nothing may touch yet, apart from
+    # the memory maps: the lowest free range of the reserve, else as
+    # `place` does.
+    pub fn reserve(self: @&AnonSpace, len: u64) -> Result<AnonPlace, AnonError>
+        let bytes: u64 = match page_up(len)
+            Some(v) => v
+            None => return Err(AnonError.Inval)
+        match self.hole(self.reserve_lo, self.reserve_hi, bytes)
+            Some(addr) =>
+                self.take(addr, bytes)?
+                Ok(AnonPlace.Fresh(addr))
+            None => self.place(0, len, false, 0, 0)
+
+    # Record the free range `[addr, addr + bytes)`, growing the slot that
+    # ends where it starts.
+    fn take(self: @&AnonSpace, addr: u64, bytes: u64) -> Result<(), AnonError>
         match self.ending_at(addr)
             Some(before) =>
                 self.slots[before].end = addr + bytes
-                if addr + bytes > self.next
-                    self.next = addr + bytes
-                return Ok(AnonPlace.Fresh(addr))
+                return Ok(())
             None => pass
         let slot: i64 = self.free_slot()
         if slot < 0
@@ -190,9 +220,7 @@ impl AnonSpace
         self.slots[slot].used = true
         self.slots[slot].start = addr
         self.slots[slot].end = addr + bytes
-        if addr + bytes > self.next
-            self.next = addr + bytes
-        Ok(AnonPlace.Fresh(addr))
+        Ok(())
 
     fn cut(self: @&AnonSpace, index: i64, addr: u64, end: u64) -> bool
         let start: u64 = self.slots[index].start
