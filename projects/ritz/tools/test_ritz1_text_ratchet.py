@@ -20,7 +20,7 @@ PORTED = ("emitter_expr_arith", "emitter_ir", "text_bridge")
 def test_counts_the_five_forms():
     text = "\n".join(
         [
-            'fn put(s: *EmitterState, t: *u8) -> *u8',
+            'fn put(s: @&EmitterState, t: *u8) -> *u8',
             '    emit_str(s, c"  ret void\\n")',
             '    emit_str(s, IR_NL)   # emit_str( c"x" in a comment',
             '    let p: *u8 = c"two" ; let q: *u8 = c"c"',
@@ -70,7 +70,7 @@ def test_a_u8_field_is_counted():
         "    var em: S = S { s: s as *u8, n: 0 }",
         "    name: StrView",
         "    marks: Vec<bool>",
-        "    s: *EmitterState",
+        "    s: @&EmitterState",
         "        Some(p) => use(p as *u8)",
     ],
 )
@@ -140,7 +140,7 @@ def test_a_string_holding_the_words_is_not_a_call():
 
 
 def test_a_ported_form_counts_nothing():
-    text = 'fn add(s: *EmitterState, r: i32) -> i32\n    format_into(s, "  %.{r} = add i64 0, 0\\n")\n    r\n'
+    text = 'fn add(s: @&EmitterState, r: i32) -> i32\n    format_into(s, "  %.{r} = add i64 0, 0\\n")\n    r\n'
     assert rt.count_file(text) == dict.fromkeys(rt.COLUMNS, 0)
 
 
@@ -352,7 +352,7 @@ def test_no_c_string_is_measured_back_into_a_spelling():
 # flag-named i32 (`is_*`, `has_*`, `in_*`, `first`, `seen`, `ok`, `done`,
 # `found`, `mute`) is a flag.
 _I32_FLAGS = (
-        "fn f(p: *Parser) -> i32\n    if p.error\n        return 0\n    g(p)\n    1\n",
+        "fn f(p: @&Parser) -> i32\n    if p.error\n        return 0\n    g(p)\n    1\n",
         "pub fn f(n: i64) -> i32\n    if n > 0\n        return 1\n    return 0\n",
         "fn f(n: i64,\n      m: i64) -> i32\n    if n > m then 1 else 0\n",
         "fn f(k: Kind) -> i32\n    match k\n        Kind.A => 1\n        _ => 0\n",
@@ -371,7 +371,7 @@ _NOT_I32_FLAGS = (
         "fn f(n: i64) -> i32\n    if n > 0\n        return 0\n    g(n)\n",
         "fn f(b: u64, k: u64) -> i32\n    ((b >> k) & 1) as i32\n",
         "fn f(v: Vec<i64>) -> i32\n    (v.len() - 1) as i32\n",
-        "fn f(s: *EmitterState) -> i32\n    let ok: i32 = next_label(s)\n    ok\n",
+        "fn f(s: @&EmitterState) -> i32\n    let ok: i32 = s.next_label()\n    ok\n",
         "fn f(b: Bind) -> i32\n    match b\n        Bind.At(base) => base\n        Bind.Copy => 0\n",
         "fn f(n: i64) -> bool\n    n > 0\n",
         "[[test]]\nfn test_f() -> i32\n    assert true\n    0\n",
@@ -407,17 +407,17 @@ def test_ritz1_has_no_i32_flag():
 # parameter.  standard_report's out-param rule, applied to every ritz1 fn: a
 # private helper is as much ritz1's code as a `pub` one.
 _OUT_PARAMS = (
-        "pub fn f(s: *EmitterState, align: *i64) -> i64\n    *align = 8\n    8\n",
+        "pub fn f(s: @&EmitterState, align: *i64) -> i64\n    *align = 8\n    8\n",
         "fn f(e: *Expr, out: *StrView)\n    *out = e.ident\n",
         "fn f(arm: **MatchArm) -> *MatchArm\n    let a: *MatchArm = *arm\n    *arm = a.next\n    a\n",
         "fn f(is_local: *bool) -> i32\n    *is_local = true\n    0\n",
 )
 
 _NOT_OUT_PARAMS = (
-        "pub fn f(s: *EmitterState, align: i64) -> TypeLayout\n    TypeLayout { size: 8, align: align }\n",
+        "pub fn f(s: @&EmitterState, align: i64) -> TypeLayout\n    TypeLayout { size: 8, align: align }\n",
         "fn f(p: *Point) -> i64\n    p.x\n",
         "fn f(buf: *u8)\n    *buf = 0\n",
-        "fn f(s: *EmitterState)\n    s.count = 0\n",
+        "fn f(s: @&EmitterState)\n    s.count = 0\n",
         "[[test]]\nfn test_f(n: *i32) -> i32\n    *n = 1\n    0\n",
 )
 

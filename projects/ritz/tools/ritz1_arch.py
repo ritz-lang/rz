@@ -15,7 +15,7 @@ The numbers are printed on demand; the gate checks only what must not drift
 
 - every module in ritz1/src has an entry under "## Module responsibilities",
   and every entry names a module that exists;
-- every module with a `pub fn *check*(sm: *Sema` is in the **Checks** list;
+- every module with a `pub fn *check*(sm: @&Sema` is in the **Checks** list;
 - the Checks list is sorted, one entry per check, a blank line between
   entries (two rooms editing neighbouring entries touch no adjacent lines,
   so git merges them);
@@ -68,7 +68,7 @@ IMPORT_RE = re.compile(r"^[ \t]*(?:pub[ \t]+)?import[ \t]+([A-Za-z_][\w.]*)")
 FN_RE = re.compile(r"^([ \t]*)(?:pub[ \t]+)?fn[ \t]+([A-Za-z_]\w*)")
 # As tools/test_ritz1_emitter_check_freeze.py greps, on either side.
 CHECK_RE = re.compile(
-    r"^pub fn ([a-z_]*check[a-z_]*)\((sm: \*Sema|s: \*EmitterState)\b"
+    r"^\s*pub fn ([a-z_]*check[a-z_]*)\((sm: @&?Sema|(?:s|self): @&?EmitterState)\b"
 )
 
 
@@ -274,7 +274,7 @@ def render(mods: dict[str, Module], long_fn: int = LONG_FN) -> str:
 
     o += ["", "### Checks", ""]
     o.append(
-        "Where each module's `pub fn *check*` fns run (`sm: *Sema` or `s: *EmitterState`):"
+        "Where each module's `pub fn *check*` fns run (`sm: @&Sema` or `s: @&EmitterState`):"
     )
     o += ["", "| Module | Runs on |", "|---|---|"]
     for name in sorted(mods):

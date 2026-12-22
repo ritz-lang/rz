@@ -60,7 +60,7 @@ FOUND = {
         ["f(n: *i32) -> i32"],
     ),
     "`0 - 1` sentinel": (
-        "fn f(ctx: *ParseCtx, vi: *i32) -> i32\n"
+        "fn f(ctx: @&ParseCtx, vi: *i32) -> i32\n"
         "    if ctx == null\n"
         "        return 0 - 1\n"
         "    *vi = 1\n"
@@ -108,7 +108,7 @@ CLEAN = {
         "    0\n"
     ),
     "a context's own array, not the param": (
-        "fn f(ctx: *ParseCtx, sv: StrView) -> i32\n"
+        "fn f(ctx: @&ParseCtx, sv: StrView) -> i32\n"
         "    *(ctx.names + ctx.count) = sv\n"
         "    ctx.count = ctx.count + 1\n"
         "    0\n"
@@ -294,7 +294,7 @@ def test_leaves_the_bool_shapes(case):
 
 def _register_counter_pointers() -> list[str]:
     """`@s.fcx.reg_counter` sites: a builder takes the emitter and calls
-    next_reg(s), never a pointer to FnCtx's counter (#6796)."""
+    s.next_reg(), never a pointer to FnCtx's counter (#6796)."""
     takes = re.compile(r"@\s*s\.fcx\.reg_counter\b")
     return [
         f"{p.name}:{n}"

@@ -118,7 +118,7 @@ EMIT_IR_ERROR_FNS = ("emit_ir_error_sv", "emit_ir_error_begin")
 def emit_ir_error_signatures(text: str) -> dict[str, str]:
     """name -> parameter list of each `pub fn emit_ir_error*(...)`."""
     out = {}
-    for m in re.finditer(r"^pub fn (emit_ir_error\w*)\(([^)]*)\)", text, re.M):
+    for m in re.finditer(r"^\s*pub fn (emit_ir_error\w*)\(([^)]*)\)", text, re.M):
         out[m.group(1)] = m.group(2)
     return out
 
@@ -135,5 +135,5 @@ def test_emit_ir_error_family_takes_a_span():
 
 @pytest.mark.unit
 def test_signature_check_catches_an_unlocated_one():
-    sigs = emit_ir_error_signatures("pub fn emit_ir_error(s: *EmitterState, msg: *u8)\n")
+    sigs = emit_ir_error_signatures("pub fn emit_ir_error(self: @&EmitterState, msg: *u8)\n")
     assert "span: SrcSpan" not in sigs["emit_ir_error"]

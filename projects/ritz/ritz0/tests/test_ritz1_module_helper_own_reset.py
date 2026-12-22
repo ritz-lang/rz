@@ -119,7 +119,7 @@ def test_own_end_fn_is_deleted_and_own_reset_exported():
         f"fn start): {leftovers}")
     assert "pub fn own_reset(" in sources["ownership.ritz"], (
         "ownership.ritz does not export own_reset (#4529)")
-    assert "own_reset(@s)" in sources["emitter.ritz"], (
+    assert "own_reset(@&s)" in sources["emitter.ritz"], (
         "emit_module does not call own_reset before the helper block (#4529)")
 
 

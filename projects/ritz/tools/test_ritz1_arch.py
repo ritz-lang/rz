@@ -168,8 +168,8 @@ def test_render_says_where_each_check_runs(tmp_path):
     mods = src(
         tmp_path,
         {
-            "a": "pub fn a_check(sm: *Sema, e: *Expr)\n    x()\n",
-            "b": "pub fn b_check(s: *EmitterState, e: *Expr)\n    x()\n",
+            "a": "pub fn a_check(sm: @&Sema, e: *Expr)\n    x()\n",
+            "b": "pub fn b_check(s: @&EmitterState, e: *Expr)\n    x()\n",
         },
     )
     assert mods["a"].sema_checks == ["a_check"] and not mods["a"].emitter_checks
@@ -201,8 +201,8 @@ DOC = """# x
 SRC = {
     "main": "import sema\n",
     "sema": "",
-    "a_check": "import sema\npub fn a_check(sm: *Sema, e: *Expr)\n    x()\n",
-    "b_check": "pub fn b_check(s: *EmitterState, e: *Expr)\n    x()\n",
+    "a_check": "import sema\npub fn a_check(sm: @&Sema, e: *Expr)\n    x()\n",
+    "b_check": "pub fn b_check(s: @&EmitterState, e: *Expr)\n    x()\n",
 }
 
 
@@ -233,7 +233,7 @@ def test_documented_module_that_is_gone_fails(tmp_path):
 
 def test_sema_check_listed_outside_checks_fails(tmp_path):
     doc = DOC.replace("`main`, `sema`", "`main`, `sema`, `c_check`")
-    files = {**SRC, "c_check": "pub fn c_check(sm: *Sema)\n    x()\n"}
+    files = {**SRC, "c_check": "pub fn c_check(sm: @&Sema)\n    x()\n"}
     out = check(tmp_path, files, doc)
     assert len(out) == 1 and "c_check" in out[0] and "Checks" in out[0]
 
@@ -364,7 +364,7 @@ def _room(repo, branch, new=None, after=None, edit=None):
         lines[_entry_end(lines, edit)] += f" Moved to Sema by {branch}."
     if new:
         (repo / "src" / f"{new}.ritz").write_text(
-            f"import sema\npub fn {new}(sm: *Sema, e: *Expr)\n    x()\n"
+            f"import sema\npub fn {new}(sm: @&Sema, e: *Expr)\n    x()\n"
         )
         i = _entry_end(lines, after)
         lines[i + 1 : i + 1] = ["", f"- `{new}` — rule {new}."]

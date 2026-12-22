@@ -51,7 +51,7 @@ INFERRED_FIELDS = (
 )
 
 _FIELD_ALT = "|".join(sorted(INFERRED_FIELDS, key=len, reverse=True))
-_FN_START = re.compile(r"^(?:pub )?fn (\w+)\s*\(")
+_FN_START = re.compile(r"^\s*(?:pub )?fn (\w+)\s*\(")
 _STMT_PARAM = re.compile(r"(\w+):\s*\*Stmt\b")
 _FIELD_WRITE = re.compile(r"\.(" + _FIELD_ALT + r")\s*=(?!=)")
 
@@ -128,7 +128,7 @@ def test_decl_ty_is_the_one_home_for_every_inferred_field():
 @pytest.mark.unit
 def test_a_planted_write_is_detected():
     text = (
-        "fn typed(s: *EmitterState, stmt: *Stmt) -> i32\n"
+        "fn typed(s: @&EmitterState, stmt: *Stmt) -> i32\n"
         "    stmt.var_type = TYPE_PTR\n"
         "    stmt.var_pointee_type = TYPE_I64\n"
         "    1\n"
@@ -152,8 +152,8 @@ def test_a_local_var_write_is_not_a_finding():
     # Registration writes LocalVar fields with the same names; they are the
     # lowering's own record, not the AST.
     text = (
-        "fn reg(s: *EmitterState, stmt: *Stmt) -> i32\n"
-        "    let loc: *LocalVar = local_at(s, 0)\n"
+        "fn reg(s: @&EmitterState, stmt: *Stmt) -> i32\n"
+        "    let loc: *LocalVar = s.local_at(0)\n"
         "    loc.var_type = TYPE_PTR\n"
         "    1\n"
     )

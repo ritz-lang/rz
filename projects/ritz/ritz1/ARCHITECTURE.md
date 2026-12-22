@@ -93,7 +93,7 @@ that text itself (`iface_text`).
 A semantic check (a rule that refuses a program) goes on **Sema**, never on
 the emitter (AGAST #3462, #1816; LARB review/5 ritz1 N1):
 
-- Write it as `pub fn <rule>_check(sm: *Sema, ..)` in its own module
+- Write it as `pub fn <rule>_check(sm: @&Sema, ..)` in its own module
   (`must_use.ritz` is the pattern).  It reads the AST only.  Use
   `sema_find_fn` / `sema_call_fn` / `sema_is_local` to resolve names, and
   `sema_error_at` to report a located `error: file:line:col: ...`.
@@ -109,7 +109,7 @@ the emitter (AGAST #3462, #1816; LARB review/5 ritz1 N1):
 - Call it from the walk in `sema_walk.ritz`.  main runs `sema_check_module`
   after monomorphisation and before `emit_module`, over exactly the fns the
   emitter lowers, and stops on any error.
-- Do not add a `pub fn *check*(s: *EmitterState, ..)`.
+- Do not add a `pub fn *check*(s: @&EmitterState, ..)`.
   `tools/test_ritz1_emitter_check_freeze.py` fails on a new one: every
   emitter-side check has moved (#1816), so the freeze is the grep being
   empty and its allowlist is deleted.
@@ -202,7 +202,7 @@ One entry per check module, sorted, with a blank line between entries, so
 two rooms editing neighbouring entries touch no adjacent lines and git merges
 them (#3896; `--check` enforces all three). An entry states the rule, not
 where it runs: `make arch-report` says which checks are on Sema and which
-still run mid-lowering on `*EmitterState`; the emitter-side ones are all
+still run mid-lowering on `EmitterState`; the emitter-side ones are all
 moved (#1816), and `tools/test_ritz1_emitter_check_freeze.py` holds the grep
 empty. A note that belongs to a move goes on that check's own entry.
 
@@ -488,6 +488,27 @@ copy drifts.
 constructor names the grammar's actions call, so there is no generated copy
 of it to compare.
 
+## Contexts are borrowed, AST nodes are arena pointers
+
+A context (`EmitterState`, `Sema`, `Parser`, `ParseCtx`, `MonoCtx`) is lent as
+`@&T`: it lives for the whole compile and is never absent where a fn takes it.
+A helper over `EmitterState` in `emitter_core` is a method on it.
+`tools/test_ritz1_context_borrows.py` holds both. A struct field that keeps a
+context stays a `*T`, since `LetEnv`, `NarrowEnv` and `RefEnv` hold one of two
+and leave the other null.
+
+An AST node (`*Expr`, `*Stmt`, `*FnDef`, ...) stays a raw pointer:
+
+- One owner frees it. Nodes come from the compile's arena, which outlives every
+  pass; none is freed on its own, so no node pointer can dangle.
+- It is a nullable, shared, mutable link. Lists and optional children end in
+  null, and a pass annotates a node others already point at, which `@&T`'s
+  one-mutable-borrow rule refuses.
+- A handle would cost more than it protects: every `e.left` in every pass and
+  every generated grammar action would need the node table as well.
+
+New code that looks a node up and may miss returns `Option`, not null.
+
 ## Emitter style
 
 ritz1 is written in Ritz, so its emitter reads as Ritz: `emitter_expr_arith` is the
@@ -524,7 +545,7 @@ The sink is where IR text becomes IR: a piece that starts a `ret` drops the live
 owned bindings first, and the digits after `%.` are a register operand, noted as
 used by the deferred struct loads and the packed-align tracking.  So `%.{r}` is a
 register.  A piece with no value in it that a lookup returned (a type spelling) is
-written with `emit_sv(s, ty)`, which runs the same `ret` hook.
+written with `s.emit_sv(ty)`, which runs the same `ret` hook.
 
 **Rules for a ported file.**
 

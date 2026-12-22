@@ -408,7 +408,7 @@ Report: `ptr-len-param`. Counts a `*T` parameter followed by an integer named
 pointer heads a run. A pointer the body indexes or offsets always does. One
 the body reads a field through (`p.f`) is one object, and so is a struct
 pointer in first place: a receiver, whose integer is an argument
-(`p: *Parser, n: i64`).
+(`p: *Point, n: i64`).
 
 ```ritz
 fn sum(xs: [i64]) -> i64
