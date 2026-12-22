@@ -46,6 +46,8 @@ import child_block  # CHILD_NODE_PREFIX: a trailing child block's node
 # for a TypeKind.Ptr / TypeKind.Ref / TypeKind.MutRef whose pointee is TypeKind.Struct.
 # for a TypeKind.Array, name is the whole `[N]E` already spelled as a
 # type argument, "arr" N "_" E (gi_array_spell), and a T binds to it as is.
+# A pointer to a pointer has pointee TypeKind.Ptr and, as name, that pointee
+# spelled the same way: `**u8` is a Ptr to "ptr_u8", `***Foo` to "ptr_ptr_Foo".
 pub struct GiType
     kind: TypeKind
     name: StrView
@@ -113,6 +115,43 @@ fn gi_find_local(gi: *GiWalk, name_sv: StrView) -> Option<i32>
 
 pub fn gi_new(kind: TypeKind, name_sv: StrView, pointee: TypeKind) -> GiType
     GiType { kind: kind, name: name_sv, pointee: pointee }
+
+# A pointer of kind `k` to a value of type `inner`; None for one no suffix spells.
+fn gi_ptr_to(k: TypeKind, inner: GiType) -> Option<GiType>
+    if gi_is_ptr_kind(inner.kind)
+        let spelled: StrView = gi_spell(inner)
+        if spelled.len <= 0
+            return None
+        return Some(gi_new(k, spelled, TypeKind.Ptr))
+    if inner.kind == TypeKind.Array and inner.name.len > 0
+        return Some(gi_new(k, inner.name, TypeKind.Array))
+    gi_ptr_type(k, inner.name, inner.kind)
+
+# What a pointer or reference of type `t` points at; untyped (TypeKind.Void)
+# when this pass can't tell.
+pub fn gi_pointee(t: GiType) -> GiType
+    match t.pointee
+        TypeKind.Ptr => gi_type_from_suffix(compile_join2("$", t.name)).unwrap_or(gi_untyped())
+        TypeKind.Struct | TypeKind.Array => gi_new(t.pointee, t.name, TypeKind.Void)
+        _ => gi_new(t.pointee, strview_empty(), TypeKind.Void)
+
+fn gi_untyped() -> GiType
+    gi_new(TypeKind.Void, strview_empty(), TypeKind.Void)
+
+# A pointer or reference of kind `k` declared two or more levels deep, from the
+# slot that packs its depth and leaf (ptr_ptr_slot_levels) and its leaf
+# struct's name.
+pub fn gi_deep_ptr(k: TypeKind, slot: i32, leaf_name: StrView) -> Option<GiType>
+    var t: GiType = gi_ptr_type(TypeKind.Ptr, leaf_name, ptr_ptr_slot_inner(slot))?
+    for _ in 2..ptr_ptr_slot_levels(slot)
+        t = gi_ptr_to(TypeKind.Ptr, t)?
+    gi_ptr_to(k, t)
+
+# True for a type of kind `k`, to a `pointee`, that is two or more levels deep.
+fn gi_points_at_ptr(k: TypeKind, pointee: TypeKind) -> bool
+    if k == TypeKind.PtrPtr
+        return true
+    gi_is_ptr_kind(k) and (pointee == TypeKind.Ptr or pointee == TypeKind.PtrPtr)
 
 fn gi_is_ptr_kind(k: TypeKind) -> bool
     if k == TypeKind.Ptr or k == TypeKind.Ref or k == TypeKind.MutRef
@@ -191,6 +230,8 @@ pub fn gi_type_from_suffix(suffix: StrView) -> Option<GiType>
             let pk: TypeKind = primitive_type_from_name(n)
             if pk != TypeKind.Void
                 return Some(gi_new(TypeKind.Ptr, strview_empty(), pk))
+            if mangled_ref_prefix(n) > 0
+                return Some(gi_new(TypeKind.Ptr, n, TypeKind.Ptr))
             return Some(gi_new(TypeKind.Ptr, n, TypeKind.Struct))
         TypeKind.Struct =>
             return Some(gi_new(TypeKind.Struct, n, TypeKind.Void))
@@ -212,40 +253,39 @@ fn gi_call_type(mono: @&MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
             return Some(gi_new(f.return_type, strview_empty(), TypeKind.Void))
         # a `-> *T` / `@T` / `@&T` return keeps T's name in
         # return_type_name (sx_ret_pointee): a primitive's, or a struct's.
-        if gi_is_ptr_kind(f.return_type) and f.return_type_name.ptr != null and f.ret_ptr_array == null and f.ret_fn_sig == null
-            return gi_ptr_type(f.return_type, f.return_type_name, primitive_type_from_name(f.return_type_name))
-        return None
+        return gi_ret_ptr_type(f, f.return_type_name)
     if e.call_type_suffix.len <= 0 or f.return_type_name.ptr == null
         return None
+    if f.return_type != TypeKind.Struct
+        let declared: GiType = gi_ret_type(f)?
+        let args: Vec<StrView> = mangled_args_of(mono.pctx, m, e.call_type_suffix,
+                                                 count_type_params(f.type_params))?
+        return gi_at_args(mono, declared, f.type_params, @args)
     if f.type_params.next != null
         return gi_several_params_call_type(mono, m, f, e.call_type_suffix)
     let tp: *TypeParam = f.type_params
-    var is_tp: bool = false
     if f.return_type_name.eq(tp.name)
-        is_tp = true
-    if f.return_type == TypeKind.Struct
-        if is_tp
-            return gi_type_from_suffix(e.call_type_suffix)
-        return Some(gi_new(TypeKind.Struct, substitute_type_param_in_name(mono, f.return_type_name, tp.name, e.call_type_suffix), TypeKind.Void))
-    if gi_is_ptr_kind(f.return_type) and is_tp
-        let inner: GiType = gi_type_from_suffix(e.call_type_suffix)?
-        if inner.kind == TypeKind.Struct
-            return Some(gi_new(f.return_type, inner.name, TypeKind.Struct))
-        if gi_is_prim(inner.kind)
-            return Some(gi_new(f.return_type, strview_empty(), inner.kind))
-        if inner.kind == TypeKind.Array and inner.name.ptr != null
-            # `put<[2]i32>(..)` is a `*[2]i32`; name keeps the
-            # `[N]E` spelling ("arr2_i32") for gi_index_type.
-            return Some(gi_new(f.return_type, inner.name, TypeKind.Array))
+        return gi_type_from_suffix(e.call_type_suffix)
+    let named: StrView = substitute_type_param_in_name(mono, f.return_type_name, tp.name,
+                                                       e.call_type_suffix)
+    Some(gi_new(TypeKind.Struct, named, TypeKind.Void))
+
+# The pointer `f` returns, its pointee named `rname`; None when it returns
+# none, or an array or fn pointer, which `rname` doesn't tell.
+fn gi_ret_ptr_type(f: *FnDef, rname: StrView) -> Option<GiType>
+    if rname.len <= 0 or f.ret_ptr_array != null or f.ret_fn_sig != null
+        return None
+    if f.return_type == TypeKind.PtrPtr
+        return gi_type_from_suffix(compile_join2("$ptr_ptr_", rname))
+    if gi_is_ptr_kind(f.return_type)
+        return gi_ptr_type(f.return_type, rname, primitive_type_from_name(rname))
     None
 
 # The return type of a call to `f`, a generic of several parameters, at the
 # arguments `suffix` spells (`$u8$i64`): a struct's, or a bare parameter's
-# argument (`-> B` at `$u8$i64` is i64). None for a pointer return.
+# argument (`-> B` at `$u8$i64` is i64).
 fn gi_several_params_call_type(mono: @&MonoCtx, m: *Module, f: *FnDef,
                                suffix: StrView) -> Option<GiType>
-    if f.return_type != TypeKind.Struct
-        return None
     let n: i32 = count_type_params(f.type_params)
     let args: Vec<StrView> = mangled_args_of(mono.pctx, m, suffix, n)?
     let rname: StrView = substitute_params_in_mangled(mono, f.type_params, @args,
@@ -314,10 +354,7 @@ fn gi_method_type(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr) -> Option<
         return Some(gi_new(TypeKind.Struct, rname, TypeKind.Void))
     if gi_is_prim(f.return_type)
         return Some(gi_new(f.return_type, strview_empty(), TypeKind.Void))
-    let ptr_named: bool = rname.ptr != null and f.ret_ptr_array == null and f.ret_fn_sig == null
-    if gi_is_ptr_kind(f.return_type) and ptr_named
-        return gi_ptr_type(f.return_type, rname, primitive_type_from_name(rname))
-    None
+    gi_ret_ptr_type(f, rname)
 
 # The struct whose method `left.f(..)` calls: the one `left` is or points at,
 # or for a static method `T.f(..)`, `T`: a plain struct, or the instance
@@ -366,9 +403,20 @@ fn gi_field_type(f: *StructField) -> Option<GiType>
         return Some(gi_new(f.field_type, strview_empty(), TypeKind.Void))
     # a `p: *T` field (or `@T`, lowered to one): T is
     # ptr_pointee, a struct T's name field_type_name.
-    if gi_is_ptr_kind(f.field_type) and f.ptr_array == null and f.fn_sig == null
-        return gi_ptr_type(f.field_type, f.field_type_name, f.ptr_pointee)
-    None
+    gi_field_ptr_type(f)
+
+# The pointer field `f` holds; None for one to an array or a fn, and for any
+# other field.
+fn gi_field_ptr_type(f: *StructField) -> Option<GiType>
+    if f.ptr_array != null or f.fn_sig != null
+        return None
+    if f.field_type == TypeKind.PtrPtr
+        return gi_deep_ptr(TypeKind.Ptr, f.inner_pointee_type, f.field_type_name)
+    if not gi_is_ptr_kind(f.field_type)
+        return None
+    if f.field_ref_ptr_pointee != TypeKind.Void
+        return gi_deep_ptr(f.field_type, f.field_ref_ptr_pointee as i32, f.field_type_name)
+    gi_ptr_type(f.field_type, f.field_type_name, f.ptr_pointee)
 
 # a pointer-kind `k` to `pointee` (a primitive), or to the struct
 # `name` when pointee is TypeKind.Struct or unset; None for any other pointee.
@@ -402,12 +450,10 @@ fn gi_instance_member_type(mono: @&MonoCtx, m: *Module, sn: StrView, e: *Expr) -
 # The type of field `f` of a generic template whose params are `tps`, in the
 # instance whose type arguments `suffix` spells (`$Nope`, `$Host$i32`).
 fn gi_instance_field_type(mono: @&MonoCtx, m: *Module, tps: *TypeParam, suffix: StrView, f: *StructField) -> Option<GiType>
-    if gi_is_ptr_kind(f.field_type) and f.ptr_array == null and f.fn_sig == null
-        # A pointer to a named struct is the same in every instance; one to a
-        # type parameter is left to the explicit `f<T>(..)`.
-        if gi_names_type_param(tps, f.field_type_name)
-            return None
-        return gi_ptr_type(f.field_type, f.field_type_name, f.ptr_pointee)
+    if gi_is_ptr_kind(f.field_type) or f.field_type == TypeKind.PtrPtr
+        let declared: GiType = gi_field_ptr_type(f)?
+        let targs: Vec<StrView> = mangled_args_of(mono.pctx, m, suffix, count_type_params(tps))?
+        return gi_at_args(mono, declared, tps, @targs)
     if f.field_type != TypeKind.Struct or f.field_type_name.ptr == null
         if gi_is_prim(f.field_type)
             return Some(gi_new(f.field_type, strview_empty(), TypeKind.Void))
@@ -421,8 +467,8 @@ fn gi_instance_field_type(mono: @&MonoCtx, m: *Module, tps: *TypeParam, suffix: 
 # `b[lo..hi]` of a Vec or Span is one of the same (§7.8).
 fn gi_index_type(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
     let base: GiType = gi_type_of(gi, mono, m, e.left)?
-    if base.kind == TypeKind.Ptr and base.pointee != TypeKind.Struct and gi_is_prim(base.pointee)
-        return Some(gi_new(base.pointee, strview_empty(), TypeKind.Void))
+    if base.kind == TypeKind.Ptr and (gi_is_prim(base.pointee) or base.pointee == TypeKind.Ptr)
+        return Some(gi_pointee(base))
     # A 1-D `[N]E` local's element (`Span { ptr: @a[1], .. }`),
     # or a `*[N]E`'s, as a `-> *T` at T = `[N]E` returns.
     if (base.kind == TypeKind.Array or (base.kind == TypeKind.Ptr and base.pointee == TypeKind.Array)) and base.name.ptr != null
@@ -490,20 +536,16 @@ fn gi_type_of(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr) -> Option<GiTy
                 OpKind.Deref =>
                     if not gi_is_ptr_kind(inner.kind)
                         return None
-                    if inner.pointee == TypeKind.Struct
-                        return Some(gi_new(TypeKind.Struct, inner.name, TypeKind.Void))
-                    if gi_is_prim(inner.pointee)
-                        return Some(gi_new(inner.pointee, strview_empty(), TypeKind.Void))
-                    return None
+                    if inner.pointee == TypeKind.Array
+                        return None
+                    let held: GiType = gi_pointee(inner)
+                    return if held.kind == TypeKind.Void then None else Some(held)
                 _ => pass
             if e.op == OpKind.Addr or e.op == OpKind.AddrMut
                 var rk: TypeKind = TypeKind.Ref
                 if e.op == OpKind.AddrMut
                     rk = TypeKind.MutRef
-                if inner.kind == TypeKind.Struct or inner.kind == TypeKind.Array
-                    return Some(gi_new(rk, inner.name, inner.kind))
-                if gi_is_prim(inner.kind)
-                    return Some(gi_new(rk, strview_empty(), inner.kind))
+                return gi_ptr_to(rk, inner)
             return None
         ExprKind.Binary =>
             if op_is_cmp_or_logic(e.op)
@@ -570,6 +612,8 @@ fn gi_global_type(m: *Module, name_sv: StrView) -> Option<GiType>
         TypeKind.Ptr =>
             # A pointer global keeps its pointee struct in pointee_type_name.
             return Some(gi_new(TypeKind.Ptr, g.pointee_type_name, g.pointee_type))
+        TypeKind.PtrPtr =>
+            return gi_deep_ptr(TypeKind.Ptr, g.inner_pointee_type, g.pointee_type_name)
         TypeKind.Array =>
             if g.array_shape != null
                 return None
@@ -743,7 +787,7 @@ fn gi_spell(t: GiType) -> StrView
         return t.name
     if gi_is_ptr_kind(t.kind)
         var pointee: StrView = t.name
-        if t.pointee != TypeKind.Struct
+        if t.pointee != TypeKind.Struct and t.pointee != TypeKind.Ptr
             pointee = match primitive_arg_spelling(t.pointee)
                 Some(sp) => sp
                 None => return strview_empty()
@@ -899,17 +943,24 @@ fn gi_unify_param(ctx: @&ParseCtx, m: *Module, tps: *TypeParam, p: *Param, t: Gi
     if span_param and t.kind == TypeKind.Struct and t.name.starts_with("Vec$")
         gi_match_mangled(ctx, m, tps, p.param_type_name, compile_join2("Span", t.name.skip(3)), b)
         return
-    # `x:& T` takes T's value; its argument is the referent itself.
-    if p.is_borrow or pk == TypeKind.Struct
-        if p.is_borrow and p.param_pointee_type != TypeKind.Struct
-            return
-        gi_unify_named(ctx, m, tps, p.param_type_name, t, b)
+    if p.is_borrow
+        # `x:& T` takes T's value; its argument is the referent itself.
+        match gi_param_ptr_type(p)
+            Some(lent) => gi_unify(ctx, m, tps, gi_pointee(lent), t, b)
+            None => pass
         return
-    if gi_is_ptr_kind(pk) and p.param_pointee_type == TypeKind.Struct and gi_is_ptr_kind(t.kind)
-        var inner: GiType = gi_new(t.pointee, strview_empty(), TypeKind.Void)
-        if t.pointee == TypeKind.Struct or t.pointee == TypeKind.Array
-            inner = gi_new(t.pointee, t.name, TypeKind.Void)
-        gi_unify_named(ctx, m, tps, p.param_type_name, inner, b)
+    match gi_param_type(p)
+        Some(declared) => gi_unify(ctx, m, tps, declared, t, b)
+        None => pass
+
+# A type `declared` in terms of `tps` against a value of type `t`, level by
+# level: `**T` against `**u8` binds T to u8, and `*T` to `*u8`.
+fn gi_unify(ctx: @&ParseCtx, m: *Module, tps: *TypeParam, declared: GiType, t: GiType,
+            b: @&GiBind)
+    if declared.kind == TypeKind.Struct
+        gi_unify_named(ctx, m, tps, declared.name, t, b)
+    else if gi_is_ptr_kind(declared.kind) and gi_is_ptr_kind(t.kind)
+        gi_unify(ctx, m, tps, gi_pointee(declared), gi_pointee(t), b)
 
 # Some(i) when `p` is a bare `T` (or `x:& T`) of the callee: what a literal
 # binds; None otherwise.
@@ -1077,18 +1128,9 @@ fn gi_infer_call(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr)
 
 # `f`'s return type against the expected type `t` of a call to it.
 fn gi_unify_ret(ctx: @&ParseCtx, m: *Module, f: *FnDef, t: GiType, b: @&GiBind)
-    let rn: StrView = f.return_type_name
-    if rn.ptr == null or rn.len <= 0
-        return
-    if f.return_type == TypeKind.Struct
-        gi_unify_named(ctx, m, f.type_params, rn, t, b)
-        return
-    let one_level: bool = f.ret_ptr_array == null and f.ret_fn_sig == null
-    if one_level and gi_is_ptr_kind(f.return_type) and gi_is_ptr_kind(t.kind)
-        var inner: GiType = gi_new(t.pointee, strview_empty(), TypeKind.Void)
-        if t.pointee == TypeKind.Struct or t.pointee == TypeKind.Array
-            inner = gi_new(t.pointee, t.name, TypeKind.Void)
-        gi_unify_named(ctx, m, f.type_params, rn, inner, b)
+    match gi_ret_type(f)
+        Some(declared) => gi_unify(ctx, m, f.type_params, declared, t, b)
+        None => pass
 
 # The type a fn returns, as a slot: a struct's, a primitive's, a pointer's;
 # None for one this pass can't spell.
@@ -1101,9 +1143,7 @@ fn gi_ret_type(f: *FnDef) -> Option<GiType>
         return Some(gi_new(TypeKind.Struct, rn, TypeKind.Void))
     if gi_is_prim(k)
         return Some(gi_new(k, strview_empty(), TypeKind.Void))
-    if gi_is_ptr_kind(k) and rn.len > 0 and f.ret_ptr_array == null and f.ret_fn_sig == null
-        return gi_ptr_type(k, rn, primitive_type_from_name(rn))
-    None
+    gi_ret_ptr_type(f, rn)
 
 # ----------------------------------------------------------------------------
 # The walk: statements in order, a let's value before its name is typed, a
@@ -1136,6 +1176,18 @@ fn gi_note_block(gi: *GiWalk, mono: @&MonoCtx, m: *Module, stmts: *Stmt)
             gi_note_decl(gi, mono, m, cur)
         cur = cur.next
 
+# The type a typed `let` or `var` that is no array writes.
+fn gi_decl_type(s: *Stmt) -> GiType
+    if gi_points_at_ptr(s.var_type, s.var_pointee_type)
+        var k: TypeKind = s.var_type
+        var slot: i32 = s.var_inner_pointee_type
+        if k == TypeKind.PtrPtr
+            k = TypeKind.Ptr
+        else if s.var_pointee_type == TypeKind.PtrPtr
+            slot = ptr_slot_deepen(slot, 1)   # as gi_param_ptr_type's
+        return gi_deep_ptr(k, slot, s.var_type_name).unwrap_or(gi_untyped())
+    gi_new(s.var_type, s.var_type_name, s.var_pointee_type)
+
 fn gi_note_decl(gi: *GiWalk, mono: @&MonoCtx, m: *Module, s: *Stmt)
     if s.var_declared_type != TypeKind.Void
         if s.var_type == TypeKind.Struct and s.var_type_name.ptr == null
@@ -1156,7 +1208,7 @@ fn gi_note_decl(gi: *GiWalk, mono: @&MonoCtx, m: *Module, s: *Stmt)
                                                      s.var_pointee_array_elem_name,
                                                      s.var_pointee_array_elem_pointee))
             return
-        gi_add_local(gi, s.var_name, gi_new(s.var_type, s.var_type_name, s.var_pointee_type))
+        gi_add_local(gi, s.var_name, gi_decl_type(s))
         return
     match gi_type_of(gi, mono, m, s.var_init)
         Some(t) => gi_add_local(gi, s.var_name, t)
@@ -1208,13 +1260,9 @@ fn gi_unify_field(gi: *GiWalk, mono: @&MonoCtx, m: *Module, tps: *TypeParam, f: 
     let t: GiType = match gi_type_of(gi, mono, m, arg)
         Some(x) => x
         None => return
-    if f.field_type == TypeKind.Struct
-        gi_unify_named(mono.pctx, m, tps, f.field_type_name, t, b)
-    else if gi_is_ptr_kind(f.field_type) and f.ptr_pointee == TypeKind.Struct and gi_is_ptr_kind(t.kind)
-        var inner: GiType = gi_new(t.pointee, strview_empty(), TypeKind.Void)
-        if t.pointee == TypeKind.Struct
-            inner = gi_new(TypeKind.Struct, t.name, TypeKind.Void)
-        gi_unify_named(mono.pctx, m, tps, f.field_type_name, inner, b)
+    match gi_field_type(f)
+        Some(declared) => gi_unify(mono.pctx, m, tps, declared, t, b)
+        None => pass
 
 fn gi_type_variant_let(gi: *GiWalk, mono: @&MonoCtx, m: *Module, s: *Stmt)
     let init: *Expr = s.var_init
@@ -1279,7 +1327,7 @@ fn gi_walk_stmt(gi: *GiWalk, mono: @&MonoCtx, m: *Module, s: *Stmt)
             if s.var_declared_type != TypeKind.Void and s.var_type == TypeKind.Struct
                 gi_slot(gi, mono.pctx, m, s.var_init, s.var_type_name)
             else if s.var_declared_type != TypeKind.Void and s.var_type != TypeKind.Array
-                gi_slot_t(gi, mono.pctx, m, s.var_init, gi_new(s.var_type, s.var_type_name, s.var_pointee_type))
+                gi_slot_t(gi, mono.pctx, m, s.var_init, gi_decl_type(s))
             else if s.child_made
                 gi_child_node_slot(gi, mono, m, s)
             gi_walk_expr(gi, mono, m, s.var_init)
@@ -1470,9 +1518,22 @@ fn gi_param_type(p: *Param) -> Option<GiType>
         return Some(gi_new(TypeKind.Struct, p.param_type_name, TypeKind.Void))
     if gi_is_prim(k)
         return Some(gi_new(k, strview_empty(), TypeKind.Void))
-    if gi_is_ptr_kind(k)
-        return gi_ptr_type(k, p.param_type_name, p.param_pointee_type)
-    None
+    gi_param_ptr_type(p)
+
+# The pointer or reference a param is declared as; None for one to an array,
+# and for any other param.
+fn gi_param_ptr_type(p: *Param) -> Option<GiType>
+    let k: TypeKind = p.param_type
+    if k == TypeKind.PtrPtr
+        return gi_deep_ptr(TypeKind.Ptr, p.param_inner_pointee_type, p.param_type_name)
+    if not gi_is_ptr_kind(k)
+        return None
+    if k != TypeKind.Ptr and p.param_pointee_type == TypeKind.Ptr
+        return gi_deep_ptr(k, p.param_ref_ptr_pointee as i32, p.param_type_name)
+    if p.param_pointee_type == TypeKind.PtrPtr
+        # The slot packs the `**T`, without the reference to it.
+        return gi_deep_ptr(k, ptr_slot_deepen(p.param_inner_pointee_type, 1), p.param_type_name)
+    gi_ptr_type(k, p.param_type_name, p.param_pointee_type)
 
 # `e` fills a slot declared as `t`.  With `tps`, the declaration is a
 # generic's and `targs` its written type args (split_mangled_args), put in
@@ -1487,17 +1548,19 @@ fn gi_slot_declared(gi: *GiWalk, mono: @&MonoCtx, m: *Module, e: *Expr, t: GiTyp
         if not gi_names_type_param(tps, t.name)
             gi_slot_t(gi, mono.pctx, m, e, t)
         return
+    match gi_at_args(mono, t, tps, targs)
+        Some(at) => gi_slot_t(gi, mono.pctx, m, e, at)
+        None => pass
+
+# `t`, declared in terms of `tps`, at the type args `targs`: `*T` at T = i32 is
+# `*i32`, and at T = `*u8` a `**u8`.
+fn gi_at_args(mono: @&MonoCtx, t: GiType, tps: *TypeParam, targs: @Vec<StrView>) -> Option<GiType>
+    if t.name.len <= 0
+        return Some(t)
     let named: StrView = substitute_params_in_mangled(mono, tps, targs, t.name)
     if t.kind == TypeKind.Struct
-        gi_slot(gi, mono.pctx, m, e, named)
-        return
-    # A pointer to what the substituted name spells: `*T` at T = i32 is `*i32`.
-    match gi_type_from_suffix(compile_join2("$", named))
-        Some(inner) =>
-            match gi_ptr_type(t.kind, inner.name, inner.kind)
-                Some(pt) => gi_slot_t(gi, mono.pctx, m, e, pt)
-                None => pass
-        None => pass
+        return gi_type_from_suffix(compile_join2("$", named))
+    gi_ptr_to(t.kind, gi_type_from_suffix(compile_join2("$", named))?)
 
 # Each param of `params` is its argument's slot; `tps` and `targs` as
 # gi_slot_declared's.
@@ -1824,10 +1887,14 @@ fn gi_walk_fn(gi: *GiWalk, mono: @&MonoCtx, m: *Module, f: *FnDef, impl_name_sv:
         else if p.is_borrow and p.param_pointee_type == TypeKind.Struct
             t = gi_new(TypeKind.Struct, p.param_type_name, TypeKind.Void)
         else if p.is_borrow
-            t = gi_new(p.param_pointee_type, strview_empty(), TypeKind.Void)
+            match gi_param_ptr_type(p)
+                Some(lent) => t = gi_pointee(lent)
+                None => t = gi_new(p.param_pointee_type, strview_empty(), TypeKind.Void)
         else if gi_is_ptr_kind(p.param_type) and p.param_pointee_type == TypeKind.Array
             t = gi_ref_to_array(p.param_type, p.param_pointee_array_size, p.param_pointee_array_elem_type,
                                 p.param_type_name, p.param_pointee_array_elem_pointee)
+        else if gi_points_at_ptr(p.param_type, p.param_pointee_type)
+            t = gi_param_ptr_type(p).unwrap_or(t)
         else
             t = gi_new(p.param_type, p.param_type_name, p.param_pointee_type)
         gi_add_local(gi, p.name, t)
