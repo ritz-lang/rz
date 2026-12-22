@@ -225,7 +225,7 @@ def _check_driver_boot_carries_the_kind():
 
 def _check_netd_matches_the_kind_once_and_runs_one_generic_loop():
     netd = _code(NETD)
-    main = _fn_body(netd, "main")
+    main = _fn_body(netd, "run_netd")
     assert main.count("match choice") == 1
     assert "Ok(_) => run<VirtioNic>(@&g_virtio, control)" in main
     assert "Ok(_) => run<E1000eNic<MmioRegs>>(@&g_e1000e, control)" in main

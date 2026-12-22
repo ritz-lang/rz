@@ -19,8 +19,10 @@
 
 import ritzlib.cap { SPAWN_SEEDS_MAX }
 import ritzlib.option { Option }
+import ritzlib.endian { endian_read_u32_le, endian_write_u32_le }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
 pub const CONTROL_MAGIC: u32 = 0x4C525443       # "CTRL"
@@ -31,6 +33,17 @@ pub const CONTROL_FLAG: StrView = "--control"
 # The flag svcd starts a live swap's successor with: it takes no device
 # until svcd asks it to Adopt.
 pub const ADOPT_FLAG: StrView = "--adopt"
+
+# How svcd starts a swap's binary first: CHECK_SCHEMA_FLAG and the length of
+# the live service's schema, which is in a buffer seeded for reading and
+# writing. The binary exits EXIT_SCHEMA_READS when it can read a state so
+# described, or writes why not over the schema (put_refusal) and exits
+# EXIT_SCHEMA_REFUSED.
+pub const CHECK_SCHEMA_FLAG: StrView = "--check-schema"
+pub const EXIT_SCHEMA_READS: i32 = 0
+pub const EXIT_SCHEMA_REFUSED: i32 = 33
+# The buffer svcd grants for a schema.
+pub const SCHEMA_BYTES: i64 = 16384
 
 const ASKED_OFF: u64 = 8
 const ANSWERED_OFF: u64 = 12
@@ -55,6 +68,7 @@ pub const ADOPT_STEPS: [8]StrView = [
 # service has frozen, and reads Adopt on the page after.
 pub enum ControlOp: u32
     SnapshotCopy = 1            # a copy of your state into the granted buffer; keep serving
+    Schema = 2                  # what your state is made of, into the granted buffer; keep serving
     Freeze = 3                  # stop; write your state into the granted buffer; freeze the device
     Thaw = 4                    # the swap is off: serve again
     Adopt = 5                   # successor: take the frozen device, restore the buffer's `arg` bytes
@@ -64,6 +78,7 @@ impl ControlOp
     pub fn word(self: ControlOp) -> StrView
         match self
             SnapshotCopy => "snapshot copy"
+            Schema => "schema"
             Freeze => "freeze"
             Thaw => "thaw"
             Adopt => "adopt"
@@ -182,11 +197,6 @@ impl Control
     pub fn valid(self: @Control) -> bool
         (*self.page()).magic == CONTROL_MAGIC
 
-    # svcd: ask for a copy of the service's state in the buffer the service
-    # holds as `buf_handle`, `buf_bytes` long. The request's sequence.
-    pub fn ask_snapshot_copy(self: @Control, buf_handle: u64, buf_bytes: u64) -> u32
-        self.ask(ControlOp.SnapshotCopy, buf_handle, buf_bytes, 0)
-
     # svcd: ask `op`, with the buffer the service holds as `buf_handle`,
     # `buf_bytes` long (0 for none), and the op's argument. The request's
     # sequence.
@@ -269,3 +279,30 @@ impl Control
                 p.status = r as u32
         fence()
         atomic_store(self.seq_word(ANSWERED_OFF), seq)
+
+# The most bytes of a refusal svcd reads.
+const REFUSAL_MAX: i64 = 200
+const REFUSAL_LEN_BYTES: i64 = 4
+
+# A schema check: write why this binary refuses the schema over it in
+# `buf`, cut to what fits and to REFUSAL_MAX bytes.
+pub fn put_refusal(buf: [u8], why: StrView)
+    if buf.len < REFUSAL_LEN_BYTES
+        return
+    let text: StrView = why.take(REFUSAL_MAX).take(buf.len - REFUSAL_LEN_BYTES)
+    endian_write_u32_le(buf, 0, text.len as u32)
+    buf[REFUSAL_LEN_BYTES..REFUSAL_LEN_BYTES + text.len].copy_from(text.as_bytes())
+
+# svcd: the refusal put_refusal wrote in `buf`; None for a length no
+# refusal has. The binary is not trusted: a byte that is not printable ASCII
+# reads as `?`.
+pub fn refusal_in(buf: [u8]) -> Option<String>
+    if buf.len < REFUSAL_LEN_BYTES
+        return None
+    let len: i64 = endian_read_u32_le(buf, 0) as i64
+    if len == 0 or len > REFUSAL_MAX or len > buf.len - REFUSAL_LEN_BYTES
+        return None
+    var out: String = string_new()
+    for b in buf[REFUSAL_LEN_BYTES..REFUSAL_LEN_BYTES + len]
+        out.push(if b >= ' ' and b <= '~' then b else '?')
+    Some(out)

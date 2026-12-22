@@ -21,7 +21,8 @@
 # The held connection still echoes afterwards: the rehearsals and refusals
 # left the live netd alone. Last, a swap to /test/netd_signed, /bin/netd's
 # bytes signed for netd, swaps netd live to svcd's verified copy
-# (/run/svcd/bin/1/netd), never to the path it was handed.
+# (/run/svcd/bin/1/netd), never to the path it was handed; and the same swap
+# with --stop-start ends that netd and starts another copy afresh.
 #
 # The development chain is made fresh for each boot (tools/pkgkeys.py
 # dev-root): its root record goes to /etc/keys/dev/, which is what lets svcd
@@ -237,6 +238,11 @@ has "[rehearse_check] the held connection still echoes" || fail "the held connec
 grep -aqE "^\[svcd\] passed: swap of netd to /test/netd_signed \(rehearsed\): live from /run/svcd/bin/1/netd, blackout [0-9]+ us" "$LOG" \
     || fail "svcd did not swap netd live to its verified copy of /test/netd_signed"
 has "[rehearse_check] signed swap passed" || fail "svc swap of the signed binary did not pass"
+grep -aqE "^\[svcd\] passed: swap of netd to /test/netd_signed \(rehearsed\): as asked, restarting stop-start from /run/svcd/bin/[0-9]+/netd" "$LOG" \
+    || fail "svcd did not restart netd stop-start when asked"
+grep -aqE "^\[svcd\] started netd pid [0-9]+ job [0-9]+ from /run/svcd/bin/[0-9]+/netd$" "$LOG" \
+    || fail "svcd did not start its copy afresh after --stop-start"
+has "[rehearse_check] stop-start swap passed" || fail "svc swap --stop-start did not pass"
 has "[rehearse_check] done" || fail "rehearse_check did not finish"
 started=$(grep -ac "^\[svcd\] started netd pid [0-9]* job [0-9]* from /bin/netd$" "$LOG")
 [ "$started" -eq 1 ] || fail "svcd started netd from /bin/netd $started time(s), not once"
@@ -259,4 +265,5 @@ echo "PASS: a candidate with a broken TCB decoder failed its dry run, and swaps 
 echo "PASS: swaps to a rehearsed binary that is unsigned, or not the one signed, were refused"
 echo "PASS: the live netd's held connection echoed after the rehearsals and refusals"
 echo "PASS: a swap to a signed, rehearsed binary swapped netd live to svcd's verified copy"
+echo "PASS: the same swap with --stop-start started another copy afresh"
 exit 0

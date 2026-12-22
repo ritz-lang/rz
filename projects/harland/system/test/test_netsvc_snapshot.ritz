@@ -13,8 +13,11 @@ import test.support.svc { TestSvc, CountWake, at, host_reset }
 import system.netsvc {
     HandedApp, Adopted, PingState, tcp_prefault, TCP_HOLD, g_tcp, g_hold_buf, g_hold_off, g_hold_len, tcp_hold_map,
 }
-import system.netsvc_snapshot { svc_snapshot, svc_records, svc_restore, svc_dry_run }
-import ritzlib.snapshot { SnapWriter, snap_writer }
+import system.netsvc_snapshot { svc_snapshot, svc_records, svc_restore, svc_dry_run, svc_schema }
+import ritzlib.snapshot { SnapReader, SnapRecord, SnapWriter, snap_reader, snap_writer }
+import ritzlib.strview { StrView }
+import netstack.schema { TAG_SCHEMA }
+import netstack.snap { Fields, MAX_FIELDS, RecordSpec }
 
 
 const TX_LIMIT: u32 = 32
@@ -357,4 +360,67 @@ fn test_prefault_leaves_the_service_and_the_tables_as_they_were() -> i32
     tcp_prefault()
     assert svc.apps[a].req.read == 7 and svc.apps[a].ev.write == 12, "the attachment"
     assert g_tcp.count() == 1 and g_tcp.conn(0).send_unacked().len == 3000, "the connection"
+    0
+
+const SCHEMA_ROOM: i64 = 16384
+const S_TAG: i64 = 1
+const S_FIELDS: i64 = 3
+
+var g_schema: [SCHEMA_ROOM]u8
+
+[[test_helper]]
+fn next_of(reader: @&SnapReader) -> Option<SnapRecord>
+    match reader.next()
+        Ok(r) => r
+        Err(_) =>
+            assert false, "well-formed"
+            None
+
+# `body`'s fields, whatever their tags, up to MAX_FIELDS.
+[[test_helper]]
+fn load_any(f: @&Fields, body: [u8])
+    let names: [MAX_FIELDS]StrView = [""; MAX_FIELDS]
+    let any = RecordSpec { tag: 0, name: "", fields: @names, needs: 0, required: false }
+    assert f.load(body, @any).is_ok(), "the fields read"
+
+# How many fields the schema gives record `tag`; 0 when it has no such record.
+[[test_helper]]
+fn described_fields(schema: [u8], tag: u16) -> i64
+    var reader: SnapReader = snap_reader(schema).unwrap()
+    loop
+        let rec = match next_of(@&reader)
+            Some(r) => r
+            None => return 0
+        var f: Fields
+        load_any(@&f, rec.body)
+        if rec.type_tag == TAG_SCHEMA and f.num(S_TAG, 0) == tag as u64
+            var count: i64 = 1
+            match f.bytes(S_FIELDS, rec.body)
+                Some(names) =>
+                    for b in names
+                        if b == ' '
+                            count += 1
+                None => pass
+            return count
+
+[[test]]
+fn test_the_schema_describes_every_record_and_field_a_snapshot_holds() -> i32
+    let schema: [u8] = @g_schema
+    var w: SnapWriter = snap_writer(schema, BUILD).unwrap()
+    assert svc_schema(@&w).is_ok(), "the schema writes"
+    let described: [u8] = schema[0..w.finish().unwrap_or(0)]
+    let snap: [u8] = @g_snap
+    let n = svc_snapshot(populated(), SNAP_NOW, snap, BUILD).unwrap_or(0)
+    assert n > 0, "the snapshot writes"
+    var reader: SnapReader = snap_reader(snap[0..n]).unwrap()
+    loop
+        let rec = match next_of(@&reader)
+            Some(r) => r
+            None => break
+        let known = described_fields(described, rec.type_tag)
+        assert known > 0, "the record is described"
+        var f: Fields
+        load_any(@&f, rec.body)
+        for tag in known + 1..MAX_FIELDS + 1
+            assert not f.slots[tag - 1].present, "and its every field"
     0

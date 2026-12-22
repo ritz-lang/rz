@@ -1,0 +1,66 @@
+# netd_schema: what a live swap asks before it freezes anything
+# (docs/NETD_LIVE_SWAP.md section 4). The live netd describes the records of
+# its frozen state to svcd (state_schema). svcd starts the successor's
+# binary as `netd --check-schema LEN`, sandboxed, with that description in a
+# seeded buffer; it checks the description against its own and exits with
+# the verdict, the refusal written over the description for svcd to report.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.snapshot { SnapError, SnapWriter, snap_writer }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import netstack.schema { SchemaMatch, SchemaRefusal, schema_check }
+import svc.svc_control {
+    CHECK_SCHEMA_FLAG, EXIT_SCHEMA_READS, EXIT_SCHEMA_REFUSED, SCHEMA_BYTES, put_refusal,
+}
+import system.netd_rehearse { EXIT_NO_STATE, seeded_state }
+import system.netsvc_snapshot { svc_schema }
+import system.nic_snapshot { virtio_schema }
+
+var g_own: [SCHEMA_BYTES]u8
+
+# Describe this build's frozen state into `buf`: the description's length.
+pub fn state_schema(buf: [u8], build: u64) -> Result<i64, SnapError>
+    var w: SnapWriter = snap_writer(buf, build)?
+    svc_schema(@&w)?
+    virtio_schema(@&w)?
+    w.finish()
+
+# Whether this build can read a state described by `live`.
+pub fn reads_schema(live: [u8]) -> Result<SchemaMatch, SchemaRefusal>
+    let own: [u8] = @g_own
+    match state_schema(own, 0)
+        Ok(len) => schema_check(live, own[0..len])
+        Err(_) => unreachable("this build's schema fits SCHEMA_BYTES")
+
+# The length of the description netd's command line asks it to check, None
+# when it asks no check; 0, which no description has, for a bad length.
+pub fn schema_asked(args: Span<StrView>) -> Option<i64>
+    if args.len < 2 or not args[1].eq(CHECK_SCHEMA_FLAG)
+        return None
+    if args.len != 3
+        return Some(0)
+    let len: i64 = args[2].parse_i64().unwrap_or(0)
+    Some(if len > 0 then len else 0)
+
+# The check on this process, with the `len`-byte description svcd seeded:
+# the exit status. Harland only; tools/test_netd_swap_live_boot.sh runs it.
+pub fn run_schema_check(len: i64) -> i32
+    let live: Option<[u8]> = if len > 0 then seeded_state(len) else None
+    let schema: [u8] = match live
+        Some(b) => b
+        None =>
+            print("[netd] schema check: no schema was seeded\n")
+            return EXIT_NO_STATE
+    match reads_schema(schema)
+        Ok(m) =>
+            print("[netd] schema check: the live state reads: ")
+            print("{m.skipped} fields skipped, {m.defaulted} defaulted\n")
+            EXIT_SCHEMA_READS
+        Err(e) =>
+            let why: String = e.describe()
+            print("[netd] schema check: refused: {why.as_view()}\n")
+            put_refusal(schema, why.as_view())
+            EXIT_SCHEMA_REFUSED

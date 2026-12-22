@@ -5,7 +5,8 @@
 # the request waiting there and posts DATA back.
 #
 # The live netd answers a snapshot copy (written into the buffer svcd
-# granted, while it keeps serving) and a Freeze: it writes its state and
+# granted, while it keeps serving), its state's schema (likewise, for a
+# successor's binary to check: system.netd_schema) and a Freeze: it writes its state and
 # its NIC's queues into the buffer, freezes the device (DeviceFreeze) and
 # answers, and from then on touches neither the NIC nor an app ring until
 # svcd ends it, or sends Thaw because the swap is off. A netd started with
@@ -31,6 +32,7 @@ import nic.mmio { Regs }
 import nic.virtio { VirtioNic }
 import svc.svc_control { Asked, Control, ControlOp, ControlRefusal, CONTROL_BYTES, control_at }
 import system.netsvc { NetSvc, AppWake }
+import system.netd_schema { state_schema }
 import system.netsvc_snapshot { svc_snapshot, svc_records }
 import system.nic_snapshot { virtio_frozen_write }
 
@@ -138,7 +140,7 @@ impl ControlLink
                     Thaw =>
                         self.reply(asked.seq, Ok(0), 0)
                         return true
-                    SnapshotCopy | Freeze | Adopt => pass
+                    SnapshotCopy | Schema | Freeze | Adopt => pass
             None => pass
         self.reply(asked.seq, Err(ControlRefusal.WrongState), 0)
         false
@@ -160,6 +162,7 @@ impl ControlLink
                                 return Some(AdoptAsk { seq: asked.seq, len: asked.arg })
                             Err(e) => e
                     SnapshotCopy => ControlRefusal.WrongState
+                    Schema => ControlRefusal.WrongState
                     Freeze => ControlRefusal.WrongState
                     Thaw => ControlRefusal.WrongState
             None => ControlRefusal.UnknownOp
@@ -195,6 +198,9 @@ pub fn serve_control<N: Queue + NicControl + SwapNic, C: NetClock, W: AppWake>(
         SnapshotCopy =>
             link.reply(asked.seq, snapshot_copy(svc, now_ms, asked.buf_handle, asked.buf_bytes), 0)
             Turn.Serving
+        Schema =>
+            link.reply(asked.seq, schema_copy(asked.buf_handle, asked.buf_bytes), 0)
+            Turn.Serving
         Freeze =>
             let started: u64 = clock_ns()
             var laps: FreezeTook = FreezeTook { map_us: 0, write_us: 0, freeze_us: 0 }
@@ -222,11 +228,13 @@ pub fn serve_control<N: Queue + NicControl + SwapNic, C: NetClock, W: AppWake>(
 pub fn successor_ready(handle: u64)
     let _ = shm_notify(handle, EVENT_DATA)
 
-# A copy of the service's state into the buffer svcd granted, which netd
-# drops once written: the bytes written.
-fn snapshot_copy<N: Queue + NicControl, C: NetClock, W: AppWake>(
-    svc: @NetSvc<N, C, W>, now_ms: u64, handle: u64, bytes: u64
-) -> Result<u64, ControlRefusal>
+# A buffer svcd granted, mapped: revoking `shm` drops it.
+struct Granted
+    shm: Shm
+    bytes: Span<u8>
+
+# The buffer `handle`, `bytes` long.
+fn granted(handle: u64, bytes: u64) -> Result<Granted, ControlRefusal>
     var shm: Shm = match Shm.from_handle(handle as i64, bytes as i64)
         Ok(s) => s
         Err(_) => return Err(ControlRefusal.NoBuffer)
@@ -235,11 +243,30 @@ fn snapshot_copy<N: Queue + NicControl, C: NetClock, W: AppWake>(
         Err(_) =>
             let _ = shm.revoke()
             return Err(ControlRefusal.NoBuffer)
-    let written = svc_snapshot(svc, now_ms, buf, SNAPSHOT_BUILD)
-    let _ = shm.revoke()
+    Ok(Granted { shm: shm, bytes: buf })
+
+# What the state is made of, into the buffer svcd granted, which netd drops
+# once written: the bytes written.
+fn schema_copy(handle: u64, bytes: u64) -> Result<u64, ControlRefusal>
+    var into: Granted = granted(handle, bytes)?
+    let described = state_schema(into.bytes, SNAPSHOT_BUILD)
+    let _ = into.shm.revoke()
+    length_of(described)
+
+fn length_of(written: Result<i64, SnapError>) -> Result<u64, ControlRefusal>
     match written
         Ok(n) => Ok(n as u64)
         Err(e) => Err(refusal_of(e))
+
+# A copy of the service's state into the buffer svcd granted, which netd
+# drops once written: the bytes written.
+fn snapshot_copy<N: Queue + NicControl, C: NetClock, W: AppWake>(
+    svc: @NetSvc<N, C, W>, now_ms: u64, handle: u64, bytes: u64
+) -> Result<u64, ControlRefusal>
+    var into: Granted = granted(handle, bytes)?
+    let copied = svc_snapshot(svc, now_ms, into.bytes, SNAPSHOT_BUILD)
+    let _ = into.shm.revoke()
+    length_of(copied)
 
 # Write the service and its NIC into the buffer svcd granted, then freeze
 # the device, unless svcd's deadline has passed by then (Late): the bytes
@@ -254,32 +281,25 @@ fn freeze<N: Queue + NicControl + SwapNic, C: NetClock, W: AppWake>(
         Some(d) => d
         None => return Err(ControlRefusal.NotAdoptable)
     var at: u64 = clock_ns()
-    var shm: Shm = match Shm.from_handle(asked.buf_handle as i64, asked.buf_bytes as i64)
-        Ok(s) => s
-        Err(_) => return Err(ControlRefusal.NoBuffer)
-    let buf: Span<u8> = match shm.map()
-        Ok(b) => b
-        Err(_) =>
-            let _ = shm.revoke()
-            return Err(ControlRefusal.NoBuffer)
+    var into: Granted = granted(asked.buf_handle, asked.buf_bytes)?
     laps.map_us = lap_us(@&at, clock_ns)
-    let written: Result<u64, ControlRefusal> = state_into(svc, now_ms, buf)
+    let written: Result<u64, ControlRefusal> = state_into(svc, now_ms, into.bytes)
     laps.write_us = lap_us(@&at, clock_ns)
     let len: u64 = match written
         Ok(n) => n
         Err(e) =>
-            let _ = shm.revoke()
+            let _ = into.shm.revoke()
             return Err(e)
     if past(asked.deadline_ns)
-        let _ = shm.revoke()
+        let _ = into.shm.revoke()
         return Err(ControlRefusal.Late)
     match device_freeze(@dev)
         Ok(_) => pass
         Err(_) =>
-            let _ = shm.revoke()
+            let _ = into.shm.revoke()
             return Err(ControlRefusal.NotAdoptable)
     laps.freeze_us = lap_us(@&at, clock_ns)
-    Ok(Written { len: len, buffer: shm })
+    Ok(Written { len: len, buffer: into.shm })
 
 # True once CLOCK_MONOTONIC is past `deadline_ns`; never for 0, no deadline.
 fn past(deadline_ns: u64) -> bool
@@ -305,9 +325,7 @@ fn state_into<N: Queue + NicControl + SwapNic, C: NetClock, W: AppWake>(
         Err(e) => return Err(refusal_of(e))
     written(svc_records(svc, now_ms, @&w))?
     svc.nic.freeze_record(@&w)?
-    match w.finish()
-        Ok(n) => Ok(n as u64)
-        Err(e) => Err(refusal_of(e))
+    length_of(w.finish())
 
 # The buffer `handle`, `bytes` long, mapped for reading.
 fn mapped_buffer(handle: u64, bytes: u64) -> Result<Span<u8>, ControlRefusal>

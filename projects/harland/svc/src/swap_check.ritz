@@ -8,11 +8,11 @@
 #                  the end.
 #   echo           send back each byte the host's ticker (10.0.2.2:8092)
 #                  sends, so the host can time the longest wait.
-#   swap N MS      once the stream runs, `svc swap netd --binary
-#                  /test/netd_signed --skip-rehearsal --freeze-ms MS`
-#                  (/bin/netd's bytes, signed for netd) N times, a second
-#                  apart, each through /bin/svc, refusing to count a swap
-#                  made after the stream ended; then wait for its end.
+#   swap MS STEP.. once the stream runs, one `svc swap netd --binary PATH
+#                  --skip-rehearsal --freeze-ms MS` for each STEP, a second
+#                  apart, each through /bin/svc, refusing to count one made
+#                  after the stream ended; then wait for its end. A STEP is
+#                  the PATH, or `refused:PATH` for a swap svcd must refuse.
 #
 # Each prints `[swap_check] ...` lines the test reads, and FAIL and why
 # when something goes wrong. A role that is done idles: svcd restarts a
@@ -23,14 +23,14 @@ import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
-import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import libnet.blocking { BlockingTcp }
 import netd_attach { NetdAttachError, attach_supervised_netd }
 import run_svc { run_svc }
 
-const SIGNED_NETD: StrView = "/test/netd_signed"
+# Before a swap step's path: svcd must refuse it.
+const REFUSED_PREFIX: StrView = "refused:"
 const STREAM_PORT: u16 = 8091
 const TICKER_PORT: u16 = 8092
 const CONNECT_MS: i64 = 10000
@@ -49,16 +49,19 @@ const END_WAITS: i64 = 6000
 const BETWEEN_SWAPS_MS: i64 = 1000
 const IDLE_MS: i64 = 60000
 const EXIT_FAIL: i32 = 1
+# svc's exit statuses (src/svc.ritz).
+const SVC_PASSED: i32 = 0
+const SVC_REFUSED: i32 = 1
 const EXIT_USAGE: i32 = 2
 
 pub fn main(args: Span<StrView>) -> i32
     if args.len < 2
-        print("[swap_check] FAIL: usage: swap_check stream BYTES | echo | swap N MS\n")
+        print("[swap_check] FAIL: usage: swap_check stream BYTES | echo | swap MS STEP..\n")
         return EXIT_USAGE
     let passed: bool = match args[1]
         "stream" => stream(number_at(args, 2))
         "echo" => echo()
-        "swap" => swaps(number_at(args, 2), number_at(args, 3))
+        "swap" => args.len > 3 and swaps(args[2], args[3..args.len])
         _ =>
             print("[swap_check] FAIL: no role `{args[1]}`\n")
             return EXIT_USAGE
@@ -165,34 +168,38 @@ fn await_path(path: StrView, waits: i64) -> bool
         sleep_ms(POLL_MS)
     false
 
-# `count` live swaps of netd while the stream runs, each with a freeze
-# limit of `freeze_ms`.
-fn swaps(count: i64, freeze_ms: i64) -> bool
+# The swaps `steps` name, in order, while the stream runs, each with a
+# freeze limit of `freeze_ms`.
+fn swaps(freeze_ms: StrView, steps: [StrView]) -> bool
     if not await_path(STREAMING, START_WAITS)
         print("[swap_check] FAIL: swap: the stream never started\n")
         return false
-    var limit: String = string_new()
-    format_into(@&limit, "{freeze_ms}")
-    for k in 1..count + 1
+    for step in steps
         if path_exists(STREAM_DONE)
-            print("[swap_check] FAIL: swap: the stream ended before swap {k}\n")
+            print("[swap_check] FAIL: swap: the stream ended before {step}\n")
             return false
-        var argv: [8]StrView = [
-            "svc", "swap", "netd", "--binary", SIGNED_NETD, "--skip-rehearsal",
-            "--freeze-ms", limit.as_view(),
-        ]
-        match run_svc(@argv)
-            Ok(code) =>
-                if code != 0
-                    print("[swap_check] FAIL: swap {k}: svc exited {code}\n")
-                    return false
-            Err(why) =>
-                print("[swap_check] FAIL: swap {k}: {why}\n")
-                return false
-        print("[swap_check] swap {k} passed\n")
+        let refused: bool = step.starts_with(REFUSED_PREFIX)
+        let binary: StrView = if refused then step.skip(REFUSED_PREFIX.len) else step
+        if not swap(freeze_ms, binary, if refused then SVC_REFUSED else SVC_PASSED)
+            return false
+        print("[swap_check] swap {step} went as it should\n")
         sleep_ms(BETWEEN_SWAPS_MS)
     if not await_path(STREAM_DONE, END_WAITS)
         print("[swap_check] FAIL: swap: the stream did not end\n")
         return false
     print("[swap_check] done\n")
     true
+
+# One `svc swap netd` to `binary`: true when svc exits `want`.
+fn swap(freeze_ms: StrView, binary: StrView, want: i32) -> bool
+    let argv: [StrView] = [
+        "svc", "swap", "netd", "--binary", binary, "--skip-rehearsal", "--freeze-ms", freeze_ms,
+    ]
+    match run_svc(argv)
+        Ok(code) =>
+            if code != want
+                print("[swap_check] FAIL: swap to {binary}: svc exited {code}, not {want}\n")
+            code == want
+        Err(why) =>
+            print("[swap_check] FAIL: swap to {binary}: {why}\n")
+            false
