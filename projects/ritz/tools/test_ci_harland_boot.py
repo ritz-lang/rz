@@ -1408,7 +1408,7 @@ def test_grub_boots_pass_boot_test_on_the_cmdline():
     """GRUB has no ESP marker for the kernel to see: the multiboot2 cmdline
     carries the same option."""
     text = (REPO / BOOT_SCRIPT).read_text()
-    assert "multiboot2 /boot/harland.elf boot-test smp-user $ISOLATE_WORD;" in text
+    assert "multiboot2 /boot/harland.elf boot-test smp-user log-input $ISOLATE_WORD;" in text
 
 
 @pytest.mark.integration

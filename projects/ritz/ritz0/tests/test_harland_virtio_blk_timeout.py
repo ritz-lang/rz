@@ -53,6 +53,12 @@ SERIAL_STUB = """\
 pub import ritzlib.strview { StrView }
 """
 
+# The input driver logs no records unless the boot asked for it.
+BOOT_OPTIONS_STUB = """\
+pub fn boot_log_input() -> bool
+    false
+"""
+
 # The kernel logs through klog; these have its signatures and
 # do nothing.
 KLOG_STUB = """\
@@ -682,6 +688,7 @@ pub fn memmove(dest: *u8, src: *u8, n: i64) -> *u8
 
 STUBS = {
     "libc_mem.ritz": MEM_STUB,
+    "boot_options.ritz": BOOT_OPTIONS_STUB,
     "serial.ritz": SERIAL_STUB,
     "klog.ritz": KLOG_STUB,
     "io.ritz": IO_STUB,

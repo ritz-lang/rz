@@ -49,6 +49,7 @@ LOCAL_MODULES = {
     "case_table",  # tools/case_table.py, a matrix's rows in one test
     "test_ritz1_kind_match",  # tools/, its kind-ladder scanner
     "lx_gate",  # projects/harland/tools/lx_gate.py, the lx suites' boot keys
+    "fde_session",  # projects/indium/tools/fde_session.py, the encrypted boot's driver
     "manifest",  # projects/ritz/manifest.py, the ritz.toml schema
     "packages",  # projects/ritz/packages.py, rz pack / install
     "package_link",  # projects/ritz/package_link.py, the link swap

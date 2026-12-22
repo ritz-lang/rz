@@ -28,6 +28,9 @@ This pins:
     `make fde-shell` attach FDE_VOLUME raw as the second virtio-blk drive,
     behind the unlock boot volume, with the std VGA, the virtio keyboard
     and a QMP socket, and never a passphrase in argv.
+  * the boot gate: `make fde-boot-test` and the workflow run
+    tools/test_fde_boot.sh, and tools/fde_session.py's verdicts refuse a
+    panic, a reset, a session over a locked volume and a missing line.
 
 The formatter itself is E3.1 (#5608), cryptosec's hosted `fde_format`. These
 tests use a fake formatter implementing the documented contract
@@ -51,6 +54,8 @@ import sys
 from pathlib import Path
 
 import pytest
+
+from case_table import assert_rows
 
 REPO = Path(__file__).resolve().parents[3]
 INDIUM = REPO / "projects" / "indium"
@@ -588,3 +593,86 @@ def test_booting_the_fde_volume_is_documented():
     for want in ("make fde-shell", "print-fde-qemu", "FDE_VOLUME",
                  "FDE_QMP", "format=raw"):
         assert want in text, f"{DOC.name} does not mention {want}"
+
+
+# --------------------------------------------------------------------------
+# The boot gate: tools/test_fde_boot.sh and its driver, tools/fde_session.py
+# --------------------------------------------------------------------------
+
+sys.path.insert(0, str(INDIUM / "tools"))
+import fde_session  # noqa: E402
+
+REFUSED_LOG = (b"fde_unlock: the volume header opens at keyslot 0; reading the keyboard\r\n"
+               b"fde_unlock: wrong passphrase 3 times; halting\r\n"
+               b"[init_unlock] the unlock client exited 1; the volume stays locked; halting\r\n"
+               b"[exit] init exited with code 1, powering off\r\n"
+               b"[keys] home keys wiped before poweroff: 0 held\r\n"
+               b"[fde] block keys wiped before poweroff: none installed\r\n")
+EXIT_LOG = (b"Goodbye!\r\n[init] Shell exited\r\n"
+            b"[exit] init exited with code 0, powering off\r\n"
+            b"[keys] home keys wiped before poweroff: 0 held\r\n"
+            b"[fde] block keys wiped before poweroff: one installed\r\n")
+
+
+@pytest.mark.integration
+def test_make_fde_boot_test_runs_the_gate_script():
+    assert "bash ./tools/test_fde_boot.sh" in _make_n("fde-boot-test")
+    assert "make -C projects/indium fde-boot-test" in DOC.read_text()
+
+
+def test_the_workflow_boots_the_encrypted_volume():
+    workflow = (REPO / ".github" / "workflows" / "main.yml").read_text()
+    assert "SKIP_BUILD=1 bash projects/indium/tools/test_fde_boot.sh" in workflow
+
+
+def test_a_clean_refusal_has_no_problems():
+    assert fde_session.refusal_problems(REFUSED_LOG) == []
+
+
+def test_a_refusal_that_is_not_clean_fails():
+    def check(log):
+        assert fde_session.refusal_problems(log), "passed as a clean refusal"
+
+    rows = [(f"without {line!r}", (REFUSED_LOG.replace(line, b""),))
+            for line in fde_session.REFUSED]
+    rows += [(f"with {extra!r}", (REFUSED_LOG + extra,))
+             for extra in (b"rzsh> ", b"KERNEL PANIC",
+                           b"kfs: the encrypted volume is attached")]
+    rows.append(("a key was installed",
+                 (REFUSED_LOG.replace(b"none installed", b"one installed"),)))
+    assert_rows(check, rows)
+
+
+def test_only_a_power_off_is_a_clean_end():
+    def check(reason, status, ok):
+        assert (fde_session.ending_problems(reason, status) == []) is ok
+
+    assert_rows(check, [
+        ("power-off", ("guest-shutdown", 0, True)),
+        ("reboot", ("guest-reset", 0, False)),  # under -no-reboot it exits 0 too
+        ("no event", (None, 0, False)),
+        ("qemu failed", ("guest-shutdown", 1, False)),
+        ("still running", ("guest-shutdown", None, False)),
+    ])
+
+
+def test_exit_must_name_the_key_it_wiped():
+    assert fde_session.exit_problems(EXIT_LOG, b"one") == []
+    assert fde_session.exit_problems(EXIT_LOG, b"none")
+    assert fde_session.exit_problems(EXIT_LOG.replace(b"[init] Shell exited", b""), b"one")
+
+
+def test_no_wrong_passphrase_is_the_right_one():
+    def check(right):
+        wrong = fde_session.wrong_passphrases(right)
+        assert len(wrong) == 3 and right not in wrong
+        assert wrong[-1][:-1] == right[:-1], "the last differs by one digit"
+
+    assert_rows(check, [("ends in 0", ("ab10",)), ("ends in f", ("ab1f",))])
+
+
+def test_a_logged_passphrase_or_key_is_a_leak():
+    assert fde_session.leak_problems(REFUSED_LOG, "ab10") == []
+    assert fde_session.leak_problems(REFUSED_LOG + b"ab10", "ab10")
+    assert fde_session.leak_problems(
+        REFUSED_LOG + b"[virtio-input] event type=1 code=30 value=1", "ab10")
