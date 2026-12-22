@@ -347,15 +347,48 @@ pub fn const_wrap_to_type(ty: TypeKind, v: i64) -> i64
         _ => pass
     v
 
-fn const_name_eq(c: *ConstEntry, name: StrView) -> bool
-    if (c.name.len as i32) != name.len
-        return false
-    var i: i32 = 0
-    while i < name.len
-        if *(c.name.ptr + i) != name.get(i)
-            return false
-        i += 1
-    true
+# The file whose const or global initialiser is being evaluated; empty outside
+# one.  A bare name there means that file's own const (LANGUAGE_SPEC §15.2),
+# though the merged module holds every import's private consts too.
+var g_const_scope: StrView
+
+# Evaluate names as `file` sees them until const_scope_leave is given the
+# scope this returns.
+pub fn const_scope_enter(file: StrView) -> StrView
+    let outer: StrView = g_const_scope
+    g_const_scope = file
+    outer
+
+pub fn const_scope_leave(outer: StrView)
+    g_const_scope = outer
+
+# The const the name `name` reads in the initialiser being evaluated, or null.
+pub fn const_in_scope(consts: *ConstEntry, name: StrView) -> *ConstEntry
+    if g_const_scope.len > 0
+        return const_seen_from(consts, name, g_const_scope)
+    var c: *ConstEntry = consts
+    while c != null
+        if c.name.eq(name)
+            return c
+        c = c.next
+    null
+
+# The const `name` reads in `file`: that file's own, else a `pub` one, else
+# the first, or null.
+pub fn const_seen_from(consts: *ConstEntry, name: StrView, file: StrView) -> *ConstEntry
+    var first: *ConstEntry = null
+    var public: *ConstEntry = null
+    var c: *ConstEntry = consts
+    while c != null
+        if c.name.eq(name)
+            if file.len > 0 and c.def_file.eq(file)
+                return c
+            if first == null
+                first = c
+            if c.is_pub and public == null
+                public = c
+        c = c.next
+    if public != null then public else first
 
 # Resolve a PENDING integer const in place against `consts`: 1 and DONE if
 # it folds, 0 and BAD otherwise (including a cycle back to itself).
@@ -365,7 +398,10 @@ pub fn const_resolve(consts: *ConstEntry, c: *ConstEntry) -> bool
         Active | Bad => return false
         Pending => c.fold_state = ConstFold.Active
     if c.value_expr != null
-        match const_fold_int(consts, c.value_expr, 1)
+        let outer: StrView = const_scope_enter(c.def_file)
+        let folded: Option<i64> = const_fold_int(consts, c.value_expr, 1)
+        const_scope_leave(outer)
+        match folded
             Some(v) =>
                 c.value = const_wrap_to_type(c.const_type, v)
                 c.fold_state = ConstFold.Done
@@ -374,25 +410,21 @@ pub fn const_resolve(consts: *ConstEntry, c: *ConstEntry) -> bool
     c.fold_state = ConstFold.Bad
     false
 
-# The value of the integer const `name` in `consts` (first occurrence wins).
+# The value of the integer const `name` in `consts` (const_in_scope).
 # With resolve == 0 (parse time) only an
 # already-folded const counts; with resolve == 1 (emit time, every module
 # merged) a PENDING one is resolved first.  None when the name is no
 # folded integer const.
 fn const_fold_ident(consts: *ConstEntry, name_sv: StrView, resolve: i32) -> Option<i64>
-    var c: *ConstEntry = consts
-    while c != null
-        if const_name_eq(c, name_sv)
-            if c.fold_state == ConstFold.Pending and resolve == 1
-                const_resolve(consts, c)
-            if c.fold_state != ConstFold.Done
-                return None
-            # A float/struct const's `value` is not its value.
-            if not is_int_const_type(c.const_type)
-                return None
-            return Some(c.value)
-        c = c.next
-    None
+    let c: *ConstEntry = const_in_scope(consts, name_sv)
+    if c == null
+        return None
+    if c.fold_state == ConstFold.Pending and resolve == 1
+        const_resolve(consts, c)
+    # A float/struct const's `value` is not its value.
+    if c.fold_state != ConstFold.Done or not is_int_const_type(c.const_type)
+        return None
+    Some(c.value)
 
 # The value of a constant integer expression: int / char / bool literals,
 # unary - ~ !, `as` casts to an integer type (the value is kept; the const's
@@ -572,14 +604,8 @@ fn const_expr_is_u64(consts: *ConstEntry, e: *Expr) -> bool
                 return true
             return false
         ExprKind.Ident =>
-            var c: *ConstEntry = consts
-            while c != null
-                if const_name_eq(c, e.ident)
-                    if c.const_type == TypeKind.U64
-                        return true
-                    return false
-                c = c.next
-            return false
+            let c: *ConstEntry = const_in_scope(consts, e.ident)
+            return c != null and c.const_type == TypeKind.U64
         ExprKind.Unary =>
             return const_expr_is_u64(consts, e.operand)
         _ => pass

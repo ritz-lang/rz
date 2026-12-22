@@ -89,7 +89,7 @@ fn global_init_fold(s: *EmitterState, e: *Expr, out: *GlobalInit)
     # constant: both stay BAD.
     match e.kind
         ExprKind.Ident =>
-            let ce: *ConstEntry = find_const_entry(s, e.ident)
+            let ce: *ConstEntry = const_in_scope(s.sym.module.constants, e.ident)
             if ce != null and ce.fold_state == ConstFold.Done and is_int_const_type(ce.const_type)
                 out.kind = GlobalInitKind.Int
                 out.int_val = ce.value
@@ -348,12 +348,7 @@ fn const_unknown_name(consts: *ConstEntry, e: *Expr) -> Option<StrView>
         return None
     match e.kind
         ExprKind.Ident =>
-            var c: *ConstEntry = consts
-            while c != null
-                if c.name.eq(e.ident)
-                    return None
-                c = c.next
-            return Some(e.ident)
+            return if const_in_scope(consts, e.ident) == null then Some(e.ident) else None
         ExprKind.Unary =>
             return const_unknown_name(consts, e.operand)
         ExprKind.Cast =>
@@ -409,7 +404,9 @@ pub fn resolve_const_values(s: *EmitterState)
         if c.fold_state == ConstFold.Pending
             const_resolve(s.sym.module.constants, c)
         if c.fold_state == ConstFold.Bad
+            let outer: StrView = const_scope_enter(c.def_file)
             const_fold_error(s, c)
+            const_scope_leave(outer)
         else if const_float_slot(c) != TypeKind.Void and c.value_expr != null
             if const_float_value(s.sym.module.constants, c).is_none()
                 const_float_fold_error(s, c)
@@ -587,6 +584,7 @@ pub fn emit_global_vars(s: *EmitterState)
         if g.array_shape != null and g.init_expr != null
             # a global N-D initializer is not lowered (a local one is).
             emit_nd_error_sv(s, g.line, g.col, "an initializer on a multi-dimensional array is not supported in ritz1")
+        let outer: StrView = const_scope_enter(decl_diag_file(g.src_file))
         var gi: GlobalInit
         global_init_check(s, g, @gi)
         # defined only here, so no ODR merge (weak_odr left the
@@ -598,6 +596,7 @@ pub fn emit_global_vars(s: *EmitterState)
         format_into(s, "@{name_ir.as_view()} = global ")
         emit_global_llvm_type(s, g)
         emit_global_init(s, g, @gi)
+        const_scope_leave(outer)
         format_into(s, "\n")
         g = g.next
     format_into(s, "\n")
@@ -614,16 +613,10 @@ pub fn emit_global_vars(s: *EmitterState)
 #
 # to an immutable LLVM global constant:
 #
-#   @.const.PAIRS.0.a = private constant [2 x i8] c"x\00"
-#   @.const.PAIRS.0.b = private constant [2 x i8] c"y\00"
-#   @.const.PAIRS.1.a = private constant [2 x i8] c"m\00"
-#   @.const.PAIRS.1.b = private constant [2 x i8] c"n\00"
 #   @PAIRS = internal constant [2 x %Pair] [ ... ]
 #
-# Each field of a StructLit element is lowered by emit_const_field_value:
-# integer / bool, pointer (null or a string), float and nested struct fields,
-# unit enum variants and arrays of any of those, of any
-# rank (LARB R75); any other field is a located error.  Integer consts
+# Each element is lowered by emit_const_value, its strings in the string
+# pool; one that is no constant is a located error.  Integer consts
 # still take the old fast path via find_const and need no LLVM global.
 
 # Find a FieldInit in a struct literal's FieldInit list by field name.
@@ -637,41 +630,6 @@ fn find_field_init(fields: *FieldInit, name_sv: StrView) -> *FieldInit
             return fi
         fi = fi.next
     return null
-
-# Emit a backing `@.const.NAME.ELEM.FIELD` string global for StrView fields
-# inside a const struct-array element.
-fn emit_const_array_string(s: *EmitterState, c: *ConstEntry, elem_idx: i32, fi: *FieldInit)
-    let name_ir: String = ir_name(const_symbol(s, c))
-    let field_ir: String = ir_name(fi.name)
-    let strlen: i32 = fi.value.string_val.len as i32
-    format_into(s, "@.const.{name_ir.as_view()}.{elem_idx}.{field_ir.as_view()} = private constant [{strlen + 1} x i8] c\"")
-    for j in 0..strlen
-        emit_string_byte(s, *(fi.value.string_val.ptr + j))
-    format_into(s, "\\00\"\n")
-
-# the backing `@.const.NAME.ELEM` bytes of a `"..."` element of
-# a `const NAME: [N]StrView`.  string_len counts bytes, so a non-ASCII
-# element is sized as ritz0 sizes it.
-fn emit_const_array_elem_string(s: *EmitterState, c: *ConstEntry, elem_idx: i32, lit: *Expr)
-    let name_ir: String = ir_name(const_symbol(s, c))
-    format_into(s, "@.const.{name_ir.as_view()}.{elem_idx} = private constant [{lit.string_val.len + 1} x i8] c\"")
-    for j in 0..(lit.string_val.len as i32)
-        emit_string_byte(s, *(lit.string_val.ptr + j))
-    format_into(s, "\\00\"\n")
-
-# Emit one struct-literal element inside the top-level array constant.
-fn emit_const_struct_literal(s: *EmitterState, c: *ConstEntry, elem_idx: i32, st: *StructDef, elem: *Expr)
-    let ty_ir: String = ir_name(c.array_elem_type_name)
-    format_into(s, "%{ty_ir.as_view()} ")
-    # The element's own site, so a missing field reads `const 'A' element 0`
-    # and is located at the element (LARB R60).
-    var at: ConstFieldPath
-    at.fi = null
-    at.up = null
-    at.idx = 0
-    at.at = elem
-    at.root = true
-    emit_const_struct_body(s, c, elem_idx, st, elem.args as *FieldInit, @at)
 
 # A field's place inside a const struct element: its FieldInit and the
 # enclosing struct literal's field (null at the element's top level), so an
@@ -688,10 +646,54 @@ struct ConstFieldPath
     at: *Expr
     root: bool
 
-# LARB R60: how deep a const's value is being inlined into another's
-# (`const D: In = C`).  A chain that returns to itself is a circular
-# definition, reported rather than recursed forever.
+# How deep a const's value is being inlined into another's (`const D: In = C`).
+# A chain that returns to itself is a circular definition, reported at
+# MAX_CONST_INLINE_DEPTH rather than recursed forever.
 var g_const_inline_depth: i32 = 0
+const MAX_CONST_INLINE_DEPTH: i32 = 64
+
+# The struct, enum or array const `v` names, whose value is its initialiser;
+# null when `v` is not such a name.
+fn named_data_const(s: *EmitterState, v: *Expr) -> *ConstEntry
+    if v.kind != ExprKind.Ident
+        return null
+    let src: *ConstEntry = const_in_scope(s.sym.module.constants, v.ident)
+    if src == null or src.value_expr == null
+        return null
+    if src.const_type == TypeKind.Struct or src.const_type == TypeKind.Array then src else null
+
+# Start writing const `src`'s value in place of its name: names in it read as
+# its own file sees them until const_inline_leave is given the scope this
+# returns.  None, reported, for a circular definition.
+fn const_inline_enter(s: *EmitterState, c: *ConstEntry, elem_idx: i32, src: *ConstEntry,
+                      path: *ConstFieldPath) -> Option<StrView>
+    if g_const_inline_depth > MAX_CONST_INLINE_DEPTH
+        const_field_error(s, c, elem_idx, path, "value is not a constant expression (circular definition)")
+        return None
+    g_const_inline_depth += 1
+    Some(const_scope_enter(src.def_file))
+
+fn const_inline_leave(outer: StrView)
+    g_const_inline_depth -= 1
+    const_scope_leave(outer)
+
+# "names const `C`, which is not a `": the caller writes the slot's type.
+fn const_wrong_type_head(s: *EmitterState, c: *ConstEntry, elem_idx: i32, src: *ConstEntry,
+                         path: *ConstFieldPath)
+    const_field_error_head(s, c, elem_idx, path)
+    eprint("names const `{src.name}`, which is not a `")
+
+# Is `written`, a struct literal's name, struct `name` or an alias of it?
+fn names_struct(s: *EmitterState, written: StrView, name: StrView) -> bool
+    if written.eq(name)
+        return true
+    let alias: *AliasEntry = type_alias_find(s.sym.mono.pctx, written)
+    alias != null and alias.kind == TypeKind.Struct and alias.type_name.eq(name)
+
+# Is struct `name` laid out `{ ptr, i64 }`, what a `"..."` lowers to?
+fn takes_string_literal(s: *EmitterState, name: StrView) -> bool
+    let st: *StructDef = find_struct(s, name)
+    st != null and view_layout_ok(st)
 
 # `{ <field>, ... }` of a struct literal whose fields are `fields`.  Walks the
 # struct definition in field order (canonical) and emits each field's value
@@ -793,37 +795,25 @@ fn emit_const_field_value(s: *EmitterState, c: *ConstEntry, elem_idx: i32, field
 # operand is still written, typed, so the line stays well-formed.
 fn emit_const_value(s: *EmitterState, c: *ConstEntry, elem_idx: i32, field: *StructField, v: *Expr, path: *ConstFieldPath)
     let ft: TypeKind = field.field_type
-    # LARB R60: a const is a constant initialiser.  A struct, enum or array
-    # const is read-only data (R48); its value is its own initialiser, inlined
-    # here as ritz0's _const_init does (`const D: In = C`, `var g: In = C`).
-    # A struct or enum slot takes a const of its own type; an array slot a
-    # const array of it.
-    if v.kind == ExprKind.Ident and (ft == TypeKind.Struct or ft == TypeKind.Array)
-        let src: *ConstEntry = find_const_entry(s, v.ident)
-        if src != null and src.const_type == ft and src.value_expr != null
-            if ft == TypeKind.Struct and not src.type_name.eq(field.field_type_name)
+    if ft == TypeKind.Struct
+        let src: *ConstEntry = named_data_const(s, v)
+        if src != null
+            if src.const_type != TypeKind.Struct or not src.type_name.eq(field.field_type_name)
                 format_into(s, "zeroinitializer")
-                const_field_error_head(s, c, elem_idx, path)
-                eprints("names const `")
-                eprint_bytes(v.ident)
-                eprints("`, which is not a `")
-                eprint_bytes(field.field_type_name)
-                eprints("`\n")
+                const_wrong_type_head(s, c, elem_idx, src, path)
+                eprint("{field.field_type_name}`\n")
                 return
-            if g_const_inline_depth > 64
-                format_into(s, "zeroinitializer")
-                const_field_error(s, c, elem_idx, path, "value is not a constant expression (circular definition)")
-                return
-            g_const_inline_depth += 1
-            emit_const_value(s, c, elem_idx, field, src.value_expr, path)
-            g_const_inline_depth -= 1
+            match const_inline_enter(s, c, elem_idx, src, path)
+                Some(outer) =>
+                    emit_const_value(s, c, elem_idx, field, src.value_expr, path)
+                    const_inline_leave(outer)
+                None => format_into(s, "zeroinitializer")
             return
-    if ft == TypeKind.Struct and v.kind == ExprKind.StringLit
-        # Treat target struct as StrView-shaped: { ptr, i64 len }.
-        format_into(s, "{ ptr ")
-        emit_const_string_ref(s, c, elem_idx, v, path)
-        format_into(s, ", i64 {v.string_val.len} }")
-        return
+        if v.kind == ExprKind.StringLit and takes_string_literal(s, field.field_type_name)
+            format_into(s, "{{ ptr ")
+            emit_cstring_const(s, v.string_val)
+            format_into(s, ", i64 {v.string_val.len} }")
+            return
     # an integer field is folded, as primitive
     # elements.  A raw `int_val` is 0 for `-5`, `K`, `A * 4 - 1`...
     if is_int_const_type(ft)
@@ -847,10 +837,12 @@ fn emit_const_value(s: *EmitterState, c: *ConstEntry, elem_idx: i32, field: *Str
         if st != null
             if v.kind != ExprKind.StructLit
                 format_into(s, "zeroinitializer")
-                const_field_error(s, c, elem_idx, path, "is not a struct literal")
+                let table_field: bool = elem_idx >= 0 and not path.root
+                let why: StrView = if table_field then "is not a struct literal" else global_non_constant_why()
+                const_field_error(s, c, elem_idx, path, why)
                 return
             # LARB R60: a struct literal names the declared type.
-            if v.ident.len > 0 and not v.ident.eq(field.field_type_name)
+            if v.ident.len > 0 and not names_struct(s, v.ident, field.field_type_name)
                 format_into(s, "zeroinitializer")
                 const_field_error_head(s, c, elem_idx, path)
                 eprints("is a `")
@@ -954,6 +946,20 @@ fn emit_const_array_field(s: *EmitterState, c: *ConstEntry, elem_idx: i32, field
 # an array literal of `n` elements, each the next dimension's literal or,
 # at the last one, a leaf `el`; or the fill `[v; N]` (LARB R60).
 fn emit_const_array_dim(s: *EmitterState, c: *ConstEntry, elem_idx: i32, sh: *ArrayShape, d: i32, n: i32, el: *StructField, v: *Expr, path: *ConstFieldPath)
+    let src: *ConstEntry = named_data_const(s, v)
+    if src != null
+        if not const_array_fits(src, sh, d, n, el)
+            format_into(s, "zeroinitializer")
+            const_wrong_type_head(s, c, elem_idx, src, path)
+            eprint_array_type(sh, d, n, el)
+            eprints("`\n")
+            return
+        match const_inline_enter(s, c, elem_idx, src, path)
+            Some(outer) =>
+                emit_const_array_dim(s, c, elem_idx, sh, d, n, el, src.value_expr, path)
+                const_inline_leave(outer)
+            None => format_into(s, "zeroinitializer")
+        return
     var count: i32 = 0
     var fill: *Expr = null
     match v.kind
@@ -985,10 +991,7 @@ fn emit_const_array_dim(s: *EmitterState, c: *ConstEntry, elem_idx: i32, sh: *Ar
                     eprints(global_non_constant_why())
                     eprints("\n")
                     return
-            eprint_char('[')
-            eprint_i64(n as i64)
-            eprint_char(']')
-            eprint_array_leaf_type(el)
+            eprint_array_type(sh, d, n, el)
             eprints("`\n")
         else
             eprints("is not an array literal of ")
@@ -1024,6 +1027,26 @@ fn emit_const_array_dim(s: *EmitterState, c: *ConstEntry, elem_idx: i32, sh: *Ar
             e = e.next
     format_into(s, "]")
 
+# Is const array `src` an `[n]el`, dimension `d` of `sh` (null: the only one)?
+# A const array has one dimension.
+fn const_array_fits(src: *ConstEntry, sh: *ArrayShape, d: i32, n: i32, el: *StructField) -> bool
+    if src.const_type != TypeKind.Array or src.array_size != n or src.array_elem_type != el.field_type
+        return false
+    if sh != null and d + 1 < sh.rank
+        return false
+    match el.field_type
+        TypeKind.Struct => src.array_elem_type_name.eq(el.field_type_name)
+        TypeKind.Ptr => src.array_elem_pointee == el.ptr_pointee
+        _ => true
+
+# The Ritz spelling of dimensions `d` on of an array, `[n][M]i32`.
+fn eprint_array_type(sh: *ArrayShape, d: i32, n: i32, el: *StructField)
+    eprint("[{n}]")
+    if sh != null
+        for inner in (d + 1)..sh.rank
+            eprint("[{sh.dims[inner]}]")
+    eprint_array_leaf_type(el)
+
 # The Ritz spelling of an array's leaf element (`i32`, `*u8`, `P`) for an
 # error naming its type (LARB R60).
 fn eprint_array_leaf_type(el: *StructField)
@@ -1038,22 +1061,6 @@ fn eprint_array_leaf_type(el: *StructField)
         return
     eprints(ty_name(el.field_type))
 
-# A string literal's bytes as a constant `ptr` operand.  A `"..."` directly in
-# an element has its own `@.const.NAME.ELEM.FIELD` (emitted up front by
-# emit_const_array_entry); one in a nested literal, and any `c"..."`, comes
-# from the string pool.
-fn emit_const_string_ref(s: *EmitterState, c: *ConstEntry, elem_idx: i32, v: *Expr, path: *ConstFieldPath)
-    # A const struct-table element's direct `"..."` field has its own backing
-    # global.  A global's initialiser, and a whole struct const's value, use
-    # the string pool (LARB R60): the pool is emitted after every global, so a
-    # global may name an entry before its definition.
-    if not c.is_global and elem_idx >= 0 and path != null and path.up == null and path.fi != null and v.kind == ExprKind.StringLit
-        let name_ir: String = ir_name(const_symbol(s, c))
-        let field_ir: String = ir_name(path.fi.name)
-        format_into(s, "@.const.{name_ir.as_view()}.{elem_idx}.{field_ir.as_view()}")
-        return
-    emit_cstring_const(s, v.string_val)
-
 # a pointer field's value -- `null`, or a string in a `*u8`.
 fn emit_const_ptr_field(s: *EmitterState, c: *ConstEntry, elem_idx: i32, field: *StructField, v: *Expr, path: *ConstFieldPath)
     if v.kind == ExprKind.NilLit
@@ -1061,7 +1068,7 @@ fn emit_const_ptr_field(s: *EmitterState, c: *ConstEntry, elem_idx: i32, field: 
         return
     let byte_ptr: bool = field.field_type == TypeKind.Ptr and ty_int_bits(field.ptr_pointee) == 8
     if byte_ptr and (v.kind == ExprKind.StringLit or v.kind == ExprKind.CstringLit)
-        emit_const_string_ref(s, c, elem_idx, v, path)
+        emit_cstring_const(s, v.string_val)
         return
     format_into(s, "null")
     const_field_error(s, c, elem_idx, path, "is not a constant pointer (null or a string literal)")
@@ -1404,24 +1411,36 @@ fn emit_const_ptr_array(s: *EmitterState, c: *ConstEntry)
         pi = pi + 1
     format_into(s, "]\n")
 
-# `const D: [N]StrView = ["s"; N]` as
-# `@D = internal constant [N x %StrView]` of N `{ ptr, len }` views over one
-# backing string `@.const.D.0`, as ritz0's is_strview_array fill.  It used
-# to emit no global, so `D[i].len` was an unlocated "unhandled EXPR_MEMBER".
-fn emit_const_strview_fill(s: *EmitterState, c: *ConstEntry)
-    if was_global_emitted(s, const_symbol(s, c))
+# The const table of structs (a StrView is one) `c`, as
+# `@NAME = internal constant [N x %S] [%S { ... }, ...]`.
+fn emit_const_struct_table(s: *EmitterState, c: *ConstEntry)
+    if was_global_emitted(s, const_symbol(s, c)) or find_struct(s, c.array_elem_type_name) == null
         return
     mark_global_emitted(s, const_symbol(s, c))
-    let lit: *Expr = c.value_expr.left
-    emit_const_array_elem_string(s, c, 0, lit)
     let name_ir: String = ir_name(const_symbol(s, c))
-    format_into(s, "@{name_ir.as_view()} = internal constant [{c.array_size} x %StrView] [")
-    var i: i32 = 0
-    while i < c.array_size
+    let elem_ir: String = ir_name(c.array_elem_type_name)
+    let el: StructField = StructField { field_type: TypeKind.Struct, field_type_name: c.array_elem_type_name }
+    format_into(s, "@{name_ir.as_view()} = internal constant [{c.array_size} x %{elem_ir.as_view()}] [")
+    let is_fill: bool = c.value_expr.kind == ExprKind.ArrayFill
+    var elem: *Expr = if is_fill then c.value_expr.left else c.value_expr.args
+    let errors_before: i32 = s.diag.error_count
+    for i in 0..c.array_size
+        if elem == null
+            break
         if i > 0
             format_into(s, ", ")
-        format_into(s, "%StrView {{ ptr @.const.{name_ir.as_view()}.0, i64 {lit.string_val.len} }}")
-        i += 1
+        var at: ConstFieldPath
+        at.fi = null
+        at.up = null
+        at.idx = 0
+        at.at = elem
+        at.root = true
+        format_into(s, "%{elem_ir.as_view()} ")
+        emit_const_value(s, c, i, @el, elem, @at)
+        if not is_fill
+            elem = elem.next
+        else if s.diag.error_count > errors_before
+            break   # one report for the value every element repeats
     format_into(s, "]\n")
 
 # LARB R60 / R75: a const array whose elements are not plain integers, a
@@ -1494,7 +1513,7 @@ fn emit_const_array_entry(s: *EmitterState, c: *ConstEntry)
         else if c.array_elem_type != TypeKind.Struct
             emit_const_array_fill_entry(s, c)
         else if const_strview_fill(c)
-            emit_const_strview_fill(s, c)   # `["s"; N]`
+            emit_const_struct_table(s, c)
         else if const_struct_fill_refused(c)
             const_struct_fill_error(s, c)
         return
@@ -1542,60 +1561,7 @@ fn emit_const_array_entry(s: *EmitterState, c: *ConstEntry)
             pe = pe.next
         format_into(s, "]\n")
         return
-    if c.value_expr == null
-        return
-    if c.value_expr.kind != ExprKind.ArrayLit
-        return
-    # Dedup across imports (same const may be reached from multiple paths)
-    if was_global_emitted(s, const_symbol(s, c))
-        return
-    mark_global_emitted(s, const_symbol(s, c))
-    # Need the struct def to emit fields in canonical order.
-    let st: *StructDef = find_struct(s, c.array_elem_type_name)
-    if st == null
-        return
-
-    # Pass 1: emit the backing string globals referenced by StrView fields.
-    var elem: *Expr = c.value_expr.args
-    var elem_idx: i32 = 0
-    while elem != null
-        match elem.kind
-            ExprKind.StructLit =>
-                var fi: *FieldInit = elem.args as *FieldInit
-                while fi != null
-                    if fi.value != null and fi.value.kind == ExprKind.StringLit
-                        emit_const_array_string(s, c, elem_idx, fi)
-                    fi = fi.next
-            ExprKind.StringLit =>
-                emit_const_array_elem_string(s, c, elem_idx, elem)
-            _ => pass
-        elem_idx = elem_idx + 1
-        elem = elem.next
-
-    # Pass 2: emit the top-level [N x %Struct] constant.
-    let name_ir: String = ir_name(const_symbol(s, c))
-    let elem_ir: String = ir_name(c.array_elem_type_name)
-    format_into(s, "@{name_ir.as_view()} = internal constant [{c.array_size} x %{elem_ir.as_view()}] [")
-
-    elem = c.value_expr.args
-    elem_idx = 0
-    while elem != null
-        if elem_idx > 0
-            format_into(s, ", ")
-        match elem.kind
-            ExprKind.StructLit =>
-                emit_const_struct_literal(s, c, elem_idx, st, elem)
-            ExprKind.StringLit =>
-                # a `[N]StrView` element `"..."` is `{ ptr, len }`
-                # over its backing bytes; it was a zeroinitializer, an empty view.
-                format_into(s, "%{elem_ir.as_view()} {{ ptr @.const.{name_ir.as_view()}.{elem_idx}, i64 {elem.string_val.len} }}")
-            _ =>
-                # Unexpected non-struct element in a struct-array; emit zero.
-                format_into(s, "%{elem_ir.as_view()} zeroinitializer")
-        elem_idx = elem_idx + 1
-        elem = elem.next
-
-    format_into(s, "]\n")
+    emit_const_struct_table(s, c)
 
 # =============================================================================
 # Scalar struct consts (`const FOO: StrView = "..."`)
@@ -1674,6 +1640,7 @@ fn emit_const_struct_entry(s: *EmitterState, c: *ConstEntry)
 pub fn emit_const_arrays(s: *EmitterState)
     var c: *ConstEntry = s.sym.module.constants
     while c != null
+        let outer: StrView = const_scope_enter(c.def_file)
         # LARB R60: a const of a type with Drop is never dropped; refuse it
         # rather than lower data nothing will release.
         if not const_drop_refused(s, c)
@@ -1682,6 +1649,7 @@ pub fn emit_const_arrays(s: *EmitterState)
             # = "..."`).  Distinct from the array path: const_type is
             # TypeKind.Struct here, not TypeKind.Array.
             emit_const_struct_entry(s, c)
+        const_scope_leave(outer)
         c = c.next
     format_into(s, "\n")
 
