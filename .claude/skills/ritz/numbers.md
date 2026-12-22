@@ -128,6 +128,8 @@ loop                            # until a `break`
   element, and a write to the collection in the body is seen. Don't `push` to
   a `Vec` while you hold a reference into it; the borrow check refuses the
   cases it can see (`ownership.md`).
+- A range's bounds are evaluated once, before the first pass (§6.3): a body
+  that grows or shrinks what `0..v.len()` read needs a `while`.
 - A range variable has its bounds' type: `for i in 0..n` with `n: i32` is an
   `i32`.
 - No iterator adaptors exist. A type that yields items has a `next(self:
