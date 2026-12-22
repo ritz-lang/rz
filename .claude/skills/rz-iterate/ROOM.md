@@ -136,7 +136,15 @@ or subagent finishes. Wait in the foreground in slices under 10 minutes; a
 background wait silent for 600s ends the turn. Polling a gate is a
 legitimate wait.
 
-**Writing under `.claude/` asks a human** for the `Write` tool and any `rm`, and nobody answers, so you stall. Create a file by `Write`-ing it to /tmp and `cp`-ing it in; change files with `Edit` or `sed -i`; delete by `mv` to /tmp. A command that writes under `.claude/` and contains `rm` anywhere (heredocs too) still asks. /tmp needs no approval, except one call that runs `rm -rf`, starts jobs with `&` in a loop and `kill`s them (#4215): put the commands in `bash /tmp/<name>.sh`, or the `rm -rf` in its own call.
+**`/tmp` is shared with every room on the host.** Put every log, image,
+script and other ad-hoc output under `$TMPDIR` (your room's own; `mktemp -d`
+uses it) or in a name that carries your room id: `/tmp/r<id>-*`. Never write
+to another room's paths, and before you run a copy of its script, change the
+output names in it: a rerun under the old names overwrites that room's
+results. A repo script takes its output dir from the environment or
+`mktemp -d`, never a fixed `/tmp` name.
+
+**Writing under `.claude/` asks a human** for the `Write` tool and any `rm`, and nobody answers, so you stall. Create a file by `Write`-ing it to /tmp and `cp`-ing it in; change files with `Edit` or `sed -i`; delete by `mv` to /tmp. A command that writes under `.claude/` and contains `rm` anywhere (heredocs too) still asks. /tmp needs no approval, except one call that runs `rm -rf`, starts jobs with `&` in a loop and `kill`s them (#4215): put the commands in `bash /tmp/r<id>-<name>.sh`, or the `rm -rf` in its own call.
 
 **An MCP call rejected (401, expired or invalid token)? Restart yourself.**
 Don't retry: your token is read once, at startup.

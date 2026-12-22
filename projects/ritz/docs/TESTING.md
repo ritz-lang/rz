@@ -50,7 +50,8 @@ both of them, and a glob cleanup deletes the other gate's files.
 the regression scripts or the Makefile (AGAST #3178), and in the hand-run
 scripts listed in its `SHARED_HOST_SHELL` (bench/run.sh, the ritz1
 Makefile and others), since rooms sharing a host collide there just the
-same (AGAST #3183).
+same (AGAST #3183). It also fails on a fixed `/tmp/<name>` in any
+`projects/*/tools/*.sh`, except the guest paths in its `GUEST_TMP_NAMES`.
 
 A test binary run by hand takes `-j N` to run up to N of its tests at once.
 Each child gets its own output capture, and results are reported in table

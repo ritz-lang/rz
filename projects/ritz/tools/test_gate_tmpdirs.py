@@ -251,6 +251,64 @@ def test_shared_host_script_scratch_is_mktemp_removed_by_its_own_trap():
     )
 
 
+# --- package tool scripts: no fixed host /tmp name ----------------------------
+#
+# Rooms on one host share its /tmp and run the same boot scripts, so a fixed
+# output name there lets one room overwrite another's results.  A boot script
+# also names files in the /tmp of the guest it boots, where a fixed name is
+# private to that boot: GUEST_TMP_NAMES lists those, per script.
+
+GUEST_TMP_NAMES = {
+    "projects/indium/tools/devbox_smoke.sh": {
+        "devbox", "hello", "hello.ll", "hello.o", "pkg", "pkg.ll", "pkg.o"},
+    "projects/indium/tools/test_desktop_storage_boot.sh": {"big", "chunk"},
+    "projects/indium/tools/test_linux_boot.sh": {"excl"},
+    "projects/prism/tools/venus_linux_smoke.sh": {".X11-unix"},
+    "projects/richtext/tools/test_richtext_boot.sh": {"note.md"},
+}
+
+# The first component below a literal /tmp: `/tmp/<name>`.
+TMP_NAME = re.compile(r"(?<![\w$}./-])/tmp/([^\s\"'`/;|&<>(),\\]+)")
+
+
+def tmp_names(text: str):
+    """The names `text`'s code (not its comments) puts directly under /tmp."""
+    return {name for line in text.splitlines() for name in TMP_NAME.findall(_code(line))}
+
+
+@pytest.mark.unit
+def test_tmp_name_detector():
+    def check(src, names):
+        assert tmp_names(src) == names, src
+
+    assert_rows(check, [(src, (src, names)) for src, names in [
+        ('LOG="/tmp/bk-boot.log"', {"bk-boot.log"}),
+        ("qemu -serial file:/tmp/bk-$i.log", {"bk-$i.log"}),
+        ("run 2>&1 | tee /tmp/bk/out", {"bk"}),
+        ("x=$(mktemp -d /tmp/foo.XXXXXX)", {"foo.XXXXXX"}),
+        ('W=$(mktemp -d "${TMPDIR:-/tmp}/x.XXXXXX")', set()),
+        ('mkdir -p "$TREE/tmp/l8hello"', set()),
+        ('echo "PASS: /tmp and /var"', set()),
+        ("# e.g. OUT=/tmp/x.log", set()),
+    ]])
+
+
+@pytest.mark.unit
+def test_package_tool_scripts_name_no_fixed_host_tmp():
+    scripts = sorted(REPO.glob("projects/*/tools/*.sh"))
+    assert len(scripts) > 50, "the tools glob has rotted"
+    found = {
+        str(f.relative_to(REPO)): names
+        for f in scripts
+        if (names := tmp_names(f.read_text()))
+    }
+    assert found == GUEST_TMP_NAMES, (
+        "rooms share the host's /tmp: write under `mktemp -d` or an output dir "
+        "from the environment. GUEST_TMP_NAMES is only for paths inside a "
+        "booted guest"
+    )
+
+
 # --- example programs: no fixed /tmp file name -----------------
 #
 # The gate runs every example binary in regression Stages 1, 3 and 4, and two

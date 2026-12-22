@@ -793,6 +793,21 @@ def test_briefing_template_is_at_most_150_words_and_points_at_room_md():
     assert "### Messages" in text
 
 
+@pytest.mark.unit
+def test_rooms_are_told_to_keep_tmp_output_room_unique():
+    """Room units share the host's /tmp (PrivateTmp=false), so the rule book
+    and the briefing both say how to name what a room writes there."""
+    para = " ".join(_briefing_paragraph("**`/tmp` is shared", ROOM).split())
+    assert "$TMPDIR" in para and "mktemp -d" in para
+    assert "/tmp/r<id>-" in para
+    assert "another room's" in para
+    assert "from the environment" in para
+    briefing = _briefing_paragraph("Rules: read .claude/skills/rz-iterate/ROOM.md", SPAWN)
+    assert "/tmp" in briefing and "$TMPDIR" in briefing and "/tmp/r<id>-" in briefing
+    # ROOM.md's own examples follow the rule.
+    assert not re.search(r"/tmp/(?!r<id>-)[\w<]", ROOM.read_text())
+
+
 SPAWN_CMD = REPO / ".claude" / "commands" / "spawn-ritz-room.md"
 
 
