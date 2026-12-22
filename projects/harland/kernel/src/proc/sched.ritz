@@ -83,6 +83,8 @@ import proc.table {
     proc_run_start, proc_run_stop
 }
 import arch.x86_64.simd { simd_reset_slot }
+import proc.idlepoll { IdlePoll, HOST_BUSY_US }
+import arch.x86_64.steal { steal_ns }
 import proc.waitset { waitset_tick, waitset_any_armed, waitset_deadlines }
 import mm.shm { shm_detach_expired, shm_detach_wake_due }
 
@@ -96,10 +98,8 @@ extern fn kstack_set_current(top: u64)
 # runnable one gets the CPU.
 pub const SCHED_HZ: u64 = 100
 
-# How long an idle CPU looks for work before it halts. Each look runs
-# with IF=0; between looks interrupts are open, so a device interrupt aimed
-# at this CPU is taken within one look, not held for the whole poll.
-const IDLE_POLL_US: u64 = 500
+# Each CPU's idle poll (proc/idlepoll.ritz), its own to read and write.
+var sched_idle_poll: [64]IdlePoll
 
 # isr_stubs.s's InterruptFrame: 15 GPRs (r15 first), vector, error code,
 # RIP, CS, RFLAGS, RSP, SS.
@@ -218,7 +218,7 @@ fn sched_switch_to(next: i32)
 
 # The idle context's loop: the CPU-level sleep of SMP_USER.md §4. IF=0
 # but for the hlt and the windows between the poll's looks. The re-check
-# repeats for IDLE_POLL_US; one look of it is the handshake
+# repeats for the CPU's idle poll window; one look of it is the handshake
 # test/test_smp_proto.ritz models. Entered by
 # the first switch onto the idle context; never returns.
 fn sched_idle_main()
@@ -235,7 +235,7 @@ fn sched_idle_main()
             shm_detach_expired()
         # idle.announce: a locked xchg of this CPU's idle flag to 1.
         cpu_idle_begin()
-        # idle.recheck, repeated until IDLE_POLL_US. A waker's CAS before a
+        # idle.recheck, repeated for the poll window. A waker's CAS before a
         # look is seen here; one after it reads the flag and kicks. The
         # kick stays pending (IF=0) until the halt below.
         if not idle_take(cpu)
@@ -243,12 +243,18 @@ fn sched_idle_main()
             # ends the hlt at once.
             cpu_idle_sleep()
 
+# How long CPU `cpu`, this one, looks for work before it halts.
+fn idle_window_us(cpu: i32) -> u64
+    sched_idle_poll[cpu].window_us(steal_ns(cpu), rdtsc(), deadline_after_us(HOST_BUSY_US))
+
 # True when this CPU found a process or a mailbox message and took it.
 # The idle flag is already set. A miss leaves it set for the halt.
 fn idle_take(cpu: i32) -> bool
     if idle_ready(cpu)
         return true
-    let until: u64 = deadline_after_us(IDLE_POLL_US)
+    # Each look runs with IF=0; between looks interrupts are open, so a
+    # device interrupt aimed at this CPU is taken within one look.
+    let until: u64 = deadline_after_us(idle_window_us(cpu))
     while not deadline_passed(until)
         # A kick or a device interrupt taken here has made its work visible
         # by the next look, which runs with IF=0 again. The last look's miss

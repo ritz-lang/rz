@@ -140,9 +140,29 @@ in its .bss and its hold mapping) goes a page table at a time, and svcd's copy
 of the binary is stored unhashed.
 
 Measured under KVM (`tools/test_netd_swap_live_boot.sh`, three swaps
-under a 1 GiB stream): blackouts of 9.5-10.5 ms. Writing A's state takes
-about 0.1 ms; B's DeviceAssign (mapping about 4,100 DMA pages in B and
-unmapping them from A) about 7 ms, and the rest of the adoption 2 ms.
+under a 1 GiB stream): blackouts of 3.4-4.2 ms with host CPUs to spare.
+Writing A's state takes about 0.1 ms; B's DeviceAssign (mapping about 4,100
+DMA pages in B and unmapping them from A) about 1.6 ms, and the rest of the
+adoption 2 ms.
+
+On a host with more vCPUs ready than CPUs a blackout is longer, and most of
+that was the guest's own doing. B's syscalls run on CPU 0, so B's CPU goes
+idle about twenty times in an adoption. An idle CPU polls for 500 us before
+it halts, and here it polled on the host CPU that CPU 0 was waiting for: a
+forwarded syscall took about 610 us instead of 20. A CPU the host keeps
+waiting now halts at once (SMP_USER.md section 4). With four vCPUs and four
+busy loops on four host CPUs, itself a loaded host:
+
+| | swaps | median | worst | over 20 ms |
+|---|---|---|---|---|
+| idle CPUs always poll | 18 | 36.4 ms | 77.9 ms | 17 |
+| they halt on a busy host | 25 | 11.3 ms | 50.5 ms | 3 |
+
+What is left is the host stopping a vCPU in the middle of a swap, which no
+guest can prevent. The boot test therefore judges with
+`tools/blackout_judge.py`: the median of the three blackouts is under the
+budget, and a single one over it passes only when CPU 0's steal time during
+that swap covers the excess.
 
 `svc swap netd --binary PATH --freeze-ms 0` is the drill for a missed
 deadline: no Freeze can meet it, so the swap fails and A must serve on.
