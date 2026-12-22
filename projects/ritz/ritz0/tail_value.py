@@ -117,7 +117,7 @@ def value_gap(node, yields_nothing=lambda expr: False) -> Optional[rast.Node]:
         return None
     if isinstance(node, rast.AssignExpr):
         return node
-    if isinstance(node, rast.Ident) and node.name == 'pass':
+    if rast.is_noop_pass(node):
         return node
     return node if yields_nothing(node) else None
 

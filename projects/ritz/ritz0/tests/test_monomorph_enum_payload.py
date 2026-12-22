@@ -113,3 +113,42 @@ def test_generic_enum_payload_registers_after_substitution(tmp_path: Path):
     ir, rc = _compile_and_run(tmp_path, "enum_generic", GENERIC_SRC)
     assert "Box$i64" in ir
     assert rc == 0
+
+
+# `Node<Msg>` is specialised in the first round, and its field is the first to
+# name `Option<Choices<Msg>>`: the field's type and the `let`'s are one type.
+FIELD_SRC = """\
+import ritzlib.option { Option }
+
+struct Choices<M>
+    chosen: M
+
+struct Node<M>
+    id: i64
+    choices: Option<Choices<M>>
+
+struct Msg
+    code: i64
+
+fn node<M>(chosen: M) -> Node<M>
+    Node<M> { id: 1, choices: Some(Choices<M> { chosen: chosen }) }
+
+fn chosen_or<M>(n: Node<M>, other: M) -> M
+    let choices: Option<Choices<M>> = n.choices
+    match choices
+        Some(c) => c.chosen
+        None => other
+
+pub fn main() -> i32
+    let n: Node<Msg> = node<Msg>(Msg { code: 7 })
+    if chosen_or<Msg>(n, Msg { code: 0 }).code != 7
+        return 1
+    return 0
+"""
+
+
+@pytest.mark.integration
+def test_a_struct_field_is_first_to_name_an_enum_instance(tmp_path: Path):
+    ir, rc = _compile_and_run(tmp_path, "field_first", FIELD_SRC)
+    assert "Option$Choices$Msg" not in ir, "one type has two names"
+    assert rc == 0
