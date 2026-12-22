@@ -21,12 +21,14 @@ import ritzlib.termsession { Key }
 import core.buffer { Buffer, pos }
 import core.editor {
     Editor, JournalCheck, LangAsk, MSG_JOURNAL_CHANGED, check_journal, editor_new,
-    editor_open, handle_key, journal_write_now, jump_to, MSG_NO_JUMP,
+    editor_open, handle_clip_key, handle_key, journal_write_now, jump_to, MSG_NO_JUMP,
     MSG_NOT_SAVED, MSG_TOO_LONG, MAX_JUMPS, MAX_PICKER_FILES
 }
 import core.files { FileStore, JournalError, LoadError, PathList, SaveError, path_list_new }
+import core.mappings { map_modes }
 import core.modes { Mode, mode_label }
 import core.picker { PickerKind }
+import core.registers { ClipChord }
 import core.screen { LineSource, SelShape, Size, render, screen_new, view_new }
 import core.utf8 { utf8_encode }
 
@@ -2921,4 +2923,106 @@ fn test_jump_to_another_file_and_back() -> i32
     feed(@&ed, @&d, "<C-o>")
     assert ed.path().eq("a.ritz"), "Ctrl-O returns to the file the jump left"
     assert ed.cursor.line == 1 and ed.cursor.col == 4, "and to the cursor it left"
+    0
+
+# ============================================================================
+# The clipboard's chords
+# ============================================================================
+
+# `text` with `before` fed, then `chord`, the clipboard holding `clip`.
+fn run_chord(text: StrView, clip: StrView, before: StrView, chord: ClipChord) -> Editor
+    var ed = open(text)
+    var d = disk_new()
+    ed.set_clipboard(clip.as_bytes())
+    feed(@&ed, @&d, before)
+    handle_clip_key<Disk>(@&ed, @&d, chord)
+    ed
+
+[[test]]
+fn test_the_copy_chord_yanks_any_selection_into_plus() -> i32
+    let chars = run_chord("one two\nthree\n", "", "ve", ClipChord.Copy)
+    assert chars.clipboard().view().as_strview().eq("one"), "v"
+    assert chars.mode == Mode.Normal, "the selection is left, as y leaves it"
+    let lines = run_chord("one two\nthree\n", "", "V", ClipChord.Copy)
+    assert lines.clipboard().view().as_strview().eq("one two\n"), "V"
+    let block = run_chord("ab\ncd\n", "", "<C-v>j", ClipChord.Copy)
+    assert block.clipboard().view().as_strview().eq("a\nc"), "Ctrl-V"
+    0
+
+[[test]]
+fn test_the_paste_chord_replaces_a_selection() -> i32
+    let ed = run_chord("one two\n", "ONE", "ve", ClipChord.Paste)
+    assert holds(@ed, "ONE two\n"), "the clipboard in the selection's place"
+    0
+
+[[test]]
+fn test_the_paste_chord_types_in_insert_mode() -> i32
+    var ed = run_chord("x\n", "a\nb", "i", ClipChord.Paste)
+    assert holds(@ed, "a\nbx\n"), "line breaks and all"
+    assert ed.mode == Mode.Insert, "still inserting"
+    var d = disk_new()
+    feed(@&ed, @&d, "<esc>u")
+    assert holds(@ed, "x\n"), "one undo step with the session"
+    0
+
+[[test]]
+fn test_a_chord_with_nothing_to_act_on_does_nothing() -> i32
+    let normal = run_chord("one\n", "clip", "", ClipChord.Paste)
+    assert holds(@normal, "one\n") and normal.mode == Mode.Normal, "Normal mode"
+    let insert = run_chord("one\n", "clip", "i", ClipChord.Copy)
+    assert holds(@insert, "one\n") and insert.mode == Mode.Insert, "no selection to copy"
+    assert insert.clipboard().view().as_strview().eq("clip"), "the clipboard is kept"
+    0
+
+[[test]]
+fn test_a_chord_drops_a_command_half_typed() -> i32
+    let named = run_chord("one two\n", "", "ve\"a", ClipChord.Copy)
+    assert named.clipboard().view().as_strview().eq("one"), "a register named, no command yet"
+    let ctrl_r = run_chord("x\n", "clip", "i<C-r>", ClipChord.Paste)
+    assert holds(@ctrl_r, "clipx\n"), "a Ctrl-R waiting for its register"
+    0
+
+[[test]]
+fn test_a_chord_takes_a_waiting_mapping_as_typed() -> i32
+    var ed = open("x\n")
+    var d = disk_new()
+    ed.set_clipboard("clip".as_bytes())
+    ed.map_keys(map_modes("i"), true, "jk <Esc>")
+    feed(@&ed, @&d, "ij")
+    handle_clip_key<Disk>(@&ed, @&d, ClipChord.Paste)
+    assert holds(@ed, "jclipx\n"), "the j typed before it, then the clipboard"
+    0
+
+[[test]]
+fn test_a_chord_ignores_mappings_and_is_recorded() -> i32
+    var ed = open("one\ntwo\n")
+    var d = disk_new()
+    ed.map_keys(map_modes("v"), true, "y d")
+    feed(@&ed, @&d, "qqve")
+    handle_clip_key<Disk>(@&ed, @&d, ClipChord.Copy)
+    assert holds(@ed, "one\ntwo\n"), "the chord copies whatever y is mapped to"
+    ed.unmap_keys(map_modes("v"), "y")
+    feed(@&ed, @&d, "qj0@q")
+    assert ed.clipboard().view().as_strview().eq("two"), "a macro plays it back"
+    0
+
+[[test]]
+fn test_an_unread_clipboard_says_why_wherever_it_is_pasted() -> i32
+    var d = disk_new()
+    var put = open("one\n")
+    put.clipboard_unread("gone quiet")
+    feed(@&put, @&d, "\"*p")
+    assert holds(@put, "one\n") and says(@put, "Clipboard: gone quiet"), "a put"
+    var over = open("one\n")
+    over.clipboard_unread("gone quiet")
+    feed(@&over, @&d, "ve")
+    handle_clip_key<Disk>(@&over, @&d, ClipChord.Paste)
+    assert holds(@over, "one\n") and says(@over, "Clipboard: gone quiet"), "over a selection"
+    var typed = open("one\n")
+    typed.clipboard_unread("gone quiet")
+    feed(@&typed, @&d, "i")
+    handle_clip_key<Disk>(@&typed, @&d, ClipChord.Paste)
+    assert holds(@typed, "one\n") and says(@typed, "Clipboard: gone quiet"), "in Insert mode"
+    feed(@&typed, @&d, "<C-r>a")
+    assert says(@typed, ""), "another register's emptiness is not the clipboard's"
     0

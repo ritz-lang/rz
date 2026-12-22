@@ -62,6 +62,13 @@ file name); with no name the unnamed register is used as before.
 `:reg[isters]` / `:di[splay] [names]` lists them, and Ctrl-R and a name
 types one in Insert mode or on the command line.
 
+`"+` and `"*` are one register, the clipboard. In a window on the Prism
+desktop it is shared with the other programs: Ctrl+Shift+C copies a Visual
+selection into it (`"+y`), and Ctrl+Shift+V pastes it over a selection
+(`"+p`) or at the cursor in Insert mode (Ctrl-R `+`). A paste that cannot
+be read changes nothing and says why. In a terminal it is a register like
+any other.
+
 ## Mappings and the config file
 
 `:map {lhs} {rhs}` maps keys as Vim's does, in Normal, Visual and
@@ -229,6 +236,7 @@ the monorepo's `ritz1`, else the one on `$PATH`.
   editor as an Iris app, a column of the grid canvas, which has the
   keyboard and Tab, and the status line as text), `iris_keys` and
   `term_keys` (an iris.ui `Key` as the keys a terminal would send),
+  `clip_refusal` (why prismd refused a paste, in words),
   `prism` (`EditorWindow`: the app on a Prism display surface, its keys
   named by prism's `iris_key`, the pointer, clipboard and focus driven on
   the grid, each frame committed with its damaged bands, the compositor's
