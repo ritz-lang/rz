@@ -8,6 +8,8 @@
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_borrow, fd_stdin, fd_stdout }
 import ritzlib.os.env { env_get }
+import ritzlib.option { Option }
+import ritzlib.path_norm { path_holds }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_strview }
 import ritzlib.string { String, string_new }
@@ -15,10 +17,12 @@ import ritzlib.strview { StrView }
 import ritzlib.termsession { TermSession, term_enter_raw }
 import ritzlib.tty { is_terminal }
 
+import libvm.guest { check_vm }
+
 import lib.args { GuestSetup }
 import lib.etcnet { IslandNames, write_island_names }
 import lib.island { confine }
-import lib.linuxcmd { LinuxError, GUEST_PATH, PROMPT, SHELL, guest_cwd }
+import lib.linuxcmd { AlpineHome, LinuxError, GUEST_PATH, PROMPT, SHELL }
 import lib.vmrun { GuestReport, RunError, run }
 
 # prismterm's private OSC (session/guest_osc.ritz): Linux holds the
@@ -33,22 +37,23 @@ pub struct Launch
     cwd: StrView            # the guest's working directory
     exe: StrView            # the guest path of the program
 
-# The guest path of the host file `host_elf`: inside the Alpine `root`, its
-# path there; anywhere else, the path as named (/home is the host's own).
+# The guest path of the host file `host_elf`: inside the Alpine root `root`,
+# its path there; anywhere else, the path as named (the home is the host's own).
 pub fn guest_exe(root: StrView, host_elf: StrView) -> StrView
-    if host_elf.len <= root.len or not host_elf.starts_with(root)
-        return host_elf
-    if host_elf.get(root.len) != '/'
+    if host_elf.eq(root) or not path_holds(root, host_elf)
         return host_elf
     host_elf.skip(root.len)
 
-# Where `host_elf` runs for a caller in `host_cwd`: the Alpine `root` when
-# one is given, starting in the caller's directory when the guest sees it;
-# with "" the host's own tree, in the caller's directory.
-pub fn plan_launch(host_elf: StrView, host_cwd: StrView, root: StrView) -> Launch
-    if root.len > 0
-        return Launch { root: root, cwd: guest_cwd(host_cwd), exe: guest_exe(root, host_elf) }
-    Launch { root: "", cwd: host_cwd, exe: host_elf }
+# Where `host_elf` runs for a caller in `host_cwd`: the Alpine root
+# `alpine`, starting in the caller's directory when the guest sees it; with
+# None, the host's own tree, in the caller's directory. The views borrow
+# `alpine`.
+pub fn plan_launch(host_elf: StrView, host_cwd: StrView, alpine: @Option<AlpineHome>) -> Launch
+    match alpine
+        Some(login) =>
+            let root: StrView = login.root.as_view()
+            Launch { root: root, cwd: login.guest_cwd(host_cwd), exe: guest_exe(root, host_elf) }
+        None => Launch { root: "", cwd: host_cwd, exe: host_elf }
 
 # The environment a guest starts with, owned for as long as it runs.
 pub struct GuestEnv
@@ -128,13 +133,23 @@ fn run_confined(
         say(OSC_NATIVE)
     match ran
         Ok(code) => Ok(code)
-        Err(e) =>
-            match e
-                Memory(_, _) => Err(LinuxError.Run(e))
-                Vm(refused) =>
-                    match refused
-                        NoVirt(why) => Err(LinuxError.NoVirt(why))
-                        NoHardware | Guest | Host => Err(LinuxError.Run(e))
+        Err(e) => Err(launch_error(e))
+
+# Ok when this login can have a VM now: asked before the work a run needs,
+# so a login that can't run Linux waits for no network and is left no root.
+pub fn require_vm() -> Result<(), LinuxError>
+    match check_vm()
+        Ok(_) => Ok(())
+        Err(e) => Err(launch_error(RunError.Vm(e)))
+
+# `e` as `linux` and `lx` name it.
+pub fn launch_error(e: RunError) -> LinuxError
+    match e
+        Memory(_, _) => LinuxError.Run(e)
+        Vm(refused) =>
+            match refused
+                NoVirt(why) => LinuxError.NoVirt(why)
+                NoHardware | NotGranted | Guest | Host => LinuxError.Run(e)
 
 # Write `text` to the terminal; a lost marker only loses the tint.
 fn say(text: StrView)

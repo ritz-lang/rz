@@ -270,7 +270,7 @@ def test_bridge_seed_adds_harland_and_the_key(tmp_path):
     key = tmp_path / "k.pub"
     key.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK me\n")
     out = _make_n("build/ssh-seed.stamp", "NET=bridge", f"SSH_PUBKEY={key}", "-B")
-    assert 'adduser" --store build/ssh-seed/authd harland' in out
+    assert 'adduser" --store build/ssh-seed/authd --hypervisor harland' in out
     assert f'"{key}" > build/ssh-seed/keys/harland' in out
     assert "rz build" not in out, "the Makefile names authd's adduser, never builds it"
 

@@ -643,19 +643,30 @@ SSH_SEED_FLAG = $(SSH_SEED).flag
 # `./rz build authd` does, and NET=bridge without it names the dependency.
 # SSH_ADDUSER overrides the path.
 SSH_ADDUSER ?= $(REPO_ROOT)/projects/authd/build/debug/adduser
+# authd's hosted grant, beside it.
+AUTHD_GRANT ?= $(dir $(SSH_ADDUSER))grant
 SSH_SEED_FILES = $(if $(filter bridge,$(NET)),--dir $(SSH_SEED)/authd:/etc/authd --dir $(SSH_SEED)/keys:/etc/sshd/authorized_keys)
 
 ifeq ($(PRISM_SESSION),split)
 DESKTOP_AUTH = $(BUILD_DIR)/desktop-authd
 SSH_SEED_FILES = --dir $(DESKTOP_AUTH):/etc/authd $(if $(filter bridge,$(NET)),--dir $(SSH_SEED)/keys:/etc/sshd/authorized_keys)
-$(INDIUM_TAR): $(DESKTOP_AUTH)/accounts
+# The account is made once and kept, with its keys, so a grant it lacks is
+# added to it, not made with it.
+DESKTOP_GRANTS = $(BUILD_DIR)/desktop-grants.stamp
+$(INDIUM_TAR): $(DESKTOP_GRANTS)
+$(DESKTOP_GRANTS): $(DESKTOP_AUTH)/accounts | $(AUTHD_GRANT)
+	"$(AUTHD_GRANT)" --store $(DESKTOP_AUTH) --power --hypervisor $(SSH_USER) >/dev/null
+	touch $@
+
 $(DESKTOP_AUTH)/accounts: | $(SSH_ADDUSER)
 	mkdir -p $(@D)
-	printf '%s\n' "$(SSH_USER_PASSWORD)" | "$(SSH_ADDUSER)" --store $(@D) --power $(SSH_USER) >/dev/null
+	printf '%s\n' "$(SSH_USER_PASSWORD)" | "$(SSH_ADDUSER)" --store $(@D) $(SSH_USER) >/dev/null
 
-# After the stage, which builds authd's Harland bins in the same build/debug.
-$(SSH_ADDUSER): ../authd/lib/cli.ritz ../authd/src/tool.ritz | initramfs-bin
+# After the stage, which builds authd's Harland bins in the same build/debug,
+# and one after the other for the same reason.
+$(SSH_ADDUSER) $(AUTHD_GRANT) &: ../authd/lib/cli.ritz ../authd/src/tool.ritz | initramfs-bin
 	COMPILER=$(COMPILER) python3 ./tools/indium_build.py host authd adduser
+	COMPILER=$(COMPILER) python3 ./tools/indium_build.py host authd grant
 endif
 
 $(INDIUM_TAR): $(IMAGE_INPUTS) $(IMGVIEW_GATE_FIXTURES) $(SSH_SEED_STAMP)
@@ -677,7 +688,7 @@ $(SSH_SEED_STAMP): $(SSH_SEED_FLAG) $(if $(filter bridge,$(NET)),$(SSH_PUBKEY))
 	@if [ "$(NET)" = bridge ] && [ "$(PRISM_SESSION)" != split ]; then \
 		[ -x "$(SSH_ADDUSER)" ] || { \
 			echo "error: Indium makes its login account with authd's adduser: build the authd package first, or set SSH_ADDUSER (not found: $(SSH_ADDUSER))" >&2; exit 1; }; \
-		printf '%s\n' "$(SSH_USER_PASSWORD)" | "$(SSH_ADDUSER)" --store $(SSH_SEED)/authd $(SSH_USER) >/dev/null || exit 1; \
+		printf '%s\n' "$(SSH_USER_PASSWORD)" | "$(SSH_ADDUSER)" --store $(SSH_SEED)/authd --hypervisor $(SSH_USER) >/dev/null || exit 1; \
 	fi
 	touch $@
 

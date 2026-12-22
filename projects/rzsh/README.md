@@ -32,7 +32,7 @@ The shell provides basic interactive use: a prompt, command history, line editin
   `/bin` so native names win, in `~/.rzshrc`:
 
   ```
-  export PATH=/bin:/home/.linux/alpine/usr/bin:/home/.linux/alpine/bin
+  export PATH=/bin:$HOME/.linux/alpine/usr/bin:$HOME/.linux/alpine/bin
   ```
 - Not supported: `&&`, `||`, `&`, globbing, `$(...)`, here-docs
 - Directory listing via OS abstraction layer

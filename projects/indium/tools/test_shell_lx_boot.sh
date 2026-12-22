@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# lx on the machine `make shell` boots: the CPU it gets, and the one it
-# used to get.
+# lx on the machine `make shell` boots: the CPU it gets, the one it used to
+# get, and an account's logins on it.
 #
-# Two boots of `make print-shell-qemu`'s own argv, with the image carrying
+# Four boots of `make print-shell-qemu`'s own argv, with the image carrying
 # the pinned Alpine minirootfs (as test_linux_boot.sh packs it):
 #
 #   shell machine   KVM with the host's CPU where QEMU starts under it, else
@@ -13,6 +13,23 @@
 #                   no SVM. /sys/vm/backend is `none`, and both `linux` and
 #                   `lx` say the machine has no hardware virtualisation,
 #                   with no hint to rebuild the image.
+#   login           the shell machine in mode=login, with two accounts made
+#                   by authd's adduser. harland is an administrator given
+#                   HYPERVISOR by authd's grant. Its session reaches its own
+#                   home and not /home. `linux` makes the Alpine
+#                   root in that home and opens ash; `linux apk add` installs
+#                   a package from tools/alpine_mirror.py into it, and the
+#                   package runs. With HOME elsewhere `linux` refuses.
+#                   Then guest, which has no grant, logs in:
+#                   `linux` and `lx` refuse, naming what the login lacks,
+#                   and make no root.
+#   desktop         harland and the same machine with a display, in the
+#                   mode=prism-v2 the release image boots: the greeter's
+#                   login, then `linux` and `apk add` typed in prismterm
+#                   (prism_m1.py linux).
+#
+# The login boots run authd's host adduser, which the gate builds with
+# every other package before its boots.
 #
 # Usage: tools/test_shell_lx_boot.sh
 #        SKIP_BUILD=1     consume the existing out/<compiler>/<profile>/ image
@@ -29,6 +46,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INDIUM_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$INDIUM_DIR")"
 HARLAND_DIR="$PROJECTS_DIR/harland"
+ADDUSER="$PROJECTS_DIR/authd/build/debug/adduser"
+GRANT="$PROJECTS_DIR/authd/build/debug/grant"
+ACCOUNT=harland
+# An account with no grants.
+UNGRANTED=guest
+# What the login installs with apk.
+PACKAGE=tree
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -51,9 +75,13 @@ fi
 . "$HARLAND_DIR/tools/qemu_epoll.sh"
 
 . "$HARLAND_DIR/tools/os_out.sh"
+. "$HARLAND_DIR/tools/server_ready.sh"
 os_out_build
-for f in init rzsh linux lx lxk.elf; do
+for f in init rzsh linux lx lxk.elf authd login session; do
     [ -f "$INITRAMFS_BIN/$f.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/$f.elf"; exit 1; }
+done
+for tool in "$ADDUSER" "$GRANT"; do
+    [ -x "$tool" ] || { echo "FAIL: not built: $tool (./rz build authd)"; exit 1; }
 done
 
 SHELL_CMDLINE="$(make -s --no-print-directory -C "$INDIUM_DIR" print-shell-cmdline)"
@@ -62,26 +90,60 @@ read -r -a ALPINE_FILE < <(make -s --no-print-directory -C "$INDIUM_DIR" print-a
     || { echo "FAIL: make print-alpine-file: the pinned minirootfs was not fetched or did not match"; exit 1; }
 
 WORK="$(mktemp -d)"
-trap '[ -n "${KEEP_WORK:-}" ] && mkdir -p "$KEEP_WORK" && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
+MIRROR_PID=""
+trap '[ -n "$MIRROR_PID" ] && kill "$MIRROR_PID" 2>/dev/null; [ -n "${KEEP_WORK:-}" ] && mkdir -p "$KEEP_WORK" && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
+
+# pack_esp DIR: DIR.img, the volume print-shell-qemu's machine boots.
+pack_esp() {
+    python3 "$HARLAND_DIR/inventory/esp_image.py" build "$1.img" --no-readme --label HARLAND --dir "$1" >/dev/null \
+        || { echo "FAIL: building the boot volume failed"; exit 1; }
+}
+
+# make_esp DIR CMDLINE [MKINITRAMFS_ARG...]: a boot volume in DIR and DIR.img.
+make_esp() {
+    local esp="$1" cmdline="$2"
+    shift 2
+    mkdir -p "$esp/EFI/BOOT" "$esp/harland"
+    python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
+        "${ALPINE_FILE[@]}" "$@" --output "$esp/harland/initramfs.tar" >/dev/null \
+        || { echo "FAIL: mkinitramfs failed"; exit 1; }
+    cp "$LOADER_EFI" "$esp/EFI/BOOT/BOOTX64.EFI"
+    cp "$KERNEL_ELF" "$esp/harland/kernel.elf"
+    printf '%s\n' "$cmdline" > "$esp/harland/cmdline"
+    pack_esp "$esp"
+}
 
 ESP="$WORK/esp"
-mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    "${ALPINE_FILE[@]}" --output "$ESP/harland/initramfs.tar" >/dev/null \
-    || { echo "FAIL: mkinitramfs failed"; exit 1; }
-cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
-cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
-printf '%s\n' "$SHELL_CMDLINE" > "$ESP/harland/cmdline"
-# print-shell-qemu's machine boots SHELL_BOOT.img.
-python3 "$HARLAND_DIR/inventory/esp_image.py" build "$ESP.img" --no-readme --label HARLAND --dir "$ESP" >/dev/null \
-    || { echo "FAIL: building the boot volume failed"; exit 1; }
+make_esp "$ESP" "$SHELL_CMDLINE"
+LOGIN_ESP="$WORK/login-esp"
+# An administrator granted HYPERVISOR, so its desktop session is seeded every
+# capability a session can hold; with a phrase, which the greeter asks a first
+# login without one for.
+mkdir -p "$WORK/authd"
+printf '%s\n' "$ACCOUNT" | "$ADDUSER" --store "$WORK/authd" --admin --phrase "harland was here" "$ACCOUNT" >/dev/null \
+    || { echo "FAIL: adduser could not make the $ACCOUNT account"; exit 1; }
+printf '%s\n' "$ACCOUNT" | "$GRANT" --store "$WORK/authd" --as "$ACCOUNT" --hypervisor "$ACCOUNT" >/dev/null \
+    || { echo "FAIL: grant could not give $ACCOUNT HYPERVISOR"; exit 1; }
+printf '%s\n' "$UNGRANTED" "$ACCOUNT" | "$ADDUSER" --store "$WORK/authd" --as "$ACCOUNT" "$UNGRANTED" >/dev/null \
+    || { echo "FAIL: adduser could not make the $UNGRANTED account"; exit 1; }
+# The greeter's splash ships pre-decoded, as the image build writes it.
+python3 "$SCRIPT_DIR/prism_art.py" xrgb "$INDIUM_DIR/assets/indium.png" "$WORK/indium.xrgb" \
+    || { echo "FAIL: the splash art did not convert"; exit 1; }
+make_esp "$LOGIN_ESP" "-- mode=login" --dir "$WORK/authd:/etc/authd" \
+    --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
+    --file "$INDIUM_DIR/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png"
+DESKTOP_ESP="$WORK/desktop-esp"
+cp -r "$LOGIN_ESP" "$DESKTOP_ESP"
+printf '%s\n' "-- mode=prism-v2" > "$DESKTOP_ESP/harland/cmdline"
+pack_esp "$DESKTOP_ESP"
 
-# shell_argv ACCEL STORAGE: print-shell-qemu's words for a machine on
-# ACCEL, booting this ESP with STORAGE as its disk, into SHELL_ARGV.
+# shell_argv ACCEL STORAGE [ESP]: print-shell-qemu's words for a machine on
+# ACCEL, booting ESP (default the shell's) with STORAGE as its disk, into
+# SHELL_ARGV.
 shell_argv() {
     qemu-img create -q -f qcow2 "$2" 512M || { echo "FAIL: qemu-img create failed"; exit 1; }
     mapfile -t SHELL_ARGV < <(ACCEL="$1" make -s --no-print-directory -C "$INDIUM_DIR" print-shell-qemu \
-        OVMF_CODE="$OVMF_CODE" SHELL_BOOT="$ESP" SHELL_STORAGE="$2") \
+        OVMF_CODE="$OVMF_CODE" SHELL_BOOT="${3:-$ESP}" SHELL_STORAGE="$2") \
         || { echo "FAIL: make print-shell-qemu failed"; exit 1; }
     [ "${#SHELL_ARGV[@]}" -gt 0 ] || { echo "FAIL: make print-shell-qemu printed nothing"; exit 1; }
     SHELL_ARGV+=(-display none)
@@ -104,6 +166,16 @@ if [ "$MODE" = tcg ]; then
     TIMEOUT=$((TIMEOUT * 4))
 fi
 printf '%s\n' "${SHELL_ARGV[@]}" > "$WORK/shell.argv"
+
+# The same machine, booting to the console login.
+shell_argv "${ACCEL:-}" "$WORK/login.qcow2" "$LOGIN_ESP"
+printf '%s\n' "${SHELL_ARGV[@]}" > "$WORK/login.argv"
+
+# And to the desktop's greeter, on `make prism`'s display and keyboard.
+shell_argv "${ACCEL:-}" "$WORK/desktop.qcow2" "$DESKTOP_ESP"
+read -r -a VIDEO < <(make -s --no-print-directory -C "$INDIUM_DIR" print-prism-video GOP_WIDTH=1600 GOP_HEIGHT=900)
+[ "${#VIDEO[@]}" -gt 0 ] || setup_error "make print-prism-video gave no display device"
+DESKTOP_ARGV=("${SHELL_ARGV[@]}" "${VIDEO[@]}" -device "virtio-keyboard-pci,romfile=" -device virtio-tablet-pci -no-reboot)
 
 # The same machine on the CPU `make shell` gave before: TCG's Haswell-v1.
 shell_argv tcg "$WORK/haswell.qcow2"
@@ -154,7 +226,7 @@ else:
         ("linux uname -a", "linux names the missing VMX or SVM",
          lambda ls: says(ls, f"linux: {no_virt}") and not says(ls, "rebuild")
          and not says(ls, "Cannot allocate memory")),
-        ("lx /home/.linux/alpine/bin/busybox true", "lx names it too",
+        ("lx /home/harland/.linux/alpine/bin/busybox true", "lx names it too",
          lambda ls: says(ls, f"lx: {no_virt}") and not says(ls, "rebuild")),
     ]
 ss.cmdline_session = lambda con, t: 0
@@ -164,11 +236,143 @@ sys.exit(ss.main([log, timeout, "--", *open(argv_file).read().splitlines()]))
 PY
 }
 
+# start_mirror: alpine_mirror.py serving PACKAGE on MIRROR_PORT, a free port
+# it is given; returns once it listens.
+start_mirror() {
+    MIRROR_PORT="$(python3 -I -c 'import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])')"
+    exec 4< <(exec python3 -I "$HARLAND_DIR/tools/alpine_mirror.py" serve --port "$MIRROR_PORT" \
+        --log "$WORK/shell_lx_mirror.log" --minirootfs "${ALPINE_FILE[1]%%:*}" \
+        --lifetime "$((TIMEOUT * 10))" "$PACKAGE" 2>"$WORK/shell_lx_mirror_err.log")
+    MIRROR_PID=$!
+    await_ready "$MIRROR_PID" 4 300 && { exec 4<&-; return 0; }
+    exec 4<&-
+    MIRROR_PID=""
+    cat "$WORK/shell_lx_mirror_err.log" >&2
+    echo "FAIL: the package mirror did not start"
+    exit 1
+}
+
+# login_boot: the login boot, driven as login_session.py drives its own.
+login_boot() {
+    python3 - "$WORK/shell_lx_login.log" "$TIMEOUT" "$WORK/login.argv" "$HARLAND_DIR/tools" \
+        "$ACCOUNT" "$MIRROR_PORT" "$PACKAGE" "$UNGRANTED" <<'PY'
+import re
+import sys
+
+log, timeout, argv_file, tools_dir, account, mirror_port, package, ungranted = sys.argv[1:9]
+sys.path.insert(0, tools_dir)
+import login_session as login
+from shell_session import NETD_CONFIGURED, PROMPT
+
+HOME = f"/home/{account}"
+ROOT = f"{HOME}/.linux/alpine"
+REPOSITORY = f"http://10.0.2.2:{mirror_port}/alpine/main"
+NOT_GRANTED = "this login may not make virtual machines, which Linux runs in"
+# ash's prompt; the directory and `#` that follow vary.
+ALPINE = b"alpine:"
+OSC = re.compile("\x1b\\][^\x07]*\x07")
+
+
+def refuses(home):
+    """`linux` said HOME is `home`, made no root and ran nothing."""
+    return lambda ls: (any(line.startswith("linux: ") and home in line for line in ls)
+                       and "ran" not in ls and not any("making" in line for line in ls))
+
+
+class LinuxLogin(login.Session):
+    def run_line(self, line, ok, what, prompt=PROMPT):
+        self.con.type_line(line)
+        out = self.expect(prompt)
+        text = OSC.sub("", (out or b"").decode(errors="replace"))
+        printed = login._printed(text.encode())
+        return self.check(out is not None and ok(printed), f"`{line}`: {what}", out)
+
+    def run(self):
+        if not self.check(self.expect(login.LOGIN_PROMPT) is not None, "`login: `", self.con.buf):
+            return 1
+        self.answer(account, account)
+        if not self.check(self.expect(PROMPT) is not None, f"{account} logs in", self.con.buf):
+            return 1
+        if NETD_CONFIGURED not in self.con.seen:
+            self.expect(NETD_CONFIGURED)
+        self.check(NETD_CONFIGURED in self.con.seen, "netd has a lease", self.con.buf)
+
+        self.run_line("mkdir /home/.linux", lambda ls: any("mkdir: /home/.linux: " in line for line in ls),
+                      "the login cannot make a directory in /home")
+        opened = self.run_line(
+            "linux", lambda ls: any(line.endswith(f"making the Alpine root in {ROOT}") for line in ls),
+            "opens ash in a root under the login's home", ALPINE)
+        if not opened:
+            return 1
+        self.run_line("echo shell-$((6 * 7)); id -u",
+                      lambda ls: "shell-42" in ls and "0" in ls, "the shell runs commands", ALPINE)
+        self.run_line("exit", lambda ls: not any("linux:" in line for line in ls), "back to rzsh")
+        self.run_line(f"linux sh -c 'echo {REPOSITORY} > /etc/apk/repositories'",
+                      lambda ls: ls == [], "names the mirror")
+        self.run_line(f"linux apk add --no-progress {package}",
+                      lambda ls: any(f"Installing {package} " in line for line in ls)
+                      and not any("ERROR" in line for line in ls), "installs the package")
+        self.run_line(f"linux {package} /etc/apk",
+                      lambda ls: any("directories" in line for line in ls), "the package runs")
+        self.run_line(f"ls {ROOT}/usr/bin/{package}",
+                      lambda ls: ls == [f"{ROOT}/usr/bin/{package}"], "it is in the login's home")
+
+        self.run_line("export HOME=/tmp", lambda ls: ls == [], "a HOME outside /home")
+        self.run_line("linux echo ran", refuses("/tmp"), "refused, naming HOME")
+        self.run_line("export HOME=", lambda ls: ls == [], "no HOME")
+        self.run_line("linux echo ran", refuses("HOME"), "refused, naming HOME")
+        self.con.type_line("exit")
+        if not self.check(self.expect(login.LOGIN_PROMPT) is not None, "`exit` logs out", self.con.buf):
+            return 1
+        self.refused_without_the_grant()
+        return 1 if self.failed else 0
+
+    def refused_without_the_grant(self):
+        self.answer(ungranted, ungranted)
+        if not self.check(self.expect(PROMPT) is not None, f"{ungranted} logs in", self.con.buf):
+            return
+        for line, name in (("linux", "linux"), ("linux apk add tree", "linux"),
+                           ("lx /bin/busybox true", "lx")):
+            self.run_line(line, lambda ls, name=name: f"{name}: {NOT_GRANTED}" in ls
+                          and not any("making" in row for row in ls), "refused, naming the grant")
+        self.run_line(f"ls /home/{ungranted}/.linux",
+                      lambda ls: any("cannot access" in row for row in ls), "made no root")
+
+
+login.Session = LinuxLogin
+sys.exit(login.main([log, timeout, "--", *open(argv_file).read().splitlines()]))
+PY
+}
+
+# desktop_boot: the desktop login's boot. Its timeout covers the whole run.
+desktop_boot() {
+    python3 "$SCRIPT_DIR/prism_m1.py" linux --package "$PACKAGE" \
+        --repository "http://10.0.2.2:$MIRROR_PORT/alpine/main" --qmp "$WORK/qmp.sock" \
+        --serial "$WORK/shell_lx_desktop.log" --shots "$WORK/desktop-shots" --timeout "$TIMEOUT" \
+        -- "${DESKTOP_ARGV[@]}"
+}
+
 rc=0
 echo "--- boot: make shell's machine ($MODE, backend $EXPECT_BACKEND; timeout ${TIMEOUT}s per prompt)"
 if ! session "$WORK/shell_lx_shell.log" "$TIMEOUT" "$WORK/shell.argv" shell; then
     echo "----- serial (tail) -----"
     tail -n 60 "$WORK/shell_lx_shell.log" 2>/dev/null
+    rc=1
+fi
+start_mirror
+echo "--- boot: an account's login on make shell's machine ($MODE; timeout ${TIMEOUT}s per prompt)"
+if ! login_boot; then
+    echo "----- serial (tail) -----"
+    tail -n 60 "$WORK/shell_lx_login.log" 2>/dev/null
+    rc=1
+fi
+echo "--- boot: the same account's desktop login ($MODE; timeout ${TIMEOUT}s)"
+if ! desktop_boot; then
+    echo "----- serial (tail) -----"
+    tail -n 60 "$WORK/shell_lx_desktop.log" 2>/dev/null
     rc=1
 fi
 HASWELL_TIMEOUT=$((${BOOT_TIMEOUT:-300} * 4))

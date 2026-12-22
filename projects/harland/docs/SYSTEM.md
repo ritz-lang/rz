@@ -291,6 +291,9 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
   `VmCreate` needs HYPERVISOR, which init holds and spawn inherits like
   RESOLVER, so a kernel-spawned process cannot make a VM, and an exact-caps
   spawn (SPAWN_EXACT_CAPS) without it as a seed starts a child that cannot.
+  authd seeds it into the sessions of accounts granted it (`adduser
+  --hypervisor`, or `grant --hypervisor` for an account there is); in any
+  other login `linux` and `lx` refuse, by name.
 - **No users.** A process has no uid or gid. Mode bits are stored and shown
   by `stat` but not enforced.
   - [`USERS.md`](USERS.md) is the plan for accounts on top of capabilities.
@@ -447,8 +450,10 @@ Harland is POSIX-*shaped*, not POSIX. The strategy is
     [`../libvm`](../libvm), which knows nothing of Linux: `lx` answers its
     guest's own requests through `libvm.serve`'s `ExitHandler`;
   - `linux` opens an Alpine shell; `linux CMD...` runs one command;
-  - the Alpine root is `/home/.linux/alpine`, and the host's `/home` is
-    visible at the same path.
+  - the Alpine root is the login's `$HOME/.linux/alpine`; `linux` refuses to
+    start when `HOME` is unset or not a directory in `/home`;
+  - the guest sees the login's home at the same path and nothing else of the
+    host's `/home`, which a login cannot reach.
 - **Running Windows programs on Harland.** [`../../wx`](../../wx) is the
   start of the personality: `wx` creates a VM on `libvm` and runs `ntk`, a
   guest kernel written in Ritz, which prints one line and exits

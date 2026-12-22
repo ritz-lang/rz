@@ -1,23 +1,29 @@
-# cli: the adduser and passwd command lines, over any AuthChannel.
+# cli: the adduser and passwd command lines, over any AuthChannel, and
+# grant's, on an Authd.
 #
-#     adduser [--as ADMIN] [--admin|--power] [--display NAME] [--phrase PHRASE] USER
+#     adduser [--as ADMIN] [GRANT...] [--display NAME] [--phrase PHRASE] USER
 #     passwd [--recover] USER
+#     grant [--as ADMIN] GRANT... USER
 #
 # Passwords come on standard input, one per line, never in arguments, which
 # other processes can read: adduser reads the new account's, then ADMIN's
 # when `--as` names one; passwd reads the old, then the new, and with
-# `--recover` the account's recovery code in place of the old password. `--admin` gives
-# the account the administrator bundle (POWER and CLOCK). `--phrase` gives
-# it its personal phrase now, for an image whose first login is scripted;
-# without it the account's first login at a seat chooses one. Only a
-# machine's first account is added without `--as`.
+# `--recover` the account's recovery code in place of the old password;
+# grant reads ADMIN's. A GRANT is `--power`, `--admin` (POWER and CLOCK) or
+# `--hypervisor` (HYPERVISOR, which `linux` needs); they add up. adduser
+# gives them to a new account and grant to one there is, from its next
+# login. `--phrase` gives a new account its personal phrase now, for an
+# image whose first login is scripted; without it the account's first login
+# at a seat chooses one. Only a machine's first account is added without
+# `--as`.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 
 import lib.account { Bundle, Grant }
-import lib.authd { Added, Credentials, NewAccount }
+import lib.authd { Added, AuthError, Authd, Credentials, Host, NewAccount }
 import lib.client { AuthChannel, AuthClient, CallError }
 
 # Why a command did nothing.
@@ -30,7 +36,7 @@ impl CliError
     pub fn message(self: CliError) -> StrView
         match self
             Usage =>
-                "usage: adduser [--as ADMIN] [--admin|--power] [--display NAME] [--phrase P] USER | passwd [--recover] USER"
+                "usage: adduser [--as ADMIN] [--admin|--power|--hypervisor]... [--display NAME] [--phrase P] USER | passwd [--recover] USER | grant [--as ADMIN] (--admin|--power|--hypervisor)... USER"
             MissingPassword => "a password line is missing from standard input"
             Call(e) => e.message()
 
@@ -52,8 +58,9 @@ pub fn parse_adduser_args(args: [StrView]) -> Result<AddUserArgs, CliError>
     while i < args.len
         let arg: StrView = args[i]
         match arg
-            "--admin" => parsed.bundle = Bundle.admin()
+            "--admin" => parsed.bundle = parsed.bundle.plus(Bundle.admin())
             "--power" => parsed.bundle = parsed.bundle.with(Grant.Power)
+            "--hypervisor" => parsed.bundle = parsed.bundle.with(Grant.Hypervisor)
             "--display" =>
                 if i + 1 >= args.len
                     return Err(CliError.Usage)
@@ -78,6 +85,49 @@ pub fn parse_adduser_args(args: [StrView]) -> Result<AddUserArgs, CliError>
     if not have_name
         return Err(CliError.Usage)
     Ok(parsed)
+
+# grant's arguments.
+pub struct GrantArgs
+    name: StrView
+    bundle: Bundle              # what to add; never empty
+    admin: Option<StrView>      # the administrator granting it, from `--as`
+
+# grant's arguments from `args`: adduser's, but for the two that describe a
+# new account, and with something to grant.
+pub fn parse_grant_args(args: [StrView]) -> Result<GrantArgs, CliError>
+    let parsed: AddUserArgs = parse_adduser_args(args)?
+    if parsed.bundle.eq(Bundle.none()) or not parsed.display.is_empty() or parsed.phrase.is_some()
+        return Err(CliError.Usage)
+    Ok(GrantArgs { name: parsed.name, bundle: parsed.bundle, admin: parsed.admin })
+
+# Why a grant was not made.
+pub enum GrantError
+    Cli(CliError)
+    Auth(AuthError)
+
+impl GrantError
+    pub fn describe(self: GrantError) -> String
+        match self
+            Cli(e) => string_from(e.message())
+            Auth(e) => e.describe()
+
+# Add the grants `args` name to their account, with the administrator's
+# password on the first line of `input` when `--as` names one.
+pub fn run_grant<H: Host>(authd: @&Authd<H>, args: [StrView],
+                          input: StrView) -> Result<(), GrantError>
+    let parsed: GrantArgs = match parse_grant_args(args)
+        Ok(p) => p
+        Err(e) => return Err(GrantError.Cli(e))
+    var lines = Lines { rest: input }
+    let admin: Option<Credentials> = match parsed.admin
+        Some(who) =>
+            match lines.next()
+                Ok(password) => Some(Credentials { name: who, password: password })
+                Err(e) => return Err(GrantError.Cli(e))
+        None => None
+    match authd.grant(admin, parsed.name, parsed.bundle)
+        Ok(_) => Ok(())
+        Err(e) => Err(GrantError.Auth(e))
 
 # Add the account `args` names, with its password on the first line of
 # `input` and the administrator's on the second: its new id and the

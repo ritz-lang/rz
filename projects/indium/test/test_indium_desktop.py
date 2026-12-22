@@ -222,3 +222,42 @@ def test_split_desktop_seeds_login_without_enabling_ssh():
     out = _make_n("indium-desktop", "NET=user")
     assert "--dir build/desktop-authd:/etc/authd" in out
     assert "--dir build/ssh-seed/keys:/etc/sshd/authorized_keys" not in out
+
+
+def _granted(tmp_path, *made_with: str) -> str:
+    """The bundle `make`'s desktop account ends with, from a store already
+    holding it, made with `made_with`, or from none."""
+    tools = REPO / "projects" / "authd" / "build" / "debug"
+    build = tmp_path / "build"
+    store = build / "desktop-authd"
+    if made_with:
+        store.mkdir(parents=True)
+        subprocess.run([str(tools / "adduser"), "--store", str(store), *made_with, "harland"],
+                       input="harland\n", text=True, check=True, capture_output=True, timeout=120)
+        kept = (store / "accounts").read_text().split("$", 1)[1]
+    subprocess.run(["make", "-C", str(INDIUM), f"BUILD_DIR={build}", "PRISM_SESSION=split",
+                    "OVMF_CODE=/x", "-o", str(tools / "adduser"), "-o", str(tools / "grant"),
+                    f"{build}/desktop-grants.stamp"],
+                   env=_env(), check=True, capture_output=True, text=True, timeout=120)
+    text = (store / "accounts").read_text()
+    if made_with:
+        assert text.split("$", 1)[1] == kept, "the account's password and keys are kept"
+    return text.splitlines()[2].split("\t")[3]
+
+
+@pytest.mark.integration
+def test_the_desktop_account_may_power_off_and_run_linux(tmp_path):
+    assert _granted(tmp_path) == "power,hypervisor"
+
+
+@pytest.mark.integration
+def test_a_desktop_account_kept_from_before_is_granted_hypervisor(tmp_path):
+    assert _granted(tmp_path, "--power") == "power,hypervisor"
+
+
+@pytest.mark.unit
+def test_the_desktop_image_is_packed_after_the_grants():
+    out = _make_n("indium-desktop", "NET=user", "-B")
+    grant = 'grant" --store build/desktop-authd --power --hypervisor harland'
+    assert grant in out
+    assert out.index(grant) < out.index("--dir build/desktop-authd:/etc/authd")
