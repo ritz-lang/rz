@@ -279,7 +279,7 @@ once.
 
 ### Jamz
 
-`/bin/jamz FILE...` plays WAV, FLAC and MP3 files, picked by their
+`/bin/jamz FILE...` plays WAV, FLAC, MP3 and Ogg Vorbis files, picked by their
 header (`audio.probe`) and resampled to 48 kHz stereo as they are read
 (`audio.convert.OutputReader`). Each file is a track (`jamz.file`) that
 the deck pumps in 50 ms blocks into `jamz.device`'s `StreamSink`, a

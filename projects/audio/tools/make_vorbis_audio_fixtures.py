@@ -11,6 +11,11 @@ libsndfile, Python's `soundfile`), and the stream is written as
   vorbis_a_<case>.s16       libvorbis's decode of it, interleaved s16 LE,
                             each float sample f as ffmpeg's flt->s16 makes it:
                             clamp(lrintf(f * 32768))
+  vorbis_a_<case>.ogg       for the cases in OGG_CASES, the Ogg file itself,
+                            its random serial replaced by SERIAL
+
+and vorbis_long.ogg is LONG_SECONDS of the same kind of signal, pages enough
+for a seek to bisect.
 
 The signals mix tones with noise bursts and clicks, so the encoder chooses
 short blocks around the transients and long blocks between them; in
@@ -25,13 +30,21 @@ Run: `python3 projects/audio/tools/make_vorbis_audio_fixtures.py`.
 import io
 import os
 import struct
+import sys
 import zlib
 
 import numpy as np
 import soundfile as sf
 
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "test", "fixtures")
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "..", "media", "tools"))
+from make_ogg_fixtures import refresh_crc  # noqa: E402
+
+OUT = os.path.join(HERE, "..", "test", "fixtures")
 SECONDS = 0.4
+LONG_SECONDS = 4.0
+SERIAL = 0x5EED
+OGG_CASES = ("mono_44k", "stereo_48k")
 
 # name: (rate, channels, libsndfile compression level: 0 is libvorbis's
 # highest quality, 1 its lowest)
@@ -45,9 +58,9 @@ CASES = {
 }
 
 
-def signal(rate, channels, seed):
+def signal(rate, channels, seed, seconds=SECONDS):
     rng = np.random.default_rng(seed)
-    t = np.arange(int(rate * SECONDS)) / rate
+    t = np.arange(int(rate * seconds)) / rate
     out = np.zeros((len(t), channels))
     for ch in range(channels):
         tone = 0.3 * np.sin(2 * np.pi * (220 + 110 * ch) * t)
@@ -96,6 +109,29 @@ def packets(ogg):
     return found, granule
 
 
+def with_serial(ogg):
+    """`ogg` with every page's serial replaced by SERIAL."""
+    out, at = bytearray(), 0
+    while at < len(ogg):
+        segments = ogg[at + 26]
+        end = at + 27 + segments + sum(ogg[at + 27:at + 27 + segments])
+        page = ogg[at:at + 14] + struct.pack("<I", SERIAL) + ogg[at + 18:end]
+        out += refresh_crc(page)
+        at = end
+    return bytes(out)
+
+
+def encode(pcm, rate, level):
+    buf = io.BytesIO()
+    sf.write(buf, pcm, rate, format="OGG", subtype="VORBIS", compression_level=level)
+    return with_serial(buf.getvalue())
+
+
+def write(name, data):
+    with open(os.path.join(OUT, name), "wb") as f:
+        f.write(data)
+
+
 def to_s16(pcm):
     return np.clip(np.rint(pcm.astype(np.float32) * np.float32(32768)), -32768, 32767).astype("<i2")
 
@@ -104,13 +140,12 @@ def main():
     os.makedirs(OUT, exist_ok=True)
     for name, (rate, channels, level) in sorted(CASES.items()):
         seed = zlib.crc32(name.encode())
-        buf = io.BytesIO()
         pcm = signal(rate, channels, seed)
         if name.endswith("half_silent"):
             pcm = half_silent(pcm)
-        sf.write(buf, pcm, rate, format="OGG", subtype="VORBIS",
-                 compression_level=level)
-        ogg = buf.getvalue()
+        ogg = encode(pcm, rate, level)
+        if name in OGG_CASES:
+            write(f"vorbis_a_{name}.ogg", ogg)
         found, granule = packets(ogg)
         with open(os.path.join(OUT, f"vorbis_a_{name}.packets"), "wb") as f:
             f.write(struct.pack("<q", granule))
@@ -121,6 +156,8 @@ def main():
         with open(os.path.join(OUT, f"vorbis_a_{name}.s16"), "wb") as f:
             f.write(to_s16(pcm).tobytes())
         print(name, len(found), "packets", granule, "granule", len(pcm), "frames")
+    rate = 22050
+    write("vorbis_long.ogg", encode(signal(rate, 1, 1, LONG_SECONDS), rate, 0.3))
 
 
 if __name__ == "__main__":

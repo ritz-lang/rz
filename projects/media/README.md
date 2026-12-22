@@ -47,7 +47,7 @@ fn play(path: StrView) -> Result<(), AviError>
 | `media.ebml` | `read_element(@&src, at, parent_end) -> Result<Element, EbmlError>`; `Element` (`id`, `at`, `data_at`, `size`, `unknown_size`, `data_end()`); `read_uint`, `read_count`, `read_float`, `string_is` |
 | `media.webm` | `webm_open(@&src) -> Result<Webm, WebmError>`; `Webm` (`doc_type`, `timescale`, `duration`, `track_count()`, `track(n)`, `frame_count()`, `frame(i)`, `time_us(pts)`, `seek(track, time_us)`); `read_frame(@&src, @frame, buf)`, `read_codec_private(@&src, @track, buf)`; `Track` (`number`, `kind`, `codec`, `codec_private`, `default_duration_ns`, `codec_delay_ns`), `TrackKind` (`Video(VideoTrack)`, `Audio(AudioTrack)`, `Other`), `Codec`, `Frame` (`track`, `keyframe`, `pts`, `offset`, `size`), `WebmError` (`describe()`) |
 | `media.webm_demux` | `webm_demuxer_open(src) -> Result<WebmDemuxer<S>, WebmError>`; `WebmDemuxer` (`next_frame()`, `read(@f, buf)`, `read_private(@track, buf)`, `seek(track, time_us)`, `webm()`) |
-| `media.ogg` | `OggReader.new(bytes)`, `OggReader.for_serial(bytes, serial)`; `OggReader` (`serial()`, `next_packet() -> Result<Option<Packet>, OggError>`, `last_granule()`, `seek_page(offset)`); `parse_page(bytes, at)`, `ogg_crc(bytes)`; `Page` (`at`, `len`, `continued`, `bos`, `eos`, `granule`, `serial`, `sequence`, `segments`, `body`), `Packet` (`bytes`, `granule`, `bos`, `eos`), `OggError` (`describe()`) |
+| `media.ogg` | `OggReader.new(bytes)`, `OggReader.for_serial(bytes, serial)`; `OggReader` (`serial()`, `next_packet() -> Result<Option<Packet>, OggError>`, `last_granule()`, `seek_page(offset)`, `offset()`); `first_link(bytes)`; `parse_page(bytes, at)`, `ogg_crc(bytes)`; `Page` (`at`, `len`, `continued`, `bos`, `eos`, `granule`, `serial`, `sequence`, `segments`, `body`), `Packet` (`bytes`, `granule`, `bos`, `eos`), `OggError` (`describe()`) |
 | `media.clock` | `Clock` (`played()`, `rate()`: an audio sink's position); `AvSync.new(clock, frame_us, coding)`; `AvSync` (`frame_action(frame)`, `audio_started(time_us)`, `pause()`, `resume()`, `seek(keyframe_us)`, `end_of_stream(end_us)`, `position_us()`, `state()`, `audio_wanted()`, `clock()`); `Coding`, `VideoFrame`, `FrameAction`, `PlayState`, `SyncError` |
 
 ## How it reads a file
@@ -127,6 +127,9 @@ input. The last packet ending on a page carries the page's granule
 position. `last_granule` scans back from the end for the stream's last
 granule (its duration), and `seek_page(offset)` resyncs on the stream's
 next page that parses, dropping the tail of a packet begun before it.
+`first_link(bytes)` is a chained file's bytes up to its second link: a
+reader over it scans and seeks in the first link only, even when the next
+one reuses its serial.
 
 ## Tests
 

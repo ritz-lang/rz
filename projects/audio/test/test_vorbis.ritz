@@ -12,7 +12,7 @@ import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
 import audio.decoder { AudioFormat, Decoder, DecodeError }
-import audio.vorbis { VorbisDecoder, VorbisSynth }
+import audio.vorbis { VorbisDecoder, VorbisSynth, playable_ident, vorbis_format, vorbis_header }
 import audio.vorbis_bits { VorbisBits }
 import audio.vorbis_codebook { VorbisError }
 import audio.vorbis_residue { ResidueChannels, ResidueScratch, decode_residue }
@@ -25,6 +25,8 @@ const READ_BUFFER: i64 = 1000
 const SMALL_READ: i64 = 7
 const GRANULE_LEN: i64 = 8
 const LENGTH_LEN: i64 = 4
+const IDENT_CHANNELS_AT: i64 = 11
+const IDENT_RATE_AT: i64 = 12
 const TAU: f64 = 6.28318530717958647692
 # libvorbis decodes in single precision; this decoder in double.
 const TOLERANCE: i64 = 1
@@ -412,4 +414,80 @@ fn test_imdct_matches_its_definition() -> i32
             want += coeffs[k] * cos(phase)
         let d: f64 = out[s] - want
         assert d < 0.000001 and d > -0.000001, "y[t] = sum of X[k] cos(...)"
+    0
+
+
+[[test]]
+fn test_vorbis_synth_hands_out_a_packet_in_pieces() -> i32
+    let raw: String = fixture_file("vorbis_a_stereo_48k", ".packets")
+    let file: PacketFile = packets_of(raw.as_view().as_bytes())
+    var synth: VorbisSynth = synth_of(@file)
+    synth.decode(file.packets[3]).unwrap()
+    assert synth.left() == 0, "nothing from the first block"
+    let frames: i64 = synth.decode(file.packets[4]).unwrap()
+    assert synth.left() == frames, "all of it to take"
+    assert synth.skip(3) == 3, "passed over"
+    var out: [5]i16 = [0; 5]
+    assert synth.take(@out, frames) == 2, "the whole frames that fit"
+    for i in 0..4
+        assert out[i] == synth.pcm()[6 + i], "from frame 3 on"
+    assert synth.take(@out, 1) == 1, "no more than asked"
+    assert synth.skip(frames) == frames - 6, "no more than are left"
+    assert synth.take(@out, frames) == 0, "none left"
+    synth.decode(file.packets[5]).unwrap()
+    assert synth.left() == synth.pcm().len / 2, "the next packet starts afresh"
+    synth.reset()
+    assert synth.left() == 0, "reset drops it"
+    0
+
+
+[[test]]
+fn test_vorbis_ident_refuses_what_it_does_not_play() -> i32
+    let raw: String = fixture_file("vorbis_a_stereo_48k", ".packets")
+    let file: PacketFile = packets_of(raw.as_view().as_bytes())
+    var ident: Vec<u8> = vec_new<u8>()
+    ident.push_span(file.packets[0])
+    assert playable_ident(@ident).unwrap().rate == 48000, "as it stands"
+    ident[IDENT_CHANNELS_AT] = 3
+    match playable_ident(@ident)
+        Ok(_) =>
+            assert false, "three channels"
+        Err(e) =>
+            match e
+                UnsupportedChannels(n) =>
+                    assert n == 3, "the count"
+                _ =>
+                    assert false, "UnsupportedChannels"
+    ident[IDENT_CHANNELS_AT] = 2
+    # 48000 is 0xBB80: without its high byte, 128 Hz.
+    ident[IDENT_RATE_AT + 1] = 0
+    match playable_ident(@ident)
+        Ok(_) =>
+            assert false, "128 Hz"
+        Err(e) =>
+            match e
+                UnsupportedRate(rate) =>
+                    assert rate == 128, "the rate"
+                _ =>
+                    assert false, "UnsupportedRate"
+    0
+
+
+[[test]]
+fn test_vorbis_format_and_header_errors_are_the_streams() -> i32
+    let raw: String = fixture_file("vorbis_a_stereo_48k", ".packets")
+    let file: PacketFile = packets_of(raw.as_view().as_bytes())
+    let ident: VorbisIdent = playable_ident(file.packets[0]).unwrap()
+    let info: AudioFormat = vorbis_format(@ident, 7)
+    assert info.rate == 48000 and info.channels == 2, "the identification header's"
+    assert info.frames == 7, "as long as asked"
+    match vorbis_header(parse_vorbis_ident(file.packets[1]))
+        Ok(_) =>
+            assert false, "a comment header is not an identification header"
+        Err(e) =>
+            match e
+                BadVorbis(why) =>
+                    assert why == VorbisError.BadPacketType, "the parser's error"
+                _ =>
+                    assert false, "BadVorbis"
     0

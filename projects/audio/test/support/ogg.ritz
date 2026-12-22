@@ -1,0 +1,162 @@
+# The Ogg Vorbis tests' files: a fixture's packets laid out in pages of the
+# test's choosing, with the granule positions their blocks add up to.
+import ritzlib.gvec { Vec, vec_from_span, vec_new }
+import ritzlib.option { Option }
+
+import audio.vorbis { HEADER_PACKETS, VorbisSynth, overlap_frames }
+import audio.vorbis_setup { VorbisIdent, VorbisSetup, parse_vorbis_ident, parse_vorbis_setup }
+import media.ogg { OggReader, ogg_crc }
+
+pub const CONTINUED: u8 = 0x01
+pub const BOS: u8 = 0x02
+pub const EOS: u8 = 0x04
+pub const NO_GRANULE: i64 = -1
+
+const VERSION: u8 = 0
+const CRC_AT: i64 = 22
+const FULL_SEGMENT: i64 = 255
+const U32_LEN: i64 = 4
+const U64_LEN: i64 = 8
+
+# A stream's packets, headers first, and where the output stands after each.
+pub struct Stream
+    packets: Vec<Vec<u8>>
+    ends: Vec<i64>              # 0 for a header
+
+impl Stream
+    # The bytes of packet `i`.
+    pub fn packet(self: @Stream, i: i64) -> [u8]
+        let packet: @Vec<u8> = @self.packets[i]
+        packet[0..packet.len()]
+
+    # Where the output stands after the last packet, its block uncut.
+    pub fn end(self: @Stream) -> i64
+        self.ends[self.ends.len() - 1]
+
+# The packets of the Ogg file `ogg`, each padded with zeros, which Vorbis
+# ignores, to at least `least` bytes.
+[[test_helper]]
+pub fn stream_of(ogg: [u8], least: i64) -> Stream
+    var s = Stream { packets: vec_new<Vec<u8>>(), ends: vec_new<i64>() }
+    var r = OggReader.new(ogg)
+    loop
+        match r.next_packet()
+            Ok(found) =>
+                match found
+                    Some(p) =>
+                        var copy: Vec<u8> = vec_from_span<u8>(p.bytes)
+                        while copy.len() < least
+                            copy.push(0)
+                        s.packets.push(copy)
+                    None => break
+            Err(_) =>
+                assert false, "the fixture's pages read"
+                break
+    let ident: VorbisIdent = parse_vorbis_ident(s.packet(0)).unwrap()
+    let setup: VorbisSetup = parse_vorbis_setup(s.packet(2), @ident).unwrap()
+    let synth = VorbisSynth.new(setup)
+    var at: i64 = 0
+    var prev: i64 = 0
+    for i in 0..s.packets.len()
+        if i >= HEADER_PACKETS
+            let n: i64 = synth.block_size(s.packet(i)).unwrap()
+            at += overlap_frames(prev, n)
+            prev = n
+        s.ends.push(at)
+    s
+
+# Writes the pages of one stream after another into `out`.
+pub struct OggWriter
+    out: Vec<u8>
+    serial: u32
+    sequence: i64
+    laces: Vec<u8>              # the page being gathered
+    body: Vec<u8>
+
+impl OggWriter
+    pub fn new(serial: u32) -> OggWriter
+        OggWriter {
+            out: vec_new<u8>(), serial: serial, sequence: 0,
+            laces: vec_new<u8>(), body: vec_new<u8>()
+        }
+
+    # Starts another stream: its serial, its pages from 0.
+    pub fn start(self: @&OggWriter, serial: u32)
+        self.serial = serial
+        self.sequence = 0
+
+    # Gathers `bytes` for the next page: a packet's end when `ends`, else a
+    # piece of one, a multiple of 255 bytes long.
+    pub fn put(self: @&OggWriter, bytes: [u8], ends: bool)
+        self.body.push_span(bytes)
+        for _ in 0..(bytes.len / FULL_SEGMENT)
+            self.laces.push(FULL_SEGMENT as u8)
+        if ends
+            self.laces.push((bytes.len % FULL_SEGMENT) as u8)
+
+    # Writes the page gathered.
+    pub fn page(self: @&OggWriter, flags: u8, granule: i64)
+        let at: i64 = self.out.len()
+        self.out.push_span("OggS".as_bytes())
+        self.out.push(VERSION)
+        self.out.push(flags)
+        self.number(granule as u64, U64_LEN)
+        self.number(self.serial as u64, U32_LEN)
+        self.number(self.sequence as u64, U32_LEN)
+        self.number(0, U32_LEN)
+        self.out.push(self.laces.len() as u8)
+        self.out.push_span(@self.laces)
+        self.out.push_span(@self.body)
+        let crc: u32 = ogg_crc(self.out[at..self.out.len()])
+        for i in 0..U32_LEN
+            self.out[at + CRC_AT + i] = ((crc >> (8 * i as u32)) & 0xFF) as u8
+        self.sequence += 1
+        self.laces.clear()
+        self.body.clear()
+
+    # The file so far.
+    pub fn bytes(self: @OggWriter) -> [u8]
+        self.out[0..self.out.len()]
+
+    fn number(self: @&OggWriter, v: u64, len: i64)
+        for i in 0..len
+            self.out.push(((v >> (8 * i as u64)) & 0xFF) as u8)
+
+    # The three header packets of `s`: a BOS page, then a page of two.
+    pub fn headers(self: @&OggWriter, s: @Stream)
+        self.put(s.packet(0), true)
+        self.page(BOS, 0)
+        self.put(s.packet(1), true)
+        self.put(s.packet(2), true)
+        self.page(0, 0)
+
+    # `s`, `per_page` audio packets a page, each granule moved by `offset`
+    # and the last one `cut` frames short.
+    pub fn whole_packets(self: @&OggWriter, s: @Stream, per_page: i64, offset: i64, cut: i64)
+        self.headers(s)
+        let last: i64 = s.packets.len() - 1
+        for i in HEADER_PACKETS..(last + 1)
+            self.put(s.packet(i), true)
+            if i == last
+                self.page(EOS, s.ends[i] + offset - cut)
+            else if (i - HEADER_PACKETS + 1) % per_page == 0
+                self.page(0, s.ends[i] + offset)
+
+    # `s` with its audio packets each over two pages: a page has the end of
+    # one and the beginning of the next. The last page has the end of one and
+    # then the last `whole` packets, its granule `cut` frames short. Packets
+    # must be over 255 bytes.
+    pub fn split_packets(self: @&OggWriter, s: @Stream, whole: i64, cut: i64)
+        self.headers(s)
+        let split_end: i64 = s.packets.len() - whole
+        for i in HEADER_PACKETS..split_end
+            let p: [u8] = s.packet(i)
+            self.put(p[0..FULL_SEGMENT], false)
+            if i == HEADER_PACKETS
+                self.page(0, NO_GRANULE)
+            else
+                self.page(CONTINUED, s.ends[i - 1])
+            self.put(p[FULL_SEGMENT..p.len], true)
+        for i in split_end..s.packets.len()
+            self.put(s.packet(i), true)
+        self.page(CONTINUED | EOS, s.end() - cut)
