@@ -62,11 +62,23 @@ the framebuffer, not by trusting a process's word.
           Alt+Shift+Tab move the focus, Alt+Shift+[ and Alt+Shift+] move the
           focused pane, Alt+2..Alt+0 show each empty desktop (the screen
           changes on the first) and Alt+1 brings desktop 1's panes back.
+  DOOM    Alt+`, `doom` and Enter ask the session for `launch doom`; its
+          menu and then a game over the status bar are on the screen, and
+          the menu's QUIT, from Escape, ends it.
+  CHOOSE  Alt+` and `hello.txt` list /share/m6/hello.txt; Ctrl+Enter puts
+          the "Open with" chooser up, Enter on its first row asks for `open
+          --with buddhafinger`, and the window the session starts shows the
+          file's first line in its own pixels. `:q` closes it.
   FIND    Alt+` and `e1m1` list DOOM's WAD, /share/doom/e1m1.wad, from
           prism-wm's file index (its line `prism-wm: launcher files for
           e1m1: N`, N > 0).
   OPEN    Enter on that row asks the session to `open /share/doom/e1m1.wad`;
-          the session launches doom, the WAD's app, and prismd connects it.
+          the session launches doom, the WAD's app, prismd connects it, and
+          its game is over the WAD's own STBAR. The menu's QUIT ends it.
+  RUN     Alt+`, `echo m6-ok` and Enter ask the session to run the line: a
+          new terminal pane shows m6-ok and stays until a key is typed.
+
+A failure in DOOM to RUN also names its step: `FAIL: M6 <STEP>`.
 
   prism_m1.py edit --qmp SOCK --serial LOG --shots DIR --timeout S \
       -- QEMU ARGV...
@@ -220,6 +232,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -531,6 +544,27 @@ FIND_QUERY = "e1m1"
 FIND_WAD = "/share/doom/e1m1.wad"
 FIND_ASKED = f"prism-wm: asked the session: open {FIND_WAD}"
 _WM_FILES = re.compile(r"prism-wm: launcher files for (\S*): (\d+)$", re.M)
+DOOM_ASKED = f"prism-wm: asked the session: launch {DOOM_APP}"
+# The share of the screen DOOM's menu gives its background: the menu is two
+# words on one colour, and a desktop of panes over the wallpaper has none
+# that wide.
+DOOM_MENU_SHARE = 0.6
+# The chooser leg: a text file of the image's, opened with the chooser's
+# first app.
+CHOOSER_UP = "prism-wm: the chooser is up"
+CHOOSER_DOWN = "prism-wm: the chooser is down"
+CHOOSE_QUERY = "hello.txt"
+CHOOSE_FILE = f"/share/m6/{CHOOSE_QUERY}"
+CHOOSE_APP = "buddhafinger"
+CHOOSE_ASKED = f"prism-wm: asked the session: open --with {CHOOSE_APP} {CHOOSE_FILE}"
+CHOOSE_FIXTURE = HERE.parent / "test" / "fixtures" / "m6" / CHOOSE_QUERY
+# The command-line leg: a line no app or program matches, run in a pane.
+RUN_LINE = "echo m6-ok"
+RUN_TEXT = "m6-ok"
+RUN_ASKED = f"prism-wm: asked the session: run {RUN_LINE}"
+RUN_APP = "prismterm"
+# How long the finished line's pane must keep its output.
+RUN_STAYS_S = 2.0
 # The music leg: Music from the launcher, then a WAV from the launcher's
 # file rows, which the session opens in jamz-window.
 MUSIC_QUERY = "music"
@@ -1852,6 +1886,21 @@ def selftest() -> int:
         return EXIT_FAIL
     if not _view_selftest():
         return EXIT_FAIL
+    if readable(["m6-ok", ""]) <= readable(["????? ??", "?  ???", "??"]):
+        print("FAIL: selftest readable: rows of unknown cells are not text")
+        return EXIT_FAIL
+    menu = _blank_rgb(64, 48, (40, 40, 40))
+    if doom_menu_shown(Frame(64, 48, bytes(menu))):
+        print("FAIL: selftest doom_menu_shown: one solid colour is DOOM loading")
+        return EXIT_FAIL
+    menu[:3] = bytes((255, 255, 255))
+    if not doom_menu_shown(Frame(64, 48, bytes(menu))):
+        print("FAIL: selftest doom_menu_shown: ink on one colour is the menu")
+        return EXIT_FAIL
+    halves = (bytes((40, 40, 40)) * 32 + bytes((9, 9, 9)) * 32) * 48
+    if doom_menu_shown(Frame(64, 48, halves)):
+        print("FAIL: selftest doom_menu_shown: two halves of a screen are no menu")
+        return EXIT_FAIL
     if greeter_screen(Frame(64, 48, bytes(_blank_rgb(64, 48, prism_session.FBCON_BG)))) is not None:
         print("FAIL: selftest greeter_screen: a bare console is neither the splash nor the login")
         return EXIT_FAIL
@@ -1898,7 +1947,7 @@ def selftest() -> int:
     if track_sent(16) != f"session: sent `open {TRACK_WAV}` to pid 16":
         print(f"FAIL: selftest track sent {track_sent(16)!r}")
         return EXIT_FAIL
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, pane gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, launcher files, launcher frame, music opens)")
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, pane gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, launcher files, launcher frame, doom's menu, a window's face, music opens)")
     return 0
 
 
@@ -3201,21 +3250,26 @@ def revoked(text: str, conn: int) -> bool:
     return any(int(m.group(1)) == conn for m in _REVOKED.finditer(text))
 
 
-def window_lines(frame: Frame, rect: tuple[int, int, int, int]) -> list[str]:
+def readable(lines: list[str]) -> int:
+    """How many characters of `lines` the decoder knew: neither blank nor
+    the `?` it gives a cell no glyph fits."""
+    return sum(c not in " ?" for line in lines for c in line)
+
+
+def window_lines(frame: Frame, rect: tuple[int, int, int, int],
+                 paper: bytes | None = None) -> list[str]:
     """The text drawn inside `rect` of `frame`, read in whichever of prism's
     faces reads the most: a window picks its face from its own width, not
-    the screen's."""
+    the screen's. `paper` is what its blank cells show when they are glass
+    (`glass_paper`)."""
     x, y, w, h = rect
-    best: list[str] = []
-    for face in _faces()[1].values():
-        fw, fh, _ = face
-        lines = prism_session.decode(
-            frame.width, frame.height, frame.rgb, face,
-            origin=(x, y), cols=max(w // fw, 1), rows=max(h // fh, 1),
+    return max((
+        prism_session.decode(
+            frame.width, frame.height, frame.rgb, (fw, fh, glyphs),
+            origin=(x, y), cols=max(w // fw, 1), rows=max(h // fh, 1), paper=paper,
         )
-        if len([l for l in lines if l.strip()]) > len([l for l in best if l.strip()]):
-            best = lines
-    return best
+        for fw, fh, glyphs in _faces()[1].values()
+    ), key=readable)
 
 
 def _edit(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
@@ -3298,35 +3352,200 @@ def edit(args: argparse.Namespace) -> int:
         print(state.timeline.report(state.shots))
 
 
-def _find_and_open(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
-    """FIND and OPEN: the WAD from prism-wm's file index, opened in DOOM."""
-    serial = state.serial_path
-    since = len(_serial(serial))
-    before = len(prismd_connections(_serial(serial)))
+def _launcher_query(state: Watch, qmp: fbcon_screen.Qmp, query: str, files: bool) -> int | None:
+    """Alt+` and `query` in the launcher; with `files`, wait for its file
+    rows. The serial log's length before the chord, or None."""
+    since = len(_serial(state.serial_path))
     state.send(qmp, LAUNCHER_CHORD)
     if not _wait_line(state, qmp, LAUNCHER_UP, since):
+        return None
+    state.send(qmp, type_keys(query))
+    if files:
+        listed = state.wait(qmp, f"prism-wm's file index to list {query}",
+                            lambda _q: files_listed(_serial_since(state, since), query) or None)
+        if listed is None:
+            return None
+        print(f"FIND {query} listed {listed} files from prism-wm's file index")
+    return since
+
+
+def _app_connected(state: Watch, qmp: fbcon_screen.Qmp, app: str, since: int,
+                   before: int) -> tuple[Launched, Connection] | None:
+    """The session's launched line for `app` since `since`, and prismd's
+    connection for it, past the first `before`."""
+    launched = state.wait(qmp, f"prism-session to launch {app}",
+                          lambda _q: parse_launched(_serial_since(state, since), app))
+    if launched is None:
+        return None
+    conn = state.wait(
+        qmp, f"prismd's connection for {app}",
+        lambda _q: new_connection(prismd_connections(_serial(state.serial_path)), before, launched.pid),
+    )
+    return None if conn is None else (launched, conn)
+
+
+def _connection_gone(state: Watch, qmp: fbcon_screen.Qmp, app: str, since: int, conn: Connection) -> bool:
+    return state.wait(qmp, f"{app} to quit and give connection {conn.id} back",
+                      lambda _q: revoked(_serial_since(state, since), conn.id) or None) is not None
+
+
+def doom_menu_shown(frame: Frame) -> bool:
+    """Whether `frame` is DOOM's menu: words on one colour that covers
+    DOOM_MENU_SHARE of the screen, and not the one solid colour DOOM shows
+    while it loads."""
+    step = prism_session.FRAME_STEP
+    seen = Counter(
+        frame.rgb[at:at + 3]
+        for y in range(0, frame.height, step)
+        for at in range(y * frame.width * 3, (y + 1) * frame.width * 3, step * 3)
+    )
+    return len(seen) > 1 and max(seen.values()) >= DOOM_MENU_SHARE * seen.total()
+
+
+def _play_and_quit(state: Watch, qmp: fbcon_screen.Qmp, tag: str, since: int, conn: Connection) -> bool:
+    """NEW GAME from DOOM's menu shows its game over the WAD's status bar;
+    the menu's QUIT ends DOOM."""
+    if state.wait_frame(qmp, "doom's menu", doom_menu_shown) is None:
         return False
-    state.send(qmp, type_keys(FIND_QUERY))
-    listed = state.wait(qmp, f"prism-wm's file index to list {FIND_QUERY}",
-                        lambda _q: (files_listed(_serial_since(state, since), FIND_QUERY) or None))
-    if listed is None:
+    state.send(qmp, DOOM_NEW_GAME)
+    if state.wait_frame(
+        qmp, "doom's game over the WAD's STBAR",
+        lambda f: prism_session.doom_bar_shown(f.width, f.height, f.rgb),
+    ) is None:
         return False
-    print(f"FIND {FIND_QUERY} listed {listed} files from prism-wm's file index")
+    print(f"{tag} DOOM's game is up, the WAD's STBAR under the view")
+    state.send(qmp, DOOM_QUIT_MENU)
+    if not _connection_gone(state, qmp, DOOM_APP, since, conn):
+        return False
+    print(f"{tag} Escape and the menu's QUIT ended DOOM: connection {conn.id} revoked")
+    return True
+
+
+def _launch_doom(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """DOOM: the registered app by its name."""
+    before = len(prismd_connections(_serial(state.serial_path)))
+    since = _launcher_query(state, qmp, DOOM_APP, False)
+    if since is None:
+        return False
+    state.send(qmp, "ret")
+    if not (_wait_line(state, qmp, DOOM_ASKED, since) and _wait_line(state, qmp, LAUNCHER_DOWN, since)):
+        return False
+    started = _app_connected(state, qmp, DOOM_APP, since, before)
+    if started is None:
+        return False
+    launched, conn = started
+    print(f"DOOM Enter asked the session to launch {DOOM_APP}: {launched.line}, prismd connection {conn.id}")
+    return _play_and_quit(state, qmp, "DOOM", since, conn)
+
+
+def _choose_app(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """CHOOSE: Ctrl+Enter on a file, then the chooser's first app."""
+    before = len(prismd_connections(_serial(state.serial_path)))
+    since = _launcher_query(state, qmp, CHOOSE_QUERY, True)
+    if since is None:
+        return False
+    state.send(qmp, "ctrl-ret")
+    if not _wait_line(state, qmp, CHOOSER_UP, since):
+        return False
+    print(f"CHOOSE Ctrl+Enter on {CHOOSE_FILE} put the chooser up")
+    state.send(qmp, "ret")
+    if not (_wait_line(state, qmp, CHOOSE_ASKED, since) and _wait_line(state, qmp, CHOOSER_DOWN, since)):
+        return False
+    started = _app_connected(state, qmp, CHOOSE_APP, since, before)
+    if started is None:
+        return False
+    launched, conn = started
+    print(f"CHOOSE Enter on its first row asked for {CHOOSE_APP}: {launched.line}, prismd connection {conn.id}")
+    first = CHOOSE_FIXTURE.read_text().splitlines()[0]
+
+    def drawn(_q) -> tuple[int, int, int, int] | None:
+        rect = window_rect(_serial_since(state, since), conn.id, conn.pid)
+        frame = None if rect is None else state.shot(qmp)
+        if frame is None:
+            return None
+        return rect if any(line.endswith(first) for line in window_lines(frame, rect)) else None
+
+    rect = state.wait(qmp, f"{first!r} in {CHOOSE_APP}'s window", drawn)
+    if rect is None:
+        return False
+    print(f"CHOOSE {CHOOSE_APP} at {rect[0]},{rect[1]} {rect[2]}x{rect[3]} shows the file's first line {first!r}")
+    state.send(qmp, type_keys(":q") + " ret")
+    if not _connection_gone(state, qmp, CHOOSE_APP, since, conn):
+        return False
+    print(f"CHOOSE :q closed it: connection {conn.id} revoked")
+    return True
+
+
+def _find_and_open(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """FIND and OPEN: the WAD from prism-wm's file index, opened in DOOM."""
+    before = len(prismd_connections(_serial(state.serial_path)))
+    since = _launcher_query(state, qmp, FIND_QUERY, True)
+    if since is None:
+        return False
     state.send(qmp, "ret")
     if not (_wait_line(state, qmp, FIND_ASKED, since) and _wait_line(state, qmp, LAUNCHER_DOWN, since)):
         return False
-    launched = state.wait(qmp, "prism-session to launch doom",
-                          lambda _q: parse_launched(_serial_since(state, since), DOOM_APP))
-    if launched is None:
+    started = _app_connected(state, qmp, DOOM_APP, since, before)
+    if started is None:
         return False
-    conn = state.wait(
-        qmp, "prismd's connection for doom",
-        lambda _q: new_connection(prismd_connections(_serial(serial)), before, launched.pid),
-    )
-    if conn is None:
-        return False
+    launched, conn = started
     print(f"OPEN Enter asked the session to open {FIND_WAD}: {launched.line}, "
           f"prismd connection {conn.id} for pid {conn.pid}")
+    return _play_and_quit(state, qmp, "OPEN", since, conn)
+
+
+def _run_line(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """RUN: a command line in a terminal pane, which keeps its output until
+    a key is typed."""
+    before = len(prismd_connections(_serial(state.serial_path)))
+    since = _launcher_query(state, qmp, RUN_LINE, False)
+    if since is None:
+        return False
+    state.send(qmp, "ret")
+    if not (_wait_line(state, qmp, RUN_ASKED, since) and _wait_line(state, qmp, LAUNCHER_DOWN, since)):
+        return False
+    started = _app_connected(state, qmp, RUN_APP, since, before)
+    if started is None:
+        return False
+    launched, conn = started
+    print(f"RUN Enter asked the session to run `{RUN_LINE}`: {launched.line}, prismd connection {conn.id}")
+
+    def printed(_q) -> bool:
+        rect = window_rect(_serial_since(state, since), conn.id, conn.pid)
+        frame = None if rect is None else state.shot(qmp)
+        if frame is None:
+            return False
+        paper = glass_paper(frame.width, frame.height)
+        return RUN_TEXT in (line.strip() for line in window_lines(frame, rect, paper))
+
+    if state.wait(qmp, f"{RUN_TEXT} in the new terminal pane", printed) is None:
+        return False
+    time.sleep(RUN_STAYS_S)
+    if revoked(_serial_since(state, since), conn.id) or not printed(qmp):
+        print(f"FAIL: the pane did not keep {RUN_TEXT} for {RUN_STAYS_S:.0f} s after the line finished")
+        return False
+    print(f"RUN the new terminal pane shows {RUN_TEXT} and keeps it once the line has finished")
+    state.send(qmp, "ret")
+    if not _connection_gone(state, qmp, RUN_APP, since, conn):
+        return False
+    print("RUN a key closed the finished pane")
+    return True
+
+
+# M6's gate, each step from the launcher, by the name its failure gives.
+M6_STEPS = (
+    ("DOOM", _launch_doom),
+    ("CHOOSE", _choose_app),
+    ("OPEN", _find_and_open),
+    ("RUN", _run_line),
+)
+
+
+def _m6(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    for name, step in M6_STEPS:
+        if not step(state, qmp):
+            print(f"FAIL: M6 {name}")
+            return False
     return True
 
 
@@ -3693,14 +3912,16 @@ def launch(args: argparse.Namespace) -> int:
             return EXIT_FAIL
         if not _chords(state, qmp):
             return EXIT_FAIL
-        if not _find_and_open(state, qmp):
+        if not _m6(state, qmp):
             return EXIT_FAIL
         print("PASS: Alt+` and `calc` launched calc from prism-wm's launcher, floating "
               "and centred at its fixed size, and 12*3 showed 36, typed and clicked; a click "
               "on the terminal took the keyboard back; `open` showed a PNG in "
               "the image viewer, Right showed a JPEG, = zoomed and Escape quit it; every "
               "M3 chord reached prism-wm once and tiled, focused, moved and switched; "
-              "Alt+` and `e1m1` found DOOM's WAD in prism-wm's file index and Enter opened it in DOOM")
+              "from Alt+`, `doom` started DOOM, Ctrl+Enter on hello.txt opened it in the chooser's "
+              "Buddhafinger, `e1m1` found DOOM's WAD and Enter opened it in DOOM, and `echo m6-ok` "
+              "ran in a pane that kept its output")
         return 0
     except (OSError, ConnectionError) as e:
         print(f"FAIL: QMP: {e}")

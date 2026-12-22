@@ -19,7 +19,7 @@ import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 
-import input.key_event { KeyBytes, encode_key }
+import input.key_event { KeyBytes, encode_key, key_bytes }
 import input.keyboard { ScrollKey, scroll_key }
 import term.control { ControlPort, RelayError }
 import term.display {
@@ -47,6 +47,14 @@ const MIN_ROWS: i64 = 1
 # Configure cannot make the grid allocate its way out of the process.
 const MAX_COLS: i64 = 240
 const MAX_ROWS: i64 = 120
+# The row a held terminal adds under a finished program's output.
+pub const HELD_NOTICE: StrView = "[finished: press a key to close]"
+
+# What the terminal does once its program has exited.
+enum AtExit
+    Close                   # end with it
+    Hold                    # keep its output on the screen, when it left any
+    Held                    # it has exited: the next key typed ends the terminal
 
 # One terminal pane: its shell, its grid, and the rows still to paint.
 pub struct TermApp
@@ -60,6 +68,7 @@ pub struct TermApp
     width: u32              # the surface's last size, for re-laying the grid on a zoom
     height: u32
     copied: Option<String>  # the text this terminal offered, until another offer replaces it
+    at_exit: AtExit
 
 impl TermApp
     # A terminal for `terminal`, its grid `cols` by `rows` on a surface
@@ -77,7 +86,33 @@ impl TermApp
             width: width,
             height: 0,
             copied: None,
+            at_exit: AtExit.Close,
         }
+
+    # Keep the program's output on the screen after it exits, until a key is
+    # typed. A program that leaves the screen blank, as a full-screen one
+    # does, still ends the terminal with it.
+    pub fn hold_output(self: @&TermApp)
+        self.at_exit = AtExit.Hold
+
+    # Whether the program has exited and its output is being kept.
+    pub fn is_held(self: @TermApp) -> bool
+        match self.at_exit
+            Held => true
+            Close | Hold => false
+
+    # The program has exited and its last output is on the grid.
+    fn finish(self: @&TermApp)
+        match self.at_exit
+            Close => self.running = false
+            Hold =>
+                if self.cells.shown_text().is_empty()
+                    self.running = false
+                    return
+                self.at_exit = AtExit.Held
+                self.cells.write("\r\n")
+                self.cells.write(HELD_NOTICE)
+            Held => pass
 
     # The face the terminal draws with.
     pub fn face(self: @TermApp) -> Face
@@ -175,8 +210,9 @@ impl TermApp
     # terminal does. A scrollback key (Shift+PgUp/PgDn, Shift+Home/End)
     # moves the viewport on its press and the shell never sees it; any
     # other key goes to the shell, and one that types text rather than a key
-    # sequence brings the viewport back to the live bottom first. True when
-    # the viewport moved or bytes went to the pty.
+    # sequence brings the viewport back to the live bottom first. On a held
+    # terminal a key that would type ends it instead. True when the viewport
+    # moved or bytes went to the pty.
     pub fn key(self: @&TermApp, key: KeyInput) -> bool
         match scroll_key(key.code, key.mods)
             Some(request) =>
@@ -191,6 +227,10 @@ impl TermApp
                     return false
                 return self.zoom_by(step)
             None => pass
+        if self.is_held()
+            if key.pressed and not key.repeat and key_bytes(key.code, key.mods).len > 0
+                self.running = false
+            return false
         let flags: u32 = self.cells.key_flags()
         let typed: KeyBytes = encode_key(key.code, key.mods, key_action(@key), flags)
         if typed.len == 0
@@ -370,14 +410,15 @@ pub fn step<D: DisplayPort>(app: @&TermApp, display: @&D) -> bool
                     changed = true
             None => break
     if app.terminal.ended() and app.terminal.exited()
-        app.running = false
+        app.finish()
     if frame(app, display)
         changed = true
     changed
 
-# Run the terminal until Close or the shell exits, relaying the program's
-# session-control requests to `control`, then release the pty. The caller
-# has already created the surface at `size`.
+# Run the terminal until Close, or until the shell exits and nothing of its
+# output is held, relaying the program's session-control requests to
+# `control`, then release the pty. The caller has already created the
+# surface at `size`.
 pub fn run<D: DisplayPort, C: ControlPort>(app: @&TermApp, display: @&D, control: @&C)
     display.set_title("prismterm")
     let size: Size = display.size()
