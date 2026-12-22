@@ -4226,6 +4226,7 @@ fn size_or_minus_one(path: StrView) -> i64
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `dir_open` | `fn(path: StrView) -> Result<DirIter, Errno>` | Open a directory (`Err(NoEnt)`, `Err(NotDir)`, ...) |
+| `dir_adopt` | `fn(fd: i32) -> Result<DirIter, Errno>` | Iterate a directory already open as `fd`, which the iterator closes |
 
 **Methods** (`impl DirIter`, AGAST #4445):
 
@@ -4306,8 +4307,8 @@ extension.
 | `temp_dir_from` | `fn(tmpdir: Option<StrView>) -> Result<StrView, Errno>` | `temp_dir`'s rule for a given `$TMPDIR` (`None`: unset) |
 
 `mkdir`, `mkdir_all`, `unlink`, `rmdir`, `remove_dir_all`, `list_dir`, `temp_dir` and `cwd` work on Linux and Harland. Harland's
-kernel gives every process `TMPDIR=/tmp`, a directory only RAM holds, so
-`temp_dir` there names a scratch directory that is empty at every boot.
+kernel gives a process `TMPDIR=/tmp`, a directory only RAM holds, unless its
+spawn names another: a login's is a directory of its home, empty at login.
 
 ```ritz
 import ritzlib.fs
@@ -4566,6 +4567,7 @@ never followed.
 | `ConfinedRoot.mkdir_all` | `fn(self: @ConfinedRoot, rel: StrView, mode: i32) -> Result<(), ConfineError>` | Create the directory and its missing parents |
 | `ConfinedRoot.remove` | `fn(self: @ConfinedRoot, rel: StrView) -> Result<(), ConfineError>` | Remove a file or symlink (never its target); `Io(NoEnt)`, `Io(IsDir)` |
 | `ConfinedRoot.remove_dir` | `fn(self: @ConfinedRoot, rel: StrView) -> Result<(), ConfineError>` | Remove an empty directory; `Io(NotEmpty)`, `Io(NotDir)` |
+| `ConfinedRoot.remove_dir_all` | `fn(self: @ConfinedRoot, rel: StrView) -> Result<(), ConfineError>` | Remove a directory and everything in it, links themselves and never their targets; `Io(NoEnt)`, `Symlink` or `Io(NotDir)` for a link or file at `rel`, `TooLong` past 128 levels |
 | `ConfinedRoot.symlink` | `fn(self: @ConfinedRoot, rel: StrView, target: StrView) -> Result<(), ConfineError>` | Create a link holding `target`, which is only text; `Nul`, `Empty`, `TooLong`, `Io(Exist)` |
 | `ConfinedRoot.close` | `fn(self: @&ConfinedRoot) -> Result<(), Errno>` | Close early; a second close is a no-op |
 | `ConfineError.name` | `fn(self: @ConfineError) -> StrView` | The variant's name: `"Escape"`, `"Io"`, ... |
@@ -5719,7 +5721,7 @@ close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
 | `stdin_from` / `stdout_to` / `stderr_to` | `fn(self: @&Command, fd: @Fd)` | The child's fd 0, 1 or 2 is `fd` |
 | `memory_limit` | `fn(self: @&Command, bytes: i64)` | Cap the child's address space (RLIMIT_AS, soft and hard) before it execs; a child that reaches it fails its next allocation. Linux only: Harland's `spawn` is `Err(NoSys)` with a limit set, so a capped child never runs uncapped |
 | `in_job` | `fn(self: @&Command, job: @Job)` | Start the child in `job` (`ritzlib.job`) instead of the caller's own job; the caller holds it with `JOB_RIGHT_SPAWN`, else `spawn` is `Err(Perm)`, and `Err(Srch)` once the job has ended. Harland only: `Err(NoSys)` on Linux |
-| `environment` | `fn(self: @&Command, entries: Span<StrView>)` | Give the child `entries` (`"KEY=VALUE"` views, alive until the spawn). On Linux that list replaces the caller's environment. On Harland the kernel still places `TMPDIR=/tmp` first and does not write a supplied copy of that same entry again; more than 64 entries is `Err(TooBig)` |
+| `environment` | `fn(self: @&Command, entries: Span<StrView>)` | Give the child `entries` (`"KEY=VALUE"` views, alive until the spawn). On Linux that list replaces the caller's environment. On Harland the kernel places `TMPDIR` first: the supplied one, else `/tmp`; more than 64 entries is `Err(TooBig)` |
 | `trace` | `fn(self: @&Command)` | Start the child under Harland's debug stub (`spawn_traced`): it stops before its first instruction for the debugger on COM2 (`projects/rdb/DESIGN.md`). Harland only: Linux's `spawn` is `Err(NoSys)` once traced; Harland's is `Err(Again)` while another program is traced |
 | `controlling_terminal` | `fn(self: @&Command)` | Start the child in a session of its own with its stdin, which must be a terminal (a pty's slave), as its controlling terminal, so it gets the terminal's signals (SIGWINCH, Ctrl-C). A stdin that is not a terminal makes the child exit 127. Linux only: Harland's `spawn` is `Err(NoSys)` with it set |
 | `own_group` | `fn(self: @&Command)` | Start the child as the leader of a new process group, so `stop_group` kills what it starts with it. Linux calls setpgid(2) in the forked child; Harland has no process groups (a job is its group: `in_job`, then `Job.end`), so there it changes nothing |
@@ -6203,8 +6205,8 @@ ritz1 compiles this module: `77_args` and the tier2 examples ported to it in
 Environment variable access from any function, whatever `main`'s signature.
 The first call reads the envp `_start` stored, or `/proc/self/environ` when
 that pointer is null, and caches it. Every key and value is a zero-copy
-`StrView` into that cache. On Harland the list starts with `TMPDIR=/tmp`;
-a spawn may add entries after it, and `env_get` returns the first match.
+`StrView` into that cache. On Harland the list starts with `TMPDIR`
+(`/tmp` unless the spawn gave another); a spawn's other entries follow, and `env_get` returns the first match.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|

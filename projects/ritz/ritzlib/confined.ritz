@@ -33,6 +33,8 @@
 
 import ritzlib.errno { Errno, errno_from_raw }
 import ritzlib.fd { Fd, fd_adopt }
+import ritzlib.fs { DirEntry, DirIter, dir_adopt }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_empty }
 import ritzlib.string { String, string_new }
@@ -43,6 +45,9 @@ import ritzlib.sys
 const CONFINE_PATH_MAX: i64 = 4096
 const CONFINE_ELOOP: i32 = 40       # ELOOP: O_NOFOLLOW met a symlink
 const CONFINE_EEXIST: i32 = 17      # EEXIST: mkdirat's target is already there
+# How deep a tree remove_dir_all takes down. Each level holds a descriptor and
+# a stack frame, and whoever filled the tree chose its depth.
+const CONFINE_DEPTH_MAX: i64 = 128
 # An intermediate component: a real directory that the walk does not follow.
 const CONFINE_DIR_OPEN: i32 = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
 
@@ -54,7 +59,7 @@ pub enum ConfineError
     Nul                 # a byte 0 inside the path
     Denied              # a component on the root's deny list
     Symlink             # the final component is a symlink and O_NOFOLLOW refused it
-    TooLong             # the joined path reached PATH_MAX
+    TooLong             # the joined path reached PATH_MAX, or a tree is too deep to remove
     NoMem               # the joined path could not be allocated
     Io(Errno)           # the kernel refused the walk (NoEnt, NotDir, ...)
 
@@ -243,6 +248,37 @@ fn confined_fd_unlink(root_fd: i32, path: StrView, flags: i32) -> Result<(), Con
         return Err(confine_io(rc))
     Ok(())
 
+# Open the directory `name`, one NUL-terminated component, under `parent`.
+# standard-exempt: raw-ptr-param: a name straight from getdents64 to openat(2)
+fn confined_dir_at(parent: i32, name: *u8) -> Result<DirIter, ConfineError>
+    let fd: i32 = sys_openat(parent, name, CONFINE_DIR_OPEN, 0)
+    if fd < 0
+        return Err(confine_io(fd))
+    match dir_adopt(fd)
+        Ok(dir) => Ok(dir)
+        Err(e) => Err(ConfineError.Io(e))
+
+# Remove everything in `dir`, at most `depth` levels down. Each name is
+# unlinked from the open directory, and one that turns out to be a directory
+# is opened from it with O_NOFOLLOW, so a name swapped for a link while this
+# runs is refused, not followed. A name already gone is no failure.
+fn confined_empty(dir: @&DirIter, depth: i64) -> Result<(), ConfineError>
+    if depth == 0
+        return Err(ConfineError.TooLong)
+    loop
+        let e: DirEntry = match dir.next_entry()
+            Some(found) => found
+            None => return Ok(())
+        if e.name.eq(".") or e.name.eq("..")
+            continue
+        var rc: i32 = sys_unlinkat(dir.fd, e.name.ptr, 0)
+        if rc < 0 and errno_from_raw(rc).code() == Errno.IsDir.code()
+            var below: DirIter = confined_dir_at(dir.fd, e.name.ptr)?
+            confined_empty(@&below, depth - 1)?
+            rc = sys_unlinkat(dir.fd, e.name.ptr, AT_REMOVEDIR)
+        if rc < 0 and errno_from_raw(rc).code() != Errno.NoEnt.code()
+            return Err(confine_io(rc))
+
 # symlinkat a link holding `target` as the last component of `path`.
 fn confined_fd_symlink(root_fd: i32, path: StrView, target: StrView) -> Result<(), ConfineError>
     let parent: ParentDir = confined_parent(root_fd, path)?
@@ -349,6 +385,24 @@ impl ConfinedRoot
     pub fn remove_dir(self: @ConfinedRoot, rel: StrView) -> Result<(), ConfineError>
         let path: String = self.join(rel)?
         confined_fd_unlink(self.dir, path.as_view(), AT_REMOVEDIR)
+
+    # Remove the directory `rel` under the root and everything in it. A
+    # symlink is removed itself wherever it is in the tree, and never
+    # followed, even one put there while this runs. Err(Io(NoEnt)) when
+    # nothing has that name; Err(Symlink) or Err(Io(NotDir)) for a link or a
+    # file at `rel`, which `remove` takes; Err(TooLong) for a tree more than
+    # 128 deep. The first error stops the walk, leaving what remains.
+    pub fn remove_dir_all(self: @ConfinedRoot, rel: StrView) -> Result<(), ConfineError>
+        let path: String = self.join(rel)?
+        let parent: ParentDir = confined_parent(self.dir, path.as_view())?
+        var cname: [4096]u8
+        confine_name(confine_last(path.as_view()), @cname[0])
+        var dir: DirIter = confined_dir_at(parent.fd, @cname[0])?
+        confined_empty(@&dir, CONFINE_DEPTH_MAX)?
+        let rc: i32 = sys_unlinkat(parent.fd, @cname[0], AT_REMOVEDIR)
+        if rc < 0
+            return Err(confine_io(rc))
+        Ok(())
 
     # Create `rel` under the root as a symlink holding `target`. The target
     # is only text: it is never resolved here, and every later operation on
