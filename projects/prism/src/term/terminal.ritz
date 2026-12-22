@@ -10,7 +10,7 @@
 import ritzlib.cap { CapHandle, CAP_TYPE_DISPLAY, seeded_handle, CAP_TYPE_POWER, seed_of_type, CAP_RIGHT_EXECUTE }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
-import ritzlib.fd { Fd }
+import ritzlib.fd { Fd, TryWrite }
 import ritzlib.ipc { Watch }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -19,6 +19,8 @@ import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.term { Pty, Winsize, get_winsize, pty_open, set_winsize }
 import ritzlib.timedread { wait_readable }
+
+import term.typed { TYPE_CHUNK, Typed }
 
 # The interactive shell the terminal runs by default.
 pub const RZSH: StrView = "/bin/rzsh"
@@ -133,30 +135,58 @@ pub fn terminal_spawn(
                     Ok(_) => pass
                     Err(e) => eprint("prismterm: power unavailable: {e.name()}\n")
             None => pass
+    # Harland has no O_NONBLOCK and needs none: its pty never makes the
+    # master wait.
+    let _set: Result<(), Errno> = pty.master_fd().set_nonblocking(true)
     # The child has its own handles on 0-2; keeping the parent's copies
     # would hide its end of input when it exits.
     release_child_slave(@&slave, @&pty)
-    Ok(Terminal { pty: pty, child: child, ended: false, cols: cols, rows: rows })
+    Ok(Terminal {
+        pty: pty,
+        child: child,
+        typed: Typed.new(),
+        ended: false,
+        cols: cols,
+        rows: rows,
+    })
 
 pub struct Terminal
     pty: Pty
     child: Child
+    typed: Typed        # for the program, not yet in the pty
     ended: bool         # the slave closed: no more output is coming
     cols: i64           # the grid size the pty was last told
     rows: i64
 
 impl Terminal
-    # Hand `bytes` to the program. False once its end is gone.
-    pub fn write(self: @Terminal, bytes: Span<u8>) -> bool
-        match self.pty.master_fd().write_all(bytes)
-            Ok(_) => true
-            Err(_) => false
+    # Hand `bytes` to the program, behind any it has not taken yet, without
+    # waiting: what does not go in now goes at the next `type_more`. False
+    # once its end is gone, or when too much waits already.
+    pub fn write(self: @&Terminal, bytes: Span<u8>) -> bool
+        let first: bool = self.typed.is_empty()
+        if not self.typed.push(bytes)
+            return false
+        if first then self.type_more() else true
 
-    # Hand `text` to the program (a terminal query's reply).
-    pub fn write_str(self: @Terminal, text: StrView) -> bool
-        match self.pty.master_fd().write_str(text)
-            Ok(_) => true
-            Err(_) => false
+    # Hand `text` to the program (a paste, a terminal query's reply).
+    pub fn write_str(self: @&Terminal, text: StrView) -> bool
+        self.write(text.as_bytes())
+
+    # Type the next TYPE_CHUNK of what waits, or what the pty has room for.
+    # Call it once a turn. False once the program's end is gone: nothing
+    # waits any more.
+    pub fn type_more(self: @&Terminal) -> bool
+        if self.typed.is_empty()
+            return true
+        match self.pty.master_fd().try_write(self.typed.next(TYPE_CHUNK))
+            Ok(wrote) =>
+                match wrote
+                    Wrote(n) => self.typed.wrote(n)
+                    WouldBlock => pass
+                true
+            Err(_) =>
+                self.typed = Typed.new()
+                false
 
     # The program's output waiting now, without blocking. Ended means the
     # slave is closed: the caller drains until then before reaping, so the
@@ -200,9 +230,10 @@ impl Terminal
         let _sized: Result<(), Errno> = set_winsize(self.pty.master_fd(), @winsize(cols, rows))
 
     # Add the pty to `watch`: the program's output, or its end, wakes the
-    # wait. False when the watch is full.
+    # wait. False when the watch is full, or bytes wait to be typed: the
+    # caller must look again soon.
     pub fn watch(self: @Terminal, watch: @&Watch) -> bool
-        watch.add_fd(self.pty.master_fd())
+        watch.add_fd(self.pty.master_fd()) and self.typed.is_empty()
 
     # True once the program has exited (and been reaped).
     pub fn exited(self: @&Terminal) -> bool

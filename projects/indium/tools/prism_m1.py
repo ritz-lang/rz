@@ -686,6 +686,19 @@ EDIT_APP = "buddhafinger"
 EDIT_FILE = "/tmp/native.txt"
 EDIT_TEXT = "native"
 EDIT_OPENED = f'"{EDIT_FILE}" [New]'
+# The clipboard leg of the edit stage: a terminal's screen copied, pasted at
+# another terminal's prompt, then into the editor's window.
+CLIP_WORD = "clipword"
+CLIP_LINE = f"clear; echo {CLIP_WORD}"
+COPY_KEYS = "ctrl-shift-c"
+PASTE_KEYS = "ctrl-shift-v"
+PROMPT = "rzsh>"
+CLIP_FILE = "/tmp/clip.txt"
+# `"+`, whose first key has the new window ask for the clipboard, then `p`
+# once a person would have typed it.
+EDITOR_REGISTER = "shift-apostrophe shift-equal"
+EDITOR_PUT = "p"
+CLIP_ARRIVES_S = 0.5
 _REVOKED = re.compile(r"prismd: connection (\d+) revoked")
 # prismd's line for a surface it made: where it put it, for which connection.
 # A toplevel no WM places stays there, centred on the screen.
@@ -1920,6 +1933,18 @@ def selftest() -> int:
     if [settle.see(s) for s in (3, 4, 4)] != [None, None, 4]:
         print("FAIL: selftest Settle: two shots in a row that agree are settled")
         return EXIT_FAIL
+    clip_cases = [
+        (copied_lines, ["clipword", "rzsh>", ""], True),
+        (copied_lines, ["rzsh> clear; echo clipword", "clipword", "rzsh>"], False),
+        (pasted_at_prompt, ["  Type 'help'", "", "rzsh> clipword rzsh>", ""], True),
+        (pasted_at_prompt, ["rzsh> clipword", "rzsh: clipword: not found", "rzsh> rzsh>"], False),
+        (pasted_at_prompt, ["rzsh>"], False),
+        (pasted_at_prompt, [], False),
+    ]
+    for verdict, lines, want in clip_cases:
+        if verdict(lines) != want:
+            print(f"FAIL: selftest {verdict.__name__} {lines!r}: want {want}")
+            return EXIT_FAIL
     files_cases = [
         ("prism-wm: launcher files for e1m1: 1\n", 1),
         ("prism-wm: launcher files for e1: 0\nprism-wm: launcher files for e1m1: 2\n", 2),
@@ -1953,7 +1978,7 @@ def selftest() -> int:
     if track_sent(16) != f"session: sent `open {TRACK_WAV}` to pid 16":
         print(f"FAIL: selftest track sent {track_sent(16)!r}")
         return EXIT_FAIL
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, pane gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, launcher files, launcher frame, doom's menu, a window's face, music opens)")
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, pane gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, clipboard copy and paste, launcher files, launcher frame, doom's menu, a window's face, music opens)")
     return 0
 
 
@@ -3362,6 +3387,114 @@ def _edit(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return True
 
 
+def copied_lines(lines: list[str]) -> bool:
+    """Whether a terminal shows what the clipboard leg copies: the word
+    alone on its line, and a prompt with nothing typed under it."""
+    shown = [line.strip() for line in lines if line.strip()]
+    return shown == [CLIP_WORD, PROMPT]
+
+
+def pasted_at_prompt(lines: list[str]) -> bool:
+    """Whether the copied lines wait at a prompt, unrun: all of them on its
+    line, and nothing under it. Run, they would leave the word's `not found`
+    and another prompt."""
+    shown = [line.strip() for line in lines if line.strip()]
+    return bool(shown) and shown[-1] == f"{PROMPT} {CLIP_WORD} {PROMPT}"
+
+
+def terminal_lines(frame: Frame, rect: tuple[int, int, int, int]) -> list[str]:
+    """The text of the terminal at `rect`, its glass over the wallpaper read
+    as blank."""
+    return window_lines(frame, rect, glass_paper(frame.width, frame.height))
+
+
+def _window_shows(state: Watch, qmp: fbcon_screen.Qmp, what: str,
+                  rect: tuple[int, int, int, int], read, predicate) -> list[str] | None:
+    """The lines `read` finds in `rect`'s own pixels once `predicate` holds
+    of them."""
+    def check(_q):
+        frame = state.shot(qmp)
+        if frame is None:
+            return None
+        lines = read(frame, rect)
+        return lines if predicate(lines) else None
+
+    return state.wait(qmp, what, check)
+
+
+def _open_window(state: Watch, qmp: fbcon_screen.Qmp, what: str, before: int, since: int,
+                 pid: int | None) -> tuple[Connection, tuple[int, int, int, int]] | None:
+    """The connection after the first `before`, and where its window is."""
+    serial = state.serial_path
+    conn = state.wait(qmp, f"prismd's connection for {what}",
+                      lambda _q: new_connection(prismd_connections(_serial(serial)), before, pid))
+    if conn is None:
+        return None
+    rect = state.wait(qmp, f"{what}'s window",
+                      lambda _q: window_rect(_serial_since(state, since), conn.id, conn.pid))
+    return None if rect is None else (conn, rect)
+
+
+def _clipboard(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """COPY, PASTE and PUT: one terminal's text, through prismd, at another
+    terminal's prompt and in the editor."""
+    serial = state.serial_path
+    start = last_shown(_serial(serial))
+    if start is None:
+        print("FAIL: COPY prism-wm never said what it shows")
+        return False
+    state.send(qmp, type_keys(CLIP_LINE) + " ret")
+    if state.wait_screen(qmp, f"{CLIP_WORD} over a prompt", lambda s: copied_lines(s.lines)) is None:
+        return False
+    state.send(qmp, COPY_KEYS)
+    print(f"COPY Ctrl+Shift+C in the first terminal, showing {CLIP_WORD!r} and a prompt")
+
+    since = len(_serial(serial))
+    before = len(prismd_connections(_serial(serial)))
+    if _chord(state, qmp, CHORD_STEPS[0], since, [start]) is None:
+        return False
+    second = _open_window(state, qmp, "the second terminal", before, since, None)
+    if second is None:
+        return False
+    conn, rect = second
+    if _window_shows(state, qmp, "the second terminal's prompt", rect, terminal_lines,
+                     lambda lines: any(line.startswith(PROMPT) for line in lines)) is None:
+        return False
+    state.send(qmp, PASTE_KEYS)
+    if _window_shows(state, qmp, "the copied text at the second terminal's prompt", rect,
+                     terminal_lines, pasted_at_prompt) is None:
+        return False
+    time.sleep(1.0)
+    if _window_shows(state, qmp, "the pasted text to stay unrun", rect, terminal_lines,
+                     pasted_at_prompt) is None:
+        return False
+    print(f"PASTE Ctrl+Shift+V in connection {conn.id}'s terminal typed the first terminal's "
+          "lines at its prompt, and ran none of them")
+
+    since = len(_serial(serial))
+    before = len(prismd_connections(_serial(serial)))
+    state.send(qmp, "ctrl-c " + type_keys(f"prism-open {CLIP_FILE}") + " ret")
+    launched = state.wait(qmp, f"prism-session to launch {EDIT_APP}",
+                          lambda _q: parse_launched(_serial_since(state, since), EDIT_APP))
+    if launched is None:
+        return False
+    editor = _open_window(state, qmp, EDIT_APP, before, since, launched.pid)
+    if editor is None:
+        return False
+    conn, rect = editor
+    if _window_shows(state, qmp, f"{EDIT_APP}'s new file", rect, window_lines,
+                     lambda lines: any(CLIP_FILE in line for line in lines)) is None:
+        return False
+    state.send(qmp, EDITOR_REGISTER)
+    time.sleep(CLIP_ARRIVES_S)
+    state.send(qmp, EDITOR_PUT)
+    if _window_shows(state, qmp, f'"+p to put {CLIP_WORD} in {EDIT_APP}', rect, window_lines,
+                     lambda lines: any(CLIP_WORD in line for line in lines)) is None:
+        return False
+    print(f'PUT "+p in {EDIT_APP}, connection {conn.id}, put the first terminal\'s text')
+    return True
+
+
 def edit(args: argparse.Namespace) -> int:
     state = _start(args)
     if state is None:
@@ -3373,8 +3506,11 @@ def edit(args: argparse.Namespace) -> int:
             return EXIT_FAIL
         if not _edit(state, qmp):
             return EXIT_FAIL
+        if not _clipboard(state, qmp):
+            return EXIT_FAIL
         print(f"PASS: prism-open opened {EDIT_FILE} in {EDIT_APP}'s own window, "
-              "which took the keys, saved and quit")
+              "which took the keys, saved and quit; one terminal's text was pasted at "
+              f"another's prompt, unrun, and put in {EDIT_APP}")
         return 0
     except (OSError, ConnectionError) as e:
         print(f"FAIL: QMP: {e}")
@@ -3549,8 +3685,7 @@ def _run_line(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
         frame = None if rect is None else state.shot(qmp)
         if frame is None:
             return False
-        paper = glass_paper(frame.width, frame.height)
-        return RUN_TEXT in (line.strip() for line in window_lines(frame, rect, paper))
+        return RUN_TEXT in (line.strip() for line in terminal_lines(frame, rect))
 
     if state.wait(qmp, f"{RUN_TEXT} in the new terminal pane", printed) is None:
         return False
@@ -3987,7 +4122,7 @@ def main(argv: list[str]) -> int:
     _live_args(g)
     lc = sub.add_parser("launch", help="boot QEMU to a prompt and launch calc from prism-wm's launcher")
     _live_args(lc)
-    ed = sub.add_parser("edit", help="boot QEMU to a prompt and prism-open a file in buddhafinger's window")
+    ed = sub.add_parser("edit", help="boot QEMU to a prompt, prism-open a file in buddhafinger's window, copy and paste")
     _live_args(ed)
     mu = sub.add_parser("music", help="boot QEMU to a prompt, start Music and play a WAV from the launcher")
     _live_args(mu)
