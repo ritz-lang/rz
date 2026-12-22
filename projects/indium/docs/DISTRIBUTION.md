@@ -733,7 +733,9 @@ outcome and puts every deviation next to the binary it concerns.
 
 `projects/indium/tools/indium_build.py` implements the rule: `plan`
 prints what ships and where, `stage` builds the planned packages and
-stages their ELFs into `/bin` and `/test`.
+stages their ELFs into `/bin` and `/test`. `host PACKAGE BIN` builds one
+hosted bin the image's recipe runs, such as authd's `adduser`, with the
+compiler `stage` gives that package.
 
 ### 5.2 Details
 

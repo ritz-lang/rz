@@ -618,6 +618,54 @@ def test_stage_fails_when_a_planned_elf_is_missing(ws):
     assert "FAIL: ed built no ed.harland.elf" in r.stdout
 
 
+# --- host tools --------------------------------------------------------------
+
+
+def _hosted_rz(w) -> None:
+    """A fake rz that builds the hosted bin its --bin names."""
+    _exe(w["root"] / "rz", f'echo "rz $*" >> {w["log"]}\n'
+         'd="$PKGS_ROOT/$2/build/debug"; mkdir -p "$d"; prev=\n'
+         'for a in "$@"; do [ "$prev" = --bin ] && : > "$d/$a"; prev=$a; done\n')
+
+
+def test_host_builds_only_the_named_bin_with_the_image_compiler(ws):
+    _hosted_rz(ws)
+    r = run(ws, "host", "plain", "tool", COMPILER="ritz1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert ws["log"].read_text().splitlines() == [
+        "rz build plain --compiler ritz1 --bin tool"]
+    assert not ws["bin"].exists()
+
+
+def test_host_honours_the_packages_compiler_pin(ws):
+    _hosted_rz(ws)
+    r = run(ws, "host", "ed", "ed", COMPILER="ritz0")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert ws["log"].read_text().splitlines() == [
+        "make ritz1", "rz build ed --compiler ritz1 --bin ed"]
+
+
+def test_host_reports_a_build_that_made_no_tool(ws):
+    def check(body, code, message):
+        _exe(ws["root"] / "rz", body)
+        r = run(ws, "host", "plain", "tool")
+        assert r.returncode == code, r.stdout + r.stderr
+        assert message in r.stdout + r.stderr
+
+    assert_rows(check, [
+        ("nothing-built", ("exit 0\n", 1, "FAIL: plain built no tool")),
+        ("build-failed", ("exit 1\n", 1, "FAIL: build of plain failed")),
+        ("no-toolchain", ("exit 3\n", 3, "SETUP ERROR: build of plain")),
+    ])
+
+
+def test_host_needs_a_package_and_a_bin(ws):
+    assert run(ws, "host", "plain").returncode == 2
+    r = run(ws, "host", "nowhere", "tool")
+    assert r.returncode == 1 and "nowhere" in r.stderr, r.stdout + r.stderr
+    assert not ws["log"].exists()
+
+
 # --- consumers ---------------------------------------------------------------
 
 
@@ -745,3 +793,14 @@ def test_the_other_image_targets_use_the_one_compiler(ritz1_bin, target):
     builds = _builds(out)
     assert all(b.endswith("--compiler ritz1") for b in builds), builds
     assert _stages(out) and all("COMPILER=ritz1 " in ln for ln in _stages(out)), out
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+def test_the_split_desktop_gets_its_login_tool_from_the_planner(ritz1_bin, tmp_path):
+    """After the stage, which builds the same package with the same compiler:
+    two builds of one build/debug must not run at once."""
+    out = _make_n("build/desktop-authd/accounts", "PRISM_SESSION=split", "-B",
+                  f"RITZ1_BIN={ritz1_bin}", f"SSH_ADDUSER={tmp_path / 'adduser'}")
+    host = "COMPILER=ritz1 python3 ./tools/indium_build.py host authd adduser"
+    assert out.count(host) == 1, out
+    assert out.index("indium_build.py stage") < out.index(host) < out.index("--power harland"), out
