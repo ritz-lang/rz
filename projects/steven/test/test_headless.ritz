@@ -16,6 +16,7 @@ import lib.headless { Answer, print_prompt, run_headless, run_streamed, stream_l
 import lib.launch { INTERACTIVE_TOKENS, Launch, Mode, launch_from }
 import lib.repl { Dirs }
 import lib.scripted { Scripted, scripted_new }
+import lib.transcript { Transcripts, transcripts_for }
 import lib.session { Session, run_user_turn, session_new }
 
 import test.support.workspace { put, scratch }
@@ -556,6 +557,49 @@ fn test_run_streamed_runs_a_turn_per_message_and_reports_the_last() -> i32
     assert failed, "the second had no reply left: the last turn failed"
     0
 
+# Input lines from a list that, asked for the line after the first, counts
+# the turns `store` then holds as session `id`.
+struct Watched
+    script: Script
+    store: Transcripts
+    id: StrView
+    seen: i64
+
+impl InputLines for Watched
+    fn next_line(self: @&Watched) -> Option<String>
+        if self.script.at == 1
+            match self.store.load(self.id)
+                Ok(turns) => self.seen = turns.len()
+                Err(_) => self.seen = -1
+        self.script.next_line()
+
+[[test]]
+fn test_run_streamed_saves_the_transcript_after_each_turn() -> i32
+    let ws: String = scratch("headless-streamed-kept")
+    defer remove_dir_all(ws.as_view())
+    let cfg: String = scratch("headless-streamed-kept-cfg")
+    defer remove_dir_all(cfg.as_view())
+    let flags: [6]StrView = ["steven", "-p", "--input-format", "stream-json", "--output-format", "stream-json"]
+    let launch: Launch = launched(@flags)
+    var transport: Scripted = scripted_new()
+    transport.push_reply(DONE)
+    transport.push_reply(DONE)
+    var session: Session = session_new("test-model", 64, 8)
+    session.keep_in(transcripts_for(cfg.as_view(), ws.as_view()), string_from("41"))
+    let dirs: Dirs = Dirs { workspace: ws.as_view(), config: cfg.as_view(), share: cfg.as_view() }
+    var input: Watched = Watched {
+        script: Script { lines: vec_new<StrView>(), at: 0 },
+        store: transcripts_for(cfg.as_view(), ws.as_view()),
+        id: "41",
+        seen: 0,
+    }
+    input.script.lines.push("{\"type\":\"user\",\"message\":{\"content\":\"one\"}}")
+    input.script.lines.push("{\"type\":\"user\",\"message\":{\"content\":\"two\"}}")
+    let failed: bool = run_streamed(@&session, @&transport, @launch, @dirs, "", @&input)
+    assert not failed, "both turns answered"
+    assert input.seen == 2, "the first turn, asked and answered, kept before the next line is read"
+    0
+
 const ASK_CALL: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"q1\",\"name\":\"AskUserQuestion\",\"input\":{\"questions\":[{\"question\":\"Which colour?\",\"header\":\"Colour\",\"options\":[{\"label\":\"Red\",\"description\":\"warm\"},{\"label\":\"Blue\",\"description\":\"cool\"}],\"multiSelect\":false}]}}],\"stop_reason\":\"tool_use\"}"
 
 [[test]]
@@ -698,6 +742,73 @@ fn test_an_interrupt_request_stops_the_turn_and_is_answered() -> i32
     assert out.contains("\"subtype\":\"success\",\"request_id\":\"stop1\""), "the interrupt is answered"
     assert ran.sent.is_empty(), "no model call is made"
     0
+
+const PROJECT_SKILL: StrView = "---\nname: reap-room\ndescription: Reap the room\n---\nREAP_BODY\n"
+const USER_SKILL: StrView = "---\nname: tidy\ndescription: Tidy up\n---\nTIDY_BODY\n"
+
+# An SDK caller learns the commands it can send: their names on the init
+# line, and each with its description and source in initialize's answer.
+[[test]]
+fn test_init_and_initialize_report_the_skills_as_commands() -> i32
+    let ws: String = scratch("headless-commands")
+    defer remove_dir_all(ws.as_view())
+    put(ws.as_view(), "ws/.claude/skills/reap-room/SKILL.md", PROJECT_SKILL)
+    put(ws.as_view(), "cfg/tidy.md", USER_SKILL)
+    let replies: [0]StrView = []
+    let flags: [0]StrView = []
+    let input: StrView = "{\"type\":\"control_request\",\"request_id\":\"i1\",\"request\":{\"subtype\":\"initialize\"}}\n"
+    let ran: SdkRun = sdk_run(ws.as_view(), @flags, @replies, input)
+    assert ran.status == 0, "it exits 0"
+    let lines: Vec<StrView> = lines_of(ran.out.as_view())
+    assert lines.len() == 2, "the init line and the answer"
+    let init: Json = parsed_line(lines[0])
+    let names: @Json = member_of(@init, "slash_commands")
+    assert names.array_len() == 2, "each skill is a command"
+    assert name_in(names, 0).eq("reap-room"), "the workspace's skill first"
+    assert name_in(names, 1).eq("tidy"), "then the user's"
+    assert member_of(@init, "skills").array_len() == 2, "and a skill"
+    let answer: Json = parsed_line(lines[1])
+    let response: @Json = member_of(@answer, "response")
+    assert response.string_field("request_id").unwrap_or("").eq("i1"), "initialize is answered"
+    let rows: @Json = member_of(member_of(response, "response"), "commands")
+    assert rows.array_len() == 2, "a row per command"
+    match rows.get_index(0)
+        Some(row) =>
+            assert row.string_field("name").unwrap_or("").eq("reap-room"), "its name"
+            assert row.string_field("description").unwrap_or("").eq("Reap the room"), "its description"
+            assert row.string_field("source").unwrap_or("").eq("project"), "found in the workspace"
+        None =>
+            assert false, "the first row"
+    match rows.get_index(1)
+        Some(row) =>
+            assert row.string_field("source").unwrap_or("").eq("user"), "found in the config directory"
+        None =>
+            assert false, "the second row"
+    0
+
+[[test_helper]]
+fn parsed_line(line: StrView) -> Json
+    match json_parse(line)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "the line is JSON"
+            Json.Null
+
+[[test_helper]]
+fn member_of(v: @Json, key: StrView) -> @Json
+    match v.get_field(key)
+        Some(m) => m
+        None =>
+            assert false, "the member is present"
+            v
+
+[[test_helper]]
+fn name_in(names: @Json, at: i64) -> StrView
+    match names.get_index(at)
+        Some(name) => name.get_string().unwrap_or("")
+        None =>
+            assert false, "the name is present"
+            ""
 
 [[test]]
 fn test_the_new_print_flags() -> i32

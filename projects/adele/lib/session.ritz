@@ -32,15 +32,12 @@ import lib.oauth {
 }
 import lib.redact { redact }
 import lib.socket { Event, Inbox, pull_socket, send_all, send_text, take_event }
-import lib.turn { Said, Turn }
+import lib.turn { Said, Turn, session_of, turn_limit_ms }
 
 # How long one quiet socket read waits, so Steven's pipe is serviced.
 # One second: long enough for one TLS record to finish, short enough that
 # Steven's pipe is read while the room is quiet.
 const SLICE_MS: i32 = 1000
-
-# How long Steven may be silent in a turn before it is given up on.
-const TURN_LIMIT_MS: i64 = 180000
 
 # The Linux agent's keep-alive interval.
 const PING_MS: i64 = 10000
@@ -59,6 +56,7 @@ pub struct Room
     request_log: String
     gate: Gate
     approval_ms: i64            # how long an approval card waits
+    turn_ms: Option<i64>        # how long Steven may be silent in a turn; None: for ever
 
 impl Room
     # `text` with the room token and the bearer redacted, for a log or a frame.
@@ -132,6 +130,8 @@ pub fn run_room<S: Read + Write + SockClock>(conn: @&TlsStream<S>, dial: @Dial, 
         heard: Instant.now(),
         pinged: Instant.now(),
         waiting: None,
+        session: string_new(),
+        announced: string_new(),
     }
     let _woke: bool = speaker.wake(room)
     let joined: String = log_url(dial, room.room.as_view(), room.peer_id.as_view())
@@ -160,6 +160,12 @@ pub fn run_room<S: Read + Write + SockClock>(conn: @&TlsStream<S>, dial: @Dial, 
 
 # Steven, the turn it is answering, and the chats waiting behind it. Each
 # step returns the frames the room is to be sent, already redacted.
+#
+# A Steven that exits or is given up on is started again on the next chat,
+# taking up its session from the last turn it finished (Steven saves its
+# transcript after each), so it does not lose track of the conversation.
+# One that never names its session (a session that would not load) is
+# replaced by a new one.
 struct Speaker
     model: Option<Model>
     turn: Option<Turn>
@@ -170,6 +176,8 @@ struct Speaker
     heard: Instant           # Steven's last output, or the turn's start
     pinged: Instant
     waiting: Option<Pending> # the card Steven is blocked on
+    session: String          # the session a new Steven takes up, or "" for a new one
+    announced: String        # the session the running Steven named, or "" before it did
 
 impl Speaker
     fn busy(self: @Speaker) -> bool
@@ -184,11 +192,17 @@ impl Speaker
         var views: Vec<StrView> = vec_new<StrView>()
         env_views(@entries, @&views)
         let env: Span<StrView> = span_from_vec<StrView>(@views)
-        match model_start(room.steven_bin.as_view(), @room.steven, env)
+        let taken: StrView = self.session.as_view()
+        let resume: Option<StrView> = if taken.is_empty() then None else Some(taken)
+        match model_start(room.steven_bin.as_view(), @room.steven, env, resume)
             Ok(model) =>
                 self.model = Some(model)
                 self.lines.pending = string_new()
-                eprint("adele: steven running\n")
+                self.announced = string_new()
+                if taken.is_empty()
+                    eprint("adele: steven running\n")
+                else
+                    eprint("adele: steven running, taking up session {taken}\n")
                 true
             Err(err) =>
                 eprint("adele: {err.text()}\n")
@@ -216,7 +230,7 @@ impl Speaker
         out
 
     # What Steven said since the last call, as frames; and the error frame
-    # for a Steven that has exited or gone quiet past TURN_LIMIT_MS.
+    # for a Steven that has exited or gone quiet past the room's turn_ms.
     fn listen(self: @&Speaker, room: @Room) -> Vec<String>
         var ended: bool = false
         match @&self.model
@@ -239,11 +253,12 @@ impl Speaker
                 eprint("adele: nobody answered the card in time: denied\n")
                 self.answer(room, settled, @&out)
             None => pass
-        let silent: bool = self.heard.elapsed().as_millis() > TURN_LIMIT_MS
+        let silent: bool = match room.turn_ms
+            Some(limit) => self.heard.elapsed().as_millis() > limit
+            None => false
         if self.busy() and self.waiting.is_none() and silent
-            eprint("adele: steven did not answer\n")
-            self.model = None
-            self.turn = None
+            eprint("adele: steven did not answer in time (ADELE_TURN_TIMEOUT_S): stopped\n")
+            self.let_go()
             out.push(thinking_error("steven did not answer"))
         out
 
@@ -253,6 +268,7 @@ impl Speaker
             let line: String = match take_line(@&self.lines)
                 Some(l) => l
                 None => return out
+            self.learn_session(line.as_view())
             let peer: StrView = room.peer_id.as_view()
             match asked_of(line.as_view(), peer, room.approval_ms, QUESTION_LIMIT_MS)
                 Some(asked) =>
@@ -315,6 +331,14 @@ impl Speaker
             Some(model) => model_write(model, line).is_ok()
             None => false
 
+    # Remember the session the running Steven names in `line`, its first.
+    fn learn_session(self: @&Speaker, line: StrView)
+        if not self.announced.is_empty()
+            return
+        match session_of(line)
+            Some(id) => self.announced = id
+            None => pass
+
     fn close_turn(self: @&Speaker, room: @Room)
         match @&self.turn
             Some(turn) =>
@@ -324,6 +348,8 @@ impl Speaker
             None => return
         self.turn = None
         self.waiting = None
+        if not self.announced.is_empty()
+            self.session = string_from(self.announced.as_view())
         let log: StrView = room.request_log.as_view()
         note_turn(log, self.asked.as_view(), room.token.as_view(), room.bearer.as_view())
 
@@ -333,12 +359,19 @@ impl Speaker
         let report: String = match @&self.model
             Some(model) => model_report(model)
             None => string_from("steven exited")
-        self.model = None
-        self.turn = None
-        self.waiting = None
+        self.let_go()
         let shown: String = room.scrub(report.as_view())
         eprint("adele: {shown.as_view()}\n")
         thinking_error(shown.as_view())
+
+    # Stop Steven and end its turn. A Steven that never named its session
+    # could not take up the one asked for: the next starts a new one.
+    fn let_go(self: @&Speaker)
+        self.model = None
+        self.turn = None
+        self.waiting = None
+        if self.announced.is_empty()
+            self.session = string_new()
 
     # A JSON ping every PING_MS, as the Linux agent sends.
     fn keep_alive(self: @&Speaker) -> Option<String>
@@ -476,6 +509,7 @@ pub fn prepare_room<P: Post>(opts: @Options, dial: @Dial, poster: @&P) -> Result
         request_log: request_log_path(),
         gate: opts.gate,
         approval_ms: approval_limit_ms(env_get("ADELE_APPROVAL_TIMEOUT_S")),
+        turn_ms: turn_limit_ms(env_get("ADELE_TURN_TIMEOUT_S")),
     })
 
 # Upgrade `conn` with the room's token and answer chat until the server closes.

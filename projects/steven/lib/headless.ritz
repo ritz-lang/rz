@@ -14,7 +14,10 @@ import lib.api { Role, Turn, turn_text }
 import lib.ask { Question }
 import lib.encode { push_json_string, turn_json }
 import lib.permissions { Permissions }
-import lib.control { Control, ControlRequest, InputLines, StreamInput, control_error, control_new, control_success, next_input, stream_input }
+import lib.control {
+    Control, ControlRequest, InputLines, StreamInput, control_error, control_new, control_success,
+    control_success_with, next_input, stream_input,
+}
 import lib.plugins { load_plugins }
 import lib.launch { Launch, Mode, Output, UsageError, mode_named }
 import lib.model { model_id }
@@ -22,6 +25,7 @@ import lib.redact { shown_text }
 import lib.screen { read_stdin_line }
 import lib.repl { Dirs, arm_session, start_source }
 import lib.session { LoopError, Session, run_user_turn_traced }
+import lib.skills { Shelved }
 import lib.startup { Console, load_settings, start_servers }
 import lib.trace { Approval, TurnTrace }
 import lib.transport { Transport }
@@ -136,6 +140,9 @@ pub fn run_streamed<T: Transport, I: InputLines>(
                 nobody.control.begin_turn()
                 let answer: Answer = answer_turn(@&nobody, session, transport, launch, text.as_view())
                 failed = answer.failed
+                # Kept before the result is printed: a caller that sees the
+                # turn end and then loses this process can --resume it.
+                keep_transcript(@&nobody, session)
                 let shown: String = shown_text(answer.text.as_view(), secret)
                 print("{shown.as_view()}\n")
             StreamInput.Control(request) =>
@@ -148,10 +155,14 @@ pub fn run_streamed<T: Transport, I: InputLines>(
     failed
 
 # Carry out the control `request` between turns; its control_response.
+# `initialize` is answered with the commands a user message can name.
 pub fn controlled(session: @&Session, request: @ControlRequest) -> String
     let id: StrView = request.id.as_view()
     let value: StrView = request.value.as_view()
     match request.subtype.as_view()
+        "initialize" =>
+            let body: String = commands_body(session)
+            control_success_with(id, body.as_view())
         "set_model" =>
             match model_id(value)
                 Ok(model) =>
@@ -199,6 +210,10 @@ fn open_unattended(nobody: @&Unattended, session: @&Session, launch: @Launch, di
 # Run the SessionEnd hooks and save the transcript.
 fn close_unattended(nobody: @&Unattended, session: @&Session)
     session.end_hooks()
+    keep_transcript(nobody, session)
+
+# Save the transcript of `session`, telling why it could not be.
+fn keep_transcript(nobody: @&Unattended, session: @&Session)
     match session.save_transcript()
         Ok(_) => pass
         Err(e) =>
@@ -258,7 +273,37 @@ pub fn stream_line(turn: @Turn, parent: StrView, session_id: StrView, secret: St
     line.push('}')
     shown_text(line.as_view(), secret)
 
-# stream-json's first line: the session's model, workspace and tools.
+# `initialize`'s answer, as Claude Code gives it: a row per command a user
+# message can name, which here is every skill, with where it was found.
+fn commands_body(session: @Session) -> String
+    var out: String = string_from("{\"commands\":[")
+    let shelf: [Shelved] = session.skills.shelved()
+    for i in 0..shelf.len
+        if i > 0
+            out.push(',')
+        let entry: @Shelved = @shelf[i]
+        out.push_str("{\"name\":")
+        push_json_string(@&out, entry.skill.name.as_view())
+        out.push_str(",\"description\":")
+        push_json_string(@&out, entry.skill.description.as_view())
+        out.push_str(",\"argumentHint\":\"\",\"source\":")
+        push_json_string(@&out, entry.source.name())
+        out.push('}')
+    out.push_str("]}")
+    out
+
+# A JSON array of every skill's name.
+fn push_skill_names(out: @&String, session: @Session)
+    out.push('[')
+    let shelf: [Shelved] = session.skills.shelved()
+    for i in 0..shelf.len
+        if i > 0
+            out.push(',')
+        push_json_string(out, shelf[i].skill.name.as_view())
+    out.push(']')
+
+# stream-json's first line: the session's model, workspace, tools and the
+# slash commands (its skills) a user message can name.
 fn init_json(session: @Session, launch: @Launch) -> String
     var out: String = string_from("{\"type\":\"system\",\"subtype\":\"init\",\"cwd\":")
     push_json_string(@&out, session.root())
@@ -273,6 +318,10 @@ fn init_json(session: @Session, launch: @Launch) -> String
         push_json_string(@&out, session.tools.name_at(i))
     out.push_str("],\"permissionMode\":")
     push_json_string(@&out, launch.mode.name())
+    out.push_str(",\"slash_commands\":")
+    push_skill_names(@&out, session)
+    out.push_str(",\"skills\":")
+    push_skill_names(@&out, session)
     out.push('}')
     out
 

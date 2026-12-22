@@ -17,9 +17,10 @@
 # chord, and what it launches runs in a new pane on the shown desktop. A
 # registered app that is its own display client, and a file the launcher
 # found, go to prism-session as a `launch` or `open` control request
-# (`session.launches`). The resident file index (`index.host`) starts at
-# the launcher's first showing, walks a bounded step at a time in `pump` and
-# answers the launcher's file search.
+# (`session.launches`), as does a request a pane's shell prints quoting its
+# token (`prism-open FILE`; term/control.ritz). The resident file index
+# (`index.host`) starts at the launcher's first showing, walks a bounded
+# step at a time in `pump` and answers the launcher's file search.
 # Keys that reach a pane are encoded with the kitty keyboard flags its
 # program pushed (`input.key_event` encode_key): a program that asked for
 # them also gets repeats, releases and the modifier keys themselves. The
@@ -52,7 +53,7 @@ import input.keyboard { KeyboardState, ScrollKey }
 import input.router { HotkeyAction, InputRouter }
 import launcher.executables { Executables, PATH_DIR }
 import broker.registry { APPS_CONF, Registry, builtin_registry, load_registry }
-import broker.request { ControlRequest }
+import broker.request { ControlRequest, RequestError, parse_control_request }
 import index.host { IndexAnswer, IndexHost }
 import index.indexer { IndexConfig }
 import pump { DRAIN_BUDGET, Drained, drain }
@@ -65,8 +66,9 @@ import session.desk_paint { ACCENT, pane_rim, session_paint_pane }
 import session.guest_osc { Foreground, PandaChange }
 import session.panda_frame { FrameWindow, frame_window, overlay_panda }
 import session.panda_map { ShmMap, shared_window }
-import session.pane_env { pane_env, session_entry }
+import session.pane_env { pane_env, session_entry, token_entry }
 import session.layout_osd { LayoutOsd, osd_paint }
+import term.control { make_token }
 import term.terminal { Terminal, TerminalError, shell_start, terminal_start }
 import session.tile {
     DOT_EMPTY, DOT_OCCUPIED, Tile, desktop_dot, tile_rect
@@ -145,7 +147,7 @@ pub struct Workspace
     grabs: GrabTable        # the WM's chords, matched before anything else
     router: InputRouter
     launcher: Panel<Launcher, Msg>
-    launches: Vec<ControlRequest>   # what the launcher chose for prism-session, not yet sent on
+    launches: Vec<ControlRequest>   # what the launcher or a pane's shell asked of prism-session, not yet sent on
     index: IndexHost        # the files the launcher finds
     osd: LayoutOsd          # the layout's name, just after a cycle
     wallpaper: Picture      # behind the tiles, covering the screen from its top left
@@ -604,6 +606,7 @@ impl Workspace
                     self.set_panda(request)
                     changed = true
                 None => pass
+            queue_requests(@&p.session, @&self.launches)
             if p.session.foreground() != held
                 self.redraw(Chrome.Rims)
             if had_guest and not p.session.has_guest()
@@ -943,11 +946,22 @@ impl Workspace
         None
 
     # Start pane `i`'s terminal on a pty sized to its grid: an interactive
-    # shell, or `command` run by one.
+    # shell, or `command` run by one. The shell is given a fresh token, and
+    # the pane keeps the requests that quote it; with no random bytes for a
+    # token the shell gets none and its requests are refused.
     fn start_terminal(self: @&Workspace, i: i64, command: Option<StrView>) -> bool
         let p: @&Pane = @&*self.panes.get_ptr(i)
-        let entry: String = session_entry(process_id())
-        let env: Vec<StrView> = pane_env(env_iter(), entry.as_view())
+        var own: Vec<String> = vec_new<String>()
+        own.push(session_entry(process_id()))
+        match make_token()
+            Ok(token) =>
+                own.push(token_entry(token.as_view()))
+                p.session.accept_requests(token.as_view())
+            Err(e) => print("prism: no session-control token for a pane: {e.message()}\n")
+        var views: Vec<StrView> = vec_new<StrView>()
+        for k in 0..own.len()
+            views.push(own[k].as_view())
+        let env: Vec<StrView> = pane_env(env_iter(), span_from_vec<StrView>(@views))
         let given: Option<Span<StrView>> = Some(span_from_vec<StrView>(@env))
         let started: Result<Terminal, TerminalError> = match command
             Some(line) => terminal_start(line, p.session.cols(), p.session.rows(), given)
@@ -1076,6 +1090,18 @@ impl Workspace
             HotkeyAction.SplayWindows => pass
             HotkeyAction.CloseWindow => pass
             HotkeyAction.Custom(_) => pass
+
+# Queue on `launches` each session-control request a pane's shell printed
+# (`prism-open FILE`), for forward_launches to send on; one that does not
+# parse is refused on the console.
+fn queue_requests(session: @&Session, launches: @&Vec<ControlRequest>)
+    loop
+        let text: String = match session.take_request()
+            Some(t) => t
+            None => break
+        match parse_control_request(text.as_view())
+            Ok(request) => launches.push(request)
+            Err(e) => print("prism: {text.as_view()}: {e.describe().as_view()}\n")
 
 # Whether the terminal at `j` has exited and every byte it wrote is read.
 # Requiring the drain keeps the last output of a fast program. In its own
