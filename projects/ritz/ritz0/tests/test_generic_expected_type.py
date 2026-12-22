@@ -53,8 +53,41 @@ struct Ptrs<T>
     node: *Node<u8>
     own: *T
 
+struct Bare
+    n: i32
+
+struct Deep<T>
+    prim: **u8
+    node: **Node<u8>
+    own: **T
+
 fn nothing<T>() -> *T
     null
+
+fn nowhere<T>() -> **T
+    null
+
+fn count_deep<T>(prim: **u8, node: **Node<u8>, own: **T) -> i32
+    var n: i32 = 0
+    if prim == null
+        n = n + 1
+    if node == null
+        n = n + 1
+    if own == null
+        n = n + 1
+    n
+
+fn same<T>(a: T, b: T) -> T
+    a
+
+fn first<T>(p: *T) -> T
+    *p
+
+fn leaf<T>(p: **T) -> T
+    **p
+
+fn leaf_ref<T>(p: @**T) -> T
+    ***p
 
 fn count_null<T>(prim: *u8, node: *Node<u8>, own: *T) -> i32
     var n: i32 = 0
@@ -100,6 +133,36 @@ RUNS = {
     "ptr_params": ("", "    return count_null<i16>(nothing(), nothing(), nothing()) - 3\n"),
     "ptr_fields": ("", "    let h: Ptrs<i16> = Ptrs<i16> { prim: nothing(), node: nothing(), own: nothing() }\n"
                        "    return count_null<i16>(h.prim, h.node, h.own) - 3\n"),
+    # A slot's pointee may itself be a pointer: `*T` at `**u8` is T = `*u8`.
+    "deep_let": ("", "    let a: **u8 = nothing()\n    let b: **Node<u8> = nothing()\n"
+                     "    let c: ***u8 = nothing()\n    let d: **u8 = nowhere()\n"
+                     "    let e: ***Node<u8> = nowhere()\n"
+                     "    if a == null and b == null and c == null and d == null and e == null\n"
+                     "        return 0\n    return 1\n"),
+    "deep_params": ("", "    return count_deep<i16>(nothing(), nothing(), nothing()) - 3\n"),
+    "deep_fields": ("", "    let h: Deep<i16> = Deep<i16> { prim: nothing(), node: nothing(), own: nothing() }\n"
+                        "    return count_deep<i16>(h.prim, h.node, h.own) - 3\n"),
+    "deep_return_and_tail": ("fn ret_prim() -> **u8\n    return nothing()\n\n"
+                             "fn tail_node() -> **Node<u8>\n    nothing()\n\n"
+                             "fn tail_own<T>() -> **T\n    nothing()\n\n",
+                             "    return count_deep<i16>(ret_prim(), tail_node(), tail_own<i16>()) - 3\n"),
+    # An argument of type `**u8` binds a T, a `*T`'s and a `**T`'s.
+    "deep_argument": ("", "    var v: u8 = 7\n    var p: *u8 = @&v\n    let pp: **u8 = @&p\n"
+                          "    let q: **u8 = same(pp, pp)\n    let r: *u8 = first(pp)\n"
+                          "    let s: u8 = leaf(pp)\n"
+                          "    return (**q as i32) + (*r as i32) + (s as i32) - 21\n"),
+    # The slot is deeper still, a `***T` return's included.
+    "deeper_return": ("fn prim() -> ***u8\n    nothing()\n\nfn bare() -> ***Bare\n    nowhere()\n\n"
+                      "fn own<T>() -> ***T\n    nothing()\n\n",
+                      "    let p: ***u8 = null\n    let q: ***Bare = null\n"
+                      "    let a: ***u8 = same(same(p, prim()), own<u8>())\n"
+                      "    let b: ***Bare = same(q, bare())\n"
+                      "    if a == null and b == null\n        return 0\n    return 1\n"),
+    # `@pp`, `@p` and a field at its instance's args are pointers to pointers.
+    "deep_places": ("", "    var v: u8 = 7\n    var p: *u8 = @&v\n    var pp: **u8 = @&p\n"
+                        "    let d: Deep<u8> = Deep<u8> { prim: pp, node: nothing(), own: pp }\n"
+                        "    let q: *u8 = first(d.own)\n    let r: *u8 = same(pp[0], *d.prim)\n"
+                        "    return (leaf_ref(@pp) as i32) + (*q as i32) + (*r as i32) - 21\n"),
     "modifier_chain": ("", "    let c: Node<u8> = column().gap(1).gap(2)\n    return c.tag - 4\n"),
     "child_block": ("fn view() -> Node<u8>\n    column().gap(10)\n        text(2)\n"
                     "        column()\n            text(3)\n\n",
@@ -130,6 +193,14 @@ REFUSED = {
     # The argument binds A to i32, the slot to i16.
     "argument_and_slot_disagree": ("    let a: i32 = 3\n    let p: Pair<i16, u8> = wrap(a)\n"
                                    "    return 0\n", f"{L + 1}:28", _msg("A", "wrap")),
+    # `**u8` and `*u8` arguments for one T.
+    "deep_arguments_disagree": ("    let p: *u8 = null\n    let pp: **u8 = null\n"
+                                "    let q: **u8 = same(pp, p)\n    return 0\n",
+                                f"{L + 2}:19", _msg("T", "same")),
+    # The argument binds A to `*u8`, the slot to `**u8`.
+    "deep_argument_and_slot_disagree": (
+        "    let a: *u8 = null\n    let p: Pair<**u8, u8> = wrap(a)\n    return 0\n",
+        f"{L + 1}:29", _msg("A", "wrap")),
 }
 
 

@@ -1065,12 +1065,12 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             self._callees[id(expr)] = (fn_sig, 0)
 
             # The callee's type parameters are its own, not the caller's types
-            # of the same name: `take<T>(p: @T)` beside a
-            # `struct T` takes an `@i32`, and returns no `struct T`.
+            # or parameters of the same name: `take<T>(p: @T)` beside a
+            # `struct T` takes an `@i32`, and returns no `struct T`; a `-> *T`
+            # that nothing binds yet is no `*T` of a caller's `**T` slot.
             captured = {tp for tp in fn_sig.type_params
-                        if tp not in self.current_type_params
-                        and (tp in self.structs or tp in self.enums
-                             or tp in self.type_aliases)}
+                        if tp in self.current_type_params or tp in self.structs
+                        or tp in self.enums or tp in self.type_aliases}
             caller_params = self.current_type_params
             # Every one of the callee's own params is opaque in its slots, not
             # just a single capital's (`T0`..`T11`).
