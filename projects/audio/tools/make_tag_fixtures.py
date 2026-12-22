@@ -13,6 +13,8 @@ specifications:
   ID3v1 / ID3v1.1: the 128 bytes at the end of the file, `TAG` first.
   FLAC (RFC 9639 §8): `fLaC`, STREAMINFO, then a VORBIS_COMMENT block
       (the Vorbis I comment header without its framing bit).
+  Ogg Vorbis (RFC 3533; Vorbis I spec §4.2, §5): pages of the three header
+      packets, the comment header second; no audio packets follow.
 
 The tags carry no audio, the tag reader reads tags only, except
 `tag_playable.mp3`, which puts one in front of `l3_notag.mp3`. `bad_tag_*`
@@ -44,6 +46,17 @@ FLAC_STREAMINFO = 0
 FLAC_PADDING = 1
 FLAC_VORBIS_COMMENT = 4
 FLAC_LAST = 0x80
+
+OGG_CONTINUED = 0x01
+OGG_BOS = 0x02
+OGG_SERIAL = 0x6922
+OGG_SEGMENT = 255
+# Few enough lacing values that a comment header of a few kB spans pages.
+OGG_PAGE_SEGMENTS = 8
+
+# lib/tags.ritz's MAX_COMMENTS and MAX_COMMENT_TEXT.
+MAX_COMMENTS = 4096
+MAX_COMMENT_TEXT = 4096
 
 
 def syncsafe(n):
@@ -138,6 +151,49 @@ def streaminfo():
             + ((44100 << 44) | (1 << 41) | (15 << 36)).to_bytes(8, "big") + bytes(16))
 
 
+def ogg_crc(data):
+    r = 0
+    for b in data:
+        r ^= b << 24
+        for _ in range(8):
+            r = ((r << 1) ^ 0x04C11DB7 if r & 0x80000000 else r << 1) & 0xFFFFFFFF
+    return r
+
+
+def ogg_page(flags, serial, sequence, laces, body):
+    head = b"OggS" + struct.pack("<BBqII", 0, flags, 0, serial, sequence)
+    tail = bytes([len(laces)]) + bytes(laces) + body
+    return head + struct.pack("<I", ogg_crc(head + bytes(4) + tail)) + tail
+
+
+def ogg_packets(packets, serial=OGG_SERIAL):
+    """The pages of a stream: `packets` in order, the first alone on its BOS
+    page, a new page every OGG_PAGE_SEGMENTS lacing values after it."""
+    pages = [ogg_page(OGG_BOS, serial, 0, [len(packets[0])], packets[0])]
+    segments = []
+    for p in packets[1:]:
+        for at in range(0, len(p) + 1, OGG_SEGMENT):
+            segments.append(p[at:at + OGG_SEGMENT])
+    continued = False
+    for at in range(0, len(segments), OGG_PAGE_SEGMENTS):
+        part = segments[at:at + OGG_PAGE_SEGMENTS]
+        pages.append(ogg_page(OGG_CONTINUED if continued else 0, serial, len(pages),
+                              [len(x) for x in part], b"".join(part)))
+        continued = len(part[-1]) == OGG_SEGMENT
+    return pages
+
+
+# A stereo 44.1 kHz identification header, and the start of a setup header.
+VORBIS_IDENT = b"\x01vorbis" + struct.pack("<IBIiiiBB", 0, 2, 44100, 0, 128000, 0, 0xB8, 1)
+VORBIS_SETUP = b"\x05vorbis" + bytes(16)
+
+
+def ogg_vorbis(comment_body):
+    """An Ogg Vorbis file whose comment header holds `comment_body`."""
+    comment = b"\x03vorbis" + comment_body + b"\x01"
+    return b"".join(ogg_packets([VORBIS_IDENT, comment, VORBIS_SETUP]))
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
 
@@ -216,6 +272,59 @@ def main():
     bad_vc = struct.pack("<I", 3) + b"abc" + struct.pack("<I", 1) + struct.pack("<I", 4000) + b"TITLE=x"
     write("bad_tag_vorbis.flac", b"fLaC" + flac_block(FLAC_STREAMINFO, streaminfo())
           + flac_block(FLAC_VORBIS_COMMENT, bad_vc, last=True) + AUDIO)
+
+    ogg_comments = ["title=Ogg S\u00f6ng", "Artist=Ogg Band", "ALBUM=Free", "TrackNumber=5/11",
+                    "DATE=2002-07-19", "TITLE=Second Title", "no equals sign", "GENRE=Test"]
+    vendor = "Xiph.Org libVorbis I 20200704"
+    write("tag_vorbis.ogg", ogg_vorbis(vorbis_comment(vendor, ogg_comments)))
+
+    # Cover art, longer than any text the reader keeps, before the tags: the
+    # comment header spans pages.
+    art = "METADATA_BLOCK_PICTURE=" + "A" * (MAX_COMMENT_TEXT + 1000)
+    write("tag_vorbis_spans_pages.ogg", ogg_vorbis(vorbis_comment(vendor, [art] + ogg_comments)))
+
+    # A Theora stream opens first, its pages between the Vorbis stream's.
+    video = ogg_packets([b"\x80theora" + bytes(35), b"\x81theora" + bytes(8)], serial=1)
+    audio = ogg_packets([VORBIS_IDENT, b"\x03vorbis" + vorbis_comment(vendor, ogg_comments) + b"\x01",
+                         VORBIS_SETUP])
+    write("tag_vorbis_after_theora.ogg", video[0] + audio[0] + video[1] + b"".join(audio[1:]))
+
+    write("tag_vorbis_none.ogg", ogg_vorbis(vorbis_comment(vendor, [])))
+    write("tag_vorbis_blank.ogg", ogg_vorbis(vorbis_comment(vendor, ["TITLE=", "ARTIST=Ogg Band",
+                                                                    "TRACKNUMBER=five"])))
+    write("tag_opus.ogg", b"".join(ogg_packets([b"OpusHead" + bytes(11),
+                                                b"OpusTags" + vorbis_comment(vendor, ogg_comments)])))
+
+    # The most comments, and the longest text, the reader takes.
+    many = ["X=y"] * (MAX_COMMENTS - 1) + ["TITLE=Last"]
+    write("tag_vorbis_most_comments.ogg", ogg_vorbis(vorbis_comment(vendor, many)))
+    write("tag_vorbis_longest_text.ogg", ogg_vorbis(vorbis_comment(vendor, ["TITLE=" + "a" * MAX_COMMENT_TEXT])))
+
+    # One more of each.
+    write("bad_tag_ogg_too_many.ogg", ogg_vorbis(vorbis_comment(vendor, ["X=y"] + many)))
+    write("bad_tag_ogg_long_text.ogg",
+          ogg_vorbis(vorbis_comment(vendor, ["TITLE=" + "a" * (MAX_COMMENT_TEXT + 1)])))
+
+    # Lengths and a count the packet does not hold.
+    huge = struct.pack("<I", 0xFFFFFFFF)
+    no_vendor = struct.pack("<I", 0)
+    write("bad_tag_ogg_vendor_length.ogg", ogg_vorbis(huge + b"abc"))
+    write("bad_tag_ogg_comment_length.ogg",
+          ogg_vorbis(no_vendor + struct.pack("<I", 1) + struct.pack("<I", 4000) + b"TITLE=x"))
+    write("bad_tag_ogg_huge_comment_length.ogg",
+          ogg_vorbis(no_vendor + struct.pack("<I", 1) + huge + b"TITLE=x"))
+    write("bad_tag_ogg_count.ogg",
+          ogg_vorbis(no_vendor + struct.pack("<I", 2) + struct.pack("<I", 7) + b"TITLE=x"))
+    write("bad_tag_ogg_huge_count.ogg", ogg_vorbis(no_vendor + huge))
+
+    # A file cut inside the comment header's page, one that ends before that
+    # page, one with a byte of it changed, and one without a comment header.
+    whole = ogg_packets([VORBIS_IDENT, b"\x03vorbis" + vorbis_comment(vendor, ogg_comments) + b"\x01",
+                         VORBIS_SETUP])
+    write("bad_tag_ogg_cut.ogg", (whole[0] + whole[1])[:-20])
+    write("bad_tag_ogg_ends_early.ogg", whole[0])
+    write("bad_tag_ogg_crc.ogg", whole[0] + whole[1][:-1] + bytes([whole[1][-1] ^ 1]))
+    write("bad_tag_ogg_no_comment_header.ogg", b"".join(ogg_packets([VORBIS_IDENT, VORBIS_SETUP])))
 
 
 if __name__ == "__main__":

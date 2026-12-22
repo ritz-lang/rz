@@ -1,10 +1,12 @@
-# lib/tags.ritz - a track's title, artist, album and number from its tags.
+# lib/tags.ritz - a track's title, artist, album, number and date from its
+# tags.
 #
-# Three places hold them: ID3v2.3 and ID3v2.4 tags at the front of a file
+# Four places hold them: ID3v2.3 and ID3v2.4 tags at the front of a file
 # (id3.org, "ID3 tag version 2.3.0" and "ID3 tag version 2.4.0 - Main
 # structure"), the VORBIS_COMMENT block of a FLAC stream (RFC 9639 §8.6),
-# and an ID3v1 tag in the file's last 128 bytes. ID3v1 only fills in what
-# the others leave out: its fields are short and ISO-8859-1.
+# the comment header of an Ogg Vorbis stream (Vorbis I spec §5), and an
+# ID3v1 tag in the file's last 128 bytes. ID3v1 only fills in what the
+# others leave out: its fields are short and ISO-8859-1.
 #
 # Every text comes out as UTF-8, whatever its encoding was. The text is for
 # showing, so a malformed sequence becomes U+FFFD rather than an error.
@@ -22,6 +24,8 @@ import ritzlib.string { String, string_new, string_with_cap }
 import ritzlib.strview { StrView }
 import ritzlib.utf16 { utf16_to_string_lossy }
 import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+
+import media.ogg { OggError, OggReader, Page, parse_page }
 
 const ID3_MAGIC: StrView = "ID3"
 const ID3_HEADER_LEN: i64 = 10
@@ -74,6 +78,18 @@ const FLAC_BLOCK_LEN_MASK: u32 = 0xFFFFFF
 const FLAC_VORBIS_COMMENT: u8 = 4
 const VORBIS_LEN_LEN: i64 = 4
 
+const OGG_MAGIC: StrView = "OggS"
+# The packet type and signature that begin a Vorbis stream's first two
+# packets.
+const VORBIS_IDENT: StrView = "\x01vorbis"
+const VORBIS_COMMENT: StrView = "\x03vorbis"
+
+# The most comments a FLAC or Ogg Vorbis stream may have.
+pub const MAX_COMMENTS: i64 = 4096
+# The longest text, in bytes, a comment may give a field. Comments that are
+# not tags read here, such as cover art, may be longer.
+pub const MAX_COMMENT_TEXT: i64 = 4096
+
 const ID3V1_MAGIC: StrView = "TAG"
 const ID3V1_LEN: i64 = 128
 const ID3V1_TITLE_AT: i64 = 3
@@ -95,12 +111,17 @@ pub struct Tags
     artist: Option<String>
     album: Option<String>
     track: Option<i64>          # its number on the release
+    date: Option<String>        # as a DATE comment writes it; ID3 dates are not read
 
-# Why a file's tags do not read.
+# Why a file's tags do not read. A length or count is the one it declares.
 pub enum TagError
     Truncated                   # a tag, frame, block or comment runs past what holds it
     BadHeader                   # an ID3v2 size that is not syncsafe, or too short to be one
     BadEncoding(u8)             # a text frame's encoding byte, not one ID3v2 defines
+    TooManyComments(i64)        # more than MAX_COMMENTS
+    TextTooLong(i64)            # a comment's text for a field, over MAX_COMMENT_TEXT
+    BadOgg(OggError)            # a page before the end of the comment header is damaged
+    NoCommentHeader             # an Ogg Vorbis stream without one after its first packet
 
 # The fields a tag can name.
 enum Field
@@ -108,6 +129,7 @@ enum Field
     Artist
     Album
     Track
+    Date
 
 # The ID3v2 versions read: the header's major version byte.
 enum Id3Version: u8
@@ -129,17 +151,18 @@ struct VorbisKey
     key: StrView                # matched in any case
     field: Field
 
-const VORBIS_KEYS: [4]VorbisKey = [
+const VORBIS_KEYS: [5]VorbisKey = [
     VorbisKey { key: "TITLE", field: Field.Title },
     VorbisKey { key: "ARTIST", field: Field.Artist },
     VorbisKey { key: "ALBUM", field: Field.Album },
-    VorbisKey { key: "TRACKNUMBER", field: Field.Track }
+    VorbisKey { key: "TRACKNUMBER", field: Field.Track },
+    VorbisKey { key: "DATE", field: Field.Date }
 ]
 
 impl Tags
     # Tags with nothing in them.
     pub fn empty() -> Tags
-        Tags { title: None, artist: None, album: None, track: None }
+        Tags { title: None, artist: None, album: None, track: None, date: None }
 
     # `text` as `field`, unless an earlier tag gave it already. Empty text
     # and a track that is not a number give nothing.
@@ -159,19 +182,26 @@ impl Tags
             Track =>
                 if self.track.is_none()
                     self.track = track_number(text.as_view())
+            Date =>
+                if self.date.is_none()
+                    self.date = Some(text)
 
 
-# The tags of the file `bytes`: its ID3v2 tags, then a FLAC stream's
-# comments after them, then its ID3v1 tag for whatever is still missing.
-# A file with none gives Ok with every field None. Truncated when a length
-# in a tag runs past the tag or the file, BadHeader or BadEncoding when an
-# ID3v2 tag says something it cannot.
+# The tags of the file `bytes`: its ID3v2 tags, then the comments of the
+# FLAC or Ogg Vorbis stream after them, then its ID3v1 tag for whatever is
+# still missing. A file with none gives Ok with every field None. Truncated
+# when a length in a tag runs past the tag or the file, BadHeader or
+# BadEncoding when an ID3v2 tag says something it cannot, TooManyComments or
+# TextTooLong when a stream's comments pass a cap, BadOgg or NoCommentHeader
+# when an Ogg Vorbis stream's comment header cannot be reached.
 pub fn read_tags(bytes: [u8]) -> Result<Tags, TagError>
     var tags: Tags = Tags.empty()
     let audio_at: i64 = read_id3v2_tags(bytes, @&tags)?
     let stream: [u8] = bytes[audio_at..bytes.len]
     if stream.as_strview().starts_with(FLAC_MAGIC)
         read_flac_comments(stream, @&tags)?
+    else if stream.as_strview().starts_with(OGG_MAGIC)
+        read_ogg_comments(stream, @&tags)?
     read_id3v1(bytes, @&tags)
     Ok(tags)
 
@@ -426,23 +456,80 @@ fn read_flac_comments(stream: [u8], tags: @&Tags) -> Result<(), TagError>
             return Ok(())
         at = body_at + len
 
-# Reads a VORBIS_COMMENT block, a vendor string and `KEY=value` comments,
-# each length-prefixed (little-endian), into `tags`. Keys match in any case.
+
+# ---------------------------------------------------------------- Ogg Vorbis
+
+# Reads the comment header of the first Vorbis stream in the Ogg file
+# `file` into `tags`. A file whose streams are all of other codecs gives
+# nothing.
+fn read_ogg_comments(file: [u8], tags: @&Tags) -> Result<(), TagError>
+    let serial: u32 = match vorbis_serial(file)?
+        Some(s) => s
+        None => return Ok(())
+    var reader: OggReader = OggReader.for_serial(file, serial)
+    ogg_packet(@&reader)?                 # the identification header
+    let header: [u8] = ogg_packet(@&reader)?
+    if not header.as_strview().starts_with(VORBIS_COMMENT)
+        return Err(TagError.NoCommentHeader)
+    read_vorbis_comments(header[VORBIS_COMMENT.len..header.len], tags)
+
+# The serial of the first Vorbis stream among those the Ogg `file` opens
+# with; None when it opens none.
+fn vorbis_serial(file: [u8]) -> Result<Option<u32>, TagError>
+    var at: i64 = 0
+    while at < file.len
+        let page: Page = match parse_page(file, at)
+            Ok(p) => p
+            Err(e) => return Err(TagError.BadOgg(e))
+        if not page.bos
+            break
+        if page.body.as_strview().starts_with(VORBIS_IDENT)
+            return Ok(Some(page.serial))
+        at += page.len
+    Ok(None)
+
+# The next header packet of `reader`'s stream: a view that lasts until the
+# one after it is read.
+fn ogg_packet(reader: @&OggReader) -> Result<[u8], TagError>
+    match reader.next_packet()
+        Ok(found) =>
+            match found
+                Some(packet) => Ok(packet.bytes)
+                None => Err(TagError.NoCommentHeader)
+        Err(e) => Err(TagError.BadOgg(e))
+
+
+# ---------------------------------------------------------------- Vorbis comments
+
+# Reads Vorbis comments, a vendor string and `KEY=value` comments, each
+# length-prefixed (little-endian), into `tags`. Keys match in any case.
+# Whatever follows the last comment, as Ogg Vorbis's framing bit, is not
+# looked at.
 fn read_vorbis_comments(block: [u8], tags: @&Tags) -> Result<(), TagError>
     var at: i64 = 0
     vorbis_field(block, @&at)?            # the vendor string, not a tag
     if block.len - at < VORBIS_LEN_LEN
         return Err(TagError.Truncated)
     let count: i64 = endian_read_u32_le(block, at) as i64
+    if count > MAX_COMMENTS
+        return Err(TagError.TooManyComments(count))
     at += VORBIS_LEN_LEN
     for _ in 0..count
-        let comment: StrView = vorbis_field(block, @&at)?.as_strview()
-        match comment.split_once('=')
-            Some(pair) =>
-                match field_of_vorbis_key(pair.before)
-                    Some(f) => tags.fill(f, utf8_to_string(pair.after.as_bytes()))
-                    None => pass
-            None => pass
+        read_comment(vorbis_field(block, @&at)?.as_strview(), tags)?
+    Ok(())
+
+# Reads one `comment` into `tags`, when it is `KEY=value` with a key a
+# field has.
+fn read_comment(comment: StrView, tags: @&Tags) -> Result<(), TagError>
+    let pair = match comment.split_once('=')
+        Some(p) => p
+        None => return Ok(())
+    let field: Field = match field_of_vorbis_key(pair.before)
+        Some(f) => f
+        None => return Ok(())
+    if pair.after.len > MAX_COMMENT_TEXT
+        return Err(TagError.TextTooLong(pair.after.len))
+    tags.fill(field, utf8_to_string(pair.after.as_bytes()))
     Ok(())
 
 # The length-prefixed field at `*at` in `block`; moves `*at` past it.

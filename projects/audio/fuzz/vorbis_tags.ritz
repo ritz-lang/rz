@@ -1,0 +1,65 @@
+# fuzz/vorbis_tags.ritz - the tag reader against damaged Ogg Vorbis files.
+#
+# A page's CRC would turn away nearly every mutation before a comment is
+# read, so each input is tried with the CRC of every page in it made right.
+# Any bytes must answer Ok or Err, never a crash, an overflow stop, an
+# overread or a hang, and no text may pass the cap a comment has. Malformed
+# UTF-8 grows threefold at most: each bad byte becomes U+FFFD. The `tags`
+# target tries files as they are, and ID3v2 tags, whose text has no cap.
+
+import ritzlib.endian { endian_write_u32_le }
+import ritzlib.gvec { Vec, vec_from_span }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import audio.tags { MAX_COMMENT_TEXT, Tags, read_tags }
+import media.ogg { ogg_crc }
+
+const OGG_MAGIC: StrView = "OggS"
+const PAGE_HEADER_LEN: i64 = 27
+const PAGE_CRC_AT: i64 = 22
+const PAGE_SEGMENTS_AT: i64 = 26
+const REPLACEMENT_LEN: i64 = 3
+
+
+[[fuzz]]
+fn fuzz_vorbis_tags(input: [u8]) -> i32
+    if not input.as_strview().starts_with(OGG_MAGIC)
+        return 0
+    var file: Vec<u8> = vec_from_span<u8>(input)
+    repair_pages(@file)
+    let tags: Tags = match read_tags(@file)
+        Ok(t) => t
+        Err(_) => return 0
+    if not is_capped(@tags.title) or not is_capped(@tags.artist)
+        return 1
+    if not is_capped(@tags.album) or not is_capped(@tags.date)
+        return 1
+    if tags.track.unwrap_or(0) < 0
+        return 1
+    0
+
+
+# Gives every page of `file`, from the first to where the pages stop, the
+# CRC its bytes have.
+fn repair_pages(file: [u8])
+    var at: i64 = 0
+    while file.len - at >= PAGE_HEADER_LEN
+        var end: i64 = at + PAGE_HEADER_LEN + (file[at + PAGE_SEGMENTS_AT] as i64)
+        if end > file.len
+            return
+        for lace in file[(at + PAGE_HEADER_LEN)..end]
+            end += lace as i64
+        if end > file.len
+            return
+        endian_write_u32_le(file, at + PAGE_CRC_AT, 0)
+        endian_write_u32_le(file, at + PAGE_CRC_AT, ogg_crc(file[at..end]))
+        at = end
+
+
+# True when `field` is None or within the cap, grown by U+FFFD at most.
+fn is_capped(field: @Option<String>) -> bool
+    match field
+        Some(s) => s.len() <= MAX_COMMENT_TEXT * REPLACEMENT_LEN
+        None => true
