@@ -155,25 +155,37 @@ fn put_tables(page: [u8], gpa: u64)
     put(page, gdt + 21, 0x93)
     put(page, gdt + 22, 0xCF)
 
-# The wake count of the timer guest, a u32 at this page offset.
+# The timer guest's words, u32s at these page offsets: its wake count, the
+# ready it sets on entry, and the go the host sets to start its rounds.
 pub const GUEST_WAKES_AT: i64 = GUEST_TEXT_AT
+pub const GUEST_TIMER_READY_AT: i64 = GUEST_TEXT_AT + 4
+pub const GUEST_TIMER_GO_AT: i64 = GUEST_TEXT_AT + 8
 
 # Above this the round count is no imm8 the compare can sign-extend.
 pub const GUEST_ROUNDS_MAX: u8 = 127
 
 # cmp dword [abs32], imm8; jae rel8; jmp rel8; mov eax, [abs32];
-# inc dword [abs32]; add esp, imm8.
+# inc dword [abs32]; add esp, imm8; mov dword [abs32], imm32; pause.
 const OP_CMP_MEM_IMM8: [2]u8 = [0x83, 0x3D]
 const OP_JAE8: u8 = 0x73
+const OP_JE8: u8 = 0x74
 const OP_JMP8: u8 = 0xEB
 const OP_LOAD_EAX: u8 = 0xA1
 const OP_INC_MEM: [2]u8 = [0xFF, 0x05]
 const OP_ADD_ESP_IMM8: [2]u8 = [0x83, 0xC4]
+const OP_STORE_MEM_IMM32: [2]u8 = [0xC7, 0x05]
+const OP_PAUSE: [2]u8 = [0xF3, 0x90]
 # EFLAGS, CS and EIP: what an interrupt at the same privilege pushes.
 const IRQ_FRAME: u8 = 12
-# Where the timer guest's loop ends: the compare (7), its jump (2), three
-# moves (15), the call (3), sti and the halt (2) and the jump back (2).
-const TIMER_DONE_AT: i64 = 0x1F
+# What the timer guest stores at GUEST_TIMER_READY_AT.
+const TIMER_READY: u32 = 1
+# The timer guest's gate: the ready store (10), then the wait for go: the
+# pause (2), the compare (7) and its jump back (2).
+const TIMER_WAIT_AT: i64 = 10
+const TIMER_LOOP_AT: i64 = 21
+# Where its loop ends: the compare (7), its jump (2), three moves (15), the
+# call (3), sti and the halt (2) and the jump back (2).
+const TIMER_DONE_AT: i64 = 52
 
 # A short jump at `at` to page offset `to`, within 127 bytes of the jump's end.
 fn put_jump(page: [u8], at: i64, op: u8, to: i64) -> i64
@@ -181,29 +193,48 @@ fn put_jump(page: [u8], at: i64, op: u8, to: i64) -> i64
     put(page, at + 1, ((to - (at + 2)) & 0xFF) as u8)
     at + 2
 
-# The page the SMP boot test runs on each vCPU: arm the timer and halt,
-# `rounds` times for `cycles` host TSC ticks each, counting each wake at
-# GUEST_WAKES_AT, then load the count
-# into eax and halt with no timer armed. The wake handler drops its
-# interrupt frame and loops, so it needs no iret, and a halt the backend
-# did not step past is never run again. False when `page` is short, `gpa`
-# cannot hold it, or `rounds` is over GUEST_ROUNDS_MAX.
+# cmp dword [addr], imm8. Returns the next offset.
+fn put_cmp_mem(page: [u8], at: i64, addr: u32, imm: u8) -> i64
+    put(page, at, OP_CMP_MEM_IMM8[0])
+    put(page, at + 1, OP_CMP_MEM_IMM8[1])
+    put_u32(page, at + 2, addr)
+    put(page, at + 6, imm)
+    at + 7
+
+# Set the ready word, then spin until the host sets the go word: the
+# guest's run has begun, and none of its rounds have.
+fn put_timer_gate(page: [u8], gpa: u64) -> i64
+    put(page, 0, OP_STORE_MEM_IMM32[0])
+    put(page, 1, OP_STORE_MEM_IMM32[1])
+    put_u32(page, 2, (gpa + (GUEST_TIMER_READY_AT as u64)) as u32)
+    put_u32(page, 6, TIMER_READY)
+    put(page, TIMER_WAIT_AT, OP_PAUSE[0])
+    put(page, TIMER_WAIT_AT + 1, OP_PAUSE[1])
+    let cmp: i64 = TIMER_WAIT_AT + 2
+    let at: i64 = put_cmp_mem(page, cmp, (gpa + (GUEST_TIMER_GO_AT as u64)) as u32, 0)
+    put_jump(page, at, OP_JE8, TIMER_WAIT_AT)
+
+# The page the SMP boot test runs on each vCPU: set the ready word and
+# wait for the host's go, then arm the timer and halt, `rounds` times for
+# `cycles` host TSC ticks each, counting each wake at GUEST_WAKES_AT, then
+# load the count into eax and halt with no timer armed. The wake handler
+# drops its interrupt frame and loops, so it needs no iret, and a halt the
+# backend did not step past is never run again. False when `page` is
+# short, `gpa` cannot hold it, or `rounds` is over GUEST_ROUNDS_MAX.
 pub fn guest_write_timer_page(page: [u8], gpa: u64, op: u8, rounds: u8, cycles: u32) -> bool
     if page.len < PAGE or not fits(gpa) or rounds > GUEST_ROUNDS_MAX
         return false
     page.zero()
+    let gate: bool = put_timer_gate(page, gpa) == TIMER_LOOP_AT
     let wakes: u32 = (gpa + (GUEST_WAKES_AT as u64)) as u32
-    put(page, 0, OP_CMP_MEM_IMM8[0])
-    put(page, 1, OP_CMP_MEM_IMM8[1])
-    put_u32(page, 2, wakes)
-    put(page, 6, rounds)
-    var at: i64 = put_jump(page, 7, OP_JAE8, TIMER_DONE_AT)
+    let cmp: i64 = put_cmp_mem(page, TIMER_LOOP_AT, wakes, rounds)
+    var at: i64 = put_jump(page, cmp, OP_JAE8, TIMER_DONE_AT)
     at = put_mov(page, at, REG_EAX, GUEST_SYS_TIMER)
     at = put_mov(page, at, REG_EDI, GUEST_VECTOR)
     at = put_mov(page, at, REG_ESI, cycles)
     at = put_hyper(page, at, op)
     at = put_wait(page, at)
-    at = put_jump(page, at, OP_JMP8, 0)
+    at = put_jump(page, at, OP_JMP8, TIMER_LOOP_AT)
     let tail: bool = at == TIMER_DONE_AT
     put(page, at, OP_LOAD_EAX)
     put_u32(page, at + 1, wakes)
@@ -215,9 +246,9 @@ pub fn guest_write_timer_page(page: [u8], gpa: u64, op: u8, rounds: u8, cycles: 
     put(page, irq + 6, OP_ADD_ESP_IMM8[0])
     put(page, irq + 7, OP_ADD_ESP_IMM8[1])
     put(page, irq + 8, IRQ_FRAME)
-    irq = put_jump(page, irq + 9, OP_JMP8, 0)
+    irq = put_jump(page, irq + 9, OP_JMP8, TIMER_LOOP_AT)
     put_tables(page, gpa)
-    tail and at == TIMER_DONE_AT + 6 and irq == GUEST_IRQ_AT + 11
+    gate and tail and at == TIMER_DONE_AT + 6 and irq == GUEST_IRQ_AT + 11
 
 # The spin guest's words: a beat it bumps each lap, the stop the host
 # sets, then the six registers it held through the spin, stored once
@@ -238,7 +269,6 @@ const REG_EBP: u8 = 5
 const HELD_REGS: [6]u8 = [REG_EBX, REG_ECX, REG_EDX, REG_ESI, REG_EDI, REG_EBP]
 
 const OP_STI: u8 = 0xFB
-const OP_JE8: u8 = 0x74
 # mov [abs32], r32: 89, then ModRM mod 00 r/m 101 with the register in reg.
 const OP_STORE: u8 = 0x89
 const MODRM_ABS32: u8 = 0x05
@@ -274,11 +304,8 @@ pub fn guest_write_spin_page(page: [u8], gpa: u64) -> bool
     put(page, loop_at + 1, OP_INC_MEM[1])
     put_u32(page, loop_at + 2, (gpa + (GUEST_BEAT_AT as u64)) as u32)
     let cmp: i64 = loop_at + 6
-    put(page, cmp, OP_CMP_MEM_IMM8[0])
-    put(page, cmp + 1, OP_CMP_MEM_IMM8[1])
-    put_u32(page, cmp + 2, (gpa + (GUEST_STOP_AT as u64)) as u32)
-    put(page, cmp + 6, 0)
-    let done: i64 = put_jump(page, cmp + 7, OP_JE8, loop_at)
+    let jump: i64 = put_cmp_mem(page, cmp, (gpa + (GUEST_STOP_AT as u64)) as u32, 0)
+    let done: i64 = put_jump(page, jump, OP_JE8, loop_at)
     at = done
     for h in 0..GUEST_HELD_COUNT
         at = put_store(page, at, HELD_REGS[h], (gpa + ((GUEST_HELD_AT + h * 4) as u64)) as u32)

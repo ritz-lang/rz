@@ -1,6 +1,8 @@
 # The VM SMP boot test: two SVM vCPUs, each its own VM, run at once on
-# two runner CPUs. Each arms its own timer and halts, round after round,
-# through a VmTimer hypercall; all the while two more CPUs, the BSP and a
+# two runner CPUs. Each says it is ready and waits at a gate until the BSP
+# has seen both ready, so their runs overlap whatever the host's schedule;
+# then each arms its own timer and halts, round after round, through a
+# VmTimer hypercall; all the while two more CPUs, the BSP and a
 # third AP, make and free VMs and vCPUs. Each guest has to count every one
 # of its own wakes, and each churner has to free every VM it made: a timer
 # armed for the other vCPU, a host save page shared between the CPUs, a
@@ -35,7 +37,8 @@ import klog { klog, klog_dec }
 import sync.mbox { mbox_kick, mbox_kicks_taken }
 import vm.runner { RunShare }
 import vm.guest {
-    GUEST_WAKES_AT, GUEST_BEAT_AT, GUEST_STOP_AT, GUEST_HELD_AT, GUEST_HELD_COUNT, GUEST_HELD,
+    GUEST_WAKES_AT, GUEST_TIMER_READY_AT, GUEST_TIMER_GO_AT, GUEST_BEAT_AT, GUEST_STOP_AT,
+    GUEST_HELD_AT, GUEST_HELD_COUNT, GUEST_HELD,
     GUEST_PING_ENTRY, GUEST_PING_COUNT_AT, GUEST_MASKED_TOOK, GUEST_MASKED_ECX_AT,
     GUEST_MASKED_SPINS, GUEST_IRET_RET_AT, GUEST_IRET_AFTER, GUEST_IRET_PAST_HLT,
 }
@@ -52,8 +55,8 @@ import vm.svm {
 # churner meets neither the other's per-owner quota nor the guests'.
 const CHURN_OWNER_BSP: u64 = 0x4348524E00000000
 const CHURN_OWNER_AP: u64 = 0x4348524E00000001
-# How long the two guests may take to count all their wakes: under the AP
-# call's 10 s, since the churning AP runs until they have.
+# How long the two guests may take to get ready and count all their wakes:
+# under the AP call's 10 s, since the churning AP runs until they have.
 const GUESTS_WAIT_US: u64 = 8000000
 # APs the SMP test needs: a runner CPU for each guest and the churning AP.
 const SMP_APS: i64 = 3
@@ -138,30 +141,24 @@ fn churner_going() -> bool
         cpu_pause()
     true
 
-# True while the guest has counted some of its wakes but not all.
-fn mid_run(guest: @SmpGuest) -> bool
-    let wakes: i64 = wakes_now(guest)
-    wakes > 0 and wakes < ROUNDS as i64
+fn is_ready(guest: @SmpGuest) -> bool
+    atomic_load(guest.word(GUEST_TIMER_READY_AT)) != 0
 
-# Watch both guests until both are mid-run at once: false when one has
-# counted every wake before the other began, or GUESTS_WAIT_US go by. A
-# tight loop, since a churn round can outlast a guest's whole run.
-fn saw_both_running(a: @SmpGuest, b: @SmpGuest) -> bool
-    let deadline: u64 = deadline_after_us(GUESTS_WAIT_US)
-    while not deadline_passed(deadline)
-        if mid_run(a) and mid_run(b)
-            return true
-        if wakes_counted(a) or wakes_counted(b)
+# Wait until both guests have set their ready words, or `deadline` passes.
+# Each holds at its gate until told to go, so both ready means both
+# runs have begun and neither has ended, however the host schedules them.
+fn both_ready(a: @SmpGuest, b: @SmpGuest, deadline: u64) -> bool
+    while not (is_ready(a) and is_ready(b))
+        if deadline_passed(deadline)
             return false
         cpu_pause()
-    false
+    true
 
 # Churn on this CPU until both guests have counted every wake: the rounds
-# churned. Wakes when GUESTS_WAIT_US go by first. A guest whose timer was
+# churned. Wakes when `deadline` passes first. A guest whose timer was
 # armed for the other vCPU does not stop at once: any exit resumes it past
 # its hlt and it arms again, so a lost timer may show only as time.
-fn churn_while(a: @SmpGuest, b: @SmpGuest) -> Result<i64, SmpError>
-    let deadline: u64 = deadline_after_us(GUESTS_WAIT_US)
+fn churn_while(a: @SmpGuest, b: @SmpGuest, deadline: u64) -> Result<i64, SmpError>
     var rounds: i64 = 0
     while not (wakes_counted(a) and wakes_counted(b))
         if deadline_passed(deadline)
@@ -190,17 +187,20 @@ struct Churned
     bsp: i64
     ap: i64
 
-# Start both guests on their runners, see both mid-run at once, then churn
-# until they have counted their wakes: this CPU's rounds.
+# Start both guests on their runners, see both ready at once, send both
+# on, then churn until they have counted their wakes: this CPU's rounds.
 fn start_and_churn(a: @SmpGuest, b: @SmpGuest) -> Result<i64, SmpError>
     let vcpus: [2]i64 = [a.vcpu, b.vcpu]
     for k in 0..2
         match runner_start(vcpus[k])
             Ok(_) => pass
             Err(e) => return Err(SmpError.Run("start", e as i64))
-    if not saw_both_running(a, b)
+    let deadline: u64 = deadline_after_us(GUESTS_WAIT_US)
+    if not both_ready(a, b, deadline)
         return Err(SmpError.NoOverlap)
-    churn_while(a, b)
+    atomic_store(a.word(GUEST_TIMER_GO_AT), 1)
+    atomic_store(b.word(GUEST_TIMER_GO_AT), 1)
+    churn_while(a, b, deadline)
 
 # What the churning AP's answer says about its rounds.
 fn churner_answer(answered: Result<(), ApCallError>) -> Result<(), SmpError>

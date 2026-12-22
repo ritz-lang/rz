@@ -5,6 +5,7 @@
 import vm.guest {
     guest_write_timer_page, guest_write_spin_page, guest_hyper_op, GUEST_IRQ_AT, GUEST_IDT_AT,
     GUEST_IDT_LIMIT, GUEST_VECTOR, GUEST_WAKES_AT, GUEST_ROUNDS_MAX, GUEST_SYS_TIMER,
+    GUEST_TIMER_READY_AT, GUEST_TIMER_GO_AT,
     GUEST_BEAT_AT, GUEST_STOP_AT, GUEST_HELD_AT, GUEST_HELD_COUNT, GUEST_HELD,
     guest_write_ping_page, GUEST_PING_ENTRY, GUEST_PING_VECTOR, GUEST_PING_COUNT_AT,
     GUEST_PING_ROUNDS_MAX, GUEST_SYS_IPI, GUEST_SYS_IDLE, GUEST_PING_TEXT_AT,
@@ -29,34 +30,53 @@ fn jump_target(page: [u8], at: i64) -> i64
     at + 2 + signed
 
 [[test]]
+fn test_timer_guest_says_it_is_ready_then_waits_for_go() -> i32
+    var page: [4096]u8 = [0; 4096]
+    assert guest_write_timer_page(@page, GUEST_GPA, guest_hyper_op(false), ROUNDS, CYCLES), "image"
+    let ready: u32 = (GUEST_GPA + (GUEST_TIMER_READY_AT as u64)) as u32
+    let go: u32 = (GUEST_GPA + (GUEST_TIMER_GO_AT as u64)) as u32
+    assert page[0] == 0xC7 and page[1] == 0x05, "mov dword [ready], imm32"
+    assert u32_at(@page, 2) == ready and u32_at(@page, 6) == 1, "ready = 1"
+    assert page[10] == 0xF3 and page[11] == 0x90, "pause"
+    assert page[12] == 0x83 and page[13] == 0x3D and page[18] == 0, "cmp dword [go], 0"
+    assert u32_at(@page, 14) == go, "the go word"
+    assert page[19] == 0x74 and jump_target(@page, 19) == 10, "je back to the pause"
+    assert u32_at(@page, GUEST_TIMER_READY_AT) == 0, "not ready before it runs"
+    assert u32_at(@page, GUEST_TIMER_GO_AT) == 0, "held until the host says go"
+    let words_end: i64 = GUEST_TIMER_GO_AT + 4
+    assert GUEST_WAKES_AT + 4 <= GUEST_TIMER_READY_AT and words_end <= GUEST_IDT_AT, "own words"
+    0
+
+[[test]]
 fn test_timer_guest_loops_until_the_count_then_halts_with_it() -> i32
     var page: [4096]u8 = [0; 4096]
     assert guest_write_timer_page(@page, GUEST_GPA, guest_hyper_op(false), ROUNDS, CYCLES), "image"
     let wakes: u32 = (GUEST_GPA + (GUEST_WAKES_AT as u64)) as u32
-    assert page[0] == 0x83 and page[1] == 0x3D, "cmp dword [wakes], imm8"
-    assert u32_at(@page, 2) == wakes and page[6] == ROUNDS, "against the round count"
-    assert page[7] == 0x73, "jae"
-    let done: i64 = jump_target(@page, 7)
-    assert page[9] == 0xB8 and u32_at(@page, 10) == GUEST_SYS_TIMER, "eax = VmTimer"
-    assert page[19] == 0xBE and u32_at(@page, 20) == CYCLES, "esi = the wait"
-    assert page[24] == 0x0F and page[25] == 0x01 and page[26] == 0xD9, "VMMCALL"
-    assert page[27] == 0xFB and page[28] == 0xF4, "sti; halt until the timer"
-    assert page[29] == 0xEB and jump_target(@page, 29) == 0, "back to the compare"
-    assert done == 31, "the exit follows the loop"
+    assert page[21] == 0x83 and page[22] == 0x3D, "cmp dword [wakes], imm8"
+    assert u32_at(@page, 23) == wakes and page[27] == ROUNDS, "against the round count"
+    assert page[28] == 0x73, "jae"
+    let done: i64 = jump_target(@page, 28)
+    assert page[30] == 0xB8 and u32_at(@page, 31) == GUEST_SYS_TIMER, "eax = VmTimer"
+    assert page[40] == 0xBE and u32_at(@page, 41) == CYCLES, "esi = the wait"
+    assert page[45] == 0x0F and page[46] == 0x01 and page[47] == 0xD9, "VMMCALL"
+    assert page[48] == 0xFB and page[49] == 0xF4, "sti; halt until the timer"
+    assert page[50] == 0xEB and jump_target(@page, 50) == 21, "back to the compare"
+    assert done == 52, "the exit follows the loop"
     assert page[done] == 0xA1 and u32_at(@page, done + 1) == wakes, "eax = the wake count"
     assert page[done + 5] == 0xF4, "the last halt"
+    assert done + 6 <= GUEST_IRQ_AT, "the code stops short of the handler"
     0
 
 [[test]]
 fn test_timer_guest_wake_counts_drops_its_frame_and_loops() -> i32
     var page: [4096]u8 = [0; 4096]
     assert guest_write_timer_page(@page, GUEST_GPA, guest_hyper_op(true), ROUNDS, CYCLES), "image"
-    assert page[26] == 0xC1, "VMX: VMCALL"
+    assert page[47] == 0xC1, "VMX: VMCALL"
     let irq: i64 = GUEST_IRQ_AT
     assert page[irq] == 0xFF and page[irq + 1] == 0x05, "inc dword [wakes]"
     assert u32_at(@page, irq + 2) == (GUEST_GPA + (GUEST_WAKES_AT as u64)) as u32, "the count"
     assert page[irq + 6] == 0x83 and page[irq + 7] == 0xC4 and page[irq + 8] == 12, "add esp, 12"
-    assert page[irq + 9] == 0xEB and jump_target(@page, irq + 9) == 0, "back to the compare"
+    assert page[irq + 9] == 0xEB and jump_target(@page, irq + 9) == 21, "back to the compare"
     let gate: i64 = GUEST_IDT_AT + (GUEST_VECTOR as i64) * 8
     let low: u32 = (page[gate] as u32) | ((page[gate + 1] as u32) << 8)
     let handler: u32 = low | ((page[gate + 6] as u32) << 16) | ((page[gate + 7] as u32) << 24)
