@@ -4,7 +4,7 @@
 #
 # islandinit is init. It unpacks a small tree (busybox-job as /bin/busybox,
 # /bin/sh a link to it, an /etc/os-release) into /island/root, writes the
-# host's secret /etc/authd/accounts and plants links in the rootfs that
+# host's secret /var/lib/authd/accounts and plants links in the rootfs that
 # lead to it, then runs `lx --root /island/root -v /island/data:/data`
 # busybox sh. The guest must read its own os-release, be refused the
 # secret by `..` and by both links (the kernel's narrowed NAMESPACE, not

@@ -2074,8 +2074,8 @@ def selftest() -> int:
     if missing or source_pad != pad:
         print(f"FAIL: selftest calc pad from source {source_pad} (missing {missing})")
         return EXIT_FAIL
-    listed = ["rzsh> ls /", "bin/  dev/  etc/  home/", "sys/  tmp/  usr/", "rzsh>"]
-    more = [listed[0], "var/", *listed[1:]]
+    listed = ["rzsh> ls /", "bin/  dev/  etc/  home/  run/", "sys/  tmp/  usr/  var/", "rzsh>"]
+    more = [listed[0], "lib/", *listed[1:]]
     if not mounts_listed(listed) or mounts_listed(more) or mounts_listed(listed[:3]):
         print("FAIL: selftest `ls /` of a session's view")
         return EXIT_FAIL
@@ -2880,7 +2880,7 @@ def _lock(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
 # its view (projects/authd/lib/view.ritz session_mounts). /share is listed
 # only on an image that has it.
 MOUNTS_COMMAND = "ls /"
-MOUNTS_NAMES = {"bin/", "usr/", "etc/", "dev/", "home/", "tmp/", "sys/"}
+MOUNTS_NAMES = {"bin/", "usr/", "etc/", "dev/", "home/", "tmp/", "sys/", "run/", "var/"}
 MOUNTS_OPTIONAL = {"share/"}
 
 

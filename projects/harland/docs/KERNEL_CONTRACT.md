@@ -114,7 +114,7 @@ fn sys_pipe(fds: *[2]i32) -> i32
 # and its capability table seeded from the caller's list (AGAST #5550)
 struct SpawnIo
     stdio: SpawnStdio          # { stdin: i32, stdout: i32, stderr: i32 }
-    caps: SpawnCaps            # { count: u32, handles: [8]u64 }
+    caps: SpawnCaps            # { count: u32, handles: [24]u64 }
     job: u64                   # a packed JOB handle, or 0: the caller's job
     envc: i32                  # extra NAME=VALUE entries at envp
     flags: u32                 # SPAWN_EXACT_CAPS (1): the seeds only; SPAWN_BATCH (2): off the BSP
@@ -131,7 +131,7 @@ fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
   the child's fresh table, before it inherits the ambient capabilities:
   handle i is the child's table index i with generation i+1. Each must be
   one the caller holds with CAP_RIGHT_GRANT; a device capability is the
-  kernel's to grant and is refused. `count` above 8 is EINVAL.
+  kernel's to grant and is refused. `count` above 24 is EINVAL.
   With `flags` SPAWN_EXACT_CAPS the child gets those seeds and nothing
   else: no ambient capability. With SPAWN_BATCH the child is batch work
   (rz's compile, assemble and link steps) and is homed as on a `place-ap`
@@ -1029,7 +1029,7 @@ A binary with no `.note.harland` note is not ABI version 1.
 - **The other boundary records keep their layout.** `Timespec` is in
   the abi module. These stay where they are: `Winsize` (four `u16`),
   `TtyAttrs`, `Statfs` (fifteen `i64`s), `SpawnStdio`, `SpawnCaps`
-  (`SPAWN_CAP_MAX` is 8), `SpawnIo`, `PipeFds`, `PtyFds`, `NetInfo`,
+  (`SPAWN_CAP_MAX` is 24), `SpawnIo`, `PipeFds`, `PtyFds`, `NetInfo`,
   `NetAddr`, `DmaAlloc`, `FbInfo`, `CapInfo`, `MsgHeader`, `Dirent`.
   `Getdents64` keeps Linux's `linux_dirent64` until the
   Readdir/Getdents64 follow-up.

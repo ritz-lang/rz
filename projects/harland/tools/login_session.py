@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Drive the console login (init's mode=login) over a guest's serial console.
 
-    login_session.py LOG TIMEOUT BOOT -- QEMU_ARGV...
+    login_session.py LOG TIMEOUT BOOT [--user NAME --password PASSWORD]
+                     [--home new|kept] [--node NAME] -- QEMU_ARGV...
 
 QEMU's first serial port is connected to a unix socket this listens on, as
 shell_session.py does (its Console types a byte at a time). The session:
 
   1. `login: ` appears: init started authd and /bin/login.
-  2. harland with a wrong password: `Login incorrect`, no sooner than
+  2. The user (harland, unless --user) with a wrong password: `Login incorrect`, no sooner than
      authd's refusal delay (REJECT_DELAY_MS, 1 s) after Enter, and the
      prompt comes back.
-  3. harland / harland: the kernel holds the account's home key for the
-     session's job (`[keys] /home/harland: key held for job J`), login
+  3. The right password (harland): the kernel holds the account's home key for the
+     session's job (`[keys] /home/USER: key held for job J`), login
      reports `login: session job J started`, the session `session: job J
      console`, and rzsh prompts.
   4. `pid`: the shell is the pid the session started
@@ -20,18 +21,23 @@ shell_session.py does (its Console types a byte at a time). The session:
      and reading authd's account store, /etc/authd, below the view's
      read-only /etc, and making a file there.
   5. The shell has the account's environment: `echo $HOME $USER $LOGNAME
-     $SHELL` prints `/home/harland harland harland /bin/rzsh`.
+     $SHELL` prints `/home/USER USER USER /bin/rzsh`.
   6. /dev/null: `ls /dev` lists it, `cat /dev/null` prints nothing,
      `echo discarded > /dev/null` is accepted and prints nothing, and a
      second `cat /dev/null` still prints nothing.
-  7. The directories above the session's mounts: `ls /`, `ls /home` and
-     `ls /sys` list only the names that lead to a mount; another user's
-     home, a file of /sys outside /sys/boot and a new file in / are refused.
-  8. /home/harland is a dataset on the storage disk. BOOT 1 (the disk was
-     blank) makes it as the key arrives and writes ~/keepsake; BOOT 2 opens
-     it with the key and reads ~/keepsake back, and the kernel counts the
-     boot in /var/boots.
-  9. `exit`: the job's end wipes the home key (`[keys] job J ended: 1 home
+  7. The directories above the session's mounts: `ls` of `/`, /home, /sys,
+     /run and /var lists only the names that lead to a mount; another user's
+     home, a file of /sys outside /sys/boot, /var/lib, where the account
+     store is saved, and a new file in / are refused.
+  8. With --node, `uname -n` prints that name and the RAM override,
+     /run/etc/hostname, is not there: what an earlier boot left in /var/etc
+     is read through the session's view, and what it left in /run/etc is
+     gone.
+  9. The home is a dataset on the storage disk, which counts BOOT boots in
+     /var/boots. With `--home new` (the default) it is made as the key
+     arrives, and the session writes ~/keepsake; with `--home kept` the key
+     opens it. Either way ~/keepsake then reads back.
+  10. `exit`: the job's end wipes the home key (`[keys] job J ended: 1 home
      key(s) wiped of 1 held`) and locks the home, authd reports `authd: session job J ended`,
      and `login: ` comes back.
 
@@ -41,6 +47,7 @@ started.
 
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import socket
@@ -59,37 +66,35 @@ REJECT_DELAY = 1.0
 STARTED = re.compile(rb"login: session job (\d+) started")
 SESSION = re.compile(rb"session: job (\d+) console")
 SHELL = re.compile(rb"session: shell is pid (\d+)")
-HOME_KEY = re.compile(rb"\[keys\] /home/harland: key held for job (\d+)")
 PID = re.compile(rb"PID: (\d+)")
-USER = "harland"
-PASSWORD = "harland"
-LOGIN_ENV = f"/home/{USER} {USER} {USER} /bin/rzsh"
-# authd's account store (projects/authd/lib/store.ritz).
+# Where the image ships authd's accounts (projects/authd/lib/store.ritz).
 STORE = "/etc/authd"
-# The names `ls` prints in the directories above the session's mounts
-# (projects/authd/lib/view.ritz session_mounts). /share is a mount too, but
-# it is not in this image, so it is not listed.
-PASSAGES = {
-    "/": ["bin/", "dev/", "etc/", "home/", "sys/", "tmp/", "usr/"],
-    "/home": [f"{USER}/"],
-    "/sys": ["boot/"],
-}
 # Beside the way to a mount. Another user's home gets the same answer whether
 # or not it is there.
 REFUSED = {
     "ls /home/root": "ls: cannot access '/home/root'",
     "ls /sys/proc": "ls: cannot access '/sys/proc'",
-    "ls /var": "ls: cannot access '/var'",
+    "ls /lib": "ls: cannot access '/lib'",
+    "ls /var/lib": "ls: cannot access '/var/lib'",
     "cat /sys/klog": "cat: /sys/klog: Operation not permitted",
     "echo x > /new": "rzsh: cannot create /new",
 }
-KEEPSAKE = f"/home/{USER}/keepsake"
 KEEPSAKE_TEXT = "still-here-after-the-reboot"
-HOME_OPENED = {
-    1: b"kfs: /home/harland: its own dataset now",
-    2: b"kfs: /home/harland: unlocked",
-}
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def passages(user: str, saved_config: bool) -> dict[str, list[str]]:
+    """The names `ls` prints in the directories above the session's mounts
+    (projects/authd/lib/view.ritz session_mounts). A mount that is not there
+    is not listed: /share, which this image has not, /run/etc, which no login
+    boot makes, and /var/etc unless an earlier boot saved it."""
+    return {
+        "/": ["bin/", "dev/", "etc/", "home/", "run/", "sys/", "tmp/", "usr/", "var/"],
+        "/home": [f"{user}/"],
+        "/sys": ["boot/"],
+        "/run": [],
+        "/var": ["etc/"] if saved_config else [],
+    }
 
 
 def _tail(out: bytes | None) -> str:
@@ -110,9 +115,17 @@ def _printed(out: bytes | None) -> list[str] | None:
 
 
 class Session:
-    def __init__(self, con: Console, timeout: float, boot: int):
+    def __init__(self, con: Console, timeout: float, boot: int, user: str, password: str,
+                 home: str, node: str | None):
         self.boot = boot
+        self.keepsake = f"/home/{user}/keepsake"
+        self.new_home = home == "new"
         self.con = con
+        self.user = user
+        self.password = password
+        self.node = node
+        self.home_key = re.compile(
+            rb"\[keys\] /home/%s: key held for job (\d+)" % re.escape(user.encode()))
         self.timeout = timeout
         self.failed = 0
 
@@ -151,7 +164,7 @@ class Session:
         counted = f"Persistent storage (goliath image: boot {self.boot},".encode()
         self.check(counted in out, f"/var/boots on the storage disk counts boot {self.boot}", out)
 
-        sent = self.answer(USER, "wrong-password")
+        sent = self.answer(self.user, "wrong-password")
         if not self.check(sent is not None, "login asks for the password", self.con.buf):
             return 1
         out = self.expect(REFUSAL)
@@ -166,17 +179,17 @@ class Session:
         if not self.check(out is not None, "the prompt comes back after a refusal", self.con.buf):
             return 1
 
-        if not self.check(self.answer(USER, PASSWORD) is not None,
+        if not self.check(self.answer(self.user, self.password) is not None,
                           "login asks for the password again", self.con.buf):
             return 1
         out = self.expect(PROMPT)
-        if not self.check(out is not None, f"{USER}/{PASSWORD} logs in to an rzsh prompt",
+        if not self.check(out is not None, f"{self.user}/{self.password} logs in to an rzsh prompt",
                           self.con.buf):
             return 1
         started = STARTED.search(out)
         session = SESSION.search(out)
         shell = SHELL.search(out)
-        home_key = HOME_KEY.search(out)
+        home_key = self.home_key.search(out)
         self.check(started is not None, "login reports `login: session job J started`", out)
         self.check(session is not None, "the session reports `session: job J console`", out)
         job = started.group(1) if started else None
@@ -184,11 +197,12 @@ class Session:
             self.check(session.group(1) == job,
                        f"the session runs in the job login reported ({job.decode()})", out)
         if self.check(home_key is not None,
-                      f"the kernel holds /home/{USER}'s key for the session's job", out):
+                      f"the kernel holds /home/{self.user}'s key for the session's job", out):
             self.check(job is not None and home_key.group(1) == job,
                        "the key is held for the job login reported", out)
 
-        opened = HOME_OPENED[self.boot]
+        state = "its own dataset now" if self.new_home else "unlocked"
+        opened = f"kfs: /home/{self.user}: {state}".encode()
         self.check(opened in out, f"the key opens the home's dataset: `{opened.decode()}`", out)
 
         self.con.type_line("pid")
@@ -214,9 +228,10 @@ class Session:
         self.run_line("cat /etc/sshd/sshd.toml", lambda p: 'name = "sshd"' in p,
                       "the rest of /etc is readable")
 
+        env = f"/home/{self.user} {self.user} {self.user} /bin/rzsh"
         self.run_line("echo $HOME $USER $LOGNAME $SHELL",
-                      lambda p: p == [LOGIN_ENV],
-                      f"the shell has the account's HOME, USER, LOGNAME and SHELL ({LOGIN_ENV})")
+                      lambda p: p == [env],
+                      f"the shell has the account's HOME, USER, LOGNAME and SHELL ({env})")
         self.run_line("ls /dev", lambda p: "null" in " ".join(p).split(),
                       "lists null")
         self.run_line("cat /dev/null", lambda p: p == [], "prints nothing")
@@ -224,18 +239,24 @@ class Session:
                       "accepted, and prints nothing")
         self.run_line("cat /dev/null", lambda p: p == [],
                       "/dev/null kept nothing of the write")
+        if self.node is not None:
+            self.run_line("uname -n", lambda p: p == [self.node],
+                          f"the /var/etc/hostname override outlived the reboot ({self.node})")
+            self.run_line("cat /run/etc/hostname",
+                          lambda p: "No such file" in " ".join(p),
+                          "the /run/etc override did not")
 
-        for path, names in PASSAGES.items():
+        for path, names in passages(self.user, self.node is not None).items():
             self.run_line(f"ls {path}",
                           lambda p, names=names: sorted(" ".join(p).split()) == names,
-                          f"lists exactly {' '.join(names)}")
+                          f"lists exactly {' '.join(names) or 'nothing'}")
         for line, refusal in REFUSED.items():
             self.run_line(line, lambda p, refusal=refusal: p == [refusal], "refused")
-        if self.boot == 1:
-            self.run_line(f"echo {KEEPSAKE_TEXT} > {KEEPSAKE}", lambda p: p == [],
+        if self.new_home:
+            self.run_line(f"echo {KEEPSAKE_TEXT} > {self.keepsake}", lambda p: p == [],
                           "writes a file in the home")
-        self.run_line(f"cat {KEEPSAKE}", lambda p: p == [KEEPSAKE_TEXT],
-                      "reads the file the first boot wrote")
+        self.run_line(f"cat {self.keepsake}", lambda p: p == [KEEPSAKE_TEXT],
+                      "reads the file the home's first login wrote")
 
         self.con.type_line("exit")
         number = job.decode() if job else "?"
@@ -254,10 +275,20 @@ class Session:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 5 or argv[2] not in ("1", "2") or argv[3] != "--":
-        print("usage: login_session.py LOG TIMEOUT BOOT -- QEMU_ARGV...", file=sys.stderr)
-        return 2
-    log_path, timeout, boot, qemu = argv[0], float(argv[1]), int(argv[2]), argv[4:]
+    split = argv.index("--") if "--" in argv else len(argv)
+    parser = argparse.ArgumentParser(prog="login_session.py")
+    parser.add_argument("log")
+    parser.add_argument("timeout", type=float)
+    parser.add_argument("boot", type=int, help="how many boots the storage disk has had, this one included")
+    parser.add_argument("--user", default="harland")
+    parser.add_argument("--password", default="harland")
+    parser.add_argument("--home", choices=("new", "kept"), default="new",
+                        help="whether an earlier login made the user's home dataset")
+    parser.add_argument("--node", help="the machine name `uname -n` must print")
+    opts = parser.parse_args(argv[:split])
+    qemu = argv[split + 1:]
+    if not qemu:
+        parser.error("no QEMU command after --")
     # Under /tmp, as shell_session.py: sun_path holds 107 bytes.
     sock_dir = tempfile.mkdtemp(prefix="rz_login_", dir=os.environ.get("SOCK_DIR", "/tmp"))
     sock_path = os.path.join(sock_dir, "con.sock")
@@ -280,8 +311,9 @@ def main(argv: list[str]) -> int:
             err = proc.stderr.read().decode(errors="replace") if proc.poll() is not None else ""
             print(f"FAIL: QEMU never connected its serial port {err.strip()}")
             return 1
-        with open(log_path, "wb") as log:
-            return Session(Console(conn, log), timeout, boot).run()
+        with open(opts.log, "wb") as log:
+            return Session(Console(conn, log), opts.timeout, opts.boot, opts.user,
+                           opts.password, opts.home, opts.node).run()
     finally:
         if proc.poll() is None:
             proc.kill()
