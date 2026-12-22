@@ -2,13 +2,18 @@
 # SMP: one process's threads on four vCPUs at once. Two of smptest's
 # threads on different vCPUs hand a futex word between them; a page one
 # thread makes read-only must stop another vCPU's writes before mprotect
-# returns (lxk's TLB shootdown); and four workers, each on a vCPU of its
-# own, must take less than SCALE_LIMIT per mille of one worker's time for
-# the same work each.
+# returns (lxk's TLB shootdown); and four CPU-bound workers, each on a
+# vCPU of its own, must finish in under SCALE_LIMIT per mille of the time
+# the same four take on a one-vCPU guest. 250 is a perfect quarter, and an
+# undisturbed run measures 250-300; the limit is 500 because each vCPU is
+# a QEMU thread, and on a loaded or hybrid host one of them can run ~1.7x
+# slower than the rest for a whole boot. vCPUs that took turns measure
+# 1000 or more.
 #
-# smpinit is init and runs `lx --cpus 4`. Under TCG the BSP runs no vCPU
-# runner and the runners skip lx's own CPU, so six CPUs leave four runner
-# CPUs and the vCPUs run at once. KVM on this host is the host CPU and that
+# smpinit is init: it runs `smptest work` under `lx --cpus 1`, then all of
+# smptest under `lx --cpus 4`. Under TCG the BSP runs no vCPU runner and
+# the runners skip lx's own CPU, so six CPUs leave four runner CPUs and
+# the vCPUs run at once. KVM on this host is the host CPU and that
 # CPU has no SVM, so this forces TCG's qemu64 with svm and npt. The tier-1
 # list does not name this boot.
 #
@@ -16,7 +21,7 @@
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
 #        BOOT_TIMEOUT=N seconds the boot may take (default 600; TCG: x4)
 #        KEEP_WORK=DIR  copy the serial log there
-#        SCALE_LIMIT=P  the scale check's ceiling, per mille (default 1500)
+#        SCALE_LIMIT=P  the scale check's ceiling, per mille (default 500)
 #        OVMF_CODE=F    OVMF firmware (default: search the usual paths)
 #
 # Exit: 0 pass; 1 a check or a build failed; 3 a required tool is missing.
@@ -119,7 +124,8 @@ if [ ! -f "$LOG" ]; then
     exit 1
 fi
 
-python3 - "$LOG" "${SCALE_LIMIT:-1500}" <<'PY'
+python3 - "$LOG" "${SCALE_LIMIT:-500}" <<'PY'
+import os
 import re
 import sys
 log = open(sys.argv[1], "rb").read()
@@ -146,19 +152,43 @@ if re.search(rb"smp: futex 10000 [0-9]+ [0-9]+", log) is None:
 if b"smp: shootdown ok" not in log:
     print("FAIL: no shootdown check")
     fail = True
-scale = re.search(rb"smp: scale ([0-9]+)", log)
-if scale is None:
-    print("FAIL: no scale check")
+works = {}
+fastest = {}            # per run: the least time, in ms, one worker took
+worker_ms = []
+for line in log.split(b"\n"):
+    each = re.match(rb"smp: workers((?: [0-9]+:[0-9]+)+)", line)
+    if each:
+        worker_ms += [int(w.split(b":")[1]) for w in each.group(1).split()]
+    done = re.match(rb"smp: work ([0-9]+) ([0-9]+) ([0-9]+)", line)
+    if done and int(done.group(2)) == 4:
+        works[int(done.group(1))] = int(done.group(3))
+        fastest[int(done.group(1))] = min(worker_ms) if worker_ms else None
+        worker_ms = []
+scale = None
+if 1 not in works or 4 not in works:
+    print("FAIL: no work time from both the one-vCPU and the four-vCPU run:", works)
     fail = True
-elif int(scale.group(1)) >= limit:
-    print("FAIL: two workers took", scale.group(1).decode(), "per mille of one worker's time; the limit is", limit)
+elif fastest.get(4) is None or fastest[4] * 4 * 1000 * 3 < works[1]:
+    # Each worker does a quarter of the one-vCPU run's work, so none can
+    # take under a third of a quarter of it (3x for the host's core speeds)
+    # unless the guest's clock ran at another rate in one of the runs.
+    print("FAIL: the guest clock disagrees with itself: a worker on four vCPUs took",
+          fastest.get(4), "ms, four on one vCPU", works[1] // 1000, "ms")
     fail = True
-if b"smp: done" not in log or b"smpinit: lx exited 0" not in log:
-    print("FAIL: smptest did not finish, or lx did not exit 0")
+else:
+    scale = works[4] * 1000 // works[1]
+    if scale >= limit:
+        print("FAIL: four workers on four vCPUs took", scale, "per mille of their time on one vCPU;",
+              "the limit is", limit, "(host load %.1f on %d CPUs)" % (os.getloadavg()[0], os.cpu_count()))
+        fail = True
+if log.count(b"smp: done") != 2 or log.count(b"smpinit: lx exited 0") != 2:
+    print("FAIL: smptest did not finish, or an lx run did not exit 0")
     fail = True
 if fail:
     sys.exit(1)
-print("PASS: workers on vCPUs", b" ".join(cpus).decode() + ", futex ping-pong, shootdown, scale", scale.group(1).decode(), "per mille")
+print("PASS: workers on vCPUs", b" ".join(cpus).decode() + ", futex ping-pong, shootdown,",
+      "four vCPUs took", scale, "per mille of one vCPU's time (", works[4] // 1000, "ms against",
+      works[1] // 1000, "ms)")
 PY
 status=$?
 if [ "$status" -ne 0 ]; then

@@ -6,12 +6,18 @@
  *   smp: futex N A B         N futex round trips between vCPUs A and B
  *   smp: shootdown ok        a page made read-only by one thread stops the
  *                            other vCPU's writes before mprotect returns
- *   smp: spread A B ...      the scale check's workers ran on vCPUs A, B, ...
- *   smp: scale P A B         one worker per vCPU at once, each with one
- *                            worker's work, took P per mille of one worker's
- *                            time (1000 scales perfectly, 1000 per worker
- *                            not at all); A and B are those times in ms
+ *   smp: workers C:M ...     after each timed run: each worker's vCPU and
+ *                            its own time in ms
+ *   smp: spread A B C D      the four workers ran on vCPUs A, B, C, D
+ *   smp: work V W T          W CPU-bound workers, started at once on a
+ *                            guest with V vCPUs, all finished in T us:
+ *                            the best of REPS runs, since the host's
+ *                            load moves any one of them
  *   smp: done
+ *
+ * `smptest work` runs only the workers and prints only the work line:
+ * test_lx_smp_boot.sh runs it on one vCPU, then the whole test on four,
+ * and compares the two times.
  *
  * A failed check prints "smp: FAIL <what>" and exits 1.
  *
@@ -36,7 +42,8 @@
 #define ROUNDS 10000
 #define WORK 200000000UL
 #define WRITES_BEFORE 100000
-#define MAX_WORKERS 64
+#define WORKERS 4
+#define REPS 3
 
 static void fail(const char *what) {
     printf("smp: FAIL %s\n", what);
@@ -163,13 +170,15 @@ static void shootdown(void) {
     printf("smp: shootdown ok\n");
 }
 
-/* --- spread and scale: a worker per vCPU at once against one alone. */
+/* --- work: WORKERS CPU-bound workers at once, timed. */
 
-static int worker_cpu[MAX_WORKERS];
+static int worker_cpu[WORKERS];
+static long worker_us[WORKERS];
 
 static void *spin(void *arg) {
     long id = (long)arg;
-    if (id < MAX_WORKERS) worker_cpu[id] = cpu_now();
+    long t0 = now_ns();
+    if (id < WORKERS) worker_cpu[id] = cpu_now();
     unsigned long x = (unsigned long)id | 1;
     for (unsigned long i = 0; i < WORK; i++) {
         x ^= x << 13;
@@ -177,39 +186,54 @@ static void *spin(void *arg) {
         x ^= x << 17;
     }
     if (x == 0) fail("xorshift reached zero");
+    if (id < WORKERS) worker_us[id] = (now_ns() - t0) / 1000;
     return 0;
 }
 
-static void scale(void) {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    if (n < 2 || n > MAX_WORKERS) fail("vCPU count");
-    pthread_t th[MAX_WORKERS];
-    /* Untimed: the first run pays for the emulator translating the loop. */
-    start(&th[0], spin, (void *)MAX_WORKERS);
+/* The workers' wall time in us, the best of REPS runs. The untimed
+ * first run pays for the emulator translating the loop. */
+static void work(long vcpus) {
+    pthread_t th[WORKERS];
+    start(&th[0], spin, (void *)WORKERS);
     join(th[0]);
-    long t0 = now_ns();
-    start(&th[0], spin, (void *)MAX_WORKERS);
-    join(th[0]);
-    long one = now_ns() - t0;
-    t0 = now_ns();
-    for (long i = 0; i < n; i++) start(&th[i], spin, (void *)i);
-    for (long i = 0; i < n; i++) join(th[i]);
-    long all = now_ns() - t0;
-    if (one <= 0) fail("clock");
-    printf("smp: spread");
-    for (long i = 0; i < n; i++) printf(" %d", worker_cpu[i]);
-    printf("\n");
-    for (long i = 0; i < n; i++)
-        for (long j = i + 1; j < n; j++)
-            if (worker_cpu[i] == worker_cpu[j]) fail("two workers on one vCPU");
-    printf("smp: scale %ld %ld %ld\n", all * 1000 / one, one / 1000000, all / 1000000);
+    long best = 0;
+    for (int r = 0; r < REPS; r++) {
+        long t0 = now_ns();
+        for (long i = 0; i < WORKERS; i++) start(&th[i], spin, (void *)i);
+        for (long i = 0; i < WORKERS; i++) join(th[i]);
+        long took = (now_ns() - t0) / 1000;
+        if (took <= 0) fail("clock");
+        if (r == 0 || took < best) best = took;
+        printf("smp: workers");
+        for (long i = 0; i < WORKERS; i++) printf(" %d:%ld", worker_cpu[i], worker_us[i] / 1000);
+        printf("\n");
+    }
+    printf("smp: work %ld %d %ld\n", vcpus, WORKERS, best);
 }
 
-int main(void) {
+static void spread(void) {
+    printf("smp: spread");
+    for (long i = 0; i < WORKERS; i++) printf(" %d", worker_cpu[i]);
+    printf("\n");
+    for (long i = 0; i < WORKERS; i++)
+        for (long j = i + 1; j < WORKERS; j++)
+            if (worker_cpu[i] == worker_cpu[j]) fail("two workers on one vCPU");
+}
+
+int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
+    long vcpus = sysconf(_SC_NPROCESSORS_ONLN);
+    if (vcpus < 1) fail("vCPU count");
+    if (argc > 1 && strcmp(argv[1], "work") == 0) {
+        work(vcpus);
+        printf("smp: done\n");
+        return 0;
+    }
+    if (vcpus != WORKERS) fail("vCPU count");
     ping_pong();
     shootdown();
-    scale();
+    work(vcpus);
+    spread();
     printf("smp: done\n");
     return 0;
 }

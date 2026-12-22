@@ -106,7 +106,7 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
 done
 
 echo "--- boot: vm guest on $BACKEND (timeout ${TIMEOUT}s, ${ACCEL_ARGS[*]})"
-qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 3 -m 2G \
+qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
     -display none -no-reboot -monitor none -serial "file:$LOG" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
     -drive "format=raw,file=fat:rw:$ESP" \
