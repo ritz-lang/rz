@@ -60,17 +60,12 @@
 #      idle. The kernel copies no lease into the page: netd is its one
 #      writer.
 #
-# Step 7 (ring plan T39) is netd's death and restart, armed once step d
-# has run and only until a DEVICE holder takes the NIC (DeviceAssign,
-# net_device_assign below: svcd restarts netd from then on): sys_exit_impl quiesces the NIC first
-# (driver_quiesce: MSI-X masked, its reset read back, its DMA out of the
-# domain, NetInfo NoDev), invalidates NetAddr, retires netd's exchanges
-# and restarts /bin/netd at most NETD_RESTARTS times a boot
-# (net_netd_respawn), only while every quiesce left the NIC fit, each with
-# the device grants and new link and address pages, and no frame object.
-# The \harland\netd-restart boot option runs net_netd_restart_test before
-# init: pid 1 kills each netd after its lease and checks NetAddr, until
-# the budget is spent.
+# netd's death: sys_exit_impl quiesces the NIC first (driver_quiesce:
+# MSI-X masked, its reset read back, its DMA out of the domain, NetInfo
+# NoDev), invalidates NetAddr and retires netd's exchanges. The kernel
+# starts no other. svcd supervises netd, and the netd it starts takes the
+# NIC with DeviceAssign (net_device_assign below), only while every quiesce
+# left it fit. On a boot with no svcd a dead netd leaves networking down.
 #
 # A refused NIC, a missing ELF or a netd that exits before it parks leaves
 # the boot with no NIC owner: logged, and the boot goes on. A netd that
@@ -95,12 +90,11 @@ import net.latency { LatencyMark, NET_LATENCY_WINDOW_US, latency_open, latency_c
 import net.ring { SeatOpen, Send, SeatIndexes, ring_seat_open, ring_seat_object, ring_send_once, ring_seat_handoff }
 import net.dhcp { Release, dhcp_release_frame, dhcp_print_lease }
 import net.stack { net_stack_release }
-import fs.sysservice { sysfs_stat }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import syscall.runtime.net { net_link_register, ring_driver_published, net_addr_register, net_service_register, net_handoff_arm, net_handoff_ready, net_handoff_done }
 import syscall.runtime.net {
-    ServicePage, NETD_RESTARTS, net_service_page, net_service_boot, net_service_attach_page,
-    net_restart_arm, net_restart_armed, net_restart_retire, net_service_pid,
+    ServicePage, net_service_page, net_service_boot, net_service_attach_page,
+    net_service_pid,
     net_addr_configured_by, net_addr_snapshot, pml4_of,
     ExchangeMove, StageError, net_service_handed,
 }
@@ -108,8 +102,10 @@ import syscall.runtime.driver {
     HandOver, drv_device_bind, drv_device_fit, drv_device_unmask, drv_device_hand_over,
 }
 import syscall.runtime.vf { VfDevice, vf_register }
-import syscall.runtime.process { process_create_init, process_spawn_program, process_spawn_program_held, process_start_on, process_mark_exit, process_wait }
-import boot_options { boot_cmdline, cmdline_has_kernel_word }
+import syscall.runtime.process {
+    process_create_init, process_spawn_program, process_spawn_program_held, process_start_on,
+    process_mark_exit,
+}
 import drivers.nic { NicGrant, NicIrq, NicReset, NIC_MSIX_ENTRIES, nic_msix_aim, nic_msi_aim }
 import arch.x86_64.cpu_map { place_pinned, cpu_map_apic_id }
 import proc.place { place_reserve }
@@ -152,7 +148,7 @@ enum Home
 
 # The probe's grant, from net_ring1_prepare to net_ring1_spawn (which runs
 # on another stack, through kstack_call, so takes no arguments), and the
-# device's IRQ object; both again for each restart (net_netd_respawn).
+# device's IRQ object; both again for each new owner (net_device_assign).
 var ring1_grant: NicGrant
 var ring1_probed: bool = false
 var ring1_obj: u64 = 0
@@ -164,8 +160,7 @@ var ring1_pid: u64 = 0
 # is atomic.
 var ring1_owner: u64 = 0
 # netd's home (SMP_USER.md section 5): the last started AP,
-# which runs nothing else, or the BSP with no AP (-smp 1). Every restart
-# goes to the same CPU, where the NIC's MSI-X stays aimed.
+# which runs nothing else, or the BSP with no AP (-smp 1).
 var ring1_home: i32 = 0
 # The netd-spin boot option: netd on its AP never parks (DriverBoot poll_us
 # NETD_POLL_SPIN).
@@ -309,13 +304,13 @@ fn ring1_vf_object(pf: u64, n: u16, vf: IgbVfRecord) -> bool
     vf_register(device)
 
 # The device grants to netd `pid`, a child that has not run, and its boot
-# record (step 2, and each restart): a link page with the publish right,
+# record (step 2, and each DeviceAssign): a link page with the publish right,
 # mapped first so it sits at DRV_RING_BASE, where netd finds DriverBoot;
 # with `with_seat` (step 2 only, as pid 1) the frame object, mapped into
 # netd and pid 1 (the seat); the IRQ; one MMIO handle per window. The
 # record is written on the link page through the physmap before netd runs;
 # netd copies it once and checks it, and the kernel trusts none of it. A
-# restart's record names no frame object. A netd the kernel did not start
+# later owner's record names no frame object. A netd the kernel did not start
 # on its home (Home.Shared) is told not to poll: its CPU runs others too.
 fn ring1_grant_to(pid: u64, obj: u64, g: NicGrant, with_seat: bool, home: Home) -> bool
     let pml4: u64 = pml4_of(pid as u32)
@@ -527,7 +522,7 @@ fn seat_kept(why: StrView)
     klog(why)
     klog("\n")
 
-# netd `pid`'s address page (step a, each restart and each DeviceAssign):
+# netd `pid`'s address page (step a, and each DeviceAssign):
 # granted, its ServiceBoot and HandedExchanges `handed` written, registered
 # as the address object, and its handle enqueued as ATTACH on netd's inbox,
 # all before netd is the registered service. The page, or None with
@@ -634,58 +629,7 @@ pub fn net_seat_handoff()
     klog("[net] seat -> netd pid ")
     klog_dec(pid as i64)
     klog("\n")
-    # Step 7: from now on netd's death is restarted.
-    net_restart_arm()
     net_handoff_done()
-
-# ============================================================================
-# Step 7: netd's restart
-# ============================================================================
-
-# What net_netd_respawn did. Not a Result: VtdDma and goliath's ErrorCode,
-# in this module's import closure, declare `Ok` too (driver.ritz).
-pub enum Respawn
-    Started(u64)                     # the replacement's pid
-    Unfit                            # a quiesce did not confirm the reset, or quarantined DMA
-    Spawn                            # /bin/netd was not spawned
-    Grants                           # its device grants or link page were not made
-    Page                             # its address page was not made
-
-# A replacement netd, in the dead one's sys_exit_impl after its backoff
-# (syscall/runtime/process.ritz netd_restart): only onto a NIC whose
-# quiesces all confirmed the reset and quarantined nothing, with what the
-# first netd got but the seat: a new IRQ-owner record on the same IRQ
-# object with its MSI-X entries unmasked, one MMIO handle per window, a new
-# link page (DriverBoot names no frame object) and a new address page as
-# ATTACH, then the registration. It resets the device itself, as every
-# bring-up does. Its pid, or why there is none.
-pub fn net_netd_respawn() -> Respawn
-    if not drv_device_fit(ring1_obj)
-        return Respawn.Unfit
-    # Held until granted, then started on the dead one's home, where the
-    # MSI-X entries still point.
-    let pid: u64 = match process_spawn_program_held("/bin/netd")
-        Result.Ok(p) => p
-        Result.Err(_) => return Respawn.Spawn
-    proc_detach(pid)
-    drv_device_unmask(ring1_obj)
-    if not ring1_grant_to(pid, ring1_obj, ring1_grant, false, Home.Pinned)
-        # Never the registered service: its exit restarts nothing.
-        process_mark_exit(pid)
-        process_start_on(pid, ring1_home)
-        return Respawn.Grants
-    let none: HandedExchanges = HandedExchanges.empty()
-    match netd_service_page(pid, @none)
-        Some(_) => pass
-        None =>
-            process_mark_exit(pid)
-            process_start_on(pid, ring1_home)
-            return Respawn.Page
-    net_service_register(pid as u32)
-    atomic_store(@ring1_owner, pid)
-    match process_start_on(pid, ring1_home)
-        Result.Ok(_) => Respawn.Started(pid)
-        Result.Err(_) => Respawn.Spawn
 
 # ============================================================================
 # DeviceAssign: a DEVICE holder takes the NIC (docs/SUPERVISOR.md 4.3)
@@ -702,8 +646,7 @@ pub enum AssignError
 
 # The process `pid` takes the NIC: the caller of DeviceAssign, holding a
 # DEVICE capability with ASSIGN, before it has mapped any shared object.
-# From the first call on, the kernel restarts no netd: the DEVICE holder
-# supervises it. Two paths:
+# Two paths:
 #
 #   - A frozen owner (DeviceFreeze) hands the device over whole: its DMA
 #     runs move to the caller at the same addresses, the domain and the
@@ -718,7 +661,7 @@ pub enum AssignError
 #     quiesce confirmed its reset and quarantined nothing. The caller's
 #     bring-up resets the device, as every bring-up does.
 #
-# Either way the caller gets what a restart gets: the IRQ, MMIO windows
+# Either way the caller gets the IRQ, MMIO windows
 # and a link page at DRV_RING_BASE, and an address page as ATTACH, and is
 # the registered service. A FrozenOnly caller (a live swap's successor)
 # takes the device only from a frozen owner: anything else is Leaving,
@@ -726,7 +669,6 @@ pub enum AssignError
 pub fn net_device_assign(pid: u64, mode: AssignMode) -> Result<(), AssignError>
     if not ring1_probed
         return Err(AssignError.NoDevice)
-    net_restart_retire()
     let current: u64 = atomic_load(@ring1_owner)
     if current == pid
         return Ok(())
@@ -893,164 +835,6 @@ pub fn net_device_owner_exited(pid: u64)
         atomic_store(@ring1_frozen, 0)
 
 # ============================================================================
-# The netd restart test (the \harland\netd-restart option)
-# ============================================================================
-
-# How long pid 1 waits for each netd's lease: slirp answers DHCP at once,
-# and a restart's backoff is at most 1 s.
-const NETD_LEASE_US: u64 = 15000000
-# How long a killed netd may take to be unregistered (its exit path runs
-# before the backoff).
-const NETD_DEATH_US: u64 = 2000000
-# How long NetAddr must stay NoDev once the budget is spent: past the
-# longest backoff and a spawn.
-const NETD_BUDGET_SETTLE_US: u64 = 2000000
-
-fn restart_fail(why: StrView, pid: u32)
-    klog("[net-restart] FAIL: netd pid ")
-    klog_dec(pid as i64)
-    klog(" ")
-    klog(why)
-    klog("\n")
-
-fn restart_wait(us: u64)
-    let deadline: u64 = deadline_after_us(us)
-    while not deadline_passed(deadline)
-        sched_yield()
-
-# How long the swap probe may take to reach its parked read, and how long a
-# stretch of not being parked must last before that park counts. The connect
-# parks too; the probe then runs, not parked, and only then parks on the read.
-const PROBE_REACH_US: u64 = 15000000
-const PROBE_SAMPLE_US: u64 = 20000
-const PROBE_CALM_HITS: i32 = 15
-const PROBE_PARK_HITS: i32 = 25
-
-# True once `pid` has been running (not parked) for PROBE_CALM_HITS samples
-# and is then parked for PROBE_PARK_HITS samples. The calm stretch is the
-# probe's gap between its connect and its read, so the park is the read.
-fn probe_reached_read(pid: u64) -> bool
-    let deadline: u64 = deadline_after_us(PROBE_REACH_US)
-    var calm: i32 = 0
-    var armed: bool = false
-    var hits: i32 = 0
-    while not deadline_passed(deadline)
-        let parked: bool = ring1_parked(pid)
-        if not armed
-            if parked
-                calm = 0
-            else
-                calm = calm + 1
-                if calm >= PROBE_CALM_HITS
-                    armed = true
-                    hits = 0
-        else if parked
-            hits = hits + 1
-            if hits >= PROBE_PARK_HITS
-                return true
-        else
-            hits = 0
-        restart_wait(PROBE_SAMPLE_US)
-    false
-
-# As pid 1 after the handoff, before init (kernel_tail), when `enabled`:
-# NETD_RESTARTS + 1 rounds of waiting for the running netd's lease (its own
-# configured NetPublish, then its park in ShmWait: netd logs "[netd]
-# configured A" between the two, so the line is out before the kill),
-# killing it ("[net-restart] killing netd pid P after its
-# lease") and checking that NetAddr answers NoDev once it is unregistered
-# ("[net-restart] NetAddr NoDev after netd pid P died"); the kernel
-# restarts it between rounds.
-# Then NetAddr must still be NoDev NETD_BUDGET_SETTLE_US later ("[net-restart]
-# NetAddr still NoDev 2000 ms after the budget was spent"). Any other
-# outcome logs "[net-restart] FAIL: ..." and stops. Nothing on a boot with
-# no netd.
-pub fn net_netd_restart_test(enabled: bool)
-    if not enabled
-        return
-    if not net_restart_armed()
-        return
-    var round: u32 = 0
-    var probe: u64 = 0
-    while round <= NETD_RESTARTS
-        let leased: u64 = deadline_after_us(NETD_LEASE_US)
-        var pid: u32 = 0
-        var leased_here: bool = false
-        while not leased_here and not deadline_passed(leased)
-            pid = net_service_pid()
-            leased_here = net_addr_configured_by(pid) and ring1_parked(pid as u64)
-            if not leased_here
-                sched_yield()
-        if not leased_here
-            restart_fail("never reached configured", pid)
-            return
-        if round == 0 and probe == 0 and cmdline_has_kernel_word(boot_cmdline(), "netd-swap")
-            match process_spawn_program("/bin/netd_swap")
-                Result.Ok(child) =>
-                    if not probe_reached_read(child)
-                        restart_fail("swap probe never parked on its read", child as u32)
-                        return
-                    probe = child
-                    klog("[net-restart] swap probe pid ")
-                    klog_dec(child as i64)
-                    klog(" parked on its read\n")
-                Result.Err(_) =>
-                    restart_fail("swap probe was not spawned", 0)
-                    return
-        klog("[net-restart] killing netd pid ")
-        klog_dec(pid as i64)
-        klog(" after its lease\n")
-        match process_mark_exit(pid as u64)
-            Result.Ok(_) => pass
-            Result.Err(_) =>
-                restart_fail("could not be marked to exit", pid)
-                return
-        let died: u64 = deadline_after_us(NETD_DEATH_US)
-        var gone: bool = false
-        while not gone and not deadline_passed(died)
-            gone = net_service_pid() != pid
-            if not gone
-                sched_yield()
-        if not gone
-            restart_fail("did not die", pid)
-            return
-        match net_addr_snapshot()
-            Some(_) =>
-                restart_fail("died and NetAddr still answers", pid)
-                return
-            None => pass
-        klog("[net-restart] NetAddr NoDev after netd pid ")
-        klog_dec(pid as i64)
-        klog(" died\n")
-        if probe != 0
-            let child: u64 = probe
-            let code: i64 = process_wait(child as i32)
-            probe = 0
-            if code != 0
-                restart_fail("swap probe failed", child as u32)
-                return
-            klog("[net-restart] swap probe passed\n")
-        round = round + 1
-    restart_wait(NETD_BUDGET_SETTLE_US)
-    match net_addr_snapshot()
-        Some(_) =>
-            restart_fail("was restarted past the budget: NetAddr answers", net_service_pid())
-            return
-        None => pass
-    if net_service_pid() != 0
-        restart_fail("was restarted past the budget", net_service_pid())
-        return
-    klog("[net-restart] NetAddr still NoDev 2000 ms after the budget was spent\n")
-    # /sys/net is netd's prefix: with no service, a read under
-    # it is an Errno, never a wait for a reply that cannot come.
-    match sysfs_stat(1, "/sys/net/eth0/rx_packets")
-        Ok(_) =>
-            restart_fail("/sys/net still serves after netd died", 0)
-            return
-        Err(_) => pass
-    klog("[net-restart] /sys/net is an Errno after netd died\n")
-
-# ============================================================================
 # The netd latency window (the \harland\net-responder option)
 # ============================================================================
 
@@ -1071,12 +855,12 @@ fn pid1_sleep_until(deadline: u64)
         enable_interrupts()
 
 # As pid 1 after the handoff, before init (kernel_tail), when `enabled`: wait
-# for netd's lease as the restart test does, then open the latency window
+# for netd's lease, then open the latency window
 # (net/latency.ritz, owner "netd") on that address and sleep through it,
 # then the UDP window (owner "netd-udp", net_latency_udp_window).
 # Nothing on a boot with no netd.
 pub fn net_latency_netd_window(enabled: bool)
-    if not enabled or not net_restart_armed()
+    if not enabled or net_service_pid() == 0
         return
     let addr: NetAddr = match netd_leased()
         Some(a) => a
@@ -1112,7 +896,7 @@ fn netd_settle()
 # option; at -smp 1 the window opens and nothing can answer, which the
 # boot test would fail on, so it boots with APs.
 pub fn net_busy_bsp_window(enabled: bool)
-    if not enabled or not net_restart_armed()
+    if not enabled or net_service_pid() == 0
         return
     let addr: NetAddr = match netd_leased()
         Some(a) => a
@@ -1131,6 +915,9 @@ pub fn net_busy_bsp_window(enabled: bool)
     if was
         enable_interrupts()
     latency_close("netd-busy", mark)
+
+# How long pid 1 waits for netd's lease: slirp answers DHCP at once.
+const NETD_LEASE_US: u64 = 15000000
 
 # The registered netd's address once it has a lease and settled, waiting
 # up to NETD_LEASE_US; None without one.

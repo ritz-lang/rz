@@ -157,7 +157,6 @@ has "[netd_check] ping 10.0.2.2 ok after restart (netd pid" || fail "no echo rep
 has "[netd_check] done" || fail "netd_check did not finish"
 configured=$(grep -ac "^\[netd\] configured " "$LOG")
 [ "$configured" -ge 2 ] || fail "netd configured a lease $configured time(s), not once per start"
-has "[net] netd restart" && fail "the kernel restarted netd, which svcd owns"
 
 # igb_checks: the 82576's SR-IOV lines, the kernel's and netd's.
 igb_checks() {

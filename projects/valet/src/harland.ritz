@@ -9,18 +9,15 @@
 #
 # A stream ends when the peer closes it, when a response that asked to
 # close has been sent (the shutdown's FIN, then the peer's), or on a
-# stream error. The listener's own failure ends the program.
+# stream error. The listener's own failure ends the program, except netd's
+# exit: valet then attaches to the netd that replaces it and listens again.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr }
-import ritzlib.time { sleep_ms }
-import libnet.client { NetExchange }
+import libnet.blocking { ParkFor, g_exchange, net_attach, park_exchange, reconnect, wake_netd }
 import libnet.error { NetError }
-import libnet.records { net_addr }
-import libnet.ring { app_req_ring, app_ev_ring }
-import libnet.session { Session }
 import libnet.tcp { TcpStream, TcpListener }
 
 import lib.exchange { Page, Reply, respond, refuse_too_large }
@@ -38,12 +35,7 @@ const OUT_CAP: i64 = 4096
 # A park lasts at most this long; every service event ends it sooner.
 const PARK_MS: u64 = 1000
 
-# How often, and how many times, to look for netd's lease before giving up.
-const SERVICE_POLL_MS: i64 = 10
-const SERVICE_POLLS: i64 = 12000
-
 const EXIT_NO_SERVICE: i32 = 1
-const EXIT_ATTACH: i32 = 2
 const EXIT_LISTEN: i32 = 3
 
 const INDEX_HTML: StrView = "<!DOCTYPE html>\n<html>\n<head><title>valet on Harland</title></head>\n<body>\n<h1>valet on Harland</h1>\n<p>Served from the Harland guest by valet over libnet TCP.</p>\n</body>\n</html>\n"
@@ -103,8 +95,6 @@ enum Pump
     Moved                            # bytes moved; pass again before parking
     Finished                         # the stream is done: drop it
 
-# The exchange is over 1 MiB, so it lives here rather than on the stack.
-var g_exchange: NetExchange
 var g_conns: [STREAMS]Conn
 
 fn pages() -> [2]Page
@@ -165,32 +155,14 @@ fn pump(s: @TcpStream, c: @&Conn) -> Result<Pump, NetError>
         return finish(s, c)
     serve_input(s, c)
 
-fn wait_for_service() -> bool
-    for _ in 0..SERVICE_POLLS
-        match net_addr()
-            Ok(rec) =>
-                if rec.configured != 0
-                    return true
-            Err(_) => pass                # no service has published yet
-        sleep_ms(SERVICE_POLL_MS)
-    false
-
-# Park on netd's exchange. valet serves no inbox clients, so an inbox
-# record (ATTACH or SYS) the wait hands back has no one to go to.
-fn park(session: @Session)
-    match session.park(PARK_MS)
-        Inbox(_) => pass
-        ServiceGone => pass
-        Woke => pass
-
-fn listen(session: @Session) -> Result<TcpListener, NetError>
+fn listen() -> Result<TcpListener, NetError>
     let any = SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([0, 0, 0, 0])), HTTP_PORT)
     loop
         match TcpListener.bind(@&g_exchange, any)?
             Some(l) => return Ok(l)
             None => pass
-        session.wake(g_exchange.take_published())
-        park(session)
+        wake_netd()
+        park_exchange(PARK_MS, ParkFor.Events)?
 
 # The live streams, one per slot of g_conns. Storing into a slot drops
 # the stream it held, which closes it.
@@ -243,7 +215,7 @@ impl Streams
 # pumps every live stream. A pass parks only when it moved nothing and
 # libnet took no event during it: any call drains every stream's events,
 # so a later slot's read can queue bytes for a slot already pumped.
-fn serve(session: @Session, listener: @TcpListener) -> NetError
+fn serve(listener: @TcpListener) -> NetError
     var streams = Streams.new()
     loop
         let seen: u64 = g_exchange.events_taken()
@@ -253,26 +225,31 @@ fn serve(session: @Session, listener: @TcpListener) -> NetError
         for i in 0..STREAMS
             if streams.pump(i)
                 moved = true
-        session.wake(g_exchange.take_published())
+        wake_netd()
         if not moved and g_exchange.events_taken() == seen
-            park(session)
+            match park_exchange(PARK_MS, ParkFor.Events)
+                Ok(_) => pass
+                Err(e) => return e
+
+# Listen on HTTP_PORT and serve until the listener fails: why it did. Every
+# stream is closed by then.
+fn serve_port() -> NetError
+    let listener: TcpListener = match listen()
+        Ok(l) => l
+        Err(e) => return e
+    print("[valet] listening on port {HTTP_PORT}\n")
+    serve(@listener)
 
 pub fn main() -> i32
-    if not wait_for_service()
-        print("[valet] no network service\n")
-        return EXIT_NO_SERVICE
-    let session = match Session.attach()
-        Ok(s) => s
-        Err(e) =>
-            print("[valet] cannot attach to the network service: {e.message()}\n")
-            return EXIT_ATTACH
-    g_exchange.init(app_req_ring(session.region), app_ev_ring(session.region))
-    let listener = match listen(@session)
-        Ok(l) => l
-        Err(e) =>
-            print("[valet] cannot listen on port {HTTP_PORT}: {e.message()}\n")
-            return EXIT_LISTEN
-    print("[valet] listening on port {HTTP_PORT}\n")
-    let failure: NetError = serve(@session, @listener)
-    print("[valet] the listener failed: {failure.message()}\n")
-    EXIT_LISTEN
+    var attached: Result<(), NetError> = net_attach()
+    loop
+        match attached
+            Ok(_) => pass
+            Err(e) =>
+                print("[valet] cannot attach to the network service: {e.message()}\n")
+                return EXIT_NO_SERVICE
+        let failure: NetError = serve_port()
+        print("[valet] stopped listening on port {HTTP_PORT}: {failure.message()}\n")
+        match failure
+            ServiceGone => attached = reconnect()
+            _ => return EXIT_LISTEN

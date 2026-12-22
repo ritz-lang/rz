@@ -25,7 +25,7 @@ Related: `USERS.md` (jobs, authd, sessions, keys; stages U1-U6 and K0-K8),
 | Service | Started by | Capabilities, and how they arrive | On a crash |
 |---|---|---|---|
 | init | the kernel, as pid 1 | POWER, DISPLAY, CHANNEL, NAMESPACE, RESOLVER (all rights), INPUT | the machine powers off |
-| netd | the kernel, at the seat handoff after the boot self-tests (`kernel/src/main.ritz`, `net_seat_handoff`) | IRQ, MMIO and the link and address pages, granted by the kernel (`net/ring1.ritz`) | the kernel restarts it, at most `NETD_RESTARTS` (3) times a boot, after 250, 500 and 1000 ms, and only onto a NIC whose reset is confirmed (`syscall/runtime/process.ritz`, `netd_restart`). Past the budget, NetAddr answers NoDev until reboot |
+| netd | the kernel, at the seat handoff after the boot self-tests (`kernel/src/main.ritz`, `net_seat_handoff`) | IRQ, MMIO and the link and address pages, granted by the kernel (`net/ring1.ritz`) | the kernel resets the NIC and answers NoDev to NetAddr; svcd, where it runs, restarts netd (§4.3), and a boot with no svcd has no network until reboot |
 | resolvd | init (`start_resolvd` in `indium/src/init_modes.ritz`), fire and forget | the ambient three; it becomes the resolver with `ResolverServe`, which needs RESOLVER with GRANT | resolvd supervises itself: `resolvd` runs `resolvd --serve` and restarts it on a failing exit, 3 times, the pause doubling from 250 ms (`dns/harland/src/resolvd.ritz`) |
 | prismd | init (`run_split_session`) | DISPLAY and INPUT by `CapGrant` to its pid, the broker channel's end by packed handle down a stdin pipe | init stops prism-session and falls back to the v1 session; no restart |
 | prism-session | init, after a 700 ms window in which prismd must not exit | the broker channel's other end, down its stdin pipe | init stops prismd and falls back to the v1 session |
@@ -66,8 +66,7 @@ There is no general name service. Each service has its own:
   tree with every right.
 - No manifest: what each service holds is written into init's code, the
   kernel's netd path and the services themselves.
-- Three restart policies (the kernel's for netd, resolvd's own, none in
-  init) and three naming mechanisms.
+- Two restart policies outside svcd's (resolvd's own, none in init) and three naming mechanisms.
 - No signed packages, no clone of the system (Goliath G3, #5622, not
   built), no way to run two builds of one service side by side.
 
@@ -259,13 +258,14 @@ kernel keeps its safety checks; only the choice of process moved:
   ([NETD_LIVE_SWAP.md](NETD_LIVE_SWAP.md) section 3). If any run can't move,
   the owner is told to exit and the new-owner path applies.
 
-From the first `DeviceAssign` on, the kernel restarts no netd: svcd does,
-from netd's manifest (`restart = "always"`), on the §5.3 backoff and
-budget. A boot that never runs svcd keeps the kernel's netd and its
-three restarts (`kernel/src/net/ring1.ritz`). `managed = "kernel"`
+The kernel never restarts netd: svcd does, from netd's manifest
+(`restart = "on-failure"`), on the §5.3 backoff and budget. On a boot that
+never runs svcd, a netd that dies leaves networking down. `managed = "kernel"`
 still parses, for a service svcd should list and not start; no manifest
 uses it. `tools/test_netd_svcd_boot.sh` is the gate: svcd starts netd, a
 `kill -9` of netd is restarted by svcd, and DHCP and ping work after it;
+`tools/test_netd_crash_boot.sh` kills it under an rperf stream and an ssh
+session, then until svcd gives up;
 `tools/test_nic_handover_boot.sh` hands the NIC between two test
 processes and checks its RX ring indices survive.
 

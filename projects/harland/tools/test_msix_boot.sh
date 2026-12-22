@@ -98,7 +98,7 @@
 #     log on and holds the NIC on an empty table while every other requester
 #     passes through ("[amdvi] translation on ... 1 requester(s) held"),
 #     and every check of the vtd run's NIC, domain, fault probe, netd,
-#     seat, busy window and restarts must pass on it too.
+#     seat and busy window must pass on it too.
 #
 # The cutover (docs/RING1_DRIVER.md sections 8-9 and
 # PR 8, RING2_NET.md "Drivers inside netd (D9)"): the vtd boot translates
@@ -129,14 +129,6 @@
 # the netd it spawned at step 2 ("[net] seat -> netd pid P", the same P as
 # the "[net-ring1]" line); netd runs DHCP itself and logs "[netd]
 # configured A" after that line. The pc run spawns no netd.
-# Then netd's death and restart: this ESP carries the
-# \harland\netd-restart marker, so before init pid 1 kills each netd after
-# its lease. Each death resets the NIC first ("[quiesce] pid P status 0",
-# the reset read back) and leaves NetAddr NoDev; the kernel restarts netd
-# 250 ms, 500 ms and 1 s after the first three, the NIC coming back each
-# time ("[netd] configured A" again); the fourth spends the budget and
-# NetAddr stays NoDev ("[net-restart] ..." and "[net] netd restart ..."
-# lines). init's net-tool checks then see no service.
 # Before that, netd on a dedicated AP (docs/SMP_USER.md
 # section 5, RING2_NET.md "Polling on a dedicated core"): at -smp 4 the
 # kernel spawns netd held, grants it the NIC, aims the NIC's MSI-X entries
@@ -157,8 +149,7 @@
 # Then the ring-3 networking acceptance (M2.10; docs/
 # RING2_NET.md "Ring-3 tools"): a third boot, "vtd-shell", is the same
 # translating machine with init in shell mode (`-- mode=shell` in the
-# boot volume's harland/cmdline) and no other boot options (no self-tests, no netd-restart: that test spends netd's restart
-# budget, and these tools need a live netd). Its NIC also forwards host UDP
+# boot volume's harland/cmdline) and no other boot options (no self-tests). Its NIC also forwards host UDP
 # 127.0.0.1:P to the guest's P (hostfwd=udp), P claimed by
 # tools/shell_session.py --net auto, which drives rzsh over
 # its serial port: `ping -c 3 10.0.2.2` prints three replies and the
@@ -168,7 +159,8 @@
 # holding the port, a second bind exits 17 with Errno.Exist; and six more
 # `udp-recv P` runs from new processes each rebind it and get their
 # datagram. The log also shows the seat handoff and netd's own lease
-# (seat_checks).
+# (seat_checks), then svcd's netd taking the NIC, reset, from the kernel's
+# (takeover_checks).
 #
 # Then the e1000e (docs/E1000E.md "Tests"): two more boots,
 # "e1000e" and "e1000e-shell", are the vtd and vtd-shell machines with QEMU's
@@ -178,10 +170,10 @@
 # e1000e library brings it up ("[e1000e] up: MAC published, 31 RX buffers
 # posted"). Every NIC-neutral check above holds on it: MSI-X ("[msix]
 # e1000e: MSI-X on", its interrupts and netd's parks), the private domain
-# and the fault probe, DHCP, the TX burst, the seat handoff, and netd's
-# death and restart, each death resetting the NIC ("[quiesce] pid P status
-# 0": GIO_MASTER_EN and CTRL.RST both read clear). The e1000e-shell boot
-# runs the same rzsh session (ping and the UDP tools). There is no first-DMA
+# and the fault probe, DHCP, the TX burst and the seat handoff.
+# The e1000e-shell boot runs the same rzsh session (ping and the UDP tools),
+# its takeover's "[quiesce] pid P status 0" meaning GIO_MASTER_EN and
+# CTRL.RST both read clear. There is no first-DMA
 # line: E1000eNic keeps no record of its first frame, and the lease is the
 # proof that its DMA lands in the domain. The virtio boots are unchanged.
 #
@@ -193,10 +185,9 @@
 # off ("[msix] e1000e: MSI on, MSI-X off, vector V ... routed to the BSP
 # through IRTE N", and never "[msix] e1000e: MSI-X on"), netd raises the
 # legacy causes on it, and the same checks hold: DHCP, the gateway pings
-# and the TX burst, the interrupt count and netd's parks, netd's deaths
-# and restarts (each quiesce writes IMC, turns MSI off and resets the NIC;
-# each restart turns it on again), and on the shell boot rzsh's ping and
-# UDP tools. They also run the APIC mode the X99 runs: its DMAR sets
+# and the TX burst, the interrupt count and netd's parks, and on the
+# shell boot rzsh's ping and UDP tools and the takeover (the quiesce writes
+# IMC, turns MSI off and resets the NIC; the new owner turns it on again). They also run the APIC mode the X99 runs: its DMAR sets
 # X2APIC_OPT_OUT (flags 0x3), so the kernel keeps the LAPIC in xAPIC mode
 # and the IRTEs hold 8-bit destinations (drivers/iommu/dmar.ritz
 # dmar_lapic_mode, host-tested). QEMU sets no opt-out (its DMAR flags stay
@@ -297,11 +288,8 @@ printf '%s\n' "-- mode=shell services-log=console" > "$WORK/esp-shell/harland/cm
 # other boot script leaves it out, so a misbehaving NIC can't keep rzsh from
 # starting there; here the NIC coverage below runs.
 : > "$WORK/esp/harland/net-selftest"
-# And the netd restart test: a no-op on the pc boot, which
-# spawns no netd.
-: > "$WORK/esp/harland/netd-restart"
-# And the busy-BSP echo window, before the restart test: a
-# no-op on the pc boot.
+# And the busy-BSP echo window: a no-op on the pc boot, which spawns no
+# netd.
 : > "$WORK/esp/harland/netd-busy"
 # The NVMe disk is block device 1 and holds a pattern: kfs formats it only
 # with storage-format.
@@ -693,99 +681,36 @@ seat_checks() {
     fi
 }
 
-# restart_checks SERIAL: netd's death and restart on the translating boot
-# (docs/RING2_NET.md "Frame seat", "Service binary and
-# respawn", "Drivers inside netd (D9)"). Pid 1 killed netd four times,
-# each after its lease, and saw NetAddr NoDev after each death; each death
-# reset the NIC ("[quiesce] pid P status 0" for the killed pid, before the
-# restart's backoff line); restart N came after its backoff (250 ms, 500
-# ms, 1 s) and its netd logged a lease before the next kill, so the NIC came
-# back three times; the kernel logged the spent budget and NetAddr stayed
-# NoDev. Sets rc=1 on any failure.
-restart_checks() {
-    local SERIAL="$1" kills nodev n ms line next_kill lease pid kill_line quiesce backoff
-    if grep -aqF "[net-restart] FAIL" "$SERIAL"; then
-        grep -aF "[net-restart] FAIL" "$SERIAL" | head -3
-        echo "FAIL: the netd restart test reported [net-restart] FAIL"
+# takeover_checks SERIAL: on a shell boot svcd starts its own netd, which
+# takes the NIC from the kernel's (docs/SUPERVISOR.md section 4.3): the old
+# netd's death reset the NIC ("[quiesce] pid P status 0", read back), only
+# then was the device given to the new one, and that one configured a lease,
+# so the reset NIC came back. This is the path a crashed netd's NIC takes to
+# the netd that replaces it (tools/test_netd_crash_boot.sh), here on every
+# NIC kind and interrupt mode. Sets rc=1 on any failure.
+takeover_checks() {
+    local SERIAL="$1" old quiesce taken lease
+    old=$(grep -aoE "\[net\] seat -> netd pid [0-9]+" "$SERIAL" | head -1 | grep -oE "[0-9]+$")
+    quiesce=$(grep -anE "\[quiesce\] pid ${old:-none} status " "$SERIAL" | head -1 | tr -d '\r')
+    taken=$(grep -anE "\[device\] nic -> pid [0-9]+: a new owner, its reset checked" "$SERIAL" | head -1 | cut -d: -f1)
+    if [ -z "$quiesce" ]; then
+        echo "FAIL: the kernel's netd (pid ${old:-none}) left without quiescing the NIC"
         rc=1
-    fi
-    kills=$(grep -acF "[net-restart] killing netd pid" "$SERIAL")
-    if [ "$kills" != 4 ]; then
-        echo "FAIL: pid 1 killed netd $kills times, not 4 (the first netd and three restarts)"
+    elif [[ "$quiesce" != *"status 0" ]]; then
+        echo "FAIL: the kernel's netd's NIC reset did not read back 0 (${quiesce#*:})"
         rc=1
-        return
-    fi
-    nodev=$(grep -acE "\[net-restart\] NetAddr NoDev after netd pid [0-9]+ died" "$SERIAL")
-    if [ "$nodev" = 4 ]; then
-        echo "PASS: NetAddr answered NoDev after each of netd's 4 deaths"
-    else
-        echo "FAIL: NetAddr answered NoDev after $nodev of netd's 4 deaths"
-        rc=1
-    fi
-    # Each kill's NIC reset: the killed pid's quiesce read status 0 back,
-    # after the kill and before that death's restart line.
-    n=0
-    while IFS= read -r kill_line; do
-        n=$((n + 1))
-        pid=$(echo "$kill_line" | sed -nE 's/.*killing netd pid ([0-9]+).*/\1/p')
-        quiesce=$(tail -n +"${kill_line%%:*}" "$SERIAL" | grep -anF "[quiesce] pid $pid status " | head -1)
-        if [ "$n" -le 3 ]; then
-            backoff=$(tail -n +"${kill_line%%:*}" "$SERIAL" | grep -anF "[net] netd restart $n of 3" | head -1 | cut -d: -f1)
-        else
-            backoff=$(tail -n +"${kill_line%%:*}" "$SERIAL" | grep -anF "[net] netd restart budget spent" | head -1 | cut -d: -f1)
-        fi
-        if [ -z "$quiesce" ]; then
-            echo "FAIL: netd pid $pid's death (kill $n) did not quiesce the NIC"
-            rc=1
-        elif ! echo "$quiesce" | grep -qE "status 0$"; then
-            echo "FAIL: netd pid $pid's NIC reset did not read back 0 (${quiesce#*:})"
-            rc=1
-        elif [ -n "$backoff" ] && [ "${quiesce%%:*}" -gt "$backoff" ]; then
-            echo "FAIL: netd pid $pid's NIC reset came after its restart line"
-            rc=1
-        else
-            echo "PASS: netd pid $pid's death reset the NIC (status read back 0) before its restart"
-        fi
-    done < <(grep -anF "[net-restart] killing netd pid" "$SERIAL")
-    for n in 1 2 3; do
-        ms=$((250 << (n - 1)))
-        if ! grep -aqF "[net] netd restart $n of 3 in $ms ms" "$SERIAL"; then
-            echo "FAIL: no \"[net] netd restart $n of 3 in $ms ms\" (the backoff before restart $n)"
-            rc=1
-            continue
-        fi
-        line=$(grep -anE "\[net\] netd restart $n: pid [0-9]+" "$SERIAL" | head -1 | cut -d: -f1)
-        if [ -z "$line" ]; then
-            echo "FAIL: netd restart $n was not set up (no \"[net] netd restart $n: pid P\")"
-            rc=1
-            continue
-        fi
-        # Its lease, before pid 1 kills it
-        next_kill=$(tail -n +"$line" "$SERIAL" | grep -anF "[net-restart] killing netd pid" | head -1 | cut -d: -f1)
-        lease=$(tail -n +"$line" "$SERIAL" | grep -anE "\[netd\] configured [0-9.]+" | head -1 | cut -d: -f1)
-        if [ -n "$lease" ] && { [ -z "$next_kill" ] || [ "$lease" -lt "$next_kill" ]; }; then
-            echo "PASS: netd restart $n after $ms ms reached configured again: the NIC came back"
-        else
-            echo "FAIL: netd restart $n did not reach configured ([netd] configured A) before it was killed"
-            rc=1
-        fi
-    done
-    if ! grep -aqF "[net] netd restart budget spent: NetAddr stays NoDev until reboot" "$SERIAL"; then
-        echo "FAIL: the kernel did not log the spent restart budget after the fourth death"
-        rc=1
-    elif ! grep -aqF "[net-restart] NetAddr still NoDev 2000 ms after the budget was spent" "$SERIAL"; then
-        echo "FAIL: NetAddr did not stay NoDev once the restart budget was spent"
+    elif [ -z "$taken" ] || [ "$taken" -lt "${quiesce%%:*}" ]; then
+        echo "FAIL: svcd's netd was not given the NIC after its reset was checked"
         rc=1
     else
-        echo "PASS: the restart budget was spent and NetAddr stayed NoDev"
-    fi
-    # /sys/net is netd's prefix: once no service is left the
-    # kernel forwards nothing and answers an Errno instead of waiting.
-    if grep -aqF "[net-restart] /sys/net is an Errno after netd died" "$SERIAL"; then
-        echo "PASS: a /sys/net read after netd died answered an Errno, not a hang"
-    else
-        echo "FAIL: /sys/net still answered (or hung) after netd died"
-        rc=1
+        echo "PASS: svcd's netd took the NIC once the kernel's netd (pid $old) was gone and its reset read back 0"
+        lease=$(tail -n +"$taken" "$SERIAL" | grep -acE "\[netd\] configured [0-9.]+")
+        if [ "$lease" -gt 0 ]; then
+            echo "PASS: svcd's netd configured a lease: the reset NIC came back"
+        else
+            echo "FAIL: svcd's netd logged no lease on the NIC it took"
+            rc=1
+        fi
     fi
 }
 
@@ -880,8 +805,8 @@ nic_of() {
 
 # translated_checks NAME SERIAL NIC: what every translating boot (VT-d or
 # AMD-Vi) must show once its IOMMU is on: the NIC's DMA through its private
-# domain, netd owning it, the seat, the busy-BSP window, netd's restarts
-# and /sys/pci. Sets rc=1 on any failure.
+# domain, netd owning it, the seat, the busy-BSP window and
+# /sys/pci. Sets rc=1 on any failure.
 translated_checks() {
     local name="$1" SERIAL="$2" nic="$3"
     # QEMU's e1000e always DMAs through the IOMMU: no bit to negotiate.
@@ -897,7 +822,6 @@ translated_checks() {
     ring1_checks "$SERIAL" "$nic"
     seat_checks "$SERIAL"
     busy_checks "$name" "$SERIAL"
-    restart_checks "$SERIAL"
     # /sys/pci names the device's bound driver: on a
     # translating boot the ring NIC is netd's, so `cat
     # /sys/pci/<addr>/driver` reads netd. sys_test prints it with the
@@ -921,7 +845,7 @@ translated_checks() {
 # check NAME SERIAL: the verdicts for one boot; sets rc=1 on any failure.
 # The NIC's own lines are its kind's: virtio-net's transport and queue cap,
 # or the e1000e probe's BAR0 grant; every NIC-neutral check
-# (DHCP, the TX burst, MSI-X, the domain, netd, its restarts) holds on both.
+# (DHCP, the TX burst, MSI-X, the domain, netd) holds on both.
 check() {
     local name="$1" SERIAL="$2" nic
     nic=$(nic_of "$name")
@@ -1135,8 +1059,8 @@ check() {
             echo "FAIL: the pc machine handed the frame seat to netd: an untranslated boot spawns none"
             rc=1
         fi
-        if grep -aqE "\[net-restart\]|\[net\] netd " "$SERIAL"; then
-            echo "FAIL: the pc machine ran the netd restart test: an untranslated boot has no netd"
+        if grep -aqE "\[net\] netd " "$SERIAL"; then
+            echo "FAIL: a netd died on the pc machine: an untranslated boot has none"
             rc=1
         fi
         # No IOMMU on pc: nothing may claim DMA is translated
@@ -1244,6 +1168,7 @@ net_shell_boot() {
     # This boot's own netd: the vtd boot's pid is not this one's.
     ring1_pid=$(grep -aoE "\[net-ring1\] /bin/netd pid [0-9]+ parked" "$log" | head -1 | sed -nE 's/.*pid ([0-9]+) parked.*/\1/p')
     seat_checks "$log"
+    takeover_checks "$log"
 }
 
 rc=0

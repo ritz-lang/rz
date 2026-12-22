@@ -16,7 +16,8 @@
 #
 # A reply prints `N bytes from A: icmp_seq=S time=T ms`, a probe with no
 # reply by its deadline prints `no reply for icmp_seq=S`, and -c N ends with
-# the transmitted/received/loss line and the rtt min/avg/max line. Exit 0 if
+# the transmitted/received/loss line and the rtt min/avg/max line. A netd
+# that exits ends the run early, with those lines. Exit 0 if
 # any reply arrived, 1 if none did, 2 for a bad command line or a host with
 # no address; an attach failure exits its errno.
 #
@@ -39,7 +40,6 @@
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.strview { StrView }
 import ritzlib.timer { now_nanos, NANOS_PER_MILLI, NANOS_PER_MICRO }
-import ritzlib.time { sleep_ms }
 import ritzlib.option
 import ritzlib.result { Result }
 import ritzlib.gvec { Vec }
@@ -86,7 +86,7 @@ fn wait_probe(session: @Session, sent_ns: i64, deadline_ns: i64)
     var remaining_ms: i64 = (deadline_ns - (now_nanos() - sent_ns)) / NANOS_PER_MILLI
     if remaining_ms < 1
         remaining_ms = 1
-    wait_data(session, remaining_ms as u64)
+    wait_data(@&g_exchange, session, remaining_ms as u64)
 
 # One probe: publish one APP_PING, then park in ShmWait until its reply or
 # its `wait_ms` deadline. Some(answer) for a reply, None for no reply by the
@@ -125,7 +125,20 @@ fn probe(host: Ipv4Addr, payload: StrView, session: @Session, wait_ms: u64) -> O
             return answer
         if now_nanos() - busy_since > BUSY_LIMIT_NS
             return None
-        wait_data(session, BUSY_GRACE_MS)
+        wait_data(@&g_exchange, session, BUSY_GRACE_MS)
+
+# Park until the next probe is due at `due_ns`: one an interval, counted from
+# the last one's start, so a reply returns before it and a lost probe at its
+# deadline. False, said on stderr, once netd is gone. A sleep would miss its
+# exit, and the next probe would read rings the kernel has unmapped.
+fn wait_next_probe(session: @Session, due_ns: i64) -> bool
+    while not g_exchange.is_retired()
+        let left_ms: i64 = (due_ns - now_nanos()) / NANOS_PER_MILLI
+        if left_ms <= 0
+            return true
+        wait_data(@&g_exchange, session, left_ms as u64)
+    eprint("ping: network service gone\n")
+    false
 
 # Probe `host` on the IPv4 exchange `count` times (0: until Ctrl-C), one
 # every `interval_ms` from the probe's start, and print each reply and the
@@ -146,11 +159,8 @@ fn run_v4(host: Ipv4Addr, schedule: ProbeSchedule, session: @Session) -> i32
                 print_ping_timeout(seq)
         if schedule.count != 0 and stats.transmitted() >= schedule.count
             break
-        # One probe an interval, counted from this probe's start: a reply
-        # returns before the interval, a lost probe at its deadline.
-        let elapsed: i64 = now_nanos() - started
-        if elapsed < interval_ns
-            sleep_ms((interval_ns - elapsed) / NANOS_PER_MILLI)
+        if not wait_next_probe(session, started + interval_ns)
+            break
         seq += 1
     print_ping_summary(
         stats.transmitted(), stats.received_count(), stats.loss_percent(),
@@ -227,7 +237,7 @@ fn probe_v6(host: Ipv6Addr, seq: u16, session: @Session, wait_ms: u64) -> Option
             V6Probe.Republish => pass
         if now_nanos() - busy_since > BUSY_LIMIT_NS
             return None
-        wait_data(session, BUSY_GRACE_MS)
+        wait_data(@&g_exchange, session, BUSY_GRACE_MS)
 
 # Probe `host` over IPv6 `count` times (0: until Ctrl-C), one every
 # `interval_ms` from the probe's start, and print each reply and the final
@@ -247,9 +257,8 @@ fn run_v6(host: Ipv6Addr, schedule: ProbeSchedule, session: @Session) -> i32
                 print_ping_timeout(seq)
         if schedule.count != 0 and stats.transmitted() >= schedule.count
             break
-        let elapsed: i64 = now_nanos() - started
-        if elapsed < interval_ns
-            sleep_ms((interval_ns - elapsed) / NANOS_PER_MILLI)
+        if not wait_next_probe(session, started + interval_ns)
+            break
         seq += 1
     print_ping_summary(
         stats.transmitted(), stats.received_count(), stats.loss_percent(),

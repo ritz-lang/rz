@@ -187,7 +187,6 @@ check_mode() {
     has "[netd_check] killed netd pid" || mfail "netd_check did not kill netd"
     has "[svcd] restarting netd" || mfail "svcd did not restart netd"
     has "[netd_check] ping 10.0.2.2 ok after restart (netd pid" || mfail "no echo reply through the restarted netd"
-    has "[net] netd restart" && mfail "the kernel restarted netd, which svcd owns"
     serving_on_last_netd "$log" || mfail "resolvd is not serving on the netd svcd started last"
     if [ "$mode_ok" -eq 0 ]; then
         echo "--- mode=$mode serial (svcd, netd, netd_check, net, init) ---"
