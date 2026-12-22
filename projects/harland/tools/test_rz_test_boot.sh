@@ -94,16 +94,18 @@ if [ "$src_rc" -ne 0 ]; then
     exit 1
 fi
 
-ESP="$WORK/esp"
-mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --file "$SHIM:/lib/ritz_start.o" \
     --file "$LINK_SCRIPT:/lib/linker_pie.ld" \
     --layer "$WORK/src/src.tar" \
-    --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
-cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
-cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
-printf '%s\n' "-- run=/bin/rz $RZ_ARGS" > "$ESP/harland/cmdline"
+    --output "$WORK/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
+printf '%s\n' "-- run=/bin/rz $RZ_ARGS" > "$WORK/cmdline"
+python3 "$HARLAND_DIR/inventory/esp_image.py" build "$WORK/esp.img" --no-readme --label HARLAND \
+    --file "EFI/BOOT/BOOTX64.EFI=$LOADER_EFI" \
+    --file "harland/kernel.elf=$KERNEL_ELF" \
+    --file "harland/initramfs.tar=$WORK/initramfs.tar" \
+    --file "harland/cmdline=$WORK/cmdline" >/dev/null || { echo "FAIL: building the ESP image failed"; exit 1; }
+rm -f "$WORK/initramfs.tar"
 VARS=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then
@@ -113,8 +115,7 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     fi
 done
 # kfs keeps /var on virtio-blk device 1, as test_selfbuild_boot.sh lays
-# the disks out; device 0 stands in for the initramfs disk.
-truncate -s 1M "$WORK/placeholder.img"
+# the disks out; device 0 is the ESP the firmware boots.
 truncate -s 64M "$WORK/data.img"
 
 LOG="$WORK/rz_test.log"
@@ -123,9 +124,8 @@ started=$(date +%s)
 timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m "$GUEST_MEM" \
     -display none -vga none -no-reboot -monitor none -serial "file:$LOG" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
-    -drive "format=raw,file=fat:rw:$ESP" \
-    -drive "file=$WORK/placeholder.img,format=raw,if=none,id=placeholder" \
-    -device virtio-blk-pci,drive=placeholder,disable-legacy=on \
+    -drive "file=$WORK/esp.img,format=raw,if=none,id=esp" \
+    -device virtio-blk-pci,drive=esp,disable-legacy=on,bootindex=0 \
     -drive "file=$WORK/data.img,format=raw,if=none,id=data" \
     -device virtio-blk-pci,drive=data,disable-legacy=on
 qrc=$?
