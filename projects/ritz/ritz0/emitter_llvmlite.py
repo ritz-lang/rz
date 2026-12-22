@@ -41,6 +41,7 @@ import enum_rules
 import binder_names
 import type_order
 import match_coverage
+from match_place import Matched, place_of, write_reaches
 from metadata import type_to_string
 from async_transform_v2 import (generate_state_machine, AsyncStateMachine, UntypedAsyncLocal, AsyncLoweringError,
                                 poll_source_outside_async, DeclSigs,
@@ -815,10 +816,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # name -> (that SSA value, the payload's address) of a match binding
         # whose scrutinee is reached through a reference (_enum_match_slot):
         # `@name` is the payload there, while `name` reads the copy.
-        self._arm_places: Dict[str, Tuple[ir.Value, ir.Value]] = {}
-        # True while _emit_arm_place_addr takes an address: only then does
-        # such a binding resolve to its place.
-        self._addressing_place = False
+        # The third is the match it is from (match_place).
+        self._arm_places: Dict[str, Tuple[ir.Value, ir.Value, Matched]] = {}
+        # What _emit_arm_place_addr is taking the address of, else None: only
+        # then does such a binding resolve to its place.
+        self._place_use: Optional[rast.Expr] = None
         self.functions: Dict[str, Tuple[ir.Function, rast.FnDef]] = {}
         self.constants: Dict[str, Tuple[int, ir.Type]] = {}  # name -> (value, type)
         # What a local may not be named: binder_names.module_values.
@@ -4702,25 +4704,47 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         bound = self.params.get(name)
         return bound is not None and self._arm_values.get(name) is bound[0]
 
-    def _arm_place(self, name: str) -> Optional[ir.Value]:
-        """The payload `name` is bound to in place, if the binding of that
-        name in scope is one: its own address, not a copy's."""
+    def _placed_payload(self, name: str) -> Optional[Tuple[ir.Value, ir.Value, Matched]]:
+        """The _arm_places entry of the binding of that name in scope."""
         held = self._arm_places.get(name)
         bound = self.params.get(name)
         if held is None or bound is None or bound[0] is not held[0]:
             return None
+        return held
+
+    def _arm_place(self, name: str, use: rast.Expr) -> Optional[ir.Value]:
+        """The payload `name` is bound to in place, if the binding of that
+        name in scope is one: its own address, not a copy's.  None at a `use`
+        the arm may have written the place before (match_place), but for a
+        move-only payload: the write dropped what its copy holds."""
+        held = self._placed_payload(name)
+        if held is None:
+            return None
+        if self._place_written(name, use) and not self.move_types.is_move_only(self.ritz_types.get(name)):
+            return None
         return held[1]
+
+    def _place_written(self, name: str, use: rast.Expr) -> bool:
+        """The place payload `name` is in, or the one that is in, may have
+        been written by `use`."""
+        held = self._placed_payload(name)
+        while held is not None:
+            if write_reaches(held[2], use):
+                return True
+            place = place_of(held[2].scrutinee)
+            held = None if place is None else self._placed_payload(place.root)
+        return False
 
     def _emit_arm_place_addr(self, expr: rast.Expr, rvalue_root: bool = False) -> ir.Value:
         """_emit_lvalue_addr for an address the program takes (`@p.f`, a
         scrutinee's place): a match binding with a place (_arm_place) is
         that place here, where everywhere else it reads its copy."""
-        outer = self._addressing_place
-        self._addressing_place = True
+        outer = self._place_use
+        self._place_use = expr
         try:
             return self._emit_lvalue_addr(expr, rvalue_root=rvalue_root)
         finally:
-            self._addressing_place = outer
+            self._place_use = outer
 
     def _bind_var(self, name: str, alloca: ir.Value, ty: ir.Type) -> None:
         """Bind a mutable `var` name, replacing any `let` of that name."""
@@ -11744,8 +11768,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             elif name in self.globals:
                 gvar, _ = self.globals[name]
                 return gvar
-            elif self._addressing_place and self._arm_place(name) is not None:
-                return self._arm_place(name)
+            elif self._place_use is not None and (at := self._arm_place(name, self._place_use)) is not None:
+                return at
             elif name in self.params:
                 # For params/let bindings that are SSA values, create a temp alloca
                 # This allows borrowing of immutable bindings (for RERITZ @ and call-site borrows)
@@ -12730,8 +12754,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 elif name in self.globals:
                     gvar, _ = self.globals[name]
                     return gvar  # Return the global variable pointer
-                elif self._arm_place(name) is not None:
-                    return self._arm_place(name)
+                elif (at := self._arm_place(name, expr.operand)) is not None:
+                    return at
                 elif name in self.params:
                     # For params/let bindings that are SSA values, create a temp alloca
                     # This allows taking address of immutable bindings (for @ operator in RERITZ)

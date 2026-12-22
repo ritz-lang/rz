@@ -66,6 +66,7 @@ SOURCES = \
 	child_block \
 	comparison_chain \
 	ast_query \
+	match_place \
 	unreachable_call \
 	async_ast \
 	async_try \
