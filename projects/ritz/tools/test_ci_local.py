@@ -1055,7 +1055,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
     test_ci_nvme_ap_boot.py), the ESP-initramfs boot (#4253;
     test_ci_esp_initramfs_boot.py), the rzsh serial session (#4252;
     test_ci_shell_boot.py), the no-serial framebuffer boot (#4868;
-    test_ci_fbcon_boot.py), the AHCI persist boot (#4884;
+    test_ci_fbcon_boot.py), the laptop stick's boot (#6950;
+    tools/test_laptop_klog_boot.sh likewise), the AHCI persist boot (#4884;
     test_ci_ahci_boot.py), the xHCI keyboard boot (#4887;
     test_ci_usb_boot.py), typing into rzsh on that keyboard (#4888;
     test_ci_usb_boot.py) and on its plain-MSI and polled fallbacks (#4891;
@@ -1195,6 +1196,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_dns_acceptance_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_fbcon_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/laptop-stick" SKIP_BUILD=1 '
+        "SKIP_IMAGE_BUILD=1 bash projects/harland/tools/test_laptop_klog_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_splash_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -2249,10 +2252,11 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     servers each on an SR-IOV VF of its own #6215, the desktop on a
     bridged LAN, leased by DHCP and logged into over ssh #6814, the
     encrypted volume, right and wrong passphrase #5606, ntk
-    under wx on VMX #6866, and netd edited on the guest and swapped live
-    under ssh #6211)."""
+    under wx on VMX #6866, netd edited on the guest and swapped live
+    under ssh #6211, and the laptop stick at its default size, its kernel
+    log read back #6950)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 80, names
+    assert len(names) == 81, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -3743,6 +3747,7 @@ BOOT_STAGE_BOOTS = [
     'Boot indium and dump a page with /bin/tempest-dump from rzsh',
     'Boot harland on fakelan and check DNS end to end',
     'Boot harland with no serial port (framebuffer console, panic screen)',
+    'Boot the laptop stick, built at its default size, and read its kernel log back',
     "Boot harland with the loader's splash and quiet (splash kept, panic screen)",
     'Boot into Prism (the session, no serial console)',
     'Boot into Prism (the session with COM1 on a file)',

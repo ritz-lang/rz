@@ -21,7 +21,7 @@ ISO = $(BUILD_DIR)/harland.iso
 # Phony targets
 # ============================================================================
 
-.PHONY: all build clean test test-smp test-tier1 test-entropy-absent test-entropy-both test-usb test-usb-kbd test-usb-msi test-usb-poll test-usb-hub test-usb-mouse test-hda test-jamz-play test-jamz-playlist test-crash-export test-crash-usb net-latency kernel iso help inventory-img test-inventory image-selfhost test-selfhost laptop-img test-laptop laptop-prism-img test-laptop-prism
+.PHONY: all build clean test test-smp test-tier1 test-entropy-absent test-entropy-both test-usb test-usb-kbd test-usb-msi test-usb-poll test-usb-hub test-usb-mouse test-hda test-jamz-play test-jamz-playlist test-crash-export test-crash-usb net-latency kernel iso help inventory-img test-inventory image-selfhost test-selfhost laptop-img test-laptop test-laptop-klog laptop-prism-img test-laptop-prism
 
 all: kernel
 
@@ -171,8 +171,9 @@ test-inventory:
 # The Acer A315-24PT's first-boot stick: a GPT + FAT32 ESP with the UEFI
 # loader, the kernel and the shell initramfs (rzsh, ls, rz) beside it.
 # tools/build_laptop_image.sh consumes the staged OS layer; dd/Etcher-ready.
+# Sized to fit its files (LAPTOP_MIB to pad it).
 LAPTOP_IMG ?= $(BUILD_DIR)/laptop.img
-LAPTOP_MIB ?= 64
+LAPTOP_MIB ?=
 laptop-img:
 	bash tools/build_laptop_image.sh $(LAPTOP_IMG) $(LAPTOP_MIB)
 
@@ -181,6 +182,11 @@ laptop-img:
 # `ls /` and `echo hi` into rzsh and check the framebuffer.
 test-laptop:
 	LAPTOP_IMG=$(LAPTOP_IMG) ./tools/test_laptop_boot.sh
+
+# Boot a copy of that image with no keyboard at all, plug a USB mouse in, cut
+# the power, and read the kernel's log back from \harland\kernel.log.
+test-laptop-klog:
+	LAPTOP_IMG=$(LAPTOP_IMG) ./tools/test_laptop_klog_boot.sh
 
 # The Prism stick: the same ESP booting `-- mode=prism-session`, the v1
 # desktop, with its art in the initramfs and the loader's splash on the ESP.
@@ -256,6 +262,7 @@ help:
 	@echo "  test-inventory - Boot the inventory stick in QEMU and check its dump"
 	@echo "  laptop-img   - Build the Acer laptop boot stick image (build/laptop.img, #5294)"
 	@echo "  test-laptop  - Boot that exact image in QEMU as the Acer will, and type into rzsh"
+	@echo "  test-laptop-klog - Boot it with no keyboard and read the kernel log back from the stick"
 	@echo "  laptop-prism-img  - Build the Acer stick that boots the Prism desktop (build/laptop-prism.img)"
 	@echo "  test-laptop-prism - Boot that image as the Acer will, log in and run echo hi in a terminal"
 	@echo "  image-selfhost - Build the image with the compiler sources at /src/rz (#5233)"

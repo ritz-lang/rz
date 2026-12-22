@@ -3310,12 +3310,15 @@ pub struct ChannelPair
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `channel_create` | `fn() -> Result<ChannelPair, Errno>` | A new channel pair, both endpoints in the caller's table with SEND, RECV and GRANT. `Err(Perm)` without a channel capability, `Err(NoMem)` when the table is full |
-| `ChannelPair.close` | `fn(self: @ChannelPair) -> Result<(), Errno>` | Drop both of the caller's handles, leaving the ends it granted with their holders. Both are tried; the first error is returned |
 | `resolver_narrow` | `fn(Option<u32>) -> Result<(), Errno>` | Replace every resolver capability with one READ-only capability for the profile, or drop them all for `None`. `Err(Inval)` above `0xFFFF`, `Err(Perm)` without one or when a narrowed one is asked for another profile, `Err(NoMem)` when the table is full |
 | `sysfs_register` | `fn(StrView) -> Result<CapHandle, Errno>` | Register a `/sys` prefix this process serves and return the service handle. `Err(Inval)` when it is empty, longer than 64 bytes, not under `/sys`, `/sys` itself, or ends in `/`; `Err(Exist)` when the kernel or another service owns it; `Err(Perm)` without a table; `Err(NoMem)` with no slot |
 | `serve_resolver` | `fn() -> Result<(), Errno>` | Take the resolver service. `Err(Perm)` without GRANT on a resolver capability, `Err(Exist)` while another live process serves |
 | `seeded_handle` | `fn(u32) -> CapHandle` | The handle spawn seed `i` lands at in a fresh table: index `i`, generation `i + 1` |
 | `seed_of_type` | `fn(u8) -> Option<CapHandle>` | The first of the caller's seeds it holds with that type: how a program started with exact capabilities finds what it was given by kind. `None` when no seed has it, and on Linux |
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `ChannelPair.close` | `fn(self: @ChannelPair) -> Result<(), Errno>` | Drop both of the caller's handles, leaving the ends it granted with their holders. Both are tried; the first error is returned |
 
 The rights are the kernel's `u32` constants: a channel endpoint carries
 `CAP_RIGHT_GRANT` (8), `CAP_RIGHT_SEND` (32) and `CAP_RIGHT_RECV` (64); the

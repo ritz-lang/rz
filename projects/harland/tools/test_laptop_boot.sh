@@ -16,12 +16,12 @@
 # a raw GPT image with the loader, the kernel and the shell initramfs on its
 # ESP. tools/fbcon_screen.py reads the framebuffer over QMP and types over
 # QMP send-key; the boot passes only if:
-#   - the kernel's banner, its "No COM1" probe and the framebuffer console
-#     line are on screen;
-#   - a keyboard is ready on the second controller (the one the test puts it
-#     on), the kernel read 8 CPUs from the MADT and timed on the PIT, and
-#     AMD-Vi remaps IRQs;
 #   - rzsh's prompt appears, and `ls /` lists bin, `echo hi` prints hi;
+#   - the log the kernel saved to \harland\kernel.log on the stick (the
+#     screen scrolls faster than it can be read back) has the banner, the
+#     "No COM1" probe and the framebuffer console line; 8 CPUs from the MADT,
+#     a TSC rate and AMD-Vi remapping IRQs; and a keyboard ready on the second
+#     controller (the one the test puts it on);
 #   - no KERNEL PANIC or EXCEPTION is on screen;
 #   - the loader's \harland-boot.log on the stick holds the full boot ladder,
 #     and a second, deliberately-failed boot (a \harland\fault-kernel-reserve
@@ -80,7 +80,7 @@ iommu=()
 iommu_expect=()
 if qemu-system-x86_64 -device help 2>/dev/null | grep -q '"amd-iommu"'; then
     iommu=(-device amd-iommu,intremap=on,xtsup=on)
-    iommu_expect=(--expect 'Interrupt remapping: AMD-Vi on')
+    iommu_expect=('Interrupt remapping: AMD-Vi on')
 else
     echo "NOTE: this QEMU has no amd-iommu; the Acer's IOMMU is not rehearsed" >&2
 fi
@@ -125,6 +125,19 @@ check_good_boot_log() {
             || { echo "FAIL: the good boot log is missing '$line'"; r=1; }
     done
     [ "$r" = 0 ] && echo "PASS: the good boot left the full loader ladder in \\harland-boot.log"
+    return "$r"
+}
+
+# check_kernel_log IMG: the boot's own lines, in the log the kernel saved.
+check_kernel_log() {
+    local log="$WORK/kernel-log.txt" r=0 line
+    python3 "$HARLAND_DIR/inventory/esp_image.py" read "$1" harland/kernel.log | tr -d '\0' > "$log"
+    for line in 'Harland [0-9]+\.[0-9]+\.[0-9]+' 'No COM1 \(serial probe\)' \
+                'Console: framebuffer text console on' '\[tsc\] [0-9]+\.[0-9]+ MHz' \
+                'CPUs found: 8' "${iommu_expect[@]}" '\[usb\] hc1 slot 1: keyboard ready'; do
+        grep -qE "$line" "$log" || { echo "FAIL: \\harland\\kernel.log has no line matching '$line'"; r=1; }
+    done
+    [ "$r" = 0 ] && echo "PASS: \\harland\\kernel.log has the kernel's lines, up to the keyboard"
     return "$r"
 }
 
@@ -192,17 +205,12 @@ check_failed_boot() {
 }
 
 # The IOMMU first: it must exist before the PCI devices it remaps (as
-# tools/test_irq_dest_boot.sh's amdvi boot does).
+# tools/test_irq_dest_boot.sh's amdvi boot does). resolvd reports its lease
+# servers about when rzsh first prompts, sometimes on the prompt's line: once
+# both are out, Enter gets a prompt nothing else writes to.
 python3 "$SCRIPT_DIR/fbcon_screen.py" watch --qmp "$WORK/qmp.sock" --shots "$WORK" \
     --timeout "$TIMEOUT" --poll 0.35 \
-    --expect 'Harland [0-9]+\.[0-9]+\.[0-9]+' \
-    --expect 'No COM1 \(serial probe\)' \
-    --expect 'Console: framebuffer text console on' \
-    --expect '\[tsc\] [0-9]+\.[0-9]+ MHz' \
-    --expect 'CPUs found: 8' \
-    "${iommu_expect[@]}" \
-    --expect '\[usb\] hc1 slot 1: keyboard ready' \
-    --expect '(?m)^rzsh>$' \
+    --send '(?sm)lease servers:.*^rzsh>|^rzsh> .*lease servers:' 'ret' \
     --send '(?m)^rzsh>$' 'l s spc slash ret' \
     --send '(?s)rzsh> ls /\n.*\bbin\b.*\nrzsh>' 'e c h o spc h i ret' \
     --expect '(?m)^rzsh> echo hi\nhi$' \
@@ -229,6 +237,7 @@ echo "PASS: the laptop stick booted to rzsh on the framebuffer; ls / and echo hi
 
 status=0
 check_good_boot_log "$IMAGE" || status=1
+check_kernel_log "$IMAGE" || status=1
 check_failed_boot "$IMAGE" || status=1
 [ "$status" = 0 ] && echo "PASS: \\harland-boot.log records the good boot and the failed one"
 exit "$status"

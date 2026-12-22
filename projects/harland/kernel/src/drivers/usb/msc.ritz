@@ -1,4 +1,4 @@
-# Harland USB mass storage: the boot stick's crash file (docs/USB.md "Mass
+# Harland USB mass storage: the boot stick's two log files (docs/USB.md "Mass
 # storage", docs/CRASH_EXPORT.md "The boot stick")
 #
 # A configured device whose configuration has a Bulk-Only SCSI interface
@@ -7,17 +7,20 @@
 # Configure Endpoint for the bulk IN and OUT pair, TEST UNIT READY (a
 # failure, such as the UNIT ATTENTION a new medium reports, is answered
 # with REQUEST SENSE and asked again, a few times), READ CAPACITY (10),
-# then one READ (10) per sector fat_abi's locator asks for until it finds
-# \harland\crash.log on the stick's FAT32 volume. A stick with the file is
-# Ready: its sectors are known, and nothing else is read or written until
-# a panic.
+# then one READ (10) per sector fat_abi's locator asks for until it has
+# looked for \harland\crash.log and \harland\kernel.log on the stick's
+# FAT32 volume. A stick with either is Ready: the file's sectors are known,
+# and nothing else is read or written until a panic or a log save.
+#
+# A log save (drivers/usb/kernel_log.ritz) writes kernel.log's sectors on
+# events, a WRITE (10) at a time: the stick is Saving until the last CSW.
 #
 # The panic path (drivers/usb/crash_usb.ritz) then writes the crash ring
-# over the file's sectors with msc_crash_write. It cannot wait for an
+# over crash.log's sectors with msc_crash_write. It cannot wait for an
 # interrupt, so it polls: each WRITE (10) is queued as BOT's three stages
 # and the controller's event ring is read until the command's CSW lands,
-# under a TSC deadline. The file is never grown, moved or reallocated: the
-# FAT and the directory are not written, so a panic cannot leave the
+# under a TSC deadline. Neither file is ever grown, moved or reallocated: the
+# FAT and the directory are not written, so neither writer can leave the
 # stick's filesystem inconsistent.
 #
 # Each command is a CBW on the bulk OUT ring (with its data, for a write),
@@ -34,7 +37,7 @@ import ritzlib.option
 import ritzlib.result
 import ritzlib.strview { StrView }
 import ritzlib.span { span_from_ptr }
-import klog { klog, klog_dec, klog_udec, klog_hex_width }
+import klog { klog, klog_dec, klog_udec, klog_hex_width, klog_soon, klog_line, KlogLine }
 import io { cpu_pause }
 import mm.vmm { phys_to_virt }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
@@ -53,16 +56,13 @@ import usb_abi.msc {
     parse_capacity, scsi_test_unit_ready, scsi_request_sense, scsi_read_capacity, scsi_read10,
     scsi_write10, CBW_LEN, CSW_LEN
 }
-import fat_abi.locate { FatLocate, FatFile, FatError, Extent, FAT_SECTOR_BYTES }
+import fat_abi.locate { FatLocate, FatFile, FatError, FilePos, FileRun, FAT_SECTOR_BYTES }
 
 # Sticks driven at once.
 const STICKS_MAX: u32 = 2
-# Where the crash file is on the stick's FAT32 volume, beside the kernel
-# (\harland\kernel.elf), where the loader's ESP reader finds it too.
-const CRASH_FILE_PATH: StrView = "harland/crash.log"
-# The largest crash file written: the ring's newest bytes, at most this
-# many, fill it.
-pub const CRASH_FILE_MAX: i64 = 65536
+# The largest log file written: the ring's newest bytes, at most this many,
+# fill it.
+pub const STICK_FILE_MAX: i64 = 65536
 # TEST UNIT READY tries before the stick is given up.
 const READY_TRIES: u32 = 5
 # The command page: the CBW at its start, the CSW the device returns here.
@@ -71,7 +71,24 @@ const CSW_OFFSET: u64 = 64
 const SECTORS_PER_PAGE: i64 = 8
 # How long the panic path waits for each WRITE (10)'s CSW.
 const CRASH_WRITE_US: u64 = 2000000
-const LBA10_MAX: u64 = 0xFFFFFFFF
+
+# The files a stick can reserve for the kernel, on its FAT32 volume beside
+# \harland\kernel.elf, where the loader's ESP reader finds them too.
+enum StickFile
+    CrashLog                # the panic path's
+    KernelLog               # the log saves'
+
+impl StickFile
+    fn path(self: StickFile) -> StrView
+        match self
+            CrashLog => "harland/crash.log"
+            KernelLog => "harland/kernel.log"
+
+    # What the log calls it.
+    fn title(self: StickFile) -> StrView
+        match self
+            CrashLog => "crash file \\harland\\crash.log"
+            KernelLog => "log file \\harland\\kernel.log"
 
 enum StickState
     Free
@@ -80,12 +97,13 @@ enum StickState
     Sensing                 # REQUEST SENSE after a failed TEST UNIT READY
     Sizing                  # READ CAPACITY (10)
     Locating                # a READ (10) the locator asked for
-    Ready                   # the crash file found: the panic sink's
-    Idle                    # no crash file on it: not touched again
+    Ready                   # a file found: waiting for a panic or a log save
+    Saving                  # a WRITE (10) of a log save
+    Idle                    # neither file on it: not touched again
     Failed                  # stopped; waits for a disconnect
     Detached                # gone; pages wait for msc_free
 
-# Why the panic path's write did not reach the stick.
+# Why a write did not reach the stick.
 pub enum MscError
     NoStick                 # no stick holds a crash file
     RingFull
@@ -93,6 +111,13 @@ pub enum MscError
     Transfer                # a bulk transfer completed with an error
     BadCsw                  # the bulk IN bytes were not this command's CSW
     Refused                 # the CSW said Failed or Phase Error
+    PastEnd                 # the file's sectors run past the medium
+
+# Where a located file is: what its log line says, without the FatFile.
+struct FileSpot
+    bytes: u32
+    lba: u64
+    extents: i64
 
 # What usb.ritz hands over with a configured device.
 pub struct MscAttach
@@ -127,7 +152,15 @@ struct Stick
     tries: u32              # TEST UNIT READY tries so far
     last_lba: u32           # READ CAPACITY (10)'s
     locate: FatLocate
-    file: FatFile
+    seeking: StickFile      # the file `locate` is after
+    crash_log: Option<FatFile>
+    kernel_log: Option<FatFile>
+    save: [u8]              # Saving: the log, kernel_log.ritz's buffer
+    save_pos: FilePos       # Saving: past the run being written
+
+impl Stick
+    fn has_file(self: @Stick) -> bool
+        self.crash_log.is_some() or self.kernel_log.is_some()
 
 var sticks: [2]Stick
 
@@ -157,17 +190,24 @@ fn msc_error_name(e: MscError) -> StrView
         Transfer => "bulk transfer failed"
         BadCsw => "bad CSW"
         Refused => "command refused"
+        PastEnd => "write past the medium"
 
 fn fat_error_name(e: FatError) -> StrView
     match e
         NoVolume => "no FAT volume"
         NotFat32 => "the volume is not FAT32 with 512-byte sectors"
         BadBpb => "a malformed boot sector"
-        NotFound => "no \\harland\\crash.log"
-        NotAFile => "\\harland\\crash.log is not a file"
+        NotFound => "not there"
+        NotAFile => "not a file"
         BadChain => "a broken cluster chain"
-        TooFragmented => "\\harland\\crash.log is too fragmented"
-        Empty => "\\harland\\crash.log is empty"
+        TooFragmented => "too fragmented"
+        Empty => "empty"
+
+# The error is the volume's, so no file can be found on it.
+fn volume_error(e: FatError) -> bool
+    match e
+        NoVolume | NotFat32 | BadBpb => true
+        NotFound | NotAFile | BadChain | TooFragmented | Empty => false
 
 fn stick_of_slot(hc: u8, slot: u8) -> Option<*Stick>
     for i in 0..STICKS_MAX
@@ -309,50 +349,82 @@ fn configure_endpoints(s: *Stick)
         Ok(_) => s.state = StickState.Configuring
         Err(_) => fail(s, "command ring full")
 
-# The locator's next want: a sector to read, the file, or why there is
-# none. This chain runs on the controller's interrupt (a 4 KiB IST stack)
-# and logs through fbcon, so each step keeps its frame small: the
-# FatLocate and the FatFile stay in the Stick, never in a local.
+# Take the locator's steps until it wants a sector or both files are settled.
+# This runs on the controller's interrupt (a 4 KiB IST stack) and logs
+# through fbcon, so the stack stays shallow: each step returns before the
+# next begins, the FatLocate and the FatFiles stay in the Stick, and nothing
+# logs with a copy of either on its frame.
 fn locate_next(s: *Stick)
-    match s.locate.step()
-        Read(lba) =>
-            if lba > s.last_lba as u64
-                fail(s, "locator read past the medium")
+    while s.state == StickState.Locating
+        match s.locate.step()
+            Read(lba) =>
+                read_sector(s, lba)
                 return
-            issue(s, scsi_read10(lba as u32, 1, FAT_SECTOR_BYTES as u32), StickState.Locating)
-        Found => found(s)
-        Failed(e) => not_crash_stick(s, fat_error_name(e))
+            Found => found(s)
+            Failed(e) => missing(s, e)
 
-fn not_crash_stick(s: *Stick, why: StrView)
+fn read_sector(s: *Stick, lba: u64)
+    if lba > s.last_lba as u64
+        fail(s, "locator read past the medium")
+        return
+    issue(s, scsi_read10(lba as u32, 1, FAT_SECTOR_BYTES as u32), StickState.Locating)
+
+fn seek(s: *Stick, file: StickFile)
+    s.seeking = file
+    s.locate = FatLocate.new(file.path())
+    s.state = StickState.Locating
+
+# `s.seeking` is settled: look for the next file, or finish the bring-up.
+fn seek_next(s: *Stick)
+    match s.seeking
+        CrashLog => seek(s, StickFile.KernelLog)
+        KernelLog => s.state = if s.has_file() then StickState.Ready else StickState.Idle
+
+fn missing(s: *Stick, e: FatError)
+    log_missing(s, fat_error_name(e))
+    if volume_error(e)
+        s.state = StickState.Idle
+    else
+        seek_next(s)
+
+fn log_missing(s: *Stick, why: StrView)
     log_slot(s)
     klog(": mass storage, ")
+    klog(s.seeking.title())
+    klog(": ")
     klog(why)
-    klog(": not a crash stick\n")
-    s.state = StickState.Idle
-
-# Copy the located file into the Stick; false if the locator has none.
-fn take_file(s: *Stick) -> bool
-    match s.locate.file()
-        Some(f) =>
-            s.file = f
-            true
-        None => false
+    klog("\n")
 
 fn found(s: *Stick)
-    if not take_file(s)
-        fail(s, "locator lost its file")
-        return
-    if s.file.size as i64 > CRASH_FILE_MAX
-        not_crash_stick(s, "\\harland\\crash.log is over the crash file's 64 KiB")
-        return
-    s.state = StickState.Ready
+    match take_file(s)
+        Some(at) => log_found(s, at)
+        None => log_missing(s, "over 64 KiB")
+    seek_next(s)
+
+# Keep the located file and say where it is, or None for one larger than a
+# log file may be.
+fn take_file(s: *Stick) -> Option<FileSpot>
+    let file: Option<FatFile> = s.locate.file()
+    let at: FileSpot = match @file
+        Some(f) => FileSpot { bytes: f.size, lba: f.extents[0].lba, extents: f.count }
+        None => return None
+    if at.bytes as i64 > STICK_FILE_MAX
+        return None
+    match s.seeking
+        CrashLog => s.crash_log = file
+        KernelLog => s.kernel_log = file
+    Some(at)
+
+fn log_found(s: *Stick, at: FileSpot)
     log_slot(s)
-    klog(": crash file \\harland\\crash.log ready (")
-    klog_udec(s.file.size as u64)
+    klog(": ")
+    klog(s.seeking.title())
+    klog(" ready (")
+    klog_udec(at.bytes as u64)
     klog(" bytes at LBA ")
-    klog_udec(s.file.extents[0].lba)
+    klog_udec(at.lba)
     klog(", ")
-    klog_dec(s.file.count)
+    klog_dec(at.extents)
     klog(" extent(s))\n")
 
 fn on_tested(s: *Stick, c: Csw)
@@ -383,11 +455,8 @@ fn on_sized(s: *Stick, c: Csw)
     klog(": mass storage, ")
     klog_udec(cap.last_lba as u64 + 1)
     klog(" blocks of 512 bytes\n")
-    start_locate(s)
+    seek(s, StickFile.CrashLog)
     locate_next(s)
-
-fn start_locate(s: *Stick)
-    s.locate = FatLocate.new(CRASH_FILE_PATH)
 
 fn on_located(s: *Stick, c: Csw)
     if c.status != CswStatus.Passed
@@ -403,6 +472,7 @@ fn on_csw(s: *Stick, c: Csw)
         Sensing => issue(s, scsi_test_unit_ready(), StickState.Testing)
         Sizing => on_sized(s, c)
         Locating => on_located(s, c)
+        Saving => on_saved(s, c)
         _ => pass
 
 # A stick there is no entry or DMA page for: logged and left to usb.ritz.
@@ -440,6 +510,8 @@ pub fn msc_attach(a: MscAttach, config: [u8]) -> bool
     s.eps_on = false
     s.tag = 0
     s.tries = 0
+    s.crash_log = None
+    s.kernel_log = None
     log_slot(s)
     klog(": mass storage (Bulk-Only) on interface ")
     klog_dec(f.number as i64)
@@ -471,7 +543,7 @@ pub fn msc_transfer(hc: u8, x: TransferEvent)
         Some(s) => s
         None => return
     match s.state
-        Testing | Sensing | Sizing | Locating => pass
+        Testing | Sensing | Sizing | Locating | Saving => pass
         _ => return
     match advance(s, x)
         Pending => pass
@@ -511,20 +583,102 @@ pub fn msc_free(hc: u8, dev: u8)
     s.state = StickState.Free
 
 # ============================================================================
+# Writing the files
+# ============================================================================
+
+fn log_file(s: *Stick) -> Option<FatFile>
+    if s.state == StickState.Ready and xhci_running(s.hc)
+        return s.kernel_log
+    None
+
+# Queue the write of `r`: the bytes of `text` the run holds, and zeros past
+# its end.
+fn submit_run(s: *Stick, r: FileRun, text: [u8]) -> Result<(), MscError>
+    if r.lba + r.sectors as u64 - 1 > s.last_lba as u64
+        return Err(MscError.PastEnd)
+    let page: [u8] = data_bytes(s, r.sectors * FAT_SECTOR_BYTES)
+    for i in 0..page.len
+        let off: i64 = r.at + i
+        page[i] = if off < text.len then text[off] else 0
+    match submit(s, scsi_write10(r.lba as u32, r.sectors as u16, FAT_SECTOR_BYTES as u32))
+        Ok(_) => Ok(())
+        Err(_) => Err(MscError.RingFull)
+
+# ============================================================================
+# A log save: kernel.log, on events
+# ============================================================================
+
+# The size of the log file a save would write, if a stick has one and is
+# free to take it.
+pub fn msc_log_bytes() -> Option<i64>
+    for i in 0..STICKS_MAX
+        match log_file(@sticks[i])
+            Some(f) => return Some(f.size as i64)
+            None => pass
+    None
+
+# Start writing `text` over the log file of the stick msc_log_bytes answered
+# for, the rest of the file zeroed. `text` is read until the save ends, or
+# the next one starts. BSP, interrupts off.
+pub fn msc_log_write(text: [u8])
+    for i in 0..STICKS_MAX
+        let s: *Stick = @sticks[i]
+        if log_file(s).is_some()
+            s.save = text
+            s.save_pos = FilePos.start()
+            save_next(s)
+            return
+
+# Write the save's next run, or end the save.
+fn save_next(s: *Stick)
+    let run: Option<FileRun> = match @s.kernel_log
+        Some(f) => f.next_run(@&s.save_pos, SECTORS_PER_PAGE)
+        None => None
+    match run
+        Some(r) =>
+            match submit_run(s, r, s.save)
+                Ok(_) => s.state = StickState.Saving
+                Err(e) => fail(s, msc_error_name(e))
+        None =>
+            s.state = StickState.Ready
+            log_saved(s)
+
+# Not on the screen: a save can end while a shell's prompt waits there.
+fn log_saved(s: *Stick)
+    var line: KlogLine = klog_line()
+    line.text("[usb] hc")
+    line.dec(s.hc as i64)
+    line.text(" slot ")
+    line.dec(s.slot as i64)
+    line.text(": \\harland\\kernel.log written (")
+    line.dec(s.save.len)
+    line.text(" bytes)\n")
+    klog_soon(line.view())
+
+fn on_saved(s: *Stick, c: Csw)
+    if c.status != CswStatus.Passed
+        fail(s, "WRITE (10) failed")
+        return
+    save_next(s)
+
+# ============================================================================
 # The panic path
 # ============================================================================
 
-fn ready_stick() -> Option<*Stick>
+# The stick whose crash file a panic writes. One in the middle of a log save
+# counts: the panic ends that save's command first (msc_crash_write).
+fn crash_stick() -> Option<*Stick>
     for i in 0..STICKS_MAX
         let s: *Stick = @sticks[i]
-        if s.state == StickState.Ready and xhci_running(s.hc)
+        let settled: bool = s.state == StickState.Ready or s.state == StickState.Saving
+        if settled and s.crash_log.is_some() and xhci_running(s.hc)
             return Some(s)
     None
 
 # The size of the crash file a panic would write, if a stick has one.
 pub fn msc_crash_bytes() -> Option<i64>
-    match ready_stick()
-        Some(s) => Some(s.file.size as i64)
+    match crash_stick()?.crash_log
+        Some(f) => Some(f.size as i64)
         None => None
 
 # What a polled event does to the newest command: one for another slot,
@@ -555,47 +709,33 @@ fn poll_csw(s: *Stick) -> Result<Csw, MscError>
                     return Err(MscError.Timeout)
                 cpu_pause()
 
-# Write `n` sectors from LBA `lba`, their bytes from offset `at` of the
-# file: `ring` where it reaches, zeros past it.
-fn write_run(s: *Stick, lba: u64, n: i64, at: i64, ring: [u8]) -> Result<u32, MscError>
-    let page: *u8 = phys_to_virt(s.data_page) as *u8
-    let bytes: i64 = n * FAT_SECTOR_BYTES
-    for i in 0..bytes
-        let off: i64 = at + i
-        *(page + i) = if off < ring.len then ring[off] else 0
-    match submit(s, scsi_write10(lba as u32, n as u16, FAT_SECTOR_BYTES as u32))
-        Ok(_) => pass
-        Err(_) => return Err(MscError.RingFull)
+fn write_run(s: *Stick, r: FileRun, ring: [u8]) -> Result<(), MscError>
+    submit_run(s, r, ring)?
     let c: Csw = poll_csw(s)?
     if c.status != CswStatus.Passed
         return Err(MscError.Refused)
-    Ok(n as u32)
+    Ok(())
 
 # Overwrite the crash file on the stick with `ring` (at most its size;
 # the rest of the file is zeroed), polling the controller. The panic
 # path's, on the BSP with interrupts off. The sectors written, or why the
 # write stopped.
 pub fn msc_crash_write(ring: [u8]) -> Result<u32, MscError>
-    let s: *Stick = match ready_stick()
+    let s: *Stick = match crash_stick()
         Some(s) => s
         None => return Err(MscError.NoStick)
-    let f: FatFile = s.file
-    var left: i64 = (f.size as i64 + FAT_SECTOR_BYTES - 1) / FAT_SECTOR_BYTES
-    var at: i64 = 0
+    let f: FatFile = match s.crash_log
+        Some(x) => x
+        None => return Err(MscError.NoStick)
+    # Bulk-Only runs one command at a time: a log save's must land first.
+    if s.state == StickState.Saving
+        let _ = poll_csw(s)?
+        s.state = StickState.Ready
+    var pos = FilePos.start()
     var written: u32 = 0
-    for e in 0..f.count
-        let ext: Extent = f.extents[e]
-        var lba: u64 = ext.lba
-        var run: i64 = ext.sectors as i64
-        while run > 0 and left > 0
-            var n: i64 = if run < SECTORS_PER_PAGE then run else SECTORS_PER_PAGE
-            if n > left
-                n = left
-            if lba + n as u64 - 1 > LBA10_MAX
-                return Err(MscError.Refused)
-            written += write_run(s, lba, n, at, ring)?
-            lba += n as u64
-            run -= n
-            left -= n
-            at += n * FAT_SECTOR_BYTES
-    Ok(written)
+    while true
+        match f.next_run(@&pos, SECTORS_PER_PAGE)
+            Some(r) =>
+                write_run(s, r, ring)?
+                written += r.sectors as u32
+            None => return Ok(written)
