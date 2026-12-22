@@ -6,26 +6,30 @@
 # Keys and reach the editor as platform/iris_keys and term_keys name them. Its size, in
 # physical pixels, sets the grid's rows and columns. Each update composes
 # the editor's frame, and each paint rasters the rows that changed into the
-# canvas and marks only those. The host (platform/prism) drives the parts
-# Iris has no message for: the pointer on the grid, the clipboard, focus
-# and a mapping's timeout.
+# canvas and marks only those. The grid is drawn at the pixel size
+# 'fontsize' asks for, which a zoom steps. The host (platform/prism) drives
+# the parts Iris has no message for: the pointer on the grid, the clipboard,
+# focus and a mapping's timeout.
 
 import ritzlib.instant { Instant }
+import ritzlib.int_ops { int_clamp }
 import ritzlib.option { Option }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
-import angelo.mono { Face }
+import angelo.mono { MonoFont }
 import iris.core.canvas { CanvasPixels }
 import iris.core.geom { Size }
 import iris.core.theme { Surface }
 import iris.ui.app { App, AppCanvas, Effect, Preferred, Resize }
 import iris.ui.key { Key }
 import iris.ui.node { Node, canvas, column, text }
+import prism.term.zoom { ZoomStep }
 
 import core.editor { Editor, handle_key, handle_timeout }
 import core.files { FileStore }
 import core.mappings { MAP_TIMEOUT_MS }
+import core.options { MAX_FONT_PX, MIN_FONT_PX }
 import core.pointer { PointerAt, handle_pointer }
 import platform.iris_keys { presses }
 import platform.raster { Palette }
@@ -35,10 +39,13 @@ import platform.window { GridCell, TextGrid }
 pub const GRID_CANVAS: i64 = 1
 # The grid canvas's accessible name.
 pub const GRID_NAME: StrView = "buddhafinger"
+# How many pixels one zoom step adds to the face's size, or takes from it.
+const ZOOM_STEP_PX: i64 = 1
 
 # What the editor's view sends.
 pub enum Msg
     Typed(Key)                  # a key the grid canvas got
+    Zoomed(ZoomStep)            # a zoom key
     Resized(Size)               # the grid canvas's size, physical pixels
     Close                       # the window is asked to close
 
@@ -46,6 +53,9 @@ pub enum Msg
 pub struct EditorApp<F: FileStore>
     ed: Editor
     files: F
+    font: @&MonoFont            # what the grid's faces view; outlives the app
+    display_px: i64             # the face's size while 'fontsize' is 0
+    home_fontsize: i64          # 'fontsize' as the app started: a zoom reset's
     grid: TextGrid
     keyed_at: Instant           # when the last key arrived, for a pending mapping
 
@@ -53,17 +63,42 @@ fn typed(key: Key) -> Option<Msg>
     Some(Msg.Typed(key))
 
 impl<F: FileStore> EditorApp<F>
-    # `ed`, reading and writing through `files`, drawn in `face` (whose
-    # MonoFont must outlive the app) on `palette`.
-    pub fn new(ed: Editor, files: F, face: Face, palette: Palette) -> EditorApp<F>
+    # `ed`, reading and writing through `files`, drawn in `font` (which must
+    # outlive the app) on `palette`: at the size `ed`'s 'fontsize' asks for,
+    # or at `display_px` while it asks for none.
+    pub fn new(
+        ed: Editor, files: F, font: @&MonoFont, display_px: i64, palette: Palette
+    ) -> EditorApp<F>
+        let home_fontsize: i64 = ed.options().fontsize
+        let grid: TextGrid = TextGrid.new(font.face(display_px), palette)
         var app = EditorApp {
             ed: ed,
             files: files,
-            grid: TextGrid.new(face, palette),
+            font: font,
+            display_px: display_px,
+            home_fontsize: home_fontsize,
+            grid: grid,
             keyed_at: Instant.now(),
         }
-        app.grid.compose(@&app.ed)
+        app.compose()
         app
+
+    # Lay out and compose the editor's frame, in the face 'fontsize' asks for.
+    fn compose(self: @&EditorApp<F>)
+        let px: i64 = self.ed.options().font_px().unwrap_or(self.display_px)
+        if px != self.grid.face_px()
+            self.grid.set_face(self.font.face(px))
+        self.grid.compose(@&self.ed)
+
+    # Set 'fontsize' a step from the size on show, held to its limits, or
+    # back to what the app started with.
+    fn zoom(self: @&EditorApp<F>, step: ZoomStep)
+        let now: i64 = self.grid.face_px()
+        let fontsize: i64 = match step
+            ZoomStep.In => int_clamp(now + ZOOM_STEP_PX, MIN_FONT_PX, MAX_FONT_PX)
+            ZoomStep.Out => int_clamp(now - ZOOM_STEP_PX, MIN_FONT_PX, MAX_FONT_PX)
+            ZoomStep.Reset => self.home_fontsize
+        self.ed.set_font_size(fontsize)
 
     # The editor, as the messages have left it.
     pub fn editor(self: @EditorApp<F>) -> @Editor
@@ -88,7 +123,7 @@ impl<F: FileStore> EditorApp<F>
     # The pointer did `at` on the grid.
     pub fn point(self: @&EditorApp<F>, at: PointerAt)
         handle_pointer<F>(@&self.ed, @&self.files, at)
-        self.grid.compose(@&self.ed)
+        self.compose()
 
     # Whether the window has the keyboard, for how the cursor is drawn.
     pub fn set_focused(self: @&EditorApp<F>, focused: bool)
@@ -106,7 +141,7 @@ impl<F: FileStore> EditorApp<F>
         if waited < MAP_TIMEOUT_MS
             return false
         handle_timeout<F>(@&self.ed, @&self.files)
-        self.grid.compose(@&self.ed)
+        self.compose()
         true
 
 impl<F: FileStore> App<Msg> for EditorApp<F>
@@ -130,9 +165,10 @@ impl<F: FileStore> App<Msg> for EditorApp<F>
                 for p in presses(key)
                     handle_key<F>(@&self.ed, @&self.files, p.key())
                 self.keyed_at = Instant.now()
+            Zoomed(step) => self.zoom(step)
             Resized(size) => self.grid.resize(size.width as i64, size.height as i64)
             Close => self.ed.close_request()
-        self.grid.compose(@&self.ed)
+        self.compose()
         if self.ed.quit then Effect.Close else Effect.None
 
     fn resize(self: @EditorApp<F>) -> Resize

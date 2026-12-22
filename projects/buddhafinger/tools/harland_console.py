@@ -360,13 +360,21 @@ class Editor:
         return None if out is None else self.raw + out
 
 
+# What the kernel logs once, seconds into a fault boot, when its timed commit
+# meets the injected fault. It can land inside the echo of a typed command.
+COMMIT_FAILED = re.compile(rb"\[ *\d+\.\d+\] kfs: group commit failed: errno 5 [^\r\n]*\r?\n")
+
+
 def shell(con: Console, cmd: str, timeout: float) -> list[str] | None:
-    """Run `cmd` at the prompt: the lines it printed, or None."""
+    """Run `cmd` at the prompt: the lines it printed, or None. The injected
+    fault's COMMIT_FAILED line is not the command's; any other kernel line is
+    kept, so a check sees it."""
     con.type_line(cmd)
     out = con.expect(PROMPT, timeout)
     if out is None:
         return None
-    return [ln for ln in _lines(out[: -len(PROMPT)]) if ln]
+    printed = COMMIT_FAILED.sub(b"", out[: -len(PROMPT)])
+    return [ln for ln in _lines(printed) if ln]
 
 
 def file_is(con: Console, path: str, text: str, nbytes: int, timeout: float, what: str) -> int:

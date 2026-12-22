@@ -109,6 +109,16 @@ goes that percent of the way through the file. When the cursor is on a
 bracket whose match is in the window, both are drawn on a cyan
 background.
 
+## Text size
+
+In its own window on the Prism desktop, Ctrl+= and Ctrl+- (or the keypad's
++ and -) make the text a pixel larger or smaller, from 8 to 48 pixels, and
+Ctrl+0 goes back to the size the window opened with. The window keeps its
+size, the status line its own, and the grid is laid out again to fit.
+`:set fontsize=20` asks for
+a size and `:set fontsize=0`, the default, for the display's own. A
+terminal draws its own text, so there the option changes nothing.
+
 ## Blocks, repeat and macros
 
 Ctrl-V selects a block: the rectangle of display columns (a tab to its
