@@ -1266,7 +1266,8 @@ if [ "$BOOT_NATIVE" = 1 ] || [ "$MODE" = kvm ]; then
     : > "$WORK/esp-native/harland/klog-dump"
     : > "$WORK/esp-native/harland/boot-test"
     : > "$WORK/esp-native/harland/smp-user"
-    [ -n "$ISOLATE_WORD" ] && printf '%s\n' "$ISOLATE_WORD" > "$WORK/esp-native/harland/cmdline"
+    # log-input: key_received reads the injected key off the kernel's log.
+    printf '%s\n' "log-input $ISOLATE_WORD" > "$WORK/esp-native/harland/cmdline"
 fi
 
 if [ "$MODE" = kvm ]; then
@@ -1358,7 +1359,7 @@ if [ "$MODE" != native ]; then
     cat > "$WORK/grub.cfg" <<EOF
 set timeout=0
 insmod all_video
-menuentry "Harland" { multiboot2 /boot/harland.elf boot-test smp-user $ISOLATE_WORD; boot; }
+menuentry "Harland" { multiboot2 /boot/harland.elf boot-test smp-user log-input $ISOLATE_WORD; boot; }
 EOF
     grub-mkstandalone -O x86_64-efi -o "$WORK/esp-grub/EFI/BOOT/BOOTX64.EFI" \
         "boot/grub/grub.cfg=$WORK/grub.cfg" "boot/harland.elf=$KERNEL_ELF" \

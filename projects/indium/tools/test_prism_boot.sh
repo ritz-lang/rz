@@ -640,8 +640,11 @@ boot() {
         machine=("${qemu_steven[@]}")
         timeout=$((TIMEOUT + STEVEN_SESSION_S))
     fi
-    # The M1.5 and prismd stages rewrite the ESP's cmdline.
-    printf '%s\n' "$PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
+    # The M1.5 and prismd stages rewrite the ESP's cmdline. With a serial log,
+    # prism_session.py times the splash keys by the kernel's log-input lines.
+    local words="$PRISM_CMDLINE"
+    [ "$serial" = none ] || words="log-input $PRISM_CMDLINE"
+    printf '%s\n' "$words" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
         --shots "$dir" --timeout "$timeout" ${vk[@]+"${vk[@]}"} -- \
         qemu-system-x86_64 -audio none "${machine[@]}" -serial "$serial" "${display[@]}"

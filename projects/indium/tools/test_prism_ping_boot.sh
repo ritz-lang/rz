@@ -107,7 +107,8 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" \
 cp "$WORK/initramfs.tar" "$WORK/esp/harland/initramfs.tar"
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
-printf '%s\n' "$PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
+# log-input: prism_session.py times the splash keys by the kernel's key lines.
+printf '%s\n' "log-input $PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
 
 vars=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do

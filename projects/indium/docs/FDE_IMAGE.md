@@ -153,6 +153,25 @@ passphrase (`send-key`) and reads the prompt back (`screendump`), as
 `tools/test_prism_boot.sh` does. The passphrase is never a word of the
 QEMU command line.
 
+## The boot gate
+
+```sh
+make -C projects/indium fde-boot-test
+```
+
+`tools/test_fde_boot.sh` (a step of the gate) makes a known-key volume in a
+scratch directory and boots `print-fde-qemu`'s machine headless in shell
+mode, typing at the unlock prompt over QMP (`tools/fde_session.py`):
+
+| Boot | Passphrase | Must happen |
+|---|---|---|
+| `write` | the right one | rzsh with `/sys/storage/state` `mounted`; a file written to `/home` whose text is nowhere on the raw volume; `exit` wipes the key and powers off |
+| `refuse` | three wrong ones | `fde_unlock: wrong passphrase 3 times; halting`, no rzsh, `[fde] block keys wiped before poweroff`, a power-off (QMP's `guest-shutdown`, never a reset), and an unchanged volume |
+| `read` | the right one | the file reads back |
+| `plain` | none | `make shell`'s disk reaches rzsh with no unlock stage |
+
+## The machine's argv
+
 `make -s print-fde-qemu` prints the same argv one word per line, silent
 and with no serial port or display, for a boot script's
 `mapfile -t qemu < <(...)`; `print-shell-qemu` is its plain-disk twin.
