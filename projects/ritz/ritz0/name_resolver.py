@@ -436,6 +436,7 @@ class NameResolver:
         if isinstance(expr, rast.Ident):
             # Check if identifier is defined
             name = expr.name
+            expr.names_local = scope.contains(name)
             if not self._names_known(name, scope):
                 self.errors.append(NameError(
                     f"Unknown identifier: {name}",

@@ -231,7 +231,8 @@ true      type      unsafe    var       while
 
 `self` and `pass` are **not** keywords — they are ordinary identifiers with
 special meaning by convention (`self` as a method receiver name, `pass` as a
-no-op statement with no value: see [§6.1](#61-ifelse)). `mut` is reserved but only valid in
+no-op statement with no value: see [§6.1](#61-ifelse)). Where a parameter or
+local named `pass` is in scope, `pass` reads it. `mut` is reserved but only valid in
 `*mut T`; `let mut` was removed by RERITZ (see [§4.2](#42-mutable-bindings-var)).
 
 `asm` starts an inline assembly block ([§18.6](#186-inline-assembly)), so it

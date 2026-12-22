@@ -6470,10 +6470,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
     @staticmethod
     def _ends_in_pass(body) -> bool:
-        """An arm whose value is `pass` (AGAST #3491): see _fill_pass_arms."""
+        """An arm whose value is the no-op `pass` (AGAST #3491): see _fill_pass_arms."""
         while isinstance(body, rast.Block) and body.expr is not None:
             body = body.expr
-        return isinstance(body, rast.Ident) and body.name == 'pass'
+        return rast.is_noop_pass(body)
 
     def _ends_in_procedure_call(self, body) -> bool:
         """An arm whose tail calls a procedure (AGAST #4911): it has no value,

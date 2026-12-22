@@ -323,6 +323,14 @@ class NullLit(Expr):
 class Ident(Expr):
     """Identifier."""
     name: str
+    # name_resolver: a param, local or pattern binding in scope has this name.
+    names_local: bool = field(default=False, compare=False)
+
+
+def is_noop_pass(node) -> bool:
+    """Whether `node` is the no-op `pass`, not a read of a binding of that
+    name (LANGUAGE_SPEC §2.4).  Valid once name_resolver has run."""
+    return isinstance(node, Ident) and node.name == 'pass' and not node.names_local
 
 
 @dataclass

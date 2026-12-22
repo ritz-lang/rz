@@ -1866,7 +1866,7 @@ class TrueAsyncGenerator:
         (AGAST #1395: even an empty body)."""
         transformed = rewriter.rewrite(self.fn_def.body)
         tail = transformed.expr
-        if tail is not None and not (isinstance(tail, rast.Ident) and tail.name == 'pass'):
+        if tail is not None and not rast.is_noop_pass(tail):
             if self.fn_def.ret_type is not None:
                 transformed.stmts.append(rast.AssignStmt(span=tail.span, target=rewriter.result(tail.span),
                                                          value=tail, lowered_return=self.fn_def.name))
