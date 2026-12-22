@@ -6,8 +6,8 @@
 # the one after it. A block is believed only when it hashes to its own hash,
 # belongs to the pool and carries the sequence and previous hash the chain
 # expects, so a stale block at a reused address ends the chain. A state
-# reaches its head's block, every block of the chain that verifies and the
-# block the last of them reserved (`LogWalk.reach`).
+# reaches its head's block, every block of the chain that verifies, the
+# block the last of them reserved and what is past a gap (`LogWalk.reach`).
 #
 # The writer flushes each batch before it writes the next, so a block that
 # does not verify was durable once if a block of a later batch follows it:
@@ -38,11 +38,15 @@ pub struct WalkedBlock
     header: LogBlock
     payload: Vec<u8>
 
-# A damaged block of a chain, and a later batch's block that verifies after
-# it: the proof that the damaged one was flushed.
+# A damaged block of a chain, and the last block of a later batch that
+# verifies after it: the proof that the damaged one was flushed, holding the
+# newest records the damage cuts off. `past` is the rest of the
+# chain, the block its last one reserved included: a pool that reused those up
+# that lead to `after` would read the gap as the end of the log.
 pub struct LogGap
     at: Laddr
     after: WalkedBlock
+    past: Vec<Laddr>
 
 # What a walk found where its chain ends.
 pub enum LogEnd
@@ -138,15 +142,29 @@ fn end_at<S: CopySource>(src: @&S, pool_id: [u8], want: @LogHead, block: [u8]) -
                 return LogEnd.Torn(want.at)
             return LogEnd.Reserved
     var heads: [2]LogHead = after_damage(@damaged, want.sequence)
+    var past: Vec<Laddr> = vec_new<Laddr>()
+    var proof: Option<WalkedBlock> = None
+    var reserved: Option<Laddr> = None
     loop
+        let here: Laddr = heads[0].at
         match read_either<S>(src, pool_id, @heads, block)
             Step.Whole(h) =>
+                past.push(here)
                 if h.batch != damaged.batch
-                    let after: WalkedBlock = walked_block(heads[0].at, h, block)
-                    return LogEnd.Broken(LogGap { at: want.at, after: after })
+                    proof = Some(walked_block(here, h, block))
+                reserved = Some(h.next)
                 heads = [h.successor(); 2]
-            Step.Damaged(claim) => heads = after_damage(@claim, heads[0].sequence)
-            Step.Nothing => return LogEnd.Torn(want.at)
+            Step.Damaged(claim) =>
+                past.push(here)
+                reserved = None
+                heads = after_damage(@claim, heads[0].sequence)
+            Step.Nothing =>
+                match reserved
+                    Some(at) => past.push(at)
+                    None => pass
+                return match proof
+                    Some(after) => LogEnd.Broken(LogGap { at: want.at, after: after, past: past })
+                    None => LogEnd.Torn(want.at)
 
 # The next block past a damaged one.
 enum Step
@@ -210,12 +228,28 @@ impl LogWalk
             LogEnd.Torn(at) => Some(at)
             LogEnd.Reserved | LogEnd.Broken => None
 
+    # The block no copy holds whole where the chain ends, torn or damaged.
+    pub fn damaged(self: @LogWalk) -> Option<Laddr>
+        match @self.stop
+            LogEnd.Torn(at) => Some(at)
+            LogEnd.Broken(gap) => Some(gap.at)
+            LogEnd.Reserved => None
+
     # The blocks a state whose log head is `head`, the head this walk began
-    # at, reaches through its log: the head's block, and the block each
-    # verified block reserved.
+    # at, reaches through its log: the head's block, the block each verified
+    # block reserved, and those past a gap.
     pub fn reach(self: @LogWalk, head: @LogHead) -> Vec<Laddr>
         var out: Vec<Laddr> = vec_new<Laddr>()
         out.push(head.at)
         for i in 0..self.blocks.len()
             out.push(self.blocks[i].header.next)
+        let past: Vec<Laddr> = self.past_damage()
+        for i in 0..past.len()
+            out.push(past[i])
         out
+
+    # The rest of the chain past a gap; none for a chain without one.
+    pub fn past_damage(self: @LogWalk) -> Vec<Laddr>
+        match @self.stop
+            LogEnd.Broken(gap) => gap.past.clone()
+            Torn | Reserved => vec_new<Laddr>()

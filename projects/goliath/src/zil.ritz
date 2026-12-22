@@ -48,14 +48,13 @@ import goliath.directory {
     DirError, root_create, dir_mkdir, create, link, dir_unlink, dir_rmdir, dir_rename, dir_symlink
 }
 import goliath.pool_key { KeyError, Sealer }
+import goliath.dataset_item { SYSTEM_DATASET }
 import goliath.zil_block {
-    LogHead, LogBlock, LogSealError, SealedPayload, LOG_RECORDS_MAX, log_head_key, log_head_decode
+    LogHead, LogBlock, LogSealError, SealedPayload, FIRST_SEQUENCE, LOG_RECORDS_MAX, log_head_key,
+    log_head_decode, log_head_last
 }
 import goliath.zil_record { LogOp, LogEntry, LogRecords, Written, Pointed, Attrs, LOG_WRITE_MAX }
 import goliath.zil_chain { CopySource, LogEnd, LogGap, LogWalk, WalkedBlock, log_walk }
-
-# The sequence of a pool's first log block.
-pub const FIRST_SEQUENCE: u64 = 1
 
 # Why a logged operation, a sync, a commit or a replay did not complete.
 pub enum LogError
@@ -118,6 +117,13 @@ impl IntentLog
             anchored: false,
             failed: false,
         }
+
+    # Zero the records buffered and forget them: the log writes nothing more.
+    pub fn wipe(self: @&IntentLog)
+        for i in 0..self.pending.len()
+            let bytes: [u8] = self.pending[i].bytes[0..self.pending[i].bytes.len()]
+            bytes.secure_zero()
+        *self = IntentLog.detached()
 
     # Records buffered and not yet written to the log.
     pub fn pending_records(self: @IntentLog) -> i64
@@ -320,8 +326,9 @@ fn write_batch<D: NodeStore + RootSink + RecordStore, A: Space>(
     Ok(())
 
 # Write `payload` as the next block of the chain, reserving the block after.
-# A block that fails gives its reservation back: no block that verifies
-# names it.
+# A block that fails gives its reservation back. The write may have landed
+# all the same and the chain name it: no log of the pool is written again
+# before a commit starts a new chain, so only an older state's chain does.
 fn write_block<D: NodeStore + RootSink + RecordStore, A: Space>(
     log: @&IntentLog,
     g: @&Groups<D, A>,
@@ -391,29 +398,47 @@ pub fn log_commit<D: NodeStore + RootSink + RecordStore, A: Space>(
     log: @&IntentLog,
     g: @&Groups<D, A>,
 ) -> Result<Committed, LogError>
+    log_advance(log, g)?
+    let c: Committed = via_txg(g.commit())?
+    log_committed(log, g, c.txg)
+    Ok(c)
+
+# The first half of `log_commit`: put the head at the chain's end in the
+# open group. Several datasets' logs advance in one group, each while its
+# dataset is selected; `log_committed` ends each once the group committed.
+pub fn log_advance<D: NodeStore + RootSink + RecordStore, A: Space>(
+    log: @&IntentLog,
+    g: @&Groups<D, A>,
+) -> Result<(), LogError>
     if log.failed
         let fresh: Laddr = match g.space().alloc(1, ChunkUse.Log)
             Some(at) => at
             None => return Err(LogError.NoSpace)
         log.held.push(fresh)
-        log.at = LogHead { at: fresh, sequence: log.at.sequence +% 1, previous: hash256_zero() }
+        log.at = chain_start(g, fresh, log.at.sequence +% 1)?
     var value: [48]u8 = [0; 48]
     match log.at.encode(@value)
         Ok(_) => pass
         Err(why) => return Err(LogError.Format(why))
     let key: [17]u8 = log_head_key()
-    via_txg(g.insert(@key, @value))?
-    let c: Committed = via_txg(g.commit())?
+    via_txg(g.insert(@key, @value))
+
+# Group `txg`, which `log_advance` moved the head in, is committed: free the
+# blocks before the head and drop the records the group holds.
+pub fn log_committed<D: NodeStore + RootSink + RecordStore, A: Space>(
+    log: @&IntentLog,
+    g: @&Groups<D, A>,
+    txg: u64,
+)
     let head: Laddr = log.at.at
     for i in 0..log.held.len()
         if log.held[i].block != head.block
-            g.free_made_in(c.txg, log.held[i], 1)
+            g.free_made_in(txg, log.held[i], 1)
     log.held.clear()
     log.held.push(head)
-    log.committed_through(c.txg)
+    log.committed_through(txg)
     log.anchored = true
     log.failed = false
-    Ok(c)
 
 # Open the log of the pool `g` was just opened on, `pool_id` its id, and
 # replay it: the operations its chain holds past the mounted state, each
@@ -422,7 +447,8 @@ pub fn log_commit<D: NodeStore + RootSink + RecordStore, A: Space>(
 # that error, the state left as the mount found it on the device; an
 # operation that meets a damaged file record is passed over, not counted.
 # Broken, with nothing applied, when the chain is damaged before operations
-# the mounted state lacks.
+# the mounted state lacks. In a log a rollback cut, damage and a block the
+# dataset's key does not open end the log instead: `torn` says where.
 pub fn log_replay<D: NodeStore + RootSink + RecordStore + CopySource, A: Space, H: NameHash>(
     g: @&Groups<D, A>,
     h: @H,
@@ -432,20 +458,22 @@ pub fn log_replay<D: NodeStore + RootSink + RecordStore + CopySource, A: Space, 
     let stored: Option<Vec<u8>> = via_txg(g.get(@key))?
     let value: Vec<u8> = match stored
         Some(v) => v
-        None => return fresh_log(g, pool_id)
+        None => return log_start(g, pool_id)
     let head: LogHead = match log_head_decode(value[0..value.len()])
         Ok(hd) => hd
         Err(why) => return Err(LogError.Format(why))
     let walk: LogWalk = log_walk<D>(g.device(), @pool_id, @head)
-    let mounted: u64 = match g.last_committed()
-        Some(c) => c.txg
-        None => 0
-    match @walk.stop
+    let mounted: u64 = g.dataset_txg()
+    let cut: Option<u64> = log_head_last(value[0..value.len()])
+    # A gap the mounted state is past loses nothing. One in a log a rollback
+    # cut is reported, not refused: the rollback is what was to clear it.
+    let outlived: bool = match @walk.stop
         LogEnd.Broken(gap) =>
-            if holds_newer(g, @gap.after, mounted, @pool_id)?
+            if cut.is_none() and holds_newer(g, @gap.after, mounted, @pool_id)?
                 return Err(LogError.Broken(gap.at))
-        Torn | Reserved => pass
-    let applied: i64 = replay_walk(g, h, @walk, mounted, @pool_id)?
+            true
+        Torn | Reserved => false
+    let replay: Replaying = replay_walk(g, h, @walk, mounted, cut, @pool_id)?
     var log: IntentLog = IntentLog {
         pool_id: pool_id,
         at: walk.end,
@@ -455,15 +483,29 @@ pub fn log_replay<D: NodeStore + RootSink + RecordStore + CopySource, A: Space, 
         pending_bytes: 0,
         stream_txg: 0,
         anchored: true,
-        failed: false,
+        failed: outlived,
     }
-    if walk.blocks.len() > 0
+    # A new head is not cut, and past what the cut left out.
+    if walk.blocks.len() > 0 or outlived or cut.is_some()
         log_commit(@&log, g)?
-    Ok(LogReplay { log: log, applied: applied, torn: walk.torn() })
+    let torn: Option<Laddr> = match replay.unopened
+        Some(at) => Some(at)
+        None => if cut.is_some() then walk.damaged() else walk.torn()
+    Ok(LogReplay { log: log, applied: replay.applied, torn: torn })
+
+# A new chain of the selected dataset, its first block at `at`.
+fn chain_start<D: NodeStore + RootSink, A: Space>(
+    g: @Groups<D, A>,
+    at: Laddr,
+    sequence: u64,
+) -> Result<LogHead, LogError>
+    match LogHead.starting(at, sequence, g.dataset(), g.open_txg())
+        Ok(head) => Ok(head)
+        Err(why) => Err(LogError.Format(why))
 
 # A log for a state that holds no head: its first block reserved, and no
 # committed head naming it until the first commit.
-fn fresh_log<D: NodeStore + RootSink + RecordStore, A: Space>(
+pub fn log_start<D: NodeStore + RootSink + RecordStore, A: Space>(
     g: @&Groups<D, A>,
     pool_id: [16]u8,
 ) -> Result<LogReplay, LogError>
@@ -474,7 +516,7 @@ fn fresh_log<D: NodeStore + RootSink + RecordStore, A: Space>(
     held.push(first)
     let log: IntentLog = IntentLog {
         pool_id: pool_id,
-        at: LogHead { at: first, sequence: FIRST_SEQUENCE, previous: hash256_zero() },
+        at: chain_start(g, first, FIRST_SEQUENCE)?,
         batch: 0,
         held: held,
         pending: vec_new<Pending>(),
@@ -554,44 +596,70 @@ fn any_newer(records: [u8], mounted: u64) -> Result<bool, LogError>
                     None => return Ok(false)
             Err(why) => return Err(LogError.Format(why))
 
+# True when a block's key did not open it.
+fn is_key_refusal(why: @LogError) -> bool
+    match *why
+        LogError.Key(_) => true
+        _ => false
+
 # Where a replay is: the group it applies, and the operations applied.
 struct Replaying
     applying: u64
     applied: i64
+    last: Option<u64>           # the last group to apply, in a log a rollback cut
+    unopened: Option<Laddr>     # the block that ended a cut log: its key does not open it
+    started: bool               # `applying` is the first group's number, not only its least
 
 # What one block's records came to.
 enum BlockReplay
     Next                    # every record was applied or was of a group already held
-    Stop                    # a record of a group past the one replay applies: the end
+    Stop                    # a record of a group replay does not apply yet, or at all: the end
 
-# Apply the whole batches of `walk` past group `mounted`; the count applied.
+# Apply the whole batches of `walk` past group `mounted`, up to group `last`
+# when a rollback cut the log there. A load after that group sealed its blocks
+# under an entry the dataset record no longer has, or has with another salt:
+# in a cut log the first one that does not open is the end.
+# The first group is the one after `mounted`, except in a dataset beside the
+# root tree: the pool commits groups that change nothing of it, so the first
+# group past `mounted` the log names is the next that did.
 fn replay_walk<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
     g: @&Groups<D, A>,
     h: @H,
     walk: @LogWalk,
     mounted: u64,
+    last: Option<u64>,
     pool_id: [u8],
-) -> Result<i64, LogError>
-    var at: Replaying = Replaying { applying: mounted +% 1, applied: 0 }
+) -> Result<Replaying, LogError>
+    let started: bool = g.dataset() == SYSTEM_DATASET
+    var at: Replaying = Replaying {
+        applying: mounted +% 1, applied: 0, last: last, unopened: None, started: started
+    }
     var first: i64 = 0
     for i in 0..walk.blocks.len()
         if walk.blocks[i].header.batch != walk.blocks[first].header.batch
-            return Ok(at.applied)
+            return Ok(at)
         if not walk.blocks[i].header.ends_batch
             continue
         for b in first..i + 1
             let block: @WalkedBlock = @walk.blocks[b]
             var step: BlockReplay = BlockReplay.Next
-            match opened_records(g, block, pool_id)?
+            let opened: Option<Vec<u8>> = match opened_records(g, block, pool_id)
+                Ok(records) => records
+                Err(why) =>
+                    if last.is_none() or not is_key_refusal(@why)
+                        return Err(why)
+                    at.unopened = Some(block.at)
+                    return Ok(at)
+            match opened
                 Some(plain) =>
                     step = replay_block(g, h, span_from_vec<u8>(@plain), @&at)?
                 None =>
                     step = replay_block(g, h, span_from_vec<u8>(@block.payload), @&at)?
             match step
-                BlockReplay.Stop => return Ok(at.applied)
+                BlockReplay.Stop => return Ok(at)
                 BlockReplay.Next => pass
         first = i + 1
-    Ok(at.applied)
+    Ok(at)
 
 # Apply the records `records` of one block from where `at` is, moving it on.
 fn replay_block<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
@@ -610,6 +678,11 @@ fn replay_block<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
             None => return Ok(BlockReplay.Next)
         if rec.txg < at.applying
             continue
+        if rec.txg > at.last.unwrap_or(rec.txg)
+            return Ok(BlockReplay.Stop)
+        if not at.started
+            at.applying = rec.txg
+            at.started = true
         if rec.txg > at.applying
             return Ok(BlockReplay.Stop)
         match rec.entry

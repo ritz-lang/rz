@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drive the console login (init's mode=login) over a guest's serial console.
 
-    login_session.py LOG TIMEOUT -- QEMU_ARGV...
+    login_session.py LOG TIMEOUT BOOT -- QEMU_ARGV...
 
 QEMU's first serial port is connected to a unix socket this listens on, as
 shell_session.py does (its Console types a byte at a time). The session:
@@ -27,8 +27,12 @@ shell_session.py does (its Console types a byte at a time). The session:
   7. The directories above the session's mounts: `ls /`, `ls /home` and
      `ls /sys` list only the names that lead to a mount; another user's
      home, a file of /sys outside /sys/boot and a new file in / are refused.
-  8. `exit`: the job's end wipes the home key (`[keys] job J ended: 1 home
-     key(s) wiped of 1 held`), authd reports `authd: session job J ended`,
+  8. /home/harland is a dataset on the storage disk. BOOT 1 (the disk was
+     blank) makes it as the key arrives and writes ~/keepsake; BOOT 2 opens
+     it with the key and reads ~/keepsake back, and the kernel counts the
+     boot in /var/boots.
+  9. `exit`: the job's end wipes the home key (`[keys] job J ended: 1 home
+     key(s) wiped of 1 held`) and locks the home, authd reports `authd: session job J ended`,
      and `login: ` comes back.
 
 Exit 0 when every step passed, 1 when one failed, 3 when QEMU could not be
@@ -79,6 +83,12 @@ REFUSED = {
     "cat /sys/klog": "cat: /sys/klog: Operation not permitted",
     "echo x > /new": "rzsh: cannot create /new",
 }
+KEEPSAKE = f"/home/{USER}/keepsake"
+KEEPSAKE_TEXT = "still-here-after-the-reboot"
+HOME_OPENED = {
+    1: b"kfs: /home/harland: its own dataset now",
+    2: b"kfs: /home/harland: unlocked",
+}
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -100,7 +110,8 @@ def _printed(out: bytes | None) -> list[str] | None:
 
 
 class Session:
-    def __init__(self, con: Console, timeout: float):
+    def __init__(self, con: Console, timeout: float, boot: int):
+        self.boot = boot
         self.con = con
         self.timeout = timeout
         self.failed = 0
@@ -137,6 +148,8 @@ class Session:
         out = self.expect(LOGIN_PROMPT)
         if not self.check(out is not None, "`login: ` on the serial console", self.con.buf):
             return 1
+        counted = f"Persistent storage (goliath image: boot {self.boot},".encode()
+        self.check(counted in out, f"/var/boots on the storage disk counts boot {self.boot}", out)
 
         sent = self.answer(USER, "wrong-password")
         if not self.check(sent is not None, "login asks for the password", self.con.buf):
@@ -174,6 +187,9 @@ class Session:
                       f"the kernel holds /home/{USER}'s key for the session's job", out):
             self.check(job is not None and home_key.group(1) == job,
                        "the key is held for the job login reported", out)
+
+        opened = HOME_OPENED[self.boot]
+        self.check(opened in out, f"the key opens the home's dataset: `{opened.decode()}`", out)
 
         self.con.type_line("pid")
         out = self.expect(PROMPT)
@@ -215,6 +231,11 @@ class Session:
                           f"lists exactly {' '.join(names)}")
         for line, refusal in REFUSED.items():
             self.run_line(line, lambda p, refusal=refusal: p == [refusal], "refused")
+        if self.boot == 1:
+            self.run_line(f"echo {KEEPSAKE_TEXT} > {KEEPSAKE}", lambda p: p == [],
+                          "writes a file in the home")
+        self.run_line(f"cat {KEEPSAKE}", lambda p: p == [KEEPSAKE_TEXT],
+                      "reads the file the first boot wrote")
 
         self.con.type_line("exit")
         number = job.decode() if job else "?"
@@ -222,6 +243,8 @@ class Session:
         out = self.expect(wiped)
         self.check(out is not None, f"the logout wipes the home key: `{wiped.decode()}`",
                    self.con.buf)
+        out = self.expect(b"kfs: 1 home(s) locked")
+        self.check(out is not None, "the home locks with the last session's key", self.con.buf)
         ended = f"authd: session job {number} ended".encode()
         out = self.expect(ended)
         self.check(out is not None, f"`exit` ends the session: `{ended.decode()}`", self.con.buf)
@@ -231,10 +254,10 @@ class Session:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 4 or argv[2] != "--":
-        print("usage: login_session.py LOG TIMEOUT -- QEMU_ARGV...", file=sys.stderr)
+    if len(argv) < 5 or argv[2] not in ("1", "2") or argv[3] != "--":
+        print("usage: login_session.py LOG TIMEOUT BOOT -- QEMU_ARGV...", file=sys.stderr)
         return 2
-    log_path, timeout, qemu = argv[0], float(argv[1]), argv[3:]
+    log_path, timeout, boot, qemu = argv[0], float(argv[1]), int(argv[2]), argv[4:]
     # Under /tmp, as shell_session.py: sun_path holds 107 bytes.
     sock_dir = tempfile.mkdtemp(prefix="rz_login_", dir=os.environ.get("SOCK_DIR", "/tmp"))
     sock_path = os.path.join(sock_dir, "con.sock")
@@ -258,7 +281,7 @@ def main(argv: list[str]) -> int:
             print(f"FAIL: QEMU never connected its serial port {err.strip()}")
             return 1
         with open(log_path, "wb") as log:
-            return Session(Console(conn, log), timeout).run()
+            return Session(Console(conn, log), timeout, boot).run()
     finally:
         if proc.poll() is None:
             proc.kill()

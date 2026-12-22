@@ -332,8 +332,11 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
   ([`K/fs/storage_claim.ritz`](../kernel/src/fs/storage_claim.ritz)).
 - **Layout** ([`K/fs/layout.ritz`](../kernel/src/fs/layout.ritz)): the
   pool's root holds `var` and `home` and nothing else, so a persistent
-  path names the same entry in the pool. They are directories of one
-  dataset, not two datasets: a Goliath 2 pool has one directory tree. A
+  path names the same entry in the pool. Both are directories of the
+  pool's system dataset; `/home/<user>` is a dataset of its own under the
+  user's key, from the first login that hands the kernel that key, and
+  reads as locked (`EACCES`) while no session holds it
+  ([`PERSISTENT_TREE.md`](PERSISTENT_TREE.md) §8). A
   pool from before both persisted holds one subtree at its root; the mount
   moves it, once, under `/var`, or under `/home` when the command line
   still carries the older `home-mount` word, which routes nothing now.
@@ -350,7 +353,7 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
 - **Scrub:** the same tick steps a background scrub that reads every copy
   the pool holds, a pass a day (`scrub-pass=SECONDS`), and rewrites a bad
   one from a good one. A file record with no good copy reads `EIO`, is
-  logged by path and listed in `/sys/storage/damage`
+  logged by path (a home's by inode) and listed in `/sys/storage/damage`
   ([`PERSISTENT_TREE.md`](PERSISTENT_TREE.md) §7).
 - **Encryption:** a full-disk-encryption layer
   ([`FULL_DISK_ENCRYPTION.md`](FULL_DISK_ENCRYPTION.md),
