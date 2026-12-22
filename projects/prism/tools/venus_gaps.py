@@ -43,14 +43,19 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+ENCODER_TOOLS = ROOT / "projects" / "venus" / "tools"
 DEFAULT_DIR = ROOT / "out" / "venus-features"
 DEFAULT_RENDERER = Path("/usr/lib/x86_64-linux-gnu/libvirglrenderer.so.1")
 DEFAULT_REQUIREMENTS = HERE / "venus" / "d3d_requirements.toml"
 # The newest registry on the host names the commands of the newest
 # extensions; the protocol's pinned copy is the fallback.
 SYSTEM_REGISTRY = Path("/usr/share/vulkan/registry/vk.xml")
-PINNED_REGISTRY = HERE / "venus" / "vk.xml"
-GENERATOR = HERE / "gen_venus.py"
+PINNED_REGISTRY = ENCODER_TOOLS / "registry" / "vk.xml"
+GENERATOR = ENCODER_TOOLS / "gen_venus.py"
+
+# Commands the guest driver answers itself: it unpacks a descriptor update
+# template into vkUpdateDescriptorSets, so none reaches the host.
+_GUEST_ONLY = re.compile(r"DescriptorUpdateTemplate$|WithTemplate")
 
 BEGIN = "<!-- venus-gaps:begin (tools/venus_gaps.py writes this section) -->"
 END = "<!-- venus-gaps:end -->"
@@ -361,6 +366,7 @@ class Functions:
     """A layer's Vulkan functions, sorted by what a Ritz driver owes them."""
 
     wsi: list[str]  # the driver's own, over Prism (G2c)
+    guest: list[str]  # the driver's own: they never reach the host
     encoded: list[str]  # venus_cs encodes them today
     to_encode: list[str]  # core or a required extension: the first frame needs them
     optional: list[str]  # an optional extension Venus forwards
@@ -373,6 +379,7 @@ class Functions:
             len(x)
             for x in (
                 self.wsi,
+                self.guest,
                 self.encoded,
                 self.to_encode,
                 self.optional,
@@ -390,11 +397,13 @@ def sort_functions(
     renderer: set[str],
 ) -> Functions:
     required = {alt for e in req.extensions for alt in e.split("|")}
-    out = Functions([], [], [], [], [], [])
+    out = Functions([], [], [], [], [], [], [])
     for f in sorted(set(fns)):
         own = owners.get(f, set())
         if _WSI.search(f):
             out.wsi.append(f)
+        elif _GUEST_ONLY.search(f):
+            out.guest.append(f)
         elif f in encoded:
             out.encoded.append(f)
         elif not own:
@@ -412,13 +421,13 @@ def encoder_report(layers: list[tuple[Requirements, Functions]]) -> str:
     """How far venus_cs is from each layer's function list, and what the
     first frame still needs encoded."""
     lines = [
-        "| Layer | Loaded | WSI (ours, over Prism) | Encoded today | To encode | Optional | Not forwardable "
+        "| Layer | Loaded | WSI (ours, over Prism) | Guest-only | Encoded today | To encode | Optional | Not forwardable "
         "| Newer than the registry |",
-        "|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for r, s in layers:
         lines.append(
-            f"| {r.title} | {s.total} | {len(s.wsi)} | {len(s.encoded)} | {len(s.to_encode)} | "
+            f"| {r.title} | {s.total} | {len(s.wsi)} | {len(s.guest)} | {len(s.encoded)} | {len(s.to_encode)} | "
             f"{len(s.optional)} | {len(s.unforwardable)} | {len(s.unknown)} |"
         )
     for r, s in layers:

@@ -1,0 +1,74 @@
+# The ring bring-up over a control queue that answers, or refuses on purpose.
+# prism/test/test_venus.ritz runs it against the byte-level mock device.
+
+import ritzlib.endian { endian_read_u32_le, endian_read_u64_le, endian_write_u32_le }
+import ritzlib.option { Option }
+
+import transport { GpuTransport }
+import venus_cs { COMMAND_NOTIFY_RING_MESA }
+import venus_ring { VenusRing, open_ring, publish_commands }
+import virtio_abi.gpu { GpuEvents, GpuResponse, HEADER_BYTES }
+import virtio_abi.gpu3d { Gpu3dReply, VIRTIO_GPU_CAPSET_VENUS }
+
+const RING_BYTES: i64 = 8192
+const COMMAND_BYTES: i64 = 8128
+
+# Answers every command with success, up to `answers` of them, then refuses.
+struct Queue
+    answers: i64
+    sent: i64
+    last_word: u32          # the first word of the last command's payload
+
+impl GpuTransport for Queue
+    fn submit(self: @&Queue, cmd: [u8], resp: [u8])
+        self.sent += 1
+        if self.sent > self.answers
+            endian_write_u32_le(resp, 0, GpuResponse.ErrUnspec as u32)
+            return
+        if self.sent == 1
+            endian_write_u32_le(resp, 0, Gpu3dReply.OkCapsetInfo as u32)
+            endian_write_u32_le(resp, HEADER_BYTES, VIRTIO_GPU_CAPSET_VENUS)
+            return
+        endian_write_u32_le(resp, 0, GpuResponse.OkNodata as u32)
+        if cmd.len() >= HEADER_BYTES + 12
+            self.last_word = endian_read_u32_le(cmd, HEADER_BYTES + 8)
+
+    fn take_events(self: @&Queue) -> GpuEvents
+        GpuEvents {}
+
+[[test]]
+fn test_open_and_publish_tell_the_host_how_much_was_written() -> i32
+    var guest: [8192]u8 = [0; 8192]
+    var queue = Queue { answers: 100 }
+    match open_ring(@&queue, @guest)
+        Some(ring) =>
+            match ring.commands(@guest)
+                Some(area) =>
+                    assert area.len() == COMMAND_BYTES, "the ring without its header"
+                None =>
+                    assert false, "the guest holds the ring"
+            assert publish_commands(@&queue, @ring, @guest, 40), "published"
+            assert queue.last_word == COMMAND_NOTIFY_RING_MESA, "the host is notified"
+            assert endian_read_u64_le(@guest, 8) == 40, "the tail"
+            assert not publish_commands(@&queue, @ring, @guest, COMMAND_BYTES + 1), "too many bytes"
+            assert not publish_commands(@&queue, @ring, @guest, -1), "a negative length"
+        None =>
+            assert false, "the ring opens"
+    0
+
+[[test]]
+fn test_a_refusal_at_any_step_opens_nothing() -> i32
+    var guest: [8192]u8 = [0; 8192]
+    var whole = Queue { answers: 100 }
+    assert open_ring(@&whole, @guest).is_some(), "every step answered"
+    for answers in 0..whole.sent
+        var queue = Queue { answers: answers }
+        assert open_ring(@&queue, @guest).is_none(), "one step refused"
+    0
+
+[[test]]
+fn test_a_short_guest_mapping_opens_nothing() -> i32
+    var guest: [8191]u8 = [0; 8191]
+    var queue = Queue { answers: 100 }
+    assert open_ring(@&queue, @guest).is_none(), "one byte short"
+    0

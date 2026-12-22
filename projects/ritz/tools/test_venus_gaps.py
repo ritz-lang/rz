@@ -437,6 +437,7 @@ def _case_sort_functions_into_wsi_first_frame_and_optional(vg, tmp_path):
         "vkCmdBindDescriptorBuffersEXT",
         "vkCmdBeginTransformFeedbackEXT",
         "vkMystery",
+        "vkUpdateDescriptorSetWithTemplate",
     ]
     s = vg.sort_functions(
         fns,
@@ -447,6 +448,8 @@ def _case_sort_functions_into_wsi_first_frame_and_optional(vg, tmp_path):
     )
     assert s.wsi == ["vkCreateWin32SurfaceKHR", "vkQueuePresentKHR"]
     assert s.encoded == ["vkCmdDraw", "vkCreateDevice"]
+    # The driver unpacks a template itself.
+    assert s.guest == ["vkUpdateDescriptorSetWithTemplate"]
     assert s.to_encode == ["vkCmdBindIndexBuffer2KHR", "vkCmdCopyBuffer"]
     # Newer than the registry: named, not guessed at.
     assert s.unknown == ["vkMystery"]
@@ -467,8 +470,16 @@ def _case_encoder_section_names_what_to_add(vg, tmp_path):
         renderer=set(),
     )
     text = vg.encoder_report([(dxvk, s)])
-    assert "| DXVK | 3 | 1 | 1 | 1 | 0 | 0 | 0 |" in text
+    assert "| DXVK | 3 | 1 | 0 | 1 | 1 | 0 | 0 | 0 |" in text
     assert "`vkCmdCopyBuffer`" in text
+
+
+def _case_generated_encoder_is_current(vg):
+    """projects/venus/src/venus_cs.ritz is what gen_venus.py writes."""
+    spec = importlib.util.spec_from_file_location("gen_venus", vg.GENERATOR)
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    assert gen.OUT.read_text() == gen.Gen(gen.load()).generate(), "run gen_venus.py"
 
 
 def _case_pinned_function_lists_exist(vg):
@@ -510,6 +521,7 @@ def test_requirements(vg, tmp_path):
         tmp_path,
         _case_requirements_parse,
         _case_pinned_requirements_parse,
+        _case_generated_encoder_is_current,
         _case_pinned_function_lists_exist,
     )
 

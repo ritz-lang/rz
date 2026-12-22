@@ -1,0 +1,246 @@
+# wire: the cursors Venus commands are written through and replies are read
+# through.
+#
+# A command is a type word, a flags word, then its arguments. A pointer is an
+# 8-byte 0 or 1, an array is an 8-byte count then its elements, and a run of
+# bytes is padded to four. A struct that has an sType writes that constant,
+# its pNext pointer and chain, then its own fields. Floats travel as their
+# IEEE-754 bits. This is virglrenderer 1.2.0's form.
+#
+# Both cursors fail once and stay failed: after an overrun a write does
+# nothing and a read gives 0, so a caller checks once, at the end.
+
+import ritzlib.endian {
+    endian_read_u32_le, endian_read_u64_le,
+    endian_write_u32_le, endian_write_u64_le,
+}
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+
+# The most elements one array may hold, either way.
+const MAX_ARRAY: i64 = 1048576
+# The most structs a reply's pNext chain may nest.
+const MAX_CHAIN: i64 = 32
+# VkCommandFlagBitsEXT: the host writes a reply to this command.
+const GENERATE_REPLY: u32 = 1
+
+# The cursor commands are written through.
+pub struct Cs
+    buf: Span<u8>
+    at: i64
+    ok: bool
+    reply_next: bool
+
+impl Cs
+    # A writer over `buf`, which is cleared.
+    pub fn new(buf: [u8]) -> Cs
+        buf.zero()
+        Cs { buf: buf, at: 0, ok: true, reply_next: false }
+
+    # Bytes accepted so far.
+    pub fn written(self: @Cs) -> i64
+        self.at
+
+    # True once a write did not fit or a count was refused.
+    pub fn failed(self: @Cs) -> bool
+        not self.ok
+
+    pub fn mark_bad(self: @&Cs)
+        self.ok = false
+
+    # Ask the host to reply to the next command written.
+    pub fn request_reply(self: @&Cs)
+        self.reply_next = true
+
+    # A command's type and its flags.
+    pub fn begin_command(self: @&Cs, command: u32)
+        self.write_u32(command)
+        self.write_u32(if self.reply_next then GENERATE_REPLY else 0)
+        self.reply_next = false
+
+    fn fit(self: @&Cs, n: i64) -> bool
+        if not self.ok or n < 0 or n > self.buf.len() - self.at
+            self.ok = false
+            return false
+        true
+
+    # Four little-endian bytes.
+    pub fn write_u32(self: @&Cs, v: u32)
+        if not self.fit(4)
+            return
+        endian_write_u32_le(self.buf, self.at, v)
+        self.at += 4
+
+    # Eight little-endian bytes.
+    pub fn write_u64(self: @&Cs, v: u64)
+        if not self.fit(8)
+            return
+        endian_write_u64_le(self.buf, self.at, v)
+        self.at += 8
+
+    # A pointer: whether what it points at follows.
+    pub fn write_present(self: @&Cs, present: bool)
+        self.write_u64(if present then 1 else 0)
+
+    # An array's element count. False when it is refused or does not fit.
+    pub fn write_count(self: @&Cs, n: i64) -> bool
+        if n < 0 or n > MAX_ARRAY
+            self.ok = false
+            return false
+        self.write_u64(n as u64)
+        self.ok
+
+    # `data`, then zeroes up to a multiple of four.
+    pub fn write_raw(self: @&Cs, data: [u8])
+        let n: i64 = data.len()
+        let padded: i64 = (n + 3) & ~3
+        if not self.fit(padded)
+            return
+        if n > 0
+            self.buf.slice(self.at, self.at + n).copy_from(data)
+        self.at += padded
+
+    # `data`'s length and bytes; an empty run is a null pointer.
+    pub fn write_blob(self: @&Cs, data: [u8])
+        if self.write_count(data.len())
+            self.write_raw(data)
+
+    # A C string: a null pointer when `text` is empty, otherwise its length
+    # with the NUL, the bytes, and padding to four.
+    pub fn write_string(self: @&Cs, text: [u8])
+        let n: i64 = if text.len() == 0 then 0 else text.len() + 1
+        if not self.write_count(n) or n == 0
+            return
+        let padded: i64 = (n + 3) & ~3
+        if not self.fit(padded)
+            return
+        self.buf.slice(self.at, self.at + text.len()).copy_from(text)
+        self.at += padded
+
+    # A struct's pNext: null when `chain` is empty, otherwise `chain`, which
+    # is another struct's encoding (its own pNext included).
+    pub fn write_next(self: @&Cs, chain: [u8])
+        self.write_present(chain.len() > 0)
+        if chain.len() > 0
+            self.write_raw(chain)
+
+# The cursor replies are read through.
+pub struct Dec
+    buf: Span<u8>
+    at: i64
+    ok: bool
+    depth: i64
+
+impl Dec
+    # A reader over `buf`.
+    pub fn new(buf: [u8]) -> Dec
+        Dec { buf: buf, at: 0, ok: true, depth: 0 }
+
+    # Bytes consumed so far.
+    pub fn read_at(self: @Dec) -> i64
+        self.at
+
+    # True while every read has fitted and matched.
+    pub fn alive(self: @Dec) -> bool
+        self.ok
+
+    pub fn mark_bad(self: @&Dec)
+        self.ok = false
+
+    fn fit(self: @&Dec, n: i64) -> bool
+        if not self.ok or n < 0 or n > self.buf.len() - self.at
+            self.ok = false
+            return false
+        true
+
+    # The next four bytes, not consumed; 0 once the reader has failed.
+    pub fn peek_u32(self: @&Dec) -> u32
+        if not self.fit(4)
+            return 0
+        endian_read_u32_le(self.buf, self.at)
+
+    # The next four bytes, or 0 once the reader has failed.
+    pub fn read_u32(self: @&Dec) -> u32
+        let v: u32 = self.peek_u32()
+        if self.ok
+            self.at += 4
+        v
+
+    # The next eight bytes, or 0 once the reader has failed.
+    pub fn read_u64(self: @&Dec) -> u64
+        if not self.fit(8)
+            return 0
+        let v: u64 = endian_read_u64_le(self.buf, self.at)
+        self.at += 8
+        v
+
+    # Read a u32 that has to be `want`, and fail the reader when it is not.
+    pub fn expect_u32(self: @&Dec, want: u32)
+        if self.read_u32() != want
+            self.ok = false
+
+    # Whether a pointer's target follows. Any word but 0 or 1 fails the reader.
+    pub fn read_present(self: @&Dec) -> bool
+        let v: u64 = self.read_u64()
+        if v > 1
+            self.ok = false
+        self.ok and v == 1
+
+    # Read a pointer that has to be present.
+    pub fn expect_present(self: @&Dec)
+        if not self.read_present()
+            self.ok = false
+
+    # An array's count, whose elements are at least `width` bytes each. 0, and
+    # a failed reader, when the bytes left cannot hold that many.
+    pub fn read_count(self: @&Dec, width: i64) -> i64
+        let v: u64 = self.read_u64()
+        if not self.ok
+            return 0
+        if v > MAX_ARRAY as u64 or (v as i64) * width > self.buf.len() - self.at
+            self.ok = false
+            return 0
+        v as i64
+
+    # Read a fixed-length array's count, which has to be `n`.
+    pub fn expect_count(self: @&Dec, n: i64)
+        if self.read_u64() != (n as u64)
+            self.ok = false
+
+    # `n` bytes and their padding. Borrows the buffer; empty on failure.
+    pub fn read_raw(self: @&Dec, n: i64) -> [u8]
+        let none: i64 = 0
+        if n < 0 or n > MAX_ARRAY or not self.fit((n + 3) & ~3)
+            self.ok = false
+            return self.buf.slice(none, none)
+        let start: i64 = self.at
+        self.at += (n + 3) & ~3
+        self.buf.slice(start, start + n)
+
+    # A counted run of bytes. Borrows the buffer; empty on failure.
+    pub fn read_blob(self: @&Dec) -> [u8]
+        let n: i64 = self.read_count(1)
+        self.read_raw(n)
+
+    # The bytes read since `start`. Borrows the buffer.
+    pub fn since(self: @Dec, start: i64) -> [u8]
+        self.buf.slice(start, self.at)
+
+    # Go one struct deeper into a pNext chain. False, and a failed reader,
+    # past MAX_CHAIN.
+    pub fn enter_chain(self: @&Dec) -> bool
+        self.depth += 1
+        if self.depth > MAX_CHAIN
+            self.ok = false
+        self.ok
+
+    pub fn leave_chain(self: @&Dec)
+        self.depth -= 1
+
+# The VkResult in a reply to `command`, whatever follows it. None when the
+# reply is short or answers another command.
+pub fn read_result(reply: [u8], command: u32) -> Option<i32>
+    var dec: Dec = Dec.new(reply)
+    dec.expect_u32(command)
+    let result: i32 = dec.read_u32() as i32
+    if dec.alive() then Some(result) else None

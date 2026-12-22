@@ -24,8 +24,10 @@ what each layer needs, and which layer each gap belongs to.
     NVIDIA waivers (keyed on `NVIDIA_PROPRIETARY`) never apply, and with
     NVIDIA's denorm flags it stops at shader model 6.1. The Ritz driver
     should report the host driver's identity (G2b, #6898).
-  - **The encoder is the bulk of G2.** Prism's `venus_cs` encodes 45 of the
-    321 functions DXVK loads; 155 more are core or required (G2a, #6897).
+  - **The encoder covers DXVK's core list.** The shared `venus` package
+    (`projects/venus`) encodes 194 of the 321 functions DXVK loads. The two
+    left to encode set descriptor buffers, which Venus does not forward.
+    Descriptor update templates never reach the host: the driver unpacks them.
     The window-system ones (surface, swapchain, present) never cross Venus:
     the driver implements them over Prism (G2c, #6899).
 - **Host-side gaps, upstream of us** (Venus does not forward them):
@@ -38,8 +40,8 @@ what each layer needs, and which layer each gap belongs to.
 
 ## How it was measured
 
-Prism's own Venus path (`prism/src/gpu/venus_device.ritz`) sends commands
-but decodes no replies yet, so it cannot ask the device anything. The
+Prism's own Venus path (`prism/src/gpu/venus_device.ritz`) reads no replies,
+so it cannot ask the device anything. The
 measurement uses the Linux-guest harness instead: a guest on bangerang
 boots under the same QEMU device Harland gets
 (`virtio-gpu-gl-pci,blob=on,hostmem=1G,venus=on`) and runs `vulkaninfo
@@ -188,14 +190,14 @@ Optional: 23/41 exposed on every host.
 
 ### Encoders
 
-| Layer | Loaded | WSI (ours, over Prism) | Encoded today | To encode | Optional | Not forwardable | Newer than the registry |
-|---|---|---|---|---|---|---|---|
-| DXVK | 321 | 37 | 45 | 155 | 32 | 50 | 2 |
-| VKD3D-Proton | 304 | 25 | 37 | 131 | 23 | 63 | 25 |
+| Layer | Loaded | WSI (ours, over Prism) | Guest-only | Encoded today | To encode | Optional | Not forwardable | Newer than the registry |
+|---|---|---|---|---|---|---|---|---|
+| DXVK | 321 | 37 | 4 | 194 | 2 | 32 | 50 | 2 |
+| VKD3D-Proton | 304 | 25 | 0 | 156 | 12 | 23 | 63 | 25 |
 
-<details><summary>DXVK: 155 functions to encode</summary>
+<details><summary>DXVK: 2 functions to encode</summary>
 
-`vkAllocateDescriptorSets`, `vkCmdBeginQuery`, `vkCmdBeginRenderPass2`, `vkCmdBeginRendering`, `vkCmdBindDescriptorBufferEmbeddedSamplers2EXT`, `vkCmdBindDescriptorSets`, `vkCmdBindDescriptorSets2KHR`, `vkCmdBindIndexBuffer`, `vkCmdBindIndexBuffer2KHR`, `vkCmdBindVertexBuffers2`, `vkCmdBlitImage`, `vkCmdBlitImage2`, `vkCmdClearAttachments`, `vkCmdClearColorImage`, `vkCmdClearDepthStencilImage`, `vkCmdCopyBuffer`, `vkCmdCopyBuffer2`, `vkCmdCopyBufferToImage`, `vkCmdCopyBufferToImage2`, `vkCmdCopyImage`, `vkCmdCopyImage2`, `vkCmdCopyImageToBuffer`, `vkCmdCopyImageToBuffer2`, `vkCmdCopyQueryPoolResults`, `vkCmdDispatch`, `vkCmdDispatchIndirect`, `vkCmdDrawIndexed`, `vkCmdDrawIndexedIndirect`, `vkCmdDrawIndexedIndirectCount`, `vkCmdDrawIndirect`, `vkCmdDrawIndirectCount`, `vkCmdEndQuery`, `vkCmdEndRenderPass2`, `vkCmdEndRendering`, `vkCmdExecuteCommands`, `vkCmdFillBuffer`, `vkCmdNextSubpass`, `vkCmdNextSubpass2`, `vkCmdPipelineBarrier`, `vkCmdPipelineBarrier2`, `vkCmdPushConstants`, `vkCmdPushConstants2KHR`, `vkCmdPushDescriptorSet2KHR`, `vkCmdPushDescriptorSetWithTemplate2KHR`, `vkCmdResetEvent`, `vkCmdResetEvent2`, `vkCmdResetQueryPool`, `vkCmdResolveImage`, `vkCmdResolveImage2`, `vkCmdSetBlendConstants`, `vkCmdSetCullMode`, `vkCmdSetDepthBias`, `vkCmdSetDepthBiasEnable`, `vkCmdSetDepthBounds`, `vkCmdSetDepthBoundsTestEnable`, `vkCmdSetDepthCompareOp`, `vkCmdSetDepthTestEnable`, `vkCmdSetDepthWriteEnable`, `vkCmdSetDescriptorBufferOffsets2EXT`, `vkCmdSetEvent`, `vkCmdSetEvent2`, `vkCmdSetFrontFace`, `vkCmdSetLineWidth`, `vkCmdSetPrimitiveRestartEnable`, `vkCmdSetPrimitiveTopology`, `vkCmdSetRasterizerDiscardEnable`, `vkCmdSetScissor`, `vkCmdSetScissorWithCount`, `vkCmdSetStencilCompareMask`, `vkCmdSetStencilOp`, `vkCmdSetStencilReference`, `vkCmdSetStencilTestEnable`, `vkCmdSetStencilWriteMask`, `vkCmdSetViewport`, `vkCmdSetViewportWithCount`, `vkCmdUpdateBuffer`, `vkCmdWaitEvents`, `vkCmdWaitEvents2`, `vkCmdWriteTimestamp`, `vkCmdWriteTimestamp2`, `vkCreateBufferView`, `vkCreateComputePipelines`, `vkCreateDescriptorPool`, `vkCreateDescriptorSetLayout`, `vkCreateDescriptorUpdateTemplate`, `vkCreateEvent`, `vkCreatePipelineCache`, `vkCreateQueryPool`, `vkCreateRenderPass2`, `vkCreateSampler`, `vkCreateSemaphore`, `vkDestroyBufferView`, `vkDestroyDescriptorPool`, `vkDestroyDescriptorSetLayout`, `vkDestroyDescriptorUpdateTemplate`, `vkDestroyEvent`, `vkDestroyInstance`, `vkDestroyPipelineCache`, `vkDestroyQueryPool`, `vkDestroySampler`, `vkDestroySemaphore`, `vkDeviceWaitIdle`, `vkEnumerateDeviceExtensionProperties`, `vkEnumerateInstanceExtensionProperties`, `vkEnumerateInstanceLayerProperties`, `vkFlushMappedMemoryRanges`, `vkFreeDescriptorSets`, `vkGetBufferDeviceAddress`, `vkGetBufferMemoryRequirements`, `vkGetBufferMemoryRequirements2`, `vkGetDeviceBufferMemoryRequirements`, `vkGetDeviceImageMemoryRequirements`, `vkGetDeviceImageSubresourceLayoutKHR`, `vkGetDeviceMemoryCommitment`, `vkGetEventStatus`, `vkGetFenceStatus`, `vkGetImageMemoryRequirements`, `vkGetImageMemoryRequirements2`, `vkGetImageSparseMemoryRequirements`, `vkGetImageSparseMemoryRequirements2`, `vkGetImageSubresourceLayout`, `vkGetImageSubresourceLayout2KHR`, `vkGetPhysicalDeviceExternalSemaphoreProperties`, `vkGetPhysicalDeviceFeatures2`, `vkGetPhysicalDeviceFormatProperties`, `vkGetPhysicalDeviceFormatProperties2`, `vkGetPhysicalDeviceImageFormatProperties`, `vkGetPhysicalDeviceImageFormatProperties2`, `vkGetPhysicalDeviceMemoryProperties2`, `vkGetPhysicalDeviceProperties`, `vkGetPhysicalDeviceProperties2`, `vkGetPhysicalDeviceQueueFamilyProperties2`, `vkGetPhysicalDeviceSparseImageFormatProperties`, `vkGetPhysicalDeviceSparseImageFormatProperties2`, `vkGetPipelineCacheData`, `vkGetQueryPoolResults`, `vkGetRenderAreaGranularity`, `vkGetRenderingAreaGranularityKHR`, `vkGetSemaphoreCounterValue`, `vkInvalidateMappedMemoryRanges`, `vkMergePipelineCaches`, `vkQueueBindSparse`, `vkQueueSubmit2`, `vkQueueWaitIdle`, `vkResetCommandBuffer`, `vkResetCommandPool`, `vkResetDescriptorPool`, `vkResetEvent`, `vkResetFences`, `vkResetQueryPool`, `vkSetEvent`, `vkSignalSemaphore`, `vkUpdateDescriptorSetWithTemplate`, `vkUpdateDescriptorSets`, `vkWaitSemaphores`
+`vkCmdBindDescriptorBufferEmbeddedSamplers2EXT`, `vkCmdSetDescriptorBufferOffsets2EXT`
 
 </details>
 
@@ -205,9 +207,9 @@ Optional: 23/41 exposed on every host.
 
 </details>
 
-<details><summary>VKD3D-Proton: 131 functions to encode</summary>
+<details><summary>VKD3D-Proton: 12 functions to encode</summary>
 
-`vkAllocateDescriptorSets`, `vkBindBufferMemory2`, `vkBindImageMemory2`, `vkCmdBeginQuery`, `vkCmdBeginQueryIndexedEXT`, `vkCmdBeginRendering`, `vkCmdBeginTransformFeedbackEXT`, `vkCmdBindDescriptorSets`, `vkCmdBindIndexBuffer`, `vkCmdBindIndexBuffer2KHR`, `vkCmdBindTransformFeedbackBuffersEXT`, `vkCmdBindVertexBuffers2`, `vkCmdBlitImage`, `vkCmdBlitImage2`, `vkCmdClearAttachments`, `vkCmdClearColorImage`, `vkCmdClearDepthStencilImage`, `vkCmdCopyBuffer2`, `vkCmdCopyBufferToImage2`, `vkCmdCopyImage2`, `vkCmdCopyImageToBuffer2`, `vkCmdCopyQueryPoolResults`, `vkCmdDispatch`, `vkCmdDispatchIndirect`, `vkCmdDrawIndexed`, `vkCmdDrawIndexedIndirect`, `vkCmdDrawIndexedIndirectCount`, `vkCmdDrawIndirect`, `vkCmdDrawIndirectCount`, `vkCmdEndQuery`, `vkCmdEndQueryIndexedEXT`, `vkCmdEndRendering`, `vkCmdEndTransformFeedbackEXT`, `vkCmdExecuteCommands`, `vkCmdFillBuffer`, `vkCmdNextSubpass`, `vkCmdPipelineBarrier2`, `vkCmdPushConstants`, `vkCmdPushDescriptorSetKHR`, `vkCmdResetEvent2`, `vkCmdResetQueryPool`, `vkCmdResolveImage2`, `vkCmdSetBlendConstants`, `vkCmdSetDepthBias`, `vkCmdSetDepthBiasEnable`, `vkCmdSetDepthBounds`, `vkCmdSetDepthWriteEnable`, `vkCmdSetEvent2`, `vkCmdSetLineWidth`, `vkCmdSetPrimitiveRestartEnable`, `vkCmdSetPrimitiveTopology`, `vkCmdSetScissor`, `vkCmdSetScissorWithCount`, `vkCmdSetStencilCompareMask`, `vkCmdSetStencilReference`, `vkCmdSetStencilWriteMask`, `vkCmdSetViewport`, `vkCmdSetViewportWithCount`, `vkCmdUpdateBuffer`, `vkCmdWaitEvents2`, `vkCmdWriteTimestamp2`, `vkCreateBufferView`, `vkCreateComputePipelines`, `vkCreateDescriptorPool`, `vkCreateDescriptorSetLayout`, `vkCreateEvent`, `vkCreatePipelineCache`, `vkCreateQueryPool`, `vkCreateSampler`, `vkCreateSemaphore`, `vkDestroyBufferView`, `vkDestroyDescriptorPool`, `vkDestroyDescriptorSetLayout`, `vkDestroyEvent`, `vkDestroyInstance`, `vkDestroyPipelineCache`, `vkDestroyQueryPool`, `vkDestroySampler`, `vkDestroySemaphore`, `vkDeviceWaitIdle`, `vkEnumerateDeviceExtensionProperties`, `vkEnumerateDeviceLayerProperties`, `vkFreeDescriptorSets`, `vkGetBufferDeviceAddress`, `vkGetBufferMemoryRequirements`, `vkGetBufferMemoryRequirements2`, `vkGetDescriptorSetLayoutSupport`, `vkGetDeviceBufferMemoryRequirements`, `vkGetDeviceImageMemoryRequirements`, `vkGetDeviceImageSparseMemoryRequirements`, `vkGetDeviceImageSubresourceLayoutKHR`, `vkGetDeviceMemoryCommitment`, `vkGetDeviceProcAddr`, `vkGetEventStatus`, `vkGetFenceStatus`, `vkGetImageMemoryRequirements`, `vkGetImageMemoryRequirements2`, `vkGetImageSparseMemoryRequirements`, `vkGetImageSparseMemoryRequirements2`, `vkGetImageSubresourceLayout`, `vkGetImageSubresourceLayout2KHR`, `vkGetPhysicalDeviceExternalSemaphoreProperties`, `vkGetPhysicalDeviceFeatures2`, `vkGetPhysicalDeviceFormatProperties`, `vkGetPhysicalDeviceFormatProperties2`, `vkGetPhysicalDeviceImageFormatProperties`, `vkGetPhysicalDeviceImageFormatProperties2`, `vkGetPhysicalDeviceMemoryProperties2`, `vkGetPhysicalDeviceProperties`, `vkGetPhysicalDeviceProperties2`, `vkGetPhysicalDeviceQueueFamilyProperties2`, `vkGetPhysicalDeviceSparseImageFormatProperties`, `vkGetPhysicalDeviceSparseImageFormatProperties2`, `vkGetPipelineCacheData`, `vkGetQueryPoolResults`, `vkGetRenderingAreaGranularityKHR`, `vkGetSemaphoreCounterValue`, `vkMergePipelineCaches`, `vkQueueBindSparse`, `vkQueueSubmit2`, `vkQueueWaitIdle`, `vkResetCommandBuffer`, `vkResetCommandPool`, `vkResetDescriptorPool`, `vkResetEvent`, `vkResetFences`, `vkResetQueryPool`, `vkSetEvent`, `vkSignalSemaphore`, `vkUpdateDescriptorSets`, `vkWaitSemaphores`
+`vkBindBufferMemory2`, `vkBindImageMemory2`, `vkCmdBeginQueryIndexedEXT`, `vkCmdBeginTransformFeedbackEXT`, `vkCmdBindTransformFeedbackBuffersEXT`, `vkCmdEndQueryIndexedEXT`, `vkCmdEndTransformFeedbackEXT`, `vkCmdPushDescriptorSetKHR`, `vkEnumerateDeviceLayerProperties`, `vkGetDescriptorSetLayoutSupport`, `vkGetDeviceImageSparseMemoryRequirements`, `vkGetDeviceProcAddr`
 
 </details>
 

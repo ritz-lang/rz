@@ -54,6 +54,7 @@ stale, the command to regenerate it is given instead.
 | **harland** | Microkernel OS — UEFI boot, 4-level paging, SMP scheduler, L4-style IPC |
 | **indium** | Harland distribution — init, userspace utilities (incl. `cat`, formerly ritzutils), bootable ISO/UEFI images |
 | **prism** | Display server & compositor; currently ships two Harland-target demo binaries, not a server |
+| **venus** | Vulkan over virtio-gpu: the Venus command encoder and reply decoders, the Vulkan types and the ring bring-up Prism and wx share |
 | **angelo** | Font rendering library — TrueType/OpenType parsing and glyph rasterization |
 | **iris** | The Ritz UI toolkit: layout, paint, damage and input for Prism apps |
 
@@ -148,6 +149,7 @@ vacuously:
 | **prism** | **1** | 14 passed, **6 compile-failed** of 9: parse error at `test/test_text_rendering.ritz:92:26` |
 | **nexus** | **1** | 3 passed, **3 compile-failed** of 4: `Cannot find module: services.wiki_service` |
 | **tome** | **1** | **0 passed**, 1 compile-failed of 5: `test_server_auth.ritz` exits 2 |
+| **venus** | Vulkan over virtio-gpu: the Venus command encoder and reply decoders, the Vulkan types and the ring bring-up Prism and wx share |
 | **angelo** | **0** | `⚠ No tests found, skipping` — a **false green**. 106 `[[test]]` markers sit in `src/`; `rz test` looks for `test/` or a `[test]` section and finds neither |
 | cryptosec, http, mausoleum, zeus, goliath | — | **not completed** within this pass (each runs for many minutes). goliath's own binary `build/debug/goliath-tests` does pass: 33 passed, exit 0 |
 

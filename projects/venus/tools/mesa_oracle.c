@@ -2,7 +2,8 @@
  *
  * vn_cs_encoder_write copies val_size bytes into a buffer that was
  * zeroed, then advances by the 4-aligned size. These calls are already
- * aligned, so the advance equals the copy. The bytes are the oracle the
+ * aligned, so the advance equals the copy. A pointer is
+ * vn_encode_simple_pointer: a uint64_t 0 or 1. The bytes are the oracle the
  * Ritz encoder is checked against. This file is not generated from
  * gen_venus.py and does not link Mesa.
  */
@@ -46,12 +47,12 @@ static int encode_fence(uint8_t *buf)
     put_u32(buf, &at, 35);
     put_u32(buf, &at, 0);
     put_u64(buf, &at, 0x22);
-    put_u32(buf, &at, 1);
+    put_u64(buf, &at, 1);   /* pCreateInfo */
     put_u32(buf, &at, 8);
+    put_u64(buf, &at, 0);   /* pNext */
     put_u32(buf, &at, 0);
-    put_u32(buf, &at, 0);
-    put_u32(buf, &at, 0);
-    put_u32(buf, &at, 1);
+    put_u64(buf, &at, 0);   /* pAllocator */
+    put_u64(buf, &at, 1);   /* pFence */
     put_u64(buf, &at, 0x33);
     return at;
 }
