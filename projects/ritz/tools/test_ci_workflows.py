@@ -172,10 +172,11 @@ def test_gate_coverage_is_documented_where_main_yml_points():
     # git.fucken.ninja, which only a push to main does. release-seed
     # uploads a release's tarball, which only a `ritz1-v*` tag does.
     # deckard-monorepo clones the whole monorepo twice, which runs beside
-    # builder-matrix after a merge, not on every train.
+    # builder-matrix after a merge, not on every train;
+    # deckard-monorepo-guest is the same clone on a Harland guest.
     not_gated = {"release-seed", "read-set-audit", "gitea-push", "builder-fleet", "builder-watch",
                  "builder-packages", "builder-image", "builder-matrix",
-                 "deckard-monorepo"}
+                 "deckard-monorepo", "deckard-monorepo-guest"}
     for job, row in rows.items():
         gated = row.split("|")[2].strip()
         assert gated.startswith("no" if job in not_gated else "yes"), row
@@ -245,6 +246,13 @@ TOOLCHAIN_BUILDS = [
 #: starts at once rather than wait for the toolchain job.
 NO_COMPILER_JOBS = {"tools-tests"}
 
+#: The jobs that boot build-all's OS image, and what each needs: they unpack
+#: its whole build and compile nothing.
+IMAGE_JOBS = {
+    "boots": ["build-all"],
+    "deckard-monorepo-guest": ["build-all", "boots"],
+}
+
 
 @pytest.mark.unit
 def test_only_the_toolchain_job_builds_a_compiler():
@@ -265,16 +273,19 @@ def test_only_the_toolchain_job_builds_a_compiler():
                 if "toolchain-handoff.sh pack" in str(s.get("run", "")))
     assert toolchain.index("Build the native rz (rz, rz.harland)") < pack
     consumers = [job for job, spec in jobs.items()
-                 if job not in ("toolchain", ci_local.BOOT_SHARD_JOB)
+                 if job != "toolchain" and job not in IMAGE_JOBS
                  and job not in NO_COMPILER_JOBS
                  and SETUP_ACTION in [s.get("uses") for s in spec.get("steps") or []]]
     assert {"build-all", "test-all", "read-set-audit"} <= set(consumers), consumers
-    # The boot shards take build-all's whole build, its seeded compilers
+    # The image's jobs take build-all's whole build, its seeded compilers
     # with it, and unpack it before their first step that could build.
-    shard = jobs[ci_local.BOOT_SHARD_JOB]
-    assert shard["needs"] == [ci_local.BOOT_STAGE_JOB]
-    assert shard["steps"][2].get("uses") == "actions/download-artifact@v4"
-    assert shard["steps"][3].get("name") == "Unpack build-all's build"
+    assert ci_local.BOOT_SHARD_JOB in IMAGE_JOBS
+    for job, needs in IMAGE_JOBS.items():
+        assert jobs[job]["needs"] == needs, job
+        steps = jobs[job]["steps"]
+        assert steps[2].get("uses") == "actions/download-artifact@v4", job
+        assert steps[2]["with"]["name"] == "rz-boot-handoff", job
+        assert steps[3].get("name") == "Unpack build-all's build", job
     for job in consumers:
         spec = jobs[job]
         assert spec.get("needs") == ["toolchain"], job
@@ -285,6 +296,31 @@ def test_only_the_toolchain_job_builds_a_compiler():
         assert "needs" not in jobs[job], job
         assert not [s for s in jobs[job]["steps"]
                     if re.search(r"\./rz\b|\bmake\b", str(s.get("run", "")))], job
+
+
+@pytest.mark.unit
+def test_the_guest_clones_the_monorepo_after_a_merge_and_the_slice_on_every_train():
+    """AGAST #6630's decision for Deckard on Harland: the monorepo-clone boot
+    runs on a push to main and in no gated job; the slice boot stays in the
+    gated boot shards."""
+    jobs = yaml.safe_load((WORKFLOWS / "main.yml").read_text())["jobs"]
+
+    def running(script: str) -> dict[str, dict]:
+        return {job: s for job, spec in jobs.items() for s in spec.get("steps") or []
+                if f"harland/tools/{script}" in str(s.get("run", ""))}
+
+    assert set(running("test_deckard_boot.sh")) == {"boots"}
+    guest = running("test_deckard_monorepo_boot.sh")
+    assert set(guest) == {"deckard-monorepo-guest"}
+    job, step = jobs["deckard-monorepo-guest"], guest["deckard-monorepo-guest"]
+    assert job["if"] == jobs["deckard-monorepo"]["if"]
+    # The mirror is of the commit's whole history.
+    assert job["steps"][0]["with"]["fetch-depth"] == 0
+    # The image is build-all's; without KVM the boot fails, and never skips.
+    assert "SKIP_BUILD=1" in step["run"] and "REQUIRE_KVM" not in str(job)
+    assert step["env"]["ACCEL"] == "kvm"
+    # `tee` must not hide the boot's exit code.
+    assert step["run"].startswith("set -o pipefail\n")
 
 
 @pytest.mark.unit
