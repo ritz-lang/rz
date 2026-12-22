@@ -7,10 +7,12 @@ import ritzlib.endian { endian_read_u32_le, endian_write_u32_le, endian_write_u6
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import syscall.errno { Errno }
+import mm.cache_mode { CacheMode }
+import virtio_abi.gpu { MapCache }
 import virtio_abi.gpu_user { GpuReply, GpuUserCmd, GpuUserError }
 import syscall.runtime.gpu_ids {
-    GpuDevice, gpu_fault, gpu_ids_admit, gpu_ids_blob_pages, gpu_ids_finish,
-    gpu_ids_teardown,
+    GpuDevice, blob_cache_mode, gpu_fault, gpu_ids_admit, gpu_ids_blob_pages, gpu_ids_finish,
+    gpu_ids_place, gpu_ids_teardown,
 }
 
 fn put_op(buf: [u8], code: u32)
@@ -35,10 +37,20 @@ fn put_ctx(buf: [u8], id: u32)
     endian_write_u32_le(buf, 16, id)
 
 fn ok_reply(code: u32) -> GpuReply
-    GpuReply { code: code, offset: None }
+    GpuReply { code: code, cache: None }
 
-fn map_reply(offset: u64) -> GpuReply
-    GpuReply { code: 0x1106, offset: Some(offset) }
+fn map_reply(cache: MapCache) -> GpuReply
+    GpuReply { code: 0x1106, cache: Some(cache) }
+
+# The offset the table places blob `id` of `pid` at. Fails the calling
+# test when it is refused.
+[[test_helper]]
+fn place(pid: u32, id: u32, window: u64) -> u64
+    match gpu_ids_place(pid, id, window)
+        Ok(at) => at
+        Err(_) =>
+            assert false, "the blob has room in the window"
+            0
 
 const OP_CTX_DESTROY: u32 = 0x0201
 const OP_UNREF: u32 = 0x0102
@@ -124,7 +136,8 @@ fn give_objects(pid: u32)
     accept(pid, @blob, ok_reply(0x1100))
     var map_cmd: [40]u8 = [0; 40]
     put_map(@map_cmd, 10)
-    accept(pid, @map_cmd, map_reply(0x2000))
+    let _ = place(pid, 10, 65536)
+    accept(pid, @map_cmd, map_reply(MapCache.Cached))
 
 # Exit destroys a process's context, then unmaps its blob and unreferences
 # it, and its ids are free for the next process.
@@ -193,16 +206,23 @@ fn test_a_blob_is_mapped_only_after_the_device_accepts_the_map() -> i32
     var map_cmd: [40]u8 = [0; 40]
     put_map(@map_cmd, 9)
     let map: GpuUserCmd = admitted(11, @map_cmd)
-    match gpu_ids_finish(11, map, map_reply(0x1000))
+    let at: u64 = place(11, 9, 8192)
+    match gpu_ids_blob_pages(11, 9, 8192)
+        Ok(_) =>
+            assert false, "a placed blob is not mapped until the device answers"
+        Err(e) =>
+            assert e == Errno.Perm, "not mapped yet"
+    match gpu_ids_finish(11, map, map_reply(MapCache.Uncached))
         Ok(_) => pass
         Err(_) =>
             assert false, "the device accepted the map"
     match gpu_ids_blob_pages(11, 9, 8192)
         Ok(pages) =>
-            assert pages.phys_off == 0x1000, "the blob's page"
+            assert pages.phys_off == at, "the blob's page"
             assert pages.bytes == 4096, "one page"
             assert pages.slide == 0, "the blob starts the page"
             assert pages.size == 4096, "the declared length"
+            assert pages.cache == MapCache.Uncached, "the device's cache mode"
         Err(_) =>
             assert false, "the mapped blob has pages"
     match gpu_ids_blob_pages(12, 9, 8192)
@@ -236,8 +256,10 @@ fn test_a_device_error_does_not_record_the_context() -> i32
     clear(13)
     0
 
+# A map answered with no cache mode is Inval, and the blob stays
+# unmapped. A map that was never placed is Inval too.
 [[test]]
-fn test_a_map_without_an_offset_stays_unmapped() -> i32
+fn test_a_map_without_a_cache_mode_stays_unmapped() -> i32
     var created: [56]u8 = [0; 56]
     put_blob(@created, 14, 4096)
     let create: GpuUserCmd = admitted(16, @created)
@@ -248,17 +270,58 @@ fn test_a_map_without_an_offset_stays_unmapped() -> i32
     var map_cmd: [40]u8 = [0; 40]
     put_map(@map_cmd, 14)
     let map: GpuUserCmd = admitted(16, @map_cmd)
+    match gpu_ids_finish(16, map, map_reply(MapCache.Cached))
+        Ok(_) =>
+            assert false, "the table placed nothing"
+        Err(e) =>
+            assert e == Errno.Inval, "no place"
+    let _ = place(16, 14, 8192)
     match gpu_ids_finish(16, map, ok_reply(0x1106))
         Ok(_) =>
-            assert false, "a map needs the offset the device wrote"
+            assert false, "a map needs the device's cache mode"
         Err(e) =>
-            assert e == Errno.Inval, "no offset"
+            assert e == Errno.Inval, "no cache mode"
     match gpu_ids_blob_pages(16, 14, 8192)
         Ok(_) =>
             assert false, "the blob stays unmapped"
         Err(e) =>
             assert e == Errno.Perm, "still unmapped"
     clear(16)
+    0
+
+# A map the device refuses gives its place back.
+[[test]]
+fn test_a_refused_map_frees_its_place() -> i32
+    var created: [56]u8 = [0; 56]
+    put_blob(@created, 23, 4096)
+    let create: GpuUserCmd = admitted(24, @created)
+    match gpu_ids_finish(24, create, ok_reply(0x1100))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the device accepted the blob"
+    var map_cmd: [40]u8 = [0; 40]
+    put_map(@map_cmd, 23)
+    let map: GpuUserCmd = admitted(24, @map_cmd)
+    let first: u64 = place(24, 23, 8192)
+    match gpu_ids_place(24, 23, 8192)
+        Ok(_) =>
+            assert false, "one place per blob"
+        Err(e) =>
+            assert e == Errno.Perm, "already placed"
+    match gpu_ids_finish(24, map, ok_reply(0x1200))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a device error is the response, not a syscall error"
+    assert place(24, 23, 8192) == first, "the place is free again"
+    clear(24)
+    0
+
+# Each map_info cache mode is the page type GpuMap maps the blob with.
+[[test]]
+fn test_each_cache_mode_maps_as_its_page_type() -> i32
+    assert blob_cache_mode(MapCache.Cached) == CacheMode.WriteBack, "cached"
+    assert blob_cache_mode(MapCache.Uncached) == CacheMode.Uncached, "uncached"
+    assert blob_cache_mode(MapCache.WriteCombined) == CacheMode.WriteCombining, "write-combined"
     0
 
 [[test]]
@@ -273,7 +336,8 @@ fn test_a_blob_past_the_window_is_inval() -> i32
     var map_cmd: [40]u8 = [0; 40]
     put_map(@map_cmd, 15)
     let map: GpuUserCmd = admitted(17, @map_cmd)
-    match gpu_ids_finish(17, map, map_reply(0x1000))
+    let _ = place(17, 15, 8192)
+    match gpu_ids_finish(17, map, map_reply(MapCache.Cached))
         Ok(_) => pass
         Err(_) =>
             assert false, "the device accepted the map"
@@ -296,4 +360,6 @@ fn test_each_refusal_has_an_errno() -> i32
     assert gpu_fault(GpuUserError.NotOwner) == Errno.Perm, "not the owner"
     assert gpu_fault(GpuUserError.Busy) == Errno.Perm, "busy"
     assert gpu_fault(GpuUserError.Full) == Errno.NoMem, "full"
+    assert gpu_fault(GpuUserError.Unplaced) == Errno.Inval, "unplaced"
+    assert gpu_fault(GpuUserError.NoCache) == Errno.Inval, "no cache mode"
     0

@@ -213,10 +213,24 @@
 #                        (`vkcube --gpu`: the host GPU's cube in the guest
 #                        tile, on the same machine) and vkcube-window (the
 #                        same command in the split session: the cube in a
-#                        prismd window of its own), which need a host like
-#                        bangerang (VENUS_RENDER_NODE).
-#        VENUS_RENDER_NODE=F the vulkan stage's host render node (default
-#                        /dev/dri/renderD128; projects/prism/docs/GPU.md)
+#                        prismd window of its own) and vkmem
+#                        (`vulkan-samples memprobe` from the terminal, on
+#                        the vulkan stage's machine: every host-visible
+#                        memory type reads back, through the guest's
+#                        mapping of its blob, every word a vkCmdFillBuffer
+#                        wrote; each type's `VKMEM` line, with the map_info
+#                        the host gave its blob, is echoed), which need a
+#                        host like bangerang (VENUS_RENDER_NODE).
+#        VENUS_RENDER_NODE=F the Venus stages' host render node (default
+#                        /dev/dri/renderD128, bangerang's Intel ANV;
+#                        /dev/dri/renderD129 is its NVIDIA;
+#                        projects/prism/docs/GPU.md)
+#        VENUS_VK_DRIVER=G the host Vulkan driver virgl_render_server runs
+#                        Venus on, as a VK_LOADER_DRIVERS_SELECT glob
+#                        (default: the render node's vendor, '*intel*'
+#                        for Intel, '*nvidia*' for NVIDIA). The render
+#                        node steers only QEMU's EGL display: without
+#                        this the loader picks the first Vulkan device
 #        VENUS_DISPLAY=D the vkcube-gpu stage's QEMU display (default
 #                        egl-headless on VENUS_RENDER_NODE); gtk,gl=on
 #                        runs it on `make prism GPU=venus`'s window
@@ -271,7 +285,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven split gpu elevate launch edit music prismd home home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
-HOST_STAGES="vulkan vkcube-gpu vkcube-window"
+HOST_STAGES="vulkan vkcube-gpu vkcube-window vkmem"
 stages="${PRISM_STAGES:-$ALL_STAGES}"
 for stage in $stages; do
     case " $ALL_STAGES $HOST_STAGES " in
@@ -281,11 +295,21 @@ for stage in $stages; do
     esac
 done
 case " $stages " in
-    *" vulkan "*|*" vkcube-gpu "*|*" vkcube-window "*)
+    *" vulkan "*|*" vkcube-gpu "*|*" vkcube-window "*|*" vkmem "*)
         VENUS_RENDER_NODE="${VENUS_RENDER_NODE:-/dev/dri/renderD128}"
         [ -r "$VENUS_RENDER_NODE" ] && [ -w "$VENUS_RENDER_NODE" ] \
             || setup_error "a Venus stage needs the render node $VENUS_RENDER_NODE (VENUS_RENDER_NODE)"
-        [ -w /dev/udmabuf ] || setup_error "a Venus stage needs /dev/udmabuf" ;;
+        [ -w /dev/udmabuf ] || setup_error "a Venus stage needs /dev/udmabuf"
+        if [ -z "${VENUS_VK_DRIVER:-}" ]; then
+            vendor_file="/sys/class/drm/$(basename "$VENUS_RENDER_NODE")/device/vendor"
+            case "$(cat "$vendor_file" 2>/dev/null)" in
+                0x8086) VENUS_VK_DRIVER='*intel*' ;;
+                0x10de) VENUS_VK_DRIVER='*nvidia*' ;;
+                *) setup_error "no Vulkan driver is known for $VENUS_RENDER_NODE's vendor ($vendor_file): set VENUS_VK_DRIVER" ;;
+            esac
+        fi
+        # QEMU starts virgl_render_server, which inherits the filter.
+        export VK_LOADER_DRIVERS_SELECT="$VENUS_VK_DRIVER" ;;
 esac
 
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
@@ -332,7 +356,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven vulkan vkcube-gpu vkcube-window m1 gpu elevate launch edit music home-write home-read; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven vulkan vkcube-gpu vkcube-window vkmem m1 gpu elevate launch edit music home-write home-read; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out" "$WORK/$b/serial.log"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -665,6 +689,11 @@ boot() {
         machine=("${qemu_venus[@]}")
         display=(-display "egl-headless,rendernode=$VENUS_RENDER_NODE")
         timeout=$((TIMEOUT + VULKAN_SWEEP_S))
+    fi
+    if [ "$scenario" = "vkmem" ]; then
+        vk=(--vulkan-memprobe)
+        machine=("${qemu_venus[@]}")
+        display=(-display "egl-headless,rendernode=$VENUS_RENDER_NODE")
     fi
     if [ "$scenario" = "vkcube-gpu" ]; then
         # The display's own picture is read over VNC: guest memory is the
@@ -1461,6 +1490,36 @@ stage_vulkan() {
         return 1
     fi
     echo "PASS: vulkan-samples sweep in the Prism terminal ran the catalog through the session's GPU: $(printf '%s\n' "$out" | grep -F 'VULKAN SWEEP' | head -n 1)"
+}
+
+# `vulkan-samples memprobe` from the terminal, on the vulkan stage's Venus
+# machine: for each host-visible memory type the device reports, the CPU
+# writes a sentinel through the guest's mapping of the memory's blob, a
+# vkCmdFillBuffer overwrites it, and after the fence every word must read
+# back the fill. Every `VKMEM` line is echoed: per type its flags, the
+# map_info the host gave its blob and the words that read back. Passes
+# only on `VKMEM PASS`.
+stage_vkmem() {
+    local rc=0 out
+    [ -f "$INITRAMFS_BIN/vulkan-samples.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/vulkan-samples.elf" >&2; return 1; }
+    mkdir -p "$VULKAN_ESP/EFI/BOOT" "$VULKAN_ESP/harland"
+    pack_initramfs "$VULKAN_ESP/harland/initramfs.tar" \
+        || { echo "FAIL: mkinitramfs failed for the vulkan image" >&2; return 1; }
+    cp "$LOADER_EFI" "$VULKAN_ESP/EFI/BOOT/BOOTX64.EFI"
+    cp "$KERNEL_ELF" "$VULKAN_ESP/harland/kernel.elf"
+    printf '%s\n' "$PRISM_CMDLINE" > "$VULKAN_ESP/harland/cmdline"
+    out="$(boot vkmem "file:$WORK/vkmem/serial.log" vkmem)" || rc=1
+    printf '%s\n' "$out" | grep -F "VKMEM" | sed "s|^|$VENUS_RENDER_NODE: |"
+    if ! printf '%s\n' "$out" | grep -qF "VKMEM PASS"; then
+        printf '%s\n' "$out" | grep -vF "VKMEM" >&2
+        echo "FAIL: the vkmem boot on $VENUS_RENDER_NODE did not report 'VKMEM PASS'" >&2
+        rc=1
+    fi
+    if [ "$rc" -ne 0 ]; then
+        grep -aE "virtio-gpu|\[gpu\]|venus" "$WORK/vkmem/serial.log" 2>/dev/null | tail -n 20 | sed 's/^/  serial: /' >&2
+        return 1
+    fi
+    echo "PASS: every host-visible memory type of $VENUS_RENDER_NODE read back the device's fill through the guest mapping: $(printf '%s\n' "$out" | grep -F 'VKMEM PASS' | head -n 1)"
 }
 
 # `vkcube --gpu` from the terminal, on the vulkan stage's Venus machine:

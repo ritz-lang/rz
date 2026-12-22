@@ -1,0 +1,237 @@
+# memprobe: `vulkan-samples memprobe`, which checks that this process's
+# mapping of Venus device memory sees what the device wrote, in every
+# host-visible memory type the device reports.
+#
+# For each such type the CPU writes SENTINEL to every word of a fresh
+# allocation through the guest mapping of its blob, the queue fills the
+# whole allocation with FILL_WORD and waits on a fence, and the CPU reads
+# every word back. A word that still holds the sentinel is stale: the
+# guest saw memory the device's write did not reach. One `VKMEM` line per
+# type names the map_info the host chose for the blob, then a summary.
+
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from_hex, string_new }
+import ritzlib.strview { StrView }
+
+import virtio_abi.gpu { MapCache }
+
+import device { Device, RunError }
+import venus_draw { MemNeed, MemoryTypes }
+import venus_gpu { HostBlob, VenusGpu }
+
+# The bytes each type's allocation and fill cover, at least.
+pub const PROBE_BYTES: u64 = 65536
+# What the CPU writes before the fill, and what the fill writes.
+pub const SENTINEL: u32 = 0xC0FF_EE00
+pub const FILL_WORD: u32 = 0x5A5A_A5A5
+
+const PAGE_BYTES: u64 = 4096
+const WORD_BYTES: i64 = 4
+const VK_MEMORY_PROPERTY_HOST_VISIBLE: u32 = 0x2
+
+# Guest ids for type `index`'s objects: one each, so a type's leftovers
+# cannot collide with the next type's.
+const PROBE_RESOURCE_BASE: u32 = 0x100
+const PROBE_MEMORY_BASE: u64 = 0x9100
+const PROBE_BUFFER_BASE: u64 = 0x9200
+
+# True when memory of these VkMemoryPropertyFlags can be mapped.
+pub fn host_visible(flags: u32) -> bool
+    (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE) != 0
+
+# The bytes to allocate and export for a buffer that needs `need`: at least
+# PROBE_BYTES, in whole pages, since the guest maps a blob by the page.
+pub fn blob_bytes(need: u64) -> u64
+    var bytes: u64 = need
+    if bytes < PROBE_BYTES
+        bytes = PROBE_BYTES
+    ((bytes + PAGE_BYTES - 1) / PAGE_BYTES) * PAGE_BYTES
+
+# The whole u32 words of a mapping the device also writes. Every access is
+# volatile, so each word is read from the mapping, once, when asked. Each
+# access is to a word wholly inside `bytes`: index `at` is below len(), so
+# its four bytes end at or before bytes.len.
+pub struct MappedWords
+    bytes: Span<u8>
+
+impl MappedWords
+    # The words of `bytes`; a trailing partial word is left alone.
+    pub fn over(bytes: Span<u8>) -> MappedWords
+        MappedWords { bytes: bytes }
+
+    # How many whole words there are.
+    pub fn len(self: @MappedWords) -> i64
+        self.bytes.len / WORD_BYTES
+
+    # Write `word` to every word.
+    pub fn fill(self: @MappedWords, word: u32)
+        for at in 0..self.len()
+            volatile_store(self.bytes.get_ptr(at * WORD_BYTES) as *u32, word)
+
+    # How many words hold `word`.
+    pub fn matching(self: @MappedWords, word: u32) -> i64
+        var count: i64 = 0
+        for at in 0..self.len()
+            if volatile_load(self.bytes.get_ptr(at * WORD_BYTES) as *u32) == word
+                count += 1
+        count
+
+# What one host-visible type read back.
+pub struct TypeReport
+    index: u32
+    flags: u32                  # VkMemoryPropertyFlags
+    cache: MapCache             # the blob's, as the host chose it
+    matched: i64                # words that held the fill
+    words: i64                  # words read
+
+impl TypeReport
+    # True when every word read back the fill.
+    pub fn whole(self: @TypeReport) -> bool
+        self.words > 0 and self.matched == self.words
+
+    # `VKMEM TYPE i flags=0x.. map_info=m words=matched/words`.
+    pub fn line(self: @TypeReport) -> String
+        var out: String = string_new()
+        let flags: String = string_from_hex(self.flags as u64)
+        let map_info: u32 = self.cache as u32
+        format_into(@&out, "VKMEM TYPE {self.index} flags={flags.as_view()} ")
+        format_into(@&out, "map_info={map_info} words={self.matched}/{self.words}")
+        out
+
+# The line for host-visible type `index` that no buffer can use, so no fill
+# can reach it: `bits` are the types a buffer takes.
+pub fn unbindable_line(index: u32, flags: u32, bits: u32) -> String
+    var out: String = string_new()
+    let flag_text: String = string_from_hex(flags as u64)
+    let bit_text: String = string_from_hex(bits as u64)
+    format_into(@&out, "VKMEM TYPE {index} flags={flag_text.as_view()} ")
+    format_into(@&out, "skipped: a buffer takes types {bit_text.as_view()}")
+    out
+
+# The line for a step that failed on type `index`.
+pub fn failure_line(index: u32, err: RunError) -> String
+    var out: String = string_new()
+    let why: String = err.describe()
+    format_into(@&out, "VKMEM FAIL type {index}: {why.as_view()}")
+    out
+
+# The types probed so far.
+pub struct ProbeTally
+    probed: i64
+    stale: i64                  # probed types with a word that missed the fill
+    skipped: i64                # host-visible types no buffer can use
+
+impl ProbeTally
+    # Nothing probed.
+    pub fn new() -> ProbeTally
+        ProbeTally { probed: 0, stale: 0, skipped: 0 }
+
+    # Count one probed type.
+    pub fn count(self: @&ProbeTally, report: TypeReport)
+        self.probed += 1
+        if not report.whole()
+            self.stale += 1
+
+    # Count a type no buffer can use.
+    pub fn skip(self: @&ProbeTally)
+        self.skipped += 1
+
+    # True when at least one type was probed and every probed type read
+    # back every word.
+    pub fn ok(self: @ProbeTally) -> bool
+        self.probed > 0 and self.stale == 0
+
+    # `VKMEM PASS types=n`, or `VKMEM FAIL types=n stale=s`, with
+    # ` skipped=k` when a type was skipped.
+    pub fn line(self: @ProbeTally) -> String
+        var out: String = string_new()
+        if self.ok()
+            format_into(@&out, "VKMEM PASS types={self.probed}")
+        else if self.probed == 0
+            format_into(@&out, "VKMEM FAIL types=0")
+        else
+            format_into(@&out, "VKMEM FAIL types={self.probed} stale={self.stale}")
+        if self.skipped > 0
+            format_into(@&out, " skipped={self.skipped}")
+        out
+
+# How one host-visible type ended, short of a failed step.
+enum Probed
+    Read(TypeReport)
+    Unbindable(u32)             # the types a buffer takes, which exclude this one
+
+# Probe type `index`, whose flags are `flags`.
+fn probe_type(gpu: @&VenusGpu, index: u32, flags: u32) -> Result<Probed, RunError>
+    let resource: u32 = PROBE_RESOURCE_BASE + index
+    let memory: u64 = PROBE_MEMORY_BASE + (index as u64)
+    let buffer: u64 = PROBE_BUFFER_BASE + (index as u64)
+    let need: MemNeed = gpu.fill_target(buffer, PROBE_BYTES)?
+    if (need.bits & ((1 as u32) << index)) == 0
+        gpu.destroy_buffer(buffer)?
+        return Ok(Probed.Unbindable(need.bits))
+    let bytes: u64 = blob_bytes(need.size)
+    gpu.allocate_memory(memory, bytes, index)?
+    let blob: HostBlob = gpu.export_blob(resource, memory, bytes)?
+    let words: MappedWords = MappedWords.over(blob.bytes.slice(0, PROBE_BYTES as i64))
+    words.fill(SENTINEL)
+    gpu.fill_buffer(buffer, memory, PROBE_BYTES, FILL_WORD)?
+    let report: TypeReport = TypeReport {
+        index: index,
+        flags: flags,
+        cache: blob.cache,
+        matched: words.matching(FILL_WORD),
+        words: words.len(),
+    }
+    gpu.destroy_buffer(buffer)?
+    gpu.release_blob(blob)?
+    gpu.free_memory(memory)?
+    Ok(Probed.Read(report))
+
+# Print how type `index` ended and count it in `tally`.
+fn report_type(tally: @&ProbeTally, index: u32, flags: u32, probed: Probed)
+    match probed
+        Read(report) =>
+            let line: String = report.line()
+            print("{line.as_view()}\n")
+            tally.count(report)
+        Unbindable(bits) =>
+            let line: String = unbindable_line(index, flags, bits)
+            print("{line.as_view()}\n")
+            tally.skip()
+
+# Probe every host-visible type of `types`, printing a line for each, and
+# the tally. A failed step ends the probe: the objects it left hold the
+# command pool's and the fence's ids. The exit status: 0 only on VKMEM PASS.
+fn probe_all(gpu: @&VenusGpu, types: MemoryTypes) -> i32
+    var tally: ProbeTally = ProbeTally.new()
+    for index in 0..types.count()
+        let flags: u32 = types.flags_of(index)
+        if host_visible(flags)
+            match probe_type(gpu, index, flags)
+                Ok(probed) => report_type(@&tally, index, flags, probed)
+                Err(err) =>
+                    let line: String = failure_line(index, err)
+                    print("{line.as_view()}\n")
+                    return 1
+    let summary: String = tally.line()
+    print("{summary.as_view()}\n")
+    if tally.ok() then 0 else 1
+
+# `vulkan-samples memprobe`: open the Venus device and probe each of its
+# host-visible memory types. The exit status: 0 only on VKMEM PASS.
+pub fn run_memprobe() -> i32
+    var gpu: VenusGpu = match VenusGpu.open()
+        Ok(opened) => opened
+        Err(err) =>
+            let why: String = err.describe()
+            print("VKMEM FAIL open: {why.as_view()}\n")
+            return 1
+    let name: StrView = gpu.device_name()
+    print("VKMEM DEVICE {name}\n")
+    match gpu.memory_types()
+        Ok(types) => probe_all(@&gpu, types)
+        Err(err) =>
+            let why: String = err.describe()
+            print("VKMEM FAIL memory types: {why.as_view()}\n")
+            1

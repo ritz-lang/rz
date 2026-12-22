@@ -12,9 +12,10 @@ import virtio_abi.gpu_user {
     GPU_CMD_MAP_BLOB, GPU_HOST_CAP, GPU_ID_SLOTS, GPU_KERNEL_RESOURCE,
     GPU_KERNEL_RESOURCE_NEXT, GPU_MAP_BLOB_BYTES,
     GPU_TEARDOWN_BYTES,
-    BlobMap, GpuIdTable, GpuReply, GpuTeardown, GpuUserCmd, GpuUserError,
-    blob_window, gpu_command_freeze, gpu_reply_ok, gpu_reply_read,
+    BlobMap, GpuBlob, GpuIdTable, GpuReply, GpuTeardown, GpuUserCmd, GpuUserError,
+    gpu_command_freeze, gpu_command_place, gpu_reply_ok, gpu_reply_read,
 }
+import virtio_abi.gpu { MapCache }
 
 fn put_op(buf: [u8], code: u32)
     endian_write_u32_le(buf, 0, code)
@@ -56,23 +57,60 @@ fn allowed(table: @GpuIdTable, pid: u32, bytes: [u8]) -> GpuUserCmd
             assert false, "the command is allowed"
             GpuUserCmd.Capset
 
-# Record that the device accepted `bytes`. Fails the calling test otherwise.
+# Record that the device accepted `bytes`, answering a map with `cache`.
+# Fails the calling test otherwise.
 [[test_helper]]
-fn record(table: @&GpuIdTable, pid: u32, bytes: [u8], offset: Option<u64>)
+fn record(table: @&GpuIdTable, pid: u32, bytes: [u8], cache: Option<MapCache>)
     let cmd: GpuUserCmd = allowed(table, pid, bytes)
-    match table.note(pid, cmd, offset)
+    match table.note(pid, cmd, cache)
         Ok(_) => pass
         Err(_) =>
             assert false, "the device acceptance is recorded"
 
+# The offset `table` holds for blob `id` of `pid` in a host window of
+# `window` bytes. Fails the calling test when there is no room.
+[[test_helper]]
+fn placed(table: @&GpuIdTable, pid: u32, id: u32, window: u64) -> u64
+    match table.place(pid, id, window)
+        Ok(at) => at
+        Err(_) =>
+            assert false, "the blob has room in the window"
+            0
+
+fn put_map(buf: [u8], id: u32)
+    put_op(buf, GPU_CMD_MAP_BLOB)
+    put_res(buf, id)
+
+# Place blob `id` of `pid` and record the device mapping it with `cache`.
+# The blob's offset.
+[[test_helper]]
+fn map_blob(table: @&GpuIdTable, pid: u32, id: u32, window: u64, cache: MapCache) -> u64
+    var cmd: [40]u8 = [0; 40]
+    put_map(@cmd, id)
+    let at: u64 = placed(table, pid, id, window)
+    record(table, pid, @cmd, Some(cache))
+    at
+
+# Create blob `id` of `size` bytes for `pid`.
+[[test_helper]]
+fn create_blob(table: @&GpuIdTable, pid: u32, id: u32, size: u64)
+    var blob: [56]u8 = [0; 56]
+    put_blob(@blob, id, 2, 0, size)
+    record(table, pid, @blob, None)
+
 # The pages of a blob that fits. Fails the calling test when it does not.
 [[test_helper]]
 fn pages(offset: u64, size: u64, window: u64) -> BlobMap
-    match blob_window(offset, size, window)
+    let blob: GpuBlob = GpuBlob { bytes: size, offset: offset, cache: MapCache.Cached }
+    match blob.pages_in(window)
         Some(mapped) => mapped
         None =>
             assert false, "the blob fits in the window"
-            BlobMap { phys_off: 0, bytes: 0, slide: 0, size: 0 }
+            BlobMap { phys_off: 0, bytes: 0, slide: 0, size: 0, cache: MapCache.Cached }
+
+fn fits(offset: u64, size: u64, window: u64) -> bool
+    let blob: GpuBlob = GpuBlob { bytes: size, offset: offset, cache: MapCache.Cached }
+    blob.pages_in(window).is_some()
 
 [[test]]
 fn test_published_ids_are_the_kernel_scanout() -> i32
@@ -326,46 +364,150 @@ fn test_submit_is_the_header_plus_the_declared_tail() -> i32
     refused(@table, 4, @zero, GpuUserError.Reserved)
     0
 
+# A map is admitted for our resource. The table places it, and the blob
+# is mapped once the device answers with a cache mode. An answer with no
+# mode leaves the blob unmapped and its place held, so the place is not
+# reused while the device may hold the mapping. An unmap frees it.
 [[test]]
-fn test_map_keeps_the_offset_the_device_wrote() -> i32
+fn test_a_map_is_placed_then_recorded_with_its_cache_mode() -> i32
     var table: GpuIdTable = GpuIdTable.new()
-    var blob: [56]u8 = [0; 56]
-    put_blob(@blob, 8, 2, 0, 4096)
-    record(@&table, 4, @blob, None)
+    create_blob(@&table, 4, 8, 4096)
     var map_cmd: [40]u8 = [0; 40]
-    put_op(@map_cmd, 0x0208)
-    put_res(@map_cmd, 8)
+    put_map(@map_cmd, 8)
     match allowed(@table, 4, @map_cmd)
         MapBlob(id) =>
             assert id == 8, "our resource"
         _ =>
             assert false, "a map"
+    assert placed(@&table, 4, 8, 16384) == 0, "the first blob starts the window"
     let early: GpuUserCmd = allowed(@table, 4, @map_cmd)
     match table.note(4, early, None)
         Ok(_) =>
-            assert false, "a map needs the device offset"
+            assert false, "a map needs a cache mode"
         Err(got) =>
-            assert got == GpuUserError.Short, "no offset"
+            assert got == GpuUserError.NoCache, "no cache mode"
     assert table.blob(4, 8).is_none(), "the blob stays unmapped"
-    record(@&table, 4, @map_cmd, Some(0x1000))
-    match table.blob(4, 8)
-        Some(got) =>
-            assert got.bytes == 4096, "the declared length"
-            assert got.offset == 0x1000, "the offset the device wrote"
-        None =>
-            assert false, "the blob is mapped"
+    match table.place(4, 8, 16384)
+        Ok(_) =>
+            assert false, "the device may still hold the mapping"
+        Err(got) =>
+            assert got == GpuUserError.Busy, "the place is held"
     var unmap: [32]u8 = [0; 32]
     put_op(@unmap, 0x0209)
     put_res(@unmap, 8)
     record(@&table, 4, @unmap, None)
-    assert table.blob(4, 8).is_none(), "an unmap drops the mapping"
-    # The resource itself remains, so it can be mapped again.
-    record(@&table, 4, @map_cmd, Some(0))
+    assert map_blob(@&table, 4, 8, 16384, MapCache.WriteCombined) == 0, "the place was freed"
     match table.blob(4, 8)
         Some(got) =>
-            assert got.offset == 0, "mapped at the start of the window"
+            assert got.bytes == 4096, "the declared length"
+            assert got.offset == 0, "the offset the table placed"
+            assert got.cache == MapCache.WriteCombined, "the device's cache mode"
         None =>
-            assert false, "mapped again"
+            assert false, "the blob is mapped"
+    match table.place(4, 8, 16384)
+        Ok(_) =>
+            assert false, "a mapped blob is not placed twice"
+        Err(got) =>
+            assert got == GpuUserError.Busy, "already mapped"
+    record(@&table, 4, @unmap, None)
+    assert table.blob(4, 8).is_none(), "an unmap drops the mapping"
+    0
+
+# A map the table has no place for is not recorded.
+[[test]]
+fn test_a_map_with_no_place_is_not_recorded() -> i32
+    var table: GpuIdTable = GpuIdTable.new()
+    create_blob(@&table, 4, 8, 4096)
+    var map_cmd: [40]u8 = [0; 40]
+    put_map(@map_cmd, 8)
+    let cmd: GpuUserCmd = allowed(@table, 4, @map_cmd)
+    match table.note(4, cmd, Some(MapCache.Cached))
+        Ok(_) =>
+            assert false, "the table placed nothing"
+        Err(got) =>
+            assert got == GpuUserError.Unplaced, "no place"
+    assert table.blob(4, 8).is_none(), "the blob stays unmapped"
+    0
+
+# Each blob gets whole pages of the window no other blob holds, at the
+# lowest offset with room. A freed place is reused. A blob the window has
+# no room for is Range.
+[[test]]
+fn test_place_gives_each_blob_its_own_pages() -> i32
+    var table: GpuIdTable = GpuIdTable.new()
+    create_blob(@&table, 4, 8, 4097)
+    create_blob(@&table, 4, 9, 4096)
+    create_blob(@&table, 5, 10, 4096)
+    create_blob(@&table, 5, 11, 8192)
+    create_blob(@&table, 5, 12, 8192)
+    assert map_blob(@&table, 4, 8, 20480, MapCache.Cached) == 0, "the first blob"
+    assert map_blob(@&table, 4, 9, 20480, MapCache.Cached) == 8192, "past both pages of the first"
+    var unmap: [32]u8 = [0; 32]
+    put_op(@unmap, 0x0209)
+    put_res(@unmap, 8)
+    record(@&table, 4, @unmap, None)
+    assert placed(@&table, 5, 10, 20480) == 0, "the freed pages, before the device answers"
+    assert placed(@&table, 5, 11, 20480) == 12288, "the gap at 4096 is one page"
+    match table.place(5, 12, 20480)
+        Ok(_) =>
+            assert false, "every page is held"
+        Err(got) =>
+            assert got == GpuUserError.Range, "no two free pages side by side"
+    table.unplace(5, 10)
+    assert placed(@&table, 5, 12, 20480) == 0, "an unplaced blob's page and the free one after it"
+    0
+
+# Only the owner places its resource, and the window must hold the blob.
+[[test]]
+fn test_place_refuses_another_process_and_an_oversized_blob() -> i32
+    var table: GpuIdTable = GpuIdTable.new()
+    create_blob(@&table, 4, 8, 8192)
+    match table.place(5, 8, 16384)
+        Ok(_) =>
+            assert false, "process 5 does not own blob 8"
+        Err(got) =>
+            assert got == GpuUserError.NotOwner, "not the owner"
+    match table.place(4, 9, 16384)
+        Ok(_) =>
+            assert false, "there is no blob 9"
+        Err(got) =>
+            assert got == GpuUserError.NotOwner, "no such blob"
+    match table.place(4, GPU_KERNEL_RESOURCE, 16384)
+        Ok(_) =>
+            assert false, "the kernel's scanout"
+        Err(got) =>
+            assert got == GpuUserError.Reserved, "a kernel id"
+    match table.place(4, 8, 4096)
+        Ok(_) =>
+            assert false, "two pages in a one-page window"
+        Err(got) =>
+            assert got == GpuUserError.Range, "the window is too small"
+    assert placed(@&table, 4, 8, 8192) == 0, "a window exactly the blob's pages"
+    0
+
+# Unplacing drops a place the device never mapped, and leaves a mapped
+# blob alone.
+[[test]]
+fn test_unplace_drops_only_an_unanswered_place() -> i32
+    var table: GpuIdTable = GpuIdTable.new()
+    create_blob(@&table, 4, 8, 4096)
+    create_blob(@&table, 4, 9, 4096)
+    assert map_blob(@&table, 4, 8, 16384, MapCache.Uncached) == 0, "mapped"
+    table.unplace(4, 8)
+    match table.blob(4, 8)
+        Some(got) =>
+            assert got.cache == MapCache.Uncached, "still mapped"
+        None =>
+            assert false, "unplace leaves a mapping"
+    assert placed(@&table, 4, 9, 16384) == 4096, "after the mapped blob"
+    table.unplace(5, 9)
+    match table.place(4, 9, 16384)
+        Ok(_) =>
+            assert false, "another process cannot unplace our blob"
+        Err(got) =>
+            assert got == GpuUserError.Busy, "still placed"
+    table.unplace(4, 9)
+    assert placed(@&table, 4, 9, 16384) == 4096, "placed again"
     0
 
 # The next teardown command `table.take(pid)` gives. Fails the calling
@@ -396,8 +538,7 @@ fn destroys(step: GpuTeardown, want: u32) -> bool
         CtxDestroy(id) => id == want
         _ => false
 
-# Process 4's blob 8, mapped at 128, in context 3; process 5's blob 9,
-# mapped at 0.
+# Process 4's blob 8, mapped, in context 3; process 5's blob 9, mapped.
 fn two_processes() -> GpuIdTable
     var table: GpuIdTable = GpuIdTable.new()
     var ctx: [96]u8 = [0; 96]
@@ -407,17 +548,11 @@ fn two_processes() -> GpuIdTable
     var ours: [56]u8 = [0; 56]
     put_blob(@ours, 8, 2, 0, 4096)
     record(@&table, 4, @ours, None)
-    var ours_map: [40]u8 = [0; 40]
-    put_op(@ours_map, 0x0208)
-    put_res(@ours_map, 8)
-    record(@&table, 4, @ours_map, Some(128))
+    let _ = map_blob(@&table, 4, 8, 65536, MapCache.Cached)
     var theirs: [56]u8 = [0; 56]
     put_blob(@theirs, 9, 2, 0, 8192)
     record(@&table, 5, @theirs, None)
-    var their_map: [40]u8 = [0; 40]
-    put_op(@their_map, 0x0208)
-    put_res(@their_map, 9)
-    record(@&table, 5, @their_map, Some(0))
+    let _ = map_blob(@&table, 5, 9, 65536, MapCache.WriteCombined)
     table
 
 # A dead process's objects come back as the commands that destroy them on
@@ -454,6 +589,18 @@ fn test_take_leaves_other_processes() -> i32
         None =>
             assert false, "process 5 still owns its mapped blob"
     assert table.take(7).is_none(), "a process that created nothing"
+    0
+
+# A map the device never answered is unmapped at exit too: the device may
+# hold it.
+[[test]]
+fn test_take_unmaps_a_placed_blob() -> i32
+    var table: GpuIdTable = GpuIdTable.new()
+    create_blob(@&table, 4, 8, 4096)
+    let _ = placed(@&table, 4, 8, 16384)
+    assert unmaps(taken(@&table, 4), 8), "the placed blob is unmapped"
+    assert unrefs(taken(@&table, 4), 8), "then unreferenced"
+    assert table.take(4).is_none(), "nothing is left"
     0
 
 # The bytes of each teardown command: the virtio-gpu opcode, no flags or
@@ -496,10 +643,10 @@ fn test_teardown_commands_encode_as_virtio_gpu() -> i32
 
 [[test]]
 fn test_blob_pages_stay_inside_the_window() -> i32
-    assert blob_window(0, 0, 8192).is_none(), "an empty blob"
-    assert blob_window(8192, 1, 8192).is_none(), "an offset past the window"
-    assert blob_window(8000, 200, 8192).is_none(), "a size past the window"
-    assert blob_window(0, 100, 1000).is_none(), "its page runs past the window"
+    assert not fits(0, 0, 8192), "an empty blob"
+    assert not fits(8192, 1, 8192), "an offset past the window"
+    assert not fits(8000, 200, 8192), "a size past the window"
+    assert not fits(0, 100, 1000), "its page runs past the window"
     let one: BlobMap = pages(0, 4096, 8192)
     assert one.phys_off == 0, "the first page"
     assert one.bytes == 4096, "one page"
@@ -518,7 +665,13 @@ fn test_blob_pages_stay_inside_the_window() -> i32
     assert next.phys_off == 4096, "the second page"
     assert next.bytes == 4096, "one page"
     assert next.slide == 0, "the blob starts that page"
-    assert blob_window(4096, 4097, 8192).is_none(), "the next page is outside"
+    assert not fits(4096, 4097, 8192), "the next page is outside"
+    let uncached: GpuBlob = GpuBlob { bytes: 4096, offset: 0, cache: MapCache.Uncached }
+    match uncached.pages_in(8192)
+        Some(got) =>
+            assert got.cache == MapCache.Uncached, "the pages keep the blob's cache mode"
+        None =>
+            assert false, "the blob fits"
     0
 
 [[test]]
@@ -530,41 +683,67 @@ fn test_success_replies_are_the_ok_range() -> i32
     assert not gpu_reply_ok(0x1200), "an error response"
     0
 
-# The map offset is the one in the driver's command slot. A short response
-# has no code, and a command that is not a complete map has no offset.
+# The cache mode is the map_info word of an OK_MAP_INFO response to a
+# RESOURCE_MAP_BLOB (virtio_gpu.h: struct virtio_gpu_resp_map_info, the
+# word at byte 24). A short response has no code, and no other answer or
+# command carries a mode.
 [[test]]
-fn test_the_map_offset_is_read_from_the_command_slot() -> i32
+fn test_the_cache_mode_is_read_from_the_map_response() -> i32
     var cmd: [40]u8 = [0; 40]
-    endian_write_u32_le(@cmd, 0, GPU_CMD_MAP_BLOB)
-    endian_write_u64_le(@cmd, 32, 0x2000)
-    var resp: [8]u8 = [0; 8]
+    put_map(@cmd, 3)
+    var resp: [32]u8 = [0; 32]
     endian_write_u32_le(@resp, 0, 0x1106)
+    endian_write_u32_le(@resp, 24, 3)
     let reply: GpuReply = gpu_reply_read(@cmd, @resp)
     assert reply.code == 0x1106, "the response code"
-    match reply.offset
-        Some(off) =>
-            assert off == 0x2000, "the offset in the command"
+    match reply.cache
+        Some(mode) =>
+            assert mode == MapCache.WriteCombined, "VIRTIO_GPU_MAP_CACHE_WC"
         None =>
-            assert false, "a map command carries an offset"
+            assert false, "an OK_MAP_INFO carries a mode"
+    endian_write_u32_le(@resp, 24, 0)
+    assert gpu_reply_read(@cmd, @resp).cache.is_none(), "VIRTIO_GPU_MAP_CACHE_NONE"
+    endian_write_u32_le(@resp, 24, 1)
     let resp_bytes: [u8] = @resp
+    assert gpu_reply_read(@cmd, resp_bytes[0..27]).cache.is_none(), "a response short of the word"
     let no_code: GpuReply = gpu_reply_read(@cmd, resp_bytes[0..3])
     assert no_code.code == 0, "a short response has no code"
+    endian_write_u32_le(@resp, 0, 0x1100)
+    assert gpu_reply_read(@cmd, @resp).cache.is_none(), "OK_NODATA is not a map answer"
+    endian_write_u32_le(@resp, 0, 0x1106)
     var other: [40]u8 = [0; 40]
     endian_write_u32_le(@other, 0, 0x0207)
-    endian_write_u64_le(@other, 32, 0x2000)
-    match gpu_reply_read(@other, @resp).offset
-        Some(_) =>
-            assert false, "only a map command has an offset"
-        None => pass
+    assert gpu_reply_read(@other, @resp).cache.is_none(), "only a map command has a mode"
     let head: [u8] = @cmd
-    match gpu_reply_read(head[0..39], @resp).offset
-        Some(_) =>
-            assert false, "a short map command has no offset"
-        None => pass
+    assert gpu_reply_read(head[0..39], @resp).cache.is_none(), "a short map command"
+    0
+
+# virtio_gpu.h's VIRTIO_GPU_MAP_CACHE_* values. NONE and any value past WC
+# are no mode.
+[[test]]
+fn test_map_cache_is_virtio_gpu_map_info() -> i32
+    assert MapCache.from(0).is_none(), "VIRTIO_GPU_MAP_CACHE_NONE"
+    match MapCache.from(1)
+        Some(mode) =>
+            assert mode == MapCache.Cached, "VIRTIO_GPU_MAP_CACHE_CACHED"
+        None =>
+            assert false, "1 is cached"
+    match MapCache.from(2)
+        Some(mode) =>
+            assert mode == MapCache.Uncached, "VIRTIO_GPU_MAP_CACHE_UNCACHED"
+        None =>
+            assert false, "2 is uncached"
+    match MapCache.from(3)
+        Some(mode) =>
+            assert mode == MapCache.WriteCombined, "VIRTIO_GPU_MAP_CACHE_WC"
+        None =>
+            assert false, "3 is write-combined"
+    assert MapCache.from(4).is_none(), "past WC"
     0
 
 # The posted command is a copy. A caller-supplied map offset does not
-# survive it, and a create's flags do.
+# survive it, and a create's flags do. The kernel writes its own offset
+# into the copy.
 [[test]]
 fn test_freeze_drops_a_caller_map_offset() -> i32
     var src: [40]u8 = [0; 40]
@@ -595,6 +774,12 @@ fn test_freeze_drops_a_caller_map_offset() -> i32
             return 1
     assert endian_read_u32_le(same, 32) == 0x7, "a create's flags are kept"
     assert endian_read_u64_le(same, 48) == 4096, "a create's size is kept"
+    assert gpu_command_place(frozen, 0x3000), "the table's offset goes in the posted copy"
+    assert endian_read_u64_le(frozen, 32) == 0x3000, "the offset field"
+    assert endian_read_u32_le(frozen, 24) == 3, "the resource id is kept"
+    assert not gpu_command_place(same, 0x3000), "a create has no offset"
+    assert endian_read_u64_le(same, 48) == 4096, "the create is not written"
+    assert not gpu_command_place(frozen[0..39], 0x3000), "a short map"
     var tiny: [8]u8 = [0; 8]
     assert gpu_command_freeze(@tiny, cmd).is_none(), "a short destination"
     let empty: [u8] = cmd[0..0]

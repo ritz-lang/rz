@@ -1,8 +1,10 @@
 # virtio-gpu for a user process.
 #
 # GpuSubmit posts one Venus command through the driver's slot and copies
-# the response back. The command is only read. GpuMap maps one blob this
-# process created, at an address the kernel chooses. Both require the GPU
+# the response back. The command is only read. A RESOURCE_MAP_BLOB is
+# posted at the host-window offset the kernel places the blob at. GpuMap
+# maps one blob this process created, at an address the kernel chooses,
+# cached as the device's map_info says. Both require the GPU
 # capability. The kernel's 2D scanout is not a command a process may send.
 # When a process exits, what it created on the device is destroyed.
 
@@ -17,12 +19,16 @@ import ritzlib.span { Span, span_from_ptr }
 import syscall.errno { Errno }
 import syscall.runtime.devmap { map_device_window, unmap_device_window }
 import syscall.runtime.gpu_ids {
-    GpuDevice, gpu_ids_admit, gpu_ids_blob_pages, gpu_ids_finish, gpu_ids_teardown,
+    GpuDevice, blob_cache_mode, gpu_ids_admit, gpu_ids_blob_pages, gpu_ids_finish, gpu_ids_place,
+    gpu_ids_teardown,
 }
 import drivers.virtio.gpu {
-    GPU_CMD_BYTES, GPU_RESP_BYTES, virtio_gpu_host_claim, virtio_gpu_submit,
+    GPU_CMD_BYTES, GPU_RESP_BYTES, GpuHostWindow, virtio_gpu_host_claim,
+    virtio_gpu_submit,
 }
-import virtio_abi.gpu_user { BlobMap, GpuReply, GpuUserCmd, gpu_command_freeze }
+import virtio_abi.gpu_user {
+    BlobMap, GpuReply, GpuUserCmd, gpu_command_freeze, gpu_command_place,
+}
 
 const MAP_OUT_BYTES: u64 = 16
 const U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
@@ -56,6 +62,14 @@ pub fn sys_gpu_submit_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let parsed: GpuUserCmd = match gpu_ids_admit(pid, body)
         Ok(c) => c
         Err(e) => return e as i64
+    match parsed
+        MapBlob(id) =>
+            match place_map(pid, id, body)
+                Ok(_) => pass
+                Err(e) => return e as i64
+        _ => pass
+    # A map the device never answered keeps its place: the device may yet
+    # map it. Unmapping the blob, or the process's exit, gives it back.
     match virtio_gpu_submit(body, resp)
         Ok(reply) =>
             match gpu_ids_finish(pid, parsed, reply)
@@ -78,19 +92,35 @@ pub fn sys_gpu_map_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if uptr_check_write(rdi as *u8, MAP_OUT_BYTES) != 0
         return Errno.Fault as i64
     let id: u32 = rsi as u32
+    let window: GpuHostWindow = match host_window()
+        Ok(w) => w
+        Err(e) => return e as i64
+    match map_owned_blob(pid, id, window.phys, window.size)
+        Ok(mapped) =>
+            let out: *u8 = rdi as *u8
+            let va_out: *u64 = out as *u64
+            *va_out = mapped.va
+            let size_out: *u64 = (out + 8) as *u64
+            *size_out = mapped.size
+            0
+        Err(e) => e as i64
+
+# The device's host-visible window. NoDev when it has none, Inval when the
+# one it has cannot be mapped.
+fn host_window() -> Result<GpuHostWindow, Errno>
     match virtio_gpu_host_claim()
-        Absent => Errno.NoDev as i64
-        Bad => Errno.Inval as i64
-        Ready(window) =>
-            match map_owned_blob(pid, id, window.phys, window.size)
-                Ok(mapped) =>
-                    let out: *u8 = rdi as *u8
-                    let va_out: *u64 = out as *u64
-                    *va_out = mapped.va
-                    let size_out: *u64 = (out + 8) as *u64
-                    *size_out = mapped.size
-                    0
-                Err(e) => e as i64
+        Absent => Err(Errno.NoDev)
+        Bad => Err(Errno.Inval)
+        Ready(window) => Ok(window)
+
+# Place `pid`'s blob `id` in the host window and write that offset into
+# the frozen map command `body`.
+fn place_map(pid: u32, id: u32, body: [u8]) -> Result<(), Errno>
+    let window: GpuHostWindow = host_window()?
+    let offset: u64 = gpu_ids_place(pid, id, window.size)?
+    if not gpu_command_place(body, offset)
+        unreachable("admit returned MapBlob for a complete RESOURCE_MAP_BLOB")
+    Ok(())
 
 # The virtio-gpu device, through the driver's user slot.
 struct VirtioGpu
@@ -122,7 +152,7 @@ fn map_owned_blob(pid: u32, id: u32, phys: u64, window: u64) -> Result<MappedBlo
         Err(e) => return Err(e)
     if phys > U64_MAX - pages.phys_off
         return Err(Errno.Inval)
-    match map_device_window(phys + pages.phys_off, pages.bytes)
+    match map_device_window(phys + pages.phys_off, pages.bytes, blob_cache_mode(pages.cache))
         Ok(mapped) =>
             if mapped.va > U64_MAX - pages.slide
                 unmap_device_window(mapped)

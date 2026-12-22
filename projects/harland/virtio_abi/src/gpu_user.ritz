@@ -6,18 +6,25 @@
 # memory with no guest-physical runs: a run would name pages the device
 # then reads and writes. This module does not touch the device. The caller
 # owns the id table and records an id only after the device accepts it.
+# The table also places each mapped blob in the device's host window:
+# virtio-gpu leaves a RESOURCE_MAP_BLOB's offset to the driver.
 
-import ritzlib.endian { endian_read_u32_le, endian_read_u64_le, endian_write_u32_le }
+import ritzlib.endian {
+    endian_read_u32_le, endian_read_u64_le, endian_write_u32_le, endian_write_u64_le,
+}
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+
+import virtio_abi.gpu { MapCache }
 
 # The kernel scanout's resource ids (drivers/virtio/gpu.ritz).
 pub const GPU_KERNEL_RESOURCE: u32 = 1
 pub const GPU_KERNEL_RESOURCE_NEXT: u32 = 2
 
-# RESOURCE_MAP_BLOB. The device writes the blob's offset at byte 32.
+# RESOURCE_MAP_BLOB. The blob's offset in the host window is at byte 32.
 pub const GPU_CMD_MAP_BLOB: u32 = 0x0208
 pub const GPU_MAP_BLOB_BYTES: i64 = 40
+const MAP_OFFSET_AT: i64 = 32
 
 # A host window is at most this many bytes. A larger blob is refused.
 pub const GPU_HOST_CAP: u64 = 268435456
@@ -63,6 +70,10 @@ const RESOURCE_AT: i64 = 24
 const BLOB_MEM_HOST3D: u32 = 2
 const RESP_OK_LO: u32 = 0x1100
 const RESP_OK_HI: u32 = 0x1106
+const RESP_OK_MAP_INFO: u32 = 0x1106
+# struct virtio_gpu_resp_map_info: the header, then map_info.
+const MAP_INFO_AT: i64 = 24
+const MAP_INFO_END: i64 = 28
 
 # How many context and resource ids the table holds, both kinds together.
 pub const GPU_ID_SLOTS: i64 = 64
@@ -80,6 +91,8 @@ pub enum GpuUserError
     Busy                        # an id some process already created
     Full                        # the id table has no free slot
     Range                       # a blob length the window cannot hold
+    Unplaced                    # a map the table placed no offset for
+    NoCache                     # a map the device answered with no cache mode
 
 # One allowed command. A create names the id the device will own.
 pub enum GpuUserCmd
@@ -137,29 +150,81 @@ impl GpuTeardown
         Some(out)
 
 # A host blob this process created and mapped. `offset` is into the
-# device's host window. `bytes` is the size the process declared.
+# device's host window. `bytes` is the size the process declared. `cache`
+# is how the device said to map it.
 pub struct GpuBlob
     bytes: u64
     offset: u64
+    cache: MapCache
+
+impl GpuBlob
+    # The pages that cover this blob inside a host window of `window`
+    # bytes. None when the blob is empty, or does not fit in the window, or
+    # its pages would extend past the window. The mapped length is the
+    # blob's pages, not the whole window.
+    pub fn pages_in(self: @GpuBlob, window: u64) -> Option<BlobMap>
+        let offset: u64 = self.offset
+        let size: u64 = self.bytes
+        if size == 0 or offset > window
+            return None
+        if size > window - offset
+            return None
+        let start: u64 = offset & ~(PAGE_BYTES - 1)
+        let end: u64 = offset + size
+        # Rounding the last byte up to a page must not wrap.
+        if end > U64_MAX - (PAGE_BYTES - 1)
+            return None
+        let end_page: u64 = (end + (PAGE_BYTES - 1)) & ~(PAGE_BYTES - 1)
+        if end_page < end or end_page > window
+            return None
+        Some(BlobMap {
+            phys_off: start,
+            bytes: end_page - start,
+            slide: offset - start,
+            size: size,
+            cache: self.cache,
+        })
 
 # The pages of one blob: `phys_off` bytes into the host window, `bytes`
 # long, both page-aligned. `slide` is how far the blob's first byte sits
-# into the first page. `size` is the blob's own length.
+# into the first page. `size` is the blob's own length. `cache` is the
+# blob's.
 pub struct BlobMap
     phys_off: u64
     bytes: u64
     slide: u64
     size: u64
+    cache: MapCache
+
+# Where a resource stands in the host window: the offset of the pages it
+# holds, and once the device has mapped them, how. A placed blob holds its
+# pages from the moment its map is posted: the device may map it then.
+enum BlobState
+    Unmapped
+    Placed(u64)
+    Mapped
+        offset: u64
+        cache: MapCache
 
 # One context or resource id. `live` is the only field a zeroed slot reads.
 struct GpuSlot
     live: bool
-    mapped: bool
+    state: BlobState
     kind: u8
     pid: u32
     id: u32
     bytes: u64
-    offset: u64
+
+impl GpuSlot
+    # The first byte of the host-window pages this slot's blob holds. None
+    # for a context, a dead slot, or an unplaced blob.
+    fn held_at(self: @GpuSlot) -> Option<u64>
+        if not self.live or self.kind != KIND_RESOURCE
+            return None
+        match self.state
+            Unmapped => None
+            Placed(offset) => Some(offset)
+            Mapped(at, _) => Some(at)
 
 # The ids processes have created. The caller owns it; a zeroed one is empty.
 pub struct GpuIdTable
@@ -170,7 +235,7 @@ impl GpuIdTable
     pub fn new() -> GpuIdTable
         GpuIdTable {
             slots: [GpuSlot {
-                live: false, mapped: false, kind: 0, pid: 0, id: 0, bytes: 0, offset: 0,
+                live: false, state: BlobState.Unmapped, kind: 0, pid: 0, id: 0, bytes: 0,
             }; GPU_ID_SLOTS],
         }
 
@@ -209,11 +274,14 @@ impl GpuIdTable
             return self.resource_cmd(pid, bytes, UNMAP_BYTES, false)
         Err(GpuUserError.Unknown)
 
-    # Record `cmd` for `pid` after the device accepted it. `offset` is the
-    # blob offset the device wrote, and it is required for MapBlob. Full
-    # when a create finds no slot. NotOwner when the id is gone. Short
-    # when a map has no offset. Busy when the id was created already.
-    pub fn note(self: @&GpuIdTable, pid: u32, cmd: GpuUserCmd, offset: Option<u64>) -> Result<(), GpuUserError>
+    # Record `cmd` for `pid` after the device accepted it. `cache` is the
+    # cache mode the device answered a map with. Full when a create finds
+    # no slot. NotOwner when the id is gone. Busy when the id was created
+    # already. Unplaced when a map was not placed. NoCache when a map has
+    # no cache mode: the blob is not mapped, and keeps its place until it
+    # is unmapped.
+    pub fn note(self: @&GpuIdTable, pid: u32, cmd: GpuUserCmd,
+                cache: Option<MapCache>) -> Result<(), GpuUserError>
         match cmd
             CapsetInfo => Ok(())
             Capset => Ok(())
@@ -224,27 +292,83 @@ impl GpuIdTable
             CtxCreate(id) => self.put(pid, KIND_CONTEXT, id, 0)
             CtxDestroy(id) => self.clear_kind(KIND_CONTEXT, id, pid)
             CreateBlob { resource, bytes } => self.put(pid, KIND_RESOURCE, resource, bytes)
-            MapBlob(id) => self.mark_mapped(pid, id, offset)
+            MapBlob(id) => self.mark_mapped(pid, id, cache)
             UnmapBlob(id) => self.mark_unmapped(pid, id)
 
     # The mapped blob `id` of `pid`. None when this process has no such
     # mapped resource.
     pub fn blob(self: @GpuIdTable, pid: u32, id: u32) -> Option<GpuBlob>
+        let at: i64 = match self.find(KIND_RESOURCE, id)
+            Some(i) => i
+            None => return None
+        let slot: GpuSlot = self.slots[at]
+        if slot.pid != pid
+            return None
+        match slot.state
+            Mapped { offset, cache } =>
+                Some(GpuBlob { bytes: slot.bytes, offset: offset, cache: cache })
+            Unmapped => None
+            Placed(_) => None
+
+    # Hold pages of a `window`-byte host window for `pid`'s blob `id`, at
+    # the lowest page-aligned offset no other blob holds, and return that
+    # offset for its RESOURCE_MAP_BLOB. Reserved for a kernel id or 0.
+    # NotOwner when the blob is not this process's. Busy when it is placed
+    # or mapped already. Range when the window has no room for it.
+    pub fn place(self: @&GpuIdTable, pid: u32, id: u32, window: u64) -> Result<u64, GpuUserError>
+        self.owns(KIND_RESOURCE, id, pid)?
+        let at: i64 = match self.find(KIND_RESOURCE, id)
+            Some(i) => i
+            None => return Err(GpuUserError.NotOwner)
+        if self.slots[at].held_at().is_some()
+            return Err(GpuUserError.Busy)
+        let offset: u64 = match self.first_fit(page_round(self.slots[at].bytes), window)
+            Some(found) => found
+            None => return Err(GpuUserError.Range)
+        self.slots[at].state = BlobState.Placed(offset)
+        Ok(offset)
+
+    # Give back the place of `pid`'s blob `id` when the device did not map
+    # it. A mapped or unplaced blob, or another process's, is left alone.
+    pub fn unplace(self: @&GpuIdTable, pid: u32, id: u32)
         match self.find(KIND_RESOURCE, id)
             Some(at) =>
-                let slot: GpuSlot = self.slots[at]
-                if slot.pid == pid and slot.mapped
-                    Some(GpuBlob { bytes: slot.bytes, offset: slot.offset })
-                else
-                    None
-            None => None
+                if self.slots[at].pid != pid
+                    return
+                match self.slots[at].state
+                    Placed(_) => self.slots[at].state = BlobState.Unmapped
+                    Unmapped => pass
+                    Mapped(_, _) => pass
+            None => pass
+
+    # The lowest page-aligned offset where `len` bytes fit in `window`
+    # without touching a placed or mapped blob. Each blob moves the
+    # candidate past itself, so the scan repeats until nothing moves it.
+    fn first_fit(self: @GpuIdTable, len: u64, window: u64) -> Option<u64>
+        var at: u64 = 0
+        var moved: bool = true
+        while moved
+            moved = false
+            if len > window or at > window - len
+                return None
+            for i in 0..GPU_ID_SLOTS
+                let slot: GpuSlot = self.slots[i]
+                match slot.held_at()
+                    Some(start) =>
+                        let end: u64 = start + page_round(slot.bytes)
+                        if start < at + len and at < end
+                            at = end
+                            moved = true
+                    None => pass
+        Some(at)
 
     # The next command that destroys one of `pid`'s objects on the device,
     # dropped from the table as it is returned. The contexts go first, so a
     # Venus context's ring thread on the host, which reads a blob, has
-    # stopped before any blob goes. Then mapped blobs are unmapped, then
-    # every blob is unreferenced. None when `pid` has nothing left. A process's GPU
-    # objects die with it: call this until None when it exits.
+    # stopped before any blob goes. Then placed and mapped blobs are
+    # unmapped, then every blob is unreferenced. None when `pid` has
+    # nothing left. A process's GPU objects die with it: call this until
+    # None when it exits.
     pub fn take(self: @&GpuIdTable, pid: u32) -> Option<GpuTeardown>
         match self.first_of(pid, KIND_CONTEXT, false)
             Some(at) =>
@@ -253,7 +377,7 @@ impl GpuIdTable
             None => pass
         match self.first_of(pid, KIND_RESOURCE, true)
             Some(at) =>
-                self.slots[at].mapped = false
+                self.slots[at].state = BlobState.Unmapped
                 return Some(GpuTeardown.UnmapBlob(self.slots[at].id))
             None => pass
         match self.first_of(pid, KIND_RESOURCE, false)
@@ -262,13 +386,13 @@ impl GpuIdTable
                 Some(GpuTeardown.Unref(self.slots[at].id))
             None => None
 
-    # The first live `kind` slot of `pid`; a mapped one only when
-    # `mapped_only`.
+    # The first live `kind` slot of `pid`; one holding window pages only
+    # when `mapped_only`.
     fn first_of(self: @GpuIdTable, pid: u32, kind: u8, mapped_only: bool) -> Option<i64>
         var i: i64 = 0
         while i < GPU_ID_SLOTS
             let slot: GpuSlot = self.slots[i]
-            let wanted: bool = slot.mapped or not mapped_only
+            let wanted: bool = slot.held_at().is_some() or not mapped_only
             if slot.live and slot.pid == pid and slot.kind == kind and wanted
                 return Some(i)
             i += 1
@@ -365,12 +489,11 @@ impl GpuIdTable
             None => Err(GpuUserError.Full)
             Some(at) =>
                 self.slots[at].live = true
-                self.slots[at].mapped = false
+                self.slots[at].state = BlobState.Unmapped
                 self.slots[at].kind = kind
                 self.slots[at].pid = pid
                 self.slots[at].id = id
                 self.slots[at].bytes = bytes
-                self.slots[at].offset = 0
                 Ok(())
 
     fn clear_kind(self: @&GpuIdTable, kind: u8, id: u32, pid: u32) -> Result<(), GpuUserError>
@@ -379,22 +502,26 @@ impl GpuIdTable
                 if self.slots[at].pid != pid
                     return Err(GpuUserError.NotOwner)
                 self.slots[at].live = false
-                self.slots[at].mapped = false
+                self.slots[at].state = BlobState.Unmapped
                 Ok(())
             None => Err(GpuUserError.NotOwner)
 
-    fn mark_mapped(self: @&GpuIdTable, pid: u32, id: u32, offset: Option<u64>) -> Result<(), GpuUserError>
+    fn mark_mapped(self: @&GpuIdTable, pid: u32, id: u32,
+                   cache: Option<MapCache>) -> Result<(), GpuUserError>
         let at: i64 = match self.find(KIND_RESOURCE, id)
             Some(i) => i
             None => return Err(GpuUserError.NotOwner)
         if self.slots[at].pid != pid
             return Err(GpuUserError.NotOwner)
-        match offset
-            Some(off) =>
-                self.slots[at].mapped = true
-                self.slots[at].offset = off
+        let offset: u64 = match self.slots[at].state
+            Placed(placed) => placed
+            Unmapped => return Err(GpuUserError.Unplaced)
+            Mapped(_, _) => return Err(GpuUserError.Busy)
+        match cache
+            Some(mode) =>
+                self.slots[at].state = BlobState.Mapped { offset: offset, cache: mode }
                 Ok(())
-            None => Err(GpuUserError.Short)
+            None => Err(GpuUserError.NoCache)
 
     fn mark_unmapped(self: @&GpuIdTable, pid: u32, id: u32) -> Result<(), GpuUserError>
         let at: i64 = match self.find(KIND_RESOURCE, id)
@@ -402,7 +529,7 @@ impl GpuIdTable
             None => return Err(GpuUserError.NotOwner)
         if self.slots[at].pid != pid
             return Err(GpuUserError.NotOwner)
-        self.slots[at].mapped = false
+        self.slots[at].state = BlobState.Unmapped
         Ok(())
 
     fn find(self: @GpuIdTable, kind: u8, id: u32) -> Option<i64>
@@ -421,17 +548,18 @@ impl GpuIdTable
             i += 1
         None
 
-# What the device answered, read from the driver's slot. `offset` is set
-# only for RESOURCE_MAP_BLOB, from byte 32 of that command. The caller's
-# command buffer is not written.
+# What the device answered, read from the driver's slot. `cache` is set
+# only for an OK_MAP_INFO answer to RESOURCE_MAP_BLOB whose map_info is a
+# cache mode. The caller's command buffer is not written.
 pub struct GpuReply
     code: u32
-    offset: Option<u64>
+    cache: Option<MapCache>
 
 # Copy `cmd` into `dst` and return that copy. A RESOURCE_MAP_BLOB offset
-# is cleared: the device writes it, and the caller does not choose which
-# host pages the blob occupies. None when `cmd` is empty or longer than
-# `dst`. Admit and post this copy, not the caller's buffer.
+# is cleared: the caller does not choose which host pages the blob
+# occupies (gpu_command_place writes the table's). None when `cmd` is
+# empty or longer than `dst`. Admit and post this copy, not the caller's
+# buffer.
 pub fn gpu_command_freeze(dst: [u8], cmd: [u8]) -> Option<[u8]>
     if cmd.len() < 1 or cmd.len() > dst.len()
         return None
@@ -440,50 +568,41 @@ pub fn gpu_command_freeze(dst: [u8], cmd: [u8]) -> Option<[u8]>
         return None
     if out.len() >= GPU_MAP_BLOB_BYTES
         if endian_read_u32_le(out, 0) == GPU_CMD_MAP_BLOB
-            let offset: [u8] = out.slice(32, 40)
+            let offset: [u8] = out.slice(MAP_OFFSET_AT, GPU_MAP_BLOB_BYTES)
             offset.zero()
     Some(out)
 
-# The response code at byte 0, and the map offset when `cmd` is
-# RESOURCE_MAP_BLOB. A response shorter than 4 bytes has code 0. A command
-# that is not a complete map has no offset.
+# Write `offset`, the blob's place in the host window, into a frozen
+# RESOURCE_MAP_BLOB. False, writing nothing, when `cmd` is not a complete
+# map.
+pub fn gpu_command_place(cmd: [u8], offset: u64) -> bool
+    if not is_map(cmd)
+        return false
+    endian_write_u64_le(cmd, MAP_OFFSET_AT, offset)
+    true
+
+# The response code at byte 0, and the cache mode when `cmd` is
+# RESOURCE_MAP_BLOB and the response is OK_MAP_INFO. A response shorter
+# than 4 bytes has code 0. A map_info that is not a mode is None.
 pub fn gpu_reply_read(cmd: [u8], response: [u8]) -> GpuReply
     var code: u32 = 0
     if response.len() >= 4
         code = endian_read_u32_le(response, 0)
-    var offset: Option<u64> = None
-    if cmd.len() >= GPU_MAP_BLOB_BYTES
-        if endian_read_u32_le(cmd, 0) == GPU_CMD_MAP_BLOB
-            offset = Some(endian_read_u64_le(cmd, 32))
-    GpuReply { code: code, offset: offset }
+    var cache: Option<MapCache> = None
+    if code == RESP_OK_MAP_INFO and is_map(cmd) and response.len() >= MAP_INFO_END
+        cache = MapCache.from(endian_read_u32_le(response, MAP_INFO_AT))
+    GpuReply { code: code, cache: cache }
+
+fn is_map(cmd: [u8]) -> bool
+    cmd.len() >= GPU_MAP_BLOB_BYTES and endian_read_u32_le(cmd, 0) == GPU_CMD_MAP_BLOB
 
 # True when `code` is a virtio-gpu success response (0x1100 through 0x1106).
 pub fn gpu_reply_ok(code: u32) -> bool
     code >= RESP_OK_LO and code <= RESP_OK_HI
 
-# The pages that cover the blob at `offset` of length `size` inside a host
-# window of `window` bytes. None when the blob is empty, or does not fit
-# in the window, or its pages would extend past the window. The mapped
-# length is the blob's pages, not the whole window.
-pub fn blob_window(offset: u64, size: u64, window: u64) -> Option<BlobMap>
-    if size == 0 or offset > window
-        return None
-    if size > window - offset
-        return None
-    let start: u64 = offset & ~(PAGE_BYTES - 1)
-    let end: u64 = offset + size
-    # Rounding the last byte up to a page must not wrap.
-    if end > U64_MAX - (PAGE_BYTES - 1)
-        return None
-    let end_page: u64 = (end + (PAGE_BYTES - 1)) & ~(PAGE_BYTES - 1)
-    if end_page < end or end_page > window
-        return None
-    Some(BlobMap {
-        phys_off: start,
-        bytes: end_page - start,
-        slide: offset - start,
-        size: size,
-    })
+# `bytes` rounded up to whole pages. `bytes` is at most GPU_HOST_CAP.
+fn page_round(bytes: u64) -> u64
+    (bytes + (PAGE_BYTES - 1)) & ~(PAGE_BYTES - 1)
 
 fn opcode_denied(op: u32) -> bool
     op == OP_DISPLAY_INFO or op == OP_CREATE_2D or op == OP_UNREF or op == OP_SET_SCANOUT or

@@ -119,6 +119,12 @@ capability the kernel denies is the failure. Samples the host's GPU cannot
 run fail on their own and are counted, not judged. Prints `VULKAN
 TERMINAL`, `VULKAN SWEEP` and `PASS`.
 
+`--vulkan-memprobe` runs `vulkan-samples memprobe` at the prompt on the
+same machine instead. It prints every `VKMEM` line the probe showed and
+passes only on `VKMEM PASS`: every host-visible memory type read back
+every word the device wrote. Prints `VKMEM TERMINAL`, the `VKMEM` lines
+and `PASS`.
+
 `--panda SHM` runs the panda-window scenario instead, on a machine whose
 ivshmem window is the host file SHM: a fake renderer here answers each
 request /bin/panda publishes with a solid PANDA_RGB frame, acked the way
@@ -809,6 +815,16 @@ VULKAN_FAILED_RE = re.compile(r"^sample \S+ fail ")
 VULKAN_REFUSED = ("sample sweep fail", "no GPU capability", "Operation not permitted")
 # How long the whole catalog may take on KVM.
 VULKAN_SWEEP_TIMEOUT_S = 600.0
+# The --vulkan-memprobe scenario: `vulkan-samples memprobe` from the
+# terminal prints `VKMEM DEVICE NAME`, one `VKMEM TYPE ...` line per
+# host-visible memory type, then `VKMEM PASS ...`, or a `VKMEM FAIL ...`
+# line that ends it.
+VKMEM_COMMAND = "vulkan-samples memprobe"
+VKMEM_PREFIX = "VKMEM "
+VKMEM_PASS = "VKMEM PASS"
+VKMEM_FAIL = "VKMEM FAIL"
+# How long the probe of every type may take on KVM.
+VKMEM_TIMEOUT_S = 120.0
 # The qcodes a typed command line needs beyond a-z and 0-9.
 QCODES = {
     " ": "spc", "/": "slash", "-": "minus", ".": "dot",
@@ -2281,6 +2297,18 @@ def sweep_verdict(seen: list[str]) -> tuple[bool, str] | None:
     return (True, f"{device}: {tally}")
 
 
+def memprobe_verdict(seen: list[str]) -> bool | None:
+    """How `vulkan-samples memprobe` ended, judged on its `VKMEM` lines:
+    True on `VKMEM PASS`, False on a `VKMEM FAIL` line, None while it
+    runs."""
+    for line in seen:
+        if line.startswith(VKMEM_PASS):
+            return True
+        if line.startswith(VKMEM_FAIL):
+            return False
+    return None
+
+
 def read_serial(path: str | Path) -> str:
     """The boot's serial log so far; empty before QEMU creates it."""
     try:
@@ -3713,6 +3741,7 @@ def watch(args: argparse.Namespace) -> int:
     probe_at = 0.0
     ping_name, ping_want = args.ping if args.ping is not None else ("", "")
     vulkan_seen: list[str] = []
+    vkmem_seen: list[str] = []
     lease_by = 0.0
     if args.ssh is not None:
         port, user = args.ssh
@@ -4002,6 +4031,11 @@ def watch(args: argparse.Namespace) -> int:
                     if args.vulkan_sweep:
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
                         phase, after_desktop = "desktop", "vulkan-terminal"
+                        time.sleep(0.1)
+                        continue
+                    if args.vulkan_memprobe:
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
+                        phase, after_desktop = "desktop", "vkmem-terminal"
                         time.sleep(0.1)
                         continue
                     if args.steven:
@@ -5590,6 +5624,41 @@ def watch(args: argparse.Namespace) -> int:
                     break
                 time.sleep(0.5)
                 continue
+            if phase == "vkmem-terminal":
+                if terminal_ready(lines):
+                    save(shots, "vkmem-terminal", shot, text)
+                    print("VKMEM TERMINAL")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(VKMEM_COMMAND)))
+                    phase_at = time.monotonic()
+                    phase = "vkmem-probe"
+                time.sleep(0.1)
+                continue
+            if phase == "vkmem-probe":
+                vkmem_seen.extend(line.strip() for line in lines
+                                  if line.strip().startswith(VKMEM_PREFIX)
+                                  and line.strip() not in vkmem_seen)
+                verdict = memprobe_verdict(vkmem_seen)
+                if verdict is not None:
+                    save(shots, "vkmem-probe", shot, text)
+                    for line in vkmem_seen:
+                        print(line)
+                    if not verdict:
+                        why = f"`{VKMEM_COMMAND}` in the Prism terminal: {vkmem_seen[-1]}"
+                        break
+                    print("PASS")
+                    rc = 0
+                    why = "pass"
+                    break
+                if time.monotonic() - phase_at >= VKMEM_TIMEOUT_S:
+                    save(shots, "vkmem-probe", shot, text)
+                    for line in vkmem_seen:
+                        print(line)
+                    shown = " | ".join(line for line in lines[-4:] if line.strip())
+                    why = (f"`{VKMEM_COMMAND}` did not finish within {VKMEM_TIMEOUT_S:.0f} s; "
+                           f"the screen ends {shown}")
+                    break
+                time.sleep(0.5)
+                continue
             if phase == "steven-terminal":
                 if terminal_ready(lines):
                     save(shots, "steven-terminal", shot, text)
@@ -6161,6 +6230,13 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="the GPU scenario: `vulkan-samples sweep` in the terminal, on a "
              "Venus virtio-gpu, must pass every sample",
+    )
+    w.add_argument(
+        "--vulkan-memprobe",
+        action="store_true",
+        help="the GPU memory scenario: `vulkan-samples memprobe` in the "
+             "terminal, on a Venus virtio-gpu, must read back every word the "
+             "device wrote in every host-visible memory type",
     )
     w.add_argument(
         "--steven",

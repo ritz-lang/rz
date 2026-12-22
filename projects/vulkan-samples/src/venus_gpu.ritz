@@ -23,11 +23,11 @@ import ritzlib.time { sleep_ms }
 
 import prism.api.gpu_access { request_gpu_from_terminal }
 import venus.wire { Cs }
-import virtio_abi.gpu { CtrlHeader, GpuResponse, MemEntries, MemEntry, header_code }
+import virtio_abi.gpu { CtrlHeader, GpuResponse, MapCache, MemEntries, MemEntry, header_code }
 import virtio_abi.gpu3d {
     CapsetInfo, Gpu3dCall, Gpu3dReply, Gpu3dRequest,
     VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE, VIRTIO_GPU_BLOB_MEM_HOST3D, VIRTIO_GPU_CAPSET_VENUS,
-    read_capset_info,
+    read_capset_info, read_map_cache, read_map_info,
 }
 
 import catalog { find_sample }
@@ -50,7 +50,8 @@ import venus_ring {
     RING_BYTES, RING_RESOURCE, ReplyWindow, write_set_reply,
 }
 import venus_draw {
-    FRAME_BYTES, FRAME_SIDE, MemNeed, PoolKind, SetBinding,
+    FRAME_BYTES, FRAME_SIDE, MemNeed, MemoryTypes, PoolKind, SetBinding,
+    memory_types_from_reply, stage_destroy_buffer, stage_fill_buffer, stage_free_memory,
     buffer_memory_id, copied_pixels, desc_buf_id, desc_mem_id, desc_pool_id,
     desc_sampler_id, desc_set_id, desc_set_layout_id, fragment_module_id,
     image_memory_id, memory_type_from_reply, queue_reply_ok, requirements_from_reply,
@@ -478,15 +479,21 @@ fn create_context(header: CtrlHeader) -> Result<(), RunError>
     exec(header, request)
 
 fn create_blob(header: CtrlHeader) -> Result<(), RunError>
+    create_host_blob(header, RING_RESOURCE, 0, RING_BYTES as u64)
+
+# A mappable HOST3D blob `resource` of `bytes`. A `blob_id` of 0 is host
+# shared memory; any other names the VkDeviceMemory the host exports.
+fn create_host_blob(header: CtrlHeader, resource: u32, blob_id: u64,
+                    bytes: u64) -> Result<(), RunError>
     let entries: MemEntries = match MemEntries.write(span_empty<u8>(), span_empty<MemEntry>())
         Some(found) => found
         None => return Err(rejected("virtio blob entries did not encode"))
     let request: Gpu3dRequest = Gpu3dRequest.ResourceCreateBlob {
-        resource: RING_RESOURCE,
+        resource: resource,
         mem: VIRTIO_GPU_BLOB_MEM_HOST3D,
         flags: VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE,
-        blob_id: 0,
-        size: RING_BYTES as u64,
+        blob_id: blob_id,
+        size: bytes,
         entries: entries,
     }
     exec(header, request)
@@ -495,16 +502,35 @@ fn attach(header: CtrlHeader) -> Result<(), RunError>
     exec(header, Gpu3dRequest.CtxAttachResource(RING_RESOURCE))
 
 fn map_blob(header: CtrlHeader) -> Result<(), RunError>
+    let _ring_cache: MapCache = map_blob_cache(header, RING_RESOURCE)?
+    Ok(())
+
+# RESOURCE_MAP_BLOB of `resource`: the cache mode the host answers with.
+fn map_blob_cache(header: CtrlHeader, resource: u32) -> Result<MapCache, RunError>
     var cmd: [512]u8 = [0; 512]
     var resp: [128]u8 = [0; 128]
-    let call: Gpu3dCall = Gpu3dCall.new(header, Gpu3dRequest.ResourceMapBlob(RING_RESOURCE))
+    let call: Gpu3dCall = Gpu3dCall.new(header, Gpu3dRequest.ResourceMapBlob(resource))
     let encoded: [u8] = match call.encode(@cmd)
         Some(bytes) => bytes
         None => return Err(rejected("virtio command does not fit"))
     match gpu_submit(encoded, @resp)
         Ok(_) => pass
         Err(err) => return Err(fail_errno("virtio submit", err))
-    reply_ok(@resp)
+    map_cache_from_reply(@resp)
+
+# The cache mode in a RESOURCE_MAP_BLOB response. Err names the device's
+# code when the response is not OK_MAP_INFO, and says so when its map_info
+# is not a mode.
+pub fn map_cache_from_reply(resp: [u8]) -> Result<MapCache, RunError>
+    match read_map_cache(resp)
+        Some(cache) => return Ok(cache)
+        None => pass
+    match read_map_info(resp)
+        Some(_) => Err(rejected("virtio map blob names no cache mode"))
+        None =>
+            match header_code(resp)
+                Some(code) => Err(fail_code("virtio map blob", code))
+                None => Err(rejected("virtio map blob reply was short"))
 
 fn write_present(cs: @&Cs, present: bool)
     if present
@@ -1138,6 +1164,10 @@ fn transact(base: u64, seq: u32, bytes: [u8]) -> Result<u32, RunError>
     zero_extra(base)
     let tail: u32 = atomic_load((base + TAIL_AT) as *u32)
     let next: u32 = write_ring(base, tail, bytes)
+    # The command may make the device read what this process wrote to a
+    # write-combined blob. Those stores wait in the CPU's write-combining
+    # buffers until a fence drains them, and the tail store is not one.
+    fence()
     atomic_store((base + TAIL_AT) as *u32, next)
     var next_seq: u32 = seq
     if status == 0 or (status & STATUS_IDLE) != 0
@@ -3924,3 +3954,108 @@ impl Device for VenusGpu
 
     fn device_name(self: @&VenusGpu) -> StrView
         self.name.as_view()
+
+# VK_BUFFER_USAGE_TRANSFER_DST_BIT: the buffer a fill writes.
+const USAGE_FILL_TARGET: u32 = 0x2
+
+# A blob of Venus device memory the host exported and this process maps.
+# `bytes` views that mapping, which outlives release_blob: no access to it
+# is valid after the release.
+pub struct HostBlob
+    resource: u32
+    cache: MapCache             # as the host chose it
+    bytes: Span<u8>
+
+# Device memory a guest maps: `vulkan-samples memprobe`.
+impl VenusGpu
+    # Every memory type the device reports.
+    pub fn memory_types(self: @&VenusGpu) -> Result<MemoryTypes, RunError>
+        var cmd: [256]u8 = [0; 256]
+        let query: i64 = stage_memory_query(@cmd)
+        self.submit_staged(@cmd, query, "venus memory properties", false)?
+        match memory_types_from_reply(extra(self.ring_va))
+            Some(types) => Ok(types)
+            None => Err(fail_reply("venus memory properties", extra(self.ring_va)))
+
+    # A buffer `id` of `bytes` a fill can write, and the memory it needs.
+    pub fn fill_target(self: @&VenusGpu, id: u64, bytes: u64) -> Result<MemNeed, RunError>
+        var cmd: [256]u8 = [0; 256]
+        let made: i64 = stage_buffer_id(@cmd, id, bytes, USAGE_FILL_TARGET)
+        self.submit_staged(@cmd, made, "venus create buffer", true)?
+        let asked: i64 = stage_requirements_id(@cmd, false, id)
+        self.submit_staged(@cmd, asked, "venus buffer requirements", false)?
+        need_from(extra(self.ring_va), "venus buffer requirements are missing")
+
+    # Device memory `id` of `bytes` from type `index`. The renderer exports
+    # a host-visible type itself, so the allocation carries no export chain.
+    pub fn allocate_memory(self: @&VenusGpu, id: u64, bytes: u64,
+                           index: u32) -> Result<(), RunError>
+        var cmd: [256]u8 = [0; 256]
+        let n: i64 = stage_memory(@cmd, id, bytes, index)
+        self.submit_staged(@cmd, n, "venus allocate memory", true)
+
+    # Export memory `memory` as blob `resource` of `bytes`, attach it to this
+    # context and map it into this process. The host must already hold the
+    # memory: allocate_memory waits until the ring has consumed it.
+    pub fn export_blob(self: @&VenusGpu, resource: u32, memory: u64,
+                       bytes: u64) -> Result<HostBlob, RunError>
+        let header: CtrlHeader = ctx_header()
+        create_host_blob(header, resource, memory, bytes)?
+        exec(header, Gpu3dRequest.CtxAttachResource(resource))?
+        let cache: MapCache = map_blob_cache(header, resource)?
+        let mapped: GpuHostMap = match gpu_map(resource)
+            Ok(got) => got
+            Err(err) => return Err(fail_errno("gpu map", err))
+        if mapped.size < bytes
+            return Err(rejected("virtio gpu blob is shorter than its memory"))
+        let view: Span<u8> = span_from_ptr<u8>(mapped.va as *u8, bytes as i64)
+        Ok(HostBlob { resource: resource, cache: cache, bytes: view })
+
+    # Unmap `blob` on the host and detach it from this context. The kernel
+    # unrefs the resource when this process ends: a process may not send
+    # RESOURCE_UNREF.
+    pub fn release_blob(self: @&VenusGpu, blob: HostBlob) -> Result<(), RunError>
+        let header: CtrlHeader = ctx_header()
+        exec(header, Gpu3dRequest.ResourceUnmapBlob(blob.resource))?
+        exec(header, Gpu3dRequest.CtxDetachResource(blob.resource))
+
+    # Bind `buffer` to `memory`, fill its `bytes` with `word` on the queue,
+    # and wait for the fence. The fill is visible to host reads when this
+    # returns. The command pool and the fence are released after the wait.
+    pub fn fill_buffer(self: @&VenusGpu, buffer: u64, memory: u64, bytes: u64,
+                       word: u32) -> Result<(), RunError>
+        var cmd: [512]u8 = [0; 512]
+        let bound: i64 = stage_bind_id(@cmd, false, buffer, memory)
+        self.submit_staged(@cmd, bound, "venus bind buffer", true)?
+        let pool: i64 = stage_pool(@cmd, self.queue_family)
+        self.submit_staged(@cmd, pool, "venus command pool", true)?
+        let allocated: i64 = stage_alloc_cb(@cmd)
+        self.submit_staged(@cmd, allocated, "venus command buffer", true)?
+        let begun: i64 = stage_begin(@cmd)
+        self.submit_staged(@cmd, begun, "venus begin", true)?
+        let filled: i64 = stage_fill_buffer(@cmd, buffer, bytes, word)
+        self.submit_staged(@cmd, filled, "venus fill buffer", false)?
+        let ended: i64 = stage_end(@cmd)
+        self.submit_staged(@cmd, ended, "venus end", true)?
+        let fenced: i64 = stage_fence(@cmd)
+        self.submit_staged(@cmd, fenced, "venus fence", true)?
+        let submitted: i64 = stage_submit(@cmd)
+        self.submit_staged(@cmd, submitted, "venus submit", true)?
+        let waited: i64 = stage_wait(@cmd)
+        self.submit_staged(@cmd, waited, "venus wait", true)?
+        let dead_fence: i64 = stage_destroy_fence(@cmd)
+        self.submit_staged(@cmd, dead_fence, "venus destroy fence", false)?
+        let dead_pool: i64 = stage_destroy_pool(@cmd)
+        self.submit_staged(@cmd, dead_pool, "venus destroy pool", false)
+
+    # Destroy buffer `id`.
+    pub fn destroy_buffer(self: @&VenusGpu, id: u64) -> Result<(), RunError>
+        var cmd: [128]u8 = [0; 128]
+        let n: i64 = stage_destroy_buffer(@cmd, id)
+        self.submit_staged(@cmd, n, "venus destroy buffer", false)
+
+    # Free memory `id`.
+    pub fn free_memory(self: @&VenusGpu, id: u64) -> Result<(), RunError>
+        var cmd: [128]u8 = [0; 128]
+        let n: i64 = stage_free_memory(@cmd, id)
+        self.submit_staged(@cmd, n, "venus free memory", false)

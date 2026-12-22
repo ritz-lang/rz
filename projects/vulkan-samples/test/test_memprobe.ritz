@@ -1,0 +1,226 @@
+# `vulkan-samples memprobe`: the commands it puts on the ring, the replies
+# it reads, the words it counts through a mapping and the lines it prints.
+
+import ritzlib.endian {
+    endian_read_u32_le, endian_read_u64_le, endian_write_u32_le, endian_write_u64_le,
+}
+import ritzlib.string { String, string_from }
+import ritzlib.strview { strview_from_bytes }
+import ritzlib.testlib { capture }
+
+import device { RunError }
+import memprobe {
+    FILL_WORD, PROBE_BYTES, SENTINEL, MappedWords, ProbeTally, TypeReport,
+    blob_bytes, failure_line, host_visible, run_memprobe, unbindable_line,
+}
+import venus_draw {
+    MemoryTypes, memory_types_from_reply, stage_destroy_buffer, stage_fill_buffer,
+    stage_free_memory,
+}
+import venus_gpu { map_cache_from_reply }
+import virtio_abi.gpu { MapCache }
+
+# A vkGetPhysicalDeviceMemoryProperties reply holding `flags`, one per type.
+fn properties_reply(out: [u8], flags: [u32])
+    endian_write_u32_le(out, 0, 8)
+    endian_write_u64_le(out, 4, 1)
+    endian_write_u32_le(out, 12, flags.len as u32)
+    endian_write_u64_le(out, 16, 32)
+    for i in 0..flags.len
+        endian_write_u32_le(out, 24 + i * 8, flags[i])
+        endian_write_u32_le(out, 28 + i * 8, 0)
+
+[[test]]
+fn test_memory_types_from_reply_reads_every_type() -> i32
+    var reply: [512]u8 = [0; 512]
+    properties_reply(@reply, [0x1, 0x7, 0x6, 0xe])
+    match memory_types_from_reply(@reply)
+        Some(types) =>
+            assert types.count() == 4
+            assert types.flags_of(0) == 0x1
+            assert types.flags_of(2) == 0x6
+            assert types.flags_of(3) == 0xe
+        None =>
+            assert false, "a memory-properties reply parses"
+    0
+
+[[test]]
+fn test_memory_types_from_reply_refuses_another_reply() -> i32
+    var reply: [512]u8 = [0; 512]
+    properties_reply(@reply, [0x1])
+    endian_write_u32_le(@reply, 0, 30)
+    assert memory_types_from_reply(@reply).is_none(), "a requirements reply"
+    var wide: [512]u8 = [0; 512]
+    properties_reply(@wide, [0x1])
+    endian_write_u32_le(@wide, 12, 33)
+    assert memory_types_from_reply(@wide).is_none(), "more types than Vulkan allows"
+    var cut: [512]u8 = [0; 512]
+    properties_reply(@cut, [0x1, 0x2])
+    let all: [u8] = @cut
+    assert memory_types_from_reply(all[0..36]).is_none(), "a reply cut before its last type"
+    assert memory_types_from_reply(all[0..40]).is_some(), "a reply that ends with its last type"
+    0
+
+[[test]]
+fn test_host_visible_reads_the_host_visible_bit() -> i32
+    assert host_visible(0x6), "HOST_VISIBLE | HOST_COHERENT"
+    assert host_visible(0xf), "every host bit with DEVICE_LOCAL"
+    assert not host_visible(0x1), "DEVICE_LOCAL alone"
+    assert not host_visible(0x0), "no flags"
+    0
+
+[[test]]
+fn test_stage_fill_buffer_fills_then_makes_the_fill_visible_to_the_host() -> i32
+    var buf: [256]u8 = [0; 256]
+    let n: i64 = stage_fill_buffer(@buf, 0x9201, 65536, 0x5a5aa5a5)
+    assert n == 128, "vkCmdFillBuffer and one memory barrier"
+    assert endian_read_u32_le(@buf, 0) == 118, "vkCmdFillBuffer"
+    assert endian_read_u64_le(@buf, 8) == 0x6d1, "the command buffer"
+    assert endian_read_u64_le(@buf, 16) == 0x9201, "the buffer"
+    assert endian_read_u64_le(@buf, 24) == 0, "from its first byte"
+    assert endian_read_u64_le(@buf, 32) == 65536, "over every byte"
+    assert endian_read_u32_le(@buf, 40) == 0x5a5aa5a5, "the word"
+    assert endian_read_u32_le(@buf, 44) == 126, "vkCmdPipelineBarrier"
+    assert endian_read_u32_le(@buf, 60) == 0x1000, "after the transfer"
+    assert endian_read_u32_le(@buf, 64) == 0x4000, "before the host"
+    assert endian_read_u32_le(@buf, 84) == 46, "VkMemoryBarrier"
+    assert endian_read_u32_le(@buf, 96) == 0x1000, "the transfer's writes"
+    assert endian_read_u32_le(@buf, 100) == 0x2000, "for host reads"
+    0
+
+[[test]]
+fn test_stage_free_memory_and_destroy_buffer_name_their_object() -> i32
+    var freed: [128]u8 = [0; 128]
+    let n: i64 = stage_free_memory(@freed, 0x9101)
+    assert n == 68, "set-reply plus vkFreeMemory"
+    assert endian_read_u32_le(@freed, 36) == 22, "vkFreeMemory"
+    assert endian_read_u64_le(@freed, 44) == 0x501, "the open device"
+    assert endian_read_u64_le(@freed, 52) == 0x9101, "the memory"
+    var gone: [128]u8 = [0; 128]
+    let m: i64 = stage_destroy_buffer(@gone, 0x9201)
+    assert m == 68, "set-reply plus vkDestroyBuffer"
+    assert endian_read_u32_le(@gone, 36) == 51, "vkDestroyBuffer"
+    assert endian_read_u64_le(@gone, 52) == 0x9201, "the buffer"
+    0
+
+[[test]]
+fn test_map_cache_from_reply_reads_the_cache_mode() -> i32
+    var resp: [32]u8 = [0; 32]
+    endian_write_u32_le(@resp, 0, 0x1106)
+    endian_write_u32_le(@resp, 24, 3)
+    match map_cache_from_reply(@resp)
+        Ok(cache) =>
+            assert cache == MapCache.WriteCombined, "VIRTIO_GPU_MAP_CACHE_WC"
+        Err(_) =>
+            assert false, "an OK_MAP_INFO reply"
+    endian_write_u32_le(@resp, 24, 0)
+    match map_cache_from_reply(@resp)
+        Ok(_) =>
+            assert false, "VIRTIO_GPU_MAP_CACHE_NONE is no mode"
+        Err(err) =>
+            let text: String = err.describe()
+            assert text.as_view().contains("no cache mode"), "why it is refused"
+    0
+
+[[test]]
+fn test_map_cache_from_reply_refuses_an_error_reply() -> i32
+    var resp: [32]u8 = [0; 32]
+    endian_write_u32_le(@resp, 0, 0x1200)
+    match map_cache_from_reply(@resp)
+        Ok(_) =>
+            assert false, "ERR_UNSPEC carries no map_info"
+        Err(err) =>
+            let text: String = err.describe()
+            assert text.as_view().contains("4608"), "the device's code"
+    0
+
+[[test]]
+fn test_blob_bytes_is_whole_pages_and_at_least_the_probe() -> i32
+    assert blob_bytes(PROBE_BYTES) == PROBE_BYTES
+    assert blob_bytes(4096) == PROBE_BYTES, "never less than the probe"
+    assert blob_bytes(PROBE_BYTES + 1) == PROBE_BYTES + 4096, "rounded up to a page"
+    0
+
+[[test]]
+fn test_mapped_words_count_what_was_written() -> i32
+    var backing: [64]u8 = [0; 64]
+    let words: MappedWords = MappedWords.over(@backing)
+    assert words.len() == 16
+    words.fill(SENTINEL)
+    assert words.matching(SENTINEL) == 16, "every word holds the sentinel"
+    assert words.matching(FILL_WORD) == 0, "none holds the fill"
+    endian_write_u32_le(@backing, 8, FILL_WORD)
+    endian_write_u32_le(@backing, 60, FILL_WORD)
+    assert words.matching(FILL_WORD) == 2, "the two words written behind its back"
+    0
+
+[[test]]
+fn test_mapped_words_ignore_a_trailing_partial_word() -> i32
+    var backing: [10]u8 = [0; 10]
+    let words: MappedWords = MappedWords.over(@backing)
+    assert words.len() == 2
+    words.fill(SENTINEL)
+    assert backing[8] == 0, "the partial word is not touched"
+    0
+
+[[test]]
+fn test_type_report_line_names_type_flags_map_info_and_words() -> i32
+    let report: TypeReport = TypeReport {
+        index: 2, flags: 0x6, cache: MapCache.WriteCombined, matched: 16000, words: 16384,
+    }
+    let line: String = report.line()
+    assert line.as_view().eq("VKMEM TYPE 2 flags=0x6 map_info=3 words=16000/16384")
+    assert not report.whole(), "384 stale words"
+    let full: TypeReport = TypeReport {
+        index: 1, flags: 0xe, cache: MapCache.Cached, matched: 16384, words: 16384,
+    }
+    assert full.whole(), "every word"
+    0
+
+[[test]]
+fn test_unbindable_line_says_why_the_type_was_not_probed() -> i32
+    let line: String = unbindable_line(3, 0x7, 0x3)
+    assert line.as_view().eq("VKMEM TYPE 3 flags=0x7 skipped: a buffer takes types 0x3")
+    0
+
+[[test]]
+fn test_probe_tally_passes_only_when_every_probed_type_is_whole() -> i32
+    var tally: ProbeTally = ProbeTally.new()
+    tally.count(TypeReport { index: 1, flags: 0x6, cache: MapCache.WriteCombined, matched: 16384, words: 16384 })
+    tally.count(TypeReport { index: 2, flags: 0xe, cache: MapCache.Cached, matched: 16384, words: 16384 })
+    assert tally.ok()
+    let pass: String = tally.line()
+    assert pass.as_view().eq("VKMEM PASS types=2")
+    tally.skip()
+    let skipped: String = tally.line()
+    assert skipped.as_view().eq("VKMEM PASS types=2 skipped=1")
+    tally.count(TypeReport { index: 3, flags: 0x6, cache: MapCache.WriteCombined, matched: 12, words: 16384 })
+    assert not tally.ok(), "a stale type fails"
+    let fail: String = tally.line()
+    assert fail.as_view().eq("VKMEM FAIL types=3 stale=1 skipped=1")
+    0
+
+[[test]]
+fn test_probe_tally_of_nothing_fails() -> i32
+    let tally: ProbeTally = ProbeTally.new()
+    assert not tally.ok(), "no host-visible type was probed"
+    let line: String = tally.line()
+    assert line.as_view().eq("VKMEM FAIL types=0")
+    0
+
+[[test]]
+fn test_failure_line_names_the_type_and_the_step() -> i32
+    let line: String = failure_line(2, RunError.Rejected(string_from("venus submit: -4")))
+    assert line.as_view().eq("VKMEM FAIL type 2: device rejected the sample: venus submit: -4")
+    0
+
+[[test]]
+fn test_run_memprobe_without_a_venus_device_fails_at_the_open() -> i32
+    match capture(run_memprobe)
+        Ok(c) =>
+            assert c.status.exit_code == 1, "no device is a failure"
+            let out = strview_from_bytes(c.output())
+            assert out.starts_with("VKMEM FAIL open: "), "the step that failed"
+        Err(_) =>
+            assert false, "fork"
+    0

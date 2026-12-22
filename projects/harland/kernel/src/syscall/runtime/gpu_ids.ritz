@@ -9,12 +9,14 @@ import klog { klog, klog_dec, klog_hex }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import sync.spin { SpinGuard, SpinLock, spin_lock, spin_unlock }
+import mm.cache_mode { CacheMode }
 import syscall.errno { Errno }
 import virtio_abi.gpu_user {
     GPU_TEARDOWN_BYTES,
     BlobMap, GpuBlob, GpuIdTable, GpuReply, GpuTeardown, GpuUserCmd, GpuUserError,
-    blob_window, gpu_reply_ok,
+    gpu_reply_ok,
 }
+import virtio_abi.gpu { MapCache }
 
 var g_ids: GpuIdTable
 
@@ -39,6 +41,15 @@ pub fn gpu_fault(err: GpuUserError) -> Errno
         NotOwner => Errno.Perm
         Busy => Errno.Perm
         Full => Errno.NoMem
+        Unplaced => Errno.Inval
+        NoCache => Errno.Inval
+
+# The page type a blob the device answered with `cache` is mapped as.
+pub fn blob_cache_mode(cache: MapCache) -> CacheMode
+    match cache
+        Cached => CacheMode.WriteBack
+        Uncached => CacheMode.Uncached
+        WriteCombined => CacheMode.WriteCombining
 
 # The command `bytes` are, if `pid` may send it. Does not record an id.
 pub fn gpu_ids_admit(pid: u32, bytes: [u8]) -> Result<GpuUserCmd, Errno>
@@ -49,10 +60,23 @@ pub fn gpu_ids_admit(pid: u32, bytes: [u8]) -> Result<GpuUserCmd, Errno>
     spin_unlock(@g_ids_lock, guard)
     result
 
-# Record `cmd` when the device accepted it. A device error leaves the
-# table as it was and is Ok: the response carries the device's code.
-# A map the device accepted with no offset is Inval, and the id stays
-# unmapped.
+# Hold host-window pages for `pid`'s blob `id` before its
+# RESOURCE_MAP_BLOB is posted, and return the offset to post. Perm when
+# the blob is not this process's or is placed already. Inval when a
+# `window`-byte window has no room for it.
+pub fn gpu_ids_place(pid: u32, id: u32, window: u64) -> Result<u64, Errno>
+    let guard: SpinGuard = spin_lock(@g_ids_lock)
+    let result: Result<u64, Errno> = match g_ids.place(pid, id, window)
+        Ok(offset) => Ok(offset)
+        Err(e) => Err(gpu_fault(e))
+    spin_unlock(@g_ids_lock, guard)
+    result
+
+# Record `cmd` when the device accepted it. A device error is Ok, as the
+# response carries the device's code, and changes the table only to give
+# back a map's place: a refused map or unmap leaves no device mapping
+# behind. A map accepted with no cache mode, or never placed, is Inval
+# and the blob stays unmapped.
 pub fn gpu_ids_finish(pid: u32, cmd: GpuUserCmd, reply: GpuReply) -> Result<(), Errno>
     let guard: SpinGuard = spin_lock(@g_ids_lock)
     let result: Result<(), Errno> = finish_locked(pid, cmd, reply)
@@ -61,8 +85,12 @@ pub fn gpu_ids_finish(pid: u32, cmd: GpuUserCmd, reply: GpuReply) -> Result<(), 
 
 fn finish_locked(pid: u32, cmd: GpuUserCmd, reply: GpuReply) -> Result<(), Errno>
     if not gpu_reply_ok(reply.code)
+        match cmd
+            MapBlob(id) => g_ids.unplace(pid, id)
+            UnmapBlob(id) => g_ids.unplace(pid, id)
+            _ => pass
         return Ok(())
-    match g_ids.note(pid, cmd, reply.offset)
+    match g_ids.note(pid, cmd, reply.cache)
         Ok(_) => Ok(())
         Err(e) => Err(gpu_fault(e))
 
@@ -79,7 +107,7 @@ fn pages_locked(pid: u32, id: u32, window: u64) -> Result<BlobMap, Errno>
     let blob: GpuBlob = match g_ids.blob(pid, id)
         Some(found) => found
         None => return Err(Errno.Perm)
-    match blob_window(blob.offset, blob.bytes, window)
+    match blob.pages_in(window)
         Some(pages) => Ok(pages)
         None => Err(Errno.Inval)
 
