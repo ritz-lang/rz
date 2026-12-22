@@ -35,12 +35,13 @@ import fs.syscall {
     sys_chmod, sys_fchmod, sys_set_modified, SetModified
 }
 import fs.kfs { kfs_symlink, kfs_readlink }
+import fs.passage_tree { tree_passage_names }
 import fs.statfs { sys_statfs, Statfs }
 import syscall.runtime.pipe { pipe_read_wait, pipe_write_wait, pipe_changed }
 import syscall.runtime.pty { pty_read_wait, pty_write_wait, pty_changed }
 import tty.pty { PtyWinsize }
 import ritzlib.span { span_from_ptr, span_from_vec }
-import fs.stat { Stat, stat_at, stat_null, stat_of_pool_entry }
+import fs.stat { Stat, stat_at, stat_null, stat_of_pool_entry, stat_passage }
 import ritzlib.result
 import ritzlib.option
 import syscall.errno { Errno, errno_rc }
@@ -54,7 +55,7 @@ import proc.sched { sched_forward, sched_return_home }
 import proc.table { IoDir, PROC_BSP_CPU, proc_count_io, proc_current_slot, proc_cwd }
 import arch.x86_64.percpu { cpu_index }
 import cap.table { cap_process_has, cap_process_has_any }
-import cap.namespace { cap_ns_allows }
+import cap.namespace { NsView, cap_ns_allows, cap_ns_view }
 import cap.types { CAP_TYPE_NAMESPACE, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_CREATE, CAP_RIGHT_DELETE, CAP_RIGHT_LIST }
 
 # The blob of directory `path`: Errno.NotDir for a file, Errno.NoEnt when
@@ -199,10 +200,13 @@ fn stat_body(rdi: u64, rsi: u64, rdx: u64, follow: Follow, sys_here: bool) -> Pa
     let path: StrView = match user_path_following(rdi, rsi, follow, @path_buf)
         Ok(p) => p
         Err(e) => return refused_or_forward(e, sys_here)
-    if not cap_ns_allows(current_pid(), path, CAP_RIGHT_READ)
+    let view: NsView = cap_ns_view(current_pid(), path, CAP_RIGHT_READ)
+    if view == NsView.Outside
         return PathAttempt { forward: false, value: Errno.Perm as i64 }
     if uptr_check_write(rdx as *u8, sizeof(Stat) as u64) != 0
         return PathAttempt { forward: false, value: Errno.Fault as i64 }
+    if view == NsView.Passage
+        return PathAttempt { forward: false, value: stat_to_user(stat_passage(), rdx as *Stat) }
     if route_is_null(path)
         return PathAttempt { forward: false, value: stat_to_user(stat_null(), rdx as *Stat) }
     # /sys is the kernel's view; its files and dirs have no namespace.
@@ -720,12 +724,15 @@ pub fn sys_readdir_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let path: StrView = match user_cstr(rdi, Follow.Last, @path_buf)
         Ok(p) => p
         Err(e) => return e as i64
-    if not cap_ns_allows(current_pid(), path, CAP_RIGHT_LIST)
+    let view: NsView = cap_ns_view(current_pid(), path, CAP_RIGHT_LIST)
+    if view == NsView.Outside
         return Errno.Perm as i64
     if rdx > 0
         let buf_result: i64 = uptr_check_write(rsi as *u8, rdx as u64)
         if buf_result != 0
             return Errno.Fault as i64
+    if view == NsView.Passage
+        return tree_passage_names(current_pid(), path, span_from_ptr<u8>(rsi as *u8, rdx as i64))
     return sys_readdir_impl(path, rsi as *u8, rdx as i64)
 
 # getdents64(fd, buf, size): an O_DIRECTORY fd's entries (fs/syscall.ritz

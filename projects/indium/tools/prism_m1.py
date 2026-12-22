@@ -106,6 +106,7 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
   TAB     `ec<TAB>` completes to `echo` (AGAST #5470's path, now through
           prismd's input routing rather than the console).
   ECHO    a completed command's output appears in the framebuffer.
+  MOUNTS  `ls /` lists the way to the session's mounts and nothing else.
   CLEAR   `clear` leaves the screen blank but for one fresh prompt.
   COLOUR  `printf '\033[31mRED\033[0m\n'` draws RED in a red ink: the gate
           samples the glyph pixels of that row and requires red ones.
@@ -1761,6 +1762,11 @@ def selftest() -> int:
     if missing or source_pad != pad:
         print(f"FAIL: selftest calc pad from source {source_pad} (missing {missing})")
         return EXIT_FAIL
+    listed = ["rzsh> ls /", "bin/  dev/  etc/  home/", "sys/  tmp/  usr/", "rzsh>"]
+    more = [listed[0], "var/", *listed[1:]]
+    if not mounts_listed(listed) or mounts_listed(more) or mounts_listed(listed[:3]):
+        print("FAIL: selftest `ls /` of a session's view")
+        return EXIT_FAIL
     if tablet_value(0, 1600) != 0 or tablet_value(1599, 1600) != TABLET_MAX or tablet_value(800, 1600) != 16394:
         print(f"FAIL: selftest tablet value {tablet_value(800, 1600)}")
         return EXIT_FAIL
@@ -2509,6 +2515,28 @@ def _lock(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return True
 
 
+# What `ls /` lists in a login's session: the first component of each mount of
+# its view (projects/authd/lib/view.ritz session_mounts). /share is listed
+# only on an image that has it.
+MOUNTS_COMMAND = "ls /"
+MOUNTS_NAMES = {"bin/", "usr/", "etc/", "dev/", "home/", "tmp/", "sys/"}
+MOUNTS_OPTIONAL = {"share/"}
+
+
+def mounts_listed(lines: list[str]) -> bool:
+    """Whether what `ls /` printed, up to the prompt that followed it, is
+    exactly the session's view."""
+    typed = [i for i, line in enumerate(lines) if line.rstrip().endswith(MOUNTS_COMMAND)]
+    if not typed:
+        return False
+    names: set[str] = set()
+    for line in lines[typed[-1] + 1:]:
+        if line.startswith("rzsh>"):
+            return names - MOUNTS_OPTIONAL == MOUNTS_NAMES
+        names.update(line.split())
+    return False
+
+
 def watch(args: argparse.Namespace) -> int:
     state = _start(args)
     if state is None:
@@ -2536,6 +2564,12 @@ def watch(args: argparse.Namespace) -> int:
         ) is None:
             return EXIT_FAIL
         print("ECHO echoed output appears in the framebuffer")
+
+        state.send(qmp, type_keys(MOUNTS_COMMAND) + " ret")
+        if state.wait_screen(qmp, "`ls /` to list the session's view",
+                             lambda s: mounts_listed(s.lines)) is None:
+            return EXIT_FAIL
+        print("MOUNTS `ls /` listed the way to the session's mounts and nothing else")
 
         state.send(qmp, prism_session.CLEAR)
         if state.wait_screen(qmp, "clear to leave one prompt", lambda s: s.cleared()) is None:

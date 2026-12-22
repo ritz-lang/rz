@@ -217,7 +217,11 @@ authd's `session_view` (`authd/lib/view.ritz`) makes the eight mounts a
 session is spawned with, exact-caps: `/bin`, `/usr`, `/etc` and `/share`
 read-only; `/dev` (a terminal's pty), the home and `/tmp` read-write; and
 `/sys/boot` read-only, for `uname`. sshd gives a login's session the same
-view.
+view. The directories above the mounts (`/`, `/home`, `/sys`) are
+*passages* (`cap_ns_view`): a session can stat, list and enter one, and sees
+in it only the names that lead to its mounts and exist. The names come from
+its own capabilities, never from the real directory, and a passage carries
+no right to write, create or delete.
 - **Revoke:** ending a job covers the session case. A general cascading
   revoke, for grants to processes outside the job, can come later.
 

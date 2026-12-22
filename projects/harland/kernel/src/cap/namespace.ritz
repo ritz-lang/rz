@@ -19,6 +19,12 @@
 # (syscall/runtime/upath.ritz), so a `..` was folded before the check and a
 # link that leads out of a root is judged by where it leads.
 #
+# The directories between "/" and a mount are passages: a process can stat
+# and list one, and sees in it only the names that lead to its mounts. A
+# passage is made from the process's own roots, never read from the tree, so
+# it shows nothing of what else is there, and it carries no right to change
+# anything.
+#
 # Narrowing only shrinks: a subdirectory of the source's root, a subset of
 # its rights, as Goliath 2's directory capabilities (GOLIATH2_PROPOSAL.md
 # §7.4). Roots are interned, so one path has one id for the whole boot and
@@ -30,7 +36,9 @@ import ritzlib.result { Result }
 import syscall.errno { Errno }
 import fs.route { route_is_dir }
 import cap.table { CapTable, CAP_TABLE_SIZE, cap_table_get, cap_table_lookup, cap_table_insert }
-import cap.types { CapHandle, CapEntry, CAP_TYPE_NAMESPACE, CAP_RIGHT_DERIVE }
+import cap.types {
+    CapHandle, CapEntry, CAP_TYPE_NAMESPACE, CAP_RIGHT_DERIVE, CAP_RIGHT_LIST, CAP_RIGHT_READ,
+}
 
 # The object id of a NAMESPACE capability over the whole tree.
 pub const NS_ROOT_WHOLE: u64 = 0
@@ -149,6 +157,88 @@ pub fn cap_ns_allows(pid: u32, path: StrView, rights: u32) -> bool
         if ns_entry_allows(@table.entries[i], path, rights)
             return true
     false
+
+# What a process's view has at a path, for the rights an operation needs.
+pub enum NsView
+    Reached         # one capability reaches it with every right
+    Passage         # a directory on the way to a mount, to stat and list only
+    Outside
+
+# The rights a passage carries.
+const PASSAGE_RIGHTS: u32 = CAP_RIGHT_READ | CAP_RIGHT_LIST
+
+# What process `pid`'s view has at `path` (absolute and normal) for `rights`.
+# A passage needs a mount below it that carries `rights`, and never answers
+# for a right to change something.
+pub fn cap_ns_view(pid: u32, path: StrView, rights: u32) -> NsView
+    if cap_ns_allows(pid, path, rights)
+        return NsView.Reached
+    let table: *CapTable = cap_table_get(pid)
+    if table == null or (rights & PASSAGE_RIGHTS) != rights
+        return NsView.Outside
+    for i in 0..CAP_TABLE_SIZE as i64
+        if ns_name_toward(@table.entries[i], path, rights).is_some()
+            return NsView.Passage
+    NsView.Outside
+
+# A name in a passage. The views are the kernel's copy of a root, which
+# lasts the boot.
+pub struct NsName
+    name: StrView
+    path: StrView           # the name's own absolute path
+    is_mount: bool          # a mount is there; else a further passage
+    slot: i64               # the table slot of the capability it leads to
+
+# The part of `root` below directory `dir`, or None when it is not below.
+fn ns_below(root: StrView, dir: StrView) -> Option<StrView>
+    if root.eq(dir) or not ns_root_holds(dir, root)
+        return None
+    if dir.eq(WHOLE_TREE)
+        return Some(root.skip(1))
+    Some(root.skip(dir.len + 1))
+
+# The name in `dir` on the way to `entry`'s root, for a NAMESPACE entry with
+# every one of `rights` and a root below `dir`.
+fn ns_name_toward(entry: @CapEntry, dir: StrView, rights: u32) -> Option<StrView>
+    if entry.cap_type != CAP_TYPE_NAMESPACE or (entry.rights & rights) != rights
+        return None
+    let below: StrView = ns_below(ns_root_path(entry.object_id)?, dir)?
+    Some(below.take(below.find_byte('/')))
+
+# Whether a slot of `table` before `slot` leads to `name` in `dir` too.
+fn ns_named_before(table: @CapTable, slot: i64, dir: StrView, name: StrView) -> bool
+    for i in 0..slot
+        match ns_name_toward(@table.entries[i], dir, CAP_RIGHT_LIST)
+            Some(earlier) =>
+                if earlier.eq(name)
+                    return true
+            None => pass
+    false
+
+# The name in `dir` that slot `slot` of `table` leads to, unless an earlier
+# slot leads to it too.
+fn ns_first_name(table: @CapTable, slot: i64, dir: StrView) -> Option<NsName>
+    let entry: @CapEntry = @table.entries[slot]
+    let name: StrView = ns_name_toward(entry, dir, CAP_RIGHT_LIST)?
+    if ns_named_before(table, slot, dir, name)
+        return None
+    let root: StrView = ns_root_path(entry.object_id)?
+    let end: i64 = root.len - ns_below(root, dir)?.len + name.len
+    Some(NsName { name: name, path: root.take(end), is_mount: end == root.len, slot: slot })
+
+# The first name in directory `dir` that leads to a mount process `pid` may
+# list, looking from table slot `from` on; `slot + 1` resumes after it. Each
+# name comes once however many mounts it leads to. None at the end, for a
+# `from` outside the table, and in a directory that is no passage.
+pub fn cap_ns_next_name(pid: u32, dir: StrView, from: i64) -> Option<NsName>
+    let table: *CapTable = cap_table_get(pid)
+    if table == null or from < 0
+        return None
+    for slot in from..CAP_TABLE_SIZE as i64
+        match ns_first_name(table, slot, dir)
+            Some(found) => return Some(found)
+            None => pass
+    None
 
 # A new NAMESPACE capability in `pid`'s table rooted at `path` (absolute
 # and normal), with `rights` as far as `handle` holds them. `handle` must
