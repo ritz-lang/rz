@@ -490,10 +490,18 @@ class ConstEvalPass:
 
 
     def _fold_fill_count(self, fill: rast.ArrayFill) -> None:
-        """Replace a fill's count expression with its int value. Refused at
-        the count, in ritz1's words, when it is no constant or out of range."""
-        if isinstance(fill.count, int):
+        """Replace a fill's count expression with its int value, in ritz1's
+        words when it is refused: at the count when it is no constant or out of
+        range, at the fill when it is 0 (`[]` is how an empty array is written,
+        LANGUAGE_SPEC §3.3)."""
+        if not isinstance(fill.count, int) and not self._fold_count_expr(fill):
             return
+        if fill.count == 0:
+            self.errors.append(ConstEvalError(
+                f"{fill.span}: error: Array fill count must be positive"))
+
+    def _fold_count_expr(self, fill: rast.ArrayFill) -> bool:
+        """`fill.count` as an int; False after refusing it."""
         where = fill.count.span
         try:
             count = self.evaluator.evaluate(fill.count)
@@ -501,12 +509,14 @@ class ConstEvalPass:
             self.errors.append(ConstEvalError(
                 f"{where}: error: array length is not a constant integer expression"))
             fill.count = 0
-            return
+            return False
         if count < 0 or count > MAX_ARRAY_LEN:
             self.errors.append(ConstEvalError(
                 f"{where}: error: array length is out of range (it must be 0 to {MAX_ARRAY_LEN})"))
-            count = 0
+            fill.count = 0
+            return False
         fill.count = count
+        return True
 
 
 @functools.cache

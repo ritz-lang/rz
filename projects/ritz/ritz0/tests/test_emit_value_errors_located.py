@@ -288,16 +288,6 @@ fn main() -> i32
     let s = Span<u8> { ptr: @a[0], len: 3 }
     0
 """),
-    # _emit_array_fill: `[0; 0]`.
-    "array_fill_zero": ("""\
-fn main() -> i32
-    let a = ^[0; 0]
-    0
-""", "Array fill count must be positive", """\
-fn main() -> i32
-    let a = [0; 2]
-    0
-"""),
     # _emit_array_lit: `[]` with no declared type.
     "empty_array_untyped": ("""\
 fn main() -> i32

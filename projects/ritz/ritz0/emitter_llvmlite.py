@@ -11413,9 +11413,6 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         - For small arrays (N <= 64): Use insertvalue chain
         - For large arrays: Use memset for byte fills, or store loop for others
         """
-        if expr.count <= 0:
-            raise self._err("Array fill count must be positive")
-
         # Emit the value once. Like a literal, a fill takes its element type
         # from the slot: `[0; 16]` into `[16]u8` is a [16 x i8] (LARB R5).
         saved_expected = self.expected_ritz_type

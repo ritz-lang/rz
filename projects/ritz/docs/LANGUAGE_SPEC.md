@@ -1070,6 +1070,14 @@ fn blank_key() -> Key
 ```
 
 A count that is not a constant (a parameter, a local) is an error at the count.
+A count of 0 is an error at the fill, in every slot: a fill of none would drop
+its value, and `[]` is how an empty array is written.
+
+```ritz expect-error="Array fill count must be positive"
+fn main() -> i32
+    var none: [0]u8 = [0; 0]
+    0
+```
 
 An array's `.len` is its `N`, an `i64` known at compile time, so a loop over a
 table names the table, not a second copy of its length:
