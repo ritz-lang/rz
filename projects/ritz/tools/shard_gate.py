@@ -33,9 +33,12 @@ A shard is never assumed to pass.  A shard whose host can't
 start it, whose ssh fails SSH_FAILS times in a row, whose gate unit dies
 without a verdict, or whose results leave a job out has those jobs rerun
 here, once; the rerun's verdict is the job's, and a job with none is
-`missing`, which is red.  A spot host whose /run/skronk-minutes-left is
-under its shard's predicted seconds plus RZ_GATE_SHARD_MARGIN_S (default
-900) gets no shard: it runs here.
+`missing`, which is red.  Results count only when the run's own exit is the
+one they add up to (`settled`): run-gate.sh's 99 (HEAD moved, result void)
+over all-`pass` results is no verdict.  A spot host whose
+/run/skronk-minutes-left is under its shard's predicted seconds plus
+RZ_GATE_SHARD_MARGIN_S (default 900), or can't be read, gets no shard: it
+runs here.
 
 The log is this host's: a plan line per shard, then each shard's log in a
 section as it ends.  A shard log's `KEY=value` lines (its own run-gate.sh
@@ -48,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
@@ -58,7 +62,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,6 +78,8 @@ LOCAL = "local"
 EXIT_SETUP = 3
 EXIT_BUDGET = 6
 EXIT_WALL_BUDGET = 7
+# ci_local's JOB_VERDICTS.
+VERDICTS = frozenset({"fail", "not-run", "setup", "budget", "pass"})
 # ssh failures in a row that make a shard's host lost (train.sh's bound).
 SSH_FAILS = 5
 # Seconds one remote `run-gate.sh --wait` slice may take.
@@ -123,6 +129,19 @@ def _exit_of(verdicts: dict[str, str], extra_fail: bool, wall: bool) -> int:
     return EXIT_WALL_BUDGET if wall else 0
 
 
+def settled(r: ShardRun) -> tuple[dict[str, str], str | None]:
+    """The verdicts `r` proves, and why it proves none (None: it does)."""
+    if r.lost:
+        return {}, f"LOST on {r.host}: {r.lost}"
+    if r.verdicts is None:
+        return {}, f"on {r.host}: no results (exit {r.rc})"
+    known = {j: v for j, v in r.verdicts.items() if v in VERDICTS}
+    want = _exit_of(known, False, False)
+    if r.rc != want and not (want == 0 and r.rc == EXIT_WALL_BUDGET):
+        return {}, f"on {r.host}: exit {r.rc}, but its results add up to {want}"
+    return known, None
+
+
 def _quoted(k: int, log: str) -> str:
     """A shard's log, its identity lines prefixed (the module docstring)."""
     return "".join(f"[shard {k}] {ln}" if _IDENTITY.match(ln) else ln
@@ -160,27 +179,31 @@ def gate(manifest: dict, hosts: list[str], runner: Runner, *,
         say(f"{bar}\n[shard-gate] shard {k} {what} on {r.host}: "
             f"{' '.join(r.jobs)} {state}\n{bar}\n{_quoted(k, r.log)}")
 
+    def attempt(k: int, host: str, jobs: list[str], label: str, what: str):
+        try:
+            r = runner(host, jobs, label)
+        except Exception as e:  # noqa: BLE001 -- any crash is a lost shard, not a lost gate
+            r = ShardRun(host, jobs, None, None, "", f"{type(e).__name__}: {e}")
+        section(k, r, what)
+        return r, *settled(r)
+
     def one(k: int, host: str, jobs: list[str]):
-        runs = [runner(host, jobs, f"shard{k}")]
-        section(k, runs[0], "ran")
-        got = {j: runs[0].verdicts[j] for j in jobs
-               if runs[0].verdicts and j in runs[0].verdicts}
-        missing = [j for j in jobs if j not in got]
+        r, proved, why = attempt(k, host, jobs, f"shard{k}", "ran")
+        proofs, wall = [proved], not why and r.rc == EXIT_WALL_BUDGET
+        missing = [j for j in jobs if j not in proved]
         if missing:
-            r = runs[0]
-            why = (f"LOST on {r.host}: {r.lost}" if r.lost
-                   else f"on {r.host}: no verdict for {' '.join(missing)}")
+            why = why or f"on {r.host}: no verdict for {' '.join(missing)}"
             say(f"[shard-gate] shard {k} {why}; rerunning {' '.join(missing)} here")
-            runs.append(runner(LOCAL, missing, f"shard{k}-rerun"))
-            section(k, runs[1], "rerun")
-            got.update({j: runs[1].verdicts[j] for j in missing
-                        if runs[1].verdicts and j in runs[1].verdicts})
+            r, again, why = attempt(k, LOCAL, missing, f"shard{k}-rerun", "rerun")
+            if why:
+                say(f"[shard-gate] shard {k} rerun {why}")
+            proofs.append(again)
+            wall = wall or (not why and r.rc == EXIT_WALL_BUDGET)
+        got = {j: v for p in reversed(proofs) for j, v in p.items()}
         verdicts = {j: got.get(j, "missing") for j in jobs}
         # A job this shard ran only because its set needs it: its failure
         # is the gate's too.
-        extra = any(v == "fail" for r in runs for j, v in (r.verdicts or {}).items()
-                    if j not in jobs)
-        wall = any(r.rc == EXIT_WALL_BUDGET for r in runs)
+        extra = any(v == "fail" for p in proofs for j, v in p.items() if j not in jobs)
         return verdicts, extra, wall
 
     with ThreadPoolExecutor(max_workers=max(1, len(plan))) as pool:
@@ -303,12 +326,25 @@ def ssh_call(ssh_cmd: list[str], timeout_s: int = WAIT_SLICE_S + 120) -> Ssh:
         line = "bash -l -s -- " + shlex.join([verb, *args])
         try:
             p = subprocess.run([*ssh_cmd, host, line], input=REMOTE_SH,
-                               capture_output=True, text=True, timeout=timeout_s)
+                               capture_output=True, text=True, errors="replace",
+                               timeout=timeout_s)
         except subprocess.TimeoutExpired:
             return 255, ""
         out = after_mark(p.stdout)
         return p.returncode, out if p.returncode == 0 else out + after_mark(p.stderr)
     return call
+
+
+def ssh_command(env: Mapping[str, str]) -> list[str]:
+    """RZ_TRAIN_SSH, else ssh with the train hosts' config; the keepalives
+    end a session whose host vanished within a minute."""
+    return shlex.split(env.get("RZ_TRAIN_SSH") or
+                       f"ssh -F {Path.home()}/.ssh/rz_hosts -o ConnectTimeout=10 "
+                       "-o ServerAliveInterval=15 -o ServerAliveCountMax=4")
+
+
+class SshGone(Exception):
+    """ssh to a host failed SSH_FAILS times in a row."""
 
 
 class RemoteRunner:
@@ -336,37 +372,43 @@ class RemoteRunner:
         if rc != 0 or not lines:
             return lost(f"could not start on {host} (exit {rc}): {out.strip()[-400:]}")
         log = lines[-1]
-        fails = 0
-        while True:
-            rc, _ = self.ssh(host, "wait", log, str(self.slice_s))
-            if rc == 255:
-                fails += 1
-                if fails >= SSH_FAILS:
-                    return lost(f"ssh to {host} failed {SSH_FAILS} times in a row ({log})")
-                time.sleep(self.pause)
-                continue
-            fails = 0
-            if rc == 124:
-                continue
+        try:
+            while (rc := self._retried(host, "wait", log, str(self.slice_s))[0]) == 124:
+                pass
             if rc == 98:
                 return lost(f"its gate on {host} died without a verdict ({log})")
-            break
-        _, text = self.ssh(host, "cat", log)
-        got, res = self.ssh(host, "cat", log.removesuffix(".log") + ".results.json")
+            _, text = self._retried(host, "cat", log)
+            got, res = self._retried(host, "cat", log.removesuffix(".log") + ".results.json")
+        except SshGone as e:
+            return lost(f"{e} ({log})")
         verdicts = _read_verdicts(res) if got == 0 else None
         return ShardRun(host, jobs, verdicts, rc, text, None)
 
+    def _retried(self, host: str, verb: str, *args: str) -> tuple[int, str]:
+        """An ssh call that only reads, so an ssh failure (255) is retried."""
+        for n in range(SSH_FAILS):
+            if n:
+                time.sleep(self.pause)
+            rc, out = self.ssh(host, verb, *args)
+            if rc != 255:
+                return rc, out
+        raise SshGone(f"ssh to {host} failed {SSH_FAILS} times in a row")
+
     def minutes_left(self, host: str) -> float | None:
         """`host`'s spot minutes left; None for a host with no deadline, 0
-        for one ssh can't reach (it gets no shard)."""
+        (it gets no shard) for one ssh can't reach or whose answer is no
+        number."""
         rc, out = self.ssh(host, "left")
         if rc != 0:
             return 0.0
         text = out.strip()
-        try:
-            return float(text)
-        except ValueError:
+        if text == "-":
             return None
+        try:
+            left = float(text)
+        except ValueError:
+            return 0.0
+        return left if math.isfinite(left) else 0.0
 
 
 # --------------------------------------------------------------------------
@@ -391,9 +433,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--name", required=True, help="the gate's name (run-gate.sh's)")
     p.add_argument("--ref", help="the pushed branch holding HEAD (default rz-train/<sha12>)")
     p.add_argument("--base", default="", help="the gate's base (RZ_GATE_BASE)")
-    p.add_argument("ci_args", nargs=argparse.REMAINDER, help="-- then ci_local's args")
-    args = p.parse_args(argv)
-    ci_args = args.ci_args[1:] if args.ci_args[:1] == ["--"] else args.ci_args
+    p.epilog = "ci_local's args follow a --"
+    # Split by hand: argparse.REMAINDER after a positional takes the options too.
+    argv = sys.argv[1:] if argv is None else argv
+    cut = argv.index("--") if "--" in argv else len(argv)
+    args, ci_args = p.parse_args(argv[:cut]), argv[cut + 1:]
 
     me = socket.gethostname().split(".")[0]
     hosts = list(dict.fromkeys(h for h in args.hosts.split() if h != me))
@@ -401,10 +445,10 @@ def main(argv: list[str] | None = None) -> int:
                          capture_output=True, text=True, check=True).stdout.strip()
     manifest = plan(ci_args, 1 + len(hosts))
     each = shard_args(ci_args)
-    ssh = ssh_call(shlex.split(os.environ.get("RZ_TRAIN_SSH")
-                               or f"ssh -F {Path.home()}/.ssh/rz_hosts -o ConnectTimeout=10"))
+    ssh = ssh_call(ssh_command(os.environ))
     far = RemoteRunner(ssh, sha=sha, ref=args.ref or f"rz-train/{sha[:12]}",
-                       base=args.base, name=args.name, ci_args=each)
+                       base=args.base, name=args.name, ci_args=each,
+                       pause=float(os.environ.get("RZ_TRAIN_SSH_RETRY", 30)))
     scratch = Path(tempfile.mkdtemp(prefix="ritz-shard-gate-"))
     near = LocalRunner(each, scratch)
     margin = int(os.environ.get("RZ_GATE_SHARD_MARGIN_S", DEFAULT_MARGIN_S))

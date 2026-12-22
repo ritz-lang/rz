@@ -9,9 +9,13 @@ transport (ssh, run-gate.sh) is driven through an injected `ssh` callable.
 from __future__ import annotations
 
 import io
+import os
+import shutil
+import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -19,6 +23,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import shard_gate  # noqa: E402
+from case_table import assert_rows  # noqa: E402
 from shard_gate import ShardRun  # noqa: E402
 
 LOCAL = shard_gate.LOCAL
@@ -101,8 +106,11 @@ def test_failure_outranks_setup_and_budget():
     m = manifest(["a"], ["b"], ["c"])
     scripted = {"a": "budget", "b": "setup", "c": "fail"}
 
+    exits = {"budget": 6, "setup": 3, "fail": 1}
+
     def by(host, jobs):
-        return ShardRun(host, jobs, {j: scripted[j] for j in jobs}, 1, "", None)
+        return ShardRun(host, jobs, {j: scripted[j] for j in jobs},
+                        exits[scripted[jobs[0]]], "", None)
     rc, _ = gate(m, ["h1", "h2"], FakeRunner(local=by, h1=by, h2=by))
     assert rc == 1
 
@@ -207,6 +215,44 @@ def test_a_lost_rerun_leaves_the_gate_red():
 
 
 @pytest.mark.unit
+def test_results_the_runs_exit_contradicts_are_no_verdict():
+    """The jobs rerun here, and a rerun as unusable leaves the gate red."""
+    m = manifest(["a"], ["b"])
+
+    def check(rc, verdict):
+        def h1(host, jobs):
+            return ShardRun(host, jobs, {"b": verdict}, rc, "", None)
+        run = FakeRunner(h1=h1)
+        assert gate(m, ["h1"], run)[0] == 0
+        assert (LOCAL, ["b"]) in run.calls
+
+        def local(host, jobs):
+            return passing(host, jobs) if jobs == ["a"] else h1(host, jobs)
+        code, out = gate(m, ["h1"], FakeRunner(local=local, h1=h1))
+        assert code == 1 and "b=missing" in out
+
+    assert_rows(check, [
+        ("run-gate.sh: HEAD moved, result void", (99, "pass")),
+        ("a failure no job's verdict accounts for", (1, "pass")),
+        ("killed after its results were written", (143, "pass")),
+        ("a green exit over a red job", (0, "fail")),
+        ("not one of ci_local's verdicts", (0, "passed?")),
+    ])
+
+
+@pytest.mark.unit
+def test_a_runner_that_raises_is_a_lost_shard():
+    m = manifest(["a"], ["b"])
+
+    def h1(host, jobs):
+        raise OSError("no ssh here")
+    run = FakeRunner(h1=h1)
+    rc, out = gate(m, ["h1"], run)
+    assert rc == 0 and (LOCAL, ["b"]) in run.calls
+    assert "LOST on h1: OSError: no ssh here" in out
+
+
+@pytest.mark.unit
 def test_a_host_short_of_time_gets_no_shard():
     """A spot host with less time left than the shard's predicted wall plus
     the margin never starts it: the shard runs here."""
@@ -234,11 +280,13 @@ def test_a_host_whose_time_left_is_unknown_is_trusted():
 
 class FakeSsh:
     """ssh(host, verb, *args) -> (rc, stdout), scripted per verb; `wait`
-    takes its codes from a list, one per call."""
+    takes its codes from a list, one per call; the first `cat_drops` cats
+    are ssh failures."""
 
     def __init__(self, waits, log="L\n", results='{"format": 1, "rc": 0, "jobs": {"b": "pass"}}',
-                 start=(0, "/gates/x-shard1-c0ffee000000-1.log\n")):
+                 start=(0, "/gates/x-shard1-c0ffee000000-1.log\n"), cat_drops=0):
         self.waits = list(waits)
+        self.cat_drops = cat_drops
         self.log, self.results, self.start = log, results, start
         self.verbs: list[str] = []
 
@@ -249,6 +297,9 @@ class FakeSsh:
         if verb == "wait":
             return self.waits.pop(0), ""
         if verb == "cat":
+            if self.cat_drops:
+                self.cat_drops -= 1
+                return 255, ""
             if args[0].endswith(".results.json"):
                 return (0, self.results) if self.results is not None else (1, "")
             return 0, self.log
@@ -280,6 +331,39 @@ def test_remote_shard_is_lost_when_its_host_or_unit_goes(waits, why):
 
 
 @pytest.mark.unit
+def test_an_ssh_drop_while_fetching_results_is_retried():
+    """A finished shard's verdict survives a blip; a host gone for good by
+    then is lost."""
+    ssh = FakeSsh(waits=[0], cat_drops=shard_gate.SSH_FAILS - 1)
+    r = remote(ssh)("h1", ["b"], "shard1")
+    assert r.lost is None and r.verdicts == {"b": "pass"} and r.log == "L\n"
+    r = remote(FakeSsh(waits=[0], cat_drops=99))("h1", ["b"], "shard1")
+    assert r.verdicts is None and "ssh to h1 failed" in r.lost
+
+
+@pytest.mark.unit
+def test_minutes_left_trusts_only_a_number_or_no_deadline_file():
+    """Anything else says nothing about the deadline: 0, so no shard."""
+    def check(rc, out, want):
+        assert remote(lambda host, verb, *args: (rc, out)).minutes_left("h1") == want
+
+    assert_rows(check, [
+        ("minutes", (0, "382\n", 382)), ("no deadline", (0, "-\n", None)),
+        ("empty", (0, "", 0)), ("words", (0, "soon\n", 0)), ("nan", (0, "nan\n", 0)),
+        ("unreachable", (255, "", 0))])
+
+
+@pytest.mark.unit
+def test_the_default_ssh_notices_a_vanished_host():
+    """Without keepalives a dropped host hangs `wait` until its timeout."""
+    interval, count = (
+        next(int(a.split("=")[1]) for a in shard_gate.ssh_command({}) if a.startswith(k + "="))
+        for k in ("ServerAliveInterval", "ServerAliveCountMax"))
+    assert 0 < interval * count <= 120
+    assert shard_gate.ssh_command({"RZ_TRAIN_SSH": "my ssh"}) == ["my", "ssh"]
+
+
+@pytest.mark.unit
 def test_remote_shard_that_cannot_start_is_lost():
     ssh = FakeSsh(waits=[], start=(1, "error: origin rz-train/c0ffee is gone\n"))
     r = remote(ssh)("h1", ["b"], "shard1")
@@ -306,7 +390,7 @@ def test_exit_codes_are_ci_locals():
     import ci_local
     assert (shard_gate.EXIT_SETUP, shard_gate.EXIT_BUDGET, shard_gate.EXIT_WALL_BUDGET) \
         == (ci_local.EXIT_SETUP, ci_local.EXIT_BUDGET, ci_local.EXIT_WALL_BUDGET)
-    assert set(ci_local.JOB_VERDICTS) == {"pass", "fail", "not-run", "setup", "budget"}
+    assert set(ci_local.JOB_VERDICTS) == shard_gate.VERDICTS
 
 
 @pytest.fixture
@@ -327,6 +411,10 @@ def test_remote_sh_cat_and_left_over_ssh(fake_ssh, tmp_path):
     f.write_text('{"format": 1, "rc": 0, "jobs": {"b": "pass"}}')
     assert fake_ssh("h", "cat", str(f)) == (0, f.read_text())
     assert fake_ssh("h", "cat", str(tmp_path / "none"))[0] != 0
+    raw = tmp_path / "serial.log"
+    raw.write_bytes(b"boot \xff\xfe ok\n")
+    rc, out = fake_ssh("h", "cat", str(raw))
+    assert rc == 0 and out.startswith("boot ") and out.endswith(" ok\n")
     rc, out = fake_ssh("h", "left")
     assert rc == 0 and out.strip()  # a number on a spot host, else `-`
 
@@ -344,3 +432,121 @@ def test_remote_sh_start_refuses_a_ref_that_is_not_the_sha(fake_ssh, tmp_path, m
     monkeypatch.setenv("HOME", str(tmp_path))
     rc, out = fake_ssh("h", "start", "main", "0" * 40, "", "t-shard1", "true")
     assert rc != 0 and "not " + "0" * 40 in out
+
+
+# --------------------------------------------------------------------------
+# A shard's gate killed mid-run, through the real CLI, REMOTE_SH and
+# run-gate.sh.  Only ssh (runs here), systemd and ci_local are stubs.
+# --------------------------------------------------------------------------
+
+CI_LOCAL_STUB = """\
+import argparse, json, os, sys, time
+from pathlib import Path
+p = argparse.ArgumentParser()
+p.add_argument("--job", action="append")
+p.add_argument("--shard-plan", type=int)
+p.add_argument("--results")
+a = p.parse_args()
+if a.shard_plan:
+    print(json.dumps({"jobs": a.job, "shards": [{"jobs": [j], "seconds": 1} for j in a.job]}))
+    sys.exit()
+if "/.trees/" in os.getcwd():
+    Path(os.environ["T_STARTED"]).touch()
+    time.sleep(300)
+bad = os.environ["T_FAILS"]
+v = {j: "fail" if j == bad else "pass" for j in a.job}
+rc = int("fail" in v.values())
+Path(a.results).write_text(json.dumps({"format": 1, "rc": rc, "jobs": v}))
+sys.exit(rc)
+"""
+SYSTEMD_RUN_STUB = """\
+#!/usr/bin/env bash
+envs=(); wd=.; unit=
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --setenv=*) envs+=("${1#--setenv=}") ;;
+        --working-directory=*) wd="${1#*=}" ;;
+        --unit=*) unit="${1#*=}" ;;
+        --*) ;;
+        *) break ;;
+    esac
+    shift
+done
+cd "$wd" || exit 1
+setsid env "${envs[@]}" "$@" </dev/null >/dev/null 2>&1 &
+echo $! > "$T_UNITS/$unit"
+"""
+SYSTEMCTL_STUB = """\
+#!/usr/bin/env bash
+[[ "$2" == show ]] && exit 0
+pid="$(cat "$T_UNITS/${!#}" 2>/dev/null)" && kill -0 "$pid" 2>/dev/null
+"""
+SSH_STUB = """\
+#!/usr/bin/env bash
+[[ ! -e "$T_DOWN" ]] || exit 255
+shift
+exec bash -c "$1"
+"""
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("host_down, fails, want", [
+    (False, "none", 0), (True, "b", 1)], ids=["unit-killed", "host-gone"])
+def test_a_shard_gate_killed_mid_run_ends_in_the_reruns_verdict(
+        tmp_path, host_down, fails, want):
+    bin_, units, home = (tmp_path / d for d in ("bin", "units", "home"))
+    for d in (bin_, units, home):
+        d.mkdir()
+    for name, text in (("systemd-run", SYSTEMD_RUN_STUB), ("systemctl", SYSTEMCTL_STUB),
+                       ("fake-ssh", SSH_STUB)):
+        (bin_ / name).write_text(text)
+        (bin_ / name).chmod(0o755)
+    (home / ".bash_profile").write_text(f'PATH="{bin_}:$PATH"\n')
+
+    repo = tmp_path / "repo"
+    for rel in ("projects/ritz/tools/shard_gate.py", "projects/ritz/tools/exec_tmpdir.py",
+                ".claude/host-env.sh", ".claude/skills/rz-iterate/run-gate.sh"):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(shard_gate.REPO / rel, repo / rel)
+    (repo / "projects/ritz/tools/ci_local.py").write_text(CI_LOCAL_STUB)
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+    for args in (["init", "-q", "-b", "gated"], ["add", "-A"], ["commit", "-qm", "x"],
+                 ["remote", "add", "origin", str(repo)]):
+        subprocess.run([*git, *args], check=True)
+
+    started, down = tmp_path / "started", tmp_path / "down"
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("RZ_", "RITZ"))}
+    env.update(
+        HOME=str(home), PATH=f"{bin_}:{env['PATH']}", RZ_SHARD_REPO=str(repo),
+        RZ_GATE_DIR=str(tmp_path / "gates"), RZ_HOST_ENV=str(tmp_path / "none"),
+        RZ_GATE_POLL="0.1", RZ_GATE_DSTATE_MAX="0", RZ_GATE_SHARD_MARGIN_S="0",
+        RZ_TRAIN_SSH=str(bin_ / "fake-ssh"), RZ_TRAIN_SSH_RETRY="0",
+        T_UNITS=str(units), T_STARTED=str(started), T_DOWN=str(down), T_FAILS=fails)
+    log = tmp_path / "gate.log"
+    with log.open("wb") as f:
+        gate_ = subprocess.Popen(
+            [sys.executable, "tools/shard_gate.py", "run", "--hosts", "h1", "--name", "t",
+             "--ref", "gated", "--", "--job", "a", "--job", "b"],
+            cwd=repo / "projects/ritz", env=env, stdout=f, stderr=subprocess.STDOUT)
+    unit = units / "ritz-gate-t-shard1"
+    try:
+        deadline = time.monotonic() + 60
+        while not started.exists():
+            assert gate_.poll() is None and time.monotonic() < deadline, log.read_text()
+            time.sleep(0.05)
+        if host_down:
+            down.touch()
+        os.killpg(int(unit.read_text()), signal.SIGKILL)
+        rc = gate_.wait(timeout=90)
+    finally:
+        gate_.kill()
+        if unit.exists():
+            try:
+                os.killpg(int(unit.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    out = log.read_text()
+    assert rc == want, out
+    assert "[shard-gate] shard 1 LOST on h1:" in out
+    assert "rerunning b here" in out
+    assert f"verdicts: a=pass b={'fail' if want else 'pass'}" in out
