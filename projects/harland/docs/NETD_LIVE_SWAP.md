@@ -70,9 +70,9 @@ What survives a swap:
 
 ## 3. The swap (W5)
 
-1. **Prepare:** svcd starts netd B in a fresh job from its manifest. B checks
-   that it can read the live snapshot's schema (section 4) and sends `Ready`.
-   It holds no device and serves nothing yet.
+1. **Prepare:** svcd has B's binary check that it can read the live
+   snapshot's schema (section 4), then starts netd B in a fresh job from its
+   manifest. B sends `Ready`. It holds no device and serves nothing yet.
 2. **Freeze:** svcd sends `Freeze` to A. A finishes its current pass (at most
    one RX batch of 64 frames), stops polling, serializes its state with its ring
    indices and the time into svcd's buffer, and answers `Frozen`. A missing answer within 5 ms
@@ -102,6 +102,8 @@ session sees a keystroke arrive a few ms late.
 `svc/src/svcd.ritz`; netd's ends in `system/src/netd_control.ritz` and
 `netd.ritz`):
 
+- **Check.** svcd asks A for its state's schema and runs B's binary on it in
+  a sandbox (section 4). A refusal ends the swap here, A untouched.
 - **Prepare.** svcd starts B, its own copy of PATH once PATH's signature
   holds (section 4), with `--adopt` and a control page. B maps
   nothing: the kernel lays the device's link page at `DRV_RING_BASE`, a
@@ -186,11 +188,29 @@ never the path it was handed.
 
 **No migration chain (W6).** Compatibility comes from the tagged records: a new
 field is optional with a default, and becomes required only when a reader
-without it would be wrong. Before Freeze, svcd asks B whether it can read the
-live snapshot's schema and refuses the swap if it cannot, naming the field;
-`--stop-start` then restarts netd and drops connections. Rolling back is just a
-swap to the old binary, checked the same way. A host test pins it: v1 → v2 (a
-field added) → v1 with a TCP stream open.
+without it would be wrong. Each record type is a `RecordSpec`
+(`netstack/src/snap.ritz`): its tag, name, fields, which fields it needs, and
+whether a reader may skip the record whole. The readers decode by it, and
+`netstack/src/schema.ritz` describes it, so the two cannot disagree. To add a
+field, add its name at the end of the record's table.
+
+Before Freeze, svcd asks the live netd for its schema (`Schema` on the control
+page) and starts the swap's binary as `netd --check-schema LEN`, in a sandbox
+job with that description and nothing else. It is a process of its own
+because the successor may map no shared memory before it holds the device
+(section 3). The binary checks the description against its own: a required
+record or field that only one side has refuses the swap, in either direction,
+and an optional one is skipped or defaulted. svcd's verdict names the field,
+the live netd never freezes, and `svc swap --stop-start` then starts the
+binary afresh and drops connections. A binary or a live netd too old to know
+the check is refused the same way. Rolling back is just a swap to the old
+binary, checked the same way.
+
+`netstack.tcp.snapshot`'s `NextField` stands in for a build one field newer:
+the host test runs v1 -> v2 -> v2 -> v1 under a 16 MiB transfer
+(`netstack/test/test_tcp_snapshot.ritz`), and
+`tools/test_netd_swap_live_boot.sh` swaps to `/test/netd_next` and back under
+its stream, with `/test/netd_strict`, whose field is required, refused.
 
 ## 5. Crashes (W7)
 
@@ -242,7 +262,7 @@ SSH output has no gap longer than the logged blackout, `rperf` completes
 byte-exact, and no connection resets.
 
 `tools/test_netd_swap_live_boot.sh` covers this today with stand-ins:
-three swaps of the same build under a 1 GiB byte-checked stream and a
+three swaps, to the same build, to one a field newer and back, under a 1 GiB byte-checked stream and a
 100 ms ticker echoed through netd (the longest echo wait measured on the
 host), every blackout under 20 ms. The SSH session and the third swap
 from a guest build are not in it yet.

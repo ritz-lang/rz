@@ -64,8 +64,8 @@ import svc_manifest { CapGrant, CapKind, Managed, Manifest, parse_manifest, serv
 import svc_restart { Restarts, Verdict, restarts_new }
 import svc_rehearse { Action, Clearance, Ledger, Outcome, Request, ledger_new }
 import svcd_trial {
-    Candidate, ControlShm, CopyError, Finish, Queued, StateCopy, STATE_COPY_BYTES, control_new,
-    finish_request, make_requests_dir, next_request, start_candidate,
+    Candidate, ControlShm, CopyError, Finish, Queued, SchemaError, StateCopy, STATE_COPY_BYTES,
+    check_schema, control_new, finish_request, make_requests_dir, next_request, start_candidate,
 }
 import svcd_binary {
     BinaryCopy, BinaryError, drop_copy, make_binary_dir, rehearsal_copy, verified_copy,
@@ -510,7 +510,8 @@ fn serve_requests(desk: @&Desk, services: @&Vec<Service>, holdings: @Holdings, n
         Rehearse(state) => begin_rehearsal(desk, @services[at], holdings, path, binary, state)
         Swap(skip) =>
             let limit: i64 = req.freeze_ms.unwrap_or(FREEZE_LIMIT_MS)
-            swap(desk, @&services[at], holdings, path, binary, skip, limit, now_ms)
+            let how: SwapHow = if req.stop_start then SwapHow.StopStart else SwapHow.Live(limit)
+            swap(desk, @&services[at], holdings, path, binary, skip, how, now_ms)
         Restart => pass
 
 # Start a rehearsal of svcd's copy of `binary` as `service`, with a copy
@@ -594,13 +595,18 @@ fn end_rehearsal(desk: @&Desk, trial: @Trial, finish: Finish)
     let outcome: Outcome = if passed then Outcome.Passed else Outcome.Failed
     finish_request(trial.path.as_view(), outcome, why.as_view())
 
+# How a swap replaces the running service.
+enum SwapHow
+    Live(i64)                   # with its state, freezing it within this many ms
+    StopStart                   # afresh, dropping what it holds
+
 # A swap of `service` to `binary`, if the gate clears it: svcd copies the
 # binary once its signature holds and the gate is asked about the copy's
-# bytes, so the bytes that start are the bytes rehearsed. Live when the
-# service runs with a control page (live_swap), else stop-start.
+# bytes, so the bytes that start are the bytes rehearsed. Live when asked
+# and the service runs with a control page (live_swap), else stop-start.
 fn swap(
     desk: @&Desk, service: @&Service, holdings: @Holdings, path: StrView, binary: StrView,
-    skip: bool, freeze_ms: i64, now_ms: i64,
+    skip: bool, how: SwapHow, now_ms: i64,
 )
     let name: StrView = service.name()
     var why: String = string_new()
@@ -621,31 +627,52 @@ fn swap(
             format_into(@&why, "swap of {name} to {binary}: {refusal.name()}")
             finish_request(path, Outcome.Refused, why.as_view())
             return
-    let live: Option<Running> = match service.state
+    let started: Result<String, SwapError> = match how
+        Live(freeze_ms) =>
+            match live_process(service)
+                Some(running) => swap_live(service, holdings, running, copy, freeze_ms)
+                None => Ok(swap_afresh(service, copy, "not running live", now_ms))
+        StopStart => Ok(swap_afresh(service, copy, "as asked", now_ms))
+    match started
+        Ok(detail) =>
+            format_into(@&why, "swap of {name} to {binary} ({cleared}): {detail.as_view()}")
+            finish_request(path, Outcome.Passed, why.as_view())
+        Err(e) =>
+            let detail: String = e.describe(name)
+            format_into(@&why, "swap of {name} to {binary}: {detail.as_view()}")
+            finish_request(path, e.outcome(), why.as_view())
+
+# `service`'s process, when it runs with the control page a live swap needs.
+fn live_process(service: @Service) -> Option<Running>
+    match service.state
         Up(running) => if running.control.is_some() then Some(running) else None
         Waiting(_) => None
         Stopped | Failed => None
-    let running: Running = match live
-        Some(r) => r
-        None =>
-            stop_start(service, copy)
-            service.state = State.Waiting(now_ms)
-            format_into(@&why, "swap of {name} to {binary} ({cleared}): ")
-            format_into(@&why, "not running live, restarting stop-start from {service.program()}")
-            finish_request(path, Outcome.Passed, why.as_view())
-            return
+
+# Swap `running` live for `copy`, which is dropped if that fails: what was
+# done, for the verdict.
+fn swap_live(
+    service: @&Service, holdings: @Holdings, running: Running, copy: BinaryCopy, freeze_ms: i64,
+) -> Result<String, SwapError>
     match live_swap(service, holdings, running, copy.path.as_view(), freeze_ms)
         Ok(took) =>
             service.take_copy(copy)
-            format_into(@&why, "swap of {name} to {binary} ({cleared}): live ")
-            format_into(@&why, "from {service.program()}, blackout {took.blackout_us} us ")
-            format_into(@&why, "(freeze {took.freeze_us} us, adopt {took.adopt_us} us)")
-            finish_request(path, Outcome.Passed, why.as_view())
+            var done: String = string_new()
+            format_into(@&done, "live from {service.program()}, blackout {took.blackout_us} us ")
+            format_into(@&done, "(freeze {took.freeze_us} us, adopt {took.adopt_us} us)")
+            Ok(done)
         Err(e) =>
             drop_copy(copy.path.as_view())
-            let detail: String = e.describe(name)
-            format_into(@&why, "swap of {name} to {binary}: {detail.as_view()}")
-            finish_request(path, Outcome.Failed, why.as_view())
+            Err(e)
+
+# End `service` and have the next tick start `copy`, `why` it is not live:
+# what was done, for the verdict.
+fn swap_afresh(service: @&Service, copy: BinaryCopy, why: StrView, now_ms: i64) -> String
+    stop_start(service, copy)
+    service.state = State.Waiting(now_ms)
+    var done: String = string_new()
+    format_into(@&done, "{why}, restarting stop-start from {service.program()}")
+    done
 
 # Run `service` from svcd's `copy` from now on, ending what runs now.
 fn stop_start(service: @&Service, copy: BinaryCopy)
@@ -687,6 +714,7 @@ struct SwapTook
 
 # Why a live swap did not happen, and what svcd did about it.
 enum SwapError
+    NotReadable(SchemaError)    # the binary cannot read the live state: nothing froze
     Buffer(Errno)               # no snapshot buffer, or it would not be granted
     NotStarted(StartError)      # the successor did not start
     NotReady                    # the successor did not say it was ready
@@ -695,9 +723,23 @@ enum SwapError
     Lost(CopyError)             # the device moved and the successor failed: restarting afresh
 
 impl SwapError
+    fn outcome(self: @SwapError) -> Outcome
+        match *self
+            NotReadable(_) => Outcome.Refused
+            Buffer(_) => Outcome.Failed
+            NotStarted(_) => Outcome.Failed
+            NotReady => Outcome.Failed
+            NotFrozen(_) => Outcome.Failed
+            NotAdopted(_) => Outcome.Failed
+            Lost(_) => Outcome.Failed
+
     fn describe(self: @SwapError, name: StrView) -> String
         var out: String = string_new()
         match *self
+            NotReadable(e) =>
+                let why: String = e.describe()
+                format_into(@&out, "{why.as_view()}; {name} keeps running (--stop-start ")
+                format_into(@&out, "restarts it from this binary, dropping connections)")
             Buffer(e) => format_into(@&out, "no snapshot buffer: {e.name()}")
             NotStarted(e) =>
                 let why: String = e.describe()
@@ -718,7 +760,8 @@ impl SwapError
 
 # Swap `running`, `service`'s live process, for one started from `program`,
 # svcd's copy of the swap's binary, with its state (docs/NETD_LIVE_SWAP.md
-# section 3): start the successor with --adopt and wait for it to say it is
+# section 3): have `program` check that it can read the live service's
+# state (section 4); start the successor with --adopt and wait for it to say it is
 # ready; Freeze the live service into a snapshot buffer within `freeze_ms`;
 # grant the successor that buffer and Adopt. On success the successor is
 # the service and the old process's job is ended; the caller makes
@@ -729,6 +772,10 @@ fn live_swap(
     service: @&Service, holdings: @Holdings, running: Running, program: StrView, freeze_ms: i64,
 ) -> Result<SwapTook, SwapError>
     let name: StrView = service.name()
+    let page_live: ControlShm = control_of(@running)
+    match check_schema(@holdings.system, program, @page_live, running.child.pid())
+        Ok(_) => pass
+        Err(e) => return Err(SwapError.NotReadable(e))
     let next: Running = match start_service(holdings, @service.manifest, program, true)
         Ok(r) => r
         Err(e) => return Err(SwapError.NotStarted(e))
@@ -738,7 +785,6 @@ fn live_swap(
     if not successor_ready(@next, @page_next)
         retire(next, name)
         return Err(SwapError.NotReady)
-    let page_live: ControlShm = control_of(@running)
     var snap: Snapshot = match freeze_live(@page_live, old_pid, freeze_ms)
         Ok(f) => f
         Err(e) =>
@@ -838,6 +884,7 @@ fn unanswered(e: @SwapError) -> bool
                 Buffer(_) => false
                 Notify(_) => false
                 Answer(_) => false
+        NotReadable(_) => false
         Buffer(_) => false
         NotStarted(_) => false
         NotReady => false

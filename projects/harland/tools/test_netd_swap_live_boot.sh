@@ -1,8 +1,8 @@
 #!/bin/bash
 # Boot Harland in mode=services with a virtio-net NIC: svcd starts netd with
 # a control page, and three /test/swap_check services beside it, and netd is
-# swapped live three times (docs/NETD_LIVE_SWAP.md sections 3 and 9) while
-# two connections through it carry traffic:
+# swapped live three times (docs/NETD_LIVE_SWAP.md sections 3, 4 and 9)
+# while two connections through it carry traffic:
 #
 #   - stream: the host sends STREAM_BYTES (1 GiB; 256 MiB on TCG) of a pattern
 #     (byte i is i mod 251) on 10.0.2.2:8091, and the guest checks every
@@ -11,17 +11,25 @@
 #     and times each line's echo: the longest wait is what a terminal
 #     session through netd would see.
 #
-# Once the stream runs, swap_check asks `svc swap netd --binary
-# /test/netd_signed --skip-rehearsal` three times, a second apart:
-# /bin/netd's bytes, signed for netd by a development chain made fresh for
+# Once the stream runs, swap_check asks `svc swap netd --binary PATH
+# --skip-rehearsal`, a second apart, to:
+#
+#   - /test/netd_signed, /bin/netd's bytes: the same build;
+#   - /test/netd_strict, whose connection record has a required field this
+#     build lacks: refused before Freeze, naming the field;
+#   - /test/netd_next, the same field optional: a build one newer;
+#   - /test/netd_signed again: the rollback.
+#
+# Each is signed for netd by a development chain made fresh for
 # this boot (tools/pkgkeys.py dev-root), since svcd swaps only to a binary
-# whose signature holds. Each swap freezes the live
+# whose signature holds. A swap freezes the live
 # netd, which writes its state and its virtio-net queues into a buffer svcd
 # granted; the successor takes the frozen device whole (no reset), every app
 # exchange with it, restores, and serves on. svcd logs each blackout, from
 # Freeze to the successor's answer to Adopt.
 #
-# The checks: three swaps, each logged with its blackout; every byte of the
+# The checks: three swaps, each logged with its blackout, and the schema
+# checks before them; the strict build refused; every byte of the
 # stream as sent, and the host saw no reset; every tick echoed, and no echo
 # waited longer than the longest blackout plus 250 ms of slack (the echo
 # shares the guest's CPUs with the stream's checker);
@@ -64,7 +72,10 @@ fi
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
-SWAPS="${SWAPS:-3}"
+# The binaries swapped to, in order; swap_check's `refused:` is one svcd
+# must refuse.
+STEPS=(/test/netd_signed refused:/test/netd_strict /test/netd_next /test/netd_signed)
+SWAPS=3
 ECHO_SLACK_MS=250
 # The live netd's freeze limit (section 3: 5 ms), and the blackout budget
 # (section 9: under 20 ms on KVM). TCG runs every instruction in software.
@@ -82,7 +93,8 @@ fi
 os_out_build
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/svcd.elf" "$INITRAMFS_BIN/netd.elf" \
-         "$INITRAMFS_BIN/svc.elf" "$INITRAMFS_TEST/swap_check.elf"; do
+         "$INITRAMFS_BIN/svc.elf" "$INITRAMFS_TEST/swap_check.elf" \
+         "$INITRAMFS_TEST/netd_next.elf" "$INITRAMFS_TEST/netd_strict.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -129,20 +141,26 @@ TOML
 }
 role swap_stream "\"stream\", \"$STREAM_BYTES\"" false
 role swap_echo "\"echo\"" false
-role swap_swap "\"swap\", \"$SWAPS\", \"$FREEZE_MS\"" true
+role swap_swap "\"swap\", \"$FREEZE_MS\"$(printf ', "%s"' "${STEPS[@]}")" true
 
 python3 "$HARLAND_DIR/tools/pkgkeys.py" dev-root --dir "$WORK/keys" >/dev/null \
     || { echo "FAIL: pkgkeys.py dev-root failed"; exit 1; }
-printf 'service = "netd"\nsha256 = "%s"\n' "$(sha256sum "$INITRAMFS_BIN/netd.elf" | cut -d' ' -f1)" \
-    >"$WORK/netd_signed.index"
-python3 "$HARLAND_DIR/tools/pkgkeys.py" sign-index --cert "$WORK/keys/release.cert" \
-    --signer "file:$WORK/keys/release.key" --index "$WORK/netd_signed.index" \
-    --out "$WORK/netd_signed.sig" >/dev/null \
-    || { echo "FAIL: pkgkeys.py sign-index failed"; exit 1; }
+# sign BINARY NAME: $WORK/NAME.sig vouches for BINARY's bytes as netd's.
+sign() {
+    printf 'service = "netd"\nsha256 = "%s"\n' "$(sha256sum "$1" | cut -d' ' -f1)" >"$WORK/$2.index"
+    python3 "$HARLAND_DIR/tools/pkgkeys.py" sign-index --cert "$WORK/keys/release.cert" \
+        --signer "file:$WORK/keys/release.key" --index "$WORK/$2.index" --out "$WORK/$2.sig" >/dev/null \
+        || { echo "FAIL: pkgkeys.py sign-index $2 failed"; exit 1; }
+}
+sign "$INITRAMFS_BIN/netd.elf" netd_signed
+sign "$INITRAMFS_TEST/netd_next.elf" netd_next
+sign "$INITRAMFS_TEST/netd_strict.elf" netd_strict
 
 files=(
     --file "$INITRAMFS_BIN/netd.elf:/test/netd_signed"
     --file "$WORK/netd_signed.sig:/test/netd_signed.sig"
+    --file "$WORK/netd_next.sig:/test/netd_next.sig"
+    --file "$WORK/netd_strict.sig:/test/netd_strict.sig"
 )
 for m in "$MANIFESTS"/*.toml; do
     files+=(--file "$m:/etc/services/$(basename "$m")")
@@ -312,9 +330,20 @@ grep -aqE "^\[netd\] (not adopted|adopt failed)" "$LOG" && ok=0
 # Three swaps, each with its blackout.
 swapped=$(grep -acE "^\[svcd\] swapped netd pid [0-9]+ for pid [0-9]+: blackout [0-9]+ us" "$LOG")
 [ "$swapped" -eq "$SWAPS" ] || fail "svcd swapped netd $swapped time(s), not $SWAPS"
-for k in $(seq 1 "$SWAPS"); do
-    has "[swap_check] swap $k passed" || fail "swap $k did not pass"
+for step in "${STEPS[@]}"; do
+    has "[swap_check] swap $step went as it should" || fail "the swap $step did not go as it should"
 done
+# What each binary made of the live state before anything froze: the same
+# build reads it whole, the newer one defaults its new field, the rollback
+# skips it, and the strict one refuses and is named to the operator.
+reads=$(grep -aoE "^\[netd\] schema check: .*" "$LOG" | sed 's/^\[netd\] schema check: //')
+[ "$reads" = "the live state reads: 0 fields skipped, 0 defaulted
+refused: this build's required field conn.next is not in the state
+the live state reads: 0 fields skipped, 1 defaulted
+the live state reads: 1 fields skipped, 0 defaulted" ] || { fail "the schema checks were not the four expected:"; echo "$reads"; }
+has "[svcd] refused: swap of netd to /test/netd_strict: the binary cannot read the live state: this build's required field conn.next is not in the state; netd keeps running" \
+    || fail "svcd did not refuse the strict build naming the field"
+grep -aq "thawed" "$LOG" && fail "a refused swap froze netd"
 blackouts=$(grep -aoE "^\[svcd\] swapped netd .*: blackout [0-9]+ us" "$LOG" | grep -oE "[0-9]+ us$" | grep -oE "[0-9]+")
 worst_us=0
 for b in $blackouts; do
@@ -363,6 +392,8 @@ if [ "$ok" -eq 0 ]; then
     tail -n 20 "$WORK/qemu.log" 2>/dev/null
     exit 1
 fi
+echo "PASS: a build that requires a field the live state lacks was refused before Freeze, naming it"
+echo "PASS: netd swapped live to a build with a new field and back"
 echo "PASS: netd swapped live $SWAPS times, worst blackout $worst_us us (freeze limit $FREEZE_MS ms, $ACCEL)"
 echo "PASS: $STREAM_BYTES bytes streamed through the swaps, every byte as sent, no reset"
 echo "PASS: every tick echoed, the longest wait $longest ms"

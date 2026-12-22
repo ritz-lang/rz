@@ -1,0 +1,217 @@
+# Harland netstack: the snapshot's schema, checked before a swap
+# (docs/NETD_LIVE_SWAP.md section 4)
+#
+# A netd describes the records it writes: each record's tag, name and
+# fields, which of them are required. The successor checks that description
+# against its own before anything is frozen. The rule is symmetric: a
+# required record or field that only one side has is refused by name; an
+# optional one is skipped, or defaulted, by the side that reads.
+#
+# A description is itself a snapshot of TAG_SCHEMA records, so a reader of
+# descriptions skips what it does not know in them, too. It comes from
+# another build, and is read as untrusted bytes.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.snapshot { SnapError, SnapReader, SnapRecord, SnapWriter, snap_reader }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { SplitIter, StrView, strview_from_bytes }
+import netstack.snap {
+    Fields, MAX_FIELDS, RecordSpec, leading, needs_tag, put_flag, put_u64,
+}
+
+pub const TAG_SCHEMA: u16 = 0x01
+
+const S_TAG: i64 = 1
+const S_NAME: i64 = 2
+const S_FIELDS: i64 = 3
+const S_NEEDS: i64 = 4
+const S_REQUIRED: i64 = 5
+const SCHEMA_FIELDS: [5]StrView = ["tag", "name", "fields", "needs", "required"]
+
+# Between two field names in S_FIELDS.
+const SEPARATOR: u8 = ' '
+# The most bytes of S_FIELDS: MAX_FIELDS names of 31 bytes.
+const NAMES_MAX: i64 = 2048
+
+# A record, or one of its fields. The names view the description they were
+# read from.
+pub struct SchemaItem
+    record: StrView
+    field: Option<StrView>
+
+impl SchemaItem
+    # "record conn" or "field conn.slot".
+    fn text(self: @SchemaItem) -> String
+        var out: String = string_new()
+        match self.field
+            Some(f) => format_into(@&out, "field {self.record}.{f}")
+            None => format_into(@&out, "record {self.record}")
+        out
+
+# Why a build cannot read another's state.
+pub enum SchemaRefusal
+    Malformed                        # not a description
+    Unknown(SchemaItem)              # the state's, required, unknown to this build
+    Missing(SchemaItem)              # this build's, required, absent from the state
+
+impl SchemaRefusal
+    # The refusal in one line, naming the record or field.
+    pub fn describe(self: @SchemaRefusal) -> String
+        var out: String = string_new()
+        match *self
+            Malformed => format_into(@&out, "the state's schema is malformed")
+            Unknown(item) =>
+                let what: String = item.text()
+                format_into(@&out, "the state's required {what.as_view()} is unknown to this build")
+            Missing(item) =>
+                let what: String = item.text()
+                format_into(@&out, "this build's required {what.as_view()} is not in the state")
+        out
+
+# How a readable state differs from what this build writes, in fields.
+pub struct SchemaMatch
+    skipped: i64                     # the state's, unknown to this build
+    defaulted: i64                   # this build's, absent from the state
+
+# One record's description, as read. The text views the description.
+struct Described
+    tag: u64
+    name: StrView
+    fields: StrView                  # the names, SEPARATOR between them
+    count: i64
+    needs: u64
+    required: bool
+
+impl Described
+    # Tag `tag`'s name, `tag` in 1..count + 1.
+    fn field_name(self: @Described, tag: i64) -> StrView
+        var names: SplitIter = self.fields.split(SEPARATOR)
+        for _ in 1..tag
+            let _ = names.next()
+        names.next().unwrap_or("")
+
+fn schema_spec() -> RecordSpec
+    RecordSpec {
+        tag: TAG_SCHEMA, name: "schema", fields: @SCHEMA_FIELDS, needs: leading(S_NEEDS),
+        required: true,
+    }
+
+# Describe `spec`'s record to `w`. CapExceeded when its field names do not
+# fit a description.
+pub fn schema_put(w: @&SnapWriter, spec: RecordSpec) -> Result<(), SnapError>
+    var text: [NAMES_MAX]u8 = [0; NAMES_MAX]
+    let room: [u8] = @text
+    var len: i64 = 0
+    for i in 0..spec.fields.len
+        let name: [u8] = spec.fields[i].as_bytes()
+        if name.len + 1 > NAMES_MAX - len
+            return Err(SnapError.CapExceeded)
+        if i > 0
+            room[len] = SEPARATOR
+            len += 1
+        room[len..len + name.len].copy_from(name)
+        len += name.len
+    w.begin(TAG_SCHEMA)?
+    put_u64(w, S_TAG, spec.tag as u64)?
+    w.put_bytes(S_NAME as u16, spec.name.as_bytes())?
+    w.put_bytes(S_FIELDS as u16, room[0..len])?
+    put_u64(w, S_NEEDS, spec.needs)?
+    put_flag(w, S_REQUIRED, spec.required)?
+    w.end()
+
+# Whether a build that describes itself as `own` can read a state described
+# as `live`: how the two differ, or the first required record or field that
+# one of them lacks.
+pub fn schema_check(live: [u8], own: [u8]) -> Result<SchemaMatch, SchemaRefusal>
+    let skipped: i64 = match surplus(live, own)?
+        Fields(n) => n
+        Required(item) => return Err(SchemaRefusal.Unknown(item))
+    let defaulted: i64 = match surplus(own, live)?
+        Fields(n) => n
+        Required(item) => return Err(SchemaRefusal.Missing(item))
+    Ok(SchemaMatch { skipped: skipped, defaulted: defaulted })
+
+# What one description has and another lacks.
+enum Surplus
+    Fields(i64)                      # so many fields, all optional
+    Required(SchemaItem)             # a required one, the first
+
+# What `schema` has that `other` lacks.
+fn surplus(schema: [u8], other: [u8]) -> Result<Surplus, SchemaRefusal>
+    var optional: i64 = 0
+    var reader: SnapReader = opened(schema)?
+    loop
+        let record: Described = match next_described(@&reader)?
+            Some(d) => d
+            None => return Ok(Surplus.Fields(optional))
+        let known: i64 = match described_as(other, record.tag)?
+            Some(d) => d.count
+            None =>
+                if record.required
+                    let item = SchemaItem { record: record.name, field: None }
+                    return Ok(Surplus.Required(item))
+                optional += record.count
+                continue
+        for tag in known + 1..record.count + 1
+            if needs_tag(record.needs, tag)
+                let field: StrView = record.field_name(tag)
+                let item = SchemaItem { record: record.name, field: Some(field) }
+                return Ok(Surplus.Required(item))
+            optional += 1
+
+fn opened(schema: [u8]) -> Result<SnapReader, SchemaRefusal>
+    match snap_reader(schema)
+        Ok(r) => Ok(r)
+        Err(_) => Err(SchemaRefusal.Malformed)
+
+# The description of record `tag` in `schema`, None when it has none.
+fn described_as(schema: [u8], tag: u64) -> Result<Option<Described>, SchemaRefusal>
+    var reader: SnapReader = opened(schema)?
+    loop
+        match next_described(@&reader)?
+            Some(d) =>
+                if d.tag == tag
+                    return Ok(Some(d))
+            None => return Ok(None)
+
+# The next record description in `reader`, None at the end. Any other
+# record is skipped.
+fn next_described(reader: @&SnapReader) -> Result<Option<Described>, SchemaRefusal>
+    loop
+        let next: Option<SnapRecord> = match reader.next()
+            Ok(n) => n
+            Err(_) => return Err(SchemaRefusal.Malformed)
+        let record: SnapRecord = match next
+            Some(r) => r
+            None => return Ok(None)
+        if record.type_tag == TAG_SCHEMA
+            return Ok(Some(described(record.body)?))
+
+fn described(body: [u8]) -> Result<Described, SchemaRefusal>
+    var f: Fields
+    let spec = schema_spec()
+    match f.load(body, @spec)
+        Ok(_) => pass
+        Err(_) => return Err(SchemaRefusal.Malformed)
+    let name: StrView = text_of(@f, S_NAME, body)?
+    let fields: StrView = text_of(@f, S_FIELDS, body)?
+    var count: i64 = 1
+    for b in fields
+        if b == SEPARATOR
+            count += 1
+    if count > MAX_FIELDS
+        return Err(SchemaRefusal.Malformed)
+    let needs: u64 = f.num(S_NEEDS, 0)
+    for tag in count + 1..MAX_FIELDS + 1
+        if needs_tag(needs, tag)
+            return Err(SchemaRefusal.Malformed)
+    Ok(Described {
+        tag: f.num(S_TAG, 0), name: name, fields: fields, count: count, needs: needs,
+        required: f.num(S_REQUIRED, 0) != 0,
+    })
+
+fn text_of(f: @Fields, tag: i64, body: [u8]) -> Result<StrView, SchemaRefusal>
+    match f.bytes(tag, body)
+        Some(raw) => Ok(strview_from_bytes(raw))
+        None => Err(SchemaRefusal.Malformed)

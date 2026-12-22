@@ -4,16 +4,21 @@
 # `swap_at` of them, its connection is written to a snapshot, its send slot
 # is given back, and a connection restored from the snapshot into a fresh
 # table takes its place. `swap_at` of -1 is the control run: no swap.
+#
+# run_swaps makes several, each to a build of its own (section 4): the build
+# to come checks the running one's schema first, and one that cannot read it
+# is refused with the running connection untouched.
 
 import ritzlib.result { Result }
-import ritzlib.snapshot { snap_writer }
+import ritzlib.snapshot { SnapError, snap_writer }
+import netstack.schema { schema_check }
 import netstack.linksim { Link, LinkFaults, LinkCounters, LINK_FRAME_MAX }
 import netstack.snap { RestoreError }
 import netstack.tcp.bulk { BulkPeer, BulkStream, BulkError }
 import netstack.tcp.conn { earlier }
 import netstack.tcp.table { ConnTable }
-import netstack.tcp.snapshot { conn_snapshot }
-import netstack.tcp.table_snapshot { table_restore }
+import netstack.tcp.snapshot { NextField, conn_snapshot, g_next_field }
+import netstack.tcp.table_snapshot { table_restore, table_schema }
 import test.support.transfer {
     client_conn, server_conn, CLIENT_TAG, SERVER_TAG, SERVER_PORT, SERVER_SEED_MIX, SIM_LIMIT_MS,
 }
@@ -21,13 +26,31 @@ import test.support.transfer {
 
 const SNAP_BUF: i64 = 1048576
 const BUILD: u64 = 0xB11D
+const SCHEMA_BUF: i64 = 4096
 
 var g_snap: [SNAP_BUF]u8
 var g_restored: ConnTable
+var g_live_schema: [SCHEMA_BUF]u8
+var g_own_schema: [SCHEMA_BUF]u8
+
+# A build of the stack: this one, or one whose connection record has a field
+# more.
+pub enum Build
+    This
+    Newer
+    NewerRequired
+
+# A swap to `to` once the client has handed the core `at` bytes.
+pub struct SwapTo
+    at: i64
+    to: Build
 
 # What a run measured.
 pub struct Handover
-    swapped: bool
+    swaps: i64
+    refused: i64                # swaps the schema check refused
+    next_read: i64              # the newer field, read by a build that knows it
+    next_defaulted: i64         # and defaulted, from a state without it
     snapshot_bytes: i64
     c2s: LinkCounters
     s2c: LinkCounters
@@ -41,6 +64,7 @@ pub enum HandoverError
     Peer(BulkError)
     Refused(RestoreError)
     SnapshotFailed
+    SchemaFailed
     Stalled
     TimedOut
 
@@ -49,9 +73,27 @@ fn peer_ok(r: Result<(), BulkError>) -> Result<(), HandoverError>
         Ok(_) => Ok(())
         Err(e) => Err(HandoverError.Peer(e))
 
+fn become(build: Build)
+    g_next_field = match build
+        This => None
+        Newer => Some(NextField { required: false, read: 0, defaulted: 0 })
+        NewerRequired => Some(NextField { required: true, read: 0, defaulted: 0 })
+
+fn describe_into(buf: [u8]) -> Result<[u8], SnapError>
+    var w = snap_writer(buf, BUILD)?
+    table_schema(@&w)?
+    let n = w.finish()?
+    Ok(buf[0..n])
+
+# This build's schema, in `buf`.
+fn schema_into(buf: [u8]) -> Result<[u8], HandoverError>
+    match describe_into(buf)
+        Ok(schema) => Ok(schema)
+        Err(_) => Err(HandoverError.SchemaFailed)
+
 # Swap the client's connection for its restored copy. Returns the snapshot
 # size.
-fn swap(client: @&BulkPeer, now: u64) -> Result<i64, HandoverError>
+fn swap(client: @&BulkPeer, now: u64, to: Build) -> Result<i64, HandoverError>
     let buf: [u8] = @g_snap
     var w = match snap_writer(buf, BUILD)
         Ok(w) => w
@@ -63,6 +105,7 @@ fn swap(client: @&BulkPeer, now: u64) -> Result<i64, HandoverError>
         Ok(n) => n
         Err(_) => return Err(HandoverError.SnapshotFailed)
     client.conn.release_send()
+    become(to)
     g_restored.init()
     match table_restore(@&g_restored, buf[0..n], now)
         Ok(_) => pass
@@ -70,8 +113,32 @@ fn swap(client: @&BulkPeer, now: u64) -> Result<i64, HandoverError>
     client.conn = g_restored.conns[0]
     Ok(n)
 
+# True when the build `to` can read what the running build, `from`, writes.
+fn readable(from: Build, to: Build) -> Result<bool, HandoverError>
+    let live = schema_into(@g_live_schema)?
+    become(to)
+    let own = schema_into(@g_own_schema)?
+    let check = schema_check(live, own)
+    become(from)
+    Ok(check.is_ok())
+
 pub fn run_handover(
     bytes: i64, swap_at: i64, faults: LinkFaults, seed: u64
+) -> Result<Handover, HandoverError>
+    let once: [SwapTo] = [SwapTo { at: swap_at, to: Build.This }]
+    run_swaps(bytes, if swap_at >= 0 then once else once[0..0], faults, seed)
+
+# The transfer, starting on this build, with the swaps of `plan` in order.
+pub fn run_swaps(
+    bytes: i64, plan: [SwapTo], faults: LinkFaults, seed: u64
+) -> Result<Handover, HandoverError>
+    become(Build.This)
+    let result = run_plan(bytes, plan, faults, seed)
+    become(Build.This)
+    result
+
+fn run_plan(
+    bytes: i64, plan: [SwapTo], faults: LinkFaults, seed: u64
 ) -> Result<Handover, HandoverError>
     let up = BulkStream { tag: CLIENT_TAG, total: bytes }
     let down = BulkStream { tag: SERVER_TAG, total: 0 }
@@ -80,7 +147,12 @@ pub fn run_handover(
     var c2s = Link.new(faults, seed)
     var s2c = Link.new(faults, seed ^ SERVER_SEED_MIX)
     var now: u64 = 0
-    var swapped = false
+    var running = Build.This
+    var planned: i64 = 0
+    var swaps: i64 = 0
+    var refused: i64 = 0
+    var next_read: i64 = 0
+    var next_defaulted: i64 = 0
     var snapshot_bytes: i64 = 0
     var rx_buf: [LINK_FRAME_MAX]u8 = [0; LINK_FRAME_MAX]
     let rx: [u8] = @rx_buf
@@ -104,9 +176,20 @@ pub fn run_handover(
         peer_ok(server.on_due_timer(@&s2c, now))?
         peer_ok(client.pump(@&c2s, now))?
         peer_ok(server.pump(@&s2c, now))?
-        if swap_at >= 0 and not swapped and client.sent >= swap_at
-            snapshot_bytes = swap(@&client, now)?
-            swapped = true
+        if planned < plan.len and client.sent >= plan[planned].at
+            let to = plan[planned].to
+            planned += 1
+            if readable(running, to)?
+                snapshot_bytes = swap(@&client, now, to)?
+                running = to
+                swaps += 1
+                match g_next_field
+                    Some(next) =>
+                        next_read += next.read
+                        next_defaulted += next.defaulted
+                    None => pass
+            else
+                refused += 1
         let next = earlier(
             earlier(c2s.next_due(), s2c.next_due()),
             earlier(client.next_deadline(), server.next_deadline()),
@@ -119,7 +202,10 @@ pub fn run_handover(
                 if not (client.conn.is_closed() and server.conn.is_closed())
                     return Err(HandoverError.Stalled)
     Ok(Handover {
-        swapped: swapped,
+        swaps: swaps,
+        refused: refused,
+        next_read: next_read,
+        next_defaulted: next_defaulted,
         snapshot_bytes: snapshot_bytes,
         c2s: c2s.counters,
         s2c: s2c.counters,

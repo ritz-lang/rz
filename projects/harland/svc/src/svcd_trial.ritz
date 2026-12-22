@@ -9,6 +9,9 @@
 # business to rehearse itself (netd: `--rehearse [--state LEN]`) and to
 # exit 0 when it would serve; svcd ends its job after REHEARSAL_LIMIT_MS
 # whatever it is doing.
+#
+# A swap's binary is asked first, in the same sandbox, whether it can read
+# the live service's state (check_schema): what comes back is untrusted.
 
 import ritzlib.cap { CapHandle, CAP_RIGHT_GRANT }
 import ritzlib.command { Child, Command, command }
@@ -28,7 +31,10 @@ import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_millis }
 import ritzlib.instant { Instant }
 import driver_abi.wait { WaitEvent, WaitRequest, WaitSource }
-import svc_control { AnswerError, Control, ControlOp, CONTROL_BYTES, LAPS_MAX, control_at }
+import svc_control {
+    AnswerError, CHECK_SCHEMA_FLAG, CONTROL_BYTES, Control, ControlOp, EXIT_SCHEMA_READS,
+    EXIT_SCHEMA_REFUSED, LAPS_MAX, SCHEMA_BYTES, control_at, refusal_in,
+}
 import svc_rehearse {
     Outcome, Request, REQUESTS_SUBDIR, REQUEST_SUFFIX, VERDICT_SUFFIX, parse_request,
 }
@@ -80,10 +86,20 @@ impl ControlShm
     # for it. The service keeps serving throughout. Harland only: the
     # buffer is a shared object; tools/test_netd_rehearse_boot.sh runs it.
     pub fn copy_state(self: @ControlShm, pid: i32) -> Result<StateCopy, CopyError>
-        var buffer: Shm = match Shm.create(STATE_COPY_BYTES)
+        self.copy_of(ControlOp.SnapshotCopy, STATE_COPY_BYTES, pid)
+
+    # Ask the service `pid` on this page what its state is made of, as
+    # copy_state asks for the state.
+    pub fn copy_schema(self: @ControlShm, pid: i32) -> Result<StateCopy, CopyError>
+        self.copy_of(ControlOp.Schema, SCHEMA_BYTES, pid)
+
+    fn copy_of(
+        self: @ControlShm, op: ControlOp, bytes: i64, pid: i32,
+    ) -> Result<StateCopy, CopyError>
+        var buffer: Shm = match Shm.create(bytes)
             Ok(s) => s
             Err(e) => return Err(CopyError.Buffer(e))
-        match ask_copy(self, @buffer, pid)
+        match ask_copy(self, op, @buffer, pid)
             Ok(seq) =>
                 match await_copy(@self.page, seq)
                     Ok(len) => return Ok(StateCopy { buffer: buffer, len: len })
@@ -190,13 +206,15 @@ pub struct StateCopy
     buffer: Shm
     len: u64
 
-# Grant `buffer` to the service and ask for the copy in it: the request's
+# Grant `buffer` to the service and ask `op`, which fills it: the request's
 # sequence.
-fn ask_copy(control: @ControlShm, buffer: @Shm, pid: i32) -> Result<u32, CopyError>
+fn ask_copy(
+    control: @ControlShm, op: ControlOp, buffer: @Shm, pid: i32,
+) -> Result<u32, CopyError>
     let theirs: i64 = match buffer.grant_to(pid, SHM_RIGHT_READ | SHM_RIGHT_WRITE)
         Ok(h) => h
         Err(e) => return Err(CopyError.Buffer(e))
-    let seq: u32 = control.page.ask_snapshot_copy(theirs as u64, STATE_COPY_BYTES as u64)
+    let seq: u32 = control.page.ask(op, theirs as u64, buffer.size() as u64, 0)
     match shm_notify(control.shm.handle as u64, EVENT_DATA)
         Ok(_) => Ok(seq)
         Err(e) => Err(CopyError.Notify(e))
@@ -222,6 +240,11 @@ pub struct Candidate
     started_ms: i64
     state: Option<StateCopy>
 
+# What a candidate is started to do.
+enum Task
+    Rehearse
+    CheckSchema
+
 # Start `binary` as a rehearsal candidate in a fresh job under `system`:
 # `binary --rehearse`, and with a state copy `--state LEN` and the copy
 # seeded read-only, and nothing else. The copy is the candidate's to drop;
@@ -230,7 +253,7 @@ pub struct Candidate
 pub fn start_candidate(
     system: @Job, binary: StrView, state: Option<StateCopy>,
 ) -> Result<Candidate, Errno>
-    match spawn_candidate(system, binary, state)
+    match spawn_candidate(system, binary, Task.Rehearse, state)
         Ok(c) => Ok(c)
         Err(e) =>
             drop_copy(state)
@@ -244,21 +267,28 @@ fn drop_copy(state: Option<StateCopy>)
         None => pass
 
 fn spawn_candidate(
-    system: @Job, binary: StrView, state: Option<StateCopy>,
+    system: @Job, binary: StrView, task: Task, state: Option<StateCopy>,
 ) -> Result<Candidate, Errno>
     let job: Job = system.create_child()?
     var len_text: String = string_new()
     var argv: Vec<StrView> = vec_new<StrView>()
     argv.push(binary)
-    argv.push("--rehearse")
+    var rights: u32 = (SHM_RIGHT_READ as u32) | CAP_RIGHT_GRANT
+    match task
+        Rehearse => argv.push("--rehearse")
+        CheckSchema =>
+            argv.push(CHECK_SCHEMA_FLAG)
+            rights = rights | (SHM_RIGHT_WRITE as u32)
     var seed: Option<CapHandle> = None
     match state
         Some(copy) =>
             format_into(@&len_text, "{copy.len}")
-            argv.push("--state")
+            match task
+                Rehearse => argv.push("--state")
+                CheckSchema => pass
             argv.push(len_text.as_view())
             let own: CapHandle = CapHandle.from_packed(copy.buffer.handle as u64)
-            match own.narrow((SHM_RIGHT_READ as u32) | CAP_RIGHT_GRANT)
+            match own.narrow(rights)
                 Ok(h) => seed = Some(h)
                 Err(e) =>
                     end_quietly(@job)
@@ -311,6 +341,19 @@ impl Candidate
             None => pass
         found
 
+    # The exit status, waited for at most `limit_ms`; None when it ran on or
+    # was lost.
+    fn exit_within(self: @&Candidate, limit_ms: i64) -> Option<i32>
+        while now_millis() - self.started_ms < limit_ms
+            match self.child.try_wait()
+                Ok(exited) =>
+                    match exited
+                        Some(code) => return Some(code)
+                        None => pass
+                Err(_) => return None
+            sleep_ms(CHECK_POLL_MS)
+        None
+
     fn finish_of(self: @&Candidate, now_ms: i64) -> Option<Finish>
         let exited: Option<i32> = match self.child.try_wait()
             Ok(e) => e
@@ -320,6 +363,68 @@ impl Candidate
             None =>
                 let late: bool = now_ms - self.started_ms >= REHEARSAL_LIMIT_MS
                 if late then Some(Finish.TimedOut) else None
+
+# How long a binary has to check a schema, in ms.
+const CHECK_LIMIT_MS: i64 = 10000
+const CHECK_POLL_MS: i64 = 5
+
+# Why a binary may not take over a live service's state.
+pub enum SchemaError
+    NoSchema(CopyError)         # the live service did not describe its state
+    NotStarted(Errno)
+    NoVerdict                   # it did not finish, or exited as no schema check does
+    Unreadable(String)          # it cannot read that state, and why
+
+impl SchemaError
+    pub fn describe(self: @SchemaError) -> String
+        var out: String = string_new()
+        match *self
+            NoSchema(e) =>
+                let why: String = e.describe()
+                format_into(@&out, "the live state is not described: {why.as_view()}")
+            NotStarted(e) => format_into(@&out, "the schema check did not start: {e.name()}")
+            NoVerdict => format_into(@&out, "the binary did not check the live state's schema")
+            Unreadable(why) =>
+                format_into(@&out, "the binary cannot read the live state: {why.as_view()}")
+        out
+
+# Ask `binary`, in a sandbox like a candidate's, whether it can read the
+# state of the service `pid` on `control`'s page. Waits for its answer; the
+# service keeps serving. Harland only; tools/test_netd_swap_live_boot.sh
+# runs it.
+pub fn check_schema(
+    system: @Job, binary: StrView, control: @ControlShm, pid: i32,
+) -> Result<(), SchemaError>
+    let schema: StateCopy = match control.copy_schema(pid)
+        Ok(s) => s
+        Err(e) => return Err(SchemaError.NoSchema(e))
+    let buffer: Shm = schema.buffer
+    var checker: Candidate = match spawn_candidate(system, binary, Task.CheckSchema, Some(schema))
+        Ok(c) => c
+        Err(e) =>
+            drop_copy(Some(schema))
+            return Err(SchemaError.NotStarted(e))
+    let code: Option<i32> = checker.exit_within(CHECK_LIMIT_MS)
+    end_quietly(@checker.job)
+    let verdict: Result<(), SchemaError> = schema_verdict(code, @buffer)
+    drop_copy(Some(schema))
+    verdict
+
+# What a schema check that exited `code` says, its refusal in `buffer`.
+fn schema_verdict(code: Option<i32>, buffer: @Shm) -> Result<(), SchemaError>
+    match code
+        Some(c) =>
+            if c == EXIT_SCHEMA_READS
+                return Ok(())
+            if c != EXIT_SCHEMA_REFUSED
+                return Err(SchemaError.NoVerdict)
+        None => return Err(SchemaError.NoVerdict)
+    match buffer.map()
+        Ok(bytes) =>
+            match refusal_in(bytes)
+                Some(why) => Err(SchemaError.Unreadable(why))
+                None => Err(SchemaError.NoVerdict)
+        Err(_) => Err(SchemaError.NoVerdict)
 
 # A request waiting in the queue: its file and what it asks, or why it is
 # refused.
