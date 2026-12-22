@@ -7,7 +7,7 @@
 import ritzlib.errno
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net_addr { Ipv4Addr }
-import ritzlib.fs { chdir, cwd, is_file, read_file, write_file }
+import ritzlib.fs { chdir, cwd, is_file, path_join, read_file, write_file }
 import ritzlib.os.env { env_get }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -21,9 +21,10 @@ import lib.images { lx_images, lx_ps, lx_pull, lx_rm, lx_rmi, lx_run }
 import lib.etcnet { HostEntry, IslandNames }
 import lib.hostnet { join_bridge }
 import lib.island { BridgePort, LxRun, island_env, parse_lx, path_in, script_argv }
-import lib.launch { GuestEnv, Launch, guest_env, plan_launch, run_bridged, run_in_terminal }
+import lib.launch { GuestEnv, Launch, guest_env, plan_launch, require_vm, run_bridged }
+import lib.launch { run_in_terminal }
 import lib.linuxcmd {
-    LinuxError, EXIT_NOT_STARTED, LXK_PATH, ROOT_DIR, ROOT_MARK, alpine_binds, guest_home,
+    AlpineHome, LinuxError, EXIT_NOT_STARTED, LXK_PATH, ROOT_MARK, alpine_home, guest_home,
 }
 import lib.memplan { GUEST_BYTES_DEFAULT }
 
@@ -125,13 +126,24 @@ fn boot() -> i32
 # it. Its exit code is ours; a failure to start is named, with its fix,
 # and exits 125.
 fn run_file(args: Span<StrView>) -> i32
-    match launch_file(args)
+    # Held here because an error may name its directories.
+    let alpine: Option<AlpineHome> = installed_alpine()
+    match launch_file(args, @alpine)
         Ok(code) => code
         Err(e) =>
             eprint("lx: {e.describe().as_view()}\n{e.fix()}\n")
             match e
                 NotFound(_) => EXIT_NOT_FOUND
                 _ => EXIT_NOT_STARTED
+
+# The login's Alpine root once `linux` has made it, else None. A HOME that
+# can hold no root is None too: only `linux` needs one.
+fn installed_alpine() -> Option<AlpineHome>
+    let login: AlpineHome = match alpine_home(env_get("HOME"))
+        Ok(l) => l
+        Err(_) => return None
+    let mark: String = path_join(login.root.as_view(), ROOT_MARK)
+    if is_file(mark.as_view()) then Some(login) else None
 
 # argv for the guest: the words after the path, or the path alone.
 fn argv_of(words: Span<StrView>) -> Result<Span<StrView>, LinuxError>
@@ -145,15 +157,16 @@ fn read_lxk() -> Result<String, LinuxError>
         Ok(text) => Ok(text)
         Err(_) => Err(LinuxError.NoLx(LXK_PATH))
 
-fn launch_file(args: Span<StrView>) -> Result<i32, LinuxError>
+fn launch_file(args: Span<StrView>, alpine: @Option<AlpineHome>) -> Result<i32, LinuxError>
     let run: LxRun = match parse_lx(args)
         Ok(r) => r
         Err(e) => return Err(LinuxError.Island(e))
+    require_vm()?
     match run.root
         Some(root) => launch_island(@run, root.view())
-        None => launch_host(@run)
+        None => launch_host(@run, alpine)
 
-fn launch_host(run: @LxRun) -> Result<i32, LinuxError>
+fn launch_host(run: @LxRun, alpine: @Option<AlpineHome>) -> Result<i32, LinuxError>
     let path: StrView = run.words[0]
     let words: Span<StrView> = argv_of(run.words)?
     let lxk: String = read_lxk()?
@@ -163,13 +176,16 @@ fn launch_host(run: @LxRun) -> Result<i32, LinuxError>
     let host_cwd: String = match cwd()
         Ok(dir) => dir
         Err(_) => string_from("/")
-    let plan: Launch = plan_launch(path, host_cwd.as_view(), if is_file(ROOT_MARK) then ROOT_DIR else "")
+    let plan: Launch = plan_launch(path, host_cwd.as_view(), alpine)
     let env: GuestEnv = guest_env(guest_home(env_get("HOME"), host_cwd.as_view()))
     var env_views: [5]StrView = env.views()
-    var home = alpine_binds()
-    let binds: Span<Bind> = if plan.root.len > 0 then @home else span_empty<Bind>()
+    var binds: Vec<Bind> = vec_new<Bind>()
+    match alpine
+        Some(login) => binds.push(login.bind())
+        None => pass
     let setup = GuestSetup {
-        cpus: run.cpus, root: plan.root, cwd: plan.cwd, env: @env_views, binds: binds,
+        cpus: run.cpus, root: plan.root, cwd: plan.cwd, env: @env_views,
+        binds: span_from_vec<Bind>(@binds),
         memory: run.memory, user: run.user, nic: uplink_nic(),
         accounts: Accounts.Session,
     }

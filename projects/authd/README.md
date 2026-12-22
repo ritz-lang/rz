@@ -2,8 +2,8 @@
 
 Harland's account service (`projects/harland/docs/USERS.md`, stage U2). It
 owns the accounts, turns a password into a login, and answers which user
-owns a job. Capabilities stay the only authority: authd holds the only
-NAMESPACE that reaches `/etc/authd/`.
+owns a job. Capabilities stay the only authority: `session_view` keeps every
+login's session, sshd's included, out of `/etc/authd/`.
 
 | Module | What it is |
 |---|---|
@@ -17,7 +17,7 @@ NAMESPACE that reaches `/etc/authd/`.
 | `lib/serve.ritz`, `lib/client.ritz` | the two ends of the channel |
 | `lib/local.ritz` | a channel served in-process, for the tools and the tests |
 | `lib/system_host.ritz` | the clock, entropy and jobs authd runs on |
-| `src/` | `adduser` and `passwd` on a store directory |
+| `src/` | `adduser`, `passwd` and `grant` on a store directory |
 
 ## Logins
 
@@ -57,17 +57,29 @@ re-encrypted.
 ## Tools
 
 ```
-printf 'new\nadmin\n' | adduser --store DIR [--as ADMIN] [--admin] [--display NAME] [--phrase PHRASE] USER
+printf 'new\nadmin\n' | adduser --store DIR [--as ADMIN] [--admin|--power|--hypervisor]... [--display NAME] [--phrase PHRASE] USER
 printf 'old\nnew\n' | passwd --store DIR USER
 printf 'RECOVERY-CODE\nnew\n' | passwd --store DIR --recover USER
+printf 'admin\n' | grant --store DIR [--as ADMIN] (--admin|--power|--hypervisor)... USER
 ```
 
 Passwords come on standard input, never in arguments: adduser reads the new
-account's, then ADMIN's, and prints the new account's recovery code. Only a machine's first account is added without
-`--as`; every later one needs an administrator's name and password, checked
-and throttled as a login is. Both tools serve their one request
-in-process, so an image's first account can be made before it boots.
-`--admin` gives the POWER and CLOCK bundle. `--phrase` chooses the
-personal phrase up front, for an image whose first login is scripted.
+account's, then ADMIN's, and prints the new account's recovery code. Only a
+machine's first account is added without `--as`; every later one needs an
+administrator's name and password, checked and throttled as a login is. The
+tools serve their one request in-process, so an image's first account can be
+made before it boots.
+
+A session gets only what its account's bundle grants beyond the ordinary:
+`--power` is POWER, `--admin` POWER and CLOCK, and `--hypervisor`
+HYPERVISOR, the right to make the virtual machine `linux` runs in. They add
+up, and an administrator has HYPERVISOR only when given it. `adduser` gives
+them to a new account; `grant` adds them to one there is, from its next
+login, and needs an administrator's password. In a store with no
+administrator nobody could give one, so there `grant` asks for none: whoever
+holds the file decides. authd takes no such request over its channel.
+
+`--phrase` chooses the personal phrase up front, for an image whose first
+login is scripted.
 
 `./rz test authd` runs every test on the host.

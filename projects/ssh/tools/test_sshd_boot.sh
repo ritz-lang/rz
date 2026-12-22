@@ -12,6 +12,8 @@
 #
 #   exec       `ssh indium@ uname -a` prints the guest's uname and exits 0;
 #              `ssh indium@ exit 3` exits 3 (the command's status comes back)
+#   store      `ssh indium@ cat /etc/authd/accounts` fails and prints nothing
+#              of authd's account store
 #   pty        `ssh -tt` with `echo hello-pty` and `exit` typed: the shell on
 #              the session's pty prints hello-pty on a line of its own
 #   wrong key  a key that is not in authorized_keys: exit 255 and
@@ -169,6 +171,12 @@ time.sleep(90)' "$PORT" &
         >"$WORK/status.out" 2>"$WORK/status.err"
     got=$?
     [ "$got" -eq 3 ] || fail "exit 3 came back as $got"
+
+    timeout 120 "${SSH[@]}" -i "$WORK/good" "$ACCOUNT@127.0.0.1" cat /etc/authd/accounts \
+        >"$WORK/store.out" 2>"$WORK/store.err"
+    got=$?
+    [ "$got" -ne 0 ] || fail "a session read authd's account store"
+    ! grep -q argon2 "$WORK/store.out" || fail "a session was given an account's password hash"
 
     printf 'echo hello-pty\nexit\n' | timeout 120 "${SSH[@]}" -tt -i "$WORK/good" \
         "$ACCOUNT@127.0.0.1" >"$WORK/pty.out" 2>"$WORK/pty.err"
