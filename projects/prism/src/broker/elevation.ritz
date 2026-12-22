@@ -1,0 +1,421 @@
+# broker/elevation: elevation for one session, at the seat
+# (docs/ELEVATION.md §3).
+#
+# The session asks on its grant line for an elevation endpoint for each app
+# whose registry entry may elevate. This is the seat's end of those lines
+# and the real `ElevateIo` under their authority (`broker.elevate`): it puts
+# prism-prompt on prismd's secure layer, has authd check the password on the
+# seat line, grants the capability into the asking process, and logs.
+#
+# An endpoint speaks for the app it was made for, and only that app's
+# process and what it started may ask on it: the kernel says who sent each
+# message and whose descendant it is, so an endpoint handed to another app
+# is no use to it.
+#
+# While the display is locked the secure layer is the lock's
+# (`broker.lock`): a prompt that is up is cancelled, and none starts.
+#
+# The one kind granted is Power. The kernel passes a NAMESPACE and a
+# RESOLVER on to every child, so a grant of either would not stop at the
+# command it was made for, and prism-session holds no source for the others.
+
+import ritzlib.cap { CAP_RIGHT_GRANT, CAP_RIGHT_RECV, CAP_RIGHT_SEND }
+import ritzlib.cap { CapHandle, ChannelPair, channel_create }
+import ritzlib.confined { ConfineError, ConfinedRoot, confined_root_open }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_APPEND, O_WRONLY }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { MSG_MAX_PAYLOAD, Message, Received, recv, send }
+import ritzlib.job { job_of }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.seat { UnlockVerdict }
+import broker.elevate { Authority, ElevateIo, LeaseCap, PasswordVerdict, Requester }
+import broker.io { ProcessIo, PromptChild }
+import broker.lock { PROMPT_PROGRAM }
+import broker.registry { Registry }
+import broker.route { DisplayPeer }
+import broker.secret { ask_authd, from_prompt, tell_prompt, wipe }
+import broker.session { BrokerIo }
+import protocol.broker { BrokerMessage }
+import protocol.elevate { ElevateAnswer, ElevateRefusal, MSG_ELEVATE, Scope, put_elevate_answer }
+import protocol.prompt { ElevateKind, MSG_AUTH, PromptHeader, PromptMessage, Verdict, read_prompt }
+
+# An app passes its endpoint down to the shell and the commands under it, so
+# its copy can be granted on.
+const ENDPOINT_RIGHTS: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV | CAP_RIGHT_GRANT
+# The requests read from one app per turn, so one that keeps asking cannot
+# hold up the rest.
+const REQUEST_BATCH: i64 = 8
+# The prompt connections one session's prompts may number.
+pub const PROMPT_IDS: u32 = 0x10000
+# The audit log, under the account's home.
+const LOG_DIR: StrView = ".local/state/prism"
+const LOG_IN_HOME: StrView = ".local/state/prism/elevation.log"
+const LOG_DIR_MODE: i32 = 448   # 0700
+const LOG_MODE: i32 = 384       # 0600
+
+# Why a line did not reach the log.
+pub enum LogError
+    NoHome(Errno)               # the account's home does not open
+    NotOpened(ConfineError)     # nor the log in it: Symlink for a link planted there
+    NotWritten(Errno)
+
+impl LogError
+    # A sentence for the console.
+    pub fn describe(self: @LogError) -> String
+        match *self
+            NoHome(e) => string_from(e.message())
+            NotOpened(e) => e.describe()
+            NotWritten(e) => string_from(e.message())
+
+# What the seat lends each session's elevation.
+pub struct SeatHandles
+    display: DisplayPeer
+    seat_line: CapHandle        # to authd, which checks passwords
+    power: CapHandle            # the source of every Power grant
+
+# Whose session it is.
+pub struct SessionOwner
+    job: u64
+    uid: u32
+    home: String
+
+# An app's elevation endpoint. Revoking the pair takes the app's copy and
+# every copy it passed on.
+struct ElevateLine
+    connection: u32     # the session's id for the display connection it came with
+    client: i32
+    app: String
+    pair: ChannelPair
+
+# The seat's half of the authority's work, for one session.
+pub struct SeatIo
+    handles: SeatHandles
+    job: u64
+    home: String                    # the account's, which holds the log
+    prompts: ProcessIo              # starts the prompts and nothing else
+    prompt: Option<PromptChild>
+    held_off: bool                  # the secure layer is the lock's
+    checks_owed: i64                # passwords sent to authd and not answered
+    lines: Vec<ElevateLine>
+
+impl SeatIo
+    # The line `pid` may ask on: its app's process started it, or is it.
+    fn line_of(self: @&SeatIo, pid: i32) -> Option<i64>
+        for i in 0..self.lines.len()
+            if self.may_use(i, pid)
+                return Some(i)
+        None
+
+    fn has_line(self: @SeatIo, connection: u32) -> bool
+        for i in 0..self.lines.len()
+            if self.lines[i].connection == connection
+                return true
+        false
+
+    fn may_use(self: @&SeatIo, i: i64, pid: i32) -> bool
+        let client: i32 = self.lines[i].client
+        pid == client or self.prompts.descends_from(pid, client)
+
+    fn send_on(self: @SeatIo, i: i64, answer: ElevateAnswer) -> Result<(), Errno>
+        var msg: Message = Message.new(0)
+        match put_elevate_answer(@&msg, @answer)
+            Ok(_) => send(@self.lines[i].pair.endpoint_a, @msg)
+            Err(_) => Err(Errno.Inval)
+
+    # Put `prompt` on the secure layer with `header` to show.
+    fn open_layer(self: @SeatIo, prompt: @PromptChild, header: @PromptHeader) -> Result<(), Errno>
+        self.handles.display.tell(BrokerMessage.SecureOpen(prompt.connection))?
+        tell_prompt(prompt, PromptMessage.Header(*header))
+        Ok(())
+
+    # Take `prompt` off the layer, stop it and reap it.
+    fn take_down(self: @&SeatIo, prompt: @PromptChild)
+        let _ = self.handles.display.tell(BrokerMessage.SecureClose(prompt.connection))
+        self.prompts.end_prompt(prompt)
+        let _ = self.prompts.kill(prompt.pid)
+        let _ = self.prompts.reap(prompt.pid)
+
+impl ElevateIo for SeatIo
+    fn start_prompt(self: @&SeatIo, header: @PromptHeader) -> Result<i32, Errno>
+        if self.held_off
+            return Err(Errno.Again)
+        let prompt: PromptChild = self.prompts.start_prompt(PROMPT_PROGRAM)?
+        match self.open_layer(@prompt, header)
+            Ok(_) => pass
+            Err(e) =>
+                self.take_down(@prompt)
+                return Err(e)
+        self.prompt = Some(prompt)
+        print("prism-session: elevation prompt pid {prompt.pid} for job {self.job}\n")
+        Ok(prompt.pid)
+
+    fn tell_prompt(self: @&SeatIo, verdict: Verdict)
+        match self.prompt
+            Some(p) => tell_prompt(@p, PromptMessage.Verdict(verdict))
+            None => pass
+
+    fn end_prompt(self: @&SeatIo)
+        let ended: PromptChild = match self.prompt
+            Some(p) => p
+            None => return
+        self.prompt = None
+        self.take_down(@ended)
+
+    fn check_password(self: @&SeatIo, password: StrView) -> Result<(), Errno>
+        ask_authd(@self.handles.seat_line, self.job, password)?
+        self.checks_owed += 1
+        Ok(())
+
+    fn can_grant(self: @&SeatIo, kind: ElevateKind) -> bool
+        kind == ElevateKind.Power
+
+    # The source is a copy of this grant's own, so revoking it takes this
+    # grant and no other.
+    fn grant(self: @&SeatIo, pid: i32, kind: ElevateKind, scope: Scope,
+             rights: u32) -> Result<LeaseCap, Errno>
+        if not self.can_grant(kind)
+            return Err(Errno.NoSys)
+        let source: CapHandle = self.handles.power.narrow(rights | CAP_RIGHT_GRANT)?
+        match source.grant(pid as u32, rights)
+            Ok(held) => Ok(LeaseCap { source: source.packed(), held: held.packed() })
+            Err(e) =>
+                let _ = source.revoke()
+                Err(e)
+
+    fn revoke(self: @&SeatIo, cap: LeaseCap) -> Result<(), Errno>
+        CapHandle.from_packed(cap.source).revoke()
+
+    fn answer(self: @&SeatIo, pid: i32, answer: ElevateAnswer) -> Result<(), Errno>
+        match self.line_of(pid)
+            Some(i) => self.send_on(i, answer)
+            None => Err(Errno.Srch)
+
+    # The console has every line too: one the file cannot take is not lost.
+    fn audit(self: @&SeatIo, line: StrView)
+        print("prism-session: elevation: {line}\n")
+        match append_line(self.home.as_view(), line)
+            Ok(_) => pass
+            Err(e) =>
+                let why: String = e.describe()
+                print("prism-session: the elevation log took no line: {why.as_view()}\n")
+
+    fn app_of(self: @&SeatIo, pid: u32) -> Option<String>
+        match self.line_of(pid as i32)
+            Some(i) => Some(self.lines[i].app.clone())
+            None => None
+
+# One session's elevation endpoints and the authority over them.
+pub struct SessionElevation
+    authority: Authority<SeatIo>
+    uid: u32
+
+impl SessionElevation
+    # Elevation for `owner`'s session, whose account's personal phrase is
+    # `phrase`. `prompts` starts its prompts, and numbers PROMPT_IDS
+    # connections no one else on the broker channel uses.
+    pub fn new(owner: SessionOwner, phrase: Option<StrView>, handles: SeatHandles,
+               prompts: ProcessIo) -> SessionElevation
+        let io = SeatIo {
+            handles: handles,
+            job: owner.job,
+            home: owner.home,
+            prompts: prompts,
+            prompt: None,
+            held_off: false,
+            checks_owed: 0,
+            lines: vec_new<ElevateLine>(),
+        }
+        SessionElevation { authority: Authority.new(io, phrase), uid: owner.uid }
+
+    # Make `app`'s endpoint for its process `client`, which came with the
+    # display connection the session calls `connection`: where it landed.
+    # Err(Exist) for a connection that has one, so a session that keeps
+    # asking cannot fill this process's table.
+    pub fn open_line(self: @&SessionElevation, connection: u32, client: i32,
+                     app: StrView) -> Result<CapHandle, Errno>
+        if self.authority.io().has_line(connection)
+            return Err(Errno.Exist)
+        let pair: ChannelPair = channel_create()?
+        let landed: CapHandle = match pair.endpoint_b.grant(client as u32, ENDPOINT_RIGHTS)
+            Ok(h) => h
+            Err(e) =>
+                withdraw_pair(@pair)
+                return Err(e)
+        let line = ElevateLine {
+            connection: connection, client: client, app: string_from(app), pair: pair,
+        }
+        if not self.authority.io().lines.push(line)
+            withdraw_pair(@pair)
+            return Err(Errno.NoMem)
+        Ok(landed)
+
+    # Withdraw the endpoint that came with `connection`, if one did.
+    pub fn close_line(self: @&SessionElevation, connection: u32)
+        let io: @&SeatIo = self.authority.io()
+        for i in 0..io.lines.len()
+            if io.lines[i].connection == connection
+                withdraw_pair(@io.lines[i].pair)
+                let _ = io.lines.remove(i)
+                return
+
+    # Do everything waiting at `now_ms`: the prompt's words and exits, the
+    # leases that ended, the requesters that are gone, then new requests,
+    # judged by `registry`. `locked` says the secure layer is the lock's.
+    pub fn turn(self: @&SessionElevation, now_ms: i64, registry: @Registry, locked: bool)
+        self.hold_off(now_ms, locked)
+        self.hear_prompt(now_ms)
+        self.reap_prompt(now_ms)
+        self.authority.tick(now_ms)
+        self.forget_exited(now_ms)
+        let count: i64 = self.authority.io().lines.len()
+        for i in 0..count
+            self.serve_line(now_ms, registry, i)
+
+    # prismd took connection `connection` off the secure layer: the Secure
+    # Attention chord cancelled the prompt, when it was this one's.
+    pub fn layer_closed(self: @&SessionElevation, now_ms: i64, connection: u32)
+        match self.authority.io().prompt
+            Some(p) =>
+                if p.connection == connection
+                    self.authority.prompt_gone(now_ms, p.pid)
+            None => pass
+
+    # True while authd's next answer for this session is to a password an
+    # elevation prompt sent.
+    pub fn is_owed_verdict(self: @&SessionElevation) -> bool
+        self.authority.io().checks_owed > 0
+
+    # authd answered the oldest password. An answer to a prompt that is gone
+    # says nothing about the one up now, so only the last owed counts.
+    pub fn answered(self: @&SessionElevation, now_ms: i64, verdict: UnlockVerdict)
+        let io: @&SeatIo = self.authority.io()
+        io.checks_owed -= 1
+        if io.checks_owed > 0
+            return
+        self.authority.password_verdict(now_ms, checked(verdict))
+
+    # The session ended: every grant, prompt and endpoint goes.
+    pub fn end(self: @&SessionElevation, now_ms: i64)
+        self.authority.io().held_off = true
+        self.authority.logout(now_ms)
+        let io: @&SeatIo = self.authority.io()
+        for i in 0..io.lines.len()
+            withdraw_pair(@io.lines[i].pair)
+        io.lines.clear()
+
+    fn hold_off(self: @&SessionElevation, now_ms: i64, locked: bool)
+        self.authority.io().held_off = locked
+        if not locked
+            return
+        match self.authority.prompt_pid()
+            Some(pid) => self.authority.prompt_gone(now_ms, pid)
+            None => pass
+
+    # Act on what the prompt sent. Each message can end it and start the
+    # next request's, so the prompt is looked up again for each.
+    fn hear_prompt(self: @&SessionElevation, now_ms: i64)
+        var msg: Message = Message.new(MSG_AUTH)
+        loop
+            let prompt: PromptChild = match self.authority.io().prompt
+                Some(p) => p
+                None => return
+            let len: i64 = match from_prompt(@prompt, @&msg)
+                Some(n) => n
+                None => return
+            match read_prompt(@msg, len)
+                Ok(m) =>
+                    match m
+                        Password(password) => self.authority.password(now_ms, prompt.pid, password)
+                        Cancel => self.authority.cancelled(now_ms, prompt.pid)
+                        _ => print("prism-session: the elevation prompt sent no password\n")
+                Err(e) => print("prism-session: the elevation prompt: {e.describe()}\n")
+            wipe(@&msg)
+
+    # A prompt that exited unasked cancels its request, which reaps it.
+    fn reap_prompt(self: @&SessionElevation, now_ms: i64)
+        match self.authority.io().prompts.poll_exit()
+            Some(pid) => self.authority.prompt_gone(now_ms, pid)
+            None => pass
+
+    fn forget_exited(self: @&SessionElevation, now_ms: i64)
+        let pids: Vec<i32> = self.authority.requesters()
+        for i in 0..pids.len()
+            if has_exited(pids[i])
+                self.authority.holder_exited(now_ms, pids[i])
+
+    # Act on what app `i` asked, up to REQUEST_BATCH requests.
+    fn serve_line(self: @&SessionElevation, now_ms: i64, registry: @Registry, i: i64)
+        var msg: Message = Message.new(MSG_ELEVATE)
+        for _ in 0..REQUEST_BATCH
+            let io: @&SeatIo = self.authority.io()
+            let got: Received = match recv(@io.lines[i].pair.endpoint_a, @&msg)
+                Ok(r) => r
+                Err(_) => return
+            let pid: i32 = got.sender() as i32
+            let len: i64 = got.len()
+            if not io.may_use(i, pid) or msg.msg_type() != MSG_ELEVATE or len > MSG_MAX_PAYLOAD
+                let app: StrView = io.lines[i].app.as_view()
+                print("prism-session: pid {pid} may not ask for a capability as {app}\n")
+                let _ = io.send_on(i, ElevateAnswer.Refused(ElevateRefusal.NotAllowed))
+                continue
+            let requester = Requester {
+                pid: pid, app: io.lines[i].app.clone(), uid: self.uid, session: io.job,
+            }
+            let payload: [u8] = @msg.payload
+            self.authority.receive(now_ms, registry, requester, payload[0..len])
+
+fn checked(verdict: UnlockVerdict) -> PasswordVerdict
+    match verdict
+        Accepted => PasswordVerdict.Accepted
+        Rejected => PasswordVerdict.Rejected
+        Throttled => PasswordVerdict.Throttled
+
+# True once `pid` names no process. A kernel that will not say is not an
+# exit: the lease's end or the logout still revokes.
+fn has_exited(pid: i32) -> bool
+    match job_of(pid)
+        Ok(_) => false
+        Err(e) =>
+            match e
+                NoEnt => true
+                _ => false
+
+# Drop both ends and the app's copy, which ChannelPair.close would leave it.
+fn withdraw_pair(pair: @ChannelPair)
+    let _ = pair.endpoint_a.revoke()
+    let _ = pair.endpoint_b.revoke()
+
+# Append `line` and a newline to the log under `home`, making it and its
+# directories if they are missing. The account's programs can write there
+# and this process can write anywhere, so no link in the home is followed.
+pub fn append_line(home: StrView, line: StrView) -> Result<(), LogError>
+    let root: ConfinedRoot = match confined_root_open(home)
+        Ok(r) => r
+        Err(e) => return Err(LogError.NoHome(e))
+    var log: Fd = match open_log(@root)
+        Ok(f) => f
+        Err(e) => return Err(LogError.NotOpened(e))
+    defer log.close()
+    var whole: String = string_from(line)
+    whole.push('\n')
+    match log.write_str(whole.as_view())
+        Ok(_) => Ok(())
+        Err(e) => Err(LogError.NotWritten(e))
+
+# The log under `root`, open to add to, made if it is missing.
+fn open_log(root: @ConfinedRoot) -> Result<Fd, ConfineError>
+    root.mkdir_all(LOG_DIR, LOG_DIR_MODE)?
+    match root.open_file(LOG_IN_HOME, O_WRONLY | O_APPEND)
+        Ok(f) => Ok(f)
+        Err(e) =>
+            match e
+                Io(errno) =>
+                    match errno
+                        NoEnt => root.create_new(LOG_IN_HOME, LOG_MODE)
+                        _ => Err(e)
+                _ => Err(e)

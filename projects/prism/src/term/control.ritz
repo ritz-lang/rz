@@ -13,6 +13,10 @@
 # secret: prismterm makes a token, hands it to its shell in
 # CONTROL_TOKEN_VAR, and accepts only the requests that quote it.
 #
+# The program's environment also names the spawn seed that holds the pane's
+# elevation endpoint (protocol/elevate.ritz), when the session gave one:
+# `sudo` in the pane asks on it.
+#
 # The session answers a `gpu` request on the channel; prismterm types the
 # answer into the pane (term/request_osc.ritz) for the program that asked.
 
@@ -27,10 +31,11 @@ import ritzlib.os.env { env_iter }
 import ritzlib.random { random_fill }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
-import ritzlib.string { String, string_from }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import prismd.handles { read_granted }
+import protocol.elevate { ELEVATE_SEED_VAR }
 import protocol.control { GpuAnswer, MSG_CONTROL, put_control, read_gpu_answer }
 
 # The variable that carries the token to the shell and what it runs.
@@ -50,28 +55,38 @@ const TERM_VAR: StrView = "TERM"
 # What the shell's TERM names: prismterm draws the xterm sequences.
 const SHELL_TERM: StrView = "xterm-256color"
 
+# What a shell is told in its environment, besides TERM.
+pub struct ShellVars
+    token: Option<StrView>      # CONTROL_TOKEN_VAR: None when its requests go nowhere
+    elevation: Option<u32>      # ELEVATE_SEED_VAR: the seed that is its elevation endpoint
+
 # The shell's environment: the entries it inherits, with TERM naming this
-# terminal and CONTROL_TOKEN_VAR holding the token, in place of any values
-# they had.
+# terminal and the ShellVars it is told, in place of any values they had.
 pub struct ShellEnv
     lines: Vec<String>
     views: Vec<StrView>     # one per line, viewing its heap text, which a move keeps
 
 impl ShellEnv
-    # This process's environment, for a shell given `token`, if any.
-    pub fn new(token: Option<StrView>) -> ShellEnv
-        ShellEnv.from(env_iter(), token)
+    # This process's environment, for a shell told `vars`.
+    pub fn new(vars: ShellVars) -> ShellEnv
+        ShellEnv.from(env_iter(), vars)
 
-    # `parent` ("KEY=VALUE" entries), for a shell given `token`, if any. A
-    # token `parent` had is another shell's, so it goes either way.
-    pub fn from(parent: Span<StrView>, token: Option<StrView>) -> ShellEnv
+    # `parent` ("KEY=VALUE" entries), for a shell told `vars`. A token or a
+    # seed `parent` had is another shell's, so it goes either way.
+    pub fn from(parent: Span<StrView>, vars: ShellVars) -> ShellEnv
         var lines: Vec<String> = vec_new<String>()
         for entry in parent
-            if not sets(entry, CONTROL_TOKEN_VAR) and not sets(entry, TERM_VAR)
+            if not is_own_entry(entry)
                 lines.push(string_from(entry))
         lines.push(env_line(TERM_VAR, SHELL_TERM))
-        match token
-            Some(t) => lines.push(env_line(CONTROL_TOKEN_VAR, t))
+        match vars.elevation
+            Some(seed) =>
+                var digits: String = string_new()
+                format_into(@&digits, "{seed}")
+                lines.push(env_line(ELEVATE_SEED_VAR, digits.as_view()))
+            None => pass
+        match vars.token
+            Some(token) => lines.push(env_line(CONTROL_TOKEN_VAR, token))
             None => pass
         var views: Vec<StrView> = vec_new<StrView>()
         for i in 0..lines.len()
@@ -88,9 +103,10 @@ fn env_line(name: StrView, value: StrView) -> String
     line.push_str(value)
     line
 
-# Whether `entry` sets the variable `name`.
-fn sets(entry: StrView, name: StrView) -> bool
-    entry.take(entry.find_byte('=')).eq(name)
+# Whether `entry` sets a variable that is this terminal's to set.
+fn is_own_entry(entry: StrView) -> bool
+    let name: StrView = entry.take(entry.find_byte('='))
+    name.eq(TERM_VAR) or name.eq(CONTROL_TOKEN_VAR) or name.eq(ELEVATE_SEED_VAR)
 
 # Why a request did not reach the session.
 pub enum RelayError

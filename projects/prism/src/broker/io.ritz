@@ -18,6 +18,11 @@
 # requests (`control_message`). The pipe closes after the grant, so a child
 # waiting on it never waits for a handle that is not coming.
 #
+# A child whose bundle holds `elevate` gets last the endpoint it asks for
+# capabilities on (protocol.elevate), which prism-session makes when the
+# session asks on its grant line. A child prism-session gives none starts
+# without it, and can ask for nothing.
+#
 # prism-session starts prism-prompt itself, not from the registry
 # (`start_prompt`): a display connection, then one end of a fresh prompt
 # channel (protocol.prompt), whose other end it keeps. A user session asks
@@ -58,7 +63,7 @@ import broker.route { DisplayPeer, GrantLine, Wired }
 import broker.session { AudioGrantError, BrokerIo, GpuGrantError }
 import protocol.broker { BrokerMessage }
 import protocol.control { ControlError, GpuAnswer, put_gpu_answer, put_open, read_control }
-import protocol.grant { GrantMessage, GrantRequest }
+import protocol.grant { ElevateLineRequest, GrantMessage, GrantRequest }
 
 const ENDPOINT_RIGHTS: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
 # A child's copy of the GPU submits commands and maps its blobs: it can
@@ -194,6 +199,17 @@ impl ProcessIo
     pub fn set_login(self: @&ProcessIo, endpoint: CapHandle)
         self.login = Some(endpoint)
 
+    # Set `count` connection ids aside for another ProcessIo on the same
+    # broker channel: the last id before them, for `number_from`.
+    pub fn set_ids_aside(self: @&ProcessIo, count: u32) -> u32
+        let before: u32 = self.next_connection
+        self.next_connection += count
+        before
+
+    # Number connections from the one after `last`.
+    pub fn number_from(self: @&ProcessIo, last: u32)
+        self.next_connection = last
+
     # A connection id no connection through this process's broker channel
     # has had, for a connection it makes on another's behalf.
     pub fn take_connection_id(self: @&ProcessIo) -> u32
@@ -302,14 +318,18 @@ impl ProcessIo
 
     # Everything `access` grants the child `grant.pid` on its feed, as
     # connection `grant.id`: the display connection, then the login channel
-    # and the control line for whichever it holds. A failed line grant
-    # withdraws everything granted with the connection.
+    # and the control line for whichever it holds, then `app`'s elevation
+    # endpoint. A failed line grant withdraws everything granted with the
+    # connection.
     fn grant_bundle(
-        self: @&ProcessIo, route: @DisplayRoute, grant: @Grant, access: @DisplayAccess
+        self: @&ProcessIo, route: @DisplayRoute, grant: @Grant, app: StrView, access: @DisplayAccess
     ) -> Result<(), Errno>
         let client_end: CapHandle = self.connect(route, grant, access)?
         match self.hand_bundle(grant, access, client_end)
-            Ok(_) => Ok(())
+            Ok(_) =>
+                if access.elevate
+                    hand_elevation(route, grant, app)
+                Ok(())
             Err(e) =>
                 self.withdraw_lines(grant.id as i64)
                 let _ = self.disconnect(route, grant.id)
@@ -458,7 +478,8 @@ impl BrokerIo for ProcessIo
             return Err(Errno.NoMem)
         Ok(pid)
 
-    fn connect_display(self: @&ProcessIo, pid: i32, access: @DisplayAccess) -> Result<i64, Errno>
+    fn connect_display(self: @&ProcessIo, pid: i32, app: StrView,
+                       access: @DisplayAccess) -> Result<i64, Errno>
         let route: DisplayRoute = match self.display
             Some(d) => d
             None => return Err(Errno.NoSys)
@@ -469,7 +490,7 @@ impl BrokerIo for ProcessIo
             Some(f) => f
             None => return Err(Errno.BadF)
         let grant: Grant = Grant { pid: pid, feed: feed, id: self.take_connection_id() }
-        let granted: Result<(), Errno> = self.grant_bundle(@route, @grant, access)
+        let granted: Result<(), Errno> = self.grant_bundle(@route, @grant, app, access)
         self.close_feed(slot)
         granted?
         Ok(grant.id as i64)
@@ -575,6 +596,22 @@ fn send_prompt_ends(grant: @Grant, client_end: CapHandle) -> Result<ChannelPair,
             let _ = pair.endpoint_a.revoke()
             let _ = pair.endpoint_b.revoke()
             Err(e)
+
+# Ask prism-session for `app`'s elevation endpoint for the child and send it
+# the handle. A child that gets none still runs: it can elevate nothing.
+fn hand_elevation(route: @DisplayRoute, grant: @Grant, app: StrView)
+    let landed: Result<CapHandle, Errno> = match *route
+        Seat(line) =>
+            line.ask_elevation(ElevateLineRequest {
+                id: grant.id, client: grant.pid as u32, app: app,
+            })
+        Prismd(_) => Err(Errno.NoSys)
+    let handed: Result<(), Errno> = match landed
+        Ok(endpoint) => send_handle(@grant.feed, endpoint)
+        Err(e) => Err(e)
+    match handed
+        Ok(_) => pass
+        Err(e) => print("session: {app}, pid {grant.pid}, cannot elevate: {e.name()}\n")
 
 # Revoke both ends of a control line: the child's copy goes with them.
 fn drop_line(line: @ControlLine)

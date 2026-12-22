@@ -1,8 +1,9 @@
 # prism-session: the display's seat, where people log in.
 #
-# init starts it after prismd and authd, and sends three handles down its
+# init starts it after prismd and authd, and sends four handles down its
 # stdin (prismd/handles): the broker channel to prismd, authd's login
-# channel, and the seat line to authd (authd lib/seat.ritz). It holds no
+# channel, the seat line to authd (authd lib/seat.ritz), and the power
+# capability it elevates programs with. It holds no
 # display authority: prismd announces itself with Ready on the broker
 # channel, and every display connection this process makes is one end of
 # a new channel whose other end it hands prismd there (`broker.io`).
@@ -20,8 +21,11 @@
 # A session that asks to be locked is locked here (`broker.lock`): prismd
 # gives input to the secure layer alone, prism-prompt asks there for the
 # password under the account's personal phrase, and authd checks it on the
-# seat line. The session's processes
-# keep running, and its keys stay loaded.
+# seat line. The session's processes keep running, and its keys stay loaded.
+#
+# It is the elevation authority too (docs/ELEVATION.md): a session's app
+# asks for a capability on its own endpoint, and prism-prompt asks the user
+# on the same secure layer (`broker.elevation`).
 
 import ritzlib.cap { CapHandle }
 import ritzlib.errno { Errno }
@@ -33,17 +37,19 @@ import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 
-import lib.seat { MSG_SEAT, SeatMessage, UnlockAsk, UnlockReply, UnlockVerdict, read_seat }
+import lib.seat { MSG_SEAT, NewSession, SeatMessage, UnlockReply, UnlockVerdict, read_seat }
+import broker.elevation { PROMPT_IDS, SeatHandles, SessionElevation }
 import broker.grants { SessionGrants }
 import broker.io { ProcessIo, PromptChild }
 import broker.lock { LockStep, PROMPT_PROGRAM, SeatLock }
 import broker.route { DisplayPeer, await_display }
 import broker.registry { APPS_CONF, Registry, load_registry }
+import broker.secret { ask_authd, from_prompt, tell_prompt, wipe }
 import broker.seat { GREETER_APP, Seat, SeatStep }
 import broker.session { BrokerIo, Session }
 import prismd.handles { GrantError, read_granted }
 import protocol.broker { BrokerMessage }
-import protocol.prompt { MSG_AUTH, PromptMessage, Verdict, put_prompt, read_prompt }
+import protocol.prompt { MSG_AUTH, PromptMessage, Verdict, read_prompt }
 
 const POLL_MS: i64 = 50
 # How long prismd has to say Ready after init hands this process the
@@ -55,6 +61,7 @@ struct Handoff
     display: DisplayPeer
     login: CapHandle
     seat_line: CapHandle
+    power: CapHandle
 
 # The greeter's supervisor, the seat's state, and the sessions running.
 struct SeatProcess
@@ -62,6 +69,7 @@ struct SeatProcess
     seat: Seat
     display: DisplayPeer
     seat_line: CapHandle
+    power: CapHandle                # the source of every Power grant
     sessions: Vec<SessionGrants>
     lock: SeatLock
     started: Instant                # the clock the lock's pauses run on
@@ -83,6 +91,7 @@ pub fn main() -> i32
         seat: Seat.new(),
         display: handoff.display,
         seat_line: handoff.seat_line,
+        power: handoff.power,
         sessions: vec_new<SessionGrants>(),
         lock: SeatLock.new(),
         started: Instant.now(),
@@ -97,8 +106,10 @@ fn read_handoff() -> Option<Handoff>
     let broker: CapHandle = read_handle(@stdin, "the broker channel")?
     let login: CapHandle = read_handle(@stdin, "authd's login channel")?
     let seat_line: CapHandle = read_handle(@stdin, "the seat line")?
+    let power: CapHandle = read_handle(@stdin, "the power capability")?
     match await_display(broker, DISPLAY_WAIT_MS)
-        Some(d) => Some(Handoff { display: d, login: login, seat_line: seat_line })
+        Some(d) =>
+            Some(Handoff { display: d, login: login, seat_line: seat_line, power: power })
         None =>
             print("prism-session: prismd did not say Ready\n")
             None
@@ -140,6 +151,7 @@ fn run(process: @&SeatProcess) -> i32
                     lock_session(process, i)
         serve_display(process)
         serve_prompt(process)
+        serve_elevation(process)
         match process.lock.next(now_ms(process))
             LockStep.StartPrompt(job) => start_prompt(process, job)
             LockStep.Wait => pass
@@ -172,16 +184,23 @@ fn act_on_seat(process: @&SeatProcess, message: SeatMessage)
     match message
         SessionStarted(s) =>
             print("prism-session: session pid {s.session} started in job {s.job}\n")
-            let job_handle: CapHandle = CapHandle.from_packed(s.job_handle)
-            let line: CapHandle = CapHandle.from_packed(s.line)
-            match SessionGrants.start(s.job, job_handle, line, s.phrase, @process.display)
-                Ok(grants) => process.sessions.push(grants)
-                Err(e) => print("prism-session: prismd cannot serve job {s.job}: {e.name()}\n")
+            serve_session(process, @s)
             process.seat.session_started(s.job)
         SessionEnded(job) => end_session(process, job)
-        UnlockAnswer(reply) => answer_unlock(process, reply)
+        UnlockAnswer(reply) => act_on_verdict(process, reply)
         Hello => print("prism-session: authd sent Hello\n")
         Unlock(_) => print("prism-session: authd sent Unlock\n")
+
+# Serve `session`'s grant line and elevation until it ends.
+fn serve_session(process: @&SeatProcess, session: @NewSession)
+    let handles = SeatHandles {
+        display: process.display, seat_line: process.seat_line, power: process.power,
+    }
+    var prompts: ProcessIo = ProcessIo.with_display(process.display)
+    prompts.number_from(process.greeters.io().set_ids_aside(PROMPT_IDS))
+    match SessionGrants.start(session, handles, prompts)
+        Ok(grants) => process.sessions.push(grants)
+        Err(e) => print("prism-session: prismd cannot serve job {session.job}: {e.name()}\n")
 
 # The session whose job is `job` has ended: its connections go, and its
 # lock with them.
@@ -190,7 +209,7 @@ fn end_session(process: @&SeatProcess, job: u64)
         release_display(process)
     for i in 0..process.sessions.len()
         if process.sessions[i].job() == job
-            process.sessions[i].end(@process.display)
+            process.sessions[i].end(@process.display, now_ms(process))
             process.sessions.remove_at(i)
             break
     if process.seat.session_ended(job)
@@ -274,15 +293,20 @@ fn reap_prompt(process: @&SeatProcess, pid: i32)
                 Child => pass
                 _ => print("prism-session: cannot reap the unlock prompt {pid}: {e.name()}\n")
 
-# Act on what prismd said: the prompt's layer closing (the Secure Attention
-# chord cancelled it) ends the prompt, and the lock starts another.
+# Act on what prismd said: a prompt's layer closing (the Secure Attention
+# chord cancelled it) ends the prompt. The lock starts another; an
+# elevation request is refused.
 fn serve_display(process: @&SeatProcess)
     loop
         let message: BrokerMessage = match process.display.heard()
             Some(m) => m
             None => return
         match message
-            SecureClosed(connection) => prompt_closed(process, connection)
+            SecureClosed(connection) =>
+                prompt_closed(process, connection)
+                let now: i64 = now_ms(process)
+                for i in 0..process.sessions.len()
+                    process.sessions[i].elevation().layer_closed(now, connection)
             _ => pass
 
 # The secure layer of `connection` closed: if it was the prompt's, the
@@ -294,8 +318,7 @@ fn prompt_closed(process: @&SeatProcess, connection: u32)
     if prompt.connection == connection
         let _ = process.greeters.io().kill(prompt.pid)
 
-# Pass each password the prompt sent to authd, wiping every copy here. A
-# message from any pid but the prompt's is dropped unread.
+# Pass each password the unlock prompt sent to authd, wiping every copy here.
 fn serve_prompt(process: @&SeatProcess)
     let prompt: PromptChild = match process.lock.prompt()
         Some(p) => p
@@ -305,33 +328,43 @@ fn serve_prompt(process: @&SeatProcess)
         None => return
     var msg: Message = Message.new(MSG_AUTH)
     loop
-        let got: Received = match recv(@prompt.channel, @&msg)
-            Ok(r) => r
-            Err(_) => return
-        if got.sender() != prompt.pid as u32
-            print("prism-session: pid {got.sender()} wrote on the unlock prompt's channel\n")
-            wipe(@&msg)
-            continue
-        match read_prompt(@msg, got.len())
+        let len: i64 = match from_prompt(@prompt, @&msg)
+            Some(n) => n
+            None => return
+        match read_prompt(@msg, len)
             Ok(m) =>
                 match m
-                    Password(password) => ask_authd(process, job, password)
+                    Password(password) => check_unlock(process, job, password)
                     _ => print("prism-session: the unlock prompt sent no password\n")
             Err(e) => print("prism-session: the unlock prompt: {e.describe()}\n")
         wipe(@&msg)
 
-# Ask authd whether `password` opens `job`'s session.
-fn ask_authd(process: @SeatProcess, job: u64, password: StrView)
-    var msg: Message = Message.new(MSG_SEAT)
-    defer wipe(@&msg)
-    match SeatMessage.Unlock(UnlockAsk { job: job, password: password }).put(@&msg)
-        Ok(_) => pass
-        Err(e) =>
-            print("prism-session: no unlock request for job {job}: {e.describe()}\n")
-            return
-    match send(@process.seat_line, @msg)
-        Ok(_) => pass
+# Ask authd whether `password` unlocks `job`'s session.
+fn check_unlock(process: @&SeatProcess, job: u64, password: StrView)
+    match ask_authd(@process.seat_line, job, password)
+        Ok(_) => process.lock.check_sent()
         Err(e) => print("prism-session: authd did not hear the unlock of job {job}: {e.name()}\n")
+
+# Run each session's elevation: its prompt, its leases and its requests.
+fn serve_elevation(process: @&SeatProcess)
+    let now: i64 = now_ms(process)
+    let locked: bool = process.lock.holds_prompt()
+    for i in 0..process.sessions.len()
+        process.sessions[i].elevation().turn(now, process.greeters.registry(), locked)
+
+# authd's verdict on a password: an elevation prompt's when the job's
+# elevation is owed one, for it asks only while the lock owes none.
+fn act_on_verdict(process: @&SeatProcess, reply: UnlockReply)
+    let now: i64 = now_ms(process)
+    for i in 0..process.sessions.len()
+        if process.sessions[i].job() != reply.job
+            continue
+        let elevation: @&SessionElevation = process.sessions[i].elevation()
+        if elevation.is_owed_verdict()
+            elevation.answered(now, reply.verdict)
+            return
+    process.lock.check_answered()
+    answer_unlock(process, reply)
 
 # authd's verdict on a password for the locked session: tell the prompt,
 # and on Accepted unlock.
@@ -353,21 +386,6 @@ fn answer_unlock(process: @&SeatProcess, reply: UnlockReply)
             print("prism-session: job {job} unlocked\n")
         Rejected => print("prism-session: job {job} unlock refused\n")
         Throttled => print("prism-session: job {job} unlock refused\n")
-
-fn tell_prompt(prompt: @PromptChild, message: PromptMessage)
-    var msg: Message = Message.new(MSG_AUTH)
-    match put_prompt(@&msg, message)
-        Ok(_) => pass
-        Err(e) =>
-            print("prism-session: no message for the unlock prompt: {e.describe()}\n")
-            return
-    match send(@prompt.channel, @msg)
-        Ok(_) => pass
-        Err(e) => print("prism-session: the unlock prompt did not hear: {e.name()}\n")
-
-fn wipe(msg: @&Message)
-    let payload: [u8] = @msg.payload
-    payload.secure_zero()
 
 # Milliseconds since prism-session started.
 fn now_ms(process: @SeatProcess) -> i64
