@@ -29,9 +29,21 @@ shell_session.py does (its Console types a byte at a time). The session:
      blank) makes it as the key arrives and writes ~/keepsake; BOOT 2 opens
      it with the key and reads ~/keepsake back, and the kernel counts the
      boot in /var/boots.
-  9. `exit`: the job's end wipes the home key (`[keys] job J ended: 1 home
+  9. $TMPDIR is /home/harland/.cache/tmp/J, empty in both boots; a file goes
+     in it, and /tmp is refused.
+ 10. `exit`: the job's end wipes the home key (`[keys] job J ended: 1 home
      key(s) wiped of 1 held`) and locks the home, authd reports `authd: session job J ended`,
      and `login: ` comes back.
+ 11. jimmy / jimmy: the same home key, dataset, file and logout for a second
+     account on the same disk. Harland's home reads as locked meanwhile
+     (`Permission denied`).
+ 12. harland again, in the same boot: his file is there, jimmy's home
+     reads as locked, and the logout locks his own.
+
+BOOT 3 is a `mode=shell` boot of the same disk: rzsh holds the whole tree
+and no one has logged in, so what stops it reading a home is the missing
+key alone. Both homes are listed in /home, and both read as locked
+(`Permission denied`).
 
 Exit 0 when every step passed, 1 when one failed, 3 when QEMU could not be
 started.
@@ -61,12 +73,13 @@ HOME_KEY = re.compile(rb"\[keys\] /home/harland: key held for job (\d+)")
 PID = re.compile(rb"PID: (\d+)")
 USER = "harland"
 PASSWORD = "harland"
+SECOND = "jimmy"
 LOGIN_ENV = f"/home/{USER} {USER} {USER} /bin/rzsh"
 # The names `ls` prints in the directories above the session's mounts
 # (projects/authd/lib/view.ritz session_mounts). /share is a mount too, but
 # it is not in this image, so it is not listed.
 PASSAGES = {
-    "/": ["bin/", "dev/", "etc/", "home/", "sys/", "tmp/", "usr/"],
+    "/": ["bin/", "dev/", "etc/", "home/", "sys/", "usr/"],
     "/home": [f"{USER}/"],
     "/sys": ["boot/"],
 }
@@ -81,10 +94,13 @@ REFUSED = {
 }
 KEEPSAKE = f"/home/{USER}/keepsake"
 KEEPSAKE_TEXT = "still-here-after-the-reboot"
-HOME_OPENED = {
-    1: b"kfs: /home/harland: its own dataset now",
-    2: b"kfs: /home/harland: unlocked",
-}
+DIARY = f"/home/{SECOND}/diary"
+DIARY_TEXT = "jimmys-own-words"
+SCRATCH_TEXT = "scratch-under-the-users-key"
+LOCKED = "Permission denied"
+NOT_IN_VIEW = "Operation not permitted"
+# What the kernel says when a home's key arrives, by boot.
+HOME_OPENED = {1: "its own dataset now", 2: "unlocked"}
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -184,7 +200,7 @@ class Session:
             self.check(job is not None and home_key.group(1) == job,
                        "the key is held for the job login reported", out)
 
-        opened = HOME_OPENED[self.boot]
+        opened = f"kfs: /home/{USER}: {HOME_OPENED[self.boot]}".encode()
         self.check(opened in out, f"the key opens the home's dataset: `{opened.decode()}`", out)
 
         self.con.type_line("pid")
@@ -222,8 +238,76 @@ class Session:
         self.run_line(f"cat {KEEPSAKE}", lambda p: p == [KEEPSAKE_TEXT],
                       "reads the file the first boot wrote")
 
+        self.scratch(USER, job.decode() if job else "?")
+        self.log_out(job.decode() if job else "?")
+        self.second_user()
+        return 1 if self.failed else 0
+
+    def refused(self, path: str, why: str, what: str) -> None:
+        self.run_line(f"cat {path}", lambda p: any(why in ln for ln in p), what)
+
+    def scratch(self, user: str, job: str) -> None:
+        """The login's TMPDIR: its own, empty, writable; and no /tmp."""
+        tmp = f"/home/{user}/.cache/tmp/{job}"
+        self.run_line("echo $TMPDIR", lambda p: p == [tmp], "the login's own directory")
+        self.run_line(f"ls {tmp}", lambda p: p == [], "empty at login")
+        self.run_line(f"echo {SCRATCH_TEXT} > {tmp}/note", lambda p: p == [], "takes a file")
+        self.run_line(f"cat {tmp}/note", lambda p: p == [SCRATCH_TEXT], "reads it back")
+        self.refused("/tmp", NOT_IN_VIEW, "the shared /tmp is not in the session's view")
+
+    def log_in(self, user: str, opened: str) -> str | None:
+        """Log `user` in at the waiting prompt (the password is the name):
+        the session's job, or None when no shell came."""
+        if not self.check(self.answer(user, user) is not None,
+                          f"login asks for {user}'s password", self.con.buf):
+            return None
+        out = self.expect(PROMPT)
+        started = STARTED.search(out or b"")
+        if not self.check(started is not None, f"{user} logs in to an rzsh prompt",
+                          out or self.con.buf):
+            return None
+        line = f"kfs: /home/{user}: {opened}"
+        self.check(line.encode() in out, f"the key opens {user}'s dataset: `{line}`", out)
+        return started.group(1).decode()
+
+    def second_user(self) -> None:
+        """Jimmy in and out, then harland again: each reads his own home
+        and neither reaches the other's."""
+        job = self.log_in(SECOND, HOME_OPENED[self.boot])
+        if job is None:
+            return
+        if self.boot == 1:
+            self.run_line(f"echo {DIARY_TEXT} > {DIARY}", lambda p: p == [],
+                          "writes a file in his home")
+        self.run_line(f"cat {DIARY}", lambda p: p == [DIARY_TEXT], "reads his file")
+        self.refused(KEEPSAKE, LOCKED, f"{USER}'s home reads as locked while he is logged out")
+        self.scratch(SECOND, job)
+        self.log_out(job)
+        job = self.log_in(USER, "unlocked")
+        if job is None:
+            return
+        self.run_line(f"cat {KEEPSAKE}", lambda p: p == [KEEPSAKE_TEXT],
+                      "reads his file after another user's login")
+        self.refused(DIARY, LOCKED, f"{SECOND}'s home reads as locked after his logout")
+        self.log_out(job)
+
+    def run_locked(self) -> int:
+        """Boot 3: the whole tree, and no key."""
+        out = self.expect(PROMPT)
+        if not self.check(out is not None, "mode=shell reaches an rzsh prompt", self.con.buf):
+            return 1
+        self.run_line("ls /home", lambda p: {USER, SECOND} <= set(" ".join(p).replace("/", "").split()),
+                      "lists both homes by name")
+        for path in (KEEPSAKE, DIARY):
+            self.refused(path, LOCKED, "reads as locked with no one logged in")
+        for user in (USER, SECOND):
+            self.run_line(f"ls /home/{user}", lambda p: p == [f"ls: cannot open directory '/home/{user}'"],
+                          "does not list while locked")
+        return 1 if self.failed else 0
+
+    def log_out(self, number: str) -> None:
+        """`exit`: the key is wiped, the home locks, and the prompt is back."""
         self.con.type_line("exit")
-        number = job.decode() if job else "?"
         wiped = f"[keys] job {number} ended: 1 home key(s) wiped of 1 held".encode()
         out = self.expect(wiped)
         self.check(out is not None, f"the logout wipes the home key: `{wiped.decode()}`",
@@ -235,11 +319,10 @@ class Session:
         self.check(out is not None, f"`exit` ends the session: `{ended.decode()}`", self.con.buf)
         out = self.expect(LOGIN_PROMPT)
         self.check(out is not None, "`login: ` comes back after the logout", self.con.buf)
-        return 1 if self.failed else 0
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 5 or argv[2] not in ("1", "2") or argv[3] != "--":
+    if len(argv) < 5 or argv[2] not in ("1", "2", "3") or argv[3] != "--":
         print("usage: login_session.py LOG TIMEOUT BOOT -- QEMU_ARGV...", file=sys.stderr)
         return 2
     log_path, timeout, boot, qemu = argv[0], float(argv[1]), int(argv[2]), argv[4:]
@@ -266,7 +349,8 @@ def main(argv: list[str]) -> int:
             print(f"FAIL: QEMU never connected its serial port {err.strip()}")
             return 1
         with open(log_path, "wb") as log:
-            return Session(Console(conn, log), timeout, boot).run()
+            session = Session(Console(conn, log), timeout, boot)
+            return session.run_locked() if boot == 3 else session.run()
     finally:
         if proc.poll() is None:
             proc.kill()
