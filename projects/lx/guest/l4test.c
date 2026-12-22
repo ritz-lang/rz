@@ -1,8 +1,10 @@
+#define _GNU_SOURCE
 /* Static musl pthread: mutex, cond, join, a futex ping-pong, and a blocked read. */
 #include <pthread.h>
 #include <sched.h>
 #include <errno.h>
 #include <stdint.h>
+#include <string.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <sys/time.h>
@@ -10,6 +12,9 @@
 #include <unistd.h>
 #include <time.h>
 #include <sys/syscall.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <ucontext.h>
 
 #define FUTEX_WAIT 0
 #define FUTEX_WAKE 1
@@ -176,6 +181,111 @@ static int check_handlers(void) {
     return 0;
 }
 
+static volatile sig_atomic_t moved;
+
+/* Returns 1 once `moved` is set, or 42 when resumed at moved_here. */
+int wait_moved(void);
+extern const char moved_here[];
+__asm__(
+    ".text\n"
+    "wait_moved:\n"
+    "1: mov moved(%rip), %ecx\n"
+    "   test %ecx, %ecx\n"
+    "   jz 1b\n"
+    "   mov $1, %eax\n"
+    "   ret\n"
+    ".globl moved_here\n"
+    "moved_here:\n"
+    "   mov $42, %eax\n"
+    "   ret\n");
+
+static void move_context(int sig, siginfo_t *info, void *context) {
+    (void)info;
+    ucontext_t *uc = context;
+    uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)moved_here;
+    sigaddset(&uc->uc_sigmask, SIGUSR2);
+    moved = sig;
+}
+
+/* A handler's changes to its ucontext are what it returns to: the
+ * instruction pointer and the signal mask. */
+static int handler_context(void) {
+    struct sigaction act = { .sa_sigaction = move_context, .sa_flags = SA_SIGINFO };
+    if (sigaction(SIGALRM, &act, NULL)) return 58;
+    struct itimerval t = { .it_value = { .tv_usec = 10000 } };
+    if (setitimer(ITIMER_REAL, &t, NULL)) return 59;
+    if (wait_moved() != 42) return 60;
+    sigset_t mask;
+    if (sigprocmask(SIG_SETMASK, NULL, &mask) || !sigismember(&mask, SIGUSR2)) return 61;
+    sigdelset(&mask, SIGUSR2);
+    if (sigprocmask(SIG_SETMASK, &mask, NULL)) return 62;
+    wr("l4: handler context ok\n");
+    return 0;
+}
+
+static int never[2];
+
+static void *blocked_reader(void *arg) {
+    (void)arg;
+    char c;
+    read(never[0], &c, 1);
+    return 0;
+}
+
+/* pthread_cancel ends a thread blocked in a cancellation point. */
+static int cancel_blocked(void) {
+    pthread_t th;
+    void *end;
+    if (pipe(never)) return 63;
+    start(&th, blocked_reader, 0);
+    struct timespec nap = { .tv_nsec = 20000000 };
+    if (nanosleep(&nap, 0)) return 64;
+    if (pthread_cancel(th) || pthread_join(th, &end)) return 65;
+    if (end != PTHREAD_CANCELED) return 66;
+    close(never[0]);
+    close(never[1]);
+    wr("l4: cancelled ok\n");
+    return 0;
+}
+
+static int answered;
+
+/* Spins until `answered`, or for 40 seconds, and returns which. */
+static void *await_answer(void *arg) {
+    struct timespec now, start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    do {
+        for (int i = 0; i < 1000000; i++) {
+            if (__atomic_load_n(&answered, __ATOMIC_ACQUIRE)) return arg;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &now);
+    } while (now.tv_sec - start.tv_sec < 40);
+    return 0;
+}
+
+/* The host answers a socket call while another thread keeps the caller's
+ * CPU busy. Any answer will do: a guest without a network gets an error. */
+static int busy_sibling(void) {
+    pthread_t th;
+    void *in_time;
+    cpu_set_t all, one;
+    CPU_ZERO(&one);
+    CPU_SET(0, &one);
+    if (sched_getaffinity(0, sizeof all, &all) || sched_setaffinity(0, sizeof one, &one)) return 67;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return 68;
+    start(&th, await_answer, &answered);
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(9) };
+    to.sin_addr.s_addr = htonl(0x0a000202);
+    (void)sendto(fd, "x", 1, 0, (struct sockaddr *)&to, sizeof to);
+    __atomic_store_n(&answered, 1, __ATOMIC_RELEASE);
+    if (pthread_join(th, &in_time) || !in_time) return 69;
+    close(fd);
+    if (sched_setaffinity(0, sizeof all, &all)) return 70;
+    wr("l4: busy sibling ok\n");
+    return 0;
+}
+
 static int queued_signals(void) {
     int sig = SIGRTMIN;
     sigset_t mask, saved, pending;
@@ -206,7 +316,8 @@ static int queued_signals(void) {
     return sigprocmask(SIG_SETMASK, &saved, NULL) ? 38 : 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "busy")) return busy_sibling();
     int ends[2];
     char payload[4096] = { [4095] = 42 };
     if (pipe(ends) || write(ends[1], payload, sizeof payload) != sizeof payload) return 51;
@@ -268,6 +379,10 @@ int main(void) {
     if (preempted) return preempted;
     int handler_status = check_handlers();
     if (handler_status) return handler_status;
+    int context_status = handler_context();
+    if (context_status) return context_status;
+    int cancel_status = cancel_blocked();
+    if (cancel_status) return cancel_status;
     pthread_t worker;
     pthread_t a;
     pthread_t b;

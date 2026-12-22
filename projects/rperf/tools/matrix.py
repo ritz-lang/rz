@@ -45,6 +45,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Sequence
 
 TOOLS_DIR = Path(__file__).resolve().parent
 RPERF_DIR = TOOLS_DIR.parent
@@ -444,9 +445,16 @@ class Bench:
 
 
 def stop(proc: subprocess.Popen, grace: float = 30.0) -> int | None:
-    """Wait up to `grace` seconds for `proc`, then kill it."""
+    """Wait up to `grace` seconds for `proc`, then end it. The guests run
+    under timeout(1), which passes SIGTERM on to QEMU; SIGKILL first would
+    leave QEMU running."""
     try:
         return proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+    try:
+        proc.wait(timeout=10)
+        return None
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
@@ -690,7 +698,8 @@ class ShellGuest:
     has no same-host delivery, so each end reaches the other through slirp
     (10.0.2.2:fwd)."""
 
-    def __init__(self, b: Bench, name: str, accel: str, cpu: str):
+    def __init__(self, b: Bench, name: str, accel: str, cpu: str, files: Sequence[str] = ()):
+        """`files` are more SOURCE:/guest/path pairs for the image."""
         sys.path.insert(0, str(TOOLS_DIR))
         from indium_session import Console, NETD_CONFIGURED, PROMPT  # noqa: PLC0415
 
@@ -710,7 +719,8 @@ class ShellGuest:
         disk = self.dir / "initramfs.qcow2"
         res = subprocess.run(
             [sys.executable, str(HARLAND_DIR / "tools" / "mkinitramfs.py"),
-             "--bin-dir", str(b.bin_dir), "--file", f"{static}:{LX_RPERF}", "--output", str(disk)],
+             "--bin-dir", str(b.bin_dir), "--file", f"{static}:{LX_RPERF}",
+             *(w for f in files for w in ("--file", f)), "--output", str(disk)],
             capture_output=True, text=True, check=False)
         if res.returncode != 0:
             raise SetupError(f"mkinitramfs failed: {res.stderr.strip()[-400:]}")
@@ -769,7 +779,11 @@ class ShellGuest:
     def close(self) -> None:
         self.con.type_line("exit")
         self.con.drain(5.0)
-        stop(self.proc, 15)
+        self.stop(15)
+
+    def stop(self, grace: float = 0) -> None:
+        """End the guest, whatever still runs in it, after `grace` seconds."""
+        stop(self.proc, grace)
         self.log.close()
         shutil.rmtree(self.sock_dir, ignore_errors=True)
 
@@ -980,6 +994,24 @@ def _previous(docs: list[dict], row: str, host: str, virt: str) -> dict | None:
     return found
 
 
+def require_os(compiler: str, profile: str) -> Path:
+    """The OS image's directory, once it is built from this very tree."""
+    out_dir = ROOT_DIR / "out" / compiler / profile
+    for f in (out_dir / "harland.elf", out_dir / "BOOTX64.EFI",
+              out_dir / "initramfs" / "netd.elf", out_dir / "initramfs" / "rperf.elf"):
+        if not f.is_file():
+            raise SetupError(f"not built: {f} (PROFILE={profile} "
+                             f"projects/indium/tools/build_os.sh {compiler})")
+    os_build = ROOT_DIR / "projects" / "indium" / "tools" / "os_build.py"
+    tree = subprocess.run([sys.executable, str(os_build), "tree", str(ROOT_DIR)],
+                          capture_output=True, text=True, check=False).stdout.strip()
+    fresh = subprocess.run([sys.executable, str(os_build), "check", str(out_dir), "--tree", tree,
+                            "--compiler", compiler], capture_output=True, text=True, check=False)
+    if fresh.returncode != 0:
+        raise SetupError(f"refusing to measure a stale OS build: {fresh.stderr.strip()[-300:]}")
+    return out_dir
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     compiler = os.environ.get("COMPILER", "ritz1")
     out_dir = ROOT_DIR / "out" / compiler / args.profile
@@ -999,18 +1031,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if needs_qemu and shutil.which(QEMU_BOOT[0]) is None:
         raise SetupError(f"{QEMU_BOOT[0]} not found")
     if needs_os:
-        for f in (out_dir / "harland.elf", out_dir / "BOOTX64.EFI",
-                  out_dir / "initramfs" / "netd.elf", out_dir / "initramfs" / "rperf.elf"):
-            if not f.is_file():
-                raise SetupError(f"not built: {f} (PROFILE={args.profile} "
-                                 f"projects/indium/tools/build_os.sh {compiler})")
-        os_build = ROOT_DIR / "projects" / "indium" / "tools" / "os_build.py"
-        tree = subprocess.run([sys.executable, str(os_build), "tree", str(ROOT_DIR)],
-                              capture_output=True, text=True, check=False).stdout.strip()
-        fresh = subprocess.run([sys.executable, str(os_build), "check", str(out_dir), "--tree", tree,
-                                "--compiler", compiler], capture_output=True, text=True, check=False)
-        if fresh.returncode != 0:
-            raise SetupError(f"refusing to measure a stale OS build: {fresh.stderr.strip()[-300:]}")
+        require_os(compiler, args.profile)
     peer = None
     if any(k.startswith("internet-") for k in keys):
         if not args.peer:

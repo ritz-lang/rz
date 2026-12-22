@@ -16,9 +16,10 @@ import net_abi.app {
     APP_REQ_DEPTH, APP_REQ_SLOT, APP_REGION_SIZE, APP_CONNECT, APP_WRITE, APP_LISTEN,
     APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE, APP_KEEPALIVE_BYTES, AppKeepalive, APP_CLOSE,
     EV_STREAM, EV_BOUND, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, EV_ERROR,
+    APP_HOLD, APP_HOLD_DELIVER, APP_HOLD_KEEP, EV_VOID,
 }
-import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, APP_COPY_MAX, app_req_ring, app_ev_ring }
-import libnet.client { NetExchange, TcpAcceptOutcome, TcpConnectOutcome, TcpListenOutcome }
+import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, APP_COPY_MAX, app_req_ring, app_ev_ring, app_set_send_limit }
+import libnet.client { NetExchange, TcpAcceptOutcome, TcpConnectOutcome, TcpListenOutcome, UNREAD_STALL_MS }
 import libnet.error { NetError, ERRNO_REFUSED, ERRNO_RESET, ERRNO_TIMEDOUT, ERRNO_UNREACHABLE }
 import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr, Ipv6Addr }
 import libnet.tcp { TcpStream, TcpListener, Keepalive, KeepaliveTuning }
@@ -1254,4 +1255,149 @@ fn test_a_retired_exchange_leaves_a_half_read_jumbo_slot() -> i32
         Result.Err(e) =>
             assert is_service_gone(e), "the read names the service gone"
     assert events_unread(@svc) == unread, "the slot is not read after retire"
+    0
+
+# ---------------------------------------------------------------------------
+# A stream nobody reads, and the streams behind it on the ring.
+# ---------------------------------------------------------------------------
+
+const IDLE: u32 = 7                      # the stream nobody reads
+const BUSY: u32 = 8                      # the one a caller waits on
+
+# The jumbo payload, `fill` in every byte, published for `handle`.
+fn svc_jumbo(svc: @&AppProducer, handle: u32, fill: u8) -> bool
+    var body: [3000]u8 = [0; 3000]
+    for i in 0..3000
+        body[i] = fill
+    svc_publish(svc, EV_STREAM, 0, handle, 0, 0, no_addr(), @body)
+
+fn svc_byte(svc: @&AppProducer, handle: u32, b: u8) -> bool
+    let one: [1]u8 = [b]
+    svc_publish(svc, EV_STREAM, 0, handle, 0, 0, no_addr(), @one)
+
+# What netd does for APP_HOLD's KEEP: void `handle`'s unread events.
+fn svc_void(svc: @AppProducer, handle: u32)
+    let used: u64 = match svc.used()
+        Ok(n) => n
+        Err(_) => 0
+    for seq in (svc.write - used)..svc.write
+        let d = svc.posted_desc(seq)
+        if d.handle == handle and (d.kind == EV_STREAM or d.kind == EV_EOF)
+            svc.set_kind(seq, EV_VOID)
+
+[[test]]
+fn test_a_closed_streams_unread_jumbo_event_does_not_block_the_next() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let idle: TcpStream = connected(@&svc, @&req, IDLE)
+    let busy: TcpStream = connected(@&svc, @&req, BUSY)
+    assert svc_jumbo(@&svc, IDLE, 1), "unread when its stream closes"
+    drop_stream(idle)
+    assert svc_byte(@&svc, BUSY, 2), "behind it"
+    var buf: [8]u8 = [0; 8]
+    assert read_now(@busy, @buf) == 1 and buf[0] == 2, "the open stream's byte"
+    0
+
+[[test]]
+fn test_a_stream_full_of_unread_chunks_does_not_stop_another() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let idle: TcpStream = connected(@&svc, @&req, IDLE)
+    let busy: TcpStream = connected(@&svc, @&req, BUSY)
+    for i in 0..8
+        assert svc_byte(@&svc, IDLE, i as u8), "one stream's share of the queue"
+    assert svc_byte(@&svc, BUSY, 9), "behind them"
+    var buf: [16]u8 = [0; 16]
+    assert read_now(@busy, @buf) == 1 and buf[0] == 9, "the other stream's byte"
+    assert read_now(@idle, @buf) == 8 and buf[7] == 7, "and none is lost"
+    0
+
+[[test]]
+fn test_unblock_moves_a_stalled_stream_out_of_the_way_and_back() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let idle: TcpStream = connected(@&svc, @&req, IDLE)
+    let busy: TcpStream = connected(@&svc, @&req, BUSY)
+    let empty: [0]u8 = []
+    svc_drain_requests(@&req)
+    assert svc_jumbo(@&svc, IDLE, 1), "nobody reads this"
+    assert svc_publish(@&svc, EV_EOF, 0, IDLE, 0, 0, no_addr(), @empty), "nor its end"
+    assert svc_byte(@&svc, BUSY, 2), "behind it"
+    let last: [u8] = svc.posted_bytes(svc.write - 1, 1)
+    assert last.len == 1 and last[0] == 2, "netd can read back what it posted"
+    var buf: [4096]u8 = [0; 4096]
+    assert read_now(@busy, @buf) == 0, "blocked"
+    assert not g_exchange.unblock(100), "a first look only notes it"
+    assert not g_exchange.unblock(100 + UNREAD_STALL_MS - 1), "not long enough"
+    assert g_exchange.unblock(100 + UNREAD_STALL_MS), "asked"
+    let ask = take_req(@&req)
+    assert ask.kind == APP_HOLD and ask.handle == IDLE and ask.port == APP_HOLD_KEEP, "the stalled stream"
+    assert read_now(@idle, @buf) == 0, "its bytes are netd's until it answers"
+    svc_void(@svc, IDLE)
+    assert read_now(@busy, @buf) == 1 and buf[0] == 2, "the byte behind it"
+    assert read_now(@idle, @buf) == 0, "nothing here: ask for it"
+    let back = take_req(@&req)
+    assert back.kind == APP_HOLD and back.handle == IDLE and back.port == APP_HOLD_DELIVER, "delivered again"
+    assert svc_jumbo(@&svc, IDLE, 1), "netd posts it again"
+    assert read_now(@idle, @buf) == 3000 and buf[2999] == 1, "every byte"
+    0
+
+[[test]]
+fn test_unblock_keeps_the_rest_of_a_half_read_event() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let idle: TcpStream = connected(@&svc, @&req, IDLE)
+    let busy: TcpStream = connected(@&svc, @&req, BUSY)
+    assert svc_jumbo(@&svc, IDLE, 1), "read in part"
+    assert svc_byte(@&svc, BUSY, 2), "behind it"
+    var buf: [4096]u8 = [0; 4096]
+    let all: [u8] = @buf
+    assert read_now(@idle, all[0..1000]) == 1000, "a part"
+    assert not g_exchange.unblock(100), "noted"
+    assert g_exchange.unblock(100 + UNREAD_STALL_MS), "queued"
+    assert read_now(@busy, all) == 1 and buf[0] == 2, "the byte behind it"
+    assert read_now(@idle, all) == 2000, "the rest"
+    0
+
+[[test]]
+fn test_a_refused_hold_leaves_the_stream_readable() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let idle: TcpStream = connected(@&svc, @&req, IDLE)
+    assert svc_jumbo(@&svc, IDLE, 1), "unread"
+    assert not g_exchange.unblock(100), "noted"
+    assert g_exchange.unblock(100 + UNREAD_STALL_MS), "asked"
+    svc.set_status(svc.write - 1, -16)
+    var buf: [4096]u8 = [0; 4096]
+    assert read_now(@idle, @buf) == 3000, "still on the ring"
+    0
+
+# ---------------------------------------------------------------------------
+# A stream netd has no room for, and the requests behind it.
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_a_write_past_the_streams_limit_stays_with_the_caller() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let slow: TcpStream = connected(@&svc, @&req, IDLE)
+    let other: TcpStream = connected(@&svc, @&req, BUSY)
+    svc_drain_requests(@&req)
+    app_set_send_limit(region, 0, IDLE, 3000)
+    let body: [4096]u8 = [7; 4096]
+    assert slow.write_all(@body).unwrap() == 3000, "what netd has room for"
+    assert not g_exchange.tcp_writable(IDLE), "and no more"
+    assert slow.write_all(@body).unwrap() == 0, "nothing goes on the ring to wait"
+    assert take_req(@&req).length == 2048 and take_req(@&req).length == 952, "its two writes"
+    assert g_exchange.tcp_writable(BUSY), "another stream has its own limit"
+    assert other.write_all(@body).unwrap() == 4096, "and is not held up"
+    app_set_send_limit(region, 0, IDLE, 3100)
+    assert g_exchange.tcp_writable(IDLE), "netd took some"
+    assert slow.write_all(@body).unwrap() == 100, "the room that made"
     0

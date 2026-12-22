@@ -16,6 +16,7 @@ import ritzlib.span { Span, span_from_ptr }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
 import ritzlib.timedread { wait_readable }
 import ritzlib.vm {
     vm_create, vcpu_create, vm_destroy, vm_map, vcpu_exits, vcpu_set_rip, vcpu_run_shared,
@@ -25,7 +26,7 @@ import ritzlib.vm {
 import lib.proc { CPU_LIMIT }
 import lib.args { GuestSetup, write_arg_block, write_launch_path, write_no_args, write_setup }
 import lib.hyring {
-    OP_NET, OP_NET_CLOSE, OP_NET_MAP, OP_NET_PARK, OP_READ, OP_WAIT, STATE_DONE, STATE_SUBMITTED,
+    NET_PARK_ROOM, OP_NET, OP_NET_CLOSE, OP_NET_MAP, OP_NET_PARK, OP_READ, OP_WAIT, STATE_DONE, STATE_SUBMITTED,
     WAIT_FOREVER,
 }
 import lib.layout {
@@ -39,10 +40,10 @@ import lib.layout {
 }
 import lib.load { plan_image, copy_bytes, Image }
 import lib.memplan { guest_plan, GuestPlan, PlanError, POOL_GPA }
-import lib.netcall { EISCONN, ENETDOWN, EOPNOTSUPP, STAGE_BYTES }
+import lib.netcall { EISCONN, ENETDOWN, EOPNOTSUPP, NetVerb, STAGE_BYTES, StageHead, stage_load }
 import lib.netlink { BridgeError, HarlandLink, lease_dns_server, link_mtu }
 import lib.netmap { MapRecord, MAP_RECORD_BYTES, map_record_store }
-import lib.netsvc { NetService, attach_service, net_close, net_close_all, net_serve }
+import lib.netsvc { NetService, PostedWait, attach_service, look_wait, net_close, net_close_all, net_serve }
 import lib.pt { tables_new, Tables }
 import lib.stub { write_gdt, write_gdtr, write_stub, mail_write, Mail }
 
@@ -204,9 +205,16 @@ fn write_user(window: Span<u8>, gpa: u64, src: [u8], n: i64) -> bool
 # How long the host may wait for a guest's terminal input. Taking turns,
 # the guest is stopped anyway, so until input comes; with its vCPUs running
 # at once, one slice, so the host gets back to restarting the other vCPU.
-enum InputWait
+pub enum InputWait
     Block
     Slice
+    Look                # none: another vCPU's or task's call is waiting too
+
+# How long the host may wait for input after the vCPUs parked: `idle`, or
+# not at all when one parked at the end of a slice (`busy`), its task ready
+# to run on.
+pub fn wait_after(busy: bool, idle: InputWait) -> InputWait
+    if busy then InputWait.Look else idle
 
 # True when `fd` has input, or is not pollable (the read decides), within
 # what `wait` allows.
@@ -215,10 +223,18 @@ fn input_ready(fd: @Fd, wait: InputWait) -> bool
         InputWait.Block =>
             await_input(fd)
             true
-        InputWait.Slice =>
-            match wait_readable(fd, INPUT_SLICE_MS)
-                Ok(ready) => ready
-                Err(_) => true
+        InputWait.Slice => ready_within(fd, INPUT_SLICE_MS)
+        InputWait.Look => ready_within(fd, 0)
+
+fn is_look(wait: InputWait) -> bool
+    match wait
+        InputWait.Look => true
+        InputWait.Block | InputWait.Slice => false
+
+fn ready_within(fd: @Fd, ms: i32) -> bool
+    match wait_readable(fd, ms)
+        Ok(ready) => ready
+        Err(_) => true
 
 # Finish the read posted at the slot `base`, or, with no input within
 # `wait`, leave it posted: false then. The host read blocks, so the kernel
@@ -266,18 +282,22 @@ fn await_input(fd: @Fd)
             Err(_) => return            # not pollable: the read decides
 
 # Wait until the slot's fd has input, or its limit in milliseconds passes.
-# A wait for ever that `wait` cuts short stays posted: false then.
-fn finish_wait(window: Span<u8>, base: u64, wait: InputWait) -> bool
+# A wait for ever that a slice cuts short stays posted: false then. A look
+# always answers: left posted, the wait would outlive the call beside it,
+# and the next pass would sit on it past a sleep the guest has begun since.
+pub fn finish_wait(window: Span<u8>, base: u64, wait: InputWait) -> bool
     let fd: Fd = fd_borrow(u64_at(window, base + 16) as i32)
     let limit: u64 = u64_at(window, base + 32)
-    if limit == WAIT_FOREVER
-        if not input_ready(@fd, wait)
-            return false
-    else
-        let ms: i32 = if limit > (WAIT_SLICE_CAP_MS as u64) then WAIT_SLICE_CAP_MS else limit as i32
-        match wait_readable(@fd, ms)
-            Ok(_) => pass
-            Err(_) => pass              # the guest polls again on the next pass
+    if not is_look(wait)
+        if limit == WAIT_FOREVER
+            if not input_ready(@fd, wait)
+                return false
+        else
+            let capped: bool = limit > (WAIT_SLICE_CAP_MS as u64)
+            let ms: i32 = if capped then WAIT_SLICE_CAP_MS else limit as i32
+            match wait_readable(@fd, ms)
+                Ok(_) => pass
+                Err(_) => pass          # the guest polls again on the next pass
     put_u64_at(window, base + 48, 0)
     put_u64_at(window, base, STATE_DONE)
     true
@@ -292,15 +312,50 @@ const BRIDGE_WAIT_MS: i64 = 60000
 pub fn join_bridge() -> Result<Ipv4Addr, BridgeError>
     g_link.join_lx0(BRIDGE_WAIT_MS)
 
+# What a ring slot's Wait has had so far. Unseen first: all zero is none.
+enum SlotWait
+    Unseen
+    Asked(PostedWait)
+
+var g_slot_waits: [RING_COUNT]SlotWait
+
+# One look for the Wait staged at slot `i`'s address. False leaves it posted.
+fn finish_net_wait(window: Span<u8>, i: i64, base: u64, head: StageHead) -> bool
+    let stage: Span<u8> = at_gpa(window, u64_at(window, base + 24), STAGE_BYTES)
+    let asked: PostedWait = match g_slot_waits[i]
+        SlotWait.Asked(w) => w
+        SlotWait.Unseen => PostedWait { since: now_millis(), limit: head.arg }
+    g_slot_waits[i] = SlotWait.Asked(asked)
+    if not look_wait(@&g_net, @&g_link, stage, @asked, 0)
+        return false
+    g_slot_waits[i] = SlotWait.Unseen
+    put_u64_at(window, base + 48, 0)
+    put_u64_at(window, base, STATE_DONE)
+    true
+
+# The Wait staged at the slot's address, or None for any other call.
+fn staged_wait(window: Span<u8>, base: u64) -> Option<StageHead>
+    let gpa: u64 = u64_at(window, base + 24)
+    if g_mapped or not stage_inside(window, gpa)
+        return None
+    let head: StageHead = stage_load(at_gpa(window, gpa, STAGE_BYTES))?
+    match head.verb
+        NetVerb.Wait => Some(head)
+        NetVerb.Connect | NetVerb.Send | NetVerb.Recv | NetVerb.Shutdown => None
+        NetVerb.Listen | NetVerb.Accept | NetVerb.Bind => None
+
+# Whether a whole stage at `gpa` lies in the window.
+fn stage_inside(window: Span<u8>, gpa: u64) -> bool
+    let end: u64 = WINDOW_GPA + (window.len as u64)
+    gpa >= WINDOW_GPA and gpa <= end - (STAGE_BYTES as u64)
+
 # Answer the socket call staged at the slot's address, in the stage.
 fn finish_net(window: Span<u8>, base: u64)
     let gpa: u64 = u64_at(window, base + 24)
-    let end: u64 = WINDOW_GPA + (window.len as u64)
-    let inside: bool = gpa >= WINDOW_GPA and gpa <= end - (STAGE_BYTES as u64)
     var result: i64 = EFAULT
     if g_mapped
         result = EOPNOTSUPP
-    else if inside
+    else if stage_inside(window, gpa)
         result = net_serve(@&g_net, @&g_link, at_gpa(window, gpa, STAGE_BYTES))
     put_u64_at(window, base + 48, result as u64)
     put_u64_at(window, base, STATE_DONE)
@@ -348,7 +403,7 @@ fn finish_net_park(window: Span<u8>, base: u64)
     let cap: u64 = WAIT_SLICE_CAP_MS as u64
     let ms: i64 = if limit > cap then cap as i64 else limit as i64
     if g_mapped
-        if not g_link.wait(ms, false)
+        if not g_link.wait(ms, u64_at(window, base + 16) == NET_PARK_ROOM)
             pass                        # netd is gone: the guest's next call says so
     put_u64_at(window, base + 48, 0)
     put_u64_at(window, base, STATE_DONE)
@@ -366,45 +421,72 @@ struct RingPass
     served: bool            # a slot was completed
     waiting: bool           # a read or wait is left posted: no input within the InputWait
 
-# Socket calls first: a terminal wait may last until a key, and a guest
-# that posted a socket call is waiting on it, not on the terminal.
-fn service_ring(window: Span<u8>, vm: i64, wait: InputWait) -> RingPass
-    var served: bool = false
-    var waiting: bool = false
-    var served_net: bool = false
+# The longest the host waits for netd with a Wait posted. The guest's
+# timers and its other tasks' terminal waits are looked at between two.
+const NET_WAIT_MS: i64 = 10
+
+# Look at every Wait posted on the ring. Whether one was answered, and
+# whether one is left posted.
+fn look_at_waits(window: Span<u8>) -> RingPass
+    var pass: RingPass = RingPass { served: false, waiting: false }
     for i in 0..RING_COUNT
         let base: u64 = RING_GPA + (i as u64) * RING_STRIDE
-        if u64_at(window, base) == STATE_SUBMITTED
-            let op: u64 = u64_at(window, base + 8)
-            if op == OP_NET
+        if u64_at(window, base) != STATE_SUBMITTED or u64_at(window, base + 8) != OP_NET
+            continue
+        match staged_wait(window, base)
+            Some(head) =>
+                if finish_net_wait(window, i, base, head)
+                    pass.served = true
+                else
+                    pass.waiting = true
+            None => pass
+    pass
+
+# Answer every posted call to netd but a Wait. Whether one was answered.
+fn serve_net_calls(window: Span<u8>, vm: i64) -> bool
+    var served: bool = false
+    for i in 0..RING_COUNT
+        let base: u64 = RING_GPA + (i as u64) * RING_STRIDE
+        if u64_at(window, base) != STATE_SUBMITTED
+            continue
+        match u64_at(window, base + 8)
+            OP_NET =>
+                if staged_wait(window, base).is_some()
+                    continue
                 finish_net(window, base)
-                served = true
-                served_net = true
-            else if op == OP_NET_CLOSE
-                finish_net_close(window, base)
-                served = true
-            else if op == OP_NET_MAP
-                finish_net_map(window, base, vm)
-                served = true
-                served_net = true
-            else if op == OP_NET_PARK
-                finish_net_park(window, base)
-                served = true
-                served_net = true
+            OP_NET_CLOSE => finish_net_close(window, base)
+            OP_NET_MAP => finish_net_map(window, base, vm)
+            OP_NET_PARK => finish_net_park(window, base)
+            _ => continue
+        served = true
+    served
+
+# Socket calls first: a terminal wait may last until a key, and a guest
+# that posted a socket call is waiting on it, not on the terminal. A Wait
+# netd has no answer for stays posted, so the guest's other tasks run on;
+# the host waits for netd only when `idle`, with nothing else served. The
+# terminal wait gets a look alone once anything was served.
+fn service_ring(window: Span<u8>, vm: i64, wait: InputWait, idle: bool) -> RingPass
+    let served_net: bool = serve_net_calls(window, vm)
+    var waits: RingPass = look_at_waits(window)
+    if waits.waiting and idle and not served_net and not waits.served
+        if g_link.wait(NET_WAIT_MS, true)
+            waits = look_at_waits(window)
+    var served: bool = served_net or waits.served
+    var waiting: bool = waits.waiting
+    let input: InputWait = if waits.waiting then InputWait.Look else wait
     for j in 0..RING_COUNT
         let base: u64 = RING_GPA + (j as u64) * RING_STRIDE
-        let state: u64 = u64_at(window, base)
-        let op: u64 = u64_at(window, base + 8)
-        if state == STATE_SUBMITTED and op == OP_READ
-            if finish_read(window, base, wait)
-                served = true
-            else
-                waiting = true
-        else if state == STATE_SUBMITTED and op == OP_WAIT and not served_net
-            if finish_wait(window, base, wait)
-                served = true
-            else
-                waiting = true
+        if u64_at(window, base) != STATE_SUBMITTED
+            continue
+        let done: bool = match u64_at(window, base + 8)
+            OP_READ => finish_read(window, base, input)
+            OP_WAIT => finish_wait(window, base, if served then InputWait.Look else input)
+            _ => continue
+        if done
+            served = true
+        else
+            waiting = true
     RingPass { served: served, waiting: waiting }
 
 fn guest_code(window: Span<u8>) -> i32
@@ -590,7 +672,8 @@ fn resumed_at_once(window: Span<u8>, args: [StrView], guest: @Guest) -> Result<i
             siblings_started = true
         # A completed request is progress, and so is a slice that ran out;
         # a park spent waiting for input is not a spin.
-        let pass: RingPass = service_ring(window, guest.vm, InputWait.Slice)
+        let input: InputWait = wait_after(why == PARK_SLICE, InputWait.Slice)
+        let pass: RingPass = service_ring(window, guest.vm, input, why != PARK_SLICE)
         if pass.served or why == PARK_SLICE
             spins = 0
         else if not pass.waiting
@@ -649,8 +732,9 @@ fn resumed_in_turn(window: Span<u8>, args: [StrView], guest: @&Guest) -> Result<
         # Every completed request is progress, and so is a slice that ran
         # out. Long downloads and long computations can take more than
         # SPIN_CAP round trips without a single empty park.
-        let pass: RingPass = service_ring(window, guest.vm, InputWait.Block)
-        if pass.served or progressed
+        let input: InputWait = wait_after(progressed, InputWait.Block)
+        let pass: RingPass = service_ring(window, guest.vm, input, not progressed)
+        if pass.served or pass.waiting or progressed
             spins = 0
         put_u64_at(window, CPU_GPA, 0)
         match vcpu_set_rip(guest.vcpus[0], resume)

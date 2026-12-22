@@ -7,13 +7,17 @@ import driver_abi.link { NetInfo }
 import nic.loopback { LoopNic }
 import netstack.dhcp { DhcpState }
 import netstack.ipv4 { ip_from_v4 }
+import netstack.nat { NatProto }
 import netstack.tcp.conn { Conn, TcpState }
-import net_abi.app { APP_REGION_SIZE, APP_REQ_ARENA_OFF }
+import net_abi.app { APP_EV_SLOT, APP_REGION_SIZE, APP_REQ_ARENA_OFF }
 import test.support.svc { TestSvc, CountWake, at, host_reset }
 import system.netsvc {
-    HandedApp, Adopted, PingState, tcp_prefault, TCP_HOLD, g_tcp, g_hold_buf, g_hold_off, g_hold_len, tcp_hold_map,
+    HandedApp, Adopted, PingState, tcp_prefault, Posted, TCP_HOLD,
+    g_tcp, g_tcp_posted, g_hold_buf, g_hold_off, g_hold_len, tcp_hold_map,
 }
 import system.netsvc_snapshot { svc_snapshot, svc_records, svc_restore, svc_dry_run }
+import netstack.snap { RestoreError }
+import ritzlib.result { Result }
 import ritzlib.snapshot { SnapWriter, snap_writer }
 
 
@@ -79,7 +83,7 @@ fn populated() -> @&TestSvc
     svc.apps[a].ping = PingState.Echo
     svc.apps[a].ping_id = 4242
     svc.apps[a].ping_deadline = SNAP_NOW + 800
-    assert svc.ports.bind(a, 5353).is_ok(), "an endpoint binds"
+    assert svc.ports.bind(a, 5353, NatProto.Udp).is_ok(), "an endpoint binds"
     svc.dhcp.state = DhcpState.Idle
     var c = Conn.new_active(ip_from_v4(LOCAL), 40000, ip_from_v4(PEER), 22, 1000, 3)
     c.state = TcpState.Established
@@ -136,7 +140,7 @@ fn test_restore_brings_back_attachments_rings_owed_listeners_and_holds() -> i32
     assert svc.apps[a].owed[0].id == 901, "the second, past the wrap"
     assert svc.apps[a].ping_id == 4242, "the ping"
     assert svc.apps[a].ping_deadline == RESTORE_NOW + 800, "its deadline re-arms"
-    assert svc.ports.owner(5353).is_some(), "the endpoint"
+    assert svc.ports.owner(5353, NatProto.Udp).is_some(), "the endpoint"
     assert svc.listeners[2].live and svc.listeners[2].port == 2222, "the listener"
     assert svc.listeners[2].local_v4.unwrap_or(0) == LOCAL, "its address"
     assert g_tcp.count() == 1, "the connection"
@@ -165,6 +169,30 @@ fn test_restore_refuses_a_connection_whose_attachment_is_gone() -> i32
             assert false, "refused"
     assert not svc.apps[before.app_slot(APP_H).unwrap_or(0)].live, "the service is reset"
     assert g_tcp.count() == 0, "no connection is kept"
+    0
+
+# Freeze a service whose connection has one posted event of `bytes`, and
+# restore it into a fresh one.
+[[test_helper]]
+fn restore_posted(bytes: i64) -> Result<(), RestoreError>
+    let before = populated()
+    before.tcp_slots[0].posted_count = 1
+    g_tcp_posted[before.tcp_slots[0].posted_head] = Posted { index: 11, bytes: bytes }
+    let n = freeze(before)
+    let snap: [u8] = @g_snap
+    match svc_restore(fresh(), snap[0..n], RESTORE_NOW)
+        Ok(_) => Ok(())
+        Err(e) => Err(e)
+
+[[test]]
+fn test_restore_refuses_a_posted_event_longer_than_a_slot() -> i32
+    assert restore_posted(APP_EV_SLOT as i64).is_ok(), "a full slot"
+    for bytes in [APP_EV_SLOT as i64 + 1, -1]
+        match restore_posted(bytes)
+            Err(e) =>
+                assert e.name().eq("buffer bounds"), "the refusal is named"
+            Ok(_) =>
+                assert false, "refused"
     0
 
 [[test]]
@@ -206,7 +234,7 @@ fn test_dry_run_reports_what_it_would_adopt_and_keeps_nothing() -> i32
     assert not svc.listeners[2].live, "no listener is kept"
     assert g_tcp.count() == 0, "no connection is kept"
     assert g_hold_len[0] == 0, "no held bytes are kept"
-    assert svc.ports.owner(5353).is_none(), "no endpoint is kept"
+    assert svc.ports.owner(5353, NatProto.Udp).is_none(), "no endpoint is kept"
     assert svc.rand == 0x5151, "the service's own seed is kept"
     0
 
@@ -357,4 +385,41 @@ fn test_prefault_leaves_the_service_and_the_tables_as_they_were() -> i32
     tcp_prefault()
     assert svc.apps[a].req.read == 7 and svc.apps[a].ev.write == 12, "the attachment"
     assert g_tcp.count() == 1 and g_tcp.conn(0).send_unacked().len == 3000, "the connection"
+    0
+
+# Restore a snapshot whose connection record is `before`'s as it stands,
+# and expect "buffer bounds".
+[[test_helper]]
+fn slot_refused(before: @TestSvc)
+    let n = freeze(before)
+    let snap: [u8] = @g_snap
+    match svc_restore(fresh(), snap[0..n], RESTORE_NOW)
+        Err(e) =>
+            assert e.name().eq("buffer bounds"), "the refusal is named"
+        Ok(_) =>
+            assert false, "refused"
+
+# A count of written bytes so large that adding the send room overflows.
+[[test]]
+fn test_restore_refuses_a_written_count_no_stream_reaches() -> i32
+    let before = populated()
+    before.tcp_slots[0].taken = 0xFFFF_FFFF_FFFF_FFFF
+    slot_refused(before)
+    0
+
+# A snapshot from a build that did not record a port's protocol reads every
+# endpoint as UDP, a listener's among them.
+[[test]]
+fn test_restore_refuses_a_listeners_port_to_the_next_tcp_bind() -> i32
+    let before = populated()
+    let a = before.app_slot(APP_H).unwrap()
+    let old = before.ports.bind(a, 2222, NatProto.Udp).unwrap()
+    before.listeners[2].handle = old.handle
+    let n = freeze(before)
+    let snap: [u8] = @g_snap
+    let svc = fresh()
+    assert svc_restore(svc, snap[0..n], RESTORE_NOW).is_ok(), "restores"
+    assert svc.ports.owner(2222, NatProto.Tcp).is_some(), "the listener holds its TCP port"
+    assert svc.ports.owner(2222, NatProto.Udp).is_none(), "and no UDP port"
+    assert svc.ports.owner(5353, NatProto.Udp).is_some(), "a UDP endpoint stays one"
     0

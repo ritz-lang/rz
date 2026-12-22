@@ -31,8 +31,8 @@
 # that is a ritz0/clang limit, not a language rule, so the payload bytes
 # are kept out of any struct that lives in a dynamically indexed array.
 
-import net_abi.app { AppDesc, AppAddr, APP_ADDR_NONE, APP_ADDR_V4, APP_ADDR_V6, app_addr_none, app_addr_v4, app_addr_v6, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE, AppKeepalive, APP_PORT, APP_PUBLISH, APP_QUEUE, AppPublishReq, APP_REQ_SLOT, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, EV_PORT, EV_QUEUE, MAX_ENDPOINTS, PING_DEADLINE_MS }
-import libnet.ring { AppRing, AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, APP_COPY_MAX }
+import net_abi.app { AppDesc, AppAddr, APP_ADDR_NONE, APP_ADDR_V4, APP_ADDR_V6, app_addr_none, app_addr_v4, app_addr_v6, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE, AppKeepalive, APP_PORT, APP_PUBLISH, APP_QUEUE, APP_HOLD, APP_HOLD_DELIVER, APP_HOLD_KEEP, AppPublishReq, APP_REQ_SLOT, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, EV_PORT, EV_QUEUE, EV_VOID, MAX_ENDPOINTS, PING_DEADLINE_MS }
+import libnet.ring { AppRing, AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, APP_COPY_MAX, app_send_limit }
 import libnet.error { NetError, net_error, Lx0Error, lx0_error, QueueRefusal, queue_refusal, ERRNO_NFILE }
 import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr, Ipv6Addr }
 import ritzlib.option
@@ -56,10 +56,22 @@ const EP_RULE: u8 = 4                # an lx0 publish rule; net_close removes it
 const IPPROTO_TCP: u8 = 6
 const IPPROTO_UDP: u8 = 17
 
-# The stream chunks drain() copies off the event ring into handle queues
+# The chunks drain() copies off the event ring into one stream's queue
 # before it stops. What is left stays in the ring, which the service reads
 # to size the peer's window; copying it all here would hide the backlog.
 const STREAM_QUEUE_LIMIT: u32 = 8
+
+# How long one stream's unread event may stand at the head of the ring,
+# with a reader waiting on another handle, before unblock asks netd to take
+# that stream's events back.
+pub const UNREAD_STALL_MS: u64 = 20
+
+# Where a stream's unread events are (net_abi's APP_HOLD).
+enum StreamHold
+    Ring                             # on the ring, as they come
+    Asked                            # netd was asked to take them back
+    Kept                             # with netd, until the stream is read
+    Refused                          # netd could not take them: they stay on the ring
 
 # Datagrams one handle queues. The exchange ring is deeper than this:
 # a UDP socket does not take a row for every ring slot, and the arena
@@ -109,6 +121,8 @@ struct HandleQueue
     writable: bool                   # stream: EV_WRITABLE seen, the window reopened
     half_closed: bool                # stream: APP_SHUTDOWN was published
     closing: bool                    # net_close is waiting on this handle
+    hold: StreamHold                 # stream: where its unread events are
+    sent: u64                        # stream: bytes published, ever
     peer: AppAddr                    # stream: the remote address; listener: the bound one
     peer_port: u16                   # stream: the remote port; listener: the bound port
     accept_id: u32                   # listener: its parked APP_ACCEPT's id (0: none)
@@ -251,6 +265,12 @@ pub enum PublishOutcome
     Pending
     Failed(Lx0Error)
 
+# What drain does with the event at the head of the ring.
+enum Placed
+    Take                             # copy it off the ring and route it
+    Skip                             # release it unread: withdrawn, or its handle is gone
+    Stay                             # leave it, and stop
+
 # Where a bridge request's pump stands.
 enum Pump
     Reply(ReplyEvent)
@@ -272,6 +292,8 @@ pub struct NetExchange
     peer_closed: bool
     published: u32                   # requests published since take_published
     events_taken: u64                # events released from the ring, ever
+    stall_at: u64                    # the ring's read index when unblock last found it moved
+    stall_since: u64                 # and when that was
     pending_reply: Option<ReplyEvent>
     handles: [MAX_ENDPOINTS]HandleQueue
     meta: [QUEUE_ROWS]QueueMeta
@@ -298,6 +320,8 @@ impl NetExchange
         self.peer_closed = false
         self.published = 0
         self.events_taken = 0
+        self.stall_at = 0
+        self.stall_since = 0
         self.pending_reply = None
         for i in 0..MAX_ENDPOINTS as u64
             self.free_slot(i)
@@ -342,6 +366,8 @@ impl NetExchange
         self.handles[idx].writable = false
         self.handles[idx].half_closed = false
         self.handles[idx].closing = false
+        self.handles[idx].hold = StreamHold.Ring
+        self.handles[idx].sent = 0
         self.handles[idx].peer_port = 0
         self.handles[idx].accept_id = 0
         self.handles[idx].accepted = None
@@ -458,7 +484,8 @@ impl NetExchange
         match self.find_handle(handle)
             None => pass
             Some(idx) =>
-                if self.handles[idx as u64].kind == EP_STREAM
+                # While netd keeps the stream's bytes, the end comes after them.
+                if self.handles[idx as u64].kind == EP_STREAM and self.on_ring(idx as u64)
                     self.handles[idx as u64].eof = true
 
     # A stream's valid RST: queued bytes are abandoned, every call fails.
@@ -477,48 +504,138 @@ impl NetExchange
                 if self.handles[idx as u64].kind == EP_STREAM
                     self.handles[idx as u64].writable = true
 
-    # Copy available events off the ring, stopping after STREAM_QUEUE_LIMIT
-    # chunks are queued. A datagram is routed to its handle's queue; a
-    # reply-producing event that matches the outstanding id is cached in
-    # `pending_reply` (there is at most one to find). Returns true once
-    # `pending_reply` holds the awaited reply, whether this call found it
-    # or an earlier one did.
+    # Copy available events off the ring. A datagram is routed to its
+    # handle's queue; a reply-producing event that matches the outstanding
+    # id is cached in `pending_reply` (there is at most one to find). Returns
+    # true once `pending_reply` holds the awaited reply, whether this call
+    # found it or an earlier one did.
     #
-    # Stream bytes and the peer FIN stay on the ring once that batch is
-    # queued, even while a reply is still outstanding. Taking them would
-    # fill the handle queue and drop the tail, and the FIN would then end
-    # the read before those bytes were delivered. The reply itself is not
-    # a stream byte, so it is still taken when it is the next event.
+    # A stream's bytes and the peer FIN stay on the ring once its queue holds
+    # STREAM_QUEUE_LIMIT chunks, even while a reply is still outstanding.
+    # Taking them would fill the queue and drop the tail, and the FIN would
+    # then end the read before those bytes were delivered. What stays also
+    # keeps the events behind it: unblock moves it out of their way.
     fn drain(self: @&NetExchange) -> bool
         if self.peer_closed
             return self.pending_reply.is_some()
         var dst: AppBytes = [0; 2048]
         loop
-            let full = self.queued_count() >= STREAM_QUEUE_LIMIT
-            if full and (self.outstanding_id == 0 or self.pending_reply.is_some())
-                break
             match self.ev.poll()
                 AppPoll.Empty => break
                 AppPoll.Close(_) =>
                     self.peer_closed = true
                     break
                 AppPoll.Ready(desc) =>
-                    # A jumbo stream does not fit a queue row. Leave it on
-                    # the ring; tcp_read copies it from the slot.
-                    if desc.kind == EV_STREAM and desc.length as u64 > APP_COPY_MAX
-                        break
-                    if full and (desc.kind == EV_STREAM or desc.kind == EV_EOF)
-                        break
-                    if not self.take_event(desc, @&dst)
-                        break
+                    match self.place_of(desc)
+                        Placed.Take =>
+                            if not self.take_event(desc, @&dst)
+                                break
+                        Placed.Skip => self.skip_event()
+                        Placed.Stay => break
         self.pending_reply.is_some()
 
-    # The stream chunks copied into every handle queue but not yet read.
-    fn queued_count(self: @NetExchange) -> u32
-        var n: u32 = 0
-        for i in 0..MAX_ENDPOINTS as u64
-            n += self.handles[i].count
-        n
+    # What drain does with the event at the head of the ring.
+    fn place_of(self: @&NetExchange, d: AppDesc) -> Placed
+        if d.kind != EV_STREAM and d.kind != EV_EOF and d.kind != EV_VOID
+            return Placed.Take
+        let hidx: u64 = match self.find_handle(d.handle)
+            Some(idx) => idx as u64
+            None => return Placed.Skip
+        if d.kind == EV_VOID
+            if self.is_asked(hidx)
+                self.handles[hidx].hold = StreamHold.Kept
+            return Placed.Skip
+        if self.is_asked(hidx)
+            if d.status == 0
+                return Placed.Stay
+            self.handles[hidx].hold = StreamHold.Refused
+        if self.handles[hidx].count >= STREAM_QUEUE_LIMIT
+            return Placed.Stay
+        # A jumbo stream does not fit a queue row. Leave it on the ring;
+        # tcp_read copies it from the slot.
+        if d.kind == EV_STREAM and d.length as u64 > APP_COPY_MAX
+            return Placed.Stay
+        Placed.Take
+
+    # Release the event at the head of the ring unread.
+    fn skip_event(self: @&NetExchange)
+        self.ev.consume()
+        self.events_taken += 1
+
+    fn is_asked(self: @NetExchange, hidx: u64) -> bool
+        match self.handles[hidx].hold
+            StreamHold.Asked => true
+            StreamHold.Ring | StreamHold.Kept | StreamHold.Refused => false
+
+    # True while the stream's unread events come over the ring.
+    fn on_ring(self: @NetExchange, hidx: u64) -> bool
+        match self.handles[hidx].hold
+            StreamHold.Ring | StreamHold.Refused => true
+            StreamHold.Asked | StreamHold.Kept => false
+
+    # For a caller about to wait, whose handle had nothing to read: when an
+    # unread event of another stream has stood at the head of the ring for
+    # UNREAD_STALL_MS, move it out of the way. True when something was done: wake
+    # netd if take_published counts a request, and look again.
+    pub fn unblock(self: @&NetExchange, now: u64) -> bool
+        if self.peer_closed
+            return false
+        self.drain()
+        let d: AppDesc = match self.ev.poll()
+            AppPoll.Ready(desc) => desc
+            AppPoll.Empty => return false
+            AppPoll.Close(_) => return false
+        if self.ev.read != self.stall_at or now < self.stall_since
+            self.stall_at = self.ev.read
+            self.stall_since = now
+            return false
+        if now - self.stall_since < UNREAD_STALL_MS
+            return false
+        let hidx: u64 = match self.find_handle(d.handle)
+            Some(idx) => idx as u64
+            None => return false
+        match self.handles[hidx].hold
+            StreamHold.Ring => pass
+            StreamHold.Asked | StreamHold.Kept | StreamHold.Refused => return false
+        if self.handles[hidx].ring_off > 0
+            return self.queue_rest(hidx, d)
+        if not self.ask_hold(hidx, APP_HOLD_KEEP)
+            return false
+        self.handles[hidx].hold = StreamHold.Asked
+        true
+
+    # Publish APP_HOLD for handle slot `hidx`. False when the ring is full.
+    fn ask_hold(self: @&NetExchange, hidx: u64, where: u16) -> bool
+        let id = self.alloc_id()
+        let empty: [0]u8 = []
+        let handle: u32 = self.handles[hidx].handle
+        match self.req.publish(APP_HOLD, id, handle, where, 0, app_addr_none(), @empty)
+            AppPublish.Done =>
+                self.published += 1
+                true
+            AppPublish.Full | AppPublish.BadLength => false
+            AppPublish.Close =>
+                self.peer_closed = true
+                false
+
+    # Move the unread rest of the half-read jumbo event `d` into its
+    # stream's queue. False when the queue has no room for all of it.
+    fn queue_rest(self: @&NetExchange, hidx: u64, d: AppDesc) -> bool
+        let read: u32 = self.handles[hidx].ring_off
+        let left: u64 = if d.length > read then (d.length - read) as u64 else 0
+        let rows: u64 = (left + APP_COPY_MAX - 1) / APP_COPY_MAX
+        if rows > QUEUE_DEPTH - self.handles[hidx].count as u64
+            return false
+        var chunk: AppBytes = [0; 2048]
+        while self.handles[hidx].ring_off < d.length
+            let n: i64 = self.ev.copy_from_slot(d, self.handles[hidx].ring_off, @chunk)
+            if n <= 0
+                break
+            self.queue_chunk(hidx, desc_addr(d), d.port, @chunk, n as u32)
+            self.handles[hidx].ring_off += n as u32
+        self.handles[hidx].ring_off = 0
+        self.skip_event()
+        true
 
     # Take the polled descriptor into `dst` and route it. False when the
     # peer closed while taking, which ends the drain.
@@ -967,7 +1084,7 @@ impl NetExchange
         let desc = match self.ev.poll()
             AppPoll.Ready(d) => d
             _ => return at
-        if desc.kind != EV_STREAM or desc.handle != self.handles[hidx].handle
+        if desc.kind != EV_STREAM or desc.handle != self.handles[hidx].handle or self.is_asked(hidx)
             return at
         if self.handles[hidx].ring_off == 0 and desc.length as u64 <= APP_COPY_MAX
             return at
@@ -1025,16 +1142,46 @@ impl NetExchange
             return TcpReadOutcome.Failed(NetError.Reset)
         if filled > 0
             return TcpReadOutcome.Data(filled)
+        match self.handles[hidx].hold
+            StreamHold.Kept =>
+                if self.ask_hold(hidx, APP_HOLD_DELIVER)
+                    self.handles[hidx].hold = StreamHold.Ring
+                return TcpReadOutcome.Empty
+            StreamHold.Asked => return TcpReadOutcome.Empty
+            StreamHold.Ring | StreamHold.Refused => pass
         if self.handles[hidx].eof
             return TcpReadOutcome.Eof
         if self.peer_closed
             return TcpReadOutcome.Failed(NetError.ServiceGone)
         TcpReadOutcome.Empty
 
+    # How many bytes handle slot `hidx` may publish now, of `want`.
+    fn send_room(self: @NetExchange, hidx: u64, want: i64) -> i64
+        let limit: u64 = match app_send_limit(self.req.ring.region(), self.handles[hidx].handle)
+            Some(n) => n
+            None => return want
+        let sent: u64 = self.handles[hidx].sent
+        if limit <= sent
+            return 0
+        if limit - sent < want as u64 then (limit - sent) as i64 else want
+
+    # True when tcp_write would take a byte of stream `handle` or say why it
+    # never will.
+    pub fn tcp_writable(self: @NetExchange, handle: u32) -> bool
+        let hidx: u64 = match self.find_handle(handle)
+            Some(idx) => idx as u64
+            None => return true
+        if self.handles[hidx].reset or self.handles[hidx].half_closed or self.peer_closed
+            return true
+        match self.req.used()
+            Ok(used) => used < self.req.ring.depth and self.send_room(hidx, 1) > 0
+            Err(_) => true
+
     # Queue `bytes` as APP_WRITE, one arena slot per request, until the
-    # bytes are on the ring or the request ring is full. Written(n) is the
-    # bytes published; n < bytes.len is backpressure, retried after
-    # EV_WRITABLE.
+    # bytes are on the ring, the request ring is full, or the service has no
+    # room for more of this stream. Written(n) is the bytes published;
+    # n < bytes.len is backpressure, retried once the service has taken
+    # some (SPACE).
     pub fn tcp_write(self: @&NetExchange, handle: u32, bytes: [u8]) -> TcpWriteOutcome
         let idx = match self.find_handle(handle)
             None => return TcpWriteOutcome.Failed(NetError.Io)
@@ -1053,7 +1200,9 @@ impl NetExchange
         loop
             if sent >= bytes.len
                 break
-            let rest: i64 = bytes.len - sent
+            let rest: i64 = self.send_room(hidx, bytes.len - sent)
+            if rest == 0
+                break
             let n: i64 = if rest < APP_REQ_SLOT as i64 then rest else APP_REQ_SLOT as i64
             let id = self.alloc_id()
             let chunk: [u8] = bytes[sent..sent + n]
@@ -1061,6 +1210,7 @@ impl NetExchange
                 AppPublish.Done =>
                     self.published += 1
                     sent += n
+                    self.handles[hidx].sent += n as u64
                 AppPublish.Full => break
                 AppPublish.BadLength => return TcpWriteOutcome.Failed(NetError.Io)
                 AppPublish.Close(_) =>

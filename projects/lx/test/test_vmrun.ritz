@@ -2,10 +2,13 @@
 # to the first vcpu_start and how many vCPUs the guest has.
 
 import ritzlib.errno { Errno }
+import ritzlib.fd { pipe }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
-import lib.vmrun { Drive, drive_for, probed_drive }
+import lib.hyring { OP_WAIT, STATE_DONE, STATE_SUBMITTED, WAIT_FOREVER }
+import lib.layout { WINDOW_GPA }
+import lib.vmrun { Drive, InputWait, drive_for, finish_wait, probed_drive, wait_after }
 
 # The drive `started` selects for a guest of `vcpus`. Fails the calling
 # test on a refusal.
@@ -57,4 +60,49 @@ fn test_probed_drive_runs_here_only_when_the_host_ran_the_probe() -> i32
     assert ran == Drive.Here, "the probe ran here"
     assert probed_drive(Err(Errno.NoDev)).is_none(), "this CPU holds no run: the runners decide"
     assert probed_drive(Err(Errno.Busy)).is_none(), "any refusal: the runners decide"
+    0
+
+# A window holding one ring slot, a terminal wait on descriptor `fd` with no
+# limit, at its start.
+[[test_helper]]
+fn wait_slot(window: [u8], fd: i32)
+    window[0] = STATE_SUBMITTED as u8
+    window[8] = OP_WAIT as u8
+    window[16] = fd as u8
+    for i in 0..8
+        window[32 + i] = (WAIT_FOREVER >> ((i as u64) * 8)) as u8
+
+# Left posted, the wait would outlive the call beside it, and the host's
+# next pass would sit on it past the guest's timers.
+[[test]]
+fn test_a_look_answers_a_terminal_wait_without_input() -> i32
+    match pipe()
+        Ok(quiet) =>
+            var slot: [64]u8 = [0; 64]
+            let window: [u8] = @&slot
+            wait_slot(window, quiet.read.raw())
+            assert finish_wait(window, WINDOW_GPA, InputWait.Look), "answered"
+            assert window[0] == STATE_DONE as u8, "the slot is done"
+        Err(_) =>
+            assert false, "a pipe"
+    0
+
+[[test]]
+fn test_a_slice_leaves_an_endless_terminal_wait_posted() -> i32
+    match pipe()
+        Ok(quiet) =>
+            var slot: [64]u8 = [0; 64]
+            let window: [u8] = @&slot
+            wait_slot(window, quiet.read.raw())
+            assert not finish_wait(window, WINDOW_GPA, InputWait.Slice), "no input yet"
+            assert window[0] == STATE_SUBMITTED as u8, "still posted"
+        Err(_) =>
+            assert false, "a pipe"
+    0
+
+[[test]]
+fn test_a_busy_guest_never_waits_for_input() -> i32
+    assert wait_after(true, InputWait.Block) == InputWait.Look, "a task is ready to run on"
+    assert wait_after(false, InputWait.Block) == InputWait.Block, "nothing to run: until input"
+    assert wait_after(false, InputWait.Slice) == InputWait.Slice, "nothing to run here: one slice"
     0

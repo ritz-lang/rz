@@ -137,12 +137,15 @@ allowed = (
     b"l4: munmap isolated\n",
     b"l4: preempted ok\n",
     b"l4: signal return ok\n",
+    b"l4: handler context ok\n",
+    b"l4: cancelled ok\n",
     b"l4: four vcpus ok\n",
     b"l4: stress 4000 ok\n",
     b"l4: sync ok\n",
     b"l4: resumed ok\n",
     b"l4: other\n",
     b"l4: got abcd\n",
+    b"l4: busy sibling ok\n",
     b"l4: done\n",
 )
 start = 0
@@ -166,6 +169,8 @@ marks = [
     b"l4: munmap isolated\n",
     b"l4: preempted ok\n",
     b"l4: signal return ok\n",
+    b"l4: handler context ok\n",
+    b"l4: cancelled ok\n",
     b"l4: four vcpus ok\n",
     b"l4: stress 4000 ok\n",
     b"l4: sync ok\n",
@@ -173,6 +178,7 @@ marks = [
     b"l4: resumed ok\n",
     b"l4: other\n",
     b"l4: got abcd",
+    b"l4: busy sibling ok\n",
     b"l4: done\n",
     b"[exit] init exited with code 0",
 ]
