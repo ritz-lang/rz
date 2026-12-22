@@ -76,6 +76,9 @@ def type_key(tokens: List[Token], start: int, end: int, is_pub: bool) -> int:
     return h
 
 
+# ritz1's call_check.ritz cc_interp_parse says the same.
+INTERP_NOT_ONE_EXPR = ("invalid interpolation expression: a `{...}` placeholder must "
+                       "hold exactly one expression (write `{{` for a literal brace)")
 CLOSURE_REFUSED = ("closures aren't supported: write a named fn and pass it by "
                    "name (§5.5)")
 
@@ -300,6 +303,12 @@ def _token_desc(tok: Token) -> str:
     return _LAYOUT_DESC.get(tok.type) or f"'{_lexeme(tok)}'"
 
 
+def _expected(tokens: str) -> str:
+    """What a parse error says the grammar wanted: on its own line, ritz1's
+    p_eprint_expected, so the message line is the same on both compilers."""
+    return f"\n  expected one of: {tokens}"
+
+
 def block_in_brackets_message(bracket: str) -> str:
     return f"a block can't open inside `{bracket}`: bind the `if`/`match` to a `let` first"
 
@@ -427,10 +436,10 @@ class Parser:
                 break
             # Parse field name
             if not self._at(TokenType.IDENT):
-                raise ParseError("Expected field name in struct literal", self._current().span)
+                raise self._unexpected()
             field_name = self._advance().value
 
-            self._expect(TokenType.COLON, "Expected ':' after field name in struct literal")
+            self._expect(TokenType.COLON)
 
             # Parse field value
             field_value = self.parse_expr()
@@ -448,8 +457,8 @@ class Parser:
                 if self._at(TokenType.RBRACE):
                     break
             elif not self._at(TokenType.RBRACE):
-                raise ParseError("Expected ',' or '}' in struct literal", self._current().span)
-        self._expect(TokenType.RBRACE, "Expected '}' to close struct literal")
+                raise self._unexpected()
+        self._expect(TokenType.RBRACE)
         return fields
 
     def _at_named_fields(self) -> bool:
@@ -482,7 +491,7 @@ class Parser:
                 # `asm` is a keyword (§18.6), in ritz1's words.
                 msg = "unexpected 'asm'"
             if msg is None:
-                msg = f"Expected {type.name}, got {tok.type.name}"
+                msg = f"unexpected {_token_desc(tok)}"
             raise ParseError(msg, tok.span)
         return self._advance()
 
@@ -549,10 +558,23 @@ class Parser:
         """True if the current token can close a type-arg list (`>`, `>>`, `>=`)."""
         return self._at(TokenType.GT) or self._current().type in self._SPLITTABLE_GT
 
-    def _expect_type_args_close(self, msg: str) -> Token:
+    def _expect_type_args_close(self) -> Token:
         """Consume one closing `>`, splitting a `>>`/`>=` token if needed."""
         self._split_leading_gt()
-        return self._expect(TokenType.GT, msg)
+        return self._expect(TokenType.GT)
+
+    def _expect_coloncolon_name(self) -> str:
+        """The name after a `::`.  Without one the `::` is what is refused:
+        no rule takes it (§15.3)."""
+        if not self._peek_at(1, TokenType.IDENT):
+            raise self._unexpected()
+        self._advance()
+        return self._advance().value
+
+    def _unexpected(self) -> ParseError:
+        """The current token is one no rule takes here."""
+        tok = self._current()
+        return ParseError(f"unexpected {_token_desc(tok)}", tok.span)
 
     def _skip_newlines(self) -> None:
         """Skip any newline tokens."""
@@ -574,11 +596,9 @@ class Parser:
         """Consume ]] (either RBRACKET2 or two RBRACKET tokens)."""
         if self._at(TokenType.RBRACKET2):
             self._advance()
-        elif self._at(TokenType.RBRACKET) and self._peek_at(1, TokenType.RBRACKET):
-            self._advance()  # first ]
-            self._advance()  # second ]
         else:
-            raise ParseError("Expected ]] to close attribute", self._current().span)
+            self._expect(TokenType.RBRACKET)
+            self._expect(TokenType.RBRACKET)
 
     def _parse_type_params(self) -> tuple[List[str], dict]:
         """Parse optional generic type parameters with optional trait bounds.
@@ -598,7 +618,7 @@ class Parser:
         if self._at(TokenType.LT):
             self._advance()  # consume <
             if not self._at(TokenType.GT):
-                name_tok = self._expect(TokenType.IDENT, "Expected type parameter name")
+                name_tok = self._expect(TokenType.IDENT)
                 type_params.append(name_tok.value)
                 # Parse optional bounds: T: Drop + Clone
                 if self._at(TokenType.COLON):
@@ -609,14 +629,14 @@ class Parser:
                     self._advance()
                     if self._at(TokenType.GT):
                         break  # trailing comma
-                    name_tok = self._expect(TokenType.IDENT, "Expected type parameter name")
+                    name_tok = self._expect(TokenType.IDENT)
                     type_params.append(name_tok.value)
                     # Parse optional bounds
                     if self._at(TokenType.COLON):
                         self._advance()
                         bounds = self._parse_trait_bounds()
                         type_param_bounds[name_tok.value] = bounds
-            self._expect(TokenType.GT, "Expected '>' after type parameters")
+            self._expect(TokenType.GT)
         return type_params, type_param_bounds
 
     def _parse_trait_bounds(self) -> List[str]:
@@ -625,15 +645,15 @@ class Parser:
         Returns list of trait names, each a BoundName carrying its span: an
         unknown trait is an error at the bound (§11.5).
         """
-        bounds = [self._parse_trait_bound("Expected trait name")]
+        bounds = [self._parse_trait_bound()]
         while self._at(TokenType.PLUS):
             self._advance()
-            bounds.append(self._parse_trait_bound("Expected trait name after '+'"))
+            bounds.append(self._parse_trait_bound())
         return bounds
 
-    def _parse_trait_bound(self, missing: str) -> rast.BoundName:
+    def _parse_trait_bound(self) -> rast.BoundName:
         """One trait of a bound, with a generic trait's arguments: `Conv<T>`."""
-        trait_tok = self._expect(TokenType.IDENT, missing)
+        trait_tok = self._expect(TokenType.IDENT)
         args = self._parse_type_args() if self._at(TokenType.LT) else []
         return rast.BoundName(trait_tok.value, trait_tok.span, args)
 
@@ -674,7 +694,7 @@ class Parser:
                     if self._at_type_args_close():
                         break  # trailing comma
                     type_args.append(self.parse_type())
-            self._expect_type_args_close("Expected '>' after type arguments")
+            self._expect_type_args_close()
         return type_args
 
     def _try_parse_type_args_for_expr(self) -> List['rast.Type']:
@@ -882,7 +902,7 @@ class Parser:
         """
         expr_str = expr_str.strip()
         if not expr_str:
-            raise ParseError("Empty interpolation expression", parent_span)
+            raise ParseError(INTERP_NOT_ONE_EXPR, parent_span)
 
         # Simple case: just an identifier (most common). A keyword is not one:
         # `{true}` is the bool literal and `{if}` a located parse error, not
@@ -897,9 +917,12 @@ class Parser:
             lexer = Lexer(expr_str, parent_span.file)
             tokens = [replace(tok, span=parent_span) for tok in lexer.tokenize()]
             sub_parser = Parser(tokens)
-            return sub_parser.parse_expr()
-        except (LexerError, ParseError) as e:
-            raise ParseError(f"Invalid interpolation expression: {e}", parent_span)
+            expr = sub_parser.parse_expr()
+            if not sub_parser._at(TokenType.NEWLINE, TokenType.EOF):
+                raise sub_parser._unexpected()
+            return expr
+        except (LexerError, ParseError):
+            raise ParseError(INTERP_NOT_ONE_EXPR, parent_span) from None
 
     # ========================================================================
     # Types
@@ -1003,7 +1026,7 @@ class Parser:
             operand = self._parse_const_primary()
             return rast.UnaryOp(span, '~', operand)
 
-        raise ParseError(f"Expected constant expression, got {self._current().type}", span)
+        raise self._unexpected()
 
     def parse_type(self, allow_type_args: bool = True) -> rast.Type:
         """Parse a type expression.
@@ -1093,11 +1116,12 @@ class Parser:
             if self._peek(1) is not None and self._peek(1).type == TokenType.RBRACKET:
                 # `[]T`: an array as long as the literal it is initialised
                 # with, which _infer_length reads; only a binding's own type.
+                self._advance()
+                self._advance()
+                elem = self._parse_type_primary(allow_type_args)
                 if not inferred_ok:
                     raise ParseError(array_rules.INFERRED_LENGTH, span)
-                self._advance()
-                self._advance()
-                return rast.ArrayType(span, None, self._parse_type_primary(allow_type_args))
+                return rast.ArrayType(span, None, elem)
             self._advance()
             # Check if this is an array size expression
             # Array sizes start with: INT, IDENT (constant), (, -, ~
@@ -1189,7 +1213,7 @@ class Parser:
             raise ParseError("`dyn Trait` is not supported (AGAST #1620)", self._current().span)
 
         # Named type (possibly with generics)
-        name_tok = self._expect(TokenType.IDENT, "Expected type name")
+        name_tok = self._expect(TokenType.IDENT)
         name = name_tok.value
 
         # `m.S`: there is no `module.item` access (LANGUAGE_SPEC §15.3).
@@ -1205,8 +1229,7 @@ class Parser:
 
         # Handle namespace qualifier: alias::Type
         if self._at(TokenType.COLONCOLON):
-            self._advance()
-            qualified_name = self._expect(TokenType.IDENT, "Expected type name after '::'").value
+            qualified_name = self._expect_coloncolon_name()
             name = f"{name}::{qualified_name}"
 
         # Generic args: Type<Arg1, Arg2>.  In a cast's target (`as`), `<` may
@@ -1661,8 +1684,7 @@ class Parser:
 
             # Check for qualified identifier: alias::name
             if self._at(TokenType.COLONCOLON):
-                self._advance()
-                qualified_name = self._expect(TokenType.IDENT, "Expected identifier after '::'").value
+                qualified_name = self._expect_coloncolon_name()
                 return rast.QualifiedIdent(span, qualifier=name, name=qualified_name)
 
             # Try to parse generic type arguments: Name<T, U>
@@ -1762,7 +1784,7 @@ class Parser:
             self._expect(TokenType.RBRACKET)
             return rast.ArrayLit(span, elements)
 
-        raise ParseError(f"Expected expression, got {tok.type.name}", span)
+        raise self._unexpected()
 
     def parse_if(self) -> rast.If:
         """Parse an if expression.
@@ -1908,7 +1930,7 @@ class Parser:
                 body = self.parse_block()
             else:
                 # Just newline, then next arm - error
-                raise ParseError("Expected expression or indented block after '=>'", span)
+                raise self._unexpected()
         else:
             # Single line: parse expression or control flow statement
             body = self.parse_match_arm_body()
@@ -2015,7 +2037,7 @@ class Parser:
             if self._at(TokenType.DOT):
                 self._advance()
                 if not self._at(TokenType.IDENT):
-                    raise ParseError(f"Expected variant name after '.', got {self._current().type.name}", span)
+                    raise self._unexpected()
                 qualifier = name
                 name = self._advance().value
 
@@ -2040,13 +2062,13 @@ class Parser:
                 self._advance()
                 names, fields = [], []
                 while True:
-                    tok = self._expect(TokenType.IDENT, "Expected field name in variant pattern")
+                    tok = self._expect(TokenType.IDENT)
                     names.append(tok.value)
                     fields.append(rast.IdentPattern(tok.span, tok.value, False))
                     if not self._at(TokenType.COMMA):
                         break
                     self._advance()
-                self._expect(TokenType.RBRACE, "Expected '}' to close variant pattern")
+                self._expect(TokenType.RBRACE)
                 return rast.VariantPattern(span, name, fields, qualifier, names)
 
             # Qualified variant without fields: Type.None
@@ -2056,7 +2078,7 @@ class Parser:
             # Simple identifier pattern
             return rast.IdentPattern(span, name, False)
 
-        raise ParseError(f"Expected pattern, got {self._current().type.name}", span)
+        raise self._unexpected()
 
     def _apply_literal_suffix(self, lit, tok):
         """Apply a numeric literal's type suffix: `0u32` -> `0 as u32`.
@@ -2396,7 +2418,7 @@ class Parser:
                 if not self._at(TokenType.COMMA):
                     break
                 self._advance()
-            self._expect(TokenType.RPAREN, "expected ',' or ')' in an asm clause list")
+            self._expect(TokenType.RPAREN)
 
         self._expect(TokenType.COLON)
         self._expect(TokenType.NEWLINE)
@@ -2427,18 +2449,18 @@ class Parser:
         elif kind_tok.type == TokenType.IDENT:
             kind = kind_tok.value
         else:
-            raise ParseError("expected an asm clause (in, out, inout or clobber)", kind_tok.span)
+            raise self._unexpected()
         if kind not in ('in', 'out', 'inout', 'clobber'):
             raise ParseError(
                 f"unknown asm clause '{kind}' (in, out, inout or clobber)", kind_tok.span)
         self._advance()
         if stmt.first_clause is None:
             stmt.first_clause = kind_tok.span
-        name_tok = self._expect(TokenType.IDENT, f"expected a name after '{kind}'")
+        name_tok = self._expect(TokenType.IDENT)
         reg_tok = None
         if self._at(TokenType.COLON):
             self._advance()
-            reg_tok = self._expect(TokenType.IDENT, "expected a register after ':'")
+            reg_tok = self._expect(TokenType.IDENT)
         if kind == 'clobber':
             if reg_tok is not None:
                 raise ParseError(
@@ -2578,7 +2600,7 @@ class Parser:
             # No colon - check for bare 'self' in impl context
             if name_tok.value == 'self' and impl_type:
                 return rast.Param(span, name_tok.value, impl_type, borrow=rast.Borrow.CONST)
-            raise ParseError(f"Expected ':' after parameter name '{name_tok.value}'", span)
+            raise self._unexpected()
 
         param_type = self.parse_type()
         return rast.Param(span, name_tok.value, param_type, borrow=borrow)
@@ -2607,7 +2629,7 @@ class Parser:
         return attrs
 
     def _parse_single_attr(self) -> rast.Attr:
-        """Parse a single attribute: name, name("arg", ...), or name = "value".
+        """Parse a single attribute: name, or name = "value".
 
         Attributes are a closed set (LANGUAGE_SPEC §17, AGAST #1847): an
         unknown name, or a known one in the wrong form, is a located error.
@@ -2620,7 +2642,7 @@ class Parser:
                 f"unknown attribute '{attr.name}' (known: {', '.join(sorted(ATTRS))})",
                 attr.span)
         takes_value = ATTRS[attr.name][0]
-        if attr.args:
+        if self._at(TokenType.LPAREN):
             raise ParseError(f"attribute '{attr.name}' takes no arguments", attr.span)
         if takes_value and attr.value is None:
             raise ParseError(f"attribute '{attr.name}' needs a value: [[{attr.name} = \"...\"]]",
@@ -2644,8 +2666,7 @@ class Parser:
                     attr.span)
 
     def _parse_single_attr_syntax(self) -> rast.Attr:
-        name_tok = self._expect(TokenType.IDENT, "Expected attribute name")
-        args = []
+        name_tok = self._expect(TokenType.IDENT)
         value = None
 
         if self._at(TokenType.EQ):
@@ -2654,22 +2675,9 @@ class Parser:
             if self._at(TokenType.STRING):
                 value = self._advance().value
             else:
-                raise SyntaxError(f"Expected string value after '=' in attribute, got {self._current().type}")
-        elif self._at(TokenType.LPAREN):
-            self._advance()
-            if not self._at(TokenType.RPAREN):
-                # Parse attribute arguments (strings for now)
-                if self._at(TokenType.STRING):
-                    args.append(self._advance().value)
-                while self._at(TokenType.COMMA):
-                    self._advance()
-                    if self._at(TokenType.RPAREN):
-                        break
-                    if self._at(TokenType.STRING):
-                        args.append(self._advance().value)
-            self._expect(TokenType.RPAREN)
+                raise self._unexpected()
 
-        return rast.Attr(name_tok.value, args, value, span=name_tok.span)
+        return rast.Attr(name_tok.value, [], value, span=name_tok.span)
 
     def parse_fn(self, attrs: List[rast.Attr] = None, is_async: bool = False, is_pub: bool = False,
                  impl_type: rast.Type = None, start: Span = None) -> rast.FnDef:
@@ -2720,8 +2728,7 @@ class Parser:
             self._advance()
             self._advance()
             if not self._at(TokenType.NEWLINE, TokenType.EOF, TokenType.DEDENT):
-                raise ParseError(f"Expected end of line after '= extern', got "
-                                 f"{self._current().type.name}", self._current().span)
+                raise self._unexpected()
             # Bodies the using module needs itself can't live elsewhere.
             name = name_tok.value
             if type_params:
@@ -2829,14 +2836,10 @@ class Parser:
                 if self._at(TokenType.COLON_AMP):
                     self._advance()
                     wrap_ref = True
-                elif self._at(TokenType.COLON_EQ):
-                    tok = self._current()
-                    text = tok.raw if tok.raw is not None else tok.value
-                    raise ParseError(f"unexpected '{text}'", tok.span)
                 elif self._at(TokenType.COLON):
                     self._advance()
                 else:
-                    raise ParseError(f"Expected ':' after field name '{field_name.value}'", field_name.span)
+                    raise self._unexpected()
                 field_type = self.parse_type()
                 if wrap_ref:
                     field_type = rast.RefType(field_type.span, field_type, mutable=True)
@@ -2929,19 +2932,10 @@ class Parser:
                         wrap_ref = self._at(TokenType.COLON_AMP)
                         if wrap_ref:
                             self._advance()
-                        elif self._at(TokenType.COLON_EQ):
-                            tok = self._current()
-                            text = tok.raw if tok.raw is not None else tok.value
-                            raise ParseError(
-                                f"unexpected '{text}'", tok.span)
                         elif self._at(TokenType.COLON):
                             self._advance()
                         else:
-                            raise ParseError(
-                                f"Expected ':' after field name "
-                                f"'{field_name.value}' in enum variant "
-                                f"'{var_name.value}'",
-                                field_name.span)
+                            raise self._unexpected()
                         field_type = self.parse_type()
                         if wrap_ref:
                             field_type = rast.RefType(
@@ -2974,7 +2968,7 @@ class Parser:
         _check_discriminants(enum_def)
         return enum_def
 
-    def _expect_ident_or_keyword(self, msg: str = None) -> Token:
+    def _expect_ident_or_keyword(self) -> Token:
         """Consume an identifier or keyword token (for paths where keywords are valid)."""
         tok = self._current()
         # Accept IDENT or any keyword token
@@ -2983,9 +2977,7 @@ class Parser:
         # Keywords have their name as value
         if tok.type in KEYWORDS.values():
             return self._advance()
-        if msg is None:
-            msg = f"Expected identifier, got {tok.type.name}"
-        raise ParseError(msg, tok.span)
+        raise self._unexpected()
 
     def parse_import(self, is_pub: bool = False) -> rast.Import:
         """Parse an import statement.
@@ -3001,11 +2993,11 @@ class Parser:
         self._expect(TokenType.IMPORT)
 
         # Allow keywords in import paths (e.g., a segment named `heap`)
-        first_tok = self._expect_ident_or_keyword("Expected module name")
+        first_tok = self._expect_ident_or_keyword()
         path = [first_tok.value]
         while self._at(TokenType.DOT):
             self._advance()
-            tok = self._expect_ident_or_keyword("Expected module name after '.'")
+            tok = self._expect_ident_or_keyword()
             path.append(tok.value)
 
         # Parse optional selective imports: { item1, item2 }
@@ -3022,7 +3014,7 @@ class Parser:
             items = []
             item_spans = []
             if not self._at(TokenType.RBRACE):
-                tok = self._expect_ident_or_keyword("Expected item name")
+                tok = self._expect(TokenType.IDENT)
                 items.append(tok.value)
                 item_spans.append(tok.span)
                 self._skip_whitespace_tokens()  # Allow newline after item
@@ -3031,11 +3023,11 @@ class Parser:
                     self._skip_whitespace_tokens()  # Allow newline after comma
                     if self._at(TokenType.RBRACE):
                         break  # trailing comma
-                    tok = self._expect_ident_or_keyword("Expected item name")
+                    tok = self._expect(TokenType.IDENT)
                     items.append(tok.value)
                     item_spans.append(tok.span)
                     self._skip_whitespace_tokens()  # Allow newline after item
-            self._expect(TokenType.RBRACE, "Expected '}' after import items")
+            self._expect(TokenType.RBRACE)
             # After multiline imports, skip any DEDENT that was generated
             # due to continuation indentation
             self._skip_whitespace_tokens()
@@ -3044,7 +3036,7 @@ class Parser:
         alias = None
         if self._at(TokenType.AS):
             self._advance()
-            alias_tok = self._expect(TokenType.IDENT, "Expected alias name after 'as'")
+            alias_tok = self._expect(TokenType.IDENT)
             alias = alias_tok.value
 
         return rast.Import(span, path, alias=alias, items=items, is_pub=is_pub,
@@ -3100,7 +3092,7 @@ class Parser:
         self._expect(TokenType.EXTERN)
         self._expect(TokenType.VAR)
         name = self._expect(TokenType.IDENT).value
-        self._expect(TokenType.COLON, "extern var needs a type: extern var NAME: T")
+        self._expect(TokenType.COLON)
         var_type = self.parse_type()
         if self._at(TokenType.EQ):
             raise ParseError(f"extern var cannot have an initializer: '{name}' is "
@@ -3116,7 +3108,7 @@ class Parser:
         message = None
         if self._at(TokenType.COMMA):
             self._advance()
-            msg_tok = self._expect(TokenType.STRING, "Expected string message")
+            msg_tok = self._expect(TokenType.STRING)
             message = msg_tok.value
         self._expect(TokenType.RPAREN)
         return rast.StaticAssert(span, condition, message)
@@ -3388,7 +3380,7 @@ class Parser:
         if self._at(TokenType.ASYNC):
             self._advance()
             if not self._at(TokenType.FN):
-                raise ParseError("Expected 'fn' after 'async'", self._current().span)
+                raise self._unexpected()
             return self.parse_fn(attrs, is_async=True, is_pub=is_pub, start=start)
 
         if self._at(TokenType.FN):
@@ -3446,20 +3438,18 @@ class Parser:
             block = self.parse_impl()
             block.attrs = attrs
             return block
-        if self._at(TokenType.STATIC_ASSERT):
+        if self._at(TokenType.STATIC_ASSERT) and not is_pub:
             if attrs:
                 raise ParseError("Attributes not allowed on static_assert", self._current().span)
-            if is_pub:
-                raise ParseError("'pub' not allowed on static_assert", self._current().span)
             return self.parse_static_assert()
 
         tok = self._current()
         if attrs or is_pub:
             # Past `[[...]]` or `pub`: the token, then what could follow them.
             follows = ITEM_STARTS_AFTER_PUB if is_pub else ITEM_STARTS_AFTER_ATTRS
-            raise ParseError(f"unexpected {_token_desc(tok)}; expected one of: {follows}", tok.span)
-        raise ParseError(f"cannot parse item starting at '{self._item_construct()}'; "
-                         f"expected one of: {ITEM_STARTS}", tok.span)
+            raise ParseError(f"unexpected {_token_desc(tok)}{_expected(follows)}", tok.span)
+        raise ParseError(f"cannot parse item starting at '{self._item_construct()}'"
+                         f"{_expected(ITEM_STARTS)}", tok.span)
 
     def _item_construct(self) -> str:
         """The token no item starts with, and a name after it: ritz1's

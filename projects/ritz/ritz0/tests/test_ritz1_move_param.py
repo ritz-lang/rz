@@ -383,14 +383,14 @@ SPACED_MOVE = {
 @pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("name", sorted(SPACED_MOVE))
 def test_spaced_move_param_rejected(request, tmp_path, compiler, name):
-    """`r: = T` / `self: = T` get ritz0's "Expected type name" at the `=`."""
+    """`r: = T` / `self: = T` are refused at the `=`, where a type should be."""
     if compiler != "ritz0":
         request.getfixturevalue("ritz1_bin")
     program, where = SPACED_MOVE[name]
     comp, ll = _compile(compiler, tmp_path, program)
     out = comp.stdout + comp.stderr
     assert comp.returncode != 0, f"{compiler} accepted {name}:\n{out[-1000:]}"
-    assert f"main.ritz:{where}:" in out and "Expected type name" in out, (
+    assert f"main.ritz:{where}:" in out and "unexpected '='" in out, (
         f"{compiler} refused {name} without ritz0's diagnostic at {where}:\n{out[-2000:]}"
     )
     assert not ll.exists(), f"{compiler} wrote an artifact for {name}"

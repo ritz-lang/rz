@@ -218,7 +218,7 @@ def test_pre_reritz_syntax_fails(tmp_path, snippet):
 def test_expect_error_block_passes_when_it_fails_as_declared(tmp_path):
     doc = write(
         tmp_path,
-        '```ritz body expect-error="Expected IDENT, got MUT"\n'
+        '```ritz body expect-error="unexpected \'mut\'"\n'
         "let mut s = 1\n"
         "```\n",
     )
@@ -570,7 +570,7 @@ def test_ritz1_invalid_ir_fails_and_names_ritz1(tmp_path, monkeypatch):
     assert report.failures[0].detail.startswith("ritz1_bootstrap exited 0 but emitted invalid IR")
 
 
-EXPECT_ERR = '```ritz body expect-error="Expected IDENT, got MUT"\nlet mut s = 1\n```\n'
+EXPECT_ERR = '```ritz body expect-error="unexpected \'mut\'"\nlet mut s = 1\n```\n'
 
 
 @pytest.mark.integration

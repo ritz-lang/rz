@@ -1040,11 +1040,9 @@ class TestModuleSystem:
         assert imp.items == ["write"]
 
     def test_import_keywords_in_selective(self):
-        """import ritzlib.foo { for, type, fn }"""
-        # Keywords are valid identifiers in import context
-        mod = parse("import ritzlib.foo { for, type, fn }")
-        imp = mod.items[0]
-        assert imp.items == ["for", "type", "fn"]
+        """No item is named by a keyword, so none can be imported."""
+        with pytest.raises(ParseError, match="unexpected 'for'"):
+            parse("import ritzlib.foo { for, type, fn }")
 
     # Qualified access with ::
     def test_qualified_ident_expression(self):

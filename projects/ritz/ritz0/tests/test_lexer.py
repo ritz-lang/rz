@@ -7,14 +7,40 @@ from lexer import Lexer, tokenize, LexerError
 from tokens import TokenType, Token
 
 
+def _written(source: str) -> list[Token]:
+    """The source's tokens, less the line end a last line without a newline
+    gets (TestEndOfFile's subject)."""
+    toks = tokenize(source)
+    if not source.endswith("\n"):
+        for i, t in enumerate(toks):
+            if t.type == TokenType.NEWLINE and all(
+                    u.type in (TokenType.DEDENT, TokenType.EOF) for u in toks[i + 1:]):
+                return toks[:i] + toks[i + 1:]
+    return toks
+
+
 def token_types(source: str) -> list[TokenType]:
     """Helper to get just token types from source."""
-    return [t.type for t in tokenize(source)]
+    return [t.type for t in _written(source)]
 
 
 def token_values(source: str) -> list[tuple[TokenType, any]]:
     """Helper to get token types and values."""
-    return [(t.type, t.value) for t in tokenize(source)]
+    return [(t.type, t.value) for t in _written(source)]
+
+
+class TestEndOfFile:
+    """ritz1's lexer_next_token gives the same tokens at the end of a file."""
+
+    @pytest.mark.parametrize("source", ["x", "x\n", "x  # c", "f\n  x", "f\n  x\n"])
+    def test_the_last_line_ends_with_or_without_a_newline(self, source):
+        types = [t.type for t in tokenize(source)]
+        assert types == [t.type for t in tokenize(source.rstrip("\n") + "\n")]
+        assert TokenType.NEWLINE in types
+
+    def test_an_open_bracket_ends_no_line_and_closes_no_block(self):
+        types = [t.type for t in tokenize("f\n  g(1\n")]
+        assert types[-2:] == [TokenType.INT, TokenType.EOF]
 
 
 class TestBasicTokens:
@@ -97,7 +123,7 @@ class TestStrings:
 
     def test_unterminated_string(self):
         with pytest.raises(LexerError):
-            tokenize('"hello')
+            _written('"hello')
 
 
 class TestCStrings:
@@ -130,7 +156,7 @@ class TestCStrings:
 
     def test_cstring_unterminated(self):
         with pytest.raises(LexerError):
-            tokenize('c"hello')
+            _written('c"hello')
 
     def test_cstring_not_ident(self):
         """c followed by non-quote is an identifier."""
@@ -331,12 +357,12 @@ class TestAsyncKeywords:
 
 def reritz_token_types(source: str) -> list[TokenType]:
     """Helper to get token types."""
-    return [t.type for t in tokenize(source)]
+    return [t.type for t in _written(source)]
 
 
 def reritz_token_values(source: str) -> list[tuple[TokenType, any]]:
     """Helper to get token types and values."""
-    return [(t.type, t.value) for t in tokenize(source)]
+    return [(t.type, t.value) for t in _written(source)]
 
 
 class TestReritzAttributes:
@@ -631,7 +657,7 @@ class TestStringBraceLiterals:
         AGAST #2102: the literal keeps its braces; only print / eprint use
         `interp`.
         """
-        tok = tokenize('"hello {name}!"')[0]
+        tok = _written('"hello {name}!"')[0]
         assert (tok.type, tok.value) == (TokenType.STRING, "hello {name}!")
         assert tok.interp == (["hello ", "!"], ["name"])
 
@@ -656,7 +682,7 @@ class TestStringBraceLiterals:
 
     def test_double_brace_collapsed_in_print_value(self):
         """AGAST #1913: print/eprint still read `{{` as one brace."""
-        tok = tokenize('"{{hello}}"')[0]
+        tok = _written('"{{hello}}"')[0]
         assert tok.print_value == "{hello}"
 
     def test_backslash_brace_then_brace_print_value(self):
@@ -664,27 +690,27 @@ class TestStringBraceLiterals:
 
         Collapsing the cooked text after the fact would give one.
         """
-        tok = tokenize(r'"\{{"')[0]
+        tok = _written(r'"\{{"')[0]
         assert (tok.value, tok.print_value) == ("{{", "{{")
 
     def test_plain_string_print_value_matches_value(self):
-        tok = tokenize(r'"a } b { c\n"')[0]
+        tok = _written(r'"a } b { c\n"')[0]
         assert (tok.value, tok.print_value) == ("a } b { c\n", "a } b { c\n")
 
     def test_interp_parts_still_collapse(self):
         """`interp` parts are only printed, so they collapse; `value` keeps all."""
-        tok = tokenize('"{{{x}}}"')[0]
+        tok = _written('"{{{x}}}"')[0]
         assert (tok.type, tok.value) == (TokenType.STRING, "{{{x}}}")
         assert tok.interp == (["{", "}"], ["x"])
 
     def test_interp_value_cooks_escapes_inside_placeholder(self):
         """AGAST #2102: the plain value cooks escapes, placeholder text included."""
-        tok = tokenize(r'"\{a}\t{b\n}"')[0]
+        tok = _written(r'"\{a}\t{b\n}"')[0]
         assert tok.value == "{a}\t{b\n}"
         assert tok.interp == (["{a}\t", ""], ["b\\n"])
 
     def test_plain_string_has_no_interp(self):
-        tok = tokenize('"a } b { c"')[0]
+        tok = _written('"a } b { c"')[0]
         assert tok.interp is None
 
 

@@ -28,7 +28,7 @@ But casting to generic pointer types fails:
 
 ```ritz
 fn create_node(title: *Vec<u8>) -> i32
-    if title == 0 as *Vec<u8>    # FAILS: "Expected expression, got COMMA"
+    if title == 0 as *Vec<u8>    # FAILS: "unexpected ','"
         # handle null
 ```
 

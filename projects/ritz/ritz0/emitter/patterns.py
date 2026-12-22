@@ -988,6 +988,11 @@ class PatternEmitter:
         self._refuse_pattern_kind(expr, rast.LitPattern)
         self._refuse_arm_names(expr, lambda name: name in variant_names)
         names = [variant.name for variant in variants]
+        # A payload that tests is refused before the fields are counted: it
+        # is the parse's error on ritz1, which can't count them.
+        for _arm, pattern in self._arm_patterns(expr):
+            if isinstance(pattern, rast.VariantPattern):
+                self._refuse_payload_pattern(pattern)
         # Ahead of coverage, which judges the fields a pattern has: `Two(a)`
         # covered `Two(i32, i32)`.
         for arm in expr.arms:

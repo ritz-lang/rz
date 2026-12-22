@@ -14,6 +14,7 @@ from typing import Optional
 from llvmlite import ir
 
 import ritz_ast as rast
+from qualified_access import coloncolon_removed
 
 
 class EmitError(Exception):
@@ -147,10 +148,7 @@ def _llvm_callconv(callconv: Optional[str]) -> Optional[str]:
 
 def qualified_access_removed(expr: rast.QualifiedIdent) -> str:
     """The diagnostic for an `a::b` nothing lowered (AGAST #2591)."""
-    q, n = expr.qualifier, expr.name
-    return (f"`{q}::{n}`: `::` was removed in RERITZ (LANGUAGE_SPEC §15.3). "
-            f"Imported names share one namespace, so write `{n}`; "
-            f"an enum variant is `{q}.{n}`")
+    return coloncolon_removed(expr.qualifier, expr.name)
 
 
 def _is_float_lit_operand(expr) -> bool:
