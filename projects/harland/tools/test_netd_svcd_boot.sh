@@ -4,8 +4,12 @@
 # the DEVICE capability it claims the NIC with, and /test/netd_check beside
 # it, holding KILL on the jobs svcd starts services in. netd_check pings
 # QEMU's gateway (10.0.2.2) through netd, kills netd, and pings again
-# through the netd svcd restarts. The checks:
+# through the netd svcd restarts. The machine also has a virtio GPU,
+# keyboard, tablet and disk, all probed before the NIC, so the NIC's MMIO
+# windows are the last ones recorded. The checks:
 #
+#   - the kernel brought up the GPU, both input devices and the disk, and
+#     had a window record for every device;
 #   - svcd started netd twice, with two different pids, and logged the
 #     restart;
 #   - netd_check killed the first netd and both its pings were answered;
@@ -109,6 +113,9 @@ qemu-system-x86_64 -audio none \
     -drive "format=raw,file=fat:rw:$WORK/esp" \
     -device virtio-blk-pci,drive=initramfs,disable-legacy=on \
     -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs" \
+    -vga none -device virtio-gpu-pci \
+    -device virtio-keyboard-pci,romfile= \
+    -device virtio-tablet-pci \
     "${nic_args[@]}" \
     -netdev user,id=net0 \
     -serial "file:$SERIAL" >"$WORK/qemu.log" 2>&1 &
@@ -138,6 +145,12 @@ has() { grep -aqF -- "$1" "$LOG"; }
 
 grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$LOG" && fail "kernel exception or panic"
 bash "$SCRIPT_DIR/kernel_complaints.sh" "$LOG" || ok=0
+
+has "[OK] VirtIO GPU" || fail "the kernel did not bring up the virtio GPU"
+inputs=$(grep -ac "\[virtio-input\] transport: modern (MMIO)" "$LOG")
+[ "$inputs" -eq 2 ] || fail "the kernel brought up $inputs virtio input device(s), not the keyboard and the tablet"
+has "[OK] VirtIO block device" || fail "the kernel did not bring up the virtio disk"
+has "[virtio] ERROR: window table full" && fail "a virtio device got no MMIO window record"
 
 has "[init] svcd started" || fail "init did not start svcd"
 grep -a "^\[netd_check\] FAIL" "$LOG" | while read -r line; do echo "FAIL: $line"; done
