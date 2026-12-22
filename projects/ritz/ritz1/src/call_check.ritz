@@ -83,10 +83,6 @@ import compile_arena   # compile_join2
 import ritzlib.fs { path_basename }
 import ritzlib.option
 
-# >0 inside an operand emit_expr_call never lowers (`sizeof(x)`, a
-# non-literal `print(x)`): its calls aren't judged.
-var g_cc_mute: i32 = 0
-
 # True when `e`'s arguments are never lowered, so their calls aren't judged.
 pub fn call_check_mutes(e: *Expr) -> bool
     if e.kind != ExprKind.Call or e.func_name.len == 0
@@ -99,29 +95,24 @@ pub fn call_check_mutes(e: *Expr) -> bool
         return false
     e.args.kind != ExprKind.StringLit and e.args.kind != ExprKind.CstringLit
 
-pub fn call_check_mute(delta: i32)
-    g_cc_mute = g_cc_mute + delta
+pub fn call_check_mute(sm: *Sema, delta: i32)
+    sm.calls.mute_depth = sm.calls.mute_depth + delta
 
 # True inside `sizeof(..)` / a non-literal `print(..)`: nothing there is lowered.
-pub fn call_check_muted() -> bool
-    g_cc_mute > 0
-
-# The last place reported, so a call judged twice is said once.
-var g_cc_fn: *FnDef = null
-var g_cc_line: i32 = 0
-var g_cc_col: i32 = 0
+pub fn call_check_muted(sm: *Sema) -> bool
+    sm.calls.mute_depth > 0
 
 # `path:line:col: error: ` the first time this place is reported, counting the
 # error; 0 when it was said already.
 fn cc_report(sm: *Sema, line: i32, col: i32) -> bool
     let f: *FnDef = sm.cur_fn
-    if g_cc_fn == f and g_cc_line == line and g_cc_col == col
+    if sm.calls.said_fn == f and sm.calls.said_line == line and sm.calls.said_col == col
         return false
-    g_cc_fn = f
-    g_cc_line = line
-    g_cc_col = col
+    sm.calls.said_fn = f
+    sm.calls.said_line = line
+    sm.calls.said_col = col
     sm.error_count = sm.error_count + 1
-    diag_error_at(sema_file(sm), diag_span(line, col))
+    diag_error_at(sm.pctx, sema_file(sm), diag_span(line, col))
     true
 
 fn cc_count_params(p: *Param) -> i32
@@ -732,7 +723,7 @@ fn skf_enum_declares(sm: *Sema, slot: StrView, v: StrView) -> bool
 # "Unknown variant Block in enum Option", at `Block`, in every slot.
 # The emitter would build the other enum's variant into the slot.
 fn skf_bare_variant(sm: *Sema, a: *Expr, slot: StrView) -> bool
-    if g_cc_mute > 0 or a.kind != ExprKind.Ident or slot.ptr == null or slot.len <= 0
+    if sm.calls.mute_depth > 0 or a.kind != ExprKind.Ident or slot.ptr == null or slot.len <= 0
         return false
     let v: StrView = a.ident
     if sema_is_local(sm, v) or sbk_const(sm, v) != null or sbk_global(sm, v) != null or sema_find_fn(sm, v) != null
@@ -1125,7 +1116,7 @@ fn cc_adapted_main(sm: *Sema, e: *Expr) -> bool
 
 # A call `f(args)` (ExprKind.Call), before its arguments are walked.
 pub fn call_check_call(sm: *Sema, e: *Expr)
-    if g_cc_mute > 0
+    if sm.calls.mute_depth > 0
         return
     if e.func_name.len == 0
         # `fs[i](..)`, through a fn value of a known signature,
@@ -1159,7 +1150,7 @@ pub fn call_check_call(sm: *Sema, e: *Expr)
             cc_unknown(sm, e)
             return
         if v == null
-            tail_note_callee(e, fd)   # a procedure in a tail
+            tail_note_callee(sm, e, fd)   # a procedure in a tail
     if cc_arity(sm, e.span.line, e.span.col, full, fd, e.args)
         return
     # R10's `C_get(c)` of a `self:&` method lends c:
@@ -1190,11 +1181,9 @@ pub fn call_check_call(sm: *Sema, e: *Expr)
 # access (§15.3), so a module's name qualifies nothing: `m.K` of a fn, const
 # or global `K` is that refusal's, and any other `m.x` an unknown `m`.
 
-var g_cc_qualified: *Expr = null
-
 # `owner` is a member or method whose left, a name, is the next name walked.
-pub fn call_check_qualifier(owner: *Expr)
-    g_cc_qualified = owner
+pub fn call_check_qualifier(sm: *Sema, owner: *Expr)
+    sm.calls.qualified = owner
 
 # A qualifier names a type when it is a struct (a generic one too), an
 # enum, an alias, a primitive, `Self` or a type parameter of the fn walked.
@@ -1226,7 +1215,7 @@ pub fn call_check_assign_target(sm: *Sema, st: *Stmt)
         StmtKind.Assign | StmtKind.IndexAssign => st.assign_target
         StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign => st.var_name
         _ => ""
-    if g_cc_mute > 0 or name.len == 0 or cc_names_anything(sm, name)
+    if sm.calls.mute_depth > 0 or name.len == 0 or cc_names_anything(sm, name)
         return
     cc_unknown_name(sm, st.span.line, st.span.col, name)
 
@@ -1253,7 +1242,7 @@ fn cc_known_ident(sm: *Sema, name: StrView) -> bool
 # True when `e` is a name nothing declares (`nope`) or a call of one
 # (`nope(..)`): call_check refuses it when sema_walk reaches it.
 pub fn call_check_names_nothing(sm: *Sema, e: *Expr) -> bool
-    if e == null or g_cc_mute > 0
+    if e == null or sm.calls.mute_depth > 0
         return false
     if e.kind == ExprKind.Ident
         return not cc_known_ident(sm, e.ident)
@@ -1270,7 +1259,7 @@ pub fn call_check_names_nothing(sm: *Sema, e: *Expr) -> bool
 # enum E", where it is written.  The emitter said "unhandled EXPR_MEMBER".
 pub fn call_check_variant(sm: *Sema, e: *Expr)
     let q: *Expr = e.left
-    if g_cc_mute > 0 or q == null or q.kind != ExprKind.Ident or cc_is_value_name(sm, q)
+    if sm.calls.mute_depth > 0 or q == null or q.kind != ExprKind.Ident or cc_is_value_name(sm, q)
         return
     let en: StrView = q.ident
     if sema_is_local(sm, en) or enum_find(sm.pctx, en).is_none()
@@ -1310,7 +1299,7 @@ fn cc_not_carrier(sm: *Sema, t: *SemaTy) -> bool
 # the enclosing fn's carrier for it and lowered a tag read of an i64 or a
 # struct (ritz0: _emit_try_op).
 pub fn call_check_try(sm: *Sema, e: *Expr)
-    if g_cc_mute > 0 or e.left == null
+    if sm.calls.mute_depth > 0 or e.left == null
         return
     var t: SemaTy
     if sema_expr_ty(sm, e.left, @t) == TypeKind.Unknown
@@ -1354,9 +1343,9 @@ pub fn call_check_pattern_qualifier(sm: *Sema, arm: *MatchArm)
 
 # An ExprKind.Ident, as sema_walk visits it.
 pub fn call_check_ident(sm: *Sema, e: *Expr)
-    let owner: *Expr = g_cc_qualified
-    g_cc_qualified = null
-    if g_cc_mute > 0
+    let owner: *Expr = sm.calls.qualified
+    sm.calls.qualified = null
+    if sm.calls.mute_depth > 0
         return
     let name: StrView = e.ident
     if owner != null and owner.left == e
@@ -1513,7 +1502,7 @@ fn cc_scalar_method(sm: *Sema, e: *Expr)
 # is walked and before its arguments are.
 pub fn call_check_method(sm: *Sema, e: *Expr)
     let left: *Expr = e.left
-    if left == null or g_cc_mute > 0
+    if left == null or sm.calls.mute_depth > 0
         return
     if left.kind == ExprKind.Ident and not cc_is_value_name(sm, left)
         # `Opt.Holds(x)`: a variant beats an impl method.
@@ -1526,7 +1515,7 @@ pub fn call_check_method(sm: *Sema, e: *Expr)
                 None => pass
         # `Vec2.new(..)`: a static call of the impl's method, no receiver.
         let sm_method: *FnDef = sema_impl_method(sm, left.ident, e.ident)
-        tail_note_callee(e, sm_method)
+        tail_note_callee(sm, e, sm_method)
         if sm_method != null and not param_is_self(sm_method.params)
             cc_method(sm, e, sm_method, 0)
         return
@@ -1545,7 +1534,7 @@ pub fn call_check_method(sm: *Sema, e: *Expr)
         mfn = sema_spec_impl_method(sm, tn, e.ident)
     if mfn == null
         return
-    tail_note_callee(e, mfn)
+    tail_note_callee(sm, e, mfn)
     cc_method(sm, e, mfn, if param_is_self(mfn.params) then 1 else 0)
     # The instance arm's cascade skips the first param, self or not.
     cc_boxed_args(sm, e, mfn.params, 1)
@@ -1598,19 +1587,15 @@ fn ca_global(sm: *Sema, e: *Expr) -> *GlobalVarDef
         return null
     sbk_global(sm, e.ident)
 
-# The last argument reported, so an argument judged twice is said once.
-var g_ca_call: *Expr = null
-var g_ca_argno: i32 = 0
-
 # `path:line:col: error: argument N of `f` has the wrong type: ` at `at`, once
 # per argument of `call`; 0 when it was said already.
 fn ca_report(sm: *Sema, call: *Expr, at: *Expr, fname_sv: StrView, argno: i32) -> bool
-    if g_ca_call == call and g_ca_argno == argno
+    if sm.calls.said_call == call and sm.calls.said_argno == argno
         return false
-    g_ca_call = call
-    g_ca_argno = argno
+    sm.calls.said_call = call
+    sm.calls.said_argno = argno
     sm.error_count = sm.error_count + 1
-    diag_error_at(sema_file(sm), at.span)
+    diag_error_at(sm.pctx, sema_file(sm), at.span)
     eprint("argument {argno as i64} of `")
     eprint_bytes(fname_sv)
     eprints("` has the wrong type: ")

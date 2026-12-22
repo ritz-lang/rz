@@ -40,7 +40,6 @@ import ritzlib.hashmap
 import ritzlib.memory
 
 import ast
-import compile_arena   # what this pass builds lives until ritz1 exits
 import types           # the one primitive type table
 import ast_helpers
 import ast_query   # the name queries
@@ -201,24 +200,14 @@ fn fs_float_narrow_check_at(sm: *Sema, value: *Expr, src: TypeKind, dst: TypeKin
     if w == TypeKind.F64
         fs_report_narrow_at(sm, value, TypeKind.F64, TypeKind.F32, line, col)
 
-# Sema's annotation: the values landing in a float slot whose source type is
-# an unsigned integer exact there (u8 / u16 / u32), keyed by the Expr, mapped
-# to that type.  Absent means signed or unknown: `sitofp`, as before.
-var g_fs_unsigned: *HashMapI64 = null
-var g_fs_ready: i32 = 0
-
-fn float_slot_note(value: *Expr, src: TypeKind)
-    if g_fs_ready == 0
-        g_fs_unsigned = compile_new<HashMapI64>()
-        *g_fs_unsigned = hashmap_i64_with_cap(256)
-        g_fs_ready = 1
-    (*g_fs_unsigned).insert(value as i64, src as i64)
+fn float_slot_note(ctx: *ParseCtx, value: *Expr, src: TypeKind)
+    ctx.unsigned_floats.insert(value as i64, src as i64)
 
 # The unsigned source type Sema noted for `value`, or 0.
-pub fn float_slot_unsigned(value: *Expr) -> i32
-    if g_fs_ready == 0 or value == null
+pub fn float_slot_unsigned(ctx: *ParseCtx, value: *Expr) -> i32
+    if value == null
         return 0
-    (*g_fs_unsigned).get(value as i64).unwrap_or(0) as i32
+    ctx.unsigned_floats.get(value as i64).unwrap_or(0) as i32
 
 # `value` lands in an f32 / f64 slot of type `dst` (a Sema check):
 # refuse an inexact integer source (see the header), and note an unsigned one.
@@ -252,16 +241,14 @@ pub fn float_slot_judge_at(sm: *Sema, value: *Expr, src: TypeKind, dst: TypeKind
         fs_report_narrow(sm, value, src, dst)
         return
     if ty_is_unsigned(src)
-        float_slot_note(value, src)
+        float_slot_note(sm.pctx, value, src)
 
 # The slot is known where it is declared, but an arm's value may name the
 # arm's binding (`Some(x) => x`), in scope only while the walk is inside the
 # arm: so literal_slot defers the check to the value (float_slot_defer), and
 # sema_walk runs it when it reaches that value (float_slot_due), with the
-# bindings it sees then, as the emitter did.
-var g_fs_pending: *HashMapI64 = null
-var g_fs_pending_ready: i32 = 0
-
+# bindings it sees then.
+#
 # A deferred slot packs its type in the low bits and, above them, the place to
 # report a narrowing at: the line, then the column (0 for either meaning "as
 # before": no line reports at the value, no column at the line's column 1).
@@ -269,26 +256,20 @@ const FS_DST_MASK: i64 = 65535
 const FS_LINE_SHIFT: i64 = 16
 const FS_COL_SHIFT: i64 = 32
 
-pub fn float_slot_defer(value: *Expr, dst: TypeKind)
-    float_slot_defer_at(value, dst, 0, 0)
+pub fn float_slot_defer(sm: *Sema, value: *Expr, dst: TypeKind)
+    float_slot_defer_at(sm, value, dst, 0, 0)
 
-pub fn float_slot_defer_at(value: *Expr, dst: TypeKind, line: i32, col: i32)
+pub fn float_slot_defer_at(sm: *Sema, value: *Expr, dst: TypeKind, line: i32, col: i32)
     if value == null
         return
-    if g_fs_pending_ready == 0
-        g_fs_pending = compile_new<HashMapI64>()
-        *g_fs_pending = hashmap_i64_with_cap(256)
-        g_fs_pending_ready = 1
     let key: i64 = (dst as i64) | ((line as i64) << FS_LINE_SHIFT) | ((col as i64) << FS_COL_SHIFT)
-    (*g_fs_pending).insert(value as i64, key)
+    sm.floats.pending.insert(value as i64, key)
 
 # `e` is about to be walked: run the check deferred to it, if any.
 pub fn float_slot_due(sm: *Sema, e: *Expr)
-    if g_fs_pending_ready == 0
-        return
-    let key: i64 = (*g_fs_pending).get(e as i64).unwrap_or(0)
+    let key: i64 = sm.floats.pending.get(e as i64).unwrap_or(0)
     if key != 0
-        (*g_fs_pending).remove(e as i64)
+        sm.floats.pending.remove(e as i64)
         let dst: TypeKind = type_kind_of((key & FS_DST_MASK) as i32)
         let line: i32 = ((key >> FS_LINE_SHIFT) & FS_DST_MASK) as i32
         let col: i32 = ((key >> FS_COL_SHIFT) & FS_DST_MASK) as i32
@@ -301,26 +282,18 @@ pub fn float_slot_due(sm: *Sema, e: *Expr)
 
 # ---- A pointer into a float (see the header) ----
 
-# The pointer values already reported: a pointer arm of a nested if in a float
-# slot is the slot's and its if's, and is said once.
-var g_fs_ptr_said: *HashMapI64 = null
-var g_fs_ptr_said_ready: i32 = 0
-
-# 1 if pointer `value` was said already (or is another rule's to say), else
-# 0 and it is now.
-fn fs_pointer_said(value: *Expr) -> bool
-    if g_fs_ptr_said_ready == 0
-        g_fs_ptr_said = compile_new<HashMapI64>()
-        *g_fs_ptr_said = hashmap_i64_with_cap(64)
-        g_fs_ptr_said_ready = 1
-    if (*g_fs_ptr_said).get(value as i64).unwrap_or(0) != 0
+# True if pointer `value` was said already (or is another rule's to say); it
+# is now.  A pointer arm of a nested if in a float slot is the slot's and its
+# if's, and is said once.
+fn fs_pointer_said(sm: *Sema, value: *Expr) -> bool
+    if sm.floats.said_ptr.get(value as i64).unwrap_or(0) != 0
         return true
-    (*g_fs_ptr_said).insert(value as i64, 1)
+    sm.floats.said_ptr.insert(value as i64, 1)
     false
 
 # Report `value`, a pointer landing in a float, once.
 pub fn float_slot_pointer_at(sm: *Sema, value: *Expr)
-    if not fs_pointer_said(value) and bool_sema_report_at(sm, fs_report_at(value))
+    if not fs_pointer_said(sm, value) and bool_sema_report_at(sm, fs_report_at(value))
         eprints("cannot use a pointer as a float\n")
 
 # 1 if `value`, landing in a float slot of type `dst`, is surely a pointer:
@@ -343,25 +316,14 @@ pub fn float_slot_pointer(sm: *Sema, value: *Expr, dst: TypeKind) -> bool
 # unknown).
 pub fn float_slot_pointer_to(sm: *Sema, value: *Expr, pointee: TypeKind, dst: TypeKind)
     if pointee == dst
-        fs_pointer_said(value)
+        fs_pointer_said(sm, value)
     else
         float_slot_pointer_at(sm, value)
 
 # An if / match's arms, judged in each arm's scope as the walk leaves it
 # (float_arm_note), then settled once all are (float_arms_settle): the if /
 # matches with a float arm, and the arm values that are pointers.
-var g_fs_float_owner: *HashMapI64 = null   # ExprKind.If / ExprKind.Match -> 1: an arm is a float
-var g_fs_ptr_arm: *HashMapI64 = null       # arm value -> 1: a pointer
-var g_fs_arms_ready: i32 = 0
-
-fn fs_arms_init()
-    if g_fs_arms_ready == 0
-        g_fs_float_owner = compile_new<HashMapI64>()
-        *g_fs_float_owner = hashmap_i64_with_cap(64)
-        g_fs_ptr_arm = compile_new<HashMapI64>()
-        *g_fs_ptr_arm = hashmap_i64_with_cap(64)
-        g_fs_arms_ready = 1
-
+#
 # The walk just left `arm` of `owner` (an ExprKind.If / ExprKind.Match), with the
 # arm's bindings and `let`s still in scope.  A nested if / match arm is a
 # float when one of its own arms is (it was settled first); it is never a
@@ -369,27 +331,26 @@ fn fs_arms_init()
 pub fn float_arm_note(sm: *Sema, owner: *Expr, arm: *MatchArm)
     if owner == null or arm.is_pass or arm.body == null
         return
-    fs_arms_init()
     let v: *Expr = arm.body
     if v.kind == ExprKind.If or v.kind == ExprKind.Match
-        if (*g_fs_float_owner).get(v as i64).unwrap_or(0) != 0
-            (*g_fs_float_owner).insert(owner as i64, 1)
+        if sm.floats.float_owner.get(v as i64).unwrap_or(0) != 0
+            sm.floats.float_owner.insert(owner as i64, 1)
         return
     match sema_bool_kind(sm, v)
-        Float => (*g_fs_float_owner).insert(owner as i64, 1)
-        Ptr => (*g_fs_ptr_arm).insert(v as i64, 1)
+        Float => sm.floats.float_owner.insert(owner as i64, 1)
+        Ptr => sm.floats.ptr_arm.insert(v as i64, 1)
         _ => pass
 
 # Every arm of `owner` was noted: with a float arm, each pointer arm, on
 # either side of it, is refused (as LARB R43 refuses an integer arm).
 pub fn float_arms_settle(sm: *Sema, owner: *Expr, arms: *MatchArm)
-    if owner == null or g_fs_arms_ready == 0
+    if owner == null
         return
-    if (*g_fs_float_owner).get(owner as i64).unwrap_or(0) == 0
+    if sm.floats.float_owner.get(owner as i64).unwrap_or(0) == 0
         return
     var arm: *MatchArm = arms
     while arm != null
-        if not arm.is_pass and arm.body != null and (*g_fs_ptr_arm).get(arm.body as i64).unwrap_or(0) != 0
+        if not arm.is_pass and arm.body != null and sm.floats.ptr_arm.get(arm.body as i64).unwrap_or(0) != 0
             float_slot_pointer_at(sm, arm.body)
         arm = arm.next
 

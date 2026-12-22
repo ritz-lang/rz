@@ -84,12 +84,10 @@ import ref_check           # ref_ty_of, ref_through, ref_method_def, ref_temp_ca
 import out_of_memory { out_of_memory_exit }
 import text_bridge         # no_name, tagged_payload
 import types               # ty_is_int, ty_is_float
+pub import path_sets
 import ritzlib.str
 
 const OWN_INIT_CAP: i32 = 16
-# Bits 0..30 of an i32, the paths a set held inline can have.
-const OWN_ALL_PATHS: i32 = 0x7FFFFFFF
-
 # `count` values of the struct `name` side by side (an `[N]T` of it, or a
 # lone value when count is 0).  `name` is empty when there is none.
 pub struct StructElems
@@ -99,223 +97,8 @@ pub struct StructElems
 fn no_elems() -> StructElems
     StructElems { name: no_name(), count: 0 }
 
-# =============================================================================
-# Path sets
-# =============================================================================
-#
-# A set of path numbers, with no cap.  It is an i32, so it lives wherever the
-# i32 bitmasks it replaced did (OwnPath's up and down here; own_check.ritz's
-# moved and shadowed fields, its snapshots and loop events) and is copied with
-# them.  A set
-# of paths 0..30 only is that bitmask (>= 0, as before); any other is -(k+1)
-# for entry k of a pool of interned word arrays (32 paths a word, bit i of
-# word w for path 32w + i).  Interning keeps one value per set, so `==`
-# compares sets and 0 is the empty one.  Only a binding with more than 31
-# paths reaches the pool, so other code pays nothing for it.  Sets are never
-# freed: a fn's sets are few, and the pool is shared by all of them.
-
-enum SetOp
-    Or
-    And
-    Minus
-
-# The interned word arrays, behind a pointer because a module-level value of a
-# Drop type is refused (Vecs, not parallel `*i32` arrays with a
-# `_cap`).  Behind a pointer, leaked until the compiler exits.
-struct OsPool
-    words: Vec<i32>   # the entries' words, back to back
-    off: Vec<i32>     # entry k's first word in words
-    len: Vec<i32>     # and its word count (its top word isn't 0)
-    tab: Vec<i32>     # open addressing: k + 1 per entry, 0 if free
-    buf: Vec<i32>     # scratch words for the set being built
-
-var g_os: *OsPool = null
-
-fn os_pool() -> *OsPool
-    if g_os == null
-        g_os = heap OsPool { words: vec_new<i32>(), off: vec_new<i32>(), len: vec_new<i32>(), tab: vec_new<i32>(), buf: vec_new<i32>() }
-    g_os
-
-# The number of words of set `a` (0 for the empty set).
-fn os_len(a: i32) -> i32
-    if a > 0
-        return 1
-    if a == 0
-        return 0
-    os_pool().len.get((0 - a - 1) as i64)
-
-# Word `i` of set `a`, 0 past its end.
-fn os_word(a: i32, i: i32) -> i32
-    if a >= 0
-        if i == 0
-            return a
-        return 0
-    let o: *OsPool = os_pool()
-    let k: i32 = 0 - a - 1
-    if i >= o.len.get(k as i64)
-        return 0
-    o.words.get((o.off.get(k as i64) + i) as i64)
-
-# `n` zeroed scratch words.
-fn os_scratch(n: i32) -> *i32
-    let o: *OsPool = os_pool()
-    if o.buf.len() < n as i64
-        var cap: i64 = 8
-        while cap < n as i64
-            cap = cap * 2
-        o.buf = vec_zeroed<i32>(cap)
-    else
-        var i: i64 = 0
-        while i < n as i64
-            o.buf.set(i, 0)
-            i += 1
-    o.buf.get_ptr(0)
-
-fn os_hash(w: *i32, n: i32) -> i32
-    var h: i64 = n as i64
-    var i: i32 = 0
-    while i < n
-        h = (h * 1000003 + (w[i] as i64)) & 0x7FFFFFFF
-        i += 1
-    h as i32
-
-# True when entry k holds the words w[0..n).
-fn os_same(k: i32, w: *i32, n: i32) -> bool
-    let o: *OsPool = os_pool()
-    if o.len.get(k as i64) != n
-        return false
-    let base: i32 = o.off.get(k as i64)
-    var i: i32 = 0
-    while i < n
-        if o.words.get((base + i) as i64) != w[i]
-            return false
-        i += 1
-    true
-
-# Put entry k in the hash table.
-fn os_slot_in(k: i32)
-    let o: *OsPool = os_pool()
-    let mask: i32 = (o.tab.len() as i32) - 1
-    var at: i32 = os_hash(o.words.get_ptr(o.off.get(k as i64) as i64), o.len.get(k as i64)) & mask
-    while o.tab.get(at as i64) != 0
-        at = (at + 1) & mask
-    o.tab.set(at as i64, k + 1)
-
-# Double the hash table (64 slots at first) and re-slot every entry.
-fn os_rehash()
-    let o: *OsPool = os_pool()
-    var cap: i32 = (o.tab.len() as i32) * 2
-    if cap < 64
-        cap = 64
-    o.tab = vec_zeroed<i32>(cap as i64)
-    var k: i32 = 0
-    while k < (o.off.len() as i32)
-        os_slot_in(k)
-        k += 1
-
-# The set whose words are buf[0..n): the bitmask when it fits, else the
-# pool's entry for it (added if new).
-fn os_make(buf: *i32, n: i32) -> i32
-    var len: i32 = n
-    while len > 0 and buf[len - 1] == 0
-        len -= 1
-    if len == 0
-        return 0
-    if len == 1 and buf[0] > 0
-        return buf[0]
-    let o: *OsPool = os_pool()
-    if ((o.off.len() as i32) + 1) * 2 > (o.tab.len() as i32)
-        os_rehash()
-    let mask: i32 = (o.tab.len() as i32) - 1
-    var at: i32 = os_hash(buf, len) & mask
-    while o.tab.get(at as i64) != 0
-        let k: i32 = o.tab.get(at as i64) - 1
-        if os_same(k, buf, len)
-            return 0 - k - 1
-        at = (at + 1) & mask
-    let k: i32 = o.off.len() as i32
-    let wstart: i32 = o.words.len() as i32
-    let _: bool = o.off.push(wstart)
-    let _: bool = o.len.push(len)
-    var i: i32 = 0
-    while i < len
-        let _: bool = o.words.push(buf[i])
-        i += 1
-    o.tab.set(at as i64, k + 1)
-    0 - k - 1
-
-# One word of `a op b`.
-fn os_word_op(wa: i32, wb: i32, op: SetOp) -> i32
-    match op
-        SetOp.Or => wa | wb
-        SetOp.And => wa & wb
-        SetOp.Minus => wa & (wb ^ (0 - 1))
-
-# `a | b`, `a & b` or `a & ~b`.
-fn os_op(a: i32, b: i32, op: SetOp) -> i32
-    if a >= 0 and b >= 0
-        # Both inline: `a` has no bit 31, so neither has `a & ~b`.
-        return os_word_op(a, b, op)
-    var n: i32 = os_len(a)
-    let nb: i32 = os_len(b)
-    if op == SetOp.Or and nb > n
-        n = nb
-    if op == SetOp.And and nb < n
-        n = nb
-    let buf: *i32 = os_scratch(n)
-    var i: i32 = 0
-    while i < n
-        buf[i] = os_word_op(os_word(a, i), os_word(b, i), op)
-        i += 1
-    os_make(buf, n)
-
-pub fn own_set_or(a: i32, b: i32) -> i32
-    os_op(a, b, SetOp.Or)
-
-pub fn own_set_and(a: i32, b: i32) -> i32
-    os_op(a, b, SetOp.And)
-
-# The paths of `a` that aren't in `b`.
-pub fn own_set_minus(a: i32, b: i32) -> i32
-    os_op(a, b, SetOp.Minus)
-
-# {path}.
-pub fn own_set_bit(path: i32) -> i32
-    if path < 31
-        return 1 << path
-    let buf: *i32 = os_scratch(path / 32 + 1)
-    buf[path / 32] = 1 << (path % 32)
-    os_make(buf, path / 32 + 1)
-
-# {0 .. n-1}.
-pub fn own_set_range(n: i32) -> i32
-    if n <= 0
-        return 0
-    if n < 32
-        return (OWN_ALL_PATHS >> (31 - n))
-    let words: i32 = (n + 31) / 32
-    let buf: *i32 = os_scratch(words)
-    var i: i32 = 0
-    while i < n / 32
-        buf[i] = 0 - 1
-        i += 1
-    if n % 32 != 0
-        buf[n / 32] = (1 << (n % 32)) - 1
-    os_make(buf, words)
-
-# 1 when `path` is in `a`.  An i32, as the rest of the set API is: own_check
-# tests it with the sets it keeps.
-pub fn own_set_has(a: i32, path: i32) -> bool
-    if (os_word(a, path / 32) & (1 << (path % 32))) != 0
-        return true
-    false
-
-# One past the highest path `a` can hold.
-pub fn own_set_top(a: i32) -> i32
-    os_len(a) * 32
-
 pub fn own_init(s: *EmitterState)
-    let o: *OwnState = emit_new<OwnState>()
+    let o: *OwnState = emit_new<OwnState>(s)
     o.live = vec_new<OwnBinding>()
     o.scope_start = vec_new<i32>()
     o.scope_dead = vec_new<i32>()
@@ -633,9 +416,9 @@ fn own_emit_masked_glue(s: *EmitterState, ptr: i32, b: *OwnBinding, path: i32, m
             let part: i32 = own_child_path(b, path, idx).unwrap_or(-1)
             var next: i32 = 0 - 1
             if part >= 0
-                next = own_if_open(s, own_bits_clear(s, b, mask, own_set_bit(part)))
+                next = own_if_open(s, own_bits_clear(s, b, mask, own_set_bit(s.sym.mono.pctx.path_sets, part)))
             let fp: i32 = own_field_gep(s, ptr, st, idx)
-            if part >= 0 and own_has_parts(b, part)
+            if part >= 0 and own_has_parts(s.sym.mono.pctx.path_sets, b, part)
                 own_emit_masked_glue(s, fp, b, part, mask)
             else
                 own_emit_field_glue(s, fp, f)
@@ -663,11 +446,11 @@ fn own_mask_width(b: *OwnBinding) -> i32
 # The path set `a` as a constant of the binding's mask type, or with `inv`
 # its complement: in decimal for an i32, else in hex (`u0x` + every word,
 # the top one first), which LLVM reads at any width.
-fn own_set_const(b: *OwnBinding, a: i32, inv: bool) -> String
+fn own_set_const(sets: *PathSets, b: *OwnBinding, a: i32, inv: bool) -> String
     let words: i32 = own_mask_width(b) / 32
     var out: String = string_new()
     if words == 1
-        var w: i32 = os_word(a, 0)
+        var w: i32 = os_word(sets, a, 0)
         if inv
             w = w ^ (0 - 1)
         format_into(@&out, "{w}")
@@ -676,7 +459,7 @@ fn own_set_const(b: *OwnBinding, a: i32, inv: bool) -> String
     out.push_str("u0x")
     var i: i32 = words - 1
     while i >= 0
-        var w: i32 = os_word(a, i)
+        var w: i32 = os_word(sets, a, i)
         if inv
             w = w ^ (0 - 1)
         var k: i32 = 7
@@ -690,7 +473,7 @@ fn own_set_const(b: *OwnBinding, a: i32, inv: bool) -> String
 fn own_bits_clear(s: *EmitterState, b: *OwnBinding, mask: i32, bits: i32) -> i32
     let width: i32 = own_mask_width(b)
     let t: i32 = next_reg(s)
-    let bits_ir: String = own_set_const(b, bits, false)
+    let bits_ir: String = own_set_const(s.sym.mono.pctx.path_sets, b, bits, false)
     format_into(s, "  %.{t} = and i{width} %.{mask}, {bits_ir.as_view()}\n")
     let c: i32 = next_reg(s)
     format_into(s, "  %.{c} = icmp eq i{width} %.{t}, 0\n")
@@ -712,7 +495,7 @@ fn own_emit_mask_bits(s: *EmitterState, b: *OwnBinding, bits: i32, set: bool)
     let r: i32 = next_reg(s)
     let width: i32 = own_mask_width(b)
     let op: StrView = if set then "or" else "and"
-    let bits_ir: String = own_set_const(b, bits, not set)
+    let bits_ir: String = own_set_const(s.sym.mono.pctx.path_sets, b, bits, not set)
     format_into(s, "  %.{r} = {op} i{width} %.{m}, {bits_ir.as_view()}\n")
     format_into(s, "  store i{width} %.{r}, ptr %.{b.fmask}\n")
 
@@ -1077,17 +860,9 @@ fn own_drop_temps_from(s: *EmitterState, from: i32)
 # `f(@mk)` lends `mk`'s temporary to f, and it drops
 # when f returns, not when the statement ends: `look(@make(1)) * 10 + DROPS`
 # counts it.  The `@` (emit_expr_unary) marks the temporaries its operand made
-# lent; emit_expr drops those its call's arguments lent once the call is
-# emitted.  A stack of their slots, newest last.
-# The lent temporaries' slots, newest last (a Vec behind a
-# pointer, since a module-level value of a Drop type is refused).
-var g_own_lent: *Vec<i32> = null
-
-fn own_lent_list() -> *Vec<i32>
-    if g_own_lent == null
-        g_own_lent = heap vec_new<i32>()
-    g_own_lent
-
+# lent (OwnState.lent); emit_expr drops those its call's arguments lent once
+# the call is emitted.
+#
 # Where `temps` is now, for own_lend_temps.
 pub fn own_temp_mark(s: *EmitterState) -> i32
     let o: *OwnState = s.own
@@ -1102,7 +877,7 @@ pub fn own_lend_temps(s: *EmitterState, op: *Expr, from: i32)
     var i: i32 = from
     while i < (o.temps.len() as i32)
         let lt: *OwnBinding = own_temp_at(o, i)
-        let _: bool = own_lent_list().push(lt.slot)
+        let _: bool = s.own.lent.push(lt.slot)
         i += 1
 
 fn own_lent_slot_at(o: *OwnState, i: i32) -> i32
@@ -1110,14 +885,14 @@ fn own_lent_slot_at(o: *OwnState, i: i32) -> i32
     b.slot
 
 # Before a call's arguments: where the lent stack is.
-pub fn own_lent_mark() -> i32
-    own_lent_list().len() as i32
+pub fn own_lent_mark(s: *EmitterState) -> i32
+    s.own.lent.len() as i32
 
 # After the call: drop what its arguments lent (newest first) and forget it.
 pub fn own_drop_lent(s: *EmitterState, from: i32)
     let o: *OwnState = s.own
-    while (own_lent_list().len() as i32) > from
-        let slot: i32 = own_lent_list().pop()
+    while (s.own.lent.len() as i32) > from
+        let slot: i32 = s.own.lent.pop()
         var i: i32 = (o.temps.len() as i32) - 1
         while i >= o.stmt_mark and own_lent_slot_at(o, i) != slot
             i -= 1
@@ -1180,14 +955,14 @@ fn own_add_paths(s: *EmitterState, paths:& Vec<OwnPath>, parent: i32, name: StrV
     while f != null
         if own_field_move_only(s, f)
             let n: i32 = paths.len() as i32
-            let bit: i32 = own_set_bit(n)
+            let bit: i32 = own_set_bit(s.sym.mono.pctx.path_sets, n)
             paths.push(OwnPath { parent: parent, idx: idx, fld: f, up: bit, down: bit })
             let p: *OwnPath = paths.get_ptr(n as i64)
             var a: i32 = parent
             while a >= 0
                 let ap: *OwnPath = paths.get_ptr(a as i64)
-                p.up = own_set_or(p.up, own_set_bit(a))
-                ap.down = own_set_or(ap.down, bit)
+                p.up = own_set_or(s.sym.mono.pctx.path_sets, p.up, own_set_bit(s.sym.mono.pctx.path_sets, a))
+                ap.down = own_set_or(s.sym.mono.pctx.path_sets, ap.down, bit)
                 a = ap.parent
         idx += 1
         f = f.next
@@ -1229,14 +1004,14 @@ fn own_named_path(b: *OwnBinding, parent: i32, name: StrView) -> Option<i32>
         i += 1
     None
 
-fn own_has_parts(b: *OwnBinding, path: i32) -> bool
-    own_path_at(b, path).down != own_set_bit(path)
+fn own_has_parts(sets: *PathSets, b: *OwnBinding, path: i32) -> bool
+    own_path_at(b, path).down != own_set_bit(sets, path)
 
 # true when Sema's move check found the local `loc` (by its
 # declaration's name pointer) owning a move-only value in the fn being
 # emitted (FnDef.own_binds, own_check.ritz).
-fn own_annotated(loc: *LocalVar) -> bool
-    let f: *FnDef = emitter_current_fn()
+fn own_annotated(s: *EmitterState, loc: *LocalVar) -> bool
+    let f: *FnDef = emitter_current_fn(s)
     if f == null or f.own_binds == null or loc.name.is_empty()
         return false
     let ob: *OwnedBinds = f.own_binds
@@ -1268,7 +1043,7 @@ fn own_register(s: *EmitterState, idx: i32, owned: bool)
             return
     else if lv_var_type(loc) != TypeKind.Struct
         return
-    if not own_annotated(loc)
+    if not own_annotated(s, loc)
         return
     let o: *OwnState = s.own
     # A redeclaration that reuses its storage is the same binding.
@@ -1358,8 +1133,8 @@ fn own_start_unwritten(s: *EmitterState, stmt: *Stmt)
     var leaves: i32 = 0
     var i: i32 = 0
     while i < own_path_count(b)
-        if not own_has_parts(b, i)
-            leaves = own_set_or(leaves, own_set_bit(i))
+        if not own_has_parts(s.sym.mono.pctx.path_sets, b, i)
+            leaves = own_set_or(s.sym.mono.pctx.path_sets, leaves, own_set_bit(s.sym.mono.pctx.path_sets, i))
         i += 1
     own_store_flag(s, b, true)
     own_emit_mask_bits(s, b, leaves, true)
@@ -1429,12 +1204,12 @@ fn own_struct_field(s: *EmitterState, name: StrView, idx: i32) -> *StructField
 # the paths a use of `path` overlaps: it and its parents, and
 # not `exact`, no more, as that names a field of `path` no path covers, so
 # what moved out of `path` is its sibling.  When `exact`, its parts too.
-fn own_overlap(b: *OwnBinding, path: i32, exact: bool) -> i32
+fn own_overlap(sets: *PathSets, b: *OwnBinding, path: i32, exact: bool) -> i32
     if path < 0
         return 0
     let p: *OwnPath = own_path_at(b, path)
     if exact
-        return own_set_or(p.up, p.down)
+        return own_set_or(sets, p.up, p.down)
     p.up
 
 # A member path `x.f1...fn` rooted at a registered single-value binding x.
@@ -1526,7 +1301,7 @@ fn own_walk_member(s: *EmitterState, e: *Expr, mv: bool)
         b.moved = true
         own_store_flag(s, b, false)
         return
-    own_emit_mask_bits(s, b, own_set_bit(hit.path), true)
+    own_emit_mask_bits(s, b, own_set_bit(s.sym.mono.pctx.path_sets, hit.path), true)
 
 # The move-only struct type a call or method call returns by value, or
 # no_name().
@@ -1927,14 +1702,14 @@ fn own_kind_reach(t: TypeKind) -> OwnReach
 
 # How the binding `loc` is reached: a `:&` / lent param, or an `@T` / `@&T`
 # local, is a reference; a `*T` is raw; anything else is owned.
-pub fn own_local_reach(loc: *LocalVar) -> OwnReach
+pub fn own_local_reach(s: *EmitterState, loc: *LocalVar) -> OwnReach
     if loc == null
         return OwnReach.Owned
     # A `:&` param (incl. a `self:&` impl receiver) holds the caller's
     # pointer.
     if lv_is_lent(loc) or lv_holds_lent_ptr(loc)
         return OwnReach.Ref
-    if own_local_is_mut_self(loc)
+    if own_local_is_mut_self(s, loc)
         return OwnReach.Ref
     own_kind_reach(lv_var_type(loc))
 
@@ -1943,10 +1718,10 @@ pub fn own_local_reach(loc: *LocalVar) -> OwnReach
 # borrow of the caller's T: a store through it drops the old value, as one
 # through any other `@&T` does (LARB R58). A `self:&` receiver
 # answered above (holds_lent_ptr); a `self: *T` is a raw pointer.
-fn own_local_is_mut_self(loc: *LocalVar) -> bool
+fn own_local_is_mut_self(s: *EmitterState, loc: *LocalVar) -> bool
     if lv_var_type(loc) != TypeKind.Ptr or not loc.name.eq("self")
         return false
-    let f: *FnDef = emitter_current_fn()
+    let f: *FnDef = emitter_current_fn(s)
     if f == null or not param_is_self(f.params)
         return false
     f.params.param_type == TypeKind.MutRef
@@ -1957,7 +1732,7 @@ fn own_place_reach(s: *EmitterState, e: *Expr) -> OwnReach
     if e == null
         return OwnReach.Owned
     if e.kind == ExprKind.Ident
-        return own_local_reach(find_local_struct_name(s, own_ident(e)))
+        return own_local_reach(s, find_local_struct_name(s, own_ident(e)))
     let t: RefTy = match ref_ty_of(s, e)
         Some(found) => found
         None => return OwnReach.Owned
@@ -2007,7 +1782,7 @@ pub fn own_drop_old_ref_value(s: *EmitterState, ptr: i32, name: StrView)
 # the mask saying which of its parts that old value has left.
 fn own_store_cond(s: *EmitterState, b: *OwnBinding, path: i32, exact: bool)
     let o: *OwnState = s.own
-    o.fa_cond = own_field_drop_cond(s, b, own_overlap(b, path, false))
+    o.fa_cond = own_field_drop_cond(s, b, own_overlap(s.sym.mono.pctx.path_sets, b, path, false))
     if exact
         o.fa_path = path
         o.fa_mask = own_load_mask(s, b)
@@ -2077,20 +1852,17 @@ fn own_elem_drop_cond(s: *EmitterState, arr: *Expr) -> i32
     if mp.fld == null or mp.b == null or mp.fld.field_type != TypeKind.Array
         return 0
     let hit: PathHit = own_path_of(mp.b, arr)
-    own_field_drop_cond(s, mp.b, own_overlap(mp.b, hit.path, false))
+    own_field_drop_cond(s, mp.b, own_overlap(s.sym.mono.pctx.path_sets, mp.b, hit.path, false))
 
-# the statement-`if` arm's trailing StmtKind.Expr whose value
-# the `if` hands on (it has an `else` and is not discarded), or null; set by
-# emit_if_stmt_arm.  own_stmt_moves walks it as a move, as own_arm_moves does
-# a match arm's: walked as a discarded value, a call there was a temporary,
-# dropped at the arm's end after its value went into the phi (a use after
-# free in the caller).
-var OWN_IF_ARM_MOVES: *Stmt = null
-
-# Mark `st` the value-giving `if` arm's value (null: none); returns the old mark.
-pub fn own_mark_if_arm_moves(st: *Stmt) -> *Stmt
-    let old: *Stmt = OWN_IF_ARM_MOVES
-    OWN_IF_ARM_MOVES = st
+# Mark `st` the statement-`if` arm's trailing StmtKind.Expr whose value the
+# `if` hands on (it has an `else` and is not discarded), or null; returns the
+# old mark.  own_stmt_moves walks it as a move, as own_arm_moves does a match
+# arm's: walked as a discarded value, a call there is a temporary, dropped at
+# the arm's end after its value went into the phi (a use after free in the
+# caller).
+pub fn own_mark_if_arm_moves(s: *EmitterState, st: *Stmt) -> *Stmt
+    let old: *Stmt = s.own.if_arm_moves
+    s.own.if_arm_moves = st
     old
 
 # One statement's moves, before it is emitted (emit_stmt), and a field
@@ -2137,7 +1909,7 @@ pub fn own_stmt_moves(s: *EmitterState, stmt: *Stmt)
             own_walk(s, stmt.return_value, true)
         StmtKind.Expr =>
             # a value-giving statement `if`'s arm value moves out.
-            own_walk(s, stmt.expr, stmt == OWN_IF_ARM_MOVES)
+            own_walk(s, stmt.expr, stmt == s.own.if_arm_moves)
         StmtKind.Match =>
             # the scrutinee moves into the match, as in the
             # expression form (own_match_begin takes ownership).
@@ -2229,7 +2001,7 @@ pub fn own_assign_begin(s: *EmitterState, stmt: *Stmt) -> Option<OwnOldValue>
     else
         emit_struct_load_or_defer(s, TypeKind.Struct, v, own_binding_type(b), b.slot, no_name())
         emit_struct_store_or_copy(s, TypeKind.Struct, own_binding_type(b), v, tmp)
-    let h: *OwnBinding = emit_new<OwnBinding>()
+    let h: *OwnBinding = emit_new<OwnBinding>(s)
     *h = *b
     h.aux = m
     h.old_field = null
@@ -2320,7 +2092,7 @@ fn own_field_store_begin(s: *EmitterState, stmt: *Stmt, cond: i32) -> Option<Own
     else
         emit_struct_load_or_defer(s, TypeKind.Struct, v, own_field_type(f), ptr, no_name())
         emit_struct_store_or_copy(s, TypeKind.Struct, own_field_type(f), v, tmp)
-    let h: *OwnBinding = emit_new<OwnBinding>()
+    let h: *OwnBinding = emit_new<OwnBinding>(s)
     *h = *b
     let o: *OwnState = s.own
     h.old_field = f
@@ -2338,7 +2110,7 @@ fn own_field_store_end(s: *EmitterState, old_value: OwnOldValue)
     let cond: i32 = old_value.flag
     let saved: i32 = last_expr_here(s)
     let next: i32 = own_if_open(s, cond)
-    if h.old_path >= 0 and h.aux != 0 and own_has_parts(h, h.old_path)
+    if h.old_path >= 0 and h.aux != 0 and own_has_parts(s.sym.mono.pctx.path_sets, h, h.old_path)
         own_emit_masked_glue(s, old, h, h.old_path, h.aux)
     else
         own_emit_field_glue(s, old, h.old_field)

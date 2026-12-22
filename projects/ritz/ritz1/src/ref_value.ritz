@@ -90,42 +90,6 @@ import ref_check          # RefEnv, RefTy, RsNote and the place queries
 import ref_loan           # rl_param_lends, rl_qualified_variant, rl_expr_*
 import compile_arena      # compile_new: the tails' Vec
 
-# Where the last error was reported: one report per place.
-var RV_LAST_LINE: i32 = 0
-var RV_LAST_COL: i32 = 0
-# The loops around the statement being checked.
-var RV_LOOPS: i32 = 0
-# What the fn returns; `returned` is 1 when it leaves as a pointer or reference.
-var RV_RET: RefTy
-# A `-> *[N]T` return as a param would carry it, which ref_of_fn keeps no N and T
-# for; ok only when the fn has one (LARB R71).
-var RV_RET_ARRAY: RefTy
-var RV_RET_ARRAY_OK: i32 = 0
-# A tail and the slot it lands in.
-struct RvTail
-    e: *Expr
-    slot: RefTy
-
-# The tails of the slots met so far, judged as they're reached (with their
-# arms' bindings in scope).
-# Behind a pointer since a global can't hold a Drop type; made on first use
-# and kept for the compile.
-var RV_TAILS: *Vec<RvTail> = null
-# The argument rv_args is walking: an `@` that is it is lent to the call.
-var RV_ARG_EXPR: *Expr = null
-# >0 while rv_args judges an argument against its param's slot (LARB R71):
-# a call's pointer and reference mismatches there keep the emitter's words.
-var RV_IN_ARG: i32 = 0
-# A declaration's root, its type, the reference kind its binding takes, and its
-# initialiser's type, until ref_value_after can give them to the binding.
-var RV_DECL_ROOT: StrView
-var RV_DECL_TY: RefTy
-var RV_DECL_KIND: TypeKind = TypeKind.Void
-var RV_DECL_REF: RefTy
-var RV_DECL_INIT: RefTy
-var RV_DECL_INIT_OK: i32 = 0
-var RV_DECL_FN: *FnDef = null
-
 fn rv_env(sm: *Sema, env: *RefEnv) -> *RefEnv
     env.s = null
     env.sm = sm
@@ -143,19 +107,19 @@ fn rv_loc(sm: *Sema, x: *Expr) -> *LocalVar
     var env: RefEnv
     ref_local_in(rv_env(sm, @env), x.ident)
 
-fn rv_first_report(line: i32, col: i32) -> bool
-    if line == RV_LAST_LINE and col == RV_LAST_COL
+fn rv_first_report(sm: *Sema, line: i32, col: i32) -> bool
+    if line == sm.rv.last_line and col == sm.rv.last_col
         return false
-    RV_LAST_LINE = line
-    RV_LAST_COL = col
+    sm.rv.last_line = line
+    sm.rv.last_col = col
     true
 
 # `<file>:<line>:<col>: error: ` once per place: 1 when the caller is to write
 # the rest of the line.
 fn rv_report(sm: *Sema, line: i32, col: i32) -> bool
-    if not rv_first_report(line, col)
+    if not rv_first_report(sm, line, col)
         return false
-    diag_error_at(sema_file(sm), diag_span(line, col))
+    diag_error_at(sm.pctx, sema_file(sm), diag_span(line, col))
     sm.error_count = sm.error_count + 1
     true
 
@@ -237,7 +201,7 @@ fn rv_check_receiver(sm: *Sema, e: *Expr, p: *Param)
 # so those say what would.  ritz0's twin is TypeChecker._check_addr_into_mut.
 fn rv_addr_into_mut(sm: *Sema, e: *Expr)
     if let_addr_of_own(sm, e)
-        if rv_first_report(e.span.line, e.span.col)
+        if rv_first_report(sm, e.span.line, e.span.col)
             let_error_addr(sm, e)
     else if e.kind == ExprKind.Unary and e.op == OpKind.Addr
         if rv_shared(sm, e.operand)
@@ -341,7 +305,7 @@ fn rv_referent(sm: *Sema, e: *Expr) -> StrView
     let v: *SemaVar = sema_find_local(sm, e.ident)
     let n: *RsNote = rs_note(sm, v)
     # A loop can reach a `var`'s later write before this read.
-    if n == null or n.root.ptr == null or not v.is_let and RV_LOOPS > n.root_loops
+    if n == null or n.root.ptr == null or not v.is_let and sm.rv.loops > n.root_loops
         return strview_empty()
     n.root
 
@@ -434,7 +398,7 @@ fn rv_check_return(sm: *Sema, e: *Expr)
     var root: StrView = rv_referent(sm, e)
     # LARB R57: a Span return of a view of a local Vec or String, as `@x` in a
     # Span slot already is by rv_referent.
-    if root.ptr == null and rv_is_span(@RV_RET)
+    if root.ptr == null and rv_is_span(@sm.rv.ret)
         root = rv_span_view_root(sm, e)
     if root.ptr == null and (e.kind == ExprKind.Call or e.kind == ExprKind.Method)
         root = rv_call_referent(sm, e)
@@ -456,7 +420,7 @@ fn rv_return_pointee(sm: *Sema, e: *Expr)
         None => return
     if not ref_is_pointer(a.kind)
         return
-    if rv_other_value_pointee(sm, @a, @RV_RET_ARRAY)
+    if rv_other_value_pointee(sm, @a, @sm.rv.ret_array)
         rv_error_other_type(sm, e)
 
 # --- Slot errors ---------------------------------------------------------------------
@@ -728,7 +692,7 @@ fn rv_other_value_pointee(sm: *Sema, a: *RefTy, slot: *RefTy) -> bool
         if a.kind == TypeKind.Ptr and a.pointee == TypeKind.U8
             return false
     # A struct for another struct at a call keeps the emitter's words, as for `@x`.
-    if RV_IN_ARG > 0 and a.pointee == TypeKind.Struct and slot.pointee == TypeKind.Struct
+    if sm.rv.arg_depth > 0 and a.pointee == TypeKind.Struct and slot.pointee == TypeKind.Struct
         return false
     # A generic's `T = *S` / `*[N]E` keeps the type's name (a struct's, or the
     # mangled array spelling `arrN_E`) while the tables default the pointee kind
@@ -748,7 +712,7 @@ fn rv_other_value_pointee(sm: *Sema, a: *RefTy, slot: *RefTy) -> bool
     # Into a reference param, a pointee of another LLVM type keeps the emitter's words too: the
     # emitter compares the pointer types.  What passes that, a pointee a sign
     # apart (`@i32` into an `@u32` param), is R71's.
-    if RV_IN_ARG > 0 and (slot.kind == TypeKind.Ref or slot.kind == TypeKind.MutRef) and rv_signed_kind(a.pointee) != rv_signed_kind(slot.pointee)
+    if sm.rv.arg_depth > 0 and (slot.kind == TypeKind.Ref or slot.kind == TypeKind.MutRef) and rv_signed_kind(a.pointee) != rv_signed_kind(slot.pointee)
         return false
     true
 
@@ -881,33 +845,28 @@ fn rv_is_span(slot: *RefTy) -> bool
 
 # --- The tails of a slot -------------------------------------------------------------
 
-fn rv_tails() -> *Vec<RvTail>
-    if RV_TAILS == null
-        RV_TAILS = compile_new<Vec<RvTail>>()
-    RV_TAILS
+fn rv_note(sm: *Sema, e: *Expr, slot: *RefTy)
+    sm.rv.tails.push(RvTail { e: e, slot: *slot })
 
-fn rv_note(e: *Expr, slot: *RefTy)
-    rv_tails().push(RvTail { e: e, slot: *slot })
-
-fn rv_note_arms(arms: *MatchArm, slot: *RefTy)
+fn rv_note_arms(sm: *Sema, arms: *MatchArm, slot: *RefTy)
     var arm: *MatchArm = arms
     while arm != null
         if not arm.is_pass and arm.body != null
-            rv_note_value(arm.body, slot)
+            rv_note_value(sm, arm.body, slot)
         else
-            rv_note_stmts(arm.body_stmts, slot)
+            rv_note_stmts(sm, arm.body_stmts, slot)
         arm = arm.next
 
-fn rv_note_value(e: *Expr, slot: *RefTy)
+fn rv_note_value(sm: *Sema, e: *Expr, slot: *RefTy)
     if e == null
         return
     if e.kind == ExprKind.If or e.kind == ExprKind.Match
-        rv_note_arms(e.args as *MatchArm, slot)
+        rv_note_arms(sm, e.args as *MatchArm, slot)
     else
-        rv_note(e, slot)
+        rv_note(sm, e, slot)
 
 # The last statement of `list` is its value.
-fn rv_note_stmts(list: *Stmt, slot: *RefTy)
+fn rv_note_stmts(sm: *Sema, list: *Stmt, slot: *RefTy)
     var st: *Stmt = list
     if st == null
         return
@@ -915,18 +874,18 @@ fn rv_note_stmts(list: *Stmt, slot: *RefTy)
         st = st.next
     match st.kind
         StmtKind.Expr =>
-            rv_note_value(st.expr, slot)
+            rv_note_value(sm, st.expr, slot)
         StmtKind.If =>
-            rv_note_stmts(st.if_then, slot)
-            rv_note_stmts(st.if_else, slot)
+            rv_note_stmts(sm, st.if_then, slot)
+            rv_note_stmts(sm, st.if_else, slot)
         StmtKind.Match =>
-            rv_note_arms(st.if_then as *MatchArm, slot)
+            rv_note_arms(sm, st.if_then as *MatchArm, slot)
         _ => pass
 
 # `e` is about to be reached as a tail: judge it against the slot it was noted
 # for, now its arm's bindings are in scope.
 fn rv_landed(sm: *Sema, e: *Expr)
-    let tails: *Vec<RvTail> = rv_tails()
+    let tails: *Vec<RvTail> = @sm.rv.tails
     for i in 0..tails.len()
         let t: *RvTail = tails.get_ptr(i)
         if t.e == e
@@ -948,9 +907,9 @@ fn rv_literal_length(sm: *Sema, e: *Expr, slot: *RefTy)
         one.leaf_name = slot.name
         one.leaf_pointee = slot.elem_pointee
         shape = @one
-    if not array_lit_wrong_length(e, shape, 0) or not rv_first_report(e.span.line, e.span.col)
+    if not array_lit_wrong_length(e, shape, 0) or not rv_first_report(sm, e.span.line, e.span.col)
         return
-    array_lit_length_report(sema_file(sm), e, shape, 0)
+    array_lit_length_report(sm.pctx, sema_file(sm), e, shape, 0)
     sm.error_count = sm.error_count + 1
 
 # `e`'s value lands in `slot`.
@@ -958,7 +917,7 @@ fn rv_into(sm: *Sema, e: *Expr, slot: *RefTy)
     if e == null or slot.kind == TypeKind.Void and slot.returned == 0
         return
     if e.kind == ExprKind.If or e.kind == ExprKind.Match
-        rv_note_value(e, slot)
+        rv_note_value(sm, e, slot)
         return
     # Before the return check: `@p` of a param is no reference to a local.
     if rv_is_span(slot) and rv_addr_of_array_pointer(sm, e)
@@ -972,7 +931,7 @@ fn rv_into(sm: *Sema, e: *Expr, slot: *RefTy)
         rv_shared_into_mut(sm, e)
     if slot.returned == 1
         rv_check_return(sm, e)
-        if RV_RET_ARRAY_OK == 1
+        if sm.rv.has_ret_array
             rv_return_pointee(sm, e)
     if slot.kind == TypeKind.Void
         return
@@ -1359,7 +1318,7 @@ fn rv_check_temp_addr(sm: *Sema, e: *Expr)
     if rv_has_no_place(sm, e.operand)
         rv_error_at(sm, e, "cannot take the address of a value with no place: bind it to a local first\n")
         return
-    if e == RV_ARG_EXPR
+    if e == sm.rv.arg
         return
     if ref_is_lit_temp(e.operand)
         rv_error_at(sm, e, "`@` of a literal's temporary outlives it: bind the literal to a local first, or pass it straight to a call\n")
@@ -1504,17 +1463,17 @@ fn rv_args(sm: *Sema, a0: *Expr, f: *FnDef, p0: *Param)
                 match ref_of_param(p)
                     Some(found) =>
                         var slot: RefTy = found
-                        RV_IN_ARG = RV_IN_ARG + 1
+                        sm.rv.arg_depth = sm.rv.arg_depth + 1
                         rv_into(sm, a, @slot)
-                        RV_IN_ARG = RV_IN_ARG - 1
+                        sm.rv.arg_depth = sm.rv.arg_depth - 1
                     None => pass
             if p.is_borrow or f != null and rl_param_lends(sm, f, p)
                 rv_forget(sm, a)
             p = p.next
-        let held: *Expr = RV_ARG_EXPR
-        RV_ARG_EXPR = a
+        let held: *Expr = sm.rv.arg
+        sm.rv.arg = a
         rv_walk(sm, a)
-        RV_ARG_EXPR = held
+        sm.rv.arg = held
         a = a.next
 
 # Lends each literal among the arguments `a0` to its `[T]` param, from `p0`.
@@ -1911,15 +1870,15 @@ fn rv_infer_loc(sm: *Sema, stmt: *Stmt, v: *SemaVar, n: *RsNote) -> Option<Local
     if rv_infer_nd_addr(sm, stmt.var_init, @loc) or rv_infer_base_ptr_array(sm, stmt.var_init, @loc)
         loc.name = name
         return Some(loc)
-    if RV_DECL_KIND != TypeKind.Void
-        rs_loc_new(@loc, name, RV_DECL_KIND, RV_DECL_REF.name, RV_DECL_REF.pointee, 0, TypeKind.Void)
-        n.ptr_pointee = RV_DECL_REF.ptr_pointee
-        rv_loc_pointee_array(@loc, RV_DECL_REF.ref_size, RV_DECL_REF.ref_elem)
+    if sm.rv.decl.kind != TypeKind.Void
+        rs_loc_new(@loc, name, sm.rv.decl.kind, sm.rv.decl.ref_ty.name, sm.rv.decl.ref_ty.pointee, 0, TypeKind.Void)
+        n.ptr_pointee = sm.rv.decl.ref_ty.ptr_pointee
+        rv_loc_pointee_array(@loc, sm.rv.decl.ref_ty.ref_size, sm.rv.decl.ref_ty.ref_elem)
         if lv_pointee_type(@loc) == TypeKind.Array
-            lv_set_pointee_array_shape(@loc, RV_DECL_REF.ref_shape)
+            lv_set_pointee_array_shape(@loc, sm.rv.decl.ref_ty.ref_shape)
         return Some(loc)
-    if RV_DECL_INIT_OK == 1
-        let a: *RefTy = @RV_DECL_INIT
+    if sm.rv.decl.has_init
+        let a: *RefTy = @sm.rv.decl.init
         if ref_is_pointer(a.kind)
             rs_loc_new(@loc, name, a.kind, a.name, a.pointee, 0, TypeKind.Void)
             n.ptr_pointee = a.ptr_pointee
@@ -2031,9 +1990,9 @@ fn rv_note_decl(sm: *Sema, stmt: *Stmt)
         return
     let n: *RsNote = rs_note_new(sm, v)
     n.inner_ref = stmt.var_inner_ref
-    n.ref_kind = RV_DECL_KIND
-    n.ref_pointee = RV_DECL_REF.pointee
-    n.ref_name = RV_DECL_REF.name
+    n.ref_kind = sm.rv.decl.kind
+    n.ref_pointee = sm.rv.decl.ref_ty.pointee
+    n.ref_name = sm.rv.decl.ref_ty.name
     if stmt.var_declared_type != TypeKind.Void
         rv_decl_loc(stmt, @n.loc)
         # U of a declared `@*U` / `@&*U`, on Sema's note.
@@ -2067,18 +2026,18 @@ fn rv_note_decl(sm: *Sema, stmt: *Stmt)
             let vn: StrView = array_ptr_elem_name(lo)
             if sx_view_elem_ok(sm, lv_pointee_array_elem_type(lo), vn)
                 n.infer_view = lv_pointee_array_elem_type(lo)
-    n.fn_sig = RV_DECL_FN   # set_local_fn_sig
+    n.fn_sig = sm.rv.decl.fn_sig   # set_local_fn_sig
     n.has_fn = true
-    if RV_DECL_ROOT.ptr == null
+    if sm.rv.decl.root.ptr == null
         return
     # An un-annotated `let` holds the `@T`.  `let n: i64 = @c` is a pointer as an
     # integer: no reference, whatever the binding says.
     let declared: TypeKind = stmt.var_declared_type
     if declared == TypeKind.Void or declared == TypeKind.PtrPtr or ref_is_pointer(declared) or rv_decl_is_span(stmt)
-        n.root = RV_DECL_ROOT
-        n.root_loops = RV_LOOPS
-        n.root_pointee = RV_DECL_TY.pointee
-        n.root_name = RV_DECL_TY.name
+        n.root = sm.rv.decl.root
+        n.root_loops = sm.rv.loops
+        n.root_pointee = sm.rv.decl.root_ty.pointee
+        n.root_name = sm.rv.decl.root_ty.name
 
 # The fn type the local `stmt` declares holds, as emit_var_decl's
 # inferred_fn_sig: its own, or an un-annotated `let h = t.f` / `fs[1]`'s, or
@@ -2108,33 +2067,33 @@ fn rv_before_decl(sm: *Sema, stmt: *Stmt)
     # LARB R57: a Span slot holds a view of the local Vec or String it slices.
     if decl_root_sv.ptr == null and rv_decl_is_span(stmt)
         decl_root_sv = rv_span_view_root(sm, stmt.var_init)
-    RV_DECL_ROOT = decl_root_sv
-    if RV_DECL_ROOT.ptr != null
+    sm.rv.decl.root = decl_root_sv
+    if sm.rv.decl.root.ptr != null
         match rv_referent_ty(sm, stmt.var_init)
-            Some(t) => RV_DECL_TY = t
-            None => RV_DECL_TY.pointee = TypeKind.Void
-    RV_DECL_KIND = TypeKind.Void
-    RV_DECL_INIT_OK = 0
-    RV_DECL_FN = rv_decl_fn_sig(sm, stmt)
+            Some(t) => sm.rv.decl.root_ty = t
+            None => sm.rv.decl.root_ty.pointee = TypeKind.Void
+    sm.rv.decl.kind = TypeKind.Void
+    sm.rv.decl.has_init = false
+    sm.rv.decl.fn_sig = rv_decl_fn_sig(sm, stmt)
     if stmt.var_init != null
         match rv_ty(sm, stmt.var_init)
             Some(t) =>
-                RV_DECL_INIT = t
-                RV_DECL_INIT_OK = 1
+                sm.rv.decl.init = t
+                sm.rv.decl.has_init = true
             None => pass
     if stmt.var_type != TypeKind.I64 or stmt.var_type_name.len != 0 or stmt.var_init == null
         return
     var env: RefEnv
     match ref_view_in(rv_env(sm, @env), stmt.var_init)
-        Shared => RV_DECL_KIND = TypeKind.Ref
-        Mut => RV_DECL_KIND = TypeKind.MutRef
+        Shared => sm.rv.decl.kind = TypeKind.Ref
+        Mut => sm.rv.decl.kind = TypeKind.MutRef
         Value | Raw | Unknown => return
     # What it points at, as the inference typed it before the view made it a
     # reference: `@q` of a `*C` is an `@*C`.
-    if RV_DECL_INIT_OK == 0 or not ref_is_pointer(RV_DECL_INIT.kind)
-        RV_DECL_REF = ref_new(RV_DECL_KIND, TypeKind.Void, strview_empty())
+    if not sm.rv.decl.has_init or not ref_is_pointer(sm.rv.decl.init.kind)
+        sm.rv.decl.ref_ty = ref_new(sm.rv.decl.kind, TypeKind.Void, strview_empty())
     else
-        RV_DECL_REF = RV_DECL_INIT
+        sm.rv.decl.ref_ty = sm.rv.decl.init
 
 # A match arm's payload binding, just bound: an `@T` or `@&T` variant field
 # binds as one (lower_ref_fields made it a `*T` with a flag).  Only a user
@@ -2249,36 +2208,36 @@ pub fn ref_value_bind_arm(sm: *Sema, arm: *MatchArm)
 
 # A fn begins, its params bound.
 pub fn ref_value_begin_fn(sm: *Sema, f: *FnDef)
-    RV_LAST_LINE = 0
-    RV_LAST_COL = 0
-    RV_LOOPS = 0
-    rv_tails().clear()
-    RV_ARG_EXPR = null
-    RV_IN_ARG = 0
-    RV_DECL_ROOT = strview_empty()
-    rs_notes_clear()
+    sm.rv.last_line = 0
+    sm.rv.last_col = 0
+    sm.rv.loops = 0
+    sm.rv.tails.clear()
+    sm.rv.arg = null
+    sm.rv.arg_depth = 0
+    sm.rv.decl.root = strview_empty()
+    rs_notes_clear(sm)
     rv_note_params(sm, f)
     match ref_of_fn(f)
-        Some(t) => RV_RET = t
-        None => RV_RET.kind = TypeKind.Void
+        Some(t) => sm.rv.ret = t
+        None => sm.rv.ret.kind = TypeKind.Void
     # `-> *i32` and `-> **T` name nothing ref_of_fn can, and still leave as pointers.
-    RV_RET.returned = 0
+    sm.rv.ret.returned = 0
     if ref_is_pointer(f.return_type) or f.return_type == TypeKind.PtrPtr
-        RV_RET.returned = 1
+        sm.rv.ret.returned = 1
     # LARB R57: a `-> Span<T>` return leaves with a view the caller holds.
-    if rv_is_span(@RV_RET)
-        RV_RET.returned = 1
+    if rv_is_span(@sm.rv.ret)
+        sm.rv.ret.returned = 1
     # a `-> *[N]T` return, as a param would carry it, so a
     # returned pointer value is judged against its N and T (LARB R71).
-    RV_RET_ARRAY_OK = 0
+    sm.rv.has_ret_array = false
     if f.ret_ptr_array != null
         match ref_of_param(f.ret_ptr_array)
             Some(t) =>
-                RV_RET_ARRAY = t
-                RV_RET_ARRAY_OK = 1
+                sm.rv.ret_array = t
+                sm.rv.has_ret_array = true
             None => pass
-    if RV_RET.kind != TypeKind.Void or RV_RET.returned == 1
-        rv_note_stmts(f.body, @RV_RET)
+    if sm.rv.ret.kind != TypeKind.Void or sm.rv.ret.returned == 1
+        rv_note_stmts(sm, f.body, @sm.rv.ret)
 
 # What a write's place evaluates on the way: its base and its index.
 fn rv_walk_target(sm: *Sema, stmt: *Stmt)
@@ -2324,7 +2283,7 @@ pub fn ref_value_check_stmt(sm: *Sema, stmt: *Stmt)
             if stmt.assign_target.len > 0
                 rv_forget_name(sm, stmt.assign_target)
         StmtKind.Return =>
-            rv_into(sm, stmt.return_value, @RV_RET)
+            rv_into(sm, stmt.return_value, @sm.rv.ret)
             rv_walk(sm, stmt.return_value)
         StmtKind.Expr =>
             ref_value_check_value(sm, stmt.expr)
@@ -2332,13 +2291,13 @@ pub fn ref_value_check_stmt(sm: *Sema, stmt: *Stmt)
             rv_walk(sm, stmt.if_cond as *Expr)
         StmtKind.While =>
             rv_walk(sm, stmt.while_cond)
-            RV_LOOPS = RV_LOOPS + 1
+            sm.rv.loops = sm.rv.loops + 1
         StmtKind.For =>
             rv_walk(sm, stmt.for_start)
             rv_walk(sm, stmt.for_end)
-            RV_LOOPS = RV_LOOPS + 1
+            sm.rv.loops = sm.rv.loops + 1
         StmtKind.Loop =>
-            RV_LOOPS = RV_LOOPS + 1
+            sm.rv.loops = sm.rv.loops + 1
         StmtKind.Asm =>
             # An asm block (§18.6) assigns its `out` / `inout` operands.
             var o: *AsmOperand = stmt.asm_block.operands
@@ -2384,7 +2343,7 @@ pub fn ref_value_check_value(sm: *Sema, e: *Expr)
 pub fn ref_value_after(sm: *Sema, stmt: *Stmt)
     let k: StmtKind = stmt.kind
     if k == StmtKind.While or k == StmtKind.For or k == StmtKind.Loop
-        RV_LOOPS = RV_LOOPS - 1
+        sm.rv.loops = sm.rv.loops - 1
     if k == StmtKind.VarDecl
         rv_note_decl(sm, stmt)
-    RV_DECL_ROOT = strview_empty()
+    sm.rv.decl.root = strview_empty()

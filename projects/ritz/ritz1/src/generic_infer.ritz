@@ -59,39 +59,33 @@ struct GiMethod
 # Locals of the fn being walked: params, then each let/var as it's declared.
 # Names are unique within a fn, so a flat table per fn is enough.
 # ----------------------------------------------------------------------------
-# One local of the fn being walked (one Vec<GiLocal>, not four
-# parallel `*T` arrays with a shared `_cap`).  Behind a raw pointer because a
-# module-level value of a Drop type is refused; leaked until compiler exit.
+# One local of the fn being walked.
 struct GiLocal
     name: StrView
     kind: TypeKind
     type_name: StrView
     pointee: TypeKind
 
-var g_gi: *Vec<GiLocal> = null
+# The walk's state: the fn it is in, and what it has refused.
+struct GiWalk
+    locals: Vec<GiLocal>
+    errors: i32
+    input: StrView   # the file compiled
+    file: StrView    # the file the fn being walked is written in
+    ret: StrView     # the walked fn's return type, a struct's name
 
-fn gi_list() -> *Vec<GiLocal>
-    if g_gi == null
-        g_gi = heap vec_new<GiLocal>()
-    g_gi
-
-var g_gi_errors: i32 = 0
-var g_gi_input: StrView  # the file compiled
-var g_gi_file: StrView   # the file the fn being walked is written in
-
-fn gi_add_local(name_sv: StrView, t: GiType)
+fn gi_add_local(gi: *GiWalk, name_sv: StrView, t: GiType)
     var l: GiLocal
     l.name = name_sv
     l.kind = t.kind
     l.type_name = t.name
     l.pointee = t.pointee
-    if not gi_list().push(l)
-        return
+    gi.locals.push(l)
 
-fn gi_find_local(name_sv: StrView) -> Option<i32>
-    var i: i32 = gi_list().len() as i32 - 1
+fn gi_find_local(gi: *GiWalk, name_sv: StrView) -> Option<i32>
+    var i: i32 = gi.locals.len() as i32 - 1
     while i >= 0
-        if gi_list().get(i as i64).name.eq(name_sv)
+        if gi.locals.get(i as i64).name.eq(name_sv)
             return Some(i)
         i = i - 1
     None
@@ -276,8 +270,8 @@ fn gi_find_method(m: *Module, recv: StrView, name_sv: StrView) -> Option<GiMetho
 # types a free call's.  A generic impl's params go back into its return
 # name (`Option$T` on `Vec$u8` is `Option$u8`); a template receiver inside
 # a generic fn (`Vec$T`) keeps its `$T`, which specialisation substitutes.
-fn gi_method_type(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
-    let recv: StrView = gi_receiver_of(mono, m, e.left)
+fn gi_method_type(gi: *GiWalk, mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
+    let recv: StrView = gi_receiver_of(gi, mono, m, e.left)
     if recv.ptr == null or recv.len <= 0
         return None
     let md: GiMethod = gi_find_method(m, recv, e.ident)?
@@ -307,11 +301,11 @@ fn gi_method_type(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
 # The struct whose method `left.f(..)` calls: the one `left` is or points at,
 # or for a static method `T.f(..)`, `T`: a plain struct, or the instance
 # gi_static_method named (`Sync$A`, in a generic body too).  Empty for none.
-fn gi_receiver_of(mono: *MonoCtx, m: *Module, left: *Expr) -> StrView
-    match gi_type_of(mono, m, left)
+fn gi_receiver_of(gi: *GiWalk, mono: *MonoCtx, m: *Module, left: *Expr) -> StrView
+    match gi_type_of(gi, mono, m, left)
         Some(t) => return gi_struct_of(t)
         None => pass
-    if left == null or left.kind != ExprKind.Ident or gi_find_local(left.ident).is_some()
+    if left == null or left.kind != ExprKind.Ident or gi_find_local(gi, left.ident).is_some()
         return strview_empty()
     if find_concrete_struct(m, left.ident) != null
         return left.ident
@@ -328,8 +322,8 @@ fn gi_struct_of(t: GiType) -> StrView
         return t.name
     strview_empty()
 
-fn gi_member_type(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
-    let base: GiType = gi_type_of(mono, m, e.left)?
+fn gi_member_type(gi: *GiWalk, mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
+    let base: GiType = gi_type_of(gi, mono, m, e.left)?
     let sn_sv: StrView = gi_struct_of(base)
     if sn_sv.ptr == null
         return None
@@ -404,8 +398,8 @@ fn gi_instance_field_type(mono: *MonoCtx, m: *Module, tps: *TypeParam, suffix: S
 
 # `b[i]`: a Vec's or Span's element, a `*T`'s T, or a `[N]E`'s or `*[N]E`'s E.
 # `b[lo..hi]` of a Vec or Span is one of the same (§7.8).
-fn gi_index_type(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
-    let base: GiType = gi_type_of(mono, m, e.left)?
+fn gi_index_type(gi: *GiWalk, mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
+    let base: GiType = gi_type_of(gi, mono, m, e.left)?
     if base.kind == TypeKind.Ptr and base.pointee != TypeKind.Struct and gi_is_prim(base.pointee)
         return Some(gi_new(base.pointee, strview_empty(), TypeKind.Void))
     # A 1-D `[N]E` local's element (`Span { ptr: @a[1], .. }`),
@@ -431,7 +425,7 @@ fn gi_index_type(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
 
 # The type of `e`, or None when this pass can't tell.  Literals take their
 # default type, as `let x = <literal>` gives them.
-fn gi_type_of(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
+fn gi_type_of(gi: *GiWalk, mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
     if e == null
         return None
     let k: ExprKind = e.kind
@@ -450,10 +444,10 @@ fn gi_type_of(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
         ExprKind.CstringLit =>
             return Some(gi_new(TypeKind.Ptr, strview_empty(), TypeKind.U8))
         ExprKind.Ident =>
-            let idx: i32 = gi_find_local(e.ident).unwrap_or(-1)
+            let idx: i32 = gi_find_local(gi, e.ident).unwrap_or(-1)
             if idx < 0
                 return gi_global_type(m, e.ident)
-            let l: GiLocal = gi_list().get(idx as i64)
+            let l: GiLocal = gi.locals.get(idx as i64)
             return Some(gi_new(l.kind, l.type_name, l.pointee))
         ExprKind.Cast =>
             if e.type_kind == TypeKind.Ptr
@@ -468,7 +462,7 @@ fn gi_type_of(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
         ExprKind.Unary =>
             if e.op == OpKind.Not
                 return Some(gi_new(TypeKind.Bool, strview_empty(), TypeKind.Void))
-            let inner: GiType = gi_type_of(mono, m, e.operand)?
+            let inner: GiType = gi_type_of(gi, mono, m, e.operand)?
             match e.op
                 OpKind.Neg | OpKind.BitNot =>
                     return Some(inner)
@@ -495,38 +489,38 @@ fn gi_type_of(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
                 return Some(gi_new(TypeKind.Bool, strview_empty(), TypeKind.Void))
             # The left's type, unless it's untyped or a literal and the
             # right (not a literal) has one.
-            let l: Option<GiType> = gi_type_of(mono, m, e.left)
+            let l: Option<GiType> = gi_type_of(gi, mono, m, e.left)
             if l.is_none() or gi_is_int_literal(e.left)
                 if not gi_is_int_literal(e.right)
-                    let r: Option<GiType> = gi_type_of(mono, m, e.right)
+                    let r: Option<GiType> = gi_type_of(gi, mono, m, e.right)
                     if r.is_some()
                         return r
             return l
         ExprKind.Call =>
             return gi_call_type(mono, m, e)
         ExprKind.Method =>
-            match gi_variant_type(m, e)
+            match gi_variant_type(gi, m, e)
                 Some(t) => return Some(t)
-                None => return gi_method_type(mono, m, e)
+                None => return gi_method_type(gi, mono, m, e)
         ExprKind.Member =>
-            match gi_variant_type(m, e)
+            match gi_variant_type(gi, m, e)
                 Some(t) => return Some(t)
-                None => return gi_member_type(mono, m, e)
+                None => return gi_member_type(gi, mono, m, e)
         ExprKind.Index =>
-            return gi_index_type(mono, m, e)
+            return gi_index_type(gi, mono, m, e)
         ExprKind.StructLit =>
             return gi_struct_lit_type(m, e)
         ExprKind.Match =>
-            return gi_match_type(mono, m, e)
+            return gi_match_type(gi, mono, m, e)
         _ => pass
     None
 
 # `E.V` or `E.V(..)`, a variant of the concrete enum `E`, is an `E`
 # (§10.2), as ritz0's typing pass types it.  None for anything else: a
 # local named like the enum is a value, not the enum.
-fn gi_variant_type(m: *Module, e: *Expr) -> Option<GiType>
+fn gi_variant_type(gi: *GiWalk, m: *Module, e: *Expr) -> Option<GiType>
     let left: *Expr = e.left
-    if left == null or left.kind != ExprKind.Ident or gi_find_local(left.ident).is_some()
+    if left == null or left.kind != ExprKind.Ident or gi_find_local(gi, left.ident).is_some()
         return None
     var en: *EnumDef = m.enums
     while en != null
@@ -572,8 +566,8 @@ fn gi_global_type(m: *Module, name_sv: StrView) -> Option<GiType>
 # literal arm gives way to a later arm's type, as it fits that slot, and is
 # i64 only when every arm is one.  Each arm's body is typed with the names
 # its pattern binds in scope.
-fn gi_match_type(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
-    let scrut: Option<GiType> = gi_type_of(mono, m, e.left)
+fn gi_match_type(gi: *GiWalk, mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
+    let scrut: Option<GiType> = gi_type_of(gi, mono, m, e.left)
     var literal_arm: bool = false
     var arm: *MatchArm = e.args as *MatchArm
     while arm != null
@@ -583,11 +577,11 @@ fn gi_match_type(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
             if gi_is_int_literal(arm.body)
                 literal_arm = true
             else
-                let mark: i64 = gi_list().len()
-                gi_bind_arm(mono, m, scrut, arm)
-                gi_note_block(mono, m, arm.body_stmts)
-                let t: Option<GiType> = gi_type_of(mono, m, arm.body)
-                gi_list().truncate(mark)
+                let mark: i64 = gi.locals.len()
+                gi_bind_arm(gi, mono, m, scrut, arm)
+                gi_note_block(gi, mono, m, arm.body_stmts)
+                let t: Option<GiType> = gi_type_of(gi, mono, m, arm.body)
+                gi.locals.truncate(mark)
                 return match t
                     Some(v) => if v.kind == TypeKind.Void then None else Some(v)
                     None => None
@@ -633,10 +627,10 @@ fn gi_arms_leave(arms: *MatchArm) -> bool
 # variant pattern is its payload field's type in the scrutinee's enum
 # instance, when the pattern binds every field.  Any other binding is
 # untyped, so it still hides an earlier local of its name.
-fn gi_bind_arm(mono: *MonoCtx, m: *Module, scrut: Option<GiType>, arm: *MatchArm)
+fn gi_bind_arm(gi: *GiWalk, mono: *MonoCtx, m: *Module, scrut: Option<GiType>, arm: *MatchArm)
     let untyped: GiType = gi_new(TypeKind.Void, strview_empty(), TypeKind.Void)
     if arm.pattern_kind == PatKind.Ident
-        gi_add_local(arm.pattern_name, untyped)
+        gi_add_local(gi, arm.pattern_name, untyped)
         return
     if arm.pattern_kind != PatKind.Variant
         return
@@ -646,12 +640,12 @@ fn gi_bind_arm(mono: *MonoCtx, m: *Module, scrut: Option<GiType>, arm: *MatchArm
             if b == null
                 return
             let typed: GiType = gi_arm_slot_type(mono, m, scrut, arm, slot, arm.pattern_bind_count)
-            gi_add_local(b.name, typed)
+            gi_add_local(gi, b.name, typed)
             b = b.next
         return
     if arm.pattern_inner_kind != PatKind.Ident
         return
-    gi_add_local(arm.pattern_inner_name, gi_arm_slot_type(mono, m, scrut, arm, 0, 1))
+    gi_add_local(gi, arm.pattern_inner_name, gi_arm_slot_type(mono, m, scrut, arm, 0, 1))
 
 # The type of binding `slot` of `binds` in `arm`'s pattern, or untyped.
 fn gi_arm_slot_type(
@@ -903,8 +897,8 @@ fn gi_bare_param_index(tps: *TypeParam, p: *Param) -> Option<i32>
         return type_param_index(tps, p.param_type_name)
     None
 
-fn gi_error(e: *Expr, tp: *TypeParam, fname: StrView)
-    diag_error_at(g_gi_file, e.span)
+fn gi_error(ctx: *ParseCtx, gi: *GiWalk, e: *Expr, tp: *TypeParam, fname: StrView)
+    diag_error_at(ctx, gi.file, e.span)
     eprints("can't infer `")
     eprints(tp.name)
     eprints("` for `")
@@ -914,7 +908,7 @@ fn gi_error(e: *Expr, tp: *TypeParam, fname: StrView)
     eprint_char('<')
     eprints(tp.name)
     eprints(">(...)`\n")
-    g_gi_errors = g_gi_errors + 1
+    gi.errors = gi.errors + 1
 
 # an array-literal call argument, `put([a, b])` or `heap
 # [a, b]` (`__heap_new([a, b])`), binds T to the `[N]E` ritz0's type checker
@@ -923,7 +917,7 @@ fn gi_error(e: *Expr, tp: *TypeParam, fname: StrView)
 # can't type either. a nested literal's
 # first element types by this same rule, so `[ [1, 2], [3, 4] ]` is
 # `[2][2]i64`, as ritz0's ArrayLit rule recurses.
-fn gi_array_lit_type(mono: *MonoCtx, m: *Module, arg: *Expr) -> Option<GiType>
+fn gi_array_lit_type(gi: *GiWalk, mono: *MonoCtx, m: *Module, arg: *Expr) -> Option<GiType>
     if arg == null or arg.kind != ExprKind.ArrayLit or arg.args == null
         return None
     var n: i32 = 0
@@ -931,15 +925,15 @@ fn gi_array_lit_type(mono: *MonoCtx, m: *Module, arg: *Expr) -> Option<GiType>
     while it != null
         n = n + 1
         it = it.next
-    let el: GiType = gi_value_type(mono, m, arg.args)?
+    let el: GiType = gi_value_type(gi, mono, m, arg.args)?
     gi_array_spell(n, el.kind, el.name, el.pointee)
 
 # An argument's type: its gi_type_of, else an array literal's.
-fn gi_value_type(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
-    let t: Option<GiType> = gi_type_of(mono, m, e)
+fn gi_value_type(gi: *GiWalk, mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
+    let t: Option<GiType> = gi_type_of(gi, mono, m, e)
     if t.is_some()
         return t
-    gi_array_lit_type(mono, m, e)
+    gi_array_lit_type(gi, mono, m, e)
 
 # The arguments the impl of the generic trait `trait` for the type `ty`
 # (mangled) gives, as a suffix (`$i64` of `impl Conv<i64> for S`); None
@@ -1008,11 +1002,11 @@ fn gi_bind_trait_args(mono: *MonoCtx, m: *Module, tps: *TypeParam, tb: *TraitBou
             bound_one = true
     Some(bound_one)
 
-fn gi_infer_call(mono: *MonoCtx, m: *Module, e: *Expr)
+fn gi_infer_call(gi: *GiWalk, mono: *MonoCtx, m: *Module, e: *Expr)
     if e.call_type_suffix.len > 0
         return
     let f: *FnDef = find_generic_function(m, e.func_name)
-    if f == null or gi_find_local(e.func_name).is_some()
+    if f == null or gi_find_local(gi, e.func_name).is_some()
         return
     let n: i32 = count_type_params(f.type_params)
     var b: GiBind = gi_bind_new(n)
@@ -1024,7 +1018,7 @@ fn gi_infer_call(mono: *MonoCtx, m: *Module, e: *Expr)
             if li >= 0
                 b.lit.set(li, true)
         else
-            match gi_value_type(mono, m, arg)
+            match gi_value_type(gi, mono, m, arg)
                 Some(t) => gi_unify_param(mono.pctx, m, f.type_params, p, t, @&b)
                 None => pass
         p = p.next
@@ -1036,47 +1030,47 @@ fn gi_infer_call(mono: *MonoCtx, m: *Module, e: *Expr)
     var failed: bool = false
     while tp != null
         if not b.settle(i) and not failed
-            gi_error(e, tp, e.func_name)
+            gi_error(mono.pctx, gi, e, tp, e.func_name)
             failed = true
         tp = tp.next
         i = i + 1
     if not failed
         e.call_type_suffix = b.instance_name("")
         # A failed trait bound on an inferred argument is at the call.
-        generic_use_note(mono.pctx, e.func_name, e.call_type_suffix, null, e.span, g_gi_file)
+        generic_use_note(mono.pctx, e.func_name, e.call_type_suffix, null, e.span, gi.file)
 
 # ----------------------------------------------------------------------------
 # The walk: statements in order, a let's value before its name is typed, a
 # call's arguments before the call.
 # ----------------------------------------------------------------------------
-fn gi_walk_stmts(mono: *MonoCtx, m: *Module, s: *Stmt)
+fn gi_walk_stmts(gi: *GiWalk, mono: *MonoCtx, m: *Module, s: *Stmt)
     var cur: *Stmt = s
     while cur != null
-        gi_walk_stmt(mono, m, cur)
+        gi_walk_stmt(gi, mono, m, cur)
         cur = cur.next
 
 # Each arm with the names its pattern binds over `scrut` (null for an if's
 # arms) in scope, and only there.
-fn gi_walk_arms(mono: *MonoCtx, m: *Module, scrut: *Expr, arms: *MatchArm)
-    let st: Option<GiType> = gi_type_of(mono, m, scrut)
+fn gi_walk_arms(gi: *GiWalk, mono: *MonoCtx, m: *Module, scrut: *Expr, arms: *MatchArm)
+    let st: Option<GiType> = gi_type_of(gi, mono, m, scrut)
     var arm: *MatchArm = arms
     while arm != null
-        let mark: i64 = gi_list().len()
-        gi_bind_arm(mono, m, st, arm)
-        gi_walk_stmts(mono, m, arm.body_stmts)
-        gi_walk_expr(mono, m, arm.body)
-        gi_list().truncate(mark)
+        let mark: i64 = gi.locals.len()
+        gi_bind_arm(gi, mono, m, st, arm)
+        gi_walk_stmts(gi, mono, m, arm.body_stmts)
+        gi_walk_expr(gi, mono, m, arm.body)
+        gi.locals.truncate(mark)
         arm = arm.next
 
 # The lets and vars a block declares at its top level, for its tail value.
-fn gi_note_block(mono: *MonoCtx, m: *Module, stmts: *Stmt)
+fn gi_note_block(gi: *GiWalk, mono: *MonoCtx, m: *Module, stmts: *Stmt)
     var cur: *Stmt = stmts
     while cur != null
         if cur.kind == StmtKind.VarDecl
-            gi_note_decl(mono, m, cur)
+            gi_note_decl(gi, mono, m, cur)
         cur = cur.next
 
-fn gi_note_decl(mono: *MonoCtx, m: *Module, s: *Stmt)
+fn gi_note_decl(gi: *GiWalk, mono: *MonoCtx, m: *Module, s: *Stmt)
     if s.var_declared_type != TypeKind.Void
         if s.var_type == TypeKind.Struct and s.var_type_name.ptr == null
             return
@@ -1088,18 +1082,18 @@ fn gi_note_decl(mono: *MonoCtx, m: *Module, s: *Stmt)
                 match gi_array_spell(s.var_array_size, s.var_array_elem_type, s.var_type_name, s.var_array_elem_pointee)
                     Some(a) => t = a
                     None => pass
-            gi_add_local(s.var_name, t)
+            gi_add_local(gi, s.var_name, t)
             return
         if gi_is_ptr_kind(s.var_type) and s.var_pointee_type == TypeKind.Array
-            gi_add_local(s.var_name, gi_ref_to_array(s.var_type, s.var_pointee_array_size,
+            gi_add_local(gi, s.var_name, gi_ref_to_array(s.var_type, s.var_pointee_array_size,
                                                      s.var_pointee_array_elem_type,
                                                      s.var_pointee_array_elem_name,
                                                      s.var_pointee_array_elem_pointee))
             return
-        gi_add_local(s.var_name, gi_new(s.var_type, s.var_type_name, s.var_pointee_type))
+        gi_add_local(gi, s.var_name, gi_new(s.var_type, s.var_type_name, s.var_pointee_type))
         return
-    match gi_type_of(mono, m, s.var_init)
-        Some(t) => gi_add_local(s.var_name, t)
+    match gi_type_of(gi, mono, m, s.var_init)
+        Some(t) => gi_add_local(gi, s.var_name, t)
         None => pass
 
 # ----------------------------------------------------------------------------
@@ -1113,7 +1107,6 @@ fn gi_note_decl(mono: *MonoCtx, m: *Module, s: *Stmt)
 # unbound (any of a unit variant's) is a located error.  Mirrors ritz0's
 # Monomorphizer._infer_variant_let.
 # ----------------------------------------------------------------------------
-var g_gi_ret: StrView   # the walked fn's return type, a struct's name
 
 # 1 when a fn of the module is named `name`: it is called, not constructed.
 fn gi_fn_named(m: *Module, name_sv: StrView) -> bool
@@ -1124,17 +1117,18 @@ fn gi_fn_named(m: *Module, name_sv: StrView) -> bool
         f = f.next
     false
 
-fn gi_variant_error(e: *Expr, tp: *TypeParam, name: StrView)
-    diag_error_at(g_gi_file, e.span)
+fn gi_variant_error(ctx: *ParseCtx, gi: *GiWalk, e: *Expr, tp: *TypeParam, name: StrView)
+    diag_error_at(ctx, gi.file, e.span)
     eprints("can't infer `")
     eprints(tp.name)
     eprints("` for `")
     eprints(name)
     eprints("`: give the binding a type\n")
-    g_gi_errors = g_gi_errors + 1
+    gi.errors = gi.errors + 1
 
 # A variant's payload field `f` against its argument `arg`: what it binds.
-fn gi_unify_field(mono: *MonoCtx, m: *Module, tps: *TypeParam, f: *StructField, arg: *Expr,
+fn gi_unify_field(gi: *GiWalk, mono: *MonoCtx, m: *Module, tps: *TypeParam, f: *StructField,
+                  arg: *Expr,
                   b: @&GiBind)
     if f.field_type_name.ptr == null or f.field_type_name.len <= 0
         return
@@ -1144,7 +1138,7 @@ fn gi_unify_field(mono: *MonoCtx, m: *Module, tps: *TypeParam, f: *StructField, 
             if li >= 0
                 b.lit.set(li, true)
         return
-    let t: GiType = match gi_type_of(mono, m, arg)
+    let t: GiType = match gi_type_of(gi, mono, m, arg)
         Some(x) => x
         None => return
     if f.field_type == TypeKind.Struct
@@ -1155,7 +1149,7 @@ fn gi_unify_field(mono: *MonoCtx, m: *Module, tps: *TypeParam, f: *StructField, 
             inner = gi_new(TypeKind.Struct, t.name, TypeKind.Void)
         gi_unify_named(mono.pctx, m, tps, f.field_type_name, inner, b)
 
-fn gi_type_variant_let(mono: *MonoCtx, m: *Module, s: *Stmt)
+fn gi_type_variant_let(gi: *GiWalk, mono: *MonoCtx, m: *Module, s: *Stmt)
     let init: *Expr = s.var_init
     if s.var_declared_type != TypeKind.Void or init == null
         return
@@ -1168,7 +1162,7 @@ fn gi_type_variant_let(mono: *MonoCtx, m: *Module, s: *Stmt)
         name = init.ident
     else
         return
-    if name.ptr == null or gi_find_local(name).is_some() or gi_fn_named(m, name)
+    if name.ptr == null or gi_find_local(gi, name).is_some() or gi_fn_named(m, name)
         return
     let at: VariantAt = match generic_enum_of_variant(mono.pctx, name)
         Some(v) => v
@@ -1180,8 +1174,8 @@ fn gi_type_variant_let(mono: *MonoCtx, m: *Module, s: *Stmt)
         return   # the builtin constructors'
     var tname: StrView = strview_empty()
     var refused: bool = false   # an error already fired
-    if g_gi_ret.len > en_sv.len and g_gi_ret.starts_with(en_sv) and g_gi_ret.get(en_sv.len) == '$'
-        tname = g_gi_ret
+    if gi.ret.len > en_sv.len and gi.ret.starts_with(en_sv) and gi.ret.get(en_sv.len) == '$'
+        tname = gi.ret
     else
         let tps: *TypeParam = generic_enum_params(mono.pctx, ei)
         let n: i32 = count_type_params(tps)
@@ -1191,7 +1185,7 @@ fn gi_type_variant_let(mono: *MonoCtx, m: *Module, s: *Stmt)
         var f: *StructField = enum_variant_fields(mono.pctx, ei, at.variant)
         var arg: *Expr = args
         while f != null and arg != null
-            gi_unify_field(mono, m, tps, f, arg, @&b)
+            gi_unify_field(gi, mono, m, tps, f, arg, @&b)
             f = f.next
             arg = arg.next
         # The name: the enum's, then "$" and each binding in param order.
@@ -1199,7 +1193,7 @@ fn gi_type_variant_let(mono: *MonoCtx, m: *Module, s: *Stmt)
         var i: i32 = 0
         while tp != null
             if not b.settle(i) and not refused
-                gi_variant_error(init, tp, name)
+                gi_variant_error(mono.pctx, gi, init, tp, name)
                 refused = true
             tp = tp.next
             i = i + 1
@@ -1211,50 +1205,50 @@ fn gi_type_variant_let(mono: *MonoCtx, m: *Module, s: *Stmt)
     s.var_type = TypeKind.Struct
     s.var_type_name = tname
 
-fn gi_walk_stmt(mono: *MonoCtx, m: *Module, s: *Stmt)
+fn gi_walk_stmt(gi: *GiWalk, mono: *MonoCtx, m: *Module, s: *Stmt)
     let k: StmtKind = s.kind
     match k
         StmtKind.VarDecl =>
             if s.var_declared_type != TypeKind.Void and s.var_type == TypeKind.Struct
                 gi_slot(mono.pctx, m, s.var_init, s.var_type_name)
-            gi_walk_expr(mono, m, s.var_init)
+            gi_walk_expr(gi, mono, m, s.var_init)
             if s.var_declared_type != TypeKind.Void and s.var_type == TypeKind.Struct
-                gi_static_method(mono, m, s.var_init, s.var_type_name)
-            gi_type_variant_let(mono, m, s)
-            gi_note_decl(mono, m, s)
+                gi_static_method(gi, mono, m, s.var_init, s.var_type_name)
+            gi_type_variant_let(gi, mono, m, s)
+            gi_note_decl(gi, mono, m, s)
         StmtKind.Expr =>
-            gi_walk_expr(mono, m, s.expr)
+            gi_walk_expr(gi, mono, m, s.expr)
         StmtKind.Assign | StmtKind.MemberAssign | StmtKind.LocalFieldAssign =>
-            gi_walk_expr(mono, m, s.assign_value)
+            gi_walk_expr(gi, mono, m, s.assign_value)
         StmtKind.MemberIndexAssign | StmtKind.IndexAssign | StmtKind.LocalFieldIndexAssign =>
-            gi_walk_expr(mono, m, s.while_cond)
-            gi_walk_expr(mono, m, s.assign_value)
+            gi_walk_expr(gi, mono, m, s.while_cond)
+            gi_walk_expr(gi, mono, m, s.assign_value)
         StmtKind.If =>
-            gi_walk_expr(mono, m, s.if_cond)
-            gi_walk_stmts(mono, m, s.if_then)
-            gi_walk_stmts(mono, m, s.if_else)
+            gi_walk_expr(gi, mono, m, s.if_cond)
+            gi_walk_stmts(gi, mono, m, s.if_then)
+            gi_walk_stmts(gi, mono, m, s.if_else)
         StmtKind.While =>
-            gi_walk_expr(mono, m, s.while_cond)
-            gi_walk_stmts(mono, m, s.while_body)
+            gi_walk_expr(gi, mono, m, s.while_cond)
+            gi_walk_stmts(gi, mono, m, s.while_body)
         StmtKind.For =>
-            gi_walk_expr(mono, m, s.for_start)
-            gi_walk_expr(mono, m, s.for_end)
-            gi_walk_stmts(mono, m, s.for_body)
+            gi_walk_expr(gi, mono, m, s.for_start)
+            gi_walk_expr(gi, mono, m, s.for_end)
+            gi_walk_stmts(gi, mono, m, s.for_body)
         StmtKind.Loop | StmtKind.Defer | StmtKind.Unsafe =>
-            gi_walk_stmts(mono, m, s.while_body)
+            gi_walk_stmts(gi, mono, m, s.while_body)
         StmtKind.Asm =>
             pass   # StmtKind.Asm holds no statement, expression or type.
         StmtKind.Return =>
-            gi_slot(mono.pctx, m, s.return_value, g_gi_ret)
-            gi_walk_expr(mono, m, s.return_value)
-            gi_static_method(mono, m, s.return_value, g_gi_ret)
+            gi_slot(mono.pctx, m, s.return_value, gi.ret)
+            gi_walk_expr(gi, mono, m, s.return_value)
+            gi_static_method(gi, mono, m, s.return_value, gi.ret)
         StmtKind.Assert =>
-            gi_walk_expr(mono, m, s.if_cond)
+            gi_walk_expr(gi, mono, m, s.if_cond)
         StmtKind.TupleDecl =>
-            gi_walk_expr(mono, m, s.var_init)
+            gi_walk_expr(gi, mono, m, s.var_init)
         StmtKind.Match =>
-            gi_walk_expr(mono, m, s.if_cond)
-            gi_walk_arms(mono, m, s.if_cond, s.if_then as *MatchArm)
+            gi_walk_expr(gi, mono, m, s.if_cond)
+            gi_walk_arms(gi, mono, m, s.if_cond, s.if_then as *MatchArm)
         _ => pass
 
 # ----------------------------------------------------------------------------
@@ -1354,8 +1348,8 @@ fn gi_slot_args(mono: *MonoCtx, m: *Module, params: *Param, args: *Expr, tps: *T
 # `f(args)`: a plain fn's params, or a generic's with its written args.  A
 # generic call whose args are inferred gives only its fully-known params
 # (LARB R51a): the rest come from the args.
-fn gi_slot_call(mono: *MonoCtx, m: *Module, e: *Expr)
-    if e.func_name.ptr == null or gi_find_local(e.func_name).is_some()
+fn gi_slot_call(gi: *GiWalk, mono: *MonoCtx, m: *Module, e: *Expr)
+    if e.func_name.ptr == null or gi_find_local(gi, e.func_name).is_some()
         return
     let f: *FnDef = find_fn_in_module(m, e.func_name)
     if f == null
@@ -1372,8 +1366,8 @@ fn gi_slot_call(mono: *MonoCtx, m: *Module, e: *Expr)
         None => pass
 
 # `recv.method(args)` on a plain impl: its params after `self`.
-fn gi_slot_method(mono: *MonoCtx, m: *Module, e: *Expr)
-    let rt: GiType = match gi_type_of(mono, m, e.left)
+fn gi_slot_method(gi: *GiWalk, mono: *MonoCtx, m: *Module, e: *Expr)
+    let rt: GiType = match gi_type_of(gi, mono, m, e.left)
         Some(x) => x
         None => return
     let rn_sv: StrView = gi_struct_of(rt)
@@ -1458,8 +1452,8 @@ fn gi_field_slots(mono: *MonoCtx, m: *Module, e: *Expr)
                 gi_slot(mono.pctx, m, fi.value, fname)
         fi = fi.next
 
-fn gi_struct_lit_error(e: *Expr, st: *StructDef, tp: *TypeParam)
-    diag_error_at(g_gi_file, e.span)
+fn gi_struct_lit_error(ctx: *ParseCtx, gi: *GiWalk, e: *Expr, st: *StructDef, tp: *TypeParam)
+    diag_error_at(ctx, gi.file, e.span)
     eprints("can't infer `")
     eprints(tp.name)
     eprints("` for `")
@@ -1474,11 +1468,11 @@ fn gi_struct_lit_error(e: *Expr, st: *StructDef, tp: *TypeParam)
             eprints(", ")
         p = p.next
     eprints("> { .. }`\n")
-    g_gi_errors = g_gi_errors + 1
+    gi.errors = gi.errors + 1
 
 # Rules 2 and 3: an args-less literal no slot named binds its params from
 # its (already walked) field values.
-fn gi_struct_lit_args(mono: *MonoCtx, m: *Module, e: *Expr, st: *StructDef)
+fn gi_struct_lit_args(gi: *GiWalk, mono: *MonoCtx, m: *Module, e: *Expr, st: *StructDef)
     let tps: *TypeParam = st.type_params
     let n: i32 = count_type_params(tps)
     var b: GiBind = gi_bind_new(n)
@@ -1486,7 +1480,7 @@ fn gi_struct_lit_args(mono: *MonoCtx, m: *Module, e: *Expr, st: *StructDef)
     while fi != null
         let f: *StructField = gi_field_named(st, fi.name)
         if f != null
-            gi_unify_field(mono, m, tps, f, fi.value, @&b)
+            gi_unify_field(gi, mono, m, tps, f, fi.value, @&b)
         fi = fi.next
     # The name: the struct's, then "$" and each binding in param order.
     var failed: bool = false
@@ -1494,7 +1488,7 @@ fn gi_struct_lit_args(mono: *MonoCtx, m: *Module, e: *Expr, st: *StructDef)
     var i: i32 = 0
     while tp != null
         if not b.settle(i) and not failed
-            gi_struct_lit_error(e, st, tp)
+            gi_struct_lit_error(mono.pctx, gi, e, st, tp)
             failed = true
         tp = tp.next
         i = i + 1
@@ -1516,11 +1510,11 @@ fn gi_struct_lit_args(mono: *MonoCtx, m: *Module, e: *Expr, st: *StructDef)
 # ----------------------------------------------------------------------------
 
 # The static method of a generic impl that `e`, a `Type.m(args)`, calls.
-fn gi_static_generic(m: *Module, e: *Expr) -> Option<GiMethod>
+fn gi_static_generic(gi: *GiWalk, m: *Module, e: *Expr) -> Option<GiMethod>
     let recv: *Expr = e.left
     if recv == null or recv.kind != ExprKind.Ident or recv.ident.ptr == null
         return None
-    if gi_find_local(recv.ident).is_some() or si_global(m, recv.ident) != null
+    if gi_find_local(gi, recv.ident).is_some() or si_global(m, recv.ident) != null
         return None
     var ib: *ImplBlock = m.impls
     while ib != null
@@ -1543,10 +1537,10 @@ fn gi_bound_instance(base: StrView, b: @GiBind) -> Option<StrView>
 
 # Name the instance static call `e` is on, from its args and `slot` (a
 # mangled struct name, or empty for none), when they bind it.
-fn gi_static_method(mono: *MonoCtx, m: *Module, e: *Expr, slot: StrView)
+fn gi_static_method(gi: *GiWalk, mono: *MonoCtx, m: *Module, e: *Expr, slot: StrView)
     if e == null or e.kind != ExprKind.Method
         return
-    let sm: GiMethod = match gi_static_generic(m, e)
+    let sm: GiMethod = match gi_static_generic(gi, m, e)
         Some(x) => x
         None => return
     let n: i32 = count_type_params(sm.impl_params)
@@ -1555,7 +1549,7 @@ fn gi_static_method(mono: *MonoCtx, m: *Module, e: *Expr, slot: StrView)
     var arg: *Expr = e.args
     while p != null and arg != null
         if not gi_is_int_literal(arg)
-            match gi_value_type(mono, m, arg)
+            match gi_value_type(gi, mono, m, arg)
                 Some(t) => gi_unify_param(mono.pctx, m, sm.impl_params, p, t, @&b)
                 None => pass
         p = p.next
@@ -1568,21 +1562,21 @@ fn gi_static_method(mono: *MonoCtx, m: *Module, e: *Expr, slot: StrView)
         Some(inst) => e.left.ident = inst
         None => pass
 
-fn gi_walk_list(mono: *MonoCtx, m: *Module, list: *Expr)
+fn gi_walk_list(gi: *GiWalk, mono: *MonoCtx, m: *Module, list: *Expr)
     var cur: *Expr = list
     while cur != null
-        gi_walk_expr(mono, m, cur)
+        gi_walk_expr(gi, mono, m, cur)
         cur = cur.next
 
-fn gi_walk_expr(mono: *MonoCtx, m: *Module, e: *Expr)
+fn gi_walk_expr(gi: *GiWalk, mono: *MonoCtx, m: *Module, e: *Expr)
     if e == null
         return
     let k: ExprKind = e.kind
     match k
         ExprKind.Call =>
-            gi_slot_call(mono, m, e)
-            gi_walk_list(mono, m, e.args)
-            gi_infer_call(mono, m, e)
+            gi_slot_call(gi, mono, m, e)
+            gi_walk_list(gi, mono, m, e.args)
+            gi_infer_call(gi, mono, m, e)
         ExprKind.StructLit =>
             # A slot has renamed it by now if one could; its fields are
             # its values' slots, then walked, then bind what's still args-less.
@@ -1591,40 +1585,40 @@ fn gi_walk_expr(mono: *MonoCtx, m: *Module, e: *Expr)
             # The field inits are a *FieldInit list recast to *Expr.
             var fi: *FieldInit = e.args as *FieldInit
             while fi != null
-                gi_walk_expr(mono, m, fi.value)
+                gi_walk_expr(gi, mono, m, fi.value)
                 fi = fi.next
             if st != null
-                gi_struct_lit_args(mono, m, e, st)
+                gi_struct_lit_args(gi, mono, m, e, st)
         ExprKind.Binary | ExprKind.Index | ExprKind.Range =>
-            gi_walk_expr(mono, m, e.left)
-            gi_walk_expr(mono, m, e.right)
+            gi_walk_expr(gi, mono, m, e.left)
+            gi_walk_expr(gi, mono, m, e.right)
         ExprKind.Unary =>
-            gi_walk_expr(mono, m, e.operand)
+            gi_walk_expr(gi, mono, m, e.operand)
         ExprKind.Member | ExprKind.Cast | ExprKind.Try | ExprKind.ArrayFill =>
-            gi_walk_expr(mono, m, e.left)
+            gi_walk_expr(gi, mono, m, e.left)
         ExprKind.Method =>
-            gi_walk_expr(mono, m, e.left)
-            gi_slot_method(mono, m, e)
-            gi_walk_list(mono, m, e.args)
-            gi_static_method(mono, m, e, strview_empty())
+            gi_walk_expr(gi, mono, m, e.left)
+            gi_slot_method(gi, mono, m, e)
+            gi_walk_list(gi, mono, m, e.args)
+            gi_static_method(gi, mono, m, e, strview_empty())
         ExprKind.ArrayLit =>
-            gi_walk_list(mono, m, e.args)
+            gi_walk_list(gi, mono, m, e.args)
         ExprKind.Match =>
-            gi_walk_expr(mono, m, e.left)
-            gi_walk_arms(mono, m, e.left, e.args as *MatchArm)
+            gi_walk_expr(gi, mono, m, e.left)
+            gi_walk_arms(gi, mono, m, e.left, e.args as *MatchArm)
         ExprKind.If =>
-            gi_walk_expr(mono, m, e.left)
-            gi_walk_arms(mono, m, null, e.args as *MatchArm)
+            gi_walk_expr(gi, mono, m, e.left)
+            gi_walk_arms(gi, mono, m, null, e.args as *MatchArm)
         _ => pass
 
-fn gi_walk_fn(mono: *MonoCtx, m: *Module, f: *FnDef, impl_name_sv: StrView)
-    gi_list().clear()
-    g_gi_ret = strview_empty()
+fn gi_walk_fn(gi: *GiWalk, mono: *MonoCtx, m: *Module, f: *FnDef, impl_name_sv: StrView)
+    gi.locals.clear()
+    gi.ret = strview_empty()
     if f.return_type == TypeKind.Struct and f.return_type_name.ptr != null
-        g_gi_ret = f.return_type_name
-    g_gi_file = g_gi_input
+        gi.ret = f.return_type_name
+    gi.file = gi.input
     if f.def_file.len > 0
-        g_gi_file = f.def_file
+        gi.file = f.def_file
     var p: *Param = f.params
     while p != null
         # Not typed, a param still shadows: gi_infer_call skips a call through it.
@@ -1645,30 +1639,30 @@ fn gi_walk_fn(mono: *MonoCtx, m: *Module, f: *FnDef, impl_name_sv: StrView)
                                 p.param_type_name, p.param_pointee_array_elem_pointee)
         else
             t = gi_new(p.param_type, p.param_type_name, p.param_pointee_type)
-        gi_add_local(p.name, t)
+        gi_add_local(gi, p.name, t)
         p = p.next
-    gi_slot_block(mono.pctx, m, f.body, g_gi_ret)   # the tail
-    gi_walk_stmts(mono, m, f.body)
+    gi_slot_block(mono.pctx, m, f.body, gi.ret)   # the tail
+    gi_walk_stmts(gi, mono, m, f.body)
     var tail: *Stmt = f.body
     while tail != null and tail.next != null
         tail = tail.next
     if tail != null and tail.kind == StmtKind.Expr
-        gi_static_method(mono, m, tail.expr, g_gi_ret)
+        gi_static_method(gi, mono, m, tail.expr, gi.ret)
 
 # Fill in the type args of every `f(args)` call to a generic `f`.  Returns
 # how many calls it refused (each already reported).
 pub fn infer_generic_calls(mono: *MonoCtx, m: *Module, input_path: StrView) -> i32
-    g_gi_input = input_path
-    g_gi_errors = 0
+    let gi: *GiWalk = compile_new<GiWalk>()
+    gi.input = input_path
     var f: *FnDef = m.functions
     while f != null
-        gi_walk_fn(mono, m, f, strview_empty())
+        gi_walk_fn(gi, mono, m, f, strview_empty())
         f = f.next
     var ib: *ImplBlock = m.impls
     while ib != null
         var method: *FnDef = ib.methods
         while method != null
-            gi_walk_fn(mono, m, method, ib.type_name)
+            gi_walk_fn(gi, mono, m, method, ib.type_name)
             method = method.next
         ib = ib.next
-    g_gi_errors
+    gi.errors

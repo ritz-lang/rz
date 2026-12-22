@@ -59,11 +59,7 @@ enum PlaceUse
     Store       # `s.f = v`, `s.f[i] = v`, `s.f.g = v`
     Compound    # `s.f op= v`
     AddrMut     # `@&s.f`, a `:&` argument
-    MutCall     # `s.f.m()` with a mutating `m` (g_df_call)
-
-var g_df_call: StrView     # the mutating method's name, under PlaceUse.MutCall
-var g_df_once: i32 = 0      # 1 while walking the place of `x op= v`
-var g_df_changed: i32 = 0   # the steps made, so a statement form knows to convert
+    MutCall     # `s.f.m()` with a mutating `m` (DerefWalk.mut_call)
 
 # ----------------------------------------------------------------------------
 # The steps: each call made here carries a DerefStep (ast.ritz), with the place
@@ -177,26 +173,14 @@ fn df_spell(x: *Expr, out:& String)
     else
         out.push('s')
 
-# Each place reported once: a match arm's value can be walked twice, and the
-# emitter's own refusal (df_no_field_once) says what Sema did not.
-# The places already reported, behind a pointer because a module-level value
-# of a Drop type is refused.
-var g_df_err_at: *Vec<i64> = null
-
-fn df_err_list() -> *Vec<i64>
-    if g_df_err_at == null
-        g_df_err_at = heap vec_new<i64>()
-    g_df_err_at
-
-# 1 the first time `line:col` is asked, recording it; 0 after.
-fn df_first_at(line: i32, col: i32) -> bool
+# Each place is reported once: a match arm's value can be walked twice.
+# True the first time `line:col` is asked of `seen`, which records it.
+fn df_first_at(seen: @&Vec<i64>, line: i32, col: i32) -> bool
     let key: i64 = ((line as i64) << 20) | (col as i64)
-    var i: i32 = 0
-    while i < (df_err_list().len() as i32)
-        if df_err_list().get(i as i64) == key
+    for i in 0..seen.len()
+        if seen.get(i) == key
             return false
-        i += 1
-    let _: bool = df_err_list().push(key)
+    seen.push(key)
     true
 
 # A located error (diag's `<file>:<line>:<col>: error: `), in
@@ -207,7 +191,7 @@ fn df_error(sm: *Sema, line: i32, col: i32, msg: StrView)
     eprints("\n")
 
 fn df_report(sm: *Sema, line: i32, col: i32, msg: StrView)
-    if df_first_at(line, col)
+    if df_first_at(@&sm.deref.reported, line, col)
         df_error(sm, line, col, msg)
 
 # Where the field (or method) name of the member `e` is.
@@ -376,17 +360,14 @@ pub fn df_no_lit_field(sm: *Sema, st: *StructDef, field: StrView, line: i32, col
 
 # The emitter's fallback (emitter_expr_access.ritz): `x.f` with no field `f`
 # on an `x` Sema could not type, so nothing above judged it.  The words, or
-# None when this place was reported already (the caller owns
-# and prints the String).  `m` is the module being emitted.
-var g_df_emit_sema: *Sema = null
-
-pub fn df_no_field_once(ctx: *ParseCtx, m: *Module, e: *Expr, st: *StructDef) -> Option<String>
-    if not df_first_at(df_line(e), df_col(e))
+# None when `seen` holds this place already.  `m` is the module being emitted.
+pub fn df_no_field_once(ctx: *ParseCtx, m: *Module, seen: @&Vec<i64>, e: *Expr,
+                        st: *StructDef) -> Option<String>
+    if not df_first_at(seen, df_line(e), df_col(e))
         return None
-    if g_df_emit_sema == null or g_df_emit_sema.module != m
-        g_df_emit_sema = compile_new<Sema>()
-        sema_init(ctx, g_df_emit_sema, m, "")
-    Some(df_no_field_text(g_df_emit_sema, e, st))
+    let sm: *Sema = compile_new<Sema>()
+    sema_init(ctx, sm, m, "")
+    Some(df_no_field_text(sm, e, st))
 
 fn df_neither(sm: *Sema, e: *Expr, st: *StructDef, t_sv: StrView)
     var m: String = string_new()
@@ -421,7 +402,7 @@ fn df_needs_mut(sm: *Sema, e: *Expr, st: *StructDef, ctx: PlaceUse, is_method: b
                 df_put_ellipsis(m)
             MutCall =>
                 m.push('.')
-                m.push_str(g_df_call)
+                m.push_str(sm.deref.mut_call)
                 m.push_str("()")
             Read | AddrMut => pass
     m.push_str("` needs `DerefMut`, and `")
@@ -463,9 +444,9 @@ fn df_step(sm: *Sema, x: *Expr, st: *StructDef, mutable: bool) -> *Expr
     step.fd = sema_method_fn(sm, st.name, meth)
     step.recv = recv
     call.deref_step = step
-    if g_df_once == 1
-        si_once_add(call)
-    g_df_changed += 1
+    if sm.deref.once
+        si_once_add(sm.mono.index_uses, call)
+    sm.deref.changed = true
     call
 
 fn df_mutable(ctx: PlaceUse) -> bool
@@ -601,13 +582,13 @@ fn df_method(sm: *Sema, e: *Expr)
                     if fd != null
                         through = 1
     let mutates: bool = df_fn_mutates(fd)
-    let saved: StrView = g_df_call
+    let saved: StrView = sm.deref.mut_call
     if mutates
-        g_df_call = e.ident
+        sm.deref.mut_call = e.ident
         df_walk(sm, x, PlaceUse.MutCall)
     else
         df_walk(sm, x, PlaceUse.Read)
-    g_df_call = saved
+    sm.deref.mut_call = saved
     if through == 1
         let xst: *StructDef = df_struct_of(sm, e.left)
         if xst != null
@@ -721,19 +702,19 @@ fn df_index_node(base: *Expr, key: *Expr) -> *Expr
 # The target `t` of a store statement, walked as one: when anything in it went
 # through the trait, the statement becomes `t = v` (StmtKind.Assign with an
 # expression target), and a compound one's read shares `t`.
-fn df_store(sm: *Sema, stmt: *Stmt, t: *Expr, compound: i32)
-    g_df_changed = 0
-    g_df_once = compound
-    if compound == 1
+fn df_store(sm: *Sema, stmt: *Stmt, t: *Expr, compound: bool)
+    sm.deref.changed = false
+    sm.deref.once = compound
+    if compound
         df_walk(sm, t, PlaceUse.Compound)
     else
         df_walk(sm, t, PlaceUse.Store)
-    g_df_once = 0
-    if g_df_changed > 0
+    sm.deref.once = false
+    if sm.deref.changed
         stmt.kind = StmtKind.Assign
         stmt.if_cond = t
         stmt.assign_target = strview_empty()
-        if compound == 1
+        if compound
             stmt.assign_value.left = t
     df_walk(sm, stmt.assign_value, PlaceUse.Read)
 
@@ -755,30 +736,30 @@ pub fn deref_field_stmt(sm: *Sema, stmt: *Stmt)
                 df_walk(sm, v, PlaceUse.Read)
                 return
             let t: *Expr = stmt.if_cond
-            var compound: i32 = 0
+            var compound: bool = false
             if df_is_compound(v) and v.left == t
-                compound = 1
-            g_df_once = compound
-            if compound == 1
+                compound = true
+            sm.deref.once = compound
+            if compound
                 df_walk(sm, t, PlaceUse.Compound)
             else
                 df_walk(sm, t, PlaceUse.Store)
-            g_df_once = 0
+            sm.deref.once = false
             df_walk(sm, v, PlaceUse.Read)
         StmtKind.LocalFieldAssign =>
             var t: *Expr = null
-            var compound: i32 = 0
+            var compound: bool = false
             if df_is_compound(v) and v.left.kind == ExprKind.Member and v.left.ident.ptr == stmt.assign_target.ptr and v.left.left != null and v.left.left.kind == ExprKind.Ident and v.left.left.ident.ptr == stmt.var_name.ptr
-                compound = 1
+                compound = true
                 t = v.left
             else
                 t = df_member_node(df_ident(stmt.var_name, stmt.span.line, stmt.span.col), stmt.assign_target, stmt)
             df_store(sm, stmt, t, compound)
         StmtKind.LocalFieldIndexAssign =>
             var t: *Expr = null
-            var compound: i32 = 0
+            var compound: bool = false
             if df_is_compound(v) and v.left.kind == ExprKind.Index and v.left.right == stmt.while_cond
-                compound = 1
+                compound = true
                 t = v.left
             else
                 let fm: *Expr = df_member_node(df_ident(stmt.var_name, stmt.span.line, stmt.span.col), stmt.assign_target, stmt)
@@ -790,13 +771,13 @@ pub fn deref_field_stmt(sm: *Sema, stmt: *Stmt)
             # The compound forms read `(*p).f`: the target is built afresh, and
             # the read takes it when the statement converts.
             var t: *Expr = df_member_node(stmt.if_cond, stmt.assign_target, stmt)
-            var compound: i32 = 0
+            var compound: bool = false
             if k == StmtKind.MemberIndexAssign
                 t = df_index_node(t, stmt.while_cond)
                 if df_is_compound(v) and v.left.kind == ExprKind.Index and v.left.right == stmt.while_cond
-                    compound = 1
+                    compound = true
             else if df_is_compound(v) and v.left.kind == ExprKind.Member and v.left.left != null and v.left.left.kind == ExprKind.Unary and v.left.left.operand == stmt.if_cond
-                compound = 1
+                compound = true
             df_store(sm, stmt, t, compound)
         StmtKind.IndexAssign =>
             df_walk(sm, stmt.while_cond, PlaceUse.Read)

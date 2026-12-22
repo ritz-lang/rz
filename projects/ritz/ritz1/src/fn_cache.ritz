@@ -590,11 +590,6 @@ fn mkdir_parents(path: StrView)
 # In-memory sig representation
 # ============================================================================
 
-# One recorded import path and its FNV1a-64.
-struct SigDep
-    path: String
-    hash: u64
-
 # One sig file's contents; it owns its text, which drops with it.
 struct SigData
     source_hash:   u64
@@ -627,15 +622,15 @@ impl SigData
     fn add_dep(self: @&SigData, path_sv: StrView, h: u64)
         self.deps.push(SigDep { path: string_from(path_sv), hash: h })
 
-    # Append a missed candidate, copying `path_sv`, unless it is already
-    # listed (one import probes the same candidates from every importer).
-    # True when the path is listed afterwards, false if out of memory.
-    fn add_miss(self: @&SigData, path_sv: StrView) -> bool
-        let h: u64 = fnv1a_bytes(path_sv)
-        for i in 0..self.misses.len()
-            if self.misses[i].hash == h and self.misses[i].path.eq(path_sv)
-                return true
-        self.misses.push(SigDep { path: string_from(path_sv), hash: h })
+# Append a missed candidate to `misses`, copying `path_sv`, unless it is
+# already listed (one import probes the same candidates from every importer).
+# True when the path is listed afterwards, false if out of memory.
+fn add_miss(misses: @&Vec<SigDep>, path_sv: StrView) -> bool
+    let h: u64 = fnv1a_bytes(path_sv)
+    for i in 0..misses.len()
+        if misses[i].hash == h and misses[i].path.eq(path_sv)
+            return true
+    misses.push(SigDep { path: string_from(path_sv), hash: h })
 
 
 # ============================================================================
@@ -656,24 +651,11 @@ impl SigData
 # It also calls `dep_record_miss()` for every candidate it probes and misses
 # before a hit.
 
-# Allocated once, on the compile's Arena (a global can't hold a Drop type);
-# dep_record_reset empties it.
-var g_dep_record: *SigData
-# 1 once a miss could not be recorded: the record is then incomplete, and
-# the outgoing sig carries no `import_misses`, so it is never reused.
-var g_miss_lost: i32
-
-# The record, created empty on first use.
-fn dep_record() -> *SigData
-    if g_dep_record == null
-        g_dep_record = compile_new<SigData>()
-    g_dep_record
-
-pub fn dep_record_reset()
-    if g_dep_record != null
-        g_dep_record.deps.clear()
-        g_dep_record.misses.clear()
-    g_miss_lost = 0
+# Empty the record: the driver parses everything again.
+pub fn dep_record_reset(memo: @&PathMemo)
+    memo.record.deps.clear()
+    memo.record.misses.clear()
+    memo.record.miss_lost = false
 
 # Record that import resolution probed `path` and found nothing there.  A
 # relative path is made absolute against the current directory, which is
@@ -684,31 +666,30 @@ pub fn dep_record_miss(memo: @&PathMemo, path: StrView)
         match canonical_path_in(memo, ".")
             Some(cwd) => abs.push_str(cwd)
             None =>
-                g_miss_lost = 1
+                memo.record.miss_lost = true
                 return
         abs.push('/')
     abs.push_str(path)
-    if not dep_record().add_miss(abs.as_view())
-        g_miss_lost = 1
+    if not add_miss(@&memo.record.misses, abs.as_view())
+        memo.record.miss_lost = true
 
 pub fn dep_record_note(memo: @&PathMemo, path: StrView, data: StrView)
     match canonical_path_in(memo, path)
-        Some(canon) => dep_record().add_dep(canon, fnv1a_bytes(data))
+        Some(canon) =>
+            let read: SigDep = SigDep { path: string_from(canon), hash: fnv1a_bytes(data) }
+            memo.record.deps.push(read)
         None =>
             # Unresolvable: record it under a path that can never be read
             # back, so the next fast-path check fails closed.
-            dep_record().add_dep("", 0)
+            memo.record.deps.push(SigDep { path: string_new(), hash: 0 })
 
 # Move the recorded dependencies into `sd` and mark it as carrying them
 # (a compile with no imports legitimately records none).
-pub fn sig_take_deps(sd: @&SigData)
+pub fn sig_take_deps(memo: @&PathMemo, sd: @&SigData)
     sd.has_deps = true
-    sd.has_misses = true
-    if g_miss_lost == 1
-        sd.has_misses = false
-    let record: *SigData = dep_record()
-    sd.misses = record.misses.take()
-    sd.deps = record.deps.take()
+    sd.has_misses = not memo.record.miss_lost
+    sd.misses = memo.record.misses.take()
+    sd.deps = memo.record.deps.take()
 
 
 # ============================================================================
@@ -838,7 +819,7 @@ fn sig_parse_misses(sd: @&SigData, arr: @Json)
                     Some(s) =>
                         if s.len <= 0
                             return
-                        if not sd.add_miss(s)
+                        if not add_miss(@&sd.misses, s)
                             return
                     None => return
             None => return

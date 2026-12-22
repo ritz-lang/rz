@@ -36,6 +36,7 @@ import out_of_memory { out_of_memory_report_for, out_of_memory_exit }
 import tokens_gen
 import lexer
 import ast
+import check_state { SemaProbe }
 import ast_helpers
 import parser_gen
 import monomorph
@@ -44,7 +45,6 @@ import interp       # interp_parse_expr, MonoCtx.interp_parse
 import impl_placement   # refuse_misplaced_impls (LARB R65)
 import impl_methods     # refuse_duplicate_methods
 import generic_infer   # infer_generic_calls
-import struct_index   # struct_index_errors
 import struct_variants   # same-named struct conflicts
 import type_twins     # types follow the fn rule
 import binder_check   # binder_check_module
@@ -254,7 +254,7 @@ fn add_enum_from_fns(ctx: *ParseCtx, m: *Module, path: StrView) -> bool
         err2("Parse error in the generated from() of: ", path)
         return false
     # The AST slices the text: it lives as long as the compile.
-    keep_source_alive(text)
+    keep_source_alive(ctx, text)
     # Not in the source: identical enums in two files each generate one
     # (fns_conflict).
     var gf: *FnDef = gm.functions
@@ -334,7 +334,7 @@ fn add_variant_fns(ctx: *ParseCtx, m: *Module, mono: *MonoCtx) -> bool
         if gm == null
             return err2("Parse error in the generated constructor: ", req.name)
         # The AST slices the text: it lives as long as the compile.
-        keep_source_alive(text)
+        keep_source_alive(ctx, text)
         let f: *FnDef = gm.functions
         f.params = variant_fn_params(@p, f.params, req.variant.fields)
         f.from_generated = true
@@ -346,18 +346,6 @@ fn add_variant_fns(ctx: *ParseCtx, m: *Module, mono: *MonoCtx) -> bool
 # The program entry ABI (main_abi.ritz)
 # =============================================================================
 
-# 1 under --test-table: the runner supplies `main` and the file's own is
-# dropped, so lower_main leaves it alone (ritz0's _lower_main skips test mode).
-var g_test_table: i32 = 0
-
-# 1 under --fuzz-table: the fuzz driver supplies `main`, as a test runner
-# does.
-var g_fuzz_table: i32 = 0
-
-# 1 under --bench-table: the bench driver supplies `main`, as a test runner
-# does.
-var g_bench_table: i32 = 0
-
 # Check this file's `main`; if it needs the entry adapter, rename it
 # `__ritz_main` and parse the adapter (plus the span runtime for a Span main)
 # into `m`, as if written in the source.  Runs on the input file's module
@@ -367,7 +355,7 @@ var g_bench_table: i32 = 0
 # left to async_lower, which gives it its own synchronous wrapper.  False on
 # an error (already reported); the module is unchanged then.
 fn lower_main(ctx: *ParseCtx, m: *Module, path: StrView) -> bool
-    if g_test_table == 1 or g_fuzz_table == 1 or g_bench_table == 1
+    if ctx.is_harness
         return true
     let f: *FnDef = main_abi_find(m)
     if f == null or f.is_async
@@ -389,7 +377,7 @@ fn lower_main(ctx: *ParseCtx, m: *Module, path: StrView) -> bool
         return false
     # The AST slices the text: it lives as long as the compile, not until
     # `text`'s Drop at return.
-    keep_source_alive(text)
+    keep_source_alive(ctx, text)
     main_abi_rename(f)
     merge_module_into(m, gm)
     true
@@ -398,41 +386,20 @@ fn lower_main(ctx: *ParseCtx, m: *Module, path: StrView) -> bool
 # Import Resolution - Inline imported code into the module
 # =============================================================================
 
-# Track processed import paths.  A Vec has a Drop impl, and a
-# module-level value of a Drop type is refused: it would never be dropped.
-# So the Vec lives behind a raw pointer, made once and kept until the
-# compiler exits, like the source buffers below.
-var g_processed: *Vec<String> = null
-
-fn processed_vec() -> *Vec<String>
-    if g_processed == null
-        g_processed = heap vec_new<String>()
-    g_processed
-
-# The texts the AST slices: every lexed source, interface text and generated
-# fn, held until the compiler exits (the OS reclaims them).  Behind a pointer
-# for the reason g_processed is.
-var g_kept_sources: *Vec<String> = null
-
 # Keep `text` for the rest of the compile: AST nodes point into its bytes.
-fn keep_source_alive(text:= String)
-    if g_kept_sources == null
-        g_kept_sources = heap vec_new<String>()
-    g_kept_sources.push(text)
+fn keep_source_alive(ctx: *ParseCtx, text:= String)
+    ctx.kept_sources.push(text)
 
-fn was_import_processed(path: @String) -> bool
-    let g: *Vec<String> = processed_vec()
-    let n: i64 = g.len()
-    for i in 0..n
-        let entry_ptr: *String = g.get_ptr(i)
-        if entry_ptr.eq_string(path)
+fn was_import_processed(memo: @PathMemo, path: @String) -> bool
+    for i in 0..memo.merged.len()
+        if memo.merged[i].eq_string(path)
             return true
     false
 
-fn mark_import_processed(path: String)
-    processed_vec().push(path)
+fn mark_import_processed(memo: @&PathMemo, path: String)
+    memo.merged.push(path)
 
-# The g_processed key of the file at `path`: its canonical
+# The PathMemo.merged key of the file at `path`: its canonical
 # path, as ritz0's processed_files holds Path.resolve()d ones, so a module
 # reached by two spellings (a relative import and the RITZ_PATH symlink farm,
 # or an import cycle back to the main file) is merged once.  The raw path if
@@ -538,20 +505,6 @@ fn import_is_ritzlib(imp: *ImportPath) -> bool
     seg_view.len = imp.segment.len
     seg_view.eq("ritzlib")
 
-# The `--dep <name>=<dir>` entries, `:`-joined, in order: one
-# per (namespace, source root), as build.py's ritz1_compile_cmd passes them.
-# They carry what ritz0 gets from --deps and ritz1 can't read without a TOML
-# parser: a namespace's declared `sources`.  zeus declares
-# `sources = ["lib", "examples"]`; RITZ_PATH's <entry>/<ns>/{lib,src} probe
-# never looked in examples/, so `import zeus.echo_handler` failed under ritz1.
-var g_deps: StrView
-
-# The `--source-root <dir>` entries, `:`-joined, in order: the package's own
-# source roots, as ritz0 gets them from --sources and --project-root.  They
-# let test/support/x.ritz import `a.b` from src/a/b.ritz, which no ancestor
-# of test/support holds.
-var g_source_roots: StrView
-
 # `import <name>.<rest>` against each `--dep <name>=<dir>`, in order:
 # `<dir>/<rest>.ritz`, as ritz0's DependencyMapping.resolve_import probes
 # `<path>/<source>/<rest>`.  The first file that opens wins; every miss
@@ -561,7 +514,7 @@ var g_source_roots: StrView
 # those are what resolved every namespace before, and a dep that lacks
 # the module must not break a build that resolved it there.
 fn try_open_dep_import(memo: @&PathMemo, imp: *ImportPath) -> String
-    let deps: StrView = g_deps
+    let deps: StrView = memo.dep_dirs
     if imp == null or deps.len == 0
         return string_new()
     if imp.next == null
@@ -584,7 +537,7 @@ fn try_open_dep_import(memo: @&PathMemo, imp: *ImportPath) -> String
 # The first file that opens wins, named as a source-dir hit is; every miss
 # before it is recorded.  An empty String when none opens.
 fn try_open_source_root_import(memo: @&PathMemo, imp: *ImportPath) -> String
-    let roots: StrView = g_source_roots
+    let roots: StrView = memo.source_roots
     var rs: i64 = 0
     var ri: i64 = 0
     while ri <= roots.len
@@ -906,7 +859,7 @@ fn check_const_conflicts(m: *Module, other: *Module, path: StrView,
 # -O2's inline threshold, and the out-of-line call cost +6.9% Ir compiling
 # emitter_stmt.ritz.
 [[inline]]
-fn fns_conflict(a: *FnDef, b: *FnDef) -> bool
+fn fns_conflict(ctx: *ParseCtx, a: *FnDef, b: *FnDef) -> bool
     if a.def_file.len == 0 or b.def_file.len == 0
         return false
     if a.body == null or b.body == null
@@ -917,14 +870,14 @@ fn fns_conflict(a: *FnDef, b: *FnDef) -> bool
         return false
     # Only two ungated fns can share a name: a gated variant in the module
     # is gated to the target compiled for, so it conflicts with any other.
-    if not a.target_gated and not b.target_gated and fns_coexist(a, b)
+    if not a.target_gated and not b.target_gated and fns_coexist(ctx, a, b)
         return false
     true
 
 # True if two ungated fns of one name, from two files, may both exist: a private
 # fn is in its own file's namespace only, so it clashes
 # only with a `pub` fn its file imports (directly, or by `pub import`).
-fn fns_coexist(a: *FnDef, b: *FnDef) -> bool
+fn fns_coexist(ctx: *ParseCtx, a: *FnDef, b: *FnDef) -> bool
     if a.def_file.eq(b.def_file)
         return false
     if a.is_pub and b.is_pub
@@ -937,7 +890,7 @@ fn fns_coexist(a: *FnDef, b: *FnDef) -> bool
         private = b
         public = a
     var key: String = import_key(private.def_file)
-    let sees: bool = vis_sees(key.as_view(), public)
+    let sees: bool = vis_sees(ctx, key.as_view(), public)
     not sees
 
 # Of the ungated fns of one name fns_coexist let through, keep the one the
@@ -1040,20 +993,20 @@ fn keep_one_global(m: *Module)
         g = nxt
 
 # At the later definition: struct_variants' report_fn_conflict_at.
-fn report_fn_conflict(earlier: *FnDef, later: *FnDef)
-    report_fn_conflict_at(later.name, earlier.def_file, earlier.line,
+fn report_fn_conflict(ctx: *ParseCtx, earlier: *FnDef, later: *FnDef)
+    report_fn_conflict_at(ctx, later.name, earlier.def_file, earlier.line,
                           later.def_file, later.line, later.col)
 
 # Two definitions of one name inside a single freshly parsed file `m` (its
 # generated `E__from` fns included).  True if there was one, else false.
-fn check_fn_dups_in_file(m: *Module) -> bool
+fn check_fn_dups_in_file(ctx: *ParseCtx, m: *Module) -> bool
     var bad: i32 = 0
     var f: *FnDef = m.functions
     while f != null
         var g: *FnDef = f.next
         while g != null
-            if fns_conflict(f, g)
-                report_fn_conflict(f, g)
+            if fns_conflict(ctx, f, g)
+                report_fn_conflict(ctx, f, g)
                 bad = 1
                 break
             g = g.next
@@ -1066,17 +1019,17 @@ fn check_fn_dups_in_file(m: *Module) -> bool
 # imported merged in) that `m` already defines.  `m` holds m_path's own fns
 # and those of its earlier imports; m_path's own come after `other`'s.
 # True if there was a conflict, else false.
-fn check_fn_conflicts(m: *Module, other: *Module, m_path: StrView) -> bool
+fn check_fn_conflicts(ctx: *ParseCtx, m: *Module, other: *Module, m_path: StrView) -> bool
     var bad: i32 = 0
     var c: *FnDef = other.functions
     while c != null
         var e: *FnDef = m.functions
         while e != null
-            if fns_conflict(e, c)
+            if fns_conflict(ctx, e, c)
                 if e.def_file.eq(m_path)
-                    report_fn_conflict(c, e)
+                    report_fn_conflict(ctx, c, e)
                 else
-                    report_fn_conflict(e, c)
+                    report_fn_conflict(ctx, e, c)
                 bad = 1
                 break
             e = e.next
@@ -1400,7 +1353,7 @@ fn strip_to_interface(ctx: *ParseCtx, m: *Module)
 # `m_path` is m's own file (check_fn_conflicts' ordering).
 fn resolve_imports(ctx: *ParseCtx, m: *Module, m_path: StrView, source_dir: StrView, ritz_path: StrView) -> bool
     var m_key: String = import_key_in(@&ctx.paths, m_path)
-    let vm: *VisMod = vis_module(m_key.as_view())
+    let vm: *VisMod = vis_module(ctx, m_key.as_view())
     var imp: *ImportDecl = m.imports
     while imp != null
         # Find the import file.
@@ -1410,18 +1363,18 @@ fn resolve_imports(ctx: *ParseCtx, m: *Module, m_path: StrView, source_dir: StrV
         if path.is_empty()
             var msg: String = string_from("Cannot find module: ")
             append_import_display(@msg, imp.path)
-            diag_error_at(m_path, diag_span(imp.line, imp.col))
+            diag_error_at(ctx, m_path, diag_span(imp.line, imp.col))
             eprintln_string(@msg)
             return false
 
         # Cycle detection.
         var key: String = import_key_in(@&ctx.paths, path.as_view())
-        vis_edge(vm, key.as_view(), imp)
-        let import_vm: *VisMod = vis_module(key.as_view())
-        if was_import_processed(@key)
+        vis_edge(ctx, vm, key.as_view(), imp)
+        let import_vm: *VisMod = vis_module(ctx, key.as_view())
+        if was_import_processed(@ctx.paths, @key)
             imp = imp.next
             continue
-        mark_import_processed(key)
+        mark_import_processed(@&ctx.paths, key)
 
         let decl_mark: i32 = type_decl_log_count(ctx)
         let trait_mark: i32 = trait_declared_count(ctx)
@@ -1430,10 +1383,10 @@ fn resolve_imports(ctx: *ParseCtx, m: *Module, m_path: StrView, source_dir: StrV
         if import_module == null
             return false
         strip_to_interface(ctx, import_module)
-        vis_names(import_vm, import_module)   # before its imports merge in
+        vis_names(ctx, import_vm, import_module)   # before its imports merge in
         vis_type_names(ctx, import_vm, decl_mark)   # its enums and aliases
         vis_r54_names(ctx, import_vm, trait_mark, gated_mark)   # R54's extra names
-        if check_fn_dups_in_file(import_module)
+        if check_fn_dups_in_file(ctx, import_module)
             return false
 
         # Child imports: ALWAYS use the resolved file's directory as the
@@ -1454,7 +1407,7 @@ fn resolve_imports(ctx: *ParseCtx, m: *Module, m_path: StrView, source_dir: StrV
 
         if check_const_conflicts(m, import_module, path.as_view(), m_path)
             return false
-        if check_fn_conflicts(m, import_module, m_path)
+        if check_fn_conflicts(ctx, m, import_module, m_path)
             return false
         merge_module_into(m, import_module)
 
@@ -1509,10 +1462,10 @@ struct CliArgs
     # noredzone, as ritz0's --no-red-zone does.
     no_red_zone: i32
     # Every `--dep <name>=<dir>`, in order, `:`-joined; empty
-    # when there is none.  See g_deps.
+    # when there is none.  See PathMemo.dep_dirs.
     deps: StrView
     # Every `--source-root <dir>`, in order, `:`-joined; empty
-    # when there is none.  See g_source_roots.
+    # when there is none.  See PathMemo.source_roots.
     source_roots: StrView
 
 # Append `entry` to the `:`-joined list `*list`.  The old buffer is leaked,
@@ -1747,14 +1700,14 @@ fn parse_program(ctx: *ParseCtx, tokens: [Token], input_path: StrView, source_di
     let decl_mark: i32 = type_decl_log_count(ctx)
     let alias_mark: i32 = alias_use_count(ctx)
     let m: *Module = parse_tokens(ctx, tokens)
-    vis_alias_uses_set(alias_mark, alias_use_count(ctx))
+    vis_alias_uses_set(ctx, alias_mark, alias_use_count(ctx))
     if m == null
         return null
     if not add_enum_from_fns(ctx, m, input_path)
         return null
     if not lower_main(ctx, m, input_path)
         return null
-    if check_fn_dups_in_file(m)
+    if check_fn_dups_in_file(ctx, m)
         return null
 
     # mark every FnDef parsed from THIS file as is_local = true
@@ -1790,11 +1743,11 @@ fn parse_program(ctx: *ParseCtx, tokens: [Token], input_path: StrView, source_di
     # resolve() adds the main file to processed_files first): its fns would
     # conflict with themselves.
     var main_key: String = import_key_in(@&ctx.paths, input_path)
-    let main_vm: *VisMod = vis_module(main_key.as_view())
+    let main_vm: *VisMod = vis_module(ctx, main_key.as_view())
     vis_edges_reset(main_vm)   # a second pass lists its imports afresh
-    vis_names(main_vm, m)   # before its imports merge in
+    vis_names(ctx, main_vm, m)   # before its imports merge in
     vis_type_names(ctx, main_vm, decl_mark)   # its enums and aliases
-    mark_import_processed(import_key_in(@&ctx.paths, input_path))
+    mark_import_processed(@&ctx.paths, main_key)
     if not resolve_imports(ctx, m, input_path, source_dir, ritz_path)
         eprintln("Error: Import resolution failed")
         return null
@@ -1806,15 +1759,15 @@ fn parse_program(ctx: *ParseCtx, tokens: [Token], input_path: StrView, source_di
     if type_twins_settle(ctx, m, input_path)
         return null
     # every struct of the closure is noted now, gated out or not.
-    if struct_variants_check()
+    if struct_variants_check(ctx)
         return null
     # two fns gated out for one other target.
-    if fn_variants_check()
+    if fn_variants_check(ctx)
         return null
-    vis_compute(main_vm)
+    vis_compute(ctx, main_vm)
     # LARB R54: each name of a selective import is one its
     # module defines, before any later pass reads the merged module.
-    if vis_selective_check(main_vm, input_path) > 0
+    if vis_selective_check(ctx, main_vm, input_path) > 0
         return null
 
     m
@@ -1834,22 +1787,15 @@ pub fn main(argv: Span<StrView>) -> i32
     set_target_arch(ctx, args.target_arch)
     # Cached IR depends on the compiler, the target OS, the target arch and
     # the import roots (see cache_fingerprint in fn_cache.ritz).
-    g_deps = args.deps
-    g_source_roots = args.source_roots
-    g_test_table = args.test_table   # lower_main
-    g_fuzz_table = args.fuzz_table   # lower_main
-    g_bench_table = args.bench_table # lower_main
-    var edge_counters: i32 = args.fuzz_counters
-    if args.fuzz_table == 1
-        edge_counters = 1
-    emitter_set_fuzz_counters(edge_counters)
-    emitter_set_stack_protector(args.stack_protector)
-    emitter_set_no_red_zone(args.no_red_zone)
-    diag_set_search_path(args.ritz_path)                # names a file outside any checkout
+    ctx.paths.dep_dirs = args.deps
+    ctx.paths.source_roots = args.source_roots
+    ctx.is_harness = args.test_table == 1 or args.fuzz_table == 1 or args.bench_table == 1
+    let edge_counters: bool = args.fuzz_counters == 1 or args.fuzz_table == 1
+    ctx.paths.keys.search_path = args.ritz_path
     let cache_fp: u64 = cache_fingerprint(args.target_os, args.target_arch, args.ritz_path,
                                           args.input_path, args.deps, args.source_roots,
                                           args.stack_protector, args.no_red_zone, args.target,
-                                          edge_counters != 0)
+                                          edge_counters)
 
     # Read source file
     var src: Vec<u8> = read_source_file(args.input_path)
@@ -1937,13 +1883,13 @@ pub fn main(argv: Span<StrView>) -> i32
         again = false
         alias_stale_clear(ctx)
         array_len_seed(ctx, m.constants)
-        processed_vec().clear()
-        dep_record_reset()
+        ctx.paths.merged.clear()
+        dep_record_reset(@&ctx.paths)
         enum_program_reset(ctx)
         tuple_regs_reset(ctx)
         tn_notes_reset(ctx)
         test_fns_reset(ctx)
-        struct_variants_reset()
+        struct_variants_reset(ctx)
         named_forms_reset(ctx)
         # Fresh views: ritz0's move checker treats StrView as move-only
         # so the first pass's copies can't be passed again.
@@ -1988,14 +1934,8 @@ pub fn main(argv: Span<StrView>) -> i32
     # Test mode (LANGUAGE_SPEC §17.1): ritzunit supplies `main`, so the
     # file's own goes, before anything can emit or call it.  A fuzz binary's
     # driver supplies it the same way.
-    if args.test_table == 1 or args.fuzz_table == 1 or args.bench_table == 1
+    if ctx.is_harness
         drop_local_main(m)
-    if args.test_table == 1
-        emitter_set_test_mode(1)
-    if args.fuzz_table == 1
-        emitter_set_fuzz_mode(1)
-    if args.bench_table == 1
-        emitter_set_bench_mode(1)
 
     # An `impl` on a built-in type no module declares: before
     # the template below makes `Span` look declared.
@@ -2009,7 +1949,7 @@ pub fn main(argv: Span<StrView>) -> i32
     if refuse_misplaced_impls(ctx, m, args.input_path) > 0
         return 1
     # ...or a method its type already has (§12.2).
-    if refuse_duplicate_methods(m, args.input_path) > 0
+    if refuse_duplicate_methods(ctx, m, args.input_path) > 0
         return 1
 
     # `Span<T>` without `import ritzlib.span`: before anything
@@ -2049,16 +1989,13 @@ pub fn main(argv: Span<StrView>) -> i32
     # `f(args)` to a generic `f<T>` takes T from its arguments (§4.4), so
     # monomorph sees it as the spelled-out `f<T>(args)`.
     # Monomorphisation's tables, from generic inference through emission.
-    # the input's path, for an instantiation note Sema prints
-    # about a site in a fn of this file (diag_source_file is set only for
-    # emission, and Sema's variant sites read it).
-    diag_set_note_file(args.input_path)
+    ctx.diag.note_file = args.input_path
     let mono: *MonoCtx = mono_ctx_new(ctx, interp_parse_expr)
     if infer_generic_calls(mono, m, args.input_path) > 0
         return 1
-    struct_index_set_file(args.input_path)
+    mono.index_uses.file = args.input_path
     monomorphize_module(mono, m)
-    if struct_index_errors() > 0 or monomorph_errors(mono) > 0
+    if mono.index_uses.errors > 0 or monomorph_errors(mono) > 0
         return 1
     # A struct or enum that contains itself by value: after monomorphisation,
     # so `W<A>` inside `A` is seen, and before Sema, whose walks over a
@@ -2073,10 +2010,10 @@ pub fn main(argv: Span<StrView>) -> i32
     # A new check goes there, not on EmitterState (ritz1/ARCHITECTURE.md).
     # RITZ1_SEMA_PROBE pins Sema's typer against the emitter's.
     let probe: StrView = env_get_or("RITZ1_SEMA_PROBE", strview_empty())
-    if probe.len > 0
-        sema_probe_enable((probe.len == 4 and *probe.ptr == 'd') as i32)
-    let sema_errors: i32 = sema_check_module(mono, m, args.input_path)
-    diag_flush_notes()   # the last error's instantiation notes
+    let dump: bool = probe.len == 4 and probe.get(0) == 'd'
+    let sema_probe: *SemaProbe = if probe.len > 0 then sema_probe_new(dump) else null
+    let sema_errors: i32 = sema_check_module(mono, m, args.input_path, sema_probe)
+    diag_flush_notes(ctx)   # the last error's instantiation notes
     if sema_errors > 0
         return 1
 
@@ -2090,10 +2027,20 @@ pub fn main(argv: Span<StrView>) -> i32
     # the emitter's temporaries, so it never grows; see arena_string.
     let reserved: i64 = ENTRY_ALLOCA_BYTES + IR_ARENA_TEMP_BYTES + IR_ARENA_SLACK_BYTES
     let ir: *String = arena_string(@ir_alloc, ir_arena.remaining() - reserved)
-    emitter_set_source_file(args.input_path)
-    let emit_errors: i32 = emit_module(m, ir, @ir_alloc, mono, args.target)
-    diag_enter_fn(null)   # the last error's instantiation notes
-    sema_probe_report()
+    let opts: EmitOptions = EmitOptions {
+        source_file: args.input_path,
+        target: args.target,
+        test_table: args.test_table == 1,
+        bench_table: args.bench_table == 1,
+        fuzz_table: args.fuzz_table == 1,
+        fuzz_counters: edge_counters,
+        stack_protector: args.stack_protector == 1,
+        no_red_zone: args.no_red_zone == 1,
+        probe: sema_probe
+    }
+    let refused: EmitErrors = emit_module(m, ir, @ir_alloc, mono, opts)
+    diag_enter_fn(ctx, null)   # the last error's instantiation notes
+    sema_probe_report(sema_probe)
     # a renamed twin's methods under the `T_m` its object defines.
     if twin_renames_pending(ctx)
         let fixed: String = twin_fix_ir_symbols(ctx, m, ir.as_view())
@@ -2115,12 +2062,11 @@ pub fn main(argv: Span<StrView>) -> i32
     # out; the exit status is 1 either way. Every emit_ir_error
     # is located; what is left unlocated is emitter_core's
     # count_unlocated_error (a construct with no position to report).
-    if emit_errors > 0
-        let unlocated: i32 = emit_unlocated_errors()
-        if unlocated > 0
+    if refused.total > 0
+        if refused.unlocated > 0
             # format_into for the seed's sake, as RITZ1_PARSE_ONLY's line above.
             var summary: String = string_new()
-            format_into(@&summary, "error: ritz1 emitted {unlocated as i64} unlowerable expression(s); refusing to write output\n")
+            format_into(@&summary, "error: ritz1 emitted {refused.unlocated as i64} unlowerable expression(s); refusing to write output\n")
             eprint_string(@summary)
         return 1
 
@@ -2133,7 +2079,7 @@ pub fn main(argv: Span<StrView>) -> i32
     # can then short-circuit emission entirely — even if the orchestrator
     # wiped its artifact tempdir, the cached IR lives in the sig cache and
     # gets spliced back into the requested output.
-    if args.test_table == 1 or args.fuzz_table == 1 or args.bench_table == 1
+    if ctx.is_harness
         return 0
     var sig_out: SigData = sig_data_new()
     sig_out.source_hash = source_file_hash(src_text)
@@ -2145,7 +2091,7 @@ pub fn main(argv: Span<StrView>) -> i32
     # A copy: `ir` lives on the IR arena.
     sig_out.module_ir = string_from(ir.as_view())
     # Every file the resolver loaded, with the bytes it parsed.
-    sig_take_deps(@&sig_out)
+    sig_take_deps(@&ctx.paths, @&sig_out)
     var sig_path: String = sig_path_from_src(args.input_path)
     write_sig_file(sig_path.as_view(), @sig_out)
 

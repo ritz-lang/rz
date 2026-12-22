@@ -1090,6 +1090,27 @@ major sections with a banner:
 Split it into a directory of modules, one per component, when the parts can
 be named separately.
 
+#### S-ORG-4 State lives in a struct that is passed
+
+**Status: ADVISORY**
+
+A module-level `var` is state no signature shows: the caller can't see that a
+function reads it, a second run starts from what the first one left, and two
+runs can't overlap. Give the state a struct, make one per run, and pass it to
+what reads or changes it. A table that never changes is a `const`.
+
+```ritz
+struct Counter
+    seen: i64
+
+fn note(c: @&Counter)
+    c.seen += 1
+```
+
+What is left for a module-level `var` is state the process has one of (an
+allocator, a hook called with no context argument, a kernel's per-machine
+tables). A comment on it says why it can't be passed.
+
 ## 12. Comments
 
 #### S-DOC-1 Every `pub` item says what it promises

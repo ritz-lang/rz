@@ -74,6 +74,20 @@ struct GlobalInit
     text: StrView
     neg: bool
 
+# The module's consts, as the initialiser being written sees them.
+fn const_names(s: *EmitterState) -> ConstNames
+    const_names_in(s.sym.module.constants, s.ir.const_file)
+
+# Read names as `file` sees them until const_scope_leave is given the file
+# this returns.
+fn const_scope_enter(s: *EmitterState, file: StrView) -> StrView
+    let outer: StrView = s.ir.const_file
+    s.ir.const_file = file
+    outer
+
+fn const_scope_leave(s: *EmitterState, outer: StrView)
+    s.ir.const_file = outer
+
 # Fold a global initializer: literals, module integer/bool consts,
 # unary - ~ ! of one, null, and `as` casts of any of those.  The cast
 # target is not consulted: the value is written in the global's own storage
@@ -89,7 +103,7 @@ fn global_init_fold(s: *EmitterState, e: *Expr, out: *GlobalInit)
     # constant: both stay BAD.
     match e.kind
         ExprKind.Ident =>
-            let ce: *ConstEntry = const_in_scope(s.sym.module.constants, e.ident)
+            let ce: *ConstEntry = const_in_scope(const_names(s), e.ident)
             if ce != null and ce.fold_state == ConstFold.Done and is_int_const_type(ce.const_type)
                 out.kind = GlobalInitKind.Int
                 out.int_val = ce.value
@@ -151,17 +165,17 @@ fn global_init_float_is_pos_zero(gi: *GlobalInit) -> bool
 # The file a module-level declaration's diagnostic names: its recorded path,
 # else the driver's input (the main module's declarations record none), so a
 # file with a name never reads `<input>`.
-fn decl_diag_file(recorded: StrView) -> StrView
+fn decl_diag_file(s: *EmitterState, recorded: StrView) -> StrView
     if recorded.len > 0
         return recorded
-    emitter_source_file()
+    emitter_source_file(s)
 
 # The file const `c`'s diagnostics name: the file that defined it, else the
 # one its parse recorded, else the driver's input.
-fn const_diag_file(c: *ConstEntry) -> StrView
+fn const_diag_file(s: *EmitterState, c: *ConstEntry) -> StrView
     if c.def_file.len > 0
         return c.def_file
-    decl_diag_file(c.src_file)
+    decl_diag_file(s, c.src_file)
 
 # The words every R60 refusal ends with (LANGUAGE_SPEC §4.3), ritz0's
 # _GLOBAL_NON_CONSTANT tail.
@@ -172,7 +186,7 @@ fn global_non_constant_why() -> StrView
 # and a counted error so main refuses to write the output.  line:col is the
 # declaration's, or the initializer's for a fault in the initializer.
 fn global_init_error(s: *EmitterState, g: *GlobalVarDef, line: i32, col: i32, why: StrView)
-    diag_error_at(decl_diag_file(g.src_file), diag_span(line, col))
+    diag_error_at(s.sym.mono.pctx, decl_diag_file(s, g.src_file), diag_span(line, col))
     eprints("global '")
     eprint_bytes(g.name)
     eprints("' ")
@@ -293,7 +307,7 @@ fn global_init_check(s: *EmitterState, g: *GlobalVarDef, gi: *GlobalInit)
     match g.var_type
         TypeKind.F64 | TypeKind.F32 =>
             var d: f64 = 0.0
-            match const_fold_f64(s.sym.module.constants, g.init_expr)
+            match const_fold_f64(const_names(s), g.init_expr)
                 Some(v) => d = v
                 None =>
                     # LARB R60: `null` fits a pointer slot only, under ritz0's words.
@@ -323,10 +337,10 @@ fn global_init_check(s: *EmitterState, g: *GlobalVarDef, gi: *GlobalInit)
         gi.kind = GlobalInitKind.Int
         gi.int_val = 0
         return
-    let v: i64 = match const_fold_int(s.sym.module.constants, g.init_expr, 1)
+    let v: i64 = match const_fold_int(const_names(s), g.init_expr, 1)
         Some(n) => n
         None =>
-            match const_fold_f64(s.sym.module.constants, g.init_expr)
+            match const_fold_f64(const_names(s), g.init_expr)
                 Some(_) => global_init_error(s, g, g.init_expr.span.line, g.init_expr.span.col, "is not a float type but has a float initializer")
                 None => global_init_error(s, g, g.init_expr.span.line, g.init_expr.span.col, global_non_constant_why())
             return
@@ -342,21 +356,21 @@ fn global_init_check(s: *EmitterState, g: *GlobalVarDef, gi: *GlobalInit)
 # still does not fold is a located error, never a silent 0 (as for `-7`).
 
 # The first name in constant expression `e`, left to right, that no const in
-# `consts` declares; None if every name is a const.
-fn const_unknown_name(consts: *ConstEntry, e: *Expr) -> Option<StrView>
+# `names` declares; None if every name is a const.
+fn const_unknown_name(names: ConstNames, e: *Expr) -> Option<StrView>
     if e == null
         return None
     match e.kind
         ExprKind.Ident =>
-            return if const_in_scope(consts, e.ident) == null then Some(e.ident) else None
+            return if const_in_scope(names, e.ident) == null then Some(e.ident) else None
         ExprKind.Unary =>
-            return const_unknown_name(consts, e.operand)
+            return const_unknown_name(names, e.operand)
         ExprKind.Cast =>
-            return const_unknown_name(consts, e.left)
+            return const_unknown_name(names, e.left)
         ExprKind.Binary =>
-            match const_unknown_name(consts, e.left)
+            match const_unknown_name(names, e.left)
                 Some(name) => return Some(name)
-                None => return const_unknown_name(consts, e.right)
+                None => return const_unknown_name(names, e.right)
         _ => pass
     None
 
@@ -365,7 +379,7 @@ fn const_fold_error(s: *EmitterState, c: *ConstEntry)
     # the literal.
     let v: *Expr = c.value_expr
     if v != null and (v.kind == ExprKind.ArrayLit or v.kind == ExprKind.ArrayFill) and c.const_type != TypeKind.Array
-        diag_error_at(const_diag_file(c), diag_span(v.span.line, v.span.col))
+        diag_error_at(s.sym.mono.pctx, const_diag_file(s, c), diag_span(v.span.line, v.span.col))
         eprints("Const array '")
         eprint_bytes(c.name)
         eprints("' must have array type, got ")
@@ -374,14 +388,14 @@ fn const_fold_error(s: *EmitterState, c: *ConstEntry)
         s.diag.error_count = s.diag.error_count + 1
         return
     # LARB R63: `MAXV + 1` overflows, which is its own error.
-    let site: *Expr = const_overflow_site(s.sym.module.constants, c.value_expr, 1)
+    let site: *Expr = const_overflow_site(const_names(s), c.value_expr, 1)
     if site != null
-        const_overflow_report(const_diag_file(c), site)
+        const_overflow_report(s.sym.mono.pctx, const_diag_file(s, c), site)
         format_into(s, "; ERROR: const overflow\n")
         s.diag.error_count = s.diag.error_count + 1
         return
-    diag_error_at(const_diag_file(c), diag_span(c.line, c.col))
-    match const_unknown_name(s.sym.module.constants, c.value_expr)
+    diag_error_at(s.sym.mono.pctx, const_diag_file(s, c), diag_span(c.line, c.col))
+    match const_unknown_name(const_names(s), c.value_expr)
         Some(name) =>
             eprint("const '{c.name}': value is not a constant expression ")
             eprint("(Unknown constant '{name}' in constant expression)\n")
@@ -404,16 +418,16 @@ pub fn resolve_const_values(s: *EmitterState)
         if c.fold_state == ConstFold.Pending
             const_resolve(s.sym.module.constants, c)
         if c.fold_state == ConstFold.Bad
-            let outer: StrView = const_scope_enter(c.def_file)
+            let outer: StrView = const_scope_enter(s, c.def_file)
             const_fold_error(s, c)
-            const_scope_leave(outer)
+            const_scope_leave(s, outer)
         else if const_float_slot(c) != TypeKind.Void and c.value_expr != null
             if const_float_value(s.sym.module.constants, c).is_none()
                 const_float_fold_error(s, c)
         c = c.next
 
 fn const_float_fold_error(s: *EmitterState, c: *ConstEntry)
-    diag_error_at(const_diag_file(c), diag_span(c.line, c.col))
+    diag_error_at(s.sym.mono.pctx, const_diag_file(s, c), diag_span(c.line, c.col))
     eprints("const '")
     eprint_bytes(c.name)
     eprints("' has an initializer that is not a constant float expression ")
@@ -466,7 +480,7 @@ fn emit_global_llvm_type(s: *EmitterState, g: *GlobalVarDef)
                     else
                         # Shared with index lowering so `g[i]` GEPs
                         # the layout declared here.
-                        format_into(s, "{elem_mem_llvm(g.array_elem_type)}")
+                        format_into(s, "{elem_mem_llvm(s, g.array_elem_type)}")
                     format_into(s, "]")
                 else
                     format_into(s, "i64")
@@ -497,7 +511,7 @@ fn emit_extern_global_llvm_type(s: *EmitterState, g: *GlobalVarDef)
 # error (§4.3): nothing drops it — it lives until the process exits.  A global
 # that needs one is a pointer (`var g: *T`), allocated in its init path.
 fn module_drop_error(s: *EmitterState, is_global: bool, name_sv: StrView, arr_size: i32, ty_sv: StrView, file: StrView, line: i32, col: i32)
-    diag_error_at(decl_diag_file(file), diag_span(line, col))
+    diag_error_at(s.sym.mono.pctx, decl_diag_file(s, file), diag_span(line, col))
     if is_global
         eprints("global '")
     else
@@ -550,7 +564,7 @@ fn const_drop_refused(s: *EmitterState, c: *ConstEntry) -> bool
         return false
     if not own_type_is_move_only(s, name)
         return false
-    module_drop_error(s, false, c.name, arr, name, const_diag_file(c), c.line, c.col)
+    module_drop_error(s, false, c.name, arr, name, const_diag_file(s, c), c.line, c.col)
     true
 
 pub fn emit_global_vars(s: *EmitterState)
@@ -584,7 +598,7 @@ pub fn emit_global_vars(s: *EmitterState)
         if g.array_shape != null and g.init_expr != null
             # a global N-D initializer is not lowered (a local one is).
             emit_nd_error_sv(s, g.line, g.col, "an initializer on a multi-dimensional array is not supported in ritz1")
-        let outer: StrView = const_scope_enter(decl_diag_file(g.src_file))
+        let outer: StrView = const_scope_enter(s, decl_diag_file(s, g.src_file))
         var gi: GlobalInit
         global_init_check(s, g, @gi)
         # defined only here, so no ODR merge (weak_odr left the
@@ -596,7 +610,7 @@ pub fn emit_global_vars(s: *EmitterState)
         format_into(s, "@{name_ir.as_view()} = global ")
         emit_global_llvm_type(s, g)
         emit_global_init(s, g, @gi)
-        const_scope_leave(outer)
+        const_scope_leave(s, outer)
         format_into(s, "\n")
         g = g.next
     format_into(s, "\n")
@@ -646,10 +660,9 @@ struct ConstFieldPath
     at: *Expr
     root: bool
 
-# How deep a const's value is being inlined into another's (`const D: In = C`).
-# A chain that returns to itself is a circular definition, reported at
-# MAX_CONST_INLINE_DEPTH rather than recursed forever.
-var g_const_inline_depth: i32 = 0
+# How deep const values inline into each other (`const D: In = C`) before the
+# chain is reported as a circular definition (EmitterState.ir's
+# const_inline_depth).
 const MAX_CONST_INLINE_DEPTH: i32 = 64
 
 # The struct, enum or array const `v` names, whose value is its initialiser;
@@ -657,7 +670,7 @@ const MAX_CONST_INLINE_DEPTH: i32 = 64
 fn named_data_const(s: *EmitterState, v: *Expr) -> *ConstEntry
     if v.kind != ExprKind.Ident
         return null
-    let src: *ConstEntry = const_in_scope(s.sym.module.constants, v.ident)
+    let src: *ConstEntry = const_in_scope(const_names(s), v.ident)
     if src == null or src.value_expr == null
         return null
     if src.const_type == TypeKind.Struct or src.const_type == TypeKind.Array then src else null
@@ -667,15 +680,15 @@ fn named_data_const(s: *EmitterState, v: *Expr) -> *ConstEntry
 # returns.  None, reported, for a circular definition.
 fn const_inline_enter(s: *EmitterState, c: *ConstEntry, elem_idx: i32, src: *ConstEntry,
                       path: *ConstFieldPath) -> Option<StrView>
-    if g_const_inline_depth > MAX_CONST_INLINE_DEPTH
+    if s.ir.const_inline_depth > MAX_CONST_INLINE_DEPTH
         const_field_error(s, c, elem_idx, path, "value is not a constant expression (circular definition)")
         return None
-    g_const_inline_depth += 1
-    Some(const_scope_enter(src.def_file))
+    s.ir.const_inline_depth += 1
+    Some(const_scope_enter(s, src.def_file))
 
-fn const_inline_leave(outer: StrView)
-    g_const_inline_depth -= 1
-    const_scope_leave(outer)
+fn const_inline_leave(s: *EmitterState, outer: StrView)
+    s.ir.const_inline_depth -= 1
+    const_scope_leave(s, outer)
 
 # "names const `C`, which is not a `": the caller writes the slot's type.
 fn const_wrong_type_head(s: *EmitterState, c: *ConstEntry, elem_idx: i32, src: *ConstEntry,
@@ -806,7 +819,7 @@ fn emit_const_value(s: *EmitterState, c: *ConstEntry, elem_idx: i32, field: *Str
             match const_inline_enter(s, c, elem_idx, src, path)
                 Some(outer) =>
                     emit_const_value(s, c, elem_idx, field, src.value_expr, path)
-                    const_inline_leave(outer)
+                    const_inline_leave(s, outer)
                 None => format_into(s, "zeroinitializer")
             return
         if v.kind == ExprKind.StringLit and takes_string_literal(s, field.field_type_name)
@@ -817,7 +830,7 @@ fn emit_const_value(s: *EmitterState, c: *ConstEntry, elem_idx: i32, field: *Str
     # an integer field is folded, as primitive
     # elements.  A raw `int_val` is 0 for `-5`, `K`, `A * 4 - 1`...
     if is_int_const_type(ft)
-        match const_fold_int(s.sym.module.constants, v, 1)
+        match const_fold_int(const_names(s), v, 1)
             Some(folded) =>
                 format_into(s, "{folded}")
             None =>
@@ -958,7 +971,7 @@ fn emit_const_array_dim(s: *EmitterState, c: *ConstEntry, elem_idx: i32, sh: *Ar
         match const_inline_enter(s, c, elem_idx, src, path)
             Some(outer) =>
                 emit_const_array_dim(s, c, elem_idx, sh, d, n, el, src.value_expr, path)
-                const_inline_leave(outer)
+                const_inline_leave(s, outer)
             None => format_into(s, "zeroinitializer")
         return
     var count: i32 = 0
@@ -1111,7 +1124,7 @@ fn emit_const_float_field(s: *EmitterState, c: *ConstEntry, elem_idx: i32, ft: T
         # route here with elem_idx -1 / is_global (ritz0's _const_init).  A
         # const table's field keeps its older literal-only rule.
         if c.is_global or elem_idx < 0
-            match const_fold_f64(s.sym.module.constants, v)
+            match const_fold_f64(const_names(s), v)
                 Some(folded) =>
                     var d: f64 = folded
                     if ft == TypeKind.F32
@@ -1231,7 +1244,7 @@ fn const_field_error_head(s: *EmitterState, c: *ConstEntry, elem_idx: i32, path:
     if path != null and path.at != null and path.at.span.line != 0
         line = path.at.span.line
         col = path.at.span.col
-    eprints(diag_file_view(const_diag_file(c)))
+    eprints(diag_file_view(const_diag_file(s, c)))
     eprint_char(':')
     eprint_i64(line as i64)
     eprint_char(':')
@@ -1284,7 +1297,7 @@ fn const_array_elem_error(s: *EmitterState, c: *ConstEntry, idx: i32, elem: *Exp
     var at: SrcSpan = diag_span(c.line, c.col)
     if elem != null and elem.span.line != 0
         at = elem.span
-    diag_error_at(const_diag_file(c), at)
+    diag_error_at(s.sym.mono.pctx, const_diag_file(s, c), at)
     eprints("const '")
     eprint_bytes(c.name)
     eprints("' array element ")
@@ -1302,7 +1315,7 @@ fn emit_const_array_fill_entry(s: *EmitterState, c: *ConstEntry)
     if was_global_emitted(s, const_symbol(s, c))
         return
     mark_global_emitted(s, const_symbol(s, c))
-    let v: i64 = match const_fold_int(s.sym.module.constants, c.value_expr.left, 1)   # None for no `v`
+    let v: i64 = match const_fold_int(const_names(s), c.value_expr.left, 1)   # None for no `v`
         Some(n) => n
         None =>
             const_array_elem_error(s, c, 0, c.value_expr.left)
@@ -1335,7 +1348,7 @@ fn const_struct_fill_error(s: *EmitterState, c: *ConstEntry)
     if v != null and v.span.line != 0
         line = v.span.line
         col = v.span.col
-    diag_error_at(const_diag_file(c), diag_span(line, col))
+    diag_error_at(s.sym.mono.pctx, const_diag_file(s, c), diag_span(line, col))
     eprints("const '")
     eprint_bytes(c.name)
     eprints("': a struct table can't be a fill `[v; N]`: write its elements out\n")
@@ -1358,7 +1371,7 @@ fn const_ptr_table_error(s: *EmitterState, c: *ConstEntry, idx: i32, e: *Expr)
     if line == 0
         line = c.line
         col = c.col
-    diag_error_at(const_diag_file(c), diag_span(line, col))
+    diag_error_at(s.sym.mono.pctx, const_diag_file(s, c), diag_span(line, col))
     eprints("const '")
     eprint_bytes(c.name)
     eprints("' element ")
@@ -1486,7 +1499,7 @@ fn emit_const_array_shared_entry(s: *EmitterState, c: *ConstEntry)
         let elem_ir: String = ir_name(c.array_elem_type_name)
         format_into(s, "%{elem_ir.as_view()}")
     else
-        format_into(s, "{elem_mem_llvm(c.array_elem_type)}")
+        format_into(s, "{elem_mem_llvm(s, c.array_elem_type)}")
     format_into(s, "] ")
     emit_const_array_field(s, c, 0 - 1, @f, c.value_expr, @root)
     format_into(s, "\n")
@@ -1536,7 +1549,7 @@ fn emit_const_array_entry(s: *EmitterState, c: *ConstEntry)
         var fe: *Expr = c.value_expr.args
         var fi: i32 = 0
         while fe != null
-            match const_fold_int(s.sym.module.constants, fe, 1)
+            match const_fold_int(const_names(s), fe, 1)
                 Some(_) => pass
                 None =>
                     const_array_elem_error(s, c, fi, fe)
@@ -1554,7 +1567,7 @@ fn emit_const_array_entry(s: *EmitterState, c: *ConstEntry)
             if pi > 0
                 format_into(s, ", ")
             # Every element folded above.
-            let v: i64 = match const_fold_int(s.sym.module.constants, pe, 1)
+            let v: i64 = match const_fold_int(const_names(s), pe, 1)
                 Some(n) => n
                 None => 0
             format_into(s, "{elem_ty} {v}")
@@ -1641,7 +1654,7 @@ fn emit_const_struct_entry(s: *EmitterState, c: *ConstEntry)
 pub fn emit_const_arrays(s: *EmitterState)
     var c: *ConstEntry = s.sym.module.constants
     while c != null
-        let outer: StrView = const_scope_enter(c.def_file)
+        let outer: StrView = const_scope_enter(s, c.def_file)
         # LARB R60: a const of a type with Drop is never dropped; refuse it
         # rather than lower data nothing will release.
         if not const_drop_refused(s, c)
@@ -1650,7 +1663,7 @@ pub fn emit_const_arrays(s: *EmitterState)
             # = "..."`).  Distinct from the array path: const_type is
             # TypeKind.Struct here, not TypeKind.Array.
             emit_const_struct_entry(s, c)
-        const_scope_leave(outer)
+        const_scope_leave(s, outer)
         c = c.next
     format_into(s, "\n")
 

@@ -78,6 +78,7 @@ import ast
 import diag          # the error prefix
 import ast_helpers
 import ast_query   # query helpers, off emitter_core
+pub import check_state   # the checks' state between hooks
 import types       # view_struct_new: the one `{ ptr, len }` shape
 import ritzlib.memory
 import ritzlib.strview
@@ -209,6 +210,7 @@ pub enum ArrayMisfit
     Fill            # the one value a fill `[v; N]` repeats
 
 struct Sema
+    probe: *SemaProbe          # RITZ1_SEMA_PROBE's record; null when off
     module: *Module
     file: StrView              # the input path every diagnostic names
     error_count: i32
@@ -262,6 +264,34 @@ struct Sema
     vl_facts: HashMapI64
     vl_callee: HashMapI64
     vl_views: HashMapI64
+    # view_life.ritz's errors, held until the module's walk is done.
+    vl_out: String
+    vl_errors: i32
+    # Each check's state between its hooks (check_state.ritz).
+    rv: RefWalk
+    ref_notes: Vec<RsNote>   # ref_check's notes, indexed as `scope`
+    loans: LoanWalk
+    own: *OcState
+    calls: CallWalk
+    deref: DerefWalk
+    floats: FloatWalk
+    arms: ArmWalk
+    let_sizeof: i32          # >0 inside a `sizeof(x)` operand (let_check_sizeof)
+    print_said: *Expr        # the literal whose Writer was last refused
+    tail_procs: Vec<*Expr>   # the calls that reached a procedure in this fn (tail_value.ritz)
+    decl_name: StrView       # the typed `let` whose initialiser is being walked (bool_decl_enter)
+    # An unannotated `let`'s name, by address -> the enum its initialiser was
+    # (enum_as_int.ritz); this fn's.
+    enum_notes: HashMap<i64, StrView>
+    # A nameless tuple literal -> bool_check's *SemaTupleNote, and -> the
+    # struct Sema made for it; every such struct, by its index in its name.
+    tuple_notes: HashMapI64
+    tuple_of: HashMapI64
+    tuples: Vec<*StructDef>
+    # Sema's own StrView and Span$u8, made when first asked for
+    # (sema_view_struct).
+    strview_def: *StructDef
+    span_u8_def: *StructDef
 
 pub fn sema_init(ctx: *ParseCtx, sm: *Sema, m: *Module, file: StrView)
     sm.pctx = ctx
@@ -305,13 +335,15 @@ pub fn sema_init(ctx: *ParseCtx, sm: *Sema, m: *Module, file: StrView)
     sm.vl_facts = hashmap_i64_with_cap(1024)
     sm.vl_callee = hashmap_i64_with_cap(256)
     sm.vl_views = hashmap_i64_with_cap(256)
+    sm.own = own_check_state_new()
+    sm.enum_notes = hashmap_with_seed<i64, StrView>(HASHMAP_FIXED_SEED, 64)
 
 # --- Diagnostics ---------------------------------------------------------------
 
 # `<file>:<line>:<col>: error: ` (diag) -- the caller writes the rest of the
 # line.  Counts one error.
 pub fn sema_error_at(sm: *Sema, line: i32, col: i32)
-    diag_error_at(sema_file(sm), diag_span(line, col))
+    diag_error_at(sm.pctx, sema_file(sm), diag_span(line, col))
     sm.error_count = sm.error_count + 1
 
 # The file the fn being walked comes from (a specialised generic may come from
@@ -360,21 +392,19 @@ pub fn sema_call_fn(sm: *Sema, e: *Expr) -> *FnDef
 # The `{ ptr: *u8, len: i64 }` StrView / Span$u8 a string literal lowers to,
 # which emit_module supplies (ensure_string_literal_struct) when the module
 # doesn't define it: Sema runs first, so it reads its own copy.
-var g_sema_strview: *StructDef = null
-var g_sema_span_u8: *StructDef = null
-
+#
 # Built once per name by types.ritz's view_struct_new — the one definition of
 # the `{ ptr, len }` shape. Sema's copy is only for its own type
 # checks; the emitter supplies the module's, as before.
-fn sema_view_struct(name_sv: StrView) -> *StructDef
+fn sema_view_struct(sm: *Sema, name_sv: StrView) -> *StructDef
     if name_sv.eq("StrView")
-        if g_sema_strview == null
-            g_sema_strview = view_struct_new("StrView", 0)
-        return g_sema_strview
+        if sm.strview_def == null
+            sm.strview_def = view_struct_new("StrView", 0)
+        return sm.strview_def
     if name_sv.eq("Span$u8")
-        if g_sema_span_u8 == null
-            g_sema_span_u8 = view_struct_new("Span$u8", 0)
-        return g_sema_span_u8
+        if sm.span_u8_def == null
+            sm.span_u8_def = view_struct_new("Span$u8", 0)
+        return sm.span_u8_def
     null
 
 # the structs Sema made for nameless tuple literals `(a, b,..)`
@@ -384,20 +414,12 @@ fn sema_view_struct(name_sv: StrView) -> *StructDef
 # Its fields are reached through sema_recv_struct (`p.0`, `let (a, b) = p`)
 # and the move check; sema_find_struct doesn't name it.
 const SEMA_TUPLE_NAME_LEN: i32 = 13
-# Every tuple struct made this compile, behind a pointer because a module-level
-# value of a Drop type is refused.
-var g_sema_tuples: *Vec<*StructDef> = null
-
-fn sema_tuple_list() -> *Vec<*StructDef>
-    if g_sema_tuples == null
-        g_sema_tuples = heap vec_new<*StructDef>()
-    g_sema_tuples
 
 # A new tuple struct with `fields`, named for its index.
-pub fn sema_tuple_new(fields: *StructField) -> *StructDef
+pub fn sema_tuple_new(sm: *Sema, fields: *StructField) -> *StructDef
     let st: *StructDef = compile_new<StructDef>()
     var name: String = string_from("(tuple)000000")
-    var n: i32 = sema_tuple_list().len() as i32
+    var n: i32 = sm.tuples.len() as i32
     var at: i32 = SEMA_TUPLE_NAME_LEN - 1
     while at >= 7
         let _: bool = name.set_char(at as i64, ('0' as i32 + n % 10) as u8)
@@ -405,11 +427,11 @@ pub fn sema_tuple_new(fields: *StructField) -> *StructDef
         at -= 1
     st.name = compile_keep(name.as_view())
     st.fields = fields
-    let _: bool = sema_tuple_list().push(st)
+    let _: bool = sm.tuples.push(st)
     st
 
 # The tuple struct `name` names, or null.
-pub fn sema_tuple_struct(name: StrView) -> *StructDef
+pub fn sema_tuple_struct(sm: *Sema, name: StrView) -> *StructDef
     if name.ptr == null or name.len != SEMA_TUPLE_NAME_LEN or not name.take(7).eq("(tuple)")
         return null
     var n: i32 = 0
@@ -417,9 +439,9 @@ pub fn sema_tuple_struct(name: StrView) -> *StructDef
     while at < SEMA_TUPLE_NAME_LEN
         n = n * 10 + (name.get(at) as i32 - '0' as i32)
         at += 1
-    if n < 0 or n >= (sema_tuple_list().len() as i32)
+    if n < 0 or n >= (sm.tuples.len() as i32)
         return null
-    sema_tuple_list().get(n as i64)
+    sm.tuples.get(n as i64)
 
 # The struct named `name`: the first of that name, as the emitter's
 # find_struct resolves it.  Not a tuple struct Sema made: a nameless tuple
@@ -430,7 +452,7 @@ pub fn sema_find_struct(sm: *Sema, name: StrView) -> *StructDef
         return null
     let st: *StructDef = sm.struct_map.get(fnv1a_str(span_from_strview(name)) as i64).unwrap_or(0) as *StructDef
     if st == null
-        return sema_view_struct(name)
+        return sema_view_struct(sm, name)
     if st.name.eq(name)
         return st
     var cur: *StructDef = sm.module.structs

@@ -850,13 +850,13 @@ pub fn infer_ctor_arms(s: *EmitterState, stmt: *Stmt) -> CtorArms
         return ctor_arms(ArmsCtor.Refused)
     var name: StrView = no_name()
     if builds_option(any)
-        name = ctor_join("Option$", t, "")
+        name = ctor_join(s, "Option$", t, "")
     else
         let e: StrView = arm_payload_spelling(s, leaves.err)
         if e.len <= 0
             emit_ctor_type_error(s, leaves.err.unwrap_or(any))
             return ctor_arms(ArmsCtor.Refused)
-        name = ctor_join(ctor_join("Result$", t, "$"), e, "")
+        name = ctor_join(s, ctor_join(s, "Result$", t, "$"), e, "")
     if namelist_find(@s.ir.late_enums, name).is_none()
         namelist_push(@s.ir.late_enums, name)
     CtorArms { kind: ArmsCtor.Named, name: name }
@@ -2311,7 +2311,7 @@ pub fn try_method_carrier(s: *EmitterState, inner: *Expr) -> StrView
 # rejects a `store double %<i64>`.
 pub fn int_to_float_slot(s: *EmitterState, val_reg: i32, dst_ty: TypeKind, value: *Expr) -> i32
     if expr_is_definitely_int(s, value)
-        return emit_int_into_float_slot(s, val_reg, float_slot_unsigned(value), dst_ty)
+        return emit_int_into_float_slot(s, val_reg, float_slot_unsigned(s.sym.mono.pctx, value), dst_ty)
     val_reg
 
 fn is_int_ty(t: TypeKind) -> bool
@@ -2368,7 +2368,7 @@ pub fn emit_field_elem_narrow(s: *EmitterState, val_reg: i32, elem_ty: TypeKind,
     # `r.a = 3`, `p[i] = 3`, `x = 3`) is sitofp'd; it stored the i64.
     if elem_ty == TypeKind.F32 or elem_ty == TypeKind.F64
         if expr_is_definitely_int(s, value)
-            return emit_int_into_float_slot(s, val_reg, float_slot_unsigned(value), elem_ty)
+            return emit_int_into_float_slot(s, val_reg, float_slot_unsigned(s.sym.mono.pctx, value), elem_ty)
     if elem_ty == TypeKind.F32 and expr_slot_ty(value) == TypeKind.F64
         let tf: i32 = ir_fptrunc_f64_f32(s, val_reg)
         return tf
@@ -2432,7 +2432,7 @@ fn tuple_elem_ptr(s: *EmitterState, v: *Expr, f: *StructField) -> StrView
         pointee = primitive_name_sv(pt)
         if pointee.len <= 0
             return no_name()
-    ctor_join("ptr_", pointee, "")
+    ctor_join(s, "ptr_", pointee, "")
 
 # a one-dimensional `[N]T` element (a local's or a field's
 # array): f takes its size and element as an annotated `([N]T, ..)` field
@@ -2477,7 +2477,7 @@ fn tuple_elem_array(s: *EmitterState, v: *Expr, f: *StructField) -> StrView
     let ptr_mark: StrView = if of_ptr then "ptr_" else ""
     var head: String = string_new()
     format_into(@&head, "arr{size}_")
-    ctor_join(head.as_view(), ptr_mark, elem)
+    ctor_join(s, head.as_view(), ptr_mark, elem)
 
 # Element `v`'s type as a tuple field: written into f (kind, a struct's name,
 # a pointer's pointee, an array's size and element) as the parse writes an
@@ -2496,7 +2496,7 @@ fn tuple_elem_type(s: *EmitterState, v: *Expr, f: *StructField) -> StrView
         # A nested nameless tuple was named a moment ago by tuple_lit_infer;
         # its name lives in the side table, not on the node.
         if v.ident.len == 0
-            match tuple_name_get(v)
+            match tuple_name_get(s, v)
                 Some(nested) =>
                     f.field_type_name = nested
                 None => pass
@@ -2561,7 +2561,7 @@ fn tuple_elem_ref(s: *EmitterState, v: *Expr, f: *StructField) -> StrView
     f.ptr_pointee = TypeKind.Struct
     f.field_type_name = lv_name(loc)
     let prefix: StrView = if kind == TypeKind.MutRef then "refmut_" else "ref_"
-    ctor_join(prefix, lv_name(loc), "")
+    ctor_join(s, prefix, lv_name(loc), "")
 
 # A tuple struct `name` over the element fields `fields` (named "0", "1",
 # .. here), registered as the parse registers a struct, and queued for
@@ -2585,29 +2585,15 @@ fn tuple_struct_new(s: *EmitterState, name: StrView, fields: *StructField) -> *S
     namelist_push(@s.ir.late_tuples, name)
     st
 
-# the name tuple_lit_name decided for a literal is kept
-# here, not written into the Expr.  One emission lowers a literal more than
-# once (a call argument, a field or a match arm names it, then emit_expr names
-# it again), and the first decision must stand -- exactly what the write made
-# true.  This side table is that state without touching the node; ast.ritz
-# and emitter_core.ritz are other rooms' files.
-pub var g_tuple_names_on: i32 = 0
-pub var g_tuple_names: *HashMapI64 = null   # a nameless tuple *Expr -> a *StrView, its struct name
-
-fn tuple_name_note(e: *Expr, name: StrView)
-    if g_tuple_names_on == 0
-        g_tuple_names = emit_new<HashMapI64>()
-        *g_tuple_names = hashmap_i64_with_cap(1024)
-        g_tuple_names_on = 1
-    let kept: *StrView = emit_new<StrView>()
+# The name tuple_lit_name decided for the literal `e` (IrBuf.tuple_names).
+fn tuple_name_note(s: *EmitterState, e: *Expr, name: StrView)
+    let kept: *StrView = emit_new<StrView>(s)
     *kept = name
-    (*g_tuple_names).insert(e as i64, kept as i64)
+    s.ir.tuple_names.insert(e as i64, kept as i64)
 
 # The name `e` was already given this emission; None when it has none yet.
-fn tuple_name_get(e: *Expr) -> Option<StrView>
-    if g_tuple_names_on == 0
-        return None
-    match (*g_tuple_names).get(e as i64)
+fn tuple_name_get(s: *EmitterState, e: *Expr) -> Option<StrView>
+    match s.ir.tuple_names.get(e as i64)
         Some(kept) => Some(*(kept as *StrView))
         None => None
 
@@ -2638,10 +2624,10 @@ fn tuple_lit_infer(s: *EmitterState, e: *Expr) -> Option<StrView>
         format_into(@&spelled, "_{spell}")
         fi = fi.next
     # The struct and the side table keep the name: a block of its own.
-    let name: StrView = ctor_join(spelled.as_view(), "", "")
+    let name: StrView = ctor_join(s, spelled.as_view(), "", "")
     if find_struct(s, name) == null
         tuple_struct_new(s, name, fields)
-    tuple_name_note(e, name)
+    tuple_name_note(s, e, name)
     Some(name)
 
 # Name `e`, if it is a nameless tuple literal: from the slot struct
@@ -2654,13 +2640,13 @@ pub fn tuple_lit_name(s: *EmitterState, e: *Expr, slot_sv: StrView) -> Option<St
             return Some(e.ident)
         return Some(no_name())
     # The first site to name this literal fixes it, as the write did.
-    let known: Option<StrView> = tuple_name_get(e)
+    let known: Option<StrView> = tuple_name_get(s, e)
     if known.is_some()
         return known
     let st: *StructDef = tuple_slot_def(s, slot_sv, tuple_lit_arity(e))
     if st != null
         let slot_name: StrView = st.name
-        tuple_name_note(e, slot_name)
+        tuple_name_note(s, e, slot_name)
         return Some(slot_name)
     tuple_lit_infer(s, e)
 
@@ -2900,8 +2886,8 @@ pub fn match_scrutinee_type(s: *EmitterState, scr: *Expr) -> StrView
 
 # `a`, `b` and `c` as one name, on the module's Arena: the struct and enum
 # tables hold it for the rest of the module.
-pub fn ctor_join(a_sv: StrView, b_sv: StrView, c_sv: StrView) -> StrView
-    let name: *String = emit_string(a_sv.len + b_sv.len + c_sv.len)
+pub fn ctor_join(s: *EmitterState, a_sv: StrView, b_sv: StrView, c_sv: StrView) -> StrView
+    let name: *String = emit_string(s, a_sv.len + b_sv.len + c_sv.len)
     let _: bool = name.push_str(a_sv)
     let _: bool = name.push_str(b_sv)
     let _: bool = name.push_str(c_sv)
@@ -2921,7 +2907,7 @@ fn ctor_pointer_spelling(s: *EmitterState, e: *Expr) -> StrView
         base = primitive_name_sv(lv_pointee_type(loc))
     if base.len <= 0
         return no_name()
-    ctor_join("ptr_", base, "")
+    ctor_join(s, "ptr_", base, "")
 
 # The type argument payload `e` gives its enum, spelled as a mangled name, or
 # an empty name when ritz1 can't name it.  A nested constructor is its own enum's,
@@ -2957,10 +2943,10 @@ fn tagged_ctor_enum_name(s: *EmitterState, scr: *Expr) -> StrView
         if arg.len <= 0
             return no_name()
     if is_none or callee.eq("Some")
-        return ctor_join("Option$", arg, "")
+        return ctor_join(s, "Option$", arg, "")
     if callee.eq("Ok")
-        return ctor_join("Result$", arg, "$i64")
-    ctor_join("Result$i64$", arg, "")
+        return ctor_join(s, "Result$", arg, "$i64")
+    ctor_join(s, "Result$i64$", arg, "")
 
 # The enum a constructor scrutinee builds, queued for its type decl.  no_name()
 # when `scr` is none, or its payload can't be named.

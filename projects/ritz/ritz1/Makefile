@@ -57,6 +57,8 @@ SOURCES = \
 	compile_arena \
 	field_repeat \
 	path_memo \
+	decl_notes \
+	path_sets \
 	ast_helpers \
 	ast_expr_syntax \
 	ast_type_syntax \
@@ -120,6 +122,7 @@ SOURCES = \
 	emitter_match \
 	emitter_try \
 	enum_as_int \
+	check_state \
 	sema \
 	sema_type \
 	sema_probe \
