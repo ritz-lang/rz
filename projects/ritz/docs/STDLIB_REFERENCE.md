@@ -1390,6 +1390,13 @@ for the pieces (and the NUL `as_ptr` adds). The `String` frees it on Drop;
 | `strview_join2` | `fn(a: StrView, b: StrView) -> String` | `a` then `b` |
 | `strview_join3` | `fn(a: StrView, sep: StrView, b: StrView) -> String` | `a`, `sep`, then `b` (e.g. `"Type_method"`) |
 
+**A Vec of texts**: `T` is `String` or `StrView`, the types with
+`ritzlib.strview`'s `TextEq`.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `contains_text` | `fn<T: TextEq>(texts: @Vec<T>, want: StrView) -> bool` | Whether an element equals `want`; a linear search |
+
 ---
 
 ### hashmap
@@ -2486,6 +2493,10 @@ allocator, no syscalls), so freestanding code uses it too.
 | `ascii_is_hex` | `fn(c: u8) -> bool` | `0-9`, `a-f`, `A-F` |
 | `ascii_is_alpha` | `fn(c: u8) -> bool` | `A-Z`, `a-z` |
 | `ascii_is_alnum` | `fn(c: u8) -> bool` | A letter or a digit |
+| `ascii_is_ident_start` | `fn(c: u8) -> bool` | A letter or `_`: what can start an identifier |
+| `ascii_is_ident` | `fn(c: u8) -> bool` | A letter, a digit or `_` |
+| `ascii_is_octal` | `fn(c: u8) -> bool` | `0-7` |
+| `ascii_is_binary` | `fn(c: u8) -> bool` | `0` or `1` |
 | `ascii_is_upper` | `fn(c: u8) -> bool` | `A-Z` |
 | `ascii_is_lower` | `fn(c: u8) -> bool` | `a-z` |
 | `ascii_is_space` | `fn(c: u8) -> bool` | POSIX white space: space, tab, LF, VT, FF, CR |
@@ -2932,7 +2943,7 @@ struct Buffer
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `ascii_is_digit` | `fn(c: u8) -> bool` | `[0-9]` ([ascii](#ascii); any of its predicates fits) |
-| `buf_is_ident` | `fn(c: u8) -> bool` | `[A-Za-z0-9_]` |
+| `ascii_is_ident` | `fn(c: u8) -> bool` | `[A-Za-z0-9_]` ([ascii](#ascii)) |
 | `buf_is_space` | `fn(c: u8) -> bool` | space, tab, CR, LF |
 
 **Deprecated** (kept for one release after AGAST #1478). The out-buffer forms
@@ -4348,6 +4359,8 @@ fn save(dir: StrView, name: StrView, text: StrView) -> i32
 | `birth_time` | `fn(path: StrView, follow: bool) -> Result<Option<i64>, Errno>` | When the file was created, in ns since the epoch (statx(2)'s btime); `None` when the file system records none. Harland: always `None` for an existing path |
 | `fs_space` | `fn(path: StrView) -> Result<FsSpace, Errno>` | The space of the file system holding `path` (statfs(2)): `fs_type`, `block_size`, `fragment_size` (the unit of the counts), `blocks`, `free`, `available`, `files`, `files_free`. Harland has no statfs: `Err(NoSys)` |
 | `remove_dir_all` | `fn(path: StrView) -> Result<(), Errno>` | Remove a directory and everything under it; symlinks are removed, never followed. `Err(NotDir)` for a file; the first other error stops the walk |
+| `discard_file` | `fn(path: StrView)` | `unlink` with the error dropped on purpose: clean-up of a temporary file on a path that already has its own result |
+| `discard_tree` | `fn(path: StrView)` | `remove_dir_all` with the error dropped on purpose, as `discard_file` |
 
 `FileTime` is `Now`, `Omit` (leave it unchanged) or `At(ns)`, nanoseconds since
 the Unix epoch; `touch` is `set_times(path, FileTime.Now, FileTime.Now)`.
@@ -7582,7 +7595,8 @@ struct ElfReader
 
 **Module**: `ritzlib.endian`
 
-Reads and writes multi-byte integers at a byte offset in a `Span<u8>`, in the
+Reads and writes multi-byte integers at a byte offset in a `Span<u8>`, and
+appends them to a `Vec<u8>`, in the
 byte order a wire or file format chose (AGAST #1858). The offset is
 byte-addressed, so it need not be aligned (packed headers, ELF and MADT
 records). An array fits the span slot as `@array`.
@@ -7601,6 +7615,11 @@ platform's fatal hook, as a missing hashmap key does
 | `endian_write_u16_be` / `_le` | `fn(s: [u8], off: i64, v: u16)` | Write a u16 in big / little endian |
 | `endian_write_u32_be` / `_le` | `fn(s: [u8], off: i64, v: u32)` | Write a u32 in big / little endian |
 | `endian_write_u64_be` / `_le` | `fn(s: [u8], off: i64, v: u64)` | Write a u64 in big / little endian |
+| `endian_write_int_le` | `fn(s: [u8], off: i64, v: i64, width: i64)` | Write the low `width` bytes (0 to 8) of `v`, little endian |
+| `endian_push_u16_be` / `_le` | `fn(out: @&Vec<u8>, v: u16) -> bool` | Append a u16; false, with nothing appended, when `out` cannot grow |
+| `endian_push_u32_be` / `_le` | `fn(out: @&Vec<u8>, v: u32) -> bool` | Append a u32 |
+| `endian_push_u64_be` / `_le` | `fn(out: @&Vec<u8>, v: u64) -> bool` | Append a u64 |
+| `endian_push_int_le` | `fn(out: @&Vec<u8>, v: i64, width: i64) -> bool` | Append the low `width` bytes (0 to 8) of `v`, little endian |
 
 ```ritz
 import ritzlib.span
