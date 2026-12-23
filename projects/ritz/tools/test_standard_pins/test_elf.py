@@ -6,6 +6,7 @@ them), `starts_with` (StrView's does it) and find_test_functions' unused
 callback pointers.
 """
 
+import re
 import sys
 from pathlib import Path
 
@@ -28,6 +29,14 @@ def test_elf_module_has_no_raw_pointer_parameters():
 
 
 def test_elf_symbol_names_are_views_not_raw_pointers():
-    """AGAST #4689: get_symbol_name returns Option<StrView>, so elf.ritz has no ptr-return."""
+    """AGAST #4689: a symbol's name is a StrView, so elf.ritz has no ptr-return."""
     summary = summarise(scan_tree([RITZ_ROOT / "ritzlib" / "elf.ritz"]))
     assert summary["ptr-return"] == {"violations": 0, "exempt": 0}
+
+
+def test_elf_module_has_no_raw_pointer_at_all():
+    """AGAST #6982: the reader holds checked spans.  standard_report does not
+    look at struct fields, so the module's code is searched for any `*T`."""
+    source = (RITZ_ROOT / "ritzlib" / "elf.ritz").read_text()
+    code = "\n".join(line.split("#", 1)[0] for line in source.splitlines())
+    assert re.findall(r"(?::|->|\bas)\s*\*\s*\w+", code) == []

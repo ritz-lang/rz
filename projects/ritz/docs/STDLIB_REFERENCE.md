@@ -7505,76 +7505,66 @@ fn test_utf16_example() -> i32
 
 **Module**: `ritzlib.elf`
 
-ELF binary format parser for extracting symbols.
-
-**Constants**:
-- `ELFCLASS64`, `ELFDATA2LSB`
-- `SHT_SYMTAB`, `SHT_STRTAB`, `SHT_DYNSYM`
-- `STB_LOCAL`, `STB_GLOBAL`, `STB_WEAK`
-- `STT_NOTYPE`, `STT_FUNC`
+Reads the symbol table of a little-endian ELF64 object file or executable.
+The image is untrusted: every table it names is checked against the image's
+length before anything is read, so a forged file is an `ElfError`, never an
+overread or a stop.
 
 ```ritz
-struct Elf64_Ehdr
-    e_ident: [16]u8
-    e_type: i16
-    e_machine: i16
-    e_version: i32
-    e_entry: i64
-    e_phoff: i64
-    e_shoff: i64
-    e_flags: i32
-    e_ehsize: i16
-    e_phentsize: i16
-    e_phnum: i16
-    e_shentsize: i16
-    e_shnum: i16
-    e_shstrndx: i16
+pub enum ElfError
+    TooShort       # smaller than an ELF64 header
+    NotElf         # wrong magic
+    NotElf64       # EI_CLASS is not ELFCLASS64
+    BigEndian      # EI_DATA is not little-endian
+    NoSections     # e_shoff / e_shnum are zero
+    NoSymtab       # no SHT_SYMTAB section
+    BadEntrySize   # a section header or symbol is not the size ELF64 gives it
+    BadLink        # the symbol table's sh_link names no string table
+    OutsideImage   # a table does not lie inside the image
 
-struct Elf64_Shdr
-    sh_name: i32
-    sh_type: i32
-    sh_flags: i64
-    sh_addr: i64
-    sh_offset: i64
-    sh_size: i64
-    sh_link: i32
-    sh_info: i32
-    sh_addralign: i64
-    sh_entsize: i64
+pub enum ElfSymbolKind
+    NoType
+    Data
+    Func
+    Other(u8)
 
-struct Elf64_Sym
-    st_name: i32
-    st_info: u8
-    st_other: u8
-    st_shndx: i16
-    st_value: i64
-    st_size: i64
+pub enum ElfBinding
+    Local
+    Global
+    Weak
+    Other(u8)
 
-struct ElfReader
-    data: *u8
-    size: i64
-    ehdr: *Elf64_Ehdr
-    shdr: *Elf64_Shdr
-    symtab: *Elf64_Sym
-    symtab_count: i64
-    strtab: *u8
+pub struct ElfSymbol
+    name: StrView           # a view into the image; empty for an unnamed symbol
+    kind: ElfSymbolKind
+    binding: ElfBinding
+    section: u16            # the section that defines it; 0 when undefined
+
+pub struct ElfReader
+    image: [u8]
+    symtab: [u8]
+    strtab: [u8]
 ```
+
+`NoSections` and `NoSymtab` mean a sound ELF64 file that has no symbols. The
+reader and every name view the image, which must outlive them.
+
+**Constants**: `ET_EXEC` and `ET_DYN`, the `e_type` of an executable and of a
+shared object or PIE.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `elf_is_function` | `fn(info: u8) -> i32` | Is function? |
-| `elf_is_global` | `fn(info: u8) -> i32` | Is global? |
+| `elf_defined_symbols` | `fn(image: [u8]) -> Vec<StrView>` | The defined global and weak names, as an `ar` index lists them; empty for an image `ElfReader.open` refuses |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `elf.init(data_sv)` | `fn(data_sv: Span<u8>) -> Result<(), ElfError>` | Initialize |
-| `elf.parse_sections()` | `fn() -> Result<(), ElfError>` | Parse sections |
-| `elf.get_symbol_name(sym_index)` | `fn(sym_index: i64) -> Option<StrView>` | Get symbol name |
-| `elf.get_symbol_info(sym_index)` | `fn(sym_index: i64) -> u8` | Get symbol info |
-| `elf.symbol_count()` | `fn() -> i64` | Get symbol count |
-| `elf.image()` | `fn() -> Span<u8>` | The whole image, as a span |
-| `elf.find_test_functions()` | `fn() -> i32` | Count global `test_*` functions |
-| `elf.print_test_functions()` | `fn()` | Print test functions |
+| `ElfReader.open` | `fn(image: [u8]) -> Result<ElfReader, ElfError>` | A reader over the image's first symbol table |
+| `reader.symbol_count()` | `fn() -> i64` | Number of symbols |
+| `reader.symbol(i)` | `fn(i: i64) -> Option<ElfSymbol>` | Symbol `i`; None out of range, or when its name does not end inside the string table |
+| `reader.print_test_functions()` | `fn()` | Print the global `test_*` functions |
+| `symbol.is_function()` | `fn() -> bool` | Is it a function? |
+| `symbol.is_global()` | `fn() -> bool` | Is its binding global (not weak)? |
+| `symbol.is_defined()` | `fn() -> bool` | Does this image define it? |
 
 ---
 
