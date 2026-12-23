@@ -41,22 +41,24 @@ the other.
 
 ### 1.2 How clients find a service
 
-There is no general name service. Each service has its own:
+The kernel's registry of service names (§6), and three mechanisms that are
+older:
 
+- **By name.** A server calls `ServiceServe` and a client `ServiceConnect`,
+  each with a SERVICE capability for the name. `svcd.admin` is reached this
+  way.
+- **resolvd** serves the name `resolver`. `ResolverServe` and
+  `ResolverAttach` are its calls: they take the RESOLVER capability, which
+  carries a profile, and give a client the resolver's shared page instead of
+  a channel. When resolvd exits, each client's exchange gets
+  `EVENT_PEER_CLOSE`; a restarted resolvd serves again and clients attach
+  again.
 - **netd** is "the registered service" in a kernel slot; tools reach it
   with `NetAttach`, and a restarted netd takes the same slot.
-- **resolvd** calls `ResolverServe`; clients call `ResolverAttach`. A
-  second server gets `Exist` while the first is alive. When resolvd exits,
-  each client's exchange gets `EVENT_PEER_CLOSE`; a restarted resolvd calls
-  `ResolverServe` again and clients attach again. This is the closest thing
-  to the swap this document wants.
 - **sysfs** services call `sysfs_register(prefix)` and get a SERVICE
   capability as their token. Any process can register any free prefix.
 - **prismd and prism-session** are joined by a channel that init creates
   and hands to both.
-
-`KERNEL_CONTRACT.md` specifies `SYS_SERVICE_REGISTER` (70) and
-`SYS_SERVICE_LOOKUP` (71). Neither is implemented.
 
 ### 1.3 What is missing
 
@@ -66,7 +68,8 @@ There is no general name service. Each service has its own:
   tree with every right.
 - No manifest: what each service holds is written into init's code, the
   kernel's netd path and the services themselves.
-- Two restart policies outside svcd's (resolvd's own, none in init) and three naming mechanisms.
+- Two restart policies outside svcd's (resolvd's own, none in init), and
+  netd's slot and the sysfs prefixes beside the registry of names.
 - No signed packages, no clone of the system (Goliath G3, #5622, not
   built), no way to run two builds of one service side by side.
 
@@ -198,6 +201,10 @@ kind = "connect"
 service = "prismd"
 ```
 
+A `connect` cap may name rights too: words the service it names defines,
+which its server reads in the grant word (§6.2). `svcd.admin` has one,
+`swap`. svcd's own names can't be in `serves`.
+
 The rules:
 
 - **The list is exact.** svcd spawns the service with the exact-caps flag
@@ -316,20 +323,24 @@ A service's clients are not restarted with it. They reconnect (§7.2).
 ### 6.1 One registry, in the kernel
 
 **Decided: one kernel registry replaces the per-service mechanisms**
-(S-D2, #6025).
-It is the implementation of `KERNEL_CONTRACT.md`'s
-`SYS_SERVICE_REGISTER`/`LOOKUP`, which were never built, and of
-ELEVATION.md's P5. It is the generalisation of `ResolverServe`:
+(S-D2, #6025). It is `harland/kernel/src/ipc/service.ritz`, called through
+`ritzlib.service`; [KERNEL_CONTRACT.md](KERNEL_CONTRACT.md) has the calls'
+arguments and errors.
 
 | Call | Needs | Does |
 |---|---|---|
-| `ServiceServe(name, standby)` | SERVICE for `name` with SERVE | registers the caller's inbox for `name`. With no live server it is active; with one it is `Exist`, unless `standby` is set, when it waits as the standby |
+| `ServiceServe(name, standby)` | SERVICE for `name` with SERVE | registers the caller's inbox for `name`. With no live server it is active; with one it is `Exist`, unless `standby` is set, when it waits as the standby. A name has one standby at most |
 | `ServiceHandover(name)` | SERVICE for `name` with HANDOVER | makes the standby the active server, in one step. New connections go to the new server; existing ones stay with the old one |
 | `ServiceConnect(name)` | SERVICE for `name` with CONNECT | a channel to the active server, with the grant word of the caller's capability stamped on the attach, as `ResolverAttach` does |
+| `ServiceNarrow(any, name, rights, grant)` | SERVICE for any name with DERIVE | a capability for `name` alone, with `rights` at most the caller's and that grant word |
+
+A server's exit frees its name. A standby takes over only by a handover,
+never by itself: whoever holds HANDOVER decides.
 
 SERVE comes from the manifest's `serves`, CONNECT from `kind = "connect"`,
-and HANDOVER only svcd holds. A process can't serve a name it wasn't given,
-which closes the ambient half of `sysfs_register` too.
+and HANDOVER only svcd holds: init starts with SERVICE for any name and
+seeds svcd alone with it, and svcd narrows one capability a name into each
+service. A process can't serve a name it wasn't given.
 
 Why not a userspace name service: the name service would itself be a
 service that needs swapping, and nothing could find it while it swapped.
@@ -337,16 +348,26 @@ The registry is small, holds no policy, and its gating is the same
 capability check every other syscall makes.
 
 The registry is not the resolver. resolvd resolves DNS names for clients;
-service names are the kernel's. resolvd moves onto the registry as the
-name `resolver`, and netd as `net` once svcd manages it. `ResolverServe`,
-`ResolverAttach` and the netd slot become wrappers over it, then go.
+service names are the kernel's. resolvd serves the name `resolver`:
+`ResolverServe` and `ResolverAttach` are wrappers over the registry. netd's
+slot is still its own; it becomes the name `net`.
 
 ### 6.2 The grant word
 
 A client's grant word comes from the capability it connected with, never
-from its message. resolvd already serves profiles and the admin right this
-way. `svcd.admin` uses it for the swap right (§11) and `updated` for the
-apply right.
+from its message. resolvd serves profiles and the admin right this way,
+`svcd.admin` the swap right (§11), and `updated` will the apply right.
+
+svcd serves `svcd.admin`; a svcd given another directory serves
+`svcd.admin<dir>` (`svcd.admin/etc/sshd`). `svc` connects, sends one
+request and gets one verdict (`harland/svc/src/svc_admin.ritz`). svcd
+refuses a client whose grant word lacks the swap right before it reads what
+the client sent. The right reaches:
+
+- a service whose manifest says `kind = "connect"`,
+  `service = "svcd.admin"`, `rights = ["swap"]`;
+- the console session of a machine without accounts, which init seeds with
+  it. A session authd makes has none.
 
 ## 7. The swap
 
@@ -688,11 +709,11 @@ The stages:
 
 What runs today (`mode=services`, `tools/test_svcd_boot.sh`): init starts
 `svcd` (`harland/svc/src/svcd.ritz`) in a `system` job, seeded with that job,
-CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE and VF, and restarts it on the §5.3
+CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF and SERVICE, and restarts it on the §5.3
 backoff and budget. svcd parses each manifest
-(`harland/svc/src/svc_manifest.ritz`: the `name`, `exec`, `args`, `restart`
-and `managed` keys and the `namespace`, `channel`, `resolver`, `device`,
-`queue`, `vf` and `job` kinds; a `job` cap is the `system` job, narrowed), starts each service with exact
+(`harland/svc/src/svc_manifest.ritz`: the `name`, `exec`, `args`, `restart`,
+`serves` and `managed` keys and the `namespace`, `channel`, `resolver`,
+`device`, `queue`, `vf`, `job` and `connect` kinds; a `job` cap is the `system` job, narrowed), starts each service with exact
 capabilities in a job of its own, each narrowed to the manifest's rights,
 and on an exit ends the job and restarts it (`harland/svc/src/svc_restart.ritz`).
 Three things differ from the design until their prerequisites land: a seed
@@ -701,11 +722,12 @@ carries GRANT, because the kernel copies only a handle that has it; a
 svcd can't adopt, so init ends `system` when svcd exits and the next svcd
 starts every service afresh.
 
-`svc restart <name> [--binary <path>]` (`harland/svc/src/svc.ritz`) queues
-a request in svcd's requests directory, `<services dir>/requests`, as
-`svc rehearse` and `svc swap` do (`svc_rehearse.ritz`, NETD_LIVE_SWAP.md
-section 4): the request is renamed into place whole, and svcd answers it
-in `<request>.verdict`, `passed` or `refused`. A restart ends the service's job
+`svc restart <name> [--binary <path>]` (`harland/svc/src/svc.ritz`), like
+`svc rehearse`, `svc swap` and `svc handover`, connects to `svcd.admin`
+(§6.2), sends the request (`svc_rehearse.ritz`, NETD_LIVE_SWAP.md section 4)
+and prints svcd's verdict: `passed`, `failed` or `refused`. `svc handover
+<name>` makes a service name's standby its server
+(`tools/test_service_names_boot.sh`). A restart ends the service's job
 and starts it again at once, outside the crash budget. With `--binary`,
 svcd starts the service only if `<path>.sig` is a signed index (§10)
 whose chain holds and whose index (`binary_sig.ritz`) names the service
@@ -717,7 +739,6 @@ copy of the bytes it is recorded against. Roots are the records in
 `/etc/keys/root/` (a DEV chain refused)
 and `/etc/keys/dev/`, which only a development image carries and through
 which a DEV chain is trusted (`svc_trust.ritz`). `pkgsign --cert C --key K
---service NAME <binary>` writes `<binary>.sig`. Until the registry (§6)
-and `svcd.admin` (S4), any process may ask: the signature, not the asker,
-decides what runs, and the cert sequence ratchet waits for S2's installed
-state.
+--service NAME <binary>` writes `<binary>.sig`. The swap right
+says who may ask, and the signature what may run; the cert sequence ratchet
+waits for S2's installed state.

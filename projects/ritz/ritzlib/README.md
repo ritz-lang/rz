@@ -179,6 +179,7 @@ pub fn main() -> i32
 | `regex.ritz` | `ritzlib.regex` | regular expressions that run in linear time. |
 | `result.ritz` | `ritzlib.result` | `Result<T, E>`, a success value or an error |
 | `sched.ritz` | `ritzlib.sched` | giving up the CPU until the next turn |
+| `service.ritz` | `ritzlib.service` | named services: serve a name, or connect to its server (Harland) |
 | `sha256.ritz` | `ritzlib.sha256` | SHA-256 (FIPS 180-4) over bytes, as a digest or hex text |
 | `shlex.ritz` | `ritzlib.shlex` | POSIX shell word splitting and quoting |
 | `shm.ritz` | `ritzlib.shm` | anonymous shared memory as a grantable capability (Harland) |

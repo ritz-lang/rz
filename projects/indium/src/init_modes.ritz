@@ -20,6 +20,7 @@ import ritzlib.instant { Instant }
 import ritzlib.job { Job }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.service { service_narrow }
 import ritzlib.span { Span, span_from_vec, span_of_bytes }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
@@ -30,8 +31,9 @@ import init_caps {
     Holder, INIT_AUDIO_HANDLE, INIT_CHANNEL_HANDLE, INIT_DEVICE_HANDLE, INIT_DISPLAY_HANDLE,
     INIT_GPU_HANDLE, INIT_HYPERVISOR_HANDLE, INIT_INPUT_HANDLE, INIT_NAMESPACE_HANDLE,
     INIT_POWER_HANDLE, INIT_QUEUE_HANDLE, INIT_RESOLVER_HANDLE, INIT_ROOT_JOB_HANDLE,
-    INIT_VF_HANDLE,
+    INIT_SERVICE_HANDLE, INIT_VF_HANDLE, LOCAL_ADMIN_RIGHTS, SVCD_SERVICE_RIGHTS,
 }
+import svc.svc_admin { ADMIN_SWAP, admin_service }
 import svc.supervised_netd { kernel_netd_runs, wait_for_handover }
 import svc.svc_log { SERVICES_LOG }
 import svc.svc_restart { Restarts, Verdict, restarts_new }
@@ -78,6 +80,14 @@ impl LentCap
         let handle: CapHandle = CapHandle.from_packed(packed).narrow(rights)?
         Ok(LentCap { handle: handle })
 
+    # The capability to have the svcd of the manifests in `services_dir`
+    # swap and restart its services.
+    fn admin_of(services_dir: StrView) -> Result<LentCap, Errno>
+        let any: CapHandle = CapHandle.from_packed(INIT_SERVICE_HANDLE)
+        let name: String = admin_service(services_dir)
+        let handle = service_narrow(@any, name.as_view(), LOCAL_ADMIN_RIGHTS, ADMIN_SWAP)?
+        Ok(LentCap { handle: handle })
+
     # Seed this copy into `cmd`'s child at the next seed index.
     fn seed_into(self: @LentCap, cmd: @&Command) -> Result<(), Errno>
         cmd.seed_cap(@self.handle)
@@ -103,9 +113,11 @@ fn spawn_lending(cmd: @&Command, packed: u64, holder: Holder) -> Result<Child, E
     cmd.spawn()
 
 # Spawn `session` as the first process of a user session no one logged in to,
-# holding the session's GPU and AUDIO, with the environment a login of the
-# image's default account gets. The account's home is made when it is
-# missing; a session starts without one that can't be.
+# holding the session's GPU and AUDIO and the right to administer the services
+# of each svcd init may start, with the environment a login of the image's
+# default account gets. The account's home is made when it is missing; a
+# session starts without one that can't be. A session authd makes has no
+# right to administer services.
 fn spawn_session(session: Command) -> Result<Child, Errno>
     let home: String = home_of(DEFAULT_ACCOUNT)
     match mkdir_all(home.as_view())
@@ -117,6 +129,10 @@ fn spawn_session(session: Command) -> Result<Child, Errno>
         env.push(entries[i].as_view())
     var cmd: Command = session
     cmd.environment(span_from_vec<StrView>(@env))
+    let services: LentCap = LentCap.admin_of(SERVICES_DIR)?
+    let sshd: LentCap = LentCap.admin_of(SSHD_SERVICES_DIR)?
+    services.seed_into(@&cmd)?
+    sshd.seed_into(@&cmd)?
     spawn_with_devices(@&cmd, Holder.Session)
 
 # Spawn authd, holding the GPU and AUDIO it seeds each session with.
@@ -497,8 +513,7 @@ pub fn services_mode() -> i32
                 return stay_alive()
 
 # Start svcd in a new `system` job and wait for it; then end the job, and
-# every service in it. svcd holds the job with every right and init's
-# CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE and VF, and nothing else.
+# every service in it. svcd holds what svcd_command seeds and nothing else.
 fn run_svcd(root: @Job) -> Result<i32, Errno>
     let system: Job = root.create_child()?
     let ran: Result<i32, Errno> = spawn_svcd(@system)
@@ -510,7 +525,8 @@ fn run_svcd(root: @Job) -> Result<i32, Errno>
 
 fn spawn_svcd(system: @Job) -> Result<i32, Errno>
     let args: [1]StrView = [SVCD_PATH]
-    var cmd: Command = svcd_command(system, @args)?
+    let names: LentCap = LentCap.narrowed(INIT_SERVICE_HANDLE, SVCD_SERVICE_RIGHTS)?
+    var cmd: Command = svcd_command(system, @args, @names)?
     var child: Child = cmd.spawn()?
     print("[init] svcd started (pid {child.pid()})\n")
     child.wait()
@@ -589,7 +605,12 @@ fn start_svcd_beside(dir: StrView, what: StrView, log: ServicesLog) -> bool
             print("[init] no job for {what} (errno {e.code()})\n")
             return false
     let args: [2]StrView = [SVCD_PATH, dir]
-    var cmd: Command = match svcd_command(@system, @args)
+    let names: LentCap = match LentCap.narrowed(INIT_SERVICE_HANDLE, SVCD_SERVICE_RIGHTS)
+        Ok(n) => n
+        Err(e) =>
+            print("[init] no service names for {what} (errno {e.code()})\n")
+            return false
+    var cmd: Command = match svcd_command(@system, @args, @names)
         Ok(c) => c
         Err(e) =>
             print("[init] {what} did not start (errno {e.code()})\n")
@@ -644,10 +665,12 @@ fn start_svclog(input: @Fd) -> Result<Child, Errno>
     cmd.seed_cap(@namespace)?
     cmd.spawn()
 
-# svcd's command line `args` in `system`, holding the job with every right
-# and init's CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE and VF, and
-# nothing else.
-fn svcd_command(system: @Job, args: Span<StrView>) -> Result<Command, Errno>
+# svcd's command line `args` in `system`, holding the job with every right,
+# init's CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE and VF, and `names`, its
+# SERVICE for any name, and nothing else.
+fn svcd_command(
+    system: @Job, args: Span<StrView>, names: @LentCap
+) -> Result<Command, Errno>
     var cmd: Command = command(SVCD_PATH, args)
     cmd.in_job(system)
     cmd.exact_caps()
@@ -660,6 +683,7 @@ fn svcd_command(system: @Job, args: Span<StrView>) -> Result<Command, Errno>
     for packed in seeds
         let handle: CapHandle = CapHandle.from_packed(packed)
         cmd.seed_cap(@handle)?
+    names.seed_into(@&cmd)?
     Ok(cmd)
 
 # authd's command line `args`, holding the capabilities

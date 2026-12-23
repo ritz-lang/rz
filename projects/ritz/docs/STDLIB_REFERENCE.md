@@ -3365,11 +3365,12 @@ filesystem `CAP_RIGHT_READ` (1), `CAP_RIGHT_WRITE` (2), `CAP_RIGHT_EXECUTE`
 (4), `CAP_RIGHT_CREATE` (512), `CAP_RIGHT_DELETE` (1024) and `CAP_RIGHT_LIST`
 (2048); `CAP_RIGHT_DERIVE` (16) allows `narrow`. The types a caller asks
 about are `CAP_TYPE_CHANNEL` (2), `CAP_TYPE_NAMESPACE` (7),
-`CAP_TYPE_POWER` (11), `CAP_TYPE_DISPLAY` (12) and `CAP_TYPE_RESOLVER` (14).
+`CAP_TYPE_SERVICE` (10), `CAP_TYPE_POWER` (11), `CAP_TYPE_DISPLAY` (12) and `CAP_TYPE_RESOLVER` (14).
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `h.from_packed(packed)` | `fn(u64) -> CapHandle` | The handle a register or message field carries; the kernel's invalid index is `0xFFFFFFFF` |
+| `h.from_syscall(rc)` | `fn(i64) -> Result<CapHandle, Errno>` | The handle a syscall returned packed, or the errno a small negative return names: for the wrappers of the calls that make a handle |
 | `h.packed()` | `fn() -> u64` | The packed form to pass to a syscall: index in the low half, generation in the high half |
 | `h.is_valid()` | `fn() -> bool` | False for the kernel's invalid handle |
 | `h.grant(target_pid, rights)` | `fn(u32, u32) -> Result<CapHandle, Errno>` | Give `target_pid` a copy intersected with `rights`; `Err(Perm)` without `CAP_RIGHT_GRANT` or when the target has no table, `Err(NoMem)` when it is full |
@@ -3763,11 +3764,14 @@ payload bytes. `recv` is non-blocking and answers `Err(Again)` when the
 queue is empty. A server with nothing left to read parks on a `Watch` of
 its endpoints, its pipe and pty fds (and, for the display server, the input
 device) instead of sleeping between polls: a message, a closed peer, bytes
-to read or a key wakes it.
+to read or a key wakes it. The server of a named service (`ritzlib.service`)
+parks with `wait_clients`, which also gives it the clients that connected.
 
 **Targets**: Harland only.
 
 ```ritz
+import ritzlib.cap { CapHandle }
+
 pub struct MessageHeader
     msg_type: u32
     flags: u32
@@ -3781,6 +3785,11 @@ pub struct Message
 pub struct Received
     sender: u32
     len: i64
+
+pub struct Client
+    channel: CapHandle
+    grant: u32
+    service: u32
 ```
 
 | Function | Signature | Description |
@@ -3800,13 +3809,16 @@ pub struct Received
 | `w.add_children()` | `fn()` | Watch this process's children too: an exit wakes the wait once; `Child.try_wait` reaps |
 | `w.endpoints()` | `fn() -> i64` | How many endpoints are watched |
 | `w.fds()` | `fn() -> i64` | How many fds are watched |
-| `w.wait(timeout)` | `fn(Duration) -> Result<bool, Errno>` | Park until an endpoint has a message or lost its peer, an fd or stdin can be read (bytes, or the other side gone), input has a record, or a watched child has exited (`Ok(true)`), or the timeout (`Ok(false)`); takes nothing. `Err(Perm)` for an endpoint without RECV or input without the capability, `Err(BadF)` for an fd that is no pipe read end or pty |
+| `w.wait(timeout)` | `fn(Duration) -> Result<bool, Errno>` | Park until an endpoint has a message or lost its peer, an fd or stdin can be read (bytes, or the other side gone), input has a record, or a watched child has exited (`Ok(true)`), or the timeout (`Ok(false)`); takes nothing. `Err(Perm)` for an endpoint without RECV or input without the capability, `Err(BadF)` for an fd that is no pipe read end or pty. A client that connects to a service this process serves does not end it and is not lost |
+| `w.wait_clients(timeout)` | `fn(Duration) -> Result<Vec<Client>, Errno>` | `wait`, ended by a client's connecting too: the clients that did, in order, and none when something else ended the wait. Each `Client` has its `channel`, now the server's to close, the `grant` word of the capability it connected with, and the `service` id `service_serve` gave |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `Message.new` | `fn(msg_type: u32) -> Message` | An empty message of that type |
 | `m.write_u32(off, value)` | `fn(i64, u32) -> bool` | Big-endian into the payload; false when four bytes do not fit at `off` |
 | `m.read_u32(off)` | `fn(i64) -> Option<u32>` | The field at `off`, or `None` when it does not fit |
+| `m.set_text(text)` | `fn(StrView) -> bool` | Make the text the whole payload; false when it does not fit |
+| `m.text()` | `fn() -> Option<StrView>` | The payload as text, viewing the message; `None` when the sender's header claims more than a payload holds |
 | `m.set_payload_len(n)` | `fn(i64)` | Clamped to `0..MSG_MAX_PAYLOAD` |
 | `m.msg_type()` / `m.set_msg_type(t)` | `fn() -> u32` / `fn(u32)` | The header type |
 | `m.seq()` / `m.set_seq(n)` | `fn() -> u32` / `fn(u32)` | The header sequence number |
@@ -3848,6 +3860,70 @@ fn park(client: @CapHandle) -> bool
     match watch.wait(duration_ms(100))
         Ok(ready) => ready
         Err(_) => false
+```
+
+---
+
+### service
+
+**Module**: `ritzlib.service`
+
+Named services on Harland (harland `docs/SUPERVISOR.md` section 6). The
+kernel keeps one registry: a name has one active server and at most one
+standby, and a client that connects by name gets a channel (`ritzlib.ipc`)
+to whichever process serves it now. A handover moves the name for the next
+client; a channel already made stays with the process that has it, and a
+server's exit frees the name.
+
+Each call needs a SERVICE capability for the name, with `CAP_RIGHT_SERVE`
+(131072), `CAP_RIGHT_CONNECT` (262144) or `CAP_RIGHT_HANDOVER` (524288). svcd
+gives them out from a service's manifest. The capability also carries the
+**grant word** the server reads from `Client.grant`: what the client may ask
+for comes from its capability, never from its message.
+
+**Targets**: Linux has no registry: every call is `Err(NoSys)` there. A name
+that is empty, longer than 64 bytes or not printable ASCII without spaces is
+`Err(Inval)` on either target.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `is_service_name` | `fn(StrView) -> bool` | Whether a service can have the name |
+| `service_serve` | `fn(StrView) -> Result<u32, Errno>` | Serve the name: the service's id. `Err(Exist)` while another live process does, `Err(Perm)` without SERVE for it |
+| `service_standby` | `fn(StrView) -> Result<Seat, Errno>` | Serve the name, or wait to: `Seat.Active(id)` when nothing serves it, else `Seat.Standby(id)` until a handover. `Err(Exist)` when another standby waits |
+| `service_handover` | `fn(StrView) -> Result<(), Errno>` | Make the standby the active server in one step. `Err(NoDev)` without a live standby, `Err(Perm)` without HANDOVER |
+| `service_connect` | `fn(StrView) -> Result<CapHandle, Errno>` | A channel to the active server. `Err(NoDev)` when nothing serves the name, `Err(Again)` when its server has too many clients waiting, `Err(Perm)` without CONNECT, `Err(NoMem)` without room for the channel, `Err(Inval)` for the caller's own name |
+| `service_connect_within` | `fn(StrView, Duration) -> Result<CapHandle, Errno>` | `service_connect`, tried again for that long while it is `NoDev` or `Again`: how a client rides out its server's restart |
+| `service_narrow` | `fn(any: @CapHandle, name: StrView, rights: u32, grant: u32) -> Result<CapHandle, Errno>` | A capability for one name, from the one for every name: `rights` as far as `any` holds them, and the grant word its connections carry. `Err(Perm)` when `any` is another capability or lacks DERIVE, `Err(NoMem)` without room |
+
+```ritz
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.ipc { Client, Message, Watch, recv_within, send }
+import ritzlib.result { Result }
+import ritzlib.service { service_connect_within, service_serve }
+import ritzlib.time { duration_ms, duration_secs }
+
+# Serve `echo` until something fails, answering each client's first message.
+fn serve_echo() -> Result<(), Errno>
+    let _ = service_serve("echo")?
+    let watch: Watch = Watch.new()
+    loop
+        for client in watch.wait_clients(duration_secs(60))?
+            answer(@client)
+
+fn answer(client: @Client)
+    var msg: Message = Message.new(0)
+    if recv_within(@client.channel, @&msg, duration_ms(100)).is_ok()
+        let _ = send(@client.channel, @msg)
+    let _ = client.channel.close()
+
+# One message to `echo` and its answer.
+fn ask_echo(msg: @&Message) -> Result<(), Errno>
+    let server: CapHandle = service_connect_within("echo", duration_secs(10))?
+    defer server.close()
+    send(@server, msg)?
+    let _ = recv_within(@server, msg, duration_secs(1))?
+    Ok(())
 ```
 
 ---

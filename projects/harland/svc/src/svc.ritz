@@ -1,79 +1,93 @@
-# svc: ask svcd to rehearse a candidate binary, swap a service to it, or
-# restart a service, from a signed binary if one is named
-# (docs/NETD_LIVE_SWAP.md section 4, src/svc_rehearse.ritz).
+# svc: ask svcd to rehearse a candidate binary, swap a service to it,
+# restart a service, from a signed binary if one is named, or hand a service
+# name over to its standby (docs/NETD_LIVE_SWAP.md section 4,
+# src/svc_rehearse.ritz).
 #
 #     svc rehearse netd --binary /home/me/netd --state
 #     svc swap netd --binary /home/me/netd
 #     svc restart netd --binary /home/me/netd
+#     svc handover echo
 #
-# It queues the request in svcd's requests directory, waits for svcd's
-# verdict and prints it. Exit 0 when the rehearsal passed or the swap or
-# restart was made, 1 when it failed or was refused, 2 for a bad command line, 3 when
-# the request could not be queued or svcd did not answer.
+# It connects to svcd.admin (src/svc_admin.ritz), sends the request, waits
+# for svcd's verdict and prints it. Exit 0 when the rehearsal passed or the
+# swap, restart or handover was made, 1 when it failed or was refused, which
+# it is without the right to administer svcd's services, 2 for a bad command
+# line, 3 when svcd did not answer.
 
-import ritzlib.fs { path_join, read_file, rename, unlink, write_file }
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.ipc { Message, recv_within, send }
 import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.service { service_connect_within }
 import ritzlib.span { Span }
-import ritzlib.string { String, string_new }
+import ritzlib.string { String }
 import ritzlib.strview { StrView }
-import ritzlib.time { sleep_ms }
-import ritzlib.timer { now_millis }
-import svc_manifest { DEFAULT_SERVICES_DIR }
+import ritzlib.time { Duration, duration_ms }
+import svc_admin { DEFAULT_SERVICES_DIR, MSG_REQUEST, admin_service }
 import svc_rehearse {
-    Invocation, Outcome, REQUEST_SUFFIX, USAGE_REHEARSE, USAGE_RESTART, USAGE_SWAP,
-    outcome_of, parse_invocation,
+    Invocation, Outcome, USAGE_HANDOVER, USAGE_REHEARSE, USAGE_RESTART, USAGE_SWAP, outcome_of,
+    parse_invocation,
 }
-import svcd_trial { REHEARSAL_LIMIT_MS, requests_dir, verdict_path }
+import svcd_trial { REHEARSAL_LIMIT_MS }
 
 const EXIT_PASSED: i32 = 0
 const EXIT_FAILED: i32 = 1
 const EXIT_USAGE: i32 = 2
 const EXIT_NO_ANSWER: i32 = 3
-# svcd looks at its queue twice a second and a rehearsal has
-# REHEARSAL_LIMIT_MS; the rest is the copy and the start.
+# How long svc looks for a svcd that is not up yet, or is busy with others.
+const CONNECT_LIMIT_MS: i64 = 10000
+# A rehearsal has REHEARSAL_LIMIT_MS; the rest is the copy and the start.
 const ANSWER_LIMIT_MS: i64 = REHEARSAL_LIMIT_MS + 15000
-const ANSWER_POLL_MS: i64 = 100
-const PART_SUFFIX: StrView = ".part"
 
 pub fn main(args: Span<StrView>) -> i32
     let inv: Invocation = match parse_invocation(args, DEFAULT_SERVICES_DIR)
         Ok(i) => i
         Err(e) =>
             let why: String = e.describe()
-            eprint("svc: {why.as_view()}\n{USAGE_REHEARSE}\n{USAGE_SWAP}\n{USAGE_RESTART}\n")
+            eprint("svc: {why.as_view()}\n{USAGE_REHEARSE}\n{USAGE_SWAP}\n")
+            eprint("{USAGE_RESTART}\n{USAGE_HANDOVER}\n")
             return EXIT_USAGE
-    let queue: String = requests_dir(inv.dir)
-    var name: String = string_new()
-    format_into(@&name, "{inv.request.service.as_view()}-{now_millis()}")
-    var part: String = path_join(queue.as_view(), name.as_view())
-    part.push_str(PART_SUFFIX)
-    var path: String = path_join(queue.as_view(), name.as_view())
-    path.push_str(REQUEST_SUFFIX)
-    # Written whole, then renamed: svcd never reads half a request.
-    let text: String = inv.request.text()
-    match write_file(part.as_view(), text.as_view())
+    var msg: Message = Message.new(MSG_REQUEST)
+    if not msg.set_text(inv.request.text().as_view())
+        eprint("svc: the request is too long\n")
+        return EXIT_USAGE
+    let name: String = admin_service(inv.dir)
+    let patience: Duration = duration_ms(CONNECT_LIMIT_MS)
+    let svcd: CapHandle = match service_connect_within(name.as_view(), patience)
+        Ok(channel) => channel
+        Err(e) => return refused_by(name.as_view(), e)
+    match ask(@svcd, @&msg)
         Ok(_) => pass
         Err(e) =>
-            eprint("svc: cannot queue a request in {queue.as_view()}: {e.name()}\n")
+            eprint("svc: {name.as_view()} did not answer: {e.name()}\n")
             return EXIT_NO_ANSWER
-    match rename(part.as_view(), path.as_view())
+    let line: StrView = msg.text().unwrap_or("")
+    print("{line}")
+    exit_of(outcome_of(line))
+
+# Why there is no channel to `name`, on stderr: svc's exit status for it.
+fn refused_by(name: StrView, e: Errno) -> i32
+    match e
+        Perm =>
+            eprint("svc: refused: no right to connect to {name}\n")
+            EXIT_FAILED
+        _ =>
+            eprint("svc: cannot reach {name}: {e.name()}\n")
+            EXIT_NO_ANSWER
+
+# Send `msg` to `svcd` and wait for the verdict, which replaces it. svcd
+# answers a client it refuses before reading its request and hangs up, so
+# the send may find nobody there while the verdict is already here.
+fn ask(svcd: @CapHandle, msg: @&Message) -> Result<(), Errno>
+    match send(svcd, msg)
         Ok(_) => pass
         Err(e) =>
-            let _ = unlink(part.as_view())
-            eprint("svc: cannot queue a request in {queue.as_view()}: {e.name()}\n")
-            return EXIT_NO_ANSWER
-    let verdict: String = verdict_path(path.as_view())
-    let started: i64 = now_millis()
-    while now_millis() - started < ANSWER_LIMIT_MS
-        match read_file(verdict.as_view())
-            Ok(line) =>
-                let _ = unlink(verdict.as_view())
-                print("{line.as_view()}")
-                return exit_of(outcome_of(line.as_view()))
-            Err(_) => sleep_ms(ANSWER_POLL_MS)
-    let _ = unlink(path.as_view())
-    eprint("svc: svcd did not answer in {ANSWER_LIMIT_MS} ms\n")
-    EXIT_NO_ANSWER
+            match e
+                Pipe => pass
+                _ => return Err(e)
+    let _ = recv_within(svcd, msg, duration_ms(ANSWER_LIMIT_MS))?
+    Ok(())
 
 fn exit_of(outcome: Option<Outcome>) -> i32
     match outcome
