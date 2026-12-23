@@ -114,7 +114,7 @@ AREAS = {
     "queue": ["sys_queue_grant_handler"],
     # VfGrant (0x80C): the NIC's owner gives an SR-IOV VF to a VF holder.
     "vf": ["sys_vf_grant_handler"],
-    # TraceRead (0xB13): one process's syscall events, behind the trace capability.
+    # TraceRead (0xB13): one process's syscall events, behind TRACE on its job.
     "trace": ["sys_trace_read_handler"],
     # DrvIrqWait (220)
     "driver": ["drv_irq_wait_park_count", "sys_drv_irq_wait_handler",

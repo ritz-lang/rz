@@ -3405,8 +3405,10 @@ under init's root job. A `Job` is a JOB capability handle; its rights say
 what the holder may do: `JOB_RIGHT_CREATE` (512) make a child job,
 `JOB_RIGHT_SPAWN` (128) start a process inside it (`Command.in_job`),
 `JOB_RIGHT_KILL` (256) end it and every job under it, `JOB_RIGHT_INSPECT`
-(8192) list its processes, `JOB_RIGHT_GRANT` (8) pass the handle on and
-`JOB_RIGHT_DERIVE` (16) make a narrower copy. `CAP_TYPE_JOB` is 6 and
+(8192) list its processes, `JOB_RIGHT_TRACE` (131072) read the syscall
+events of a process in it or in a job under it (`ritzlib.trace`),
+`JOB_RIGHT_GRANT` (8) pass the handle on and `JOB_RIGHT_DERIVE` (16) make a
+narrower copy. `CAP_TYPE_JOB` is 6 and
 `ROOT_JOB_ID` is 1.
 
 **Targets**: Linux has no jobs: every call is `Err(NoSys)` there.
@@ -3548,11 +3550,12 @@ Read one process's syscall events (Harland; `Err(NoSys)` on Linux). The
 kernel keeps a ring of events per process. `trace_read` copies the oldest
 events into the caller's span, at most `TRACE_RING_EVENTS` per call, and
 reports how many the ring dropped since the previous read. The caller needs
-the trace capability (`projects/harland/docs/TRACING.md`).
+`JOB_RIGHT_TRACE` (`ritzlib.job`) on the process's job or on a job above it
+(`projects/harland/docs/TRACING.md`).
 
 | Function | Signature | What it does |
 |----------|-----------|--------------|
-| `trace_read` | `fn(pid: u64, out: [SyscallEvent]) -> Result<TraceDrain, Errno>` | Copy `pid`'s oldest events into `out`: `count` written and `dropped` since the previous read; `Err(Inval)` for an empty span, `Err(Perm)` without the trace capability |
+| `trace_read` | `fn(pid: u64, out: [SyscallEvent]) -> Result<TraceDrain, Errno>` | Copy `pid`'s oldest events into `out`: `count` written and `dropped` since the previous read; `Err(Inval)` for an empty span, `Err(Perm)` without `JOB_RIGHT_TRACE` over its job, or for no such pid |
 
 The caller owns `out`; the first `TraceDrain.count` events are the read's.
 
@@ -3564,7 +3567,7 @@ pub fn main() -> i32
     var events: [TRACE_RING_EVENTS]SyscallEvent
     match trace_read(1, @events)
         Ok(_) => pass                  # events copied, and how many the ring dropped
-        Err(_) => pass                 # Perm without the trace capability, NoSys off Harland
+        Err(_) => pass                 # Perm without JOB_RIGHT_TRACE over its job, NoSys off Harland
     0
 ```
 
