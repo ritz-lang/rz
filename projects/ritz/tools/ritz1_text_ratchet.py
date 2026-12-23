@@ -33,6 +33,9 @@ hand-written file under ritz1/src, what is left of the old form:
     out_params   a parameter a fn writes its result back through: the
                  standard_report out-param rule, applied to every fn, a
                  private one included (S-RESULT-3: return the value)
+    unwrap_sentinel
+                 `.unwrap_or(` a negative literal, `-1` or `0 - 1`
+                 (S-RESULT-1: `match` the Option, or pass it on with `?`)
     globals      a module-level `var`         (S-ORG-4: state is a field of the
                  context it belongs to, passed to what reads it)
 
@@ -83,6 +86,7 @@ COLUMNS = (
     "memmove",
     "i32_flags",
     "out_params",
+    "unwrap_sentinel",
     "globals",
 )
 
@@ -100,6 +104,9 @@ _U8_DECL = re.compile(r"(?:^|;)\s*(?:pub\s+)?(?:var|let)\s+\w+\s*:\s*\*u8\b")
 # A field: an indented `name: <type>` alone on its line (no `=`, no struct
 # literal's `{`), whose type names `*u8` anywhere: `p: *u8`, `f: fn(*u8) -> i32`.
 _U8_FIELD = re.compile(r"^\s+\w+\s*:\s*[^={]*\*u8\b[^={]*$")
+
+# An Option collapsed to a negative number, which the next line tests for.
+_UNWRAP_SENTINEL = re.compile(r"\.unwrap_or\(\s*(?:0\s*)?-\s*\d+\s*\)")
 
 # Module state: a `var` in column 0.
 _GLOBAL = re.compile(r"^(?:pub\s+)?var\s")
@@ -119,7 +126,7 @@ _FLAG_LOCAL = re.compile(
     rf"(?:{_BIT}|.*\bas\s+i32|if\s.*\bthen\s+{_BIT}\s+else\s+{_BIT})\s*$"
 )
 _FN_HEAD = re.compile(r"^(\s*)(?:pub\s+)?fn\s+(\w+)")
-_RETURN = re.compile(r"^\s*return\b\s*(.*?)\s*$")
+_RETURN = re.compile(r"^\s*(?:.*=>\s*)?return\b\s*(.*?)\s*$")
 _ARM = re.compile(r"^.*=>\s*(.*)$")
 _IF_BIT = re.compile(rf"^if\s.*\bthen\s+{_BIT}\s+else\s+{_BIT}$")
 # A comparison or a logical operator (not a shift), or a call that answers a
@@ -251,6 +258,7 @@ def count_file(text: str) -> dict[str, int]:
         out["free"] += len(_FREE.findall(line))
         for name, call in _RAW_CALLS.items():
             out[name] += len(call.findall(line))
+        out["unwrap_sentinel"] += len(_UNWRAP_SENTINEL.findall(line))
         out["globals"] += 1 if _GLOBAL.match(line) else 0
         if _FN_LINE.match(line):
             out["u8_params"] += line.count("*u8")

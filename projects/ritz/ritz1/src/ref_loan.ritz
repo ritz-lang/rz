@@ -112,7 +112,7 @@ fn rl_is_vec_or_string(t: SemaTy) -> bool
 # --- Places ----------------------------------------------------------------------
 
 # The index of the local whose storage the place `e0` is in, reached by fields and
-# indexes with no pointer or reference on the way, or -1.  An index into a Vec
+# indexes with no pointer or reference on the way, or None.  An index into a Vec
 # counts as a step of its place (R11a): `@vs[0]` is a loan of `vs[_]`, and a write
 # into `vs[0].a` is a write inside it.
 fn rl_root(sm: @&Sema, e0: *Expr) -> Option<i32>
@@ -229,8 +229,6 @@ fn rl_eprint_place(e: *Expr)
 # live `@` of an overlapping one, as a mutable borrow does).  1 if there's no
 # conflict, so the borrow can be lent; 0 otherwise.
 fn rl_use(sm: @&Sema, line: i32, col: i32, root: i32, place: *Expr, mutable: i32, what: i32) -> bool
-    if root < 0
-        return false
     let l: *RefLoan = rl_conflict(sm, root, place, mutable)
     if l == null
         return true
@@ -266,10 +264,16 @@ fn rl_use(sm: @&Sema, line: i32, col: i32, root: i32, place: *Expr, mutable: i32
 pub fn ref_loan_move_conflict(sm: @&Sema, place: *Expr) -> bool
     if place == null
         return false
-    let root: i32 = rl_root(sm, place).unwrap_or(-1)
-    if root < 0
-        return false
+    let root: i32 = match rl_root(sm, place)
+        Some(v) => v
+        None => return false
     not rl_use(sm, place.span.line, place.span.col, root, place, 1, 2)
+
+# rl_use of a write to `place`, on local `root`; nothing when it has none.
+fn rl_use_write(sm: @&Sema, line: i32, col: i32, root: Option<i32>, place: *Expr)
+    match root
+        Some(at) => rl_use(sm, line, col, at, place, 1, 1)
+        None => pass
 
 # --- Borrows -----------------------------------------------------------------------
 
@@ -312,9 +316,11 @@ fn rl_args(sm: @&Sema, a0: *Expr, f: *FnDef, p0: *Param)
     while a != null
         if p != null
             if rl_param_lends(sm, f, p) and rl_lends_place(sm, a, p)
-                let root: i32 = rl_root(sm, a).unwrap_or(-1)
-                if rl_use(sm, a.span.line, a.span.col, root, a, 1, 0)
-                    rl_add(sm, root, a, 1, RL_ARG)
+                match rl_root(sm, a)
+                    Some(root) =>
+                        if rl_use(sm, a.span.line, a.span.col, root, a, 1, 0)
+                            rl_add(sm, root, a, 1, RL_ARG)
+                    None => pass
             p = p.next
         rl_walk(sm, a)
         a = a.next
@@ -337,7 +343,9 @@ fn rl_receiver(sm: @&Sema, e: *Expr, p: *Param)
         None => return
     if ref_is_pointer(t.kind)
         return
-    rl_use(sm, e.left.span.line, e.left.span.col, rl_root(sm, e.left).unwrap_or(-1), e.left, 1, 0)
+    match rl_root(sm, e.left)
+        Some(root) => rl_use(sm, e.left.span.line, e.left.span.col, root, e.left, 1, 0)
+        None => pass
 
 # True when `e` is `E.V(..)` of a user enum `E` (no local or global named E).
 pub fn rl_qualified_variant(sm: @&Sema, e: *Expr) -> bool
@@ -345,9 +353,6 @@ pub fn rl_qualified_variant(sm: @&Sema, e: *Expr) -> bool
     if q == null or q.kind != ExprKind.Ident
         return false
     if sema_find_local(sm, q.ident) != null or sbk_global(sm, q.ident) != null
-        return false
-    let ei: i32 = enum_find(sm.pctx, q.ident).unwrap_or(-1)
-    if ei < 0
         return false
     enum_variant_index(sm.pctx, q.ident, e.ident).is_some()
 
@@ -416,9 +421,11 @@ fn rl_walk(sm: @&Sema, e: *Expr)
                 var mutable: i32 = 0
                 if e.op == OpKind.AddrMut
                     mutable = 1
-                let root: i32 = rl_root(sm, e.operand).unwrap_or(-1)
-                if rl_use(sm, e.span.line, e.span.col, root, e.operand, mutable, 0) and sm.loans.args_depth > 0
-                    rl_add(sm, root, e.operand, mutable, RL_ARG)
+                match rl_root(sm, e.operand)
+                    Some(root) =>
+                        if rl_use(sm, e.span.line, e.span.col, root, e.operand, mutable, 0) and sm.loans.args_depth > 0
+                            rl_add(sm, root, e.operand, mutable, RL_ARG)
+                    None => pass
             rl_walk(sm, e.operand)
         ExprKind.Binary | ExprKind.Index | ExprKind.Range =>
             if not e.shares_left
@@ -438,23 +445,25 @@ fn rl_index_step(sm: @&Sema, e: *Expr)
     let st: *IndexStep = e.index_step
     if st.place == null
         return
-    let root: i32 = rl_root(sm, st.place).unwrap_or(-1)
     if st.addr == 1
         # `@m[k]` / `@&m[k]`, as the `@x` of rl_walk.
         let mutable: i32 = (st.use == IndexUse.AddrMut) as i32
-        if rl_use(sm, e.span.line, e.span.col, root, st.place, mutable, 0) and sm.loans.args_depth > 0
-            rl_add(sm, root, st.place, mutable, RL_ARG)
+        match rl_root(sm, st.place)
+            Some(root) =>
+                if rl_use(sm, e.span.line, e.span.col, root, st.place, mutable, 0) and sm.loans.args_depth > 0
+                    rl_add(sm, root, st.place, mutable, RL_ARG)
+            None => pass
         return
     match st.use
-        Assign | Compound => rl_use(sm, st.at.line, st.at.col, root, st.place, 1, 1)
+        Assign | Compound => rl_use_write(sm, st.at.line, st.at.col, rl_root(sm, st.place), st.place)
         FieldStore =>
             # `m[k].f… = x`: a write of the place `m[k].f…` when
-            # each field's owner is a struct held by value.  `root` is m[k]'s:
+            # each field's owner is a struct held by value.  The root is m[k]'s:
             # rl_root can't type the copied chain above it.
             match rl_store_ty(sm, st.place.left, e)
                 Some(b) =>
                     if b.kind == TypeKind.Struct
-                        rl_use(sm, st.at.line, st.at.col, rl_root(sm, rl_store_index(st.place)).unwrap_or(-1), st.place, 1, 1)
+                        rl_use_write(sm, st.at.line, st.at.col, rl_root(sm, rl_store_index(st.place)), st.place)
                 None => pass
         Read | AddrMut => pass
 
@@ -478,9 +487,7 @@ fn rl_store_ty(sm: @&Sema, p: *Expr, call: *Expr) -> Option<SemaTy>
     let st: *StructDef = sema_find_struct(sm, b.name)
     if st == null
         return None
-    let fi: i32 = find_field_index(st, p.ident).unwrap_or(-1)
-    if fi < 0
-        return None
+    let fi: i32 = find_field_index(st, p.ident)?
     rs_of_field(get_field_type(st, fi))
 
 pub fn rl_expr_ident(e: *Expr, name_sv: StrView)
@@ -500,22 +507,22 @@ fn rl_write(sm: @&Sema, stmt: *Stmt)
     var root: Expr
     var member: Expr
     var element: Expr
-    var at: i32 = 0 - 1
+    var at: Option<i32> = None
     var place: *Expr = null
     match k
         StmtKind.Assign =>
             if stmt.assign_target.len > 0
                 rl_expr_ident(@root, stmt.assign_target)
                 place = @root
-                at = rl_local_idx(sm, stmt.assign_target).unwrap_or(-1)
+                at = rl_local_idx(sm, stmt.assign_target)
             else
                 place = stmt.if_cond as *Expr
-                at = rl_root(sm, place).unwrap_or(-1)
+                at = rl_root(sm, place)
         StmtKind.IndexAssign =>
             rl_expr_ident(@root, stmt.assign_target)
             rl_expr_index(@element, @root, stmt.while_cond)
             place = @element
-            at = rl_root(sm, @element).unwrap_or(-1)
+            at = rl_root(sm, @element)
         StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign | StmtKind.MemberAssign | StmtKind.MemberIndexAssign =>
             if k == StmtKind.LocalFieldAssign or k == StmtKind.LocalFieldIndexAssign
                 rl_expr_ident(@root, stmt.var_name)
@@ -527,10 +534,10 @@ fn rl_write(sm: @&Sema, stmt: *Stmt)
             else
                 rl_expr_index(@element, @member, stmt.while_cond)
                 place = @element
-            at = rl_root(sm, place).unwrap_or(-1)
+            at = rl_root(sm, place)
         _ =>
             return
-    rl_use(sm, stmt.span.line, stmt.span.col, at, place, 1, 1)
+    rl_use_write(sm, stmt.span.line, stmt.span.col, at, place)
 
 # The loan a `for` over a place holds for its body (LARB R11). A
 # `for` walks a place in place (§6.3), so when the place's path crosses an index
@@ -555,9 +562,9 @@ fn rl_for_hold(sm: @&Sema, stmt: *Stmt)
         e = e.left
     if base == null
         return
-    let root: i32 = rl_root(sm, base).unwrap_or(-1)
-    if root < 0
-        return
+    let root: i32 = match rl_root(sm, base)
+        Some(v) => v
+        None => return
     let l: *RefLoan = rl_add(sm, root, base, 0, sm.loans.depth + 1)
     l.outer = 1
 
@@ -567,12 +574,13 @@ fn rl_asm(sm: @&Sema, stmt: *Stmt)
     var o: *AsmOperand = stmt.asm_block.operands
     while o != null
         if o.dir.writes()
-            let at: i32 = rl_local_idx(sm, o.name).unwrap_or(-1)
-            if at >= 0
-                var id: Expr
-                rl_expr_ident(@id, o.name)
-                id.span = o.span
-                rl_use(sm, o.span.line, o.span.col, at, @id, 1, 1)
+            match rl_local_idx(sm, o.name)
+                Some(at) =>
+                    var id: Expr
+                    rl_expr_ident(@id, o.name)
+                    id.span = o.span
+                    rl_use(sm, o.span.line, o.span.col, at, @id, 1, 1)
+                None => pass
         o = o.next
 
 # The `@place` and `@&place` a declaration's binding holds: its value, or an arm's
@@ -583,18 +591,20 @@ fn rl_hold(sm: @&Sema, e: *Expr, span_slot: bool)
     if e == null
         return
     if e.kind == ExprKind.Unary and (e.op == OpKind.Addr or e.op == OpKind.AddrMut)
-        let root: i32 = rl_root(sm, e.operand).unwrap_or(-1)
-        if root >= 0
-            var mutable: i32 = 0
-            if e.op == OpKind.AddrMut
-                mutable = 1
-            rl_add(sm, root, e.operand, mutable, sm.loans.depth)
+        match rl_root(sm, e.operand)
+            Some(root) =>
+                var mutable: i32 = 0
+                if e.op == OpKind.AddrMut
+                    mutable = 1
+                rl_add(sm, root, e.operand, mutable, sm.loans.depth)
+            None => pass
     else if e.kind == ExprKind.Method and e.index_step != null and e.index_step.addr == 1
         # `@m[k]` / `@&m[k]` on a struct, now its `index` / `index_mut` call.
         let st: *IndexStep = e.index_step
-        let sroot: i32 = rl_root(sm, st.place).unwrap_or(-1)
-        if sroot >= 0
-            rl_add(sm, sroot, st.place, (st.use == IndexUse.AddrMut) as i32, sm.loans.depth)
+        match rl_root(sm, st.place)
+            Some(sroot) =>
+                rl_add(sm, sroot, st.place, (st.use == IndexUse.AddrMut) as i32, sm.loans.depth)
+            None => pass
     else if e.kind == ExprKind.If or e.kind == ExprKind.Match
         var arm: *MatchArm = e.args as *MatchArm
         while arm != null
@@ -616,9 +626,10 @@ fn rl_hold(sm: @&Sema, e: *Expr, span_slot: bool)
             match rs_loan_ty(sm, base)
                 Some(t) =>
                     if rl_is_vec_or_string(t)
-                        let root: i32 = rl_root(sm, base).unwrap_or(-1)
-                        if root >= 0
-                            rl_add(sm, root, base, 0, sm.loans.depth)
+                        match rl_root(sm, base)
+                            Some(root) =>
+                                rl_add(sm, root, base, 0, sm.loans.depth)
+                            None => pass
                 None => pass
 
 

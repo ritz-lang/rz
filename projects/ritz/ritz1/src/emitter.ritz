@@ -860,11 +860,10 @@ fn emit_fn(s: @&EmitterState, f: *FnDef)
                 if stmt.expr.kind == ExprKind.Ident
                     let local: *LocalVar = struct_value_local(s, stmt.expr)
                     if local != null and s.fcx.ret_sret
-                        emit_sret_ret_from_ptr(s, s.find_local(stmt.expr.ident).unwrap_or(-1))
+                        emit_sret_ret_from_ptr(s, local.reg)
                     else if local != null
-                        let loc: i32 = s.find_local(stmt.expr.ident).unwrap_or(-1)
                         let val: i32 = s.next_reg()
-                        emit_struct_load_or_defer(s, TypeKind.Struct, val, lv_name(local), loc, no_name())
+                        emit_struct_load_or_defer(s, TypeKind.Struct, val, lv_name(local), local.reg, no_name())
                         # a tail `v` for `let v = "..."` loads a
                         # %Span$u8; a `-> StrView` fn returns it as a %StrView.
                         var ret_name: StrView = lv_name(local)
@@ -1924,17 +1923,18 @@ fn emit_enum_fallback_decl(s: @&EmitterState, name: StrView)
         return
     # a user enum with payload variants gets ritz0's layout
     # (emitter_core user_enum_layout); tag-only enums stay `{ i8 }`.
-    let uei: i32 = user_enum_index(s.sym.mono.pctx, name).unwrap_or(-1)
-    if uei >= 0
-        let layout: EnumLayout = s.user_enum_layout(uei)
-        if layout.payload > 0
-            let pad: i64 = layout.pad
-            let n: i64 = layout.payload
-            format_into(s, "%{name_ir.as_view()} = type {{ i8, [{pad} x i8], [{n} x i8] }}\n")
+    match user_enum_index(s.sym.mono.pctx, name)
+        Some(uei) =>
+            let layout: EnumLayout = s.user_enum_layout(uei)
+            if layout.payload > 0
+                let pad: i64 = layout.pad
+                let n: i64 = layout.payload
+                format_into(s, "%{name_ir.as_view()} = type {{ i8, [{pad} x i8], [{n} x i8] }}\n")
+                return
+            # `enum E: <int>` is `{ <int> }`, holding the discriminant.
+            format_into(s, "%{name_ir.as_view()} = type {{ {enum_tag_llvm(s.sym.mono.pctx, uei)} }}\n")
             return
-        # `enum E: <int>` is `{ <int> }`, holding the discriminant.
-        format_into(s, "%{name_ir.as_view()} = type {{ {enum_tag_llvm(s.sym.mono.pctx, uei)} }}\n")
-        return
+        None => pass
     format_into(s, "%{name_ir.as_view()} = type {{ i8 }}\n")
 
 fn emit_enum_fallback_scan_stmts(s: @&EmitterState, body: *Stmt)
@@ -2081,7 +2081,7 @@ fn emit_fn_attrs(s: @&EmitterState)
     s.emit_no_red_zone_attr()
 
 # Bit width of a [[test]] fn's result: 0 for none, 1..64 for an integer,
-# -1 for anything else (rejected).
+# None for anything else (rejected).
 fn test_ret_bits(f: *FnDef) -> Option<i32>
     let t: TypeKind = f.return_type
     match t
@@ -2115,6 +2115,12 @@ fn test_ret_bits(f: *FnDef) -> Option<i32>
         if n_sv.eq("isize") or n_sv.eq("usize")
             return Some(64)
     None
+
+# test_ret_bits of a fn the [[test]], [[bench]] or [[fuzz]] table took.
+fn table_fn_bits(f: *FnDef) -> i32
+    match test_ret_bits(f)
+        Some(bits) => bits
+        None => unreachable("the table takes only a fn that returns an integer or nothing")
 
 # "<file>:<line>:1: error: [[test]] function 'NAME' <what>", counted like
 # emit_ir_error.  A FnDef records no column; a [[test]] fn is a top-level
@@ -2251,8 +2257,7 @@ fn emit_test_table(s: @&EmitterState)
         if f.params != null
             test_fn_error(s, f, "must take no parameters")
             continue
-        let bits: i32 = test_ret_bits(f).unwrap_or(-1)
-        if bits < 0
+        if test_ret_bits(f).is_none()
             test_fn_error(s, f, "must return an integer or nothing")
             continue
         let _: bool = tests.push(f)
@@ -2264,7 +2269,7 @@ fn emit_test_table(s: @&EmitterState)
         let f: *FnDef = tests.get(i)
         let fname_ir: String = ir_name(f.name)
         format_into(s, "@__ritz_test_name.{i} = private constant [{((f.name.len as i32) + 1) as i64} x i8] c\"{fname_ir.as_view()}\\00\"\n")
-        let bits: i32 = test_ret_bits(f).unwrap_or(-1)
+        let bits: i32 = table_fn_bits(f)
         # the test fn's symbol may be mangled (it is a private
         # free fn); its display name above stays the Ritz name.
         let t_sym: StrView = s.fn_symbol(f)
@@ -2299,7 +2304,7 @@ fn emit_test_table(s: @&EmitterState)
                 format_into(s, ", ")
             emit_test_entry_type(s)
             format_into(s, " {{ {{ ptr, i64 }} {{ ptr @__ritz_test_name.{i}, i64 {f.name.len as i64} }}, ptr @")
-            if test_ret_bits(f).unwrap_or(-1) == 32
+            if table_fn_bits(f) == 32
                 let ptr_sym: StrView = s.fn_symbol(f)
                 let ptr_sym_ir: String = ir_name(ptr_sym)
                 format_into(s, "{ptr_sym_ir.as_view()}")
@@ -2341,7 +2346,7 @@ fn emit_bench_table(s: @&EmitterState)
         if not is_bencher_ref or not p.param_type_name.eq("Bencher")
             bench_fn_error(s, f, "must take `b: @&Bencher`")
             continue
-        if test_ret_bits(f).unwrap_or(-1) < 0
+        if test_ret_bits(f).is_none()
             bench_fn_error(s, f, "must return an integer or nothing")
             continue
         idx.push(f as i64)
@@ -2354,7 +2359,7 @@ fn emit_bench_table(s: @&EmitterState)
         let f: *FnDef = idx.get(i) as *FnDef
         let fname_ir: String = ir_name(f.name)
         format_into(s, "@__ritz_bench_name.{i} = private constant [{((f.name.len as i32) + 1) as i64} x i8] c\"{fname_ir.as_view()}\\00\"\n")
-        let bits: i32 = test_ret_bits(f).unwrap_or(-1)
+        let bits: i32 = table_fn_bits(f)
         if bits != 0
             let sym: StrView = s.fn_symbol(f)
             let sym_ir: String = ir_name(sym)
@@ -2376,7 +2381,7 @@ fn emit_bench_table(s: @&EmitterState)
                 format_into(s, ", ")
             emit_test_entry_type(s)
             format_into(s, " {{ {{ ptr, i64 }} {{ ptr @__ritz_bench_name.{i}, i64 {f.name.len as i64} }}, ptr @")
-            if test_ret_bits(f).unwrap_or(-1) == 0
+            if table_fn_bits(f) == 0
                 let sym: StrView = s.fn_symbol(f)
                 let sym_ir: String = ir_name(sym)
                 format_into(s, "{sym_ir.as_view()}")
@@ -2467,7 +2472,7 @@ fn emit_fuzz_table(s: @&EmitterState)
         if p.param_type != TypeKind.Struct or not p.param_type_name.eq("Span$u8")
             fuzz_fn_error(s, f, "must take its input as `[u8]`")
             continue
-        if test_ret_bits(f).unwrap_or(-1) < 0
+        if test_ret_bits(f).is_none()
             fuzz_fn_error(s, f, "must return an integer or nothing")
             continue
         targets.push(f as i64)
@@ -2479,7 +2484,7 @@ fn emit_fuzz_table(s: @&EmitterState)
         let f: *FnDef = targets.get(i) as *FnDef
         let fname_ir: String = ir_name(f.name)
         format_into(s, "@__ritz_fuzz_name.{i} = private constant [{(f.name.len + 1)} x i8] c\"{fname_ir.as_view()}\\00\"\n")
-        let bits: i32 = test_ret_bits(f).unwrap_or(-1)
+        let bits: i32 = table_fn_bits(f)
         let f_sym: StrView = s.fn_symbol(f)
         let f_sym_ir: String = ir_name(f_sym)
         if bits != 32
@@ -2517,7 +2522,7 @@ fn emit_fuzz_table(s: @&EmitterState)
                 format_into(s, ", ")
             emit_test_entry_type(s)
             format_into(s, " {{ {{ ptr, i64 }} {{ ptr @__ritz_fuzz_name.{i}, i64 {f.name.len as i64} }}, ptr @")
-            if test_ret_bits(f).unwrap_or(-1) == 32
+            if table_fn_bits(f) == 32
                 let f_sym: StrView = s.fn_symbol(f)
                 let f_sym_ir: String = ir_name(f_sym)
                 format_into(s, "{f_sym_ir.as_view()}")
