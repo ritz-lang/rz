@@ -3,23 +3,28 @@
 #
 # `linux` alone is an Alpine shell; `linux CMD ARGS...` runs one command.
 # Both run in the login's Alpine root, with its home at the same path.
+# `-p HOST:GUEST` before either publishes a port of it on the host.
 
 import ritzlib.errno { Errno }
 import ritzlib.fs { path_join }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
+import ritzlib.path_norm { path_holds }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import libvm.memory { memory_of_mib }
+import oci.publish { PortPublish, parse_publish }
 
+import lib.accounts { Login }
 import lib.args { ARGV_CAP, Bind }
 import lib.guestpath { Binds, PathBuf, guest_absolute }
-import ritzlib.path_norm { path_holds }
 import lib.etcnet { NamesError }
 import lib.island { IslandError, DEFAULT_PATH }
 import lib.netlink { BridgeError }
+import lib.port { PublishError }
 import lib.memplan { GUEST_BYTES_DEFAULT }
 import lib.rootfs { RootfsError }
 import lib.vmrun { RunError }
@@ -27,15 +32,13 @@ import lib.vmrun { RunError }
 # A login's Alpine root, in its home: on the persistent tree, so an
 # installed package outlives a reboot.
 const ROOT_IN_HOME: StrView = ".linux/alpine"
+const LINUX_DIR: StrView = ".linux"
 # A file in the root, written once the whole minirootfs is unpacked: the
 # root is ready when it exists, and a root an interrupted unpack left behind
 # is made again.
 pub const ROOT_MARK: StrView = ".lx-ready"
 # Where the image carries Alpine's minirootfs.
 pub const MINIROOTFS: StrView = "/usr/share/linux/alpine-minirootfs.tar.gz"
-# The guest's resolver configuration, in the root. musl reads it for every
-# lookup.
-pub const RESOLV_CONF: StrView = "etc/resolv.conf"
 # The host directory users' homes are in.
 const HOME_DIR: StrView = "/home"
 const HOME_PREFIX: StrView = "/home/"
@@ -55,10 +58,43 @@ pub const EXIT_NOT_STARTED: i32 = 125
 # Whole MiB of guest memory, when set; GUEST_BYTES_DEFAULT when not.
 pub const MEMORY_VAR: StrView = "LX_MEMORY_MIB"
 
+# This program, by its installed path: `linux -p` runs its island as another.
+pub const LINUX_PATH: StrView = "/bin/linux"
+# `-p HOST:GUEST[/tcp|/udp]`, any number of times.
+const PUBLISH_FLAG: StrView = "-p"
+# `--port-file FILE`: write the island's lx0 address to FILE, a host path.
+# `linux -p` gives it to the `linux` it starts.
+pub const PORT_FILE_FLAG: StrView = "--port-file"
+pub const END_OF_FLAGS: StrView = "--"
+const USAGE_FIX: StrView = "fix: linux [-p HOST:GUEST[/udp]]... [--] [CMD [ARGS...]]"
+
 # What `linux` was asked to do.
 pub enum Invocation
     Shell                   # no command: an interactive Alpine shell
     Run([StrView])          # the command and its arguments, as typed
+
+# The words after `linux`, read.
+pub struct LinuxRun
+    publishes: Vec<PortPublish>     # -p, in order
+    port_file: Option<StrView>      # --port-file: a view of the caller's word
+    invocation: Invocation
+
+impl LinuxRun
+    # The words that start this run's island as a process of its own, linux's
+    # name first, writing its address to `port_file`. Views of the run's
+    # words and of `port_file`.
+    pub fn island_argv(self: @LinuxRun, port_file: StrView) -> Vec<StrView>
+        var out: Vec<StrView> = vec_new<StrView>()
+        out.push("linux")
+        out.push(PORT_FILE_FLAG)
+        out.push(port_file)
+        match self.invocation
+            Shell => pass
+            Run(words) =>
+                out.push(END_OF_FLAGS)
+                for word in words
+                    out.push(word)
+        out
 
 # Why `linux` did not start the guest, or why the guest did not run.
 pub enum LinuxError
@@ -73,6 +109,11 @@ pub enum LinuxError
     NotFound(StrView)           # no such command in the guest's PATH
     Unreadable(StrView, Errno)  # the program a native shell named can't be read: its path, why
     TooManyArgs(i64)            # more argv words than the guest takes
+    NoValue(StrView)            # a flag with nothing after it: the flag
+    UnknownFlag(StrView)        # a word starting `-` before the command that is no flag of linux's
+    BadPublish(StrView)         # -p's text, not HOST:GUEST[/tcp|/udp]
+    Publish(PublishError)       # the island did not run with its ports published
+    Start(Errno)                # `linux -p` could not start its island
     BadMemory(StrView)          # LX_MEMORY_MIB is not a size the guest can have: its text
     Run(RunError)               # the guest could not be built or run
     Island(IslandError)         # lx's words name no run, or the island was not confined
@@ -99,6 +140,12 @@ impl LinuxError
             NotFound(cmd) => format_into(@&out, "{cmd}: command not found in the Alpine root")
             Unreadable(path, e) => format_into(@&out, "{path}: {e.message()}")
             TooManyArgs(n) => format_into(@&out, "{n} words; the guest takes at most {ARGV_CAP}")
+            NoValue(flag) => format_into(@&out, "{flag} needs a value")
+            UnknownFlag(flag) => format_into(@&out, "{flag}: not a linux flag")
+            BadPublish(text) =>
+                format_into(@&out, "-p {text}: not HOST:GUEST, two ports from 1 to 65535")
+            Publish(e) => out.push_string(@e.describe())
+            Start(e) => format_into(@&out, "{LINUX_PATH} did not start: {e.message()}")
             BadMemory(text) => format_into(@&out, "{MEMORY_VAR}={text} is not a guest memory size")
             Run(e) => format_into(@&out, "{e.describe().as_view()}")
             Island(e) => format_into(@&out, "{e.describe().as_view()}")
@@ -121,6 +168,11 @@ impl LinuxError
             NotFound(_) => "fix: install it with `linux apk add`, or name it by its path"
             Unreadable(_, _) => "fix: check the file exists and is readable"
             TooManyArgs(_) => "fix: pass fewer arguments, or run them from `linux sh -c '...'`"
+            NoValue(_) => USAGE_FIX
+            UnknownFlag(_) => USAGE_FIX
+            BadPublish(_) => USAGE_FIX
+            Publish(_) => "fix: publish a host port that is free and that this login may listen on"
+            Start(_) => "fix: check that this login may start another program"
             BadMemory(_) => "fix: set LX_MEMORY_MIB to whole MiB from 1 to 1024, or unset it"
             Run(e) => e.fix()
             Island(_) => ISLAND_FIX
@@ -128,15 +180,38 @@ impl LinuxError
             AddressFile(_, _) => "fix: run containers with `lx run`, which names the file"
             Names(_) => "fix: the image's /etc must be a directory lx can write"
 
-# What the words after `linux` ask for. Err(TooManyArgs) when the command
-# and its arguments are more than the guest takes.
-pub fn parse_invocation(args: Span<StrView>) -> Result<Invocation, LinuxError>
-    if args.len <= 1
-        return Ok(Invocation.Shell)
-    let words: Span<StrView> = args.slice(1, args.len)
+# What `args`, linux's own name first, ask for: flags, then the command.
+# Err(TooManyArgs) when the command and its arguments are more than the
+# guest takes.
+pub fn parse_linux(args: Span<StrView>) -> Result<LinuxRun, LinuxError>
+    var run = LinuxRun {
+        publishes: vec_new<PortPublish>(), port_file: None, invocation: Invocation.Shell,
+    }
+    var at: i64 = 1
+    while at < args.len and args[at].starts_with("-")
+        let flag: StrView = args[at]
+        if flag.eq(END_OF_FLAGS)
+            at += 1
+            break
+        if not flag.eq(PUBLISH_FLAG) and not flag.eq(PORT_FILE_FLAG)
+            return Err(LinuxError.UnknownFlag(flag))
+        if at + 1 >= args.len
+            return Err(LinuxError.NoValue(flag))
+        let value: StrView = args[at + 1]
+        if flag.eq(PORT_FILE_FLAG)
+            run.port_file = Some(value)
+        else
+            match parse_publish(value)
+                Some(publish) => run.publishes.push(publish)
+                None => return Err(LinuxError.BadPublish(value))
+        at += 2
+    if at >= args.len
+        return Ok(run)
+    let words: Span<StrView> = args.slice(at, args.len)
     if words.len > ARGV_CAP
         return Err(LinuxError.TooManyArgs(words.len))
-    Ok(Invocation.Run(words))
+    run.invocation = Invocation.Run(words)
+    Ok(run)
 
 # Guest memory in bytes from LX_MEMORY_MIB's value: GUEST_BYTES_DEFAULT
 # when it is unset. Err(BadMemory) when it is set and not a size.
@@ -169,6 +244,16 @@ pub struct AlpineHome
     root: String            # the host directory that is the guest's `/`
 
 impl AlpineHome
+    # The login as an account of its root; None when its home names none.
+    pub fn account(self: @AlpineHome) -> Option<Login>
+        Login.at(self.home.as_view())
+
+    # A new file `name` in the home, beside the root: outside what the root
+    # shows as its own.
+    pub fn beside_root(self: @AlpineHome, name: StrView) -> String
+        let dir: String = path_join(self.home.as_view(), LINUX_DIR)
+        path_join(dir.as_view(), name)
+
     # The guest's one bind: the home at the same path.
     pub fn bind(self: @AlpineHome) -> Bind
         Bind { host: self.home.as_view(), guest: self.home.as_view() }

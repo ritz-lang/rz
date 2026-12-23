@@ -8,7 +8,8 @@
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_borrow, fd_stdin, fd_stdout }
-import ritzlib.fs { read_file }
+import ritzlib.fs { read_file, write_file }
+import ritzlib.net_addr { Ipv4Addr }
 import ritzlib.os.env { env_get }
 import ritzlib.option { Option }
 import ritzlib.path_norm { path_holds }
@@ -21,12 +22,15 @@ import ritzlib.tty { is_terminal }
 
 import libvm.guest { check_vm }
 
+import lib.accounts { Login, add_accounts }
 import lib.args { Accounts, GuestSetup }
-import lib.etcnet { IslandNames, write_island_names }
+import lib.etcnet { IslandNames, NamesError, write_island_names, write_resolver }
+import lib.hostnet { join_bridge }
 import lib.ident { AccountFiles }
 import lib.island { confine }
 import lib.layout { ACCOUNT_FILE_BYTES }
 import lib.linuxcmd { AlpineHome, LinuxError, GUEST_PATH, PROMPT, SHELL }
+import lib.nic { BRIDGE_PREFIX, Nic }
 import lib.vmrun { GuestReport, RunError, run }
 
 # prismterm's private OSC (session/guest_osc.ritz): Linux holds the
@@ -102,19 +106,25 @@ pub fn account_files(accounts: Accounts) -> AccountFiles
         Session => session_account_files(@ACCOUNT_STORES)
         Image => AccountFiles.none()
 
-# The account files made from the first of `stores` that is there, or for
-# the fixed session user when this process can reach none, as a login
-# session cannot.
+# The account files a session lists: the first of `stores` that is there,
+# or the fixed session user when it names no account or this process can
+# reach none, as a login session cannot.
 pub fn session_account_files(stores: [StrView]) -> AccountFiles
+    let files: AccountFiles = stored_accounts(stores)
+    if files.passwd.is_empty() then AccountFiles.session_user() else files
+
+# The account files made from the first of `stores` that is there. No text
+# when none is, or when that one can't be used, which stderr says.
+pub fn stored_accounts(stores: [StrView]) -> AccountFiles
     for path in stores
         match store_account_files(path)
             Some(files) => return files
             None => pass
-    AccountFiles.session_user()
+    AccountFiles.none()
 
 # The account files made from the store at `path`; None when there is none
-# or it is out of reach. A store that can't be used gives the session user's
-# files, and it or the accounts left out are named on stderr.
+# or it is out of reach. A store that can't be used gives no text, and it or
+# the accounts left out are named on stderr.
 fn store_account_files(path: StrView) -> Option<AccountFiles>
     let text: String = match read_file(path)
         Ok(t) => t
@@ -130,36 +140,83 @@ fn store_account_files(path: StrView) -> Option<AccountFiles>
         Err(e) => Some(unusable_store(path, e.message()))
 
 fn unusable_store(path: StrView, why: StrView) -> AccountFiles
-    eprint("lx: {path}: {why}; the guest lists only `user`\n")
-    AccountFiles.session_user()
+    eprint("lx: {path}: {why}; the guest does not list its accounts\n")
+    AccountFiles.none()
+
+# What lx writes into an island's /etc before the guest starts.
+pub enum IslandEtc
+    Untouched                   # nothing: the root's files are as they are
+    Container(IslandNames)      # a container's resolver files
+    Alpine(LoginEtc)            # what a login's own Alpine root needs
+
+# An Alpine root is the login's to edit, so it is given only these.
+pub struct LoginEtc
+    login: Option<Login>        # its account; None for a home that names none
+    stored: AccountFiles        # the machine's accounts; no text where they are out of reach
+    dns: Option<[4]u8>          # netd's DNS server; None leaves resolv.conf as it is
+
+impl IslandEtc
+    fn write_into(self: @IslandEtc, root: StrView) -> Result<(), NamesError>
+        match self
+            Untouched => Ok(())
+            Container(names) => write_island_names(root, @names)
+            Alpine(etc) =>
+                write_resolver(root, etc.dns)?
+                add_accounts(root, etc.login, @etc.stored)
+
+# What the Alpine root of `home` needs. Make it before the process confines
+# itself to that root: authd's store is outside it.
+pub fn alpine_etc(home: @AlpineHome, dns: Option<[4]u8>) -> IslandEtc
+    IslandEtc.Alpine(LoginEtc {
+        login: home.account(), stored: stored_accounts(@ACCOUNT_STORES), dns: dns,
+    })
 
 # Run the guest with the terminal raw and the foreground marked Linux: lxk
 # is the line discipline, so Ctrl-C reaches the guest. A guest with a root
 # runs with this process confined to the root and the binds' host
 # directories (lib.island confine), so nothing else of the host's tree is
-# reachable afterwards. The value is the guest's exit code (128 + the
-# signal that killed it).
+# reachable afterwards; `etc` is written after that, so a link in the root
+# at one of its files leads nowhere outside it. The value is the guest's
+# exit code (128 + the signal that killed it).
+#
+# An Alpine root whose /etc can't be written still starts, with the reason
+# printed: its login can mend a full disk or a broken root only from inside.
 pub fn run_in_terminal(
-    lxk: StrView, elf: StrView, words: [StrView], exe: StrView, setup: @GuestSetup
+    lxk: StrView, elf: StrView, words: [StrView], exe: StrView, setup: @GuestSetup,
+    etc: @IslandEtc,
 ) -> Result<i32, LinuxError>
     let files: AccountFiles = account_files(setup.accounts)
     confine_to(setup)?
+    match etc.write_into(setup.root)
+        Ok(_) => pass
+        Err(e) =>
+            let why = LinuxError.Names(e)
+            match etc
+                Alpine(_) => eprint("linux: {why.describe().as_view()}\n")
+                Untouched | Container => return Err(why)
     run_confined(lxk, elf, words, exe, setup, @files)
 
-# As run_in_terminal, for an island that is its own port on netd's lx0
-# bridge: `names` are written into its root as its resolver files once lx
-# is confined to the root, so a link the image put at one of them leads
-# nowhere outside it.
-pub fn run_bridged(
-    lxk: StrView, elf: StrView, words: [StrView], exe: StrView, setup: @GuestSetup,
-    names: @IslandNames,
-) -> Result<i32, LinuxError>
-    let files: AccountFiles = account_files(setup.accounts)
-    confine_to(setup)?
-    match write_island_names(setup.root, names)
-        Ok(_) => pass
-        Err(e) => return Err(LinuxError.Names(e))
-    run_confined(lxk, elf, words, exe, setup, @files)
+# Make this process an island's port on netd's lx0 bridge: the address netd
+# gave it, written to `address_file` too, for the parent that publishes to
+# it (lib.port). Call it before the guest starts and before confinement,
+# which puts the file out of reach.
+pub fn join_port(address_file: Option<StrView>) -> Result<Ipv4Addr, LinuxError>
+    let addr: Ipv4Addr = match join_bridge()
+        Ok(a) => a
+        Err(e) => return Err(LinuxError.Bridge(e))
+    match address_file
+        Some(file) =>
+            var line: String = addr.to_string()
+            line.push_str("\n")
+            match write_file(file, line.as_view())
+                Ok(_) => pass
+                Err(e) => return Err(LinuxError.AddressFile(file, e))
+        None => pass
+    Ok(addr)
+
+# The guest's `eth0` when `addr` is its island's address on the bridge.
+pub fn bridge_nic(addr: @Ipv4Addr) -> Nic
+    Nic { ip: addr.octets(), prefix: BRIDGE_PREFIX }
 
 fn confine_to(setup: @GuestSetup) -> Result<(), LinuxError>
     if setup.root.len == 0

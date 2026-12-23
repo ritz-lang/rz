@@ -26,14 +26,14 @@
 #
 # Boot 3 (`-- stage=net`), the same disk again: lx/guest/nettest checks
 # /proc/net/dev and the interface ioctls, and `linux ip addr` and `linux
-# ifconfig` show eth0 at netd's lease; then `linux apk add git curl`
+# ifconfig` show eth0 on netd's lx0 bridge; then `linux apk add git curl`
 # (the mirror serves them and what they need). `curl`, `wget` and `git` refuse
 # tools/lx_net_fixture.py's server on 127.0.0.1:UNTRUSTED_PORT, whose
 # certificate comes from a CA the guest does not have; then `curl` and `wget`
 # fetch a file over HTTPS from its server on 127.0.0.1:FIXTURE_PORT and
 # `git clone` copies a C project. make builds it with tcc and ar,
 # Python checks its output, then `nc -l`
-# in the guest serves one connection,
+# in the guest, started by `linux -p`, serves one connection,
 # which the fixture makes through QEMU's hostfwd of 127.0.0.1:SERVE_PORT.
 # The kernel's `place-ap` word homes every user spawn of that boot on an
 # AP. Each boot has three CPUs, so under svm lx's vCPUs run from runners
@@ -65,15 +65,22 @@
 # each vfork child moves to the other vCPU at its exec while the shell
 # waits; the log has to show vCPUs entering on two APs and none on the BSP.
 #
-# A fifth boot logs in to Prism and repeats the clone and build from a tile.
+# Boot 5 (`-- stage=serve`) needs none of the others. A shell from `linux -p
+# 8080:80` shows an address of its own on lx0 in `ip addr`, installs nginx
+# from the mirror and starts it, all in the default guest memory; the host
+# gets the welcome page through QEMU's hostfwd of 127.0.0.1:SERVE_PORT.
+# Alpine's nginx answers 404 until it is given a site, so the shell writes
+# one that serves the page the package installs.
+#
+# A sixth boot logs in to Prism and repeats the clone and build from a tile.
 #
 # STAGES picks the boots, which run in the order above on one /home: the
-# gate runs `install,reboot,storm` and `install,net,prism` as two steps, each
+# gate runs `install,reboot,storm,serve` and `install,net,prism` as two steps, each
 # on a disk of its own. reboot and net need install in the same run (the
 # repository it sets), and prism needs net (the tools it installs).
 #
 # Usage: tools/test_lx_linux_boot.sh [svm|vmx]   (default svm; vmx needs KVM on a VMX host)
-#        STAGES=a,b,...   of install, reboot, net, storm, prism (default: all)
+#        STAGES=a,b,...   of install, reboot, net, storm, serve, prism (default: all)
 #        SKIP_BUILD=1     consume the existing out/<compiler>/<profile>/ image
 #        BOOT_TIMEOUT=N   seconds each boot may take (default 1000; TCG: x4)
 #        KEEP_WORK=DIR    the serial logs (written as qemu runs) and the
@@ -100,8 +107,9 @@ ACCOUNTS="operator ben cai dee eve ada"
 # The guest must list accounts past the first 2 KiB of the store.
 STORE_MIN_BYTES=2048
 NET_PACKAGES="git curl make tcc musl-dev binutils python3"
-# linuxinit's SERVE listens on GUEST_SERVE_PORT, which QEMU forwards from
-# SERVE_PORT.
+WEB_PACKAGE=nginx
+# linuxinit publishes its servers on GUEST_SERVE_PORT, which QEMU forwards
+# from SERVE_PORT.
 GUEST_SERVE_PORT=8080
 
 EXIT_SETUP=3
@@ -109,6 +117,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
 command -v qemu-img >/dev/null || setup_error "qemu-img not found (qemu-utils)"
+command -v curl >/dev/null || setup_error "curl not found"
 command -v python3 >/dev/null || setup_error "python3 not found"
 command -v timeout >/dev/null || setup_error "timeout not found"
 command -v openssl >/dev/null || setup_error "openssl not found"
@@ -138,11 +147,11 @@ case "$BACKEND" in
     *) echo "usage: $0 [svm|vmx] (got '$BACKEND')" >&2; exit 2 ;;
 esac
 
-STAGES="${STAGES:-install,reboot,net,storm,prism}"
+STAGES="${STAGES:-install,reboot,net,storm,serve,prism}"
 for stage in ${STAGES//,/ }; do
     case "$stage" in
-        install|reboot|net|storm|prism) ;;
-        *) echo "usage: STAGES is a comma list of install, reboot, net, storm, prism (got '$stage')" >&2; exit 2 ;;
+        install|reboot|net|storm|serve|prism) ;;
+        *) echo "usage: STAGES is a comma list of install, reboot, net, storm, serve, prism (got '$stage')" >&2; exit 2 ;;
     esac
 done
 # wants STAGE: STAGES names it.
@@ -170,7 +179,7 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-1000}")
 . "$SCRIPT_DIR/server_ready.sh"
 os_out_build
 
-# Use the exact binaries covered by the OS manifest for all four boots.
+# Use the exact binaries covered by the OS manifest for every boot.
 LX_ELF="$INITRAMFS_BIN/lx.elf"
 LXK_ELF="$INITRAMFS_BIN/lxk.elf.elf"
 LINUX_ELF="$INITRAMFS_BIN/linux.elf"
@@ -189,6 +198,8 @@ if [ -n "${KEEP_WORK:-}" ]; then
 fi
 MIRROR_PID=""
 FIXTURE_PID=""
+FETCH_PID=""
+# stop_mirror: end this boot's mirror, fixture and fetch loop.
 stop_mirror() {
     if [ -n "$MIRROR_PID" ]; then
         kill "$MIRROR_PID" 2>/dev/null
@@ -199,6 +210,11 @@ stop_mirror() {
         kill "$FIXTURE_PID" 2>/dev/null
         wait "$FIXTURE_PID" 2>/dev/null
         FIXTURE_PID=""
+    fi
+    if [ -n "$FETCH_PID" ]; then
+        kill "$FETCH_PID" 2>/dev/null
+        wait "$FETCH_PID" 2>/dev/null
+        FETCH_PID=""
     fi
 }
 cleanup() {
@@ -266,7 +282,7 @@ start_mirror() {
     local err="$WORK/mirror-$1.err"
     : > "$log"
     exec 4< <(exec python3 -I "$SCRIPT_DIR/alpine_mirror.py" serve --port "$MIRROR_PORT" \
-        --log "$log" --minirootfs "$ROOTFS" --tls "$CERTS/server" --lifetime "$((TIMEOUT + 60))" "$PACKAGE" $NET_PACKAGES 2>"$err")
+        --log "$log" --minirootfs "$ROOTFS" --tls "$CERTS/server" --lifetime "$((TIMEOUT + 60))" "$PACKAGE" $NET_PACKAGES $WEB_PACKAGE 2>"$err")
     MIRROR_PID=$!
     await_ready "$MIRROR_PID" 4 300
     local mrc=$?
@@ -300,6 +316,24 @@ start_fixture() {
     exit 1
 }
 
+# start_fetch NAME: ask the guest's published port for a page until nginx's
+# welcome page comes back, kept as $LOGDIR/page-NAME.html. stop_mirror ends it.
+start_fetch() {
+    local page="$LOGDIR/page-$1.html"
+    rm -f "$page"
+    (
+        while :; do
+            if curl -fsS --max-time 10 "http://127.0.0.1:$SERVE_PORT/" -o "$WORK/page" 2>/dev/null \
+                && grep -q "Welcome to nginx!" "$WORK/page"; then
+                mv "$WORK/page" "$page"
+                exit 0
+            fi
+            sleep 1
+        done
+    ) &
+    FETCH_PID=$!
+}
+
 # boot NAME STAGE [CPUS]: one boot of the ESP and the /home disk with
 # linuxinit in STAGE, on CPUS CPUs (default 3); its serial log is
 # $LOGDIR/lx_linux_NAME.log.
@@ -314,10 +348,11 @@ boot() {
     printf '%s-- stage=%s mirror=%s fixture=%s untrusted=%s\n' "$place" "$stage" "$MIRROR_PORT" "$FIXTURE_PORT" "$UNTRUSTED_PORT" > "$ESP/harland/cmdline"
     start_mirror "$name"
     local netdev="user,id=net0"
-    if [ "$stage" = net ]; then
-        start_fixture "$name"
-        netdev="$netdev,hostfwd=tcp:127.0.0.1:$SERVE_PORT-:$GUEST_SERVE_PORT"
-    fi
+    case "$stage" in
+        net|serve) netdev="$netdev,hostfwd=tcp:127.0.0.1:$SERVE_PORT-:$GUEST_SERVE_PORT" ;;
+    esac
+    if [ "$stage" = net ]; then start_fixture "$name"; fi
+    if [ "$stage" = serve ]; then start_fetch "$name"; fi
     echo "--- boot $name: linux from a terminal, stage=$stage, $cpus CPUs (timeout ${TIMEOUT}s, ${ACCEL_ARGS[*]})"
     local started=$SECONDS
     timeout "$TIMEOUT" qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split \
@@ -344,7 +379,7 @@ boot() {
 
 # check NAME STAGE: boot NAME's serial log and mirror log, against STAGE.
 check() {
-    python3 -I - "$LOGDIR/lx_linux_$1.log" "$LOGDIR/mirror-$1.log" "$2" "$PACKAGE" "$LOGDIR/fixture-$1.log" "$BACKEND" <<'PY'
+    python3 -I - "$LOGDIR/lx_linux_$1.log" "$LOGDIR/mirror-$1.log" "$2" "$PACKAGE" "$LOGDIR/fixture-$1.log" "$BACKEND" "$LOGDIR/page-$1.html" <<'PY'
 import os
 import re
 import sys
@@ -405,8 +440,8 @@ elif stage == "net":
     marks = [
         b"linuxinit: start",
         b"nettest: done 18/18",
-        b"inet 10.0.2.15/24 brd 10.0.2.255 scope global eth0",
-        b"inet addr:10.0.2.15  Bcast:10.0.2.255  Mask:255.255.255.0",
+        b"/16 brd 10.88.255.255 scope global eth0",
+        b"  Bcast:10.88.255.255  Mask:255.255.0.0",
         b"linuxinit: interfaces ok",
         b"linuxinit: net tools ok",
         b"linuxinit: untrusted refused",
@@ -444,6 +479,24 @@ elif stage == "net":
     on_ap = b"[vm] a vcpu first enters on cpu 1" in log or b"[vm] a vcpu first enters on cpu 2" in log
     if backend == "svm" and not on_ap:
         bad("runners: no lx guest ran on an AP")
+elif stage == "serve":
+    marks = [
+        b"linuxinit: start",
+        b"inet 10.88.",
+        b"linuxinit: own address ok",
+        b"Installing nginx",
+        b"linuxinit: nginx started",
+        b"linuxinit: nginx served ok",
+        b"linuxinit: broken root ok",
+        b"test is successful",
+        b"linuxinit: nginx stays ok",
+        b"linuxinit: done",
+        b"[exit] init exited with code 0",
+    ]
+    if b"GET /alpine/main/x86_64/nginx-" not in served:
+        bad("the mirror served no nginx")
+    if not os.path.exists(sys.argv[7]):
+        bad("the host never got nginx's welcome page")
 elif stage == "storm":
     marks = [
         b"linuxinit: start",
@@ -513,6 +566,11 @@ if wants storm; then
     boot storm storm 4 || exit 1
     check storm storm || exit 1
     echo "PASS (storm): 200 vfork+execs with lx's vCPUs at once on two APs"
+fi
+if wants serve; then
+    boot serve serve || exit 1
+    check serve serve || exit 1
+    echo "PASS (serve): linux -p $GUEST_SERVE_PORT:80, an address of its own, apk add nginx and nginx on the default memory, the host got its page"
 fi
 if ! wants prism; then
     exit 0

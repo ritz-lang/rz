@@ -1144,7 +1144,7 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_deckard_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_deckard_ssh_boot.sh",
-        'STAGES=install,reboot,storm KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-vmx-install" '
+        'STAGES=install,reboot,storm,serve KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-vmx-install" '
         "SKIP_BUILD=1 bash projects/harland/tools/test_lx_linux_boot.sh vmx",
         'STAGES=install,net,prism KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-vmx-net" '
         "SKIP_BUILD=1 bash projects/harland/tools/test_lx_linux_boot.sh vmx",
@@ -3772,7 +3772,7 @@ BOOT_STAGE_BOOTS = [
     'Boot harland and run /bin/grab against a hermetic HTTP(S) fixture',
     'Boot harland and clone and fetch with /bin/deckard',
     'Boot harland and clone, fetch and push over ssh with /bin/deckard',
-    "Boot harland and run Alpine's apk under lx on VMX (install, reboot, vfork storm)",
+    "Boot harland and run Alpine's apk under lx on VMX (install, reboot, vfork storm, nginx)",
     'Boot harland and run apk, curl, wget, git, nc -l and a Prism build under lx on VMX',
     "Boot harland and run lx's vCPUs from runner APs on SVM (install, vfork storm)",
     "Boot harland and run lx's L4 threads, futex and a blocked pipe read on SVM",

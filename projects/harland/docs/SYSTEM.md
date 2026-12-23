@@ -453,7 +453,10 @@ Harland is POSIX-*shaped*, not POSIX. The strategy is
   - the VM itself (boot memory, vCPUs, the run loop, the hypercall ring) is
     [`../libvm`](../libvm), which knows nothing of Linux: `lx` answers its
     guest's own requests through `libvm.serve`'s `ExitHandler`;
-  - `linux` opens an Alpine shell; `linux CMD...` runs one command;
+  - `linux` opens an Alpine shell; `linux CMD...` runs one command; either
+    is a port on netd's lx0 bridge, with an address of its own, and
+    `linux -p HOST:GUEST` publishes a port of it on the host
+    ([`OCI.md`](OCI.md) section 5);
   - the Alpine root is the login's `$HOME/.linux/alpine`; `linux` refuses to
     start when `HOME` is unset or not a directory in `/home`;
   - the guest sees the login's home at the same path and nothing else of the

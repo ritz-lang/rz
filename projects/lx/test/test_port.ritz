@@ -1,0 +1,145 @@
+# The outside of an island on the lx0 bridge: its address file and its parent.
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fs { unlink, write_file }
+import ritzlib.net_addr { Ipv4Addr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import oci.publish { PortPublish, PublishedProto }
+
+import lib.netlink { BridgeError }
+import lib.port { PublishError, Publisher, read_address, run_published, run_published_by }
+
+const SHELL: StrView = "/bin/sh"
+
+# An island's stand-in: a shell running `script`.
+[[test_helper]]
+fn island(script: StrView) -> Child
+    let words: [StrView] = ["sh", "-c", script]
+    let cmd: Command = command(SHELL, words)
+    match cmd.spawn()
+        Ok(child) => child
+        Err(_) =>
+            assert false, "the shell starts"
+            unreachable("the assert ends the test")
+
+fn web() -> PortPublish
+    PortPublish { host: 8080, container: 80, proto: PublishedProto.Tcp }
+
+# read_address of a file that holds `text`.
+[[test_helper]]
+fn address_in(text: StrView) -> Option<Ipv4Addr>
+    let file: String = sandbox_path("lx", "port")
+    let wrote: Result<i64, Errno> = write_file(file.as_view(), text)
+    let got: Option<Ipv4Addr> = read_address(file.as_view())
+    let _gone: Result<i32, Errno> = unlink(file.as_view())
+    assert wrote.is_ok(), "the file is written"
+    got
+
+[[test]]
+fn test_read_address_reads_the_line_an_island_writes() -> i32
+    match address_in("10.88.0.2\n")
+        Some(addr) =>
+            assert addr.to_string().eq("10.88.0.2"), "the address"
+        None =>
+            assert false, "an address"
+    0
+
+[[test]]
+fn test_read_address_is_none_until_the_address_is_whole() -> i32
+    assert address_in("").is_none(), "not written yet"
+    assert address_in("10.88.").is_none(), "a part of one"
+    assert read_address("/no/such/file").is_none(), "no file yet"
+    0
+
+[[test]]
+fn test_an_island_with_no_ports_is_only_waited_for() -> i32
+    var child: Child = island("exit 7")
+    match run_published(@&child, "/no/such/file", span_empty<PortPublish>())
+        Ok(code) =>
+            assert code == 7, "the island's exit code"
+        Err(_) =>
+            assert false, "nothing to publish"
+    0
+
+[[test]]
+fn test_an_island_that_ends_before_it_has_an_address_gives_its_code() -> i32
+    var child: Child = island("exit 125")
+    match run_published(@&child, "/no/such/file", [web()])
+        Ok(code) =>
+            assert code == 125, "its own failure, which it has reported"
+        Err(_) =>
+            assert false, "not a publish failure"
+    0
+
+# A publisher that keeps what it is asked for, and refuses one host port.
+struct FakeNetd
+    asked: String               # "host>island:container " for each rule it took
+    refuses: i64                # the host port it will not publish
+
+impl Publisher for FakeNetd
+    fn publish_rule(
+        self: @&FakeNetd, rule: PortPublish, island: Ipv4Addr
+    ) -> Result<(), BridgeError>
+        if rule.host == self.refuses
+            return Err(BridgeError.TimedOut)
+        format_into(@&self.asked, "{rule.host}>{island.to_string().as_view()}:{rule.container} ")
+        Ok(())
+
+[[test]]
+fn test_each_port_is_published_to_the_islands_address() -> i32
+    let file: String = sandbox_path("lx", "port-all")
+    let wrote: Result<i64, Errno> = write_file(file.as_view(), "10.88.0.2\n")
+    var child: Child = island("exit 3")
+    var netd = FakeNetd { asked: string_new(), refuses: 0 }
+    let dns = PortPublish { host: 5353, container: 53, proto: PublishedProto.Udp }
+    let rules: [PortPublish] = [web(), dns]
+    let ran = run_published_by<FakeNetd>(@&netd, @&child, file.as_view(), rules)
+    let _gone: Result<i32, Errno> = unlink(file.as_view())
+    assert wrote.is_ok(), "the file is written"
+    match ran
+        Ok(code) =>
+            assert code == 3, "then the island's exit code"
+        Err(_) =>
+            assert false, "both are published"
+    assert netd.asked.eq("8080>10.88.0.2:80 5353>10.88.0.2:53 "), "in order"
+    0
+
+[[test]]
+fn test_an_island_whose_port_is_refused_is_stopped() -> i32
+    let file: String = sandbox_path("lx", "port-refused")
+    let wrote: Result<i64, Errno> = write_file(file.as_view(), "10.88.0.2\n")
+    var child: Child = island("exec sleep 600")
+    var netd = FakeNetd { asked: string_new(), refuses: 8080 }
+    let ran = run_published_by<FakeNetd>(@&netd, @&child, file.as_view(), [web()])
+    let _gone: Result<i32, Errno> = unlink(file.as_view())
+    assert wrote.is_ok(), "the file is written"
+    match ran
+        Ok(_) =>
+            assert false, "the port was refused"
+        Err(e) =>
+            match e
+                Refused(port, _) =>
+                    assert port == 8080, "names the host port"
+                Lost | NoAddress =>
+                    assert false, "the publish is what failed"
+    match child.try_wait()
+        Ok(status) =>
+            assert status.is_some(), "stopped and collected"
+        Err(_) => pass                      # collected already: no such child
+    0
+
+[[test]]
+fn test_publish_errors_say_what_failed() -> i32
+    let refused = PublishError.Refused(80, BridgeError.TimedOut)
+    assert refused.describe().as_view().starts_with("publish port 80: "), "the port"
+    let lost = PublishError.Lost(Errno.Child)
+    assert lost.describe().as_view().starts_with("the island was lost: "), "the island"
+    let unnamed = PublishError.NoAddress
+    assert unnamed.describe().eq("the island got no address on the lx0 bridge"), "no address"
+    0

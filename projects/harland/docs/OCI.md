@@ -88,7 +88,9 @@ the session must already be able to reach `host`.
 - lxk synthesizes `/proc`, `/dev` (null, zero, full, random, urandom, tty,
   ptmx and pts) and a minimal `/sys`; lx writes `/etc/hosts`,
   `/etc/resolv.conf` and `/etc/hostname` into the root (section 5).
-- The guest memory size is `--memory` (default 512 MiB) and the vCPU count is `--cpus`.
+- The guest memory size is `--memory` (default 512 MiB) and the vCPU count is
+  `--cpus`. `linux` and `lx PATH` have the same default, and take
+  `LX_MEMORY_MIB`.
 - An interactive `-it` run attaches the Prism terminal or the rzsh tty to the
   container's pts, as `linux` does (#6143).
 - **In lx now:** `lx run [-i] [-t] [--rm] [-e K=V]... [-w DIR] [-v H:C]...
@@ -167,6 +169,18 @@ images.
   `test_island.ritz`, `test_rtnl.ritz`; boot test:
   `tools/test_lx_net_boot.sh` (nginx:alpine by address, by name and through
   `-p 8080:80`; NAT to a host fixture).
+- **`linux` is a port too.** Its shell or command has an address of its own
+  and NAT out, on the same code (`lx/lib/port.ritz`, `lx/lib/launch.ritz`);
+  with no lease it starts on `lo` alone. `linux -p HOST:GUEST[/udp]...
+  [CMD...]` publishes as `lx run -p` does, with the same right: it starts
+  the island as a second `linux --port-file FILE` and holds the rules until
+  that exits. In the Alpine root lx changes only `/etc/resolv.conf` and, in
+  `/etc/passwd` and `/etc/group`, adds the login and the accounts of
+  authd's store where it can read it, so an account a package adds stays
+  (`lx/lib/accounts.ritz`). `lx PATH` keeps netd's lease as its
+  address. Host tests: `lx/test/test_port.ritz`, `test_accounts.ritz`,
+  `test_linuxcmd.ritz`; boot test: `STAGES=serve
+  tools/test_lx_linux_boot.sh` (`apk add nginx`, the host gets its page).
 - **Later:** a container gets a LAN-visible MAC on an SR-IOV virtual function
   (NETWORK_FASTPATH.md tier 3g). That is Docker's `macvlan`, with the hardware
   isolating it.
