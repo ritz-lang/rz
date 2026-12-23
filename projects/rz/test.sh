@@ -258,7 +258,8 @@ done
 # --- every build.py run is told how many modules to compile at once ---------
 # A fake build.py logs `<verb> <package> <RITZ_BUILD_JOBS>`. One package's run
 # takes -j, else rz.toml's max_jobs, and an exported RITZ_BUILD_JOBS outranks
-# both; a unit of the sweep's pool compiles one module at a time.
+# both; a unit of the sweep's pool compiles one module at a time, and its
+# builds are rz's own, so build.py is run for its test file alone.
 JOBSWS=$TMP/jobsws
 mkdir -p "$JOBSWS/projects/ritz" "$JOBSWS/projects/apkg/test" "$JOBSWS/projects/need" "$JOBSWS/tmp"
 cp "$BIN" "$JOBSWS/bin-rz"
@@ -275,32 +276,40 @@ if "--unit-result" in argv:
         f.write(json.dumps({"status": "pass", "passed": 1, "failed": 0,
                             "skipped": 0, "wall_ms": 1}))
 PY
-printf '%s\n' '[package]' 'name = "apkg"' 'version = "0.1.0"' '[test]' 'needs = ["../need"]' \
-    >"$JOBSWS/projects/apkg/ritz.toml"
-printf '%s\n' '[package]' 'name = "need"' 'version = "0.1.0"' >"$JOBSWS/projects/need/ritz.toml"
+# A script [[bin]] is a target rz's own build skips: it needs no compiler.
+printf '%s\n' '[package]' 'name = "apkg"' 'version = "0.1.0"' '[[bin]]' 'name = "apkg"' \
+    'path = "run.sh"' '[test]' 'needs = ["../need"]' >"$JOBSWS/projects/apkg/ritz.toml"
+printf '%s\n' '[package]' 'name = "need"' 'version = "0.1.0"' '[[bin]]' 'name = "need"' \
+    'path = "run.sh"' >"$JOBSWS/projects/need/ritz.toml"
 printf '%s\n' '[[test]]' 'fn t() -> i32' '    0' >"$JOBSWS/projects/apkg/test/test_one.ritz"
 printf '%s\n' '[workspace]' 'name = "jobsfixture"' 'version = "0.1.0"' \
     'members = ["projects/*"]' '[build]' 'max_jobs = 3' >"$JOBSWS/rz.toml"
-# expect_jobs NAME EXPORTED WANT ARG...: `rz test ARG...` with RITZ_BUILD_JOBS
-# exported as EXPORTED ("" for unset) hands WANT to both builds and the file run.
-expect_jobs() {
+# expect_runs NAME EXPORTED RUNS ARG...: `rz test ARG...` with RITZ_BUILD_JOBS
+# exported as EXPORTED ("" for unset) runs build.py for exactly RUNS.
+expect_runs() {
     local name=$1 exported=$2 want=$3 out rc got; shift 3
     : >"$JOBSWS/log"
     out=$(cd "$JOBSWS" && unset RITZ_BUILD_JOBS && { [ -z "$exported" ] || export RITZ_BUILD_JOBS=$exported; } \
         && JOBS_LOG=$JOBSWS/log TMPDIR=$JOBSWS/tmp "$JOBSWS/bin-rz" test "$@" 2>&1 </dev/null); rc=$?
     got=$(sort -u "$JOBSWS/log")
-    if [ $rc -eq 0 ] && [ "$got" = "$(printf '%s\n' "build apkg $want" "build need $want" "test apkg $want")" ]; then
+    if [ $rc -eq 0 ] && [ "$got" = "$want" ]; then
         echo "ok: test-build-jobs-$name"
     else
-        echo "FAIL: test-build-jobs-$name: rc=$rc want $want each, got: $(tr '\n' ';' <<<"$got"): $out"
+        echo "FAIL: test-build-jobs-$name: rc=$rc want: $(tr '\n' ';' <<<"$want") got: $(tr '\n' ';' <<<"$got"): $out"
         fails=$((fails+1))
     fi
+}
+# expect_jobs NAME EXPORTED WANT ARG...: WANT goes to both builds and the file run.
+expect_jobs() {
+    local name=$1 exported=$2 want=$3; shift 3
+    expect_runs "$name" "$exported" \
+        "$(printf '%s\n' "build apkg $want" "build need $want" "test apkg $want")" "$@"
 }
 expect_jobs cli "" 5 apkg -j5
 expect_jobs config "" 3 apkg
 expect_jobs exported 2 2 apkg -j5
-expect_jobs pool "" 1 --all -j4
-expect_jobs pool-exported 2 1 --all -j4
+expect_runs pool "" "test apkg 1" --all -j4
+expect_runs pool-exported 2 "test apkg 1" --all -j4
 expect_jobs serial-sweep "" 1 --all -j1
 expect test-bad-jobs 2 '^rz: -j must be a positive integer$' \
     -- env -C "$JOBSWS" "$JOBSWS/bin-rz" test apkg -j0
@@ -423,9 +432,10 @@ if len(argv) > 1 and argv[1] == "test" and "--unit-file" in argv:
     sys.exit(failed)
 sys.exit(0)
 PY
+# A script [[bin]] is a target rz's own build skips: it needs no compiler.
 for p in apkg bpkg cpkg; do
     mkdir -p "$SWEEP/projects/$p/test"
-    printf '[package]\nname = "%s"\nversion = "0.1.0"\n' "$p" >"$SWEEP/projects/$p/ritz.toml"
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\n[[bin]]\nname = "%s"\npath = "run.sh"\n' "$p" "$p" >"$SWEEP/projects/$p/ritz.toml"
 done
 for f in apkg/test/test_one apkg/test/test_two bpkg/test/test_fail bpkg/test/test_ok cpkg/test/test_one; do
     printf '%s\n' '[[test]]' 'fn t() -> i32' '    0' >"$SWEEP/projects/$f.ritz"
@@ -506,41 +516,133 @@ done
 # A package's test file spawns the binary its build unit produces: at -j 8 the
 # file must not start before the build finishes.
 BINWS=$TMP/binws
-mkdir -p "$BINWS/projects/ritz" "$BINWS/projects/binpkg/test"
-cp "$BIN" "$BINWS/bin-rz"
-cat >"$BINWS/projects/ritz/build.py" <<'PY'
-#!/usr/bin/env python3
-"""Fake build.py: `build` takes two seconds and then leaves the package's
-binary; a test file passes only if that binary exists."""
-import json, os, sys, time
+mkdir -p "$BINWS/projects/binpkg/src" "$BINWS/projects/binpkg/test"
+cat >"$BINWS/projects/binpkg/ritz.toml" <<'TOML'
+[package]
+name = "binpkg"
+version = "0.1.0"
+sources = ["src"]
 
-argv = sys.argv
-verb, pkg = argv[1], argv[2]
-marker = os.path.join(pkg, "built-bin")
-if verb == "build":
-    time.sleep(2)
-    open(marker, "w").close()
-    sys.exit(0)
-if verb == "test" and "--unit-file" in argv:
-    ok = os.path.exists(marker)
-    with open(argv[argv.index("--unit-result") + 1], "w") as f:
-        f.write(json.dumps({"status": "pass" if ok else "fail", "passed": int(ok),
-                            "failed": int(not ok), "skipped": 0, "wall_ms": 1}))
-    sys.exit(0 if ok else 1)
-sys.exit(0)
-PY
-printf '[package]\nname = "binpkg"\nversion = "0.1.0"\n' >"$BINWS/projects/binpkg/ritz.toml"
-printf '%s\n' '[[test]]' 'fn t() -> i32' '    0' >"$BINWS/projects/binpkg/test/test_spawns_bin.ritz"
+[[bin]]
+name = "binpkg"
+entry = "main::main"
+TOML
+printf 'fn main() -> i32\n    7\n' >"$BINWS/projects/binpkg/src/main.ritz"
+printf '%s\n' 'import ritzlib.fs { is_file }' '' '[[test]]' \
+    'fn test_binary_is_built() -> i32' \
+    '    assert is_file("build/debug/binpkg"), "the build ran first"' '    0' \
+    >"$BINWS/projects/binpkg/test/test_spawns_bin.ritz"
 printf '%s\n' '[workspace]' 'name = "binfixture"' 'version = "0.1.0"' \
     'members = ["projects/*"]' >"$BINWS/rz.toml"
 mkdir -p "$BINWS/tmp"
-( cd "$BINWS" && TMPDIR=$BINWS/tmp "$BINWS/bin-rz" test --all -j 8 ) >"$BINWS/out" 2>&1
+( cd "$BINWS" && TMPDIR=$BINWS/tmp "$BIN" test --all -j 8 ) >"$BINWS/out" 2>&1
 binrc=$?
 if [ "$binrc" != 0 ] || ! grep -q '^PKG PASS binpkg$' "$BINWS/out"; then
     echo "FAIL: test-all-jobs-build-first: a test file ran before its package's build: $(tail -5 "$BINWS/out")"
     fails=$((fails+1))
 else
     echo "ok: test-all-jobs-build-first"
+fi
+}
+
+# --- part sweep-reuse: `test --all` compiles nothing `build --all` compiled
+part_sweep_reuse() {
+# One package, real compiler, a store of its own. The store keeps a meta file
+# per object, naming the source it was compiled from: a module with two was
+# compiled twice. The gate builds and tests in two worktrees, so the store is
+# all the test has of the build: build/ is removed between them.
+local W=$TMP/reusews P=$TMP/reusews/projects/reuse
+mkdir -p "$P/src" "$P/test/support" "$W/tmp"
+export RITZ_CACHE_DIR=$W/cas RZ_TEST_COST_HISTORY=$W/costs
+printf '%s\n' '[workspace]' 'name = "reusefixture"' 'version = "0.1.0"' \
+    'members = ["projects/*"]' >"$W/rz.toml"
+cat >"$P/ritz.toml" <<'TOML'
+[package]
+name = "reuse"
+version = "0.1.0"
+sources = ["src"]
+
+[[bin]]
+name = "reuse"
+entry = "main::main"
+TOML
+printf 'pub fn answer() -> i32\n    42\n' >"$P/src/answer.ritz"
+printf 'import src.answer { answer }\n\nfn main() -> i32\n    answer()\n' >"$P/src/main.ritz"
+printf 'pub fn expected() -> i32\n    42\n' >"$P/test/support/expected.ritz"
+for t in one two; do
+    printf '%s\n' 'import src.answer { answer }' 'import test.support.expected { expected }' '' \
+        '[[test]]' "fn test_answer_$t() -> i32" \
+        '    assert answer() == expected(), "the answer"' '    0' >"$P/test/test_$t.ritz"
+done
+reuse_run() { ( cd "$W" && TMPDIR=$W/tmp timeout 600 "$BIN" "$@" ) >"$W/out" 2>&1; }
+# compiles SOURCE: how many objects of the package's SOURCE the store holds.
+# rz names a module by its path in the workspace, build.py one outside its own
+# tree by its basename.
+compiles() {
+    python3 - "$RITZ_CACHE_DIR" "$1" <<'PY'
+import json, pathlib, sys
+metas = pathlib.Path(sys.argv[1], "meta").glob("*/*.json")
+modules = [json.loads(m.read_text())["module"] for m in metas]
+names = [m if isinstance(m, str) else m[0] for m in modules]
+wanted = (f"projects/reuse/{sys.argv[2]}", f"ext/{pathlib.Path(sys.argv[2]).name}")
+print(sum(name in wanted for name in names))
+PY
+}
+# sweep_reuse_check NAME WANT_RC PATTERN SOURCE=COUNT...: the last run's
+# status, a line of its output, and how often each source has been compiled.
+sweep_reuse_check() {
+    local name=$1 want=$2 pat=$3 got=$rc bad="" pair n; shift 3
+    [ "$got" -eq "$want" ] || bad="exit $got, want $want;"
+    grep -qE -- "$pat" "$W/out" || bad="$bad no line /$pat/;"
+    for pair in "$@"; do
+        n=$(compiles "${pair%=*}")
+        [ "$n" -eq "${pair#*=}" ] || bad="$bad ${pair%=*} compiled $n times, want ${pair#*=};"
+    done
+    if [ -z "$bad" ]; then
+        echo "ok: $name"
+    else
+        echo "FAIL: $name: $bad $(tail -12 "$W/out")"; fails=$((fails+1))
+    fi
+}
+local rc
+reuse_run build --all -j 4; rc=$?
+sweep_reuse_check sweep-reuse-build 0 '^PKG PASS reuse$' src/answer.ritz=1 src/main.ritz=1
+rm -rf "$P/build"
+reuse_run test --all -j 4; rc=$?
+sweep_reuse_check sweep-reuse-test 0 '^PKG PASS reuse$' \
+    src/answer.ritz=1 src/main.ritz=1 test/support/expected.ritz=1
+# An edit after the build reaches the binary and the tests.
+sed -i 's/42/43/' "$P/src/answer.ritz"
+reuse_run test --all -j 4; rc=$?
+sweep_reuse_check sweep-reuse-edit-is-seen 1 '^PKG FAIL reuse$' src/answer.ritz=2
+"$P/build/debug/reuse"; rc=$?
+sweep_reuse_check sweep-reuse-edit-is-built 43 '^PKG FAIL reuse$'
+sed -i 's/43/42/' "$P/src/answer.ritz"
+# A module only the tests import that does not compile fails the package,
+# once, and none of its files runs.
+printf 'pub fn expected() -> i32\n    nowhere\n' >"$P/test/support/expected.ritz"
+reuse_run test --all -j 4; rc=$?
+sweep_reuse_check sweep-reuse-broken-module 1 'module objects failed to compile'
+if [ "$(grep -c 'module objects failed to compile' "$W/out")" -ne 1 ] \
+        || grep -qE 'test_(one|two)\.ritz' "$W/out"; then
+    echo "FAIL: sweep-reuse-broken-module-once: $(cat "$W/out")"; fails=$((fails+1))
+else
+    echo "ok: sweep-reuse-broken-module-once"
+fi
+# A package that does not build fails there: no test object, no file.
+printf 'pub fn answer() -> i32\n    nowhere\n' >"$P/src/answer.ritz"
+reuse_run test --all -j 4; rc=$?
+sweep_reuse_check sweep-reuse-broken-build 1 'Failed to build reuse'
+if grep -qE 'module objects failed|Running 2 .ritz' "$W/out"; then
+    echo "FAIL: sweep-reuse-broken-build-skips: $(cat "$W/out")"; fails=$((fails+1))
+else
+    echo "ok: sweep-reuse-broken-build-skips"
+fi
+# Nothing of a sweep's objects outlives it.
+if ls "$W"/tmp/rz-test/*objects* >/dev/null 2>&1; then
+    echo "FAIL: sweep-reuse-no-leftovers: $(ls "$W/tmp/rz-test")"; fails=$((fails+1))
+else
+    echo "ok: sweep-reuse-no-leftovers"
 fi
 }
 
@@ -1491,7 +1593,7 @@ fi
 
 # --- the runner -------------------------------------------------------------
 # Longest first, so the parts that bound the wall time start at once.
-ALL_PARTS=(parity real stale-compiler jobs new plan guest-image closure-ref test-runner run dispatch clean cli)
+ALL_PARTS=(parity real stale-compiler jobs new plan guest-image closure-ref test-runner sweep-reuse run dispatch clean cli)
 
 usage() {
     echo "usage: bash test.sh [PART...]   parts: ${ALL_PARTS[*]}" >&2

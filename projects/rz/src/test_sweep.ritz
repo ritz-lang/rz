@@ -1,9 +1,10 @@
 # test_sweep.ritz - `rz test --all -j N` for N > 1: the whole workspace's test
 # units on one worker pool.
 #
-# Every package's build, test files, fuzz replay, bench smoke, test.sh and
-# ticket-pin check are units of one worker pool (src.test_pool). A test
-# file waits for its package's build, a package's build for the builds of the
+# Every package's build, test objects, test files, fuzz replay, bench smoke,
+# test.sh and ticket-pin check are units of one worker pool (src.test_pool). A
+# test file waits for the objects of the modules the package's tests import,
+# those for the package's build, a package's build for the builds of the
 # workspace packages it depends on, and its other checks for its test files.
 # A package whose build fails skips the rest of its units. Output is released
 # in plan order, so the log reads as the serial sweep's does; the units start
@@ -24,6 +25,7 @@ import lib.manifest { Manifest, manifest_load }
 import lib.manifest_types { Package }
 import src.args { Args, TestTier }
 import src.build_ctx { clone_strings, replace_file }
+import src.build_one { Compiler, compiler_from_text }
 import src.clock { SLOWEST_SHOWN, TargetTimes, push_seconds, timing_on }
 import src.graph { WorkspaceGraph, build_graph, test_need_graph }
 import src.jobs { JobsFile }
@@ -31,16 +33,19 @@ import src.known_failures { KnownEntry, summarize_gate }
 import src.schedule { Edge, Printer, printer_new }
 import src.test_cmd { RULE, SPEC_BUILD_ONLY, absolute, bench_command, build_command,
                       count_bench_files, count_fuzz_targets, discard_stale, finish, fuzz_command,
-                      missing_build_system, repo_root, scratch_result_path,
-                      test_env_kvs, test_file_command, test_sh_command, test_sh_env,
-                      ticket_refs_command }
+                      missing_build_system, prebuilt_objects_env, repo_root, scratch_objects_path,
+                      scratch_result_path, test_env_kvs, test_file_command, test_sh_command,
+                      test_sh_env, ticket_refs_command }
 import src.test_discovery { discover_test_files, tier_test_files }
-import src.test_pool { Pool, UnitSpec, pool_with_costs }
+import src.test_native { NativePackage, NativeStep, ObjectsStep }
+import src.test_objects { discard_published, published_manifest }
+import src.test_pool { Pool, UnitCommand, UnitSpec, UnitWork, pool_with_costs }
 import src.test_report { FileOutcome, FileStatus, file_outcome, read_outcome, summary_of }
 import src.unit_cost { CostHistory, history_path }
 
 enum UnitKind
     Build
+    Objects     # the modules the package's test files import
     File
     Fuzz
     Bench
@@ -62,6 +67,7 @@ struct PkgPlan
     test_only: bool
     failure: String     # the error line when the package cannot be planned
     files: Vec<String>
+    objects: Option<String>     # where the files' module objects are published
     first_file: i64     # unit of files[0]
     fuzz_count: i64
     bench_count: i64
@@ -83,6 +89,18 @@ struct SweepOpts
     tier: TestTier
     full: StrView       # `--full`: the packages a spec sweep runs whole
 
+impl SweepOpts
+    # The compiler rz's own build runs for this sweep; None leaves building to
+    # build.py, which alone keeps a build's artifacts (--debug).
+    fn native_compiler(self: @SweepOpts) -> Option<Compiler>
+        if self.debug_keep
+            return None
+        compiler_from_text(self.compiler)
+
+    fn native_package(self: @SweepOpts, dir: StrView, compiler: Compiler) -> NativePackage
+        NativePackage { dir: string_from(dir), compiler: compiler, release: self.release,
+                        use_cache: not self.no_cache, jobs: UNIT_BUILD_JOBS }
+
 struct Plan
     specs: Vec<UnitSpec>
     roles: Vec<UnitRole>
@@ -90,13 +108,29 @@ struct Plan
     builds: Vec<i64>    # per package: its build unit, or -1
 
 impl Plan
-    # Append a unit and return its number.
+    # Append a unit that runs `argv`, or nothing when it is empty, and return
+    # its number.
     fn add(self: @&Plan, pkg: i64, kind: UnitKind, index: i64, argv: Vec<String>,
            env: Vec<String>, gate: i64, work_dir: Option<String>) -> i64
-        let unit: i64 = self.specs.len()
-        self.specs.push(UnitSpec { argv: argv, env: env, gate: gate, work_dir: work_dir })
-        self.roles.push(UnitRole { pkg: pkg, kind: kind, index: index })
+        var work: UnitWork = UnitWork.Nothing
+        if argv.len() > 0
+            work = UnitWork.Command(UnitCommand { argv: argv, env: env, work_dir: work_dir })
+        self.push(UnitRole { pkg: pkg, kind: kind, index: index },
+                  UnitSpec { work: work, gate: gate })
+
+    # Append a unit rz runs itself, after `gate` when there is one, and return
+    # its number.
+    fn add_native(self: @&Plan, pkg: i64, kind: UnitKind, step: NativeStep, gate: i64) -> i64
+        let unit: i64 = self.push(UnitRole { pkg: pkg, kind: kind, index: 0 },
+                                  UnitSpec { work: UnitWork.Native(step), gate: gate })
+        if gate >= 0
+            self.depend(unit, gate)
         unit
+
+    fn push(self: @&Plan, role: UnitRole, spec: UnitSpec) -> i64
+        self.specs.push(spec)
+        self.roles.push(role)
+        self.specs.len() - 1
 
     fn depend(self: @&Plan, unit: i64, on: i64)
         self.edges.push(Edge { from: unit, to: on })
@@ -123,11 +157,11 @@ impl Plan
 
 fn empty_plan(project: StrView, dir: StrView) -> PkgPlan
     PkgPlan { project: string_from(project), dir: string_from(dir), name: string_new(),
-              test_only: false, failure: string_new(), files: vec_new<String>(), first_file: -1,
-              fuzz_count: 0, bench_count: 0, has_test_sh: false, last_unit: -1 }
+              test_only: false, failure: string_new(), files: vec_new<String>(), objects: None,
+              first_file: -1, fuzz_count: 0, bench_count: 0, has_test_sh: false, last_unit: -1 }
 
-# The pool is the parallelism, so each unit's build.py compiles one module at
-# a time: more would multiply with the pool's worker count.
+# The pool is the parallelism, so each unit compiles one module at a time:
+# more would multiply with the pool's worker count.
 const UNIT_BUILD_JOBS: i64 = 1
 
 # Plan one package's units onto `plan`.
@@ -153,12 +187,25 @@ fn plan_package(plan: @&Plan, opts: @SweepOpts, project: StrView, pkg: i64) -> P
 
     var build: i64 = -1
     if not out.test_only
-        build = plan.add(pkg, UnitKind.Build, 0,
+        build = match opts.native_compiler()
+            Some(c) =>
+                let step: NativeStep = NativeStep.Build(opts.native_package(pkg_dir.as_view(), c))
+                plan.add_native(pkg, UnitKind.Build, step, -1)
+            None =>
+                plan.add(pkg, UnitKind.Build, 0,
                          build_command(opts.repo, pkg_dir.as_view(), opts.compiler,
                                        opts.release, opts.debug_keep, opts.no_cache),
                          clone_strings(@env_kvs), -1, None)
     plan.builds.push(build)
     out.last_unit = build
+
+    var file_env: Vec<String> = clone_strings(@env_kvs)
+    let file_gate: i64 = plan_objects(plan, opts, pkg, @&out, build)
+    match @out.objects
+        Some(link) =>
+            let manifest_path: String = published_manifest(link.as_view())
+            file_env.push(prebuilt_objects_env(manifest_path.as_view()))
+        None => pass
 
     # The units each later check waits for: the test files, then the fuzz
     # replay and bench smoke before test.sh, as the serial run orders them.
@@ -173,9 +220,9 @@ fn plan_package(plan: @&Plan, opts: @SweepOpts, project: StrView, pkg: i64) -> P
                  test_file_command(opts.repo, pkg_dir.as_view(), out.files[i].as_view(),
                                    result.as_view(), opts.compiler, opts.no_cache,
                                    opts.update_snapshots, None),
-                 clone_strings(@env_kvs), build, None)
-        if build >= 0
-            plan.depend(unit, build)
+                 clone_strings(@file_env), file_gate, None)
+        if file_gate >= 0
+            plan.depend(unit, file_gate)
         before.push(unit)
         out.last_unit = unit
 
@@ -225,6 +272,23 @@ fn plan_package(plan: @&Plan, opts: @SweepOpts, project: StrView, pkg: i64) -> P
         out.last_unit = unit
     out
 
+# Plan the unit that compiles what the test files of `out` import, and the
+# link in `out` it publishes them at; the unit the files are gated on. That is
+# `build` when rz has nothing to compile for them.
+fn plan_objects(plan: @&Plan, opts: @SweepOpts, pkg: i64, out: @&PkgPlan, build: i64) -> i64
+    if out.files.len == 0 or opts.no_cache
+        return build
+    let compiler: Compiler = match opts.native_compiler()
+        Some(c) => c
+        None => return build
+    let link: String = scratch_objects_path(plan.specs.len())
+    discard_published(link.as_view())
+    let step: ObjectsStep = ObjectsStep {
+        package: opts.native_package(out.dir.as_view(), compiler),
+        files: clone_strings(@out.files), link: link.clone() }
+    out.objects = Some(link)
+    plan.add_native(pkg, UnitKind.Objects, NativeStep.Objects(step), build)
+
 # Make `unit` wait for the units in `before` and for its package's build.
 fn plan_after(plan: @&Plan, unit: i64, before: @Vec<i64>, build: i64)
     if build >= 0
@@ -240,6 +304,7 @@ fn unit_key(plans: @Vec<PkgPlan>, role: UnitRole) -> String
     var key: String = string_from(plan.project.as_view())
     let what: StrView = match role.kind
         UnitKind.Build => "build"
+        UnitKind.Objects => "objects"
         UnitKind.File =>
             let file: StrView = plan.files[role.index].as_view()
             let dir: StrView = plan.dir.as_view()
@@ -291,6 +356,7 @@ struct Report
     started: Vec<bool>
     passed: Vec<bool>
     failed: Vec<String>
+    files_left: Vec<i64>    # per package: test files that have not finished
     debug_keep: bool
     compiler: String
 
@@ -325,6 +391,21 @@ impl Report
             self.failed.push(string_from(project))
             print("✗ {project}: tests failed (exit {rc})\n")
 
+    # Note that `unit` finished: a package's module objects go with the last of
+    # its test files.
+    fn settle(self: @&Report, unit: i64)
+        let role: UnitRole = self.roles.get(unit)
+        match role.kind
+            UnitKind.File => pass
+            _ => return
+        let left: i64 = self.files_left.get(role.pkg) - 1
+        self.files_left.set(role.pkg, left)
+        if left > 0
+            return
+        match @self.plans[role.pkg].objects
+            Some(link) => discard_published(link.as_view())
+            None => pass
+
     # Release `unit`'s output and verdict lines.
     fn emit(self: @&Report, pool: @&Pool, unit: i64)
         let role: UnitRole = self.roles.get(unit)
@@ -344,7 +425,7 @@ impl Report
                 output: StrView)
         let n_files: i64 = self.plans[pkg].files.len
         match role.kind
-            UnitKind.Build =>
+            UnitKind.Build | UnitKind.Objects =>
                 prints(output)
                 if exit != 0
                     self.fail(pkg)
@@ -456,12 +537,14 @@ pub fn sweep_parallel(args: Args, tier: TestTier, jobs: i64, compiler: StrView,
         costs.push(history.estimate(keys[i].as_view()))
     var started: Vec<bool> = vec_new<bool>()
     var passed: Vec<bool> = vec_new<bool>()
+    var files_left: Vec<i64> = vec_new<i64>()
     for i in 0..plans.len()
+        files_left.push(plans[i].files.len)
         started.push(false)
         passed.push(true)
     var report: Report = Report { roles: plan.roles, plans: plans, started: started,
                                   passed: passed, failed: vec_new<String>(),
-                                  debug_keep: args.debug_keep,
+                                  files_left: files_left, debug_keep: args.debug_keep,
                                   compiler: string_from(compiler) }
     var pool: Pool = pool_with_costs(plan.specs, plan.edges, jobs, costs)
     var printer: Printer = printer_new(n)
@@ -480,6 +563,7 @@ pub fn sweep_parallel(args: Args, tier: TestTier, jobs: i64, compiler: StrView,
                 eprint("rz: circular dependency among test units\n")
                 return 1
         for k in 0..finished.len()
+            report.settle(finished.get(k))
             let released: Vec<i64> = printer.finish(finished.get(k))
             for r in 0..released.len()
                 report.emit(@&pool, released.get(r))
