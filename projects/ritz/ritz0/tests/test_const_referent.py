@@ -12,7 +12,6 @@ compilers print, and nothing else.
 import re
 
 import pytest
-
 from test_ref_into_value import _compile, _emit, _run
 
 COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
@@ -22,6 +21,12 @@ OTHER_TYPE = "a reference to one type doesn't fit a reference to another: cast i
 BY_VALUE = "`@x` doesn't fit a by-value slot: drop the `@`"
 INTO_REF = "a value doesn't fit a reference slot: write `@x` to borrow it"
 ELEMENT = "an array only fits a slot of the same element type: write a loop to convert it"
+
+
+def _misfit(fn, n, param, declared):
+    """A struct parameter given `@K`, in the words naming both types."""
+    return (f"argument {n} of `{fn}` has the wrong type: parameter `{param}` is declared "
+            f"`{declared}` but its argument is a `@[4]u8`")
 
 _HEAD = """import ritzlib.span { Span }
 import ritzlib.strview { StrView }
@@ -53,10 +58,10 @@ def _call(slot, arg):
 # name -> (the program after _HEAD, the error's line:col counted from _L, its words)
 REFUSED = {
     # A const array in a slot for something else: argument, `let`, method argument, return, field.
-    "span_param": (_call("@Span<u8>", "@K"), "5:7", OTHER_TYPE),
-    "struct_param": (_call("@P", "@K"), "5:7", OTHER_TYPE),
+    "span_param": (_call("@Span<u8>", "@K"), "5:7", _misfit("h", 1, "s", "@Span$u8")),
+    "struct_param": (_call("@P", "@K"), "5:7", _misfit("h", 1, "s", "@P")),
     "span_let": ("fn f()\n    let s: @Span<u8> = @K\n", "2:24", OTHER_TYPE),
-    "span_method": ("fn f(v: [u8]) -> bool\n    v.eq(@K)\n", "2:10", OTHER_TYPE),
+    "span_method": ("fn f(v: [u8]) -> bool\n    v.eq(@K)\n", "2:10", _misfit("eq", 2, "other", "@Span$u8")),
     "returned": ("fn f() -> @P\n    @K\n", "2:5", OTHER_TYPE),
     "field": ("fn f()\n    let h = H { r: @K }\n", "2:20", OTHER_TYPE),
     # An array of another N or T, and its element's own type: `@K[0]` points at that.

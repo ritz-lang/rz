@@ -76,6 +76,7 @@ import payload_check # a variant's payload in its fields
 import print_check   # what a print literal can't print
 import unreachable_call   # UNREACHABLE
 import check_state { ArgSlot, ArmSlot }
+import written_type       # sema_expr_tref, param_tref
 import ritzlib.memory
 import ritzlib.str
 import ritzlib.strview
@@ -217,22 +218,18 @@ fn cc_int_type(t: TypeKind) -> i32
     return (ty_is_int(t)) as i32
 
 # The `name:& T` param `e` names, the emitter's lent_local (LocalVar.is_lent):
-# a `:&` param of an integer, struct or array T.  Null else.
-fn cc_lent(sm: @&Sema, e: *Expr) -> *Param
+# a `:&` param of an integer, struct or array T.  None else.
+pub fn cc_lent(sm: @&Sema, e: *Expr) -> Option<*Param>
     if e == null or e.kind != ExprKind.Ident
-        return null
-    let v: *SemaVar = match sema_find_local(sm, e.ident)
-        Some(found) => found
-        None => return null
-    if v.lent == null
-        return null
-    let p: *Param = v.lent
+        return None
+    let v: *SemaVar = sema_find_local(sm, e.ident)?
+    let p: *Param = nonnull(v.lent)?
     if not p.is_borrow or p.param_type != TypeKind.MutRef
-        return null
+        return None
     let pt: TypeKind = p.param_pointee_type
     if pt != TypeKind.Struct and pt != TypeKind.Array and not is_borrow_scalar_kind(pt)
-        return null
-    p
+        return None
+    Some(p)
 
 # The `h:& T` param `e` names when T is an integer or `bool`:
 # `*h` is `h`.  The emitter's lent_scalar_ident.
@@ -251,8 +248,10 @@ fn cc_lent_scalar(sm: @&Sema, e: *Expr) -> bool
 
 # The struct a `:&` param `e` borrows, or an empty view: `c:& C` (lent_struct_local).
 fn cc_lent_struct(sm: @&Sema, e: *Expr) -> StrView
-    let p: *Param = cc_lent(sm, e)
-    if p == null or p.param_pointee_type != TypeKind.Struct
+    let p: *Param = match cc_lent(sm, e)
+        Some(found) => found
+        None => return strview_empty()
+    if p.param_pointee_type != TypeKind.Struct
         return strview_empty()
     p.param_type_name
 
@@ -434,7 +433,7 @@ fn cc_not_a_struct(sm: @&Sema, a: *Expr, want_sv: StrView) -> StrView
         Unsure | Other | Bad => return strview_empty()
     # A `c:& C` local reads as the C it borrows: another struct than
     # `want` is let_check's.
-    if cc_lent(sm, a) != null
+    if cc_lent(sm, a).is_some()
         return strview_empty()
     let pointee: StrView = cc_pointee_struct(sm, a)
     if pointee.ptr != null
@@ -451,41 +450,38 @@ fn cc_not_a_struct(sm: @&Sema, a: *Expr, want_sv: StrView) -> StrView
 fn cc_struct_value(sm: @&Sema, a: *Expr) -> StrView
     var name: StrView = strview_empty()
     # A `c:& C` param is a TypeKind.MutRef local naming its referent.
-    let lent: *Param = cc_lent(sm, a)
-    if lent != null
-        if lent.param_pointee_type != TypeKind.Struct
-            return strview_empty()
-        name = lent.param_type_name
-    else if a.kind == ExprKind.StringLit
-        return "StrView"
-    else if sema_bool_kind(sm, a) == BoolKind.Other
-        name = sbk_receiver(sm, a)
+    match cc_lent(sm, a)
+        Some(lent) =>
+            if lent.param_pointee_type != TypeKind.Struct
+                return strview_empty()
+            name = lent.param_type_name
+        None =>
+            if a.kind == ExprKind.StringLit
+                return "StrView"
+            if sema_bool_kind(sm, a) == BoolKind.Other
+                name = sbk_receiver(sm, a)
     if name.ptr == null or name.len <= 0 or sema_find_struct(sm, name).is_none()
         return strview_empty()
     name
+
+# "parameter `p`", or its number: a `fn(..)` type names no params.
+fn cc_eprint_param(p: *Param, argno: i32)
+    if p.name.is_empty()
+        eprint("parameter {argno}")
+    else
+        eprint("parameter `{p.name}`")
 
 fn cc_kind_error(sm: @&Sema, a: *Expr, fname_sv: StrView, argno: i32, p: *Param) -> bool
     if not cc_report(sm, a.span.line, a.span.col)
         return false
     eprint("argument {argno as i64} of `")
     eprint_bytes(fname_sv)
-    eprints("` has the wrong type: parameter ")
-    # A `fn(..)` type names no params: number the one it missed.
-    if p.name.len > 0
-        eprint_char('`')
-        eprint_bytes(p.name)
-        eprint_char('`')
-    else
-        eprint_int(argno as i64)
+    eprints("` has the wrong type: ")
+    cc_eprint_param(p, argno)
     eprints(" is declared `")
-    match p.param_type
-        TypeKind.Ptr =>
-            eprint_char('*')
-            eprint_bytes(p.param_type_name)
-        TypeKind.Struct =>
-            eprint_bytes(p.param_type_name)
-        _ =>
-            eprints(primitive_name_sv(p.param_type))
+    match ca_declared(sm, p)
+        Some(declared) => eprint_string(@declared)
+        None => eprints(p.param_type_name)
     eprints("` but its argument is ")
     true
 
@@ -493,9 +489,10 @@ fn cc_kind_error(sm: @&Sema, a: *Expr, fname_sv: StrView, argno: i32, p: *Param)
 # argument is refused here for a struct on either side; with `num` 1 (a call
 # of a named fn: ritz0 judges no method's argument) a float, `null` or pointer
 # into an integer param, or a narrow integer into a pointer one
-# (SlotMisfit.Num), too, in ritz0's typing pass's words.
+# (SlotMisfit.Num), too, in ritz0's typing pass's words.  An array on either
+# side is ca_array's.
 fn cc_kind(sm: @&Sema, fname_sv: StrView, argno: i32, a: *Expr, p: *Param, num: i32)
-    if a == null or p == null or p.is_borrow
+    if a == null or p == null or p.is_borrow or ca_judges(sm, a, p)
         return
     let pname: StrView = p.param_type_name
     let fit: SlotFit = slot_kind_fit(sm, a, p.param_type, pname, p.param_pointee_type, 0)
@@ -622,7 +619,7 @@ pub fn skf_value(sm: @&Sema, a: *Expr) -> SlotFit
             return skf_named(ValueClass.Struct, a.value_ty_name)
         _ => pass
     # A `c:& C` param reads as the C it borrows.
-    let lent: i32 = (cc_lent(sm, a) != null) as i32
+    let lent: i32 = cc_lent(sm, a).is_some() as i32
     let bk: BoolKind = if lent == 1 then BoolKind.Other else sema_bool_kind(sm, a)
     var t: SemaTy
     let k: TypeKind = sema_expr_ty(sm, a, @t)
@@ -688,6 +685,14 @@ fn skf_ptr_value(sm: @&Sema, a: *Expr, k: TypeKind, t: @SemaTy) -> SlotFit
     v.name = pn
     v
 
+# The type skf_value finds `a` to have.
+fn skf_tref(sm: @&Sema, a: *Expr) -> Option<*TypeRef>
+    let v: SlotFit = skf_value(sm, a)
+    match v.value_class
+        Struct => Some(named_tref(TypeKind.Struct, v.name))
+        Int | Float | Bool => Some(named_tref(primitive_type_from_name(v.name), strview_empty()))
+        Unknown | Null | Ptr => None
+
 # A struct value `a`, by its type, its literal's name or what `*p` reads.
 fn skf_struct_value(sm: @&Sema, a: *Expr) -> SlotFit
     var sv: StrView = cc_struct_value(sm, a)
@@ -697,6 +702,8 @@ fn skf_struct_value(sm: @&Sema, a: *Expr) -> SlotFit
         var t: SemaTy
         if sema_expr_ty(sm, a, @t) == TypeKind.Struct and sema_find_struct(sm, t.name).is_some()
             sv = t.name
+    if sv.ptr == null
+        sv = struct_value(sm, a).unwrap_or(sv)
     if sv.ptr == null
         return skf_new(TypeKind.Void)
     skf_named(ValueClass.Struct, sv)
@@ -1245,7 +1252,7 @@ pub fn call_check_call(sm: @&Sema, e: *Expr)
     # R10's `C_get(c)` of a `self:&` method lends c:
     # that param is a bare `self:&` or an `@&C`, neither of which cc_kind
     # judges, so it needs no lent view here.
-    cc_kinds(sm, full, e, 1, fd.params, local.is_none())
+    cc_kinds(sm, e.func_name, e, 1, fd.params, local.is_none())
     # What each argument points at, against the params the
     # emitter lowers the call with: `C_get(c)` lends c to a `self:&`.
     var cf: *FnDef = fd
@@ -2007,6 +2014,8 @@ pub fn ca_local_1d(sm: @&Sema, name_sv: StrView) -> Option<ArrayDims>
 # `v` as its slot sees it when it is surely no array: a scalar, a pointer,
 # `null` or a known struct.  None when it is an array or Sema can't tell.
 pub fn ca_no_array_value(sm: @&Sema, v: *Expr) -> Option<SlotFit>
+    if v.kind == ExprKind.StringLit
+        return Some(skf_named(ValueClass.Struct, "StrView"))
     if v.kind != ExprKind.NilLit
         var t: SemaTy
         let k: TypeKind = sema_expr_ty(sm, v, @t)
@@ -2016,35 +2025,6 @@ pub fn ca_no_array_value(sm: @&Sema, v: *Expr) -> Option<SlotFit>
     match f.value_class
         ValueClass.Unknown => None
         _ => Some(f)
-
-# `[N]T`, as the declaration wrote it.
-pub fn ca_eprint_array(d: @ArrayDims)
-    let n: i64 = d.dims[0] as i64
-    eprint("[{n}]")
-    if d.leaf == TypeKind.Struct
-        eprint_source_type(d.name)
-    else
-        sk_eprint_kind(d.leaf)
-
-# A by-value `[N]T` param given a value that is no array, in ritz0's words
-# (let_rules.another_arg), at the argument.
-fn ca_no_array_arg(sm: @&Sema, call: *Expr, fname_sv: StrView, argno: i32, arg: *Expr, p: *Param)
-    if p.param_type != TypeKind.Array or p.param_array_shape != null or p.param_array_size <= 0
-        return
-    let v: SlotFit = match ca_no_array_value(sm, arg)
-        Some(found) => found
-        None => return
-    if not ca_report(sm, call, arg, fname_sv, argno)
-        return
-    let want: ArrayDims = array_dims_1d(p.param_array_size, p.param_array_elem_type,
-                                        p.param_type_name)
-    eprints("parameter `")
-    eprint_bytes(p.name)
-    eprints("` is declared `")
-    ca_eprint_array(@want)
-    eprints("` but its argument is a `")
-    sk_eprint_value(@v)
-    eprints("`\n")
 
 # What `arg` points at, for a param that takes an array by address (ref_arg_dims).
 fn ca_ref_dims(sm: @&Sema, arg: *Expr) -> Result<ArrayDims, DimsMiss>
@@ -2072,52 +2052,9 @@ fn ca_ref_dims(sm: @&Sema, arg: *Expr) -> Result<ArrayDims, DimsMiss>
                 return Err(DimsMiss.NotArray)
     ca_place_dims(sm, arg)
 
-# `a[i]` in the callee trusts the N and T its param declares.
-fn ca_array_ref(sm: @&Sema, call: *Expr, fname_sv: StrView, argno: i32, arg: *Expr, p: *Param)
-    var got: ArrayDims
-    match ca_ref_dims(sm, arg)
-        Ok(d) =>
-            got = d
-        Err(known) =>
-            if known == DimsMiss.NotArray
-                ca_error(sm, call, arg, fname_sv, argno, "the parameter points at an array")
-            return
-    # A struct element the image doesn't name (`let p = q` of an `@&[3]S`) is unjudged.
-    if got.leaf == TypeKind.Struct and got.name.len <= 0
-        return
-    var want: ArrayDims = param_pointee_dims(p)
-    if not array_dims_match(@got, @want)
-        ca_error(sm, call, arg, fname_sv, argno, "the array isn't the one the parameter points at")
-
 # True when `p` is a StrView.
 fn ca_strview(p: *Param) -> bool
     p.param_type == TypeKind.Struct and p.param_type_name.eq("StrView")
-
-# 1 when `arg`, into the StrView `p`, is a `[N]u8` / `[N]i8` (bare, `@a`, or a
-# `*[N]u8`): ritz0 makes it the StrView (strview_array_src).
-# 2 when it is `@a` or a `*[N]T` of another element: ritz0's "Type of #1 arg
-# mismatch" (the emitter's strview_wrong_array).
-fn ca_strview_array(sm: @&Sema, arg: *Expr, p: *Param) -> i32
-    if not ca_strview(p)
-        return 0
-    match ca_array_ptr_shape(sm, arg)
-        Some(p_src) => return if ty_int_bits(p_src.leaf) == 8 then 1 else 2
-        None => pass
-    var x: *Expr = arg
-    let addr: i32 = (x.kind == ExprKind.Unary and (x.op == OpKind.Addr or x.op == OpKind.AddrMut) and x.operand != null) as i32
-    if addr == 1
-        x = x.operand
-    var src: ArrayDims
-    match ca_array_shape(sm, x)
-        Some(d) =>
-            src = d
-        None =>
-            return 0
-    if ty_int_bits(src.leaf) == 8
-        return 1
-    if addr == 1
-        return 2
-    0
 
 # --- A bare argument to a `:&` param ---
 #
@@ -2337,7 +2274,7 @@ fn ca_pointer_fits(sm: @&Sema, arg: *Expr, pl: *CaPlace, p: *Param) -> bool
             Err(_) =>
                 return true
         # A struct element the image doesn't name (a `var q: *[3]S`) is
-        # unjudged, as in ca_array_ref.
+        # unjudged.
         if got.leaf == TypeKind.Struct and got.name.len <= 0
             return true
         var dims: ArrayDims = param_pointee_dims(p)
@@ -2414,7 +2351,7 @@ fn ca_borrow_kind(sm: @&Sema, arg: *Expr, p: *Param) -> BorrowArg
     BorrowArg.Misfit
 
 # Refuses what can't go in the `:&` param `p`, at the argument.  A misfit into
-# an `a:& [N]T` is ca_array_ref's, which says which array it wanted.
+# an `a:& [N]T` is ca_array's, which says which array it wanted.
 fn ca_borrow(sm: @&Sema, call: *Expr, fname_sv: StrView, argno: i32, arg: *Expr, p: *Param)
     match ca_borrow_kind(sm, arg, p)
         Pass => pass
@@ -2425,40 +2362,214 @@ fn ca_borrow(sm: @&Sema, call: *Expr, fname_sv: StrView, argno: i32, arg: *Expr,
         Shared => ca_error(sm, call, arg, fname_sv, argno, "a `:&` parameter can't borrow through an `@T`, which is read-only")
         Untyped => ca_error(sm, call, arg, fname_sv, argno, "ritz1 can't tell what this argument is: write `@&` before it")
 
-# a whole array argument fits its param: a by-value `[N]T` the same
-# N, `a:& [N]T` / `@[N]T` / `@&[N]T` the same array, a Span any; else nothing
-# takes it.  A by-value `self` isn't judged.
+# --- An array on either side ---
+#
+# An argument that is an array, or a pointer or reference to one, fits a
+# parameter of that very type, and a Span.  An `[N]u8` is a StrView's bytes
+# too.  Anything else is refused at the argument in one sentence that names
+# both types,
+#
+#   parameter `p` is declared `[4]i32` but its argument is a `[3]i32`
+#
+# but where the fix is another way to write the argument, which it says.
+
+# What an argument is to a parameter when one of them holds an array.
+enum ArrayFit
+    Fits            # or another check has its own words for it
+    Another         # a value of another type: both are named
+    WholeArray      # an array where a pointer to one goes
+    NotAPointer     # an array where a pointer goes
+    NotBorrowed     # an array where a reference goes
+    OtherElement    # an array of another element, or of another rank
+    OtherReferent   # a pointer to another array, where the fix is a cast
+
+# The type of `x` as the source writes it.  In a generic's instance a name's
+# declared type is its template's, so there an array is read off its image.
+pub fn value_tref(sm: @&Sema, x: *Expr) -> Option<*TypeRef>
+    match sema_expr_tref(sm, x)
+        Some(tr) =>
+            if is_spelled(sm, tr)
+                return Some(tr)
+        None => pass
+    match ca_place_dims(sm, x)
+        Ok(d) => return dims_tref(@d)
+        Err(_) => pass
+    match ca_array_ptr_shape(sm, x)
+        Some(d) => return Some(pointer_tref(dims_tref(@d)?))
+        None => skf_tref(sm, x)
+
+fn ca_is_literal(arg: *Expr) -> bool
+    arg.kind == ExprKind.ArrayLit or arg.kind == ExprKind.ArrayFill
+
+# True when argument `arg` into `p` is ca_array's to judge.
+fn ca_judges(sm: @&Sema, arg: *Expr, p: *Param) -> bool
+    if ca_is_literal(arg) or ca_takes_array(p)
+        return true
+    match value_tref(sm, arg)
+        Some(tr) => array_held(tr).is_some()
+        None => false
+
+# True when `p` is an array, or a pointer or reference to one.
+fn ca_takes_array(p: *Param) -> bool
+    p.param_type == TypeKind.Array or p.param_pointee_type == TypeKind.Array
+
+# True for `[N]u8` / `[N]i8`, the bytes of a StrView.
+fn ca_is_bytes(held: *TypeRef) -> bool
+    ty_int_bits(held.elem.kind) == 8
+
+# An array literal into `p`, which is no array and no Span.
+fn ca_literal_arg(p: *Param) -> ArrayFit
+    match p.param_type
+        TypeKind.Ref | TypeKind.MutRef => ArrayFit.NotBorrowed
+        TypeKind.Ptr | TypeKind.PtrPtr =>
+            if ca_takes_array(p) then ArrayFit.WholeArray else ArrayFit.NotAPointer
+        _ => ArrayFit.Another
+
+# `got` into the by-value `[N]T` that is `want`.
+fn ca_into_array(got: *TypeRef, want: *TypeRef) -> ArrayFit
+    if got.kind != TypeKind.Array
+        return ArrayFit.Another
+    if array_rank(got) != array_rank(want) or not same_leaf(got, want)
+        return ArrayFit.OtherElement
+    if same_lengths(got, want) then ArrayFit.Fits else ArrayFit.Another
+
+# `got` into the `@[N]T`, `@&[N]T` or `:& [N]T` that is `p`, of the array `want`.
+fn ca_into_array_ref(got: *TypeRef, want: *TypeRef, p: *Param) -> ArrayFit
+    if got.kind == TypeKind.Array and not p.is_borrow
+        return ArrayFit.NotBorrowed
+    let held: *TypeRef = match array_held(got)
+        Some(array) => array
+        None => return ArrayFit.Another
+    if not same_lengths(held, want)
+        return ArrayFit.Another
+    if same_leaf(held, want)
+        return ArrayFit.Fits
+    # LLVM has one type for arrays a sign apart, so a pointer's fix is a cast.
+    if got.kind != TypeKind.Array and same_width(tref_array_leaf(held), tref_array_leaf(want))
+        return ArrayFit.OtherReferent
+    ArrayFit.Another
+
+# `got` into a `*[N]T` of the array `want`: any other pointer, and an address
+# in an `i64`, is ref_value's.
+fn ca_into_array_ptr(got: *TypeRef, want: *TypeRef) -> ArrayFit
+    if got.kind == TypeKind.Array
+        return ArrayFit.WholeArray
+    match array_held(got)
+        Some(held) =>
+            let same: bool = same_lengths(held, want) and same_leaf(held, want)
+            if same then ArrayFit.Fits else ArrayFit.OtherReferent
+        None =>
+            let address: bool = ca_is_pointer(got.kind) or ty_int_bits(got.kind) == 64
+            if address then ArrayFit.Fits else ArrayFit.Another
+
+# The array `got`, or pointer or reference to one, into a `p` that is neither.
+# Only a `typed` call (ca_is_typed) keeps an address out of an `i64`.
+fn ca_array_into_other(got: *TypeRef, held: *TypeRef, p: *Param, typed: bool) -> ArrayFit
+    let whole: bool = got.kind == TypeKind.Array
+    match p.param_type
+        TypeKind.Ref => if whole then ArrayFit.NotBorrowed else ArrayFit.Another
+        TypeKind.MutRef =>
+            if p.is_borrow and got.kind != TypeKind.Ref and got.kind != TypeKind.MutRef
+                return ArrayFit.Fits   # ca_borrow's
+            if whole then ArrayFit.NotBorrowed else ArrayFit.Another
+        TypeKind.Ptr | TypeKind.PtrPtr => if whole then ArrayFit.NotAPointer else ArrayFit.Fits
+        TypeKind.Struct =>
+            if ca_strview(p) and ca_is_bytes(held) then ArrayFit.Fits else ArrayFit.Another
+        _ =>
+            let address: bool = got.kind == TypeKind.Ptr or not typed and not whole
+            if address and ty_int_bits(p.param_type) == 64 then ArrayFit.Fits else ArrayFit.Another
+
+# True for a call of a fn by its name, whose arguments ritz0's type checker
+# judges; a method's and a fn value's are its emitter's.
+fn ca_is_typed(sm: @&Sema, call: *Expr) -> bool
+    call.kind == ExprKind.Call and not call.func_name.is_empty() and not sema_is_local(sm, call.func_name)
+
+# What `arg` of `call` is to `p`, one of which holds an array.
+fn ca_array_arg(sm: @&Sema, call: *Expr, arg: *Expr, p: *Param) -> ArrayFit
+    if ca_is_literal(arg)
+        return if p.param_type == TypeKind.Array then ArrayFit.Fits else ca_literal_arg(p)
+    let want: Option<*TypeRef> = ca_param_array(p)
+    if arg.kind == ExprKind.NilLit
+        return if p.param_type == TypeKind.Ptr or want.is_none() then ArrayFit.Fits else ArrayFit.Another
+    let got: *TypeRef = match value_tref(sm, arg)
+        Some(found) => found
+        None => return ArrayFit.Fits
+    match want
+        Some(array) =>
+            match p.param_type
+                TypeKind.Array => ca_into_array(got, array)
+                TypeKind.Ref | TypeKind.MutRef => ca_into_array_ref(got, array, p)
+                _ => ca_into_array_ptr(got, array)
+        None =>
+            if ca_takes_array(p)
+                return ArrayFit.Fits   # an array this can't type
+            match array_held(got)
+                Some(held) => ca_array_into_other(got, held, p, ca_is_typed(sm, call))
+                None => ArrayFit.Fits
+
+# The array `p` is or points at.
+fn ca_param_array(p: *Param) -> Option<*TypeRef>
+    array_held(param_tref(p)?)
+
 fn ca_array(sm: @&Sema, call: *Expr, fname_sv: StrView, argno: i32, arg: *Expr, p: *Param)
-    if p.name.eq("self") and not p.is_borrow
+    if p.name.eq("self") and not p.is_borrow or param_is_span(p) or not ca_judges(sm, arg, p)
         return
-    let sv: i32 = ca_strview_array(sm, arg, p)
-    if sv == 1
+    match ca_array_arg(sm, call, arg, p)
+        Fits => pass
+        Another => ca_another_type(sm, call, fname_sv, argno, arg, p)
+        WholeArray => ca_words(sm, call, arg, argno, WHOLE_ARRAY_VALUE)
+        NotAPointer => ca_words(sm, call, arg, argno, WHOLE_ARRAY_INTO_POINTER)
+        NotBorrowed => ca_words(sm, call, arg, argno, if p.param_type == TypeKind.MutRef then BORROW_MUT else BORROW_SHARED)
+        OtherElement => ca_words(sm, call, arg, argno, ARRAY_ELEMENT_MISMATCH)
+        OtherReferent => ca_words(sm, call, arg, argno, REF_TO_OTHER_TYPE)
+
+# True when argument `argno` of `call` was refused already, here or by ref_value.
+fn ca_said(sm: @&Sema, call: *Expr, arg: *Expr, argno: i32) -> bool
+    if sm.calls.said_call == call and sm.calls.said_argno == argno
+        return true
+    sm.rv.last_line == arg.span.line and sm.rv.last_col == arg.span.col
+
+# `why` at `arg`, once per argument.
+fn ca_words(sm: @&Sema, call: *Expr, arg: *Expr, argno: i32, why: StrView)
+    if ca_said(sm, call, arg, argno)
         return
-    if sv == 2
-        ca_error(sm, call, arg, fname_sv, argno, "the parameter doesn't take a whole array")
+    sm.calls.said_call = call
+    sm.calls.said_argno = argno
+    sema_error_at(sm, arg.span.line, arg.span.col)
+    eprintln(why)
+
+# "parameter `p` is declared `T` but its argument is a `U`", at `arg`.
+fn ca_another_type(sm: @&Sema, call: *Expr, fname_sv: StrView, argno: i32, arg: *Expr, p: *Param)
+    let declared: Option<String> = ca_declared(sm, p)
+    let actual: Option<String> = ca_argument(sm, arg)
+    if ca_said(sm, call, arg, argno) or not ca_report(sm, call, arg, fname_sv, argno)
         return
-    let literal: i32 = (arg.kind == ExprKind.ArrayLit or arg.kind == ExprKind.ArrayFill) as i32
-    if literal == 0 and param_takes_array_ref(p)
-        ca_array_ref(sm, call, fname_sv, argno, arg, p)
-        return
-    var src: ArrayDims
-    if literal == 0
-        match ca_array_shape(sm, arg)
-            Some(d) =>
-                src = d
-            None =>
-                ca_no_array_arg(sm, call, fname_sv, argno, arg, p)
-                return
-    if p.param_type == TypeKind.Array
-        if literal == 0 and src.dims[0] != p.param_array_size
-            ca_error(sm, call, call, fname_sv, argno, "the array's length isn't the parameter's")
-        return
-    if param_is_span(p)
-        return
-    if not param_takes_array_ref(p)
-        ca_error(sm, call, call, fname_sv, argno, "the parameter doesn't take a whole array")
-        return
-    ca_error(sm, call, call, fname_sv, argno, "an array literal has no address to pass")
+    match declared
+        Some(want) =>
+            match actual
+                Some(got) =>
+                    cc_eprint_param(p, argno)
+                    eprint(" is declared `{want.as_view()}` but its argument is {got.as_view()}\n")
+                    return
+                None => pass
+        None => pass
+    eprintln("the parameter doesn't take a whole array")
+
+# `p`'s type as its declaration wrote it, a type argument in place.
+fn ca_declared(sm: @&Sema, p: *Param) -> Option<String>
+    match param_tref(p)
+        Some(tr) => written_type_text(sm, tr)
+        None => written_type_text(sm, p.param_ty)
+
+# "a `[3]i32`", or "`null`".
+fn ca_argument(sm: @&Sema, arg: *Expr) -> Option<String>
+    if arg.kind == ExprKind.NilLit
+        return Some(string_from("`null`"))
+    let spelled: String = written_type_text(sm, value_tref(sm, arg)?)?
+    var out: String = string_from("a `")
+    out.push_string(@spelled)
+    out.push('`')
+    Some(out)
 
 # Each argument of `call` against `params`, numbered from `argno`.
 fn ca_args(sm: @&Sema, call: *Expr, fname_sv: StrView, argno: i32, params: *Param, args: *Expr)

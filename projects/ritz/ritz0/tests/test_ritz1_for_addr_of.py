@@ -31,7 +31,7 @@ import ref_rules
 
 import test_ritz1_for_iterable as _for_iterable
 from test_ritz1_for_header import RITZ_START, _emit, _objects
-from test_ritz1_for_iterable import COMPILERS, MAIN, SCALARS, _fill, _walk
+from test_ritz1_for_iterable import COMPILERS, MAIN, SCALARS, _fill, _walk, not_iterable
 
 # The fixtures, by name, as pytest finds them.
 compile_with = _for_iterable.compile_with
@@ -144,6 +144,8 @@ REFUSED = {
     "reference_param": "fn f(a: @[3]i32) -> i32\n" + _SUM.format(n="a") + "\n" + _MAIN_A,
     "pointer_to_vec": VEC + "fn f(v: *Vec<i32>) -> i32\n" + _SUM.format(n="v") + "\n" + _MAIN_V,
 }
+REFUSED_TYPE = {"pointer_param": "@*[3]i32", "reference_param": "@@[3]i32",
+                "pointer_to_vec": "@*Vec$i32"}
 # `@K` of a const array is `@[3]i32` into its read-only data (LARB R48): ritz0
 # walks it, and so does ritz1.
 CONST_WALK = "const K: [3]i32 = [1, 2, 4]\n\n" + MAIN + _SUM.format(n="K")
@@ -162,8 +164,7 @@ def test_address_of_a_non_iterable_is_refused(compile_with, compiler, name):
     comp, ll, _ = compile_with(compiler, name, REFUSED[name])
     assert comp.returncode != 0
     assert not ll.exists()
-    if compiler != "ritz0":
-        assert "this `for` iterable is not supported in ritz1" in comp.stdout + comp.stderr
+    assert not_iterable(REFUSED_TYPE[name]) in comp.stdout + comp.stderr
 
 
 # `@h.a` walks the array field `h.a` in place, as `h.a` does.  The
@@ -247,12 +248,7 @@ def test_address_of_a_field_that_isnt_a_place_is_refused(compile_with, compiler,
     assert comp.returncode != 0
     assert not ll.exists()
     assert "Traceback" not in out, out[-2000:]
-    # ritz1's call-temporary check runs on Sema, so it stops
-    # the compile with ritz0's words before the emitter's `for` refusal.
-    if name != "scalar_field":
-        assert ref_rules.ADDR_OF_TEMP in out, out[-2000:]
-    elif compiler != "ritz0":
-        assert "this `for` iterable is not supported in ritz1" in out
+    assert (not_iterable("@i64") if name == "scalar_field" else ref_rules.ADDR_OF_TEMP) in out, out[-2000:]
 
 
 # A pointer field of a call's result points at a place that isn't the

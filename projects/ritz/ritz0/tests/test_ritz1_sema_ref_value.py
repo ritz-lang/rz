@@ -47,12 +47,15 @@ def _returns(name):
     return f"cannot return a reference to local `{name}`: it ends with the fn"
 
 
+# A header of the program's own, which only ritz1's emitter refuses to walk.
+_OWN = "\nstruct Own\n    d: *i32\n    n: i64\n"
+
 # name -> (the program, the error's line:col, its words); then an emitter-only error.
 STOPS = {
-    "write": ("struct C\n    x: i32\n\nfn f(p: @C)\n    p.x = 3\n    var q: i32 = 3\n"
-              "    for x in q\n        pass\n", "5:5", WRITE),
+    "write": ("struct C\n    x: i32\n\nfn f(p: @C)\n    p.x = 3\n    var q: Own\n"
+              "    for x in q\n        pass\n" + _OWN, "5:5", WRITE),
     "return_local": ("struct C\n    x: i32\n\nfn f() -> @C\n    let c = C { x: 1 }\n"
-                     "    var q: i32 = 3\n    for x in q\n        pass\n    @c\n", "9:5", _returns("c")),
+                     "    var q: Own\n    for x in q\n        pass\n    @c\n" + _OWN, "9:5", _returns("c")),
 }
 
 

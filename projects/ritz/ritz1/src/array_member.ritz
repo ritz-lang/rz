@@ -9,9 +9,8 @@
 #   `q` has type `@[3]S`, which is not a struct: it has no field `b`
 #   this has type `*[3]*W`, which is not a struct: it has no field `v`
 #
-# The type is the TypeRef the name was declared with (SemaVar.tref, a
-# global's var_ty), carried through `*`, `@`, `@&`, `[i]` and `.f`; a base Sema
-# has no TypeRef for is left alone.
+# The type is the one written_type.ritz carries to the base; a base it can't
+# type is left alone.
 #
 # A base that is no name and that Sema types as a by-value scalar has no
 # field at all, `len` included: `1.e5` is `.e5` of the integer 1.
@@ -24,152 +23,9 @@ import ritzlib.strview
 
 import ast
 import ast_expr_syntax   # primitive_arg_spelling
-import compile_arena     # what this pass builds lives until ritz1 exits
 import sema
 import sema_type         # sema_expr_ty
-
-# `@x` / `@&x` of a value typed `inner`.
-fn am_ref_to(kind: TypeKind, inner: *TypeRef) -> *TypeRef
-    let t: *TypeRef = compile_new<TypeRef>()   # zeroed
-    t.kind = kind
-    t.pointee = inner
-    t.ref_inner = inner.kind
-    t
-
-fn am_is_indirection(kind: TypeKind) -> bool
-    match kind
-        TypeKind.Ptr | TypeKind.PtrPtr | TypeKind.Ref | TypeKind.MutRef => true
-        _ => false
-
-fn am_unary_tref(sm: @&Sema, x: *Expr) -> Option<*TypeRef>
-    let inner: *TypeRef = sema_expr_tref(sm, x.operand)?
-    match x.op
-        OpKind.Deref =>
-            if am_is_indirection(inner.kind)
-                return nonnull(inner.pointee)
-        OpKind.Addr =>
-            return Some(am_ref_to(TypeKind.Ref, inner))
-        OpKind.AddrMut =>
-            return Some(am_ref_to(TypeKind.MutRef, inner))
-        _ => pass
-    None
-
-# `x[i]`: an element of an array, of the array a pointer or reference points
-# at, or of a plain pointer.  A pointer to a Vec, Span or String indexes
-# through it, to an element no TypeRef here spells.
-fn am_index_tref(sm: @&Sema, x: *Expr) -> Option<*TypeRef>
-    if x.right == null or x.right.kind == ExprKind.Range
-        return None
-    let base: *TypeRef = sema_expr_tref(sm, x.left)?
-    if base.kind == TypeKind.Array
-        return nonnull(base.elem)
-    if not am_is_indirection(base.kind)
-        return None
-    let to: *TypeRef = nonnull(base.pointee)?
-    if to.kind == TypeKind.Array
-        return nonnull(to.elem)
-    if to.kind == TypeKind.Struct and name_is_indexable(to.name)
-        return None
-    if base.kind == TypeKind.Ptr or base.kind == TypeKind.PtrPtr
-        return Some(to)
-    None
-
-# The type under every pointer and reference of `tr`.
-fn am_under(tr: *TypeRef) -> Option<*TypeRef>
-    var t: *TypeRef = tr
-    while am_is_indirection(t.kind)
-        t = nonnull(t.pointee)?
-    Some(t)
-
-# `s.f`: the field's type as its struct declares it.
-fn am_member_tref(sm: @&Sema, x: *Expr) -> Option<*TypeRef>
-    let st: *StructDef = am_struct_of(sm, x.left)?
-    var f: *StructField = st.fields
-    while f != null
-        if f.name.eq(x.ident)
-            return nonnull(f.field_ty)
-        f = f.next
-    None
-
-# The struct `x` is, or points at, by its TypeRef or else by its type on Sema
-# (`let v = S { .. }`); None for any other.
-fn am_struct_of(sm: @&Sema, x: *Expr) -> Option<*StructDef>
-    match sema_expr_tref(sm, x)
-        Some(tr) =>
-            let under: *TypeRef = am_under(tr)?
-            if under.kind == TypeKind.Struct
-                return sema_find_struct(sm, under.name)
-            return None
-        None => pass
-    var t: SemaTy
-    sema_expr_ty(sm, x, @t)
-    sema_recv_struct(sm, @t)
-
-# A local's TypeRef (None for one Sema can't spell, which shadows a global
-# all the same), else a global's.
-fn am_name_tref(sm: @&Sema, name: StrView) -> Option<*TypeRef>
-    match sema_find_local(sm, name)
-        Some(v) =>
-            return v.tref
-        None => pass
-    var g: *GlobalVarDef = sm.module.globals
-    while g != null
-        if g.name.eq(name)
-            return nonnull(g.var_ty)
-        g = g.next
-    None
-
-# The type `x` has as the source writes it: a name's declared (or a `let`'s
-# inferred) TypeRef, through `*`, `@`, `@&`, `[i]` and `.f`.  None when Sema
-# can't say.
-pub fn sema_expr_tref(sm: @&Sema, x: *Expr) -> Option<*TypeRef>
-    if x == null
-        return None
-    match x.kind
-        ExprKind.Ident =>
-            return am_name_tref(sm, x.ident)
-        ExprKind.Unary =>
-            return am_unary_tref(sm, x)
-        ExprKind.Index =>
-            return am_index_tref(sm, x)
-        ExprKind.Member =>
-            return am_member_tref(sm, x)
-        _ => pass
-    None
-
-# `tr` as the source spells it (`@[3]S`, `**[3]*W`), onto `out`.  False when
-# a part of it has no spelling here (a fn type, a generic, an unfolded length).
-fn am_spell(tr: *TypeRef, out:& String) -> bool
-    if tr == null
-        return false
-    match tr.kind
-        TypeKind.Ptr | TypeKind.PtrPtr =>
-            out.push('*')
-            return am_spell(tr.pointee, out)
-        TypeKind.Ref =>
-            out.push('@')
-            return am_spell(tr.pointee, out)
-        TypeKind.MutRef =>
-            out.push_str("@&")
-            return am_spell(tr.pointee, out)
-        TypeKind.Array =>
-            if tr.count <= 0
-                return false
-            out.push('[')
-            out.push_i64(tr.count)
-            out.push(']')
-            return am_spell(tr.elem, out)
-        TypeKind.Struct =>
-            if tr.name.len == 0 or tr.name.find_byte('$') < tr.name.len
-                return false
-            out.push_str(tr.name)
-            return true
-        _ => pass
-    match primitive_arg_spelling(tr.kind)
-        Some(name) =>
-            out.push_str(name)
-            true
-        None => false
+import written_type      # sema_expr_tref
 
 # The refusal of the member `e` (`x.f`) when `x` is an array, or a pointer
 # or reference to one, and `f` is not `len`; or when `x` is no name and Sema
@@ -186,12 +42,10 @@ pub fn array_member_text(sm: @&Sema, e: *Expr) -> Option<String>
     if e.ident.eq("len")
         return None
     let tr: *TypeRef = sema_expr_tref(sm, x)?
-    let under: *TypeRef = am_under(tr)?
+    let under: *TypeRef = written_type_under(tr)?
     if under.kind != TypeKind.Array
         return None
-    var ty: String = string_new()
-    if not am_spell(tr, ty)
-        return None
+    let ty: String = written_type_text(sm, tr)?
     Some(am_not_a_struct(x, ty.as_view(), e.ident))
 
 # The primitive a by-value scalar `x` is, as the source spells it.

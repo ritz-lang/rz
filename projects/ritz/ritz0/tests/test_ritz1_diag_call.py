@@ -74,7 +74,7 @@ fn main() -> i32
     a.cmp(b)
     0
 """, 7, 7, "no method `cmp` on `Foo`: declare it in `impl Foo`"),
-    # call_check.ritz's ca_array, at the call.
+    # call_check.ritz's ca_array, at the argument.
     "arg_type": ("""\
 fn f(a: [3]i32) -> i32
     a[0]
@@ -82,7 +82,8 @@ fn f(a: [3]i32) -> i32
 fn main() -> i32
     let b: [4]i32 = [1, 2, 3, 4]
     f(b)
-""", 6, 5, "argument 1 of `f` has the wrong type: the array's length isn't the parameter's"),
+""", 6, 7, "argument 1 of `f` has the wrong type: parameter `a` is declared `[3]i32` "
+           "but its argument is a `[4]i32`"),
     # sizeof_error, at the operand.
     "sizeof": ("""\
 fn main() -> i32
