@@ -89,6 +89,7 @@ import ownership          # own_type_is_move_only_in, own_start_of
 import ref_check          # RefEnv, RefTy, RsNote and the place queries
 import ref_loan           # rl_param_lends, rl_qualified_variant, rl_expr_*
 import compile_arena      # compile_new: the tails' Vec
+import written_type       # sema_expr_tref
 
 fn rv_env(sm: @&Sema, env: *RefEnv) -> *RefEnv
     env.s = null
@@ -131,6 +132,11 @@ fn rv_error(sm: @&Sema, line: i32, col: i32, msg: StrView) -> bool
 
 fn rv_error_at(sm: @&Sema, e: *Expr, msg: StrView)
     rv_error(sm, e.span.line, e.span.col, msg)
+
+# `why` at `e`, once per place.
+fn rv_say(sm: @&Sema, e: *Expr, why: StrView)
+    if rv_report(sm, e.span.line, e.span.col)
+        eprintln(why)
 
 # --- `@T` is read-only -------------------------------------------------------------
 
@@ -432,20 +438,17 @@ fn rv_error_slot(sm: @&Sema, e: *Expr)
         rv_error_at(sm, e, "a reference or pointer doesn't fit a by-value slot: write `*` to read through it\n")
 
 fn rv_error_value(sm: @&Sema, e: *Expr, slot: *RefTy)
-    if slot.kind == TypeKind.MutRef
-        rv_error_at(sm, e, "a value doesn't fit a reference slot: write `@&x` to borrow it\n")
-    else
-        rv_error_at(sm, e, "a value doesn't fit a reference slot: write `@x` to borrow it\n")
+    rv_say(sm, e, if slot.kind == TypeKind.MutRef then BORROW_MUT else BORROW_SHARED)
 
 fn rv_error_other_pointer(sm: @&Sema, e: *Expr)
     rv_error_at(sm, e, "a reference to one pointer type doesn't fit a reference to another\n")
 
 fn rv_error_other_type(sm: @&Sema, e: *Expr)
-    rv_error_at(sm, e, "a reference to one type doesn't fit a reference to another: cast it with `as`\n")
+    rv_say(sm, e, REF_TO_OTHER_TYPE)
 
 # `e` is a non-literal array of another element type than its slot's.
 fn rv_array_error(sm: @&Sema, e: *Expr)
-    rv_error_at(sm, e, "an array only fits a slot of the same element type: write a loop to convert it\n")
+    rv_say(sm, e, ARRAY_ELEMENT_MISMATCH)
 
 # `e` borrows a Vec of another element type than its Span slot's.  ritz0 prints
 # the same words (array_rules.VEC_ELEMENT_MISMATCH).
@@ -458,7 +461,7 @@ fn rv_vec_error(sm: @&Sema, e: *Expr)
 # there, so this slot names `@a[0]`.  ritz0's words, from array_rules.py
 # (WHOLE_ARRAY_INTO_POINTER).
 fn rv_error_array_into_pointer(sm: @&Sema, e: *Expr)
-    rv_error_at(sm, e, "a whole array is not a pointer: `@a[0]` points at its first element\n")
+    rv_say(sm, e, WHOLE_ARRAY_INTO_POINTER)
 
 # `e`'s `*U` isn't the `*U` its slot refers to.  `@q` of a reference `q` is
 # ritz0's "a reference to one type" (TypeChecker._other_referent);
@@ -541,7 +544,9 @@ fn rv_lent_referent(sm: @&Sema, a: *Expr, p: *Param)
     var t: RefTy = match rv_ty(sm, a)
         Some(found) => found
         None => return
-    if ref_is_pointer(t.kind) and not rv_unsure_referent(sm, a) and rv_other_written(sm, a, @t, @slot)
+    if not ref_is_pointer(t.kind) or rv_unsure_referent(sm, a) or rv_another_array(@t, @slot)
+        return
+    if rv_other_written(sm, a, @t, @slot)
         rv_error_other_type(sm, a)
 
 # rv_other_referent for `e`, `@x` of type `a`: a `bool` local is a `bool`,
@@ -616,6 +621,47 @@ fn rv_other_referent(sm: @&Sema, a: *RefTy, slot: *RefTy) -> bool
             if a.ref_elem == TypeKind.Struct
                 return not a.name.eq(slot.name)
     false
+
+# True when `a` refers to an array and `slot` to another type, or the other
+# way about, and LLVM tells the two apart: arrays whose elements differ only in
+# sign, it doesn't.
+fn rv_another_array(a: *RefTy, slot: *RefTy) -> bool
+    if a.pointee != TypeKind.Array or slot.pointee != TypeKind.Array
+        return a.pointee != slot.pointee and
+                (a.pointee == TypeKind.Array or slot.pointee == TypeKind.Array)
+    if a.ref_shape != null or slot.ref_shape != null
+        return rv_shapes_differ(a, slot)
+    if a.ref_size != slot.ref_size or rv_signed_kind(a.ref_elem) != rv_signed_kind(slot.ref_elem)
+        return true
+    a.ref_elem == TypeKind.Struct and not a.name.eq(slot.name)
+
+# True when `e` is a pointer or reference to an array known not to be the one
+# the by-value `slot` holds.
+fn rv_to_other_array(sm: @&Sema, e: *Expr, slot: *RefTy) -> bool
+    if slot.kind != TypeKind.Array
+        return false
+    match sema_expr_tref(sm, e)
+        Some(tr) =>
+            if tr.kind == TypeKind.Array or not is_spelled(sm, tr)
+                return false
+            match array_held(tr)
+                Some(held) => not rv_slot_holds(slot, held)
+                None => false
+        None => false
+
+# True when the by-value array `slot` is a `held`, as far as the slot says.
+fn rv_slot_holds(slot: *RefTy, held: *TypeRef) -> bool
+    if slot.shape == null
+        let fits: bool = slot.array_len <= 0 or held.count == slot.array_len as i64
+        return fits and held.elem.kind == slot.pointee
+    if array_rank(held) != slot.shape.rank as i64
+        return false
+    var t: *TypeRef = held
+    for i in 0..slot.shape.rank
+        if t.count != slot.shape.dims[i] as i64
+            return false
+        t = t.elem
+    t.kind == slot.shape.leaf_type
 
 # 1 when two array referents, one of them N-D, differ: in rank, a
 # dimension or the leaf.  A known 1-D `[6]T` is another type than `[2][3]T`; a
@@ -748,6 +794,8 @@ fn rv_is_scalar_kind(k: TypeKind) -> bool
 # integer, which is another question; a `:&` param isn't one.
 fn rv_value_into_ref(sm: @&Sema, e: *Expr, a: *RefTy, slot: *RefTy)
     if ref_is_pointer(a.kind)
+        if sm.rv.arg_depth > 0 and slot.kind != TypeKind.Ptr and rv_another_array(a, slot)
+            return   # call_check's, which names both types
         if rv_is_written(e) and not rv_unsure_referent(sm, e) and rv_other_written(sm, e, a, slot)
             rv_error_other_type(sm, e)
             return
@@ -770,10 +818,23 @@ fn rv_value_into_ref(sm: @&Sema, e: *Expr, a: *RefTy, slot: *RefTy)
         else if a.pointee == TypeKind.Ptr and rv_other_ptr_pointee(a, slot)
             rv_error_other_pointee(sm, e)
         return
-    if slot.kind != TypeKind.Ptr or rv_is_referent(a, slot) or rv_names_lent(sm, e)
+    if slot.kind == TypeKind.Ptr and rv_another_array_value(a, slot)
+        rv_say(sm, e, WHOLE_ARRAY_VALUE)
+    else if slot.kind != TypeKind.Ptr or rv_is_referent(a, slot) or rv_names_lent(sm, e)
         rv_error_value(sm, e, slot)
     else if a.kind == TypeKind.Array and slot.pointee != TypeKind.Void and slot.pointee != TypeKind.Unknown
         rv_error_array_into_pointer(sm, e)
+
+# True when `a` is an array and `slot` a `*[M]U` of another, which `@x` doesn't
+# fit either.
+fn rv_another_array_value(a: *RefTy, slot: *RefTy) -> bool
+    if a.kind != TypeKind.Array or slot.pointee != TypeKind.Array
+        return false
+    if a.shape != null or slot.ref_shape != null
+        return a.shape == null or slot.ref_shape == null or
+                not rv_same_shape(a.shape, slot.ref_shape)
+    let sized: bool = a.array_len > 0 and slot.ref_size > 0
+    sized and a.array_len != slot.ref_size or a.pointee != slot.ref_elem
 
 # 1 when `a` is a `*T` and `slot` a `**T` of that very T: the
 # `*T` is the value a `**T` refers to, so `@q` is what's meant (Aaron's ruling:
@@ -952,6 +1013,8 @@ fn rv_into(sm: @&Sema, e: *Expr, slot: *RefTy)
                 rv_error_value(sm, e, slot)
             else if rv_is_span(slot) and rv_views_other_vec(@a, slot)
                 rv_vec_error(sm, e)
+            else if sm.rv.arg_depth > 0 and rv_to_other_array(sm, e, slot)
+                pass   # call_check's, which names both types
             else if ref_is_pointer(a.kind) and ref_same_pointee(@a, slot)
                 rv_error_slot(sm, e)
             else if a.kind == TypeKind.Array and slot.kind == TypeKind.Array and not rv_same_element(@a, slot)
@@ -1003,7 +1066,7 @@ fn rv_elements(sm: @&Sema, lit: *Expr, part: *RefTy)
 fn rv_element_misfits(sm: @&Sema, el: *Expr, part: *RefTy) -> bool
     if rv_text_has_words(sm, el, part)
         return false
-    if array_lit_value_misfits(sm, el, part.kind, part.name)
+    if rv_array_beside_value(sm, el, part) or array_lit_value_misfits(sm, el, part.kind, part.name)
         return true
     if part.kind != TypeKind.Struct
         return false
@@ -1013,6 +1076,18 @@ fn rv_element_misfits(sm: @&Sema, el: *Expr, part: *RefTy) -> bool
                 return false
             not ref_same_pointee(@found, part)
         None => false
+
+# True when one of `el` and the element `part` it lands in is an array and the
+# other a value: a number where a row goes, or a row where a number goes.
+fn rv_array_beside_value(sm: @&Sema, el: *Expr, part: *RefTy) -> bool
+    if part.kind != TypeKind.Array and ty_bits(part.kind) == 0
+        return false
+    let tr: *TypeRef = match sema_expr_tref(sm, el)
+        Some(found) => found
+        None => return false
+    if not is_spelled(sm, tr) or ref_is_pointer(tr.kind) or tr.kind == TypeKind.PtrPtr
+        return false
+    (tr.kind == TypeKind.Array) != (part.kind == TypeKind.Array)
 
 # True when `a` borrows a whole array or Vec and `slot` is a Span, which views
 # its elements (LANGUAGE_SPEC §13).  One of another element type is true here

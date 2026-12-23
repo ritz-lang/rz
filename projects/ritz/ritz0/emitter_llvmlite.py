@@ -4491,19 +4491,19 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 self._infer_ritz_type(arg), param.type) is not None:
             raise EmitError(
                 f"argument {argno} of `{fname}` has the wrong type: "
-                + self._place_misfit(val.type, expected_type), arg.span)
+                + self._place_misfit(val.type, param, expected_type, arg), arg.span)
         return val
 
-    @staticmethod
-    def _place_misfit(got: ir.Type, want: ir.Type) -> str:
-        """Why a place of LLVM type `got` (its address) doesn't fit a `:&`
-        parameter taking `want`, in ritz1's words (call_check.ritz ca_borrow,
-        ca_array_ref): an `a:& [N]T` says which array it wanted."""
+    def _place_misfit(self, got: ir.Type, param: rast.Param, want: ir.Type,
+                      arg: rast.Expr) -> str:
+        """Why the place `arg`, whose address is an LLVM `got`, doesn't fit
+        `param`, a `:&` one taking `want`, in ritz1's words (call_check.ritz
+        ca_borrow, ca_array_ref): an `a:& [N]T` names both types."""
         if not isinstance(want.pointee, ir.ArrayType):
             return "this place doesn't hold what the `:&` parameter borrows"
-        if isinstance(got, ir.PointerType) and isinstance(got.pointee, ir.ArrayType):
-            return "the array isn't the one the parameter points at"
-        return "the parameter points at an array"
+        found = self._held_spelling(arg, got)
+        return let_rules.another_struct_argument(
+            param.name, f"@&{self._format_ritz_type(param.type)}", found)
 
     def _pointee_struct(self, ty: Optional[rast.Type]) -> Optional[str]:
         """The user struct a `*S` / `@S` / `@&S` points at, or None when `ty`
@@ -4530,7 +4530,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         ritz1 does (#1948). Only the shapes whose pointee is certain are
         judged: `@x` / `@&x` of a struct place, and a local holding a
         pointer to a struct. A cast (`@a as *B`) is the programmer's call.
+        A `p:& *C` takes a place holding a `*C`, not a `*C`: _emit_place_borrow
+        judges that.
         """
+        if self._takes_place(param):
+            return
         want = self._pointee_struct(param.type)
         if want is None:
             return
@@ -7337,7 +7341,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         target = stmt.target if isinstance(stmt, rast.AssignStmt) else None
         value_expr = getattr(stmt, 'value', None)
         if m:
-            value = self._type_spelling(
+            value = "null" if isinstance(value_expr, rast.NullLit) else self._type_spelling(
                 m.group(1), self._infer_ritz_type(value_expr) if value_expr is not None else None)
             slot = self._type_spelling(
                 m.group(2), self._assign_target_ritz_type(target) if target is not None
@@ -7355,12 +7359,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         return llvm_msg
 
     def _assign_target_ritz_type(self, target: rast.Expr) -> Optional[rast.Type]:
-        """The declared type of a local or a struct field being assigned, or
-        None when it isn't known here."""
+        """The declared type of the place being assigned, or None when it isn't
+        known here."""
         if isinstance(target, rast.Ident):
             return self.ritz_types.get(target.name)
         if not isinstance(target, rast.Field):
-            return None
+            return self._infer_ritz_type(target)
         base = self._infer_ritz_type(target.expr)
         while isinstance(base, (rast.PtrType, rast.RefType)):
             base = base.inner
@@ -9669,8 +9673,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             # A user error, located at the iterable: `b.ptr` on a
             # `Box<H>` is the Box's own `*H` (LARB R17), and a `*H` is no
             # iterable.  A bare NotImplementedError escaped as a traceback.
-            iter_ty_repr = (self._type_spelling(str(iter_val.type), self._infer_ritz_type(stmt.iter))
-                            if iter_val is not None else type(stmt.iter).__name__)
+            iter_ty_repr = ("null" if isinstance(stmt.iter, rast.NullLit)
+                            else self._held_spelling(stmt.iter, iter_val.type))
             raise EmitError(
                 f"for loop iterable not supported: a value of type `{iter_ty_repr}` is not "
                 "an array, a pointer to one, or a `{ptr, len}` header such as a Vec",
@@ -9849,6 +9853,15 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return None
         return found
 
+    def _held_spelling(self, expr: rast.Expr, got: ir.Type) -> str:
+        """The type of `expr`, which was emitted as a `got`: its value, or the
+        address of the place that holds it."""
+        ty = self._infer_ritz_type(expr)
+        if ty is not None and isinstance(got, ir.PointerType) \
+                and self._ritz_type_to_llvm(ty) == got.pointee:
+            got = got.pointee
+        return self._type_spelling(str(got), ty)
+
     def _emit_for_iter_value(self, it: rast.Expr) -> ir.Value:
         """What a `for` walks: a pointer to the array or header `it` names, if
         that's in storage, and otherwise its value (AGAST #2387)."""
@@ -9856,6 +9869,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         while (isinstance(root, rast.Field)
                or (isinstance(root, rast.Index) and not isinstance(root.index, rast.Range))):
             parent, root = root, root.expr
+        if isinstance(it, rast.Field) and self._array_len_of(it) is not None:
+            return self._emit_expr(it)   # the integer N, which has no storage
         if isinstance(root, rast.UnaryOp) and root.op == '*':
             return self._for_place(it)
         if isinstance(root, rast.Ident):
@@ -13384,7 +13399,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         """llvmlite's call complaint `llvm_msg` in Ritz's words, naming the
         callee `fname`.  `key` is its `self.functions` entry, whose def spells
         the parameter types; `nargs` the arguments the call passes, counted
-        as llvmlite counts them (a method's receiver is argument 1)."""
+        as llvmlite counts them (a method's receiver is argument 1).  An
+        instance `g$arr4_i32` is named by its generic, `g`."""
+        fname = fname.partition("$")[0]
         m = re.search(r"#(\d+) arg mismatch", llvm_msg)
         if m:
             n = int(m.group(1))
@@ -13422,14 +13439,16 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             params = fn_entry[1].params
             if len(params) == nargs and 0 < n <= len(params):
                 param, declared = f"`{params[n - 1].name}`", params[n - 1].type
+                if self._takes_place(params[n - 1]):
+                    declared = rast.RefType(declared.span, declared, mutable=True)
         arg = arg_exprs[n - 1] if 0 < n <= len(arg_exprs) else None
         by_llvm = {str(ty): name for ty, name in self._named_aggregates().items()}
-        if got in by_llvm:
-            found = f"a `{by_llvm[got]}`"
-        elif want not in by_llvm:
-            found = f"a `{self._type_spelling(got, self._infer_ritz_type(arg) if arg else None)}`"
-        elif isinstance(arg, rast.NullLit):
+        if isinstance(arg, rast.NullLit):
             found = "`null`"
+        elif got in by_llvm:
+            found = f"a `{by_llvm[got]}`"
+        elif want not in by_llvm or re.fullmatch(r"\[.*\]\**", got):
+            found = f"a `{self._type_spelling(got, self._infer_ritz_type(arg) if arg else None)}`"
         elif isinstance(arg, rast.CStringLit):
             found = "a `*u8`"
         elif got.endswith("*"):
@@ -15095,8 +15114,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             )
         found = self._type_spelling(str(actual), self._infer_ritz_type(stmt.value, val))
         raise EmitError(
-            f"`{stmt.name}` is declared `{self._format_ritz_type(stmt.type)}` "
-            f"but its initialiser has type `{found}`",
+            let_rules.initialiser_type(stmt.name, self._format_ritz_type(stmt.type), found),
             getattr(stmt, "span", None),
         )
 
@@ -15824,7 +15842,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     and self._names_an_integer(expr.target)):
                 raise EmitError(
                     f"cannot cast struct `{self._struct_spelling(val, expr.expr)}` to "
-                    f"`{self._format_ritz_type(expr.target)}`: {self.STRUCT_AS_INTEGER} "
+                    f"`{self._integer_spelling(expr.target)}`: {self.STRUCT_AS_INTEGER} "
                     f"(read one of its fields, or take its address with @)",
                     self._value_span(expr))
 
@@ -15963,6 +15981,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         return (isinstance(ty, rast.NamedType) and not ty.args
                 and ty.name in TypeChecker.INT_TYPES)
 
+    def _integer_spelling(self, ty: rast.Type) -> str:
+        """The integer type `ty` names, through aliases: `i64` for a
+        `type Word = i64`, as ritz1, which keeps no alias, spells it."""
+        return self._format_ritz_type(resolve_alias_in(ty, self.type_aliases))
+
     def _reject_struct_as_int(self, val: ir.Value, target_ty: ir.Type,
                               ritz_type: Optional[rast.Type],
                               expr: Optional[rast.Expr], span) -> None:
@@ -15977,7 +16000,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 or not isinstance(val.type, ir.BaseStructType)
                 or not self._names_an_integer(ritz_type)):
             return
-        expected = self._format_ritz_type(ritz_type)
+        expected = self._integer_spelling(ritz_type)
         raise EmitError(
             f"the fn returns `{expected}`, but this is struct "
             f"`{self._struct_spelling(val, expr)}`: {self.STRUCT_AS_INTEGER} "

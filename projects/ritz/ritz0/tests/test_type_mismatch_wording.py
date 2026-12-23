@@ -83,6 +83,151 @@ def _borrow(body):
     return BORROWS + "fn main() -> i32\n" + body + "    0\n"
 
 
+ARRAYS = """\
+struct S
+    x: i32
+    y: i64
+
+struct H
+    a: [3]i32
+    m: [2][3]u8
+
+const K: [3]i32 = [1, 2, 3]
+
+var G: [3]i32
+
+fn num(n: i64)
+    pass
+
+fn flag(b: bool)
+    pass
+
+fn text(s: StrView)
+    pass
+
+fn one(s: S)
+    pass
+
+fn arr(a: [3]i32)
+    pass
+
+fn grid(a: [2][3]i32)
+    pass
+
+fn at(p: *[3]i32)
+    pass
+
+fn first(p: *i32)
+    pass
+
+fn shared(r: @[3]i32)
+    pass
+
+fn lent(a:& [3]i32)
+    a[0] = 1
+
+fn same<T>(a: [3]T, b: T)
+    pass
+
+fn slots() -> **S
+    null as **S
+
+fn cells() -> **i32
+    null as **i32
+
+"""
+
+
+def _arrays(body, decls=""):
+    """`body` in a main that has an array of each kind."""
+    return (ARRAYS + decls + "fn main() -> i32\n    var a: [3]i32\n    var b: [2]i32\n    var m: [2][3]i32\n"
+            "    var u: [3]u32\n    var ss: [2]S\n    var s: S\n    var h: H\n    let n: i32 = 1\n" + body + "    0\n")
+
+
+def _misfit(fn, param, declared, actual):
+    return (f"argument 1 of `{fn}` has the wrong type: parameter {param} is declared "
+            f"`{declared}` but its argument is {actual}")
+
+
+def _not_iterable(ty):
+    return (f"for loop iterable not supported: a value of type `{ty}` is not an "
+            "array, a pointer to one, or a `{ptr, len}` header such as a Vec")
+
+
+CAST = ("cannot cast struct `S` to `{to}`: a struct is not an integer "
+        "(read one of its fields, or take its address with @)")
+OTHER_ELEMENT = "an array only fits a slot of the same element type: write a loop to convert it"
+OTHER_LITERAL_ELEMENT = "array literal element 0 is not the array's element type"
+
+# name -> (the statement, its message): a value that holds an array, or an
+# element of one, where a value of another type goes.
+ARRAY_ROWS = {
+    # An argument: both types, whatever each one is.
+    "arg_array_for_int": ("num(^a)", _misfit("num", "`n`", "i64", "a `[3]i32`")),
+    "arg_const_array_for_int": ("num(^K)", _misfit("num", "`n`", "i64", "a `[3]i32`")),
+    "arg_global_array_for_int": ("num(^G)", _misfit("num", "`n`", "i64", "a `[3]i32`")),
+    "arg_grid_for_int": ("num(^m)", _misfit("num", "`n`", "i64", "a `[2][3]i32`")),
+    "arg_row_for_int": ("num(^m[1])", _misfit("num", "`n`", "i64", "a `[3]i32`")),
+    "arg_field_for_int": ("num(^h.a)", _misfit("num", "`n`", "i64", "a `[3]i32`")),
+    "arg_address_for_int": ("num(^@a)", _misfit("num", "`n`", "i64", "a `@[3]i32`")),
+    "arg_array_for_bool": ("flag(^a)", _misfit("flag", "`b`", "bool", "a `[3]i32`")),
+    "arg_array_for_text": ("text(^a)", _misfit("text", "`s`", "StrView", "a `[3]i32`")),
+    "arg_address_for_text": ("text(^@a)", _misfit("text", "`s`", "StrView", "a `@[3]i32`")),
+    "arg_array_for_struct": ("one(^ss)", _misfit("one", "`s`", "S", "a `[2]S`")),
+    "arg_int_for_array": ("arr(^n)", _misfit("arr", "`a`", "[3]i32", "a `i32`")),
+    "arg_struct_for_array": ("arr(^s)", _misfit("arr", "`a`", "[3]i32", "a `S`")),
+    "arg_null_for_array": ("arr(^null)", _misfit("arr", "`a`", "[3]i32", "`null`")),
+    "arg_wrong_length": ("arr(^b)", _misfit("arr", "`a`", "[3]i32", "a `[2]i32`")),
+    "arg_wrong_length_of_generic": ("same<i32>(^b, 1)", _misfit("same", "`a`", "[3]i32", "a `[2]i32`")),
+    "arg_int_for_grid": ("grid(^n)", _misfit("grid", "`a`", "[2][3]i32", "a `i32`")),
+    "arg_int_for_array_pointer": ("at(^n)", _misfit("at", "`p`", "*[3]i32", "a `i32`")),
+    "arg_lent_wrong_length": ("lent(^b)", _misfit("lent", "`a`", "@&[3]i32", "a `[2]i32`")),
+    "arg_lent_other_sign": ("lent(^u)", _misfit("lent", "`a`", "@&[3]i32", "a `[3]u32`")),
+    # ... but where the fix is another way to write it, that.
+    "arg_array_for_pointer": ("first(^a)", "a whole array is not a pointer: `@a[0]` points at its first element"),
+    "arg_array_for_reference": ("shared(^a)", "a value doesn't fit a reference slot: write `@x` to borrow it"),
+    "arg_other_element": ("arr(^u)", OTHER_ELEMENT),
+    # An element that is a struct is no number.
+    "element_as_int": ("let k = ^ss[1] as i32", CAST.format(to="i32")),
+    "element_as_unsigned": ("let k = ^ss[1] as u64", CAST.format(to="u64")),
+    "element_through_a_pointer_as_int": ("let q = @ss\n    let k = ^q[1] as i64", CAST.format(to="i64")),
+    "element_equality": ("let k = ^ss[1] == 5", "'==' is not supported for struct type 'S'"),
+    "element_inequality": ("let k = ^5 != ss[1]", "cannot compare i64 with S"),
+    "element_equality_with_null": ("let k = ^null == ss[1]", "cannot compare null with S"),
+    "element_equality_with_an_element": ("let k = ^ss[0] != ss[1]", "'!=' is not supported for struct type 'S'"),
+    # A `for` over what isn't an array or a header.
+    "for_over_a_call_of_two_pointers": ("for v in ^slots()\n        pass", _not_iterable("**S")),
+    "for_over_a_call_of_two_pointers_to_int": (
+        "for v in ^cells()\n        pass", _not_iterable("**i32")),
+    "for_over_an_int": ("for v in ^n\n        pass", _not_iterable("i32")),
+    "for_over_an_element": ("for v in ^a[1]\n        pass", _not_iterable("i32")),
+    "for_over_a_struct_element": ("for v in ^ss[1]\n        pass", _not_iterable("S")),
+    "for_over_a_loop_variable": ("for r in m\n        for v in r\n            for w in ^v\n                pass",
+                                 _not_iterable("i32")),
+    "for_over_null": ("for v in ^null\n        pass", _not_iterable("null")),
+    # A value that is no array, where one goes.
+    "let_int_into_grid": ("^let g: [2][3]i32 = 0", "`g` is declared `[2][3]i32` but its initialiser has type `i64`"),
+    "let_struct_into_array": ("^let g: [2]i32 = s", "`g` is declared `[2]i32` but its initialiser has type `S`"),
+    "store_int_into_array": ("^a = 0", "cannot assign to `a`: cannot store i64 to [3]i32: mismatching types"),
+    "store_null_into_array": ("^a = null", "cannot assign to `a`: cannot store null to [3]i32: mismatching types"),
+    "store_text_into_array": ('^a = "x"', "cannot assign to `a`: cannot store StrView to [3]i32: mismatching types"),
+    "store_int_into_global_array": ("^G = 0", "cannot assign to `G`: cannot store i64 to [3]i32: mismatching types"),
+    "store_int_into_grid": ("^m = 0", "cannot assign to `m`: cannot store i64 to [2][3]i32: mismatching types"),
+    "store_struct_into_grid": ("^m = s", "cannot assign to `m`: cannot store S to [2][3]i32: mismatching types"),
+    "store_int_into_array_field": ("^h.a = 0", "cannot assign to field `a`: cannot store i64 to [3]i32: mismatching types"),
+    "store_int_into_row": ("^m[1] = 0", "cannot store i64 to [3]i32: mismatching types"),
+    "store_int_into_field_row": ("^h.m[1] = 0", "cannot store i64 to [3]u8: mismatching types"),
+    # An array literal or fill whose elements aren't its slot's.
+    "store_flat_fill_into_grid": ("m = ^[0; 2]", OTHER_ELEMENT),
+    "store_flat_fill_into_field_grid": ("h.m = ^[0; 2]", OTHER_ELEMENT),
+    "store_struct_fill_into_grid": ("m = ^[s; 2]", OTHER_ELEMENT),
+    "store_row_fill_into_array": ("a = ^[a; 3]", OTHER_ELEMENT),
+    "let_flat_fill_into_grid": ("let g: [2][3]i32 = ^[0; 2]", OTHER_ELEMENT),
+    "arg_flat_fill_for_grid": ("grid(^[0; 2])", OTHER_ELEMENT),
+    "store_flat_literal_into_grid": ("m = [^1, 2]", OTHER_LITERAL_ELEMENT),
+    "store_row_literal_into_array": ("a = [^a, a, a]", OTHER_LITERAL_ELEMENT),
+}
+
 PLACE_MISFIT = ("argument 1 of `{f}` has the wrong type: "
                 "this place doesn't hold what the `:&` parameter borrows")
 WHOLE_ARRAY = ("a whole array is not a value here (index it, copy it into an array "
@@ -177,10 +322,10 @@ ROWS = {
         _borrow("    var x: u32 = 1\n    w(^x)\n"), PLACE_MISFIT.format(f="w")),
     "place_not_an_array": (
         _borrow("    var p: i32 = 1\n    wa(^p)\n"),
-        "argument 1 of `wa` has the wrong type: the parameter points at an array"),
+        _misfit("wa", "`a`", "@&[2]i32", "a `i32`")),
     "place_of_another_array": (
         _borrow("    var b: [5]i32\n    wa(^b)\n"),
-        "argument 1 of `wa` has the wrong type: the array isn't the one the parameter points at"),
+        _misfit("wa", "`a`", "@&[2]i32", "a `[5]i32`")),
     # A whole array is no number or struct.
     "var_array_into_int": (
         _borrow("    var b: [2]i32 = [1, 3]\n    var x: i64 = ^b\n"), WHOLE_ARRAY),
@@ -200,6 +345,19 @@ ROWS = {
     "index_of_a_lent_arrays_deref": (
         BORROWS + "fn g(a:& [2]i32) -> i32\n    return (^*a)[1]\n\nfn main() -> i32\n    0\n",
         WHOLE_ARRAY),
+    **{name: (_arrays(f"    {stmt}\n"), message) for name, (stmt, message) in ARRAY_ROWS.items()},
+    # A `fn(..)` type names no parameter, so it is said by its number.
+    "fn_value_other_array": (
+        _arrays("    let f: fn(@[3]i32) = shared\n    f(^@b)\n"), _misfit("f", "1", "@[3]i32", "a `@[2]i32`")),
+    "method_array_for_int": (
+        _arrays("    s.put(^a)\n", "impl S\n    fn put(self: @S, n: i64)\n        pass\n\n"),
+        _misfit("put", "`n`", "i64", "a `[3]i32`").replace("argument 1", "argument 2")),
+    "method_other_array_pointer": (
+        _arrays("    s.at(^@b)\n", "impl S\n    fn at(self: @S, p: *[3]i32)\n        pass\n\n"),
+        "a reference to one type doesn't fit a reference to another: cast it with `as`"),
+    "for_over_a_pointer_to_an_array_pointer": (
+        "fn g(p: **[3]i32) -> i32\n    for v in ^p\n        pass\n    0\n\nfn main() -> i32\n    0\n",
+        _not_iterable("**[3]i32")),
 }
 
 
@@ -212,15 +370,7 @@ def test_mismatch_names_ritz_types(compiler, name, tmp_path):
 
 
 # ritz0's own refusals, which ritz1 words its own way, still name Ritz types.
-FOR_NOT_ITERABLE = ("for loop iterable not supported: a value of type `{ty}` is not an "
-                    "array, a pointer to one, or a `{{ptr, len}}` header such as a Vec")
 RITZ0_ROWS = {
-    "for_over_an_int": (
-        "fn main() -> i32\n    var n: i32 = 3\n    for v in ^n\n        pass\n    0\n",
-        FOR_NOT_ITERABLE.format(ty="i32")),
-    "for_over_a_pointer_to_an_array_pointer": (
-        "fn g(p: **[3]i32) -> i32\n    for v in ^p\n        pass\n    0\n\nfn main() -> i32\n    0\n",
-        FOR_NOT_ITERABLE.format(ty="**[3]i32")),
     "store_through_a_pointer": (
         P + "fn g(p: *i64)\n    ^*p = mk()\n\nfn main() -> i32\n    0\n",
         "cannot store P to i64: mismatching types"),

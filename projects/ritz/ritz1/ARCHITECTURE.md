@@ -208,10 +208,11 @@ an entry here, and every entry names a module that exists (`--check`).
 | `sema` | The `Sema` context: typed scope, name lookup, error reporting. |
 | `check_state` | What the checks keep while they walk, one struct per check, each a field of `Sema` (`own`, `loans`, `rv`, `calls`, `floats`, `arms`, ...), and `SemaProbe`. Data only, so `sema` can hold the fields and each check its rules. |
 | `sema_type` | Types an expression from the AST and Sema's scope alone, including what `x[i]` holds (the through-index views' type facts, in `emitter_types` since #1818: a Vec, Span, String or `*[N]T` element, an `[N]*T` element's pointee). |
+| `written_type` | The type an expression has as the source writes it (`@[3]S`), as a `TypeRef`, and its spelling: what a diagnostic names a type by. |
 | `sema_walk` | Walks the module and calls each Sema check. |
 | `sema_probe` | Test-only: compares Sema's typing with the emitter's (`RITZ1_SEMA_PROBE`). |
 | `struct_cast` | `as` between two different struct types is refused (§7.5, LARB R72, #4000). |
-| `struct_operand` | A struct is no operand of an arithmetic, bitwise, shift, ordering or unary `-` / `~` operator (#6548). |
+| `struct_operand` | A struct is no operand of an arithmetic, bitwise, shift, ordering, `==` / `!=` or unary `-` / `~` operator (#6548). |
 | `wrapping` | `+%` / `-%` / `*%` are integer operators: a float or pointer operand is refused (LARB R63, §7.1, #3486). |
 | `ptr_arith` | Pointer arithmetic is `*T ± int`, `int + *T` and `*T - *T`: any other arithmetic operand that is a pointer or reference is refused (§7.1, #4657). |
 | `intrinsic_check` | The x86 / SIMD intrinsics' table: each one's arity and operand types, refused in ritz0's words (#4657). |
@@ -243,7 +244,8 @@ empty. A note that belongs to a move goes on that check's own entry.
 
 - `call_check` — a call's arguments fit its callee: its count, each argument's
   kind, and what a pointer or array argument points at ("argument N of `f`
-  has the wrong type", AGAST #4173), and what a bare argument to a `:&` param
+  has the wrong type", AGAST #4173; an array on either side is `ca_array`'s,
+  which names both types), and what a bare argument to a `:&` param
   is (a temporary, a misfit, a place through an `@T`: AGAST #4244; the emitter
   keeps borrow_arg_kind only to lower a borrowed place to its address). And
   every name ritz0's resolver judges, in its words ("Unknown identifier"): a
@@ -273,6 +275,9 @@ empty. A note that belongs to a move goes on that check's own entry.
   param and the return, as ritz0's `_types_compatible` (#4310).  A global's
   fn signature and a fn type's `-> *T` / `-> @T` pointee are kept in the AST,
   so those slots are judged too (#4324).
+
+- `for_iterable` — what a `for` can walk: an iterable Sema types as anything
+  but an array, a pointer to one or a header is refused there, by its type.
 
 - `generic_method` — a free call to a generic impl's method (R37, §5.4).
 
@@ -412,7 +417,8 @@ empty. A note that belongs to a move goes on that check's own entry.
   its substituted pointee kind (monomorph's `subst_pointee_field`), so the
   rule sees `w.ptr` as the `*Point` it is. A whole `[N]T` slot (a local, a
   global, `*p`) given an array of another N, or no array, is refused at its
-  statement in ritz0's words.
+  statement in ritz0's words, and so is a value that is no array where a
+  multi-dimensional one, an array field or a row goes.
 
 - `slot_narrowing` — the same rule at an assignment, a call argument, a
   `return`, a fn's tail value (§7.5, #4081) and a struct literal field
@@ -423,12 +429,15 @@ empty. A note that belongs to a move goes on that check's own entry.
   through a reference, is a located refusal at the `as` (§7.5, LARB R72,
   #4000): build the other struct from the fields. `r as C` with `r` an `@C` /
   `@&C` / `*C` reads a copy of the referent (#3004), and `@c as *D` is a
-  pointer cast; both stay legal.
+  pointer cast; both stay legal. A struct is no integer either: `s as i32` is
+  refused at `s`.
 
 - `struct_operand` — an arithmetic, bitwise, shift or ordering operator,
   and a unary `-` / `~`, refuse an operand Sema types as a struct by value
   (a local, a param, an element, a `*q`), at the operand, in ritz0's words
-  (#6548). `==` / `!=` are `refuse_aggregate_eq`'s, `+%` is `wrapping`'s.
+  (#6548). `==` / `!=` of a plain struct are refused at the
+  comparison; a StrView's, a String's and an enum's are `refuse_aggregate_eq`'s,
+  `+%` is `wrapping`'s.
 
 - `struct_variants` — same-named structs (§15.3, §17.2, #4111): the parser
   notes every struct, `[[target_os]]`-filtered or not, with its target and a

@@ -75,10 +75,14 @@ fn main() -> i32
     var r2: Ro2<H, i32>
     r2.ptr = @h
     r2.k = 12
-    var q: i32 = 3
+    var q: Own
     for x in q
         h.k = 2
     0
+
+struct Own
+    d: *i32
+    n: i64
 
 struct Ro2<T, U>
     ptr: *T

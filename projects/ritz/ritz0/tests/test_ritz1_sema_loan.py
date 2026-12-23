@@ -54,10 +54,14 @@ fn main() -> i32
     c.y = 2
     let p = @c.x
     bump(@&c.x)
-    var q: i32 = 3
+    var q: Own
     for x in q
         c.y = 2
     *p
+
+struct Own
+    d: *i32
+    n: i64
 """
 
 

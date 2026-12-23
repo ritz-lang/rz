@@ -1649,7 +1649,7 @@ fn take(p: i64) -> i32
 pub fn main() -> i32
     var s: M
     return take(s.m[1] as i64)
-""", ":9:", "a row or a struct element of a multi-dimensional array is not a value"),
+""", ":9:", "a whole array is not a value here"),
     "field_row_assign": ("""\
 struct M
     m: [2][3]u8
@@ -1658,7 +1658,7 @@ pub fn main() -> i32
     var s: M
     s.m[1] = 0
     return 0
-""", ":6:", "whole-array assignment to a local array from this value"),
+""", ":6:", "cannot store i64 to [3]u8"),
     # A nested array literal does not even parse in ritz1 (closed already).
     "nested_literal": ("""\
 pub fn main() -> i32
@@ -1672,7 +1672,7 @@ pub fn main() -> i32
 pub fn main() -> i32
     var g: [2][2]i32 = [0; 2]
     return g[1][1]
-""", ":2:", "a row of a multi-dimensional array initializer must be"),
+""", ":2:24:", "an array only fits a slot of the same element type"),
     # A literal short of its slot's length is LARB R42's error, on Sema since
     # It stops the compile before the emitter's shape refusal.
     "local_initializer_short": ("""\
@@ -1716,28 +1716,27 @@ fn take(p: i64) -> i32
 pub fn main() -> i32
     var g: [2][3]i32
     return take(g[1] as i64)
-""", ":6:", "a row or a struct element of a multi-dimensional array is not a value"),
+""", ":6:", "a whole array is not a value here"),
     "name_assign_local": ("""\
 pub fn main() -> i32
     var g: [2][3]u8
     g = 0
     return 0
-""", ":3:", "assigning a whole multi-dimensional array is not supported"),
+""", ":3:", "cannot assign to `g`: cannot store i64 to [2][3]u8"),
     "name_assign_global": ("""\
 var g: [2][3]u8
 
 pub fn main() -> i32
     g = 0
     return 0
-""", ":4:", "assigning a whole multi-dimensional array is not supported"),
-    # A row store is lowered (test_ritz1_parity_emit_gaps.py); a
-    # scalar is no row, refused as a whole-array store from it is.
+""", ":4:", "cannot assign to `g`: cannot store i64 to [2][3]u8"),
+    # A row store is lowered (test_ritz1_parity_emit_gaps.py); a scalar is no row.
     "row_assign": ("""\
 pub fn main() -> i32
     var g: [2][3]u8
     g[1] = 0
     return 0
-""", ":3:", "whole-array assignment to a local array from this value"),
+""", ":3:", "cannot store i64 to [3]u8"),
     # A struct element is a value only where a struct goes.
     "struct_elem_int_slot": ("""\
 struct P
@@ -1747,7 +1746,7 @@ pub fn main() -> i32
     var g: [2][2]P
     g[1][1].a = 3
     return g[1][1]
-""", ":7:", "a whole struct is not a value here"),
+""", ":7:", "the fn returns `i32`, but this is struct `P`"),
     # ... and a Drop one isn't moved out of the array that still drops it.
     "struct_elem_drop_move": ("""\
 struct S
@@ -1787,7 +1786,7 @@ fn f(a: [2][3]i32) -> i32
 
 pub fn main() -> i32
     return f(0)
-""", ":5:", "this value is not a multi-dimensional array of that shape"),
+""", ":5:", "parameter `a` is declared `[2][3]i32` but its argument is a `i64`"),
     "return_shape_mismatch": ("""\
 fn mk() -> [2][3]i32
     var g: [3][2]i32
@@ -1826,7 +1825,7 @@ pub fn main() -> i32
     var g: [2][3]u8
     g[0][0] = 1
     return take(g)
-""", ":7:", "a multi-dimensional array is not a value"),
+""", ":7:", "parameter `a` is declared `i64` but its argument is a `[2][3]u8`"),
 }
 
 

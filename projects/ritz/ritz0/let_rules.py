@@ -9,14 +9,21 @@ import ritz_ast as rast
 def type_spelling(ty: rast.Type) -> str:
     """Source spelling of a declared type: a named type by its name (an
     instance by its mangled one, `Span$i32`, as ritz1 names it), a pointer,
-    reference or array by its parts."""
+    reference or array by its parts.  The type inferred for `@x` is a PtrType
+    marked `shared` (`mut_ref` for `@&x`): the `@T` (`@&T`) it is."""
     if isinstance(ty, rast.PtrType):
-        return "*" + type_spelling(ty.inner)
+        sigil = "@&" if ty.mut_ref else "@" if ty.shared else "*"
+        return sigil + type_spelling(ty.inner)
     if isinstance(ty, rast.RefType):
         return ("@&" if ty.mutable else "@") + type_spelling(ty.inner)
     if isinstance(ty, rast.ArrayType):
         size = ty.size.value if isinstance(ty.size, rast.IntLit) else ty.size
         return f"[{size}]{type_spelling(ty.inner)}"
+    if isinstance(ty, rast.TupleType):
+        return "(" + ", ".join(type_spelling(e) for e in ty.elements) + ")"
+    if isinstance(ty, rast.FnType):
+        ret = f" -> {type_spelling(ty.ret)}" if ty.ret else ""
+        return "fn(" + ", ".join(type_spelling(p) for p in ty.params) + ")" + ret
     name = getattr(ty, "name", None)
     return name if isinstance(name, str) else str(ty)
 
@@ -36,6 +43,11 @@ def another_struct(name: str, declared: str, actual: str) -> str:
     other would reinterpret its bytes.
     """
     return f"`{name}` is declared `{declared}` but its initialiser is a `{actual}`"
+
+
+def initialiser_type(name: str, declared: str, actual: str) -> str:
+    """`let name: declared = <a value of type actual>`."""
+    return f"`{name}` is declared `{declared}` but its initialiser has type `{actual}`"
 
 
 def another_struct_return(declared: str, actual: str) -> str:
@@ -58,7 +70,13 @@ def another_struct_field(field: str, declared: str, actual: str) -> str:
 
 def another_struct_argument(param: str, declared: str, actual: str) -> str:
     """`g(<a struct of type actual>)` for a `param: declared` parameter (AGAST #3294)."""
-    return f"parameter `{param}` is declared `{declared}` but its argument is a `{actual}`"
+    return another_argument(f"`{param}`", declared, actual)
+
+
+def another_argument(param: str, declared: str, actual: str) -> str:
+    """The same for `param` as it is shown: a name in backticks, or its number
+    in a `fn(..)` type, which names no parameters."""
+    return f"parameter {param} is declared `{declared}` but its argument is a `{actual}`"
 
 
 def tuple_pattern_on_struct(struct: str) -> str:

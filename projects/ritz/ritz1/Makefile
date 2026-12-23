@@ -103,6 +103,7 @@ SOURCES = \
 	narrowing \
 	let_check \
 	ref_check \
+	written_type \
 	array_member \
 	deref_field \
 	ownership \
@@ -148,6 +149,7 @@ SOURCES = \
 	payload_check \
 	print_check \
 	call_check \
+	for_iterable \
 	literal_slot \
 	slot_kind \
 	float_slot \

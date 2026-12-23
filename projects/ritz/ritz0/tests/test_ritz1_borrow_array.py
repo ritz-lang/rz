@@ -24,6 +24,7 @@ import pytest
 import test_ir
 
 from test_borrow_param_ref_field import _compile, _run
+from test_ritz1_for_iterable import COMPILERS
 
 # What each element type stores: a fill value, then two written values.  Each is
 # nonzero, and a store of the wrong width changes the neighbours' bytes.
@@ -997,18 +998,25 @@ def test_store_through_borrow_drops(tmp_path):
     assert _run("ritz0", None, tmp_path, "element_store", DROPS["element_store"]) == 3
 
 
-WRONG_TYPE = r"main\.ritz:\d+:\d+: (error: )?argument \d+ of `\w+` has the wrong type"
-NOT_THAT_ARRAY = WRONG_TYPE + r": the array isn't the one the parameter points at"
-NOT_AN_ARRAY = WRONG_TYPE + r": the parameter points at an array"
-DEREF_STORE = r"main\.ritz:\d+:\d+: error: cannot store through `\*a`"
-NOT_A_VALUE = r"main\.ritz:\d+:\d+: error: a whole array is not a value here"
-NO_SLICE = r"main\.ritz:\d+:\d+: error: an `a:& \[N\]T` param can't be sliced"
-MOVE_OUT = r"main\.ritz:\d+:\d+: error: cannot move out of a reference"
+AT = r"main\.ritz:\d+:\d+: (error: )?"
+DEREF_STORE = AT + r"cannot store through `\*a`"
+NOT_A_VALUE = AT + r"a whole array is not a value here"
+NO_SLICE = AT + r"an array can't be sliced \(only String, Vec and Span can\)"
+MOVE_OUT = AT + r"cannot move out of a reference"
+SHARED = AT + r"`@x` is shared and doesn't fit an `@&T` or `:&` slot: write `@&x`"
+
+
+def _misfit(param, declared, actual):
+    """`actual` where `param`, a name in backticks or a `fn(..)` type's
+    parameter by number, is declared `declared`."""
+    return AT + r"argument \d+ of `\w+` has the wrong type: " + re.escape(
+        f"parameter {param} is declared `{declared}` but its argument is a `{actual}`") + "$"
+
 
 # ritz0 refuses all of these, and so does ritz1, at the line.  A wrong-sized
 # argument matters most: `a[i]` in the callee trusts the N and T it declares.
 REFUSED = {
-    "wrong_length_address": (NOT_THAT_ARRAY, """
+    "wrong_length_address": (_misfit("`a`", "@&[5]i32", "@&[2]i32"), """
 fn f(a:& [5]i32)
     a[4] = 3
 
@@ -1017,7 +1025,7 @@ pub fn main() -> i32
     f(@&a)
     return a[1]
 """),
-    "wrong_length_shared_address": (NOT_THAT_ARRAY, """
+    "wrong_length_shared_address": (_misfit("`a`", "@&[5]i32", "@&[2]i32"), """
 fn f(a:& [5]i32) -> i32
     return a[4]
 
@@ -1025,7 +1033,7 @@ pub fn main() -> i32
     var a: [2]i32 = [0, 0]
     return f(@&a)
 """),
-    "wrong_length_bare": (NOT_THAT_ARRAY, """
+    "wrong_length_bare": (_misfit("`a`", "@&[5]i32", "[2]i32"), """
 fn f(a:& [5]i32)
     a[4] = 3
 
@@ -1034,7 +1042,7 @@ pub fn main() -> i32
     f(a)
     return a[1]
 """),
-    "wrong_element": (NOT_THAT_ARRAY, """
+    "wrong_element": (_misfit("`a`", "@&[2]i64", "@&[2]i32"), """
 fn f(a:& [2]i64)
     a[1] = 3
 
@@ -1043,7 +1051,7 @@ pub fn main() -> i32
     f(@&a)
     return a[1]
 """),
-    "wrong_struct_element": (NOT_THAT_ARRAY, """
+    "wrong_struct_element": (_misfit("`a`", "@&[2]P", "@&[2]Tiny"), """
 fn f(a:& [2]P) -> i32
     return a[1].x
 
@@ -1051,14 +1059,14 @@ pub fn main() -> i32
     var a: [2]Tiny
     return f(@&a)
 """),
-    "wrong_length_global": (NOT_THAT_ARRAY, """
+    "wrong_length_global": (_misfit("`a`", "@&[5]i32", "@&[2]i32"), """
 fn f(a:& [5]i32) -> i32
     return a[4]
 
 pub fn main() -> i32
     return f(@&G)
 """),
-    "wrong_length_field": (NOT_THAT_ARRAY, """
+    "wrong_length_field": (_misfit("`a`", "@&[5]i32", "@&[2]i32"), """
 fn f(a:& [5]i32) -> i32
     return a[4]
 
@@ -1066,7 +1074,7 @@ pub fn main() -> i32
     var s: Field
     return f(@&s.a)
 """),
-    "wrong_length_row": (NOT_THAT_ARRAY, """
+    "wrong_length_row": (_misfit("`a`", "@&[5]i32", "@&[3]i32"), """
 fn f(a:& [5]i32) -> i32
     return a[4]
 
@@ -1074,7 +1082,7 @@ pub fn main() -> i32
     var g: [2][3]i32
     return f(@&g[1])
 """),
-    "wrong_length_pointer_param": (NOT_THAT_ARRAY, """
+    "wrong_length_pointer_param": (_misfit("`a`", "@&[5]i32", "*[2]i32"), """
 fn f(a:& [5]i32) -> i32
     return a[4]
 
@@ -1085,7 +1093,7 @@ pub fn main() -> i32
     var a: [2]i32 = [1, 3]
     return g(@a)
 """),
-    "wrong_length_pass_on": (NOT_THAT_ARRAY, """
+    "wrong_length_pass_on": (_misfit("`a`", "@&[5]i32", "[2]i32"), """
 fn g(a:& [5]i32)
     a[4] = 3
 
@@ -1097,7 +1105,7 @@ pub fn main() -> i32
     f(@&a)
     return a[1]
 """),
-    "wrong_length_pass_on_address": (NOT_THAT_ARRAY, """
+    "wrong_length_pass_on_address": (_misfit("`a`", "@&[5]i32", "@&[2]i32"), """
 fn g(a:& [5]i32)
     a[4] = 3
 
@@ -1109,7 +1117,7 @@ pub fn main() -> i32
     f(@&a)
     return a[0]
 """),
-    "wrong_length_reference_param": (NOT_THAT_ARRAY, """
+    "wrong_length_reference_param": (_misfit("`a`", "@[5]i32", "@[2]i32"), """
 fn f(a: @[5]i32) -> i32
     return 3
 
@@ -1117,7 +1125,7 @@ pub fn main() -> i32
     var a: [2]i32 = [1, 2]
     return f(@a)
 """),
-    "wrong_length_mut_reference_param": (NOT_THAT_ARRAY, """
+    "wrong_length_mut_reference_param": (_misfit("`a`", "@&[5]i32", "@&[2]i32"), """
 fn f(a: @&[5]i32) -> i32
     return 3
 
@@ -1125,7 +1133,7 @@ pub fn main() -> i32
     var a: [2]i32 = [1, 2]
     return f(@&a)
 """),
-    "nested_wrong_shape": (NOT_THAT_ARRAY, """
+    "nested_wrong_shape": (_misfit("`a`", "@&[2][4]i32", "@&[2][3]i32"), """
 fn f(a:& [2][4]i32)
     a[1][3] = 5
 
@@ -1134,7 +1142,7 @@ pub fn main() -> i32
     f(@&a)
     return 0
 """),
-    "nested_same_bytes": (NOT_THAT_ARRAY, """
+    "nested_same_bytes": (_misfit("`a`", "@&[6]i32", "@&[2][3]i32"), """
 fn g(a:& [6]i32) -> i32
     return a[5]
 
@@ -1142,7 +1150,7 @@ pub fn main() -> i32
     var a: [2][3]i32
     return g(@&a)
 """),
-    "nested_into_flat": (NOT_THAT_ARRAY, """
+    "nested_into_flat": (_misfit("`a`", "@&[2]i32", "@&[2][3]i32"), """
 fn f(a:& [2]i32) -> i32
     return a[1]
 
@@ -1150,7 +1158,7 @@ pub fn main() -> i32
     var a: [2][3]i32
     return f(@&a)
 """),
-    "flat_into_nested": (NOT_THAT_ARRAY, """
+    "flat_into_nested": (_misfit("`a`", "@&[2][3]i32", "@&[2]i32"), """
 fn f(a:& [2][3]i32) -> i32
     return a[1][2]
 
@@ -1158,7 +1166,7 @@ pub fn main() -> i32
     var a: [2]i32 = [1, 2]
     return f(@&a)
 """),
-    "nested_field_wrong": (NOT_THAT_ARRAY, """
+    "nested_field_wrong": (_misfit("`a`", "@&[2][4]i32", "@&[2][3]i32"), """
 fn f(a:& [2][4]i32) -> i32
     return a[1][3]
 
@@ -1166,7 +1174,7 @@ pub fn main() -> i32
     var s: Grid
     return f(@&s.m)
 """),
-    "nested_deref_address_wrong": (NOT_THAT_ARRAY, """
+    "nested_deref_address_wrong": (SHARED, """
 fn g(b:& [5]i32) -> i32
     return b[4]
 
@@ -1177,7 +1185,7 @@ pub fn main() -> i32
     var a: [2][3]i32
     return f(@&a)
 """),
-    "nested_wrong_leaf": (NOT_THAT_ARRAY, """
+    "nested_wrong_leaf": (_misfit("`a`", "@&[2][3]i64", "@&[2][3]i32"), """
 fn f(a:& [2][3]i64)
     a[1][2] = 5
 
@@ -1186,7 +1194,7 @@ pub fn main() -> i32
     f(@&a)
     return 0
 """),
-    "nested_pass_on_wrong": (NOT_THAT_ARRAY, """
+    "nested_pass_on_wrong": (_misfit("`a`", "@&[2][4]i32", "[2][3]i32"), """
 fn g(a:& [2][4]i32) -> i32
     return a[1][3]
 
@@ -1197,7 +1205,7 @@ pub fn main() -> i32
     var a: [2][3]i32
     return f(@&a)
 """),
-    "nested_row_wrong": (NOT_THAT_ARRAY, """
+    "nested_row_wrong": (_misfit("`r`", "@&[4]i32", "@&[3]i32"), """
 fn g(r:& [4]i32) -> i32
     return r[3]
 
@@ -1208,7 +1216,7 @@ pub fn main() -> i32
     var a: [2][3]i32
     return f(@&a)
 """),
-    "nested_reference_param_wrong": (NOT_THAT_ARRAY, """
+    "nested_reference_param_wrong": (_misfit("`a`", "@[2][4]i32", "@[2][3]i32"), """
 fn g(a: @[2][4]i32) -> i32
     return 3
 
@@ -1216,7 +1224,7 @@ pub fn main() -> i32
     var a: [2][3]i32
     return g(@a)
 """),
-    "address_of_scalar": (NOT_AN_ARRAY, """
+    "address_of_scalar": (_misfit("`a`", "@&[2]i32", "@&i32"), """
 fn f(a:& [2]i32) -> i32
     return a[1]
 
@@ -1224,7 +1232,7 @@ pub fn main() -> i32
     var i: i32 = 0
     return f(@&i)
 """),
-    "address_of_struct": (NOT_AN_ARRAY, """
+    "address_of_struct": (_misfit("`a`", "@&[2]i32", "@&P"), """
 fn f(a:& [2]i32) -> i32
     return a[1]
 
@@ -1232,7 +1240,7 @@ pub fn main() -> i32
     var p: P
     return f(@&p)
 """),
-    "address_of_element": (NOT_AN_ARRAY, """
+    "address_of_element": (_misfit("`a`", "@&[2]i32", "@&i32"), """
 fn f(a:& [2]i32) -> i32
     return a[1]
 
@@ -1240,7 +1248,7 @@ pub fn main() -> i32
     var a: [2]i32
     return f(@&a[0])
 """),
-    "address_of_scalar_field": (NOT_AN_ARRAY, """
+    "address_of_scalar_field": (_misfit("`a`", "@&[2]i32", "@&i64"), """
 fn f(a:& [2]i32) -> i32
     return a[1]
 
@@ -1248,7 +1256,7 @@ pub fn main() -> i32
     var p: P
     return f(@&p.y)
 """),
-    "address_of_nested_element": (NOT_AN_ARRAY, """
+    "address_of_nested_element": (_misfit("`a`", "@&[2]i32", "@&i32"), """
 fn f(a:& [2]i32) -> i32
     return a[1]
 
@@ -1256,7 +1264,7 @@ pub fn main() -> i32
     var g: [2][3]i32
     return f(@&g[1][2])
 """),
-    "bare_scalar": (NOT_AN_ARRAY, """
+    "bare_scalar": (_misfit("`a`", "@&[2]i32", "i32"), """
 fn f(a:& [2]i32) -> i32
     return a[1]
 
@@ -1264,7 +1272,7 @@ pub fn main() -> i32
     var i: i32 = 0
     return f(i)
 """),
-    "borrowed_scalar": (NOT_AN_ARRAY, """
+    "borrowed_scalar": (SHARED, """
 fn f(a:& [2]i32) -> i32
     return a[1]
 
@@ -1275,7 +1283,7 @@ pub fn main() -> i32
     var i: i32 = 0
     return g(@i)
 """),
-    "borrowed_struct": (NOT_AN_ARRAY, """
+    "borrowed_struct": (SHARED, """
 fn f(a:& [2]i32) -> i32
     return a[1]
 
@@ -1405,9 +1413,9 @@ pub fn main() -> i32
 # rule (LANGUAGE_SPEC §3.2: `@x` fits `@U`, `@&U` or `*U` only when `x` is a `U`)
 # refused them.  The callee indexes by the N it declares, so the
 # alternative is an out-of-bounds access.  ritz0 must say where, too.
-REF_MISFIT = r"main\.ritz:\d+:\d+: (error: )?a reference to one type doesn't fit a reference to another"
+REF_MISFIT = AT + r"a reference to one type doesn't fit a reference to another"
 OTHER_CALLS = {
-    "method_argument": (NOT_THAT_ARRAY, """
+    "method_argument": (_misfit("`b`", "@&[5]i32", "@&[2]i32"), """
 impl W
     fn g(self:& W, b:& [5]i32) -> i32
         return b[4]
@@ -1417,7 +1425,7 @@ pub fn main() -> i32
     var b: [2]i32 = [1, 1]
     return w.g(@&b)
 """),
-    "fn_value_argument": (NOT_THAT_ARRAY, """
+    "fn_value_argument": (_misfit("1", "@[5]i32", "@[2]i32"), """
 fn f(a:& [5]i32) -> i32
     return a[4]
 
@@ -1439,67 +1447,14 @@ REFUSED.update(OTHER_CALLS)
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(OTHER_CALLS))
-def test_ritz0_refuses_another_call_at_the_line(tmp_path, name):
-    comp, ll, _ = _compile("ritz0", None, tmp_path, name, TYPES + OTHER_CALLS[name][1])
-    assert comp.returncode != 0 and not ll.exists()
-    assert re.search(REF_MISFIT, comp.stdout + comp.stderr), comp.stdout + comp.stderr
-
-
-@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("name", sorted(REFUSED))
-def test_ritz0_refuses(tmp_path, name):
-    comp, _, _ = _compile("ritz0", None, tmp_path, name, TYPES + REFUSED[name][1])
-    assert comp.returncode != 0, "ritz0 now takes this: it isn't a refusal to match"
-
-
-# These `@x` arguments are refused by the slot checks too (ref_rules' words),
-# and by the call check's "argument N has the wrong type": both on Sema, in walk order where they're at the same call.
-OTHER_TYPE = "a reference to one type doesn't fit a reference to another: cast it with `as`"
-SHARED_INTO_MUT = "`@x` is shared and doesn't fit an `@&T` or `:&` slot: write `@&x`"
-REFUSED_ON_SEMA = {
-    "address_of_element": OTHER_TYPE,
-    "address_of_nested_element": OTHER_TYPE,
-    "address_of_scalar": OTHER_TYPE,
-    "address_of_scalar_field": OTHER_TYPE,
-    "address_of_struct": OTHER_TYPE,
-    "flat_into_nested": OTHER_TYPE,
-    "fn_value_argument": OTHER_TYPE,
-    "method_argument": OTHER_TYPE,
-    "nested_field_wrong": OTHER_TYPE,
-    "nested_into_flat": OTHER_TYPE,
-    "nested_reference_param_wrong": OTHER_TYPE,
-    "nested_same_bytes": OTHER_TYPE,
-    "nested_wrong_leaf": OTHER_TYPE,
-    "nested_wrong_shape": OTHER_TYPE,
-    "wrong_element": OTHER_TYPE,
-    "wrong_length_address": OTHER_TYPE,
-    "wrong_length_mut_reference_param": OTHER_TYPE,
-    "wrong_length_pass_on_address": OTHER_TYPE,
-    "wrong_length_reference_param": OTHER_TYPE,
-    "wrong_length_shared_address": OTHER_TYPE,
-    "wrong_struct_element": OTHER_TYPE,
-    "borrowed_scalar": SHARED_INTO_MUT,
-    "borrowed_struct": SHARED_INTO_MUT,
-    "nested_deref_address_wrong": SHARED_INTO_MUT,
-}
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(REFUSED))
-def test_ritz1_refuses_at_the_line(ritz1_bin, tmp_path, name):
+def test_refuses_at_the_line(ritz1_bin, tmp_path, compiler, name):
     pattern, program = REFUSED[name]
-    comp, ll, _ = _compile("ritz1_bootstrap", ritz1_bin, tmp_path, name, TYPES + program)
+    comp, ll, _ = _compile(compiler, ritz1_bin, tmp_path, name, TYPES + program)
     out = comp.stdout + comp.stderr
-    assert comp.returncode != 0
-    assert not ll.exists()
-    call = re.search(pattern, out)
-    assert call, out
-    if name in REFUSED_ON_SEMA:
-        slot = re.search(r"main\.ritz:(\d+):\d+: error: " + re.escape(REFUSED_ON_SEMA[name]), out)
-        assert slot, out
-        line = re.match(r"main\.ritz:(\d+):", call[0])[1]
-        assert slot[1] != line or slot.start() < call.start(), f"not in walk order:\n{out}"
+    assert comp.returncode != 0 and not ll.exists(), out
+    assert re.search(pattern, out, re.M), out
 
 
 # ritz0 gives 3 for these.  ritz1 does too: a

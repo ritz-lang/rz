@@ -1,0 +1,363 @@
+# ritz1/src/written_type.ritz - the type an expression has, as the source
+# writes it
+#
+# A diagnostic that names a type names it as its declaration did (`@[3]S`,
+# `**[3]*W`), so ritz0 and ritz1 say the same words.  Sema's own record of a
+# type (SemaTy) is flat: it has no array length and one level of pointer.  The
+# TypeRef a name was declared with (SemaVar.tref, a global's var_ty) is whole,
+# and is carried here through `*`, `@`, `@&`, `[i]` and `.f`; a call, a const
+# and an array literal give the type they have.  None is an expression this
+# can't type, which no check may refuse.
+
+import ritzlib.option
+import ritzlib.string
+import ritzlib.strview
+
+import ast
+import ast_expr_syntax   # primitive_arg_spelling
+import ast_query         # ArrayDims
+import bool_check        # sbk_const
+import compile_arena     # what this pass builds lives until ritz1 exits
+import sema
+import sema_type         # sema_expr_ty
+import types             # ty_int_bits
+
+# A TypeRef the AST holds (null where it has none), as an Option.
+fn wt_tref(tr: *TypeRef) -> Option<*TypeRef>
+    if tr == null
+        return None
+    Some(tr)
+
+# `@x` / `@&x` of a value typed `inner`.
+fn wt_ref_to(kind: TypeKind, inner: *TypeRef) -> *TypeRef
+    let t: *TypeRef = compile_new<TypeRef>()   # zeroed
+    t.kind = kind
+    t.pointee = inner
+    t.ref_inner = inner.kind
+    t
+
+fn wt_is_indirection(kind: TypeKind) -> bool
+    match kind
+        TypeKind.Ptr | TypeKind.PtrPtr | TypeKind.Ref | TypeKind.MutRef => true
+        _ => false
+
+fn wt_unary_tref(sm: @&Sema, x: *Expr) -> Option<*TypeRef>
+    let inner: *TypeRef = sema_expr_tref(sm, x.operand)?
+    match x.op
+        OpKind.Deref =>
+            if wt_is_indirection(inner.kind)
+                return wt_tref(inner.pointee)
+        OpKind.Addr =>
+            return Some(wt_ref_to(TypeKind.Ref, inner))
+        OpKind.AddrMut =>
+            return Some(wt_ref_to(TypeKind.MutRef, inner))
+        _ => pass
+    None
+
+fn wt_index_tref(sm: @&Sema, x: *Expr) -> Option<*TypeRef>
+    if x.right == null or x.right.kind == ExprKind.Range
+        return None
+    written_element_tref(sema_expr_tref(sm, x.left)?)
+
+# `x[i]`, `x` of the type `of`: an element of an array, of the array a pointer
+# or reference points at, or of a plain pointer.  One to a Vec, Span or String
+# indexes through it (§7.8), and is SemaTy's to type.
+pub fn written_element_tref(of: *TypeRef) -> Option<*TypeRef>
+    if of.kind == TypeKind.Array
+        return wt_tref(of.elem)
+    if not wt_is_indirection(of.kind)
+        return None
+    let to: *TypeRef = wt_tref(of.pointee)?
+    if to.kind == TypeKind.Array
+        return wt_tref(to.elem)
+    if of.kind == TypeKind.Ref or of.kind == TypeKind.MutRef
+        return None
+    if to.kind == TypeKind.Struct and name_is_indexable(to.name)
+        return None
+    Some(to)
+
+# The type under every pointer and reference of `tr`.
+pub fn written_type_under(tr: *TypeRef) -> Option<*TypeRef>
+    var t: *TypeRef = tr
+    while wt_is_indirection(t.kind)
+        t = wt_tref(t.pointee)?
+    Some(t)
+
+fn wt_member_tref(sm: @&Sema, x: *Expr) -> Option<*TypeRef>
+    written_field_tref(sm, sema_expr_tref(sm, x.left)?, x.ident)
+
+# `s.f`, `s` of the type `of`: the field's type as its struct declares it, or
+# an array's `len`.
+pub fn written_field_tref(sm: @&Sema, of: *TypeRef, field: StrView) -> Option<*TypeRef>
+    let base: *TypeRef = written_type_under(of)?
+    if base.kind == TypeKind.Array and field.eq("len")
+        return Some(wt_new(TypeKind.I64))
+    if base.kind != TypeKind.Struct
+        return None
+    let st: *StructDef = sema_find_struct(sm, base.name)
+    if st == null
+        return None
+    var f: *StructField = st.fields
+    while f != null
+        if f.name.eq(field)
+            if st.name.contains("$") and not is_spelled(sm, f.field_ty)
+                return wt_instance_field_tref(f)
+            return wt_tref(f.field_ty)
+        f = f.next
+    None
+
+# The type of field `f` of a generic's instance, read off its flat fields:
+# they hold the type argument, where f.field_ty is the template's.
+fn wt_instance_field_tref(f: *StructField) -> Option<*TypeRef>
+    if f.field_type != TypeKind.Array
+        let kind: TypeKind = if f.field_mut_ref then TypeKind.MutRef else if f.field_shared_ref then TypeKind.Ref else f.field_type
+        return wt_flat_tref(kind, f.field_type_name, ptr_field_elem_kind(f))
+    if f.array_shape != null
+        return wt_dims_tref(f.array_shape, 0)
+    let elem: *TypeRef = wt_flat_tref(f.array_elem_type, f.array_elem_type_name, f.array_elem_pointee)?
+    Some(wt_array_of(f.array_size as i64, elem))
+
+# A local's TypeRef (None for one Sema can't spell, which shadows a global
+# all the same), else a global's or a const's.
+pub fn written_name_tref(sm: @&Sema, name: StrView) -> Option<*TypeRef>
+    let v: *SemaVar = sema_find_local(sm, name)
+    if v != null
+        return v.tref
+    let g: *GlobalVarDef = sbk_global(sm, name)
+    if g != null
+        return wt_tref(g.var_ty)
+    let c: *ConstEntry = sbk_const(sm, name)
+    if c != null
+        return wt_const_tref(c)
+    None
+
+# The type `x` has as the source writes it: a name's declared (or a `let`'s
+# inferred) TypeRef, through `*`, `@`, `@&`, `[i]` and `.f`, or what a call, a
+# const or a literal gives.  None when Sema can't say.
+pub fn sema_expr_tref(sm: @&Sema, x: *Expr) -> Option<*TypeRef>
+    if x == null
+        return None
+    let found: Option<*TypeRef> = match x.kind
+        ExprKind.Ident => written_name_tref(sm, x.ident)
+        ExprKind.Unary => wt_unary_tref(sm, x)
+        ExprKind.Index => wt_index_tref(sm, x)
+        ExprKind.Member => wt_member_tref(sm, x)
+        ExprKind.Call => wt_call_tref(if sema_is_local(sm, x.func_name) then null else sema_call_fn(sm, x))
+        ExprKind.Method => wt_call_tref(sbk_method_def(sm, x))
+        ExprKind.Cast => if x.cast_ptr_array != null then param_tref(x.cast_ptr_array) else None
+        ExprKind.ArrayLit | ExprKind.ArrayFill => return wt_literal_tref(sm, x)
+        _ => None
+    match found
+        Some(tr) => Some(tr)
+        None => wt_value_tref(sm, x)
+
+# --- What has no TypeRef of its own ---
+
+fn wt_new(kind: TypeKind) -> *TypeRef
+    let t: *TypeRef = compile_new<TypeRef>()   # zeroed
+    t.kind = kind
+    t
+
+fn wt_array_of(count: i64, elem: *TypeRef) -> *TypeRef
+    let t: *TypeRef = wt_new(TypeKind.Array)
+    t.count = count
+    t.elem = elem
+    t
+
+# The type of kind `kind` that a flat record keeps: `name` is a struct's, or
+# the struct a pointer is to, and `pointee` a pointer's.  None for a pointer
+# to what one kind can't say (another pointer, an array).
+fn wt_flat_tref(kind: TypeKind, name: StrView, pointee: TypeKind) -> Option<*TypeRef>
+    if kind == TypeKind.Ptr or kind == TypeKind.Ref or kind == TypeKind.MutRef
+        if wt_is_indirection(pointee) or pointee == TypeKind.Array
+            return None
+        return Some(wt_ref_to(kind, wt_flat_tref(pointee, name, TypeKind.Void)?))
+    if kind != TypeKind.Struct and primitive_arg_spelling(kind).is_none()
+        return None
+    Some(named_tref(kind, if kind == TypeKind.Struct then name else strview_empty()))
+
+# The array `[dims[from]]..T`, its T of a flat record's kind, name and pointee.
+fn wt_dims_tref(shape: *ArrayShape, from: i32) -> Option<*TypeRef>
+    let elem: *TypeRef = if from + 1 < shape.rank then wt_dims_tref(shape, from + 1)? else wt_flat_tref(shape.leaf_type, shape.leaf_name, shape.leaf_pointee)?
+    Some(wt_array_of(shape.dims[from] as i64, elem))
+
+# The type `p` is declared with, read off its flat fields: in a generic's
+# instance they hold the type argument, where p.param_ty is the template's.
+# A `p:& T` is the `@&T` it takes.
+pub fn param_tref(p: *Param) -> Option<*TypeRef>
+    if p.param_type == TypeKind.Array
+        if p.param_array_shape != null
+            return wt_dims_tref(p.param_array_shape, 0)
+        let elem: *TypeRef = wt_flat_tref(p.param_array_elem_type, p.param_type_name, p.param_array_elem_pointee)?
+        return Some(wt_array_of(p.param_array_size as i64, elem))
+    if not wt_is_indirection(p.param_type) or p.param_pointee_type != TypeKind.Array
+        return wt_flat_tref(p.param_type, p.param_type_name, p.param_pointee_type)
+    if p.param_pointee_array_shape != null
+        return Some(wt_ref_to(p.param_type, wt_dims_tref(p.param_pointee_array_shape, 0)?))
+    let elem: *TypeRef = wt_flat_tref(p.param_pointee_array_elem_type, p.param_type_name, p.param_pointee_array_elem_pointee)?
+    Some(wt_ref_to(p.param_type, wt_array_of(p.param_pointee_array_size as i64, elem)))
+
+fn wt_const_tref(c: *ConstEntry) -> Option<*TypeRef>
+    if c.const_type != TypeKind.Array
+        return wt_flat_tref(c.const_type, c.type_name, c.ptr_pointee)
+    let elem: *TypeRef = wt_flat_tref(c.array_elem_type, c.array_elem_type_name, c.array_elem_pointee)?
+    Some(wt_array_of(c.array_size as i64, elem))
+
+# The array, pointer to one, or `**T` that a call of `callee` gives.
+fn wt_call_tref(callee: *FnDef) -> Option<*TypeRef>
+    if callee == null or callee.type_params != null
+        return None
+    if callee.ret_array_param != null
+        return param_tref(callee.ret_array_param)
+    if callee.ret_ptr_array != null
+        return param_tref(callee.ret_ptr_array)
+    wt_tref(callee.ret_ptr_ptr)
+
+# `[a, b]` is a `[2]T` and `[v; n]` an `[n]T`, T their first element's type.
+fn wt_literal_tref(sm: @&Sema, x: *Expr) -> Option<*TypeRef>
+    if x.kind == ExprKind.ArrayFill
+        return Some(wt_array_of(x.int_val, sema_expr_tref(sm, x.left)?))
+    let elem: *TypeRef = sema_expr_tref(sm, x.args)?
+    var count: i64 = 0
+    var el: *Expr = x.args
+    while el != null
+        count += 1
+        el = el.next
+    Some(wt_array_of(count, elem))
+
+# The type SemaTy gives `x`, when that says all of it.
+fn wt_value_tref(sm: @&Sema, x: *Expr) -> Option<*TypeRef>
+    var t: SemaTy
+    let kind: TypeKind = sema_expr_ty(sm, x, @t)
+    wt_flat_tref(kind, t.name, t.pointee)
+
+# The array `d` is.
+pub fn dims_tref(d: @ArrayDims) -> Option<*TypeRef>
+    var t: *TypeRef = wt_flat_tref(d.leaf, d.name, TypeKind.Void)?
+    for i in 0..d.rank
+        t = wt_array_of(d.dims[d.rank - 1 - i] as i64, t)
+    Some(t)
+
+# The primitive `kind`, or the struct `name`.
+pub fn named_tref(kind: TypeKind, name: StrView) -> *TypeRef
+    let t: *TypeRef = wt_new(kind)
+    t.name = name
+    t
+
+# `*T` of the T `inner`.
+pub fn pointer_tref(inner: *TypeRef) -> *TypeRef
+    wt_ref_to(TypeKind.Ptr, inner)
+
+# The struct `x` is a value of.  None for anything else, an enum too.
+pub fn struct_value(sm: @&Sema, x: *Expr) -> Option<StrView>
+    var t: SemaTy
+    if sema_expr_ty(sm, x, @t) == TypeKind.Struct and sema_find_struct(sm, t.name) != null
+        return Some(t.name)
+    let tr: *TypeRef = sema_expr_tref(sm, x)?
+    if tr.kind != TypeKind.Struct or sema_find_struct(sm, tr.name) == null
+        return None
+    Some(tr.name)
+
+# --- Comparing ---
+
+# The array `tr` is, or is a pointer or reference to.
+pub fn array_held(tr: *TypeRef) -> Option<*TypeRef>
+    if tr.kind == TypeKind.Array
+        return Some(tr)
+    if wt_is_indirection(tr.kind) and tr.pointee != null and tr.pointee.kind == TypeKind.Array
+        return Some(tr.pointee)
+    None
+
+# True when arrays `a` and `b` have the same lengths, dimension by dimension.
+pub fn same_lengths(a: *TypeRef, b: *TypeRef) -> bool
+    var x: *TypeRef = a
+    var y: *TypeRef = b
+    while x.kind == TypeKind.Array and y.kind == TypeKind.Array
+        if x.count != y.count
+            return false
+        x = x.elem
+        y = y.elem
+    x.kind != TypeKind.Array and y.kind != TypeKind.Array
+
+# How many dimensions the array `a` has.
+pub fn array_rank(a: *TypeRef) -> i64
+    var n: i64 = 0
+    var t: *TypeRef = a
+    while t.kind == TypeKind.Array
+        n += 1
+        t = t.elem
+    n
+
+# True when the elements arrays `a` and `b` bottom out in are of one type.
+pub fn same_leaf(a: *TypeRef, b: *TypeRef) -> bool
+    same_type(array_leaf(a), array_leaf(b))
+
+# True when `a` and `b`, neither an array, are one type, whatever a pointer in
+# them is: `*T`, `@T` or `@&T`.
+fn same_type(a: *TypeRef, b: *TypeRef) -> bool
+    if wt_is_indirection(a.kind) and wt_is_indirection(b.kind)
+        return a.pointee == null or b.pointee == null or same_type(a.pointee, b.pointee)
+    a.kind == b.kind and (a.kind != TypeKind.Struct or a.name.eq(b.name))
+
+# True when `a` and `b` are integers of one width.
+pub fn same_width(a: *TypeRef, b: *TypeRef) -> bool
+    ty_int_bits(a.kind) != 0 and ty_int_bits(a.kind) == ty_int_bits(b.kind)
+
+# The type an array's elements bottom out in.
+pub fn array_leaf(a: *TypeRef) -> *TypeRef
+    var t: *TypeRef = a
+    while t.kind == TypeKind.Array
+        t = t.elem
+    t
+
+# --- Spelling ---
+
+# `tr` as the source writes it, or None when a part of it has no spelling.
+pub fn written_type_text(sm: @&Sema, tr: *TypeRef) -> Option<String>
+    var out: String = string_new()
+    if not wt_spell(sm, tr, out)
+        return None
+    Some(out)
+
+# True when every part of `tr` has a spelling.
+pub fn is_spelled(sm: @&Sema, tr: *TypeRef) -> bool
+    written_type_text(sm, tr).is_some()
+
+# A type Sema knows by `name`: a struct, an enum or a built-in view.
+fn wt_names_type(sm: @&Sema, name: StrView) -> bool
+    name.eq("StrView") or name.starts_with("Span$") or sema_named_type(sm, name)
+
+# `tr` spelled onto `out`.  False when a part of it has no spelling here: a fn
+# type, an unfolded length, or a name Sema knows no type by, as the `T` a
+# generic's instance keeps from its template.
+fn wt_spell(sm: @&Sema, tr: *TypeRef, out:& String) -> bool
+    if tr == null
+        return false
+    match tr.kind
+        TypeKind.Ptr | TypeKind.PtrPtr =>
+            out.push('*')
+            return wt_spell(sm, tr.pointee, out)
+        TypeKind.Ref =>
+            out.push('@')
+            return wt_spell(sm, tr.pointee, out)
+        TypeKind.MutRef =>
+            out.push_str("@&")
+            return wt_spell(sm, tr.pointee, out)
+        TypeKind.Array =>
+            if tr.count <= 0
+                return false
+            out.push('[')
+            out.push_i64(tr.count)
+            out.push(']')
+            return wt_spell(sm, tr.elem, out)
+        TypeKind.Struct =>
+            if tr.name.is_empty() or not wt_names_type(sm, tr.name)
+                return false
+            out.push_str(tr.name)
+            return true
+        _ => pass
+    match primitive_arg_spelling(tr.kind)
+        Some(name) =>
+            out.push_str(name)
+            true
+        None => false
