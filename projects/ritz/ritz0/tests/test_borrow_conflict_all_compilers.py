@@ -174,6 +174,12 @@ CONFLICTS = {
     "both_in_a_block": ("    if n == 1\n        let p = @n\n        n = 2\n        return *p\n"
                         "    return 0\n",
                         f"{L + 2}:9", _assign("n", "n")),
+    # A reference to a pointer is a reference: only a `*` slot borrows nothing.
+    "pointer_ref_holder": ("    var p: *i32 = @n\n    let q: @*i32 = @p\n    p = @n\n    return **q\n",
+                           f"{L + 2}:5", _assign("p", "p")),
+    "pointer_mut_ref_holder": ("    var p: *i32 = @n\n    let q: @&*i32 = @&p\n    let s: @*i32 = @p\n"
+                               "    return **q + **s\n",
+                               f"{L + 2}:20", _msg("p", "p", "immutable", "mutable")),
     # A `:&` param is a place like any other.
     "lent_param_root": None,
 }
@@ -237,6 +243,16 @@ LEGAL = {
     "raw_pointer_holder": ("    let p: *i32 = @n\n    let q: @&i32 = @&n\n    *q = 2\n    return *p\n", 2),
     "raw_pointer_holder_write": ("    let p: *C = @c\n    c.up()\n    c.x = c.x + 1\n    return p.x\n", 3),
     "raw_pointer_holder_lend": ("    let p: *i32 = @n\n    lend(n)\n    n = n + 1\n    return *p\n", 3),
+    # A `**T` and a `***T` are raw pointers too, however the `@` is spelled.
+    "raw_pointer_to_pointer_holder": (
+        "    var p: *i32 = @n\n    var pp: **i32 = @&p\n    let q: @&*i32 = @&p\n"
+        "    **q = 5\n    return n\n", 5),
+    "raw_pointer_to_pointer_holder_write": (
+        "    var m: i32 = 7\n    var p: *i32 = @n\n    let pp: **i32 = @p\n    p = @m\n"
+        "    return **pp\n", 7),
+    "raw_pointer_three_deep_holder": (
+        "    var m: i32 = 7\n    var o: *i32 = @m\n    var p: *i32 = @n\n    var pp: **i32 = @&p\n"
+        "    let ppp: ***i32 = @&pp\n    pp = @&o\n    return ***ppp\n", 7),
     # A borrow in a block that has ended.
     "ended_block": ("    var k: i32 = 0\n    if n == 1\n        let p = @n\n        k = *p\n"
                     "    bump(@&n)\n    n = n + 1\n    return n + k\n", 4),

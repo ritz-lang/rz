@@ -6930,7 +6930,8 @@ parameter; a method call on `p` that takes `self: @&T` or `self:& T`; and a writ
 `p[i] = v`). Each is an error on any place that overlaps one a binding holds an
 `@` of, or one an earlier argument of the same call borrows (LARB rulings R11 and
 R11a). The binding holds that loan to the end of the block it's declared in.
-`@x` held in a `*T` isn't a borrow, and nor is a `self: *T` receiver.
+`@x` held in a raw pointer (`*T`, `**T`) isn't a borrow, and nor is a `self: *T`
+receiver.
 
 Moving a place, or a part of it, is refused the same way while an `@` of an
 overlapping place is live (LARB R57): what moved would leave the reference behind.
