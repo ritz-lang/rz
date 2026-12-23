@@ -93,7 +93,7 @@ Every frame crosses netd: the NIC's driver is a library inside it (RING2_NET.md,
 - **The hooks:** where netd's run loop hands a received frame to netstack, and where it hands a frame to the NIC's `Queue` to send. When no capture is running, each hook is one load and one branch.
 - **The ring:** shared memory netd writes and the capturer maps read-only, with the same overwrite-and-count-drops rule as §1. Each record is a pcap packet header (seconds, microseconds, captured length, wire length) and the first `snaplen` bytes (default 128, up to 1514). A full ring drops; netd never waits.
 - **The filter** is a fixed struct netd evaluates before copying: direction, ethertype, IP protocol, one host, one port. No BPF in v1. It covers `host`, `port`, `tcp`/`udp`/`icmp` and `and`, which is most of what tcpdump is used for.
-- **Authority:** `CaptureStart` is a message on netd's control exchange. netd accepts it only from a client that held `CAP_RIGHT_INSPECT` on the network service when it attached. Init and authd grant that to an administrator's console session, not to apps, because a capture shows other processes' plaintext.
+- **Authority:** `CaptureStart` is a message on netd's control exchange. netd accepts it only from a client that held `CAP_RIGHT_INSPECT` on the network service when it attached. Every program in an administrator's console session may capture (decided, #6566): init and authd give the session the right and what it starts inherits it. No other session gets it, because a capture shows other processes' plaintext.
 
 ### 7. `tcpdump`: standard pcap out
 
@@ -253,7 +253,8 @@ size; `CaptureReader` (`libnet/src/capture_ring.ritz`) reads it.
   so gaining the right later takes a new exchange. Without it a start is
   `Perm`. init holds the right and seeds it to the console shell and svcd;
   authd seeds it to an administrator's console session, never to an ssh
-  session. A service asks for it in its manifest (`kind = "network"`,
+  session or a Prism desktop. Every program started in the console session
+  inherits it, unless it is spawned exact-caps. A service asks for it in its manifest (`kind = "network"`,
   `rights = ["inspect"]`).
 - **The grant:** netd holds no JOB right on the capturer's job. The kernel
   lets the network service grant shared memory, READ and nothing else, to a
