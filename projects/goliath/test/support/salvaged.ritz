@@ -1,0 +1,118 @@
+# What the salvage tests share: devices written to image files and hashed,
+# blocks moved behind the pool's back, and exported files compared.
+
+import ritzlib.fs { read_file, unlink, write_file_bytes }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty, span_from_strview }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import cryptosec.hash { hash_256 }
+import goliath.block_scan { ScanMode }
+import goliath.format { BLOCK_SIZE }
+import goliath.ref { HASH_ALG_DEFAULT }
+import goliath.salvage { HomeKey, SalvageRequest }
+import goliath.uberblock_ring { LabelDevice }
+import test.support.file_volume { bytes_of }
+import test.support.sim_labels { SimLabels }
+
+# Group `txg` of a plain pool exported to `out`, no home's key given.
+pub fn keyless(txg: u64, mode: ScanMode, out: StrView) -> SalvageRequest
+    SalvageRequest { txg: txg, key: None, homes: span_empty<HomeKey>(), mode: mode, out: out }
+
+# The bytes of the host file at `path`, which must hold the file `len`
+# bytes long of `seed`.
+[[test_helper]]
+pub fn exported_as(path: StrView, len: i64, seed: i64)
+    let want: Vec<u8> = bytes_of(len, seed)
+    match read_file(path)
+        Ok(text) =>
+            let got: StrView = text.as_view()
+            assert got.len == len, "the whole file"
+            for i in 0..len
+                if got.get(i) != want[i]
+                    assert false, "byte for byte"
+        Err(_) =>
+            assert false, "the export holds the file"
+
+# Where the first block of the run whose bytes start with `head` is, on
+# device `d`: found by reading the device, not by asking the pool.
+pub fn find_run(dev: @&SimLabels, head: [u8]) -> Vec<i64>
+    var out: Vec<i64> = vec_new<i64>()
+    var block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    let blocks: i64 = dev.byte_count() / BLOCK_SIZE
+    for b in 0..blocks
+        match dev.read_at(b * BLOCK_SIZE, block[0..BLOCK_SIZE])
+            Ok(_) => pass
+            Err(_) => continue
+        var same: bool = true
+        for i in 0..head.len
+            if block[i] != head[i]
+                same = false
+                break
+        if same
+            out.push(b)
+    out
+
+# Copy the `blocks` blocks at `from` to `to` on `dev` and zero `from`.
+pub fn move_run(dev: @&SimLabels, from: i64, to: i64, blocks: i64)
+    var buf: Vec<u8> = vec_zeroed<u8>(blocks * BLOCK_SIZE)
+    let bytes: [u8] = buf[0..blocks * BLOCK_SIZE]
+    match dev.read_at(from * BLOCK_SIZE, bytes)
+        Ok(_) => pass
+        Err(_) => return
+    match dev.write_at(to * BLOCK_SIZE, bytes)
+        Ok(_) => pass
+        Err(_) => return
+    var zero: Vec<u8> = vec_zeroed<u8>(blocks * BLOCK_SIZE)
+    match dev.write_at(from * BLOCK_SIZE, zero[0..blocks * BLOCK_SIZE])
+        Ok(_) => pass
+        Err(_) => pass
+
+# A block far past anything a few small groups allocate, before the end
+# labels.
+pub fn far_block(dev: @SimLabels) -> i64
+    dev.byte_count() / BLOCK_SIZE - 1024
+
+# Each of `devs` written whole to a new image file named for `name`.
+[[test_helper]]
+pub fn imaged(devs: @&Vec<SimLabels>, name: StrView) -> Vec<String>
+    var paths: Vec<String> = vec_new<String>()
+    for d in 0..devs.len()
+        let bytes: i64 = devs[d].byte_count()
+        var whole: Vec<u8> = vec_zeroed<u8>(bytes)
+        match devs[d].read_at(0, whole[0..bytes])
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the device reads"
+        let path: String = sandbox_path(name, ".img")
+        match write_file_bytes(path.as_view(), whole[0..bytes])
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the image writes"
+        paths.push(path)
+    paths
+
+# The hash of every image's bytes, in order.
+[[test_helper]]
+pub fn digests(paths: @Vec<String>) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    var digest: [32]u8 = [0; 32]
+    for i in 0..paths.len()
+        match read_file(paths[i].as_view())
+            Ok(text) =>
+                let bytes: [u8] = span_from_strview(text.as_view())
+                assert hash_256(HASH_ALG_DEFAULT, bytes, @digest).is_ok(), "hash"
+                for j in 0..32
+                    out.push(digest[j])
+            Err(_) =>
+                assert false, "the image reads"
+    out
+
+pub fn remove_images(paths: @Vec<String>)
+    for i in 0..paths.len()
+        match unlink(paths[i].as_view())
+            Ok(_) => pass
+            Err(_) => pass

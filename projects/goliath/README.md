@@ -194,12 +194,25 @@ For a pool that will not mount:
 goliath2 salvage list pool.img                      # every state any label slot holds
 goliath2 salvage export pool.img --txg 7 out/       # that state's files, into a new directory
 goliath2 salvage export pool.img --txg 7 out/ --scan  # and find moved blocks by hash
+goliath2 salvage export pool.img --txg 7 out/ --home ann=ann.key  # and ann's home, to out/home/ann
 ```
 
 `salvage` opens the images read-only and never writes them. `list` prints
 each state's group, lineage, root block and the `device:label` slots that
 hold it. `export` copies every file, directory and link it can read and
-exits 1 when it names a path it could not copy whole. A state older than
+exits 1 when something of the state is not in the export, naming each:
+
+- `damaged: PATH`: a path it could not copy whole, or one whose place in
+  the export was already taken.
+- `locked: /home/NAME, not exported`: a home no key was given for. Each
+  home is sealed under a key of its own; `--home NAME=KEYFILE`, once for
+  each, gives a file of that key's 32 bytes. `goliath2` cannot get the key
+  out of authd's account store, where the user's password seals it. A key
+  that is not the home's is refused before anything is written.
+- `log: PATH: ...`: a dataset whose intent log is damaged, or holds synced
+  changes. Each dataset is exported at its last commit.
+
+A state older than
 the three a mount keeps survives only until later groups reuse its
 blocks.
 

@@ -13,7 +13,7 @@
 #     goliath2 cat IMAGE PATH
 #     goliath2 export-g1 IMAGE G1_IMAGE --size N[K|M|G]
 #     goliath2 salvage list IMAGE [IMAGE]
-#     goliath2 salvage export IMAGE [IMAGE] --txg T DIR [--scan]
+#     goliath2 salvage export IMAGE [IMAGE] --txg T DIR [--scan] [--home NAME=KEYFILE]...
 #
 # A pool is one image, or a Mirror(2) of two. check prints one line per
 # fault and exits 1 when it finds any, 0 for a clean pool; damage prints one
@@ -24,8 +24,12 @@
 # whose newest state is damaged, and so mounts read-only, to read-write.
 # salvage, for a pool that will not mount, lists every state a label slot
 # still holds and copies one out to a new directory, read-only; with --scan
-# it finds by hash the blocks whose Place is wrong. It exits 1 when some
-# path could not be copied whole. pack makes a new pool holding the tree
+# it finds by hash the blocks whose Place is wrong. Each user's home is
+# sealed under a key of its own: `--home NAME=KEYFILE`, once for each, gives
+# a file of that key's 32 bytes, and the home is copied to DIR/home/NAME. It
+# exits 1 when something of the state is not in DIR, naming each: a home no
+# key was given for, a path that could not be copied whole, a dataset whose
+# intent log holds changes past its last commit. pack makes a new pool holding the tree
 # its sources lay down, directories or tar archives in order, a later
 # entry replacing an earlier one; the same sources and pool id make the
 # same image bytes. Any command exits 2 on bad usage or when
@@ -49,17 +53,21 @@ import goliath.pool { FormatOptions }
 import goliath.pool_dump { DumpPart }
 import goliath.pool_key { MachineKey }
 import goliath.pool_image {
-    ImageError, machine_key_load, image_format, image_check, image_dump, image_import, image_list,
-    image_pack,
-    image_cat, image_export_g1, image_damage, image_rollback, image_salvage_list,
-    image_salvage_export, image_scrub, image_locate
+    ImageError, dataset_key_load, machine_key_load, image_format, image_check, image_dump,
+    image_import, image_list, image_pack, image_cat, image_export_g1, image_damage, image_rollback,
+    image_salvage_list, image_salvage_export, image_scrub, image_locate
 }
 import goliath.uberblock_ring { RingState }
 import goliath.block_scan { ScanMode }
+import goliath.salvage { HomeKey, SalvageRequest, Salvaged }
+import goliath.volume { LogRemains }
 
 const EXIT_CLEAN: i32 = 0
 const EXIT_FINDINGS: i32 = 1
 const EXIT_USAGE: i32 = 2
+
+# The arguments `salvage export` takes.
+const EXPORT_ARGS: StrView = "IMAGE [IMAGE] --txg T DIR [--scan] [--home NAME=KEYFILE]..."
 
 # The images a pool takes: one, or two for Mirror(2).
 const MAX_IMAGES: i64 = 2
@@ -82,8 +90,10 @@ fn print_usage()
     print("       goliath2 cat IMAGE PATH\n")
     print("       goliath2 export-g1 IMAGE G1_IMAGE --size N[K|M|G]\n")
     print("       goliath2 salvage list IMAGE [IMAGE]\n")
-    print("       goliath2 salvage export IMAGE [IMAGE] --txg T DIR [--scan]\n")
+    print("       goliath2 salvage export {EXPORT_ARGS}\n")
     print("  --key FILE: the pool's 32-byte machine key\n")
+    print("  --home NAME=KEYFILE: a file of the 32-byte key of NAME's home; goliath2 cannot get\n")
+    print("      that key out of authd's account store, where a password seals it\n")
 
 fn usage_error(why: StrView) -> i32
     eprint("goliath2: {why} (try --help)\n")
@@ -328,22 +338,46 @@ fn cmd_salvage_list(images: Span<StrView>) -> i32
         print("\n")
     EXIT_CLEAN
 
-# The arguments of `salvage export`: the images, the group, the directory
-# and the scan mode; None for anything else.
+# A `--home NAME=KEYFILE`.
+struct HomeArg
+    name: StrView
+    key_file: StrView
+
+# The home `text` gives; None unless both sides of its first `=` hold
+# something.
+fn home_arg(text: StrView) -> Option<HomeArg>
+    let pair = text.split_once('=')?
+    if pair.before.is_empty() or pair.after.is_empty()
+        return None
+    Some(HomeArg { name: pair.before, key_file: pair.after })
+
+# The arguments of `salvage export`: the images, the group, the directory,
+# the scan mode and the homes, each named once; None for anything else.
 struct ExportArgs
     images: Vec<StrView>
     txg: u64
     out: StrView
     mode: ScanMode
+    homes: Vec<HomeArg>
 
 fn export_args(args: Span<StrView>) -> Option<ExportArgs>
     var plain: Vec<StrView> = vec_new<StrView>()
     var txg: Option<u64> = None
     var mode: ScanMode = ScanMode.Off
+    var homes: Vec<HomeArg> = vec_new<HomeArg>()
     var i: i64 = 0
     while i < args.len
         if args[i].eq("--scan")
             mode = ScanMode.ByHash
+        else if args[i].eq("--home")
+            if i + 1 >= args.len
+                return None
+            let home: HomeArg = home_arg(args[i + 1])?
+            for h in 0..homes.len()
+                if homes[h].name.eq(home.name)
+                    return None
+            homes.push(home)
+            i += 1
         else if args[i].eq("--txg")
             if i + 1 >= args.len
                 return None
@@ -358,27 +392,53 @@ fn export_args(args: Span<StrView>) -> Option<ExportArgs>
     if plain.len() < 2 or plain.len() > MAX_IMAGES + 1
         return None
     let out: StrView = plain.pop()
-    Some(ExportArgs { images: plain, txg: txg?, out: out, mode: mode })
+    Some(ExportArgs { images: plain, txg: txg?, out: out, mode: mode, homes: homes })
 
 # Copy the state of the group asked for out to a new directory; exits 1
-# when some path could not be copied whole, naming each.
+# when something of it is left out, naming each.
 fn cmd_salvage_export(args: Span<StrView>, key: Option<@MachineKey>) -> i32
     let parsed: ExportArgs = match export_args(args)
         Some(a) => a
-        None => return usage_error("salvage export takes IMAGE [IMAGE] --txg T DIR [--scan]")
-    let images: Span<StrView> = span_from_vec<StrView>(@parsed.images)
-    let done = match image_salvage_export(images, parsed.txg, key, parsed.mode, parsed.out)
-        Ok(d) => d
-        Err(why) => return failed(@why)
+        None =>
+            eprint("goliath2: salvage export takes {EXPORT_ARGS} (try --help)\n")
+            return EXIT_USAGE
+    var homes: Vec<HomeKey> = vec_new<HomeKey>()
+    for i in 0..parsed.homes.len()
+        let home: HomeArg = parsed.homes[i]
+        match dataset_key_load(home.key_file)
+            Ok(k) => homes.push(HomeKey { name: home.name, key: k })
+            Err(why) =>
+                eprint("goliath2: home {home.name}: {why.message().as_view()}\n")
+                return EXIT_USAGE
+    let ask: SalvageRequest = SalvageRequest {
+        txg: parsed.txg,
+        key: key,
+        homes: span_from_vec<HomeKey>(@homes),
+        mode: parsed.mode,
+        out: parsed.out,
+    }
+    match image_salvage_export(span_from_vec<StrView>(@parsed.images), @ask)
+        Ok(done) => report_salvaged(@done)
+        Err(why) => failed(@why)
+
+# Say what an export copied and each thing it left out.
+fn report_salvaged(done: @Salvaged) -> i32
     print("exported {done.files} files, {done.dirs} directories, {done.links} links, ")
     print("{done.bytes} bytes\n")
     if done.relocated > 0
         print("found {done.relocated} blocks by hash\n")
+    for i in 0..done.locked.len()
+        print("locked: {done.locked[i].as_view()}, not exported\n")
     for i in 0..done.damaged.len()
         print("damaged: {done.damaged[i].as_view()}\n")
-    if done.damaged.len() > 0
-        return EXIT_FINDINGS
-    EXIT_CLEAN
+    for i in 0..done.logs.len()
+        let held: StrView = match done.logs[i].tail
+            LogRemains.Changes => "holds synced changes past it, not exported"
+            LogRemains.Damaged => "is damaged past it"
+            LogRemains.Nothing => unreachable("a log with nothing past the commit is not named")
+        print("log: {done.logs[i].path.as_view()}: exported at its last commit; ")
+        print("its intent log {held}\n")
+    if done.is_partial() then EXIT_FINDINGS else EXIT_CLEAN
 
 fn cmd_salvage(args: Span<StrView>, key: Option<@MachineKey>) -> i32
     if args.len < 1
