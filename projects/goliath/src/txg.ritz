@@ -54,22 +54,25 @@ import ritzlib.strview { StrView, strview_from_bytes }
 import cryptosec.hash { HashId }
 import goliath.format { FormatError, NODE_SIZE }
 import goliath.label { FEATURE_DATASETS, FEATURE_SNAPSHOTS }
-import goliath.ref { Edge, Laddr, Place }
+import goliath.ref { Edge, Laddr, Place, edge_decode }
 import goliath.chunk { ChunkUse }
 import goliath.chunk_bitmap { SpaceError }
 import goliath.chunk_table { TableError }
-import goliath.node { TreeKind }
+import goliath.node { NodeView, TreeKind }
+import goliath.tree_body { LeafEntry, decode_leaf_body }
 import goliath.tree {
-    Tree, TreeLeaf, NodeId, Item, NodeStore, StoreError, TreeError, PlaceError, NODE_BLOCKS,
+    Tree, TreeLeaf, NodeId, Item, KeySpan, NodeStore, StoreError, TreeError, PlaceError,
+    NODE_BLOCKS,
     tree_new, tree_open, tree_reload, tree_unread, tree_get, tree_insert, tree_remove, tree_seek,
-    tree_leaf, tree_touch, tree_write_node, gang_header_any, gang_header_write, place_read
+    tree_leaf, tree_span, tree_touch, tree_write_node, gang_header_any, gang_header_write,
+    place_read, read_verified, same_edge
 }
-import goliath.tree_block { SealedEdges, VerifiedNode, node_verify_sealed }
-import goliath.record { record_blocks }
+import goliath.tree_block { SealedEdges, VerifiedNode, names_extent, node_verify_sealed }
+import goliath.record { extent_key_of, record_blocks }
 import goliath.dataset_item {
     DatasetKind, NameItem, TreeItem, SYSTEM_DATASET, is_item_of, is_name_under, is_public_key,
-    name_item_decode, name_item_encode, name_item_key, public_item_key, public_item_own_key,
-    tree_item_id, tree_item_key
+    name_item_decode, name_item_encode, name_item_hash, name_item_key, public_item_key,
+    public_item_own_key, tree_item_id, tree_item_key
 }
 import goliath.deadlist {
     DeadlistError, Snapshot, deadlist_append, deadlist_cut, deadlist_tail, newest_living,
@@ -302,6 +305,25 @@ pub fn place_runs<S: NodeStore>(
         Err(why) => return Err(txg_place_error(at, why))
     gang_runs(@&out, at.base(), @h)
     Ok(out)
+
+# The key of the Extent item of the opened leaf `node` that names `record`.
+fn extent_key_naming(node: @VerifiedNode, record: @Edge) -> Option<[17]u8>
+    let view: NodeView = match node.view(TreeKind.Dataset)
+        Ok(v) => v
+        Err(_) => return None
+    let count: i64 = view.header.count as i64
+    let items: Vec<LeafEntry> = match decode_leaf_body(view.body, view.places, count)
+        Ok(found) => found
+        Err(_) => return None
+    for i in 0..items.len()
+        if not names_extent(items[i].key, items[i].value)
+            continue
+        match edge_decode(items[i].value)
+            Ok(named) =>
+                if same_edge(@named, record)
+                    return Some(extent_key_of(items[i].key))
+            Err(_) => pass
+    None
 
 # The TxgError of a gang header that could not be read or written at `at`.
 pub fn txg_place_error(at: Laddr, why: PlaceError) -> TxgError
@@ -904,6 +926,35 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
             Ok(leaf) => Ok(leaf)
             Err(e) => Err(TxgError.Tree(e))
 
+    # The node of dataset `id` that `edge` names, made again from memory
+    # (Tree.rebuilt); None when it is not loaded.
+    pub fn rebuilt(self: @Groups<D, A>, id: u64, edge: @Edge) -> Option<VerifiedNode>
+        let i: i64 = self.index_of(id)?
+        if self.sets[i].locked then None else self.sets[i].tree.rebuilt(edge)
+
+    # The keys the node `edge` names covers in the selected dataset's open
+    # tree (tree_span); None when that tree does not hold it, or is locked.
+    pub fn node_span(self: @&Groups<D, A>, edge: @Edge) -> Option<KeySpan>
+        if self.check_usable().is_err()
+            return None
+        let span: Option<KeySpan> = tree_span(@&self.sets[self.at].tree, @&self.dev, edge)
+        self.trim()
+        span
+
+    # The key of the Extent item that names `record` in the sealed leaf
+    # `leaf` of the selected dataset, opened with the dataset's key; None
+    # without the key, or when no copy of the leaf opens or it has no such
+    # item.
+    pub fn extent_key_in(self: @&Groups<D, A>, leaf: @Edge, record: @Edge) -> Option<[17]u8>
+        if self.check_usable().is_err()
+            return None
+        let keys: Option<@Sealer> = self.sets[self.at].tree.sealer()
+        for c in 0..self.dev.node_copies(leaf.hint.at)
+            match read_verified(@&self.dev, c, leaf, TreeKind.Dataset, keys)
+                Ok(node) => return extent_key_naming(@node, record)
+                Err(_) => pass
+        None
+
     # Have the open group write the leaf that covers `key`, and the nodes
     # above it, again: sealed under the key loaded now. The first key of the
     # leaf after it; None after the last.
@@ -960,6 +1011,27 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         if item.id == SYSTEM_DATASET or is_view_id(item.id)
             return Err(TxgError.Item(FormatError.Reserved))
         Ok(Some(item.id))
+
+    # The name dataset `id` has under dataset `parent`; None when it has
+    # none.
+    pub fn name_of(self: @&Groups<D, A>, parent: u64, id: u64) -> Result<Option<String>, TxgError>
+        var hash: u64 = 0
+        loop
+            let from: [25]u8 = name_item_key(parent, hash)
+            let item: Item = match self.seek_in(0, @from)?
+                Some(it) => it
+                None => return Ok(None)
+            hash = match name_item_hash(parent, item.key[0..item.key.len()])
+                Some(h) => h
+                None => return Ok(None)
+            match name_item_decode(item.value[0..item.value.len()])
+                Ok(found) =>
+                    if found.id == id
+                        return Ok(Some(string_from(found.name.as_strview())))
+                Err(why) => return Err(TxgError.Item(why))
+            hash = match checked_add<u64>(hash, 1)
+                Some(next) => next
+                None => return Ok(None)
 
     # Make an empty dataset of `kind` named `name` under `parent`, selected
     # and in the open group: it has no key yet, and no commit takes it until

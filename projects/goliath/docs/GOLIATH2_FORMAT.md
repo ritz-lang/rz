@@ -700,10 +700,14 @@ once (`Damaged`), and one that does not decode (`DamageRecord`).
 each copy it reads every node, file record, gang, table, intent log block
 and bitmap page the held states reach, each against what names it, and
 reports what `pool_check` would. A copy that does not verify is rewritten
-in place, by the next commit, from a copy that does; a record no copy of
-which verifies is recorded as damage while its file still holds it (one
-only an older state holds, replaced or unlinked since, is no file's
-damage, and the pass goes on); a bitmap page that does not load is
+in place, by the next commit, from a copy that does; a tree node no copy
+of which verifies is made again from the mounted tree when it is in memory
+there, and written only when the result verifies against the Ref that names
+it, else it is counted lost, and one the newest state holds is reported by
+the inodes whose items it held (`src/lost.ritz`); a record no copy of which
+verifies is recorded as damage while its file still holds it (one only an
+older state holds, replaced or unlinked since, is no file's damage, and the
+pass goes on; one only a snapshot holds is counted lost); a bitmap page that does not load is
 written again, every page of its chunk into its other slot; and a bitmap
 that lacks a block the held states reach is given it. A bitmap holding a
 block nothing reaches is reported and left. After each step the cursor
@@ -726,7 +730,7 @@ again. The value is little-endian, 115 bytes and the key:
 | 33 | 8 | blocks visited |
 | 41 | 8 | bytes visited |
 | 49 | 16 | copies repaired, on device 0 and device 1 |
-| 65 | 8 | nodes and log blocks no copy of which verifies |
+| 65 | 8 | nodes and log blocks no copy of which verifies and memory does not hold, and such records of locked datasets and of snapshots |
 | 73 | 8 | records recorded as damage |
 | 81 | 8 | chunk bitmaps rewritten or given blocks |
 | 89 | 8 | restarts: copies whose walk began again |
@@ -881,8 +885,11 @@ they reach the file records. A walk goes over the root tree and its log,
 then each dataset's tree and log in id order, its snapshots' trees after
 them (section 6.2). It verifies every block of a
 locked dataset and can mend a copy from another. What it cannot do is name
-the file a lost record is of, so scrub counts such a record lost and the
-first read of it, with the key, notes the damage.
+the file a lost record or node is of: that is in the leaf's sealed part.
+While the dataset's key is loaded, scrub opens the leaf with it and notes a
+lost record as damage of its file in that step. While it is not, scrub
+counts the record lost and reports the dataset alone, and the first read of
+it, with the key, notes the damage.
 
 **What the disk may not say.** On a pool without the machine key the root
 tree is plain, so these items are whatever the last writer of the disk left

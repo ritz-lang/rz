@@ -269,7 +269,7 @@ STUBS = {
     "arch/x86_64/tsc.ritz": TSC_STUB,
     "drivers/rtc.ritz": RTC_STUB,
 }
-REAL = ["boot_options.ritz", "arch/x86_64/cpu_map.ritz", "fs/scrub_pace.ritz", "fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/persist.ritz", "fs/homes.ritz", "fs/home_keys.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/g2.ritz", "fs/pool_glue.ritz", "fs/root_pool.ritz", "fs/root_seed.ritz", "fs/root_disk.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/crypt_volume.ritz", "fs/space.ritz", "fs/ram_cap.ritz", "syscall/errno.ritz"]
+REAL = ["boot_options.ritz", "arch/x86_64/cpu_map.ritz", "fs/scrub_pace.ritz", "fs/lost_files.ritz", "fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/persist.ritz", "fs/homes.ritz", "fs/home_keys.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/g2.ritz", "fs/pool_glue.ritz", "fs/root_pool.ritz", "fs/root_seed.ritz", "fs/root_disk.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/crypt_volume.ritz", "fs/space.ritz", "fs/ram_cap.ritz", "syscall/errno.ritz"]
 
 
 # Each scenario is a module whose `run_<name>` is the scenario's program; `t`

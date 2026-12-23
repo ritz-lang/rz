@@ -21,9 +21,11 @@
 #     every change so far survives a crash.
 #   * the scrub (Persist.scrub_later) is stepped by the same tick as the
 #     commit, at the pace of fs/scrub_pace.ritz: it reads every copy the
-#     pool holds and rewrites the bad ones from good ones. A file record no
-#     copy of which is good is damage: a read of it is EIO, and its path is
-#     logged and listed (damage_text) until the record is written again.
+#     pool holds and rewrites the bad ones from good ones, or a tree node
+#     from memory. A file record no copy of which is good is damage: a read
+#     of it is EIO, and its path is logged and listed (damage_text) until
+#     the record is written again. The files a lost tree node held are
+#     logged and listed too (fs/lost_files.ritz).
 #   * a commit that fails leaves the volume unusable until it is opened
 #     again from the device: the next caller reopens it at its last
 #     committed state with its log replayed (on the Persist's `deep`
@@ -61,12 +63,14 @@ import goliath.error { ErrorCode }
 import goliath.names { NameError }
 import goliath.volume {
     Carried, VolumeError, VolumeStat, VolumeEntry, VolumeLink, FileHandle, DirHandle, EntriesPage,
-    DamagedPath, MODE_DIR
+    DamagedPath, LostNames, NameLimits, MODE_DIR
 }
 import goliath.record_cache { RECORD_CACHE_BYTES }
 import goliath.dataset_item { SYSTEM_DATASET }
 import goliath.dataset_key { DatasetKey }
 import goliath.scrub { ScrubError, ScrubTotals }
+import goliath.lost { Lost, LostPart }
+import fs.lost_files { lost_line, lost_part_name }
 import fs.homes { home_graft, home_of_path }
 import fs.home_keys { home_name_of }
 import fs.route { HOME_DIR }
@@ -262,6 +266,9 @@ pub struct Persist
 # small write.
 const RESEAL_STEP_RECORDS: i64 = 4
 
+# How far one lost block's files are looked for; the rest are given by inode.
+const LOST_NAME_LIMITS: NameLimits = NameLimits { names: 64, entries: 65536 }
+
 # A home being unlocked, and how that went.
 struct HomeUnlock
     home: StrView
@@ -417,6 +424,7 @@ fn reopen(p: @&Persist)
         match opened.v.adopt(@carried, p.salt)
             Ok(_) =>
                 p.vol.v.wipe()
+                opened.lost = p.vol.lost.take()
                 # Stored through a borrow, so the volume it replaces is
                 # dropped: a store through `vol` drops nothing.
                 let live: @&KernelVolume = @&*p.vol
@@ -438,8 +446,8 @@ fn unlock(p: @&Persist)
 
 # A scrub step's body: SCRUB_STEP_BLOCKS blocks visited and the bad copies
 # among them queued for repair, the commit owed; the damage it noted is
-# logged, and a pass that ends is reported. The caller holds the gate and
-# has checked the volume.
+# logged, what else it found lost is logged and listed, and a pass that ends
+# is reported. The caller holds the gate and has checked the volume.
 fn scrub_body(p: @&Persist)
     let clock: fn() -> u64 = p.clock
     let began: u64 = clock()
@@ -447,7 +455,8 @@ fn scrub_body(p: @&Persist)
         Ok(step) =>
             p.pending = true
             for d in step.damaged
-                p.log_damage(SYSTEM_DATASET, d.ino, d.offset)
+                p.log_damage(d.dataset, d.record.ino, d.record.offset)
+            p.list_lost(@step.lost)
             if step.done
                 p.scrub_ended(@step.totals)
             let ended: u64 = clock()
@@ -577,6 +586,47 @@ impl Persist
         format_into(@&line, "{report.repaired} repaired, {report.damaged} damaged, ")
         format_into(@&line, "{report.lost} lost\n")
         self.log_line(line.as_view())
+        self.vol.lost.pass_ended(self.scrub_report.passes)
+
+    # Log and list each of `found` that no step of this mount's scrub found
+    # before.
+    fn list_lost(self: @&Persist, found: @Vec<Lost>)
+        let pass: u64 = self.scrub_report.passes + 1
+        for i in 0..found.len()
+            if self.vol.lost.seen(@found[i], pass)
+                continue
+            let names: Vec<String> = self.lost_names(@found[i])
+            for k in 0..names.len()
+                let line: String = lost_line(names[k].as_view())
+                self.log_line(line.as_view())
+            self.vol.lost.add(found[i], pass, names)
+
+    # What `lost` held, by path for files of the system dataset, as far as
+    # its directories still read; for the rest, and for a home, by inode.
+    fn lost_names(self: @Persist, lost: @Lost) -> Vec<String>
+        let vol: *KernelVolume = self.vol
+        var names: Vec<String> = vec_new<String>()
+        if lost.dataset != SYSTEM_DATASET
+            var home: String = string_from(HOME_DIR)
+            home.push('/')
+            match vol.v.name_of(lost.dataset)
+                Some(name) => home.push_str(name.as_view())
+                None => format_into(@&home, "(dataset {lost.dataset})")
+            names.push(lost_part_name(@lost.part, home.as_view()))
+            return names
+        match lost.part
+            LostPart.Files(range) =>
+                if vol.v.select(SYSTEM_DATASET).is_ok()
+                    let found: LostNames = vol.v.names_among(@range, LOST_NAME_LIMITS)
+                    for i in 0..found.paths.len()
+                        let path: Option<String> = Some(found.paths[i].clone())
+                        names.push(damaged_name(@path, range.first))
+                    if found.all and names.len() > 0
+                        return names
+            LostPart.Own => pass
+            LostPart.Sealed => pass
+        names.push(lost_part_name(@lost.part, ""))
+        names
 
     fn log_line(self: @Persist, line: StrView)
         let log: fn(StrView) = self.log
@@ -622,7 +672,8 @@ impl Persist
         volume_errno(why)
 
     # Every damaged range noted in the system dataset and in each open home,
-    # a line each (push_damage_line). A locked home's are not readable.
+    # then the files the scrub found other blocks of lost, a line each
+    # (push_damage_line). What a locked home has noted is not readable.
     pub fn damage_text(self: @&Persist) -> Result<String, Errno>
         self.gate.enter()?
         defer self.gate.leave()
@@ -634,6 +685,7 @@ impl Persist
         for i in 0..homes.len()
             checked<Option<u64>>(vol.v.open_dataset(homes[i].as_view()))?
             push_damage(@&out, @&*vol)?
+        vol.lost.push_lines(@&out)
         Ok(out)
 
     # The file clock's reading: a change's time.

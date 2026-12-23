@@ -2646,6 +2646,116 @@ fn test_scrub_lists_a_lost_record_nothing_read() -> i32
     assert damage_is(@&p, "0 /lost\n")
     0
 
+# A node with no good copy on the disk is still in the mounted tree: the
+# scrub writes it back, so the next boot opens the pool with every file.
+[[test]]
+fn test_scrub_rewrites_a_node_no_copy_of_which_is_good_from_memory() -> i32
+    var rig: Rig = dup_rig()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = scrubbed(r)
+    assert put_record(@&p, "/lost", 1).is_ok()
+    assert put_record(@&p, "/kept", 2).is_ok()
+    assert p.save().is_ok()
+    flip_copy(r, "/lost", false, 0)
+    flip_copy(r, "/lost", false, 1)
+    scrub_to_the_end(@&p)
+    assert p.scrub_report.repaired == 2, "both copies"
+    assert p.scrub_report.lost == 0 and p.scrub_report.damaged == 0
+    assert damage_is(@&p, "")
+    var cut: Rig = rig_cut(r)
+    let c: *Rig = rig_boot(@cut)
+    var q: Persist = scrubbed(c)
+    assert not q.is_read_only(), "the pool opens read-write"
+    assert record_reads(@&q, "/lost", 1)
+    assert record_reads(@&q, "/kept", 2)
+    0
+
+const MANY_FILES: i64 = 240
+const LOST_FILE: i64 = 120
+
+fn many_name(k: i64) -> String
+    if k == LOST_FILE
+        return string_from("/lost")
+    var path: String = String.new()
+    format_into(@&path, "/f{k}")
+    path
+
+# Flip every copy of the inode's node of `path`, found with one lookup: on a
+# tree not in memory another would read a good copy and mend the bad one.
+# The byte flipped in the last copy.
+[[test_helper]]
+fn flip_node(r: *Rig, path: StrView) -> i64
+    let vol: @&KernelVolume = @&*r.vol.as_ptr()
+    var flipped: i64 = 0
+    var at: i64 = 0
+    match volume_locate<CombinedWrites<KernelDisk>>(@&vol.v, path)
+        Ok(found) =>
+            for i in 0..found.len()
+                if found[i].record.is_none()
+                    at = found[i].byte + 40
+                    r.disk.data[at] = r.disk.data[at] ^ 0xFF
+                    flipped += 1
+        Err(_) =>
+            assert false, "the file is found"
+    assert flipped == 2, "both copies"
+    at
+
+# A pool of MANY_FILES files, /lost in the middle, that keeps no tree node
+# but the root in memory.
+[[test_helper]]
+fn many_cold(r: *Rig) -> Persist
+    var p: Persist = scrubbed(r)
+    for k in 0..MANY_FILES
+        assert put_record(@&p, many_name(k).as_view(), k).is_ok()
+    assert p.save().is_ok()
+    p.set_node_budget(1)
+    p
+
+# With no copy in memory either the files the node held are logged and
+# listed by path, from the directory that still reads, and no other file.
+[[test]]
+fn test_scrub_names_the_files_of_a_node_nothing_holds() -> i32
+    var rig: Rig = dup_rig()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = many_cold(r)
+    flip_node(r, "/lost")
+    scrub_to_the_end(@&p)
+    assert p.scrub_report.lost == 2, "each copy of the node"
+    assert p.scrub_report.repaired == 0
+    let line: StrView = "kfs: damaged: /lost: no copy of a block it needs is good\n"
+    assert g_log.view().contains(line), "logged by path"
+    match p.damage_text()
+        Ok(text) =>
+            assert text.as_view().contains("0 /lost\n"), "listed by path"
+            assert not text.as_view().contains("0 /f0\n"), "a file of another node is whole"
+        Err(_) =>
+            assert false, "the damage lists"
+    assert errno_is(live_text(@&p, "/lost"), Errno.Io)
+    assert record_reads(@&p, "/f0", 0)
+    0
+
+# A second pass that finds the node still lost logs nothing new and lists
+# it once; one that finds it whole drops it.
+[[test]]
+fn test_scrub_lists_a_lost_node_until_a_pass_finds_it_whole() -> i32
+    var rig: Rig = dup_rig()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = many_cold(r)
+    let lost_byte: i64 = flip_node(r, "/lost")
+    scrub_to_the_end(@&p)
+    let listed: String = p.damage_text().unwrap()
+    assert listed.as_view().contains("0 /lost\n"), "listed"
+    g_log.len = 0
+    scrub_to_the_end(@&p)
+    assert not g_log.view().contains("damaged: "), "logged once"
+    assert damage_is(@&p, listed.as_view()), "listed once"
+    r.disk.data[lost_byte] = r.disk.data[lost_byte] ^ 0xFF
+    scrub_to_the_end(@&p)
+    assert p.scrub_report.lost == 0
+    assert damage_is(@&p, "")
+    assert record_reads(@&p, "/lost", LOST_FILE)
+    0
+
 fn damage_is(p: @&Persist, want: StrView) -> bool
     match p.damage_text()
         Ok(text) => text.as_view().eq(want)
