@@ -132,7 +132,7 @@ TOOLS_RATCHETS = tools/test_ritz1_*.py tools/test_ritz0_*.py \
 	tools/test_grammar_*.py tools/test_enum_ast_nodes.py tools/test_corpus_parses.py \
 	tools/test_known_failures.py tools/test_ci_local.py tools/test_standard_callers.py \
 	tools/test_standard_pins/*.py tools/test_tools_no_package_builds.py \
-	tools/test_undefined_names.py
+	tools/test_undefined_names.py tools/test_indium_unit_suite.py
 TOOLS_RATCHETS_OUT = tools/test_ritz1_incremental_deps.py
 # tools/test_tools_no_package_builds.py joins them: it reads
 # tools/ sources to keep a package build out of the unit suite, and running it
@@ -141,6 +141,8 @@ TOOLS_RATCHETS_OUT = tools/test_ritz1_incremental_deps.py
 # tools/test_undefined_names.py is ruff's F821 over every
 # projects/*/tools/*.py: a harness tool calling a name another car removed
 # died on a NameError eight minutes into a Prism boot (train 6).  <1 s.
+# tools/test_indium_unit_suite.py runs projects/indium/test/*.py's unit tests:
+# `./rz test indium` runs only the .ritz suites.  ~5 s on one worker.
 #
 # tools/test_standard_pins/: the down-only C-shape pins over
 # ritzlib sources (test_cshape_*.py) ran in tools-unit alone, so a car

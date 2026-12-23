@@ -27,9 +27,9 @@ SHELL_STORAGE ?= $(BUILD_DIR)/shell-storage.qcow2
 # `make clean` or the explicit `make prism-reset-home` wipes it, same as
 # SHELL_STORAGE's existing guarantee.
 PRISM_STORAGE ?= $(BUILD_DIR)/prism-home.qcow2
-# The size every storage disk is created at (sparse: qcow2 allocates as the
-# guest writes). An existing disk keeps its size; README.md, "Sizes",
-# grows one.
+# The size a storage disk is created at, unless it has its own below (sparse:
+# qcow2 allocates as the guest writes). An existing disk keeps its size;
+# README.md, "Sizes", grows one.
 STORAGE_SIZE ?= 512M
 # `make indium-desktop`'s storage disk: one Goliath pool holding /home and
 # /var, as PRISM_STORAGE does, big enough to clone and build on. Its own

@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """The resize boot's greeter check: tools/vgpu_resize.py --greeter takes a
 screendump for the greeter only when its splash covers the whole new frame,
-not when the greeter is left at the old size in the frame's top-left."""
+not when the greeter is left at the old size in the frame's top-left.
+
+Integration: the splash is drawn in the face angelo's mono-face tool prints,
+which prism_session.py builds."""
 
 import sys
 from pathlib import Path
@@ -37,13 +40,13 @@ def splash(width: int, height: int) -> bytearray:
     return rgb
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_greeter_at_the_whole_frame_is_the_greeter():
     width, height = NEW
     assert vgpu_resize.shows_greeter((width, height, bytes(splash(width, height))))
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_the_greeter_left_at_the_old_size_is_not():
     width, height = NEW
     old_w, old_h = OLD

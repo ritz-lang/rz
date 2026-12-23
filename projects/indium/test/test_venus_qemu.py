@@ -222,8 +222,10 @@ cat "$WORK/esp/harland/cmdline" "$VULKAN_ESP/harland/cmdline"
 def test_boot_script_refuses_a_venus_stage_without_the_venus_qemu(tmp_path):
     """A Venus stage is a setup error, before any build or boot, when there
     is no QEMU that honours the guest's PAT. /dev/null stands in for the
-    render node, which setup only checks for read and write."""
-    env = _env(tmp_path, ACCEL="tcg", PRISM_STAGES="vulkan",
+    render node, which setup only checks for read and write, and a stand-in
+    for the system QEMU, which it only looks up."""
+    system = _fake(tmp_path / "system" / "qemu-system-x86_64").parent
+    env = _env(tmp_path, PATH=f"{system}:{os.environ['PATH']}", ACCEL="tcg", PRISM_STAGES="vulkan",
                VENUS_RENDER_NODE="/dev/null", VENUS_VK_DRIVER="*")
     r = subprocess.run([BASH, str(BOOT_SCRIPT)], capture_output=True, text=True, env=env, timeout=60)
     assert r.returncode == 3, (r.returncode, r.stdout, r.stderr)

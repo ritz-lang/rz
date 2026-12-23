@@ -8,9 +8,10 @@ The fast pins read the Makefile's dry run, so they need no build and no guest:
     the host's sound server, the virtio keyboard and tablet, slirp networking,
     and DESKTOP_STORAGE as its one storage disk;
   * that disk is created as a 20G qcow2 (sparse: qemu-img allocates nothing
-    up front), and every other storage disk at STORAGE_SIZE, 512M;
-  * every VM size is a `?=` variable: PRISM_RAM, SHELL_RAM, STORAGE_SIZE and
-    the desktop's own are taken from the environment.
+    up front), `make shell`'s at SHELL_STORAGE_SIZE, 2G, and every other
+    storage disk at STORAGE_SIZE, 512M;
+  * every VM size is a `?=` variable: PRISM_RAM, SHELL_RAM, STORAGE_SIZE,
+    SHELL_STORAGE_SIZE and the desktop's own are taken from the environment.
 
 The integration test boots tools/test_desktop_storage_boot.sh (CI runs it
 too): a guest on a blank 20G disk claims it, and df on /home and /var reports
@@ -39,8 +40,8 @@ BOOT_TEST = INDIUM / "tools" / "test_desktop_storage_boot.sh"
 # The make variables a caller's environment may set that would change what
 # the dry run prints.
 SCRUBBED = ("COMPILER", "MAKEFLAGS", "MAKELEVEL", "MFLAGS", "GPU", "AUDIO",
-            "PRISM_RAM", "SHELL_RAM", "STORAGE_SIZE", "DESKTOP_RAM",
-            "DESKTOP_STORAGE", "DESKTOP_STORAGE_SIZE", "QEMU_DISPLAY",
+            "PRISM_RAM", "SHELL_RAM", "STORAGE_SIZE", "SHELL_STORAGE_SIZE",
+            "DESKTOP_RAM", "DESKTOP_STORAGE", "DESKTOP_STORAGE_SIZE", "QEMU_DISPLAY",
             "PRISM_STORAGE", "SHELL_STORAGE", "NETDEV")
 
 
@@ -153,6 +154,13 @@ def test_desktop_dry_run_warns_of_nothing(tmp_path):
 
 
 @pytest.mark.unit
+def test_shell_disk_is_created_at_2g(tmp_path):
+    disk = tmp_path / "shell.qcow2"
+    out = _make_n(str(disk), f"SHELL_STORAGE={disk}")
+    assert f'qemu-img create -f qcow2 "{disk}" 2G' in out
+
+
+@pytest.mark.unit
 def test_other_storage_disks_stay_512m(tmp_path):
     disk = tmp_path / "prism.qcow2"
     out = _make_n(str(disk), f"PRISM_STORAGE={disk}")
@@ -183,7 +191,8 @@ def test_uefi_runs_take_shell_ram(target):
 @pytest.mark.unit
 def test_sizes_come_from_the_environment(tmp_path):
     env = _env(PRISM_RAM="3G", SHELL_RAM="5G", STORAGE_SIZE="1G",
-               DESKTOP_RAM="8G", DESKTOP_STORAGE_SIZE="40G")
+               SHELL_STORAGE_SIZE="6G", DESKTOP_RAM="8G",
+               DESKTOP_STORAGE_SIZE="40G")
     prism = _qemu_argv(_make_n("prism", "AUDIO=none", env=env))
     assert _after(prism, "-m") == ["3G"]
     shell = subprocess.run(
@@ -192,10 +201,10 @@ def test_sizes_come_from_the_environment(tmp_path):
         timeout=60).stdout.splitlines()
     assert _after(shell, "-m") == ["5G"]
     assert _after(_desktop_argv(env=env), "-m") == ["8G"]
-    disk = tmp_path / "s.qcow2"
-    assert f'"{disk}" 1G' in _make_n(str(disk), f"SHELL_STORAGE={disk}", env=env)
-    desk = tmp_path / "d.qcow2"
-    assert f'"{desk}" 40G' in _make_n(str(desk), f"DESKTOP_STORAGE={desk}", env=env)
+    disk = tmp_path / "disk.qcow2"
+    for storage, size in (("PRISM_STORAGE", "1G"), ("SHELL_STORAGE", "6G"),
+                          ("DESKTOP_STORAGE", "40G")):
+        assert f'"{disk}" {size}' in _make_n(str(disk), f"{storage}={disk}", env=env)
 
 
 @pytest.mark.unit
