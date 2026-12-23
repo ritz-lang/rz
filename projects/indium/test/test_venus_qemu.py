@@ -180,7 +180,9 @@ def test_boot_script_runs_every_venus_machine_on_the_venus_qemu(tmp_path):
     VULKAN_ESP, and a boot with a serial transcript has `log-input`, by
     whose lines the splash keys are judged."""
     text = BOOT_SCRIPT.read_text()
-    venus = _block(text, "qemu_venus=()\n", "\ndone\n")
+    drive = _block(text, "ESP_DRIVE=", "\n")
+    venus = (_function(text, "on_volume") + "\n"
+             + _block(text, 'on_volume "$VULKAN_ESP"', 'qemu_venus=("${ON_VOLUME[@]}")\n'))
     boot = _function(text, "boot")
     qemu = _fake(tmp_path / "venus" / "venus-qemu")
     _fake(tmp_path / "system" / "qemu-system-x86_64")
@@ -191,9 +193,11 @@ ACCEL_ARGS=(-accel kvm -cpu host) VENUS_ACCEL_ARGS=(-accel {HONOURED} -cpu host)
 WORK={tmp_path}/work VULKAN_ESP={tmp_path}/vulkan-esp TIMEOUT=1 VULKAN_SWEEP_S=1
 VENUS_RENDER_NODE=/dev/dri/renderD129 PRISM_CMDLINE=x SCRIPT_DIR={tmp_path}
 mkdir -p "$WORK/esp/harland" "$VULKAN_ESP/harland"
+volume_words() {{ echo "$2" > "$1/harland/cmdline"; }}
+{drive}
 machine_head=("${{ACCEL_ARGS[@]}}" -smp 4)
 VENUS_VIDEO=(-device {VENUS_DEV})
-machine_tail=(-device "{HDA}" -drive "format=raw,file=fat:rw:$WORK/esp")
+machine_tail=(-device "{HDA}" -drive "$ESP_DRIVE")
 qemu_machine=("${{machine_head[@]}}" -device virtio-gpu-pci "${{machine_tail[@]}}")
 {venus}
 python3() {{ while [ "$1" != -- ]; do shift; done; shift; "$@"; }}
@@ -214,7 +218,7 @@ cat "$WORK/esp/harland/cmdline" "$VULKAN_ESP/harland/cmdline"
     assert sweep.startswith(f"venus-qemu -audio none -accel {HONOURED} -cpu host "), sweep
     assert sweep.count("-accel ") == 1 and sweep.count("-cpu ") == 1, sweep
     assert f"-device {HDA} " in sweep, sweep
-    assert f"-device {VENUS_DEV}" in sweep and "fat:rw:" + f"{tmp_path}/vulkan-esp" in sweep, sweep
+    assert f"-device {VENUS_DEV}" in sweep and f"file={tmp_path}/vulkan-esp.img," in sweep, sweep
 
 
 @pytest.mark.unit

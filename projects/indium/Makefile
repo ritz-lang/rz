@@ -42,18 +42,28 @@ DESKTOP_STORAGE_SIZE ?= 20G
 SHELL_STORAGE_SIZE ?= 2G
 DESKTOP_RAM ?= 4G
 
-# The Indium image (docs/DISTRIBUTION.md section 7): one initramfs that
+# The Indium image (docs/DISTRIBUTION.md section 7): one system tree that
 # `make shell` and `make prism` both boot. They differ only in the boot
 # command line (section 7.4), which picks /bin/init's mode, and in their
 # QEMU devices.
 INDIUM_TAR = $(BUILD_DIR)/indium-initramfs.tar
+# INDIUM_TAR's tree as the root pool, a read-only disk of its own the kernel
+# finds by the id the command line names (../harland/docs/ROOT_POOL.md), so
+# the system is read from the disk as it is used. BOOT_TAR is all the
+# initramfs then holds: the rescue shell PID 1 runs when no disk has the pool.
+SYSTEM_POOL = $(BUILD_DIR)/system.goliath
+BOOT_TAR = $(BUILD_DIR)/boot-initramfs.tar
+ROOT_POOL = python3 ./tools/root_pool.py
+# The host tool that packs a pool.
+GOLIATH2 = ../goliath/build/debug/goliath2
 # The shipped image (section 7.2, `indium`): INDIUM_TAR without the test
 # layer. `make release` and the EC2 disk pack it; every test boot keeps
 # INDIUM_TAR (`indium-test`).
 RELEASE_TAR = $(BUILD_DIR)/release-initramfs.tar
 # Each mode's boot volume: a directory of links to the one loader, kernel and
-# INDIUM_TAR with its own harland/cmdline, and <directory>.img, the FAT32 disk
-# image of it that QEMU boots.
+# BOOT_TAR with its own harland/cmdline; <directory>.img, the FAT32 disk image
+# of it that QEMU boots; and <directory>.goliath, a link to the root pool its
+# cmdline names.
 BOOT_VOLUMES = $(BUILD_DIR)/boot
 SHELL_BOOT = $(BOOT_VOLUMES)/shell
 PRISM_BOOT = $(BOOT_VOLUMES)/prism
@@ -61,6 +71,7 @@ PRISM_BOOT = $(BOOT_VOLUMES)/prism
 # session (projects/harland/docs/FULL_DISK_ENCRYPTION.md, "Unlock, and why it
 # comes before Prism").
 UNLOCK_BOOT = $(BOOT_VOLUMES)/unlock
+# The volume's own line also has root=<pool id>, which its rule adds.
 CMDLINE_shell ?= -- mode=shell
 # quiet is a kernel word (projects/harland/kernel/src/boot_options.ritz),
 # so it comes before the `--`: it keeps the loader's splash, PRISM_SPLASH on
@@ -87,19 +98,21 @@ CMDLINE_release ?= quiet -- mode=prism-v2
 # which the guest's `rz build` links with). The src layer is the whole
 # monorepo at /src/rz, with /share/ritzlib as hard links into it
 # (tools/src_layer.py, docs/DISTRIBUTION.md section 6): every fixture the
-# guest builds is read from there. /home is the image's mount point for the
-# storage disk's /home; /tmp is the kernel's (fs/route.ritz) and already in
-# every image.
+# guest builds is read from there. /home is the storage disk's and /tmp the
+# kernel's (fs/route.ritz), so the image has neither.
 REPO_ROOT = $(abspath $(HARLAND_DIR)/../..)
 SRC_LAYER_DIR = $(BUILD_DIR)/src
 SRC_LAYER_TAR = $(SRC_LAYER_DIR)/src.tar
-DEVBOX_HOME = $(BUILD_DIR)/devbox-home
-# Steven's config, packed at /home/harland/.steven: only when the developer
-# asks with STEVEN_PACK_ACCOUNT=1, the oauth account copied from
-# STEVEN_ACCOUNT_SRC. The token is never committed and never in an image a
-# gate, CI or anyone else builds by default. A boot without a storage disk
-# sees it; with one, the persistent /home hides it.
-# Steven's share directory, /usr/share/steven, is what every mode sees: the
+# Steven's config, a starter file of the default account's home ($(SSH_USER),
+# authd's DEFAULT_ACCOUNT): only when the developer asks with
+# STEVEN_PACK_ACCOUNT=1, the oauth account copied from STEVEN_ACCOUNT_SRC.
+# The token is never committed and never in an image a gate, CI or anyone
+# else builds by default. The storage disk holds /home, so the image carries
+# the file under /etc/skel/<account> and init copies it to
+# /home/<account>/.steven, unless that home has one, then drops its own copy
+# (src/home_seed.ritz). A home keeps the account it has: remove
+# ~/.steven/account.env in the guest to take a new token.
+# Steven's share directory, /share/steven, is what every mode sees: the
 # system prompt and the skills (projects/steven/tools/stage_share.py).
 STEVEN_SHARE = $(BUILD_DIR)/steven-share
 STEVEN_SHARE_STAMP = $(BUILD_DIR)/steven-share.stamp
@@ -118,7 +131,7 @@ DOOM_WAD = $(REPO_ROOT)/projects/doom/test/fixtures/e1m1.wad
 # The GPU cube's two shaders, where /bin/vkcube and `vulkan-samples cube`
 # read them (vulkan-samples run.ritz ROOTS): /share is in a session app's view.
 CUBE_SHADERS = $(REPO_ROOT)/projects/vulkan-samples/shaders/hello_triangle
-# Prism's splash and wallpaper, which the session reads from /usr/share/indium,
+# Prism's splash and wallpaper, which the session reads from /share/indium,
 # and imgview-sample.png, a picture for the image viewer to open.
 # The splash ships pre-decoded (prism session/art.ritz's .xrgb), written from
 # its PNG here, so the greeter's first frame has no PNG to decode.
@@ -144,14 +157,13 @@ DEVBOX_INITRAMFS = \
 	--file $(LINKER_PIE):/lib/linker_pie.ld \
 	--file $(KERNEL_S):/lib/isr_stubs.s \
 	--file $(DEVBOX_ISR_O):/lib/isr_stubs.linux.o \
-	--dir $(DEVBOX_HOME):/home \
-	--dir $(STEVEN_HOME):/home/$(SSH_USER)/.steven \
-	--dir $(STEVEN_SHARE):/usr/share/steven \
+	$(if $(filter 1,$(STEVEN_PACK_ACCOUNT)),--dir $(STEVEN_HOME):/etc/skel/$(SSH_USER)/.steven) \
+	--dir $(STEVEN_SHARE):/share/steven \
 	--file $(DOOM_WAD):/share/doom/e1m1.wad \
 	--dir $(CUBE_SHADERS):/share/vulkan-samples/shaders/hello_triangle \
-	--file $(SPLASH_XRGB):/usr/share/indium/indium.xrgb \
-	--file $(INDIUM_ASSETS)/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png \
-	--file $(INDIUM_ASSETS)/imgview-sample.png:/usr/share/indium/imgview-sample.png \
+	--file $(SPLASH_XRGB):/share/indium/indium.xrgb \
+	--file $(INDIUM_ASSETS)/indium-wallpaper.png:/share/indium/indium-wallpaper.png \
+	--file $(INDIUM_ASSETS)/imgview-sample.png:/share/indium/imgview-sample.png \
 	$(ALPINE_IMAGE_FILE) \
 	--layer $(SRC_LAYER_TAR)
 
@@ -163,7 +175,7 @@ DEVBOX_INITRAMFS = \
 # tools/test_linux_boot.sh packs too (`make print-alpine-file`).
 ALPINE_MINIROOTFS = $(BUILD_DIR)/alpine-minirootfs.tar.gz
 ALPINE_TREE = $(HARLAND_DIR)/tools/alpine_tree.py
-ALPINE_IMAGE_FILE = --file $(abspath $(ALPINE_MINIROOTFS)):/usr/share/linux/alpine-minirootfs.tar.gz
+ALPINE_IMAGE_FILE = --file $(abspath $(ALPINE_MINIROOTFS)):/share/linux/alpine-minirootfs.tar.gz
 
 # The compiler, picked once for everything this Makefile builds: ritz1 when
 # it is built, else ritz0, as tools/build_os.sh builds the image the gate
@@ -408,7 +420,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean release compiler kernel userspace initramfs-bin iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test fde-shell fde-boot-test print-fde-qemu debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline print-prism-video help
+.PHONY: all clean release compiler kernel userspace initramfs-bin goliath2 iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test fde-shell fde-boot-test print-fde-qemu debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline print-prism-video help
 
 all: iso
 
@@ -619,7 +631,6 @@ IMAGE_INPUTS = initramfs-bin $(wildcard services/*.toml) $(INDIUM_VERSION_FILE) 
 define PACK_IMAGE
 	@$(PHASE) "=== Staging the monorepo for /src/rz ==="
 	python3 tools/src_layer.py stage --root $(REPO_ROOT) --out $(SRC_LAYER_DIR)
-	@mkdir -p $(DEVBOX_HOME)
 	@$(PHASE) "=== Packing the Indium image: $@ ==="
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(INITRAMFS_BIN) \
 		$(1) $(DEVBOX_INITRAMFS) --output $@.new
@@ -728,12 +739,12 @@ release:
 		--compiler ritz1 --compiler-bin $(RITZ1_BIN) --toolchain-key "$$($(TOOLCHAIN_KEY))"
 
 # The flag file changes only when STEVEN_PACK_ACCOUNT does, so turning it on
-# or off restages /home/harland/.steven.
+# or off restages harland's starter files.
 $(STEVEN_PACK_FLAG): FORCE
 	@mkdir -p $(@D)
 	@echo "$(STEVEN_PACK_ACCOUNT)" | cmp -s - $@ || echo "$(STEVEN_PACK_ACCOUNT)" > $@
 
-# Stage /home/harland/.steven. With STEVEN_PACK_ACCOUNT=1 the account file is
+# Stage /etc/skel/harland/.steven. With STEVEN_PACK_ACCOUNT=1 the account file is
 # a prerequisite (a changed token restages) and a missing one fails, naming
 # the path, never the token; otherwise the image has no account and steven
 # asks for $$STEVEN_ACCOUNT at run time.
@@ -748,13 +759,29 @@ $(STEVEN_HOME_STAMP): $(STEVEN_PACK_FLAG) $(if $(filter 1,$(STEVEN_PACK_ACCOUNT)
 	fi
 	touch $@
 
-# Stage /usr/share/steven: steven's system prompt, its skills and one skill
+# Stage /share/steven: steven's system prompt, its skills and one skill
 # per page of the Ritz rule book.
 $(STEVEN_SHARE_STAMP): $(STEVEN_STAGE_SHARE) $(shell find $(STEVEN_SHARE_SRC) -type f) $(wildcard $(RITZ_SKILL)/*.md) $(REPO_ROOT)/.claude/rules/ritz.md $(REPO_ROOT)/.claude/rules/ritz-tests.md
 	python3 $(STEVEN_STAGE_SHARE) --out $(STEVEN_SHARE)
 	touch $@
 
-image: $(INDIUM_TAR)
+image: $(SYSTEM_POOL)
+
+# After the stage, which builds with the same compiler and object cache.
+goliath2: initramfs-bin
+	../../rz build goliath --compiler $(COMPILER)
+
+# The root pool: INDIUM_TAR's tree, packed again only when the tree or
+# goliath2 changed. root_pool.py decides that from their hashes, so the
+# recipe always runs, and a mode that finds the pool current replaces nothing.
+$(SYSTEM_POOL): $(INDIUM_TAR) goliath2 FORCE
+	@$(PHASE) "=== The root pool: $@ ==="
+	$(ROOT_POOL) pack --goliath2 $(GOLIATH2) $(INDIUM_TAR) $@
+
+# The initramfs beside the pool. root_pool.py refuses one of 32 MiB or more.
+$(BOOT_TAR): initramfs-bin FORCE
+	@mkdir -p $(@D)
+	$(ROOT_POOL) rescue --shell $(INITRAMFS_BIN)/rzsh.elf $@
 
 # The pinned minirootfs, checked against its sha256. Remade when the pin
 # moves; `make alpine-rootfs` names it.
@@ -770,20 +797,21 @@ print-alpine-file: $(ALPINE_MINIROOTFS)
 	@echo $(ALPINE_IMAGE_FILE)
 
 # A mode's boot volume (SHELL_BOOT, PRISM_BOOT, UNLOCK_BOOT): a directory
-# holding links to the loader, the kernel and the one image, and the mode's
-# command line, CMDLINE_<mode>, packed as $@.img for QEMU. An image, not
-# QEMU's own FAT view of the directory, which is FAT16 and holds 516 MB. The
-# rename leaves a running guest the disk it booted. Explicit targets, not a
+# holding links to the loader, the kernel and the boot initramfs, and the
+# mode's command line, CMDLINE_<mode> naming the root pool, packed as $@.img
+# for QEMU, with the pool beside it as $@.goliath. The rename leaves a
+# running guest the disk it booted. Explicit targets, not a
 # pattern under BOOT_VOLUMES, so a volume passed in at another path still builds.
 $(SHELL_BOOT): MODE = shell
 $(PRISM_BOOT): MODE = prism
 $(UNLOCK_BOOT): MODE = unlock
-$(SHELL_BOOT) $(PRISM_BOOT) $(UNLOCK_BOOT): kernel $(INDIUM_TAR) FORCE
+$(SHELL_BOOT) $(PRISM_BOOT) $(UNLOCK_BOOT): kernel $(SYSTEM_POOL) $(BOOT_TAR) FORCE
 	@mkdir -p $@/EFI/BOOT $@/harland
 	ln -sfr $(BOOTLOADER) $@/EFI/BOOT/BOOTX64.EFI
 	ln -sfr $(KERNEL_ELF) $@/harland/kernel.elf
-	ln -sfr $(INDIUM_TAR) $@/harland/initramfs.tar
-	printf '%s\n' '$(CMDLINE_$(MODE))' > $@/harland/cmdline
+	ln -sfr $(BOOT_TAR) $@/harland/initramfs.tar
+	ln -sfr $(SYSTEM_POOL) $@.goliath
+	$(ROOT_POOL) cmdline $@.goliath '$(CMDLINE_$(MODE))' > $@/harland/cmdline
 	printf '@echo -off\nFS0:\\EFI\\BOOT\\BOOTX64.EFI\n' > $@/startup.nsh
 	$(if $(filter prism,$(MODE)),ln -sfr $(BOOT_SPLASH_DIR)/splash-*.xrgb $@/harland/)
 	python3 $(HARLAND_DIR)/inventory/esp_image.py build $@.img.new --no-readme --label HARLAND --dir $@
@@ -839,12 +867,17 @@ $(FDE_TEST_STORAGE): tools/fde_image.py $(FDE_TEST_PASSPHRASE)
 # the scripted ping check boot the same machine. Words hold no spaces, so the
 # argv survives the shell's word splitting (print-shell-qemu prints one word
 # per line for a mapfile).
-# Harland uses the second VirtIO block device for Goliath. Attach the boot
-# disk first, so the shell only needs one other disk for persistent /var.
+# The boot volume's disks: the ESP, then the root pool. The kernel finds the
+# pool by its id, wherever it is, and takes the second of the disks that are
+# not it for storage, so the boot disk goes before the storage disk.
+# $(1): the boot volume.
+volume_disks = -drive file=$(1).img,format=raw,if=none,id=boot,readonly=on \
+	-device virtio-blk-pci,drive=boot,bootindex=1 \
+	-drive file=$(1).goliath,format=raw,if=none,id=root,readonly=on \
+	-device virtio-blk-pci,drive=root
 SHELL_QEMU = $(QEMU) $(QEMU_ACCEL) -smp 4 -m $(SHELL_RAM) $(QEMU_MACHINE) $(QEMU_IOMMU) \
 	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
-	-drive file=$(SHELL_BOOT).img,format=raw,if=none,id=boot,readonly=on \
-	-device virtio-blk-pci,drive=boot,bootindex=1 \
+	$(call volume_disks,$(SHELL_BOOT)) \
 	-drive file=$(SHELL_STORAGE),format=qcow2,if=none,id=storage \
 	-device virtio-blk-pci,drive=storage \
 	-device $(NET_DEV) \
@@ -893,17 +926,15 @@ rdb-smoke: shell-image
 # window to quit: without mon:stdio there is no Ctrl-A x. QEMU runs under KVM
 # where it starts under it, else TCG on QEMU_TCG_CPU (tools/prism_qemu.sh, by
 # harland's tools/accel.sh; ACCEL=kvm|tcg overrides the probe).
-# Harland uses the second VirtIO block device for Goliath, same as
-# SHELL_QEMU: the boot disk attaches first, so prism's persistent /home
-# (PRISM_STORAGE) only needs this one other disk.
+# The disks are SHELL_QEMU's, with PRISM_STORAGE as the storage disk that
+# keeps prism's /home and /var.
 PRISM_QEMU = $(QEMU) -smp 4 -m $(PRISM_RAM) $(QEMU_MACHINE) $(QEMU_IOMMU) \
 	$(PRISM_VIDEO) -device $(PRISM_KEYBOARD) -device $(PRISM_TABLET) \
 	-object memory-backend-file,id=panda-mb,size=64M,mem-path=$(PANDA_SHM),share=on \
 	-device ivshmem-plain,memdev=panda-mb \
 	-qmp unix:$(PANDA_QMP),server,nowait \
 	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
-	-drive file=$(PRISM_BOOT).img,format=raw,if=none,id=boot,readonly=on \
-	-device virtio-blk-pci,drive=boot,bootindex=1 \
+	$(call volume_disks,$(PRISM_BOOT)) \
 	-drive file=$(PRISM_STORAGE),format=qcow2,if=none,id=storage \
 	-device virtio-blk-pci,drive=storage \
 	-device $(PRISM_NET_DEV) \
@@ -962,8 +993,7 @@ FDE_QEMU = $(QEMU) $(QEMU_ACCEL) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
 	$(PRISM_VIDEO_vga) -device $(PRISM_KEYBOARD) \
 	-qmp unix:$(FDE_QMP),server=on,wait=off \
 	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
-	-drive file=$(FDE_BOOT).img,format=raw,if=none,id=boot,readonly=on \
-	-device virtio-blk-pci,drive=boot,bootindex=1 \
+	$(call volume_disks,$(FDE_BOOT)) \
 	-drive file=$(FDE_VOLUME),format=raw,if=none,id=storage \
 	-device virtio-blk-pci,drive=storage \
 	-device $(NET_DEV) \
@@ -1089,7 +1119,7 @@ help:
 	@echo "  userspace   - Build indium's own userspace programs"
 	@echo "  initramfs-bin - Build and stage every Harland [[bin]] (tools/indium_build.py)"
 	@echo "  iso         - Create bootable ISO with GRUB"
-	@echo "  image       - Build the one Indium initramfs every mode boots"
+	@echo "  image       - Build the one Indium image every mode boots, as its root pool (build/system.goliath)"
 	@echo "  alpine-rootfs - Fetch and check the pinned Alpine minirootfs every image carries for \`linux\`"
 	@echo "  shell-image - Build the image, the shell's boot volume (-- mode=shell) and its Goliath disk"
 	@echo "  prism-image - Build the image and Prism's boot volume (-- mode=prism)"

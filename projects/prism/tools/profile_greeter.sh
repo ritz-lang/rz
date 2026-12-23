@@ -70,7 +70,7 @@ mkdir -p "$OUT"
 python3 "$PROJECTS_DIR/indium/tools/prism_art.py" xrgb "$INDIUM_ASSETS/indium.png" "$WORK/indium.xrgb" \
     || { echo "FAIL: the splash art did not convert"; exit 1; }
 python3 "$HARLAND_TOOLS/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
+    --file "$WORK/indium.xrgb:/share/indium/indium.xrgb" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 
 # Boot once with `-- run=/bin/prof /test/greeter_frame $1` under the

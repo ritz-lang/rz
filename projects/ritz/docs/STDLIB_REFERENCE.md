@@ -6783,8 +6783,8 @@ the value, `BadField(field, text)` names the field a parse failed on, and
 
 IANA time zones: which offset from UTC was in effect at an instant, what the
 zone called it, and which instant a wall-clock reading names.
-`TimeZone.load` reads `/usr/share/zoneinfo/<name>` with the name confined to
-that directory (an absolute name, a `..` component or a symlink that leads
+`TimeZone.load` reads `/usr/share/zoneinfo/<name>` (`/share/zoneinfo/<name>`
+on Harland) with the name confined to that directory (an absolute name, a `..` component or a symlink that leads
 out is refused), `TimeZone.local` reads `$TZ` and then `/etc/localtime`, and
 `TimeZone.utc` is fixed at zero. TZif v1, v2 and v3 files are parsed with
 every count and index bounded by the file, so a hostile file is an `Err`;
@@ -6796,7 +6796,7 @@ past the last transition the v2/v3 footer's POSIX rules decide.
 `resolve_local` turns a wall reading back into an instant: `Unique`,
 `Ambiguous` with both instants (Python's `fold`), or `Nonexistent` for a time
 the clocks skipped. Harland's userland image ships the data at
-`/usr/share/zoneinfo` with `/etc/localtime`, so `load` and `local` work
+`/share/zoneinfo` with `/etc/localtime`, so `load` and `local` work
 there too; the confinement check uses a lexical gate and the opened file's
 stat rather than `/proc`, which Harland lacks.
 
@@ -6820,7 +6820,7 @@ fn main() -> i32
 |-------------------|-----------|-------------|
 | `TimeZone.utc()` | `fn() -> TimeZone` | Fixed at offset 0, abbreviation `UTC` |
 | `TimeZone.from_posix(text)` | `fn(text: StrView) -> Result<TimeZone, TzError>` | A POSIX TZ string, e.g. `EST5EDT,M3.2.0,M11.1.0` |
-| `TimeZone.load(name)` | `fn(name: StrView) -> Result<TimeZone, TzError>` | `/usr/share/zoneinfo/<name>`, confined |
+| `TimeZone.load(name)` | `fn(name: StrView) -> Result<TimeZone, TzError>` | `<name>` in the system's zoneinfo directory, confined |
 | `TimeZone.load_in(dir, name)` | `fn(dir: StrView, name: StrView) -> Result<TimeZone, TzError>` | The same under `dir` |
 | `TimeZone.load_file(path)` | `fn(path: StrView) -> Result<TimeZone, TzError>` | A trusted path such as `/etc/localtime` |
 | `TimeZone.from_tz(text)` | `fn(text: StrView) -> Result<TimeZone, TzError>` | A `$TZ` value: `:name`, path, POSIX string or zone name |

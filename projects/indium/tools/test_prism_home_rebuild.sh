@@ -2,7 +2,7 @@
 # Prove that rebuilding `make prism-image` never touches PRISM_STORAGE, the
 # qcow2 disk prism's persistent /home lives on. The guarantee
 # is the Makefile's: `$(PRISM_BOOT)` (prism-image's one prerequisite) lists
-# only `kernel $(INDIUM_TAR) FORCE`, never $(PRISM_STORAGE), and the
+# only `kernel $(SYSTEM_POOL) $(BOOT_TAR) FORCE`, never $(PRISM_STORAGE), and the
 # pattern rule that creates $(PRISM_STORAGE) has no prerequisites of its
 # own, so make only runs it when the file is missing. This script is the
 # automated form of that hand check: build the disk once, force a real

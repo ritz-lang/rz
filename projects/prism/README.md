@@ -48,7 +48,7 @@ projects/prism/build/debug/hello_gfx.elf
 it directly, and `mode=prism` falls back to it while the split pair is not in
 the image. It maps
 the GOP framebuffer (`src/backend/`), paints the Indium splash art and a
-one-field login from `/usr/share/indium` (the splash pre-decoded as
+one-field login from `/share/indium` (the splash pre-decoded as
 `indium.xrgb`, which the image build writes from its PNG; the wallpaper a
 PNG, decoded with `imaging`),
 then runs one interactive `/bin/rzsh` on a pseudo-terminal over the

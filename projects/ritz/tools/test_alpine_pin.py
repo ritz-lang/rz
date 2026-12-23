@@ -90,7 +90,7 @@ def test_check_image_passes_the_pinned_rootfs_at_lx_s_path(alpine, monkeypatch, 
 
 @pytest.mark.parametrize("members, why", [
     ({"bin/linux.elf": b"elf"}, "no Alpine minirootfs"),
-    ({"usr/share/linux/alpine-minirootfs.tar.gz": b"another release"}, "sha256"),
+    ({"share/linux/alpine-minirootfs.tar.gz": b"another release"}, "sha256"),
 ])
 def test_check_image_refuses_an_image_without_the_pinned_rootfs(alpine, monkeypatch, tmp_path, members, why):
     seed(alpine, monkeypatch, b"", b"pinned bytes")

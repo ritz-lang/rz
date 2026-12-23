@@ -214,8 +214,8 @@ def test_build_laptop_image_prism_mode_ships_the_desktop(tmp_path):
     assert splashes, sorted(files)
     with tarfile.open(fileobj=io.BytesIO(files["harland/initramfs.tar"])) as tar:
         names = set(tar.getnames())
-        wallpaper = tar.extractfile("./usr/share/indium/indium-wallpaper.png").read()
-        splash = tar.extractfile("./usr/share/indium/indium.xrgb").read()
+        wallpaper = tar.extractfile("./share/indium/indium-wallpaper.png").read()
+        splash = tar.extractfile("./share/indium/indium.xrgb").read()
     assert "./bin/init" in names
     assert "./bin/prism_session" in names
     assert wallpaper == (INDIUM / "assets" / "indium-wallpaper.png").read_bytes()

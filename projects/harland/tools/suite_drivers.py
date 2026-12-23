@@ -259,7 +259,7 @@ def prismd_image(work: Path) -> list[str]:
         work / "mp3.m3u": "/test/jamz/mp3.m3u",
         AUDIO_FIXTURES / "flac_l5_stereo16.flac": "/test/jamz/two.flac",
         AUDIO_FIXTURES / "l3_48k_320.mp3": "/test/jamz/song.mp3",
-        SAMPLE_PNG: "/usr/share/indium/imgview-sample.png",
+        SAMPLE_PNG: "/share/indium/imgview-sample.png",
         RICHTEXT_FIXTURES / "boot_note.md": "/test/richtext/note.md",
     }
     return [word for src, dest in files.items() for word in ("--file", f"{src}:{dest}")]

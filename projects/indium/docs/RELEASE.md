@@ -48,7 +48,7 @@ so a dev build lands in `indium-1.0.1-dev+3ceb9cc744e1/`.
 | `indium-<ver>-x86_64.img.zst` | the same disk, compressed; the asset people download |
 | `BOOTX64.EFI` | the UEFI loader, as on the disk |
 | `kernel.elf` | the Harland kernel, version-stamped, as on the disk |
-| `initramfs.tar` | the image: `/bin`, `/etc`, `/usr/share` and the dev-box layer, no `/test` |
+| `initramfs.tar` | the image: `/bin`, `/etc`, `/share` and the dev-box layer, no `/test` |
 | `manifest.json` | version, commit, toolchain key, compiler, the `ritz1-v<n>` release if the commit is one, the image plan, and each file's and layer's sha256 and size |
 | `SHA256SUMS` | the sha256 of every file above, `manifest.json` included |
 

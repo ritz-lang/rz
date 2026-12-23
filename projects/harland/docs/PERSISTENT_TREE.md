@@ -112,8 +112,8 @@ Three things hold RAM for the persistent tree, each bounded:
 
 The runtime tree stays the initramfs borrowed in place, but its system
 directories are read-only: a create, write-open, unlink, rename, mkdir,
-link, symlink, chmod or utimens at or below `/bin`, `/lib`, `/share`, `/src`
-or `/usr` fails with EROFS (`fs/route.ritz` `route_is_image`). The list is
+link, symlink, chmod or utimens at or below `/bin`, `/lib`, `/share` or
+`/src` fails with EROFS (`fs/route.ritz` `route_is_image`). The list is
 one table; `/etc` joins it when its writers have somewhere else to write
 (the decision card below). What a program needs to
 change goes under `/var` or `/home` (kept) or `/tmp` (not kept).

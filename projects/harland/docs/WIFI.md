@@ -255,7 +255,7 @@ Public License or the GNU Lesser General Public License", with no warranty. So
 they may ship as separate files in an image, with the licence text beside them.
 This is a reading of the text, not legal advice.
 
-**In the image**: `/usr/share/firmware/mediatek/`, licence included. Whether
+**In the image**: `/share/firmware/mediatek/`, licence included. Whether
 the image build puts them there is #6998.
 
 **Loading**: netd has no filesystem access and should not gain any. The driver

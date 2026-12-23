@@ -1,9 +1,9 @@
 # Zoneinfo on Harland
 
 Harland's userland image ships the IANA time zone files under
-`/usr/share/zoneinfo`, and one of them as `/etc/localtime`, so `ritzlib.tz`
+`/share/zoneinfo`, and one of them as `/etc/localtime`, so `ritzlib.tz`
 works on Harland the way it does on Linux: `TimeZone.load(name)` reads
-`/usr/share/zoneinfo/<name>` and `TimeZone.local()` falls back to
+`/share/zoneinfo/<name>` and `TimeZone.local()` falls back to
 `/etc/localtime` when `$TZ` is unset.
 
 ## The data
@@ -23,7 +23,7 @@ southern-DST and half-hour offsets.
 
 `UTC` is a copy of `Etc/UTC`, where IANA ships a symlink.
 
-`tools/mkinitramfs.py` installs the tree at `/usr/share/zoneinfo` and
+`tools/mkinitramfs.py` installs the tree at `/share/zoneinfo` and
 `zoneinfo/UTC` at `/etc/localtime` in every image it builds, unless
 `--zoneinfo-dir` or `--localtime` says otherwise.
 

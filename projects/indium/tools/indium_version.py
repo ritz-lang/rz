@@ -152,7 +152,7 @@ def compute(root: Path, env: dict | None = None) -> Version:
 
 
 def os_release(v: Version) -> str:
-    """/etc/os-release (and /usr/lib/os-release), os-release(5)."""
+    """/etc/os-release, os-release(5)."""
     return "".join(f"{k}={val}\n" for k, val in (
         ("NAME", '"Indium"'),
         ("ID", "indium"),

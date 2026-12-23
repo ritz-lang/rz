@@ -103,7 +103,7 @@ session (prism's `open/relaunch`, the request `open --with imgview
 /abs/FILE`) to open FILE in a viewer the session starts, and exits 0
 printing nothing; FILE is resolved against the working directory, and one
 that is not an image is reported at the shell and nothing is asked.
-The image ships `/usr/share/indium/imgview-sample.png`, a 64x48 picture in
+The image ships `/share/indium/imgview-sample.png`, a 64x48 picture in
 one colour.
 
 ```bash

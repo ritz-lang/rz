@@ -24,7 +24,7 @@ Debug symbols are *not* a cause: none of the 84 ELFs has a `.debug_*` section.
 
 ## The developer image today
 
-The sections below measured a 48 MB initramfs. The one `make shell` boots,
+The sections below measured a 48 MB initramfs. The tree `make shell` boots,
 from the tree at `bbafff7a5`, in MiB of tar:
 
 | Compiler | Total | `bin` | `src` | `test` | `devbox` | `base` | Loader headroom |
@@ -38,10 +38,12 @@ from the tree at `bbafff7a5`, in MiB of tar:
   Byte-identical files, `bf` and `buddhafinger` the largest, repeat 16 MB.
 - **Why ritz0's is larger**: 32 MB more ELF from the same sources, 15 MB of
   it symbol names and entries, 6 MB code, 4 MB relocations and 4 MB `.data`.
-- **What bounds it** is the UEFI loader, which reads no boot file over
-  `BOOT_FILE_MAX` (1 GiB), and the guest's RAM, where the image is unpacked:
-  the ritz0 image leaves 1.43 GB free on the 2 GiB machine. The boot volume
-  is a FAT32 image sized to its files, so it is not a bound.
+- **What bounds it** depends on how it boots. `make shell` and `make prism`
+  read it from the root pool, a disk, so it takes neither RAM nor loader
+  headroom (`projects/harland/docs/ROOT_POOL.md`). As an initramfs, which the
+  release, EC2 and laptop disks still boot, it is bounded by the UEFI loader,
+  which reads no boot file over `BOOT_FILE_MAX` (1 GiB), and by the guest's
+  RAM, where it is unpacked.
 
 Every image build prints the per-layer line and the headroom, and fails past
 the loader's limit; `tools/indium_build.py size TAR` prints them for any tar.
@@ -79,7 +81,7 @@ before it was reaped; it ships in the same fixed 64 MiB container.
 | 5 | `/share/ritzlib` (duplicate of `/src` ritzlib) | 4,245,390 | 6.33% | same |
 | 6 | Harland kernel + UEFI bootloader | 3,671,256 | 5.47% | `harland.elf` 3,573,976 + `BOOTX64.EFI` 97,280 |
 | 7 | TAR headers / block padding | 615,157 | 0.92% | 48,670,720 − 48,055,563 file data |
-| 8 | `/usr/share/zoneinfo` + `/etc` | 9,548 | 0.01% | `tar tvf …` |
+| 8 | `/share/zoneinfo` + `/etc` | 9,548 | 0.01% | `tar tvf …` |
 | 9 | `startup.nsh` | 37 | 0.00% | `stat` |
 | | **Total** | **67,108,864** | **100.00%** | `stat -c %s uefi-shell.img` |
 
@@ -260,7 +262,7 @@ build over any of them (`LAYER_BUDGETS` and `IMAGE_BUDGET` in
 `tools/indium_build.py`, which a test holds to this table), and its
 `manifest.json` records each layer's size beside its budget. A layer is
 chosen by image path: `/src` and `/share/ritzlib` are `src`, `/bin` is `bin`,
-`/etc`, `/tmp`, `/usr/lib/os-release` and `/usr/share/zoneinfo` are `base`,
+`/etc`, `/tmp` and `/share/zoneinfo` are `base`,
 and the rest is `devbox`. The release has no `test` layer.
 
 The numbers are ceilings about 15% over the image as measured at the first

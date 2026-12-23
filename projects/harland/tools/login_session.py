@@ -74,7 +74,7 @@ STORE = "/etc/authd"
 # The names `ls` prints in the directories above the session's mounts
 # (projects/authd/lib/view.ritz session_mounts).
 PASSAGES = {
-    "/": ["bin/", "dev/", "etc/", "home/", "lib/", "share/", "src/", "sys/", "tmp/", "usr/"],
+    "/": ["bin/", "dev/", "etc/", "home/", "lib/", "share/", "src/", "sys/", "tmp/"],
     "/home": [f"{USER}/"],
     "/sys": ["boot/", "cpu/", "proc/"],
     "/sys/cpu": ["count"],

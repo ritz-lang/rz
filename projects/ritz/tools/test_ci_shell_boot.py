@@ -363,8 +363,8 @@ def test_make_shell_boots_shell_mode_on_a_serial_stdio_console():
                        capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
     assert "--init" not in r.stdout
-    assert "'-- mode=shell' > build/boot/shell/harland/cmdline" in r.stdout
-    assert "ln -sfr build/indium-initramfs.tar build/boot/shell/harland/initramfs.tar" in r.stdout
+    assert "cmdline build/boot/shell.goliath '-- mode=shell' > build/boot/shell/harland/cmdline" in r.stdout
+    assert "ln -sfr build/system.goliath build/boot/shell.goliath" in r.stdout
     assert "baudbase=921600" in r.stdout
     assert "isa-serial" in r.stdout
     assert "-serial none" in r.stdout

@@ -12,7 +12,7 @@
 #   shell  `-- mode=shell`: rzsh on the framebuffer console (the default).
 #   prism  `-- mode=prism-session`: the v1 Prism desktop, /bin/prism_session
 #          (splash, login, wallpaper, tiled terminals). The initramfs also
-#          carries the session's art at /usr/share/indium (the splash decoded
+#          carries the session's art at /share/indium (the splash decoded
 #          by indium's prism_art.py, and the wallpaper), and the ESP the
 #          loader's boot splash at \harland\splash-*.xrgb (splash_art.py),
 #          as `make -C projects/indium prism-image` lays them out.
@@ -92,8 +92,8 @@ if [ "$LAPTOP_MODE" = prism ]; then
         || { echo "FAIL: decoding the session's splash failed" >&2; exit 1; }
     python3 "$INDIUM_DIR/tools/splash_art.py" "$INDIUM_DIR/assets/indium.png" "$ART/boot-splash" >/dev/null \
         || { echo "FAIL: scaling the loader's splash failed" >&2; exit 1; }
-    art_files=(--file "$ART/indium.xrgb:/usr/share/indium/indium.xrgb"
-               --file "$INDIUM_DIR/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png")
+    art_files=(--file "$ART/indium.xrgb:/share/indium/indium.xrgb"
+               --file "$INDIUM_DIR/assets/indium-wallpaper.png:/share/indium/indium-wallpaper.png")
     for f in "$ART"/boot-splash/splash-*.xrgb; do
         [ -f "$f" ] || { echo "FAIL: splash_art.py wrote no splash-*.xrgb" >&2; exit 1; }
         esp_art+=(--file "harland/$(basename "$f")=$f")

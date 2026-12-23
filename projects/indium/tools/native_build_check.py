@@ -23,7 +23,8 @@ toolchain's:
               build.py build with `--compiler ritz0`
   hosted      a hosted (Linux) link: `rld --hosted`, `ld`, `gcc`, `cc`.
               The image ships Harland bins; the only Linux binaries are the
-              toolchain's, which the bootstrap built
+              toolchain's and goliath2, which packs the root pool: the
+              bootstrap built them
 
 Bringing ritz1_bootstrap up to date (`make ... ritz1_bootstrap`) is the
 bootstrap, so that process and everything under it are not checked.
@@ -167,13 +168,14 @@ def report(found: list[tuple[str, Exec]]) -> int:
 
 
 def bootstrap(root: Path, env: dict) -> bool:
-    """ritz1_bootstrap, rz and the three producers: what the
-    traced build may then only run."""
+    """ritz1_bootstrap, rz, the three producers and the pool packer: what
+    the traced build may then only run."""
     steps = [
         ["make", "-C", str(root / "projects" / "ritz"), "ritz1_bootstrap"],
         [str(root / "rz"), "--version"],
     ] + [[sys.executable, str(root / "projects" / "ritz" / "producers.py"), "path", tool]
-         for tool in ("rllvm", "razm", "rld")]
+         for tool in ("rllvm", "razm", "rld")] + [
+        [str(root / "rz"), "build", "goliath", "--compiler", "ritz1"]]
     for cmd in steps:
         print(f"=== bootstrap: {' '.join(cmd)}", flush=True)
         if subprocess.run(cmd, cwd=root, env=env).returncode != 0:

@@ -5,8 +5,8 @@
 # pseudo-terminal over the wallpaper. There is no serial console.
 #
 # The image is the real one: every Harland [[bin]] (tools/indium_build.py) with
-# indium's /bin/init, packed on the ESP as harland/initramfs.tar so
-# BOOTX64.EFI hands it to the kernel in BootInfo. The session
+# indium's /bin/init, packed as the root pool on a read-only disk beside the
+# ESP, as the Makefile's boot volumes are (tools/root_volume.sh). The session
 # boots run the command line `make prism` boots, read from the Makefile
 # (`print-prism-cmdline`, `-- mode=prism`), so the desktop and the chords are
 # proved on the mode a person gets: init runs the v1
@@ -352,6 +352,7 @@ fi
 # The OS image in out/<compiler>/<profile>/, built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
 . "$PROJECTS_DIR/harland/tools/os_out.sh"
+. "$SCRIPT_DIR/root_volume.sh"
 os_out_build
 
 # The NIC line, exactly the Makefile's NET_DEV and test_msix_boot.sh's NIC:
@@ -418,7 +419,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 # The splash ships pre-decoded, as the image build writes it.
 python3 "$INDIUM_DIR/tools/prism_art.py" xrgb "$INDIUM_DIR/assets/indium.png" "$WORK/indium.xrgb" \
     || { echo "FAIL: the splash art did not convert"; exit 1; }
@@ -439,7 +439,7 @@ printf '%s\n' "$LOGIN_PASSWORD" | "$ADDUSER" --store "$WORK/authd" --phrase "$LO
 # The image every boot packs: the staged /bin and /test, DOOM's map, the
 # splash, the wallpaper and the account store. $1 is the tar to write; the
 # rest are more mkinitramfs arguments.
-pack_initramfs() {
+pack_image() {
     local out="$1"
     shift
     python3 "$PROJECTS_DIR/harland/tools/mkinitramfs.py" \
@@ -447,14 +447,27 @@ pack_initramfs() {
         --dir "$WORK/authd:/etc/authd" \
         --file "$PROJECTS_DIR/doom/test/fixtures/e1m1.wad:/share/doom/e1m1.wad" \
         --dir "$PROJECTS_DIR/vulkan-samples/shaders/hello_triangle:/share/vulkan-samples/shaders/hello_triangle" \
-        --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
-        --file "$INDIUM_DIR/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png" \
+        --file "$WORK/indium.xrgb:/share/indium/indium.xrgb" \
+        --file "$INDIUM_DIR/assets/indium-wallpaper.png:/share/indium/indium-wallpaper.png" \
         --dir "$PROJECTS_DIR/imgview/test/gate:/share/imgview" \
         --dir "$INDIUM_DIR/test/fixtures/m6:/share/m6" \
         --file "$INDIUM_DIR/test/fixtures/gatenote.txt:/share/buddhafinger/gatenote.txt" \
         --file "$WORK/jamzgate.wav:/share/jamz/jamzgate.wav" \
         --file "$PROJECTS_DIR/vidz/test/fixtures/clip4.avi:/share/vidz/clip4.avi" \
         "$@" --output "$out" >/dev/null
+}
+# image_volume DIR WORDS [MKINITRAMFS_ARG...]: the boot volume DIR and its
+# root pool DIR.goliath, booted with the command line WORDS.
+image_volume() {
+    local dir="$1" words="$2"
+    shift 2
+    pack_image "$dir.tar" "$@" || { echo "FAIL: mkinitramfs failed for $dir" >&2; return 1; }
+    root_volume "$dir" "$words" "$dir.tar" && root_volume_image "$dir" || return 1
+    rm -f "$dir.tar"
+}
+# volume_words DIR WORDS: the boot volume DIR boots with WORDS from now on.
+volume_words() {
+    root_volume_cmdline "$1" "$2" && root_volume_image "$1"
 }
 # The music part's track: two seconds of jamz_reference.py's signal, and
 # the PCM the HD Audio capture must hold for it, resampled to 48 kHz.
@@ -463,19 +476,18 @@ python3 "$PROJECTS_DIR/harland/tools/jamz_reference.py" signal "$WORK/jamzgate.w
     || { echo "FAIL: jamz_reference.py signal failed"; exit 1; }
 python3 "$PROJECTS_DIR/harland/tools/jamz_reference.py" resample "$WORK/jamzgate.s16" "$WORK/jamzgate.wav" >/dev/null \
     || { echo "FAIL: jamz_reference.py resample failed"; exit 1; }
-pack_initramfs "$WORK/initramfs.tar" || { echo "FAIL: mkinitramfs failed"; exit 1; }
-initramfs_files="$(tar -tf "$WORK/initramfs.tar")" \
-    || { echo "FAIL: cannot list the initramfs"; exit 1; }
+pack_image "$WORK/image.tar" || { echo "FAIL: mkinitramfs failed"; exit 1; }
+image_files="$(tar -tf "$WORK/image.tar")" \
+    || { echo "FAIL: cannot list the image"; exit 1; }
 for tool in $SHIPPED_TOOLS; do
-    if ! printf '%s\n' "$initramfs_files" | grep -qxF "./bin/$tool"; then
-        echo "FAIL: /bin/$tool is not in the Indium initramfs"
+    if ! printf '%s\n' "$image_files" | grep -qxF "./bin/$tool"; then
+        echo "FAIL: /bin/$tool is not in the Indium image"
         exit 1
     fi
 done
-cp "$WORK/initramfs.tar" "$WORK/esp/harland/initramfs.tar"
-cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
-cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
-printf '%s\n' "$PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
+root_volume "$WORK/esp" "$PRISM_CMDLINE" "$WORK/image.tar" && root_volume_image "$WORK/esp" || exit 1
+rm -f "$WORK/image.tar"
+root_volume_drive "$WORK/esp"
 
 vars=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
@@ -518,7 +530,8 @@ VGPU_HOSTMEM_MIB="${BASH_REMATCH[1]}"
 # The machine under test, shared by every boot: q35 with an IOMMU
 # (-device intel-iommu,intremap=on,eim=on) in front of the VirtIO NIC, the
 # display, the keyboard the display server reads, `make prism`'s
-# HD Audio (harland/tools/hda_qemu.sh) on a silent audiodev, and the ESP.
+# HD Audio (harland/tools/hda_qemu.sh) on a silent audiodev, the ESP and its
+# root pool.
 # A boot adds its own serial and display flags; a machine below swaps the
 # display by putting other words between machine_head and machine_tail.
 mapfile -t hda_devices < <(bash "$ROOT_DIR/projects/harland/tools/hda_qemu.sh" snd0)
@@ -528,6 +541,8 @@ machine_head=(
     -device "intel-iommu,intremap=on,eim=on"
     -device "$NIC_DEV" -netdev "user,id=net0"
 )
+# The ESP. The loader appends its log to it, which snapshot=on discards.
+ESP_DRIVE="format=raw,file=$WORK/esp.img,snapshot=on"
 machine_tail=(
     -device "virtio-keyboard-pci,romfile="
     -device "virtio-tablet-pci"
@@ -535,10 +550,22 @@ machine_tail=(
     -audiodev "none,id=snd0"
     -no-reboot -monitor none
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
-    -drive "format=raw,file=fat:rw:$WORK/esp"
+    -drive "$ESP_DRIVE"
+    "${ROOT_DRIVE[@]}"
 )
 if [ ${#vars[@]} -gt 0 ]; then machine_tail+=("${vars[@]}"); fi
 qemu_machine=("${machine_head[@]}" "${VGPU_VIDEO[@]}" "${machine_tail[@]}")
+
+# on_volume DIR WORD...: ON_VOLUME, the machine WORD... booting the volume DIR
+# and its root pool in place of the shared ones.
+on_volume() {
+    local dir="$1" word
+    shift
+    ON_VOLUME=()
+    for word in "$@"; do
+        ON_VOLUME+=("${word//"$WORK/esp"/"$dir"}")
+    done
+}
 
 # The same machine on the std VGA: the linear framebuffer the firmware's GOP
 # set up, which the display scans out by itself. The kernel finds no
@@ -559,7 +586,7 @@ for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
     qemu_ps2+=("${qemu_machine[$i]}")
 done
 
-# The vulkan boot: its own ESP, whose image adds the samples' SPIR-V where
+# The vulkan boot: its own volume, whose image adds the samples' SPIR-V where
 # /bin/vulkan-samples reads it, on a machine whose display is a Venus
 # virtio-gpu (projects/prism/docs/GPU.md, "The gate").
 # Guest RAM is not fd-backed: with a memfd behind it, QEMU 10.2.1 crashes
@@ -571,24 +598,20 @@ done
 # ACCEL_ARGS machine_head opens with: under KVM the guest's PAT holds, so a
 # blob the kernel maps WC or UC is not WB.
 VULKAN_ESP="$WORK/vulkan-esp"
-qemu_venus=()
-for word in "${VENUS_ACCEL_ARGS[@]}" "${machine_head[@]:${#ACCEL_ARGS[@]}}" \
-            "${VENUS_VIDEO[@]}" "${machine_tail[@]}"; do
-    if [ "$word" = "format=raw,file=fat:rw:$WORK/esp" ]; then
-        word="format=raw,file=fat:rw:$VULKAN_ESP"
-    fi
-    qemu_venus+=("$word")
-done
+on_volume "$VULKAN_ESP" "${VENUS_ACCEL_ARGS[@]}" "${machine_head[@]:${#ACCEL_ARGS[@]}}" \
+    "${VENUS_VIDEO[@]}" "${machine_tail[@]}"
+qemu_venus=("${ON_VOLUME[@]}")
 
 # The same machine with a second virtio-blk-pci disk for /home, the
 # Makefile's PRISM_QEMU shape. The boot volume moves off the
-# plain `-drive format=raw,file=fat:rw:$WORK/esp` every other phase uses
+# plain `-drive` of ESP_DRIVE every other phase uses
 # (which q35 defaults to AHCI/SATA) onto an explicit virtio-blk-pci drive:
 # the kernel's STORAGE_BLK_INDEX numbers block devices across every driver
 # together (main.ritz's `virtio_blk_init_nth`, kfs.ritz's "block device 1"),
 # so with the boot volume left on AHCI, "block device 1" is the AHCI boot
-# disk itself, not this phase's storage disk — kfs then (correctly) refuses
-# it as foreign, non-blank data. `make prism`'s real PRISM_QEMU never hits
+# disk itself, not this phase's storage disk (the root pool's disk is not
+# counted) — kfs then (correctly) refuses it as foreign, non-blank data.
+# `make prism`'s real PRISM_QEMU never hits
 # this because its boot drive is virtio-blk-pci too; this mirrors that.
 # The pflash vars drive points at this phase's own vars.fd copy, not the one
 # every other phase shares read-write across the whole run: OVMF persists
@@ -600,9 +623,9 @@ HOME_QCOW2="$WORK/prism-home.qcow2"
 qemu_home=()
 for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
     if [ "${qemu_machine[$i]}" = "-drive" ] \
-            && [ "${qemu_machine[$((i + 1))]:-}" = "format=raw,file=fat:rw:$WORK/esp" ]; then
+            && [ "${qemu_machine[$((i + 1))]:-}" = "$ESP_DRIVE" ]; then
         qemu_home+=(
-            -drive "file=fat:rw:$WORK/esp,format=raw,if=none,id=boot"
+            -drive "file=$WORK/esp.img,format=raw,if=none,id=boot,readonly=on"
             -device "virtio-blk-pci,drive=boot,bootindex=1"
         )
         i=$((i + 1))
@@ -626,62 +649,39 @@ qemu_home+=(
 # volume. /bin/panda opens its assets under /src/rz, the src layer `make
 # prism`'s image carries and this run's shared image does not. The panda
 # image adds that layer as src_layer.py ships it, so an asset missing from
-# the real image is missing here. Its volume is a FAT32 image: a `fat:rw:`
-# directory is FAT16, which holds 516 MB.
-PANDA_ESP_IMG="$WORK/panda-esp.img"
+# the real image is missing here.
+PANDA_ESP="$WORK/panda-esp"
 PANDA_SHM="$WORK/panda-shm"
-qemu_panda=()
-for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
-    if [ "${qemu_machine[$i]}" = "-drive" ] \
-            && [ "${qemu_machine[$((i + 1))]:-}" = "format=raw,file=fat:rw:$WORK/esp" ]; then
-        qemu_panda+=(-drive "format=raw,file=$PANDA_ESP_IMG")
-        i=$((i + 1))
-        continue
-    fi
-    qemu_panda+=("${qemu_machine[$i]}")
-done
+on_volume "$PANDA_ESP" "${qemu_machine[@]}"
+qemu_panda=("${ON_VOLUME[@]}")
 qemu_panda+=(
     -object "memory-backend-file,id=panda-mb,size=64M,mem-path=$PANDA_SHM,share=on"
     -device "ivshmem-plain,memdev=panda-mb"
 )
 
-# The steven boot: its ESP's image is the dev box's (the
+# The steven boot: its image is the dev box's (the
 # toolchain's /lib inputs and the monorepo at /src/rz) with steven's share
 # directory and the scripted weather session, and its network forwards
 # 10.0.2.100:80 to weather_responder.py on the host, one run per connection.
-# Its boot volume is a FAT32 image: a `fat:rw:` directory is FAT16, which
-# holds 516 MB, and this image has no such bound.
-STEVEN_ESP_IMG="$WORK/steven-esp.img"
+STEVEN_ESP="$WORK/steven-esp"
 STEVEN_FORWARD="guestfwd=tcp:10.0.2.100:80-cmd:python3 $SCRIPT_DIR/weather_responder.py"
 # The session compiles the app and the libraries it imports (grab, http,
 # cryptosec, libnet) on the guest: about a minute under KVM, a quarter of an
 # hour under TCG, so the session's budget is ACCEL's; stage_steven sets it.
 STEVEN_SESSION_S=0
+on_volume "$STEVEN_ESP" "${qemu_machine[@]}"
 qemu_steven=()
-for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
-    if [ "${qemu_machine[$i]}" = "-drive" ] \
-            && [ "${qemu_machine[$((i + 1))]:-}" = "format=raw,file=fat:rw:$WORK/esp" ]; then
-        qemu_steven+=(-drive "format=raw,file=$STEVEN_ESP_IMG")
-        i=$((i + 1))
-        continue
-    fi
-    if [ "${qemu_machine[$i]}" = "-netdev" ] && [ "${qemu_machine[$((i + 1))]:-}" = "user,id=net0" ]; then
-        qemu_steven+=(-netdev "user,id=net0,$STEVEN_FORWARD")
-        i=$((i + 1))
-        continue
-    fi
-    qemu_steven+=("${qemu_machine[$i]}")
+for word in "${ON_VOLUME[@]}"; do
+    [ "$word" = "user,id=net0" ] && word="user,id=net0,$STEVEN_FORWARD"
+    qemu_steven+=("$word")
 done
 
-# The elevate boot: its ESP's image adds an app registry whose elevate-probe
+# The elevate boot: its image adds an app registry whose elevate-probe
 # may ask for power, which no shipped registry allows a program but the
 # terminal.
 ELEVATE_ESP="$WORK/elevate-esp"
-qemu_elevate=()
-for word in "${qemu_machine[@]}"; do
-    [ "$word" = "format=raw,file=fat:rw:$WORK/esp" ] && word="format=raw,file=fat:rw:$ELEVATE_ESP"
-    qemu_elevate+=("$word")
-done
+on_volume "$ELEVATE_ESP" "${qemu_machine[@]}"
+qemu_elevate=("${ON_VOLUME[@]}")
 
 # One boot: name, then the -serial argument. Prints prism_session.py's
 # `FRAME <seconds>` when the splash is up, `LOGIN one field under the
@@ -742,7 +742,7 @@ boot() {
     # prism_session.py times the splash keys by the kernel's log-input lines.
     local words="$PRISM_CMDLINE"
     [ "$serial" = none ] || words="log-input $PRISM_CMDLINE"
-    printf '%s\n' "$words" > "$esp/harland/cmdline"
+    volume_words "$esp" "$words" || return 1
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
         --shots "$dir" --timeout "$timeout" ${vk[@]+"${vk[@]}"} -- \
         "${qemu[@]}" "${machine[@]}" -serial "$serial" "${display[@]}"
@@ -760,7 +760,7 @@ boot_home() {
     local name="$1" home_persist="$2"
     local dir="$WORK/$name"
     mkdir -p "$dir"
-    printf '%s\n' "$PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
+    volume_words "$WORK/esp" "$PRISM_CMDLINE" || return 1
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
         --shots "$dir" --timeout "$TIMEOUT" --home-persist "$home_persist" -- \
         qemu-system-x86_64 -audio none "${qemu_home[@]}" -serial none -display none
@@ -823,7 +823,7 @@ run_home_rebuild_check() {
 boot_split() {
     local dir="$WORK/m1"
     mkdir -p "$dir"
-    printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
+    volume_words "$WORK/esp" "-- mode=prism-v2" || return 1
     python3 "$SCRIPT_DIR/prism_m1.py" watch --qmp "$dir/qmp.sock" \
         --serial "$WORK/m1-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
         qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
@@ -833,13 +833,9 @@ boot_split() {
 # (prism_m1.py elevate).
 boot_elevate() {
     local dir="$WORK/elevate"
-    mkdir -p "$dir" "$ELEVATE_ESP/EFI/BOOT" "$ELEVATE_ESP/harland"
-    pack_initramfs "$ELEVATE_ESP/harland/initramfs.tar" \
-            --file "$SCRIPT_DIR/elevate_apps.conf:/etc/prism/apps.conf" \
-        || { echo "FAIL: mkinitramfs failed for the elevate image" >&2; return 1; }
-    cp "$LOADER_EFI" "$ELEVATE_ESP/EFI/BOOT/BOOTX64.EFI"
-    cp "$KERNEL_ELF" "$ELEVATE_ESP/harland/kernel.elf"
-    printf '%s\n' "-- mode=prism-v2" > "$ELEVATE_ESP/harland/cmdline"
+    mkdir -p "$dir"
+    image_volume "$ELEVATE_ESP" "-- mode=prism-v2" \
+        --file "$SCRIPT_DIR/elevate_apps.conf:/etc/prism/apps.conf" || return 1
     python3 "$SCRIPT_DIR/prism_m1.py" elevate --qmp "$dir/qmp.sock" \
         --serial "$WORK/elevate-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
         qemu-system-x86_64 -audio none "${qemu_elevate[@]}" -display none
@@ -851,7 +847,7 @@ boot_elevate() {
 boot_apps() {
     local dir="$WORK/apps"
     mkdir -p "$dir"
-    printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
+    volume_words "$WORK/esp" "-- mode=prism-v2" || return 1
     local machine=() word
     for word in "${qemu_machine[@]}"; do
         if [ "$word" = "none,id=snd0" ]; then
@@ -936,7 +932,7 @@ boot_prismd() {
     local dir="$WORK/prismd"
     local serial="$dir/serial.log"
     mkdir -p "$dir"
-    printf '%s\n' "-- mode=prismd" > "$WORK/esp/harland/cmdline"
+    volume_words "$WORK/esp" "-- mode=prismd" || return 1
     local pvars=()
     for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
         if [ -f "$p" ]; then
@@ -957,7 +953,7 @@ boot_prismd() {
         -qmp "unix:$dir/qmp.sock,server=on,wait=off" \
         -serial "file:$serial" -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${pvars[@]}" \
-        -drive "format=raw,file=fat:rw:$WORK/esp" >/dev/null 2>&1 || rc=$?
+        -drive "$ESP_DRIVE" "${ROOT_DRIVE[@]}" >/dev/null 2>&1 || rc=$?
     wait "$walker" || cat "$dir/walk.log" >&2
     return "$rc"
 }
@@ -1170,6 +1166,7 @@ stage_serial() {
     out="$(boot serial "file:$WORK/serial.log")" || rc=1
     printf '%s\n' "$out"
     boot_times serial "$log"
+    root_volume_booted "$log" || return 1
     if [ "$rc" -eq 0 ]; then
         # A logout returns to the login in the same session process: both
         # logins announce the same pid on COM1, with the logout between them.
@@ -1289,7 +1286,7 @@ resize_boot() {
     local dir="$1" cmdline="$2" sizes="$3"
     shift 3
     mkdir -p "$dir"
-    printf '%s\n' "$cmdline" > "$WORK/esp/harland/cmdline"
+    volume_words "$WORK/esp" "$cmdline" || return 1
     python3 "$SCRIPT_DIR/vgpu_resize.py" --serial "$dir/serial.log" --qmp "$dir/qmp.sock" \
         --shots "$dir" --sizes "$sizes" --timeout "$TIMEOUT" "$@" -- \
         qemu-system-x86_64 -audio none ${accel[@]+"${accel[@]}"} "${qemu_machine[@]}" \
@@ -1391,23 +1388,14 @@ stage_idle() {
     echo "PASS: the idle desktop, dash and netd each stay under their syscall budget"
 }
 
-# The panda boot: its volume is the shared one's loader and
-# kernel with an image that also carries the src layer, and its ivshmem
+# The panda boot: its image also carries the src layer, and its ivshmem
 # window starts empty, so no request is acked before panda publishes one.
 stage_panda() {
     local rc=0 out marker
     [ -f "$INITRAMFS_BIN/panda.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/panda.elf" >&2; return 1; }
     python3 "$INDIUM_DIR/tools/src_layer.py" stage --root "$ROOT_DIR" --out "$WORK/panda-src" >/dev/null \
         || { echo "FAIL: the /src/rz layer did not stage" >&2; return 1; }
-    pack_initramfs "$WORK/panda-initramfs.tar" --layer "$WORK/panda-src/src.tar" \
-        || { echo "FAIL: mkinitramfs failed for the panda image" >&2; return 1; }
-    printf '%s\n' "$PRISM_CMDLINE" > "$WORK/panda-cmdline"
-    python3 "$PROJECTS_DIR/harland/inventory/esp_image.py" build "$PANDA_ESP_IMG" --no-readme --label HARLAND \
-            --file "EFI/BOOT/BOOTX64.EFI=$LOADER_EFI" \
-            --file "harland/kernel.elf=$KERNEL_ELF" \
-            --file "harland/initramfs.tar=$WORK/panda-initramfs.tar" \
-            --file "harland/cmdline=$WORK/panda-cmdline" >/dev/null \
-        || { echo "FAIL: building the panda boot volume failed" >&2; return 1; }
+    image_volume "$PANDA_ESP" "$PRISM_CMDLINE" --layer "$WORK/panda-src/src.tar" || return 1
     rm -f "$PANDA_SHM"
     truncate -s 64M "$PANDA_SHM"
     out="$(boot panda none panda)" || rc=1
@@ -1424,7 +1412,7 @@ stage_panda() {
 
 # steven from the terminal: a scripted session, fed the
 # replies projects/steven/tools/weather_session.py writes, fetches the
-# harland-app skill from /usr/share/steven, makes the weather app with
+# harland-app skill from /share/steven, makes the weather app with
 # `rz new`, writes it with a Rust habit the compiler refuses, builds and
 # fails, fixes it with `edit`, builds it with the guest's own toolchain and
 # runs it; the app, run again from the shell, prints the forwarded server's
@@ -1447,21 +1435,13 @@ stage_steven() {
         || { echo "FAIL: the scripted weather session was not written" >&2; return 1; }
     python3 "$INDIUM_DIR/tools/src_layer.py" stage --root "$PROJECTS_DIR/.." --out "$WORK/steven-src" >/dev/null \
         || { echo "FAIL: the /src/rz layer did not stage" >&2; return 1; }
-    pack_initramfs "$WORK/steven-initramfs.tar" \
+    image_volume "$STEVEN_ESP" "$PRISM_CMDLINE" \
             --file "$PROJECTS_DIR/ritz/runtime/ritz_start.harland.x86_64.o:/lib/ritz_start.o" \
             --file "$PROJECTS_DIR/ritz/runtime/harland/linker_pie.ld:/lib/linker_pie.ld" \
-            --dir "$WORK/steven-share:/usr/share/steven" \
+            --dir "$WORK/steven-share:/share/steven" \
             --dir "$WORK/steven-weather:/test/steven-weather" \
             --layer "$WORK/steven-src/src.tar" \
-        || { echo "FAIL: mkinitramfs failed for the steven image" >&2; return 1; }
-    printf '%s\n' "$PRISM_CMDLINE" > "$WORK/steven-cmdline"
-    python3 "$PROJECTS_DIR/harland/inventory/esp_image.py" build "$STEVEN_ESP_IMG" --no-readme --label HARLAND \
-            --file "EFI/BOOT/BOOTX64.EFI=$LOADER_EFI" \
-            --file "harland/kernel.elf=$KERNEL_ELF" \
-            --file "harland/initramfs.tar=$WORK/steven-initramfs.tar" \
-            --file "harland/cmdline=$WORK/steven-cmdline" >/dev/null \
-        || { echo "FAIL: building the steven boot volume failed" >&2; return 1; }
-    rm -f "$WORK/steven-initramfs.tar"
+        || return 1
     out="$(boot steven none steven)" || rc=1
     printf '%s\n' "$out"
     for marker in "STEVEN SESSION" "STEVEN WEATHER"; do
@@ -1483,13 +1463,9 @@ VULKAN_SWEEP_S=600
 stage_vulkan() {
     local rc=0 out marker
     [ -f "$INITRAMFS_BIN/vulkan-samples.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/vulkan-samples.elf" >&2; return 1; }
-    mkdir -p "$VULKAN_ESP/EFI/BOOT" "$VULKAN_ESP/harland"
-    pack_initramfs "$VULKAN_ESP/harland/initramfs.tar" \
+    image_volume "$VULKAN_ESP" "$PRISM_CMDLINE" \
             --dir "$PROJECTS_DIR/vulkan-samples/shaders:/src/rz/projects/vulkan-samples/shaders" \
-        || { echo "FAIL: mkinitramfs failed for the vulkan image" >&2; return 1; }
-    cp "$LOADER_EFI" "$VULKAN_ESP/EFI/BOOT/BOOTX64.EFI"
-    cp "$KERNEL_ELF" "$VULKAN_ESP/harland/kernel.elf"
-    printf '%s\n' "$PRISM_CMDLINE" > "$VULKAN_ESP/harland/cmdline"
+        || return 1
     out="$(boot vulkan "file:$WORK/vulkan/serial.log" vulkan)" || rc=1
     printf '%s\n' "$out"
     for marker in "VULKAN TERMINAL" "VULKAN SWEEP"; do
@@ -1515,12 +1491,8 @@ stage_vulkan() {
 stage_vkmem() {
     local rc=0 out
     [ -f "$INITRAMFS_BIN/vulkan-samples.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/vulkan-samples.elf" >&2; return 1; }
-    mkdir -p "$VULKAN_ESP/EFI/BOOT" "$VULKAN_ESP/harland"
-    pack_initramfs "$VULKAN_ESP/harland/initramfs.tar" \
-        || { echo "FAIL: mkinitramfs failed for the vulkan image" >&2; return 1; }
-    cp "$LOADER_EFI" "$VULKAN_ESP/EFI/BOOT/BOOTX64.EFI"
-    cp "$KERNEL_ELF" "$VULKAN_ESP/harland/kernel.elf"
-    printf '%s\n' "$PRISM_CMDLINE" > "$VULKAN_ESP/harland/cmdline"
+    image_volume "$VULKAN_ESP" "$PRISM_CMDLINE" \
+        || return 1
     out="$(boot vkmem "file:$WORK/vkmem/serial.log" vkmem)" || rc=1
     printf '%s\n' "$out" | grep -F "VKMEM" | sed "s|^|$VENUS_RENDER_NODE: |"
     if ! printf '%s\n' "$out" | grep -qF "VKMEM PASS"; then
@@ -1546,13 +1518,9 @@ stage_vkmem() {
 stage_vkcube_gpu() {
     local rc=0 out marker
     [ -f "$INITRAMFS_BIN/vulkan-samples.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/vulkan-samples.elf" >&2; return 1; }
-    mkdir -p "$VULKAN_ESP/EFI/BOOT" "$VULKAN_ESP/harland"
-    pack_initramfs "$VULKAN_ESP/harland/initramfs.tar" \
+    image_volume "$VULKAN_ESP" "$PRISM_CMDLINE" \
             --dir "$PROJECTS_DIR/vulkan-samples/shaders:/src/rz/projects/vulkan-samples/shaders" \
-        || { echo "FAIL: mkinitramfs failed for the vulkan image" >&2; return 1; }
-    cp "$LOADER_EFI" "$VULKAN_ESP/EFI/BOOT/BOOTX64.EFI"
-    cp "$KERNEL_ELF" "$VULKAN_ESP/harland/kernel.elf"
-    printf '%s\n' "$PRISM_CMDLINE" > "$VULKAN_ESP/harland/cmdline"
+        || return 1
     mkdir -p "$WORK/vkcube-gpu"
     out="$(boot vkcube-gpu "file:$WORK/vkcube-gpu/serial.log" vkcube-gpu)" || rc=1
     printf '%s\n' "$out"
@@ -1576,13 +1544,10 @@ stage_vkcube_gpu() {
 stage_vkcube_window() {
     local rc=0 out marker dir="$WORK/vkcube-window"
     [ -f "$INITRAMFS_BIN/vkcube.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/vkcube.elf" >&2; return 1; }
-    mkdir -p "$VULKAN_ESP/EFI/BOOT" "$VULKAN_ESP/harland" "$dir"
+    mkdir -p "$dir"
     # The standard image: the cube's shaders are in its /share.
-    pack_initramfs "$VULKAN_ESP/harland/initramfs.tar" \
-        || { echo "FAIL: mkinitramfs failed for the vulkan image" >&2; return 1; }
-    cp "$LOADER_EFI" "$VULKAN_ESP/EFI/BOOT/BOOTX64.EFI"
-    cp "$KERNEL_ELF" "$VULKAN_ESP/harland/kernel.elf"
-    printf '%s\n' "-- mode=prism-v2" > "$VULKAN_ESP/harland/cmdline"
+    image_volume "$VULKAN_ESP" "-- mode=prism-v2" \
+        || return 1
     out="$(python3 "$SCRIPT_DIR/prism_m1.py" vkcube-gpu --qmp "$dir/qmp.sock" --vnc "$dir/vnc.sock" \
         --serial "$WORK/vkcube-window-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
         "$VENUS_QEMU" -audio none "${qemu_venus[@]}" \
@@ -1606,6 +1571,7 @@ stage_vkcube_window() {
 stage_split() {
     run_split_stage || return 1
     boot_times m1 "$WORK/m1-serial.log"
+    root_volume_booted "$WORK/m1-serial.log" || return 1
     echo "PASS: -- mode=prism-v2 runs the greeter then prismterm on prismd: tab, echo, clear and colour in the readback, exit back to the greeter under the same prismd, no v1 fallback"
     echo "PASS: prismterm's translucent background shows the wallpaper"
 }
@@ -1693,6 +1659,7 @@ stage_elevate() {
 stage_prismd() {
     run_prismd_boots || return 1
     boot_times prismd "$WORK/prismd/serial.log"
+    root_volume_booted "$WORK/prismd/serial.log"
 }
 
 stage_home() {
@@ -1733,7 +1700,7 @@ run_home_move_stage() {
     for word in "${qemu_home[@]}"; do
         machine+=("${word/file=$HOME_QCOW2,/file=$disk,}")
     done
-    printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
+    volume_words "$WORK/esp" "-- mode=prism-v2" || return 1
     out="$(python3 "$SCRIPT_DIR/prism_m1.py" home-move --qmp "$dir/qmp.sock" \
         --serial "$dir/serial.log" --shots "$dir" --timeout "$TIMEOUT" \
         --home /home/harland --files "$HOME_MOVE_FILES" \

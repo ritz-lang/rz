@@ -22,7 +22,8 @@
 #                          TCG: x4)
 #        KEEP_WORK=DIR     copy the transcripts (rdb_smoke.log, rdb.out) into DIR
 #        SHELL_BOOT=D      the boot volume: D.img is booted, packed from the
-#                          directory D (default build/boot/shell)
+#                          directory D, with the root pool D.goliath
+#                          (default build/boot/shell)
 #        SHELL_STORAGE=F   the persistent disk (default build/shell-storage.qcow2)
 #        OVMF_CODE=F       OVMF firmware (default: search the usual paths)
 #
@@ -63,7 +64,9 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
         || { echo "FAIL: building the shell image failed"; exit 1; }
     (cd "$WORKSPACE" && ./rz build rdb) || { echo "FAIL: building rdb failed"; exit 1; }
 fi
-[ -f "$SHELL_BOOT.img" ] || { echo "FAIL: not built: $SHELL_BOOT.img (run make shell-image)"; exit 1; }
+for f in "$SHELL_BOOT.img" "$SHELL_BOOT.goliath"; do
+    [ -f "$f" ] || { echo "FAIL: not built: $f (run make shell-image)"; exit 1; }
+done
 [ -f "$SHELL_STORAGE" ] || { echo "FAIL: not built: $SHELL_STORAGE (run make shell-image)"; exit 1; }
 [ -x "$RDB" ] || { echo "FAIL: not built: $RDB (run ./rz build rdb)"; exit 1; }
 # The image's /test/hello is the staged fixture, its .elf dropped.

@@ -526,9 +526,10 @@ def _blk_order(argv: list[str]) -> list[str]:
 def test_print_fde_qemu_attaches_the_raw_fde_volume_as_the_storage_drive():
     argv = _print_fde_qemu("FDE_VOLUME=build/fde/storage-test.raw")
     drives = _drives(argv)
-    # Harland's Goliath reads the second virtio-blk device: the boot volume
-    # first, the encrypted volume second, as raw, never qcow2.
-    assert _blk_order(argv) == ["boot", "storage"], argv
+    # The kernel finds the root pool by its id, and storage is the second of
+    # the other disks: the boot volume, then the encrypted volume, as raw,
+    # never qcow2.
+    assert [d for d in _blk_order(argv) if d != "root"] == ["boot", "storage"], argv
     storage = drives["storage"].split(",")
     assert "file=build/fde/storage-test.raw" in storage, storage
     assert "format=raw" in storage, storage

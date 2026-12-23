@@ -15,6 +15,8 @@
 #            The same file's text is on this raw disk, so the check that it
 #            is not on the encrypted one can fail.
 #
+# Every boot's system tree is its root pool, on a disk beside the volume.
+#
 # The machines are print-fde-qemu's and print-shell-qemu's, headless, booting
 # the OS image in out/<compiler>/<profile>/ in shell mode. The volume and its
 # passphrase are made fresh in a scratch directory by `make fde-test`.
@@ -54,6 +56,7 @@ else
 fi
 . "$HARLAND_TOOLS/qemu_epoll.sh"
 . "$HARLAND_TOOLS/os_out.sh"
+. "$SCRIPT_DIR/root_volume.sh"
 os_out_build
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
     (cd "$ROOT_DIR" && ./rz build cryptosec) || fail "building cryptosec's fde_format failed"
@@ -71,15 +74,12 @@ LOGS="${KEEP_WORK:-$WORK}"
 mkdir -p "$LOGS"
 
 ESP="$WORK/esp"
-mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
+SHELL_CMDLINE="$(indium_make print-shell-cmdline)"
+[ -n "$SHELL_CMDLINE" ] || fail "make print-shell-cmdline failed"
 python3 "$HARLAND_TOOLS/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    --output "$ESP/harland/initramfs.tar" >/dev/null || fail "mkinitramfs failed"
-cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
-cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
-indium_make print-shell-cmdline > "$ESP/harland/cmdline" || fail "make print-shell-cmdline failed"
-# print-fde-qemu's and print-shell-qemu's machines boot <volume>.img.
-python3 "$HARLAND_DIR/inventory/esp_image.py" build "$ESP.img" --no-readme --label HARLAND --dir "$ESP" >/dev/null \
-    || fail "building the boot volume failed"
+    --output "$WORK/system.tar" >/dev/null || fail "mkinitramfs failed"
+root_volume "$ESP" "$SHELL_CMDLINE" "$WORK/system.tar" && root_volume_image "$ESP" || exit 1
+rm -f "$WORK/system.tar"
 
 PASSPHRASE="$WORK/fde/passphrase"
 VOLUME="$WORK/fde/storage-test.raw"
@@ -119,6 +119,7 @@ boot() {
     rc=$?
     [ "$rc" -eq "$EXIT_SETUP" ] && setup_error "QEMU could not be started"
     bash "$HARLAND_TOOLS/kernel_complaints.sh" "$log" || rc=1
+    root_volume_booted "$log" || rc=1
     if [ "$rc" -ne 0 ]; then
         echo "----- serial tail ($session) -----"
         tail -c 2000 "$log" 2>/dev/null | tr -d '\r'

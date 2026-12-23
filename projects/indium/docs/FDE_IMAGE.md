@@ -140,13 +140,13 @@ passphrase still only ever comes from a file.
 | Variable | Default | What it is |
 |---|---|---|
 | `FDE_VOLUME` | `build/fde/storage.raw` | the storage disk, attached `format=raw` |
-| `FDE_BOOT` | `build/boot/unlock` | the boot volume (`mode=unlock`, `make unlock-image`); QEMU boots `$(FDE_BOOT).img`, packed from that directory |
+| `FDE_BOOT` | `build/boot/unlock` | the boot volume (`mode=unlock`, `make unlock-image`); QEMU boots `$(FDE_BOOT).img`, packed from that directory, with the root pool `$(FDE_BOOT).goliath` |
 | `FDE_QMP` | `build/fde.qmp` | the QMP socket |
 | `QEMU_DISPLAY` | a window | `-display none` for a headless run |
 
-The machine is `make shell`'s, with three differences: the second
-virtio-blk device (the one Goliath reads) is `FDE_VOLUME`, raw, not the
-qcow2 `SHELL_STORAGE`; the display is the std VGA, whose GOP mode the
+The machine is `make shell`'s, with three differences: the storage disk
+(the second virtio-blk device that is not the root pool) is `FDE_VOLUME`,
+raw, not the qcow2 `SHELL_STORAGE`; the display is the std VGA, whose GOP mode the
 loader sets and the unlock client draws on, with the virtio keyboard it
 reads; and a QMP socket at `FDE_QMP`, through which a test types the
 passphrase (`send-key`) and reads the prompt back (`screendump`), as
