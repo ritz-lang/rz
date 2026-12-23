@@ -8,7 +8,7 @@
 #
 #   alpine_tree.py check-image     the packed image has the minirootfs at
 #                                  lx's path, with the pinned digest
-#   linux                          the first run makes the Alpine root from
+#   linux --root                   the first run makes the Alpine root from
 #                                  it and opens ash, as the island's root,
 #                                  at `alpine:...# `
 #   cat /etc/alpine-release        the pinned release
@@ -123,7 +123,7 @@ ALPINE = b"alpine:"
 SESSION_USER = 'su -s /bin/sh "$(awk -F: ' + "'$3 >= 1000 { print $1; exit }'" + ' /etc/passwd)"'
 
 ss.SESSION = [
-    ("linux", "linux makes the Alpine root from the image's minirootfs and opens ash",
+    ("linux --root", "linux makes the Alpine root from the image's minirootfs and opens ash",
      lambda ls: any("making the Alpine root" in line for line in ls)
      and not any(line.startswith("linux:") and "making" not in line for line in ls),
      ALPINE),

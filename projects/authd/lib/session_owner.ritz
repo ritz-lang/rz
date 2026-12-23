@@ -1,0 +1,90 @@
+# session_owner: whose session this is, as the session's own programs read it.
+#
+# authd gives each session a read-only mount of one directory,
+# OWNERS_DIR/<account id>, whose `owner` file is one line:
+#
+#     <id>\t<name>\t<display name>\t<home>\n
+#
+# Every program the session starts inherits the mount. In OWNERS_DIR it sees
+# only its own user's directory, so it learns its user's name and id without
+# a channel to authd or a view of the account store. The record holds
+# nothing secret, and no session can write it.
+#
+# The directory is the account's, not the session's: the kernel keeps every
+# mount's path until the machine stops (harland cap/namespace.ritz), so a
+# path per login would run out.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { list_dir, mkdir_all, path_join, read_file, rename, write_file }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { SplitIter, StrView }
+
+# Where the running system keeps the records: in RAM, gone at a reboot.
+pub const OWNERS_DIR: StrView = "/run/authd/owners"
+const OWNER_FILE: StrView = "owner"
+const OWNER_TEMP: StrView = "owner.new"
+const MAX_ID: i64 = 0xffffffff
+
+# The account a session belongs to. The texts view the account or the
+# record they were read from.
+pub struct SessionOwner
+    id: u32
+    name: StrView
+    display: StrView            # may be empty
+    home: StrView
+
+impl SessionOwner
+    # The record's text. No field may hold a tab or a newline, which an
+    # account's never do.
+    pub fn render(self: @SessionOwner) -> String
+        var out: String = string_new()
+        format_into(@&out, "{self.id}\t{self.name}\t{self.display}\t{self.home}\n")
+        out
+
+# The record in `text`; None when it is not exactly one whole record.
+pub fn parse_owner(text: StrView) -> Option<SessionOwner>
+    let line = text.split_once('\n')?
+    if not line.after.is_empty()
+        return None
+    var fields: SplitIter = line.before.split('\t')
+    let id: i64 = fields.next()?.parse_i64()?
+    let name: StrView = fields.next()?
+    let display: StrView = fields.next()?
+    let home: StrView = fields.next()?
+    if fields.next().is_some() or id < 0 or id > MAX_ID or name.is_empty()
+        return None
+    Some(SessionOwner { id: id as u32, name: name, display: display, home: home })
+
+# Write the record of `owner` under `owners`: the directory to mount in the
+# view of its sessions. A session already running reads the old record or
+# the new one, never a part of either.
+pub fn publish_owner(owners: StrView, owner: SessionOwner) -> Result<String, Errno>
+    var id: String = string_new()
+    format_into(@&id, "{owner.id}")
+    let dir: String = path_join(owners, id.as_view())
+    mkdir_all(dir.as_view())?
+    let temp: String = path_join(dir.as_view(), OWNER_TEMP)
+    let file: String = path_join(dir.as_view(), OWNER_FILE)
+    let text: String = owner.render()
+    write_file(temp.as_view(), text.as_view())?
+    rename(temp.as_view(), file.as_view())?
+    Ok(dir)
+
+# The text of the one record under `owners` that this process can see, for
+# parse_owner; None with no record in view, or with several. A process that
+# sees the whole tree is in no session, yet reads the record while only one
+# account has logged in: the answer names a user and grants nothing.
+pub fn read_session_owner(owners: StrView) -> Option<String>
+    let ids: Vec<String> = match list_dir(owners)
+        Ok(names) => names
+        Err(_) => return None
+    if ids.len() != 1
+        return None
+    let dir: String = path_join(owners, ids[0].as_view())
+    let file: String = path_join(dir.as_view(), OWNER_FILE)
+    match read_file(file.as_view())
+        Ok(text) => Some(text)
+        Err(_) => None

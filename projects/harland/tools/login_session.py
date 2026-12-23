@@ -24,9 +24,10 @@ shell_session.py does (its Console types a byte at a time). The session:
   6. /dev/null: `ls /dev` lists it, `cat /dev/null` prints nothing,
      `echo discarded > /dev/null` is accepted and prints nothing, and a
      second `cat /dev/null` still prints nothing.
-  7. The directories above the session's mounts: `ls /`, `ls /home` and
-     `ls /sys` list only the names that lead to a mount; another user's
-     home, a file of /sys outside /sys/boot and a new file in / are refused.
+  7. The directories above the session's mounts: `ls` of `/`, /home, /sys
+     and /run/authd/owners lists only the names that lead to a mount; another
+     user's home, a file of /sys outside /sys/boot and a new file in / are
+     refused. The session reads the record of its owner and can't write it.
   8. /home/harland is a dataset on the storage disk. BOOT 1 (the disk was
      blank) makes it as the key arrives and writes ~/keepsake; BOOT 2 opens
      it with the key and reads ~/keepsake back, and the kernel counts the
@@ -66,13 +67,20 @@ PASSWORD = "harland"
 LOGIN_ENV = f"/home/{USER} {USER} {USER} /bin/rzsh"
 # authd's account store (projects/authd/lib/store.ritz).
 STORE = "/etc/authd"
+# The session's owner record (projects/authd/lib/session_owner.ritz). USER is
+# the image's one account, so it has the first id.
+OWNERS = "/run/authd/owners"
+OWNER_ID = "1000"
+OWNER = f"{OWNERS}/{OWNER_ID}/owner"
 # The names `ls` prints in the directories above the session's mounts
 # (projects/authd/lib/view.ritz session_mounts). /share is a mount too, but
 # it is not in this image, so it is not listed.
 PASSAGES = {
-    "/": ["bin/", "dev/", "etc/", "home/", "sys/", "tmp/", "usr/"],
+    "/": ["bin/", "dev/", "etc/", "home/", "run/", "sys/", "tmp/", "usr/"],
     "/home": [f"{USER}/"],
     "/sys": ["boot/"],
+    "/run": ["authd/"],
+    OWNERS: [f"{OWNER_ID}/"],
 }
 # Beside the way to a mount. Another user's home gets the same answer whether
 # or not it is there.
@@ -82,6 +90,8 @@ REFUSED = {
     "ls /var": "ls: cannot access '/var'",
     "cat /sys/klog": "cat: /sys/klog: Operation not permitted",
     "echo x > /new": "rzsh: cannot create /new",
+    f"echo forged > {OWNER}": f"rzsh: cannot create {OWNER}",
+    f"echo x > {OWNERS}/1001": f"rzsh: cannot create {OWNERS}/1001",
 }
 KEEPSAKE = f"/home/{USER}/keepsake"
 KEEPSAKE_TEXT = "still-here-after-the-reboot"
@@ -231,6 +241,9 @@ class Session:
                           f"lists exactly {' '.join(names)}")
         for line, refusal in REFUSED.items():
             self.run_line(line, lambda p, refusal=refusal: p == [refusal], "refused")
+        self.run_line(f"cat {OWNER}",
+                      lambda p: len(p) == 1 and p[0].split()[:2] == [OWNER_ID, USER],
+                      "names the session's owner")
         if self.boot == 1:
             self.run_line(f"echo {KEEPSAKE_TEXT} > {KEEPSAKE}", lambda p: p == [],
                           "writes a file in the home")

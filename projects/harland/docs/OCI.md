@@ -195,7 +195,8 @@ container (IH-D3, C12):
   that is set-group-ID. Images that check ownership, like postgres with its
   data dir, work.
 - A file with no entry (created outside lx) reports the container's default
-  user. The table is read when the guest starts and written back, aside
+  user. In a login's Alpine root, which `linux` and `linux --root` both
+  start in, it reports root, and in the bound home the login's account. The table is read when the guest starts and written back, aside
   and renamed into place, when it ends. Nothing outside the island reads
   it.
 - **In lx now:** the table is `lx/lib/owners.ritz`; `linux` seeds it from

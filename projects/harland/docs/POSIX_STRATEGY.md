@@ -66,8 +66,8 @@ bounded by that process's capabilities.
   far as real programs need them (the L8 list).
 - **POSIX inside, capabilities outside.** lxk keeps POSIX's model *within*
   the VM: Linux processes see uids, mode bits and signals. None of it
-  leaks out. The session's user is uid 1000, `/etc/passwd` is generated
-  from authd, and the mode bits lxk reports are its own. What a Linux
+  leaks out. The session's user has the id of their authd account,
+  `/etc/passwd` is generated from authd, and the mode bits lxk reports are its own. What a Linux
   process can actually reach is whatever the lx host process was granted.
   A Linux binary running as "root" inside lx holds no more authority than
   the island it runs in.

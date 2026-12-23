@@ -80,6 +80,9 @@ login, and needs an administrator's password. In a store with no
 administrator nobody could give one, so there `grant` asks for none: whoever
 holds the file decides. authd takes no such request over its channel.
 
+A session also gets a read-only record of its own account's id, name, display
+name and home, at `/run/authd/owners/<id>/owner` (`lib/session_owner.ritz`).
+
 `--phrase` chooses the personal phrase up front, for an image whose first
 login is scripted.
 

@@ -283,7 +283,8 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
   from the whole tree is a mount, which no narrower capability above it
   reaches. A login session gets eight ([`../../authd/lib/view.ritz`](../../authd/lib/view.ritz)):
   `/bin`, `/usr`, `/etc`, `/share` and `/sys/boot` read-only, `/dev`, its
-  home and `/tmp` read-write. The directories above a mount (`/`, `/home`,
+  home and `/tmp` read-write; authd adds a read-only `/run/authd/owners/<id>`,
+  which says whose session it is. The directories above a mount (`/`, `/home`,
   `/sys`) can be listed, stat'ed and entered, and show only the names that
   lead to a mount.
 - **Not gated today:** which binary in the namespace a spawn may start
@@ -453,7 +454,11 @@ Harland is POSIX-*shaped*, not POSIX. The strategy is
   - the VM itself (boot memory, vCPUs, the run loop, the hypercall ring) is
     [`../libvm`](../libvm), which knows nothing of Linux: `lx` answers its
     guest's own requests through `libvm.serve`'s `ExitHandler`;
-  - `linux` opens an Alpine shell; `linux CMD...` runs one command;
+  - `linux` opens an Alpine shell; `linux CMD...` runs one command. Both run
+    as the login's account, by its name and id
+    ([`../../authd/lib/session_owner.ritz`](../../authd/lib/session_owner.ritz)).
+    `linux --root [CMD...]` runs as the Alpine root's own root, which
+    installs packages: `linux --root apk add tree`;
   - the Alpine root is the login's `$HOME/.linux/alpine`; `linux` refuses to
     start when `HOME` is unset or not a directory in `/home`;
   - the guest sees the login's home at the same path and nothing else of the

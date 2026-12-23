@@ -220,7 +220,10 @@ authd's `session_view` (`authd/lib/view.ritz`) makes the eight mounts a
 session is spawned with, exact-caps: `/bin`, `/usr`, `/etc` and `/share`
 read-only; `/dev` (a terminal's pty), the home and `/tmp` read-write; and
 `/sys/boot` read-only, for `uname`. sshd gives a login's session the same
-view. The directories above the mounts (`/`, `/home`, `/sys`) are
+view. authd's sessions also get `/run/authd/owners/<id>` read-only, one
+line naming the session's account (`authd/lib/session_owner.ritz`): how a
+program such as `linux` learns whose session it is in, with no channel to
+authd and no view of the store. The directories above the mounts (`/`, `/home`, `/sys`) are
 *passages* (`cap_ns_view`): a session can stat, list and enter one, and sees
 in it only the names that lead to its mounts and exist. The names come from
 its own capabilities, never from the real directory, and a passage carries

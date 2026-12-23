@@ -15,17 +15,21 @@
 #                   with no hint to rebuild the image.
 #   login           the shell machine in mode=login, with two accounts made
 #                   by authd's adduser. harland is an administrator given
-#                   HYPERVISOR by authd's grant. Its session reaches its own
-#                   home and not /home. `linux` makes the Alpine
-#                   root in that home and opens ash; `linux apk add` installs
-#                   a package from tools/alpine_mirror.py into it, and the
-#                   package runs. With HOME elsewhere `linux` refuses.
+#                   HYPERVISOR by authd's grant, and the store's second
+#                   account, so its id is not the 1000 lxk falls back on.
+#                   Its session reaches its own home and not /home. `linux`
+#                   makes the Alpine root in that home and opens ash as
+#                   harland; `linux id` prints harland's own name and id,
+#                   and a file each user makes is its own in the next guest.
+#                   `linux --root apk add` installs a package from
+#                   tools/alpine_mirror.py, which then runs. With HOME
+#                   elsewhere `linux` refuses.
 #                   Then guest, which has no grant, logs in:
 #                   `linux` and `lx` refuse, naming what the login lacks,
 #                   and make no root.
 #   desktop         harland and the same machine with a display, in the
 #                   mode=prism-v2 the release image boots: the greeter's
-#                   login, then `linux` and `apk add` typed in prismterm
+#                   login, then `linux --root` and `apk add` typed in prismterm
 #                   (prism_m1.py linux).
 #
 # The login boots run authd's host adduser, which the gate builds with
@@ -49,6 +53,9 @@ HARLAND_DIR="$PROJECTS_DIR/harland"
 ADDUSER="$PROJECTS_DIR/authd/build/debug/adduser"
 GRANT="$PROJECTS_DIR/authd/build/debug/grant"
 ACCOUNT=harland
+# The administrator that makes ACCOUNT, and so has the first id.
+FIRST_ACCOUNT=operator
+ACCOUNT_ID=1001
 # An account with no grants.
 UNGRANTED=guest
 # What the login installs with apk.
@@ -120,7 +127,10 @@ LOGIN_ESP="$WORK/login-esp"
 # capability a session can hold; with a phrase, which the greeter asks a first
 # login without one for.
 mkdir -p "$WORK/authd"
-printf '%s\n' "$ACCOUNT" | "$ADDUSER" --store "$WORK/authd" --admin --phrase "harland was here" "$ACCOUNT" >/dev/null \
+printf '%s\n' "$FIRST_ACCOUNT" | "$ADDUSER" --store "$WORK/authd" --admin "$FIRST_ACCOUNT" >/dev/null \
+    || { echo "FAIL: adduser could not make the $FIRST_ACCOUNT account"; exit 1; }
+printf '%s\n' "$ACCOUNT" "$FIRST_ACCOUNT" | "$ADDUSER" --store "$WORK/authd" --as "$FIRST_ACCOUNT" --admin \
+    --phrase "harland was here" "$ACCOUNT" >/dev/null \
     || { echo "FAIL: adduser could not make the $ACCOUNT account"; exit 1; }
 printf '%s\n' "$ACCOUNT" | "$GRANT" --store "$WORK/authd" --as "$ACCOUNT" --hypervisor "$ACCOUNT" >/dev/null \
     || { echo "FAIL: grant could not give $ACCOUNT HYPERVISOR"; exit 1; }
@@ -258,11 +268,11 @@ print(s.getsockname()[1])')"
 # login_boot: the login boot, driven as login_session.py drives its own.
 login_boot() {
     python3 - "$WORK/shell_lx_login.log" "$TIMEOUT" "$WORK/login.argv" "$HARLAND_DIR/tools" \
-        "$ACCOUNT" "$MIRROR_PORT" "$PACKAGE" "$UNGRANTED" <<'PY'
+        "$ACCOUNT" "$MIRROR_PORT" "$PACKAGE" "$UNGRANTED" "$ACCOUNT_ID" <<'PY'
 import re
 import sys
 
-log, timeout, argv_file, tools_dir, account, mirror_port, package, ungranted = sys.argv[1:9]
+log, timeout, argv_file, tools_dir, account, mirror_port, package, ungranted, account_id = sys.argv[1:10]
 sys.path.insert(0, tools_dir)
 import login_session as login
 from shell_session import NETD_CONFIGURED, PROMPT
@@ -308,11 +318,25 @@ class LinuxLogin(login.Session):
         if not opened:
             return 1
         self.run_line("echo shell-$((6 * 7)); id -u",
-                      lambda ls: "shell-42" in ls and "0" in ls, "the shell runs commands", ALPINE)
+                      lambda ls: "shell-42" in ls and account_id in ls,
+                      "the shell runs commands as the account", ALPINE)
         self.run_line("exit", lambda ls: not any("linux:" in line for line in ls), "back to rzsh")
-        self.run_line(f"linux sh -c 'echo {REPOSITORY} > /etc/apk/repositories'",
+        self.run_line("linux id", lambda ls: any(
+            line.startswith(f"uid={account_id}({account}) gid={account_id}({account})") for line in ls),
+                      "the user's own name and id")
+        self.run_line("linux --root id", lambda ls: any(line.startswith("uid=0(root)") for line in ls),
+                      "root when asked")
+        self.run_line("linux sh -c ': > /etc/mine'",
+                      lambda ls: any("Permission denied" in line for line in ls),
+                      "the user may not write root's /etc")
+        self.run_line("linux --root sh -c ': > /etc/roots; : > ~/roots'", lambda ls: ls == [],
+                      "root makes a file in /etc and one in the home")
+        self.run_line(f"linux stat -c %u:%n /etc/roots {HOME}/roots {HOME}",
+                      lambda ls: ls == ["0:/etc/roots", f"0:{HOME}/roots", f"{account_id}:{HOME}"],
+                      "each is root's in the next guest, and the home is the user's")
+        self.run_line(f"linux --root sh -c 'echo {REPOSITORY} > /etc/apk/repositories'",
                       lambda ls: ls == [], "names the mirror")
-        self.run_line(f"linux apk add --no-progress {package}",
+        self.run_line(f"linux --root apk add --no-progress {package}",
                       lambda ls: any(f"Installing {package} " in line for line in ls)
                       and not any("ERROR" in line for line in ls), "installs the package")
         self.run_line(f"linux {package} /etc/apk",
@@ -334,7 +358,7 @@ class LinuxLogin(login.Session):
         self.answer(ungranted, ungranted)
         if not self.check(self.expect(PROMPT) is not None, f"{ungranted} logs in", self.con.buf):
             return
-        for line, name in (("linux", "linux"), ("linux apk add tree", "linux"),
+        for line, name in (("linux", "linux"), ("linux --root apk add tree", "linux"),
                            ("lx /bin/busybox true", "lx")):
             self.run_line(line, lambda ls, name=name: f"{name}: {NOT_GRANTED}" in ls
                           and not any("making" in row for row in ls), "refused, naming the grant")

@@ -30,7 +30,7 @@ import libvm.pt { LEAF_SUP, PTE_ADDR, PTE_P, PTE_PS, PTE_U, TABLE_FLAGS, Tables,
 import libvm.stub { mail_read, write_tss_desc }
 
 import lib.args {
-    ARGV_CAP, Accounts, GuestUser, read_account_file, read_account_source, read_arg,
+    ARGV_CAP, Accounts, GuestUser, read_account, read_account_file, read_account_source, read_arg,
     read_arg_count, read_bind, read_bind_count, read_nic, read_cwd, read_env,
     read_env_count, read_launch_path, read_root, read_user, ENV_CAP,
 }
@@ -74,6 +74,7 @@ import lib.shm {
 import lib.prctl { Persona, PrctlOp, TASK_NAME_BYTES, decode_prctl }
 import lib.owners {
     is_owner_file, Owner, OwnerTable, OWNERS_GUEST_PATH, OWNERS_MAGIC, OWNERS_TEMP_GUEST_PATH,
+    UnlistedOwners,
 }
 import lib.synth {
     PID_LIMIT, MapRow, Node, NodeClass, SynthHit, TaskView, fd_dirents, proc_self_fd, readlink_bytes, synth_dirents,
@@ -1128,9 +1129,9 @@ fn deliver_stat(target: StatTarget, raw: [u8]) -> i64
             copy_to_user_at(va, @out, 0, out.len)
 
 # Who owns each file of the guest (lib.owners), keyed as g_names keys a
-# file, and who owns a file with no entry: the user the guest started as.
+# file, and who owns a file with no entry.
 var g_owners: OwnerTable
-var g_default_owner: Owner
+var g_unlisted: UnlistedOwners
 # Whether end_guest writes the table back: the root is an island's, and
 # its table read whole or was not there yet.
 var g_owners_kept: bool
@@ -1146,35 +1147,48 @@ const GROUP_EXEC: u32 = 8
 fn synth_owner() -> Owner
     Owner { uid: 0, gid: 0 }
 
-fn owner_of(key: u64) -> Owner
-    match g_owners.get(key)
-        Some(o) => o
-        None => g_default_owner
+# A file as the owner table knows it.
+struct OwnedFile
+    key: u64
+    unlisted: Owner         # whose it is while the table has no entry for it
 
-# The key of the file at g_path[0..n]: past a final link when `follow`.
-fn owner_key_at(n: i64, follow: bool) -> u64
-    g_names.inode(if follow then followed_ino(n) else path_ino(@g_path, n))
+fn owner_of(file: OwnedFile) -> Owner
+    g_owners.get(file.key).unwrap_or(file.unlisted)
+
+fn unlisted_owner(path: StrView) -> Owner
+    g_unlisted.at(g_binds.holds(path))
+
+# The file at the absolute, normalised guest path `path`.
+fn owned_file(path: StrView) -> OwnedFile
+    let key: u64 = g_names.inode(path_ino(path.as_bytes(), path.len))
+    OwnedFile { key: key, unlisted: unlisted_owner(path) }
+
+# The file at g_path[0..n]: past a final link when `follow`.
+fn owned_file_at(n: i64, follow: bool) -> OwnedFile
+    if not follow
+        return owned_file(bytes_view(@g_path, n))
+    let path: PathBuf = followed_path(n)
+    owned_file(path.view())
+
+# Record that `owner` owns `file`. The table keeps an owner only when the
+# file would not be its without an entry. A full table leaves the file as
+# if it were not listed.
+fn record_owner(file: OwnedFile, owner: Owner)
+    if g_owners.get(file.key).is_none() and same_owner(owner, file.unlisted)
+        return
+    match g_owners.set(file.key, owner)
+        Ok(_) => pass
+        Err(_) => pass
 
 fn same_owner(a: Owner, b: Owner) -> bool
     a.uid == b.uid and a.gid == b.gid
 
 # Record that the task made the file at g_path[0..n]: it owns it, and its
-# group is the directory's when the directory is set-group-ID. The table
-# keeps only an owner that is not the default. A full table leaves the
-# file to the default user.
+# group is the directory's when the directory is set-group-ID.
 fn record_created(n: i64, dir: DirInfo)
     let creds: Creds = g_tasks[g_cur].creds
     let gid: u32 = if (dir.perm & S_ISGID) != 0 then dir.owner.gid else creds.egid
-    let owner: Owner = Owner { uid: creds.euid, gid: gid }
-    let key: u64 = owner_key_at(n, false)
-    match g_owners.get(key)
-        Some(_) => pass
-        None =>
-            if same_owner(owner, g_default_owner)
-                return
-    match g_owners.set(key, owner)
-        Ok(_) => pass
-        Err(_) => pass
+    record_owner(owned_file_at(n, false), Owner { uid: creds.euid, gid: gid })
 
 # The directory a guest path is in: its owner and permission bits.
 struct DirInfo
@@ -1192,8 +1206,7 @@ fn parent_dir(n: i64) -> Result<DirInfo, i64>
     let got: i64 = hypercall(NATIVE_STAT, @host.bytes[0] as i64, host.len, @st as i64, 0)
     if got < 0
         return Err(got)
-    let key: u64 = g_names.inode(path_ino(parent.as_bytes(), parent.len))
-    Ok(DirInfo { owner: owner_of(key), perm: st.perm })
+    Ok(DirInfo { owner: owner_of(owned_file(parent)), perm: st.perm })
 
 # 0 when the task may add a name to the directory `dir`, else EACCES.
 fn may_change(dir: DirInfo) -> i64
@@ -1226,6 +1239,16 @@ fn island_root() -> bool
     let root: StrView = g_root.view()
     root.len > 0 and not root.eq("/")
 
+# Whose this guest's unlisted files are, when its first process is `first`
+# and the session's account is `account`.
+fn unlisted_owners(first: u32, account: u32) -> UnlistedOwners
+    match g_accounts
+        Accounts.Session =>
+            if island_root()
+                return UnlistedOwners.of_login(account)
+        Accounts.Image => pass
+    UnlistedOwners.all(Owner { uid: first, gid: first })
+
 # The host path of `guest`, a reserved name host_of_view refuses.
 fn owner_file_host(guest: StrView) -> Result<PathBuf, i64>
     match host_path(g_root.view(), @g_binds, guest)
@@ -1246,7 +1269,7 @@ fn read_owner_run(fd: i64, want: i64) -> i64
     got
 
 # Read the island's owner table. A root with none starts an empty one; a
-# table that does not read leaves every file to the default user and is
+# table that does not read leaves every file unlisted and is
 # never written over.
 fn load_owners()
     g_owners.clear()
@@ -1274,7 +1297,7 @@ fn load_owners()
     let _closed: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
     if not whole
         g_owners.clear()
-        log_text("lxk: the island's owner table does not read; the default user owns every file\n")
+        log_text("lxk: the island's owner table does not read; its files have their usual owners\n")
         return
     g_owners_kept = true
 
@@ -1325,7 +1348,8 @@ fn save_owners()
             return
     log_text("lxk: the island's owner table could not be written\n")
 
-fn stat_to_user(statbuf: StatTarget) -> i64
+# `unlisted` owns the file when the owner table has no entry for it.
+fn stat_to_user(statbuf: StatTarget, unlisted: Owner) -> i64
     let kind: FileKind = g_stat.kind
     let size: u64 = g_stat.size
     let ino: u64 = g_names.inode(g_stat.ino)
@@ -1334,7 +1358,7 @@ fn stat_to_user(statbuf: StatTarget) -> i64
     var raw: [144]u8 = [0; 144]
     if not write_linux_stat(@raw, stat_class(kind), Some(g_stat.perm), ino, size, sec, nsec)
         return EFAULT
-    let owner: Owner = owner_of(ino)
+    let owner: Owner = owner_of(OwnedFile { key: ino, unlisted: unlisted })
     if not put_stat_owner(@raw, owner.uid, owner.gid)
         return EFAULT
     match g_names.access(ino)
@@ -1369,10 +1393,10 @@ fn synth_stat(node: Node, statbuf: StatTarget) -> i64
 # The host stat already checked the path. When it has no inode number,
 # follow final symlinks before deriving one so that stat of the link
 # agrees with stat of its target. lstat keeps the link's own number.
-fn followed_ino(n: i64) -> u64
+fn followed_path(n: i64) -> PathBuf
     var path: PathBuf = match guest_absolute("/", bytes_view(@g_path, n))
         Ok(p) => p
-        Err(_) => return path_ino(@g_path, n)
+        Err(_) => unreachable("a resolved path fits a PathBuf")
     for depth in 0..40
         let host: PathBuf = match host_of_view(path.view())
             Ok(hp) => hp
@@ -1389,7 +1413,7 @@ fn followed_ino(n: i64) -> u64
         match link_destination(path.view(), target.view())
             Ok(next) => path = next
             Err(_) => break
-    path_ino(@path.bytes, path.len)
+    path
 
 # `nr` is NATIVE_STAT, which follows a final link, or NATIVE_LSTAT.
 fn host_stat(nr: i64, n: i64, statbuf: StatTarget) -> i64
@@ -1399,9 +1423,14 @@ fn host_stat(nr: i64, n: i64, statbuf: StatTarget) -> i64
     let got: i64 = hypercall(nr, @host.bytes[0] as i64, host.len, @g_stat as i64, 0)
     if got < 0
         return got
+    var path: PathBuf = PathBuf.empty()
+    if nr == NATIVE_STAT
+        path = followed_path(n)
+    else if path.set(bytes_view(@g_path, n)).is_err()
+        return ENAMETOOLONG
     if g_stat.ino == 0
-        g_stat.ino = if nr == NATIVE_STAT then followed_ino(n) else path_ino(@g_path, n)
-    stat_to_user(statbuf)
+        g_stat.ino = path_ino(@path.bytes, path.len)
+    stat_to_user(statbuf, unlisted_owner(path.view()))
 
 fn host_fstat(host: i64, statbuf: StatTarget, path: [u8], path_n: i64) -> i64
     let got: i64 = hypercall(NATIVE_FSTAT, host, @g_stat as i64, 0, 0)
@@ -1409,7 +1438,7 @@ fn host_fstat(host: i64, statbuf: StatTarget, path: [u8], path_n: i64) -> i64
         return got
     if g_stat.ino == 0 and path_n > 0
         g_stat.ino = path_ino(path, path_n)
-    stat_to_user(statbuf)
+    stat_to_user(statbuf, unlisted_owner(bytes_view(path, path_n)))
 
 fn fstat_fd(fd: u64, statbuf: StatTarget) -> i64
     let slot: i64 = fd_slot(fd)
@@ -1591,7 +1620,7 @@ fn adjusted_flags(n: i64, host: @PathBuf, flags: u64) -> Result<u64, i64>
 # Whether the task may `want` the file at g_path[0..n], past a final link,
 # whose permission bits are `perm`.
 fn file_allows(n: i64, perm: u32, target: Target, want: u64) -> bool
-    let owner: Owner = owner_of(owner_key_at(n, true))
+    let owner: Owner = owner_of(owned_file_at(n, true))
     g_tasks[g_cur].creds.may_access(owner, perm, target, want, Ids.Effective)
 
 # `.lx<n>` into `dest`. -1 when it does not fit.
@@ -3247,7 +3276,7 @@ fn access_copied(n: i64, mode: u64, flags: u64) -> i64
                 return got
             let follow: bool = (flags & AT_SYMLINK_NOFOLLOW) == 0
             let directory: bool = g_stat.kind == FileKind.Dir
-            let owner: Owner = owner_of(owner_key_at(n, follow))
+            let owner: Owner = owner_of(owned_file_at(n, follow))
             permits(owner, g_stat.perm, target_of(directory), mode, flags)
 
 # 0 when the caller may `mode` a file with permission bits `perm`, EACCES
@@ -3318,8 +3347,9 @@ fn linux_unlinkat(dirfd: u64, path_va: u64, flags: u64) -> i64
     let dir: DirInfo = match parent_dir(n)
         Ok(d) => d
         Err(e) => return e
-    let key: u64 = owner_key_at(n, false)
-    let allowed: i64 = may_remove(dir, owner_of(key))
+    let file: OwnedFile = owned_file_at(n, false)
+    let key: u64 = file.key
+    let allowed: i64 = may_remove(dir, owner_of(file))
     if allowed < 0
         return allowed
     if flags == AT_REMOVEDIR
@@ -3416,7 +3446,8 @@ fn two_names(nr: i64, olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
     let allowed: i64 = may_name(nr, kept, to_n, @to_host)
     if allowed < 0
         return allowed
-    let before: u64 = g_names.inode(src)
+    let before: OwnedFile = owned_file(bytes_view(@g_dest, kept))
+    let owner: Owner = owner_of(before)
     let rc: i64 = hypercall(
         nr, @from_host.bytes[0] as i64, from_host.len, @to_host.bytes[0] as i64, to_host.len
     )
@@ -3425,8 +3456,10 @@ fn two_names(nr: i64, olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
             g_names.link(src, dst)
         else
             g_names.rename(src, dst)
-            g_owners.rename(before, g_names.inode(dst))
+            g_owners.rename(before.key, g_names.inode(dst))
             g_shm.forget_all()
+        # A name in the home and one outside it differ in whose they are unlisted.
+        record_owner(owned_file(bytes_view(@g_path, to_n)), owner)
     rc
 
 # 0 when the task may make the name g_path[0..to_n] for the file
@@ -3441,7 +3474,7 @@ fn may_name(nr: i64, from_n: i64, to_n: i64, to_host: @PathBuf) -> i64
     if into < 0 or nr == NATIVE_LINK
         return into
     if host_has(to_host)
-        let over: i64 = may_remove(to_dir, owner_of(owner_key_at(to_n, false)))
+        let over: i64 = may_remove(to_dir, owner_of(owned_file_at(to_n, false)))
         if over < 0
             return over
     var target: [GUEST_PATH_CAP]u8
@@ -3452,12 +3485,12 @@ fn may_name(nr: i64, from_n: i64, to_n: i64, to_host: @PathBuf) -> i64
     if moved < 0
         return moved
     let from_dir: Result<DirInfo, i64> = parent_dir(from_n)
-    let from_key: u64 = owner_key_at(from_n, false)
+    let from_file: OwnedFile = owned_file_at(from_n, false)
     let back: i64 = take_bytes(@target, to_kept, @g_path)
     if back < 0
         return back
     match from_dir
-        Ok(d) => may_remove(d, owner_of(from_key))
+        Ok(d) => may_remove(d, owner_of(from_file))
         Err(e) => e
 
 fn linux_renameat(olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
@@ -3537,13 +3570,13 @@ fn linux_fchmod(fd: u64, mode: u64) -> i64
 # 0 when the task may change the mode of the file at g_path[0..n]: root
 # or its owner. EPERM otherwise.
 fn may_chmod(n: i64, follow: bool) -> i64
-    if g_tasks[g_cur].creds.may_chmod(owner_of(owner_key_at(n, follow))) then 0 else EPERM
+    if g_tasks[g_cur].creds.may_chmod(owner_of(owned_file_at(n, follow))) then 0 else EPERM
 
 # The bits a chmod to `mode` sets on the file at g_path[0..n]: a task
 # outside the file's group cannot make it set-group-ID, as on Linux.
 fn mode_kept(n: i64, mode: u64) -> u64
     let creds: Creds = g_tasks[g_cur].creds
-    let group: u32 = owner_of(owner_key_at(n, true)).gid
+    let group: u32 = owner_of(owned_file_at(n, true)).gid
     if creds.privileged() or creds.in_group(group)
         return mode
     mode & ((S_ISGID as u64) ^ U64_MAX)
@@ -3606,8 +3639,8 @@ fn linux_fchown(fd: u64, uid: u64, gid: u64) -> i64
 fn chown_path(n: i64, follow: bool, uid: u64, gid: u64) -> i64
     let new_uid: u32 = (uid & 0xFFFFFFFF) as u32
     let new_gid: u32 = (gid & 0xFFFFFFFF) as u32
-    let key: u64 = owner_key_at(n, follow)
-    let was: Owner = owner_of(key)
+    let file: OwnedFile = owned_file_at(n, follow)
+    let was: Owner = owner_of(file)
     if not g_tasks[g_cur].creds.may_chown(was, new_uid, new_gid)
         return EPERM
     if new_uid == ID_KEEP and new_gid == ID_KEEP
@@ -3616,7 +3649,7 @@ fn chown_path(n: i64, follow: bool, uid: u64, gid: u64) -> i64
         uid: if new_uid == ID_KEEP then was.uid else new_uid,
         gid: if new_gid == ID_KEEP then was.gid else new_gid,
     }
-    match g_owners.set(key, owner)
+    match g_owners.set(file.key, owner)
         Ok(_) => pass
         Err(_) => return ENOSPC
     drop_set_id_bits(n, follow)
@@ -13438,19 +13471,23 @@ fn boot_guest() -> i64
         Some(_) => pass
         None => return stop()
     boot_task()
-    match read_user(setup_page)
+    match read_account_source(setup_page)
+        Ok(whose) => g_accounts = whose
+        Err(_) => return stop()
+    let account: u32 = match read_account(setup_page)
+        Ok(id) => id.unwrap_or(SESSION_UID as u32)
+        Err(_) => return stop()
+    let first: u32 = match read_user(setup_page)
         Ok(user) =>
             match user
-                GuestUser.Root => g_tasks[0].creds = Creds.of(0, 0)
-                GuestUser.Session => pass
+                GuestUser.Root => 0
+                GuestUser.Session => account
         Err(_) => return stop()
-    g_default_owner = Owner { uid: g_tasks[0].creds.euid, gid: g_tasks[0].creds.egid }
+    g_tasks[0].creds = Creds.of(first, first)
+    g_unlisted = unlisted_owners(first, account)
     load_owners()
     match read_nic(setup_page)
         Ok(nic) => g_nic = nic
-        Err(_) => return stop()
-    match read_account_source(setup_page)
-        Ok(whose) => g_accounts = whose
         Err(_) => return stop()
     match read_cwd(setup_page)
         Ok(cwd) =>

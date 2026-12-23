@@ -17,8 +17,9 @@
 #     /sys/proc (`cat /sys/proc/<pid>/job` is refused);
 #   - the shell has the account's HOME, USER, LOGNAME and SHELL;
 #   - /dev/null is listed in /dev, reads empty and takes a `>` redirection;
-#   - `ls /`, `ls /home` and `ls /sys` list only the names that lead to the
-#     session's mounts, and what is beside them is refused;
+#   - `ls` of `/`, /home, /sys and /run/authd/owners lists only the names that
+#     lead to the session's mounts, and what is beside them is refused;
+#   - the session reads the record of its owner and can't write it;
 #   - the home is a dataset of the storage disk under the account's key:
 #     made at the first boot's login, where ~/keepsake is written, locked at
 #     its logout, and opened at a second boot's login, which reads the file

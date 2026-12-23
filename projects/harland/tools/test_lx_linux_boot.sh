@@ -10,8 +10,8 @@
 #                                  (status 130), exit
 #   linux id ada                   the last account of the image's authd
 #                                  store, over 2048 bytes long, by its id
-#   linux sh -c 'echo ... > /etc/apk/repositories'
-#   linux apk add --no-progress tree   fetched from tools/alpine_mirror.py
+#   linux --root sh -c 'echo ... > /etc/apk/repositories'
+#   linux --root apk add --no-progress tree   fetched from tools/alpine_mirror.py
 #   linux tree /etc/apk            the package runs
 #   rzsh, with ~/.rzshrc putting Alpine's bins on PATH: a native echo
 #     piped into Linux `wc -w > wc.out`, `sh -c 'exit 7'` and a Ctrl-C'd
@@ -23,7 +23,7 @@
 #
 # Boot 3 (`-- stage=net`), the same disk again: lx/guest/nettest checks
 # /proc/net/dev and the interface ioctls, and `linux ip addr` and `linux
-# ifconfig` show eth0 at netd's lease; then `linux apk add git curl`
+# ifconfig` show eth0 at netd's lease; then `linux --root apk add git curl`
 # (the mirror serves them and what they need), then `curl` and `wget` fetch a file
 # over HTTPS from tools/lx_net_fixture.py on the host's
 # 127.0.0.1:FIXTURE_PORT and `git clone` copies a C project. make builds it with tcc and ar,
@@ -365,7 +365,7 @@ if stage == "install":
         b"Linux ",
         b"linuxinit: uname ok",
         b"linuxinit: note ok",
-        b"alpine:~# ",
+        b"alpine:~$ ",
         b"x86_64",
         b"status-130",
         b"linuxinit: shell ok",

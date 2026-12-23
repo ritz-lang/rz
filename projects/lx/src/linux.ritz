@@ -1,7 +1,11 @@
 # linux: an Alpine shell, or one Alpine command, in this terminal.
 #
-#   linux                 an interactive shell, prompt `alpine:~# `
+#   linux                 an interactive shell, prompt `alpine:~$ `
 #   linux CMD [ARGS...]   run CMD in the Alpine root; its exit code is ours
+#   linux --root [CMD]    the same as the Alpine root's own root, which
+#                         installs packages: `linux --root apk add tree`
+#
+# The guest runs as the login's account, by its name and id.
 #
 # The guest's `/` is the login's Alpine root (lib.linuxcmd alpine_home),
 # made from the image's minirootfs on the first run. The login's home is at
@@ -21,7 +25,7 @@ import ritzlib.span { Span, span_from_strview }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
-import lib.args { Accounts, Bind, GuestSetup, GuestUser }
+import lib.args { Accounts, Bind, GuestSetup }
 import lib.guestpath { Binds, PathBuf, guest_absolute, host_path }
 import lib.linuxcmd {
     AlpineHome, Invocation, LinuxError, EXIT_NOT_STARTED, LXK_PATH, MEMORY_VAR, MINIROOTFS,
@@ -32,9 +36,10 @@ import lib.rootfs { inflate_rootfs, seed_owners, unpack_rootfs, write_owners }
 
 import lib.etcnet { resolv_conf }
 import lib.netlink { lease_dns_server, network_up, uplink_nic }
-import lib.launch { GuestEnv, guest_env, require_vm, run_in_terminal }
+import lib.launch { GuestEnv, guest_env, require_vm, run_in_terminal, session_uid }
+import lib.session_owner { OWNERS_DIR }
 
-# How long `linux apk add` waits for netd's lease before it says there is
+# How long `linux --root apk add` waits for netd's lease before it says there is
 # no network.
 const LEASE_WAIT_MS: i64 = 5000
 # The table ensure_root seeds: too large for the stack.
@@ -59,9 +64,7 @@ fn start(args: Span<StrView>, login: @AlpineHome) -> Result<i32, LinuxError>
     require_vm()?
     var shell_argv: [2]StrView = ["sh", "-i"]
     let shell_words: Span<StrView> = @shell_argv
-    let words: Span<StrView> = match invocation
-        Invocation.Shell => shell_words
-        Invocation.Run(typed) => typed
+    let words: Span<StrView> = invocation.command.unwrap_or(shell_words)
     match package_to_fetch(words)
         Some(pkg) =>
             if not network_up(LEASE_WAIT_MS)
@@ -77,18 +80,18 @@ fn start(args: Span<StrView>, login: @AlpineHome) -> Result<i32, LinuxError>
         Ok(path) => path
         Err(_) => string_new()
     let start_in: StrView = login.guest_cwd(host_cwd.as_view())
-    let exe: PathBuf = match invocation
-        Invocation.Shell => command_path(login, SHELL, start_in)?
-        Invocation.Run(_) => command_path(login, words[0], start_in)?
+    let program: StrView = if invocation.command.is_none() then SHELL else words[0]
+    let exe: PathBuf = command_path(login, program, start_in)?
     let env: GuestEnv = guest_env(login.home.as_view())
     var env_views: [5]StrView = env.views()
     let memory: u64 = guest_memory_of(env_get(MEMORY_VAR))?
     let binds: [1]Bind = [login.bind()]
     let setup = GuestSetup {
         cpus: 2, root: root, cwd: start_in, env: @env_views, binds: @binds, memory: memory,
-        user: GuestUser.Root,
+        user: invocation.user,
         nic: uplink_nic(),
         accounts: Accounts.Session,
+        account: session_uid(OWNERS_DIR),
     }
     let lxk: String = match read_file(LXK_PATH)
         Ok(text) => text
