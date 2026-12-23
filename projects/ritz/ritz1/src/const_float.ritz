@@ -12,6 +12,7 @@ import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 import ast
 import ast_helpers
+import const_fault
 
 # The float type a use of const `c` has: F32 or F64 for a float const,
 # TypeKind.Void for any other const or none.
@@ -31,55 +32,64 @@ pub fn const_use_slot(c: *ConstEntry) -> TypeKind
         return TypeKind.Struct
     TypeKind.I64
 
-# The value of float const `c`, before any rounding to f32: None when `c` is
-# no float const, or its initializer does not fold or names `c` again.
-pub fn const_float_value(consts: *ConstEntry, c: *ConstEntry) -> Option<f64>
+# The value of float const `c`, before any rounding to f32.  UnknownName when
+# `c` is no float const or its initializer names `c` again.
+pub fn const_float_value(consts: *ConstEntry, c: *ConstEntry) -> Result<f64, ConstFault>
     if const_float_slot(c) == TypeKind.Void or c.fold_state == ConstFold.Active
-        return None
+        return Err(ConstFault.UnknownName(if c == null then "" else c.name))
     let was: ConstFold = c.fold_state
     c.fold_state = ConstFold.Active
     let names: ConstNames = const_names_in(consts, c.def_file)
-    let out: Option<f64> = match const_fold_int(names, c.value_expr, 1)
-        Some(v) => Some(v as f64)
-        None => const_fold_f64(names, c.value_expr)
+    let out: Result<f64, ConstFault> = match const_fold_int(names, c.value_expr, 1)
+        Ok(v) => Ok(v as f64)
+        Err(_) => const_fold_f64(names, c.value_expr)
     c.fold_state = was
     out
 
 # The value of a constant float expression: float and integer literals, float
 # and integer consts in `names`, unary `-`, `+ - * /` and casts (the value is
-# kept).  None for anything else, a wrapping operator or a zero divisor.
-pub fn const_fold_f64(names: ConstNames, e: *Expr) -> Option<f64>
+# kept).  Else the first thing, left to right, that keeps `e` from having one.
+pub fn const_fold_f64(names: ConstNames, e: *Expr) -> Result<f64, ConstFault>
     if e == null
-        return None
+        return Err(ConstFault.NotFoldable(ExprKind.Unset))
     match e.kind
         ExprKind.FloatLit =>
-            return match parse_f64(e.string_val)
-                Ok(v) => Some(v)
-                Err(_) => None
-        ExprKind.IntLit | ExprKind.CharLit =>
-            return Some(e.int_val as f64)
-        ExprKind.Ident =>
-            match const_fold_int(names, e, 1)
-                Some(v) => return Some(v as f64)
-                None => pass
-            return const_float_value(names.list, const_in_scope(names, e.ident))
-        ExprKind.Cast =>
-            return const_fold_f64(names, e.left)
+            match parse_f64(e.string_val)
+                Ok(v) => Ok(v)
+                Err(_) => Err(ConstFault.NotFoldable(ExprKind.Unset))
+        ExprKind.IntLit =>
+            if e.lit_kind == LitKind.True or e.lit_kind == LitKind.False
+                return Err(ConstFault.BoolOperand)
+            Ok(e.int_val as f64)
+        ExprKind.CharLit => Ok(e.int_val as f64)
+        ExprKind.Ident => const_fold_f64_name(names, e)
+        ExprKind.Cast => const_fold_f64(names, e.left)
         ExprKind.Unary =>
             if e.op != OpKind.Neg
-                return None
+                return Err(ConstFault.FloatOperator(op_spelling(e.op)))
             let x: f64 = const_fold_f64(names, e.operand)?
-            return Some(0.0 - x)
-        ExprKind.Binary =>
-            if e.wrapping
-                return None
-            let a: f64 = const_fold_f64(names, e.left)?
-            let b: f64 = const_fold_f64(names, e.right)?
-            match e.op
-                OpKind.Add => return Some(a + b)
-                OpKind.Sub => return Some(a - b)
-                OpKind.Mul => return Some(a * b)
-                OpKind.Div => return if b == 0.0 then None else Some(a / b)
-                _ => pass
-        _ => pass
-    None
+            Ok(0.0 - x)
+        ExprKind.Binary => const_fold_f64_binary(names, e)
+        _ => Err(ConstFault.NotFoldable(e.kind))
+
+fn const_fold_f64_name(names: ConstNames, e: *Expr) -> Result<f64, ConstFault>
+    match const_fold_int(names, e, 1)
+        Ok(v) => return Ok(v as f64)
+        Err(_) => pass   # a float const, or none
+    match const_float_value(names.list, const_in_scope(names, e.ident))
+        Ok(v) => Ok(v)
+        Err(_) => Err(ConstFault.UnknownName(e.ident))   # its own error says why
+
+fn const_fold_f64_binary(names: ConstNames, e: *Expr) -> Result<f64, ConstFault>
+    let op: OpKind = e.op
+    let arithmetic: bool = op == OpKind.Add or op == OpKind.Sub or op == OpKind.Mul or op == OpKind.Div
+    if e.wrapping or not arithmetic
+        return Err(ConstFault.FloatOperator(binary_op_spelling(e)))
+    let a: f64 = const_fold_f64(names, e.left)?
+    let b: f64 = const_fold_f64(names, e.right)?
+    match op
+        OpKind.Add => Ok(a + b)
+        OpKind.Sub => Ok(a - b)
+        OpKind.Mul => Ok(a * b)
+        OpKind.Div => if b == 0.0 then Err(ConstFault.ZeroDivisor) else Ok(a / b)
+        _ => Err(ConstFault.FloatOperator(op_spelling(op)))

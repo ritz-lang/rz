@@ -159,6 +159,7 @@ an entry here, and every entry names a module that exists (`--check`).
 | `field_repeat` | A field name declared twice in one struct or struct-style variant, refused at the second (§9.1); the struct and variant actions call it. |
 | `ast_expr_syntax` | The grammar's expression actions: binary chains, casts, postfix, struct literals, numbers, match patterns, and the `TypeRef` the parser builds types into. Split from `ast_helpers` (AGAST #1818), which `pub import`s it. |
 | `ast_type_syntax` | The grammar's type actions: fn-pointer types, type aliases, array-literal lengths, generic instance sites, tuple types. Split from `ast_helpers` (AGAST #1818), which `pub import`s it. |
+| `const_fault` | Why an expression has no constant value (`ConstFault`), and the words an error gives for it: ritz0's `ConstEvalError` texts. The integer and float folders answer it in place of a value. |
 | `const_float` | The value of a float const: its initializer folded as an integer expression when it is one, else at f64 (float and integer literals and consts, unary `-`, `+ - * /`, casts), with a cycle guard. Read by Sema's and the emitter's typing, every use site and the global initializers. |
 | `tuple_scope` | Which tuple types are templates: each spelling judged against the type parameters in scope in the item that spells it, and settled to a registry entry of its role, at module end. |
 | `ast_stmt_syntax` | The grammar's statement actions: inline assembly, lvalue assignment and the statement wrappers. Split from `ast_helpers` (AGAST #1818), which `pub import`s it. |

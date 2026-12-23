@@ -13,10 +13,12 @@ import ritzlib.gvec
 import ritzlib.memory
 import ritzlib.string    # String (ir_name's result)
 import ritzlib.option
+import ritzlib.result
 import diag              # diag_error_at
 import ast
 import types           # the one primitive type table
 import ast_helpers   # is_enum_type
+import const_fault
 import const_float
 import tokens_gen
 import emitter_core
@@ -280,6 +282,12 @@ fn emit_global_init(s: @&EmitterState, g: *GlobalVarDef, gi: *GlobalInit)
     else
         format_into(s, " {gi.int_val}")
 
+# Is a value of kind `t` an address, which `null` can be?
+fn holds_an_address(t: TypeKind) -> bool
+    match t
+        TypeKind.Struct | TypeKind.Array | TypeKind.Bool | TypeKind.F32 | TypeKind.F64 => false
+        _ => ty_int_bits(t) == 0
+
 # Fold g.init_expr into gi, reporting a located error when it cannot be
 # lowered.  An absent initializer leaves gi.kind == GlobalInitKind.Bad with no
 # error, which emit_global_init writes as zeroinitializer.
@@ -295,6 +303,9 @@ fn global_init_check(s: @&EmitterState, g: *GlobalVarDef, gi: *GlobalInit)
     gi.kind = GlobalInitKind.Bad
     if g.init_expr == null
         return
+    if is_null_value(g.init_expr) and not holds_an_address(g.var_type)
+        global_init_error(s, g, g.init_expr.span.line, g.init_expr.span.col, "is not a pointer but has a null initializer")
+        return
     if g.var_type == TypeKind.Struct or g.var_type == TypeKind.Array
         gi.kind = GlobalInitKind.Aggr
         return
@@ -308,12 +319,8 @@ fn global_init_check(s: @&EmitterState, g: *GlobalVarDef, gi: *GlobalInit)
         TypeKind.F64 | TypeKind.F32 =>
             var d: f64 = 0.0
             match const_fold_f64(const_names(s), g.init_expr)
-                Some(v) => d = v
-                None =>
-                    # LARB R60: `null` fits a pointer slot only, under ritz0's words.
-                    if g.init_expr.kind == ExprKind.NilLit
-                        global_init_error(s, g, g.init_expr.span.line, g.init_expr.span.col, "is not a pointer but has a null initializer")
-                        return
+                Ok(v) => d = v
+                Err(_) =>
                     global_init_error(s, g, g.init_expr.span.line, g.init_expr.span.col, global_non_constant_why())
                     return
             if g.var_type == TypeKind.F32
@@ -333,16 +340,16 @@ fn global_init_check(s: @&EmitterState, g: *GlobalVarDef, gi: *GlobalInit)
         _ => pass
     # An integer / bool / char slot.
     if g.init_expr.kind == ExprKind.NilLit
-        # ritz1 has always stored `null` in an integer global as 0.
+        # A `**T`, a reference or a fn pointer, which the slot holds as 0.
         gi.kind = GlobalInitKind.Int
         gi.int_val = 0
         return
     let v: i64 = match const_fold_int(const_names(s), g.init_expr, 1)
-        Some(n) => n
-        None =>
+        Ok(n) => n
+        Err(_) =>
             match const_fold_f64(const_names(s), g.init_expr)
-                Some(_) => global_init_error(s, g, g.init_expr.span.line, g.init_expr.span.col, "is not a float type but has a float initializer")
-                None => global_init_error(s, g, g.init_expr.span.line, g.init_expr.span.col, global_non_constant_why())
+                Ok(_) => global_init_error(s, g, g.init_expr.span.line, g.init_expr.span.col, "is not a float type but has a float initializer")
+                Err(_) => global_init_error(s, g, g.init_expr.span.line, g.init_expr.span.col, global_non_constant_why())
             return
     gi.kind = GlobalInitKind.Int
     gi.int_val = v
@@ -355,26 +362,27 @@ fn global_init_check(s: @&EmitterState, g: *GlobalVarDef, gi: *GlobalInit)
 # PENDING; resolve it here against the merged module list.  Anything that
 # still does not fold is a located error, never a silent 0 (as for `-7`).
 
-# The first name in constant expression `e`, left to right, that no const in
-# `names` declares; None if every name is a const.
-fn const_unknown_name(names: ConstNames, e: *Expr) -> Option<StrView>
-    if e == null
-        return None
-    match e.kind
-        ExprKind.Ident =>
-            return if const_in_scope(names, e.ident) == null then Some(e.ident) else None
-        ExprKind.Unary =>
-            return const_unknown_name(names, e.operand)
-        ExprKind.Cast =>
-            return const_unknown_name(names, e.left)
-        ExprKind.Binary =>
-            match const_unknown_name(names, e.left)
-                Some(name) => return Some(name)
-                None => return const_unknown_name(names, e.right)
-        _ => pass
-    None
+# Const `c`, or its element `elem`, has no constant value: `fault` says why.
+# Reported at `at`.
+fn const_fault_error(s: @&EmitterState, c: *ConstEntry, elem: Option<i32>, at: SrcSpan, fault: ConstFault)
+    let why: String = fault.describe()
+    diag_error_at(s.sym.mono.pctx, const_diag_file(s, c), at)
+    match elem
+        Some(i) =>
+            eprint("const '{c.name}': element {i} is not a constant integer expression ({why.as_view()})\n")
+        None =>
+            eprint("const '{c.name}': value is not a constant expression ({why.as_view()})\n")
+    s.diag.error_count = s.diag.error_count + 1
 
-fn const_fold_error(s: @&EmitterState, c: *ConstEntry)
+# A const of a type only a literal can give a value to has some other one.
+fn const_not_numeric_error(s: @&EmitterState, c: *ConstEntry)
+    diag_error_at(s.sym.mono.pctx, const_diag_file(s, c), diag_span(c.line, c.col))
+    eprint("const '{c.name}': value is not a constant expression ")
+    eprint("(only numeric consts may have a computed value)\n")
+    s.diag.error_count = s.diag.error_count + 1
+
+# Report numeric const `c` if its initialiser has no constant value.
+fn const_fold_check(s: @&EmitterState, c: *ConstEntry)
     # an array literal for a scalar const, in ritz0's words, at
     # the literal.
     let v: *Expr = c.value_expr
@@ -387,28 +395,28 @@ fn const_fold_error(s: @&EmitterState, c: *ConstEntry)
         eprint_char('\n')
         s.diag.error_count = s.diag.error_count + 1
         return
-    # LARB R63: `MAXV + 1` overflows, which is its own error.
-    let site: *Expr = const_overflow_site(const_names(s), c.value_expr, 1)
-    if site != null
-        const_overflow_report(s.sym.mono.pctx, const_diag_file(s, c), site)
-        format_into(s, "; ERROR: const overflow\n")
-        s.diag.error_count = s.diag.error_count + 1
+    let at: SrcSpan = diag_span(c.line, c.col)
+    if const_float_slot(c) != TypeKind.Void
+        match const_float_value(s.sym.module.constants, c)
+            Ok(_) => pass
+            Err(why) => const_fault_error(s, c, None, at, why)
         return
-    diag_error_at(s.sym.mono.pctx, const_diag_file(s, c), diag_span(c.line, c.col))
-    match const_unknown_name(const_names(s), c.value_expr)
-        Some(name) =>
-            eprint("const '{c.name}': value is not a constant expression ")
-            eprint("(Unknown constant '{name}' in constant expression)\n")
-            format_into(s, "; ERROR: const names an unknown constant\n")
-            s.diag.error_count = s.diag.error_count + 1
-            return
-        None => pass
-    eprints("const '")
-    eprint_bytes(c.name)
-    eprints("' has an initializer that is not a constant integer expression (ritz1 folds literals, other integer consts, unary - ~ !, casts and binary operators)\n")
-    let name_ir: String = ir_name(c.name)
-    format_into(s, "; ERROR: const {name_ir.as_view()} is not a constant integer expression\n")
-    s.diag.error_count = s.diag.error_count + 1
+    match const_fold_int(const_names(s), v, 1)
+        Ok(_) => pass
+        Err(why) => const_fault_error(s, c, None, at, why)
+
+# Is const `c` a pointer or an array whose initialiser is no such value?
+fn const_data_is_computed(s: @&EmitterState, c: *ConstEntry) -> bool
+    if c.value_expr == null
+        return false
+    match c.const_type
+        TypeKind.Ptr =>
+            var gi: GlobalInit
+            global_init_fold(s, c.value_expr, @gi)
+            gi.kind == GlobalInitKind.Bad
+        TypeKind.Array =>
+            c.value_expr.kind != ExprKind.ArrayLit and c.value_expr.kind != ExprKind.ArrayFill
+        _ => false
 
 # The loop visits each const once, so each BAD one is reported once — whether
 # it failed on its own turn or earlier, while resolving a const that names it.
@@ -417,22 +425,14 @@ pub fn resolve_const_values(s: @&EmitterState)
     while c != null
         if c.fold_state == ConstFold.Pending
             const_resolve(s.sym.module.constants, c)
-        if c.fold_state == ConstFold.Bad
-            let outer: StrView = const_scope_enter(s, c.def_file)
-            const_fold_error(s, c)
-            const_scope_leave(s, outer)
-        else if const_float_slot(c) != TypeKind.Void and c.value_expr != null
-            if const_float_value(s.sym.module.constants, c).is_none()
-                const_float_fold_error(s, c)
+        let outer: StrView = const_scope_enter(s, c.def_file)
+        let is_float: bool = const_float_slot(c) != TypeKind.Void and c.value_expr != null
+        if c.fold_state == ConstFold.Bad or is_float
+            const_fold_check(s, c)
+        else if const_data_is_computed(s, c)
+            const_not_numeric_error(s, c)
+        const_scope_leave(s, outer)
         c = c.next
-
-fn const_float_fold_error(s: @&EmitterState, c: *ConstEntry)
-    diag_error_at(s.sym.mono.pctx, const_diag_file(s, c), diag_span(c.line, c.col))
-    eprints("const '")
-    eprint_bytes(c.name)
-    eprints("' has an initializer that is not a constant float expression ")
-    eprints("(ritz1 folds float and integer literals and consts, unary -, + - * / and casts)\n")
-    s.diag.error_count = s.diag.error_count + 1
 
 # Emit global variable declarations
 # The LLVM type a defined global is emitted with.  Narrow scalars live in an
@@ -796,6 +796,15 @@ fn emit_const_field_value(s: @&EmitterState, c: *ConstEntry, elem_idx: i32, fiel
     format_into(s, " ")
     emit_const_value(s, c, elem_idx, field, fi.value, @here)
 
+# Why `v`, which does not fold, is no value for an integer slot: in a const
+# table's element `elem_idx`, or (negative) in a global or a whole const.
+fn not_an_integer_why(s: @&EmitterState, elem_idx: i32, v: *Expr) -> StrView
+    if elem_idx >= 0
+        return "is not a constant integer expression"
+    match const_fold_f64(const_names(s), v)
+        Ok(_) => "is not a float type but has a float initializer"
+        Err(_) => global_non_constant_why()
+
 # The constant value `v` of a slot typed as `field` (its type already written):
 #   integer / bool  `<folded>` (const_fold_int)
 #   pointer         `null`, or `@<string>` for a string in a `*u8`
@@ -831,11 +840,11 @@ fn emit_const_value(s: @&EmitterState, c: *ConstEntry, elem_idx: i32, field: *St
     # elements.  A raw `int_val` is 0 for `-5`, `K`, `A * 4 - 1`...
     if is_int_const_type(ft)
         match const_fold_int(const_names(s), v, 1)
-            Some(folded) =>
+            Ok(folded) =>
                 format_into(s, "{folded}")
-            None =>
+            Err(_) =>
                 format_into(s, "0")
-                const_field_error(s, c, elem_idx, path, "is not a constant integer expression")
+                const_field_error(s, c, elem_idx, path, not_an_integer_why(s, elem_idx, v))
         return
     match ft
         TypeKind.Ptr | TypeKind.PtrPtr =>
@@ -900,6 +909,9 @@ fn emit_const_unit_variant(s: @&EmitterState, c: *ConstEntry, elem_idx: i32, ei:
         Some(at) => at
         None =>
             format_into(s, "zeroinitializer")
+            if elem_idx < 0
+                const_field_error(s, c, elem_idx, path, global_non_constant_why())
+                return
             const_field_error_head(s, c, elem_idx, path)
             eprints("is not a unit variant of `")
             eprints(en_sv)
@@ -1125,16 +1137,17 @@ fn emit_const_float_field(s: @&EmitterState, c: *ConstEntry, elem_idx: i32, ft: 
         # const table's field keeps its older literal-only rule.
         if c.is_global or elem_idx < 0
             match const_fold_f64(const_names(s), v)
-                Some(folded) =>
+                Ok(folded) =>
                     var d: f64 = folded
                     if ft == TypeKind.F32
                         let narrow: f32 = d as f32
                         d = narrow as f64
                     emit_double_bits(s, *(@d as *i64))
                     return
-                None => pass
+                Err(_) => pass
         format_into(s, "0.0")
-        const_field_error(s, c, elem_idx, path, "is not a float literal or an integer literal")
+        let why: StrView = if elem_idx >= 0 then "is not a float literal or an integer literal" else global_non_constant_why()
+        const_field_error(s, c, elem_idx, path, why)
         return
     if ft == TypeKind.F64
         if neg
@@ -1289,23 +1302,12 @@ fn eprint_field_path(path: *ConstFieldPath)
         eprint_char('.')
     eprint_bytes(path.fi.name)
 
-# element `idx` (`elem`) of the primitive const array `c` isn't
-# a constant integer expression.  Reported at the element, as ritz0 does
-# (the const's own position for an element with no span), with
-# a `; ERROR` marker in the IR.
-fn const_array_elem_error(s: @&EmitterState, c: *ConstEntry, idx: i32, elem: *Expr)
-    var at: SrcSpan = diag_span(c.line, c.col)
-    if elem != null and elem.span.line != 0
-        at = elem.span
-    diag_error_at(s.sym.mono.pctx, const_diag_file(s, c), at)
-    eprints("const '")
-    eprint_bytes(c.name)
-    eprints("' array element ")
-    eprint_i64(idx as i64)
-    eprints(" is not a constant integer expression (ritz1 folds literals, other integer consts, unary - ~ !, casts and binary operators)\n")
-    let name_ir: String = ir_name(s.const_symbol(c))
-    format_into(s, "; ERROR: const {name_ir.as_view()} array element {idx} is not a constant integer expression\n")
-    s.diag.error_count = s.diag.error_count + 1
+# Element `idx` (`elem`) of the primitive const array `c` has no constant
+# value.  Reported at the element (the const's own position for an element
+# with no span).
+fn const_array_elem_error(s: @&EmitterState, c: *ConstEntry, idx: i32, elem: *Expr, fault: ConstFault)
+    let at: SrcSpan = if elem != null and elem.span.line != 0 then elem.span else diag_span(c.line, c.col)
+    const_fault_error(s, c, Some(idx), at, fault)
 
 # emit `const NAME: [N]T = [v; N]` (primitive T) as
 #   @NAME = internal constant [N x T] [T v, T v, ...]
@@ -1315,10 +1317,10 @@ fn emit_const_array_fill_entry(s: @&EmitterState, c: *ConstEntry)
     if s.was_global_emitted(s.const_symbol(c))
         return
     s.mark_global_emitted(s.const_symbol(c))
-    let v: i64 = match const_fold_int(const_names(s), c.value_expr.left, 1)   # None for no `v`
-        Some(n) => n
-        None =>
-            const_array_elem_error(s, c, 0, c.value_expr.left)
+    let v: i64 = match const_fold_int(const_names(s), c.value_expr.left, 1)   # Err for no `v`
+        Ok(n) => n
+        Err(fault) =>
+            const_array_elem_error(s, c, 0, c.value_expr.left, fault)
             return
     let name_ir: String = ir_name(s.const_symbol(c))
     let elem_ty: StrView = ty_value_llvm(c.array_elem_type)
@@ -1550,9 +1552,9 @@ fn emit_const_array_entry(s: @&EmitterState, c: *ConstEntry)
         var fi: i32 = 0
         while fe != null
             match const_fold_int(const_names(s), fe, 1)
-                Some(_) => pass
-                None =>
-                    const_array_elem_error(s, c, fi, fe)
+                Ok(_) => pass
+                Err(fault) =>
+                    const_array_elem_error(s, c, fi, fe, fault)
                     bad = true
             fi = fi + 1
             fe = fe.next
@@ -1567,9 +1569,7 @@ fn emit_const_array_entry(s: @&EmitterState, c: *ConstEntry)
             if pi > 0
                 format_into(s, ", ")
             # Every element folded above.
-            let v: i64 = match const_fold_int(const_names(s), pe, 1)
-                Some(n) => n
-                None => 0
+            let v: i64 = const_fold_int(const_names(s), pe, 1).unwrap_or(0)
             format_into(s, "{elem_ty} {v}")
             pi = pi + 1
             pe = pe.next

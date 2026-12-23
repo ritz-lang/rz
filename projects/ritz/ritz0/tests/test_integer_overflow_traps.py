@@ -441,22 +441,27 @@ def test_a_cast_still_truncates(tmp_path, compiler):
 
 # --- constant expressions: overflow is a compile error ---------------------------
 
+# name -> (program, the diagnostic's pattern)
+_OVERFLOW = r"integer overflow in `\+`"
 CONST_ERRORS = {
     # A constant expression, folded by the const evaluator (array size).
-    "array_size": ("fn f() -> void\n    var buf: [9223372036854775807 + 1]u8\n"),
+    "array_size": ("fn f() -> void\n    var buf: [9223372036854775807 + 1]u8\n", _OVERFLOW),
     # An all-literal operator in value position, outside i64.
-    "literal_value": ("pub fn main() -> i32\n    let z = 9223372036854775807 + 1\n    0\n"),
+    "literal_value": ("pub fn main() -> i32\n    let z = 9223372036854775807 + 1\n    0\n", _OVERFLOW),
     # A named const folded to an overflowing i64.
     "named_const": ("const MAXV: i64 = 9223372036854775807\n"
                     "const OVER: i64 = MAXV + 1\n"
-                    "pub fn main() -> i32\n    0\n"),
+                    "pub fn main() -> i32\n    0\n",
+                    r"ritz:2:1: (?:error: )?const 'OVER': value is not a constant expression "
+                    r"\(integer overflow in `\+` in constant expression\)"),
 }
 
 
 @pytest.mark.parametrize("name", sorted(CONST_ERRORS))
 def test_overflow_in_a_constant_expression_is_a_compile_error(tmp_path, compiler, name):
-    comp, ll, _ = _compile(tmp_path, name, CONST_ERRORS[name], compiler)
+    program, pattern = CONST_ERRORS[name]
+    comp, ll, _ = _compile(tmp_path, name, program, compiler)
     out = comp.stdout + comp.stderr
     assert comp.returncode != 0, f"{compiler} {name}: accepted a constant overflow:\n{out}"
     assert not ll.exists()
-    assert re.search(r"integer overflow in `\+`", out), out
+    assert re.search(pattern, out), out
