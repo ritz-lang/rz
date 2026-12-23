@@ -21,11 +21,14 @@ import ipc.syscall {
 }
 import proc.table { MAX_PROCS }
 import cap.table {
-    CapTable, cap_table_install, cap_table_alloc, cap_table_get, cap_table_free, cap_table_insert,
+    CAP_TABLE_SIZE, CapTable, cap_table_install, cap_table_alloc, cap_table_get, cap_table_free,
+    cap_table_insert,
     cap_grant, cap_revoke, cap_inherit_ambient, cap_process_has,
+    cap_process_has_any, rights_across_jobs,
 }
 import cap.types {
-    CapEntry, CapHandle, CAP_TYPE_CHANNEL, CAP_RIGHT_SEND, CAP_RIGHT_RECV, CAP_RIGHT_GRANT,
+    CapEntry, CapHandle, CAP_TYPE_CHANNEL, CAP_TYPE_GPU, CAP_RIGHT_SEND, CAP_RIGHT_RECV,
+    CAP_RIGHT_GRANT, CAP_RIGHT_INHERIT, CAP_RIGHT_WRITE, CAP_RIGHT_SEED, CAP_RIGHT_ALL,
     cap_handle_init, cap_handle_pack, cap_handle_unpack,
 }
 
@@ -280,4 +283,121 @@ fn test_a_stale_generation_is_not_a_handle() -> i32
         return 2
     if not is_channel(206, handles.endpoint_a, CAP_RIGHT_SEND)
         return 3
+    0
+
+# The rights a session line is granted with: use it, pass it to children,
+# and hand it on.
+const LINE_HELD: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV | CAP_RIGHT_INHERIT | CAP_RIGHT_GRANT
+# What a child inherits of it.
+const LINE_INHERITED: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV | CAP_RIGHT_INHERIT
+
+# The rights `pid` holds `object`'s endpoint with: 0 when it does not.
+[[test_helper]]
+fn line_rights(pid: u32, object: u64) -> u32
+    for i in 0..CAP_TABLE_SIZE
+        let entry: *CapEntry = entry_at(pid, i)
+        if entry != null and entry.cap_type == CAP_TYPE_CHANNEL and entry.object_id == object
+            return entry.rights
+    0
+
+# An endpoint granted with INHERIT passes to every process started below its
+# holder, which can use it and pass it on but not grant it.
+[[test]]
+fn test_a_channel_granted_with_inherit_reaches_every_descendant() -> i32
+    install_cap_tables()
+    let broker: *CapTable = cap_table_alloc(250)
+    let app: *CapTable = cap_table_alloc(251)
+    assert broker != null and app != null, "tables"
+    let line: CapHandle = sys_channel_create(250).endpoint_b
+    let object: u64 = endpoint_object(250, line)
+    let granted: CapHandle = cap_grant(broker, line, app, LINE_HELD)
+    assert granted.index != 0xFFFFFFFF, "granted"
+    assert line_rights(251, object) == LINE_HELD, "the app holds what it was granted"
+    assert cap_table_alloc(252) != null, "child table"
+    assert cap_inherit_ambient(251, 252, 1).is_ok(), "the app's shell"
+    assert line_rights(252, object) == LINE_INHERITED, "inherits it without GRANT"
+    assert cap_table_alloc(253) != null, "grandchild table"
+    assert cap_inherit_ambient(252, 253, 1).is_ok(), "what the shell starts"
+    assert line_rights(253, object) == LINE_INHERITED, "and so does the next generation"
+    0
+
+# INHERIT is the granter's to ask for: a fresh endpoint and a plain grant of
+# one stay with their holders.
+[[test]]
+fn test_a_channel_without_inherit_stays_with_its_holder() -> i32
+    install_cap_tables()
+    let broker: *CapTable = cap_table_alloc(254)
+    let app: *CapTable = cap_table_alloc(255)
+    assert broker != null and app != null, "tables"
+    let line: CapHandle = sys_channel_create(254).endpoint_b
+    let object: u64 = endpoint_object(254, line)
+    let plain: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
+    assert cap_grant(broker, line, app, plain).index != 0xFFFFFFFF, "granted"
+    assert line_rights(255, object) == plain, "no INHERIT unasked"
+    assert cap_table_alloc(256) != null and cap_table_alloc(257) != null, "child tables"
+    assert cap_inherit_ambient(254, 256, 1).is_ok(), "the broker's child"
+    assert cap_inherit_ambient(255, 257, 1).is_ok(), "the app's child"
+    assert line_rights(256, object) == 0, "the broker's child has no endpoint"
+    assert line_rights(257, object) == 0, "nor has the app's"
+    0
+
+# Only GRANT confers INHERIT, and only on a channel.
+[[test]]
+fn test_inherit_is_granted_only_by_a_grant_holder_on_a_channel() -> i32
+    install_cap_tables()
+    let broker: *CapTable = cap_table_alloc(258)
+    let app: *CapTable = cap_table_alloc(259)
+    assert broker != null and app != null, "tables"
+    let object: u64 = endpoint_object(258, sys_channel_create(258).endpoint_b)
+    let lent: CapHandle = cap_table_insert(broker, CAP_TYPE_CHANNEL, CAP_RIGHT_SEND, object)
+    assert cap_grant(broker, lent, app, LINE_HELD).index == 0xFFFFFFFF, "no GRANT, no copy"
+    let gpu: CapHandle = cap_table_insert(
+        broker, CAP_TYPE_GPU, CAP_RIGHT_WRITE | CAP_RIGHT_GRANT, 0)
+    let copy: CapHandle = cap_grant(broker, gpu, app, CAP_RIGHT_WRITE | CAP_RIGHT_INHERIT)
+    assert copy.index != 0xFFFFFFFF, "the GPU is granted"
+    assert not cap_process_has_any(259, CAP_TYPE_GPU, CAP_RIGHT_INHERIT), "without INHERIT"
+    0
+
+# What a session's processes inherit comes from outside its job: one of them
+# cannot plant its own channel in another as the line that one's children use.
+[[test]]
+fn test_inherit_is_granted_only_into_another_job() -> i32
+    assert rights_across_jobs(LINE_HELD, 1, 5) == LINE_HELD, "from the broker's job"
+    assert rights_across_jobs(LINE_HELD, 5, 5) == (LINE_HELD & ~CAP_RIGHT_INHERIT), "within one"
+    0
+
+# The right to make channels is a CHANNEL entry that names no endpoint. A
+# seeded copy has every right but SEED, and still passes on once and whole.
+[[test]]
+fn test_the_right_to_make_channels_is_no_session_line() -> i32
+    install_cap_tables()
+    let parent: *CapTable = cap_table_alloc(264)
+    let child: *CapTable = cap_table_alloc(265)
+    assert parent != null and child != null, "tables"
+    let seeded: u32 = CAP_RIGHT_ALL & ~CAP_RIGHT_SEED
+    let ambient: CapHandle = cap_table_insert(parent, CAP_TYPE_CHANNEL, seeded, 0)
+    assert ambient.index != 0xFFFFFFFF, "the parent's"
+    assert cap_inherit_ambient(264, 265, 1).is_ok(), "inherit"
+    assert child.active_count == 1, "one entry"
+    assert line_rights(265, 0) == seeded, "with the parent's rights"
+    0
+
+# Revoking the granter's endpoint takes every inherited copy, also those
+# that came through a parent that has exited.
+[[test]]
+fn test_revoking_a_line_takes_the_copies_inherited_from_it() -> i32
+    install_cap_tables()
+    let broker: *CapTable = cap_table_alloc(260)
+    let app: *CapTable = cap_table_alloc(261)
+    assert broker != null and app != null, "tables"
+    let line: CapHandle = sys_channel_create(260).endpoint_b
+    let object: u64 = endpoint_object(260, line)
+    assert cap_grant(broker, line, app, LINE_HELD).index != 0xFFFFFFFF, "granted"
+    let shell: *CapTable = cap_table_alloc(262)
+    assert shell != null and cap_inherit_ambient(261, 262, 1).is_ok(), "the app's shell"
+    assert cap_table_alloc(263) != null and cap_inherit_ambient(262, 263, 1).is_ok(), "its child"
+    assert cap_table_free(shell) == 0, "the shell exits"
+    assert line_rights(263, object) == LINE_INHERITED, "its child keeps the line"
+    assert cap_revoke(broker, line), "revoked at the source"
+    assert line_rights(261, object) == 0 and line_rights(263, object) == 0, "every copy is gone"
     0

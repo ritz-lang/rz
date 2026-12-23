@@ -123,11 +123,21 @@ Then:
    connection. prism-session makes it only for a pid inside the session's
    job (the kernel's word for it) and answers with where the client's end
    landed; the session sends it down the child's stdin.
+   With the connection prism-session grants the child the session's line
+   (`protocol/line`, `broker/line`), a channel every process below it
+   inherits. A program the session did not start (typed at a terminal's
+   shell, run by a script, an app's child) asks there for a connection of its
+   own; `term/endpoint granted_display` does it for every app. The same
+   check decides: the kernel's word that the sender is in the session's job.
+   Such a connection is never the WM's and never covers the output, and
+   prism-session ends it when its process exits. A process started without
+   the line, or outside the session, gets none.
 8. Logout: the session's last program exits, or the WM asks for it
    (`Alt+Shift+Q`), and `session` ends its job, which takes everything in
    it. authd sees the session exit, revokes everything it and the seat were
    given for it, and says `SessionEnded`; prism-session drops the session's
-   connections and starts the greeter.
+   connections and starts the greeter. With the WM's connection gone,
+   prismd shows desktop 1 again, where the next login's WM starts.
 
 "Belongs to the user" means **a capability bundle and a job**, not a uid.
 Harland has no ambient identity to inherit. authd mints the session's
@@ -725,9 +735,9 @@ keys and the output.
   (`platform/window.ritz`, `platform/raster.ritz`), takes keys from the
   seat and its size from `Configure`. No pty, no escape round trip and
   no winsize race; real colors, mouse selection and multiple windows
-  become possible. `buddhafinger FILE` started by `prism-open` runs this
-  way; run from a shell it has no grant and stays the terminal driver.
-  The `edit` stage of `test_prism_boot.sh` opens a file with `prism-open`
+  become possible. `buddhafinger FILE` runs this way in a session, whether
+  `prism-open` started it or a shell; `bf FILE` stays the terminal driver.
+  The `apps` stage of `test_prism_boot.sh` opens a file with `prism-open`
   and edits and saves it in the window.
 
 `prism-open` does not care which driver runs.

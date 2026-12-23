@@ -2,10 +2,12 @@
 #
 #     vidz FILE.avi
 #
-# A direct client of prismd: init grants the display endpoint and sends its
-# handle on stdin (prism's prismd/handles), as for prism_client. vidz makes
-# one surface the video's size, draws each frame into the buffer prismd
-# grants, and commits it; the audio goes to the HD Audio output stream,
+# A direct client of prismd, on the display connection init or its session
+# gives it (prism's term/endpoint granted_display). Typed at a shell in a
+# Prism terminal it asks the session to start it on the file instead, because
+# the session gives the audio output only to what it starts. vidz makes one
+# surface the video's size, draws each frame into the buffer prismd grants,
+# and commits it; the audio goes to the HD Audio output stream,
 # whose play position paces the frames (vidz.player). Each frame shown is
 # logged as `vidz: show frame=N played=P sum=S`, the line the boot gate
 # reads (tools/vidz_clip.py).
@@ -19,8 +21,10 @@ import ritzlib.pcm { PcmStream, pcm_open }
 import ritzlib.result { Result }
 import ritzlib.shm { Shm }
 import ritzlib.span { Span }
+import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms, sleep_ms }
+import ritzlib.tty { is_terminal }
 
 import imaging.image { Image }
 import media.clock { Clock }
@@ -29,13 +33,16 @@ import prism.api.display_protocol {
     Attach, ClientMessage, Connect, CreateBuffer, CreateSurface, MSG_DISPLAY,
     PROTOCOL_VERSION, Role, ServerMessage,
 }
-import prism.prismd.handles { GrantError, read_granted }
+import prism.open.relaunch { relaunch_in_session, session_control }
+import prism.open.terminal { TerminalControl }
 import prism.prismd.wire { read_server, send_client }
+import prism.term.endpoint { granted_display }
 import prism.types.rect { Rect }
 
 import vidz.frame { blit }
 import vidz.player { AudioOut, PlayLog, Player, Screen, Summary, play }
 
+const APP_ID: StrView = "vidz"
 const SURFACE: u32 = 1
 const OUTPUT_RATE: i64 = 48000
 const BYTES_PER_SAMPLE: i64 = 2
@@ -155,7 +162,7 @@ struct PrismScreen
 # connected to, its buffer mapped.
 fn open_screen(endpoint: CapHandle, width: i64, height: i64) -> Result<PrismScreen, Errno>
     let surface: CreateSurface = CreateSurface {
-        surface: SURFACE, app_id: "vidz", title: "vidz", role: Role.Toplevel,
+        surface: SURFACE, app_id: APP_ID, title: APP_ID, role: Role.Toplevel,
         width: width as u32, height: height as u32, modal_over: None, opaque: true, buffers: 1,
     }
     send_client(@endpoint, ClientMessage.CreateSurface(surface))?
@@ -256,20 +263,31 @@ fn play_file(path: StrView, endpoint: CapHandle) -> i32
             print("vidz: {path}: playback failed: {e.describe()}\n")
             EXIT_FAILED
 
+# Ask the session to play `path` in a vidz it starts.
+fn hand_to_session(path: StrView, control: @&TerminalControl) -> i32
+    match relaunch_in_session(APP_ID, path, control)
+        Ok(_) => 0
+        Err(e) =>
+            let why: String = e.describe()
+            print("vidz: {why.as_view()}\n")
+            EXIT_FAILED
+
 [[target_os = "harland"]]
 pub fn main(args: Span<StrView>) -> i32
     if args.len != 2
         print("usage: vidz FILE.avi\n")
         return EXIT_USAGE
     let stdin: Fd = fd_stdin()
-    let endpoint: CapHandle = match read_granted(@stdin)
+    if is_terminal(@stdin)
+        match session_control()
+            Some(found) =>
+                var control: TerminalControl = found
+                return hand_to_session(args[1], @&control)
+            None => pass
+    let endpoint: CapHandle = match granted_display(@stdin)
         Ok(h) => h
         Err(e) =>
-            match e
-                GrantError.NotGranted =>
-                    print("vidz: stdin is a terminal; init grants the display\n")
-                GrantError.Read(errno) =>
-                    print("vidz: no display endpoint: {errno.message()}\n")
+            print("vidz: {e.message()}\n")
             return EXIT_FAILED
     # Connect before anything slower: prismd drops a connection whose
     # client has said nothing by its first turn.

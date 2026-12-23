@@ -113,7 +113,7 @@
 # that shows it (KEYLAG: all but the slowest under 250 ms on TCG, 100 ms on KVM), the password
 # denied, a PPM framebuffer readback decoded to
 # text, tab/echo/clear/colour assertions, prismterm's blank cells the
-# glass over the wallpaper and a coloured cell opaque, the second-connection verdict,
+# glass over the wallpaper and a coloured cell opaque, a second terminal typed at the shell and closed,
 # then `exit` back to the greeter under the same prismd and a second login.
 # Before DOOM the session is locked from the shell: a wrong password leaves
 # it locked, the login password unlocks it, and nothing typed while locked
@@ -160,7 +160,12 @@
 #           chooser, `e1m1` lists DOOM's WAD from prism-wm's file index and
 #           Enter opens it in DOOM, and `echo m6-ok` runs in a terminal pane
 #           that keeps its output.
-#   logout  Alt+Shift+Q with the terminals those chords left open ends the
+#   shell   in a terminal alone on desktop 2, the name of every Prism app on
+#           the image, typed at the shell, opens its window, and each but
+#           tempest is closed again; two started at once each get one; an
+#           app started without the session's line gets no display, and no
+#           program can plant a line of its own.
+#   logout  Alt+Shift+Q with the windows those parts left open ends the
 #           login's job, the greeter comes back and logs in again.
 # A failed part ends the boot; PRISM_APPS=<part> boots it alone.
 #
@@ -186,7 +191,7 @@
 #        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
 #        GOP_WIDTH=W GOP_HEIGHT=H  the display's EDID mode (default 1600x900)
 #        PRISM_APPS=S    the apps stage's parts, in order (default
-#                        "gpu edit music tile launch logout")
+#                        "gpu edit music tile launch shell logout")
 #        PRISMD_BOOTS=N  boot `-- mode=prismd` N times, each checked (default 1)
 #        PRISM_STAGES=S  run only these stages, in this order (default all):
 #                        session (no serial port), serial (COM1 on a file),
@@ -295,7 +300,7 @@ ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven spl
 HOST_STAGES="vulkan vkcube-gpu vkcube-window vkmem"
 stages="${PRISM_STAGES:-$ALL_STAGES}"
 # The apps stage's parts, in the order its one login runs them.
-PRISM_APPS="${PRISM_APPS:-gpu edit music tile launch logout}"
+PRISM_APPS="${PRISM_APPS:-gpu edit music tile launch shell logout}"
 for stage in $stages; do
     case " $ALL_STAGES $HOST_STAGES " in
         *" $stage "*) ;;
@@ -448,6 +453,7 @@ pack_initramfs() {
         --dir "$INDIUM_DIR/test/fixtures/m6:/share/m6" \
         --file "$INDIUM_DIR/test/fixtures/gatenote.txt:/share/buddhafinger/gatenote.txt" \
         --file "$WORK/jamzgate.wav:/share/jamz/jamzgate.wav" \
+        --file "$PROJECTS_DIR/vidz/test/fixtures/clip4.avi:/share/vidz/clip4.avi" \
         "$@" --output "$out" >/dev/null
 }
 # The music part's track: two seconds of jamz_reference.py's signal, and
@@ -840,8 +846,8 @@ boot_elevate() {
 }
 
 # The split session to its first prompt, then the parts PRISM_APPS names, in
-# that one login (prism_m1.py apps), so it has twice the time of another
-# boot. The HD Audio output is captured to apps/out.wav.
+# that one login (prism_m1.py apps), so it has two and a half times another
+# boot's time. The HD Audio output is captured to apps/out.wav.
 boot_apps() {
     local dir="$WORK/apps"
     mkdir -p "$dir"
@@ -853,8 +859,8 @@ boot_apps() {
         fi
         machine+=("$word")
     done
-    python3 "$SCRIPT_DIR/prism_m1.py" apps --parts "$PRISM_APPS" --qmp "$dir/qmp.sock" \
-        --serial "$WORK/apps-serial.log" --shots "$dir" --timeout "$((TIMEOUT * 2))" -- \
+    python3 "$SCRIPT_DIR/prism_m1.py" apps --parts "$PRISM_APPS" --bin-dir "$INITRAMFS_BIN" --qmp "$dir/qmp.sock" \
+        --serial "$WORK/apps-serial.log" --shots "$dir" --timeout "$((TIMEOUT * 5 / 2))" -- \
         qemu-system-x86_64 -audio none "${machine[@]}" -display none
 }
 
@@ -1620,6 +1626,7 @@ app_markers() {
             "FIND hello.txt " "CHOOSE Ctrl+Enter " "CHOOSE Enter " "CHOOSE buddhafinger " "CHOOSE :q " \
             "FIND e1m1 " "OPEN Enter " "OPEN DOOM's game is up" "OPEN Escape and the menu's QUIT ended DOOM" \
             "RUN Enter " "RUN the new terminal pane shows m6-ok" "RUN a key closed " ;;
+        shell) printf '%s\n' "OUTSIDE " "FORGE " "PAIR " "APP \`calc\`" "APP \`richtext\`" "APPS all " ;;
     esac
 }
 
@@ -1649,7 +1656,7 @@ stage_apps() {
     fi
     if [ "$rc" -ne 0 ] && [ -f "$WORK/apps-serial.log" ]; then
         echo "----- apps boot serial log (tail) -----" >&2
-        grep -aE "prism-wm|calc:|doom:|jamz|buddhafinger|prismd: (placed|chord|surface|refused|FocusSurface|Assign|connection|focus)|session: (launched|control)" \
+        grep -aE "prism-wm|calc:|doom:|jamz|buddhafinger|prism-session|prismd: (placed|chord|surface|refused|FocusSurface|Assign|connection|focus)|session: (launched|control)" \
             "$WORK/apps-serial.log" | tail -40 | sed 's/^/  apps: /' >&2
         tail -40 "$WORK/apps-serial.log" | sed 's/^/  apps: /' >&2
     fi

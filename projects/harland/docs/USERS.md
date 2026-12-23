@@ -184,7 +184,9 @@ on prism-session's job. With each session it starts, authd grants
 prism-session GRANT on the session's job and one end of a grant line whose
 other end the session holds; the session asks there for each of its
 processes' display connections, and prism-session makes one only for a pid
-the kernel says is in that job. prism-session passes prismd GRANT on the
+the kernel says is in that job. The processes below those ask on the
+session's line, a channel they inherit (prism `broker/line`), under the same
+check. prism-session passes prismd GRANT on the
 job too, for the surface buffers prismd hands those processes. Every capability a session or the seat
 holds for it is a copy of one authd keeps, and revoke cascades, so authd
 revokes them all once the job has ended and tells the seat, which shows the

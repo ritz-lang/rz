@@ -26,8 +26,8 @@ Capabilities (`kernel/src/cap/table.ritz`, `types.ritz`):
 - `cap_revoke` removes **the caller's own copy** only. A grantor cannot
   take back what it granted, and a grant copied onward is not followed.
   Entries have **no expiry**.
-- A child inherits CHANNEL (the ambient object 0 only), NAMESPACE and
-  RESOLVER (`cap_inherit_ambient`). **NAMESPACE is object 0 with every
+- A child inherits CHANNEL (the ambient object 0, and an endpoint granted
+  with INHERIT, which only the session line is), NAMESPACE and RESOLVER (`cap_inherit_ambient`). **NAMESPACE is object 0 with every
   right: every process can reach the whole filesystem.** POWER, DISPLAY,
   CLOCK and INPUT are never inherited.
 - INPUT goes from init to prismd and nowhere else: prismd is the only

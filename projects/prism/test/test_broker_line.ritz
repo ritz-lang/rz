@@ -1,0 +1,87 @@
+# prism-session's end of a session's line: whom it connects, and which
+# connection a process that asks again is given.
+
+import ritzlib.cap { CapHandle, ChannelPair }
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { string_from }
+
+import broker.line { LINE_CONNECTIONS_MAX, LineConnection, SessionLine, in_session, is_exit }
+import broker.route { Wired }
+import protocol.line { Asker }
+
+const SESSION: u64 = 5
+
+[[test_helper]]
+fn no_pair() -> ChannelPair
+    ChannelPair { endpoint_a: CapHandle.from_packed(0), endpoint_b: CapHandle.from_packed(0) }
+
+[[test_helper]]
+fn connection(client: u32, nonce: u64, handle: u64) -> LineConnection
+    LineConnection {
+        asker: Asker { client: client, nonce: nonce },
+        id: 1,
+        wired: Wired { pair: no_pair(), client_end: CapHandle.from_packed(handle) },
+    }
+
+# A process of another job is refused though it holds the line, and so is one
+# the kernel does not know.
+[[test]]
+fn test_only_a_process_of_the_session_is_connected() -> i32
+    assert in_session(Ok(SESSION), SESSION).is_ok(), "the session's own"
+    match in_session(Ok(SESSION + 1), SESSION)
+        Ok(_) =>
+            assert false, "another session's process"
+        Err(e) =>
+            assert e.code() == Errno.Perm.code(), "EPERM"
+    match in_session(Err(Errno.NoEnt), SESSION)
+        Ok(_) =>
+            assert false, "a pid that names no process"
+        Err(e) =>
+            assert e.code() == Errno.NoEnt.code(), "the kernel's answer"
+    0
+
+# A background job stays a zombie until its shell waits for it.
+[[test]]
+fn test_a_process_has_exited_before_it_is_reaped() -> i32
+    assert is_exit(Ok(string_from("ZOMBIE\n"))), "exited, not collected"
+    assert is_exit(Err(Errno.NoEnt)), "collected"
+    assert not is_exit(Ok(string_from("RUNNING\n"))), "running"
+    assert not is_exit(Ok(string_from("BLOCKED\n"))), "asleep"
+    assert not is_exit(Err(Errno.NoMem)), "the kernel did not say"
+    0
+
+[[test]]
+fn test_asking_again_names_the_same_connection() -> i32
+    var line: SessionLine = SessionLine.over(no_pair())
+    line.connections.push(connection(20, 7, 100))
+    line.connections.push(connection(20, 8, 200))
+    match line.connection_of(@Asker { client: 20, nonce: 8 })
+        Some(end) =>
+            assert end.packed() == 200, "that nonce's"
+        None =>
+            assert false, "it was made"
+    assert line.connection_of(@Asker { client: 21, nonce: 7 }).is_none(), "another process's nonce"
+    assert line.connection_of(@Asker { client: 20, nonce: 9 }).is_none(), "a new request"
+    0
+
+# One session cannot take every channel the kernel has.
+[[test]]
+fn test_a_full_line_connects_no_more() -> i32
+    var line: SessionLine = SessionLine.over(no_pair())
+    for i in 0..LINE_CONNECTIONS_MAX - 1
+        line.connections.push(connection(20, i as u64, 100))
+    assert line.admit(Ok(SESSION), SESSION).is_ok(), "room for the last"
+    match line.admit(Ok(SESSION + 1), SESSION)
+        Ok(_) =>
+            assert false, "another session's process"
+        Err(e) =>
+            assert e.code() == Errno.Perm.code(), "EPERM"
+    line.connections.push(connection(20, 99, 100))
+    match line.admit(Ok(SESSION), SESSION)
+        Ok(_) =>
+            assert false, "past LINE_CONNECTIONS_MAX"
+        Err(e) =>
+            assert e.code() == Errno.NoMem.code(), "ENOMEM"
+    0
