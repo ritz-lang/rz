@@ -26,6 +26,7 @@
 # the login channel.
 
 import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -42,7 +43,7 @@ import lib.account { home_of }
 import lib.keys { KEY_SALT_LEN, KeyError, KeyRecord, KeySlot, NONCE_LEN, SealNonces, SealedKeys }
 import lib.keys { UserKeys }
 import lib.password { PasswordHash }
-import lib.store { AccountStore, StoreError }
+import lib.store { AccountStore, Saved, StoreError }
 import lib.throttle { Throttle }
 
 # How long every Rejected or Throttled answer takes, at least.
@@ -64,6 +65,8 @@ pub trait Host
     fn sleep_ms(self: @&Self, ms: i64)
     # Fill `out` with random bytes fit for a key.
     fn fill_random(self: @&Self, out: [u8]) -> Result<(), Errno>
+    # Flush `file` to storage; Ok where there is none to flush to.
+    fn flush(self: @&Self, file: @Fd) -> Result<(), Errno>
     # Start a session of `account`: a fresh job under the `users` job, with
     # `keys`' home key held for it, and the session process in it, holding
     # the account's bundle and view. Ok is the job; on an Err nothing of the
@@ -83,11 +86,12 @@ pub struct NewAccount
     phrase: Option<StrView>     # the personal phrase; None: its first seat login chooses it
     bundle: Bundle
 
-# An account just added: its id, and the recovery code its user is shown
-# once and authd never again.
+# An account just added: its id, the recovery code its user is shown once
+# and authd never again, and whether it is sure to stay.
 pub struct Added
     id: AccountId
     recovery: RecoveryCode
+    saved: Saved
 
 # The answer to a password.
 pub enum Verdict
@@ -286,8 +290,8 @@ impl<H: Host> Authd<H>
             keys: record,
             phrase: phrase,
         })
-        match self.store.save()
-            Ok(_) => Ok(Added { id: id, recovery: recovery })
+        match self.save()
+            Ok(saved) => Ok(Added { id: id, recovery: recovery, saved: saved })
             Err(e) =>
                 self.store.remove_last()
                 Err(AuthError.Store(e))
@@ -297,21 +301,19 @@ impl<H: Host> Authd<H>
     # as a login is, unless the store has no administrator to give them:
     # whoever holds the store's file then decides, as for a first account.
     # For that no request reaches this over authd's channel; only the
-    # `grant` tool, which opens the file, calls it.
+    # `grant` tool, which opens the file, calls it. A grant already held is
+    # saved again: that is how one left Unflushed is made to stay.
     pub fn grant(self: @&Authd<H>, admin: Option<Credentials>, name: StrView,
-                 extra: Bundle) -> Result<(), AuthError>
+                 extra: Bundle) -> Result<Saved, AuthError>
         if self.store.has_admin()
             self.authorise(admin)?
         let account: @&Account = match self.store.find_mut(name)
             Some(a) => a
             None => return Err(AuthError.NoAccount)
         let held: Bundle = account.bundle
-        let wanted: Bundle = held.plus(extra)
-        if wanted.eq(held)
-            return Ok(())
-        account.bundle = wanted
-        match self.store.save()
-            Ok(_) => Ok(())
+        account.bundle = held.plus(extra)
+        match self.save()
+            Ok(saved) => Ok(saved)
             Err(e) =>
                 match self.store.find_mut(name)
                     Some(a) => a.bundle = held
@@ -362,7 +364,7 @@ impl<H: Host> Authd<H>
     # the same keys under `new`, and save the store. `old` is checked as a
     # login is, throttle and delay included.
     pub fn change_password(self: @&Authd<H>, name: StrView, old: StrView,
-                           new: StrView) -> Result<(), AuthError>
+                           new: StrView) -> Result<Saved, AuthError>
         let id: AccountId = self.accepted(name, old)?
         let record: KeyRecord = match self.store.by_id(id)
             Some(a) => a.keys
@@ -378,7 +380,7 @@ impl<H: Host> Authd<H>
     # delay, throttle and work as a wrong password; a mistyped one is
     # BadRecoveryCode, before any of them.
     pub fn recover(self: @&Authd<H>, name: StrView, code: StrView,
-                   new: StrView) -> Result<(), AuthError>
+                   new: StrView) -> Result<Saved, AuthError>
         let now: i64 = self.host.now_ms()
         if self.throttle.is_locked(name, now)
             self.host.sleep_ms(REJECT_DELAY_MS)
@@ -449,14 +451,25 @@ impl<H: Host> Authd<H>
             Some(a) => Some(string_from(a.name.as_view()))
             None => None
 
+    # Save the store. On an Err the saved one is as it was, and the caller
+    # undoes its change; otherwise the change has taken effect, whichever
+    # Saved it is, and must stay in memory too.
+    fn save(self: @&Authd<H>) -> Result<Saved, StoreError>
+        var entries: Fd = self.store.replace()?
+        defer entries.close_quiet()
+        match self.host.flush(@entries)
+            Ok(_) => Ok(Saved.Durable)
+            Err(_) => Ok(Saved.Unflushed)     # however it failed, the store is replaced
+
     # Give `name`, which has no phrase, `phrase`, and save the store; on a
-    # failed save the account is left with none.
+    # failed save the account is left with none. An Unflushed one needs no
+    # warning: if it is lost, the next seat login asks for a phrase again.
     fn set_phrase(self: @&Authd<H>, name: StrView, phrase: StrView) -> Result<(), AuthError>
         let chosen: String = checked_phrase(phrase)?
         match self.store.find_mut(name)
             Some(a) => a.phrase = Some(chosen)
             None => return Err(AuthError.Rejected)
-        match self.store.save()
+        match self.save()
             Ok(_) => Ok(())
             Err(e) =>
                 match self.store.find_mut(name)
@@ -467,7 +480,7 @@ impl<H: Host> Authd<H>
     # Give `name` a hash of `new` and `keys` sealed under it, and save the
     # store; on a failed save the account keeps its old password.
     fn set_password(self: @&Authd<H>, name: StrView, keys: @UserKeys,
-                    new: StrView) -> Result<(), AuthError>
+                    new: StrView) -> Result<Saved, AuthError>
         let hash = self.new_hash(new)?
         let id: AccountId = match self.store.find(name)
             Some(a) => a.id
@@ -480,8 +493,8 @@ impl<H: Host> Authd<H>
         let previous_keys: SealedKeys = account.keys.by_password
         account.hash = hash
         account.keys.by_password = sealed
-        match self.store.save()
-            Ok(_) => Ok(())
+        match self.save()
+            Ok(saved) => Ok(saved)
             Err(e) =>
                 match self.store.find_mut(name)
                     Some(a) =>

@@ -1,5 +1,6 @@
 # test/test_store.ritz - the account store's text form and its save.
 
+import ritzlib.fd { Fd, Pipe, pipe }
 import ritzlib.fs { mkdir_all, path_exists, path_join, read_file, stat, write_file }
 import ritzlib.fs.temp { TempDir }
 import ritzlib.string { String, string_from, string_new }
@@ -9,6 +10,7 @@ import lib.account { Account, AccountId, Bundle, home_of }
 import lib.keys { KeySlot, encode_public_key }
 import lib.password { PasswordHash }
 import lib.store { AccountStore, Corruption, StoreDirs, StoreError, parse_store }
+import lib.system_host { system_host }
 
 import support.fake_host { test_key_record, test_params }
 
@@ -45,6 +47,12 @@ fn one_account_with_keys(next_id: i64, name: StrView, id: StrView, bundle: StrVi
     format_into(@&out, "authd-accounts 2\nnext-id {next_id}\n")
     format_into(@&out, "{name}\t{id}\t/home/{name}\t{bundle}\t{hash}\t{keys}\t{display}\n")
     out
+
+# Replace the store saved in its directory with `store`.
+fn save(store: @AccountStore) -> Result<(), StoreError>
+    var entries: Fd = store.replace()?
+    entries.close_quiet()
+    Ok(())
 
 # Whether `text` is refused for `what` on line `line`.
 [[test_helper]]
@@ -168,7 +176,7 @@ fn test_store_saves_and_reopens() -> i32
     let id = store.take_id().unwrap()
     store.insert(account("aaron", id.value))
     assert id.value == 1000, "the first id"
-    match store.save()
+    match save(@store)
         Ok(_) => pass
         Err(_) =>
             assert false, "the save succeeds"
@@ -213,7 +221,7 @@ fn test_store_save_makes_its_directory() -> i32
     let dir = TempDir.new().unwrap()
     let deep = path_join(dir.path(), "lib/authd")
     let store = AccountStore.empty(deep.as_view())
-    assert store.save().is_ok(), "saved"
+    assert save(@store).is_ok(), "saved"
     let path = path_join(deep.as_view(), "accounts")
     assert path_exists(path.as_view()), "in the directory it made"
     0
@@ -225,7 +233,7 @@ fn test_store_save_where_no_directory_can_be_fails() -> i32
     write_file(file.as_view(), "x").unwrap()
     let below = path_join(file.as_view(), "authd")
     let store = AccountStore.empty(below.as_view())
-    match store.save()
+    match save(@store)
         Ok(_) =>
             assert false, "there is nowhere to save"
         Err(e) =>
@@ -244,7 +252,7 @@ fn dirs_with_default(root: StrView) -> StoreDirs
     var shipped = AccountStore.empty(etc.as_view())
     let id = shipped.take_id().unwrap()
     shipped.insert(account("shipped", id.value))
-    assert shipped.save().is_ok(), "the image's store"
+    assert save(@shipped).is_ok(), "the image's store"
     let var_dir = path_join(root, "var")
     StoreDirs.with_defaults(var_dir.as_view(), etc.as_view())
 
@@ -257,7 +265,7 @@ fn test_store_reads_the_defaults_until_a_save_then_the_saved_store() -> i32
     let id = store.take_id().unwrap()
     assert id.value == 1001, "after the image's ids"
     store.insert(account("added", id.value))
-    assert store.save().is_ok(), "saved"
+    assert save(@store).is_ok(), "saved"
     let back: AccountStore = AccountStore.open_in(@dirs).unwrap()
     assert back.len() == 2, "the image's account and the added one"
     assert back.find("added").is_some(), "the added account"
@@ -312,7 +320,7 @@ fn test_store_save_narrows_a_left_over_temporary() -> i32
     let temp = path_join(dir.path(), "accounts.new")
     write_file(temp.as_view(), "half").unwrap()
     let store = AccountStore.empty(dir.path())
-    store.save().unwrap()
+    save(@store).unwrap()
     let path = path_join(dir.path(), "accounts")
     let st = stat(path.as_view()).unwrap()
     assert (st.st_mode & 511) == 384, "mode 0600"
@@ -326,7 +334,7 @@ fn test_store_never_reuses_an_id() -> i32
     store.insert(account("a", a.value))
     let b = store.take_id().unwrap()
     store.remove_last()
-    store.save().unwrap()
+    save(@store).unwrap()
     let back: AccountStore = AccountStore.open(dir.path()).unwrap()
     let text = back.render()
     assert b.value == 1001, "the second id"
@@ -337,7 +345,7 @@ fn test_store_never_reuses_an_id() -> i32
 fn test_store_save_is_readable_by_its_owner_only() -> i32
     let dir = TempDir.new().unwrap()
     let store = AccountStore.empty(dir.path())
-    store.save().unwrap()
+    save(@store).unwrap()
     let path = path_join(dir.path(), "accounts")
     match stat(path.as_view())
         Ok(st) =>
@@ -407,4 +415,17 @@ fn test_parse_store_refuses_a_bad_phrase() -> i32
     assert corrupt_at(tab.as_view(), 3, Corruption.BadPhrase), "a tab after the phrase"
     let version_4: StrView = "authd-accounts 4\nnext-id 1000\n"
     assert corrupt_at(version_4, 1, Corruption.NoVersion), "a version from the future"
+    0
+
+# A pipe has no storage to flush to: fsync refuses it.
+[[test]]
+fn test_system_host_flush_reports_what_storage_answers() -> i32
+    var host = system_host()
+    var ends: Pipe = pipe().unwrap()
+    defer ends.close_quiet()
+    assert host.flush(@ends.write).is_err(), "a pipe cannot be flushed"
+    let dir = TempDir.new().unwrap()
+    var entries: Fd = AccountStore.empty(dir.path()).replace().unwrap()
+    defer entries.close_quiet()
+    assert host.flush(@entries).is_ok(), "the store's directory can"
     0
