@@ -124,7 +124,8 @@ Before starting the unit the host creates `~/tmp/rz-room-<id>` and installs
 - **Which host a room is on lives in AGAST**, in the claim's agent name
   (`ritz-task-<id>@<host>`), never in the scratchpad (see `/agast`).
 - **A new host's first room** is a small, low-risk ticket, after more than
-  smoke: `ls /usr/lib/llvm-21/bin/{clang,opt,llc,lld}`, and
+  smoke: `ls /usr/lib/llvm-21/bin/{clang,opt,llc,lld}`,
+  `projects/wx/wine/toolchain.sh check` (it prints the install line), and
   `~/dev/.venv/bin/pip show pytest` below 9.2. No harland/UEFI ticket goes to
   a host before an `lld`-linked harland build has passed there. A host whose
   venv is behind `projects/ritz/requirements.lock` gets no train gate.

@@ -129,6 +129,22 @@ def test_setup_action_is_the_only_action_and_is_composite():
         assert needle in text, needle
 
 
+@pytest.mark.integration
+def test_setup_installs_and_checks_the_wx_toolchain_from_its_one_list():
+    """The hosts install from the same script, so CI names no package itself."""
+    script = "projects/wx/wine/toolchain.sh"
+    spec = yaml.safe_load((ACTIONS / "setup" / "action.yml").read_text())
+    runs = [s["run"] for s in spec["runs"]["steps"] if script in s.get("run", "")]
+    assert len(runs) == 1, runs
+    assert f"$({script} packages)" in runs[0] and f"{script} check" in runs[0]
+    assert "mingw" not in runs[0]
+    packages = subprocess.run([str(REPO_ROOT / script), "packages"], check=True,
+                              capture_output=True, text=True).stdout.split()
+    for arch in ("x86-64", "i686"):
+        assert any(p.startswith(f"gcc-mingw-w64-{arch}") for p in packages), packages
+    assert {"flex", "bison"} <= set(packages)
+
+
 @pytest.mark.unit
 def test_clang_version_is_pinned_in_one_workflow_file():
     pinned = [p.name for p in _workflow_files() if "CLANG_VERSION:" in p.read_text()]

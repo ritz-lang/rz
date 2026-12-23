@@ -16,10 +16,20 @@ directory. It needs `x86_64-w64-mingw32-gcc`, `gcc`, `make`, `flex`, `bison`,
 `perl` and `python3`; `RZ_WINE_URL` fetches the pinned commit from another
 repository, such as a local clone.
 
+`toolchain.sh` is the one list of what to install for wx: MinGW for x86-64 and
+i686, `flex`, `bison`, and `meson` and `glslang` for DXVK and VKD3D-Proton. CI's
+setup action and the rz hosts both use it:
+
+```bash
+sudo apt-get install -y --no-install-recommends $(projects/wx/wine/toolchain.sh packages)
+projects/wx/wine/toolchain.sh check
+```
+
 | File | What |
 |---|---|
 | `syscalls.tsv` | the syscall table, the one source of every number |
 | `build.sh` | makes the fork with rosetta's `prepare.sh`, builds its PE files, then `check_thunks.py` on them |
+| `toolchain.sh` | the packages wx builds with, and a check that they work |
 | `check_thunks.py` | disassembles `ntdll.dll` and `win32u.dll`: each thunk is Windows' own, with the table's number |
 
 ## The syscall table
