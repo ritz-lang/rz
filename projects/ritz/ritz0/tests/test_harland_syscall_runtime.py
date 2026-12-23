@@ -155,6 +155,10 @@ AREAS = {
     # ResolverServe (237) and ResolverAttach (238): the resolver exchange.
     "resolver": ["sys_resolver_serve_handler", "sys_resolver_attach_handler",
                  "resolver_serve_for", "resolver_attach_for"],
+    # ServiceServe, ServiceHandover, ServiceConnect (0x305-0x307) and
+    # ServiceNarrow (0x408): the service registry (ipc/service.ritz).
+    "service": ["sys_service_serve_handler", "sys_service_handover_handler",
+                "sys_service_connect_handler", "sys_service_narrow_handler"],
     # ResolverNarrow (239): a process narrows its own resolver capability.
     "resolver_narrow": ["sys_resolver_narrow_handler"],
     # BlockKeyInstall (240) and BlockKeyWipe (241): the cipher key into the
@@ -369,8 +373,10 @@ def test_table_registers_handlers_imported_from_their_area():
     # QUEUE holder); 133 with TraceRead (0xB13, one process's syscall
     # events); 134 with PanicTest (0xF05, the boot-suite runner's crash
     # suite); 135 with HomeKeyLoad (0xB14, a home key held for a job);
-    # 136 with VfGrant (0x80C, an SR-IOV VF given to a VF holder).
-    assert len(regs) == 136, regs
+    # 136 with VfGrant (0x80C, an SR-IOV VF given to a VF holder);
+    # 140 with ServiceServe, ServiceHandover, ServiceConnect and
+    # ServiceNarrow (0x305-0x307, 0x408), the service registry.
+    assert len(regs) == 140, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

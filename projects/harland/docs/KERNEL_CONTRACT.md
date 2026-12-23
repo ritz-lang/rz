@@ -684,34 +684,46 @@ resolver_narrow(profile: 0..=0xFFFF | 0xFFFFFFFF) -> 0 | -errno
 - Perm without a resolver capability, Inval for a profile over 0xFFFF,
   NoMem when the table is full.
 
-### Service Registration
+### Service Names
 
-#### SYS_SERVICE_REGISTER (70)
+A registry of named services (`kernel/src/ipc/service.ritz`; ritzlib:
+`ritzlib.service`). A name is 1 to 64 printable ASCII bytes with no space,
+passed as pointer and length. It has one active server and at most one
+standby; both are processes, and a process's exit frees its seat.
 
-```ritz
-# Register as a named service
-fn sys_service_register(
-    name: *u8,           # Service name (e.g., "goliath", "virtio-blk")
-    name_len: u64,
-    channel: CapHandle   # Channel to receive requests
-) -> i32
-```
+Every call needs a SERVICE capability for the name. The boot hands init one
+for any name, with every right; `ServiceNarrow` makes one for a single name
+from it, with a 32-bit grant word the capability's holder can't change. A
+caller without the capability gets Perm whatever the name's state, so it
+learns nothing about who serves.
 
-- **Returns**: 0 on success
-- **Errors**: -EEXIST if name taken
+| Call | Number | Arguments | Returns |
+|---|---|---|---|
+| `ServiceServe` | 0x305 | name, len, 1 to accept the standby's seat | the service's id; bit 32 set for the standby |
+| `ServiceHandover` | 0x306 | name, len | 0 |
+| `ServiceConnect` | 0x307 | name, len | a CHANNEL handle, SEND and RECV |
+| `ServiceNarrow` | 0x408 | handle, name, len, rights in the low half and the grant word in the high | a SERVICE handle |
 
-#### SYS_SERVICE_LOOKUP (71)
+- **`ServiceServe`** needs SERVE. Exist while another live process has the
+  seat: the active one, or with the flag set, the standby's.
+- **`ServiceHandover`** needs HANDOVER. The standby becomes the active server
+  in one step; channels already made stay with the process that has them.
+  NoDev without a live standby, and nothing changes.
+- **`ServiceConnect`** needs CONNECT. The kernel makes a channel, gives the
+  caller one end and posts `EVENT_ATTACH` with the other on the active
+  server's inbox. The record's bits above 16 are the service's id and its
+  `grant` is the caller's grant word, which no process can write. NoDev when
+  nothing serves the name, Again when the server's inbox is full, NoMem
+  without a free channel or slot, Inval for the caller's own service.
+- **`ServiceNarrow`** needs DERIVE on the any-name capability; Perm on any
+  other. The rights are the ones asked for that the source holds.
+- A `ShmWait` with `WAIT_KEEP_INBOX` (8) neither wakes for nor takes an
+  attach, so a server that waits for something else loses no client.
 
-```ritz
-# Look up a registered service
-fn sys_service_lookup(
-    name: *u8,
-    name_len: u64
-) -> CapHandle
-```
-
-- **Returns**: Channel capability to service
-- **Errors**: -ENOENT if not found
+`ResolverServe` and `ResolverAttach` serve and reach the name `resolver`.
+Their authority is the RESOLVER capability, and a client gets the resolver's
+shared page, not a channel. A SERVICE capability with SERVE for `resolver`
+also lets a process serve.
 
 ---
 

@@ -1,7 +1,9 @@
 # The resolver exchange: ResolverServe (237) and ResolverAttach (238)
 #
-# resolvd calls ResolverServe once to become the process ResolverAttach
-# hands its exchanges to. A client holding CAP_TYPE_RESOLVER calls
+# Both work on the name `resolver` of the service registry (ipc/service.ritz),
+# with the resolver capability as their authority. resolvd calls
+# ResolverServe once to become the process ResolverAttach hands its
+# exchanges to. A client holding CAP_TYPE_RESOLVER calls
 # ResolverAttach: the kernel makes a RESOLVER_EXCHANGE_SIZE shared object,
 # grants the client and resolvd a read-write handle each, and posts
 # EVENT_ATTACH on resolvd's inbox with resolvd's handle and the grant word of
@@ -20,21 +22,15 @@ import syscall.errno { Errno }
 import mm.pmm { PAGE_SIZE }
 import mm.shm { shm_create, shm_destroy, shm_set_close_on_drop }
 import cap.types {
-    CapHandle, CAP_TYPE_RESOLVER, CAP_TYPE_SHM, CAP_RIGHT_GRANT, CAP_RIGHT_READ,
-    CAP_RIGHT_WRITE, cap_handle_init,
+    CapHandle, CAP_TYPE_RESOLVER, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_WRITE,
+    cap_handle_init,
 }
-import cap.table { CapTable, cap_table_get, cap_kernel_grant, cap_revoke, cap_process_object }
+import cap.table { cap_table_get, cap_kernel_grant, cap_revoke, cap_process_object }
+import ipc.service { service_active_resolver, service_serve_resolver }
 import proc.table { proc_current_pid }
 import proc.waitset { INBOX_CAP, waitset_inbox_len, waitset_inbox_post_grant }
 import driver_abi.wait { EVENT_ATTACH }
 import driver_abi.resolver { RESOLVER_EXCHANGE_SIZE, RESOLVER_PROFILE_MAX, resolver_grant }
-
-# The process ResolverAttach hands exchanges to, or 0.
-var resolver_service: u32 = 0
-
-# True when `pid` is a live process: it still has a capability table.
-fn live(pid: u32) -> bool
-    pid != 0 and cap_table_get(pid) != 0 as *CapTable
 
 fn packed(h: CapHandle) -> u64
     let index: u32 = h.index
@@ -52,16 +48,11 @@ fn revoke(pid: u32, h: CapHandle)
         cap_revoke(cap_table_get(pid), cap_handle_init(index, generation))
 
 # Make `pid` the resolver service. It needs the resolver capability with
-# the GRANT right, so a client whose parent narrowed its capability cannot
-# stand in for resolvd. Exist while another live process serves.
+# the GRANT right. Exist while another live process serves.
 pub fn resolver_serve_for(pid: u32) -> i64
-    match cap_process_object(pid, CAP_TYPE_RESOLVER, CAP_RIGHT_GRANT)
-        Some(_) => pass
-        None => return Errno.Perm as i64
-    if resolver_service != pid and live(resolver_service)
-        return Errno.Exist as i64
-    resolver_service = pid
-    0
+    match service_serve_resolver(pid)
+        Ok(_) => 0
+        Err(e) => e.errno() as i64
 
 # ResolverAttach for `app_pid`: the client's exchange handle, or -errno.
 # `admin` asks for the admin right, which needs WRITE on the capability.
@@ -75,9 +66,9 @@ pub fn resolver_attach_for(app_pid: u32, admin: bool) -> i64
         None => return Errno.Perm as i64
     if profile > RESOLVER_PROFILE_MAX as u64
         return Errno.Inval as i64
-    let service: u32 = resolver_service
-    if not live(service)
-        return Errno.NoDev as i64
+    let service: u32 = match service_active_resolver()
+        Some(server) => server
+        None => return Errno.NoDev as i64
     if app_pid == service
         return Errno.Inval as i64
     disable_interrupts()

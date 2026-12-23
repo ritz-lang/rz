@@ -1,0 +1,172 @@
+# ritzlib/service.ritz - named services: serve a name, or connect to its server (Harland)
+#
+# The kernel keeps one registry of service names. A name has one active
+# server and at most one standby. A client connects by name and gets a
+# channel (ritzlib.ipc) to whichever process serves it now; a handover moves
+# the name to the standby for the next client, and every channel already
+# made stays with the process that has it.
+#
+#     let _ = service_serve("echo")?                    # a server
+#     for client in watch.wait_clients(timeout)?
+#         ...                                           # client.channel, client.grant
+#
+#     let server = service_connect_within("echo", duration_secs(10))?
+#     send(@server, @request)?                          # a client
+#
+# Each call needs a SERVICE capability for that name: CAP_RIGHT_SERVE,
+# CAP_RIGHT_CONNECT or CAP_RIGHT_HANDOVER. It also carries the grant word a
+# server reads as what the client may ask for, so a client can't claim more
+# in a message than its capability says.
+#
+# Linux has no registry; there every call is Err(NoSys), after the check of
+# the name.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno, errno_check }
+import ritzlib.instant { Instant }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.sys
+import ritzlib.time { Duration, duration_ms, sleep }
+
+# The longest service name, in bytes.
+pub const SERVICE_NAME_MAX: i64 = 64
+
+const FIRST_NAME_BYTE: u8 = 0x21
+const LAST_NAME_BYTE: u8 = 0x7E
+
+# How long service_connect_within waits before it tries again: the first
+# pause, doubled each time up to the longest.
+const RETRY_FIRST_MS: i64 = 10
+const RETRY_LONGEST_MS: i64 = 1000
+
+# Whether `name` can name a service: 1 to SERVICE_NAME_MAX printable ASCII
+# bytes with no space.
+pub fn is_service_name(name: StrView) -> bool
+    if name.len <= 0 or name.len > SERVICE_NAME_MAX
+        return false
+    for byte in name
+        if byte < FIRST_NAME_BYTE or byte > LAST_NAME_BYTE
+            return false
+    true
+
+fn check_name(name: StrView) -> Result<(), Errno>
+    if is_service_name(name) then Ok(()) else Err(Errno.Inval)
+
+# The seat a server got, with the service's id: every Client of the service
+# carries it, which tells a server of several names whose client it is.
+pub enum Seat
+    Active(u32)         # new clients come here
+    Standby(u32)        # they go to the active server until a handover
+
+# Serve `name`: the service's id, as Seat's. Its clients arrive on
+# Watch.wait_clients. Err(Exist) while another live process serves it;
+# Err(Perm) without CAP_RIGHT_SERVE for the name; Err(Inval) for a name no service may have; Err(NoSys) on Linux.
+pub fn service_serve(name: StrView) -> Result<u32, Errno>
+    check_name(name)?
+    match service_sys_serve(name, false)?
+        Active(id) => Ok(id)
+        Standby(id) => Ok(id)
+
+# Serve `name`, or wait to: Seat.Standby while another live process serves
+# it, until service_handover makes this one the server, and Seat.Active when
+# none does. Err(Exist) when another standby waits already; the other errors
+# are service_serve's.
+pub fn service_standby(name: StrView) -> Result<Seat, Errno>
+    check_name(name)?
+    service_sys_serve(name, true)
+
+# Make `name`'s standby its active server, in one step. Err(NoDev) without a
+# live standby, and nothing changes; Err(Perm) without CAP_RIGHT_HANDOVER for
+# the name; Err(Inval) for a name no service may have; Err(NoSys) on Linux.
+pub fn service_handover(name: StrView) -> Result<(), Errno>
+    check_name(name)?
+    service_sys_handover(name)
+
+# A new channel to `name`'s active server, to send and receive on.
+# Err(NoDev) when nothing serves it; Err(Again) when the server has too many
+# clients waiting; Err(Perm) without CAP_RIGHT_CONNECT for the name;
+# Err(NoMem) when the kernel has no channel or either side no slot left;
+# Err(Inval) for a name no service may have, or the caller's own;
+# Err(NoSys) on Linux.
+pub fn service_connect(name: StrView) -> Result<CapHandle, Errno>
+    check_name(name)?
+    service_sys_connect(name)
+
+# service_connect, tried again for `patience` while nothing serves `name` or
+# its server is busy: what a client does when the server it talks to is being
+# replaced. The last attempt's error once patience runs out.
+pub fn service_connect_within(name: StrView, patience: Duration) -> Result<CapHandle, Errno>
+    let started: Instant = Instant.now()
+    var pause: i64 = RETRY_FIRST_MS
+    loop
+        let failure: Errno = match service_connect(name)
+            Ok(channel) => return Ok(channel)
+            Err(e) => e
+        let left: i64 = patience.as_millis() - started.elapsed().as_millis()
+        if not passes(failure) or left <= 0
+            return Err(failure)
+        sleep(duration_ms(if pause < left then pause else left))
+        pause = if pause * 2 < RETRY_LONGEST_MS then pause * 2 else RETRY_LONGEST_MS
+
+# Whether a connect that failed with `e` may work a moment later.
+fn passes(e: Errno) -> bool
+    match e
+        NoDev => true
+        Again => true
+        _ => false
+
+# A new capability for `name` alone, from `any`, the one for every name: with
+# `rights` as far as `any` holds them, and connections made through it carry
+# `grant`. Err(Perm) when `any` is not that capability or lacks
+# CAP_RIGHT_DERIVE; Err(NoMem) when the kernel has no room for the name or
+# the table is full; Err(Inval) for a name no service may have; Err(NoSys)
+# on Linux.
+pub fn service_narrow(
+    any: @CapHandle, name: StrView, rights: u32, grant: u32
+) -> Result<CapHandle, Errno>
+    check_name(name)?
+    service_sys_narrow(any, name, (rights as u64) | ((grant as u64) << 32))
+
+# Set in ServiceServe's answer for the standby.
+[[target_os = "harland"]]
+const SEAT_STANDBY: i64 = 0x1_0000_0000
+
+[[target_os = "harland"]]
+fn service_sys_serve(name: StrView, standby: bool) -> Result<Seat, Errno>
+    let wait: i64 = if standby then 1 else 0
+    let seat: i64 = syscall3(SYS_SERVICE_SERVE, name.ptr as i64, name.len, wait)
+    errno_check(seat)?
+    let id: u32 = (seat & 0xFFFF_FFFF) as u32
+    Ok(if (seat & SEAT_STANDBY) != 0 then Seat.Standby(id) else Seat.Active(id))
+
+[[target_os = "linux"]]
+fn service_sys_serve(name: StrView, standby: bool) -> Result<Seat, Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn service_sys_handover(name: StrView) -> Result<(), Errno>
+    errno_check(syscall2(SYS_SERVICE_HANDOVER, name.ptr as i64, name.len))
+
+[[target_os = "linux"]]
+fn service_sys_handover(name: StrView) -> Result<(), Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn service_sys_connect(name: StrView) -> Result<CapHandle, Errno>
+    CapHandle.from_syscall(syscall2(SYS_SERVICE_CONNECT, name.ptr as i64, name.len))
+
+[[target_os = "linux"]]
+fn service_sys_connect(name: StrView) -> Result<CapHandle, Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn service_sys_narrow(any: @CapHandle, name: StrView, spec: u64) -> Result<CapHandle, Errno>
+    let from: i64 = any.packed() as i64
+    let text: i64 = name.ptr as i64
+    let made: i64 = syscall4(SYS_SERVICE_NARROW, from, text, name.len, spec as i64)
+    CapHandle.from_syscall(made)
+
+[[target_os = "linux"]]
+fn service_sys_narrow(any: @CapHandle, name: StrView, spec: u64) -> Result<CapHandle, Errno>
+    Err(Errno.NoSys)

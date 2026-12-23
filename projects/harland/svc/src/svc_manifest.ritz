@@ -11,26 +11,37 @@
 #                                  # one of the spawn's seeds
 #     control = false              # true: a control page shared with svcd
 #                                  # (src/svc_control.ritz), one seed more
+#     serves = ["resolver"]        # the service names it may serve, one seed
+#                                  # each (ritzlib.service)
 #
 #     [[cap]]
 #     kind = "namespace"           # namespace | channel | resolver | device | queue | vf | job
 #     path = "/"
 #     rights = ["read", "list"]
 #
+#     [[cap]]
+#     kind = "connect"             # a channel to the server of a name
+#     service = "svcd.admin"
+#     rights = ["swap"]            # what that server lets it ask for: a word
+#                                  # of that service, or none
+#
 # Anything else is a refusal, not a guess: an unknown key or kind, a right
-# the kind does not have, a cap with no rights, an exec that is not an
-# absolute path free of "..", more caps than a spawn seeds, and a kind no
-# manifest may ever hold (a raw IRQ, MMIO or I/O port range, a block
+# the kind or the service does not have, a cap other than connect with no
+# rights, an exec that is not an absolute path free of "..", more caps than
+# a spawn seeds, and a kind no manifest may ever hold (a raw IRQ, MMIO or I/O port range, a block
 # device, SHM, POWER). A namespace narrower than "/" is refused too, until
-# the kernel can narrow one.
+# the kernel can narrow one. Handing a name over is svcd's alone, and so is
+# serving a svcd.admin name: no key grants either.
 #
 # Pure: test/test_svc_manifest.ritz runs it on the host.
 
 import ritzlib.cap {
     CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_EXECUTE, CAP_RIGHT_GRANT,
     CAP_RIGHT_SEND, CAP_RIGHT_RECV, CAP_RIGHT_CREATE, CAP_RIGHT_DELETE,
-    CAP_RIGHT_LIST, CAP_RIGHT_ASSIGN, CAP_RIGHT_DERIVE, SPAWN_SEEDS_MAX,
+    CAP_RIGHT_LIST, CAP_RIGHT_ASSIGN, CAP_RIGHT_DERIVE, CAP_RIGHT_SEED, CAP_RIGHT_SERVE,
+    CAP_RIGHT_CONNECT, SPAWN_SEEDS_MAX,
 }
+import ritzlib.service { is_service_name }
 import ritzlib.job { JOB_RIGHT_KILL, JOB_RIGHT_INSPECT }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -39,10 +50,8 @@ import ritzlib.span { Span }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.toml { TomlDocument, TomlEntry, TomlError, TomlValue, toml_parse }
+import svc_admin { ADMIN_SWAP, DEFAULT_SERVICES_DIR, is_admin_service }
 pub import svc_restart { RestartPolicy }
-
-# Where svcd reads manifests when its command line names no directory.
-pub const DEFAULT_SERVICES_DIR: StrView = "/etc/services"
 
 # The only namespace the kernel can hand out today: the whole tree.
 const NAMESPACE_ROOT: StrView = "/"
@@ -79,6 +88,13 @@ pub struct CapGrant
     kind: CapKind
     rights: u32
 
+# A service name the service holds a capability for: to serve it, or to
+# connect to its server.
+pub struct NameGrant
+    name: String
+    rights: u32
+    grant: u32                  # what its connections may ask of the server
+
 # A parsed manifest. It owns its text: nothing views the file's bytes.
 pub struct Manifest
     name: String
@@ -87,6 +103,7 @@ pub struct Manifest
     restart: RestartPolicy
     managed: Managed
     caps: Vec<CapGrant>
+    names: Vec<NameGrant>       # `serves`, then the connect caps
     spawns: bool                # seeded SPAWN on its own job, to start programs
     control: bool               # seeded a control page shared with svcd
 
@@ -104,7 +121,7 @@ pub enum ManifestError
     UnknownRight(StrView, String)       # the kind, the right it does not have
     NoRights(StrView)                   # a cap of this kind that allows nothing
     NarrowNamespace(String)             # a namespace path other than "/"
-    TooManyCaps(i64)                    # how many caps the manifest lists
+    TooManyCaps(i64)                    # how many seeds the manifest asks for
 
 impl ManifestError
     # One line saying what is wrong, for svcd's log.
@@ -172,6 +189,22 @@ const JOB_RIGHTS: [2]RightWord = [
     RightWord { word: "inspect", bit: JOB_RIGHT_INSPECT },
 ]
 
+# What a client may ask of svcd: ADMIN_SWAP, in its connections' grant word.
+const ADMIN_RIGHTS: [1]RightWord = [
+    RightWord { word: "swap", bit: ADMIN_SWAP },
+]
+
+# What a served name carries: SERVE, and SEED so that svcd can hand it to the
+# service, which can't pass it on.
+const SERVES_RIGHTS: u32 = CAP_RIGHT_SERVE | CAP_RIGHT_SEED
+# A connect capability is the service's to pass on, as its other caps are.
+const CONNECT_RIGHTS: u32 = CAP_RIGHT_CONNECT | CAP_RIGHT_GRANT
+# The `kind` of a cap that names a service.
+const CONNECT_KIND: StrView = "connect"
+# The keys of a connect cap, and of any other.
+const CONNECT_KEYS: [3]StrView = ["kind", "service", "rights"]
+const CAP_KEYS: [3]StrView = ["kind", "path", "rights"]
+
 # Kinds that are the kernel's or svcd's own: raw hardware, shared memory,
 # the machine's power.
 const NEVER_GRANTABLE: [6]StrView = ["irq", "mmio", "block", "shm", "ioport", "power"]
@@ -203,6 +236,9 @@ pub fn parse_manifest(text: StrView) -> Result<Manifest, ManifestError>
         return Err(ManifestError.BadPath(string_from(exec)))
     let spawns: bool = flag_of(@doc, "spawns")?
     let control: bool = flag_of(@doc, "control")?
+    var names: Vec<NameGrant> = served_names(@doc)?
+    let beside: i64 = names.len() + seeds_beside(spawns) + seeds_beside(control)
+    let caps: Vec<CapGrant> = caps_of(@doc, beside, @&names)?
 
     Ok(Manifest {
         name: string_from(name),
@@ -210,7 +246,8 @@ pub fn parse_manifest(text: StrView) -> Result<Manifest, ManifestError>
         args: args_of(@doc)?,
         restart: restart_of(@doc)?,
         managed: managed_of(@doc)?,
-        caps: caps_of(@doc, seeds_beside(spawns) + seeds_beside(control))?,
+        caps: caps,
+        names: names,
         spawns: spawns,
         control: control,
     })
@@ -221,7 +258,8 @@ fn seeds_beside(set: bool) -> i64
 
 fn is_manifest_key(key: StrView) -> bool
     key.eq("name") or key.eq("exec") or key.eq("args") or key.eq("restart") or
-        key.eq("managed") or key.eq("cap") or key.eq("spawns") or key.eq("control")
+        key.eq("managed") or key.eq("cap") or key.eq("spawns") or key.eq("control") or
+        key.eq("serves")
 
 # The text at `key`: Missing when absent, WrongType when not text.
 fn required_text(doc: @TomlDocument, key: StrView) -> Result<StrView, ManifestError>
@@ -244,18 +282,37 @@ fn flag_of(doc: @TomlDocument, key: StrView) -> Result<bool, ManifestError>
         None => Ok(false)
 
 fn args_of(doc: @TomlDocument) -> Result<Vec<String>, ManifestError>
-    var args: Vec<String> = vec_new<String>()
-    let v: @TomlValue = match doc.get("args")
+    texts_of(doc, "args")
+
+# The array of strings at `key`, empty when absent.
+fn texts_of(doc: @TomlDocument, key: StrView) -> Result<Vec<String>, ManifestError>
+    var texts: Vec<String> = vec_new<String>()
+    let v: @TomlValue = match doc.get(key)
         Some(found) => found
-        None => return Ok(args)
+        None => return Ok(texts)
     match *v
         Array(_) => pass
-        _ => return Err(ManifestError.WrongType(string_from("args")))
+        _ => return Err(ManifestError.WrongType(string_from(key)))
     let items: Span<TomlValue> = v.items()
     for i in 0..items.len
-        let arg: StrView = text_of(@items[i], "args")?
-        args.push(string_from(arg))
-    Ok(args)
+        texts.push(string_from(text_of(@items[i], key)?))
+    Ok(texts)
+
+# The names in `serves`.
+fn served_names(doc: @TomlDocument) -> Result<Vec<NameGrant>, ManifestError>
+    var names: Vec<NameGrant> = vec_new<NameGrant>()
+    let served: Vec<String> = texts_of(doc, "serves")?
+    for i in 0..served.len()
+        let name: String = service_named(served[i].as_view())?
+        if is_admin_service(name.as_view())
+            return Err(ManifestError.BadValue("serves", name))
+        names.push(NameGrant { name: name, rights: SERVES_RIGHTS, grant: 0 })
+    Ok(names)
+
+fn service_named(name: StrView) -> Result<String, ManifestError>
+    if not is_service_name(name)
+        return Err(ManifestError.BadName(string_from(name)))
+    Ok(string_from(name))
 
 fn restart_of(doc: @TomlDocument) -> Result<RestartPolicy, ManifestError>
     let word: StrView = match doc.get("restart")
@@ -279,32 +336,65 @@ fn managed_of(doc: @TomlDocument) -> Result<Managed, ManifestError>
         return Ok(Managed.Kernel)
     Err(ManifestError.BadValue("managed", string_from(word)))
 
-# The [[cap]] tables. They share the spawn's seeds with the `beside` seeds
-# svcd adds: the job a spawning service holds, the control page.
-fn caps_of(doc: @TomlDocument, beside: i64) -> Result<Vec<CapGrant>, ManifestError>
+# The [[cap]] tables, the connect ones added to `names`. They share the
+# spawn's seeds with the `beside` others: the names it serves, the job a
+# spawning service holds, the control page.
+fn caps_of(
+    doc: @TomlDocument, beside: i64, names: @&Vec<NameGrant>
+) -> Result<Vec<CapGrant>, ManifestError>
     var caps: Vec<CapGrant> = vec_new<CapGrant>()
-    let v: @TomlValue = match doc.get("cap")
-        Some(found) => found
+    let listed: Option<@TomlValue> = doc.get("cap")
+    let count: i64 = match listed
+        Some(v) => v.items().len
+        None => 0
+    if beside + count > SPAWN_SEEDS_MAX as i64
+        return Err(ManifestError.TooManyCaps(beside + count))
+    let tables: Span<TomlValue> = match listed
+        Some(v) => v.items()
         None => return Ok(caps)
-    let tables: Span<TomlValue> = v.items()
-    let seeds: i64 = tables.len + beside
-    if seeds > SPAWN_SEEDS_MAX as i64
-        return Err(ManifestError.TooManyCaps(seeds))
     for i in 0..tables.len
-        caps.push(cap_of(@tables[i])?)
+        if text_field(@tables[i], "kind")?.eq(CONNECT_KIND)
+            names.push(connect_of(@tables[i])?)
+        else
+            caps.push(cap_of(@tables[i])?)
     Ok(caps)
 
-# One `[[cap]]` table.
-fn cap_of(table: @TomlValue) -> Result<CapGrant, ManifestError>
+# The text a cap table must have at `key`.
+fn text_field(table: @TomlValue, key: StrView) -> Result<StrView, ManifestError>
+    match table.get_field(key)
+        Some(v) => text_of(v, key)
+        None => Err(ManifestError.Missing(key))
+
+# UnknownKey for a key of `table` that is not one of `keys`.
+fn only_keys(table: @TomlValue, keys: [StrView]) -> Result<(), ManifestError>
     let fields: Span<TomlEntry> = table.fields()
     for i in 0..fields.len
         let key: StrView = fields[i].key.as_view()
-        if not key.eq("kind") and not key.eq("rights") and not key.eq("path")
+        var known: bool = false
+        for k in keys
+            if key.eq(k)
+                known = true
+        if not known
             return Err(ManifestError.UnknownKey(string_from(key)))
-    let word: StrView = match table.get_field("kind")
-        Some(k) => text_of(k, "kind")?
-        None => return Err(ManifestError.Missing("kind"))
-    let kind: CapKind = kind_of(word)?
+    Ok(())
+
+# One `[[cap]]` table of kind connect.
+fn connect_of(table: @TomlValue) -> Result<NameGrant, ManifestError>
+    only_keys(table, @CONNECT_KEYS)?
+    let name: String = service_named(text_field(table, "service")?)?
+    let words: Vec<StrView> = right_words(table)?
+    var grant: u32 = 0
+    for i in 0..words.len()
+        let word: StrView = words.get(i)
+        match connect_bit(name.as_view(), word)
+            Some(b) => grant = grant | b
+            None => return Err(ManifestError.UnknownRight(CONNECT_KIND, string_from(word)))
+    Ok(NameGrant { name: name, rights: CONNECT_RIGHTS, grant: grant })
+
+# One `[[cap]]` table.
+fn cap_of(table: @TomlValue) -> Result<CapGrant, ManifestError>
+    only_keys(table, @CAP_KEYS)?
+    let kind: CapKind = kind_of(text_field(table, "kind")?)?
     match kind
         Namespace => namespace_path_ok(table)?
         Channel | Resolver | Device | Queue | Vf | Job => pass
@@ -312,6 +402,10 @@ fn cap_of(table: @TomlValue) -> Result<CapGrant, ManifestError>
     if rights == 0
         return Err(ManifestError.NoRights(kind.word()))
     Ok(CapGrant { kind: kind, rights: rights })
+
+# The grant bit `word` is for service `name`'s server, if it has that word.
+fn connect_bit(name: StrView, word: StrView) -> Option<u32>
+    if is_admin_service(name) then bit_named(@ADMIN_RIGHTS, word) else None
 
 fn kind_of(word: StrView) -> Result<CapKind, ManifestError>
     if word.eq("namespace")
@@ -334,23 +428,28 @@ fn kind_of(word: StrView) -> Result<CapKind, ManifestError>
     Err(ManifestError.UnknownKind(string_from(word)))
 
 fn namespace_path_ok(table: @TomlValue) -> Result<(), ManifestError>
-    let path: StrView = match table.get_field("path")
-        Some(p) => text_of(p, "path")?
-        None => return Err(ManifestError.Missing("path"))
+    let path: StrView = text_field(table, "path")?
     if not path.eq(NAMESPACE_ROOT)
         return Err(ManifestError.NarrowNamespace(string_from(path)))
     Ok(())
 
-# The rights a cap's `rights` array names, or 0 for none.
-fn rights_of(table: @TomlValue, kind: CapKind) -> Result<u32, ManifestError>
+# The words of a cap's `rights` array, none when it has none.
+fn right_words(table: @TomlValue) -> Result<Vec<StrView>, ManifestError>
+    var words: Vec<StrView> = vec_new<StrView>()
     let v: @TomlValue = match table.get_field("rights")
         Some(found) => found
-        None => return Ok(0)
-    let words: Span<TomlValue> = v.items()
+        None => return Ok(words)
+    let items: Span<TomlValue> = v.items()
+    for i in 0..items.len
+        words.push(text_of(@items[i], "rights")?)
+    Ok(words)
+
+# The rights a cap's `rights` array names, or 0 for none.
+fn rights_of(table: @TomlValue, kind: CapKind) -> Result<u32, ManifestError>
+    let words: Vec<StrView> = right_words(table)?
     var rights: u32 = 0
-    for i in 0..words.len
-        let word: StrView = text_of(@words[i], "rights")?
-        rights = rights | right_bit(kind, word)?
+    for i in 0..words.len()
+        rights = rights | right_bit(kind, words.get(i))?
     Ok(rights)
 
 fn right_bit(kind: CapKind, word: StrView) -> Result<u32, ManifestError>
