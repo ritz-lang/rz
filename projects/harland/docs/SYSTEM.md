@@ -228,7 +228,7 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
 - **Init** is bootstrapped with POWER, DISPLAY, CHANNEL, NAMESPACE, RESOLVER,
   INPUT (READ and GRANT) and the root JOB.
 - **A spawned child** gets:
-  - the handles its parent seeds: at most 8, each held with GRANT, none a
+  - the handles its parent seeds: at most 24, each held with GRANT, none a
     device type;
   - CHANNEL (create only), NAMESPACE and RESOLVER, inherited;
   - in a console session, the session's GPU, inherited: init and authd
@@ -281,8 +281,8 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
   ([`K/cap/namespace.ritz`](../kernel/src/cap/namespace.ritz)). `NsNarrow`
   makes a capability for a subdirectory with fewer rights; one narrowed
   from the whole tree is a mount, which no narrower capability above it
-  reaches. A login session gets eight ([`../../authd/lib/view.ritz`](../../authd/lib/view.ritz)):
-  `/bin`, `/usr`, `/etc`, `/share` and `/sys/boot` read-only, `/dev`, its
+  reaches. A login session gets nine ([`../../authd/lib/view.ritz`](../../authd/lib/view.ritz)):
+  `/bin`, `/usr`, `/etc`, `/share`, `/sys/boot` and `/sys/proc` read-only, `/dev`, its
   home and `/tmp` read-write. The directories above a mount (`/`, `/home`,
   `/sys`) can be listed, stat'ed and entered, and show only the names that
   lead to a mount.

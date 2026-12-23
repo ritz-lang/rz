@@ -15,10 +15,11 @@ shell_session.py does (its Console types a byte at a time). The session:
      reports `login: session job J started`, the session `session: job J
      console`, and rzsh prompts.
   4. `pid`: the shell is the pid the session started
-     (`session: shell is pid P`); `cat /sys/proc/P/job` is refused, as the
-     session's filesystem view has only /sys/boot of /sys. So are listing
-     and reading authd's account store, /etc/authd, below the view's
-     read-only /etc, and making a file there.
+     (`session: shell is pid P`), and `cat /sys/proc/P/job` is the session's
+     job. `ps` lists the processes the login did not start too (OTHERS), and
+     dash lists as many processes as `ps`. Listing and reading authd's
+     account store, /etc/authd, below the view's read-only /etc, and making
+     a file there are refused.
   5. The shell has the account's environment: `echo $HOME $USER $LOGNAME
      $SHELL` prints `/home/harland harland harland /bin/rzsh`.
   6. /dev/null: `ls /dev` lists it, `cat /dev/null` prints nothing,
@@ -26,7 +27,7 @@ shell_session.py does (its Console types a byte at a time). The session:
      second `cat /dev/null` still prints nothing.
   7. The directories above the session's mounts: `ls /`, `ls /home` and
      `ls /sys` list only the names that lead to a mount; another user's
-     home, a file of /sys outside /sys/boot and a new file in / are refused.
+     home, a file of /sys outside /sys/boot and /sys/proc and a new file in / are refused.
   8. /home/harland is a dataset on the storage disk. BOOT 1 (the disk was
      blank) makes it as the key arrives and writes ~/keepsake; BOOT 2 opens
      it with the key and reads ~/keepsake back, and the kernel counts the
@@ -72,13 +73,13 @@ STORE = "/etc/authd"
 PASSAGES = {
     "/": ["bin/", "dev/", "etc/", "home/", "sys/", "tmp/", "usr/"],
     "/home": [f"{USER}/"],
-    "/sys": ["boot/"],
+    "/sys": ["boot/", "proc/"],
 }
 # Beside the way to a mount. Another user's home gets the same answer whether
 # or not it is there.
 REFUSED = {
     "ls /home/root": "ls: cannot access '/home/root'",
-    "ls /sys/proc": "ls: cannot access '/sys/proc'",
+    "ls /sys/cpu": "ls: cannot access '/sys/cpu'",
     "ls /var": "ls: cannot access '/var'",
     "cat /sys/klog": "cat: /sys/klog: Operation not permitted",
     "echo x > /new": "rzsh: cannot create /new",
@@ -90,6 +91,16 @@ HOME_OPENED = {
     2: b"kfs: /home/harland: unlocked",
 }
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# Processes of the machine, which the login did not start.
+OTHERS = {"init", "resolvd", "authd", "login"}
+PS_ROW = re.compile(r"\d+\t\d+\t[A-Z]+\t(\S+)")
+# dash redraws every 800 ms (projects/dash/lib/app.ritz REFRESH_MS); it is
+# left up for two of them.
+DASH_UP_S = 2.0
+CLEAR_SCREEN = "\x1b[2J"
+CURSOR_TO = re.compile(r"\x1b\[\d+;\d+H")
+CONTROL = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+DASH_ROW = re.compile(r" *\d+ ")
 
 
 def _tail(out: bytes | None) -> str:
@@ -107,6 +118,15 @@ def _printed(out: bytes | None) -> list[str] | None:
     if lines and lines[-1].endswith(PROMPT.decode().strip()):
         lines = lines[:-1]
     return [ln for ln in lines if ln]
+
+
+def dash_rows(out: bytes | None) -> list[str]:
+    """The process rows of the last screen dash drew in `out`: those under
+    the heading that names COMMAND."""
+    screen = (out or b"").decode(errors="replace").split(CLEAR_SCREEN)[-1]
+    lines = CONTROL.sub("", CURSOR_TO.sub("\n", screen)).replace("\r", "").split("\n")
+    at = next((i for i, line in enumerate(lines) if "COMMAND" in line), len(lines))
+    return [line for line in lines[at + 1:] if DASH_ROW.match(line)]
 
 
 class Session:
@@ -143,6 +163,21 @@ class Session:
         self.con.type_bytes(password.encode())
         self.con.type_bytes(b"\r")
         return time.monotonic()
+
+    def check_processes(self) -> None:
+        """`ps` and dash both list every process, whoever started it."""
+        self.con.type_line("ps")
+        out = self.expect(PROMPT)
+        names = [m.group(1) for line in _printed(out) or [] if (m := PS_ROW.fullmatch(line))]
+        self.check(OTHERS <= set(names), f"`ps` lists {', '.join(sorted(OTHERS))}", out)
+        self.con.type_line("dash")
+        # Read what it draws: a console nobody reads fills up and stops dash.
+        drawn = self.con.drain(DASH_UP_S)
+        self.con.type_bytes(b"q")
+        out = drawn + (self.expect(PROMPT) or b"")
+        rows = dash_rows(out)
+        self.check(len(rows) == len(names) > 0,
+                   f"dash lists the {len(names)} processes `ps` does (it lists {len(rows)})", out)
 
     def run(self) -> int:
         out = self.expect(LOGIN_PROMPT)
@@ -200,8 +235,9 @@ class Session:
             cat = f"cat /sys/proc/{pid.group(1).decode()}/job"
             self.con.type_line(cat)
             out = self.expect(PROMPT)
-            self.check(out is not None and b"Operation not permitted" in out,
-                       f"`{cat}`: refused, the session's view has no /sys/proc", out)
+            self.check(job is not None and _printed(out) == [job.decode()],
+                       f"`{cat}`: the session's job", out)
+        self.check_processes()
 
         self.run_line(f"ls {STORE}", lambda p: p == [f"ls: cannot access '{STORE}'"],
                       "refused, the account store is no session's to list")

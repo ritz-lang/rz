@@ -1,6 +1,7 @@
 # console_screen: one Harland screen of a ConsoleView. Processes are PID,
-# USER, STATE, CPU, MEM, I/O, NET and COMMAND, each in its own column. A started CPU is a bar of its
-# last interval; memory is whole megabytes. The network block sits under
+# USER, STATE, CPU, MEM, I/O, NET and COMMAND, each in its own column. CPU
+# gauges give up rows to the process table, and the footer counts a table
+# that is still cut; memory is whole megabytes. The network block sits under
 # the table, or beside it when the screen is wide, and breaks only between
 # fields. A source that could not be read is named as unavailable, never
 # drawn as an empty gauge or table.
@@ -11,6 +12,7 @@ import ritzlib.strview { StrView }
 
 import lib.console
 import lib.counters
+import lib.gauges
 import lib.grid
 import lib.proc_usage
 import lib.widgets
@@ -19,14 +21,11 @@ import lib.widgets
 # under the process table.
 const WIDE_COLS: i64 = 100
 
-# A gauge label is padded to this many columns, matching the host screen.
-const LABEL_MIN: i64 = 5
-
-# Cells besides the label and the bar: a space, `[`, `]`, a space, the percent.
-const GAUGE_CHROME: i64 = 4 + PERCENT_WIDTH
-
 # Bytes in one megabyte. The label is whole megabytes; the bar uses bytes.
 const MB: i64 = 1048576
+
+# Where the footer's process count starts, past the key help.
+const COUNT_COL: i64 = 8
 
 # Spaces between two network fields. A field moves to the next row whole.
 const FIELD_GAP: i64 = 2
@@ -54,38 +53,40 @@ pub fn render_console(view: @ConsoleView, size: Size) -> Frame
     let body = draw_chrome(@&frame, left_stop)
     if body > 1
         draw_console_memory(@&frame, 1, left_stop, view.mem_used_bytes, view.mem_total_bytes)
-    for i in 0..view.cpus.len()
-        let row = 2 + i
-        if row >= body
-            break
-        draw_cpu(@&frame, row, left_stop, @view.cpus[i])
-    if view.cpus.len() == 0 and body > 2
-        frame.put_text(2, 0, "CPU unavailable", left_stop, pen(C_DIM))
-    let natural = 2 + cpu_rows(view)
+    let net_width = if wide then edge - split - 1 else edge
+    let net_rows = network_height(view, net_width)
+    let table_height = 1 + view.procs.len()
+    let needed = if wide then table_height else table_height + net_rows
+    let grid = GaugeGrid.place(@view.cpus, GaugePane.above(needed, body, left_stop))
+    grid.draw(@&frame)
+    if view.cpus.len() == 0 and body > GAUGE_ROW
+        frame.put_text(GAUGE_ROW, 0, "CPU unavailable", left_stop, pen(C_DIM))
+    let natural = GAUGE_ROW + (if view.cpus.len() == 0 then 1 else grid.rows)
+    var shown: i64 = 0
     if wide
         let right = split + 1
-        let width = if edge > right then edge - right else 0
-        let net_rows = network_height(view, width)
         var header = natural
         if header < net_rows and net_rows + 2 <= body
             header = net_rows
-        draw_procs(@&frame, view, left_stop, header, body)
+        shown = draw_procs(@&frame, view, left_stop, header, body)
         if right < edge
             draw_network(@&frame, view, right, 0, edge, body)
-        if split > 0 and split < cols
-            for r in 0..body
-                frame.put(r, split, DIVIDER, pen(C_DIM))
+        for r in 0..body
+            frame.put(r, split, DIVIDER, pen(C_DIM))
     else
-        let net_rows = network_height(view, if edge > 0 then edge else 0)
         let net_at = stacked_at(natural, body, net_rows)
-        draw_procs(@&frame, view, edge, natural, net_at)
+        shown = draw_procs(@&frame, view, edge, natural, net_at)
         if net_at < body
             draw_network(@&frame, view, 0, net_at, edge, body)
+    if shown < view.procs.len() and body < frame.rows()
+        draw_count(@&frame, body, left_stop, shown, view.procs.len())
     frame
 
-# Rows the CPU block takes: one per CPU, or the line that says there are none.
-fn cpu_rows(view: @ConsoleView) -> i64
-    if view.cpus.len() == 0 then 1 else view.cpus.len()
+# "S of N processes" in the footer row, for a table that is cut.
+fn draw_count(frame: @&Frame, row: i64, stop: i64, shown: i64, total: i64)
+    var text = string_new()
+    format_into(@&text, "{shown} of {total} processes")
+    frame.put_text(row, COUNT_COL, text.as_view(), stop, pen(C_HIGH))
 
 # Where the process table ends on a screen `cols` wide: the left half when
 # the network block sits beside it.
@@ -223,28 +224,16 @@ fn whole_mb(bytes: i64) -> i64
         return 0
     bytes / MB
 
-fn draw_cpu(frame: @&Frame, row: i64, stop: i64, cpu: @CpuState)
-    let index = cpu.index
-    if not cpu.started
-        var text = string_new()
-        format_into(@&text, "cpu{index} stopped")
-        frame.put_text(row, 0, text.as_view(), stop, pen(C_DIM))
-        return
-    var label = string_new()
-    format_into(@&label, "cpu{index}")
-    let fg = level_color(cpu.milli)
-    let label_w = if label.len() < LABEL_MIN then LABEL_MIN else label.len()
-    let bar = if stop > label_w + GAUGE_CHROME then stop - label_w - GAUGE_CHROME else 0
-    frame.put_text(row, 0, label.as_view(), stop, pen(fg))
-    draw_bar(frame, row, label_w + 1, bar, cpu.milli, fg)
-    put_percent(frame, row, label_w + bar + 4, cpu.milli, fg)
-
-fn draw_procs(frame: @&Frame, view: @ConsoleView, stop: i64, header: i64, stop_row: i64)
+# The table's heading in row `header` and its rows down to `stop_row`: how
+# many processes it lists.
+fn draw_procs(
+    frame: @&Frame, view: @ConsoleView, stop: i64, header: i64, stop_row: i64
+) -> i64
     if header >= stop_row
-        return
+        return 0
     if view.procs.len() == 0
         frame.put_text(header, 0, "processes unavailable", stop, pen(C_DIM))
-        return
+        return 0
     let cols = proc_columns(@view.procs, stop)
     put_right(frame, header, cols.pid_digits, "PID", bold_pen(C_HEAD))
     frame.put_text(header, cols.user_col, "USER", cols.state_col - 1, bold_pen(C_HEAD))
@@ -267,6 +256,7 @@ fn draw_procs(frame: @&Frame, view: @ConsoleView, stop: i64, header: i64, stop_r
             let ink = pen(usage_ink(column, @proc.usage))
             put_right(frame, row, cols.usage_end(c), cell.as_view(), ink)
         put_clipped(frame, row, cols.command_col, proc.command.as_view(), stop, pen(C_NAME))
+    shown.len()
 
 # CPU takes the colour of its level; each other measured column has its own.
 fn usage_ink(column: UsageColumn, usage: @ProcUsage) -> u8
