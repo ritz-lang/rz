@@ -88,6 +88,59 @@ PLACE_MISFIT = ("argument 1 of `{f}` has the wrong type: "
 WHOLE_ARRAY = ("a whole array is not a value here (index it, copy it into an array "
                "of the same type, or take its address with @)")
 
+
+# A pointer carries no length, so none but one at an array or a Vec is a view.
+POINTERS = """\
+import ritzlib.span
+import ritzlib.gvec
+import ritzlib.string
+
+struct P
+    a: i64
+    b: i64
+
+struct H
+    p: *u8
+    s: [u8]
+
+impl P
+    fn total(self: @P, xs: [u8]) -> i64
+        xs.len
+
+fn f(xs: [u8]) -> i64
+    xs.len
+
+fn ints(xs: [i32]) -> i64
+    xs.len
+
+fn view(s: StrView) -> i64
+    s.len
+
+fn whole(p: P) -> i64
+    p.a
+
+fn after<T>(x: T, xs: [u8]) -> i64
+    xs.len
+
+fn raw() -> *u8
+    null
+
+fn arr(a: *[4]u8) -> *[4]u8
+    a
+
+"""
+
+
+def _pointers(body):
+    return (POINTERS + "fn main() -> i32\n    var a: [4]u8 = [1, 2, 3, 4]\n"
+            "    let p: *u8 = @a[0]\n" + body + "    0\n")
+
+
+def _is_a_pointer(fn, param, declared, n=1):
+    return (f"argument {n} of `{fn}` has the wrong type: parameter `{param}` is declared "
+            f"`{declared}` but its argument is a pointer")
+
+
 # name -> (marked source, message)
 ROWS = {
     "let_struct_into_int": (
@@ -127,6 +180,72 @@ ROWS = {
         _main('    let q: *u8 = c"hello"\n    view(^q)\n'),
         "argument 1 of `view` has the wrong type: parameter `s` is declared "
         "`StrView` but its argument is a pointer"),
+    "arg_pointer_local_for_span": (
+        _pointers("    f(^p)\n"), _is_a_pointer("f", "xs", "Span$u8")),
+    "arg_pointer_for_span_of_another": (
+        _pointers("    ints(^p)\n"), _is_a_pointer("ints", "xs", "Span$i32")),
+    "arg_pointer_call_for_span": (
+        _pointers("    f(^raw())\n"), _is_a_pointer("f", "xs", "Span$u8")),
+    "arg_pointer_field_for_span": (
+        _pointers('    let h = H { p: p, s: "x" }\n    f(^h.p)\n'),
+        _is_a_pointer("f", "xs", "Span$u8")),
+    "arg_element_address_for_span": (
+        _pointers("    f(^@a[0])\n"), _is_a_pointer("f", "xs", "Span$u8")),
+    "arg_pointer_address_for_span": (
+        _pointers("    f(^@p)\n"), _is_a_pointer("f", "xs", "Span$u8")),
+    "arg_pointer_step_for_span": (
+        _pointers("    f(^p + 1)\n"), _is_a_pointer("f", "xs", "Span$u8")),
+    "arg_array_address_cast_for_span": (
+        _pointers("    f(^@a as *u8)\n"), _is_a_pointer("f", "xs", "Span$u8")),
+    "arg_pointer_arms_for_span": (
+        _pointers("    f(^if a[0] == 1 then p else raw())\n"),
+        _is_a_pointer("f", "xs", "Span$u8")),
+    "arg_pointer_element_for_span": (
+        _pointers("    var ps: [2]*u8 = [p, p]\n    f(^ps[1])\n"),
+        _is_a_pointer("f", "xs", "Span$u8")),
+    "arg_pointer_through_pointer_for_span": (
+        _pointers("    let pp: **u8 = @p\n    f(^*pp)\n"),
+        _is_a_pointer("f", "xs", "Span$u8")),
+    "arg_borrowed_scalar_address_for_span": (
+        POINTERS + "fn g(x:& u8) -> i64\n    f(^@x)\n\nfn main() -> i32\n    0\n",
+        _is_a_pointer("f", "xs", "Span$u8")),
+    "arg_struct_address_for_span": (
+        _pointers("    let s: P = P { a: 1, b: 2 }\n    f(^@s)\n"),
+        _is_a_pointer("f", "xs", "Span$u8")),
+    "method_arg_pointer_for_span": (
+        _pointers("    let s: P = P { a: 1, b: 2 }\n    s.total(^p)\n"),
+        _is_a_pointer("total", "xs", "Span$u8", n=2)),
+    "generic_arg_pointer_for_span": (
+        _pointers("    after<i32>(1, ^p)\n"), _is_a_pointer("after$i32", "xs", "Span$u8", n=2)),
+    "arg_pointer_call_for_strview": (
+        _pointers("    view(^raw())\n"), _is_a_pointer("view", "s", "StrView")),
+    "arg_pointer_call_for_struct": (
+        _pointers("    whole(^raw())\n"), _is_a_pointer("whole", "p", "P")),
+    "let_pointer_into_span": (
+        _pointers("    ^let s: [u8] = p\n"), "cannot initialize Span<u8> with *u8"),
+    "store_pointer_into_span": (
+        _pointers('    var s: [u8] = "x"\n    ^s = p\n'),
+        "cannot assign to `s`: cannot store *u8 to Span$u8: mismatching types"),
+    "field_pointer_into_span": (
+        _pointers("    let h = H { p: p, s: ^p }\n"),
+        "field `s` of `H` is `Span$u8`, not `*u8`"),
+    "field_bool_into_span": (
+        _pointers("    let h = H { p: p, s: ^true }\n"),
+        "field `s` of `H` is `Span$u8`, not `bool`"),
+    "let_int_into_span": (
+        _pointers("    ^let s: [u8] = 5\n"),
+        "`s` is declared `Span$u8` but its initialiser has type `i64`"),
+    "let_pointer_address_into_span": (
+        _pointers("    ^let s: [u8] = @p\n"), "cannot initialize Span<u8> with @*u8"),
+    "let_pointer_arms_into_span": (
+        _pointers("    ^let s: [u8] = if a[0] == 1 then p else raw()\n"),
+        "cannot initialize Span<u8> with *u8"),
+    "store_pointer_address_into_span": (
+        _pointers('    var s: [u8] = "x"\n    ^s = @p\n'),
+        "cannot assign to `s`: cannot store **u8 to Span$u8: mismatching types"),
+    "return_pointer_as_span": (
+        "fn r(p: *u8) -> [u8]\n    ^return p\n\nfn main() -> i32\n    0\n",
+        "return type *u8 doesn't match expected Span<u8>"),
     "arg_float_for_struct": (
         _main("    let x: f64 = 1.0\n    t(^x)\n"),
         "argument 1 of `t` has the wrong type: parameter `s` is declared `P` "
@@ -385,6 +504,22 @@ ACCEPTED_STORES = {
 }
 
 
+# Each pointer a view is built from: the length comes with what it points at.
+VIEWS = _pointers("""\
+    var v: Vec<u8> = vec_new<u8>()
+    var vs: [1]Vec<u8> = [vec_new<u8>()]
+    let pa: *[4]u8 = @a
+    if f(@a) != 4 or f(@&a) != 4 or f(@*pa) != 4 or f(@*arr(@a)) != 4
+        return 1
+    if f(@[1, 2]) != 2 or f(if a[0] == 1 then @a else @a) != 4
+        return 2
+    if f(@v) != 0 or f(@&v) != 0 or f(@vs[0]) != 0
+        return 3
+    if view(@a) != 4 or view(pa) != 4 or view(arr(@a)) != 4 or view(p as *[4]u8) != 4
+        return 4
+""")
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("name", list(ACCEPTED_STORES))
@@ -417,6 +552,12 @@ fn main() -> i32
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_store_in_a_generic_is_accepted(compiler, tmp_path):
     assert _run(compiler, tmp_path, "generic", GENERIC_STORES) == 7
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_pointer_at_elements_is_a_view(compiler, tmp_path):
+    assert _run(compiler, tmp_path, "views", VIEWS) == 0
 
 
 # ritz0's own refusals, which ritz1 words its own way, still name Ritz types.
