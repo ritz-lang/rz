@@ -248,9 +248,11 @@ PATH_SESSION = [
     ("cd /", "returns to the root directory", _no_error("cd:")),
 ]
 
-# (command, description, check(lines) -> bool[, prompt]). Each command's
-# output is what the guest sent between the typed line and the next prompt:
-# PROMPT, or the step's own when a command opens another shell (`linux`).
+# (command, description, check(lines) -> bool[, prompt[, wait]]). Each
+# command's output is what the guest sent between the typed line and the next
+# prompt: PROMPT (prompt None or absent), or the step's own when a command
+# opens another shell (`linux`). wait, in seconds, replaces TIMEOUT for that
+# one step (play_steps); its PASS line then shows the seconds it took.
 SESSION = [
     ("echo hi", "builtin echo prints its argument",
      lambda ls: "hi" in ls),
@@ -1096,6 +1098,37 @@ def rdb_serial(base: str | None) -> list[str]:
             "-device", "isa-serial,chardev=rdb,iobase=0x2f8,irq=3"]
 
 
+def play_steps(con, steps, timeout: float) -> tuple[int, bool]:
+    """Type each step's command and check its output (SESSION's step shape).
+
+    Returns (status, answered): status 1 if any check failed; answered is
+    False once a prompt never came, and no later step is typed. A step's
+    fifth field is its own wait in seconds, in place of `timeout`; such a
+    step prints its elapsed seconds on PASS, so a log shows the margin.
+    """
+    rc = 0
+    for step in steps:
+        cmd, what, check = step[:3]
+        prompt = step[3] if len(step) > 3 and step[3] is not None else PROMPT
+        own = step[4] if len(step) > 4 else None
+        wait = timeout if own is None else own
+        con.type_line(cmd)
+        start = time.monotonic()
+        out = con.expect(prompt, wait)
+        took = time.monotonic() - start
+        if out is None:
+            print(f"FAIL: `{cmd}`: no {prompt.decode()!r} prompt afterwards within {wait:.0f}s")
+            return 1, False
+        lines = _lines(out[: -len(prompt)])
+        if check(lines):
+            margin = "" if own is None else f" ({took:.1f}s of {own:.0f}s)"
+            print(f"PASS: `{cmd}`: {what}{margin}")
+        else:
+            print(f"FAIL: `{cmd}`: {what}; got {lines!r}")
+            rc = 1
+    return rc, True
+
+
 def main(argv: list[str]) -> int:
     net = argv[:2] == ["--net", "auto"]
     if net:
@@ -1164,20 +1197,9 @@ def main(argv: list[str]) -> int:
                 if net_session(con, host, timeout):
                     rc = 1
             else:
-                for step in SESSION:
-                    cmd, what, check = step[:3]
-                    prompt = step[3] if len(step) > 3 else PROMPT
-                    con.type_line(cmd)
-                    out = con.expect(prompt, timeout)
-                    if out is None:
-                        print(f"FAIL: `{cmd}`: no {prompt.decode()!r} prompt afterwards within {timeout:.0f}s")
-                        return 1
-                    lines = _lines(out[: -len(prompt)])
-                    if check(lines):
-                        print(f"PASS: `{cmd}`: {what}")
-                    else:
-                        print(f"FAIL: `{cmd}`: {what}; got {lines!r}")
-                        rc = 1
+                rc, answered = play_steps(con, SESSION, timeout)
+                if not answered:
+                    return 1
                 if cmdline_session(con, timeout):
                     rc = 1
                 if tty_session(con, timeout):

@@ -26,7 +26,8 @@
 # Usage: tools/test_desktop_storage_boot.sh
 #        SKIP_BUILD=1      consume the existing out/<compiler>/<profile>/ image
 #        BOOT_TIMEOUT=N    seconds to wait for each prompt (default 180;
-#                          TCG: x4)
+#                          TCG: x4) but the 55 MB /home write's, which
+#                          waits HOME_WRITE_TIMEOUT (420 s; TCG: x4)
 #        KEEP_WORK=DIR     copy the serial transcripts (desktop-*.log) into DIR
 #        OVMF_CODE=F       OVMF firmware (default: search the usual paths)
 #        DESKTOP_STORAGE_SIZE=S  the disk's size (default the Makefile's)
@@ -42,6 +43,9 @@ PROJECTS_DIR="$(dirname "$INDIUM_DIR")"
 HARLAND_DIR="$PROJECTS_DIR/harland"
 HARLAND_TOOLS="$HARLAND_DIR/tools"
 TIMEOUT="${BOOT_TIMEOUT:-180}"
+# The wait for the 55 MB `cat > /home/big` alone; every other prompt waits TIMEOUT.
+# open #6979: 2-3 min per 55 MB on the current goliath write path; back to 180 s when it lands
+HOME_WRITE_TIMEOUT=420
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -111,14 +115,17 @@ boot() {
         for word in "${argv[@]}"; do
             if [ "$word" = kvm ]; then MODE=KVM; fi
         done
-        if [ "$MODE" = TCG ]; then TIMEOUT=$((TIMEOUT * 4)); fi
+        if [ "$MODE" = TCG ]; then
+            TIMEOUT=$((TIMEOUT * 4))
+            HOME_WRITE_TIMEOUT=$((HOME_WRITE_TIMEOUT * 4))
+        fi
         echo "boot: $MODE"
     fi
     argv+=("-display" "none")
     log="$WORK/desktop-$session.log"
     printf '%s\n' "${argv[@]}" > "$WORK/$session.argv"
     echo "--- boot: $session"
-    python3 - "$log" "$TIMEOUT" "$WORK/$session.argv" "$HARLAND_TOOLS" "$disk_bytes" "$session" "$WORK/pool-kib" <<'PY'
+    python3 - "$log" "$TIMEOUT" "$WORK/$session.argv" "$HARLAND_TOOLS" "$disk_bytes" "$session" "$WORK/pool-kib" "$HOME_WRITE_TIMEOUT" <<'PY'
 import re
 import sys
 
@@ -126,6 +133,7 @@ log, timeout, argv_file, tools_dir = sys.argv[1], float(sys.argv[2]), sys.argv[3
 disk_kib = int(sys.argv[5]) // 1024
 session = sys.argv[6]
 pool_kib_file = sys.argv[7]     # the pool size the last session's df showed
+write_wait = float(sys.argv[8])  # the 55 MB /home write's own wait (HOME_WRITE_TIMEOUT)
 NEAR = 0.9                      # the least of the disk a pool covers
 sys.path.insert(0, tools_dir)
 import shell_session as ss
@@ -217,7 +225,7 @@ EIGHT_CHUNKS = " ".join(["/tmp/chunk"] * 8)
 SPACE = [
     ("seq 1 1000000 > /tmp/chunk", "seq writes a 6.9 MB chunk to /tmp", ss._no_error("rzsh:")),
     ("df -P / /home", "df shows memory at / and the pool at /home", remember),
-    (f"cat {EIGHT_CHUNKS} > /home/big", "/home takes 55 MB", ss._no_error("cat:")),
+    (f"cat {EIGHT_CHUNKS} > /home/big", "/home takes 55 MB", ss._no_error("cat:"), None, write_wait),
     ("df -P / /home", "55 MB written to /home moves the pool's used", moved("/home", None)),
     ("df -P /tmp /home", "df shows /tmp's count and the pool", remember),
     (f"cat {EIGHT_CHUNKS} > /tmp/big", "/tmp takes 55 MB", ss._no_error("cat:")),

@@ -204,6 +204,27 @@ def test_ci_boots_the_desktop_disk():
     assert "bash projects/indium/tools/test_desktop_storage_boot.sh" in workflow
 
 
+@pytest.mark.unit
+def test_the_55mb_home_write_waits_420s_until_6979_lands():
+    """The /home write takes 2-3 min on goliath's write path (#6979), so it
+    has its own 420 s wait, not BOOT_TIMEOUT's 180 s: a busy gate host
+    pushed it past 180 s (#6972, train 8). Only the /home write takes it
+    (/tmp's is RAM), TCG scales it like TIMEOUT, and its comment says when
+    it goes back."""
+    script = BOOT_TEST.read_text()
+    lines = script.splitlines()
+    at = next(i for i, ln in enumerate(lines) if ln.startswith("HOME_WRITE_TIMEOUT="))
+    assert lines[at] == "HOME_WRITE_TIMEOUT=420"
+    assert lines[at - 1] == ("# open #6979: 2-3 min per 55 MB on the current goliath write path; "
+                             "back to 180 s when it lands")
+    assert "HOME_WRITE_TIMEOUT=$((HOME_WRITE_TIMEOUT * 4))" in script
+    big_writes = {ln.split("{EIGHT_CHUNKS} > ")[1].split()[0].rstrip('",'): ln
+                  for ln in lines if "{EIGHT_CHUNKS} >" in ln}
+    assert set(big_writes) == {"/home/big", "/tmp/big"}, big_writes
+    assert big_writes["/home/big"].rstrip().endswith("None, write_wait),")
+    assert "write_wait" not in big_writes["/tmp/big"]
+
+
 @pytest.mark.integration
 def test_a_20g_disk_is_claimed_and_df_shows_it():
     proc = subprocess.run(["bash", str(BOOT_TEST)], capture_output=True,
