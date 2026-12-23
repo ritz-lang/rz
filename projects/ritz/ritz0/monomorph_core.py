@@ -8,7 +8,7 @@ import contextlib
 import copy
 import dataclasses
 from dataclasses import dataclass
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Set, Tuple, Union
 
 import ritz_ast as rast
 
@@ -363,15 +363,54 @@ def display_generic_name(base_name: str, type_args: List[rast.Type]) -> str:
 # arguments left to name it by; the linked name is one instance's, so keying
 # by it is sound across modules.
 _INSTANCE_DISPLAY: Dict[str, str] = {}
+# Linked name -> (generic's name, type arguments), for source_type_name.
+_INSTANCE_ARGS: Dict[str, Tuple[str, List[rast.Type]]] = {}
 
 
 def note_instance_display(linked: str, base_name: str, type_args: List[rast.Type]) -> None:
     _INSTANCE_DISPLAY[linked] = display_generic_name(base_name, type_args)
+    _INSTANCE_ARGS[linked] = (base_name, list(type_args))
 
 
 def instance_display_name(type_name: str) -> str:
     """`type_name` as a diagnostic names it: an instance as ritz1 does."""
     return _INSTANCE_DISPLAY.get(type_name, type_name)
+
+
+def is_noted_instance(type_name: str) -> bool:
+    """Whether `type_name` is the linked name of a specialised instance."""
+    return type_name in _INSTANCE_ARGS
+
+
+def source_type_name(ty: Union[str, rast.Type]) -> str:
+    """`ty`, a type or a struct / enum's linked name, as the source writes it:
+    `Result$Option_ptr_u8_E` is "Result<Option<*u8>, E>".  An alias is its
+    target.  ritz1's twin is source_name.ritz's type_source_name."""
+    if isinstance(ty, str):
+        noted = _INSTANCE_ARGS.get(ty)
+        return ty if noted is None else _source_instance(*noted)
+    ty = resolve_alias(ty)
+    if isinstance(ty, rast.NamedType):
+        return _source_instance(ty.name, ty.args) if ty.args else source_type_name(ty.name)
+    if isinstance(ty, rast.PtrType):
+        return "*" + source_type_name(ty.inner)
+    if isinstance(ty, rast.RefType):
+        return ("@&" if ty.mutable else "@") + source_type_name(ty.inner)
+    if isinstance(ty, rast.ArrayType):
+        size = ty.size.value if isinstance(ty.size, rast.IntLit) else ty.size
+        return f"[{size}]{source_type_name(ty.inner)}"
+    if isinstance(ty, rast.TupleType):
+        return "(" + ", ".join(source_type_name(e) for e in ty.elements) + ")"
+    if isinstance(ty, rast.FnType):
+        ret = "" if ty.ret is None else f" -> {source_type_name(ty.ret)}"
+        return f"fn({', '.join(source_type_name(p) for p in ty.params)}){ret}"
+    if isinstance(ty, rast.VectorType):
+        return f"vec<{ty.count}, {source_type_name(ty.inner)}>"
+    return mangle_type_name(ty)
+
+
+def _source_instance(base_name: str, type_args: List[rast.Type]) -> str:
+    return f"{base_name}<{', '.join(source_type_name(a) for a in type_args)}>"
 
 
 @contextlib.contextmanager

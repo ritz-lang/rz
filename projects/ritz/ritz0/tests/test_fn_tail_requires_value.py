@@ -12,6 +12,7 @@ reaches the end, and a `while true` with no `break` never leaves.
 """
 
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -469,7 +470,8 @@ def test_reaching_the_end_without_a_value_is_rejected(tmp_path, name):
     source, line = REJECTED[name]
     rc, output = _compile(tmp_path, source)
     assert rc != 0, f"{name} must not compile:\n{output}"
-    assert MESSAGE in output, output
+    named = re.search(r"function '(\w+)' declares a return type but " + MESSAGE, output)
+    assert named and "__" not in named.group(1), output   # the source's name, not a symbol
     assert f"unit.ritz:{line}:" in output, f"expected line {line}:\n{output}"
 
 

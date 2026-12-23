@@ -80,6 +80,7 @@ SOURCES = \
 	struct_index \
 	struct_variants \
 	monomorph \
+	source_name \
 	param_pass \
 	mono_clone \
 	impl_placement \

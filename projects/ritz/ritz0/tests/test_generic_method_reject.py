@@ -38,7 +38,7 @@ RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
 COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
-NEEDLE = "generic methods are not supported"
+NEEDLE = "generic methods are not supported -- use a free generic fn"
 
 pytestmark = pytest.mark.integration
 
@@ -68,7 +68,8 @@ def _assert_rejected_at(compiler, tmp_path, files, where, method, main="t"):
     assert NEEDLE in out, f"{compiler}: rejected, but not for the generic method:\n{out}"
     assert re.search(rf"{re.escape(where)}\b", out), (
         f"{compiler}: error not located at {where}:\n{out}")
-    assert f"'{method}'" in out, f"{compiler}: error does not name '{method}':\n{out}"
+    assert re.search(rf"method '{method}' of '\w+' has its own type parameters <\w+>;", out), (
+        f"{compiler}: error does not name '{method}' and its type parameters:\n{out}")
 
 
 def _run(compiler, tmp_path, src):

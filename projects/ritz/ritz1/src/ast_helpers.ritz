@@ -615,6 +615,7 @@ enum AttrItem
     Const
     ExternFn
     FnAlias               # `type X = fn(..) ..`
+    TypeAlias             # `type X = ..` of any other type
     Impl
     Other
     Missing               # the file ends before one
@@ -629,6 +630,7 @@ impl AttrItem
             AttrItem.Const => Some("const")
             AttrItem.ExternFn => Some("extern fn")
             AttrItem.FnAlias => Some("type")
+            AttrItem.TypeAlias => Some("type")
             AttrItem.Impl => Some("impl")
             AttrItem.Other => None
             AttrItem.Missing => None
@@ -642,6 +644,7 @@ impl AttrItem
             AttrItem.Impl => true
             AttrItem.ExternFn => false
             AttrItem.FnAlias => false
+            AttrItem.TypeAlias => false
             AttrItem.Other => false
             AttrItem.Missing => false
 
@@ -660,11 +663,17 @@ fn attr_target_key(ctx: @&ParseCtx) -> u64
 # (item, ATTR_* bits) pairs, for attributes the emitter reads.
 # State: ParseCtx.fn_attrs, .struct_attrs
 
-# The kind of item the attribute list at p.pos is attached to: skip the rest
+# An item's kind and, for a `type`, the name it declares (empty for any other).
+struct ItemHead
+    kind: AttrItem
+    name: StrView
+
+# The item the attribute list at p.pos is attached to: skip the rest
 # of the attribute lines and a `pub`, then look at the keyword.  The grammar
 # runs each entry's action mid-line, just after the entry (`,` or `]]` is at
 # p.pos), so the current line is skipped first.
-fn attr_item_kind(p: @&Parser) -> AttrItem
+fn attr_item_head(p: @&Parser) -> ItemHead
+    var head: ItemHead = ItemHead { kind: AttrItem.Missing, name: strview_empty() }
     var i: i32 = p.pos
     while i < p.token_count and (p.tokens + i).kind != TOK_NEWLINE
         i = i + 1
@@ -681,22 +690,34 @@ fn attr_item_kind(p: @&Parser) -> AttrItem
         else if tok.kind == TOK_PUB or tok.kind == TOK_ASYNC or tok.kind == TOK_NEWLINE
             i = i + 1
         else if tok.kind == TOK_FN
-            return AttrItem.Fn
+            head.kind = AttrItem.Fn
+            return head
         else if tok.kind == TOK_STRUCT
-            return AttrItem.Struct
+            head.kind = AttrItem.Struct
+            return head
         else if tok.kind == TOK_CONST
-            return AttrItem.Const
+            head.kind = AttrItem.Const
+            return head
         else if tok.kind == TOK_IMPL
-            return AttrItem.Impl
+            head.kind = AttrItem.Impl
+            return head
         else if tok.kind == TOK_EXTERN and i + 1 < p.token_count and (p.tokens + (i + 1)).kind == TOK_FN
-            return AttrItem.ExternFn
-        else if tok.kind == TOK_TYPE and i + 3 < p.token_count and (p.tokens + (i + 3)).kind == TOK_FN
-            return AttrItem.FnAlias
+            head.kind = AttrItem.ExternFn
+            return head
+        else if tok.kind == TOK_TYPE and i + 3 < p.token_count   # `type` NAME `=` target
+            head.name = (p.tokens + (i + 1)).text
+            let target: *Token = p.tokens + (i + 3)
+            head.kind = if target.kind == TOK_FN then AttrItem.FnAlias else AttrItem.TypeAlias
+            return head
         else if tok.kind == TOK_EOF
-            return AttrItem.Missing
+            return head
         else
-            return AttrItem.Other
-    AttrItem.Missing
+            head.kind = AttrItem.Other
+            return head
+    head
+
+fn attr_item_kind(p: @&Parser) -> AttrItem
+    attr_item_head(p).kind
 
 # Starts `<file>:<line>:<col>: error: attribute '<name>' ` and counts the
 # error; false, printing nothing, when this token already has one.
@@ -782,13 +803,13 @@ pub fn attr_flag(p: @&Parser, name_sv: StrView, line: i32, col: i32)
     else if name_sv.eq("naked")
         bit = ATTR_NAKED_BIT
     else if name_sv.eq("target_os")
-        attr_error(p.ctx, name_sv, line, col, "needs a value: [[target_os = <os name string>]]")
+        attr_error(p.ctx, name_sv, line, col, "needs a value: [[target_os = \"...\"]]")
         return
     else if name_sv.eq("target_arch")
-        attr_error(p.ctx, name_sv, line, col, "needs a value: [[target_arch = <arch name string>]]")
+        attr_error(p.ctx, name_sv, line, col, "needs a value: [[target_arch = \"...\"]]")
         return
     else if name_sv.eq("callconv")
-        attr_error(p.ctx, name_sv, line, col, "needs a value: [[callconv = \"win64\"]] or [[callconv = \"c\"]]")
+        attr_error(p.ctx, name_sv, line, col, "needs a value: [[callconv = \"...\"]]")
         return
     else
         attr_unknown(p.ctx, name_sv, line, col)
@@ -833,7 +854,12 @@ pub fn attr_kv(p: @&Parser, name_sv: StrView, line: i32, col: i32, str_val_sv: S
         return
     if name_sv.eq("callconv")
         # LANGUAGE_SPEC §17.7.
-        let ck: AttrItem = attr_item_kind(p)
+        let item: ItemHead = attr_item_head(p)
+        let ck: AttrItem = item.kind
+        if ck == AttrItem.TypeAlias
+            if attr_error_begin(p.ctx, name_sv, line, col)
+                eprint("applies to fn-type aliases only; '{item.name}' is not a fn type\n")
+            return
         if ck != AttrItem.Fn and ck != AttrItem.ExternFn and ck != AttrItem.FnAlias
             attr_misplaced(p.ctx, name_sv, line, col, "fn or extern fn or type", ck)
             return
@@ -850,7 +876,8 @@ pub fn attr_kv(p: @&Parser, name_sv: StrView, line: i32, col: i32, str_val_sv: S
                 diag_error_name(p.ctx, p.ctx.parse_file, diag_span(line, col), "unknown calling convention '", str_val_sv, "' (known: c, win64)")
         return
     if attr_is_bare_name(name_sv)
-        attr_error(p.ctx, name_sv, line, col, "takes no value")
+        if attr_error_begin(p.ctx, name_sv, line, col)
+            eprint("takes no value: [[{name_sv}]]\n")
         return
     attr_unknown(p.ctx, name_sv, line, col)
 
@@ -1484,8 +1511,8 @@ pub fn parser_report_dropped_item(p: @&Parser)
     if module_let_at(p, p.pos)
         p.ctx.dropped_items = p.ctx.dropped_items + 1
         parse_error_at(p, p.pos)
-        eprints("there is no module-level `let`")
-        eprintln("")
+        let name: StrView = (p.tokens + (p.pos + 1)).text
+        eprint("there is no module-level `let`: declare `const {name}` for a value, or `var {name}` for a global that changes\n")
         return
     let fail_at: i32 = block_operand_lt_at(p, p.max_pos)
     if fail_at > p.pos
@@ -1911,11 +1938,14 @@ fn generic_method_error(ctx: @&ParseCtx, at: SrcSpan, mt: *FnDef, type_name_sv: 
     ctx.generic_method_last_err = place
     ctx.attr_errors = ctx.attr_errors + 1
     diag_error_at(ctx, ctx.parse_file, at)
-    eprints("method '")
-    eprint_lexeme(mt.name)
-    eprints("' of '")
-    eprint_lexeme(type_name_sv)
-    eprintln("' has its own type parameters; generic methods are not supported -- use a free generic fn")
+    var params: String = string_new()
+    var tp: *TypeParam = mt.type_params
+    while tp != null
+        if tp != mt.type_params
+            params.push_str(", ")
+        params.push_str(tp.name)
+        tp = tp.next
+    eprint("method '{mt.name}' of '{type_name_sv}' has its own type parameters <{params.as_view()}>; generic methods are not supported -- use a free generic fn\n")
 
 # =============================================================================
 # Declaration-only fns: `fn ... = extern` (LANGUAGE_SPEC §5.3)

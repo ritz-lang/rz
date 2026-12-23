@@ -164,5 +164,5 @@ def test_a_valueless_tail_match_is_refused_where_a_value_is_wanted(request, tmp_
                           env=env, capture_output=True, text=True, timeout=300)
     out = proc.stdout + proc.stderr
     assert proc.returncode != 0, out[-800:]
-    assert "unit.ritz:8:22: error: this arm calls a fn that returns nothing" in out, out[-800:]
+    assert "unit.ritz:8:22: error: this arm calls `say`, which returns nothing" in out, out[-800:]
     assert not ll.exists()

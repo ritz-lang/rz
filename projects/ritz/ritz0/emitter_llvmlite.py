@@ -21,7 +21,8 @@ from llvmlite import ir
 import ritz_ast as rast
 from instance_site import add_notes
 from monomorph import mangle_generic_name, mangle_type_name, resolve_alias_in
-from monomorph_core import instance_display_name, note_instance_display
+from monomorph_core import (instance_display_name, is_noted_instance, note_instance_display,
+                            source_type_name)
 from tail_value import arm_diverges, slot_tails, value_gap, value_tails
 import array_rules
 from qualified_access import module_item_access_removed
@@ -52,7 +53,7 @@ from type_checker import TypeChecker
 from typed import EMITTER_READS, typed_of
 import module_interface
 import main_abi
-from main_abi import display_name
+from main_abi import fn_source_name
 from name_resolver import BUILTIN_GENERICS
 from emitter import calls, exprs, intrinsics, layout, patterns, stmts
 # EmitError and InternalError are defined with the split modules, and were
@@ -4140,6 +4141,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 # binding: without them no field gets a drop flag, and
                 # `return self.v` leaves `self` dropping `v`.
                 mangled_method.field_moves = getattr(method, 'field_moves', set())
+                mangled_method.declared_method = method
                 self._emit_function_body(mangled_method)
 
     def _get_struct_field_index(self, struct_name: str, field_name: str) -> int:
@@ -6169,7 +6171,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             self.ritz_types = saved_ritz_types
             self._emitting_instance = saved_instance
             self._emit_span = None
-        err = frame_too_large(display_name(fn_def.name), fn)
+        err = frame_too_large(fn_source_name(fn_def), fn)
         if err is not None:
             raise err
         if getattr(self, 'edge_counters', False):
@@ -6413,7 +6415,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                         raise last_val.why or MatchHasNoValue(last_val.span)  #
                     if fn_def.ret_type is not None:
                         raise EmitError(
-                            f"function '{display_name(fn_def.name)}' declares a return type "
+                            f"function '{fn_source_name(fn_def)}' declares a return type "
                             f"but its trailing expression produces no value "
                             f"(match arms have irreconcilable types, or are "
                             f"statements)",
@@ -6602,7 +6604,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         gap = value_gap(fn_def.body, yields_nothing)
         if gap is not None:
             raise EmitError(
-                f"function '{display_name(fn_def.name)}' declares a return type but can "
+                f"function '{fn_source_name(fn_def)}' declares a return type but can "
                 f"reach its end without producing a value",
                 getattr(gap, 'span', None) or getattr(fn_def, 'span', None))
 
@@ -7631,7 +7633,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if isinstance(offender, rast.MethodCall):
             name = offender.method
         else:
-            name = offender.func.name
+            name = offender.func.name.split("$", 1)[0]
         raise EmitError(
             f"this arm calls `{name}`, which returns nothing, so it has no "
             f"value; the `match`/`if` it belongs to is used as a value here",
@@ -9933,9 +9935,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         recorded (_record_assert_site) — the line that identifies the failing
         test — or the assert's own location if no test has recorded one.
         """
-        fn_name = self.current_fn_def.name if self.current_fn_def else "unknown"
-        # A generic helper's instance is `name$T...`; report the source name.
-        fn_name = display_name(fn_name.split("$", 1)[0])
+        fn_name = fn_source_name(self.current_fn_def) if self.current_fn_def else "unknown"
         if not (self.in_test_fn or self.in_test_helper):
             raise EmitError(
                 "assert is only allowed in [[test]] and [[test_helper]] "
@@ -10342,11 +10342,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     def _show_type(self, ty) -> str:
         """`ty` (a type, or a monomorphised name) as the source spells it."""
         if isinstance(ty, rast.Type) and not isinstance(ty, rast.NamedType):
-            return type_to_string(ty)
+            return source_type_name(ty)
         if isinstance(ty, rast.NamedType) and ty.args:
             return f"{ty.name}<{', '.join(self._show_type(a) for a in ty.args)}>"
         name = ty.name if isinstance(ty, rast.NamedType) else ty
-
+        if is_noted_instance(name):
+            return source_type_name(name)
         arities = getattr(self, '_generic_arity', {})
         return deref_rules.display(name, lambda head: arities.get(head, 0))
 
@@ -14199,6 +14200,22 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             # Structs, arrays, etc. - use zeroinitializer
             return ir.Constant(llvm_type, None)
 
+    def _mem_builtin_operand(self, arg: rast.Expr, ty: ir.Type) -> str:
+        """The type a memory builtin refuses `arg` for, as the source writes
+        it: its pointee when it is a pointer, else its own."""
+        if isinstance(ty, ir.PointerType) and not ty.is_opaque:
+            ty = ty.pointee
+        ritz_ty = self._infer_ritz_type(arg)
+        if ritz_ty is not None:
+            ritz_ty = resolve_alias_in(ritz_ty, self.type_aliases)
+            if isinstance(ritz_ty, (rast.PtrType, rast.RefType)):
+                ritz_ty = ritz_ty.inner
+            return source_type_name(ritz_ty)
+        by_llvm = {str(t): source_type_name(name)
+                   for name, (t, _) in self.enum_types.items()}
+        by_llvm.update((str(t), source_type_name(name)) for name, t in self.struct_types.items())
+        return self._llvm_spelling(str(ty), by_llvm)
+
     def _mem_builtin_ptr(self, fname: str, call: rast.Call) -> ir.Value:
         """The pointer operand of a memory builtin, checked to point at an
         integer type (LANGUAGE_SPEC §18.4: no bool, float, pointer or struct
@@ -14208,9 +14225,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if (not isinstance(ty, ir.PointerType) or ty.is_opaque
                 or not isinstance(ty.pointee, ir.IntType)
                 or ty.pointee.width not in (8, 16, 32, 64)):
-            shown = ty.pointee if isinstance(ty, ir.PointerType) and not ty.is_opaque else ty
             raise EmitError(f"{fname} needs a pointer to an integer type "
-                            f"(i8..u64), got a {shown}", call.span)
+                            f"(i8..u64), got a {self._mem_builtin_operand(call.args[0], ty)}",
+                            call.span)
         return ptr
 
     def _emit_mem_builtin(self, fname: str, call: rast.Call) -> ir.Value:
@@ -15526,11 +15543,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # compile `Err` as `None` and an unrelated user enum reach
         # `_get_enum_data_index` ("Enum X has no data buffer").
         if not fn_ret_type_name or not fn_ret_type_name.startswith("Result$"):
-            raise self._err(f"Try operator used in function not returning Result type (got {fn_ret_type_name})")
+            raise self._err(f"Try operator used in function not returning Result type "
+                            f"(got {source_type_name(fn_ret_type_name or 'None')})")
 
-        # §14.2 also requires the same E.  The message names no type: ritz0
-        # and ritz1 spell instantiations differently (`Result$A_B` vs
-        # `Result$A$B`), and the refusal must read identically on both.
+        # §14.2 also requires the same E.
         if not self._same_result_error_type(enum_name, fn_ret_type_name):
             raise self._err(
                 "Try operator on a Result used in a function returning a"
@@ -15545,7 +15561,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 fn_ret_enum == 'Option' or fn_ret_enum.startswith('Option$')):
             raise self._err(
                 "Try operator on an Option used in a function that does not "
-                f"return an Option (got {fn_ret_enum})")
+                f"return an Option (got {source_type_name(fn_ret_enum or 'None')})")
         return fn_ret_enum
 
     def _check_try_carrier(self, enum_name: Optional[str],
@@ -15923,7 +15939,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
     @staticmethod
     def _enum_as_int_message(expected: str, enum_name: str) -> str:
-        return f"expected {expected}, found enum '{enum_name}'; convert with `as`"
+        return (f"expected {expected}, found enum '{source_type_name(enum_name)}'; "
+                "convert with `as`")
 
     def _reject_enum_as_int(self, val: ir.Value, target_ty: ir.Type,
                             ritz_type: Optional[rast.Type], span) -> None:

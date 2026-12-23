@@ -420,6 +420,10 @@ empty. A note that belongs to a move goes on that check's own entry.
   (#4218), on Sema, at the slots literal_slot visits; a tail is judged where
   the walk reaches it, with its block's `let`s and its arm's bindings in scope.
 
+- `source_name` — a mangled type name as the source writes it
+  (`Result$i64$E` is `Result<i64, E>`), for every message that names a type.
+  ritz0's twin is `monomorph_core.source_type_name`.
+
 - `store_slot` — what `*p` and `x[i]` hold when they are stored into, on Sema,
   in each form the parser splits an element store into. `slot_kind`,
   `enum_as_int`, `ref_value` and `literal_slot` judge the stored value by it.

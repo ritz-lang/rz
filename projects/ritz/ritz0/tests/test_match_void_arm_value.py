@@ -372,9 +372,8 @@ def test_valueless_arm_in_value_position_is_a_located_error(
     m = re.search(r"unit\.ritz:(\d+):(\d+): .*has no value", output)
     assert m, f"diagnostic is not located at <line>:<col>:\n{output}"
     assert (int(m.group(1)), int(m.group(2))) == (line, col), output
-    # ritz1's message names no callee, a free call's included.
-    if compiler == "ritz0" and name in METHOD_ARMS:
-        assert f"`{METHOD_ARMS[name]}`" in m.group(0), output
+    callee = METHOD_ARMS.get(name, r"\w+")
+    assert re.search(rf"this arm calls `{callee}`, which returns nothing", m.group(0)), output
 
 
 @pytest.mark.integration

@@ -38,6 +38,7 @@ import emitter_stmt_parts   # below the emission modules
 import emitter_method_recv   # MethodRecv, method_recv_resolve
 import array_len       # fixed_array_len: an `[N]T` receiver has no methods
 import payload_type
+import source_name { type_source_name }
 import unreachable_call   # UNREACHABLE
 
 # `Span<T>` is `{ ptr, len }`, so `.ptr()`, `.is_empty()` and
@@ -1255,16 +1256,52 @@ fn atomicrmw_op(id: MemBuiltin) -> StrView
         VolatileLoad | VolatileStore | AtomicLoad | AtomicStore | AtomicCmpxchg | Fence =>
             unreachable("emit_mem_builtin lowers it without atomicrmw")
 
-# The arity refusal: `<name> takes N argument(s)`.
-fn mem_arity_error(s: @&EmitterState, e: *Expr, want: i32)
-    if want == 0
-        s.mem_builtin_error(e, "takes 0 arguments")
-    else if want == 1
-        s.mem_builtin_error(e, "takes 1 argument")
-    else if want == 2
-        s.mem_builtin_error(e, "takes 2 arguments")
-    else
-        s.mem_builtin_error(e, "takes 3 arguments")
+# The arity refusal: `<name> takes N argument(s), got M`.
+fn mem_arity_error(s: @&EmitterState, e: *Expr, want: i32, got: i32)
+    let plural: StrView = if want == 1 then "" else "s"
+    var msg: String = string_new()
+    format_into(@&msg, "takes {want} argument{plural}, got {got}")
+    s.mem_builtin_error(e, msg.as_view())
+
+# The refusal of a first operand that points at no integer, naming what it
+# points at (kind `pointee`), or its own type when it is no pointer (Void).
+fn mem_operand_error(s: @&EmitterState, e: *Expr, pointee: TypeKind)
+    let got: String = mem_operand_type(s, e.args, pointee)
+    var msg: String = string_new()
+    format_into(@&msg, "needs a pointer to an integer type (i8..u64), got a {got.as_view()}")
+    s.mem_builtin_error(e, msg.as_view())
+
+fn mem_operand_type(s: @&EmitterState, arg: *Expr, pointee: TypeKind) -> String
+    let own: TypeKind = synth_slot_ty(s, arg)
+    var name: StrView = no_name()
+    if pointee == TypeKind.Struct
+        name = deref_pointee_struct_name(s, arg)
+    else if pointee == TypeKind.Void and own == TypeKind.Struct
+        name = resolve_expr_struct_name(s, arg)
+    if not unnamed(name)
+        return type_source_name(s.sym.mono.pctx, s.sym.module, name)
+    let is_name: bool = arg.kind == ExprKind.Ident
+    let loc: *LocalVar = if is_name then s.find_local_struct_name(arg.ident) else null
+    if ty_is_ptr(pointee)
+        return ptr_operand_pointee(loc)
+    if pointee != TypeKind.Void
+        return string_from(ty_name(pointee))
+    if loc != null and loc.is_bool
+        return string_from("bool")
+    string_from(ty_name(own))
+
+# What the `**T` or deeper local `loc` points at, `*T`; "pointer" when no
+# local says.
+fn ptr_operand_pointee(loc: *LocalVar) -> String
+    if loc == null
+        return string_from("pointer")
+    let slot: i32 = lv_inner_pointee_type(loc)
+    let leaf: TypeKind = ptr_ptr_slot_inner(slot)
+    var spelled: String = string_new()
+    for _ in 1..ptr_ptr_slot_levels(slot)
+        spelled.push('*')
+    spelled.push_str(if leaf == TypeKind.Struct then lv_name(loc) else ty_name(leaf))
+    spelled
 
 fn emit_mem_builtin(s: @&EmitterState, e: *Expr, id: MemBuiltin) -> i32
     let want: i32 = id.arity()
@@ -1274,7 +1311,7 @@ fn emit_mem_builtin(s: @&EmitterState, e: *Expr, id: MemBuiltin) -> i32
         argc += 1
         a = a.next
     if argc != want
-        mem_arity_error(s, e, want)
+        mem_arity_error(s, e, want, argc)
         return 0
     if id == MemBuiltin.Fence
         format_into(s, "  fence seq_cst\n")
@@ -1285,11 +1322,11 @@ fn emit_mem_builtin(s: @&EmitterState, e: *Expr, id: MemBuiltin) -> i32
         if ty_is_ptr(at) or at == TypeKind.Ref or at == TypeKind.MutRef
             s.mem_builtin_error(e, "cannot determine its pointee type; bind it to a `*T` first")
         else
-            s.mem_builtin_error(e, "needs a pointer to an integer type (i8..u64)")
+            mem_operand_error(s, e, pty)
         return 0
     let bits: i32 = mem_int_type_bits(pty)
     if bits == 0
-        s.mem_builtin_error(e, "needs a pointer to an integer type (i8..u64)")
+        mem_operand_error(s, e, pty)
         return 0
     # The pointer: an i64 address (or already a ptr, as for OpKind.Deref).
     let addr: i32 = emit_expr(s, e.args)

@@ -32,7 +32,7 @@ from monomorph import bind_type_params, mangle_generic_name, TypeSubstitution
 from monomorph_core import display_generic_name, instance_display_name
 from name_resolver import (BUILTIN_GENERICS, BUILTIN_VARIANTS, INTRINSICS,
                            INT_OVERFLOW_PROBES, INT_WRAPPED_INTS, NEEDS_DROP,
-                           NEEDS_DROP_SHAPE, NameResolver)
+                           NEEDS_DROP_SHAPE)
 from tail_value import arm_diverges
 import unreachable_call
 from typed import Typed
@@ -1590,21 +1590,6 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
 
         self._error(f"struct '{struct_info.name}' has no field '{expr.field}'", expr.span)
         return rast.NamedType(expr.span, 'unknown', [])
-
-    def _undeclared_struct(self, ty: rast.Type) -> Optional[str]:
-        """The name `ty` gives, when it names no type at all: no struct, enum
-        or alias of the module (an import counts), nothing built in, and no
-        type parameter in scope.  None for any other type, and for a generic
-        instance: a global's `Vec<T>` keeps its bare name `Vec` after monomorph
-        has named the instance (the gate's rzsh build)."""
-        ty = self._resolve_alias(ty)
-        if (not isinstance(ty, rast.NamedType) or ty.args or '.' in ty.name
-                or self._is_opaque(ty)):
-            return None
-        if (ty.name in self.structs or ty.name in self.enums
-                or ty.name in self.type_aliases or ty.name in NameResolver.BUILTIN_TYPES):
-            return None
-        return ty.name
 
     def _note_refused_literal(self, stmt) -> None:
         """`let s: String = "abc"` with no type `String`: the emitter refuses
