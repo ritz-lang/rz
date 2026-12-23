@@ -456,8 +456,9 @@ pub fn tls_server_init(server: *TlsServer, config: *TlsServerConfig) -> i32
     tls13_key_schedule_init(@&server.key_schedule)
     return 0
 
-# Free server resources (zero sensitive data)
+# Erase the server's secrets and end the connection. conn.last_error stays.
 pub fn tls_server_free(server: *TlsServer)
+    server.conn.wipe()
     var priv: Span<u8> = @server.x25519_private
     priv.secure_zero()
     var shared: Span<u8> = @server.shared_secret
@@ -559,12 +560,13 @@ pub fn parse_client_hello(data: *u8, len: i64, ch: *ParsedClientHello) -> i32
 
     return 0
 
-# Parse supported_versions extension (client offers)
+# Parse supported_versions extension (client offers). A malformed one offers
+# nothing: the list is whole 2-byte versions and fills the extension.
 pub fn parse_supported_versions(data: *u8, len: i64, ch: *ParsedClientHello)
     if len < 1
         return
     let list_len: i32 = data[0] as i32
-    if list_len + 1 > len
+    if list_len + 1 != len or list_len % 2 != 0
         return
 
     var i: i32 = 0
@@ -933,6 +935,9 @@ pub fn serialize_finished(server: *TlsServer, out: *u8, cap: i64) -> i64
 const TLS_AES128_GCM_KEY_LEN: i32 = 16
 const TLS_AES128_GCM_IV_LEN: i32 = 12
 
+# A Finished's verify_data: one SHA-256 HMAC
+const TLS_VERIFY_DATA_LEN: i64 = 32
+
 # Handshake secrets from shared_secret + transcript_hash (ClientHello..
 # ServerHello), then the handshake traffic keys. key_len/iv_len are a seam
 # for the Err path; production passes TLS_AES128_GCM_KEY/IV_LEN.
@@ -1020,6 +1025,11 @@ pub fn process_client_hello(server: *TlsServer, out: *u8, out_cap: i64, out_len:
         return server.conn.fail(TLS_ERR_PARSE_ERROR)
 
     if hdr.msg_type != HS_CLIENT_HELLO
+        return server.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
+
+    # The keys change after the ClientHello, so nothing may follow it in its
+    # record (RFC 8446 5.1).
+    if 4 + hdr.length != record_len
         return server.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
 
     # Parse ClientHello
@@ -1205,19 +1215,22 @@ pub fn process_client_finished(server: *TlsServer, out: *u8, out_cap: i64, out_l
     if inner_type != 22
         return server.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
 
-    # Parse handshake header
-    if decrypt_result < 4
+    var hdr: HandshakeHeader
+    if handshake_header_parse(@plaintext[0], decrypt_result as i64, @hdr) != 0
         return server.conn.fail(TLS_ERR_PARSE_ERROR)
-
-
-    if plaintext[0] != HS_FINISHED
+    if hdr.msg_type != HS_FINISHED
+        return server.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
+    if hdr.length != TLS_VERIFY_DATA_LEN
+        return server.conn.fail(TLS_ERR_PARSE_ERROR)
+    # The keys change after the Finished too.
+    if 4 + hdr.length != decrypt_result as i64
         return server.conn.fail(TLS_ERR_UNEXPECTED_MESSAGE)
 
     # Verify client's Finished
     var expected_transcript: [32]u8
     transcript_hash(@server.transcript, @expected_transcript[0])
 
-    let received: [u8] = span_from_ptr<u8>(@plaintext[4], 32)
+    let received: [u8] = span_from_ptr<u8>(@plaintext[4], TLS_VERIFY_DATA_LEN)
     let server_hs: [u8] = @server.key_schedule.client_handshake_traffic_secret
     let verify_ok: bool = match finished_verify(server_hs, @expected_transcript, received)
         Ok(_) => true
