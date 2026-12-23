@@ -1309,14 +1309,17 @@ fn own_walk_member(s: @&EmitterState, e: *Expr, mv: bool)
         return
     own_emit_mask_bits(s, b, own_set_bit(s.sym.mono.pctx.path_sets, hit.path), true)
 
-# The move-only struct type a call or method call returns by value, or
-# no_name().
+# The move-only struct type a call or method call returns by value, or an
+# `.unwrap()` or `?` takes out of its carrier, or no_name().
 fn own_call_ret_type(s: @&EmitterState, e: *Expr) -> StrView
     var f: *FnDef = null
     match e.kind
         ExprKind.Call =>
             f = find_call_fn(s, e)
         ExprKind.Method =>
+            let unwrapped: StrView = own_unwrap_payload(s, e)
+            if not unwrapped.is_empty()
+                return unwrapped
             f = ref_method_def(s, e)
         ExprKind.Try =>
             let payload: StrView = e.value_ty_name
@@ -1420,9 +1423,9 @@ fn own_call_ret_array_type(s: @&EmitterState, e: *Expr) -> StructElems
     StructElems { name: name, count: ra.param_array_size }
 
 # The move-only type a temporary `e` holds, or no_elems(): a call's result
-# or the payload `?` unwraps from one (count 0), a call's `[N]T` result's
-# elements (count N), or an array literal's elements (count N), or a
-# struct literal's type (count 0).
+# or the payload `?` or `.unwrap()` takes from one (count 0), a call's
+# `[N]T` result's elements (count N), or an array literal's elements
+# (count N), or a struct literal's type (count 0).
 fn own_temp_type(s: @&EmitterState, e: *Expr) -> StructElems
     if e.kind == ExprKind.StructLit
         if e.ident.is_empty() or not own_type_is_move_only(s, e.ident)
@@ -1503,22 +1506,25 @@ pub fn own_start_of(e: *Expr) -> *Expr
 fn own_scrutinee_mv(s: @&EmitterState, e: *Expr) -> bool
     not ref_through(s, e) and own_element_root(s, e) == null
 
-# True for `.unwrap()` of a move-only Some/Ok payload, which consumes the
-# carrier, so its drop flag clears. own_check refuses a
-# borrowed receiver; a program that reaches here passed that check.  A copy
-# payload is left to the caller's receiver rule.
-fn own_unwrap_consumes(s: @&EmitterState, e: *Expr) -> bool
+# The type of the move-only Some / Ok payload the method call `e` takes out of
+# its carrier, or no_name() when `e` is no `.unwrap()` of one.  Such an
+# `.unwrap()` consumes the carrier, so the payload has no other owner.
+# own_check refuses a borrowed receiver; a program that reaches here passed
+# that check.  A copy payload is left to the caller's receiver rule.
+fn own_unwrap_payload(s: @&EmitterState, e: *Expr) -> StrView
     if e.args != null or not own_ident(e).eq("unwrap")
-        return false
+        return no_name()
     if e.left == null or ref_through(s, e.left)
-        return false
+        return no_name()
     let t: RefTy = match ref_ty_of(s, e.left)
         Some(found) => found
-        None => return false
+        None => return no_name()
     if ref_is_pointer(t.kind)
-        return false
+        return no_name()
     let pay: StrView = unwrap_payload_struct_name(s, e)
-    not pay.is_empty() and own_type_is_move_only(s, pay)
+    if pay.is_empty() or not own_type_is_move_only(s, pay)
+        return no_name()
+    pay
 
 # One expression's moves, in evaluation order: each clears the moved
 # binding's drop flag (or sets its moved field's bit) and marks the
@@ -1587,7 +1593,8 @@ pub fn own_walk(s: @&EmitterState, e: *Expr, mv: bool)
             else
                 rmv = param_self_is_value(taken.params)
             # `.unwrap` of a move-only Option/Result consumes the carrier.
-            if own_unwrap_consumes(s, e)
+            let unwraps: bool = not own_unwrap_payload(s, e).is_empty()
+            if unwraps
                 rmv = true
             own_walk(s, e.left, rmv)
             var mp: *Param = null
@@ -1595,7 +1602,7 @@ pub fn own_walk(s: @&EmitterState, e: *Expr, mv: bool)
                 mp = m.params.next
             own_walk_args(s, e.args, mp)
             # A result nobody takes is a temporary, as a call's.
-            if not mv and taken != null
+            if not mv and (unwraps or taken != null)
                 own_mark_temp(s, e)
         ExprKind.StructLit =>
             var fi: *FieldInit = e.args as *FieldInit
