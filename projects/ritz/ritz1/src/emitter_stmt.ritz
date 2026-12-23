@@ -103,27 +103,28 @@ fn emit_tuple_decl(s: @&EmitterState, stmt: *Stmt)
             sname = tuple_decl_struct_name(s, init)
         # A copy of the struct it destructures: `let (a, b) = ps[1]`.
         init_reg = emit_struct_copy(s, init, TypeKind.Struct)
-    var st: *StructDef = null
-    if sname.len > 0
-        st = s.find_struct(sname)
-    if st == null
-        tuple_decl_refused(s, stmt, "ritz1 can't tell which struct this `let (a, b) = ...` destructures (destructure a call's result or a struct local, or bind the value with an annotated `let` first)")
-        return
+    let named_st: Option<*StructDef> = if sname.len > 0 then s.find_struct(sname) else None
+    let st: *StructDef = match named_st
+        Some(found) => found
+        None =>
+            tuple_decl_refused(s, stmt, "ritz1 can't tell which struct this `let (a, b) = ...` destructures (destructure a call's result or a struct local, or bind the value with an annotated `let` first)")
+            return
     let names: i32 = tuple_decl_arity(stmt)
     for i in 0..names
-        let f: *StructField = get_field_type(st, i)
-        if f == null
-            tuple_decl_refused(s, stmt, "`let (a, b, ...) = ...` needs a struct with a field for each name to destructure")
-            return
+        let f: *StructField = match get_field_type(st, i)
+            Some(found) => found
+            None =>
+                tuple_decl_refused(s, stmt, "`let (a, b, ...) = ...` needs a struct with a field for each name to destructure")
+                return
         if not tuple_field_bindable(f)
             tuple_decl_refused(s, stmt, "ritz1 can't destructure a field of this type (an array, `@` / `@&` or fn-typed field): read it as `v.f` instead")
             return
-    tuple_bind_field(s, get_field_type(st, 0), sname, init_reg, 0, stmt.var_name)
-    tuple_bind_field(s, get_field_type(st, 1), sname, init_reg, 1, stmt.assign_target)
+    tuple_bind_field(s, indexed_field(st, 0), sname, init_reg, 0, stmt.var_name)
+    tuple_bind_field(s, indexed_field(st, 1), sname, init_reg, 1, stmt.assign_target)
     var tn: *TupleName = stmt.tuple_more
     var i: i32 = 2
     while tn != null
-        tuple_bind_field(s, get_field_type(st, i), sname, init_reg, i, tn.name)
+        tuple_bind_field(s, indexed_field(st, i), sname, init_reg, i, tn.name)
         tn = tn.next
         i = i + 1
 
@@ -138,12 +139,13 @@ fn tuple_decl_refused(s: @&EmitterState, stmt: *Stmt, msg: StrView)
 # `let a = mka()` then `let q = a[1]`.
 fn emit_var_decl(s: @&EmitterState, stmt: *Stmt)
     if stmt.var_init != null and stmt.var_declared_type == TypeKind.Void and stmt.var_type_name.len == 0
-        let ca_root: *Expr = call_array_index_root(s, stmt.var_init)
-        if ca_root != null
-            let ca_call: *Expr = call_array_spill(s, ca_root)
-            emit_var_decl_at(s, stmt)
-            call_array_unspill(ca_root, ca_call)
-            return
+        match call_array_index_root(s, stmt.var_init)
+            Some(ca_root) =>
+                let ca_call: *Expr = call_array_spill(s, ca_root)
+                emit_var_decl_at(s, stmt)
+                call_array_unspill(ca_root, ca_call)
+                return
+            None => pass
     emit_var_decl_at(s, stmt)
 
 # A `let` / `var`: infer the slot's type, alloca it, register the local, then
@@ -162,7 +164,8 @@ fn emit_var_decl_at(s: @&EmitterState, stmt: *Stmt)
     # otherwise `var best_type: i32 = -1` stores i32 into an i64 slot,
     # and callers reading i64 see garbage in the upper half.
     narrow_note_decl(s, stmt)   # the check is Sema's
-    let fn_sig: *FnDef = inferred_fn_sig(s, stmt)   # before `f` is in scope
+    # before `f` is in scope; null when the local is no fn value
+    let fn_sig: *FnDef = inferred_fn_sig(s, stmt).unwrap_or(null)
     # before `x` is in scope, as `let x: bool = x`.
     var init_kind: BoolKind = BoolKind.Unsure
     if stmt.var_init != null
@@ -326,21 +329,21 @@ fn decl_emit_struct_lit_init(s: @&EmitterState, stmt: *Stmt, alloca_reg: i32)
     # e.args = pointer to FieldInit list (recast)
     let e: *Expr = stmt.var_init
     let lit_name_sv: StrView = tuple_lit_name(s, e, strview_empty()).unwrap_or(no_name())
-    var st: *StructDef = null
-    if not lit_name_sv.is_empty()
-        st = s.find_struct(lit_name_sv)
-    if st != null
-        # Iterate through field initializers
-        var fi: *FieldInit = e.args as *FieldInit
-        while fi != null
-            match find_field_index(st, fi.name)
-                Some(field_idx) =>
-                    # `a: [v; N]` for an array field is written in place.
-                    if not emit_struct_lit_array_fill_field(s, st, field_idx, fi.value, alloca_reg)
-                        emit_struct_lit_field_store(s, st, field_idx, fi.value, alloca_reg)
-                None => pass
-            fi = fi.next
-        emit_struct_lit_zero_omitted(s, st, e, alloca_reg)
+    let lit_st: Option<*StructDef> = if lit_name_sv.is_empty() then None else s.find_struct(lit_name_sv)
+    match lit_st
+        Some(st) =>
+            # Iterate through field initializers
+            var fi: *FieldInit = e.args as *FieldInit
+            while fi != null
+                match find_field_index(st, fi.name)
+                    Some(field_idx) =>
+                        # `a: [v; N]` for an array field is written in place.
+                        if not emit_struct_lit_array_fill_field(s, st, field_idx, fi.value, alloca_reg)
+                            emit_struct_lit_field_store(s, st, field_idx, fi.value, alloca_reg)
+                    None => pass
+                fi = fi.next
+            emit_struct_lit_zero_omitted(s, st, e, alloca_reg)
+        None => pass
 
 # Emit the declaration's initialiser into its slot `alloca_reg`.
 fn decl_emit_init(s: @&EmitterState, stmt: *Stmt, dt: *DeclTy, var_type: TypeKind, alloca_reg: i32, pre_init_reg: i32, pre_emitted: i32)
@@ -482,10 +485,7 @@ fn emit_nd_stmt_row_store(s: @&EmitterState, stmt: *Stmt, place: *Expr)
 # would be invalid IR.
 fn emit_nd_elem_store(s: @&EmitterState, stmt: *Stmt, dst: *NdIndexPtr)
     let sh: *ArrayShape = dst.shape
-    var leaf_st: *StructDef = null
-    if sh.leaf_type == TypeKind.Struct and sh.leaf_name.len > 0
-        leaf_st = s.find_struct(sh.leaf_name)
-    if sh.leaf_type == TypeKind.Struct and leaf_st == null
+    if sh.leaf_type == TypeKind.Struct and (sh.leaf_name.len <= 0 or s.find_struct(sh.leaf_name).is_none())
         s.emit_nd_error_sv(stmt.span.line, stmt.span.col, "assigning a row or a whole struct element of a multi-dimensional array is not supported in ritz1 (assign each element or field)")
         return
     if dst.depth < sh.rank
@@ -520,9 +520,9 @@ fn emit_through_index_assign(s: @&EmitterState, stmt: *Stmt) -> bool
     }
     if through_slice_refused(s, @target)
         return true
-    let through: *LocalVar = index_through(s, @target)
-    if through == null
-        return false
+    let through: *LocalVar = match index_through(s, @target)
+        Some(t) => t
+        None => return false
     var th: ThroughIndex
     index_through_fill(s, @target, through_spill(s, through), @th)
     var store: Stmt = Stmt {
@@ -541,8 +541,10 @@ fn emit_through_index_assign(s: @&EmitterState, stmt: *Stmt) -> bool
 # Load the pointer and store the value at T.  `slot` is `r`'s slot register.
 # True when it emitted the store.
 fn emit_lent_whole_store(s: @&EmitterState, stmt: *Stmt, slot: i32) -> bool
-    let loc: *LocalVar = s.find_local_struct_name(stmt.assign_target)
-    if loc == null or lv_var_type(loc) != TypeKind.MutRef or not lv_holds_lent_ptr(loc)
+    let loc: *LocalVar = match s.find_local_struct_name(stmt.assign_target)
+        Some(found) => found
+        None => return false
+    if lv_var_type(loc) != TypeKind.MutRef or not lv_holds_lent_ptr(loc)
         return false
     let pt: TypeKind = lv_pointee_type(loc)
     if pt == TypeKind.Struct and not lv_name(loc).is_empty()
@@ -572,19 +574,21 @@ fn emit_assign(s: @&EmitterState, stmt: *Stmt)
     # i64 into its first 8 bytes.  A whole N-D value of the same
     # shape (a local, a global, a `:&` param on either side, a call) is copied
     # over it; anything else still fails closed.
-    let whole_sh: *ArrayShape = s.nd_array_name_shape(stmt.assign_target)
-    if whole_sh != null
-        if emit_nd_whole_assign(s, stmt, whole_sh)
+    match s.nd_array_name_shape(stmt.assign_target)
+        Some(whole_sh) =>
+            if emit_nd_whole_assign(s, stmt, whole_sh)
+                return
+            s.emit_nd_error_sv(stmt.span.line, stmt.span.col, "assigning a whole multi-dimensional array is not supported in ritz1 (assign each element)")
             return
-        s.emit_nd_error_sv(stmt.span.line, stmt.span.col, "assigning a whole multi-dimensional array is not supported in ritz1 (assign each element)")
-        return
-    match s.find_local(stmt.assign_target)
-        Some(loc) => emit_local_assign(s, stmt, loc)
+        None => pass
+    match s.find_local_struct_name(stmt.assign_target)
+        Some(local) => emit_local_assign(s, stmt, local)
         None => emit_global_assign(s, stmt)
 
-# `x = v` where `x` is a local whose slot is `loc`.
-fn emit_local_assign(s: @&EmitterState, stmt: *Stmt, loc: i32)
-    let var_type: TypeKind = s.find_local_type(stmt.assign_target)
+# `x = v` onto the local `local`.
+fn emit_local_assign(s: @&EmitterState, stmt: *Stmt, local: *LocalVar)
+    let loc: i32 = local.reg
+    let var_type: TypeKind = lv_var_type(local)
     # `r = v` on a `r:& T` param writes the referent.
     if emit_lent_whole_store(s, stmt, loc)
         return
@@ -594,40 +598,31 @@ fn emit_local_assign(s: @&EmitterState, stmt: *Stmt, loc: i32)
         if struct_lit_fits_in_place(stmt.assign_value, stmt.assign_target)
             emit_struct_lit_to_alloca(s, stmt.assign_value, loc)
             return
-        let local: *LocalVar = s.find_local_struct_name(stmt.assign_target)
-        if local != null and store_int_refused(s, stmt, var_type, lv_name(local))
+        if store_int_refused(s, stmt, var_type, lv_name(local))
             return
         # thread SIMD ctx so the rhs intrinsic dispatch
         # (e.g. `wk = simd_loadu(@k[0])`) knows which `<N x iM>` to load.
         let _saved_simd_a: StrView = s.fcx.ctx_simd_name
-        if local != null and is_simd_vector_type_name(lv_name(local))
+        if is_simd_vector_type_name(lv_name(local))
             s.fcx.ctx_simd_name = lv_name(local)
         # For function call or other expression returning struct.
         # `held = Some(..)` builds the local's enum.
-        var val: i32 = 0
-        if local != null
-            val = emit_expr_into_slot(s, stmt.assign_value, var_type, lv_name(local))
-        else
-            val = emit_expr(s, stmt.assign_value)
+        let val: i32 = emit_expr_into_slot(s, stmt.assign_value, var_type, lv_name(local))
         s.fcx.ctx_simd_name = _saved_simd_a
-        if local != null
-            let stored_reg: i32 = coerce_struct_ret_value(s, stmt.assign_value, val,
-                                                          lv_name(local))
-            # emit_llvm_type_struct routes `v4i32`/`v16i8`
-            # etc. to `<N x iM>` so the store width matches the
-            # inline-SIMD call's vector result; primitive type names
-            # ("i32", "f32", …) lower to their LLVM scalar type for
-            # the post-monomorph TypeKind.Struct-with-primitive-name shape.
-            emit_struct_store_or_copy(s, var_type, lv_name(local), stored_reg, loc)
-        else
-            s.emit_store_typed("i64", val, loc)
+        let stored_reg: i32 = coerce_struct_ret_value(s, stmt.assign_value, val,
+                                                      lv_name(local))
+        # emit_llvm_type_struct routes `v4i32`/`v16i8`
+        # etc. to `<N x iM>` so the store width matches the
+        # inline-SIMD call's vector result; primitive type names
+        # ("i32", "f32", …) lower to their LLVM scalar type for
+        # the post-monomorph TypeKind.Struct-with-primitive-name shape.
+        emit_struct_store_or_copy(s, var_type, lv_name(local), stored_reg, loc)
         return
     # `a = x.f` / `= [..]` / `= c` copy the whole
     # array into local `a`.
     if var_type == TypeKind.Array
-        let aloc: *LocalVar = s.find_local_struct_name(stmt.assign_target)
-        if aloc != null and lv_array_shape(aloc) == null
-            emit_array_local_whole_assign(s, loc, lv_array_size(aloc), lv_array_elem_type(aloc), lv_name(aloc), stmt.assign_value)
+        if lv_array_shape(local).is_none()
+            emit_array_local_whole_assign(s, loc, lv_array_size(local), lv_array_elem_type(local), lv_name(local), stmt.assign_value)
             return
     # `p = s` (`s: @&S`) into a `*S` local.  `let` only;
     # see the note in emit_fn.
@@ -661,12 +656,13 @@ fn emit_local_assign(s: @&EmitterState, stmt: *Stmt, loc: i32)
             lval = emit_field_elem_narrow(s, val, var_type, stmt.assign_value)
         format_into(s, "  store {ty_value_llvm(var_type)} %.{lval}, ptr %.{loc}\n")
 
-# `x = v` where `x` is no local: a store to the global of that name.
+# `g = v` onto a module global; the located error when `g` names none.
 fn emit_global_assign(s: @&EmitterState, stmt: *Stmt)
-    let glob: *GlobalVarDef = s.find_global(stmt.assign_target)
-    if glob == null
-        unknown_variable_error(s, stmt)
-        return
+    let glob: *GlobalVarDef = match s.find_global(stmt.assign_target)
+        Some(g) => g
+        None =>
+            unknown_variable_error(s, stmt)
+            return
     # `G = a` copies the whole array into the global.
     match glob.var_type
         TypeKind.Array =>
@@ -843,7 +839,7 @@ fn assign_to_deref(s: @&EmitterState, stmt: *Stmt, target_expr: *Expr) -> bool
         # `h = v`, as ritz0 stores it: `h` is bound as the caller's T
         # (bind_scalar_borrow_param), so `*h` names it, not an address.
         # This stored through the referent's value as an i64.
-        if s.lent_scalar_ident(target_expr.operand) != null
+        if s.lent_scalar_ident(target_expr.operand).is_some()
             let saved_target: StrView = stmt.assign_target
             stmt.assign_target = target_expr.operand.ident
             emit_assign(s, stmt)
@@ -851,16 +847,17 @@ fn assign_to_deref(s: @&EmitterState, stmt: *Stmt, target_expr: *Expr) -> bool
             return true
         # ritz0 reads `*a` of `a:& [N]T` but won't store through
         # it.  `a = v` is the spelling for that.
-        if s.lent_array_ident(target_expr.operand) != null
+        if s.lent_array_ident(target_expr.operand).is_some()
             s.emit_nd_error_sv(target_expr.span.line, target_expr.span.col, "cannot store through `*a` of an `a:& [N]T` param (assign to `a`, it is the array)")
             return true
         # `*q = v` through a plane pointer `q = @&x[i]`
         # stores a whole `[M][N]..T`; array_ptr_shape sees only its flat
         # `[M*N..]T` and held a nested literal to M*N.
-        let plane: *ArrayShape = plane_ptr_shape(s, target_expr.operand)
-        if plane != null
-            emit_nd_plane_store(s, emit_array_ptr_value(s, target_expr.operand), plane, stmt.assign_value)
-            return true
+        match plane_ptr_shape(s, target_expr.operand)
+            Some(plane) =>
+                emit_nd_plane_store(s, emit_array_ptr_value(s, target_expr.operand), plane, stmt.assign_value)
+                return true
+            None => pass
         match array_ptr_shape(s, target_expr.operand)
             Some(arr_dst) =>
                 emit_array_local_whole_assign(s, emit_array_ptr_value(s, target_expr.operand), arr_dst.size, arr_dst.elem, arr_dst.name, stmt.assign_value)
@@ -955,7 +952,7 @@ fn store_name_is_emittable(s: @&EmitterState, name_sv: StrView) -> bool
         return true
     if name_sv.eq("StrView") or name_sv.eq("Span$u8")
         return true
-    if s.find_struct(name_sv) != null
+    if s.find_struct(name_sv).is_some()
         return true
     is_enum_type(s.sym.mono.pctx, name_sv)
 
@@ -986,11 +983,13 @@ fn assign_to_expr_generic(s: @&EmitterState, stmt: *Stmt, target_expr: *Expr, or
 
     # Prefer the destination's pointee type when available
     if target_expr.kind == ExprKind.Ident
-        let dst_loc: *LocalVar = s.find_local_struct_name(target_expr.ident)
-        if dst_loc != null and lv_pointee_type(dst_loc) != TypeKind.I64
-            value_type = lv_pointee_type(dst_loc)
-            if lv_pointee_type(dst_loc) == TypeKind.Struct
-                struct_name = lv_name(dst_loc)
+        match s.find_local_struct_name(target_expr.ident)
+            Some(dst_loc) =>
+                if lv_pointee_type(dst_loc) != TypeKind.I64
+                    value_type = lv_pointee_type(dst_loc)
+                    if lv_pointee_type(dst_loc) == TypeKind.Struct
+                        struct_name = lv_name(dst_loc)
+            None => pass
     else if target_expr.kind == ExprKind.Unary and target_expr.op == OpKind.Deref
         stores_through_ptr = true
         # A monomorph-substituted value is already native-width: in
@@ -1000,8 +999,9 @@ fn assign_to_expr_generic(s: @&EmitterState, stmt: *Stmt, target_expr: *Expr, or
         # ("u16"); store it at its own width through emit_llvm_type_struct.
         var rhs_is_named_type: bool = false
         if stmt.assign_value.kind == ExprKind.Ident
-            let rhs_loc: *LocalVar = s.find_local_struct_name(stmt.assign_value.ident)
-            rhs_is_named_type = rhs_loc != null and lv_var_type(rhs_loc) == TypeKind.Struct
+            match s.find_local_struct_name(stmt.assign_value.ident)
+                Some(rhs_loc) => rhs_is_named_type = lv_var_type(rhs_loc) == TypeKind.Struct
+                None => pass
         dst_type = get_deref_store_type(s, target_expr.operand)
         if not rhs_is_named_type
             if dst_type == TypeKind.Void or dst_type == TypeKind.I64
@@ -1024,12 +1024,14 @@ fn assign_to_expr_generic(s: @&EmitterState, stmt: *Stmt, target_expr: *Expr, or
         # pointee TypeKind.Struct with a primitive name ("u16") that
         # find_struct rejects; emit_llvm_type_struct maps it to i16.
         else if target_expr.operand.kind == ExprKind.Ident
-            let dst_loc2: *LocalVar = s.find_local_struct_name(target_expr.operand.ident)
-            if dst_loc2 != null and lv_pointee_type(dst_loc2) == TypeKind.Struct
-                dst_type = TypeKind.Struct
-                dst_name = lv_name(dst_loc2)
-                value_type = TypeKind.Struct
-                struct_name = dst_name
+            match s.find_local_struct_name(target_expr.operand.ident)
+                Some(dst_loc2) =>
+                    if lv_pointee_type(dst_loc2) == TypeKind.Struct
+                        dst_type = TypeKind.Struct
+                        dst_name = lv_name(dst_loc2)
+                        value_type = TypeKind.Struct
+                        struct_name = dst_name
+                None => pass
         if dst_is_i64
             dst_type = TypeKind.I64
 
@@ -1038,11 +1040,12 @@ fn assign_to_expr_generic(s: @&EmitterState, stmt: *Stmt, target_expr: *Expr, or
         # Check if value is an identifier - look up its type
         match stmt.assign_value.kind
             ExprKind.Ident =>
-                let local: *LocalVar = s.find_local_struct_name(stmt.assign_value.ident)
-                if local != null
-                    value_type = lv_var_type(local)
-                    if lv_var_type(local) == TypeKind.Struct
-                        struct_name = lv_name(local)
+                match s.find_local_struct_name(stmt.assign_value.ident)
+                    Some(local) =>
+                        value_type = lv_var_type(local)
+                        if lv_var_type(local) == TypeKind.Struct
+                            struct_name = lv_name(local)
+                    None => pass
             # A call is resolved through its substituted instance: the generic
             # template's return names the type parameter, not what the call
             # returns (`ptr_read<*u8>(..)` returns a `*u8`, not `T`).
@@ -1051,17 +1054,18 @@ fn assign_to_expr_generic(s: @&EmitterState, stmt: *Stmt, target_expr: *Expr, or
                 # a suffix.  The bare name finds the generic template, whose
                 # return type is the parameter itself ("T"); the instance's
                 # return names what the call actually returns.
-                let fn_def: *FnDef = find_call_fn(s, stmt.assign_value)
-                if fn_def != null
-                    match fn_def.return_type
-                        TypeKind.Struct =>
-                            value_type = TypeKind.Struct
-                            struct_name = fn_def.return_type_name
-                        TypeKind.Ptr =>
-                            value_type = TypeKind.Ptr
-                        TypeKind.PtrPtr =>
-                            value_type = TypeKind.PtrPtr
-                        _ => pass
+                match find_call_fn(s, stmt.assign_value)
+                    Some(fn_def) =>
+                        match fn_def.return_type
+                            TypeKind.Struct =>
+                                value_type = TypeKind.Struct
+                                struct_name = fn_def.return_type_name
+                            TypeKind.Ptr =>
+                                value_type = TypeKind.Ptr
+                            TypeKind.PtrPtr =>
+                                value_type = TypeKind.PtrPtr
+                            _ => pass
+                    None => pass
             # Check if value is a struct literal
             ExprKind.StructLit =>
                 value_type = TypeKind.Struct
@@ -1097,15 +1101,19 @@ fn assign_to_expr_generic(s: @&EmitterState, stmt: *Stmt, target_expr: *Expr, or
     # %p is already `ptr` — LLVM rejects.
     var addr_is_ptr: bool = false
     if target_expr.kind == ExprKind.Ident
-        let opd_loc: *LocalVar = s.find_local_struct_name(target_expr.ident)
-        if opd_loc != null and lv_var_type(opd_loc) == TypeKind.MutRef
-            addr_is_ptr = true
+        match s.find_local_struct_name(target_expr.ident)
+            Some(opd_loc) =>
+                if lv_var_type(opd_loc) == TypeKind.MutRef
+                    addr_is_ptr = true
+            None => pass
         addr = emit_expr(s, target_expr)
     else if target_expr.kind == ExprKind.Unary and target_expr.op == OpKind.Deref
         if target_expr.operand.kind == ExprKind.Ident
-            let opd_loc2: *LocalVar = s.find_local_struct_name(target_expr.operand.ident)
-            if opd_loc2 != null and lv_var_type(opd_loc2) == TypeKind.MutRef
-                addr_is_ptr = true
+            match s.find_local_struct_name(target_expr.operand.ident)
+                Some(opd_loc2) =>
+                    if lv_var_type(opd_loc2) == TypeKind.MutRef
+                        addr_is_ptr = true
+                None => pass
         # `*@&x = v`: `@&` is a `ptr` where `@` is an i64.
         if target_expr.operand.kind == ExprKind.Unary and target_expr.operand.op == OpKind.AddrMut
             addr_is_ptr = true
@@ -1200,10 +1208,11 @@ fn emit_assign_to_expr(s: @&EmitterState, stmt: *Stmt)
 
     # `(*p)[i] = v`, as `p[i] = v`.
     var th: ThroughIndex
-    let through: *LocalVar = index_through(s, target_expr)
-    if through != null
-        index_through_fill(s, target_expr, through_spill(s, through), @th)
-        target_expr = @th.deref
+    match index_through(s, target_expr)
+        Some(through) =>
+            index_through_fill(s, target_expr, through_spill(s, through), @th)
+            target_expr = @th.deref
+        None => pass
 
     # `(*r)[i] = v` with `r: **T` GEPs and stores T, as
     # `(*r)[i]` loads it (deref_index_elem).  It would fall to the
@@ -1308,8 +1317,10 @@ fn emit_return(s: @&EmitterState, stmt: *Stmt, ret_type: TypeKind)
 # rejects.  Any other value in a fn with no return type is refused here, at
 # the `return`, not written as IR.
 fn emit_void_fn_value_return(s: @&EmitterState, stmt: *Stmt)
-    let fd: *FnDef = call_fn_def(s, stmt.return_value)
-    if fd == null or fd.return_type != TypeKind.Void
+    let returns_void: bool = match call_fn_def(s, stmt.return_value)
+        Some(fd) => fd.return_type == TypeKind.Void
+        None => false
+    if not returns_void
         s.emit_ir_error_sv(stmt.span, "`return <value>` in a fn with no return type: declare it (`-> T`), or return a call with no value")
         return
     emit_expr(s, stmt.return_value)
@@ -1339,23 +1350,23 @@ fn emit_struct_return(s: @&EmitterState, stmt: *Stmt)
         return
     # A local: emit_llvm_type_struct spells the type, so a tagged enum
     # (Result$ / Option$) is an `i64`, not `%<name>` (task-99 cluster #3).
-    if stmt.return_value.kind == ExprKind.Ident and struct_value_local(s, stmt.return_value) != null
+    if stmt.return_value.kind == ExprKind.Ident and struct_value_local(s, stmt.return_value).is_some()
         match s.find_local(stmt.return_value.ident)
             Some(loc) =>
                 if s.fcx.ret_sret
                     emit_sret_ret_from_ptr(s, loc)
                     return
-                ret_struct_loaded(s, ret_name, loc)
-                return
             None => pass
     # `return p[i]`, a struct element of a pointer to an array,
     # is `return *(p# + i)`.
     var ret_val: *Expr = stmt.return_value
     var ret_th: ThroughIndex
-    let ret_through: *LocalVar = index_through(s, ret_val)
-    if ret_through != null and lv_is_array_view(ret_through)
-        index_through_fill(s, ret_val, through_spill(s, ret_through), @ret_th)
-        ret_val = @ret_th.deref
+    match index_through(s, ret_val)
+        Some(ret_through) =>
+            if lv_is_array_view(ret_through)
+                index_through_fill(s, ret_val, through_spill(s, ret_through), @ret_th)
+                ret_val = @ret_th.deref
+        None => pass
     # A dereference (`*ptr`, `*(ptr + offset)`): the struct loaded from the
     # pointer.  `return *self` with a bare `self` (or any S by
     # value) has no pointer to follow: Sema refused it (index_refuse); this path would read the S as one.
@@ -1408,36 +1419,32 @@ struct ForHeader
 # A bare name holding a header, or a reference to one.  A local hides a global of
 # its name.
 fn emit_for_ident_header(s: @&EmitterState, e: *Expr) -> Option<ForHeader>
-    let loc: *LocalVar = s.find_local_struct_name(e.ident)
-    if loc != null
-        let st: *StructDef = for_header_struct(s, lv_name(loc))
-        if st == null
+    match s.find_local_struct_name(e.ident)
+        Some(loc) =>
+            let st: *StructDef = for_header_struct(s, lv_name(loc))?
+            if lv_var_type(loc) == TypeKind.Struct
+                return Some(ForHeader { reg: loc.reg, st: st })
+            if local_struct_levels(loc) == 1 and lv_pointee_type(loc) == TypeKind.Struct
+                return Some(ForHeader { reg: s.emit_load_ptr(loc.reg), st: st })
             return None
-        if lv_var_type(loc) == TypeKind.Struct
-            return Some(ForHeader { reg: loc.reg, st: st })
-        if local_struct_levels(loc) == 1 and lv_pointee_type(loc) == TypeKind.Struct
-            return Some(ForHeader { reg: s.emit_load_ptr(loc.reg), st: st })
-        return None
-    let glob: *GlobalVarDef = s.find_global(e.ident)
-    if glob != null
-        if glob.var_type == TypeKind.Struct
-            let gst: *StructDef = for_header_struct(s, glob.type_name)
-            if gst != null
+        None => pass
+    match s.find_global(e.ident)
+        Some(glob) =>
+            if glob.var_type == TypeKind.Struct
+                let gst: *StructDef = for_header_struct(s, glob.type_name)?
                 return Some(ForHeader { reg: emit_lvalue_ptr(s, e)?, st: gst })
-        else if glob.var_type == TypeKind.Ptr and glob.pointee_type == TypeKind.Struct
-            let pst: *StructDef = for_header_struct(s, glob.pointee_type_name)
-            if pst != null
+            if glob.var_type == TypeKind.Ptr and glob.pointee_type == TypeKind.Struct
+                let pst: *StructDef = for_header_struct(s, glob.pointee_type_name)?
                 # A `*S` global S names resolves: pst being found means gp loads.
-                match emit_deref_operand_ptr(s, e)
-                    Some(gp) => return Some(ForHeader { reg: gp.reg, st: pst })
-                    None => return None
+                let gp: DerefPtr = emit_deref_operand_ptr(s, e)?
+                return Some(ForHeader { reg: gp.reg, st: pst })
+            return None
+        None => pass
+    let ce: *ConstEntry = s.find_const_entry(e.ident)?
+    if ce.const_type != TypeKind.Struct
         return None
-    let ce: *ConstEntry = s.find_const_entry(e.ident)
-    if ce != null and ce.const_type == TypeKind.Struct
-        let cst: *StructDef = for_header_struct(s, ce.type_name)
-        if cst != null
-            return Some(ForHeader { reg: emit_for_header_spill(s, cst, emit_expr(s, e)), st: cst })
-    None
+    let cst: *StructDef = for_header_struct(s, ce.type_name)?
+    Some(ForHeader { reg: emit_for_header_spill(s, cst, emit_expr(s, e)), st: cst })
 
 # `@v` / `@&v` / `@h.v`.  `@v` of a pointer or a reference isn't here: ritz0
 # refuses `v: *Vec<T>` and `v: @Vec<T>`.  `mr` is `h.v`, which emit_for_iterable
@@ -1449,31 +1456,27 @@ fn emit_for_addr_header(s: @&EmitterState, e: *Expr, mr: *MemberPtrResult) -> Op
     if op.kind == ExprKind.Ident
         # `v:& Vec<T>`'s slot holds the borrow's pointer, and `@v` is
         # that pointer, not the slot's address.
-        let lent: *LocalVar = s.lent_struct_local(op)
-        if lent != null
-            let lst: *StructDef = for_header_struct(s, lv_name(lent))
-            if lst == null
-                return None
-            return Some(ForHeader { reg: s.emit_load_ptr(lent.reg), st: lst })
-        let loc: *LocalVar = s.find_local_struct_name(op.ident)
-        if loc != null
-            if lv_var_type(loc) != TypeKind.Struct
-                return None
-            let st: *StructDef = for_header_struct(s, lv_name(loc))
-            if st != null
+        match s.lent_struct_local(op)
+            Some(lent) =>
+                let lst: *StructDef = for_header_struct(s, lv_name(lent))?
+                return Some(ForHeader { reg: s.emit_load_ptr(lent.reg), st: lst })
+            None => pass
+        match s.find_local_struct_name(op.ident)
+            Some(loc) =>
+                if lv_var_type(loc) != TypeKind.Struct
+                    return None
+                let st: *StructDef = for_header_struct(s, lv_name(loc))?
                 return Some(ForHeader { reg: loc.reg, st: st })
+            None => pass
+        let glob: *GlobalVarDef = s.find_global(op.ident)?
+        if glob.var_type != TypeKind.Struct
             return None
-        let glob: *GlobalVarDef = s.find_global(op.ident)
-        if glob != null and glob.var_type == TypeKind.Struct
-            let gst: *StructDef = for_header_struct(s, glob.type_name)
-            if gst != null
-                return Some(ForHeader { reg: emit_lvalue_ptr(s, op)?, st: gst })
-        return None
+        let gst: *StructDef = for_header_struct(s, glob.type_name)?
+        return Some(ForHeader { reg: emit_lvalue_ptr(s, op)?, st: gst })
     if op.kind == ExprKind.Member
         if mr.success and mr.field.field_type == TypeKind.Struct
-            let fst: *StructDef = for_header_struct(s, mr.field.field_type_name)
-            if fst != null
-                return Some(ForHeader { reg: mr.reg, st: fst })
+            let fst: *StructDef = for_header_struct(s, mr.field.field_type_name)?
+            return Some(ForHeader { reg: mr.reg, st: fst })
     if op.kind == ExprKind.Index
         return emit_for_element_header(s, op)   # `@vs[i]` is `vs[i]`
     None
@@ -1483,9 +1486,7 @@ fn emit_for_deref_header(s: @&EmitterState, op: *Expr) -> Option<ForHeader>
     let d: DerefPtr = emit_deref_operand_ptr(s, op)?
     if d.levels != 1
         return None
-    let st: *StructDef = for_header_struct(s, d.st.name)
-    if st == null
-        return None
+    let st: *StructDef = for_header_struct(s, d.st.name)?
     Some(ForHeader { reg: d.reg, st: st })
 
 # `vv[i]`, a header that is an element of the Vec `vv` names, where
@@ -1506,9 +1507,7 @@ fn emit_for_vec_elem_header(s: @&EmitterState, e: *Expr) -> Option<ForHeader>
         None => return None
     if el.kind != TypeKind.Struct
         return None
-    let est: *StructDef = for_header_struct(s, el.name)
-    if est == null
-        return None
+    let est: *StructDef = for_header_struct(s, el.name)?
     var mr: MemberPtrResult
     mr.reg = 0
     mr.field = null
@@ -1536,9 +1535,7 @@ fn emit_for_element_header(s: @&EmitterState, e: *Expr) -> Option<ForHeader>
 
     if t.kind != TypeKind.Struct
         return None
-    let st: *StructDef = for_header_struct(s, t.name)
-    if st == null
-        return None
+    let st: *StructDef = for_header_struct(s, t.name)?
     let reg: i32 = emit_lvalue_ptr(s, e)?
     Some(ForHeader { reg: reg, st: st })
 
@@ -1558,9 +1555,7 @@ fn emit_for_header(s: @&EmitterState, iter: *Expr, mr: *MemberPtrResult) -> Opti
             if not mr.success
                 return None
             let f: *StructField = mr.field
-            let st: *StructDef = for_header_struct(s, f.field_type_name)
-            if st == null
-                return None
+            let st: *StructDef = for_header_struct(s, f.field_type_name)?
             match f.field_type
                 TypeKind.Struct =>
                     return Some(ForHeader { reg: mr.reg, st: st })
@@ -1591,9 +1586,7 @@ fn emit_for_header(s: @&EmitterState, iter: *Expr, mr: *MemberPtrResult) -> Opti
             if iter.ident.starts_with("Span$")
                 name = iter.ident
         _ => pass
-    let vst: *StructDef = for_header_struct(s, name)
-    if vst == null
-        return None
+    let vst: *StructDef = for_header_struct(s, name)?
     Some(ForHeader { reg: emit_for_header_spill(s, vst, emit_expr(s, iter)), st: vst })
 
 # the literal `e` in a slot of its own, a static alloca written
@@ -1630,8 +1623,10 @@ fn emit_for_literal(s: @&EmitterState, e: *Expr, src: *ForIterSrc) -> i32
 # base_ptr_array has them): the array it points at, evaluated once, its
 # element and binding into `src`.  0, emitting nothing, for anything else.
 fn emit_for_deref_array(s: @&EmitterState, x: *Expr, src: *ForIterSrc) -> i32
-    let pa: *Param = base_ptr_array(s, x)
-    if pa == null or pa.param_pointee_array_shape != null
+    let pa: *Param = match base_ptr_array(s, x)
+        Some(found) => found
+        None => return 0
+    if pa.param_pointee_array_shape != null
         return 0
     src.elem_type = pa.param_pointee_array_elem_type
     src.arr_size = pa.param_pointee_array_size
@@ -1703,17 +1698,15 @@ fn for_iter_resolve(s: @&EmitterState, stmt: *Stmt, src: *ForIterSrc) -> bool
             _ =>
                 if iter.kind == ExprKind.Unary and iter.op == OpKind.Deref and iter.operand != null
                     # `*p` is the array `p` points at, not a copy of it.
-                    var ap: *LocalVar = null
-                    if iter.operand.kind == ExprKind.Ident
-                        ap = s.array_ptr_named(iter.operand.ident)
-                    if ap != null
-                        src.data_reg = for_array_ptr(s, ap, src)
-                        src.iter_kind = ForIterKind.ArrayReg
-                    else
-                        # and `*mkp()`, `*h.p`, `*gp`, where they point.
-                        src.data_reg = emit_for_deref_array(s, iter.operand, src)
-                        if src.data_reg != 0
+                    match s.array_ptr_index_base(iter.operand)
+                        Some(ap) =>
+                            src.data_reg = for_array_ptr(s, ap, src)
                             src.iter_kind = ForIterKind.ArrayReg
+                        None =>
+                            # and `*mkp()`, `*h.p`, `*gp`, where they point.
+                            src.data_reg = emit_for_deref_array(s, iter.operand, src)
+                            if src.data_reg != 0
+                                src.iter_kind = ForIterKind.ArrayReg
                 else
                     match iter.kind
                         ExprKind.Index =>
@@ -1736,16 +1729,17 @@ fn for_iter_resolve(s: @&EmitterState, stmt: *Stmt, src: *ForIterSrc) -> bool
                             if src.data_reg != 0
                                 src.iter_kind = ForIterKind.ArrayReg
                         _ =>
-                            if call_ret_array(s, iter) != null
-                                # an `-> [N]T` call or method is an rvalue too: its
-                                # `[N x T]`, made once, in a slot of its own that nothing else sees.
-                                let cra: *Param = call_ret_array(s, iter)
-                                src.data_reg = emit_call_array_temp(s, iter, cra)
-                                src.iter_kind = ForIterKind.ArrayReg
-                                src.elem_type = cra.param_array_elem_type
-                                src.arr_size = cra.param_array_size
-                                src.elem_name = cra.param_type_name
-                                src.bind = s.elem_recorded_pointee(src.elem_type, cra.param_array_elem_pointee, src.elem_name)
+                            # an `-> [N]T` call or method is an rvalue too: its
+                            # `[N x T]`, made once, in a slot of its own that nothing else sees.
+                            match call_ret_array(s, iter)
+                                Some(cra) =>
+                                    src.data_reg = emit_call_array_temp(s, iter, cra)
+                                    src.iter_kind = ForIterKind.ArrayReg
+                                    src.elem_type = cra.param_array_elem_type
+                                    src.arr_size = cra.param_array_size
+                                    src.elem_name = cra.param_type_name
+                                    src.bind = s.elem_recorded_pointee(src.elem_type, cra.param_array_elem_pointee, src.elem_name)
+                                None => pass
 
     if nd_shape != null
         # Rows of a `[N][M]T`, or the elements of a row.  LARB
@@ -2007,14 +2001,16 @@ fn emit_call_base_index_store(s: @&EmitterState, target: *Expr, value: *Expr) ->
         return false
     if target.right == null or target.right.kind == ExprKind.Range
         return false
-    let fd: *FnDef = call_fn_def(s, target.left)
+    let fd: *FnDef = match call_fn_def(s, target.left)
+        Some(found) => found
+        None => return false
     let ret_pointee: NamedKind = s.fn_ptr_return_pointee(fd)
     let pointee: TypeKind = ret_pointee.kind
     let st_name: StrView = ret_pointee.name
     var base_type: TypeKind = TypeKind.Ptr
     if pointee == TypeKind.Void
         # A `**T` return: the element is a pointer.
-        if fd == null or fd.return_type != TypeKind.PtrPtr
+        if fd.return_type != TypeKind.PtrPtr
             return false
         base_type = TypeKind.PtrPtr
     if pointee == TypeKind.Struct and not s.is_elem_aggregate_name(st_name)
@@ -2108,17 +2104,20 @@ fn emit_nd_whole_assign(s: @&EmitterState, stmt: *Stmt, sh: *ArrayShape) -> bool
     if sh.leaf_type == TypeKind.Struct and sh.leaf_name.len > 0 and own_type_is_move_only(s, sh.leaf_name)
         return false
     let v: *Expr = stmt.assign_value
-    let cra: *Param = call_ret_array(s, v)
-    if (cra == null or cra.param_array_shape == null) and nd_array_base_shape(s, v) == null and nd_plane_shape(s, v) == null
+    let call_nd: bool = match call_ret_array(s, v)
+        Some(cra) => cra.param_array_shape != null
+        None => false
+    if not call_nd and nd_array_base_shape(s, v).is_none() and nd_plane_shape(s, v).is_none()
         # or `*p`, the whole array behind a `*[N][M]..T`.
-        if v.kind != ExprKind.Unary or v.op != OpKind.Deref or v.operand == null or deref_nd_shape(s, v.operand) == null
+        if v.kind != ExprKind.Unary or v.op != OpKind.Deref or v.operand == null or deref_nd_shape(s, v.operand).is_none()
             return false
     var dst: i32 = 0
-    let loc: *LocalVar = s.find_local_struct_name(stmt.assign_target)
-    if loc != null
-        dst = loc.reg
-    else
-        dst = emit_global_array_ptr(s, s.find_global(stmt.assign_target))
+    match s.find_local_struct_name(stmt.assign_target)
+        Some(loc) => dst = loc.reg
+        None =>
+            match s.find_global(stmt.assign_target)
+                Some(glob) => dst = emit_global_array_ptr(s, glob)
+                None => return false
     emit_nd_array_init_copy(s, dst, sh, v)
 
 # `*q = value` for a plane pointer `q` whose plane is
@@ -2711,15 +2710,21 @@ fn emit_expr_stmt(s: @&EmitterState, stmt: *Stmt)
     # (must_use_check and discarded_array_check run on Sema,
     # sema_walk.ritz.)
     var expr_reg: i32 = 0
-    let lent: *LocalVar = lent_referent_local(s, stmt.expr)
-    if stmt == s.fcx.if_arm_value and lent != null
-        # an if arm's value (emit_if_stmt_arm).
-        expr_reg = emit_lent_referent(s, stmt.expr, lv_name(lent))
-    else if builtin_tagged_ctor(s, stmt.expr)
-        expr_reg = emit_ctor_stmt(s, stmt.expr)
-    else
-        expr_reg = emit_expr(s, stmt.expr)
+    match arm_lent_referent(s, stmt)
+        Some(lent) =>
+            expr_reg = emit_lent_referent(s, stmt.expr, lv_name(lent))
+        None =>
+            if builtin_tagged_ctor(s, stmt.expr)
+                expr_reg = emit_ctor_stmt(s, stmt.expr)
+            else
+                expr_reg = emit_expr(s, stmt.expr)
     s.set_last_expr(expr_reg)  # Track for if/else phi nodes
+
+# The lent referent an if arm's value (emit_if_stmt_arm) reads, or None.
+fn arm_lent_referent(s: @&EmitterState, stmt: *Stmt) -> Option<*LocalVar>
+    if stmt != s.fcx.if_arm_value
+        return None
+    lent_referent_local(s, stmt.expr)
 
 # A `match` statement.
 fn emit_match_stmt(s: @&EmitterState, stmt: *Stmt)
@@ -2735,21 +2740,17 @@ fn emit_match_stmt(s: @&EmitterState, stmt: *Stmt)
     let match_reg: i32 = emit_match(s, stmt.if_cond, arms, stmt.span)
     s.set_last_expr(match_reg)
 
-# A struct local, its struct, and the index of one of its fields.
+# The struct local `stmt.var_name`, its struct, and the index of its field
+# `stmt.assign_target`.
 struct LocalField
     loc: *LocalVar
     st: *StructDef
     idx: i32
 
-# The field `stmt.assign_target` of the struct local `stmt.var_name`; None when
-# the local, its struct or the field does not resolve.
+# None when any of them does not resolve.
 fn local_field_of(s: @&EmitterState, stmt: *Stmt) -> Option<LocalField>
-    let loc: *LocalVar = s.find_local_struct_name(stmt.var_name)
-    if loc == null
-        return None
-    let st: *StructDef = s.find_struct(lv_name(loc))
-    if st == null
-        return None
+    let loc: *LocalVar = s.find_local_struct_name(stmt.var_name)?
+    let st: *StructDef = s.find_struct(lv_name(loc))?
     let idx: i32 = find_field_index(st, stmt.assign_target)?
     Some(LocalField { loc: loc, st: st, idx: idx })
 
@@ -2769,13 +2770,13 @@ fn local_field_ptr(s: @&EmitterState, lf: *LocalField) -> i32
 
 # `x.f = v` on a local.
 fn emit_local_field_assign_stmt(s: @&EmitterState, stmt: *Stmt)
-    var lf: LocalField = match local_field_of(s, stmt)
+    let lf: LocalField = match local_field_of(s, stmt)
         Some(found) => found
         None =>
             # unresolved here -> shared member-store path.
             emit_local_field_store_fallback(s, stmt, false)
             return
-    let field: *StructField = get_field_type(lf.st, lf.idx)
+    let field: *StructField = indexed_field(lf.st, lf.idx)
     let field_ptr: i32 = local_field_ptr(s, @lf)
     # `x.f = [..]` / `p.f = [v; N]` on an inline array field.
     # The generic store below would write the ADDRESS of emit_expr's shadow
@@ -2840,7 +2841,7 @@ fn field_indexes_through(f: *StructField) -> bool
 
 # `x.f[i] = v` on a local.
 fn emit_local_field_index_assign_stmt(s: @&EmitterState, stmt: *Stmt)
-    if local_field_nd_shape(s, stmt) != null
+    if local_field_nd_shape(s, stmt).is_some()
         # `s.m[i] = v` with m an N-D field assigns a whole row
         # (`s.m[i][j] = v` is an expression assignment, see emit_assign).
         # copied over it (emit_nd_sub_store).
@@ -2850,17 +2851,17 @@ fn emit_local_field_index_assign_stmt(s: @&EmitterState, stmt: *Stmt)
         emit_nd_stmt_row_store(s, stmt, @rf_place)
         return
     # stmt.while_cond is the index expression.
-    # emit_assign loads the pointer and indexes through it,
-    # or reports what it can't resolve.
-    var lf: LocalField = match local_field_of(s, stmt)
+    # emit_assign loads the pointer and indexes through it, or reports what
+    # it can't resolve.
+    let lf: LocalField = match local_field_of(s, stmt)
         Some(found) => found
         None =>
             emit_local_field_store_fallback(s, stmt, true)
             return
-    if field_indexes_through(get_field_type(lf.st, lf.idx))
+    if field_indexes_through(indexed_field(lf.st, lf.idx))
         emit_local_field_store_fallback(s, stmt, true)
         return
-    let field: *StructField = get_field_type(lf.st, lf.idx)
+    let field: *StructField = indexed_field(lf.st, lf.idx)
     let field_ptr: i32 = local_field_ptr(s, @lf)
     let idx_reg: i32 = emit_expr(s, stmt.while_cond)
     let val_reg: i32 = emit_store_into_slot(s, stmt.assign_value, field.array_elem_type, field.array_elem_type_name)
@@ -2874,14 +2875,14 @@ fn emit_local_field_index_assign_stmt(s: @&EmitterState, stmt: *Stmt)
 # stmt.assign_target is the base's name, stmt.while_cond the index.
 fn emit_index_assign_plain(s: @&EmitterState, stmt: *Stmt)
     let target: StrView = stmt.assign_target
-    let base_reg: i32 = match s.find_local(target)
-        Some(reg) => reg
+    let local: *LocalVar = match s.find_local_struct_name(target)
+        Some(found) => found
         None =>
             emit_global_index_assign(s, stmt, target)
             return
-    let base_type: TypeKind = s.find_local_type(target)
-    let local: *LocalVar = s.find_local_struct_name(target)
-    if base_type == TypeKind.Array and local != null
+    let base_reg: i32 = local.reg
+    let base_type: TypeKind = lv_var_type(local)
+    if base_type == TypeKind.Array
         emit_local_array_index_assign(s, stmt, local, base_reg)
         return
     # Pointer local — load the i64 slot, convert to ptr, then GEP + store at
@@ -2889,12 +2890,7 @@ fn emit_index_assign_plain(s: @&EmitterState, stmt: *Stmt)
     # i64` + `store i64` for every non-** pointer, byte-smearing *i32/*u8
     # stores).
     let base_ptr: i32 = s.emit_load_ptr(base_reg)
-    var pointee: TypeKind = TypeKind.Unknown
-    var pointee_name: StrView = no_name()
-    if local != null
-        pointee = lv_pointee_type(local)
-        pointee_name = lv_name(local)
-    emit_index_assign_ptr_store(s, stmt, base_ptr, base_type, pointee, pointee_name)
+    emit_index_assign_ptr_store(s, stmt, base_ptr, base_type, lv_pointee_type(local), lv_name(local))
 
 # `a[i] = v` on the array local `local` (slot `base_reg`): GEP [0, index],
 # then store at the element's type.
@@ -2943,9 +2939,9 @@ fn emit_local_array_index_assign(s: @&EmitterState, stmt: *Stmt, local: *LocalVa
 # emitted NO store at all: a silent drop that read back as malloc garbage
 # (7/8–8/8 mismatches in 92_subscript_store).
 fn emit_global_index_assign(s: @&EmitterState, stmt: *Stmt, target: StrView)
-    let glob: *GlobalVarDef = s.find_global(target)
-    if glob == null
-        return
+    let glob: *GlobalVarDef = match s.find_global(target)
+        Some(g) => g
+        None => return
     if glob.var_type == TypeKind.Array
         if glob.array_elem_type != TypeKind.Struct
             emit_global_array_scalar_store(s, stmt, glob)
@@ -3038,14 +3034,14 @@ fn emit_index_assign_stmt(s: @&EmitterState, stmt: *Stmt)
     if emit_through_index_assign(s, stmt)
         # `p[i] = v` through a reference or pointer.
         return
-    else if s.nd_array_name_shape(stmt.assign_target) != null
+    else if s.nd_array_name_shape(stmt.assign_target).is_some()
         # `g[i] = v` with g multi-dimensional assigns a whole
         # row (`g[i][j] = v` is an expression assignment, see emit_assign).
         # copied over it (emit_nd_sub_store).
         var rg_var: Expr = Expr { kind: ExprKind.Ident, span: stmt.span, ident: stmt.assign_target}
         var rg_place: Expr = Expr { kind: ExprKind.Index, span: stmt.span, left: @rg_var, right: stmt.while_cond }
         emit_nd_stmt_row_store(s, stmt, @rg_place)
-    else if s.array_ptr_named(stmt.assign_target) != null
+    else if s.array_ptr_named(stmt.assign_target).is_some()
         # refused, as ritz0 refuses a scalar here.  It stored an i64
         # at stride 8: past the element, and past the array at the top end.
         # ritz0 takes a whole `[N]T` at stride `[N]T`, against its own read, so

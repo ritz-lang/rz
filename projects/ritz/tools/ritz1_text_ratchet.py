@@ -38,6 +38,9 @@ hand-written file under ritz1/src, what is left of the old form:
                  (S-RESULT-1: `match` the Option, or pass it on with `?`)
     globals      a module-level `var`         (S-ORG-4: state is a field of the
                  context it belongs to, passed to what reads it)
+    null_returns an API fn answering "not found" with `return null`
+                 (S-OPTION-1: absence is Option<*T>; standard_report's
+                 null-return rule, so the two agree)
 
 Each count may go down and may not go up: porting a file lowers its row (lower
 the baseline when you do).  A file with no baseline row is pinned at 0.  A
@@ -65,7 +68,7 @@ _TOOLS = Path(__file__).resolve().parent
 if str(_TOOLS) not in sys.path:
     sys.path.insert(0, str(_TOOLS))
 
-from standard_report import count_c_literals, out_param_fns  # noqa: E402  (needs the path insert)
+from standard_report import count_c_literals, out_param_fns, scan_source  # noqa: E402  (needs the path insert)
 
 DEFAULT_SRC = _TOOLS.parent / "ritz1" / "src"
 DEFAULT_BASELINE = _TOOLS / "ritz1_text_baseline.json"
@@ -88,6 +91,7 @@ COLUMNS = (
     "out_params",
     "unwrap_sentinel",
     "globals",
+    "null_returns",
 )
 
 _FN_LINE = re.compile(r"^\s*(?:pub\s+)?fn\s")
@@ -248,6 +252,7 @@ def count_file(text: str) -> dict[str, int]:
     out = dict.fromkeys(COLUMNS, 0)
     out["i32_flags"] = count_i32_flags(text)
     out["out_params"] = len(out_param_fns(text))
+    out["null_returns"] = sum(1 for site in scan_source(text, "") if site.key == "null-return")
     for raw in text.split("\n"):
         out["c_literals"] += count_c_literals(raw)
         line = _code(raw)

@@ -6,7 +6,7 @@ three Ritz sources the compiler's front end is built from:
 | Output | Contents |
 |---|---|
 | `tokens.ritz` | `TOK_*` constants, the `Token` struct, `token_new`, `tok_display_name` |
-| `parser.ritz` | the recursive-descent parser, one `parse_<rule>` per grammar rule |
+| `parser.ritz` | the recursive-descent parser, one `parse_<rule>` per grammar rule and a `try_parse_<rule>` per [entry rule](#entry-points) |
 | `lexer_scan_gen.ritz` | direct-coded keyword lookup and longest-match operator scanner |
 
 The generator is written in Ritz. `make -C projects/ritz regen-check` builds
@@ -130,6 +130,44 @@ item -> bool
     ;
 ```
 
+## Actions that reject
+
+An action written `{? ... }` returns an `Option` of the rule's type. `Some(v)`
+is the rule's value; `None` rejects the alternative: the generated code sets
+`p.error` and returns the rule's default, so the parser backtracks exactly as
+if a symbol had failed to match. Use it when only the action can tell that the
+input is not this alternative (a `sizeof` callee, a value-like type argument):
+
+```
+%grammar
+postfix_op -> *PostfixOp
+    : LT generic_args LPAREN call_args? RPAREN {? postfix_generic_call_list(p, $2, $4) }
+    | LPAREN call_args? RPAREN { postfix_call(p, $2) }
+    ;
+```
+
+emits, for the first alternative,
+
+```ritz
+    if not p.error
+        match postfix_generic_call_list(p, result_a1_2, result_a1_4)
+            Some(v) => return v
+            None =>
+                p.error = true
+                return null
+```
+
+The action function itself never touches `p.error`; it says no with `None`.
+
+## Entry points
+
+Every `parse_<rule>` is private to the generated parser. A rule another file
+reads (`module` and `expr`, `is_entry_rule` in `src/gen_common.ritz`) also
+gets a `pub fn try_parse_<rule>(p: @&Parser) -> Option<T>`: `None` when the
+rule did not parse (`p.error`) or, for a pointer rule, gave no node, so a
+`Some` always holds a value. The generated parser imports `Option` when it
+has an entry point or a `{? ... }` action.
+
 ## Packrat memoisation
 
 `%memo` lists rules whose result is cached per input position, so a rule
@@ -145,7 +183,7 @@ star_target
 On entry the generated `parse_<rule>` checks a table of cells keyed by
 `(position, rule)`; on a hit it restores the position and returns the cached
 result. The rule's body is generated as `parse_<rule>_inner`, and the wrapper
-is the function other rules call. Only `i32` and pointer results can be
+is the function other rules call, and an entry point's. Only `i32` and pointer results can be
 cached, and the generator refuses any other `%memo` return type.
 
 The trade-off is memory: the table holds two `i64` cells per position per

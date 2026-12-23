@@ -1054,10 +1054,13 @@ impl EmitterState
         # whether N is a pointer into packed memory.
         let line: StrView = self.packed_line()
         if line.ends_with(" = getelementptr %")
-            if struct_is_packed(self.sym.mono.pctx, self.find_struct(name_sv))
-                match self.packed_gep_dst()
-                    Some(n) => self.packed_mark(n)
-                    None => pass
+            match self.find_struct(name_sv)
+                Some(st) =>
+                    if struct_is_packed(self.sym.mono.pctx, st)
+                        match self.packed_gep_dst()
+                            Some(n) => self.packed_mark(n)
+                            None => pass
+                None => pass
         let dollar: i64 = name_sv.find_byte('$')
         if dollar >= name_sv.len
             self.ir.out.push_span(name_sv.as_bytes())
@@ -1697,11 +1700,10 @@ impl EmitterState
                 let loc: *LocalVar = self.local_at(idx)
                 lv_pointee_type(loc)
 
-    # Find the struct type name for a local variable
-    pub fn find_local_struct_name(self: @&EmitterState, name_sv: StrView) -> *LocalVar
-        match self.find_local_idx(name_sv)
-            None => null as *LocalVar
-            Some(idx) => self.local_at(idx)
+    # The innermost local called `name_sv`, or None.
+    pub fn find_local_struct_name(self: @&EmitterState, name_sv: StrView) -> Option<*LocalVar>
+        let idx: i32 = self.find_local_idx(name_sv)?
+        Some(self.local_at(idx))
 
     # 1 when emit_expr(e) yields a `ptr` register rather than the
     # i64 of ritz1's value model.  A TypeKind.MutRef local (`x: @&T`) loads as
@@ -1725,9 +1727,11 @@ impl EmitterState
     # it is no `ptr` here.
     pub fn arm_value_is_ptr(self: @&EmitterState, e: *Expr) -> bool
         if e != null and e.kind == ExprKind.Ident
-            let loc: *LocalVar = self.find_local_struct_name(e.ident)
-            if loc != null and lv_is_lent(loc) and lv_var_type(loc) == TypeKind.MutRef and lv_pointee_type(loc) == TypeKind.Struct
-                return false
+            match self.find_local_struct_name(e.ident)
+                Some(loc) =>
+                    if lv_is_lent(loc) and lv_var_type(loc) == TypeKind.MutRef and lv_pointee_type(loc) == TypeKind.Struct
+                        return false
+                None => pass
         ty_is_value_ptr(expr_slot_ty(e)) or self.expr_is_ptr_valued(e)
 
     # the phi of an if / match is a `ptr` when every arm with a value
@@ -1766,66 +1770,67 @@ pub fn nth_arg(args: *Expr, j: i32) -> *Expr
 
 impl EmitterState
     # the `h:& T` param `e` names when T is an integer or `bool`,
-    # or null.  bind_scalar_borrow_param binds it as a plain T local whose slot is
+    # or None.  bind_scalar_borrow_param binds it as a plain T local whose slot is
     # the caller's T, so `*h` is `h`.  Only such a param is a TypeKind.Bool local.
-    pub fn lent_scalar_ident(self: @&EmitterState, e: *Expr) -> *LocalVar
+    pub fn lent_scalar_ident(self: @&EmitterState, e: *Expr) -> Option<*LocalVar>
         if e == null or e.kind != ExprKind.Ident
-            return null
-        let loc: *LocalVar = self.find_local_struct_name(e.ident)
-        if loc == null
-            return null
+            return None
+        let loc: *LocalVar = self.find_local_struct_name(e.ident)?
         if lv_var_type(loc) == TypeKind.Bool
-            return loc
+            return Some(loc)
         if lv_is_lent(loc) and is_borrow_scalar_kind(lv_var_type(loc))
-            return loc
-        return null
+            return Some(loc)
+        None
 
-    # the `a:& [N]T` param `e` names, of any rank, or null.  It's an
+    # the `a:& [N]T` param `e` names, of any rank, or None.  It's an
     # array local whose slot is the array behind the borrow.
-    pub fn lent_array_ident(self: @&EmitterState, e: *Expr) -> *LocalVar
+    pub fn lent_array_ident(self: @&EmitterState, e: *Expr) -> Option<*LocalVar>
         if e == null or e.kind != ExprKind.Ident
-            return null
-        let loc: *LocalVar = self.find_local_struct_name(e.ident)
-        if loc == null or lv_var_type(loc) != TypeKind.Array or not lv_is_lent(loc)
-            return null
-        return loc
+            return None
+        let loc: *LocalVar = self.find_local_struct_name(e.ident)?
+        if lv_var_type(loc) != TypeKind.Array or not lv_is_lent(loc)
+            return None
+        Some(loc)
 
-    # the `p: *[N]T` / `@[N]T` / `@&[N]T` local called `name`, or null: a
+    # the `p: *[N]T` / `@[N]T` / `@&[N]T` local called `name`, or None: a
     # base whose `p[i]` is element i of the array behind it, stride T.  `a:& [N]T`
     # isn't one: it's an array local, and indexes as one.
-    pub fn array_ptr_named(self: @&EmitterState, name_sv: StrView) -> *LocalVar
-        let loc: *LocalVar = self.find_local_struct_name(name_sv)
-        if loc == null or lv_pointee_type(loc) != TypeKind.Array or lv_pointee_array_size(loc) <= 0
-            return null
+    pub fn array_ptr_named(self: @&EmitterState, name_sv: StrView) -> Option<*LocalVar>
+        let loc: *LocalVar = self.find_local_struct_name(name_sv)?
+        if lv_pointee_type(loc) != TypeKind.Array or lv_pointee_array_size(loc) <= 0
+            return None
         if lv_var_type(loc) != TypeKind.Ptr and lv_var_type(loc) != TypeKind.Ref and lv_var_type(loc) != TypeKind.MutRef
-            return null
-        return loc
+            return None
+        Some(loc)
 
     # True when `loc`, the local called `name_sv`, is an array or an
     # array_ptr_named pointer to one.  Its fn signature, if any, is its
     # element's (`fs: [N]fn(..)`, `fs: @[N]fn(..)`): the local is no fn value.
     pub fn local_is_array_or_array_ptr(self: @&EmitterState, loc: *LocalVar, name_sv: StrView) -> bool
-        lv_var_type(loc) == TypeKind.Array or self.array_ptr_named(name_sv) != null
+        lv_var_type(loc) == TypeKind.Array or self.array_ptr_named(name_sv).is_some()
 
-    # The array_ptr_named local that `e` names, or null.
-    pub fn array_ptr_index_base(self: @&EmitterState, e: *Expr) -> *LocalVar
+    # The array_ptr_named local that `e` names, or None.
+    pub fn array_ptr_index_base(self: @&EmitterState, e: *Expr) -> Option<*LocalVar>
         if e == null or e.kind != ExprKind.Ident
-            return null
-        return self.array_ptr_named(e.ident)
+            return None
+        self.array_ptr_named(e.ident)
 
     pub fn deref_operand_is_ptr(self: @&EmitterState, e: *Expr) -> bool
         if e == null or e.kind != ExprKind.Ident
             return false
-        let loc: *LocalVar = self.find_local_struct_name(e.ident)
-        if loc != null and lv_var_type(loc) == TypeKind.MutRef
-            return true
-        # and so does a `var g: @&S` global; `*g` inttoptr'd the ptr.
-        if loc == null
-            let glob: *GlobalVarDef = self.find_global(e.ident)
-            if glob != null and glob.var_type == TypeKind.MutRef
-                return true
+        match self.find_local_struct_name(e.ident)
+            Some(loc) =>
+                if lv_var_type(loc) == TypeKind.MutRef
+                    return true
+            None =>
+                # and so does a `var g: @&S` global; `*g` inttoptr'd the ptr.
+                match self.find_global(e.ident)
+                    Some(glob) =>
+                        if glob.var_type == TypeKind.MutRef
+                            return true
+                    None => pass
         # `a:& [N]T` reads as the borrow's `ptr` (emit_expr_ident).
-        if self.lent_array_ident(e) != null
+        if self.lent_array_ident(e).is_some()
             return true
         return false
 
@@ -1862,22 +1867,25 @@ impl EmitterState
     pub fn set_local_fn_sig(self: @&EmitterState, name_sv: StrView, sig: *FnDef)
         if sig == null
             return
-        let loc: *LocalVar = self.find_local_struct_name(name_sv)
-        if loc != null
-            lv_set_fn_sig(loc, sig)
+        match self.find_local_struct_name(name_sv)
+            Some(loc) =>
+                lv_set_fn_sig(loc, sig)
+            None => pass
 
     # attach a `**T` local's innermost pointee to the just-registered local.
     pub fn set_local_inner_ref(self: @&EmitterState, name_sv: StrView, inner_ref: InnerRef)
-        let loc: *LocalVar = self.find_local_struct_name(name_sv)
-        if loc != null
-            lv_set_inner_ref(loc, inner_ref)
+        match self.find_local_struct_name(name_sv)
+            Some(loc) =>
+                lv_set_inner_ref(loc, inner_ref)
+            None => pass
 
     pub fn set_local_inner_pointee(self: @&EmitterState, name_sv: StrView, inner: i32)
         if inner == (TypeKind.Void as i32)
             return
-        let loc: *LocalVar = self.find_local_struct_name(name_sv)
-        if loc != null
-            lv_set_inner_pointee_type(loc, inner)
+        match self.find_local_struct_name(name_sv)
+            Some(loc) =>
+                lv_set_inner_pointee_type(loc, inner)
+            None => pass
 
     # record N and T on the just-registered `*[N]T` local `name`
     # (from Param / Stmt pointee_array_*).  A no-op when size is 0 (not `*[N]T`).
@@ -1886,10 +1894,12 @@ impl EmitterState
     pub fn set_local_pointee_array(self: @&EmitterState, name_sv: StrView, size: i32, elem: TypeKind)
         if size <= 0
             return
-        let loc: *LocalVar = self.find_local_struct_name(name_sv)
-        if loc != null and (lv_pointee_type(loc) == TypeKind.Array or lv_var_type(loc) == TypeKind.PtrPtr or ref_to_ptr(loc))
-            lv_set_pointee_array_size(loc, size)
-            lv_set_pointee_array_elem_type(loc, elem)
+        match self.find_local_struct_name(name_sv)
+            Some(loc) =>
+                if lv_pointee_type(loc) == TypeKind.Array or lv_var_type(loc) == TypeKind.PtrPtr or ref_to_ptr(loc)
+                    lv_set_pointee_array_size(loc, size)
+                    lv_set_pointee_array_elem_type(loc, elem)
+            None => pass
 
 # True for a `**S`, `@*S` or `@&*S` local: `*q` is a `*S`.
 pub fn ptr_to_struct_ptr(loc: *LocalVar) -> bool
@@ -1954,7 +1964,7 @@ impl EmitterState
     fn array_view_elem_ok(self: @&EmitterState, elem: TypeKind, type_name_sv: StrView) -> bool
         match elem
             TypeKind.Struct =>
-                if type_name_sv.len <= 0 or self.find_struct(type_name_sv) == null
+                if type_name_sv.len <= 0 or self.find_struct(type_name_sv).is_none()
                     return false
             TypeKind.Ptr =>
                 # `*[N]*U`: set_local_pointee_elem makes the view a `**U`.
@@ -1965,45 +1975,46 @@ impl EmitterState
         true
 
     # the shape of the `*[N][M]..T` an element `a[k]` of a
-    # `var a: [K]*[N][M]..T` local is; null for anything else.
-    pub fn elem_plane_ptr_shape(self: @&EmitterState, e: *Expr) -> *ArrayShape
+    # `var a: [K]*[N][M]..T` local is; None for anything else.
+    pub fn elem_plane_ptr_shape(self: @&EmitterState, e: *Expr) -> Option<*ArrayShape>
         if e.kind != ExprKind.Index or e.left == null or e.left.kind != ExprKind.Ident
-            return null
+            return None
         if e.right == null or e.right.kind == ExprKind.Range
-            return null
-        let loc: *LocalVar = self.find_local_struct_name(e.left.ident)
-        if loc == null or lv_var_type(loc) != TypeKind.Array or lv_array_rec(loc) == null
-            return null
-        lv_array_rec(loc).ptr_plane
+            return None
+        let loc: *LocalVar = self.find_local_struct_name(e.left.ident)?
+        if lv_var_type(loc) != TypeKind.Array
+            return None
+        let rec: *ArrayElem = lv_array_rec(loc)?
+        nonnull(rec.ptr_plane)
 
     # the view of `d`, a `*r` with `r` a `**[N]T` local or param, so
     # `(*r)[i]` is element i of the array behind `*r`, at stride T, as `p[i]` is on
     # the `*[N]T` that `let p = *r` copies.  It took the byte path: a scalar
     # `(*r)[i]` read and stored the wrong bytes, SILENT, and `(*r)[i].f` was
-    # "unhandled EXPR_MEMBER".  null when `loc` isn't one.
+    # "unhandled EXPR_MEMBER".  None when `loc` isn't one.
     #
     # and `r: @*[N]T` or `@&*[N]T`, which read the wrong bytes the same way.
-    pub fn deref_array_view(self: @&EmitterState, d: *Expr, loc: *LocalVar) -> *LocalVar
+    pub fn deref_array_view(self: @&EmitterState, d: *Expr, loc: *LocalVar) -> Option<*LocalVar>
         if lv_pointee_array_size(loc) <= 0
-            return null
+            return None
         if not ref_to_ptr(loc) and (lv_var_type(loc) != TypeKind.PtrPtr or lv_inner_pointee_type(loc) != (TypeKind.Array as i32))
-            return null
+            return None
         let en: StrView = array_ptr_elem_name(loc)
         self.unscoped_array_view(d, lv_pointee_array_elem_type(loc), en, lv_pointee_array_elem_pointee(loc))
 
     # a view of the `*[N]T` that `root` evaluates to, in no scope: an
-    # emitting site binds it with through_spill.  null if T gets no view.
-    pub fn unscoped_array_view(self: @&EmitterState, root: *Expr, elem: TypeKind, name_sv: StrView, elem_pointee: TypeKind) -> *LocalVar
+    # emitting site binds it with through_spill.  None if T gets no view.
+    pub fn unscoped_array_view(self: @&EmitterState, root: *Expr, elem: TypeKind, name_sv: StrView, elem_pointee: TypeKind) -> Option<*LocalVar>
         if not self.array_view_elem_ok(elem, name_sv)
-            return null
+            return None
         let v: *LocalVar = emit_new<LocalVar>(self.ir.arena)
         lv_loc_init(v, strview_empty(), TypeKind.Ptr, name_sv, elem, 0, TypeKind.Void)
         lv_mark_array_view(v)
         lv_set_array_view(v, root)
         view_holds_pointers(v, elem_pointee)
         if view_lacks_pointee(v)
-            return null
-        v
+            return None
+        Some(v)
 
     pub fn add_local_full(self: @&EmitterState, name_sv: StrView, reg: i32, var_type: TypeKind, type_name_sv: StrView, pointee: TypeKind, arr_size: i32, arr_elem: TypeKind)
         var fslot: FrameSlot   # frame_limit names reg's slot
@@ -2032,45 +2043,45 @@ impl EmitterState
     # present, so duplicate-by-name nodes (from import-merged modules) resolve
     # to the head of the linked list — same as the pre-task-193 linear scan.
 
-    # Find a global variable by name - returns the GlobalVarDef or null.
+    # The global variable called `name_sv`, or None.
     # We never insert a null pointer into global_map, so hashmap_i64_get returning
     # 0 unambiguously means "miss" — skip the redundant contains-check that
     # would double-probe + double-hash on every lookup.
-    pub fn find_global(self: @&EmitterState, name_sv: StrView) -> *GlobalVarDef
+    pub fn find_global(self: @&EmitterState, name_sv: StrView) -> Option<*GlobalVarDef>
         let key: i64 = fnv1a_str(name_sv.as_bytes()) as i64
         let g: *GlobalVarDef = self.sym.global_map.get(key).unwrap_or(0) as *GlobalVarDef
         if g == null
-            return null
+            return None
         if g.name.eq(name_sv)
-            return g
+            return Some(g)
         # the map is keyed by the 64-bit hash alone, so a hit with
         # another name is a collision, not a miss.  Scan the list (first
         # occurrence wins, as in build_symbol_maps).
         var cur: *GlobalVarDef = self.sym.module.globals
         while cur != null
             if cur.name.eq(name_sv)
-                return cur
+                return Some(cur)
             cur = cur.next
-        return null
+        None
 
-    # Find a function definition by name - returns the FnDef or null.
+    # The function definition called `name_sv`, or None.
     # Same null-as-miss optimization as find_global.
-    pub fn find_fn(self: @&EmitterState, name_sv: StrView) -> *FnDef
+    pub fn find_fn(self: @&EmitterState, name_sv: StrView) -> Option<*FnDef>
         let key: i64 = fnv1a_str(name_sv.as_bytes()) as i64
         let fn_def: *FnDef = self.sym.fn_map.get(key).unwrap_or(0) as *FnDef
         if fn_def == null
-            return null
+            return None
         if fn_def.name.eq(name_sv)
-            return fn_def
+            return Some(fn_def)
         # the map is keyed by the 64-bit hash alone, so a hit with
         # another name is a collision, not a miss.  Scan the list (first
         # occurrence wins, as in build_symbol_maps).
         var cur: *FnDef = self.sym.module.functions
         while cur != null
             if cur.name.eq(name_sv)
-                return cur
+                return Some(cur)
             cur = cur.next
-        return null
+        None
 
 # The file a fn's lines belong to: a specialised generic may come from an import.
 # The body moved to diag; kept here for the emitter modules that
@@ -2153,9 +2164,10 @@ impl EmitterState
     # The declaration key of the type named `name`: its token hash (sv_type_key,
     # StructDef.decl_key), or 0 when `name` is no declared type (a builtin).
     fn type_decl_key(self: @&EmitterState, name_sv: StrView) -> u64
-        let st: *StructDef = self.find_struct(name_sv)
-        if st != null
-            return st.decl_key
+        match self.find_struct(name_sv)
+            Some(st) =>
+                return st.decl_key
+            None => pass
         var e: *EnumDef = self.sym.module.enums
         while e != null
             if e.name.eq(name_sv)
@@ -2163,18 +2175,14 @@ impl EmitterState
             e = e.next
         0
 
-    # The IR symbol of `type_name`'s method `method_name`, which `method`
-    # declares.  A non-generic method's symbol carries its type declaration's
-    # hash, so two unrelated types of one name may both define a method of one
-    # name -- ssh.wire.Writer and ritzlib.fmt.Writer both have `len` -- and stay
-    # two symbols in one link.  The hash is of the declaration's tokens, not its
-    # file: a declaration-only `= extern` header reproduces the declaration, so
-    # it names the defining module's symbol without knowing where it lives.
-    # A generic instance's name already carries its type arguments and its
-    # symbol is the one its own object defines, as ritz0's method mangles it.
-    # Freshly allocated.
-    pub fn method_symbol(self: @&EmitterState, type_name: StrView,
-                         method_name: StrView, method: *FnDef) -> StrView
+    # The IR symbol of `type_name`'s method `method_name`.  A non-generic method's symbol carries its
+    # type declaration's hash, so two unrelated types of one name may both define a method of one name
+    # -- ssh.wire.Writer and ritzlib.fmt.Writer both have `len` -- and stay two symbols in one link.  The
+    # hash is of the declaration's tokens, not its file: a declaration-only `= extern` header reproduces
+    # the declaration, so it names the defining module's symbol without knowing where it lives. A
+    # generic instance's name already carries its type arguments and its symbol is the one its own
+    # object defines, as ritz0's method mangles it. Freshly allocated.
+    pub fn method_symbol(self: @&EmitterState, type_name: StrView, method_name: StrView) -> StrView
         var out: String = string_new()
         out.push_str(type_name)
         out.push('_')   # '_'
@@ -2231,12 +2239,14 @@ impl EmitterState
     # module-level var it names (global_symbol), else of the const it names
     # (const_symbol), else `name` itself.
     pub fn global_ref(self: @&EmitterState, name: StrView) -> StrView
-        let g: *GlobalVarDef = self.find_global(name)
-        if g != null
-            return self.global_symbol(g)
-        let c: *ConstEntry = self.find_const_entry(name)
-        if c != null
-            return self.const_symbol(c)
+        match self.find_global(name)
+            Some(g) =>
+                return self.global_symbol(g)
+            None => pass
+        match self.find_const_entry(name)
+            Some(c) =>
+                return self.const_symbol(c)
+            None => pass
         name
 
     # is `e`'s value used by a statement being emitted?
@@ -2362,10 +2372,16 @@ impl EmitterState
     pub fn note_method_callee(self: @&EmitterState, e: *Expr, fd: *FnDef)
         self.note_callee(e, fd, e.ident)
 
-    # struct_map_find moved to ast_query; re-exported through
-    # `pub import ast_query` above.
-    pub fn find_struct(self: @&EmitterState, name_sv: StrView) -> *StructDef
+    # The struct called `name_sv` in this module's map, or None.
+    pub fn find_struct(self: @&EmitterState, name_sv: StrView) -> Option<*StructDef>
         struct_map_find(@self.sym.struct_map, self.sym.module, name_sv)
+
+# Field `idx` of `st`, an index already known to name one (find_field_index's,
+# or one a caller checked).
+pub fn indexed_field(st: *StructDef, idx: i32) -> *StructField
+    match get_field_type(st, idx)
+        Some(field) => field
+        None => unreachable("a field index past the struct's fields")
 
 # Result struct for emit_member_ptr - returns pointer register and field info
 struct MemberPtrResult
@@ -2438,9 +2454,8 @@ impl EmitterState
 
     # Add extern for method call: TypeName_methodName
     # (add_extern keeps its own copy of the name)
-    pub fn add_method_extern(self: @&EmitterState, type_name_sv: StrView,
-                             method_name_sv: StrView, method: *FnDef)
-        let name: StrView = self.method_symbol(type_name_sv, method_name_sv, method)
+    pub fn add_method_extern(self: @&EmitterState, type_name_sv: StrView, method_name_sv: StrView)
+        let name: StrView = self.method_symbol(type_name_sv, method_name_sv)
         self.add_extern(name)
 
     # =============================================================================
@@ -2482,13 +2497,14 @@ impl EmitterState
 
     pub fn find_const(self: @&EmitterState, name_sv: StrView) -> i64
         # First check module constants via HashMap
-        let ce: *ConstEntry = self.find_const_entry(name_sv)
-        if ce != null
-            return ce.value
+        match self.find_const_entry(name_sv)
+            Some(ce) =>
+                return ce.value
+            None => pass
         # Then check builtin constants
         find_builtin_const(name_sv).unwrap_or(0)
 
-    # Look up a ConstEntry by name (returns null if not found).  Distinct from
+    # Look up a ConstEntry by name (None when there is none).  Distinct from
     # find_const above which only returns the scalar value — this caller-side
     # helper is needed when const-array iter wants the array_size /
     # array_elem_type metadata to drive iteration codegen.
@@ -2496,14 +2512,14 @@ impl EmitterState
     # One name may have several consts, one private const per file
     # (LANGUAGE_SPEC §15.2).  A fn's body reads its own file's, then a `pub`
     # one, then the first of the name.
-    pub fn find_const_entry(self: @&EmitterState, name_sv: StrView) -> *ConstEntry
+    pub fn find_const_entry(self: @&EmitterState, name_sv: StrView) -> Option<*ConstEntry>
         let f: *FnDef = self.emitter_current_fn()
         let file: StrView = if f != null then fn_source_file(self.sym.mono.pctx, f) else strview_empty()
         const_seen_from(self.sym.module.constants, name_sv, file)
 
     pub fn is_const(self: @&EmitterState, name_sv: StrView) -> bool
         # Check module constants first via HashMap
-        if self.find_const_entry(name_sv) != null
+        if self.find_const_entry(name_sv).is_some()
             return true
         # Check builtin constants
         is_builtin_const(name_sv)
@@ -2628,7 +2644,7 @@ impl EmitterState
     pub fn ptr_field_struct_elem(self: @&EmitterState, f: *StructField) -> bool
         if f == null or f.field_type != TypeKind.Ptr or ptr_field_elem_kind(f) != TypeKind.Struct
             return false
-        self.find_struct(f.field_type_name) != null
+        self.find_struct(f.field_type_name).is_some()
 
     # address of element `idx` (an i64 register) through the
     # pointer held in a struct field. `field_slot` points AT the field; the
@@ -2675,9 +2691,10 @@ impl EmitterState
     # allow_enum, a non-generic user enum: a type a tagged-enum payload is
     # stored as by value (a user-enum payload is built as its aggregate).
     pub fn is_concrete_payload_type(self: @&EmitterState, name_sv: StrView, allow_enum: bool) -> bool
-        let st: *StructDef = self.find_struct(name_sv)
-        if st != null
-            return st.type_params == null
+        match self.find_struct(name_sv)
+            Some(st) =>
+                return st.type_params == null
+            None => pass
         if allow_enum and user_enum_index(self.sym.mono.pctx, name_sv).is_some()
             return true
         false
@@ -2690,7 +2707,7 @@ impl EmitterState
         if sfx.len <= 0
             return strview_empty()
         if dollar == 6 and name_sv.get(0) == 'O'   # "Option": the whole suffix
-            if not allow_enum and self.find_struct(sfx) == null
+            if not allow_enum and self.find_struct(sfx).is_none()
                 return strview_empty()
             if allow_enum and not self.is_concrete_payload_type(sfx, true)
                 return strview_empty()
@@ -2823,16 +2840,17 @@ impl EmitterState
         if is_tagged_enum_type(name_sv)
             let te: EnumLayout = self.tagged_enum_layout(name_sv)
             return TypeLayout { size: te.size(), align: 1 }   # all-i8 struct
-        let st: *StructDef = self.find_struct(name_sv)
-        if st == null
-            match user_enum_index(self.sym.mono.pctx, name_sv)
-                Some(uei) =>
-                    let enum_align: i64 = user_enum_align(self.sym.mono.pctx, uei)   # 1 unless a repr enum
-                    return TypeLayout { size: self.user_enum_size(uei), align: enum_align }
-                None => pass
-            if is_enum_type(self.sym.mono.pctx, name_sv)
-                return TypeLayout { size: 1, align: 1 }   # generic user enum: unmeasured, tag only
-            return unmeasured
+        let st: *StructDef = match self.find_struct(name_sv)
+            Some(found) => found
+            None =>
+                match user_enum_index(self.sym.mono.pctx, name_sv)
+                    Some(uei) =>
+                        let enum_align: i64 = user_enum_align(self.sym.mono.pctx, uei)   # 1 unless a repr enum
+                        return TypeLayout { size: self.user_enum_size(uei), align: enum_align }
+                    None => pass
+                if is_enum_type(self.sym.mono.pctx, name_sv)
+                    return TypeLayout { size: 1, align: 1 }   # generic user enum: unmeasured, tag only
+                return unmeasured
         if st.type_params != null
             return unmeasured
         self.struct_layout(name_sv)
@@ -2982,7 +3000,7 @@ impl EmitterState
     pub fn user_enum_layout(self: @&EmitterState, ei: i32) -> EnumLayout
         var max_size: i64 = 0
         var max_align: i64 = 1
-        var v: *EnumVariant = enum_first_variant(self.sym.mono.pctx, ei)
+        var v: *EnumVariant = enum_first_variant(self.sym.mono.pctx, ei).unwrap_or(null)
         while v != null
             let vl: TypeLayout = self.variant_payload_layout(v.fields)
             if vl.size > max_size
@@ -3025,8 +3043,10 @@ pub fn user_enum_align(ctx: @&ParseCtx, ei: i32) -> i64
 
 # Field count of variant `vi` of user enum `ei` (0 for a unit variant).
 pub fn enum_variant_field_count(ctx: @&ParseCtx, ei: i32, vi: i32) -> i32
+    var f: *StructField = match enum_variant_fields(ctx, ei, vi)
+        Some(head) => head
+        None => return 0
     var n: i32 = 0
-    var f: *StructField = enum_variant_fields(ctx, ei, vi)
     while f != null
         n += 1
         f = f.next
@@ -3045,7 +3065,7 @@ impl EmitterState
         let vi: i32 = sel % VARIANT_FIELD_STRIDE
         if vi >= enum_variant_count(self.sym.mono.pctx, ei)
             return 0
-        self.variant_field_offset(enum_variant_fields(self.sym.mono.pctx, ei, vi), sel / VARIANT_FIELD_STRIDE)
+        self.variant_field_offset(enum_variant_fields(self.sym.mono.pctx, ei, vi).unwrap_or(null), sel / VARIANT_FIELD_STRIDE)
 
     # a pointer to the payload field `sel` names in the enum at
     # `slot_reg`: field 2 (the `[N x i8]` buffer), then the field's
@@ -3070,9 +3090,9 @@ impl EmitterState
     # tuple variant; for Result/Option it is 0 for Ok / Some, 1 for Err.
     pub fn tagged_enum_scalar_bits(self: @&EmitterState, name: StrView, variant: i32) -> IntShape
         if not is_tagged_enum_type(name)
-            let uf: *StructField = user_enum_tuple_field(self.sym.mono.pctx, name, variant)
-            if uf == null
-                return IntShape { bits: 64, unsigned: false }
+            let uf: *StructField = match user_enum_tuple_field(self.sym.mono.pctx, name, variant)
+                Some(f) => f
+                None => return IntShape { bits: 64, unsigned: false }
             return type_code_scalar_bits(uf.field_type)
         type_code_scalar_bits(ty_from_name(self.tagged_enum_arg(name, variant)))
 
@@ -3097,8 +3117,10 @@ impl EmitterState
 pub fn tagged_enum_int_type_in(ctx: @&ParseCtx, structs: *HashMapI64, m: *Module, name_sv: StrView, variant: i32) -> TypeKind
     var t: TypeKind = TypeKind.Void
     if not is_tagged_enum_type(name_sv)
-        let uf: *StructField = user_enum_tuple_field(ctx, name_sv, variant)
-        if uf == null or uf.array_size != 0
+        let uf: *StructField = match user_enum_tuple_field(ctx, name_sv, variant)
+            Some(f) => f
+            None => return TypeKind.Void
+        if uf.array_size != 0
             return TypeKind.Void
         t = uf.field_type
     else
@@ -3133,9 +3155,9 @@ impl EmitterState
     # loaded as float / double, as ritz0 does, never through the i64 path.
     pub fn tagged_enum_float_type(self: @&EmitterState, name_sv: StrView, variant: i32) -> TypeKind
         if not is_tagged_enum_type(name_sv)
-            let uf: *StructField = user_enum_tuple_field(self.sym.mono.pctx, name_sv, variant)
-            if uf == null
-                return TypeKind.Void
+            let uf: *StructField = match user_enum_tuple_field(self.sym.mono.pctx, name_sv, variant)
+                Some(f) => f
+                None => return TypeKind.Void
             if uf.field_type == TypeKind.F32 or uf.field_type == TypeKind.F64
                 return uf.field_type
             return TypeKind.Void
@@ -3189,8 +3211,9 @@ impl EmitterState
     pub fn tagged_payload_is_ptr(self: @&EmitterState, name: StrView, variant: i32) -> bool
         if is_tagged_enum_type(name)
             return mangled_ref_prefix(self.tagged_enum_arg(name, variant)) > 0
-        let uf: *StructField = user_enum_tuple_field(self.sym.mono.pctx, name, variant)
-        uf != null and ty_is_value_ptr(uf.field_type)
+        match user_enum_tuple_field(self.sym.mono.pctx, name, variant)
+            Some(uf) => ty_is_value_ptr(uf.field_type)
+            None => false
 
     # `<dst> = load i<bits>, ptr <pay_ptr>` widened to i64 for a scalar payload
     # of `variant`; returns the i64 register.  See tagged_enum_scalar_bits.
@@ -3440,7 +3463,7 @@ impl EmitterState
             return None
         if self.find_local(q.ident).is_some()
             return None
-        if self.find_global(q.ident) != null
+        if self.find_global(q.ident).is_some()
             return None
         let ei: i32 = enum_find(self.sym.mono.pctx, q.ident)?
         let vi: i32 = enum_variant_index(self.sym.mono.pctx, q.ident, e.ident)?
@@ -3481,11 +3504,11 @@ impl EmitterState
     # struct, enum, built-in type or impl'd type) and `n` names a const, global
     # or fn.  `E.V` and a value's `.field` are not.  ritz0: _is_module_item.
     pub fn is_module_item(self: @&EmitterState, q: StrView, n: StrView) -> bool
-        if self.find_local(q).is_some() or self.find_global(q) != null
+        if self.find_local(q).is_some() or self.find_global(q).is_some()
             return false
-        if self.is_const(q) or self.find_fn(q) != null
+        if self.is_const(q) or self.find_fn(q).is_some()
             return false
-        if is_enum_type(self.sym.mono.pctx, q) or self.find_struct(q) != null
+        if is_enum_type(self.sym.mono.pctx, q) or self.find_struct(q).is_some()
             return false
         if q.eq("Span") or q.eq("StrView")
             return false
@@ -3496,7 +3519,7 @@ impl EmitterState
             if ib.type_name.eq(q)
                 return false
             ib = ib.next
-        if self.is_const(n) or self.find_global(n) != null or self.find_fn(n) != null
+        if self.is_const(n) or self.find_global(n).is_some() or self.find_fn(n).is_some()
             return true
         false
 
@@ -3552,21 +3575,20 @@ impl EmitterState
     # another layout, whose `Span$u8` a literal is not (ritz0: the program's Span
     # shadows the builtin; a literal is a StrView there).
     pub fn strlit_struct(self: @&EmitterState) -> StrView
-        let own: *StructDef = self.find_struct("Span$u8")
-        if own != null and not view_layout_ok(own)
-            return "StrView"
+        match self.find_struct("Span$u8")
+            Some(own) =>
+                if not view_layout_ok(own)
+                    return "StrView"
+            None => pass
         "Span$u8"
 
-    # The field of `st` the member `e` names; null when `st` is null or has no such
+    # The field of `st` the member `e` names; None when `st` is null or has no such
     # field.  A field reached through `Deref` was rewritten to `(*S_deref(@s)).f`
     # before this is asked (deref_field.ritz).
-    pub fn member_field_of(self: @&EmitterState, st: *StructDef, e: *Expr) -> *StructField
+    pub fn member_field_of(self: @&EmitterState, st: *StructDef, e: *Expr) -> Option<*StructField>
         if st == null
-            return null
-        let fidx: i32 = match find_field_index(st, e.ident)
-            Some(v) => v
-            None => return null
-        return get_field_type(st, fidx)
+            return None
+        field_named(st, e.ident)
 
 # An index chain's base and how many indices it applies to it.
 pub struct NdChain
@@ -3580,7 +3602,7 @@ impl EmitterState
     pub fn nd_chain_base(self: @&EmitterState, e: *Expr) -> NdChain
         var depth: i32 = 0
         var base: *Expr = e
-        while base.kind == ExprKind.Index and self.elem_plane_ptr_shape(base) == null
+        while base.kind == ExprKind.Index and self.elem_plane_ptr_shape(base).is_none()
             depth = depth + 1
             base = base.left
         NdChain { base: base, depth: depth }
@@ -3591,32 +3613,33 @@ impl EmitterState
 pub fn local_holds_plane_ptr(lv: *LocalVar) -> bool
     # A `let q = @x[i]` plane is an `@[M*N]T` with a shape: its
     # pointee is the array, not a pointer.
-    if lv_pointee_array_shape(lv) == null or lv_pointee_type(lv) != TypeKind.Ptr
+    if lv_pointee_array_shape(lv).is_none() or lv_pointee_type(lv) != TypeKind.Ptr
         return false
     if lv_var_type(lv) == TypeKind.PtrPtr or lv_var_type(lv) == TypeKind.Ref or lv_var_type(lv) == TypeKind.MutRef
         return true
     false
 
 impl EmitterState
-    # The ArrayShape of the local / global N-D array named `name`, or null.
-    pub fn nd_array_name_shape(self: @&EmitterState, name_sv: StrView) -> *ArrayShape
+    # The ArrayShape of the local / global N-D array named `name`, or None.
+    pub fn nd_array_name_shape(self: @&EmitterState, name_sv: StrView) -> Option<*ArrayShape>
         if name_sv.len <= 0
-            return null
-        let lv: *LocalVar = self.find_local_struct_name(name_sv)
-        if lv != null
-            if lv_var_type(lv) == TypeKind.Array
-                return lv_array_shape(lv)
-            return null
-        let glob: *GlobalVarDef = self.find_global(name_sv)
-        if glob != null and glob.var_type == TypeKind.Array
-            return glob.array_shape
-        return null
+            return None
+        match self.find_local_struct_name(name_sv)
+            Some(lv) =>
+                if lv_var_type(lv) == TypeKind.Array
+                    return lv_array_shape(lv)
+                return None
+            None => pass
+        let glob: *GlobalVarDef = self.find_global(name_sv)?
+        if glob.var_type != TypeKind.Array
+            return None
+        nonnull(glob.array_shape)
 
-    # The same for an ExprKind.Ident `e` (null for any other expression).
-    pub fn nd_array_ident_shape(self: @&EmitterState, e: *Expr) -> *ArrayShape
+    # The same for an ExprKind.Ident `e` (None for any other expression).
+    pub fn nd_array_ident_shape(self: @&EmitterState, e: *Expr) -> Option<*ArrayShape>
         if e == null or e.kind != ExprKind.Ident
-            return null
-        return self.nd_array_name_shape(e.ident)
+            return None
+        self.nd_array_name_shape(e.ident)
 
 # True when `name` is a user enum held as its own `%E` aggregate
 # (`{ i8 }` for a fieldless one), the type unit_enum_expr_name answers;
@@ -3637,7 +3660,7 @@ impl EmitterState
     pub fn is_elem_aggregate_name(self: @&EmitterState, name_sv: StrView) -> bool
         if name_sv.ptr == null or name_sv.len <= 0
             return false
-        if self.find_struct(name_sv) != null
+        if self.find_struct(name_sv).is_some()
             return true
         is_user_enum_name(self.sym.mono.pctx, name_sv)
 
@@ -3717,15 +3740,16 @@ impl EmitterState
         if is_tagged_enum_type(name_sv)
             let te: EnumLayout = self.tagged_enum_layout(name_sv)
             return TypeLayout { size: te.size(), align: 1 }   # ritz0's layout
-        let st: *StructDef = self.find_struct(name_sv)
-        if st == null
-            # a user enum, `{ i8 }` or `{ i8, [P x i8], [N x i8] }`.
-            match user_enum_index(self.sym.mono.pctx, name_sv)
-                Some(uei) =>
-                    let enum_align: i64 = user_enum_align(self.sym.mono.pctx, uei)
-                    return TypeLayout { size: self.user_enum_size(uei), align: enum_align }
-                None => pass
-            return TypeLayout { size: 8, align: 8 }
+        let st: *StructDef = match self.find_struct(name_sv)
+            Some(found) => found
+            None =>
+                # a user enum, `{ i8 }` or `{ i8, [P x i8], [N x i8] }`.
+                match user_enum_index(self.sym.mono.pctx, name_sv)
+                    Some(uei) =>
+                        let enum_align: i64 = user_enum_align(self.sym.mono.pctx, uei)
+                        return TypeLayout { size: self.user_enum_size(uei), align: enum_align }
+                    None => pass
+                return TypeLayout { size: 8, align: 8 }
         # `[[packed]]`: the layout of the `<{ ... }>` type emit_one_struct_type writes.
         let packed: bool = struct_is_packed(self.sym.mono.pctx, st)
         var offset: i64 = 0
@@ -3814,7 +3838,7 @@ impl EmitterState
         if pointee == TypeKind.Struct
             # get_struct_size_by_name answers 8 for a name it cannot resolve;
             # that is exactly the guess this function exists to refuse.
-            if name_sv.len > 0 and self.find_struct(name_sv) != null
+            if name_sv.len > 0 and self.find_struct(name_sv).is_some()
                 return self.get_struct_size_by_name(name_sv)
             # an Option / Result instance (`Vec$Option$i64.data + i`)
             # is no struct find_struct knows, but tagged_enum_layout sizes it, the
@@ -3843,28 +3867,23 @@ impl EmitterState
         self.emit_ir_error_end(name_sv)
         return 1
 
-    # The StructField a member expression `recv.field` names, following nested
-    # receivers (`a.b.c.field`, any depth) and struct-pointer receivers.  null if
-    # unresolved.  The single resolver for member-chain field types;
-    # it replaces per-path hardcoding of one or two levels (pointee-width, stride
-    # and struct-deref), which silently guessed (load i64 / raw byte add) past that.
-    # the ConstEntry of `id`, an identifier naming a struct const
+    # The ConstEntry of `id`, an identifier naming a struct const
     # lowered to a `%S` global, `const K: StrView = "..."` (the gate
-    # emit_expr_ident loads it whole under); null for anything else.
-    pub fn struct_const_global(self: @&EmitterState, id: *Expr) -> *ConstEntry
+    # emit_expr_ident loads it whole under); None for anything else.
+    pub fn struct_const_global(self: @&EmitterState, id: *Expr) -> Option<*ConstEntry>
         if id == null or id.kind != ExprKind.Ident
-            return null
+            return None
         if not self.is_const(id.ident)
-            return null
-        let ce: *ConstEntry = self.find_const_entry(id.ident)
-        if ce == null or ce.const_type != TypeKind.Struct or ce.type_name.len <= 0
-            return null
+            return None
+        let ce: *ConstEntry = self.find_const_entry(id.ident)?
+        if ce.const_type != TypeKind.Struct or ce.type_name.len <= 0
+            return None
         if ce.value_expr == null
-            return null
+            return None
         # LARB R60: a struct-literal or const-of-const initialiser is lowered to
         # the same read-only `%S` global as the older `"..."` StrView const, so
         # `C.f` GEPs into it and `@C` is `@S` (R48).
-        ce
+        Some(ce)
 
 # A pointer's pointee or an array's element: its kind, and the name of a
 # struct (or enum) one; empty for any other.
@@ -3929,11 +3948,13 @@ impl EmitterState
         if t == TypeKind.F32 or t == TypeKind.F64
             return t
         if x.kind == ExprKind.Ident
-            let lv: *LocalVar = self.find_local_struct_name(x.ident)
-            if lv != null and is_float_type(t, lv_name(lv))
-                if lv_name(lv).eq("f32")
-                    return TypeKind.F32
-                return TypeKind.F64
+            match self.find_local_struct_name(x.ident)
+                Some(lv) =>
+                    if is_float_type(t, lv_name(lv))
+                        if lv_name(lv).eq("f32")
+                            return TypeKind.F32
+                        return TypeKind.F64
+                None => pass
         return TypeKind.Void
 
     # TypeKind.F32 / TypeKind.F64 when `e` is a float-method call
@@ -3992,22 +4013,22 @@ impl EmitterState
     # operands are truncated, as a call argument would be.
 
     # the local `e` names when its slot holds a `:&` borrow's pointer,
-    # so that `@e` is that pointer (LocalVar.holds_lent_ptr); null otherwise.
-    pub fn lent_ptr_local(self: @&EmitterState, e: *Expr) -> *LocalVar
+    # so that `@e` is that pointer (LocalVar.holds_lent_ptr); None otherwise.
+    pub fn lent_ptr_local(self: @&EmitterState, e: *Expr) -> Option<*LocalVar>
         if e == null or e.kind != ExprKind.Ident
-            return null
-        let loc: *LocalVar = self.find_local_struct_name(e.ident)
-        if loc == null or not lv_holds_lent_ptr(loc)
-            return null
-        return loc
+            return None
+        let loc: *LocalVar = self.find_local_struct_name(e.ident)?
+        if not lv_holds_lent_ptr(loc)
+            return None
+        Some(loc)
 
     # lent_ptr_local, when `@e` points at a struct, which the local's type_name then
     # names.  `c:& **C` and `c:& [2]C` name `C` too, and `@c` isn't a `*C` there.
-    pub fn lent_struct_local(self: @&EmitterState, e: *Expr) -> *LocalVar
-        let loc: *LocalVar = self.lent_ptr_local(e)
-        if loc == null or lv_pointee_type(loc) != TypeKind.Struct
-            return null
-        return loc
+    pub fn lent_struct_local(self: @&EmitterState, e: *Expr) -> Option<*LocalVar>
+        let loc: *LocalVar = self.lent_ptr_local(e)?
+        if lv_pointee_type(loc) != TypeKind.Struct
+            return None
+        Some(loc)
 
     # `<file>:<line>:<col>: error: <builtin name> <msg>`.
     pub fn mem_builtin_error(self: @&EmitterState, e: *Expr, msg: StrView)
@@ -4031,14 +4052,6 @@ pub fn mem_int_type_bits(t: TypeKind) -> i32
     0
 
 impl EmitterState
-    # Get the struct type name for a dereference expression that returns TypeKind.Struct
-    # Returns the field info if found, null otherwise
-    # NOTE: Disabled due to parser bug where primitive pointer types have stale type_name values
-    fn get_deref_struct_type(self: @&EmitterState, e: *Expr) -> *StructField
-        # For now, always return null until parser properly tracks pointee types
-        # TODO: Enable this once parser is fixed
-        null
-
     # =============================================================================
     # Field type emission (used by emit_expr member access and module-level struct emission)
     # =============================================================================

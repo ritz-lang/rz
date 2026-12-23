@@ -74,26 +74,29 @@ pub struct LetPlace
 pub fn let_place_new(name: StrView, kind: TypeKind, type_name: StrView) -> LetPlace
     LetPlace { name: name, kind: kind, type_name: type_name, elem: TypeKind.Void, elem_name: strview_empty(), is_const: false, pointee: TypeKind.Void, inner: (TypeKind.Void as i32), tuple: 0, shape: null, depth: 0, arm: false }
 
-fn let_find_struct(env: *LetEnv, name_sv: StrView) -> *StructDef
+# The struct named `name_sv`, as the emitter or Sema finds it; None when there is none.
+fn let_find_struct(env: *LetEnv, name_sv: StrView) -> Option<*StructDef>
     if env.s != null
         return env.s.find_struct(name_sv)
     sema_find_struct(env.sm, name_sv)
+
+# The const `name` no global of the name hides; None otherwise.
+fn let_const_unshadowed(env: *LetEnv, name_sv: StrView) -> Option<*ConstEntry>
+    if env.s != null
+        if env.s.find_global(name_sv).is_some()
+            return None
+        return env.s.find_const_entry(name_sv)
+    if sbk_global(env.sm, name_sv).is_some()
+        return None
+    sbk_const(env.sm, name_sv)
 
 # a module `const A: [N]T = [...]` is read-only data
 # (`internal constant`), so a write into it (`A[i] = v`, `A[i].f = v`) or a
 # mutable borrow of it faulted at run time.  It is a place like a `let`'s,
 # under its own message.  A local or global of the name is what it names.
 fn let_place_const(env: *LetEnv, name_sv: StrView) -> Option<LetPlace>
-    var ce: *ConstEntry = null
-    if env.s != null
-        if env.s.find_global(name_sv) != null
-            return None
-        ce = env.s.find_const_entry(name_sv)
-    else
-        if sbk_global(env.sm, name_sv) != null
-            return None
-        ce = sbk_const(env.sm, name_sv)
-    if ce == null or (ce.const_type != TypeKind.Array and ce.const_type != TypeKind.Struct)
+    let ce: *ConstEntry = let_const_unshadowed(env, name_sv)?
+    if ce.const_type != TypeKind.Array and ce.const_type != TypeKind.Struct
         return None
     var pl: LetPlace = let_place_new(ce.name, ce.const_type, strview_empty())
     if ce.const_type == TypeKind.Array
@@ -120,9 +123,9 @@ fn let_place_root(env: *LetEnv, name_sv: StrView) -> Option<LetPlace>
     # let_name does.  Without it a `.f` past `a[i]` stays permissive
     # (let_place_member answers None).
     if env.s == null
-        let v: *SemaVar = sema_find_local(env.sm, name_sv)
-        if v == null
-            return let_place_const(env, name_sv)
+        let v: *SemaVar = match sema_find_local(env.sm, name_sv)
+            Some(found) => found
+            None => return let_place_const(env, name_sv)
         if not v.is_let and not v.is_arm
             return None
         var pl: LetPlace = let_place_new(v.name, v.let_kind, v.let_name)
@@ -164,13 +167,8 @@ fn let_place_member(env: *LetEnv, at: LetPlace, field_sv: StrView) -> Option<Let
         return Some(pl)
     if pl.kind != TypeKind.Struct or pl.type_name.len <= 0
         return None
-    let st: *StructDef = let_find_struct(env, pl.type_name)
-    if st == null
-        return None
-    let fidx: i32 = find_field_index(st, field_sv)?
-    let fld: *StructField = get_field_type(st, fidx)
-    if fld == null
-        return None
+    let st: *StructDef = let_find_struct(env, pl.type_name)?
+    let fld: *StructField = field_named(st, field_sv)?
     pl.kind = fld.field_type
     pl.type_name = fld.field_type_name
     pl.elem = fld.array_elem_type
@@ -358,9 +356,7 @@ fn let_value_ty(sm: @&Sema, e: *Expr, depth: i32) -> Option<SemaTy>
                 # `r.unwrap()` / `r.unwrap_or(d)` of an Option$S / Result$S$E is an S.
                 let un: StrView = sbk_receiver(sm, e)
                 return let_value(TypeKind.Struct, un)
-            let fd: *FnDef = sbk_method_def(sm, e)
-            if fd == null
-                return None
+            let fd: *FnDef = sbk_method_def(sm, e)?
             return let_value(fd.return_type, fd.return_type_name)
         ExprKind.Index =>
             if e.right != null and e.right.kind == ExprKind.Range
@@ -369,24 +365,25 @@ fn let_value_ty(sm: @&Sema, e: *Expr, depth: i32) -> Option<SemaTy>
             if b == null
                 return None
             if b.kind == ExprKind.Ident
-                let lv: *SemaVar = sema_find_local(sm, b.ident)
-                if lv != null
-                    if lv.let_kind != TypeKind.Array or lv.let_elem == TypeKind.Array
-                        return None
-                    return let_value(lv.let_elem, lv.let_name)
-                let g: *GlobalVarDef = sbk_global(sm, b.ident)
-                if g != null and g.var_type == TypeKind.Array and g.array_elem_type != TypeKind.Array
-                    return let_value(g.array_elem_type, g.array_elem_type_name)
+                match sema_find_local(sm, b.ident)
+                    Some(lv) =>
+                        if lv.let_kind != TypeKind.Array or lv.let_elem == TypeKind.Array
+                            return None
+                        return let_value(lv.let_elem, lv.let_name)
+                    None => pass
+                match sbk_global(sm, b.ident)
+                    Some(g) =>
+                        if g.var_type == TypeKind.Array and g.array_elem_type != TypeKind.Array
+                            return let_value(g.array_elem_type, g.array_elem_type_name)
+                    None => pass
                 return None
             if b.kind == ExprKind.Member
-                let f: *StructField = sbk_member_field(sm, b)
-                if f != null and f.field_type == TypeKind.Array and f.array_elem_type != TypeKind.Array
+                let f: *StructField = sbk_member_field(sm, b)?
+                if f.field_type == TypeKind.Array and f.array_elem_type != TypeKind.Array
                     return let_value(f.array_elem_type, f.array_elem_type_name)
             return None
         ExprKind.Member =>
-            let f: *StructField = sbk_member_field(sm, e)
-            if f == null
-                return None
+            let f: *StructField = sbk_member_field(sm, e)?
             return let_value(f.field_type, f.field_type_name)
         _ => pass
     if e.kind == ExprKind.If or e.kind == ExprKind.Match
@@ -442,12 +439,12 @@ pub fn let_unwrap_payload_pointer(sm: @&Sema, e: *Expr) -> Option<SemaTy>
             return None
         if kind != TypeKind.Ptr
             return Some(let_ty(kind, strview_empty(), TypeKind.Ptr))
-        if sema_find_struct(sm, inner) != null
+        if sema_find_struct(sm, inner).is_some()
             return Some(let_ty(TypeKind.PtrPtr, inner, TypeKind.Ptr))
         if ty_from_name(inner) == TypeKind.Void and not is_tagged_enum_type(inner) and user_enum_index(sm.pctx, inner).is_none()
             return None
         return Some(let_ty(TypeKind.PtrPtr, strview_empty(), TypeKind.Ptr))
-    if sema_find_struct(sm, base) != null or is_tagged_enum_type(base) or user_enum_index(sm.pctx, base).is_some()
+    if sema_find_struct(sm, base).is_some() or is_tagged_enum_type(base) or user_enum_index(sm.pctx, base).is_some()
         return Some(let_ty(kind, base, TypeKind.Struct))
     let prim: TypeKind = ty_from_name(base)
     if prim == TypeKind.Void
@@ -565,39 +562,43 @@ pub fn let_note_for(sm: @&Sema, st: *Stmt)
     var name: StrView = strview_empty()
     var sh: *ArrayShape = null
     if e != null and e.kind == ExprKind.Ident
-        let lv: *SemaVar = sema_find_local(sm, e.ident)
-        if lv != null
-            sh = lv.shape
-            if lv.let_kind == TypeKind.Array and lv.let_elem != TypeKind.Array
-                kind = lv.let_elem
-                name = lv.let_name
-            else
-                # A Vec<S> / Span<S> local ('s iterables): its element.
-                match let_through_elem(sm, lv.let_kind, lv.let_pointee, lv.let_name)
-                    Some(et) =>
-                        kind = et.kind
-                        name = et.name
+        match sema_find_local(sm, e.ident)
+            Some(lv) =>
+                sh = lv.shape
+                if lv.let_kind == TypeKind.Array and lv.let_elem != TypeKind.Array
+                    kind = lv.let_elem
+                    name = lv.let_name
+                else
+                    # A Vec<S> / Span<S> local ('s iterables): its element.
+                    match let_through_elem(sm, lv.let_kind, lv.let_pointee, lv.let_name)
+                        Some(et) =>
+                            kind = et.kind
+                            name = et.name
+                        None => pass
+            None =>
+                match sbk_global(sm, e.ident)
+                    Some(g) =>
+                        if g.var_type == TypeKind.Array
+                            sh = g.array_shape
+                            if g.array_elem_type != TypeKind.Array
+                                kind = g.array_elem_type
+                                name = g.array_elem_type_name
                     None => pass
-        else
-            let g: *GlobalVarDef = sbk_global(sm, e.ident)
-            if g != null and g.var_type == TypeKind.Array
-                sh = g.array_shape
-                if g.array_elem_type != TypeKind.Array
-                    kind = g.array_elem_type
-                    name = g.array_elem_type_name
     else if e != null and e.kind == ExprKind.Member
-        let f: *StructField = sbk_member_field(sm, e)
-        if f != null and f.field_type == TypeKind.Array
-            sh = f.array_shape
-            if f.array_elem_type != TypeKind.Array
-                kind = f.array_elem_type
-                name = f.array_elem_type_name
-        else if f != null
-            match let_through_elem(sm, f.field_type, f.ptr_pointee, f.field_type_name)
-                Some(et) =>
-                    kind = et.kind
-                    name = et.name
-                None => pass
+        match sbk_member_field(sm, e)
+            Some(f) =>
+                if f.field_type == TypeKind.Array
+                    sh = f.array_shape
+                    if f.array_elem_type != TypeKind.Array
+                        kind = f.array_elem_type
+                        name = f.array_elem_type_name
+                else
+                    match let_through_elem(sm, f.field_type, f.ptr_pointee, f.field_type_name)
+                        Some(et) =>
+                            kind = et.kind
+                            name = et.name
+                        None => pass
+            None => pass
     let _: bool = sm.scope.push(hidden)
     # over an N-D `[N][M]..T` each turn binds a row, an
     # `[M]T` local, or a plane, whose elements are arrays.
@@ -623,22 +624,24 @@ pub fn let_note_for(sm: @&Sema, st: *Stmt)
 
 # The fn a call `e` calls, as find_call_fn: a nameless call's value, a typed
 # fn-pointer local of the name, else the fn.
-fn let_call_fn(sm: @&Sema, e: *Expr) -> *FnDef
+fn let_call_fn(sm: @&Sema, e: *Expr) -> Option<*FnDef>
     if e.func_name.len == 0
         return sbk_value_fn_sig(sm, e.left)
     if e.call_type_suffix.len <= 0
-        let v: *SemaVar = sema_find_local(sm, e.func_name)
-        if v != null and v.fn_sig != null and v.let_kind != TypeKind.Array
-            return v.fn_sig
+        match sema_find_local(sm, e.func_name)
+            Some(v) =>
+                if v.fn_sig != null and v.let_kind != TypeKind.Array
+                    return Some(v.fn_sig)
+            None => pass
     sema_call_fn(sm, e)
 
 # True when `recv` names no value, so it's the type of a static call.
 fn let_recv_is_type(sm: @&Sema, recv: *Expr) -> bool
     if recv == null or recv.kind != ExprKind.Ident
         return false
-    if sema_find_local(sm, recv.ident) != null
+    if sema_find_local(sm, recv.ident).is_some()
         return false
-    sbk_global(sm, recv.ident) == null
+    sbk_global(sm, recv.ident).is_none()
 
 # The type a method receiver names, as the emitter's method_recv_type_name: a
 # local's or global's type name, a static call's type, a field's type, an
@@ -648,30 +651,37 @@ fn let_method_recv_type(sm: @&Sema, recv: *Expr) -> StrView
         return strview_empty()
     match recv.kind
         ExprKind.Ident =>
-            let v: *SemaVar = sema_find_local(sm, recv.ident)
-            if v != null
-                return v.let_name
-            let g: *GlobalVarDef = sbk_global(sm, recv.ident)
-            if g != null
-                return g.type_name
+            match sema_find_local(sm, recv.ident)
+                Some(v) =>
+                    return v.let_name
+                None => pass
+            match sbk_global(sm, recv.ident)
+                Some(g) =>
+                    return g.type_name
+                None => pass
             return recv.ident
         ExprKind.Member =>
-            var f: *StructField = sbk_member_field(sm, recv)
+            match sbk_member_field(sm, recv)
+                Some(f) => return f.field_type_name
+                None => pass
             # `xs[i].f.m()`, a field of an array's struct element.
-            if f == null and recv.left != null and recv.left.kind == ExprKind.Index
-                let es: StrView = let_index_struct(sm, recv.left)
-                if es.ptr != null
-                    f = sbk_struct_field(sm, es, recv.ident)
-            if f == null
+            if recv.left == null or recv.left.kind != ExprKind.Index
                 return strview_empty()
-            return f.field_type_name
+            let es: StrView = let_index_struct(sm, recv.left)
+            if es.ptr == null
+                return strview_empty()
+            match sbk_struct_field(sm, es, recv.ident)
+                Some(f) => return f.field_type_name
+                None => return strview_empty()
         _ => pass
     # `PS[i].m()` of a const struct array.
     if recv.kind == ExprKind.Index and recv.left != null and recv.left.kind == ExprKind.Ident
-        if sema_find_local(sm, recv.left.ident) == null and sbk_global(sm, recv.left.ident) == null
-            let ce: *ConstEntry = sbk_const(sm, recv.left.ident)
-            if ce != null and ce.const_type == TypeKind.Array and ce.array_elem_type == TypeKind.Struct
-                return ce.array_elem_type_name
+        if sema_find_local(sm, recv.left.ident).is_none() and sbk_global(sm, recv.left.ident).is_none()
+            match sbk_const(sm, recv.left.ident)
+                Some(ce) =>
+                    if ce.const_type == TypeKind.Array and ce.array_elem_type == TypeKind.Struct
+                        return ce.array_elem_type_name
+                None => pass
     # `xs[i].m()` of a local, global or field array's struct
     # element, and `g[i][j].m()` of an N-D one's.
     if recv.kind == ExprKind.Index
@@ -701,27 +711,31 @@ fn let_index_struct(sm: @&Sema, e: *Expr) -> StrView
     var sh: *ArrayShape = null
     match at.kind
         ExprKind.Ident =>
-            let lv: *SemaVar = sema_find_local(sm, at.ident)
-            if lv != null
-                sh = lv.shape
-            else
-                let g: *GlobalVarDef = sbk_global(sm, at.ident)
-                if g != null and g.var_type == TypeKind.Array
-                    sh = g.array_shape
+            match sema_find_local(sm, at.ident)
+                Some(lv) =>
+                    sh = lv.shape
+                None =>
+                    match sbk_global(sm, at.ident)
+                        Some(g) =>
+                            if g.var_type == TypeKind.Array
+                                sh = g.array_shape
+                        None => pass
         ExprKind.Member =>
-            let f: *StructField = sbk_member_field(sm, at)
-            if f != null and f.field_type == TypeKind.Array
-                sh = f.array_shape
+            match sbk_member_field(sm, at)
+                Some(f) =>
+                    if f.field_type == TypeKind.Array
+                        sh = f.array_shape
+                None => pass
         _ => pass
     if sh == null or sh.rank != depth or sh.leaf_type != TypeKind.Struct or sh.leaf_name.len <= 0
         return strview_empty()
     sh.leaf_name
 
 # The fn method call `e` dispatches to, as the emitter's method_call_def.
-fn let_method_call_def(sm: @&Sema, e: *Expr) -> *FnDef
+fn let_method_call_def(sm: @&Sema, e: *Expr) -> Option<*FnDef>
     let tname: StrView = let_method_recv_type(sm, e.left)
     if tname.ptr == null or tname.len <= 0
-        return null
+        return None
     sema_method_fn(sm, tname, e.ident)
 
 # =============================================================================
@@ -823,8 +837,10 @@ pub fn let_check_receiver(sm: @&Sema, e: *Expr)
     let recv: *Expr = e.left
     if recv == null or let_path_slices(recv)
         return
-    let mfn: *FnDef = sbk_method_def(sm, e)
-    if mfn == null or not param_is_self(mfn.params)
+    let mfn: *FnDef = match sbk_method_def(sm, e)
+        Some(found) => found
+        None => return
+    if not param_is_self(mfn.params)
         return
     let want: i32 = self_struct_levels(mfn.params)
     if want < 2 or mfn.params.param_type == TypeKind.Ref
@@ -870,17 +886,17 @@ pub fn let_check_expr(sm: @&Sema, e: *Expr)
             var p: *Param = null
             if k == ExprKind.Method
                 let_check_expr(sm, e.left)
-                let m: *FnDef = let_method_call_def(sm, e)
-                if m != null
-                    p = m.params
-                    # `S.make(..)` has no receiver: its params start at the first.
-                    if p != null and not let_recv_is_type(sm, e.left)
-                        let_check_implicit(sm, e.left, p)
-                        p = p.next
+                match let_method_call_def(sm, e)
+                    Some(m) => p = m.params
+                    None => pass
+                # `S.make(..)` has no receiver: its params start at the first.
+                if p != null and not let_recv_is_type(sm, e.left)
+                    let_check_implicit(sm, e.left, p)
+                    p = p.next
             else
-                let f: *FnDef = let_call_fn(sm, e)
-                if f != null
-                    p = f.params
+                match let_call_fn(sm, e)
+                    Some(f) => p = f.params
+                    None => pass
             var a: *Expr = e.args
             while a != null
                 let_check_expr(sm, a)
@@ -969,29 +985,34 @@ fn let_struct_name(sm: @&Sema, e: *Expr) -> StrView
                 return "Span$u8"
             # a qualified variant ctor `Opt.Holds(x)` is the enum.
             let q: *Expr = e.left
-            if q != null and q.kind == ExprKind.Ident and sema_find_local(sm, q.ident) == null and sbk_global(sm, q.ident) == null
+            if q != null and q.kind == ExprKind.Ident and sema_find_local(sm, q.ident).is_none() and sbk_global(sm, q.ident).is_none()
                 match enum_find(sm.pctx, q.ident)
                     Some(ei) =>
                         if enum_variant_index(sm.pctx, q.ident, e.ident).is_some() and not enum_is_generic(sm.pctx, ei)
-                            let en: StrView = enum_name_at(sm.pctx, ei)
-                            return en
+                            return enum_name_at(sm.pctx, ei)
                     None => pass
             var t: SemaTy
             if sema_expr_ty(sm, e, @t) == TypeKind.Struct and t.name.len > 0
                 return t.name
             return strview_empty()
         ExprKind.Ident =>
-            let v: *SemaVar = sema_find_local(sm, e.ident)
-            if v != null and v.let_name.len > 0 and v.let_kind == TypeKind.Struct
-                return v.let_name
+            let local: Option<*SemaVar> = sema_find_local(sm, e.ident)
+            match local
+                Some(v) =>
+                    if v.let_name.len > 0 and v.let_kind == TypeKind.Struct
+                        return v.let_name
+                None => pass
             # a struct const (`const FOO: StrView = "..."`).
-            let ce: *ConstEntry = sbk_const(sm, e.ident)
-            if ce != null and ce.const_type == TypeKind.Struct and (ce.type_name.len as i32) > 0
-                return ce.type_name
+            let konst: Option<*ConstEntry> = sbk_const(sm, e.ident)
+            match konst
+                Some(ce) =>
+                    if ce.const_type == TypeKind.Struct and (ce.type_name.len as i32) > 0
+                        return ce.type_name
+                None => pass
             # a bare unit variant `B` is a value of its enum.
-            if ce != null or is_builtin_const(e.ident) or v != null
+            if konst.is_some() or is_builtin_const(e.ident) or local.is_some()
                 return strview_empty()
-            if sbk_global(sm, e.ident) != null or sema_find_fn(sm, e.ident) != null
+            if sbk_global(sm, e.ident).is_some() or sema_find_fn(sm, e.ident).is_some()
                 return strview_empty()
             match enum_of_variant_unique(sm.pctx, e.ident).unique()
                 Some(at) =>
@@ -1004,9 +1025,11 @@ fn let_struct_name(sm: @&Sema, e: *Expr) -> StrView
             let ctor_name: StrView = user_variant_ctor_enum(sm.pctx, e)
             if ctor_name.ptr != null
                 return ctor_name
-            let fdr: *FnDef = let_call_fn(sm, e)
-            if fdr != null and fdr.return_type == TypeKind.Struct and (fdr.return_type_name.len as i32) > 0
-                return fdr.return_type_name
+            match let_call_fn(sm, e)
+                Some(fdr) =>
+                    if fdr.return_type == TypeKind.Struct and (fdr.return_type_name.len as i32) > 0
+                        return fdr.return_type_name
+                None => pass
         ExprKind.Member =>
             var t: SemaTy
             if sema_expr_ty(sm, e, @t) == TypeKind.Struct and t.name.len > 0
@@ -1028,9 +1051,11 @@ fn another_struct_source(sm: @&Sema, init: *Expr, want: StrView) -> Option<StrVi
     # A `c:& C` param holds its referent.
     var lent: *SemaVar = null
     if init.kind == ExprKind.Ident
-        let lv: *SemaVar = sema_find_local(sm, init.ident)
-        if lv != null and lv.let_lent == 1
-            lent = lv
+        match sema_find_local(sm, init.ident)
+            Some(lv) =>
+                if lv.let_lent == 1
+                    lent = lv
+            None => pass
     if src.ptr == null and lent != null and lent.let_kind == TypeKind.MutRef
         src = lent.let_name
     if src.ptr == null or src.len <= 0
@@ -1048,7 +1073,7 @@ fn another_struct_source(sm: @&Sema, init: *Expr, want: StrView) -> Option<StrVi
         return None
     if not sema_named_type(sm, src) or not sema_named_type(sm, want)
         return None
-    if sema_find_struct(sm, src) == null and let_bare_variant(sm, init)
+    if sema_find_struct(sm, src).is_none() and let_bare_variant(sm, init)
         return None
     Some(src)
 
@@ -1058,7 +1083,7 @@ fn another_struct_source(sm: @&Sema, init: *Expr, want: StrView) -> Option<StrVi
 fn let_bare_variant(sm: @&Sema, e: *Expr) -> bool
     match e.kind
         ExprKind.Call => user_variant_ctor_enum(sm.pctx, e).ptr != null
-        ExprKind.Ident => sema_find_local(sm, e.ident) == null and sbk_const(sm, e.ident) == null
+        ExprKind.Ident => sema_find_local(sm, e.ident).is_none() and sbk_const(sm, e.ident).is_none()
         _ => false
 
 # `<head>`<name>` is declared `<want>` but <what> is a `<src>``, at (line, col).
@@ -1102,7 +1127,7 @@ fn let_check_string_lit(sm: @&Sema, stmt: *Stmt) -> bool
         return false
     var env: LetEnv
     let_sema_env(sm, @env)
-    if sema_find_struct(sm, "String") != null
+    if sema_find_struct(sm, "String").is_some()
         let_error(sm.pctx, @env, init.span.line, init.span.col, "", strview_empty(), "a string literal is not a `String`: write `string_from(")
         let_eprint_source_quote(init.string_val)
         eprints(")`\n")
@@ -1165,21 +1190,22 @@ fn let_check_another_struct_store(sm: @&Sema, stmt: *Stmt)
         StmtKind.Assign =>
             if stmt.assign_target.len <= 0
                 return
-            let loc: *SemaVar = sema_find_local(sm, stmt.assign_target)
-            if loc == null or loc.let_kind != TypeKind.Struct
+            let loc: *SemaVar = match sema_find_local(sm, stmt.assign_target)
+                Some(found) => found
+                None => return
+            if loc.let_kind != TypeKind.Struct
                 return
             want = loc.let_name
         StmtKind.LocalFieldAssign =>
-            let base: *SemaVar = sema_find_local(sm, stmt.var_name)
-            if base == null
-                return
-            let st: *StructDef = sema_find_struct(sm, base.let_name)
-            if st == null
-                return
-            let idx: i32 = match find_field_index(st, stmt.assign_target)
-                Some(v) => v
+            let base: *SemaVar = match sema_find_local(sm, stmt.var_name)
+                Some(found) => found
                 None => return
-            let f: *StructField = get_field_type(st, idx)
+            let st: *StructDef = match sema_find_struct(sm, base.let_name)
+                Some(found) => found
+                None => return
+            let f: *StructField = match field_named(st, stmt.assign_target)
+                Some(found) => found
+                None => return
             if f.field_type != TypeKind.Struct
                 return
             want = f.field_type_name
@@ -1231,22 +1257,25 @@ pub fn let_check_sizeof(sm: @&Sema, delta: i32)
 pub fn let_another_struct_call(sm: @&Sema, e: *Expr)
     if e.func_name.len == 0 or sm.let_sizeof > 0
         return
-    let v: *SemaVar = sema_find_local(sm, e.func_name)
-    if v != null
-        if v.fn_sig != null
-            let_another_struct_args(sm, v.fn_sig.params, e.args)
-        return
-    let fd: *FnDef = let_call_fn(sm, e)
-    if fd != null
-        let_another_struct_args(sm, fd.params, e.args)
+    match sema_find_local(sm, e.func_name)
+        Some(v) =>
+            if v.fn_sig != null
+                let_another_struct_args(sm, v.fn_sig.params, e.args)
+            return
+        None => pass
+    match let_call_fn(sm, e)
+        Some(fd) => let_another_struct_args(sm, fd.params, e.args)
+        None => pass
 
 # A method call's arguments against its callee's params after the receiver
 # (`self`).
 pub fn let_another_struct_method(sm: @&Sema, e: *Expr)
     if sm.let_sizeof > 0
         return
-    let fd: *FnDef = sbk_method_def(sm, e)
-    if fd == null or fd.params == null
+    let fd: *FnDef = match sbk_method_def(sm, e)
+        Some(found) => found
+        None => return
+    if fd.params == null
         return
     if fd.params.name.eq("self")
         let_another_struct_args(sm, fd.params.next, e.args)

@@ -60,7 +60,7 @@ import ast_query      # is_tagged_enum_type, user_variant_ctor_enum, is_builtin_
 import sema
 import sema_type
 import narrowing
-import bool_check     # sbk_global, sbk_static_call, sbk_value_fn_sig
+import bool_check     # sbk_static_call, sbk_value_fn_sig
 import diag           # diag_error_at
 
 # =============================================================================
@@ -96,9 +96,9 @@ fn eai_qualified(sm: @&Sema, e: *Expr) -> Option<StrView>
     let q: *Expr = e.left
     if q == null or q.kind != ExprKind.Ident
         return None
-    if sema_find_local(sm, q.ident) != null
+    if sema_find_local(sm, q.ident).is_some()
         return None
-    if sbk_global(sm, q.ident) != null
+    if module_global(sm.module, q.ident).is_some()
         return None
     let ei: i32 = enum_find(sm.pctx, q.ident)?
     if enum_variant_index(sm.pctx, q.ident, e.ident).is_none()
@@ -109,7 +109,8 @@ fn eai_qualified(sm: @&Sema, e: *Expr) -> Option<StrView>
 
 # The fn a named call `e` calls, as find_call_fn: a typed fn-pointer local
 # of the name, else sema_call_fn; a nameless one through its fn value.
-fn eai_call_fn(sm: @&Sema, e: *Expr) -> *FnDef
+# None when no fn is known.
+fn eai_call_fn(sm: @&Sema, e: *Expr) -> Option<*FnDef>
     if e.func_name.len == 0
         return sbk_value_fn_sig(sm, e.left)
     narrow_sema_call_fn(sm, e)
@@ -120,9 +121,7 @@ fn eai_resolve(sm: @&Sema, e: *Expr) -> Option<StrView>
     let k: ExprKind = e.kind
     match k
         ExprKind.Ident =>
-            let v: *SemaVar = sema_find_local(sm, e.ident)
-            if v == null
-                return None
+            let v: *SemaVar = sema_find_local(sm, e.ident)?
             let noted: StrView = sm.enum_notes.get(v.name.ptr as i64).unwrap_or(strview_empty())
             if noted.ptr != null
                 return eai_set(noted)
@@ -147,8 +146,8 @@ fn eai_resolve(sm: @&Sema, e: *Expr) -> Option<StrView>
             let built: Option<StrView> = eai_set(user_variant_ctor_enum(sm.pctx, e))
             if built.is_some()
                 return built
-            let fd: *FnDef = eai_call_fn(sm, e)
-            if fd != null and fd.return_type == TypeKind.Struct and eai_is_enum_name(sm.pctx, fd.return_type_name)
+            let fd: *FnDef = eai_call_fn(sm, e)?
+            if fd.return_type == TypeKind.Struct and eai_is_enum_name(sm.pctx, fd.return_type_name)
                 return eai_set(fd.return_type_name)
             return None
         ExprKind.Unary =>
@@ -157,11 +156,13 @@ fn eai_resolve(sm: @&Sema, e: *Expr) -> Option<StrView>
             let opnd: *Expr = e.operand
             if opnd != null and opnd.kind == ExprKind.Ident
                 # `*p` of a `p: *E` local: E, from the pointee's name.
-                let pv: *SemaVar = sema_find_local(sm, opnd.ident)
-                if pv != null and pv.kind == TypeKind.Ptr and pv.pointee == TypeKind.Struct
-                    if eai_is_enum_name(sm.pctx, pv.type_name)
-                        return eai_set(pv.type_name)
-                    return None
+                match sema_find_local(sm, opnd.ident)
+                    Some(pv) =>
+                        if pv.kind == TypeKind.Ptr and pv.pointee == TypeKind.Struct
+                            if eai_is_enum_name(sm.pctx, pv.type_name)
+                                return eai_set(pv.type_name)
+                            return None
+                    None => pass
             return eai_resolve(sm, e.operand)
         ExprKind.Member =>
             let qual: Option<StrView> = eai_qualified(sm, e)   # `Opt.Vacant`
@@ -182,11 +183,11 @@ fn eai_bare_unit(sm: @&Sema, e: *Expr) -> Option<i32>
         return None
     if eai_is_const(sm, e.ident)
         return None
-    if sema_find_local(sm, e.ident) != null
+    if sema_find_local(sm, e.ident).is_some()
         return None
-    if sbk_global(sm, e.ident) != null
+    if module_global(sm.module, e.ident).is_some()
         return None
-    if sema_find_fn(sm, e.ident) != null
+    if sema_find_fn(sm, e.ident).is_some()
         return None
     match enum_of_variant_unique(sm.pctx, e.ident).unique()
         Some(v) =>
@@ -269,17 +270,17 @@ fn eai_check_at(sm: @&Sema, e: *Expr, want: TypeKind)
 
 # Type kind of field `f` of the struct local / pointer-to-struct local `name`.
 fn eai_local_field_type(sm: @&Sema, name_sv: StrView, f_sv: StrView) -> TypeKind
-    let v: *SemaVar = sema_find_local(sm, name_sv)
-    if v == null or v.type_name.ptr == null or v.type_name.len <= 0
-        return TypeKind.NarrowUnknown
-    let st: *StructDef = sema_find_struct(sm, v.type_name)
-    if st == null
-        return TypeKind.NarrowUnknown
-    let idx: i32 = match find_field_index(st, f_sv)
-        Some(at) => at
+    let v: *SemaVar = match sema_find_local(sm, name_sv)
+        Some(found) => found
         None => return TypeKind.NarrowUnknown
-    let field: *StructField = get_field_type(st, idx)
-    narrow_known(field.field_type)
+    if v.type_name.ptr == null or v.type_name.len <= 0
+        return TypeKind.NarrowUnknown
+    let st: *StructDef = match sema_find_struct(sm, v.type_name)
+        Some(d) => d
+        None => return TypeKind.NarrowUnknown
+    match field_named(st, f_sv)
+        Some(field) => narrow_known(field.field_type)
+        None => TypeKind.NarrowUnknown
 
 # Type kind of an assignment target expression, or TypeKind.NarrowUnknown.
 fn eai_target_type(sm: @&Sema, t: *Expr) -> TypeKind
@@ -305,12 +306,14 @@ fn eai_recv_type(sm: @&Sema, recv: *Expr) -> StrView
         return strview_empty()
     match recv.kind
         ExprKind.Ident =>
-            let v: *SemaVar = sema_find_local(sm, recv.ident)
-            if v != null
-                return v.type_name
-            let g: *GlobalVarDef = sbk_global(sm, recv.ident)
-            if g != null
-                return g.type_name
+            match sema_find_local(sm, recv.ident)
+                Some(v) =>
+                    return v.type_name
+                None => pass
+            match module_global(sm.module, recv.ident)
+                Some(g) =>
+                    return g.type_name
+                None => pass
             return recv.ident
         ExprKind.Member =>
             var t: SemaTy
@@ -321,11 +324,11 @@ fn eai_recv_type(sm: @&Sema, recv: *Expr) -> StrView
     strview_empty()
 
 # The fn a method call dispatches to (UFCS helper, impl method or
-# specialised generic impl method), as method_call_def; or null.
-fn eai_method_fn(sm: @&Sema, e: *Expr) -> *FnDef
+# specialised generic impl method), as method_call_def; None when it reaches none.
+fn eai_method_fn(sm: @&Sema, e: *Expr) -> Option<*FnDef>
     let tname: StrView = eai_recv_type(sm, e.left)
     if tname.ptr == null or tname.len <= 0
-        return null
+        return None
     sema_method_fn(sm, tname, e.ident)
 
 # =============================================================================
@@ -355,16 +358,18 @@ pub fn enum_as_int_expr(sm: @&Sema, e: *Expr)
             if k == ExprKind.Method
                 enum_as_int_expr(sm, e.left)
                 fname = e.ident
-                let m: *FnDef = eai_method_fn(sm, e)
-                if m != null
-                    p = m.params
-                    if p != null and not sbk_static_call(sm, e, m)
-                        p = p.next   # the receiver
-                        argno = 2
+                match eai_method_fn(sm, e)
+                    Some(m) =>
+                        p = m.params
+                        if p != null and not sbk_static_call(sm, e, m)
+                            p = p.next   # the receiver
+                            argno = 2
+                    None => pass
             else
-                let f: *FnDef = eai_call_fn(sm, e)
-                if f != null
-                    p = f.params
+                match eai_call_fn(sm, e)
+                    Some(f) =>
+                        p = f.params
+                    None => pass
             var a: *Expr = e.args
             while a != null
                 enum_as_int_expr(sm, a)

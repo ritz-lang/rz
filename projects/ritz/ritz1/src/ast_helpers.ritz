@@ -2116,7 +2116,10 @@ pub fn global_var_new(p: @&Parser, name_sv: StrView, tr: *TypeRef, init_expr: *E
         g.pointee_type = TypeKind.I64
     g.inner_pointee_type = tr_ptr_ptr_inner_pointee(tr)
     g.inner_ref = f.inner_ref
-    g.ptr_array = ptr_array_of_type(p, tr)
+    g.ptr_array = null
+    match ptr_array_of_type(p, tr)
+        Some(pa) => g.ptr_array = pa
+        None => pass
     # Capture array dimensions for `var g: [N]T` so the global
     # gets emitted as `[N x %T] zeroinitializer` and indexing GEPs can
     # synthesise the right stride.  Mirrors what var_decl does for locals
@@ -2266,11 +2269,7 @@ pub fn fn_def_new(p: @&Parser, name_sv: StrView, params: *Param, ret: *TypeRef, 
     let f: *FnDef = parser_new<FnDef>(p)
     f.name = name_sv
     f.params = params
-    f.ret_fn_sig = fn_ret_fn_sig(ret)
-    f.ret_ref = fn_ret_ref(p, ret)
-    f.ret_array = fn_ret_array(p, ret)
-    f.ret_ptr_array = fn_ret_ptr_array(p, ret)
-    f.ret_array_param = fn_ret_array_param(p, ret)
+    fn_set_ret_records(f, p, ret)
     set_fn_return(f, p, ret)
     f.body = body
     f.line = line
@@ -2291,11 +2290,7 @@ pub fn extern_fn_def_new(p: @&Parser, name_sv: StrView, params: *Param, ret: *Ty
     let f: *FnDef = parser_new<FnDef>(p)
     f.name = name_sv
     f.params = params
-    f.ret_fn_sig = fn_ret_fn_sig(ret)
-    f.ret_ref = fn_ret_ref(p, ret)
-    f.ret_array = fn_ret_array(p, ret)
-    f.ret_ptr_array = fn_ret_ptr_array(p, ret)
-    f.ret_array_param = fn_ret_array_param(p, ret)
+    fn_set_ret_records(f, p, ret)
     set_fn_return(f, p, ret)
     f.body = null  # No body for extern functions
     f.line = line
@@ -2461,11 +2456,7 @@ pub fn generic_fn_def_new(p: @&Parser, name_sv: StrView, type_params: *TypeParam
     let f: *FnDef = parser_new<FnDef>(p)
     f.name = name_sv
     f.params = params
-    f.ret_fn_sig = fn_ret_fn_sig(ret)
-    f.ret_ref = fn_ret_ref(p, ret)
-    f.ret_array = fn_ret_array(p, ret)
-    f.ret_ptr_array = fn_ret_ptr_array(p, ret)
-    f.ret_array_param = fn_ret_array_param(p, ret)
+    fn_set_ret_records(f, p, ret)
     set_fn_return(f, p, ret)
     f.body = body
     f.line = line
@@ -2493,16 +2484,15 @@ pub fn generic_struct_def_new(p: @&Parser, name_sv: StrView, type_params: *TypeP
     tn_claim(p, type_params, null)
     return s
 
-# Grammar action for the field-less `[pub] struct S`.  It fails
-# the alternative (p.error) when an INDENT follows: that struct has a body,
-# and its bodied form failed inside it.  Accepting `struct S` as field-less
-# there left the body's INDENT as the next item, so recovery noted the field
-# (` c`) rather than the struct.
-pub fn fieldless_struct_def_new(p: @&Parser, name_sv: StrView, type_params: *TypeParam, line: i32, col: i32) -> *StructDef
+# Grammar action (`{? }`) for the field-less `[pub] struct S`.  None rejects
+# the alternative when an INDENT follows: that struct has a body, and its
+# bodied form failed inside it.  Accepting `struct S` as field-less there
+# would leave the body's INDENT as the next item, so recovery would note the
+# field (` c`) rather than the struct.
+pub fn fieldless_struct_def_new(p: @&Parser, name_sv: StrView, type_params: *TypeParam, line: i32, col: i32) -> Option<*StructDef>
     if p.pos < p.token_count and (p.tokens + p.pos).kind == TOK_INDENT
-        p.error = true
-        return null
-    generic_struct_def_new(p, name_sv, type_params, null, line, col)
+        return None
+    Some(generic_struct_def_new(p, name_sv, type_params, null, line, col))
 
 pub fn field_link(first: *StructField, rest: *StructField) -> *StructField
     first.next = rest
@@ -2664,10 +2654,12 @@ pub fn tr_set_slot(t: *TypeRef, slot: i32)
 pub fn type_named(p: @&Parser, name: StrView) -> *TypeRef
     # A type alias resolves to its target's TypeRef.
     if not p.ctx.alias_table.is_empty()
-        let alias_ty: *TypeRef = type_alias_resolve(p, name)
-        if not tr_is_void(alias_ty)
-            alias_use_log(p, name)
-            return alias_ty
+        match type_alias_resolve(p, name)
+            Some(alias_ty) =>
+                if not tr_is_void(alias_ty)
+                    alias_use_log(p, name)
+                    return alias_ty
+            None => pass
     # `usize` / `isize` are primitives, not a TypeKind.Struct named
     # "usize" (which wrote `%usize`, an opaque type clang rejects).
     # (LARB R53): `usize` is another name for `u64` and `isize` for
@@ -2782,35 +2774,32 @@ pub fn type_name_claim(ctx: @&ParseCtx, name: StrView) -> Option<*TypeNameAt>
 # resolve the pointee struct → var-decl narrowing missed → `cqe.field`
 # member access fell through to "; ERROR: unhandled EXPR_MEMBER" with a
 # stale `%.0` reference.
-# The return-side records a FnDef keeps,
-# all derived from the parsed return `*TypeRef`.  The body is parsed
-# after the return type, so a nested type in it cannot disturb these.
-fn fn_ret_fn_sig(ret: *TypeRef) -> *FnDef
-    if tr_kind(ret) == TypeKind.Ptr
-        return tr_fn_sig(ret)
-    null
-
-fn fn_ret_ref(p: @&Parser, ret: *TypeRef) -> *Param
-    if tr_kind(ret) == TypeKind.Ref or tr_kind(ret) == TypeKind.MutRef
-        return param_of_type(p, strview_empty(), ret)
-    null
-
-fn fn_ret_ptr_array(p: @&Parser, ret: *TypeRef) -> *Param
+# The return-side records a FnDef keeps, all derived from the parsed return
+# `*TypeRef`; each stays null when the return type is not of its kind.  The
+# body is parsed after the return type, so a nested type in it cannot disturb
+# these.
+fn fn_set_ret_records(f: *FnDef, p: @&Parser, ret: *TypeRef)
     let k: TypeKind = tr_kind(ret)
+    f.ret_fn_sig = null
+    f.ret_ref = null
+    f.ret_array = null
+    f.ret_ptr_array = null
+    f.ret_array_param = null
+    if k == TypeKind.Ptr
+        match tr_fn_sig(ret)
+            Some(sig) => f.ret_fn_sig = sig
+            None => pass
+    if k == TypeKind.Ref or k == TypeKind.MutRef
+        f.ret_ref = param_of_type(p, strview_empty(), ret)
+    if k == TypeKind.Array
+        f.ret_array = array_elem_of_type(p, ret)
     if k == TypeKind.Ptr or k == TypeKind.Ref or k == TypeKind.MutRef or k == TypeKind.PtrPtr
-        return ptr_array_of_type(p, ret)
-    null
-
-fn fn_ret_array(p: @&Parser, ret: *TypeRef) -> *ArrayElem
-    if tr_kind(ret) == TypeKind.Array
-        return array_elem_of_type(p, ret)
-    null
-
-# A `-> [N]T` as a by-value param would hold it.
-fn fn_ret_array_param(p: @&Parser, ret: *TypeRef) -> *Param
-    if tr_kind(ret) == TypeKind.Array
-        return param_of_type(p, strview_empty(), ret)
-    null
+        match ptr_array_of_type(p, ret)
+            Some(pa) => f.ret_ptr_array = pa
+            None => pass
+    # A `-> [N]T` as a by-value param would hold it.
+    if k == TypeKind.Array
+        f.ret_array_param = param_of_type(p, strview_empty(), ret)
 
 # The return `*TypeRef` itself carries the shape and the fn
 # signature, so nothing is left to latch on the Parser.
@@ -2884,11 +2873,14 @@ pub fn capture_var_type(p: @&Parser, tr: *TypeRef) -> *TypeRef
     p.ctx.var_ptr_array_size = ptr_array_pointee_size(p, tr)
     p.ctx.var_ptr_array_elem = ptr_array_pointee_elem(p, tr)
     p.ctx.var_ptr_array_elem_pointee = ptr_array_elem_pointee(p, tr)
-    p.ctx.var_ptr_array_shape = ptr_nd_pointee_shape(p, tr)
-    if p.ctx.var_ptr_array_shape != null
-        p.ctx.var_ptr_array_size = nd_shape_count(p.ctx.var_ptr_array_shape)
-        p.ctx.var_ptr_array_elem = p.ctx.var_ptr_array_shape.leaf_type
-        p.ctx.var_ptr_array_elem_pointee = p.ctx.var_ptr_array_shape.leaf_pointee
+    p.ctx.var_ptr_array_shape = null
+    match ptr_nd_pointee_shape(p, tr)
+        Some(nd) =>
+            p.ctx.var_ptr_array_shape = nd
+            p.ctx.var_ptr_array_size = nd_shape_count(nd)
+            p.ctx.var_ptr_array_elem = nd.leaf_type
+            p.ctx.var_ptr_array_elem_pointee = nd.leaf_pointee
+        None => pass
     # And the element's name, as a `*[N]T` param's.
     p.ctx.var_ptr_array_elem_name = strview_empty()
     if ty == TypeKind.Ptr and p.ctx.var_ptr_array_shape == null and (p.ctx.var_ptr_array_elem == TypeKind.Struct or (p.ctx.var_ptr_array_elem == TypeKind.Ptr and p.ctx.var_ptr_array_elem_pointee == TypeKind.Struct))
@@ -3321,9 +3313,9 @@ fn enum_variant_check(p: @&Parser, e: *EnumDef, v: i32, kind: VariantShape, expl
         w = w + 1
 
 fn enum_variant_record_impl(p: @&Parser, name_sv: StrView, kind: VariantShape, fields: *StructField, explicit: bool, discr: i64, discr_neg: bool, line: i32, col: i32) -> bool
-    let e: *EnumDef = enum_cur(p)
-    if e == null
-        return false
+    let e: *EnumDef = match enum_cur(p)
+        Some(cur) => cur
+        None => return false
     # The same token again: `enum_variants : enum_variant enum_variants`
     # fails after the last variant and backtracks into `enum_variant`, which
     # runs this action a second time for it.  Recording it again would add a phantom
@@ -3356,17 +3348,15 @@ fn enum_variant_record_impl(p: @&Parser, name_sv: StrView, kind: VariantShape, f
     enum_variant_check(p, e, enum_variant_count_node(e) - 1, kind, explicit, line, col)
     return false
 
-# Lookup: returns the variant's tag index (0-based) within an enum, or None
-# when either the enum or the variant is unknown.
+# Lookup: the variant's tag index (0-based) within an enum; None when
+# either the enum or the variant is unknown.
 pub fn enum_variant_index(ctx: @&ParseCtx, enum_name_sv: StrView, var_name_sv: StrView) -> Option<i32>
-    let e: *EnumDef = enum_find_node(ctx, enum_name_sv)
-    if e == null
-        return None
+    let e: *EnumDef = enum_find_node(ctx, enum_name_sv)?
     enum_variant_slot_node(e, var_name_sv)
 
 # True if `name` is a known enum type.
 pub fn is_enum_type(ctx: @&ParseCtx, name_sv: StrView) -> bool
-    enum_find_node(ctx, name_sv) != null
+    enum_find_node(ctx, name_sv).is_some()
 
 # --- enum / variant accessors for the emitter -----------------
 
@@ -3376,15 +3366,15 @@ fn enum_name_eq(e: *EnumDef, name: StrView) -> bool
         return false
     e.name.eq(name)
 
-# The EnumDef named `name`, or null.  The first one recorded wins, as in
+# The EnumDef named `name`, or None.  The first one recorded wins, as in
 # enum_variant_index.
-pub fn enum_find_node(ctx: @&ParseCtx, name_sv: StrView) -> *EnumDef
+pub fn enum_find_node(ctx: @&ParseCtx, name_sv: StrView) -> Option<*EnumDef>
     var e: *EnumDef = ctx.program_enums
     while e != null
         if enum_name_eq(e, name_sv)
-            return e
+            return Some(e)
         e = e.next
-    null
+    None
 
 # Index of the enum `name`, or None.  The first one recorded wins.
 pub fn enum_find(ctx: @&ParseCtx, name_sv: StrView) -> Option<i32>
@@ -3474,14 +3464,14 @@ pub fn enum_record_instance(ctx: @&ParseCtx, base: i32, name_sv: StrView, fields
 pub fn enum_variant_count(ctx: @&ParseCtx, ei: i32) -> i32
     enum_variant_count_node(enum_node_at(ctx, ei))
 
-# The first variant of enum `ei`, or null: a walk over every variant follows
-# `.next` from here, where enum_variant_fields(ctx, ei, vi) would restart the
-# list for each `vi`.
-pub fn enum_first_variant(ctx: @&ParseCtx, ei: i32) -> *EnumVariant
+# The first variant of enum `ei`, None without one: a walk over every variant
+# follows `.next` from here, where enum_variant_fields(ctx, ei, vi) would
+# restart the list for each `vi`.
+pub fn enum_first_variant(ctx: @&ParseCtx, ei: i32) -> Option<*EnumVariant>
     let e: *EnumDef = enum_node_at(ctx, ei)
     if e == null
-        return null
-    e.variants
+        return None
+    nonnull(e.variants)
 
 # Name of variant `vi` of enum `ei`.
 pub fn enum_variant_name(ctx: @&ParseCtx, ei: i32, vi: i32) -> StrView
@@ -3497,11 +3487,13 @@ pub fn enum_variant_kind(ctx: @&ParseCtx, ei: i32, vi: i32) -> VariantShape
         return VariantShape.Unit
     v.kind
 
-pub fn enum_variant_fields(ctx: @&ParseCtx, ei: i32, vi: i32) -> *StructField
+# Variant `vi` of enum `ei`'s payload fields; None for a unit variant or
+# no such variant.
+pub fn enum_variant_fields(ctx: @&ParseCtx, ei: i32, vi: i32) -> Option<*StructField>
     let v: *EnumVariant = enum_variant_at_node(enum_node_at(ctx, ei), vi)
     if v == null
-        return null
-    v.fields
+        return None
+    nonnull(v.fields)
 
 # LANGUAGE_SPEC §10.4: enum `ei`'s representation type (0: none) and the
 # discriminant bits of its variant `vi`.
@@ -3882,12 +3874,12 @@ pub fn primitive_type_from_name(name: StrView) -> TypeKind
 
 # `enum Slot<A, B>`'s parameters, as enum_def_header parsed them: reading
 # them back off the source after the name would split
-# `<T: Weigh>` at the space.  null for a concrete enum and an instance.
-pub fn generic_enum_params(ctx: @&ParseCtx, ei: i32) -> *TypeParam
+# `<T: Weigh>` at the space.  None for a concrete enum and an instance.
+pub fn generic_enum_params(ctx: @&ParseCtx, ei: i32) -> Option<*TypeParam>
     let e: *EnumDef = enum_node_at(ctx, ei)
     if e == null
-        return null
-    e.type_params
+        return None
+    nonnull(e.type_params)
 
 # How many type parameters generic enum `ei` declares
 # (`enum Two<A, B>` 2), 0 for a concrete enum or an instance.
@@ -3895,10 +3887,13 @@ pub fn enum_type_param_count(ctx: @&ParseCtx, ei: i32) -> i32
     if ei < 0 or not enum_is_generic(ctx, ei)
         return 0
     var n: i32 = 0
-    var tp: *TypeParam = generic_enum_params(ctx, ei)
-    while tp != null
-        n = n + 1
-        tp = tp.next
+    match generic_enum_params(ctx, ei)
+        Some(first) =>
+            var tp: *TypeParam = first
+            while tp != null
+                n = n + 1
+                tp = tp.next
+        None => pass
     n
 
 # The generic enum (`enum Slot<T>`) that alone declares variant
