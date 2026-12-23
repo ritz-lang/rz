@@ -31,9 +31,10 @@ import lib.merge.base { MergeBaseError, merge_bases }
 import lib.object.commit { CommitObject }
 import lib.object.id { ObjectId }
 import lib.odb.db { ObjectDb }
+import lib.odb.remembered { Remembered }
 import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
 import lib.pack.receive { MAX_RECEIVED_PACK_BYTES, PackReceiver, ReceiveError }
-import lib.pack.receive { SPOOL_THRESHOLD_BYTES, receive_pack }
+import lib.pack.receive { SPOOL_THRESHOLD_BYTES, VerifiedPack, receive_pack }
 import lib.proto.fetch { Deepen, FetchOptions, Negotiation, ShallowInfo }
 import lib.proto.v2 { Capabilities, LsRefsRequest, Ref, RequestCaps }
 import lib.refs { RefRecord, ReflogEntry }
@@ -133,6 +134,12 @@ pub struct FetchOutcome
     head_target: Option<String>     # the branch the remote's HEAD names
     head_id: Option<ObjectId>       # the commit the remote's HEAD holds
     url: String                     # the URL as FETCH_HEAD names it
+    remembered: Remembered          # tip objects the pack check already resolved
+
+impl FetchOutcome
+    # The tip objects, leaving this outcome with none. The caller owns them.
+    pub fn take_remembered(self: @&FetchOutcome) -> Remembered
+        self.remembered.take()
 
 # A server ready for requests: the transport, what it advertised, and what
 # each request says of this client.
@@ -160,14 +167,14 @@ pub fn fetch_into<S: Stream>(
         mark_listed_for_merge(@&fetched)
     else
         mark_upstream_for_merge(@&fetched, @config, @request.remote)
-    var repo: Repo = bring_objects<S>(ctx, @&session, @refs, request, @&fetched)?
+    var brought: Brought = bring_objects<S>(ctx, @&session, @refs, request, @&fetched)?
     transport<()>(session.remote.close())?
     let who: Identity = match Identity.for_reflog(@config, IdentRole.Committer)
         Ok(value) => value
         Err(e) => return Err(FetchCmdError.Ident(e))
     var rejected: bool = false
     for i in 0..fetched.len()
-        let change: Change = update_ref(@&repo, @fetched[i], request, @who)?
+        let change: Change = update_ref(@&brought.repo, @fetched[i], request, @who)?
         match change
             Rejected(_) => rejected = true
             _ => pass
@@ -177,12 +184,13 @@ pub fn fetch_into<S: Stream>(
         Update => write_fetch_head(ctx, @fetched, url.as_view())?
         Clone => pass
     var outcome = FetchOutcome {
-        report: fetch_report(@fetched, url.as_view(), repo.abbrev()),
+        report: fetch_report(@fetched, url.as_view(), brought.repo.abbrev()),
         rejected: rejected,
         fetched: fetched,
         head_target: None,
         head_id: None,
         url: url,
+        remembered: brought.remembered.take(),
     }
     for i in 0..refs.len()
         if refs[i].name.as_view().eq(HEAD_NAME)
@@ -247,6 +255,13 @@ fn open_session<S: Stream>(
         return Err(FetchCmdError.WrongHash)
     Ok(Session<S> { remote: remote, server: server, caps: caps })
 
+# A repository with the fetched pack open, and the tip objects the pack
+# check kept for the checkout that follows. A fetch that is not a clone
+# keeps none: it does not check a tree out.
+struct Brought
+    repo: Repo
+    remembered: Remembered
+
 # Receive what the fetched refs, and the tags that follow them, need; Ok
 # is the repository with the new pack open, every fetched object in it.
 fn bring_objects<S: Stream>(
@@ -255,15 +270,17 @@ fn bring_objects<S: Stream>(
     refs: @Vec<Ref>,
     request: @FetchRequest,
     fetched: @&Vec<Fetched>
-) -> Result<Repo, FetchCmdError>
+) -> Result<Brought, FetchCmdError>
     var repo: Repo = open_db()?
+    var remembered: Remembered = Remembered.new()
     var wants: Wants = Wants.new()
     for i in 0..fetched.len()
         match request.deepen
             Some(_) => wants.add(fetched[i].id)
             None => want_missing(@repo.objects, fetched[i].id, @&wants)?
     if wants.ids.len() > 0
-        receive<S>(ctx, session, @&repo, @wants.ids, request.deepen)?
+        let tip: Option<ObjectId> = checkout_tip(request, refs)
+        remembered = receive<S>(ctx, session, @&repo, @wants.ids, request.deepen, tip)?
         repo = open_db()?
     if request.follow_tags
         # Reopen only when a pack came in: a no-op fetch maps the packs once.
@@ -275,7 +292,18 @@ fn bring_objects<S: Stream>(
             Err(e) => return Err(FetchCmdError.Odb(e))
         if not present
             return Err(FetchCmdError.Incomplete(fetched[i].id))
-    Ok(repo)
+    Ok(Brought { repo: repo, remembered: remembered })
+
+# The commit a clone checks out, when the server's HEAD names one. A fetch
+# that does not check a tree out keeps nothing.
+fn checkout_tip(request: @FetchRequest, refs: @Vec<Ref>) -> Option<ObjectId>
+    match request.mode
+        Update => None
+        Clone =>
+            for i in 0..refs.len()
+                if refs[i].name.as_view().eq(HEAD_NAME)
+                    return refs[i].id
+            None
 
 # How git's config says to reach `url`. For ssh, the command line:
 # GIT_SSH_COMMAND, else `core.sshCommand`. For http(s), the Authorization
@@ -384,8 +412,9 @@ fn receive<S: Stream>(
     session: @&Session<S>,
     repo: @&Repo,
     wants: @Vec<ObjectId>,
-    deepen: Option<Deepen>
-) -> Result<(), FetchCmdError>
+    deepen: Option<Deepen>,
+    tip: Option<ObjectId>
+) -> Result<Remembered, FetchCmdError>
     var negotiation: Negotiation = Negotiation.new(span_from_vec<ObjectId>(wants))
     let boundary: @ShallowSet = repo.objects.shallow()
     negotiation.set_shallow(span_from_vec<ObjectId>(boundary.ids()), deepen)
@@ -402,10 +431,12 @@ fn receive<S: Stream>(
     let received: PackReceiver = transport<PackReceiver>(remote_fetch_pack<S, PackReceiver>(
         @&session.remote, @session.server, @session.caps, @&negotiation, @options, sink
     ))?
-    match receive_pack(received, pack_dir.as_view(), @repo.objects)
-        Ok(_) => pass
+    let pack_path: StrView = pack_dir.as_view()
+    var verified: VerifiedPack = match receive_pack(received, pack_path, @repo.objects, tip)
+        Ok(value) => value
         Err(e) => return Err(FetchCmdError.Receive(e))
-    update_boundary(ctx.git_dir(), boundary, negotiation.shallow_info())
+    update_boundary(ctx.git_dir(), boundary, negotiation.shallow_info())?
+    Ok(verified.take_remembered())
 
 # Write `boundary` moved by what the server's shallow-info said, under
 # `git_dir`; nothing when it said nothing.
@@ -477,7 +508,7 @@ fn follow_tags<S: Stream>(
             None => pass
     let received: bool = wants.ids.len() > 0
     if received
-        receive<S>(ctx, session, repo, @wants.ids, None)?
+        receive<S>(ctx, session, repo, @wants.ids, None, None)?
     var taken: Destinations = Destinations.of(fetched)
     for i in 0..follow.len()
         let tag: @Ref = @refs[follow[i]]

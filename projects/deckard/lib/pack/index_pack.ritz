@@ -11,9 +11,12 @@
 # Every length the sender controls is capped before it is used: the object
 # count by MAX_PACK_OBJECTS, each declared size by MAX_OBJECT_BYTES, a delta
 # chain by MAX_DELTA_DEPTH. No buffer is sized from a declared length.
+#
+# An ofs-delta is applied once from the inflated bytes the
+# walk kept. That result stays only while a later entry still names it.
 
 import ritzlib.file_mapping { MappedFile }
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
 import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -22,11 +25,14 @@ import ritzlib.strview { StrView }
 
 import squeeze.decompress { SqueezeError, ZlibPrefix, zlib_decode_prefix }
 
+import lib.object.commit { parse_commit }
 import lib.object.id { HashKind, ObjectId }
 import lib.object.object { ObjectKind, hash_object }
+import lib.object.tree { parse_tree }
+import lib.odb.remembered { Remembered }
 import lib.odb.store { ObjectBuf, ObjectStore }
 import lib.pack.base_cache { BaseCache }
-import lib.pack.delta { apply }
+import lib.pack.delta { apply, apply_into }
 import lib.pack.idx_write { IdxEntry, build_index, entry_crc }
 import lib.pack.install { pack_file_name }
 import lib.pack.mapped { ReadWindow }
@@ -35,6 +41,7 @@ import lib.pack.reader { PACK_HEADER_LEN, PackError, PackObjectType }
 import lib.pack.reader { pack_type_of, read_entry_header_at, read_ofs_distance_at }
 import lib.pack.reader { read_pack_header }
 import lib.pack.receive_error { ReceiveError }
+import lib.pack.retained { Retained }
 import lib.pack.spool { Checksum, ContentChecksum }
 import lib.pack.writer { append_whole_entry }
 
@@ -49,13 +56,16 @@ pub struct ThinTail
     tail: Vec<u8>
 
 # A pack that passed every check, with its index and, for a thin pack, what
-# completes it.
+# completes it. `remembered` holds objects of one tip the caller named,
+# already hashed, so a checkout can read them without inflating again.
+# Empty when the caller named no tip, or when an object did not fit.
 pub struct VerifiedPack
     name: String                    # pack-<hex of the trailer>
     index: Vec<u8>
     objects: i64
     appended: i64                   # outside bases appended to a thin pack
     thin: Option<ThinTail>
+    remembered: Remembered
 
 impl VerifiedPack
     # The name the pair is installed under, `pack-<hex>`.
@@ -74,21 +84,38 @@ impl VerifiedPack
     pub fn appended(self: @VerifiedPack) -> i64
         self.appended
 
+    # Objects of the tip this check was asked to keep, if any.
+    pub fn remembered(self: @VerifiedPack) -> @Remembered
+        @self.remembered
+
+    # Those objects, leaving this pack with none. The caller owns them.
+    pub fn take_remembered(self: @&VerifiedPack) -> Remembered
+        self.remembered.take()
+
 # Check `pack`, whose content `content` checksummed as it arrived, resolving
 # a thin pack's outside bases from `store`, and build its index. `mapped` is
 # the mapping `pack` views, if it is one: its pages are given back as the
-# check reads on. Writes nothing.
+# check reads on. Writes nothing. When `tip` is an object of this pack, the
+# result keeps that object's tree: each body is hashed again and kept only
+# when the hash is the id. A miss, a mismatch or a body that does not fit
+# leaves that object out and does not fail the pack.
 pub fn index_pack<S: ObjectStore>(
     kind: HashKind,
     pack: [u8],
     mapped: Option<@MappedFile>,
     content: @ContentChecksum,
-    store: @S
+    store: @S,
+    tip: Option<ObjectId>
 ) -> Result<VerifiedPack, ReceiveError>
     var indexer: Indexer = Indexer.new(kind, pack, mapped)
     indexer.read_entries(content)?
     resolve_all(@&indexer, store)?
-    indexer.finish()
+    let memo: Remembered = match tip
+        Some(id) => indexer.remember_tip(id)
+        None => Remembered.new()
+    var verified: VerifiedPack = indexer.finish()?
+    verified.remembered = memo
+    Ok(verified)
 
 # How an entry's object is stored.
 enum EntryForm
@@ -110,7 +137,7 @@ struct Walked
     entry: Entry
     data: Vec<u8>
 
-# An entry's object once its delta chain is resolved.
+# An entry's object once its id is known.
 struct Known
     id: ObjectId
     kind: ObjectKind
@@ -142,6 +169,7 @@ struct Indexer
     cache: BaseCache
     mapped: Option<@MappedFile>     # the spool `pack` views, when it is mapped
     window: ReadWindow
+    retained: Retained
 
 impl Indexer
     fn new(kind: HashKind, pack: [u8], mapped: Option<@MappedFile>) -> Indexer
@@ -157,7 +185,8 @@ impl Indexer
             by_id: hashmap_new<ObjectId, i64>(),
             outside: vec_new<Outside>(),
             outside_by_id: hashmap_new<ObjectId, i64>(),
-            cache: BaseCache.with_limit(DELTA_CACHE_BYTES)
+            cache: BaseCache.with_limit(DELTA_CACHE_BYTES),
+            retained: Retained.new()
         }
 
     # Walk the header's count of entries, inflating each to check its size,
@@ -181,11 +210,11 @@ impl Indexer
             at = entry.end
             self.entries.push(entry)
             self.known.push(None)
+            let body: [u8] = walked.data.as_view().as_bytes()
+            self.retained.push(body)
             match entry.form
-                Whole(kind) =>
-                    let body: [u8] = walked.data.as_view().as_bytes()
-                    self.record(self.entries.len - 1, kind, body, 0)?
-                OfsDelta(_) => pass
+                Whole(kind) => self.record(self.entries.len - 1, kind, body, 0)?
+                OfsDelta(base) => self.note_dependent(base)
                 RefDelta(_) => pass
         if at < entries_end
             return Err(ReceiveError.TrailingBytes(entries_end - at))
@@ -261,6 +290,17 @@ impl Indexer
             Some(mapped) => self.window.read(mapped, len)
             None => pass
 
+    # The inflated bytes of entry `index`: a copy of what the walk retained,
+    # or a fresh inflate when they were not.
+    fn inflated_entry(self: @&Indexer, index: i64, entry: @Entry) -> Result<Vec<u8>, ReceiveError>
+        match self.retained.stream(index)
+            Some(kept) =>
+                match owned_copy(kept)
+                    Some(copy) => return Ok(copy)
+                    None => pass
+            None => pass
+        self.inflate(entry)
+
     # Hash entry `index`'s resolved body, `depth` deltas from a whole object,
     # and remember its id; a second entry with the same id is refused.
     fn record(
@@ -279,7 +319,7 @@ impl Indexer
         self.known.set(index, Some(Known { id: id, kind: kind, depth: depth }))
         Ok(())
 
-    # True once entry `index`'s base has an id, so the entry can resolve.
+    # True once entry `index`'s base is resolved, so the entry can resolve.
     fn base_ready(self: @Indexer, index: i64) -> bool
         match self.entries.get(index).form
             Whole(_) => true
@@ -289,36 +329,169 @@ impl Indexer
                     None => false
             RefDelta(id) => self.by_id.contains(id) or self.outside_by_id.contains(id)
 
-    # How many deltas lie between entry `index`, whose base is ready, and a
-    # whole object: one more than its base. A base from outside the pack is
-    # whole.
-    fn chain_depth(self: @Indexer, index: i64) -> i64
-        let base: Option<i64> = match self.entries.get(index).form
-            Whole(_) => return 0
-            OfsDelta(offset) => self.offset_index(offset)
-            RefDelta(id) => self.by_id.get(id)
-        match base
-            Some(at) =>
-                match self.known.get(at)
-                    Some(known) => known.depth + 1
-                    None => unreachable("chain_depth is asked only once the base is resolved")
-            None => 1
+    # The entry at `base` gained one delta that names it. The base is already
+    # in the table: an ofs-delta points at an earlier offset.
+    fn note_dependent(self: @&Indexer, base: i64)
+        match self.offset_index(base)
+            Some(at) => self.retained.add_dependent(at)
+            None => pass
 
     # Resolve one pass: every unresolved entry whose base is ready. Returns
     # how many resolved. A chain deeper than MAX_DELTA_DEPTH is refused
     # however its entries are ordered, so the passes are bounded by the cap,
-    # not by the pack.
+    # not by the pack. While the walk's bytes
+    # are still held, a delta is applied once from those bytes. Its result
+    # is kept only when a later entry still uses it as a base.
     fn resolve_pass(self: @&Indexer) -> Result<i64, ReceiveError>
         var resolved: i64 = 0
+        var scratch: Vec<u8> = vec_with_cap<u8>(4096)
         for i in 0..self.entries.len
-            if self.known.get(i).is_none() and self.base_ready(i)
-                let depth: i64 = self.chain_depth(i)
-                if depth > MAX_DELTA_DEPTH
-                    return Err(ReceiveError.Pack(PackError.DeltaTooDeep(MAX_DELTA_DEPTH)))
+            if self.known.get(i).is_some() or not self.base_ready(i)
+                continue
+            if self.can_apply_kept(i)
+                let kind: ObjectKind = self.apply_kept(i, @&scratch)?
+                self.remember(i, kind, scratch.as_view().as_bytes())?
+            else
                 let object: Resolved = self.body_of(i, 0)?
-                self.record(i, object.kind, object.body.as_view().as_bytes(), depth)?
-                resolved += 1
+                self.remember(i, object.kind, object.body.as_view().as_bytes())?
+            resolved += 1
         Ok(resolved)
+
+    # Record entry `index`, then drop its base's retained body once nothing
+    # unresolved still names it, and keep this result when something does.
+    fn remember(
+        self: @&Indexer,
+        index: i64,
+        kind: ObjectKind,
+        body: [u8]
+    ) -> Result<(), ReceiveError>
+        let depth: i64 = self.pending_depth(index)
+        if depth > MAX_DELTA_DEPTH
+            return Err(ReceiveError.Pack(PackError.DeltaTooDeep(MAX_DELTA_DEPTH)))
+        self.record(index, kind, body, depth)?
+        self.retained.hold(index, body)
+        self.release_base(index)
+        Ok(())
+
+    # True when entry `index`'s base bytes and its instructions are both
+    # still in hand, so the delta can be applied without inflating again.
+    fn can_apply_kept(self: @Indexer, index: i64) -> bool
+        if not self.retained.keeping()
+            return false
+        let entry: Entry = self.entries.get(index)
+        match entry.form
+            Whole(_) => false
+            OfsDelta(base) =>
+                match self.offset_index(base)
+                    Some(at) => self.object_view(at).is_some()
+                    None => false
+            RefDelta(id) =>
+                match self.by_id.get(id)
+                    Some(at) => self.object_view(at).is_some()
+                    None => self.outside_by_id.contains(id)
+
+    # How many deltas sit between entry `index` and a whole object, counting
+    # `index` when it is itself a delta. The base is already applied.
+    fn pending_depth(self: @Indexer, index: i64) -> i64
+        let entry: Entry = self.entries.get(index)
+        match entry.form
+            Whole(_) => 0
+            OfsDelta(base_off) =>
+                match self.offset_index(base_off)
+                    Some(at) => known_depth(self.known.get(at)) + 1
+                    None => 1
+            RefDelta(id) =>
+                match self.by_id.get(id)
+                    Some(at) => known_depth(self.known.get(at)) + 1
+                    None => 1
+
+    # Entry `at`'s resolved body, when it is in hand: a whole object's
+    # retained stream, or a delta result held for a later delta.
+    fn object_view(self: @Indexer, at: i64) -> Option<[u8]>
+        match self.entries.get(at).form
+            Whole(_) => self.retained.stream(at)
+            _ => self.retained.result(at)
+
+    # Entry `index`'s retained stream, or the unresolved error a delta applied
+    # from memory reports when it is gone.
+    fn kept_stream(self: @Indexer, index: i64) -> Result<[u8], ReceiveError>
+        match self.retained.stream(index)
+            Some(bytes) => Ok(bytes)
+            None => Err(unresolved(self.entries.get(index).offset))
+
+    # Entry `at`'s body in hand, for the delta at `offset`.
+    fn kept_object(self: @Indexer, at: i64, offset: i64) -> Result<[u8], ReceiveError>
+        match self.object_view(at)
+            Some(bytes) => Ok(bytes)
+            None => Err(unresolved(offset))
+
+    # Apply entry `index` onto its already-resolved base, writing the result
+    # into `scratch`. The base and the instructions are views.
+    fn apply_kept(
+        self: @Indexer,
+        index: i64,
+        scratch: @&Vec<u8>
+    ) -> Result<ObjectKind, ReceiveError>
+        let entry: Entry = self.entries.get(index)
+        match entry.form
+            Whole(_) => Err(unresolved(entry.offset))
+            OfsDelta(base_off) => self.apply_ofs_kept(index, base_off, scratch)
+            RefDelta(id) => self.apply_ref_kept(index, id, scratch)
+
+    fn apply_ofs_kept(
+        self: @Indexer,
+        index: i64,
+        base_off: i64,
+        scratch: @&Vec<u8>
+    ) -> Result<ObjectKind, ReceiveError>
+        let entry: Entry = self.entries.get(index)
+        let at: i64 = match self.offset_index(base_off)
+            Some(value) => value
+            None => return Err(ReceiveError.Pack(PackError.BadObjectHeader(entry.offset)))
+        let kind: ObjectKind = match self.known.get(at)
+            Some(known) => known.kind
+            None => return Err(unresolved(entry.offset))
+        let base: [u8] = self.kept_object(at, entry.offset)?
+        match apply_into(base, self.kept_stream(index)?, scratch)
+            Ok(_) => Ok(kind)
+            Err(why) => Err(ReceiveError.Pack(PackError.Delta(entry.offset, why)))
+
+    fn apply_ref_kept(
+        self: @Indexer,
+        index: i64,
+        id: ObjectId,
+        scratch: @&Vec<u8>
+    ) -> Result<ObjectKind, ReceiveError>
+        let entry: Entry = self.entries.get(index)
+        match self.by_id.get(id)
+            Some(at) =>
+                let kind: ObjectKind = match self.known.get(at)
+                    Some(known) => known.kind
+                    None => return Err(unresolved(entry.offset))
+                let base: [u8] = self.kept_object(at, entry.offset)?
+                match apply_into(base, self.kept_stream(index)?, scratch)
+                    Ok(_) => return Ok(kind)
+                    Err(why) => return Err(ReceiveError.Pack(PackError.Delta(entry.offset, why)))
+            None => pass
+        match self.outside_by_id.get(id)
+            Some(at) =>
+                let base: @Outside = @self.outside[at]
+                let instructions: [u8] = self.kept_stream(index)?
+                match apply_into(base.body.as_view().as_bytes(), instructions, scratch)
+                    Ok(_) => Ok(base.kind)
+                    Err(why) => Err(ReceiveError.Pack(PackError.Delta(entry.offset, why)))
+            None => Err(ReceiveError.Pack(PackError.MissingBase(id)))
+
+    # Entry `index` is resolved, so its base has one fewer dependent. Only an
+    # ofs-delta was counted as one, so only an ofs-delta releases.
+    fn release_base(self: @&Indexer, index: i64)
+        match self.entries.get(index).form
+            OfsDelta(base) =>
+                match self.offset_index(base)
+                    Some(at) => self.retained.release(at)
+                    None => pass
+            Whole(_) => pass
+            RefDelta(_) => pass
 
     # The object entry `index` resolves to, following its chain through the
     # cache. `depth` counts the deltas above it.
@@ -330,7 +503,7 @@ impl Indexer
                 owned.push_span(self.cache.body(cached))
                 return Ok(Resolved { kind: cached.kind, body: owned })
             None => pass
-        let data: Vec<u8> = self.inflate(@entry)?
+        let data: Vec<u8> = self.inflated_entry(index, @entry)?
         let resolved: Resolved = match entry.form
             Whole(kind) => Resolved { kind: kind, body: data }
             OfsDelta(base) =>
@@ -431,6 +604,91 @@ impl Indexer
                 return Err(unresolved(self.entries.get(i).offset))
         Ok(())
 
+    # The objects `tip` reaches, hashed again and kept only when the hash is
+    # the id the pack check installed. A blob or a tree is itself a tip. A
+    # commit keeps its tree and not its parents. A tag, a submodule commit
+    # and anything whose bytes are not the object are left out.
+    fn remember_tip(self: @&Indexer, tip: ObjectId) -> Remembered
+        var kept: Remembered = Remembered.new()
+        var stack: Vec<ObjectId> = vec_new<ObjectId>()
+        var seen: HashMap<ObjectId, bool> = hashmap_new<ObjectId, bool>()
+        var scratch: Vec<u8> = vec_with_cap<u8>(4096)
+        stack.push(tip)
+        while stack.len > 0
+            let id: ObjectId = stack.pop()
+            if seen.contains(id)
+                continue
+            seen.insert(id, true)
+            match self.materialize(id, @&scratch)
+                Some(object) =>
+                    let body: [u8] = object.body.as_view().as_bytes()
+                    self.push_children(object.kind, body, @&stack, @seen)
+                    kept.keep(id, object.kind, object.body)
+                None => pass
+        kept
+
+    # `id`'s body, copied, when it hashes to `id`. None when the pack has
+    # no such object, the bytes do not hash to it, or they cannot be built.
+    fn materialize(self: @&Indexer, id: ObjectId, scratch: @&Vec<u8>) -> Option<Resolved>
+        let index: i64 = match self.by_id.get(id)
+            Some(at) => at
+            None => return None
+        let known: Known = match self.known.get(index)
+            Some(value) => value
+            None => return None
+        let body: Vec<u8> = match self.copy_resolved(index, scratch)
+            Some(bytes) => bytes
+            None => return None
+        let hashed: ObjectId = match hash_object(self.kind, known.kind, body.as_view().as_bytes())
+            Ok(value) => value
+            Err(_) => return None
+        if not hashed.same(known.id)
+            return None
+        Some(Resolved { kind: known.kind, body: body })
+
+    # Entry `index`'s object bytes. A whole object or a base still held is
+    # copied from what the walk kept. A delta whose base is still in hand is
+    # applied once. Anything else is inflated again. None when that fails.
+    fn copy_resolved(self: @&Indexer, index: i64, scratch: @&Vec<u8>) -> Option<Vec<u8>>
+        match self.object_view(index)
+            Some(bytes) => return owned_copy(bytes)
+            None => pass
+        if self.can_apply_kept(index)
+            match self.apply_kept(index, scratch)
+                Ok(_) => return owned_copy(scratch.as_view().as_bytes())
+                Err(_) => pass
+        match self.body_of(index, 0)
+            Ok(resolved) => Some(resolved.body)
+            Err(_) => None
+
+    # The ids `body` names that a checkout of this tip will read. Children
+    # are collected before `body` is moved into the kept set.
+    fn push_children(
+        self: @Indexer,
+        kind: ObjectKind,
+        body: [u8],
+        stack: @&Vec<ObjectId>,
+        seen: @HashMap<ObjectId, bool>
+    )
+        match kind
+            Commit =>
+                match parse_commit(body, self.kind)
+                    Ok(commit) => push_unseen(stack, seen, commit.tree())
+                    Err(_) => pass
+            Tree =>
+                match parse_tree(body, self.kind)
+                    Ok(tree) =>
+                        for i in 0..tree.count()
+                            match tree.get(i)
+                                Some(entry) =>
+                                    let child: ObjectKind = entry.mode().object_kind()
+                                    if child == ObjectKind.Blob or child == ObjectKind.Tree
+                                        push_unseen(stack, seen, entry.id())
+                                None => pass
+                    Err(_) => pass
+            Blob => pass
+            Tag => pass
+
     # The index of the pack to install and, for a thin pack, what completes
     # it.
     fn finish(self: @&Indexer) -> Result<VerifiedPack, ReceiveError>
@@ -464,7 +722,8 @@ impl Indexer
             index: index,
             objects: rows.len,
             appended: used.len,
-            thin: thin
+            thin: thin,
+            remembered: Remembered.new()
         })
 
     # Append the outside bases `used` names after the last entry, adding
@@ -541,6 +800,24 @@ fn fetch_base<S: ObjectStore>(
             match why
                 NotFound(_) => Ok(false)
                 _ => Err(ReceiveError.Store(why))
+
+# How many deltas lie under a resolved entry.
+fn known_depth(known: Option<Known>) -> i64
+    match known
+        Some(value) => value.depth
+        None => unreachable("a depth is asked only once the base is resolved")
+
+# A copy of `from`, or None when the copy cannot be allocated.
+fn owned_copy(from: [u8]) -> Option<Vec<u8>>
+    var out: Vec<u8> = vec_with_cap<u8>(from.len)
+    if not out.push_span(from)
+        return None
+    Some(out)
+
+# Push `id` when the walk has not already queued it.
+fn push_unseen(stack: @&Vec<ObjectId>, seen: @HashMap<ObjectId, bool>, id: ObjectId)
+    if not seen.contains(id)
+        stack.push(id)
 
 # An entry whose chain never resolved, named by its offset.
 fn unresolved(offset: i64) -> ReceiveError

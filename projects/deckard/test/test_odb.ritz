@@ -3,7 +3,7 @@
 
 import ritzlib.errno { Errno }
 import ritzlib.fs { is_file, mkdir, path_dirname, path_join, remove_dir_all, write_file }
-import ritzlib.gvec { Vec }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span
@@ -13,7 +13,9 @@ import ritzlib.testlib { sandbox_path }
 
 import lib.object.id { HashKind, ObjectId }
 import lib.object.object { Object, ObjectKind }
+import lib.odb.db { ObjectDb }
 import lib.odb.loose { LooseStore }
+import lib.odb.remembered { Remembered }
 import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
 
 const HELLO_HEX: StrView = "ce013625030ba8dba906f756967f9e9ca394464a"
@@ -244,4 +246,52 @@ fn test_object_buf_fill_replaces_what_it_held() -> i32
     assert bytes.slice(0, 8).as_strview().eq("commit 1"), "the second header"
     assert bytes[8] == 0, "the NUL"
     assert bytes[9] == 120, "the second body"
+    0
+
+# A remembered blob is read back as the bytes that hash to its id. Taking
+# the set moves it, and an id that was not kept is absent.
+[[test]]
+fn test_object_db_reads_a_remembered_blob_and_misses_another() -> i32
+    let git: String = make_git_dir("odb-remembered")
+    var db: ObjectDb = match ObjectDb.open(git.as_view(), HashKind.Sha1)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the sandbox store opens"
+            return 1
+    let id: ObjectId = sha1(HELLO_HEX)
+    var body: Vec<u8> = vec_new<u8>()
+    body.push_view("hello\n")
+    var kept: Remembered = Remembered.new()
+    assert kept.keep(id, ObjectKind.Blob, body), "the hello blob fits"
+    var again: Vec<u8> = vec_new<u8>()
+    again.push_view("other\n")
+    assert not kept.keep(id, ObjectKind.Blob, again), "an id is kept once"
+    let moved: Remembered = kept.take()
+    assert kept.len() == 0, "take leaves the source empty"
+    assert kept.find(id).is_none(), "the source no longer has it"
+    assert moved.len() == 1, "take moves the one object"
+    db.adopt(moved)
+    var buf: ObjectBuf = ObjectBuf.new()
+    match db.read(id, @&buf)
+        Ok(obj) =>
+            assert obj.kind() == ObjectKind.Blob, "a blob"
+            assert obj.body().as_strview().eq("hello\n"), "the bytes that hash to the hello id"
+        Err(_) =>
+            assert false, "the remembered blob is read"
+    match db.contains(id)
+        Ok(present) =>
+            assert present, "contains reports it"
+        Err(_) =>
+            assert false, "contains succeeds"
+    let other: ObjectId = sha1("0000000000000000000000000000000000000000")
+    match db.read(other, @&buf)
+        Ok(_) =>
+            assert false, "an id that was not kept is absent"
+        Err(e) =>
+            match e
+                NotFound(_) => pass
+                _ =>
+                    assert false, "absence, not another failure"
+    let root: String = string_from(path_dirname(git.as_view()))
+    remove_dir_all(root.as_view())
     0

@@ -11,9 +11,10 @@ import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 
 import lib.object.id { HashKind, ObjectId }
-import lib.object.object { Object }
+import lib.object.object { Object, decode_object }
 import lib.odb.loose { LooseStore }
 import lib.odb.packed { PackedStore }
+import lib.odb.remembered { Remembered }
 import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
 import lib.pack.idx { PrefixError, combine_prefix_matches }
 import lib.shallow { ShallowSet }
@@ -24,6 +25,7 @@ pub struct ObjectDb
     loose: LooseStore
     packed: PackedStore
     shallow: ShallowSet
+    remembered: Remembered          # objects a checkout already resolved; empty until adopted
 
 impl ObjectDb
     # Open the stores under `git_dir` and read its shallow boundary. Err when
@@ -35,7 +37,17 @@ impl ObjectDb
         let shallow: ShallowSet = match ShallowSet.read(git_dir, kind)
             Ok(value) => value
             Err(e) => return Err(OdbError.Shallow(e))
-        Ok(ObjectDb { loose: loose, packed: packed, shallow: shallow })
+        Ok(ObjectDb {
+            loose: loose,
+            packed: packed,
+            shallow: shallow,
+            remembered: Remembered.new()
+        })
+
+    # Keep `remembered` for reads that follow. An id kept here was hashed to
+    # that id by the pack check. One that was not is read from the packs.
+    pub fn adopt(self: @&ObjectDb, remembered: Remembered)
+        self.remembered = remembered
 
     # The commits this repository holds without their parents.
     pub fn shallow(self: @ObjectDb) -> @ShallowSet
@@ -63,6 +75,16 @@ impl ObjectDb
         let loose: Option<ObjectId> = self.loose.resolve_prefix(prefix)?
         combine_prefix_matches(packed, loose)
 
+# Copy `id` from `remembered` into `buf` when it was kept. True means `buf`
+# holds the framed object and the caller should decode it. A decode that
+# fails is not this object's bytes: the caller reads the pack instead.
+fn remembered_into(remembered: @Remembered, id: ObjectId, buf: @&ObjectBuf) -> bool
+    match remembered.find(id)
+        Some(stored) =>
+            buf.fill(stored.kind(), stored.body())
+            true
+        None => false
+
 # True when a loose read found nothing, so the packs are worth trying.
 fn loose_missed(e: @OdbError) -> bool
     match e
@@ -74,17 +96,21 @@ impl ObjectStore for ObjectDb
         match self.loose.read(id, buf)
             Ok(obj) => Ok(obj)
             Err(reason) =>
-                if loose_missed(@reason)
-                    self.packed.read(id, buf)
-                else
-                    Err(reason)
+                if not loose_missed(@reason)
+                    return Err(reason)
+                if remembered_into(@self.remembered, id, buf)
+                    match decode_object(buf.view())
+                        Ok(obj) => return Ok(obj)
+                        Err(_) => pass
+                self.packed.read(id, buf)
 
     fn contains(self: @ObjectDb, id: ObjectId) -> Result<bool, OdbError>
         let present: bool = self.loose.contains(id)?
         if present
-            Ok(true)
-        else
-            self.packed.contains(id)
+            return Ok(true)
+        if self.remembered.find(id).is_some()
+            return Ok(true)
+        self.packed.contains(id)
 
     fn is_shallow(self: @ObjectDb, id: ObjectId) -> bool
         self.shallow.has(id)

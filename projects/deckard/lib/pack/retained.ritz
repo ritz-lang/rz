@@ -1,0 +1,101 @@
+# pack/retained: the bytes a pack check keeps so each delta is applied once,
+# from memory, instead of inflating its base and instructions again.
+#
+# Two stores, each capped. The walk's inflated streams are kept in entry
+# order until one does not fit; then every stream is dropped and none is kept
+# after, and resolution inflates from the pack. A delta's resolved body is
+# kept only while a later delta still names it as a base.
+
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
+
+# Bytes of inflated streams kept.
+const STREAM_LIMIT: i64 = 536870912
+
+# Bytes of delta results kept at once.
+const RESULT_LIMIT: i64 = 536870912
+
+# Per entry, indexed as the pack's entries are.
+pub struct Retained
+    streams: Vec<u8>                # every entry's inflated stream, concatenated
+    starts: Vec<i64>                # where entry i's stream starts in `streams`
+    lens: Vec<i64>                  # its length
+    keeping: bool                   # false once a stream did not fit
+    results: Vec<Option<Vec<u8>>>   # a delta's resolved body, while one is held
+    dependents: Vec<i64>            # unresolved deltas naming the entry as their base
+    result_bytes: i64
+
+impl Retained
+    pub fn new() -> Retained
+        Retained {
+            streams: vec_new<u8>(),
+            starts: vec_new<i64>(),
+            lens: vec_new<i64>(),
+            keeping: true,
+            results: vec_new<Option<Vec<u8>>>(),
+            dependents: vec_new<i64>(),
+            result_bytes: 0
+        }
+
+    # Add the next entry, whose stream inflated to `data`.
+    pub fn push(self: @&Retained, data: [u8])
+        self.starts.push(self.streams.len())
+        self.lens.push(data.len)
+        self.results.push(None)
+        self.dependents.push(0)
+        if not self.keeping
+            return
+        let fits: bool = data.len <= STREAM_LIMIT - self.streams.len()
+        if not fits or not self.streams.push_span(data)
+            self.keeping = false
+            self.streams = vec_new<u8>()
+
+    # Entry `index`'s inflated stream, while streams are kept.
+    pub fn stream(self: @Retained, index: i64) -> Option<[u8]>
+        if not self.keeping
+            return None
+        let start: i64 = self.starts.get(index)
+        Some(self.streams.as_view().as_bytes().slice(start, start + self.lens.get(index)))
+
+    # True while every entry's stream is in hand.
+    pub fn keeping(self: @Retained) -> bool
+        self.keeping
+
+    # Entry `base` gained one delta that names it.
+    pub fn add_dependent(self: @&Retained, base: i64)
+        self.dependents.set(base, self.dependents.get(base) + 1)
+
+    # Keep `body` as entry `index`'s result when a later delta still names
+    # it and it fits. A result that does not fit is not kept; those deltas
+    # rebuild it.
+    pub fn hold(self: @&Retained, index: i64, body: [u8])
+        if self.dependents.get(index) <= 0
+            return
+        if body.len > RESULT_LIMIT - self.result_bytes
+            return
+        var owned: Vec<u8> = vec_with_cap<u8>(body.len)
+        if not owned.push_span(body)
+            return
+        self.result_bytes += body.len
+        self.results.set(index, Some(owned))
+
+    # Entry `index`'s held result.
+    pub fn result(self: @Retained, index: i64) -> Option<[u8]>
+        match @self.results[index]
+            Some(body) => Some(body.as_view().as_bytes())
+            None => None
+
+    # One delta naming entry `base` is resolved. A held result that no
+    # delta names any longer is dropped.
+    pub fn release(self: @&Retained, base: i64)
+        let left: i64 = self.dependents.get(base)
+        if left <= 0
+            return
+        self.dependents.set(base, left - 1)
+        if left > 1
+            return
+        let freed: i64 = match @self.results[base]
+            Some(body) => body.len()
+            None => return
+        self.result_bytes -= freed
+        self.results.set(base, None)
