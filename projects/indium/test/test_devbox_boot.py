@@ -52,11 +52,11 @@ HELLO = INDIUM / "test" / "fixtures" / "hello.ritz"
 DEVBOX_PKG = INDIUM / "test" / "fixtures" / "devbox-pkg"
 
 
-def _make_n(*args: str) -> str:
+def _make_n(target: str, *args: str) -> str:
     env = {k: v for k, v in os.environ.items()
            if k not in ("COMPILER", "MAKEFLAGS", "MAKELEVEL")}
     return subprocess.run(
-        ["make", "-n", "-C", str(INDIUM), "shell-image",
+        ["make", "-n", "-C", str(INDIUM), target,
          "RITZ1_MAKE=echo MAKE-RITZ1", *args],
         capture_output=True, text=True, check=True, env=env,
     ).stdout
@@ -66,7 +66,7 @@ def _make_n(*args: str) -> str:
 def test_shell_image_packs_the_dev_box_inputs():
     """The Indium image carries the link inputs, the src layer and /home;
     the toolchain ELFs come from the Indium plan."""
-    out = _make_n("RITZ1_BIN=/nonexistent/ritz1")
+    out = _make_n("shell-image", "RITZ1_BIN=/nonexistent/ritz1")
     for want in (
         "ritz_start.harland.x86_64.o:/lib/ritz_start.o",
         "linker_pie.ld:/lib/linker_pie.ld",
@@ -86,6 +86,18 @@ def test_shell_image_packs_the_dev_box_inputs():
     assert "src_layer.py stage" in out, out
     # /home is a real directory in the image, so it is writable on the guest.
     assert "mkdir -p build/devbox-home" in out, out
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
+def test_image_of_a_staged_os_layer_builds_no_os_code():
+    """OS_LAYER=DIR packs build_os.sh's binaries, whole image and all, into
+    the caller's BUILD_DIR."""
+    out = _make_n("image", "OS_LAYER=/layer", "BUILD_DIR=/mine")
+    for want in ("--bin-dir /layer/initramfs ", "--test-dir /layer/initramfs-test ",
+                 "--layer /mine/src/src.tar", "--output /mine/indium-initramfs.tar.new"):
+        assert want in out, f"missing {want}:\n{out}"
+    for never in ("indium_build.py stage", "MAKE-RITZ1", "harland kernel"):
+        assert never not in out, f"{never} runs:\n{out}"
 
 
 def test_smoke_is_the_boot_test_and_drives_the_dev_box_session():

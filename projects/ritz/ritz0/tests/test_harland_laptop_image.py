@@ -1,25 +1,23 @@
 """The Acer laptop boot stick target and its QEMU rehearsal (AGAST #5294).
 
 `make -C projects/harland laptop-img` runs tools/build_laptop_image.sh, which
-puts the UEFI loader, the kernel, the initramfs (rzsh, ls, rz) and the boot
-command line `-- mode=shell` on a GPT + FAT32 ESP; `make test-laptop` boots that exact image as the Acer will.
-`make laptop-prism-img` builds the same stick with LAPTOP_MODE=prism: the
-command line `-- mode=prism-session`, the v1 desktop's art in the initramfs
-and the loader's splash on the ESP (AGAST #6308); `make test-laptop-prism`
-logs in to that desktop on the Acer machine.
+puts the UEFI loader, the kernel, the Indium image and the boot command line
+`-- mode=shell` on a GPT + FAT32 ESP; `make test-laptop` boots that exact
+image as the Acer will. `make laptop-prism-img` builds the same stick with
+LAPTOP_MODE=prism: the command line `-- mode=prism-session` and the loader's
+splash on the ESP (AGAST #6308); `make test-laptop-prism` logs in to that
+desktop on the Acer machine.
 The rehearsal itself needs QEMU and a full OS build, so its real proof is the
 make target; these tests pin the wiring and assemble the image against a fake
 OS layer, with no QEMU or compiler.
 """
 
 import importlib.util
-import io
 import os
 import re
 import shutil
 import subprocess
 import sys
-import tarfile
 from pathlib import Path
 
 import pytest
@@ -57,8 +55,18 @@ def test_the_rehearsal_boots_the_image_file_with_the_acer_machine():
         assert flag in script, flag
     # The commands Aaron types, and the framebuffer check over QMP.
     assert "fbcon_screen.py" in script
-    assert "'l s spc slash ret'" in script
+    assert "'l s spc slash s r c slash r z ret'" in script
     assert "'e c h o spc h i ret'" in script
+
+
+@pytest.mark.parametrize("script", ["test_laptop_boot.sh", "test_laptop_klog_boot.sh", "test_laptop_prism_boot.sh"])
+def test_the_rehearsals_have_no_network(script):
+    # QEMU adds a NIC to a machine that names none; Harland drives none of
+    # the Acer's.
+    boots = [b for b in (HARLAND / "tools" / script).read_text().split("qemu-system-x86_64 -audio none")[1:]]
+    assert boots
+    for boot in boots:
+        assert "-nic none" in boot.split("-device", 1)[0], script
 
 
 @pytest.mark.integration
@@ -87,12 +95,18 @@ def _fake_tree(tmp_path):
     inv = root / "projects" / "harland" / "inventory"
     tools.mkdir(parents=True)
     inv.mkdir(parents=True)
-    for f in ("build_laptop_image.sh", "mkinitramfs.py"):
-        shutil.copy(HARLAND / "tools" / f, tools / f)
-    # mkinitramfs.py names the image's version (INDIUM_VERSION here: no git).
-    (root / "projects" / "indium" / "tools").mkdir(parents=True)
-    shutil.copy(HARLAND.parent / "indium" / "tools" / "indium_version.py",
-                root / "projects" / "indium" / "tools" / "indium_version.py")
+    shutil.copy(HARLAND / "tools" / "build_laptop_image.sh", tools / "build_laptop_image.sh")
+    # A fake Indium: `image` and the loader's splash, from the OS layer it is
+    # given, each recording that layer.
+    (root / "projects" / "indium").mkdir(parents=True)
+    (root / "projects" / "indium" / "Makefile").write_text(
+        "image:\n"
+        "\t@mkdir -p $(BUILD_DIR)\n"
+        "\t@echo 'indium image of $(OS_LAYER)' > $(BUILD_DIR)/indium-initramfs.tar\n"
+        "$(BUILD_DIR)/art/boot-splash/.stamp:\n"
+        "\t@mkdir -p $(@D)\n"
+        "\t@echo splash > $(@D)/splash-1080.xrgb\n"
+        "\t@touch $@\n")
     esp_path = inv / "esp_image.py"
     shutil.copy(HARLAND / "inventory" / "esp_image.py", esp_path)
     # A fake OS layer: what build_os.sh stages in out/<compiler>/<profile>/.
@@ -123,8 +137,7 @@ def test_build_laptop_image_assembles_the_esp(tmp_path):
     tools, esp_path, required = _fake_tree(tmp_path)
     img = tmp_path / "laptop.img"
     r = subprocess.run(["bash", str(tools / "build_laptop_image.sh"), str(img), "48"],
-                       capture_output=True, text=True,
-                       env={**os.environ, "INDIUM_VERSION": "1.0.0-dev+0123456789ab"})
+                       capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
     assert str(img) in r.stdout and "bytes" in r.stdout
 
@@ -138,20 +151,15 @@ def test_build_laptop_image_assembles_the_esp(tmp_path):
                      (HARLAND / "kernel/src/klog.ritz").read_text(), re.M)
     assert "harland/kernel-log" in files
     assert files["harland/kernel.log"] == bytes(int(ring.group(1)))
-    with tarfile.open(fileobj=io.BytesIO(files["harland/initramfs.tar"])) as tar:
-        names = set(tar.getnames())
-    assert "./bin/init" in names, "the default init is /bin/init"
+    # Indium's image of the staged OS layer, byte for byte.
+    assert files["harland/initramfs.tar"] == f"indium image of {tools.parent / 'out'}\n".encode()
     # Init's mode is the boot command line's: the stick boots to rzsh.
     assert files["harland/cmdline"] == b"-- mode=shell\n"
-    for name in required:
-        assert f"./bin/{name}" in names, name
+    assert not [n for n in files if "splash" in n], "a splash would hide the loader's stage ladder"
 
 
 # The Prism stick (LAPTOP_MODE=prism, `make laptop-prism-img`): the same ESP
-# with the v1 desktop's art in the initramfs, the loader's boot splash on the
-# ESP and the command line init reads as the desktop.
-
-INDIUM = HARLAND.parent / "indium"
+# with the loader's boot splash and the command line init reads as the desktop.
 
 
 def test_the_makefile_has_the_prism_stick_targets_and_lists_them():
@@ -179,47 +187,20 @@ def test_the_prism_rehearsal_boots_the_image_on_the_acer_machine_into_the_deskto
     assert "prism_session.py" in script and "--laptop" in script
 
 
-def _fake_prism_tree(tmp_path):
-    """_fake_tree plus the art tools and assets the Prism stick converts."""
-    tools, esp_path, required = _fake_tree(tmp_path)
-    root = tools.parents[2]
-    itools = root / "projects" / "indium" / "tools"
-    for f in ("prism_art.py", "splash_art.py"):
-        shutil.copy(INDIUM / "tools" / f, itools / f)
-    for f in ("splash_screen.py", "fbcon_screen.py"):
-        shutil.copy(HARLAND / "tools" / f, tools / f)
-    (root / "projects" / "harland" / "boot_abi" / "src").mkdir(parents=True)
-    shutil.copy(HARLAND / "boot_abi" / "src" / "splash.ritz",
-                root / "projects" / "harland" / "boot_abi" / "src" / "splash.ritz")
-    shutil.copytree(INDIUM / "assets", root / "projects" / "indium" / "assets")
-    return tools, esp_path, required
-
-
 @pytest.mark.integration
 def test_build_laptop_image_prism_mode_ships_the_desktop(tmp_path):
-    tools, esp_path, required = _fake_prism_tree(tmp_path)
+    tools, esp_path, required = _fake_tree(tmp_path)
     assert "prism_session" in required, "the Prism stick insists on the v1 desktop"
     img = tmp_path / "laptop-prism.img"
     r = subprocess.run(["bash", str(tools / "build_laptop_image.sh"), str(img)],
-                       capture_output=True, text=True,
-                       env={**os.environ, "INDIUM_VERSION": "1.0.0-dev+0123456789ab",
-                            "LAPTOP_MODE": "prism"})
+                       capture_output=True, text=True, env={**os.environ, "LAPTOP_MODE": "prism"})
     assert r.returncode == 0, r.stdout + r.stderr
 
     files = _load_esp_image(esp_path).read_files(img)
     # init dispatches on the word the laptop image boots.
     assert files["harland/cmdline"] == b"-- mode=prism-session\n"
-    # The loader's boot splash, every size its table lists.
-    splashes = sorted(n for n in files if re.fullmatch(r"harland/splash-\d+\.xrgb", n))
-    assert splashes, sorted(files)
-    with tarfile.open(fileobj=io.BytesIO(files["harland/initramfs.tar"])) as tar:
-        names = set(tar.getnames())
-        wallpaper = tar.extractfile("./usr/share/indium/indium-wallpaper.png").read()
-        splash = tar.extractfile("./usr/share/indium/indium.xrgb").read()
-    assert "./bin/init" in names
-    assert "./bin/prism_session" in names
-    assert wallpaper == (INDIUM / "assets" / "indium-wallpaper.png").read_bytes()
-    assert len(splash) > 8, "the session's splash is the decoded art"
+    assert files["harland/splash-1080.xrgb"] == b"splash\n"
+    assert files["harland/initramfs.tar"].startswith(b"indium image of ")
 
 
 @pytest.mark.integration

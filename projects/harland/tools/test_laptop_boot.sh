@@ -9,14 +9,18 @@
 #   remapping and x2APIC GA mode (its AMD-Vi, IVRS), an EPYC-Rome CPU (Zen 2,
 #   the Mendocino core), a qemu-xhci + usb-kbd as the only keyboard
 #   (i8042 off: the bar is a USB keyboard), the stick on a second qemu-xhci
-#   as USB mass storage (the Acer has three xHCI functions and no SATA), and
-#   `-serial none` (the Acer has no UART: the framebuffer is the console).
+#   as USB mass storage (the Acer has three xHCI functions and no SATA),
+#   `-serial none` (the Acer has no UART: the framebuffer is the console), and
+#   no NIC and no storage disk: Harland drives neither of the Acer's radios,
+#   and leaves the Ubuntu on its NVMe alone.
 #
 # The image is the one Aaron writes with dd/Etcher, not a vvfat directory:
-# a raw GPT image with the loader, the kernel and the shell initramfs on its
+# a raw GPT image with the loader, the kernel and the Indium image on its
 # ESP. tools/fbcon_screen.py reads the framebuffer over QMP and types over
 # QMP send-key; the boot passes only if:
-#   - rzsh's prompt appears, and `ls /` lists bin, `echo hi` prints hi;
+#   - rzsh's prompt appears, `ls /src/rz` lists the monorepo and `echo hi`
+#     prints hi;
+#   - the services' log says netd found no NIC and svcd let it stay stopped;
 #   - the log the kernel saved to \harland\kernel.log on the stick (the
 #     screen scrolls faster than it can be read back) has the banner, the
 #     "No COM1" probe and the framebuffer console line; 8 CPUs from the MADT,
@@ -141,14 +145,11 @@ check_kernel_log() {
     return "$r"
 }
 
-# check_failed_boot SRC_IMG: a fresh image plus \harland\fault-kernel-reserve
-# stops at the reserve step. Its log must name that step, with the EFI status,
+# check_failed_boot: $WORK/fail.img, a copy of the stick made before it booted,
+# stops at the reserve step once it has \harland\fault-kernel-reserve. Its log must name that step, with the EFI status,
 # and nothing past it.
 check_failed_boot() {
-    local src="$1" img="$WORK/fail.img" serial="$WORK/fail-serial.log" log="$WORK/fail-boot.log" r=0
-    local mib=$(( $(stat -c %s "$src") / (1024 * 1024) ))
-    SKIP_BUILD=1 bash "$HARLAND_DIR/tools/build_laptop_image.sh" "$img" "$mib" >/dev/null \
-        || { echo "FAIL: cannot build the failing image"; return 1; }
+    local img="$WORK/fail.img" serial="$WORK/fail-serial.log" log="$WORK/fail-boot.log" r=0
     : > "$WORK/empty"
     python3 "$HARLAND_DIR/inventory/esp_image.py" put "$img" harland/fault-kernel-reserve "$WORK/empty" \
         || { echo "FAIL: cannot add the fault marker to the failing image"; return 1; }
@@ -162,7 +163,7 @@ check_failed_boot() {
     # The serial log is only the test's stop signal (watch for the loader's
     # FATAL); the evidence is the file it leaves on the stick.
     timeout "$TIMEOUT" qemu-system-x86_64 -audio none \
-        -machine q35,i8042=off "${ACCEL_ARGS[@]}" -smp 8 -m 4G \
+        -machine q35,i8042=off "${ACCEL_ARGS[@]}" -smp 8 -m 4G -nic none \
         "${iommu[@]}" \
         -display none -vga std -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${fvars[@]}" \
@@ -204,19 +205,21 @@ check_failed_boot() {
     return "$r"
 }
 
+# Before the good boot writes its log to the stick.
+cp "$IMAGE" "$WORK/fail.img" || setup_error "cannot copy $IMAGE"
+
 # The IOMMU first: it must exist before the PCI devices it remaps (as
-# tools/test_irq_dest_boot.sh's amdvi boot does). resolvd reports its lease
-# servers about when rzsh first prompts, sometimes on the prompt's line: once
-# both are out, Enter gets a prompt nothing else writes to.
+# tools/test_irq_dest_boot.sh's amdvi boot does).
 python3 "$SCRIPT_DIR/fbcon_screen.py" watch --qmp "$WORK/qmp.sock" --shots "$WORK" \
     --timeout "$TIMEOUT" --poll 0.35 \
-    --send '(?sm)lease servers:.*^rzsh>|^rzsh> .*lease servers:' 'ret' \
-    --send '(?m)^rzsh>$' 'l s spc slash ret' \
-    --send '(?s)rzsh> ls /\n.*\bbin\b.*\nrzsh>' 'e c h o spc h i ret' \
+    --send '(?m)^rzsh>$' 'l s spc slash s r c slash r z ret' \
+    --send '(?s)rzsh> ls /src/rz\n.*\bprojects\b.*\nrzsh>' 'c a t spc slash r u n slash s v c d dot l o g ret' \
+    --send '(?s)netd exited 0; not restarted.*\nrzsh>' 'e c h o spc h i ret' \
+    --expect '\[netd\] no NIC on this machine: nothing to drive' \
     --expect '(?m)^rzsh> echo hi\nhi$' \
     --absent 'KERNEL PANIC|!!! EXCEPTION !!!' -- \
     qemu-system-x86_64 -audio none \
-        -machine q35,i8042=off "${ACCEL_ARGS[@]}" -smp 8 -m 4G \
+        -machine q35,i8042=off "${ACCEL_ARGS[@]}" -smp 8 -m 4G -nic none \
         "${iommu[@]}" \
         -display none -vga std -serial none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
@@ -233,11 +236,11 @@ if [ "$rc" -ne 0 ]; then
     echo "------------------------------------"
     exit "$rc"
 fi
-echo "PASS: the laptop stick booted to rzsh on the framebuffer; ls / and echo hi ran"
+echo "PASS: the laptop stick booted to rzsh on the framebuffer; ls /src/rz and echo hi ran, with no NIC"
 
 status=0
 check_good_boot_log "$IMAGE" || status=1
 check_kernel_log "$IMAGE" || status=1
-check_failed_boot "$IMAGE" || status=1
+check_failed_boot || status=1
 [ "$status" = 0 ] && echo "PASS: \\harland-boot.log records the good boot and the failed one"
 exit "$status"

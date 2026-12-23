@@ -3,19 +3,20 @@
 #
 # The image is what `dd` or Etcher writes to a USB stick: a protective MBR,
 # a GPT and one FAT32 EFI System Partition holding BOOTX64.EFI at the
-# removable-media path, the kernel, the initramfs (every staged /bin) and the
-# boot command line at the \harland\ paths the loader reads. Nothing else
-# is needed on the stick: BOOTX64.EFI reads the initramfs into boot memory,
-# so the kernel needs no storage driver.
+# removable-media path, the kernel, the Indium image and the boot command
+# line at the \harland\ paths the loader reads. Nothing else is needed on
+# the stick: BOOTX64.EFI reads the image into boot memory, so the kernel
+# needs no storage driver.
 #
-# LAPTOP_MODE picks what /bin/init starts:
+# The Indium image is projects/indium's own (`make image`): every staged
+# /bin, /src/rz, the toolchain's link inputs in /lib and the desktop's art.
+# Both modes boot it; LAPTOP_MODE picks only the command line:
 #   shell  `-- mode=shell`: rzsh on the framebuffer console (the default).
 #   prism  `-- mode=prism-session`: the v1 Prism desktop, /bin/prism_session
-#          (splash, login, wallpaper, tiled terminals). The initramfs also
-#          carries the session's art at /usr/share/indium (the splash decoded
-#          by indium's prism_art.py, and the wallpaper), and the ESP the
-#          loader's boot splash at \harland\splash-*.xrgb (splash_art.py),
-#          as `make -C projects/indium prism-image` lays them out.
+#          (splash, login, wallpaper, tiled terminals), and the loader's boot
+#          splash on the ESP at \harland\splash-*.xrgb. The shell stick has no
+#          splash: it would hide the loader's stage ladder.
+# Editing \harland\cmdline on the stick changes the mode.
 #
 # The stick keeps the kernel's log, for a machine with no serial port and no
 # keyboard: \harland\kernel-log asks the kernel to write it, over the
@@ -48,6 +49,7 @@ EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 
 command -v python3 >/dev/null || setup_error "python3 not found"
+command -v make >/dev/null || setup_error "make not found"
 
 LAPTOP_MODE="${LAPTOP_MODE:-shell}"
 case "$LAPTOP_MODE" in
@@ -60,9 +62,10 @@ INDIUM_DIR="$(dirname "$HARLAND_DIR")/indium"
 OUT="${1:-$HARLAND_DIR/build/laptop.img}"
 size_args=()
 [ -n "${2:-}" ] && size_args=(--size-mib "$2")
-TAR="$HARLAND_DIR/build/laptop-$LAPTOP_MODE-initramfs.tar"
+INDIUM_BUILD="$HARLAND_DIR/build/laptop-indium"     # not indium's own build/, which `make shell` packs
+TAR="$INDIUM_BUILD/indium-initramfs.tar"
 CMDLINE="$HARLAND_DIR/build/laptop-$LAPTOP_MODE-cmdline"
-ART="$HARLAND_DIR/build/laptop-art"
+SPLASHES="$INDIUM_BUILD/art/boot-splash"
 KLOG_MARKER="$HARLAND_DIR/build/laptop-kernel-log"
 KLOG_FILE="$HARLAND_DIR/build/laptop-kernel.log"
 KLOG_BYTES=49152                # the kernel's whole log ring (klog.ritz RING_BUFFER_SIZE)
@@ -79,31 +82,20 @@ if [ "$LAPTOP_MODE" = prism ]; then
     [ -f "$INITRAMFS_BIN/prism_session.elf" ] || setup_error "not built: $INITRAMFS_BIN/prism_session.elf"
 fi
 
-mkdir -p "$(dirname "$OUT")" "$(dirname "$TAR")"
+mkdir -p "$(dirname "$OUT")" "$INDIUM_BUILD"
 
-# The Prism stick's art: the session's splash and wallpaper in the
-# initramfs, the loader's splash sizes on the ESP.
-art_files=()
-esp_art=()
+indium_make() { make --no-print-directory -C "$INDIUM_DIR" OS_LAYER="$OUT_DIR" BUILD_DIR="$INDIUM_BUILD" "$@" >&2; }
+indium_make image || { echo "FAIL: packing the Indium image failed" >&2; exit 1; }
+
+esp_splash=()
 if [ "$LAPTOP_MODE" = prism ]; then
-    rm -rf "$ART"
-    mkdir -p "$ART/boot-splash"
-    python3 "$INDIUM_DIR/tools/prism_art.py" xrgb "$INDIUM_DIR/assets/indium.png" "$ART/indium.xrgb" >/dev/null \
-        || { echo "FAIL: decoding the session's splash failed" >&2; exit 1; }
-    python3 "$INDIUM_DIR/tools/splash_art.py" "$INDIUM_DIR/assets/indium.png" "$ART/boot-splash" >/dev/null \
-        || { echo "FAIL: scaling the loader's splash failed" >&2; exit 1; }
-    art_files=(--file "$ART/indium.xrgb:/usr/share/indium/indium.xrgb"
-               --file "$INDIUM_DIR/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png")
-    for f in "$ART"/boot-splash/splash-*.xrgb; do
+    indium_make "$SPLASHES/.stamp" || { echo "FAIL: scaling the loader's splash failed" >&2; exit 1; }
+    for f in "$SPLASHES"/splash-*.xrgb; do
         [ -f "$f" ] || { echo "FAIL: splash_art.py wrote no splash-*.xrgb" >&2; exit 1; }
-        esp_art+=(--file "harland/$(basename "$f")=$f")
+        esp_splash+=(--file "harland/$(basename "$f")=$f")
     done
 fi
 
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" \
-    --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    "${art_files[@]}" --output "$TAR" >/dev/null \
-    || { echo "FAIL: building the initramfs failed" >&2; exit 1; }
 printf '%s\n' "$BOOT_LINE" > "$CMDLINE"
 : > "$KLOG_MARKER"
 head -c "$KLOG_BYTES" /dev/zero > "$KLOG_FILE"
@@ -116,7 +108,7 @@ python3 "$HARLAND_DIR/inventory/esp_image.py" build "$OUT" "${size_args[@]}" \
     --file "harland/cmdline=$CMDLINE" \
     --file "harland/kernel-log=$KLOG_MARKER" \
     --file "harland/kernel.log=$KLOG_FILE" \
-    "${esp_art[@]}" \
+    "${esp_splash[@]}" \
     || { echo "FAIL: building the stick image failed" >&2; exit 1; }
 
 bytes=$(stat -c %s "$OUT")
