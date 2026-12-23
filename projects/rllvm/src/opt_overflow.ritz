@@ -165,6 +165,62 @@ fn rename_field_reads(m: @&Module, f: @Function, sums: @HashMap<StrView, i64>,
             if rename_operands(m, blk.first + k, @renamed)
                 pass
 
+# Compare the sum instead of building a 64-bit bound: `x > max - c` beside
+# `x + c` says the sum wrapped below %x. Run last: the passes that prove a
+# check dead read the bound.
+pub fn compare_sums(m: @&Module)
+    for fi in 0..m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        for b in 0..f.nblocks
+            let blk: Block = m.blocks.get(f.first_block + b)
+            for k in 0..blk.count
+                match past_bound(m, @blk, k)
+                    Some(sum) => compare_sum(m, blk.first + k, sum)
+                    None => pass
+
+# The constant that instruction `inst` adds to its left operand.
+fn step_of(m: @Module, inst: @Inst) -> Option<i64>
+    if inst.op != Opcode.Add and inst.op != Opcode.Sub
+        return None
+    match int_of(m, operand(m, inst, 1))
+        Some(n) => Some(if inst.op == Opcode.Sub then 0 -% n else n)
+        None => None
+
+# When instruction `k` of `blk` is an i64 compare of %x with the last value
+# %x + c does not overflow from, for a sum made ahead of it in `blk`: the
+# sum, as an instruction index.
+fn past_bound(m: @Module, blk: @Block, k: i64) -> Option<i64>
+    let ci: Inst = m.insts.get(blk.first + k)
+    if ci.op != Opcode.ICmp or not (ci.pred.eq("sgt") or ci.pred.eq("slt"))
+        return None
+    let x: i64 = operand(m, @ci, 0)
+    let bound: i64 = match int_of(m, operand(m, @ci, 1))
+        Some(n) => n
+        None => return None
+    if value_bits(m, x) != 64 or local_bare(m, x).len == 0
+        return None
+    let last: i64 = if ci.pred.eq("sgt") then signed_max(64) else 0 - signed_max(64) - 1
+    let step: i64 = last -% bound
+    for j in 0..k
+        let inst: Inst = m.insts.get(blk.first + j)
+        match step_of(m, @inst)
+            Some(c) =>
+                if c == step and local_bare(m, operand(m, @inst, 0)).eq(local_bare(m, x))
+                    return Some(blk.first + j)
+            None => pass
+    None
+
+# Icmp `at` becomes `sum < x`, or `sum > x` when the step was down.
+fn compare_sum(m: @&Module, at: i64, sum: i64)
+    var ci: Inst = m.insts.get(at)
+    let x: i64 = operand(m, @ci, 0)
+    ci.pred = if ci.pred.eq("sgt") then "slt" else "sgt"
+    m.insts.set(at, ci)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(add_local(m, TY_I64, m.insts.get(sum).name))
+    ops.push(x)
+    set_ops(m, at, @ops)
+
 # The sum `a op b` and its overflow flag, appended to `keep`.
 fn expand(m: @&Module, op: Checked, a: i64, b: i64, keep: @&Vec<i64>) -> Expanded
     let ty: i64 = m.values.get(a).ty

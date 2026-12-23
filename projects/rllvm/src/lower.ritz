@@ -476,9 +476,19 @@ pub fn fn_lower(m: @Module, f: Function, profile: Profile) -> FnLower
         held: vec_new<i64>()
     }
 
+# What fold_rotates knows of a function's locals, by bare name.
+struct Shifts
+    reads: HashMap<StrView, i64>    # how many operands name it
+    parts: HashMap<StrView, Fold>   # the shifts that may be half of a rotate
+
 impl FnLower
     fn value(self: @FnLower, vid: i64) -> IrValue
         self.m.values.get(vid)
+
+    # The name of the local `vid` is, without its sigil; "" for anything else.
+    fn local_name(self: @FnLower, vid: i64) -> StrView
+        let v: IrValue = self.value(vid)
+        if v.kind == ValueKind.Local then sigil_name(v.text) else ""
 
     fn operand(self: @FnLower, inst: @Inst, k: i64) -> i64
         self.m.value_lists.get(inst.first + k)
@@ -652,6 +662,7 @@ impl FnLower
         var scratch: i64 = 0
         self.fold_aggregate_loads()
         self.fold_address_geps()
+        self.fold_rotates()
         for b in 0..self.f.nblocks
             let blk: Block = self.m.blocks.get(self.f.first_block + b)
             for k in 0..blk.count
@@ -1752,6 +1763,62 @@ impl FnLower
                             self.folded.insert(gname, at)
                     None => pass
 
+    # Fold `shl %x, n` and `lshr %x, width - n` into the `or` that is the one
+    # reader of both: a rotate of %x (rotate_part).
+    fn fold_rotates(self: @&FnLower)
+        var shifts: Shifts = Shifts {
+            reads: hashmap_new<StrView, i64>(),
+            parts: hashmap_new<StrView, Fold>(),
+        }
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                for j in 0..inst.count
+                    let name: StrView = self.local_name(self.operand(@inst, j))
+                    shifts.reads.insert(name, shifts.reads.get(name).unwrap_or(0) + 1)
+                match self.rotate_part(@inst)
+                    Some(part) => shifts.parts.insert(sigil_name(inst.name), part)
+                    None => pass
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                if inst.op == Opcode.Or
+                    self.fold_rotate(@inst, @shifts)
+
+    # A shift by a constant as its part of a rotate: the value it shifts and
+    # how far left, which for a right shift is below zero.
+    fn rotate_part(self: @FnLower, inst: @Inst) -> Option<Fold>
+        if inst.op != Opcode.Shl and inst.op != Opcode.LShr
+            return None
+        let x: i64 = self.operand(inst, 0)
+        let bits: i64 = int_width(self.m, self.value(x).ty)
+        let by: IrValue = self.value(self.operand(inst, 1))
+        if (bits != 32 and bits != 64) or by.kind != ValueKind.Int
+            return None
+        let n: i64 = int_value(by.text)
+        if not (0 < n < bits)
+            return None
+        Some(Fold { ptr: x, offset: if inst.op == Opcode.Shl then n else 0 - n, index: None })
+
+    fn fold_rotate(self: @&FnLower, inst: @Inst, shifts: @Shifts)
+        let l: StrView = self.local_name(self.operand(inst, 0))
+        let r: StrView = self.local_name(self.operand(inst, 1))
+        let one: Fold = match shifts.parts.get(l)
+            Some(p) => p
+            None => return
+        let two: Fold = match shifts.parts.get(r)
+            Some(p) => p
+            None => return
+        if shifts.reads.get(l).unwrap_or(0) != 1 or shifts.reads.get(r).unwrap_or(0) != 1
+            return
+        let bits: i64 = int_width(self.m, self.value(one.ptr).ty)
+        let apart: i64 = one.offset - two.offset
+        if (apart == bits or apart == 0 - bits) and self.same_value(one.ptr, two.ptr)
+            self.folded.insert(l, one)
+            self.folded.insert(r, two)
+
     # A pointer operand that fold_address_geps turned into a sum the load or
     # store makes. Aggregate folds are not addresses: their uses are not
     # typed as pointers.
@@ -2323,7 +2390,7 @@ impl FnLower
 
     fn zext_reg(self: @FnLower, g: @&Gen, r: i64, bits: i64) -> Result<(), Fail>
         if bits == 1
-            return g.op2("and", OpSize.Long, g.imm(1), r32(r))
+            return g.logic_imm("and", OpSize.Long, 1, r)
         if bits == 8
             return g.op2("movzb", OpSize.Long, reg_op(r, OpSize.Byte), r32(r))
         if bits == 16
@@ -2402,7 +2469,71 @@ impl FnLower
 
     fn branch_to(self: @&FnLower, g: @&Gen, target: i64) -> Result<(), Fail>
         self.phi_copies(g, target)?
-        g.jump("jmp", self.first_label + target)
+        match self.loop_test(target)
+            Some(ci) => self.branch_back(g, @ci, target)
+            None => g.jump("jmp", self.first_label + target)
+
+    # The compare a loop's header `target` consists of, when this block jumps
+    # back to it: after phis that live in registers, an icmp of registers
+    # that only the header's branch reads, into a body laid out next.
+    fn loop_test(self: @FnLower, target: i64) -> Option<Inst>
+        let blk: Block = self.m.blocks.get(self.f.first_block + target)
+        if target > self.block or blk.count < 2
+            return None
+        let term: Inst = self.m.insts.get(blk.first + blk.count - 1)
+        let ci: Inst = self.m.insts.get(blk.first + blk.count - 2)
+        if term.op != Opcode.Br or term.count != 3 or not self.tests_registers(@ci)
+            return None
+        let cond: StrView = sigil_name(self.value(self.operand(@term, 0)).text)
+        if not cond.eq(sigil_name(ci.name))
+            return None
+        for k in 0..(blk.count - 2)
+            let phi: Inst = self.m.insts.get(blk.first + k)
+            if phi.op != Opcode.Phi or self.result_assign(@phi).is_none()
+                return None
+        Some(ci)
+
+    # Can icmp `ci` be made again from the registers its operands live in,
+    # with no scratch register?
+    fn tests_registers(self: @FnLower, ci: @Inst) -> bool
+        if ci.op != Opcode.ICmp or self.branch_cond.get(sigil_name(ci.name)).is_none()
+            return false
+        let bits: i64 = int_width(self.m, self.value(self.operand(ci, 0)).ty)
+        if bits < 32 and ci.pred.starts_with("s")
+            return false
+        let b: i64 = self.operand(ci, 1)
+        if not self.vid_assigned(self.operand(ci, 0))
+            return false
+        self.vid_assigned(b) or self.cmp_immediate(b, bits, ci.pred).is_some()
+
+    # From the end of a loop's body, its header's test: back into the body,
+    # or out by the header's other edge.
+    fn branch_back(self: @&FnLower, g: @&Gen, ci: @Inst, head: i64) -> Result<(), Fail>
+        let blk: Block = self.m.blocks.get(self.f.first_block + head)
+        let term: Inst = self.m.insts.get(blk.first + blk.count - 1)
+        let t: i64 = self.block_index(self.value(self.operand(@term, 1)).text, term.line)?
+        let f: i64 = self.block_index(self.value(self.operand(@term, 2)).text, term.line)?
+        let body: i64 = head + 1
+        if (t != body and f != body) or t == f or self.has_phis(body)
+            return g.jump("jmp", self.first_label + head)
+        self.set_flags(g, ci, int_width(self.m, self.value(self.operand(ci, 0)).ty))?
+        let again: String = jump_cc(ci.pred, t != body)
+        g.jump(again.as_view(), self.first_label + body)?
+        let out: i64 = if t == body then f else t
+        let here: i64 = self.block
+        self.block = head
+        self.phi_copies(g, out)?
+        self.block = here
+        if out == here + 1 and self.ends_in_jump(here)
+            return Ok(())
+        g.jump("jmp", self.first_label + out)
+
+    # Is block `b`'s one way on a plain jump? Then the code after it is the
+    # next block's. After an arm of a branch or a switch comes another arm.
+    fn ends_in_jump(self: @FnLower, b: i64) -> bool
+        let blk: Block = self.m.blocks.get(self.f.first_block + b)
+        let term: Inst = self.m.insts.get(blk.first + blk.count - 1)
+        term.op == Opcode.Br and term.count == 1
 
     fn has_phis(self: @FnLower, target: i64) -> bool
         let blk: Block = self.m.blocks.get(self.f.first_block + target)
@@ -2610,6 +2741,10 @@ impl FnLower
         # already exists: no code, and every reader resolves through it.
         if inst.op == Opcode.ExtractValue and inst.name.len > 0 and self.agg_alias.get(sigil_name(inst.name)).is_some()
             return Ok(())
+        # A shift that is part of a rotate is emitted with the `or`.
+        let shifts: bool = inst.op == Opcode.Shl or inst.op == Opcode.LShr
+        if shifts and self.folded.get(sigil_name(inst.name)).is_some()
+            return Ok(())
         # An icmp that only a branch reads is emitted with that branch.
         if inst.op == Opcode.ICmp and inst.name.len > 0 and self.branch_cond.get(sigil_name(inst.name)).is_some()
             return Ok(())
@@ -2723,7 +2858,7 @@ impl FnLower
                     return self.lower_br_fused(g, @ci, t, f)
                 None => pass
         let c: i64 = self.get_reg(g, cvid)?
-        g.op2("test", OpSize.Long, r32(c), r32(c))?
+        g.compare_imm(c, 0, OpSize.Long)?
         # As lower_br_fused: an edge into a block without phis is one jump.
         if not self.has_phis(t)
             g.jump("jne", self.first_label + t)?
@@ -2930,7 +3065,10 @@ impl FnLower
                 g.op2("lea", osz, g.mem_at(@at), reg_op(rr, osz))?
             None =>
                 g.copy_reg(ra, rr)?
-                g.op2(name, osz, g.imm(k), reg_op(rr, osz))?
+                if inst.op == Opcode.Add or inst.op == Opcode.Sub
+                    g.op2(name, osz, g.imm(k), reg_op(rr, osz))?
+                else
+                    g.logic_imm(name, osz, k, rr)?
         if bits < 32
             self.zext_reg(g, rr, bits)?
         self.define_result(g, inst, rr)
@@ -3028,6 +3166,10 @@ impl FnLower
         if self.ty_kind(ty) != TypeKind.Int
             return Err(fail_named(inst.line, "instruction on vectors", opcode_name(inst.op)))
         let bits: i64 = int_width(self.m, ty)
+        if inst.op == Opcode.Or
+            match self.folded.get(self.local_name(self.operand(inst, 0)))
+                Some(part) => return self.lower_rotate(g, inst, @part)
+                None => pass
         # Divide and a shift by a runtime count need the fixed accumulator
         # set (%rax/%rdx, %rcx): their values live in slots, and the plain
         # path takes them there.
@@ -3088,6 +3230,16 @@ impl FnLower
             self.zext_reg(g, rr, bits)?
         self.define_result(g, inst, rr)
 
+    # `inst`, an i32 or i64 `or`, as the rotate `part` is half of.
+    fn lower_rotate(self: @&FnLower, g: @&Gen, inst: @Inst, part: @Fold) -> Result<(), Fail>
+        let bits: i64 = int_width(self.m, self.value(part.ptr).ty)
+        let size: OpSize = if bits == 64 then OpSize.Quad else OpSize.Long
+        let left: i64 = if part.offset > 0 then part.offset else part.offset + bits
+        let x: i64 = self.get_reg(g, part.ptr)?
+        let r: i64 = self.result_reg(g, inst, part.ptr, x)?
+        g.op2("rol", size, g.imm(left), reg_op(r, size))?
+        self.define_result(g, inst, r)
+
     # The fixed-register binary forms (divide, a runtime shift count):
     # operands through %rax/%rcx, the result from %rax or %rdx. No value
     # live here holds one of the three (clobbers_int_ops).
@@ -3117,12 +3269,12 @@ impl FnLower
             _ => return Err(fail_named(inst.line, "instruction", opcode_name(inst.op)))
         self.define_result(g, inst, result)
 
-    # The flags of icmp `ci`, whose operands are `bits` wide. An i32 compares
-    # at its own width. A narrower one compares at 64 bits, where a signed
-    # predicate sign-extends copies, never a whole-range register that a
-    # later use still reads zero-extended.
+    # The flags of icmp `ci`, whose operands are `bits` wide. An i32 or a
+    # narrower one compares at 32 bits. For a signed predicate a narrower one
+    # sign-extends copies, never a whole-range register that a later use
+    # still reads zero-extended.
     fn set_flags(self: @&FnLower, g: @&Gen, ci: @Inst, bits: i64) -> Result<(), Fail>
-        let size: OpSize = if bits == 32 then OpSize.Long else OpSize.Quad
+        let size: OpSize = if bits > 32 then OpSize.Quad else OpSize.Long
         let extends: bool = bits < 32 and ci.pred.starts_with("s")
         let a: i64 = self.operand(ci, 0)
         let b: i64 = self.operand(ci, 1)
@@ -3993,8 +4145,7 @@ impl FnLower
             let pt: Part = rp.parts.get(i)
             if pt.at == Where.Gpr
                 if self.is_i1(pt.ty)
-                    let one: Operand = g.imm(1)
-                    g.op2("and", OpSize.Long, one, r32(pt.num))?
+                    g.logic_imm("and", OpSize.Long, 1, pt.num)?
                 match held
                     Some(r) =>
                         # An i1 is whole after the `and`.
