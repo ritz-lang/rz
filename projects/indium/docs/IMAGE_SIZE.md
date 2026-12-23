@@ -22,6 +22,30 @@ For a small OS the image is big for three separate reasons, in order:
 
 Debug symbols are *not* a cause: none of the 84 ELFs has a `.debug_*` section.
 
+## The developer image today
+
+The sections below measured a 48 MB initramfs. The one `make shell` boots,
+from the tree at `bbafff7a5`, in MiB of tar:
+
+| Compiler | Total | `bin` | `src` | `test` | `devbox` | `base` | Loader headroom |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ritz0 | 550.6 | 315.7 | 159.1 | 61.5 | 13.9 | 0.4 | 473.4 |
+| ritz1 | 520.2 | 288.4 | 159.1 | 58.4 | 13.9 | 0.4 | 503.8 |
+
+- **What dominates** is static programs: `/bin` and `/test` hold 395 MB of
+  ELF under ritz0, of which `.text` is 185 MB, `.rodata` 98 MB, the symbol
+  tables 54 MB and `.debug_line` 37 MB (rdb reads it, so it ships).
+  Byte-identical files, `bf` and `buddhafinger` the largest, repeat 16 MB.
+- **Why ritz0's is larger**: 32 MB more ELF from the same sources, 15 MB of
+  it symbol names and entries, 6 MB code, 4 MB relocations and 4 MB `.data`.
+- **What bounds it** is the UEFI loader, which reads no boot file over
+  `BOOT_FILE_MAX` (1 GiB), and the guest's RAM, where the image is unpacked:
+  the ritz0 image leaves 1.43 GB free on the 2 GiB machine. The boot volume
+  is a FAT32 image sized to its files, so it is not a bound.
+
+Every image build prints the per-layer line and the headroom, and fails past
+the loader's limit; `tools/indium_build.py size TAR` prints them for any tar.
+
 ## Artifact measured
 
 The `make shell` dev-box image from the `rz-task-5110` build (the only complete

@@ -320,3 +320,52 @@ def test_release_make_wiring():
     assert "$(RELEASE_TAR)" in _recipe(text, "$(EC2_DISK)")
     assert "EC2_INITRAMFS" not in text
     assert "dist/" in (ROOT / ".gitignore").read_text().splitlines()
+
+
+def _loader(root: Path, limit: str) -> Path:
+    """A workspace holding only the loader source that sets the file limit."""
+    src = root / ib.LOADER_SRC
+    src.parent.mkdir(parents=True)
+    src.write_text(f"const KERNEL_HEADER_MAX: u64 = 4096\nconst BOOT_FILE_MAX: u64 = {limit}\n")
+    return root
+
+
+def test_image_size_prints_each_layer_and_the_headroom(tmp_path, capsys):
+    """`indium_build.py size` accounts for every byte of the tar by layer,
+    the largest first, and says how far the loader's limit is."""
+    mib = 1024 * 1024
+    tar = _tar(tmp_path / "image.tar", {"./bin/init": bytes(3 * mib), "./test/hello": bytes(mib),
+                                        "./src/rz/README": bytes(2 * mib)})
+    root = _loader(tmp_path / "ws", "0x1000000")
+    assert ib.cmd_size(root, [str(tar)]) == 0
+    out = capsys.readouterr().out
+    assert re.search(r"image\.tar: 6\.0 MiB \(bin 3\.0, src 2\.0, test 1\.0\)", out), out
+    assert f"headroom {16 * mib - tar.stat().st_size} bytes (10.0 MiB)" in out, out
+    assert "16.0 MiB" in out, out
+
+
+def test_image_size_refuses_an_image_the_loader_would_not_read(tmp_path, capsys):
+    """The loader reads a file of exactly BOOT_FILE_MAX bytes and none over."""
+    tar = _tar(tmp_path / "image.tar", {"./bin/init": b"init"})
+    size = tar.stat().st_size
+
+    def check(limit, rc, err):
+        root = _loader(tmp_path / f"ws{limit}", hex(limit))
+        assert ib.cmd_size(root, [str(tar)]) == rc
+        assert err in capsys.readouterr().err
+
+    assert_rows(check, [
+        ("at the limit", (size, 0, "")),
+        ("over it", (size - 1, 1, "1 bytes over")),
+    ])
+
+
+def test_image_size_reads_the_limit_from_the_loader():
+    assert ib.loader_file_limit(ROOT) > 0
+
+
+def test_every_packed_image_is_measured_before_it_replaces_the_last():
+    text = (INDIUM / "Makefile").read_text()
+    pack = text.split("\ndefine PACK_IMAGE\n", 1)[1].split("\nendef\n", 1)[0]
+    size = "python3 ./tools/indium_build.py size $@.new"
+    assert pack.index("--output $@.new") < pack.index(size) < pack.index("mv ")

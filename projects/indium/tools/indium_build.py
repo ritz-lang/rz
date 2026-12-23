@@ -50,6 +50,12 @@ or staged.
 
 Whenever a pin applies, ritz1 is brought up to date first, once.
 
+  indium_build.py size TAR        print a packed image's size by layer and its
+                                  headroom: how much it can grow before the
+                                  UEFI loader refuses to read it
+                                  (BOOT_FILE_MAX in LOADER_SRC). An image
+                                  past that limit fails
+
   indium_build.py release check
                   refuse a dirty tree, an INDIUM_VERSION override and,
                   unless RELEASE_DEV=1, a commit with no indium-v* tag;
@@ -85,6 +91,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -431,7 +438,7 @@ def stage_one(src: Path, dest: Path, want: str) -> bool:
 
 USAGE = ("usage: indium_build.py plan [--json] | packages | "
          "stage [--no-build] [--check-compiler NAME] <bin-dir> <test-dir> | "
-         "stage --build-only | host PACKAGE BIN | release check | release pack ...")
+         "stage --build-only | host PACKAGE BIN | size TAR | release check | release pack ...")
 
 
 def usage() -> int:
@@ -517,6 +524,8 @@ LAYER_BUDGETS = {
     "src": 176 * MIB,
 }
 IMAGE_BUDGET = 384 * MIB
+# The UEFI loader, whose BOOT_FILE_MAX is the largest initramfs it reads.
+LOADER_SRC = "projects/harland/boot/src/main.ritz"
 
 
 class ReleaseError(Exception):
@@ -613,6 +622,37 @@ def initramfs_layers(tar_path: Path, v: indium_version.Version) -> dict:
     for layer, entry in layers.items():
         entry["sha256"] = digests[layer].hexdigest()
     return dict(sorted(layers.items()))
+
+
+def loader_file_limit(root: Path) -> int:
+    """The largest boot file, in bytes, the loader in `root` reads."""
+    text = (root / LOADER_SRC).read_text()
+    m = re.search(r"^const BOOT_FILE_MAX: u64 = (0x[0-9A-Fa-f]+|\d+)$", text, re.M)
+    if not m:
+        raise ValueError(f"{LOADER_SRC} defines no BOOT_FILE_MAX")
+    return int(m.group(1), 0)
+
+
+def cmd_size(root: Path, args: list[str]) -> int:
+    if len(args) != 1:
+        return usage()
+    tar_path = Path(args[0])
+    layers: dict[str, int] = {}
+    with tarfile.open(tar_path) as tar:
+        for m in tar:
+            layer = layer_of(m.name)
+            layers[layer] = layers.get(layer, 0) + _tar_bytes(m)
+    size, limit = tar_path.stat().st_size, loader_file_limit(root)
+    parts = ", ".join(f"{name} {n / MIB:.1f}"
+                      for name, n in sorted(layers.items(), key=lambda kv: -kv[1]))
+    print(f"{tar_path.name}: {size / MIB:.1f} MiB ({parts})")
+    if size > limit:
+        print(f"FAIL: {tar_path}: {size - limit} bytes over the {limit / MIB:.1f} MiB "
+              f"the UEFI loader reads (BOOT_FILE_MAX, {LOADER_SRC})", file=sys.stderr)
+        return EXIT_FAIL
+    print(f"{tar_path.name}: headroom {limit - size} bytes ({(limit - size) / MIB:.1f} MiB) "
+          f"under the {limit / MIB:.1f} MiB the UEFI loader reads")
+    return 0
 
 
 def check_budgets(layers: dict, image_bytes: int) -> None:
@@ -762,6 +802,8 @@ def main(argv: list[str]) -> int:
     root = Path(os.environ.get("INDIUM_WORKSPACE", default_workspace()))
     if argv[0] == "release":
         return cmd_release(root, argv[1:])
+    if argv[0] == "size":
+        return cmd_size(root, argv[1:])
     try:
         plan = make_plan(root)
     except PlanError as e:

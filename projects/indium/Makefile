@@ -622,6 +622,7 @@ define PACK_IMAGE
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(INITRAMFS_BIN) \
 		$(1) $(DEVBOX_INITRAMFS) --output $@.new
 	python3 $(ALPINE_TREE) check-image $@.new
+	python3 ./tools/indium_build.py size $@.new
 	@if cmp -s $@.new $@; then rm -f $@.new; echo "indium image unchanged: $@"; else mv -f $@.new $@; fi
 endef
 
