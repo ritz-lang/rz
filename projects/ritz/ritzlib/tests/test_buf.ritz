@@ -6,13 +6,12 @@
 #
 # Written against the idiomatic API: StrView in, StrView slices out
 # (zero-copy, no caller-sized out-buffers), bool predicates, and a typed
-# `fn(u8) -> bool` predicate for buf_take_while.  The old
-# `(out: *u8, max_len)` forms are kept for one release; their own section at
-# the bottom pins them until they are removed.
+# `fn(u8) -> bool` predicate for take_while.
 
 import ritzlib.ascii { ascii_is_digit }
 import ritzlib.sys
 import ritzlib.buf
+import ritzlib.result { Result }
 import ritzlib.string
 import ritzlib.strview
 
@@ -468,7 +467,6 @@ fn test_buf_take_until() -> i32
 
 [[test]]
 fn test_buf_take_until_no_truncation() -> i32
-    # The old form silently truncated at max_len; a slice cannot.
     var g: GrowBuf = growbuf_new()
     var i: i64 = 0
     while i < 5000
@@ -523,86 +521,105 @@ fn test_buf_take_ident() -> i32
         return 3
     return 0
 
-[[test]]
-fn test_buf_take_quoted_escapes() -> i32
-    # Escapes are decoded, so the result cannot be a slice; it is appended
-    # to a String the caller owns.  No max_len, no truncation.
-    var buf: Buffer = buf_new("\"a\\tb\\\"c\\\\d\\n\\qe\" tail")
-    var s: String = string_new()
-    if not buf.take_quoted('"', @&s)
-        return 1
-    if not s.eq("a\tb\"c\\d\nqe")
-        return 2
-    # Past the closing quote
-    if buf.pos != 17
-        return 3
-    if buf.peek() != ' '
-        return 4
-    return 0
+# `n` copies of `byte`.
+fn repeated(byte: u8, n: i64) -> String
+    var text: String = string_new()
+    for _ in 0..n
+        text.push(byte)
+    text
 
 [[test]]
-fn test_buf_take_quoted_appends() -> i32
-    var buf: Buffer = buf_new("'x' 'yz'")
-    var s: String = string_new()
-    s.push_str("<")
-    buf.take_quoted('\'', @&s)
+fn test_buf_take_digits_reads_a_long_run_whole() -> i32
+    let digits: String = repeated('7', 3000)
+    var buf: Buffer = buf_new(digits.as_view())
+    assert buf.take_digits().len == 3000, "every digit"
+    assert buf.eof(), "the cursor is past the run"
+    0
+
+[[test]]
+fn test_buf_take_ident_reads_a_long_run_whole() -> i32
+    let name: String = repeated('n', 3000)
+    var buf: Buffer = buf_new(name.as_view())
+    assert buf.take_ident().len == 3000, "every byte of the name"
+    assert buf.eof(), "the cursor is past the run"
+    0
+
+# The text take_quoted decodes at the cursor. Fails the calling test on an Err.
+[[test_helper]]
+fn quoted(buf: @&Buffer, quote: u8) -> String
+    match buf.take_quoted(quote)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "expected a quoted string"
+            string_new()
+
+# Why take_quoted refuses the text at the cursor. Fails the calling test on an Ok.
+[[test_helper]]
+fn quote_error(buf: @&Buffer, quote: u8) -> BufQuoteError
+    match buf.take_quoted(quote)
+        Ok(_) =>
+            assert false, "expected an error"
+            BufQuoteError.NotQuoted
+        Err(e) => e
+
+fn is_unterminated(e: BufQuoteError) -> bool
+    match e
+        NotQuoted => false
+        Unterminated => true
+
+[[test]]
+fn test_buf_take_quoted_escapes() -> i32
+    var buf: Buffer = buf_new("\"a\\tb\\\"c\\\\d\\n\\r\\qe\" tail")
+    let text: String = quoted(@&buf, '"')
+    assert text.eq("a\tb\"c\\d\n\rqe"), "each escape is decoded"
+    assert view_is(buf.rest(), " tail"), "the cursor is past the closing quote"
+    0
+
+[[test]]
+fn test_buf_take_quoted_reads_one_string_at_a_time() -> i32
+    var buf: Buffer = buf_new("'x' '' 'yz'")
+    let first: String = quoted(@&buf, '\'')
     buf.skip_whitespace()
-    buf.take_quoted('\'', @&s)
-    if not s.eq("<xyz")
-        return 1
-    return 0
+    let empty: String = quoted(@&buf, '\'')
+    buf.skip_whitespace()
+    let last: String = quoted(@&buf, '\'')
+    assert first.eq("x"), "the first string"
+    assert empty.eq(""), "an empty string is not an error"
+    assert last.eq("yz"), "the last string holds only its own text"
+    0
 
 [[test]]
 fn test_buf_take_quoted_not_at_quote() -> i32
     var buf: Buffer = buf_new("abc")
-    var s: String = string_new()
-    if buf.take_quoted('"', @&s)
-        return 1
-    if buf.pos != 0
-        return 2
-    if s.len() != 0
-        return 3
-    return 0
+    assert not is_unterminated(quote_error(@&buf, '"')), "NotQuoted"
+    assert buf.pos == 0, "the cursor does not move"
+    var empty: Buffer = buf_new("")
+    assert not is_unterminated(quote_error(@&empty, '"')), "no input is NotQuoted"
+    0
 
 [[test]]
 fn test_buf_take_quoted_unterminated() -> i32
-    # false; the partial content is left in `out`, the cursor at EOF
     var buf: Buffer = buf_new("'unterminated")
-    var s: String = string_new()
-    if buf.take_quoted('\'', @&s)
-        return 1
-    if not s.eq("unterminated")
-        return 2
-    if not buf.eof()
-        return 3
-    # A trailing lone backslash is unterminated too
-    var b2: Buffer = buf_new("\"ab\\")
-    var s2: String = string_new()
-    if b2.take_quoted('"', @&s2)
-        return 4
-    if not s2.eq("ab")
-        return 5
-    return 0
+    assert is_unterminated(quote_error(@&buf, '\'')), "no closing quote"
+    assert buf.eof(), "the cursor is at the end"
+    var lone_quote: Buffer = buf_new("'")
+    assert is_unterminated(quote_error(@&lone_quote, '\'')), "an opening quote alone"
+    var escape_at_end: Buffer = buf_new("\"ab\\")
+    assert is_unterminated(quote_error(@&escape_at_end, '"')), "a trailing backslash"
+    var escaped_quote: Buffer = buf_new("\"ab\\\"")
+    assert is_unterminated(quote_error(@&escaped_quote, '"')), "an escaped quote does not close"
+    0
 
 [[test]]
 fn test_buf_take_quoted_long() -> i32
-    # Longer than any old out-buffer: nothing is dropped
-    var g: GrowBuf = growbuf_new()
-    g.append_byte('"')
-    var i: i64 = 0
-    while i < 3000
-        g.append_byte('q')
-        i += 1
-    g.append_byte('"')
-    var buf: Buffer = buf_new(g.view())
-    var s: String = string_new()
-    if not buf.take_quoted('"', @&s)
-        return 1
-    if s.len() != 3000
-        return 2
-    if not buf.eof()
-        return 3
-    return 0
+    var source: String = repeated('"', 1)
+    source.push_str(repeated('q', 3000).as_view())
+    source.push('"')
+    var buf: Buffer = buf_new(source.as_view())
+    let text: String = quoted(@&buf, '"')
+    assert text.len() == 3000, "every byte between the quotes"
+    assert buf.eof(), "the cursor is past the closing quote"
+    0
 
 # ============================================================================
 # Buffer: save/restore and line:col
@@ -652,33 +669,8 @@ fn test_buffer_get_loc() -> i32
     return 0
 
 # ============================================================================
-# Deprecated out-buffer forms
+# Deprecated out-buffer peek
 # ============================================================================
-
-[[test]]
-fn test_legacy_read_until() -> i32
-    var buf: Buffer = buf_new("hello,world")
-    var out: [16]u8
-    let count: i64 = buf.read_until(',', Span<u8> { ptr: @out[0], len: 16 })
-    if count != 5
-        return 1
-    if out[0] != 'h'
-        return 2
-    if out[4] != 'o'
-        return 3
-    if out[5] != 0    # NUL terminator
-        return 4
-    return 0
-
-[[test]]
-fn test_legacy_read_while_digit() -> i32
-    var buf: Buffer = buf_new("12345abc")
-    var out: [16]u8
-    if buf.read_while_digit(Span<u8> { ptr: @out[0], len: 16 }) != 5
-        return 1
-    if out[0] != '1' or out[4] != '5'
-        return 2
-    return 0
 
 [[test]]
 fn test_legacy_peek_n() -> i32

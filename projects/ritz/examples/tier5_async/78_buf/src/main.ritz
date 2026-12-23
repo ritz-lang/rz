@@ -1,20 +1,13 @@
 # Example 78: buf — Buffer cursor and GrowBuf, over stdin read whole
 #
-# ritzlib.buf has this example so the differential ritz0-vs-ritz1 stages
-# exercise it.  It pins the old
-# `(out: *u8, max_len)` API behaviour in test.sh, and the library has
-# the idiomatic API (StrView in, zero-copy StrView slices out, bool
-# predicates, a typed `fn(u8) -> bool` predicate, quoted strings decoded into
-# a String) with test.sh's golden output left byte-for-byte unchanged.  The
-# lines whose labels say "max N" still call the deprecated out-buffer forms,
-# which stay for one release: they pin the truncation the new forms remove.
+# Prints what each ritzlib.buf call returns; test.sh holds the golden output,
+# which every compiler's build must match.
 #
 # Two parts:
 #
 # 1. `== api ==` — every public Buffer and GrowBuf function on fixed input,
 #    edge cases included (EOF, out-of-range peeks, clamped advance/skip,
-#    max_len truncation, unterminated and non-quoted strings, capacity
-#    doubling).
+#    long tokens, unterminated and non-quoted strings, capacity doubling).
 # 2. `== tokens ==` — a small config tokenizer.  stdin is slurped with
 #    Fd.read_to_end into a String,
 #    then walked with a Buffer:
@@ -55,41 +48,30 @@ const SQUOTE: u8 = 39
 fn show(label: StrView, v: i64)
     print("{label}{v}\n")
 
-# Print `n` bytes of `s` between brackets, with control characters made
-# visible so the golden output stays one line per token.
-fn show_bytes(s: *u8, n: i64)
+# Print `v` between brackets, with control characters made visible so the
+# golden output stays one line per token.
+fn show_view(v: StrView)
     print("[")
-    var i: i64 = 0
-    while i < n
-        let c: u8 = *(s + i)
-        if c == '\n'
-            print("\\n")
-        else if c == '\t'
-            print("\\t")
-        else if c == 0
-            print("\\0")
-        else
-            put_byte(c)
-        i += 1
+    for c in v
+        match c
+            '\n' => print("\\n")
+            '\t' => print("\\t")
+            0 => print("\\0")
+            _ => put_byte(c)
     print("]")
 
-fn show_view(v: StrView)
-    show_bytes(v.ptr, v.len)
-
-# `label` [text] (n)
-fn show_str(label: StrView, s: *u8, n: i64)
-    print("{label}")
-    show_bytes(s, n)
-    print(" ({n})\n")
-
+# `label` [text] (length)
 fn show_sv(label: StrView, v: StrView)
-    show_str(label, v.ptr, v.len)
+    print("{label}")
+    show_view(v)
+    print(" ({v.len})\n")
 
-# take_quoted's bool, in the -1 / length form the golden output uses.
-fn quoted_result(ok: bool, s: @String) -> i64
-    if ok
-        return s.len()
-    return -1
+fn show_quoted(label: StrView, b: @&Buffer, quote: u8)
+    match b.take_quoted(quote)
+        Ok(text) => show_sv(label, text.as_view())
+        Err(e) => match e
+            NotQuoted => print("{label}not quoted\n")
+            Unterminated => print("{label}unterminated\n")
 
 fn show_loc(b: @Buffer)
     let loc: BufLoc = b.loc()
@@ -101,8 +83,6 @@ fn show_loc(b: @Buffer)
 
 fn api_buffer()
     var b: Buffer = buf_new("hello, world")
-    var out: [16]u8
-    var q: String = string_new()
 
     show("buf_new len: ", b.len())
     show("pos: ", b.pos())
@@ -112,7 +92,7 @@ fn api_buffer()
     show("peek_at(4): ", b.peek_at(4) as i64)
     show("peek_at(-1): ", b.peek_at(-1) as i64)
     show("peek_at(12): ", b.peek_at(12) as i64)
-    show_sv("peek_n(5): ", b.peek_view(5))
+    show_sv("peek_view(5): ", b.peek_view(5))
     show("pos after peeks: ", b.pos())
     show("starts_with(hell): ", b.starts_with("hell") as i64)
     show("starts_with(help): ", b.starts_with("help") as i64)
@@ -153,48 +133,36 @@ fn api_buffer()
     let whole: StrView = "abc123_x9 rest"
     b = buf_new(whole.take(9))
     show("init len: ", b.len())
-    show_sv("read_while_digit (at 'a'): ", b.take_digits())
-    show_sv("read_while_alnum: ", b.take_ident())
+    show_sv("take_digits (at 'a'): ", b.take_digits())
+    show_sv("take_ident: ", b.take_ident())
     show("eof (len-bounded): ", b.eof() as i64)
     b = buf_new("2026-10-05")
-    show_sv("read_while_digit: ", b.take_digits())
-    # DEPRECATED form: max_len counts the NUL, 3 leaves room for 2 bytes.
-    b.match_char('-')
-    var n: i64 = b.read_while_digit(Span<u8> { ptr: @out[0], len: 3 })
-    show_str("read_while_digit max 3: ", @out[0], n)
+    show_sv("take_digits: ", b.take_digits())
     show("pos: ", b.pos())
 
     b = buf_new("name:value")
-    show_sv("read_until(':'): ", b.take_until(':'))
+    show_sv("take_until(':'): ", b.take_until(':'))
     show("stops before delim, peek: ", b.peek() as i64)
-    b.restore(0)
-    # DEPRECATED form: truncates to max_len - 1 bytes.
-    n = b.read_until(':', Span<u8> { ptr: @out[0], len: 4 })
-    show_str("read_until max 4: ", @out[0], n)
-    show("pos: ", b.pos())
     b.restore(5)
-    show_sv("read_until (no delim): ", b.take_until('#'))
+    show_sv("take_until (no delim): ", b.take_until('#'))
+
+    # A token comes back whole however long it is.
+    b = buf_new("31415926535897932384626433 a_name_of_over_sixteen_bytes the rest of the line;")
+    show_sv("take_digits (long): ", b.take_digits())
+    b.skip_whitespace()
+    show_sv("take_ident (long): ", b.take_ident())
+    b.skip_whitespace()
+    show_sv("take_until(';') (long): ", b.take_until(';'))
+    show("pos: ", b.pos())
 
     b = buf_new("\"a\\tb\\\"c\\\\d\\n\\qe\" tail")
-    var ok: bool = b.take_quoted(DQUOTE, @&q)
-    show_str("read_quoted escapes: ", q.as_ptr(), quoted_result(ok, @q))
+    show_quoted("take_quoted escapes: ", @&b, DQUOTE)
     show("pos after closing quote: ", b.pos())
-    q.clear()
-    ok = b.take_quoted(DQUOTE, @&q)
-    show("read_quoted (not at quote): ", quoted_result(ok, @q))
+    show_quoted("take_quoted (not at quote): ", @&b, DQUOTE)
     show("pos unchanged: ", b.pos())
     b = buf_new("'unterminated")
-    ok = b.take_quoted(SQUOTE, @&q)
-    show("read_quoted unterminated: ", quoted_result(ok, @q))
-    show_sv("  partial: ", q.as_view())
-    # DEPRECATED form: running out of max_len is reported as -1 too.
-    b = buf_new("\"abcdef\"")
-    n = match b.read_quoted(DQUOTE, Span<u8> { ptr: @out[0], len: 4 })
-        Ok(v) => v
-        Err(_) => -1
-    show("read_quoted max 4: ", n)
-    show_str("  partial: ", @out[0], 3)
-    show("  pos: ", b.pos())
+    show_quoted("take_quoted (no closing quote): ", @&b, SQUOTE)
+    show("eof: ", b.eof() as i64)
 
     b = buf_new("ab\ncd\n\nx")
     b.restore(4)
@@ -285,17 +253,15 @@ fn token_error(b: @&Buffer, msg: StrView)
     b.skip_until('\n')
 
 # Value after `=`: quoted, number, or bare text to end of line.
-fn read_value(b: @&Buffer, tok: @&String)
+fn read_value(b: @&Buffer)
     let c: u8 = b.peek()
     if c == DQUOTE or c == SQUOTE
         token_head(b, "string")
-        tok.clear()
-        if not b.take_quoted(c, tok)
-            print("unterminated\n")
-            b.skip_until('\n')
-            return
-        show_view(tok.as_view())
-        print("\n")
+        match b.take_quoted(c)
+            Ok(text) =>
+                show_view(text.as_view())
+                print("\n")
+            Err(_) => print("unterminated\n")
         return
     # Try a number; backtrack if it runs straight into more text (42abc).
     let mark: i64 = b.save()
@@ -316,7 +282,6 @@ fn read_value(b: @&Buffer, tok: @&String)
     print("\n")
 
 fn tokenize(b: @&Buffer) -> i64
-    var tok: String = string_new()
     var count: i64 = 0
     loop
         b.skip_whitespace()
@@ -353,7 +318,7 @@ fn tokenize(b: @&Buffer) -> i64
                 token_error(b, "expected '='")
                 continue
             b.skip_while(ascii_is_blank)
-            read_value(b, @&tok)
+            read_value(b)
     return count
 
 fn builtin_config() -> StrView
