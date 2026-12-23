@@ -1,116 +1,55 @@
 # ritzlib/elf.ritz - ELF Binary Format Parser
 #
-# Parses ELF object files and executables to extract symbol information.
-# Used by the test runner to discover test functions from compiled .o files.
+# Reads the symbol table of a little-endian ELF64 object file or executable.
+# The image is untrusted: `ElfReader.open` checks every table it names against the
+# image's length, so what an ElfReader holds always lies inside the image.
 #
 # ELF64 format reference: https://refspecs.linuxfoundation.org/elf/gabi4+/ch4.eheader.html
 
-import ritzlib.cstr
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.sys
 import ritzlib.io
-import ritzlib.memory
 import ritzlib.option
 import ritzlib.result
 import ritzlib.span
 import ritzlib.strview
 import ritzlib.endian
 
-# ============================================================================
-# ELF Constants
-# ============================================================================
-
-# ELF Magic bytes
-const ELF_MAGIC_0: u8 = 0x7f
-const ELF_MAGIC_1: u8 = 0x45  # 'E'
-const ELF_MAGIC_2: u8 = 0x4c  # 'L'
-const ELF_MAGIC_3: u8 = 0x46  # 'F'
-
-# ELF Class (32-bit vs 64-bit)
-const ELFCLASS64: u8 = 2
-
 # ELF Type (e_type)
 pub const ET_EXEC: i16 = 2    # Executable file
 pub const ET_DYN: i16 = 3     # Shared object / PIE
 
-# ELF Data encoding
-const ELFDATA2LSB: u8 = 1  # Little-endian
+# The file header: its size, and the offset of each field read from it.
+const EHDR_SIZE: i64 = 64
+const ELF_MAGIC: StrView = "\x7fELF"
+const EI_CLASS: i64 = 4
+const EI_DATA: i64 = 5
+const E_SHOFF: i64 = 40
+const E_SHENTSIZE: i64 = 58
+const E_SHNUM: i64 = 60
 
-# Section header types
-const SHT_NULL: i32 = 0
-const SHT_SYMTAB: i32 = 2    # Symbol table
-const SHT_STRTAB: i32 = 3    # String table
-const SHT_DYNSYM: i32 = 11   # Dynamic symbol table
+const ELFCLASS64: u8 = 2
+const ELFDATA2LSB: u8 = 1     # little-endian
 
-# Symbol binding (upper 4 bits of st_info)
-const STB_LOCAL: u8 = 0
-const STB_GLOBAL: u8 = 1
-const STB_WEAK: u8 = 2
+# A section header.
+const SHDR_SIZE: i64 = 64
+const SH_TYPE: i64 = 4
+const SH_OFFSET: i64 = 24
+const SH_SIZE: i64 = 32
+const SH_LINK: i64 = 40
+const SH_ENTSIZE: i64 = 56
 
-# Symbol type (lower 4 bits of st_info)
-const STT_NOTYPE: u8 = 0
-const STT_FUNC: u8 = 2
+const SHT_SYMTAB: u32 = 2
+const SHT_STRTAB: u32 = 3
 
-# ============================================================================
-# ELF64 Structures
-# ============================================================================
-# These mirror the ELF64 header structures
+# A symbol table entry.
+const SYM_SIZE: i64 = 24
+const ST_NAME: i64 = 0
+const ST_INFO: i64 = 4        # binding in the upper 4 bits, type in the lower
+const ST_SHNDX: i64 = 6
 
-# ELF64 File Header (64 bytes)
-struct Elf64_Ehdr
-    e_ident: [16]u8       # Magic number and other info
-    e_type: i16           # Object file type
-    e_machine: i16        # Architecture
-    e_version: i32        # Object file version
-    e_entry: i64          # Entry point virtual address
-    e_phoff: i64          # Program header table file offset
-    e_shoff: i64          # Section header table file offset
-    e_flags: i32          # Processor-specific flags
-    e_ehsize: i16         # ELF header size in bytes
-    e_phentsize: i16      # Program header table entry size
-    e_phnum: i16          # Program header table entry count
-    e_shentsize: i16      # Section header table entry size
-    e_shnum: i16          # Section header table entry count
-    e_shstrndx: i16       # Section header string table index
+const SHN_UNDEF: u16 = 0
 
-# ELF64 Section Header (64 bytes)
-struct Elf64_Shdr
-    sh_name: i32          # Section name (string table index)
-    sh_type: i32          # Section type
-    sh_flags: i64         # Section flags
-    sh_addr: i64          # Section virtual address at execution
-    sh_offset: i64        # Section file offset
-    sh_size: i64          # Section size in bytes
-    sh_link: i32          # Link to another section
-    sh_info: i32          # Additional section information
-    sh_addralign: i64     # Section alignment
-    sh_entsize: i64       # Entry size if section holds table
-
-# ELF64 Symbol Table Entry (24 bytes)
-struct Elf64_Sym
-    st_name: i32          # Symbol name (string table index)
-    st_info: u8           # Symbol type and binding
-    st_other: u8          # Symbol visibility
-    st_shndx: i16         # Section index
-    st_value: i64         # Symbol value
-    st_size: i64          # Symbol size
-
-# ============================================================================
-# ELF Reader
-# ============================================================================
-
-struct ElfReader
-    data: *u8             # File data
-    size: i64             # File size
-    ehdr: *Elf64_Ehdr     # Pointer to ELF header
-    shdr: *Elf64_Shdr     # Pointer to section header table
-    symtab: *Elf64_Sym    # Pointer to symbol table
-    symtab_count: i64     # Number of symbols
-    strtab: *u8           # Pointer to string table
-    strtab_size: i64      # Bytes in the string table
-
-# Why an ELF image cannot be read.  The reader is left pointing at whatever
-# was validly set before the failure (nothing, for a rejected header).
+# Why an ELF image has no symbols to read.
 pub enum ElfError
     TooShort       # smaller than an ELF64 header
     NotElf         # wrong magic
@@ -118,230 +57,212 @@ pub enum ElfError
     BigEndian      # EI_DATA is not little-endian
     NoSections     # e_shoff / e_shnum are zero
     NoSymtab       # no SHT_SYMTAB section
+    BadEntrySize   # a section header or symbol is not the size ELF64 gives it
+    BadLink        # the symbol table's sh_link names no string table
+    OutsideImage   # a table does not lie inside the image
 
-# Header fields are read with ritzlib.endian's little-endian readers, at an
-# offset into the image's span: a header that points past the end of the
-# image stops the program rather than reading beyond it. A
-# symbol name is a StrView of the .strtab string (get_symbol_name); StrView's
-# `starts_with` tests its prefix.
+# What a symbol names (the lower half of st_info).
+pub enum ElfSymbolKind
+    NoType
+    Data
+    Func
+    Other(u8)      # the type as the file spells it
 
-# Check if symbol is a function
-pub fn elf_is_function(info: u8) -> bool
-    let sym_type: u8 = info & 0x0f
-    if sym_type == STT_FUNC
-        return true
-    return false
+# Who sees a symbol (the upper half of st_info).
+pub enum ElfBinding
+    Local
+    Global
+    Weak
+    Other(u8)      # the binding as the file spells it
 
-# Check if symbol is global
-pub fn elf_is_global(info: u8) -> bool
+# One symbol table entry.
+pub struct ElfSymbol
+    name: StrView           # a view into the image; empty for an unnamed symbol
+    kind: ElfSymbolKind
+    binding: ElfBinding
+    section: u16            # the section that defines it; 0 when undefined
+
+impl ElfSymbol
+    pub fn is_function(self: @ElfSymbol) -> bool
+        match self.kind
+            Func => true
+            NoType | Data | Other => false
+
+    pub fn is_global(self: @ElfSymbol) -> bool
+        match self.binding
+            Global => true
+            Local | Weak | Other => false
+
+    # True when this image defines the symbol, false when it only refers to it.
+    pub fn is_defined(self: @ElfSymbol) -> bool
+        self.section != SHN_UNDEF
+
+    # True for a definition other objects can link to: a global or weak one.
+    fn is_exported(self: @ElfSymbol) -> bool
+        match self.binding
+            Global | Weak => self.is_defined()
+            Local | Other => false
+
+    # True for a global function named `test_*`.
+    fn is_test_function(self: @ElfSymbol) -> bool
+        self.is_function() and self.is_global() and self.name.starts_with("test_")
+
+# The symbols of an ELF64 image, from `ElfReader.open`. Every field views the image,
+# which must outlive the reader.
+pub struct ElfReader
+    image: [u8]
+    symtab: [u8]            # whole entries of SYM_SIZE bytes
+    strtab: [u8]
+
+# The fields of a section header that locate its contents.
+struct ElfSection
+    kind: u32
+    offset: u64
+    size: u64
+    link: u32
+    entsize: u64
+
+fn kind_of(info: u8) -> ElfSymbolKind
+    let kind: u8 = info & 0x0f
+    match kind
+        0 => ElfSymbolKind.NoType
+        1 => ElfSymbolKind.Data
+        2 => ElfSymbolKind.Func
+        _ => ElfSymbolKind.Other(kind)
+
+fn binding_of(info: u8) -> ElfBinding
     let binding: u8 = info >> 4
-    if binding == STB_GLOBAL
-        return true
-    return false
+    match binding
+        0 => ElfBinding.Local
+        1 => ElfBinding.Global
+        2 => ElfBinding.Weak
+        _ => ElfBinding.Other(binding)
 
-# Methods (S-IMPL-1): an ElfReader is the subject of every operation on it.
+# The `size` bytes at `offset`, both as the file gives them: compared unsigned
+# and against what is left, so no value of either overflows or goes negative.
+fn table_at(image: [u8], offset: u64, size: u64) -> Result<[u8], ElfError>
+    let total: u64 = image.len as u64
+    if offset > total or size > total - offset
+        return Err(ElfError.OutsideImage)
+    let start: i64 = offset as i64
+    Ok(image[start..(start + size as i64)])
+
+fn check_header(image: [u8]) -> Result<(), ElfError>
+    if image.len < EHDR_SIZE
+        return Err(ElfError.TooShort)
+    if not image.as_strview().starts_with(ELF_MAGIC)
+        return Err(ElfError.NotElf)
+    if image[EI_CLASS] != ELFCLASS64
+        return Err(ElfError.NotElf64)
+    if image[EI_DATA] != ELFDATA2LSB
+        return Err(ElfError.BigEndian)
+    Ok(())
+
+# The section header table: whole headers of SHDR_SIZE bytes, at least one.
+fn section_table(image: [u8]) -> Result<[u8], ElfError>
+    let offset: u64 = endian_read_u64_le(image, E_SHOFF)
+    let count: u64 = endian_read_u16_le(image, E_SHNUM) as u64
+    if offset == 0 or count == 0
+        return Err(ElfError.NoSections)
+    if endian_read_u16_le(image, E_SHENTSIZE) as i64 != SHDR_SIZE
+        return Err(ElfError.BadEntrySize)
+    table_at(image, offset, count * SHDR_SIZE as u64)
+
+# Section header `i` of `table`, which must hold it.
+fn section_at(table: [u8], i: i64) -> ElfSection
+    let at: i64 = i * SHDR_SIZE
+    ElfSection {
+        kind: endian_read_u32_le(table, at + SH_TYPE),
+        offset: endian_read_u64_le(table, at + SH_OFFSET),
+        size: endian_read_u64_le(table, at + SH_SIZE),
+        link: endian_read_u32_le(table, at + SH_LINK),
+        entsize: endian_read_u64_le(table, at + SH_ENTSIZE)
+    }
+
+fn find_symtab(table: [u8]) -> Result<ElfSection, ElfError>
+    for i in 0..(table.len / SHDR_SIZE)
+        let section: ElfSection = section_at(table, i)
+        if section.kind == SHT_SYMTAB
+            return Ok(section)
+    Err(ElfError.NoSymtab)
+
+# The string table `symtab` links to.
+fn linked_strtab(table: [u8], symtab: @ElfSection) -> Result<ElfSection, ElfError>
+    let link: i64 = symtab.link as i64
+    if link >= table.len / SHDR_SIZE
+        return Err(ElfError.BadLink)
+    let section: ElfSection = section_at(table, link)
+    if section.kind != SHT_STRTAB
+        return Err(ElfError.BadLink)
+    Ok(section)
+
 impl ElfReader
-    # Initialize an ELF reader from file data.  Ok(()) when `data` is a
-    # little-endian ELF64 image with a header.
-    pub fn init(self: @&ElfReader, data_sv: Span<u8>) -> Result<(), ElfError>
-        let data: *u8 = data_sv.ptr
-        let size: i64 = data_sv.len
-        self.data = data
-        self.size = size
-        self.ehdr = null
-        self.shdr = null
-        self.symtab = null
-        self.symtab_count = 0
-        self.strtab = null
-        self.strtab_size = 0
+    # A reader over the first symbol table of `image` and the string table it
+    # links to. Allocates nothing. Each ElfError says what the image lacks or
+    # where it contradicts itself; NoSections and NoSymtab are sound ELF64
+    # files without symbols.
+    pub fn open(image: [u8]) -> Result<ElfReader, ElfError>
+        check_header(image)?
+        let table: [u8] = section_table(image)?
+        let symbols: ElfSection = find_symtab(table)?
+        if symbols.entsize != SYM_SIZE as u64 or symbols.size % SYM_SIZE as u64 != 0
+            return Err(ElfError.BadEntrySize)
+        let symtab: [u8] = table_at(image, symbols.offset, symbols.size)?
+        let strings: ElfSection = linked_strtab(table, @symbols)?
+        let strtab: [u8] = table_at(image, strings.offset, strings.size)?
+        Ok(ElfReader { image: image, symtab: symtab, strtab: strtab })
 
-        # Check minimum size for ELF header
-        if size < 64
-            return Err(ElfError.TooShort)
-
-        # Check ELF magic
-        if *data != ELF_MAGIC_0
-            return Err(ElfError.NotElf)
-        if *(data + 1) != ELF_MAGIC_1
-            return Err(ElfError.NotElf)
-        if *(data + 2) != ELF_MAGIC_2
-            return Err(ElfError.NotElf)
-        if *(data + 3) != ELF_MAGIC_3
-            return Err(ElfError.NotElf)
-
-        # Check 64-bit
-        if *(data + 4) != ELFCLASS64
-            return Err(ElfError.NotElf64)
-
-        # Check little-endian
-        if *(data + 5) != ELFDATA2LSB
-            return Err(ElfError.BigEndian)
-
-        self.ehdr = data as *Elf64_Ehdr
-        return Ok(())
-
-    # The whole image, as a span: header reads are offsets into it.
-    pub fn image(self: @ElfReader) -> Span<u8>
-        return span_from_ptr<u8>(self.data, self.size)
-
-    # Parse section headers and find symbol/string tables
-    # Ok(()) when section headers were found and a symbol table located.
-    pub fn parse_sections(self: @&ElfReader) -> Result<(), ElfError>
-        let ehdr: *Elf64_Ehdr = self.ehdr
-        if ehdr == null
-            return Err(ElfError.NoSections)
-
-        let data: *u8 = self.data
-        let img: [u8] = self.image()
-
-        # Get section header offset and count
-        # Note: We read raw bytes due to potential alignment issues
-        let shoff: i64 = endian_read_u64_le(img, 40) as i64  # e_shoff at offset 40
-        let shentsize: i32 = endian_read_u16_le(img, 58) as i32  # e_shentsize at offset 58
-        let shnum: i32 = endian_read_u16_le(img, 60) as i32  # e_shnum at offset 60
-
-        if shoff == 0 or shnum == 0
-            return Err(ElfError.NoSections)
-
-        self.shdr = (data + shoff) as *Elf64_Shdr
-
-        # Find .symtab and .strtab sections
-        for i in 0..shnum
-            let sh: i64 = shoff + (i as i64 * shentsize as i64)
-            let sh_type: i32 = endian_read_u32_le(img, sh + 4) as i32  # sh_type at offset 4
-
-            if sh_type == SHT_SYMTAB
-                # Found symbol table
-                let sh_offset: i64 = endian_read_u64_le(img, sh + 24) as i64  # sh_offset at offset 24
-                let sh_size: i64 = endian_read_u64_le(img, sh + 32) as i64  # sh_size at offset 32
-                let sh_entsize: i64 = endian_read_u64_le(img, sh + 56) as i64  # sh_entsize at offset 56
-                let sh_link: i32 = endian_read_u32_le(img, sh + 40) as i32  # sh_link at offset 40 (strtab index)
-
-                self.symtab = (data + sh_offset) as *Elf64_Sym
-                if sh_entsize > 0
-                    self.symtab_count = sh_size / sh_entsize
-
-                # Get the linked string table
-                let strtab_sh: i64 = shoff + (sh_link as i64 * shentsize as i64)
-                let strtab_offset: i64 = endian_read_u64_le(img, strtab_sh + 24) as i64
-                self.strtab = data + strtab_offset
-                self.strtab_size = endian_read_u64_le(img, strtab_sh + 32) as i64  # sh_size
-
-        if self.symtab == null
-            return Err(ElfError.NoSymtab)
-
-        return Ok(())
-
-    # Get the name of a symbol, or None when the symbol table is absent or the
-    # index is out of range.
-    # The name is a view of the string table's NUL-terminated entry, bounded
-    # by the table's size; a name that runs off the end is None.
-    pub fn get_symbol_name(self: @ElfReader, sym_index: i64) -> Option<StrView>
-        if self.symtab == null or self.strtab == null
-            return None
-        if sym_index < 0 or sym_index >= self.symtab_count
-            return None
-
-        # Read symbol's st_name field: entries are sizeof(Elf64_Sym) = 24 bytes
-        let syms: [u8] = span_from_ptr<u8>(self.symtab as *u8, self.symtab_count * 24)
-        let st_name: i32 = endian_read_u32_le(syms, sym_index * 24) as i32
-
-        if st_name < 0 or st_name as i64 >= self.strtab_size
-            return None
-        let name: *u8 = self.strtab + st_name
-        let room: i64 = self.strtab_size - st_name as i64
-        var n: i64 = 0
-        while n < room and *(name + n) != 0
-            n += 1
-        if n == room
-            return None
-        return Some(strview_from_ptr(name, n))
-
-    # Get symbol info byte (type in lower 4 bits, binding in upper 4 bits)
-    pub fn get_symbol_info(self: @ElfReader, sym_index: i64) -> u8
-        if self.symtab == null
-            return 0
-        if sym_index < 0 or sym_index >= self.symtab_count
-            return 0
-
-        let sym_ptr: *u8 = (self.symtab as *u8) + (sym_index * 24)
-        return *(sym_ptr + 4)  # st_info at offset 4
-
-    # The section index the symbol at `sym_index` names; 0 is SHN_UNDEF.
-    fn symbol_section(self: @ElfReader, sym_index: i64) -> i16
-        if self.symtab == null
-            return 0
-        if sym_index < 0 or sym_index >= self.symtab_count
-            return 0
-        let syms: [u8] = span_from_ptr<u8>(self.symtab as *u8, self.symtab_count * 24)
-        endian_read_u16_le(syms, sym_index * 24 + 6) as i16
-
-    # Get number of symbols
+    # Number of entries in the symbol table, the null symbol included.
     pub fn symbol_count(self: @ElfReader) -> i64
-        return self.symtab_count
+        self.symtab.len / SYM_SIZE
 
-    # Count the global functions whose name starts with "test_".  (It took a
-    # `callback: *u8, user_data: *u8` pair it never called until;
-    # nothing passed one.)
-    pub fn find_test_functions(self: @ElfReader) -> i32
-        var count: i32 = 0
-        var i: i64 = 0
+    # Symbol `i` in table order. None when `i` is out of range, or when the
+    # symbol's name does not end inside the string table.
+    pub fn symbol(self: @ElfReader, i: i64) -> Option<ElfSymbol>
+        if i < 0 or i >= self.symbol_count()
+            return None
+        let at: i64 = i * SYM_SIZE
+        let info: u8 = self.symtab[at + ST_INFO]
+        let name: StrView = self.name_at(endian_read_u32_le(self.symtab, at + ST_NAME) as i64)?
+        Some(ElfSymbol {
+            name: name,
+            kind: kind_of(info),
+            binding: binding_of(info),
+            section: endian_read_u16_le(self.symtab, at + ST_SHNDX)
+        })
 
-        while i < self.symtab_count
-            let info: u8 = self.get_symbol_info(i)
+    # The NUL-terminated string at `offset` in the string table, without its
+    # NUL. `skip` clamps, so an offset past the table finds no NUL either.
+    fn name_at(self: @ElfReader, offset: i64) -> Option<StrView>
+        let rest: StrView = self.strtab.as_strview().skip(offset)
+        let len: i64 = rest.find_byte(0)
+        if len == rest.len
+            return None
+        Some(rest.take(len))
 
-            # Only look at global functions
-            if elf_is_function(info) and elf_is_global(info)
-                match self.get_symbol_name(i)
-                    Some(name) =>
-                        if name.starts_with("test_")
-                            count += 1
-                    None => pass
-
-            i += 1
-
-        return count
-
-    # Print all test functions found in an ELF file
+    # Print the name of every global function called `test_*`.
     pub fn print_test_functions(self: @ElfReader)
         print("Test functions found:\n")
-        var i: i64 = 0
-
-        while i < self.symtab_count
-            let info: u8 = self.get_symbol_info(i)
-
-            if elf_is_function(info) and elf_is_global(info)
-                match self.get_symbol_name(i)
-                    Some(name) =>
-                        if name.starts_with("test_")
-                            print("  {name}\n")
-                    None => pass
-
-            i += 1
+        for i in 0..self.symbol_count()
+            match self.symbol(i)
+                Some(symbol) =>
+                    if symbol.is_test_function()
+                        print("  {symbol.name}\n")
+                None => pass
 
 # The names of an ELF64 image's defined global and weak symbols, in
-# symbol-table order, as views into `image`. A member with no symbol table,
-# or an image that is not ELF64, has none. This is exactly what an `ar`
-# symbol index lists: an undefined, local or common-less symbol is absent,
-# while a weak definition is present.
+# symbol-table order, as views into `image`: what an `ar` symbol index lists.
+# Empty for an image `ElfReader.open` refuses, since a member that is not a sound
+# ELF64 object has nothing to index.
 pub fn elf_defined_symbols(image: [u8]) -> Vec<StrView>
-    var out: Vec<StrView> = vec_new<StrView>()
-    var reader: ElfReader
-    match reader.init(image)
-        Ok(_) => pass
-        Err(_) => return out
-    match reader.parse_sections()
-        Ok(_) => pass
-        Err(_) => return out
+    var names: Vec<StrView> = vec_new<StrView>()
+    let reader: ElfReader = match ElfReader.open(image)
+        Ok(opened) => opened
+        Err(_) => return names
     for i in 0..reader.symbol_count()
-        let binding: u8 = reader.get_symbol_info(i) >> 4
-        if binding != STB_GLOBAL and binding != STB_WEAK
-            continue
-        if reader.symbol_section(i) == 0
-            continue
-        match reader.get_symbol_name(i)
-            Some(name) =>
-                if name.len > 0
-                    out.push(name)
+        match reader.symbol(i)
+            Some(symbol) =>
+                if symbol.is_exported() and symbol.name.len > 0
+                    names.push(symbol.name)
             None => pass
-    out
+    names
