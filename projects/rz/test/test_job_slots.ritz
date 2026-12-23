@@ -1,0 +1,120 @@
+# test_job_slots.ritz - the compile slots builds that run side by side share.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, TryRead, fd_open, O_RDWR }
+import ritzlib.fs { unlink }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, exec_capture, sandbox_path }
+import lib.job_slots { JobSlots }
+
+const CEILING: i64 = 8
+
+# A new FIFO at `path`, open and holding a byte for each of `spare` slots.
+[[test_helper]]
+fn fifo_holding(path: StrView, spare: i64) -> Fd
+    let args: []StrView = [path]
+    match exec_capture("/usr/bin/mkfifo", @args, span_empty<StrView>(), "")
+        Ok(c) =>
+            assert c.status.success(), "mkfifo"
+        Err(_) =>
+            assert false, "spawn mkfifo"
+    let fifo: Fd = match fd_open(path, O_RDWR, 0)
+        Ok(fd) => fd
+        Err(_) =>
+            assert false, "the fifo opens"
+            unreachable("a failed assert ends the test")
+    for _ in 0..spare
+        assert fifo.write_str("+").is_ok(), "a slot goes in"
+    assert fifo.set_nonblocking(true).is_ok(), "nonblocking"
+    fifo
+
+# How many slots `fifo` holds. It takes them all.
+[[test_helper]]
+fn drain(fifo: @Fd) -> i64
+    var buf: [16]u8
+    match fifo.try_read(@buf)
+        Ok(got) =>
+            match got
+                Data(n) => n
+                Eof => 0
+                WouldBlock => 0
+        Err(_) =>
+            assert false, "the fifo reads"
+            0
+
+[[test_helper]]
+fn shared_slots(path: StrView, ceiling: i64) -> JobSlots
+    match JobSlots.shared(path, ceiling)
+        Ok(slots) => slots
+        Err(_) =>
+            assert false, "the slots open"
+            unreachable("a failed assert ends the test")
+
+[[test]]
+fn test_a_build_alone_has_its_ceiling() -> i32
+    var slots: JobSlots = JobSlots.alone(2)
+    assert slots.admit(0), "the first"
+    assert slots.admit(1), "the second"
+    assert not slots.admit(2), "the ceiling"
+    var least: JobSlots = JobSlots.alone(0)
+    assert least.admit(0), "a ceiling below one is one"
+    assert not least.admit(1), "and no more"
+    0
+
+[[test]]
+fn test_every_compile_past_the_first_takes_a_spare_slot() -> i32
+    let path: String = sandbox_path("rz_job_slots", "take")
+    var fifo: Fd = fifo_holding(path.as_view(), 2)
+    defer fifo.close()
+    var slots: JobSlots = shared_slots(path.as_view(), CEILING)
+    let _removed: Result<i32, Errno> = unlink(path.as_view())
+    assert slots.admit(0), "the first runs on the build's own slot"
+    assert slots.admit(1), "one spare"
+    assert slots.admit(2), "the other"
+    assert not slots.admit(3), "none left"
+    assert not slots.settle(3), "three compiles need them all"
+    assert slots.settle(2), "one is put back"
+    assert drain(@fifo) == 1, "two compiles need one slot besides the build's own"
+    slots.settle(1)
+    slots.settle(0)
+    assert drain(@fifo) == 1, "the last compile runs on the build's own slot"
+    0
+
+[[test]]
+fn test_a_shared_build_keeps_its_own_ceiling() -> i32
+    let path: String = sandbox_path("rz_job_slots", "ceiling")
+    var fifo: Fd = fifo_holding(path.as_view(), 3)
+    defer fifo.close()
+    var slots: JobSlots = shared_slots(path.as_view(), 2)
+    let _removed: Result<i32, Errno> = unlink(path.as_view())
+    assert slots.admit(1), "under the ceiling"
+    assert not slots.admit(2), "at the ceiling"
+    assert drain(@fifo) == 2, "a refused compile takes no slot"
+    0
+
+# Take two slots of the FIFO at `path` and end without settling them.
+[[test_helper]]
+fn take_two_and_leave(path: StrView)
+    var slots: JobSlots = shared_slots(path, CEILING)
+    assert slots.admit(1), "one spare"
+    assert slots.admit(2), "the other"
+
+[[test]]
+fn test_a_build_that_ends_early_puts_its_slots_back() -> i32
+    let path: String = sandbox_path("rz_job_slots", "drop")
+    var fifo: Fd = fifo_holding(path.as_view(), 2)
+    defer fifo.close()
+    take_two_and_leave(path.as_view())
+    let _removed: Result<i32, Errno> = unlink(path.as_view())
+    assert drain(@fifo) == 2, "both are back"
+    0
+
+[[test]]
+fn test_a_missing_fifo_is_an_error() -> i32
+    let path: String = sandbox_path("rz_job_slots", "absent")
+    assert JobSlots.shared(path.as_view(), CEILING).is_err(), "no such FIFO"
+    0

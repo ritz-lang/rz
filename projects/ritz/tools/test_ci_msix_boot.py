@@ -660,10 +660,12 @@ def _make_tree(tmp_path: Path) -> dict:
     # ...and stages the image through indium's planner, which ships every
     # Harland [[bin]] of the workspace: here, indium's init.
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
-    for name in ("indium_build.py", "indium_version.py", "phase.py"):
+    for name in ("indium_build.py", "indium_version.py", "package_pool.py", "phase.py"):
         shutil.copy(
             REPO / "projects/indium/tools" / name, root / "projects/indium/tools" / name
         )
+    (root / "projects/ritz/tools").mkdir(parents=True, exist_ok=True)
+    shutil.copy(REPO / "projects/ritz/tools/job_sizing.py", root / "projects/ritz/tools")
     (root / "rz.toml").write_text('[workspace]\nmembers = ["projects/*"]\n')
     (root / "projects/indium/ritz.toml").write_text(
         '[package]\nname = "indium"\n\n[[bin]]\nname = "init"\ntarget_os = "harland"\n'
@@ -782,7 +784,8 @@ def test_missing_ovmf_is_a_setup_error(tree):
 @pytest.mark.integration
 def test_build_missing_a_toolchain_binary_is_a_setup_error(tree):
     shutil.rmtree(tree["root"] / "out")
-    _stub(tree["root"], "rz", f"#!/usr/bin/env bash\nexit {ci_local.EXIT_SETUP}\n")
+    _stub(tree["root"], "rz",
+          f'#!/usr/bin/env bash\n[ "$2" = --help ] || exit {ci_local.EXIT_SETUP}\n')
     r = _run(tree, PASSED, env_extra={"SKIP_BUILD": "0"})
     assert r.returncode == ci_local.EXIT_SETUP, r.stdout + r.stderr
 
@@ -790,7 +793,7 @@ def test_build_missing_a_toolchain_binary_is_a_setup_error(tree):
 @pytest.mark.integration
 def test_build_failure_is_a_failure(tree):
     shutil.rmtree(tree["root"] / "out")
-    _stub(tree["root"], "rz", "#!/usr/bin/env bash\nexit 1\n")
+    _stub(tree["root"], "rz", '#!/usr/bin/env bash\n[ "$2" = --help ] || exit 1\n')
     r = _run(tree, PASSED, env_extra={"SKIP_BUILD": "0"})
     assert r.returncode == 1, r.stdout + r.stderr
 

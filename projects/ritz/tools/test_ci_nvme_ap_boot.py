@@ -193,7 +193,7 @@ def test_missing_qemu_is_a_setup_error(tree):
 @pytest.mark.integration
 def test_build_failure_is_a_failure(tree):
     shutil.rmtree(tree["root"] / "out")
-    _stub(tree["root"], "rz", "#!/usr/bin/env bash\nexit 1\n")
+    _stub(tree["root"], "rz", '#!/usr/bin/env bash\n[ "$2" = --help ] || exit 1\n')
     r = _run(tree, PASSED, env_extra={"SKIP_BUILD": "0"})
     assert r.returncode == 1, r.stdout + r.stderr
 

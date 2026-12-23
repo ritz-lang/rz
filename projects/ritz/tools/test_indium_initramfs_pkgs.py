@@ -414,12 +414,14 @@ def ws(tmp_path):
     ritz1, a Linux and a Harland bin). Its fake rz writes each
     Harland bin's ELF with a manifest naming its --compiler (ed's:
     $ED_COMPILER when set); its fake ritz1 build fails when $RITZ1_FAILS is
-    set."""
+    set. The share is one job, so packages build one at a time."""
     root = tmp_path / "repo"
     tools = root / "projects" / "indium" / "tools"
     tools.mkdir(parents=True)
-    for f in ("indium_build.py", "indium_version.py", "phase.py"):
+    for f in ("indium_build.py", "indium_version.py", "package_pool.py", "phase.py"):
         shutil.copy(INDIUM_TOOLS / f, tools / f)
+    (root / "projects/ritz/tools").mkdir(parents=True, exist_ok=True)
+    shutil.copy(REPO / "projects/ritz/tools/job_sizing.py", root / "projects/ritz/tools")
     (root / "rz.toml").write_text(
         '[workspace]\nmembers = ["projects/**"]\n'
         '[workspace.exclude]\n"projects/ed" = "ritz1 only"\n')
@@ -429,7 +431,7 @@ def ws(tmp_path):
     write_pkg(w, "ed", '[indium]\ncompiler = "ritz1"\n'
               '[[bin]]\nname = "ed"\ntarget_os = "linux"\n'
               + _harland_bin("ed.harland"))
-    _exe(root / "rz", f'echo "rz $*" >> {w["log"]}\n'
+    _exe(root / "rz", f'[ "$2" = --help ] && exit 0\necho "rz $*" >> {w["log"]}\n'
          'd="$PKGS_ROOT/$2/build/debug"; mkdir -p "$d"; c=ritz0; prev=\n'
          'for a in "$@"; do [ "$prev" = --compiler ] && c=$a; prev=$a; done\n'
          '[ "$2" = ed ] && c="${ED_COMPILER:-$c}"\n'
@@ -439,8 +441,9 @@ def ws(tmp_path):
     ritz1_make = tmp_path / "make-ritz1"
     _exe(ritz1_make, f'echo "make ritz1" >> {w["log"]}\n[ -z "${{RITZ1_FAILS:-}}" ]\n')
     env = dict(os.environ, RZ_CLI=str(root / "rz"), PKGS_ROOT=str(root / "projects"),
-               RITZ1_MAKE=str(ritz1_make), RZ_TIMING="0")
-    for k in ("COMPILER", "ED_COMPILER", "RITZ1_FAILS", "INDIUM_WORKSPACE"):
+               RITZ1_MAKE=str(ritz1_make), RZ_TIMING="0", RZ_GATE_JOBS="1")
+    for k in ("COMPILER", "ED_COMPILER", "RITZ1_FAILS", "INDIUM_WORKSPACE",
+              "RZ_GATE_JOBS_FILE"):
         env.pop(k, None)
     w["env"] = env
     return w
@@ -616,7 +619,7 @@ def test_a_build_line_reaches_the_log_while_its_package_builds(ws, tmp_path):
     # A CI log is a pipe: a line held back until its package finishes is a
     # step that looks hung for as long as its slowest package builds.
     go = tmp_path / "go"
-    _exe(ws["root"] / "rz", f'echo "compiling $2"\n'
+    _exe(ws["root"] / "rz", f'[ "$2" = --help ] && exit 0\necho "compiling $2"\n'
          f'for _ in $(seq 100); do [ -e {go} ] && exit 0; sleep 0.1; done\nexit 1\n')
     proc = subprocess.Popen(
         [sys.executable, str(ws["root"] / "projects/indium/tools/indium_build.py"),
@@ -643,6 +646,237 @@ def test_stage_fails_when_a_planned_elf_is_missing(ws):
     r = stage(ws)
     assert r.returncode == 1, r.stdout + r.stderr
     assert "FAIL: ed built no ed.harland.elf" in r.stdout
+
+
+# --- the package pool ---------------------------------------------------------
+
+# A fake rz that logs `start PKG`, runs $RZ_FAKE/PKG/run when there is one
+# and logs `end PKG`. In a script, `started PKG...` waits until each has
+# started, and `also N` takes N spare slots as a build compiling N + 1 modules
+# at once does, logs `with PKG N`, and puts them back when the script ends.
+POOL_RZ = """
+[ "$2" = --help ] && { echo "ready $4" >> "$RZ_FAKE/log"; exit 0; }
+started() {
+  for want in "$@"; do
+    for _ in $(seq 200); do grep -q "^start $want$" "$RZ_FAKE/log" && continue 2; sleep 0.05; done
+    echo "$want never started"; return 1
+  done
+}
+exec 9<>"$RZ_JOB_SLOTS"
+slots=
+also() {
+  while [ ${#slots} -lt $1 ]; do
+    read -r -t 10 -N 1 -u 9 || { echo "no slot is spare"; return 1; }
+    slots+=+
+    echo "with $pkg ${#slots}" >> "$RZ_FAKE/log"
+  done
+}
+pkg=$2
+echo "start $2" >> "$RZ_FAKE/log"
+echo "log of $2: $*"
+rc=0
+[ -e "$RZ_FAKE/$2/run" ] && { . "$RZ_FAKE/$2/run"; rc=$?; }
+echo "end of $2"
+echo "end $2" >> "$RZ_FAKE/log"
+printf '%s' "$slots" >&9
+exit $rc
+"""
+
+
+@pytest.fixture
+def pool(ws, tmp_path):
+    """`pool(jobs, {package: (deps, script)}, *args, **env)`: build those
+    packages alone on a share of `jobs`; the run and the events it logged."""
+    fake = tmp_path / "fake"
+    fake.mkdir()
+    _exe(ws["root"] / "rz", POOL_RZ)
+    for name in ("ed", "plain"):
+        shutil.rmtree(ws["root"] / "projects" / name)
+
+    def build(jobs: int, packages: dict, *args: str, **env):
+        (fake / "log").write_text("")
+        for old in fake.glob("*/"):
+            shutil.rmtree(ws["root"] / "projects" / old.name)
+            shutil.rmtree(old)
+        for name, (deps, script) in packages.items():
+            table = "".join(f'{d} = {{ path = "../{d}" }}\n' for d in deps)
+            write_pkg(ws, name, f"[dependencies]\n{table}" + _harland_bin(name))
+            (fake / name).mkdir()
+            (fake / name / "run").write_text(script)
+        r = run(ws, "stage", "--build-only", *args, RZ_GATE_JOBS=str(jobs),
+                RZ_FAKE=str(fake), **env)
+        return r, (fake / "log").read_text().splitlines()
+
+    return build
+
+
+def _peak_slots(events: list[str]) -> int:
+    """The most slots the running builds held at once."""
+    held, peak = {}, 0
+    for e in events:
+        what, *rest = e.split()
+        if what == "ready":
+            continue
+        name, *n = rest
+        if what == "start":
+            held[name] = 1
+        elif what == "with":
+            held[name] = 1 + int(n[0])
+        elif what == "end":
+            del held[name]
+        peak = max(peak, sum(held.values()))
+    return peak
+
+
+def test_independent_packages_fill_the_share_and_never_pass_it(pool):
+    # a and b can only finish together.
+    r, events = pool(2, {"a": ([], "started b"), "b": ([], "started a"),
+                         "c": ([], ""), "d": ([], ""), "e": ([], "")})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _peak_slots(events) == 2, events
+    assert sum(e.startswith("end ") for e in events) == 5
+
+
+def test_a_running_build_takes_the_slots_no_package_needs(pool):
+    # a gets the third slot at once and b's when b ends.
+    r, events = pool(3, {"a": ([], "also 2"), "b": ([], "sleep 0.3")})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _peak_slots(events) == 3, events
+    assert events.index("with a 1") < events.index("end b") < events.index("with a 2")
+
+
+def test_a_waiting_package_comes_before_a_running_builds_next_module(pool):
+    # b ends while a wants its slot and c, which needs b, wants one too.
+    r, events = pool(2, {"a": ([], "started b; also 1"), "b": ([], "sleep 0.3"),
+                         "c": (["b"], "sleep 0.3")})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert events.index("start c") < events.index("with a 1"), events
+
+
+def test_a_waiting_package_gets_the_slot_a_running_build_puts_back(pool):
+    # b's end readies c and d: c has b's slot, and d the one a returns between
+    # two modules. c ends only once d has started, and says nothing meanwhile
+    # that would wake the pool.
+    modules = ("also 1; started c; sleep 0.2; for _ in $(seq 60); do grep -q '^start d$' $RZ_FAKE/log && break; "
+               "printf + >&9; slots=; sleep 0.002; also 1; done; "
+               "grep -q '^start d$' $RZ_FAKE/log")
+    r, events = pool(3, {"a": ([], modules), "b": ([], "started a"),
+                         "c": (["b"], "started d"), "d": (["b"], "")})
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_a_package_starts_after_everything_it_depends_on(pool, ws):
+    # app reaches base only through lib, which ships nothing.
+    write_pkg(ws, "lib", '[dependencies]\nbase = { path = "../base" }\n')
+    r, events = pool(4, {"app": (["lib"], ""), "base": ([], "started other"),
+                         "other": ([], "")})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert events.index("end base") < events.index("start app"), events
+
+
+def test_a_dependency_cycle_builds_nothing(pool):
+    r, events = pool(4, {"a": (["b"], ""), "b": (["a"], "")})
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "FAIL: packages depend on each other: a, b" in r.stdout + r.stderr
+    assert not [e for e in events if e.startswith("start")]
+
+
+def test_logs_are_whole_and_in_plan_order(pool):
+    r, events = pool(3, {"a": ([], "started c; sleep 0.3; echo a warns >&2"),
+                         "b": ([], ""), "c": ([], "")})
+    assert r.returncode == 0, r.stdout + r.stderr
+    said = [ln for ln in r.stdout.splitlines() if " of " in ln or "warns" in ln]
+    assert [ln.split(":")[0] for ln in said] == [
+        "log of a", "a warns", "end of a", "log of b", "end of b", "log of c", "end of c"]
+
+
+def test_a_failure_is_reported_and_the_others_still_build(pool):
+    def check(scripts, code, says):
+        r, events = pool(2, {n: (["a"] if n == "b" else [], s) for n, s in scripts.items()})
+        assert r.returncode == code, r.stdout + r.stderr
+        assert sum(e.startswith("end ") for e in events) == len(scripts), events
+        for text in says:
+            assert text in r.stdout + r.stderr, r.stdout + r.stderr
+
+    failed = "(exit 1)"
+    assert_rows(check, [
+        ("one-fails", ({"a": failed, "b": "", "c": ""}, 1,
+                       ["log of a", "FAIL: build of a failed", "FAIL: 1 of 3 packages: a\n"])),
+        ("two-fail", ({"a": failed, "b": "", "c": failed}, 1,
+                      ["FAIL: 2 of 3 packages: a, c\n"])),
+        ("no-toolchain", ({"a": "(exit 3)", "b": ""}, 3,
+                          ["SETUP ERROR: build of a: a toolchain binary is missing"])),
+        # A broken package is the code's fault, whatever this machine lacks.
+        ("both", ({"a": "(exit 3)", "b": failed}, 1, ["SETUP ERROR: build of a",
+                                                      "FAIL: build of b failed"])),
+    ])
+
+
+def test_the_largest_package_starts_first(pool, ws):
+    src = ws["root"] / "projects" / "big" / "src"
+    src.mkdir(parents=True)
+    (src / "main.ritz").write_text("#" * 1000)
+    r, events = pool(1, {"a": ([], ""), "big": (["dep"], ""), "dep": ([], "")})
+    assert r.returncode == 0, r.stdout + r.stderr
+    starts = [e.split()[1] for e in events if e.startswith("start")]
+    assert starts == ["dep", "big", "a"], "dep holds up the largest"
+
+
+def test_the_pool_widens_with_the_gates_share(pool, tmp_path):
+    share = tmp_path / "share"
+    share.write_text("1\n")
+    r, events = pool(1, {"a": ([], f"echo 2 > {share}; started b"), "b": ([], "")},
+                     RZ_GATE_JOBS_FILE=str(share))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _peak_slots(events) == 2, events
+
+
+def test_the_pool_narrows_with_the_gates_share(pool, tmp_path):
+    share = tmp_path / "share"
+    share.write_text("2\n")
+    r, events = pool(2, {"a": ([], f"started b; echo 1 > {share}; sleep 1.3"),
+                         "b": ([], "sleep 2"), "c": ([], ""), "d": ([], "")},
+                     RZ_GATE_JOBS_FILE=str(share))
+    assert r.returncode == 0, r.stdout + r.stderr
+    after = events[events.index("end a"):]
+    assert _peak_slots(["start b", *after[1:]]) == 1, events
+
+
+def test_more_workspace_packages_join_the_build(pool):
+    r, events = pool(2, {"a": ([], "started kernel")}, "--with", "kernel", COMPILER="ritz0")
+    assert r.returncode == 0, r.stdout + r.stderr
+    # kernel is built whole, not only its Harland bins.
+    assert "log of kernel: build kernel --compiler ritz0\n" in r.stdout
+    assert "log of a: build a --compiler ritz0 --target-os harland\n" in r.stdout
+
+
+def test_each_compiler_is_brought_up_to_date_before_the_pool_starts(pool, ws):
+    # `./rz` rebuilds a stale compiler, or rz itself, before it builds: two
+    # at once would write the same files.
+    write_pkg(ws, "pin", '[indium]\ncompiler = "ritz1"\n' + _harland_bin("pin"))
+    r, events = pool(2, {"a": ([], "")}, COMPILER="ritz0")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert sorted(events[:2]) == ["ready ritz0", "ready ritz1"], events
+    assert sum(e.startswith("ready") for e in events) == 2, events
+
+
+def test_the_share_is_the_gates_else_the_hosts(tmp_path, monkeypatch):
+    import package_pool
+    file = tmp_path / "share"
+    monkeypatch.setenv("RZ_TEST_JOBS_NPROC", "6")
+    monkeypatch.setenv("RZ_TEST_JOBS_MEMORY_MAX", "")
+    monkeypatch.setenv("RZ_TEST_JOBS_MEMORY_HIGH", "")
+
+    def check(env, text, want):
+        file.write_text(text)
+        assert package_pool.share({**env, "RZ_GATE_JOBS_FILE": str(file)}) == want
+
+    assert_rows(check, [
+        ("file", ({"RZ_GATE_JOBS": "4"}, "9\n", 9)),
+        ("half-written", ({"RZ_GATE_JOBS": "4"}, "", 4)),
+        ("not-a-count", ({"RZ_GATE_JOBS": "0"}, "x", 6)),
+        ("host", ({}, "", 6)),
+    ])
 
 
 # --- host tools --------------------------------------------------------------

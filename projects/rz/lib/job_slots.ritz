@@ -1,0 +1,92 @@
+# lib/job_slots.ritz - how many module compiles a build may have going.
+#
+# A build on its own has a ceiling. Builds that run side by side also share
+# the host's compile slots: $RZ_JOB_SLOTS names a FIFO that holds one byte for
+# each slot nobody is using. A build runs its first compile on the slot it was
+# started with, takes a byte for each compile beside that one, and puts the
+# byte back when a compile ends. Whoever starts the builds
+# (projects/indium/tools/package_pool.py) makes the FIFO and fills it.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, TryRead, fd_open, O_CLOEXEC, O_RDWR }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+# The variable that names the shared FIFO.
+pub const JOB_SLOTS_ENV: StrView = "RZ_JOB_SLOTS"
+
+# The compile slots of one build. Its drop puts back every slot it took.
+pub struct JobSlots
+    ceiling: i64            # most compiles at once, >= 1
+    spare: Option<Fd>       # the FIFO of unused slots; None for a build alone
+    taken: i64              # bytes this build holds
+
+# Take one byte out of `fifo`; false when it holds none.
+fn take_slot(fifo: @Fd) -> bool
+    var slot: [1]u8 = [0]
+    match fifo.try_read(@slot)
+        Ok(got) =>
+            match got
+                Data(_) => true
+                Eof => false
+                WouldBlock => false
+        Err(_) => false
+
+impl Drop for JobSlots
+    fn drop(self: @&JobSlots)
+        self.settle(0)
+        match self.spare
+            Some(fifo) =>
+                var open: Fd = fifo
+                match open.close()
+                    Ok(_) => pass
+                    Err(_) => pass
+            None => pass
+
+impl JobSlots
+    # The slots of a build that shares with no other. A `ceiling` below 1 is 1.
+    pub fn alone(ceiling: i64) -> JobSlots
+        JobSlots { ceiling: if ceiling < 1 then 1 else ceiling, spare: None, taken: 0 }
+
+    # At most `ceiling` slots, every one past the first out of the FIFO at
+    # `path`. Err when there is no such FIFO to open.
+    pub fn shared(path: StrView, ceiling: i64) -> Result<JobSlots, Errno>
+        # Read and write: with a writer always open, an empty FIFO is
+        # WouldBlock and never end of file.
+        let fifo: Fd = fd_open(path, O_RDWR | O_CLOEXEC, 0)?
+        var slots: JobSlots = JobSlots.alone(ceiling)
+        slots.spare = Some(fifo)
+        fifo.set_nonblocking(true)?
+        Ok(slots)
+
+    # Whether another compile may start beside the `running` ones. True for
+    # one past the first means its slot is taken: start it, or `settle`.
+    pub fn admit(self: @&JobSlots, running: i64) -> bool
+        if running < 1
+            return true
+        if running >= self.ceiling
+            return false
+        match self.spare
+            Some(fifo) =>
+                let took: bool = take_slot(@fifo)
+                if took
+                    self.taken += 1
+                took
+            None => true
+
+    # Put back the slots that `running` compiles do not need. True when there
+    # were any: a build or a package that waits for one gets it only if this
+    # build pauses before it asks again.
+    pub fn settle(self: @&JobSlots, running: i64) -> bool
+        let before: i64 = self.taken
+        let needed: i64 = if running < 1 then 0 else running - 1
+        match self.spare
+            Some(fifo) =>
+                while self.taken > needed
+                    self.taken -= 1
+                    match fifo.write_str("+")
+                        Ok(_) => pass
+                        Err(_) => pass
+            None => pass
+        self.taken < before

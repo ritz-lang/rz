@@ -234,14 +234,19 @@ printf 'EFI-%s' "${@: -1}" > "$REPO/projects/harland/build/debug/BOOTX64.EFI"
 printf 'EFI-%s' "${@: -1}" > "$REPO/projects/harland/build/debug/HWINV.EFI"
 """
 
-# A stub of indium_build.py that records its args and plants one initramfs
-# ELF when asked to stage, so the OS build has something to manifest.
-STAGE_STUB = """import json, os, sys
+# A stub of indium_build.py that records its args, has `rz` build each --with
+# package, and plants one initramfs ELF when asked to stage, so the OS build
+# has something to manifest.
+STAGE_STUB = """import json, os, subprocess, sys
 from pathlib import Path
 args = sys.argv[1:]
 with open(os.environ["STAGE_LOG"], "a") as log:
     log.write(" ".join(args) + "\\n")
 if "--build-only" in args:
+    for flag, name in zip(args, args[1:]):
+        if flag == "--with":
+            subprocess.run([os.environ["REPO"] + "/rz", "build", name, "--compiler",
+                            os.environ["COMPILER"]], check=True)
     sys.exit(0)
 # stage ... <bin-dir> <test-dir> (AGAST #5092): init is a /bin program.
 bin_dir, test_dir = Path(args[-2]), Path(args[-1])
@@ -487,8 +492,10 @@ def boot_tree(tmp_path):
     (tools / "check_no_red_zone.py").write_text("import sys\nsys.exit(0)\n")
     (root / "projects/indium/tools").mkdir(parents=True)
     shutil.copy(REPO / OS_BUILD_PY, root / "projects/indium/tools/os_build.py")
-    for name in ("indium_build.py", "indium_version.py", "phase.py"):
+    for name in ("indium_build.py", "indium_version.py", "package_pool.py", "phase.py"):
         shutil.copy(REPO / "projects/indium/tools" / name, root / "projects/indium/tools" / name)
+    (root / "projects/ritz/tools").mkdir(parents=True, exist_ok=True)
+    shutil.copy(REPO / "projects/ritz/tools/job_sizing.py", root / "projects/ritz/tools")
     (root / "rz.toml").write_text('[workspace]\nmembers = ["projects/*"]\n')
     (root / "projects/indium/ritz.toml").write_text(
         '[package]\nname = "indium"\n\n[[bin]]\nname = "init"\ntarget_os = "harland"\n')

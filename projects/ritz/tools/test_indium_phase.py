@@ -125,6 +125,6 @@ def test_every_makefile_phase_line_is_stamped():
 def test_every_stager_phase_line_is_stamped():
     text = (INDIUM / "tools" / "indium_build.py").read_text()
     assert not re.search(r'print\(f?"===', text)
-    assert 'self.say(f"=== Building {pkg.name}' in text
+    assert re.search(r'phase\.stamp\(.*\)\}"\n\s*f"=== Building \{pkg\.name\}', text)
     assert 'self.env["RZ_TIMING_ORIGIN"]' in text
 
