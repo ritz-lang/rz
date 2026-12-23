@@ -219,3 +219,18 @@ def test_malformed_ir_exits_1(rllvm_bin, tmp_path, text, message):
     p = run([rllvm_bin, "-c", str(src)])
     assert p.returncode == 1, p
     assert message in p.stderr and f"{src}:" in p.stderr
+
+
+@pytest.mark.parametrize("body", [
+    "entry:\n  %s = add i64 %x, 1\n",
+    "entry:\n  br label %out\nout:\n",
+    "entry:\n  %s = add i64 %x, 1\nout:\n  ret i64 %x\n",
+], ids=["last", "empty", "falls-through"])
+def test_a_block_that_does_not_end_is_malformed(rllvm_bin, tmp_path, body):
+    src = tmp_path / "open.ll"
+    src.write_text('target triple = "x86_64-unknown-linux-gnu"\ndefine i64 @f(i64 %x) {\n' + body + "}\n")
+    p = subprocess.run([rllvm_bin, "-c", str(src), "-o", str(tmp_path / "open.o")], capture_output=True, text=True)
+    assert p.returncode == 1, p
+    assert "a block must end in ret, br, switch or unreachable" in p.stderr
+    clang = subprocess.run(["clang", "-c", str(src), "-o", str(tmp_path / "clang.o")], capture_output=True, text=True)
+    assert clang.returncode != 0

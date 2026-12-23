@@ -197,6 +197,8 @@ fn cc_of(pred: StrView) -> StrView
         return "ge"
     if pred.eq("slt")
         return "l"
+    if pred.eq(OVERFLOWED)
+        return "o"
     "le"
 
 fn set_cc(pred: StrView) -> String
@@ -1334,10 +1336,20 @@ impl FnLower
             Some(i) =>
                 facts.def_at.set(i, facts.calls.len)
                 if inst.count > 0
-                    facts.def_first.set(i, self.operand(inst, 0))
+                    facts.def_first.set(i, self.first_read(inst))
                 if cold or (self.clobbers_fixed(inst) and not self.is_abi_call(inst))
                     facts.slot_only.set(i, true)
             None => pass
+
+    # The value `inst` reads first: its first operand, or the base of the
+    # address a load reads through.
+    fn first_read(self: @FnLower, inst: @Inst) -> i64
+        let vid: i64 = self.operand(inst, 0)
+        if inst.op != Opcode.Load
+            return vid
+        match self.folded.get(self.local_name(vid))
+            Some(at) => at.ptr
+            None => vid
 
     # The register each value would move the least from: the one a parameter
     # arrives in, the one a call or a return reads it from when that is its
@@ -3036,6 +3048,12 @@ impl FnLower
             return g.op0("mfence", OpSize.Unsized)
         Ok(())
 
+    # Does the instruction after this one, an add or a subtract, jump on the
+    # overflow flag this one leaves? Then it is no `lea`.
+    fn is_checked(self: @FnLower) -> bool
+        let next: Inst = self.m.insts.get(self.at + 1)
+        next.op == Opcode.ICmp and next.pred.eq(OVERFLOWED)
+
     # The right-hand operand as an imm32 an ALU op can encode. Wider than 32
     # bits, only when the constant is that imm32 sign-extended: an `and i64`
     # with `4294967295` must stay a register, not become `and $-1`.
@@ -3058,7 +3076,7 @@ impl FnLower
         let ra: i64 = self.get_reg(g, src)?
         let osz: OpSize = if bits == 64 then OpSize.Quad else OpSize.Long
         let rr: i64 = self.result_place(g, inst, src, ra)?
-        let sum: Option<i64> = if rr == ra then None else added(inst.op, k)
+        let sum: Option<i64> = if rr == ra or self.is_checked() then None else added(inst.op, k)
         match sum
             Some(n) =>
                 let at = Address { base: ra, disp: n, index: None }
@@ -3069,6 +3087,17 @@ impl FnLower
                     g.op2(name, osz, g.imm(k), reg_op(rr, osz))?
                 else
                     g.logic_imm(name, osz, k, rr)?
+        if bits < 32
+            self.zext_reg(g, rr, bits)?
+        self.define_result(g, inst, rr)
+
+    # `imul $k, %a, %r`: a product by a constant copies and loads nothing.
+    fn lower_imm_mul(self: @&FnLower, g: @&Gen, inst: @Inst, bits: i64, k: i64) -> Result<(), Fail>
+        let src: i64 = self.operand(inst, 0)
+        let ra: i64 = self.get_reg(g, src)?
+        let osz: OpSize = if bits == 64 then OpSize.Quad else OpSize.Long
+        let rr: i64 = self.result_place(g, inst, src, ra)?
+        g.op3("imul", osz, g.imm(k), reg_op(ra, osz), reg_op(rr, osz))?
         if bits < 32
             self.zext_reg(g, rr, bits)?
         self.define_result(g, inst, rr)
@@ -3203,6 +3232,8 @@ impl FnLower
             return self.define_result(g, inst, rr)
         match self.alu_imm(self.operand(inst, 1), bits)
             Some(k) =>
+                if inst.op == Opcode.Mul
+                    return self.lower_imm_mul(g, inst, bits, k)
                 match imm_alu_mnemonic(inst.op)
                     Some(name) => return self.lower_imm_alu(g, inst, name, bits, k)
                     None => pass
@@ -3213,7 +3244,7 @@ impl FnLower
         let rb: i64 = self.get_reg(g, b)?
         let osz: OpSize = if bits == 64 then OpSize.Quad else OpSize.Long
         let rr: i64 = self.result_place(g, inst, a, ra)?
-        if inst.op == Opcode.Add and rr != ra
+        if inst.op == Opcode.Add and rr != ra and not self.is_checked()
             let sum = Address { base: ra, disp: 0, index: Some(Scaled { reg: rb, scale: 1 }) }
             g.op2("lea", osz, g.mem_at(@sum), reg_op(rr, osz))?
         else
@@ -3274,6 +3305,9 @@ impl FnLower
     # sign-extends copies, never a whole-range register that a later use
     # still reads zero-extended.
     fn set_flags(self: @&FnLower, g: @&Gen, ci: @Inst, bits: i64) -> Result<(), Fail>
+        # The sum set them (is_checked).
+        if ci.pred.eq(OVERFLOWED)
+            return Ok(())
         let size: OpSize = if bits > 32 then OpSize.Quad else OpSize.Long
         let extends: bool = bits < 32 and ci.pred.starts_with("s")
         let a: i64 = self.operand(ci, 0)
