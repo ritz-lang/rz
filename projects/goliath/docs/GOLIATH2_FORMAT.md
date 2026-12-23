@@ -90,7 +90,7 @@ map) (`BadSize`), and a non-zero reserved byte. Compatible and read-only
 compatible bits are returned, not judged: what an unknown one means for a
 mount is the mount's decision. `label_encode` refuses the same labels.
 
-Three incompatible feature bits are defined. Bit 0 (`FEATURE_ENCRYPTION`):
+Four incompatible feature bits are defined. Bit 0 (`FEATURE_ENCRYPTION`):
 the pool is sealed under a machine key (section 12). Bit 1
 (`FEATURE_COMMIT_MARKERS`): the uberblock carries a commit marker per device
 (below). `format` sets bit 1 on every new pool; a reader that does not know
@@ -98,7 +98,8 @@ it refuses the pool rather than misread an uberblock whose marker region it
 takes for a non-zero reserved one. Bit 2 (`FEATURE_DATASETS`): the pool
 holds, or once held, datasets beside the system one (section 6.1). It is
 set when the first is made; a reader that does not know it would take their
-blocks for leaked ones.
+blocks for leaked ones. Bit 3 (`FEATURE_SNAPSHOTS`): the same of snapshots
+(section 6.2), whose blocks such a reader would free.
 
 The hash is computed over all 4,096 bytes with the hash field zero, under
 the hash id the label names, so a pool keeps verifying under the hash it
@@ -574,7 +575,7 @@ descent impossible to construct.
 | Root | fixed ids | Pointers to the other trees; pool properties and feature flags |
 | Root | dataset id | dataset record: kind, root pointer, origin snapshot, creation txg, properties, usage, high-water marks, intent-log head |
 | Root | (parent dataset, name hash) | dataset id (the dataset namespace) |
-| Root | (snapshot, birth bucket) | deadlist segments |
+| Root | (dataset, snapshot, segment) | deadlist segments |
 | Root | (txg, sequence) | deferred frees |
 | Root | (dataset, inode, offset) | damage records |
 | Root | key family id | key table: key index to (generation, salt) |
@@ -586,8 +587,8 @@ descent impossible to construct.
 | Object | content id | (dataset, inode) of a sealed object, a hint |
 
 The table is the whole design. This revision encodes the root and dataset
-trees as section 6.1 says: the root tree is the system dataset's own tree,
-and deadlists, deferred frees, usage and the chunk, refcount and object
+trees as section 6.1 says, and snapshots and their deadlists as section 6.2
+does: the root tree is the system dataset's own tree, and deferred frees, usage and the chunk, refcount and object
 trees take their items when their cards land.
 
 A dataset-tree key is (object u64, kind u8, offset u64), 17 bytes,
@@ -709,7 +710,7 @@ state continues in the newest state then, and what a commit replaced
 behind it is that commit's to have verified; a cursor in an older state
 continues there, among the states older than the copy's walk began at. A
 spot that no longer exists (the tree changed around it) starts its copy
-again. The value is little-endian, 99 bytes and the key:
+again. The value is little-endian, 115 bytes and the key:
 
 | Offset | Width | Field |
 |---:|---:|---|
@@ -726,7 +727,9 @@ again. The value is little-endian, 99 bytes and the key:
 | 81 | 8 | chunk bitmaps rewritten or given blocks |
 | 89 | 8 | restarts: copies whose walk began again |
 | 97 | 2 | key length |
-| 99 | n | the tree key of a Node or Item spot |
+| 99 | 8 | the dataset whose tree or log the spot is in; 0 for others |
+| 107 | 8 | the group that took the snapshot of it the spot is in; 0 for the dataset itself |
+| 115 | n | the tree key of a Node or Item spot |
 
 A value that does not decode starts a new pass. `goliath2 scrub` runs a
 pass to its end, commits, and prints what it found, the copies it repaired
@@ -871,7 +874,8 @@ in one group.
 tree by the plaintext copies its nodes carry (section 12, F2): a branch's
 Ref copies, and in a leaf an Edge copy for each Extent item, which is how
 they reach the file records. A walk goes over the root tree and its log,
-then each dataset's tree and log in id order. It verifies every block of a
+then each dataset's tree and log in id order, its snapshots' trees after
+them (section 6.2). It verifies every block of a
 locked dataset and can mend a copy from another. What it cannot do is name
 the file a lost record is of, so scrub counts such a record lost and the
 first read of it, with the key, notes the damage.
@@ -882,7 +886,8 @@ there. The walk of a state believes none of the following, and the state is
 damaged, so a mount does not open it for writing:
 
 - a block claimed by two datasets of one state, or by a tree and a log,
-  whole or in part (`Finding.Shared`);
+  whole or in part (`Finding.Shared`); a dataset and its own snapshots are
+  one claimant;
 - a dataset with two names, or a name of the system dataset
   (`Finding.DatasetName`), which a lookup refuses too;
 - a root written after the state that names it (`Finding.Dataset`): the
@@ -915,6 +920,81 @@ dataset's key a few at a time, moves the item's cursor at each step, and
 removes the item when none is left. The walk of each state (below) judges
 the blocks of that state only, since a graft hands them from one dataset
 to another between two states.
+
+### 6.2 Snapshots of a dataset
+
+A snapshot is a dataset's committed root, kept. It is named by its dataset
+and the group that took it, `taken`, which its record is committed in: it
+holds each block that tree reaches, every reference of which was born
+before `taken`. The system dataset takes none. Both items are in the root
+tree under object 0 (`src/snapshot_item.ritz`; integers in keys big-endian,
+in values little-endian):
+
+| Kind | Key | Value |
+|---|---|---|
+| 20 Snapshot record | (0, 20, dataset u64, taken u64): 25 bytes | version u16 (1), state u8 (0 living, 1 dying), 5 reserved zero bytes, the entries of its deadlist u64, the Edge of the root it keeps (80), then its name, 1 to 255 bytes |
+| 21 Deadlist segment | (0, 21, dataset u64, taken u64, segment u64): 33 bytes | version u16 (1), count u16 (1 to 128), 4 reserved zero bytes, then count entries of 20 bytes: address u64, born u64, blocks u32 |
+
+Segments count from 0 and every one but the last is full. A value of
+another version or length, an unknown state, a reserved byte set, a bad
+Edge or an entry of no blocks is refused.
+
+**The rule.** A dataset drops a reference when its tree stops pointing at a
+block, a node or a file record. Born in or after the group that took the
+dataset's newest living snapshot, the block is freed as in a dataset without
+one. Born before it, that snapshot holds the block: the reference goes on
+that snapshot's deadlist, in the group that dropped it. A deadlist is
+therefore what its snapshot holds and nothing newer does. Of what is on it,
+an entry born before the next older living snapshot is held by that one
+too.
+
+**Taking one** (`Volume.take_snapshot`) commits the dataset, then stores the
+record in the next group: one item, and no block of the dataset is written.
+**Reading one** (`Volume.open_snapshot`) needs the dataset's key and gives a
+dataset whose every change is refused `ReadOnly`.
+
+**Destroying one** (`Volume.destroy_snapshot`) needs no key. Its record is
+marked dying and committed; its tree is read no more, and it is no longer
+the snapshot anything is kept for. Then its deadlist is taken from its end,
+a segment a step and at most 8 steps a group: an entry born before the next
+older living snapshot moves to that one's deadlist, every other is freed.
+The group that takes the last segment removes the record. Each step leaves
+the record's count true, so a cut goes on from there: every commit of a
+mount does steps while a dying snapshot is left. The cost is that of the
+deadlist, not of the snapshot's tree. `destroy_dataset` is refused while the
+dataset has a snapshot (`VolumeError.HasSnapshots`).
+
+**What the walk checks.** After a dataset's log the walk goes over the tree
+of each living snapshot, newest first, skipping what a newer one holds. The
+tree of a dying one may name blocks freed already and is not walked; what is
+left of it is what its deadlist names. In the newest state every deadlist is
+then checked, and these are findings:
+
+- a record or segment that does not decode, or a record of the system
+  dataset, of a dataset that is not there, of a group the state has not
+  reached or of a root not older than the group that took it
+  (`Finding.Snapshot`, `Finding.Deadlist`);
+- a deadlist longer or shorter than its record says (`Finding.Torn`);
+- an entry of a block named twice, one the dataset or a newer snapshot still
+  holds, or one a living snapshot does not hold; one whose address, length or
+  birth is not what the tree holding the block says; one no tree holds that
+  was born before an older living snapshot, or not before its own; and, in
+  every held state, one longer than any block or outside every chunk
+  (`Finding.Dead`);
+- blocks only snapshots hold that no deadlist names (`Finding.Unlisted`).
+  They would stay allocated once the snapshots are gone; nothing would be
+  freed early, so a mount still opens the state.
+
+**Limits.** What a snapshot holds is never written again, so its keys must
+stay:
+
+- while a dataset has a snapshot its key is not rotated (`HasSnapshots`),
+  and none is taken during a rotation (`Keys(Rotating)`) or while records of
+  a graft wait for the dataset's key (`GraftPending`). A record a graft
+  brings is born in the graft's group;
+- the key table keeps every entry a snapshot names (section 12.2, "The table
+  stays short"), and a snapshot that would leave the table with 48 entries
+  or more after that is refused (`SnapshotKeys`).
 
 ## 7. File data
 
@@ -1314,8 +1394,8 @@ what it has been shown not to do.
   `test_gang.ritz`, `test_format_chunk.ritz`, `test_format_record.ritz`,
   `test_format_inode.ritz`,
   `test_format_node.ritz`, `test_format_uberblock.ritz`,
-  `test_format_label.ritz`, `test_format_log.ritz` and
-  `test_format_damage.ritz` assert every
+  `test_format_label.ritz`, `test_format_log.ritz`,
+  `test_snapshot_item.ritz` and `test_format_damage.ritz` assert every
   size, every field offset, encode, round trip, and each refusal a decoder
   can return. A layout change without its test is a failing test.
 - **A deterministic fuzz target per decoder.** `test/test_fuzz.ritz`
@@ -1335,8 +1415,8 @@ what it has been shown not to do.
   `gang` (the header, and its round trip), `chunk`, `record` (the Extent key, and `record_decode` under a Ref the
   input chooses), `inode` (the Inode item and its key), `node` (the envelope, then the leaf or branch body),
   `uberblock` (decode and verify), `label` (decode and verify), `log`
-  (the head, the records and a block) and `damage` (a key and value the
-  input splits).
+  (the head, the records and a block), and `damage` and `snapshot` (a key
+  and value the input splits).
   `fuzz/<codec>/corpus/` holds valid encodings as seeds and the inputs
   campaigns kept for new coverage. `./rz fuzz goliath` runs a campaign;
   `./rz test goliath` replays every corpus and crash file on each change.
@@ -1503,6 +1583,14 @@ what it has been shown not to do.
   same group. `test/test_sec_datasets.ritz` stores what a disk writer
   could: every refusal of section 6.1, a scrub cursor out of range, and a
   leaf whose Edge copies differ from its items.
+
+- **Snapshots.** `test/test_snapshots.ritz` takes snapshots of a dataset and
+  moves it on: one costs no data block, each reads its own bytes, and in
+  whatever order they are destroyed the pool's free blocks are those of one
+  that never had them, check clean at every step.
+  `test/test_snapshot_crash.ritz` cuts the power after every write of
+  taking, writing past and destroying: each step is there or not begun, and
+  once the snapshots are gone no block is left behind.
 
 - **Inline files over the groups.** `test/test_file_data.ritz` creates,
   writes, reads and truncates inline files through the groups and reads
@@ -1700,6 +1788,10 @@ mounts whose blocks are still reached:
    load, or, past 48 entries, whatever leaves 48. The small remains of many
    sessions merge, and an entry that holds most of the dataset is left alone.
 3. It stores the record without the entries that no longer seal anything.
+
+An entry a living snapshot's tree names is never one to write again or drop
+(section 6.2). It counts among those the table holds, so each raises the 16
+of step 2 by one, to 47 at most.
 
 Each step is an ordinary group. The record drops an entry in the group that
 holds the last block written again from under it, or a later one, so every

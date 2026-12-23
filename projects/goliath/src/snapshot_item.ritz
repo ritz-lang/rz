@@ -1,0 +1,218 @@
+# snapshot_item: the root tree's items about a dataset's snapshots
+# (docs/GOLIATH2_FORMAT.md section 6.2)
+#
+# A snapshot is a dataset's committed root, kept. It is named by the group
+# that took it, `taken`: it holds every reference its tree reaches, each
+# born before `taken`. Its deadlist is the references the dataset dropped
+# while it was the newest snapshot, in segments of DEAD_ENTRIES. Both are
+# items of object 0:
+#
+#   (0, 20, dataset, taken)            the snapshot record
+#   (0, 21, dataset, taken, segment)   a segment of its deadlist
+#
+# Integers in keys are big-endian, in values little-endian.
+#
+#   record   0  version u16 (1)      segment  0  version u16 (1)
+#            2  state   u8                    2  count   u16
+#            3  reserved 5 x u8               4  reserved 4 x u8
+#            8  dead    u64                   8  entries: address u64, born u64, blocks u32
+#            16 root    Edge (80 bytes)
+#            96 name bytes, 1 to 255
+
+import ritzlib.gvec { Vec, vec_with_cap, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { strview_from_bytes }
+import ritzlib.endian {
+    endian_read_u16_le, endian_read_u32_le, endian_read_u64_be, endian_read_u64_le,
+    endian_write_u16_le, endian_write_u32_le, endian_write_u64_be, endian_write_u64_le
+}
+import goliath.format { FormatError }
+import goliath.names { NAME_MAX_LEN }
+import goliath.ref { Edge, Laddr, EDGE_SIZE, edge_decode, edge_encode }
+import goliath.zil_block { LOG_OBJECT }
+
+pub const KIND_SNAPSHOT: u8 = 20
+pub const KIND_DEADLIST: u8 = 21
+
+pub const SNAPSHOT_KEY_SIZE: i64 = 25
+pub const DEAD_KEY_SIZE: i64 = 33
+
+const KEY_KIND_OFF: i64 = 8
+const KEY_DATASET_OFF: i64 = 9
+const KEY_TAKEN_OFF: i64 = 17
+const KEY_SEGMENT_OFF: i64 = 25
+
+pub const SNAPSHOT_VERSION: u16 = 1
+const STATE_OFF: i64 = 2
+const RECORD_RESERVED_OFF: i64 = 3
+const DEAD_COUNT_OFF: i64 = 8
+const ROOT_OFF: i64 = 16
+pub const SNAPSHOT_NAME_OFF: i64 = ROOT_OFF + EDGE_SIZE
+
+pub const SEGMENT_VERSION: u16 = 1
+const COUNT_OFF: i64 = 2
+const SEGMENT_RESERVED_OFF: i64 = 4
+pub const DEAD_HEAD_SIZE: i64 = 8
+pub const DEAD_ENTRY_SIZE: i64 = 20
+const ENTRY_BORN_OFF: i64 = 8
+const ENTRY_BLOCKS_OFF: i64 = 16
+
+# Entries of a segment; every one but a deadlist's last is full.
+pub const DEAD_ENTRIES: i64 = 128
+
+# A snapshot of the pool: whose it is, and the group that took it.
+pub struct SnapshotId
+    dataset: u64
+    taken: u64
+
+# Whether a snapshot's tree can still be read.
+pub enum SnapshotState: u8
+    Living = 0
+    Dying = 1                   # being destroyed: only its deadlist still counts
+
+# A snapshot record.
+pub struct SnapshotItem
+    state: SnapshotState
+    dead: u64                   # entries of its deadlist
+    root: Edge                  # the dataset's root as it was
+    name: String
+
+# The key of a deadlist's segment.
+pub struct DeadKey
+    of: SnapshotId
+    segment: u64
+
+# A reference on a deadlist: the block, which may be a gang, the group the
+# dataset gained the reference in, and the block's length.
+pub struct DeadEntry
+    at: Laddr
+    born: u64
+    blocks: u32
+
+fn write_id(out: [u8], kind: u8, dataset: u64, taken: u64)
+    endian_write_u64_be(out, 0, LOG_OBJECT)
+    out[KEY_KIND_OFF] = kind
+    endian_write_u64_be(out, KEY_DATASET_OFF, dataset)
+    endian_write_u64_be(out, KEY_TAKEN_OFF, taken)
+
+# The snapshot a key of `kind` and `size` bytes names.
+fn read_id(key: [u8], kind: u8, size: i64) -> Option<SnapshotId>
+    if key.len != size or endian_read_u64_be(key, 0) != LOG_OBJECT or key[KEY_KIND_OFF] != kind
+        return None
+    Some(SnapshotId {
+        dataset: endian_read_u64_be(key, KEY_DATASET_OFF),
+        taken: endian_read_u64_be(key, KEY_TAKEN_OFF),
+    })
+
+# The key of the record of the snapshot of `dataset` that group `taken` took.
+pub fn snapshot_key(dataset: u64, taken: u64) -> [25]u8
+    var out: [25]u8 = [0; 25]
+    write_id(@out, KIND_SNAPSHOT, dataset, taken)
+    out
+
+# The snapshot whose record `key` is the key of.
+pub fn snapshot_key_decode(key: [u8]) -> Option<SnapshotId>
+    read_id(key, KIND_SNAPSHOT, SNAPSHOT_KEY_SIZE)
+
+# The key of segment `segment` of that snapshot's deadlist.
+pub fn dead_key(dataset: u64, taken: u64, segment: u64) -> [33]u8
+    var out: [33]u8 = [0; 33]
+    write_id(@out, KIND_DEADLIST, dataset, taken)
+    endian_write_u64_be(@out, KEY_SEGMENT_OFF, segment)
+    out
+
+# The deadlist segment `key` is the key of.
+pub fn dead_key_decode(key: [u8]) -> Option<DeadKey>
+    let of: SnapshotId = read_id(key, KIND_DEADLIST, DEAD_KEY_SIZE)?
+    Some(DeadKey { of: of, segment: endian_read_u64_be(key, KEY_SEGMENT_OFF) })
+
+# Ok when every byte of `value` from `from` to `end` is zero.
+fn all_zero(value: [u8], from: i64, end: i64) -> Result<(), FormatError>
+    for i in from..end
+        if value[i] != 0
+            return Err(FormatError.Reserved)
+    Ok(())
+
+impl SnapshotItem
+    pub fn encode(self: @SnapshotItem) -> Result<Vec<u8>, FormatError>
+        var out: Vec<u8> = vec_zeroed<u8>(SNAPSHOT_NAME_OFF)
+        endian_write_u16_le(out[0..SNAPSHOT_NAME_OFF], 0, SNAPSHOT_VERSION)
+        out[STATE_OFF] = self.state as u8
+        endian_write_u64_le(out[0..SNAPSHOT_NAME_OFF], DEAD_COUNT_OFF, self.dead)
+        edge_encode(@self.root, out[ROOT_OFF..SNAPSHOT_NAME_OFF])?
+        out.push_span(span_from_strview(self.name.as_view()))
+        Ok(out)
+
+    # The snapshot record in `value`. Refuses another version, a state this
+    # reader does not know, a reserved byte set, a bad Edge, and a name that
+    # is empty or longer than NAME_MAX_LEN.
+    pub fn decode(value: [u8]) -> Result<SnapshotItem, FormatError>
+        if value.len <= SNAPSHOT_NAME_OFF
+            return Err(FormatError.Short)
+        if value.len > SNAPSHOT_NAME_OFF + NAME_MAX_LEN
+            return Err(FormatError.BadLength(value.len as u32))
+        let version: u16 = endian_read_u16_le(value, 0)
+        if version != SNAPSHOT_VERSION
+            return Err(FormatError.BadVersion(version))
+        let state: SnapshotState = match SnapshotState.from(value[STATE_OFF])
+            Some(s) => s
+            None => return Err(FormatError.BadKind(value[STATE_OFF]))
+        all_zero(value, RECORD_RESERVED_OFF, DEAD_COUNT_OFF)?
+        Ok(SnapshotItem {
+            state: state,
+            dead: endian_read_u64_le(value, DEAD_COUNT_OFF),
+            root: edge_decode(value[ROOT_OFF..SNAPSHOT_NAME_OFF])?,
+            name: string_from(strview_from_bytes(value[SNAPSHOT_NAME_OFF..value.len])),
+        })
+
+    pub fn is_living(self: @SnapshotItem) -> bool
+        match self.state
+            SnapshotState.Living => true
+            SnapshotState.Dying => false
+
+# A deadlist segment's value: `entries`, DEAD_ENTRIES of them at most.
+pub fn segment_encode(entries: [DeadEntry]) -> Vec<u8>
+    var out: Vec<u8> = vec_zeroed<u8>(DEAD_HEAD_SIZE + entries.len * DEAD_ENTRY_SIZE)
+    segment_write(out[0..out.len()], entries)
+    out
+
+# Write the segment of `entries` into `bytes`, its length exactly.
+fn segment_write(bytes: [u8], entries: [DeadEntry])
+    endian_write_u16_le(bytes, 0, SEGMENT_VERSION)
+    endian_write_u16_le(bytes, COUNT_OFF, entries.len as u16)
+    for i in 0..entries.len
+        let at: i64 = DEAD_HEAD_SIZE + i * DEAD_ENTRY_SIZE
+        endian_write_u64_le(bytes, at, entries[i].at.block)
+        endian_write_u64_le(bytes, at + ENTRY_BORN_OFF, entries[i].born)
+        endian_write_u32_le(bytes, at + ENTRY_BLOCKS_OFF, entries[i].blocks)
+
+# The entries of the deadlist segment in `value`. Refuses another version, a
+# count of none, past DEAD_ENTRIES or not the value's length, a reserved
+# byte set, and an entry of no blocks.
+pub fn segment_decode(value: [u8]) -> Result<Vec<DeadEntry>, FormatError>
+    if value.len < DEAD_HEAD_SIZE
+        return Err(FormatError.Short)
+    let version: u16 = endian_read_u16_le(value, 0)
+    if version != SEGMENT_VERSION
+        return Err(FormatError.BadVersion(version))
+    let count: i64 = endian_read_u16_le(value, COUNT_OFF) as i64
+    if count == 0 or count > DEAD_ENTRIES
+        return Err(FormatError.BadCount(count as u16))
+    if value.len != DEAD_HEAD_SIZE + count * DEAD_ENTRY_SIZE
+        return Err(FormatError.BadLength(value.len as u32))
+    all_zero(value, SEGMENT_RESERVED_OFF, DEAD_HEAD_SIZE)?
+    var out: Vec<DeadEntry> = vec_with_cap<DeadEntry>(count)
+    for i in 0..count
+        let at: i64 = DEAD_HEAD_SIZE + i * DEAD_ENTRY_SIZE
+        let blocks: u32 = endian_read_u32_le(value, at + ENTRY_BLOCKS_OFF)
+        if blocks == 0
+            return Err(FormatError.BadLength(0))
+        out.push(DeadEntry {
+            at: Laddr { block: endian_read_u64_le(value, at) },
+            born: endian_read_u64_le(value, at + ENTRY_BORN_OFF),
+            blocks: blocks,
+        })
+    Ok(out)

@@ -30,6 +30,14 @@
 # the same path: a split may have it visit some blocks twice, and a merge
 # leave some to the next walk.
 #
+# After a dataset's log follow the trees of its living snapshots, newest
+# first (snapshot_item.ritz), each of which shares most of its nodes with the
+# one before it. A block a dataset and its snapshots name is held once. The
+# tree of a snapshot being destroyed is not walked: what is left of it is
+# what its deadlist names. A walk that is whole reads the dataset's deadlists
+# last, and checks that they name each block its snapshots alone hold, once
+# and under the right snapshot.
+#
 # A state also holds its intent log's blocks (zil.ritz); the ones written
 # since the newest commit are not in its space map yet, and a mount holds
 # them, so the walk takes the bitmap with them held. A mount restores its
@@ -39,12 +47,12 @@ import ritzlib.cmp { Ordering }
 import ritzlib.endian { endian_read_u16_be }
 import ritzlib.gvec { Vec, vec_new, vec_from_span, vec_zeroed }
 import ritzlib.hashmap { HashMapI64, hashmap_i64_new }
-import ritzlib.int_ops { checked_sub }
+import ritzlib.int_ops { checked_add, checked_sub }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.sort { sort }
 import goliath.format { FormatError, BLOCK_SIZE, Hash256 }
-import goliath.ref { Edge, Laddr, Place, EDGE_SIZE, edge_decode }
+import goliath.ref { Edge, Laddr, Place, Txg, EDGE_SIZE, edge_decode }
 import goliath.record {
     MAX_RECORD_SIZE, EXTENT_KEY_SIZE, is_extent_key, record_check, record_blocks, record_matches,
     orphan_key_decode
@@ -74,11 +82,19 @@ import goliath.dataset_item {
     TreeItem, PUBLIC_KIND_OFF, SYSTEM_DATASET, is_name_key, is_public_item, name_item_decode,
     public_item_key, tree_item_id, tree_item_key
 }
+import goliath.deadlist { Snapshot, newest_living }
+import goliath.snapshot_item {
+    DeadEntry, SnapshotId, SnapshotItem, DEAD_ENTRIES, dead_key, dead_key_decode, segment_decode,
+    snapshot_key, snapshot_key_decode
+}
 import goliath.pool_read { node_verified, node_verified_sealed }
 import goliath.pool_finding { Finding }
 
 # No walk makes as many visits, and no two blocks are as far apart.
 const I64_MAX: i64 = 9223372036854775807
+const U64_MAX: u64 = 0xFFFFFFFFFFFFFFFF
+# The longest block a tree names: a record of the largest size and its tag.
+const DEAD_BLOCKS_MAX: i64 = MAX_RECORD_SIZE / BLOCK_SIZE + 1
 
 # A key index some block of a dataset names. Each dataset has a key table of
 # its own, so an index means nothing without its dataset.
@@ -104,11 +120,19 @@ pub struct Held
     orphans: Vec<u64>           # objects the Orphan items walked name
     damaged: Vec<Damage>        # the damage records walked
     keys: Vec<NamedKey>         # each key index a Ref walked names, once a dataset
+    kept: Vec<Place>            # those whose blocks a snapshot was first to hold: a gang is one
+    kept_at: HashMapI64         # first block of each, to its index in `kept`
 
 impl Held
     pub fn new() -> Held
         var known: Vec<Owner> = vec_new<Owner>()
-        known.push(Owner { dataset: SYSTEM_DATASET, log: false, next: false, state: 0 })
+        known.push(Owner {
+            dataset: SYSTEM_DATASET,
+            snapshot: 0,
+            log: false,
+            next: false,
+            state: 0,
+        })
         Held {
             runs: vec_new<BlockRun>(),
             written: vec_new<u64>(),
@@ -122,6 +146,8 @@ impl Held
             orphans: vec_new<u64>(),
             damaged: vec_new<Damage>(),
             keys: vec_new<NamedKey>(),
+            kept: vec_new<Place>(),
+            kept_at: hashmap_i64_new(),
         }
 
     # True when a run starting at `block` is in the set.
@@ -131,7 +157,44 @@ impl Held
     # The runs added from here belong to `dataset`'s tree, or to its `log`,
     # in held state `state`.
     fn own(self: @&Held, dataset: u64, log: bool, state: i64)
-        self.known.push(Owner { dataset: dataset, log: log, next: false, state: state })
+        self.known.push(Owner {
+            dataset: dataset,
+            snapshot: 0,
+            log: log,
+            next: false,
+            state: state,
+        })
+
+    # The runs added from here belong to the snapshot of `dataset` that group
+    # `taken` took, in held state `state`.
+    fn own_snapshot(self: @&Held, dataset: u64, taken: u64, state: i64)
+        self.own(dataset, false, state)
+        self.known[self.known.len() - 1].snapshot = taken
+
+    # Whose the run starting at `start` is; None when it is not held.
+    fn owner_of(self: @Held, start: i64) -> Option<Owner>
+        match self.owners.get(start)
+            Some(code) => Some(self.known[code / 2])
+            None => None
+
+    # Note that `place`, whose blocks were not held before, is what the
+    # present owner names, when that is a snapshot.
+    fn note_kept(self: @&Held, place: @Place)
+        if self.known[self.known.len() - 1].snapshot == 0
+            return
+        self.kept_at.insert(place.at.base().block as i64, self.kept.len())
+        self.kept.push(*place)
+
+    # What the snapshot first to hold the block at `start` names it by.
+    fn kept_place(self: @Held, start: i64) -> Option<Place>
+        match self.kept_at.get(start)
+            Some(i) => Some(self.kept[i])
+            None => None
+
+    # Forget what snapshots hold: the walk is at another dataset's.
+    fn clear_kept(self: @&Held)
+        self.kept.clear()
+        self.kept_at.clear()
 
     # The run added next is what the present owner's chain names next.
     fn own_next(self: @&Held)
@@ -205,9 +268,11 @@ impl Held
         if self.add(block, 1)
             self.log_runs.push(BlockRun { start: block, count: 1 })
 
-# Whose a held run is: no block of a held state has two owners.
+# Whose a held run is: no block of a held state has two owners, but a
+# dataset and its snapshots, which are one.
 struct Owner
     dataset: u64
+    snapshot: u64               # the group that took the snapshot of it; 0 for the dataset itself
     log: bool                   # its intent log, not its tree
     next: bool                  # the block an older state's chain names next: not held for sure
     state: i64                  # the held state, newest 0, whose walk named it
@@ -270,10 +335,13 @@ fn hold_place<D: LabelDevice>(
     let at: Laddr = place.at
     let written: u64 = place.written.raw
     if not at.is_gang()
-        let run: bool = held.add_written(at.block as i64, blocks, written, used)
-        return if run then Hold.Run else Hold.Seen
+        if not held.add_written(at.block as i64, blocks, written, used)
+            return Hold.Seen
+        held.note_kept(place)
+        return Hold.Run
     if not held.add_written(at.base().block as i64, 1, written, used)
         return Hold.Seen
+    held.note_kept(place)
     match gang_header_read(store, 0, at, blocks as u64)
         Ok(h) =>
             for i in 0..h.pieces.len()
@@ -332,6 +400,7 @@ pub struct WalkCursor
     txg: u64                    # the state the spot is in; the oldest walked for a bitmap
     since: u64                  # the newest state when the walk of the copy began
     dataset: u64                # whose tree or log the spot is in; SYSTEM_DATASET for others
+    snapshot: u64               # the group that took the snapshot whose tree it is in; 0: none
     spot: Spot
     key: Vec<u8>                # for Node and Item: the tree key, or a sealed tree's path
 
@@ -348,6 +417,7 @@ impl WalkCursor
             txg: self.txg,
             since: self.since,
             dataset: self.dataset,
+            snapshot: self.snapshot,
             spot: self.spot,
             key: self.key.clone(),
         }
@@ -434,6 +504,10 @@ pub struct PoolWalk<D>
     log_copies: bool            # each copy of each log block is verified (`verify_log_copies`)
     state: i64
     dataset: u64                # whose tree and log the walk is in
+    snapshot: u64               # the group that took the snapshot of it the walk is in; 0: none
+    snapshots: Vec<Snapshot>    # the dataset's, once the walk is past its log
+    newer: Option<Edge>         # in a snapshot: the root of the dataset's next newer tree
+    unread: bool                # a node of the dataset or its snapshots did not verify
     spot: Spot
     todo: Vec<Pending>          # last first
     leaf: Edge                  # the leaf the Item spot is in
@@ -532,6 +606,7 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
             txg: txg,
             since: self.since,
             dataset: self.dataset,
+            snapshot: self.snapshot,
             spot: self.spot,
             key: key,
         }
@@ -558,6 +633,8 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
         self.store.copy = at.copy
         self.state = s
         self.dataset = at.dataset
+        self.snapshot = at.snapshot
+        self.enter_snapshot()
         self.todo.clear()
         self.log.clear()
         self.newer_log.clear()
@@ -567,7 +644,7 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
         self.since = if at_start then self.states[0].txg else at.since
         self.visited = 0
         self.named.clear()
-        self.held.own(self.dataset, false, self.state)
+        self.own_tree()
         self.spot = spot
         let found: bool = match spot
             Spot.Table | Spot.KeyTable | Spot.End => true
@@ -586,6 +663,7 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
             self.store.copy = was_copy
             self.state = was_state
             self.dataset = SYSTEM_DATASET
+            self.snapshot = 0
             self.todo.clear()
             self.spot = Spot.End
             return Err(WalkError.SpotGone)
@@ -614,6 +692,7 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
                     txg: newest,
                     since: newest,
                     dataset: SYSTEM_DATASET,
+                    snapshot: 0,
                     spot: Spot.Table,
                     key: vec_new<u8>(),
                 }
@@ -637,6 +716,7 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
                 return out
         out.key.clear()
         out.dataset = SYSTEM_DATASET
+        out.snapshot = 0
         for s in 1..self.states.len()
             if self.states[s].txg < at.txg
                 out.txg = self.states[s].txg
@@ -721,7 +801,7 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
 
     fn at_root(self: @&PoolWalk<D>, room: @&Budget, findings: @&Vec<Finding>) -> bool
         self.visited = 0
-        self.held.own(self.dataset, false, self.state)
+        self.own_tree()
         if not self.root_fresh()
             self.next_in_tree()
             return true
@@ -859,6 +939,7 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
         let node: VerifiedNode = match self.node_any(edge)
             Ok(v) => v
             Err(_) =>
+                self.unread = true
                 self.next_in_tree()
                 return true
         if self.dataset != SYSTEM_DATASET
@@ -1041,7 +1122,8 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
             leaf_orphan(item, @&self.held)
             self.leaf_damage(at, item, findings)
             leaf_log_head(d, at, item, findings)
-            leaf_dataset(d, at, item, findings)
+            self.leaf_dataset(at, item, findings)
+            self.leaf_snapshot(at, item, findings)
             self.leaf_name(item, findings)
         self.next_in_tree()
         true
@@ -1057,6 +1139,52 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
         if id == SYSTEM_DATASET or self.named.contains(id as i64)
             findings.push(Finding.DatasetName(self.store.copy, id))
         self.named.insert(id as i64, 1)
+
+    # Report a dataset's record or log head that does not decode: what its
+    # tree or its log holds is unknown.
+    fn leaf_dataset(self: @&PoolWalk<D>, node: Laddr, item: @LeafEntry, findings: @&Vec<Finding>)
+        let d: i64 = self.store.copy
+        if is_public_item(item.key) and item.key[PUBLIC_KIND_OFF] == KIND_LOG
+            match log_head_decode(item.value)
+                Ok(_) => pass
+                Err(why) => findings.push(Finding.LogHead(d, node, why))
+            return
+        let id: u64 = match tree_item_id(item.key)
+            Some(found) => found
+            None => return
+        match TreeItem.decode(item.value)
+            Ok(_) => pass
+            Err(why) => findings.push(Finding.Dataset(d, node, why))
+
+    # Report a snapshot's record or a deadlist's segment that is not one: of
+    # which blocks a snapshot holds, or only it, nothing is known then.
+    fn leaf_snapshot(self: @&PoolWalk<D>, node: Laddr, item: @LeafEntry, findings: @&Vec<Finding>)
+        let d: i64 = self.store.copy
+        if dead_key_decode(item.key).is_some()
+            match segment_decode(item.value)
+                Ok(_) => pass
+                Err(why) => findings.push(Finding.Deadlist(d, node, why))
+            return
+        let id: SnapshotId = match snapshot_key_decode(item.key)
+            Some(found) => found
+            None => return
+        match self.snapshot_fits(id, item.value)
+            Ok(_) => pass
+            Err(why) => findings.push(Finding.Snapshot(d, node, why))
+
+    # Ok when `value` is the record of a snapshot the state can have as `id`:
+    # of a dataset it has, taken by a group up to its own, of a tree born
+    # before that.
+    fn snapshot_fits(self: @&PoolWalk<D>, id: SnapshotId, value: [u8]) -> Result<(), FormatError>
+        let item: SnapshotItem = SnapshotItem.decode(value)?
+        if id.dataset == SYSTEM_DATASET or id.taken == 0
+            return Err(FormatError.Reserved)
+        let owner: [17]u8 = tree_item_key(id.dataset)
+        if self.root_item(self.state, @owner).is_none()
+            return Err(FormatError.Reserved)
+        if id.taken > self.states[self.state].txg or item.root.hint.born.raw >= id.taken
+            return Err(FormatError.Overflow)
+        Ok(())
 
     # Note the damage record a leaf item holds, when it is one. A record
     # that does not decode is reported once: every copy of a node that
@@ -1167,9 +1295,12 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
         self.enter_log()
         self.spot = Spot.Log(0)
 
-    # The blocks the state's log reaches, and those the newer states' logs
+    # The blocks the state's log reaches (a snapshot has none), and those the newer states' logs
     # reach when the walk did not walk them itself.
     fn enter_log(self: @&PoolWalk<D>)
+        if self.snapshot != 0
+            self.log.clear()
+            return
         self.held.own(self.dataset, true, self.state)
         self.log = self.state_log(self.state)
         self.newer_log.clear()
@@ -1180,9 +1311,205 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
             for i in 0..theirs.len()
                 self.newer_log.push(theirs[i].at)
 
-    # The dataset's tree and log are walked: the state's next dataset, or
-    # the end of the state after its last.
+    # The runs held from here are the walk's tree's.
+    fn own_tree(self: @&PoolWalk<D>)
+        if self.snapshot == 0
+            self.held.own(self.dataset, false, self.state)
+        else
+            self.held.own_snapshot(self.dataset, self.snapshot, self.state)
+
+    # Know the dataset's snapshots, and the tree next newer than the one the
+    # walk is in: a walk that goes on inside a snapshot.
+    fn enter_snapshot(self: @&PoolWalk<D>)
+        self.newer = None
+        self.snapshots.clear()
+        if self.snapshot == 0
+            return
+        self.snapshots = self.snapshots_in(self.state)
+        let mine: u64 = self.snapshot
+        self.snapshot = 0
+        for i in 0..self.snapshots.len()
+            if self.snapshots[i].item.is_living() and self.snapshots[i].id.taken > mine
+                self.snapshot = self.snapshots[i].id.taken
+                break
+        self.newer = self.tree_root(self.state)
+        self.snapshot = mine
+
+    # Go on to the dataset's next older living snapshot; false after the last.
+    fn next_snapshot(self: @&PoolWalk<D>) -> bool
+        if self.dataset == SYSTEM_DATASET
+            return false
+        var before: u64 = self.snapshot
+        if before == 0
+            self.snapshots = self.snapshots_in(self.state)
+            self.held.clear_kept()
+            before = U64_MAX
+        let older: u64 = match newest_living(@self.snapshots, before)
+            Some(taken) => taken
+            None => return false
+        self.newer = self.tree_root(self.state)
+        self.snapshot = older
+        true
+
+    # The dataset's snapshots in state `j`, oldest first. One whose record is
+    # none is a finding of the root tree's walk.
+    fn snapshots_in(self: @&PoolWalk<D>, j: i64) -> Vec<Snapshot>
+        var out: Vec<Snapshot> = vec_new<Snapshot>()
+        var taken: u64 = 0
+        loop
+            let key: [25]u8 = snapshot_key(self.dataset, taken)
+            let item: Item = match self.root_item_from(j, @key)
+                Some(it) => it
+                None => return out
+            let id: SnapshotId = match snapshot_key_decode(item.key[0..item.key.len()])
+                Some(found) => found
+                None => return out
+            if id.dataset != self.dataset
+                return out
+            match SnapshotItem.decode(item.value[0..item.value.len()])
+                Ok(found) => out.push(Snapshot { id: id, item: found })
+                Err(_) => pass
+            taken = match checked_add<u64>(id.taken, 1)
+                Some(next) => next
+                None => return out
+
+    # Hold what the deadlists of the dataset's dying snapshots name, and in
+    # the newest state check every deadlist against what the walk held.
+    fn walk_deadlists(self: @&PoolWalk<D>, findings: @&Vec<Finding>)
+        if not self.whole or self.snapshots.len() == 0
+            return
+        let kept: i64 = self.held.kept.len()
+        var named: i64 = 0
+        var listed: HashMapI64 = hashmap_i64_new()
+        for s in 0..self.snapshots.len()
+            let entries: Vec<DeadEntry> = self.deadlist_of(s, findings)
+            for i in 0..entries.len()
+                if self.at_dead(s, @entries[i], @&listed, findings)
+                    named += 1
+        if self.checks_dead() and named != kept
+            findings.push(Finding.Unlisted(self.store.copy, self.dataset, kept - named))
+
+    # True when what the walk held can be compared with the deadlists: an
+    # older state's blocks may be a newer one's, held by another of its
+    # trees, and below a node that did not verify nothing was held.
+    fn checks_dead(self: @PoolWalk<D>) -> bool
+        self.state == 0 and not self.unread
+
+    # The entries of the deadlist of snapshot `s` of `snapshots`, up to the
+    # first segment that is not what its record says.
+    fn deadlist_of(self: @&PoolWalk<D>, s: i64, findings: @&Vec<Finding>) -> Vec<DeadEntry>
+        let taken: u64 = self.snapshots[s].id.taken
+        var out: Vec<DeadEntry> = vec_new<DeadEntry>()
+        var left: u64 = self.snapshots[s].item.dead
+        var segment: u64 = 0
+        while left > 0
+            let count: u64 = if left < DEAD_ENTRIES as u64 then left else DEAD_ENTRIES as u64
+            let entries: Vec<DeadEntry> = self.segment_at(taken, segment)
+            if entries.len() as u64 != count
+                findings.push(Finding.Torn(self.store.copy, self.dataset, taken))
+                return out
+            out.push_span(entries[0..entries.len()])
+            left -= count
+            segment += 1
+        if self.segment_at(taken, segment).len() > 0
+            findings.push(Finding.Torn(self.store.copy, self.dataset, taken))
+        out
+
+    # The entries of a segment of the state's root tree; none when it has no
+    # such segment, or one that does not decode.
+    fn segment_at(self: @&PoolWalk<D>, taken: u64, segment: u64) -> Vec<DeadEntry>
+        let key: [33]u8 = dead_key(self.dataset, taken, segment)
+        let item: Item = match self.root_item(self.state, @key)
+            Some(it) => it
+            None => return vec_new<DeadEntry>()
+        match segment_decode(item.value[0..item.value.len()])
+            Ok(entries) => entries
+            Err(_) => vec_new<DeadEntry>()
+
+    # Hold the block `entry`, of the deadlist of snapshot `s` of `snapshots`,
+    # names when no tree did. True for one the walk of a snapshot held, as
+    # the entry says; a finding for one that can't be on that deadlist.
+    fn at_dead(
+        self: @&PoolWalk<D>,
+        s: i64,
+        entry: @DeadEntry,
+        listed: @&HashMapI64,
+        findings: @&Vec<Finding>,
+    ) -> bool
+        let start: i64 = entry.at.base().block as i64
+        let again: bool = listed.contains(start)
+        listed.insert(start, 1)
+        let holder: Option<Owner> = self.held.owner_of(start)
+        let right: bool = match holder
+            Some(owner) => self.keeps_dead(@owner, s, entry)
+            None => self.can_be_freed(s, entry)
+        let fits: bool = self.is_in_a_chunk(entry)
+        if not fits or (self.checks_dead() and (again or not right))
+            findings.push(Finding.Dead(self.store.copy, self.dataset, start as u64))
+        if holder.is_some() or not fits
+            return right and not again
+        self.held.own_snapshot(self.dataset, self.snapshots[s].id.taken, self.state)
+        let place = Place { at: entry.at, born: Txg { raw: entry.born }, written: Txg { raw: 0 } }
+        let blocks: i64 = entry.blocks as i64
+        let held: @&Held = @&self.held
+        let d: i64 = self.store.copy
+        hold_place<D>(@&self.store, d, @place, blocks, HeldUse.Node, findings, held)
+        false
+
+    # True when a block `owner` holds is what `entry`, of the deadlist of
+    # snapshot `s` of `snapshots`, says, and can be there: what the dataset
+    # dropped while a snapshot was its newest, that one holds and no newer
+    # tree does. A dying one's tree is not walked, so what is on its deadlist
+    # an older snapshot holds, or none.
+    fn keeps_dead(self: @PoolWalk<D>, owner: @Owner, s: i64, entry: @DeadEntry) -> bool
+        let of: @Snapshot = @self.snapshots[s]
+        if owner.dataset != self.dataset or owner.log or entry.born >= of.id.taken
+            return false
+        let by: bool = if of.item.is_living()
+            owner.snapshot == of.id.taken
+        else
+            0 < owner.snapshot < of.id.taken
+        let start: i64 = entry.at.base().block as i64
+        let named: Place = match self.held.kept_place(start)
+            Some(place) => place
+            None => return false
+        let length: i64 = self.held.starts.get(start).unwrap_or(0)
+        let whole: bool = entry.at.is_gang() or length == entry.blocks as i64
+        by and whole and entry.at.equals(@named.at) and entry.born == named.born.raw
+
+    # True when a block no tree holds can be on the deadlist of snapshot `s`
+    # of `snapshots`: that one is dying, and no older one was there when the
+    # reference was born, which would hold it.
+    fn can_be_freed(self: @PoolWalk<D>, s: i64, entry: @DeadEntry) -> bool
+        let of: @Snapshot = @self.snapshots[s]
+        let older: u64 = newest_living(@self.snapshots, of.id.taken).unwrap_or(0)
+        not of.item.is_living() and older <= entry.born < of.id.taken
+
+    # True when `entry` names no more blocks than a tree could, in one chunk;
+    # a gang's header says where its pieces are.
+    fn is_in_a_chunk(self: @PoolWalk<D>, entry: @DeadEntry) -> bool
+        let blocks: i64 = entry.blocks as i64
+        let start: u64 = entry.at.base().block
+        let first: i64 = match self.store.map.chunk_of(start)
+            Some(c) => c
+            None => return false
+        if blocks > DEAD_BLOCKS_MAX
+            return false
+        if entry.at.is_gang()
+            return true
+        self.store.map.chunk_of(start + blocks as u64 - 1).unwrap_or(-1) == first
+
+    # The dataset's tree and log are walked: its next snapshot, then its
+    # deadlists and the state's next dataset, or the end of the state after
+    # its last.
     fn end_tree(self: @&PoolWalk<D>, findings: @&Vec<Finding>, reached: @&Vec<Reached>)
+        if self.next_snapshot()
+            self.spot = Spot.Root
+            return
+        self.walk_deadlists(findings)
+        self.snapshot = 0
+        self.enter_snapshot()
+        self.unread = false
         match self.dataset_after(self.state, self.dataset)
             Some(id) =>
                 self.dataset = id
@@ -1260,7 +1587,9 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
         for j in 0..self.state
             if self.reaches(j, target, key, at)
                 return false
-        true
+        match self.newer
+            Some(root) => not self.reaches_from(root, key, at)
+            None => true
 
     # `fresh` for the state's root, whose level is known only once read.
     fn root_fresh(self: @&PoolWalk<D>) -> bool
@@ -1278,6 +1607,11 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
                     if e.hint.at.equals(@at)
                         return false
                 None => pass
+        match self.newer
+            Some(e) =>
+                if e.hint.at.equals(@at)
+                    return false
+            None => pass
         if self.dataset != SYSTEM_DATASET
             return true
         let node: VerifiedNode = match self.node_any(@root)
@@ -1353,9 +1687,13 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
     # `reaches` in a sealed tree: the block at the same path in state `j`'s
     # tree, or one on the way to it, is the one at `at`.
     fn reaches_sealed(self: @&PoolWalk<D>, j: i64, path: [u8], at: Laddr) -> bool
-        var edge: Edge = match self.tree_root(j)
-            Some(e) => e
-            None => return false
+        match self.tree_root(j)
+            Some(root) => self.reaches_from(root, path, at)
+            None => false
+
+    # `reaches_sealed` in the sealed tree at `root`.
+    fn reaches_from(self: @&PoolWalk<D>, root: Edge, path: [u8], at: Laddr) -> bool
+        var edge: Edge = root
         for s in 0..path.len / PATH_STEP
             if edge.hint.at.equals(@at)
                 return true
@@ -1373,9 +1711,15 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
                 return edge.hint.at.equals(@at)
         edge.hint.at.equals(@at)
 
-    # The root of the walk's dataset in state `j`; None when that state has
-    # no such dataset.
+    # The root of the walk's dataset, or of the snapshot of it the walk is
+    # in, in state `j`; None when that state has no such tree to read.
     fn tree_root(self: @&PoolWalk<D>, j: i64) -> Option<Edge>
+        if self.snapshot != 0
+            let of: [25]u8 = snapshot_key(self.dataset, self.snapshot)
+            let found: Item = self.root_item(j, @of)?
+            return match SnapshotItem.decode(found.value[0..found.value.len()])
+                Ok(snap) => if snap.is_living() then Some(snap.root) else None
+                Err(_) => None
         if self.dataset == SYSTEM_DATASET
             return Some(self.states[j].root)
         let key: [17]u8 = tree_item_key(self.dataset)
@@ -1685,6 +2029,10 @@ fn walk_of<D: LabelDevice + NodeStore>(
         log_copies: false,
         state: 0,
         dataset: SYSTEM_DATASET,
+        snapshot: 0,
+        snapshots: vec_new<Snapshot>(),
+        newer: None,
+        unread: false,
         spot: Spot.Table,
         todo: vec_new<Pending>(),
         leaf: root,
@@ -1783,20 +2131,6 @@ fn leaf_log_head(d: i64, node: Laddr, item: @LeafEntry, findings: @&Vec<Finding>
         Err(why) =>
             findings.push(Finding.LogHead(d, node, why))
             None
-
-# Report a dataset's record or log head that does not decode: what its tree
-# or its log holds is unknown.
-fn leaf_dataset(d: i64, node: Laddr, item: @LeafEntry, findings: @&Vec<Finding>)
-    if is_public_item(item.key) and item.key[PUBLIC_KIND_OFF] == KIND_LOG
-        match log_head_decode(item.value)
-            Ok(_) => pass
-            Err(why) => findings.push(Finding.LogHead(d, node, why))
-        return
-    if tree_item_id(item.key).is_none()
-        return
-    match TreeItem.decode(item.value)
-        Ok(_) => pass
-        Err(why) => findings.push(Finding.Dataset(d, node, why))
 
 # Note an inode with no link, or the object an Orphan item names.
 fn leaf_orphan(item: @LeafEntry, held: @&Held)

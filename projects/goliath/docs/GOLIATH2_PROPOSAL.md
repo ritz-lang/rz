@@ -703,6 +703,13 @@ live tree): entries on N's deadlist born after P are released. The rest
 stay. S's own deadlist is merged into N's. This costs time proportional to
 what it releases, and runs in bounded steps.
 
+As built (GOLIATH2_FORMAT.md section 6.2) a deadlist is the snapshot's that
+was newest when the reference was dropped, not the next one's. S's list then
+holds exactly what S holds and nothing newer does: its entries born before P
+move to P's list, the rest are released, and N's is not touched. A dataset
+with a snapshot does not rotate its key, since a snapshot's blocks are never
+sealed again.
+
 A **clone** is a new dataset whose origin is a snapshot. References born
 before its origin are deadlisted, never released, while the origin exists.
 **Promote** swaps the roles of a clone and its origin's dataset, so a

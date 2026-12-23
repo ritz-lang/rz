@@ -1,0 +1,231 @@
+# Crash enumeration over the life of a snapshot (docs/GOLIATH2_FORMAT.md
+# section 6.2): the power is cut after every write of a script that takes a
+# snapshot, writes the dataset past it and destroys that one and an older one.
+# A mount finds each step whole or not begun, a destruction it finds begun it
+# finishes, and at each cut the bitmaps are what the trees and deadlists hold.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import goliath.volume { Volume }
+import test.support.file_volume { bytes_of }
+import test.support.homes {
+    Vol, KEY_A, T1, clean, commit_now, copied, held, key_of, logged, ok, powered_off, put, salt,
+    two_homes
+}
+import test.support.sim_device { SIM_UNLIMITED }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { checks_clean, opened }
+
+# Records of 4 KiB: enough of them for the file's tree to have several nodes.
+const LEN: i64 = 60000
+# The seed of "/f" as the script writes it first; each write's is one more.
+const FIRST_SEED: i64 = 20
+const STEPS: i64 = 5
+# Parts of the script's cuts, one test each, so a part stays well inside the
+# runner's per-test limit on a loaded machine.
+const PARTS: i64 = 8
+
+# What a step leaves: which snapshots there are, and the write "/f" is at.
+struct After
+    old: bool
+    mid: bool
+    write: i64
+
+fn after_step(n: i64) -> After
+    match n
+        0 => After { old: true, mid: false, write: 1 }
+        1 => After { old: true, mid: true, write: 1 }
+        2 => After { old: true, mid: true, write: 2 }
+        3 => After { old: false, mid: true, write: 2 }
+        4 => After { old: false, mid: true, write: 3 }
+        _ => After { old: false, mid: false, write: 3 }
+
+[[test_helper]]
+fn write_nth(v: @&Vol, n: i64) -> bool
+    let data: Vec<u8> = bytes_of(LEN, FIRST_SEED + n)
+    v.write("/f", data[0..LEN], None, false, T1).is_ok() and v.commit().is_ok()
+
+# Run step `n` of the script; false when it fails.
+[[test_helper]]
+fn step(v: @&Vol, n: i64) -> bool
+    match n
+        1 => v.take_snapshot("mid").is_ok()
+        2 => write_nth(v, 2)
+        3 => v.destroy_snapshot("old").is_ok()
+        4 => write_nth(v, 3)
+        _ => v.destroy_snapshot("mid").is_ok()
+
+# "/f" at write 1, its write 0 in snapshot "old", powered off.
+[[test_helper]]
+fn base() -> Vec<SimLabels>
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    assert write_nth(@&v, 0), "write 0 commits"
+    ok(v.take_snapshot("old"))
+    assert write_nth(@&v, 1), "write 1 commits"
+    powered_off(v)
+
+# `devs` mounted, "a" selected and its key loaded under the salt of `mount`.
+[[test_helper]]
+fn mounted(devs: Vec<SimLabels>, mount: u8) -> Vol
+    var v: Vol = logged(opened(devs))
+    unlocked(@&v, mount)
+    v
+
+[[test_helper]]
+fn unlocked(v: @&Vol, mount: u8)
+    held(v, "a")
+    if v.is_locked()
+        ok(v.load_key(key_of(KEY_A), salt(100 + mount)))
+
+# The steps of the script `v` runs before one fails.
+[[test_helper]]
+fn run_steps(v: @&Vol) -> i64
+    for n in 1..STEPS + 1
+        if not step(v, n)
+            return n - 1
+    STEPS
+
+# True when the selected tree's "/f" is write `n`, whole.
+[[test_helper]]
+fn is_at(v: @&Vol, n: i64) -> bool
+    let want: Vec<u8> = bytes_of(LEN, FIRST_SEED + n)
+    match v.read("/f")
+        Ok(found) =>
+            let run: [u8] = want[0..LEN]
+            let whole: [u8] = found[0..found.len()]
+            run.eq(@whole)
+        Err(_) => false
+
+# True when snapshot `name` of "a" opens and its "/f" is write `n`.
+[[test_helper]]
+fn keeps(v: @&Vol, name: StrView, n: i64) -> bool
+    let live: u64 = v.dataset()
+    match v.open_snapshot(name)
+        Ok(_) =>
+            let whole: bool = is_at(v, n)
+            ok(v.close_snapshot())
+            ok(v.select(live))
+            whole
+        Err(_) => false
+
+[[test_helper]]
+fn has(v: @&Vol, name: StrView) -> bool
+    match v.snapshots()
+        Ok(all) =>
+            for i in 0..all.len()
+                if all[i].name.as_view().eq(name)
+                    return true
+            false
+        Err(_) =>
+            assert false, "the snapshots list"
+            false
+
+# True when `v` is as step `n` leaves it.
+[[test_helper]]
+fn is_after(v: @&Vol, n: i64) -> bool
+    let want: After = after_step(n)
+    if has(v, "old") != want.old or has(v, "mid") != want.mid or not is_at(v, want.write)
+        return false
+    (not want.old or keeps(v, "old", 0)) and (not want.mid or keeps(v, "mid", 1))
+
+# Destroy what snapshots are left; the blocks free then.
+[[test_helper]]
+fn emptied(v: @&Vol) -> i64
+    if has(v, "old")
+        ok(v.destroy_snapshot("old"))
+    if has(v, "mid")
+        ok(v.destroy_snapshot("mid"))
+    put(v, "/f", LEN, FIRST_SEED)
+    for _ in 0..4
+        commit_now(v)
+    checks_clean(v.groups().device().all())
+    v.groups().space().free_blocks()
+
+# Cut the power after write `k` of the script on a copy of `devs`, keeping
+# what was not flushed or losing it, and check what is left. `free` is what
+# is free once the script ran whole.
+[[test_helper]]
+fn cut_after(devs: @Vec<SimLabels>, k: i64, keep: bool, free: i64)
+    var v: Vol = mounted(copied(devs), 1)
+    v.groups().device().device(0).sim.set_write_calls(k)
+    let acked: i64 = run_steps(@&v)
+    var left: Vec<SimLabels> = powered_off(v)
+    if keep
+        left[0].sim.power_loss_keeping_all()
+    else
+        left[0].sim.power_loss()
+    left[0].sim.set_write_calls(SIM_UNLIMITED)
+    var w: Vol = logged(opened(left))
+    checks_clean(w.groups().device().all())
+    unlocked(@&w, 2)
+    let whole: bool = is_after(@&w, acked) or (acked < STEPS and is_after(@&w, acked + 1))
+    if not whole
+        eprintln("cut {k}: neither as step {acked} left it nor as the next would")
+    assert whole, "each step is there or not begun"
+    commit_now(@&w)
+    checks_clean(w.groups().device().all())
+    let now_free: i64 = emptied(@&w)
+    if now_free != free
+        eprintln("cut {k}: {now_free} blocks free, {free} with no cut")
+    assert now_free == free, "no snapshot leaves a block behind"
+    clean(w)
+
+# Cut after each write whose index is `part` modulo PARTS.
+[[test_helper]]
+fn cuts(part: i64)
+    let devs: Vec<SimLabels> = base()
+    var v: Vol = mounted(copied(@devs), 1)
+    let before: i64 = v.groups().device().device(0).sim.write_count()
+    assert run_steps(@&v) == STEPS, "every step runs"
+    let total: i64 = v.groups().device().device(0).sim.write_count() - before
+    assert total > 20, "the script writes trees, items and rings"
+    assert is_after(@&v, STEPS), "as the last step leaves it"
+    let free: i64 = emptied(@&v)
+    var k: i64 = part
+    while k <= total
+        cut_after(@devs, k, false, free)
+        cut_after(@devs, k, true, free)
+        k += PARTS
+
+[[test]]
+fn test_snapshot_crash_each_step_is_whole_cuts_1_of_8() -> i32
+    cuts(0)
+    0
+
+[[test]]
+fn test_snapshot_crash_each_step_is_whole_cuts_2_of_8() -> i32
+    cuts(1)
+    0
+
+[[test]]
+fn test_snapshot_crash_each_step_is_whole_cuts_3_of_8() -> i32
+    cuts(2)
+    0
+
+[[test]]
+fn test_snapshot_crash_each_step_is_whole_cuts_4_of_8() -> i32
+    cuts(3)
+    0
+
+[[test]]
+fn test_snapshot_crash_each_step_is_whole_cuts_5_of_8() -> i32
+    cuts(4)
+    0
+
+[[test]]
+fn test_snapshot_crash_each_step_is_whole_cuts_6_of_8() -> i32
+    cuts(5)
+    0
+
+[[test]]
+fn test_snapshot_crash_each_step_is_whole_cuts_7_of_8() -> i32
+    cuts(6)
+    0
+
+[[test]]
+fn test_snapshot_crash_each_step_is_whole_cuts_8_of_8() -> i32
+    cuts(7)
+    0

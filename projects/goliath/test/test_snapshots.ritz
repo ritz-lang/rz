@@ -1,0 +1,741 @@
+# Snapshots of a dataset through a volume (docs/GOLIATH2_FORMAT.md section
+# 6.2): what one costs, what it keeps while the dataset moves on, that its
+# destruction gives back what only it held, and what refuses each call.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.io { eprintln }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import goliath.chunk_bitmap { bitmap_header_blocks }
+import goliath.chunk_map { ChunkMap }
+import goliath.label { FEATURE_SNAPSHOTS }
+import goliath.pool_dump { DumpPart, pool_dump }
+import goliath.pool_image { volume_snapshot_lines }
+import goliath.pool_mount { MountMode, Mounted, pool_label, pool_mount, pool_rollback }
+import goliath.ref { Laddr }
+import goliath.reserve { TreeChanges, groups_reserve }
+import goliath.scrub { ScrubStep, scrub_pass }
+import goliath.snapshot_item { SnapshotId }
+import goliath.txg { Groups }
+import goliath.volume { FileHandle, ShareEdit, SnapshotInfo, Volume, VolumeError, MODE_DIR }
+import test.support.file_volume { bytes_of }
+import test.support.homes {
+    Pool, Vol, KEY_A, NOT_FOUND, T1, T2, clean, commit_now, copied, crashed, held, holds, key_of,
+    logged, homes_on, made, ok, powered_off, put, refused, salt, two_homes
+}
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { checks_clean, damage_copy, formatted_on, opened, pool_sectors }
+
+const READ_ONLY: StrView = "the pool is mounted read-only"
+const HAS_SNAPSHOTS: StrView = "the dataset has snapshots"
+
+const MIB: i64 = 1024 * 1024
+
+# The name of numbered file `i`.
+fn file_name(i: i64) -> String
+    var path: String = string_new()
+    format_into(@&path, "/file{i}")
+    path
+
+# Commit until every block freed so far is back; the pool's free blocks.
+[[test_helper]]
+fn free_blocks(v: @&Vol) -> i64
+    for _ in 0..4
+        commit_now(v)
+    v.groups().space().free_blocks()
+
+# The pool checks clean as its devices are now, and `v` goes on.
+[[test_helper]]
+fn still_clean(v: @&Vol)
+    checks_clean(v.groups().device().all())
+
+[[test_helper]]
+fn view_of(v: @&Vol, name: StrView) -> u64
+    match v.open_snapshot(name)
+        Ok(id) => id
+        Err(why) =>
+            eprintln("refused: {why.phrase()}")
+            assert false, "the snapshot opens"
+            0
+
+[[test_helper]]
+fn names_are(v: @&Vol, want: [StrView])
+    match v.snapshots()
+        Ok(all) =>
+            assert all.len() == want.len, "as many snapshots"
+            for i in 0..want.len
+                assert all[i].name.as_view().eq(want[i]), "oldest first"
+        Err(_) =>
+            assert false, "the snapshots list"
+
+# "a" selected, holding /f and `files` files of `len` bytes beside it.
+[[test_helper]]
+fn filled(files: i64, len: i64) -> Vol
+    filled_on(pool_sectors(1), files, len)
+
+# `filled` on a device of `sectors` sectors.
+[[test_helper]]
+fn filled_on(sectors: i64, files: i64, len: i64) -> Vol
+    var v: Vol = homes_on(formatted_on(1, sectors))
+    held(@&v, "a")
+    for i in 0..files
+        let path: String = file_name(i)
+        put(@&v, path.as_view(), len, 100 + i)
+    commit_now(@&v)
+    v
+
+[[test]]
+fn test_snapshots_one_costs_an_item_and_no_data_block() -> i32
+    var v: Vol = filled(4, MIB)
+    let before: i64 = free_blocks(@&v)
+    ok(v.take_snapshot("first"))
+    names_are(@&v, ["first"])
+    let after: i64 = free_blocks(@&v)
+    assert before - after == 0, "the root tree's nodes are replaced, none added"
+    still_clean(@&v)
+    holds(@&v, "/file3", MIB, 103)
+    clean(v)
+    0
+
+[[test]]
+fn test_snapshots_keep_the_old_bytes_while_the_dataset_moves_on() -> i32
+    var v: Vol = filled(4, 200000)
+    ok(v.take_snapshot("before"))
+    put(@&v, "/file0", 200000, 7)
+    ok(v.remove("/file1", T2))
+    put(@&v, "/new", 5000, 8)
+    commit_now(@&v)
+    commit_now(@&v)
+    still_clean(@&v)
+    let a: u64 = v.dataset()
+    let view: u64 = view_of(@&v, "before")
+    assert v.dataset() == view and view != a, "the snapshot is selected"
+    holds(@&v, "/file0", 200000, 100)
+    holds(@&v, "/file1", 200000, 101)
+    refused(v.stat("/new"), NOT_FOUND)
+    ok(v.select(a))
+    holds(@&v, "/file0", 200000, 7)
+    refused(v.stat("/file1"), NOT_FOUND)
+    var w: Vol = crashed(v)
+    held(@&w, "a")
+    ok(w.load_key(key_of(KEY_A), salt(60)))
+    view_of(@&w, "before")
+    holds(@&w, "/file1", 200000, 101)
+    ok(w.close_snapshot())
+    clean(w)
+    0
+
+# What a pool holds after `rounds` of changes, with a snapshot taken before
+# each when `snapshots`, all of them destroyed at the end in the order
+# `newest_first` says.
+[[test_helper]]
+fn churned(rounds: i64, snapshots: bool, newest_first: bool) -> i64
+    var v: Vol = filled(3, 150000)
+    for r in 0..rounds
+        if snapshots
+            ok(v.take_snapshot(file_name(r).as_view().skip(1)))
+        let path: String = file_name(r % 3)
+        put(@&v, path.as_view(), 150000, 200 + r)
+        let gone: String = file_name((r + 1) % 3)
+        ok(v.remove(gone.as_view(), T2))
+        put(@&v, gone.as_view(), 90000, 300 + r)
+        commit_now(@&v)
+        still_clean(@&v)
+    if snapshots
+        for k in 0..rounds
+            let r: i64 = if newest_first then rounds - 1 - k else k
+            ok(v.destroy_snapshot(file_name(r).as_view().skip(1)))
+            still_clean(@&v)
+        names_are(@&v, [])
+    let free: i64 = free_blocks(@&v)
+    clean(v)
+    free
+
+[[test]]
+fn test_snapshots_destroyed_oldest_first_give_everything_back() -> i32
+    assert churned(4, true, false) == churned(4, false, false)
+    0
+
+[[test]]
+fn test_snapshots_destroyed_newest_first_give_everything_back() -> i32
+    assert churned(4, true, true) == churned(4, false, false)
+    0
+
+[[test]]
+fn test_snapshots_one_between_two_others_frees_only_its_own() -> i32
+    var v: Vol = filled(3, 150000)
+    ok(v.take_snapshot("p"))
+    put(@&v, "/file0", 150000, 1)
+    ok(v.take_snapshot("s"))
+    put(@&v, "/file0", 150000, 2)
+    put(@&v, "/file1", 150000, 3)
+    ok(v.take_snapshot("n"))
+    put(@&v, "/file0", 150000, 4)
+    commit_now(@&v)
+    let before: i64 = free_blocks(@&v)
+    ok(v.destroy_snapshot("s"))
+    names_are(@&v, ["p", "n"])
+    still_clean(@&v)
+    assert free_blocks(@&v) > before, "what s alone held is free"
+    let a: u64 = v.dataset()
+    view_of(@&v, "p")
+    holds(@&v, "/file0", 150000, 100)
+    holds(@&v, "/file1", 150000, 101)
+    ok(v.select(a))
+    view_of(@&v, "n")
+    holds(@&v, "/file0", 150000, 2)
+    holds(@&v, "/file1", 150000, 3)
+    clean(v)
+    0
+
+[[test]]
+fn test_snapshots_destroy_of_a_long_deadlist_runs_in_many_groups() -> i32
+    var v: Vol = filled_on(pool_sectors(1) * 4, 1200, 4000)
+    let before: i64 = free_blocks(@&v)
+    ok(v.take_snapshot("full"))
+    for i in 0..1200
+        let path: String = file_name(i)
+        put(@&v, path.as_view(), 4000, i)
+    commit_now(@&v)
+    still_clean(@&v)
+    ok(v.destroy_snapshot("full"))
+    still_clean(@&v)
+    assert free_blocks(@&v) >= before - 40, "all but how the tree's nodes fell"
+    clean(v)
+    0
+
+[[test]]
+fn test_snapshots_destroy_needs_no_key() -> i32
+    var v: Vol = filled(2, 150000)
+    ok(v.take_snapshot("old"))
+    put(@&v, "/file0", 150000, 9)
+    commit_now(@&v)
+    var w: Vol = crashed(v)
+    held(@&w, "a")
+    assert w.is_locked()
+    names_are(@&w, ["old"])
+    refused(w.open_snapshot("old"), "the dataset is locked: its key is not loaded")
+    refused(w.take_snapshot("new"), "the dataset is locked: its key is not loaded")
+    ok(w.destroy_snapshot("old"))
+    names_are(@&w, [])
+    still_clean(@&w)
+    held(@&w, "a")
+    ok(w.load_key(key_of(KEY_A), salt(61)))
+    holds(@&w, "/file0", 150000, 9)
+    clean(w)
+    0
+
+[[test]]
+fn test_snapshots_refuse_every_change_of_a_view() -> i32
+    var v: Vol = filled(1, 5000)
+    ok(v.take_snapshot("still"))
+    let a: u64 = v.dataset()
+    view_of(@&v, "still")
+    refused(v.write("/x", "bytes", None, false, T2), READ_ONLY)
+    refused(v.make_dir("/d", MODE_DIR, T2), READ_ONLY)
+    refused(v.remove("/f", T2), READ_ONLY)
+    refused(v.set_mode("/f", 0, T2), READ_ONLY)
+    refused(v.take_snapshot("again"), READ_ONLY)
+    ok(v.sync())
+    commit_now(@&v)
+    holds(@&v, "/f", 9000, 2)
+    ok(v.select(a))
+    put(@&v, "/x", 5000, 5)
+    clean(v)
+    0
+
+[[test]]
+fn test_snapshots_open_ones_are_not_destroyed() -> i32
+    var v: Vol = filled(1, 5000)
+    ok(v.take_snapshot("open"))
+    let a: u64 = v.dataset()
+    let view: u64 = view_of(@&v, "open")
+    let h: FileHandle = match v.open_file("/f")
+        Ok(handle) => handle
+        Err(_) =>
+            assert false, "the file opens"
+            unreachable("asserted")
+    ok(v.select(a))
+    assert view_of(@&v, "open") == view, "one view a snapshot"
+    ok(v.select(a))
+    refused(v.destroy_snapshot("open"), "the snapshot is open")
+    ok(v.select(view))
+    refused(v.close_snapshot(), "the dataset has open files")
+    ok(v.close_file(h))
+    ok(v.select(view))
+    ok(v.close_snapshot())
+    assert v.dataset() == 0, "the system dataset is selected"
+    refused(v.select(view), NOT_FOUND)
+    ok(v.select(a))
+    ok(v.destroy_snapshot("open"))
+    clean(v)
+    0
+
+[[test]]
+fn test_snapshots_unloading_the_key_closes_its_views() -> i32
+    var v: Vol = filled(1, 5000)
+    ok(v.take_snapshot("s"))
+    let a: u64 = v.dataset()
+    let view: u64 = view_of(@&v, "s")
+    ok(v.select(a))
+    ok(v.unload_key())
+    refused(v.select(view), NOT_FOUND)
+    assert v.dataset() == a and v.is_locked()
+    ok(v.load_key(key_of(KEY_A), salt(62)))
+    view_of(@&v, "s")
+    holds(@&v, "/f", 9000, 2)
+    clean(v)
+    0
+
+[[test]]
+fn test_snapshots_hold_their_dataset() -> i32
+    var v: Vol = filled(1, 5000)
+    let before: i64 = free_blocks(@&v)
+    ok(v.take_snapshot("s"))
+    refused(v.destroy_dataset("a"), HAS_SNAPSHOTS)
+    held(@&v, "a")
+    holds(@&v, "/f", 9000, 2)
+    ok(v.destroy_snapshot("s"))
+    ok(v.destroy_dataset("a"))
+    assert free_blocks(@&v) > before
+    clean(v)
+    0
+
+[[test]]
+fn test_snapshots_refuse_bad_and_taken_names() -> i32
+    var v: Vol = filled(0, 0)
+    ok(v.take_snapshot("one"))
+    refused(v.take_snapshot("one"), "the path already exists")
+    refused(v.take_snapshot(""), "a name in the path is not a valid name")
+    refused(v.open_snapshot("two"), NOT_FOUND)
+    refused(v.destroy_snapshot("two"), NOT_FOUND)
+    held(@&v, "b")
+    names_are(@&v, [])
+    ok(v.take_snapshot("one"))
+    ok(v.select(0))
+    refused(v.take_snapshot("sys"), "the system dataset takes no snapshot")
+    clean(v)
+    0
+
+[[test_helper]]
+fn incompat_of(v: @&Vol) -> u64
+    match pool_label<SimLabels>(v.groups().device().all())
+        Ok(l) => l.incompat
+        Err(_) =>
+            assert false, "the pool has a label"
+            0
+
+[[test]]
+fn test_snapshots_mark_the_label() -> i32
+    var v: Vol = filled(0, 0)
+    assert (incompat_of(@&v) & FEATURE_SNAPSHOTS) == 0, "a pool without one"
+    ok(v.take_snapshot("one"))
+    var w: Vol = crashed(v)
+    assert (incompat_of(@&w) & FEATURE_SNAPSHOTS) != 0, "and on disk"
+    clean(w)
+    0
+
+[[test]]
+fn test_snapshots_survive_many_sessions_of_their_dataset() -> i32
+    var v: Vol = filled(2, 90000)
+    ok(v.take_snapshot("s"))
+    for i in 0..70
+        v = crashed(v)
+        held(@&v, "a")
+        ok(v.load_key(key_of(KEY_A), salt(100 + i as u8)))
+        put(@&v, "/file0", 90000, i)
+        commit_now(@&v)
+    view_of(@&v, "s")
+    holds(@&v, "/file0", 90000, 100)
+    clean(v)
+    0
+
+[[test]]
+fn test_snapshots_scrub_in_steps_of_any_size_finds_nothing_wrong() -> i32
+    var v: Vol = filled(3, 150000)
+    for r in 0..3
+        ok(v.take_snapshot(file_name(r).as_view().skip(1)))
+        put(@&v, "/file0", 150000, r)
+        commit_now(@&v)
+    var visited: i64 = 0        # in one step, each block once
+    for budget in [100000, 1000, 3, 1]
+        match scrub_pass<SimLabels>(v.groups(), budget)
+            Ok(step) =>
+                if visited == 0
+                    visited = step.totals.visited
+                assert step.totals.visited * 4 <= visited * 5, "few blocks are visited twice"
+                assert step.findings.len() == 0, "nothing is wrong with it"
+                assert step.totals.restarts == 0, "each step goes on from the one before"
+                assert step.totals.is_clean()
+            Err(_) =>
+                assert false, "the scrub runs"
+    commit_now(@&v)
+    clean(v)
+    0
+
+[[test]]
+fn test_snapshots_list_under_their_datasets() -> i32
+    var v: Vol = filled(0, 0)
+    ok(v.take_snapshot("one"))
+    ok(v.take_snapshot("two"))
+    held(@&v, "b")
+    ok(v.take_snapshot("one"))
+    match volume_snapshot_lines(@&v)
+        Ok(lines) =>
+            assert lines.len() == 3
+            var of_a: i64 = 0
+            for i in 0..3
+                let line: StrView = lines[i].as_view()
+                assert line.contains("@one (group ") or line.contains("@two (group ")
+                if line.starts_with("a@")
+                    of_a += 1
+            assert of_a == 2, "each under its dataset"
+        Err(_) =>
+            assert false, "the snapshots list"
+    clean(v)
+    0
+
+[[test]]
+fn test_snapshots_dump_shows_records_and_deadlists() -> i32
+    var v: Vol = filled(1, 5000)
+    ok(v.take_snapshot("kept"))
+    put(@&v, "/file0", 5000, 9)
+    commit_now(@&v)
+    let devs: Vec<SimLabels> = powered_off(v)
+    match pool_dump<SimLabels>(devs[0..devs.len()], DumpPart.Tree)
+        Ok(text) =>
+            let shown: StrView = text.as_view()
+            assert shown.contains(": kept, living, root at "), "the record"
+            assert shown.contains(", segment 0\n"), "its deadlist"
+            assert shown.contains(" blocks born in group "), "what that names"
+        Err(_) =>
+            assert false, "dump reads the device"
+    0
+
+[[test_helper]]
+fn rotation() -> ShareEdit
+    var change: ShareEdit = ShareEdit.new()
+    change.rotate(key_of(30), salt(30))
+    change
+
+# A rotation writes every record again, which nothing may do to a snapshot's.
+[[test]]
+fn test_snapshots_and_a_rotation_of_the_key_exclude_each_other() -> i32
+    var v: Vol = filled(1, 5000)
+    ok(v.take_snapshot("s"))
+    refused(v.share_change(rotation()), HAS_SNAPSHOTS)
+    holds(@&v, "/f", 9000, 2)
+    ok(v.destroy_snapshot("s"))
+    ok(v.share_change(rotation()))
+    match v.take_snapshot("t")
+        Ok(_) =>
+            assert false, "a rotating dataset takes no snapshot"
+        Err(why) =>
+            match why
+                VolumeError.Keys(_) => pass
+                _ =>
+                    assert false, "for its keys"
+    names_are(@&v, [])
+    clean(v)
+    0
+
+# The snapshot of the selected dataset, being destroyed and committed so,
+# nothing of it freed yet.
+[[test_helper]]
+fn dropped(v: @&Vol) -> SnapshotId
+    let a: u64 = v.dataset()
+    match v.groups().snapshots(a)
+        Ok(all) =>
+            assert v.groups().drop_snapshot(all[0].id).is_ok(), "the snapshot drops"
+            assert v.groups().commit().is_ok(), "and that commits"
+            all[0].id
+        Err(_) =>
+            assert false, "the snapshots read"
+            unreachable("asserted")
+
+# The power goes when one segment of three is freed: the next mount's
+# commits free the others.
+[[test]]
+fn test_snapshots_half_destroyed_one_is_finished_by_the_next_mount() -> i32
+    var v: Vol = filled(300, 4000)
+    ok(v.take_snapshot("s"))
+    for i in 0..300
+        let path: String = file_name(i)
+        put(@&v, path.as_view(), 4000, i)
+    commit_now(@&v)
+    let id: SnapshotId = dropped(@&v)
+    names_are(@&v, [])
+    still_clean(@&v)
+    match v.groups().reap_snapshot(id)
+        Ok(left) =>
+            assert left, "the deadlist is longer than a step"
+        Err(_) =>
+            assert false, "a step runs"
+    assert v.groups().commit().is_ok()
+    still_clean(@&v)
+    var w: Vol = crashed(v)
+    commit_now(@&w)
+    match w.groups().dying_snapshot()
+        Ok(found) =>
+            assert found.is_none(), "nothing is left of it"
+        Err(_) =>
+            assert false, "the root tree reads"
+    held(@&w, "a")
+    ok(w.load_key(key_of(KEY_A), salt(63)))
+    holds(@&w, "/file299", 4000, 299)
+    clean(w)
+    0
+
+# Fill the selected dataset with files until one is refused for room; how
+# many went in.
+[[test_helper]]
+fn fill_up(v: @&Vol) -> i64
+    var data: Vec<u8> = vec_zeroed<u8>(65536)
+    for i in 0..65536
+        data[i] = 7
+    for i in 0..4000
+        let path: String = file_name(1000 + i)
+        match v.write(path.as_view(), data[0..65536], None, false, T2)
+            Ok(_) => pass
+            Err(why) =>
+                match why
+                    VolumeError.NoSpace(_) => return i
+                    _ =>
+                        eprintln("refused: {why.phrase()}")
+                        assert false, "only for room"
+        if i % 16 == 15
+            commit_now(v)
+    assert false, "the pool fills"
+    0
+
+# In a full pool deleting files frees nothing a snapshot holds: destroying
+# the snapshot is the way out, and has room to run.
+[[test]]
+fn test_snapshots_destroy_runs_in_a_full_pool() -> i32
+    var v: Vol = filled(20, 150000)
+    ok(v.take_snapshot("s"))
+    assert fill_up(@&v) > 0, "some fit"
+    commit_now(@&v)
+    let full: i64 = free_blocks(@&v)
+    for i in 0..20
+        let path: String = file_name(i)
+        ok(v.remove(path.as_view(), T2))
+    let still_full: i64 = free_blocks(@&v)
+    assert still_full - full < 100, "the snapshot holds what they had"
+    still_clean(@&v)
+    ok(v.destroy_snapshot("s"))
+    assert free_blocks(@&v) - still_full > 20 * 36, "and gives it back"
+    clean(v)
+    0
+
+# Snapshots enough for their records to fill leaves of their own: one of
+# those changes and the leaf of the dataset's record does not, so a walk of
+# the state before meets the snapshots and has walked their dataset already.
+[[test]]
+fn test_snapshots_too_many_for_one_leaf_check_clean() -> i32
+    var v: Vol = filled(0, 0)
+    for i in 0..200
+        ok(v.take_snapshot(file_name(i).as_view().skip(1)))
+    var w: Vol = crashed(v)
+    held(@&w, "a")
+    ok(w.destroy_snapshot("file150"))
+    still_clean(@&w)
+    ok(w.select(0))
+    commit_now(@&w)
+    still_clean(@&w)
+    clean(w)
+    0
+
+# Synced changes no commit took are replayed on the dataset, not on its
+# snapshot, and what they drop is on its deadlist.
+[[test]]
+fn test_snapshots_keep_their_bytes_through_a_replay_of_the_log() -> i32
+    var v: Vol = filled(2, 60000)
+    let before: i64 = free_blocks(@&v)
+    ok(v.take_snapshot("s"))
+    put(@&v, "/file0", 60000, 7)
+    ok(v.remove("/file1", T2))
+    ok(v.sync())
+    var w: Vol = crashed(v)
+    held(@&w, "a")
+    ok(w.load_key(key_of(KEY_A), salt(64)))
+    let a: u64 = w.dataset()
+    holds(@&w, "/file0", 60000, 7)
+    refused(w.stat("/file1"), NOT_FOUND)
+    commit_now(@&w)
+    still_clean(@&w)
+    view_of(@&w, "s")
+    holds(@&w, "/file0", 60000, 100)
+    holds(@&w, "/file1", 60000, 101)
+    ok(w.close_snapshot())
+    ok(w.select(a))
+    ok(w.destroy_snapshot("s"))
+    assert free_blocks(@&w) >= before, "a file fewer, and nothing left behind"
+    clean(w)
+    0
+
+# What the group that takes a snapshot writes after it is no block of the
+# snapshot: the next change frees it.
+[[test]]
+fn test_snapshots_do_not_hold_what_their_own_group_wrote_later() -> i32
+    var v: Vol = filled(1, 60000)
+    assert v.groups().take_snapshot("s").is_ok(), "the open group takes one"
+    put(@&v, "/file0", 60000, 5)
+    commit_now(@&v)
+    put(@&v, "/file0", 60000, 6)
+    commit_now(@&v)
+    still_clean(@&v)
+    view_of(@&v, "s")
+    holds(@&v, "/file0", 60000, 100)
+    clean(v)
+    0
+
+# The commit of a change writes what it drops on the deadlist too.
+[[test]]
+fn test_snapshots_raise_what_a_change_reserves() -> i32
+    var v: Vol = filled(1, 5000)
+    let change: TreeChanges = TreeChanges.of(1, 1)
+    let before: i64 = groups_reserve(v.groups()).meta(change)
+    ok(v.take_snapshot("s"))
+    assert groups_reserve(v.groups()).meta(change) > before
+    ok(v.destroy_snapshot("s"))
+    assert groups_reserve(v.groups()).meta(change) == before
+    clean(v)
+    0
+
+# Put bytes_of(12000, seed) over the 12000 bytes at `path` a piece at a
+# time, which leaves its record open.
+[[test_helper]]
+fn put_in_pieces(v: @&Vol, path: StrView, seed: i64)
+    let h: FileHandle = match v.open_file(path)
+        Ok(handle) => handle
+        Err(_) =>
+            assert false, "the file opens"
+            unreachable("asserted")
+    let data: Vec<u8> = bytes_of(12000, seed)
+    for p in 0..3
+        ok(v.write_at(@h, (p * 4000) as u64, data[p * 4000..(p + 1) * 4000], T2))
+    ok(v.close_file(h))
+    assert v.groups().open_records().len() == 1, "the record is open"
+
+# The bytes of an open record are only in memory: a snapshot has them, and
+# not those a later write opens.
+[[test]]
+fn test_snapshots_take_the_bytes_of_an_open_record() -> i32
+    var v: Vol = filled(1, 12000)
+    put_in_pieces(@&v, "/file0", 7)
+    ok(v.take_snapshot("s"))
+    assert v.groups().open_records().len() == 0, "written out for the snapshot"
+    put_in_pieces(@&v, "/file0", 8)
+    commit_now(@&v)
+    still_clean(@&v)
+    var w: Vol = crashed(v)
+    held(@&w, "a")
+    ok(w.load_key(key_of(KEY_A), salt(65)))
+    holds(@&w, "/file0", 12000, 8)
+    view_of(@&w, "s")
+    holds(@&w, "/file0", 12000, 7)
+    clean(w)
+    0
+
+# A view reads its own bytes while the dataset's record of the same inode
+# and index is open, and closing it or committing from it loses none of them.
+[[test]]
+fn test_snapshots_do_not_see_the_datasets_open_record() -> i32
+    var v: Vol = filled(1, 12000)
+    ok(v.take_snapshot("s"))
+    let a: u64 = v.dataset()
+    put_in_pieces(@&v, "/file0", 7)
+    let view: u64 = view_of(@&v, "s")
+    holds(@&v, "/file0", 12000, 100)
+    ok(v.close_snapshot())
+    assert v.groups().open_records().len() == 1, "still open after the view closed"
+    ok(v.select(a))
+    holds(@&v, "/file0", 12000, 7)
+    assert view_of(@&v, "s") != view, "a view of its own"
+    commit_now(@&v)
+    assert v.groups().open_records().len() == 0, "a commit from the view writes it out"
+    holds(@&v, "/file0", 12000, 100)
+    var w: Vol = crashed(v)
+    held(@&w, "a")
+    ok(w.load_key(key_of(KEY_A), salt(66)))
+    holds(@&w, "/file0", 12000, 7)
+    clean(w)
+    0
+
+# Rot both slots of chunk 0's bitmap in every copy: the pool on `devs`
+# mounts read-only at its newest state.
+[[test_helper]]
+fn rot_bitmap(devs: @Vec<SimLabels>, map: @ChunkMap)
+    let start: u64 = map.chunks[0].start
+    for b in 0..bitmap_header_blocks(map.chunk_blocks as i64)
+        let at: Laddr = Laddr { block: start + b as u64 }
+        for c in 0..map.copies(at)
+            damage_copy(devs[0..devs.len()], map, c, at, 40)
+
+# A read-only mount leaves a half-made destruction as it is and still reads
+# the other snapshots; the rollback that makes the pool writable ends it.
+[[test]]
+fn test_snapshots_half_destroyed_one_waits_out_a_read_only_mount() -> i32
+    var v: Vol = filled(2, 60000)
+    ok(v.take_snapshot("gone"))
+    put(@&v, "/file0", 60000, 7)
+    ok(v.take_snapshot("kept"))
+    put(@&v, "/file0", 60000, 8)
+    commit_now(@&v)
+    dropped(@&v)
+    let map: ChunkMap = v.groups().device().chunk_map()
+    let devs: Vec<SimLabels> = powered_off(v)
+    rot_bitmap(@devs, @map)
+    let m: Mounted<SimLabels> = match pool_mount<SimLabels>(devs)
+        Ok(found) => found
+        Err(why) =>
+            eprintln("mount: {why.message().as_view()}")
+            assert false, "the pool mounts"
+            unreachable("asserted")
+    match m.mode
+        MountMode.ReadOnly(_) => pass
+        MountMode.ReadWrite =>
+            assert false, "read-only"
+    let serves: u64 = match m.groups.last_committed()
+        Some(c) => c.txg
+        None =>
+            assert false, "a committed state"
+            0
+    var r: Vol = match Volume.open(m.groups, T2)
+        Ok(opened_volume) => opened_volume
+        Err(why) =>
+            eprintln("refused: {why.phrase()}")
+            assert false, "the volume opens"
+            unreachable("asserted")
+    held(@&r, "a")
+    ok(r.load_key(key_of(KEY_A), salt(67)))
+    names_are(@&r, ["kept"])
+    refused(r.destroy_snapshot("kept"), READ_ONLY)
+    refused(r.take_snapshot("new"), READ_ONLY)
+    refused(r.commit(), READ_ONLY)
+    holds(@&r, "/file0", 60000, 8)
+    view_of(@&r, "kept")
+    holds(@&r, "/file0", 60000, 7)
+    var g: Pool = match pool_rollback<SimLabels>(r.into_groups().close().close(), serves)
+        Ok(rolled) => rolled
+        Err(why) =>
+            eprintln("rollback: {why.message().as_view()}")
+            assert false, "the rollback writes"
+            unreachable("asserted")
+    checks_clean(g.device().all())
+    var w: Vol = logged(g)
+    commit_now(@&w)
+    match w.groups().dying_snapshot()
+        Ok(found) =>
+            assert found.is_none(), "nothing is left of it"
+        Err(_) =>
+            assert false, "the root tree reads"
+    held(@&w, "a")
+    ok(w.load_key(key_of(KEY_A), salt(68)))
+    view_of(@&w, "kept")
+    holds(@&w, "/file0", 60000, 7)
+    clean(w)
+    0

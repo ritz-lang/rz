@@ -1,0 +1,428 @@
+# What a pool's snapshots refuse from bytes no key holder wrote
+# (docs/GOLIATH2_FORMAT.md section 6.2). A snapshot's record and its deadlist
+# are plain items of the root tree, so on a pool without a machine key
+# whoever writes the disk can store any of them with every hash right: a
+# test does that by putting the item in the open system dataset.
+
+import ritzlib.endian { endian_write_u16_le, endian_write_u64_le }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.io { eprintln }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.dataset_item { SYSTEM_DATASET }
+import goliath.deadlist { Snapshot }
+import goliath.pool_check { pool_check }
+import goliath.pool_finding { Finding }
+import goliath.pool_mount { MountError, pool_open }
+import goliath.ref { Edge, Laddr }
+import goliath.scrub { scrub_key, scrub_pass }
+import goliath.snapshot_item {
+    DeadEntry, SnapshotId, SnapshotItem, SnapshotState, dead_key, segment_decode, segment_encode,
+    snapshot_key
+}
+import goliath.volume { Volume }
+import test.support.homes {
+    Vol, commit_now, crashed, held, ok, powered_off, put, two_homes
+}
+import test.support.sim_labels { SimLabels }
+
+# A dataset no pool of a test has.
+const NOWHERE: u64 = 4000
+# A block address no pool of a test reaches.
+const OFF_POOL: u64 = 0x7FFFFFFFFFFFFFF0
+
+# Which fault check is to name.
+enum Forged
+    Record
+    Segment
+    Torn
+    Dead
+    Unlisted
+    Shared
+
+# "a", locked, with a snapshot "s" of "/f" and that file written past it, so
+# the snapshot's deadlist has entries.
+[[test_helper]]
+fn moved_on() -> Vol
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    ok(v.take_snapshot("s"))
+    put(@&v, "/f", 20000, 9)
+    commit_now(@&v)
+    crashed(v)
+
+# The one snapshot of the dataset `name`.
+[[test_helper]]
+fn snapshot_of(v: @&Vol, name: StrView) -> Snapshot
+    let id: u64 = held(v, name)
+    match v.groups().snapshots(id)
+        Ok(all) =>
+            assert all.len() == 1, "the dataset has one"
+            Snapshot { id: all[0].id, item: item_with(@all[0].item, all[0].item.dead) }
+        Err(_) =>
+            assert false, "the snapshots read"
+            unreachable("asserted")
+
+# `item` with `dead` entries on its deadlist.
+fn item_with(item: @SnapshotItem, dead: u64) -> SnapshotItem
+    SnapshotItem { state: item.state, dead: dead, root: item.root, name: item.name.clone() }
+
+# Store `value` under `key` in the root tree, committed.
+[[test_helper]]
+fn plant(v: @&Vol, key: [u8], value: [u8])
+    ok(v.select(0))
+    assert v.groups().insert(key, value).is_ok(), "the item is stored"
+    commit_now(v)
+
+[[test_helper]]
+fn plant_record(v: @&Vol, id: SnapshotId, item: @SnapshotItem)
+    let key: [25]u8 = snapshot_key(id.dataset, id.taken)
+    match item.encode()
+        Ok(value) => plant(v, @key, value[0..value.len()])
+        Err(_) =>
+            assert false, "the record encodes"
+
+# The first segment of the deadlist of `id`.
+[[test_helper]]
+fn segment_of(v: @&Vol, id: SnapshotId) -> Vec<DeadEntry>
+    ok(v.select(0))
+    let key: [33]u8 = dead_key(id.dataset, id.taken, 0)
+    match v.groups().get(@key)
+        Ok(found) =>
+            match found
+                Some(value) =>
+                    match segment_decode(value[0..value.len()])
+                        Ok(entries) => return entries
+                        Err(_) => pass
+                None => pass
+        Err(_) => pass
+    assert false, "the deadlist has a segment"
+    unreachable("asserted")
+
+# Make `entries` the whole deadlist of `s`, its record saying so.
+[[test_helper]]
+fn plant_dead(v: @&Vol, s: @Snapshot, entries: @Vec<DeadEntry>)
+    let key: [33]u8 = dead_key(s.id.dataset, s.id.taken, 0)
+    let value: Vec<u8> = segment_encode(entries[0..entries.len()])
+    plant(v, @key, value[0..value.len()])
+    let item: SnapshotItem = item_with(@s.item, entries.len() as u64)
+    plant_record(v, s.id, @item)
+
+fn is_named(f: @Finding, want: Forged) -> bool
+    match *f
+        Finding.Snapshot(_, _, _) => want == Forged.Record
+        Finding.Deadlist(_, _, _) => want == Forged.Segment
+        Finding.Torn(_, _, _) => want == Forged.Torn
+        Finding.Dead(_, _, _) => want == Forged.Dead
+        Finding.Unlisted(_, _, _) => want == Forged.Unlisted
+        Finding.Shared(_, _) => want == Forged.Shared
+        _ => false
+
+# Check names `want` on the pool of `devs`.
+[[test_helper]]
+fn check_names(devs: @Vec<SimLabels>, want: Forged)
+    match pool_check<SimLabels>(devs[0..devs.len()])
+        Ok(found) =>
+            var named: bool = false
+            for i in 0..found.len()
+                if is_named(@found[i], want)
+                    named = true
+                else
+                    eprintln("also: {found[i].message().as_view()}")
+            assert named, "check names what was forged"
+        Err(_) =>
+            assert false, "the pool is checked"
+
+# The pool of `v`, powered off and on, does not open for writing, and check
+# names `want`.
+[[test_helper]]
+fn no_mount(v: Vol, want: Forged)
+    let devs: Vec<SimLabels> = powered_off(v)
+    check_names(@devs, want)
+    match pool_open<SimLabels>(devs)
+        Ok(_) =>
+            assert false, "the forged state is not opened"
+        Err(why) =>
+            match why
+                MountError.Damaged(_) => pass
+                _ =>
+                    assert false, "as a damaged one"
+
+[[test]]
+fn test_sec_snapshots_refuse_a_deadlist_shorter_than_its_record() -> i32
+    var v: Vol = moved_on()
+    let s: Snapshot = snapshot_of(@&v, "a")
+    let more: SnapshotItem = item_with(@s.item, s.item.dead + 1)
+    plant_record(@&v, s.id, @more)
+    no_mount(v, Forged.Torn)
+    0
+
+[[test]]
+fn test_sec_snapshots_refuse_a_deadlist_longer_than_its_record() -> i32
+    var v: Vol = moved_on()
+    let s: Snapshot = snapshot_of(@&v, "a")
+    let none: SnapshotItem = item_with(@s.item, 0)
+    plant_record(@&v, s.id, @none)
+    no_mount(v, Forged.Torn)
+    0
+
+[[test]]
+fn test_sec_snapshots_stop_at_the_first_missing_of_countless_segments() -> i32
+    var v: Vol = moved_on()
+    let s: Snapshot = snapshot_of(@&v, "a")
+    let countless: SnapshotItem = item_with(@s.item, 0xFFFFFFFFFFFFFFFF)
+    plant_record(@&v, s.id, @countless)
+    no_mount(v, Forged.Torn)
+    0
+
+[[test]]
+fn test_sec_snapshots_refuse_a_block_named_dead_moved_on_twice() -> i32
+    var v: Vol = moved_on()
+    let s: Snapshot = snapshot_of(@&v, "a")
+    var entries: Vec<DeadEntry> = segment_of(@&v, s.id)
+    let again: DeadEntry = entries[0]
+    entries.push(again)
+    plant_dead(@&v, @s, @entries)
+    no_mount(v, Forged.Dead)
+    0
+
+# The root of the dataset as it is now, on the deadlist: destroying the
+# snapshot would free it.
+[[test]]
+fn test_sec_snapshots_refuse_a_live_block_named_dead() -> i32
+    var v: Vol = moved_on()
+    let s: Snapshot = snapshot_of(@&v, "a")
+    held(@&v, "a")
+    let live: Edge = match v.groups().committed_root()
+        Some(root) => root
+        None =>
+            assert false, "the dataset has a root"
+            unreachable("asserted")
+    var entries: Vec<DeadEntry> = segment_of(@&v, s.id)
+    entries.push(DeadEntry { at: live.hint.at, born: 1, blocks: entries[0].blocks })
+    plant_dead(@&v, @s, @entries)
+    no_mount(v, Forged.Dead)
+    0
+
+[[test]]
+fn test_sec_snapshots_refuse_a_dead_run_of_another_length() -> i32
+    var v: Vol = moved_on()
+    let s: Snapshot = snapshot_of(@&v, "a")
+    var entries: Vec<DeadEntry> = segment_of(@&v, s.id)
+    var longer: DeadEntry = entries[0]
+    longer.blocks += 1
+    entries.set(0, longer)
+    plant_dead(@&v, @s, @entries)
+    no_mount(v, Forged.Dead)
+    0
+
+[[test]]
+fn test_sec_snapshots_refuse_a_reference_born_after_its_snapshot() -> i32
+    var v: Vol = moved_on()
+    let s: Snapshot = snapshot_of(@&v, "a")
+    var entries: Vec<DeadEntry> = segment_of(@&v, s.id)
+    var late: DeadEntry = entries[0]
+    late.born = s.id.taken
+    entries.set(0, late)
+    plant_dead(@&v, @s, @entries)
+    no_mount(v, Forged.Dead)
+    0
+
+# Commit until no held state is of the commit between two planted items.
+[[test_helper]]
+fn settle(v: @&Vol)
+    for _ in 0..4
+        commit_now(v)
+
+# Make `s` a dying snapshot whose deadlist is its own, `entry` for the first.
+[[test_helper]]
+fn plant_dying(v: @&Vol, s: @Snapshot, entry: DeadEntry)
+    var entries: Vec<DeadEntry> = segment_of(v, s.id)
+    entries.set(0, entry)
+    var item: SnapshotItem = item_with(@s.item, s.item.dead)
+    item.state = SnapshotState.Dying
+    let dying: Snapshot = Snapshot { id: s.id, item: item }
+    plant_dead(v, @dying, @entries)
+    settle(v)
+
+# A dying snapshot's tree is not walked, so its deadlist is believed for
+# blocks nothing else holds; not for one past the pool.
+[[test]]
+fn test_sec_snapshots_refuse_a_dying_ones_block_past_the_pool() -> i32
+    var v: Vol = moved_on()
+    let s: Snapshot = snapshot_of(@&v, "a")
+    let far = DeadEntry { at: Laddr { block: OFF_POOL }, born: 1, blocks: 0xFFFFFFFF }
+    plant_dying(@&v, @s, far)
+    no_mount(v, Forged.Dead)
+    0
+
+# A run no tree could name, its start in the pool.
+[[test]]
+fn test_sec_snapshots_refuse_a_dying_ones_endless_run() -> i32
+    var v: Vol = moved_on()
+    let s: Snapshot = snapshot_of(@&v, "a")
+    let entries: Vec<DeadEntry> = segment_of(@&v, s.id)
+    var endless: DeadEntry = entries[0]
+    endless.blocks = 0xFFFFFFFF
+    plant_dying(@&v, @s, endless)
+    no_mount(v, Forged.Dead)
+    0
+
+# The newer of the two snapshots of "a".
+[[test_helper]]
+fn newer_of(v: @&Vol) -> Snapshot
+    let a: u64 = held(v, "a")
+    match v.groups().snapshots(a)
+        Ok(all) =>
+            assert all.len() == 2, "both are there"
+            Snapshot { id: all[1].id, item: item_with(@all[1].item, all[1].item.dead) }
+        Err(_) =>
+            assert false, "the snapshots read"
+            unreachable("asserted")
+
+# "a", locked, with "s1", then "s2", then "/f" written anew: what that
+# dropped both hold, and the deadlist of "s2" names it.
+[[test_helper]]
+fn moved_on_twice() -> Vol
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    ok(v.take_snapshot("s1"))
+    put(@&v, "/g", 20000, 8)
+    ok(v.take_snapshot("s2"))
+    put(@&v, "/f", 20000, 9)
+    put(@&v, "/g", 20000, 9)
+    commit_now(@&v)
+    crashed(v)
+
+# An entry said to be born after the older snapshot would be freed with the
+# newer one, which the older still holds.
+[[test]]
+fn test_sec_snapshots_refuse_a_reference_said_to_be_younger() -> i32
+    var v: Vol = moved_on_twice()
+    let s: Snapshot = newer_of(@&v)
+    var entries: Vec<DeadEntry> = segment_of(@&v, s.id)
+    var forged: i64 = 0
+    for i in 0..entries.len()
+        if entries[i].born < s.id.taken - 1
+            var entry: DeadEntry = entries[i]
+            entry.born = s.id.taken - 1
+            entries.set(i, entry)
+            forged += 1
+    assert forged > 0, "both snapshots hold some"
+    plant_dead(@&v, @s, @entries)
+    settle(@&v)
+    no_mount(v, Forged.Dead)
+    0
+
+# A block of a gang freed alone would leave the others held for good.
+[[test]]
+fn test_sec_snapshots_refuse_a_run_said_to_be_a_gang() -> i32
+    var v: Vol = moved_on()
+    let s: Snapshot = snapshot_of(@&v, "a")
+    var entries: Vec<DeadEntry> = segment_of(@&v, s.id)
+    var entry: DeadEntry = entries[0]
+    entry.at = Laddr.gang(entry.at)
+    entries.set(0, entry)
+    plant_dead(@&v, @s, @entries)
+    settle(@&v)
+    no_mount(v, Forged.Dead)
+    0
+
+# What no deadlist names stays allocated: said by check, and no reason to
+# keep the pool from its owner.
+[[test]]
+fn test_sec_snapshots_count_what_no_deadlist_names() -> i32
+    var v: Vol = moved_on()
+    let s: Snapshot = snapshot_of(@&v, "a")
+    var entries: Vec<DeadEntry> = segment_of(@&v, s.id)
+    assert entries.len() > 1, "one to leave"
+    entries.pop()
+    plant_dead(@&v, @s, @entries)
+    settle(@&v)
+    let devs: Vec<SimLabels> = powered_off(v)
+    check_names(@devs, Forged.Unlisted)
+    assert pool_open<SimLabels>(devs).is_ok(), "the pool opens"
+    0
+
+[[test]]
+fn test_sec_snapshots_refuse_a_segment_that_does_not_decode() -> i32
+    var v: Vol = moved_on()
+    let s: Snapshot = snapshot_of(@&v, "a")
+    let key: [33]u8 = dead_key(s.id.dataset, s.id.taken, 0)
+    plant(@&v, @key, "nothing")
+    no_mount(v, Forged.Segment)
+    0
+
+[[test]]
+fn test_sec_snapshots_refuse_a_record_of_the_system_dataset() -> i32
+    var v: Vol = moved_on()
+    let s: Snapshot = snapshot_of(@&v, "a")
+    let of: SnapshotId = SnapshotId { dataset: SYSTEM_DATASET, taken: s.id.taken }
+    let none: SnapshotItem = item_with(@s.item, 0)
+    plant_record(@&v, of, @none)
+    no_mount(v, Forged.Record)
+    0
+
+# A dataset made later would take the id, and a snapshot with it.
+[[test]]
+fn test_sec_snapshots_refuse_a_record_of_no_dataset() -> i32
+    var v: Vol = moved_on()
+    let s: Snapshot = snapshot_of(@&v, "a")
+    let of: SnapshotId = SnapshotId { dataset: NOWHERE, taken: s.id.taken }
+    let none: SnapshotItem = item_with(@s.item, 0)
+    plant_record(@&v, of, @none)
+    no_mount(v, Forged.Record)
+    0
+
+# A snapshot of a group to come would keep every block its dataset drops.
+[[test]]
+fn test_sec_snapshots_refuse_a_record_of_a_group_to_come() -> i32
+    var v: Vol = moved_on()
+    let s: Snapshot = snapshot_of(@&v, "a")
+    let of: SnapshotId = SnapshotId { dataset: s.id.dataset, taken: 0xFFFFFFFFFFFFFFFF }
+    let none: SnapshotItem = item_with(@s.item, 0)
+    plant_record(@&v, of, @none)
+    no_mount(v, Forged.Record)
+    0
+
+[[test]]
+fn test_sec_snapshots_refuse_the_root_of_another_dataset() -> i32
+    var v: Vol = moved_on()
+    let s: Snapshot = snapshot_of(@&v, "a")
+    held(@&v, "b")
+    let other: Edge = match v.groups().committed_root()
+        Some(root) => root
+        None =>
+            assert false, "the dataset has a root"
+            unreachable("asserted")
+    var item: SnapshotItem = item_with(@s.item, s.item.dead)
+    item.root = other
+    plant_record(@&v, s.id, @item)
+    no_mount(v, Forged.Shared)
+    0
+
+# A scrub cursor in a snapshot that is not there.
+[[test]]
+fn test_sec_snapshots_scrub_from_a_cursor_in_no_snapshot_ends() -> i32
+    var v: Vol = moved_on()
+    let s: Snapshot = snapshot_of(@&v, "a")
+    for taken in [1, 0x7FFFFFFFFFFFFFFF]
+        var value: Vec<u8> = vec_zeroed<u8>(117)
+        cursor_into(value[0..value.len()], s.id.dataset, taken as u64)
+        let key: [17]u8 = scrub_key()
+        plant(@&v, @key, value[0..value.len()])
+        match scrub_pass<SimLabels>(v.groups(), 16)
+            Ok(step) =>
+                assert step.done, "the pass ends"
+                assert step.findings.len() == 0, "and finds nothing wrong"
+            Err(_) =>
+                assert false, "the scrub runs"
+    0
+
+# A cursor at the first node of the tree of the snapshot of `dataset` that
+# group `taken` took (docs/GOLIATH2_FORMAT.md section 6, "Scrub").
+fn cursor_into(bytes: [u8], dataset: u64, taken: u64)
+    bytes[24] = 3
+    endian_write_u16_le(bytes, 97, 2)
+    endian_write_u64_le(bytes, 99, dataset)
+    endian_write_u64_le(bytes, 107, taken)
