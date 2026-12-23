@@ -402,8 +402,10 @@ def tree(tmp_path):
                 root / "projects/indium/tools/os_build.py")
     shutil.copy(REPO / "projects/indium/tools/build_os.sh",
                 root / "projects/indium/tools/build_os.sh")
-    for name in ("indium_build.py", "indium_version.py", "phase.py"):
+    for name in ("indium_build.py", "indium_version.py", "package_pool.py", "phase.py"):
         shutil.copy(REPO / "projects/indium/tools" / name, root / "projects/indium/tools" / name)
+    (root / "projects/ritz/tools").mkdir(parents=True, exist_ok=True)
+    shutil.copy(REPO / "projects/ritz/tools/job_sizing.py", root / "projects/ritz/tools")
     # The workspace the planner scans: indium's init is the image.
     (root / "rz.toml").write_text('[workspace]\nmembers = ["projects/*"]\n')
     (root / "projects/indium/ritz.toml").write_text(
@@ -1206,7 +1208,7 @@ def test_failed_suite_fails(tree):
 
 
 def _stub_rz(tree, rc: int) -> None:
-    _stub(tree["root"], "rz", f"#!/usr/bin/env bash\nexit {rc}\n")
+    _stub(tree["root"], "rz", f'#!/usr/bin/env bash\n[ "$2" = --help ] || exit {rc}\n')
 
 
 @pytest.mark.integration

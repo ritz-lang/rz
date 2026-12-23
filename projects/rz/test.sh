@@ -702,6 +702,20 @@ elif [ "$peak" -ne 1 ]; then
 else
     echo "ok: build-jobs-serial"
 fi
+# Builds side by side share the slots in $RZ_JOB_SLOTS: with 2 spare, -j8 runs
+# 3 compilers, its own slot's and one for each, and both slots are back after.
+# It returns a slot with each module that ends, so it is at 3 again and again.
+mkfifo "$JW/slots"; exec 8<>"$JW/slots"; printf '++' >&8
+RZ_JOB_SLOTS=$JW/slots jrun -j8; rc=$?; peak=$(peaks "$JW/concurrency.log")
+full=$(sort -n -k3 "$JW/concurrency.log" | awk '$1 == "START" { if (++n == 3) full++ } $1 == "END" { n-- } END { print full + 0 }')
+back=; while read -r -t 0.2 -N 1 -u 8 slot; do back+=$slot; done; exec 8>&-
+if [ $rc -ne 0 ]; then
+    echo "FAIL: build-jobs-slots: exit $rc: $(tail -4 "$JW/build.out")"; fails=$((fails+1))
+elif [ "$peak" -ne 3 ] || [ "$full" -lt 2 ] || [ "$back" != ++ ]; then
+    echo "FAIL: build-jobs-slots: peak $peak compiler processes, want 3, reached $full time(s), want 2 or more; slots back '$back', want '++'"; fails=$((fails+1))
+else
+    echo "ok: build-jobs-slots"
+fi
 jrun -j0; rc=$?
 if [ $rc -eq 2 ] && grep -q -- '-j must be a positive integer' "$JW/build.out"; then
     echo "ok: build-jobs-invalid"

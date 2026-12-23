@@ -68,8 +68,11 @@ def slowest(pairs: list[tuple[str, float]]) -> str:
     return ", ".join(f"{name} {secs:.3f}s" for name, secs in top)
 
 
-def summary(name: str, times: list[str], log: list[str]) -> list[str]:
-    """The run summary from the times file and the build log, unstamped."""
+def summary(name: str, times: list[str], log: list[str],
+            wall: int | None = None) -> list[str]:
+    """The run summary from the times file and the build log, unstamped. It
+    took `wall` nanoseconds; None when its packages ran one after another,
+    so their times add up to it."""
     packages = []
     for line in times:
         parts = line.split()
@@ -91,9 +94,9 @@ def summary(name: str, times: list[str], log: list[str]) -> list[str]:
                 target, _, secs = item.rpartition(" ")
                 if target and secs.endswith("s"):
                     slow.append((target, float(secs[:-1])))
-    total = sum(secs for _, secs in packages)
+    total = f"{sum(secs for _, secs in packages):.3f}" if wall is None else seconds(wall)
     out = [f"⏱ {name}: {len(packages)} packages, {targets} targets, "
-           f"{reused} reused, {rebuilt} rebuilt in {total:.3f}s"]
+           f"{reused} reused, {rebuilt} rebuilt in {total}s"]
     if slow:
         out.append(f"⏱ slowest targets: {slowest(slow)}")
     if packages:

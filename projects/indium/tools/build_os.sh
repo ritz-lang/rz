@@ -84,20 +84,19 @@ if python3 "$OS_BUILD_PY" check "$OUT_DIR" --tree "$TREE" --compiler "$COMPILER"
     exit 0
 fi
 
-# Build the kernel + loader (harland.elf, BOOTX64.EFI, HWINV.EFI) and every
-# package with a Harland [[bin]]. indium_build.py plans the image and
-# builds each package with COMPILER; a package's `[indium] compiler` pin
+# Build the kernel + loader (harland.elf, BOOTX64.EFI, HWINV.EFI), every
+# package with a Harland [[bin]], and the two host programs the boots run:
+# dns's `fixture` (the dig boot's hermetic DNS server) and goliath's CLI (the
+# selfbuild boot reads ritz1.harland out of the guest's /var with it).
+# indium_build.py plans the image and builds them all side by side, on this
+# job's share of the host, with COMPILER; a package's `[indium] compiler` pin
 # overrides ritz0 (buddhafinger).
 echo "=== Building the OS layer with $COMPILER ==="
-(cd "$ROOT_DIR" && ./rz build harland --compiler "$COMPILER")
+COMPILER="$COMPILER" python3 "$SCRIPT_DIR/indium_build.py" stage --build-only \
+    --with harland --with dns --with goliath
 brc=$?
-[ "$brc" -eq "$EXIT_SETUP" ] && { echo "SETUP ERROR: build of harland: a toolchain binary is missing" >&2; exit "$EXIT_SETUP"; }
-[ "$brc" -eq 0 ] || { echo "FAIL: build of harland failed"; exit 1; }
-
-COMPILER="$COMPILER" python3 "$SCRIPT_DIR/indium_build.py" stage --build-only
-brc=$?
-[ "$brc" -eq "$EXIT_SETUP" ] && { echo "SETUP ERROR: building the initramfs packages: a toolchain binary is missing" >&2; exit "$EXIT_SETUP"; }
-[ "$brc" -eq 0 ] || { echo "FAIL: building the initramfs packages failed"; exit 1; }
+[ "$brc" -eq "$EXIT_SETUP" ] && { echo "SETUP ERROR: building the OS layer: a toolchain binary is missing" >&2; exit "$EXIT_SETUP"; }
+[ "$brc" -eq 0 ] || { echo "FAIL: building the OS layer failed"; exit 1; }
 
 # Stage into out/<compiler>/<profile>/: the kernel, stamped with the image
 # version (the build's own copy stays unstamped), the loader, the inventory
@@ -118,16 +117,6 @@ python3 -I "$PROJECTS_DIR/harland/tools/check_call_paths.py" "$OUT_DIR/harland.e
 COMPILER="$COMPILER" python3 "$SCRIPT_DIR/indium_build.py" stage --no-build \
     --check-compiler "$COMPILER" "$OUT_DIR/initramfs" "$OUT_DIR/initramfs-test" \
     || { echo "FAIL: staging the initramfs packages failed"; exit 1; }
-
-# The dig boot's hermetic DNS server is a host program, not part of the
-# image, but the boot consumes it, so the gate's one build produces it here.
-(cd "$ROOT_DIR" && ./rz build dns --compiler "$COMPILER") \
-    || { echo "FAIL: building the DNS fixture failed"; exit 1; }
-
-# The selfbuild boot reads ritz1.harland out of the guest's /var disk image
-# with the host goliath CLI.
-(cd "$ROOT_DIR" && ./rz build goliath --compiler "$COMPILER") \
-    || { echo "FAIL: building the goliath CLI failed"; exit 1; }
 
 # The tree the build read must still be the tree: an edit made while it ran
 # leaves no key that names what was built.

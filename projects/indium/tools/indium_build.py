@@ -33,8 +33,9 @@ or staged.
                                   then copy each planned ELF (and its build
                                   manifest) into <bin-dir> (/bin) or
                                   <test-dir> (/test); both are emptied first
-  indium_build.py stage --build-only
-                                  build, stage nothing
+  indium_build.py stage --build-only [--with PACKAGE]...
+                                  build, stage nothing; each --with PACKAGE is
+                                  built too, whole: its hosted bins as well
   indium_build.py host PACKAGE BIN
                                   build one hosted bin, a program the image's
                                   recipe runs on this machine, at
@@ -48,7 +49,10 @@ or staged.
                    package's applied `[indium] compiler`; an applied pin is
                    checked always
 
-Whenever a pin applies, ritz1 is brought up to date first, once.
+Whenever a pin applies, ritz1 is brought up to date first, once. Packages
+then build side by side on this job's share of the host (package_pool.py), a
+package after the ones it depends on, and their logs print in plan order. A
+package that fails stops no other; the last line names every one that did.
 
   indium_build.py size TAR        print a packed image's size by layer and its
                                   headroom: how much it can grow before the
@@ -77,11 +81,12 @@ this file), the workspace whose rz.toml is scanned; RZ_CLI (default
 package's build/debug is read; RITZ1_MAKE (default `make -C
 <workspace>/projects/ritz ritz1-bootstrap`, which builds ritz1_bootstrap and
 then ritz1 with it); RZ_TIMING_ORIGIN and RZ_TIMING
-(tools/phase.py).
+(tools/phase.py); RZ_GATE_JOBS and RZ_GATE_JOBS_FILE, the share
+(package_pool.py).
 
 Exit: 0 done; 1 a plan error, a failed build, a missing ELF or a manifest
 naming the wrong compiler; 2 usage; 3 a toolchain binary is missing (a
-SETUP ERROR, from `rz build`).
+SETUP ERROR, from `rz build`) and nothing else is wrong.
 
 Standard library only.
 """
@@ -108,6 +113,7 @@ except ImportError:  # Python < 3.11
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import indium_version  # noqa: E402
+import package_pool  # noqa: E402
 import phase  # noqa: E402
 
 TARGET_OS = "harland"
@@ -117,6 +123,8 @@ TEST_DIR = "/test"
 IMAGE_DIRS = (BIN_DIR, TEST_DIR)
 PIN_COMPILER = "ritz1"
 PIN_MAKE_TARGET = "ritz1-bootstrap"
+# A package's directories that its build compiles nothing from.
+NOT_BUILT_DIRS = frozenset({"build", "test", "tests", "bench", "examples"})
 EXIT_FAIL = 1
 EXIT_USAGE = 2
 EXIT_SETUP = 3
@@ -201,6 +209,60 @@ def package_name(root: Path, pkg_dir: Path) -> str:
     if rel.parts[:1] == ("projects",):
         rel = Path(*rel.parts[1:])
     return rel.as_posix()
+
+
+def dependency_dirs(pkg_dir: Path, config: dict) -> list[Path]:
+    """The packages `config`'s `[dependencies]` name by path."""
+    return [Path(os.path.normpath(pkg_dir / dep["path"]))
+            for dep in config.get("dependencies", {}).values()
+            if isinstance(dep, dict) and "path" in dep]
+
+
+def build_needs(root: Path, names: list[str]) -> dict[str, frozenset[str]]:
+    """For each of `names`, the others it depends on, directly or through
+    packages that are not in `names`."""
+    dirs = {name: _package_dir(root, name) for name in names}
+    named = {d: name for name, d in dirs.items()}
+    direct: dict[Path, list[Path]] = {}
+
+    def deps(d: Path) -> list[Path]:
+        if d not in direct:
+            toml_path = d / "ritz.toml"
+            direct[d] = dependency_dirs(d, _load(toml_path)) if toml_path.is_file() else []
+        return direct[d]
+
+    needs: dict[str, frozenset[str]] = {}
+    for name, start in dirs.items():
+        seen: set[Path] = set()
+        found: set[str] = set()
+        todo = list(deps(start))
+        while todo:
+            d = todo.pop()
+            if d in seen:
+                continue
+            seen.add(d)
+            if d in named:
+                found.add(named[d])
+            else:
+                todo += deps(d)
+        needs[name] = frozenset(found - {name})
+    return needs
+
+
+def source_bytes(pkg_dir: Path) -> int:
+    """The size of a package's own Ritz: what a build of it costs, roughly."""
+    total = 0
+    for d, subdirs, files in os.walk(pkg_dir):
+        subdirs[:] = [s for s in subdirs if s not in NOT_BUILT_DIRS
+                      and not (Path(d) / s / "ritz.toml").is_file()]
+        total += sum((Path(d) / f).stat().st_size for f in files if f.endswith(".ritz"))
+    return total
+
+
+def _package_dir(root: Path, name: str) -> Path:
+    """The directory `package_name` names."""
+    under = root / "projects" / name
+    return under if under.is_dir() else root / name
 
 
 def package_rule(config: dict) -> tuple[str, str]:
@@ -340,49 +402,87 @@ class Stager:
                 return EXIT_FAIL
         return 0
 
-    def build_package(self, pkg: Package, select: list[str], log: list[str]) -> int:
-        """`rz build` the bins of `pkg` that the `select` options name; its
-        output is echoed and added to `log`."""
+    def rz(self) -> str:
+        return self.env.get("RZ_CLI", str(self.root / "rz"))
+
+    def heading(self, pkg: Package) -> str:
         compiler = self.compiler_for(pkg)[0]
-        self.say(f"=== Building {pkg.name}{f' with {compiler}' if compiler else ''} ===")
-        rz = self.env.get("RZ_CLI", str(self.root / "rz"))
-        cmd = ([rz, "build", pkg.name] + (["--compiler", compiler] if compiler else [])
-               + select)
-        proc = subprocess.Popen(cmd, env=self.env, stdout=subprocess.PIPE, text=True)
-        for line in proc.stdout:
-            # Line by line: a CI log is a pipe, which would hold the
-            # package's whole build back until it finished.
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            log.append(line.rstrip("\n"))
-        rc = proc.wait()
+        return (f"{phase.stamp(self.env, time.monotonic_ns())}"
+                f"=== Building {pkg.name}{f' with {compiler}' if compiler else ''} ===")
+
+    def build_command(self, pkg: Package, select: list[str]) -> tuple[str, ...]:
+        """`rz build` for the bins of `pkg` that the `select` options name."""
+        compiler = self.compiler_for(pkg)[0]
+        return (self.rz(), "build", pkg.name,
+                *(["--compiler", compiler] if compiler else []), *select)
+
+    def verdict(self, name: str, rc: int) -> int:
+        """This tool's status for a build of `name` that exited `rc`; a
+        failure is reported."""
         if rc == EXIT_SETUP:
-            print(f"SETUP ERROR: build of {pkg.name}: a toolchain binary is missing",
+            print(f"SETUP ERROR: build of {name}: a toolchain binary is missing",
                   file=sys.stderr, flush=True)
             return EXIT_SETUP
         if rc != 0:
-            print(f"FAIL: build of {pkg.name} failed", flush=True)
+            print(f"FAIL: build of {name} failed", flush=True)
             return EXIT_FAIL
         return 0
 
-    def build_all(self) -> int:
-        rc = self.begin(self.plan.packages)
+    def prepare(self, packages: tuple[Package, ...]) -> int:
+        """Have `./rz` rebuild itself and each compiler `packages` use where
+        they are stale. Every command of it does that first, and two at once
+        would write the same files."""
+        for compiler in sorted({self.compiler_for(p)[0] for p in packages}):
+            cmd = [self.rz(), "build", "--help"] + (["--compiler", compiler] if compiler else [])
+            rc = subprocess.run(cmd, env=self.env, stdout=subprocess.DEVNULL).returncode
+            if rc != 0:
+                return self.verdict(f"rz and {compiler or 'its compiler'}", rc)
+        return 0
+
+    def build_all(self, extra: tuple[str, ...] = ()) -> int:
+        """Build every planned package's Harland bins, and `extra` whole."""
+        planned = tuple(p for p in self.plan.packages if p.name not in extra)
+        pins = {p.name: p.compiler for p in self.plan.packages}
+        whole = tuple(Package(name, pins.get(name, "")) for name in extra)
+        packages = whole + planned
+        names = [p.name for p in packages]
+        needs = build_needs(self.root, names)
+        by_name = dict(zip(names, packages))
+        tasks = [package_pool.Task(
+            p.name, self.build_command(p, [] if p in whole else ["--target-os", TARGET_OS]),
+            needs[p.name], source_bytes(_package_dir(self.root, p.name))) for p in packages]
+        rcs: dict[str, int] = {}
+
+        def ended(build: package_pool.Build) -> None:
+            rcs[build.task.name] = self.verdict(build.task.name, build.rc)
+
+        rc = self.begin(packages) or self.prepare(packages)
         if rc != 0:
             return rc
-        times: list[str] = []
-        log: list[str] = []
-        for pkg in self.plan.packages:
-            began = time.monotonic_ns()
-            rc = self.build_package(pkg, ["--target-os", TARGET_OS], log)
-            times.append(f"{pkg.name} {phase.seconds(time.monotonic_ns() - began)}")
-            if rc != 0:
-                return rc
-        for line in phase.summary("initramfs", times, log):
+        began = time.monotonic_ns()
+        try:
+            builds = package_pool.run(tasks, self.env,
+                                      lambda t: self.heading(by_name[t.name]), ended)
+        except package_pool.CycleError as e:
+            print(f"FAIL: packages depend on each other: {e}", flush=True)
+            return EXIT_FAIL
+        failed = [name for name in names if rcs[name] != 0]
+        if failed:
+            print(f"FAIL: {len(failed)} of {len(names)} packages: {', '.join(failed)}", flush=True)
+            return EXIT_FAIL if EXIT_FAIL in rcs.values() else EXIT_SETUP
+        times = [f"{b.task.name} {phase.seconds(b.nanos)}" for b in builds]
+        log = [line.rstrip("\n") for b in builds for line in b.lines]
+        for line in phase.summary("initramfs", times, log, time.monotonic_ns() - began):
             print(line)
         return 0
 
     def build_host(self, pkg: Package, bin_name: str) -> int:
-        rc = self.begin((pkg,)) or self.build_package(pkg, ["--bin", bin_name], [])
+        rc = self.begin((pkg,))
+        if rc != 0:
+            return rc
+        print(self.heading(pkg), flush=True)
+        cmd = self.build_command(pkg, ["--bin", bin_name])
+        rc = self.verdict(pkg.name, subprocess.run(cmd, env=self.env).returncode)
         if rc != 0:
             return rc
         if not (self.pkgs_root() / pkg.name / "build" / "debug" / bin_name).is_file():
@@ -438,7 +538,7 @@ def stage_one(src: Path, dest: Path, want: str) -> bool:
 
 USAGE = ("usage: indium_build.py plan [--json] | packages | "
          "stage [--no-build] [--check-compiler NAME] <bin-dir> <test-dir> | "
-         "stage --build-only | host PACKAGE BIN | size TAR | release check | release pack ...")
+         "stage --build-only [--with PACKAGE]... | host PACKAGE BIN | size TAR | release check | release pack ...")
 
 
 def usage() -> int:
@@ -448,12 +548,17 @@ def usage() -> int:
 
 def cmd_stage(plan: Plan, root: Path, args: list[str]) -> int:
     build, build_only, check, dirs = True, False, "", []
+    extra: list[str] = []
     it = iter(args)
     for a in it:
         if a == "--no-build":
             build = False
         elif a == "--build-only":
             build_only = True
+        elif a == "--with":
+            extra.append(next(it, ""))
+            if not extra[-1]:
+                return usage()
         elif a == "--check-compiler":
             check = next(it, "")
             if not check:
@@ -465,14 +570,14 @@ def cmd_stage(plan: Plan, root: Path, args: list[str]) -> int:
     if build_only:
         if dirs or not build or check:
             return usage()
-    elif len(dirs) != 2:
+    elif len(dirs) != 2 or extra:
         return usage()
     elif dirs[0] == dirs[1]:
         print(f"FAIL: <bin-dir> and <test-dir> are the same: {dirs[0]}", file=sys.stderr)
         return EXIT_USAGE
     stager = Stager(plan, root, dict(os.environ), build, check)
     if build:
-        rc = stager.build_all()
+        rc = stager.build_all(tuple(dict.fromkeys(extra)))
         if rc != 0 or build_only:
             return rc
     for d in dirs:

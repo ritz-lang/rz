@@ -342,6 +342,13 @@ its modules on the same `-j` ceiling (`src/build_compile.ritz`), with each
 worker's output replayed in module order; under `--all` a package worker
 compiles one module at a time, so the sweep's `-j` stays the ceiling.
 
+Separate `rz build` runs side by side share one ceiling through
+`$RZ_JOB_SLOTS`, a FIFO holding one byte per unused compile slot
+(`lib/job_slots.ritz`). Each build compiles one module on the slot it was
+started with, takes a byte for each further one, and puts it back when that
+module ends; `-j` still bounds it. The OS image build starts its packages this
+way (`projects/indium/tools/package_pool.py`).
+
 `test` resolves the same count and hands it to every `build.py` run as
 `RITZ_BUILD_JOBS`, the package's `[test] needs` builds included. An exported
 `RITZ_BUILD_JOBS` outranks `-j` there. Under `test --all -j N` with N above 1

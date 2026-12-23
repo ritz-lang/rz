@@ -16,6 +16,7 @@ import ritzlib.fs { path_basename, path_stem }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.io { eprints, prints }
 import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
 import ritzlib.process { ForkResult, fork, try_wait_pid }
 import ritzlib.ptr { ptr_read }
 import ritzlib.result { Result }
@@ -26,6 +27,7 @@ import ritzlib.strview { StrView, strview_empty }
 import ritzlib.sys { sys_exit }
 import ritzlib.time { Duration, duration_secs, sleep_ms }
 import lib.file_lock { FileLock }
+import lib.job_slots { JOB_SLOTS_ENV, JobSlots }
 import lib.manifest_types { string_at }
 import lib.object_cache { ObjectCache }
 import src.build_cache { module_closure, object_cache_for }
@@ -318,7 +320,21 @@ fn collect_outcomes(compiler: StrView, modules: @Vec<String>, scratch: StrView,
     report_object_failures(@obj_failures)
     CompileResult { objects: objects, failed: compile_failed, setup: setup }
 
-# Emit and object-compile every module on at most `ctx.jobs` workers, then
+# The slots of a build with this `ceiling`: shared through the FIFO `fifo`
+# names ($RZ_JOB_SLOTS), else its own. One that does not open leaves the build
+# the slot it was started with, so it never runs past the share.
+pub fn build_slots(fifo: Option<StrView>, ceiling: i64) -> JobSlots
+    match fifo
+        Some(path) =>
+            match JobSlots.shared(path, ceiling)
+                Ok(slots) => slots
+                Err(e) =>
+                    eprint("  ⚠ {JOB_SLOTS_ENV}={path}: {e.message()}; compiling one at a time\n")
+                    JobSlots.alone(1)
+        None => JobSlots.alone(ceiling)
+
+# Emit and object-compile every module on at most `ctx.jobs` workers, fewer
+# while the builds beside this one hold the slots (lib.job_slots), then
 # classify the outcomes in module order, so the log does not depend on which
 # worker finished first. `query` is the closure query of the target, its
 # entry aside: each module's imports for its store key resolve as it does.
@@ -339,17 +355,17 @@ pub fn compile_modules(ctx: @BuildContext, modules: @Vec<String>, scratch: StrVi
         cache: object_cache_for(ctx, obj_flags, compiler_args, rllvm.as_view()),
     }
     let n: i64 = modules.len
-    let jobs: i64 = if ctx.jobs < 1 then 1 else ctx.jobs
     var codes: Vec<i32> = vec_new<i32>()
     var captures: Vec<String> = vec_new<String>()
     for i in 0..n
         codes.push(OUTCOME_UNSTARTED)
         captures.push(string_new())
     var workers: Vec<Worker> = vec_new<Worker>()
+    var slots: JobSlots = build_slots(env_get(JOB_SLOTS_ENV), ctx.jobs)
 
     var next: i64 = 0
     while next < n or workers.len() > 0
-        while workers.len() < jobs and next < n
+        while next < n and slots.admit(workers.len())
             let src: StrView = string_at(modules, next)
             match launch_worker(next, ctx, src, scratch, @spec, env)
                 Ok(worker) => workers.push(worker)
@@ -366,7 +382,8 @@ pub fn compile_modules(ctx: @BuildContext, modules: @Vec<String>, scratch: StrVi
                 reaped = true
             else
                 i += 1
-        if not reaped
+        let returned: bool = slots.settle(workers.len())
+        if returned or not reaped
             sleep_ms(2)
 
     collect_outcomes(ctx.compiler_name, modules, scratch, @codes, @captures)
