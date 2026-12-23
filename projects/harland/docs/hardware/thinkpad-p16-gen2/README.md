@@ -93,7 +93,7 @@ Mapped on main as of 2026-11-27.
 | PCIe config | ECAM 0xc0000000, buses 0-255 | `drivers/pci.ritz`, `drivers/pci_ecam.ritz` |
 | Interrupts | x2APIC, 1 IOAPIC, MSI-X | `arch/x86_64/apic.ritz`, `drivers/msix.ritz` |
 | IOMMU | VT-d, `DMAR` | `drivers/iommu/vtd.ritz`, `dmar.ritz` (interrupt remapping) |
-| WiFi, Bluetooth | CNVi AX211 [8086:7a70], BT [8087:0033] on USB | none, not planned |
+| WiFi, Bluetooth | CNVi AX211 [8086:7a70], BT [8087:0033] on USB | none; WiFi is the second target of [`WIFI.md`](../../WIFI.md), Bluetooth not planned |
 | dGPU | NVIDIA AD104GLM [10de:27bb] 01:00.0 | none: ignore |
 | Audio | HDA [8086:7a50], [10de:22bc] | none |
 | Card reader | Realtek RTS5261 [10ec:5261] 0a:00.0 | none |

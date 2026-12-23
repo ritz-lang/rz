@@ -59,9 +59,9 @@ the AGAST ticket that fills the gap. Mapped on main as of 2026-11-27.
 | ACPI | XSDT, MADT, MCFG, FADT, `\_S5` | `drivers/acpi/tables.ritz` | needed: have |
 | PCIe config | ECAM 0xe0000000, buses 0-255 | `drivers/pci.ritz`, `drivers/pci_ecam.ritz` | needed: have |
 | Interrupts | x2APIC, 2 IOAPICs (33, 34), MSI-X | `arch/x86_64/apic.ritz`, `drivers/msix.ritz` | needed: have |
-| IOMMU | AMD-Vi [1022:14b6] 00:00.2, `IVRS` | `drivers/iommu/amdvi.ritz`, `ivrs.ritz` (interrupt remapping, DMA pass-through) | on by default |
+| IOMMU | AMD-Vi [1022:14b6] 00:00.2, `IVRS` | `drivers/iommu/amdvi.ritz`, `ivrs.ritz` (interrupt remapping; DMA pass-through except for a NIC netd holds) | on by default |
 | NVMe | Kingston OM8PGP4 [2646:501b] 01:00.0 | `drivers/nvme` | not needed |
-| WiFi | MediaTek MT7921 [14c3:7961] 02:00.0 | none, not planned | no |
+| WiFi | MediaTek MT7921 [14c3:7961] 02:00.0 | none yet; designed in [`WIFI.md`](../../WIFI.md) (epic #6996) | no |
 | GPU | Radeon Mendocino [1002:1506] 03:00.0 | none: GOP only | no |
 | Audio | HDA [1002:1640], [1022:15e3]; ACP [1022:15e2] | none | no |
 | PSP/CCP, SMBus, LPC | [1022:1649], [1022:790b], [1022:790e] | none, not needed | no |
