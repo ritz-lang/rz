@@ -76,7 +76,7 @@ ROWS = {
     # mem_builtin_error
     "mem_builtin": (
         "fn main() -> i32\n    let v: i64 = atomic_load()\n    0\n",
-        "2:18", "atomic_load takes 1 argument", []),
+        "2:18", "atomic_load takes 1 argument, got 0", []),
     # test_fn_error: a FnDef has a line only; a top-level fn is at column 1
     "test_fn": (
         "[[test]]\nfn t(x: i32) -> i32\n    return 0\n\nfn main() -> i32\n    return 0\n",

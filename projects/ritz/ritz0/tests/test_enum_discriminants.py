@@ -566,9 +566,8 @@ fn main() -> i32
 # A generic enum's instance (`Result<i64, E>`, `Option<i64>`) is an enum
 # value like any other: `let x: i64 = f()` of a Result-returning f is refused,
 # not bound with the Result's type.  The method calls are refused for a
-# concrete enum as well.  ritz0 and ritz1 mangle the instance's name each
-# their own way (`Result$i64_E`, `Result$i64$E`), so the needle stops at
-# the first argument.
+# concrete enum as well.  The instance is named as the source writes it, not
+# by the name either compiler links it under.
 _RES = """\
 import ritzlib.result
 import ritzlib.option
@@ -604,7 +603,7 @@ fn take(x: i64) -> i64
     x
 
 """
-_RESULT = "expected i64, found enum 'Result$i64"
+_RESULT = "expected i64, " + _AS_INT.format("Result<i64, E>")
 REJECTS.update({
     "result_as_int_let": (_RES + """\
 fn run() -> Result<i64, E>
@@ -682,7 +681,7 @@ fn main() -> i32
 fn main() -> i32
     let x: i64 = maybe()
     x as i32
-""", "expected i64, " + _AS_INT.format("Option$i64"), "t.ritz:35"),
+""", "expected i64, " + _AS_INT.format("Option<i64>"), "t.ritz:35"),
 })
 
 # The controls: a Result or Option where one is expected, unwrapped with `?`

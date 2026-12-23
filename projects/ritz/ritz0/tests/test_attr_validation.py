@@ -193,11 +193,11 @@ ERRORS = {
     "packed_on_fn": (PACKED_ON_FN, 1, 3, ["packed", "struct"]),
     "naked_on_struct": (NAKED_ON_STRUCT, 1, 3, ["naked", "fn"]),
     "test_on_struct": (TEST_ON_STRUCT, 1, 3, ["test", "fn"]),
-    "target_os_bare": (TARGET_OS_BARE, 1, 3, ["target_os", "value"]),
-    "target_arch_bare": (TARGET_ARCH_BARE, 1, 3, ["target_arch", "value"]),
-    "packed_with_value": (PACKED_WITH_VALUE, 1, 3, ["packed", "value"]),
+    "target_os_bare": (TARGET_OS_BARE, 1, 3, ["attribute 'target_os' needs a value: [[target_os = \"...\"]]"]),
+    "target_arch_bare": (TARGET_ARCH_BARE, 1, 3, ["attribute 'target_arch' needs a value: [[target_arch = \"...\"]]"]),
+    "packed_with_value": (PACKED_WITH_VALUE, 1, 3, ["attribute 'packed' takes no value: [[packed]]"]),
     "test_helper_on_struct": (TEST_HELPER_ON_STRUCT, 1, 3, ["test_helper", "fn"]),
-    "test_helper_with_value": (TEST_HELPER_WITH_VALUE, 1, 3, ["test_helper", "value"]),
+    "test_helper_with_value": (TEST_HELPER_WITH_VALUE, 1, 3, ["attribute 'test_helper' takes no value: [[test_helper]]"]),
     # Each name in a comma list is judged, and located, on its own.
     "unknown_in_list": (UNKNOWN_IN_LIST, 1, 9, ["unknown attribute", "frobnicate"]),
 }

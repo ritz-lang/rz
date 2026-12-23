@@ -179,6 +179,8 @@ def test_a_module_level_let_is_refused(request, tmp_path, compiler, source):
     out = proc.stdout + proc.stderr
     assert proc.returncode != 0, out[-1500:]
     assert "Traceback" not in out, out[-1500:]
-    assert re.search(r"unit\.ritz:1:1: (?:error: )?there is no module-level `let`", out), out[-1500:]
+    assert re.search(r"unit\.ritz:1:1: (?:error: )?there is no module-level `let`: "
+                     r"declare `const g` for a value, or `var g` for a global that changes$",
+                     out, re.M), out[-1500:]
     assert "Parse error" not in out, out[-1500:]
     assert not ll.exists()

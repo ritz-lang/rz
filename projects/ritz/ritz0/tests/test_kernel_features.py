@@ -505,26 +505,26 @@ fn main() -> i32
     let p: *S = @s as *S
     let v: S = volatile_load(p)
     0
-""", "needs a pointer to an integer", "t.ritz:7"),
+""", "volatile_load needs a pointer to an integer type (i8..u64), got a S", "t.ritz:7"),
     # An integer is no pointer: no width to guess, so the call is refused.
     "volatile_int_addr": ("""\
 fn main() -> i32
     let addr: i64 = 4096
     volatile_store(addr, 1)
     0
-""", "needs a pointer to an integer", "t.ritz:3"),
+""", "volatile_store needs a pointer to an integer type (i8..u64), got a i64", "t.ritz:3"),
     "atomic_int_addr": ("""\
 fn main() -> i32
     let addr: i64 = 4096
     let v: i64 = atomic_load(addr)
     v as i32
-""", "needs a pointer to an integer", "t.ritz:3"),
+""", "atomic_load needs a pointer to an integer type (i8..u64), got a i64", "t.ritz:3"),
     "atomic_arity": ("""\
 fn main() -> i32
     var x: i64 = 0
     atomic_fetch_add(@x as *i64)
     0
-""", "atomic_fetch_add takes 2 arguments", "t.ritz:3"),
+""", "atomic_fetch_add takes 2 arguments, got 1", "t.ritz:3"),
     "callconv_unknown": ("""\
 [[callconv = "fastcall"]]
 fn f() -> i64
@@ -547,7 +547,7 @@ type N = i64
 
 fn main() -> i32
     0
-""", "attribute 'callconv' applies to", "t.ritz:1"),
+""", "attribute 'callconv' applies to fn-type aliases only; 'N' is not a fn type", "t.ritz:1"),
     "callconv_bare": ("""\
 [[callconv]]
 fn f() -> i64
@@ -555,7 +555,7 @@ fn f() -> i64
 
 fn main() -> i32
     0
-""", "attribute 'callconv' needs a value", "t.ritz:1"),
+""", "attribute 'callconv' needs a value: [[callconv = \"...\"]]", "t.ritz:1"),
     "extern_var_init": ("""\
 extern var x: i64 = 5
 

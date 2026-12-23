@@ -40,6 +40,16 @@ def display_name(name: str) -> str:
     diag.ritz's fn_display_name."""
     return "main" if name == ADAPTED_NAME else name
 
+
+def fn_source_name(fn_def: rast.FnDef) -> str:
+    """The name `fn_def`'s source gives it: a method's own (`m`, not its
+    symbol `Box$i32_m`), a generic instance's without its type arguments, and
+    `main` for an adapted main."""
+    method = getattr(fn_def, 'declared_method', None)
+    if method is not None:
+        return method.name
+    return display_name(fn_def.name.split("$", 1)[0])
+
 MSG_SHAPE = ("`main` must take `()`, `(args: Span<StrView>)` or "
              "`(args: Span<StrView>, env: Span<StrView>)`")
 MSG_C = ("`main` takes `Span<StrView>`, not C's `argc`/`argv`: "

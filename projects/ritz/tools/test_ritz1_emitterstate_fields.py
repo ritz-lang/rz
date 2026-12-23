@@ -90,7 +90,7 @@ SEMA_TYPE = SRC / "sema_type.ritz"
 # so moving a field between parts is not a new field, and a new one counts
 # wherever it lands.  A FnCtx name is one StrView, not a `*u8` + `_len` pair,
 # and so is Diag.unknown_struct_name.
-MEASURED_FIELDS = 116
+MEASURED_FIELDS = 115
 
 # EmitterState is these four parts (field -> struct), the
 # dispatch seam, the options and the hooks.  Each part is a struct in emitter_core.ritz.

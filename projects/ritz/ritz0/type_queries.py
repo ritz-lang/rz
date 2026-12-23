@@ -10,6 +10,8 @@ import array_rules
 import float_rules
 import ritz_ast as rast
 from monomorph import TypeSubstitution, mangle_generic_name
+from monomorph_core import source_type_name
+from name_resolver import NameResolver
 from tail_value import slot_tails
 
 _UNSIGNED_INT = re.compile(r"(?<![\w$])u(8|16|32|64|size)(?![\w$])")
@@ -295,6 +297,25 @@ class TypeQueriesMixin:
         stands for whatever it is instantiated with."""
         return (isinstance(ty, rast.NamedType) and ty.name in ('unknown', 'Self')) \
             or self._is_type_param(ty)
+
+    def _undeclared_struct(self, ty: rast.Type) -> Optional[str]:
+        """The name `ty` gives, when it names no type at all: no struct, enum
+        or alias of the module (an import counts), nothing built in, and no
+        type parameter in scope.  None for any other type, and for a generic
+        instance: a global's `Vec<T>` keeps its bare name `Vec` after monomorph
+        has named the instance (the gate's rzsh build).  Type arguments on a
+        struct that takes none (`Span<u8>` beside the program's own `struct
+        Span`) name no type either."""
+        ty = self._resolve_alias(ty)
+        if not isinstance(ty, rast.NamedType) or '.' in ty.name or self._is_opaque(ty):
+            return None
+        if ty.args:
+            struct = self.structs.get(ty.name)
+            return source_type_name(ty) if struct and not struct.type_params else None
+        if (ty.name in self.structs or ty.name in self.enums
+                or ty.name in self.type_aliases or ty.name in NameResolver.BUILTIN_TYPES):
+            return None
+        return ty.name
 
     def _is_bool_type(self, ty: rast.Type) -> bool:
         """Check if type is bool."""

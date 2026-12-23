@@ -90,7 +90,7 @@ REFUSED = {
         "fn twice(x: i32) -> Option<i32>\n"
         "    let v = ^parse(x)?\n"
         "    Some(v + v)\n",
-        NOT_RESULT + "Option$i32)",
+        NOT_RESULT + "Option<i32>)",
     ),
     # A located refusal, not an InternalError from ritz0.
     "result_in_user_enum_fn": (
