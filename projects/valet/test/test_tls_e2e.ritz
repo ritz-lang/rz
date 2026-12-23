@@ -27,12 +27,14 @@ import ritzlib.strview
 import ritzlib.memory { memzero }
 import ritzlib.endian
 import cryptosec.tls13_client
+import cryptosec.tls13_connection
 import cryptosec.tls13_handshake
 import cryptosec.tls13_record
 import cryptosec.ca_store
 import cryptosec.p256
 import ritzlib.sha256 { Sha256 }
 import cryptosec.tls13_kdf
+import cryptosec.client_hello { extension_in_record }
 
 fn key_valet() -> StrView
     return "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgNT9qgcppZH3mMfCD\nItz3rs0NZXlB9L0Ov5BudymuXlKhRANCAASzc1xpUOiT4bf/6U0rfJm8oWRsyeKg\nCPOV9iHemcqrVinp+stzc0kkTBROPewRlBOA8VKO6sWetFYJ7HOZfwvT\n-----END PRIVATE KEY-----\n"
@@ -65,7 +67,7 @@ fn client_setup(cfg: *TlsConfig, host: StrView, pin: *TlsServerConfig) -> i32
     return tls_config_pin_cert(cfg, pin.cert_chain + pin.cert_offsets[0], pin.cert_lens[0])
 
 # Run the full handshake. Returns 0 when both sides report a completed
-# handshake; otherwise a step code (the client's error is in tls_client_error).
+# handshake; otherwise a step code (the client's error is in client.conn.last_error).
 fn handshake(client: *TlsClient, server: *TlsServer) -> i32
     var c_out: [4096]u8
     var s_out: [16384]u8
@@ -79,11 +81,11 @@ fn handshake(client: *TlsClient, server: *TlsServer) -> i32
         return 2
     if tls_client_process(client, @s_out[0], s_len, @c_out[0], 4096, @c_len) != TLS_RESULT_HAVE_OUTPUT
         return 3
-    if tls_client_is_connected(client) != 1
+    if not client.conn.handshake_complete
         return 4
     if tls_server_process(server, @c_out[0], c_len, @s_out[0], 16384, @s_len) != TLS_RESULT_COMPLETE
         return 5
-    if tls_server_is_connected(server) != 1
+    if not server.conn.handshake_complete
         return 6
     return 0
 
@@ -197,7 +199,7 @@ fn test_e2e_ccs_and_finished_in_one_read() -> i32
     var s_len: i64 = 0
     if tls_server_process(@server, @both[0], 6 + fin_len, @s_out[0], 1024, @s_len) != TLS_RESULT_COMPLETE
         return 4
-    if tls_server_is_connected(@server) != 1
+    if not server.conn.handshake_complete
         return 5
 
     tls_client_free(@client)
@@ -333,12 +335,12 @@ fn client_verdict(scfg: *TlsServerConfig, host: StrView, pin: *TlsServerConfig) 
     var client: TlsClient
     tls_client_init(@client, @ccfg)
     let hs: i32 = handshake(@client, @server)
-    var err: i32 = tls_client_error(@client)
+    var err: i32 = client.conn.last_error
     if hs == 0
         err = 0
     else if hs != 3
         err = 200 + hs  # failed somewhere other than the client's verdict
-    else if tls_client_state(@client) != TLS_STATE_ERROR
+    else if client.conn.state != TLS_STATE_ERROR
         err = 300
     tls_client_free(@client)
     tls_server_free(@server)
@@ -387,7 +389,7 @@ fn test_e2e_client_without_trust_anchor_refuses() -> i32
     tls_client_init(@client, @ccfg)
     if handshake(@client, @server) != 3
         return 2
-    if tls_client_error(@client) != TLS_ERR_CERTIFICATE_INVALID
+    if client.conn.last_error != TLS_ERR_CERTIFICATE_INVALID
         return 3
     return 0
 
@@ -455,9 +457,9 @@ fn test_e2e_client_rejects_flight_without_certificate() -> i32
     var c_len: i64 = 0
     if tls_client_process(@client, @real[0], sh_rec + enc as i64, @c_out[0], 4096, @c_len) != TLS_RESULT_ERROR
         return 5
-    if tls_client_error(@client) != TLS_ERR_UNEXPECTED_MESSAGE
+    if client.conn.last_error != TLS_ERR_UNEXPECTED_MESSAGE
         return 6
-    if tls_client_is_connected(@client) != 0
+    if client.conn.handshake_complete
         return 7
     return 0
 
@@ -550,12 +552,12 @@ fn ca_verdict(chain: StrView, host: StrView, ca_pem: StrView, now: i64) -> i32
     var client: TlsClient
     tls_client_init(@client, @ccfg)
     let hs: i32 = handshake(@client, @server)
-    var err: i32 = tls_client_error(@client)
+    var err: i32 = client.conn.last_error
     if hs == 0
         err = 0
     else if hs != 3
         err = 200 + hs
-    else if tls_client_state(@client) != TLS_STATE_ERROR
+    else if client.conn.state != TLS_STATE_ERROR
         err = 300
     tls_client_free(@client)
     tls_server_free(@server)
@@ -725,7 +727,7 @@ fn test_e2e_ca_multi_record_flight() -> i32
         if r != TLS_RESULT_NEED_INPUT
             break
     if r != TLS_RESULT_HAVE_OUTPUT || off != wire_len
-        return 100 + tls_client_error(@client)
+        return 100 + client.conn.last_error
     var s_out: [1024]u8
     var s_len: i64 = 0
     if tls_server_process(@server, @c_out[0], c_len, @s_out[0], 1024, @s_len) != TLS_RESULT_COMPLETE
@@ -786,7 +788,7 @@ fn test_e2e_client_rejects_data_after_server_finished() -> i32
     var c_len: i64 = 0
     if tls_client_process(@client, @real[0], sh_rec + enc as i64, @c_out[0], 4096, @c_len) != TLS_RESULT_ERROR
         return 7
-    if tls_client_error(@client) != TLS_ERR_UNEXPECTED_MESSAGE || tls_client_is_connected(@client) != 0
+    if client.conn.last_error != TLS_ERR_UNEXPECTED_MESSAGE || client.conn.handshake_complete
         return 8
     return 0
 
@@ -850,7 +852,7 @@ fn ccs_handshake_2116(client: *TlsClient, server: *TlsServer, split: i64) -> i32
     var c_len: i64 = 0
     let r: i32 = tls_client_process(client, @wire[0], wire_len, @c_out[0], 4096, @c_len)
     if r != TLS_RESULT_HAVE_OUTPUT
-        return 100 + tls_client_error(client)
+        return 100 + client.conn.last_error
     var s_out: [1024]u8
     var s_len: i64 = 0
     if tls_server_process(server, @c_out[0], c_len, @s_out[0], 1024, @s_len) != TLS_RESULT_COMPLETE
@@ -897,7 +899,7 @@ fn test_e2e_client_rejects_ccs_inside_handshake_message() -> i32
     # 3 bytes: the CCS lands inside the EncryptedExtensions header.
     if ccs_handshake_2116(@client, @server, 3) != 100 + TLS_ERR_UNEXPECTED_MESSAGE
         return 3
-    if tls_client_is_connected(@client) != 0
+    if client.conn.handshake_complete
         return 4
     tls_client_free(@client)
     tls_server_free(@server)
@@ -1024,24 +1026,9 @@ fn cookie_retry_2182(client: *TlsClient, server: *TlsServer, ccs: i32, plain: i3
         return 4
     if tls_server_process(server, @c_out[0], c_len, @s_out[0], 16384, @s_len) != TLS_RESULT_COMPLETE
         return 5
-    if tls_client_is_connected(client) != 1 || tls_server_is_connected(server) != 1
+    if not client.conn.handshake_complete || not server.conn.handshake_complete
         return 6
     return 0
-
-# Offset of extension `ext`'s data in the ClientHello record `rec`; -1 absent.
-fn ch_ext_2182(rec: *u8, len: i64, ext: u16) -> i64
-    var p: i64 = 5 + 4 + 2 + 32
-    p = p + 1 + rec[p] as i64
-    p = p + 2 + (((rec[p] as i64) << 8) | (rec[p + 1] as i64))
-    p = p + 1 + rec[p] as i64
-    p = p + 2
-    while p + 4 <= len
-        let t: u16 = ((rec[p] as u16) << 8) | (rec[p + 1] as u16)
-        let n: i64 = ((rec[p + 2] as i64) << 8) | (rec[p + 3] as i64)
-        if t == ext
-            return p + 4
-        p = p + 4 + n
-    return -1
 
 # A ServerHello for the hello valet parsed, with a secp256r1 share.
 fn sh_p256_2182(out: [u8], server: *TlsServer, key: *u8) -> i64
@@ -1090,10 +1077,10 @@ fn p256_flight_2182(server: *TlsServer, secret: *u8, key: *u8, out: [u8]) -> i64
     match tls13_key_schedule_derive_handshake_keys(@&server.key_schedule, 16, 12)
         Ok(_) => pass
         Err(_) => return -4
-    tls_record_state_init(@server.read_state)
-    tls_record_state_init(@server.write_state)
-    tls_record_state_set_keys(@server.read_state, @server.key_schedule.client_write_key[0], @server.key_schedule.client_write_iv[0], @server.key_schedule.server_write_key[0], @server.key_schedule.server_write_iv[0], 16)
-    tls_record_state_set_keys(@server.write_state, @server.key_schedule.client_write_key[0], @server.key_schedule.client_write_iv[0], @server.key_schedule.server_write_key[0], @server.key_schedule.server_write_iv[0], 16)
+    tls_record_state_init(@server.conn.read_state)
+    tls_record_state_init(@server.conn.write_state)
+    tls_record_state_set_keys(@server.conn.read_state, @server.key_schedule.client_write_key[0], @server.key_schedule.client_write_iv[0], @server.key_schedule.server_write_key[0], @server.key_schedule.server_write_iv[0], 16)
+    tls_record_state_set_keys(@server.conn.write_state, @server.key_schedule.client_write_key[0], @server.key_schedule.client_write_iv[0], @server.key_schedule.server_write_key[0], @server.key_schedule.server_write_iv[0], 16)
 
     var hs: i64 = serialize_encrypted_extensions(@server.encrypted_hs[0], 64)
     transcript_update(@server.transcript, @server.encrypted_hs[0], hs)
@@ -1118,10 +1105,10 @@ fn p256_flight_2182(server: *TlsServer, secret: *u8, key: *u8, out: [u8]) -> i64
     transcript_update(@server.transcript, @fin[0], fin_len)
     hs = hs + fin_len
 
-    let enc: i32 = tls_record_state_server_encrypt(@server.write_state, @server.encrypted_hs[0], hs as i32, 22, out.ptr + 5 + sh_len, 12000)
+    let enc: i32 = tls_record_state_server_encrypt(@server.conn.write_state, @server.encrypted_hs[0], hs as i32, 22, out.ptr + 5 + sh_len, 12000)
     if enc < 0
         return -3
-    server.state = TLS_SERVER_STATE_FINISHED_SENT
+    server.conn.state = TLS_SERVER_STATE_FINISHED_SENT
     return 5 + sh_len + enc as i64
 
 # Group-change retry: the server asks for secp256r1, then completes with it.
@@ -1145,7 +1132,8 @@ fn group_retry_2182(client: *TlsClient, server: *TlsServer, cookie_len: i64) -> 
     if select_cipher_suite(server) != 0
         return 4
     transcript_update(@server.transcript, @ch2[5], ch2_len - 5)
-    let k: i64 = ch_ext_2182(@ch2[0], ch2_len, 51)
+    let ch2_bytes: [u8] = @ch2
+    let k: i64 = extension_in_record(ch2_bytes[0..ch2_len], 51).unwrap_or(-1)
     if k < 0 || ch2[k + 3] != 0x17 || ch2[k + 5] != 65
         return 5
     var d: [32]u8
@@ -1171,7 +1159,7 @@ fn group_retry_2182(client: *TlsClient, server: *TlsServer, cookie_len: i64) -> 
     var f_len: i64 = 0
     if tls_server_process(server, @c_out[0], c_len, @f_out[0], 1024, @f_len) != TLS_RESULT_COMPLETE
         return 9
-    if tls_client_is_connected(client) != 1 || tls_server_is_connected(server) != 1
+    if not client.conn.handshake_complete || not server.conn.handshake_complete
         return 10
     return 0
 
@@ -1234,8 +1222,8 @@ fn test_e2e_retry_transcript_must_be_message_hash() -> i32
         return 1
     if cookie_retry_2182(@client, @server, 0, 1) != 4
         return 2
-    if tls_client_error(@client) != TLS_ERR_DECRYPT_FAILED
-        return 100 - tls_client_error(@client)
+    if client.conn.last_error != TLS_ERR_DECRYPT_FAILED
+        return 100 - client.conn.last_error
     return 0
 
 [[test]]
@@ -1291,7 +1279,7 @@ fn alert_setup_2197(der: *u8, scfg: *TlsServerConfig, ccfg: *TlsConfig, client: 
 # returns tls_server_read's result.
 fn server_read_typed_2197(client: *TlsClient, server: *TlsServer, ctype: u8, data: *u8, len: i32) -> i64
     var rec: [256]u8
-    let rec_len: i32 = tls_record_state_client_encrypt(@client.write_state, data, len, ctype, @rec[0], 256)
+    let rec_len: i32 = tls_record_state_client_encrypt(@client.conn.write_state, data, len, ctype, @rec[0], 256)
     if rec_len <= 0
         return -100
     var got: [256]u8
@@ -1336,9 +1324,11 @@ fn test_e2e_client_fatal_alert_is_reported() -> i32
     var alert: [2]u8
     alert[0] = 2   # fatal
     alert[1] = 40  # handshake_failure
+    if server.conn.peer_alert.is_some()
+        return 5  # no alert has come yet
     if server_read_typed_2197(@client, @server, 21, @alert[0], 2) != TLS_SERVER_READ_ALERT
         return 2
-    if tls_server_peer_alert(@server) != 40
+    if server.conn.peer_alert.unwrap_or(0) != 40
         return 3
     # The connection is dead: nothing more is read.
     var msg: [2]u8
@@ -1413,12 +1403,12 @@ fn client_rekey_writes_3679(client: *TlsClient) -> i32
         Ok(_) => pass
         Err(_) => return 1
     mem_copy(secret.ptr, @next[0], 32)
-    let write_key: [u8] = @client.write_state.client_key
-    let write_iv: [u8] = @client.write_state.client_iv
+    let write_key: [u8] = @client.conn.write_state.client_key
+    let write_iv: [u8] = @client.conn.write_state.client_iv
     match tls13_derive_traffic_keys(secret, write_key.to(16), write_iv.to(12))
         Ok(_) => pass
         Err(_) => return 2
-    client.write_state.client_seq = 0
+    client.conn.write_state.client_seq = 0
     return 0
 
 # KeyUpdate(update_not_requested), written by cryptosec's own client: its
@@ -1436,7 +1426,7 @@ fn test_e2e_client_key_update_rekeys_reads() -> i32
         return 1
     if send_to_server(@client, @server, "before") != 0
         return 2
-    client.key_update_pending = 1
+    client.conn.key_update_pending = true
     var rec: [1024]u8
     let n: i64 = tls_client_write(@client, "hi".ptr, 2, @rec[0], 1024)
     let ku_len: i64 = 5 + 5 + 1 + 16
