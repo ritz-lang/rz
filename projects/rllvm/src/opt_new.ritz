@@ -1,10 +1,11 @@
 # opt_new: local folds, memory folds and loop rewrites the earlier passes do
 # not do. Each one is a pure rewrite of the module. -O0 never calls them.
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 import rllvm.ir
 import rllvm.layout { type_size }
+import rllvm.opt_dom { Adjacency, Flow, flow, immediate_dominators, is_above }
 import rllvm.opt_ir
 
 const I64_MAX: i64 = 9223372036854775807
@@ -410,33 +411,31 @@ pub fn hoist_loop_invariants(m: @&Module) -> bool
 fn hoist_fn(m: @&Module, f: @Function) -> bool
     var moved: i64 = 0
     var changed: bool = false
+    # Moving an instruction changes no edge.
+    let paths: Flow = flow(m, f)
+    let idom: Vec<i64> = immediate_dominators(m, f)
     while moved < 8
-        if hoist_one(m, f)
+        if hoist_one(m, f, @paths, @idom)
             changed = true
             moved += 1
         else
             moved = 8
     changed
 
-fn hoist_one(m: @&Module, f: @Function) -> bool
-    var latch: i64 = 0
-    while latch < f.nblocks
-        var suc: Vec<i64> = vec_new<i64>()
-        edges(m, f, latch, @&suc)
-        var s: i64 = 0
-        while s < suc.len
-            let header: i64 = suc.get(s)
-            if header != latch and dominates(m, f, header, latch)
-                if hoist_loop(m, f, header, latch)
+fn hoist_one(m: @&Module, f: @Function, paths: @Flow, idom: @Vec<i64>) -> bool
+    for latch in 0..f.nblocks
+        for s in 0..paths.succ.count(latch)
+            let header: i64 = paths.succ.at(latch, s)
+            if header != latch and is_above(idom, header, latch)
+                if hoist_loop(m, f, header, latch, @paths.preds, idom)
                     return true
-            s += 1
-        latch += 1
     false
 
-fn hoist_loop(m: @&Module, f: @Function, header: i64, latch: i64) -> bool
-    let marks: Vec<i64> = loop_blocks(m, f, header, latch)
-    let pre: i64 = outside_preheader(m, f, header, @marks)
-    if pre < 0 or not dominates(m, f, pre, header)
+fn hoist_loop(m: @&Module, f: @Function, header: i64, latch: i64, preds: @Adjacency,
+              idom: @Vec<i64>) -> bool
+    let marks: Vec<i64> = loop_blocks(preds, f.nblocks, header, latch)
+    let pre: i64 = outside_preheader(m, f, header, @marks, preds)
+    if pre < 0 or not is_above(idom, pre, header)
         return false
     var b: i64 = 0
     while b < f.nblocks
@@ -454,43 +453,32 @@ fn hoist_loop(m: @&Module, f: @Function, header: i64, latch: i64) -> bool
 
 # Header, latch, and every block that reaches the latch without crossing
 # the header. 1 marks a block in the loop.
-fn loop_blocks(m: @Module, f: @Function, header: i64, latch: i64) -> Vec<i64>
-    var mark: Vec<i64> = vec_new<i64>()
-    var i: i64 = 0
-    while i < f.nblocks
-        mark.push(0)
-        i += 1
+fn loop_blocks(preds: @Adjacency, nblocks: i64, header: i64, latch: i64) -> Vec<i64>
+    var mark: Vec<i64> = vec_zeroed<i64>(nblocks)
     mark.set(header, 1)
     mark.set(latch, 1)
     var stack: Vec<i64> = vec_new<i64>()
     stack.push(latch)
     while stack.len > 0
         let b: i64 = stack.pop()
-        var pred: Vec<i64> = vec_new<i64>()
-        predecessors(m, f, b, @&pred)
-        var p: i64 = 0
-        while p < pred.len
-            let from: i64 = pred.get(p)
+        for p in 0..preds.count(b)
+            let from: i64 = preds.at(b, p)
             if from != header and mark.get(from) == 0
                 mark.set(from, 1)
                 stack.push(from)
-            p += 1
     mark
 
-fn outside_preheader(m: @Module, f: @Function, header: i64, marks: @Vec<i64>) -> i64
+fn outside_preheader(m: @Module, f: @Function, header: i64, marks: @Vec<i64>,
+                     preds: @Adjacency) -> i64
     var found: i64 = -1
     var n: i64 = 0
-    var pred: Vec<i64> = vec_new<i64>()
-    predecessors(m, f, header, @&pred)
-    var i: i64 = 0
-    while i < pred.len
-        let p: i64 = pred.get(i)
+    for i in 0..preds.count(header)
+        let p: i64 = preds.at(header, i)
         if marks.get(p) == 0
             if not uncond_to(m, f, p, header)
                 return -1
             n += 1
             found = p
-        i += 1
     if n == 1 then found else -1
 
 fn can_hoist(m: @Module, f: @Function, pre: i64, marks: @Vec<i64>, inst: Inst) -> bool
@@ -941,7 +929,7 @@ fn predecessors(m: @Module, f: @Function, target: i64, out: @&Vec<i64>)
     while b < f.nblocks
         var suc: Vec<i64> = vec_new<i64>()
         edges(m, f, b, @&suc)
-        if contains(@suc, target)
+        if contains_i64(@suc, target)
             out.push(b)
         b += 1
 
@@ -972,14 +960,6 @@ fn def_of(m: @Module, f: @Function, vid: i64) -> i64
     if bare.len == 0
         return -1
     def_block(m, f, bare)
-
-fn contains(xs: @Vec<i64>, n: i64) -> bool
-    var i: i64 = 0
-    while i < xs.len
-        if xs.get(i) == n
-            return true
-        i += 1
-    false
 
 fn become(m: @&Module, f: @Function, name: StrView, vid: i64) -> bool
     rauw(m, f, name, vid)

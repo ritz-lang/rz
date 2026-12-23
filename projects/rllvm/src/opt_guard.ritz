@@ -5,6 +5,7 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 import rllvm.ir
+import rllvm.opt_dom { Adjacency, Flow, flow }
 import rllvm.opt_ir
 import rllvm.opt_local
 import rllvm.opt_range { swap_pred }
@@ -18,13 +19,24 @@ struct Fact
 # so the overflow test of `%x + 1` is false. The unsigned form is the same
 # for `icmp ult`. The compare that establishes the fact is not in this block.
 pub fn fold_guarded_inc(m: @&Module) -> bool
-    each_inst_in_block(m, guard_at)
+    var changed: bool = false
+    for fi in 0..m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if not has_body(@f)
+            continue
+        let paths: Flow = flow(m, @f)
+        for b in 0..f.nblocks
+            let blk: Block = m.blocks.get(f.first_block + b)
+            for k in 0..blk.count
+                if guard_at(m, @f, blk.first + k, b, @paths.preds)
+                    changed = true
+    changed
 
-fn guard_at(m: @&Module, f: @Function, at: i64, block: i64) -> bool
+fn guard_at(m: @&Module, f: @Function, at: i64, block: i64, preds: @Adjacency) -> bool
     let inst: Inst = m.insts.get(at)
     if inst.op != Opcode.ICmp or inst.count != 2 or inst.name.len == 0
         return false
-    let fact: Fact = block_fact(m, f, block)
+    let fact: Fact = block_fact(m, f, block, preds)
     if fact.kind == 0 or fact.bare.len == 0
         return false
     if fact.kind == 1
@@ -113,22 +125,13 @@ fn ult_add_one(m: @Module, f: @Function, inst: @Inst, bare: StrView) -> bool
         return true
     local_bare(m, b).eq(bare) and is_k(m, a, int_bits_vid(m, b), 1)
 
-fn block_fact(m: @Module, f: @Function, target: i64) -> Fact
-    var preds: Vec<i64> = vec_new<i64>()
-    var b: i64 = 0
-    while b < f.nblocks
-        var suc: Vec<i64> = vec_new<i64>()
-        edges(m, f, b, @&suc)
-        if contains_i64(@suc, target)
-            preds.push(b)
-        b += 1
-    if preds.len == 0
+fn block_fact(m: @Module, f: @Function, target: i64, preds: @Adjacency) -> Fact
+    if preds.count(target) == 0
         return Fact { kind: 0, bare: "" }
     var kind: i64 = 0
     var bare: StrView = ""
-    var i: i64 = 0
-    while i < preds.len
-        match edge_fact(m, f, preds.get(i), target)
+    for i in 0..preds.count(target)
+        match edge_fact(m, f, preds.at(target, i), target)
             None => return Fact { kind: 0, bare: "" }
             Some(got) =>
                 if kind == 0
@@ -136,7 +139,6 @@ fn block_fact(m: @Module, f: @Function, target: i64) -> Fact
                     bare = got.bare
                 else if kind != got.kind or not bare.eq(got.bare)
                     return Fact { kind: 0, bare: "" }
-        i += 1
     Fact { kind: kind, bare: bare }
 
 fn edge_fact(m: @Module, f: @Function, pred: i64, target: i64) -> Option<Fact>

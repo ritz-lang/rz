@@ -449,8 +449,9 @@ entry:
     assert got["o0"]["stdout"] == printed(10)
     s0 = objdump(got["o0"]["obj"], "sum")
     s2 = objdump(got["o2"]["obj"], "sum")
-    assert re.search(r"\bimul\b", s0)
-    assert not re.search(r"\bimul\b", s2)
+    scaled = r"\(%\w+,%\w+,4\)"
+    assert re.search(scaled, s0), s0
+    assert not re.search(scaled, s2), s2
     src = tmp_path / "pbump.ll"
     raw = fn_text(ir_text(rllvm_ir_bin, src, "-O0"), "sum")
     assert "getelementptr i32" in raw

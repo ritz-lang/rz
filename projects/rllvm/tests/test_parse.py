@@ -206,6 +206,12 @@ def test_rllvm_ir_rejects_like_rllvm(rllvm_ir_bin, tmp_path):
     (HEAD + "define void @f() {\nentry:\n  ret void\n", "unexpected end of file"),
     (HEAD + "@g = global i32 ; <-\n", "expected a constant"),
     (HEAD + "define void @f() {\nentry:\n  %x = add i32 1 ; <-\n  ret void\n}\n", "expected ','"),
+    (HEAD + "%P = type { i64, i64 }\ndefine i64 @f() {\nentry:\n  %a = extractvalue %P zeroinitializer, 9\n  ret i64 %a\n}\n",
+     "names no member"),
+    (HEAD + "%P = type { i64, i64 }\ndefine %P @f() {\nentry:\n  %a = insertvalue %P undef, i64 1, 2\n  ret %P %a\n}\n",
+     "names no member"),
+    (HEAD + "%P = type { i64, i64 }\ndefine i64 @f(%P %p) {\nentry:\n  %a = extractvalue %P %p, 1, 0\n  ret i64 %a\n}\n",
+     "names no member"),
 ])
 def test_malformed_ir_exits_1(rllvm_bin, tmp_path, text, message):
     src = tmp_path / "bad.ll"

@@ -131,7 +131,6 @@ join:
 }
 """ + main_of("call i64 @work(i64 1)", "call i64 @work(i64 4)")
     work = objdump(same_as_clang(rllvm_bin, tmp_path, "paths", text), "work")
-    assert "alloca" not in work
     assert len(frame_operands(work)) <= 6, work
 
 

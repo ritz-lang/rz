@@ -8,6 +8,9 @@ spliced in whatever its linkage, unless the linker may replace it (weak).
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 import pytest
 
 from test_opt import objdump, optimize
@@ -191,6 +194,62 @@ def test_a_short_function_that_calls_stays_a_call(rllvm_bin, tmp_path):
     obj, status, out = build(rllvm_bin, tmp_path, "calls", text, ["-c", "-O2"])
     assert (status, out) == (0, b"40\n")
     assert "call" in objdump(obj, "work")
+
+
+# ritz's `x >> n`: a check whose failure prints and exits, then the shift.
+CHECKED = """
+define void @stop(i64 %code) noinline {
+entry:
+  %p = call i32 (ptr, ...) @printf(ptr @fmt, i64 %code)
+  %f = call i32 @fflush(ptr null)
+  call void @_exit(i32 3)
+  unreachable
+}
+declare i32 @fflush(ptr)
+declare void @_exit(i32)
+define i64 @shifted(i64 %x, i64 %n) {
+entry:
+  %bad = icmp uge i64 %n, 64
+  br i1 %bad, label %fail, label %go
+fail:
+  call void @stop(i64 %n)
+  unreachable
+go:
+  %r = lshr i64 %x, %n
+  ret i64 %r
+}
+define i64 @work(i64 %x, i64 %rounds) noinline {
+entry:
+  br label %loop
+loop:
+  %k = phi i64 [ 0, %entry ], [ %k1, %loop ]
+  %t = phi i64 [ 0, %entry ], [ %t1, %loop ]
+  %got = call i64 @shifted(i64 %x, i64 %k)
+  %t1 = add i64 %t, %got
+  %k1 = add i64 %k, 1
+  %again = icmp slt i64 %k1, %rounds
+  br i1 %again, label %loop, label %end
+end:
+  ret i64 %t1
+}
+define i32 @main() {
+entry:
+  %a = call i64 @work(i64 40, i64 ROUNDS)
+  %p = call i32 (ptr, ...) @printf(ptr @fmt, i64 %a)
+  ret i32 0
+}
+"""
+
+
+@pytest.mark.parametrize("rounds, status, want", [(4, 0, b"75\n"), (66, 3, b"64\n")])
+def test_a_function_whose_only_call_is_a_failed_checks_is_inlined(rllvm_bin, tmp_path, rounds, status, want):
+    """The failure's call comes along, and still ends the program."""
+    text = 'target triple = "x86_64-unknown-linux-gnu"\n' + PRINTF + CHECKED.replace("ROUNDS", str(rounds))
+    _, got, out = build(rllvm_bin, tmp_path, "checked", text, ["-c", "-O2"])
+    assert (got, out) == (status, want)
+    linked = tmp_path / f"checked-{Path(rllvm_bin).name}"
+    calls = re.findall(r"call\s+\S+ <(\w+)>", objdump(linked, "work"))
+    assert calls == ["stop"], calls
 
 
 # One block, two calls. `alwaysinline` copies it; the calls it makes stay.
