@@ -88,9 +88,11 @@ fn eq_aggregate_operand(s: @&EmitterState, e: *Expr) -> StrView
     if e.kind == ExprKind.Member
         name = s.qualified_variant_enum(e)   # `Shape.Dot`
         if unnamed(name)
-            let fld: *StructField = resolve_member_chain_field(s, e)
-            if fld != null and fld.field_type == TypeKind.Struct and fld.field_type_name.len > 0
-                name = fld.field_type_name
+            match resolve_member_chain_field(s, e)
+                Some(fld) =>
+                    if fld.field_type == TypeKind.Struct and fld.field_type_name.len > 0
+                        name = fld.field_type_name
+                None => pass
     else if e.kind == ExprKind.Unary and e.op == OpKind.Deref and e.operand != null
         name = deref_pointee_struct_name(s, e.operand)   # `*q`
     else
@@ -103,7 +105,7 @@ fn eq_aggregate_operand(s: @&EmitterState, e: *Expr) -> StrView
             if not enum_has_payload(s, ei)
                 return none
         None =>
-            if s.find_struct(name) == null and not name.eq("StrView") and not name.eq("String")
+            if s.find_struct(name).is_none() and not name.eq("StrView") and not name.eq("String")
                 return none
     name
 
@@ -615,7 +617,7 @@ fn ptr_operand_stride(s: @&EmitterState, x: *Expr) -> i64
     # Only a StructDef or a user enum (user_enum_size, an
     # `enum E: i32` steps 4 bytes) has a size here; get_struct_size_by_name
     # says 8 for a tagged enum, so those keep ptr_arith_elem_size's answer.
-    if pointee.len > 0 and (s.find_struct(pointee) != null or user_enum_index(s.sym.mono.pctx, pointee).is_some())
+    if pointee.len > 0 and (s.find_struct(pointee).is_some() or user_enum_index(s.sym.mono.pctx, pointee).is_some())
         return s.get_struct_size_by_name(pointee)
     ptr_arith_elem_size(s, x)
 
@@ -642,8 +644,10 @@ fn ref_arith_pointee(s: @&EmitterState, x: *Expr) -> String
     var name: String = string_new()
     if x == null or x.kind != ExprKind.Ident
         return name
-    let loc: *LocalVar = s.find_local_struct_name(x.ident)
-    if loc == null or (lv_var_type(loc) != TypeKind.Ref and lv_var_type(loc) != TypeKind.MutRef)
+    let loc: *LocalVar = match s.find_local_struct_name(x.ident)
+        Some(found) => found
+        None => return name
+    if lv_var_type(loc) != TypeKind.Ref and lv_var_type(loc) != TypeKind.MutRef
         return name
     let pointee: TypeKind = lv_pointee_type(loc)
     if pointee == TypeKind.Array
@@ -710,18 +714,20 @@ fn ptr_distance_pointee(s: @&EmitterState, x: *Expr) -> String
     var kind: TypeKind = TypeKind.Void
     var name: StrView = no_name()
     if base.kind == ExprKind.Ident
-        let loc: *LocalVar = s.find_local_struct_name(base.ident)
-        if loc != null
-            if lv_var_type(loc) != TypeKind.Ptr and lv_var_type(loc) != TypeKind.Ref and lv_var_type(loc) != TypeKind.MutRef
-                return pointee
-            kind = lv_pointee_type(loc)
-            name = lv_name(loc)
-        else
-            let glob: *GlobalVarDef = s.find_global(base.ident)
-            if glob == null or glob.var_type != TypeKind.Ptr
-                return pointee
-            kind = glob.pointee_type
-            name = glob.pointee_type_name
+        match s.find_local_struct_name(base.ident)
+            Some(loc) =>
+                if lv_var_type(loc) != TypeKind.Ptr and lv_var_type(loc) != TypeKind.Ref and lv_var_type(loc) != TypeKind.MutRef
+                    return pointee
+                kind = lv_pointee_type(loc)
+                name = lv_name(loc)
+            None =>
+                let glob: *GlobalVarDef = match s.find_global(base.ident)
+                    Some(found) => found
+                    None => return pointee
+                if glob.var_type != TypeKind.Ptr
+                    return pointee
+                kind = glob.pointee_type
+                name = glob.pointee_type_name
     else
         let root: NamedKind = ptr_root_pointee(s, base)
         kind = root.kind
@@ -729,7 +735,7 @@ fn ptr_distance_pointee(s: @&EmitterState, x: *Expr) -> String
     let scalar: StrView = scalar_llvm_name(kind)
     if not unnamed(scalar)
         pointee.push_str(scalar)
-    else if kind == TypeKind.Struct and name.len > 0 and s.find_struct(name) != null
+    else if kind == TypeKind.Struct and name.len > 0 and s.find_struct(name).is_some()
         format_into(@&pointee, "%struct.{name}")
     pointee
 
@@ -822,17 +828,17 @@ fn slice_base_is_sliceable(s: @&EmitterState, base: *Expr) -> bool
         return false
     match b.kind
         ExprKind.Ident =>
-            let loc: *LocalVar = s.find_local_struct_name(b.ident)
-            if loc == null
-                return false
+            let loc: *LocalVar = match s.find_local_struct_name(b.ident)
+                Some(found) => found
+                None => return false
             let vt: TypeKind = lv_var_type(loc)
             if vt != TypeKind.Struct and vt != TypeKind.Ptr and vt != TypeKind.Ref and vt != TypeKind.MutRef
                 return false
             return is_sliceable_name(lv_name(loc))
         ExprKind.Member =>
-            let fld: *StructField = resolve_member_chain_field(s, b)
-            if fld == null
-                return false
+            let fld: *StructField = match resolve_member_chain_field(s, b)
+                Some(found) => found
+                None => return false
             let ft: TypeKind = fld.field_type
             if ft != TypeKind.Struct and ft != TypeKind.Ptr and ft != TypeKind.Ref and ft != TypeKind.MutRef
                 return false
@@ -853,14 +859,15 @@ fn emit_call_temp_ptr(s: @&EmitterState, op: *Expr) -> i32
     # A qualified enum variant `E.V(..)` is a fresh value like a call result, so
     # `@E.V(..)` lends it too, spilling it to a slot that outlives the call.
     let variant: StrView = s.qualified_variant_enum(op)
-    if variant.len <= 0 and ref_temp_call(s, op) != op
+    if variant.len <= 0 and not is_whole_temp_call(s, op)
         return 0
     # a `-> [N]T` result, `suma(@mka())`, is spilled as `for x in
     # mka()` spills it: its `[N x T]`, or the sret slot it's returned
     # through.  It was "cannot take address", unlocated.
-    let ra: *Param = call_ret_array(s, op)
-    if ra != null and variant.len <= 0
-        return emit_call_array_temp(s, op, ra)
+    if variant.len <= 0
+        match call_ret_array(s, op)
+            Some(ra) => return emit_call_array_temp(s, op, ra)
+            None => pass
     let result_struct: StrView = chain_link_type_name(s, op)
     if result_struct.len <= 0
         return 0
@@ -879,11 +886,18 @@ fn emit_call_temp_ptr(s: @&EmitterState, op: *Expr) -> i32
     emit_struct_store_or_copy(s, TypeKind.Struct, result_struct, v, slot)
     slot
 
+# True when `op` is itself a call's temporary (ref_temp_call), not a field
+# or element of one.
+fn is_whole_temp_call(s: @&EmitterState, op: *Expr) -> bool
+    match ref_temp_call(s, op)
+        Some(t) => t == op
+        None => false
+
 # emit_call_temp_ptr of `look(@mk()?)`: the struct payload `?` unwraps,
 # lent from the slot it drops from when it is move-only (own_note_temp), else
 # from the place it has in the carrier's spill.
 fn emit_try_temp_ptr(s: @&EmitterState, op: *Expr) -> i32
-    if ref_temp_call(s, op) != op
+    if not is_whole_temp_call(s, op)
         return 0
     if own_temp_marked(s, op)
         return own_temp_slot_of(s, emit_expr(s, op))
@@ -908,7 +922,7 @@ pub fn const_struct_fill_refused(c: *ConstEntry) -> bool
 # let_check still refuses `@&` of either: a const is never writable.
 pub fn emit_const_array_ptr(s: @&EmitterState, op: *Expr) -> Option<i32>
     if op.kind == ExprKind.Ident
-        let ce: *ConstEntry = unshadowed_const(s, op.ident)
+        let ce: *ConstEntry = unshadowed_const(s, op.ident)?
         if not const_array_global(ce)
             return None
         let whole: i32 = s.next_reg()
@@ -919,7 +933,7 @@ pub fn emit_const_array_ptr(s: @&EmitterState, op: *Expr) -> Option<i32>
         return None
     if op.right == null or op.right.kind == ExprKind.Range
         return None
-    let carr: *ConstEntry = unshadowed_const(s, op.left.ident)
+    let carr: *ConstEntry = unshadowed_const(s, op.left.ident)?
     if not const_array_global(carr)
         return None
     if carr.array_elem_type == TypeKind.Struct
@@ -943,10 +957,12 @@ fn const_scalar_addr_refused(s: @&EmitterState, e: *Expr) -> bool
     let op: *Expr = e.operand
     if op == null or op.kind != ExprKind.Ident
         return false
-    let ce: *ConstEntry = unshadowed_const(s, op.ident)
+    let ce: *ConstEntry = match unshadowed_const(s, op.ident)
+        Some(found) => found
+        None => return false
     # LARB R48 / R60: a struct or enum const is read-only data, so `@C` is
     # `@S`; only a scalar const has no storage to point at.
-    if ce == null or ce.const_type == TypeKind.Array or ce.const_type == TypeKind.Struct
+    if ce.const_type == TypeKind.Array or ce.const_type == TypeKind.Struct
         return false
     format_into(s, "  ; ERROR: address of a const scalar\n")
     diag_error_at(s.sym.mono.pctx, s.emitter_error_file(), e.span)
@@ -968,12 +984,13 @@ pub fn emit_lvalue_ptr_impl(s: @&EmitterState, op: *Expr) -> Option<i32>
     # `look(@mka()[1])`, an element of a call's array lent to a
     # call (ref_check refuses any other `@` of it): the element's
     # address in the spill emit_expr reads it from.
-    let ca_root: *Expr = call_array_index_root(s, op)
-    if ca_root != null
-        let ca_call: *Expr = call_array_spill(s, ca_root)
-        let ca_ptr: Option<i32> = emit_lvalue_ptr(s, op)
-        call_array_unspill(ca_root, ca_call)
-        return ca_ptr
+    match call_array_index_root(s, op)
+        Some(ca_root) =>
+            let ca_call: *Expr = call_array_spill(s, ca_root)
+            let ca_ptr: Option<i32> = emit_lvalue_ptr(s, op)
+            call_array_unspill(ca_root, ca_call)
+            return ca_ptr
+        None => pass
     let call_temp: i32 = emit_call_temp_ptr(s, op)
     if call_temp > 0
         return Some(call_temp)
@@ -1071,17 +1088,19 @@ pub fn emit_lvalue_ptr_impl(s: @&EmitterState, op: *Expr) -> Option<i32>
 fn lvalue_ptr_of_ident(s: @&EmitterState, op: *Expr) -> Option<i32>
     # LARB R48 / R60: `@C` of a struct or enum const is `@S`, a pointer
     # into its read-only data (emit_const_struct_entry).
-    let dce: *ConstEntry = unshadowed_const(s, op.ident)
-    if dce != null and dce.const_type == TypeKind.Struct and dce.type_name.len > 0 and dce.value_expr != null
-        let dres: i32 = s.next_reg()
-        let name_ir5: String = ir_name(dce.name)
-        format_into(s, "  %.{dres} = getelementptr i8, ptr @{name_ir5.as_view()}, i64 0\n")
-        return Some(dres)
+    match unshadowed_const(s, op.ident)
+        Some(dce) =>
+            if dce.const_type == TypeKind.Struct and dce.type_name.len > 0 and dce.value_expr != null
+                let dres: i32 = s.next_reg()
+                let name_ir5: String = ir_name(dce.name)
+                format_into(s, "  %.{dres} = getelementptr i8, ptr @{name_ir5.as_view()}, i64 0\n")
+                return Some(dres)
+        None => pass
     match s.find_local(op.ident)
         Some(loc) =>
             # `@c` of `c:& C` is the borrow's pointer.  The slot's
             # own address is a pointer to that pointer.
-            if s.lent_ptr_local(op) != null
+            if s.lent_ptr_local(op).is_some()
                 return Some(s.emit_load_ptr(loc))
             # Convert ptr (alloca) to i64
             return Some(loc)
@@ -1090,45 +1109,46 @@ fn lvalue_ptr_of_ident(s: @&EmitterState, op: *Expr) -> Option<i32>
     # `var names: Vec<String>` at module scope) needs this
     # branch: checking only find_local would produce "ERROR: cannot take
     # address" for a struct-typed global.
-    let glob: *GlobalVarDef = s.find_global(op.ident)
-    if glob != null
-        # A global's address is the constant `@name`; GEP it by 0 to get
-        # it into a register, since callers want a reg for both @ and @&.
-        let result: i32 = s.next_reg()
-        let name_ir6: String = ir_name(s.global_symbol(glob))
-        format_into(s, "  %.{result} = getelementptr i8, ptr @{name_ir6.as_view()}, i64 0\n")
-        return Some(result)
-    None
+    # A global's address is the constant `@name`; GEP it by 0 to get
+    # it into a register, since callers want a reg for both @ and @&.
+    let glob: *GlobalVarDef = s.find_global(op.ident)?
+    let result: i32 = s.next_reg()
+    let name_ir6: String = ir_name(s.global_symbol(glob))
+    format_into(s, "  %.{result} = getelementptr i8, ptr @{name_ir6.as_view()}, i64 0\n")
+    Some(result)
 
 # `a[i]` as a place: its address, when lowered.
 fn lvalue_ptr_of_index(s: @&EmitterState, op: *Expr) -> Option<i32>
     # `@p[i]` through a reference or pointer: `p.data + i`.
     if through_slice_refused(s, op)
         return Some(0)
-    let through: *LocalVar = index_through(s, op)
-    if through != null
-        var th: ThroughIndex
-        index_through_fill(s, op, through_spill(s, through), @th)
-        let th_val: i32 = emit_expr(s, @th.sum)
-        let th_ptr: i32 = s.reg_as_ptr(th_val)
-        return Some(th_ptr)
+    match index_through(s, op)
+        Some(through) =>
+            var th: ThroughIndex
+            index_through_fill(s, op, through_spill(s, through), @th)
+            let th_val: i32 = emit_expr(s, @th.sum)
+            let th_ptr: i32 = s.reg_as_ptr(th_val)
+            return Some(th_ptr)
+        None => pass
     # ritz0 lowers this at stride `[N]T`, past the end of the
     # array, against its own read; ritz1 stepped by a byte.  Neither.
-    if s.array_ptr_index_base(op.left) != null
+    if s.array_ptr_index_base(op.left).is_some()
         s.emit_nd_error_sv(op.span.line, op.span.col, "the address of an element through a pointer to an array is refused (cast the pointer to `*T` and index that)")
         return Some(0)
     # `@b.f[i]` with a `f: *T` field, whatever `b` is (a struct
     # value, a `*S`, a member chain), is `b.f + i`: the sum the read
     # `*(b.f + i)` steps by one T.  A struct value's field was "cannot take
     # address"; through a `*S` it stepped a byte, so a `*u32` read garbage.
-    let pf_field: *StructField = resolve_member_chain_field(s, op.left)
-    if pf_field != null and pf_field.field_type == TypeKind.Ptr
-        var pf_sum: Expr
-        var pf_deref: Expr
-        elem_index_as_deref(s, op, @pf_sum, @pf_deref)
-        let pf_val: i32 = emit_expr(s, @pf_sum)
-        let pf_ptr: i32 = s.reg_as_ptr(pf_val)
-        return Some(pf_ptr)
+    match resolve_member_chain_field(s, op.left)
+        Some(pf_field) =>
+            if pf_field.field_type == TypeKind.Ptr
+                var pf_sum: Expr
+                var pf_deref: Expr
+                elem_index_as_deref(s, op, @pf_sum, @pf_deref)
+                let pf_val: i32 = emit_expr(s, @pf_sum)
+                let pf_ptr: i32 = s.reg_as_ptr(pf_val)
+                return Some(pf_ptr)
+        None => pass
     # Handle @arr[i] - address of array element
     match op.left.kind
         ExprKind.Ident => lvalue_ptr_index_of_ident(s, op)
@@ -1137,44 +1157,45 @@ fn lvalue_ptr_of_index(s: @&EmitterState, op: *Expr) -> Option<i32>
 
 # `a[i]` with `a` named: its address, when lowered.
 fn lvalue_ptr_index_of_ident(s: @&EmitterState, op: *Expr) -> Option<i32>
-    let local: *LocalVar = s.find_local_struct_name(op.left.ident)
-    if local != null
-        match lv_var_type(local)
-            TypeKind.Array =>
-                # Array local - use GEP [0, index] to get element address
-                let idx: i32 = emit_expr(s, op.right)
-                let elem_ptr: i32 = s.next_reg()
-                format_into(s, "  %.{elem_ptr} = getelementptr [{lv_array_size(local) as i64} x ")
-                if lv_array_elem_type(local) == TypeKind.Struct and not lv_name(local).is_empty()
-                    # `@arr[i]` over `var arr: [N]Struct`
-                    # — emit `[N x %T]` so the GEP stride matches the
-                    # struct-element layout.  Without this, the
-                    # downstream `ptrtoint` produces a pointer
-                    # computed against an `[N x i64]` stride that
-                    # disagrees with the alloca's `[N x %T]` layout.
-                    s.emit_llvm_type_struct(TypeKind.Struct, lv_name(local))
-                else
-                    # the alloca's own element type;
-                    # u32/u16/i16 must not stride as i64.
-                    format_into(s, "{s.elem_mem_llvm(lv_array_elem_type(local))}")
-                format_into(s, "], ptr %.{local.reg}, i64 0, i64 %.{idx}\n")
-                # Convert to i64
-                return Some(elem_ptr)
-            TypeKind.Ptr =>
-                # @ptr_var[i] where ptr_var: *T — load the pointer,
-                # GEP by element, convert to i64. Common in cryptosec
-                # (e.g. `load_u64_be(@data[0])` with `data: *u8`).
-                # Without this branch the address-of falls through
-                # to "; ERROR: cannot take address" and the caller
-                # references undef %.0.
-                let loaded_p: i32 = s.emit_load_ptr(local.reg)
-                let idx_p: i32 = emit_expr(s, op.right)
-                let elem_ptr_p: i32 = s.next_reg()
-                format_into(s, "  %.{elem_ptr_p} = getelementptr ")
-                emit_ptr_elem_gep_type(s, lv_pointee_type(local), lv_name(local))
-                format_into(s, ", ptr %.{loaded_p}, i64 %.{idx_p}\n")
-                return Some(elem_ptr_p)
-            _ => pass
+    match s.find_local_struct_name(op.left.ident)
+        Some(local) =>
+            match lv_var_type(local)
+                TypeKind.Array =>
+                    # Array local - use GEP [0, index] to get element address
+                    let idx: i32 = emit_expr(s, op.right)
+                    let elem_ptr: i32 = s.next_reg()
+                    format_into(s, "  %.{elem_ptr} = getelementptr [{lv_array_size(local) as i64} x ")
+                    if lv_array_elem_type(local) == TypeKind.Struct and not lv_name(local).is_empty()
+                        # `@arr[i]` over `var arr: [N]Struct`
+                        # — emit `[N x %T]` so the GEP stride matches the
+                        # struct-element layout.  Without this, the
+                        # downstream `ptrtoint` produces a pointer
+                        # computed against an `[N x i64]` stride that
+                        # disagrees with the alloca's `[N x %T]` layout.
+                        s.emit_llvm_type_struct(TypeKind.Struct, lv_name(local))
+                    else
+                        # the alloca's own element type;
+                        # u32/u16/i16 must not stride as i64.
+                        format_into(s, "{s.elem_mem_llvm(lv_array_elem_type(local))}")
+                    format_into(s, "], ptr %.{local.reg}, i64 0, i64 %.{idx}\n")
+                    # Convert to i64
+                    return Some(elem_ptr)
+                TypeKind.Ptr =>
+                    # @ptr_var[i] where ptr_var: *T — load the pointer,
+                    # GEP by element, convert to i64. Common in cryptosec
+                    # (e.g. `load_u64_be(@data[0])` with `data: *u8`).
+                    # Without this branch the address-of falls through
+                    # to "; ERROR: cannot take address" and the caller
+                    # references undef %.0.
+                    let loaded_p: i32 = s.emit_load_ptr(local.reg)
+                    let idx_p: i32 = emit_expr(s, op.right)
+                    let elem_ptr_p: i32 = s.next_reg()
+                    format_into(s, "  %.{elem_ptr_p} = getelementptr ")
+                    emit_ptr_elem_gep_type(s, lv_pointee_type(local), lv_name(local))
+                    format_into(s, ", ptr %.{loaded_p}, i64 %.{idx_p}\n")
+                    return Some(elem_ptr_p)
+                _ => pass
+        None => pass
     # If `op.left` is an ident but no matching local
     # was found, try the global table.  Squeeze's inflate
     # computes `@g_fixed_litlen_lengths[0]` and friends —
@@ -1185,114 +1206,107 @@ fn lvalue_ptr_index_of_ident(s: @&EmitterState, op: *Expr) -> Option<i32>
     # otherwise `@g_fallback[idx]` returns a pointer that
     # disagrees with the global's actual `[100 x %T]`
     # layout and downstream member loads pull garbage.
-    let glob_arr: *GlobalVarDef = s.find_global(op.left.ident)
-    if glob_arr != null
-        if glob_arr.var_type == TypeKind.Array and glob_arr.array_elem_type == TypeKind.Struct and glob_arr.array_elem_type_name.len > 0
-            let gas_idx: i32 = emit_expr(s, op.right)
-            let gas_elem: i32 = s.next_reg()
-            format_into(s, "  %.{gas_elem} = getelementptr [{glob_arr.array_size as i64} x ")
-            s.emit_llvm_type_struct(TypeKind.Struct, glob_arr.array_elem_type_name)
-            let name_ir7: String = ir_name(s.global_symbol(glob_arr))
-            format_into(s, "], ptr @{name_ir7.as_view()}, i64 0, i64 %.{gas_idx}\n")
-            return Some(gas_elem)
-        # `@g[i]` with `var g: *T` indexes the pointee,
-        # not the global's own storage: load g, then GEP one T.
-        if glob_arr.var_type == TypeKind.Ptr
-            let gp_base: i32 = s.next_reg()
-            s.emit_load_global("ptr", gp_base, glob_arr.name)
-            let gp_idx: i32 = emit_expr(s, op.right)
-            let gp_elem: i32 = s.next_reg()
-            format_into(s, "  %.{gp_elem} = getelementptr ")
-            emit_ptr_elem_gep_type(s, glob_arr.pointee_type, glob_arr.pointee_type_name)
-            format_into(s, ", ptr %.{gp_base}, i64 %.{gp_idx}\n")
-            return Some(gp_elem)
-        # `@g[i]` with `var g: [T]` is in the Span's data, not at `@g`.
-        if is_span_global(glob_arr)
-            let gs_idx: i32 = emit_expr(s, op.right)
-            return Some(emit_span_global_elem_addr(s, glob_arr, gs_idx))
-        # `@g[i]` over a primitive `var g: [N]T` steps one
-        # T, as `g[i]` loads/stores do.  The byte GEP below made
-        # `@g_u64[1]` point one BYTE in.
-        if glob_arr.var_type == TypeKind.Array and glob_arr.array_elem_type != TypeKind.Struct
-            let gp_aidx: i32 = emit_expr(s, op.right)
-            let gp_aelem: i32 = s.next_reg()
-            let name_ir8: String = ir_name(s.global_symbol(glob_arr))
-            format_into(s, "  %.{gp_aelem} = getelementptr [{glob_arr.array_size as i64} x {s.elem_mem_llvm(glob_arr.array_elem_type)}], ptr @{name_ir8.as_view()}, i64 0, i64 %.{gp_aidx}\n")
-            return Some(gp_aelem)
-        let ga_idx: i32 = emit_expr(s, op.right)
-        let ga_elem: i32 = s.next_reg()
-        let name_ir9: String = ir_name(s.global_symbol(glob_arr))
-        format_into(s, "  %.{ga_elem} = getelementptr i8, ptr @{name_ir9.as_view()}, i64 %.{ga_idx}\n")
-        return Some(ga_elem)
+    match s.find_global(op.left.ident)
+        Some(glob_arr) =>
+            if glob_arr.var_type == TypeKind.Array and glob_arr.array_elem_type == TypeKind.Struct and glob_arr.array_elem_type_name.len > 0
+                let gas_idx: i32 = emit_expr(s, op.right)
+                let gas_elem: i32 = s.next_reg()
+                format_into(s, "  %.{gas_elem} = getelementptr [{glob_arr.array_size as i64} x ")
+                s.emit_llvm_type_struct(TypeKind.Struct, glob_arr.array_elem_type_name)
+                let name_ir7: String = ir_name(s.global_symbol(glob_arr))
+                format_into(s, "], ptr @{name_ir7.as_view()}, i64 0, i64 %.{gas_idx}\n")
+                return Some(gas_elem)
+            # `@g[i]` with `var g: *T` indexes the pointee,
+            # not the global's own storage: load g, then GEP one T.
+            if glob_arr.var_type == TypeKind.Ptr
+                let gp_base: i32 = s.next_reg()
+                s.emit_load_global("ptr", gp_base, glob_arr.name)
+                let gp_idx: i32 = emit_expr(s, op.right)
+                let gp_elem: i32 = s.next_reg()
+                format_into(s, "  %.{gp_elem} = getelementptr ")
+                emit_ptr_elem_gep_type(s, glob_arr.pointee_type, glob_arr.pointee_type_name)
+                format_into(s, ", ptr %.{gp_base}, i64 %.{gp_idx}\n")
+                return Some(gp_elem)
+            # `@g[i]` with `var g: [T]` is in the Span's data, not at `@g`.
+            if is_span_global(glob_arr)
+                let gs_idx: i32 = emit_expr(s, op.right)
+                return Some(emit_span_global_elem_addr(s, glob_arr, gs_idx))
+            # `@g[i]` over a primitive `var g: [N]T` steps one
+            # T, as `g[i]` loads/stores do.  The byte GEP below made
+            # `@g_u64[1]` point one BYTE in.
+            if glob_arr.var_type == TypeKind.Array and glob_arr.array_elem_type != TypeKind.Struct
+                let gp_aidx: i32 = emit_expr(s, op.right)
+                let gp_aelem: i32 = s.next_reg()
+                let name_ir8: String = ir_name(s.global_symbol(glob_arr))
+                format_into(s, "  %.{gp_aelem} = getelementptr [{glob_arr.array_size as i64} x {s.elem_mem_llvm(glob_arr.array_elem_type)}], ptr @{name_ir8.as_view()}, i64 0, i64 %.{gp_aidx}\n")
+                return Some(gp_aelem)
+            let ga_idx: i32 = emit_expr(s, op.right)
+            let ga_elem: i32 = s.next_reg()
+            let name_ir9: String = ir_name(s.global_symbol(glob_arr))
+            format_into(s, "  %.{ga_elem} = getelementptr i8, ptr @{name_ir9.as_view()}, i64 %.{ga_idx}\n")
+            return Some(ga_elem)
+        None => pass
     None
 
-# Handle @global.array_field[i] - address of global struct's array field element
+# A struct's array field, as `@x.f[i]` addresses an element of it: the
+# struct and the field's index.
+struct ArrayFieldAt
+    st: *StructDef
+    idx: i32
+
+# Field `field` of the struct `type_name` when it is an array; None when the
+# struct or field is unknown, or the field holds no array (a `*T` field's
+# `@x.f[i]` is the sum lvalue_ptr_index lowers).
+fn array_field_at(s: @&EmitterState, type_name: StrView, field: StrView) -> Option<ArrayFieldAt>
+    let st: *StructDef = s.find_struct(type_name)?
+    let idx: i32 = find_field_index(st, field)?
+    if indexed_field(st, idx).field_type != TypeKind.Array
+        return None
+    Some(ArrayFieldAt { st: st, idx: idx })
+
+# `@g.f[i]` with `g` a struct global and `f` an array field: the element's
+# address.  None when `op` is no such place.
+fn global_array_field_elem(s: @&EmitterState, op: *Expr) -> Option<i32>
+    let glob: *GlobalVarDef = s.find_global(op.left.left.ident)?
+    if glob.var_type != TypeKind.Struct
+        return None
+    let at: ArrayFieldAt = array_field_at(s, glob.type_name, op.left.ident)?
+    let idx: i32 = emit_expr(s, op.right)
+    let elem_ptr: i32 = s.next_reg()
+    s.gep_struct_open(elem_ptr, at.st.name)
+    let name_ir: String = ir_name(s.global_symbol(glob))
+    format_into(s, ", ptr @{name_ir.as_view()}, i32 0, i32 {at.idx as i64}, i64 %.{idx}\n")
+    Some(elem_ptr)
+
+# `@p.f[i]` with `p` a local struct, or a `*S` to one (task-170: `var addr:
+# SockAddrIn` then `memset(@addr.zero[0], ..)` in ritzlib/net.ritz), and `f`
+# an array field: the element's address.  None when `op` is no such place.
+fn local_array_field_elem(s: @&EmitterState, op: *Expr) -> Option<i32>
+    let local: *LocalVar = s.find_local_struct_name(op.left.left.ident)?
+    if lv_name(local).is_empty()
+        return None
+    let kind: TypeKind = lv_var_type(local)
+    if kind != TypeKind.Ptr and kind != TypeKind.Struct
+        return None
+    let at: ArrayFieldAt = array_field_at(s, lv_name(local), op.left.ident)?
+    # A `*S` is loaded first; a struct local is its own alloca.
+    var base: i32 = local.reg
+    if kind == TypeKind.Ptr
+        base = s.emit_load_ptr(local.reg)
+    let idx: i32 = emit_expr(s, op.right)
+    let elem_ptr: i32 = s.next_reg()
+    s.gep_struct_open(elem_ptr, at.st.name)
+    format_into(s, ", ptr %.{base}, i32 0, i32 {at.idx as i64}, i64 %.{idx}\n")
+    Some(elem_ptr)
+
+# `@x.f[i]`, an element of an array field: its address, when lowered.
 fn lvalue_ptr_index_of_member(s: @&EmitterState, op: *Expr) -> Option<i32>
     match op.left.left.kind
         ExprKind.Ident =>
-            # Try to find as global variable
-            let glob: *GlobalVarDef = s.find_global(op.left.left.ident)
-            if glob != null
-                if glob.var_type == TypeKind.Struct
-                    let st: *StructDef = s.find_struct(glob.type_name)
-                    if st != null
-                        match find_field_index(st, op.left.ident)
-                            Some(field_idx) =>
-                                let field: *StructField = get_field_type(st, field_idx)
-                                if field.field_type == TypeKind.Array
-                                    # Found an array field in global struct
-                                    # Emit GEP to array field, then index into it
-                                    # getelementptr %StructType, ptr @global, i32 0, i32 field_idx, i64 index
-                                    let idx: i32 = emit_expr(s, op.right)
-                                    let elem_ptr: i32 = s.next_reg()
-                                    s.gep_struct_open(elem_ptr, st.name)
-                                    let name_ir10: String = ir_name(s.global_symbol(glob))
-                                    format_into(s, ", ptr @{name_ir10.as_view()}, i32 0, i32 {field_idx as i64}, i64 %.{idx}\n")
-                                    # Convert to i64
-                                    return Some(elem_ptr)
-                            None => pass
-            # Handle @ptr_to_struct.array_field[i] - address of element in array field via pointer
-            let local: *LocalVar = s.find_local_struct_name(op.left.left.ident)
-            if local != null
-                if lv_var_type(local) == TypeKind.Ptr and not lv_name(local).is_empty()
-                    # It's a pointer to a struct with a known type name
-                    let st: *StructDef = s.find_struct(lv_name(local))
-                    if st != null
-                        match find_field_index(st, op.left.ident)
-                            Some(field_idx) =>
-                                let field: *StructField = get_field_type(st, field_idx)
-                                if field.field_type == TypeKind.Array
-                                    # Load the pointer from the local, GEP to array field, index into it
-                                    let loaded_ptr: i32 = s.emit_load_ptr(local.reg)
-                                    # GEP to array field, then to element
-                                    let idx: i32 = emit_expr(s, op.right)
-                                    let elem_ptr: i32 = s.next_reg()
-                                    s.gep_struct_open(elem_ptr, st.name)
-                                    format_into(s, ", ptr %.{loaded_ptr}, i32 0, i32 {field_idx as i64}, i64 %.{idx}\n")
-                                    # Convert to i64
-                                    return Some(elem_ptr)
-                                # A `*T` field is the sum above.
-                            None => pass
-                # task-170: @local_struct.array_field[i] — local stack-
-                # allocated struct (TypeKind.Struct, not PTR). e.g.
-                # `var addr: SockAddrIn` then `memset(@addr.zero[0],...)`
-                # in ritzlib/net.ritz. Without this branch it falls
-                # through to "; ERROR: cannot take address" — same
-                # symptom as the chained-member case but a different
-                # base shape.
-                if lv_var_type(local) == TypeKind.Struct and not lv_name(local).is_empty()
-                    let st_ls: *StructDef = s.find_struct(lv_name(local))
-                    if st_ls != null
-                        match find_field_index(st_ls, op.left.ident)
-                            Some(field_idx_ls) =>
-                                let field_ls: *StructField = get_field_type(st_ls, field_idx_ls)
-                                if field_ls.field_type == TypeKind.Array
-                                    let idx_ls: i32 = emit_expr(s, op.right)
-                                    let elem_ptr_ls: i32 = s.next_reg()
-                                    s.gep_struct_open(elem_ptr_ls, st_ls.name)
-                                    format_into(s, ", ptr %.{local.reg}, i32 0, i32 {field_idx_ls as i64}, i64 %.{idx_ls}\n")
-                                    return Some(elem_ptr_ls)
-                            None => pass
+            match global_array_field_elem(s, op)
+                Some(elem_ptr) => return Some(elem_ptr)
+                None => pass
+            return local_array_field_elem(s, op)
         # task-170 site-1: chained-member addr-of-index, e.g.
         # `@p.command.args[i]` where `p.command` itself is a member
         # access (RespParser.command yields a RespCommand struct
@@ -1320,46 +1334,29 @@ fn lvalue_ptr_index_of_member(s: @&EmitterState, op: *Expr) -> Option<i32>
     None
 
 
-# `e.f` as a place: its address, when lowered.
+# `e.f` as a place: its address, when lowered.  `e` is a local struct, or a
+# pointer or reference to one.
 fn lvalue_ptr_of_member(s: @&EmitterState, op: *Expr) -> Option<i32>
-    # Handle @local_struct.field - address of a field in a local struct
-    if op.left.kind == ExprKind.Ident
-        # Try to find as local struct variable
-        let local: *LocalVar = s.find_local_struct_name(op.left.ident)
-        if local != null
-            # Check if it's a struct, or a pointer/reference to a struct
-            var is_struct_or_ref: bool = false
-            match lv_var_type(local)
-                TypeKind.Struct =>
-                    is_struct_or_ref = true
-                TypeKind.Ptr | TypeKind.Ref | TypeKind.MutRef =>
-                    # Check if it points to a struct (has type_name set)
-                    if not lv_name(local).is_empty()
-                        is_struct_or_ref = true
-                _ => pass
-            if is_struct_or_ref
-                # Found a local struct or ref to struct - get the struct definition
-                let st: *StructDef = s.find_struct(lv_name(local))
-                if st != null
-                    match find_field_index(st, op.ident)
-                        Some(field_idx) =>
-                            if lv_var_type(local) == TypeKind.Struct
-                                # Direct struct - GEP from local.reg directly
-                                let field_ptr: i32 = s.next_reg()
-                                s.gep_struct_open(field_ptr, st.name)
-                                format_into(s, ", ptr %.{local.reg}, i32 0, i32 {field_idx as i64}\n")
-                                # Convert pointer to i64
-                                return Some(field_ptr)
-                            else
-                                # Ptr/ref - native ptr load (task #73 migration)
-                                let loaded_ptr: i32 = emit_load_levels(s, local.reg, local_struct_levels(local))
-                                let field_ptr: i32 = s.next_reg()
-                                s.gep_struct_open(field_ptr, st.name)
-                                format_into(s, ", ptr %.{loaded_ptr}, i32 0, i32 {field_idx as i64}\n")
-                                # Convert pointer to i64
-                                return Some(field_ptr)
-                        None => pass
-    None
+    if op.left.kind != ExprKind.Ident
+        return None
+    let local: *LocalVar = s.find_local_struct_name(op.left.ident)?
+    let kind: TypeKind = lv_var_type(local)
+    let names_struct: bool = match kind
+        TypeKind.Struct => true
+        TypeKind.Ptr | TypeKind.Ref | TypeKind.MutRef => not lv_name(local).is_empty()
+        _ => false
+    if not names_struct
+        return None
+    let st: *StructDef = s.find_struct(lv_name(local))?
+    let field_idx: i32 = find_field_index(st, op.ident)?
+    # A struct local is its own alloca; a pointer or reference is loaded.
+    var base: i32 = local.reg
+    if kind != TypeKind.Struct
+        base = emit_load_levels(s, local.reg, local_struct_levels(local))
+    let field_ptr: i32 = s.next_reg()
+    s.gep_struct_open(field_ptr, st.name)
+    format_into(s, ", ptr %.{base}, i32 0, i32 {field_idx as i64}\n")
+    Some(field_ptr)
 
 
 # The LLVM float type of a negated operand, or
@@ -1426,7 +1423,7 @@ fn emit_unary_deref(s: @&EmitterState, e: *Expr) -> i32
     # ritz0 reads it: bind_scalar_borrow_param binds `h` as the
     # caller's T, so it already reads as the referent.  This loaded
     # through the int's value as an address, and segfaulted.
-    if s.lent_scalar_ident(e.operand) != null
+    if s.lent_scalar_ident(e.operand).is_some()
         return emit_expr(s, e.operand)
     let addr: i32 = emit_expr(s, e.operand)
     # An address held as an integer (`*(n as *T)` folded) is cast; a
@@ -1696,8 +1693,8 @@ fn ovf_const_operand(s: @&EmitterState, e: *Expr) -> Option<i64>
         None => pass
     if e.kind != ExprKind.Ident
         return None
-    let ce: *ConstEntry = unshadowed_const(s, e.ident)
-    if ce == null or ce.fold_state != ConstFold.Done or not is_int_const_type(ce.const_type)
+    let ce: *ConstEntry = unshadowed_const(s, e.ident)?
+    if ce.fold_state != ConstFold.Done or not is_int_const_type(ce.const_type)
         return None
     Some(ce.value)
 

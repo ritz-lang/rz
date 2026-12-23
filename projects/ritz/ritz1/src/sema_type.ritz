@@ -75,13 +75,14 @@ fn sema_is_int_lit(e: *Expr) -> bool
 # The type of the name `name`: a local, a global or a typed const (
 # reads it for `n[i] = v`, whose target is a name, not an Expr).
 pub fn sema_name_ty(sm: @&Sema, name_sv: StrView, t: *SemaTy) -> TypeKind
-    let v: *SemaVar = sema_find_local(sm, name_sv)
-    if v != null
-        if v.kind == TypeKind.Array
-            sema_arr_ty(t, v.index_elem, v.type_name, v.shape)
-            t.fn_sig = v.fn_sig
-            return TypeKind.Array
-        return sema_ty_set(t, v.kind, v.type_name, v.pointee, v.fn_sig)
+    match sema_find_local(sm, name_sv)
+        Some(v) =>
+            if v.kind == TypeKind.Array
+                sema_arr_ty(t, v.index_elem, v.type_name, v.shape)
+                t.fn_sig = v.fn_sig
+                return TypeKind.Array
+            return sema_ty_set(t, v.kind, v.type_name, v.pointee, v.fn_sig)
+        None => pass
     var g: *GlobalVarDef = sm.module.globals
     while g != null
         if g.name.eq(name_sv)
@@ -127,21 +128,21 @@ fn sema_fn_ret_ty(fd: *FnDef, t: *SemaTy) -> TypeKind
 
 fn sema_call_ty(sm: @&Sema, e: *Expr, t: *SemaTy) -> TypeKind
     if e.func_name.len == 0
-        let callee: *FnDef = sx_value_fn_sig(sm, e.left)
-        if callee == null
-            return sema_ty_none(t)
-        return sema_fn_ret_ty(callee, t)
+        match sx_value_fn_sig(sm, e.left)
+            Some(callee) => return sema_fn_ret_ty(callee, t)
+            None => return sema_ty_none(t)
     # a user-enum variant ctor `One(3)` builds its enum, ahead
     # of a local or fn of that name (emit_expr_call's order).
     let en: StrView = user_enum_ctor_call(sm.pctx, e)
     if en.ptr != null
         return sema_ty_set(t, TypeKind.Struct, en, TypeKind.Void, null)
     # A call through a local is its signature's, never a fn of that name.
-    let v: *SemaVar = sema_find_local(sm, e.func_name)
-    if v != null
-        if v.fn_sig != null
-            return sema_fn_ret_ty(v.fn_sig, t)
-        return sema_ty_none(t)
+    match sema_find_local(sm, e.func_name)
+        Some(v) =>
+            if v.fn_sig != null
+                return sema_fn_ret_ty(v.fn_sig, t)
+            return sema_ty_none(t)
+        None => pass
     if mem_builtin_of(e.func_name).is_some()
         return sema_ty_none(t)
     if e.func_name.eq("xgetbv")
@@ -153,47 +154,50 @@ fn sema_call_ty(sm: @&Sema, e: *Expr, t: *SemaTy) -> TypeKind
     # its name.  Its value is errno_check's Result<(), Errno>; format_into,
     # and a print without ritzlib.errno in scope, have none.
     if interp_split_literal(e).is_some()
-        let check: *FnDef = sema_find_fn(sm, print_result_fn())
-        if check == null or not is_print_value_call(e)
+        let check: *FnDef = match sema_find_fn(sm, print_result_fn())
+            Some(f) => f
+            None => return sema_ty_none(t)
+        if not is_print_value_call(e)
             return sema_ty_none(t)
         return sema_fn_ret_ty(check, t)
-    let fd: *FnDef = sema_call_fn(sm, e)
-    if fd == null
-        return sema_ty_none(t)
-    sema_fn_ret_ty(fd, t)
+    match sema_call_fn(sm, e)
+        Some(fd) => sema_fn_ret_ty(fd, t)
+        None => sema_ty_none(t)
 
 fn sema_is_ptr_kind(k: TypeKind) -> bool
     k == TypeKind.Ptr or k == TypeKind.Ref or k == TypeKind.MutRef
 
-# `x`, when it names a (non-generic) user enum and no local; else null.
-pub fn sema_enum_name(sm: @&Sema, x: *Expr) -> *Expr
-    if x == null or x.kind != ExprKind.Ident or sema_find_local(sm, x.ident) != null
-        return null
+# `x`, when it names a (non-generic) user enum and no local; else None.
+pub fn sema_enum_name(sm: @&Sema, x: *Expr) -> Option<*Expr>
+    if x == null or x.kind != ExprKind.Ident or sema_find_local(sm, x.ident).is_some()
+        return None
     if user_enum_index(sm.pctx, x.ident).is_none()
-        return null
-    x
+        return None
+    Some(x)
 
-# The struct a receiver of kind `r` is, or points at.  A fn's `-> @T` keeps no
+# The struct a receiver of kind `r` is, or points at; None for any other.  A fn's `-> @T` keeps no
 # pointee kind: its name says it is a struct.
-pub fn sema_recv_struct(sm: @&Sema, r: *SemaTy) -> *StructDef
+pub fn sema_recv_struct(sm: @&Sema, r: *SemaTy) -> Option<*StructDef>
     if r.kind == TypeKind.Struct
         # A nameless tuple's: `p.0`, `let (a, b) = p`.
-        let tup: *StructDef = sema_tuple_struct(sm, r.name)
-        if tup != null
-            return tup
+        match sema_tuple_struct(sm, r.name)
+            Some(tup) => return Some(tup)
+            None => pass
         return sema_find_struct(sm, r.name)
     if sema_is_ptr_kind(r.kind)
         if r.pointee == TypeKind.Struct or r.pointee == TypeKind.Void
             return sema_find_struct(sm, r.name)
-    null
+    None
 
 fn sema_member_ty(sm: @&Sema, e: *Expr, t: *SemaTy) -> TypeKind
     if e.left == null
         return sema_ty_none(t)
     # `E.V`, a user enum's unit variant, builds the enum E.
-    let en: *Expr = sema_enum_name(sm, e.left)
-    if en != null and enum_variant_index(sm.pctx, en.ident, e.ident).is_some()
-        return sema_ty_set(t, TypeKind.Struct, en.ident, TypeKind.Void, null)
+    match sema_enum_name(sm, e.left)
+        Some(en) =>
+            if enum_variant_index(sm.pctx, en.ident, e.ident).is_some()
+                return sema_ty_set(t, TypeKind.Struct, en.ident, TypeKind.Void, null)
+        None => pass
     var r: SemaTy
     if sema_expr_ty(sm, e.left, @r) == TypeKind.Unknown
         # `K.f` on `const K: StrView = "..."`, a `%S` global the
@@ -211,7 +215,7 @@ fn sema_member_ty(sm: @&Sema, e: *Expr, t: *SemaTy) -> TypeKind
 fn sema_struct_const(sm: @&Sema, id: *Expr) -> *ConstEntry
     if id == null or id.kind != ExprKind.Ident
         return null
-    if sema_find_local(sm, id.ident) != null
+    if sema_find_local(sm, id.ident).is_some()
         return null
     var c: *ConstEntry = sm.module.constants
     while c != null
@@ -227,13 +231,12 @@ fn sema_struct_const(sm: @&Sema, id: *Expr) -> *ConstEntry
 pub fn sema_field_ty(sm: @&Sema, r: *SemaTy, name_sv: StrView, t: *SemaTy) -> TypeKind
     if r.kind == TypeKind.Unknown
         return sema_ty_none(t)
-    let st: *StructDef = sema_recv_struct(sm, r)
-    if st == null
-        return sema_ty_none(t)
-    let idx: i32 = match find_field_index(st, name_sv)
-        Some(v) => v
+    let st: *StructDef = match sema_recv_struct(sm, r)
+        Some(found) => found
         None => return sema_ty_none(t)
-    let f: *StructField = get_field_type(st, idx)
+    let f: *StructField = match field_named(st, name_sv)
+        Some(found) => found
+        None => return sema_ty_none(t)
     if f.field_type == TypeKind.Array
         return sema_arr_ty(t, f.array_elem_type, f.array_elem_type_name, f.array_shape)
     var pointee: TypeKind = TypeKind.Void
@@ -294,9 +297,11 @@ fn sema_unary_ty(sm: @&Sema, e: *Expr, t: *SemaTy) -> TypeKind
                 # A `:& *U` one is bound as its `*U`: its `@c` too.
                 var bet: TypeKind = TypeKind.Void
                 if e.operand != null and e.operand.kind == ExprKind.Ident
-                    let bv: *SemaVar = sema_find_local(sm, e.operand.ident)
-                    if bv != null and bv.lent != null
-                        bet = bv.lent.param_pointee_type
+                    match sema_find_local(sm, e.operand.ident)
+                        Some(bv) =>
+                            if bv.lent != null
+                                bet = bv.lent.param_pointee_type
+                        None => pass
                 return sema_ty_set(t, kind, strview_empty(), bet, null)
             return sema_ty_set(t, kind, o.name, ok, null)
         _ => pass
@@ -304,7 +309,7 @@ fn sema_unary_ty(sm: @&Sema, e: *Expr, t: *SemaTy) -> TypeKind
         # `*p` of a pointer or reference to a struct: the struct.
         var o: SemaTy
         sema_expr_ty(sm, e.operand, @o)
-        if sema_is_ptr_kind(o.kind) and sema_recv_struct(sm, @o) != null
+        if sema_is_ptr_kind(o.kind) and sema_recv_struct(sm, @o).is_some()
             return sema_ty_set(t, TypeKind.Struct, o.name, TypeKind.Void, null)
         # or to a user enum (`match *p` of a `p: *E`).
         if sema_is_ptr_kind(o.kind) and (o.pointee == TypeKind.Struct or o.pointee == TypeKind.Void) and user_enum_index(sm.pctx, o.name).is_some()
@@ -366,13 +371,12 @@ pub fn sema_buffer_ty(sm: @&Sema, bt: *SemaTy, t: *SemaTy) -> TypeKind
         return sema_ty_none(t)
     if bt.name.eq("String")
         return sema_ty_set(t, TypeKind.U8, strview_empty(), TypeKind.Void, null)
-    let st: *StructDef = sema_find_struct(sm, bt.name)
-    if st == null
-        return sema_ty_none(t)
-    let idx: i32 = match find_buffer_field(st)
-        Some(at) => at
+    let st: *StructDef = match sema_find_struct(sm, bt.name)
+        Some(s) => s
         None => return sema_ty_none(t)
-    let f: *StructField = get_field_type(st, idx)
+    let f: *StructField = match find_buffer_field(st)
+        Some(found) => found
+        None => return sema_ty_none(t)
     sema_ty_set(t, ptr_field_elem_kind(f), f.field_type_name, TypeKind.Void, null)
 
 # The element of `b` (`b[i]`, or what `for x in b` binds): of an array local,
@@ -389,21 +393,25 @@ pub fn sema_elem_ty(sm: @&Sema, b: *Expr, t: *SemaTy) -> TypeKind
         return sema_arr_elem(@bt, t)
     if b.kind == ExprKind.Ident
         # A `*[N]T` (`@[N]T`, `@&[N]T`): its `[N]T`'s element.
-        let v: *SemaVar = sema_find_local(sm, b.ident)
-        if v != null and sema_is_ptr_kind(v.kind) and v.index_elem != TypeKind.Void
-            var a: SemaTy
-            sema_arr_ty(@a, v.index_elem, v.type_name, v.shape)
-            return sema_arr_elem(@a, t)
-        if v != null and sema_let_struct_array(v)
-            return sema_ty_set(t, TypeKind.Struct, v.let_name, TypeKind.Void, null)
+        match sema_find_local(sm, b.ident)
+            Some(v) =>
+                if sema_is_ptr_kind(v.kind) and v.index_elem != TypeKind.Void
+                    var a: SemaTy
+                    sema_arr_ty(@a, v.index_elem, v.type_name, v.shape)
+                    return sema_arr_elem(@a, t)
+                if sema_let_struct_array(v)
+                    return sema_ty_set(t, TypeKind.Struct, v.let_name, TypeKind.Void, null)
+            None => pass
     if b.kind == ExprKind.Member
         # A field that holds one.
-        let f: *StructField = sx_member_field(sm, b)
-        if f != null and f.ptr_array != null
-            let pa: *Param = f.ptr_array
-            var a: SemaTy
-            sema_arr_ty(@a, pa.param_pointee_array_elem_type, pa.param_type_name, pa.param_pointee_array_shape)
-            return sema_arr_elem(@a, t)
+        match sx_member_field(sm, b)
+            Some(f) =>
+                if f.ptr_array != null
+                    let pa: *Param = f.ptr_array
+                    var a: SemaTy
+                    sema_arr_ty(@a, pa.param_pointee_array_elem_type, pa.param_type_name, pa.param_pointee_array_shape)
+                    return sema_arr_elem(@a, t)
+            None => pass
     if b.kind == ExprKind.ArrayLit and b.args != null
         var first: SemaTy
         if sema_expr_ty(sm, b.args, @first) == TypeKind.Struct and first.name.len > 0
@@ -495,16 +503,15 @@ fn sema_method_ty(sm: @&Sema, e: *Expr, t: *SemaTy) -> TypeKind
     let el: *Expr = e.left
     if el == null
         return sema_ty_none(t)
-    if sema_enum_name(sm, el) != null
+    if sema_enum_name(sm, el).is_some()
         # `E.V(..)` builds the enum E; `E.f(..)` is a static method of E, whose
         # return type its FnDef gives (a variant beats a method of its name, as
         # emitter_core's qualified_variant has it).
         if enum_variant_index(sm.pctx, el.ident, e.ident).is_some()
             return sema_ty_set(t, TypeKind.Struct, el.ident, TypeKind.Void, null)
-        let sfd: *FnDef = sema_method_fn(sm, el.ident, e.ident)
-        if sfd != null
-            return sema_fn_ret_ty(sfd, t)
-        return sema_ty_none(t)
+        match sema_method_fn(sm, el.ident, e.ident)
+            Some(sfd) => return sema_fn_ret_ty(sfd, t)
+            None => return sema_ty_none(t)
     var r: SemaTy
     sema_expr_ty(sm, el, @r)
     # StrView.as_bytes is an emitter intrinsic
@@ -515,10 +522,14 @@ fn sema_method_ty(sm: @&Sema, e: *Expr, t: *SemaTy) -> TypeKind
         return sema_ty_set(t, TypeKind.Struct, "Span$u8", TypeKind.Void, null)
     if sema_unwrap_ty(sm, @r, e, t) != TypeKind.Unknown
         return t.kind
-    var st: *StructDef = sema_recv_struct(sm, @r)
-    if st == null and el.kind == ExprKind.Ident and r.kind == TypeKind.Unknown and sema_find_local(sm, el.ident) == null
-        # `T.f(..)`, a static method of the struct T.
-        st = sema_find_struct(sm, el.ident)
+    let recv: Option<*StructDef> = match sema_recv_struct(sm, @r)
+        Some(st) => Some(st)
+        None =>
+            # `T.f(..)`, a static method of the struct T.
+            if el.kind == ExprKind.Ident and r.kind == TypeKind.Unknown and sema_find_local(sm, el.ident).is_none()
+                sema_find_struct(sm, el.ident)
+            else
+                None
     # a monomorphised Span (`bytes: Span$u8`, `s.as_bytes`)
     # may name no StructDef in Sema's map, which the emitter only spells as
     # it lowers.  Its accessors are still typeable (the specialised
@@ -527,20 +538,20 @@ fn sema_method_ty(sm: @&Sema, e: *Expr, t: *SemaTy) -> TypeKind
     # `Option$i32.unwrap_or()` I32 would disagree with the emitter's i64
     # local (test_issue_option_unwrap_or_method).
     var tn: StrView = strview_empty()
-    if st != null
-        tn = st.name
-    else if sema_recv_user_enum(sm, @r)
-        tn = r.name
-    else
-        if r.kind != TypeKind.Struct and not sema_is_ptr_kind(r.kind)
-            return sema_ty_none(t)
-        if r.name.ptr == null or r.name.len <= 5 or not r.name.starts_with("Span$")
-            return sema_ty_none(t)
-        tn = r.name
-    let fd: *FnDef = sema_method_fn(sm, tn, e.ident)
-    if fd != null
-        return sema_fn_ret_ty(fd, t)
-    sema_span_method_ty(tn, e, t)
+    match recv
+        Some(st) => tn = st.name
+        None =>
+            if sema_recv_user_enum(sm, @r)
+                tn = r.name
+            else
+                if r.kind != TypeKind.Struct and not sema_is_ptr_kind(r.kind)
+                    return sema_ty_none(t)
+                if r.name.ptr == null or r.name.len <= 5 or not r.name.starts_with("Span$")
+                    return sema_ty_none(t)
+                tn = r.name
+    match sema_method_fn(sm, tn, e.ident)
+        Some(fd) => sema_fn_ret_ty(fd, t)
+        None => sema_span_method_ty(tn, e, t)
 
 fn sema_struct_ty(st: *StructDef, t: *SemaTy) -> TypeKind
     if st == null
@@ -549,40 +560,40 @@ fn sema_struct_ty(st: *StructDef, t: *SemaTy) -> TypeKind
 
 # The struct named `name`, unless it is a generic's template: a monomorphised
 # name (`Span$u8`) never names one, so `Result$Span$u8$i32` splits after `u8`.
-fn sema_find_concrete(sm: @&Sema, name_sv: StrView) -> *StructDef
-    let st: *StructDef = sema_find_struct(sm, name_sv)
-    if st != null and st.type_params != null
-        return null
-    st
+fn sema_find_concrete(sm: @&Sema, name_sv: StrView) -> Option<*StructDef>
+    let st: *StructDef = sema_find_struct(sm, name_sv)?
+    if st.type_params != null
+        return None
+    Some(st)
 
 # The struct an `Option$S` carries in Some, or a `Result$S$E` in Ok / Err (its
-# shortest `$`-split naming structs on both sides is taken); null otherwise.
-pub fn sema_tagged_payload(sm: @&Sema, name: StrView, is_err: bool) -> *StructDef
+# shortest `$`-split naming structs on both sides is taken); None otherwise.
+pub fn sema_tagged_payload(sm: @&Sema, name: StrView, is_err: bool) -> Option<*StructDef>
     var d: i32 = 0
     while d < name.len and name.get(d) != '$'
         d += 1
     if d >= name.len
-        return null
+        return None
     let sfx: StrView = name.skip(d + 1)
     if name.take(d).eq("Option")
         if is_err
-            return null
+            return None
         return sema_find_concrete(sm, sfx)
     if not name.take(d).eq("Result")
-        return null
+        return None
     var cut: i32 = 0
     while cut < sfx.len
         if sfx.get(cut) == '$'
-            let ok: *StructDef = sema_find_concrete(sm, sfx.take(cut))
-            if ok != null or cut + 1 < sfx.len
-                if not is_err and ok != null
+            let ok: Option<*StructDef> = sema_find_concrete(sm, sfx.take(cut))
+            if ok.is_some() or cut + 1 < sfx.len
+                if not is_err and ok.is_some()
                     return ok
                 if is_err
-                    let er: *StructDef = sema_find_concrete(sm, sfx.skip(cut + 1))
-                    if er != null
+                    let er: Option<*StructDef> = sema_find_concrete(sm, sfx.skip(cut + 1))
+                    if er.is_some()
                         return er
         cut += 1
-    null
+    None
 
 # the user enum (`Errno`, a local `enum E2`) an `Option$E` /
 # `Result$T$E` carries in Some / Ok (is_err 0) or Err (1), as a slice of `name`
@@ -746,11 +757,11 @@ fn sema_carrier_payload_ty(sm: @&Sema, name_sv: StrView, is_err: bool, t: *SemaT
             kind = TypeKind.MutRef
         else if arg.starts_with("ptr_")
             kind = TypeKind.Ptr
-        if sema_find_struct(sm, pointee) != null or user_enum_index(sm.pctx, pointee).is_some()
+        if sema_find_struct(sm, pointee).is_some() or user_enum_index(sm.pctx, pointee).is_some()
             return sema_ty_set(t, kind, pointee, TypeKind.Struct, null)
-    let st: *StructDef = sema_tagged_payload(sm, name_sv, is_err)
-    if st != null
-        return sema_struct_ty(st, t)
+    match sema_tagged_payload(sm, name_sv, is_err)
+        Some(st) => return sema_struct_ty(st, t)
+        None => pass
     # a user-enum payload is that enum, as a `let x: E` is.
     let en_sv: StrView = sema_tagged_enum_payload(sm.pctx, name_sv, is_err)
     if en_sv.ptr != null
@@ -780,16 +791,17 @@ pub fn sema_named_payload_ty(sm: @&Sema, arm: *MatchArm, name_sv: StrView, t: *S
         let is_err: bool = arm.pattern_name.eq("Err") or arm.pattern_name.eq("None")
         return sema_carrier_payload_ty(sm, s.name, is_err, t)
     if user_enum_index(sm.pctx, s.name).is_some()
-        let uf: *StructField = arm_payload_field(sm.pctx, s.name, arm)
-        if uf != null
-            var pointee: TypeKind = TypeKind.Void
-            if uf.field_type == TypeKind.Ptr
-                pointee = uf.ptr_pointee
-            else if (uf.field_type == TypeKind.Ref or uf.field_type == TypeKind.MutRef) and (sema_find_struct(sm, uf.field_type_name) != null or user_enum_index(sm.pctx, uf.field_type_name).is_some())
-                # A `P(@Node)` payload binds `r` as that reference, so `*r`
-                # loads `%Node`, as the emitter binds it.
-                pointee = TypeKind.Struct
-            return sema_ty_set(t, uf.field_type, uf.field_type_name, pointee, uf.fn_sig)
+        match arm_payload_field(sm.pctx, s.name, arm)
+            Some(uf) =>
+                var pointee: TypeKind = TypeKind.Void
+                if uf.field_type == TypeKind.Ptr
+                    pointee = uf.ptr_pointee
+                else if (uf.field_type == TypeKind.Ref or uf.field_type == TypeKind.MutRef) and (sema_find_struct(sm, uf.field_type_name).is_some() or user_enum_index(sm.pctx, uf.field_type_name).is_some())
+                    # A `P(@Node)` payload binds `r` as that reference, so `*r`
+                    # loads `%Node`, as the emitter binds it.
+                    pointee = TypeKind.Struct
+                return sema_ty_set(t, uf.field_type, uf.field_type_name, pointee, uf.fn_sig)
+            None => pass
     sema_ty_none(t)
 
 # `match Some(x)` / `Ok(x)` / `Err(x)`, the enum the emitter
@@ -826,9 +838,9 @@ fn sema_try_ty(sm: @&Sema, e: *Expr, t: *SemaTy) -> TypeKind
     let nested: StrView = sema_nested_carrier(sm, c.name, false)
     if nested.len > 0
         return sema_ty_set(t, TypeKind.Struct, nested, TypeKind.Void, null)
-    let st: *StructDef = sema_tagged_payload(sm, c.name, false)
-    if st != null
-        return sema_struct_ty(st, t)
+    match sema_tagged_payload(sm, c.name, false)
+        Some(st) => return sema_struct_ty(st, t)
+        None => pass
     # A user-enum payload is that enum.
     let en: StrView = sema_tagged_enum_payload(sm.pctx, c.name, false)
     if en.ptr != null and en.len > 0
@@ -837,9 +849,9 @@ fn sema_try_ty(sm: @&Sema, e: *Expr, t: *SemaTy) -> TypeKind
 
 # Field `i` of the tuple struct `tup` (a `let (a, b, ..)`'s initialiser's type).
 pub fn sema_tuple_field_ty(sm: @&Sema, tup: *SemaTy, i: i32, t: *SemaTy) -> TypeKind
-    let st: *StructDef = sema_recv_struct(sm, tup)
-    if st == null
-        return sema_ty_none(t)
+    let st: *StructDef = match sema_recv_struct(sm, tup)
+        Some(found) => found
+        None => return sema_ty_none(t)
     var f: *StructField = st.fields
     var k: i32 = 0
     while f != null and k < i
@@ -861,9 +873,9 @@ pub fn sema_tuple_field_ty(sm: @&Sema, tup: *SemaTy, i: i32, t: *SemaTy) -> Type
 # the packed inner pointee of tuple field `i` (`U` for a `**U`
 # element, a deeper `T + PTR_DEPTH_UNIT` for `***T`), else TypeKind.Void.
 pub fn sema_tuple_field_inner(sm: @&Sema, tup: *SemaTy, i: i32) -> i32
-    let st: *StructDef = sema_recv_struct(sm, tup)
-    if st == null
-        return (TypeKind.Void as i32)
+    let st: *StructDef = match sema_recv_struct(sm, tup)
+        Some(found) => found
+        None => return (TypeKind.Void as i32)
     var f: *StructField = st.fields
     var k: i32 = 0
     while f != null and k < i
@@ -1030,7 +1042,7 @@ pub fn sx_view_elem_ok(sm: @&Sema, elem: TypeKind, name_sv: StrView) -> bool
     var len: i32 = name_sv.len as i32
     match elem
         TypeKind.Struct =>
-            return len > 0 and sema_find_struct(sm, name_sv) != null
+            return len > 0 and sema_find_struct(sm, name_sv).is_some()
         TypeKind.Ptr =>
             return true
         TypeKind.PtrPtr | TypeKind.Void | TypeKind.Unknown | TypeKind.Array =>
@@ -1072,26 +1084,27 @@ fn sx_arr_slot(a: *SemaTy, elem_pointee: TypeKind, kind: *TypeKind, pointee: *Ty
 pub fn sema_named_elem(sm: @&Sema, name_sv: StrView, kind: *TypeKind, pointee: *TypeKind)
     *kind = TypeKind.Void
     *pointee = TypeKind.Void
-    let v: *SemaVar = sema_find_local(sm, name_sv)
-    if v != null
-        let k: TypeKind = v.kind
-        let view: TypeKind = sema_view_elem(sm, v)
-        if view != TypeKind.Void
-            *kind = view
+    match sema_find_local(sm, name_sv)
+        Some(v) =>
+            let k: TypeKind = v.kind
+            let view: TypeKind = sema_view_elem(sm, v)
+            if view != TypeKind.Void
+                *kind = view
+                return
+            let through: TypeKind = sema_through_elem(sm, k, v.pointee, v.type_name)
+            if through != TypeKind.Void
+                *kind = through
+                return
+            match k
+                TypeKind.Array =>
+                    var a: SemaTy
+                    sema_arr_ty(@a, v.index_elem, v.type_name, v.shape)
+                    sx_arr_slot(@a, v.elem_pointee, kind, pointee)
+                TypeKind.Ptr =>
+                    *kind = v.pointee
+                _ => pass
             return
-        let through: TypeKind = sema_through_elem(sm, k, v.pointee, v.type_name)
-        if through != TypeKind.Void
-            *kind = through
-            return
-        match k
-            TypeKind.Array =>
-                var a: SemaTy
-                sema_arr_ty(@a, v.index_elem, v.type_name, v.shape)
-                sx_arr_slot(@a, v.elem_pointee, kind, pointee)
-            TypeKind.Ptr =>
-                *kind = v.pointee
-            _ => pass
-        return
+        None => pass
     var g: *GlobalVarDef = sm.module.globals
     while g != null
         if g.name.eq(name_sv)
@@ -1114,10 +1127,12 @@ pub fn sema_index_slot(sm: @&Sema, e: *Expr, kind: *TypeKind, pointee: *TypeKind
     let base: *Expr = e.left
     if base.kind == ExprKind.Index and base.left != null and base.left.kind == ExprKind.Ident
         # `a[i][j]`: an `a: [N]*T` element is a pointer, indexed at T.
-        let av: *SemaVar = sema_find_local(sm, base.left.ident)
-        if av != null and av.kind == TypeKind.Array and av.index_elem == TypeKind.Ptr and av.elem_pointee != TypeKind.Void
-            *kind = av.elem_pointee
-            return
+        match sema_find_local(sm, base.left.ident)
+            Some(av) =>
+                if av.kind == TypeKind.Array and av.index_elem == TypeKind.Ptr and av.elem_pointee != TypeKind.Void
+                    *kind = av.elem_pointee
+                    return
+            None => pass
     if base.kind == ExprKind.Index
         # `x[i][j]` with `x[i]` itself a Vec, Span or String.
         var held: SemaTy
@@ -1126,8 +1141,10 @@ pub fn sema_index_slot(sm: @&Sema, e: *Expr, kind: *TypeKind, pointee: *TypeKind
         return
     if base.kind == ExprKind.Unary and base.op == OpKind.Deref and base.operand != null and base.operand.kind == ExprKind.Ident
         # `(*p)[i]` with `p` a pointer to a Vec, Span or String, or to a `[N]T`.
-        let pv: *SemaVar = sema_find_local(sm, base.operand.ident)
-        if pv == null or pv.kind == TypeKind.Struct
+        let pv: *SemaVar = match sema_find_local(sm, base.operand.ident)
+            Some(found) => found
+            None => return
+        if pv.kind == TypeKind.Struct
             return
         if pv.index_elem != TypeKind.Void and sx_view_elem_ok(sm, pv.index_elem, pv.type_name)
             *kind = pv.index_elem
@@ -1141,13 +1158,12 @@ pub fn sema_index_slot(sm: @&Sema, e: *Expr, kind: *TypeKind, pointee: *TypeKind
         var r: SemaTy
         if sema_expr_ty(sm, base.left, @r) == TypeKind.Unknown
             return
-        let st: *StructDef = sx_recv_struct(sm, @r)
-        if st == null
-            return
-        let idx: i32 = match find_field_index(st, base.ident)
-            Some(n) => n
+        let st: *StructDef = match sx_recv_struct(sm, @r)
+            Some(s) => s
             None => return
-        sema_field_elem(sm, get_field_type(st, idx), kind, pointee)
+        match field_named(st, base.ident)
+            Some(f) => sema_field_elem(sm, f, kind, pointee)
+            None => pass
 
 # The slot `x.f[i]` is, for the field `f`: an element of a `[N]T` field, or
 # through a Vec, Span or String field, or a pointer to one. Shared
@@ -1169,13 +1185,13 @@ pub fn sema_field_elem(sm: @&Sema, f: *StructField, kind: *TypeKind, pointee: *T
     if through != TypeKind.Void
         *kind = through
 
-# The struct a receiver of type `r` is, or points at.
-fn sx_recv_struct(sm: @&Sema, r: *SemaTy) -> *StructDef
+# The struct a receiver of type `r` is, or points at; None for any other type.
+fn sx_recv_struct(sm: @&Sema, r: *SemaTy) -> Option<*StructDef>
     if r.kind == TypeKind.Struct
         return sema_find_struct(sm, r.name)
     if (r.kind == TypeKind.Ptr or r.kind == TypeKind.Ref or r.kind == TypeKind.MutRef) and r.pointee == TypeKind.Struct
         return sema_find_struct(sm, r.name)
-    null
+    None
 
 # --- SemaVar.index_elem ----------------------------------------------------------------
 
@@ -1233,16 +1249,20 @@ fn sx_init_elem(sm: @&Sema, init: *Expr, shape: **ArrayShape, pointee: *TypeKind
     if x == null
         return TypeKind.Void
     if x.kind == ExprKind.Unary and (x.op == OpKind.Addr or x.op == OpKind.AddrMut) and x.operand != null and x.operand.kind == ExprKind.Ident
-        let a: *SemaVar = sema_find_local(sm, x.operand.ident)
-        if a != null and a.kind == TypeKind.Array
-            *shape = a.shape
-            *pointee = a.elem_pointee
-            return a.index_elem
+        match sema_find_local(sm, x.operand.ident)
+            Some(a) =>
+                if a.kind == TypeKind.Array
+                    *shape = a.shape
+                    *pointee = a.elem_pointee
+                    return a.index_elem
+            None => pass
         return TypeKind.Void
     if x.kind != ExprKind.Ident
         return TypeKind.Void
-    let p: *SemaVar = sema_find_local(sm, x.ident)
-    if p == null or p.kind == TypeKind.Array
+    let p: *SemaVar = match sema_find_local(sm, x.ident)
+        Some(found) => found
+        None => return TypeKind.Void
+    if p.kind == TypeKind.Array
         return TypeKind.Void
     *shape = p.shape
     *pointee = p.elem_pointee
@@ -1340,14 +1360,16 @@ pub fn sema_note_elem_init(sm: @&Sema, st: *Stmt)
     # `let p = *r` with `r: **[N]T` is the `*[N]T` (array_ptr_ptr_deref_base).
     # Its element and shape come from r's recorded pointee array.
     if init.kind == ExprKind.Unary and init.op == OpKind.Deref and init.operand != null and init.operand.kind == ExprKind.Ident
-        let rv: *SemaVar = sema_find_local(sm, init.operand.ident)
-        if rv != null and rv.kind == TypeKind.PtrPtr and rv.index_elem != TypeKind.Void
-            lv.kind = TypeKind.Ptr
-            lv.pointee = TypeKind.Array
-            lv.index_elem = rv.index_elem
-            lv.shape = rv.shape
-            lv.elem_pointee = rv.elem_pointee
-            return
+        match sema_find_local(sm, init.operand.ident)
+            Some(rv) =>
+                if rv.kind == TypeKind.PtrPtr and rv.index_elem != TypeKind.Void
+                    lv.kind = TypeKind.Ptr
+                    lv.pointee = TypeKind.Array
+                    lv.index_elem = rv.index_elem
+                    lv.shape = rv.shape
+                    lv.elem_pointee = rv.elem_pointee
+                    return
+            None => pass
     if init.kind == ExprKind.Index
         # `b[i][j]` with `b: [N]**T` is `*(b[i] + j)`, one level under b[i].
         if init.left != null and init.left.kind == ExprKind.Index
@@ -1408,23 +1430,21 @@ fn sx_slot_kind(k: TypeKind) -> TypeKind
         return TypeKind.I64
     k
 
-# The const `name` names, or null.
-fn sx_find_const(sm: @&Sema, name_sv: StrView) -> *ConstEntry
+# The `[N]T` global `name`; None for no global, or one of another type.
+fn sx_array_global(sm: @&Sema, name_sv: StrView) -> Option<*GlobalVarDef>
+    let g: *GlobalVarDef = module_global(sm.module, name_sv)?
+    if g.var_type != TypeKind.Array
+        return None
+    Some(g)
+
+# The const `name` names; None when the module has none.
+fn sx_find_const(sm: @&Sema, name_sv: StrView) -> Option<*ConstEntry>
     var c: *ConstEntry = sm.module.constants
     while c != null
         if c.name.eq(name_sv)
-            return c
+            return Some(c)
         c = c.next
-    null
-
-# The global `name` names, or null.
-fn sx_find_global(sm: @&Sema, name_sv: StrView) -> *GlobalVarDef
-    var g: *GlobalVarDef = sm.module.globals
-    while g != null
-        if g.name.eq(name_sv)
-            return g
-        g = g.next
-    null
+    None
 
 # The slot a `name:& T` borrow param's local reads as: bind_scalar_borrow_param
 # binds the pointee as a plain T local (an array, a `*T` / `**S`, or a scalar),
@@ -1465,21 +1485,28 @@ fn sx_var_slot_ty(v: *SemaVar) -> TypeKind
 # `name` as an identifier: a local, a global, a float const's type, else
 # the emitter's i64.  An integer const is i64 there.
 fn sx_ident_slot_ty(sm: @&Sema, e: *Expr) -> TypeKind
-    let v: *SemaVar = sema_find_local(sm, e.ident)
-    if v != null
-        return sx_var_slot_ty(v)
-    let g: *GlobalVarDef = sx_find_global(sm, e.ident)
-    if g != null
-        return g.var_type
-    const_use_slot(sx_find_const(sm, e.ident))
+    match sema_find_local(sm, e.ident)
+        Some(v) =>
+            return sx_var_slot_ty(v)
+        None => pass
+    match module_global(sm.module, e.ident)
+        Some(g) =>
+            return g.var_type
+        None => pass
+    match sx_find_const(sm, e.ident)
+        Some(c) => const_use_slot(c)
+        None => TypeKind.I64
 
 # The fn a call names, as the emitter's find_call_fn resolves it.
-fn sx_call_fn(sm: @&Sema, e: *Expr) -> *FnDef
+fn sx_call_fn(sm: @&Sema, e: *Expr) -> Option<*FnDef>
     if e.func_name.len == 0
-        return null
-    let v: *SemaVar = sema_find_local(sm, e.func_name)
-    if v != null
-        return v.fn_sig
+        return None
+    match sema_find_local(sm, e.func_name)
+        Some(v) =>
+            if v.fn_sig == null
+                return None
+            return Some(v.fn_sig)
+        None => pass
     sema_call_fn(sm, e)
 
 # The pointee a `*T` / `@T` return names, TypeKind.Void otherwise.
@@ -1492,47 +1519,50 @@ fn sx_ret_pointee(fd: *FnDef) -> TypeKind
     TypeKind.Struct
 
 # The impl method a method call `e` reaches, a specialised generic impl's
-# included (sema_method_fn), or null.
-pub fn sema_method_call_fn(sm: @&Sema, e: *Expr) -> *FnDef
+# included (sema_method_fn); None when it reaches none.
+pub fn sema_method_call_fn(sm: @&Sema, e: *Expr) -> Option<*FnDef>
     if e.left == null
-        return null
+        return None
     var r: SemaTy
     if sema_expr_ty(sm, e.left, @r) == TypeKind.Unknown
-        if e.left.kind == ExprKind.Ident and sema_find_local(sm, e.left.ident) == null
-            let st: *StructDef = sema_find_struct(sm, e.left.ident)
-            if st != null
-                return sema_method_fn(sm, st.name, e.ident)
-        return null
-    let st: *StructDef = sema_recv_struct(sm, @r)
-    if st == null
-        if sema_recv_user_enum(sm, @r)
+        if e.left.kind == ExprKind.Ident and sema_find_local(sm, e.left.ident).is_none()
+            match sema_find_struct(sm, e.left.ident)
+                Some(st) => return sema_method_fn(sm, st.name, e.ident)
+                None => pass
+        return None
+    let st: *StructDef = match sema_recv_struct(sm, @r)
+        Some(found) => found
+        None =>
+            if sema_recv_user_enum(sm, @r)
+                return sema_method_fn(sm, r.name, e.ident)
+            if r.name.len <= 5 or not r.name.starts_with("Span$")
+                return None
             return sema_method_fn(sm, r.name, e.ident)
-        if r.name.len <= 5 or not r.name.starts_with("Span$")
-            return null
-        return sema_method_fn(sm, r.name, e.ident)
     sema_method_fn(sm, st.name, e.ident)
 
 # The field a member chain names, as emitter_core's member_field_def: a local
 # or global receiver's struct (or the struct it points at), a struct const,
 # or a field of an outer field.
-fn sx_member_field(sm: @&Sema, e: *Expr) -> *StructField
+# None when it names none.
+fn sx_member_field(sm: @&Sema, e: *Expr) -> Option<*StructField>
     if e == null or e.kind != ExprKind.Member or e.left == null
-        return null
+        return None
     # emitter_core's member_field_def names a receiver's struct from a local,
     # global, struct const, member chain, call, index or deref -- not a cast,
     # so `(p as *S).f` is its i64 default.
     if e.left.kind == ExprKind.Cast
-        return null
+        return None
     # `x.forward[i].f` -- an element of a `[N]*S` / `**S` /
     # `[N]S` base.  index_elem_struct_name names the struct there.
     if e.left.kind == ExprKind.Index
         let ien_sv: StrView = sx_index_struct_name(sm, e.left)
         if ien_sv.ptr != null and ien_sv.len > 0
-            let ist: *StructDef = sema_find_struct(sm, ien_sv)
-            if ist != null
-                match find_field_index(ist, e.ident)
-                    Some(iidx) => return get_field_type(ist, iidx)
-                    None => pass
+            match sema_find_struct(sm, ien_sv)
+                Some(ist) =>
+                    match field_named(ist, e.ident)
+                        Some(f) => return Some(f)
+                        None => pass
+                None => pass
         # Fall through to the general receiver path when the element isn't
         # named there (an array or tuple element Sema already types).
     # A deref of `@x` names only an identifier's struct (deref_pointee_struct_name
@@ -1542,45 +1572,52 @@ fn sx_member_field(sm: @&Sema, e: *Expr) -> *StructField
         let reop: *Expr = e.left.operand
         if reop.kind == ExprKind.Unary and (reop.op == OpKind.Addr or reop.op == OpKind.AddrMut)
             if reop.operand == null or reop.operand.kind != ExprKind.Ident
-                return null
-    var st: *StructDef = null
+                return None
+    field_named(sx_member_recv_struct(sm, e.left)?, e.ident)
+
+# The struct the receiver `x` of a member names, as member_field_def finds
+# it: its type's, else, for a name, its written type at any pointer level
+# (`**K` too; `sema_recv_struct` stops at one), or a struct const's (`K.f`).
+# None when it names none (a tuple's name finds no StructDef).
+fn sx_member_recv_struct(sm: @&Sema, x: *Expr) -> Option<*StructDef>
     var r: SemaTy
-    if sema_expr_ty(sm, e.left, @r) != TypeKind.Unknown
-        st = sema_recv_struct(sm, @r)
-    if st == null and e.left.kind == ExprKind.Ident
-        # member_field_def names an identifier receiver's struct by its
-        # type_name at any pointer level (`**K` too; `sema_recv_struct` stops
-        # at one), else a struct const (`K.f`).  A tuple's name finds no
-        # StructDef and stays null, as before.
-        let v: *SemaVar = sema_find_local(sm, e.left.ident)
-        if v != null and v.type_name.len > 0
-            st = sema_find_struct(sm, v.type_name)
-        else
-            let g: *GlobalVarDef = sx_find_global(sm, e.left.ident)
-            if g != null and g.type_name.len > 0
-                st = sema_find_struct(sm, g.type_name)
-            else
-                let ce: *ConstEntry = sx_find_const(sm, e.left.ident)
-                if ce != null and ce.const_type == TypeKind.Struct and ce.type_name.len > 0
-                    st = sema_find_struct(sm, ce.type_name)
-    if st == null
-        return null
-    let idx: i32 = match find_field_index(st, e.ident)
-        Some(n) => n
-        None => return null
-    get_field_type(st, idx)
+    if sema_expr_ty(sm, x, @r) != TypeKind.Unknown
+        match sema_recv_struct(sm, @r)
+            Some(st) => return Some(st)
+            None => pass
+    if x.kind != ExprKind.Ident
+        return None
+    var tn: StrView = strview_empty()
+    match sema_find_local(sm, x.ident)
+        Some(v) => tn = v.type_name
+        None => pass
+    if tn.len <= 0
+        match module_global(sm.module, x.ident)
+            Some(g) => tn = g.type_name
+            None => pass
+    if tn.len <= 0
+        match sx_find_const(sm, x.ident)
+            Some(ce) =>
+                if ce.const_type == TypeKind.Struct
+                    tn = ce.type_name
+            None => pass
+    sema_find_struct(sm, tn)
 
 # The slot `x.f` reads: the field's own kind (the emitter does not coarsen a
 # member), i64 for a user enum's unit variant `E.V` (the emitter's default).
 fn sx_member_slot_ty(sm: @&Sema, e: *Expr) -> TypeKind
     if e.left == null
         return TypeKind.I64
-    let en: *Expr = sema_enum_name(sm, e.left)
-    if en != null and enum_variant_index(sm.pctx, en.ident, e.ident).is_some()
-        return TypeKind.I64
-    let f: *StructField = sx_member_field(sm, e)
-    if f != null and f.field_type != TypeKind.Unknown and f.field_type != TypeKind.Void
-        return f.field_type
+    match sema_enum_name(sm, e.left)
+        Some(en) =>
+            if enum_variant_index(sm.pctx, en.ident, e.ident).is_some()
+                return TypeKind.I64
+        None => pass
+    match sx_member_field(sm, e)
+        Some(f) =>
+            if f.field_type != TypeKind.Unknown and f.field_type != TypeKind.Void
+                return f.field_type
+        None => pass
     TypeKind.I64
 
 # The struct an element `ie` = `b[i]` names, as emitter_core's
@@ -1601,14 +1638,14 @@ fn sx_index_struct_name(sm: @&Sema, ie: *Expr) -> StrView
             if rb != null and rb.kind == ExprKind.Member and rb.left != null
                 var rr: SemaTy
                 if sema_expr_ty(sm, rb.left, @rr) != TypeKind.Unknown
-                    let rst: *StructDef = sema_recv_struct(sm, @rr)
-                    if rst != null
-                        match find_field_index(rst, rb.ident)
-                            Some(ridx) =>
-                                let rf: *StructField = get_field_type(rst, ridx)
-                                if rf.array_shape != null and depth + 1 == rf.array_shape.rank and rf.array_shape.leaf_type == TypeKind.Struct and rf.array_shape.leaf_name.len > 0
-                                    return rf.array_shape.leaf_name
-                            None => pass
+                    match sema_recv_struct(sm, @rr)
+                        Some(rst) =>
+                            match field_named(rst, rb.ident)
+                                Some(rf) =>
+                                    if rf.array_shape != null and depth + 1 == rf.array_shape.rank and rf.array_shape.leaf_type == TypeKind.Struct and rf.array_shape.leaf_name.len > 0
+                                        return rf.array_shape.leaf_name
+                                None => pass
+                        None => pass
             return strview_empty()
         ExprKind.Member =>
             # The field where `b`'s own receiver names the struct (no recursion
@@ -1618,13 +1655,12 @@ fn sx_index_struct_name(sm: @&Sema, ie: *Expr) -> StrView
             var r: SemaTy
             if sema_expr_ty(sm, b.left, @r) == TypeKind.Unknown
                 return strview_empty()
-            let mst: *StructDef = sema_recv_struct(sm, @r)
-            if mst == null
-                return strview_empty()
-            let midx: i32 = match find_field_index(mst, b.ident)
-                Some(at) => at
+            let mst: *StructDef = match sema_recv_struct(sm, @r)
+                Some(found) => found
                 None => return strview_empty()
-            let f: *StructField = get_field_type(mst, midx)
+            let f: *StructField = match field_named(mst, b.ident)
+                Some(found) => found
+                None => return strview_empty()
             if f.field_type_name.len <= 0
                 return strview_empty()
             match f.field_type
@@ -1644,27 +1680,30 @@ fn sx_index_struct_name(sm: @&Sema, ie: *Expr) -> StrView
                     return fet.name
             return strview_empty()
         ExprKind.Ident =>
-            let v: *SemaVar = sema_find_local(sm, b.ident)
-            if v != null
-                if v.kind == TypeKind.Array or v.kind == TypeKind.Ptr or v.kind == TypeKind.PtrPtr
-                    if v.type_name.len <= 0
-                        return strview_empty()
-                    return v.type_name
-                # A `& [N]S` borrow param binds as an array local; its type
-                # name is the element struct.
-                if v.kind == TypeKind.Unknown and v.lent != null and v.lent.param_pointee_type == TypeKind.Array and v.lent.param_type_name.len > 0
-                    return v.lent.param_type_name
-                # A Vec / Span / String element (`points[0].x`, points: Vec<T>).
-                if v.type_name.ptr != null and v.type_name.len > 0
-                    var bt: SemaTy
-                    sema_ty_set(@bt, v.kind, v.type_name, v.pointee, null)
-                    var et: SemaTy
-                    if sema_buffer_ty(sm, @bt, @et) != TypeKind.Unknown and et.kind == TypeKind.Struct and et.name.len > 0
-                        return et.name
-                return strview_empty()
-            let g: *GlobalVarDef = sx_find_global(sm, b.ident)
-            if g != null and g.var_type == TypeKind.Array and g.array_elem_type == TypeKind.Struct and g.array_elem_type_name.len > 0
-                return g.array_elem_type_name
+            match sema_find_local(sm, b.ident)
+                Some(v) =>
+                    if v.kind == TypeKind.Array or v.kind == TypeKind.Ptr or v.kind == TypeKind.PtrPtr
+                        if v.type_name.len <= 0
+                            return strview_empty()
+                        return v.type_name
+                    # A `& [N]S` borrow param binds as an array local; its type
+                    # name is the element struct.
+                    if v.kind == TypeKind.Unknown and v.lent != null and v.lent.param_pointee_type == TypeKind.Array and v.lent.param_type_name.len > 0
+                        return v.lent.param_type_name
+                    # A Vec / Span / String element (`points[0].x`, points: Vec<T>).
+                    if v.type_name.ptr != null and v.type_name.len > 0
+                        var bt: SemaTy
+                        sema_ty_set(@bt, v.kind, v.type_name, v.pointee, null)
+                        var et: SemaTy
+                        if sema_buffer_ty(sm, @bt, @et) != TypeKind.Unknown and et.kind == TypeKind.Struct and et.name.len > 0
+                            return et.name
+                    return strview_empty()
+                None => pass
+            match module_global(sm.module, b.ident)
+                Some(g) =>
+                    if g.var_type == TypeKind.Array and g.array_elem_type == TypeKind.Struct and g.array_elem_type_name.len > 0
+                        return g.array_elem_type_name
+                None => pass
             return strview_empty()
         _ => pass
     strview_empty()
@@ -1692,29 +1731,33 @@ pub fn sema_index_slot_pointee(sm: @&Sema, x: *Expr) -> TypeKind
         if nd_root != null and nd_root.kind == ExprKind.Member and nd_root.left != null
             var nr: SemaTy
             if sema_expr_ty(sm, nd_root.left, @nr) != TypeKind.Unknown
-                let nst: *StructDef = sema_recv_struct(sm, @nr)
-                if nst != null
-                    match find_field_index(nst, nd_root.ident)
-                        Some(nidx) =>
-                            let nf: *StructField = get_field_type(nst, nidx)
-                            if nf.array_shape != null and nd_depth + 1 == nf.array_shape.rank and nf.array_shape.leaf_type == TypeKind.Ptr
-                                return nf.array_shape.leaf_pointee
-                        None => pass
+                match sema_recv_struct(sm, @nr)
+                    Some(nst) =>
+                        match field_named(nst, nd_root.ident)
+                            Some(nf) =>
+                                if nf.array_shape != null and nd_depth + 1 == nf.array_shape.rank and nf.array_shape.leaf_type == TypeKind.Ptr
+                                    return nf.array_shape.leaf_pointee
+                            None => pass
+                    None => pass
     # An untyped `let a = [@p, ..]` (`[N]*T`): its element points at T.
     if x.left.kind == ExprKind.Ident
-        let av: *SemaVar = sema_find_local(sm, x.left.ident)
-        if av != null and av.kind == TypeKind.Unknown and av.let_kind == TypeKind.Array and av.let_elem == TypeKind.Ptr and av.pointee != TypeKind.Void
-            return av.pointee
-        # A `b:& [N]*T` borrow param binds as an `[N]*T` array local.  A
-        # `[N]**T` element's packed inner is not the element's pointee.
-        if av != null and av.kind == TypeKind.Unknown and av.lent != null and av.lent.param_pointee_type == TypeKind.Array
-            if av.lent.param_pointee_array_elem_type == TypeKind.Ptr and av.lent.param_pointee_array_elem_pointee != TypeKind.Void
-                return av.lent.param_pointee_array_elem_pointee
+        match sema_find_local(sm, x.left.ident)
+            Some(av) =>
+                if av.kind == TypeKind.Unknown and av.let_kind == TypeKind.Array and av.let_elem == TypeKind.Ptr and av.pointee != TypeKind.Void
+                    return av.pointee
+                # A `b:& [N]*T` borrow param binds as an `[N]*T` array local.  A
+                # `[N]**T` element's packed inner is not the element's pointee.
+                if av.kind == TypeKind.Unknown and av.lent != null and av.lent.param_pointee_type == TypeKind.Array
+                    if av.lent.param_pointee_array_elem_type == TypeKind.Ptr and av.lent.param_pointee_array_elem_pointee != TypeKind.Void
+                        return av.lent.param_pointee_array_elem_pointee
+            None => pass
     # A module const's `[N]*U` table: `T[i]` points at a U.
-    if x.left.kind == ExprKind.Ident and sema_find_local(sm, x.left.ident) == null and sx_find_global(sm, x.left.ident) == null
-        let ce: *ConstEntry = sx_find_const(sm, x.left.ident)
-        if ce != null and ce.const_type == TypeKind.Array and ce.array_elem_type == TypeKind.Ptr
-            return ce.array_elem_pointee
+    if x.left.kind == ExprKind.Ident and sema_find_local(sm, x.left.ident).is_none() and module_global(sm.module, x.left.ident).is_none()
+        match sx_find_const(sm, x.left.ident)
+            Some(ce) =>
+                if ce.const_type == TypeKind.Array and ce.array_elem_type == TypeKind.Ptr
+                    return ce.array_elem_pointee
+            None => pass
     var kind: TypeKind = TypeKind.Void
     var pointee: TypeKind = TypeKind.Void
     sema_index_slot(sm, x, @kind, @pointee)
@@ -1724,13 +1767,15 @@ pub fn sema_index_slot_pointee(sm: @&Sema, x: *Expr) -> TypeKind
         return pointee
     # A `[N]*T` field: `h.a[1]` points at a T, recorded (or named) on the field.
     if x.left.kind == ExprKind.Member
-        let f: *StructField = sx_member_field(sm, x.left)
-        if f != null and f.field_type == TypeKind.Array and f.array_elem_type == TypeKind.Ptr
-            if f.array_elem_pointee != TypeKind.Void
-                return f.array_elem_pointee
-            let pn: TypeKind = primitive_type_from_name(f.array_elem_type_name)
-            if pn != TypeKind.Void
-                return pn
+        match sx_member_field(sm, x.left)
+            Some(f) =>
+                if f.field_type == TypeKind.Array and f.array_elem_type == TypeKind.Ptr
+                    if f.array_elem_pointee != TypeKind.Void
+                        return f.array_elem_pointee
+                    let pn: TypeKind = primitive_type_from_name(f.array_elem_type_name)
+                    if pn != TypeKind.Void
+                        return pn
+            None => pass
     # Anything else (a row, a `[N]**T` element's packed inner) is not the
     # element's pointee: ptr_levels handles those shapes.
     TypeKind.Void
@@ -1819,9 +1864,9 @@ fn sx_global_index_slot_ty(g: *GlobalVarDef, kind: TypeKind) -> TypeKind
 # The slot of `x.f[i]`: an array field's float leaf, a `*T` field's float
 # pointee, a Vec / Span / String field's element; else i64.
 fn sx_member_index_slot_ty(sm: @&Sema, base: *Expr, kind: TypeKind) -> TypeKind
-    let f: *StructField = sx_member_field(sm, base)
-    if f == null
-        return TypeKind.I64
+    let f: *StructField = match sx_member_field(sm, base)
+        Some(found) => found
+        None => return TypeKind.I64
     match f.field_type
         TypeKind.Array =>
             if f.array_elem_type == TypeKind.F32 or f.array_elem_type == TypeKind.F64
@@ -1856,21 +1901,29 @@ fn sx_base_array_elem(sm: @&Sema, base: *Expr) -> TypeKind
         return TypeKind.Void
     match base.kind
         ExprKind.Ident =>
-            if sema_find_local(sm, base.ident) != null
+            if sema_find_local(sm, base.ident).is_some()
                 return TypeKind.Void
-            let g: *GlobalVarDef = sx_find_global(sm, base.ident)
-            if g == null or g.ptr_array == null or g.ptr_array.param_pointee_array_size <= 0
+            let g: *GlobalVarDef = match module_global(sm.module, base.ident)
+                Some(found) => found
+                None => return TypeKind.Void
+            if g.ptr_array == null or g.ptr_array.param_pointee_array_size <= 0
                 return TypeKind.Void
             return g.ptr_array.param_pointee_array_elem_type
         ExprKind.Member =>
-            let f: *StructField = sx_member_field(sm, base)
-            if f == null or f.ptr_array == null or f.ptr_array.param_pointee_array_size <= 0
+            let f: *StructField = match sx_member_field(sm, base)
+                Some(found) => found
+                None => return TypeKind.Void
+            if f.ptr_array == null or f.ptr_array.param_pointee_array_size <= 0
                 return TypeKind.Void
             return f.ptr_array.param_pointee_array_elem_type
         ExprKind.Call =>
-            return sx_fn_array_elem(sx_call_fn(sm, base))
+            match sx_call_fn(sm, base)
+                Some(fd) => return sx_fn_array_elem(fd)
+                None => return TypeKind.Void
         ExprKind.Method =>
-            return sx_fn_array_elem(sema_method_call_fn(sm, base))
+            match sema_method_call_fn(sm, base)
+                Some(fd) => return sx_fn_array_elem(fd)
+                None => return TypeKind.Void
         _ => pass
     TypeKind.Void
 
@@ -1914,17 +1967,21 @@ fn sx_index_slot_ty(sm: @&Sema, e: *Expr) -> TypeKind
     sema_index_slot(sm, e, @kind, @pointee)
     match base.kind
         ExprKind.Ident =>
-            let v: *SemaVar = sema_find_local(sm, base.ident)
-            if v != null
-                return sx_local_index_slot_ty(sm, v, kind)
-            let g: *GlobalVarDef = sx_find_global(sm, base.ident)
-            if g != null
-                return sx_global_index_slot_ty(g, kind)
-            let ce: *ConstEntry = sx_find_const(sm, base.ident)
-            if ce != null and ce.const_type == TypeKind.Array
-                if ce.array_elem_type == TypeKind.F32 or ce.array_elem_type == TypeKind.F64
-                    return ce.array_elem_type
-                return TypeKind.I64
+            match sema_find_local(sm, base.ident)
+                Some(v) =>
+                    return sx_local_index_slot_ty(sm, v, kind)
+                None => pass
+            match module_global(sm.module, base.ident)
+                Some(g) =>
+                    return sx_global_index_slot_ty(g, kind)
+                None => pass
+            match sx_find_const(sm, base.ident)
+                Some(ce) =>
+                    if ce.const_type == TypeKind.Array
+                        if ce.array_elem_type == TypeKind.F32 or ce.array_elem_type == TypeKind.F64
+                            return ce.array_elem_type
+                        return TypeKind.I64
+                None => pass
             return TypeKind.I64
         ExprKind.Member =>
             return sx_member_index_slot_ty(sm, base, kind)
@@ -1950,44 +2007,50 @@ fn sx_operand_float_ty(sm: @&Sema, x: *Expr) -> TypeKind
     if k == TypeKind.F32 or k == TypeKind.F64
         return k
     if x.kind == ExprKind.Ident
-        let v: *SemaVar = sema_find_local(sm, x.ident)
-        if v != null
-            # An untyped `let r = x.floor() + 0.5` is a float slot its
-            # initialiser fixed; sema_expr_ty leaves it unknown.
-            let sk: TypeKind = sx_var_slot_ty(v)
-            if sk == TypeKind.F32 or sk == TypeKind.F64
-                return sk
-            if v.type_name.len >= 3
-                if v.type_name.starts_with("f32")
-                    return TypeKind.F32
-                if v.type_name.starts_with("f64")
-                    return TypeKind.F64
+        match sema_find_local(sm, x.ident)
+            Some(v) =>
+                # An untyped `let r = x.floor() + 0.5` is a float slot its
+                # initialiser fixed; sema_expr_ty leaves it unknown.
+                let sk: TypeKind = sx_var_slot_ty(v)
+                if sk == TypeKind.F32 or sk == TypeKind.F64
+                    return sk
+                if v.type_name.len >= 3
+                    if v.type_name.starts_with("f32")
+                        return TypeKind.F32
+                    if v.type_name.starts_with("f64")
+                        return TypeKind.F64
+            None => pass
         return TypeKind.Void
     if x.kind == ExprKind.Method
         # A float primitive method (`.floor()`) keeps its receiver's width,
         # as get_expr_type's float_method_result_ty says.
         if x.left != null and x.args == null and is_float_method(x.ident)
             return sx_operand_float_ty(sm, x.left)
-        let fd: *FnDef = sema_method_call_fn(sm, x)
-        if fd != null and (fd.return_type == TypeKind.F32 or fd.return_type == TypeKind.F64)
-            return fd.return_type
+        match sema_method_call_fn(sm, x)
+            Some(fd) =>
+                if fd.return_type == TypeKind.F32 or fd.return_type == TypeKind.F64
+                    return fd.return_type
+            None => pass
     if x.kind == ExprKind.Unary and x.op == OpKind.Deref and x.operand != null
         # `*(p + 1) * 2.0`: the deref is its pointee's width.
         var b: *Expr = x.operand
         while b.kind == ExprKind.Binary and (b.op == OpKind.Add or b.op == OpKind.Sub)
             b = b.left
         if b.kind == ExprKind.Ident
-            let v: *SemaVar = sema_find_local(sm, b.ident)
-            if v != null
-                if v.pointee == TypeKind.F32 or v.pointee == TypeKind.F64
-                    return v.pointee
-                let pn: TypeKind = primitive_type_from_name(v.type_name)
-                if pn == TypeKind.F32 or pn == TypeKind.F64
-                    return pn
+            match sema_find_local(sm, b.ident)
+                Some(v) =>
+                    if v.pointee == TypeKind.F32 or v.pointee == TypeKind.F64
+                        return v.pointee
+                    let pn: TypeKind = primitive_type_from_name(v.type_name)
+                    if pn == TypeKind.F32 or pn == TypeKind.F64
+                        return pn
+                None => pass
         if b.kind == ExprKind.Member
-            let f: *StructField = sx_member_field(sm, b)
-            if f != null and (f.array_elem_type == TypeKind.F32 or f.array_elem_type == TypeKind.F64)
-                return f.array_elem_type
+            match sx_member_field(sm, b)
+                Some(f) =>
+                    if f.array_elem_type == TypeKind.F32 or f.array_elem_type == TypeKind.F64
+                        return f.array_elem_type
+                None => pass
         return TypeKind.Void
     return TypeKind.Void
 
@@ -2007,9 +2070,9 @@ fn sx_method_float_ty(sm: @&Sema, e: *Expr) -> TypeKind
     var payload: SemaTy
     if ty_is_float(sema_unwrap_ty(sm, @r, e, @payload))
         return payload.kind
-    let fd: *FnDef = sema_method_call_fn(sm, e)
-    if fd == null
-        return TypeKind.Void
+    let fd: *FnDef = match sema_method_call_fn(sm, e)
+        Some(f) => f
+        None => return TypeKind.Void
     if fd.return_type == TypeKind.F32 or fd.return_type == TypeKind.F64
         return fd.return_type
     TypeKind.Void
@@ -2020,39 +2083,40 @@ fn sx_pointee_ty(sm: @&Sema, p: *Expr) -> TypeKind
     if p == null
         return TypeKind.Void
     if p.kind == ExprKind.Ident
-        let v: *SemaVar = sema_find_local(sm, p.ident)
-        if v != null
-            if v.lent != null and v.kind == TypeKind.Unknown
-                return v.lent.param_pointee_type
-            return v.pointee
-        let g: *GlobalVarDef = sx_find_global(sm, p.ident)
-        if g != null
-            return g.pointee_type
+        match sema_find_local(sm, p.ident)
+            Some(v) =>
+                if v.lent != null and v.kind == TypeKind.Unknown
+                    return v.lent.param_pointee_type
+                return v.pointee
+            None => pass
+        match module_global(sm.module, p.ident)
+            Some(g) =>
+                return g.pointee_type
+            None => pass
         return TypeKind.Void
     if p.kind == ExprKind.Cast and p.type_kind == TypeKind.Ptr
         return ptr_slot_flat(p.cast_ptr_kind)
     if p.kind == ExprKind.Member
-        let f: *StructField = sx_member_field(sm, p)
-        if f != null
-            if f.field_type == TypeKind.Ptr or f.field_type == TypeKind.Ref or f.field_type == TypeKind.MutRef
-                if f.ptr_pointee != TypeKind.Void
-                    return f.ptr_pointee
-                return f.array_elem_type
-            return f.field_type
+        match sx_member_field(sm, p)
+            Some(f) =>
+                if f.field_type == TypeKind.Ptr or f.field_type == TypeKind.Ref or f.field_type == TypeKind.MutRef
+                    if f.ptr_pointee != TypeKind.Void
+                        return f.ptr_pointee
+                    return f.array_elem_type
+                return f.field_type
+            None => pass
         return TypeKind.Void
     if p.kind == ExprKind.Binary and (p.op == OpKind.Add or p.op == OpKind.Sub)
         return sx_pointee_ty(sm, p.left)
     match p.kind
         ExprKind.Call =>
-            let fd: *FnDef = sx_call_fn(sm, p)
-            if fd == null
-                return TypeKind.Void
-            return sx_ret_pointee(fd)
+            match sx_call_fn(sm, p)
+                Some(fd) => return sx_ret_pointee(fd)
+                None => return TypeKind.Void
         ExprKind.Method =>
-            let fd: *FnDef = sema_method_call_fn(sm, p)
-            if fd == null
-                return TypeKind.Void
-            return sx_ret_pointee(fd)
+            match sema_method_call_fn(sm, p)
+                Some(fd) => return sx_ret_pointee(fd)
+                None => return TypeKind.Void
         ExprKind.Index =>
             return sema_index_slot_pointee(sm, p)
         _ => pass
@@ -2064,15 +2128,18 @@ fn sx_operand_prim_slot(sm: @&Sema, x: *Expr) -> TypeKind
     if x == null
         return TypeKind.Void
     if x.kind == ExprKind.Ident
-        let v: *SemaVar = sema_find_local(sm, x.ident)
-        if v != null
-            let k: TypeKind = sx_var_slot_ty(v)
-            if primitive_name_len(k) > 0
-                return k
-            return TypeKind.Void
-        let g: *GlobalVarDef = sx_find_global(sm, x.ident)
-        if g != null and primitive_name_len(g.var_type) > 0
-            return g.var_type
+        match sema_find_local(sm, x.ident)
+            Some(v) =>
+                let k: TypeKind = sx_var_slot_ty(v)
+                if primitive_name_len(k) > 0
+                    return k
+                return TypeKind.Void
+            None => pass
+        match module_global(sm.module, x.ident)
+            Some(g) =>
+                if primitive_name_len(g.var_type) > 0
+                    return g.var_type
+            None => pass
         return TypeKind.Void
     var t: SemaTy
     let k: TypeKind = sema_expr_ty(sm, x, @t)
@@ -2093,19 +2160,24 @@ fn sx_addr_of_array_elem_type(sm: @&Sema, x: *Expr) -> TypeKind
     if x.right != null and x.right.kind == ExprKind.Range
         return TypeKind.Void
     if x.left.kind == ExprKind.Ident
-        let v: *SemaVar = sema_find_local(sm, x.left.ident)
-        if v != null
-            if v.kind == TypeKind.Array
-                return v.index_elem
-            return TypeKind.Void
-        let g: *GlobalVarDef = sx_find_global(sm, x.left.ident)
-        if g != null and g.var_type == TypeKind.Array
-            return g.array_elem_type
+        match sema_find_local(sm, x.left.ident)
+            Some(v) =>
+                if v.kind == TypeKind.Array
+                    return v.index_elem
+                return TypeKind.Void
+            None => pass
+        match module_global(sm.module, x.left.ident)
+            Some(g) =>
+                if g.var_type == TypeKind.Array
+                    return g.array_elem_type
+            None => pass
         return TypeKind.Void
     if x.left.kind == ExprKind.Member
-        let f: *StructField = sx_member_field(sm, x.left)
-        if f != null and f.field_type == TypeKind.Array
-            return f.array_elem_type
+        match sx_member_field(sm, x.left)
+            Some(f) =>
+                if f.field_type == TypeKind.Array
+                    return f.array_elem_type
+            None => pass
     TypeKind.Void
 
 # The scalar pointee a pointer expression states inline -- `<e> as *T`,
@@ -2144,21 +2216,23 @@ fn sx_inline_prim_pointee(sm: @&Sema, p: *Expr) -> TypeKind
         return TypeKind.Void
     match p.kind
         ExprKind.Call =>
-            let fd: *FnDef = sx_call_fn(sm, p)
-            if fd != null and (fd.return_type == TypeKind.Ptr or fd.return_type == TypeKind.Ref or fd.return_type == TypeKind.MutRef)
-                if fd.ret_ref != null and primitive_name_len(fd.ret_ref.param_pointee_type) > 0
-                    return fd.ret_ref.param_pointee_type
-                return primitive_type_from_name(fd.return_type_name)
-            return TypeKind.Void
+            match sx_call_fn(sm, p)
+                Some(fd) => return sx_ret_prim_pointee(fd)
+                None => return TypeKind.Void
         ExprKind.Method =>
-            let fd: *FnDef = sema_method_call_fn(sm, p)
-            if fd != null and (fd.return_type == TypeKind.Ptr or fd.return_type == TypeKind.Ref or fd.return_type == TypeKind.MutRef)
-                if fd.ret_ref != null and primitive_name_len(fd.ret_ref.param_pointee_type) > 0
-                    return fd.ret_ref.param_pointee_type
-                return primitive_type_from_name(fd.return_type_name)
-            return TypeKind.Void
+            match sema_method_call_fn(sm, p)
+                Some(fd) => return sx_ret_prim_pointee(fd)
+                None => return TypeKind.Void
         _ => pass
     TypeKind.Void
+
+# The scalar a `*T` / `@T` return of `fd` points at, TypeKind.Void otherwise.
+fn sx_ret_prim_pointee(fd: *FnDef) -> TypeKind
+    if fd.return_type != TypeKind.Ptr and fd.return_type != TypeKind.Ref and fd.return_type != TypeKind.MutRef
+        return TypeKind.Void
+    if fd.ret_ref != null and primitive_name_len(fd.ret_ref.param_pointee_type) > 0
+        return fd.ret_ref.param_pointee_type
+    primitive_type_from_name(fd.return_type_name)
 
 # The pointee of a memory builtin's pointer argument: a stated `<e> as *T` /
 # `@x`, else what `*arg` would load.
@@ -2179,63 +2253,71 @@ fn sx_mem_pointee(sm: @&Sema, arg: *Expr) -> TypeKind
 
 # The signature of the fn value a nameless call names (`fs[i](..)`,
 # `(p as EfiFn)(..)`, `(t.f)(..)`), as emitter_core's value_fn_sig resolves
-# it from the local's / field's element signature.
-pub fn sx_value_fn_sig(sm: @&Sema, c: *Expr) -> *FnDef
+# it from the local's / field's element signature.  None when it names none.
+pub fn sx_value_fn_sig(sm: @&Sema, c: *Expr) -> Option<*FnDef>
     if c == null
-        return null
+        return None
     if c.kind == ExprKind.Index and c.left != null and c.left.kind == ExprKind.Ident
-        let v: *SemaVar = sema_find_local(sm, c.left.ident)
-        if v != null and v.elem_fn_sig != null
-            return v.elem_fn_sig
+        match sema_find_local(sm, c.left.ident)
+            Some(v) =>
+                if v.elem_fn_sig != null
+                    return Some(v.elem_fn_sig)
+            None => pass
         return sx_vec_elem_fn_sig(sm, c.left)
     if c.kind == ExprKind.Index and c.left != null and c.left.kind == ExprKind.Member and c.right != null and c.right.kind != ExprKind.Range
-        let af: *StructField = sx_member_field(sm, c.left)
-        if af != null and af.field_type == TypeKind.Array
-            return af.elem_fn_sig
+        match sx_member_field(sm, c.left)
+            Some(af) =>
+                if af.field_type == TypeKind.Array
+                    return nonnull(af.elem_fn_sig)
+            None => pass
         return sx_vec_elem_fn_sig(sm, c.left)
     match c.kind
         ExprKind.Cast =>
-            return c.fn_sig
+            return nonnull(c.fn_sig)
         ExprKind.Member =>
-            let f: *StructField = sx_member_field(sm, c)
-            if f != null and f.field_type == TypeKind.Ptr
-                return f.fn_sig
-            return null
+            match sx_member_field(sm, c)
+                Some(f) =>
+                    if f.field_type == TypeKind.Ptr
+                        return nonnull(f.fn_sig)
+                None => pass
+            return None
         _ => pass
     if c.kind == ExprKind.Call
-        let fd: *FnDef = sx_call_fn(sm, c)
-        if fd != null and fd.return_type == TypeKind.Ptr
-            return fd.ret_fn_sig
-    null
+        match sx_call_fn(sm, c)
+            Some(fd) =>
+                if fd.return_type == TypeKind.Ptr
+                    return nonnull(fd.ret_fn_sig)
+            None => pass
+    None
 
 # The signature of an element of `vec`, a `Vec<fn(..) -> T>`, as the emitter's
-# vec_elem_fn_sig reads it from the Vec's mangled name; null for any other
+# vec_elem_fn_sig reads it from the Vec's mangled name; None for any other
 # type, or when Sema has no MonoCtx to name a fn-type instance.
-fn sx_vec_elem_fn_sig(sm: @&Sema, vec: *Expr) -> *FnDef
+fn sx_vec_elem_fn_sig(sm: @&Sema, vec: *Expr) -> Option<*FnDef>
     if sm.mono == null
-        return null
+        return None
     var name: StrView = strview_empty()
     if vec.kind == ExprKind.Member
-        let f: *StructField = sx_member_field(sm, vec)
-        if f != null
-            name = f.field_type_name
+        match sx_member_field(sm, vec)
+            Some(f) =>
+                name = f.field_type_name
+            None => pass
     else
         var t: SemaTy
         if sema_expr_ty(sm, vec, @t) == TypeKind.Struct
             name = t.name
     if name.len <= 4 or not name.starts_with("Vec$")
-        return null
-    fn_type_sig(sm.mono, name.skip(4)).unwrap_or(null)
+        return None
+    fn_type_sig(sm.mono, name.skip(4))
 
 # The slot `f(...)`: a memory builtin's pointee (VOID for its stores), a user
 # enum variant ctor's struct, else the resolved fn's return type (VOID for a
 # void fn), else i64.
 fn sx_call_slot_ty(sm: @&Sema, e: *Expr) -> TypeKind
     if e.func_name.len == 0
-        let fd: *FnDef = sx_value_fn_sig(sm, e.left)
-        if fd != null
-            return fd.return_type
-        return TypeKind.I64
+        match sx_value_fn_sig(sm, e.left)
+            Some(fd) => return fd.return_type
+            None => return TypeKind.I64
     match mem_builtin_of(e.func_name)
         Some(mem) =>
             if mem.is_void()
@@ -2250,14 +2332,15 @@ fn sx_call_slot_ty(sm: @&Sema, e: *Expr) -> TypeKind
     # A print builtin's slot is errno_check's, as synth_slot_ty's
     # find_call_fn has it; none in scope is the default.
     if interp_split_literal(e).is_some()
-        let check: *FnDef = sema_find_fn(sm, print_result_fn())
-        if check != null and is_print_value_call(e)
-            return check.return_type
+        match sema_find_fn(sm, print_result_fn())
+            Some(check) =>
+                if is_print_value_call(e)
+                    return check.return_type
+            None => pass
         return TypeKind.I64
-    let fd: *FnDef = sx_call_fn(sm, e)
-    if fd != null
-        return fd.return_type
-    TypeKind.I64
+    match sx_call_fn(sm, e)
+        Some(fd) => fd.return_type
+        None => TypeKind.I64
 
 # the five array views the emitter kept on LocalVar, ported onto
 # Sema's typed scope so the slot typer reads one place: array_elem_record,
@@ -2291,19 +2374,23 @@ fn sx_nd_index_shape(sm: @&Sema, e: *Expr) -> Option<NdIndex>
     var sh: *ArrayShape = null
     match base.kind
         ExprKind.Ident =>
-            let v: *SemaVar = sema_find_local(sm, base.ident)
-            if v != null
-                # A `[N][M]..T` local's own shape, or a plane pointer's.
-                if v.kind == TypeKind.Array or sema_is_ptr_kind(v.kind)
-                    sh = v.shape
-            else
-                let g: *GlobalVarDef = sx_find_global(sm, base.ident)
-                if g != null and g.var_type == TypeKind.Array
-                    sh = g.array_shape
+            match sema_find_local(sm, base.ident)
+                Some(v) =>
+                    # A `[N][M]..T` local's own shape, or a plane pointer's.
+                    if v.kind == TypeKind.Array or sema_is_ptr_kind(v.kind)
+                        sh = v.shape
+                None =>
+                    match module_global(sm.module, base.ident)
+                        Some(g) =>
+                            if g.var_type == TypeKind.Array
+                                sh = g.array_shape
+                        None => pass
         ExprKind.Member =>
-            let f: *StructField = sx_member_field(sm, base)
-            if f != null and f.field_type == TypeKind.Array
-                sh = f.array_shape
+            match sx_member_field(sm, base)
+                Some(f) =>
+                    if f.field_type == TypeKind.Array
+                        sh = f.array_shape
+                None => pass
         _ => pass
     if sh == null or depth > sh.rank
         return None
@@ -2324,12 +2411,14 @@ fn sx_array_elem_record(sm: @&Sema, b: *Expr, out_elem: *TypeKind, out_pointee: 
     # The record of the array behind a `*[N]T` / `& [N]T` view: its element.
     # A plane pointer (`*[N][M]..T`, whose shape is recorded) has no view.
     if b.left.kind == ExprKind.Ident
-        let pv: *SemaVar = sema_find_local(sm, b.left.ident)
-        if pv != null and (pv.kind == TypeKind.Ptr or pv.kind == TypeKind.Ref or pv.kind == TypeKind.MutRef) and pv.pointee == TypeKind.Array and pv.shape == null
-            *out_elem = pv.index_elem
-            *out_pointee = (pv.elem_pointee as i32)
-            *out = pv.type_name
-            return
+        match sema_find_local(sm, b.left.ident)
+            Some(pv) =>
+                if (pv.kind == TypeKind.Ptr or pv.kind == TypeKind.Ref or pv.kind == TypeKind.MutRef) and pv.pointee == TypeKind.Array and pv.shape == null
+                    *out_elem = pv.index_elem
+                    *out_pointee = (pv.elem_pointee as i32)
+                    *out = pv.type_name
+                    return
+            None => pass
     match sx_nd_index_shape(sm, b)
         Some(nd) =>
             if nd.depth == nd.shape.rank
@@ -2339,37 +2428,41 @@ fn sx_array_elem_record(sm: @&Sema, b: *Expr, out_elem: *TypeKind, out_pointee: 
         None =>
             match b.left.kind
                 ExprKind.Member =>
-                    let f: *StructField = sx_member_field(sm, b.left)
-                    if f != null and f.field_type == TypeKind.Array
-                        *out_elem = f.array_elem_type
-                        *out_pointee = (f.array_elem_pointee as i32)
-                        *out = f.array_elem_type_name
+                    match sx_member_field(sm, b.left)
+                        Some(f) =>
+                            if f.field_type == TypeKind.Array
+                                *out_elem = f.array_elem_type
+                                *out_pointee = (f.array_elem_pointee as i32)
+                                *out = f.array_elem_type_name
+                        None => pass
                 ExprKind.Ident =>
-                    let v: *SemaVar = sema_find_local(sm, b.left.ident)
-                    if v != null
-                        # A `b:& [N]T` borrow param binds as an unknown local; its array
-                        # is the param's.
-                        if v.kind == TypeKind.Unknown and v.lent != null and v.lent.param_pointee_type == TypeKind.Array
-                            *out_elem = v.lent.param_pointee_array_elem_type
-                            *out_pointee = (v.lent.param_pointee_array_elem_pointee as i32)
-                            *out = v.lent.param_type_name
-                        else if v.kind == TypeKind.Array
-                            *out_elem = v.index_elem
-                            *out_pointee = (v.elem_pointee as i32)
-                            *out = v.type_name
-                    else
-                        let g: *GlobalVarDef = sx_find_global(sm, b.left.ident)
-                        if g != null and g.var_type == TypeKind.Array
-                            *out_elem = g.array_elem_type
-                            *out_pointee = (g.array_elem_pointee as i32)
-                            *out = g.array_elem_type_name
-                        else
-                            # An element of a `const T: [N]*U` table.
-                            let ce: *ConstEntry = sx_find_const(sm, b.left.ident)
-                            if ce != null and ce.const_type == TypeKind.Array
-                                *out_elem = ce.array_elem_type
-                                *out_pointee = (ce.array_elem_pointee as i32)
-                                *out = ce.array_elem_type_name
+                    match sema_find_local(sm, b.left.ident)
+                        Some(v) =>
+                            # A `b:& [N]T` borrow param binds as an unknown local; its array
+                            # is the param's.
+                            if v.kind == TypeKind.Unknown and v.lent != null and v.lent.param_pointee_type == TypeKind.Array
+                                *out_elem = v.lent.param_pointee_array_elem_type
+                                *out_pointee = (v.lent.param_pointee_array_elem_pointee as i32)
+                                *out = v.lent.param_type_name
+                            else if v.kind == TypeKind.Array
+                                *out_elem = v.index_elem
+                                *out_pointee = (v.elem_pointee as i32)
+                                *out = v.type_name
+                        None =>
+                            match sx_array_global(sm, b.left.ident)
+                                Some(g) =>
+                                    *out_elem = g.array_elem_type
+                                    *out_pointee = (g.array_elem_pointee as i32)
+                                    *out = g.array_elem_type_name
+                                None =>
+                                    # An element of a `const T: [N]*U` table.
+                                    match sx_find_const(sm, b.left.ident)
+                                        Some(ce) =>
+                                            if ce.const_type == TypeKind.Array
+                                                *out_elem = ce.array_elem_type
+                                                *out_pointee = (ce.array_elem_pointee as i32)
+                                                *out = ce.array_elem_type_name
+                                        None => pass
                 _ => pass
 
 # U when `x` is an element of a `[N]*U` array (local, param, global, field or
@@ -2476,26 +2569,30 @@ pub fn sx_ptr_levels_into(sm: @&Sema, x: *Expr) -> Option<SemaPtrLevels>
     var name: StrView = strview_empty()
     match x.kind
         ExprKind.Ident =>
-            let v: *SemaVar = sema_find_local(sm, x.ident)
-            if v != null
-                if v.kind == TypeKind.PtrPtr
-                    slot = v.inner
-                # `let r = @q` with `q: *T` is a `**T` held as a PTR local; its
-                # inner-pointee slot says so.
-                else if (v.kind == TypeKind.Ptr or v.kind == TypeKind.Ref or v.kind == TypeKind.MutRef) and v.inner != (TypeKind.Void as i32) and ptr_ptr_slot_levels(v.inner) >= 2
-                    slot = v.inner
-                else
-                    return None
-                name = v.type_name
-            else
-                let g: *GlobalVarDef = sx_find_global(sm, x.ident)
-                if g == null or g.var_type != TypeKind.PtrPtr
-                    return None
-                slot = g.inner_pointee_type
-                name = g.pointee_type_name
+            match sema_find_local(sm, x.ident)
+                Some(v) =>
+                    if v.kind == TypeKind.PtrPtr
+                        slot = v.inner
+                    # `let r = @q` with `q: *T` is a `**T` held as a PTR local; its
+                    # inner-pointee slot says so.
+                    else if (v.kind == TypeKind.Ptr or v.kind == TypeKind.Ref or v.kind == TypeKind.MutRef) and v.inner != (TypeKind.Void as i32) and ptr_ptr_slot_levels(v.inner) >= 2
+                        slot = v.inner
+                    else
+                        return None
+                    name = v.type_name
+                None =>
+                    let g: *GlobalVarDef = match module_global(sm.module, x.ident)
+                        Some(found) => found
+                        None => return None
+                    if g.var_type != TypeKind.PtrPtr
+                        return None
+                    slot = g.inner_pointee_type
+                    name = g.pointee_type_name
         ExprKind.Member =>
-            let f: *StructField = sx_member_field(sm, x)
-            if f == null or f.field_type != TypeKind.PtrPtr
+            let f: *StructField = match sx_member_field(sm, x)
+                Some(found) => found
+                None => return None
+            if f.field_type != TypeKind.PtrPtr
                 return None
             slot = f.inner_pointee_type
             name = f.field_type_name
@@ -2516,15 +2613,15 @@ pub fn sx_ptr_levels_into(sm: @&Sema, x: *Expr) -> Option<SemaPtrLevels>
         ExprKind.Call =>
             # `f -> **S`. The FnDef names S with a `ptr_` per
             # level past two (monomorph's spelling); only a struct answers.
-            let fd: *FnDef = sx_call_fn(sm, x)
-            if fd == null or fd.return_type != TypeKind.PtrPtr or fd.return_type_name.ptr == null
+            let fd: *FnDef = sx_call_fn(sm, x)?
+            if fd.return_type != TypeKind.PtrPtr or fd.return_type_name.ptr == null
                 return None
             name = fd.return_type_name
             var extra: i32 = 0
             while name.len > 4 and name.starts_with("ptr_")
                 name = name.skip(4)
                 extra = extra + 1
-            if sema_find_struct(sm, name) == null
+            if sema_find_struct(sm, name).is_none()
                 return None
             slot = ptr_slot_deepen((TypeKind.Struct as i32), extra)
         _ =>
@@ -2560,9 +2657,9 @@ fn sx_deref_index_elem(sm: @&Sema, e: *Expr) -> TypeKind
 # The pointee of a member chain `x.f`, as get_member_pointee_type: a
 # primitive recording, else u8 for a `*T` field, else i64.
 fn sx_member_pointee(sm: @&Sema, e: *Expr) -> TypeKind
-    let f: *StructField = sx_member_field(sm, e)
-    if f == null
-        return TypeKind.I64
+    let f: *StructField = match sx_member_field(sm, e)
+        Some(found) => found
+        None => return TypeKind.I64
     if f.field_type != TypeKind.Ptr and f.field_type != TypeKind.Ref and f.field_type != TypeKind.MutRef
         return TypeKind.I64
     let pe: TypeKind = f.array_elem_type
@@ -2587,9 +2684,9 @@ fn sx_ptr_ptr_index_scalar(sm: @&Sema, x: *Expr) -> TypeKind
 # The local `name`'s recorded pointee, as find_local_pointee_type: i64 for
 # a miss, and i64 for a scalar `:&` borrow (bound as a plain T local).
 fn sx_local_pointee(sm: @&Sema, name_sv: StrView) -> TypeKind
-    let v: *SemaVar = sema_find_local(sm, name_sv)
-    if v == null
-        return TypeKind.I64
+    let v: *SemaVar = match sema_find_local(sm, name_sv)
+        Some(found) => found
+        None => return TypeKind.I64
     if v.kind == TypeKind.Unknown and v.lent != null
         return TypeKind.I64
     if v.pointee != TypeKind.Void
@@ -2668,9 +2765,10 @@ pub fn sema_slot_ty(sm: @&Sema, e: *Expr) -> TypeKind
                         let lpt: TypeKind = sx_local_pointee(sm, p.ident)
                         if lpt != TypeKind.I64
                             return lpt
-                        let g: *GlobalVarDef = sx_find_global(sm, p.ident)
-                        if g != null
-                            return g.pointee_type
+                        match module_global(sm.module, p.ident)
+                            Some(g) =>
+                                return g.pointee_type
+                            None => pass
                         return lpt
                     if p.kind == ExprKind.Binary
                         let base: *Expr = find_base_expr(p)
@@ -2679,9 +2777,10 @@ pub fn sema_slot_ty(sm: @&Sema, e: *Expr) -> TypeKind
                                 let lpt: TypeKind = sx_local_pointee(sm, base.ident)
                                 if lpt != TypeKind.I64
                                     return lpt
-                                let g: *GlobalVarDef = sx_find_global(sm, base.ident)
-                                if g != null
-                                    return g.pointee_type
+                                match module_global(sm.module, base.ident)
+                                    Some(g) =>
+                                        return g.pointee_type
+                                    None => pass
                                 return lpt
                             ExprKind.Member =>
                                 return sx_member_pointee(sm, base)
@@ -2771,42 +2870,43 @@ pub fn sema_iter_pointee(sm: @&Sema, it: *Expr) -> TypeKind
         return TypeKind.Void
     match it.kind
         ExprKind.Ident =>
-            let v: *SemaVar = sema_find_local(sm, it.ident)
-            if v != null
-                if v.kind == TypeKind.Array and v.elem_pointee != TypeKind.Void
-                    return v.elem_pointee
-                # A `b:& [N]*T` borrow param binds as an `[N]*T` array local.
-                if v.kind == TypeKind.Unknown and v.lent != null and v.lent.param_pointee_type == TypeKind.Array and v.lent.param_pointee_array_elem_pointee != TypeKind.Void
-                    return v.lent.param_pointee_array_elem_pointee
-                # A Vec / Span of `*U`: its data field's element pointer points at U.
-                if v.type_name.ptr != null and v.type_name.len > 0 and name_is_indexable(v.type_name)
-                    let st: *StructDef = sema_find_struct(sm, v.type_name)
-                    if st != null
-                        match find_buffer_field(st)
-                            Some(idx) =>
-                                let f: *StructField = get_field_type(st, idx)
-                                if ptr_field_elem_kind(f) == TypeKind.Ptr
-                                    if f.inner_pointee_type != (TypeKind.Void as i32)
-                                        return ptr_ptr_slot_inner(f.inner_pointee_type)
-                                    if f.array_elem_pointee != TypeKind.Void
-                                        return f.array_elem_pointee
-                                if f.field_type == TypeKind.PtrPtr and f.inner_pointee_type != (TypeKind.Void as i32)
-                                    return ptr_ptr_slot_inner(f.inner_pointee_type)
-                                if f.array_elem_type == TypeKind.Ptr and f.array_elem_pointee != TypeKind.Void
-                                    return f.array_elem_pointee
-                                # A monomorphised `Vec<*T>`'s data field records only
-                                # PTR_PTR, but the Vec name spells the element:
-                                # `Vec$ptr_i32` / `Vec$ptr_u8`.
-                                if f.field_type == TypeKind.PtrPtr and f.inner_pointee_type == (TypeKind.Void as i32) and f.field_type_name.len == 0
-                                    var d: i32 = 0
-                                    while d < (v.type_name.len as i32) and *(v.type_name.ptr + d) != '$'
-                                        d = d + 1
-                                    if d + 5 <= (v.type_name.len as i32) and v.type_name.skip((d + 1) as i64).starts_with("ptr_")
-                                        let pk: TypeKind = primitive_type_from_name(v.type_name.skip((d + 5) as i64))
-                                        if pk != TypeKind.Void
-                                            return pk
+            match sema_find_local(sm, it.ident)
+                Some(v) =>
+                    if v.kind == TypeKind.Array and v.elem_pointee != TypeKind.Void
+                        return v.elem_pointee
+                    # A `b:& [N]*T` borrow param binds as an `[N]*T` array local.
+                    if v.kind == TypeKind.Unknown and v.lent != null and v.lent.param_pointee_type == TypeKind.Array and v.lent.param_pointee_array_elem_pointee != TypeKind.Void
+                        return v.lent.param_pointee_array_elem_pointee
+                    # A Vec / Span of `*U`: its data field's element pointer points at U.
+                    if v.type_name.ptr != null and v.type_name.len > 0 and name_is_indexable(v.type_name)
+                        match sema_find_struct(sm, v.type_name)
+                            Some(st) =>
+                                match find_buffer_field(st)
+                                    Some(f) =>
+                                        if ptr_field_elem_kind(f) == TypeKind.Ptr
+                                            if f.inner_pointee_type != (TypeKind.Void as i32)
+                                                return ptr_ptr_slot_inner(f.inner_pointee_type)
+                                            if f.array_elem_pointee != TypeKind.Void
+                                                return f.array_elem_pointee
+                                        if f.field_type == TypeKind.PtrPtr and f.inner_pointee_type != (TypeKind.Void as i32)
+                                            return ptr_ptr_slot_inner(f.inner_pointee_type)
+                                        if f.array_elem_type == TypeKind.Ptr and f.array_elem_pointee != TypeKind.Void
+                                            return f.array_elem_pointee
+                                        # A monomorphised `Vec<*T>`'s data field records only
+                                        # PTR_PTR, but the Vec name spells the element:
+                                        # `Vec$ptr_i32` / `Vec$ptr_u8`.
+                                        if f.field_type == TypeKind.PtrPtr and f.inner_pointee_type == (TypeKind.Void as i32) and f.field_type_name.len == 0
+                                            var d: i32 = 0
+                                            while d < (v.type_name.len as i32) and *(v.type_name.ptr + d) != '$'
+                                                d = d + 1
+                                            if d + 5 <= (v.type_name.len as i32) and v.type_name.skip((d + 1) as i64).starts_with("ptr_")
+                                                let pk: TypeKind = primitive_type_from_name(v.type_name.skip((d + 5) as i64))
+                                                if pk != TypeKind.Void
+                                                    return pk
+                                    None => pass
                             None => pass
-                return TypeKind.Void
+                    return TypeKind.Void
+                None => pass
             var g: *GlobalVarDef = sm.module.globals
             while g != null
                 if g.name.eq(it.ident)
@@ -2828,13 +2928,12 @@ pub fn sema_iter_pointee(sm: @&Sema, it: *Expr) -> TypeKind
             var r: SemaTy
             if sema_expr_ty(sm, it.left, @r) == TypeKind.Unknown
                 return TypeKind.Void
-            let st: *StructDef = sema_recv_struct(sm, @r)
-            if st == null
-                return TypeKind.Void
-            let idx: i32 = match find_field_index(st, it.ident)
-                Some(i) => i
+            let st: *StructDef = match sema_recv_struct(sm, @r)
+                Some(found) => found
                 None => return TypeKind.Void
-            let f: *StructField = get_field_type(st, idx)
+            let f: *StructField = match field_named(st, it.ident)
+                Some(found) => found
+                None => return TypeKind.Void
             if f.field_type == TypeKind.Array and f.array_elem_pointee != TypeKind.Void
                 return f.array_elem_pointee
             return TypeKind.Void
@@ -2854,15 +2953,16 @@ pub fn sema_iter_elem_slot(sm: @&Sema, it: *Expr) -> TypeKind
                 first = it.left
             return expr_sema_ty(first)
         ExprKind.Ident =>
-            let v: *SemaVar = sema_find_local(sm, it.ident)
-            if v != null
-                if v.kind == TypeKind.Array and v.index_elem != TypeKind.Void
-                    return v.index_elem
-                if v.kind == TypeKind.Unknown and v.let_kind == TypeKind.Array and v.let_elem != TypeKind.Void
-                    return v.let_elem
-                if v.kind == TypeKind.Unknown and v.lent != null and v.lent.param_pointee_type == TypeKind.Array
-                    return v.lent.param_pointee_array_elem_type
-                return TypeKind.Unknown
+            match sema_find_local(sm, it.ident)
+                Some(v) =>
+                    if v.kind == TypeKind.Array and v.index_elem != TypeKind.Void
+                        return v.index_elem
+                    if v.kind == TypeKind.Unknown and v.let_kind == TypeKind.Array and v.let_elem != TypeKind.Void
+                        return v.let_elem
+                    if v.kind == TypeKind.Unknown and v.lent != null and v.lent.param_pointee_type == TypeKind.Array
+                        return v.lent.param_pointee_array_elem_type
+                    return TypeKind.Unknown
+                None => pass
             var g: *GlobalVarDef = sm.module.globals
             while g != null
                 if g.name.eq(it.ident)
@@ -2882,14 +2982,14 @@ pub fn sema_iter_elem_slot(sm: @&Sema, it: *Expr) -> TypeKind
     if it.kind == ExprKind.Member and it.left != null
         var r: SemaTy
         if sema_expr_ty(sm, it.left, @r) != TypeKind.Unknown
-            let st: *StructDef = sema_recv_struct(sm, @r)
-            if st != null
-                match find_field_index(st, it.ident)
-                    Some(idx) =>
-                        let f: *StructField = get_field_type(st, idx)
-                        if f.field_type == TypeKind.Array
-                            return f.array_elem_type
-                    None => pass
+            match sema_recv_struct(sm, @r)
+                Some(st) =>
+                    match field_named(st, it.ident)
+                        Some(f) =>
+                            if f.field_type == TypeKind.Array
+                                return f.array_elem_type
+                        None => pass
+                None => pass
         return TypeKind.Unknown
     var t: SemaTy
     let k: TypeKind = sema_elem_ty(sm, it, @t)

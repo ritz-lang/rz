@@ -26,10 +26,10 @@ import compile_arena
 
 # Resolve the type of the field named by an ExprKind.Member chain rooted at a
 # tracked local: `r.raw` → "Vec$u8", `o.q.a` → "A".  Emits nothing.  Returns
-# the *StructField, or null when any link is unknown.
-fn resolve_member_field(mono: @&MonoCtx, m: *Module, e: *Expr) -> *StructField
+# the *StructField, or None when any link is unknown.
+fn resolve_member_field(mono: @&MonoCtx, m: *Module, e: *Expr) -> Option<*StructField>
     if e == null or e.kind != ExprKind.Member or e.left == null
-        return null
+        return None
     var sname: StrView = strview_empty()
     # `(*p).f` is `p.f` (R9 rule 2): the field of what `p`
     # points at, one level.  Unstripped, `(*d).data[0..2]` had no field, so
@@ -45,11 +45,13 @@ fn resolve_member_field(mono: @&MonoCtx, m: *Module, e: *Expr) -> *StructField
                     # a global, `g_conns.ids` with `var g_conns:
                     # *Conns`.  Untyped, `g_conns.ids.get(0)` wanted `get` at
                     # every Vec instance, move-only ones too.
-                    let g: *GlobalVarDef = si_global(m, left.ident)
-                    if g != null and g.type_name.ptr != null
-                        sname = g.type_name
-                    else if g != null and g.pointee_type_name.ptr != null
-                        sname = g.pointee_type_name
+                    match module_global(m, left.ident)
+                        Some(g) =>
+                            if g.type_name.ptr != null
+                                sname = g.type_name
+                            else if g.pointee_type_name.ptr != null
+                                sname = g.pointee_type_name
+                        None => pass
         # a field of a call's or a method's result,
         # `h.item(0).next` with `item` returning `@T` at Holder$Node, or of
         # what a `?` on one unwraps, `s.at(0)?.inner`.
@@ -66,62 +68,54 @@ fn resolve_member_field(mono: @&MonoCtx, m: *Module, e: *Expr) -> *StructField
             if esv.ptr != null and esv.len > 0
                 sname = esv
         ExprKind.Member =>
-            let parent: *StructField = resolve_member_field(mono, m, left)
-            if parent != null
-                # Through a held `@T` / `@&T` as through a `*T`.
-                if parent.field_type == TypeKind.Struct or parent.field_type == TypeKind.Ptr or field_is_ref(parent)
-                    sname = parent.field_type_name
+            match resolve_member_field(mono, m, left)
+                Some(parent) =>
+                    # Through a held `@T` / `@&T` as through a `*T`.
+                    if parent.field_type == TypeKind.Struct or parent.field_type == TypeKind.Ptr or field_is_ref(parent)
+                        sname = parent.field_type_name
+                None => pass
         _ => pass
     if sname.ptr == null or sname.len <= 0
-        return null
-    let st: *StructDef = find_concrete_struct(m, sname)
-    if st == null
-        return template_member_field(mono, m, sname, e)
-    var f: *StructField = st.fields
-    while f != null
-        if f.name.eq(e.ident)
-            return f
-        f = f.next
-    return null
+        return None
+    let st: *StructDef = match find_concrete_struct(m, sname)
+        Some(found) => found
+        None => return template_member_field(mono, m, sname, e)
+    field_named(st, e.ident)
 
 # field `e` of `B$i32` before it's specialised (instantiations are
 # collected first): the one-parameter template's field, with a `Vec$T` type
 # rewritten to `Vec$i32`, so `b.v.push(3)` instantiates `vec_push$i32`, and a
-# bare `T` field typed as a struct argument.  null for anything else.
-fn template_member_field(mono: @&MonoCtx, m: *Module, sname: StrView, e: *Expr) -> *StructField
-    let dollar: i32 = match find_dollar_sign(sname)
-        Some(at) => at
-        None => return null
+# bare `T` field typed as a struct argument.  None for anything else.
+fn template_member_field(mono: @&MonoCtx, m: *Module, sname: StrView, e: *Expr) -> Option<*StructField>
+    let dollar: i32 = find_dollar_sign(sname)?
     if dollar == 0
-        return null
-    let tmpl: *StructDef = find_generic_struct(m, sname.take(dollar))
-    if tmpl == null or count_type_params(tmpl.type_params) != 1
-        return null
-    var f: *StructField = tmpl.fields
-    while f != null
-        if f.name.eq(e.ident)
-            break
-        f = f.next
-    if f == null or f.field_type != TypeKind.Struct or f.field_type_name.ptr == null
-        return null
+        return None
+    let tmpl: *StructDef = match find_generic_struct(m, sname.take(dollar))
+        Some(found) => found
+        None => return None
+    if count_type_params(tmpl.type_params) != 1
+        return None
+    let f: *StructField = field_named(tmpl, e.ident)?
+    if f.field_type != TypeKind.Struct or f.field_type_name.ptr == null
+        return None
     var typed: StrView = strview_empty()
     if f.field_type_name.eq(tmpl.type_params.name)
         # `rng: R` of `T$SystemRng` is the argument itself, when that is a
         # struct: untyped, `self.rng.fill(b)` wanted `fill` at every Span
         # instance, move-only ones too.
         let arg: StrView = sname.skip(dollar + 1)
-        if find_concrete_struct(m, arg) == null and not name_is_mangled(arg)
-            return null
+        if find_concrete_struct(m, arg).is_none() and not name_is_mangled(arg)
+            return None
         typed = arg
     else
         if not name_is_mangled(f.field_type_name)
-            return null
+            return None
         typed = substitute_type_param_in_name(mono, f.field_type_name, tmpl.type_params.name, sname.skip(dollar))
     let out: *StructField = compile_new<StructField>()
     *out = *f
     out.field_type_name = typed
     out.next = null
-    out
+    Some(out)
 
 # the leaf of a `[N][M]..P<i64>` declaration.  A multi-
 # dimensional array keeps its leaf struct only in the shape (the 1-D
@@ -163,9 +157,16 @@ fn lower_instance_static_call(mono: @&MonoCtx, m: *Module, e: *Expr)
     let inst: StrView = e.left.ident
     if not name_is_mangled(inst)
         return
-    let ib: *ImplBlock = impl_with_method(m, inst, e.ident, false)
-    if ib == null or ib.type_params == null or param_is_self(impl_method_named(ib, e.ident).params)
+    let ib: *ImplBlock = match impl_with_method(m, inst, e.ident, false)
+        Some(found) => found
+        None => return
+    if ib.type_params == null
         return
+    match impl_method_named(ib, e.ident)
+        Some(f) =>
+            if param_is_self(f.params)
+                return
+        None => return
     add_struct_from_mangled_name(mono, m, inst)
     want_method(mono, m, inst, e.ident)
     e.kind = ExprKind.Call
@@ -185,12 +186,14 @@ fn add_struct_from_mangled_name(mono: @&MonoCtx, m: *Module, name: StrView)
     let base_name: StrView = name.take(dollar_pos)
 
     # Only add if this is actually a generic struct template
-    let template: *StructDef = find_generic_struct(m, base_name)
-    if template == null
-        add_builtin_enum_args(mono, m, name, dollar_pos)
-        add_enum_instance(mono, m, name, dollar_pos)
-        add_enum_impl_instance(mono, m, name, dollar_pos)
-        return  # Not a generic struct we know about
+    let template: *StructDef = match find_generic_struct(m, base_name)
+        Some(found) => found
+        None =>
+            # Not a generic struct we know about.
+            add_builtin_enum_args(mono, m, name, dollar_pos)
+            add_enum_instance(mono, m, name, dollar_pos)
+            add_enum_impl_instance(mono, m, name, dollar_pos)
+            return
 
     # Create suffix including the '$'
     let suffix: StrView = name.skip(dollar_pos)
@@ -213,7 +216,7 @@ fn add_struct_from_mangled_name(mono: @&MonoCtx, m: *Module, name: StrView)
     if suffix.len == 2
         let ch: i32 = suffix.get(1) as i32
         if ch >= 'A' and ch <= 'Z'
-            if find_concrete_struct(m, suffix.skip(1).take(1)) == null and not names_concrete_enum(mono.pctx, suffix.skip(1).take(1))
+            if find_concrete_struct(m, suffix.skip(1).take(1)).is_none() and not names_concrete_enum(mono.pctx, suffix.skip(1).take(1))
                 return
 
     add_struct_instantiation(mono, base_name, suffix)
@@ -241,7 +244,9 @@ pub fn add_enum_instance(mono: @&MonoCtx, m: *Module, name: StrView, dollar_pos:
         None => return
     if not enum_is_generic(mono.pctx, base) or enum_find(mono.pctx, name).is_some()
         return
-    let tp: *TypeParam = generic_enum_params(mono.pctx, base)
+    let tp: *TypeParam = match generic_enum_params(mono.pctx, base)
+        Some(found) => found
+        None => return
     let suffix: StrView = name.skip(dollar_pos)
     let n: i32 = count_type_params(tp)
     if n == 0
@@ -254,7 +259,11 @@ pub fn add_enum_instance(mono: @&MonoCtx, m: *Module, name: StrView, dollar_pos:
     # Kept: the instance's enum names its variants' fields through it.
     let fields: **StructField = compile_new_n<*StructField>(count as i64 + 1)
     for vi in 0..count
-        *(fields + vi) = clone_struct_fields_multi(mono, enum_variant_fields(mono.pctx, base, vi), tp, @args)
+        # A unit variant has no fields to clone.
+        *(fields + vi) = null
+        match enum_variant_fields(mono.pctx, base, vi)
+            Some(vf) => *(fields + vi) = clone_struct_fields_multi(mono, vf, tp, @args)
+            None => pass
     enum_record_instance(mono.pctx, base, name, fields)
     for vj in 0..count
         var f: *StructField = *(fields + vj)
@@ -555,18 +564,19 @@ fn collect_from_stmt(mono: @&MonoCtx, m: *Module, s: *Stmt, slot: StrView)
             if lv_kind.is_none() and s.var_init != null
                 if s.var_init.kind == ExprKind.Call
                     if s.var_init.call_type_suffix.len > 0
-                        let init_fn: *FnDef = find_fn_in_module(m, s.var_init.func_name)
-                        if init_fn != null
-                            if init_fn.return_type == TypeKind.Struct and init_fn.return_type_name.ptr != null
-                                # Template return type names look like "Vec$T".
-                                # The classifier wants the concrete suffix though,
-                                # so for generic templates we use the call's own
-                                # type suffix instead of the template's "$T".
-                                match classify_collection_type(init_fn.return_type_name)
-                                    Some(rc) =>
-                                        lv_kind = Some(rc.kind)
-                                        lv_suf = s.var_init.call_type_suffix
-                                    None => pass
+                        match find_fn_in_module(m, s.var_init.func_name)
+                            Some(init_fn) =>
+                                if init_fn.return_type == TypeKind.Struct and init_fn.return_type_name.ptr != null
+                                    # Template return type names look like "Vec$T".
+                                    # The classifier wants the concrete suffix though,
+                                    # so for generic templates we use the call's own
+                                    # type suffix instead of the template's "$T".
+                                    match classify_collection_type(init_fn.return_type_name)
+                                        Some(rc) =>
+                                            lv_kind = Some(rc.kind)
+                                            lv_suf = s.var_init.call_type_suffix
+                                        None => pass
+                            None => pass
             if lv_kind.is_some() and lv_suf.ptr != null and lv_suf.len > 0
                 add_local_var(mono, s.var_name, lv_kind, lv_suf)
                 mark_last_local_by_value(mono)
@@ -602,9 +612,10 @@ fn collect_from_stmt(mono: @&MonoCtx, m: *Module, s: *Stmt, slot: StrView)
                 # `unwrap_or` at every Option and Result instance (and
                 # `let v = s.items` then `v.get(0)`, every Vec's `get`),
                 # refusing a move-only one.
-                let rf: *StructField = resolve_member_field(mono, m, s.var_init)
-                if rf != null
-                    track_typed_local_through(mono, s.var_name, rf.field_type, rf.ptr_pointee, rf.field_type_name)
+                match resolve_member_field(mono, m, s.var_init)
+                    Some(rf) =>
+                        track_typed_local_through(mono, s.var_name, rf.field_type, rf.ptr_pointee, rf.field_type_name)
+                    None => pass
             else if s.var_init != null and s.var_init.kind == ExprKind.Method
                 # `var t = self.st.text()` or `var t =
                 # self.buf().text()` -- the receiver is a field or a method's
@@ -654,14 +665,13 @@ fn collect_from_stmt(mono: @&MonoCtx, m: *Module, s: *Stmt, slot: StrView)
                 # type parameters: `fn open<S: Store>(..) -> Buffer` is a Buffer
                 # whatever S is.  Untracked, `buf.insert` wanted `insert` on
                 # every Vec instance in the module, emitting dead Vec methods.
-                var call_fn: *FnDef = find_fn_in_module(m, s.var_init.func_name)
                 # or an impl method by its symbol (`String_from(x)`).
-                if call_fn == null
-                    call_fn = find_impl_method_by_symbol(m, s.var_init.func_name)
-                if call_fn != null
-                    let ret_name: StrView = call_fn.return_type_name
-                    if not names_type_param(call_fn.type_params, ret_name)
-                        track_typed_local(mono, s.var_name, call_fn.return_type, ret_name)
+                match fn_or_method_named(m, s.var_init.func_name)
+                    Some(call_fn) =>
+                        let ret_name: StrView = call_fn.return_type_name
+                        if not names_type_param(call_fn.type_params, ret_name)
+                            track_typed_local(mono, s.var_name, call_fn.return_type, ret_name)
+                    None => pass
             if s.var_init != null
                 collect_from_expr(mono, m, s.var_init)
         StmtKind.Assign =>
@@ -802,10 +812,10 @@ fn si_expr_struct(mono: @&MonoCtx, m: *Module, e: *Expr) -> Option<IndexBase>
     match e.kind
         ExprKind.Ident =>
             let idx: i32 = match find_local_var_idx(mono, e.ident)
-                Some(v) => v
+                Some(at) => at
                 None =>
-                    let g: *GlobalVarDef = si_global(m, e.ident)
-                    if g == null or g.type_name.ptr == null
+                    let g: *GlobalVarDef = module_global(m, e.ident)?
+                    if g.type_name.ptr == null
                         return None
                     if g.var_type == TypeKind.Ptr and g.pointee_type == TypeKind.Struct
                         how = IndexReach.Through
@@ -821,8 +831,8 @@ fn si_expr_struct(mono: @&MonoCtx, m: *Module, e: *Expr) -> Option<IndexBase>
                 how = IndexReach.Through
             return si_found(mono.locals.get(idx as i64).type_name, how, e)
         ExprKind.Member =>
-            let f: *StructField = resolve_member_field(mono, m, e)
-            if f == null or f.field_type != TypeKind.Struct
+            let f: *StructField = resolve_member_field(mono, m, e)?
+            if f.field_type != TypeKind.Struct
                 return None
             return si_found(f.field_type_name, how, e)
         ExprKind.Index =>
@@ -846,8 +856,8 @@ fn si_expr_struct(mono: @&MonoCtx, m: *Module, e: *Expr) -> Option<IndexBase>
         ExprKind.Call =>
             if e.call_type_suffix.len != 0
                 return None
-            let f: *FnDef = find_fn_in_module(m, e.func_name)
-            if f == null or f.type_params != null or f.return_type_name.ptr == null
+            let f: *FnDef = find_fn_in_module(m, e.func_name)?
+            if f.type_params != null or f.return_type_name.ptr == null
                 return None
             match f.return_type
                 TypeKind.Struct =>
@@ -896,8 +906,10 @@ fn si_refuse_shared_write(mono: @&MonoCtx, m: *Module, base: *Expr) -> bool
     var root: *Expr = base
     while root != null and root.kind == ExprKind.Member
         if root != base
-            let f: *StructField = resolve_member_field(mono, m, root)
-            if f == null or f.field_type != TypeKind.Struct
+            let f: *StructField = match resolve_member_field(mono, m, root)
+                Some(found) => found
+                None => return false
+            if f.field_type != TypeKind.Struct
                 return false
         root = root.left
     if root == null or root.kind != ExprKind.Ident
@@ -1163,8 +1175,10 @@ fn rewrite_value_slice(mono: @&MonoCtx, m: *Module, e: *Expr)
                 # holding a `*T`, `@T` or `@&T` to one slices through it, as a pointer
                 # local does (R9 rule 2): UFCS passes the pointer the
                 # field holds.  A `**T` field (TypeKind.PtrPtr) is left to the emitter.
-                let fld: *StructField = resolve_member_field(mono, m, base)
-                if fld == null or (fld.field_type != TypeKind.Struct and fld.field_type != TypeKind.Ptr and not field_is_ref(fld))
+                let fld: *StructField = match resolve_member_field(mono, m, base)
+                    Some(found) => found
+                    None => return
+                if fld.field_type != TypeKind.Struct and fld.field_type != TypeKind.Ptr and not field_is_ref(fld)
                     return
                 match classify_collection_type(fld.field_type_name)
                     Some(c) =>
@@ -1188,7 +1202,7 @@ fn rewrite_value_slice(mono: @&MonoCtx, m: *Module, e: *Expr)
                 return
     let rng: *Expr = e.right
     let lo: *Expr = rng.left
-    if collection_is(kind, CollectionKind.Span) and find_generic_function(m, "span_slice") == null
+    if collection_is(kind, CollectionKind.Span) and find_generic_function(m, "span_slice").is_none()
         # No ritzlib.span (a Span<u8> needs none): the view itself.  `lo` is
         # read for both fields, so as slice_into_span_slot has it: a call is
         # evaluated once (otherwise `s[idx()..0].len()` is an index
@@ -1212,8 +1226,8 @@ fn rewrite_value_slice(mono: @&MonoCtx, m: *Module, e: *Expr)
 # The module global `name` when it holds a Vec, Span or String by value,
 # which a range index slices as it does a local holding one.
 fn sliceable_global(m: *Module, name: StrView) -> Option<*GlobalVarDef>
-    let g: *GlobalVarDef = si_global(m, name)
-    if g == null or g.var_type != TypeKind.Struct
+    let g: *GlobalVarDef = module_global(m, name)?
+    if g.var_type != TypeKind.Struct
         return None
     if classify_collection_type(g.type_name).is_some() or g.type_name.eq("String")
         return Some(g)
@@ -1262,8 +1276,10 @@ fn slice_into_span_slot(mono: @&MonoCtx, m: *Module, e: *Expr, tn: StrView) -> b
         suf = mono.locals.get(idx as i64).suffix
     else if base == e.left and base.kind == ExprKind.Member
         # A by-value Vec or String field, `b.data[0..2]`: the same view of it.
-        let rf: *StructField = resolve_member_field(mono, m, e.left)
-        if rf == null or rf.field_type != TypeKind.Struct
+        let rf: *StructField = match resolve_member_field(mono, m, e.left)
+            Some(found) => found
+            None => return false
+        if rf.field_type != TypeKind.Struct
             return false
         let ftn: StrView = rf.field_type_name
         string = ftn.eq("String")
@@ -1342,8 +1358,10 @@ fn assign_slot_name(mono: @&MonoCtx, m: *Module, s: *Stmt) -> StrView
     let t: *Expr = s.if_cond
     if t == null or t.kind != ExprKind.Member
         return strview_empty()
-    let rf: *StructField = resolve_member_field(mono, m, t)
-    if rf == null or rf.field_type != TypeKind.Struct
+    let rf: *StructField = match resolve_member_field(mono, m, t)
+        Some(found) => found
+        None => return strview_empty()
+    if rf.field_type != TypeKind.Struct
         return strview_empty()
     rf.field_type_name
 
@@ -1380,8 +1398,10 @@ fn indexed_collection_suffix(mono: @&MonoCtx, m: *Module, e: *Expr) -> StrView
                 return strview_empty()
             csuf = mono.locals.get(idx as i64).suffix
         ExprKind.Member =>
-            let rf: *StructField = resolve_member_field(mono, m, b)
-            if rf == null or (rf.field_type != TypeKind.Struct and rf.field_type != TypeKind.Ptr)
+            let rf: *StructField = match resolve_member_field(mono, m, b)
+                Some(found) => found
+                None => return strview_empty()
+            if rf.field_type != TypeKind.Struct and rf.field_type != TypeKind.Ptr
                 return strview_empty()
             match classify_collection_type(rf.field_type_name)
                 Some(c) =>
@@ -1406,14 +1426,12 @@ fn array_base_leaf(mono: @&MonoCtx, m: *Module, b: *Expr) -> Option<ArrayLeaf>
             let local: Option<ArrayLeaf> = array_local_elem(mono, b.ident)
             if local.is_some() or find_local_var_idx(mono, b.ident).is_some()
                 return local
-            let g: *GlobalVarDef = si_global(m, b.ident)
-            if g == null or g.var_type != TypeKind.Array
+            let g: *GlobalVarDef = module_global(m, b.ident)?
+            if g.var_type != TypeKind.Array
                 return None
             Some(array_leaf(g.array_elem_type, g.array_elem_type_name, g.array_shape))
         ExprKind.Member =>
-            let f: *StructField = resolve_member_field(mono, m, b)
-            if f == null
-                return None
+            let f: *StructField = resolve_member_field(mono, m, b)?
             if f.field_type == TypeKind.Array
                 return Some(array_leaf(f.array_elem_type, f.array_elem_type_name, f.array_shape))
             if f.ptr_array != null
@@ -1487,13 +1505,15 @@ fn collect_from_expr(mono: @&MonoCtx, m: *Module, e: *Expr)
             if e.func_name.len == 0
                 collect_from_expr(mono, m, e.left)
             # Recurse into arguments, each into its parameter's slot.
-            let callee: *FnDef = slice_callee(m, e)
             var par: *Param = null
-            if callee != null
-                par = callee.params
             # A generic callee's slot types only a slice: a variant's payload
             # type there may still name the type parameter.
-            let generic: bool = callee != null and callee.type_params != null
+            var generic: bool = false
+            match slice_callee(m, e)
+                Some(callee) =>
+                    par = callee.params
+                    generic = callee.type_params != null
+                None => pass
             var arg: *Expr = e.args
             while arg != null
                 if par != null
@@ -1518,21 +1538,22 @@ fn collect_from_expr(mono: @&MonoCtx, m: *Module, e: *Expr)
             # each value lands in its field's slot, so a Vec slice
             # in a `Span<T>` field (`H { s: v[1..3] }`) is a view, as ritz0 makes
             # it.  As vec_slice's copy it stored a Vec$T as the Span$T field.
-            var st: *StructDef = null
+            var slot_fields: *StructField = null
             if e.ident.ptr != null and e.ident.len > 0
-                st = find_concrete_struct(m, e.ident)
+                match find_concrete_struct(m, e.ident)
+                    Some(st) => slot_fields = st.fields
+                    None => pass
             var fi: *FieldInit = e.args as *FieldInit
             while fi != null
                 if fi.value != null
-                    if st != null
-                        var sf: *StructField = st.fields
-                        while sf != null
-                            if sf.name.eq(fi.name)
-                                if sf.field_type == TypeKind.Struct
-                                    slice_into_expected(mono, m, fi.value, sf.field_type_name)
-                                sf = null
-                            else
-                                sf = sf.next
+                    var sf: *StructField = slot_fields
+                    while sf != null
+                        if sf.name.eq(fi.name)
+                            if sf.field_type == TypeKind.Struct
+                                slice_into_expected(mono, m, fi.value, sf.field_type_name)
+                            sf = null
+                        else
+                            sf = sf.next
                     collect_from_expr(mono, m, fi.value)
                 fi = fi.next
         ExprKind.Binary =>
@@ -1554,7 +1575,10 @@ fn collect_from_expr(mono: @&MonoCtx, m: *Module, e: *Expr)
             # Each argument into its parameter's slot, as a call's
             # are: `h.rec(v[0..n])` into `a: [u8]` is a view, not a
             # copy.
-            var par: *Param = method_slot_params(mono, m, e)
+            var par: *Param = null
+            match method_slot_def(mono, m, e)
+                Some(f) => par = argument_params(f)
+                None => pass
             var arg: *Expr = e.args
             while arg != null
                 if par != null
@@ -1741,9 +1765,9 @@ fn fn_type_returns(piece: StrView, type_param: StrView) -> bool
 # tuple over type_param.
 fn tuple_subst(mono: @&MonoCtx, name_sv: StrView, type_param_sv: StrView, suffix: StrView) -> StrView
     var type_param_len: i32 = type_param_sv.len as i32
-    let r: *TupleReg = tuple_reg_template(mono.pctx, name_sv, type_param_sv)
-    if r == null
-        return strview_empty()
+    let r: *TupleReg = match tuple_reg_template(mono.pctx, name_sv, type_param_sv)
+        Some(found) => found
+        None => return strview_empty()
     var elems: *TupleElem = null
     var last_e: *TupleElem = null
     var fields: *StructField = null
@@ -1825,13 +1849,14 @@ fn tuple_subst(mono: @&MonoCtx, name_sv: StrView, type_param_sv: StrView, suffix
             c.next = rest
             rest = c
         tp = tp.next
-    var got: *TupleReg = tuple_reg_over(mono.pctx, nm_sv, rest)
-    if got == null
-        let def: *StructDef = compile_new<StructDef>()
-        def.name = nm_sv
-        def.fields = fields
-        def.type_params = rest
-        got = tuple_reg_add(mono.pctx, def, elems)
+    let got: *TupleReg = match tuple_reg_over(mono.pctx, nm_sv, rest)
+        Some(found) => found
+        None =>
+            let def: *StructDef = compile_new<StructDef>()
+            def.name = nm_sv
+            def.fields = fields
+            def.type_params = rest
+            tuple_reg_add(mono.pctx, def, elems)
     tuple_reg_place(got, mono.tuple_module)
     got.def.name
 
@@ -1869,7 +1894,7 @@ fn specialize_fn_one_param(mono: @&MonoCtx, m: *Module, template: *FnDef, type_p
     specialized.ret_ref = clone_params_with_suffix(mono, template.ret_ref, type_param_name_sv, subst_type, subst_type_name, suffix)
     specialized.ret_array = null   # `[N]T` keeps T's own name; left unjudged
     specialized.ret_array_param = clone_params_with_suffix(mono, template.ret_array_param, type_param_name_sv, subst_type, subst_type_name, suffix)
-    specialized.ret_ptr_array = ptr_array_unless_generic(template.ret_ptr_array)
+    specialized.ret_ptr_array = ptr_array_unless_generic(template.ret_ptr_array).unwrap_or(null)
     specialized.def_file = template.def_file   # names the diagnostic's file
     specialized.is_pub = true   # an instance has no declaration to mark `pub`
     specialized.col = template.col
@@ -2237,9 +2262,7 @@ fn mangle_struct_name(name: StrView, suffix: StrView) -> StrView
 fn names_generic_struct(mono: @&MonoCtx, name_sv: StrView) -> bool
     if mono.mono_module == null
         return false
-    if find_generic_struct(mono.mono_module, name_sv) == null
-        return false
-    true
+    find_generic_struct(mono.mono_module, name_sv).is_some()
 
 # Substitute type parameter in a mangled name like "Vec$T" -> "Vec$u8"
 # Input: name = "Vec$T", type_param = "T", new_suffix = "$u8"
@@ -2941,7 +2964,7 @@ fn clone_struct_fields(mono: @&MonoCtx, fields: *StructField, type_param_sv: Str
     # a bare `[2][3]T` leaf is the struct named `T` until
     # substituted; kept, `w.a[1][2] = x` would read as assigning a whole element.
     cloned.array_shape = array_shape_subst(cloned.array_shape, type_param_sv, subst_type, subst_name_sv)
-    cloned.ptr_array = ptr_array_unless_generic(fields.ptr_array)
+    cloned.ptr_array = ptr_array_unless_generic(fields.ptr_array).unwrap_or(null)
     # a struct U may be the parameter; a scalar U is itself.
     cloned.field_ref_ptr_pointee = TypeKind.Void
     if ref_field_scalar_pointee(fields)
@@ -3037,7 +3060,7 @@ fn clone_struct_fields_multi(mono: @&MonoCtx, fields: *StructField, tp: *TypePar
                     let msh_sv: StrView = substitute_params_in_mangled(mono, tp, args, sh.leaf_name)
                     msh.leaf_name = msh_sv
                     cloned.array_shape = msh
-    cloned.ptr_array = ptr_array_unless_generic(fields.ptr_array)
+    cloned.ptr_array = ptr_array_unless_generic(fields.ptr_array).unwrap_or(null)
     # a struct U may be the parameter; a scalar U is itself.
     cloned.field_ref_ptr_pointee = TypeKind.Void
     if ref_field_scalar_pointee(fields)
@@ -3103,10 +3126,13 @@ fn clone_struct_fields_multi(mono: @&MonoCtx, fields: *StructField, tp: *TypePar
 # Find impl block for a generic type and specialize its methods
 
 fn specialize_impl_methods(mono: @&MonoCtx, m: *Module, type_name_sv: StrView, suffix_sv: StrView)
-    var ib: *ImplBlock = find_generic_impl(m.impls, type_name_sv)
-    while ib != null
+    var rest: *ImplBlock = m.impls
+    loop
+        let ib: *ImplBlock = match find_generic_impl(rest, type_name_sv)
+            Some(found) => found
+            None => break
         specialize_one_impl(mono, m, ib, type_name_sv, suffix_sv)
-        ib = find_generic_impl(ib.next, type_name_sv)
+        rest = ib.next
 
 # A trait impl is specialised whole: the compiler calls its methods itself
 # (drop, index, ...).  An inherent impl's methods wait for a call that names
@@ -3151,10 +3177,8 @@ fn add_specialized_method(mono: @&MonoCtx, m: *Module, specialized: *FnDef)
 # written.  None when no impl of tn has `meth`, it returns nothing named, or
 # tn's suffix doesn't split into the impl's params.
 fn method_result_type_name(mono: @&MonoCtx, m: *Module, tn: StrView, meth: StrView) -> Option<StrView>
-    let ib: *ImplBlock = impl_with_method(m, tn, meth, false)
-    if ib == null
-        return None
-    let rn: StrView = impl_method_named(ib, meth).return_type_name
+    let ib: *ImplBlock = impl_with_method(m, tn, meth, false)?
+    let rn: StrView = impl_method_named(ib, meth)?.return_type_name
     if rn.ptr == null or rn.len <= 0
         return None
     let tp: *TypeParam = ib.type_params
@@ -3225,8 +3249,10 @@ fn receiver_instance(mono: @&MonoCtx, m: *Module, recv: *Expr) -> StrView
                 None =>
                     return mono.locals.get(idx as i64).type_name
         ExprKind.Member =>
-            let rf: *StructField = resolve_member_field(mono, m, r)
-            if rf == null or rf.field_type_name.ptr == null or rf.field_type_name.len <= 0
+            let rf: *StructField = match resolve_member_field(mono, m, r)
+                Some(found) => found
+                None => return strview_empty()
+            if rf.field_type_name.ptr == null or rf.field_type_name.len <= 0
                 return strview_empty()
             return rf.field_type_name
         ExprKind.Index =>
@@ -3277,20 +3303,22 @@ fn receiver_instance(mono: @&MonoCtx, m: *Module, recv: *Expr) -> StrView
         _ => pass
     strview_empty()
 
-# The params the arguments of method call `e` land in: its impl method's,
-# after `self`.  `Type.f(..)` (no local named `Type`) is a static call, and
-# all of `f`'s params take arguments.  null when the method isn't found.
-fn method_slot_params(mono: @&MonoCtx, m: *Module, e: *Expr) -> *Param
+# The impl method method call `e` calls, whose params its arguments land
+# in.  `Type.f(..)` (no local named `Type`) is a static call.  None when the
+# method isn't found.
+fn method_slot_def(mono: @&MonoCtx, m: *Module, e: *Expr) -> Option<*FnDef>
     let meth: StrView = e.ident
     var tn: StrView = receiver_instance(mono, m, e.left)
     if tn.len <= 0 and e.left != null and e.left.kind == ExprKind.Ident and find_local_var_idx(mono, e.left.ident).is_none()
         tn = e.left.ident
     if tn.ptr == null or tn.len <= 0
-        return null
-    let ib: *ImplBlock = impl_with_method(m, tn, meth, true)
-    if ib == null
-        return null
-    let f: *FnDef = impl_method_named(ib, meth)
+        return None
+    let ib: *ImplBlock = impl_with_method(m, tn, meth, true)?
+    impl_method_named(ib, meth)
+
+# The params of `f` that take a call's arguments: all of them, or those
+# after `self`.
+fn argument_params(f: *FnDef) -> *Param
     if param_is_self(f.params)
         return f.params.next
     f.params
@@ -3306,9 +3334,9 @@ fn method_slot_params(mono: @&MonoCtx, m: *Module, e: *Expr) -> *Param
 # `HEX.get(1)` is StrView's get, not every instance's (`Vec<String>.get`
 # moves a String out of `@Vec` and was refused, with a list_dir in reach).
 fn global_instance(m: *Module, name: StrView) -> StrView
-    let g: *GlobalVarDef = si_global(m, name)
-    if g == null
-        return const_instance(m, name)
+    let g: *GlobalVarDef = match module_global(m, name)
+        Some(found) => found
+        None => return const_instance(m, name)
     if g.var_type == TypeKind.Struct and g.type_name.ptr != null and g.type_name.len > 0
         return g.type_name
     global_pointee_struct(g)
@@ -3382,7 +3410,9 @@ fn want_interp_methods(mono: @&MonoCtx, m: *Module, e: *Expr)
                     let colon: i32 = interp_spec_colon(body.skip(i + 1).take(plen))   # `{expr:spec}`
                     if colon >= 0
                         plen = colon
-                    want_methods_in(mono, m, mono.interp_parse(mono.pctx, body.skip(i + 1).take(plen), lit.span.line, lit.span.col))
+                    match mono.interp_parse(mono.pctx, body.skip(i + 1).take(plen), lit.span.line, lit.span.col)
+                        Some(x) => want_methods_in(mono, m, x)
+                        None => pass
                     i = close + 1
                 None => i = i + 1
         else
@@ -3401,8 +3431,11 @@ fn specialize_wanted_methods(mono: @&MonoCtx, m: *Module) -> i32
     while si < end and mono.mono_errors == 0
         let name_sv: StrView = get_struct_instantiation_name(mono, si)
         let suffix_sv: StrView = get_struct_instantiation_suffix(mono, si)
-        var ib: *ImplBlock = find_generic_impl(m.impls, name_sv)
-        while ib != null
+        var rest: *ImplBlock = m.impls
+        loop
+            let ib: *ImplBlock = match find_generic_impl(rest, name_sv)
+                Some(found) => found
+                None => break
             if ib.trait_name.ptr == null or ib.trait_name.len == 0
                 var method: *FnDef = ib.methods
                 while method != null
@@ -3411,14 +3444,14 @@ fn specialize_wanted_methods(mono: @&MonoCtx, m: *Module) -> i32
                         mono.cur_gen = mono.structs.get(si as i64).gen
                         # the method's instance, named from where it was wanted.
                         let method_sv: StrView = method.name
-                        let site: *InstSite = inst_site_made(wanted_site(mono.wanted_methods, name_sv, suffix_sv, method_sv), name_sv, suffix_sv, method_sv)
+                        let site: Option<*InstSite> = inst_site_made(wanted_site(mono.wanted_methods, name_sv, suffix_sv, method_sv), name_sv, suffix_sv, method_sv)
                         let saved: *InstSite = inst_site_enter(mono, site)
                         let made_fn: *FnDef = specialize_impl_method(mono, m, ib, method, name_sv, suffix_sv)
                         inst_site_leave(mono, site, made_fn, saved)
                         add_specialized_method(mono, m, made_fn)
                         made = made + 1
                     method = method.next
-            ib = find_generic_impl(ib.next, name_sv)
+            rest = ib.next
         si = si + 1
     mono.cur_gen = -1
     made
@@ -3489,16 +3522,17 @@ fn specialize_pending_structs(mono: @&MonoCtx, m: *Module, start: i32) -> i32
             return struct_count(mono)
 
         # Find the generic template
-        let template: *StructDef = find_generic_struct(m, name_sv)
-        if template != null
-            # Generate specialized version
-            let specialized: *StructDef = clone_and_specialize_struct(mono, m, template, suffix_sv)
+        match find_generic_struct(m, name_sv)
+            Some(template) =>
+                # Generate specialized version
+                let specialized: *StructDef = clone_and_specialize_struct(mono, m, template, suffix_sv)
 
-            # Add to module's struct list (prepend)
-            if specialized != null
-                specialized.next = m.structs
-                m.structs = specialized
-                collect_struct_types_from_fields(mono, m, specialized.fields)
+                # Add to module's struct list (prepend)
+                if specialized != null
+                    specialized.next = m.structs
+                    m.structs = specialized
+                    collect_struct_types_from_fields(mono, m, specialized.fields)
+            None => pass
 
         # Specialise the type's generic impls: a struct's, or a generic enum
         # instance's, which add_enum_impl_instance queued with no struct
@@ -3523,26 +3557,27 @@ fn specialize_pending_fns(mono: @&MonoCtx, m: *Module, start: i32) -> i32
             return inst_count(mono)
 
         # Find the generic template
-        let template: *FnDef = find_generic_function(m, name_sv)
-        if template != null
-            # Generate specialized version, which names what it names from
-            # where it was instantiated.
-            let site: *InstSite = inst_site_made(mono.insts.get(i as i64).site, name_sv, suffix_sv, strview_empty())
-            let saved: *InstSite = inst_site_enter(mono, site)
-            let specialized: *FnDef = clone_and_specialize_function(mono, m, template, suffix_sv)
-            inst_site_leave(mono, site, specialized, saved)
+        match find_generic_function(m, name_sv)
+            Some(template) =>
+                # Generate specialized version, which names what it names from
+                # where it was instantiated.
+                let site: Option<*InstSite> = inst_site_made(mono.insts.get(i as i64).site, name_sv, suffix_sv, strview_empty())
+                let saved: *InstSite = inst_site_enter(mono, site)
+                let specialized: *FnDef = clone_and_specialize_function(mono, m, template, suffix_sv)
+                inst_site_leave(mono, site, specialized, saved)
 
-            # Add to module's function list
-            if specialized != null
-                # Find end of function list
-                if m.functions == null
-                    m.functions = specialized
-                else
-                    var f: *FnDef = m.functions
-                    while f.next != null
-                        f = f.next
-                    f.next = specialized
-                collect_struct_types_from_fn(mono, m, specialized)
+                # Add to module's function list
+                if specialized != null
+                    # Find end of function list
+                    if m.functions == null
+                        m.functions = specialized
+                    else
+                        var f: *FnDef = m.functions
+                        while f.next != null
+                            f = f.next
+                        f.next = specialized
+                    collect_struct_types_from_fn(mono, m, specialized)
+            None => pass
         i = i + 1
 
     i
@@ -3561,14 +3596,13 @@ pub fn fn_type_sig(mono: @&MonoCtx, name: StrView) -> Option<*FnDef>
     match fn_type_named(mono.pctx, name)
         Some(sig) => return Some(sig)
         None => pass
-    var found: Option<*FnDef> = None
     for e in mono.pctx.fn_types
-        if found.is_none()
-            found = fn_type_instance_sig(mono, e, name)
-    match found
-        Some(sig) => fn_type_note(mono.pctx, name, sig)
-        None => pass
-    found
+        match fn_type_instance_sig(mono, e, name)
+            Some(sig) =>
+                fn_type_note(mono.pctx, name, sig)
+                return Some(sig)
+            None => pass
+    None
 
 # `e`'s signature at the arguments that turn its spelling into `name`: each
 # `$`-component of `e` that `name` differs in names a parameter, bound to

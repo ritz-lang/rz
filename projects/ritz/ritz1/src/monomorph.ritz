@@ -86,7 +86,7 @@ pub struct MonoCtx
     # calls it names (mono_clone.ritz, want_interp_methods): interp.ritz's
     # interp_parse_expr, passed in by main.ritz, so monomorph and mono_clone,
     # which the emitter imports, do not import the parser.
-    interp_parse: fn(@&ParseCtx, StrView, i32, i32) -> *Expr
+    interp_parse: fn(@&ParseCtx, StrView, i32, i32) -> Option<*Expr>
     # Function instantiations (one Vec<FnInstance>, not four
     # parallel `*T` arrays with a count and a `_cap`).
     insts: Vec<FnInstance>
@@ -144,7 +144,7 @@ pub struct VariantFnReq
     name: StrView
 
 # A fresh MonoCtx: every table empty, outside any generation.
-pub fn mono_ctx_new(ctx: @&ParseCtx, interp_parse: fn(@&ParseCtx, StrView, i32, i32) -> *Expr) -> *MonoCtx
+pub fn mono_ctx_new(ctx: @&ParseCtx, interp_parse: fn(@&ParseCtx, StrView, i32, i32) -> Option<*Expr>) -> *MonoCtx
     let mono: *MonoCtx = compile_new<MonoCtx>()
     mono.cur_gen = -1
     mono.pctx = ctx
@@ -216,11 +216,11 @@ pub fn inst_site_again(mono: @&MonoCtx, site: *InstSite)
         site.more += 1
 
 # Instance `name<args>.method`'s own copy of request `req` (a wanted
-# method's is shared by every instance an unknown receiver reaches); null
+# method's is shared by every instance an unknown receiver reaches); None
 # when nothing recorded one.
-pub fn inst_site_made(req: *InstSite, name: StrView, args: StrView, method: StrView) -> *InstSite
+pub fn inst_site_made(req: *InstSite, name: StrView, args: StrView, method: StrView) -> Option<*InstSite>
     if req == null
-        return null
+        return None
     let site: *InstSite = compile_new<InstSite>()
     site.line = req.line
     site.col = req.col
@@ -230,22 +230,25 @@ pub fn inst_site_made(req: *InstSite, name: StrView, args: StrView, method: StrV
     site.name = name
     site.args = args
     site.method = method
-    site
+    Some(site)
 
 # Walk the body the request `site` will be made for; returns the request
 # context it replaces, for inst_site_leave.
-pub fn inst_site_enter(mono: @&MonoCtx, site: *InstSite) -> *InstSite
+pub fn inst_site_enter(mono: @&MonoCtx, site: Option<*InstSite>) -> *InstSite
     let saved: *InstSite = mono.req_site
-    mono.req_site = site
+    mono.req_site = site.unwrap_or(null)    # null: no request is being made
     mono.req_fn = null
     saved
 
 # `site`'s instance is `f` (null: none was made).
-pub fn inst_site_leave(mono: @&MonoCtx, site: *InstSite, f: *FnDef, saved: *InstSite)
+pub fn inst_site_leave(mono: @&MonoCtx, site: Option<*InstSite>, f: *FnDef, saved: *InstSite)
     mono.req_site = saved
-    if site != null and f != null
-        site.inst = f
-        f.inst_site = site
+    match site
+        Some(made) =>
+            if f != null
+                made.inst = f
+                f.inst_site = made
+        None => pass
 
 # The call or method call at `e` is the one being walked.
 pub fn inst_site_at(mono: @&MonoCtx, e: *Expr)
@@ -301,15 +304,15 @@ pub fn get_struct_instantiation_suffix(mono: @&MonoCtx, idx: i32) -> StrView
         return strview_empty()
     mono.structs.get(idx as i64).suffix
 
-# Find generic struct by name
-pub fn find_generic_struct(m: *Module, name_sv: StrView) -> *StructDef
+# The generic struct named `name_sv`; None when there is none.
+pub fn find_generic_struct(m: *Module, name_sv: StrView) -> Option<*StructDef>
     var st: *StructDef = m.structs
     while st != null
         if st.type_params != null
             if st.name.eq(name_sv)
-                return st
+                return Some(st)
         st = st.next
-    return null
+    None
 
 # an `impl` on a built-in type is refused, at the `impl`.
 # `Span<T>`, `StrView`, `Option<T>` and `Result<T, E>` exist with no
@@ -574,34 +577,33 @@ fn impl_arg_known(ctx: @&ParseCtx, m: *Module, name_sv: StrView) -> bool
         return true
     name_sv.eq("Future")
 
-# The target's declared parameters, when a struct or enum declares it.
-# `*found` says whether one did (an alias, a trait or an unknown name does
-# not, and then ritz0's check skips the impl too).
-fn impl_decl_params(ctx: @&ParseCtx, m: *Module, name_sv: StrView, found: *i32) -> *TypeParam
+# The parameters a struct or enum declaration gives an impl's target.
+struct DeclParams
+    params: *TypeParam      # null: the declaration is not generic
+
+# The target's declared parameters, when a struct or enum declares it; None
+# for an alias, a trait or an unknown name (ritz0's check skips the impl too).
+fn impl_decl_params(ctx: @&ParseCtx, m: *Module, name_sv: StrView) -> Option<DeclParams>
     var st: *StructDef = m.structs
     while st != null
         if st.name.eq(name_sv)
-            *found = 1
-            return st.type_params
+            return Some(DeclParams { params: st.type_params })
         st = st.next
-    match enum_find(ctx, name_sv)
-        Some(ei) =>
-            *found = 1
-            return generic_enum_params(ctx, ei)
-        None => pass
-    *found = 0
-    null
+    let ei: i32 = enum_find(ctx, name_sv)?
+    match generic_enum_params(ctx, ei)
+        Some(tps) => Some(DeclParams { params: tps })
+        None => Some(DeclParams { params: null })
 
 # The first argument that is neither the impl's own parameter nor a known
-# type, or null.
-fn impl_free_arg(ctx: @&ParseCtx, m: *Module, ib: *ImplBlock) -> *GenericArg
+# type; None when every argument is one.
+fn impl_free_arg(ctx: @&ParseCtx, m: *Module, ib: *ImplBlock) -> Option<*GenericArg>
     var ga: *GenericArg = ib.impl_args
     while ga != null
         if impl_arg_is_bare(ga)
             if not impl_has_type_param(ib, ga.name) and not impl_arg_known(ctx, m, ga.name)
-                return ga
+                return Some(ga)
         ga = ga.next
-    null
+    None
 
 fn eprint_type_param_list(tp: *TypeParam)
     var cur: *TypeParam = tp
@@ -612,6 +614,31 @@ fn eprint_type_param_list(tp: *TypeParam)
         first = false
         eprints(cur.name)
         cur = cur.next
+
+# R81's free parameter, before the target's class: in `impl Box<T>` the
+# target `Box` is known, and it is `T` that names nothing.  Reported when the
+# target's declaration (its first `base` bytes) exists; true when it was.
+fn impl_refuse_free_arg(ctx: @&ParseCtx, m: *Module, ib: *ImplBlock, path: StrView, base: i32) -> bool
+    let decl: DeclParams = match impl_decl_params(ctx, m, ib.type_name.take(base as i64))
+        Some(d) => d
+        None => return false
+    let free: *GenericArg = match impl_free_arg(ctx, m, ib)
+        Some(ga) => ga
+        None => return false
+    var ffile: StrView = path
+    if ib.def_file.len > 0
+        ffile = ib.def_file
+    diag_error_at(ctx, ffile, free.at)
+    eprints("unknown type `")
+    eprints(free.name)
+    eprints("`: a generic impl declares it, `impl<")
+    eprint_type_param_list(decl.params)
+    eprints("> ")
+    eprints(ib.type_name.take(base as i64))
+    eprints("<")
+    eprint_type_param_list(decl.params)
+    eprints(">`\n")
+    true
 
 # Errors reported; `path` is the main file, for blocks it parsed.
 pub fn refuse_impls_on_unknown_types(ctx: @&ParseCtx, m: *Module, path: StrView) -> i32
@@ -627,31 +654,12 @@ pub fn refuse_impls_on_unknown_types(ctx: @&ParseCtx, m: *Module, path: StrView)
             eprints(ib.trait_name)
             eprints("`\n")
             errors += 1
-        # R81's free parameter, before the target's class: in
-        # `impl Box<T>` the target `Box` is known, and it is `T` that names
-        # nothing.  The target's base names the declaration (`Box$T` too).
+        # The target's base names the declaration (`Box$T` too).
         let base: i32 = type_base_len(ib.type_name)
-        var declared: i32 = 0
-        let params: *TypeParam = impl_decl_params(ctx, m, ib.type_name.take(base as i64), @declared)
-        if declared == 1
-            let free: *GenericArg = impl_free_arg(ctx, m, ib)
-            if free != null
-                var ffile: StrView = path
-                if ib.def_file.len > 0
-                    ffile = ib.def_file
-                diag_error_at(ctx, ffile, free.at)
-                eprints("unknown type `")
-                eprints(free.name)
-                eprints("`: a generic impl declares it, `impl<")
-                eprint_type_param_list(params)
-                eprints("> ")
-                eprints(ib.type_name.take(base as i64))
-                eprints("<")
-                eprint_type_param_list(params)
-                eprints(">`\n")
-                errors += 1
-                ib = ib.next
-                continue
+        if impl_refuse_free_arg(ctx, m, ib, path, base)
+            errors += 1
+            ib = ib.next
+            continue
         let cls: ImplTarget = impl_target_class(ctx, m, ib)
         if cls != ImplTarget.Accepted
             var file: StrView = path
@@ -1011,14 +1019,15 @@ pub fn classify_collection_type(type_name: StrView) -> Option<CollectionType>
 
 # Walk module functions looking for any (generic or specialized) fn matching
 # the given name.  Used during collection to resolve a var-decl initializer
-# call's return type so we can infer the local var's struct type.
-pub fn find_fn_in_module(m: *Module, name_sv: StrView) -> *FnDef
+# call's return type so we can infer the local var's struct type.  None
+# when no fn has that name.
+pub fn find_fn_in_module(m: *Module, name_sv: StrView) -> Option<*FnDef>
     var f: *FnDef = m.functions
     while f != null
         if f.name.eq(name_sv)
-            return f
+            return Some(f)
         f = f.next
-    return null
+    None
 
 # ============================================================================
 # Instantiation Collection
@@ -1055,9 +1064,9 @@ pub fn mangled_component_arity(ctx: @&ParseCtx, m: *Module, name_sv: StrView) ->
     if is_fn_type_spelling(name_sv)
         # `fn1_Key_ret_Option`: the return type's arguments follow it.
         return mangled_component_arity(ctx, m, name_sv.skip(fn_type_ret_start(name_sv)))
-    let t: *StructDef = find_generic_struct(m, name_sv)
-    if t != null
-        return count_type_params(t.type_params)
+    match find_generic_struct(m, name_sv)
+        Some(t) => return count_type_params(t.type_params)
+        None => pass
     if name_sv.eq("Result")
         return 2
     if name_sv.eq("Option")
@@ -1065,7 +1074,9 @@ pub fn mangled_component_arity(ctx: @&ParseCtx, m: *Module, name_sv: StrView) ->
     match enum_find(ctx, name_sv)
         Some(gei) =>
             if enum_is_generic(ctx, gei)
-                return count_type_params(generic_enum_params(ctx, gei))
+                match generic_enum_params(ctx, gei)
+                    Some(tps) => return count_type_params(tps)
+                    None => pass
         None => pass
     0
 
@@ -1090,13 +1101,13 @@ pub fn mangled_component_arity(ctx: @&ParseCtx, m: *Module, name_sv: StrView) ->
 # enum, so only the impl part runs).  `Slot$T`, the template's own spelling
 # of its type, is no instance.
 pub fn add_enum_impl_instance(mono: @&MonoCtx, m: *Module, name: StrView, dollar_pos: i32)
-    if enum_find(mono.pctx, name).is_none() or find_generic_impl(m.impls, name.take(dollar_pos)) == null
+    if enum_find(mono.pctx, name).is_none() or find_generic_impl(m.impls, name.take(dollar_pos)).is_none()
         return
     let suffix: StrView = name.skip(dollar_pos)
     if suffix.len == 2
         let ch: i32 = suffix.get(1) as i32
         if ch >= 'A' and ch <= 'Z'
-            if find_concrete_struct(m, suffix.skip(1).take(1)) == null and not names_concrete_enum(mono.pctx, suffix.skip(1).take(1))
+            if find_concrete_struct(m, suffix.skip(1).take(1)).is_none() and not names_concrete_enum(mono.pctx, suffix.skip(1).take(1))
                 return
     add_struct_instantiation(mono, name.take(dollar_pos), suffix)
 
@@ -1237,15 +1248,15 @@ pub fn names_concrete_enum(ctx: @&ParseCtx, name_sv: StrView) -> bool
         return false
     true
 
-# Find a non-generic struct by name.
-pub fn find_concrete_struct(m: *Module, name_sv: StrView) -> *StructDef
+# The non-generic struct named `name_sv`; None when there is none.
+pub fn find_concrete_struct(m: *Module, name_sv: StrView) -> Option<*StructDef>
     var st: *StructDef = m.structs
     while st != null
         if st.type_params == null
             if st.name.eq(name_sv)
-                return st
+                return Some(st)
         st = st.next
-    return null
+    None
 
 # the mangled type of a match scrutinee, as far as this walk
 # knows it: a tracked local's (`let o = wrap(v)`, a param), or a plain fn
@@ -1269,8 +1280,10 @@ pub fn scrutinee_type_name(mono: @&MonoCtx, m: *Module, e: *Expr) -> StrView
             return strview_empty()
         return mono.locals.get(pidx as i64).type_name
     if e.kind == ExprKind.Call and e.call_type_suffix.len == 0
-        let f: *FnDef = find_fn_in_module(m, e.func_name)
-        if f == null or f.type_params != null or f.return_type != TypeKind.Struct or f.return_type_name.ptr == null
+        let f: *FnDef = match find_fn_in_module(m, e.func_name)
+            Some(found) => found
+            None => return strview_empty()
+        if f.type_params != null or f.return_type != TypeKind.Struct or f.return_type_name.ptr == null
             return strview_empty()
         return f.return_type_name
     strview_empty()
@@ -1374,8 +1387,10 @@ fn variant_field_payload_type(ctx: @&ParseCtx, m: *Module, tn: StrView, ctor_sv:
     # binds like a tuple variant's.
     if not enum_variant_kind(ctx, ei, vi).has_payload()
         return strview_empty()
-    var f: *StructField = enum_variant_fields(ctx, ei, vi)
-    if sole == 1 and f != null and f.next != null
+    var f: *StructField = match enum_variant_fields(ctx, ei, vi)
+        Some(first) => first
+        None => return strview_empty()
+    if sole == 1 and f.next != null
         return strview_empty()   # `V(x)` over a multi-field variant: the arity error's
     var i: i32 = 0
     while f != null and i < want
@@ -1409,10 +1424,9 @@ fn mangled_generic_arity(m: *Module, p_sv: StrView) -> i32
         return 1
     if p_sv.eq("Result")
         return 2
-    let st: *StructDef = find_generic_struct(m, p_sv)
-    if st != null
-        return count_type_params(st.type_params)
-    return 0
+    match find_generic_struct(m, p_sv)
+        Some(st) => count_type_params(st.type_params)
+        None => 0
 
 # ----------------------------------------------------------------------------
 # Lowering in place (part of's AST-write-back audit)
@@ -1446,7 +1460,7 @@ pub fn rewrite_enum_from_call(mono: @&MonoCtx, m: *Module, e: *Expr)
     if find_local_var_idx(mono, e.left.ident).is_some()
         return
     let name_sv: StrView = enum_from_fn_name(e.left.ident)
-    if find_fn_in_module(m, name_sv) == null
+    if find_fn_in_module(m, name_sv).is_none()
         return
     e.kind = ExprKind.Call
     e.func_name = name_sv
@@ -1473,8 +1487,10 @@ fn variant_fn_requested(mono: @&MonoCtx, name: StrView) -> bool
 pub fn rewrite_variant_fn_value(mono: @&MonoCtx, e: *Expr)
     if e.kind != ExprKind.Member or e.left == null or e.left.kind != ExprKind.Ident
         return
-    let en: *EnumDef = enum_find_node(mono.pctx, e.left.ident)
-    if en == null or en.form != EnumForm.Concrete
+    let en: *EnumDef = match enum_find_node(mono.pctx, e.left.ident)
+        Some(found) => found
+        None => return
+    if en.form != EnumForm.Concrete
         return
     if find_local_var_idx(mono, e.left.ident).is_some()
         return
@@ -1509,16 +1525,6 @@ pub struct IndexBase
     how: IndexReach
     recv: *Expr
     traits: IndexTraits
-
-# The global `name`.  No param or local shadows one: binder_check refuses
-# that before monomorph runs.
-pub fn si_global(m: *Module, name_sv: StrView) -> *GlobalVarDef
-    var g: *GlobalVarDef = m.globals
-    while g != null
-        if g.name.eq(name_sv)
-            return g
-        g = g.next
-    null
 
 # si_check, naming the type as the source spells it (`Pair<i64>`).
 pub fn si_check_shown(ctx: @&ParseCtx, uses: *IndexUses, m: *Module, line: i32, col: i32,
@@ -1642,14 +1648,14 @@ pub fn set_mono_fn_context(mono: @&MonoCtx, f: *FnDef)
 
 # A fn call's callee, whose params type its arguments: the plain fn, or for
 # `f<T>(..)` the generic definition, whose concrete slots (`bytes: [u8]`)
-# type a slice argument as a plain fn's do.
-pub fn slice_callee(m: *Module, e: *Expr) -> *FnDef
+# type a slice argument as a plain fn's do.  None when there is no such fn.
+pub fn slice_callee(m: *Module, e: *Expr) -> Option<*FnDef>
     if e.call_type_suffix.len != 0
         return find_generic_function(m, e.func_name)
-    let f: *FnDef = find_fn_in_module(m, e.func_name)
-    if f == null or f.type_params != null
-        return null
-    return f
+    let f: *FnDef = find_fn_in_module(m, e.func_name)?
+    if f.type_params != null
+        return None
+    Some(f)
 
 # 1 if reading `e` twice gives the same value with no effect: literals, names,
 # fields, and arithmetic, casts and derefs of those.  A call isn't.
@@ -1670,14 +1676,15 @@ pub fn slice_bound_rereadable(e: *Expr) -> bool
             return slice_bound_rereadable(e.right)
     return false
 
-pub fn find_generic_function(m: *Module, name_sv: StrView) -> *FnDef
+# The generic fn named `name_sv`; None when there is none.
+pub fn find_generic_function(m: *Module, name_sv: StrView) -> Option<*FnDef>
     var f: *FnDef = m.functions
     while f != null
         if f.type_params != null
             if f.name.eq(name_sv)
-                return f
+                return Some(f)
         f = f.next
-    return null
+    None
 
 # ============================================================================
 # Type Substitution
@@ -1856,11 +1863,11 @@ pub fn get_type_name_from_suffix(suffix_sv: StrView) -> StrView
 
 # a `*[N]T` field or return keeps N and T through a clone when T is
 # a scalar.  A named T may be the type parameter, so it's dropped, and `x[i]` on
-# one is left unchanged.
-pub fn ptr_array_unless_generic(pa: *Param) -> *Param
+# one is left unchanged: None then, and when there is no `pa`.
+pub fn ptr_array_unless_generic(pa: *Param) -> Option<*Param>
     if pa == null or pa.param_type_name.len > 0
-        return null
-    pa
+        return None
+    Some(pa)
 
 # An array field's element names a struct: `[N]S` or `[N]*S`.
 pub fn array_elem_names_struct(f: *StructField) -> bool
@@ -1989,14 +1996,15 @@ pub fn subst_ptr_ptr_field(cloned: *StructField, subst_type: TypeKind, subst_nam
 # grammars/ritz1.grammar), so a generic impl is one with type params whose
 # type name equals the instantiated struct's base name.  A `$` in the impl's
 # type name is never produced by the parser, so it is not what to look for.  `start` resumes the search after
-# a previous match: a type can have several generic impls.
-pub fn find_generic_impl(start: *ImplBlock, type_name_sv: StrView) -> *ImplBlock
+# a previous match: a type can have several generic impls.  None when no
+# more follow.
+pub fn find_generic_impl(start: *ImplBlock, type_name_sv: StrView) -> Option<*ImplBlock>
     var ib: *ImplBlock = start
     while ib != null
         if ib.type_params != null and ib.type_name.eq(type_name_sv)
-            return ib
+            return Some(ib)
         ib = ib.next
-    return null
+    None
 
 struct WantedMethod
     base: StrView
@@ -2084,14 +2092,21 @@ pub fn want_method(mono: @&MonoCtx, m: *Module, tn: StrView, meth_sv: StrView)
 pub fn collection_instance_name(kind: CollectionKind, suf: StrView) -> StrView
     compile_join2(collection_base_name(kind), suf)
 
+# The fn named `name`: a plain fn, or an impl method by its symbol
+# (`String_from`); None when there is neither.
+pub fn fn_or_method_named(m: *Module, name: StrView) -> Option<*FnDef>
+    match find_fn_in_module(m, name)
+        Some(f) => Some(f)
+        None => find_impl_method_by_symbol(m, name)
+
 # The type a call `f(..)` returns, by name: a plain fn's (or an impl method's
 # by its symbol, `String_from`), or a one-param generic fn's `Base$T` at the
 # call's own suffix (`vec_new<i32>()` -> "Vec$i32").  null when unknown.
 pub fn call_result_type_name(m: *Module, call: *Expr) -> StrView
-    var f: *FnDef = find_fn_in_module(m, call.func_name)
-    if f == null
-        f = find_impl_method_by_symbol(m, call.func_name)
-    if f == null or f.return_type_name.ptr == null or f.return_type_name.len <= 0
+    let f: *FnDef = match fn_or_method_named(m, call.func_name)
+        Some(found) => found
+        None => return strview_empty()
+    if f.return_type_name.ptr == null or f.return_type_name.len <= 0
         return strview_empty()
     if not names_type_param(f.type_params, f.return_type_name)
         return f.return_type_name   # `fn open<S: Store>(..) -> Buffer` is a Buffer whatever S is
@@ -2108,7 +2123,8 @@ pub fn call_result_type_name(m: *Module, call: *Expr) -> StrView
 # The impl block of instance `tn` ("Vec$i32", or a plain "S") that defines
 # `meth`: a generic impl of tn's base, or a concrete one of tn itself.
 # Inherent impls only, unless `traits`: then an `impl Trait for S` too.
-pub fn impl_with_method(m: *Module, tn: StrView, meth: StrView, traits: bool) -> *ImplBlock
+# None when no impl defines it.
+pub fn impl_with_method(m: *Module, tn: StrView, meth: StrView, traits: bool) -> Option<*ImplBlock>
     let base: StrView = match find_dollar_sign(tn)
         Some(d) => tn.take(d)
         None => strview_empty()
@@ -2121,19 +2137,19 @@ pub fn impl_with_method(m: *Module, tn: StrView, meth: StrView, traits: bool) ->
                 hit = not base.is_empty() and ty.eq(base)
             else
                 hit = ty.eq(tn)
-            if hit and impl_method_named(ib, meth) != null
-                return ib
+            if hit and impl_method_named(ib, meth).is_some()
+                return Some(ib)
         ib = ib.next
-    null
+    None
 
-# The method of `ib` named `meth`, or null.
-pub fn impl_method_named(ib: *ImplBlock, meth: StrView) -> *FnDef
+# The method of `ib` named `meth`; None when it has none.
+pub fn impl_method_named(ib: *ImplBlock, meth: StrView) -> Option<*FnDef>
     var f: *FnDef = ib.methods
     while f != null
         if f.name.eq(meth)
-            return f
+            return Some(f)
         f = f.next
-    null
+    None
 
 # an untyped receiver becomes the typed one it means: bare `self`
 # (param_self) is `self: T`, and bare `self:&` (param_self_lent) is `self:& T`,
@@ -2154,43 +2170,54 @@ pub fn name_untyped_self(p: *Param, type_name_sv: StrView)
 pub fn monomorph_errors(mono: @&MonoCtx) -> i32
     mono.mono_errors
 
+# The file a recursive-instance error is located in: `def_file` when it is
+# known, else the struct index's file, else `<input>`.
+fn eprint_instance_file(mono: @&MonoCtx, def_file: StrView)
+    if def_file.len > 0
+        eprints(def_file)
+    else if mono.index_uses.file.ptr != null
+        eprints(mono.index_uses.file)
+    else
+        eprints("<input>")
+
+fn eprint_recursion_head(name: StrView)
+    eprints(": error: instantiating `")
+    eprints(name)
+    eprints("` recurses: ")
+
 # `name` is still being instantiated MAX_INSTANCE_DEPTH
 # generations deep.  Located at its first generic impl, whose methods are what
 # name the deeper instance.  Without one, a generic fn `f<T>` calling
 # `f<Cell<T>>` is located at the fn's definition, as ritz0 does
 # (monomorph.py, _recursion_error): a top-level fn starts at column 1.
 pub fn refuse_recursive_instance(mono: @&MonoCtx, m: *Module, name: StrView)
-    let ib: *ImplBlock = find_generic_impl(m.impls, name)
-    var fd: *FnDef = null
-    if ib == null
-        fd = find_generic_function(m, name)
-    if ib != null and ib.def_file.len > 0
-        eprints(ib.def_file)
-    else if fd != null and fd.def_file.len > 0
-        eprints(fd.def_file)
-    else if mono.index_uses.file.ptr != null
-        eprints(mono.index_uses.file)
-    else
-        eprints("<input>")
-    if ib != null
-        eprint_char(':')
-        eprint_i64(ib.impl_span.line as i64)
-        eprint_char(':')
-        eprint_i64(ib.impl_span.col as i64)
-    else if fd != null and fd.line > 0
-        eprint_char(':')
-        eprint_i64(fd.line as i64)
-        eprints(":1")
-    eprints(": error: instantiating `")
-    eprints(name)
-    eprints("` recurses: ")
-    if ib != null
-        eprints(name)
-        eprint_char('<')
-        eprints(name)
-        eprints("<...>> names a deeper instance at every level (stopped after ")
-    else
-        eprints("each instance names a deeper one (stopped after ")
+    match find_generic_impl(m.impls, name)
+        Some(ib) =>
+            eprint_instance_file(mono, ib.def_file)
+            eprint_char(':')
+            eprint_i64(ib.impl_span.line as i64)
+            eprint_char(':')
+            eprint_i64(ib.impl_span.col as i64)
+            eprint_recursion_head(name)
+            eprints(name)
+            eprint_char('<')
+            eprints(name)
+            eprints("<...>> names a deeper instance at every level (stopped after ")
+        None =>
+            var file: StrView = strview_empty()
+            var line: i32 = 0
+            match find_generic_function(m, name)
+                Some(fd) =>
+                    file = fd.def_file
+                    line = fd.line
+                None => pass
+            eprint_instance_file(mono, file)
+            if line > 0
+                eprint_char(':')
+                eprint_i64(line as i64)
+                eprints(":1")
+            eprint_recursion_head(name)
+            eprints("each instance names a deeper one (stopped after ")
     eprint_i64(MAX_INSTANCE_DEPTH as i64)
     eprints(")\n")
     mono.mono_errors += 1
