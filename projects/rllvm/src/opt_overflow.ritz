@@ -92,16 +92,12 @@ fn bump(counts: @&HashMap<StrView, i64>, key: StrView)
 fn expand_fn(m: @&Module, f: @Function) -> bool
     # Every read of each local, and those that are a field read: a call is
     # expanded only when nothing else reads its aggregate.
-    var reads: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    let reads: HashMap<StrView, i64> = count_reads(m, f)
     var field_reads: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
     for b in 0..f.nblocks
         let blk: Block = m.blocks.get(f.first_block + b)
         for k in 0..blk.count
             let inst: Inst = m.insts.get(blk.first + k)
-            for j in 0..inst.count
-                let bare: StrView = local_bare(m, operand(m, @inst, j))
-                if bare.len > 0
-                    bump(@&reads, bare)
             if field_read(m, @inst).is_some()
                 bump(@&field_reads, local_bare(m, operand(m, @inst, 0)))
     var sums: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
@@ -347,3 +343,140 @@ fn compare(m: @&Module, pred: StrView, lhs: i64, rhs: i64, keep: @&Vec<i64>) -> 
     ops.push(rhs)
     keep.push(emit(m, inst, @ops))
     vid
+
+# The compare of a checked sum whose branch comes next reads the overflow
+# flag the sum left (OVERFLOWED) in place of the instructions that work it
+# out. The lowering keeps the three together. Run on the way to it: LLVM IR
+# has no such predicate, so no other pass or printer may see one.
+pub fn jump_on_overflow(m: @&Module)
+    for fi in 0..m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        let reads: HashMap<StrView, i64> = count_reads(m, @f)
+        for b in 0..f.nblocks
+            let bi: i64 = f.first_block + b
+            let blk: Block = m.blocks.get(bi)
+            if not ends_on_compare(m, @blk, @reads)
+                continue
+            match checked_sum(m, @blk, @reads)
+                Some(sum) => read_overflow(m, bi, sum)
+                None => pass
+
+# How many operands read each local of `f`.
+fn count_reads(m: @Module, f: @Function) -> HashMap<StrView, i64>
+    var reads: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            let inst: Inst = m.insts.get(blk.first + k)
+            for j in 0..inst.count
+                let bare: StrView = local_bare(m, operand(m, @inst, j))
+                if bare.len > 0
+                    bump(@&reads, bare)
+    reads
+
+# Does `blk` end in an icmp and a branch that is its only reader? The lowering
+# makes a compare again at each branch that reads it, and the flags of a sum
+# are gone by the next block.
+fn ends_on_compare(m: @Module, blk: @Block, reads: @HashMap<StrView, i64>) -> bool
+    if blk.count < 3
+        return false
+    let term: Inst = m.insts.get(blk.first + blk.count - 1)
+    let ci: Inst = m.insts.get(blk.first + blk.count - 2)
+    if term.op != Opcode.Br or term.count != 3 or ci.op != Opcode.ICmp
+        return false
+    let cond: StrView = sigil_name(ci.name)
+    local_bare(m, operand(m, @term, 0)).eq(cond) and reads.get(cond).unwrap_or(0) == 1
+
+# The position in `blk` of the i32 or i64 sum whose signed overflow the
+# compare at the end of `blk` tests, with nothing between them but the
+# instructions that say so.
+fn checked_sum(m: @Module, blk: @Block, reads: @HashMap<StrView, i64>) -> Option<i64>
+    let k: i64 = blk.count - 2
+    let ci: Inst = m.insts.get(blk.first + k)
+    let bits: i64 = value_bits(m, operand(m, @ci, 0))
+    if bits != 32 and bits != 64
+        return None
+    if passes_bound(m, @m.insts[blk.first + k - 1], @ci, bits)
+        return Some(k - 1)
+    if k >= 4 and flips_sign(m, blk.first + k - 4, reads)
+        return Some(k - 4)
+    None
+
+# Is `ci` true just when `sum`, a value and a constant, overflowed? It
+# compares the sum with the value, or the value with the last one the
+# constant can be added to.
+fn passes_bound(m: @Module, sum: @Inst, ci: @Inst, bits: i64) -> bool
+    let step: i64 = match step_of(m, sum)
+        Some(n) => canon(n, bits)
+        None => return false
+    let up: bool = ci.pred.eq("sgt")
+    if step == 0 or not (up or ci.pred.eq("slt"))
+        return false
+    let least: i64 = 0 - signed_max(bits) - 1
+    # x - least is x + least, but overflows for the opposite x.
+    if sum.op == Opcode.Sub and step == least
+        return false
+    let x: StrView = local_bare(m, operand(m, sum, 0))
+    let l: StrView = local_bare(m, operand(m, ci, 0))
+    if x.len == 0
+        return false
+    match int_of(m, operand(m, ci, 1))
+        Some(bound) =>
+            let last: i64 = if up then signed_max(bits) else least
+            return l.eq(x) and up == (step > 0) and canon(bound, bits) == last - step
+        None => pass
+    l.eq(sigil_name(sum.name)) and local_bare(m, operand(m, ci, 1)).eq(x) and up == (step < 0)
+
+# Are the five instructions from `at` a sum and what sign_flip makes of it?
+fn flips_sign(m: @Module, at: i64, reads: @HashMap<StrView, i64>) -> bool
+    let sum: Inst = m.insts.get(at)
+    let one: Inst = m.insts.get(at + 1)
+    let two: Inst = m.insts.get(at + 2)
+    let both: Inst = m.insts.get(at + 3)
+    let ci: Inst = m.insts.get(at + 4)
+    if sum.op != Opcode.Add and sum.op != Opcode.Sub
+        return false
+    for inst in [one, two, both]
+        if reads.get(sigil_name(inst.name)).unwrap_or(0) != 1
+            return false
+    let a: StrView = local_bare(m, operand(m, @sum, 0))
+    let b: StrView = local_bare(m, operand(m, @sum, 1))
+    let s: StrView = sigil_name(sum.name)
+    let other: StrView = if sum.op == Opcode.Sub then a else s
+    let moved: bool = pairs(m, @one, Opcode.Xor, a, s) and pairs(m, @two, Opcode.Xor, b, other)
+    let swapped: bool = pairs(m, @two, Opcode.Xor, a, s) and pairs(m, @one, Opcode.Xor, b, other)
+    if not (moved or swapped)
+        return false
+    if not pairs(m, @both, Opcode.And, sigil_name(one.name), sigil_name(two.name))
+        return false
+    let zero: bool = int_of(m, operand(m, @ci, 1)).unwrap_or(1) == 0
+    ci.pred.eq("slt") and zero and local_bare(m, operand(m, @ci, 0)).eq(sigil_name(both.name))
+
+# Is `inst` an `op` of the locals `a` and `b`, either way round?
+fn pairs(m: @Module, inst: @Inst, op: Opcode, a: StrView, b: StrView) -> bool
+    if inst.op != op or a.len == 0 or b.len == 0
+        return false
+    let l: StrView = local_bare(m, operand(m, inst, 0))
+    let r: StrView = local_bare(m, operand(m, inst, 1))
+    (l.eq(a) and r.eq(b)) or (l.eq(b) and r.eq(a))
+
+# Block `bi` without what is between the sum at `sum` and the compare at its
+# end, which now reads the flag that sum leaves.
+fn read_overflow(m: @&Module, bi: i64, sum: i64)
+    let blk: Block = m.blocks.get(bi)
+    let at: i64 = blk.first + blk.count - 2
+    var ci: Inst = m.insts.get(at)
+    ci.pred = OVERFLOWED
+    m.insts.set(at, ci)
+    let made: Inst = m.insts.get(blk.first + sum)
+    let vid: i64 = add_local(m, m.values.get(operand(m, @made, 0)).ty, made.name)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(vid)
+    ops.push(vid)
+    set_ops(m, at, @ops)
+    var keep: Vec<i64> = vec_new<i64>()
+    for k in 0..(sum + 1)
+        keep.push(blk.first + k)
+    keep.push(at)
+    keep.push(at + 1)
+    rebuild_block(m, bi, @keep)

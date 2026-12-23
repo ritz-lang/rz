@@ -604,3 +604,273 @@ out:
 }
 """ + main_of("@f(i64 1, i64 5)", "@f(i64 2, i64 5)", "@f(i64 9, i64 5)", "@f(i64 0, i64 5)", "@f(i64 9, i64 8)")
     same_as_clang(rllvm_bin, tmp_path, "switch", text, level)
+
+
+WALK = """
+@c = global { i64, ptr } { i64 30, ptr null }
+@b = global { i64, ptr } { i64 20, ptr @c }
+@a = global { i64, ptr } { i64 10, ptr @b }
+define i64 @f(ptr %from, i64 %k) noinline {
+entry:
+  br label %head
+head:
+  %p = phi ptr [ %from, %entry ], [ %next, %body ]
+  %t = phi i64 [ %k, %entry ], [ %t1, %body ]
+  %more = icmp ne ptr %p, null
+  br i1 %more, label %body, label %out
+body:
+  %v = load i64, ptr %p
+  %m = mul i64 %t, %t
+  %t1 = xor i64 %m, %v
+  %q = getelementptr i8, ptr %p, i64 8
+  %next = load ptr, ptr %q
+  br label %head
+out:
+  ret i64 %t
+}
+""" + main_of("@f(ptr @a, i64 3)", "@f(ptr @c, i64 5)", "@f(ptr null, i64 7)")
+
+
+def test_a_load_takes_the_register_of_the_base_it_reads_last(rllvm_bin, tmp_path):
+    """The next pointer is loaded over the one it is read through."""
+    f = objdump(same_as_clang(rllvm_bin, tmp_path, "walk", HEAD + PRINTF + WALK), "f")
+    assert re.search(r"\bmov\s+0x8\((%\w+)\),\1\b", f), f
+
+
+@LEVELS
+@pytest.mark.parametrize("width", [8, 16, 32, 64])
+@pytest.mark.parametrize("k", [24, -7, 100])
+def test_a_product_by_a_constant_is_one_instruction(rllvm_bin, tmp_path, width, k, level):
+    text = HEAD + PRINTF + f"""
+define i64 @f(i{width} %x) noinline {{
+entry:
+  %p = mul i{width} %x, {k}
+  %q = xor i{width} %p, %x
+  store volatile i{width} %q, ptr @seen
+  %w = load volatile i64, ptr @seen
+  ret i64 %w
+}}
+@seen = global i64 0
+""" + main_of(f"@f(i{width} 5)", f"@f(i{width} -3)", f"@f(i{width} 93)")
+    f = objdump(same_as_clang(rllvm_bin, tmp_path, "times", text, level), "f")
+    assert re.search(r"\bimul\s+\$0x\w+,%\w+,%\w+", f), f
+
+
+@LEVELS
+@pytest.mark.parametrize("width", [8, 16])
+def test_a_narrow_product_by_a_constant_keeps_only_its_bits(rllvm_bin, tmp_path, width, level):
+    text = HEAD + PRINTF + f"""
+define i64 @f(i{width} %x) noinline {{
+entry:
+  %p = mul i{width} %x, 24
+  %w = zext i{width} %p to i64
+  ret i64 %w
+}}
+""" + main_of(f"@f(i{width} 5)", f"@f(i{width} -3)", f"@f(i{width} 93)")
+    same_as_clang(rllvm_bin, tmp_path, "narrow", text, level)
+
+
+def test_a_product_by_a_wide_constant_is_whole(rllvm_bin, tmp_path):
+    text = HEAD + PRINTF + """
+define i64 @f(i64 %x) noinline {
+entry:
+  %p = mul i64 %x, 4294967295
+  %q = mul i64 %p, 1099511628211
+  ret i64 %q
+}
+""" + main_of("@f(i64 5)", "@f(i64 -3)")
+    same_as_clang(rllvm_bin, tmp_path, "wide", text)
+
+
+EDGES = {32: 2**31 - 1, 64: 2**63 - 1}
+
+
+def checked(op: str, width: int, right: str) -> str:
+    return f"""
+declare {{i{width}, i1}} @llvm.{op}.with.overflow.i{width}(i{width}, i{width})
+define i{width} @f(i{width} %x, i{width} %y) noinline {{
+entry:
+  %r = call {{i{width}, i1}} @llvm.{op}.with.overflow.i{width}(i{width} %x, i{width} {right})
+  %v = extractvalue {{i{width}, i1}} %r, 0
+  %o = extractvalue {{i{width}, i1}} %r, 1
+  br i1 %o, label %bad, label %good
+bad:
+  ret i{width} 111
+good:
+  ret i{width} %v
+}}
+define i64 @g(i64 %x, i64 %y) noinline {{
+entry:
+  %a = trunc i64 %x to i{width}
+  %b = trunc i64 %y to i{width}
+  %r = call i{width} @f(i{width} %a, i{width} %b)
+  %w = sext i{width} %r to i64
+  ret i64 %w
+}}
+""".replace("trunc i64 %x to i64", "add i64 %x, 0").replace("trunc i64 %y to i64", "add i64 %y, 0").replace(
+        "sext i64 %r to i64", "add i64 %r, 0")
+
+
+@pytest.mark.parametrize("width", [32, 64])
+@pytest.mark.parametrize("op", ["sadd", "ssub"])
+@pytest.mark.parametrize("right", ["%y", "1", "-1", "40", "-3", "MIN", "MAX", "0"])
+def test_a_checked_sum_jumps_on_its_own_overflow(rllvm_bin, tmp_path, op, width, right):
+    top = EDGES[width]
+    k = right.replace("MIN", str(-top - 1)).replace("MAX", str(top))
+    ends = [0, 1, -1, 39, 40, -2, top, top - 1, top - 2, top - 39, top - 40, -top - 1, -top, -top + 1, -top + 2]
+    calls = main_of(*[f"@g(i64 {x}, i64 {y})" for x in ends for y in (ends if right == "%y" else [0])])
+    f = objdump(same_as_clang(rllvm_bin, tmp_path, "sum", HEAD + PRINTF + checked(op, width, k) + calls), "f")
+    if right in ("%y", "1", "-1", "40", "-3"):
+        assert re.search(r"\bjn?o\b", f), f
+        assert not re.search(r"\bcmp\b|\btest\b|\bxor\b", f), f
+
+
+# A compare that looks like a sum's own and is not: true when it did not
+# overflow, or about another value.
+NOT_OVERFLOW = {
+    "other-way": ("add i64 %x, 5", "icmp sgt i64 %s, %x"),
+    "not-the-operand": ("add i64 %x, 5", "icmp slt i64 %s, %y"),
+    "backwards": ("add i64 %x, 5", "icmp slt i64 %x, %s"),
+    "down": ("sub i64 %x, 5", "icmp slt i64 %s, %x"),
+    "bound-of-more": ("add i64 %x, 5", "icmp sgt i64 %x, 9223372036854775803"),
+    "nothing": ("add i64 %x, 0", "icmp slt i64 %s, %x"),
+    "another-value": ("add i64 %x, 5", "icmp slt i64 %y, %x"),
+    "bound-past-the-end": ("add i64 %x, -1", "icmp sgt i64 %x, -9223372036854775808"),
+}
+
+
+@pytest.mark.parametrize("why", NOT_OVERFLOW)
+def test_a_compare_beside_a_sum_is_kept(rllvm_bin, tmp_path, why):
+    add, cmp = NOT_OVERFLOW[why]
+    text = HEAD + PRINTF + f"""
+define i64 @f(i64 %x, i64 %y) noinline {{
+entry:
+  %s = {add}
+  %z = {cmp}
+  br i1 %z, label %past, label %in
+past:
+  ret i64 %x
+in:
+  ret i64 %s
+}}
+""" + main_of(*[f"@f(i64 {x}, i64 {y})" for x in (0, 7, -7, *[2**63 - n for n in (1, 2, 4, 5, 6, 7)], -2**63, -2**63 + 4)
+                for y in (0, 3)])
+    f = objdump(same_as_clang(rllvm_bin, tmp_path, why, text), "f")
+    assert not re.search(r"\bjn?o\b", f), f
+
+
+@pytest.mark.parametrize("level", ["-O1", "-O2"])
+@pytest.mark.parametrize("width", [32, 64])
+@pytest.mark.parametrize("op", ["add", "sub"])
+@pytest.mark.parametrize("test", ["sgt i{w} %s, %x", "slt i{w} %x, 0"])
+def test_the_least_integer_taken_away_overflows_the_other_way(rllvm_bin, tmp_path, test, op, width, level):
+    """x - MIN and x + MIN are one value, and overflow for opposite x."""
+    least = -EDGES[width] - 1
+    text = HEAD + PRINTF + f"""
+define i64 @f(i64 %wide) noinline {{
+entry:
+  %x = trunc i64 %wide to i{width}
+  %s = {op} i{width} %x, {least}
+  %z = icmp {test.format(w=width)}
+  br i1 %z, label %past, label %in
+past:
+  ret i64 77
+in:
+  %r = sext i{width} %s to i64
+  ret i64 %r
+}}
+""".replace("trunc i64 %wide to i64", "add i64 %wide, 0").replace("sext i64 %s to i64", "add i64 %s, 0")
+    text += main_of(*[f"@f(i64 {x})" for x in (0, 1, -1, 7, -7, least, least + 1, -least - 1)])
+    same_as_clang(rllvm_bin, tmp_path, "least", text, level)
+
+
+@pytest.mark.parametrize("width", [8, 16])
+@pytest.mark.parametrize("cmp", ["slt i{w} %s, %x", "sgt i{w} %x, {bound}"])
+def test_a_narrow_sum_overflows_at_its_own_width(rllvm_bin, tmp_path, cmp, width):
+    top = 2 ** (width - 1) - 1
+    text = HEAD + PRINTF + f"""
+define i64 @f(i64 %wide) noinline {{
+entry:
+  %x = trunc i64 %wide to i{width}
+  %s = add i{width} %x, 5
+  %z = icmp {cmp.format(w=width, bound=top - 5)}
+  br i1 %z, label %past, label %in
+past:
+  ret i64 777
+in:
+  %r = sext i{width} %s to i64
+  ret i64 %r
+}}
+""" + main_of(*[f"@f(i64 {x})" for x in (0, -1, -5, top, top - 4, top - 5, -top - 1)])
+    same_as_clang(rllvm_bin, tmp_path, "narrow", text)
+
+
+AGAIN = {
+    "a-value": "  %c = zext i1 %z to i64\n  %d = xor i64 %c, %v\n  ret i64 %d\n",
+    "a-branch": "  %m = mul i64 %v, 3\n  br i1 %z, label %yes, label %no\nyes:\n  ret i64 %m\nno:\n  ret i64 %v\n",
+    "a-branch-past-a-sum": (
+        "  %t = add i64 %y, %v\n  store volatile i64 %t, ptr @seen\n  br i1 %z, label %yes, label %no\n"
+        "yes:\n  ret i64 %y\nno:\n  ret i64 %v\n"),
+}
+
+
+@pytest.mark.parametrize("level", ["-O1", "-O2"])
+@pytest.mark.parametrize("reader", AGAIN)
+def test_an_overflow_read_again_in_another_block_is_the_first_sums(rllvm_bin, tmp_path, reader, level):
+    """The flags are long gone there: a branch may not test them again."""
+    text = HEAD + PRINTF + """
+@seen = global i64 0
+define i64 @f(i64 %x, i64 %y) noinline {
+entry:
+  %s = add i64 %x, 5
+  %z = icmp slt i64 %s, %x
+  br i1 %z, label %past, label %in
+past:
+  store volatile i64 70, ptr @seen
+  br label %join
+in:
+  store volatile i64 %s, ptr @seen
+  br label %join
+join:
+  %v = load volatile i64, ptr @seen
+""" + AGAIN[reader] + "}\n" + main_of(
+        *[f"@f(i64 {x}, i64 {y})" for x in (0, -5, 2**63 - 1, 2**63 - 5, 2**63 - 6, -2**63) for y in (0, 2**63 - 1)])
+    same_as_clang(rllvm_bin, tmp_path, "again", text, level)
+
+
+# The sign test of a sum, with one part of it changed or read again.
+SIGN = ("%a = xor i64 %x, %s", "%b = xor i64 %y, %s", "%c = and i64 %a, %b", "%z = icmp slt i64 %c, 0", "ret i64 %s")
+NEAR_SIGN = {
+    "the-check": {},
+    "sub-parts": {1: "%b = xor i64 %x, %y"},
+    "or": {2: "%c = or i64 %a, %b"},
+    "twice": {1: "%b = xor i64 %x, %s"},
+    "other-bound": {3: "%z = icmp slt i64 %c, 1"},
+    "other-sense": {3: "%z = icmp sgt i64 %c, 0"},
+    "read-again": {4: "ret i64 %c"},
+    "part-read-again": {4: "ret i64 %a"},
+}
+
+
+@pytest.mark.parametrize("op", ["add", "sub"])
+@pytest.mark.parametrize("why", NEAR_SIGN)
+def test_only_a_whole_sign_test_is_an_overflow(rllvm_bin, tmp_path, why, op):
+    one, two, both, test, out = [NEAR_SIGN[why].get(k, line) for k, line in enumerate(SIGN)]
+    text = HEAD + PRINTF + f"""
+define i64 @f(i64 %x, i64 %y) noinline {{
+entry:
+  %s = {op} i64 %x, %y
+  {one}
+  {two}
+  {both}
+  {test}
+  br i1 %z, label %past, label %in
+past:
+  ret i64 77
+in:
+  {out}
+}}
+""" + main_of(*[f"@f(i64 {x}, i64 {y})" for x in (0, 7, -7, 2**63 - 1, -2**63) for y in (0, 3, -3, 2**63 - 1, -2**63)])
+    f = objdump(same_as_clang(rllvm_bin, tmp_path, why, text), "f")
+    is_check = (op, why) in (("add", "the-check"), ("sub", "sub-parts"))
+    assert bool(re.search(r"\bjn?o\b", f)) == is_check, f
