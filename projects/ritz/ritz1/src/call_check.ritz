@@ -363,10 +363,41 @@ fn cc_ptr_ptr_struct(sm: @&Sema, a: *Expr) -> Option<StrView>
         return None
     Some(t.name)
 
+# True for a struct that holds a run of elements: a Span slot views a Vec's
+# (coerce_array_to_span), and a Span or StrView is refused in other words.
+fn cc_is_run(name: StrView) -> bool
+    name.starts_with("Vec$") or name.starts_with("Span$") or name.eq("StrView")
+
+# True if the pointer `a` surely points at a scalar or another pointer, so it
+# carries no length.  False for one at an array, which a Span or StrView views
+# (N is in its type), and for one Sema can't type.
+fn cc_points_at_scalar(sm: @&Sema, a: *Expr) -> bool
+    if a.kind == ExprKind.If
+        return cc_arms_point_at_scalar(sm, a.args as *MatchArm)
+    if cc_is_scalar_or_pointer(sbk_pointee(sm, a))
+        return true
+    # `*pp` of a `**T`, down to its T.
+    match sbk_ptr_depth(sm, a)
+        Some(d) => return d.levels > 1 or cc_is_scalar_or_pointer(ptr_ptr_slot_inner(d.slot))
+        None => pass
+    var t: SemaTy
+    sema_is_ptr_kind(sema_expr_ty(sm, a, @t)) and cc_is_scalar_or_pointer(t.pointee)
+
+fn cc_is_scalar_or_pointer(t: TypeKind) -> bool
+    t == TypeKind.PtrPtr or sema_is_ptr_kind(t) or primitive_name_len(t) > 0
+
+# True if each arm of an `if` value is a pointer cc_points_at_scalar vouches for.
+fn cc_arms_point_at_scalar(sm: @&Sema, arms: *MatchArm) -> bool
+    var arm: *MatchArm = arms
+    while arm != null
+        if arm.is_pass or arm.body == null or not cc_points_at_scalar(sm, arm.body)
+            return false
+        arm = arm.next
+    arms != null
+
 # What `a` is when it can't be the by-value struct `want`, in words; an empty
 # view when it can be, or Sema can't tell.
 fn cc_not_a_struct(sm: @&Sema, a: *Expr, want_sv: StrView) -> StrView
-    var want_len: i32 = want_sv.len as i32
     match a.kind
         ExprKind.NilLit =>
             return "`null`"
@@ -384,9 +415,6 @@ fn cc_not_a_struct(sm: @&Sema, a: *Expr, want_sv: StrView) -> StrView
         Bool => return "a `bool`"
         Ptr => pass
         Unsure | Other | Bad => return strview_empty()
-    # A Span is built from `@a` / `@v` (coerce_array_to_span).
-    if want_len > 5 and want_sv.starts_with("Span$")
-        return strview_empty()
     # A `c:& C` local reads as the C it borrows: another struct than
     # `want` is let_check's.
     if cc_lent(sm, a) != null
@@ -395,15 +423,11 @@ fn cc_not_a_struct(sm: @&Sema, a: *Expr, want_sv: StrView) -> StrView
     if pointee.ptr != null
         if pointee.eq(want_sv)
             return strview_empty()   # ref_check's "doesn't fit a by-value slot"
+        if want_sv.starts_with("Span$") and cc_is_run(pointee)
+            return strview_empty()
         return "a pointer"
-    if cc_ptr_ptr_struct(sm, a).is_some()
+    if cc_ptr_ptr_struct(sm, a).is_some() or cc_points_at_scalar(sm, a)
         return "a pointer"
-    # A local `*u8` / `*i32` ...: a pointer to no struct at all.  A `*[N]u8`
-    # makes a StrView in ritz0, so a pointer to an array isn't judged.
-    if a.kind == ExprKind.Ident
-        let v: *SemaVar = sema_find_local(sm, a.ident)
-        if v != null and v.lent == null and v.kind == TypeKind.Ptr and v.pointee != TypeKind.Struct and v.pointee != TypeKind.Void and v.pointee != TypeKind.Array and v.pointee != TypeKind.Unknown
-            return "a pointer"
     strview_empty()
 
 # The known struct `a` is a value of, or an empty view.
@@ -758,13 +782,30 @@ pub fn slot_kind_fit(sm: @&Sema, a: *Expr, t: TypeKind, name_sv: StrView, pointe
             let v: SlotFit = skf_value(sm, a)
             skf_verdict(slot, v, skf_scalar_slot(@slot, @v, t, name_sv))
 
+# The value side of `a`, refused by a struct slot: as skf_value, with the type
+# of an `if`'s arms and of the address of a pointer (`@*u8`) spelled too.
+fn skf_refused_value(sm: @&Sema, a: *Expr) -> SlotFit
+    if a.kind == ExprKind.If and a.args != null
+        let first: *MatchArm = a.args as *MatchArm
+        if first.body != null
+            return skf_refused_value(sm, first.body)
+    let v: SlotFit = skf_value(sm, a)
+    if v.value_class != ValueClass.Unknown or a.kind != ExprKind.Unary or a.operand == null
+        return v
+    var held: SlotFit = skf_value(sm, a.operand)
+    if held.value_class != ValueClass.Ptr
+        return v
+    held.value_depth += 1
+    held.value_ref = skf_ref_kind(a, TypeKind.Ptr)
+    held
+
 # Value `a` in the struct slot `slot`, named `name_sv`.
 fn skf_struct_slot(sm: @&Sema, a: *Expr, slot: SlotFit, name_sv: StrView, other: i32) -> SlotFit
     # A C-string literal into a StrView / `Span<u8>` is literal_slot's.
     if a.kind == ExprKind.CstringLit and skf_is_view(name_sv)
         return slot
     if cc_not_a_struct(sm, a, name_sv).ptr != null
-        return skf_verdict(slot, skf_value(sm, a), SlotMisfit.Agg)
+        return skf_verdict(slot, skf_refused_value(sm, a), SlotMisfit.Agg)
     if other == 0 or a.kind == ExprKind.Cast
         return slot
     let sv: SlotFit = skf_value(sm, a)
@@ -1970,19 +2011,15 @@ fn ca_strview(p: *Param) -> bool
     p.param_type == TypeKind.Struct and p.param_type_name.eq("StrView")
 
 # 1 when `arg`, into the StrView `p`, is a `[N]u8` / `[N]i8` (bare, `@a`, or a
-# `*[N]u8` local, param or field): ritz0 makes it the StrView (strview_array_src).
+# `*[N]u8`): ritz0 makes it the StrView (strview_array_src).
 # 2 when it is `@a` or a `*[N]T` of another element: ritz0's "Type of #1 arg
 # mismatch" (the emitter's strview_wrong_array).
 fn ca_strview_array(sm: @&Sema, arg: *Expr, p: *Param) -> i32
     if not ca_strview(p)
         return 0
-    if arg.kind == ExprKind.Ident or arg.kind == ExprKind.Member
-        match ca_array_ptr_shape(sm, arg)
-            Some(p_src) =>
-                if ty_int_bits(p_src.leaf) == 8
-                    return 1
-                return 2
-            None => pass
+    match ca_array_ptr_shape(sm, arg)
+        Some(p_src) => return if ty_int_bits(p_src.leaf) == 8 then 1 else 2
+        None => pass
     var x: *Expr = arg
     let addr: i32 = (x.kind == ExprKind.Unary and (x.op == OpKind.Addr or x.op == OpKind.AddrMut) and x.operand != null) as i32
     if addr == 1
