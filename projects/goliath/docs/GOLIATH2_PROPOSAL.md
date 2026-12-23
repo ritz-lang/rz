@@ -945,9 +945,9 @@ stay encrypted on a running machine: their keys are not in memory, so not
 even a compromised kernel can read them. The kernel does hold every key
 that is loaded (Harland `USERS.md`, "What keys don't cover").
 
-**Cipher.** AEAD is ChaCha20-Poly1305, which `cryptosec` has. Its
-software AES uses table lookups and is not constant-time
-(`aes.ritz:101`), so AES-GCM is not offered. Key derivation is
+**Cipher.** AEAD is ChaCha20-Poly1305, which `cryptosec` has. AES-GCM is
+not offered: when the format was chosen, `cryptosec`'s software AES used
+table lookups and was not constant-time. Key derivation is
 HKDF-SHA256, a passphrase becomes a key through Argon2id, and sharing
 uses X25519 sealed boxes. All of them are in `cryptosec`. The 16-byte tag
 follows the ciphertext, counts in the Ref's stored length, and is covered

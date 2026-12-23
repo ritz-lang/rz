@@ -112,8 +112,12 @@ fn fuzz_frame_body(input: [u8]) -> i32
 
 ## What cannot be proved this way
 
-- **Time.** A `SECRET` primitive that leaks through how long a comparison
-  takes has no honest unit test. Fix it as an F4 finding (`ct_eq`, the
+- **Time on a clock.** A stopwatch is not an honest unit test. What makes the
+  time vary is provable: `trace_of` in
+  `projects/cryptosec/test/support/ct_trace.ritz` single-steps a call and
+  hashes the instructions it runs and the read-only data it reads, and two
+  secrets must give equal traces (`test_sec_aes.ritz`). Where that does not
+  fit, fix it as an F4 finding (`ct_eq`, the
   attacker's bytes first) and record the chain as `sealed` with the diff as
   its proof. A leak through an error value or an output is provable: assert
   the bytes are not there.

@@ -64,7 +64,10 @@ None of them is input validation. In a server, one request stopping the
 process is the whole impact.
 
 **SECRET.** Compare with `ct_eq`, the attacker's bytes first. Anything else
-answers "how many leading bytes were right?" in time. A secret also leaks by
+answers "how many leading bytes were right?" in time. So does a branch on a
+secret bit, and a table indexed by a secret byte tells a co-resident observer
+of the cache which entry was read: use the hardware instruction or a bitsliced
+form (`cryptosec.aes_ct`). A secret also leaks by
 being named in an `Err`, printed, or left in a buffer the next request reads.
 
 **RAW.** Inside the type that owns the memory, find the invariant between

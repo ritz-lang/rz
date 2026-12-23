@@ -445,7 +445,7 @@ A small-order peer public key (e.g. all zeros) forces the all-zero shared secret
 
 **Fix:** Extract `aes_encrypt_round(state, rk)` and `aes_decrypt_round(state, rk)` helpers. Both key sizes call the same helper parameterized by round count.
 
-**Resolved for `aes.ritz` (AGAST #2588):** `aes_encrypt_rounds` / `aes_decrypt_rounds` (software) and `aes_*_rounds_ni` (AES-NI) take the round count. The AES-GCM 128/256 loops remain: AGAST #4086.
+**Resolved (AGAST #2588, #4086, #7048):** one software body (`aes_ct.ritz`, bitsliced and constant-time) and one AES-NI body serve both key sizes, and `aes_gcm.ritz` has one body per direction over a shared `gctr`.
 
 ---
 

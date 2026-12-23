@@ -4,13 +4,15 @@
 # AES-GCM provides authenticated encryption with associated data (AEAD).
 # It combines AES in counter mode for encryption with GHASH for authentication.
 #
-# This implementation supports PCLMULQDQ hardware acceleration for GHASH
-# when available (detected via CPUID at runtime).
+# AES and GHASH use AES-NI and PCLMULQDQ on a CPU that has them (detected with
+# CPUID at run time) and constant-time software otherwise.
 
 import aes
 import cpuid
 import crypto_error
 import mem
+import ritzlib.endian
+import ritzlib.int_ops { int_min }
 import ritzlib.span
 
 # =============================================================================
@@ -93,6 +95,21 @@ fn bitrev64(x: u64) -> u64
     r = (r >> 32) | (r << 32)
     return r
 
+# x^128 times `word`, modulo the field's polynomial: its low 64 bits.
+fn gf128_fold(word: u64) -> u64
+    word ^ (word << 1) ^ (word << 2) ^ (word << 7)
+
+# The 256-bit product [z3:z2:z1:z0] of two bit-reversed elements, reduced
+# modulo x^128 + x^7 + x^2 + x + 1 and back in GHASH's bit order.
+fn gf128_reduce(z0: u64, z1: u64, z2: u64, z3: u64) -> GF128
+    # z2 (bits 128-191) and z3 (bits 192-255), then what z3 carries past 127.
+    let carry: u64 = (z3 >> 63) ^ (z3 >> 62) ^ (z3 >> 57)
+    let low: u64 = z0 ^ gf128_fold(z2) ^ gf128_fold(carry)
+    let high: u64 = z1 ^ gf128_fold(z3) ^ (z2 >> 63) ^ (z2 >> 62) ^ (z2 >> 57)
+
+    # Reversing all 128 bits swaps the halves as well.
+    GF128 { lo: bitrev64(high), hi: bitrev64(low) }
+
 # PCLMULQDQ-accelerated GF(2^128) multiplication for GHASH
 # Requires: CPU supports PCLMULQDQ (check with cpu_has_pclmulqdq())
 #
@@ -134,82 +151,55 @@ pub fn gf128_mul_pclmul(x: *GF128, y: *GF128) -> GF128
     simd_storeu(@mid_arr[0], mid)
 
     # 256-bit product: [z3:z2:z1:z0] where z0 is bits 0-63
-    var z0: u64 = r00_arr[0] as u64
-    var z1: u64 = (r00_arr[1] as u64) ^ (mid_arr[0] as u64)
-    var z2: u64 = (r11_arr[0] as u64) ^ (mid_arr[1] as u64)
-    var z3: u64 = r11_arr[1] as u64
+    let z0: u64 = r00_arr[0] as u64
+    let z1: u64 = (r00_arr[1] as u64) ^ (mid_arr[0] as u64)
+    let z2: u64 = (r11_arr[0] as u64) ^ (mid_arr[1] as u64)
+    let z3: u64 = r11_arr[1] as u64
 
-    # Reduce modulo x^128 + x^7 + x^2 + x + 1 (standard, NOT reflected)
-    # Since we bit-reversed inputs, the polynomial is now in standard form.
-    # x^128 ≡ x^7 + x^2 + x + 1 means bit 128 maps to bits 0,1,2,7
+    gf128_reduce(z0, z1, z2, z3)
 
-    # Reduce z2 (bits 128-191)
-    var a: u64 = z2
-    z0 = z0 ^ a ^ (a << 1) ^ (a << 2) ^ (a << 7)
-    z1 = z1 ^ (a >> 63) ^ (a >> 62) ^ (a >> 57)
+# The low 64 bits of the carryless product of `x` and `y`. Each factor is
+# split into four words of every fourth bit. In their integer products fewer
+# than 16 ones meet in each column but the topmost, whose carry leaves the
+# word, so carries reach only the three bits between, which the masks drop.
+# x86-64's multiply takes the same time for every operand.
+fn clmul64_low(x: u64, y: u64) -> u64
+    let x0: u64 = x & 0x1111111111111111
+    let x1: u64 = x & 0x2222222222222222
+    let x2: u64 = x & 0x4444444444444444
+    let x3: u64 = x & 0x8888888888888888
+    let y0: u64 = y & 0x1111111111111111
+    let y1: u64 = y & 0x2222222222222222
+    let y2: u64 = y & 0x4444444444444444
+    let y3: u64 = y & 0x8888888888888888
+    let z0: u64 = (x0 *% y0) ^ (x1 *% y3) ^ (x2 *% y2) ^ (x3 *% y1)
+    let z1: u64 = (x0 *% y1) ^ (x1 *% y0) ^ (x2 *% y3) ^ (x3 *% y2)
+    let z2: u64 = (x0 *% y2) ^ (x1 *% y1) ^ (x2 *% y0) ^ (x3 *% y3)
+    let z3: u64 = (x0 *% y3) ^ (x1 *% y2) ^ (x2 *% y1) ^ (x3 *% y0)
+    let even: u64 = (z0 & 0x1111111111111111) | (z2 & 0x4444444444444444)
+    let odd: u64 = (z1 & 0x2222222222222222) | (z3 & 0x8888888888888888)
+    even | odd
 
-    # Reduce z3 (bits 192-255)
-    var b: u64 = z3
-    z1 = z1 ^ b ^ (b << 1) ^ (b << 2) ^ (b << 7)
-    var c: u64 = (b >> 63) ^ (b >> 62) ^ (b >> 57)
-    z0 = z0 ^ c ^ (c << 1) ^ (c << 2) ^ (c << 7)
-    z1 = z1 ^ (c >> 63) ^ (c >> 62) ^ (c >> 57)
+# The 127-bit carryless product of `x` and `y`, low half first. Reversing both
+# factors reverses the product, which brings its high half within reach.
+fn clmul64(x: u64, y: u64) -> (u64, u64)
+    (clmul64_low(x, y), bitrev64(clmul64_low(bitrev64(x), bitrev64(y))) >> 1)
 
-    # Bit-reverse the 128-bit result back to GHASH representation
-    #
-    # Input to PCLMUL was: [rev(x.hi) : rev(x.lo)] where rev(x.hi) is element[0]
-    # Output is: [z1 : z0] where z0 is element[0] (bits 0-63), z1 is bits 64-127
-    #
-    # To reverse the full 128-bit result:
-    # - reversed([z1:z0]) = [rev(z0) : rev(z1)]
-    # - So rev(z0) becomes the high 64 bits, rev(z1) becomes the low 64 bits
-    #
-    # In GF128 terms: hi = rev(z0), lo = rev(z1)
-    GF128 { lo: bitrev64(z1), hi: bitrev64(z0) }
-
-# GF(2^128) multiplication using the GHASH reduction polynomial
-# This is the classic bit-by-bit algorithm (fallback when PCLMULQDQ not available)
+# GF(2^128) multiplication for GHASH, for a CPU without PCLMULQDQ. Constant
+# time: no branch, no table.
 pub fn gf128_mul_soft(x: *GF128, y: *GF128) -> GF128
-    var z: GF128 = gf128_zero()
-    var v: GF128 = GF128 { lo: y.lo, hi: y.hi }
+    let x_low: u64 = bitrev64(x.hi)
+    let x_high: u64 = bitrev64(x.lo)
+    let y_low: u64 = bitrev64(y.hi)
+    let y_high: u64 = bitrev64(y.lo)
 
-    # Process all 128 bits of x, MSB first
-    # First process the high 64 bits
-    var i: i64 = 63
-    while i >= 0
-        let bit: u64 = (x.hi >> (i as u64)) & 1
-        if bit == 1
-            z = gf128_xor(@z, @v)
-
-        # Multiply v by x (shift right in GF representation)
-        # If LSB of v is 1, we need to XOR with reduction polynomial
-        let lsb: u64 = v.lo & 1
-        v.lo = (v.lo >> 1) | (v.hi << 63)
-        v.hi = v.hi >> 1
-
-        if lsb == 1
-            # XOR with R = 0xe1 << 56 in high word
-            v.hi = v.hi ^ 0xe100000000000000
-
-        i -= 1
-
-    # Then process the low 64 bits
-    i = 63
-    while i >= 0
-        let bit: u64 = (x.lo >> (i as u64)) & 1
-        if bit == 1
-            z = gf128_xor(@z, @v)
-
-        let lsb: u64 = v.lo & 1
-        v.lo = (v.lo >> 1) | (v.hi << 63)
-        v.hi = v.hi >> 1
-
-        if lsb == 1
-            v.hi = v.hi ^ 0xe100000000000000
-
-        i -= 1
-
-    z
+    # Karatsuba: the middle term from one product of the sums.
+    let (low0, low1) = clmul64(x_low, y_low)
+    let (high0, high1) = clmul64(x_high, y_high)
+    let (sum0, sum1) = clmul64(x_low ^ x_high, y_low ^ y_high)
+    let mid0: u64 = sum0 ^ low0 ^ high0
+    let mid1: u64 = sum1 ^ low1 ^ high1
+    gf128_reduce(low0, low1 ^ mid0, high0 ^ mid1, high1)
 
 # GF(2^128) multiplication: PCLMULQDQ when the CPU has it, else software.
 fn gf128_mul(x: *GF128, y: *GF128) -> GF128
@@ -315,14 +305,35 @@ struct AesGcm256
 # Counter operations
 # =============================================================================
 
-# Increment counter (rightmost 32 bits, big-endian)
-fn inc32(counter: *u8) -> void
-    var i: i64 = 15
-    while i >= 12
-        counter[i] = counter[i] +% 1
-        if counter[i] != 0
-            return
-        i -= 1
+const GCM_BLOCK_BYTES: i64 = 16
+const GCM_COUNTER_AT: i64 = 12                  # its offset in a counter block
+const GCTR_BATCH_BYTES: i64 = 64                # AES_CT_BLOCKS blocks
+
+# GCTR (SP 800-38D §6.5) from the block after `j0`: XOR `input` with the
+# keystream into `output`, which is as long. The counter is j0's last 32
+# bits, big-endian, and wraps.
+fn gctr(round_keys: [u8], j0: @[16]u8, input: [u8], output: [u8])
+    var counters: [GCTR_BATCH_BYTES]u8
+    var keystream: [GCTR_BATCH_BYTES]u8
+    let counters_view: [u8] = @counters
+    let keystream_view: [u8] = @keystream
+    defer keystream_view.secure_zero()
+    for block in 0..(GCTR_BATCH_BYTES / GCM_BLOCK_BYTES)
+        mem_copy(@counters[block * GCM_BLOCK_BYTES], @j0[0], GCM_BLOCK_BYTES)
+
+    var counter: u32 = endian_read_u32_be(counters_view, GCM_COUNTER_AT)
+    var at: i64 = 0
+    while at < input.len
+        let n: i64 = int_min(input.len - at, GCTR_BATCH_BYTES)
+        let blocks: i64 = (n + GCM_BLOCK_BYTES - 1) / GCM_BLOCK_BYTES
+        for block in 0..blocks
+            counter = counter +% 1
+            endian_write_u32_be(counters_view, block * GCM_BLOCK_BYTES + GCM_COUNTER_AT, counter)
+        let used: i64 = blocks * GCM_BLOCK_BYTES
+        aes_encrypt_blocks(round_keys, counters_view.to(used), keystream_view.to(used))
+        for i in 0..n
+            output[at + i] = input[at + i] ^ keystream[i]
+        at += n
 
 # Generate counter block from nonce
 # For 96-bit nonce: J0 = nonce || 0^31 || 1
@@ -424,41 +435,20 @@ fn gcm_encrypt_rounds(round_keys: [u8], h: *GF128, nonce: *u8, nonce_len: i64, a
     aes_gcm_check_lengths(aad_len, pt_len)?
 
     var j0: [16]u8
-    var counter: [16]u8
     var ectr: [16]u8
 
-    # Compute J0
     make_j0(nonce, nonce_len, h, @j0[0])
-
-    # Initialize counter to J0
-    mem_copy(@counter[0], @j0[0], 16)
-
-    # Encrypt plaintext with GCTR (counter mode)
-    var i: i64 = 0
-    while i < pt_len
-        # Increment counter
-        inc32(@counter[0])
-
-        # Encrypt counter block
-        aes_encrypt_block_auto(round_keys, @counter, @ectr)
-
-        # XOR with plaintext
-        var j: i64 = 0
-        while j < 16 && (i + j) < pt_len
-            ct[i + j] = pt[i + j] ^ ectr[j]
-            j += 1
-
-        i = i + 16
+    gctr(round_keys, @j0, span_from_ptr<u8>(pt, pt_len), span_from_ptr<u8>(ct, pt_len))
 
     # Compute authentication tag
     var s: [16]u8
     ghash(h, aad, aad_len, ct, pt_len, @s[0])
 
     # Encrypt J0 to get the tag mask
-    aes_encrypt_block_auto(round_keys, @j0, @ectr)
+    aes_encrypt_blocks(round_keys, @j0, @ectr)
 
     # Tag = S XOR E_K(J0)
-    i = 0
+    var i: i64 = 0
     while i < 16
         tag[i] = s[i] ^ ectr[i]
         i += 1
@@ -471,7 +461,6 @@ fn gcm_decrypt_rounds(round_keys: [u8], h: *GF128, nonce: *u8, nonce_len: i64, a
     aes_gcm_check_lengths(aad_len, ct_len)?
 
     var j0: [16]u8
-    var counter: [16]u8
     var ectr: [16]u8
     var computed_tag: [16]u8
 
@@ -480,7 +469,7 @@ fn gcm_decrypt_rounds(round_keys: [u8], h: *GF128, nonce: *u8, nonce_len: i64, a
     ghash(h, aad, aad_len, ct, ct_len, @s[0])
 
     make_j0(nonce, nonce_len, h, @j0[0])
-    aes_encrypt_block_auto(round_keys, @j0, @ectr)
+    aes_encrypt_blocks(round_keys, @j0, @ectr)
 
     var i: i64 = 0
     while i < 16
@@ -490,8 +479,8 @@ fn gcm_decrypt_rounds(round_keys: [u8], h: *GF128, nonce: *u8, nonce_len: i64, a
     # Constant-time tag comparison. computed_tag = s ^ ectr is the valid tag
     # for the caller's (aad, ct): wipe all three before either return, or a
     # stack disclosure turns a rejected forgery into an accepted one.
-    # ectr is rewritten before every later use. secure_zero, not memzero:
-    # its volatile stores keep -O2 from deleting the wipe of dead locals.
+    # secure_zero, not memzero: its volatile stores keep -O2 from deleting the
+    # wipe of dead locals.
     let tag_ok: i32 = mem_eq(@computed_tag[0], tag, 16)
     let computed_tag_view5: [u8] = @computed_tag
     computed_tag_view5.secure_zero()
@@ -502,21 +491,7 @@ fn gcm_decrypt_rounds(round_keys: [u8], h: *GF128, nonce: *u8, nonce_len: i64, a
     if tag_ok == 0
         return Err(CryptoError.AuthenticationFailed)
 
-    # Decrypt ciphertext
-    mem_copy(@counter[0], @j0[0], 16)
-
-    i = 0
-    while i < ct_len
-        inc32(@counter[0])
-        aes_encrypt_block_auto(round_keys, @counter, @ectr)
-
-        var j: i64 = 0
-        while j < 16 && (i + j) < ct_len
-            pt[i + j] = ct[i + j] ^ ectr[j]
-            j += 1
-
-        i = i + 16
-
+    gctr(round_keys, @j0, span_from_ptr<u8>(ct, ct_len), span_from_ptr<u8>(pt, ct_len))
     Ok(ct_len)
 
 # =============================================================================
@@ -530,7 +505,7 @@ fn aes128_gcm_init(ctx: *AesGcm128, key: *u8) -> void
     # Compute hash key H = AES_K(0^128)
     var zero_block: [16]u8 = [0; 16]
     var h_bytes: [16]u8
-    aes_encrypt_block_auto(@ctx.aes_ctx.round_keys, @zero_block, @h_bytes)
+    aes_encrypt_blocks(@ctx.aes_ctx.round_keys, @zero_block, @h_bytes)
     ctx.h = gf128_from_bytes(@h_bytes[0])
 
 # Encrypt pt into ct and write the 16-byte tag. Ok = ciphertext length.
@@ -556,7 +531,7 @@ fn aes256_gcm_init(ctx: *AesGcm256, key: *u8) -> void
 
     var zero_block: [16]u8 = [0; 16]
     var h_bytes: [16]u8
-    aes_encrypt_block_auto(@ctx.aes_ctx.round_keys, @zero_block, @h_bytes)
+    aes_encrypt_blocks(@ctx.aes_ctx.round_keys, @zero_block, @h_bytes)
     ctx.h = gf128_from_bytes(@h_bytes[0])
 
 # As aes128_gcm_encrypt, with a 256-bit key.

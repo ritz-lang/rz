@@ -1,0 +1,311 @@
+# aes_ct: AES in constant time, for a CPU without AES-NI.
+#
+# A table S-box is read at an address made from the key, which an observer of
+# the cache learns. Here the state of four blocks is held as eight 64-bit
+# planes, plane i with bit i of every byte, and SubBytes is a fixed circuit of
+# ANDs and XORs over them: no branch and no address depends on a secret.
+#
+# The layout and the linear layers are BearSSL's aes_ct64 (Thomas Pornin); the
+# S-box circuit is Boyar and Peralta, "A depth-16 circuit for the AES S-box"
+# (2011).
+
+import ritzlib.endian
+import ritzlib.span
+
+const BLOCK_BYTES: i64 = 16
+
+# Blocks the planes hold, so the most one call can encrypt at once.
+pub const AES_CT_BLOCKS: i64 = 4
+
+struct Planes
+    q: [8]u64
+
+# Swap the bits `low << shift` of plane `a` with the bits `low` of plane `b`.
+fn swap_bits(planes: @&Planes, a: i64, b: i64, low: u64, shift: u64)
+    let x: u64 = planes.q[a]
+    let y: u64 = planes.q[b]
+    planes.q[a] = (x & low) | ((y & low) << shift)
+    planes.q[b] = ((x >> shift) & low) | (y & (low << shift))
+
+# Spread the bytes of `x` to every other byte of a u64.
+fn spread_bytes(x: u32) -> u64
+    let halves: u64 = ((x as u64) | ((x as u64) << 16)) & 0x0000FFFF0000FFFF
+    (halves | (halves << 8)) & 0x00FF00FF00FF00FF
+
+# The inverse of spread_bytes; the other bytes of `x` are ignored.
+fn gather_bytes(x: u64) -> u32
+    let bytes: u64 = x & 0x00FF00FF00FF00FF
+    let halves: u64 = (bytes | (bytes >> 8)) & 0x0000FFFF0000FFFF
+    (halves | (halves >> 16)) as u32
+
+fn rotate_right(x: u64, n: u64) -> u64
+    (x >> n) | (x << (64 - n))
+
+impl Planes
+    fn zero() -> Planes
+        Planes { q: [0; 8] }
+
+    # Turn eight words of bytes into eight planes of bits, or back: the
+    # transposition is its own inverse.
+    fn transpose(self: @&Planes)
+        for i in 0..4
+            swap_bits(self, 2 * i, 2 * i + 1, 0x5555555555555555, 1)
+        for i in [0, 1, 4, 5]
+            swap_bits(self, i, i + 2, 0x3333333333333333, 2)
+        for i in 0..4
+            swap_bits(self, i, i + 4, 0x0F0F0F0F0F0F0F0F, 4)
+
+    # Up to four 16-byte blocks; the lanes past them are zero.
+    fn load(blocks: [u8]) -> Planes
+        var out: Planes = Planes.zero()
+        for i in 0..(blocks.len / BLOCK_BYTES)
+            let at: i64 = i * BLOCK_BYTES
+            let w0: u64 = spread_bytes(endian_read_u32_le(blocks, at))
+            let w1: u64 = spread_bytes(endian_read_u32_le(blocks, at + 4))
+            let w2: u64 = spread_bytes(endian_read_u32_le(blocks, at + 8))
+            let w3: u64 = spread_bytes(endian_read_u32_le(blocks, at + 12))
+            out.q[i] = w0 | (w2 << 8)
+            out.q[i + 4] = w1 | (w3 << 8)
+        out.transpose()
+        out
+
+    # The first blocks.len / 16 blocks. Leaves the planes transposed.
+    fn store(self: @&Planes, blocks: [u8])
+        self.transpose()
+        for i in 0..(blocks.len / BLOCK_BYTES)
+            let at: i64 = i * BLOCK_BYTES
+            endian_write_u32_le(blocks, at, gather_bytes(self.q[i]))
+            endian_write_u32_le(blocks, at + 4, gather_bytes(self.q[i + 4]))
+            endian_write_u32_le(blocks, at + 8, gather_bytes(self.q[i] >> 8))
+            endian_write_u32_le(blocks, at + 12, gather_bytes(self.q[i + 4] >> 8))
+
+    # XOR one 16-byte round key into every block.
+    fn add_round_key(self: @&Planes, key: [u8])
+        let one: Planes = Planes.load(key)
+        for i in 0..8
+            # The key is lane 0: bit 0 of each nibble. Times 15 copies it to
+            # the other three.
+            self.q[i] = self.q[i] ^ (one.q[i] *% 15)
+
+    # SubBytes on every byte. The names are the paper's.
+    fn sub_bytes(self: @&Planes)
+        let x0: u64 = self.q[7]
+        let x1: u64 = self.q[6]
+        let x2: u64 = self.q[5]
+        let x3: u64 = self.q[4]
+        let x4: u64 = self.q[3]
+        let x5: u64 = self.q[2]
+        let x6: u64 = self.q[1]
+        let x7: u64 = self.q[0]
+
+        # The top linear layer.
+        let y14: u64 = x3 ^ x5
+        let y13: u64 = x0 ^ x6
+        let y9: u64 = x0 ^ x3
+        let y8: u64 = x0 ^ x5
+        let t0: u64 = x1 ^ x2
+        let y1: u64 = t0 ^ x7
+        let y4: u64 = y1 ^ x3
+        let y12: u64 = y13 ^ y14
+        let y2: u64 = y1 ^ x0
+        let y5: u64 = y1 ^ x6
+        let y3: u64 = y5 ^ y8
+        let t1: u64 = x4 ^ y12
+        let y15: u64 = t1 ^ x5
+        let y20: u64 = t1 ^ x1
+        let y6: u64 = y15 ^ x7
+        let y10: u64 = y15 ^ t0
+        let y11: u64 = y20 ^ y9
+        let y7: u64 = x7 ^ y11
+        let y17: u64 = y10 ^ y11
+        let y19: u64 = y10 ^ y8
+        let y16: u64 = t0 ^ y11
+        let y21: u64 = y13 ^ y16
+        let y18: u64 = x0 ^ y16
+
+        # The inversion in GF(2^8).
+        let t2: u64 = y12 & y15
+        let t3: u64 = y3 & y6
+        let t4: u64 = t3 ^ t2
+        let t5: u64 = y4 & x7
+        let t6: u64 = t5 ^ t2
+        let t7: u64 = y13 & y16
+        let t8: u64 = y5 & y1
+        let t9: u64 = t8 ^ t7
+        let t10: u64 = y2 & y7
+        let t11: u64 = t10 ^ t7
+        let t12: u64 = y9 & y11
+        let t13: u64 = y14 & y17
+        let t14: u64 = t13 ^ t12
+        let t15: u64 = y8 & y10
+        let t16: u64 = t15 ^ t12
+        let t17: u64 = t4 ^ t14
+        let t18: u64 = t6 ^ t16
+        let t19: u64 = t9 ^ t14
+        let t20: u64 = t11 ^ t16
+        let t21: u64 = t17 ^ y20
+        let t22: u64 = t18 ^ y19
+        let t23: u64 = t19 ^ y21
+        let t24: u64 = t20 ^ y18
+        let t25: u64 = t21 ^ t22
+        let t26: u64 = t21 & t23
+        let t27: u64 = t24 ^ t26
+        let t28: u64 = t25 & t27
+        let t29: u64 = t28 ^ t22
+        let t30: u64 = t23 ^ t24
+        let t31: u64 = t22 ^ t26
+        let t32: u64 = t31 & t30
+        let t33: u64 = t32 ^ t24
+        let t34: u64 = t23 ^ t33
+        let t35: u64 = t27 ^ t33
+        let t36: u64 = t24 & t35
+        let t37: u64 = t36 ^ t34
+        let t38: u64 = t27 ^ t36
+        let t39: u64 = t29 & t38
+        let t40: u64 = t25 ^ t39
+        let t41: u64 = t40 ^ t37
+        let t42: u64 = t29 ^ t33
+        let t43: u64 = t29 ^ t40
+        let t44: u64 = t33 ^ t37
+        let t45: u64 = t42 ^ t41
+        let z0: u64 = t44 & y15
+        let z1: u64 = t37 & y6
+        let z2: u64 = t33 & x7
+        let z3: u64 = t43 & y16
+        let z4: u64 = t40 & y1
+        let z5: u64 = t29 & y7
+        let z6: u64 = t42 & y11
+        let z7: u64 = t45 & y17
+        let z8: u64 = t41 & y10
+        let z9: u64 = t44 & y12
+        let z10: u64 = t37 & y3
+        let z11: u64 = t33 & y4
+        let z12: u64 = t43 & y13
+        let z13: u64 = t40 & y5
+        let z14: u64 = t29 & y2
+        let z15: u64 = t42 & y9
+        let z16: u64 = t45 & y14
+        let z17: u64 = t41 & y8
+
+        # The bottom linear layer, with the affine constant 0x63.
+        let t46: u64 = z15 ^ z16
+        let t47: u64 = z10 ^ z11
+        let t48: u64 = z5 ^ z13
+        let t49: u64 = z9 ^ z10
+        let t50: u64 = z2 ^ z12
+        let t51: u64 = z2 ^ z5
+        let t52: u64 = z7 ^ z8
+        let t53: u64 = z0 ^ z3
+        let t54: u64 = z6 ^ z7
+        let t55: u64 = z16 ^ z17
+        let t56: u64 = z12 ^ t48
+        let t57: u64 = t50 ^ t53
+        let t58: u64 = z4 ^ t46
+        let t59: u64 = z3 ^ t54
+        let t60: u64 = t46 ^ t57
+        let t61: u64 = z14 ^ t57
+        let t62: u64 = t52 ^ t58
+        let t63: u64 = t49 ^ t58
+        let t64: u64 = z4 ^ t59
+        let t65: u64 = t61 ^ t62
+        let t66: u64 = z1 ^ t63
+        let t67: u64 = t64 ^ t65
+        let s3: u64 = t53 ^ t66
+        self.q[7] = t59 ^ t63
+        self.q[6] = t64 ^ ~s3
+        self.q[5] = t55 ^ ~t67
+        self.q[4] = s3
+        self.q[3] = t51 ^ t66
+        self.q[2] = t47 ^ t65
+        self.q[1] = t56 ^ ~t62
+        self.q[0] = t48 ^ ~t60
+
+    # The inverse of the S-box's affine step, on every byte.
+    fn inv_affine(self: @&Planes)
+        let y: Planes = *self
+        for i in 0..8
+            self.q[i] = y.q[(i + 2) & 7] ^ y.q[(i + 5) & 7] ^ y.q[(i + 7) & 7]
+        self.q[0] = ~self.q[0]
+        self.q[2] = ~self.q[2]
+
+    # The S-box is A(x^-1) and inversion is its own inverse, so
+    # A^-1(S(A^-1(y))) undoes it.
+    fn inv_sub_bytes(self: @&Planes)
+        self.inv_affine()
+        self.sub_bytes()
+        self.inv_affine()
+
+    fn shift_rows(self: @&Planes)
+        for i in 0..8
+            let x: u64 = self.q[i]
+            let row_1: u64 = ((x & 0x00000000FFF00000) >> 4) | ((x & 0x00000000000F0000) << 12)
+            let row_2: u64 = ((x & 0x0000FF0000000000) >> 8) | ((x & 0x000000FF00000000) << 8)
+            let row_3: u64 = ((x & 0xF000000000000000) >> 12) | ((x & 0x0FFF000000000000) << 4)
+            self.q[i] = (x & 0x000000000000FFFF) | row_1 | row_2 | row_3
+
+    # With b the byte below a, each byte becomes 2(a ^ b) ^ b ^ (the two
+    # bytes after it). Doubling moves plane i - 1 into plane i, and plane 7
+    # into 0, 1, 3 and 4: x^8 = x^4 + x^3 + x + 1.
+    fn mix_columns(self: @&Planes)
+        var sums: Planes = Planes.zero()
+        for i in 0..8
+            sums.q[i] = self.q[i] ^ rotate_right(self.q[i], 16)
+        for i in 0..8
+            let below: u64 = self.q[i] ^ sums.q[i]
+            self.q[i] = below ^ rotate_right(sums.q[i], 32) ^ sums.q[(i + 7) & 7]
+        for i in [1, 3, 4]
+            self.q[i] = self.q[i] ^ sums.q[7]
+
+    # Both layers have order four, so three more turns undo one.
+    fn inv_shift_rows(self: @&Planes)
+        for _ in 0..3
+            self.shift_rows()
+
+    fn inv_mix_columns(self: @&Planes)
+        for _ in 0..3
+            self.mix_columns()
+
+fn round_key(round_keys: [u8], round: i64) -> [u8]
+    round_keys.slice(round * BLOCK_BYTES, (round + 1) * BLOCK_BYTES)
+
+# Encrypt one to AES_CT_BLOCKS whole blocks of `input` into `output`, which is
+# as long and may be the same buffer. `round_keys` is a whole key schedule:
+# 176 bytes for AES-128, 240 for AES-256.
+pub fn aes_ct_encrypt(round_keys: [u8], input: [u8], output: [u8])
+    let last: i64 = round_keys.len / BLOCK_BYTES - 1
+    var state: Planes = Planes.load(input)
+    state.add_round_key(round_key(round_keys, 0))
+    for round in 1..last
+        state.sub_bytes()
+        state.shift_rows()
+        state.mix_columns()
+        state.add_round_key(round_key(round_keys, round))
+    state.sub_bytes()
+    state.shift_rows()
+    state.add_round_key(round_key(round_keys, last))
+    state.store(output)
+
+# The inverse of aes_ct_encrypt, on the same schedule.
+pub fn aes_ct_decrypt(round_keys: [u8], input: [u8], output: [u8])
+    let last: i64 = round_keys.len / BLOCK_BYTES - 1
+    var state: Planes = Planes.load(input)
+    state.add_round_key(round_key(round_keys, last))
+    var round: i64 = last - 1
+    while round >= 1
+        state.inv_shift_rows()
+        state.inv_sub_bytes()
+        state.add_round_key(round_key(round_keys, round))
+        state.inv_mix_columns()
+        round -= 1
+    state.inv_shift_rows()
+    state.inv_sub_bytes()
+    state.add_round_key(round_key(round_keys, 0))
+    state.store(output)
+
+# SubWord of the key schedule (FIPS 197 §5.2): the S-box on each byte of `word`.
+pub fn aes_ct_sub_word(word: u32) -> u32
+    var state: Planes = Planes { q: [word as u64, 0, 0, 0, 0, 0, 0, 0] }
+    state.transpose()
+    state.sub_bytes()
+    state.transpose()
+    state.q[0] as u32

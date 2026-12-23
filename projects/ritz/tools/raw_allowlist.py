@@ -45,6 +45,8 @@ SYSCALL_PROBES = {
 
 # Paths (a trailing `/` takes the directory) whose `asm` is the point.
 ASM_ALLOWED = {
+    "projects/cryptosec/test/support/ct_trace.ritz":
+        "a single-step tracer for constant-time tests: the int3 that starts it, and rt_sigreturn's trampoline",
     "projects/harland/boot/":
         "the UEFI loader: ring 0 before the kernel, control registers and the jump into it",
     "projects/harland/boot_abi/src/portio.ritz":
