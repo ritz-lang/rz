@@ -21,7 +21,8 @@ import goliath.pool_mount { PoolDevices, pool_label }
 import goliath.pool_space { PoolSpace }
 import goliath.pool_walk { Held, state_runs }
 import goliath.ref { Laddr }
-import goliath.scrub { ScrubTotals, scrub_pass }
+import goliath.lost { LostPart }
+import goliath.scrub { ScrubStep, ScrubTotals, scrub_pass }
 import test.support.file_volume { bytes_of }
 import test.support.sim_labels { SimLabels }
 import test.support.sim_pool { formatted_set, opened, checks_clean, damage_copy, findings }
@@ -277,14 +278,19 @@ fn reached_by(g: @&Pool) -> Held
     runs
 
 [[test_helper]]
-fn scrubbed(g: @&Pool) -> ScrubTotals
-    let totals: ScrubTotals = match scrub_pass<SimLabels>(g, 16)
-        Ok(step) => step.totals
+fn scrub_step_of(g: @&Pool) -> ScrubStep
+    let step: ScrubStep = match scrub_pass<SimLabels>(g, 16)
+        Ok(found) => found
         Err(_) =>
             assert false, "the scrub runs"
             unreachable("asserted")
     assert g.commit().is_ok(), "the scrub commits"
-    totals
+    step
+
+[[test_helper]]
+fn scrubbed(g: @&Pool) -> ScrubTotals
+    let step: ScrubStep = scrub_step_of(g)
+    step.totals
 
 [[test]]
 fn test_datasets_scrub_repairs_locked_ones() -> i32
@@ -372,15 +378,66 @@ fn test_datasets_check_and_scrub_report_a_lost_node_of_a_locked_one() -> i32
                     named = true
             _ => pass
     assert named, "check names the node"
-    let totals: ScrubTotals = scrubbed(g)
-    assert totals.lost == 2, "each copy of the node is lost"
-    assert totals.damaged == 0, "with no path to note"
+    let step: ScrubStep = scrub_step_of(g)
+    assert step.totals.lost == 2, "each copy of the node is lost"
+    assert step.totals.damaged == 0, "with no path to note"
+    assert step.lost.len() == 1, "reported once"
+    match step.lost[0].part
+        LostPart.Sealed => pass
+        LostPart.Files(_) =>
+            assert false, "a's key is away"
+        LostPart.Own =>
+            assert false, "a's key is away"
+    match v.name_of(step.lost[0].dataset)
+        Some(name) =>
+            assert name.as_view().eq("a"), "whose it is"
+        None =>
+            assert false, "the dataset has a name"
     holds(@&v, "/s", 5000, 1)
     held(@&v, "b")
     ok(v.load_key(key_of(KEY_B), salt(43)))
     holds(@&v, "/f", 9000, 3)
     held(@&v, "a")
     assert v.load_key(key_of(KEY_A), salt(44)).is_err(), "a is lost"
+    0
+
+# A node only an older state holds is no file's now: counted, not reported.
+[[test]]
+fn test_datasets_scrub_only_counts_a_lost_node_of_an_older_state() -> i32
+    var v: Vol = two_homes(2)
+    let old: Laddr = tree_root(@&v, "a")
+    held(@&v, "a")
+    put(@&v, "/f", 9000, 4)
+    commit_now(@&v)
+    assert tree_root(@&v, "a").block != old.block, "the newest state has another"
+    var w: Vol = crashed(v)
+    let g: @&Pool = w.groups()
+    let map: ChunkMap = g.device().chunk_map()
+    damage_copy(g.device().all(), @map, 0, old, 200)
+    damage_copy(g.device().all(), @map, 1, old, 200)
+    let step: ScrubStep = scrub_step_of(g)
+    assert step.totals.lost == 2, "each copy of the node is lost"
+    assert step.lost.len() == 0, "of nothing the dataset holds"
+    0
+
+# The node of an open dataset is in memory: sealed again under the counter
+# its Ref names it is the block the disk had, and the dataset opens after.
+[[test]]
+fn test_datasets_scrub_rewrites_a_sealed_node_from_memory() -> i32
+    var v: Vol = two_homes(2)
+    let root: Laddr = tree_root(@&v, "a")
+    let g: @&Pool = v.groups()
+    let map: ChunkMap = g.device().chunk_map()
+    damage_copy(g.device().all(), @map, 0, root, 200)
+    damage_copy(g.device().all(), @map, 1, root, 200)
+    let step: ScrubStep = scrub_step_of(g)
+    assert step.totals.repaired_copies() == 2, "both copies"
+    assert step.totals.lost == 0 and step.lost.len() == 0, "nothing is lost"
+    checks_clean(g.device().all())
+    var w: Vol = crashed(v)
+    held(@&w, "a")
+    ok(w.load_key(key_of(KEY_A), salt(45)))
+    holds(@&w, "/f", 9000, 2)
     0
 
 [[test]]

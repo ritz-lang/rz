@@ -352,7 +352,8 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
   - a save writes only what changed.
 - **Scrub:** the same tick steps a background scrub that reads every copy
   the pool holds, a pass a day (`scrub-pass=SECONDS`), and rewrites a bad
-  one from a good one. A file record with no good copy reads `EIO`, is
+  one from a good one, or a tree node from memory. A file record with no
+  good copy reads `EIO`; it, and the files of a tree node with none, are
   logged by path (a home's by inode) and listed in `/sys/storage/damage`
   ([`PERSISTENT_TREE.md`](PERSISTENT_TREE.md) §7).
 - **Encryption:** a full-disk-encryption layer

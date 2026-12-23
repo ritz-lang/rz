@@ -46,7 +46,9 @@ import goliath.tree_body {
     BodyError, LeafEntry, BranchEntry, TREE_KEY_MAX, key_order, leaf_item_len, branch_item_len,
     leaf_value_max, encode_leaf_item, encode_branch_item, decode_leaf_body, decode_branch_body
 }
-import goliath.tree_block { BlockFault, VerifiedNode, names_extent, node_seal, node_verify }
+import goliath.tree_block {
+    BlockFault, VerifiedNode, names_extent, node_rebuild, node_seal, node_verify
+}
 import goliath.pool_key { Sealer }
 import goliath.gang { GangHeader, GangError }
 
@@ -338,6 +340,46 @@ impl Tree
     # Where `node` was written, once it has been.
     pub fn edge_of(self: @Tree, node: NodeId) -> Option<Edge>
         self.nodes[node.index].written
+
+    # Where child `i` of `node` was written, once it has been.
+    fn child_edge(self: @Tree, node: NodeId, i: i64) -> Option<Edge>
+        match self.nodes[node.index].branches[i].child
+            Mem(c) => self.edge_of(c)
+            Disk(e) => Some(e)
+
+    # The first key past child `i` of `node`, whose own keys end at `end`.
+    fn child_end(self: @Tree, node: NodeId, i: i64, end: @Option<Vec<u8>>) -> Option<Vec<u8>>
+        let branches: @Vec<Branch> = @self.nodes[node.index].branches
+        if i + 1 < branches.len()
+            return Some(branches[i + 1].first.clone())
+        match end
+            Some(k) => Some(k.clone())
+            None => None
+
+    # The node `edge` names as it lies on the device, made again from the
+    # node in memory and checked against the Ref: what a repair writes when
+    # no copy on the device is good. None when it is not in memory.
+    pub fn rebuilt(self: @Tree, edge: @Edge) -> Option<VerifiedNode>
+        for i in 0..self.nodes.len()
+            let written: Edge = match self.nodes[i].written
+                Some(e) => e
+                None => continue
+            if not same_edge(@written, edge)
+                continue
+            let parts: NodeParts = match node_parts(self, NodeId { index: i })
+                Ok(p) => p
+                Err(_) => return None
+            let body: [u8] = all_bytes(@parts.body)
+            let copies: [u8] = all_bytes(@parts.copies)
+            let places: [u8] = all_bytes(@parts.places)
+            let at: Laddr = edge.hint.at
+            let want: @Ref = @edge.want
+            let keys: Option<@Sealer> = self.sealer()
+            let header: @NodeHeader = @parts.header
+            return match node_rebuild(self.hash, header, body, copies, places, at, want, keys)
+                Ok(node) => Some(node)
+                Err(_) => None
+        None
 
     # The key index `node` was written under: 0 when it was written plain or
     # is not written yet.
@@ -1031,16 +1073,16 @@ fn item_copy(t: @Tree, node: NodeId, i: i64) -> Item
     let item: @Item = @t.nodes[node.index].leaves[i]
     Item { key: item.key.clone(), value: item.value.clone() }
 
-# Write the dirty `node` at the address set for it, as part of group `txg`,
-# and return the Edge its parent (or the uberblock) will hold. Every child
-# must already be written.
-pub fn tree_write_node<S: NodeStore>(
-    t: @&Tree,
-    store: @&S,
-    node: NodeId,
-    txg: u64,
-) -> Result<Edge, TreeError>
-    let at: Laddr = t.nodes[node.index].at
+# A node as `node_seal` takes it.
+struct NodeParts
+    header: NodeHeader
+    body: Vec<u8>
+    copies: Vec<u8>
+    places: Vec<u8>
+
+# The header, items, copies and Places `node` is encoded from. Unwritten
+# when a child of it is.
+fn node_parts(t: @Tree, node: NodeId) -> Result<NodeParts, TreeError>
     var body: Vec<u8> = vec_with_cap<u8>(NODE_SIZE)
     let count: i64 = t.item_count(node)
     var places: Vec<u8> = vec_zeroed<u8>(count * PLACE_SIZE)
@@ -1072,7 +1114,7 @@ pub fn tree_write_node<S: NodeStore>(
             match place_encode(@child.hint, places[i * PLACE_SIZE..(i + 1) * PLACE_SIZE])
                 Ok(_) => pass
                 Err(e) => return Err(TreeError.Encode(e))
-    let header: NodeHeader = NodeHeader {
+    let header = NodeHeader {
         kind: t.kind,
         level: t.nodes[node.index].level,
         count: count as u16,
@@ -1081,14 +1123,69 @@ pub fn tree_write_node<S: NodeStore>(
         codec: Codec.Raw,
         encrypted: false,
     }
+    Ok(NodeParts { header: header, body: body, copies: copies, places: places })
+
+# True when both name one block: the same address and the same hash.
+pub fn same_edge(a: @Edge, b: @Edge) -> bool
+    let mine: [u8] = @a.want.hash.bytes
+    let other: [u8] = @b.want.hash.bytes
+    a.hint.at.block == b.hint.at.block and mine.eq(@other)
+
+# The keys a node covers: from `first` up to `next`, or on from `first` when
+# it is the tree's last. An empty `first` is below every key.
+pub struct KeySpan
+    first: Vec<u8>
+    next: Option<Vec<u8>>
+
+# A branch whose children `tree_span` has to look at, and where its own
+# keys end.
+struct SpanStep
+    node: NodeId
+    next: Option<Vec<u8>>
+
+# The keys the node `edge` names covers in the open group's tree, found
+# from the branches above it without reading it; None when the tree does not
+# hold that node, or a branch on the way to it does not read.
+pub fn tree_span<S: NodeStore>(t: @&Tree, store: @&S, edge: @Edge) -> Option<KeySpan>
+    var todo: Vec<SpanStep> = vec_new<SpanStep>()
+    todo.push(SpanStep { node: t.root, next: None })
+    while todo.len() > 0
+        let step: SpanStep = todo.pop()
+        let level: u8 = t.nodes[step.node.index].level
+        for i in 0..t.nodes[step.node.index].branches.len()
+            let found: bool = match t.child_edge(step.node, i)
+                Some(e) => same_edge(@e, edge)
+                None => false
+            if not found and level <= 1
+                continue
+            let next: Option<Vec<u8>> = t.child_end(step.node, i, @step.next)
+            if found
+                let first: Vec<u8> = t.nodes[step.node.index].branches[i].first.clone()
+                return Some(KeySpan { first: first, next: next })
+            match child_at(t, store, step.node, i)
+                Ok(child) => todo.push(SpanStep { node: child, next: next })
+                Err(_) => pass
+    None
+
+# Write the dirty `node` at the address set for it, as part of group `txg`,
+# and return the Edge its parent (or the uberblock) will hold. Every child
+# must already be written.
+pub fn tree_write_node<S: NodeStore>(
+    t: @&Tree,
+    store: @&S,
+    node: NodeId,
+    txg: u64,
+) -> Result<Edge, TreeError>
+    let at: Laddr = t.nodes[node.index].at
+    let parts: NodeParts = node_parts(t, node)?
     var out: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
     let block: [u8] = out[0..NODE_SIZE]
-    let body_view: [u8] = all_bytes(@body)
-    let places_view: [u8] = all_bytes(@places)
+    let body: [u8] = all_bytes(@parts.body)
+    let copies: [u8] = all_bytes(@parts.copies)
+    let places: [u8] = all_bytes(@parts.places)
     let hash: HashId = t.hash
-    let copies_view: [u8] = all_bytes(@copies)
     let keys: Option<@&Sealer> = t.sealer_mut()
-    let sealed = node_seal(hash, @header, body_view, copies_view, places_view, at, block, keys)
+    let sealed = node_seal(hash, @parts.header, body, copies, places, at, block, keys)
     let want: Ref = match sealed
         Ok(r) => r
         Err(fault) => return Err(TreeError.Seal(fault))

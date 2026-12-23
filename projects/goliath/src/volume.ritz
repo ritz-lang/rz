@@ -61,9 +61,10 @@ import ritzlib.span { span_from_strview, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import goliath.directory {
-    DirError, DirPage, Child, Link, ROOT_INO, DEPTH_MAX, lookup, readdir, links_of
+    DirError, DirEntry, DirPage, Child, Link, ROOT_INO, DEPTH_MAX, lookup, readdir, links_of
 }
 import goliath.damage { Damage, DamageError, damage_list }
+import goliath.lost { InoRange }
 import goliath.dataset_key {
     DatasetKey, DatasetRecord, RecordRefusal, DATASET_KEYS_KEPT, KIND_SHARE, KIND_REKEY,
     dataset_record_key, dataset_record_decode
@@ -224,6 +225,27 @@ pub struct DamagedPath
     ino: u64
     path: Option<String>
     offset: u64
+
+# How far `Volume.names_among` looks: what bounds it on a large volume, and on
+# a crafted one whose directories hold each other.
+pub struct NameLimits
+    names: i64                  # paths returned
+    entries: i64                # directory entries read
+
+# The files `Volume.names_among` found.
+pub struct LostNames
+    paths: Vec<String>
+    all: bool                   # every directory was read, to its end
+    looked: i64                 # directory entries read
+
+impl LostNames
+    fn is_full(self: @LostNames, limits: NameLimits) -> bool
+        self.paths.len() >= limits.names or self.looked >= limits.entries
+
+# A directory whose entries are still to be looked at.
+struct NamedDir
+    ino: u64
+    path: String
 
 # The first symbolic link on a path: the bytes of the path through the
 # link's own name, and where it points.
@@ -2102,6 +2124,69 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
             path = longer
             at = first.dir
         Err(VolumeError.Loop)
+
+    # The path of each file and directory of the selected dataset whose
+    # inode `range` holds, found from the directories that still read, as
+    # far as `limits`: what a file whose own items are lost is still named
+    # by.
+    pub fn names_among(
+        self: @&Volume<D, A>,
+        range: @InoRange,
+        limits: NameLimits,
+    ) -> LostNames
+        var out: LostNames = LostNames { paths: vec_new<String>(), all: true, looked: 0 }
+        if range.holds(ROOT_INO)
+            out.paths.push(string_from("/"))
+        var todo: Vec<NamedDir> = vec_new<NamedDir>()
+        todo.push(NamedDir { ino: ROOT_INO, path: string_new() })
+        while todo.len() > 0
+            let dir: NamedDir = todo.pop()
+            if not self.names_in(@dir, range, limits, @&out, @&todo)
+                out.all = false
+            if out.is_full(limits)
+                out.all = false
+                return out
+        out
+
+    # Add to `out` the entries of `dir` that `range` holds, and to `todo` the
+    # directories among all of them. False when part of `dir` does not read
+    # or is past `limits`.
+    fn names_in(
+        self: @&Volume<D, A>,
+        dir: @NamedDir,
+        range: @InoRange,
+        limits: NameLimits,
+        out: @&LostNames,
+        todo: @&Vec<NamedDir>,
+    ) -> bool
+        var from: u64 = 0
+        loop
+            let page: DirPage = match readdir(@&self.g, dir.ino, from, PAGE_ENTRIES)
+                Ok(p) => p
+                Err(_) => return false
+            for i in 0..page.entries.len()
+                if out.is_full(limits)
+                    return false
+                out.looked += 1
+                let entry: @DirEntry = @page.entries[i]
+                var path: String = dir.path.clone()
+                path.push(SLASH)
+                path.push_bytes(span_from_vec<u8>(@entry.name))
+                if range.holds(entry.ino)
+                    out.paths.push(path.clone())
+                match entry.kind
+                    Directory => todo.push(NamedDir { ino: entry.ino, path: path })
+                    File | Symlink => pass
+            from = match page.next
+                Some(n) => n
+                None => return true
+
+    # The name of dataset `id`, held here or not; None when it has none or
+    # the root tree does not read.
+    pub fn name_of(self: @&Volume<D, A>, id: u64) -> Option<String>
+        match self.g.name_of(SYSTEM_DATASET, id)
+            Ok(found) => found
+            Err(_) => None
 
     # The target of the symbolic link at `path`.
     pub fn read_link(self: @&Volume<D, A>, path: StrView) -> Result<Vec<u8>, VolumeError>

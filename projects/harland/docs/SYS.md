@@ -85,8 +85,8 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/storage/scrub_blocks` | File | StorageScrubBlocks | blocks it visited, every copy of each counted |
 | `/sys/storage/scrub_repaired` | File | StorageScrubRepaired | bad copies it rewrote from a good one |
 | `/sys/storage/scrub_damaged` | File | StorageScrubDamaged | file records it newly found no good copy of |
-| `/sys/storage/scrub_lost` | File | StorageScrubLost | tree nodes, log blocks and records of homes it found no good copy of |
-| `/sys/storage/damage` | File | StorageDamage | every damaged record of a file, `<offset> <path>` a line, a home's file as `/home/<user> (inode N)` while the home is open: a read of it is EIO until it is written again |
+| `/sys/storage/scrub_lost` | File | StorageScrubLost | tree nodes, log blocks and records of locked homes it found no good copy of |
+| `/sys/storage/damage` | File | StorageDamage | every damaged record of a file, `<offset> <path>` a line, a home's file as `/home/<user> (inode N)` while the home is open: a read of it is EIO until it is written again; then the files a lost tree node held |
 | `/sys/vm` | Dir | Dir | the virtual machine host |
 | `/sys/vm/backend` | File | VmBackend | the hardware virtualization guests run on: svm, vmx, or none when the CPU offers neither |
 | `/sys/syscall` | Dir | Dir | one directory per registered syscall, named by its number |
@@ -178,10 +178,14 @@ line each: the byte the record starts at in the file, a space, and the
 path with any control byte as `?`, or `(unlinked inode N)` for a file only
 an open handle still reaches. A file of a home is `/home/<user> (inode N)`
 there and in the log, as every program reads both and a home's file names
-are sealed; N is the inode a stat of the file gives. A locked home's damage is not
-listed. The scrub reads a home without its key, so it counts a home's bad
-record in `scrub_lost`; the first read of it notes it in `damage`. The file
-is empty when nothing is damaged.
+are sealed; N is the inode a stat of the file gives. After the records come
+the files of each tree node the scrub found no good copy of, at offset 0:
+a path each, `(inodes A to B)` for those it can't name, and for a home
+`/home/<user> (inodes A to B)`. The scrub reads a locked home without its
+key: its bad record is counted in `scrub_lost` and listed as
+`/home/<user> (locked)`, and the first read of it with the key notes the
+file. The records of a locked home noted earlier are not listed. The file is
+empty when nothing is damaged.
 
 `/sys/vm/backend` names the hardware virtualization the VM host runs its
 guests on, from CPUID at first use (`vm/backend.ritz`): `svm` when the CPU

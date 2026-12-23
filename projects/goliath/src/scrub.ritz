@@ -16,20 +16,24 @@
 # A copy that does not read or verify is checked against the Ref, or the
 # chain hash, that names it, and queued to be rewritten in place from a
 # copy that does (`PoolDevices.copy_failed`): the next commit's flush
-# writes it. A file record no copy of which verifies is noted in the damage
-# log (damage.ritz), so it is reported by path, while the file still holds
-# it: one only an older state holds is no file's damage. A node or log block none of
-# which verifies is counted lost. A chunk bitmap page that does not load is
+# writes it. A node none of whose copies verifies is made again from the
+# mounted tree when it is loaded there (`Groups.rebuilt`). A file record no
+# copy of which verifies is noted in the damage log (damage.ritz), so it is
+# reported by path, while the file still holds it: one only an older state
+# holds is no file's damage. A node or log block that nothing gives back is
+# counted lost, and a node the newest state holds is reported by the inodes
+# whose items it held (lost.ritz). A chunk bitmap page that does not load is
 # written again, every page into its other slot, at the next commit; a
 # bitmap that lacks a block the held states reach is given it, read from
 # their trees. A bitmap that holds a block no state reaches is reported:
 # freeing it is a mount's work (pool_mount.ritz), not a live pool's.
 #
 # Records hash as stored, the ciphertext of a sealed one, so a scrub needs
-# no data key: a locked dataset's records are verified and repaired too. A
-# dataset beside the system one is scrubbed without its key, loaded or not:
-# a record of it no copy of which verifies has no path to note it under, so
-# it is counted lost, and the first read of it notes the damage.
+# no data key: a locked dataset's records are verified and repaired too.
+# The key is needed only to say whose a record no copy of which verifies is:
+# while it is loaded the leaf that names the record is opened with it and
+# the damage noted in that dataset; while it is not, the record is counted
+# lost and the dataset alone reported.
 
 import ritzlib.endian {
     endian_read_u16_le, endian_read_u64_le, endian_write_u16_le, endian_write_u64_le
@@ -43,7 +47,8 @@ import goliath.record {
     MAX_RECORD_SIZE, ExtentKey, record_check, record_blocks, link_key, extent_key_decode
 }
 import goliath.inode { Inode }
-import goliath.damage { Damage, damage_key }
+import goliath.damage { damage_key }
+import goliath.lost { Lost, LostPart, NotedDamage, lost_part }
 import goliath.uberblock { Uberblock }
 import goliath.uberblock_ring { LabelDevice }
 import goliath.chunk { Stripe }
@@ -115,7 +120,7 @@ pub struct ScrubTotals
     visited: i64                # blocks visited: runs of the held states, and bitmaps
     bytes: i64                  # the bytes of those blocks
     repaired: [2]i64            # copies queued for rewrite, by device
-    lost: i64                   # nodes, log blocks and sealed trees' records with no good copy
+    lost: i64                   # nodes, log blocks and locked datasets' records with no good copy
     damaged: i64                # file records no copy of which verifies, noted as damage
     bitmaps: i64                # chunk bitmaps rewritten, or given blocks they lacked
     restarts: i64               # times a copy's walk began again: its spot was gone
@@ -147,7 +152,8 @@ impl ScrubTotals
 # What one scrub step did.
 pub struct ScrubStep
     findings: Vec<Finding>      # each fault the step met, as pool_check names it
-    damaged: Vec<Damage>        # the records the step noted as damage
+    damaged: Vec<NotedDamage>   # the records the step noted as damage
+    lost: Vec<Lost>             # what the blocks it counted lost held, each once
     reached: Vec<Reached>       # the blocks the step visited
     bytes: i64                  # the bytes of those blocks
     totals: ScrubTotals         # of the pass, this step included
@@ -203,9 +209,11 @@ fn system_step<D: LabelDevice + NodeStore>(
     let walked: WalkStep = walk_step<D>(g, @saved, budget, @&totals)
     for i in 0..walked.reached.len()
         count_visit(g.space(), @walked.reached[i], @&totals)
-    var damaged: Vec<Damage> = vec_new<Damage>()
+    var healed: Healed = Healed { damaged: vec_new<NotedDamage>(), lost: vec_new<Lost>() }
     for i in 0..walked.faults.len()
-        heal<D>(g, @walked.faults[i], @&totals, @&damaged)?
+        let done: Result<(), ScrubError> = heal<D>(g, @walked.faults[i], @&totals, @&healed)
+        select_held<D>(g, SYSTEM_DATASET)
+        done?
     renew_bitmaps<D>(g, @walked.findings, @&totals)?
     let done: bool = walked.cursor.is_end()
     if done
@@ -219,7 +227,8 @@ fn system_step<D: LabelDevice + NodeStore>(
             Err(why) => return Err(ScrubError.Txg(why))
     Ok(ScrubStep {
         findings: walked.findings,
-        damaged: damaged,
+        damaged: healed.damaged,
+        lost: healed.lost,
         reached: walked.reached,
         bytes: totals.bytes - before,
         totals: totals,
@@ -233,7 +242,8 @@ pub fn scrub_pass<D: LabelDevice + NodeStore>(
     budget: i64,
 ) -> Result<ScrubStep, ScrubError>
     var findings: Vec<Finding> = vec_new<Finding>()
-    var damaged: Vec<Damage> = vec_new<Damage>()
+    var damaged: Vec<NotedDamage> = vec_new<NotedDamage>()
+    var lost: Vec<Lost> = vec_new<Lost>()
     var reached: Vec<Reached> = vec_new<Reached>()
     var bytes: i64 = 0
     loop
@@ -242,6 +252,8 @@ pub fn scrub_pass<D: LabelDevice + NodeStore>(
             findings.push(f)
         for d in step.damaged
             damaged.push(d)
+        for l in step.lost
+            push_lost(@&lost, l)
         for r in step.reached
             reached.push(r)
         bytes += step.bytes
@@ -249,6 +261,7 @@ pub fn scrub_pass<D: LabelDevice + NodeStore>(
             return Ok(ScrubStep {
                 findings: findings,
                 damaged: damaged,
+                lost: lost,
                 reached: reached,
                 bytes: bytes,
                 totals: step.totals,
@@ -313,18 +326,43 @@ fn count_repair(map: @ChunkMap, copy: i64, at: Laddr, totals: @&ScrubTotals)
             totals.repaired[d] += 1
         None => pass
 
-# Check the faulted copy again and queue its rewrite from another copy
-# that verifies; with none, a record is noted as damage and anything else
-# counted lost.
+# What the faults of a step came to, beyond the totals.
+struct Healed
+    damaged: Vec<NotedDamage>
+    lost: Vec<Lost>
+
+fn push_lost(all: @&Vec<Lost>, found: Lost)
+    for i in 0..all.len()
+        if all[i].same(@found)
+            return
+    all.push(found)
+
+# Select dataset `id` when its items can be read: it is the system one, or
+# its key is loaded. False, with nothing certain selected, otherwise.
+fn select_open<D: LabelDevice + NodeStore>(
+    g: @&Groups<PoolDevices<D>, PoolSpace>,
+    id: u64,
+) -> bool
+    g.select(id).is_ok() and not g.is_locked()
+
+# Check the faulted copy again and queue its rewrite from another copy that
+# verifies, or for a node from memory; with none, a record is noted as
+# damage and anything else counted lost. The dataset selected after it is
+# any the groups hold.
 fn heal<D: LabelDevice + NodeStore>(
     g: @&Groups<PoolDevices<D>, PoolSpace>,
     fault: @Fault,
     totals: @&ScrubTotals,
-    damaged: @&Vec<Damage>,
+    healed: @&Healed,
 ) -> Result<(), ScrubError>
     match fault.block
-        Faulted.Node(edge) => heal_node<D>(g, fault, @edge, totals)
-        Faulted.Record(edge, key) => heal_record<D>(g, fault.copy, @edge, key, totals, damaged)?
+        Faulted.Node(edge) => heal_node<D>(g, fault, @edge, totals, @&healed.lost)
+        Faulted.Record(edge, key) =>
+            if not record_mended<D>(g, fault.copy, @edge, totals)?
+                note_damage<D>(g, @edge, key, totals, @&healed.damaged)?
+        Faulted.SealedRecord(edge, leaf) =>
+            if not record_mended<D>(g, fault.copy, @edge, totals)?
+                note_sealed<D>(g, fault, @edge, @leaf, totals, healed)?
         Faulted.Log(at, want) => heal_log<D>(g, fault.copy, at, @want, totals)
     Ok(())
 
@@ -333,6 +371,7 @@ fn heal_node<D: LabelDevice + NodeStore>(
     fault: @Fault,
     edge: @Edge,
     totals: @&ScrubTotals,
+    lost: @&Vec<Lost>,
 )
     let copy: i64 = fault.copy
     let at: Laddr = edge.hint.at
@@ -350,8 +389,21 @@ fn heal_node<D: LabelDevice + NodeStore>(
                 count_repair(@dev.map, copy, at, totals)
                 return
             Err(_) => pass
-    dev.node_copy_failed(copy, at, why, None)
+    match g.rebuilt(fault.dataset, edge)
+        Some(node) =>
+            g.device().node_copy_failed(copy, at, why, Some(node.bytes()))
+            count_repair(@g.device().map, copy, at, totals)
+            return
+        None => pass
+    g.device().node_copy_failed(copy, at, why, None)
     totals.lost += 1
+    if not select_open<D>(g, fault.dataset)
+        if fault.newest
+            push_lost(lost, Lost { dataset: fault.dataset, part: LostPart.Sealed })
+        return
+    match g.node_span(edge)
+        Some(span) => push_lost(lost, Lost { dataset: fault.dataset, part: lost_part(@span) })
+        None => pass
 
 # Copy `copy` of the node of `dataset` that `edge` names, verified: opened
 # with `keys` in the root tree, left sealed in any other.
@@ -366,46 +418,67 @@ fn node_copy<D: LabelDevice + NodeStore>(
         return read_verified(dev, copy, edge, POOL_TREE, keys)
     node_verified_sealed<PoolDevices<D>>(dev, copy, edge)
 
-fn heal_record<D: LabelDevice + NodeStore>(
+# Queue the rewrite of copy `copy` of the record `edge` names from another
+# that verifies, when it needs one. False when no copy verifies.
+fn record_mended<D: LabelDevice + NodeStore>(
     g: @&Groups<PoolDevices<D>, PoolSpace>,
     copy: i64,
     edge: @Edge,
-    key: Option<[17]u8>,
     totals: @&ScrubTotals,
-    damaged: @&Vec<Damage>,
-) -> Result<(), ScrubError>
+) -> Result<bool, ScrubError>
     let stored_len: i64 = edge.want.stored_len as i64
     match record_check(@edge.want, stored_len, MAX_RECORD_SIZE)
         Ok(_) => pass
-        Err(_) => return Ok(())
+        Err(_) => return Ok(true)
     let at: Laddr = edge.hint.at
     let len: i64 = record_blocks(@edge.want) as i64 * BLOCK_SIZE
-    var mine: Vec<u8> = vec_zeroed<u8>(len)
-    var other: Vec<u8> = vec_zeroed<u8>(len)
-    let held: [u8] = mine[0..len]
-    let good: [u8] = other[0..len]
+    var block: Vec<u8> = vec_zeroed<u8>(len)
+    let read: [u8] = block[0..len]
     let dev: @&PoolDevices<D> = g.device()
-    var failed: Vec<FailedRecord> = vec_new<FailedRecord>()
-    let fault: RecordFault = match record_fault<D>(dev, copy, edge, held)?
+    let fault: RecordFault = match record_fault<D>(dev, copy, edge, read)?
         Some(f) => f
-        None => return Ok(())
-    failed.push(FailedRecord { copy: copy, why: fault })
+        None => return Ok(true)
     for c in 0..dev.record_copies(at)
         if c == copy
             continue
-        match record_fault<D>(dev, c, edge, good)?
-            Some(f) => failed.push(FailedRecord { copy: c, why: f })
-            None =>
-                dev.record_copy_failed(copy, at, fault, Some(good))
-                count_repair(@dev.map, copy, at, totals)
-                return Ok(())
+        if record_fault<D>(dev, c, edge, read)?.is_none()
+            dev.record_copy_failed(copy, at, fault, Some(read))
+            count_repair(@dev.map, copy, at, totals)
+            return Ok(true)
     dev.record_copy_failed(copy, at, fault, None)
-    let named: [17]u8 = match key
-        Some(k) => k
-        None =>
-            totals.lost += 1
-            return Ok(())
-    let extent: ExtentKey = match extent_key_decode(@named)
+    Ok(false)
+
+# Note the record `edge` names, which the sealed leaf `leaf` names and no
+# copy holds, in its dataset when that is open; else count it lost, and
+# report the dataset when the newest state holds the record.
+fn note_sealed<D: LabelDevice + NodeStore>(
+    g: @&Groups<PoolDevices<D>, PoolSpace>,
+    fault: @Fault,
+    edge: @Edge,
+    leaf: @Edge,
+    totals: @&ScrubTotals,
+    healed: @&Healed,
+) -> Result<(), ScrubError>
+    if select_open<D>(g, fault.dataset)
+        match g.extent_key_in(leaf, edge)
+            Some(key) => return note_damage<D>(g, edge, key, totals, @&healed.damaged)
+            None => pass
+    totals.lost += 1
+    if fault.newest
+        push_lost(@&healed.lost, Lost { dataset: fault.dataset, part: LostPart.Sealed })
+    Ok(())
+
+# Note the record under `key` of the selected dataset, which `edge` names
+# and no copy holds, as damage, unless it is noted or its file no longer
+# holds it.
+fn note_damage<D: LabelDevice + NodeStore>(
+    g: @&Groups<PoolDevices<D>, PoolSpace>,
+    edge: @Edge,
+    key: [17]u8,
+    totals: @&ScrubTotals,
+    damaged: @&Vec<NotedDamage>,
+) -> Result<(), ScrubError>
+    let extent: ExtentKey = match extent_key_decode(@key)
         Ok(k) => k
         Err(_) => return Ok(())
     if not file_holds<D>(g, @extent, edge)?
@@ -419,14 +492,28 @@ fn heal_record<D: LabelDevice + NodeStore>(
     let inode: Inode = match file_stat(g, extent.ino)
         Ok(node) => node
         Err(why) => return Err(ScrubError.File(why))
+    let failed: Vec<FailedRecord> = record_faults<D>(g.device(), edge)?
     let r: i64 = inode.record_size as i64
     reserve_item<D>(g)?
     match record_lost(g, extent.ino, edge, extent.index, r, lost_why(@failed))
         Ok(lost) =>
-            damaged.push(lost)
+            damaged.push(NotedDamage { dataset: g.dataset(), record: lost })
             totals.damaged += 1
             Ok(())
         Err(why) => Err(ScrubError.File(why))
+
+# Why each copy of the record `edge` names that is not believed is not.
+fn record_faults<D: LabelDevice + NodeStore>(
+    dev: @&PoolDevices<D>,
+    edge: @Edge,
+) -> Result<Vec<FailedRecord>, ScrubError>
+    var block: Vec<u8> = vec_zeroed<u8>(record_blocks(@edge.want) as i64 * BLOCK_SIZE)
+    var failed: Vec<FailedRecord> = vec_new<FailedRecord>()
+    for c in 0..dev.record_copies(edge.hint.at)
+        match record_fault<D>(dev, c, edge, block[0..block.len()])?
+            Some(why) => failed.push(FailedRecord { copy: c, why: why })
+            None => pass
+    Ok(failed)
 
 # True when record `extent.index` of the file is still the one `edge`
 # names: a write, a truncate or an unlink since the state that names it may

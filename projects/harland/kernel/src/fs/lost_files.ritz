@@ -1,0 +1,92 @@
+# The files the storage pool's scrub found blocks of lost, as the log and
+# /sys/storage/damage show them
+#
+# A lost file record is noted in the pool itself (goliath's damage.ritz). A
+# lost tree node is not: noting it would change the tree it is missing
+# from, and a boot opens no pool whose newest tree lacks a node. So the list
+# is in memory, made by the scrub: an entry is kept while each pass finds
+# its block lost again, and dropped at the end of a pass that did not.
+#
+# A home's files are named by the home and their inodes, never their paths:
+# every program reads the log and the list, and the log outlives the key.
+#
+# Pure, so test/test_lost_files.ritz runs it on the host.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from }
+import serial { StrView }
+import goliath.lost { InoRange, Lost, LostPart }
+import fs.scrub_pace { damaged_name, push_damage_line }
+
+struct LostEntry
+    lost: Lost
+    pass: u64                   # the last pass that found it
+    names: Vec<String>          # what it held, a line each
+
+pub struct LostFiles
+    entries: Vec<LostEntry>
+
+impl LostFiles
+    pub fn new() -> LostFiles
+        LostFiles { entries: vec_new<LostEntry>() }
+
+    # The list, leaving this one empty: for the volume that replaces this
+    # one's.
+    pub fn take(self: @&LostFiles) -> LostFiles
+        LostFiles { entries: self.entries.take() }
+
+    # Pass `pass` found `lost`. False when it is not listed yet: `add` it.
+    pub fn seen(self: @&LostFiles, lost: @Lost, pass: u64) -> bool
+        for i in 0..self.entries.len()
+            if self.entries[i].lost.same(lost)
+                self.entries[i].pass = pass
+                return true
+        false
+
+    # List `lost`, which pass `pass` found and `seen` does not know, as
+    # `names`.
+    pub fn add(self: @&LostFiles, lost: Lost, pass: u64, names: Vec<String>)
+        self.entries.push(LostEntry { lost: lost, pass: pass, names: names })
+
+    # Pass `pass` ended: what it did not find lost is whole or gone.
+    pub fn pass_ended(self: @&LostFiles, pass: u64)
+        var i: i64 = self.entries.len()
+        while i > 0
+            i -= 1
+            if self.entries[i].pass != pass
+                self.entries.remove(i)
+
+    # A line of /sys/storage/damage for each name, of the whole file.
+    pub fn push_lines(self: @LostFiles, out: @&String)
+        for i in 0..self.entries.len()
+            for k in 0..self.entries[i].names.len()
+                push_damage_line(out, self.entries[i].names[k].as_view(), 0)
+
+# What a lost block held when no path is known for it, or not for all of it.
+# `home` is the home's path, shown as damaged_name does; empty for the system
+# dataset.
+pub fn lost_part_name(part: @LostPart, home: StrView) -> String
+    let path: Option<String> = Some(string_from(home))
+    var out: String = damaged_name(@path, 0)
+    if not home.is_empty()
+        out.push(' ')
+    match *part
+        LostPart.Files(range) => push_range(@&out, @range)
+        LostPart.Own => out.push_str("(no file: the tree's own records)")
+        LostPart.Sealed => out.push_str("(locked)")
+    out
+
+fn push_range(out: @&String, range: @InoRange)
+    if range.first == range.last
+        format_into(out, "(inode {range.first})")
+    else if range.is_open()
+        format_into(out, "(inodes {range.first} and up)")
+    else
+        format_into(out, "(inodes {range.first} to {range.last})")
+
+# The log's line for one of them.
+pub fn lost_line(name: StrView) -> String
+    var out: String = String.new()
+    format_into(@&out, "kfs: damaged: {name}: no copy of a block it needs is good\n")
+    out

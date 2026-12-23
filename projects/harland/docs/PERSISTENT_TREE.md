@@ -177,7 +177,8 @@ took. The first waits five minutes after the mount. The scrub's cursor is
 in the pool's tree and goes out with the next commit, so a pass survives
 reboots.
 
-- A bad copy is rewritten from a good one. The end of each pass is logged
+- A bad copy is rewritten from a good one, and a tree node with no good copy
+  from the mounted tree when it is in memory. The end of each pass is logged
   and counted in `/sys/storage/scrub_*` ([`SYS.md`](SYS.md)).
 - A record with no good copy is damage: a read of it, or a write into part
   of it, is `EIO` and never bytes. The refusal is logged by path, once while
@@ -186,9 +187,16 @@ reboots.
   removed, or the record is written whole. A file of a home (section 8) is
   named by its home and inode, never its path: the log and the list are
   every program's to read, and the log outlives the home's key.
-- The scrub reads and repairs a home without its key, open or locked. A
-  home's record with no good copy is counted lost, and noted as damage by
-  the first read of it; while the home is locked its damage is not listed.
+- A tree node with no good copy, on disk or in memory, is lost: no commit
+  can note that in the tree it is missing from. The scrub logs the files
+  whose inodes or records it held, up to 64 by path, and the rest, or those
+  whose names it held too, as a range of inodes. `/sys/storage/damage` lists
+  them from memory until a pass finds the node whole or replaced
+  (`fs/lost_files.ritz`); after a boot the next pass finds them again.
+- The scrub reads and repairs a home without its key, open or locked. An
+  open home's record with no good copy is noted as damage when the scrub
+  meets it. A locked home's is counted lost and listed as
+  `/home/<user> (locked)`; the first read of it with the key notes it.
 - A pool whose newest state is damaged mounts at the state before it,
   read-only, and one whose intent log lost a synced change at its last
   commit, read-only too: the boot logs `[!!] Persistent storage (read-only: ...)`,
