@@ -1,7 +1,7 @@
 """AGAST #3462 / #1816 (LARB review/5 ritz1 N1): no checks on `EmitterState`.
 
 ritz1 ran every semantic check during code generation: each one was a
-`pub fn *check*(s: *EmitterState, ...)` that the emitter called mid-lowering.
+`pub fn *check*(s: @&EmitterState, ...)` that the emitter called mid-lowering.
 From #3462 on, a new check goes into the `Sema` pass (ritz1/src/sema*.ritz),
 which runs over the AST between infer_generic_calls / monomorphisation and
 emit_module.  See "Where a new check goes" in ritz1/ARCHITECTURE.md.
@@ -9,7 +9,7 @@ emit_module.  See "Where a new check goes" in ritz1/ARCHITECTURE.md.
 Every such check has now moved off the emitter (#1816), so the freeze is
 simply that the grep
 
-    pub fn <name with "check">(s: *EmitterState
+    pub fn <name with "check">(s: @&EmitterState
 
 matches nothing in ritz1/src.  The allowlist that used to hold the matches
 still to move (`tools/ritz1_emitter_checks.allow`) is deleted: a match is now
@@ -34,8 +34,8 @@ RITZ = TOOLS.parent
 SRC = RITZ / "ritz1" / "src"
 ALLOWLIST = TOOLS / "ritz1_emitter_checks.allow"
 
-# The ticket's pattern, verbatim (git grep -E).
-PATTERN = r"pub fn [a-z_]*check[a-z_]*\(s: \*EmitterState"
+# git grep -E: a free fn or a method, whichever way it borrows the state.
+PATTERN = r"pub fn [a-z_]*check[a-z_]*\((s|self): (\*|@&?)EmitterState"
 _HIT = re.compile(r"^(?:.*/)?([^/:]+\.ritz):\d+:\s*pub fn ([a-z_]+)\(")
 
 
@@ -81,7 +81,7 @@ def test_the_allowlist_is_gone():
 
 @pytest.mark.unit
 def test_a_planted_check_is_refused():
-    planted = "foo.ritz:12:pub fn foo_check(s: *EmitterState, e: *Expr)\n"
+    planted = "foo.ritz:12:pub fn foo_check(s: @&EmitterState, e: *Expr)\n"
     assert violations(parse_hits(planted)) == [violations({"foo.ritz:foo_check"})[0]]
     assert violations(parse_hits("")) == []
 
@@ -91,14 +91,19 @@ def test_the_pattern_matches_the_ticket_shape(tmp_path):
     # git grep over a scratch repo: the shapes the ticket names, and not
     # a Sema check or a non-check fn on EmitterState.
     (tmp_path / "a.ritz").write_text(
-        "pub fn foo_check(s: *EmitterState)\n"
-        "pub fn check_tail(s: *EmitterState, e: *Expr)\n"
-        "pub fn sema_check(sm: *Sema, e: *Expr)\n"
-        "pub fn emit_expr(s: *EmitterState, e: *Expr) -> i32\n"
-        "fn private_check(s: *EmitterState)\n")
+        "pub fn foo_check(s: @&EmitterState)\n"
+        "pub fn check_tail(s: @&EmitterState, e: *Expr)\n"
+        "pub fn sema_check(sm: @&Sema, e: *Expr)\n"
+        "pub fn emit_expr(s: @&EmitterState, e: *Expr) -> i32\n"
+        "fn private_check(s: @&EmitterState)\n"
+        "impl EmitterState\n"
+        "    pub fn method_check(self: @&EmitterState)\n"
+        "pub fn raw_check(s: *EmitterState)\n")
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     subprocess.run(["git", "add", "a.ritz"], cwd=tmp_path, check=True)
-    assert grep_hits(tmp_path) == {"a.ritz:foo_check", "a.ritz:check_tail"}
+    assert grep_hits(tmp_path) == {
+        "a.ritz:foo_check", "a.ritz:check_tail", "a.ritz:method_check",
+        "a.ritz:raw_check"}
 
 
 # ---------------------------------------------------------------------------

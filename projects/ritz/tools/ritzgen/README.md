@@ -273,7 +273,7 @@ grammar does, and its `Token` has a `start` byte offset.
 
 **Cover grammars.** A `%cover` line declares a rule of one alternative: it
 parses `cover_rule` once, then calls the host's
-`hook(p: *Parser, value) -> Result<T, SyntaxError>` to read that value again,
+`hook(p: @&Parser, value) -> Result<T, SyntaxError>` to read that value again,
 as arrow parameters or as a destructuring target. `T` is the declared type,
 or the cover rule's. An `Err` is a hard error: it is the parse's result
 even if another alternative would match. So name the cover only once the
@@ -305,7 +305,7 @@ pub enum SyntaxError
 The host `Parser` declares `depth: i64` and `syntax: Option<SyntaxError>`.
 The first hard error is kept there; backtracking clears `p.error`, never
 `p.syntax`, and every rule fails once it is set. `%start rule` generates
-`pub fn parse(p: *Parser) -> Result<T, SyntaxError>`, which reads the rule
+`pub fn parse(p: @&Parser) -> Result<T, SyntaxError>`, which reads the rule
 and then the end of input: `Ok` with the rule's value, the hard error, or
 `Unexpected` at the furthest token a rule failed on.
 

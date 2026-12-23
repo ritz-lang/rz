@@ -461,4 +461,4 @@ def test_emit_stmt_default_arm_is_an_error():
     assert "TODO: statement kind" not in src
     # The Emitter-style form of the old emit_ir_error_kind message.
     assert 'format_into(@&msg, "unhandled statement kind {kind}")' in src
-    assert "emit_ir_error_sv(s, stmt.span, msg.as_view())" in src
+    assert "s.emit_ir_error_sv(stmt.span, msg.as_view())" in src

@@ -263,7 +263,7 @@ def test_the_field_parser_counts_only_real_fields():
         "\n"
         "    c: *u8\n"
         "\n"
-        "pub fn f(s: *EmitterState)\n"
+        "pub fn f(s: @&EmitterState)\n"
         "    s.a = 1\n"
     )
     assert _struct_fields(text, "EmitterState") == {

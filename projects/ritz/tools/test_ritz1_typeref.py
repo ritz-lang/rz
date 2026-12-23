@@ -96,7 +96,7 @@ def test_type_spec_returns_a_typeref():
         assert m.group(1) == "*TypeRef", f"grammar: {rule} returns {m.group(1)}, not *TypeRef"
     gen = PARSER_GEN.read_text()
     for fn in ("parse_type_spec", "parse_type_spec_shr"):
-        m = re.search(r"fn " + fn + r"\(p: \*Parser\)\s*->\s*(\S+)", gen)
+        m = re.search(r"fn " + fn + r"\(p: @&Parser\)\s*->\s*(\S+)", gen)
         assert m, f"parser_gen.ritz: {fn} not found"
         assert m.group(1) == "*TypeRef", f"parser_gen.ritz: {fn} returns {m.group(1)}"
 
