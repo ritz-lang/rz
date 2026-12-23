@@ -166,7 +166,8 @@ import netstack.tcp.table {
 import net_abi.app {
     AppDesc, AppAddr, APP_ADDR_V4, APP_ADDR_V6,
     app_addr_none, app_addr_v4, app_addr_v6,
-    APP_DEPTH, APP_SLOT, APP_REQ_DEPTH, APP_REQ_SLOT, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN,
+    APP_DEPTH, APP_SLOT, APP_REQ_DEPTH, APP_REQ_SLOT,
+    APP_HOLD, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN,
     EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR,
     EV_STREAM, EV_VOID, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF,
     MAX_ENDPOINTS, PING_DEADLINE_MS, EV_PORT, EV_QUEUE, EV_VF, AppPublishReq, app_publish_req,
@@ -624,6 +625,11 @@ const NO_SEND_LIMIT: u64 = 18446744073709551615
 # peer to retransmit it until the ring does, or the hold can take the
 # segment itself.
 const STREAM_EVENT_RESERVE: u64 = ((RCV_ARENA as u64) + APP_SLOT - 1) / APP_SLOT + 2
+# The event descriptors and posted records APP_HOLDs may read for one
+# attachment in one pass. A hold reads up to a ring's worth, so an app that
+# floods holds behind a full ring waits for the next pass instead of
+# lengthening this one for every other app.
+pub const HOLD_SCAN_BUDGET: u64 = 4 * APP_DEPTH
 
 # One APP_WRITE's unaccepted tail per connection. One row is one request
 # slot, so a full slot is consumed and the app is woken. A flat buffer,
@@ -937,6 +943,10 @@ pub struct NetSvc<N: Queue + NicControl, C: NetClock, W: AppWake>
     app_serial: u32
     # The last pass stopped draining an attachment at APP_REQ_DEPTH requests.
     app_more: bool
+    # APP_HOLD's reads of event descriptors and posted records: what is left
+    # of the attachment being drained's HOLD_SCAN_BUDGET, and every read since init.
+    hold_left: u64
+    hold_reads: u64
     # The attachment whose send is being built, and whether it is that
     # attachment's ping echo.
     out_app: Option<i64>
@@ -1049,6 +1059,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.ports.init(seed)
         self.app_serial = 0
         self.app_more = false
+        self.hold_left = 0
+        self.hold_reads = 0
         self.queue_ask = None
         self.queue_given = false
         for a in 0..APP_ATTACH_CAP
@@ -3133,6 +3145,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                     self.tcp_slots[slot].kept = false
                     self.flush_hold(slot, handle)       # now: netd may park after this pass
                     self.tcp_reap(slot)
+                else if self.tcp_slots[slot].kept
+                    pass                # its events are void already, and none is posted while kept
                 else if self.take_back(slot)
                     self.tcp_slots[slot].kept = true
                     self.void_events(slot, handle)
@@ -3161,6 +3175,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         let count: i64 = self.tcp_slots[slot].posted_count
         var kept: i64 = 0                       # events the app has read, not yet credited
         var bytes: i64 = 0
+        self.hold_charge(count as u64)
         for k in 0..count
             let p = g_tcp_posted[row + (self.tcp_slots[slot].posted_head + k) % TCP_POSTED_ROW]
             if p.index < read
@@ -3169,6 +3184,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                 bytes += p.bytes
         if g_hold_buf.len == 0 or bytes > TCP_HOLD - g_hold_len[slot]
             return false
+        self.hold_charge((count - kept) as u64)
         var left: i64 = count
         while left > kept                       # newest first: each goes in front
             left -= 1
@@ -3196,6 +3212,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         let a: i64 = self.tcp_slots[slot].att
         var seq: u64 = self.first_unread(a).unwrap_or(self.apps[a].ev.write)
         while seq < self.apps[a].ev.write
+            self.hold_charge(1)
             let d: AppDesc = self.apps[a].ev.posted_desc(seq)
             if d.handle == handle and (d.kind == EV_STREAM or d.kind == EV_EOF)
                 if d.kind == EV_EOF
@@ -3207,11 +3224,17 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
     fn refuse_hold(self: @&NetSvc<N, C, W>, a: i64, handle: u32)
         var seq: u64 = self.first_unread(a).unwrap_or(self.apps[a].ev.write)
         while seq < self.apps[a].ev.write
+            self.hold_charge(1)
             let d: AppDesc = self.apps[a].ev.posted_desc(seq)
             if d.handle == handle and (d.kind == EV_STREAM or d.kind == EV_EOF)
                 self.apps[a].ev.set_status(seq, APP_EBUSY)
                 return
             seq += 1
+
+    # Charge `reads` an APP_HOLD made to the attachment's budget for this pass.
+    fn hold_charge(self: @&NetSvc<N, C, W>, reads: u64)
+        self.hold_reads += reads
+        self.hold_left = if reads < self.hold_left then self.hold_left - reads else 0
 
     # Remember that the stream event at ring `index` carried `bytes` of
     # connection `slot`.
@@ -4374,7 +4397,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
     # owed replies fill OWED_CAP (the app is not reading events), and at
     # an APP_WRITE its stream cannot take yet: libnet counted those bytes
     # written when it published them, so the request waits in the ring
-    # until an ACK makes room. read_idx is stored every READ_IDX_BATCH
+    # until an ACK makes room. Stops at an APP_HOLD once the pass has spent
+    # the attachment's HOLD_SCAN_BUDGET. read_idx is stored every READ_IDX_BATCH
     # slots and once more for a short tail, against the write_idx loaded
     # at the start of the pass.
     fn drain(self: @&NetSvc<N, C, W>, a: i64, now: u64)
@@ -4382,6 +4406,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             return
         var req = self.apps[a].req
         let write = req.published_write()
+        self.hold_left = HOLD_SCAN_BUDGET
         self.drain_seen(a, now, @&req, write)
         req.flush_read()
         self.apps[a].req = req
@@ -4399,6 +4424,9 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                     self.close_app(a)
                     return
             if self.write_waits(a, d, now)
+                return
+            if d.kind == APP_HOLD and self.hold_left == 0
+                self.app_more = true
                 return
             # A stream write is queued straight from the slot. take() would
             # copy it into req_buf first. What the send buffer cannot hold

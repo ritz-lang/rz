@@ -111,7 +111,7 @@ Requests, app to service:
 | `APP_ACCEPT` | 9 | Take the next completed connection of a listener; the reply is `EV_ACCEPTED`, whose handle and addr are the stream and the peer. |
 | `APP_SHUTDOWN` | 10 | Half-close: no more app bytes, emit FIN; the reply is `EV_CLOSED` when the send side and the peer's are done. |
 | `APP_KEEPALIVE` | 11 | Turn keepalive on or off for a stream handle; the payload is `AppKeepalive`. No reply on success; `EV_ERROR` `-22` for a malformed payload, `-9` for an unknown handle. |
-| `APP_HOLD` | 16 | Where a stream's unread bytes wait; `port` says which. `APP_HOLD_KEEP` (1): netd takes the handle's unread `EV_STREAM` and `EV_EOF` events back off the ring, rewrites each to `EV_VOID`, and posts no more for it. `APP_HOLD_DELIVER` (0): it posts them again, in order. No reply on success; when netd cannot take the events back it sets the first one's status to `-16` (`EBUSY`) and leaves them. |
+| `APP_HOLD` | 16 | Where a stream's unread bytes wait; `port` says which. `APP_HOLD_KEEP` (1): netd takes the handle's unread `EV_STREAM` and `EV_EOF` events back off the ring, rewrites each to `EV_VOID`, and posts no more for it. `APP_HOLD_DELIVER` (0): it posts them again, in order. No reply on success; when netd cannot take the events back it sets the first one's status to `-16` (`EBUSY`) and leaves them. A pass serves an app's holds up to a budget of ring reads (`HOLD_SCAN_BUDGET`); the rest wait in the request ring for the next pass. |
 
 `APP_KEEPALIVE`'s payload is `APP_KEEPALIVE_BYTES` (12) little-endian
 bytes, `net_abi.app.AppKeepalive`:
