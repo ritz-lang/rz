@@ -1,9 +1,10 @@
 # opt_inline: splice a short single-block function into its caller when its
 # body is arithmetic, address math and plain loads and stores, a short
 # function of several blocks with no call, inline asm or alloca, and an
-# `alwaysinline` function of any of them. A call keeps every value its caller
-# carries across it in memory, so a hot loop's small helper is worth its
-# copy. The callee stays in the module for anyone else.
+# `alwaysinline` function of any of them, including one block that calls.
+# A call keeps every value its caller carries across it in memory, so a hot
+# loop's small helper is worth its copy. The callee stays in the module for
+# anyone else.
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.option { Option }
@@ -12,13 +13,20 @@ import rllvm.ir
 import rllvm.opt_ir
 
 const MAX_BODY: i64 = 16
-const MAX_INLINE: i64 = 64
+# Copies one caller may receive of a function the heuristic chose. A round
+# helper of eighty steps still fits.
+const MAX_INLINE: i64 = 128
+# Copies of an `alwaysinline` callee. SHA-256 rotates once per schedule
+# word and several times per round, 576 calls in one block, and a constant
+# count folds the shift check only after the call is gone.
+const MAX_ALWAYS_INLINE: i64 = 2048
 # The most instructions a body of several blocks may have: an
 # `alwaysinline` one, and one with no call, inline asm or alloca.
 const MAX_BLOCKS_BODY: i64 = 400
 const MAX_PLAIN_BLOCKS_BODY: i64 = 40
 
-# Inline eligible calls. At most MAX_INLINE per function.
+# Inline eligible calls. Heuristic copies stop at MAX_INLINE. An
+# `alwaysinline` callee has its own, larger budget and is copied first.
 pub fn inline_calls(m: @&Module) -> bool
     var changed: bool = false
     var fi: i64 = 0
@@ -29,25 +37,30 @@ pub fn inline_calls(m: @&Module) -> bool
     changed
 
 # Inlining a body of several blocks changes the caller's block list, so
-# each step reads the function afresh.
+# each step reads the function afresh. `alwaysinline` first, then the rest.
 fn inline_fn(m: @&Module, fi: i64) -> bool
-    var budget: i64 = MAX_INLINE
+    let forced: bool = inline_budget(m, fi, true, MAX_ALWAYS_INLINE)
+    let rest: bool = inline_budget(m, fi, false, MAX_INLINE)
+    forced or rest
+
+fn inline_budget(m: @&Module, fi: i64, always_only: bool, budget: i64) -> bool
+    var left: i64 = budget
     var changed: bool = false
     var b: i64 = 0
-    while b < m.funcs.get(fi).nblocks and budget > 0
-        if inline_block(m, fi, b)
+    while b < m.funcs.get(fi).nblocks and left > 0
+        if inline_block(m, fi, b, always_only)
             changed = true
-            budget -= 1
+            left -= 1
         else
             b += 1
     changed
 
-fn inline_block(m: @&Module, fi: i64, b: i64) -> bool
+fn inline_block(m: @&Module, fi: i64, b: i64, always_only: bool) -> bool
     let f: Function = m.funcs.get(fi)
     let blk: Block = m.blocks.get(f.first_block + b)
     var k: i64 = 0
     while k < blk.count
-        if inline_at(m, @f, b, blk.first + k) or inline_blocks(m, fi, b, blk.first + k)
+        if inline_at(m, @f, b, blk.first + k, always_only) or inline_blocks(m, fi, b, blk.first + k, always_only)
             return true
         k += 1
     false
@@ -67,13 +80,15 @@ fn callee_of(m: @Module, call: @Inst) -> Option<i64>
 # The call's block splits there: its first half jumps to a copy
 # of the body, each `ret` in the copy jumps to the second half, and the
 # second half takes the returned value from a phi of them.
-fn inline_blocks(m: @&Module, fi: i64, b: i64, at: i64) -> bool
+fn inline_blocks(m: @&Module, fi: i64, b: i64, at: i64, always_only: bool) -> bool
     let f: Function = m.funcs.get(fi)
     let call: Inst = m.insts.get(at)
     let ci: i64 = match callee_of(m, @call)
         Some(i) => i
         None => return false
     let cf: Function = m.funcs.get(ci)
+    if always_only and (cf.attrs & FA_ALWAYSINLINE) == 0
+        return false
     if not splices_blocks(m, @cf, @f, @call)
         return false
     # The caller's value for each callee local, and its block for each
@@ -158,14 +173,17 @@ fn inline_blocks(m: @&Module, fi: i64, b: i64, at: i64) -> bool
         rauw(m, @split, call.name, ret_vals.get(0))
     true
 
-# Can the body of `cf`, a function of several blocks, be copied into
-# `caller` in place of `call`?
+# Can the body of `cf` be copied into `caller` in place of `call`?
+# Several blocks, or one block marked `alwaysinline`. A one-block body
+# without that mark is the short splicer, which refuses a call.
 fn splices_blocks(m: @Module, cf: @Function, caller: @Function, call: @Inst) -> bool
-    if not has_body(cf) or cf.nblocks < 2 or cf.variadic
+    if not has_body(cf) or cf.nblocks < 1 or cf.variadic
         return false
     if (cf.attrs & FA_NOINLINE) != 0 or (cf.attrs & FA_NAKED) != 0
         return false
     let always: bool = (cf.attrs & FA_ALWAYSINLINE) != 0
+    if cf.nblocks < 2 and not always
+        return false
     if cf.linkage == Linkage.Weak or cf.linkage == Linkage.WeakOdr
         return false
     if sigil_name(cf.name).eq(sigil_name(caller.name)) or call.count != cf.nparams + 1
@@ -283,7 +301,7 @@ fn relabel_phis(m: @&Module, f: @Function, from: StrView, to: StrView)
             if hit
                 set_ops(m, at, @ops)
 
-fn inline_at(m: @&Module, f: @Function, b: i64, at: i64) -> bool
+fn inline_at(m: @&Module, f: @Function, b: i64, at: i64, always_only: bool) -> bool
     let call: Inst = m.insts.get(at)
     if call.op != Opcode.Call or call.count < 1
         return false
@@ -296,6 +314,12 @@ fn inline_at(m: @&Module, f: @Function, b: i64, at: i64) -> bool
     if ci < 0
         return false
     let cf: Function = m.funcs.get(ci)
+    if always_only and (cf.attrs & FA_ALWAYSINLINE) == 0
+        return false
+    # A long `alwaysinline` body, or one that calls, is copied below.
+    # Stopping here, before any emit, leaves nothing behind.
+    if defers_to_blocks(m, @cf)
+        return false
     if not eligible(m, @cf, f, @call)
         return false
     var map: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
@@ -368,6 +392,19 @@ fn inline_at(m: @&Module, f: @Function, b: i64, at: i64) -> bool
         k += 1
     rebuild_block(m, f.first_block + b, @keep)
     true
+
+# True when `cf` is one `alwaysinline` block that the short splicer will
+# not take: longer than MAX_BODY, or it contains a call.
+fn defers_to_blocks(m: @Module, cf: @Function) -> bool
+    if (cf.attrs & FA_ALWAYSINLINE) == 0 or cf.nblocks != 1
+        return false
+    let body: Block = m.blocks.get(cf.first_block)
+    if body.count > MAX_BODY
+        return true
+    for k in 0..body.count
+        if m.insts.get(body.first + k).op == Opcode.Call
+            return true
+    false
 
 fn eligible(m: @Module, cf: @Function, caller: @Function, call: @Inst) -> bool
     if not has_body(cf) or cf.nblocks != 1 or cf.variadic

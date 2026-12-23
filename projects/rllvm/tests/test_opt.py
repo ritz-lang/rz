@@ -192,10 +192,12 @@ entry:
     assert got["o0"]["stdout"] == printed(42)
     main0 = objdump(got["o0"]["obj"], "main")
     main2 = objdump(got["o2"]["obj"], "main")
-    # -O0 adds each index (16, then 4). -O2 adds the folded 20 once.
-    assert immediate(main0, "10") and immediate(main0, "4")
-    assert immediate(main2, "14")
-    assert not immediate(main2, "10")
+    # A constant getelementptr is a displacement. -O0 keeps each index
+    # (16, then 4). -O2 folds them into one 20-byte displacement.
+    assert re.search(r" 0x10\(", main0) and re.search(r" 0x4\(", main0)
+    assert re.search(r" 0x14\(", main2)
+    assert not re.search(r" 0x10\(", main2)
+    assert not re.search(r" 0x4\(", main2)
 
 
 def test_reassociation_combines_constants(rllvm_bin, tmp_path):

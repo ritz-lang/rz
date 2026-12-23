@@ -6,6 +6,7 @@ import ritzlib.strview { StrView }
 import rllvm.ir
 import rllvm.opt_ir
 import rllvm.opt_local
+import rllvm.opt_rising { rising_range }
 
 # Inclusive signed and unsigned bounds of one value. A bound is usable only
 # when its flag is set: a sign-extended value has no unsigned bound.
@@ -16,13 +17,6 @@ struct Rng
     uhi: i64
     sok: bool
     uok: bool
-
-fn signed_min(bits: i64) -> i64
-    if bits >= 64
-        return 1 << 63
-    if bits <= 1
-        return -1
-    0 - (1 << (bits - 1))
 
 fn loc_ult(a: i64, b: i64) -> bool
     (a as u64) < (b as u64)
@@ -100,6 +94,11 @@ pub fn swap_pred(pred: StrView) -> StrView
     pred
 
 fn range_of(m: @Module, f: @Function, vid: i64, bits: i64, depth: i64) -> Rng
+    # A literal is that one value. `i * 4` then has a range when `i` does,
+    # which is what makes the overflow test of `i * 4 + k` a constant.
+    match int_of(m, vid)
+        Some(n) => return span_rng(canon(n, bits), canon(n, bits))
+        None => pass
     if depth > 4
         return full_rng(bits)
     let def: i64 = def_at(m, f, vid)
@@ -123,6 +122,10 @@ fn range_of(m: @Module, f: @Function, vid: i64, bits: i64, depth: i64) -> Rng
                     return Rng { lo: 0, hi: canon(hi, bits), ulo: 0, uhi: hi, sok: true, uok: true }
                 return Rng { lo: 0, hi: 0, ulo: 0, uhi: hi, sok: false, uok: true }
             None => pass
+    if inst.op == Opcode.Shl and inst.count == 2
+        match shl_range(m, f, @inst, bits, depth)
+            Some(span) => return span
+            None => pass
     if inst.op == Opcode.Mul and inst.count == 2
         let left: Rng = range_of(m, f, operand(m, @inst, 0), bits, depth + 1)
         let right: Rng = range_of(m, f, operand(m, @inst, 1), bits, depth + 1)
@@ -138,7 +141,104 @@ fn range_of(m: @Module, f: @Function, vid: i64, bits: i64, depth: i64) -> Rng
                                 if wide
                                     return Rng { lo: 0, hi: 0, ulo: plo, uhi: phi, sok: false, uok: true }
                                 return Rng { lo: plo, hi: phi, ulo: plo, uhi: phi, sok: true, uok: true }
+    if inst.op == Opcode.Phi
+        match rising_range(m, f, @inst, bits)
+            Some(span) => return span_rng(span.lo, span.hi)
+            None => pass
+    if inst.op == Opcode.Add or inst.op == Opcode.Sub
+        match arith_range(m, f, @inst, bits, depth)
+            Some(span) => return span
+            None => pass
     full_rng(bits)
+
+# `x + c` or `x - c` when `x` already has a signed range and neither end
+# leaves the type. A 64-bit multiply's overflow test compares this form.
+fn arith_range(m: @Module, f: @Function, inst: @Inst, bits: i64, depth: i64) -> Option<Rng>
+    if inst.count != 2
+        return None
+    let lhs: i64 = operand(m, inst, 0)
+    let rhs: i64 = operand(m, inst, 1)
+    var c: i64 = 0
+    var other: i64 = lhs
+    match int_of(m, rhs)
+        Some(n) =>
+            c = canon(n, bits)
+            other = lhs
+        None =>
+            if inst.op == Opcode.Sub
+                return None
+            match int_of(m, lhs)
+                Some(n) =>
+                    c = canon(n, bits)
+                    other = rhs
+                None => return None
+    let inner: Rng = range_of(m, f, other, bits, depth + 1)
+    if not inner.sok
+        return None
+    var lo: i64 = 0
+    var hi: i64 = 0
+    if inst.op == Opcode.Add
+        match add_fits(inner.lo, c, bits)
+            Some(v) => lo = v
+            None => return None
+        match add_fits(inner.hi, c, bits)
+            Some(v) => hi = v
+            None => return None
+    else
+        match sub_fits(inner.lo, c, bits)
+            Some(v) => lo = v
+            None => return None
+        match sub_fits(inner.hi, c, bits)
+            Some(v) => hi = v
+            None => return None
+    if lo > hi
+        return None
+    Some(span_rng(lo, hi))
+
+fn add_fits(a: i64, b: i64, bits: i64) -> Option<i64>
+    let top: i64 = loc_smax(bits)
+    let bot: i64 = signed_min(bits)
+    if b > 0 and a > top - b
+        return None
+    if b < 0 and a < bot - b
+        return None
+    Some(canon(a +% b, bits))
+
+fn sub_fits(a: i64, b: i64, bits: i64) -> Option<i64>
+    let top: i64 = loc_smax(bits)
+    let bot: i64 = signed_min(bits)
+    if b > 0 and a < bot + b
+        return None
+    if b < 0 and a > top + b
+        return None
+    Some(canon(a -% b, bits))
+
+# `x << c` when `x` is nonnegative and `c` cannot push it past the signed
+# maximum. A power-of-two multiply is this shift by the time the compare
+# is folded, so `i * 4 + k` loses its overflow test with `i`.
+fn shl_range(m: @Module, f: @Function, inst: @Inst, bits: i64, depth: i64) -> Option<Rng>
+    match int_of(m, operand(m, inst, 1))
+        None => None
+        Some(n) =>
+            let c: i64 = canon(n, bits)
+            if c < 0 or c >= bits
+                return None
+            let inner: Rng = range_of(m, f, operand(m, inst, 0), bits, depth + 1)
+            if not inner.sok or inner.lo < 0
+                return None
+            let top: i64 = loc_smax(bits)
+            if inner.hi > top >> c
+                return None
+            Some(span_rng(inner.lo << c, inner.hi << c))
+
+fn span_rng(lo: i64, hi: i64) -> Rng
+    var ulo: i64 = 0
+    var uhi: i64 = 0
+    let uok: bool = lo >= 0 and hi >= lo
+    if uok
+        ulo = lo
+        uhi = hi
+    Rng { lo: lo, hi: hi, ulo: ulo, uhi: uhi, sok: true, uok: uok }
 
 fn and_mask(m: @Module, inst: @Inst, bits: i64) -> Option<i64>
     match int_of(m, operand(m, inst, 1))

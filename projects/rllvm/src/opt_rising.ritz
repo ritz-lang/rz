@@ -1,0 +1,154 @@
+# opt_rising: the bounds of a loop counter that only steps up, read off its
+# phi and the compare that guards the step.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.opt_ir
+import rllvm.opt_local
+
+# Every value the counter takes is in `lo..=hi`, signed.
+pub struct Bounds
+    lo: i64
+    hi: i64
+
+# A phi that starts at a constant and steps up by a constant, with the step
+# reached only while a signed compare against the phi still holds. The
+# overflow test of `i - k` on that phi is false for every k the lower bound
+# clears. The upper bound covers the value that fails the compare and comes
+# back around, so a use in the header is not folded on the body's range.
+pub fn rising_range(m: @Module, f: @Function, phi: @Inst, bits: i64) -> Option<Bounds>
+    if phi.count != 4 or phi.name.len == 0 or bits <= 1
+        return None
+    let self_name: StrView = sigil_name(phi.name)
+    var start: i64 = 0
+    var step: i64 = 0
+    var step_block: i64 = -1
+    var saw_start: bool = false
+    var saw_step: bool = false
+    for arm in 0..2
+        let val: i64 = operand(m, phi, arm * 2)
+        let pred: i64 = block_by_label(m, f, m.values.get(operand(m, phi, arm * 2 + 1)).text)
+        if pred < 0
+            return None
+        match int_of(m, val)
+            Some(n) =>
+                if saw_start
+                    return None
+                start = canon(n, bits)
+                saw_start = true
+            None =>
+                match rising_step(m, f, self_name, val, pred, bits)
+                    Some(found) =>
+                        if saw_step
+                            return None
+                        step = found
+                        step_block = pred
+                        saw_step = true
+                    None => return None
+    if not saw_start or not saw_step
+        return None
+    let header: i64 = def_block(m, f, self_name)
+    if header < 0 or step_block == header
+        return None
+    let head: Block = m.blocks.get(f.first_block + header)
+    if head.count == 0
+        return None
+    let term: Inst = m.insts.get(head.first + head.count - 1)
+    if term.op != Opcode.Br or term.count < 3
+        return None
+    let cmp_at: i64 = def_at(m, f, operand(m, @term, 0))
+    if cmp_at < 0
+        return None
+    let cmp: Inst = m.insts.get(cmp_at)
+    if cmp.op != Opcode.ICmp or cmp.count != 2
+        return None
+    if not cmp.pred.eq("slt") and not cmp.pred.eq("sle")
+        return None
+    if not local_bare(m, operand(m, @cmp, 0)).eq(self_name)
+        return None
+    let yes: i64 = block_by_label(m, f, m.values.get(operand(m, @term, 1)).text)
+    let no: i64 = block_by_label(m, f, m.values.get(operand(m, @term, 2)).text)
+    if yes < 0 or yes == no or not pred_is_only(m, f, yes, header)
+        return None
+    if not dominates(m, f, yes, step_block)
+        return None
+    let top: i64 = loc_smax(bits)
+    var hi: i64 = top
+    let exclusive: bool = cmp.pred.eq("slt")
+    match int_of(m, operand(m, @cmp, 1))
+        Some(n) =>
+            let end: i64 = canon(n, bits)
+            match rising_hi(start, end, step, bits, exclusive)
+                Some(bound) => hi = bound
+                None => return None
+        None =>
+            if not exclusive or step != 1
+                return None
+            hi = top
+    if start > hi
+        return None
+    Some(Bounds { lo: start, hi: hi })
+
+# The positive step added to `self_name`, when `val` is that add and it
+# lives in `pred`. The step is canon'd into `bits`.
+fn rising_step(m: @Module, f: @Function, self_name: StrView, val: i64, pred: i64,
+               bits: i64) -> Option<i64>
+    let bare: StrView = local_bare(m, val)
+    if bare.len == 0
+        return None
+    let at: i64 = find_def(m, f, m.values.get(val).text)
+    if at < 0 or def_block(m, f, bare) != pred
+        return None
+    let add: Inst = m.insts.get(at)
+    if add.op != Opcode.Add or add.count != 2
+        return None
+    var other: i64 = -1
+    if local_bare(m, operand(m, @add, 0)).eq(self_name)
+        other = operand(m, @add, 1)
+    else if local_bare(m, operand(m, @add, 1)).eq(self_name)
+        other = operand(m, @add, 0)
+    else
+        return None
+    match int_of(m, other)
+        None => None
+        Some(n) =>
+            let step: i64 = canon(n, bits)
+            if step <= 0
+                return None
+            Some(step)
+
+# Every dynamic value of a phi whose step runs only while `phi < end`
+# (`exclusive`) or `phi <= end`. None when that step can leave the type.
+fn rising_hi(start: i64, end: i64, step: i64, bits: i64, exclusive: bool) -> Option<i64>
+    let top: i64 = loc_smax(bits)
+    if step <= 0 or step > top
+        return None
+    if exclusive
+        if start >= end
+            return Some(start)
+        if end == signed_min(bits)
+            return Some(start)
+        let last: i64 = end - 1
+        if last > top - step
+            return None
+        return Some(last + step)
+    if end > top - step
+        return None
+    if start > end
+        return Some(start)
+    Some(end + step)
+
+# True when every edge into `block` comes from `pred`.
+fn pred_is_only(m: @Module, f: @Function, block: i64, pred: i64) -> bool
+    var seen: bool = false
+    for b in 0..f.nblocks
+        var suc: Vec<i64> = vec_new<i64>()
+        edges(m, f, b, @&suc)
+        for k in 0..suc.len
+            if suc.get(k) != block
+                continue
+            if b != pred
+                return false
+            seen = true
+    seen
