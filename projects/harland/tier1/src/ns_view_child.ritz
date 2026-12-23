@@ -12,24 +12,29 @@
 #       refused, and so is a cwd in bob's home
 #   8   a link in her home to bob's file is refused
 #   9   her mounts narrow to no path outside them
-#   10  `/`, /home and /sys stat as read-only directories, and list only the
-#       names that lead to her mounts, through an fd and through readdir
+#   10  `/`, /home, /sys and /sys/cpu stat as read-only directories, and list
+#       only the names that lead to her mounts, through an fd and through
+#       readdir
 #   11  a name beside the way to a mount is refused, by its own path and
 #       from a cwd on the way
 #   12  nothing is made, removed or renamed beside her mounts
 #   13  /sys/proc/table lists every process: init's, in another job, and
 #       her own; /sys/proc takes no change
+#   14  what a build reads outside /bin and /share, /lib, /src and
+#       /sys/cpu/count, is in her view and takes no change
 #
 # Exit 0 only if every step holds; a step number is the failure.
 
 import ritzlib.cap { CapHandle, CAP_RIGHT_READ, seeded_handle }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, O_WRONLY, fd_open }
-import ritzlib.fs { chdir, list_dir, mkdir, read_file, rename, rmdir, stat, symlink, write_file }
-import ritzlib.gvec { Vec }
+import ritzlib.fs { chdir, is_dir, list_dir, mkdir, path_join, read_file, rename, rmdir, stat }
+import ritzlib.fs { symlink, write_file }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.harland.abi { FileKind }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Bytes, Span }
+import ritzlib.span { Bytes, Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.sys { sys_readdir }
@@ -179,14 +184,33 @@ fn readdir_gives(path: StrView, names: [StrView], step: i32) -> i32
         return step
     0
 
+# The names `/` lists, in the order of her mounts.
+const TOP: []StrView = [
+    "bin", "usr", "etc", "share", "dev", "home", "tmp", "sys", "lib", "src",
+]
+# Those of them an image may ship without: a mount with nothing there is not
+# listed.
+const OPTIONAL: []StrView = ["share", "lib", "src"]
+
+# Whether `/` lists `name`: not when it is optional and the image lacks it.
+fn is_listed(name: StrView) -> bool
+    for optional in OPTIONAL
+        if optional.eq(name)
+            return is_dir(path_join("/", name).as_view())
+    true
+
 fn check_passages() -> i32
-    # /share is a mount too, but the test image has none, so it is not listed.
-    let top: [7]StrView = ["bin", "usr", "etc", "dev", "home", "tmp", "sys"]
-    var step: i32 = lists_only("/", @top, 10)
+    var top: Vec<StrView> = vec_new<StrView>()
+    for name in TOP
+        if is_listed(name)
+            top.push(name)
+    var step: i32 = lists_only("/", span_from_vec<StrView>(@top), 10)
     if step == 0
         step = lists_only("/home", ["alice"], 10)
     if step == 0
-        step = lists_only("/sys", ["boot", "proc"], 10)
+        step = lists_only("/sys", ["boot", "proc", "cpu"], 10)
+    if step == 0
+        step = lists_only("/sys/cpu", ["count"], 10)
     step
 
 # `step` when `path` stats or lists, or fails with anything but Perm.
@@ -207,7 +231,7 @@ fn hidden(path: StrView, step: i32) -> i32
 
 fn check_siblings() -> i32
     let beside: []StrView = [
-        "/home/bob", "/home/nobody", "/sys/mem", "/var", "/lib", "/etc/authd",
+        "/home/bob", "/home/nobody", "/sys/mem", "/sys/cpu/table", "/var", "/etc/authd",
     ]
     for path in beside
         if hidden(path, 11) != 0
@@ -260,6 +284,32 @@ fn check_processes() -> i32
             return 13
     unchanged("a new file in /sys/proc", write_file("/sys/proc/new", "x"), 13)
 
+# `step` when the directory `dir` is outside her view, where even a name that
+# is not there is refused with Perm, or takes a new file.
+fn reads_only(dir: StrView, step: i32) -> i32
+    match stat(dir)
+        Ok(_) => pass
+        Err(e) =>
+            if e.code() != Errno.NoEnt.code()
+                eprint("ns_view_child: stat {dir}: {e.message()}\n")
+                return step
+    let new: String = path_join(dir, "ns_view_child")
+    unchanged(new.as_view(), write_file(new.as_view(), "x"), step)
+
+fn check_build_inputs() -> i32
+    for dir in ["/lib", "/src"]
+        if reads_only(dir, 14) != 0
+            return 14
+    let count: Option<i64> = match read_file("/sys/cpu/count")
+        Ok(text) => text.as_view().trim().parse_i64()
+        Err(e) =>
+            eprint("ns_view_child: /sys/cpu/count: {e.message()}\n")
+            return 14
+    if count.unwrap_or(0) < 1
+        eprint("ns_view_child: /sys/cpu/count is no CPU count\n")
+        return 14
+    unchanged("writing /sys/cpu/count", write_file("/sys/cpu/count", "x"), 14)
+
 pub fn main() -> i32
     var step: i32 = check_reads_and_writes()
     if step == 0
@@ -274,6 +324,8 @@ pub fn main() -> i32
         step = check_no_changes()
     if step == 0
         step = check_processes()
+    if step == 0
+        step = check_build_inputs()
     if step != 0
         return step
     print("[ns_view_child] PASS: the session sees only its view\n")
