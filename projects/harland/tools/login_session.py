@@ -27,12 +27,16 @@ shell_session.py does (its Console types a byte at a time). The session:
      second `cat /dev/null` still prints nothing.
   7. The directories above the session's mounts: `ls /`, `ls /home` and
      `ls /sys` list only the names that lead to a mount; another user's
-     home, a file of /sys outside /sys/boot and /sys/proc and a new file in / are refused.
+     home, a file of /sys outside the view and a new file in / are refused.
+     /lib and /src, which a build reads, take no new file.
   8. /home/harland is a dataset on the storage disk. BOOT 1 (the disk was
      blank) makes it as the key arrives and writes ~/keepsake; BOOT 2 opens
      it with the key and reads ~/keepsake back, and the kernel counts the
      boot in /var/boots.
-  9. `exit`: the job's end wipes the home key (`[keys] job J ended: 1 home
+  9. BOOT 1: the login builds a package in its home with the image's own
+     toolchain, as `rz new` scaffolds it but for a main that imports a
+     library of the image's /src/rz it does not declare, and runs it.
+ 10. `exit`: the job's end wipes the home key (`[keys] job J ended: 1 home
      key(s) wiped of 1 held`) and locks the home, authd reports `authd: session job J ended`,
      and `login: ` comes back.
 
@@ -68,22 +72,41 @@ LOGIN_ENV = f"/home/{USER} {USER} {USER} /bin/rzsh"
 # authd's account store (projects/authd/lib/store.ritz).
 STORE = "/etc/authd"
 # The names `ls` prints in the directories above the session's mounts
-# (projects/authd/lib/view.ritz session_mounts). /share is a mount too, but
-# it is not in this image, so it is not listed.
+# (projects/authd/lib/view.ritz session_mounts).
 PASSAGES = {
-    "/": ["bin/", "dev/", "etc/", "home/", "sys/", "tmp/", "usr/"],
+    "/": ["bin/", "dev/", "etc/", "home/", "lib/", "share/", "src/", "sys/", "tmp/", "usr/"],
     "/home": [f"{USER}/"],
-    "/sys": ["boot/", "proc/"],
+    "/sys": ["boot/", "cpu/", "proc/"],
+    "/sys/cpu": ["count"],
 }
 # Beside the way to a mount. Another user's home gets the same answer whether
 # or not it is there.
 REFUSED = {
     "ls /home/root": "ls: cannot access '/home/root'",
-    "ls /sys/cpu": "ls: cannot access '/sys/cpu'",
     "ls /var": "ls: cannot access '/var'",
     "cat /sys/klog": "cat: /sys/klog: Operation not permitted",
+    "cat /sys/cpu/table": "cat: /sys/cpu/table: Operation not permitted",
     "echo x > /new": "rzsh: cannot create /new",
+    "echo x > /lib/new": "rzsh: cannot create /lib/new",
+    "echo x > /src/new": "rzsh: cannot create /src/new",
 }
+# The CPUs test_login_boot.sh gives the machine: how many compiles rz runs at
+# once.
+CPUS = "4"
+# The package the login builds. squeeze is a library of /src/rz that its
+# manifest does not declare; the checksum is RFC 1950's Adler-32 of the text.
+PACKAGE = "checksum"
+PACKAGE_MAIN = (
+    "import ritzlib.fmt",
+    "import ritzlib.io { println }",
+    "import ritzlib.strview { StrView }",
+    "import squeeze.adler32 { adler32 }",
+    "pub fn main() -> i32",
+    '    let text: StrView = "Wikipedia"',
+    '    println("{adler32(text.ptr, text.len)}")',
+    "    0",
+)
+PACKAGE_PRINTS = "300286872"
 KEEPSAKE = f"/home/{USER}/keepsake"
 KEEPSAKE_TEXT = "still-here-after-the-reboot"
 HOME_OPENED = {
@@ -179,6 +202,25 @@ class Session:
         self.check(len(rows) == len(names) > 0,
                    f"dash lists the {len(names)} processes `ps` does (it lists {len(rows)})", out)
 
+    def build_package(self) -> None:
+        """Scaffold PACKAGE in the home, build it with the image's toolchain
+        and run it."""
+        source = f"{PACKAGE}/src/main.ritz"
+        program = f"{PACKAGE}/build/debug/{PACKAGE}"
+        self.run_line(f"cd /home/{USER}", lambda p: p == [], "enters the home")
+        self.run_line(f"rz new {PACKAGE}",
+                      lambda p: any(f"Created {PACKAGE} (bin)" in line for line in p),
+                      "scaffolds a package")
+        for i, text in enumerate(PACKAGE_MAIN):
+            self.run_line(f"echo '{text}' {'>>' if i else '>'} {source}",
+                          lambda p: p == [], "writes the program")
+        self.run_line(f"rz build {PACKAGE}",
+                      lambda p: any("✓" in line and program in line for line in p),
+                      f"builds {program}")
+        self.run_line("echo $?", lambda p: p == ["0"], "rz build exits 0")
+        self.run_line(program, lambda p: p == [PACKAGE_PRINTS],
+                      f"the program runs and prints {PACKAGE_PRINTS}")
+
     def run(self) -> int:
         out = self.expect(LOGIN_PROMPT)
         if not self.check(out is not None, "`login: ` on the serial console", self.con.buf):
@@ -267,9 +309,11 @@ class Session:
                           f"lists exactly {' '.join(names)}")
         for line, refusal in REFUSED.items():
             self.run_line(line, lambda p, refusal=refusal: p == [refusal], "refused")
+        self.run_line("cat /sys/cpu/count", lambda p: p == [CPUS], "the machine's CPUs")
         if self.boot == 1:
             self.run_line(f"echo {KEEPSAKE_TEXT} > {KEEPSAKE}", lambda p: p == [],
                           "writes a file in the home")
+            self.build_package()
         self.run_line(f"cat {KEEPSAKE}", lambda p: p == [KEEPSAKE_TEXT],
                       "reads the file the first boot wrote")
 

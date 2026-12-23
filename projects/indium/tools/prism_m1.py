@@ -3053,11 +3053,11 @@ def _lock(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
 
 
 # What `ls /` lists in a login's session: the first component of each mount of
-# its view (projects/authd/lib/view.ritz session_mounts). /share is listed
-# only on an image that has it.
+# its view (projects/authd/lib/view.ritz session_mounts). /share, /lib
+# and /src are listed only on an image that has them.
 MOUNTS_COMMAND = "ls /"
 MOUNTS_NAMES = {"bin/", "usr/", "etc/", "dev/", "home/", "tmp/", "sys/"}
-MOUNTS_OPTIONAL = {"share/"}
+MOUNTS_OPTIONAL = {"share/", "lib/", "src/"}
 
 
 def mounts_listed(lines: list[str]) -> bool:

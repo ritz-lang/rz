@@ -281,10 +281,11 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
   ([`K/cap/namespace.ritz`](../kernel/src/cap/namespace.ritz)). `NsNarrow`
   makes a capability for a subdirectory with fewer rights; one narrowed
   from the whole tree is a mount, which no narrower capability above it
-  reaches. A login session gets nine ([`../../authd/lib/view.ritz`](../../authd/lib/view.ritz)):
-  `/bin`, `/usr`, `/etc`, `/share`, `/sys/boot` and `/sys/proc` read-only, `/dev`, its
-  home and `/tmp` read-write. The directories above a mount (`/`, `/home`,
-  `/sys`) can be listed, stat'ed and entered, and show only the names that
+  reaches. A login session gets twelve ([`../../authd/lib/view.ritz`](../../authd/lib/view.ritz)):
+  `/bin`, `/usr`, `/etc`, `/share`, `/sys/boot`, `/sys/proc`, `/lib`, `/src`
+  and `/sys/cpu/count` read-only, `/dev`, its home and `/tmp` read-write. The
+  directories above a mount (`/`, `/home`, `/sys`, `/sys/cpu`) can be listed,
+  stat'ed and entered, and show only the names that
   lead to a mount.
 - **Not gated today:** which binary in the namespace a spawn may start
   (spawning needs JOB SPAWN, not a per-binary right), and `FbInfo`.
