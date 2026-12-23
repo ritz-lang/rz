@@ -26,7 +26,7 @@
 import ritzlib.bitset { BitSet }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hashmap { HashMap, hashmap_new }
-import ritzlib.int_ops { int_max }
+import ritzlib.int_ops { int_max, int_min }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from }
@@ -687,10 +687,11 @@ impl FnLower
     fn share_slots(self: @&FnLower) -> Result<(), Fail>
         self.live = live_ranges(self.m, @self.f, @self.index, @self.folded, self.shared.len)?
         self.fold_insertvalues()?
-        self.extend_field_live()
         self.plan_branches()
         self.extend_branch_live()
-        self.extend_alias_live()
+        # A field may itself be a chain, or a field read out of one.
+        while self.extend_field_live() or self.extend_alias_live()
+            pass
         self.fold_constants()
         self.assign_registers()
         var val_in = vec_new<i64>()
@@ -921,6 +922,19 @@ impl FnLower
             Some(i) => self.is_konst(i)
             None => false
 
+    # Does operand `i` of `inst`, an aggregate, get read field by field? A
+    # field that is an aggregate too is read as bytes.
+    fn reads_fields(self: @FnLower, inst: @Inst, i: i64) -> bool
+        match inst.op
+            Opcode.InsertValue => true
+            Opcode.Store | Opcode.Ret => i == 0
+            Opcode.Call => i >= 1
+            Opcode.ExtractValue =>
+                match self.result_type(inst)
+                    Ok(ty) => inst.idx_count == 1 and not self.is_aggregate(ty)
+                    Err(_) => false
+            _ => false
+
     # ritz1 builds every `Span`/`StrView` as an insertvalue chain from
     # `undef` and reads it back with extractvalue or a call's element-wise
     # ABI. When such a chain is only ever read field by field (all leaves an
@@ -937,12 +951,7 @@ impl FnLower
                     let v: IrValue = self.value(self.operand(@inst, i))
                     if v.kind != ValueKind.Local
                         continue
-                    var safe: bool = false
-                    if (inst.op == Opcode.ExtractValue or inst.op == Opcode.InsertValue or inst.op == Opcode.Store or inst.op == Opcode.Ret) and i == 0
-                        safe = true
-                    else if inst.op == Opcode.Call and i >= 1
-                        safe = true
-                    if not safe
+                    if not self.reads_fields(@inst, i)
                         bad.insert(sigil_name(v.text), 1)
         var base: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
         var idx_of: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
@@ -957,7 +966,7 @@ impl FnLower
                 if bad.get(name).is_some()
                     continue
                 let ty: i64 = self.result_type(@inst)?
-                if not self.flat_int_agg(ty)
+                if not self.is_int_agg(ty)
                     continue
                 let idx: i64 = self.m.ints.get(inst.idx_first)
                 if idx < 0 or idx >= member_count(self.m, ty)
@@ -1046,7 +1055,9 @@ impl FnLower
     # A field read out of a folded chain is used where the chain is, after
     # the insertvalue that named it; widen its live range to the chain's end,
     # so neither its slot nor its register is reused in between.
-    fn extend_field_live(self: @&FnLower)
+    # True when it widened one.
+    fn extend_field_live(self: @&FnLower) -> bool
+        var widened: bool = false
         for b in 0..self.f.nblocks
             let blk: Block = self.m.blocks.get(self.f.first_block + b)
             for k in 0..blk.count
@@ -1077,12 +1088,16 @@ impl FnLower
                             let r: Live = self.live.get(ci)
                             if r.end < end
                                 self.live.set(ci, Live { start: r.start, end: end })
+                                widened = true
                         None => pass
+        widened
 
     # An extractvalue alias names a field whose value it replaces elsewhere.
     # Keep that value's slot or register live through the alias's last use,
     # so it is not reused before the alias's readers get to it.
-    fn extend_alias_live(self: @&FnLower)
+    # True when it widened one.
+    fn extend_alias_live(self: @&FnLower) -> bool
+        var widened: bool = false
         for b in 0..self.f.nblocks
             let blk: Block = self.m.blocks.get(self.f.first_block + b)
             for k in 0..blk.count
@@ -1116,8 +1131,10 @@ impl FnLower
                             let r: Live = self.live.get(ci)
                             if r.end < end
                                 self.live.set(ci, Live { start: r.start, end: end })
+                                widened = true
                         None => pass
                     break
+        widened
 
     # An icmp whose only uses are `br` conditions needs no 0/1 value: the
     # branch emits the compare and jumps on the flags, as clang -O0 does.
@@ -1184,14 +1201,18 @@ impl FnLower
                                 self.live.set(ci, Live { start: r.start, end: end })
                         None => pass
 
-    fn flat_int_agg(self: @FnLower, ty: i64) -> bool
+    # An aggregate whose every leaf is an integer or a pointer.
+    fn is_int_agg(self: @FnLower, ty: i64) -> bool
         if not is_aggregate(self.m, ty)
             return false
-        let n: i64 = member_count(self.m, ty)
+        # An array's elements are all of the first one's type.
+        let count: i64 = member_count(self.m, ty)
+        let n: i64 = if self.ty_kind(ty) == TypeKind.Array then int_min(count, 1) else count
         if n < 1
             return false
         for i in 0..n
-            if not is_int_or_ptr(self.m, member(self.m, ty, i).ty)
+            let part: i64 = member(self.m, ty, i).ty
+            if not is_int_or_ptr(self.m, part) and not self.is_int_agg(part)
                 return false
         true
 
@@ -1764,10 +1785,10 @@ impl FnLower
                     # all-integer aggregate passed in registers; a float,
                     # vector or byval argument needs a memory home or an
                     # address, so it keeps its own slot.
-                    if inst.op == Opcode.Call and i >= 1 and v.attr != ParamAttr.Byval and self.flat_int_agg(v.ty)
+                    if inst.op == Opcode.Call and i >= 1 and v.attr != ParamAttr.Byval and self.is_int_agg(v.ty)
                         continue
                     # So does a return in registers.
-                    if inst.op == Opcode.Ret and self.sret == 0 and self.flat_int_agg(v.ty)
+                    if inst.op == Opcode.Ret and self.sret == 0 and self.is_int_agg(v.ty)
                         continue
                     field_reads = false
             if reads > 0
@@ -2317,10 +2338,16 @@ impl FnLower
                 self.load_scalar(g, dsts.get(i), srcs.get(i))?
         Ok(())
 
-    # The register a phi's incoming value is in for its whole range, if any.
+    # The register a value is in for its whole range, if any: for a field
+    # read out of a folded chain, the register of the value put in it.
     fn source_reg(self: @FnLower, vid: i64) -> Option<i64>
         if self.konst_operand(vid).is_some()
             return None
+        let v: IrValue = self.value(vid)
+        if v.kind == ValueKind.Local
+            match self.agg_alias.get(sigil_name(v.text))
+                Some(fv) => return if fv < 0 then None else self.source_reg(fv)
+                None => pass
         match self.gpr_index(vid)
             Some(i) => if self.assigned.get(i) >= 0 then Some(self.assigned.get(i)) else None
             None => None

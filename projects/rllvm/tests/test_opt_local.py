@@ -113,7 +113,7 @@ entry:
     assert "alloca " not in text_of(rllvm_ir_bin, src, "-O1", "sum")
 
 
-def test_loop_carried_aggregate_stays_in_memory(rllvm_bin, rllvm_ir_bin, tmp_path):
+def test_loop_carried_aggregate_is_its_fields(rllvm_bin, rllvm_ir_bin, tmp_path):
     # The load is in the cycle. The stored counter must keep counting.
     body = PRINTF + PAIR + """
 define i64 @carry() noinline {
@@ -145,7 +145,8 @@ entry:
     got = optimize(rllvm_bin, tmp_path, "aggloop", body)
     assert got["o2"]["stdout"] == printed(3)
     src = tmp_path / "aggloop.ll"
-    assert "alloca %Pair" in text_of(rllvm_ir_bin, src, "-O2", "carry")
+    text = text_of(rllvm_ir_bin, src, "-O2", "carry")
+    assert "alloca" not in text and "phi i64" in text, text
 
 
 def test_aggregate_whose_address_is_stored_stays_in_memory(rllvm_bin, rllvm_ir_bin, tmp_path):
