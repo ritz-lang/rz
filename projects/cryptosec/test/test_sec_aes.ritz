@@ -1,0 +1,164 @@
+# Security tests of the software AES and GHASH: what an observer on the same
+# CPU learns from their branches and table reads.
+
+import ritzlib.endian { endian_read_u64_le }
+import ritzlib.span { Span }
+
+import cryptosec.aes
+import cryptosec.aes_gcm
+import cryptosec.cpuid { cpuid_features_word }
+import test.support.ct_trace { Trace, trace_of }
+
+const BLOCK_BYTES: i64 = 16
+
+var g_schedule: [240]u8
+
+# 32 bytes that differ from seed to seed; all zero for seed 0.
+fn secret_from(seed: u8) -> [32]u8
+    var secret: [32]u8 = [0; 32]
+    for i in 0..32
+        secret[i] = seed *% (i as u8 *% 58 +% 1)
+    secret
+
+[[test_helper]]
+fn trace_with(body: fn([u8]), seed: u8, secret_len: i64) -> Trace
+    let secret: [32]u8 = secret_from(seed)
+    let view: [u8] = @secret
+    let seen: Trace = trace_of(body, view.to(secret_len))
+    assert seen.steps > 0, "traced"
+    seen
+
+# Every secret gives `body` the same trace. That the tracer notices a branch
+# and a table index is test_trace_of_sees_*.
+[[test_helper]]
+fn assert_constant_time(body: fn([u8]), secret_len: i64)
+    cpuid_features_word()               # detected and cached now, not in the first trace
+    let blank: Trace = trace_with(body, 0, secret_len)
+    for seed in [1u8, 0x5b, 0x80, 0xff]
+        let seen: Trace = trace_with(body, seed, secret_len)
+        assert seen.steps == blank.steps, "the same number of instructions"
+        assert seen.path == blank.path, "the same branches"
+        assert seen.table_reads == blank.table_reads, "the same number of table reads"
+        assert seen.tables == blank.tables, "the same table entries"
+
+const SQUARES: [16]u8 = [0, 1, 4, 9, 16, 25, 36, 49, 64, 81, 100, 121, 144, 169, 196, 225]
+
+var g_sink: u8 = 0
+
+fn index_a_table(secret: [u8])
+    g_sink = SQUARES[(secret[0] & 15) as i64]
+
+fn loop_on_a_secret(secret: [u8])
+    for i in 0..(secret[0] as i64)
+        g_schedule[i & 7] = i as u8
+
+[[test]]
+fn test_trace_of_sees_a_secret_table_index() -> i32
+    let a: [1]u8 = [2]
+    let b: [1]u8 = [3]
+    let first: Trace = trace_of(index_a_table, @a)
+    let second: Trace = trace_of(index_a_table, @b)
+    assert first.table_reads > 0, "the table is read"
+    assert first.tables != second.tables, "at another entry"
+    assert first.tables == trace_of(index_a_table, @a).tables, "and repeatably"
+    0
+
+[[test]]
+fn test_trace_of_sees_a_secret_branch() -> i32
+    let a: [1]u8 = [2]
+    let b: [1]u8 = [3]
+    let first: Trace = trace_of(loop_on_a_secret, @a)
+    let second: Trace = trace_of(loop_on_a_secret, @b)
+    assert first.path != second.path, "another path"
+    0
+
+fn expand_aes_128(key: [u8])
+    var ctx: Aes128
+    aes128_init(@ctx, key.ptr)
+
+fn expand_aes_256(key: [u8])
+    var ctx: Aes256
+    aes256_init(@ctx, key.ptr)
+
+fn expand_in_software(key: [u8])
+    var round_keys: [240]u8
+    aes_expand_key_soft(@round_keys, key)
+    g_sink = round_keys[239]
+
+fn encrypt_in_software(input: [u8])
+    var output: [16]u8
+    aes_encrypt_blocks_soft(@g_schedule, input, @output)
+    g_sink = output[0]
+
+fn encrypt_under(schedule_start: [u8])
+    var output: [16]u8
+    for i in 0..32
+        g_schedule[i] = schedule_start[i]
+    let zero: [16]u8 = [0; 16]
+    aes_encrypt_blocks_soft(@g_schedule, @zero, @output)
+    g_sink = output[0]
+
+[[test]]
+fn test_aes128_init_refuses_to_leak_the_key() -> i32
+    assert_constant_time(expand_aes_128, 16)
+    0
+
+[[test]]
+fn test_aes256_init_refuses_to_leak_the_key() -> i32
+    assert_constant_time(expand_aes_256, 32)
+    0
+
+[[test]]
+fn test_software_key_schedule_refuses_to_leak_the_key() -> i32
+    assert_constant_time(expand_in_software, 32)
+    0
+
+[[test]]
+fn test_software_encrypt_refuses_to_leak_the_block() -> i32
+    assert_constant_time(encrypt_in_software, BLOCK_BYTES)
+    0
+
+[[test]]
+fn test_software_encrypt_refuses_to_leak_the_round_keys() -> i32
+    assert_constant_time(encrypt_under, 32)
+    0
+
+fn decrypt_in_software(input: [u8])
+    var ctx: Aes128
+    let round_keys: [u8] = @ctx.round_keys
+    round_keys.zero()
+    var output: [16]u8
+    aes128_decrypt_block(@ctx, input.ptr, @output[0])
+    g_sink = output[0]
+
+[[test]]
+fn test_software_decrypt_refuses_to_leak_the_block() -> i32
+    assert_constant_time(decrypt_in_software, BLOCK_BYTES)
+    0
+
+fn multiply_by_a_secret(h: [u8])
+    let key: GF128 = GF128 { lo: endian_read_u64_le(h, 0), hi: endian_read_u64_le(h, 8) }
+    let block: GF128 = GF128 { lo: endian_read_u64_le(h, 16), hi: endian_read_u64_le(h, 24) }
+    let product: GF128 = gf128_mul_soft(@block, @key)
+    g_sink = product.lo as u8
+
+[[test]]
+fn test_software_ghash_refuses_to_leak_its_operands() -> i32
+    assert_constant_time(multiply_by_a_secret, 32)
+    0
+
+fn seal_under(key: [u8])
+    var own: [32]u8
+    for i in 0..32
+        own[i] = key[i]
+    let plain: [80]u8 = [0; 80]
+    var sealed: [80]u8
+    match Aes256Gcm.new(own).seal([1; 12], @plain, @plain, @sealed)
+        Ok(tag) => g_sink = tag[0]
+        Err(_) => pass
+
+# The whole call, with whatever instructions this CPU has.
+[[test]]
+fn test_aes256_gcm_seal_refuses_to_leak_the_key() -> i32
+    assert_constant_time(seal_under, 32)
+    0

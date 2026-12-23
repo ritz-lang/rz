@@ -8,7 +8,7 @@ Cryptographic primitives and security library for Ritz - pure Ritz implementatio
 
 Cryptosec provides the cryptographic foundation for the Ritz ecosystem. It implements hashing, symmetric encryption, asymmetric cryptography, and the full TLS 1.3 handshake in pure Ritz with no C dependencies. The primary integration target is the Valet HTTP server, which uses cryptosec for HTTPS support.
 
-All implementations aim for constant-time execution to resist timing side-channel attacks. The library uses the `getrandom` syscall for cryptographically secure random number generation. AES-NI drives AES-256-XTS and, with PCLMULQDQ, AES-GCM on CPUs that have them (the software fallback for GCM is table-based and not constant-time); AVX2 is planned for other hot paths.
+All implementations aim for constant-time execution to resist timing side-channel attacks. The library uses the `getrandom` syscall for cryptographically secure random number generation. AES-NI drives AES-256-XTS and, with PCLMULQDQ, AES-GCM on CPUs that have them (the software fallback for GCM is bitsliced AES and a carry-less GHASH multiply, constant-time by construction); AVX2 is planned for other hot paths.
 
 Cryptosec is also used by Goliath (content-addressable filesystem) for content hashing.
 

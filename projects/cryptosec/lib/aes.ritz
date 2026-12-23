@@ -1,121 +1,27 @@
 # AES Block Cipher Implementation
 # FIPS 197 compliant AES-128 and AES-256
 #
-# This implementation includes:
-# - Software implementation (always available)
-# - AES-NI hardware acceleration (runtime detection via CPUID)
+# Two bodies, both free of secret-dependent branches and addresses:
+# - AES-NI, on a CPU that has it (found with CPUID at run time);
+# - aes_ct's bitsliced one, always available.
 #
-# The dispatcher functions automatically select the fastest path.
+# aes_encrypt_blocks and the key schedule pick between them. The `_ni`
+# functions need AES-NI: their caller has checked cpu_has_aes_ni().
 
-import ritzlib.span
+import ritzlib.endian
+import ritzlib.span { span_from_ptr }
 
-import mem
+import aes_ct { AES_CT_BLOCKS, aes_ct_decrypt, aes_ct_encrypt, aes_ct_sub_word }
 import cpuid
-
-# ============================================================================
-# AES Constants
-# ============================================================================
-
-const AES_BLOCK_SIZE: u64 = 16
-
-# ============================================================================
-# AES S-Box Lookup Tables (FIPS 197)
-# ============================================================================
-
-# Forward S-Box for encryption
-const SBOX: [256]u8 = [
-    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5,
-    0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
-    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0,
-    0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
-    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc,
-    0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
-    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a,
-    0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
-    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0,
-    0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
-    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b,
-    0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
-    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85,
-    0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
-    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5,
-    0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
-    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17,
-    0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
-    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88,
-    0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
-    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c,
-    0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
-    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9,
-    0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
-    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6,
-    0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
-    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e,
-    0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
-    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94,
-    0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
-    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68,
-    0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
-]
-
-# Inverse S-Box for decryption
-const INV_SBOX: [256]u8 = [
-    0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38,
-    0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
-    0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87,
-    0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
-    0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d,
-    0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
-    0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2,
-    0x76, 0x5b, 0xa2, 0x49, 0x6d, 0x8b, 0xd1, 0x25,
-    0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16,
-    0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92,
-    0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda,
-    0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
-    0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a,
-    0xf7, 0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06,
-    0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02,
-    0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b,
-    0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc, 0xea,
-    0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
-    0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85,
-    0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e,
-    0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89,
-    0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b,
-    0xfc, 0x56, 0x3e, 0x4b, 0xc6, 0xd2, 0x79, 0x20,
-    0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
-    0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31,
-    0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f,
-    0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d,
-    0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef,
-    0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0,
-    0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
-    0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26,
-    0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
-]
-
-# Round constants for key expansion
-const RCON: [11]u8 = [
-    0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36,
-]
-
-# S-Box lookup function
-fn sbox(i: u8) -> u8
-    return SBOX[i as i64]
-
-# Inverse S-Box lookup function
-fn inv_sbox(i: u8) -> u8
-    return INV_SBOX[i as i64]
-
-# Round constant lookup
-fn rcon(i: i32) -> u8
-    return RCON[i as i64]
+import mem
 
 # ============================================================================
 # AES Context Structures
 # ============================================================================
 
-const ROUND_KEY_BYTES: i64 = 16
+# A block, and a round key.
+const AES_BLOCK_BYTES: i64 = 16
+const WORD_BYTES: i64 = 4
 
 # AES-128 context (11 round keys = 176 bytes)
 struct Aes128
@@ -126,252 +32,79 @@ struct Aes256
     round_keys: [240]u8
 
 # ============================================================================
-# GF(2^8) Multiplication helpers
-# ============================================================================
-
-# Multiply by 2 in GF(2^8)
-fn xtime(x: u8) -> u8
-    let x32: u32 = x as u32
-    let hi: u32 = (x32 >> 7) & 1
-    let shifted: u32 = (x32 << 1) & 0xff
-    # If high bit was 1, XOR with 0x1b
-    let reduction: u32 = hi * 0x1b
-    return (shifted ^ reduction) as u8
-
-# Multiply two values in GF(2^8)
-fn gf_mul(a: u8, b: u8) -> u8
-    var result: u8 = 0
-    var aa: u8 = a
-    var bb: u8 = b
-    var i: i32 = 0
-
-    while i < 8
-        if (bb & 1) != 0
-            result = result ^ aa
-        aa = xtime(aa)
-        bb = bb >> 1
-        i += 1
-
-    return result
-
-# ============================================================================
 # Key Expansion
 # ============================================================================
 
-# AES-128 key expansion (10 rounds + initial)
+# SubWord in hardware. AESKEYGENASSIST puts SubWord of its operand's dword 1
+# into dword 0, with no rotation and no round constant.
+fn sub_word_ni(word: u32) -> u32
+    let operand: [2]i64 = [((word as u64) << 32) as i64, 0]
+    var assist: [2]i64 = [0; 2]
+    simd_storeu(@assist[0], aeskeygenassist(simd_loadu(@operand[0]), 0x00))
+    (assist[0] & 0xFFFFFFFF) as u32
+
+# The round constant after `rcon`: its double in GF(2^8). Public.
+fn next_rcon(rcon: u32) -> u32
+    let doubled: u32 = rcon << 1
+    if doubled > 0xFF then doubled ^ 0x11B else doubled
+
+# FIPS 197 §5.2 for either key size. A word is read little-endian, so RotWord
+# is a rotation right by one byte and the round constant is its low byte.
+fn expand_key(round_keys: [u8], key: [u8], sub_word: fn(u32) -> u32)
+    let key_words: i64 = key.len / WORD_BYTES
+    mem_copy(round_keys.ptr, key.ptr, key.len)
+    var rcon: u32 = 1
+    for i in key_words..(round_keys.len / WORD_BYTES)
+        var word: u32 = endian_read_u32_le(round_keys, (i - 1) * WORD_BYTES)
+        if i % key_words == 0
+            let rotated: u32 = (word >> 8) | (word << 24)
+            word = sub_word(rotated) ^ rcon
+            rcon = next_rcon(rcon)
+        else if key_words == 8 and i % key_words == 4
+            word = sub_word(word)
+        let above: u32 = endian_read_u32_le(round_keys, (i - key_words) * WORD_BYTES)
+        endian_write_u32_le(round_keys, i * WORD_BYTES, above ^ word)
+
+# Expand a 16-byte key into 176 bytes of round keys, or a 32-byte key into
+# 240: with AES-NI when the CPU has it, and in software otherwise.
+pub fn aes_expand_key(round_keys: [u8], key: [u8])
+    if cpu_has_aes_ni() != 0
+        expand_key(round_keys, key, sub_word_ni)
+    else
+        aes_expand_key_soft(round_keys, key)
+
+# aes_expand_key in software on every CPU.
+pub fn aes_expand_key_soft(round_keys: [u8], key: [u8])
+    expand_key(round_keys, key, aes_ct_sub_word)
+
+# aes_expand_key for a 32-byte key, AES-NI only.
+pub fn aes256_expand_key_ni(round_keys: [u8], key: [u8]) -> void
+    expand_key(round_keys, key, sub_word_ni)
+
 pub fn aes128_init(ctx: *Aes128, key: *u8) -> void
-    let rk: *u8 = @ctx.round_keys[0]
+    aes_expand_key(@ctx.round_keys, span_from_ptr<u8>(key, 16))
 
-    # Copy original key as first round key
-    mem_copy(rk, key, 16)
-
-    var i: i32 = 1
-    while i <= 10
-        let prev: *u8 = rk + ((i - 1) * 16)
-        let curr: *u8 = rk + (i * 16)
-
-        # RotWord + SubWord + Rcon for first word
-        let temp0: u8 = sbox(prev[13]) ^ rcon(i)
-        let temp1: u8 = sbox(prev[14])
-        let temp2: u8 = sbox(prev[15])
-        let temp3: u8 = sbox(prev[12])
-
-        curr[0] = prev[0] ^ temp0
-        curr[1] = prev[1] ^ temp1
-        curr[2] = prev[2] ^ temp2
-        curr[3] = prev[3] ^ temp3
-
-        # Remaining 3 words
-        var j: i32 = 4
-        while j < 16
-            curr[j] = prev[j] ^ curr[j - 4]
-            j += 1
-
-        i += 1
-
-# AES-256 key expansion (14 rounds + initial)
 pub fn aes256_init(ctx: *Aes256, key: *u8) -> void
-    let rk: *u8 = @ctx.round_keys[0]
-
-    # Copy original key as first two round keys
-    mem_copy(rk, key, 32)
-
-    var i: i32 = 1
-    while i <= 7
-        let prev: *u8 = rk + ((i - 1) * 32)
-        let curr: *u8 = rk + (i * 32)
-
-        # First 4 words: RotWord + SubWord + Rcon
-        let temp0: u8 = sbox(prev[29]) ^ rcon(i)
-        let temp1: u8 = sbox(prev[30])
-        let temp2: u8 = sbox(prev[31])
-        let temp3: u8 = sbox(prev[28])
-
-        curr[0] = prev[0] ^ temp0
-        curr[1] = prev[1] ^ temp1
-        curr[2] = prev[2] ^ temp2
-        curr[3] = prev[3] ^ temp3
-
-        # Remaining 3 words
-        var j: i32 = 4
-        while j < 16
-            curr[j] = prev[j] ^ curr[j - 4]
-            j += 1
-
-        # Second 4 words: SubWord only (no rotation)
-        if i < 7
-            let sub0: u8 = sbox(curr[12])
-            let sub1: u8 = sbox(curr[13])
-            let sub2: u8 = sbox(curr[14])
-            let sub3: u8 = sbox(curr[15])
-
-            curr[16] = prev[16] ^ sub0
-            curr[17] = prev[17] ^ sub1
-            curr[18] = prev[18] ^ sub2
-            curr[19] = prev[19] ^ sub3
-
-            # Remaining 3 words of the second half
-            j = 20
-            while j < 32
-                curr[j] = prev[j] ^ curr[j - 4]
-                j += 1
-
-        i += 1
+    aes_expand_key(@ctx.round_keys, span_from_ptr<u8>(key, 32))
 
 # ============================================================================
-# AES Round Functions
+# Software encryption and decryption of one block, on every CPU
 # ============================================================================
 
-# MixColumns: multiply each column by the MDS matrix
-fn mix_column(s0: u8, s1: u8, s2: u8, s3: u8, out: *u8) -> void
-    # MixColumn matrix multiplication in GF(2^8):
-    # [2 3 1 1]   [s0]
-    # [1 2 3 1] * [s1]
-    # [1 1 2 3]   [s2]
-    # [3 1 1 2]   [s3]
-    out[0] = xtime(s0) ^ xtime(s1) ^ s1 ^ s2 ^ s3
-    out[1] = s0 ^ xtime(s1) ^ xtime(s2) ^ s2 ^ s3
-    out[2] = s0 ^ s1 ^ xtime(s2) ^ xtime(s3) ^ s3
-    out[3] = xtime(s0) ^ s0 ^ s1 ^ s2 ^ xtime(s3)
-
-# InvMixColumns: multiply each column by inverse MDS matrix
-fn inv_mix_column(s0: u8, s1: u8, s2: u8, s3: u8, out: *u8) -> void
-    # InvMixColumn matrix:
-    # [0e 0b 0d 09]   [s0]
-    # [09 0e 0b 0d] * [s1]
-    # [0d 09 0e 0b]   [s2]
-    # [0b 0d 09 0e]   [s3]
-    out[0] = gf_mul(0x0e, s0) ^ gf_mul(0x0b, s1) ^ gf_mul(0x0d, s2) ^ gf_mul(0x09, s3)
-    out[1] = gf_mul(0x09, s0) ^ gf_mul(0x0e, s1) ^ gf_mul(0x0b, s2) ^ gf_mul(0x0d, s3)
-    out[2] = gf_mul(0x0d, s0) ^ gf_mul(0x09, s1) ^ gf_mul(0x0e, s2) ^ gf_mul(0x0b, s3)
-    out[3] = gf_mul(0x0b, s0) ^ gf_mul(0x0d, s1) ^ gf_mul(0x09, s2) ^ gf_mul(0x0e, s3)
-
-# ============================================================================
-# AES Encryption / Decryption (Single Block)
-# ============================================================================
-# One body for every key size: rk holds nr + 1 16-byte round keys (AES-128:
-# nr = 10, AES-256: nr = 14).
-
-# SubBytes + ShiftRows: out[i] = sbox(state[SHIFT_ROWS[i]])
-const SHIFT_ROWS: [16]u8 = [0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11]
-
-# InvShiftRows + InvSubBytes: out[i] = inv_sbox(state[INV_SHIFT_ROWS[i]])
-const INV_SHIFT_ROWS: [16]u8 = [0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3]
-
-# pub: the single-block entry for callers that take (round keys, nr) so one
-# body serves both key sizes (aes_gcm.ritz's GCM bodies).
-pub fn aes_encrypt_rounds(rk: *u8, nr: i32, input: *u8, output: *u8) -> void
-    var state: [16]u8
-    var temp: [16]u8
-
-    # Initial AddRoundKey
-    var i: i32 = 0
-    while i < 16
-        state[i] = input[i] ^ rk[i]
-        i += 1
-
-    # nr - 1 main rounds
-    var round: i32 = 1
-    while round < nr
-        let rki: *u8 = rk + (round * 16)
-
-        # SubBytes + ShiftRows into temp
-        i = 0
-        while i < 16
-            temp[i] = sbox(state[SHIFT_ROWS[i] as i64])
-            i += 1
-
-        # MixColumns + AddRoundKey, one column at a time
-        var mcol: [4]u8
-        var c: i32 = 0
-        while c < 16
-            mix_column(temp[c], temp[c + 1], temp[c + 2], temp[c + 3], @mcol[0])
-            state[c] = mcol[0] ^ rki[c]
-            state[c + 1] = mcol[1] ^ rki[c + 1]
-            state[c + 2] = mcol[2] ^ rki[c + 2]
-            state[c + 3] = mcol[3] ^ rki[c + 3]
-            c += 4
-
-        round += 1
-
-    # Final round (no MixColumns)
-    let final_rk: *u8 = rk + (nr * 16)
-    i = 0
-    while i < 16
-        output[i] = sbox(state[SHIFT_ROWS[i] as i64]) ^ final_rk[i]
-        i += 1
-
-fn aes_decrypt_rounds(rk: *u8, nr: i32, input: *u8, output: *u8) -> void
-    var state: [16]u8
-    var temp: [16]u8
-
-    # Initial AddRoundKey with last round key
-    var i: i32 = 0
-    while i < 16
-        state[i] = input[i] ^ rk[nr * 16 + i]
-        i += 1
-
-    # nr - 1 main rounds (in reverse)
-    var round: i32 = nr - 1
-    while round >= 1
-        let rki: *u8 = rk + (round * 16)
-
-        # InvShiftRows + InvSubBytes, then AddRoundKey, into temp
-        i = 0
-        while i < 16
-            temp[i] = inv_sbox(state[INV_SHIFT_ROWS[i] as i64]) ^ rki[i]
-            i += 1
-
-        # InvMixColumns, one column at a time
-        var imcol: [4]u8
-        var c: i32 = 0
-        while c < 16
-            inv_mix_column(temp[c], temp[c + 1], temp[c + 2], temp[c + 3], @imcol[0])
-            state[c] = imcol[0]
-            state[c + 1] = imcol[1]
-            state[c + 2] = imcol[2]
-            state[c + 3] = imcol[3]
-            c += 4
-
-        round -= 1
-
-    # Final round (no InvMixColumns)
-    i = 0
-    while i < 16
-        output[i] = inv_sbox(state[INV_SHIFT_ROWS[i] as i64]) ^ rk[i]
-        i += 1
+fn block_at(p: *u8) -> [u8]
+    span_from_ptr<u8>(p, AES_BLOCK_BYTES)
 
 pub fn aes128_encrypt_block(ctx: *Aes128, input: *u8, output: *u8) -> void
-    aes_encrypt_rounds(@ctx.round_keys[0], 10, input, output)
+    aes_ct_encrypt(@ctx.round_keys, block_at(input), block_at(output))
 
 pub fn aes256_encrypt_block(ctx: *Aes256, input: *u8, output: *u8) -> void
-    aes_encrypt_rounds(@ctx.round_keys[0], 14, input, output)
+    aes_ct_encrypt(@ctx.round_keys, block_at(input), block_at(output))
 
 pub fn aes128_decrypt_block(ctx: *Aes128, input: *u8, output: *u8) -> void
-    aes_decrypt_rounds(@ctx.round_keys[0], 10, input, output)
+    aes_ct_decrypt(@ctx.round_keys, block_at(input), block_at(output))
 
 pub fn aes256_decrypt_block(ctx: *Aes256, input: *u8, output: *u8) -> void
-    aes_decrypt_rounds(@ctx.round_keys[0], 14, input, output)
+    aes_ct_decrypt(@ctx.round_keys, block_at(input), block_at(output))
 
 # ============================================================================
 # AES-NI Hardware Accelerated Implementation
@@ -394,15 +127,24 @@ fn aes_encrypt_rounds_ni(rk_ptr: *i64, nr: i32, input: *u8, output: *u8) -> void
     state = aesenclast(state, simd_loadu(rk_ptr + nr * 2))
     simd_storeu(output as *i64, state)
 
-# One 16-byte block of `input` into `output`, with AES-NI when the CPU has it
-# and in software otherwise. `round_keys` is a whole key schedule: 176 bytes
-# for AES-128, 240 for AES-256.
-pub fn aes_encrypt_block_auto(round_keys: [u8], input: [u8], output: [u8])
-    let rounds: i32 = (round_keys.len / ROUND_KEY_BYTES - 1) as i32
-    if cpu_has_aes_ni() != 0
-        aes_encrypt_rounds_ni(round_keys.ptr as *i64, rounds, input.ptr, output.ptr)
-    else
-        aes_encrypt_rounds(round_keys.ptr, rounds, input.ptr, output.ptr)
+# The whole blocks of `input` into `output`, as long: with AES-NI when the CPU
+# has it and in software otherwise. `round_keys` is a whole key schedule.
+pub fn aes_encrypt_blocks(round_keys: [u8], input: [u8], output: [u8])
+    if cpu_has_aes_ni() == 0
+        aes_encrypt_blocks_soft(round_keys, input, output)
+        return
+    let rounds: i32 = (round_keys.len / AES_BLOCK_BYTES - 1) as i32
+    for i in 0..(input.len / AES_BLOCK_BYTES)
+        let at: i64 = i * AES_BLOCK_BYTES
+        aes_encrypt_rounds_ni(round_keys.ptr as *i64, rounds, input.get_ptr(at), output.get_ptr(at))
+
+# aes_encrypt_blocks in software on every CPU.
+pub fn aes_encrypt_blocks_soft(round_keys: [u8], input: [u8], output: [u8])
+    let batch: i64 = AES_CT_BLOCKS * AES_BLOCK_BYTES
+    var at: i64 = 0
+    while at < input.len
+        aes_ct_encrypt(round_keys, input.slice(at, at + batch), output.slice(at, at + batch))
+        at += batch
 
 # For decryption, intermediate round keys need InvMixColumns applied (aesimc)
 fn aes_decrypt_rounds_ni(rk_ptr: *i64, nr: i32, input: *u8, output: *u8) -> void
@@ -443,72 +185,3 @@ pub fn aes256_encrypt_block_ni_schedule(round_keys: [u8], input: [u8], output: [
 pub fn aes256_decrypt_block_ni_schedule(round_keys: [u8], input: [u8], output: [u8]) -> void
     aes_decrypt_rounds_ni(round_keys.get_ptr(0) as *i64, 14,
                           input.get_ptr(0), output.get_ptr(0))
-
-# ============================================================================
-# AES-NI Key Schedule
-# ============================================================================
-# AESKEYGENASSIST applies SubWord/RotWord and the round constant, so the whole
-# schedule stays in hardware: no S-box lookup, and therefore no cache-timing
-# leak of the key. The caller must have checked cpu_has_aes_ni().
-
-# AESKEYGENASSIST of the four-byte `word`, for round constant `round`. The
-# intrinsic needs an immediate, so each constant is its own arm; the schedule
-# uses rounds 1..7 (0x01, 0x02, 0x04, ..., 0x40).
-fn aeskeygen_word(word: [u8], round: i32) -> v2i64
-    var v: [16]u8 = [0; 16]
-    for i in 0..4
-        v[12 + i] = word[i]
-    let loaded: v2i64 = simd_loadu(@v[0])
-    var g: v2i64 = loaded
-    if round == 1
-        g = aeskeygenassist(loaded, 0x01)
-    else if round == 2
-        g = aeskeygenassist(loaded, 0x02)
-    else if round == 3
-        g = aeskeygenassist(loaded, 0x04)
-    else if round == 4
-        g = aeskeygenassist(loaded, 0x08)
-    else if round == 5
-        g = aeskeygenassist(loaded, 0x10)
-    else if round == 6
-        g = aeskeygenassist(loaded, 0x20)
-    else if round == 7
-        g = aeskeygenassist(loaded, 0x40)
-    else
-        g = aeskeygenassist(loaded, 0x00)
-    g
-
-# SubWord(w) for the every-fourth-word step, from dword 2 of the assist.
-fn aeskeygen_sub_word(word: [u8]) -> [4]u8
-    let g: v2i64 = aeskeygen_word(word, 0)
-    var out: [16]u8
-    simd_storeu(@out[0], g)
-    [out[8], out[9], out[10], out[11]]
-
-# RotWord(SubWord(w)) ^ rcon for the every-eighth-word step, dword 3.
-fn aeskeygen_rot_sub_word(word: [u8], round: i32) -> [4]u8
-    let g: v2i64 = aeskeygen_word(word, round)
-    var out: [16]u8
-    simd_storeu(@out[0], g)
-    [out[12], out[13], out[14], out[15]]
-
-# Expand a 32-byte AES-256 key into the 240-byte schedule the block functions
-# read. Uses AES-NI throughout, so callers that must not touch S-box tables
-# can still expand a key.
-pub fn aes256_expand_key_ni(round_keys: [u8], key: [u8]) -> void
-    mem_copy(round_keys.get_ptr(0), key.get_ptr(0), 32)
-
-    var round: i32 = 1
-    for word in 8..60
-        var temp: [4]u8 = [0; 4]
-        if word % 8 == 0
-            temp = aeskeygen_rot_sub_word(round_keys.slice((word - 1) * 4, word * 4), round)
-            round += 1
-        else if word % 8 == 4
-            temp = aeskeygen_sub_word(round_keys.slice((word - 1) * 4, word * 4))
-        else
-            for j in 0..4
-                temp[j] = round_keys[(word - 1) * 4 + j]
-
-        for j in 0..4
-            round_keys[word * 4 + j] = round_keys[(word - 8) * 4 + j] ^ temp[j]
