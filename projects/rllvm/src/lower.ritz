@@ -995,9 +995,25 @@ impl FnLower
                 let fv: i64 = match self.field_of(self.operand(@inst, 0), self.m.ints.get(inst.idx_first), inst.line)
                     Ok(x) => x
                     Err(_) => continue
-                alias.insert(sigil_name(inst.name), fv)
+                # Straight to the value a run of aliases ends at. A block
+                # nothing reaches may hold a run that ends where it began:
+                # the last of those stays a value, so every run has an end.
+                let held: i64 = self.alias_end(@alias, fv)
+                let name: StrView = sigil_name(inst.name)
+                if held < 0 or not sigil_name(self.value(held).text).eq(name)
+                    alias.insert(name, held)
         self.agg_alias = alias
         Ok(())
+
+    # The value `vid` stands for under `alias`: itself when it is no alias,
+    # -1 for an `undef` or zero field.
+    fn alias_end(self: @FnLower, alias: @HashMap<StrView, i64>, vid: i64) -> i64
+        var at: i64 = vid
+        while at >= 0 and self.value(at).kind == ValueKind.Local
+            match alias.get(sigil_name(self.value(at).text))
+                Some(next) => at = next
+                None => return at
+        at
 
     # Is `name` an insertvalue chain rooted at `undef`/zero, every node an
     # insertvalue itself?
@@ -1054,8 +1070,8 @@ impl FnLower
 
     # A field read out of a folded chain is used where the chain is, after
     # the insertvalue that named it; widen its live range to the chain's end,
-    # so neither its slot nor its register is reused in between.
-    # True when it widened one.
+    # so neither its slot nor its register is reused in between. True when it
+    # widened one.
     fn extend_field_live(self: @&FnLower) -> bool
         var widened: bool = false
         for b in 0..self.f.nblocks
@@ -1070,7 +1086,6 @@ impl FnLower
                 let i: i64 = match self.index.get(name)
                     Some(x) => x
                     None => continue
-                let end: i64 = self.live.get(i).end
                 let ty: i64 = match self.result_type(@inst)
                     Ok(t) => t
                     Err(_) => continue
@@ -1078,24 +1093,13 @@ impl FnLower
                     let fv: i64 = match self.field_of_name(name, j)
                         Some(x) => x
                         None => continue
-                    if fv < 0
-                        continue
-                    let f: IrValue = self.value(fv)
-                    if f.kind != ValueKind.Local
-                        continue
-                    match self.index.get(sigil_name(f.text))
-                        Some(ci) =>
-                            let r: Live = self.live.get(ci)
-                            if r.end < end
-                                self.live.set(ci, Live { start: r.start, end: end })
-                                widened = true
-                        None => pass
+                    if self.keep_live(fv, self.live.get(i))
+                        widened = true
         widened
 
     # An extractvalue alias names a field whose value it replaces elsewhere.
-    # Keep that value's slot or register live through the alias's last use,
-    # so it is not reused before the alias's readers get to it.
-    # True when it widened one.
+    # Keep that value's slot or register live wherever the alias is, so it is
+    # not reused before the alias's readers get to it. True when it widened one.
     fn extend_alias_live(self: @&FnLower) -> bool
         var widened: bool = false
         for b in 0..self.f.nblocks
@@ -1108,33 +1112,26 @@ impl FnLower
                 let ai: i64 = match self.index.get(name)
                     Some(x) => x
                     None => continue
-                if self.agg_alias.get(name).is_none()
-                    continue
-                let end: i64 = self.live.get(ai).end
-                var fv: i64 = match self.agg_alias.get(name)
+                let fv: i64 = match self.agg_alias.get(name)
                     Some(x) => x
-                    None => -1
-                var steps: i64 = 0
-                while fv >= 0 and steps < 64
-                    let f: IrValue = self.value(fv)
-                    if f.kind != ValueKind.Local
-                        break
-                    let fname: StrView = sigil_name(f.text)
-                    match self.agg_alias.get(fname)
-                        Some(next) =>
-                            fv = next
-                            steps += 1
-                            continue
-                        None => pass
-                    match self.index.get(fname)
-                        Some(ci) =>
-                            let r: Live = self.live.get(ci)
-                            if r.end < end
-                                self.live.set(ci, Live { start: r.start, end: end })
-                                widened = true
-                        None => pass
-                    break
+                    None => continue
+                if self.keep_live(self.alias_end(@self.agg_alias, fv), self.live.get(ai))
+                    widened = true
         widened
+
+    # Widen the range of the value `vid` names to take in `span`, which may
+    # start ahead of it: a block can come before the one its values are made
+    # in. True when that widened it; false for a constant or a -1.
+    fn keep_live(self: @&FnLower, vid: i64, span: Live) -> bool
+        if vid < 0 or self.value(vid).kind != ValueKind.Local
+            return false
+        match self.index.get(sigil_name(self.value(vid).text))
+            Some(i) =>
+                let r: Live = self.live.get(i)
+                let wide = Live { start: int_min(r.start, span.start), end: int_max(r.end, span.end) }
+                self.live.set(i, wide)
+                wide.start < r.start or wide.end > r.end
+            None => false
 
     # An icmp whose only uses are `br` conditions needs no 0/1 value: the
     # branch emits the compare and jumps on the flags, as clang -O0 does.
@@ -1189,17 +1186,8 @@ impl FnLower
                     None => continue
                 if self.branch_cond.get(sigil_name(inst.name)).is_none()
                     continue
-                let end: i64 = self.live.get(ri).end
                 for j in 0..inst.count
-                    let v: IrValue = self.value(self.operand(@inst, j))
-                    if v.kind != ValueKind.Local
-                        continue
-                    match self.index.get(sigil_name(v.text))
-                        Some(ci) =>
-                            let r: Live = self.live.get(ci)
-                            if r.end < end
-                                self.live.set(ci, Live { start: r.start, end: end })
-                        None => pass
+                    self.keep_live(self.operand(@inst, j), self.live.get(ri))
 
     # An aggregate whose every leaf is an integer or a pointer.
     fn is_int_agg(self: @FnLower, ty: i64) -> bool
