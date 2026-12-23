@@ -428,6 +428,8 @@ Semantics are proven by running code where the host can run it. Disassembly chec
 
 Object files are not compared with `cmp`. Text sections are not compared. A byte-identical `.o` against `clang -O2` is not a goal. Clang's instruction selection at `-O2` and an `-O0` lowerer do not produce the same bytes, and the pipeline's hosted path is `-O2`.
 
+The corpus is small, so the workspace's own suites are the wider check. `projects/rllvm/tools/hosted_suites.py` runs `rz test --all` in a clone of `HEAD` with each hosted `-O2` module compiled by rllvm instead of clang, and fails on a failed suite or a module rllvm refuses. Run it for a change to rllvm's lowering or optimizer. A suite that passes with clang and fails here is not always a miscompile: a view into a dead frame or a read of an uninitialised local depends on the frame's layout, and clang's can hide it.
+
 ## Tests
 
 rllvm's tests are a fixed `.ll` corpus and a driver that runs clang and the existing linker. They are not a column of `matrix-full`, and they do not run `./rz build --all`. `ritz1` may be used by a person to regenerate a fixture. The regenerated text is committed. CI does not invoke ritz1, ritz0, or the stack matrix to test rllvm.

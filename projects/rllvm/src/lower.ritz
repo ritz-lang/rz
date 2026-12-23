@@ -386,7 +386,7 @@ pub struct FnLower
     coff: bool          # a COFF module: every call is Win64
     alloc_count: i64    # how many of alloc_reg's registers values may take
     xmm_saved: i64      # xmm6-15's slots in a Win64 function that calls SysV; 0: none
-    xmm0_at: i64        # slot offset whose low 16 bytes are in %xmm0; -1: none
+    xmm0_has: Option<StrView>   # the name of the 16-byte value in %xmm0
     at: i64             # index of the instruction being lowered
     shared: Vec<SharedValue>    # every value that may share a slot, in index order
     index: HashMap<StrView, i64>    # %name -> index in shared/live/assigned
@@ -428,7 +428,7 @@ pub fn fn_lower(m: @Module, f: Function, profile: Profile) -> FnLower
         coff: coff,
         alloc_count: if profile == Profile.Kernel then CALLER_SAVED_COUNT else ALLOC_COUNT,
         xmm_saved: 0,
-        xmm0_at: -1,
+        xmm0_has: None,
         at: 0,
         slots: hashmap_new<StrView, i64>(),
         slot_list: vec_new<ValueSlot>(),
@@ -2400,7 +2400,7 @@ impl FnLower
             self.block = b
             # A phi is a memory copy, and two predecessors can disagree about
             # %xmm0, so the hold does not cross a block.
-            self.xmm0_at = -1
+            self.xmm0_has = None
             g.bind(self.first_label + b)?
             let blk: Block = self.m.blocks.get(self.f.first_block + b)
             let trap: bool = self.cold.get(b)
@@ -2582,7 +2582,7 @@ impl FnLower
             return Ok(())
         # Float rows write %xmm0 and read their inputs from slots.
         if op_writes_xmm0(inst.op)
-            self.xmm0_at = -1
+            self.xmm0_has = None
         match inst.op
             Opcode.Ret => self.lower_ret(g, inst)
             Opcode.Br => self.lower_br(g, inst)
@@ -3271,9 +3271,16 @@ impl FnLower
                 Ok(())
             _ => Err(fail_unsupported(g.line, "this vector constant"))
 
-    # True when %xmm0 already holds the low 16 bytes of the slot at `slot_off`.
-    fn xmm0_holds(self: @FnLower, slot_off: i64, size: i64) -> bool
-        size == 16 and self.xmm0_at == slot_off
+    # %xmm0 is about to be loaded with the value `name` and then overwritten by
+    # the op that reads it: true when it has that value already. Either way it
+    # has no known value afterwards. The slot a value is in would not do for its
+    # name: values that are not live together share one.
+    fn take_xmm0(self: @&FnLower, name: StrView) -> bool
+        let had: Option<StrView> = self.xmm0_has
+        self.xmm0_has = None
+        match had
+            Some(value) => value.eq(sigil_name(name))
+            None => false
 
     # The next instruction is this result's only reader, and it reloads the
     # value into %xmm0. A phi, a second operand, or a later reader uses the
@@ -3347,9 +3354,7 @@ impl FnLower
         false
 
     # 128 bits at byte offset `off` of value `vid` into %xmm `x` (a Local's
-    # slot, or an all-zero lane). A hit on %xmm0 leaves the register as it
-    # is: the load does not publish a new hold, because the op that follows
-    # overwrites %xmm0.
+    # slot, or an all-zero lane), or nothing when %xmm0 has them already.
     fn load_vector_at(self: @&FnLower, g: @&Gen, x: i64, vid: i64, off: i64) -> Result<(), Fail>
         let v: IrValue = self.value(vid)
         match v.kind
@@ -3357,30 +3362,26 @@ impl FnLower
                 let s: ValueSlot = match self.slot_of(v.text)
                     Some(s) => s
                     None => return Err(fail_malformed(g.line, "use of an undefined value"))
-                if x == XMM0 and off == 0 and self.xmm0_holds(s.offset, type_size(self.m, s.ty))
+                if x == XMM0 and self.take_xmm0(v.text) and off == 0
                     return Ok(())
-                if x == XMM0
-                    self.xmm0_at = -1
                 g.vload(x, RBP, off - s.offset)
             ValueKind.Zero | ValueKind.Undef =>
                 if x == XMM0
-                    self.xmm0_at = -1
+                    self.xmm0_has = None
                 g.vzero(x)
             _ => Err(fail_unsupported(g.line, "this vector constant"))
 
-    # Remember that %xmm0 now holds this 16-byte slot, or that it does not.
-    fn note_xmm0(self: @&FnLower, slot_off: i64, size: i64)
-        if size == 16
-            self.xmm0_at = slot_off
-        else
-            self.xmm0_at = -1
+    # %xmm0 now has the result of `inst`, `size` bytes: worth remembering when
+    # that is all of it.
+    fn note_xmm0(self: @&FnLower, inst: @Inst, size: i64)
+        self.xmm0_has = if size == 16 then Some(sigil_name(inst.name)) else None
 
     # Skip the slot write when %xmm0 is the only copy the next instruction
     # needs. Returns true when the caller must not store.
-    fn elide_xmm0_store(self: @&FnLower, inst: @Inst, size: i64, slot_off: i64) -> bool
+    fn elide_xmm0_store(self: @&FnLower, inst: @Inst, size: i64) -> bool
         if size != 16 or not self.sole_next_xmm0(inst)
             return false
-        self.xmm0_at = slot_off
+        self.note_xmm0(inst, size)
         true
 
     # %xmm `x`'s 128 bits to the instruction's result at byte offset `off`.
@@ -3388,18 +3389,18 @@ impl FnLower
         match self.result_slot(inst)
             Some(s) =>
                 let size: i64 = type_size(self.m, s.ty)
-                if x == XMM0 and off == 0 and self.elide_xmm0_store(inst, size, s.offset)
+                if x == XMM0 and off == 0 and self.elide_xmm0_store(inst, size)
                     return Ok(())
                 g.vstore(x, RBP, off - s.offset)?
                 if x == XMM0
                     if off == 0
-                        self.note_xmm0(s.offset, size)
+                        self.note_xmm0(inst, size)
                     else
-                        self.xmm0_at = -1
+                        self.xmm0_has = None
                 Ok(())
             None =>
                 if x == XMM0
-                    self.xmm0_at = -1
+                    self.xmm0_has = None
                 Ok(())
 
     # One element of a vector operand into the 64-bit register `r`,
@@ -3833,14 +3834,14 @@ impl FnLower
         if callee.kind == ValueKind.Asm
             # The text may write %xmm0, and a naked asm body has no slot to
             # reload. Drop before the bytes run.
-            self.xmm0_at = -1
+            self.xmm0_has = None
             g.calls += 1
             return self.lower_asm(g, inst)
         if is_intrinsic(@callee)
             return self.lower_intrinsic(g, inst, symbol_of(callee.text))
         # A real call reads vector arguments from their slots and then
         # clobbers every %xmm.
-        self.xmm0_at = -1
+        self.xmm0_has = None
         let ret_ty: i64 = self.call_return_type(inst)
         self.check_wide_call(inst, callee, ret_ty)?
         let rp: RetPlan = plan_ret(self.m, ret_ty)
@@ -4020,13 +4021,13 @@ impl FnLower
         match self.result_slot(inst)
             Some(s) =>
                 let size: i64 = type_size(self.m, s.ty)
-                if self.elide_xmm0_store(inst, size, s.offset)
+                if self.elide_xmm0_store(inst, size)
                     return Ok(())
                 g.xmm_store(0, RBP, 0 - s.offset, size)?
-                self.note_xmm0(s.offset, size)
+                self.note_xmm0(inst, size)
                 Ok(())
             None =>
-                self.xmm0_at = -1
+                self.xmm0_has = None
                 Ok(())
 
     # Are two operands the same SSA value or the same constant?
@@ -4044,14 +4045,12 @@ impl FnLower
                     Some(s) => s
                     None => return Err(fail_malformed(g.line, "use of an undefined value"))
                 let size: i64 = type_size(self.m, s.ty)
-                if x == XMM0 and self.xmm0_holds(s.offset, size)
+                if x == XMM0 and self.take_xmm0(v.text)
                     return Ok(())
-                if x == XMM0
-                    self.xmm0_at = -1
                 g.xmm_load(x, RBP, 0 - s.offset, size)
             ValueKind.Zero | ValueKind.Undef =>
                 if x == XMM0
-                    self.xmm0_at = -1
+                    self.xmm0_has = None
                 g.op2("xorps", OpSize.Unsized, xmm(x), xmm(x))
             _ => Err(fail_unsupported(g.line, "a float or vector constant operand"))
 
