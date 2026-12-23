@@ -1,51 +1,72 @@
-# Harland per-process CPU time (/sys/proc/<pid>/cpu_ns)
+# Harland per-process CPU time (/sys/proc/<pid>/cpu_ns, CLOCK_THREAD_CPUTIME_ID)
 #
 # A process runs while the scheduler has it on a CPU: proc/sched.ritz
 # sched_switch_to stamps the TSC when it switches the process on and when it
 # switches it off, and the stretches in between add up to its time. A
-# process parked in a wait adds nothing. Each process's clock is written
-# only by the CPU it is on, with plain stores and no lock; a reader on
-# another CPU can see a stretch half-recorded, and the next read is right
-# again. Times are TSC cycles here: the reader converts (fs/sysdata.ritz).
-# No imports, so proc/table.ritz, which holds one per Proc, stays pure (the
-# host tests run it as is: test/test_runclock.ritz).
+# process parked in a wait adds nothing. Under KVM a stretch can include
+# time the hypervisor gave the vCPU's real CPU to someone else: each stamp
+# also takes the CPU's steal total (arch/x86_64/steal.ritz), and the steal
+# the stretches saw is summed beside them, for the reader to take off.
+# Each process's clock is written only by the CPU it is on, with plain
+# stores and no lock; a reader on another CPU can see a stretch
+# half-recorded, and the next read is right again. Times are TSC cycles and
+# steal is nanoseconds here: the reader converts (proc/table.ritz
+# proc_cpu_ns). No imports, so proc/table.ritz, which holds one per Proc,
+# stays pure (the host tests run it as is: test/test_runclock.ritz).
 
 # `later - earlier`, or 0 if `later` reads before `earlier`.
-fn cycles_between(earlier: u64, later: u64) -> u64
+fn between(earlier: u64, later: u64) -> u64
     if later < earlier
         return 0
     later - earlier
 
-# One process's time on a CPU, in TSC cycles.
+# One switch's readings on the CPU it ran on: the TSC, and the CPU's steal
+# total in nanoseconds.
+pub struct RunStamp
+    tsc: u64
+    steal_ns: u64
+
+# One process's time on a CPU.
 pub struct RunClock
-    ran: u64            # the finished stretches, summed
+    ran: u64            # the finished stretches, summed, in TSC cycles
+    stolen: u64         # the steal they saw, summed, in nanoseconds
     running: bool       # a stretch began at `since` and has not ended
     since: u64
+    steal_since: u64    # the CPU's steal total at `since`
 
 impl RunClock
     # A process that has not run yet.
     pub fn new() -> RunClock
-        RunClock { ran: 0, running: false, since: 0 }
+        RunClock { ran: 0, stolen: 0, running: false, since: 0, steal_since: 0 }
 
-    # The process was switched onto a CPU at `now`. A second start without a
+    # The process was switched onto a CPU at `at`. A second start without a
     # stop keeps the first stretch's start.
-    pub fn start(self: @&RunClock, now: u64)
+    pub fn start(self: @&RunClock, at: RunStamp)
         if self.running
             return
-        self.since = now
+        self.since = at.tsc
+        self.steal_since = at.steal_ns
         self.running = true
 
-    # The process was switched off its CPU at `now`. The stretch is added
+    # The process was switched off its CPU at `at`. The stretch is added
     # before it is closed, so a reader in between sees it once.
-    pub fn stop(self: @&RunClock, now: u64)
+    pub fn stop(self: @&RunClock, at: RunStamp)
         if not self.running
             return
-        self.ran = self.ran + cycles_between(self.since, now)
+        self.ran = self.ran + between(self.since, at.tsc)
+        self.stolen = self.stolen + between(self.steal_since, at.steal_ns)
         self.running = false
 
-    # The cycles the process has run up to `now`, a stretch still running
-    # counted up to `now`.
+    # The cycles the process has held a CPU up to `now`, a stretch still
+    # running counted up to `now`, the steal in them included.
     pub fn cycles(self: @RunClock, now: u64) -> u64
         if self.running
-            return self.ran + cycles_between(self.since, now)
+            return self.ran + between(self.since, now)
         self.ran
+
+    # The nanoseconds of steal those cycles hold, a stretch still running
+    # counted up to the steal total `steal` of the CPU it runs on.
+    pub fn stolen_ns(self: @RunClock, steal: u64) -> u64
+        if self.running
+            return self.stolen + between(self.steal_since, steal)
+        self.stolen

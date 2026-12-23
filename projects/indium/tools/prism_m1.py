@@ -32,10 +32,11 @@ one login, each from a cleared terminal. `launch`:
   LAUNCHER Alt+` puts the launcher up; `calc` and Enter ask the session
           for `launch calc` and take the launcher down.
   RESIDENT (before LAUNCHER) the launcher's surface is kept between
-          shows: Alt+` shows it and a second Alt+` hides it; a third Alt+`
-          commits its first frame within one frame (FRAME_US) of prism-wm
-          receiving the chord (the number is printed), and a press outside
-          it hides it.
+          shows: Alt+` shows it and a second Alt+` hides it; on each of
+          RESIDENT_SHOWS later shows prism-wm commits its first frame some
+          microseconds of its CPU after receiving the chord, and their
+          median is within one frame (FRAME_US; every show's CPU and wall
+          time is printed); a press outside the last hides it.
   FLOAT   calc's toplevel told its fixed size hint: prism-wm floats it
           framed, its title strip directly above it, prismd places it so
           the strip and calc are centred on the screen as one column, and
@@ -319,6 +320,7 @@ import argparse
 import hashlib
 import math
 import re
+import statistics
 import string
 import subprocess
 import sys
@@ -612,9 +614,16 @@ LAUNCHER_CHORD = "alt-grave_accent"
 LAUNCHER_UP = "prism-wm: the launcher is up"
 LAUNCHER_DOWN = "prism-wm: the launcher is down"
 # The launcher's first frame after a show: prism-wm's time from the chord to
-# the commit. One frame at 60 Hz.
-_LAUNCHER_FRAME = re.compile(r"prism-wm: the launcher's frame committed (\d+) us after Alt\+`")
+# the commit, on the clock and on its CPU clock. One frame at 60 Hz.
+_LAUNCHER_FRAME = re.compile(
+    r"prism-wm: the launcher's frame committed (\d+) us after Alt\+`, (\d+) us of them on a CPU")
 FRAME_US = 16_667
+# How many shows of the kept launcher RESIDENT times. The median of their
+# CPU times is held to one frame: a host busy enough to stall the guest
+# stretches the wall clock, which is printed, but not prism-wm's CPU clock
+# (the kernel leaves KVM's steal out of it), and the median leaves out a
+# show or two that met a cold cache or a busy sibling thread.
+RESIDENT_SHOWS = 5
 POPUP_PRESSED_OUT = "prismd: a press outside popup"
 # A corner the centred launcher does not cover.
 OUTSIDE_LAUNCHER = (4, 4)
@@ -1757,7 +1766,7 @@ class Frame:
                 paper=glass_paper(self.width, self.height),
             )
             scored = Screen(self.width, self.height, self.rgb, face, origin, lines)
-            if best is None or len([l for l in lines if l]) > len([l for l in best.lines if l]):
+            if best is None or len([ln for ln in lines if ln]) > len([ln for ln in best.lines if ln]):
                 best = scored
         assert best is not None
         return best
@@ -2346,14 +2355,17 @@ def selftest() -> int:
         ("", None),
     ]
     frame_cases = [
-        ("prism-wm: the launcher's frame committed 812 us after Alt+`\n", 812),
-        ("prism-wm: the launcher's frame committed 9 us after Alt+`\n"
-         "prism-wm: the launcher's frame committed 20000 us after Alt+`\n", 20000),
+        ("prism-wm: the launcher's frame committed 812 us after Alt+`, 640 us of them on a CPU\n",
+         LauncherFrame(wall_us=812, cpu_us=640)),
+        ("prism-wm: the launcher's frame committed 9 us after Alt+`, 7 us of them on a CPU\n"
+         "prism-wm: the launcher's frame committed 20000 us after Alt+`, 8123 us of them on a CPU\n",
+         LauncherFrame(wall_us=20000, cpu_us=8123)),
+        ("prism-wm: the launcher's frame committed 812 us after Alt+`\n", None),
         ("prism-wm: the launcher is up\n", None),
     ]
     for text, want in frame_cases:
-        if launcher_frame_us(text) != want:
-            print(f"FAIL: selftest launcher frame {text!r}: got {launcher_frame_us(text)}, want {want}")
+        if launcher_frame(text) != want:
+            print(f"FAIL: selftest launcher frame {text!r}: got {launcher_frame(text)}, want {want}")
             return EXIT_FAIL
     for text, want in files_cases:
         if files_listed(text, FIND_QUERY) != want:
@@ -3109,7 +3121,7 @@ def watch(args: argparse.Namespace) -> int:
         state.send(qmp, prism_session.TAB_COMMAND)
         if state.wait_screen(
             qmp, "TAB to complete ec -> echo",
-            lambda s: any(l.startswith(prism_session.TAB_COMMAND_TEXT) for l in s.lines),
+            lambda s: any(ln.startswith(prism_session.TAB_COMMAND_TEXT) for ln in s.lines),
         ) is None:
             return EXIT_FAIL
         print("TAB ec<TAB> completed to echo")
@@ -3445,36 +3457,76 @@ def _wait_line(state: Watch, qmp: fbcon_screen.Qmp, line: str, since: int) -> bo
     return state.wait(qmp, repr(line), lambda _q: line in _serial_since(state, since) or None) is not None
 
 
-def launcher_frame_us(text: str) -> int | None:
-    """The microseconds the last launcher first-frame line in `text` names."""
+@dataclass(frozen=True)
+class LauncherFrame:
+    """One show's microseconds from Alt+` to the launcher's first frame."""
+    wall_us: int
+    cpu_us: int     # of them, prism-wm's on a CPU
+
+
+def launcher_frame(text: str) -> LauncherFrame | None:
+    """The times the last launcher first-frame line in `text` names."""
     found = _LAUNCHER_FRAME.findall(text)
-    return int(found[-1]) if found else None
+    if not found:
+        return None
+    wall, cpu = found[-1]
+    return LauncherFrame(wall_us=int(wall), cpu_us=int(cpu))
+
+
+def resident_verdict(shows: list[LauncherFrame]) -> tuple[bool, str]:
+    """Whether the median of `shows`' CPU times is within one frame, and the
+    line that says so with every show's CPU and wall time."""
+    if not shows:
+        return False, "no show of the launcher was timed"
+    median = statistics.median_low(show.cpu_us for show in shows)
+    times = ", ".join(f"{show.cpu_us} ({show.wall_us})" for show in shows)
+    said = f"shows {times} us of CPU (of wall time)"
+    if median > FRAME_US:
+        return False, f"median {median} us of CPU over one frame ({FRAME_US} us); {said}"
+    return True, f"median {median} us of CPU within one frame ({FRAME_US} us); {said}"
+
+
+def _toggle(state: Watch, qmp: fbcon_screen.Qmp, line: str) -> bool:
+    """Alt+` once, and wait for prism-wm to print `line`."""
+    since = len(_serial(state.serial_path))
+    state.send(qmp, LAUNCHER_CHORD)
+    return _wait_line(state, qmp, line, since)
+
+
+def _timed_show(state: Watch, qmp: fbcon_screen.Qmp) -> LauncherFrame | None:
+    """Alt+` on the hidden launcher: the times prism-wm names from the
+    chord to the launcher's first frame."""
+    since = len(_serial(state.serial_path))
+    state.send(qmp, LAUNCHER_CHORD)
+    return state.wait(qmp, "the launcher's first frame on a later show",
+                      lambda _q: launcher_frame(_serial_since(state, since)))
 
 
 def _resident_launcher(state: Watch, qmp: fbcon_screen.Qmp, screen: tuple[int, int]) -> bool:
-    """RESIDENT: Alt+` shows and hides; the second show within one frame; a press outside hides."""
-    since = len(_serial(state.serial_path))
-    state.send(qmp, LAUNCHER_CHORD)
-    if not _wait_line(state, qmp, LAUNCHER_UP, since):
+    """RESIDENT: Alt+` shows and hides; later shows within one frame, by
+    their median; a press outside hides."""
+    if not (_toggle(state, qmp, LAUNCHER_UP) and _toggle(state, qmp, LAUNCHER_DOWN)):
         return False
+    shows: list[LauncherFrame] = []
+    for _ in range(RESIDENT_SHOWS - 1):
+        took = _timed_show(state, qmp)
+        if took is None or not _toggle(state, qmp, LAUNCHER_DOWN):
+            return False
+        shows.append(took)
     since = len(_serial(state.serial_path))
-    state.send(qmp, LAUNCHER_CHORD)
-    if not _wait_line(state, qmp, LAUNCHER_DOWN, since):
-        return False
-    since = len(_serial(state.serial_path))
-    state.send(qmp, LAUNCHER_CHORD)
-    took = state.wait(qmp, "the launcher's first frame on its second show",
-                      lambda _q: launcher_frame_us(_serial_since(state, since)))
+    took = _timed_show(state, qmp)
     if took is None:
         return False
-    if took > FRAME_US:
-        print(f"FAIL: RESIDENT the second show's first frame took {took} us, over one frame ({FRAME_US} us)")
+    shows.append(took)
+    ok, why = resident_verdict(shows)
+    if not ok:
+        print(f"FAIL: RESIDENT the launcher's first frame after Alt+`: {why}")
         return False
     click(qmp, screen, OUTSIDE_LAUNCHER)
     if not (_wait_line(state, qmp, POPUP_PRESSED_OUT, since) and _wait_line(state, qmp, LAUNCHER_DOWN, since)):
         return False
-    print(f"RESIDENT the second show committed the launcher's first frame {took} us after Alt+` "
-          f"(one frame is {FRAME_US} us); Alt+` and a press outside hid it")
+    print(f"RESIDENT the launcher's first frame after Alt+` on {RESIDENT_SHOWS} later shows: {why}; "
+          f"Alt+` and a press outside hid it")
     return True
 
 

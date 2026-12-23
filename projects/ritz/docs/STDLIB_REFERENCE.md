@@ -6634,9 +6634,11 @@ fn measure() -> Duration
     start.elapsed()
 ```
 
-`CpuInstant` (Linux only: Harland keeps no CPU clocks) reads the calling
-thread's CPU clock, `CLOCK_THREAD_CPUTIME_ID`, instead: time spent blocked,
-asleep or waiting for a CPU does not count. A busy host stretches what an
+`CpuInstant` reads the calling thread's CPU clock, `CLOCK_THREAD_CPUTIME_ID`,
+instead: time spent blocked, asleep or waiting for a CPU does not count, nor,
+on Harland, time a hypervisor kept its virtual CPU off a real one (KVM's
+steal time; Linux leaves it out with paravirtual steal accounting). A busy
+host stretches what an
 `Instant` measures but not this, so it is the clock for a budget on the cost
 of work, such as a test's.
 

@@ -6,7 +6,10 @@
 # set_realtime has set it, it is Errno.Inval. The monotonic clocks
 # (CLOCK_MONOTONIC 1, CLOCK_MONOTONIC_RAW 4, CLOCK_MONOTONIC_COARSE 6,
 # CLOCK_BOOTTIME 7) are the TSC since it started counting, in nanoseconds
-# (arch/x86_64/tsc.ritz time_ns). Every other clock is Errno.Inval.
+# (arch/x86_64/tsc.ritz time_ns). CLOCK_PROCESS_CPUTIME_ID (2) and
+# CLOCK_THREAD_CPUTIME_ID (3) are the caller's time on a CPU, the
+# hypervisor's steal left out (proc/cpu_clock.ritz): a Harland process is
+# one thread. Every other clock is Errno.Inval.
 #
 # Nanosleep: nanosleep(*Timespec req, *Timespec rem) -> 0.
 # The caller sleeps on its wait set until the TSC deadline passes
@@ -28,7 +31,8 @@ import cap.table { cap_process_has }
 import cap.types { CAP_TYPE_CLOCK, CAP_RIGHT_WRITE }
 import klog { klog }
 import tty.console { tty_console_wait }
-import proc.table { proc_current, proc_current_pid, proc_reap_pending }
+import proc.cpu_clock { proc_cpu_ns_now }
+import proc.table { proc_current, proc_current_pid, proc_current_slot, proc_reap_pending }
 
 
 const NS_PER_S: u64 = 1000000000
@@ -37,7 +41,11 @@ const NS_PER_US: u64 = 1000
 # u64 nanoseconds (u64::MAX / NS_PER_S, less one for the fraction).
 const MAX_WALL_SECS: i64 = 18446744072
 
-# Whether `clock_id` is one this kernel keeps: the monotonic ones.
+# Whether `clock_id` is a CPU-time clock: the caller's time on a CPU.
+fn clock_is_cpu_time(clock_id: u64) -> bool
+    clock_id == ClockId.ProcessCputime as u64 or clock_id == ClockId.ThreadCputime as u64
+
+# Whether `clock_id` is one of the TSC's: the monotonic ones.
 pub fn clock_is_monotonic(clock_id: u64) -> bool
     clock_id == ClockId.Monotonic as u64 or clock_id == ClockId.MonotonicRaw as u64 or
         clock_id == ClockId.MonotonicCoarse as u64 or clock_id == ClockId.Boottime as u64
@@ -53,6 +61,15 @@ pub fn timespec_sleep_us(ts: Timespec) -> Option<u64>
         return None
     Some(ts.tv_sec as u64 * 1000000 + (ts.tv_nsec as u64 + NS_PER_US - 1) / NS_PER_US)
 
+# What the caller's clock `clock_id` reads now, in nanoseconds, but for the
+# wall clock; None for a clock this kernel does not keep.
+fn clock_now_ns(clock_id: u64) -> Option<u64>
+    if clock_is_cpu_time(clock_id)
+        return Some(proc_cpu_ns_now(proc_current_slot()))
+    if clock_is_monotonic(clock_id)
+        return Some(time_ns())
+    None
+
 # clock_gettime(clock_id, *Timespec): the caller's page table is loaded.
 # Runs on the calling CPU for every id: the TSC, and for CLOCK_REALTIME
 # the wall clock's atomic offset word (drivers/rtc.ritz).
@@ -65,11 +82,12 @@ pub fn sys_clock_gettime_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
             return Errno.Fault as i64
         *(rsi as *Timespec) = timespec_from_ns(wall_ns)
         return 0
-    if not clock_is_monotonic(rdi)
-        return Errno.Inval as i64
+    let ns: u64 = match clock_now_ns(rdi)
+        Some(n) => n
+        None => return Errno.Inval as i64
     if uptr_check_write(rsi as *u8, sizeof(Timespec) as u64) != 0
         return Errno.Fault as i64
-    *(rsi as *Timespec) = timespec_from_ns(time_ns())
+    *(rsi as *Timespec) = timespec_from_ns(ns)
     0
 
 # clock_settime(clock_id, *Timespec): the caller's page table is loaded.

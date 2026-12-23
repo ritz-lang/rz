@@ -180,8 +180,10 @@ def test_clock_gettime_answers_realtime_from_the_rtc():
     handler = _body(time_rt, "sys_clock_gettime_handler")
     assert "ClockId.Realtime" in handler and "realtime_ns_now()" in handler, handler
     assert "Errno.Inval" in handler, "an unset wall clock is still Errno.Inval"
-    # the monotonic clocks are unchanged
-    assert "clock_is_monotonic" in handler and "time_ns()" in handler, handler
+    # every other clock is clock_now_ns's: the monotonic ones the TSC's
+    assert "clock_now_ns(rdi)" in handler, handler
+    others = _body(time_rt, "clock_now_ns")
+    assert "clock_is_monotonic" in others and "time_ns()" in others, others
 
 
 @pytest.mark.unit

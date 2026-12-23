@@ -32,7 +32,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/proc/<pid>/cpu` | File | ProcCpu | the APIC ID of the CPU it last ran on |
 | `/sys/proc/<pid>/cmdline` | File | ProcCmdline | its arguments, NUL-separated; empty when spawned with none |
 | `/sys/proc/<pid>/job` | File | ProcJob | the id of the job it belongs to, set at spawn; 1 is init's root job |
-| `/sys/proc/<pid>/cpu_ns` | File | ProcCpuNs | ns it has run on a CPU since it started |
+| `/sys/proc/<pid>/cpu_ns` | File | ProcCpuNs | ns it has run on a CPU since it started, the hypervisor's steal left out |
 | `/sys/proc/<pid>/mem_bytes` | File | ProcMemBytes | bytes of RAM its own pages hold now, not shared or device memory |
 | `/sys/proc/<pid>/io_read_bytes` | File | ProcIoReadBytes | file bytes it has read since it started |
 | `/sys/proc/<pid>/io_write_bytes` | File | ProcIoWriteBytes | file bytes it has written since it started |
@@ -113,7 +113,10 @@ another process learns which job a pid is in. Ids are never reused.
 `/sys/proc/<pid>/cpu_ns` is the time the process has spent on a CPU, in
 user mode or in a syscall, from the scheduler's TSC stamps at each switch
 (`proc/runclock.ritz`): a process parked in a wait does not add to it, so
-two reads a few seconds apart tell a waiting process from a spinning one.
+two reads a few seconds apart tell a waiting process from a spinning one,
+and neither does time the hypervisor kept its CPU from running
+(`/sys/cpu/<n>/steal_ns`). It is the process's CLOCK_THREAD_CPUTIME_ID
+and CLOCK_PROCESS_CPUTIME_ID (`proc/cpu_clock.ritz`).
 `/sys/proc/<pid>/mem_bytes` is the RAM its own pages hold now: vmm counts
 each frame mapped into, faulted into or cleared from its address space
 (`mm/vmm.ritz`, "Resident pages"), and skips MMIO and shared memory, which

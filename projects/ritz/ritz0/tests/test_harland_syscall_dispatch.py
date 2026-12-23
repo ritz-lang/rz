@@ -260,7 +260,8 @@ fn main() -> i32
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_dispatch_table(compiler, tmp_path):
-    assert _run(compiler, tmp_path, DISPATCH, ["syscall.errno", "syscall.numbers", "syscall.dispatch", "proc.table", "proc.runclock"]) == 0
+    assert _run(compiler, tmp_path, DISPATCH, ["syscall.errno", "syscall.numbers", "syscall.dispatch", "proc.table",
+                                                  "proc.runclock", "arch.x86_64.tsc_calc"]) == 0
 
 
 # --- the net calls before a driver or service exists ---------------

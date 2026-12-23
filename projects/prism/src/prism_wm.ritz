@@ -35,7 +35,7 @@
 import ritzlib.cap { CapHandle }
 import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.instant { Instant }
+import ritzlib.instant { CpuInstant, Instant }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get_or }
 import ritzlib.span { Span }
@@ -93,6 +93,12 @@ const SCREEN_TRIES: i64 = 2000
 # The registered app a terminal chord launches.
 const TERMINAL_APP: StrView = "prismterm"
 
+# When a panel was asked for: on the clock, and on prism-wm's CPU clock,
+# which a busy host does not stretch.
+struct Asked
+    wall: Instant
+    cpu: CpuInstant
+
 # The WM's state: its connection, the screen, the tiled panes, the framed
 # windows, and the launcher and the chooser, one up at a time on the one
 # resident surface.
@@ -112,11 +118,12 @@ struct Wm
     dirty: bool                     # it changed since the last commit
     resizing: bool                  # resize mode, as last logged
     drag: Option<BorderDrag>        # the last motion of a border drag, not yet acted on
-    asked: Option<Instant>          # when the shown panel was asked for, until its first frame
+    asked: Option<Asked>            # when the shown panel was asked for, until its first frame
 
 impl Wm
-    # Handle every frame prismd sent, walk the file index a step, then draw
-    # the panel and the strips that changed.
+    # Handle every frame prismd sent, draw the panel that changed, walk the
+    # file index a step and draw what its answer changed, then the strips.
+    # The walk comes after the first draw, so a show does not wait for it.
     fn turn(self: @&Wm)
         loop
             var frame: [MAX_CONTROL_MESSAGE]u8
@@ -132,6 +139,7 @@ impl Wm
         self.finish_drag()
         self.tell_input()
         self.framer.pump(@&self.link)
+        self.draw()
         self.pump_index()
         self.draw()
         self.framer.draw(@&self.link)
@@ -139,18 +147,22 @@ impl Wm
     fn idle_ms(self: @Wm) -> i64
         if self.index.is_walking() then WALK_MS else IDLE_MS
 
-    # Walk the file index a step; give the launcher its file search's answer.
+    # Walk the file index a step; give the launcher its file search's
+    # answer, down or up, so a show finds it listed and drawn.
     fn pump_index(self: @&Wm)
         let answer: IndexAnswer = match self.index.turn(self.panel.app().file_search())
             Some(a) => a
             None => return
-        if not self.resident.is_up() or self.resident.is_choosing()
+        if self.resident.is_choosing()
             return
         let found: i64 = answer.reply().count()
         print("prism-wm: launcher files for {self.panel.app().file_search().prefix()}: {found}\n")
         let generation: i64 = answer.generation()
         let _ = self.panel.send(Msg.FilesFound(generation, answer.take_reply()))
-        self.dirty = true
+        if self.resident.is_up()
+            self.dirty = true
+        else
+            self.draw_ahead()
 
     fn handle(self: @&Wm, msg: ServerMessage)
         match msg
@@ -292,12 +304,11 @@ impl Wm
             return
         self.show()
 
-    # Put the launcher up, its list fresh. Its first showing starts the file
-    # index.
+    # Put the launcher up, as its last hide or the start left it fresh. Its
+    # first showing starts the file index.
     fn show(self: @&Wm)
         self.index.show()
-        let _ = self.panel.send(Msg.Open)
-        self.asked = Some(Instant.now())
+        self.asked = Some(Asked { wall: Instant.now(), cpu: CpuInstant.now() })
         self.shift(self.resident.show(Shown.Launcher))
 
     # Put the chooser for `path` up in the launcher's place.
@@ -316,7 +327,18 @@ impl Wm
                 self.chooser.set_shown(false)
                 self.asked = None
                 print("prism-wm: {named} is down\n")
+                self.refresh()
             _ => pass
+
+    # Start the launcher again with every app listed, and draw it while it
+    # is down, so its next show has only to present it.
+    fn refresh(self: @&Wm)
+        let _ = self.panel.send(Msg.Open)
+        self.draw_ahead()
+
+    # Draw the launcher into its own pixels while it is down.
+    fn draw_ahead(self: @&Wm)
+        let _drawn: Span<u8> = panel_pixels(@&self.panel)
 
     # Tell prismd what a show asked for.
     fn shift(self: @&Wm, change: Shift)
@@ -412,8 +434,12 @@ impl Wm
         self.dirty = false
         match self.asked
             Some(at) =>
-                let us: i64 = at.elapsed().as_micros()
-                print("prism-wm: the launcher's frame committed {us} us after Alt+`\n")
+                let us: i64 = at.wall.elapsed().as_micros()
+                let cpu_us: i64 = at.cpu.elapsed().as_micros()
+                var said: String = string_new()
+                format_into(@&said, "prism-wm: the launcher's frame committed {us} us ")
+                format_into(@&said, "after Alt+`, {cpu_us} us of them on a CPU\n")
+                print("{said.as_view()}")
                 self.asked = None
             None => pass
 
@@ -549,6 +575,7 @@ pub fn main(args: Span<StrView>) -> i32
     }
     wm.link.send(ClientMessage.ClaimChords(MOD_ALT))
     wm.make_resident()
+    wm.refresh()
     print("prism-wm: up on a {area.width}x{area.height} screen, chords under Alt\n")
     loop
         wm.turn()

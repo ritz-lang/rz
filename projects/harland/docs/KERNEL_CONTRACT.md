@@ -223,8 +223,11 @@ fn sys_clock_gettime(clock_id: i32, ts: *Timespec) -> i32
   time at boot plus the monotonic elapsed time (AGAST #5172), or EINVAL
   until a RTC read or the kernel's `set_realtime` has set it. CLOCK_MONOTONIC
   (1), CLOCK_MONOTONIC_RAW (4), CLOCK_MONOTONIC_COARSE (6) and CLOCK_BOOTTIME
-  (7) are the TSC since it started counting, in nanoseconds. Every other
-  clock is EINVAL.
+  (7) are the TSC since it started counting, in nanoseconds.
+  CLOCK_PROCESS_CPUTIME_ID (2) and CLOCK_THREAD_CPUTIME_ID (3) are the
+  caller's time on a CPU, `/sys/proc/<pid>/cpu_ns`: a wait adds nothing, nor
+  does time the hypervisor kept the vCPU off a real CPU (KVM's steal time),
+  and a process is one thread. Every other clock is EINVAL.
 - `nanosleep` sleeps until at least `req` has passed; nothing cuts it short,
   so `rem` is never written. A process marked to exit (SYS_KILL) stops
   sleeping and exits.

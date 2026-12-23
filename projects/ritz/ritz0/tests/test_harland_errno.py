@@ -180,7 +180,7 @@ pub fn cpu_kick(cpu: i32)
 # and the wait set its sends wake.
 CHANNEL_MODULES = ["syscall.errno", "ipc.channel", "ipc.message", "mm.heap", "mm.heap_arena",
                    "mm.vrange", "mm.pmm", "sync.spin",
-                   "mm.vmm", "ritzlib.cpu", "proc.waitset", "proc.table", "proc.runclock", *SERIAL]
+                   "mm.vmm", "ritzlib.cpu", "proc.waitset", "proc.table", "proc.runclock", "arch.x86_64.tsc_calc", *SERIAL]
 
 CHANNEL_PRELUDE = """\
     var closed: ChannelEndpoint
@@ -263,7 +263,8 @@ def test_unknown_syscall_is_errno_nosys(compiler, tmp_path):
     cases = [("syscall_dispatch(5, 0, 0, 0, 0)", "Errno.NoSys as i64"),
              ("syscall_dispatch(0xFFFFFFFFFFFFFFFF, 0, 0, 0, 0)", "-38")]
     header = "import ritzlib.option\nimport syscall.errno\nimport syscall.numbers\nimport syscall.dispatch\n"
-    _check(compiler, tmp_path, header, cases, ["syscall.errno", "syscall.numbers", "syscall.dispatch", "proc.table", "proc.runclock"])
+    _check(compiler, tmp_path, header, cases, ["syscall.errno", "syscall.numbers", "syscall.dispatch", "proc.table", "proc.runclock",
+                                                "arch.x86_64.tsc_calc"])
 
 
 # --- the ELF loader has its own error type ------------------------------------------
