@@ -1,0 +1,67 @@
+# test_native.ritz - the steps of a package's tests that rz runs itself in a
+# worker of the sweep's pool: its build, and the module objects its test files
+# link. Both go through the store `rz build --all` fills, so neither compiles
+# a module that build compiled.
+
+import ritzlib.fmt
+import ritzlib.gvec { Vec }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+
+import src.build_exec { PrecompileFailure }
+import src.build_one { BuildRequest, Compiler, build_one, compiler_text }
+import src.test_objects { OBJECTS_FAILED, TestObjects, precompile_tests }
+
+# A package, and how its modules are built.
+pub struct NativePackage
+    dir: String             # absolute
+    compiler: Compiler
+    release: bool
+    use_cache: bool
+    jobs: i64               # ceiling on concurrent module compiles
+
+# The objects of the modules a package's test `files` import.
+pub struct ObjectsStep
+    package: NativePackage
+    files: Vec<String>
+    link: String            # where they are published (TestObjects.publish)
+
+pub enum NativeStep
+    Build(NativePackage)
+    Objects(ObjectsStep)
+
+impl NativeStep
+    # Run the step on this process's stdio; its exit status.
+    pub fn run(self: @NativeStep) -> i32
+        match self
+            Build(package) => package.build()
+            Objects(step) => step.run()
+
+impl NativePackage
+    fn build(self: @NativePackage) -> i32
+        build_one(BuildRequest {
+            project_dir: self.dir.as_view(), release: self.release, compiler: self.compiler,
+            jobs: self.jobs, use_cache: self.use_cache, target_os: None, bin: None })
+
+impl ObjectsStep
+    # 1 when a module does not compile. Objects that cannot be made or
+    # published for another reason are no failure: each harness compiles its own.
+    fn run(self: @ObjectsStep) -> i32
+        let package: @NativePackage = @self.package
+        let built: Result<TestObjects, PrecompileFailure> = precompile_tests(
+            package.dir.as_view(), compiler_text(package.compiler), package.release,
+            package.use_cache, package.jobs, @self.files)
+        match @built
+            Ok(objects) =>
+                match objects.publish(self.link.as_view())
+                    Ok(_) => pass
+                    Err(e) =>
+                        eprint("  ⚠ cannot hand over the test objects: {e.message()}\n")
+                        objects.discard()
+                0
+            Err(why) =>
+                match why
+                    PrecompileFailure.Unavailable => 0
+                    PrecompileFailure.Compile =>
+                        print("{OBJECTS_FAILED}")
+                        1
