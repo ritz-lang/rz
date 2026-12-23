@@ -484,10 +484,12 @@ the `Err`. A program without `ritzlib.errno` has no `Errno` to build, so there
 the call is a statement and using its value is an error.
 
 `write` / `writeln` write through the `Writer` the program named, piece by
-piece: each piece goes to the Writer's sink, `fn(@&Writer, StrView) -> i64`,
-as one view, as `Writer.write` sends it; a Writer whose sink takes anything
-else is an error. The first piece that fails stops the call, nothing after it
-is written, and its errno is the `Err`. A `show` that returns `Err` fails the
+piece: each piece goes to the Writer's sink,
+`fn(@&Writer, StrView) -> Result<(), Errno>`, as one view, as
+`Writer.write_str` sends it; a Writer whose sink has any other type is an
+error. The sink answers `Ok(())` when it took the whole view, and the call adds
+the view's length to the Writer's `len`. The first piece that fails stops the
+call, nothing after it is written, and its `Err` is the call's. A `show` that returns `Err` fails the
 same way: `FmtError.Io(e)` is `Err(e)`, `FmtError.BadSpec` is `Err(Errno.Inval)`. `format_into` (below) has a
 value only when its sink's `push_bytes` returns a `Result`.
 

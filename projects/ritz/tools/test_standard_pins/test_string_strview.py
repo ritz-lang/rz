@@ -42,7 +42,7 @@ def test_string_strview_gvec_io_str_name_no_c_string_exemption():
     path and a kernel-filled buffer. #5703's sys_unlinkat (a path) and
     sys_symlinkat (a target and a path) are the confined unlink and symlink.
     #5890's sys_input_axis is the input_axis(2) range record: 146. #6400's
-    print sinks take a view (Vec.push_bytes a Span<T>, Writer.write a
+    print sinks take a view (Vec.push_bytes a Span<T>, Writer.write_str a
     StrView), retiring the two compiler-ABI pairs: 144. #6794 makes net's
     eleven socket/epoll sys_* shims private (Socket and Epoll are the API),
     so their 18 raw-ptr and 2 ptr-len rows leave the count: 126 and 30.

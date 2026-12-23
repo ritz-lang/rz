@@ -47,20 +47,34 @@ pytestmark = [pytest.mark.integration]
 
 
 # The standalone Writer and the Display trait a program can use without
-# importing ritzlib: ritzlib.fmt.Writer's shape, and Display's one method.
+# importing ritzlib: ritzlib.fmt.Writer's shape, the Errno its sink fails with
+# and ritzlib.errno's errno_check, and Display's one method.
+SINK_TYPE = "fn(@&Writer, StrView) -> Result<(), Errno>"
+SINK_REFUSED = (f"the Writer's sink must be `{SINK_TYPE}`, as ritzlib.fmt.Writer "
+                "declares it: a print hands it each piece as one view")
 SHAPE = """\
+enum Errno
+    NoSpc
+    Other(i32)
+
+fn errno_check(raw: i64) -> Result<(), Errno>
+    if raw < 0
+        return Err(Errno.Other((0 - raw) as i32))
+    Ok(())
+
 struct Writer
-    sink: fn(@&Writer, StrView) -> i64
+    sink: fn(@&Writer, StrView) -> Result<(), Errno>
     state: *u8
     fd: i32
     cap: i64
     len: i64
 
 fn raw_write(w: @&Writer, s: StrView) -> i64
-    let n: i64 = (w.sink)(w, s)
-    if n > 0
-        w.len = w.len + n
-    n
+    match (w.sink)(w, s)
+        Ok(_) => pass
+        Err(_) => return -1
+    w.len = w.len + s.len
+    s.len
 
 trait Display
     fn show(self: @Self, w: @&Writer) -> i64
@@ -216,13 +230,13 @@ pub fn main() -> i32
 WRITER_SINK = """\
 var buf: [256]u8
 
-fn buf_sink(w: @&Writer, data: StrView) -> i64
+fn buf_sink(w: @&Writer, data: StrView) -> Result<(), Errno>
     let base: *u8 = w.state
     var i: i64 = 0
     while i < data.len
         *(base + w.len + i) = *(data.ptr + i)
         i = i + 1
-    data.len
+    Ok(())
 
 """
 
@@ -244,12 +258,39 @@ pub fn main() -> i32
     assert err == b"", f"{compiler}: {err!r}"
 
 
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_counting_shows_failure_is_a_writer_prints_err(tmp_path, compiler):
+    """A program's own `show` answers with a count or -errno, the sink with a
+    Result: either stops the print, and its error is the print's value."""
+    program = SHAPE + POINT.replace('raw_write(w, "POINT")', "0 - self.x") + WRITER_SINK + """\
+fn code_of(r: Result<(), Errno>) -> i32
+    match r
+        Ok(_) => 0
+        Err(e) => match e
+            NoSpc => 28
+            Other(n) => n
+
+pub fn main() -> i32
+    var w: Writer = Writer { sink: buf_sink, state: @buf[0] as *u8, fd: -1, cap: 0, len: 0 }
+    let bad: Point = Point { x: 7, y: 0 }
+    let good: Point = Point { x: 0, y: 0 }
+    let stopped: i32 = code_of(write(@&w, "ab{bad}cd"))
+    let after: i64 = w.len
+    let alone: i32 = code_of(write(@&w, "{bad}"))
+    let fine: i32 = code_of(write(@&w, "ab{good}cd"))
+    print("{stopped} {after} {alone} {fine} {w.len}\\n")
+    0
+"""
+    out, _err = _run(compiler, tmp_path, "display_count_err", program)
+    assert out == b"7 2 7 0 6\n", f"{compiler}: {out!r}"
+
+
 # The print builtins hand the Writer's sink one view, the bytes and their
 # length in one StrView, never a (ptr, len) pair: an indirect call through a
 # sink of another shape would pass the wrong registers.
 SINK_CALL = {
-    "ritz0": re.compile(r"call i64 %\"[\w.]+\"\(%\"[\w.]*Writer\"\* %[\w.\"]+, %\"StrView\" %"),
-    "ritz1": re.compile(r"call i64 %\.\d+\(ptr %\.\d+, %StrView %\.\d+\)"),
+    "ritz0": re.compile(r"call %\"[\w.$]*Result\$unit_Errno\" %\"[\w.]+\"\(%\"[\w.]*Writer\"\* %[\w.\"]+, %\"StrView\" %"),
+    "ritz1": re.compile(r"call %Result\$unit_Errno %sink\(ptr %w, %StrView %view\)"),
 }
 
 
@@ -269,29 +310,38 @@ pub fn main() -> i32
     text = ll.read_text()
     shape = SINK_CALL["ritz0" if compiler == "ritz0" else "ritz1"]
     assert shape.search(text), f"{compiler}: no sink call taking a StrView in:\n{text[-4000:]}"
-    assert re.search(r"define internal i64 @\"?__ritz_fmt_line_sink\"?\([^)]*StrView", text) \
+    assert re.search(r"define internal %\"?[\w.$]*Result\$unit_Errno\"? @\"?__ritz_fmt_line_sink\"?\([^)]*StrView", text) \
         or "__ritz_fmt_line_sink" not in text, f"{compiler}: line sink not on the StrView ABI"
 
 
+# Any other sink would be called with the wrong registers, or its result read
+# as one it isn't: a (ptr, len) pair, a byte count, another error type.
+BAD_SINKS = {
+    "raw_pair": "fn(@&Writer, *u8, i64) -> Result<(), Errno>",
+    "count": "fn(@&Writer, StrView) -> i64",
+    "other_error": "fn(@&Writer, StrView) -> Result<(), Point>",
+}
+
+
 @pytest.mark.parametrize("compiler", COMPILERS)
-def test_a_writer_whose_sink_takes_a_raw_pair_is_refused(tmp_path, compiler):
-    program = SHAPE.replace("sink: fn(@&Writer, StrView) -> i64",
-                            "sink: fn(@&Writer, *u8, i64) -> i64").replace(
-        "(w.sink)(w, s)", "(w.sink)(w, s.ptr, s.len)") + POINT + """\
+@pytest.mark.parametrize("shape", sorted(BAD_SINKS))
+def test_a_writer_of_another_sink_type_is_refused(tmp_path, compiler, shape):
+    # `show` writes nothing: the print is what must be refused.
+    show = POINT.replace('raw_write(w, "POINT")', "0")
+    start = SHAPE.index("fn raw_write")
+    decls = SHAPE[:start] + SHAPE[SHAPE.index("trait Display"):]
+    program = decls.replace(SINK_TYPE, BAD_SINKS[shape]) + show + """\
 pub fn main() -> i32
     let p: Point = Point { x: 3, y: 4 }
     print("p={p}\\n")
     0
 """
-    comp = _compile_only(compiler, tmp_path, "display_raw_sink", program)
+    comp = _compile_only(compiler, tmp_path, f"display_sink_{shape}", program)
     text = comp.stdout + comp.stderr
-    assert comp.returncode != 0, f"{compiler} accepted a (ptr, len) Writer sink"
+    assert comp.returncode != 0, f"{compiler} accepted a {BAD_SINKS[shape]} Writer sink"
     assert "Traceback" not in text, text
-    assert "fn(@&Writer, StrView) -> i64" in text, text
     line = program[:program.index('    print("p={p}')].count("\n") + 1
-    _refused_as_ritz0(compiler, text, line,
-                      "the Writer's sink must be `fn(@&Writer, StrView) -> i64`, as "
-                      "ritzlib.fmt.Writer declares it: a print hands it each piece as one view")
+    _refused_as_ritz0(compiler, text, line, SINK_REFUSED)
 
 
 PACKAGE_WRITER = """\
