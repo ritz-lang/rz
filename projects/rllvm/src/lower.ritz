@@ -161,6 +161,12 @@ fn imm_alu_mnemonic(op: Opcode) -> Option<StrView>
 fn is_imm32(n: i64) -> bool
     -2147483648 <= n <= 2147483647
 
+# What `op` with the immediate `k` adds to its left operand, if a 32-bit
+# displacement holds it.
+fn added(op: Opcode, k: i64) -> Option<i64>
+    let n: i64 = if op == Opcode.Sub then 0 - k else k
+    if (op == Opcode.Add or op == Opcode.Sub) and is_imm32(n) then Some(n) else None
+
 # What fold_address_geps must know of a function's names: the ones read other
 # than as an address, and the addresses of what no one register holds.
 struct AddressUses
@@ -404,6 +410,7 @@ pub struct FnLower
     stay: RegStay       # what the dry runs settled: values barred from registers, scratch registers saved
     evicted: BitSet     # shared value indices this lowering moved to their slots
     claimed: BitSet     # scratch registers this run used and the prologue has not saved yet
+    uses_stack: bool    # what was lowered needs a frame (RegStay.frameless)
     discover: bool      # dry run: record a scratch register instead of using one the prologue missed
     cold: Vec<bool>     # block -> a trap: ends in unreachable, reads nothing from outside
     held: Vec<i64>      # cur_v as a cold block was entered, restored after it
@@ -458,6 +465,7 @@ pub fn fn_lower(m: @Module, f: Function, profile: Profile) -> FnLower
         stay: RegStay.new(),
         evicted: BitSet.new(),
         claimed: BitSet.new(),
+        uses_stack: false,
         discover: false,
         cold: vec_new<bool>(),
         held: vec_new<i64>()
@@ -781,12 +789,14 @@ impl FnLower
     fn is_konst(self: @FnLower, i: i64) -> bool
         i >= 0 and i < self.have_konst.len and self.have_konst.get(i) != 0
 
-    # The constant a source operand stands for: a literal, or a named value
+    # The constant a source operand stands for: a literal, null, or a named value
     # this pass already folded.
     fn konst_operand(self: @FnLower, vid: i64) -> Option<i64>
         let v: IrValue = self.value(vid)
         if v.kind == ValueKind.Int
             return Some(int_value(v.text))
+        if v.kind == ValueKind.Null
+            return Some(0)
         if v.kind != ValueKind.Local
             return None
         match self.index.get(sigil_name(v.text))
@@ -808,12 +818,15 @@ impl FnLower
         let k: i64 = match self.konst_operand(vid)
             Some(x) => x
             None => return None
+        # Every i32 is an immediate of a 32-bit instruction.
+        if bits == 32
+            return Some(low_sext(k, 32))
         var v: i64 = k
         if pred.starts_with("s")
             v = low_sext(k, bits)
         else if pred.eq("eq") or pred.eq("ne")
             # The register holds the value zero-extended to 64 bits, so a
-            # narrow negative literal (`i32 -12`, an Errno) must compare as
+            # narrow negative literal (`i16 -12`) must compare as
             # its masked bit pattern, not sign-extended.
             v = low_mask(k, bits)
         else
@@ -2221,27 +2234,28 @@ impl FnLower
                 self.pin.set(t, 1)
                 Ok(t)
 
-    # The register to compute `inst`'s result into: its whole-range register
-    # when it has one, else the first operand's own scratch when that operand
-    # dies here, else a fresh scratch the first operand is copied into.
+    # The register to compute `inst`'s result into, holding its first operand:
+    # result_place's, with the operand copied there when it is elsewhere.
     fn result_reg(self: @&FnLower, g: @&Gen, inst: @Inst, first_vid: i64, first_reg: i64) -> Result<i64, Fail>
+        let r: i64 = self.result_place(g, inst, first_vid, first_reg)?
+        g.copy_reg(first_reg, r)?
+        Ok(r)
+
+    # The register `inst`'s result belongs in: its whole-range register when
+    # it has one, else the first operand's own scratch when that operand
+    # dies here, else a fresh scratch.
+    fn result_place(self: @&FnLower, g: @&Gen, inst: @Inst, first_vid: i64,
+                    first_reg: i64) -> Result<i64, Fail>
         match self.result_assign(inst)
-            Some(r) =>
-                if r == first_reg
-                    return Ok(r)
-                g.op2("mov", OpSize.Quad, r64(first_reg), r64(r))?
-                Ok(r)
-            None =>
-                match self.gpr_index(first_vid)
-                    Some(i) =>
-                        if self.live.get(i).end <= self.pos
-                            self.pin.set(first_reg, 0)
-                            return Ok(first_reg)
-                        let t: i64 = self.alloc_temp(g)?
-                        if t != first_reg
-                            g.op2("mov", OpSize.Quad, r64(first_reg), r64(t))?
-                        Ok(t)
-                    None => Ok(first_reg)
+            Some(r) => return Ok(r)
+            None => pass
+        match self.gpr_index(first_vid)
+            Some(i) =>
+                if self.live.get(i).end > self.pos
+                    return self.alloc_temp(g)
+                self.pin.set(first_reg, 0)
+                Ok(first_reg)
+            None => Ok(first_reg)
 
     # Put `r` where `inst`'s result belongs: its whole-range register (moved
     # if it was computed elsewhere), or its slot.
@@ -2378,6 +2392,8 @@ impl FnLower
         self.first_label = g.labels + 1
         g.labels += self.f.nblocks
         self.ssp_fail = g.new_label()
+        self.open_frame(g)?
+        let opened: i64 = g.stack_uses
         self.prologue(g)?
         self.pos = 0
         for b in 0..self.f.nblocks
@@ -2388,8 +2404,11 @@ impl FnLower
             g.bind(self.first_label + b)?
             let blk: Block = self.m.blocks.get(self.f.first_block + b)
             let trap: bool = self.cold.get(b)
+            let calls: i64 = g.calls
             if trap
                 self.enter_trap()
+                if self.stay.frameless and self.calls_in(@blk)
+                    self.link_frame(g)?
             for k in 0..blk.count
                 self.at = blk.first + k
                 let inst: Inst = self.m.insts.get(blk.first + k)
@@ -2401,11 +2420,21 @@ impl FnLower
                 self.pos += 1
             if trap
                 self.leave_trap()
+            else if g.calls != calls
+                self.uses_stack = true
+        if g.stack_uses != opened
+            self.uses_stack = true
         if self.guard != 0
             g.bind(self.ssp_fail)?
             g.call("__stack_chk_fail")?
             g.op0("ud2", OpSize.Unsized)?
         Ok(())
+
+    fn calls_in(self: @FnLower, blk: @Block) -> bool
+        for k in 0..blk.count
+            if self.m.insts.get(blk.first + k).op == Opcode.Call
+                return true
+        false
 
     # A naked body is inline asm and then `unreachable`: no frame, no slots.
     fn lower_naked(self: @&FnLower, g: @&Gen) -> Result<(), Fail>
@@ -2422,12 +2451,34 @@ impl FnLower
                 self.lower_asm(g, @inst)?
         Ok(())
 
-    fn prologue(self: @&FnLower, g: @&Gen) -> Result<(), Fail>
+    # `push %rbp`, `mov %rsp, %rbp`: %rsp is 16-aligned after it.
+    fn link_frame(self: @FnLower, g: @&Gen) -> Result<(), Fail>
         g.op1("push", OpSize.Quad, r64(RBP))?
-        g.op2("mov", OpSize.Quad, r64(RSP), r64(RBP))?
+        g.op2("mov", OpSize.Quad, r64(RSP), r64(RBP))
+
+    # The frame a function starts with, and close_frame before each `ret`.
+    fn open_frame(self: @FnLower, g: @&Gen) -> Result<(), Fail>
+        if self.stay.frameless
+            return Ok(())
+        self.link_frame(g)?
         if self.frame > 0
             let n: Operand = g.imm(self.frame)
             g.op2("sub", OpSize.Quad, n, r64(RSP))?
+        Ok(())
+
+    fn close_frame(self: @FnLower, g: @&Gen) -> Result<(), Fail>
+        if self.stay.frameless
+            return Ok(())
+        let body: i64 = g.stack_uses
+        g.op2("mov", OpSize.Quad, r64(RBP), r64(RSP))?
+        g.op1("pop", OpSize.Quad, r64(RBP))?
+        # What the frame costs is no use of it.
+        g.stack_uses = body
+        Ok(())
+
+    # Inside the frame: the registers to give back saved, the parameters put
+    # where the body reads them.
+    fn prologue(self: @&FnLower, g: @&Gen) -> Result<(), Fail>
         for i in 0..self.saved.len
             g.store(self.saved.get(i), RBP, 0 - self.saved_at.get(i), 8)?
         if self.xmm_saved != 0
@@ -2511,8 +2562,7 @@ impl FnLower
         if self.xmm_saved != 0
             for k in 0..WIN64_SAVED_XMMS
                 g.vload(6 + k, RBP, k * 16 - self.xmm_saved)?
-        g.op2("mov", OpSize.Quad, r64(RBP), r64(RSP))?
-        g.op1("pop", OpSize.Quad, r64(RBP))?
+        self.close_frame(g)?
         g.op0("ret", OpSize.Unsized)
 
     # ------------------------------------------------------- instructions
@@ -2658,21 +2708,7 @@ impl FnLower
     # edge that falls through to the next block without a jump when one does.
     fn lower_br_fused(self: @&FnLower, g: @&Gen, ci: @Inst, t: i64, f: i64) -> Result<(), Fail>
         let ty: i64 = self.value(self.operand(ci, 0)).ty
-        let bits: i64 = int_width(self.m, ty)
-        var ra: i64 = self.get_reg(g, self.operand(ci, 0))?
-        # A constant right operand compares against an immediate, so it is
-        # not built in a register first.
-        let imm: Option<i64> = self.cmp_immediate(self.operand(ci, 1), bits, ci.pred)
-        var rb: i64 = 0
-        if ci.pred.starts_with("s")
-            ra = self.sext_operand(g, self.operand(ci, 0), ra, bits)?
-        match imm
-            Some(k) => g.op2("cmp", OpSize.Quad, g.imm(k), r64(ra))?
-            None =>
-                rb = self.get_reg(g, self.operand(ci, 1))?
-                if ci.pred.starts_with("s")
-                    rb = self.sext_operand(g, self.operand(ci, 1), rb, bits)?
-                g.op2("cmp", OpSize.Quad, r64(rb), r64(ra))?
+        self.set_flags(g, ci, int_width(self.m, ty))?
         # An edge into a block without phis needs no copies, so the jump
         # can go straight there.
         if f == self.block + 1 and not self.has_phis(t)
@@ -2833,13 +2869,21 @@ impl FnLower
             return None
         Some(wide)
 
-    # `op $k, %reg`, over a copy of the left operand.
+    # `op $k, %reg`, over a copy of the left operand; a sum that needs the
+    # copy is one `lea` instead.
     fn lower_imm_alu(self: @&FnLower, g: @&Gen, inst: @Inst, name: StrView, bits: i64, k: i64) -> Result<(), Fail>
         let src: i64 = self.operand(inst, 0)
         let ra: i64 = self.get_reg(g, src)?
-        let rr: i64 = self.result_reg(g, inst, src, ra)?
         let osz: OpSize = if bits == 64 then OpSize.Quad else OpSize.Long
-        g.op2(name, osz, g.imm(k), reg_op(rr, osz))?
+        let rr: i64 = self.result_place(g, inst, src, ra)?
+        let sum: Option<i64> = if rr == ra then None else added(inst.op, k)
+        match sum
+            Some(n) =>
+                let at = Address { base: ra, disp: n, index: None }
+                g.op2("lea", osz, g.mem_at(@at), reg_op(rr, osz))?
+            None =>
+                g.copy_reg(ra, rr)?
+                g.op2(name, osz, g.imm(k), reg_op(rr, osz))?
         if bits < 32
             self.zext_reg(g, rr, bits)?
         self.define_result(g, inst, rr)
@@ -2978,16 +3022,21 @@ impl FnLower
         let b: i64 = self.operand(inst, 1)
         let ra: i64 = self.get_reg(g, a)?
         let rb: i64 = self.get_reg(g, b)?
-        let rr: i64 = self.result_reg(g, inst, a, ra)?
         let osz: OpSize = if bits == 64 then OpSize.Quad else OpSize.Long
-        match inst.op
-            Opcode.Add => g.op2("add", osz, reg_op(rb, osz), reg_op(rr, osz))?
-            Opcode.Sub => g.op2("sub", osz, reg_op(rb, osz), reg_op(rr, osz))?
-            Opcode.Mul => g.op2("imul", osz, reg_op(rb, osz), reg_op(rr, osz))?
-            Opcode.And => g.op2("and", osz, reg_op(rb, osz), reg_op(rr, osz))?
-            Opcode.Or => g.op2("or", osz, reg_op(rb, osz), reg_op(rr, osz))?
-            Opcode.Xor => g.op2("xor", osz, reg_op(rb, osz), reg_op(rr, osz))?
-            _ => return Err(fail_named(inst.line, "instruction", opcode_name(inst.op)))
+        let rr: i64 = self.result_place(g, inst, a, ra)?
+        if inst.op == Opcode.Add and rr != ra
+            let sum = Address { base: ra, disp: 0, index: Some(Scaled { reg: rb, scale: 1 }) }
+            g.op2("lea", osz, g.mem_at(@sum), reg_op(rr, osz))?
+        else
+            g.copy_reg(ra, rr)?
+            match inst.op
+                Opcode.Add => g.op2("add", osz, reg_op(rb, osz), reg_op(rr, osz))?
+                Opcode.Sub => g.op2("sub", osz, reg_op(rb, osz), reg_op(rr, osz))?
+                Opcode.Mul => g.op2("imul", osz, reg_op(rb, osz), reg_op(rr, osz))?
+                Opcode.And => g.op2("and", osz, reg_op(rb, osz), reg_op(rr, osz))?
+                Opcode.Or => g.op2("or", osz, reg_op(rb, osz), reg_op(rr, osz))?
+                Opcode.Xor => g.op2("xor", osz, reg_op(rb, osz), reg_op(rr, osz))?
+                _ => return Err(fail_named(inst.line, "instruction", opcode_name(inst.op)))
         if bits < 32
             self.zext_reg(g, rr, bits)?
         self.define_result(g, inst, rr)
@@ -3021,6 +3070,27 @@ impl FnLower
             _ => return Err(fail_named(inst.line, "instruction", opcode_name(inst.op)))
         self.define_result(g, inst, result)
 
+    # The flags of icmp `ci`, whose operands are `bits` wide. An i32 compares
+    # at its own width. A narrower one compares at 64 bits, where a signed
+    # predicate sign-extends copies, never a whole-range register that a
+    # later use still reads zero-extended.
+    fn set_flags(self: @&FnLower, g: @&Gen, ci: @Inst, bits: i64) -> Result<(), Fail>
+        let size: OpSize = if bits == 32 then OpSize.Long else OpSize.Quad
+        let extends: bool = bits < 32 and ci.pred.starts_with("s")
+        let a: i64 = self.operand(ci, 0)
+        let b: i64 = self.operand(ci, 1)
+        var ra: i64 = self.get_reg(g, a)?
+        if extends
+            ra = self.sext_operand(g, a, ra, bits)?
+        # A constant is an immediate, not built in a register first.
+        match self.cmp_immediate(b, bits, ci.pred)
+            Some(k) => return g.compare_imm(ra, k, size)
+            None => pass
+        var rb: i64 = self.get_reg(g, b)?
+        if extends
+            rb = self.sext_operand(g, b, rb, bits)?
+        g.op2("cmp", size, reg_op(rb, size), reg_op(ra, size))
+
     fn lower_icmp(self: @&FnLower, g: @&Gen, inst: @Inst) -> Result<(), Fail>
         let ty: i64 = self.value(self.operand(inst, 0)).ty
         if self.ty_kind(ty) == TypeKind.Vector
@@ -3028,21 +3098,7 @@ impl FnLower
             return self.lower_vector_icmp(g, inst, t.width, type_size(self.m, t.elem))
         if not is_int_or_ptr(self.m, ty)
             return Err(fail_unsupported(inst.line, "icmp on vectors"))
-        let bits: i64 = int_width(self.m, ty)
-        var ra: i64 = self.get_reg(g, self.operand(inst, 0))?
-        let imm: Option<i64> = self.cmp_immediate(self.operand(inst, 1), bits, inst.pred)
-        var rb: i64 = 0
-        if inst.pred.starts_with("s")
-            # A signed compare sign-extends copies, never a whole-range
-            # register that a later use still reads zero-extended.
-            ra = self.sext_operand(g, self.operand(inst, 0), ra, bits)?
-        match imm
-            Some(k) => g.op2("cmp", OpSize.Quad, g.imm(k), r64(ra))?
-            None =>
-                rb = self.get_reg(g, self.operand(inst, 1))?
-                if inst.pred.starts_with("s")
-                    rb = self.sext_operand(g, self.operand(inst, 1), rb, bits)?
-                g.op2("cmp", OpSize.Quad, r64(rb), r64(ra))?
+        self.set_flags(g, inst, int_width(self.m, ty))?
         let t: i64 = match self.result_assign(inst)
             Some(r) => r
             None => self.alloc_temp(g)?
@@ -3711,17 +3767,6 @@ impl FnLower
         let t: Type = self.m.types.get(inst.ty)
         t.kind == TypeKind.Func and t.packed
 
-    fn is_variadic_callee(self: @FnLower, inst: @Inst, callee: IrValue) -> bool
-        let t: Type = self.m.types.get(inst.ty)
-        if t.kind == TypeKind.Func and t.packed
-            return true
-        if callee.kind == ValueKind.Global
-            for i in 0..self.m.funcs.len
-                let f: Function = self.m.funcs.get(i)
-                if f.name.eq(callee.text)
-                    return f.variadic
-        false
-
     # A 256-bit vector crosses only to an internal or private definition in
     # this module: clang's side of any other call may pass it in a ymm
     # register (DESIGN.md "ABI", 256-bit vectors at a boundary).
@@ -3789,6 +3834,7 @@ impl FnLower
             # The text may write %xmm0, and a naked asm body has no slot to
             # reload. Drop before the bytes run.
             self.xmm0_at = -1
+            g.calls += 1
             return self.lower_asm(g, inst)
         if is_intrinsic(@callee)
             return self.lower_intrinsic(g, inst, symbol_of(callee.text))
@@ -3800,10 +3846,10 @@ impl FnLower
         let rp: RetPlan = plan_ret(self.m, ret_ty)
         let specs: Vec<ArgSpec> = self.arg_specs(inst)
         let win64: bool = self.call_is_win64(inst)
-        # Win64 lowers a call as variadic only when its own type says so, as
-        # LLVM does: ritz1's `declare T @f(...)` called as `call T @f(args)`
-        # is an ordinary call.
-        let variadic: bool = if win64 then self.call_type_is_variadic(inst) else self.is_variadic_callee(inst, callee)
+        # The call's own type says whether it is variadic, not the callee's
+        # declaration: ritz1's `declare T @f(...)` called as
+        # `call T @f(args)` is an ordinary call.
+        let variadic: bool = self.call_type_is_variadic(inst)
         if win64
             match win64_unsupported(self.m, @specs, ret_ty)
                 Some(what) => return Err(Fail { kind: FailKind.Unsupported, line: inst.line, what: string_from(what) })
@@ -3903,7 +3949,9 @@ impl FnLower
                     g.op2("and", OpSize.Long, one, r32(pt.num))?
                 match held
                     Some(r) =>
-                        g.move_zext(pt.num, r, pt.size)?
+                        # An i1 is whole after the `and`.
+                        let from: i64 = if self.is_i1(pt.ty) then 8 else pt.size
+                        g.move_zext(pt.num, r, from)?
                         continue
                     None => pass
                 g.store(pt.num, RBP, dest + pt.offset, pt.size)?

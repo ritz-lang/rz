@@ -103,4 +103,6 @@ the top, every frame delivered, and a callgrind cost under `fn=hot_loop`.
   architectural counters (or, as on AMD, no leaf 0xA at all). Cache-miss and branch-miss statistics
   (cachegrind-like) need the PMU and are therefore hardware-only.
 - A caller edge needs frame pointers in the profiled program; without them
-  `caller` is 0 and only the flat profile has data.
+  `caller` is 0 and only the flat profile has data. rllvm's `-O2` keeps them
+  except in a leaf that uses no stack: a sample in one names its caller's
+  caller, so its edge skips a level.
