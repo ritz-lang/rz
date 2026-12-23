@@ -493,7 +493,7 @@ entry:
 
 
 def test_affine_suite_matches_o0_and_clang(rllvm_bin, tmp_path):
-    """The bench's seven programs, at a short trip count, plus the stride shift."""
+    """The bench's programs, at a short trip count, plus the stride shift."""
     for name, work, x0, scale in opt_bench.programs():
         text = opt_bench.module(work, x0, opt_bench.N_CHECK)
         src = tmp_path / f"{name}.ll"
@@ -513,7 +513,7 @@ def test_affine_suite_matches_o0_and_clang(rllvm_bin, tmp_path):
             assert stdout == want, (name, label, stdout, want)
             assert (status & 0xFF) == (expect & 0xFF), (name, label, status)
         work_text = objdump(produced["o2"][0], "work")
-        assert re.search(r"\$0x5\b", work_text), name
+        assert name in opt_bench.STEPPED or re.search(r"\$0x5\b", work_text), name
         undefined = c.read_elf(produced["o2"][0]).undefined()
         assert not any(bad in sym for bad in FORBIDDEN for sym in undefined), (
             name, undefined)

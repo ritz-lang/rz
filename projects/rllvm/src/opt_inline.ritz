@@ -1,6 +1,6 @@
 # opt_inline: splice a short single-block function into its caller when its
 # body is arithmetic, address math and plain loads and stores, a short
-# function of several blocks with no call, inline asm or alloca, and an
+# function of several blocks that calls only to end the program, and an
 # `alwaysinline` function of any of them, including one block that calls.
 # A call keeps every value its caller carries across it in memory, so a hot
 # loop's small helper is worth its copy. The callee stays in the module for
@@ -21,7 +21,8 @@ const MAX_INLINE: i64 = 128
 # count folds the shift check only after the call is gone.
 const MAX_ALWAYS_INLINE: i64 = 2048
 # The most instructions a body of several blocks may have: an
-# `alwaysinline` one, and one with no call, inline asm or alloca.
+# `alwaysinline` one, and one that calls only to end the program, those
+# blocks not counted.
 const MAX_BLOCKS_BODY: i64 = 400
 const MAX_PLAIN_BLOCKS_BODY: i64 = 40
 
@@ -89,9 +90,9 @@ fn callee_of(m: @Module, call: @Inst) -> Option<i64>
     if ci < 0 then None else Some(ci)
 
 # Splice the function of several blocks that the call at `at` names: an
-# `alwaysinline` one, or a short one with no call, inline asm or alloca.
-# The call's block splits there: its first half jumps to a copy
-# of the body, each `ret` in the copy jumps to the second half, and the
+# `alwaysinline` one, or a short one that calls only to end the program.
+# The call's block splits there: its first half jumps to a copy of the
+# body, each `ret` in the copy jumps to the second half, and the
 # second half takes the returned value from a phi of them.
 fn inline_blocks(m: @&Module, fi: i64, b: i64, at: i64, callees: Callees) -> bool
     let f: Function = m.funcs.get(fi)
@@ -210,6 +211,7 @@ fn splices_blocks(m: @Module, cf: @Function, caller: @Function, call: @Inst) -> 
     var total: i64 = 0
     for cb in 0..cf.nblocks
         let src_blk: Block = m.blocks.get(cf.first_block + cb)
+        let traps: bool = ends_in_trap(m, @src_blk)
         for k in 0..src_blk.count
             let src: Inst = m.insts.get(src_blk.first + k)
             # A fixed alloca at the body's entry moves to the caller's entry;
@@ -217,14 +219,20 @@ fn splices_blocks(m: @Module, cf: @Function, caller: @Function, call: @Inst) -> 
             if src.op == Opcode.Alloca and (cb != 0 or src.count != 0)
                 return false
             # Without `alwaysinline`, only a body of arithmetic, memory and
-            # branches.
-            if not always and (src.op == Opcode.Call or src.op == Opcode.Alloca)
+            # branches, whose one call is the last thing the program does.
+            if not always and (src.op == Opcode.Alloca or (src.op == Opcode.Call and not traps))
                 return false
             if src.op == Opcode.Ret and src.count == 1
                 returns += 1
-            total += 1
+            if always or not traps
+                total += 1
     let limit: i64 = if always then MAX_BLOCKS_BODY else MAX_PLAIN_BLOCKS_BODY
     total <= limit and (call.name.len == 0 or returns > 0)
+
+# Does control never leave `blk`? A failed check's block: its message and
+# its exit run once, so they cost a caller's loop nothing.
+fn ends_in_trap(m: @Module, blk: @Block) -> bool
+    blk.count > 0 and m.insts.get(blk.first + blk.count - 1).op == Opcode.Unreachable
 
 # A callee operand as the copy reads it: its caller value, its block's copy
 # for a label, itself for a constant or a global.

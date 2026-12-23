@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Before/after bench for rllvm's optimizing pipeline.
 
-Seven counted affine loops. Each is written so one pass has to fire before the
+Nine counted affine loops. Each is written so one pass has to fire before the
 loop matches the strided form: a dead edge, a dead multiply, a redundant
-multiply, a loop-invariant multiply, a single-block call, or every local
-in an alloca, as ritz0 writes it. The script discards one warmup, times each
+multiply, a loop-invariant multiply, a single-block call, a call whose
+argument check can stop the program, a table read by a counted index, or
+every local in an alloca, as ritz0 writes it. The script discards one warmup, times each
 program five times, and prints the geometric mean of the medians for rllvm
 -O0, rllvm -O2 and clang -O2.
 
@@ -57,6 +58,11 @@ exit:
 """
 
 
+# The programs whose loop -O2 leaves a check or a table read in, so it is not
+# the strided form.
+STEPPED = {"checked", "table"}
+
+
 def programs() -> list[tuple[str, int, int]]:
     """(name, x0, coefficient scale). scale 3 means the step multiplies by a*3."""
     step = _loop(
@@ -95,6 +101,40 @@ entry:
     inline = helper + _loop(
         "  br label %loop",
         "  %x1 = call i64 @step(i64 %x, i64 %a, i64 %b)",
+        "add i64 %i, 1",
+    )
+    # A ritz `>>` or `[]`: the operation behind a check that ends the program.
+    trap = """define void @halt(i64 %code) noinline noreturn {
+entry:
+  call void @llvm.trap()
+  unreachable
+}
+declare void @llvm.trap()
+define i64 @step(i64 %x, i64 %a, i64 %b, i64 %i) {
+entry:
+  %bad = icmp slt i64 %i, 0
+  br i1 %bad, label %stop, label %go
+stop:
+  call void @halt(i64 7)
+  unreachable
+go:
+  %p = mul i64 %x, %a
+  %s = add i64 %p, %b
+  ret i64 %s
+}
+"""
+    checked = trap + _loop(
+        "  br label %loop",
+        "  %x1 = call i64 @step(i64 %x, i64 %a, i64 %b, i64 %i)",
+        "add i64 %i, 1",
+    )
+    # Both words of the table are `b`.
+    table = _loop(
+        "  %tab = alloca [2 x i64]\n  store i64 %b, ptr %tab\n"
+        "  %t1 = getelementptr i64, ptr %tab, i64 1\n  store i64 %b, ptr %t1\n  br label %loop",
+        "  %p = mul i64 %x, %a\n  %odd = and i64 %i, 1\n"
+        "  %at = getelementptr [2 x i64], ptr %tab, i64 0, i64 %odd\n"
+        "  %add = load i64, ptr %at\n  %x1 = add i64 %p, %add",
         "add i64 %i, 1",
     )
     # ritz0's shape: every local an alloca, reloaded in each block that reads
@@ -142,6 +182,8 @@ exit:
         ("cse", cse, 9, 1),
         ("licm", licm, 4, 3),
         ("inline", inline, 11, 1),
+        ("checked", checked, 6, 1),
+        ("table", table, 8, 1),
         ("alloca", alloca, 13, 1),
     ]
 

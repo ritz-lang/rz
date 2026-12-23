@@ -931,3 +931,138 @@ entry:
     loop = objdump(obj, "work")
     copies = [line for line in frame_operands(loop) if "%r11" in line]
     assert copies == [], loop
+
+
+def test_a_table_read_in_a_loop_is_one_instruction(rllvm_bin, tmp_path):
+    """An element's address is its load's or store's operand: base, index
+    and the element's size, with nothing added up ahead of it."""
+    text = HEAD + PRINTF + """
+@words = global [5 x i64] [i64 3, i64 1, i64 4, i64 1, i64 5]
+@bytes = global [5 x i8] c"abcde"
+define i64 @work(ptr %w, ptr %b, i64 %n) noinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]
+  %t = phi i64 [ 0, %entry ], [ %t1, %loop ]
+  %wp = getelementptr i64, ptr %w, i64 %i
+  %x = load i64, ptr %wp
+  %bp = getelementptr i8, ptr %b, i64 %i
+  %c = load i8, ptr %bp
+  %y = zext i8 %c to i64
+  %s = add i64 %x, %y
+  store i64 %s, ptr %wp
+  %t1 = add i64 %t, %s
+  %i1 = add i64 %i, 1
+  %more = icmp slt i64 %i1, %n
+  br i1 %more, label %loop, label %done
+done:
+  %lp = getelementptr i64, ptr %w, i64 4
+  %l = load i64, ptr %lp
+  %r = add i64 %t1, %l
+  ret i64 %r
+}
+define i32 @main() {
+entry:
+  %r = call i64 @work(ptr @words, ptr @bytes, i64 5)
+  %q = call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}
+"""
+    work = objdump(same_as_clang(rllvm_bin, tmp_path, "table", text), "work")
+    assert len(re.findall(r"\(%\w+,%\w+,8\)", work)) == 2, work
+    assert len(re.findall(r"movzbl \(%\w+,%\w+,1\)", work)) == 1, work
+
+
+@pytest.mark.parametrize("level", ["-O0", "-O2"])
+def test_an_address_x86_cannot_add_up_is_still_right(rllvm_bin, tmp_path, level):
+    """A 24-byte element, an i32 index that is negative, two indices at
+    once, a frame array, and a struct moved whole through an indexed
+    address."""
+    text = HEAD + PRINTF + """
+%Row = type { i64, i64, i64 }
+%Pair = type { i64, double }
+%Half = type { i32, float }
+@halves = global [2 x %Half] [%Half { i32 5, float 1.0 }, %Half { i32 6, float 2.0 }]
+@rows = global [3 x %Row] [%Row { i64 1, i64 2, i64 3 }, %Row { i64 4, i64 5, i64 6 }, %Row { i64 7, i64 8, i64 9 }]
+@grid = global [2 x [2 x i32]] [[2 x i32] [i32 10, i32 20], [2 x i32] [i32 30, i32 40]]
+@pairs = global [2 x %Pair] [%Pair { i64 100, double 1.0 }, %Pair { i64 200, double 2.0 }]
+define i64 @work(i64 %i, i32 %back, i64 %j) noinline {
+entry:
+  %frame = alloca [4 x i64]
+  %held = alloca %Pair
+  %rp = getelementptr [3 x %Row], ptr @rows, i64 0, i64 %i, i32 1
+  %r = load i64, ptr %rp
+  %end = getelementptr i64, ptr @rows, i64 8
+  %bp = getelementptr i64, ptr %end, i32 %back
+  %b = load i64, ptr %bp
+  %gp = getelementptr [2 x [2 x i32]], ptr @grid, i64 0, i64 %i, i64 %j
+  %g = load i32, ptr %gp
+  %g1 = zext i32 %g to i64
+  %fp = getelementptr [4 x i64], ptr %frame, i64 0, i64 %j
+  store i64 %r, ptr %fp
+  %fq = getelementptr [4 x i64], ptr %frame, i64 0, i64 %i
+  store i64 %b, ptr %fq
+  %f = load i64, ptr %fp
+  %pp = getelementptr %Pair, ptr @pairs, i64 %i
+  %p = load %Pair, ptr %pp
+  store %Pair %p, ptr %held
+  %hq = getelementptr i8, ptr %held, i64 %j
+  %h = load i64, ptr %hq
+  %half = alloca %Half
+  %xp = getelementptr %Half, ptr @halves, i64 %i
+  %x = load %Half, ptr %xp
+  store %Half %x, ptr %half
+  %w = load i32, ptr %half
+  %w1 = zext i32 %w to i64
+  %s0 = mul i64 %f, 1000
+  %s1 = add i64 %s0, %b
+  %s2 = mul i64 %s1, 1000
+  %s3 = add i64 %s2, %g1
+  %s4 = mul i64 %s3, 1000
+  %s5 = add i64 %s4, %h
+  %s6 = mul i64 %s5, 10
+  %s7 = add i64 %s6, %w1
+  ret i64 %s7
+}
+define i32 @main() {
+entry:
+  %r = call i64 @work(i64 1, i32 -2, i64 0)
+  %q = call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}
+"""
+    same_as_clang(rllvm_bin, tmp_path, "sums", text, level)
+
+
+@pytest.mark.parametrize("level", ["-O0", "-O2"])
+def test_an_index_stays_in_its_register_until_the_load(rllvm_bin, tmp_path, level):
+    """The address is named ahead of a dozen values that want registers, and
+    read after them: its base and its index both have to last."""
+    other = "\n".join(f"  %t{n} = mul i64 %y, {n + 3}" for n in range(12))
+    total = "\n".join(f"  %s{n + 1} = xor i64 %s{n}, %t{n}" for n in range(12))
+    text = HEAD + PRINTF + f"""
+@words = global [5 x i64] [i64 3, i64 1, i64 4, i64 1, i64 5]
+define i64 @work(ptr %w, i64 %y) noinline {{
+entry:
+  %i = add i64 %y, 1
+  %at = getelementptr i64, ptr %w, i64 %i
+{other}
+  %s0 = add i64 %y, 1
+{total}
+  store i64 %s12, ptr %at
+  %x = load i64, ptr %w
+  %p = getelementptr i64, ptr %w, i64 2
+  %v = load i64, ptr %p
+  %u = mul i64 %v, 1000
+  %r = add i64 %u, %x
+  ret i64 %r
+}}
+define i32 @main() {{
+entry:
+  %r = call i64 @work(ptr @words, i64 1)
+  %q = call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}}
+"""
+    same_as_clang(rllvm_bin, tmp_path, "lasts", text, level)

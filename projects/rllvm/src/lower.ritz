@@ -11,12 +11,11 @@
 # same frame. Values built by arithmetic on constants are folded and
 # rematerialised where they are used, and an insertvalue chain read only
 # field by field needs no bytes at all. An aggregate load read only for its
-# fields is read in place (fold_aggregate_loads). A getelementptr whose
-# displacement is constant and whose only uses are loads and stores is that
-# displacement on the load or store (fold_address_geps), not an address in
-# a slot. Together these keep a
-# kernel frame near clang -O0's and its code near clang -O0's instruction
-# count (tests/test_code_size.py holds the fixtures to 2x).
+# fields is read in place (fold_aggregate_loads). A getelementptr whose only
+# uses are loads and stores, and whose sum fits a memory operand, is that
+# operand of the load or store (fold_address_geps), not an address in a
+# slot. Together these keep a kernel frame near clang -O0's and its code
+# near clang -O0's instruction count (tests/test_code_size.py holds the fixtures to 2x).
 #
 # Calls, parameters and returns follow DESIGN.md "ABI": abi.ritz plans where
 # each flattened element goes (GPR, xmm, x87, stack, or a demoted return's
@@ -42,7 +41,7 @@ import rllvm.intrinsics
 import rllvm.lower_fv
 import rllvm.moves { Move, Source, emit_moves }
 import rllvm.parse { Fail, FailKind }
-import rllvm.slots { Fold, Live, Shared, by_start, free_slot, live_ranges }
+import rllvm.slots { Fold, Index, Live, Shared, by_start, free_slot, live_ranges }
 import rllvm.spill { RegStay, Resident }
 
 # xmm6-15: callee-saved under Win64, clobbered by a SysV callee.
@@ -161,6 +160,16 @@ fn imm_alu_mnemonic(op: Opcode) -> Option<StrView>
 # Does `n` fit a sign-extended 32-bit immediate or displacement?
 fn is_imm32(n: i64) -> bool
     -2147483648 <= n <= 2147483647
+
+# What fold_address_geps must know of a function's names: the ones read other
+# than as an address, and the addresses of what no one register holds.
+struct AddressUses
+    other: HashMap<StrView, i64>
+    wide: HashMap<StrView, i64>
+
+# Can an address multiply its index register by `n`?
+fn is_index_scale(n: i64) -> bool
+    n == 1 or n == 2 or n == 4 or n == 8
 
 fn cc_of(pred: StrView) -> StrView
     if pred.eq("eq")
@@ -966,7 +975,7 @@ impl FnLower
                 if bad.get(name).is_some()
                     continue
                 let ty: i64 = self.result_type(@inst)?
-                if not self.is_int_agg(ty)
+                if not is_int_agg(self.m, ty)
                     continue
                 let idx: i64 = self.m.ints.get(inst.idx_first)
                 if idx < 0 or idx >= member_count(self.m, ty)
@@ -1128,9 +1137,11 @@ impl FnLower
         match self.index.get(sigil_name(self.value(vid).text))
             Some(i) =>
                 let r: Live = self.live.get(i)
-                let wide = Live { start: int_min(r.start, span.start), end: int_max(r.end, span.end) }
-                self.live.set(i, wide)
-                wide.start < r.start or wide.end > r.end
+                if r.start <= span.start and span.end <= r.end
+                    return false
+                let start: i64 = int_min(r.start, span.start)
+                self.live.set(i, Live { start: start, end: int_max(r.end, span.end) })
+                true
             None => false
 
     # An icmp whose only uses are `br` conditions needs no 0/1 value: the
@@ -1188,21 +1199,6 @@ impl FnLower
                     continue
                 for j in 0..inst.count
                     self.keep_live(self.operand(@inst, j), self.live.get(ri))
-
-    # An aggregate whose every leaf is an integer or a pointer.
-    fn is_int_agg(self: @FnLower, ty: i64) -> bool
-        if not is_aggregate(self.m, ty)
-            return false
-        # An array's elements are all of the first one's type.
-        let count: i64 = member_count(self.m, ty)
-        let n: i64 = if self.ty_kind(ty) == TypeKind.Array then int_min(count, 1) else count
-        if n < 1
-            return false
-        for i in 0..n
-            let part: i64 = member(self.m, ty, i).ty
-            if not is_int_or_ptr(self.m, part) and not self.is_int_agg(part)
-                return false
-        true
 
     # ------------------------------------------------- register assignment
 
@@ -1651,52 +1647,69 @@ impl FnLower
             return true
         self.folded.get(sigil_name(inst.name)).is_none()
 
-    # The byte displacement of a getelementptr whose every index is a
-    # constant, matching lower_gep's scale. None when any index is not.
-    fn gep_const_disp(self: @FnLower, inst: @Inst) -> Option<i64>
+    # The address a getelementptr makes, when x86 can add it up in one memory
+    # operand: constant indices as a displacement, and at most one 64-bit
+    # index that is not, times 1, 2, 4 or 8.
+    fn gep_address(self: @FnLower, inst: @Inst) -> Option<Fold>
         if inst.op != Opcode.Gep or inst.count < 2
             return None
         var ty: i64 = inst.ty
         var off: i64 = 0
+        var index: Option<Index> = None
         for k in 1..inst.count
             let ivid: i64 = self.operand(inst, k)
             let iv: IrValue = self.value(ivid)
-            if k == 1
-                if iv.kind != ValueKind.Int
-                    return None
-                off = off +% int_value(iv.text) *% type_size(self.m, ty)
-                continue
-            if self.ty_kind(ty) == TypeKind.Struct
+            if k > 1 and self.ty_kind(ty) == TypeKind.Struct
                 if iv.kind != ValueKind.Int
                     return None
                 let field: Member = member(self.m, ty, int_value(iv.text))
                 off = off +% field.offset
                 ty = field.ty
                 continue
-            if self.ty_kind(ty) != TypeKind.Array
+            if k > 1
+                if self.ty_kind(ty) != TypeKind.Array
+                    return None
+                ty = self.m.types.get(self.m.resolve(ty)).elem
+            let scale: i64 = type_size(self.m, ty)
+            if iv.kind == ValueKind.Int
+                off = off +% int_value(iv.text) *% scale
+                continue
+            if index.is_some() or int_width(self.m, iv.ty) != 64 or not is_index_scale(scale)
                 return None
-            ty = self.m.types.get(self.m.resolve(ty)).elem
-            if iv.kind != ValueKind.Int
-                return None
-            off = off +% int_value(iv.text) *% type_size(self.m, ty)
-        Some(off)
+            index = Some(Index { vid: ivid, scale: scale })
+        if not is_imm32(off)
+            return None
+        Some(Fold { ptr: self.operand(inst, 0), offset: off, index: index })
 
-    # Fold a constant-displacement getelementptr into the loads and stores
-    # that use it, when those are its only uses. The address then has no
-    # slot and no instruction: each load is `mov disp(%base)`.
+    # Record how `inst` uses each name it reads.
+    fn note_uses(self: @FnLower, inst: @Inst, uses: @&AddressUses)
+        for j in 0..inst.count
+            let v: IrValue = self.value(self.operand(inst, j))
+            if v.kind != ValueKind.Local
+                continue
+            if not self.address_use(inst, j)
+                uses.other.insert(sigil_name(v.text), 1)
+            else if not self.is_gpr(self.moved_type(inst))
+                uses.wide.insert(sigil_name(v.text), 1)
+
+    # The type a load or a store moves.
+    fn moved_type(self: @FnLower, inst: @Inst) -> i64
+        if inst.op == Opcode.Load then inst.ty else self.value(self.operand(inst, 0)).ty
+
+    # Fold a getelementptr into the loads and stores that use it, when those
+    # are its only uses. The address then has no slot and no instruction:
+    # each load is `mov disp(%base,%index,scale)`. One with an index serves
+    # only moves of one register.
     fn fold_address_geps(self: @&FnLower)
-        var other: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+        var uses = AddressUses {
+            other: hashmap_new<StrView, i64>(),
+            wide: hashmap_new<StrView, i64>(),
+        }
         for b in 0..self.f.nblocks
             let blk: Block = self.m.blocks.get(self.f.first_block + b)
             for k in 0..blk.count
                 let inst: Inst = self.m.insts.get(blk.first + k)
-                for j in 0..inst.count
-                    let v: IrValue = self.value(self.operand(@inst, j))
-                    if v.kind != ValueKind.Local
-                        continue
-                    if self.address_use(@inst, j)
-                        continue
-                    other.insert(sigil_name(v.text), 1)
+                self.note_uses(@inst, @&uses)
         for b in 0..self.f.nblocks
             let blk: Block = self.m.blocks.get(self.f.first_block + b)
             for k in 0..blk.count
@@ -1704,17 +1717,16 @@ impl FnLower
                 if gep.op != Opcode.Gep or gep.name.len == 0
                     continue
                 let gname: StrView = sigil_name(gep.name)
-                if other.get(gname).is_some()
+                if uses.other.get(gname).is_some()
                     continue
-                match self.gep_const_disp(@gep)
-                    Some(off) =>
-                        if is_imm32(off)
-                            let base: i64 = self.operand(@gep, 0)
-                            self.folded.insert(gname, Fold { ptr: base, offset: off })
+                match self.gep_address(@gep)
+                    Some(at) =>
+                        if at.index.is_none() or uses.wide.get(gname).is_none()
+                            self.folded.insert(gname, at)
                     None => pass
 
-    # A pointer operand that fold_address_geps turned into a base plus a
-    # displacement. Aggregate folds are not addresses: their uses are not
+    # A pointer operand that fold_address_geps turned into a sum the load or
+    # store makes. Aggregate folds are not addresses: their uses are not
     # typed as pointers.
     fn folded_addr(self: @FnLower, vid: i64) -> Option<Fold>
         let v: IrValue = self.value(vid)
@@ -1728,7 +1740,7 @@ impl FnLower
         if inst.op == Opcode.Load
             if inst.is_volatile or inst.is_atomic or not self.is_aggregate(inst.ty)
                 return None
-            return Some(Fold { ptr: self.operand(inst, 0), offset: 0 })
+            return Some(Fold { ptr: self.operand(inst, 0), offset: 0, index: None })
         if inst.op != Opcode.ExtractValue
             return None
         let base: IrValue = self.value(self.operand(inst, 0))
@@ -1745,7 +1757,7 @@ impl FnLower
             ty = e.ty
         if not self.is_aggregate(ty)
             return None
-        Some(Fold { ptr: from.ptr, offset: off })
+        Some(Fold { ptr: from.ptr, offset: off, index: None })
 
     fn is_aggregate(self: @FnLower, ty: i64) -> bool
         let kind: TypeKind = self.ty_kind(ty)
@@ -1773,10 +1785,11 @@ impl FnLower
                     # all-integer aggregate passed in registers; a float,
                     # vector or byval argument needs a memory home or an
                     # address, so it keeps its own slot.
-                    if inst.op == Opcode.Call and i >= 1 and v.attr != ParamAttr.Byval and self.is_int_agg(v.ty)
+                    let ints: bool = is_int_agg(self.m, v.ty)
+                    if inst.op == Opcode.Call and i >= 1 and v.attr != ParamAttr.Byval and ints
                         continue
                     # So does a return in registers.
-                    if inst.op == Opcode.Ret and self.sret == 0 and self.is_int_agg(v.ty)
+                    if inst.op == Opcode.Ret and self.sret == 0 and ints
                         continue
                     field_reads = false
             if reads > 0
@@ -2744,28 +2757,39 @@ impl FnLower
                 None => pass
             self.load_scalar(g, R10, ptr)?
             return g.copy(RBP, 0 - s.offset, R10, 0, size)
-        # Pin a folded address's base before the destination register is
-        # chosen. Allocating the destination first can evict that base, and
-        # an eviction bars it for the rest of the function.
-        match self.folded_addr(ptr)
-            Some(at) =>
-                if direct.is_none()
-                    let breg: i64 = self.get_reg(g, at.ptr)?
-                    let held: i64 = match self.result_assign(inst)
-                        Some(hr) => hr
-                        None => self.alloc_temp(g)?
-                    g.load(held, breg, at.offset, size)?
-                    return self.define_result(g, inst, held)
-            None => pass
+        # The address's registers are pinned before the destination is chosen.
+        # Allocating the destination first can evict one of them, and an
+        # eviction bars it for the rest of the function.
+        let from: Address = self.address_in(g, ptr)?
         let t: i64 = match self.result_assign(inst)
             Some(r) => r
             None => self.alloc_temp(g)?
-        match direct
-            Some(d) => g.load(t, RBP, d, size)?
-            None =>
-                let p: i64 = self.get_reg(g, ptr)?
-                g.load(t, p, 0, size)?
+        g.load_at(t, @from, size)?
         self.define_result(g, inst, t)
+
+    # The memory operand pointer `vid` stands for, its registers pinned.
+    fn address_in(self: @&FnLower, g: @&Gen, vid: i64) -> Result<Address, Fail>
+        match self.direct_alloca(vid)
+            Some(d) => return Ok(Address { base: RBP, disp: d, index: None })
+            None => pass
+        match self.folded_addr(vid)
+            Some(at) => self.sum_in(g, @at)
+            None =>
+                let p: i64 = self.get_reg(g, vid)?
+                Ok(Address { base: p, disp: 0, index: None })
+
+    fn sum_in(self: @&FnLower, g: @&Gen, at: @Fold) -> Result<Address, Fail>
+        var index: Option<Scaled> = None
+        match at.index
+            Some(by) =>
+                let r: i64 = self.get_reg(g, by.vid)?
+                index = Some(Scaled { reg: r, scale: by.scale })
+            None => pass
+        match self.direct_alloca(at.ptr)
+            Some(d) => Ok(Address { base: RBP, disp: d + at.offset, index: index })
+            None =>
+                let base: i64 = self.get_reg(g, at.ptr)?
+                Ok(Address { base: base, disp: at.offset, index: index })
 
     # A seq_cst store is a plain store and an `mfence`, the standard
     # mapping that stops the store from reordering past a later load.
@@ -2788,16 +2812,8 @@ impl FnLower
                 return g.op0("mfence", OpSize.Unsized)
             return Ok(())
         let v: i64 = self.get_reg(g, vid)?
-        match direct
-            Some(d) => g.store(v, RBP, d, type_size(self.m, self.value(vid).ty))?
-            None =>
-                match self.folded_addr(ptr)
-                    Some(at) =>
-                        let base: i64 = self.get_reg(g, at.ptr)?
-                        g.store(v, base, at.offset, type_size(self.m, self.value(vid).ty))?
-                    None =>
-                        let p: i64 = self.get_reg(g, ptr)?
-                        g.store(v, p, 0, type_size(self.m, self.value(vid).ty))?
+        let to: Address = self.address_in(g, ptr)?
+        g.store_at(v, @to, type_size(self.m, self.value(vid).ty))?
         if inst.is_atomic
             return g.op0("mfence", OpSize.Unsized)
         Ok(())
@@ -2828,33 +2844,25 @@ impl FnLower
             self.zext_reg(g, rr, bits)?
         self.define_result(g, inst, rr)
 
-    # A constant displacement as one `lea`, not an immediate in a register
-    # plus an add. The base is pinned before any scratch is taken.
-    fn lower_gep_disp(self: @&FnLower, g: @&Gen, inst: @Inst, off: i64) -> Result<(), Fail>
-        let base: i64 = self.operand(inst, 0)
-        match self.direct_alloca(base)
-            Some(d) =>
-                let frame: i64 = match self.result_assign(inst)
-                    Some(r) => r
-                    None => self.alloc_temp(g)?
-                g.op2("lea", OpSize.Quad, g.mem(RBP, d +% off), r64(frame))?
-                self.define_result(g, inst, frame)
-            None =>
-                let b: i64 = self.get_reg(g, base)?
-                let into: i64 = match self.result_assign(inst)
-                    Some(r) => r
-                    None => self.alloc_temp(g)?
-                if b != into or off != 0
-                    g.op2("lea", OpSize.Quad, g.mem(b, off), r64(into))?
-                self.define_result(g, inst, into)
+    # An address one memory operand can add up is one `lea`, or a move when
+    # there is nothing to add.
+    fn lower_gep_sum(self: @&FnLower, g: @&Gen, inst: @Inst, at: @Fold) -> Result<(), Fail>
+        let from: Address = self.sum_in(g, at)?
+        let into: i64 = match self.result_assign(inst)
+            Some(r) => r
+            None => self.alloc_temp(g)?
+        if from.disp == 0 and from.index.is_none()
+            g.move_zext(from.base, into, 8)?
+        else
+            let sum: Operand = g.mem_at(@from)
+            g.op2("lea", OpSize.Quad, sum, r64(into))?
+        self.define_result(g, inst, into)
 
     fn lower_gep(self: @&FnLower, g: @&Gen, inst: @Inst) -> Result<(), Fail>
         if inst.name.len > 0 and self.folded.get(sigil_name(inst.name)).is_some()
             return Ok(())
-        match self.gep_const_disp(inst)
-            Some(disp) =>
-                if is_imm32(disp)
-                    return self.lower_gep_disp(g, inst, disp)
+        match self.gep_address(inst)
+            Some(at) => return self.lower_gep_sum(g, inst, @at)
             None => pass
         let base: i64 = self.operand(inst, 0)
         let direct: Option<i64> = self.direct_alloca(base)
