@@ -2917,7 +2917,7 @@ struct Buffer
 | `b.skip_until(c)` | `fn(c: u8) -> i64` | Skip until char |
 | `b.skip_while(pred)` | `fn(pred: fn(u8) -> bool) -> i64` | Skip a run matching `pred`; returns the count |
 
-**Zero-Copy Reads** (each returns a slice of the buffer's bytes):
+**Reads** (each returns a slice of the buffer's bytes, but `take_quoted`, which decodes into an owned `String`):
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
@@ -2925,7 +2925,7 @@ struct Buffer
 | `b.take_digits()` | `fn() -> StrView` | Run of `[0-9]` |
 | `b.take_ident()` | `fn() -> StrView` | Run of `[A-Za-z0-9_]` |
 | `b.take_while(pred)` | `fn(pred: fn(u8) -> bool) -> StrView` | Run matching `pred` |
-| `b.take_quoted(quote, out)` | `fn(quote: u8, out: @&String) -> bool` | Decode a quoted string, appending to `out`; false if not at `quote` or unterminated |
+| `b.take_quoted(quote)` | `fn(quote: u8) -> Result<String, BufQuoteError>` | Decode a quoted string. `NotQuoted`: not at `quote`, the cursor has not moved; `Unterminated`: no closing quote, the cursor is at the end |
 
 **Byte Predicates** (for `b.take_while` / `b.skip_while`):
 
@@ -2935,17 +2935,11 @@ struct Buffer
 | `buf_is_ident` | `fn(c: u8) -> bool` | `[A-Za-z0-9_]` |
 | `buf_is_space` | `fn(c: u8) -> bool` | space, tab, CR, LF |
 
-**Deprecated** (kept for one release after AGAST #1478). The out-buffer forms
-copy into a caller-sized `out`, NUL-terminate within `max_len` (so `max_len`
-4 yields at most 3 bytes) and silently truncate:
+**Deprecated**:
 
 | Method | Signature | Use instead |
 |--------|-----------|-------------|
 | `b.peek_n(out)` | `fn(out: Span<u8>) -> i64` | `b.peek_view(n)` |
-| `b.read_until(c, out)` | `fn(c: u8, out: Span<u8>) -> i64` | `b.take_until(c)` |
-| `b.read_while_digit(out)` | `fn(out: Span<u8>) -> i64` | `b.take_digits()` |
-| `b.read_while_alnum(out)` | `fn(out: Span<u8>) -> i64` | `b.take_ident()` |
-| `b.read_quoted(quote, out)` | `fn(quote: u8, out: Span<u8>) -> Result<i64, BufQuoteError>` | `b.take_quoted(quote, out)` |
 
 **Location Tracking**:
 

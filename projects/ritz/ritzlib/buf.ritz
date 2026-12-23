@@ -16,18 +16,13 @@
 #   StrView slice of the underlying bytes: zero-copy, never truncated.
 #       var b = buf_new("key = value")
 #       let key: StrView = b.take_ident()
-# - The one read that must decode (b.take_quoted) appends to an @&String.
+# - The one read that must decode (b.take_quoted) returns an owned String.
 # - Predicates return bool; b.take_while / b.skip_while take a typed
 #   `fn(u8) -> bool` (ascii_is_digit, buf_is_ident, buf_is_space, or your own).
 # - Buffer and GrowBuf behaviour is in impl blocks (S-IMPL-1):
 #   @Buffer / @GrowBuf receivers are read-only, @&Buffer / @&GrowBuf move the
 #   cursor or mutate.  A method call on a local (`b.len()`, `b.advance()`)
 #   takes the receiver automatically.
-#
-# DEPRECATED, kept for one release after the caller-sized out-buffer
-# forms peek_n, read_until, read_while_digit, read_while_alnum and read_quoted.
-# They NUL-terminate inside max_len and silently truncate.  Use peek_view /
-# take_* instead.
 
 import ritzlib.ascii { ascii_is_alnum, ascii_is_digit }
 import ritzlib.sys
@@ -67,6 +62,11 @@ pub fn buf_new(s: StrView) -> Buffer
 pub fn buf_from(data: Span<u8>) -> Buffer
     Buffer { data: data.ptr, len: data.len, pos: 0 }
 
+# Why take_quoted has no string to return.
+pub enum BufQuoteError
+    NotQuoted           # the cursor is not on the opening quote
+    Unterminated        # the input ends before the closing quote
+
 # ============================================================================
 # Byte predicates (for take_while / skip_while)
 # ============================================================================
@@ -78,6 +78,14 @@ pub fn buf_is_ident(c: u8) -> bool
 # space, tab, newline, carriage return (the set skip_whitespace skips)
 pub fn buf_is_space(c: u8) -> bool
     return c == ' ' or c == '\t' or c == '\n' or c == '\r'
+
+# The byte that `\c` stands for in a quoted string.
+fn unescape(c: u8) -> u8
+    match c
+        'n' => '\n'
+        't' => '\t'
+        'r' => '\r'
+        _ => c
 
 impl Buffer
     # ========================================================================
@@ -283,138 +291,24 @@ impl Buffer
     pub fn take_ident(self: @&Buffer) -> StrView
         return self.take_while(buf_is_ident)
 
-    # Read a `quote`-delimited string, decoding \n \t \r \\ and \<quote> (any
-    # other \x yields x), and APPEND the decoded bytes to `out`.
-    #   true:  terminated; the cursor is past the closing quote.
-    #   false: not at `quote` (cursor and `out` untouched), or unterminated (the
-    #          partial content is in `out`, the cursor at the end).
-    pub fn take_quoted(self: @&Buffer, quote: u8, out: @&String) -> bool
-        if self.pos >= self.len or *(self.data + self.pos) != quote
-            return false
-        self.pos = self.pos + 1  # opening quote
-
-        while self.pos < self.len
-            var c: u8 = *(self.data + self.pos)
-            self.pos = self.pos + 1
-            if c == quote
-                return true
-            if c == '\\'
-                if self.pos >= self.len
-                    return false
-                c = *(self.data + self.pos)
-                self.pos = self.pos + 1
-                if c == 'n'
-                    c = '\n'
-                else if c == 't'
-                    c = '\t'
-                else if c == 'r'
-                    c = '\r'
-            out.push(c)
-        return false
-
-    # ========================================================================
-    # DEPRECATED out-buffer reads
-    # ========================================================================
-    # Each copies into a caller-sized `out`, NUL-terminates within `max_len`
-    # (so max_len 4 yields at most 3 bytes) and silently truncates.  Use the
-    # take_* forms above.
-
-    pub fn read_until(self: @&Buffer, c: u8, out_sv: Span<u8>) -> i64
-        let out: *u8 = out_sv.ptr
-        let max_len: i64 = out_sv.len
-        var count: i64 = 0
-        while self.pos < self.len and count < max_len - 1
-            let ch: u8 = *(self.data + self.pos)
-            if ch == c
-                break
-            *(out + count) = ch
-            self.pos = self.pos + 1
-            count += 1
-        *(out + count) = 0
-        return count
-
-    pub fn read_while_digit(self: @&Buffer, out_sv: Span<u8>) -> i64
-        let out: *u8 = out_sv.ptr
-        let max_len: i64 = out_sv.len
-        var count: i64 = 0
-        while self.pos < self.len and count < max_len - 1
-            let c: u8 = *(self.data + self.pos)
-            if c < '0' or c > '9'  # '0' to '9'
-                break
-            *(out + count) = c
-            self.pos = self.pos + 1
-            count += 1
-        *(out + count) = 0
-        return count
-
-    pub fn read_while_alnum(self: @&Buffer, out_sv: Span<u8>) -> i64
-        let out: *u8 = out_sv.ptr
-        let max_len: i64 = out_sv.len
-        var count: i64 = 0
-        while self.pos < self.len and count < max_len - 1
-            let c: u8 = *(self.data + self.pos)
-            let is_alpha: i32 = ((c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z')) as i32
-            let is_digit: i32 = (c >= '0' and c <= '9') as i32
-            let is_underscore: i32 = (c == '_') as i32  # '_'
-            if is_alpha == 0 and is_digit == 0 and is_underscore == 0
-                break
-            *(out + count) = c
-            self.pos = self.pos + 1
-            count += 1
-        *(out + count) = 0
-        return count
-
-    # Read a quoted string, handling escapes.  Ok(bytes written, excluding the
-    # NUL), or Err(why).  On Err, `out` is not written and the cursor is left
-    # wherever the scan stopped.
-    pub fn read_quoted(self: @&Buffer, quote: u8, out_sv: Span<u8>) -> Result<i64, BufQuoteError>
-        let out: *u8 = out_sv.ptr
-        let max_len: i64 = out_sv.len
-        # Read a quoted string, handling escapes
-        if self.pos >= self.len or *(self.data + self.pos) != quote
+    # Read a `quote`-delimited string and return its text, which the caller
+    # owns, decoding \n \t \r \\ and \<quote> (any other \x yields x).
+    #   Ok:            the cursor is past the closing quote.
+    #   NotQuoted:     the cursor has not moved.
+    #   Unterminated:  the cursor is at the end.
+    pub fn take_quoted(self: @&Buffer, quote: u8) -> Result<String, BufQuoteError>
+        if not self.match_char(quote)
             return Err(BufQuoteError.NotQuoted)
-
-        self.pos = self.pos + 1  # Skip opening quote
-        var count: i64 = 0
-
-        while self.pos < self.len and count < max_len - 1
-            let c: u8 = *(self.data + self.pos)
+        var text: String = string_new()
+        while not self.eof()
+            let c: u8 = self.advance()
             if c == quote
-                self.pos = self.pos + 1  # Skip closing quote
-                *(out + count) = 0
-                return Ok(count)
-            if c == '\\'  # backslash
-                self.pos = self.pos + 1
-                if self.pos >= self.len
-                    break
-                let escape: u8 = *(self.data + self.pos)
-                if escape == 'n'  # 'n'
-                    *(out + count) = 10
-                else if escape == 't'  # 't'
-                    *(out + count) = 9
-                else if escape == 'r'  # 'r'
-                    *(out + count) = 13
-                else if escape == '\\'  # '\'
-                    *(out + count) = 92
-                else if escape == quote
-                    *(out + count) = quote
-                else
-                    *(out + count) = escape
-                count += 1
-                self.pos = self.pos + 1
-            else
-                *(out + count) = c
-                count += 1
-                self.pos = self.pos + 1
-
-        *(out + count) = 0
-        return Err(BufQuoteError.Unterminated)
-
-# Why a quoted read can fail: the cursor is not on `quote`, or the closing
-# quote is missing before end of input / `max_len`.
-pub enum BufQuoteError
-    NotQuoted
-    Unterminated
+                return Ok(text)
+            if c != '\\'
+                text.push(c)
+            else if not self.eof()
+                text.push(unescape(self.advance()))
+        Err(BufQuoteError.Unterminated)
 
 # ============================================================================
 # GrowBuf: Growable byte buffer (for accumulating data)

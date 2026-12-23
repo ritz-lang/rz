@@ -1,13 +1,8 @@
 #!/bin/bash
 # Golden stdout for buf_demo (examples/tier5_async/78_buf): ritzlib.buf.
-# Pins buf's CURRENT behaviour, quirks included, ahead of the
-# StrView / @&String API cleanup:
-#   - every `max_len` counts the NUL, so max 4 yields 3 bytes;
-#   - buf_read_quoted returns -1 both for an unterminated string and when
-#     max_len runs out (leaving pos inside the string);
-#   - buf_skip_while takes a typed `fn(u8) -> bool` (not a
-#     placeholder returning 0); here it skips no digits, so still 0;
-#   - growbuf_ensure_cap doubles from 64; growbuf_grow sets cap exactly.
+#   - take_* return a token whole, however long;
+#   - take_quoted tells "not quoted" from "unterminated";
+#   - ensure_cap doubles from 64; grow sets cap exactly.
 # Values were checked by hand against buf.ritz (byte counts, line:col, cap
 # doubling), not just captured from a compiler.  If a change alters one on
 # purpose, update the golden here in the same commit.
@@ -43,7 +38,7 @@ peek: 104
 peek_at(4): 111
 peek_at(-1): 0
 peek_at(12): 0
-peek_n(5): [hello] (5)
+peek_view(5): [hello] (5)
 pos after peeks: 0
 starts_with(hell): 1
 starts_with(help): 0
@@ -71,26 +66,24 @@ interior peek_at(-1): 0
 interior peek_at(0): 121
 interior peek_at(2): 0
 init len: 9
-read_while_digit (at 'a'): [] (0)
-read_while_alnum: [abc123_x9] (9)
+take_digits (at 'a'): [] (0)
+take_ident: [abc123_x9] (9)
 eof (len-bounded): 1
-read_while_digit: [2026] (4)
-read_while_digit max 3: [10] (2)
-pos: 7
-read_until(':'): [name] (4)
+take_digits: [2026] (4)
+pos: 4
+take_until(':'): [name] (4)
 stops before delim, peek: 58
-read_until max 4: [nam] (3)
-pos: 3
-read_until (no delim): [value] (5)
-read_quoted escapes: [a\tb"c\d\nqe] (10)
+take_until (no delim): [value] (5)
+take_digits (long): [31415926535897932384626433] (26)
+take_ident (long): [a_name_of_over_sixteen_bytes] (28)
+take_until(';') (long): [the rest of the line] (20)
+pos: 76
+take_quoted escapes: [a\tb"c\d\nqe] (10)
 pos after closing quote: 17
-read_quoted (not at quote): -1
+take_quoted (not at quote): not quoted
 pos unchanged: 17
-read_quoted unterminated: -1
-  partial: [unterminated] (12)
-read_quoted max 4: -1
-  partial: [abc] (3)
-  pos: 4
+take_quoted (no closing quote): unterminated
+eof: 1
 loc at 4: 2:2
 loc at 7: 4:1
 loc at 0: 1:1
