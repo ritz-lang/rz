@@ -41,6 +41,7 @@ import literal_slot  # literal_ret_pointee
 import field_slot { eprint_source_type }
 import check_state { ArmSlot, FieldSlot }
 import store_slot    # what `*p` and `x[i]` hold
+import written_type  # the type of the place an array store is into
 
 fn sk_report(sm: @&Sema, line: i32, col: i32) -> bool
     bool_sema_report_pos(sm, line, col)
@@ -169,75 +170,120 @@ fn sk_array_length(sm: @&Sema, st: *Stmt, want: @ArrayDims, v: *Expr) -> bool
 
 # `let a: [N]T = v` / `var a: [N]T = v`.
 pub fn slot_kind_array_decl(sm: @&Sema, st: *Stmt)
-    if st.var_init == null or st.var_declared_type != TypeKind.Array or
-            st.var_array_shape != null or st.var_array_size <= 0
+    if st.var_init == null or st.var_declared_type != TypeKind.Array or st.var_ty == null
         return
-    let want: ArrayDims = array_dims_1d(st.var_array_size, st.var_array_elem_type, st.var_type_name)
-    if sk_array_length(sm, st, @want, st.var_init)
+    if st.var_array_shape == null and st.var_array_size > 0
+        let want: ArrayDims = array_dims_1d(st.var_array_size, st.var_array_elem_type, st.var_type_name)
+        if sk_array_length(sm, st, @want, st.var_init)
+            return
+    if sk_is_array(sm, st.var_init)
         return
     let v: SlotFit = match ca_no_array_value(sm, st.var_init)
         Some(found) => found
         None => return
-    if not sk_report(sm, st.span.line, st.span.col)
-        return
-    eprint_char('`')
-    eprint_bytes(st.var_name)
-    eprints("` is declared `")
-    ca_eprint_array(@want)
-    eprints("` but its initialiser has type `")
-    sk_eprint_value(@v)
-    eprints("`\n")
+    match written_type_text(sm, st.var_ty)
+        Some(declared) =>
+            if not sk_report(sm, st.span.line, st.span.col)
+                return
+            eprint("`{st.var_name}` is declared `{declared.as_view()}` but its initialiser has type `")
+            sk_eprint_value(@v)
+            eprints("`\n")
+        None => pass
 
-# `a = v` into a `[N]T` local or global, or `*p = v` through a `*[N]T`.
+# An array of another N into a `[N]T` local or global, or through a `*[N]T`,
+# and a value that is no array into a place that is one.
 pub fn slot_kind_array_assign(sm: @&Sema, st: *Stmt)
+    match sk_array_slot(sm, st)
+        Some(want) =>
+            if sk_array_length(sm, st, @want, st.assign_value)
+                return
+        None => pass
+    sk_no_array_store(sm, st)
+
+# The 1-D array `st` stores into, when that is a name or `*p`.
+fn sk_array_slot(sm: @&Sema, st: *Stmt) -> Option<ArrayDims>
     if st.kind != StmtKind.Assign
-        return
-    var slot: Option<ArrayDims> = None
-    if st.assign_target.len > 0
-        slot = ca_local_1d(sm, st.assign_target)
-        if slot.is_none()
-            sk_global_array_assign(sm, st)
-            return
-    else if st.if_cond != null
-        slot = ca_place_1d(sm, st.if_cond as *Expr)
-    let want: ArrayDims = match slot
-        Some(d) => d
-        None => return
-    if sk_array_length(sm, st, @want, st.assign_value) or st.assign_target.len == 0
-        return
-    let v: SlotFit = match ca_no_array_value(sm, st.assign_value)
-        Some(found) => found
-        None => return
-    if not sk_report(sm, st.span.line, st.span.col)
-        return
-    sk_eprint_cannot_store(st)
-    sk_eprint_value(@v)
-    sk_eprint_mismatch(@want)
-
-# `G = a` into a `[N]T` global from an array of another N: refused in the
-# words a local's length mismatch gets, as ritz0 does.
-fn sk_global_array_assign(sm: @&Sema, st: *Stmt)
+        return None
+    if st.assign_target.is_empty()
+        return if st.if_cond == null then None else ca_place_1d(sm, st.if_cond as *Expr)
     if sema_is_local(sm, st.assign_target)
-        return
-    let g: *GlobalVarDef = match sbk_global(sm, st.assign_target)
-        Some(found) => found
-        None => return
+        return ca_local_1d(sm, st.assign_target)
+    let g: *GlobalVarDef = sbk_global(sm, st.assign_target)?
     if g.var_type != TypeKind.Array or g.array_shape != null or g.array_size <= 0
-        return
-    let want: ArrayDims = array_dims_1d(g.array_size, g.array_elem_type, g.array_elem_type_name)
-    sk_array_length(sm, st, @want, st.assign_value)
+        return None
+    Some(array_dims_1d(g.array_size, g.array_elem_type, g.array_elem_type_name))
 
-# ritz0's whole-array store refusal frames the value's type:
-# "cannot assign to `a`: cannot store <value> to <slot>: mismatching types".
-fn sk_eprint_cannot_store(st: *Stmt)
-    eprints("cannot assign to `")
-    eprint_bytes(st.assign_target)
-    eprints("`: cannot store ")
+# The place an assignment stores into, as its refusal names it.
+struct StorePlace
+    what: StrView           # "field " or nothing
+    name: StrView           # empty for an element and a `*p`
+    declared: *TypeRef
 
-fn sk_eprint_mismatch(want: @ArrayDims)
-    eprints(" to ")
-    ca_eprint_array(want)
-    eprints(": mismatching types\n")
+fn sk_array_store_place(sm: @&Sema, st: *Stmt) -> Option<StorePlace>
+    match st.kind
+        StmtKind.Assign =>
+            if not st.assign_target.is_empty()
+                let named: *TypeRef = written_name_tref(sm, st.assign_target)?
+                return Some(StorePlace { what: "", name: st.assign_target, declared: named })
+            let target: *Expr = st.if_cond as *Expr
+            if target == null or sk_through_lent(sm, target)
+                return None
+            let declared: *TypeRef = value_tref(sm, target)?
+            if target.kind == ExprKind.Member
+                return Some(StorePlace { what: "field ", name: target.ident, declared: declared })
+            Some(StorePlace { what: "", name: strview_empty(), declared: declared })
+        StmtKind.LocalFieldAssign | StmtKind.MemberAssign =>
+            let field: *TypeRef = sk_stored_field(sm, st)?
+            Some(StorePlace { what: "field ", name: st.assign_target, declared: field })
+        StmtKind.IndexAssign =>
+            sk_element_place(written_name_tref(sm, st.assign_target)?)
+        StmtKind.LocalFieldIndexAssign | StmtKind.MemberIndexAssign =>
+            sk_element_place(sk_stored_field(sm, st)?)
+        _ => None
+
+# `*a` of an `a:& [N]T`, which no store goes through: the emitter's refusal.
+fn sk_through_lent(sm: @&Sema, target: *Expr) -> bool
+    target.kind == ExprKind.Unary and target.op == OpKind.Deref and cc_lent(sm, target.operand).is_some()
+
+# The type of the field `st` stores into, or into an element of.
+fn sk_stored_field(sm: @&Sema, st: *Stmt) -> Option<*TypeRef>
+    let base: *TypeRef = match st.kind
+        StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign => written_name_tref(sm, st.var_name)?
+        _ => value_tref(sm, st.if_cond as *Expr)?
+    written_field_tref(sm, base, st.assign_target)
+
+fn sk_element_place(of: *TypeRef) -> Option<StorePlace>
+    Some(StorePlace { what: "", name: strview_empty(), declared: written_element_tref(of)? })
+
+# A value that is no array, stored into a place that is one.
+fn sk_no_array_store(sm: @&Sema, st: *Stmt)
+    match sk_array_store_place(sm, st)
+        Some(place) =>
+            if place.declared.kind != TypeKind.Array or sk_is_array(sm, st.assign_value)
+                return
+            match ca_no_array_value(sm, st.assign_value)
+                Some(found) => sk_cannot_store(sm, st, @place, @found)
+                None => pass
+        None => pass
+
+fn sk_is_array(sm: @&Sema, v: *Expr) -> bool
+    match value_tref(sm, v)
+        Some(tr) => tr.kind == TypeKind.Array
+        None => false
+
+# "cannot assign to `a`: cannot store <value> to <slot>: mismatching types",
+# at `st`.
+fn sk_cannot_store(sm: @&Sema, st: *Stmt, place: @StorePlace, value: @SlotFit)
+    match written_type_text(sm, place.declared)
+        Some(slot) =>
+            if not sk_report(sm, st.span.line, st.span.col)
+                return
+            if not place.name.is_empty()
+                eprint("cannot assign to {place.what}`{place.name}`: ")
+            eprints("cannot store ")
+            sk_eprint_value(value)
+            eprint(" to {slot.as_view()}: mismatching types\n")
+        None => pass
 
 # --- Assignment -----------------------------------------------------------------
 
@@ -275,7 +321,7 @@ fn sk_store(sm: @&Sema, st: *Stmt, into: StoreTarget, t: TypeKind, tname: StrVie
         return
     sk_eprint_target(into)
     eprints("cannot store ")
-    sk_eprint_emitted_value(@f)
+    sk_eprint_value(@f)
     eprints(" to ")
     sk_eprint_stored_slot(t, tname, @f)
     eprints(": mismatching types\n")

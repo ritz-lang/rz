@@ -626,13 +626,12 @@ GENERIC_PTR_WRONG = {
 }
 
 
-# Refused by all three; the ritz1s say why.
+_GENERIC_PTR_ACTUAL = {"wrong_len": "[3]*i16", "value_element": "[2]i16"}
 for _name in sorted(GENERIC_PTR_WRONG):
-    _program = _GENERIC_PTR_FN + "pub fn main() -> i32\n" + _X + GENERIC_PTR_WRONG[_name]
-    _test = _id("generic_pointer_element_refuses_another_array", _name)
-    ROWS.append(Row(_test, ("ritz0",), Refused(_program, None, located=False)))
-    ROWS.append(Row(_test, tuple(RITZ1S), Refused(
-        _program, "the array isn't the one the parameter points at", located=False)))
+    ROWS.append(Row(_id("generic_pointer_element_refuses_another_array", _name), tuple(COMPILERS), Refused(
+        _GENERIC_PTR_FN + "pub fn main() -> i32\n" + _X + GENERIC_PTR_WRONG[_name],
+        "argument 1 of `f` has the wrong type: parameter `a` is declared `@&[2]*i16` "
+        f"but its argument is a `{_GENERIC_PTR_ACTUAL[_name]}`")))
 
 
 # `p[i]` with `p: *S` is the S at `p + i`, a copy, as `*(p + i)`.  ritz1 loaded an i64 from it: `let c: S = p[0]` was a clang error.
@@ -692,28 +691,16 @@ for _name in sorted(NARROW_LETS):
                     _COPY_MAIN + NARROW_LETS[_name] + "    return 0\n")
 
 
-# ... nor a number in any other slot: `p[i]` and `a[i][j]` are refused at the
-# load, as a `[N]S` element is, so `return`, `+ 1` and `as i32` are too.  `*a[0]`
-# has its own refusal in each (test_struct_deref_value.py).
-INDEX_SLOTS = {"returned": ("    return {}\n", 12), "added": ("    return {} + 1\n", 12),
-               "cast": ("    return {} as i32\n", 12)}
+# ... nor a number in any other slot, refused at the element.  `*a[0]` has its
+# own refusal in each (test_struct_deref_value.py).
+INDEX_SLOTS = {"returned": ("    return {}\n", "the fn returns `i32`, but this is struct `S`"),
+               "added": ("    return {} + 1\n", "`+` on struct `S`: a struct is not an integer"),
+               "cast": ("    return {} as i32\n", "cannot cast struct `S` to `i32`: a struct is not an integer")}
 
-
-def _not_a_number(test, program, col, words):
-    """Refused on `_COPY_LINE` (_compile_clean); the ritz1s at `col`, in `words`."""
-    ROWS.append(Row(test, ("ritz0",), Refused(program, f"main.ritz:{_COPY_LINE}:")))
-    _refused_at(test, program, words, (_COPY_LINE, col), RITZ1S)
-
-
-for _slot in sorted(INDEX_SLOTS):
+for _slot, (_body, _words) in sorted(INDEX_SLOTS.items()):
     for _form in ["p[0]", "a[1][1]"]:
-        _body, _col = INDEX_SLOTS[_slot]
-        # A `return` and a `+` are judged on Sema, in ritz0's words.
-        _words = {"returned": "the fn returns `i32`, but this is struct `S`",
-                  "added": "`+` on struct `S`: a struct is not an integer"}.get(
-                      _slot, "a whole struct is not a value here in ritz1")
-        _not_a_number(_id("struct_pointee_index_is_not_a_number", _slot, _form),
-                      _COPY_MAIN + _body.format(_form), _col, _words)
+        _refused_at(_id("struct_pointee_index_is_not_a_number", _slot, _form),
+                    _COPY_MAIN + _body.format(_form), _words, (_COPY_LINE, 12))
 
 
 def _compile_clean(compiler, src, work):

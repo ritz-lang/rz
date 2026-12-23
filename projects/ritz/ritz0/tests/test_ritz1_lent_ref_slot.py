@@ -787,11 +787,23 @@ RUN_TABLES = [
 ]
 
 # (group, {row: program with `^` where the error goes, or none for anywhere}, message, compilers).
+def _another(fn, param, declared, actual):
+    return (f"argument 1 of `{fn}` has the wrong type: parameter `{param}` is declared `{declared}` "
+            f"but its argument is a `{actual}`")
+
+
+_MISFITS = {k: p.replace("^", "^" + a) + ENTRY for k, (p, a) in MISFITS.items()}
 REFUSE_TABLES = [
-    ("lent_param_of_another_type", {k: _lent_misfit(k) for k in LENT_MISFITS}, REF_TO_OTHER_TYPE, COMPILERS),
+    ("lent_param_of_another_type", {k: _lent_misfit(k) for k in LENT_MISFITS if k != "array_length"},
+     REF_TO_OTHER_TYPE, COMPILERS),
+    # A pointer to an array at a call names both types, but where only a sign differs.
+    ("lent_array_of_another_length", {"array_length": _lent_misfit("array_length")},
+     _another("f", "a", "@&[3]i32", "@&[2]i32"), COMPILERS),
+    ("argument_array_to_its_element", {"argument_array_to_its_element": _MISFITS.pop("argument_array_to_its_element")},
+     _another("g", "p", "@&i32", "@&[2]i32"), COMPILERS),
     ("bare_place_of_another_sign", {"bare_sign": BARE_SIGN}, Prefix("argument 1 of `w` has the wrong type"),
      COMPILERS),
-    ("written_reference_to_something_else", {k: p.replace("^", "^" + a) + ENTRY for k, (p, a) in MISFITS.items()},
+    ("written_reference_to_something_else", _MISFITS,
      REF_TO_OTHER_TYPE, COMPILERS),
     ("reference_to_a_pointer_of_the_other_sign", {"sign_blind": SIGN_BLIND_POINTER}, REF_TO_OTHER_POINTER,
      RITZ0_RITZ1),

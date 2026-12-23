@@ -715,11 +715,8 @@ def test_load_from_cast_or_arith_base(tmp_path, compiler, name):
 
 # The `%S` element is a copy only: as an integer it is refused at the element,
 # as `p[i]` with `p: *S` is, not handed to clang.
-STRUCT_ELEM_AS_INT = {
-    "ritz0": "cannot cast struct `V` to `i64`: a struct is not an integer "
-             "(read one of its fields, or take its address with @)",
-    "ritz1_bootstrap": "a whole struct is not a value here in ritz1 (copy it into a `let s: S`, or read its fields)",
-}
+STRUCT_ELEM_AS_INT = ("cannot cast struct `V` to `i64`: a struct is not an integer "
+                      "(read one of its fields, or take its address with @)")
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
@@ -731,8 +728,7 @@ def test_struct_elem_of_cast_base_as_int_refused(tmp_path, compiler):
     assert not ll.exists()
     found = re.findall(r"main\.ritz:(\d+:\d+): (?:error: )?(.*)", out)
     where = f"{PRELUDE.count(chr(10)) + 6}:19"
-    msg = STRUCT_ELEM_AS_INT[compiler if compiler == "ritz0" else "ritz1_bootstrap"]
-    assert found == [(where, msg)], f"{compiler}: wanted {msg!r} at {where}:\n{out[-2000:]}"
+    assert found == [(where, STRUCT_ELEM_AS_INT)], f"{compiler}: wanted {STRUCT_ELEM_AS_INT!r} at {where}:\n{out[-2000:]}"
 
 
 # `*((e as **T) + k)` reads the same `*T` as `(e as **T)[k]`: the sum strides
