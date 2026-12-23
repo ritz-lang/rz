@@ -1,0 +1,87 @@
+# The guest's `eth0` from netd's lease: a guest started while netd is up
+# but DHCP has not answered waits for the lease; with no netd it does not.
+import ritzlib.option { Option }
+
+import driver_abi.link { NetAddr }
+import lib.netlink { LeaseSource, LeaseState, GUEST_LEASE_WAIT_MS, guest_nic }
+
+const NEVER: i64 = 9223372036854775807
+const DHCP_ANSWER_MS: i64 = 300
+# More than one poll of the lease: how far past the wait giving up may land.
+const ONE_POLL_SLACK_MS: i64 = 1000
+
+# netd's record as a fake clock sees it: no netd at all, or netd up with
+# its lease landing at `lands_at_ms`.
+struct FakeLease
+    netd_up: bool
+    lands_at_ms: i64
+    clock_ms: i64
+    samples: i64
+    pauses: i64
+
+impl LeaseSource for FakeLease
+    fn sample(self: @&FakeLease) -> LeaseState
+        self.samples += 1
+        if not self.netd_up
+            return LeaseState.NoService
+        if self.clock_ms < self.lands_at_ms
+            return LeaseState.Pending
+        LeaseState.Held(slirp_lease())
+
+    fn now_ms(self: @FakeLease) -> i64
+        self.clock_ms
+
+    fn pause(self: @&FakeLease, ms: i32)
+        self.pauses += 1
+        self.clock_ms += ms as i64
+
+fn fake(netd_up: bool, lands_at_ms: i64) -> FakeLease
+    FakeLease { netd_up: netd_up, lands_at_ms: lands_at_ms, clock_ms: 0, samples: 0, pauses: 0 }
+
+# slirp's lease, 10.0.2.15/24. A nested-array literal is not syntax, so
+# the record starts unset and each field read here is assigned.
+fn slirp_lease() -> NetAddr
+    var record: NetAddr
+    record.address = [10, 0, 2, 15]
+    record.gateway = [10, 0, 2, 2]
+    record.netmask = [255, 255, 255, 0]
+    record.dns_count = 0
+    record.configured = 1
+    record
+
+[[test]]
+fn test_a_guest_started_before_the_lease_lands_gets_eth0() -> i32
+    var source = fake(true, DHCP_ANSWER_MS)
+    match guest_nic(@&source)
+        Some(nic) =>
+            let want: [4]u8 = [10, 0, 2, 15]
+            for i in 0..4
+                assert nic.ip[i] == want[i], "the lease's address"
+            assert nic.prefix == 24, "the lease's /24"
+        None =>
+            assert false, "netd was up: the guest waits for its lease"
+    assert source.clock_ms >= DHCP_ANSWER_MS, "it waited for DHCP"
+    0
+
+[[test]]
+fn test_a_lease_already_held_is_taken_without_waiting() -> i32
+    var source = fake(true, 0)
+    assert guest_nic(@&source).is_some(), "the lease"
+    assert source.pauses == 0, "no wait"
+    0
+
+[[test]]
+fn test_with_no_netd_the_guest_starts_at_once_without_eth0() -> i32
+    var source = fake(false, 0)
+    assert guest_nic(@&source).is_none(), "no netd, no eth0"
+    assert source.samples == 1, "one look"
+    assert source.pauses == 0, "no wait"
+    0
+
+[[test]]
+fn test_a_lease_that_never_lands_gives_up_after_the_wait() -> i32
+    var source = fake(true, NEVER)
+    assert guest_nic(@&source).is_none(), "no lease, no eth0"
+    assert source.clock_ms >= GUEST_LEASE_WAIT_MS, "it waited the whole wait"
+    assert source.clock_ms < GUEST_LEASE_WAIT_MS + ONE_POLL_SLACK_MS, "and stopped there"
+    0

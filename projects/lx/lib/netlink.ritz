@@ -27,8 +27,54 @@ import lib.netsvc { Incoming, Listening, NetLink, ReadOnce, Step }
 import lib.nic { Nic, prefix_of_netmask }
 
 const LEASE_POLL_MS: i32 = 50
+# How long a guest's start, or `linux apk add`, waits for netd's lease
+# while netd runs and DHCP has not answered.
+pub const GUEST_LEASE_WAIT_MS: i64 = 5000
 # One park on netd while a bridge request waits for its answer.
 const BRIDGE_PARK_MS: u64 = 100
+
+# What netd's address record says. netd publishes a record without a
+# lease when it is ready, before DHCP starts.
+pub enum LeaseState
+    NoService                   # no netd has published a record
+    Pending                     # netd runs; DHCP has not answered
+    Held(NetAddr)
+
+# Where the lease is read, and the clock a wait for it runs on: the
+# kernel's record, or a test's fake.
+pub trait LeaseSource
+    fn sample(self: @&Self) -> LeaseState
+    fn now_ms(self: @Self) -> i64
+    fn pause(self: @&Self, ms: i32)
+
+# The record the kernel publishes for netd.
+struct KernelLease
+
+impl LeaseSource for KernelLease
+    fn sample(self: @&KernelLease) -> LeaseState
+        var record: NetAddr
+        match net_addr_into(span_of_bytes<NetAddr>(@&record))
+            Ok(_) => if record.configured != 0 then LeaseState.Held(record) else LeaseState.Pending
+            Err(_) => LeaseState.NoService
+
+    fn now_ms(self: @KernelLease) -> i64
+        now_millis()
+
+    fn pause(self: @&KernelLease, ms: i32)
+        sleep_ms(ms)
+
+# `source`'s lease, waiting at most `wait_ms` while netd runs without one.
+# None at once when there is no netd.
+fn await_lease<S: LeaseSource>(source: @&S, wait_ms: i64) -> Option<NetAddr>
+    let until: i64 = source.now_ms() + wait_ms
+    loop
+        match source.sample()
+            Held(record) => return Some(record)
+            NoService => return None
+            Pending => pass
+        if source.now_ms() >= until
+            return None
+        source.pause(LEASE_POLL_MS)
 
 # Why a bridge request of netd's lx0 got no answer it asked for.
 pub enum BridgeError
@@ -55,13 +101,8 @@ pub struct HarlandLink
 
 # netd's address record, while it holds a lease.
 fn lease() -> Option<NetAddr>
-    var record: NetAddr
-    match net_addr_into(span_of_bytes<NetAddr>(@&record))
-        Ok(_) =>
-            if record.configured != 0
-                return Some(record)
-            None
-        Err(_) => None
+    var source = KernelLease {}
+    await_lease(@&source, 0)
 
 # The lease's first DNS server, if netd holds a lease that names one.
 pub fn lease_dns_server() -> Option<[4]u8>
@@ -72,10 +113,17 @@ pub fn lease_dns_server() -> Option<[4]u8>
             None
         None => None
 
-# The host's address and subnet on netd's uplink, as a guest's `eth0`:
-# None while netd holds no lease, or its netmask is no prefix.
+# The host's address and subnet on netd's uplink, as a guest's `eth0`.
+# While netd runs without a lease, waits up to GUEST_LEASE_WAIT_MS for
+# one. None with no netd, when no lease lands in time, or when its netmask
+# is no prefix.
 pub fn uplink_nic() -> Option<Nic>
-    let rec: NetAddr = lease()?
+    var source = KernelLease {}
+    guest_nic(@&source)
+
+# `source`'s lease as a guest's `eth0`; uplink_nic's rule.
+pub fn guest_nic<S: LeaseSource>(source: @&S) -> Option<Nic>
+    let rec: NetAddr = await_lease(source, GUEST_LEASE_WAIT_MS)?
     let prefix: u8 = prefix_of_netmask(rec.netmask)?
     Some(Nic { ip: rec.address, prefix: prefix })
 
