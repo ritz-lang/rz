@@ -685,10 +685,19 @@ def without_interp(elf: bytes) -> bytes:
     return bytes(out)
 
 
-# open #6403: lx triple-faults under VMX, so its guest runs under SVM, which
-# on an Intel host only QEMU's TCG provides.
+# TCG has SVM to lend a guest hypervisor, and no VMX.
 LX_TCG_CPU = "qemu64,+svm,+npt,+cx16,+lahf-lm,+popcnt,+pni,+ssse3,+sse4.1,+sse4.2,+rdrand"
 LX_RPERF = "/opt/rperf-linux"
+
+
+def lx_machine(accel: str, cpuinfo: str) -> tuple[str, str]:
+    """QEMU's (accelerator, CPU) for a Harland that runs lx, a guest of its
+    own: KVM where the host CPU has VMX for Harland's VMX backend, else its
+    SVM backend under TCG."""
+    flags = next((line for line in cpuinfo.splitlines() if line.startswith("flags")), "")
+    if accel == "kvm" and "vmx" in flags.split():
+        return "kvm", "host"
+    return "tcg", LX_TCG_CPU
 
 
 class ShellGuest:
@@ -776,6 +785,11 @@ class ShellGuest:
             raise RunFailed(f"no prompt after `{line}`")
         return out.decode(errors="replace")
 
+    def start(self, line: str, ready: bytes, timeout: float) -> bool:
+        """Type `line`, a background job, and wait until it prints `ready`:
+        False if it never does. The job may print before the shell's prompt."""
+        return ready.decode() in self.run(line, 60) or self.con.expect(ready, timeout) is not None
+
     def close(self) -> None:
         self.con.type_line("exit")
         self.con.drain(5.0)
@@ -800,8 +814,7 @@ def run_native_lx(b: Bench, mode: str, shell: ShellGuest) -> list[dict]:
         ("Harland native → lx guest", f"/bin/lx {LX_RPERF} -s -p {GUEST_PORT}", "rperf -c 10.0.2.2"),
     )
     for direction, server, client in pairs:
-        shell.run(" ".join([server, *server_args(mode), "&"]), 60)
-        if shell.con.expect(b"rperf: listening", long) is None:
+        if not shell.start(" ".join([server, *server_args(mode), "&"]), b"rperf: listening", long):
             raise RunFailed(f"{direction} {mode}: the server never listened")
         client_line = " ".join([client, "-p", str(shell.fwd), *client_args(mode, b.seconds, b.size)])
         text = shell.run(client_line, long) + shell.run("wait", long)
@@ -872,7 +885,6 @@ class Row:
     tier: str
     topology: str
     correctness_only: bool = False
-    tcg_cpu: str | None = None      # the row runs under TCG with this CPU
     lx_net: str | None = None       # the lx tier (LX_NET) the row's guest sockets take
     modes: tuple[str, ...] = MODES  # what the row measures
 
@@ -885,10 +897,10 @@ ROWS = (
         "two guests, dgram NICs through tools/l2_bridge, virtio-net + IOMMU"),
     Row("native-lx", "Harland native ↔ lx guest", "1g",
         "one guest: /bin/rperf and the Linux rperf under /bin/lx, through slirp (10.0.2.2)",
-        correctness_only=True, tcg_cpu=LX_TCG_CPU, lx_net="1g"),
+        correctness_only=True, lx_net="1g"),
     Row("native-lx-2g", "Harland native ↔ lx guest", "2g",
         "one guest: /bin/rperf and the Linux rperf under /bin/lx, through slirp (10.0.2.2)",
-        correctness_only=True, tcg_cpu=LX_TCG_CPU, lx_net="2g"),
+        correctness_only=True, lx_net="2g"),
     Row("harland-linux-queue", "Harland ↔ host Linux", "2",
         f"{MQ_TOPOLOGY}: rperf on a queue pair of its own", modes=("udp-rr",)),
     Row("harland-linux-mq", "Harland ↔ host Linux", "1",
@@ -932,9 +944,8 @@ def run_row(b: Bench, row: Row, modes: tuple[str, ...], peer=None) -> list[dict]
             raise SetupError("internet-harland needs --peer")
         tap = live.TapBridge(mx, b, nat_iface=live.default_iface(mx, peer.ip), gso_max_size=gso)
     if row.lx_net is not None:
-        assert row.tcg_cpu is not None
         try:
-            shell = ShellGuest(b, row.key, "tcg", row.tcg_cpu)
+            shell = ShellGuest(b, row.key, *lx_machine(b.accel, read_text("/proc/cpuinfo")))
             shell.run(f"export LX_NET={row.lx_net}", 30)
         except RunFailed as e:
             b.note(f"FAIL: {e}")
@@ -1080,7 +1091,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         row = ROW_BY_KEY[key]
         started = _dt.datetime.now(_dt.timezone.utc)
         runs = run_row(b, row, tuple(m for m in modes if m in row.modes), peer)
-        virt_host = dict(host, accel="tcg") if row.tcg_cpu else host
+        virt_host = host
+        if row.lx_net is not None:
+            virt_host = dict(host, accel=lx_machine(accel, read_text("/proc/cpuinfo"))[0])
         topology = row.topology
         if row.key.startswith("internet-") and peer is not None:
             topology = f"{row.topology} ({peer_label(args.peer_name, args.peer_ssh)})"

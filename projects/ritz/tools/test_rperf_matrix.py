@@ -114,6 +114,43 @@ def _nested_host():
     assert mx.cpu_info("model name\t: EPYC\nflags\t\t: fpu svm sse\n") == ("EPYC", False)
 
 
+class _Console:
+    """A shell console that says `output` once and ends each read at `what`."""
+
+    def __init__(self, output: bytes):
+        self.left = output
+
+    def type_line(self, line):
+        pass
+
+    def expect(self, what, timeout):
+        head, found, tail = self.left.partition(what)
+        if not found:
+            return None
+        self.left = tail
+        return head + found
+
+
+def _background_server():
+    def starts(output):
+        shell = object.__new__(mx.ShellGuest)
+        shell.con, shell.prompt = _Console(output), b"rzsh> "
+        return shell.start("rperf -s &", b"rperf: listening", 5)
+
+    assert starts(b"[1] 16\r\nrzsh> rperf: listening 5201\r\n"), "after the prompt"
+    assert starts(b"[1] 16\r\nrperf: listening 5201\r\nrzsh> "), "before the prompt"
+    assert not starts(b"[1] 16\r\nrzsh> rperf: Address in use\r\n"), "never"
+
+
+def _lx_accelerator():
+    vmx, svm = "flags\t\t: fpu vmx sse\n", "flags\t\t: fpu svm sse\n"
+    tcg = ("tcg", mx.LX_TCG_CPU)
+    assert mx.lx_machine("kvm", vmx) == ("kvm", "host")
+    assert mx.lx_machine("kvm", svm) == tcg, "KVM without VMX"
+    assert mx.lx_machine("tcg", vmx) == tcg, "TCG lends no VMX"
+    assert mx.lx_machine("kvm", "vmx flags\t: x\n") == tcg, "only the flags line counts"
+
+
 @pytest.mark.unit
 def test_output_parsing():
     assert_rows(lambda check: check(), [
@@ -126,6 +163,8 @@ def test_output_parsing():
         ("lx terminal titles", (_lx_titles_are_skipped,)),
         ("arguments per mode", (_arguments_per_mode,)),
         ("a host under a hypervisor is nested", (_nested_host,)),
+        ("the accelerator lx runs on", (_lx_accelerator,)),
+        ("a background server's first line", (_background_server,)),
     ])
 
 

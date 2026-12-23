@@ -129,18 +129,12 @@ pub fn virtio_net_get_mac(mac_out: *u8)
 
 ### From main.ritz → net/types.ritz
 
-Shared types and utilities (~50 lines):
+Shared protocol constants:
 
 ```ritz
 # net/types.ritz
 #
-# Common network types and byte-order conversions
-
-# Byte order conversion (host ↔ network)
-pub fn htons(val: u16) -> u16
-pub fn ntohs(val: u16) -> u16
-pub fn htonl(val: u32) -> u32
-pub fn ntohl(val: u32) -> u32
+# Common network constants
 
 # Protocol numbers
 pub const IP_PROTO_ICMP: u8 = 1
@@ -162,7 +156,7 @@ Ethernet layer (~80 lines):
 #
 # Ethernet frame handling (Layer 2)
 
-import net.types { htons, ntohs, ETHERTYPE_IPV4, ETHERTYPE_ARP }
+import net.types { ETHERTYPE_IPV4, ETHERTYPE_ARP }
 
 pub const ETH_HEADER_SIZE: u32 = 14
 pub const ETH_MIN_FRAME: u32 = 60
@@ -408,9 +402,7 @@ pub fn sys_net_addr(addr_ptr: *u8) -> i64
 ## Implementation Order
 
 ### Step 1: Create net/types.ritz
-- Byte order functions
 - Protocol constants
-- Shared types
 
 ### Step 2: Create drivers/virtio/net.ritz
 - Extract VirtIO-net driver from main.ritz
@@ -514,7 +506,6 @@ This is **future work** - first we get the code organized properly in the kernel
 ## Testing Strategy
 
 ### Unit tests (per module):
-- `net/types.ritz`: byte order conversions
 - `net/eth.ritz`: frame construction
 - `net/arp.ritz`: cache operations
 - `net/ip.ritz`: checksum, header build
