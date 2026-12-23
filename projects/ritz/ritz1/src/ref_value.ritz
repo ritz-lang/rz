@@ -88,6 +88,7 @@ import let_check          # let_addr_of_own, let_error_addr
 import ownership          # own_type_is_move_only_in, own_start_of
 import ref_check          # RefEnv, RefTy, RsNote and the place queries
 import ref_loan           # rl_param_lends, rl_qualified_variant, rl_expr_*
+import store_slot         # what `*p` and `x[i]` hold
 import compile_arena      # compile_new: the tails' Vec
 
 fn rv_env(sm: @&Sema, env: *RefEnv) -> *RefEnv
@@ -2250,6 +2251,24 @@ fn rv_walk_target(sm: @&Sema, stmt: *Stmt)
     if k == StmtKind.IndexAssign or k == StmtKind.LocalFieldIndexAssign or k == StmtKind.MemberIndexAssign
         rv_walk(sm, stmt.while_cond)
 
+# The slot `stmt` stores into through a pointer or an index, as Sema types it.
+fn rv_place_slot(sm: @&Sema, stmt: *Stmt) -> Option<RefTy>
+    let t: SemaTy = store_slot(sm, stmt)?
+    Some(ref_new(t.kind, t.pointee, t.name))
+
+# The element store `stmt`'s value lands in `known`, or in the slot Sema types
+# its place as when `known` doesn't say what it points at.
+fn rv_into_place(sm: @&Sema, stmt: *Stmt, known: Option<RefTy>)
+    let says: bool = match known
+        Some(k) => not ref_is_pointer(k.kind) or k.pointee != TypeKind.Void
+        None => false
+    let found: Option<RefTy> = if says then known else rv_place_slot(sm, stmt)
+    match found
+        Some(t) =>
+            var slot: RefTy = t
+            rv_into(sm, stmt.assign_value, @slot)
+        None => pass
+
 # Statement `stmt`, before the statements nested in it: its own place and
 # values (an `if` or loop's condition, a `for`'s range).
 pub fn ref_value_check_stmt(sm: @&Sema, stmt: *Stmt)
@@ -2277,6 +2296,8 @@ pub fn ref_value_check_stmt(sm: @&Sema, stmt: *Stmt)
                 known = rv_slot_of_name(sm, stmt.assign_target)
             else
                 known = rv_ty(sm, stmt.if_cond as *Expr)
+                if known.is_none()
+                    known = rv_place_slot(sm, stmt)
             match known
                 Some(found) =>
                     slot = found
@@ -2323,16 +2344,19 @@ pub fn ref_value_check_stmt(sm: @&Sema, stmt: *Stmt)
                 None => pass
             rv_walk(sm, stmt.assign_value)
         StmtKind.IndexAssign =>
+            var part: Option<RefTy> = None
             match ref_of_ident_in(rv_env(sm, @env), stmt.assign_target)
                 Some(found) =>
                     slot = found
-                    if slot.kind == TypeKind.Array or ref_is_pointer(slot.kind)
-                        var part: RefTy = rv_element(@slot)
-                        rv_into(sm, stmt.assign_value, @part)
+                    # `p[i]` of a `p: *[N]T` is the array's element, which store_slot types.
+                    let to_array: bool = slot.pointee == TypeKind.Array
+                    if slot.kind == TypeKind.Array or (ref_is_pointer(slot.kind) and not to_array)
+                        part = Some(rv_element(@slot))
                 None => pass
-
+            rv_into_place(sm, stmt, part)
             rv_walk(sm, stmt.assign_value)
         StmtKind.LocalFieldIndexAssign | StmtKind.MemberIndexAssign =>
+            rv_into_place(sm, stmt, None)
             rv_walk(sm, stmt.assign_value)
         _ => pass
 

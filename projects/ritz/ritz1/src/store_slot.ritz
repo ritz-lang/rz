@@ -1,0 +1,206 @@
+# ritz1/src/store_slot.ritz - the slot a store through `*x` or into `x[i]` fills
+#
+# A named local's slot and a field's are read off their declarations.  What
+# `*x` and `x[i]` hold is typed here, on Sema: by the types the source wrote
+# where it wrote them, else from the kinds Sema gives `x`.  Each check of
+# a stored value asks for it: slot_kind.ritz (its kind), enum_as_int.ritz (an
+# enum into an integer), ref_value.ritz (a pointer's referent) and
+# literal_slot.ritz (a C string into a StrView).
+#
+# A slot is a SemaTy: a pointer's `name` is the struct it points at.  None is
+# "Sema can't name it exactly", never a default, so no check refuses on a guess.
+
+import ritzlib.option
+import ritzlib.strview
+
+import ast
+import types
+import ast_helpers
+import ast_expr_syntax   # tr_pointee_kind
+import ast_query     # primitive_type_from_name
+import sema
+import sema_type
+import array_member  # sema_expr_tref
+
+# The slot assignment `st` fills when its target is `*x` or `x[i]`, in each
+# form the parser splits an element store into.  None for a name's or a
+# field's.
+pub fn store_slot(sm: @&Sema, st: *Stmt) -> Option<SemaTy>
+    match st.kind
+        StmtKind.Assign =>
+            if st.assign_target.len > 0 or st.if_cond == null
+                return None
+            ss_place(sm, st.if_cond)
+        StmtKind.IndexAssign =>
+            let base: Expr = Expr { kind: ExprKind.Ident, ident: st.assign_target }
+            ss_element(sm, @base, st.while_cond)
+        StmtKind.LocalFieldIndexAssign =>
+            let owner: Expr = Expr { kind: ExprKind.Ident, ident: st.var_name }
+            let field: Expr = Expr { kind: ExprKind.Member, left: @owner, ident: st.assign_target }
+            ss_element(sm, @field, st.while_cond)
+        StmtKind.MemberIndexAssign =>
+            let field: Expr = Expr { kind: ExprKind.Member, left: st.if_cond, ident: st.assign_target }
+            ss_element(sm, @field, st.while_cond)
+        _ => None
+
+fn ss_place(sm: @&Sema, e: *Expr) -> Option<SemaTy>
+    if e.kind == ExprKind.Unary and e.op == OpKind.Deref
+        return ss_deref(sm, e.operand)
+    if e.kind != ExprKind.Index or e.right == null or e.right.kind == ExprKind.Range
+        return None
+    ss_element(sm, e.left, e.right)
+
+fn ss_ty(kind: TypeKind, name: StrView, pointee: TypeKind) -> SemaTy
+    SemaTy { kind: kind, name: name, pointee: pointee, fn_sig: null, shape: null }
+
+# What `*x` holds.
+fn ss_deref(sm: @&Sema, x: *Expr) -> Option<SemaTy>
+    let at: Expr = Expr { kind: ExprKind.Unary, op: OpKind.Deref, operand: x }
+    match ss_written(sm, @at)
+        Some(tr) => return ss_of_written(sm, tr)
+        None => pass
+    match ss_behind_levels(sm, x)
+        Some(t) => return Some(t)
+        None => pass
+    match ss_lent(sm, x)
+        Some(t) => return Some(t)
+        None => pass
+    var p: SemaTy
+    sema_expr_ty(sm, x, @p)
+    ss_note_pointee(sm, x, @&p)
+    if ss_name_hides_level(x, @p)
+        return None
+    ss_pointee(sm, @p)
+
+# Gives `t`, the type of `x`, its pointee when `x` is an element `a[i]` of an
+# `a: [N]*T`: T is on the array's record, not on the element's type.
+fn ss_note_pointee(sm: @&Sema, x: *Expr, t: @&SemaTy)
+    if t.kind == TypeKind.Ptr and t.pointee == TypeKind.Void and t.name.len == 0
+        t.pointee = sema_index_slot_pointee(sm, x)
+
+# What `x[i]` holds.
+fn ss_element(sm: @&Sema, x: *Expr, i: *Expr) -> Option<SemaTy>
+    let at: Expr = Expr { kind: ExprKind.Index, left: x, right: i }
+    match ss_written(sm, @at)
+        Some(tr) => return ss_of_written(sm, tr)
+        None => pass
+    match ss_behind_levels(sm, x)
+        Some(t) => return ss_through_buffer(sm, t)
+        None => pass
+    var b: SemaTy
+    sema_expr_ty(sm, x, @b)
+    if b.kind == TypeKind.Unknown
+        ss_lent_array(sm, x, @&b)
+    ss_note_pointee(sm, x, @&b)
+    if ss_name_hides_level(x, @b)
+        return None
+    var t: SemaTy
+    if b.kind == TypeKind.Array
+        sema_arr_elem(@b, @t)
+    else if not ss_is_pointer(b.kind) or b.pointee == TypeKind.Array or name_is_indexable(b.name)
+        sema_elem_ty(sm, x, @t)
+    else
+        return ss_pointee(sm, @b)
+    ss_note_pointee(sm, @at, @&t)
+    ss_exact(sm, @t)
+
+# What `p[i]` holds when `p` points at a `to`: a Vec, Span or String is
+# indexed through.
+fn ss_through_buffer(sm: @&Sema, to: SemaTy) -> Option<SemaTy>
+    if to.kind != TypeKind.Struct or not name_is_indexable(to.name)
+        return Some(to)
+    var t: SemaTy
+    sema_buffer_ty(sm, @to, @t)
+    ss_exact(sm, @t)
+
+# The type the source wrote for the place `x`.  None when Sema has none, as
+# for an element of a Vec or what a call's pointer points at, or when it is
+# still a generic's parameter.
+fn ss_written(sm: @&Sema, x: *Expr) -> Option<*TypeRef>
+    let tr: *TypeRef = sema_expr_tref(sm, x)?
+    let name: StrView = tr_name(tr)
+    if name.len > 0 and not sema_named_type(sm, name)
+        return None
+    Some(tr)
+
+fn ss_of_written(sm: @&Sema, tr: *TypeRef) -> Option<SemaTy>
+    let held: SemaTy = ss_ty(tr.kind, tr_name(tr), tr_pointee_kind(tr))
+    ss_exact(sm, @held)
+
+fn ss_is_pointer(k: TypeKind) -> bool
+    k == TypeKind.Ptr or k == TypeKind.Ref or k == TypeKind.MutRef
+
+# An unannotated `let p = @&q` of a pointer `q` is typed by the struct under q,
+# with no pointee to say that `*p` is a pointer.
+fn ss_name_hides_level(x: *Expr, t: @SemaTy) -> bool
+    x.kind == ExprKind.Ident and ss_is_pointer(t.kind) and t.pointee == TypeKind.Void
+
+# What a pointer or reference typed `p` points at.
+fn ss_pointee(sm: @&Sema, p: @SemaTy) -> Option<SemaTy>
+    if not ss_is_pointer(p.kind)
+        return None
+    var kind: TypeKind = p.pointee
+    # A `-> *T` return and an instance's `*T` keep T's name, whatever it is.
+    let named: TypeKind = primitive_type_from_name(p.name)
+    if kind == TypeKind.Void or kind == TypeKind.Struct
+        kind = if named != TypeKind.Void then named else TypeKind.Struct
+    let held: SemaTy = ss_ty(kind, p.name, TypeKind.Void)
+    ss_exact(sm, @held)
+
+# `t` when it is a scalar, a pointer, or a struct or enum Sema knows.  An
+# instance's `*T` can keep its T's name beside a scalar kind that isn't T's:
+# None, as for a kind no check of a value judges.
+fn ss_exact(sm: @&Sema, t: @SemaTy) -> Option<SemaTy>
+    let fits: bool = match t.kind
+        TypeKind.Struct => t.name.len > 0 and sema_named_type(sm, t.name)
+        TypeKind.Ptr => t.pointee != TypeKind.Void or t.name.len > 0
+        _ => primitive_name_len(t.kind) > 0 and
+                (t.name.len == 0 or primitive_type_from_name(t.name) == t.kind)
+    if fits then Some(*t) else None
+
+# One step through `x`, a pointer to a pointer or what `*` left of one: a
+# `**T` gives its `*T`, and `*pp` its T.
+fn ss_behind_levels(sm: @&Sema, x: *Expr) -> Option<SemaTy>
+    let pl: SemaPtrLevels = sx_ptr_levels_into(sm, x)?
+    if pl.inner == TypeKind.Void
+        return None
+    match pl.levels
+        1 => Some(ss_ty(pl.inner, pl.name, TypeKind.Void))
+        2 => Some(ss_ty(TypeKind.Ptr, pl.name, pl.inner))
+        _ => None
+
+# The `name:& T` param `x` names, or null.
+fn ss_lent_param(sm: @&Sema, x: *Expr) -> *Param
+    if x.kind != ExprKind.Ident
+        return null
+    let v: *SemaVar = sema_find_local(sm, x.ident)
+    if v == null or v.lent == null or v.lent.param_type != TypeKind.MutRef
+        return null
+    v.lent
+
+# Types `b` as the array an `a:& [N]T` param `x` borrows; leaves any other alone.
+fn ss_lent_array(sm: @&Sema, x: *Expr, b: @&SemaTy)
+    let p: *Param = ss_lent_param(sm, x)
+    if p != null and p.param_pointee_type == TypeKind.Array
+        sema_arr_ty(b, p.param_pointee_array_elem_type, p.param_type_name, p.param_pointee_array_shape)
+
+# `*c` of a `c:& T` is the T it borrows, a scalar or a struct.
+fn ss_lent(sm: @&Sema, x: *Expr) -> Option<SemaTy>
+    let p: *Param = ss_lent_param(sm, x)
+    if p == null
+        return None
+    if p.param_pointee_type == TypeKind.Struct
+        return Some(ss_ty(TypeKind.Struct, p.param_type_name, TypeKind.Void))
+    ss_scalar(p.param_pointee_type)
+
+# The slot the name of a `c:& T` param is, T a scalar, which Sema binds
+# untyped.  None for any other local.
+pub fn store_slot_lent_scalar(v: @SemaVar) -> Option<SemaTy>
+    if v.lent == null or v.kind != TypeKind.Unknown or v.lent.param_type != TypeKind.MutRef
+        return None
+    ss_scalar(v.lent.param_pointee_type)
+
+fn ss_scalar(k: TypeKind) -> Option<SemaTy>
+    if primitive_name_len(k) == 0
+        return None
+    Some(ss_ty(k, strview_empty(), TypeKind.Void))

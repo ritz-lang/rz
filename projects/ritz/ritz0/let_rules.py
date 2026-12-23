@@ -4,6 +4,7 @@ ritz1 spells these out in `ritz1/src/let_check.ritz`: keep them identical.
 """
 
 import ritz_ast as rast
+from monomorph_core import mangle_generic_name
 
 
 def type_spelling(ty: rast.Type) -> str:
@@ -17,6 +18,8 @@ def type_spelling(ty: rast.Type) -> str:
     if isinstance(ty, rast.ArrayType):
         size = ty.size.value if isinstance(ty.size, rast.IntLit) else ty.size
         return f"[{size}]{type_spelling(ty.inner)}"
+    if getattr(ty, "args", None):
+        return mangle_generic_name(ty.name, ty.args)
     name = getattr(ty, "name", None)
     return name if isinstance(name, str) else str(ty)
 

@@ -39,6 +39,7 @@ import ritzlib.io
 import ast
 import diag   # diag_error_at, diag_loc
 import ast_helpers
+import async_ast     # al_stores_result
 import types             # ty_from_name, TYPE_*
 import emitter_core      # pure helpers: find_field_index, ...
 import sema
@@ -949,8 +950,8 @@ fn let_check_write(sm: @&Sema, stmt: *Stmt)
 
 # The struct `e` evaluates to, by name: a `"..."` is a `StrView` (§3.5), a
 # struct local, a struct const, an enum variant, a call's or an impl
-# method's struct return, a struct literal, a field Sema types as a struct
-# or enum.  `strview_empty()` when unknown.
+# method's struct return, a struct literal, a field, element or `*p` Sema types
+# as a struct or enum.  `strview_empty()` when unknown.
 fn let_struct_name(sm: @&Sema, e: *Expr) -> StrView
     if e == null
         return strview_empty()
@@ -999,6 +1000,10 @@ fn let_struct_name(sm: @&Sema, e: *Expr) -> StrView
                         let en: StrView = enum_name_at(sm.pctx, at.enum_idx)
                         return en
                 None => pass
+        ExprKind.Unary =>
+            if e.op != OpKind.Deref
+                return strview_empty()
+            return let_typed_struct_name(sm, e)
         ExprKind.Call =>
             # a user-enum payload ctor `Holds(x)` is the enum.
             let ctor_name: StrView = user_variant_ctor_enum(sm.pctx, e)
@@ -1007,19 +1012,24 @@ fn let_struct_name(sm: @&Sema, e: *Expr) -> StrView
             let fdr: *FnDef = let_call_fn(sm, e)
             if fdr != null and fdr.return_type == TypeKind.Struct and (fdr.return_type_name.len as i32) > 0
                 return fdr.return_type_name
-        ExprKind.Member =>
-            var t: SemaTy
-            if sema_expr_ty(sm, e, @t) == TypeKind.Struct and t.name.len > 0
-                return t.name
+        ExprKind.Member | ExprKind.Index =>
+            return let_typed_struct_name(sm, e)
         _ => pass
     if e.kind == ExprKind.StructLit
         if e.ident.ptr != null and (e.ident.len as i32) > 0
             return e.ident
     strview_empty()
 
+# The struct or enum Sema types `e` as; empty for anything else.
+fn let_typed_struct_name(sm: @&Sema, e: *Expr) -> StrView
+    var t: SemaTy
+    if sema_expr_ty(sm, e, @t) != TypeKind.Struct
+        return strview_empty()
+    t.name
+
 # The name of `init`'s type when it is a known struct or enum of another type
 # than the known struct or enum `want`; None otherwise.
-fn another_struct_source(sm: @&Sema, init: *Expr, want: StrView) -> Option<StrView>
+pub fn another_struct_source(sm: @&Sema, init: *Expr, want: StrView) -> Option<StrView>
     if init == null or init.kind == ExprKind.Cast
         return None
     if want.ptr == null or want.len <= 0
@@ -1048,9 +1058,13 @@ fn another_struct_source(sm: @&Sema, init: *Expr, want: StrView) -> Option<StrVi
         return None
     if not sema_named_type(sm, src) or not sema_named_type(sm, want)
         return None
-    if sema_find_struct(sm, src) == null and let_bare_variant(sm, init)
+    if sema_find_struct(sm, src) == null and let_bare_variant(sm, init) and let_is_enum(sm, want)
         return None
     Some(src)
+
+# `Option$i32` is the enum Option's.
+fn let_is_enum(sm: @&Sema, name: StrView) -> bool
+    is_tagged_enum_type(name) or enum_find(sm.pctx, name.take(name.find_byte('$'))).is_some()
 
 # `None`, `Some(x)`, a user's `Holds(x)`: a bare variant is built as its slot's
 # enum when that enum has a variant of its name, so the enum it names on its
@@ -1160,15 +1174,21 @@ pub fn return_check_another_struct(sm: @&Sema, e: *Expr, line: i32, col: i32) ->
 # into the `%D`.  ritz0 reads it back from llvmlite's store complaint
 # (_store_mismatch_message) and gives the same message.
 fn let_check_another_struct_store(sm: @&Sema, stmt: *Stmt)
+    var name: StrView = stmt.assign_target
+    var head: StrView = "field `"
     var want: StrView = strview_empty()
     match stmt.kind
         StmtKind.Assign =>
-            if stmt.assign_target.len <= 0
-                return
-            let loc: *SemaVar = sema_find_local(sm, stmt.assign_target)
-            if loc == null or loc.let_kind != TypeKind.Struct
-                return
-            want = loc.let_name
+            if name.len > 0
+                let loc: *SemaVar = sema_find_local(sm, name)
+                # A `c:& C` param takes a C.
+                if loc == null or (loc.let_kind != TypeKind.Struct and loc.let_lent == 0)
+                    return
+                want = loc.let_name
+                head = "`"
+            else if stmt.if_cond != null and stmt.if_cond.kind == ExprKind.Member
+                name = stmt.if_cond.ident
+                want = let_struct_field(sbk_member_field(sm, stmt.if_cond))
         StmtKind.LocalFieldAssign =>
             let base: *SemaVar = sema_find_local(sm, stmt.var_name)
             if base == null
@@ -1176,23 +1196,28 @@ fn let_check_another_struct_store(sm: @&Sema, stmt: *Stmt)
             let st: *StructDef = sema_find_struct(sm, base.let_name)
             if st == null
                 return
-            let idx: i32 = match find_field_index(st, stmt.assign_target)
-                Some(v) => v
+            match find_field_index(st, name)
+                Some(idx) => want = let_struct_field(get_field_type(st, idx))
                 None => return
-            let f: *StructField = get_field_type(st, idx)
-            if f.field_type != TypeKind.Struct
+        StmtKind.MemberAssign =>
+            if al_stores_result(stmt)
                 return
-            want = f.field_type_name
+            let place: Expr = Expr { kind: ExprKind.Member, left: stmt.if_cond, ident: name }
+            want = let_struct_field(sbk_member_field(sm, @place))
         _ =>
             return
-    var src: StrView = strview_empty()
+    if want.len == 0
+        return
     match another_struct_source(sm, stmt.assign_value, want)
-        Some(found) => src = found
-        None => return
-    var head: StrView = "`"
-    if stmt.kind != StmtKind.Assign
-        head = "field `"
-    let_error_another(sm, stmt.span.line, stmt.span.col, head, stmt.assign_target, want, "` but the value assigned is a `", src)
+        Some(src) =>
+            let_error_another(sm, stmt.span.line, stmt.span.col, head, name, want, "` but the value assigned is a `", src)
+        None => pass
+
+# The struct field `f` is declared, or "" for one of any other type.
+fn let_struct_field(f: *StructField) -> StrView
+    if f == null or f.field_type != TypeKind.Struct
+        return strview_empty()
+    f.field_type_name
 
 # argument `a` for by-value param `p`, a struct of another type.
 # It reached clang as a `%C` passed to the `%D`.  let_another_struct_call /

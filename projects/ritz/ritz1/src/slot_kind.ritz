@@ -9,6 +9,7 @@
 #     let x: u32 = d        cannot initialize u32 with f64
 #     n = null              cannot assign null to i32
 #     p = v                 cannot assign to `p`: cannot store Other to *u8: mismatching types
+#     *p = v                cannot store Other to i64: mismatching types
 #     S { v: T { id: 1 } }  field `v` of `S` is `u8`, not `T`
 #     return fl()           return type f64 doesn't match expected u32
 #     T { id: 1 }           the fn returns `i32`, but this is struct `T`: ...
@@ -29,12 +30,15 @@ import ritzlib.option
 import ast
 import types
 import ast_helpers
+import async_ast     # al_stores_result
 import ast_query     # eprint_bytes
 import sema
 import sema_type
 import bool_check    # bool_sema_report_pos, sbk_member_field
 import call_check    # slot_kind_fit, SlotFit, sk_eprint_slot / _value / _kind
+import let_check     # another_struct_source
 import literal_slot  # literal_ret_pointee
+import store_slot    # what `*p` and `x[i]` hold
 
 fn sk_report(sm: @&Sema, line: i32, col: i32) -> bool
     bool_sema_report_pos(sm, line, col)
@@ -165,9 +169,27 @@ fn sk_eprint_mismatch(want: @ArrayDims)
 
 # --- Assignment -----------------------------------------------------------------
 
-# `st` stores its value into `what` `name` (a local, or `field ` one), of
-# kind `t` named `tname`, at `pointee`.
-fn sk_store(sm: @&Sema, st: *Stmt, what: StrView, name_sv: StrView, t: TypeKind, tname: StrView, pointee: TypeKind)
+# What an assignment stores into, as its refusal names it.
+enum StoreTarget
+    Local(StrView)
+    Field(StrView)
+    Place    # `*p` or `x[i]`, which ritz0 doesn't name
+
+fn sk_eprint_target(into: StoreTarget)
+    match into
+        Local(name) =>
+            eprints("cannot assign to `")
+            eprint_bytes(name)
+            eprints("`: ")
+        Field(name) =>
+            eprints("cannot assign to field `")
+            eprint_bytes(name)
+            eprints("`: ")
+        Place => pass
+
+# `st` stores its value into `into`, a slot of kind `t` named `tname`, at
+# `pointee`.  A struct of another struct is let_check's for a name and a field.
+fn sk_store(sm: @&Sema, st: *Stmt, into: StoreTarget, t: TypeKind, tname: StrView, pointee: TypeKind)
     let f: SlotFit = slot_kind_fit(sm, st.assign_value, t, tname, pointee, 0)
     let k: SlotMisfit = f.misfit
     if k == SlotMisfit.Fits or not sk_report(sm, st.span.line, st.span.col)
@@ -176,41 +198,65 @@ fn sk_store(sm: @&Sema, st: *Stmt, what: StrView, name_sv: StrView, t: TypeKind,
         eprints("cannot assign ")
         sk_eprint_value(@f)
         eprints(" to ")
-        sk_eprint_slot(t, tname, @f)
+        sk_eprint_stored_slot(t, tname, @f)
         eprint_char('\n')
         return
-    eprints("cannot assign to ")
-    eprints(what)
-    eprint_char('`')
-    eprint_bytes(name_sv)
-    eprints("`: cannot store ")
+    sk_eprint_target(into)
+    eprints("cannot store ")
     sk_eprint_value(@f)
     eprints(" to ")
-    sk_eprint_slot(t, tname, @f)
+    sk_eprint_stored_slot(t, tname, @f)
     eprints(": mismatching types\n")
+
+# A store names a struct slot by its linked name, `Span$u8`, as ritz0 does.
+fn sk_eprint_stored_slot(t: TypeKind, tname: StrView, f: *SlotFit)
+    match f.slot_class
+        Struct => eprint_bytes(tname)
+        Unknown | Int | Float | Bool | Ptr => sk_eprint_slot(t, tname, f)
 
 fn sk_store_field(sm: @&Sema, st: *Stmt, fd: *StructField)
     if fd == null or fd.field_type == TypeKind.Array
         return
-    sk_store(sm, st, "field ", fd.name, fd.field_type, fd.field_type_name, fd.ptr_pointee)
+    sk_store(sm, st, StoreTarget.Field(fd.name), fd.field_type, fd.field_type_name, fd.ptr_pointee)
 
-# `x = v`, `x.f = v` and `a.b.f = v`.  An element or `*p` store is
-# sema_index_store's and literal_slot's.
+# `*p = v` and `x[i] = v`.
+fn sk_store_place(sm: @&Sema, st: *Stmt)
+    let slot: SemaTy = match store_slot(sm, st)
+        Some(t) => t
+        None => return
+    if slot.kind == TypeKind.Struct
+        match another_struct_source(sm, st.assign_value, slot.name)
+            Some(src) =>
+                if sk_report(sm, st.span.line, st.span.col)
+                    eprints("cannot store ")
+                    eprint_bytes(src)
+                    eprints(" to ")
+                    eprint_bytes(slot.name)
+                    eprints(": mismatching types\n")
+                return
+            None => pass
+    sk_store(sm, st, StoreTarget.Place, slot.kind, slot.name, slot.pointee)
+
+# `x = v`, a field store and a store through a pointer or into an element, in
+# each form the parser splits one into.
 pub fn slot_kind_assign(sm: @&Sema, st: *Stmt)
     match st.kind
         StmtKind.Assign =>
-            if st.assign_target.len == 0
-                let target: *Expr = st.if_cond as *Expr
-                if target != null and target.kind == ExprKind.Member
-                    sk_store_field(sm, st, sbk_member_field(sm, target))
+            if st.assign_target.len > 0
+                sk_store_local(sm, st)
                 return
-            let v: *SemaVar = sema_find_local(sm, st.assign_target)
-            if v == null
+            let target: *Expr = st.if_cond as *Expr
+            if target != null and target.kind == ExprKind.Member
+                sk_store_field(sm, st, sbk_member_field(sm, target))
+            else
+                sk_store_place(sm, st)
+        StmtKind.IndexAssign | StmtKind.LocalFieldIndexAssign | StmtKind.MemberIndexAssign =>
+            sk_store_place(sm, st)
+        StmtKind.MemberAssign =>
+            if al_stores_result(st)
                 return
-            var t: TypeKind = v.kind
-            if v.narrow != TypeKind.Void
-                t = v.narrow
-            sk_store(sm, st, "", st.assign_target, t, v.type_name, v.pointee)
+            let target: Expr = Expr { kind: ExprKind.Member, left: st.if_cond, ident: st.assign_target }
+            sk_store_field(sm, st, sbk_member_field(sm, @target))
         StmtKind.LocalFieldAssign =>
             let base: *SemaVar = sema_find_local(sm, st.var_name)
             if base == null
@@ -223,6 +269,19 @@ pub fn slot_kind_assign(sm: @&Sema, st: *Stmt)
                     sk_store_field(sm, st, get_field_type(sd, idx))
                 None => pass
         _ => pass
+
+fn sk_store_local(sm: @&Sema, st: *Stmt)
+    let v: *SemaVar = sema_find_local(sm, st.assign_target)
+    if v == null
+        return
+    let into: StoreTarget = StoreTarget.Local(st.assign_target)
+    match store_slot_lent_scalar(v)
+        Some(slot) =>
+            sk_store(sm, st, into, slot.kind, slot.name, slot.pointee)
+            return
+        None => pass
+    let t: TypeKind = if v.narrow != TypeKind.Void then v.narrow else v.kind
+    sk_store(sm, st, into, t, v.type_name, v.pointee)
 
 # --- A struct literal's fields --------------------------------------------------
 

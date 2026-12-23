@@ -412,12 +412,18 @@ empty. A note that belongs to a move goes on that check's own entry.
   its substituted pointee kind (monomorph's `subst_pointee_field`), so the
   rule sees `w.ptr` as the `*Point` it is. A whole `[N]T` slot (a local, a
   global, `*p`) given an array of another N, or no array, is refused at its
-  statement in ritz0's words.
+  statement in ritz0's words. A store through `*p` or `x[i]` is judged on the
+  slot `store_slot` types.
 
 - `slot_narrowing` — the same rule at an assignment, a call argument, a
   `return`, a fn's tail value (§7.5, #4081) and a struct literal field
   (#4218), on Sema, at the slots literal_slot visits; a tail is judged where
   the walk reaches it, with its block's `let`s and its arm's bindings in scope.
+
+- `store_slot` — what `*p` and `x[i]` hold when they are stored into, on Sema,
+  in each form the parser splits an element store into. `slot_kind`,
+  `enum_as_int`, `ref_value` and `literal_slot` judge the stored value by it.
+  A slot Sema can't name exactly is None, and no check refuses on it.
 
 - `struct_cast` — `as` between two different struct types, by value or
   through a reference, is a located refusal at the `as` (§7.5, LARB R72,

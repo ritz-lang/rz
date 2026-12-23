@@ -150,6 +150,7 @@ SOURCES = \
 	call_check \
 	literal_slot \
 	slot_kind \
+	store_slot \
 	float_slot \
 	fn_slot \
 	slot_narrowing \

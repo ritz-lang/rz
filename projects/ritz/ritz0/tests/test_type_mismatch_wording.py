@@ -17,7 +17,7 @@ reports it at, and the message is the whole of the diagnostic's text.
 
 import pytest
 
-from test_ref_into_value import COMPILERS, _assert_refused
+from test_ref_into_value import COMPILERS, _assert_refused, _run
 
 P = """\
 struct P
@@ -203,12 +203,220 @@ ROWS = {
 }
 
 
+STORES = """\
+import ritzlib.gvec
+import ritzlib.option
+
+struct P
+    a: i64
+    b: i64
+
+impl P
+    pub fn me(self: @P) -> P
+        P { a: self.a, b: 2 }
+
+struct Q
+    n: i64
+
+enum E
+    A
+    B
+
+enum S
+    One(i64)
+    Two
+
+struct H
+    p: *i64
+    s: P
+    n: i64
+    a: [2]i64
+
+struct Refs
+    n: @&i64
+    s: @&P
+    p: @&*P
+    a: @&[2]i64
+    q: *[2]P
+
+struct Pair<T>
+    x: T
+    y: T
+
+fn mk() -> P
+    P { a: 1, b: 2 }
+
+fn mq() -> Q
+    Q { n: 1 }
+
+"""
+
+
+def _store(sig, *body):
+    return (STORES + f"fn g({sig})\n" + "".join(f"    {line}\n" for line in body)
+            + "\nfn main() -> i32\n    0\n")
+
+
+P_TO_I64 = "cannot store P to i64: mismatching types"
+Q_TO_P = "cannot store Q to P: mismatching types"
+C_INTO_VIEW = 'a `c"..."` literal is a `*u8`, not a `StrView`: write a plain `"..."` literal'
+OTHER_REFERENT = "a reference to one type doesn't fit a reference to another: cast it with `as`"
+
+# A store through a pointer or into an element: the slot is what `*p` or
+# `p[i]` holds, in every form the target is written.
+ROWS.update({
+    "store_through_a_pointer": (_store("p: *i64", "^*p = mk()"), P_TO_I64),
+    "store_through_a_reference": (_store("p: @&i64", "^*p = mk()"), P_TO_I64),
+    "store_through_an_offset": (_store("p: *i64", "^*(p + 1) = mk()"), P_TO_I64),
+    "store_through_two_levels": (_store("p: **i64", "^**p = mk()"), P_TO_I64),
+    "store_through_a_field": (_store("h: @H", "^*h.p = mk()"), P_TO_I64),
+    "store_through_a_reference_field": (_store("r: @&Refs", "^*r.n = mk()"), P_TO_I64),
+    "store_another_struct_through_a_reference_field": (
+        _store("r: @&Refs", "^*r.s = mq()"), Q_TO_P),
+    "store_another_referent_through_a_reference_field": (
+        _store("r: @&Refs, q: *Q", "*r.p = ^q"), OTHER_REFERENT),
+    "store_into_a_reference_fields_element": (_store("r: @&Refs", "^r.a[0] = mk()"), P_TO_I64),
+    "store_an_int_into_an_array_pointer_fields_element": (
+        _store("r: @&Refs", "^r.q[1] = 5"), "cannot store i64 to P: mismatching types"),
+    "store_method_result": (_store("p: *i64, v: @P", "^*p = v.me()"), P_TO_I64),
+    "store_deref_of_a_struct": (_store("p: *i64, v: @P", "^*p = *v"), P_TO_I64),
+    "store_struct_param": (_store("p: *i64, v: P", "^*p = v"), P_TO_I64),
+    "store_view_param": (
+        _store("p: *i64, v: StrView", "^*p = v"),
+        "cannot store StrView to i64: mismatching types"),
+    "store_into_a_pointer_element": (_store("p: *i64", "^p[0] = mk()"), P_TO_I64),
+    "store_into_an_array_element": (
+        _store("k: i64", "var v: [2]i64 = [1, 2]", "^v[0] = mk()"), P_TO_I64),
+    "store_into_a_vec_element": (
+        _store("k: i64", "var v = vec_new<i64>()", "^v[0] = mk()"), P_TO_I64),
+    "store_through_an_inferred_reference": (
+        _store("p: *P", "var q: *P = p", "let r = @&q", "^**r = mq()"), Q_TO_P),
+    "store_into_a_field_element": (_store("h: @&H", "^h.a[0] = mk()"), P_TO_I64),
+    "store_into_a_deref_field_element": (_store("h: *H", "^(*h).a[0] = mk()"), P_TO_I64),
+    "store_into_a_lent_array_element": (_store("a:& [2]i64", "^a[0] = mk()"), P_TO_I64),
+    "store_into_an_array_pointer_element": (_store("a: *[2]i64", "^a[0] = mk()"), P_TO_I64),
+    "store_into_a_lent_int": (
+        _store("p:& i64", "^p = mk()"), "cannot assign to `p`: " + P_TO_I64),
+    "store_into_a_lent_struct": (
+        _store("c:& P", "^c = mq()"),
+        "`c` is declared `P` but the value assigned is a `Q`"),
+    "store_another_struct": (_store("p: *P", "^*p = mq()"), Q_TO_P),
+    "store_another_struct_literal": (_store("p: *P", "^*p = Q { n: 1 }"), Q_TO_P),
+    "store_another_struct_into_an_element": (_store("p: *P", "^p[1] = mq()"), Q_TO_P),
+    "store_another_struct_deref": (_store("p: *P, q: *Q", "^*p = *q"), Q_TO_P),
+    "store_another_struct_into_self": (
+        STORES + "impl H\n    pub fn set(self: @&H)\n        ^*self = mq()\n\nfn main() -> i32\n    0\n",
+        "cannot store Q to H: mismatching types"),
+    "store_a_bare_variant_into_a_struct": (
+        _store("p: *P", "^*p = Two"), "cannot store S to P: mismatching types"),
+    "store_an_int_into_a_struct": (
+        _store("p: *P", "^*p = 5"), "cannot store i64 to P: mismatching types"),
+    "store_an_int_into_an_enum": (
+        _store("p: *S", "^*p = 5"), "cannot store i64 to S: mismatching types"),
+    "store_an_int_into_a_span": (
+        _store("p: *Span<u8>", "^*p = 5"),
+        "cannot store i64 to Span$u8: mismatching types"),
+    "store_a_struct_into_a_byte": (
+        _store("p: *u8", "^*p = mk()"), "cannot store P to u8: mismatching types"),
+    "store_null_into_a_struct": (
+        _store("p: *P", "^*p = null"), "cannot store null to P: mismatching types"),
+    "store_a_c_literal_into_a_view": (_store("p: *StrView", '*p = ^c"a"'), C_INTO_VIEW),
+    "store_a_c_literal_into_a_view_element": (
+        _store("p: *StrView", 'p[0] = ^c"a"'), C_INTO_VIEW),
+    "store_a_c_literal_into_a_view_local": (
+        _store("k: i64", 'var s: StrView = "a"', 's = ^c"b"'), C_INTO_VIEW),
+    "store_a_float_into_an_int": (
+        _store("p: *i64, f: f64", "^*p = f"), "cannot assign f64 to i64"),
+    "store_a_float_into_an_element": (
+        _store("p: *i64, f: f64", "^p[0] = f"), "cannot assign f64 to i64"),
+    "store_an_enum_into_an_int": (
+        _store("p: *i64", "^*p = E.A"), "expected i64, found enum 'E'; convert with `as`"),
+    "store_an_enum_into_an_element": (
+        _store("p: *i64", "^p[0] = E.A"), "expected i64, found enum 'E'; convert with `as`"),
+    "store_another_referent": (_store("p: **P, q: *Q", "*p = ^q"), OTHER_REFERENT),
+    "store_another_referent_into_an_element": (
+        _store("p: **P, q: *Q", "p[0] = ^q"), OTHER_REFERENT),
+    "store_another_referent_into_an_array_pointer": (
+        _store("p: *[2]*P, q: *Q", "p[0] = ^q"), OTHER_REFERENT),
+    "store_another_struct_into_a_deref_field": (
+        _store("h: *H", "^(*h).s = mq()"),
+        "field `s` is declared `P` but the value assigned is a `Q`"),
+    "store_another_struct_into_an_element_field": (
+        _store("h: *H", "^h[0].s = mq()"),
+        "field `s` is declared `P` but the value assigned is a `Q`"),
+    "store_a_struct_into_a_deref_int_field": (
+        _store("h: *H", "^(*h).n = mk()"),
+        "cannot assign to field `n`: " + P_TO_I64),
+})
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("name", list(ROWS))
 def test_mismatch_names_ritz_types(compiler, name, tmp_path):
     marked, message = ROWS[name]
     _assert_refused(compiler, tmp_path, name, marked, message)
+
+
+# The same stores with a value of the slot's type, and the two pointer stores
+# no compiler judges.
+ACCEPTED_STORES = {
+    "scalar": ("p: *i64, h: @H, v: @P", "*p = 5", "p[0] = v.a", "*(p + 1) = h.n", "*h.p = 6"),
+    "narrow": ("p: *u8, f: *f32, b: *bool", "*p = 5", "p[1] = 'x'", "*f = 1.5", "*b = true"),
+    "struct": ("p: *P, v: @P, w: P", "*p = mk()", "p[0] = v.me()", "*p = *v", "*p = w",
+               "*p = P { a: 1, b: 2 }"),
+    "levels": ("p: **P, q: *P, r: **i64", "*p = q", "p[1] = q", "**p = mk()", "**r = 5",
+               "*p = null"),
+    "array_pointers": ("a: *[2]*P, b: @&[2]i64, q: *P", "a[0] = q", "b[1] = 5", "(*b)[0] = 6"),
+    "elements": ("h: @&H, a:& [2]i64, c:& P, n:& i64, v: @&Vec<i64>",
+                 "v[0] = 5", "h.a[1] = 5", "a[0] = 5", "c = mk()", "n = 5"),
+    "fields": ("h: *H", "(*h).s = mk()", "h[0].s = mk()", "(*h).n = 5", "(*h).a[0] = 5"),
+    "reference_fields": ("r: @&Refs, q: *P", "*r.n = 5", "*r.s = mk()", "*r.p = q", "r.a[0] = 5",
+                         "r.q[1] = mk()"),
+    "levels_out": ("v: **Vec<P>, p: *P, e: *P", "var q = p", "let r = @&q", "*r = e",
+                   "(*v)[0] = mk()"),
+    "enums": ("p: *E, s: *S, t: *S", "*p = E.B", "*s = Two", "*s = One(3)", "s[1] = *t"),
+    "views": ("p: *StrView, s: StrView, q: *Span<u8>, t: Span<u8>", '*p = "a"', "*p = s",
+              '*q = "a"', "*q = t"),
+    "instances": ("p: *Pair<i64>, q: *Pair<i64>, r: *Pair<P>", "*p = *q",
+                  "*p = Pair<i64> { x: 1, y: 2 }", "(*p).x = 5", "(*r).y = mk()"),
+    "enum_as_int": ("p: *i64", "*p = E.A as i64"),
+    "unjudged_pointers": ("p: *i64, q: *u8, r: **u8, n: i64", "*p = q", "*r = n"),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("name", list(ACCEPTED_STORES))
+def test_store_of_the_slots_type_is_accepted(compiler, name, tmp_path):
+    assert _run(compiler, tmp_path, name, _store(*ACCEPTED_STORES[name])) == 0
+
+
+# A generic's slot is what its argument makes it.
+GENERIC_STORES = STORES + """\
+fn put<T>(p: *T, v: T)
+    *p = v
+
+fn put_at<T>(p: *T, i: i64, v: T)
+    p[i] = v
+
+fn main() -> i32
+    var n: i64 = 0
+    var s: P = mk()
+    var e: E = E.A
+    put<i64>(@&n, 5)
+    put<P>(@&s, mk())
+    put<E>(@&e, E.B)
+    put_at<i64>(@&n, 0, 6)
+    put_at<P>(@&s, 0, mk())
+    return (n + s.a) as i32
+"""
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_store_in_a_generic_is_accepted(compiler, tmp_path):
+    assert _run(compiler, tmp_path, "generic", GENERIC_STORES) == 7
 
 
 # ritz0's own refusals, which ritz1 words its own way, still name Ritz types.
@@ -221,9 +429,6 @@ RITZ0_ROWS = {
     "for_over_a_pointer_to_an_array_pointer": (
         "fn g(p: **[3]i32) -> i32\n    for v in ^p\n        pass\n    0\n\nfn main() -> i32\n    0\n",
         FOR_NOT_ITERABLE.format(ty="**[3]i32")),
-    "store_through_a_pointer": (
-        P + "fn g(p: *i64)\n    ^*p = mk()\n\nfn main() -> i32\n    0\n",
-        "cannot store P to i64: mismatching types"),
 }
 
 
