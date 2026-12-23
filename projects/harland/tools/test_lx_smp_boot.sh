@@ -8,7 +8,9 @@
 # undisturbed run measures 250-300; the limit is 500 because each vCPU is
 # a QEMU thread, and on a loaded or hybrid host one of them can run ~1.7x
 # slower than the rest for a whole boot. vCPUs that took turns measure
-# 1000 or more.
+# 1000 or more. Last, l4test's stall: with a thread stuck writing a full
+# host pipe and one stuck polling an empty one, a third's host calls must
+# go on: no host wait may hold the others' calls. The time each takes is printed.
 #
 # smpinit is init: it runs `smptest work` under `lx --cpus 1`, then all of
 # smptest under `lx --cpus 4`. Under TCG the BSP runs no vCPU runner and
@@ -66,7 +68,8 @@ LX_ELF="$ROOT_DIR/projects/lx/build/debug/lx.elf"
 LXK_ELF="$ROOT_DIR/projects/lx/build/debug/lxk.elf"
 SMP_ELF="$ROOT_DIR/projects/lx/build/debug/smpinit.elf"
 TEST_ELF="$ROOT_DIR/projects/lx/guest/smptest"
-for f in "$KERNEL_ELF" "$LOADER_EFI" "$LX_ELF" "$LXK_ELF" "$SMP_ELF" "$TEST_ELF"; do
+STALL_ELF="$ROOT_DIR/projects/lx/guest/l4test"
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$LX_ELF" "$LXK_ELF" "$SMP_ELF" "$TEST_ELF" "$STALL_ELF"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -93,6 +96,7 @@ ESP="$WORK/esp"
 mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$BINDIR" --init smpinit \
     --file "$TEST_ELF:/bin/smptest" \
+    --file "$STALL_ELF:/bin/l4test" \
     --file "$LXK_ELF:/bin/lxk.elf" \
     --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
@@ -184,11 +188,20 @@ else:
 if log.count(b"smp: done") != 2 or log.count(b"smpinit: lx exited 0") != 2:
     print("FAIL: smptest did not finish, or an lx run did not exit 0")
     fail = True
+call = re.search(rb"l4: host call us ([0-9]+)", log)
+if b"smpinit: stall ok" not in log:
+    print("FAIL: a thread stuck on a host pipe stopped the others:",
+          b" ".join(re.findall(rb"smpinit: FAIL [^\n]*", log)).decode(errors="replace"))
+    fail = True
+if call is None:
+    print("FAIL: no host call time beside the stuck threads")
+    fail = True
 if fail:
     sys.exit(1)
 print("PASS: workers on vCPUs", b" ".join(cpus).decode() + ", futex ping-pong, shootdown,",
       "four vCPUs took", scale, "per mille of one vCPU's time (", works[4] // 1000, "ms against",
-      works[1] // 1000, "ms)")
+      works[1] // 1000, "ms), a host call beside stuck threads",
+      int(call.group(1)), "us")
 PY
 status=$?
 if [ "$status" -ne 0 ]; then

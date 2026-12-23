@@ -4,6 +4,7 @@
 #include <sched.h>
 #include <errno.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -11,10 +12,13 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <time.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <ucontext.h>
+#include <poll.h>
 
 #define FUTEX_WAIT 0
 #define FUTEX_WAKE 1
@@ -286,6 +290,88 @@ static int busy_sibling(void) {
     return 0;
 }
 
+/* --- stall: `l4test stall`, with stdout a pipe nobody drains yet, stdin a
+ * pipe with nothing in it, and stderr the terminal. A handler first cuts one
+ * write to the full pipe short. Then one thread is stuck in a write, one in
+ * a poll, and main still sleeps and makes host calls. The
+ * driver feeds stdin only after `l4: ran on` and drains stdout only after
+ * `l4: fed ok`, so nothing but its own input can end the poll. */
+enum { STALL_BYTES = 256 * 1024, HOST_CALLS = 200 };
+static char flood[STALL_BYTES];
+static ssize_t flooded;
+
+static void on_alarm(int sig) { (void)sig; }
+
+/* A handler that runs while a write waits with some of its bytes written
+ * ends the write there, SA_RESTART or not: how many those were. */
+static ssize_t interrupted_write(void) {
+    struct sigaction act = { .sa_handler = on_alarm, .sa_flags = SA_RESTART };
+    struct itimerval soon = { .it_value = { .tv_usec = 200000 } };
+    if (sigaction(SIGALRM, &act, 0) || setitimer(ITIMER_REAL, &soon, 0)) return -1;
+    return write(1, flood, sizeof flood);
+}
+
+/* Writes what the interrupted write left, each time as two segments: one
+ * that waits must not make the call repeat the one before it. */
+static void *stuck_writer(void *arg) {
+    size_t sent = (size_t)arg;
+    while (sent < sizeof flood) {
+        size_t left = sizeof flood - sent, head = left < 1000 ? left : 1000;
+        struct iovec parts[2] = {
+            { .iov_base = flood + sent, .iov_len = head },
+            { .iov_base = flood + sent + head, .iov_len = left - head },
+        };
+        ssize_t n = writev(1, parts, 2);
+        if (n <= 0) return 0;
+        sent += n;
+        __atomic_store_n(&flooded, sent, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+
+static void *stuck_poller(void *arg) {
+    char got[4] = {0};
+    /* The write end never has input, and must not cost the other its wait. */
+    struct pollfd in[2] = { { .fd = 1, .events = POLLIN }, { .fd = 0, .events = POLLIN } };
+    if (poll(in, 2, -1) != 1 || in[0].revents || !(in[1].revents & POLLIN)) return 0;
+    if (read(0, got, sizeof got) != sizeof got || memcmp(got, "abcd", 4)) return 0;
+    return arg;
+}
+
+static long elapsed_us(const struct timespec *from) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - from->tv_sec) * 1000000L + (now.tv_nsec - from->tv_nsec) / 1000;
+}
+
+static int stall(void) {
+    pthread_t writer, poller;
+    void *polled;
+    struct timespec nap = { .tv_nsec = 200000000 }, from;
+    struct stat root;
+    char noise[8];
+    memset(flood, 'x', sizeof flood);
+    if (read(1, noise, sizeof noise) != -1 || errno != EBADF) return 77;
+    ssize_t sent = interrupted_write();
+    if (sent <= 0 || sent >= STALL_BYTES) return 76;
+    start(&writer, stuck_writer, (void *)sent);
+    start(&poller, stuck_poller, flood);
+    if (nanosleep(&nap, 0)) return 71;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    for (int i = 0; i < HOST_CALLS; i++) {
+        if (stat("/", &root)) return 72;
+    }
+    long spent = elapsed_us(&from);
+    if (__atomic_load_n(&flooded, __ATOMIC_ACQUIRE)) return 73;
+    dprintf(2, "l4: host call us %ld\n", spent / HOST_CALLS);
+    dprintf(2, "l4: ran on\n");
+    if (pthread_join(poller, &polled) || !polled) return 74;
+    dprintf(2, "l4: fed ok\n");
+    if (pthread_join(writer, 0) || flooded != STALL_BYTES) return 75;
+    dprintf(2, "l4: unstuck ok\n");
+    return 0;
+}
+
 static int queued_signals(void) {
     int sig = SIGRTMIN;
     sigset_t mask, saved, pending;
@@ -318,6 +404,7 @@ static int queued_signals(void) {
 
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "busy")) return busy_sibling();
+    if (argc > 1 && !strcmp(argv[1], "stall")) return stall();
     int ends[2];
     char payload[4096] = { [4095] = 42 };
     if (pipe(ends) || write(ends[1], payload, sizeof payload) != sizeof payload) return 51;

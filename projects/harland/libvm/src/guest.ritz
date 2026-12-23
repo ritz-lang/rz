@@ -2,30 +2,31 @@
 # guest leaves an exit word.
 
 import ritzlib.errno { Errno }
+import ritzlib.ipc { WokenBy }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import ritzlib.vm {
-    vcpu_create, vcpu_exits, vcpu_run_shared, vcpu_set_rip, vcpu_start, vcpu_wait, vm_create,
-    vm_destroy,
+    vcpu_create, vcpu_exits, vcpu_inject, vcpu_look, vcpu_run_shared, vcpu_set_rip, vcpu_start,
+    vcpu_wait, vm_create, vm_destroy,
 }
 
 import libvm.boot { place_stub }
 import libvm.error { HOST_RUN, VmError, vcpu_refused, vm_refused }
 import libvm.machine {
-    CONCURRENT_GPA, CPU_GPA, CPU_TAKEN, EXIT_GPA, EXIT_MAGIC, PARK_GPA, PARK_SLICE, PC_PARK,
-    PERCPU_BYTES, PERCPU_GPA, RESUME_GPA, STUB_GPA, VCPU_COUNT_GPA, VCPU_MAX, VCPU_STUB_GPA,
-    WINDOW_GPA,
+    CONCURRENT_GPA, CPU_GPA, CPU_TAKEN, EXIT_GPA, EXIT_MAGIC, IPI_VECTOR, PARK_GPA, PARK_READY,
+    PC_IDLE, PC_PARK, PERCPU_BYTES, PERCPU_GPA, RESUME_GPA, STUB_GPA, VCPU_COUNT_GPA, VCPU_MAX,
+    VCPU_STUB_GPA, WINDOW_GPA,
 }
-import libvm.serve { ExitHandler, InputWait, RingPass, service_ring, wait_after }
+import libvm.serve { ExitHandler, RingHost, RingPass, look_at_ring, wait_for_ring }
 import libvm.window { GuestMemory, Window }
 
 # Parks in a row with nothing served and no slice run out before the guest
 # counts as stopped.
 const SPIN_CAP: i64 = 10000
-const PARK_BYTES: i64 = 4              # PC_PARK is a u32
+const PC_WORD_BYTES: i64 = 4           # PC_PARK and PC_IDLE are u32s
 
 # How long a sibling may take to read its number at CPU_GPA, in polls a
 # millisecond apart.
@@ -212,18 +213,21 @@ impl Guest
             return Err(VmError.Guest("the other vCPU halted"))
         Ok(())
 
-    # vCPU `k` halted: why it parked (PARK_IDLE or PARK_SLICE), its park word
+    # vCPU `k` halted: why it parked (PARK_IDLE or PARK_READY), its park word
     # then cleared; 0 for a halt that was no park, the guest's end without an
     # exit word.
     fn take_park(self: @Guest, k: i64) -> u64
-        let page: u64 = PERCPU_GPA + (k as u64) * PERCPU_BYTES
-        let word: Span<u8> = self.memory.window.fixed(page + PC_PARK, PARK_BYTES)
-        var why: u64 = 0
-        for i in 0..PARK_BYTES
-            why = why | ((word[i] as u64) << ((i as u64) * 8))
-            word[i] = 0
+        let why: u64 = take_word(@self.memory.window, k, PC_PARK)
         self.memory.window.set_word(PARK_GPA, 0)
         why
+
+    # The host completed ring slots while vCPUs run: wake one that sleeps in
+    # VmIdle to take them. When none sleeps, the vCPU of a task that waits
+    # runs another, whose slice ends in the kernel, which takes them.
+    fn wake_idle(self: @Guest) -> Result<(), VmError>
+        match take_idle(@self.memory.window, self.count)
+            Some(k) => host(vcpu_inject(self.vcpus[k], IPI_VECTOR), "inject")
+            None => Ok(())
 
     # Start every vCPU but 0 for the first time, into the kernel at `resume`
     # through the vCPU stub. CPU_GPA names one vCPU at a time: each is
@@ -241,6 +245,30 @@ impl Guest
                 sleep_ms(1)
                 polls += 1
         Ok(())
+
+# Clear the u32 at `offset` in vCPU `k`'s page: what it held.
+fn take_word(window: @Window, k: i64, offset: u64) -> u64
+    let page: u64 = PERCPU_GPA + (k as u64) * PERCPU_BYTES
+    let word: Span<u8> = window.fixed(page + offset, PC_WORD_BYTES)
+    var held: u64 = 0
+    for i in 0..PC_WORD_BYTES
+        held = held | ((word[i] as u64) << ((i as u64) * 8))
+    # A vCPU that runs may set the word after this look: a 0 is left alone,
+    # so that a flag nobody saw is not cleared.
+    if held != 0
+        for i in 0..PC_WORD_BYTES
+            word[i] = 0
+    held
+
+# The first of `vcpus` vCPUs whose page says it sleeps in VmIdle, the word
+# then cleared: the caller wakes it. The fence orders the slots completed
+# before this ahead of the look at each word (PC_IDLE).
+pub fn take_idle(window: @Window, vcpus: i64) -> Option<i64>
+    fence()
+    for k in 0..vcpus
+        if take_word(window, k, PC_IDLE) != 0
+            return Some(k)
+    None
 
 # Settle how the vCPUs run, run vCPU 0 from the boot stub, then the guest
 # until its exit word: the value is its exit code. `handler` serves the
@@ -264,6 +292,7 @@ pub fn run_to_exit<H: ExitHandler>(
 # vCPU restarted while the others run on. The siblings start at vCPU 0's
 # first park. vCPU 0 has just halted.
 fn resumed_at_once<H: ExitHandler>(guest: @Guest, handler: @&H) -> Result<i32, VmError>
+    var ring = RingHost.new()
     var spins: i64 = 0
     var siblings_started: bool = false
     var k: i64 = 0
@@ -280,12 +309,10 @@ fn resumed_at_once<H: ExitHandler>(guest: @Guest, handler: @&H) -> Result<i32, V
         if not siblings_started
             guest.start_siblings(resume)?
             siblings_started = true
-        # A completed request is progress, and so is a slice that ran out;
-        # a park spent waiting for input is not a spin.
-        let busy: bool = why == PARK_SLICE
-        let input: InputWait = wait_after(busy, InputWait.Slice)
-        let done: RingPass = service_ring(@guest.memory, handler, input, not busy)
-        if done.served or busy
+        # A completed request is progress, and so is a task that can go on;
+        # a park that posted a request the host waits for is not a spin.
+        let done: RingPass = look_at_ring(@&ring, @guest.memory, handler, false)
+        if done.served or why == PARK_READY
             spins = 0
         else if not done.waiting
             spins += 1
@@ -293,12 +320,30 @@ fn resumed_at_once<H: ExitHandler>(guest: @Guest, handler: @&H) -> Result<i32, V
                 return Err(VmError.Guest(HALTED))
         guest.enter_at(k, resume)?
         guest.start(k)?
-        k = guest.any_halted()?
+        k = next_halt(guest, @&ring, handler)?
+
+# The vCPU of the next halt, of any started one. The ring's requests are
+# completed meanwhile, and a sleeping vCPU woken to take them. With none to
+# wait for, the kernel serves the vCPUs' hypercalls with no return here.
+fn next_halt<H: ExitHandler>(
+    guest: @Guest, ring: @&RingHost, handler: @&H,
+) -> Result<i64, VmError>
+    let vm: i64 = guest.memory.vm
+    while ring.is_waiting()
+        match host(vcpu_look(vm), HOST_RUN)?
+            Some(k) => return Ok(k)
+            None => pass
+        let woke: WokenBy = wait_for_ring(ring, @guest.memory, handler, Some(vm))
+        if woke.fd or woke.posted or ring.is_due()
+            if look_at_ring(ring, @guest.memory, handler, woke.posted).served
+                guest.wake_idle()?
+    guest.any_halted()
 
 # The vCPUs take turns: vCPU 0 until it parks, then each sibling from that
 # park until its own, then the host serves the ring.
 fn resumed_in_turn<H: ExitHandler>(guest: @Guest, handler: @&H) -> Result<i32, VmError>
     let window: @Window = @guest.memory.window
+    var ring = RingHost.new()
     var spins: i64 = 0
     var entered: [VCPU_MAX]bool = [false; VCPU_MAX]
     loop
@@ -309,7 +354,7 @@ fn resumed_in_turn<H: ExitHandler>(guest: @Guest, handler: @&H) -> Result<i32, V
         if parked == 0
             return Err(VmError.Guest(HALTED))
         window.set_word(PARK_GPA, 0)
-        var progressed: bool = parked == PARK_SLICE
+        var progressed: bool = parked == PARK_READY
         spins += 1
         if spins > SPIN_CAP
             return Err(VmError.Guest(HALTED))
@@ -326,16 +371,27 @@ fn resumed_in_turn<H: ExitHandler>(guest: @Guest, handler: @&H) -> Result<i32, V
             match guest.exit_code()
                 Some(code) => return Ok(code)
                 None => pass
-            if window.word(PARK_GPA) == PARK_SLICE
+            if window.word(PARK_GPA) == PARK_READY
                 progressed = true
             window.set_word(PARK_GPA, 0)
-        # Every completed request is progress, and so is a slice that ran
-        # out. Long downloads and long computations can take more than
+        # Every completed request is progress, and so is a task that can go
+        # on. Long downloads and long computations can take more than
         # SPIN_CAP round trips without a single empty park.
-        let input: InputWait = wait_after(progressed, InputWait.Block)
-        let done: RingPass = service_ring(@guest.memory, handler, input, not progressed)
-        if done.served or done.waiting or progressed
+        if serve_stopped(@guest.memory, @&ring, handler, progressed) or progressed
             spins = 0
         window.set_word(CPU_GPA, 0)
         guest.enter_at(0, resume)?
         guest.run(0)?
+
+# Serve the ring of a guest none of whose vCPUs runs: a look, then, unless
+# one of them has a task to go on with (`progressed`), wait until a request
+# is finished. The guest posts a timer beside its other waits when a task
+# sleeps, so the wait ends in time for it. True when one was finished.
+fn serve_stopped<H: ExitHandler>(
+    memory: @GuestMemory, ring: @&RingHost, handler: @&H, progressed: bool,
+) -> bool
+    var done: RingPass = look_at_ring(ring, memory, handler, false)
+    while done.waiting and not done.served and not progressed
+        let woke: WokenBy = wait_for_ring(ring, memory, handler, None)
+        done = look_at_ring(ring, memory, handler, woke.posted)
+    done.served

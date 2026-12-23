@@ -5,11 +5,11 @@
 # capability.
 
 import ritzlib.ipc {
-    Message, MessageHeader, MSG_MAX_PAYLOAD, WAIT_ENDPOINTS_MAX, WAIT_FDS_MAX, Watch, send, recv, recv_within,
-    close,
+    Message, MessageHeader, MSG_MAX_PAYLOAD, WAIT_ENDPOINTS_MAX, WAIT_FDS_MAX, WAIT_SHARED_MAX,
+    Watch, WokenBy, send, recv, recv_within, close,
 }
 import ritzlib.cap { CapHandle }
-import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.fd { Fd, Pipe, fd_stdin, pipe }
 import ritzlib.errno { Errno }
 import ritzlib.time { duration_ms }
 
@@ -131,4 +131,65 @@ fn test_watch_wait_is_nosys_off_harland() -> i32
             assert false, "Linux has no channel to wait on"
         Err(e) =>
             assert e.code() == Errno.NoSys.code(), "wait is NoSys"
+    0
+
+[[test]]
+fn test_watch_holds_one_vm_and_its_shared_memory() -> i32
+    var w: Watch = Watch.new()
+    for i in 0..WAIT_SHARED_MAX
+        assert w.add_shared((i + 1) as u64, 1), "shared memory within the limit"
+    assert not w.add_shared(99, 1), "one past the limit is refused"
+    assert w.add_vm(7), "a VM"
+    assert not w.add_vm(8), "a second VM is refused"
+    0
+
+# The kernel takes 72 sources of every kind together.
+[[test]]
+fn test_watch_holds_at_most_the_kernels_sources() -> i32
+    var w: Watch = Watch.new()
+    assert w.add_vm(7), "a VM"
+    for i in 0..WAIT_ENDPOINTS_MAX
+        let h: CapHandle = CapHandle.from_packed((i + 1) as u64)
+        assert w.add_endpoint(@h), "an endpoint"
+    for i in 0..WAIT_FDS_MAX - 1
+        assert w.add_fd(@fd_stdin()), "an fd"
+    assert not w.add_fd(@fd_stdin()), "the 73rd source is refused"
+    assert not w.add_shared(1, 1), "of any kind"
+    0
+
+# What waiting on `w` for `ms` gave. Fails the calling test on a refusal.
+[[test_helper]]
+fn woke(w: @Watch, ms: i64) -> WokenBy
+    match w.wait_which(duration_ms(ms))
+        Ok(got) => got
+        Err(_) =>
+            assert false, "a watch of fds waits on Linux"
+            WokenBy {}
+
+[[test]]
+fn test_watch_of_fds_waits_for_input_and_for_room() -> i32
+    var p: Pipe = match pipe()
+        Ok(made) => made
+        Err(_) =>
+            assert false, "a pipe"
+            Pipe {}
+    defer p.read.close()
+    defer p.write.close()
+    var input: Watch = Watch.new()
+    assert input.add_fd(@p.read), "the read end"
+    assert woke(@input, 5).timed_out(), "an empty pipe has no input"
+    var room: Watch = Watch.new()
+    assert room.add_room(@p.write), "the write end"
+    let has_room: WokenBy = woke(@room, 1000)
+    assert has_room.fd and not has_room.vm and not has_room.posted, "an empty pipe has room"
+    assert p.write.write_all("x").is_ok(), "a byte"
+    assert woke(@input, 1000).fd, "then input"
+    let one: [1]u8 = [120; 1]
+    var full: bool = false
+    for _ in 0..1000000
+        if woke(@room, 0).timed_out()
+            full = true
+            break
+        assert p.write.write_all(@one).is_ok(), "one more"
+    assert full, "a full pipe has no room"
     0

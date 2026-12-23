@@ -1,227 +1,261 @@
-# serve: answer the requests a guest kernel leaves on its hypercall ring.
+# serve: complete the waits a guest kernel leaves on its hypercall ring.
 #
-# Reads and waits for input are libvm's. Every other operation is the
-# personality's, behind ExitHandler.
+# look_at_ring finishes what can be finished now and never sleeps.
+# wait_for_ring then sleeps until something on the ring, or a vCPU, needs
+# the host, all in one ritzlib Watch: a guest thread stuck on a host pipe,
+# one on a socket and one that halts are waited for together, so none holds
+# up another. Input, room and timers are libvm's; every other operation is
+# the personality's, behind ExitHandler.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_borrow }
+import ritzlib.ipc { Watch, WokenBy }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
-import ritzlib.timedread { wait_readable }
+import ritzlib.time { duration_ms, sleep_ms }
+import ritzlib.timedread { wait_readable, wait_writable }
+import ritzlib.timer { now_millis }
 
 import libvm.hyring {
-    HySlot, OP_READ, OP_WAIT, STATE_SUBMITTED, WAIT_FOREVER, ring_complete, slot_load,
+    HySlot, OP_INPUT, OP_PERSONALITY, OP_ROOM, OP_TIMER, STATE_SUBMITTED, ring_complete, slot_load,
 }
 import libvm.machine { RING_COUNT, RING_GPA, RING_STRIDE }
-import libvm.window { GuestMemory, Window }
-
-const HOST_READ_MAX: i64 = 256
-const INPUT_SLICE_MS: i32 = 50
-# The longest bounded wait served at once.
-pub const WAIT_SLICE_CAP_MS: i32 = 1000
+import libvm.window { GuestMemory }
 
 # What a personality did with a request.
 pub enum Served
     Unknown             # no operation of its own: the request stays posted
-    Answered(i64)       # done, and a guest task waits for this result
-    Unawaited           # done, and nobody waits for the result, 0
-    Pending             # no answer yet: posted still, and offered again
+    Answered(i64)       # done, with this result
+    # No answer yet: posted still, and offered again once a source of
+    # ExitHandler.watch is posted to, or after this many milliseconds.
+    Pending(i64)
 
 # A personality's side of the hypercall ring.
 pub trait ExitHandler
     # Serve `slot`, posted in ring slot `index`, whose operation is not one
-    # of libvm's. The vCPU that posted it has halted; others may be running.
-    # It never waits long: Pending leaves the guest's other tasks to run on.
+    # of libvm's. vCPUs may be running. It does not wait: a request with no
+    # answer yet is Pending.
     fn serve(self: @&Self, memory: @GuestMemory, index: i64, slot: @HySlot) -> Served
-    # Sleep until a Pending request may have its answer, at most `ms`
-    # milliseconds. False when nothing came.
-    fn wait(self: @&Self, ms: i64) -> bool
+    # List in `watch` what may answer the Pending requests.
+    fn watch(self: @&Self, watch: @&Watch)
 
-# How long the host may wait for a guest's terminal input. Taking turns,
-# the guest is stopped anyway, so until input comes; with its vCPUs running
-# at once, one slice, so the host gets back to restarting the other vCPU.
-pub enum InputWait
-    Block
-    Slice
-    Look                # none: another vCPU's or task's request is waiting too
-
-# How long the host may wait for input after the vCPUs parked: `idle`, or
-# not at all when one parked at the end of a slice (`busy`), its task ready
-# to run on.
-pub fn wait_after(busy: bool, idle: InputWait) -> InputWait
-    if busy then InputWait.Look else idle
-
-fn is_look(wait: InputWait) -> bool
-    match wait
-        Look => true
-        Block | Slice => false
-
-# The longest the host waits for a personality's Pending request. The
-# guest's timers and its other tasks' terminal waits are looked at between
-# two.
-const PENDING_WAIT_MS: i64 = 10
-
-# What one pass over the ring did.
+# What one look over the ring did.
 pub struct RingPass
     served: bool            # a slot was completed
-    waiting: bool           # a read, a wait or a Pending request is left posted
+    waiting: bool           # one is left posted that will be
+
+# A wait past every deadline a clock in milliseconds reaches.
+const NEVER: i64 = 0x7FFF_FFFF_FFFF_FFFF
+# The longest one wait lasts, and how long the host sleeps when it cannot
+# wait and no request is to blame.
+const WAIT_MAX_MS: i64 = 60000
+const REFUSED_PAUSE_MS: i64 = 10
 
 # `e` as the negative errno a guest reads.
 pub fn refusal(e: Errno) -> i64
     -(e.code() as i64)
 
-# Wait until `fd` has input, a slice at a time. A read that sleeps on a pty
-# was seen not to wake for a later write from the master, while a poll
-# does: so a read runs only once there is something to read.
-fn await_input(fd: @Fd)
-    loop
-        match wait_readable(fd, INPUT_SLICE_MS)
-            Ok(ready) =>
-                if ready
-                    return
-            Err(_) => return            # not pollable: the read decides
-
-# True when `fd` has input, or is not pollable (the read decides), within
-# `ms` milliseconds.
-fn ready_within(fd: @Fd, ms: i32) -> bool
-    match wait_readable(fd, ms)
-        Ok(ready) => ready
-        Err(_) => true
-
-# The same, within what `wait` allows.
-fn input_ready(fd: @Fd, wait: InputWait) -> bool
-    match wait
-        Block =>
-            await_input(fd)
-            true
-        Slice => ready_within(fd, INPUT_SLICE_MS)
-        Look => ready_within(fd, 0)
-
-# The result of the read `slot` asks for, or None with no input within
-# `wait`. The host read blocks, so the kernel can run the other end of the
-# pipe.
-fn finish_read(window: @Window, slot: @HySlot, wait: InputWait) -> Option<i64>
-    if slot.len == 0
-        return Some(0)
-    let n: i64 = if slot.len < (HOST_READ_MAX as u64) then slot.len as i64 else HOST_READ_MAX
-    let fd: Fd = fd_borrow(slot.fd as i32)
-    if not input_ready(@fd, wait)
-        return None
-    var buf: [HOST_READ_MAX]u8 = [0; HOST_READ_MAX]
-    let room: [u8] = @buf
-    match fd.read(room[0..n])
-        Ok(got) =>
-            if got == 0 or window.write(slot.gpa, room[0..got])
-                return Some(got)
-            Some(refusal(Errno.Fault))
-        Err(e) => Some(refusal(e))
-
-# True once the slot's fd has input, or its limit in milliseconds passed. A
-# wait for ever that a slice cuts short is false. A look is always true:
-# left posted, the wait would outlive the request beside it, and the next
-# pass would sit on it past a sleep the guest has begun since.
-fn finish_wait(slot: @HySlot, wait: InputWait) -> bool
-    if is_look(wait)
-        return true                     # the guest polls again
-    let fd: Fd = fd_borrow(slot.fd as i32)
-    if slot.len == WAIT_FOREVER
-        return input_ready(@fd, wait)
-    let cap: u64 = WAIT_SLICE_CAP_MS as u64
-    let ms: i32 = if slot.len > cap then WAIT_SLICE_CAP_MS else slot.len as i32
-    match wait_readable(@fd, ms)
-        Ok(_) => true
-        Err(_) => true                  # the guest polls again on the next pass
+# The time `ms` milliseconds after `now`, NEVER when it is past the clock.
+fn time_after(now: i64, ms: u64) -> i64
+    if ms > (NEVER - now) as u64 then NEVER else now + (ms as i64)
 
 # The request posted in slot `index`, or None when it holds none.
 fn posted(ring: [u8], index: i64) -> Option<HySlot>
     let at: i64 = index * (RING_STRIDE as i64)
-    let slot: HySlot = slot_load(ring[at..ring.len])?
-    if slot.state == STATE_SUBMITTED then Some(slot) else None
+    if slot_load(ring[at..ring.len])?.state != STATE_SUBMITTED
+        return None
+    # The guest writes the state last (ring_submit): what is read after it is
+    # the whole request.
+    fence()
+    slot_load(ring[at..ring.len])
 
-# What one personality request came to.
-enum Outcome
-    Left                # not completed: the request stays posted
-    Later               # the same, and the handler wants it offered again
-    Finished            # completed, and nobody waits for the result
-    Awaited             # completed, and a guest task waits for the result
+# True when a wait with that answer is over. An fd that cannot be polled
+# ends it: the guest's own read or write then says what is wrong.
+fn is_over(ready: Result<bool, Errno>) -> bool
+    match ready
+        Ok(yes) => yes
+        Err(_) => true
 
-# Have `handler` serve the request `slot`, posted in slot `index`.
-fn serve_personality<H: ExitHandler>(
-    memory: @GuestMemory, handler: @&H, ring: [u8], index: i64, slot: @HySlot,
-) -> Outcome
-    match handler.serve(memory, index, slot)
-        Unknown => Outcome.Left
-        Pending => Outcome.Later
-        Answered(result) =>
-            ring_complete(ring, index, result)
-            Outcome.Awaited
-        Unawaited =>
-            ring_complete(ring, index, 0)
-            Outcome.Finished
+# The host's side of one guest's ring: when each posted wait ends.
+pub struct RingHost
+    # When a slot's wait runs out, or its Pending request is offered again;
+    # None for a slot with no request seen in it yet. Only the host ends a
+    # request, so an entry always belongs to the request in the slot.
+    due: [RING_COUNT]Option<i64>
+    waiting: bool               # the last look left a request to finish
+    pending: bool               # one of those is the personality's
+    # The slot's fd can never end its wait, and the kernel refuses to list
+    # it: a pipe's write end, waited on for input. Only the limit ends it.
+    deaf: [RING_COUNT]bool
 
-# The result of the input request `slot`, or None with no input within
-# `wait`.
-fn finish_input(window: @Window, slot: @HySlot, wait: InputWait) -> Option<i64>
-    if slot.op == OP_READ
-        return finish_read(window, slot, wait)
-    if finish_wait(slot, wait) then Some(0) else None
+impl RingHost
+    pub fn new() -> RingHost
+        RingHost {
+            due: [None; RING_COUNT], waiting: false, pending: false, deaf: [false; RING_COUNT],
+        }
 
-# What offering the handler its requests came to.
-struct Offered
-    served: bool            # one was completed
-    answered: bool          # a guest task has an answer to run with
-    pending: bool           # one is left Pending
+    # True when the last look left a request to finish later.
+    pub fn is_waiting(self: @RingHost) -> bool
+        self.waiting
 
-# Offer `handler` every request on the ring that is not libvm's, once.
-fn offer<H: ExitHandler>(memory: @GuestMemory, handler: @&H, ring: [u8]) -> Offered
-    var o = Offered { served: false, answered: false, pending: false }
-    for i in 0..RING_COUNT
-        let slot: HySlot = match posted(ring, i)
-            Some(s) => s
-            None => continue
-        if slot.op == OP_READ or slot.op == OP_WAIT
-            continue
-        match serve_personality(memory, handler, ring, i, @slot)
-            Left => pass
-            Later =>
-                o.pending = true
-            Finished =>
-                o.served = true
-            Awaited =>
-                o.served = true
-                o.answered = true
-    o
+    # When the first of the posted requests runs out or is offered again,
+    # NEVER when none does. An entry outlives its request only until the look
+    # that finishes it.
+    fn next_due(self: @RingHost) -> i64
+        var first: i64 = NEVER
+        for due in self.due
+            match due
+                Some(at) =>
+                    if at < first
+                        first = at
+                None => pass
+        first
 
-# Serve every request on the ring once: the handler's first, since a
-# terminal wait may last until a key, and a guest that posted another
-# request is waiting on it, not on the terminal. The host sleeps for a
-# Pending one only when the guest is `idle` and nothing else was served.
-# Beside a Pending request the terminal gets a look alone, and so does an
-# OP_WAIT once a guest task has an answer to run with.
-pub fn service_ring<H: ExitHandler>(
-    memory: @GuestMemory, handler: @&H, wait: InputWait, idle: bool,
-) -> RingPass
-    let ring: Span<u8> = memory.window.fixed(RING_GPA, RING_COUNT * (RING_STRIDE as i64))
-    var offered: Offered = offer(memory, handler, ring)
-    if offered.pending and idle and not offered.served
-        if handler.wait(PENDING_WAIT_MS)
-            offered = offer(memory, handler, ring)
-    var outcome = RingPass { served: offered.served, waiting: offered.pending }
-    var answered: bool = offered.answered
-    let input: InputWait = wait_after(offered.pending, wait)
-    for i in 0..RING_COUNT
-        let slot: HySlot = match posted(ring, i)
-            Some(s) => s
-            None => continue
-        if slot.op != OP_READ and slot.op != OP_WAIT
-            continue
-        let allowed: InputWait = if slot.op == OP_WAIT then wait_after(answered, input) else input
-        match finish_input(@memory.window, @slot, allowed)
-            Some(result) =>
-                ring_complete(ring, i, result)
-                outcome.served = true
-                answered = true
+    # True when a posted request has run out or is to be offered again.
+    pub fn is_due(self: @RingHost) -> bool
+        self.next_due() <= now_millis()
+
+    # The request `slot`, seen in slot `index` at `now`: when it runs out.
+    # The first look at it starts its clock.
+    fn due_of(self: @&RingHost, index: i64, slot: @HySlot, now: i64) -> i64
+        match self.due[index]
+            Some(at) => at
             None =>
-                outcome.waiting = true
-    outcome
+                let at: i64 = time_after(now, slot.len)
+                self.due[index] = Some(at)
+                at
+
+    # Slot `index` is finished, with `result`.
+    fn finish(self: @&RingHost, ring: [u8], index: i64, result: i64)
+        self.due[index] = None
+        self.deaf[index] = false
+        ring_complete(ring, index, result)
+
+fn ring_of(memory: @GuestMemory) -> Span<u8>
+    memory.window.fixed(RING_GPA, RING_COUNT * (RING_STRIDE as i64))
+
+# What a look made of one request.
+enum Step
+    Finished(i64)       # completed, with this result
+    Later               # left posted: look again
+    Left                # left posted: nobody's operation
+
+# Whether libvm's own request `slot` is over: what it waits for came, or its
+# limit `due` passed by `now`.
+fn own_step(slot: @HySlot, due: i64, now: i64) -> Step
+    let fd: Fd = fd_borrow(slot.fd as i32)
+    let over: bool = match slot.op
+        OP_INPUT => is_over(wait_readable(@fd, 0))
+        OP_ROOM => is_over(wait_writable(@fd, 0))
+        OP_TIMER => false
+        _ => return Step.Left
+    if over or now >= due then Step.Finished(0) else Step.Later
+
+# Offer `handler` the request `slot` of slot `index`: one it has not seen,
+# or a Pending one once a source of its own was posted to (`posted_to`) or
+# the time it asked for passed.
+fn handler_step<H: ExitHandler>(
+    host: @&RingHost, memory: @GuestMemory, handler: @&H, index: i64, slot: @HySlot,
+    posted_to: bool,
+) -> Step
+    let now: i64 = now_millis()
+    match host.due[index]
+        Some(at) =>
+            if not posted_to and now < at
+                return Step.Later
+        None => pass
+    match handler.serve(memory, index, slot)
+        Unknown => Step.Left
+        Answered(result) => Step.Finished(result)
+        Pending(ms) =>
+            host.due[index] = Some(time_after(now, (if ms < 0 then 0 else ms) as u64))
+            Step.Later
+
+# Finish every request on the ring that can be finished now. `posted_to`
+# says a source of the handler's was posted to since the last look: its
+# Pending requests are offered again.
+pub fn look_at_ring<H: ExitHandler>(
+    host: @&RingHost, memory: @GuestMemory, handler: @&H, posted_to: bool,
+) -> RingPass
+    let ring: Span<u8> = ring_of(memory)
+    var did = RingPass { served: false, waiting: false }
+    host.pending = false
+    for i in 0..RING_COUNT
+        let slot: HySlot = match posted(ring, i)
+            Some(s) => s
+            None => continue
+        let own: bool = slot.op < OP_PERSONALITY
+        let step: Step = if own
+            let now: i64 = now_millis()
+            own_step(@slot, host.due_of(i, @slot, now), now)
+        else
+            handler_step(host, memory, handler, i, @slot, posted_to)
+        match step
+            Finished(result) =>
+                host.finish(ring, i, result)
+                did.served = true
+            Later =>
+                did.waiting = true
+                if not own
+                    host.pending = true
+            Left => host.due[i] = None
+    host.waiting = did.waiting
+    did
+
+# List in `watch` the fd the request `slot` waits for, if it waits for one.
+fn list_fd(slot: @HySlot, watch: @&Watch)
+    let fd: Fd = fd_borrow(slot.fd as i32)
+    if slot.op == OP_ROOM
+        let _room: bool = watch.add_room(@fd)
+    else if slot.op == OP_INPUT and slot.fd == 0
+        watch.add_stdin()
+    else if slot.op == OP_INPUT
+        let _input: bool = watch.add_fd(@fd)
+
+# The kernel refused a wait: leave out of the next ones each request whose
+# fd it refuses by itself. False when that is none of them.
+fn drop_deaf(host: @&RingHost, ring: [u8]) -> bool
+    var dropped: bool = false
+    for i in 0..RING_COUNT
+        if host.deaf[i]
+            continue
+        match posted(ring, i)
+            Some(slot) =>
+                var alone: Watch = Watch.new()
+                list_fd(@slot, @&alone)
+                if alone.fds() > 0 and alone.wait_which(duration_ms(0)).is_err()
+                    host.deaf[i] = true
+                    dropped = true
+            None => pass
+    dropped
+
+# Sleep until look_at_ring has something to do, or, when `vm` names one,
+# until a started vCPU of it needs its owner. What woke it says which; the
+# timeout is a request that runs out. Call it after a look: a request posted
+# since is not waited for, and its guest halts to say it posted one.
+pub fn wait_for_ring<H: ExitHandler>(
+    host: @&RingHost, memory: @GuestMemory, handler: @&H, vm: Option<i64>,
+) -> WokenBy
+    let ring: Span<u8> = ring_of(memory)
+    var watch: Watch = Watch.new()
+    for i in 0..RING_COUNT
+        match posted(ring, i)
+            Some(slot) =>
+                if not host.deaf[i]
+                    list_fd(@slot, @&watch)
+            None => pass
+    if host.pending
+        handler.watch(@&watch)
+    match vm
+        Some(id) =>
+            let _listed: bool = watch.add_vm(id)
+        None => pass
+    let left: i64 = host.next_due() - now_millis()
+    let ms: i64 = if left > WAIT_MAX_MS then WAIT_MAX_MS else if left < 0 then 0 else left
+    match watch.wait_which(duration_ms(ms))
+        Ok(woke) => woke
+        Err(_) =>
+            if not drop_deaf(host, ring)
+                sleep_ms(if ms < REFUSED_PAUSE_MS then ms else REFUSED_PAUSE_MS)
+            WokenBy { vm: vm.is_some(), fd: true, posted: true }

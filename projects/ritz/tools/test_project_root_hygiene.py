@@ -108,8 +108,8 @@ ELF_FIXTURES: frozenset[str] = frozenset({
     # lx's static musl guests (projects/lx/guest/build.sh): hello-musl is read
     # by lx/test/test_load.ritz and test_linux.ritz, busybox-musl by
     # test_linux.ritz, busybox-job by harland/tools/test_lx_l3_boot.sh,
-    # l4test by harland/tools/test_lx_l4_boot.sh, captest (no libc) by
-    # harland/tools/test_lx_cap_boot.sh, c6test by
+    # l4test by harland/tools/test_lx_l4_boot.sh and test_lx_smp_boot.sh,
+    # captest (no libc) by harland/tools/test_lx_cap_boot.sh, c6test by
     # harland/tools/test_lx_c6_boot.sh, forkstorm (no libc) by
     # harland/tools/test_lx_l9_boot.sh, smptest by
     # harland/tools/test_lx_smp_boot.sh, nettest (no libc) by

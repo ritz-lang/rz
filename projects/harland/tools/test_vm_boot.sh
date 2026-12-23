@@ -130,6 +130,7 @@ while [ "$i" -lt "$TIMEOUT" ]; do
             && grep -aqF "[boot-test] PASS vm-hlt-iret" "$LOG" \
             && grep -aqF "[boot-test] PASS vm-smp-intr" "$LOG" \
             && grep -aqF "[boot-test] PASS vm-runner-stop" "$LOG" \
+            && grep -aqF "[boot-test] PASS vm-runner-wake" "$LOG" \
             && grep -aqE '\[boot-test\] PASS vm-runner([^-]|$)' "$LOG"; }; }; then
         kill "$qpid" 2>/dev/null || true
         wait "$qpid" 2>/dev/null || true
@@ -189,6 +190,9 @@ if [ "$BACKEND" = svm ] && ! grep -aqF "[boot-test] PASS vm-smp-intr" "$LOG"; th
 fi
 if [ "$BACKEND" = svm ] && ! grep -aqF "[boot-test] PASS vm-runner-stop" "$LOG"; then
     fail "a VM freed while its vCPUs ran on runners was refused, or a vCPU outlived it"
+fi
+if [ "$BACKEND" = svm ] && ! grep -aqF "[boot-test] PASS vm-runner-wake" "$LOG"; then
+    fail "an owner's inject did not wake its vCPU from VmIdle, or a look at its VM did not return"
 fi
 if [ "$BACKEND" = svm ] && ! grep -aqE '\[boot-test\] PASS vm-runner([^-]|$)' "$LOG"; then
     fail "two sibling vCPUs started on runners did not take turns by VmIpi and VmIdle and each halt once"

@@ -164,9 +164,24 @@ hardware.
 | Time, random | Native `ClockGettime` and `GetRandom` hypercalls. A vDSO for `clock_gettime` comes later. |
 | `/proc`, `/sys`, `/dev` | Synthesized by lxk: as much as busybox, Python and git need. |
 
-**Blocking:** a hypercall that blocks blocks only its vCPU. At first lxk
-runs as many vCPUs as it needs, so other Linux threads keep running. An
-asynchronous hypercall ring is a later optimization (L4).
+**Blocking:** a hypercall that waited would stop its vCPU, and lx with it,
+which serves every vCPU's calls. So no hypercall of lxk's waits for a peer:
+
+- a read uses `ReadNow` and a write uses `WriteNow`. When the
+  stream has nothing to read or no room, lxk posts a wait on the hypercall
+  ring (`libvm.hyring`: input, room or a timer, on 16 slots), gives the vCPU
+  to another task, and runs the call again once the wait is over. A blocking
+  write keeps the count it has written across those runs.
+- lx sleeps in one `ShmWait` over everything it serves: the streams on the
+  ring, netd's exchange, the terminal, and the VM itself, for a vCPU that
+  halts or makes a call. When a wait ends it completes the slot and, if a
+  vCPU sleeps in `VmIdle`, wakes it with `VcpuInject`.
+- a guest posts and runs on. lx reads the ring at a vCPU's park, so a vCPU
+  with nothing to run parks once after a post, and a busy one at the end of
+  its slice.
+
+Calls on files (`read`, `write`, `fsync`) are served in place: the disk
+bounds them, no peer does.
 
 **Interop:** a Linux process started from rzsh gets the shell's stdin,
 stdout and stderr as host handles, so `ls | lx grep foo` works across the
@@ -236,7 +251,7 @@ pub enum SyscallGroup: u64
 `Was` is the discriminant this value replaced. `Value` is the live
 number, `(group << 8) | index`.
 
-File (group 1), 32 calls:
+File (group 1), 34 calls:
 
 | Call | Was | Index | Value |
 |---|---:|---:|---:|
@@ -272,6 +287,13 @@ File (group 1), 32 calls:
 | Fchmod | — | 30 | 0x11E |
 | Unlinkat | — | 31 | 0x11F |
 | Symlinkat | — | 32 | 0x120 |
+| WriteNow | — | 33 | 0x121 |
+| ReadNow | — | 34 | 0x122 |
+
+`WriteNow(fd, buf, len)` is `Write` that never waits for room: a pipe or a
+pty with none is `-EAGAIN`, one with too little takes what fits, and any
+other fd is written as `Write` does. `ReadNow(fd, buf, len)` is `Read` that
+never waits for input: a pipe, a pty or the console with none is `-EAGAIN`.
 
 Process (group 2), 16 calls:
 
@@ -380,10 +402,14 @@ VmTimer is served on its vCPU's CPU and never reaches the table.
 `VcpuStart(vcpu)` needs EXECUTE: the vCPU runs from a runner on a CPU of
 its own (off the caller's home when another is started), as that CPU's
 idle work, until it halts; a restart after a halt runs it on. A
-hypercall it makes is served by the caller inside `VcpuWait`. `VcpuWait(vm)`
-needs CREATE on the VM and returns the ordinal of a started vCPU that
-halted (vCPUs count from 0 in creation order), or the errno one ended with;
-each halt is reported once. On VMX `VcpuStart` is `-ENOSYS`. `VmIpi(ordinal,
+hypercall it makes is served by the caller inside `VcpuWait`.
+`VcpuWait(vm, mode)` needs CREATE on the VM and returns the ordinal of a
+started vCPU that halted (vCPUs count from 0 in creation order), or the
+errno one ended with; each halt is reported once. `mode` 0 waits for one;
+1 serves the calls waiting now and returns `-EAGAIN` when none has halted,
+and any other mode is `-EINVAL`. A `ShmWait` whose sources list the VM says
+when to look again. `VcpuInject` reaches a started vCPU too, as `VmIpi`
+does. On VMX `VcpuStart` is `-ENOSYS`. `VmIpi(ordinal,
 vector)` and `VmIdle()` are a guest's: `VmIpi` injects `vector` into a
 sibling vCPU, waking it from `VmIdle` or kicking its CPU out of the guest,
 and `VmIdle` sleeps until one arrives (it may return early). A process

@@ -8,6 +8,11 @@
 #      nothing and ends once it has
 #   3  an fd that is no pipe read end and no pty (a pipe's write end, a
 #      file) makes the wait Err(BadF)
+#   4  room in a pipe: the wait ends while the pipe takes a write, times out
+#      once it is full, and ends again once it is read or its last reader is
+#      gone; a read end has no room to wait for, so it is Err(BadF)
+#   5  a virtual machine this process has no capability for makes the wait
+#      Err(Perm)
 #
 # Exit 0 only if every claim held; each failure has its own code.
 import ritzlib.errno { Errno }
@@ -16,11 +21,14 @@ import ritzlib.ipc { Watch }
 import ritzlib.strview { StrView }
 import ritzlib.term { Pty, pty_open }
 import ritzlib.time { duration_ms }
+import ritzlib.timedread { wait_writable }
 
 # Long enough to see a wait end at its timeout, short enough for the boot.
 const QUIET_MS: i64 = 30
 # Far longer than a ready source takes: a wait that runs this long missed it.
 const READY_MS: i64 = 5000
+# A packed handle (its generation in the upper half) that names nothing.
+const NO_SUCH_VM: i64 = 0x7FFF_0000_0001
 const THIS_PROGRAM: StrView = "/test/wait_fd_test"
 
 # What one wait on `fd` alone gave.
@@ -33,6 +41,16 @@ fn wait_on(fd: @Fd, ms: i64) -> Woke
     var watch: Watch = Watch.new()
     if not watch.add_fd(fd)
         return Woke.Refused(Errno.Inval)
+    waited(@watch, ms)
+
+# What one wait for room in `fd` alone gave.
+fn wait_for_room(fd: @Fd, ms: i64) -> Woke
+    var watch: Watch = Watch.new()
+    if not watch.add_room(fd)
+        return Woke.Refused(Errno.Inval)
+    waited(@watch, ms)
+
+fn waited(watch: @Watch, ms: i64) -> Woke
     match watch.wait(duration_ms(ms))
         Ok(ready) => if ready then Woke.Ready else Woke.TimedOut
         Err(e) => Woke.Refused(e)
@@ -112,6 +130,50 @@ fn check_file() -> i32
         return 31
     0
 
+fn check_room() -> i32
+    var p: Pipe = match pipe()
+        Ok(made) => made
+        Err(_) => return 40
+    if not is_ready(wait_for_room(@p.write, READY_MS))
+        say("an empty pipe had no room")
+        return 41
+    var page: [4096]u8
+    while wait_writable(@p.write, 0).unwrap_or(false)
+        match p.write.write(@page)
+            Ok(_) => pass
+            Err(_) => return 42
+    if not is_timeout(wait_for_room(@p.write, QUIET_MS))
+        say("a full pipe had room")
+        return 43
+    if not is_badf(wait_for_room(@p.read, QUIET_MS))
+        say("a pipe's read end was not refused")
+        return 44
+    match p.read.read(@page)
+        Ok(_) => pass
+        Err(_) => return 45
+    if not is_ready(wait_for_room(@p.write, READY_MS))
+        say("a pipe just read had no room")
+        return 46
+    while wait_writable(@p.write, 0).unwrap_or(false)
+        match p.write.write(@page)
+            Ok(_) => pass
+            Err(_) => return 47
+    let _closed = p.read.close()
+    if not is_ready(wait_for_room(@p.write, READY_MS))
+        say("a full pipe with no reader left was not ready")
+        return 48
+    0
+
+fn check_vm() -> i32
+    var watch: Watch = Watch.new()
+    if not watch.add_vm(NO_SUCH_VM)
+        return 50
+    match waited(@watch, QUIET_MS)
+        Woke.Refused(e) => if e.code() == Errno.Perm.code() then 0 else 51
+        Woke.Ready | Woke.TimedOut =>
+            say("a virtual machine nobody gave us was watched")
+            52
+
 pub fn main() -> i32
     let piped: i32 = check_pipe()
     if piped != 0
@@ -119,4 +181,10 @@ pub fn main() -> i32
     let ptyd: i32 = check_pty()
     if ptyd != 0
         return ptyd
-    check_file()
+    let filed: i32 = check_file()
+    if filed != 0
+        return filed
+    let roomy: i32 = check_room()
+    if roomy != 0
+        return roomy
+    check_vm()

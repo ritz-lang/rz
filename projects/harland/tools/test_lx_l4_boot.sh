@@ -1,6 +1,7 @@
 #!/bin/bash
 # L4: a static musl pthread program. Mutex, cond and join, a futex
-# ping-pong, and a read that stays blocked while another thread runs.
+# ping-pong, a read that stays blocked while another thread runs, and a
+# thread stuck writing a full pipe beside one stuck polling an empty one.
 #
 # l4init is init. The guest's stdin is a pipe and its stdout is a pty.
 # The payload is written only after `l4: other`, so that line was printed
@@ -146,6 +147,11 @@ allowed = (
     b"l4: other\n",
     b"l4: got abcd\n",
     b"l4: busy sibling ok\n",
+    b"l4: ran on\n",
+    b"l4: fed ok\n",
+    b"l4: unstuck ok\n",
+    b"l4: stall 1 ok\n",
+    b"l4: stall 4 ok\n",
     b"l4: done\n",
 )
 start = 0
@@ -157,8 +163,8 @@ while True:
     if nl < 0:
         nl = len(log)
     line = log[at:nl + 1]
-    futex = re.fullmatch(rb"l4: futex 1000 [0-9]+\n", line)
-    if line not in allowed and futex is None:
+    figure = re.fullmatch(rb"l4: (futex 1000|host call us) [0-9]+\n", line)
+    if line not in allowed and figure is None:
         print("FAIL: driver", line.decode(errors="replace").rstrip())
         fail = True
     start = at + 4
@@ -179,6 +185,8 @@ marks = [
     b"l4: other\n",
     b"l4: got abcd",
     b"l4: busy sibling ok\n",
+    b"l4: stall 1 ok\n",
+    b"l4: stall 4 ok\n",
     b"l4: done\n",
     b"[exit] init exited with code 0",
 ]

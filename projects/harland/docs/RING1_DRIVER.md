@@ -508,7 +508,7 @@ Each process has one wait set. Each process that holds a handle for a shared obj
 struct WaitSource
     handle: u64
     mask: u32
-    _pad: u32
+    kind: u32
 
 struct WaitEvent
     handle: u64
@@ -530,6 +530,8 @@ struct WaitRequest
 A source may also be a `CAP_TYPE_CHANNEL` endpoint the caller holds with RECV, and `WAIT_INPUT` adds the input device for a caller holding `CAP_TYPE_INPUT` with READ (else `Errno.Perm`). These are read, not latched: an endpoint is `{handle, DATA}` while a message is queued and `{handle, PEER_CLOSE}` once its peer has closed, and the input device is `{0, INPUT}` (128) while it has a record, until `IpcRecv` and `InputRead` take them. An endpoint is copied in its place in the source list; the input record comes last, after the inbox. Every channel send and close wakes the waits that list an endpoint, and every console key and each virtio input device's MSI-X vector wakes the waits under `WAIT_INPUT`; the collect re-reads the state, so a wake for another process's endpoint parks again. This is the display server's wait: prismd parks on its client's and broker's endpoints and the keyboard, and a key reaches the greeter and its commit reaches the screen with no timer on the path.
 
 `WAIT_STDIN` adds the caller's fd 0, which needs no capability. Its record is `{0, STDIN}` (256) while a read of fd 0 would not block, the same test `poll` makes for `POLLIN`: a line or a raw byte on the console, bytes or a hang-up on a pty, bytes or no writer left on a pipe, or a file. It comes after the input record. Console input and every pipe and pty change wake the waits under `WAIT_STDIN`, and the collect re-reads fd 0. This is the terminal client's wait: `/bin/ssh` parks on its netd exchange and its stdin in one call (libnet `Session.park_or_stdin`), so neither a quiet connection nor an idle keyboard costs it a wake.
+
+`WaitSource.kind` says what `handle` is: 0 an object or endpoint, 1 (`SOURCE_FD`) an fd to read, 2 (`SOURCE_FD_ROOM`) an fd to write, 3 (`SOURCE_VM`) a virtual machine the caller made. They are read, not latched. An fd to read is ready when `poll` would give `POLLIN` or a hang-up; it is a pipe's read end or a pty, else `Errno.BadF`. An fd to write is ready when a write would take a byte or fail at once; it is a pipe's write end or a pty. A VM is ready while a started vCPU has halted, ended, or stopped at a hypercall its owner serves; `VcpuWait` in mode 1 takes that. This is `/bin/linux`'s wait.
 
 `syscall_handler` takes four arguments, so both waits pass a pointer to `WaitRequest`. `DrvIrqWait` also takes the IRQ handle. The handler copies the request and the source array into kernel memory before it clears a latch, and it checks the request and the out range with `uptr_check_write` so it can store `out_count`. The user source array is not written. A bad pointer, a `source_count` above 8, an `out_cap` of 0, or an `out_cap` above 8 returns `Errno.Inval` or `Errno.Fault` and consumes nothing. That errno does not write `out_count` and does not store to `out`. A handle the caller does not hold returns `Errno.Perm` and consumes nothing. After that validation, the handler collects into a kernel buffer, clears only the bits and inbox records it collected, and copies that buffer to `out`. The out range was checked first, so that copy is not a user fault on an unchecked pointer. If it faults anyway, the process dies and the consumed events die with it. They are not put back.
 
