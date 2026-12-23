@@ -115,7 +115,13 @@ passphrase ──Argon2id(salt, params)──► KEK (32 B, in the unlock client
   small for both regions, `EIO` when the device refuses. The client
   attaches both copies (`headers_attach`), so a torn primary falls back to
   the backup, and opens the lowest live keyslot, where the formatter puts
-  the passphrase.
+  the passphrase. A line that reads as a recovery code is tried on every
+  live slot first.
+- Regions 2 to 5 are a Goliath pool's four labels, 4 KiB each. A volume
+  with neither header whose label says the pool is sealed under a machine
+  key keeps the same keyslot record there ([`USERS.md`](USERS.md) part 2b).
+  The client opens it the same way and installs the master key itself, which
+  is the pool's machine key.
 - **Zeroization**: the unlock client wipes the passphrase and KEK before
   exit (a wipe the optimizer cannot elide); the kernel wipes the cipher
   key on lock or shutdown.
@@ -294,7 +300,9 @@ from it at boot (`kernel/src/fs/storage_detect.ritz`): the header magic at
 the start of the primary or the backup header region makes the volume
 encrypted, even when the header behind it does not parse, so a damaged
 header reaches the unlock client's error and is never claimed as a foreign
-disk or formatted by `storage-format`. `/sys/storage/state` reads `locked`
+disk or formatted by `storage-format`. A disk with no such magic whose pool
+labels say the pool is sealed waits for its machine key the same way, and is
+never formatted either. `/sys/storage/state` reads `locked`
 while the key is awaited and `mounted` once the pool is attached.
 
 The unlock prompt is a userspace program, not the compositor, for one

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Boot the shell image on an encrypted volume and on a plain one, and prove
-# from the serial console and QMP (tools/fde_session.py):
+# Boot the shell image on an encrypted volume, on a plain one and on a pool
+# sealed under a machine key, and prove from the serial console and QMP
+# (tools/fde_session.py):
 #
 #   write    `make fde-test`'s volume and its passphrase, typed at the unlock
 #            prompt: the volume mounts, rzsh prompts, /home takes a file, and
@@ -14,6 +15,10 @@
 #   plain    `make shell`'s disk, not encrypted: rzsh with no unlock stage.
 #            The same file's text is on this raw disk, so the check that it
 #            is not on the encrypted one can fail.
+#   sealed   a pool `goliath2 format --passphrase-file` made: `write` and
+#            `refuse` as above, then two boots into Prism, one with the
+#            passphrase and one with the recovery code the format printed,
+#            each to the greeter's login
 #
 # The machines are print-fde-qemu's and print-shell-qemu's, headless, booting
 # the OS image in out/<compiler>/<profile>/ in shell mode. The volume and its
@@ -21,11 +26,12 @@
 #
 # Usage: tools/test_fde_boot.sh     (or `make -C projects/indium fde-boot-test`)
 #        SKIP_BUILD=1      consume the existing out/<compiler>/<profile>/
-#                          image and cryptosec build
+#                          image and cryptosec and goliath builds
 #        BOOT_TIMEOUT=N    seconds to wait for each step (default 120; TCG: x4)
 #        KEEP_WORK=DIR     write the serial transcripts (fde-*.log) into DIR
 #        OVMF_CODE=F       OVMF firmware (default: search the usual paths)
 #        FDE_FORMAT=F      the formatter (default the Makefile's)
+#        GOLIATH2=F        the pool formatter (default goliath's build)
 #
 # Exit: 0 = every check passed; 1 = a check or the build failed; 3 = a
 # required tool is missing (SETUP ERROR).
@@ -57,7 +63,10 @@ fi
 os_out_build
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
     (cd "$ROOT_DIR" && ./rz build cryptosec) || fail "building cryptosec's fde_format failed"
+    (cd "$ROOT_DIR" && ./rz build goliath) || fail "building goliath2 failed"
 fi
+GOLIATH2="${GOLIATH2:-$ROOT_DIR/projects/goliath/build/debug/goliath2}"
+[ -x "$GOLIATH2" ] || setup_error "goliath2 not built: $GOLIATH2"
 
 indium_make() { make -s --no-print-directory -C "$INDIUM_DIR" "$@"; }
 
@@ -70,16 +79,28 @@ trap 'rm -rf "$WORK" "$SOCKS"' EXIT
 LOGS="${KEEP_WORK:-$WORK}"
 mkdir -p "$LOGS"
 
-ESP="$WORK/esp"
-mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
+# The greeter's art, which the driver tells its login by.
+python3 "$SCRIPT_DIR/prism_art.py" xrgb "$INDIUM_DIR/assets/indium.png" "$WORK/indium.xrgb" >/dev/null \
+    || fail "converting the greeter's art failed"
 python3 "$HARLAND_TOOLS/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    --output "$ESP/harland/initramfs.tar" >/dev/null || fail "mkinitramfs failed"
-cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
-cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
-indium_make print-shell-cmdline > "$ESP/harland/cmdline" || fail "make print-shell-cmdline failed"
-# print-fde-qemu's and print-shell-qemu's machines boot <volume>.img.
-python3 "$HARLAND_DIR/inventory/esp_image.py" build "$ESP.img" --no-readme --label HARLAND --dir "$ESP" >/dev/null \
-    || fail "building the boot volume failed"
+    --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
+    --file "$INDIUM_DIR/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png" \
+    --output "$WORK/initramfs.tar" >/dev/null || fail "mkinitramfs failed"
+
+# boot_volume DIR MODE: the image with print-MODE-cmdline's command line, as
+# DIR and DIR.img, which print-fde-qemu's and print-shell-qemu's machines boot.
+boot_volume() {
+    mkdir -p "$1/EFI/BOOT" "$1/harland"
+    ln -s "$WORK/initramfs.tar" "$1/harland/initramfs.tar"
+    cp "$LOADER_EFI" "$1/EFI/BOOT/BOOTX64.EFI"
+    cp "$KERNEL_ELF" "$1/harland/kernel.elf"
+    indium_make "print-$2-cmdline" > "$1/harland/cmdline" || fail "make print-$2-cmdline failed"
+    python3 "$HARLAND_DIR/inventory/esp_image.py" build "$1.img" --no-readme --label HARLAND \
+        --dir "$1" >/dev/null || fail "building the $2 boot volume failed"
+}
+ESP="$WORK/esp"
+boot_volume "$ESP" shell
+boot_volume "$WORK/unlock" unlock
 
 PASSPHRASE="$WORK/fde/passphrase"
 VOLUME="$WORK/fde/storage-test.raw"
@@ -91,10 +112,30 @@ indium_make "$PLAIN" SHELL_STORAGE="$PLAIN" || fail "make could not create the p
 MARKER="$(cd "$SCRIPT_DIR" && python3 -c 'import fde_session; print(fde_session.MARKER)')"
 [ -n "$MARKER" ] || fail "fde_session.py names no marker"
 
+# The sealed pool, at the small fixed Argon2id cost `make fde-test` uses, so
+# the guest's unlock does not depend on this host.
+SEALED="$WORK/sealed.raw"
+CODE="$WORK/recovery-code"
+"$GOLIATH2" --passphrase-file "$PASSPHRASE" --kdf-memory-kib 8192 --kdf-passes 1 --kdf-lanes 1 \
+    format "$SEALED" --size 512M > "$WORK/format.log" || fail "goliath2 could not format the sealed pool"
+# The prompt takes a code in either case, with or without its dashes; the
+# session types lower-case letters and digits.
+sed -n 's/^recovery code: //p' "$WORK/format.log" | tr -d '-' | tr 'A-Z' 'a-z' > "$CODE"
+[ -s "$CODE" ] || fail "goliath2 format printed no recovery code"
+
 QMP="$SOCKS/qmp"
-mapfile -t FDE_QEMU < <(indium_make print-fde-qemu OVMF_CODE="$OVMF_CODE" \
-    FDE_BOOT="$ESP" FDE_VOLUME="$VOLUME" FDE_QMP="$QMP")
-[ "${#FDE_QEMU[@]}" -gt 0 ] || fail "make print-fde-qemu gave no machine"
+# fde_machine BOOT DISK: print-fde-qemu's argv into MACHINE.
+fde_machine() {
+    mapfile -t MACHINE < <(indium_make print-fde-qemu OVMF_CODE="$OVMF_CODE" \
+        FDE_BOOT="$1" FDE_VOLUME="$2" FDE_QMP="$QMP")
+    [ "${#MACHINE[@]}" -gt 0 ] || fail "make print-fde-qemu gave no machine"
+}
+fde_machine "$ESP" "$VOLUME"
+FDE_QEMU=("${MACHINE[@]}")
+fde_machine "$ESP" "$SEALED"
+SEALED_QEMU=("${MACHINE[@]}")
+fde_machine "$WORK/unlock" "$SEALED"
+GREETER_QEMU=("${MACHINE[@]}")
 mapfile -t PLAIN_QEMU < <(indium_make print-shell-qemu OVMF_CODE="$OVMF_CODE" \
     SHELL_BOOT="$ESP" SHELL_STORAGE="$PLAIN")
 [ "${#PLAIN_QEMU[@]}" -gt 0 ] || fail "make print-shell-qemu gave no machine"
@@ -107,20 +148,22 @@ done
 if [ "$MODE" = TCG ]; then TIMEOUT=$((TIMEOUT * 4)); fi
 echo "boot: $MODE"
 
-# boot SESSION QEMU_ARGV...: one fde_session.py boot, logged to
-# fde-SESSION.log. A failure prints the serial tail and ends the test.
+# boot NAME SESSION SECRET_FILE [--sealed] QEMU_ARGV...: one fde_session.py
+# boot, logged to fde-NAME.log. A failure prints the serial tail and ends the
+# test.
 boot() {
-    local session="$1" log="$LOGS/fde-$1.log" rc
-    shift
-    echo "--- boot: $session"
-    python3 "$SCRIPT_DIR/fde_session.py" "$session" --log "$log" --serial "$SOCKS/con" \
-        --qmp "$QMP" --timeout "$TIMEOUT" --passphrase-file "$PASSPHRASE" \
+    local name="$1" session="$2" secret="$3" log="$LOGS/fde-$1.log" sealed=() rc
+    shift 3
+    if [ "$1" = --sealed ]; then sealed=(--sealed); shift; fi
+    echo "--- boot: $name"
+    python3 "$SCRIPT_DIR/fde_session.py" "$session" "${sealed[@]}" --log "$log" \
+        --serial "$SOCKS/con" --qmp "$QMP" --timeout "$TIMEOUT" --passphrase-file "$secret" \
         -- "$@" -display none -no-reboot
     rc=$?
     [ "$rc" -eq "$EXIT_SETUP" ] && setup_error "QEMU could not be started"
     bash "$HARLAND_TOOLS/kernel_complaints.sh" "$log" || rc=1
     if [ "$rc" -ne 0 ]; then
-        echo "----- serial tail ($session) -----"
+        echo "----- serial tail ($name) -----"
         tail -c 2000 "$log" 2>/dev/null | tr -d '\r'
         echo
         echo "-----------------------"
@@ -128,23 +171,36 @@ boot() {
     fi
 }
 
-boot write "${FDE_QEMU[@]}"
+boot write write "$PASSPHRASE" "${FDE_QEMU[@]}"
 if grep -aqF "$MARKER" "$VOLUME"; then
     fail "the text written to /home is readable on the encrypted volume"
 fi
 echo "PASS: the text written to /home is not readable on the raw volume"
 
 cp --sparse=always "$VOLUME" "$WORK/before.raw" || fail "could not copy the volume"
-boot refuse "${FDE_QEMU[@]}"
+boot refuse refuse "$PASSPHRASE" "${FDE_QEMU[@]}"
 cmp "$WORK/before.raw" "$VOLUME" || fail "a refused boot changed the volume"
 echo "PASS: the refused boot left the volume as it was"
 
-boot read "${FDE_QEMU[@]}"
+boot read read "$PASSPHRASE" "${FDE_QEMU[@]}"
 
-boot plain "${PLAIN_QEMU[@]}"
+boot plain plain "$PASSPHRASE" "${PLAIN_QEMU[@]}"
 qemu-img convert -O raw "$PLAIN" "$WORK/plain.raw" || fail "qemu-img convert failed"
 grep -aqF "$MARKER" "$WORK/plain.raw" \
     || fail "the text written to /home is not on the plain disk either: the encrypted volume's check proves nothing"
 echo "PASS: the same text is readable on the plain disk"
 
+boot sealed-write write "$PASSPHRASE" --sealed "${SEALED_QEMU[@]}"
+if grep -aqF "$MARKER" "$SEALED"; then
+    fail "the text written to /home is readable on the sealed pool"
+fi
+cp --sparse=always "$SEALED" "$WORK/before.raw" || fail "could not copy the sealed pool"
+boot sealed-refuse refuse "$PASSPHRASE" --sealed "${SEALED_QEMU[@]}"
+cmp "$WORK/before.raw" "$SEALED" || fail "a refused boot changed the sealed pool"
+echo "PASS: the refused boot left the sealed pool as it was"
+boot sealed-greeter greeter "$PASSPHRASE" --sealed "${GREETER_QEMU[@]}"
+boot sealed-recovery greeter "$CODE" --sealed "${GREETER_QEMU[@]}"
+boot sealed-read read "$CODE" --sealed "${SEALED_QEMU[@]}"
+
+echo "PASS: a sealed pool boots to the greeter with its passphrase or its recovery code, and halts on three wrong passphrases ($MODE)"
 echo "PASS: the encrypted volume opens with its passphrase and halts on three wrong ones, and a plain disk boots without the unlock stage ($MODE)"

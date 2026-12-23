@@ -1,7 +1,8 @@
 # The unlock client's slot reader against a fake volume: both copies attach,
 # a torn or unreadable primary falls back to the backup, a volume with no
 # header or no live slot is a named error, and an unreadable volume names
-# the kernel's refusal.
+# the kernel's refusal. A volume with no header is read as a pool: a sealed
+# one's keyslots come from the first of its labels that verifies.
 
 import ritzlib.errno { Errno }
 import ritzlib.harland.abi { HeaderRegion }
@@ -10,6 +11,8 @@ import ritzlib.result { Result }
 import cryptosec.fde_header {
     HEADER_MAX_BYTES, CipherId, Header, HeaderError, KdfId, KdfParams, Keyslot, MasterKey,
 }
+import goliath.label { FEATURE_ENCRYPTION, LABEL_BLOCK_SIZE, LABEL_KEYSLOTS_LEN, PoolLabel }
+import goliath.ref { HASH_ALG_BLAKE3 }
 import fde_slot { HeaderSource, SlotError, SlotInput, read_slot }
 
 const SECTOR_BYTES: u32 = 512
@@ -17,25 +20,38 @@ const PAYLOAD_SECTORS: u64 = 64
 # Both 64 KiB regions and the payload.
 const DEVICE_SECTORS: u64 = 128 * 2 + PAYLOAD_SECTORS
 
+const POOL_ID: [16]u8 = [0x31; 16]
+
 # A volume whose regions hold `primary` and `backup`; a refused region
-# answers `refusal` and writes nothing.
+# answers `refusal` and writes nothing. The labels from `first_label` on
+# hold `label`; the ones before it, all of them for NO_LABEL, are refused.
+const NO_LABEL: i64 = 4
+
 struct FakeVolume
     primary: [HEADER_MAX_BYTES]u8
     backup: [HEADER_MAX_BYTES]u8
     refuse_primary: bool
     refuse_backup: bool
     refusal: Errno
+    label: [LABEL_BLOCK_SIZE]u8
+    first_label: i64
 
 impl HeaderSource for FakeVolume
     fn read_region(self: @&FakeVolume, region: HeaderRegion, out: [u8]) -> Result<u64, Errno>
         let refused: bool = match region
             HeaderRegion.Primary => self.refuse_primary
             HeaderRegion.Backup => self.refuse_backup
+            HeaderRegion.Label0 => self.first_label > 0
+            HeaderRegion.Label1 => self.first_label > 1
+            HeaderRegion.Label2 => self.first_label > 2
+            HeaderRegion.Label3 => self.first_label > 3
         if refused
             return Err(self.refusal)
         let copy: [u8] = match region
             HeaderRegion.Primary => @self.primary
             HeaderRegion.Backup => @self.backup
+            HeaderRegion.Label0 | HeaderRegion.Label1 => @self.label
+            HeaderRegion.Label2 | HeaderRegion.Label3 => @self.label
         out.copy_from(copy.to(out.len))
         Ok(DEVICE_SECTORS)
 
@@ -62,7 +78,9 @@ fn volume_of(header: @Header) -> FakeVolume
         backup: [0; HEADER_MAX_BYTES],
         refuse_primary: false,
         refuse_backup: false,
-        refusal: Errno.Io
+        refusal: Errno.Io,
+        label: [0; LABEL_BLOCK_SIZE],
+        first_label: NO_LABEL,
     }
     header.encode(@volume.primary).unwrap()
     header.encode(@volume.backup).unwrap()
@@ -158,4 +176,90 @@ fn test_read_slot_names_the_kernels_refusal_when_neither_region_reads() -> i32
         _ =>
             assert false, "Unreadable"
     assert refusal_of(@&volume).message().eq("the volume's header regions cannot be read"), "its message"
+    0
+
+fn pool_label(incompat: u64) -> PoolLabel
+    PoolLabel {
+        hash_alg: HASH_ALG_BLAKE3,
+        compat: 0,
+        ro_compat: 0,
+        incompat: incompat,
+        pool_id: POOL_ID,
+        device_id: 0,
+        device_bytes: 1 << 30,
+        chunk_blocks: 4096,
+        hash: [0; 32],
+        keyslots: [0; LABEL_KEYSLOTS_LEN],
+    }
+
+# A volume with no FDE header whose labels all hold `label`.
+[[test_helper]]
+fn pool_volume(label: @PoolLabel) -> FakeVolume
+    let header: Header = header_with(1)
+    var volume: FakeVolume = volume_of(@header)
+    volume.primary = [0; HEADER_MAX_BYTES]
+    volume.backup = [0; HEADER_MAX_BYTES]
+    volume.first_label = 0
+    assert label.seal(@volume.label).is_ok(), "the label seals"
+    volume
+
+# A sealed pool's label with a keyslot in it.
+[[test_helper]]
+fn keyslotted_label() -> PoolLabel
+    let header: Header = Header.for_pool(POOL_ID, @MasterKey.from_bytes([0x20; 32]))
+    let slotted: Header = header.add_slot(live_slot(0x10)).unwrap()
+    match pool_label(FEATURE_ENCRYPTION).with_keyslots(@slotted)
+        Ok(label) => label
+        Err(_) =>
+            assert false, "the label takes the keyslots"
+            pool_label(0)
+
+[[test]]
+fn test_read_slot_finds_a_sealed_pools_keyslots_in_any_label() -> i32
+    let label: PoolLabel = keyslotted_label()
+    var volume: FakeVolume = pool_volume(@label)
+    for first in 0..4
+        volume.first_label = first
+        let slot: SlotInput = slot_of(@&volume)
+        assert slot.index == 0, "the passphrase slot"
+        assert slot.header.cipher().is_none(), "a pool's keyslots, for no cipher"
+    0
+
+[[test]]
+fn test_read_slot_names_a_sealed_pool_with_no_keyslots() -> i32
+    var volume: FakeVolume = pool_volume(@pool_label(FEATURE_ENCRYPTION))
+    match refusal_of(@&volume)
+        SlotError.NoKeyslot => pass
+        _ =>
+            assert false, "NoKeyslot"
+    0
+
+# A plain pool and a damaged label are volumes with nothing to unlock.
+[[test]]
+fn test_read_slot_finds_no_header_on_a_plain_pool_or_a_damaged_label() -> i32
+    var plain: FakeVolume = pool_volume(@pool_label(0))
+    let label: PoolLabel = keyslotted_label()
+    var damaged: FakeVolume = pool_volume(@label)
+    damaged.label[200] = damaged.label[200] ^ 1
+    let volumes: [2]@&FakeVolume = [@&plain, @&damaged]
+    for volume in volumes
+        match refusal_of(volume)
+            SlotError.Header(e) =>
+                match e
+                    HeaderError.NoValidHeader => pass
+                    _ =>
+                        assert false, "nothing to unlock"
+            _ =>
+                assert false, "a header refusal"
+    0
+
+# An encrypted volume with one good header copy never falls through to a
+# label its payload happens to hold.
+[[test]]
+fn test_read_slot_prefers_an_encrypted_volumes_header() -> i32
+    let label: PoolLabel = keyslotted_label()
+    var volume: FakeVolume = pool_volume(@label)
+    let header: Header = header_with(1)
+    header.encode(@volume.backup).unwrap()
+    assert slot_of(@&volume).header.cipher().is_some(), "the volume's own header"
     0

@@ -3586,12 +3586,13 @@ staging copy, and refuses a buffer of any other length.
 `block_key_wipe` asks BlockKeyWipe (241) to zero the installed key, so the
 next crypt read fails. `block_header_read` asks BlockHeaderRead (`0xB12`) for
 the start of the volume's primary or backup header region (its first or last
-64 KiB, `HeaderRegion` in `ritzlib.harland.abi`), which the unlock client
-parses; no sector outside the region is read.
+64 KiB, `HeaderRegion` in `ritzlib.harland.abi`), or of one of a Goliath
+pool's four labels (`Label0` to `Label3`, 4 KiB each), which the unlock
+client parses; no sector outside the region is read.
 
 | Function | Signature | What it does |
 |----------|-----------|--------------|
-| `block_header_read` | `fn(region: HeaderRegion, out: [u8]) -> Result<u64, Errno>` | Fill `out` from the region's start; `Ok` is the device's size in 512-byte sectors. `Err(Inval)` for an empty buffer or one past 64 KiB, `Err(Perm)` without `CAP_TYPE_BLOCK` with READ, `Err(NoDev)` with no volume or one too small for both regions, `Err(Io)` when the device refuses |
+| `block_header_read` | `fn(region: HeaderRegion, out: [u8]) -> Result<u64, Errno>` | Fill `out` from the region's start; `Ok` is the device's size in 512-byte sectors. `Err(Inval)` for an empty buffer or one past the region, `Err(Perm)` without `CAP_TYPE_BLOCK` with READ, `Err(NoDev)` with no volume or one too small for the region, `Err(Io)` when the device refuses |
 | `block_key_install` | `fn(key: [u8]) -> Result<(), Errno>` | Install `key` as the volume key; `Err(Inval)` unless it is 32 or 64 bytes, `Err(Perm)` without `CAP_TYPE_BLOCK` with WRITE |
 | `block_key_wipe` | `fn() -> Result<(), Errno>` | Zero the installed key; `Err(Perm)` without `CAP_TYPE_BLOCK` with WRITE |
 

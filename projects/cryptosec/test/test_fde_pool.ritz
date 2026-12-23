@@ -1,0 +1,208 @@
+# test/test_fde_pool.ritz - keyslots that wrap a Goliath machine key.
+#
+# A pool's keyslots are the volume header's record with no payload: the pool
+# id stands where the volume UUID does, and what a slot opens to is the
+# machine key itself. Slots are sealed with real Argon2id at a small cost and
+# opened through the unlock client's own calls.
+
+import ritzlib.endian
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import cryptosec.fde_format { FdeFormatError, PoolKeyslots, pool_keyslots }
+import cryptosec.fde_header
+import cryptosec.fde_recovery { RecoveryCode, RecoveryText }
+import cryptosec.fde_unlock {
+    CipherKey, MAX_PASSPHRASE_BYTES, UnlockError, unlock, unlock_typed
+}
+import cryptosec.mem { mem_eq }
+
+const PASSPHRASE: StrView = "correct horse battery staple"
+const DEVICE_SECTORS: u64 = 4096
+const SECTOR_BYTES: u32 = 512
+const CIPHER_OFF: i64 = 12
+const PAYLOAD_FIRST_OFF: i64 = 16
+const PAYLOAD_COUNT_OFF: i64 = 24
+
+fn pool_id() -> [16]u8
+    [0xC1; 16]
+
+fn machine_key() -> [32]u8
+    var key: [32]u8 = [0; 32]
+    for i in 0..32
+        key[i] = (0x60 + i) as u8
+    key
+
+fn cheap() -> KdfParams
+    KdfParams.new(64, 1, 1).unwrap()
+
+# The keyslots of a pool under machine_key(), opened by PASSPHRASE and a
+# recovery code.
+[[test_helper]]
+fn made() -> PoolKeyslots
+    let master: MasterKey = MasterKey.from_bytes(machine_key())
+    match pool_keyslots(pool_id(), @master, PASSPHRASE.as_bytes(), cheap())
+        Ok(slots) => slots
+        Err(why) =>
+            eprint("pool_keyslots: {why.describe().as_view()}\n")
+            assert false, "the keyslots are made"
+            unreachable("asserted")
+
+fn encoded(header: @Header) -> [HEADER_MAX_BYTES]u8
+    var out: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    header.encode(@out).unwrap()
+    out
+
+# A volume's header, with the same secret in the same place.
+fn volume_header() -> Header
+    Header.format(pool_id(), SECTOR_BYTES, 1000, CipherId.ChaCha20, KdfId.Argon2id,
+                  @MasterKey.from_bytes(machine_key())).unwrap()
+
+[[test_helper]]
+fn assert_machine_key(opened: Result<CipherKey, UnlockError>)
+    match opened
+        Ok(key) =>
+            var got: [32]u8 = [0; 32]
+            key.copy_to(@got).unwrap()
+            let want: [32]u8 = machine_key()
+            assert mem_eq(@got[0], @want[0], 32) == 1, "the machine key itself, not a derived one"
+        Err(why) =>
+            eprint("unlock: {why.message()}\n")
+            assert false, "the credential opens the machine key"
+
+[[test_helper]]
+fn assert_wrong(opened: Result<CipherKey, UnlockError>)
+    match opened
+        Ok(_) =>
+            assert false, "nothing opens"
+        Err(why) =>
+            assert why.message().eq("wrong passphrase"), "the refusal is named"
+
+# Fails unless parsing `bytes` as machine_key()'s pool is refused as `want`.
+[[test_helper]]
+fn assert_refused(bytes: [u8], want: StrView)
+    match pool_header_parse(bytes, pool_id())
+        Ok(_) =>
+            assert false, "the record is not this pool's keyslots"
+        Err(why) =>
+            assert why.message().eq(want), "refused for the reason named"
+
+[[test]]
+fn test_pool_keyslots_round_trip() -> i32
+    let made_slots: PoolKeyslots = made()
+    let bytes: [HEADER_MAX_BYTES]u8 = encoded(@made_slots.header)
+    match pool_header_parse(@bytes, pool_id())
+        Ok(header) =>
+            assert header.cipher().is_none(), "a pool names no payload cipher"
+            assert header.keyslot_count() == 2, "the passphrase and the recovery code"
+            assert header.generation() == 1, "the first write"
+            assert_machine_key(unlock(PASSPHRASE.as_bytes(), @header, 0))
+        Err(_) =>
+            assert false, "the record this module wrote parses"
+    0
+
+[[test]]
+fn test_pool_keyslots_and_a_volume_header_refuse_each_other() -> i32
+    let made_slots: PoolKeyslots = made()
+    let pool: [HEADER_MAX_BYTES]u8 = encoded(@made_slots.header)
+    match header_parse(@pool, DEVICE_SECTORS, SECTOR_BYTES)
+        Ok(_) =>
+            assert false, "a pool's keyslots are not a volume's header"
+        Err(why) =>
+            assert why.message().eq("unknown cipher"), "no payload cipher"
+    let volume: [HEADER_MAX_BYTES]u8 = encoded(@volume_header())
+    assert_refused(@volume, "unknown cipher")
+    0
+
+[[test]]
+fn test_pool_keyslots_refuse_another_pool_and_a_payload() -> i32
+    let made_slots: PoolKeyslots = made()
+    let bytes: [HEADER_MAX_BYTES]u8 = encoded(@made_slots.header)
+    match pool_header_parse(@bytes, [0xC2; 16])
+        Ok(_) =>
+            assert false, "another pool's keyslots"
+        Err(why) =>
+            assert why.message().eq("the keyslots are another pool's"), "the pool id is checked"
+    var first: [HEADER_MAX_BYTES]u8 = bytes
+    endian_write_u64_be(@first, PAYLOAD_FIRST_OFF, 128)
+    assert_refused(@first, "payload start mismatch")
+    var count: [HEADER_MAX_BYTES]u8 = bytes
+    endian_write_u64_be(@count, PAYLOAD_COUNT_OFF, 1)
+    assert_refused(@count, "payload start mismatch")
+    0
+
+[[test]]
+fn test_a_slot_does_not_move_between_a_pool_and_a_volume() -> i32
+    let made_slots: PoolKeyslots = made()
+    let slot: Keyslot = made_slots.header.slot(0).unwrap()
+    let volume: Header = volume_header().add_slot(slot).unwrap()
+    assert_wrong(unlock(PASSPHRASE.as_bytes(), @volume, 0))
+    0
+
+[[test]]
+fn test_a_typed_line_opens_by_passphrase_or_recovery_code() -> i32
+    let made_slots: PoolKeyslots = made()
+    let header: Header = made_slots.header
+    assert_machine_key(unlock_typed(PASSPHRASE.as_bytes(), @header, 0))
+    let text: RecoveryText = made_slots.recovery_code.text()
+    assert_machine_key(unlock_typed(text.as_view().as_bytes(), @header, 0))
+    var lower: [64]u8 = [0; 64]
+    var n: i64 = 0
+    for c in text.as_view()
+        if c != '-'
+            lower[n] = if c >= 'A' and c <= 'Z' then c + 32 else c
+            n += 1
+    assert_machine_key(unlock_typed(@lower, @header, 0))
+    0
+
+[[test]]
+fn test_a_wrong_line_opens_nothing() -> i32
+    let made_slots: PoolKeyslots = made()
+    let header: Header = made_slots.header
+    assert_wrong(unlock_typed("correct horse battery stapl", @header, 0))
+    let other: RecoveryCode = RecoveryCode.from_secret([7; 32])
+    let text: RecoveryText = other.text()
+    assert_wrong(unlock_typed(text.as_view().as_bytes(), @header, 0))
+    0
+
+[[test]]
+fn test_a_recovery_code_kept_as_the_passphrase_still_opens() -> i32
+    let code: RecoveryCode = RecoveryCode.from_secret([9; 32])
+    let text: RecoveryText = code.text()
+    let line: [u8] = text.as_view().as_bytes()
+    let master: MasterKey = MasterKey.from_bytes(machine_key())
+    let slots: PoolKeyslots = pool_keyslots(pool_id(), @master, line, cheap()).unwrap()
+    assert_machine_key(unlock_typed(line, @slots.header, 0))
+    0
+
+[[test]]
+fn test_a_recovery_code_skips_an_empty_slot() -> i32
+    let made_slots: PoolKeyslots = made()
+    let header: Header = made_slots.header.remove_slot(0).unwrap()
+    let text: RecoveryText = made_slots.recovery_code.text()
+    assert_machine_key(unlock_typed(text.as_view().as_bytes(), @header, 1))
+    0
+
+[[test]]
+fn test_pool_keyslots_refuse_a_passphrase_the_prompt_would() -> i32
+    let master: MasterKey = MasterKey.from_bytes(machine_key())
+    let long: [129]u8 = ['a'; 129]
+    assert long.len == MAX_PASSPHRASE_BYTES + 1, "one past the prompt"
+    match pool_keyslots(pool_id(), @master, @long, cheap())
+        Err(why) =>
+            match why
+                FdeFormatError.PassphraseTooLong(n) =>
+                    assert n == 129, "the length is named"
+                _ =>
+                    assert false, "refused as too long"
+        Ok(_) =>
+            assert false, "129 bytes cannot be typed"
+    match pool_keyslots(pool_id(), @master, "", cheap())
+        Err(why) =>
+            match why
+                FdeFormatError.EmptyPassphrase => pass
+                _ =>
+                    assert false, "refused as empty"
+        Ok(_) =>
+            assert false, "an empty passphrase protects nothing"
+    0

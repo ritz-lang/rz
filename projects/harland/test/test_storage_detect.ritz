@@ -9,6 +9,10 @@ import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import syscall.errno { Errno }
+import goliath.label { FEATURE_ENCRYPTION, LABEL_KEYSLOTS_LEN, PoolLabel }
+import goliath.pool { pool_cover_bytes }
+import goliath.ref { HASH_ALG_BLAKE3 }
+import goliath.uberblock_ring { label_byte }
 import cryptosec.fde_header { HEADER_REGION_BYTES }
 import fs.storage_detect {
     SectorRead, StorageMode, StorageState, DETECT_SECTOR_BYTES, detect_storage_mode, storage_state
@@ -155,6 +159,67 @@ fn test_storage_detect_tiny_device_reads_only_the_primary() -> i32
     assert detect_storage_mode(@&d) == StorageMode.Encrypted
     0
 
+# The smallest disk a pool is formatted on.
+const POOL_SECTORS: u64 = 40960
+
+# Write label `n` of a pool with the incompat features `incompat`.
+[[test_helper]]
+fn put_label(d: @&FakeDisk, n: i64, incompat: u64)
+    let bytes: i64 = pool_cover_bytes(d.sectors as i64 * DETECT_SECTOR_BYTES)
+    let label = PoolLabel {
+        hash_alg: HASH_ALG_BLAKE3,
+        compat: 0,
+        ro_compat: 0,
+        incompat: incompat,
+        pool_id: [7; 16],
+        device_id: 0,
+        device_bytes: bytes as u64,
+        chunk_blocks: 4096,
+        hash: [0; 32],
+        keyslots: [0; LABEL_KEYSLOTS_LEN],
+    }
+    var block: [4096]u8 = [0; 4096]
+    assert label.seal(@block).is_ok(), "the label seals"
+    let at: i64 = label_byte(bytes, n).unwrap_or(-1)
+    assert at > 0, "the disk has the label"
+    put(d, (at / DETECT_SECTOR_BYTES) as u64, @block)
+
+# A pool under a machine key waits for it, whichever one label survives.
+[[test]]
+fn test_storage_detect_any_label_of_a_sealed_pool_is_sealed() -> i32
+    for n in 0..4
+        var d = disk(POOL_SECTORS)
+        put_label(@&d, n, FEATURE_ENCRYPTION)
+        assert detect_storage_mode(@&d) == StorageMode.Sealed, "one label is enough"
+    0
+
+[[test]]
+fn test_storage_detect_plain_pool_label_is_plain() -> i32
+    var d = disk(POOL_SECTORS)
+    put_label(@&d, 0, 0)
+    assert detect_storage_mode(@&d) == StorageMode.Plain
+    0
+
+# A label that does not verify says nothing about its pool.
+[[test]]
+fn test_storage_detect_damaged_sealed_label_is_plain() -> i32
+    var d = disk(POOL_SECTORS)
+    put_label(@&d, 0, FEATURE_ENCRYPTION)
+    let bytes: i64 = pool_cover_bytes(POOL_SECTORS as i64 * DETECT_SECTOR_BYTES)
+    let at: i64 = label_byte(bytes, 0).unwrap_or(0) + 4000
+    d.data[at] = 1
+    assert detect_storage_mode(@&d) == StorageMode.Plain
+    0
+
+# An encrypted volume is one whatever a stale label inside it says.
+[[test]]
+fn test_storage_detect_header_magic_outranks_a_label() -> i32
+    var d = disk(POOL_SECTORS)
+    put_label(@&d, 0, FEATURE_ENCRYPTION)
+    put(@&d, 0, @FDE_MAGIC)
+    assert detect_storage_mode(@&d) == StorageMode.Encrypted
+    0
+
 [[test]]
 fn test_storage_state_names() -> i32
     assert StorageState.NoDevice.name().eq("none")
@@ -174,6 +239,8 @@ fn test_storage_state_follows_the_mount() -> i32
     assert storage_state(false, StorageMode.Plain, true, false, false) == StorageState.NoDevice
     assert storage_state(true, StorageMode.Plain, false, false, false) == StorageState.Plain
     assert storage_state(true, StorageMode.Encrypted, false, false, false) == StorageState.Locked
+    assert storage_state(true, StorageMode.Sealed, false, false, false) == StorageState.Locked
+    assert storage_state(true, StorageMode.Sealed, true, true, false) == StorageState.Mounted
     assert storage_state(true, StorageMode.Plain, true, true, false) == StorageState.Mounted
     assert storage_state(true, StorageMode.Encrypted, true, true, false) == StorageState.Mounted
     assert storage_state(true, StorageMode.Plain, true, true, true) == StorageState.ReadOnly

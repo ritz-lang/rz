@@ -13,13 +13,17 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
 import ritzlib.string { String }
 import ritzlib.span { span_from_vec }
+import syscall.errno { Errno }
 import klog { klog, klog_dec, klog_uptime_ns }
 import goliath.block_store { BlockDevice, BLOCK_SECTOR_SIZE }
 import goliath.combined_writes { CombinedWrites }
 import goliath.uberblock_ring { LabelDevice, DeviceError }
 import goliath.pool { FormatOptions, PoolError, pool_cover_bytes, pool_format }
 import goliath.txg { Groups }
-import goliath.pool_mount { PoolDevices, MountError, MountMode, Mounted, pool_label, pool_mount }
+import goliath.pool_key { MachineKey }
+import goliath.pool_mount {
+    PoolDevices, MountError, MountMode, Mounted, pool_label, pool_mount, pool_mount_sealed,
+}
 import goliath.pool_space { PoolSpace }
 import goliath.scrub { ScrubStep, ScrubError, scrub_step }
 import goliath.chunk { ChunkItem }
@@ -170,8 +174,33 @@ pub enum G2Error
     NoPool              # no label of the disk verifies: nothing here is a pool
     TooSmall            # the disk holds no whole chunk
     Damaged             # a pool, but its newest state does not open
-    Sealed              # a pool under a machine key, which the kernel does not hold
+    Sealed              # a pool under a machine key, and none was given
+    WrongKey            # the machine key is not the pool's
+    NoRandom            # no salt could be drawn for the keys this mount writes under
     Io
+
+impl G2Error
+    # Why a disk that should hold a pool does not open, as the log says it.
+    pub fn text(self: G2Error) -> StrView
+        match self
+            G2Error.NoPool => "its disk's labels do not verify"
+            G2Error.TooSmall => "its disk is too small to be a pool"
+            G2Error.Damaged => "its pool is damaged"
+            G2Error.Sealed => "its pool is sealed"
+            G2Error.WrongKey => "its pool is sealed under another key"
+            G2Error.NoRandom => "no random source to seal its writes with"
+            G2Error.Io => "its disk does not read"
+
+    # What BlockKeyInstall returns for a sealed pool that did not open: Perm
+    # without a key, Acces for another pool's, NoDev with no random source,
+    # Io for a pool that is damaged or does not read.
+    pub fn errno(self: G2Error) -> Errno
+        match self
+            G2Error.Sealed => Errno.Perm
+            G2Error.WrongKey => Errno.Acces
+            G2Error.NoRandom => Errno.NoDev
+            G2Error.NoPool | G2Error.TooSmall => Errno.Io
+            G2Error.Damaged | G2Error.Io => Errno.Io
 
 fn mount_error(why: MountError) -> G2Error
     match why
@@ -188,8 +217,15 @@ fn mount_error(why: MountError) -> G2Error
         MountError.NoState(_) => G2Error.Damaged
         MountError.NeedsKey => G2Error.Sealed
         MountError.NotSealed => G2Error.Damaged
-        MountError.KeyRefused => G2Error.Sealed
-        MountError.Key(_) => G2Error.Sealed
+        MountError.KeyRefused => G2Error.WrongKey
+        MountError.Key(_) => G2Error.Damaged
+
+# What opens a sealed pool: its machine key, and where each mount draws the
+# salt of the keys it writes under. A salt used twice would repeat nonces,
+# so every mount of the pool draws its own.
+pub struct PoolSecret
+    key: MachineKey
+    draw: fn() -> Option<[16]u8>
 
 # The volume over `groups`, mounted read-only: the intent log is not
 # replayed and every change the volume is asked for is refused.
@@ -205,7 +241,22 @@ fn read_only_volume(
         Ok(opened) => Ok(KernelVolume { v: opened, read_only: true })
         Err(_) => Err(G2Error.Damaged)
 
-fn open_pool(disk: KernelDisk) -> Result<Mounted<PoolDisk>, G2Error>
+# The pool on `devs`, under `secret` when it has one.
+fn mount_with(devs: Vec<PoolDisk>,
+              secret: Option<@PoolSecret>) -> Result<Mounted<PoolDisk>, G2Error>
+    let mounted: Result<Mounted<PoolDisk>, MountError> = match secret
+        Some(held) =>
+            let draw: fn() -> Option<[16]u8> = held.draw
+            match draw()
+                Some(salt) => pool_mount_sealed<PoolDisk>(devs, @held.key, salt)
+                None => return Err(G2Error.NoRandom)
+        None => pool_mount<PoolDisk>(devs)
+    match mounted
+        Ok(m) => Ok(m)
+        Err(why) => Err(mount_error(why))
+
+fn open_pool(disk: KernelDisk,
+             secret: Option<@PoolSecret>) -> Result<Mounted<PoolDisk>, G2Error>
     var source: KernelDisk = disk
     source.last_report_ns = klog_uptime_ns()
     source.mounting = source.last_report_ns != 0
@@ -213,9 +264,7 @@ fn open_pool(disk: KernelDisk) -> Result<Mounted<PoolDisk>, G2Error>
         klog("[g2] Opening pool and checking retained states\n")
     var devs: Vec<PoolDisk> = vec_new<PoolDisk>()
     devs.push(CombinedWrites.new(source))
-    var mounted: Mounted<PoolDisk> = match pool_mount<PoolDisk>(devs)
-        Ok(m) => m
-        Err(why) => return Err(mount_error(why))
+    var mounted: Mounted<PoolDisk> = mount_with(devs, secret)?
     mounted.groups.device().device(0).device().finish_mount()
     Ok(mounted)
 
@@ -224,8 +273,9 @@ fn open_pool(disk: KernelDisk) -> Result<Mounted<PoolDisk>, G2Error>
 # change is refused with VolumeError.ReadOnly (Errno.RoFs at /var) until
 # `goliath2 rollback`. So does one whose intent log lost a synced change,
 # at its newest state.
-fn volume_of(dev: *BlockDevice, now: i64) -> Result<KernelVolume, G2Error>
-    var mounted: Mounted<PoolDisk> = open_pool(KernelDisk.new(dev))?
+fn volume_of(dev: *BlockDevice, secret: Option<@PoolSecret>,
+             now: i64) -> Result<KernelVolume, G2Error>
+    var mounted: Mounted<PoolDisk> = open_pool(KernelDisk.new(dev), secret)?
     let reason: String = mounted.mode.message()
     match mounted.mode
         MountMode.ReadOnly(_) => read_only_volume(mounted.groups, reason.as_view(), now)
@@ -237,13 +287,14 @@ fn volume_of(dev: *BlockDevice, now: i64) -> Result<KernelVolume, G2Error>
                     Ok(KernelVolume { v: opened, read_only: false })
                 Err(why) =>
                     match why
-                        VolumeError.LogDamaged => unreplayed_volume(dev, why.phrase(), now)
+                        VolumeError.LogDamaged => unreplayed_volume(dev, secret, why.phrase(), now)
                         _ => Err(G2Error.Damaged)
 
 # The pool on `dev` read-only at its last commit, its damaged log left as it
 # is on the disk.
-fn unreplayed_volume(dev: *BlockDevice, why: StrView, now: i64) -> Result<KernelVolume, G2Error>
-    var mounted: Mounted<PoolDisk> = open_pool(KernelDisk.new(dev))?
+fn unreplayed_volume(dev: *BlockDevice, secret: Option<@PoolSecret>, why: StrView,
+                     now: i64) -> Result<KernelVolume, G2Error>
+    var mounted: Mounted<PoolDisk> = open_pool(KernelDisk.new(dev), secret)?
     mounted.groups.refuse_writes()
     read_only_volume(mounted.groups, why, now)
 
@@ -268,7 +319,13 @@ pub fn log_torn_write(v: @Volume<PoolDevices<PoolDisk>, PoolSpace>)
 # it. NoPool when no label of the disk verifies, which is what a blank disk
 # and a Goliath 1 image look like.
 pub fn g2_open(dev: *BlockDevice, now: i64) -> Result<KernelVolume, G2Error>
-    volume_of(dev, now)
+    volume_of(dev, None, now)
+
+# g2_open of a pool sealed under `secret`, which is lent for the open.
+# WrongKey when the key is not the pool's, NoRandom when no salt can be drawn.
+pub fn g2_open_sealed(dev: *BlockDevice, secret: @PoolSecret,
+                      now: i64) -> Result<KernelVolume, G2Error>
+    volume_of(dev, Some(secret), now)
 
 # A new, empty pool on all of `dev`, replacing whatever it held, opened.
 pub fn g2_format(dev: *BlockDevice, now: i64) -> Result<KernelVolume, G2Error>
@@ -286,7 +343,7 @@ pub fn g2_format(dev: *BlockDevice, now: i64) -> Result<KernelVolume, G2Error>
                 PoolError.TooSmall(_) => return Err(G2Error.TooSmall)
                 PoolError.Io(_) => return Err(G2Error.Io)
                 _ => return Err(G2Error.Damaged)
-    volume_of(dev, now)
+    volume_of(dev, None, now)
 
 # The id of the pool on `dev`: the first of its labels that verifies. None
 # when none does: a blank disk, an ESP, an initramfs image.
@@ -301,7 +358,7 @@ pub fn g2_pool_id(dev: *BlockDevice) -> Option<[16]u8>
 # not replayed and every change is refused (the root pool, which the host
 # built and nothing here writes).
 pub fn g2_open_read_only(dev: *BlockDevice, now: i64) -> Result<KernelVolume, G2Error>
-    var mounted: Mounted<PoolDisk> = open_pool(KernelDisk.new(dev))?
+    var mounted: Mounted<PoolDisk> = open_pool(KernelDisk.new(dev), None)?
     mounted.groups.refuse_writes()
     match Volume.open(mounted.groups, now)
         Ok(opened) => Ok(KernelVolume { v: opened, read_only: true })

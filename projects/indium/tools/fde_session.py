@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Drive one boot of a machine whose storage disk may be encrypted.
+"""Drive one boot of a machine whose storage disk may need a key.
 
 test_fde_boot.sh runs this once per boot. COM1 is a unix socket this listens
 on (shell_session.Console); the passphrase is typed on the guest's keyboard
 through QMP send-key, one key at a time, each once the screen has changed for
 the one before, and is read from a file: it is never in argv.
 
-  fde_session.py write|read|refuse|plain --log LOG --serial SOCK --qmp SOCK
+  fde_session.py SESSION [--sealed] --log LOG --serial SOCK --qmp SOCK
                  --timeout S [--passphrase-file F] -- QEMU ARGV...
 
   write    the right passphrase: the unlock stage, then rzsh with
@@ -17,8 +17,14 @@ the one before, and is read from a file: it is never in argv.
            keys wiped, a power-off
   plain    a plain disk: rzsh with no unlock stage, the disk mounted, MARKER
            written; `exit` powers off with no key installed
+  greeter  the right passphrase, or the recovery code in the file's place,
+           on a machine that boots into Prism: the greeter's login is drawn.
+           The one boot that is stopped, not powered off.
 
-QEMU's argv must open its QMP server at --qmp. Every boot must end in the
+--sealed says the disk is a pool sealed under a machine key, not an encrypted
+volume: the kernel names the two differently.
+
+QEMU's argv must open its QMP server at --qmp. Every other boot must end in the
 guest's own power-off: QMP's SHUTDOWN event says guest-shutdown, where a reset
 (a reboot loop, a triple fault) says guest-reset, and QEMU exits 0.
 
@@ -35,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 HARLAND_TOOLS = Path(__file__).resolve().parents[2] / "harland" / "tools"
@@ -42,6 +49,7 @@ sys.path.insert(0, str(HARLAND_TOOLS))
 
 import shell_session as ss  # noqa: E402
 from fbcon_screen import Qmp, read_ppm  # noqa: E402
+import prism_m1  # noqa: E402
 
 EXIT_FAIL = 1
 EXIT_SETUP = 3
@@ -52,8 +60,19 @@ MARKER_FILE = "/home/fde-check"
 
 CLIENT = b"fde_unlock:"
 ASKING = b"fde_unlock: the volume header opens at keyslot "
-WAITING = b"Persistent storage (encrypted; waiting for the volume key)"
-ATTACHED = b"kfs: the encrypted volume is attached"
+
+
+@dataclass(frozen=True)
+class Locked:
+    """What the kernel logs of one kind of disk that needs a key."""
+    waiting: bytes
+    opened: bytes
+
+
+ENCRYPTED = Locked(b"Persistent storage (encrypted; waiting for the volume key)",
+                   b"kfs: the encrypted volume is attached")
+SEALED = Locked(b"Persistent storage (sealed pool; waiting for the machine key)",
+                b"kfs: the sealed pool is unlocked")
 WIPED = b"[fde] block keys wiped before poweroff: "
 # A key as the kernel's input driver logs it under the `log-input` boot word:
 # at the unlock prompt, a character of the passphrase.
@@ -95,8 +114,8 @@ def refusal_problems(serial: bytes) -> list[str]:
         problems.append(f"not on serial in this order: {[m.decode() for m in REFUSED]}")
     if ss.PROMPT in serial:
         problems.append("rzsh prompted over a locked volume")
-    if ATTACHED in serial:
-        problems.append("the volume was attached")
+    if any(kind.opened in serial for kind in (ENCRYPTED, SEALED)):
+        problems.append("the volume was opened")
     if ss.FATAL.search(serial):
         problems.append("the kernel panicked or took an exception")
     return problems
@@ -220,7 +239,8 @@ class Boot:
     """One running machine: its console, its QMP socket and its process."""
 
     def __init__(self, con: ss.Console, qmp: Qmp, proc: subprocess.Popen,
-                 keyboard: Keyboard, timeout: float):
+                 keyboard: Keyboard, timeout: float, disk: Locked):
+        self.disk = disk
         self.con = con
         self.qmp = qmp
         self.proc = proc
@@ -243,8 +263,8 @@ class Boot:
 
     def wait_for_prompt(self) -> None:
         self.expect(ASKING, "the unlock stage")
-        if WAITING not in self.con.seen:
-            raise Failure(f"the kernel never logged {WAITING.decode()!r}")
+        if self.disk.waiting not in self.con.seen:
+            raise Failure(f"the kernel never logged {self.disk.waiting.decode()!r}")
         if ss.PROMPT in self.con.seen:
             raise Failure("rzsh prompted before the volume was unlocked")
         self.keyboard.wait_for_prompt()
@@ -269,13 +289,17 @@ class Boot:
         print(f"PASS: `exit` powers the machine off, block keys wiped: {key.decode()} installed")
 
 
-def unlock(boot: Boot, passphrase: str) -> None:
+def type_passphrase(boot: Boot, passphrase: str) -> None:
     boot.wait_for_prompt()
     boot.keyboard.type_text(passphrase)
     boot.keyboard.submit()
+
+
+def unlock(boot: Boot, passphrase: str) -> None:
+    type_passphrase(boot, passphrase)
     boot.expect(ss.PROMPT, "rzsh after the right passphrase")
-    if ATTACHED not in boot.con.seen:
-        raise Failure(f"rzsh prompted and the kernel never logged {ATTACHED.decode()!r}")
+    if boot.disk.opened not in boot.con.seen:
+        raise Failure(f"rzsh prompted and the kernel never logged {boot.disk.opened.decode()!r}")
     print("PASS: the right passphrase unlocks the volume and rzsh prompts")
     boot.run("cat /sys/storage/state", ["mounted"])
 
@@ -314,9 +338,23 @@ def refuse_boot(boot: Boot, passphrase: str) -> None:
     print("PASS: three wrong passphrases: the named failure, no session, no key, a power-off")
 
 
+def is_login(ppm: bytes) -> bool:
+    return prism_m1.greeter_screen(prism_m1.Frame(*read_ppm(ppm))) == "login"
+
+
+def greeter_boot(boot: Boot, passphrase: str) -> None:
+    type_passphrase(boot, passphrase)
+    boot.expect(boot.disk.opened, "the kernel's mount")
+    boot.keyboard.settled(is_login, "the greeter's login")
+    if ss.FATAL.search(boot.con.seen):
+        raise Failure("the kernel panicked or took an exception")
+    print("PASS: the disk unlocks and Prism draws the greeter's login")
+    boot.qmp.call("quit")
+
+
 def plain_boot(boot: Boot, _passphrase: str) -> None:
     boot.expect(ss.PROMPT, "rzsh on a plain disk")
-    if CLIENT in boot.con.seen or WAITING in boot.con.seen:
+    if CLIENT in boot.con.seen or boot.disk.waiting in boot.con.seen:
         raise Failure("the unlock stage ran on a plain disk")
     print("PASS: a plain disk boots to rzsh with no unlock stage")
     boot.run("cat /sys/storage/state", ["mounted"])
@@ -324,7 +362,8 @@ def plain_boot(boot: Boot, _passphrase: str) -> None:
     boot.exit_shell(b"none")
 
 
-SESSIONS = {"write": write_boot, "read": read_boot, "refuse": refuse_boot, "plain": plain_boot}
+SESSIONS = {"write": write_boot, "read": read_boot, "refuse": refuse_boot,
+            "plain": plain_boot, "greeter": greeter_boot}
 
 
 def drive(args: argparse.Namespace, passphrase: str, srv: socket.socket,
@@ -337,7 +376,8 @@ def drive(args: argparse.Namespace, passphrase: str, srv: socket.socket,
     with open(args.log, "wb") as log:
         con = ss.Console(conn, log)
         keyboard = Keyboard(qmp, con, shot, args.timeout)
-        SESSIONS[args.session](Boot(con, qmp, proc, keyboard, args.timeout), passphrase)
+        disk = SEALED if args.sealed else ENCRYPTED
+        SESSIONS[args.session](Boot(con, qmp, proc, keyboard, args.timeout, disk), passphrase)
         if args.session == "plain":
             return
         problems = leak_problems(con.seen, passphrase)
@@ -349,6 +389,7 @@ def drive(args: argparse.Namespace, passphrase: str, srv: socket.socket,
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("session", choices=sorted(SESSIONS))
+    ap.add_argument("--sealed", action="store_true")
     ap.add_argument("--log", required=True)
     ap.add_argument("--serial", required=True)
     ap.add_argument("--qmp", required=True)

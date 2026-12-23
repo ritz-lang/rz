@@ -3,24 +3,37 @@
 # The volume's first and last BLOCK_HEADER_REGION_BYTES are its primary and
 # backup FDE headers, stored in the clear (docs/FULL_DISK_ENCRYPTION.md,
 # "On-disk header and keyslots"). BlockHeaderRead copies the start of one
-# region to the unlock client, which parses it. This module is the bounds
-# check and the copy, behind SectorRead so a host test drives it with a fake
-# device: every sector it asks for lies inside the region named, so the
-# payload between the two is never read.
+# region to the unlock client, which parses it. A sealed pool on a volume
+# without them keeps its keyslots in its four labels, which are regions too.
+# This module is the bounds check and the copy, behind SectorRead so a host
+# test drives it with a fake device: every sector it asks for lies inside
+# the region named. The labels' places are fixed, so on a volume that holds
+# no pool a label region is 4 KiB of whatever is there: an encrypted volume's
+# ciphertext, never its text.
 
-import ritzlib.harland.abi { BLOCK_HEADER_REGION_BYTES, BLOCK_SECTOR_BYTES, HeaderRegion }
+import ritzlib.harland.abi {
+    BLOCK_HEADER_REGION_BYTES, BLOCK_LABEL_BYTES, BLOCK_SECTOR_BYTES, HeaderRegion,
+}
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import goliath.pool { pool_cover_bytes }
+import goliath.uberblock_ring { label_byte }
 import fs.storage_detect { SectorRead }
 
 const REGION_SECTORS: u64 = (BLOCK_HEADER_REGION_BYTES / BLOCK_SECTOR_BYTES) as u64
+
+# Every region the ABI names.
+const REGIONS: [6]HeaderRegion = [
+    HeaderRegion.Primary, HeaderRegion.Backup,
+    HeaderRegion.Label0, HeaderRegion.Label1, HeaderRegion.Label2, HeaderRegion.Label3,
+]
 
 # Why a header region was not read.
 pub enum HeaderReadError
     # The buffer is empty or longer than one region: its length.
     BadLength(i64)
-    # No storage device, or one without room for both regions and a payload
-    # sector.
+    # No storage device, or one without room for both headers and a payload
+    # sector, or, for a label, for a pool.
     NoDevice
     # The device refused the read of this sector.
     Io(u64)
@@ -28,21 +41,38 @@ pub enum HeaderReadError
 # The region BlockHeaderRead's first argument names, or None for a number
 # the ABI does not.
 pub fn header_region(raw: u64) -> Option<HeaderRegion>
-    if raw == HeaderRegion.Primary as u64
-        return Some(HeaderRegion.Primary)
-    if raw == HeaderRegion.Backup as u64
-        return Some(HeaderRegion.Backup)
+    for region in REGIONS
+        if raw == region as u64
+            return Some(region)
     None
 
+# The bytes of `region` a read may ask for.
+fn region_bytes(region: HeaderRegion) -> i64
+    match region
+        HeaderRegion.Primary | HeaderRegion.Backup => BLOCK_HEADER_REGION_BYTES
+        HeaderRegion.Label0 | HeaderRegion.Label1 => BLOCK_LABEL_BYTES
+        HeaderRegion.Label2 | HeaderRegion.Label3 => BLOCK_LABEL_BYTES
+
+# The first sector of pool label `n` on a device of `sectors` sectors.
+fn label_start(n: i64, sectors: u64) -> Result<u64, HeaderReadError>
+    match label_byte(pool_cover_bytes(sectors as i64 * BLOCK_SECTOR_BYTES), n)
+        Some(at) => Ok((at / BLOCK_SECTOR_BYTES) as u64)
+        None => Err(HeaderReadError.NoDevice)
+
 # The first sector of `region` on a device of `sectors` sectors: 0 for the
-# primary, the start of the last 64 KiB for the backup. Err(NoDevice) when
-# the two regions and one payload sector do not fit.
+# primary, the start of the last 64 KiB for the backup, and for a label
+# where a pool on the device keeps it. Err(NoDevice) when the two headers
+# and one payload sector do not fit, or a label's pool does not.
 pub fn header_region_start(region: HeaderRegion, sectors: u64) -> Result<u64, HeaderReadError>
     if sectors < REGION_SECTORS * 2 + 1
         return Err(HeaderReadError.NoDevice)
     match region
         HeaderRegion.Primary => Ok(0)
         HeaderRegion.Backup => Ok(sectors - REGION_SECTORS)
+        HeaderRegion.Label0 => label_start(0, sectors)
+        HeaderRegion.Label1 => label_start(1, sectors)
+        HeaderRegion.Label2 => label_start(2, sectors)
+        HeaderRegion.Label3 => label_start(3, sectors)
 
 # Fill `out` from the start of `region` of `dev`. Ok is the device's size in
 # sectors. Err(BadLength) for an empty buffer or one past the region, before
@@ -50,7 +80,7 @@ pub fn header_region_start(region: HeaderRegion, sectors: u64) -> Result<u64, He
 # the first sector the device refused, with `out` filled up to it.
 pub fn header_read<D: SectorRead>(dev: @&D, region: HeaderRegion,
                                   out: [u8]) -> Result<u64, HeaderReadError>
-    if out.len == 0 or out.len > BLOCK_HEADER_REGION_BYTES
+    if out.len == 0 or out.len > region_bytes(region)
         return Err(HeaderReadError.BadLength(out.len))
     let sectors: u64 = dev.sectors()
     let first: u64 = header_region_start(region, sectors)?

@@ -200,6 +200,42 @@ expect g2_key_none   nonzero '--key takes'      -- "$G2" check "$TMP/sealed.img"
 expect g2_key_plain  nonzero 'not sealed'       -- "$G2" check "$TMP/pool2.img" --key "$TMP/machine.key"
 expect g2_key_damage 0       '^$'               -- "$G2" damage "$TMP/sealed.img" --key "$TMP/machine.key"
 expect g2_key_rollback nonzero 'nothing to roll back' -- "$G2" rollback "$TMP/sealed.img" --key "$TMP/machine.key"
+# A pool opened by a passphrase: format prints its recovery code once, both
+# open it, and nothing else does. The image holds neither.
+KDF="--kdf-memory-kib 64 --kdf-passes 1 --kdf-lanes 1"
+printf 'correct horse\n' > "$TMP/pass"
+printf 'incorrect horse\n' > "$TMP/badpass"
+printf 'two\nlines\n' > "$TMP/twolines"
+head -c 129 /dev/zero | tr '\0' a > "$TMP/longpass"
+# shellcheck disable=SC2086  # the options are words
+"$G2" format "$TMP/locked.img" --size 20M --passphrase-file "$TMP/pass" $KDF > "$TMP/code.out" \
+    && echo "ok: g2_pass_format" || fail "g2_pass_format"
+sed -n 's/^recovery code: //p' "$TMP/code.out" > "$TMP/code"
+grep -Eq '^([0-9A-Z]{8}-){7}[0-9A-Z]{8}$' "$TMP/code" && echo "ok: g2_pass_code" \
+    || fail "g2_pass_code: $(cat "$TMP/code.out")"
+expect g2_pass_check  0       ''                 -- "$G2" check "$TMP/locked.img" --passphrase-file "$TMP/pass"
+expect g2_pass_recovery 0     '^$'               -- "$G2" ls "$TMP/locked.img" --passphrase-file "$TMP/code"
+expect g2_pass_wrong  nonzero 'wrong passphrase' -- "$G2" ls "$TMP/locked.img" --passphrase-file "$TMP/badpass"
+expect g2_pass_needed nonzero 'machine key'      -- "$G2" ls "$TMP/locked.img"
+expect g2_pass_nokey  nonzero 'no keyslot'       -- "$G2" ls "$TMP/sealed.img" --passphrase-file "$TMP/pass"
+expect g2_pass_plain  nonzero 'not sealed'       -- "$G2" ls "$TMP/pool2.img" --passphrase-file "$TMP/pass"
+expect g2_pass_lines  nonzero 'not one line'     -- "$G2" ls "$TMP/locked.img" --passphrase-file "$TMP/twolines"
+expect g2_pass_long   nonzero 'not one line'     -- "$G2" format "$TMP/no.img" --size 20M --passphrase-file "$TMP/longpass"
+expect g2_pass_empty  nonzero 'not one line'     -- "$G2" format "$TMP/no.img" --size 20M --passphrase-file /dev/null
+printf 'carriage\r\n' > "$TMP/crlfpass"
+expect g2_pass_untypable nonzero 'not one line'  -- "$G2" format "$TMP/no.img" --size 20M --passphrase-file "$TMP/crlfpass"
+expect g2_pass_both   nonzero 'give one of'      -- "$G2" ls "$TMP/locked.img" --passphrase-file "$TMP/pass" --key "$TMP/machine.key"
+expect g2_pass_pack   nonzero 'takes no --passphrase' -- "$G2" pack "$TMP/p.img" --size 40M "$TMP" --passphrase-file "$TMP/pass"
+expect g2_pass_import 0       'imported 0 files' -- "$G2" import "$TMP/g1.img" "$TMP/locked.img" --passphrase-file "$TMP/pass"
+expect g2_kdf_alone   nonzero 'kdf options'      -- "$G2" format "$TMP/no.img" --size 20M --kdf-passes 1
+expect g2_kdf_ls      nonzero 'kdf options'      -- "$G2" ls "$TMP/locked.img" --passphrase-file "$TMP/pass" --kdf-passes 1
+expect g2_kdf_zero    nonzero 'kdf cost'         -- "$G2" format "$TMP/no.img" --size 20M --passphrase-file "$TMP/pass" --kdf-passes 0
+expect g2_kdf_word    nonzero 'is a number'      -- "$G2" format "$TMP/no.img" --size 20M --passphrase-file "$TMP/pass" --kdf-lanes x
+[ ! -e "$TMP/no.img" ] && echo "ok: g2_pass_refused_early" || fail "g2_pass_refused_early: an image was made"
+if grep -aFq -e 'correct horse' -f "$TMP/code" "$TMP/locked.img"; then fail "g2_pass_no_leak: a credential is in the image"
+else echo "ok: g2_pass_no_leak"; fi
+rm -f "$TMP/locked.img"
+
 # A Mirror(2) pool of two images: clean, then one flipped byte in the second
 # image's root node is named on device 1.
 expect g2_mirror_format 0    ''                 -- "$G2" format "$TMP/m0.img" "$TMP/m1.img" --size 20M
@@ -290,12 +326,13 @@ rm -f "$TMP"/p.img "$TMP"/t.img "$TMP"/t2.img "$TMP"/o.img "$TMP"/b.img
 # hosted glue (hosted.ritz: the default allocator; host_entropy.ritz:
 # getrandom for share keys; file_store.ritz,
 # image_device.ritz and g1_disk.ritz: a host file; pool_image.ritz: the pool tools over
-# images; pool_pack.ritz: a pool from host trees; salvage.ritz: the export to a host directory; main.ritz and
+# images; pool_keyslots.ritz: Argon2id and recovery codes, which the kernel leaves to
+# the unlock client; pool_pack.ritz: a pool from host trees; salvage.ritz: the export to a host directory; main.ritz and
 # goliath2_main.ritz: the CLIs) may use the hosted
 # ritzlib. The rest takes its
 # memory from an Allocator (ritzlib.memory's type, imported alone) and its disk
 # from a BlockDevice.
-HOSTED_OK="main.ritz hosted.ritz host_entropy.ritz file_store.ritz image_device.ritz g1_disk.ritz pool_image.ritz pool_pack.ritz salvage.ritz goliath2_main.ritz"
+HOSTED_OK="main.ritz hosted.ritz host_entropy.ritz file_store.ritz image_device.ritz g1_disk.ritz pool_image.ritz pool_keyslots.ritz pool_pack.ritz salvage.ritz goliath2_main.ritz"
 core=0
 declare -A seen=() via=()
 # closure_walk MODULE IMPORTER marks MODULE and everything it imports as
