@@ -29,7 +29,7 @@ import init_caps {
     Holder, INIT_AUDIO_HANDLE, INIT_CHANNEL_HANDLE, INIT_DEVICE_HANDLE, INIT_DISPLAY_HANDLE,
     INIT_GPU_HANDLE, INIT_HYPERVISOR_HANDLE, INIT_INPUT_HANDLE, INIT_NAMESPACE_HANDLE,
     INIT_POWER_HANDLE, INIT_QUEUE_HANDLE, INIT_RESOLVER_HANDLE, INIT_ROOT_JOB_HANDLE,
-    INIT_VF_HANDLE,
+    INIT_VF_HANDLE, INIT_NET_SERVICE_HANDLE,
 }
 import svc.supervised_netd { kernel_netd_runs, wait_for_handover }
 import svc.svc_log { SERVICES_LOG }
@@ -84,14 +84,20 @@ impl Drop for LentCap
     fn drop(self: @&LentCap)
         let _ = self.handle.close()
 
-# Seed `holder`'s copy of init's GPU and AUDIO into `cmd`'s child and spawn
-# it. init's copies are closed once the child has started, or failed to.
+# Seed `holder`'s copy of init's GPU and AUDIO, and of SERVICE on netd when
+# it may capture packets, into `cmd`'s child and spawn it. init's copies are
+# closed once the child has started, or failed to.
 fn spawn_with_devices(cmd: @&Command, holder: Holder) -> Result<Child, Errno>
     let gpu: LentCap = LentCap.narrowed(INIT_GPU_HANDLE, holder.rights())?
     let audio: LentCap = LentCap.narrowed(INIT_AUDIO_HANDLE, holder.rights())?
     gpu.seed_into(cmd)?
     audio.seed_into(cmd)?
-    cmd.spawn()
+    match holder.capture_rights()
+        Some(rights) =>
+            let service: LentCap = LentCap.narrowed(INIT_NET_SERVICE_HANDLE, rights)?
+            service.seed_into(cmd)?
+            cmd.spawn()
+        None => cmd.spawn()
 
 # Seed `holder`'s copy of init's capability `packed`, alone, into `cmd`'s
 # child and spawn it.
@@ -105,7 +111,8 @@ fn spawn_lending(cmd: @&Command, packed: u64, holder: Holder) -> Result<Child, E
 fn spawn_session(cmd: @&Command) -> Result<Child, Errno>
     spawn_with_devices(cmd, Holder.Session)
 
-# Spawn authd, holding the GPU and AUDIO it seeds each session with.
+# Spawn authd, holding the GPU and AUDIO it seeds each session with, and the
+# SERVICE on netd it seeds an administrator's with.
 pub fn spawn_authd_with_devices(cmd: @&Command) -> Result<Child, Errno>
     spawn_with_devices(cmd, Holder.Authd)
 
@@ -236,7 +243,8 @@ const LOCAL_ENV: [1]StrView = ["HOME=/home/harland"]
 
 # Run rzsh on the console with init's POWER seeded at index 0: the person at
 # the console may restart the machine (rzsh's `reboot`). Its children do not
-# inherit it. rzsh is a user session, holding the session's GPU and AUDIO.
+# inherit it. rzsh is a user session, holding the session's GPU and AUDIO,
+# and what it starts may capture packets.
 # It has a HOME when the home can be made, which takes a storage disk.
 fn run_console_shell() -> Result<i32, Errno>
     let path: StrView = "/bin/rzsh"
@@ -246,7 +254,7 @@ fn run_console_shell() -> Result<i32, Errno>
     cmd.seed_cap(@power)?
     if mkdir_all(LOCAL_HOME).is_ok()
         cmd.environment(@LOCAL_ENV)
-    var child: Child = spawn_session(@&cmd)?
+    var child: Child = spawn_with_devices(@&cmd, Holder.Console)?
     child.wait()
 
 # mode=shell: the graphics demo, resolvd, then rzsh on the console. init
@@ -493,7 +501,8 @@ pub fn services_mode() -> i32
 
 # Start svcd in a new `system` job and wait for it; then end the job, and
 # every service in it. svcd holds the job with every right and init's
-# CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE and VF, and nothing else.
+# CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF and SERVICE on netd, and
+# nothing else.
 fn run_svcd(root: @Job) -> Result<i32, Errno>
     let system: Job = root.create_child()?
     let ran: Result<i32, Errno> = spawn_svcd(@system)
@@ -640,17 +649,17 @@ fn start_svclog(input: @Fd) -> Result<Child, Errno>
     cmd.spawn()
 
 # svcd's command line `args` in `system`, holding the job with every right
-# and init's CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE and VF, and
-# nothing else.
+# and init's CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF and SERVICE on
+# netd, and nothing else.
 fn svcd_command(system: @Job, args: Span<StrView>) -> Result<Command, Errno>
     var cmd: Command = command(SVCD_PATH, args)
     cmd.in_job(system)
     cmd.exact_caps()
     let job: CapHandle = system.handle()
     cmd.seed_cap(@job)?
-    let seeds: [6]u64 = [
+    let seeds: [7]u64 = [
         INIT_CHANNEL_HANDLE, INIT_NAMESPACE_HANDLE, INIT_RESOLVER_HANDLE, INIT_DEVICE_HANDLE,
-        INIT_QUEUE_HANDLE, INIT_VF_HANDLE,
+        INIT_QUEUE_HANDLE, INIT_VF_HANDLE, INIT_NET_SERVICE_HANDLE,
     ]
     for packed in seeds
         let handle: CapHandle = CapHandle.from_packed(packed)

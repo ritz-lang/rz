@@ -688,11 +688,12 @@ The stages:
 
 What runs today (`mode=services`, `tools/test_svcd_boot.sh`): init starts
 `svcd` (`harland/svc/src/svcd.ritz`) in a `system` job, seeded with that job,
-CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE and VF, and restarts it on the §5.3
+CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF and INSPECT on the network
+service, and restarts it on the §5.3
 backoff and budget. svcd parses each manifest
 (`harland/svc/src/svc_manifest.ritz`: the `name`, `exec`, `args`, `restart`
 and `managed` keys and the `namespace`, `channel`, `resolver`, `device`,
-`queue`, `vf` and `job` kinds; a `job` cap is the `system` job, narrowed), starts each service with exact
+`queue`, `vf`, `network` and `job` kinds; a `job` cap is the `system` job, narrowed), starts each service with exact
 capabilities in a job of its own, each narrowed to the manifest's rights,
 and on an exit ends the job and restarts it (`harland/svc/src/svc_restart.ritz`).
 Three things differ from the design until their prerequisites land: a seed

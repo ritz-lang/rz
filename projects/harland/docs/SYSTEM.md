@@ -248,7 +248,8 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
   only by the kernel. Device capabilities cannot be passed on. That is how
   `/bin/netd` alone owns the NIC.
 - **Delegation:** `CapGrant` copies a handle to another pid with the
-  intersection of the rights, and needs GRANT. `CapDerive` narrows a handle.
+  intersection of the rights, and needs GRANT and JOB GRANT on the
+  target's job ([`USERS.md`](USERS.md) has the one exception). `CapDerive` narrows a handle.
   `CapRevoke` drops the caller's handle and every copy granted or seeded
   from it, transitively, and so does the caller's exit, except for an
   anonymous shm object (`ShmCreate`): it lives while any table holds a

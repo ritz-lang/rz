@@ -90,6 +90,10 @@
 # the uplink to a published host port or a live mapping's port is
 # translated back on the way in and delivered on lx0. APP_PUBLISH adds a -p
 # rule and needs the right to listen on the host: a port is refused.
+#
+# APP_CAPTURE_START (docs/TRACING.md section 6): the one packet capture, for
+# an attachment whose process may observe the network service. netd makes
+# and grants its ring; rx_take, rx_seat_frame and tx_frame copy into it.
 
 import driver_abi.frame_ring { FRAME_MAX }
 import driver_abi.link { NetInfo, NetAddr, ADDR_SEARCH_MAX, addr_publish }
@@ -170,13 +174,15 @@ import net_abi.app {
     APP_HOLD, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN,
     EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR,
     EV_STREAM, EV_VOID, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF,
-    MAX_ENDPOINTS, PING_DEADLINE_MS, EV_PORT, EV_QUEUE, EV_VF, AppPublishReq, app_publish_req,
+    MAX_ENDPOINTS, PING_DEADLINE_MS, EV_PORT, EV_QUEUE, EV_VF, EV_CAPTURE,
+    AppPublishReq, app_publish_req,
 }
 import netstack.bridge { Bridge, BridgeConfig, BridgePort, BridgeError, Lx0Dest }
 import netstack.nat {
     NatTable, NatError, NatProto, Endpoint, PortInUse, DnatTable, DnatRule, PublishError,
     Side, Flow, nat_outbound, ipv4_flow, nat_rewrite, NAT_PORT_MIN, NAT_PORT_MAX,
 }
+import net_abi.capture { CaptureGrant, capture_start_of }
 import libnet.ring { AppConsumer, AppProducer, AppPoll, AppTake, AppPublish, AppBytes, app_req_ring, app_ev_ring, app_mark_service, app_set_send_limit }
 import ritzlib.span
 import ritzlib.option { Option }
@@ -189,6 +195,7 @@ import ritzlib.net_addr { IpAddr, Ipv6Addr }
 import ritzlib.rand { SplitMix64 }
 import sys_abi.sys { SYS_E_NOENT, SYS_E_NOTDIR, SYS_E_ISDIR, SYS_E_INVAL }
 import sys_abi.serve { SysAnswer, SysOp, SysPage, sys_reply, sys_reply_region, sys_request }
+import system.netcapture { Capture, CaptureRequest }
 import system.version { NETD_VERSION }
 
 # The pending-TX queue's depth: one virtio posted pool (RING2_NET.md
@@ -494,6 +501,7 @@ pub struct AppAttach
     handle: u64                      # netd's CAP_TYPE_SHM handle
     serial: u32                      # which attachment this slot holds
     pid: u32                         # the process the kernel attached it for
+    inspect: bool                    # the process may capture packets (allow_capture)
     region: u64                      # where netd mapped the exchange
     req: AppConsumer
     ev: AppProducer
@@ -521,6 +529,7 @@ pub struct HandedApp
     handle: u64
     region: u64
     pid: u32
+    inspect: bool                    # as allow_capture
 
 # What adopt_exchanges did with the handed exchanges.
 pub struct Adopted
@@ -974,6 +983,7 @@ pub struct NetSvc<N: Queue + NicControl, C: NetClock, W: AppWake>
     # Tier 3: each attachment's APP_VF waiting for netd to grant or refuse
     # it, one at a time.
     vf_asks: [APP_ATTACH_CAP]Option<VfRequest>
+    capture: Capture
 
 const MAX_PORT: i64 = 65535
 
@@ -1065,6 +1075,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.queue_given = false
         for a in 0..APP_ATTACH_CAP
             self.vf_asks[a] = None
+        self.capture.init()
         self.out_app = None
         self.out_ping = false
         self.ping_ident = 0
@@ -1139,6 +1150,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.rx_seat_frame(frame, now)
 
     fn rx_seat_frame(self: @&NetSvc<N, C, W>, frame: [u8], now: u64)
+        if self.capture.on
+            self.capture_frame(frame, false)
         self.counters.rx_frames += 1
         self.counters.rx_bytes += frame.len as u64
         # A seat frame has no virtio header, so the stack verifies it.
@@ -1508,6 +1521,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         if frame.ptr != t.bytes.ptr
             bytes.copy_from(frame)
             self.counters.tx_copies += 1
+        if self.capture.on
+            self.capture_frame(bytes, true)
         let out = TxFrame {
             bytes: bytes,
             token: t.token,
@@ -1791,6 +1806,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             let f: RxFrame = self.rx_frames[i]
             self.counters.rx_frames += 1
             self.counters.rx_bytes += f.bytes.len as u64
+            if self.capture.on
+                self.capture_frame(f.bytes, false)
             self.on_frame(f.bytes, f.csum_ok, now)
             self.rx_batch += 1
             if self.rx_batch == 1 or self.rx_batch % STREAM_NOTIFY == 0
@@ -4189,6 +4206,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                 self.apps[a].handle = handle
                 self.apps[a].serial = self.app_serial
                 self.apps[a].pid = pid
+                self.apps[a].inspect = false
                 self.apps[a].region = region
                 self.apps[a].req = AppConsumer.new(app_req_ring(region))
                 self.apps[a].ev = AppProducer.new(app_ev_ring(region))
@@ -4205,6 +4223,13 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                 return true
         false
 
+    # The process of the exchange `handle` holds INSPECT on the network
+    # service, as the kernel's ATTACH says: it may capture packets.
+    pub fn allow_capture(self: @&NetSvc<N, C, W>, handle: u64)
+        match self.app_slot(handle)
+            Some(a) => self.apps[a].inspect = true
+            None => pass
+
     # After svc_restore in a successor: serve each exchange in `handed` in
     # the attachment restored for its app, ring indices kept, or as a new
     # attachment when none was (an app that attached during the freeze).
@@ -4220,6 +4245,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                 Some(a) =>
                     claimed[a] = true
                     self.apps[a].handle = h.handle
+                    self.apps[a].inspect = h.inspect
                     self.apps[a].region = h.region
                     self.apps[a].req.ring = app_req_ring(h.region)
                     self.apps[a].ev.ring = app_ev_ring(h.region)
@@ -4230,7 +4256,9 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                 continue
             if self.attach(h.handle, h.region, h.pid)
                 match self.app_slot(h.handle)
-                    Some(a) => claimed[a] = true
+                    Some(a) =>
+                        claimed[a] = true
+                        self.apps[a].inspect = h.inspect
                     None => pass
                 got.fresh += 1
             else
@@ -4355,6 +4383,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.apps[a].revoke = true
         self.apps[a].owed_count = 0
         self.apps[a].ping = PingState.Idle
+        self.capture.forget(a)
         # The app is gone: reset its connections next pass (the RST needs a
         # clock for ARP) and drop its listeners. Its ports go with detach.
         # They are nobody's until then: the next app may have slot `a` first.
@@ -4508,6 +4537,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             AppReq.Queue(id, port) => self.queue_asked(a, id, port, now)
             AppReq.Vf(id) => self.vf_asked(a, id)
             AppReq.Hold(_, handle, keep) => self.tcp_hold(a, handle, keep)
+            AppReq.CaptureStart(id) => self.capture_asked(a, id, len)
+            AppReq.CaptureStop(id) => self.capture_stop(a, id)
             AppReq.Inval(id) => self.owe(a, EV_ERROR, id, 0, 0, APP_EINVAL)
             AppReq.BadF(id) => self.owe(a, EV_ERROR, id, 0, 0, APP_EBADF)
             AppReq.Bad =>
@@ -4577,13 +4608,15 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.publish_grant(r.att, EV_QUEUE, r.id, r.port, record)
 
     # A grant's event, `kind` with `record` as its payload, to attachment
-    # `a`, after the replies it is owed: posted, counted as dropped when the
-    # ring is full, or the attachment closed when its ring is.
-    fn publish_grant(self: @&NetSvc<N, C, W>, a: i64, kind: u16, id: u32, port: u16, record: [u8])
+    # `a`, after the replies it is owed: true when posted. Counted as
+    # dropped when the ring is full; the attachment closes when its ring is.
+    fn publish_grant(self: @&NetSvc<N, C, W>, a: i64, kind: u16, id: u32, port: u16, record: [u8]) -> bool
         self.post_owed(a)
         var ev = self.apps[a].ev
+        var posted: bool = false
         match ev.publish(kind, id, 0, port, 0, app_addr_none(), record)
             AppPublish.Done =>
+                posted = true
                 self.apps[a].posted += 1
                 self.app_moves += 1
             AppPublish.Full =>
@@ -4593,8 +4626,9 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             AppPublish.Close(_) =>
                 self.apps[a].ev = ev
                 self.close_app(a)
-                return
+                return false
         self.apps[a].ev = ev
+        posted
 
     # `r` refused with `status` (an APP_E* errno). `given` when the pair
     # was mapped into the asker before the refusal: it is not the NIC's
@@ -4649,6 +4683,71 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
     pub fn vf_refused(self: @&NetSvc<N, C, W>, r: VfRequest, status: i16)
         if self.vf_asker_live(r)
             self.owe(r.att, EV_ERROR, r.id, 0, 0, status)
+
+    # APP_CAPTURE_START: held for netd, which makes the ring, to answer
+    # (take_capture_request). EPERM without INSPECT; EBUSY while a capture
+    # runs or another is held.
+    fn capture_asked(self: @&NetSvc<N, C, W>, a: i64, id: u32, len: u32)
+        if not self.apps[a].inspect
+            self.owe(a, EV_ERROR, id, 0, 0, APP_EPERM)
+            return
+        if self.capture.on or self.capture.waiting.is_some()
+            self.owe(a, EV_ERROR, id, 0, 0, APP_EBUSY)
+            return
+        let payload: [u8] = @self.req_buf
+        match capture_start_of(payload[0..len as i64])
+            Some(start) =>
+                self.capture.ask(CaptureRequest {
+                    att: a, pid: self.apps[a].pid, id: id, start: start,
+                })
+            None => self.owe(a, EV_ERROR, id, 0, 0, APP_EINVAL)
+
+    # APP_CAPTURE_STOP: EBADF when attachment `a` runs no capture.
+    fn capture_stop(self: @&NetSvc<N, C, W>, a: i64, id: u32)
+        if not self.capture.on or self.capture.att != a
+            self.owe(a, EV_ERROR, id, 0, 0, APP_EBADF)
+            return
+        self.capture.end()
+        self.owe(a, EV_CLOSED, id, 0, 0, 0)
+
+    # The APP_CAPTURE_START waiting for an answer, taken: netd answers it
+    # with capture_started or capture_refused.
+    pub fn take_capture_request(self: @&NetSvc<N, C, W>) -> Option<CaptureRequest>
+        self.capture.take_request()
+
+    # `r` granted: frames go to the zeroed ring netd mapped at `region`
+    # from now on, and EV_CAPTURE carries `grant`. The region stays mapped
+    # until take_capture_ended. A grant the asker's full ring cannot take
+    # ends the capture: nobody could read it.
+    pub fn capture_started(
+        self: @&NetSvc<N, C, W>, r: CaptureRequest, region: u64, grant: CaptureGrant
+    )
+        let mono: u64 = self.clock.mono_ns()
+        let wall: u64 = self.clock.wall_ns().unwrap_or(mono)
+        self.capture.begin(@r, region, wall, mono)
+        let record: [16]u8 = grant.encode()
+        if not self.publish_grant(r.att, EV_CAPTURE, r.id, 0, @record)
+            self.capture.end()
+
+    # `r` refused with `status` (an APP_E* errno).
+    pub fn capture_refused(self: @&NetSvc<N, C, W>, r: CaptureRequest, status: i16)
+        self.owe(r.att, EV_ERROR, r.id, 0, 0, status)
+
+    # End the capture that runs, if any: netd stops serving for a swap, and
+    # its successor starts without one.
+    pub fn capture_end(self: @&NetSvc<N, C, W>)
+        self.capture.end()
+
+    # True once after a capture ended: its ring is not written again and
+    # netd releases it.
+    pub fn take_capture_ended(self: @&NetSvc<N, C, W>) -> bool
+        self.capture.take_ended()
+
+    # A frame for the running capture. Noinline: the frame paths carry only
+    # the branch around it.
+    [[noinline]]
+    fn capture_frame(self: @&NetSvc<N, C, W>, frame: [u8], sent: bool)
+        self.capture.see(frame, sent, self.clock.mono_ns())
 
     fn owe(self: @&NetSvc<N, C, W>, a: i64, kind: u16, id: u32, handle: u32, port: u16, status: i16)
         self.owe_at(a, kind, id, handle, port, status, app_addr_none())

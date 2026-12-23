@@ -1,0 +1,158 @@
+# netstack.capture: whether a packet capture keeps a frame
+# (docs/TRACING.md section 6).
+#
+# It reads the frame as it crossed the wire, before netstack accepts or
+# drops it: a frame too damaged for a field a filter names does not match
+# that filter, and the filter that names nothing keeps every frame. So this
+# reads offsets, each checked, and not the parsers' results, which refuse
+# the frames a capture is started to see.
+
+import ritzlib.endian { endian_read_u16_be }
+import ritzlib.span { span_empty }
+import net_abi.app { AppAddr, APP_ADDR_NONE, APP_ADDR_V4, APP_ADDR_BYTES }
+import net_abi.capture { CaptureDirection, CaptureFilter }
+import netstack.ethernet { ETH_PAYLOAD_OFF, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6 }
+import netstack.ipv4 { IPPROTO_TCP, IPPROTO_UDP, IPV4_HEADER_MIN }
+import netstack.ipv6 {
+    FRAGMENT_HEADER_LEN, FRAGMENT_OFFSET_MASK, IPV6_CHAIN_MAX_HEADERS, IPV6_HEADER_LEN, NextHeader,
+}
+
+const ETHERTYPE_OFF: i64 = 12
+
+# The low 13 bits of IPv4's flags-and-offset word.
+const IPV4_OFFSET_MASK: u16 = 0x1FFF
+const IPV4_ADDR_LEN: i64 = 4
+
+# An Ethernet/IPv4 ARP packet, and its sender and target addresses in it.
+const ARP_LEN: i64 = 28
+const ARP_SENDER_OFF: i64 = 14
+const ARP_TARGET_OFF: i64 = 24
+
+# Source and destination port, at the start of a TCP or UDP header.
+const PORTS_LEN: i64 = 4
+
+# What a filter asks about one packet. The spans view the frame, empty for
+# what it does not have.
+struct Fields
+    src: [u8]
+    dst: [u8]
+    protocol: Option<u8>
+    ports: [u8]
+
+# Whether `filter` keeps `frame`, a whole Ethernet frame, `sent` by this
+# machine or received.
+pub fn capture_matches(filter: @CaptureFilter, sent: bool, frame: [u8]) -> bool
+    let way_ok: bool = match filter.direction
+        CaptureDirection.Both => true
+        CaptureDirection.Received => not sent
+        CaptureDirection.Sent => sent
+    if not way_ok
+        return false
+    let any_host: bool = filter.host.family == APP_ADDR_NONE
+    let inside: bool = filter.protocol != 0 or filter.port != 0 or not any_host
+    if filter.ethertype == 0 and not inside
+        return true
+    if frame.len < ETH_PAYLOAD_OFF
+        return false
+    let ethertype: u16 = endian_read_u16_be(frame, ETHERTYPE_OFF)
+    if filter.ethertype != 0 and filter.ethertype != ethertype
+        return false
+    if not inside
+        return true
+    let fields: Fields = fields_of(ethertype, frame[ETH_PAYLOAD_OFF..frame.len])
+    if filter.protocol != 0 and fields.protocol.unwrap_or(0) != filter.protocol
+        return false
+    if filter.port != 0 and not has_port(fields.ports, filter.port)
+        return false
+    any_host or is_host(@filter.host, fields.src) or is_host(@filter.host, fields.dst)
+
+fn no_fields() -> Fields
+    let none: [u8] = span_empty<u8>()
+    Fields { src: none, dst: none, protocol: None, ports: none }
+
+fn fields_of(ethertype: u16, packet: [u8]) -> Fields
+    match ethertype
+        ETHERTYPE_IPV4 => ipv4_fields(packet)
+        ETHERTYPE_IPV6 => ipv6_fields(packet)
+        ETHERTYPE_ARP => arp_fields(packet)
+        _ => no_fields()
+
+fn arp_fields(packet: [u8]) -> Fields
+    var f: Fields = no_fields()
+    if packet.len >= ARP_LEN
+        f.src = packet[ARP_SENDER_OFF..(ARP_SENDER_OFF + IPV4_ADDR_LEN)]
+        f.dst = packet[ARP_TARGET_OFF..(ARP_TARGET_OFF + IPV4_ADDR_LEN)]
+    f
+
+# The ports at `at`, cut short where the packet ends, or none when
+# `protocol` has none.
+fn ports_at(packet: [u8], at: i64, protocol: u8) -> [u8]
+    if protocol != IPPROTO_TCP and protocol != IPPROTO_UDP
+        return packet[0..0]
+    packet[at..(at + PORTS_LEN)]
+
+fn ipv4_fields(packet: [u8]) -> Fields
+    var f: Fields = no_fields()
+    if packet.len < IPV4_HEADER_MIN
+        return f
+    f.src = packet[12..16]
+    f.dst = packet[16..20]
+    let protocol: u8 = packet[9]
+    f.protocol = Some(protocol)
+    # A fragment past the first starts mid-payload.
+    if (endian_read_u16_be(packet, 6) & IPV4_OFFSET_MASK) == 0
+        let header_len: i64 = (packet[0] & 0x0F) as i64 * 4
+        if header_len >= IPV4_HEADER_MIN
+            f.ports = ports_at(packet, header_len, protocol)
+    f
+
+fn ipv6_fields(packet: [u8]) -> Fields
+    var f: Fields = no_fields()
+    if packet.len < IPV6_HEADER_LEN
+        return f
+    f.src = packet[8..24]
+    f.dst = packet[24..40]
+    var next: u8 = packet[6]
+    var at: i64 = IPV6_HEADER_LEN
+    var first: bool = true               # not a fragment past the first
+    for _ in 0..IPV6_CHAIN_MAX_HEADERS
+        let len: i64 = match extension_len(next, packet, at)
+            Some(n) => n
+            None => break
+        if next == NextHeader.Fragment as u8
+            first = (endian_read_u16_be(packet, at + 2) & FRAGMENT_OFFSET_MASK) == 0
+        next = packet[at]
+        at += len
+        # Only the first fragment carries the rest of the chain.
+        if not first
+            break
+    f.protocol = Some(next)
+    if first
+        f.ports = ports_at(packet, at, next)
+    f
+
+# The length of the extension header `next` names at `at`. None when it is
+# not one this can step over, or the packet ends first.
+fn extension_len(next: u8, packet: [u8], at: i64) -> Option<i64>
+    if at > packet.len - FRAGMENT_HEADER_LEN
+        return None
+    match NextHeader.from(next)?
+        HopByHop | Routing | DestinationOptions => Some((packet[at + 1] as i64 + 1) * 8)
+        Fragment => Some(FRAGMENT_HEADER_LEN)
+        Ah => Some((packet[at + 1] as i64 + 2) * 4)
+        Tcp | Udp | Esp | Icmpv6 | NoNext => None
+
+fn has_port(ports: [u8], port: u16) -> bool
+    if ports.len < PORTS_LEN
+        return false
+    endian_read_u16_be(ports, 0) == port or endian_read_u16_be(ports, 2) == port
+
+# Whether `wire`, an address from a packet, is `host`.
+fn is_host(host: @AppAddr, wire: [u8]) -> bool
+    let len: i64 = if host.family == APP_ADDR_V4 then IPV4_ADDR_LEN else APP_ADDR_BYTES
+    if wire.len != len
+        return false
+    for i in 0..len
+        if wire[i] != host.bytes[i]
+            return false
+    true

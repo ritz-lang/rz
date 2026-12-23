@@ -535,7 +535,7 @@ fn sys_cap_grant(
 - **Returns**: New capability handle in target's table
 - **Errors**:
   - -EINVAL: Invalid capability
-  - -EPERM: Insufficient rights to grant
+  - -EPERM: Insufficient rights to grant, or no JOB GRANT on the target's job. The network service alone needs no JOB GRANT to give READ on shared memory to a process holding INSPECT on it (`USERS.md`)
   - -ESRCH: Target process not found
 
 #### SYS_CAP_REVOKE (41)
@@ -803,7 +803,7 @@ The ELF loader's failures are not errnos: `loader/image.ritz` returns an
 | 7 | CAP_NAMESPACE | Filesystem namespace |
 | 8 | CAP_FILE | Open file |
 | 9 | CAP_SHM | Shared memory |
-| 10 | CAP_SERVICE | Named service |
+| 10 | CAP_SERVICE | Named service; object 0 is the network service, on which INSPECT allows a packet capture (`TRACING.md` §6) |
 | 11 | CAP_POWER | ACPI power-off and reboot (AGAST #1888) |
 | 12 | CAP_DISPLAY | Framebuffer mapping (AGAST #1888) |
 | 13 | CAP_CLOCK | Set the wall clock |
