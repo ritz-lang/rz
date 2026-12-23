@@ -13,8 +13,8 @@
 #     authd's one-second refusal delay, without echoing it;
 #   - harland/harland reaches `rzsh> ` with the kernel holding
 #     /home/harland's key for the session's job; login and the session name one job,
-#     rzsh is the shell the session started, and the session's view has no
-#     /sys/proc (`cat /sys/proc/<pid>/job` is refused);
+#     rzsh is the shell the session started, `cat /sys/proc/<pid>/job` is
+#     that job, and `ps` and dash list every process, the machine's too;
 #   - the shell has the account's HOME, USER, LOGNAME and SHELL;
 #   - /dev/null is listed in /dev, reads empty and takes a `>` redirection;
 #   - `ls /`, `ls /home` and `ls /sys` list only the names that lead to the

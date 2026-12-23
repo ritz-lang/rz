@@ -1029,7 +1029,7 @@ A binary with no `.note.harland` note is not ABI version 1.
 - **The other boundary records keep their layout.** `Timespec` is in
   the abi module. These stay where they are: `Winsize` (four `u16`),
   `TtyAttrs`, `Statfs` (fifteen `i64`s), `SpawnStdio`, `SpawnCaps`
-  (`SPAWN_CAP_MAX` is 8), `SpawnIo`, `PipeFds`, `PtyFds`, `NetInfo`,
+  (`SPAWN_CAP_MAX` is 24), `SpawnIo`, `PipeFds`, `PtyFds`, `NetInfo`,
   `NetAddr`, `DmaAlloc`, `FbInfo`, `CapInfo`, `MsgHeader`, `Dirent`.
   `Getdents64` keeps Linux's `linux_dirent64` until the
   Readdir/Getdents64 follow-up.
