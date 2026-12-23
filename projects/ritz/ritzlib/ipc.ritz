@@ -176,18 +176,23 @@ pub const WAIT_FDS_MAX: i64 = 64
 const WAIT_RECORDS_MAX: i64 = 8
 
 # What a wait watches: channel endpoints this process receives on, its pipe
-# and pty fds, and optionally the input device.
+# and pty fds, and optionally the input device and its standard input.
 pub struct Watch
     endpoints: [WAIT_ENDPOINTS_MAX]u64     # packed handles
     count: i64
     fds: [WAIT_FDS_MAX]i32
     fd_count: i64
     input: bool
+    stdin: bool             # fd 0 wakes the wait
 
 impl Watch
     # A watch on nothing: its wait only times out.
     pub fn new() -> Watch
-        Watch { endpoints: [0; WAIT_ENDPOINTS_MAX], count: 0, fds: [0; WAIT_FDS_MAX], fd_count: 0, input: false }
+        Watch {
+            endpoints: [0; WAIT_ENDPOINTS_MAX], count: 0,
+            fds: [0; WAIT_FDS_MAX], fd_count: 0,
+            input: false, stdin: false,
+        }
 
     # Watch `endpoint` too. False, and nothing added, when the watch
     # already holds WAIT_ENDPOINTS_MAX.
@@ -217,18 +222,23 @@ impl Watch
     pub fn add_input(self: @&Watch)
         self.input = true
 
+    # Watch the caller's standard input too. A console byte, or bytes on the
+    # pty or pipe that is fd 0, wakes the wait. It needs no capability.
+    pub fn add_stdin(self: @&Watch)
+        self.stdin = true
+
     # How many endpoints the watch holds.
     pub fn endpoints(self: @Watch) -> i64
         self.count
 
     # Park until a watched endpoint has a message or has lost its peer, a
-    # watched fd can be read, the input device has a record, or `timeout`
-    # passes: Ok(true) when
-    # something is ready, Ok(false) at the timeout (a timeout of zero or
-    # less checks once). The wait takes nothing: recv and input_poll do, and
-    # what they leave keeps the next wait from parking. Err(Perm) for an
-    # endpoint this process cannot receive on, or the input device without
-    # its capability; Err(NoSys) off Harland.
+    # watched fd can be read, the input device has a record, standard input
+    # can be read, or `timeout` passes: Ok(true) when something is ready,
+    # Ok(false) at the timeout (a timeout of zero or less checks once). The
+    # wait takes nothing: recv and input_poll do, and what they leave keeps
+    # the next wait from parking. Err(Perm) for an endpoint this process
+    # cannot receive on, or the input device without its capability;
+    # Err(NoSys) off Harland.
     pub fn wait(self: @Watch, timeout: Duration) -> Result<bool, Errno>
         let ms: i64 = if timeout.as_millis() < 0 then 0 else timeout.as_millis()
         let woke: i64 = platform_wait(self, ms as u64)
@@ -276,8 +286,19 @@ struct WaitRequest
 
 # WaitRequest.flags: the input device is a source.
 const WAIT_INPUT: u32 = 1
+# WaitRequest.flags: the caller's fd 0 is a source. driver_abi pins this at 2.
+const WAIT_STDIN: u32 = 2
 # The wait's answer when it copied records out; 1 is the deadline.
 const WAIT_COLLECTED: i64 = 2
+
+# The flags `watch` asks the kernel to add beside its listed sources.
+fn wait_flags(watch: @Watch) -> u32
+    var flags: u32 = 0
+    if watch.input
+        flags = flags | WAIT_INPUT
+    if watch.stdin
+        flags = flags | WAIT_STDIN
+    flags
 
 [[target_os = "harland"]]
 fn platform_wait(watch: @Watch, deadline_ms: u64) -> i64
@@ -291,12 +312,14 @@ fn platform_wait(watch: @Watch, deadline_ms: u64) -> i64
         sources: @sources[0], source_count: (watch.count + watch.fd_count) as u32,
         out_cap: WAIT_RECORDS_MAX as u32, out: @out[0],
         deadline: deadline_ms, out_count: 0,
-        flags: if watch.input then WAIT_INPUT else 0,
+        flags: wait_flags(watch),
     }
     syscall1(SYS_SHM_WAIT, @&req as i64)
 
 [[target_os = "linux"]]
 fn platform_wait(watch: @Watch, deadline_ms: u64) -> i64
+    # The flags are what Harland would receive; Linux has no such wait.
+    let _flags: u32 = wait_flags(watch)
     -(Errno.NoSys.code() as i64)
 
 [[target_os = "linux"]]

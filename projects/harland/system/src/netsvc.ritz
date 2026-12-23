@@ -554,6 +554,12 @@ const TCP_MSS_MAX: i64 = 65535
 pub const TCP_RCV_CAP: i64 = 4 * 1024 * 1024
 pub const TCP_HOLD: i64 = 4 * 1024 * 1024
 
+# How long payload keeps the park deadline at zero. The poll idle window is
+# 75 us, shorter than the gap inside one flight, so a park there waits on a
+# virtio interrupt for every segment. A few milliseconds covers that flight;
+# a stream that has gone quiet parks on its timers again.
+pub const TCP_RECV_POLL_MS: u64 = 8
+
 # The TCP wiring's bookkeeping for one connection slot: the attachment
 # that owns it (-1: free), the id of an outstanding APP_CONNECT (0: none),
 # whether a passive connection is ready for APP_ACCEPT, whether the app
@@ -572,6 +578,7 @@ struct TcpSlot
     pend_len: u32
     posted_head: i64
     posted_count: i64
+    recv_until: u64                  # poll while the clock is still below this
 
 # The EV_ERROR status of an active open that made no connection.
 fn open_status(e: OpenError) -> i16
@@ -1013,6 +1020,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             self.tcp_slots[i].pend_len = 0
             self.tcp_slots[i].posted_head = 0
             self.tcp_slots[i].posted_count = 0
+            self.tcp_slots[i].recv_until = 0
         self.tcp_rng = SvcRng { s: seed }
         for i in 0..MAX_LISTENERS
             self.listeners[i].live = false
@@ -1266,13 +1274,18 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
 
     # The TCP side's nearest deadline: now, while a synchronized connection
     # is busy (Conn.is_busy), so the ACK that turns a full window is taken
-    # by a poll rather than left to the virtio interrupt's hint. An idle
-    # connection, like a listen, keeps only its timers: an open session that
-    # sends nothing lets netd park. Unread events still retry at
-    # TCP_CREDIT_RETRY_MS.
+    # by a poll rather than left to the virtio interrupt's hint. Payload
+    # does the same for TCP_RECV_POLL_MS, so one flight is not a halt per
+    # segment. An idle connection, like a listen, keeps only its timers: an
+    # open session that sends nothing lets netd park. Unread events still
+    # retry at TCP_CREDIT_RETRY_MS.
     fn tcp_deadline(self: @&NetSvc<N, C, W>, now: u64) -> Option<u64>
         for i in 0..MAX_CONN
             if g_tcp.is_used(i) and g_tcp.conn(i).is_synchronized() and g_tcp.conn(i).is_busy()
+                return Some(now)
+            # Payload just arrived. Keep polling so the rest of the flight
+            # is taken from the ring, not by a halt per segment.
+            if g_tcp.is_used(i) and self.tcp_slots[i].recv_until > now
                 return Some(now)
         var at = g_tcp.next_deadline()
         for i in 0..MAX_CONN
@@ -2701,6 +2714,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             return
         let empty: [0]u8 = []
         if e.kind == EV_STREAM
+            self.tcp_slots[slot].recv_until = now + TCP_RECV_POLL_MS
             let c = g_tcp.conn(slot)
             let bytes: [u8] = c.event_data(@e)
             self.tcp.note_bytes_in(bytes.len as u64)
@@ -3055,6 +3069,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.tcp_slots[slot].pend_len = 0
         self.tcp_slots[slot].posted_head = 0
         self.tcp_slots[slot].posted_count = 0
+        self.tcp_slots[slot].recv_until = 0
         g_hold_off[slot] = 0
         g_hold_len[slot] = 0
         self.tcp.note_closed()

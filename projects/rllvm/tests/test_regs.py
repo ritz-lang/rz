@@ -103,6 +103,43 @@ def stack_operands(obj: Path, symbol: str) -> int:
     return objdump(obj, symbol).count("(%rbp)")
 
 
+def loop_stack_operands(obj: Path, symbol: str) -> int:
+    """(%rbp) operands on a backward edge, the prologue's saves excluded."""
+    text = objdump(obj, symbol)
+    rows: list[tuple[int, str]] = []
+    for line in text.splitlines():
+        if ":" not in line or "\t" not in line:
+            continue
+        addr_s, _, rest = line.partition(":")
+        try:
+            addr = int(addr_s.strip().split()[-1], 16)
+        except ValueError:
+            continue
+        rows.append((addr, rest))
+    most = 0
+    saw = False
+    for addr, rest in rows:
+        parts = rest.split()
+        if "jmp" not in parts:
+            continue
+        at = parts.index("jmp")
+        if at + 1 >= len(parts):
+            continue
+        try:
+            target = int(parts[at + 1], 16)
+        except ValueError:
+            continue
+        if target >= addr:
+            continue
+        saw = True
+        n = sum(1 for at, body in rows if target <= at <= addr and "(%rbp)" in body)
+        if n > most:
+            most = n
+    if not saw:
+        return stack_operands(obj, symbol)
+    return most
+
+
 @pytest.mark.parametrize("level", ["-O0", "-O2"])
 def test_sealed_trap_costs_the_loop_no_stack_traffic(rllvm_bin, tmp_path, level):
     """A trap block whose only call is its own costs what a `ret` there
@@ -309,3 +346,144 @@ def test_kernel_model_code_keeps_to_caller_saved_registers(rllvm_bin, tmp_path):
     obj = compile_obj(rllvm_bin, src, tmp_path / "kern.o", ["-c", "-O2", "-mcmodel=kernel"])
     work = objdump(obj, "work")
     assert not any(r in work for r in ("%rbx", "%r12", "%r13", "%r14", "%r15")), work
+
+
+# Five words and an index carried across a round, plus the one-use temps of
+# the boolean function and the rotates. The shape of SHA-1's compress loop.
+# The carried words outlive every temp, so a scratch must not park them in
+# the frame for the whole round.
+CARRY = """
+@fmt = private constant [6 x i8] c"%lld\\0A\\00"
+declare i32 @printf(ptr, ...)
+define i64 @carry(ptr %w) {
+entry:
+  br label %loop
+loop:
+  %a = phi i32 [ 1732584193, %entry ], [ %step, %loop ]
+  %b = phi i32 [ -271733879, %entry ], [ %a, %loop ]
+  %c = phi i32 [ -1732584194, %entry ], [ %crot, %loop ]
+  %d = phi i32 [ 271733878, %entry ], [ %c, %loop ]
+  %e = phi i32 [ -1009589776, %entry ], [ %d, %loop ]
+  %t = phi i64 [ 0, %entry ], [ %t1, %loop ]
+  %bz = zext i32 %b to i64
+  %cz = zext i32 %c to i64
+  %and1 = and i64 %bz, %cz
+  %notb = xor i64 %bz, -1
+  %dz = zext i32 %d to i64
+  %and2 = and i64 %notb, %dz
+  %f = or i64 %and1, %and2
+  %az = zext i32 %a to i64
+  %shl = shl i64 %az, 5
+  %shr = lshr i64 %az, 27
+  %rot = or i64 %shl, %shr
+  %s1 = add i64 %rot, %f
+  %ez = zext i32 %e to i64
+  %s2 = add i64 %s1, %ez
+  %s3 = add i64 %s2, 1518500249
+  %wp = getelementptr i32, ptr %w, i64 %t
+  %wv = load i32, ptr %wp
+  %wz = zext i32 %wv to i64
+  %s4 = add i64 %s3, %wz
+  %step = trunc i64 %s4 to i32
+  %b2 = zext i32 %b to i64
+  %cshl = shl i64 %b2, 2
+  %cshr = lshr i64 %b2, 30
+  %crot64 = or i64 %cshl, %cshr
+  %crot = trunc i64 %crot64 to i32
+  %t1 = add i64 %t, 1
+  %more = icmp slt i64 %t1, 20
+  br i1 %more, label %loop, label %done
+done:
+  %aw = zext i32 %step to i64
+  %bw = zext i32 %a to i64
+  %sum = add i64 %aw, %bw
+  ret i64 %sum
+}
+define i32 @main() {
+entry:
+  %w = alloca [20 x i32], align 4
+  br label %fill
+fill:
+  %i = phi i64 [ 0, %entry ], [ %i1, %fill ]
+  %p = getelementptr [20 x i32], ptr %w, i64 0, i64 %i
+  %iv = trunc i64 %i to i32
+  store i32 %iv, ptr %p
+  %i1 = add i64 %i, 1
+  %more = icmp slt i64 %i1, 20
+  br i1 %more, label %fill, label %go
+go:
+  %r = call i64 @carry(ptr %w)
+  %n = call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}
+"""
+
+
+def test_carried_words_stay_in_registers_across_a_round(rllvm_bin, tmp_path):
+    """A round's five words and its index stay in registers: the one-use
+    temps of the round do not push them into the frame."""
+    text = HEAD + CARRY
+    obj, status, out = build(rllvm_bin, tmp_path, "carry", text, ["-c", "-O2"])
+    _, want_status, want_out = build("clang", tmp_path, "carry", text, ["-c", "-O2"])
+    assert (status, out) == (want_status, want_out)
+    assert loop_stack_operands(obj, "carry") <= 2, objdump(obj, "carry")
+
+
+# The SHA-1 collision check's per-word step: a constant-displacement load,
+# then `((xor >> 29) & 1) - 1` or'd into a mask. The displacement belongs
+# on the load, and the arithmetic shift is a 32-bit sar.
+BIT = """
+@words = constant [8 x i32] [i32 -2147483648, i32 536870912, i32 1, i32 -1, i32 29, i32 65535, i32 0, i32 42]
+define i64 @bit(ptr %w) noinline {
+entry:
+  %p0 = getelementptr i8, ptr %w, i64 0
+  %a0 = load i32, ptr %p0
+  %p1 = getelementptr i8, ptr %w, i64 4
+  %a1 = load i32, ptr %p1
+  %x = xor i32 %a0, %a1
+  %s = ashr i32 %x, 29
+  %m = and i32 %s, 1
+  %d = sub i32 %m, 1
+  %o = or i32 %d, -42180737
+  %q0 = getelementptr i8, ptr %w, i64 8
+  %b0 = load i32, ptr %q0
+  %q1 = getelementptr i8, ptr %w, i64 12
+  %b1 = load i32, ptr %q1
+  %q2 = getelementptr i8, ptr %w, i64 16
+  %b2 = load i32, ptr %q2
+  %q3 = getelementptr i8, ptr %w, i64 20
+  %b3 = load i32, ptr %q3
+  %q4 = getelementptr i8, ptr %w, i64 24
+  %b4 = load i32, ptr %q4
+  %q5 = getelementptr i8, ptr %w, i64 28
+  %b5 = load i32, ptr %q5
+  %u0 = xor i32 %o, %b0
+  %u1 = xor i32 %u0, %b1
+  %u2 = xor i32 %u1, %b2
+  %u3 = xor i32 %u2, %b3
+  %u4 = xor i32 %u3, %b4
+  %u5 = xor i32 %u4, %b5
+  %z = zext i32 %u5 to i64
+  ret i64 %z
+}
+define i32 @main() {
+entry:
+  %r = call i64 @bit(ptr @words)
+  %n = call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  ret i32 0
+}
+"""
+
+
+def test_narrow_shift_and_displacement_load_match_clang(rllvm_bin, tmp_path):
+    """A 32-bit arithmetic shift is one sar, and a constant getelementptr
+    is the load's displacement. The address is not stored and reloaded."""
+    text = HEAD + PRINTF + BIT
+    obj, status, out = build(rllvm_bin, tmp_path, "bit", text, ["-c", "-O2", "-fPIC"])
+    _, want_status, want_out = build("clang", tmp_path, "bit", text, ["-c", "-O2", "-fPIC"])
+    assert (status, out) == (want_status, want_out)
+    dumped = objdump(obj, "bit")
+    assert "movslq" not in dumped, dumped
+    assert "0x4(" in dumped, dumped
+    assert "\tadd" not in dumped, dumped
+    assert "\tlea" not in dumped, dumped

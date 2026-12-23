@@ -20,7 +20,8 @@ import ritzlib.testlib { Captured, exec_capture, sandbox_path }
 import squeeze.compress { Level, zlib_encode }
 
 import lib.object.id { HashKind, ObjectId }
-import lib.object.object { Object, ObjectKind }
+import lib.object.object { Object, ObjectKind, hash_object }
+import lib.object.tree { FileMode, TreeEntry, encode_tree }
 import lib.odb.db { ObjectDb }
 import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
 import lib.pack.idx_write { hash_bytes }
@@ -233,7 +234,7 @@ fn refused(bytes: [u8], suffix: StrView) -> ReceiveError
     var receiver: PackReceiver = PackReceiver.new(HashKind.Sha1)
     assert receiver.feed(bytes).is_ok(), "the bytes are under the limit"
     let store: NoObjects = NoObjects {}
-    let outcome: Result<VerifiedPack, ReceiveError> = receive_pack(receiver, dir.as_view(), @store)
+    let outcome: Result<VerifiedPack, ReceiveError> = receive_pack(receiver, dir.as_view(), @store, None)
     let left: i64 = file_count(dir.as_view())
     assert left == 0, "a refused pack leaves no file"
     match outcome
@@ -264,7 +265,7 @@ fn refused_spooled(bytes: [u8], suffix: StrView) -> ReceiveError
     assert receiver.is_spooled(), "the pack is past the threshold"
     assert file_count(dir.as_view()) == 1, "the pack is in a spool file"
     let store: NoObjects = NoObjects {}
-    let outcome: Result<VerifiedPack, ReceiveError> = receive_pack(receiver, dir.as_view(), @store)
+    let outcome: Result<VerifiedPack, ReceiveError> = receive_pack(receiver, dir.as_view(), @store, None)
     let left: i64 = file_count(dir.as_view())
     assert left == 0, "a refused pack leaves no file"
     match outcome
@@ -298,12 +299,38 @@ fn pack_of(count: u32, entries: [u8]) -> Vec<u8>
     out.push_span(trailer.as_view().as_bytes())
     out
 
+# A delta that inserts `text` over a 3-byte base. `text` is three bytes.
+fn delta_insert(text: StrView) -> Vec<u8>
+    var delta: Vec<u8> = vec_new<u8>()
+    delta.push(3)
+    delta.push(3)
+    delta.push(text.len as u8)
+    delta.push_view(text)
+    delta
+
 # A delta that inserts "abc" over a 3-byte base.
 fn small_delta() -> Vec<u8>
-    var delta: Vec<u8> = vec_new<u8>()
-    for b in [3 as u8, 3, 3, 'a', 'b', 'c']
-        delta.push(b)
-    delta
+    delta_insert("abc")
+
+# True when `index` carries `id`'s raw bytes.
+fn index_has(index: [u8], id: ObjectId) -> bool
+    var raw: Vec<u8> = vec_new<u8>()
+    id.write_raw(@&raw)
+    let want: [u8] = raw.as_view().as_bytes()
+    if want.len == 0 or index.len < want.len
+        return false
+    var at: i64 = 0
+    while at + want.len <= index.len
+        var same: bool = true
+        var i: i64 = 0
+        while i < want.len
+            if index[at + i] != want[i]
+                same = false
+            i += 1
+        if same
+            return true
+        at += 1
+    false
 
 fn zlib_of(bytes: [u8]) -> Vec<u8>
     match zlib_encode(bytes, Level.Default)
@@ -458,12 +485,58 @@ fn test_receive_pack_applies_an_ofs_delta_in_the_pack() -> i32
     var receiver: PackReceiver = PackReceiver.new(HashKind.Sha1)
     assert receiver.feed(pack.as_view().as_bytes()).is_ok(), "fed"
     let store: NoObjects = NoObjects {}
-    match verify_pack(@receiver, @store)
+    match verify_pack(@receiver, @store, None)
         Ok(verified) =>
             assert verified.objects() == 2, "the base and its delta"
-            assert verified.index().len > 0, "an index is built"
+            match hash_object(HashKind.Sha1, ObjectKind.Blob, "abc".as_bytes())
+                Ok(id) =>
+                    assert index_has(verified.index(), id), "the delta's id is blob abc"
+                Err(_) =>
+                    assert false, "abc hashes"
         Err(_) =>
             assert false, "the pack verifies"
+    0
+
+# `base` then an ofs-delta to `mid`, then an ofs-delta of that result to `tip`.
+[[test_helper]]
+fn ofs_chain(base: StrView, mid: StrView, tip: StrView) -> Vec<u8>
+    var entries: Vec<u8> = vec_new<u8>()
+    assert append_whole_entry(@&entries, ObjectKind.Blob, base.as_bytes()).is_ok(), "a base"
+    let first: i64 = entries.len
+    let mid_delta: Vec<u8> = delta_insert(mid)
+    entries.push(OFS_DELTA_TYPE | (mid_delta.len as u8))
+    entries.push(first as u8)
+    let mid_stream: Vec<u8> = zlib_of(mid_delta.as_view().as_bytes())
+    entries.push_span(mid_stream.as_view().as_bytes())
+    let second: i64 = entries.len
+    let tip_delta: Vec<u8> = delta_insert(tip)
+    entries.push(OFS_DELTA_TYPE | (tip_delta.len as u8))
+    entries.push((second - first) as u8)
+    let tip_stream: Vec<u8> = zlib_of(tip_delta.as_view().as_bytes())
+    entries.push_span(tip_stream.as_view().as_bytes())
+    pack_of(3, entries.as_view().as_bytes())
+
+[[test]]
+fn test_receive_pack_applies_an_ofs_chain_through_its_middle() -> i32
+    let pack: Vec<u8> = ofs_chain("xyz", "abc", "def")
+    var receiver: PackReceiver = PackReceiver.new(HashKind.Sha1)
+    assert receiver.feed(pack.as_view().as_bytes()).is_ok(), "fed"
+    let store: NoObjects = NoObjects {}
+    match verify_pack(@receiver, @store, None)
+        Ok(verified) =>
+            assert verified.objects() == 3, "base, middle, tip"
+            match hash_object(HashKind.Sha1, ObjectKind.Blob, "abc".as_bytes())
+                Ok(id) =>
+                    assert index_has(verified.index(), id), "the middle is blob abc"
+                Err(_) =>
+                    assert false, "abc hashes"
+            match hash_object(HashKind.Sha1, ObjectKind.Blob, "def".as_bytes())
+                Ok(id) =>
+                    assert index_has(verified.index(), id), "the tip is blob def"
+                Err(_) =>
+                    assert false, "def hashes"
+        Err(_) =>
+            assert false, "the chain verifies"
     0
 
 [[test]]
@@ -656,7 +729,7 @@ fn test_pack_receiver_spools_a_pack_past_its_threshold_and_installs_it() -> i32
     assert receiver.received() == pack.len, "every byte is counted"
     assert file_count(pack_dir.as_view()) == 1, "one spool file while receiving"
     let store: NoObjects = NoObjects {}
-    let verified: VerifiedPack = match receive_pack(receiver, pack_dir.as_view(), @store)
+    let verified: VerifiedPack = match receive_pack(receiver, pack_dir.as_view(), @store, None)
         Ok(value) => value
         Err(e) =>
             let why: String = e.describe()
@@ -706,4 +779,103 @@ fn test_receive_pack_refuses_a_spooled_pack_with_a_bad_trailer() -> i32
         BadChecksum => pass
         _ =>
             assert false, "BadChecksum: the trailer does not hash the pack"
+    0
+
+# A commit body whose tree is `tree_hex`. The words are fixed, so the id is
+# the hash of these bytes and nothing else.
+fn commit_bytes(tree_hex: StrView) -> Vec<u8>
+    var body: Vec<u8> = vec_new<u8>()
+    body.push_view("tree ")
+    body.push_view(tree_hex)
+    body.push_view("\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\nmsg\n")
+    body
+
+# The id `kind` and `body` hash to. Fails the calling test otherwise.
+[[test_helper]]
+fn hashed(kind: ObjectKind, body: [u8]) -> ObjectId
+    match hash_object(HashKind.Sha1, kind, body)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "the object hashes"
+            var zeros: [20]u8
+            ObjectId.Sha1(zeros)
+
+# The body kept for `id`, or an empty view after a failed assertion.
+[[test_helper]]
+fn remembered_body(pack: @VerifiedPack, id: ObjectId) -> StrView
+    match pack.remembered().find(id)
+        Some(stored) => stored.body().as_strview()
+        None =>
+            assert false, "the object was kept"
+            ""
+
+# A commit, its tree and its blob, each a whole object.
+[[test]]
+fn test_verify_pack_remembers_the_tree_a_commit_tip_names() -> i32
+    let blob: [u8] = "hello\n".as_bytes()
+    let blob_id: ObjectId = hashed(ObjectKind.Blob, blob)
+    var entries: Vec<TreeEntry> = vec_new<TreeEntry>()
+    entries.push(TreeEntry { mode: FileMode.Regular, name: "f", id: blob_id })
+    let tree_body: Vec<u8> = encode_tree(@entries)
+    let tree_id: ObjectId = hashed(ObjectKind.Tree, tree_body.as_view().as_bytes())
+    let commit_body: Vec<u8> = commit_bytes(tree_id.to_hex().as_view())
+    let commit_id: ObjectId = hashed(ObjectKind.Commit, commit_body.as_view().as_bytes())
+    var raw: Vec<u8> = vec_new<u8>()
+    assert append_whole_entry(@&raw, ObjectKind.Blob, blob).is_ok(), "the blob"
+    assert append_whole_entry(@&raw, ObjectKind.Tree, tree_body.as_view().as_bytes()).is_ok(), "the tree"
+    assert append_whole_entry(@&raw, ObjectKind.Commit, commit_body.as_view().as_bytes()).is_ok(), "the commit"
+    let pack: Vec<u8> = pack_of(3, raw.as_view().as_bytes())
+    var receiver: PackReceiver = PackReceiver.new(HashKind.Sha1)
+    assert receiver.feed(pack.as_view().as_bytes()).is_ok(), "fed"
+    let store: NoObjects = NoObjects {}
+    match verify_pack(@receiver, @store, Some(commit_id))
+        Ok(verified) =>
+            assert verified.remembered().len() == 3, "commit, tree and blob"
+            assert remembered_body(@verified, blob_id).eq("hello\n"), "the file bytes"
+            assert remembered_body(@verified, tree_id).eq(tree_body.as_view()), "the tree bytes"
+        Err(_) =>
+            assert false, "the pack verifies"
+    match verify_pack(@receiver, @store, Some(blob_id))
+        Ok(verified) =>
+            assert verified.remembered().len() == 1, "a blob tip keeps only itself"
+            assert remembered_body(@verified, blob_id).eq("hello\n"), "the blob bytes"
+        Err(_) =>
+            assert false, "the pack verifies for a blob tip"
+    match verify_pack(@receiver, @store, None)
+        Ok(verified) =>
+            assert verified.remembered().len() == 0, "no tip keeps nothing"
+        Err(_) =>
+            assert false, "the pack verifies with no tip"
+    let wrong: ObjectId = hashed(ObjectKind.Blob, "nope".as_bytes())
+    match verify_pack(@receiver, @store, Some(wrong))
+        Ok(verified) =>
+            assert verified.remembered().len() == 0, "an id the pack does not hold is a miss"
+        Err(_) =>
+            assert false, "a missing tip does not refuse the pack"
+    0
+
+# The delta result is what a checkout reads. The base it was built from is not.
+[[test]]
+fn test_verify_pack_remembers_an_ofs_delta_tip_not_its_base() -> i32
+    var entries: Vec<u8> = vec_new<u8>()
+    assert append_whole_entry(@&entries, ObjectKind.Blob, "xyz".as_bytes()).is_ok(), "a base"
+    let delta: Vec<u8> = delta_insert("abc")
+    let distance: i64 = entries.len
+    entries.push(OFS_DELTA_TYPE | (delta.len as u8))
+    entries.push(distance as u8)
+    let stream: Vec<u8> = zlib_of(delta.as_view().as_bytes())
+    entries.push_span(stream.as_view().as_bytes())
+    let pack: Vec<u8> = pack_of(2, entries.as_view().as_bytes())
+    var receiver: PackReceiver = PackReceiver.new(HashKind.Sha1)
+    assert receiver.feed(pack.as_view().as_bytes()).is_ok(), "fed"
+    let store: NoObjects = NoObjects {}
+    let tip: ObjectId = hashed(ObjectKind.Blob, "abc".as_bytes())
+    let base: ObjectId = hashed(ObjectKind.Blob, "xyz".as_bytes())
+    match verify_pack(@receiver, @store, Some(tip))
+        Ok(verified) =>
+            assert verified.remembered().len() == 1, "only the tip"
+            assert remembered_body(@verified, tip).eq("abc"), "the applied bytes"
+            assert verified.remembered().find(base).is_none(), "the base is not the tip"
+        Err(_) =>
+            assert false, "the delta pack verifies"
     0

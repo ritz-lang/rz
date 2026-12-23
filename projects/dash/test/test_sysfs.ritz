@@ -1,13 +1,19 @@
 # test/test_sysfs.ritz - reading Harland's /sys from a fake tree.
+import ritzlib.fd { pipe }
 import ritzlib.fs { mkdir, path_join, write_file }
 import ritzlib.fs.temp { TempDir }
+import ritzlib.instant { Instant }
+import ritzlib.span { span_from_ptr }
 import ritzlib.string { String, string_from_i64, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.timedread { TimedRead, read_timeout }
 
+import lib.app { REFRESH_MS }
 import lib.console
 import lib.console_screen
 import lib.grid
 import lib.sysfs
+import lib.sysnet { read_links_cost }
 
 import test.support.frames
 
@@ -261,4 +267,53 @@ fn test_table_lines_parse_by_column() -> i32
         None =>
             assert false, "a CPU line parses"
     assert parse_cpu_line("2\t4\t1\t300").is_none(), "no idle_ns cell"
+    0
+
+# Reads one refresh may make and still stay under the idle budget.
+const READS_PER_SECOND: i64 = 50
+
+# One refresh: the tables, the memory files and the link table. The sample
+# moves with the CPUs. The previous interval's read is not this refresh.
+[[test]]
+fn test_one_refresh_stays_under_fifty_reads_a_second() -> i32
+    let tmp: TempDir = match TempDir.new()
+        Ok(d) => d
+        Err(_) =>
+            assert false, "a scratch directory"
+            return 1
+    fake_sys(tmp.path())
+    let (prev, _prev_reads) = Reading.of_cost(tmp.path())
+    var busy: [FAKE_CPUS]i64 = [0, SECOND_NS / 4, SECOND_NS * 3 / 4, SECOND_NS]
+    put_busy_cpus(tmp.path(), @busy)
+    let (now, now_reads) = Reading.of_cost(tmp.path())
+    let (view, snap_reads) = take_snapshot_cost(tmp.path(), @prev, @now, REFRESH_MS as i64)
+    let net: String = path_join(tmp.path(), "net")
+    let (_links, link_reads) = read_links_cost(net.as_view())
+    let reads: i64 = now_reads + snap_reads + link_reads
+    assert reads * 1000 / (REFRESH_MS as i64) <= READS_PER_SECOND, "one refresh stays under 50 reads a second"
+    assert view.cpus[0].milli == 0, "an idle CPU"
+    assert view.cpus[1].milli == 250, "the sample moved"
+    0
+
+# The refresh wait blocks for the interval when no key arrives. The write
+# end stays open, so the read is a timeout rather than an end of input.
+[[test]]
+fn test_the_refresh_wait_blocks_for_the_interval() -> i32
+    let ends = match pipe()
+        Ok(opened) => opened
+        Err(_) =>
+            assert false, "a pipe opens"
+            return 1
+    var buf: [8]u8 = [0; 8]
+    let start: Instant = Instant.now()
+    match read_timeout(@ends.read, span_from_ptr<u8>(@buf[0], 8), REFRESH_MS)
+        Ok(got) =>
+            match got
+                TimedRead.TimedOut => pass
+                TimedRead.Read(_) =>
+                    assert false, "an empty pipe times out"
+        Err(_) =>
+            assert false, "the wait runs"
+    let ms: i64 = start.elapsed().as_millis()
+    assert ms + 50 >= REFRESH_MS as i64, "the refresh wait blocks"
     0

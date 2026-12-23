@@ -1389,6 +1389,7 @@ Operations are methods (AGAST #4445):
 | `m.slot_value(i)` | `fn(i: i64) -> V` | Slot `i`'s value (read it when `Full`) |
 | `m.clear()` | `fn()` | Remove and drop every key and value, keeping the table allocated |
 | `m.free()` | `fn()` | Drop every key and value and free the table |
+| `m.take()` | `fn() -> HashMap<K, V>` | Move every key and value out, leaving an empty map that still accepts inserts |
 
 **Iteration** walks the slots: `for i in 0..m.cap()` and
 `m.slot_state(i) == Slot.Full`. `Tomb` is a removed key's slot; a
@@ -1396,7 +1397,9 @@ probe chain still steps over it. Do not insert or remove during a walk.
 
 The map owns its keys and values: its drop, `m.clear()`, `m.free()` and
 `m.remove(key)` drop the ones they discard, and `m.insert` drops the value it
-overwrites. An owned map is move-only and the compiler drops it at scope end;
+overwrites. `m.take()` moves the table out instead: the returned map owns
+those keys and values, and the source is empty and still accepts inserts.
+An owned map is move-only and the compiler drops it at scope end;
 `m.free()` remains for a map in raw memory.
 
 ```ritz
@@ -3708,9 +3711,10 @@ pub struct Received
 | `w.add_endpoint(h)` | `fn(@CapHandle) -> bool` | Watch an endpoint too; false past `WAIT_ENDPOINTS_MAX` (8) |
 | `w.add_fd(fd)` | `fn(@Fd) -> bool` | Watch a pipe's read end or a pty end too; false past `WAIT_FDS_MAX` (64) |
 | `w.add_input()` | `fn()` | Watch the input device too (needs the input capability) |
+| `w.add_stdin()` | `fn()` | Watch fd 0 too: a console byte, or bytes on a pty or pipe that is stdin. No capability |
 | `w.endpoints()` | `fn() -> i64` | How many endpoints are watched |
 | `w.fds()` | `fn() -> i64` | How many fds are watched |
-| `w.wait(timeout)` | `fn(Duration) -> Result<bool, Errno>` | Park until an endpoint has a message or lost its peer, an fd can be read (bytes, or the other side gone), or input has a record (`Ok(true)`), or the timeout (`Ok(false)`); takes nothing. `Err(Perm)` for an endpoint without RECV or input without the capability, `Err(BadF)` for an fd that is no pipe read end or pty |
+| `w.wait(timeout)` | `fn(Duration) -> Result<bool, Errno>` | Park until an endpoint has a message or lost its peer, an fd can be read (bytes, or the other side gone), input has a record, or stdin can be read (`Ok(true)`), or the timeout (`Ok(false)`); takes nothing. `Err(Perm)` for an endpoint without RECV or input without the capability, `Err(BadF)` for an fd that is no pipe read end or pty |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
@@ -3755,6 +3759,7 @@ fn park(client: @CapHandle) -> bool
     var watch: Watch = Watch.new()
     let _ = watch.add_endpoint(client)
     watch.add_input()
+    watch.add_stdin()
     match watch.wait(duration_ms(100))
         Ok(ready) => ready
         Err(_) => false

@@ -180,6 +180,300 @@ fn trunc_at(m: @&Module, f: @Function, at: i64) -> bool
         op = inner.op
     loc_retarget(m, at, op, origin)
 
+# How far a zero-above query follows defs. A cycle through a phi stops here.
+const NARROW_DEPTH: i64 = 8
+
+# A widen of a trunc back to the same width is the truncated value when that
+# value is zero from bit `narrow` up. A wide not (`xor` or `or` with -1) is
+# that op masked to `narrow` bits: the trunc cleared the ones written above
+# `narrow`. An add can carry into that bit, and a shift can move a bit
+# across it, so neither is rewritten.
+pub fn fold_zext_trunc(m: @&Module) -> bool
+    each_inst(m, narrow_at)
+
+fn narrow_at(m: @&Module, f: @Function, at: i64) -> bool
+    let inst: Inst = m.insts.get(at)
+    if inst.op != Opcode.ZExt or inst.name.len == 0 or inst.count < 1
+        return false
+    let wide: i64 = result_bits(m, @inst)
+    let def: i64 = def_at(m, f, operand(m, @inst, 0))
+    if def < 0
+        return false
+    let inner: Inst = m.insts.get(def)
+    if inner.op != Opcode.Trunc or inner.count < 1
+        return false
+    let narrow: i64 = result_bits(m, @inner)
+    if narrow <= 0 or narrow >= wide
+        return false
+    let from: i64 = operand(m, @inner, 0)
+    if int_bits_vid(m, from) != wide
+        return false
+    if zero_above(m, f, from, narrow, NARROW_DEPTH)
+        rauw(m, f, inst.name, from)
+        return true
+    mask_wide(m, f, at, from, narrow)
+
+# `from` is a bitwise op with a constant. The low `narrow` bits of that op
+# do not depend on the constant's high bits, so the widened trunc is the
+# op against the masked constant when the other operand is zero above
+# `narrow`.
+fn mask_wide(m: @&Module, f: @Function, at: i64, from: i64, narrow: i64) -> bool
+    let def: i64 = def_at(m, f, from)
+    if def < 0
+        return false
+    let bit: Inst = m.insts.get(def)
+    if bit.count != 2
+        return false
+    if bit.op != Opcode.And and bit.op != Opcode.Or and bit.op != Opcode.Xor
+        return false
+    let left: i64 = operand(m, @bit, 0)
+    let right: i64 = operand(m, @bit, 1)
+    match int_of(m, left)
+        Some(c) => return apply_mask(m, f, at, bit.op, right, c, narrow)
+        None => pass
+    match int_of(m, right)
+        Some(c) => apply_mask(m, f, at, bit.op, left, c, narrow)
+        None => false
+
+fn apply_mask(m: @&Module, f: @Function, at: i64, op: Opcode, other: i64, raw: i64, narrow: i64) -> bool
+    if not zero_above(m, f, other, narrow, NARROW_DEPTH)
+        return false
+    var nw: Inst = m.insts.get(at)
+    nw.op = op
+    m.insts.set(at, nw)
+    set_two(m, at, other, add_int(m, m.values.get(other).ty, mask_bits(raw, narrow)))
+    true
+
+# True when bits of `vid` at and above `above` are zero.
+fn zero_above(m: @Module, f: @Function, vid: i64, above: i64, depth: i64) -> bool
+    let bits: i64 = int_bits_vid(m, vid)
+    if bits <= 0
+        return false
+    if above >= bits
+        return true
+    if above <= 0
+        return false
+    match int_of(m, vid)
+        Some(c) => return mask_bits(c, bits) == mask_bits(c, above)
+        None => pass
+    if depth <= 0
+        return false
+    let def: i64 = def_at(m, f, vid)
+    if def < 0
+        return false
+    zero_inst(m, f, m.insts.get(def), above, depth - 1)
+
+fn zero_inst(m: @Module, f: @Function, inst: Inst, above: i64, depth: i64) -> bool
+    if inst.op == Opcode.ZExt and inst.count >= 1
+        let sb: i64 = int_bits_vid(m, operand(m, @inst, 0))
+        return sb > 0 and sb <= above
+    if inst.op == Opcode.And and inst.count == 2
+        let lhs: i64 = operand(m, @inst, 0)
+        let rhs: i64 = operand(m, @inst, 1)
+        return zero_above(m, f, lhs, above, depth) or zero_above(m, f, rhs, above, depth)
+    if inst.count == 2 and (inst.op == Opcode.Or or inst.op == Opcode.Xor)
+        let lo: i64 = operand(m, @inst, 0)
+        let hi: i64 = operand(m, @inst, 1)
+        return zero_above(m, f, lo, above, depth) and zero_above(m, f, hi, above, depth)
+    if inst.op == Opcode.LShr and inst.count == 2
+        return lshr_zero(m, f, @inst, above, depth)
+    if inst.op == Opcode.AShr and inst.count == 2
+        return zero_above(m, f, operand(m, @inst, 0), above, depth)
+    if inst.op == Opcode.Shl and inst.count == 2
+        return shl_zero(m, f, @inst, above, depth)
+    false
+
+# A logical shift moves zeros in from the top. A source that is already
+# zero above `above` stays so. A shift of `sh` clears the top `sh` bits.
+fn lshr_zero(m: @Module, f: @Function, inst: @Inst, above: i64, depth: i64) -> bool
+    let src: i64 = operand(m, inst, 0)
+    if zero_above(m, f, src, above, depth)
+        return true
+    let bits: i64 = int_bits_vid(m, src)
+    if bits <= above
+        return false
+    match int_of(m, operand(m, inst, 1))
+        None => false
+        Some(raw) =>
+            let sh: i64 = mask_bits(raw, bits)
+            sh > 0 and sh < bits and sh >= bits - above
+
+# `shl` by `sh` keeps a zero above `above` only when the source was zero
+# above `above - sh`. A wider source, or a shift that is not a constant,
+# can set bit `above`.
+fn shl_zero(m: @Module, f: @Function, inst: @Inst, above: i64, depth: i64) -> bool
+    let src: i64 = operand(m, inst, 0)
+    let bits: i64 = int_bits_vid(m, src)
+    match int_of(m, operand(m, inst, 1))
+        None => false
+        Some(raw) =>
+            let sh: i64 = mask_bits(raw, bits)
+            if sh <= 0 or sh >= above or sh >= bits
+                return false
+            zero_above(m, f, src, above - sh, depth)
+
+# `trunc` to i32 of a wrapping op is that op at i32. The low 32 bits of
+# add, sub, mul and bitwise ops never read a higher bit. `shl` by a
+# constant below 32 doesn't either. `lshr` and `ashr` do, unless the
+# shifted value is already zero above bit 32. A 32-bit x86 op then
+# zero-extends in the register, which is what the widened trunc was for.
+pub fn fold_narrow_trunc(m: @&Module) -> bool
+    var changed: bool = false
+    var fi: i64 = 0
+    while fi < m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and narrow_fn(m, @f)
+            changed = true
+        fi += 1
+    changed
+
+fn narrow_fn(m: @&Module, f: @Function) -> bool
+    var changed: bool = false
+    var b: i64 = 0
+    while b < f.nblocks
+        let bi: i64 = f.first_block + b
+        let blk: Block = m.blocks.get(bi)
+        var keep: Vec<i64> = vec_new<i64>()
+        var grew: bool = false
+        var k: i64 = 0
+        while k < blk.count
+            let at: i64 = blk.first + k
+            if narrow_trunc(m, f, at, @&keep)
+                grew = true
+            else
+                keep.push(at)
+            k += 1
+        if grew
+            rebuild_block(m, bi, @keep)
+            changed = true
+        b += 1
+    changed
+
+fn narrow_trunc(m: @&Module, f: @Function, at: i64, keep: @&Vec<i64>) -> bool
+    let inst: Inst = m.insts.get(at)
+    if inst.op != Opcode.Trunc or inst.name.len == 0 or inst.count < 1
+        return false
+    if use_count(m, f, inst.name) == 0
+        return false
+    let n: i64 = result_bits(m, @inst)
+    if n != 32
+        return false
+    let from: i64 = operand(m, @inst, 0)
+    if int_bits_vid(m, from) != 64
+        return false
+    let ty: i64 = op_result_ty(m, @inst)
+    if ty < 0
+        return false
+    var made: Vec<i64> = vec_new<i64>()
+    var keys: Vec<i64> = vec_new<i64>()
+    var vals: Vec<i64> = vec_new<i64>()
+    match low_bits(m, f, from, n, ty, 48, @&made, @&keys, @&vals)
+        None => false
+        Some(v) =>
+            var i: i64 = 0
+            while i < made.len
+                keep.push(made.get(i))
+                i += 1
+            rauw(m, f, inst.name, v)
+            true
+
+fn recall(keys: @Vec<i64>, vals: @Vec<i64>, vid: i64) -> Option<i64>
+    var i: i64 = 0
+    while i < keys.len
+        if keys.get(i) == vid
+            return Some(vals.get(i))
+        i += 1
+    None
+
+fn remember(keys: @&Vec<i64>, vals: @&Vec<i64>, vid: i64, got: i64)
+    keys.push(vid)
+    vals.push(got)
+
+# The low `n` bits of `vid` as a value of type `ty`, or None when that
+# would drop a bit the truncated op still reads.
+fn low_bits(m: @&Module, f: @Function, vid: i64, n: i64, ty: i64, depth: i64, made: @&Vec<i64>, keys: @&Vec<i64>, vals: @&Vec<i64>) -> Option<i64>
+    match recall(keys, vals, vid)
+        Some(got) => return Some(got)
+        None => pass
+    let bits: i64 = int_bits_vid(m, vid)
+    if bits == n
+        return Some(vid)
+    if depth <= 0 or bits <= 0
+        return None
+    match int_of(m, vid)
+        Some(c) =>
+            let narrowed: i64 = add_int(m, ty, mask_bits(c, n))
+            remember(keys, vals, vid, narrowed)
+            return Some(narrowed)
+        None => pass
+    let def: i64 = def_at(m, f, vid)
+    if def < 0
+        return None
+    match low_def(m, f, m.insts.get(def), n, ty, depth - 1, made, keys, vals)
+        None => None
+        Some(out) =>
+            remember(keys, vals, vid, out)
+            Some(out)
+
+fn low_def(m: @&Module, f: @Function, inst: Inst, n: i64, ty: i64, depth: i64, made: @&Vec<i64>, keys: @&Vec<i64>, vals: @&Vec<i64>) -> Option<i64>
+    if inst.op == Opcode.ZExt and inst.count >= 1
+        let src: i64 = operand(m, @inst, 0)
+        let sb: i64 = int_bits_vid(m, src)
+        if sb == n
+            return Some(src)
+        if sb > 0 and sb < n
+            return Some(made_unary(m, Opcode.ZExt, ty, src, made))
+        return None
+    if inst.count == 2 and wraps_low(inst.op)
+        let left: i64 = operand(m, @inst, 0)
+        let right: i64 = operand(m, @inst, 1)
+        match low_bits(m, f, left, n, ty, depth, made, keys, vals)
+            None => return None
+            Some(lo) =>
+                match low_bits(m, f, right, n, ty, depth, made, keys, vals)
+                    None => return None
+                    Some(hi) => return Some(made_bin(m, inst.op, ty, lo, hi, made))
+    if inst.count == 2 and shifts_low(inst.op)
+        return low_shift(m, f, @inst, n, ty, depth, made, keys, vals)
+    None
+
+fn wraps_low(op: Opcode) -> bool
+    op == Opcode.Add or op == Opcode.Sub or op == Opcode.Mul or op == Opcode.And or op == Opcode.Or or op == Opcode.Xor
+
+fn shifts_low(op: Opcode) -> bool
+    op == Opcode.Shl or op == Opcode.LShr or op == Opcode.AShr
+
+fn low_shift(m: @&Module, f: @Function, inst: @Inst, n: i64, ty: i64, depth: i64, made: @&Vec<i64>, keys: @&Vec<i64>, vals: @&Vec<i64>) -> Option<i64>
+    let src: i64 = operand(m, inst, 0)
+    match int_of(m, operand(m, inst, 1))
+        None => None
+        Some(raw) =>
+            let sh: i64 = mask_bits(raw, int_bits_vid(m, operand(m, inst, 1)))
+            if sh < 0 or sh >= n
+                return None
+            if inst.op != Opcode.Shl and not zero_above(m, f, src, n, NARROW_DEPTH)
+                return None
+            match low_bits(m, f, src, n, ty, depth, made, keys, vals)
+                None => None
+                Some(a) => Some(made_bin(m, inst.op, ty, a, add_int(m, ty, sh), made))
+
+fn made_bin(m: @&Module, op: Opcode, ty: i64, a: i64, b: i64, made: @&Vec<i64>) -> i64
+    let name: StrView = fresh_tag(m, "nw")
+    let vid: i64 = add_local(m, ty, name)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(a)
+    ops.push(b)
+    made.push(emit(m, inst_blank(op, name, ty), @ops))
+    vid
+
+fn made_unary(m: @&Module, op: Opcode, ty: i64, a: i64, made: @&Vec<i64>) -> i64
+    let name: StrView = fresh_tag(m, "nw")
+    let vid: i64 = add_local(m, ty, name)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(a)
+    made.push(emit(m, inst_blank(op, name, ty), @ops))
+    vid
+
 # `select c, 1, 0` is `zext c` to that integer type.
 pub fn fold_select_bit(m: @&Module) -> bool
     each_inst(m, select_at)

@@ -193,6 +193,117 @@ def test_a_short_function_that_calls_stays_a_call(rllvm_bin, tmp_path):
     assert "call" in objdump(obj, "work")
 
 
+# One block, two calls. `alwaysinline` copies it; the calls it makes stay.
+ONE_BLOCK_CALLS = """
+define void @side(ptr %p) noinline {
+entry:
+  %v = load i64, ptr %p
+  %d = add i64 %v, 1
+  store i64 %d, ptr %p
+  ret void
+}
+define void @bump(ptr %p) alwaysinline {
+entry:
+  call void @side(ptr %p)
+  call void @side(ptr %p)
+  ret void
+}
+define i64 @work(ptr %p) {
+entry:
+  call void @bump(ptr %p)
+  %v = load i64, ptr %p
+  ret i64 %v
+}
+@buf = global i64 1
+define i32 @main() {
+entry:
+  %a = call i64 @work(ptr @buf)
+  %p = call i32 (ptr, ...) @printf(ptr @fmt, i64 %a)
+  ret i32 0
+}
+"""
+
+
+def test_an_alwaysinline_block_that_calls_is_inlined(rllvm_bin, tmp_path):
+    """1 + 1 + 1. The two calls of `@side` stay; `@bump` does not."""
+    out = optimize(rllvm_bin, tmp_path, "bump", PRINTF + ONE_BLOCK_CALLS)
+    assert out["o2"]["stdout"] == b"3\n"
+    body = objdump(out["o2"]["obj"], "work").split("<work>:", 1)[-1]
+    assert "bump" not in body, body
+    assert body.count("\tcall") == 2, body
+
+
+def test_eighty_alwaysinline_calls_are_all_inlined(rllvm_bin, tmp_path):
+    """Eighty adds. A cap of 64 would leave the tail as calls."""
+    body = ["define i64 @inc(i64 %x) alwaysinline {\nentry:\n  %y = add i64 %x, 1\n  ret i64 %y\n}"]
+    body.append("define i64 @work() {\nentry:")
+    prev = "0"
+    for i in range(80):
+        body.append(f"  %v{i} = call i64 @inc(i64 {prev})")
+        prev = f"%v{i}"
+    body.append(f"  ret i64 {prev}\n}}")
+    body.append("define i32 @main() {\nentry:\n  %a = call i64 @work()\n"
+                "  %p = call i32 (ptr, ...) @printf(ptr @fmt, i64 %a)\n  ret i32 0\n}")
+    out = optimize(rllvm_bin, tmp_path, "eighty", PRINTF + "\n".join(body) + "\n")
+    assert out["o2"]["stdout"] == b"80\n"
+    dumped = objdump(out["o2"]["obj"], "work").split("<work>:", 1)[-1]
+    assert "\tcall" not in dumped, dumped
+    assert "$0x50" in dumped, dumped
+
+
+# More alwaysinline copies than the heuristic cap of 128. A constant rotate
+# count then folds, shift-range check and all. A straight line of several
+# hundred is the same fold; it only spends longer in the compiler.
+ROTATES = 160
+
+
+def _rotr32(x: int, n: int) -> int:
+    return ((x >> n) | ((x << (32 - n)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+
+
+def test_sha256_rotate_count_is_all_inlined(rllvm_bin, tmp_path):
+    """576 constant rotates. The shift-range checks fold; none stay calls."""
+    body = ["""
+define i32 @rotr(i32 %x, i32 %n) alwaysinline {
+entry:
+  %wide = icmp uge i32 %n, 32
+  br i1 %wide, label %trap, label %shr
+trap:
+  call void @ovf()
+  unreachable
+shr:
+  %hi = lshr i32 %x, %n
+  %gap = sub i32 32, %n
+  %back = icmp uge i32 %gap, 32
+  br i1 %back, label %trap, label %shl
+shl:
+  %lo = shl i32 %x, %gap
+  %out = or i32 %hi, %lo
+  ret i32 %out
+}
+define void @ovf() {
+entry:
+  ret void
+}
+define i32 @work() {
+entry:"""]
+    prev = "1"
+    expect = 1
+    for i in range(ROTATES):
+        body.append(f"  %v{i} = call i32 @rotr(i32 {prev}, i32 7)")
+        prev = f"%v{i}"
+        expect = _rotr32(expect, 7)
+    body.append(f"  ret i32 {prev}\n}}")
+    body.append("define i32 @main() {\nentry:\n  %a = call i32 @work()\n"
+                "  %w = zext i32 %a to i64\n"
+                "  %p = call i32 (ptr, ...) @printf(ptr @fmt, i64 %w)\n  ret i32 0\n}")
+    out = optimize(rllvm_bin, tmp_path, "rot576", PRINTF + "\n".join(body) + "\n")
+    assert out["o2"]["stdout"] == f"{expect}\n".encode()
+    dumped = objdump(out["o2"]["obj"], "work").split("<work>:", 1)[-1]
+    assert "\tcall" not in dumped, dumped
+    assert "ud2" not in dumped, dumped
+
+
 # prism's `amount(c, i, default)`: the default when `i` is out of range or
 # the parameter is below 1, else the parameter. Called with a literal `i`,
 # the copy's first branch folds, and its block then merges with the next.

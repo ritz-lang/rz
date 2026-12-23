@@ -73,6 +73,37 @@ pub fn shot_counts(counts: u64, timer_hz: u64) -> u64
         return counts
     counts - counts / AIM_SHORT_DIV
 
+# True when a shot of `counts` is worth programming. A count of 0 (the
+# deadline has already passed) and anything inside the 100 us whole-aim
+# window is not: writing a 1-count one-shot and then reading the
+# current-count register back is an MMIO exit, and a handler that re-arms
+# the same shot never returns to the process it was for. The periodic tick
+# wakes a waiter that close. A timer whose rate is not known arms nothing.
+pub fn shot_worth_arming(counts: u64, timer_hz: u64) -> bool
+    if timer_hz == 0 or counts == 0
+        return false
+    let floor: u64 = timer_hz / AIM_WHOLE_DIV
+    if floor <= 1
+        return counts > 1
+    counts >= floor
+
+# Counts left in a countdown that started at TSC `tick_at`, lasts
+# `period_tsc` cycles and was loaded with `initial`. This stands in for
+# the LAPIC current-count register: that read is an MMIO exit on xAPIC,
+# and taking it on every idle look wedged every CPU in the handler.
+# `initial` when the period is not known or the TSC is still at the mark;
+# 0 once the period has elapsed.
+pub fn counts_left(now: u64, tick_at: u64, period_tsc: u64, initial: u32) -> u32
+    if period_tsc == 0 or initial == 0 or now <= tick_at
+        return initial
+    let elapsed: u64 = now - tick_at
+    if elapsed >= period_tsc
+        return 0
+    let left: u64 = (initial as u64) * (period_tsc - elapsed) / period_tsc
+    if left > U32_MAX
+        return U32_MAX as u32
+    left as u32
+
 fn clamp_u32(n: u64) -> u32
     if n > U32_MAX then U32_MAX as u32 else n as u32
 
@@ -117,6 +148,17 @@ impl CpuTimer
         let periods: u64 = ((ticks as u64) + (initial as u64) - 1) / (initial as u64)
         self.watchdog = Watchdog.Riding(clamp_u32(if periods == 0 then 1 else periods))
         op
+
+    # Counts until the next fire of this CPU's timer, from TSC marks rather
+    # than the current-count register. Steady uses the periodic tick
+    # (`tick_at`, `tick_period`, this CPU's `tick_initial`). An early shot
+    # or the bridge back to the tick uses the one-shot that was programmed
+    # (`shot_at`, `shot_span`, `shot_counts`).
+    pub fn counts_remaining(self: @CpuTimer, now: u64, tick_at: u64, tick_period: u64, shot_at: u64, shot_span: u64, shot_counts: u32) -> u32
+        match self.phase
+            Steady => counts_left(now, tick_at, tick_period, self.tick_initial)
+            Early(_) => counts_left(now, shot_at, shot_span, shot_counts)
+            Bridge => counts_left(now, shot_at, shot_span, shot_counts)
 
     # A wait-set deadline is due `counts` from now, the timer reading
     # `current`. Before the next tick it takes an early shot to it; at or

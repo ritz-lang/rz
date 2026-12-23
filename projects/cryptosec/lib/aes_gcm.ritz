@@ -105,17 +105,14 @@ fn bitrev64(x: u64) -> u64
 #
 # After bit-reversal, we use the standard polynomial x^128 + x^7 + x^2 + x + 1.
 pub fn gf128_mul_pclmul(x: *GF128, y: *GF128) -> GF128
-    # Bit-reverse the inputs
-    # Original: hi contains bytes 0-7, lo contains bytes 8-15
-    # After bit-reverse of each 64-bit word and swapping hi/lo:
-    # - reversed(lo) goes to element[0] (becomes the "low" part for PCLMULQDQ)
-    # - reversed(hi) goes to element[1] (becomes the "high" part for PCLMULQDQ)
+    # The first byte of a GHASH block is x^0. PCLMULQDQ numbers that power
+    # from bit 0 of the low lane, so the high half (bytes 0-7) goes there.
     var xv_arr: [2]i64
     var yv_arr: [2]i64
-    xv_arr[0] = bitrev64(x.lo) as i64
-    xv_arr[1] = bitrev64(x.hi) as i64
-    yv_arr[0] = bitrev64(y.lo) as i64
-    yv_arr[1] = bitrev64(y.hi) as i64
+    xv_arr[0] = bitrev64(x.hi) as i64
+    xv_arr[1] = bitrev64(x.lo) as i64
+    yv_arr[0] = bitrev64(y.hi) as i64
+    yv_arr[1] = bitrev64(y.lo) as i64
 
     var xv: v2i64 = simd_loadu(@xv_arr[0])
     var yv: v2i64 = simd_loadu(@yv_arr[0])
@@ -214,14 +211,20 @@ pub fn gf128_mul_soft(x: *GF128, y: *GF128) -> GF128
 
     z
 
-# Runtime dispatch for GF(2^128) multiplication
-# TODO: PCLMULQDQ acceleration needs bit-reflection/reduction fix
-# The software implementation is correct and used for now.
+# GF(2^128) multiplication. PCLMULQDQ when the CPU has it.
 fn gf128_mul(x: *GF128, y: *GF128) -> GF128
-    # TODO: Enable PCLMULQDQ once bit-reversal and reduction are fixed
-    # if cpu_has_pclmulqdq() == 1
-    #     return gf128_mul_pclmul(x, y)
-    return gf128_mul_soft(x, y)
+    if cpu_has_pclmulqdq() == 1
+        return gf128_mul_pclmul(x, y)
+    gf128_mul_soft(x, y)
+
+# True when the PCLMULQDQ multiply equals the software one for this pair.
+# The caller must be on a CPU with PCLMULQDQ; this issues the instruction.
+pub fn gf128_hw_matches(x_hi: u64, x_lo: u64, y_hi: u64, y_lo: u64) -> bool
+    var x: GF128 = GF128 { lo: x_lo, hi: x_hi }
+    var y: GF128 = GF128 { lo: y_lo, hi: y_hi }
+    let soft: GF128 = gf128_mul_soft(@x, @y)
+    let hw: GF128 = gf128_mul_pclmul(@x, @y)
+    soft.lo == hw.lo and soft.hi == hw.hi
 
 # =============================================================================
 # GHASH computation
@@ -446,7 +449,7 @@ fn gcm_encrypt_rounds(rk: *u8, nr: i32, h: *GF128, nonce: *u8, nonce_len: i64, a
         inc32(@counter[0])
 
         # Encrypt counter block
-        aes_encrypt_rounds(rk, nr, @counter[0], @ectr[0])
+        aes_encrypt_rounds_auto(rk, nr, @counter[0], @ectr[0])
 
         # XOR with plaintext
         var j: i64 = 0
@@ -461,7 +464,7 @@ fn gcm_encrypt_rounds(rk: *u8, nr: i32, h: *GF128, nonce: *u8, nonce_len: i64, a
     ghash(h, aad, aad_len, ct, pt_len, @s[0])
 
     # Encrypt J0 to get the tag mask
-    aes_encrypt_rounds(rk, nr, @j0[0], @ectr[0])
+    aes_encrypt_rounds_auto(rk, nr, @j0[0], @ectr[0])
 
     # Tag = S XOR E_K(J0)
     i = 0
@@ -486,7 +489,7 @@ fn gcm_decrypt_rounds(rk: *u8, nr: i32, h: *GF128, nonce: *u8, nonce_len: i64, a
     ghash(h, aad, aad_len, ct, ct_len, @s[0])
 
     make_j0(nonce, nonce_len, h, @j0[0])
-    aes_encrypt_rounds(rk, nr, @j0[0], @ectr[0])
+    aes_encrypt_rounds_auto(rk, nr, @j0[0], @ectr[0])
 
     var i: i64 = 0
     while i < 16
@@ -514,7 +517,7 @@ fn gcm_decrypt_rounds(rk: *u8, nr: i32, h: *GF128, nonce: *u8, nonce_len: i64, a
     i = 0
     while i < ct_len
         inc32(@counter[0])
-        aes_encrypt_rounds(rk, nr, @counter[0], @ectr[0])
+        aes_encrypt_rounds_auto(rk, nr, @counter[0], @ectr[0])
 
         var j: i64 = 0
         while j < 16 && (i + j) < ct_len

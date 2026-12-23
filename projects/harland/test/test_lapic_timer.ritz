@@ -2,7 +2,10 @@
 # (kernel/src/arch/x86_64/lapic_timer.ritz): the timer programming each
 # change asks for, applied to a fake timer.
 
-import arch.x86_64.lapic_timer { TimerOp, Watchdog, TickPhase, Fired, CpuTimer, counts_until, shot_counts }
+import arch.x86_64.lapic_timer {
+    TimerOp, Watchdog, TickPhase, Fired, CpuTimer, counts_until, shot_counts,
+    shot_worth_arming, counts_left
+}
 
 const TICK: u32 = 1000                      # bus/16 counts per tick period
 
@@ -367,4 +370,49 @@ fn test_shot_counts_aim_an_eighth_short() -> i32
         left = left - shot_counts(left, hz)
         shots = shots + 1
     assert shots <= 4, "a tick period's wait takes at most four shots"
+    0
+
+# A 1-count shot is the livelock: programming it costs more than the shot,
+# the fire re-arms another, and every CPU sits in the LAPIC handler. The
+# tick covers a wait inside the 100 us window. A full 100 us is still armed.
+[[test]]
+fn test_a_shot_inside_100us_is_not_programmed() -> i32
+    let hz: u64 = 62500000                  # 6250 counts are 100 us
+    assert not shot_worth_arming(0, hz), "already due"
+    assert not shot_worth_arming(1, hz), "one count"
+    assert not shot_worth_arming(6249, hz), "just under 100 us"
+    assert shot_worth_arming(6250, hz), "100 us"
+    assert shot_worth_arming(70000, hz), "a real wait"
+    assert not shot_worth_arming(100, 0), "no timer rate"
+    assert not shot_worth_arming(1, 1000), "a slow timer still refuses one count"
+    0
+
+# Counts left come from the TSC at which the countdown was loaded, so the
+# idle path does not read the current-count register.
+[[test]]
+fn test_counts_left_follows_the_tsc_mark() -> i32
+    let initial: u32 = 1000
+    let period: u64 = 10000
+    assert counts_left(5000, 5000, period, initial) == 1000, "just started"
+    assert counts_left(10000, 5000, period, initial) == 500, "halfway"
+    assert counts_left(14000, 5000, period, initial) == 100, "one tenth left"
+    assert counts_left(15000, 5000, period, initial) == 0, "the period is over"
+    assert counts_left(4000, 5000, period, initial) == 1000, "a TSC behind the mark"
+    assert counts_left(6000, 0, 0, initial) == 1000, "no period yet"
+    0
+
+# While an early shot is in flight, the remaining counts are that shot's,
+# not the periodic tick's. Steady ignores the shot.
+[[test]]
+fn test_counts_remaining_uses_the_shot_only_while_one_is_in_flight() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.tick_start(TICK))
+    assert cpu.counts_remaining(10, 10, 1000, 0, 0, 0) == TICK, "steady: the whole tick"
+    hw.current = 800
+    hw.apply(cpu.deadline_arm(200, hw.current))
+    assert cpu.counts_remaining(0, 0, 1000, 0, 0, 200) == 200, "early: the shot just programmed"
+    fire(@&cpu, @&hw)
+    assert cpu.counts_remaining(0, 0, 1000, 0, 0, 600) == 600, "bridge: the rest of the tick"
+    assert cpu.counts_remaining(500, 0, 1000, 0, 1000, 600) == 300, "bridge: halfway back"
     0

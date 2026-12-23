@@ -34,7 +34,9 @@ import arch.x86_64.cpu_map {
 import arch.x86_64.idt { idt_load_current }
 import arch.x86_64.percpu { cpu_index, cpu_bringup, cpu_boot_stack_top, cpu_stack_alloc }
 import arch.x86_64.cpu_smp { smp_ap_run, smp_ap_idle }
-import arch.x86_64.lapic_timer { TimerOp, CpuTimer, counts_until, shot_counts }
+import arch.x86_64.lapic_timer {
+    TimerOp, CpuTimer, counts_until, shot_counts, shot_worth_arming
+}
 import arch.x86_64.irq_dest {
     irq_dest_pick, irq_ext_dest_from_cpuid, ioapic_rte_hi, ioapic_rte_dest, msi_addr_lo, IRQ_DEST_NONE,
     IOAPIC_RTE_LEVEL, ioapic_rte_mode, ioapic_has_eoi_reg, ioapic_needs_directed_eoi, ioapic_eoi_value
@@ -272,20 +274,21 @@ fn apic_map_registers() -> i32
     klog(" done\n")
     return 0
 
-# Read LAPIC register
+# Read one LAPIC register. x2APIC is an MSR. xAPIC is MMIO: a plain load
+# is not a device read (the compiler may drop or repeat it).
 fn lapic_read(offset: u64) -> u32
     if x2apic_mode != 0
         return rdmsr(X2APIC_MSR_BASE + (offset >> 4) as u32) as u32
     let addr: *u32 = (lapic_mmio + offset) as *u32
-    return *addr
+    volatile_load(addr)
 
-# Write LAPIC register (pub for scheduler timer)
+# Write one LAPIC register (pub for the scheduler timer).
 pub fn lapic_write(offset: u64, value: u32)
     if x2apic_mode != 0
         wrmsr(X2APIC_MSR_BASE + (offset >> 4) as u32, value as u64)
         return
     let addr: *u32 = (lapic_mmio + offset) as *u32
-    *addr = value
+    volatile_store(addr, value)
 
 # The mapped xAPIC ICR low word, for arch/x86_64/nmi_probe.ritz's self-NMI
 # 0 in x2APIC mode (the ICR is then MSR 0x830) or when the
@@ -328,11 +331,15 @@ const LAPIC_TIMER_DIV16: u32 = 0x3
 const LAPIC_TIMER_PERIODIC: u32 = 0x20000    # LVT timer mode bits 18:17 = 01
 const LAPIC_COUNT_MAX: u32 = 0xFFFFFFFF
 
-# Program the calling CPU's LAPIC timer as `op` says.
+# Program the calling CPU's LAPIC timer as `op` says. A periodic load and
+# a one-shot on the tick vector record the TSC they were armed at, so a
+# later deadline can see how many counts are left without reading the
+# current-count register.
 fn lapic_timer_program(op: TimerOp)
     match op
         Keep => pass
         Periodic(initial) =>
+            lapic_tick_mark(rdtsc())
             lapic_write(LAPIC_TIMER_DIVIDE, LAPIC_TIMER_DIV16)
             lapic_write(LAPIC_TIMER, LAPIC_TIMER_VECTOR | LAPIC_TIMER_PERIODIC)
             lapic_write(LAPIC_TIMER_INITIAL, initial)
@@ -341,6 +348,7 @@ fn lapic_timer_program(op: TimerOp)
             lapic_write(LAPIC_TIMER, LAPIC_WATCHDOG_VECTOR)
             lapic_write(LAPIC_TIMER_INITIAL, ticks)
         TickShot(counts) =>
+            lapic_shot_remember(counts)
             lapic_write(LAPIC_TIMER_DIVIDE, LAPIC_TIMER_DIV16)
             lapic_write(LAPIC_TIMER, LAPIC_TIMER_VECTOR)
             lapic_write(LAPIC_TIMER_INITIAL, counts)
@@ -350,6 +358,15 @@ fn lapic_timer_program(op: TimerOp)
 
 # Every CPU's timer, indexed by cpu_map index; zero is no tick, no watchdog.
 var lapic_cpu_timers: [64]CpuTimer
+# TSC at which this CPU's periodic tick was last loaded or fired, and the
+# length of one period. The deadline path estimates counts left from these
+# instead of reading LAPIC_TIMER_CURRENT.
+var lapic_tick_at: [64]u64
+var lapic_tick_period_tsc: u64 = 0
+# The one-shot currently programmed on this CPU's tick vector, and the TSC
+# it was written at. Zero counts: nothing in flight.
+var lapic_shot_counts: [64]u32
+var lapic_shot_at: [64]u64
 
 # Is this the bootstrap processor? Before ap_boot_all records the BSP's APIC
 # ID every CPU is treated as the BSP (there are no APs yet).
@@ -371,16 +388,50 @@ pub fn lapic_watchdog_expired() -> bool
 pub fn lapic_tick_advance()
     lapic_cpu_timers[cpu_index()].watchdog_tick()
 
+# Remember that this CPU's tick vector was just loaded with `counts`.
+fn lapic_shot_remember(counts: u32)
+    let cpu: i32 = cpu_index()
+    if cpu < 0 or cpu >= MAX_CPUS
+        return
+    lapic_shot_counts[cpu] = counts
+    lapic_shot_at[cpu] = rdtsc()
+
+# The TSC at which this CPU's periodic tick last started. sched_tick calls
+# this on every tick: the hardware reloads itself and does not tell us.
+pub fn lapic_tick_mark(now: u64)
+    let cpu: i32 = cpu_index()
+    if cpu < 0 or cpu >= MAX_CPUS
+        return
+    lapic_tick_at[cpu] = now
+
+# TSC cycles the programmed one-shot spans, at the calibrated timer rate.
+# 0 when the shot or either rate is not known, or the product would overflow.
+fn lapic_shot_span(cpu: i32) -> u64
+    let programmed: u32 = lapic_shot_counts[cpu]
+    let rate: u64 = lapic_timer_rate_hz
+    let hz: u64 = tsc_hz()
+    if programmed == 0 or rate == 0 or hz == 0
+        return 0
+    if (programmed as u64) > 0xFFFFFFFFFFFFFFFF / hz
+        return 0
+    (programmed as u64) * hz / rate
+
 # A wait-set deadline is due at TSC `deadline`: this CPU's tick, if it
 # holds the timer, fires early for it when it falls before the next tick.
-# IF=0.
+# Counts left come from the TSC marks, not from the current-count register.
+# A shot inside 100 us is left to the tick. IF=0.
 pub fn lapic_deadline_arm(deadline: u64)
     let now: u64 = rdtsc()
     let delta: u64 = if deadline > now then deadline - now else 0
     let rate: u64 = lapic_timer_rate_hz
     let counts: u64 = shot_counts(counts_until(delta, tsc_hz(), rate), rate)
-    let t: *CpuTimer = @lapic_cpu_timers[cpu_index()]
-    lapic_timer_program(t.deadline_arm(counts, lapic_read(LAPIC_TIMER_CURRENT)))
+    if not shot_worth_arming(counts, rate)
+        return
+    let cpu: i32 = cpu_index()
+    if cpu < 0 or cpu >= MAX_CPUS
+        return
+    let current: u32 = lapic_cpu_timers[cpu].counts_remaining(now, lapic_tick_at[cpu], lapic_tick_period_tsc, lapic_shot_at[cpu], lapic_shot_span(cpu), lapic_shot_counts[cpu])
+    lapic_timer_program(lapic_cpu_timers[cpu].deadline_arm(counts, current))
 
 # The tick's vector fired on this CPU: true for a tick, false for an early
 # deadline shot alone. Programs what comes next. IF=0.
@@ -434,6 +485,11 @@ pub fn lapic_timer_start(tick_hz: u64) -> i32
         return -1
     lapic_timer_rate_hz = hz
     lapic_tick_count = initial
+    let tsc_rate: u64 = tsc_hz()
+    if tick_hz == 0 or tsc_rate == 0
+        lapic_tick_period_tsc = 0
+    else
+        lapic_tick_period_tsc = tsc_rate / tick_hz
     klog("[timer] LAPIC timer ")
     klog_dec(hz)
     klog(" Hz (bus/16, TSC-calibrated), periodic ")

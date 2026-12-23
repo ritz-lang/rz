@@ -4,15 +4,16 @@
 # subtree's namespace (kfs's g_kfs_pns), and this module is everything that
 # changes it or writes it to the storage device:
 #
-#   * the volume: every change to the subtree's RAM namespace is made to the
-#     Goliath 2 volume on the storage device too (fs/g2.ritz), in the
-#     volume's open group and its intent log; a sync (fsync) writes the log
-#     and a save is that group's commit. A change the volume
-#     refuses after the namespace took it leaves the two apart: the subtree is
-#     then `diverged`: it serves from RAM, mirrors nothing, and the next save
-#     opens the pool again at its last committed state and rewrites it from
-#     the namespace, so the disk holds that state or the new one, never a
-#     mixture.
+#   * the volume: every change to the subtree's RAM namespace is owed to the
+#     Goliath 2 volume on the storage device (fs/g2.ritz). The open group
+#     takes the whole batch at the next save or sync, as one section, and a
+#     sync (fsync) writes the log; a save is that group's commit. A durable
+#     commit still mirrors its own file before that sync, after the batch
+#     owed ahead of it. A change the volume refuses after the namespace took
+#     it leaves the two apart: the subtree is then `diverged`: it serves from
+#     RAM, mirrors nothing, and the next save opens the pool again at its last
+#     committed state and rewrites it from the namespace, so the disk holds
+#     that state or the new one, never a mixture.
 #   * the save gate: one caller at a time changes the subtree or saves it.
 #     A storage driver that parks its caller mid-request lets another
 #     process run, and that one must not write the slot being written or
@@ -37,15 +38,17 @@
 
 import serial { StrView }
 import ritzlib.span { Span }
+import ritzlib.string { String, string_from }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result
 import ritzlib.option
 import syscall.errno { Errno }
 import fs.open_plan { WriteMode }
 import goliath.namespace {
     Namespace, NsStat, namespace_exists, namespace_chmod, namespace_stat, namespace_read,
-    namespace_write_at, namespace_write_mode, namespace_mkdir, namespace_mkdir_mode,
-    namespace_delete, namespace_fork, namespace_adopt, namespace_drop, namespace_link,
-    namespace_copy_entry, namespace_move_dir, namespace_symlink
+    namespace_readlink, namespace_write_at, namespace_write_mode, namespace_mkdir,
+    namespace_mkdir_mode, namespace_delete, namespace_fork, namespace_adopt, namespace_drop,
+    namespace_link, namespace_copy_entry, namespace_move_dir, namespace_symlink
 }
 import goliath.error { ErrorCode }
 import goliath.volume { VolumeError }
@@ -122,6 +125,30 @@ pub struct SaveStats
     last_ns: u64
     last_bytes: u64
 
+# What an owed change does. Payload-free, so two can be compared. The paths
+# stay on Owed: matching a String out of the list would move it.
+enum OweKind
+    File
+    Mkdir
+    RemoveFile
+    RemoveDir
+    Rename
+    Link
+    Symlink
+    Mode
+    Modified
+
+# One owed volume change. The paths are copies: the caller's text dies when
+# the syscall returns. A file's bytes are not copied; the flush reads the
+# namespace, which already holds them.
+struct Owed
+    kind: OweKind
+    path: String
+    other: String            # rename/link destination, or a symlink's target
+    mode: u32
+    modified: u64
+    keep_mode: bool          # a file write that leaves the mode alone
+
 pub struct Persist
     ns: *Namespace              # the persistent subtree: its root is /var
     vol: *KernelVolume          # its volume on the storage device; null without one
@@ -143,6 +170,10 @@ pub struct Persist
     # every save fails EIO before it writes.
     fault_persist: bool
     fault_sync: bool
+    mirrors: u64             # volume-mutation sections so far
+    owed: Vec<Owed>          # changes the open group has not taken yet
+    gathering: bool          # a flush is inside note_mirror's one section
+    moves: i64               # renames in `owed`; zero skips the path walk
 
 pub fn persist_new(ns: *Namespace, vol: *KernelVolume, dev: *BlockDevice, gate: SaveGate,
                    clock: fn() -> u64) -> Persist
@@ -160,13 +191,22 @@ pub fn persist_new(ns: *Namespace, vol: *KernelVolume, dev: *BlockDevice, gate: 
         written_at_save: g2_bytes_written(),
         sync_failures: 0,
         fault_persist: false,
-        fault_sync: false
+        fault_sync: false,
+        mirrors: 0,
+        owed: vec_new<Owed>(),
+        gathering: false,
+        moves: 0
     }
 
 # A Persist's `deep` until its owner gives it another: `body` on this stack.
 fn run_here(body: fn(@&Persist), p: @&Persist) -> Result<(), Errno>
     body(p)
     Ok(())
+# How many volume-mutation sections have run. A flush of the owed batch is
+# one section, however many files it carries. A durable commit still writes
+# its own file as a section of its own, ahead of the log sync.
+pub fn persist_heavy_publishes(p: @Persist) -> u64
+    p.mirrors
 
 # One file's new contents: what a written fd's close commits. `path` is in
 # the subtree ("/x" for /var/x). `excl`: the commit creates the file and
@@ -185,14 +225,21 @@ fn write_file(ns: *Namespace, c: @FileCommit) -> Result<(), Errno>
         Keep => persist_checked(namespace_write_at(ns, c.path, @c.data, c.mtime))
         Set(mode) => persist_checked(namespace_write_mode(ns, c.path, @c.data, mode, c.mtime))
 
-# Commit the volume's open group, under the gate.
+# Commit the volume's open group, under the gate. The owed batch is written
+# first, as one section. A fault-sync fails before that write. A diverged
+# subtree is reopened from its last commit and rewritten from the namespace,
+# and the batch is dropped: those changes are already in the namespace.
 fn save_held(p: *Persist) -> Result<(), Errno>
     let vol: *KernelVolume = (*p).vol
     if vol == 0 as *KernelVolume
         return Err(Errno.NoDev)
     if (*p).fault_sync
         return Err(Errno.Io)
-    recover(p)?
+    if (*p).diverged
+        recover(p)?
+        drop_owed(p)
+    else
+        flush_owed(p)?
     let clock: fn() -> u64 = p.clock
     let began: u64 = clock()
     let saved: Result<Committed, VolumeError> = (*vol).v.commit()
@@ -212,9 +259,12 @@ fn save_held(p: *Persist) -> Result<(), Errno>
     p.written_at_save = written
     Ok(())
 
-# Make every change so far durable, under the gate: one log write and flush,
-# or a save when the subtree has diverged (its volume is rewritten from the
-# namespace first). A failure counts against every handle's SyncMark.
+# Make every change so far durable, under the gate: the owed batch, then one
+# log write and flush, or a save when the subtree has diverged (its volume
+# is rewritten from the namespace first). A fault-sync fails before the
+# batch is written. A failure counts against every handle's SyncMark. A
+# sync that only fails to flush the log does not part the subtree from the
+# disk: the open group still holds what was written.
 fn sync_held(p: @&Persist) -> Result<(), Errno>
     let vol: *KernelVolume = p.vol
     if vol == 0 as *KernelVolume
@@ -224,10 +274,14 @@ fn sync_held(p: @&Persist) -> Result<(), Errno>
         r = save_held(p)
         if r.is_ok()
             p.pending = false
-    else if not p.fault_sync
-        r = match vol.v.sync()
-            Ok(_) => Ok(())
-            Err(why) => Err(volume_errno(why))
+    else if p.fault_sync
+        r = Err(Errno.Io)
+    else
+        r = flush_owed(p)
+        if r.is_ok()
+            r = match (*vol).v.sync()
+                Ok(_) => Ok(())
+                Err(why) => Err(volume_errno(why))
     if r.is_err()
         p.sync_failures += 1
     r
@@ -312,12 +366,21 @@ fn stamp(p: *Persist) -> i64
     let clock: fn() -> u64 = p.clock
     clock() as i64
 
+# One volume-mutation section. Counted when the call reaches the volume,
+# whether or not the volume accepts it. A flush counts once for the whole
+# batch: the mirrors it makes are that same section.
+fn note_mirror(p: *Persist)
+    if (*p).gathering
+        return
+    (*p).mirrors = (*p).mirrors + 1
+
 # A file's names in the subtree are hard links of one inode on the pool, so
 # a change through any one of them is mirrored once, to the inode.
 fn mirror_file(p: *Persist, c: @FileCommit) -> Result<(), Errno>
     let vol: *KernelVolume = volume_of(p)
     if vol == 0 as *KernelVolume
         return Ok(())
+    note_mirror(p)
     let mode: Option<u32> = match c.mode
         Keep => None
         Set(m) => Some(m)
@@ -327,6 +390,7 @@ fn mirror_mkdir(p: *Persist, path: StrView, mode: u32) -> Result<(), Errno>
     let vol: *KernelVolume = volume_of(p)
     if vol == 0 as *KernelVolume
         return Ok(())
+    note_mirror(p)
     match (*vol).v.make_dir(path, mode, stamp(p))
         Ok(_) => Ok(())
         Err(why) =>
@@ -338,41 +402,306 @@ fn mirror_remove(p: *Persist, path: StrView, kind: RemoveKind) -> Result<(), Err
     let vol: *KernelVolume = volume_of(p)
     if vol == 0 as *KernelVolume
         return Ok(())
-    match kind
-        RemoveKind.File => mirrored(p, (*vol).v.remove(path, stamp(p)))
-        RemoveKind.Dir => mirrored(p, (*vol).v.remove_dir(path, stamp(p)))
+    note_mirror(p)
+    let removed: Result<(), VolumeError> = match kind
+        RemoveKind.File => (*vol).v.remove(path, stamp(p))
+        RemoveKind.Dir => (*vol).v.remove_dir(path, stamp(p))
+    match removed
+        Ok(_) => Ok(())
+        Err(why) =>
+            match why
+                VolumeError.NotFound => Ok(())
+                _ => mirrored(p, Err(why))
+
+# Put `path` on the volume as the namespace holds it now. A missing path or
+# a directory is already absent or was created by its own record: nothing
+# is written. A symbolic link is written as a link. `keep_mode` leaves the
+# mode the volume already has (a plain write); otherwise the namespace's
+# mode is set.
+fn write_named(p: *Persist, path: StrView, keep_mode: bool) -> Result<(), Errno>
+    let ns: *Namespace = (*p).ns
+    match namespace_stat(ns, path)
+        Err(_) => Ok(())
+        Ok(st) =>
+            if st.is_dir
+                return Ok(())
+            if st.is_link
+                match namespace_readlink(ns, path)
+                    Ok(target) => mirror_symlink(p, path, target, st.modified)
+                    Err(_) => Ok(())
+            else
+                let chosen: WriteMode = if keep_mode then WriteMode.Keep else WriteMode.Set(st.mode)
+                let data: Span<u8> = namespace_read(ns, path)
+                let c: FileCommit = FileCommit {
+                    path: path,
+                    data: data,
+                    mode: chosen,
+                    mtime: st.modified,
+                    excl: false
+                }
+                mirror_file(p, @c)
 
 fn mirror_rename(p: *Persist, from: StrView, to: StrView) -> Result<(), Errno>
     let vol: *KernelVolume = volume_of(p)
     if vol == 0 as *KernelVolume
         return Ok(())
-    mirrored(p, (*vol).v.move_to(from, to, stamp(p)))
+    note_mirror(p)
+    match (*vol).v.move_to(from, to, stamp(p))
+        Ok(_) => Ok(())
+        Err(why) =>
+            match why
+                # The source never reached the volume. A file at `to` is
+                # written there; a directory's children have their own records.
+                VolumeError.NotFound => write_named(p, to, false)
+                _ => mirrored(p, Err(why))
 
 # `to`, which the namespace has just made a second name of the file or link
-# at `from`, as a second name of its inode on the pool.
+# at `from`, as a second name of its inode on the pool. When `from` never
+# reached the volume, `to` is written from the namespace instead.
 fn mirror_link(p: *Persist, from: StrView, to: StrView) -> Result<(), Errno>
     let vol: *KernelVolume = volume_of(p)
     if vol == 0 as *KernelVolume
         return Ok(())
-    mirrored(p, vol.v.hard_link(from, to, stamp(p)))
+    note_mirror(p)
+    match (*vol).v.hard_link(from, to, stamp(p))
+        Ok(_) => Ok(())
+        Err(why) =>
+            match why
+                VolumeError.NotFound => write_named(p, to, false)
+                _ => mirrored(p, Err(why))
 
 fn mirror_symlink(p: *Persist, path: StrView, target: StrView, modified: u64) -> Result<(), Errno>
     let vol: *KernelVolume = volume_of(p)
     if vol == 0 as *KernelVolume
         return Ok(())
+    note_mirror(p)
     mirrored(p, (*vol).v.make_symlink(path, target, modified as i64))
 
 fn mirror_modified(p: *Persist, path: StrView, modified: u64) -> Result<(), Errno>
     let vol: *KernelVolume = volume_of(p)
     if vol == 0 as *KernelVolume
         return Ok(())
+    note_mirror(p)
     mirrored(p, (*vol).v.set_mtime(path, modified as i64))
 
 fn mirror_mode(p: *Persist, path: StrView, mode: u32) -> Result<(), Errno>
     let vol: *KernelVolume = volume_of(p)
     if vol == 0 as *KernelVolume
         return Ok(())
+    note_mirror(p)
     mirrored(p, (*vol).v.set_mode(path, mode, stamp(p)))
+
+# '/' between a renamed directory and the rest of a path.
+const PATH_SEP: u8 = 47
+
+# Where a path moved under one later rename. NoSpace: the new text could
+# not be stored. Same: this rename does not cover the path.
+enum PathStep
+    Same
+    Moved(String)
+    NoSpace
+
+fn moved_path(to: StrView) -> PathStep
+    let next: String = string_from(to)
+    if to.len != 0 and next.len() == 0
+        return PathStep.NoSpace
+    PathStep.Moved(next)
+
+# `path` after the rename of `from` to `to`, including a directory prefix.
+# `/a` covers `/a/f` and not `/ab`.
+fn path_after_rename(path: StrView, from: StrView, to: StrView) -> PathStep
+    if from.len == 0
+        return PathStep.Same
+    if path.eq(from)
+        return moved_path(to)
+    if path.len <= from.len or not path.starts_with(from)
+        return PathStep.Same
+    if path.get(from.len) != PATH_SEP
+        return PathStep.Same
+    let rest: StrView = path.skip(from.len)
+    var next: String = string_from(to)
+    if to.len != 0 and next.len() == 0
+        return PathStep.NoSpace
+    if not next.push_str(rest)
+        return PathStep.NoSpace
+    PathStep.Moved(next)
+
+# A copy of `text`. None when `text` is non-empty and the copy could not
+# be stored: an empty result is out of memory, not an empty path.
+fn owned_path(text: StrView) -> Option<String>
+    if text.len == 0
+        return Some(string_from(text))
+    let owned: String = string_from(text)
+    if owned.len() == 0
+        return None
+    Some(owned)
+
+# Record one volume change. The namespace already holds it. Out of memory
+# parts the subtree from the volume: the next save rewrites the volume from
+# the namespace, so the change is not lost.
+fn owe(p: *Persist, kind: OweKind, path: StrView, other: StrView, mode: u32, modified: u64, keep_mode: bool) -> Result<(), Errno>
+    let owned: String = match owned_path(path)
+        Some(copied) => copied
+        None =>
+            (*p).diverged = true
+            return Err(Errno.NoSpc)
+    let extra: String = match owned_path(other)
+        Some(copied) => copied
+        None =>
+            (*p).diverged = true
+            return Err(Errno.NoSpc)
+    let item: Owed = Owed {
+        kind: kind,
+        path: owned,
+        other: extra,
+        mode: mode,
+        modified: modified,
+        keep_mode: keep_mode
+    }
+    if not (*p).owed.push(item)
+        (*p).diverged = true
+        return Err(Errno.NoSpc)
+    if kind == OweKind.Rename
+        (*p).moves += 1
+    Ok(())
+
+fn drop_owed(p: *Persist)
+    (*p).owed.clear()
+    (*p).moves = 0
+
+# The namespace path of the change at `index`, after every later rename.
+# With no renames in the batch the owed path is already that path.
+fn settled_from(p: *Persist, index: i64) -> Result<String, Errno>
+    let op: *Owed = (*p).owed.get_ptr(index)
+    var current: String = string_from((*op).path.as_view())
+    if (*op).path.len() != 0 and current.len() == 0
+        return Err(Errno.NoSpc)
+    if (*p).moves == 0
+        return Ok(current)
+    var i: i64 = index + 1
+    while i < (*p).owed.len
+        let later: *Owed = (*p).owed.get_ptr(i)
+        if (*later).kind == OweKind.Rename
+            let from_path: StrView = (*later).path.as_view()
+            let to_path: StrView = (*later).other.as_view()
+            let step: PathStep = path_after_rename(current.as_view(), from_path, to_path)
+            match step
+                PathStep.Same => pass
+                PathStep.Moved(next) => current = next
+                PathStep.NoSpace =>
+                    return Err(Errno.NoSpc)
+        i += 1
+    Ok(current)
+
+# The file's final bytes, written where the volume still has that name: the
+# owed path. A later rename moves it. A file the namespace no longer has was
+# removed, and that remove is its own record.
+fn apply_file(p: *Persist, index: i64) -> Result<(), Errno>
+    let op: *Owed = (*p).owed.get_ptr(index)
+    if (*p).moves == 0
+        return write_named(p, (*op).path.as_view(), (*op).keep_mode)
+    let where: String = settled_from(p, index)?
+    let ns: *Namespace = (*p).ns
+    match namespace_stat(ns, where.as_view())
+        Err(_) => Ok(())
+        Ok(st) =>
+            if st.is_dir or st.is_link
+                return Ok(())
+            let data: Span<u8> = namespace_read(ns, where.as_view())
+            let original: *Owed = (*p).owed.get_ptr(index)
+            let chosen: WriteMode = if (*original).keep_mode then WriteMode.Keep else WriteMode.Set(st.mode)
+            let c: FileCommit = FileCommit {
+                path: (*original).path.as_view(),
+                data: data,
+                mode: chosen,
+                mtime: st.modified,
+                excl: false
+            }
+            mirror_file(p, @c)
+
+fn apply_symlink(p: *Persist, index: i64) -> Result<(), Errno>
+    let op: *Owed = (*p).owed.get_ptr(index)
+    let modified: u64 = (*op).modified
+    if (*p).moves == 0
+        match namespace_stat((*p).ns, (*op).path.as_view())
+            Err(_) => return Ok(())
+            Ok(st) =>
+                if not st.is_link
+                    return Ok(())
+                return mirror_symlink(p, (*op).path.as_view(), (*op).other.as_view(), modified)
+    let where: String = settled_from(p, index)?
+    match namespace_stat((*p).ns, where.as_view())
+        Err(_) => Ok(())
+        Ok(st) =>
+            if not st.is_link
+                return Ok(())
+            let original: *Owed = (*p).owed.get_ptr(index)
+            mirror_symlink(p, (*original).path.as_view(), (*original).other.as_view(), modified)
+
+# `time`: the namespace's modified time. Otherwise its mode. Applied to the
+# owed path, which is where the volume still has the inode.
+fn apply_attr(p: *Persist, index: i64, time: bool) -> Result<(), Errno>
+    let op: *Owed = (*p).owed.get_ptr(index)
+    if (*p).moves == 0
+        match namespace_stat((*p).ns, (*op).path.as_view())
+            Err(_) => return Ok(())
+            Ok(st) =>
+                if time
+                    return mirror_modified(p, (*op).path.as_view(), st.modified)
+                return mirror_mode(p, (*op).path.as_view(), st.mode)
+    let where: String = settled_from(p, index)?
+    match namespace_stat((*p).ns, where.as_view())
+        Err(_) => Ok(())
+        Ok(st) =>
+            let original: *Owed = (*p).owed.get_ptr(index)
+            let path: StrView = (*original).path.as_view()
+            if time
+                mirror_modified(p, path, st.modified)
+            else
+                mirror_mode(p, path, st.mode)
+
+fn apply_one(p: *Persist, index: i64) -> Result<(), Errno>
+    let op: *Owed = (*p).owed.get_ptr(index)
+    match (*op).kind
+        OweKind.File => apply_file(p, index)
+        OweKind.Mkdir => mirror_mkdir(p, (*op).path.as_view(), (*op).mode)
+        OweKind.RemoveFile => mirror_remove(p, (*op).path.as_view(), RemoveKind.File)
+        OweKind.RemoveDir => mirror_remove(p, (*op).path.as_view(), RemoveKind.Dir)
+        OweKind.Rename => mirror_rename(p, (*op).path.as_view(), (*op).other.as_view())
+        OweKind.Link => mirror_link(p, (*op).path.as_view(), (*op).other.as_view())
+        OweKind.Symlink => apply_symlink(p, index)
+        OweKind.Mode => apply_attr(p, index, false)
+        OweKind.Modified => apply_attr(p, index, true)
+
+# Write the owed batch into the open group as one section, then drop it.
+# An empty batch writes nothing. With no volume (none attached, or the
+# subtree has diverged) the batch is dropped: a diverged save rewrites the
+# volume from the namespace. A refusal parts the subtree and drops the
+# batch; the namespace still holds every change.
+fn flush_owed(p: *Persist) -> Result<(), Errno>
+    if (*p).owed.len == 0
+        return Ok(())
+    if volume_of(p) == 0 as *KernelVolume
+        drop_owed(p)
+        return Ok(())
+    note_mirror(p)
+    (*p).gathering = true
+    var failed: bool = false
+    var why: Errno = Errno.Io
+    var i: i64 = 0
+    while i < (*p).owed.len and not failed
+        match apply_one(p, i)
+            Ok(_) => pass
+            Err(e) =>
+                failed = true
+                why = e
+        i += 1
+    (*p).gathering = false
+    drop_owed(p)
+    if failed
+        (*p).diverged = true
+        return Err(why)
+    Ok(())
 
 # Save the subtree. A failed save leaves `pending` as it was: every later
 # save writes what this one didn't.
@@ -453,7 +782,11 @@ pub fn persist_commit(p: *Persist, c: @FileCommit) -> Result<(), Errno>
     if not (*p).fault_persist
         r = write_file((*p).ns, c)
         if r.is_ok()
-            r = mirror_file(p, c)
+            var keep: bool = false
+            match c.mode
+                WriteMode.Keep => keep = true
+                WriteMode.Set(_) => pass
+            r = owe(p, OweKind.File, c.path, "", 0, c.mtime, keep)
     if r.is_ok()
         (*p).pending = true
     gate_leave(@(*p).gate)
@@ -469,7 +802,7 @@ pub fn persist_mkdir(p: *Persist, path: StrView) -> Result<(), Errno>
         if code != ErrorCode.AlreadyExists
             r = persist_checked(code)
             if r.is_ok()
-                r = mirror_mkdir(p, path, MKDIR_MODE)
+                r = owe(p, OweKind.Mkdir, path, "", MKDIR_MODE, 0, false)
         if r.is_ok()
             (*p).pending = true
     gate_leave(@(*p).gate)
@@ -486,7 +819,7 @@ pub fn persist_mkdir_mode(p: *Persist, path: StrView, mode: u32) -> Result<(), E
         if code != ErrorCode.AlreadyExists
             r = persist_checked(code)
             if r.is_ok()
-                r = mirror_mkdir(p, path, mode)
+                r = owe(p, OweKind.Mkdir, path, "", mode, 0, false)
         if r.is_ok()
             (*p).pending = true
     gate_leave(@(*p).gate)
@@ -546,7 +879,7 @@ pub fn persist_rename(p: *Persist, from: StrView, to: StrView) -> Result<(), Err
     if not (*p).fault_persist
         r = rename_entry((*p).ns, from, to)
         if r.is_ok() and not from.eq(to)
-            r = mirror_rename(p, from, to)
+            r = owe(p, OweKind.Rename, from, to, 0, 0, false)
     if r.is_ok()
         (*p).pending = true
     gate_leave(@(*p).gate)
@@ -571,7 +904,7 @@ pub fn persist_link(p: *Persist, from: StrView, to: StrView) -> Result<u64, Errn
     if not (*p).fault_persist
         r = link_entry((*p).ns, from, to)
         if r.is_ok()
-            match mirror_link(p, from, to)
+            match owe(p, OweKind.Link, from, to, 0, 0, false)
                 Ok(_) => pass
                 Err(e) => r = Err(e)
     if r.is_ok()
@@ -592,7 +925,7 @@ pub fn persist_symlink(p: *Persist, path: StrView, target: StrView, modified: u6
     if not (*p).fault_persist
         r = symlink_entry((*p).ns, path, target, modified)
         if r.is_ok()
-            r = mirror_symlink(p, path, target, modified)
+            r = owe(p, OweKind.Symlink, path, target, 0, modified, false)
     if r.is_ok()
         (*p).pending = true
     gate_leave(@(*p).gate)
@@ -619,7 +952,7 @@ pub fn persist_chmod(p: *Persist, path: StrView, mode: u32) -> Result<(), Errno>
     if not (*p).fault_persist
         r = persist_checked(namespace_chmod((*p).ns, path, mode))
         if r.is_ok()
-            r = mirror_mode(p, path, mode)
+            r = owe(p, OweKind.Mode, path, "", mode, 0, false)
     if r.is_ok()
         (*p).pending = true
     gate_leave(@(*p).gate)
@@ -633,7 +966,7 @@ pub fn persist_set_modified(p: *Persist, path: StrView, modified: u64) -> Result
     if not (*p).fault_persist
         r = set_modified_entry((*p).ns, path, modified)
         if r.is_ok()
-            r = mirror_modified(p, path, modified)
+            r = owe(p, OweKind.Modified, path, "", 0, modified, false)
     if r.is_ok()
         (*p).pending = true
     gate_leave(@(*p).gate)
@@ -669,7 +1002,11 @@ pub fn persist_remove(p: *Persist, path: StrView, kind: RemoveKind) -> Result<()
     if not (*p).fault_persist
         r = remove_entry((*p).ns, path, kind)
         if r.is_ok()
-            r = mirror_remove(p, path, kind)
+            match kind
+                RemoveKind.File =>
+                    r = owe(p, OweKind.RemoveFile, path, "", 0, 0, false)
+                RemoveKind.Dir =>
+                    r = owe(p, OweKind.RemoveDir, path, "", 0, 0, false)
     if r.is_ok()
         (*p).pending = true
     gate_leave(@(*p).gate)
@@ -692,6 +1029,11 @@ pub fn persist_commit_durable(p: *Persist, c: @FileCommit) -> Result<(), Errno>
     if r.is_ok() and not (*p).fault_persist
         var cand: Namespace = namespace_fork((*p).ns)
         r = write_file(@cand, c)
+        # The live tree still has the previous bytes. Flush that batch
+        # before this file replaces them in the log. A fault-sync writes
+        # neither the batch nor the log.
+        if r.is_ok() and not (*p).fault_sync
+            r = flush_owed(p)
         if r.is_ok()
             r = mirror_file(p, c)
         if r.is_ok()
