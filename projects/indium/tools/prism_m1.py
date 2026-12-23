@@ -15,6 +15,8 @@ the framebuffer, not by trusting a process's word.
       -- QEMU ARGV...
   prism_m1.py launch --qmp SOCK --serial LOG --shots DIR --timeout S \
       -- QEMU ARGV...
+  prism_m1.py apps --bin-dir DIR --qmp SOCK --serial LOG --shots DIR \
+      --timeout S -- QEMU ARGV...
   prism_m1.py linux --repository URL --package NAME --qmp SOCK \
       --serial LOG --shots DIR --timeout S -- QEMU ARGV...
 
@@ -25,6 +27,20 @@ the framebuffer, not by trusting a process's word.
   APK     `apk add NAME` from URL installs the package in that shell.
   RAN     the package runs there, and `exit` brings rzsh's prompt back.
   HOME    natively, the package's file is in the login's home.
+
+`apps` boots to the first prompt (READY .. JOB below), then:
+
+  OUTSIDE calc started by a shell's child with the filesystem alone, so
+          without the session's line, says it has no display, and prismd
+          gets no connection.
+  FORGE   a program of the session grants its own channel asking for it to
+          be inherited, as the line is, and the kernel drops that right.
+  PAIR    two calcs started at once each get a window of their own.
+  APP     each Prism app staged in DIR (every program built from prism's
+          display client, but NOT_SHELL_APPS), typed at the shell, opens a
+          window on a connection prism-session made for a process of the
+          session's job, and is closed again.
+  APPS    all of them did.
 
 `launch` boots to the first prompt (READY .. JOB below), then:
 
@@ -55,7 +71,7 @@ the framebuffer, not by trusting a process's word.
           is on the screen any more.
   BACK    `echo closed` typed next shows in the terminal.
   VIEW    (first, from the shell's prompt) `imgview /share/imgview/gatea.png`
-          typed at the shell, which has no display, asks the session to
+          typed at the shell asks the session to
           `open --with imgview` the file; the viewer the session starts
           shows the PNG (its pixels, counted
           on the screen), Right shows the folder's next file, a JPEG, and
@@ -201,11 +217,9 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
           `doom: showed N frames, F fps` line is printed.
   BACK    with DOOM gone the terminal's prompt is on screen again and
           `echo back` typed there prints `back`: focus returned to it.
-  SECONDa second client (`/bin/prismterm` from the shell) is either
-          refused or queued. prismd logs a client it refuses or queues; a
-          client that was never granted an endpoint cannot reach prismd at
-          all, and its own "no display:" line on the terminal is the
-          refusal.
+  SECOND  `/bin/prismterm` typed at the shell opens a second terminal, on a
+          connection prism-session made for a process of the session's
+          job, and `exit` there closes it.
   LOGOUT  `exit` in the terminal ends the session and the greeter's login
           comes back, never the console's boot log.
   GONE    authd saw the first session's job end: every process in it has
@@ -279,7 +293,7 @@ The boot ends with prism_session.py's `TIMELINE` line: each wait is a
 phase, named as its failure would name it.
 
 `prism_m1.py selftest` exercises the ready-line parser, the PPM
-readback/decoder, the text and colour assertions, the second-client verdict,
+readback/decoder, the text and colour assertions, the apps on the image,
 the launch and connection parsers, the lock and unlock parsers, the
 elevation log's and the key encoder without a guest; test_prism_boot.sh runs it before the
 live boot.
@@ -292,6 +306,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import math
 import re
 import string
@@ -506,32 +521,8 @@ def one_prismd(text: str) -> str | None:
     return pids[0]
 
 
-def parse_second_connection(text: str) -> str | None:
-    """How prismd logged a second client: 'refused', 'queued', or None."""
-    for line in text.splitlines():
-        low = line.lower()
-        if "prismd" not in low:
-            continue
-        if "refused" in low:
-            return "refused"
-        if "queued" in low:
-            return "queued"
-    return None
-
-
-# The line a prismterm with no granted endpoint prints on its terminal.
+# How a display client with neither a grant nor a session's line says so.
 NO_GRANT_PREFIX = "no display:"
-
-
-def second_verdict(serial_text: str, lines: list[str]) -> str | None:
-    """How the second client was turned away: prismd's own log line, or the
-    client's report that no endpoint was granted to it; None until either."""
-    logged = parse_second_connection(serial_text)
-    if logged is not None:
-        return logged
-    if any(line.startswith(NO_GRANT_PREFIX) for line in lines):
-        return "refused"
-    return None
 
 
 # The shell's request to prism-session, through prismterm's private OSC.
@@ -1469,6 +1460,7 @@ _TEXT_KEYS = {
     "'": "apostrophe",
     '"': "shift-apostrophe",
     "$": "shift-4",
+    "&": "shift-7",
     "[": "bracket_left",
     "]": "bracket_right",
     "-": "minus",
@@ -1742,25 +1734,7 @@ def selftest() -> int:
             print(f"FAIL: selftest one prismd {text!r}: got {got}, want {want}")
             return EXIT_FAIL
 
-    second_cases = [
-        ("[prismd] client 2 refused: single client\n", "refused"),
-        ("[prismd] client 2 queued behind the fullscreen seat\n", "queued"),
-        ("[prismd] client 1 welcome\n", None),
-        ("[init_prism] starting prismd\n", None),
-    ]
-    for text, want in second_cases:
-        got = parse_second_connection(text)
-        if got != want:
-            print(f"FAIL: selftest second connection {text!r}: got {got}, want {want}")
-            return EXIT_FAIL
-
-    no_grant = ["rzsh> /bin/prismterm",
-                "no display: prismd has not granted this process a connection"]
-    if second_verdict("", no_grant) != "refused":
-        print("FAIL: selftest second client without a grant is not refused")
-        return EXIT_FAIL
-    if second_verdict("", ["rzsh> /bin/prismterm"]) is not None:
-        print("FAIL: selftest second client verdict before it answered")
+    if not _apps_selftest():
         return EXIT_FAIL
 
     jobs_log = ("session: job 7 prism\nprism-session: pid 9 of job 7 connected\n"
@@ -2253,7 +2227,7 @@ def selftest() -> int:
             or home_moved(moved_log, "/home/jimmy") is not None):
         print(f"FAIL: selftest home moved {moved_log!r}")
         return EXIT_FAIL
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, pane gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, the note's cells, cursor, selection and serial marks, clipboard copy and paste, launcher files, launcher frame, doom's menu, a window's face, music opens, a home moved)")
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, the apps on the image, key budget, gpu verdict, pane gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, the note's cells, cursor, selection and serial marks, clipboard copy and paste, launcher files, launcher frame, doom's menu, a window's face, music opens, a home moved)")
     return 0
 
 
@@ -2898,6 +2872,36 @@ def mounts_listed(lines: list[str]) -> bool:
     return False
 
 
+def _second_terminal(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """SECOND: `/bin/prismterm` typed at the shell opens a second terminal,
+    on a connection prism-session made for it in the session's job; `exit`
+    there closes it and the first one's prompt is back."""
+    serial = state.serial_path
+    since = len(_serial(serial))
+    before = len(prismd_connections(_serial(serial)))
+    state.send(qmp, type_keys("clear; /bin/prismterm") + " ret")
+    opened = _open_window(state, qmp, "the second terminal", before, since, None)
+    if opened is None:
+        return False
+    conn, rect = opened
+    job = session_jobs(_serial(serial))[0]
+    if conn.pid not in job_members(_serial(serial), job):
+        print(f"FAIL: SECOND pid {conn.pid} is not one prism-session connected for job {job}")
+        return False
+    if _window_shows(state, qmp, "the second terminal's prompt", rect, terminal_lines,
+                     lambda lines: any(line.startswith("rzsh>") for line in lines)) is None:
+        return False
+    state.send(qmp, prism_session.EXIT)
+    if state.wait(qmp, "the second terminal to give its connection back",
+                  lambda _q: revoked(_serial_since(state, since), conn.id) or None) is None:
+        return False
+    if state.wait_screen(qmp, "the first terminal's prompt", lambda s: s.cleared()) is None:
+        return False
+    print(f"SECOND a prismterm typed at the shell opened beside the first (prismd connection {conn.id} "
+          f"for pid {conn.pid} of job {job}), and `exit` closed it")
+    return True
+
+
 def watch(args: argparse.Namespace) -> int:
     state = _start(args)
     if state is None:
@@ -2962,15 +2966,8 @@ def watch(args: argparse.Namespace) -> int:
         if not _doom(state, qmp):
             return EXIT_FAIL
 
-        state.send(qmp, type_keys("/bin/prismterm") + " ret")
-        second = state.wait_screen(
-            qmp, "a second connection to be refused or queued",
-            lambda s: second_verdict(_serial(serial), s.lines) is not None,
-        )
-        if second is None:
+        if not _second_terminal(state, qmp):
             return EXIT_FAIL
-        verdict = second_verdict(_serial(serial), second.lines)
-        print(f"SECOND second connection {verdict}")
 
         first_job = session_jobs(_serial(serial))[0]
         state.send(qmp, prism_session.EXIT)
@@ -5039,6 +5036,265 @@ def launch(args: argparse.Namespace) -> int:
         print(state.timeline.report(state.shots))
 
 
+# Programs that link prism's display client and are not apps a shell starts
+# to get a window, each with why the `apps` boot leaves it out.
+DISPLAY_CLIENT_SOURCE = "/prism/src/prismd/handles.ritz"
+NOT_SHELL_APPS = {
+    "prism-session": "the seat's broker",
+    "prismd": "the display server",
+    "prism-greeter": "the login, on authd's channel",
+    "prism-prompt": "the trusted prompt, on prism-session's channel",
+    "prism-wm": "the window manager, which holds the WM authority",
+    "prism_session": "the v1 session, which owns the framebuffer",
+    "prism_client": "`mode=prismd`'s client, which init starts",
+    "elevate-probe": "the elevate boot's probe",
+    "gpu-probe": "the gpu boot's probe",
+    "open": "asks the session to open a file",
+    "prism-open": "asks the session to open a file",
+    "vulkan-samples": "asks the session for the GPU and draws in the terminal",
+    "bf": "buddhafinger in the terminal itself",
+}
+# What is typed for an app whose name alone does not start it on something
+# to show; `vkcube` alone is a builtin of the shell.
+APP_COMMANDS = {
+    "imgview": "imgview /share/imgview/gatea.png",
+    "vidz": "vidz /share/vidz/clip4.avi",
+    "vkcube": "/bin/vkcube",
+}
+# What ends an app whose window prism-wm gave no close button: Escape, but
+# for these.
+APP_QUIT_KEYS = {
+    "buddhafinger": "esc shift-semicolon q ret",
+    "prismterm": prism_session.EXIT,
+}
+# An app nothing but the session can end: it goes last and stays open.
+STAYS_OPEN = "tempest"
+# How long one app gets to show its window once its name is typed.
+APP_WINDOW_S = 20.0
+# How long a window takes to come to its last size and place.
+APP_SETTLE_S = 1.0
+APP_END_S = 5.0
+# Ends a program that stayed in the terminal: Ctrl-C, or an editor's `:q`.
+LEAVE_TERMINAL_APP = "ctrl-c esc shift-semicolon q ret"
+# A child of the shell that holds the filesystem and nothing else.
+OUTSIDE_COMMAND = "elevate-probe outside /bin/calc"
+FORGE_COMMAND = "elevate-probe forge"
+FORGE_TEXT = "elevate-probe: the kernel kept the line the session's"
+OUTSIDE_TEXT = f"calc: {NO_GRANT_PREFIX} prismd has not granted this process a connection"
+# Two processes asking for a display at once.
+PAIR_COMMAND = "calc & calc &"
+
+
+def shell_apps(bin_dir: Path) -> list[str]:
+    """Every display client staged in `bin_dir` that a shell could start:
+    the programs whose build record lists prism's display client among its
+    sources, but NOT_SHELL_APPS'."""
+    found = []
+    for record in sorted(bin_dir.glob("*.elf.manifest.json")):
+        name = record.name.removesuffix(".elf.manifest.json")
+        sources = json.loads(record.read_text())["sources"]
+        if name not in NOT_SHELL_APPS and any(p.endswith(DISPLAY_CLIENT_SOURCE) for p, _ in sources):
+            found.append(name)
+    return sorted(found, key=lambda name: (name == STAYS_OPEN, name))
+
+
+def _within(state: Watch, seconds: float, wait):
+    """`wait()` with the boot's deadline no further off than `seconds`."""
+    whole = state.deadline
+    state.deadline = min(whole, time.monotonic() + seconds)
+    try:
+        return wait()
+    finally:
+        state.deadline = whole
+
+
+def _app_shown(state: Watch, qmp: fbcon_screen.Qmp, app: str, job: int) -> Connection | None:
+    """Type `app` at the prompt and wait for its window: its connection,
+    made for a process of the session's job, or None after printing what
+    the terminal says instead."""
+    serial = state.serial_path
+    since = len(_serial(serial))
+    before = len(prismd_connections(_serial(serial)))
+    command = APP_COMMANDS.get(app, app)
+    state.send(qmp, type_keys(f"clear; {command}") + " ret")
+    opened = _within(state, APP_WINDOW_S, lambda: _open_window(state, qmp, f"`{command}`", before, since, None))
+    if opened is None:
+        frame = state.shot(qmp)
+        said = [line for line in frame.screen().lines if line.strip()] if frame else []
+        print(f"FAIL: APP `{command}` typed at the shell showed no window; the terminal says {said}")
+        return None
+    conn, rect = opened
+    if conn.pid not in job_members(_serial(serial), job):
+        print(f"FAIL: APP {app}'s pid {conn.pid} is not one prism-session connected for job {job}")
+        return None
+    x, y, w, h = rect
+    print(f"APP `{command}` typed at the shell opened a window, {w}x{h} at {x},{y}: "
+          f"prismd connection {conn.id} for pid {conn.pid} of job {job}")
+    return conn
+
+
+def app_close_button(text: str, conn: Connection) -> tuple[int, int] | None:
+    """Where prism-wm last said the close button of a window of `conn` is,
+    or None for one it did not frame. A line names its client by the
+    connection or the pid."""
+    found = [m for m in _CLOSES_AT.finditer(text) if int(m.group(2)) in (conn.id, conn.pid)]
+    return (int(found[-1].group(3)), int(found[-1].group(4))) if found else None
+
+
+def _app_ended(state: Watch, qmp: fbcon_screen.Qmp, screen: tuple[int, int], app: str,
+               conn: Connection, since: int) -> bool:
+    """End `app` as a person would and get the prompt back: DOOM by its
+    menu, an app with keys of its own by them, any other by its frame's
+    close button or Escape. One that has already left needs nothing."""
+    def gone(_q):
+        return revoked(_serial_since(state, since), conn.id) or None
+
+    time.sleep(APP_SETTLE_S)
+    if app == DOOM_APP:
+        if not _play_and_quit(state, qmp, "APP", since, conn):
+            return False
+    elif not gone(qmp):
+        at = app_close_button(_serial_since(state, since), conn)
+        if app in APP_QUIT_KEYS:
+            state.send(qmp, APP_QUIT_KEYS[app])
+        elif at is not None:
+            click(qmp, screen, at)
+            # Off the terminal's text, which is read next.
+            prism_session.pointer_to(qmp, *screen, screen[0] - 1, screen[1] - 1)
+        else:
+            state.send(qmp, "esc")
+        if _within(state, APP_END_S, lambda: state.wait(qmp, f"{app} to give its connection back", gone)) is None:
+            return False
+    state.send(qmp, type_keys("clear") + " ret")
+    return state.wait_screen(qmp, f"the prompt after {app}", lambda s: s.cleared()) is not None
+
+
+def _shell_apps(state: Watch, qmp: fbcon_screen.Qmp, names: list[str]) -> bool:
+    """APP: each of `names`, typed at the terminal's shell, opens a window.
+    Every app is tried, so one boot reports them all."""
+    text = _serial(state.serial_path)
+    screen, job = wm_screen(text), session_jobs(text)[0]
+    if screen is None:
+        print("FAIL: APP prism-wm never said how big its screen is")
+        return False
+    failed = []
+    for app in names:
+        since = len(_serial(state.serial_path))
+        conn = _app_shown(state, qmp, app, job)
+        if conn is None:
+            failed.append(app)
+            state.send(qmp, LEAVE_TERMINAL_APP + " " + type_keys("clear") + " ret")
+            if state.wait_screen(qmp, f"the prompt after {app}", lambda s: s.cleared()) is None:
+                return False
+        elif app != STAYS_OPEN and not _app_ended(state, qmp, screen, app, conn, since):
+            return False
+    if failed:
+        print(f"FAIL: {len(failed)} of {len(names)} apps typed at the shell showed no window: {', '.join(failed)}")
+        return False
+    print(f"APPS all {len(names)} apps on the image opened a window from the shell: {', '.join(names)}")
+    return True
+
+
+def _outside(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """OUTSIDE: calc started with the filesystem alone, so without the
+    session's line, gets no display connection. FORGE: a program of the
+    session cannot grant a channel that is inherited as the line is."""
+    before = len(prismd_connections(_serial(state.serial_path)))
+    if _run(state, qmp, OUTSIDE_COMMAND, OUTSIDE_TEXT) is None:
+        return False
+    if len(prismd_connections(_serial(state.serial_path))) != before:
+        print("FAIL: OUTSIDE a process that inherited nothing was connected")
+        return False
+    print(f"OUTSIDE `{OUTSIDE_COMMAND}`: calc without the session's line got no display")
+    if _run(state, qmp, FORGE_COMMAND, FORGE_TEXT) is None:
+        return False
+    print(f"FORGE `{FORGE_COMMAND}`: a session's program could not plant a line of its own")
+    return True
+
+
+def _pair(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """PAIR: two calcs started at once each get a connection and a window,
+    though both wait on the session's one line for their answers."""
+    serial = state.serial_path
+    since = len(_serial(serial))
+    screen = wm_screen(_serial(serial))
+    state.send(qmp, type_keys(f"clear; {PAIR_COMMAND}") + " ret")
+
+    def framed(_q) -> list[Connection] | None:
+        text = _serial_since(state, since)
+        conns = [c for c in prismd_connections(text) if app_close_button(text, c)]
+        return conns if len(conns) == 2 else None
+
+    conns = _within(state, APP_WINDOW_S, lambda: state.wait(qmp, f"two windows of `{PAIR_COMMAND}`", framed))
+    if conns is None:
+        return False
+    # Both float at the middle of the screen, one over the other, so their
+    # close buttons are one place and each click there ends the upper one.
+    time.sleep(APP_SETTLE_S)
+    at = app_close_button(_serial_since(state, since), conns[0])
+    for closed in (1, 2):
+        click(qmp, screen, at)
+        if _within(state, APP_END_S, lambda: state.wait(
+                qmp, f"{closed} of the two calcs to give its connection back",
+                lambda _q: sum(revoked(_serial_since(state, since), c.id) for c in conns) >= closed or None)) is None:
+            return False
+    prism_session.pointer_to(qmp, *screen, screen[0] - 1, screen[1] - 1)
+    state.send(qmp, type_keys("clear") + " ret")
+    if state.wait_screen(qmp, "the prompt after both calcs", lambda s: s.cleared()) is None:
+        return False
+    print(f"PAIR `{PAIR_COMMAND}` opened two windows: pids {conns[0].pid} and {conns[1].pid}")
+    return True
+
+
+def _apps_selftest() -> bool:
+    """shell_apps picks a display client by its build record, leaves out
+    NOT_SHELL_APPS and every other program, and puts STAYS_OPEN last;
+    app_close_button takes the last line for its own connection or pid."""
+    client = ["/w/projects" + DISPLAY_CLIENT_SOURCE, "0"]
+    other = ["/w/projects/coreutils/src/ls.ritz", "0"]
+    records = {STAYS_OPEN: [client], "zcalc": [other, client], "ls": [other], "prism-wm": [client]}
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, sources in records.items():
+            (Path(tmp) / f"{name}.elf.manifest.json").write_text(json.dumps({"sources": sources}))
+        got = shell_apps(Path(tmp))
+    if got != ["zcalc", STAYS_OPEN]:
+        print(f"FAIL: selftest the apps on the image: {got}")
+        return False
+    log = ("prism-wm: surface 1 of 65540 closes at 10,20\nprism-wm: surface 1 of 19 closes at 30,40\n"
+           "prism-wm: surface 1 of 7 closes at 50,60\n")
+    if app_close_button(log, Connection(65540, 19)) != (30, 40) or app_close_button(log, Connection(3, 4)) is not None:
+        print("FAIL: selftest an app's close button")
+        return False
+    return True
+
+
+def apps(args: argparse.Namespace) -> int:
+    names = shell_apps(Path(args.bin_dir))
+    if not names:
+        print(f"FAIL: no display client is staged in {args.bin_dir}")
+        return EXIT_FAIL
+    state = _start(args)
+    if state is None:
+        return EXIT_SETUP
+    qemu = state.qemu
+    try:
+        qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
+        for leg in (_to_prompt, _outside, _pair, lambda s, q: _shell_apps(s, q, names)):
+            if not leg(state, qmp):
+                return EXIT_FAIL
+        print(f"PASS: every Prism app on the image, typed at the terminal's shell, opened a window: "
+              f"{', '.join(names)}; one started without the session's line got none")
+        return 0
+    except (OSError, ConnectionError) as e:
+        print(f"FAIL: QMP: {e}")
+        return EXIT_FAIL
+    finally:
+        state.timeline.enter("stop")
+        qemu.kill()
+        qemu.wait()
+        print(state.timeline.report(state.shots))
+
+
 def _live_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--qmp", required=True)
     p.add_argument("--serial", required=True)
@@ -5143,6 +5399,9 @@ def main(argv: list[str]) -> int:
     _live_args(el)
     lc = sub.add_parser("launch", help="boot QEMU to a prompt and launch calc from prism-wm's launcher")
     _live_args(lc)
+    aps = sub.add_parser("apps", help="boot QEMU to a prompt and start every Prism app from the shell")
+    aps.add_argument("--bin-dir", required=True, help="the staged /bin the image was packed from")
+    _live_args(aps)
     ed = sub.add_parser("edit", help="boot QEMU to a prompt, prism-open a file in buddhafinger's window, copy and paste")
     _live_args(ed)
     li = sub.add_parser("linux", help="boot QEMU to a prompt, open Alpine with linux and apk add a package")
@@ -5173,6 +5432,8 @@ def main(argv: list[str]) -> int:
         return elevate(args)
     if args.cmd == "launch":
         return launch(args)
+    if args.cmd == "apps":
+        return apps(args)
     if args.cmd == "edit":
         return edit(args)
     if args.cmd == "linux":

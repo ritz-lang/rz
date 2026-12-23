@@ -1,0 +1,177 @@
+# broker/line: prism-session's end of a session's line (protocol.line).
+#
+# One channel per session. The session's own children are granted its other
+# end as they are connected, everything below them inherits it, and any of
+# them may ask here for a display connection. Holding the line is not
+# enough: the asker's pid, which the kernel puts on the message, must be in
+# the session's job.
+#
+# The session does not know these processes, so it can revoke nothing for
+# them. Their connections are kept here until they exit or the session ends.
+
+import ritzlib.cap {
+    CAP_RIGHT_GRANT, CAP_RIGHT_INHERIT, CAP_RIGHT_RECV, CAP_RIGHT_SEND, CapHandle, ChannelPair,
+    channel_create,
+}
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { Message, Received, recv, send }
+import ritzlib.job { job_of }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import broker.io { ProcessIo }
+import broker.route { DisplayPeer, Wired }
+import protocol.line { Asker, LineMessage, MSG_LINE, read_line }
+
+# What a session's child gets the line with: use it, hand it on, and have
+# its children inherit it, which lose the right to hand it on.
+const LINE_RIGHTS: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV | CAP_RIGHT_INHERIT | CAP_RIGHT_GRANT
+# Requests served per turn, so a process that keeps asking cannot hold up
+# the seat.
+const LINE_BATCH: i64 = 16
+# Connections one session's line keeps, so one session cannot take every
+# channel the kernel has.
+pub const LINE_CONNECTIONS_MAX: i64 = 24
+# /sys/proc/<pid>/state of a process its parent has not collected.
+const STATE_ZOMBIE: StrView = "ZOMBIE"
+
+# A connection made on the line: who asked, prism-session's id with prismd,
+# and its channel.
+pub struct LineConnection
+    asker: Asker
+    id: u32
+    wired: Wired
+
+pub struct SessionLine
+    pair: ChannelPair                   # end A is served here, end B is lent
+    connections: Vec<LineConnection>
+
+impl SessionLine
+    pub fn open() -> Result<SessionLine, Errno>
+        Ok(SessionLine.over(channel_create()?))
+
+    # The line over `pair`, with no connections.
+    pub fn over(pair: ChannelPair) -> SessionLine
+        SessionLine { pair: pair, connections: vec_new<LineConnection>() }
+
+    # Give `client`, a child of the session, the line. Err is the grant's.
+    pub fn lend(self: @SessionLine, client: u32) -> Result<(), Errno>
+        self.pair.endpoint_b.grant(client, LINE_RIGHTS)?
+        Ok(())
+
+    # Drop the connections of processes that have exited, then answer what
+    # the processes of `job` have asked, up to LINE_BATCH requests.
+    pub fn serve(self: @&SessionLine, job: u64, display: @DisplayPeer, io: @&ProcessIo)
+        self.forget_exited(display)
+        var msg: Message = Message.new(MSG_LINE)
+        for _ in 0..LINE_BATCH
+            let got: Received = match recv(@self.pair.endpoint_a, @&msg)
+                Ok(r) => r
+                Err(_) => return
+            match read_line(@msg, got.len())
+                Ok(m) => self.take(m, got.sender(), job, display, io)
+                Err(e) => print("prism-session: session line of job {job}: {e.describe()}\n")
+
+    # Act on `message`, which process `sender` sent.
+    fn take(self: @&SessionLine, message: LineMessage, sender: u32, job: u64,
+            display: @DisplayPeer, io: @&ProcessIo)
+        match message
+            Connect(nonce) =>
+                let asker = Asker { client: sender, nonce: nonce }
+                self.answer(self.connect(asker, job, display, io))
+            Granted(_, _) => print("prism-session: a process sent Granted\n")
+            Refused(_, _) => print("prism-session: a process sent Refused\n")
+
+    # End every connection and take the line from every process holding it.
+    pub fn end(self: @&SessionLine, display: @DisplayPeer)
+        for i in 0..self.connections.len()
+            let _ = display.unwire(self.connections[i].id, @self.connections[i].wired.pair)
+        self.connections.clear()
+        let _ = self.pair.endpoint_a.revoke()
+        let _ = self.pair.endpoint_b.revoke()
+
+    # `asker`'s connection as the answer it is sent: the one it has when it
+    # asked before, else a new one.
+    fn connect(self: @&SessionLine, asker: Asker, job: u64, display: @DisplayPeer,
+               io: @&ProcessIo) -> LineMessage
+        match self.connection_of(@asker)
+            Some(client_end) => return LineMessage.Granted(asker, client_end.packed())
+            None => pass
+        let pid: u32 = asker.client
+        match self.make(asker, job, display, io)
+            Ok(client_end) =>
+                print("prism-session: pid {pid} of job {job} connected\n")
+                LineMessage.Granted(asker, client_end.packed())
+            Err(e) =>
+                print("prism-session: no connection for pid {pid} of job {job}: {e.name()}\n")
+                LineMessage.Refused(asker, e.code() as u32)
+
+    # A new connection for `asker`: neither the WM's nor one that covers the
+    # output.
+    fn make(self: @&SessionLine, asker: Asker, job: u64, display: @DisplayPeer,
+            io: @&ProcessIo) -> Result<CapHandle, Errno>
+        self.admit(job_of(asker.client as i32), job)?
+        let id: u32 = io.take_connection_id()
+        let wired: Wired = display.wire(id, asker.client, false, false)?
+        self.connections.push(LineConnection { asker: asker, id: id, wired: wired })
+        Ok(wired.client_end)
+
+    # Ok when a process whose job is `found` may have a new connection:
+    # in_session's refusal for one outside `job`, Err(NoMem) once the line
+    # has LINE_CONNECTIONS_MAX.
+    pub fn admit(self: @SessionLine, found: Result<u64, Errno>, job: u64) -> Result<(), Errno>
+        in_session(found, job)?
+        if self.connections.len() >= LINE_CONNECTIONS_MAX then Err(Errno.NoMem) else Ok(())
+
+    # Where the connection made for `asker` landed in its table; None when
+    # none was.
+    pub fn connection_of(self: @SessionLine, asker: @Asker) -> Option<CapHandle>
+        for i in 0..self.connections.len()
+            if self.connections[i].asker.is(asker)
+                return Some(self.connections[i].wired.client_end)
+        None
+
+    fn forget_exited(self: @&SessionLine, display: @DisplayPeer)
+        var i: i64 = 0
+        while i < self.connections.len()
+            if has_exited(self.connections[i].asker.client as i32)
+                let _ = display.unwire(self.connections[i].id, @self.connections[i].wired.pair)
+                self.connections.remove_at(i)
+            else
+                i += 1
+
+    # A line too full to take the answer drops it: its process asks again.
+    fn answer(self: @SessionLine, message: LineMessage)
+        var msg: Message = Message.new(MSG_LINE)
+        if message.put(@&msg).is_ok()
+            let _ = send(@self.pair.endpoint_a, @msg)
+
+# Ok when `found`, what the kernel says a process's job is, is the session's
+# `job`: Err(Perm) for another job, the kernel's error for a process it does
+# not know.
+pub fn in_session(found: Result<u64, Errno>, job: u64) -> Result<(), Errno>
+    if found? == job then Ok(()) else Err(Errno.Perm)
+
+# True once `pid` has exited, reaped by its parent or not.
+pub fn has_exited(pid: i32) -> bool
+    is_exit(process_state(pid))
+
+# True when `state`, what the kernel says a process's state is, is that of
+# one that has exited: a zombie, or no process at all. A kernel that will not
+# say is not an exit.
+pub fn is_exit(state: Result<String, Errno>) -> bool
+    match state
+        Ok(text) => text.as_view().trim().eq(STATE_ZOMBIE)
+        Err(e) =>
+            match e
+                NoEnt => true
+                _ => false
+
+fn process_state(pid: i32) -> Result<String, Errno>
+    var path: String = String.new()
+    format_into(@&path, "/sys/proc/{pid}/state")
+    read_file(path.as_view())

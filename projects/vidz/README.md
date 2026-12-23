@@ -10,8 +10,9 @@ decoder) and `audio` (the resampler).
 vidz FILE.avi
 ```
 
-vidz is a direct client of prismd: init grants it the display endpoint and
-sends the handle on stdin, as for prism_client. Booting with
+vidz is a direct client of prismd. Typed at a shell in a Prism terminal it
+asks the session to start it on the file, since only an app the session starts
+gets the audio output. Booting with
 `-- client=/bin/vidz FILE.avi` (indium's init) runs prismd with vidz as its
 one client and powers off when vidz exits. Iris controls (play, pause,
 seek) come when vidz moves into an Iris window.

@@ -432,9 +432,9 @@ pub fn cap_grant(from_table: *CapTable, handle: CapHandle, to_table: *CapTable, 
     if ((*entry).rights & 8) == 0  # CAP_RIGHT_GRANT = 8
         return cap_handle_invalid()
 
-    # Effective rights are intersection of current and requested; GRANT
-    # includes SEED, so a granter can pass on a seed-only copy.
-    let effective_rights: u32 = cap_rights_with_seed((*entry).rights) & new_rights
+    # Effective rights are intersection of current and requested, GRANT
+    # including what grantable_rights adds.
+    let effective_rights: u32 = grantable_rights(entry.cap_type, entry.rights) & new_rights
 
     # Insert into recipient's table
     let copy: CapHandle = cap_table_insert(
@@ -454,11 +454,23 @@ fn note_source(to: *CapTable, copy: CapHandle, from: *CapTable, source: CapHandl
     entry.src_index = source.index
     entry.src_generation = source.generation
 
-# `rights` with SEED added when it holds GRANT: GRANT includes SEED.
-fn cap_rights_with_seed(rights: u32) -> u32
-    if (rights & CAP_RIGHT_GRANT) != 0
-        return rights | CAP_RIGHT_SEED
-    rights
+# `asked` as a process of job `from` may ask it of a grant into one of job
+# `to`: without INHERIT inside one job. So what a session's processes inherit
+# was given from outside it, and none can plant a channel of its own in
+# another as the session's line.
+pub fn rights_across_jobs(asked: u32, from: u64, to: u64) -> u32
+    if from == to then asked & ~CAP_RIGHT_INHERIT else asked
+
+# What a holder of `rights` on a `cap_type` capability may ask a grant for.
+# GRANT includes SEED, so a granter can pass on a seed-only copy; on a
+# channel it includes INHERIT, so one end of a line can be granted to a
+# session's first process and reach everything started below it.
+fn grantable_rights(cap_type: u8, rights: u32) -> u32
+    if (rights & CAP_RIGHT_GRANT) == 0
+        return rights
+    if cap_type == CAP_TYPE_CHANNEL
+        return rights | CAP_RIGHT_SEED | CAP_RIGHT_INHERIT
+    rights | CAP_RIGHT_SEED
 
 # True when a holder of `rights` on a `cap_type` capability may seed it into
 # a child at spawn: SEED or GRANT, and not a device capability, which only
@@ -709,9 +721,9 @@ fn bootstrap_insert(
 # Copy every capability of `cap_type` from `from` to `to`, with the source
 # entry's rights. 0, or -2 when the destination table is full.
 #
-# A channel endpoint is duplicated only by an explicit grant: the ambient
-# channel authority (object_id 0) is inherited, but a handle naming a real
-# endpoint is not, so spawning hands the child no channel it was not granted.
+# The ambient channel authority (object_id 0) is inherited here; a handle
+# naming a real endpoint is not. It passes on only as a session's line
+# (cap_inherit_session).
 fn cap_inherit_type(from: *CapTable, to: *CapTable, cap_type: u8) -> i32
     var i: i32 = 0
     while i < CAP_ENTRIES
@@ -737,20 +749,40 @@ pub enum InheritError
 fn inherits_in_session(rights: u32) -> bool
     (rights & CAP_RIGHT_INHERIT) != 0 and (rights & CAP_RIGHT_SEED) == 0
 
-# The types a session passes on to every process it starts.
-fn is_session_type(cap_type: u8) -> bool
-    cap_type == CAP_TYPE_GPU or cap_type == CAP_TYPE_AUDIO
+# True for what a session may pass on to every process it starts: a GPU, an
+# AUDIO, or a channel endpoint (object_id 0 is the right to make channels,
+# which cap_inherit_type passes on).
+fn is_session_kind(entry: @CapEntry) -> bool
+    match entry.cap_type
+        CAP_TYPE_GPU => true
+        CAP_TYPE_AUDIO => true
+        CAP_TYPE_CHANNEL => entry.object_id != 0
+        _ => false
 
-# Copy the parent's session GPU and AUDIO (inherits_in_session) to `to`,
-# with the source entries' rights, in the parent's table order.
+# The rights a child inherits of a session entry held with `rights`: all of
+# them, but GRANT on a channel, so a child uses the line and passes it on to
+# its own children and to nobody else.
+fn session_rights(cap_type: u8, rights: u32) -> u32
+    if cap_type == CAP_TYPE_CHANNEL
+        return rights & ~CAP_RIGHT_GRANT
+    rights
+
+# Copy the parent's session GPU, AUDIO and channel endpoints
+# (inherits_in_session) to `to`, in the parent's table order. The copy has
+# the parent's own source, not the parent, as its source: revoking what was
+# granted into the session takes it, and the parent's exit does not.
 fn cap_inherit_session(from: *CapTable, to: *CapTable) -> Result<(), InheritError>
     for i in 0..CAP_ENTRIES
         let entry: *CapEntry = @from.entries[i as i32]
-        if is_session_type(entry.cap_type) and inherits_in_session(entry.rights)
-            let rights: u32 = entry.rights
+        if is_session_kind(entry) and inherits_in_session(entry.rights)
+            let rights: u32 = session_rights(entry.cap_type, entry.rights)
             let added: CapHandle = cap_table_insert(to, entry.cap_type, rights, entry.object_id)
-            if added.index == 0xFFFFFFFF
+            let copy: *CapEntry = cap_table_lookup(to, added)
+            if copy == null
                 return Err(InheritError.TableFull)
+            copy.src_serial = entry.src_serial
+            copy.src_index = entry.src_index
+            copy.src_generation = entry.src_generation
     Ok(())
 
 # Give a new child the capabilities its parent passes on implicitly: CHANNEL
@@ -763,11 +795,13 @@ fn cap_inherit_session(from: *CapTable, to: *CapTable) -> Result<(), InheritErro
 # explicitly. GPU and AUDIO pass on only as a session's: a copy holding
 # INHERIT and not SEED, which init or authd seeds into a session's first
 # process, so everything started in that session can use the GPU or play
-# audio and nothing else can (cap_inherit_session). NAMESPACE and RESOLVER
+# audio and nothing else can (cap_inherit_session). A channel endpoint
+# granted with INHERIT passes on the same way, without its GRANT: the line a
+# session's processes reach its broker on. NAMESPACE and RESOLVER
 # stay ambient until a namespace service exists. Then the child gets SPAWN and
 # GRANT on `job`, the job it is born into, as far as the parent holds them
-# on that job (cap_inherit_job): no other job's handle. The session GPU
-# and AUDIO come last.
+# on that job (cap_inherit_job): no other job's handle. The session GPU,
+# AUDIO and channels come last.
 #
 # The insertion order is part of the boot-gate contract: with no seeded
 # capabilities a child's inherited handles are CHANNEL=index 0,

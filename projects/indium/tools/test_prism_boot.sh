@@ -113,7 +113,7 @@
 # that shows it (KEYLAG: all but the slowest under 250 ms on TCG, 100 ms on KVM), the password
 # denied, a PPM framebuffer readback decoded to
 # text, tab/echo/clear/colour assertions, prismterm's blank cells the
-# glass over the wallpaper and a coloured cell opaque, the second-connection verdict,
+# glass over the wallpaper and a coloured cell opaque, a second terminal typed at the shell and closed,
 # then `exit` back to the greeter under the same prismd and a second login.
 # Before DOOM the session is locked from the shell: a wrong password leaves
 # it locked, the login password unlocks it, and nothing typed while locked
@@ -188,6 +188,10 @@
 #                        prism-wm's file index and Enter opens it in DOOM,
 #                        and `echo m6-ok` runs in a terminal pane that
 #                        keeps its output),
+#                        apps (the split session: the name of every Prism
+#                        app on the image, typed at the shell, opens its
+#                        window, and an app started without the session's
+#                        line gets no display),
 #                        edit (the split session: `prism-open` of a text
 #                        file at the prompt opens buddhafinger in its own
 #                        window, which takes `:wq` and saves; then a note
@@ -290,7 +294,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # the gate runs them as several steps its boot pool overlaps. The pool is
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven split gpu elevate launch edit music prismd home home-move home-rebuild"
+ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven split gpu elevate launch apps edit music prismd home home-move home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan vkcube-gpu vkcube-window vkmem"
@@ -373,7 +377,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven vulkan vkcube-gpu vkcube-window vkmem m1 gpu elevate launch edit music home-write home-read home-move; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven vulkan vkcube-gpu vkcube-window vkmem m1 gpu elevate launch apps edit music home-write home-read home-move; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out" "$WORK/$b/serial.log"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -402,6 +406,9 @@ cleanup() {
         fi
         if [ -e "$WORK/launch-serial.log" ]; then
             cp "$WORK/launch-serial.log" "$KEEP_WORK/prism-launch-serial.log"
+        fi
+        if [ -e "$WORK/apps-serial.log" ]; then
+            cp "$WORK/apps-serial.log" "$KEEP_WORK/prism-apps-serial.log"
         fi
         if [ -e "$WORK/edit-serial.log" ]; then
             cp "$WORK/edit-serial.log" "$KEEP_WORK/prism-edit-serial.log"
@@ -453,6 +460,7 @@ pack_initramfs() {
         --dir "$INDIUM_DIR/test/fixtures/m6:/share/m6" \
         --file "$INDIUM_DIR/test/fixtures/gatenote.txt:/share/buddhafinger/gatenote.txt" \
         --file "$WORK/jamzgate.wav:/share/jamz/jamzgate.wav" \
+        --file "$PROJECTS_DIR/vidz/test/fixtures/clip4.avi:/share/vidz/clip4.avi" \
         "$@" --output "$out" >/dev/null
 }
 # The music stage's track: two seconds of jamz_reference.py's signal, and
@@ -865,6 +873,18 @@ boot_launch() {
     printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_m1.py" launch --qmp "$dir/qmp.sock" \
         --serial "$WORK/launch-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
+        qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
+}
+
+# The split session to its first prompt, then the name of every Prism app
+# on the image typed at the shell, each of which must open a window
+# (prism_m1.py apps).
+boot_apps() {
+    local dir="$WORK/apps"
+    mkdir -p "$dir"
+    printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
+    python3 "$SCRIPT_DIR/prism_m1.py" apps --bin-dir "$INITRAMFS_BIN" --qmp "$dir/qmp.sock" \
+        --serial "$WORK/apps-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
         qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
 }
 
@@ -1720,6 +1740,29 @@ stage_launch() {
     fi
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: in the split session, Alt+\` and calc in prism-wm's launcher started calc floating, centred at its fixed size; 12*3 showed 36, typed and then clicked on its buttons; a click on the terminal took the keyboard back from calc; open showed a PNG in the image viewer, Right showed a JPEG, = zoomed, Right a BMP and an animated GIF that plays, Left the BMP again, r turned it, 1 and the arrows panned it at 1:1, 0 fitted it, Escape quit it; each M3 chord reached prism-wm once and tiled, focused, moved and switched desktops; from Alt+\`, doom started DOOM, Ctrl+Enter on hello.txt opened it in Buddhafinger from the chooser, e1m1 listed DOOM's WAD from prism-wm's file index and Enter opened it in DOOM, and echo m6-ok ran in a terminal pane that kept its output"
+}
+
+stage_apps() {
+    local rc=0 out marker
+    out="$(boot_apps)" || rc=1
+    printf '%s\n' "$out"
+    boot_times apps "$WORK/apps-serial.log"
+    if [ "$rc" -eq 0 ]; then
+        for marker in "APP \`calc\`" "APP \`richtext\`" "APPS " "OUTSIDE " "FORGE " "PAIR "; do
+            if ! printf '%s\n' "$out" | grep -qF "$marker"; then
+                echo "FAIL: the apps boot did not report '$marker'" >&2
+                rc=1
+            fi
+        done
+    fi
+    if [ "$rc" -ne 0 ] && [ -f "$WORK/apps-serial.log" ]; then
+        echo "----- apps boot serial log (tail) -----" >&2
+        grep -aE "prism-wm|prism-session|prismd: (placed|connection|surface|refused)|session: (launched|control)" \
+            "$WORK/apps-serial.log" | tail -40 | sed 's/^/  apps: /' >&2
+        tail -20 "$WORK/apps-serial.log" | sed 's/^/  apps: /' >&2
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: in the split session, every Prism app on the image opened a window when its name was typed at the terminal's shell, and an app started without the session's line got no display"
 }
 
 stage_edit() {

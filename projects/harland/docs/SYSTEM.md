@@ -238,7 +238,10 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
     session-control line and gets a WRITE-only copy when the app registry
     lists `gpu` for it (prism `broker/session.ritz`);
   - in a console session, the session's AUDIO, inherited the same way. A
-    Prism app gets AUDIO only when its registry line lists `audio`.
+    Prism app gets AUDIO only when its registry line lists `audio`;
+  - in a Prism session, the session's line, a channel endpoint granted with
+    CAP_RIGHT_INHERIT, inherited without GRANT: on it a program asks for its
+    own display connection (prism `broker/line.ritz`).
 
   POWER, DISPLAY and INPUT are **never inherited**; a parent must seed them
   explicitly. Init seeds POWER to the console shell and DISPLAY and INPUT to
