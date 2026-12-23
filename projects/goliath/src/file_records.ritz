@@ -27,7 +27,6 @@ import goliath.record {
 }
 import goliath.tree { NodeStore, StoreError, PlaceError, Item, gang_header_read, gang_header_write }
 import goliath.gang { GangHeader }
-import goliath.record_cache { RecordCache }
 import goliath.open_records { RecordName }
 import goliath.damage { Damage, DamageWhy, damage_note, damage_clear }
 import goliath.txg {
@@ -136,14 +135,10 @@ pub fn lost_why(failed: @Vec<FailedRecord>) -> DamageWhy
     why
 
 # Read record `index` of inode `ino`, which `edge` names in a file of
-# `r`-byte records, into the front of `into`. Its Ref is checked against `r`
-# before anything is read, and its bytes against the Ref's hash before any
-# is used: the first copy whose bytes do is the one used. Every copy tried
-# before it, or every copy when none does, is reported to the device with
-# the good blocks when there are some. A record read and checked once is
-# kept (record_cache.ritz) and not read again while it stays there. When
-# none does, the record is Damaged: its range is recorded in the open group
-# (damage.ritz) and nothing is copied into `into`.
+# `r`-byte records, into the front of `into`: its logical length. A record
+# read and checked once is kept (record_cache.ritz) and not read again while
+# it stays there; any other is read by record_fetch, and when that fails
+# nothing is copied into `into`.
 pub fn record_read<D: NodeStore + RootSink + RecordStore, A: Space>(
     g: @&Groups<D, A>,
     ino: u64,
@@ -153,15 +148,35 @@ pub fn record_read<D: NodeStore + RootSink + RecordStore, A: Space>(
     into: [u8],
 ) -> Result<(), FileError>
     let meta: RecordMeta = record_meta(@edge.want, r)?
+    let plain: [u8] = into[0..meta.logical_len]
     match g.records().stored(@edge.want)
-        Some(kept) => return record_unseal(g, @edge.want, index, kept, into[0..meta.logical_len])
+        Some(kept) => return record_unseal(g, @edge.want, index, kept, plain)
         None => pass
-    var buf: Vec<u8> = vec_zeroed<u8>(blocks_for(meta.stored_len) * BLOCK_SIZE)
-    let blocks: [u8] = buf[0..buf.len()]
-    let stored: [u8] = match record_decode(blocks[0..meta.stored_len], @edge.want, r)
+    var blocks: Vec<u8> = vec_zeroed<u8>(blocks_for(meta.stored_len) * BLOCK_SIZE)
+    record_fetch(g, ino, edge, index, r, @blocks)?
+    let opened: Result<(), FileError> = record_unseal(
+        g, @edge.want, index, blocks[0..meta.stored_len], plain,
+    )
+    g.records().keep(@edge.want, blocks)
+    opened
+
+# Read record `index` of inode `ino` from the device: all its blocks into
+# `blocks`, its stored bytes first, checked against the Ref's hash. The first
+# copy whose bytes match is the one used. Every copy tried before it, or
+# every copy when none does, is reported to the device with the good blocks
+# when there are some. When none does, the record is Damaged: its range is
+# recorded in the open group (damage.ritz).
+fn record_fetch<D: NodeStore + RootSink + RecordStore, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+    edge: @Edge,
+    index: u64,
+    r: i64,
+    blocks: [u8],
+) -> Result<(), FileError>
+    let stored: [u8] = match record_decode(blocks[0..edge.want.stored_len as i64], @edge.want, r)
         Ok(s) => s
         Err(e) => return Err(FileError.Format(e))
-    let cache: @&RecordCache = g.records()
     let at: Laddr = edge.hint.at
     let dev: @&D = g.device()
     var failed: Vec<FailedRecord> = vec_new<FailedRecord>()
@@ -172,25 +187,24 @@ pub fn record_read<D: NodeStore + RootSink + RecordStore, A: Space>(
             None =>
                 for i in 0..failed.len()
                     dev.record_copy_failed(failed[i].copy, at, failed[i].why, Some(blocks))
-                cache.keep(@edge.want, stored)
-                return record_unseal(g, @edge.want, index, stored, into[0..meta.logical_len])
+                return Ok(())
     for i in 0..failed.len()
         dev.record_copy_failed(failed[i].copy, at, failed[i].why, None)
     if dev.relocated(@edge.want, blocks)
         match record_matches(stored, @edge.want)
             Ok(same) =>
                 if same
-                    cache.keep(@edge.want, stored)
-                    return record_unseal(g, @edge.want, index, stored, into[0..meta.logical_len])
+                    return Ok(())
             Err(e) => return Err(FileError.Format(e))
     let lost: Damage = record_lost(g, ino, edge, index, r, lost_why(@failed))?
     Err(FileError.Damaged(lost))
 
 # Bytes `within` to `within + into.len` of the record record_read reads,
 # into `into`; past the record's logical length they are zero. A plain
-# record the cache keeps is copied from where it is kept, with no buffer
-# made: a small read of a large record is the common file read. Any other
-# record is read whole through record_read first.
+# record is copied from where its stored bytes are, kept or just fetched,
+# with no second buffer: a small read of a large record is the common file
+# read. A sealed one is opened whole first, into a buffer of its logical
+# length.
 pub fn record_read_at<D: NodeStore + RootSink + RecordStore, A: Space>(
     g: @&Groups<D, A>,
     ino: u64,
@@ -203,20 +217,31 @@ pub fn record_read_at<D: NodeStore + RootSink + RecordStore, A: Space>(
     if within < 0 or into.len > r - within
         return Err(FileError.Format(FormatError.BadLength(into.len as u32)))
     let meta: RecordMeta = record_meta(@edge.want, r)?
-    if (edge.want.flags & FLAG_ENCRYPTED) == 0
-        match g.records().stored(@edge.want)
-            Some(kept) =>
-                let plain: [u8] = record_plain(g, @edge.want, index, kept, meta.logical_len)?
-                for i in 0..into.len
-                    let at: i64 = within + i
-                    into[i] = if at < plain.len then plain[at] else 0
-                return Ok(())
-            None => pass
-    var buf: Vec<u8> = vec_zeroed<u8>(r)
-    record_read(g, ino, edge, index, r, buf[0..r])?
-    for i in 0..into.len
-        into[i] = buf.get(within + i)
+    if (edge.want.flags & FLAG_ENCRYPTED) != 0
+        var whole: Vec<u8> = vec_zeroed<u8>(meta.logical_len)
+        record_read(g, ino, edge, index, r, whole[0..meta.logical_len])?
+        copy_part(whole[0..meta.logical_len], within, into)
+        return Ok(())
+    match g.records().stored(@edge.want)
+        Some(kept) =>
+            copy_part(record_plain(g, @edge.want, index, kept, meta.logical_len)?, within, into)
+            return Ok(())
+        None => pass
+    var blocks: Vec<u8> = vec_zeroed<u8>(blocks_for(meta.stored_len) * BLOCK_SIZE)
+    record_fetch(g, ino, edge, index, r, @blocks)?
+    copy_part(
+        record_plain(g, @edge.want, index, blocks[0..meta.stored_len], meta.logical_len)?,
+        within,
+        into,
+    )
+    g.records().keep(@edge.want, blocks)
     Ok(())
+
+# The bytes of `plain` from `within` on, into `into`; zeros past its end.
+fn copy_part(plain: [u8], within: i64, into: [u8])
+    for i in 0..into.len
+        let at: i64 = within + i
+        into[i] = if at < plain.len then plain[at] else 0
 
 # The lengths of the record `want` names in a file of `r`-byte records,
 # checked, and a codec this reader can read.

@@ -5,7 +5,8 @@
 # (fs/g2.ritz) is the only copy of the tree: every read, listing and stat
 # of a persistent path asks the volume, and every change is made to the
 # volume's open group and its intent log. What the tree costs in RAM is the
-# volume's: a node budget for its tree and the log's buffer, not the files.
+# volume's: a node budget for its tree, a budget for the file records it
+# keeps and the log's buffer, not the files.
 #
 #   * the save gate: one caller at a time uses the volume. A storage driver
 #     that parks its caller mid-request lets another process run, and that
@@ -62,6 +63,7 @@ import goliath.volume {
     Carried, VolumeError, VolumeStat, VolumeEntry, VolumeLink, FileHandle, DirHandle, EntriesPage,
     DamagedPath, MODE_DIR
 }
+import goliath.record_cache { RECORD_CACHE_BYTES }
 import goliath.dataset_item { SYSTEM_DATASET }
 import goliath.dataset_key { DatasetKey }
 import goliath.scrub { ScrubError, ScrubTotals }
@@ -232,6 +234,9 @@ pub struct Persist
     sync_failures: u64          # syncs and commits that failed, for each handle's SyncMark
     shadows: u64                # the last shadow file's number (SHADOW_DIR)
     node_budget: i64            # the volume's tree node budget, kept across a reopen
+    # The bytes the volume's kept file records may cost, asked before each
+    # call on the volume, so they give way as memory runs short.
+    record_budget: fn() -> i64
     scrub_pace: ScrubPace       # when the next scrub step is due
     reseal_pace: ResealPace     # when the next step of sealing grafted records again is due
     scrub_report: ScrubReport   # what the last pass to end found
@@ -267,6 +272,21 @@ pub enum HomeState
 # A Persist's `salt` until its owner gives it one.
 fn no_salt() -> Option<[16]u8>
     None
+
+# A Persist's `record_budget` until its owner gives it one.
+fn default_record_budget() -> i64
+    RECORD_CACHE_BYTES
+
+# The most file records may cost however much memory is free, and the share
+# of the free memory they may cost when that is less.
+const RECORD_BUDGET_MAX: u64 = 16 * 1024 * 1024
+const RECORD_FREE_SHARE: u64 = 8
+
+# The bytes one pool's kept file records may cost while `free` bytes of RAM
+# are free.
+pub fn record_budget_for(free: u64) -> i64
+    let share: u64 = free / RECORD_FREE_SHARE
+    (if share < RECORD_BUDGET_MAX then share else RECORD_BUDGET_MAX) as i64
 
 # A Persist's `deep` until its owner gives it another: `body` on this stack.
 fn run_here(body: fn(@&Persist), p: @&Persist) -> Result<(), Errno>
@@ -366,6 +386,7 @@ pub fn persist_new(vol: *KernelVolume, dev: *BlockDevice, gate: SaveGate, clock:
         sync_failures: 0,
         shadows: 0,
         node_budget: NODES_UNBOUNDED,
+        record_budget: default_record_budget,
         scrub_pace: ScrubPace.new(mounted_at, SCRUB_PASS_NS),
         reseal_pace: ResealPace.new(mounted_at),
         scrub_report: ScrubReport.none(),
@@ -615,8 +636,9 @@ impl Persist
         let files: fn() -> u64 = self.files
         files() as i64
 
-    # The volume, usable: reopened first when a commit failed. NoDev
-    # without one. The caller holds the gate.
+    # The volume, usable: reopened first when a commit failed, its kept
+    # file records within the budget of now. NoDev without one. The caller
+    # holds the gate.
     fn volume(self: @&Persist) -> Result<*KernelVolume, Errno>
         if self.vol == 0 as *KernelVolume
             return Err(Errno.NoDev)
@@ -625,6 +647,8 @@ impl Persist
             deep(reopen, self)?
             if self.reopen_due
                 return Err(Errno.Io)
+        let budget: fn() -> i64 = self.record_budget
+        self.vol.v.groups().set_record_budget(budget())
         Ok(self.vol)
 
     # The volume for a change: Io under fault-persist, before anything

@@ -63,8 +63,9 @@ That is the runtime tree (`/`, `/tmp`). `/var` and `/home` are the pool
 (`fs/g2.ritz`) and nothing else: no RAM namespace holds them, a change goes
 to the pool's open group and intent log, an `fsync` writes the log, and a
 save commits the group (`fs/persist.ritz`). RAM is a cache of the pool's
-tree nodes, held under a budget of 1/64 of RAM, and of the last 32 file
-records read (`record_cache.ritz`; `harland/docs/PERSISTENT_TREE.md`). The Goliath 1 format
+tree nodes, held under a budget of 1/64 of RAM, and of the file records
+read, under one of at most 16 MiB (`record_cache.ritz`;
+`harland/docs/PERSISTENT_TREE.md`). The Goliath 1 format
 (`block_store.ritz`, `image.ritz`), images of the live blobs behind two slot
 headers whose load rejects the whole image on one mismatch
 (`image.ritz:191`), is read only to convert an old disk, once

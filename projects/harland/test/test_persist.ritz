@@ -38,8 +38,8 @@ import fs.vfs { O_WRONLY, O_CREAT, O_TRUNC, O_EXCL, O_SYNC, O_NOFOLLOW }
 import fs.open_plan { WriteMode, OpenPlan, LinkRule, open_plan, link_rule }
 import fs.persist {
     Persist, SaveGate, SaveStats, FileCommit, RemoveKind, SyncMark, Shadow, PoolSpaceBytes,
-    persist_new, persist_checked, remove_entry, rename_entry, link_entry, symlink_entry,
-    set_modified_entry, SHADOW_DIR, PublishAs
+    persist_new, persist_checked, record_budget_for, remove_entry, rename_entry, link_entry,
+    symlink_entry, set_modified_entry, SHADOW_DIR, PublishAs
 }
 import fs.route {
     Tree, Mounts, route, route_is_dir, route_is_persist, route_is_persist_root, route_is_sys,
@@ -999,6 +999,72 @@ fn test_reopen_gives_back_the_volume_it_replaces() -> i32
     prev.set()
     assert reopened == REOPENS + 1
     assert again - once < REOPEN_FILE_BYTES
+    0
+
+# ============================================================================
+# The budget of the file records the volume keeps
+# ============================================================================
+
+const MIB: u64 = 1048576
+
+[[test]]
+fn test_record_budget_is_a_share_of_free_memory_up_to_a_limit() -> i32
+    assert record_budget_for(0) == 0, "none free"
+    assert record_budget_for(8 * MIB) == MIB as i64, "an eighth of a little"
+    assert record_budget_for(128 * MIB) == (16 * MIB) as i64, "the limit, just reached"
+    assert record_budget_for(4096 * MIB) == (16 * MIB) as i64, "no more past it"
+    0
+
+var g_record_budget: i64 = 0
+
+fn told_budget() -> i64
+    g_record_budget
+
+const BUDGET_FILE_BYTES: i64 = 16384
+
+# Read the whole of `path`, a file of BUDGET_FILE_BYTES.
+[[test_helper]]
+fn read_whole(p: @&Persist, path: StrView)
+    let h: FileHandle = match p.open(path)
+        Ok(opened) => opened
+        Err(_) =>
+            assert false, "the file opens"
+            return
+    var got: Vec<u8> = vec_zeroed<u8>(BUDGET_FILE_BYTES)
+    match p.read_at(@h, 0, got[0..BUDGET_FILE_BYTES])
+        Ok(n) =>
+            assert n == BUDGET_FILE_BYTES, "the whole file"
+        Err(_) =>
+            assert false, "it reads"
+    assert p.close(h).is_ok(), "it closes"
+
+# The records kept follow the budget as it changes between calls, whatever
+# the next call is, and in a volume a reopen brought as well.
+[[test]]
+fn test_kept_records_follow_the_record_budget_at_the_next_call() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    p.record_budget = told_budget
+    g_record_budget = MIB as i64
+    var data: Vec<u8> = vec_zeroed<u8>(BUDGET_FILE_BYTES)
+    let bytes: [u8] = data[0..BUDGET_FILE_BYTES]
+    bytes.fill(7)
+    let c: FileCommit = file_commit("/f", bytes)
+    assert p.write_file(@c).is_ok()
+    assert p.save().is_ok()
+    read_whole(@&p, "/f")
+    assert p.vol.v.groups().records().used() >= BUDGET_FILE_BYTES, "the record read is kept"
+    g_record_budget = 0
+    assert p.stat("/").is_ok()
+    assert p.vol.v.groups().records().used() == 0, "given back at the next call"
+    assert plain(@&p, "/g", "unsaved").is_ok()
+    r.disk.fail_write = true
+    assert p.save().is_err()
+    r.disk.fail_write = false
+    read_whole(@&p, "/f")
+    assert not p.reopen_due, "reopened"
+    assert p.vol.v.groups().records().used() == 0, "the reopened volume keeps to it"
     0
 
 # ============================================================================
