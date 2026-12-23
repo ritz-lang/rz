@@ -99,9 +99,8 @@ def test_loop_locals_leave_the_frame(rllvm_bin, tmp_path):
     assert frame_refs(loop0) >= 8, loop0
     assert frame_refs(loop2) <= 4, loop2
     assert len(loop2.splitlines()) < len(loop0.splitlines()), (loop0, loop2)
-    # The exit test jumps straight out; the only unconditional jump is the
-    # back edge.
-    assert len(re.findall(r"\bjmp\b", loop2)) == 1, loop2
+    # The jump back carries the loop's test, so a trip has one jump.
+    assert len(re.findall(r"\bj\w+\b", loop2)) == 1, loop2
 
 
 def test_a_diamond_merges_both_stores(rllvm_bin, tmp_path):
