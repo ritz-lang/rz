@@ -66,7 +66,7 @@ fn put_busy_cpus(root: StrView, busy: [i64])
     put_cpus(root, @cpus)
 
 # The fake `proc/table`: init in the root job and a shell in job 2, each
-# with `syscalls` (`-` for none) and no other counter.
+# with its `<syscalls>\t<forwards>` cells (`-` for none) and no other counter.
 [[test_helper]]
 fn put_procs(root: StrView, init_calls: StrView, shell_calls: StrView)
     var text = string_new()
@@ -88,7 +88,7 @@ fn fake_sys(root: StrView)
     put_file(mem.as_view(), "free_bytes", "50331648\n")
     put_file(mem.as_view(), "total_pages", "16384\n")
     let _proc = made_dir(root, "proc")
-    put_procs(root, "-", "-")
+    put_procs(root, "-\t-", "-\t-")
 
 # What a 4-CPU Harland shows on the serial console after one second in
 # which the CPUs were 0%, 25%, 75% and 100% busy.
@@ -99,7 +99,7 @@ const GOLDEN_4_CPUS: [24]StrView = [
     "cpu1  [████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░]  25.0%",
     "cpu2  [████████████████████████████████████████████████░░░░░░░░░░░░░░░░]  75.0%",
     "cpu3  [████████████████████████████████████████████████████████████████] 100.0%",
-    "PID USER   STATE    CPU MEM GB  I/O GB/s  NET GB/s SYSCALLS COMMAND",
+    "PID USER   STATE    CPU MEM GB  I/O GB/s  NET GB/s  CALLS/s COMMAND",
     "  1 system RUNNING    -      -         -         -        - init",
     "  7 2      RUNNING    -      -         -         -        - rzsh -i",
     "",
@@ -194,30 +194,22 @@ fn ends_at(frame: @Frame, row: i64, end: i64, text: StrView) -> bool
             return false
     frame.cell(row, end).cp == SPACE
 
-fn syscall_count(view: @ConsoleView, pid: i64) -> i64
-    for i in 0..view.procs.len()
-        if view.procs[i].pid == pid
-            match view.procs[i].usage.syscalls
-                Some(n) => return n
-                None => return -1
-    -1
-
-# Each row's SYSCALLS cell is that process's own /sys figure, and the
-# columns that were already there are still on the header.
+# Each row's CALLS/s cell is that process's own calls between the two reads,
+# and the columns before it are still on the header.
 [[test]]
-fn test_syscalls_column_matches_the_process_snapshot() -> i32
+fn test_calls_column_is_each_process_between_two_reads() -> i32
     let tmp: TempDir = match TempDir.new()
         Ok(d) => d
         Err(_) => return 1
     fake_sys(tmp.path())
-    put_procs(tmp.path(), "17", "4")
-    let reading = Reading.of(tmp.path())
-    let view = take_snapshot(tmp.path(), @reading, @reading, 1000)
-    assert syscall_count(@view, 1) == 17, "init's own total"
-    assert syscall_count(@view, 7) == 4, "the shell's own total"
+    put_procs(tmp.path(), "90000\t80000", "4\t0")
+    let first = Reading.of(tmp.path())
+    put_procs(tmp.path(), "90017\t80000", "204\t50")
+    let second = Reading.of(tmp.path())
+    let view = take_snapshot(tmp.path(), @first, @second, 1000)
     let frame = render_console(@view, SERIAL)
     let cols = proc_table_columns(@view, SERIAL.cols)
-    assert cols.usage_shown == 5, "SYSCALLS is shown"
+    assert cols.usage_shown == 5, "CALLS/s is shown"
     assert frame.find("PID").is_some(), "PID"
     assert frame.find("USER").is_some(), "USER"
     assert frame.find("STATE").is_some(), "STATE"
@@ -226,15 +218,15 @@ fn test_syscalls_column_matches_the_process_snapshot() -> i32
     assert frame.find("I/O GB/s").is_some(), "I/O"
     assert frame.find("NET GB/s").is_some(), "NET"
     assert frame.find("COMMAND").is_some(), "COMMAND"
-    assert frame.find("SYSCALLS").is_some(), "SYSCALLS"
+    assert frame.find("CALLS/s").is_some(), "CALLS/s"
     match frame.find("init")
         Some(at) =>
-            assert ends_at(@frame, at.row, cols.usage_end(4), "17"), "init's cell"
+            assert ends_at(@frame, at.row, cols.usage_end(4), "17/0%"), "init's cell"
         None =>
             assert false, "init's row"
     match frame.find("rzsh -i")
         Some(at) =>
-            assert ends_at(@frame, at.row, cols.usage_end(4), "4"), "the shell's cell"
+            assert ends_at(@frame, at.row, cols.usage_end(4), "200/25%"), "the shell's cell"
         None =>
             assert false, "the shell's row"
     0
@@ -243,7 +235,7 @@ fn test_syscalls_column_matches_the_process_snapshot() -> i32
 # and `-` is an unknown counter.
 [[test]]
 fn test_table_lines_parse_by_column() -> i32
-    match parse_proc_line("12\t1\t3\tBLOCKED\t500\t-\t7\t8\t99\tdash\tdash --pid 4")
+    match parse_proc_line("12\t1\t3\tBLOCKED\t500\t-\t7\t8\t99\t42\tdash\tdash --pid 4")
         Some(line) =>
             assert line.counters.pid == 12, "pid"
             assert line.counters.cpu_ns.unwrap_or(-1) == 500, "cpu_ns"
@@ -251,14 +243,16 @@ fn test_table_lines_parse_by_column() -> i32
             assert line.counters.io_read.unwrap_or(-1) == 7, "io_read_bytes"
             assert line.counters.io_write.unwrap_or(-1) == 8, "io_write_bytes"
             assert line.counters.syscalls.unwrap_or(-1) == 99, "syscalls"
+            assert line.counters.forwards.unwrap_or(-1) == 42, "forwards"
             assert line.text.job.as_view().eq("3"), "job"
             assert line.text.state.as_view().eq("BLOCKED"), "state"
             assert line.text.name.as_view().eq("dash"), "name"
             assert line.text.cmdline.as_view().eq("dash --pid 4"), "the arguments, spaces and all"
         None =>
             assert false, "a whole line parses"
-    assert parse_proc_line("12\t1\t3\tBLOCKED\t500\t-\t7\t8\t99\tdash").is_none(), "no cmdline cell"
-    assert parse_proc_line("x\t1\t3\tBLOCKED\t500\t-\t7\t8\t99\tdash\t").is_none(), "no pid"
+    let short: StrView = "12\t1\t3\tBLOCKED\t500\t-\t7\t8\t99\t42\tdash"
+    assert parse_proc_line(short).is_none(), "no cmdline cell"
+    assert parse_proc_line("x\t1\t3\tBLOCKED\t500\t-\t7\t8\t99\t42\tdash\t").is_none(), "no pid"
     match parse_cpu_line("2\t4\t1\t300\t700")
         Some(cpu) =>
             assert cpu.index == 2, "the index"
@@ -266,4 +260,43 @@ fn test_table_lines_parse_by_column() -> i32
         None =>
             assert false, "a CPU line parses"
     assert parse_cpu_line("2\t4\t1\t300").is_none(), "no idle_ns cell"
+    0
+
+# A refill replaces what the reading held, in the storage it already has.
+[[test]]
+fn test_refill_reuses_the_readings_storage() -> i32
+    let tmp: TempDir = match TempDir.new()
+        Ok(d) => d
+        Err(_) => return 1
+    fake_sys(tmp.path())
+    var reading = Reading.of(tmp.path())
+    let roomy: i64 = 64
+    reading.cpus.ensure_cap(roomy)
+    reading.procs.ensure_cap(roomy)
+    reading.texts.ensure_cap(roomy)
+    put_procs(tmp.path(), "17\t3", "4\t0")
+    reading.refill(tmp.path())
+    assert reading.procs.len() == 2, "the old rows are gone"
+    assert reading.texts.len() == 2, "and their text"
+    assert reading.cpus.len() == FAKE_CPUS, "and the old CPUs"
+    assert reading.procs[0].syscalls.unwrap_or(-1) == 17, "the new counters"
+    assert reading.procs.cap() >= roomy, "the counters storage is kept"
+    assert reading.cpus.cap() >= roomy, "the CPU storage is kept"
+    assert reading.texts.cap() >= roomy, "the text storage is kept"
+    0
+
+# Two readings trade everything they hold.
+[[test]]
+fn test_swap_trades_two_readings() -> i32
+    let tmp: TempDir = match TempDir.new()
+        Ok(d) => d
+        Err(_) => return 1
+    fake_sys(tmp.path())
+    var full = Reading.of(tmp.path())
+    let gone = path_join(tmp.path(), "none")
+    var empty = Reading.of(gone.as_view())
+    full.swap(@&empty)
+    assert full.cpus.len() == 0 and full.procs.len() == 0 and full.texts.len() == 0, "emptied"
+    assert empty.cpus.len() == FAKE_CPUS, "the CPUs"
+    assert empty.procs.len() == 2 and empty.texts.len() == 2, "the processes"
     0

@@ -138,7 +138,7 @@ in netd.
 The ring, the allow-or-deny decision, the attach text and the pcap bytes
 live in `trace_abi/` and `pcap/`; the event's 16 bytes are
 `ritzlib.harland.trace_event`. The kernel and `strace` call those units.
-dash does not: it reads one number per process.
+dash does not: it reads two counters per process from `/sys/proc/table`.
 
 ### Syscall trace
 
@@ -197,14 +197,21 @@ the processes over (exit 1). The report goes to FILE, or to stdout. Prism's
 
 ### Dash syscalls column
 
-dash draws one more column, `SYSCALLS`, after `NET` and before `COMMAND`.
-The cell is that process's `/sys/proc/<pid>/syscalls` figure from the
-snapshot it already takes: the decimal total, or `-` when the file is
-missing or not a number. It is not a rate, and dash does not read the
-ring or hold the trace capability.
+dash draws one more column, `CALLS/s`, after `NET` and before `COMMAND`: the
+process's syscalls per second since the last refresh, and the share of them
+forwarded to the BSP. `38/12%` is 38 calls a second, 12% of them forwarded.
+Both come from the `syscalls` and `forwards` columns of two reads of
+`/sys/proc/table`, the one file dash reads per refresh for every process;
+dash does not read the ring or hold the trace capability.
+
+The rate takes at most three characters, rounded down: `999`, `99K`, `.9M`,
+`99M`. The cell is `-` on a process's first frame and when its count went
+back. The share is `-` (`0/-`) when the interval had no call, and stops at
+`100%`: a call's forwards are counted apart from the call, and one `Poll`
+can forward more than once.
 
 `PID`, `USER`, `STATE`, `CPU`, `MEM`, `I/O`, `NET` and `COMMAND` stay, in
-that order. A narrow table drops `SYSCALLS` first.
+that order. A narrow table drops `CALLS/s` first.
 
 ### Packet capture
 

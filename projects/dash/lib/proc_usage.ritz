@@ -1,5 +1,5 @@
 # proc_usage: what one process used between two reads of its counters,
-# and the process table's CPU, MEM, I/O, NET and SYSCALLS cells for it.
+# and the process table's CPU, MEM, I/O, NET and CALLS/s cells for it.
 import ritzlib.gvec { Vec }
 import ritzlib.option { Option }
 import ritzlib.string { String, string_from, string_new }
@@ -21,6 +21,15 @@ const GB_CELL_MAX: i64 = 9999
 
 const NS_PER_MS: i64 = 1000000
 
+const THOUSAND: i64 = 1000
+const MILLION: i64 = 1000000
+
+# From here a count of thousands takes more than CALLS/s's three characters.
+const TENTHS_FROM: i64 = 100 * THOUSAND
+
+# The most millions a three-character count holds.
+const MILLIONS_MAX: i64 = 99
+
 # What a cell shows when there is no reading or no interval to measure over.
 const NO_READING: StrView = "-"
 
@@ -34,7 +43,8 @@ pub struct ProcCounters
     io_write: Option<i64>       # file bytes written, since it started
     net_rx: Option<i64>         # network bytes received, since it attached
     net_tx: Option<i64>         # network bytes sent, since it attached
-    syscalls: Option<i64>       # dispatches since it started, not a rate
+    syscalls: Option<i64>       # calls made, since it started
+    forwards: Option<i64>       # forwards of its calls to the BSP, since it started
 
 # How long passed between two reads, and how many CPUs could run in it.
 pub struct Interval
@@ -42,7 +52,7 @@ pub struct Interval
     cpus: i64
 
 # One process's use over an interval: CPU in thousandths of every CPU's
-# time, the rates in bytes per second, memory as read. None is '-'.
+# time, I/O and NET in bytes per second, memory as read. None is '-'.
 pub struct ProcUsage
     cpu_milli: Option<i64>
     mem_bytes: Option<i64>
@@ -50,7 +60,8 @@ pub struct ProcUsage
     io_write_rate: Option<i64>
     net_rx_rate: Option<i64>
     net_tx_rate: Option<i64>
-    syscalls: Option<i64>       # the latest total, the way memory is
+    syscall_rate: Option<i64>       # calls per second
+    forwarded_milli: Option<i64>    # thousandths of those calls the BSP ran
 
 impl ProcUsage
     # Nothing measured: every cell is '-'.
@@ -62,7 +73,8 @@ impl ProcUsage
             io_write_rate: None,
             net_rx_rate: None,
             net_tx_rate: None,
-            syscalls: None,
+            syscall_rate: None,
+            forwarded_milli: None,
         }
 
 # The counter in a /sys file's text, or None when it is not a whole,
@@ -78,7 +90,6 @@ pub fn counter_value(text: StrView) -> Option<i64>
 pub fn usage_since(prev: @Vec<ProcCounters>, now: @ProcCounters, interval: Interval) -> ProcUsage
     var usage = ProcUsage.unknown()
     usage.mem_bytes = now.mem_bytes
-    usage.syscalls = now.syscalls
     let at = match find_pid(prev, now.pid)
         Some(i) => i
         None => return usage
@@ -88,6 +99,8 @@ pub fn usage_since(prev: @Vec<ProcCounters>, now: @ProcCounters, interval: Inter
     usage.io_write_rate = rate(before.io_write, now.io_write, interval.ms)
     usage.net_rx_rate = rate(before.net_rx, now.net_rx, interval.ms)
     usage.net_tx_rate = rate(before.net_tx, now.net_tx, interval.ms)
+    usage.syscall_rate = rate(before.syscalls, now.syscalls, interval.ms)
+    usage.forwarded_milli = forwarded_share(before, now, interval.ms)
     usage
 
 fn find_pid(reads: @Vec<ProcCounters>, pid: i64) -> Option<i64>
@@ -120,14 +133,47 @@ fn cpu_share(prev: Option<i64>, next: Option<i64>, interval: Interval) -> Option
         Some(ns) => Some(thousandths(ns, interval.ms * NS_PER_MS * interval.cpus))
         None => None
 
-# A syscall total, or '-' when the file was missing or not a number.
-pub fn count_cell(n: Option<i64>) -> String
-    match n
+# The forwarded part of the calls made in the interval, in thousandths, or
+# None when it had no call. At most the whole: the kernel counts a call's
+# forwards apart from the call, and a Poll can forward more than once.
+fn forwarded_share(before: @ProcCounters, now: @ProcCounters, ms: i64) -> Option<i64>
+    if ms <= 0
+        return None
+    let calls = moved(before.syscalls, now.syscalls)?
+    let forwarded = moved(before.forwards, now.forwards)?
+    if calls == 0 then None else Some(thousandths(forwarded, calls))
+
+# Calls per second and the share of them forwarded, as "38/12%"; the share
+# is '-' when unknown, and the cell is one '-' without a rate.
+pub fn calls_cell(per_sec: Option<i64>, forwarded_milli: Option<i64>) -> String
+    match per_sec
         None => string_from(NO_READING)
-        Some(v) =>
+        Some(n) =>
             var text = string_new()
-            text.push_i64(v)
+            push_count(@&text, n)
+            text.push('/')
+            let share = percent_cell(forwarded_milli)
+            text.push_str(share.as_view())
             text
+
+# A count in at most three characters, rounded down: "999", "99K", ".9M",
+# and "99M" for anything larger.
+fn push_count(text: @&String, n: i64)
+    if n < THOUSAND
+        text.push_i64(n)
+        return
+    if n < TENTHS_FROM
+        text.push_i64(n / THOUSAND)
+        text.push('K')
+        return
+    if n < MILLION
+        text.push('.')
+        text.push_i64(n / TENTHS_FROM)
+        text.push('M')
+        return
+    let millions = n / MILLION
+    text.push_i64(if millions > MILLIONS_MAX then MILLIONS_MAX else millions)
+    text.push('M')
 
 # CPU as a whole percent, rounded half up and at most 100: "3%".
 pub fn percent_cell(milli: Option<i64>) -> String
@@ -195,12 +241,12 @@ pub enum UsageColumn
     Mem
     Io
     Net
-    Syscalls
+    Calls
 
 pub const USAGE_COLUMN_COUNT: i64 = 5
 
 pub const USAGE_COLUMNS: [5]UsageColumn = [
-    UsageColumn.Cpu, UsageColumn.Mem, UsageColumn.Io, UsageColumn.Net, UsageColumn.Syscalls
+    UsageColumn.Cpu, UsageColumn.Mem, UsageColumn.Io, UsageColumn.Net, UsageColumn.Calls
 ]
 
 impl UsageColumn
@@ -211,7 +257,7 @@ impl UsageColumn
             UsageColumn.Mem => "MEM GB"
             UsageColumn.Io => "I/O GB/s"
             UsageColumn.Net => "NET GB/s"
-            UsageColumn.Syscalls => "SYSCALLS"
+            UsageColumn.Calls => "CALLS/s"
 
     # Cells the column takes: its widest cell, or its heading when wider.
     pub fn width(self) -> i64
@@ -220,13 +266,14 @@ impl UsageColumn
             UsageColumn.Mem => 6        # the heading
             UsageColumn.Io => 9         # "9999/9999"
             UsageColumn.Net => 9
-            UsageColumn.Syscalls => 8   # the heading
+            UsageColumn.Calls => 8      # "999/100%"
 
-    # The column's cell for `usage`. I/O is read/write, NET received/sent.
+    # The column's cell for `usage`. I/O is read/write, NET received/sent,
+    # CALLS/s the rate and its forwarded share.
     pub fn cell(self, usage: @ProcUsage) -> String
         match self
             UsageColumn.Cpu => percent_cell(usage.cpu_milli)
             UsageColumn.Mem => gb_cell(usage.mem_bytes)
             UsageColumn.Io => pair_cell(usage.io_read_rate, usage.io_write_rate)
             UsageColumn.Net => pair_cell(usage.net_rx_rate, usage.net_tx_rate)
-            UsageColumn.Syscalls => count_cell(usage.syscalls)
+            UsageColumn.Calls => calls_cell(usage.syscall_rate, usage.forwarded_milli)
