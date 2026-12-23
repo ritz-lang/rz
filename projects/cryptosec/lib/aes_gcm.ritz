@@ -20,7 +20,7 @@ import ritzlib.span
 # GF(2^128) element represented as two 64-bit words
 # The polynomial is x^128 + x^7 + x^2 + x + 1
 # Reduction polynomial R = 0xe1 (bit-reflected)
-struct GF128
+pub struct GF128
     lo: u64   # Lower 64 bits
     hi: u64   # Upper 64 bits
 
@@ -105,17 +105,14 @@ fn bitrev64(x: u64) -> u64
 #
 # After bit-reversal, we use the standard polynomial x^128 + x^7 + x^2 + x + 1.
 pub fn gf128_mul_pclmul(x: *GF128, y: *GF128) -> GF128
-    # Bit-reverse the inputs
-    # Original: hi contains bytes 0-7, lo contains bytes 8-15
-    # After bit-reverse of each 64-bit word and swapping hi/lo:
-    # - reversed(lo) goes to element[0] (becomes the "low" part for PCLMULQDQ)
-    # - reversed(hi) goes to element[1] (becomes the "high" part for PCLMULQDQ)
+    # The first byte of a GHASH block is x^0. PCLMULQDQ numbers that power
+    # from bit 0 of the low lane, so the high half (bytes 0-7) goes there.
     var xv_arr: [2]i64
     var yv_arr: [2]i64
-    xv_arr[0] = bitrev64(x.lo) as i64
-    xv_arr[1] = bitrev64(x.hi) as i64
-    yv_arr[0] = bitrev64(y.lo) as i64
-    yv_arr[1] = bitrev64(y.hi) as i64
+    xv_arr[0] = bitrev64(x.hi) as i64
+    xv_arr[1] = bitrev64(x.lo) as i64
+    yv_arr[0] = bitrev64(y.hi) as i64
+    yv_arr[1] = bitrev64(y.lo) as i64
 
     var xv: v2i64 = simd_loadu(@xv_arr[0])
     var yv: v2i64 = simd_loadu(@yv_arr[0])
@@ -214,14 +211,11 @@ pub fn gf128_mul_soft(x: *GF128, y: *GF128) -> GF128
 
     z
 
-# Runtime dispatch for GF(2^128) multiplication
-# TODO: PCLMULQDQ acceleration needs bit-reflection/reduction fix
-# The software implementation is correct and used for now.
+# GF(2^128) multiplication: PCLMULQDQ when the CPU has it, else software.
 fn gf128_mul(x: *GF128, y: *GF128) -> GF128
-    # TODO: Enable PCLMULQDQ once bit-reversal and reduction are fixed
-    # if cpu_has_pclmulqdq() == 1
-    #     return gf128_mul_pclmul(x, y)
-    return gf128_mul_soft(x, y)
+    if cpu_has_pclmulqdq() == 1
+        return gf128_mul_pclmul(x, y)
+    gf128_mul_soft(x, y)
 
 # =============================================================================
 # GHASH computation
@@ -422,11 +416,11 @@ pub fn aes_gcm_check_lengths(aad_len: i64, text_len: i64) -> Result<i64, CryptoE
 # =============================================================================
 # GCM bodies (one per direction, for every key size)
 # =============================================================================
-# rk holds nr + 1 round keys (AES-128: nr = 10, AES-256: nr = 14); h is the
-# hash key. The public entry points below only pick (rk, nr) from their ctx.
+# round_keys is the whole key schedule, whose length gives the key size; h is
+# the hash key.
 
 # Encrypt pt into ct and write the 16-byte tag. Ok = ciphertext length.
-fn gcm_encrypt_rounds(rk: *u8, nr: i32, h: *GF128, nonce: *u8, nonce_len: i64, aad: *u8, aad_len: i64, pt: *u8, pt_len: i64, ct: *u8, tag: *u8) -> Result<i64, CryptoError>
+fn gcm_encrypt_rounds(round_keys: [u8], h: *GF128, nonce: *u8, nonce_len: i64, aad: *u8, aad_len: i64, pt: *u8, pt_len: i64, ct: *u8, tag: *u8) -> Result<i64, CryptoError>
     aes_gcm_check_lengths(aad_len, pt_len)?
 
     var j0: [16]u8
@@ -446,7 +440,7 @@ fn gcm_encrypt_rounds(rk: *u8, nr: i32, h: *GF128, nonce: *u8, nonce_len: i64, a
         inc32(@counter[0])
 
         # Encrypt counter block
-        aes_encrypt_rounds(rk, nr, @counter[0], @ectr[0])
+        aes_encrypt_block_auto(round_keys, @counter, @ectr)
 
         # XOR with plaintext
         var j: i64 = 0
@@ -461,7 +455,7 @@ fn gcm_encrypt_rounds(rk: *u8, nr: i32, h: *GF128, nonce: *u8, nonce_len: i64, a
     ghash(h, aad, aad_len, ct, pt_len, @s[0])
 
     # Encrypt J0 to get the tag mask
-    aes_encrypt_rounds(rk, nr, @j0[0], @ectr[0])
+    aes_encrypt_block_auto(round_keys, @j0, @ectr)
 
     # Tag = S XOR E_K(J0)
     i = 0
@@ -473,7 +467,7 @@ fn gcm_encrypt_rounds(rk: *u8, nr: i32, h: *GF128, nonce: *u8, nonce_len: i64, a
 
 # Verify the tag, then decrypt ct into pt. Ok = plaintext length.
 # This frame holds the valid tag and its two halves, so it wipes them.
-fn gcm_decrypt_rounds(rk: *u8, nr: i32, h: *GF128, nonce: *u8, nonce_len: i64, aad: *u8, aad_len: i64, ct: *u8, ct_len: i64, tag: *u8, pt: *u8) -> Result<i64, CryptoError>
+fn gcm_decrypt_rounds(round_keys: [u8], h: *GF128, nonce: *u8, nonce_len: i64, aad: *u8, aad_len: i64, ct: *u8, ct_len: i64, tag: *u8, pt: *u8) -> Result<i64, CryptoError>
     aes_gcm_check_lengths(aad_len, ct_len)?
 
     var j0: [16]u8
@@ -486,7 +480,7 @@ fn gcm_decrypt_rounds(rk: *u8, nr: i32, h: *GF128, nonce: *u8, nonce_len: i64, a
     ghash(h, aad, aad_len, ct, ct_len, @s[0])
 
     make_j0(nonce, nonce_len, h, @j0[0])
-    aes_encrypt_rounds(rk, nr, @j0[0], @ectr[0])
+    aes_encrypt_block_auto(round_keys, @j0, @ectr)
 
     var i: i64 = 0
     while i < 16
@@ -514,7 +508,7 @@ fn gcm_decrypt_rounds(rk: *u8, nr: i32, h: *GF128, nonce: *u8, nonce_len: i64, a
     i = 0
     while i < ct_len
         inc32(@counter[0])
-        aes_encrypt_rounds(rk, nr, @counter[0], @ectr[0])
+        aes_encrypt_block_auto(round_keys, @counter, @ectr)
 
         var j: i64 = 0
         while j < 16 && (i + j) < ct_len
@@ -536,7 +530,7 @@ fn aes128_gcm_init(ctx: *AesGcm128, key: *u8) -> void
     # Compute hash key H = AES_K(0^128)
     var zero_block: [16]u8 = [0; 16]
     var h_bytes: [16]u8
-    aes128_encrypt_block(@ctx.aes_ctx, @zero_block[0], @h_bytes[0])
+    aes_encrypt_block_auto(@ctx.aes_ctx.round_keys, @zero_block, @h_bytes)
     ctx.h = gf128_from_bytes(@h_bytes[0])
 
 # Encrypt pt into ct and write the 16-byte tag. Ok = ciphertext length.
@@ -544,14 +538,14 @@ fn aes128_gcm_init(ctx: *AesGcm128, key: *u8) -> void
 # pt_len > AES_GCM_MAX_PT_LEN or aad_len > AES_GCM_MAX_AAD_LEN. Either way
 # nothing is read or written.
 fn aes128_gcm_encrypt(ctx: *AesGcm128, nonce: *u8, nonce_len: i64, aad: *u8, aad_len: i64, pt: *u8, pt_len: i64, ct: *u8, tag: *u8) -> Result<i64, CryptoError>
-    gcm_encrypt_rounds(@ctx.aes_ctx.round_keys[0], 10, @ctx.h, nonce, nonce_len, aad, aad_len, pt, pt_len, ct, tag)
+    gcm_encrypt_rounds(@ctx.aes_ctx.round_keys, @ctx.h, nonce, nonce_len, aad, aad_len, pt, pt_len, ct, tag)
 
 # Verify the tag, then decrypt ct into pt. Ok = plaintext length.
 # Err(InvalidLength) if ct_len or aad_len is negative, Err(MessageTooLong) if
 # either is past its SP 800-38D limit (either way nothing is read or written);
 # Err(AuthenticationFailed) if the tag does not verify (pt is left untouched).
 fn aes128_gcm_decrypt(ctx: *AesGcm128, nonce: *u8, nonce_len: i64, aad: *u8, aad_len: i64, ct: *u8, ct_len: i64, tag: *u8, pt: *u8) -> Result<i64, CryptoError>
-    gcm_decrypt_rounds(@ctx.aes_ctx.round_keys[0], 10, @ctx.h, nonce, nonce_len, aad, aad_len, ct, ct_len, tag, pt)
+    gcm_decrypt_rounds(@ctx.aes_ctx.round_keys, @ctx.h, nonce, nonce_len, aad, aad_len, ct, ct_len, tag, pt)
 
 # =============================================================================
 # AES-256-GCM API
@@ -562,16 +556,16 @@ fn aes256_gcm_init(ctx: *AesGcm256, key: *u8) -> void
 
     var zero_block: [16]u8 = [0; 16]
     var h_bytes: [16]u8
-    aes256_encrypt_block(@ctx.aes_ctx, @zero_block[0], @h_bytes[0])
+    aes_encrypt_block_auto(@ctx.aes_ctx.round_keys, @zero_block, @h_bytes)
     ctx.h = gf128_from_bytes(@h_bytes[0])
 
 # As aes128_gcm_encrypt, with a 256-bit key.
 fn aes256_gcm_encrypt(ctx: *AesGcm256, nonce: *u8, nonce_len: i64, aad: *u8, aad_len: i64, pt: *u8, pt_len: i64, ct: *u8, tag: *u8) -> Result<i64, CryptoError>
-    gcm_encrypt_rounds(@ctx.aes_ctx.round_keys[0], 14, @ctx.h, nonce, nonce_len, aad, aad_len, pt, pt_len, ct, tag)
+    gcm_encrypt_rounds(@ctx.aes_ctx.round_keys, @ctx.h, nonce, nonce_len, aad, aad_len, pt, pt_len, ct, tag)
 
 # As aes128_gcm_decrypt, with a 256-bit key.
 fn aes256_gcm_decrypt(ctx: *AesGcm256, nonce: *u8, nonce_len: i64, aad: *u8, aad_len: i64, ct: *u8, ct_len: i64, tag: *u8, pt: *u8) -> Result<i64, CryptoError>
-    gcm_decrypt_rounds(@ctx.aes_ctx.round_keys[0], 14, @ctx.h, nonce, nonce_len, aad, aad_len, ct, ct_len, tag, pt)
+    gcm_decrypt_rounds(@ctx.aes_ctx.round_keys, @ctx.h, nonce, nonce_len, aad, aad_len, ct, ct_len, tag, pt)
 
 # =============================================================================
 # Idiomatic API: slices in, a Result and a returned tag out

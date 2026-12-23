@@ -8,7 +8,7 @@ Cryptographic primitives and security library for Ritz - pure Ritz implementatio
 
 Cryptosec provides the cryptographic foundation for the Ritz ecosystem. It implements hashing, symmetric encryption, asymmetric cryptography, and the full TLS 1.3 handshake in pure Ritz with no C dependencies. The primary integration target is the Valet HTTP server, which uses cryptosec for HTTPS support.
 
-All implementations aim for constant-time execution to resist timing side-channel attacks. The library uses the `getrandom` syscall for cryptographically secure random number generation. SIMD acceleration via AES-NI drives AES-256-XTS; AVX2 is planned for other hot paths.
+All implementations aim for constant-time execution to resist timing side-channel attacks. The library uses the `getrandom` syscall for cryptographically secure random number generation. AES-NI drives AES-256-XTS and, with PCLMULQDQ, AES-GCM on CPUs that have them (the software fallback for GCM is table-based and not constant-time); AVX2 is planned for other hot paths.
 
 Cryptosec is also used by Goliath (content-addressable filesystem) for content hashing.
 
@@ -47,8 +47,9 @@ Cryptosec is also used by Goliath (content-addressable filesystem) for content h
   `header-backup` and `header-restore` save the header to an owner-only
   file and write it back (`fde_backup`). `fde_format <command> --help`
   lists each command's flags
-- A cipher bench (`bench/fde_cipher.ritz`, `./rz bench cryptosec`) timing
-  both payload ciphers on 512-byte sectors
+- Benches (`./rz bench cryptosec`): `bench/fde_cipher.ritz` times both
+  payload ciphers on 512-byte sectors, `bench/primitives.ritz` the AEADs and
+  hashes on a 16 KiB TLS record
 - Certificate validation
 - Constant-time implementations (side-channel resistant)
 - No C dependencies - pure Ritz
