@@ -24,6 +24,7 @@ import goliath.pool_mount {
     pool_mount_sealed, pool_rollback, pool_rollback_sealed
 }
 import goliath.pool_space { PoolSpace }
+import goliath.dataset_key { DatasetKey, DatasetKeyError }
 import goliath.pool_key { MachineKey, MACHINE_KEY_LEN }
 import goliath.txg { Groups, Space, RootSink, RecordStore }
 import goliath.tree { NodeStore }
@@ -39,8 +40,9 @@ import goliath.pool_pack { PackError, pack_sources }
 import goliath.volume { SnapshotInfo, Volume, VolumeError, VolumeEntry, DamagedPath }
 import goliath.inode { InodeKind }
 import goliath.uberblock_ring { RingState }
-import goliath.salvage { SalvageError, Salvaged, salvage_states, salvage_export }
-import goliath.block_scan { ScanMode }
+import goliath.salvage {
+    SalvageError, SalvageRequest, Salvaged, salvage_states, salvage_export
+}
 import goliath.locate { Located, volume_locate }
 import goliath.scrub { ScrubError, ScrubTotals, scrub_pass }
 import goliath.pool_text { space_error_text }
@@ -58,7 +60,7 @@ pub enum ImageError
     Pack(PackError)             # the pack stopped
     Damaged(u64)                # the file asked for is lost from this byte on its devices
     NotReadOnly                 # the pool mounts read-write: there is nothing to roll back
-    KeyFile(i64)                # the key file's length, read up to MACHINE_KEY_LEN + 1
+    KeyFile(i64)                # the key file's length, read up to a byte past a key's
     Random(Errno)               # the host gave no randomness for a salt
     Salvage(SalvageError)       # a salvage stopped
     Scrub(ScrubError)           # the scrub stopped, or its repairs did not commit
@@ -123,26 +125,37 @@ fn open_all(paths: [StrView]) -> Result<Vec<ImageDevice>, ImageError>
             Err(why) => return Err(ImageError.File(why))
     Ok(devs)
 
-# The machine key in the file at `path`: exactly MACHINE_KEY_LEN bytes.
-pub fn machine_key_load(path: StrView) -> Result<MachineKey, ImageError>
+# Read the key file at `path` into `buf`, a byte longer than the key it must
+# hold, which the caller wipes. KeyFile when the file is not that length.
+fn key_file_read(path: StrView, buf: [u8]) -> Result<[u8], ImageError>
     var fd: Fd = match fd_open(path, O_RDONLY + O_CLOEXEC, 0)
         Ok(f) => f
         Err(why) => return Err(ImageError.File(why))
     defer fd.close()
+    match fd.read_full(buf)
+        Ok(n) => if n == buf.len - 1 then Ok(buf[0..n]) else Err(ImageError.KeyFile(n))
+        Err(why) => Err(ImageError.File(why))
+
+# The machine key in the file at `path`: exactly MACHINE_KEY_LEN bytes.
+pub fn machine_key_load(path: StrView) -> Result<MachineKey, ImageError>
     var buf: [33]u8 = [0; 33]
     let bytes: [u8] = @buf
-    let read: Result<i64, Errno> = fd.read_full(bytes)
-    let key: Option<MachineKey> = match read
-        Ok(n) =>
-            if n == MACHINE_KEY_LEN then MachineKey.from_bytes(bytes[0..MACHINE_KEY_LEN]) else None
-        Err(_) => None
-    bytes.secure_zero()
-    match key
-        Some(k) => Ok(k)
-        None =>
-            match read
-                Ok(n) => Err(ImageError.KeyFile(n))
-                Err(why) => Err(ImageError.File(why))
+    defer bytes.secure_zero()
+    let found: [u8] = key_file_read(path, bytes)?
+    match MachineKey.from_bytes(found)
+        Some(key) => Ok(key)
+        None => Err(ImageError.KeyFile(found.len))
+
+# The key of a home in the file at `path`: exactly DATASET_KEY_LEN bytes.
+pub fn dataset_key_load(path: StrView) -> Result<DatasetKey, ImageError>
+    var buf: [33]u8 = [0; 33]
+    let bytes: [u8] = @buf
+    defer bytes.secure_zero()
+    match DatasetKey.from_bytes(key_file_read(path, bytes)?)
+        Ok(key) => Ok(key)
+        Err(why) =>
+            match why
+                DatasetKeyError.Length(n) => Err(ImageError.KeyFile(n))
 
 # A salt for a new key table entry, from the host's random source.
 fn fresh_salt() -> Result<[16]u8, ImageError>
@@ -469,17 +482,13 @@ pub fn image_salvage_list(paths: [StrView]) -> Result<Vec<RingState>, ImageError
         Ok(states) => Ok(states)
         Err(why) => Err(ImageError.Salvage(why))
 
-# The state of group `txg` of the pool at `paths` copied out to the new
-# directory `out` (salvage_export), finding moved blocks under `mode`. The
-# images are opened read-only, so nothing can change them.
+# The state `ask` names of the pool at `paths` copied out (salvage_export).
+# The images are opened read-only, so nothing can change them.
 pub fn image_salvage_export(
     paths: [StrView],
-    txg: u64,
-    key: Option<@MachineKey>,
-    mode: ScanMode,
-    out: StrView,
+    ask: @SalvageRequest,
 ) -> Result<Salvaged, ImageError>
     let devs: Vec<ImageDevice> = open_all(paths)?
-    match salvage_export<ImageDevice>(devs, txg, key, mode, out)
+    match salvage_export<ImageDevice>(devs, ask)
         Ok(done) => Ok(done)
         Err(why) => Err(ImageError.Salvage(why))

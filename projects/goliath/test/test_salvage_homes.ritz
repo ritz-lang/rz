@@ -1,0 +1,537 @@
+# Salvage of the datasets beside the system one: a home is exported under
+# its key, and one that is not is named (docs/GOLIATH2_PROPOSAL.md 6.12).
+
+import ritzlib.fs {
+    is_dir, is_symlink, lstat, mkdir, path_join, remove_dir_all, unlink,
+    write_file_bytes
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprintln }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { Captured, exec_capture, sandbox_path }
+import goliath.block_scan { ScanMode }
+import goliath.chunk_map { ChunkMap, device_index }
+import goliath.format { BLOCK_SIZE, NODE_SIZE }
+import goliath.file_records { extent_of }
+import goliath.inode { inode_key_encode }
+import goliath.pool_image { image_salvage_export }
+import goliath.ref { Laddr }
+import goliath.salvage { HomeKey, SalvageRequest, Salvaged, salvage_export }
+import goliath.tree { Tree }
+import goliath.volume { LogRemains, MODE_DIR }
+import goliath.zil_block { LOG_HEADER_SIZE }
+import test.support.homes {
+    KEY_A, KEY_B, T1, Vol, commit_now, held, key_of, logged, made, ok, put, two_homes
+}
+import test.support.salvaged { digests, exported_as, far_block, imaged, move_run, remove_images }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { damage_copy, formatted_set, opened }
+
+const GOLIATH2: StrView = "build/debug/goliath2"
+
+# A pool's devices and the newest group they hold.
+struct Pooled
+    devs: Vec<SimLabels>
+    txg: u64
+
+[[test_helper]]
+fn pooled(v: Vol) -> Pooled
+    var held_open: Vol = v
+    let txg: u64 = match held_open.groups().last_committed()
+        Some(c) => c.txg
+        None =>
+            assert false, "the pool has a committed group"
+            0
+    Pooled { devs: held_open.into_groups().close().close(), txg: txg }
+
+fn key_for(name: StrView, seed: u8) -> Vec<HomeKey>
+    var out: Vec<HomeKey> = vec_new<HomeKey>()
+    out.push(HomeKey { name: name, key: key_of(seed) })
+    out
+
+fn asked(txg: u64, homes: @Vec<HomeKey>, mode: ScanMode, out: StrView) -> SalvageRequest
+    let given: [HomeKey] = span_from_vec<HomeKey>(homes)
+    SalvageRequest { txg: txg, key: None, homes: given, mode: mode, out: out }
+
+# The export of `p` to a new directory `out`, which must run.
+[[test_helper]]
+fn exported(p: Pooled, homes: @Vec<HomeKey>, mode: ScanMode, out: StrView) -> Salvaged
+    let ask: SalvageRequest = asked(p.txg, homes, mode, out)
+    match salvage_export<SimLabels>(p.devs, @ask)
+        Ok(done) => done
+        Err(why) =>
+            eprintln("salvage: {why.message().as_view()}")
+            remove_dir_all(out)
+            assert false, "the export runs"
+            unreachable("the assert stops the test")
+
+# `paths` are those of `want`, in any order.
+[[test_helper]]
+fn named(paths: @Vec<String>, want: [StrView])
+    assert paths.len() == want.len, "as many paths as expected"
+    for path in want
+        var found: bool = false
+        for i in 0..paths.len()
+            if paths[i].as_view().eq(path)
+                found = true
+        if not found
+            eprintln("not named: {path}")
+        assert found, "the path expected"
+
+# Export the images of a two-home pool under `homes`; the images must hold
+# the same bytes after. The refusal's message when it is refused.
+[[test_helper]]
+fn image_export(homes: @Vec<HomeKey>, out: StrView) -> Result<Salvaged, String>
+    var p: Pooled = pooled(two_homes(2))
+    let paths: Vec<String> = imaged(@&p.devs, "g2_salvage_homes")
+    var set: [2]StrView = [paths[0].as_view(), paths[1].as_view()]
+    let before: Vec<u8> = digests(@paths)
+    let ask: SalvageRequest = asked(p.txg, homes, ScanMode.Off, out)
+    let done = image_salvage_export(@set, @ask)
+    let after: Vec<u8> = digests(@paths)
+    remove_images(@paths)
+    for i in 0..before.len()
+        if before[i] != after[i]
+            assert false, "the images are unchanged"
+    match done
+        Ok(s) => Ok(s)
+        Err(why) => Err(why.message())
+
+[[test]]
+fn test_salvage_without_a_key_names_every_home_it_leaves_out() -> i32
+    let out: String = sandbox_path("g2_homes_none", ".d")
+    let keys: Vec<HomeKey> = vec_new<HomeKey>()
+    let done = image_export(@keys, out.as_view())
+    let home: bool = lstat(path_join(out.as_view(), "home").as_view()).is_ok()
+    match done
+        Ok(s) =>
+            exported_as(path_join(out.as_view(), "s").as_view(), 5000, 1)
+            remove_dir_all(out.as_view())
+            assert s.files == 1, "the system dataset's file"
+            named(@s.locked, ["/home/a", "/home/b"])
+            assert s.damaged.len() == 0, "a locked home is not damage"
+            assert s.is_partial(), "something was left out"
+            assert not home, "nothing is made for a locked home"
+        Err(_) =>
+            assert false, "the export runs"
+    0
+
+[[test]]
+fn test_salvage_with_one_homes_key_exports_it_and_names_the_other() -> i32
+    let out: String = sandbox_path("g2_homes_a", ".d")
+    let keys: Vec<HomeKey> = key_for("a", KEY_A)
+    let done = image_export(@keys, out.as_view())
+    match done
+        Ok(s) =>
+            exported_as(path_join(out.as_view(), "s").as_view(), 5000, 1)
+            exported_as(path_join(out.as_view(), "home/a/f").as_view(), 9000, 2)
+            let other: bool = lstat(path_join(out.as_view(), "home/b").as_view()).is_ok()
+            remove_dir_all(out.as_view())
+            assert s.files == 2, "both files"
+            named(@s.locked, ["/home/b"])
+            assert s.damaged.len() == 0, "nothing damaged"
+            assert s.logs.len() == 0, "a committed pool's logs hold nothing more"
+            assert not other, "nothing is made for the locked home"
+        Err(_) =>
+            assert false, "the export runs"
+    0
+
+[[test]]
+fn test_salvage_with_every_key_leaves_nothing_out() -> i32
+    var keys: Vec<HomeKey> = key_for("a", KEY_A)
+    keys.push(HomeKey { name: "b", key: key_of(KEY_B) })
+    let out: String = sandbox_path("g2_homes_both", ".d")
+    let s: Salvaged = exported(pooled(two_homes(1)), @keys, ScanMode.Off, out.as_view())
+    exported_as(path_join(out.as_view(), "home/a/f").as_view(), 9000, 2)
+    exported_as(path_join(out.as_view(), "home/b/f").as_view(), 9000, 3)
+    remove_dir_all(out.as_view())
+    assert not s.is_partial(), "everything is in the export"
+    0
+
+# A snapshot is no home of its own and hides no change made after it.
+[[test]]
+fn test_salvage_exports_a_home_with_a_snapshot_as_its_last_commit_left_it() -> i32
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    ok(v.take_snapshot("before"))
+    put(@&v, "/f", 9000, 4)
+    commit_now(@&v)
+    let keys: Vec<HomeKey> = key_for("a", KEY_A)
+    let out: String = sandbox_path("g2_homes_snapshot", ".d")
+    let s: Salvaged = exported(pooled(v), @keys, ScanMode.Off, out.as_view())
+    exported_as(path_join(out.as_view(), "home/a/f").as_view(), 9000, 4)
+    remove_dir_all(out.as_view())
+    assert s.files == 2, "the system's file and the home's"
+    named(@s.locked, ["/home/b"])
+    assert s.damaged.len() == 0, "nothing damaged"
+    0
+
+[[test]]
+fn test_salvage_refuses_a_wrong_key_by_name_before_it_writes() -> i32
+    let out: String = sandbox_path("g2_homes_wrong", ".d")
+    let keys: Vec<HomeKey> = key_for("a", KEY_B)
+    let done = image_export(@keys, out.as_view())
+    let made_out: bool = lstat(out.as_view()).is_ok()
+    remove_dir_all(out.as_view())
+    match done
+        Ok(_) =>
+            assert false, "b's key does not open a"
+        Err(why) =>
+            assert why.as_view().eq("home a: the key is not the dataset's"), "home a named"
+    assert not made_out, "refused before the export directory is made"
+    0
+
+[[test]]
+fn test_salvage_refuses_a_key_for_a_home_the_state_lacks() -> i32
+    let out: String = sandbox_path("g2_homes_lacks", ".d")
+    let keys: Vec<HomeKey> = key_for("ann", KEY_A)
+    let done = image_export(@keys, out.as_view())
+    remove_dir_all(out.as_view())
+    match done
+        Ok(_) =>
+            assert false, "there is no home ann"
+        Err(why) =>
+            assert why.as_view().eq("home ann: the state has no such home"), "home ann named"
+    0
+
+# Move every copy of the `blocks` blocks at `at` far away.
+[[test_helper]]
+fn moved_away(p: @&Pooled, map: @ChunkMap, at: Laddr, blocks: i64)
+    for c in 0..map.copies(at)
+        match map.place(c, at)
+            Some(stripe) =>
+                let d: i64 = device_index(stripe.device).unwrap_or(p.devs.len())
+                assert d < p.devs.len(), "the copy is on a device of the set"
+                let far: i64 = far_block(@p.devs[d]) + c * blocks
+                move_run(@&p.devs[d], stripe.block as i64, far, blocks)
+            None =>
+                assert false, "the block has that copy"
+
+[[test_helper]]
+fn ino_of(v: @&Vol, path: StrView) -> u64
+    match v.stat(path)
+        Ok(st) => st.ino
+        Err(_) =>
+            assert false, "the file is there"
+            0
+
+# A two-home pool on one device, every copy of the record of a's /f moved.
+[[test_helper]]
+fn record_moved() -> Pooled
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    let map: ChunkMap = v.groups().device().chunk_map()
+    let ino: u64 = ino_of(@&v, "/f")
+    let at: Laddr = match extent_of(v.groups(), ino, 0)
+        Ok(found) =>
+            match found
+                Some(edge) => edge.hint.at
+                None =>
+                    assert false, "/f has a record"
+                    Laddr { block: 0 }
+        Err(_) =>
+            assert false, "the tree reads"
+            Laddr { block: 0 }
+    var p: Pooled = pooled(v)
+    moved_away(@&p, @map, at, (9000 + BLOCK_SIZE - 1) / BLOCK_SIZE)
+    p
+
+[[test]]
+fn test_salvage_names_a_moved_record_of_a_home_by_its_path() -> i32
+    let out: String = sandbox_path("g2_homes_moved", ".d")
+    let keys: Vec<HomeKey> = key_for("a", KEY_A)
+    let s: Salvaged = exported(record_moved(), @keys, ScanMode.Off, out.as_view())
+    remove_dir_all(out.as_view())
+    named(@s.damaged, ["/home/a/f"])
+    0
+
+[[test]]
+fn test_salvage_with_the_scan_finds_a_moved_record_of_a_home() -> i32
+    let out: String = sandbox_path("g2_homes_scan", ".d")
+    let keys: Vec<HomeKey> = key_for("a", KEY_A)
+    let s: Salvaged = exported(record_moved(), @keys, ScanMode.ByHash, out.as_view())
+    exported_as(path_join(out.as_view(), "home/a/f").as_view(), 9000, 2)
+    remove_dir_all(out.as_view())
+    assert s.damaged.len() == 0, "nothing damaged"
+    assert s.relocated == 1, "one block found by hash"
+    0
+
+# A two-home pool on one device, every copy of the root of a's tree moved.
+[[test_helper]]
+fn home_root_moved() -> Pooled
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    let map: ChunkMap = v.groups().device().chunk_map()
+    let root: Laddr = match v.g.sets[v.g.at].root
+        Some(edge) => edge.hint.at
+        None =>
+            assert false, "a is committed"
+            Laddr { block: 0 }
+    var p: Pooled = pooled(v)
+    moved_away(@&p, @map, root, NODE_SIZE / BLOCK_SIZE)
+    p
+
+[[test]]
+fn test_a_home_whose_root_does_not_read_costs_the_others_nothing() -> i32
+    var keys: Vec<HomeKey> = key_for("a", KEY_A)
+    keys.push(HomeKey { name: "b", key: key_of(KEY_B) })
+    let out: String = sandbox_path("g2_homes_root", ".d")
+    let s: Salvaged = exported(home_root_moved(), @keys, ScanMode.Off, out.as_view())
+    exported_as(path_join(out.as_view(), "home/b/f").as_view(), 9000, 3)
+    remove_dir_all(out.as_view())
+    named(@s.damaged, ["/home/a"])
+    0
+
+[[test]]
+fn test_salvage_with_the_scan_opens_a_home_whose_root_moved() -> i32
+    let out: String = sandbox_path("g2_homes_rootscan", ".d")
+    let keys: Vec<HomeKey> = key_for("a", KEY_A)
+    let s: Salvaged = exported(home_root_moved(), @keys, ScanMode.ByHash, out.as_view())
+    exported_as(path_join(out.as_view(), "home/a/f").as_view(), 9000, 2)
+    remove_dir_all(out.as_view())
+    assert s.damaged.len() == 0, "nothing damaged"
+    0
+
+const CROWD: i64 = 200
+
+fn crowd_path(dir: StrView, i: i64) -> String
+    var path: String = string_from(dir)
+    path.push_str("/n")
+    path.push_i64(i)
+    path
+
+# Where the leaf holding the inode `ino` of the selected dataset is.
+[[test_helper]]
+fn leaf_of(v: @Vol, ino: u64) -> Laddr
+    var key: [17]u8 = [0; 17]
+    assert inode_key_encode(ino, @key).is_ok(), "an inode's key"
+    let wanted: [u8] = @key
+    let tree: @Tree = v.g.tree()
+    for n in 0..tree.nodes.len()
+        for i in 0..tree.nodes[n].leaves.len()
+            if span_from_vec<u8>(@tree.nodes[n].leaves[i].key).eq(@wanted)
+                return tree.nodes[n].at
+    assert false, "a loaded leaf holds the inode"
+    Laddr { block: 0 }
+
+# Home "b" holding /f, and home "a" with CROWD small files in /d1 and in
+# /d2, every copy of the tree node holding the inode at `path` of a rotted.
+[[test_helper]]
+fn leaf_rotted(path: StrView) -> Pooled
+    var v: Vol = logged(opened(formatted_set(1)))
+    made(@&v, "b", KEY_B)
+    put(@&v, "/f", 9000, 3)
+    made(@&v, "a", KEY_A)
+    for dir in ["/d1", "/d2"]
+        ok(v.make_dir(dir, MODE_DIR, T1))
+        for i in 0..CROWD
+            put(@&v, crowd_path(dir, i).as_view(), 300, i)
+    commit_now(@&v)
+    let ino: u64 = ino_of(@&v, path)
+    let leaf: Laddr = leaf_of(@v, ino)
+    let map: ChunkMap = v.groups().device().chunk_map()
+    for c in 0..map.copies(leaf)
+        damage_copy(v.groups().device().all(), @map, c, leaf, 40)
+    pooled(v)
+
+[[test]]
+fn test_a_damaged_node_of_a_home_costs_only_what_is_under_it() -> i32
+    let out: String = sandbox_path("g2_homes_leaf", ".d")
+    let keys: Vec<HomeKey> = key_for("a", KEY_A)
+    let middle: String = crowd_path("/d1", CROWD / 2)
+    let s: Salvaged = exported(leaf_rotted(middle.as_view()), @keys, ScanMode.Off, out.as_view())
+    for i in 0..CROWD
+        let dir: String = path_join(out.as_view(), "home/a/d2")
+        exported_as(crowd_path(dir.as_view(), i).as_view(), 300, i)
+    remove_dir_all(out.as_view())
+    named(@s.damaged, ["/home/a/d1"])
+    0
+
+# The node of a's root directory is where the load of its key looks first.
+[[test]]
+fn test_a_home_that_does_not_open_leaves_the_one_after_it_readable() -> i32
+    var keys: Vec<HomeKey> = key_for("a", KEY_A)
+    keys.push(HomeKey { name: "b", key: key_of(KEY_B) })
+    let out: String = sandbox_path("g2_homes_first", ".d")
+    let s: Salvaged = exported(leaf_rotted("/"), @keys, ScanMode.Off, out.as_view())
+    exported_as(path_join(out.as_view(), "home/b/f").as_view(), 9000, 3)
+    remove_dir_all(out.as_view())
+    named(@s.damaged, ["/home/a"])
+    0
+
+# A two-home pool whose system dataset holds what `shape` says at /home.
+enum AtHome
+    MountPoint                  # /home/a, an empty directory
+    PlainHome                   # /home/a holding /home/a/old
+    Link                        # /home a symbolic link
+
+[[test_helper]]
+fn with_plain(shape: AtHome, target: StrView) -> Pooled
+    var v: Vol = two_homes(1)
+    match shape
+        MountPoint =>
+            ok(v.make_dir("/home", MODE_DIR, T1))
+            ok(v.make_dir("/home/a", MODE_DIR, T1))
+        PlainHome =>
+            ok(v.make_dir("/home", MODE_DIR, T1))
+            ok(v.make_dir("/home/a", MODE_DIR, T1))
+            put(@&v, "/home/a/old", 700, 8)
+        Link => ok(v.make_symlink("/home", target, T1))
+    commit_now(@&v)
+    pooled(v)
+
+[[test]]
+fn test_a_home_is_exported_into_its_empty_mount_point() -> i32
+    let out: String = sandbox_path("g2_homes_mount", ".d")
+    let p: Pooled = with_plain(AtHome.MountPoint, "")
+    let keys: Vec<HomeKey> = key_for("a", KEY_A)
+    let s: Salvaged = exported(p, @keys, ScanMode.Off, out.as_view())
+    exported_as(path_join(out.as_view(), "home/a/f").as_view(), 9000, 2)
+    remove_dir_all(out.as_view())
+    assert s.damaged.len() == 0, "nothing damaged"
+    0
+
+[[test]]
+fn test_a_home_is_not_written_through_a_plain_directory_with_files() -> i32
+    let out: String = sandbox_path("g2_homes_plain", ".d")
+    let p: Pooled = with_plain(AtHome.PlainHome, "")
+    let keys: Vec<HomeKey> = key_for("a", KEY_A)
+    let s: Salvaged = exported(p, @keys, ScanMode.Off, out.as_view())
+    exported_as(path_join(out.as_view(), "home/a/old").as_view(), 700, 8)
+    let mixed: bool = lstat(path_join(out.as_view(), "home/a/f").as_view()).is_ok()
+    remove_dir_all(out.as_view())
+    assert not mixed, "the home's file is not among the plain ones"
+    named(@s.damaged, ["/home/a"])
+    0
+
+[[test]]
+fn test_a_home_is_not_written_through_a_link_the_pool_holds() -> i32
+    let aside: String = sandbox_path("g2_homes_aside", ".d")
+    assert mkdir(aside.as_view(), 493).is_ok(), "the directory the link names"
+    let out: String = sandbox_path("g2_homes_link", ".d")
+    let p: Pooled = with_plain(AtHome.Link, aside.as_view())
+    let keys: Vec<HomeKey> = key_for("a", KEY_A)
+    let s: Salvaged = exported(p, @keys, ScanMode.Off, out.as_view())
+    let link: bool = is_symlink(path_join(out.as_view(), "home").as_view())
+    let through: bool = is_dir(path_join(aside.as_view(), "a").as_view())
+    remove_dir_all(out.as_view())
+    remove_dir_all(aside.as_view())
+    assert link, "the pool's link is exported as one"
+    assert not through, "nothing is written where it points"
+    named(@s.damaged, ["/home/a"])
+    0
+
+# "a" with /one and /two synced past its last commit; with `rot`, the log
+# block of /one damaged on every copy.
+[[test_helper]]
+fn synced_past(rot: bool) -> Pooled
+    var v: Vol = two_homes(1)
+    held(@&v, "a")
+    let first: Laddr = v.sets[v.at].log.at.at
+    for name in ["/one", "/two"]
+        put(@&v, name, 100, 5)
+        ok(v.sync())
+    let map: ChunkMap = v.groups().device().chunk_map()
+    if rot
+        for c in 0..map.copies(first)
+            damage_copy(v.groups().device().all(), @map, c, first, LOG_HEADER_SIZE + 20)
+    pooled(v)
+
+[[test_helper]]
+fn log_noted(s: @Salvaged, damaged: bool)
+    assert s.logs.len() == 1, "one dataset's log is named"
+    assert s.logs[0].path.as_view().eq("/home/a"), "home a's"
+    match s.logs[0].tail
+        LogRemains.Damaged =>
+            assert damaged, "a whole log is not called damaged"
+        LogRemains.Changes =>
+            assert not damaged, "a damaged log is called so"
+        LogRemains.Nothing =>
+            assert false, "only a log that holds something is noted"
+    assert s.is_partial(), "synced changes were left out"
+
+[[test]]
+fn test_a_home_with_a_damaged_log_is_exported_at_its_last_commit_and_that_is_said() -> i32
+    let out: String = sandbox_path("g2_homes_log", ".d")
+    let keys: Vec<HomeKey> = key_for("a", KEY_A)
+    let s: Salvaged = exported(synced_past(true), @keys, ScanMode.Off, out.as_view())
+    exported_as(path_join(out.as_view(), "home/a/f").as_view(), 9000, 2)
+    remove_dir_all(out.as_view())
+    log_noted(@s, true)
+    0
+
+[[test]]
+fn test_changes_a_homes_log_holds_past_its_last_commit_are_said_to_be_left_out() -> i32
+    let out: String = sandbox_path("g2_homes_synced", ".d")
+    let keys: Vec<HomeKey> = key_for("a", KEY_A)
+    let s: Salvaged = exported(synced_past(false), @keys, ScanMode.Off, out.as_view())
+    exported_as(path_join(out.as_view(), "home/a/f").as_view(), 9000, 2)
+    remove_dir_all(out.as_view())
+    log_noted(@s, false)
+    0
+
+# `goliath2 salvage export` of the image at `image`, with `homes` its
+# --home arguments.
+[[test_helper]]
+fn run_export(image: StrView, txg: u64, out: StrView, homes: [StrView]) -> Captured
+    var group: String = string_from("")
+    group.push_i64(txg as i64)
+    var args: Vec<StrView> = vec_new<StrView>()
+    for arg in ["salvage", "export", image, "--txg", group.as_view(), out]
+        args.push(arg)
+    for home in homes
+        args.push("--home")
+        args.push(home)
+    let argv: [StrView] = span_from_vec<StrView>(@args)
+    match exec_capture(GOLIATH2, argv, span_empty<StrView>(), "".as_bytes())
+        Ok(ran) => ran
+        Err(_) =>
+            assert false, "goliath2 runs"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+fn key_file(name: StrView, seed: u8) -> String
+    let path: String = sandbox_path(name, ".key")
+    assert write_file_bytes(path.as_view(), key_of(seed).secret()).is_ok(), "the key file"
+    path
+
+# The --home argument that gives `name` the key at `path`.
+fn home_arg(name: StrView, path: @String) -> String
+    var out: String = string_new()
+    format_into(@&out, "{name}={path.as_view()}")
+    out
+
+[[test]]
+fn test_goliath2_salvage_exits_1_while_a_home_is_locked_and_0_once_none_is() -> i32
+    var p: Pooled = pooled(two_homes(1))
+    let paths: Vec<String> = imaged(@&p.devs, "g2_homes_cli")
+    let image: StrView = paths[0].as_view()
+    let a: String = key_file("g2_homes_cli_a", KEY_A)
+    let b: String = key_file("g2_homes_cli_b", KEY_B)
+    let give_a: String = home_arg("a", @a)
+    let give_b: String = home_arg("b", @b)
+    let swapped: String = home_arg("a", @b)
+    let out: String = sandbox_path("g2_homes_cli", ".d")
+    let none: Captured = run_export(image, p.txg, out.as_view(), span_empty<StrView>())
+    remove_dir_all(out.as_view())
+    let given: []StrView = [give_a.as_view(), give_b.as_view()]
+    let both: Captured = run_export(image, p.txg, out.as_view(), @given)
+    remove_dir_all(out.as_view())
+    let mixed_up: []StrView = [swapped.as_view()]
+    let wrong: Captured = run_export(image, p.txg, out.as_view(), @mixed_up)
+    remove_dir_all(out.as_view())
+    remove_images(@paths)
+    for key in [a.as_view(), b.as_view()]
+        assert unlink(key).is_ok(), "the key file goes"
+    assert none.status.exit_code == 1, "two homes left out"
+    assert strview_from_bytes(none.output()).contains("locked: /home/a, not exported\n"), "a named"
+    assert strview_from_bytes(none.output()).contains("locked: /home/b, not exported\n"), "b named"
+    assert both.status.exit_code == 0, "nothing left out"
+    assert wrong.status.exit_code == 2, "a wrong key is refused"
+    let refusal: StrView = strview_from_bytes(wrong.output())
+    assert refusal.contains("home a: the key is not the dataset's"), "by name"
+    0

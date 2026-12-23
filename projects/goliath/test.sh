@@ -232,6 +232,13 @@ sum_before=$(sha256sum "$TMP/pool2.img")
 expect g2_salvage_none  nonzero 'no label slot holds' -- "$G2" salvage export "$TMP/pool2.img" --txg 999999 "$TMP/none"
 expect g2_salvage_export 0 'exported 0 files' -- "$G2" salvage export "$TMP/pool2.img" --txg "$txg" "$TMP/salvaged"
 expect g2_salvage_scan  0 'exported 0 files' -- "$G2" salvage export "$TMP/pool2.img" --txg "$txg" "$TMP/salvaged2" --scan
+expect g2_salvage_huse  nonzero 'salvage export takes' -- "$G2" salvage export "$TMP/pool2.img" --txg "$txg" "$TMP/none" --home ann
+head -c 32 /dev/zero > "$TMP/home.key"
+head -c 31 /dev/zero > "$TMP/short.key"
+expect g2_salvage_htwice nonzero 'salvage export takes' -- "$G2" salvage export "$TMP/pool2.img" --txg "$txg" "$TMP/none" --home "ann=$TMP/home.key" --home "ann=$TMP/home.key"
+expect g2_salvage_hshort nonzero 'home ann: the key file holds 31 bytes' -- "$G2" salvage export "$TMP/pool2.img" --txg "$txg" "$TMP/none" --home "ann=$TMP/short.key"
+expect g2_salvage_hnone nonzero 'home ann: the state has no such home' -- "$G2" salvage export "$TMP/pool2.img" --txg "$txg" "$TMP/none" --home "ann=$TMP/home.key"
+[ -e "$TMP/none" ] && fail "g2_salvage_hnone: a refused export made its directory"
 expect g2_salvage_taken nonzero 'export directory' -- "$G2" salvage export "$TMP/pool2.img" --txg "$txg" "$TMP/salvaged"
 [ "$(sha256sum "$TMP/pool2.img")" = "$sum_before" ] && echo "ok: g2_salvage_read_only" \
     || fail "g2_salvage_read_only: salvage changed the image"
