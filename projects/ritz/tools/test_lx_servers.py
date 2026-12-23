@@ -184,7 +184,9 @@ def fixture_argv(tmp_path):
     """lx_net_fixture.py serve likewise (it needs openssl and git, as the
     boot test does)."""
     tmp_path.mkdir()
-    argv = [sys.executable, "-I", str(TOOLS / "lx_net_fixture.py"), "serve", "--port", "0",
+    certs = str(tmp_path / "certs")
+    subprocess.run([sys.executable, "-I", str(TOOLS / "lx_net_fixture.py"), "certs", certs], check=True)
+    argv = [sys.executable, "-I", str(TOOLS / "lx_net_fixture.py"), "serve", "--certs", certs, "--port", "0",
             "--log", str(tmp_path / "fixture.log"), "--lifetime", str(LIFETIME)]
     return argv, None
 

@@ -144,7 +144,7 @@ import lib.guestpath {
 import lib.fcache { Dropped, FileCache, LineSync, page_key }
 import lib.names { FileNames }
 import lib.shmnames { ShmNames }
-import lib.space { AnonPlace, AnonRange, anon_bytes, AnonError, AnonSpace, GuestBreak, SLOT_CAP }
+import lib.space { AnonPlace, AnonRange, anon_bytes, AnonError, AnonSpace, GuestBreak }
 import lib.shebang { Shebang, SHEBANG_LINE_MAX, parse_shebang }
 import lib.stack { write_linux_argv, write_linux_stack }
 import lib.pipebuf { PIPE_CAP, PipeBuf, Xfer, PIPE_BOTH, PIPE_READ, PIPE_WRITE }
@@ -2749,30 +2749,32 @@ fn linux_munmap(addr: u64, len: u64) -> i64
     let bytes: u64 = match anon_bytes(len)
         Some(size) => size
         None => return EINVAL
-    let before: AnonSpace = *g_anon
-    match g_anon.release(addr, bytes)
-        Ok(_) =>
-            # A cut the protection table has no row for fails the whole
-            # munmap, as Linux's does past its mapping count.
-            match vm_prots().clear(addr, addr + bytes)
-                Ok(_) => pass
-                Err(_) =>
-                    *g_anon = before
-                    return ENOMEM
-            let _unlocked: Result<(), LockError> = vm_locks().unlock(addr, addr + bytes)
-            for slot in 0..SLOT_CAP
-                match before.range_at(slot)
-                    Some(span) =>
-                        match span.overlap(addr, addr + bytes)
-                            Some(part) => unmap_pages(part)
-                            None => pass
+    match g_anon.may_release(addr, bytes)
+        Ok(_) => pass
+        Err(e) => return munmap_refused(e)
+    # A cut the protection table has no row for fails the whole munmap, as
+    # Linux's does past its mapping count.
+    match vm_prots().clear(addr, addr + bytes)
+        Ok(_) => pass
+        Err(_) => return ENOMEM
+    let _unlocked: Result<(), LockError> = vm_locks().unlock(addr, addr + bytes)
+    # The range stays taken until its pages are gone.
+    for i in 0..g_anon.len()
+        match g_anon.range_at(i)
+            Some(span) =>
+                match span.overlap(addr, addr + bytes)
+                    Some(part) => unmap_pages(part)
                     None => pass
-            g_maps.forget_within(space_of(read_cr3()), addr, addr + bytes)
-            0
-        Err(e) =>
-            match e
-                AnonError.Full => ENOMEM
-                AnonError.Inval | AnonError.NoMem => EINVAL
+            None => pass
+    g_maps.forget_within(space_of(read_cr3()), addr, addr + bytes)
+    match g_anon.release(addr, bytes)
+        Ok(_) => 0
+        Err(e) => munmap_refused(e)
+
+fn munmap_refused(why: AnonError) -> i64
+    match why
+        AnonError.Full => ENOMEM
+        AnonError.Inval | AnonError.NoMem => EINVAL
 
 const LINUX_GETTIMEOFDAY: u64 = 96
 const LINUX_TIME: u64 = 201
@@ -6542,7 +6544,6 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     hold_socks(g_fds)
     hold_objects(g_fds)
     let brk: GuestBreak = *g_break
-    let anon: AnonSpace = *g_anon
     let parent: i64 = self_pid()
     let pgid: i64 = g_tasks[g_cur].pgid
     let sid: i64 = g_tasks[g_cur].sid
@@ -6566,7 +6567,7 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     g_tasks[child].cr3 = fresh
     g_tasks[child].fs_base = fs
     g_tasks[child].brk = brk
-    g_tasks[child].anon = anon
+    g_tasks[child].anon = *g_anon
     match how
         Copy => copy_mappings(space_of(old), space_of(fresh))
         Borrow(stack) =>
@@ -6982,7 +6983,7 @@ fn move_on_exec()
 fn start_memory(image_end: u64)
     let room: UserRoom = g_plan.user_room(image_end)
     *g_break = GuestBreak.start(image_end, room.break_top)
-    *g_anon = room.anon
+    g_anon.reset(room.anon)
 
 fn round_up_page(addr: u64) -> u64
     if addr > U64_MAX - (PAGE - 1)
@@ -10572,7 +10573,7 @@ fn render_maps(out: @&Fill)
     var row: [1]MapRow = [MapRow { lo: g_break.floor, hi: g_break.current, read: true, write: true, exec: false, name: "[heap]" }]
     if g_break.current > g_break.floor
         write_maps(out, @row)
-    for i in 0..SLOT_CAP
+    for i in 0..g_anon.len()
         match g_anon.range_at(i)
             Some(r) =>
                 row[0] = MapRow { lo: r.start, hi: r.end, read: true, write: true, exec: false, name: "" }
@@ -12269,7 +12270,7 @@ fn lock_mapped(set: @&LockSet) -> Result<(), LockError>
     if g_break.current > g_break.floor
         set.lock(g_break.floor, g_break.current, 0, true)?
     set.lock(STACK_LO, STACK_HI, 0, true)?
-    for i in 0..SLOT_CAP
+    for i in 0..g_anon.len()
         match g_anon.range_at(i)
             Some(r) => set.lock(r.start, r.end, 0, true)?
             None => pass

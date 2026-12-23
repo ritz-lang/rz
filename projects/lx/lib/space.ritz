@@ -3,18 +3,19 @@
 # The break grows toward the top of the user window. rewind puts it back
 # when the pages of a growth could not be mapped.
 # A fixed map inside the break is the guard page musl plants: it is already
-# resident, so it takes no slot. Anonymous maps bump through the pool and
-# reuse released ranges once the bump reaches the end. The slot table has to hold a
-# dynamic loader's libraries and the allocator's groups. A hole between
-# `gap_lo` and `gap_hi` is skipped so a bump does not land in it.
+# resident, so it takes no range. A map goes in the lowest free space that
+# holds it, and mappings that meet are one range: a program that frees and
+# maps again, as an allocator does, keeps few ranges. No map lands between
+# `gap_lo` and `gap_hi`.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
 import libvm.machine { PAGE, U64_MAX }
 
-# One slot per anonymous or file mapping a process keeps.
-pub const SLOT_CAP: i64 = 256
+# The separate ranges one address space can map. Every task slot holds the
+# table, so it is far below the 65530 mappings Linux allows.
+pub const RANGE_CAP: i64 = 512
 
 # Why a map or an unmap was refused.
 pub enum AnonError
@@ -26,11 +27,6 @@ pub enum AnonError
 pub enum AnonPlace
     Fresh(u64)
     Kept(u64)
-
-struct MapSlot
-    used: bool
-    start: u64
-    end: u64
 
 # The addresses one mapping covers: [start, end).
 pub struct AnonRange
@@ -54,19 +50,24 @@ pub struct GuestBreak
     current: u64
     top: u64
 
-# The bump pool. `next` is the first address not yet handed out.
-# `[gap_lo, gap_hi)` is skipped when `gap_hi` is above `gap_lo`.
+# Where the mappings of one address space may go: `[lo, hi)`, none meeting
+# `[gap_lo, gap_hi)` when `gap_hi` is above `gap_lo`.
 # `[reserve_lo, reserve_hi)` takes the maps nothing may touch yet; empty
 # when a space keeps none apart.
-pub struct AnonSpace
+pub struct AnonRoom
     lo: u64
     hi: u64
-    next: u64
     gap_lo: u64
     gap_hi: u64
     reserve_lo: u64
     reserve_hi: u64
-    slots: [SLOT_CAP]MapSlot
+
+# The mappings of one address space. Large for a kernel stack: `reset` one
+# where it is rather than passing it by value.
+pub struct AnonSpace
+    room: AnonRoom
+    count: i64
+    ranges: [RANGE_CAP]AnonRange    # the first `count`: sorted, and none meets the next
 
 # `len` rounded up to a page. None when `len` is 0 or the round wraps.
 pub fn anon_bytes(len: u64) -> Option<u64>
@@ -107,61 +108,71 @@ impl GuestBreak
         if value >= self.floor and value <= self.top
             self.current = value
 
+impl AnonRoom
+    # `[lo, hi)`, with no gap.
+    pub fn start(lo: u64, hi: u64) -> AnonRoom
+        AnonRoom.spanning(lo, hi, 0, 0)
+
+    # `[lo, hi)`, where no map meets `[gap_lo, gap_hi)`.
+    pub fn spanning(lo: u64, hi: u64, gap_lo: u64, gap_hi: u64) -> AnonRoom
+        AnonRoom { lo: lo, hi: hi, gap_lo: gap_lo, gap_hi: gap_hi }
+
+    # This room with `[lo, hi)`, which must lie outside it, for `reserve`.
+    pub fn reserving(self, lo: u64, hi: u64) -> AnonRoom
+        var room: AnonRoom = self
+        room.reserve_lo = lo
+        room.reserve_hi = hi
+        room
+
+    fn meets_gap(self: @AnonRoom, start: u64, end: u64) -> bool
+        self.gap_lo < self.gap_hi and start < self.gap_hi and end > self.gap_lo
+
 impl AnonSpace
-    # An empty pool covering `[lo, hi)`, with no hole.
-    pub fn start(lo: u64, hi: u64) -> AnonSpace
-        AnonSpace.spanning(lo, hi, 0, 0)
+    # A space over `room` that maps nothing.
+    pub fn empty(room: AnonRoom) -> AnonSpace
+        AnonSpace { room: room }
 
-    # An empty pool covering `[lo, hi)`. A bump that would land in
-    # `[gap_lo, gap_hi)`, or cross `gap_lo`, continues at `gap_hi`.
-    pub fn spanning(lo: u64, hi: u64, gap_lo: u64, gap_hi: u64) -> AnonSpace
-        AnonSpace { lo: lo, hi: hi, next: lo, gap_lo: gap_lo, gap_hi: gap_hi }
+    # Forget every mapping and start again over `room`.
+    pub fn reset(self: @&AnonSpace, room: AnonRoom)
+        self.room = room
+        self.count = 0
 
-    # This space with `[lo, hi)`, which must lie outside it, for `reserve`.
-    pub fn reserving(self, lo: u64, hi: u64) -> AnonSpace
-        var space: AnonSpace = self
-        space.reserve_lo = lo
-        space.reserve_hi = hi
-        space
+    # How many ranges are mapped.
+    pub fn len(self: @AnonSpace) -> i64
+        self.count
 
-    fn free_slot(self: @AnonSpace) -> i64
-        var i: i64 = 0
-        while i < SLOT_CAP
-            if not self.slots[i].used
-                return i
-            i += 1
-        -1
+    # The index of the first range that ends above `addr`; `count` when none does.
+    fn first_above(self: @AnonSpace, addr: u64) -> i64
+        var lo: i64 = 0
+        var hi: i64 = self.count
+        while lo < hi
+            let mid: i64 = (lo + hi) / 2
+            if self.ranges[mid].end > addr
+                hi = mid
+            else
+                lo = mid + 1
+        lo
 
-    # The slot whose range ends at `addr`.
-    fn ending_at(self: @AnonSpace, addr: u64) -> Option<i64>
-        for i in 0..SLOT_CAP
-            if self.slots[i].used and self.slots[i].end == addr
-                return Some(i)
-        None
-
-    # Slots are unsorted. Each collision skips at least one occupied range.
+    # The lowest free `bytes` of `[lo, hi)`.
     fn hole(self: @AnonSpace, lo: u64, hi: u64, bytes: u64) -> Option<u64>
         var addr: u64 = lo
+        var i: i64 = self.first_above(lo)
         while addr <= hi and bytes <= hi - addr
-            let end: u64 = addr + bytes
-            var after: u64 = addr
-            if self.gap_hi > self.gap_lo and addr < self.gap_hi and end > self.gap_lo
-                after = self.gap_hi
-            for i in 0..SLOT_CAP
-                if self.slots[i].used and addr < self.slots[i].end and end > self.slots[i].start
-                    if after < self.slots[i].end
-                        after = self.slots[i].end
-            if after == addr
+            if self.room.meets_gap(addr, addr + bytes)
+                addr = self.room.gap_hi
+            else if i >= self.count or self.ranges[i].start >= addr + bytes
                 return Some(addr)
-            addr = after
+            else
+                if self.ranges[i].end > addr
+                    addr = self.ranges[i].end
+                i += 1
         None
 
-    # `len` bytes. A fixed range inside the break, or one a slot already
-    # covers, is Kept and takes no slot. Any other fixed range is Inval.
-    # A fresh range bumps `next`, skipping the hole, and does not consult
-    # `hint`; one that starts where a slot ends grows that slot, so an
-    # allocator's run of maps holds one. A full table is Full. A range past
-    # `hi` is NoMem. Neither bumps.
+    # `len` bytes. A fixed range inside the break, or one already mapped,
+    # is Kept and takes no range. Any other fixed range is Inval. A map that
+    # is not fixed takes the lowest free space and does not consult `hint`.
+    # NoMem when no free space holds it, Full when it needs a range the
+    # table does not have; neither maps anything.
     pub fn place(self: @&AnonSpace, hint: u64, len: u64, fixed: bool, brk_floor: u64, brk_current: u64) -> Result<AnonPlace, AnonError>
         let bytes: u64 = match page_up(len)
             Some(v) => v
@@ -176,21 +187,10 @@ impl AnonSpace
             if self.contains(hint, bytes)
                 return Ok(AnonPlace.Kept(hint))
             return Err(AnonError.Inval)
-        var addr: u64 = self.next
-        if self.gap_hi > self.gap_lo
-            let inside: bool = addr >= self.gap_lo and addr < self.gap_hi
-            var crosses: bool = false
-            if addr < self.gap_lo and bytes > self.gap_lo - addr
-                crosses = true
-            if inside or crosses
-                addr = self.gap_hi
-        if addr > self.hi or self.hi - addr < bytes
-            addr = match self.hole(self.lo, self.hi, bytes)
-                Some(found) => found
-                None => return Err(AnonError.NoMem)
+        let addr: u64 = match self.hole(self.room.lo, self.room.hi, bytes)
+            Some(found) => found
+            None => return Err(AnonError.NoMem)
         self.take(addr, bytes)?
-        if addr + bytes > self.next
-            self.next = addr + bytes
         Ok(AnonPlace.Fresh(addr))
 
     # `len` bytes of address space that nothing may touch yet, apart from
@@ -200,94 +200,103 @@ impl AnonSpace
         let bytes: u64 = match page_up(len)
             Some(v) => v
             None => return Err(AnonError.Inval)
-        match self.hole(self.reserve_lo, self.reserve_hi, bytes)
+        match self.hole(self.room.reserve_lo, self.room.reserve_hi, bytes)
             Some(addr) =>
                 self.take(addr, bytes)?
                 Ok(AnonPlace.Fresh(addr))
             None => self.place(0, len, false, 0, 0)
 
-    # Record the free range `[addr, addr + bytes)`, growing the slot that
-    # ends where it starts.
+    # Record the free range `[addr, addr + bytes)`, joined to the ranges it
+    # meets.
     fn take(self: @&AnonSpace, addr: u64, bytes: u64) -> Result<(), AnonError>
-        match self.ending_at(addr)
-            Some(before) =>
-                self.slots[before].end = addr + bytes
-                return Ok(())
-            None => pass
-        let slot: i64 = self.free_slot()
-        if slot < 0
-            return Err(AnonError.Full)
-        self.slots[slot].used = true
-        self.slots[slot].start = addr
-        self.slots[slot].end = addr + bytes
+        let end: u64 = addr + bytes
+        let above: i64 = self.first_above(addr)
+        let meets_below: bool = above > 0 and self.ranges[above - 1].end == addr
+        let meets_above: bool = above < self.count and self.ranges[above].start == end
+        if meets_below and meets_above
+            self.ranges[above - 1].end = self.ranges[above].end
+            self.remove(above, 1)
+        else if meets_below
+            self.ranges[above - 1].end = end
+        else if meets_above
+            self.ranges[above].start = addr
+        else
+            if self.count >= RANGE_CAP
+                return Err(AnonError.Full)
+            self.insert(above, AnonRange { start: addr, end: end })
         Ok(())
 
-    fn cut(self: @&AnonSpace, index: i64, addr: u64, end: u64) -> bool
-        let start: u64 = self.slots[index].start
-        let stop: u64 = self.slots[index].end
-        if addr <= start and end >= stop
-            self.slots[index].used = false
-            return true
-        if addr <= start and end < stop
-            self.slots[index].start = end
-            return true
-        if addr > start and end >= stop
-            self.slots[index].end = addr
-            return true
-        let free: i64 = self.free_slot()
-        if free < 0
-            return false
-        self.slots[index].end = addr
-        self.slots[free].used = true
-        self.slots[free].start = end
-        self.slots[free].end = stop
-        true
+    # Put `range` at index `at`. The table has room.
+    fn insert(self: @&AnonSpace, at: i64, range: AnonRange)
+        var i: i64 = self.count
+        while i > at
+            self.ranges[i] = self.ranges[i - 1]
+            i -= 1
+        self.ranges[at] = range
+        self.count += 1
 
-    # Drop `[addr, addr + len)`. A hole is success. A length of zero is
-    # success. An unaligned address or length is Inval. Splitting a slot
-    # in the middle needs a free slot: Full when there is none.
-    pub fn release(self: @&AnonSpace, addr: u64, len: u64) -> Result<(), AnonError>
-        if len == 0
-            return Ok(())
+    # Take out the `n` ranges from index `at`.
+    fn remove(self: @&AnonSpace, at: i64, n: i64)
+        for i in at + n..self.count
+            self.ranges[i - n] = self.ranges[i]
+        self.count -= n
+
+    # Whether `release` of the same range would succeed.
+    pub fn may_release(self: @AnonSpace, addr: u64, len: u64) -> Result<(), AnonError>
         if (addr & (PAGE - 1)) != 0 or (len & (PAGE - 1)) != 0
             return Err(AnonError.Inval)
         if len > U64_MAX - addr
             return Err(AnonError.Inval)
+        if len > 0 and self.count >= RANGE_CAP and self.splits(addr, addr + len)
+            return Err(AnonError.Full)
+        Ok(())
+
+    # Whether cutting `[addr, end)` out leaves both ends of one range.
+    fn splits(self: @AnonSpace, addr: u64, end: u64) -> bool
+        let i: i64 = self.first_above(addr)
+        i < self.count and self.ranges[i].start < addr and self.ranges[i].end > end
+
+    # Drop `[addr, addr + len)`. A hole is success. A length of zero is
+    # success. An unaligned address or length is Inval. Splitting a range
+    # in the middle needs another: Full when the table has none, and then
+    # nothing is dropped.
+    pub fn release(self: @&AnonSpace, addr: u64, len: u64) -> Result<(), AnonError>
+        self.may_release(addr, len)?
+        if len == 0
+            return Ok(())
         let end: u64 = addr + len
-        var i: i64 = 0
-        while i < SLOT_CAP
-            if self.slots[i].used
-                let start: u64 = self.slots[i].start
-                let stop: u64 = self.slots[i].end
-                if addr < stop and end > start
-                    if not self.cut(i, addr, end)
-                        return Err(AnonError.Full)
-            i += 1
+        var first: i64 = self.first_above(addr)
+        if self.splits(addr, end)
+            self.insert(first + 1, AnonRange { start: end, end: self.ranges[first].end })
+            self.ranges[first].end = addr
+            return Ok(())
+        if first < self.count and self.ranges[first].start < addr
+            self.ranges[first].end = addr
+            first += 1
+        var last: i64 = first
+        while last < self.count and self.ranges[last].end <= end
+            last += 1
+        if last < self.count and self.ranges[last].start < end
+            self.ranges[last].start = end
+        self.remove(first, last - first)
         Ok(())
 
     # The bytes every mapping covers together, as RLIMIT_AS counts them.
     pub fn mapped_bytes(self: @AnonSpace) -> u64
         var total: u64 = 0
-        for i in 0..SLOT_CAP
-            if self.slots[i].used
-                total += self.slots[i].end - self.slots[i].start
+        for i in 0..self.count
+            total += self.ranges[i].end - self.ranges[i].start
         total
 
-    # The range slot `i` maps, for i in 0..SLOT_CAP; None when the slot is
-    # free or outside the table.
+    # Range `i` in address order; None outside 0..len().
     pub fn range_at(self: @AnonSpace, i: i64) -> Option<AnonRange>
-        if i < 0 or i >= SLOT_CAP or not self.slots[i].used
+        if i < 0 or i >= self.count
             return None
-        Some(AnonRange { start: self.slots[i].start, end: self.slots[i].end })
+        Some(self.ranges[i])
 
-    # True when some slot covers `[addr, addr + len)` entirely.
+    # True when `[addr, addr + len)` is mapped entirely.
     pub fn contains(self: @AnonSpace, addr: u64, len: u64) -> bool
         if len == 0 or len > U64_MAX - addr
             return false
-        let end: u64 = addr + len
-        var i: i64 = 0
-        while i < SLOT_CAP
-            if self.slots[i].used and addr >= self.slots[i].start and end <= self.slots[i].end
-                return true
-            i += 1
-        false
+        let i: i64 = self.first_above(addr)
+        i < self.count and self.ranges[i].start <= addr and addr + len <= self.ranges[i].end

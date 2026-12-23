@@ -2195,7 +2195,7 @@ def has_line(lines: list[str], want: str) -> bool:
 
 def lx_build_command(port: int) -> str:
     """Clone into a fresh directory in the Alpine root linuxinit prepared."""
-    return (f"linux sh -c 'git -c http.sslVerify=false clone -q "
+    return (f"linux sh -c 'git clone -q "
             f"https://10.0.2.2:{port}/repo.git /tmp/prism-build "
             "&& cd /tmp/prism-build && make check'")
 

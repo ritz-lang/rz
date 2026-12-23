@@ -11,7 +11,10 @@
 #   linux id ada                   the last account of the image's authd
 #                                  store, over 2048 bytes long, by its id
 #   linux sh -c 'echo ... > /etc/apk/repositories'
-#   linux apk add --no-progress tree   fetched from tools/alpine_mirror.py
+#   linux apk update               refused: the mirror's CA is unknown
+#   linux sh -c 'cat ... >> /etc/ssl/cert.pem'
+#   linux apk add --no-progress tree   fetched over HTTPS from
+#                                  tools/alpine_mirror.py, verified
 #   linux tree /etc/apk            the package runs
 #   rzsh, with ~/.rzshrc putting Alpine's bins on PATH: a native echo
 #     piped into Linux `wc -w > wc.out`, `sh -c 'exit 7'` and a Ctrl-C'd
@@ -24,9 +27,11 @@
 # Boot 3 (`-- stage=net`), the same disk again: lx/guest/nettest checks
 # /proc/net/dev and the interface ioctls, and `linux ip addr` and `linux
 # ifconfig` show eth0 at netd's lease; then `linux apk add git curl`
-# (the mirror serves them and what they need), then `curl` and `wget` fetch a file
-# over HTTPS from tools/lx_net_fixture.py on the host's
-# 127.0.0.1:FIXTURE_PORT and `git clone` copies a C project. make builds it with tcc and ar,
+# (the mirror serves them and what they need). `curl`, `wget` and `git` refuse
+# tools/lx_net_fixture.py's server on 127.0.0.1:UNTRUSTED_PORT, whose
+# certificate comes from a CA the guest does not have; then `curl` and `wget`
+# fetch a file over HTTPS from its server on 127.0.0.1:FIXTURE_PORT and
+# `git clone` copies a C project. make builds it with tcc and ar,
 # Python checks its output, then `nc -l`
 # in the guest serves one connection,
 # which the fixture makes through QEMU's hostfwd of 127.0.0.1:SERVE_PORT.
@@ -40,8 +45,8 @@
 # NIC is a virtio-net behind the IOMMU, so the kernel hands it to /bin/netd,
 # on QEMU's user network: the guest reaches the mirror, which listens on
 # the host's 127.0.0.1:MIRROR_PORT, at 10.0.2.2. The ports are free ones
-# picked per run and handed to linuxinit as init's `mirror=` and
-# `fixture=` words, so two runs on one host do not collide. The mirror serves the real signed index of the minirootfs's release
+# picked per run and handed to linuxinit as init's `mirror=`,
+# `fixture=` and `untrusted=` words, so two runs on one host do not collide. The mirror serves the real signed index of the minirootfs's release
 # and the package's .apk, both cached under ~/.cache/ritz/alpine.
 #
 # The image carries Alpine's minirootfs where an Indium image does, and an
@@ -106,6 +111,7 @@ command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not 
 command -v qemu-img >/dev/null || setup_error "qemu-img not found (qemu-utils)"
 command -v python3 >/dev/null || setup_error "python3 not found"
 command -v timeout >/dev/null || setup_error "timeout not found"
+command -v openssl >/dev/null || setup_error "openssl not found"
 if [ -n "${OVMF_CODE:-}" ]; then
     [ -f "$OVMF_CODE" ] || setup_error "OVMF firmware not found: $OVMF_CODE"
 else
@@ -115,16 +121,16 @@ else
     [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
 fi
 
-# MIRROR_PORT FIXTURE_PORT SERVE_PORT: three distinct free TCP ports on
+# MIRROR_PORT FIXTURE_PORT SERVE_PORT UNTRUSTED_PORT: four distinct free TCP ports on
 # 127.0.0.1, held together while they are picked.
-read -r MIRROR_PORT FIXTURE_PORT SERVE_PORT < <(python3 -I -c 'import socket
+read -r MIRROR_PORT FIXTURE_PORT SERVE_PORT UNTRUSTED_PORT < <(python3 -I -c 'import socket
 held = []
-for _ in range(3):
+for _ in range(4):
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     held.append(s)
 print(" ".join(str(s.getsockname()[1]) for s in held))')
-[ -n "${SERVE_PORT:-}" ] || setup_error "no free ports on 127.0.0.1"
+[ -n "${UNTRUSTED_PORT:-}" ] || setup_error "no free ports on 127.0.0.1"
 
 BACKEND="${1:-svm}"
 case "$BACKEND" in
@@ -219,6 +225,9 @@ done
 [ "$(stat -c %s "$WORK/authd/accounts")" -gt "$STORE_MIN_BYTES" ] \
     || { echo "FAIL: the account store is no longer than $STORE_MIN_BYTES bytes"; exit 1; }
 
+CERTS="$WORK/certs"
+python3 -I "$SCRIPT_DIR/lx_net_fixture.py" certs "$CERTS" || { echo "FAIL: the test's certificates were not made"; exit 1; }
+
 BINDIR="$WORK/bindir"
 mkdir -p "$BINDIR"
 cp "$INIT_ELF" "$BINDIR/linuxinit.elf"
@@ -233,6 +242,7 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$BINDIR" --init linuxinit
     --file "$ROOTFS:/usr/share/linux/alpine-minirootfs.tar.gz" \
     --file "$PROJECTS_DIR/lx/guest/nettest:/usr/share/lx/nettest" \
     --dir "$WORK/authd:/etc/authd" \
+    --file "$CERTS/ca.pem:/usr/share/lx/test-ca.pem" \
     --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
@@ -256,7 +266,7 @@ start_mirror() {
     local err="$WORK/mirror-$1.err"
     : > "$log"
     exec 4< <(exec python3 -I "$SCRIPT_DIR/alpine_mirror.py" serve --port "$MIRROR_PORT" \
-        --log "$log" --minirootfs "$ROOTFS" --lifetime "$((TIMEOUT + 60))" "$PACKAGE" $NET_PACKAGES 2>"$err")
+        --log "$log" --minirootfs "$ROOTFS" --tls "$CERTS/server" --lifetime "$((TIMEOUT + 60))" "$PACKAGE" $NET_PACKAGES 2>"$err")
     MIRROR_PID=$!
     await_ready "$MIRROR_PID" 4 300
     local mrc=$?
@@ -275,7 +285,8 @@ start_fixture() {
     local log="$LOGDIR/fixture-$1.log"
     local err="$WORK/fixture-$1.err"
     : > "$log"
-    exec 5< <(exec python3 -I "$SCRIPT_DIR/lx_net_fixture.py" serve --port "$FIXTURE_PORT" \
+    exec 5< <(exec python3 -I "$SCRIPT_DIR/lx_net_fixture.py" serve --certs "$CERTS" --port "$FIXTURE_PORT" \
+        --untrusted-port "$UNTRUSTED_PORT" \
         --log "$log" --probe "$SERVE_PORT" --lifetime "$((TIMEOUT + 60))" 2>"$err")
     FIXTURE_PID=$!
     await_ready "$FIXTURE_PID" 5 120
@@ -284,7 +295,7 @@ start_fixture() {
     [ "$frc" -eq 0 ] && return 0
     FIXTURE_PID=""
     cat "$err" >&2
-    [ "$frc" -eq "$EXIT_SETUP" ] && setup_error "the fixture's port $FIXTURE_PORT is taken, or openssl is missing"
+    [ "$frc" -eq "$EXIT_SETUP" ] && setup_error "the fixture's port $FIXTURE_PORT or $UNTRUSTED_PORT is taken, or openssl is missing"
     echo "FAIL: the fixture did not start"
     exit 1
 }
@@ -300,7 +311,7 @@ boot() {
     # guest runs where the NIC's vectors and the kicks land.
     local place=""
     if [ "$stage" = net ]; then place="place-ap "; fi
-    printf '%s-- stage=%s mirror=%s fixture=%s\n' "$place" "$stage" "$MIRROR_PORT" "$FIXTURE_PORT" > "$ESP/harland/cmdline"
+    printf '%s-- stage=%s mirror=%s fixture=%s untrusted=%s\n' "$place" "$stage" "$MIRROR_PORT" "$FIXTURE_PORT" "$UNTRUSTED_PORT" > "$ESP/harland/cmdline"
     start_mirror "$name"
     local netdev="user,id=net0"
     if [ "$stage" = net ]; then
@@ -372,6 +383,8 @@ if stage == "install":
         b"uid=1005(ada) gid=1005(ada)",
         b"linuxinit: accounts ok",
         b"repository-set",
+        b"linuxinit: unknown CA refused",
+        b"ca-trusted",
         b"Installing " + package,
         b"linuxinit: apk ok",
         b" directories, ",
@@ -396,6 +409,7 @@ elif stage == "net":
         b"inet addr:10.0.2.15  Bcast:10.0.2.255  Mask:255.255.255.0",
         b"linuxinit: interfaces ok",
         b"linuxinit: net tools ok",
+        b"linuxinit: untrusted refused",
         b"lx-https-ok",
         b"linuxinit: curl ok",
         b"linuxinit: wget ok",
@@ -419,7 +433,9 @@ elif stage == "net":
             bad("the mirror served no " + want.decode().rsplit("/", 1)[1].rstrip("-"))
     if b"error fetching interface information" in log:
         bad("ifconfig could not read an interface")
-    if b"GET /hello.txt 200" not in fixture:
+    if b"untrusted " in fixture:
+        bad("a client asked the untrusted server for a file")
+    if b"\nGET /hello.txt 200" not in b"\n" + fixture:
         bad("curl fetched nothing from the fixture")
     if b"GET /repo.git/info/refs" not in fixture:
         bad("git fetched no refs from the fixture")
@@ -481,7 +497,7 @@ PY
 if wants install; then
     boot install install || exit 1
     check install install || exit 1
-    echo "PASS (install): linux uname, a note in ~ read natively, ash with Ctrl-C, apk add $PACKAGE from the mirror, $PACKAGE ran, rzsh ran Linux wc, sh and sleep by name"
+    echo "PASS (install): linux uname, a note in ~ read natively, ash with Ctrl-C, apk add $PACKAGE from the mirror once its CA is trusted, $PACKAGE ran, rzsh ran Linux wc, sh and sleep by name"
 fi
 if wants reboot; then
     boot reboot persisted || exit 1
@@ -491,7 +507,7 @@ fi
 if wants net; then
     boot net net || exit 1
     check net net || exit 1
-    echo "PASS (net): apk add $NET_PACKAGES, HTTPS clone, make check, nc -l served the host"
+    echo "PASS (net): apk add $NET_PACKAGES over HTTPS, an untrusted server refused, HTTPS clone, make check, nc -l served the host"
 fi
 if wants storm; then
     boot storm storm 4 || exit 1

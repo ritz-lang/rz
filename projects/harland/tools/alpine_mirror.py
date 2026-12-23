@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A local Alpine main and community mirror for the lx boot tests, over plain HTTP.
+"""A local Alpine main and community mirror for the lx boot tests, over HTTP or HTTPS.
 
 Serves the real, signed APKINDEX.tar.gz of the release a minirootfs comes
 from, and the .apk files of the packages named, at
@@ -7,14 +7,16 @@ from, and the .apk files of the packages named, at
   http://127.0.0.1:PORT/alpine/main/x86_64/APKINDEX.tar.gz
   http://127.0.0.1:PORT/alpine/main/x86_64/<name>-<version>.apk
 
-so a guest behind QEMU's user network adds `http://10.0.2.2:PORT/alpine/main`
+(https with --tls CERT, the path of a CERT.pem and CERT.key that
+`lx_net_fixture.py certs` made), so a guest behind QEMU's user network adds `http://10.0.2.2:PORT/alpine/main`
 and its community counterpart to /etc/apk/repositories. The index and the packages are fetched from
 dl-cdn once and cached beside alpine_tree.py's (alpine_tree.cache_dir), so
 the index and every .apk served always agree. A package's dependencies the
 minirootfs does not already provide are served too, so `apk add` fetches
 the packages named and what they need, and nothing else.
 
-  alpine_mirror.py serve --port PORT --log FILE --minirootfs TAR [--lifetime S] PKG...
+  alpine_mirror.py serve --port PORT --log FILE --minirootfs TAR
+                   [--tls CERT] [--lifetime S] PKG...
 
 Prints `ready <repository path>` once it listens. Every request is logged
 to FILE as `GET <path> <status> <bytes>`. Exit 3 when PORT is taken, 1 on
@@ -24,6 +26,7 @@ any other failure.
 import argparse
 import http.server
 import os
+import ssl
 import sys
 import tarfile
 import threading
@@ -209,6 +212,10 @@ def serve(args):
     except OSError as e:
         print("port %d: %s" % (args.port, e), file=sys.stderr)
         sys.exit(EXIT_PORT_TAKEN)
+    if args.tls:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(args.tls + ".pem", args.tls + ".key")
+        mirror.socket = tls.wrap_socket(mirror.socket, server_side=True)
     mirror.record("serving %s from %s: %s" % (SERVED_ROOT, branch, " ".join(sorted(files))))
     if args.lifetime > 0:
         # A daemon: if the main thread dies (`ready` hits a closed pipe),
@@ -227,6 +234,7 @@ def main():
     s.add_argument("--port", type=int, required=True)
     s.add_argument("--log", required=True)
     s.add_argument("--minirootfs", required=True)
+    s.add_argument("--tls", default="", help="serve HTTPS with this path's .pem and .key")
     s.add_argument("--lifetime", type=int, default=0, help="seconds, then exit (0: until killed)")
     s.add_argument("packages", nargs="+")
     args = parser.parse_args()

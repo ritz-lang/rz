@@ -1,15 +1,17 @@
 # linuxinit: drive /bin/linux as a user would, from a terminal in their home.
 #
 # Four stages, chosen by init's `stage=` word on the boot command line.
-# Its `mirror=` and `fixture=` words are the host ports of
-# tools/alpine_mirror.py and tools/lx_net_fixture.py, which QEMU's user
-# network shows the guest at 10.0.2.2:
+# Its `mirror=`, `fixture=` and `untrusted=` words are the host ports of
+# tools/alpine_mirror.py and tools/lx_net_fixture.py's two servers, which
+# QEMU's user network shows the guest at 10.0.2.2. All speak HTTPS, the last
+# with a certificate from a CA the guest is never given:
 #
 #   stage=install (the default) the first `linux` makes the Alpine root
 #     from the image's minirootfs. Then: a one-shot `uname -a`; a shell that
 #     writes ~/x, which is read back natively; an interactive shell that
 #     runs two dynamic programs, loses a busy loop and then a `sleep` to
-#     Ctrl-C and exits; and `apk add` of a package from the test's mirror, which then runs.
+#     Ctrl-C and exits; and `apk add` of a package from the test's mirror,
+#     refused until the guest trusts the mirror's CA, which then runs.
 #     Last, rzsh runs Linux programs by name, opted in by ~/.rzshrc: a
 #     native echo piped into Linux wc, an exit code and a Ctrl-C'd sleep
 #     back in `$?`. `linux id` names an account of the image's authd store.
@@ -21,8 +23,8 @@
 #   stage=net the guest sees its interfaces: tools/nettest's checks of
 #     /proc/net/dev and the interface ioctls pass, and `ip addr` and
 #     `ifconfig` show eth0 with netd's lease. Then apk adds network and
-#     build tools. curl and wget fetch over HTTPS and git clones a project
-#     for make and Python to check,
+#     build tools. curl, wget and git refuse the untrusted server; curl and
+#     wget fetch over HTTPS and git clones a project for make and Python to check,
 #     then `nc -l` serves one connection, which the fixture makes through
 #     QEMU's hostfwd.
 #
@@ -78,6 +80,19 @@ const CMDLINE: StrView = "/sys/boot/cmdline"
 const STAGE_KEY: StrView = "stage"
 const MIRROR_KEY: StrView = "mirror"
 const FIXTURE_KEY: StrView = "fixture"
+const UNTRUSTED_KEY: StrView = "untrusted"
+# The CA of the mirror and the fixture, which the image carries, and where
+# the guest can read it: HOME is its one bind.
+const CA_IMAGE: StrView = "/usr/share/lx/test-ca.pem"
+const CA_HOME: StrView = "/home/harland/test-ca.pem"
+const FILE_MODE: i32 = 420           # 0644
+const TRUST_CA: StrView = "cat ~/test-ca.pem >> /etc/ssl/cert.pem && echo ca-trusted"
+# How each client says that a server's certificate has no trusted issuer.
+const APK_REFUSES: StrView = "TLS: server certificate not trusted"
+const WGET_REFUSES: StrView = "certificate verify failed"
+const LIBCURL_REFUSES: StrView = "SSL certificate"
+# curl's CURLE_PEER_FAILED_VERIFICATION.
+const CURL_EXIT_UNVERIFIED: i32 = 60
 const PACKAGE: StrView = "tree"
 const INSTALLING: StrView = "Installing tree"
 # apk's last line once the world is installed: `OK: 8 MiB in 16 packages`.
@@ -135,6 +150,7 @@ struct BootArgs
     stage: Stage
     mirror: u16             # alpine_mirror.py's port on the host
     fixture: u16            # lx_net_fixture.py's port on the host
+    untrusted: u16          # and that of its server the guest must refuse
 
 fn port_of(value: StrView, key: StrView) -> Result<u16, ArgsError>
     match parse_int<u16>(value, 10)
@@ -144,7 +160,7 @@ fn port_of(value: StrView, key: StrView) -> Result<u16, ArgsError>
             Ok(port)
         Err(_) => Err(ArgsError.NoPort(key))
 
-# init's words: its stage (Install when it names none) and both ports.
+# init's words: its stage (Install when it names none) and the ports.
 fn boot_args() -> Result<BootArgs, ArgsError>
     let line = match read_file(CMDLINE)
         Ok(t) => t
@@ -152,6 +168,7 @@ fn boot_args() -> Result<BootArgs, ArgsError>
     var stage: Stage = Stage.Install
     var mirror: Option<u16> = None
     var fixture: Option<u16> = None
+    var untrusted: Option<u16> = None
     var words: CmdlineWords = cmdline_init_words(line.as_view())
     loop
         let word: StrView = match words.next()
@@ -169,33 +186,47 @@ fn boot_args() -> Result<BootArgs, ArgsError>
         match word_value(word, FIXTURE_KEY)
             Some(v) => fixture = Some(port_of(v, FIXTURE_KEY)?)
             None => pass
+        match word_value(word, UNTRUSTED_KEY)
+            Some(v) => untrusted = Some(port_of(v, UNTRUSTED_KEY)?)
+            None => pass
     let mirror_port: u16 = match mirror
         Some(p) => p
         None => return Err(ArgsError.NoPort(MIRROR_KEY))
     let fixture_port: u16 = match fixture
         Some(p) => p
         None => return Err(ArgsError.NoPort(FIXTURE_KEY))
-    Ok(BootArgs { stage: stage, mirror: mirror_port, fixture: fixture_port })
+    let untrusted_port: u16 = match untrusted
+        Some(p) => p
+        None => return Err(ArgsError.NoPort(UNTRUSTED_KEY))
+    Ok(BootArgs {
+        stage: stage, mirror: mirror_port, fixture: fixture_port, untrusted: untrusted_port
+    })
 
 # apk's repository: the mirror on the host's `port`.
 fn set_repository(port: u16) -> String
     var line: String = string_new()
-    format_into(@&line, "echo http://10.0.2.2:{port}/alpine/main > /etc/apk/repositories")
-    format_into(@&line, " && echo http://10.0.2.2:{port}/alpine/community >> /etc/apk/repositories")
-    format_into(@&line, " && echo repository-set")
+    format_into(@&line, "(echo https://10.0.2.2:{port}/alpine/main;")
+    format_into(@&line, " echo https://10.0.2.2:{port}/alpine/community)")
+    format_into(@&line, " > /etc/apk/repositories && echo repository-set")
     line
 
-# The fixture's hello.txt over HTTPS on the host's `port`.
+# hello.txt over HTTPS on the host's `port`.
 fn hello_url(port: u16) -> String
     var url: String = string_new()
     format_into(@&url, "https://10.0.2.2:{port}/hello.txt")
     url
 
+fn repo_url(port: u16) -> String
+    var url: String = string_new()
+    format_into(@&url, "https://10.0.2.2:{port}/repo.git")
+    url
+
 # Keep the build in the same guest as the clone so both see the same /tmp.
 fn clone_line(port: u16) -> String
     var line: String = string_new()
-    format_into(@&line, "rm -rf /tmp/clone; git -c http.sslVerify=false clone -q ")
-    format_into(@&line, "https://10.0.2.2:{port}/repo.git /tmp/clone")
+    format_into(@&line, "rm -rf /tmp/clone; git clone -q ")
+    let repo: String = repo_url(port)
+    format_into(@&line, "{repo.as_view()} /tmp/clone")
     format_into(@&line, " && cd /tmp/clone && echo cloned-$(cat hello.txt) && make check")
     line
 
@@ -391,12 +422,33 @@ enum InitError
     Step(StrView)           # this step failed; main prints it
     Reported                # an earlier check failed and printed why
 
+# apk refuses the mirror while its CA is unknown to the guest, then the
+# guest's own bundle gets the CA, as an administrator would add one.
+fn trust_the_mirror() -> Result<(), InitError>
+    var seen: Transcript = Transcript.new()
+    if not refuses(["linux", "apk", "update"], APK_REFUSES, @&seen)
+        return Err(InitError.Step("apk took a mirror whose CA it does not know"))
+    eprint("\nlinuxinit: unknown CA refused\n")
+    match copy_file(CA_IMAGE, CA_HOME, FILE_MODE)
+        Ok(_) => pass
+        Err(_) => return Err(InitError.Step("copy the CA home"))
+    if not exited_with(one_shot(["linux", "sh", "-c", TRUST_CA], "ca-trusted", POLLS, @&seen), 0)
+        return Err(InitError.Step("add the CA to the guest's bundle"))
+    Ok(())
+
+# True when the command says `why` and fails.
+fn refuses(words: [StrView], why: StrView, seen: @&Transcript) -> bool
+    match one_shot(words, why, FIRST_POLLS, seen)
+        Some(code) => code != 0
+        None => false
+
 fn install_package(mirror: u16) -> Result<(), InitError>
     var seen: Transcript = Transcript.new()
     let line: String = set_repository(mirror)
     var repo: [4]StrView = ["linux", "sh", "-c", line.as_view()]
     if not exited_with(one_shot(@repo, "repository-set", POLLS, @&seen), 0)
         return Err(InitError.Step("set the repository"))
+    trust_the_mirror()?
     var add: [5]StrView = ["linux", "apk", "add", "--no-progress", PACKAGE]
     if not exited_with(one_shot(@add, APK_DONE, FIRST_POLLS, @&seen), 0)
         return Err(InitError.Step("apk add"))
@@ -517,7 +569,7 @@ fn install_net_tools() -> Result<(), InitError>
 fn curl_https(fixture: u16) -> Result<(), InitError>
     var seen: Transcript = Transcript.new()
     let url: String = hello_url(fixture)
-    var words: [4]StrView = ["linux", "curl", "-sk", url.as_view()]
+    var words: [4]StrView = ["linux", "curl", "-sS", url.as_view()]
     if not exited_with(one_shot(@words, HELLO_TEXT, FIRST_POLLS, @&seen), 0)
         return Err(InitError.Step("curl over HTTPS"))
     eprint("\nlinuxinit: curl ok\n")
@@ -526,11 +578,28 @@ fn curl_https(fixture: u16) -> Result<(), InitError>
 fn wget_https(fixture: u16) -> Result<(), InitError>
     var seen: Transcript = Transcript.new()
     let url: String = hello_url(fixture)
-    let insecure: StrView = "--no-check-certificate"
-    var words: [7]StrView = ["linux", "wget", "-q", insecure, "-O", "-", url.as_view()]
+    var words: [6]StrView = ["linux", "wget", "-q", "-O", "-", url.as_view()]
     if not exited_with(one_shot(@words, HELLO_TEXT, FIRST_POLLS, @&seen), 0)
         return Err(InitError.Step("wget over HTTPS"))
     eprint("\nlinuxinit: wget ok\n")
+    Ok(())
+
+# Each client checks who signed a certificate: this server differs from the
+# fixture in nothing else.
+fn untrusted_refused(untrusted: u16) -> Result<(), InitError>
+    var seen: Transcript = Transcript.new()
+    let hello: String = hello_url(untrusted)
+    let repo: String = repo_url(untrusted)
+    let curl: Option<i32> = one_shot(
+        ["linux", "curl", "-sS", hello.as_view()], LIBCURL_REFUSES, FIRST_POLLS, @&seen
+    )
+    if not exited_with(curl, CURL_EXIT_UNVERIFIED)
+        return Err(InitError.Step("curl took a certificate from an unknown CA"))
+    if not refuses(["linux", "wget", "-O", "-", hello.as_view()], WGET_REFUSES, @&seen)
+        return Err(InitError.Step("wget took a certificate from an unknown CA"))
+    if not refuses(["linux", "git", "ls-remote", repo.as_view()], LIBCURL_REFUSES, @&seen)
+        return Err(InitError.Step("git took a certificate from an unknown CA"))
+    eprint("\nlinuxinit: untrusted refused\n")
     Ok(())
 
 fn build_project(fixture: u16) -> Result<(), InitError>
@@ -567,9 +636,10 @@ fn interfaces() -> Result<(), InitError>
     eprint("\nlinuxinit: interfaces ok\n")
     Ok(())
 
-fn net_boot(fixture: u16) -> Result<(), InitError>
+fn net_boot(fixture: u16, untrusted: u16) -> Result<(), InitError>
     interfaces()?
     install_net_tools()?
+    untrusted_refused(untrusted)?
     curl_https(fixture)?
     wget_https(fixture)?
     build_project(fixture)?
@@ -590,7 +660,7 @@ pub fn main() -> i32
         Install => first_boot(args.mirror)
         Storm => vfork_storm()
         Persisted => after_reboot()
-        Net => net_boot(args.fixture)
+        Net => net_boot(args.fixture, args.untrusted)
     match finished
         Ok(_) => pass
         Err(e) =>

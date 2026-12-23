@@ -1,20 +1,29 @@
 #!/usr/bin/env python3
 """The host's half of the lx network boot test (test_lx_linux_boot.sh, stage=net).
 
-Serves, over HTTPS with a fresh self-signed certificate, on 127.0.0.1:PORT
+`certs DIR` makes the run's certificates: ca.pem, a CA for the guest to trust;
+server.pem and server.key, for 10.0.2.2 (the guest's name for the host) and
+signed by it; and untrusted.pem and untrusted.key, for the same address and
+signed by a CA the guest is never given.
+
+`serve` serves, over HTTPS with DIR's server certificate, on 127.0.0.1:PORT
 
   /hello.txt         one line, HELLO_TEXT, for `curl` and `wget`
   /repo.git/         a dumb-HTTP git repository (git update-server-info) with
                      one commit holding hello.txt and its C counter with a Python check
 
-and, with --probe HOSTPORT, connects to 127.0.0.1:HOSTPORT (QEMU's hostfwd to
+and the same files on --untrusted-port with the untrusted certificate, where a
+client that verifies asks for nothing. With --probe HOSTPORT it connects to 127.0.0.1:HOSTPORT (QEMU's hostfwd to
 a server in the guest) every half second until a connection delivers
 PROBE_TEXT.
 
-  lx_net_fixture.py serve --port PORT --log FILE [--probe HOSTPORT] [--lifetime S]
+  lx_net_fixture.py certs DIR
+  lx_net_fixture.py serve --certs DIR --port PORT --log FILE
+                    [--untrusted-port PORT] [--probe HOSTPORT] [--lifetime S]
 
 Prints `ready` once it listens. Every request is logged to FILE as
-`GET <path> <status> <bytes>`, the probe's success as `probe <text>`. Exit 3
+`GET <path> <status> <bytes>`, one on the untrusted port with `untrusted `
+before it, the probe's success as `probe <text>`. Exit 3
 when PORT is taken or openssl or git is missing, 1 on any other failure.
 """
 
@@ -34,20 +43,47 @@ HELLO_TEXT = b"lx-https-ok\n"
 PROBE_TEXT = b"lx-served"
 PROBE_EVERY_S = 0.5
 EXIT_SETUP = 3
+# QEMU's user network shows the guest the host's 127.0.0.1 here.
+HOST_ADDRESS = "10.0.2.2"
+CERT_DAYS = "2"
+NEW_KEY = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
 
 
 def run(argv):
     subprocess.run(argv, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def make_cert(work):
-    """A self-signed certificate and key for 10.0.2.2, the guest's name for us."""
-    cert = os.path.join(work, "cert.pem")
-    key = os.path.join(work, "key.pem")
-    run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-         "-nodes", "-days", "2", "-subj", "/CN=10.0.2.2",
-         "-addext", "subjectAltName=IP:10.0.2.2", "-keyout", key, "-out", cert])
+def make_ca(work, name):
+    """A CA's certificate and key, `name`.pem and `name`.key in `work`."""
+    cert, key = (os.path.join(work, name + ext) for ext in (".pem", ".key"))
+    run(["openssl", "req", "-x509", *NEW_KEY, "-days", CERT_DAYS, "-subj", "/CN=lx test " + name,
+         "-addext", "basicConstraints=critical,CA:TRUE",
+         "-addext", "keyUsage=critical,keyCertSign", "-keyout", key, "-out", cert])
     return cert, key
+
+
+def make_leaf(work, name, ca):
+    """A server certificate for HOST_ADDRESS signed by `ca`, `name`.pem and
+    `name`.key in `work`."""
+    cert, key, request, ext = (os.path.join(work, name + e) for e in (".pem", ".key", ".csr", ".ext"))
+    with open(ext, "w", encoding="ascii") as f:
+        f.write("subjectAltName=IP:" + HOST_ADDRESS + "\nbasicConstraints=CA:FALSE\n")
+    run(["openssl", "req", *NEW_KEY, "-subj", "/CN=" + HOST_ADDRESS, "-keyout", key, "-out", request])
+    run(["openssl", "x509", "-req", "-in", request, "-CA", ca[0], "-CAkey", ca[1], "-CAcreateserial",
+         "-days", CERT_DAYS, "-extfile", ext, "-out", cert])
+
+
+def certs(work):
+    need_tools()
+    os.makedirs(work, exist_ok=True)
+    make_leaf(work, "server", make_ca(work, "ca"))
+    make_leaf(work, "untrusted", make_ca(work, "untrusted-ca"))
+
+
+def need_tools():
+    if shutil.which("openssl") is None or shutil.which("git") is None:
+        print("openssl or git not found", file=sys.stderr)
+        sys.exit(EXIT_SETUP)
 
 
 def make_repo(work, bare):
@@ -83,15 +119,19 @@ def make_root(work):
 class Fixture(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, port, root, log):
+    def __init__(self, port, root, log, cert, prefix=""):
         self.root = root
         self.log = log
         self.log_lock = threading.Lock()
+        self.prefix = prefix
         super().__init__(("127.0.0.1", port), Handler)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert + ".pem", cert + ".key")
+        self.socket = tls.wrap_socket(self.socket, server_side=True)
 
     def record(self, line):
         with self.log_lock:
-            self.log.write(line + "\n")
+            self.log.write(self.prefix + line + "\n")
             self.log.flush()
 
 
@@ -147,22 +187,20 @@ def probe(port, server):
 
 
 def serve(args):
-    if shutil.which("openssl") is None or shutil.which("git") is None:
-        print("openssl or git not found", file=sys.stderr)
-        sys.exit(EXIT_SETUP)
+    need_tools()
     work = tempfile.mkdtemp(prefix="lx-net-fixture-")
     try:
-        cert, key = make_cert(work)
         root = make_root(work)
         log = open(args.log, "a", encoding="utf-8")
         try:
-            server = Fixture(args.port, root, log)
+            server = Fixture(args.port, root, log, os.path.join(args.certs, "server"))
+            if args.untrusted_port:
+                other = Fixture(args.untrusted_port, root, log,
+                                os.path.join(args.certs, "untrusted"), "untrusted ")
+                threading.Thread(target=other.serve_forever, daemon=True).start()
         except OSError as e:
-            print("port %d: %s" % (args.port, e), file=sys.stderr)
+            print("ports %d and %d: %s" % (args.port, args.untrusted_port, e), file=sys.stderr)
             sys.exit(EXIT_SETUP)
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls.load_cert_chain(cert, key)
-        server.socket = tls.wrap_socket(server.socket, server_side=True)
         if args.probe:
             threading.Thread(target=probe, args=(args.probe, server), daemon=True).start()
         if args.lifetime > 0:
@@ -180,13 +218,20 @@ def serve(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("certs")
+    c.add_argument("dir")
     s = sub.add_parser("serve")
+    s.add_argument("--certs", required=True, help="the directory `certs` filled")
+    s.add_argument("--untrusted-port", type=int, default=0)
     s.add_argument("--port", type=int, required=True)
     s.add_argument("--log", required=True)
     s.add_argument("--probe", type=int, default=0, help="the hostfwd port of the guest's server")
     s.add_argument("--lifetime", type=int, default=0, help="seconds, then exit (0: until killed)")
     args = parser.parse_args()
-    serve(args)
+    if args.cmd == "certs":
+        certs(args.dir)
+    else:
+        serve(args)
 
 
 if __name__ == "__main__":
