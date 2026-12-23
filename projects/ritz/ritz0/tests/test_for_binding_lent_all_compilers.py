@@ -23,8 +23,8 @@ THE TESTS
 
 - REFUSED: one row per iterable shape (an owned Vec, an `@Vec`, `for c in
   @v`, a by-value array, a Span) and per kind of move (a push, a `let`, a
-  by-value argument, a `return`), and the two ritz1 positions of the match
-  binding rule. Each is refused at the binding's use, in the same words, by
+  by-value argument, a `return`), an element that is a tail `if`'s arm, and
+  the two ritz1 positions of the match binding rule. Each is refused at the binding's use, in the same words, by
   all three compilers.
 - OPEN: what moves nothing stays accepted: reading the binding, `@c`, an
   `@T` method, an element type that copies, a range.
@@ -67,6 +67,7 @@ fn look(c: @Client) -> i64
 """
 
 LENT = "cannot move out of a reference"
+ARRAY_LENT = "cannot move out of an array element: the array still drops it; borrow it with `@a[i]`"
 MATCH_MUT = "cannot borrow match binding `c` as mutable; move it into a `var` first"
 
 # name -> (the row's fns, then each error as (line in the row, col, words)).
@@ -92,6 +93,15 @@ REFUSED = {
         "fn r_span(s: Span<Client>) -> i64\n    var t: i64 = 0\n    for c in s\n"
         "        t += consume(c)\n    t\n",
         [(4, 22, LENT)]),
+    # A tail `if`'s arm is the fn's value, so an element there moves too.
+    "vec_element_tail_if": (
+        "fn r_tail(v: Vec<Client>, d: Client) -> Client\n    if v.len() > 0\n        v[0]\n"
+        "    else\n        d\n",
+        [(3, 9, LENT)]),
+    "array_element_tail_if": (
+        "fn r_tail_array(d: Client, e: Client) -> Client\n    let a: [1]Client = [e]\n"
+        "    if d.pos > 0\n        a[0]\n    else\n        d\n",
+        [(4, 9, ARRAY_LENT)]),
 }
 
 # ritz0 stops at the first of these, so each is its own program.
