@@ -124,6 +124,7 @@ itself.
 5. [System Interface](#system-interface)
    - [harland.abi](#harlandabi) - Native syscall numbers and the records that cross the boundary
    - [harland.stat](#harlandstat) - The Harland file record
+   - [harland.syscall_table](#harlandsyscall_table) - Each native syscall's name and argument kinds
    - [sys](#sys) - Raw syscall wrappers
    - [cpu](#cpu) - x86_64 instructions: TSC, CPUID, XCR0, pause, optimisation barriers
    - [cap](#cap) - Capability handles and channel endpoints (Harland)
@@ -3031,7 +3032,7 @@ fn epoch() -> Timespec
 | Item | Shape |
 |------|-------|
 | `SyscallGroup` | `enum : u64`. File 1 through Vm 12, Debug 15. Groups 13 and 14 are empty |
-| `Syscall` | `enum : u64`. 105 variants. `Read` is `0x101`, `Exit` is `0x201`, `VmCreate` is `0xC01` |
+| `Syscall` | `enum : u64`. 137 variants. `Read` is `0x101`, `Exit` is `0x201`, `VmCreate` is `0xC01` |
 | `FileKind` | `enum : u8`. `None` 0, `File` 1, `Dir` 2, `Console` 3, `Pipe` 4, `Pty` 5 |
 | `Timespec` | `tv_sec: i64`, `tv_nsec: i64` |
 
@@ -3070,6 +3071,38 @@ fn empty_file() -> Stat
 | `dataset` | `u64` |
 | `ino` | `u64` |
 | `modified` | `Timespec` |
+
+### harland.syscall_table
+
+**Module**: `ritzlib.harland.syscall_table`
+
+One row per `Syscall`: its name, and what each of its argument registers
+holds. `strace` and `sysrate` print names from it. Heap-free, so the kernel
+can import it. A new `Syscall` needs a row here;
+`tools/test_syscall_table.py` fails without one.
+
+```ritz
+import ritzlib.harland.syscall_table { SyscallRow, syscall_row }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+fn name_of(nr: u64) -> StrView
+    match syscall_row(nr)
+        Some(row) => row.name
+        None => "?"
+
+fn main() -> i32
+    if name_of(0x103).eq("Open") then 0 else 1
+```
+
+| Item | Shape | What it is |
+|------|-------|------------|
+| `syscall_row` | `fn(nr: u64) -> Option<SyscallRow>` | The row for a number; `None` when no `Syscall` has it |
+| `SYSCALL_ROWS` | `[]SyscallRow` | Every row, in the enum's order |
+| `SyscallRow` | `call: Syscall`, `name: StrView`, `args: [SYSCALL_ARGS]ArgKind` | The arguments first, then `Empty` |
+| `row.arg_count()` | `fn(self: @SyscallRow) -> i64` | How many arguments the call takes, 0 to `SYSCALL_ARGS` (4) |
+| `row.path_arg()` | `fn(self: @SyscallRow) -> Option<i64>` | The index of the first path the call looks up; `None` without one |
+| `ArgKind` | `enum : u8` | `Empty`, `Int`, `Fd`, `Pointer`, `Length`, `Path` (its `Length` follows, or it ends at a NUL), `Flags` |
 
 ### cpu
 

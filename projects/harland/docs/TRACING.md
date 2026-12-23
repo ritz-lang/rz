@@ -58,7 +58,7 @@ The kernel records the four argument registers as raw numbers. It does not copy 
 
 The one exception is a path. With `TRACE_PATHS`, the calls that take a path (`Open`, `Stat`, `Lstat`, `Readlink`, `Mkdir`, `Unlink`, `Rename`'s first path, the program of `Spawn` and `SpawnArgs`) copy up to 56 bytes of it through the existing `uptr_check_read` check, keeping the **end** of the path, because the leaf names the probe. `PATH_TRUNCATED` marks a cut. That is the data #6526 needs: the list of paths ritz1 `Lstat`s.
 
-Names and argument types come from one table. The `Syscall` enum in `ritzlib/harland/abi.ritz` stays the source of the numbers, and a table beside it in ritzlib (name, argument kinds, which argument is a path) is shared by the kernel's `TRACE_PATHS` check and the `trace` decoder, so the two cannot drift. A test fails if a `Syscall` has no row.
+Names and argument types come from one table. The `Syscall` enum in `ritzlib/harland/abi.ritz` stays the source of the numbers, and a table beside it, `ritzlib.harland.syscall_table` (name, argument kinds, which argument is a path), is shared by the kernel's `TRACE_PATHS` check and the `trace` decoder, so the two cannot drift. A test fails if a `Syscall` has no row.
 
 ### 4. `trace`: strace's jobs, Harland's output
 
@@ -74,7 +74,7 @@ trace --json ...             one JSON object per call, or one summary object wit
 A live line reads like strace's, plus where the call ran:
 
 ```
- 12.003118 cpu2>bsp Lstat("…/ritzlib/toml/mod.ritz", 0x7f..) = -2 NoEnt  41us
+ 12.003118 cpu2>bsp Lstat("…/ritzlib/toml/mod.ritz", 0x7f..) = ENOENT  41us
 ```
 
 `-c --json` is what an agent reads. It is stable and documented in the tool's `--help`.
@@ -165,12 +165,17 @@ not ambient.
 per event, then a loss line when the read reported drops:
 
 ```text
-<pid> <nr> <result>
-<pid> lost <dropped>
+7 Open 4
+7 Read 512
+7 Open ENOENT
+7 lost 3
 ```
 
-`strace_report` is the function that text comes from. The lines are the
-syscall's number and its result, in the order the ring stored them.
+`strace_report` is the function that text comes from. A line is the pid,
+the syscall's name and its result, in the order the ring stored them. The
+name is its row's in `ritzlib.harland.syscall_table`, or the number in hex
+(`0x1ff`) when it has none. A failure prints its `Errno`'s name, or the
+negative number when `Errno` has none for it.
 
 `/sys/proc/<pid>/syscalls` is the total, not the ring: the process
 table's own count of the process's syscalls, kept apart from the ring, so
@@ -187,8 +192,20 @@ calls were made, and their results, take the trace capability. The forwarding co
 reads every process's `/sys/proc/<pid>/syscalls` and every
 `/sys/syscall/<nr>/count` at the start and the end of a window SECONDS
 long, opening DELAY seconds after it starts, and prints each process that
-made calls, busiest first, as `<pid> <name> <rate>/s`, then the busiest
-syscalls by number. The syscall section includes sysrate's own reads of
+made calls, busiest first, as `<pid> <name> <rate>/s`, then under
+`SYSCALLS` the busiest syscalls as `<syscall> <rate>/s`, named as strace
+names them:
+
+```text
+SYSRATE 5012 ms
+8 dash 38.3/s
+5 prism_session 19.1/s
+SYSCALLS
+Read 83.1/s
+Open 40.9/s
+```
+
+The syscall section includes sysrate's own reads of
 `/sys/syscall`, which land inside the window; the process section leaves
 sysrate out. With BUDGET it holds every process to BUDGET calls a second,
 or N for those named NAME, and ends `SYSRATE OK` or `SYSRATE OVER` with
