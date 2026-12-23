@@ -8087,7 +8087,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             sink = {'kind': 'fd', 'fd': fd, 'arg': None, 'line': None}
         else:
             sink = self._fmt_explicit_sink(writer, expr)
-        self._fmt_begin_checks(sink, getattr(expr, "span", None))
+        self._fmt_begin_checks(sink)
         for i, part in enumerate(expr.parts):
             if part:
                 self._sink_write_const(sink, part)
@@ -8096,31 +8096,40 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                                          expr.specs[i] if i < len(expr.specs) else '')
         if newline:
             self._sink_write_const(sink, "\n")
-        return self._print_result(self._fmt_end_checks(sink),
-                                  getattr(expr, "span", None))
+        return self._fmt_end_checks(sink, getattr(expr, "span", None))
 
     # ------------------------------------------------------------------
-    # A print builtin's value: every count a piece returns (a
-    # sink write's, or a Display/Debug method's) is checked as it comes
-    # back, and the first negative one -- the -errno -- branches to the end
-    # with it as the status. Nothing after it is written. The status is
-    # ritzlib.errno's `errno_check`'s argument, so the call is a
-    # Result<(), Errno>.
+    # A print builtin's value: every piece is checked as it comes back, and
+    # the first that fails branches to its kind's tail; nothing after it is
+    # written. Three kinds of piece answer three ways, and each has one slot
+    # and one tail, so a piece costs a test and a branch and the error is
+    # built once per print:
+    #
+    #   count   the fd line buffer's helpers, and a self-contained program's
+    #           own `show`: a count or -errno, through ritzlib.errno's
+    #           `errno_check`
+    #   shown   ritzlib's `show`: Result<i64, FmtError>, through
+    #           ritzlib.fmt's `__fmt_result`
+    #   wrote   a Writer's sink: the print's own Result<(), Errno>
     # ------------------------------------------------------------------
 
-    def _fmt_begin_checks(self, sink, span=None) -> None:
-        """Give `sink` the status slot and the block a failure jumps to.
+    def _fmt_begin_checks(self, sink) -> None:
+        """Give `sink` its check state, and an fd sink its line buffer.
 
-        An fd sink also gets its line buffer here, before its first piece,
-        so the literal text and every Display method append into the same
-        buffer (AGAST #5054).
+        The buffer is made before the first piece, so the literal text and
+        every Display method append into the same one (AGAST #5054).
         """
-        status = self.builder._entry_alloca(self.i64, "fmt.status")
-        self.builder.store(ir.Constant(self.i64, 0), status)
-        sink['status'] = status
-        sink['done'] = self.current_fn.append_basic_block("fmt.done")
+        sink['outcomes'] = {}     # kind -> (slot, tail block)
         if sink['kind'] == 'fd':
             self._fmt_line_begin(sink)
+
+    def _fmt_outcome(self, sink, kind: str, ty: ir.Type):
+        """The slot and tail of `kind`, made by its first piece."""
+        if kind not in sink['outcomes']:
+            sink['outcomes'][kind] = (
+                self.builder._entry_alloca(ty, f"fmt.{kind}"),
+                self.current_fn.append_basic_block(f"fmt.{kind}.tail"))
+        return sink['outcomes'][kind]
 
     def _fmt_line_state_type(self):
         """`{i64, [256 x i8]}`: the buffered print's position and its bytes."""
@@ -8134,30 +8143,80 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.builder.store(ir.Constant(self.i64, 0), pos)
         sink['line'] = line
 
-    def _fmt_check(self, sink, got: ir.Value) -> None:
-        """Stop the print at `got` if it is negative (an error)."""
-        if 'done' not in sink or got is None:
-            return
-        got = self._convert_type(got, self.i64)
-        self.builder.store(got, sink['status'])
-        failed = self.builder.icmp_signed('<', got, ir.Constant(self.i64, 0))
+    def _fmt_stop_if(self, failed: ir.Value, tail) -> None:
+        """Branch to `tail` when `failed`, else carry on with the print."""
         cont = self.current_fn.append_basic_block("fmt.ok")
-        self.builder.cbranch(failed, sink['done'], cont)
+        self.builder.cbranch(failed, tail, cont)
         self.builder.position_at_end(cont)
 
-    def _fmt_end_checks(self, sink) -> ir.Value:
-        """The status: an fd print's one write's, or a Writer print's first
-        failure's; 0 when every byte was accepted."""
+    def _fmt_check_count(self, sink, got: ir.Value) -> None:
+        """Stop the print at the count `got` if it is negative (an -errno)."""
+        got = self._convert_type(got, self.i64)
+        slot, tail = self._fmt_outcome(sink, 'count', self.i64)
+        self.builder.store(got, slot)
+        self._fmt_stop_if(
+            self.builder.icmp_signed('<', got, ir.Constant(self.i64, 0)), tail)
+
+    def _fmt_check_shown(self, sink, got: ir.Value) -> None:
+        """Stop the print at a show's Result `got` if it is an Err (tag 1)."""
+        slot, tail = self._fmt_outcome(sink, 'shown', got.type)
+        self.builder.store(got, slot)
+        self._fmt_stop_if(
+            self.builder.icmp_unsigned('!=', self.builder.extract_value(got, 0),
+                                       ir.Constant(self.i8, 0)), tail)
+
+    def _fmt_end_checks(self, sink, span) -> ir.Value:
+        """The print's value, once every piece is accepted or one has failed:
+        an fd print's is its one write's; a Writer print's is a kept answer,
+        which is Ok unless it stopped the print."""
+        outcomes = sink['outcomes']
         if sink['kind'] == 'fd':
-            got = self.builder.call(
+            slot, end = self._fmt_outcome(sink, 'count', self.i64)
+            self.builder.store(self.builder.call(
                 self._fmt_line_flush_fn(),
-                [sink['line'], ir.Constant(self.i64, sink['fd'])])
-            self.builder.store(got, sink['status'])
+                [sink['line'], ir.Constant(self.i64, sink['fd'])]), slot)
+        elif 'wrote' in outcomes:
+            _, end = outcomes['wrote']
+        elif 'shown' in outcomes:
+            _, end = outcomes['shown']
         else:
-            self.builder.store(ir.Constant(self.i64, 0), sink['status'])
-        self.builder.branch(sink['done'])
-        self.builder.position_at_end(sink['done'])
-        return self.builder.load(sink['status'])
+            slot, end = self._fmt_outcome(sink, 'count', self.i64)
+            self.builder.store(ir.Constant(self.i64, 0), slot)
+        self.builder.branch(end)
+        values = []
+        for kind, (slot, tail) in outcomes.items():
+            self.builder.position_at_end(tail)
+            if kind == 'count':
+                value = self._print_result(self.builder.load(slot), span)
+            elif kind == 'shown':
+                value = self._emit_shown_result(slot, span)
+            else:
+                value = self.builder.load(slot)
+            values.append((value, self.builder.block))
+        if len(values) == 1:
+            return values[0][0]
+        done = self.current_fn.append_basic_block("fmt.done")
+        for _, block in values:
+            self.builder.position_at_end(block)
+            self.builder.branch(done)
+        self.builder.position_at_end(done)
+        if 'errno_check' not in self.functions:
+            return ir.Constant(self.i64, 0)     # a procedure: no value to read
+        merged = self.builder.phi(values[0][0].type, "fmt.result")
+        for value, block in values:
+            merged.add_incoming(value, block)
+        return merged
+
+    def _emit_shown_result(self, slot, span) -> ir.Value:
+        """`__fmt_result(@slot)`: a show's kept Result as the print's."""
+        name = self._fmt_local_name("shown")
+        self.locals[name] = (slot, slot.type.pointee)
+        self.ritz_types[name] = rast.NamedType(
+            span, 'Result', [rast.NamedType(span, 'i64', []),
+                             rast.NamedType(span, 'FmtError', [])])
+        return self._emit_expr(rast.Call(
+            span, rast.Ident(span, '__fmt_result'),
+            [rast.UnaryOp(span, '@', rast.Ident(span, name))]))
 
     def _call_typed_by(self, call: rast.Call, fname: str) -> str | None:
         """The fn whose return types `call`, a call of `fname`.
@@ -8165,8 +8224,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         A local or parameter holding a fn is called ahead of any fn of its
         name (LANGUAGE_SPEC §4.3), so no fn types its call (None): its own
         type does. A print builtin is lowered ahead of any fn of its name
-        (emitter/calls.py), so that fn says nothing about it: its value is
-        `errno_check`'s, and format_into's is its sink's push_bytes's
+        (emitter/calls.py), so that fn says nothing about it: its value has
+        `errno_check`'s type, and format_into's is its sink's push_bytes's
         Result, or none (None). Any other call is
         typed by `fname` itself.
         """
@@ -8303,18 +8362,16 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             self.ritz_types[recv_name] = rty
         arg = self._display_writer_arg(sink, span)
         call = rast.MethodCall(span, rast.Ident(span, recv_name), method, [arg])
+        got = self._emit_method_call(call)
         if self._display_returns_result(type_name, method, span):
-            # ritzlib's show is Result<i64, FmtError>; __fmt_status makes
-            # it the print's status: the count, or the -errno.
-            call = rast.Call(span, rast.Ident(span, '__fmt_status'), [call])
-        got = self._emit_method_call(call) if isinstance(call, rast.MethodCall) \
-            else self._emit_expr(call)
-        self._fmt_check(sink, got)
+            self._fmt_check_shown(sink, got)
+        else:
+            self._fmt_check_count(sink, got)
         return got
 
     def _display_returns_result(self, type_name: str, method: str, span) -> bool:
         """True when `type_name`'s `method` returns a Result (ritzlib's
-        Display / Debug), which needs `__fmt_status` to become a count.
+        Display / Debug), whose failure `__fmt_result` makes the print's.
 
         A self-contained program's own trait may still return the i64
         count; that is used as it is.
@@ -8328,10 +8385,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if not (isinstance(ret, rast.NamedType)
                 and ret.name.split('$')[0] == 'Result'):
             return False
-        if '__fmt_status' not in self.functions:
+        if '__fmt_result' not in self.functions:
             raise EmitError(
                 f"`{type_name}.{method}` returns a Result, so a print needs "
-                f"ritzlib.fmt's __fmt_status in scope: import ritzlib.fmt", span)
+                f"ritzlib.fmt's __fmt_result in scope: import ritzlib.fmt", span)
         return True
 
     # ------------------------------------------------------------------
@@ -8373,8 +8430,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return None
         stack.add(type_name)
         try:
-            # Each write is checked as it is made (`_fmt_check`), so only
-            # the last one's count is returned.
+            # Each write is checked as it is made; the last one's value says
+            # that something was printed.
             got = self._sink_write_const(sink, spelling)
             if fields:
                 self._sink_write_const(sink, " { ")
@@ -8490,24 +8547,39 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
     def _fmt_sink_view_type(self, span) -> ir.Type:
         """The StrView the Writer's sink takes: every piece of a print goes
-        to it as one view, so a sink of any other shape is refused here
-        rather than called with the wrong arguments."""
+        to it as one view and its Result is the print's, so a sink of any
+        other shape is refused here rather than called with the wrong
+        arguments or its answer misread."""
         writer_name = self._fmt_writer_name()
         wty = self.struct_types.get(writer_name)
-        fields = self.struct_fields.get(writer_name) or []
-        names = [name for name, _ in fields]
+        fields = dict(self.struct_fields.get(writer_name) or [])
         fty = None
-        if wty is not None and 'sink' in names:
-            ptr = wty.elements[names.index('sink')]
+        if wty is not None and 'sink' in fields:
+            ptr = wty.elements[list(fields).index('sink')]
             if isinstance(ptr, ir.PointerType) and isinstance(ptr.pointee, ir.FunctionType):
                 fty = ptr.pointee
-        if (fty is None or len(fty.args) != 2 or fty.return_type != self.i64
-                or not self._is_strview_llvm_type(fty.args[1])):
+        if (fty is None or len(fty.args) != 2
+                or not self._is_strview_llvm_type(fty.args[1])
+                or not self._is_print_result_type(fields['sink'])):
             raise EmitError(
-                "the Writer's sink must be `fn(@&Writer, StrView) -> i64`, "
+                "the Writer's sink must be "
+                "`fn(@&Writer, StrView) -> Result<(), Errno>`, "
                 "as ritzlib.fmt.Writer declares it: a print hands it each "
                 "piece as one view", span)
         return fty.args[1]
+
+    def _is_print_result_type(self, fn_type) -> bool:
+        """True when `fn_type` returns a print's value, Result<(), Errno>."""
+        fn_type = resolve_alias_in(fn_type, self.type_aliases)
+        ret = getattr(fn_type, 'ret', None)
+        if ret is None:
+            return False
+        ret = resolve_alias_in(ret, self.type_aliases)
+        if not isinstance(ret, rast.NamedType):
+            return False
+        name = mangle_generic_name(ret.name, ret.args) if ret.args else ret.name
+        # A twin of Errno (another module's type of that name) is `Errno__<n>`.
+        return name.split('__')[0] == 'Result$unit_Errno'
 
     def _display_writer_arg(self, sink, span):
         """The AST argument giving the sink's Writer to a Display method."""
@@ -8557,7 +8629,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 "as ritzlib.fmt.Writer declares them", span)
         idx = {name: i for i, name in enumerate(names)}
         self._fmt_sink_view_type(span)
-        sink_fn = self._fmt_line_sink_fn()
+        sink_fn = self._fmt_line_sink_fn(span)
         val = ir.Constant(wty, ir.Undefined)
         val = self.builder.insert_value(val, sink_fn, idx['sink'])
         val = self.builder.insert_value(
@@ -8574,21 +8646,28 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.locals[name] = (slot, wty)
         return rast.UnaryOp(span, '@&', rast.Ident(span, name))
 
-    def _fmt_line_sink_fn(self):
+    def _fmt_line_sink_fn(self, span):
         """@__ritz_fmt_line_sink(w, data): the implicit Writer's sink.
 
         Reads `w.state` and `w.fd` and appends through `@__ritz_fmt_line_push`,
         so a Display method writes into the same line buffer the literal text
-        does (AGAST #5054).
+        does (AGAST #5054). A failed write is the sink's Err, by
+        ritzlib.errno's `errno_check`, as fd_sink's is.
         """
         name = "__ritz_fmt_line_sink"
         if name in self.module.globals:
             return self.module.globals[name]
         writer_name = self._fmt_writer_name()
         wty = self.struct_types[writer_name]
-        view_ty = self._fmt_sink_view_type(None)
+        view_ty = self._fmt_sink_view_type(span)
+        if 'errno_check' not in self.functions:
+            raise EmitError(
+                "printing through a Writer needs ritzlib.errno's errno_check "
+                "in scope: import ritzlib.errno", span)
+        check, _ = self.functions['errno_check']
         fn = ir.Function(self.module,
-                         ir.FunctionType(self.i64, [wty.as_pointer(), view_ty]),
+                         ir.FunctionType(check.function_type.return_type,
+                                         [wty.as_pointer(), view_ty]),
                          name=name)
         fn.linkage = "internal"
         entry = fn.append_basic_block("entry")
@@ -8604,7 +8683,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             st_ty.as_pointer())
         fd = b.sext(b.load(b.gep(w, [ir.Constant(self.i32, 0),
                                      ir.Constant(self.i32, idx_fd)])), self.i64)
-        b.ret(b.call(self._fmt_line_push_fn(), [stt, fd, data, length]))
+        pushed = b.call(self._fmt_line_push_fn(), [stt, fd, data, length])
+        b.ret(b.call(check, [pushed]))
         return fn
 
     def _fmt_line_push_fn(self):
@@ -8725,39 +8805,65 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         return fn
 
     def _sink_write_ptr(self, sink, ptr: ir.Value, length: ir.Value):
-        """Write `length` bytes at `ptr`; returns the bytes accepted, after
-        stopping the print if that is an error (`_fmt_check`)."""
-        got = self._sink_write_raw(sink, ptr, length)
-        self._fmt_check(sink, got)
-        return got
-
-    def _sink_write_raw(self, sink, ptr: ir.Value, length: ir.Value):
-        """Write `length` bytes at `ptr`; returns the bytes accepted."""
+        """Write `length` bytes at `ptr`, stopping the print if that fails.
+        Returns a value, for the callers that ask whether it was printed."""
         if sink['kind'] == 'fd':
-            return self.builder.call(
+            got = self.builder.call(
                 self._fmt_line_push_fn(),
                 [sink['line'], ir.Constant(self.i64, sink['fd']), ptr, length])
-        wptr = sink['ptr']
-        # The Writer's own sink, and the `len` accounting `Writer.write`
-        # does (`w.len()` / `w.view()` read it), without needing the import.
-        idx = {n: i for i, n in enumerate(
-            name for name, _ in self.struct_fields[self._fmt_writer_name()])}
-        sink_ptr = self.builder.load(self.builder.gep(
-            wptr, [ir.Constant(self.i32, 0), ir.Constant(self.i32, idx['sink'])]))
-        view_ty = sink_ptr.type.pointee.args[1]
-        if ptr.type != view_ty.elements[0]:
-            ptr = self.builder.bitcast(ptr, view_ty.elements[0])
-        view = self.builder.insert_value(ir.Constant(view_ty, ir.Undefined), ptr, 0)
-        view = self.builder.insert_value(view, length, 1)
-        got = self.builder.call(sink_ptr, [wptr, view])
-        len_slot = self.builder.gep(
-            wptr, [ir.Constant(self.i32, 0), ir.Constant(self.i32, idx['len'])])
-        accepted = self.builder.select(
-            self.builder.icmp_signed('>', got, ir.Constant(self.i64, 0)),
-            got, ir.Constant(self.i64, 0))
-        self.builder.store(self.builder.add(self.builder.load(len_slot), accepted),
-                           len_slot)
-        return got
+            self._fmt_check_count(sink, got)
+            return got
+        write = self._fmt_sink_write_fn()
+        _, _, _, out = write.args
+        slot, tail = self._fmt_outcome(sink, 'wrote', out.type.pointee)
+        failed = self.builder.call(write, [
+            sink['ptr'], self.builder.bitcast(ptr, self.i8.as_pointer()),
+            length, slot])
+        self._fmt_stop_if(failed, tail)
+        return failed
+
+    def _fmt_sink_write_fn(self):
+        """@__ritz_fmt_sink_write(w, data, len, out): one piece of a Writer
+        print, as `Writer.write_str` writes it, without needing the import.
+
+        Hands `w`'s sink the view, keeps its Result in `out`, adds `len` to
+        `w.len` (`w.len()` / `w.view()` read it) when it is Ok, and returns
+        whether it is an Err (tag 1).
+        """
+        name = "__ritz_fmt_sink_write"
+        if name in self.module.globals:
+            return self.module.globals[name]
+        writer_name = self._fmt_writer_name()
+        wty = self.struct_types[writer_name]
+        idx = {n: i for i, (n, _) in enumerate(self.struct_fields[writer_name])}
+        sink_ty = wty.elements[idx['sink']].pointee
+        view_ty = sink_ty.args[1]
+        fn = ir.Function(self.module, ir.FunctionType(
+            self.i1, [wty.as_pointer(), self.i8.as_pointer(), self.i64,
+                      sink_ty.return_type.as_pointer()]), name=name)
+        fn.linkage = "internal"
+        fn.attributes.add("noinline")
+        w, data, length, out = fn.args
+        b = ir.IRBuilder(fn.append_basic_block("entry"))
+        accepted = fn.append_basic_block("accepted")
+        refused = fn.append_basic_block("refused")
+
+        def field(which: str) -> ir.Value:
+            return b.gep(w, [ir.Constant(self.i32, 0), ir.Constant(self.i32, idx[which])])
+
+        view = b.insert_value(ir.Constant(view_ty, ir.Undefined),
+                              b.bitcast(data, view_ty.elements[0]), 0)
+        view = b.insert_value(view, length, 1)
+        got = b.call(b.load(field('sink')), [w, view])
+        b.store(got, out)
+        b.cbranch(b.icmp_unsigned('==', b.extract_value(got, 0), ir.Constant(self.i8, 0)),
+                  accepted, refused)
+        b.position_at_end(accepted)
+        b.store(b.add(b.load(field('len')), length), field('len'))
+        b.ret(ir.Constant(self.i1, 0))
+        b.position_at_end(refused)
+        b.ret(ir.Constant(self.i1, 1))
+        return fn
 
     def _sink_write_const(self, sink, text: str):
         """Write a literal part to `sink`."""

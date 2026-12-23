@@ -2669,10 +2669,10 @@ and `eprint` are builtins ([LANGUAGE_SPEC §2.6](LANGUAGE_SPEC.md)).
 needs. `write_str`, `write_byte`, `write_fill`, `write` and `writeln` return
 `Result<(), Errno>` (AGAST #4930): a write that succeeds took every byte. A
 full span is `NoSpc` and a String that can't grow is `NoMem`, both writing
-nothing; an fd returns the kernel's errno, possibly after a partial write. The raw `w.write(s)`
-keeps its count: `s.len`, or the -errno, as the sink (`fn(@&Writer, StrView) -> i64`) the
-print builtins call with each piece returns it. `w.len` counts every
-byte accepted. A Writer is a `format_into` sink: it has `push_bytes`.
+nothing; an fd returns the kernel's errno, possibly after a partial write. The
+sink they and the print builtins hand each piece to is a
+`fn(@&Writer, StrView) -> Result<(), Errno>` under the same rule, so a program
+can write its own. `w.len` counts the bytes of every write that succeeded. A Writer is a `format_into` sink: it has `push_bytes`.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
@@ -2688,8 +2688,7 @@ byte accepted. A Writer is a `format_into` sink: it has `push_bytes`.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `w.write(s)` | `fn(s: StrView) -> i64` | Every byte of `s`; `s.len` or the -errno (the sink's count) |
-| `w.write_str(s)` | `fn(s: StrView) -> Result<(), Errno>` | A view's bytes |
+| `w.write_str(s)` | `fn(s: StrView) -> Result<(), Errno>` | Every byte of `s`, or the sink's error |
 | `w.write_byte(b)` | `fn(b: u8) -> Result<(), Errno>` | One byte |
 | `w.write_fill(b, n)` | `fn(b: u8, n: i64) -> Result<(), Errno>` | `b`, `n` times; an error may leave a prefix written |
 | `w.push_bytes(data)` | `fn(data: Span<u8>) -> Result<(), FmtError>` | The `format_into` sink: every byte, or `FmtError.Io` with the sink's errno |
@@ -3993,7 +3992,7 @@ pub enum Errno
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `errno_from_raw` | `fn(code: i32) -> Errno` | The Errno for `code`; either sign, so a raw `-errno` syscall return converts directly |
-| `errno_check` | `fn(raw: i64) -> Result<(), Errno>` | `Ok` when `raw` (a count or syscall return) is not negative, else the `Err` of its errno; the print builtins' value (LANGUAGE_SPEC §2.6) |
+| `errno_check` | `fn(raw: i64) -> Result<(), Errno>` | `Ok` when `raw` (a count or syscall return) is not negative, else the `Err` of its errno; an fd print's value (LANGUAGE_SPEC §2.6) |
 
 **Methods** (`impl Errno`, AGAST #4445):
 

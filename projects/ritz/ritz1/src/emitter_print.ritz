@@ -282,19 +282,30 @@ enum SinkKind
 # `arg` is the Writer argument the impl methods take, built once; for an Fd
 # sink the fd Writer is built only when an impl is actually called, so a
 # self-contained program that only prints ints still needs no Writer struct.
-# `isink` / `ilen` are the Writer's field indices.  `status` is the slot
-# holding the call's status (0, or the first failing piece's -errno) and
-# `done` the label a failure jumps to (fmt_check).
+# `count`, `shown` and `wrote` are where each kind of piece leaves its answer
+# (the checks below), None until the first piece of that kind.
 struct PrintSink
     kind: SinkKind
     fd: i64
     line: i32       # Fd: the line-state slot ({i64, [256 x i8]})
     wptr: i32
     arg: *Expr
-    isink: i32
-    ilen: i32
-    status: i32
-    done_label: i32
+    count: Option<Outcome>
+    shown: Option<Outcome>
+    wrote: Option<Outcome>
+
+# One kind of piece's answers: the slot the last one is kept in, and the label
+# of the tail a failure jumps to.
+struct Outcome
+    slot: i32
+    label: i32
+
+# A print's sink of `kind`, before its first piece; `fd` is an Fd sink's.
+fn print_sink_new(kind: SinkKind, fd: i64) -> PrintSink
+    PrintSink {
+        kind: kind, fd: fd, line: 0, wptr: 0, arg: null,
+        count: None, shown: None, wrote: None
+    }
 
 # The name in this module of ritzlib.fmt.Writer, the type the print
 # builtins build (ast_query's writer_struct picks it).
@@ -307,9 +318,12 @@ fn writer_type(s: @&EmitterState) -> StrView
 # must be the one the struct table uses, not the literal `%Writer`: two
 # types may carry the same source name in one program.
 fn writer_type_decl(s: @&EmitterState) -> String
-    var out: String = string_new()
-    out.push('%')   # '%'
-    out.push_str(ir_name(writer_type(s)).as_view())
+    ir_type_ref(writer_type(s))
+
+# `%<name>` as the IR spells the type `name`.
+fn ir_type_ref(name: StrView) -> String
+    var out: String = string_from("%")
+    out.push_str(ir_name(name).as_view())
     out
 
 # A fresh hidden local name, `<role>_<n>`.
@@ -651,8 +665,8 @@ fn fmt_writer_shape(s: @&EmitterState, span: SrcSpan) -> Option<WriterShape>
         None =>
             fmt_writer_error(s, span)
             return None
-    if not writer_sink_takes_a_view(st)
-        fmt_error_at(s, span, "the Writer's sink must be `fn(@&Writer, StrView) -> i64`, as ritzlib.fmt.Writer declares it: a print hands it each piece as one view")
+    if not writer_sink_fits(st)
+        fmt_error_at(s, span, WRITER_SINK_REFUSED)
         return None
     Some(shape)
 
@@ -668,6 +682,9 @@ fn fmt_make_fd_writer(s: @&EmitterState, sink: *PrintSink, span: SrcSpan)
     let wty: String = writer_type_decl(s)
     let slot: i32 = s.next_reg()
     alloca_at(s, slot, wty.as_view(), "implicit print Writer")
+    if not print_has_value(s)
+        fmt_error_at(s, span, "printing through a Writer needs ritzlib.errno's errno_check in scope: import ritzlib.errno")
+        return
     let isink: i32 = shape.sink
     let ifd: i32 = shape.fd
     let ilen: i32 = shape.len
@@ -688,8 +705,6 @@ fn fmt_make_fd_writer(s: @&EmitterState, sink: *PrintSink, span: SrcSpan)
     format_into(s, "  %.{p4} = getelementptr {wty.as_view()}, ptr %.{slot}, i32 0, i32 {ilen}\n")
     format_into(s, "  store i64 0, ptr %.{p4}\n")
     s.ir.fmt_writer_used = true
-    sink.isink = isink
-    sink.ilen = ilen
     let name: StrView = fmt_name(s, "writer")
     s.add_local_struct(name, slot, TypeKind.Struct, writer_type(s))
     sink.wptr = slot
@@ -716,8 +731,6 @@ fn fmt_explicit_writer(s: @&EmitterState, writer_expr: *Expr, sink: *PrintSink, 
     let name: StrView = fmt_name(s, "wptr")
     s.add_local_struct(name, slot, TypeKind.MutRef, writer_type(s))
     sink.wptr = slot
-    sink.isink = shape.sink
-    sink.ilen = shape.len
     sink.arg = fmt_ident_expr(s, name, span)
     true
 
@@ -730,35 +743,26 @@ fn fmt_writer_arg(s: @&EmitterState, sink: *PrintSink, span: SrcSpan) -> *Expr
 
 # ---- Sink writes ---------------------------------------------------------
 
-# Write the `len` bytes (an i64 register) at the `ptr` register to the sink.
-# Returns the bytes accepted, after stopping the print if that is an error.
+# Write the `len` bytes (an i64 register) at the `ptr` register to the sink,
+# stopping the print if that fails.  Returns a register, 0 being no value.
 fn fmt_sink_write_ptr(s: @&EmitterState, sink: *PrintSink, ptr: i32, len: i32) -> i32
-    let got: i32 = match sink.kind
+    match sink.kind
         SinkKind.Fd => line_push(s, sink, ptr, len)
         SinkKind.Writer => writer_write(s, sink, ptr, len)
-    fmt_check(s, sink, got)
-    got
 
 # ---- A print's value ---------------------------------------
 #
-# Every count a piece returns (a sink write's, or a Display / Debug method's)
-# is checked as it comes back, and the first negative one, the -errno,
-# branches to the end with it as the status: nothing after it is written.
-# The call's value is ritzlib.errno's errno_check of the status, a
-# Result<(), Errno> (interp_text.ritz's print_result_fn), as ritz0's
-# _fmt_check / _print_result.
-
-# The status slot, 0 until a piece fails, and the label a failure jumps to.
-# An fd sink also gets its line buffer here, before its first piece ), so the literal text and every Display method append into the same
-# buffer.
-fn fmt_begin_checks(s: @&EmitterState, sink: *PrintSink)
-    let slot: i32 = s.next_reg()
-    alloca_at(s, slot, "i64", "print status")
-    format_into(s, "  store i64 0, ptr %.{slot}\n")
-    sink.status = slot
-    sink.done_label = s.next_label()
-    if sink.kind == SinkKind.Fd
-        fmt_line_begin(s, sink)
+# Every piece is checked as it comes back, and the first that fails branches
+# to its kind's tail: nothing after it is written.  Three kinds of piece answer
+# three ways, and each has one slot and one tail (ritz0's _fmt_outcome), so a
+# piece costs a test and a branch and the error is built once per print:
+#
+#   count   the fd line buffer's helpers, and a self-contained program's own
+#           `show`: a count or -errno, through ritzlib.errno's errno_check
+#           (interp_text.ritz's print_result_fn)
+#   shown   ritzlib's `show`: Result<i64, FmtError>, through ritzlib.fmt's
+#           __fmt_result
+#   wrote   a Writer's sink: the print's own Result<(), Errno>
 
 # The fd print's line buffer: `{i64, [256 x i8]}` (position, bytes), in a
 # hidden local, position 0.
@@ -771,43 +775,163 @@ fn fmt_line_begin(s: @&EmitterState, sink: *PrintSink)
     format_into(s, "  %.{pos} = getelementptr {{i64, [256 x i8]}}, ptr %.{slot}, i32 0, i32 0\n  store i64 0, ptr %.{pos}\n")
     sink.line = slot
 
-# Stop the print at the count register `got` if it is negative.
-fn fmt_check(s: @&EmitterState, sink: *PrintSink, got: i32)
-    if sink.status == 0 or got == 0
-        return
-    let slot: i32 = sink.status
-    let done: i32 = sink.done_label
-    let failed: i32 = s.next_reg()
-    format_into(s, "  store i64 %.{got}, ptr %.{slot}\n  %.{failed} = icmp slt i64 %.{got}, 0\n")
+fn outcome_new(s: @&EmitterState, ty: StrView, comment: StrView) -> Outcome
+    let slot: i32 = s.next_reg()
+    alloca_at(s, slot, ty, comment)
+    Outcome { slot: slot, label: s.next_label() }
+
+# `had`, or the first outcome of its kind, with a slot of IR type `ty`.
+fn outcome_or_new(s: @&EmitterState, had: Option<Outcome>, ty: StrView, comment: StrView) -> Outcome
+    match had
+        Some(outcome) => outcome
+        None => outcome_new(s, ty, comment)
+
+# Branch to the tail `label` when the i1 register `failed` is set, else carry
+# on with the print.
+fn fmt_stop_if(s: @&EmitterState, failed: i32, label: i32)
     let ok: i32 = s.next_label()
-    format_into(s, "  br i1 %.{failed}, label %L{done}, label %L{ok}\n")
+    format_into(s, "  br i1 %.{failed}, label %L{label}, label %L{ok}\n")
     s.begin_block(ok)
 
-# The status: an fd print's one write's, or a Writer print's first failing
-# piece's -errno; 0 when every byte was accepted.
-fn fmt_end_checks(s: @&EmitterState, sink: *PrintSink, span: SrcSpan) -> i32
-    let slot: i32 = sink.status
-    let done: i32 = sink.done_label
+# Keep the count register `got` for the count tail, whose label it returns.
+fn fmt_store_count(s: @&EmitterState, sink: *PrintSink, got: i32) -> i32
+    let count: Outcome = outcome_or_new(s, sink.count, "i64", "print count")
+    sink.count = Some(count)
+    format_into(s, "  store i64 %.{got}, ptr %.{count.slot}\n")
+    count.label
+
+# Stop the print at the count register `got` if it is negative, an -errno.
+fn fmt_check_count(s: @&EmitterState, sink: *PrintSink, got: i32)
+    let tail: i32 = fmt_store_count(s, sink, got)
+    let failed: i32 = s.next_reg()
+    format_into(s, "  %.{failed} = icmp slt i64 %.{got}, 0\n")
+    fmt_stop_if(s, failed, tail)
+
+# Stop the print at the register `got`, a show's Result named `result_name`,
+# if it is an Err (tag 1).
+fn fmt_check_shown(s: @&EmitterState, sink: *PrintSink, got: i32, result_name: StrView)
+    let ty: String = ir_type_ref(result_name)
+    let shown: Outcome = outcome_or_new(s, sink.shown, ty.as_view(), "print shown")
+    sink.shown = Some(shown)
+    format_into(s, "  store {ty.as_view()} %.{got}, ptr %.{shown.slot}\n")
+    let tag: i32 = s.next_reg()
+    format_into(s, "  %.{tag} = extractvalue {ty.as_view()} %.{got}, 0\n")
+    let failed: i32 = s.next_reg()
+    format_into(s, "  %.{failed} = icmp ne i8 %.{tag}, 0\n")
+    fmt_stop_if(s, failed, shown.label)
+
+# `%Result$unit_Errno`, as this module names it: what the Writer's sink,
+# __fmt_result and errno_check return, and so a print.
+fn print_result_type(s: @&EmitterState) -> String
+    let sink_sig: Option<*FnDef> = match writer_struct(s.sym.module)
+        Some(st) => writer_sink_sig(st)
+        None => None
+    match sink_sig
+        Some(sig) => ir_type_ref(sig.return_type_name)
+        None => unreachable("a print has a Result to keep only when it has a Writer")
+
+# The tail the print ends in once every piece is accepted: an fd print's is
+# its one write's; a Writer print's is a kept answer's, which is then Ok.
+fn fmt_final_label(s: @&EmitterState, sink: *PrintSink) -> i32
     if sink.kind == SinkKind.Fd
         s.ir.line_helpers_used = 1
         let got: i32 = s.next_reg()
-        format_into(s, "  %.{got} = call i64 @__ritz_fmt_line_flush(ptr %.{sink.line}, i64 {sink.fd})\n  store i64 %.{got}, ptr %.{slot}\n")
-    else
-        format_into(s, "  store i64 0, ptr %.{slot}\n")
-    format_into(s, "  br label %L{done}\n")
-    s.begin_block(done)
-    print_result(s, slot, span)
+        format_into(s, "  %.{got} = call i64 @__ritz_fmt_line_flush(")
+        format_into(s, "ptr %.{sink.line}, i64 {sink.fd})\n")
+        return fmt_store_count(s, sink, got)
+    match sink.wrote
+        Some(wrote) => return wrote.label
+        None => pass
+    match sink.shown
+        Some(shown) => shown.label
+        None => fmt_store_count(s, sink, emit_print_zero(s))
 
-# errno_check(<the status in `slot`>).  A self-contained program without
+# The print's value, once every piece is accepted or one has failed: each
+# kind's tail makes its kept answer the Result<(), Errno>, and they meet in
+# one block when there is more than one.
+fn fmt_end_checks(s: @&EmitterState, sink: *PrintSink, span: SrcSpan) -> i32
+    let end: i32 = fmt_final_label(s, sink)
+    format_into(s, "  br label %L{end}\n")
+    let meet: Option<Outcome> = tails_meet(s, sink)
+    var value: i32 = 0
+    match sink.count
+        Some(count) =>
+            s.begin_block(count.label)
+            value = print_result(s, count.slot, span)
+            end_tail(s, meet, value)
+        None => pass
+    match sink.shown
+        Some(shown) =>
+            s.begin_block(shown.label)
+            value = shown_result(s, shown.slot, span)
+            end_tail(s, meet, value)
+        None => pass
+    match sink.wrote
+        Some(wrote) =>
+            s.begin_block(wrote.label)
+            value = load_print_result(s, wrote.slot)
+            end_tail(s, meet, value)
+        None => pass
+    match meet
+        None => value
+        Some(at) =>
+            s.begin_block(at.label)
+            # Without errno_check the print is a procedure: no value to read.
+            if print_has_value(s) then load_print_result(s, at.slot) else emit_print_zero(s)
+
+# Where the tails of a print with several kinds of piece meet; None for one
+# kind, whose tail is the end.
+fn tails_meet(s: @&EmitterState, sink: *PrintSink) -> Option<Outcome>
+    var kinds: i32 = 0
+    for used in [sink.count.is_some(), sink.shown.is_some(), sink.wrote.is_some()]
+        if used
+            kinds += 1
+    if kinds < 2
+        return None
+    let ty: String = print_result_type(s)
+    Some(outcome_new(s, ty.as_view(), "print result"))
+
+# End a tail whose value is `value` by going to where the tails meet, if they do.
+fn end_tail(s: @&EmitterState, meet: Option<Outcome>, value: i32)
+    match meet
+        None => pass
+        Some(at) =>
+            if print_has_value(s)
+                let ty: String = print_result_type(s)
+                format_into(s, "  store {ty.as_view()} %.{value}, ptr %.{at.slot}\n")
+            format_into(s, "  br label %L{at.label}\n")
+
+fn load_print_result(s: @&EmitterState, slot: i32) -> i32
+    let ty: String = print_result_type(s)
+    let value: i32 = s.next_reg()
+    format_into(s, "  %.{value} = load {ty.as_view()}, ptr %.{slot}\n")
+    value
+
+# Whether ritzlib.errno is in the program, so a print has a value.
+fn print_has_value(s: @&EmitterState) -> bool
+    s.find_fn(print_result_fn()) != null
+
+# `__fmt_result(@slot)`: a show's kept Result as the print's.
+fn shown_result(s: @&EmitterState, slot: i32, span: SrcSpan) -> i32
+    let convert: *FnDef = s.find_fn(FMT_RESULT_FN)
+    let name: StrView = fmt_name(s, "shown")
+    s.add_local_struct(name, slot, TypeKind.Struct, convert.params.param_type_name)
+    let call: *Expr = fmt_expr_zero(s, ExprKind.Call, span)
+    call.func_name = FMT_RESULT_FN
+    call.args = fmt_unary_expr(s, OpKind.Addr, fmt_ident_expr(s, name, span), span)
+    fmt_note_slots(s, call)
+    emit_expr(s, call)
+
+# errno_check(<the count in `slot`>).  A self-contained program without
 # ritzlib.errno has no Errno to build: there the call is a procedure, whose
-# value emitter_expr_call.ritz's print_is_procedure refuses, so the status
+# value emitter_expr_call.ritz's print_is_procedure refuses, so the count
 # stands in.
 fn print_result(s: @&EmitterState, slot: i32, span: SrcSpan) -> i32
-    if s.find_fn(print_result_fn()) == null
+    if not print_has_value(s)
         let r: i32 = s.next_reg()
         format_into(s, "  %.{r} = load i64, ptr %.{slot}\n")
         return r
-    let name: StrView = fmt_name(s, "status")
+    let name: StrView = fmt_name(s, "count")
     s.add_local(name, slot, TypeKind.I64)
     let call: *Expr = fmt_expr_zero(s, ExprKind.Call, span)
     call.func_name = print_result_fn()
@@ -815,47 +939,34 @@ fn print_result(s: @&EmitterState, slot: i32, span: SrcSpan) -> i32
     fmt_note_slots(s, call)
     emit_expr(s, call)
 
-# Append the `len` bytes at the `ptr` register to the fd print's line buffer
-#: @__ritz_fmt_line_push, which flushes the buffer when it is
-# full and returns `len`, or a failed flush's -errno.
+# Append the `len` bytes at the `ptr` register to the fd print's line buffer:
+# @__ritz_fmt_line_push, which flushes the buffer when it is full and returns
+# `len`, or a failed flush's -errno.
 fn line_push(s: @&EmitterState, sink: *PrintSink, ptr: i32, len: i32) -> i32
     s.ir.line_helpers_used = 1
     let r: i32 = s.next_reg()
     format_into(s, "  %.{r} = call i64 @__ritz_fmt_line_push(ptr %.{sink.line}, i64 {sink.fd}, ptr %.{ptr}, i64 %.{len})\n")
+    fmt_check_count(s, sink, r)
     r
 
-# The program's Writer: its sink field, then the `len` accounting ritzlib's
-# Writer.write does (without needing the import). The pointer sits in the
-# hidden local write/writeln made for it.
+# One piece to the program's Writer, through @__ritz_fmt_sink_write
+# (emit_sink_write_helper).  The pointer sits in the hidden local
+# write/writeln made for it.
 fn writer_write(s: @&EmitterState, sink: *PrintSink, ptr: i32, len: i32) -> i32
-    let wty: String = writer_type_decl(s)
-    let wptr: i32 = sink.wptr
-    let isink: i32 = sink.isink
-    let ilen: i32 = sink.ilen
+    s.ir.sink_write_used = true
+    let ty: String = print_result_type(s)
+    let wrote: Outcome = outcome_or_new(s, sink.wrote, ty.as_view(), "print wrote")
+    sink.wrote = Some(wrote)
     let w: i32 = s.next_reg()
-    format_into(s, "  %.{w} = load ptr, ptr %.{wptr}\n")
-    let sp: i32 = s.next_reg()
-    format_into(s, "  %.{sp} = getelementptr {wty.as_view()}, ptr %.{w}, i32 0, i32 {isink}\n")
-    let sf: i32 = s.next_reg()
-    format_into(s, "  %.{sf} = load ptr, ptr %.{sp}\n")
-    let half: i32 = strview_with_ptr(s, s.reg_as_ptr(ptr))
-    let view: i32 = s.next_reg()
-    format_into(s, "  %.{view} = insertvalue %StrView %.{half}, i64 %.{len}, 1\n")
-    let got: i32 = s.next_reg()
-    format_into(s, "  %.{got} = call i64 %.{sf}(ptr %.{w}, %StrView %.{view})\n")
-    let lp: i32 = s.next_reg()
-    format_into(s, "  %.{lp} = getelementptr {wty.as_view()}, ptr %.{w}, i32 0, i32 {ilen}\n")
-    let old: i32 = s.next_reg()
-    format_into(s, "  %.{old} = load i64, ptr %.{lp}\n")
-    let pos: i32 = s.next_reg()
-    format_into(s, "  %.{pos} = icmp sgt i64 %.{got}, 0\n")
-    let acc: i32 = s.next_reg()
-    format_into(s, "  %.{acc} = select i1 %.{pos}, i64 %.{got}, i64 0\n")
-    let nw: i32 = s.next_reg()
-    format_into(s, "  %.{nw} = add i64 %.{old}, %.{acc}\n  store i64 %.{nw}, ptr %.{lp}\n")
-    got
+    format_into(s, "  %.{w} = load ptr, ptr %.{sink.wptr}\n")
+    let data: i32 = s.reg_as_ptr(ptr)
+    let failed: i32 = s.next_reg()
+    format_into(s, "  %.{failed} = call i1 @__ritz_fmt_sink_write(")
+    format_into(s, "ptr %.{w}, ptr %.{data}, i64 %.{len}, ptr %.{wrote.slot})\n")
+    fmt_stop_if(s, failed, wrote.label)
+    failed
 
-# Write compile-time bytes to the sink; returns the bytes accepted.
+# Write compile-time bytes to the sink, as fmt_sink_write_ptr.
 fn fmt_sink_write_const(s: @&EmitterState, sink: *PrintSink, data: StrView) -> i32
     if data.len <= 0
         return emit_print_zero(s)
@@ -952,29 +1063,23 @@ fn fmt_missing_impl(s: @&EmitterState, span: SrcSpan, ft: *FmtType, tname: StrVi
     fmt_error_at(s, span, m.as_view())
 
 # ritzlib.fmt's conversion of a show's Result<i64, FmtError> to the print's
-# status (the count, or the -errno), as ritz0's _emit_display_call.
-const FMT_STATUS_FN: StrView = "__fmt_status"
+# Result<(), Errno>, as ritz0's _emit_shown_result.
+const FMT_RESULT_FN: StrView = "__fmt_result"
 
 # `e.<method>(w)` through the trait impl `m`'s receiver: `e` in a hidden
-# local. The method's Result goes through __fmt_status to the print's status;
-# a program whose own trait returns a bare count (no ritzlib.fmt) passes it
-# as it is.
+# local, its answer checked. A program whose own trait returns a bare count
+# (no ritzlib.fmt) has that count checked instead.
 fn fmt_call_impl(s: @&EmitterState, e: *Expr, ft: *FmtType, sink: *PrintSink, span: SrcSpan, method: StrView) -> i32
     let id: *Expr = fmt_materialize(s, e, ft, span)
     let w: *Expr = fmt_writer_arg(s, sink, span)
     if w == null
         return 0
-    let call: *Expr = fmt_method_expr(s, id, method, w, span)
-    var got: i32 = 0
-    if s.find_fn(FMT_STATUS_FN) == null
-        got = emit_expr_method(s, call)
+    let got: i32 = emit_expr_method(s, fmt_method_expr(s, id, method, w, span))
+    let convert: *FnDef = s.find_fn(FMT_RESULT_FN)
+    if convert == null
+        fmt_check_count(s, sink, got)
     else
-        let status: *Expr = fmt_expr_zero(s, ExprKind.Call, span)
-        status.func_name = FMT_STATUS_FN
-        status.args = call
-        fmt_note_slots(s, status)
-        got = emit_expr(s, status)
-    fmt_check(s, sink, got)
+        fmt_check_shown(s, sink, got, convert.params.param_type_name)
     got
 
 # A value's Debug: its impl, a struct's auto-derived one, or a scalar's
@@ -992,8 +1097,8 @@ fn fmt_debug_of(s: @&EmitterState, e: *Expr, ft: *FmtType, sink: *PrintSink, spa
 
 # A struct's auto-derived Debug: `Name { field: value, ... }`, each field
 # through its own Debug (a real impl, an auto-derived one, or a scalar's
-# intrinsic).  Each write is checked as it is made (fmt_check), so this
-# returns only the last one's count.
+# intrinsic).  Each write is checked as it is made, so this
+# returns only the last one's register.
 fn fmt_auto_debug(s: @&EmitterState, e: *Expr, ft: *FmtType, st: *StructDef, sink: *PrintSink, span: SrcSpan) -> i32
     let spell: StrView = fmt_spelling(s, ft.name)
     let id: *Expr = fmt_materialize(s, e, ft, span)
@@ -1183,7 +1288,8 @@ fn refuse_cstr_placeholder(s: @&EmitterState, lit: *Expr, dest: PieceDest) -> bo
 fn emit_interp_print(s: @&EmitterState, sink: *PrintSink, lit: *Expr, newline: bool) -> i32
     if refuse_cstr_placeholder(s, lit, PieceDest.Print)
         return emit_print_zero(s)
-    fmt_begin_checks(s, sink)
+    if sink.kind == SinkKind.Fd
+        fmt_line_begin(s, sink)
     let body: StrView = raw_body(lit)
     if lit.kind == ExprKind.CstringLit or unnamed(body)
         fmt_sink_write_const(s, sink, cooked_text(lit))
@@ -1200,13 +1306,13 @@ fn emit_interp_print(s: @&EmitterState, sink: *PrintSink, lit: *Expr, newline: b
 
 # Lower print/println(<literal>) to fd: its Result<(), Errno>, as ritz0.
 pub fn emit_print_literal(s: @&EmitterState, fd: i64, lit: *Expr, newline: bool) -> i32
-    var sink: PrintSink = PrintSink { kind: SinkKind.Fd, fd: fd, line: 0, wptr: 0, arg: null, isink: -1, ilen: -1, status: 0, done_label: 0 }
+    var sink: PrintSink = print_sink_new(SinkKind.Fd, fd)
     emit_interp_print(s, @sink, lit, newline)
 
 # Lower write/writeln(writer, <literal>): Display through the program's
 # Writer.  Its Result<(), Errno>, as print's.
 pub fn emit_write_literal(s: @&EmitterState, lit: *Expr, writer_expr: *Expr, newline: bool) -> i32
-    var sink: PrintSink = PrintSink { kind: SinkKind.Writer, fd: 0, line: 0, wptr: 0, arg: null, isink: -1, ilen: -1, status: 0, done_label: 0 }
+    var sink: PrintSink = print_sink_new(SinkKind.Writer, 0)
     if not fmt_explicit_writer(s, writer_expr, @sink, lit.span)
         return emit_print_zero(s)
     emit_interp_print(s, @sink, lit, newline)
@@ -1228,7 +1334,8 @@ fn emit_format_literal(s: @&EmitterState, k: *FmtSink, lit: *Expr) -> i32
 # The helpers the print paths call. Emitted once, after the functions, by a
 # module that used any of them.
 pub fn emit_print_helpers(s: @&EmitterState)
-    if s.ir.print_helpers_used == 0 and s.ir.line_helpers_used == 0 and not s.ir.fmt_writer_used
+    if s.ir.print_helpers_used == 0 and s.ir.line_helpers_used == 0 and
+        not s.ir.fmt_writer_used and not s.ir.sink_write_used
         return
     let write: StrView = syscall_write_asm()
     let write_nr: i64 = s.hosted_write_nr()
@@ -1280,6 +1387,8 @@ pub fn emit_print_helpers(s: @&EmitterState)
         emit_line_flush_helper(s)
     if s.ir.fmt_writer_used
         emit_line_sink_helper(s)
+    if s.ir.sink_write_used
+        emit_sink_write_helper(s)
 
 # The buffered print's append: @__ritz_fmt_line_push(st, fd, data, len)
 # appends `data` to `st`'s LINE_CAP-byte buffer a byte at a time, flushing
@@ -1367,7 +1476,8 @@ fn emit_line_flush_helper(s: @&EmitterState)
     format_into(s, "}}\n\n")
 
 # The implicit print Writer's sink: append through @__ritz_fmt_line_push,
-# so a Display method writes into the print's line buffer, not the fd.
+# so a Display method writes into the print's line buffer, not the fd.  A
+# failed flush is its Err, by ritzlib.errno's errno_check, as fd_sink's is.
 fn emit_line_sink_helper(s: @&EmitterState)
     let st: *StructDef = s.find_struct(writer_type(s))
     if st == null
@@ -1378,8 +1488,14 @@ fn emit_line_sink_helper(s: @&EmitterState)
     let ifd: i32 = match fmt_writer_field(st, "fd")
         Some(at) => at
         None => return
+    let check: *FnDef = s.find_fn(print_result_fn())
+    if check == null
+        return
+    s.add_extern(check.name)
+    let check_ir: String = ir_name(s.fn_symbol(check))
+    let ret: String = print_result_type(s)
     let wty: String = writer_type_decl(s)
-    format_into(s, "define internal i64 @__ritz_fmt_line_sink(ptr %w, %StrView %data)")
+    format_into(s, "define internal {ret.as_view()} @__ritz_fmt_line_sink(ptr %w, %StrView %data)")
     s.emit_no_red_zone_attr()
     format_into(s, " {{\n")
     format_into(s, "entry:\n")
@@ -1390,8 +1506,44 @@ fn emit_line_sink_helper(s: @&EmitterState)
     format_into(s, "  %f64 = sext i32 %f to i64\n")
     format_into(s, "  %d = extractvalue %StrView %data, 0\n")
     format_into(s, "  %len = extractvalue %StrView %data, 1\n")
-    format_into(s, "  %r = call i64 @__ritz_fmt_line_push(ptr %st, i64 %f64, ptr %d, i64 %len)\n")
-    format_into(s, "  ret i64 %r\n")
+    format_into(s, "  %n = call i64 @__ritz_fmt_line_push(ptr %st, i64 %f64, ptr %d, i64 %len)\n")
+    format_into(s, "  %r = call {ret.as_view()} @{check_ir.as_view()}(i64 %n)\n")
+    format_into(s, "  ret {ret.as_view()} %r\n")
+    format_into(s, "}}\n")
+
+# @__ritz_fmt_sink_write(w, data, len, out): one piece of a Writer print, as
+# ritzlib's Writer.write_str writes it (without needing the import).  Hands
+# `w`'s sink the view, keeps its Result in `out`, adds `len` to `w.len` when
+# it is Ok, and returns whether it is an Err (tag 1).
+fn emit_sink_write_helper(s: @&EmitterState)
+    let st: *StructDef = s.find_struct(writer_type(s))
+    let shape: WriterShape = match writer_shape_of(st)
+        Some(found) => found
+        None => return
+    let wty: String = writer_type_decl(s)
+    let ret: String = print_result_type(s)
+    format_into(s, "define internal i1 @__ritz_fmt_sink_write(")
+    format_into(s, "ptr %w, ptr %data, i64 %len, ptr %out) noinline")
+    s.emit_no_red_zone_attr()
+    format_into(s, " {{\n")
+    format_into(s, "entry:\n")
+    format_into(s, "  %sp = getelementptr {wty.as_view()}, ptr %w, i32 0, i32 {shape.sink}\n")
+    format_into(s, "  %sink = load ptr, ptr %sp\n")
+    format_into(s, "  %half = insertvalue %StrView undef, ptr %data, 0\n")
+    format_into(s, "  %view = insertvalue %StrView %half, i64 %len, 1\n")
+    format_into(s, "  %got = call {ret.as_view()} %sink(ptr %w, %StrView %view)\n")
+    format_into(s, "  store {ret.as_view()} %got, ptr %out\n")
+    format_into(s, "  %tag = extractvalue {ret.as_view()} %got, 0\n")
+    format_into(s, "  %ok = icmp eq i8 %tag, 0\n")
+    format_into(s, "  br i1 %ok, label %accepted, label %refused\n")
+    format_into(s, "accepted:\n")
+    format_into(s, "  %lp = getelementptr {wty.as_view()}, ptr %w, i32 0, i32 {shape.len}\n")
+    format_into(s, "  %old = load i64, ptr %lp\n")
+    format_into(s, "  %new = add i64 %old, %len\n")
+    format_into(s, "  store i64 %new, ptr %lp\n")
+    format_into(s, "  ret i1 false\n")
+    format_into(s, "refused:\n")
+    format_into(s, "  ret i1 true\n")
     format_into(s, "}}\n")
 
 # =============================================================================

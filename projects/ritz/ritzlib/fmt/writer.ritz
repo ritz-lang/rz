@@ -8,15 +8,14 @@
 #     var w = stdout_writer()
 #     w.write_str("hello\n")?
 #
-# write_str / write_byte / write_fill return Result<, Errno>:
-# a write that succeeds took every byte, so success has no count to report.
+# Every write, and every sink, returns Result<(), Errno>: a write that
+# succeeds took every byte, so success has no count to report.
 # A full span is NoSpc and a String that can't grow is NoMem, both writing
 # nothing; an fd sink retries short writes and returns the kernel's errno (Io
 # for a write that made no progress), which may follow a partial write.
-# The raw `write(s)` under them, and every sink, keep the count protocol:
-# s.len, or the -errno. `len` counts every byte a sink has accepted, so a
-# null_writer measures what would be written. The print builtins call the
-# sink as `write` does (LANGUAGE_SPEC §2.6), one StrView per piece.
+# `len` counts the bytes of every write that succeeded, so a null_writer
+# measures what would be written. The print builtins call the sink as
+# `write_str` does (LANGUAGE_SPEC §2.6), one StrView per piece.
 #
 # Writers are short-lived stack values and the sink they name (a String, a
 # buffer) must outlive them (V1_ABI_CLEANUP "Implementation-time questions" 4).
@@ -31,11 +30,11 @@ import ritzlib.string
 import ritzlib.fd { Fd, fd_stdout, fd_stderr }
 
 pub struct Writer
-    sink: fn(@&Writer, StrView) -> i64    # the sink's write; see the constructors
-    state: *u8                            # sink-specific: the String, or the span's bytes
-    fd: i32                               # fd sinks: the file descriptor
-    cap: i64                              # span sink: the buffer's size
-    len: i64                              # bytes accepted so far, every sink
+    sink: fn(@&Writer, StrView) -> Result<(), Errno>    # all of the view, or why not
+    state: *u8          # sink-specific: the String, or the span's bytes
+    fd: i32             # fd sinks: the file descriptor
+    cap: i64            # span sink: the buffer's size
+    len: i64            # bytes accepted so far, every sink
 
 # Why a Display or Debug impl wrote nothing more.
 pub enum FmtError
@@ -49,23 +48,18 @@ impl Writer
     pub fn push_bytes(self: @&Writer, data: Span<u8>) -> Result<(), FmtError>
         fmt_io(self.write_str(data.as_strview()))
 
-    # Write every byte of s. Returns s.len, or the -errno on error.
-    pub fn write(self: @&Writer, s: StrView) -> i64
-        if s.len <= 0
-            return 0
-        let n: i64 = (self.sink)(self, s)
-        if n > 0
-            self.len = self.len + n
-        n
-
-    # Every byte of s, or the sink's error.
+    # Every byte of s, or the sink's error. An empty s never reaches the sink.
     pub fn write_str(self: @&Writer, s: StrView) -> Result<(), Errno>
-        errno_check(self.write(s))
+        if s.len <= 0
+            return Ok(())
+        (self.sink)(self, s)?
+        self.len += s.len
+        Ok(())
 
     pub fn write_byte(self: @&Writer, b: u8) -> Result<(), Errno>
         var one: [1]u8
         one[0] = b
-        errno_check(self.write(StrView { ptr: @one[0], len: 1 }))
+        self.write_str(StrView { ptr: @one[0], len: 1 })
 
     # `b` written n times (padding). Stops at the first error, which may
     # leave a prefix of the padding written.
@@ -80,7 +74,7 @@ impl Writer
             var step: i64 = left
             if step > 32
                 step = 32
-            errno_check(self.write(StrView { ptr: @chunk[0], len: step }))?
+            self.write_str(StrView { ptr: @chunk[0], len: step })?
             left = left - step
         Ok(())
 
@@ -95,37 +89,34 @@ pub fn fmt_io(r: Result<(), Errno>) -> Result<(), FmtError>
         Err(e) => Err(FmtError.Io(e))
 
 # ============================================================================
-# Sinks: each returns len, or the -errno
+# Sinks: each takes all of data, or returns why not
 # ============================================================================
 
 # Write every byte of data to w.fd, retrying short writes.
-fn fd_sink(w: @&Writer, data: StrView) -> i64
+fn fd_sink(w: @&Writer, data: StrView) -> Result<(), Errno>
     var rest: StrView = data
     while rest.len > 0
         let n: i64 = sys_write(w.fd, rest.ptr, rest.len)
-        if n < 0
-            return n
+        errno_check(n)?
         if n == 0
-            return -5     # -EIO: the fd accepted nothing
+            return Err(Errno.Io)
         rest = rest.skip(n)
-    data.len
+    Ok(())
 
-fn string_sink(w: @&Writer, data: StrView) -> i64
+fn string_sink(w: @&Writer, data: StrView) -> Result<(), Errno>
     let s: *String = w.state as *String
-    if not s.push_str(data)
-        return -12        # -ENOMEM: the String couldn't grow
-    data.len
+    if s.push_str(data) then Ok(()) else Err(Errno.NoMem)
 
-# All or nothing: a write that doesn't fit is -ENOSPC and leaves the buffer as it was.
-fn span_sink(w: @&Writer, data: StrView) -> i64
+# All or nothing: a write that doesn't fit leaves the buffer as it was.
+fn span_sink(w: @&Writer, data: StrView) -> Result<(), Errno>
     if data.len > w.cap - w.len
-        return -28        # -ENOSPC
+        return Err(Errno.NoSpc)
     for i in 0..data.len
         *(w.state + w.len + i) = data.get(i)
-    data.len
+    Ok(())
 
-fn null_sink(w: @&Writer, data: StrView) -> i64
-    data.len
+fn null_sink(w: @&Writer, data: StrView) -> Result<(), Errno>
+    Ok(())
 
 # Writes to `fd`, which the caller keeps open for as long as the Writer is used.
 pub fn fd_writer(fd: @Fd) -> Writer

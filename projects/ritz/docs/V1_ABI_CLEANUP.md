@@ -421,9 +421,9 @@ wins.
   #1641, #2102), and `println` / `eprintln` stay in `ritzlib.io`.
   `ritzlib.fmt` adds none of the four; it reaches `println` / `eprintln`
   through `pub import ritzlib.io`.
-- **Writer.** `sink: fn(@&Writer, StrView) -> i64` (a view since AGAST #6400), `state: *u8`, `fd`,
+- **Writer.** `sink: fn(@&Writer, StrView) -> Result<(), Errno>`, `state: *u8`, `fd`,
   `cap`, `len`. Lengths are `i64` like the rest of ritzlib, not `i32`. A
-  `span_writer` write that doesn't fit is -1 and writes nothing. `len` counts
+  `span_writer` write that doesn't fit is `NoSpc` and writes nothing. `len` counts
   bytes accepted, so `null_writer` measures. A Writer has `push_bytes`, so
   it is a `format_into` sink: `format_into(@&w, "x={x}")` works on any sink
   today.

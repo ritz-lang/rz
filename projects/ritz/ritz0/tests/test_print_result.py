@@ -15,7 +15,8 @@ THE RULE
 Each piece is written in order; the first one that fails stops the call, and
 its errno is the `Err`.  `Ok(())` means every byte was accepted.  The value is
 ritzlib.errno's `errno_check` of the status, so it is the same type `?` and
-`match` see on any syscall wrapper.
+`match` see on any syscall wrapper.  A Writer's sink returns that Result
+itself, so a Writer print's value is its first failing piece's.
 
 ORACLE
 
@@ -107,6 +108,17 @@ pub fn main() -> i32
     if w.len() != 5
         bad += fail("stop: wrote past the failure")
 
+    # write_str, writeln and an interpolated write of a full span are all
+    # NoSpc, and `len` counts none of the refused bytes.
+    if code_of(w.write_str("ab")) != 28
+        bad += fail("write_str: not NoSpc")
+    if code_of(writeln(@&w, "ab")) != 28
+        bad += fail("writeln: not NoSpc")
+    if code_of(write(@&w, "{n}")) != 28
+        bad += fail("interpolated write: not NoSpc")
+    if w.len() != 5
+        bad += fail("full span: len counts refused bytes")
+
     # A Display impl's error is the call's: show's own write puts "(3"
     # down and then is NoSpc, and writeln's newline after it isn't written.
     var small: [3]u8
@@ -131,6 +143,11 @@ pub fn main() -> i32
     if not w3.view().eq("ac")
         bad += fail("show BadSpec: wrote after the failure")
 
+    # Longer than a print's line buffer, so the Display's own write is the
+    # one that finds stdout closed.
+    var long: String = string_new()
+    for _ in 0..300
+        long.push('x')
     # print / println to a closed stdout: EBADF, whether or not the literal
     # holds a placeholder; eprint still reaches stderr.
     if sys_close(1) < 0
@@ -139,6 +156,8 @@ pub fn main() -> i32
         bad += fail("print: not BadF")
     if code_of(print("plain\\n")) != 9
         bad += fail("plain print: not BadF")
+    if code_of(print("{long.as_view()}\\n")) != 9
+        bad += fail("long print: not BadF")
     if code_of(println("n={n}")) != 9
         bad += fail("println: not BadF")
     if code_of(eprint("e={n}\\n")) != 0
