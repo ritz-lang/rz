@@ -12,7 +12,7 @@ login's session, sshd's included, out of `/var/lib/authd/` and the image's
 | `lib/login_env.ritz` | the environment every session starts with, `/home/<name>`, and the image's default account |
 | `lib/password.ritz` | Argon2id hashes (cryptosec) and their PHC string form |
 | `lib/keys.ritz` | an account's X25519 key pair and home key, sealed under the password and the recovery code |
-| `lib/store.ritz` | the store: `/var/lib/authd/accounts` (persistent; `/etc/authd/accounts`, the image's defaults, until the first save), saved whole by rename, mode 0600 |
+| `lib/store.ritz` | the store: `/var/lib/authd/accounts` (persistent; `/etc/authd/accounts`, the image's defaults, until the first save), saved whole by rename, mode 0600; a save whose last flush fails has still taken effect, and its user is warned that a power loss may undo it |
 | `lib/authd.ritz` | the service: verify, login, `owner_of`, adduser, passwd, unlock, recover, public keys |
 | `lib/throttle.ritz` | failures per name, and the lockout |
 | `lib/wire.ritz` | requests and replies as bytes on authd's channel |

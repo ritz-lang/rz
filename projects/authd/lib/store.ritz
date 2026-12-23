@@ -21,8 +21,9 @@
 # Ids are never reused: the next id is stored, not derived from the
 # accounts that are left. A save writes `accounts.new`, makes it readable
 # by its owner only and renames it over `accounts`, so a crash leaves the
-# old store or the new one, never half of either; a save that returns Ok
-# survives a power loss where there is a storage device.
+# old store or the new one, never half of either. From the rename on, every
+# reader opens the new store, sshd among them, so a save whose last flush
+# fails has still taken effect: it is Unflushed, not an error.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_open }
@@ -96,6 +97,18 @@ impl StoreError
             Corrupt(line, what) => format_into(@&out, "account store line {line}: {what.message()}")
             IdsExhausted => out.push_str("account store: no account ids left")
         out
+
+# How sure it is that a store which has replaced the saved one stays.
+pub enum Saved
+    Durable                     # it survives a power loss
+    Unflushed                   # storage did not confirm it: a power loss may undo it
+
+impl Saved
+    # What to tell whoever asked for the change; None when it is safe.
+    pub fn warning(self: Saved) -> Option<StrView>
+        match self
+            Durable => None
+            Unflushed => Some("warning: storage did not confirm it; a power loss may undo it")
 
 # Where a store is read from and saved to.
 pub struct StoreDirs
@@ -225,11 +238,13 @@ impl AccountStore
         out
 
     # Write the store to its directory, made if missing, replacing the
-    # saved one whole.
-    pub fn save(self: @AccountStore) -> Result<(), StoreError>
+    # saved one whole. On an Err the saved one is untouched. Ok is the open
+    # directory: the caller flushes it, which makes the replacement survive
+    # a power loss, and closes it.
+    pub fn replace(self: @AccountStore) -> Result<Fd, StoreError>
         let text = self.render()
         match replace_store(self.dir.as_view(), text.as_view())
-            Ok(_) => Ok(())
+            Ok(entries) => Ok(entries)
             Err(e) => Err(StoreError.Io(e))
 
 # The text of the store in `dir`; None when it holds none.
@@ -242,29 +257,36 @@ fn read_store(dir: StrView) -> Result<Option<String>, StoreError>
                 NoEnt => Ok(None)
                 _ => Err(StoreError.Io(e))
 
-# Make `text` the store in `dir`: written beside it, flushed, renamed over
-# it, and the rename flushed. The directory is opened first: once the rename
-# is done, sshd reads the new store, so only its flush may still fail.
-fn replace_store(dir: StrView, text: StrView) -> Result<(), Errno>
+# Make `text` the store in `dir`: written beside it, flushed and renamed
+# over it. Ok is `dir`, open, for the caller to flush. It is opened first:
+# nothing after the rename may fail here.
+fn replace_store(dir: StrView, text: StrView) -> Result<Fd, Errno>
     mkdir_all(dir)?
-    let entries: Fd = fd_open(dir, O_RDONLY | O_DIRECTORY, 0)?
+    var entries: Fd = fd_open(dir, O_RDONLY | O_DIRECTORY, 0)?
+    match write_and_rename(dir, text)
+        Ok(_) => Ok(entries)
+        Err(e) =>
+            entries.close_quiet()
+            Err(e)
+
+fn write_and_rename(dir: StrView, text: StrView) -> Result<(), Errno>
     let temp = path_join(dir, STORE_TEMP)
     let path = path_join(dir, STORE_FILE)
     write_flushed(temp.as_view(), text)?
-    rename(temp.as_view(), path.as_view())?
-    flushed(@entries)
+    rename(temp.as_view(), path.as_view())
 
 fn write_flushed(path: StrView, text: StrView) -> Result<(), Errno>
     var file: Fd = fd_open(path, O_WRONLY | O_CREAT | O_TRUNC, OWNER_READ_WRITE)?
+    defer file.close_quiet()
     # An `accounts.new` a crash left keeps the mode it had.
     file.chmod(OWNER_READ_WRITE)?
     file.write_str(text)?
-    flushed(@file)?
+    flush_to_storage(@file)?
     file.close()
 
-# Flush `file` to storage. A machine with none keeps the store until it
-# powers off.
-fn flushed(file: @Fd) -> Result<(), Errno>
+# Flush `file` to storage. Ok on a machine with none, which keeps the store
+# until it powers off.
+pub fn flush_to_storage(file: @Fd) -> Result<(), Errno>
     match file.fsync()
         Ok(_) => Ok(())
         Err(e) =>

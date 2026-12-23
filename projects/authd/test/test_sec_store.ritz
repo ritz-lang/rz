@@ -1,12 +1,18 @@
 # test/test_sec_store.ritz - what a save that fails leaves on disk, where
-# sshd and the next boot read it.
+# sshd and the next boot read it, and that authd's memory and its answer
+# agree with it.
 
+import ritzlib.fd { Fd, fd_open }
 import ritzlib.fs { chmod }
 import ritzlib.fs.temp { TempDir }
+import ritzlib.strview { StrView }
+import ritzlib.sys { O_DIRECTORY, O_RDONLY }
 
-import lib.store { AccountStore }
+import lib.account { Bundle, Grant }
+import lib.authd { Authd, Verdict }
+import lib.store { AccountStore, Saved }
 
-import support.fake_host { as_admin, plain_account, staffed_authd }
+import support.fake_host { FakeHost, as_admin, block_saves, plain_account, staffed_authd }
 
 const WRITE_AND_SEARCH: i32 = 192        # 0300: files can be made, the directory not opened
 const OWNER_ALL: i32 = 448               # 0700
@@ -28,4 +34,129 @@ fn test_change_password_refuses_to_leave_a_failed_change_on_disk() -> i32
             assert a.hash.matches("hunter2"), "the old password is still the saved one"
         None =>
             assert false, "aaron is saved"
+    0
+
+# A service whose administrator added `aaron`, password `hunter2`, and whose
+# storage now fails the flush after the store's rename.
+[[test_helper]]
+fn unflushed_service(dir: @TempDir) -> Authd<FakeHost>
+    var authd = staffed_authd(dir.path())
+    assert authd.add_user(as_admin(), plain_account("aaron", "hunter2")).is_ok(), "aaron"
+    authd.host().refuse_flush = true
+    authd
+
+# The service's store and the one saved in `dir`, which must be the same.
+[[test_helper]]
+fn agree(authd: @Authd<FakeHost>, dir: @TempDir) -> bool
+    let saved: AccountStore = AccountStore.open(dir.path()).unwrap()
+    saved.render().as_view().eq(authd.store().render().as_view())
+
+fn opens(authd: @&Authd<FakeHost>, name: StrView, password: StrView) -> bool
+    match authd.verify(name, password)
+        Accepted(_) => true
+        Rejected | Throttled => false
+
+[[test]]
+fn test_change_password_survives_a_failed_flush_everywhere() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = unflushed_service(@dir)
+    match authd.change_password("aaron", "hunter2", "correct horse")
+        Ok(saved) =>
+            assert saved == Saved.Unflushed, "changed, and not known to be durable"
+        Err(_) =>
+            assert false, "sshd takes the new password already: it is changed"
+    assert opens(@&authd, "aaron", "correct horse"), "authd takes the new password"
+    assert not opens(@&authd, "aaron", "hunter2"), "and not the old one"
+    assert agree(@authd, @dir), "as the saved store does"
+    0
+
+[[test]]
+fn test_recover_survives_a_failed_flush_everywhere() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    let code = authd.add_user(as_admin(), plain_account("aaron", "x")).unwrap().recovery.text()
+    authd.host().refuse_flush = true
+    match authd.recover("aaron", code.as_view(), "correct horse")
+        Ok(saved) =>
+            assert saved == Saved.Unflushed, "changed, and not known to be durable"
+        Err(_) =>
+            assert false, "the new password is the saved one"
+    assert opens(@&authd, "aaron", "correct horse"), "authd takes the new password"
+    assert agree(@authd, @dir), "as the saved store does"
+    0
+
+[[test]]
+fn test_add_user_survives_a_failed_flush_everywhere() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = unflushed_service(@dir)
+    match authd.add_user(as_admin(), plain_account("jimmy", "swordfish"))
+        Ok(added) =>
+            assert added.saved == Saved.Unflushed, "added, and not known to be durable"
+            let code = added.recovery.text()
+            assert authd.recover("jimmy", code.as_view(), "again").is_ok(), "its code works"
+        Err(_) =>
+            assert false, "the account is in the saved store"
+    assert authd.store().find("jimmy").is_some(), "authd has the account"
+    assert agree(@authd, @dir), "as the saved store does"
+    0
+
+[[test]]
+fn test_seat_login_survives_a_failed_flush_of_its_phrase() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = unflushed_service(@dir)
+    assert authd.seat_login("aaron", "hunter2", Some("blue door")).is_ok(), "the login goes on"
+    match authd.store().find("aaron")
+        Some(a) =>
+            assert a.phrase().unwrap_or("").eq("blue door"), "authd keeps the phrase"
+        None =>
+            assert false, "aaron is an account"
+    assert agree(@authd, @dir), "as the saved store does"
+    0
+
+[[test]]
+fn test_grant_survives_a_failed_flush_and_is_made_durable_by_a_retry() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = unflushed_service(@dir)
+    let vms: Bundle = Bundle.none().with(Grant.Hypervisor)
+    match authd.grant(as_admin(), "aaron", vms)
+        Ok(saved) =>
+            assert saved == Saved.Unflushed, "granted, and not known to be durable"
+        Err(_) =>
+            assert false, "the grant is in the saved store"
+    assert agree(@authd, @dir), "authd and the saved store have it"
+    match authd.grant(as_admin(), "aaron", vms)
+        Ok(saved) =>
+            assert saved == Saved.Unflushed, "storage still fails: a retry is no more durable"
+        Err(_) =>
+            assert false, "granted again"
+    authd.host().refuse_flush = false
+    match authd.grant(as_admin(), "aaron", vms)
+        Ok(saved) =>
+            assert saved == Saved.Durable, "storage is back"
+        Err(_) =>
+            assert false, "granted again"
+    0
+
+# The number the next descriptor opened gets: the lowest that is free.
+[[test_helper]]
+fn next_descriptor(dir: StrView) -> i32
+    var probe: Fd = fd_open(dir, O_RDONLY | O_DIRECTORY, 0).unwrap()
+    let number: i32 = probe.fd
+    probe.close_quiet()
+    number
+
+# Password changes, which any user can repeat, against the service's limit
+# on open files.
+[[test]]
+fn test_change_password_survives_repeats_without_using_up_descriptors() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = unflushed_service(@dir)
+    let before: i32 = next_descriptor(dir.path())
+    assert authd.change_password("aaron", "hunter2", "a").is_ok(), "an unflushed save"
+    authd.host().refuse_flush = false
+    assert authd.change_password("aaron", "a", "b").is_ok(), "a save"
+    assert next_descriptor(dir.path()) == before, "neither left a descriptor open"
+    block_saves(dir.path())
+    assert authd.change_password("aaron", "b", "later").is_err(), "a save that cannot write"
+    assert next_descriptor(dir.path()) == before, "nor did it"
     0
